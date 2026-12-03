@@ -17,7 +17,7 @@
 - SQLCipher 암호화 저장소와 키 보호(Windows), 백업 복원 롤백 감지, 복구 명령, 데이터 폴더 권한 검사
 - 관리 CLI(`agettalk-admin`)와 egui 관리 GUI(`agettalk-desktop`), 관리 IPC
 - Flutter 모바일 앱(Android, iOS), Keystore / Secure Enclave 키 연동, 승인 서명 채널, 앱 잠금과 화면 보호
-- Next.js 정적 홈페이지(다운로드는 GitHub Releases 연결)
+- 공식 홈페이지는 별도 저장소에서 관리(다운로드는 이 저장소의 GitHub Releases로 연결)
 - 설계 문서, 프로토콜 명세, 위협 모델, ADR, 보안 요구사항과 시험 결과
 - 패치한 외부 crate: libsqlite3-sys, mysql_async, tokio-postgres, postgres-protocol, oracledb
 - 저장소 공개 준비: MIT OR Apache-2.0 라이선스, README, CONTRIBUTING, SECURITY, 이슈/PR 템플릿, CI 초안

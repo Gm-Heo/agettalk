@@ -17,7 +17,7 @@ labels: bug
 2.
 
 ## 환경
-- 구성 요소: (Bridge / 관리 CLI / 관리 GUI / Android 앱 / iOS 앱 / 홈페이지)
+- 구성 요소: (Bridge / 관리 CLI / 관리 GUI / Android 앱 / iOS 앱)
 - 버전 또는 커밋:
 - OS와 버전:
 - 실기기인가요, 에뮬레이터인가요?

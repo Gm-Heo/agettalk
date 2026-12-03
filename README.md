@@ -25,7 +25,6 @@ MIT OR Apache-2.0. Documentation is Korean first, with a short English summary a
 | 관리 CLI (`agettalk-admin`) | `crates/bridge-admin-cli` | Rust | 로컬 관리 IPC로 Bridge를 제어(기기 등록·폐기, 긴급 차단 등) |
 | 관리 GUI (`agettalk-desktop`) | `apps/desktop` | Rust, egui | 관리 화면. GUI를 닫아도 Bridge는 계속 실행 |
 | 모바일 앱 | `apps/mobile` | Flutter, Kotlin, Swift | Android, iOS. Keystore / Secure Enclave 키 |
-| 홈페이지 | `apps/website` | Next.js 정적 export | 소개와 다운로드 안내(GitHub Releases 연결) |
 | 벤더링한 라이브러리 | `third_party/` | Rust | 보안 패치를 적용한 외부 crate. [THIRD_PARTY.md](THIRD_PARTY.md) |
 
 ## 보안 모델 요약
@@ -72,14 +71,16 @@ MIT OR Apache-2.0. Documentation is Korean first, with a short English summary a
 | Android 실기기(하드웨어 키 mTLS, 생체 인증) | **미검증** | 실기기 시험 없음 |
 | iOS | **미검증** | 한 번도 빌드하지 않음. Swift 코드는 컴파일러 없이 작성됨([iOS 노트](apps/mobile/ios/AGETTALK_IOS_NOTES.md)) |
 | SSH/DB 방 (실제 서버) | **미검증** | 실제 SSH, MySQL, PostgreSQL, Oracle 서버로 시험하지 않음 |
-| 홈페이지 | 타입 검사 | 다운로드 카드는 릴리스가 없어 "출시 예정" |
 | 코드 서명, 스토어 배포 | 없음 | 모든 빌드는 미서명 개발 빌드 |
 
 ## 다운로드
 
 아직 공개 릴리스가 없습니다. 릴리스가 생기면 [GitHub Releases](https://github.com/Gm-Heo/agettalk/releases)에서
 받습니다. 각 릴리스에는 `SHA256SUMS`가 함께 올라가며, 받은 파일의 해시를 확인하세요. 미서명 빌드는 OS 경고가 표시됩니다.
-소스에서 직접 빌드하려면 [docs/BUILDING.md](docs/BUILDING.md)를 보세요.
+소스에서 직접 빌드하려면 [docs/BUILDING.md](docs/BUILDING.md)를 보세요. 설치 파일을 만드는 OS별 스크립트
+(`installers/*/build.*`, `scripts/build-all.*`)는 [빌드 스크립트](docs/BUILDING.md#빌드-스크립트-설치-파일-os별) 절에 있습니다.
+
+공식 홈페이지는 이 저장소와 별도로 관리하며, 다운로드는 이 저장소의 GitHub Releases를 가리킵니다.
 
 ## 빠른 시작 (개발 빌드)
 
@@ -95,9 +96,6 @@ cargo build --workspace
 
 # 모바일
 cd apps/mobile && flutter pub get && flutter test
-
-# 홈페이지 (Node 20.18+)
-cd apps/website && npm ci && npm run build
 ```
 
 `cargo test --workspace`는 테스트용 폴더 환경 변수가 필요합니다([docs/INSTALL.md](docs/INSTALL.md)). 복구 절차와 데이터
@@ -118,6 +116,9 @@ cd apps/website && npm ci && npm run build
 `third_party/` 아래의 벤더링 crate는 각자의 원래 라이선스를 따릅니다: [THIRD_PARTY.md](THIRD_PARTY.md).
 
 기여물은 별도 표시가 없으면 같은 두 라이선스로 제공되는 것으로 봅니다.
+
+**상표:** 라이선스는 코드에만 적용됩니다. "agettalk" 이름과 로고·아이콘은 라이선스에 포함되지 않습니다.
+포크를 배포할 때는 다른 이름과 아이콘을 써야 합니다. 자세한 내용은 [TRADEMARKS.md](TRADEMARKS.md)를 보세요.
 
 ## 기여
 

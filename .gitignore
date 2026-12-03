@@ -1,8 +1,7 @@
 /target/
 **/target/
 **/node_modules/
-apps/website/.next/
-apps/website/out/
+/apps/website/
 *.db
 *.db-wal
 *.db-shm
@@ -15,6 +14,9 @@ apps/website/out/
 
 # Local scratch files and test data (never on C:)
 /.work/
+
+# Installer output (installers/windows/build.ps1)
+/dist/
 
 # Build outputs of every part (some are also ignored by the sub-project .gitignore files)
 apps/mobile/build/

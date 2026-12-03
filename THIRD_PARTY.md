@@ -50,8 +50,7 @@ oracledb는 저작권 고지를 담은 `third_party/oracledb/NOTICE.txt`(Copyrig
 
 ## 그 외 의존성
 
-Rust 의존성은 루트 `Cargo.toml`에서 정확한 버전(`=`)으로 고정하고 `Cargo.lock`을 커밋합니다. Flutter(`apps/mobile/pubspec.lock`)와
-npm(`apps/website/package-lock.json`)도 잠금 파일을 커밋합니다. 의존성 전체의 라이선스 목록을 자동 생성하는 도구
+Rust 의존성은 루트 `Cargo.toml`에서 정확한 버전(`=`)으로 고정하고 `Cargo.lock`을 커밋합니다. Flutter(`apps/mobile/pubspec.lock`)도 잠금 파일을 커밋합니다. 의존성 전체의 라이선스 목록을 자동 생성하는 도구
 (`cargo deny`, `cargo about` 등)는 아직 도입하지 않았으며, 도입은 [CONTRIBUTING.md](CONTRIBUTING.md)의 절차대로 먼저
 논의합니다. 릴리스 전에는 [출시 체크리스트](docs/RELEASE_CHECKLIST.md)에서 라이선스와 취약점 검토를 수행합니다.
 

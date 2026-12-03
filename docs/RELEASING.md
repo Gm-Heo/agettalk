@@ -2,8 +2,8 @@
 
 **English summary.** Releases are published as GitHub Releases at https://github.com/Gm-Heo/agettalk/releases. Steps:
 bump versions, update `CHANGELOG.md`, build artifacts from a clean release build, write a SHA-256 `SHA256SUMS` file, sign
-(optional until the owner provides keys), create a `v<version>` release and upload, then add the entries (URL, size,
-SHA-256, signed flag) to `apps/website/src/config/releases.ts`. Signing keys are never in the repo; code signing and
+(optional until the owner provides keys), create a `v<version>` release and upload, then keep the asset
+names stable (the official homepage, maintained separately, links to them). Signing keys are never in the repo; code signing and
 app-store signing need the owner's keys and explicit approval. No CI job publishes anything. Nothing has been released yet.
 
 현재 공개 릴리스는 없습니다. 이 문서는 첫 릴리스를 만들 때 따를 절차입니다. 공개 전에는
@@ -22,8 +22,7 @@ app-store signing need the owner's keys and explicit approval. No CI job publish
 
 - Rust: 루트 `Cargo.toml`의 `[workspace.package] version`(모든 crate가 상속). `Cargo.lock`을 갱신합니다.
 - 모바일: `apps/mobile/pubspec.yaml`의 `version: x.y.z+빌드번호`(Android versionName/versionCode, iOS 버전).
-- 홈페이지: `apps/website/package.json`의 `version`(선택).
-- 버전은 `x.y.z` 또는 `x.y.z-pre.1` 형식(semver, 앞에 `v` 없이)입니다. 홈페이지 검증이 이 형식을 요구합니다.
+- 버전은 `x.y.z` 또는 `x.y.z-pre.1` 형식(semver, 앞에 `v` 없이)입니다. 공식 홈페이지가 이 형식을 전제로 링크를 만듭니다.
 
 ## 2. 변경 이력
 
@@ -40,21 +39,24 @@ cargo build --release --locked -p bridge-daemon -p bridge-admin-cli -p agettalk-
 cargo tree -p bridge-daemon -e normal,build,features    # test-hooks 없음 확인
 ```
 
-### 기대하는 자산 이름 (홈페이지 설정과 맞춤)
+Windows 설치 프로그램(Inno Setup `.exe`)은 `installers/windows/build.ps1`이 위 빌드, `test-hooks` 확인, `ISCC`,
+`SHA256SUMS` 기록을 한 번에 합니다([BUILDING.md](BUILDING.md)의 "Windows 설치 파일"). 결과는 `dist\`에 생깁니다.
+
+### 기대하는 자산 이름
 
 패턴: `agettalk-bridge-<버전>-<os>-<arch>.<확장자>`. `<os>`는 `windows`/`macos`/`linux`, `<arch>`는 `x64`/`arm64`
-(`apps/website/src/config/releases.ts`의 `ReleaseOS`, `ReleaseArch`와 같습니다). 홈페이지의 다운로드 카드는 아래 조합을 찾습니다.
+공식 홈페이지(별도 저장소에서 관리)의 다운로드 카드가 이 자산을 링크하므로 이름 규칙은 바꾸지 말고 안정적으로 유지해야 합니다. 카드는 아래 조합을 찾습니다.
 
 | 카드 | os / arch | 예시 파일 이름 |
 |---|---|---|
-| Windows | `windows` / `x64` | `agettalk-bridge-0.1.0-windows-x64.msi` (설치 프로그램이 없으면 `.zip`) |
+| Windows | `windows` / `x64` | `agettalk-bridge-0.1.0-windows-x64-setup.exe` (Inno Setup `.exe` 설치 프로그램, `installers/windows/build.ps1`) |
 | macOS Apple Silicon | `macos` / `arm64` | `agettalk-bridge-0.1.0-macos-arm64.dmg` |
 | macOS Intel | `macos` / `x64` | `agettalk-bridge-0.1.0-macos-x64.dmg` |
 | Linux x86_64 | `linux` / `x64` | `agettalk-bridge-0.1.0-linux-x64.tar.gz` |
 | Linux aarch64 | `linux` / `arm64` | `agettalk-bridge-0.1.0-linux-arm64.tar.gz` |
 
 현재 Bridge는 Windows에서만 시작되므로 첫 릴리스에는 Windows 자산만 있을 수 있습니다. 없는 카드는 계속 "출시 예정"으로
-남깁니다. 확장자는 실제 산출물에 맞추며, 정확한 이름은 `releases.ts`의 `url`이 정합니다. 모바일 앱 파일(`.apk`, `.aab`)을
+남깁니다. 확장자는 실제 산출물에 맞춥니다. 모바일 앱 파일(`.apk`, `.aab`)을
 올린다면 `agettalk-mobile-<버전>-android.apk`처럼 같은 형식을 쓰되 홈페이지 카드는 아직 없습니다.
 
 체크섬 파일은 릴리스마다 하나: `SHA256SUMS`.
@@ -88,31 +90,13 @@ sha256sum agettalk-* > SHA256SUMS      # macOS: shasum -a 256 agettalk-* > SHA25
 
 ## 6. GitHub 릴리스 만들기
 
-1. 해당 커밋에 태그 `v<버전>`을 만듭니다(예: `v0.1.0`). 태그 이름은 홈페이지 URL 규칙과 같아야 합니다.
+1. 해당 커밋에 태그 `v<버전>`을 만듭니다(예: `v0.1.0`). 태그 이름은 공식 홈페이지의 다운로드 URL 규칙과 같아야 합니다.
 2. GitHub에서 릴리스를 만들고 자산과 `SHA256SUMS`를 올립니다. 정식 검증 전이면 **Pre-release**로 표시합니다.
 3. 릴리스 노트에 변경 요약, 알려진 한계, 서명 여부를 적습니다.
 
-## 7. 홈페이지 갱신
+## 7. 공식 홈페이지
 
-`apps/website/src/config/releases.ts`의 `releases` 배열에 자산마다 항목을 추가합니다.
-
-```ts
-{
-  os: 'windows',
-  arch: 'x64',
-  version: '0.1.0',
-  url: releaseAssetUrl('0.1.0', 'agettalk-bridge-0.1.0-windows-x64.msi'),
-  sizeBytes: 12345678,            // 실제 바이트 수
-  sha256: '<소문자 hex 64자>',     // SHA256SUMS와 같은 값
-  notes: ['변경 사항'],
-  signed: false,                  // 실제 서명된 경우에만 true
-  releasedAt: '2027-01-15',
-},
-```
-
-`url`은 `https://github.com/Gm-Heo/agettalk/releases/download/v<버전>/<파일명>` 형식만 통과합니다(`src/lib/releases.ts`의
-`validateReleases`). `npm run typecheck && npm run build`로 검증하며, 형식이 틀리면 빌드가 실패합니다. 가짜 URL, 해시, 크기를
-넣지 마세요. 홈페이지는 빌드 시 네트워크에 접속하지 않으므로 값은 손으로 맞춰야 합니다.
+공식 홈페이지는 이 저장소 밖에서 따로 관리합니다. 이 저장소의 릴리스를 올린 뒤 홈페이지의 다운로드 정보 갱신은 그쪽 저장소에서 합니다. 가짜 URL, 해시, 크기를 적지 말고 `SHA256SUMS`와 같은 값만 쓰세요.
 
 ## CI
 

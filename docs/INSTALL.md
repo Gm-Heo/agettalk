@@ -7,7 +7,6 @@
 ## 요구 도구
 - Rust stable (rustup), Windows는 MSVC Build Tools
 - Flutter stable (모바일), Android SDK / Xcode
-- Node.js 20+ (홈페이지 빌드 전용 — Bridge에 포함되지 않음)
 
 ## Bridge
 ```sh
@@ -48,11 +47,6 @@ cargo test -p bridge-storage -p bridge-daemon   # 또는 cargo test --workspace 
 - 이 설정과 도우미(`bridge-storage/src/test_support.rs`)는 `test-hooks`에만 있으며 출시 빌드에는 들어가지 않는다.
 - 다른 crate의 일부 테스트(예: `bridge-security`의 경로 시험)는 아직 `TEMP`를 쓴다. 저장소를 열지는 않지만, C 드라이브를 쓰지 않으려면 `TEMP`와 `TMP`도 다른 드라이브로 지정한다(`.work/env.sh`가 설정함).
 - `bridge-daemon`의 테스트는 실제 프로세스를 실행해 정상 종료, 강제 종료, 패닉, 시작 실패, Ctrl-C를 확인한다. 이 프로세스들도 시험용 폴더와 키만 쓰며, 시험에서 종료하는 것은 자신이 시작한 프로세스뿐이다.
-
-## 홈페이지
-```sh
-cd apps/website && npm ci && npm run build   # 결과: apps/website/out (정적 파일)
-```
 
 ## 모바일
 ```sh
