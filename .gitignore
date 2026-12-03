@@ -16,6 +16,9 @@ apps/website/out/
 # Local scratch files and test data (never on C:)
 /.work/
 
+# Installer output (installers/windows/build.ps1)
+/dist/
+
 # Build outputs of every part (some are also ignored by the sub-project .gitignore files)
 apps/mobile/build/
 **/.dart_tool/

@@ -40,6 +40,9 @@ cargo build --release --locked -p bridge-daemon -p bridge-admin-cli -p agettalk-
 cargo tree -p bridge-daemon -e normal,build,features    # test-hooks 없음 확인
 ```
 
+Windows 설치 프로그램(Inno Setup `.exe`)은 `installers/windows/build.ps1`이 위 빌드, `test-hooks` 확인, `ISCC`,
+`SHA256SUMS` 기록을 한 번에 합니다([BUILDING.md](BUILDING.md)의 "Windows 설치 파일"). 결과는 `dist\`에 생깁니다.
+
 ### 기대하는 자산 이름 (홈페이지 설정과 맞춤)
 
 패턴: `agettalk-bridge-<버전>-<os>-<arch>.<확장자>`. `<os>`는 `windows`/`macos`/`linux`, `<arch>`는 `x64`/`arm64`
@@ -47,7 +50,7 @@ cargo tree -p bridge-daemon -e normal,build,features    # test-hooks 없음 확�
 
 | 카드 | os / arch | 예시 파일 이름 |
 |---|---|---|
-| Windows | `windows` / `x64` | `agettalk-bridge-0.1.0-windows-x64.msi` (설치 프로그램이 없으면 `.zip`) |
+| Windows | `windows` / `x64` | `agettalk-bridge-0.1.0-windows-x64-setup.exe` (Inno Setup `.exe` 설치 프로그램, `installers/windows/build.ps1`) |
 | macOS Apple Silicon | `macos` / `arm64` | `agettalk-bridge-0.1.0-macos-arm64.dmg` |
 | macOS Intel | `macos` / `x64` | `agettalk-bridge-0.1.0-macos-x64.dmg` |
 | Linux x86_64 | `linux` / `x64` | `agettalk-bridge-0.1.0-linux-x64.tar.gz` |
@@ -101,7 +104,7 @@ sha256sum agettalk-* > SHA256SUMS      # macOS: shasum -a 256 agettalk-* > SHA25
   os: 'windows',
   arch: 'x64',
   version: '0.1.0',
-  url: releaseAssetUrl('0.1.0', 'agettalk-bridge-0.1.0-windows-x64.msi'),
+  url: releaseAssetUrl('0.1.0', 'agettalk-bridge-0.1.0-windows-x64-setup.exe'),
   sizeBytes: 12345678,            // 실제 바이트 수
   sha256: '<소문자 hex 64자>',     // SHA256SUMS와 같은 값
   notes: ['변경 사항'],

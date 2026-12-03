@@ -1,0 +1,30 @@
+﻿agettalk Bridge 설치 후 안내
+미서명 개발 빌드 (서명 없음). 독립 보안 검토 전에는 실제 데이터에 쓰지 마세요.
+
+1. 실행
+   - 시작 메뉴 > agettalk > "agettalk Bridge": Bridge(콘솔 창)를 시작합니다.
+     창에 명령을 입력해 관리하며, 끝낼 때는 quit 을 입력하세요. 창을 그냥 닫지 마세요.
+   - 시작 메뉴 > agettalk > "agettalk 관리": 실행 중인 Bridge에 연결하는 관리 GUI입니다.
+   - agettalk-admin.exe: 명령줄 관리 도구입니다(설치 폴더에서 agettalk-admin help).
+   - 로그인 시 자동 실행은 아직 지원하지 않습니다(계획 단계). 설치 프로그램도 설정하지 않습니다.
+
+2. 데이터 위치
+   %LOCALAPPDATA%\AGETTALK (데이터 폴더), HKCU\Software\AGETTALK\Bridge\Rollback (롤백 기록)
+   백업, 복원, 시작 거부 시 조치: docs\RECOVERY.md
+
+3. 외부(휴대폰) 접속
+   이 설치 프로그램은 방화벽 규칙, 포트 포워딩, 공유기 설정을 만들거나 바꾸지 않습니다.
+   현재 빌드는 127.0.0.1에서만 접속을 받습니다. 외부 접속 구성은 docs\NETWORK.md를 보고
+   직접, 신중하게 설정하세요. 포트를 여는 것은 소유자가 명시적으로 결정할 일입니다.
+
+4. 제거
+   설정 > 앱 또는 시작 메뉴 > agettalk > "agettalk 제거".
+   제거는 프로그램 파일과 바로 가기만 지웁니다. 데이터 폴더와 HKCU 기록(기기, 키, 감사 기록)은
+   남겨 둡니다. 데이터를 일부러 지우려면, 제거하기 전에 docs\RECOVERY.md의
+   "처음부터 다시 시작"(agettalk-bridge recover 의 FORGET)을 따르세요.
+   레지스트리를 직접 고치거나 지우지 마세요.
+
+5. 문서
+   설치 폴더의 docs\ 와 README.md, 또는 https://github.com/Gm-Heo/agettalk
+   설치 파일과 SHA256SUMS: https://github.com/Gm-Heo/agettalk/releases
+   라이선스: LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY.md, third_party\

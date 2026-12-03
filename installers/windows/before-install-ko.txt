@@ -1,0 +1,18 @@
+﻿agettalk Bridge 설치 전 안내
+
+* 미서명 개발 빌드 (서명 없음)
+  이 설치 파일과 프로그램에는 코드 서명이 없습니다. Windows SmartScreen이 경고할 수 있습니다.
+  GitHub Releases(https://github.com/Gm-Heo/agettalk/releases)에서 받은 파일만 쓰고,
+  함께 게시된 SHA256SUMS의 값과 이 파일의 SHA-256이 같은지 먼저 확인하세요.
+
+* 개발 빌드입니다. 독립 보안 검토 전에는 실제 데이터에 쓰지 마세요.
+
+* 현재 사용자 전용으로 설치합니다. 관리자 권한, Windows 서비스, 드라이버를 쓰지 않습니다.
+  기본 설치 위치: %LOCALAPPDATA%\Programs\agettalk
+
+* 이 설치 프로그램은 방화벽, 포트, 공유기, Windows 보안 설정을 바꾸지 않습니다.
+  외부(휴대폰) 접속에 필요한 포트 설정은 직접 해야 하며 docs\NETWORK.md에 설명이 있습니다.
+
+* 데이터(기기, 키, 감사 기록)는 프로그램과 다른 곳에 저장됩니다:
+  %LOCALAPPDATA%\AGETTALK 와 HKCU\Software\AGETTALK
+  프로그램을 제거해도 이 데이터는 지우지 않습니다.
