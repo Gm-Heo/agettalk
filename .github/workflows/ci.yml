@@ -1,10 +1,10 @@
 # DRAFT: build and test only. It publishes nothing and uses no secrets.
-# It has not been run yet; expect to adjust it after the first run (see docs/RELEASING.md "CI").
+# Manual runs only (owner, 2026-12-03): tests are run on the owner's PC, not in CI.
+# It does not pass yet: the Windows runner is elevated and Flutter is unpinned (docs/RELEASING.md "CI").
 name: CI
 
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

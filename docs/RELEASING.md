@@ -100,6 +100,7 @@ sha256sum agettalk-* > SHA256SUMS      # macOS: shasum -a 256 agettalk-* > SHA25
 
 ## CI
 
-`.github/workflows/ci.yml`은 push와 PR에서 빌드와 시험만 합니다(비밀 값 없음, 게시 없음). 처음 작성한 초안이며 아직 한 번도
-실행하지 않았습니다. Windows 시험은 환경 변수로 지정하는 안전한 시험 폴더가 필요해 러너에서 실패할 수 있으므로, 첫 실행
-결과를 보고 고치세요.
+`.github/workflows/ci.yml`은 **수동 실행(`workflow_dispatch`)만** 합니다(2026-12-03 소유자 결정: 시험은 소유자 PC에서 한다). 빌드와 시험만 하며
+비밀 값과 게시는 없습니다. 2026-12-03 실행에서는 통과하지 못했습니다: Windows 러너는 관리자 권한이라 일반 권한이 필요한
+관리 채널 시험이 실패했고, Flutter 버전이 고정되지 않아 `flutter analyze`가 새 폐기 안내로 실패했습니다.
+
