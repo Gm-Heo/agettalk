@@ -88,6 +88,18 @@ sha256sum agettalk-* > SHA256SUMS      # macOS: shasum -a 256 agettalk-* > SHA25
 
 키는 저장소와 CI 로그에 노출하지 않습니다. 서명하지 못했다면 그대로 미서명으로 게시하고 `signed: false`로 둡니다.
 
+### 암호화 수출 규정 (스토어)
+
+모바일 앱은 암호화를 쓰지만 면제 대상으로 판단합니다(2026-12-03 기준 코드).
+
+- iOS: TLS 1.3, mTLS, Secure Enclave 서명을 모두 Apple OS 기능(`Network.framework`, `Security`)으로 처리하고,
+  자체 암호 알고리즘이나 OS 밖의 암호 라이브러리를 넣지 않습니다. Dart 쪽 `crypto` 패키지는 SHA-256 해시만 씁니다.
+  그래서 `apps/mobile/ios/Runner/Info.plist`에 `ITSAppUsesNonExemptEncryption = false`를 두고, App Store Connect에
+  수출 규정 문서를 올리지 않습니다.
+- Android: Play Console 앱 생성 때 미국 수출법 동의로 처리합니다. 별도 문서는 없습니다.
+- 다시 판단해야 하는 경우: 모바일 앱에 OpenSSL, BoringSSL, libsodium, SQLCipher 같은 암호 라이브러리를 직접 넣거나,
+  자체 또는 비표준 암호 알고리즘을 추가할 때입니다. 이때는 키 값을 다시 정하고 필요한 문서를 준비합니다.
+
 ## 6. GitHub 릴리스 만들기
 
 1. 해당 커밋에 태그 `v<버전>`을 만듭니다(예: `v0.1.0`). 태그 이름은 공식 홈페이지의 다운로드 URL 규칙과 같아야 합니다.
