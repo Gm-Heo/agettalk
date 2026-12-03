@@ -1,0 +1,21 @@
+[package]
+name = "bridge-rooms"
+description = "AGETTALK SSH/DB room core: room model, per-room ACL, session timers, command state machine, approval challenges, room protocol messages (no network, no secrets stored)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bridge-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+zeroize.workspace = true
+ring.workspace = true
+
+[lints]
+workspace = true

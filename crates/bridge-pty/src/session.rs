@@ -1,0 +1,394 @@
+//! PTY session: direct spawn, dedicated reader thread, bounded channel, input lock on exit.
+
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use tokio::sync::mpsc;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PtyError {
+    #[error("executable must be an absolute path")]
+    NotAbsolute,
+    #[error("failed to open pty: {0}")]
+    Open(String),
+    #[error("failed to spawn: {0}")]
+    Spawn(String),
+    #[error("input is locked (process exited)")]
+    InputLocked,
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// What to run. There is deliberately no "command line string" form: `executable` is passed
+/// as-is and each `args` element becomes exactly one argv entry.
+#[derive(Debug, Clone)]
+pub struct SpawnSpec {
+    pub executable: PathBuf,
+    pub args: Vec<OsString>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(OsString, OsString)>,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtyEvent {
+    Output(Vec<u8>),
+    /// Always the last event, emitted after all output has been read.
+    Exited {
+        code: u32,
+        success: bool,
+    },
+}
+
+type SharedWriter = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+type SharedMaster = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
+
+/// Owns the child: dropping the session terminates it (see the `Drop` impl).
+pub struct PtySession {
+    writer: SharedWriter,
+    master: SharedMaster,
+    input_locked: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    pid: Option<u32>,
+    cursor_replies: Arc<AtomicU32>,
+}
+
+const READ_CHUNK: usize = 8 * 1024;
+
+/// ConPTY (created with PSEUDOCONSOLE_INHERIT_CURSOR by portable-pty) emits one cursor position
+/// request at startup and blocks until it is answered. Only the first request seen within this
+/// window after spawn is answered; everything later is child output (untrusted) and is ignored.
+const STARTUP_DSR_WINDOW: Duration = Duration::from_secs(5);
+
+/// The fixed, server-generated reply to the ConPTY startup query.
+const STARTUP_DSR_REPLY: &[u8] = b"\x1b[1;1R";
+
+/// Counts `ESC [ 6 n` (DSR cursor position request) occurrences across chunk boundaries.
+/// Used on Windows only to detect the ConPTY startup query.
+#[derive(Default)]
+struct DsrScanner {
+    matched: usize,
+}
+
+impl DsrScanner {
+    const PAT: &'static [u8] = b"\x1b[6n";
+
+    fn count(&mut self, data: &[u8]) -> usize {
+        let mut n = 0;
+        for &b in data {
+            if b == Self::PAT[self.matched] {
+                self.matched += 1;
+                if self.matched == Self::PAT.len() {
+                    n += 1;
+                    self.matched = 0;
+                }
+            } else {
+                self.matched = usize::from(b == Self::PAT[0]);
+            }
+        }
+        n
+    }
+}
+
+/// Decides which cursor queries in the output get the fixed startup reply: only the first one
+/// seen before `deadline`, and only when a replier exists (Windows). Hands off with `try_send`
+/// so the reader thread never blocks on it, then drops the sender so the replier exits.
+struct StartupDsrGate {
+    scanner: DsrScanner,
+    deadline: Instant,
+    reply: Option<std::sync::mpsc::SyncSender<()>>,
+}
+
+impl StartupDsrGate {
+    fn new(deadline: Instant, reply: Option<std::sync::mpsc::SyncSender<()>>) -> Self {
+        Self {
+            scanner: DsrScanner::default(),
+            deadline,
+            reply,
+        }
+    }
+
+    fn on_output(&mut self, data: &[u8], now: Instant) {
+        if self.reply.is_none() {
+            return;
+        }
+        if now > self.deadline {
+            self.reply = None;
+        } else if self.scanner.count(data) > 0
+            && let Some(r) = self.reply.take()
+        {
+            let _ = r.try_send(());
+        }
+    }
+}
+
+impl PtySession {
+    /// Spawn the process. `channel_capacity` bounds buffered output chunks; when the consumer
+    /// is slow the reader thread blocks (back-pressure) instead of buffering without limit.
+    pub fn spawn(
+        spec: SpawnSpec,
+        channel_capacity: usize,
+    ) -> Result<(Self, mpsc::Receiver<PtyEvent>), PtyError> {
+        if !spec.executable.is_absolute() {
+            return Err(PtyError::NotAbsolute);
+        }
+        let pty = native_pty_system();
+        let pair = pty
+            .openpty(PtySize {
+                rows: spec.rows.clamp(1, crate::converter::MAX_ROWS),
+                cols: spec.cols.clamp(1, crate::converter::MAX_COLS),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| PtyError::Open(e.to_string()))?;
+        let mut cmd = CommandBuilder::new(&spec.executable);
+        cmd.args(&spec.args);
+        if let Some(cwd) = &spec.cwd {
+            cmd.cwd(cwd);
+        }
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| PtyError::Spawn(e.to_string()))?;
+        // Drop our copy of the slave so EOF is observable once the child is gone.
+        drop(pair.slave);
+        let pid = child.process_id();
+        let killer = child.clone_killer();
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| PtyError::Open(e.to_string()))?;
+        let writer: SharedWriter = Arc::new(Mutex::new(Some(
+            pair.master
+                .take_writer()
+                .map_err(|e| PtyError::Open(e.to_string()))?,
+        )));
+        let master: SharedMaster = Arc::new(Mutex::new(Some(pair.master)));
+        let input_locked = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let cursor_replies = Arc::new(AtomicU32::new(0));
+        let (tx, rx) = mpsc::channel::<PtyEvent>(channel_capacity.max(1));
+        let (status_tx, status_rx) = std::sync::mpsc::sync_channel::<(u32, bool)>(1);
+
+        // Waiter: on exit lock input first, then release the PTY so the reader sees EOF
+        // (ConPTY does not signal EOF until the pseudo console is closed; closing it also ends
+        // any other process still attached to that console).
+        {
+            let writer = writer.clone();
+            let master = master.clone();
+            let input_locked = input_locked.clone();
+            let exited = exited.clone();
+            std::thread::Builder::new()
+                .name("pty-wait".into())
+                .spawn(move || {
+                    let st = child.wait();
+                    exited.store(true, Ordering::SeqCst);
+                    input_locked.store(true, Ordering::SeqCst);
+                    if let Ok(mut w) = writer.lock() {
+                        w.take();
+                    }
+                    if let Ok(mut m) = master.lock() {
+                        m.take();
+                    }
+                    let (code, ok) = match st {
+                        Ok(s) => (s.exit_code(), s.success()),
+                        Err(_) => (u32::MAX, false),
+                    };
+                    let _ = status_tx.send((code, ok));
+                })?;
+        }
+
+        // Startup-query replier (Windows only). The reader hands off with a non-blocking
+        // `try_send`, so the reader thread never waits on the writer mutex or a PTY write. The
+        // replier writes at most once and is gone after STARTUP_DSR_WINDOW.
+        let startup_reply = if cfg!(windows) {
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let writer = writer.clone();
+            let replies = cursor_replies.clone();
+            std::thread::Builder::new()
+                .name("pty-dsr".into())
+                .spawn(move || {
+                    if reply_rx.recv_timeout(STARTUP_DSR_WINDOW).is_ok()
+                        && let Ok(mut g) = writer.lock()
+                        && let Some(w) = g.as_mut()
+                        && w.write_all(STARTUP_DSR_REPLY).is_ok()
+                    {
+                        let _ = w.flush();
+                        replies.fetch_add(1, Ordering::SeqCst);
+                    }
+                })?;
+            Some(reply_tx)
+        } else {
+            None
+        };
+        let mut gate = StartupDsrGate::new(Instant::now() + STARTUP_DSR_WINDOW, startup_reply);
+
+        // Reader: blocking reads on a dedicated thread, never on the async runtime.
+        std::thread::Builder::new()
+            .name("pty-read".into())
+            .spawn(move || {
+                let mut buf = vec![0u8; READ_CHUNK];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            // Answer only ConPTY's startup cursor query: the first one within
+                            // the startup window. Later queries come from the child's output,
+                            // which must never make the bridge type into the child's input.
+                            gate.on_output(&buf[..n], Instant::now());
+                            if tx
+                                .blocking_send(PtyEvent::Output(buf[..n].to_vec()))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let (code, success) = status_rx.recv().unwrap_or((u32::MAX, false));
+                let _ = tx.blocking_send(PtyEvent::Exited { code, success });
+            })?;
+
+        Ok((
+            Self {
+                writer,
+                master,
+                input_locked,
+                exited,
+                killer: Mutex::new(killer),
+                pid,
+                cursor_replies,
+            },
+            rx,
+        ))
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub fn is_input_locked(&self) -> bool {
+        self.input_locked.load(Ordering::SeqCst)
+    }
+
+    /// Write bytes to the child's terminal input. Refused once the child has exited.
+    pub fn write_input(&self, bytes: &[u8]) -> Result<(), PtyError> {
+        if self.is_input_locked() {
+            return Err(PtyError::InputLocked);
+        }
+        let mut g = self.writer.lock().map_err(|_| PtyError::InputLocked)?;
+        let w = g.as_mut().ok_or(PtyError::InputLocked)?;
+        w.write_all(bytes)?;
+        w.flush()?;
+        Ok(())
+    }
+
+    pub fn resize(&self, rows: u16, cols: u16) -> Result<(), PtyError> {
+        let g = self.master.lock().map_err(|_| PtyError::InputLocked)?;
+        let m = g.as_ref().ok_or(PtyError::InputLocked)?;
+        m.resize(PtySize {
+            rows: rows.clamp(1, crate::converter::MAX_ROWS),
+            cols: cols.clamp(1, crate::converter::MAX_COLS),
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| PtyError::Open(e.to_string()))
+    }
+
+    /// Number of cursor position replies the bridge has written to the child's input. At most 1
+    /// (the ConPTY startup handshake, Windows only). Diagnostic / test hook.
+    pub fn cursor_replies_sent(&self) -> u32 {
+        self.cursor_replies.load(Ordering::SeqCst)
+    }
+
+    /// Terminate the child. Input is locked immediately.
+    pub fn kill(&self) {
+        self.input_locked.store(true, Ordering::SeqCst);
+        if let Ok(mut k) = self.killer.lock() {
+            let _ = k.kill();
+        }
+    }
+}
+
+/// A dropped session must not leave its child running unattended. Killing the child lets the
+/// waiter thread close the PTY (on its own thread, so `drop` never blocks on ConPTY teardown);
+/// on Windows closing the pseudo console also terminates other processes attached to it, on
+/// Unix closing the master hangs up the child's session.
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        // Skip once reaped: a stale pid could have been reused (Unix killer signals by pid).
+        if !self.exited.load(Ordering::SeqCst) {
+            self.kill();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    use std::time::{Duration, Instant};
+
+    use super::{DsrScanner, StartupDsrGate};
+
+    /// M4: only the first query in the startup window is answered; a flood of later queries
+    /// from child output produces no further replies (and the handoff never blocks).
+    #[test]
+    fn startup_gate_answers_only_first_query() {
+        // Roomy channel so a per-query regression would show up as a count, not a hang.
+        let (tx, rx) = sync_channel(100_000);
+        let t0 = Instant::now();
+        let mut g = StartupDsrGate::new(t0 + Duration::from_secs(5), Some(tx));
+        g.on_output(b"banner", t0);
+        assert!(rx.try_recv().is_err());
+        g.on_output(b"\x1b[6n", t0);
+        for _ in 0..10_000 {
+            g.on_output(b"\x1b[6nx\x1b[6n", t0);
+        }
+        assert_eq!(rx.try_iter().count(), 1);
+        // Sender released: the replier thread exits instead of lingering.
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(10)),
+            Err(RecvTimeoutError::Disconnected)
+        );
+    }
+
+    /// M4: a query first seen after the startup window is never answered.
+    #[test]
+    fn startup_gate_ignores_queries_after_window() {
+        let (tx, rx) = sync_channel(100_000);
+        let t0 = Instant::now();
+        let mut g = StartupDsrGate::new(t0 + Duration::from_secs(5), Some(tx));
+        g.on_output(b"\x1b[6n", t0 + Duration::from_secs(6));
+        g.on_output(b"\x1b[6n", t0);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Non-Windows: no replier, nothing is ever answered.
+    #[test]
+    fn startup_gate_without_replier_is_inert() {
+        let t0 = Instant::now();
+        let mut g = StartupDsrGate::new(t0 + Duration::from_secs(5), None);
+        g.on_output(b"\x1b[6n", t0);
+        assert!(g.reply.is_none());
+    }
+
+    #[test]
+    fn dsr_scanner_handles_chunk_splits() {
+        let mut s = DsrScanner::default();
+        assert_eq!(s.count(b"ab\x1b["), 0);
+        assert_eq!(s.count(b"6nzz\x1b[6n"), 2);
+        assert_eq!(s.count(b"\x1b\x1b[6n"), 1);
+        assert_eq!(s.count(b"\x1b[5n\x1b[6"), 0);
+        assert_eq!(s.count(b"x"), 0);
+    }
+}

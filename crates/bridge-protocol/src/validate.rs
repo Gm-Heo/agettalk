@@ -1,0 +1,398 @@
+//! Validation of untrusted client frames.
+
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::error::{ErrorCode, ProtocolError};
+use crate::limits::{
+    MAX_FRAME_BYTES, MAX_ID_BYTES, MAX_JSON_DEPTH, MAX_TEXT_BYTES, PROTOCOL_VERSION,
+};
+use crate::messages::{
+    ApprovalResponse, ClientCommand, ClientEnvelope, ControlChallengeRequest, ControlSigned, Empty,
+    InteractionInput, MessageSend, ParsedCommand, ROOM_COMMAND_TYPES, RoomFrame, SyncRequest,
+};
+
+const fn invalid(detail: &'static str) -> ProtocolError {
+    ProtocolError::new(ErrorCode::ProtoInvalid, detail)
+}
+
+/// Byte-level scan of JSON nesting depth. Runs before any allocation-heavy parsing so that
+/// deeply nested documents are rejected in O(n) without recursion. It does not validate JSON;
+/// it only needs to be correct about string boundaries so brackets inside strings are ignored.
+pub fn check_json_depth(bytes: &[u8], max_depth: usize) -> Result<(), ProtocolError> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return Err(invalid("json nesting too deep"));
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Identifier fields: non-empty, bounded, restricted charset (prevents log/terminal injection).
+pub fn check_id(s: &str) -> Result<(), ProtocolError> {
+    if s.is_empty() || s.len() > MAX_ID_BYTES {
+        return Err(invalid("identifier length"));
+    }
+    if !s.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'+' | b'/' | b'=')
+    }) {
+        return Err(invalid("identifier charset"));
+    }
+    Ok(())
+}
+
+fn check_opt_id(s: &Option<String>) -> Result<(), ProtocolError> {
+    match s {
+        Some(v) => check_id(v),
+        None => Ok(()),
+    }
+}
+
+fn check_text(s: &str) -> Result<(), ProtocolError> {
+    if s.len() > MAX_TEXT_BYTES {
+        return Err(ProtocolError::new(
+            ErrorCode::ProtoTooLarge,
+            "text too long",
+        ));
+    }
+    Ok(())
+}
+
+fn payload<T: DeserializeOwned>(v: Value) -> Result<T, ProtocolError> {
+    serde_json::from_value(v).map_err(|_| invalid("payload schema"))
+}
+
+/// Parse and fully validate one client frame. Never trusts client `sequence`/`timestamp`.
+pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> {
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(ProtocolError::new(
+            ErrorCode::ProtoTooLarge,
+            "frame too large",
+        ));
+    }
+    check_json_depth(bytes, MAX_JSON_DEPTH)?;
+    let mut env: ClientEnvelope =
+        serde_json::from_slice(bytes).map_err(|_| invalid("envelope schema"))?;
+    // A room payload goes into its frame before any check: a `secret.submit` value is then
+    // wiped on every return below, and on every later one in the daemon (`RoomFrame`'s `Drop`).
+    let mut room = ROOM_COMMAND_TYPES
+        .contains(&env.kind.as_str())
+        .then(|| RoomFrame {
+            kind: env.kind.clone(),
+            payload: std::mem::take(&mut env.payload),
+        });
+    if env.protocol_version != PROTOCOL_VERSION {
+        return Err(invalid("unsupported protocolVersion"));
+    }
+    check_id(&env.event_id)?;
+    if env.kind.len() > MAX_ID_BYTES {
+        return Err(invalid("type too long"));
+    }
+    check_opt_id(&env.room_id)?;
+    check_opt_id(&env.session_id)?;
+    check_opt_id(&env.client_request_id)?;
+    check_opt_id(&env.device_id)?;
+    if let Some(ts) = &env.timestamp
+        && ts.len() > 64
+    {
+        return Err(invalid("timestamp too long"));
+    }
+    let is_object = room
+        .as_ref()
+        .map_or(&env.payload, |r| &r.payload)
+        .is_object();
+    if !is_object {
+        return Err(invalid("payload must be an object"));
+    }
+
+    let command = match env.kind.as_str() {
+        "sync.request" => ClientCommand::SyncRequest(payload::<SyncRequest>(env.payload)?),
+        "room.list" => {
+            payload::<Empty>(env.payload)?;
+            ClientCommand::RoomList
+        }
+        // Decoded by `bridge_rooms::wire::parse_room_command`, which needs the raw frame.
+        k if ROOM_COMMAND_TYPES.contains(&k) => match room.take() {
+            Some(frame) => ClientCommand::Room(frame),
+            None => return Err(invalid("room frame")),
+        },
+        "message.send" => {
+            let p: MessageSend = payload(env.payload)?;
+            check_text(&p.text)?;
+            ClientCommand::MessageSend(p)
+        }
+        "lease.acquire" => {
+            payload::<Empty>(env.payload)?;
+            ClientCommand::LeaseAcquire
+        }
+        "lease.release" => {
+            payload::<Empty>(env.payload)?;
+            ClientCommand::LeaseRelease
+        }
+        "approval.response" => {
+            let p: ApprovalResponse = payload(env.payload)?;
+            check_id(&p.request_id)?;
+            check_id(&p.selected_option_id)?;
+            check_id(&p.action_digest)?;
+            check_opt_id(&p.device_id)?;
+            ClientCommand::ApprovalResponse(p)
+        }
+        "interaction.input" => {
+            let p: InteractionInput = payload(env.payload)?;
+            check_id(&p.interaction_id)?;
+            match (&p.option_id, &p.text) {
+                (Some(o), None) => check_id(o)?,
+                (None, Some(t)) => check_text(t)?,
+                _ => return Err(invalid("exactly one of optionId/text")),
+            }
+            ClientCommand::InteractionInput(p)
+        }
+        "control.challenge.request" => {
+            let p: ControlChallengeRequest = payload(env.payload)?;
+            check_id(&p.op)?;
+            check_id(&p.target)?;
+            ClientCommand::ControlChallengeRequest(p)
+        }
+        "control.signed" => {
+            let p: ControlSigned = payload(env.payload)?;
+            check_id(&p.challenge_id)?;
+            if p.signature.len() > 512 {
+                return Err(invalid("signature too long"));
+            }
+            ClientCommand::ControlSigned(p)
+        }
+        _ => {
+            return Err(ProtocolError::new(
+                ErrorCode::ProtoUnknownType,
+                "unknown type",
+            ));
+        }
+    };
+
+    Ok(ParsedCommand {
+        event_id: env.event_id,
+        kind: env.kind,
+        room_id: env.room_id,
+        session_id: env.session_id,
+        client_request_id: env.client_request_id,
+        device_claim: env.device_id,
+        command,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn frame(v: Value) -> Vec<u8> {
+        serde_json::to_vec(&v).unwrap()
+    }
+
+    fn base(kind: &str, payload: Value) -> Value {
+        json!({"protocolVersion":1,"eventId":"e-1","type":kind,"clientRequestId":"c-1",
+               "sequence":null,"timestamp":"2026-12-01T00:00:00Z","payload":payload})
+    }
+
+    #[test]
+    fn accepts_valid_room_list() {
+        let p = parse_client_frame(&frame(base("room.list", json!({})))).unwrap();
+        assert_eq!(p.command, ClientCommand::RoomList);
+        assert_eq!(p.client_request_id.as_deref(), Some("c-1"));
+    }
+
+    /// SEC-PROTO-01: frames above MAX_FRAME_BYTES are rejected before parsing.
+    #[test]
+    fn sec_proto_01_oversized_frame_rejected() {
+        let big = "a".repeat(MAX_FRAME_BYTES);
+        let f = frame(base("message.send", json!({"text": big})));
+        assert!(f.len() > MAX_FRAME_BYTES);
+        let e = parse_client_frame(&f).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ProtoTooLarge);
+    }
+
+    /// SEC-PROTO-01: text field above MAX_TEXT_BYTES inside a frame that fits.
+    #[test]
+    fn sec_proto_01_oversized_text_field_rejected() {
+        let f = frame(base(
+            "message.send",
+            json!({"text": "가".repeat(MAX_TEXT_BYTES / 3 + 1)}),
+        ));
+        assert!(f.len() < MAX_FRAME_BYTES);
+        assert_eq!(
+            parse_client_frame(&f).unwrap_err().code,
+            ErrorCode::ProtoTooLarge
+        );
+    }
+
+    /// SEC-PROTO-02: deep nesting rejected by the pre-scan (no recursion into serde).
+    #[test]
+    fn sec_proto_02_deep_json_rejected() {
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        let doc = format!(
+            r#"{{"protocolVersion":1,"eventId":"e","type":"room.list","payload":{{"x":{deep}}}}}"#
+        );
+        let e = parse_client_frame(doc.as_bytes()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ProtoInvalid);
+        assert_eq!(e.detail, "json nesting too deep");
+    }
+
+    #[test]
+    fn depth_scan_ignores_brackets_in_strings() {
+        let s = format!(r#"{{"a":"{}"}}"#, "[{".repeat(1000));
+        check_json_depth(s.as_bytes(), 2).unwrap();
+        let esc = r#"{"a":"\"[[[[[["}"#;
+        check_json_depth(esc.as_bytes(), 1).unwrap();
+        assert!(check_json_depth(b"[[[]]]", 2).is_err());
+        check_json_depth(b"[[[]]]", 3).unwrap();
+    }
+
+    /// SEC-PROTO-03: unknown type rejected.
+    #[test]
+    fn sec_proto_03_unknown_type_rejected() {
+        let e = parse_client_frame(&frame(base("system.exec", json!({})))).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ProtoUnknownType);
+    }
+
+    /// SEC-PROTO-03: unknown envelope field rejected.
+    #[test]
+    fn sec_proto_03_unknown_envelope_field_rejected() {
+        let mut v = base("room.list", json!({}));
+        v["role"] = json!("admin");
+        assert_eq!(
+            parse_client_frame(&frame(v)).unwrap_err().code,
+            ErrorCode::ProtoInvalid
+        );
+    }
+
+    /// SEC-PROTO-03: unknown payload field rejected (e.g. smuggled executable path).
+    #[test]
+    fn sec_proto_03_unknown_payload_field_rejected() {
+        let v = base(
+            "approval.response",
+            json!({"requestId":"r","selectedOptionId":"o","actionDigest":"d",
+                   "executable":"C:\\Windows\\System32\\cmd.exe"}),
+        );
+        assert_eq!(
+            parse_client_frame(&frame(v)).unwrap_err().code,
+            ErrorCode::ProtoInvalid
+        );
+    }
+
+    /// Room types are passed on undecoded, for `bridge_rooms::wire::parse_room_command`
+    /// (which checks names with the shared vectors, duplicate keys and unknown fields).
+    #[test]
+    fn room_types_are_passed_on_with_their_payload() {
+        for kind in ROOM_COMMAND_TYPES {
+            let p = parse_client_frame(&frame(base(kind, json!({"x": 1})))).unwrap();
+            assert_eq!(
+                p.command,
+                ClientCommand::Room(RoomFrame {
+                    kind: kind.into(),
+                    payload: json!({"x": 1})
+                })
+            );
+        }
+        let v = base("room.create", json!([1]));
+        assert!(parse_client_frame(&frame(v)).is_err());
+    }
+
+    /// A `secret.submit` frame wipes its strings when dropped (every early return of the
+    /// daemon drops it), and a taken payload leaves nothing behind. Other types keep theirs.
+    #[test]
+    fn secret_submit_frames_wipe_their_value_on_drop() {
+        let p = parse_client_frame(&frame(base(
+            "secret.submit",
+            json!({"attemptId":"a","field":"f","value":"hunter2","x":["y"]}),
+        )))
+        .unwrap();
+        let ClientCommand::Room(mut f) = p.command else {
+            panic!()
+        };
+        // What `Drop` does, observed on a clone of the payload.
+        let mut copy = f.payload.clone();
+        crate::scrub_strings(&mut copy);
+        assert_eq!(copy, json!({"attemptId":"","field":"","value":"","x":[""]}));
+        let taken = f.take_payload();
+        assert_eq!(taken["value"], "hunter2");
+        assert_eq!(f.payload, Value::Null);
+        // Refused after the payload went into the frame: the error path drops the frame.
+        let mut v = base("secret.submit", json!({"value":"s"}));
+        v["protocolVersion"] = json!(2);
+        assert!(parse_client_frame(&frame(v)).is_err());
+    }
+
+    #[test]
+    fn wrong_protocol_version_rejected() {
+        let mut v = base("room.list", json!({}));
+        v["protocolVersion"] = json!(2);
+        assert!(parse_client_frame(&frame(v)).is_err());
+    }
+
+    #[test]
+    fn id_charset_enforced() {
+        let mut v = base("room.list", json!({}));
+        v["eventId"] = json!("e\u{1b}[31m");
+        assert!(parse_client_frame(&frame(v)).is_err());
+        let mut v = base("room.list", json!({}));
+        v["roomId"] = json!("x".repeat(MAX_ID_BYTES + 1));
+        assert!(parse_client_frame(&frame(v)).is_err());
+    }
+
+    #[test]
+    fn non_object_payload_rejected() {
+        let v = base("room.list", json!([1, 2]));
+        assert!(parse_client_frame(&frame(v)).is_err());
+    }
+
+    #[test]
+    fn invalid_utf8_and_garbage_rejected() {
+        assert!(parse_client_frame(&[0xff, 0xfe, b'{']).is_err());
+        assert!(parse_client_frame(b"").is_err());
+        assert!(parse_client_frame(b"null").is_err());
+    }
+
+    #[test]
+    fn interaction_input_requires_exactly_one() {
+        let both = base(
+            "interaction.input",
+            json!({"interactionId":"i","optionId":"y","text":"y"}),
+        );
+        assert!(parse_client_frame(&frame(both)).is_err());
+        let none = base("interaction.input", json!({"interactionId":"i"}));
+        assert!(parse_client_frame(&frame(none)).is_err());
+    }
+
+    #[test]
+    fn device_claims_are_surfaced_for_principal_check() {
+        let mut v = base(
+            "approval.response",
+            json!({"requestId":"r","selectedOptionId":"once","actionDigest":"sha256:ab","deviceId":"dev-b"}),
+        );
+        v["deviceId"] = json!("dev-a");
+        let p = parse_client_frame(&frame(v)).unwrap();
+        assert_eq!(p.device_claim.as_deref(), Some("dev-a"));
+        assert_eq!(p.command.payload_device_claim(), Some("dev-b"));
+    }
+}

@@ -1,0 +1,357 @@
+/// 승인 시트 (요청서 §4 승인 프로토콜, PROTOCOL §10.3, 설계 §5.1 `approval_sheet`).
+///
+/// challenge 가 서명에 묶는 값을 **모두** 그린다: 종류, 대상, 프로필(ID·digest), 호스트 키 지문,
+/// cwd, keyId, 원문 전체(접지 않고 줄바꿈), 방, 만료.
+///
+/// - 모든 값은 [RevealedText] 로 그린다: 제어·서식(Cf)·양방향·zero-width·U+2028/2029·tag 문자를
+///   지우지 않고 `⟨U+XXXX⟩` 로 보인다(iOS 프롬프트와 같은 규칙). 화면의 글자는 서명할 바이트와
+///   1:1 이다.
+/// - 승인 버튼은 모든 값이 배치(layout)된 뒤 [kApprovalDwell] 이 지나야 켜진다. 그때
+///   [ApprovalPrompt.markShown] 을 부른다.
+/// - 내용이 화면보다 길면 "아래에 더 있음" 표시를 보인다.
+/// - 시트는 저절로 뜨지 않는다. 방 화면의 "승인 요청 보기"를 눌러야 열린다(손가락 아래에서 갑자기
+///   뜬 시트를 실수로 승인하지 않게).
+///
+/// 승인 → [RoomRepository.approve] (OS 생체·기기 인증 뒤 네이티브가 필드로 서명).
+/// 취소·시트 닫기·만료·앱 잠금 → [RoomRepository.decline]. 서명하지 않으므로 아무것도 실행되지
+/// 않는다. 연결 승인은 제목·설명이 다르고 호스트 키를 앞에 보여 준다.
+library;
+
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import '../../protocol/rooms.dart';
+import '../../session/room_models.dart';
+import '../../session/room_repository.dart';
+import '../privacy.dart';
+import '../room_text.dart';
+import 'safe_cli_text.dart';
+
+/// 모든 값이 배치된 뒤 승인 버튼이 켜지기까지의 최소 시간.
+const Duration kApprovalDwell = Duration(seconds: 1);
+
+/// 시트를 띄우고 닫힐 때까지 기다린다. 승인하지 않고 닫히면 거절한다.
+Future<void> showApprovalSheet(
+  BuildContext context, {
+  required RoomRepository repo,
+  required ApprovalPrompt prompt,
+  required String roomName,
+}) async {
+  final approved = await showModalBottomSheet<bool>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    showDragHandle: true,
+    builder: (_) => ApprovalSheet(repo: repo, prompt: prompt, roomName: roomName),
+  );
+  if (approved != true) repo.decline(prompt);
+}
+
+class ApprovalSheet extends StatefulWidget {
+  const ApprovalSheet({
+    super.key,
+    required this.repo,
+    required this.prompt,
+    required this.roomName,
+  });
+
+  final RoomRepository repo;
+  final ApprovalPrompt prompt;
+  final String roomName;
+
+  @override
+  State<ApprovalSheet> createState() => _ApprovalSheetState();
+}
+
+class _ApprovalSheetState extends State<ApprovalSheet> {
+  final GlobalKey _contentKey = GlobalKey();
+  Timer? _tick;
+  Timer? _dwell;
+  AppLock? _lock;
+  ScrollController? _scroll;
+  bool _closing = false;
+  bool _ready = false;
+  bool _moreBelow = false;
+
+  Duration get _left {
+    final age = widget.repo.monotonicNow() - widget.prompt.receivedAt;
+    final left = RoomLimits.challengeTtl - age;
+    return left.isNegative ? Duration.zero : left;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    PrivacyChannel.retainSecure();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _afterLayout());
+    _tick = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (!mounted) return;
+      if (_left == Duration.zero) {
+        _close(false); // 만료: 서명하지 않는다.
+      } else {
+        setState(() {});
+        _updateMore();
+      }
+    });
+  }
+
+  /// 모든 바인딩 값을 담은 내용이 배치되었는지 확인한 뒤 머무름 시간을 잰다.
+  void _afterLayout() {
+    if (!mounted) return;
+    final box = _contentKey.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _afterLayout());
+      return;
+    }
+    widget.prompt.markShown();
+    _updateMore();
+    _dwell = Timer(kApprovalDwell, () {
+      if (mounted) setState(() => _ready = true);
+    });
+  }
+
+  void _updateMore() {
+    final s = _scroll;
+    if (!mounted || s == null || !s.hasClients) return;
+    final more = s.position.extentAfter > 1;
+    if (more != _moreBelow) setState(() => _moreBelow = more);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final lock = AppLockScope.maybeOf(context);
+    if (!identical(lock, _lock)) {
+      _lock?.removeListener(_onLock);
+      _lock = lock?..addListener(_onLock);
+    }
+  }
+
+  void _onLock() {
+    if (_lock?.locked ?? false) _close(false);
+  }
+
+  void _close(bool approved) {
+    if (_closing || !mounted) return;
+    _closing = true;
+    Navigator.of(context).pop(approved);
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    _dwell?.cancel();
+    _lock?.removeListener(_onLock);
+    PrivacyChannel.releaseSecure();
+    super.dispose();
+  }
+
+  Future<void> _approve() async {
+    if (_closing || !_ready) return;
+    // 시트를 닫은 뒤 서명한다(OS 프롬프트가 시트 위에 뜬다). 결과는 방 화면이 보여 준다.
+    _close(true);
+    try {
+      await widget.repo.approve(widget.prompt);
+    } on Object catch (_) {
+      // 이미 응답했거나 무효: 서명하지 않았다.
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.prompt.challenge;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mono = const TextStyle(fontFamily: 'monospace', fontSize: 13);
+    final isConnect = c.kind.isConnect;
+    final title = switch (c.kind) {
+      ChallengeKind.sshConnect => 'SSH 연결 승인',
+      ChallengeKind.dbConnect => 'DB 연결 승인',
+      ChallengeKind.sshExec => '명령 실행 승인',
+      ChallengeKind.dbQuery => 'SQL 실행 승인',
+    };
+    final left = _left;
+    final busy = widget.prompt.state != ApprovalPromptState.waiting;
+
+    Widget field(String label, Widget value, {Key? key}) => Padding(
+      key: key,
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label, style: theme.textTheme.labelMedium),
+          value,
+        ],
+      ),
+    );
+
+    final hostKey = field(
+      '호스트 키 지문',
+      c.hostKey == null
+          ? const Text('없음 (터널 없는 DB 연결)')
+          : RevealedText(c.hostKey!, style: mono),
+      key: const ValueKey('approval-hostkey'),
+    );
+
+    return DraggableScrollableSheet(
+      expand: false,
+      initialChildSize: 0.9,
+      minChildSize: 0.5,
+      maxChildSize: 1,
+      builder: (context, scroll) {
+        _scroll = scroll;
+        return Column(
+          children: [
+            Expanded(
+              child: NotificationListener<ScrollNotification>(
+                onNotification: (_) {
+                  _updateMore();
+                  return false;
+                },
+                // 모든 값을 한 번에 배치한다(지연 생성 목록을 쓰지 않는다).
+                child: SingleChildScrollView(
+                  controller: scroll,
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: Column(
+                    key: _contentKey,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(title, style: theme.textTheme.titleLarge),
+                      const SizedBox(height: 4),
+                      Text(
+                        isConnect
+                            ? '이 서버에 연결하려면 승인하세요. 호스트 키가 PC에 등록한 서버와 같은지 확인하세요. '
+                                  '승인한 뒤 비밀번호를 따로 묻습니다.'
+                            : '아래 원문 그대로 이 대상에서 실행됩니다. 원문 전체를 확인하세요. '
+                                  '보이지 않는 문자는 ⟨U+XXXX⟩ 로, 줄바꿈은 ↵ 로 표시합니다.',
+                      ),
+                      const SizedBox(height: 8),
+                      Semantics(
+                        liveRegion: false,
+                        label: '남은 승인 시간 ${left.inSeconds}초',
+                        child: Container(
+                          key: const ValueKey('approval-expiry'),
+                          padding: const EdgeInsets.all(8),
+                          color: left.inSeconds <= 10
+                              ? scheme.errorContainer
+                              : scheme.surfaceContainerHigh,
+                          child: Text(
+                            '만료까지 ${left.inSeconds}초 (${c.expiresAt}) · 시간이 지나면 실행되지 않습니다',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      if (isConnect) hostKey,
+                      field(
+                        '대상',
+                        RevealedText(c.target, style: mono),
+                        key: const ValueKey('approval-target'),
+                      ),
+                      field(
+                        '방',
+                        RevealedText('${widget.roomName} (${c.roomId})'),
+                        key: const ValueKey('approval-room'),
+                      ),
+                      field(
+                        '프로필',
+                        RevealedText(
+                          '${c.profileId} · ${c.profileDigest}',
+                          style: mono,
+                        ),
+                        key: const ValueKey('approval-profile'),
+                      ),
+                      if (!isConnect) hostKey,
+                      field(
+                        '작업 경로 (cwd)',
+                        c.cwd.isEmpty
+                            ? Text(c.kind.isDb ? '없음 (DB)' : '없음', style: mono)
+                            : RevealedText(c.cwd, style: mono),
+                        key: const ValueKey('approval-cwd'),
+                      ),
+                      if (c.keyId != null)
+                        field(
+                          'SSH 키',
+                          RevealedText(c.keyId!, style: mono),
+                          key: const ValueKey('approval-keyid'),
+                        ),
+                      if (!isConnect)
+                        field(
+                          c.kind.isDb ? 'SQL 원문 (전체)' : '명령 원문 (전체)',
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(8),
+                            color: scheme.surfaceContainerHighest,
+                            child: RevealedText(
+                              c.text,
+                              key: const ValueKey('approval-text'),
+                              style: mono,
+                            ),
+                          ),
+                        ),
+                      Text(
+                        '세션 ${c.sessionId} · 세대 ${c.generation} · 요청 ${c.requestId}',
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            if (_moreBelow)
+              Container(
+                key: const ValueKey('approval-more'),
+                width: double.infinity,
+                color: scheme.tertiaryContainer,
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                child: Text(
+                  '▼ 아래에 더 있음 — 끝까지 스크롤해 확인하세요',
+                  style: TextStyle(color: scheme.onTertiaryContainer),
+                ),
+              ),
+            SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        key: const ValueKey('approval-decline'),
+                        onPressed: () => _close(false),
+                        child: const Text('취소 (실행 안 함)'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: FilledButton.icon(
+                        key: const ValueKey('approval-approve'),
+                        onPressed: !_ready || busy || left == Duration.zero
+                            ? null
+                            : _approve,
+                        icon: const Icon(Icons.fingerprint),
+                        label: Text(_ready ? '승인 (생체·기기 인증)' : '내용 확인 중…'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// 방 화면의 승인 상태 한 줄 (시트가 닫힌 뒤 결과).
+String approvalStateLabel(ApprovalPromptState s, String? error) => switch (s) {
+  ApprovalPromptState.waiting => '승인 대기',
+  ApprovalPromptState.signing => '기기 인증 중',
+  ApprovalPromptState.sent => '승인 보냄',
+  ApprovalPromptState.declined => '취소함 (실행 안 됨)',
+  ApprovalPromptState.expired => '승인 시간 만료 (실행 안 됨)',
+  ApprovalPromptState.failed =>
+    '승인 실패${error == null ? '' : ': ${errorLabel(error)}'} (실행 안 됨)',
+  ApprovalPromptState.voided => '무효 (실행 안 됨)',
+};

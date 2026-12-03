@@ -1,0 +1,603 @@
+diff -ruN a/tokio-postgres/Cargo.toml b/tokio-postgres/Cargo.toml
+--- a/tokio-postgres/Cargo.toml
++++ b/tokio-postgres/Cargo.toml
+@@ -139,6 +139,10 @@
+ [dependencies.whoami]
+ version = "2.0.1"
+ 
++# AGETTALK patch (P1): password kept in `Zeroizing`.
++[dependencies.zeroize]
++version = "1.9"
++
+ [dev-dependencies.bit-vec-06]
+ version = "0.6"
+ package = "bit-vec"
+diff -ruN a/tokio-postgres/src/codec.rs b/tokio-postgres/src/codec.rs
+--- a/tokio-postgres/src/codec.rs
++++ b/tokio-postgres/src/codec.rs
+@@ -58,6 +58,9 @@
+         let mut idx = 0;
+         let mut request_complete = false;
+ 
++        // AGETTALK patch (P5): `Header::parse` refuses a length above the tag's limit
++        // (`backend::max_message_len`, 16 MiB for rows) as soon as the header is in, so an
++        // oversized message is never buffered; the error ends the connection.
+         while let Some(header) = backend::Header::parse(&src[idx..])? {
+             let len = header.len() as usize + 1;
+             if src[idx..].len() < len {
+diff -ruN a/tokio-postgres/src/config.rs b/tokio-postgres/src/config.rs
+--- a/tokio-postgres/src/config.rs
++++ b/tokio-postgres/src/config.rs
+@@ -27,6 +27,7 @@
+ use std::time::Duration;
+ use std::{error, fmt, iter, mem};
+ use tokio::io::{AsyncRead, AsyncWrite};
++use zeroize::Zeroizing;
+ 
+ /// Properties required of a session.
+ #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+@@ -218,7 +219,8 @@
+ #[derive(Clone, PartialEq, Eq)]
+ pub struct Config {
+     pub(crate) user: Option<String>,
+-    pub(crate) password: Option<Vec<u8>>,
++    // AGETTALK patch (P1): zeroized on drop and on replacement.
++    pub(crate) password: Option<Zeroizing<Vec<u8>>>,
+     pub(crate) dbname: Option<String>,
+     pub(crate) options: Option<String>,
+     pub(crate) application_name: Option<String>,
+@@ -291,14 +293,14 @@
+     where
+         T: AsRef<[u8]>,
+     {
+-        self.password = Some(password.as_ref().to_vec());
++        self.password = Some(Zeroizing::new(password.as_ref().to_vec()));
+         self
+     }
+ 
+     /// Gets the password to authenticate with, if one has been configured with
+     /// the `password` method.
+     pub fn get_password(&self) -> Option<&[u8]> {
+-        self.password.as_deref()
++        self.password.as_ref().map(|p| p.as_slice())
+     }
+ 
+     /// Sets the name of the database to connect to.
+@@ -747,6 +749,23 @@
+     {
+         connect_raw(stream, tls, true, self).await
+     }
++
++    /// AGETTALK patch (P1): like [`Config::connect_raw`], but the password is **taken out** of
++    /// this configuration before anything is sent, used for this one authentication only and
++    /// zeroized as soon as authentication ends (success or failure). Afterwards
++    /// [`Config::get_password`] is `None`, so the configuration cannot authenticate again.
++    pub async fn connect_raw_once<S, T>(
++        &mut self,
++        stream: S,
++        tls: T,
++    ) -> Result<(Client, Connection<S, T::Stream>), Error>
++    where
++        S: AsyncRead + AsyncWrite + Unpin,
++        T: TlsConnect<S>,
++    {
++        let password = self.password.take();
++        crate::connect_raw::connect_raw_with_password(stream, tls, true, self, password).await
++    }
+ }
+ 
+ impl FromStr for Config {
+diff -ruN a/tokio-postgres/src/connect_raw.rs b/tokio-postgres/src/connect_raw.rs
+--- a/tokio-postgres/src/connect_raw.rs
++++ b/tokio-postgres/src/connect_raw.rs
+@@ -8,7 +8,6 @@
+ use fallible_iterator::FallibleIterator;
+ use futures_channel::mpsc;
+ use futures_util::{Sink, SinkExt, Stream, TryStreamExt};
+-use postgres_protocol::authentication;
+ use postgres_protocol::authentication::sasl;
+ use postgres_protocol::authentication::sasl::ScramSha256;
+ use postgres_protocol::message::backend::{AuthenticationSaslBody, Message};
+@@ -20,6 +19,13 @@
+ use std::task::{Context, Poll, ready};
+ use tokio::io::{AsyncRead, AsyncWrite};
+ use tokio_util::codec::Framed;
++use zeroize::Zeroizing;
++
++/// AGETTALK patch (P5): most `ParameterStatus` messages accepted during startup (PostgreSQL 18
++/// sends about 16), and most distinct parameters a connection keeps afterwards.
++pub(crate) const MAX_PARAMETER_STATUSES: usize = 128;
++/// AGETTALK patch (P5): most notices kept from startup (they are discarded afterwards).
++const MAX_STARTUP_NOTICES: usize = 32;
+ 
+ pub struct StartupStream<S, T> {
+     inner: Framed<MaybeTlsStream<S, T>, PostgresCodec>,
+@@ -89,6 +95,24 @@
+     S: AsyncRead + AsyncWrite + Unpin,
+     T: TlsConnect<S>,
+ {
++    // AGETTALK patch (P1): this attempt authenticates with its own `Zeroizing` copy.
++    let password = config.password.clone();
++    connect_raw_with_password(stream, tls, has_hostname, config, password).await
++}
++
++/// AGETTALK patch (P1): `password` is owned by this attempt and dropped (zeroized) as soon as
++/// authentication ends, before the session parameters are read; every error path drops it too.
++pub(crate) async fn connect_raw_with_password<S, T>(
++    stream: S,
++    tls: T,
++    has_hostname: bool,
++    config: &Config,
++    password: Option<Zeroizing<Vec<u8>>>,
++) -> Result<(Client, Connection<S, T::Stream>), Error>
++where
++    S: AsyncRead + AsyncWrite + Unpin,
++    T: TlsConnect<S>,
++{
+     let stream = connect_tls(
+         stream,
+         config.ssl_mode,
+@@ -110,7 +134,9 @@
+     };
+ 
+     startup(&mut stream, config, &user).await?;
+-    authenticate(&mut stream, config, &user).await?;
++    let auth = authenticate(&mut stream, config, &user, password.as_deref().map(Vec::as_slice)).await;
++    drop(password);
++    auth?;
+     let (process_id, secret_key, parameters) = read_info(&mut stream).await?;
+ 
+     let (sender, receiver) = mpsc::unbounded();
+@@ -156,51 +182,32 @@
+         .map_err(Error::io)
+ }
+ 
++// AGETTALK patch (P2): only SCRAM-SHA-256 (or -PLUS) is accepted. `trust` (no authentication
++// request), `password` (cleartext), `md5` and every other method are refused with
++// `Error::is_auth_method_refused` **before anything is sent**, so the password never leaves in
++// any form other than a SCRAM proof.
+ async fn authenticate<S, T>(
+     stream: &mut StartupStream<S, T>,
+     config: &Config,
+-    user: &str,
++    _user: &str,
++    password: Option<&[u8]>,
+ ) -> Result<(), Error>
+ where
+     S: AsyncRead + AsyncWrite + Unpin,
+     T: TlsStream + Unpin,
+ {
+     match stream.try_next().await.map_err(Error::io)? {
+-        Some(Message::AuthenticationOk) => {
+-            can_skip_channel_binding(config)?;
+-            return Ok(());
+-        }
+-        Some(Message::AuthenticationCleartextPassword) => {
+-            can_skip_channel_binding(config)?;
+-
+-            let pass = config
+-                .password
+-                .as_ref()
+-                .ok_or_else(|| Error::config("password missing".into()))?;
+-
+-            authenticate_password(stream, pass).await?;
+-        }
+-        Some(Message::AuthenticationMd5Password(body)) => {
+-            can_skip_channel_binding(config)?;
+-
+-            let pass = config
+-                .password
+-                .as_ref()
+-                .ok_or_else(|| Error::config("password missing".into()))?;
+-
+-            let output = authentication::md5_hash(user.as_bytes(), pass, body.salt());
+-            authenticate_password(stream, output.as_bytes()).await?;
+-        }
+-        Some(Message::AuthenticationSasl(body)) => {
+-            authenticate_sasl(stream, body, config).await?;
+-        }
+-        Some(Message::AuthenticationKerberosV5)
++        Some(Message::AuthenticationOk)
++        | Some(Message::AuthenticationCleartextPassword)
++        | Some(Message::AuthenticationMd5Password(_))
++        | Some(Message::AuthenticationKerberosV5)
+         | Some(Message::AuthenticationScmCredential)
+         | Some(Message::AuthenticationGss)
+         | Some(Message::AuthenticationSspi) => {
+-            return Err(Error::authentication(
+-                "unsupported authentication method".into(),
+-            ));
++            return Err(Error::auth_method_refused());
++        }
++        Some(Message::AuthenticationSasl(body)) => {
++            authenticate_sasl(stream, body, config, password).await?;
+         }
+         Some(Message::ErrorResponse(body)) => return Err(Error::db(body)),
+         Some(_) => return Err(Error::unexpected_message()),
+@@ -218,42 +225,22 @@
+ fn can_skip_channel_binding(config: &Config) -> Result<(), Error> {
+     match config.channel_binding {
+         config::ChannelBinding::Disable | config::ChannelBinding::Prefer => Ok(()),
+-        config::ChannelBinding::Require => Err(Error::authentication(
+-            "server did not use channel binding".into(),
+-        )),
++        // AGETTALK patch (P6): own error kind, refused before the SASL initial response.
++        config::ChannelBinding::Require => Err(Error::channel_binding_refused()),
+     }
+ }
+ 
+-async fn authenticate_password<S, T>(
+-    stream: &mut StartupStream<S, T>,
+-    password: &[u8],
+-) -> Result<(), Error>
+-where
+-    S: AsyncRead + AsyncWrite + Unpin,
+-    T: AsyncRead + AsyncWrite + Unpin,
+-{
+-    let mut buf = BytesMut::new();
+-    frontend::password_message(password, &mut buf).map_err(Error::encode)?;
+-
+-    stream
+-        .send(FrontendMessage::Raw(buf.freeze()))
+-        .await
+-        .map_err(Error::io)
+-}
+-
+ async fn authenticate_sasl<S, T>(
+     stream: &mut StartupStream<S, T>,
+     body: AuthenticationSaslBody,
+     config: &Config,
++    password: Option<&[u8]>,
+ ) -> Result<(), Error>
+ where
+     S: AsyncRead + AsyncWrite + Unpin,
+     T: TlsStream + Unpin,
+ {
+-    let password = config
+-        .password
+-        .as_ref()
+-        .ok_or_else(|| Error::config("password missing".into()))?;
++    let password = password.ok_or_else(|| Error::config("password missing".into()))?;
+ 
+     let mut has_scram = false;
+     let mut has_scram_plus = false;
+@@ -277,6 +264,11 @@
+     let (channel_binding, mechanism) = if has_scram_plus {
+         match channel_binding {
+             Some(channel_binding) => (channel_binding, sasl::SCRAM_SHA_256_PLUS),
++            // AGETTALK patch (P6): the server offers channel binding; unless it is disabled,
++            // it is used or the connection is refused (no silent `n,,` downgrade).
++            None if config.channel_binding != config::ChannelBinding::Disable => {
++                return Err(Error::channel_binding_refused());
++            }
+             None => (sasl::ChannelBinding::unsupported(), sasl::SCRAM_SHA_256),
+         }
+     } else if has_scram {
+@@ -285,7 +277,8 @@
+             None => (sasl::ChannelBinding::unsupported(), sasl::SCRAM_SHA_256),
+         }
+     } else {
+-        return Err(Error::authentication("unsupported SASL mechanism".into()));
++        // AGETTALK patch (P2): no SCRAM offered: refused before anything is sent.
++        return Err(Error::auth_method_refused());
+     };
+ 
+     if mechanism != sasl::SCRAM_SHA_256_PLUS {
+@@ -343,6 +336,9 @@
+     let mut process_id = 0;
+     let mut secret_key = 0;
+     let mut parameters = HashMap::new();
++    // AGETTALK patch (P5): each `ParameterStatus` is at most 8 KiB (codec limit); their number
++    // and the notices kept for later are bounded too.
++    let mut statuses = 0usize;
+ 
+     loop {
+         match stream.try_next().await.map_err(Error::io)? {
+@@ -351,12 +347,19 @@
+                 secret_key = body.secret_key();
+             }
+             Some(Message::ParameterStatus(body)) => {
++                statuses += 1;
++                if statuses > MAX_PARAMETER_STATUSES {
++                    return Err(Error::unexpected_message());
++                }
+                 parameters.insert(
+                     body.name().map_err(Error::parse)?.to_string(),
+                     body.value().map_err(Error::parse)?.to_string(),
+                 );
+             }
+             Some(msg @ Message::NoticeResponse(_)) => {
++                if stream.delayed.len() >= MAX_STARTUP_NOTICES {
++                    return Err(Error::unexpected_message());
++                }
+                 stream.delayed.push_back(BackendMessage::Async(msg))
+             }
+             Some(Message::ReadyForQuery(_)) => return Ok((process_id, secret_key, parameters)),
+diff -ruN a/tokio-postgres/src/connection.rs b/tokio-postgres/src/connection.rs
+--- a/tokio-postgres/src/connection.rs
++++ b/tokio-postgres/src/connection.rs
+@@ -7,7 +7,7 @@
+ use fallible_iterator::FallibleIterator;
+ use futures_channel::mpsc;
+ use futures_util::{Sink, Stream, StreamExt, stream::FusedStream};
+-use log::{info, trace};
++use log::trace;
+ use postgres_protocol::message::backend::Message;
+ use postgres_protocol::message::frontend;
+ use std::collections::{HashMap, VecDeque};
+@@ -122,8 +122,16 @@
+                     return Ok(Some(AsyncMessage::Notification(notification)));
+                 }
+                 BackendMessage::Async(Message::ParameterStatus(body)) => {
++                    let name = body.name().map_err(Error::parse)?;
++                    // AGETTALK patch (P5): a bounded number of distinct parameters (each
++                    // message is at most 8 KiB); a server inventing more ends the connection.
++                    if !self.parameters.contains_key(name)
++                        && self.parameters.len() >= crate::connect_raw::MAX_PARAMETER_STATUSES
++                    {
++                        return Err(Error::unexpected_message());
++                    }
+                     self.parameters.insert(
+-                        body.name().map_err(Error::parse)?.to_string(),
++                        name.to_string(),
+                         body.value().map_err(Error::parse)?.to_string(),
+                     );
+                     continue;
+@@ -347,8 +355,9 @@
+ 
+     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+         while let Some(message) = ready!(self.poll_message(cx)?) {
+-            if let AsyncMessage::Notice(notice) = message {
+-                info!("{}: {}", notice.severity(), notice.message());
++            // AGETTALK patch (P3): notices carry server text (possibly data); never logged.
++            if let AsyncMessage::Notice(_) = message {
++                trace!("notice discarded");
+             }
+         }
+         Poll::Ready(Ok(()))
+diff -ruN a/tokio-postgres/src/error/mod.rs b/tokio-postgres/src/error/mod.rs
+--- a/tokio-postgres/src/error/mod.rs
++++ b/tokio-postgres/src/error/mod.rs
+@@ -352,6 +352,10 @@
+     Parse,
+     Encode,
+     Authentication,
++    // AGETTALK patch (P2): the server asked for a method other than SCRAM-SHA-256.
++    AuthMethodRefused,
++    // AGETTALK patch (P6): channel binding required but not offered or not computable.
++    ChannelBindingRefused,
+     ConfigParse,
+     Config,
+     RowCount,
+@@ -395,6 +399,8 @@
+             Kind::Parse => fmt.write_str("error parsing response from server"),
+             Kind::Encode => fmt.write_str("error encoding message to server"),
+             Kind::Authentication => fmt.write_str("authentication error"),
++            Kind::AuthMethodRefused => fmt.write_str("authentication method refused"),
++            Kind::ChannelBindingRefused => fmt.write_str("SCRAM channel binding required"),
+             Kind::ConfigParse => fmt.write_str("invalid connection string"),
+             Kind::Config => fmt.write_str("invalid configuration"),
+             Kind::RowCount => fmt.write_str("query returned an unexpected number of rows"),
+@@ -440,6 +446,65 @@
+         Error(Box::new(ErrorInner { kind, cause }))
+     }
+ 
++    /// AGETTALK patch (P2): the server asked for an authentication method other than
++    /// SCRAM-SHA-256 (no authentication, cleartext `password`, `md5`, GSS, SSPI, ...). Nothing
++    /// was sent in reply.
++    pub fn is_auth_method_refused(&self) -> bool {
++        self.0.kind == Kind::AuthMethodRefused
++    }
++
++    /// AGETTALK patch (P2): a TLS negotiation or handshake failure (including "server does not
++    /// support TLS" under `sslmode=require`).
++    pub fn is_tls(&self) -> bool {
++        self.0.kind == Kind::Tls
++    }
++
++    pub(crate) fn auth_method_refused() -> Error {
++        Error::new(Kind::AuthMethodRefused, None)
++    }
++
++    /// AGETTALK patch (P6): channel binding was required (`channel_binding=require`, or the
++    /// server offered `SCRAM-SHA-256-PLUS`) but cannot be used: the server did not offer
++    /// `SCRAM-SHA-256-PLUS`, or the TLS stream has no `tls-server-end-point` data. Refused
++    /// before the SASL initial response was sent.
++    pub fn is_channel_binding_refused(&self) -> bool {
++        self.0.kind == Kind::ChannelBindingRefused
++    }
++
++    pub(crate) fn channel_binding_refused() -> Error {
++        Error::new(Kind::ChannelBindingRefused, None)
++    }
++
++    /// AGETTALK patch (P6): the SCRAM exchange failed on the client side (server parameters
++    /// refused: nonce, iteration count, salt; or the server signature did not verify).
++    pub fn is_authentication(&self) -> bool {
++        self.0.kind == Kind::Authentication
++    }
++
++    /// AGETTALK patch (P5): the server sent a message above the length limit of its type
++    /// (`postgres_protocol::message::backend::max_message_len`). The connection is closed.
++    pub fn is_message_too_large(&self) -> bool {
++        let mut cur: Option<&(dyn error::Error + 'static)> = self
++            .0
++            .cause
++            .as_deref()
++            .map(|e| e as &(dyn error::Error + 'static));
++        while let Some(e) = cur {
++            if e.is::<postgres_protocol::message::backend::MessageTooLarge>() {
++                return true;
++            }
++            if let Some(io) = e.downcast_ref::<io::Error>()
++                && io.get_ref().is_some_and(|i| {
++                    i.is::<postgres_protocol::message::backend::MessageTooLarge>()
++                })
++            {
++                return true;
++            }
++            cur = e.source();
++        }
++        false
++    }
++
+     pub(crate) fn closed() -> Error {
+         Error::new(Kind::Closed, None)
+     }
+diff -ruN a/tokio-postgres/src/lib.rs b/tokio-postgres/src/lib.rs
+--- a/tokio-postgres/src/lib.rs
++++ b/tokio-postgres/src/lib.rs
+@@ -150,6 +150,13 @@
+ pub use fallible_iterator;
+ use std::sync::Arc;
+ 
++/// AGETTALK patch (P7): whether this build has the `runtime` feature (upstream default: the
++/// driver could then resolve names and open sockets itself). AGETTALK builds without it and
++/// asserts this at compile time (`bridge-remote`, `db::pg`), so feature unification cannot turn
++/// it back on unnoticed.
++#[doc(hidden)]
++pub const AGETTALK_RUNTIME_FEATURE: bool = cfg!(feature = "runtime");
++
+ pub mod binary_copy;
+ mod bind;
+ #[cfg(feature = "runtime")]
+diff -ruN a/tokio-postgres/src/prepare.rs b/tokio-postgres/src/prepare.rs
+--- a/tokio-postgres/src/prepare.rs
++++ b/tokio-postgres/src/prepare.rs
+@@ -119,9 +119,10 @@
+ 
+ fn encode(client: &InnerClient, name: &str, query: &str, types: &[Type]) -> Result<Bytes, Error> {
+     if types.is_empty() {
+-        debug!("preparing query {name}: {query}");
++        // AGETTALK patch (P3): the SQL text is never logged.
++        debug!("preparing query {name}");
+     } else {
+-        debug!("preparing query {name} with types {types:?}: {query}");
++        debug!("preparing query {name} with types {types:?}");
+     }
+ 
+     client.with_buf(|buf| {
+diff -ruN a/tokio-postgres/src/query.rs b/tokio-postgres/src/query.rs
+--- a/tokio-postgres/src/query.rs
++++ b/tokio-postgres/src/query.rs
+@@ -7,29 +7,14 @@
+ use bytes::{Bytes, BytesMut};
+ use fallible_iterator::FallibleIterator;
+ use futures_util::Stream;
+-use log::{Level, debug, log_enabled};
+ use pin_project_lite::pin_project;
+ use postgres_protocol::message::backend::{CommandCompleteBody, Message};
+ use postgres_protocol::message::frontend;
+ use postgres_types::Type;
+-use std::fmt;
+ use std::pin::Pin;
+ use std::sync::Arc;
+ use std::task::{Context, Poll, ready};
+ 
+-struct BorrowToSqlParamsDebug<'a, T>(&'a [T]);
+-
+-impl<T> fmt::Debug for BorrowToSqlParamsDebug<'_, T>
+-where
+-    T: BorrowToSql,
+-{
+-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        f.debug_list()
+-            .entries(self.0.iter().map(|x| x.borrow_to_sql()))
+-            .finish()
+-    }
+-}
+-
+ pub async fn query<P, I>(
+     client: &InnerClient,
+     statement: Statement,
+@@ -40,17 +25,8 @@
+     I: IntoIterator<Item = P>,
+     I::IntoIter: ExactSizeIterator,
+ {
+-    let buf = if log_enabled!(Level::Debug) {
+-        let params = params.into_iter().collect::<Vec<_>>();
+-        debug!(
+-            "executing statement {} with parameters: {:?}",
+-            statement.name(),
+-            BorrowToSqlParamsDebug(params.as_slice()),
+-        );
+-        encode(client, &statement, params)?
+-    } else {
+-        encode(client, &statement, params)?
+-    };
++    // AGETTALK patch (P3): parameter values are never logged.
++    let buf = encode(client, &statement, params)?;
+     let responses = start(client, buf).await?;
+     Ok(RowStream {
+         statement,
+@@ -215,17 +191,8 @@
+     I: IntoIterator<Item = P>,
+     I::IntoIter: ExactSizeIterator,
+ {
+-    let buf = if log_enabled!(Level::Debug) {
+-        let params = params.into_iter().collect::<Vec<_>>();
+-        debug!(
+-            "executing statement {} with parameters: {:?}",
+-            statement.name(),
+-            BorrowToSqlParamsDebug(params.as_slice()),
+-        );
+-        encode(client, &statement, params)?
+-    } else {
+-        encode(client, &statement, params)?
+-    };
++    // AGETTALK patch (P3): parameter values are never logged.
++    let buf = encode(client, &statement, params)?;
+     let mut responses = start(client, buf).await?;
+ 
+     let mut rows = 0;
+diff -ruN a/tokio-postgres/src/simple_query.rs b/tokio-postgres/src/simple_query.rs
+--- a/tokio-postgres/src/simple_query.rs
++++ b/tokio-postgres/src/simple_query.rs
+@@ -6,7 +6,6 @@
+ use bytes::Bytes;
+ use fallible_iterator::FallibleIterator;
+ use futures_util::Stream;
+-use log::debug;
+ use pin_project_lite::pin_project;
+ use postgres_protocol::message::backend::Message;
+ use postgres_protocol::message::frontend;
+@@ -32,8 +31,7 @@
+ }
+ 
+ pub async fn simple_query(client: &InnerClient, query: &str) -> Result<SimpleQueryStream, Error> {
+-    debug!("executing simple query: {query}");
+-
++    // AGETTALK patch (P3): the query text is not logged.
+     let buf = encode(client, query)?;
+     let responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+ 
+@@ -44,8 +42,7 @@
+ }
+ 
+ pub async fn batch_execute(client: &InnerClient, query: &str) -> Result<(), Error> {
+-    debug!("executing statement batch: {query}");
+-
++    // AGETTALK patch (P3): the statement text is not logged.
+     let buf = encode(client, query)?;
+     let mut responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+ 
+diff -ruN a/tokio-postgres/src/tls.rs b/tokio-postgres/src/tls.rs
+--- a/tokio-postgres/src/tls.rs
++++ b/tokio-postgres/src/tls.rs
+@@ -30,6 +30,16 @@
+             tls_server_end_point: Some(tls_server_end_point),
+         }
+     }
++
++    /// AGETTALK patch (P6): `tls-server-end-point` data for the server's leaf certificate (DER),
++    /// hashed as RFC 5929 requires; [`ChannelBinding::none`] if its signature algorithm has no
++    /// defined hash (RSASSA-PSS, Ed25519, ...).
++    pub fn from_server_certificate(cert_der: &[u8]) -> ChannelBinding {
++        ChannelBinding {
++            tls_server_end_point:
++                postgres_protocol::authentication::sasl::tls_server_end_point_hash(cert_der),
++        }
++    }
+ }
+ 
+ /// A constructor of `TlsConnect`ors.

@@ -1,0 +1,371 @@
+# AGETTALK Protocol v1 (draft)
+
+Status: **초안 — G0/G1 구현 기준.** 이 문서가 Bridge(Rust)와 Mobile(Flutter)의 단일 계약이다. Rust 정의는 `crates/bridge-protocol`, Dart 정의는 `apps/mobile/lib/protocol/`에 있으며 둘은 이 문서를 따른다.
+
+## 1. 전송 계층
+
+| 경로 | 용도 | TLS | 클라이언트 인증 |
+|---|---|---|---|
+| Service listener (기본 `0.0.0.0`이 아니라 `127.0.0.1:18443`) | WSS 메시지, HTTPS 파일 | TLS 1.3 only | **mTLS 필수** — 클라이언트 인증서 없으면 handshake 거부 |
+| Pairing listener (임시 포트, PC에서 시작 시에만, 최대 120초) | `POST /pair/v1/csr`, `POST /pair/v1/reveal`, `GET /pair/v1/status/{pairingId}` 만 | TLS 1.3 only, 동일 서버 신원 키 | 없음 (token 기반) — 서비스 라우터와 **별도 Router·별도 rustls ServerConfig** |
+| Admin IPC | GUI/CLI ↔ Daemon | 네트워크 미노출 | OS ACL (Windows Named Pipe DACL = 현재 사용자 SID, Unix socket 0600 + peer UID 확인) |
+
+- TLS 1.2 이하, 평문 HTTP/WS 비활성. TLS session resumption(티켓·stateful) 비활성, 0-RTT 금지 (ADR-0002).
+- 외부 바인드(`0.0.0.0`/`::`)는 Admin IPC를 통한 명시적 사용자 활성화 + G4 게이트 통과 전까지 코드에서 거부.
+
+### 1.1 서버 신원
+
+- `serverKeyFingerprint = "sha256:" + base64url_nopad(SHA-256(SubjectPublicKeyInfo DER))` — 인증서 전체 해시가 아니다.
+- 모바일은 TLS handshake 시 서버 leaf 인증서의 SPKI를 해시해 QR/저장된 pin과 상수 시간 비교한다. 시스템 CA 신뢰나 hostname 검증 결과로 pin 실패를 대체하지 않는다. "모두 허용" 콜백 금지.
+
+### 1.2 기기 인증서
+
+- 발급자: Bridge 로컬 **Device CA** (서버 TLS 키와 분리된 키).
+- Subject CN = `deviceId`(서버 생성 UUIDv4). SAN URI = `urn:agettalk:device:{deviceId}`. EKU = clientAuth only. 유효기간 정책 상수 `DEVICE_CERT_LIFETIME = 90d`, 갱신 창 `14d`.
+- 서버는 CA 체인 검증 후 **추가로** DB에서 deviceId의 등록·폐기·만료·인증서 serial 일치를 확인한다. 같은 CA 발급만으로 허용하지 않는다.
+- 장시간 연결: 서버는 주기적(≤30s) 및 매 명령 처리 시 인증서 `notAfter`와 폐기 상태를 재확인하고, 위반 시 연결을 close code `4401`로 종료한다.
+- (구현 상태) 검사 지점: ① TLS handshake — WebPKI 체인(Device CA, 유효기간, clientAuth EKU) 후 같은 verifier 안에서 principal 형식 + 레지스트리 검사(폐기→`CertificateRevoked`, 미등록/serial 불일치→`AccessDenied` alert). 중간 인증서는 거부. ② 매 HTTP 요청(미들웨어). ③ 매 WS 명령. ④ WS 주기 검사. 폐기·긴급 차단 시 해당 기기의 활성 연결을 클라이언트를 기다리지 않고 끊는다. 보내지 않은 데이터가 없을 때만 close frame(`4401`/`4408`, 종료 시 `1001`)을 최대 500ms 동안 시도하며 도착은 보장하지 않으므로, 클라이언트는 close code 없는 종료도 처리해야 한다. 이미 OS 소켓에 넘어간 데이터는 이후에도 도착할 수 있고, 끊는 순간 실행 중이던 명령 하나의 처리 또는 메시지 하나의 전송 시도 중 하나는 끝날 수 있다. 차단과 관계없이 메시지 하나를 보내는 데 10초가 넘으면 WebSocket을 끊는다. 레지스트리는 Windows에서 암호화된 저장소에 보관하며 재시작 후에도 유지된다(ADR-0004). 검사에는 메모리에 불러온 사본을 쓴다. 저장이 끝나기 전에 중단되면 폐기·차단이 저장되지 않았을 수 있고, 오래된 백업 전체를 복원한 것은 아직 탐지하지 못한다. macOS·Linux 저장소는 미지원이다.
+
+## 2. 페어링
+
+QR payload (JSON, UTF-8):
+
+```json
+{"v":1,"bridgeId":"uuid","serverName":"Home Mac","endpoint":"wss://192.168.0.10:18443/v1/ws",
+ "pairingEndpoint":"https://192.168.0.10:18444","serverKeyFingerprint":"sha256:...",
+ "pairingToken":"base64url(32 bytes CSPRNG)","expiresAt":"RFC3339"}
+```
+
+1. 모바일: QR 파싱 → pairing listener에 TLS 연결 → SPKI pin 검증 **성공 후에만** token 전송.
+   - commitment에는 서버 SPKI 전체가 필요하지만 QR에는 해시만 있다. 그래서 폰은 CSR을 보내기 전에 **HTTP를 보내지 않는 pin 검증 TLS 1.3 연결**을 한 번 맺어 검증된 SPKI를 얻는다. 이후 CSR·reveal 연결의 SPKI도 이 값과 같아야 한다. 서버는 이 연결을 실패로 세지 않고, 연결이 닫히면 자리를 바로 반환해야 한다.
+2. 폰이 새 `clientNonce`(32B CSPRNG)를 만들고 `POST /pair/v1/csr`를 보낸다. body: `{pairingToken, csrDer, deviceName, platform, clientCommitment}`. **`clientNonce`는 보내지 않는다.**
+   - 서버: token 상수시간 비교 + 만료 + 미사용 확인 → **원자적으로 소비해 `awaiting_reveal` 상태로 전환**(재사용 불가). CSR 서명(키 소유 증명) 검증, 키 알고리즘 P-256 강제. CSR subject/extension은 무시(서버가 부여).
+   - 서버는 commitment를 받은 **뒤에** 새 `serverNonce`를 만든다. 응답: `{pairingId, serverNonce}`.
+3. 폰은 `serverNonce`를 받아 고정한 뒤에만 `POST /pair/v1/reveal`을 보낸다. token은 헤더, body: `{pairingId, clientNonce}`. 응답: `{"status":"pending_approval"}`.
+   - 서버는 commitment를 다시 계산해 상수시간으로 비교한다. 다르면 세션을 즉시 닫는다(`401 pairing.commitment_mismatch`). 같은 값의 재전송과 승인·거절 이후의 요청은 §2.1의 표를 따른다.
+   - reveal이 성공하기 전에는 PC에 SAS를 표시하지 않고 PC 승인을 거부한다.
+4. PC에 SAS(§2.1)를 표시한다. 사용자가 이를 **폰에 입력**하고 폰이 자신이 계산한 값과 비교한다. 일치하기 전에는 폰에 코드를 표시하지 않으며 3회 틀리면 중단한다. 일치하면 폰에도 코드를 표시하고, PC 소유자가 이를 확인한 뒤 승인/거절한다(모바일 생체 인증으로 대체 불가).
+5. 모바일 폴링 `GET /pair/v1/status/{pairingId}` (token 헤더) → `awaiting_reveal | pending_approval | approved | rejected`. 승인 시 `{deviceId, certificateDer, caCertDer, serviceEndpoint, permissions}`. 폰은 **코드 일치와 승인이 모두 끝난 뒤에만** 인증서를 저장하고, 승인이 먼저 오면 메모리에만 둔다.
+6. 실패 시도 제한: listener당 5회 실패 시 페어링 세션 종료. 토큰 원문 로그 금지(hash 앞 8자만).
+
+### 2.1 구현 확정 사항 (bridge-security / bridge-daemon, 2026-12-01)
+
+- 인코딩: `pairingToken`, `clientNonce`, `clientCommitment`, `serverNonce` = base64url(no pad) of 32 bytes. `csrDer`, `certificateDer`, `caCertDer` = 표준 base64(패딩 포함). `platform` ∈ `ios|android`.
+- status와 reveal 요청의 token은 HTTP 헤더 `X-Agettalk-Pairing-Token`으로 보낸다(URL/쿼리에 넣지 않음 — 로그 유출 방지).
+- CSR: 서명 알고리즘 `ecdsa-with-SHA256`, 키 `id-ecPublicKey`+`prime256v1`만 허용. CSR의 subject/SAN/EKU/KeyUsage는 모두 무시하고 서버가 CN=SAN URI=deviceId, EKU=clientAuth, KU=digitalSignature, serial=128bit 난수를 부여.
+- 실패 카운트: 승인이 완료되기 전에는(승인 저장 중 포함) 잘못된/형식 오류 token, **이미 소비된 token 재사용**, status·reveal의 token 불일치를 모두 1회 실패로 센다. 5회째에 세션을 종료한다(`410 pairing.locked_out`, 예외는 아래 token 재사용 항목). **승인이 완료된 뒤에는 거부만 하고 세지 않는다.** 이때의 응답은 `401 pairing.unauthorized` 또는 `401 pairing.already_used`이다. 첫 승인 응답 후의 CSR·reveal에는 token을 확인하기 전에 `410 pairing.closed`로 답한다. 승인 후에도 세면 listener에 접근할 수 있는 공격자가 승인된 기기를 철회시킬 수 있기 때문이다.
+- 원자성: token 확인·소비(`Open → AwaitingReveal`)는 한 mutex 안에서 수행. CSR이 무효하면 token은 소비되지 않는다(실패 카운트도 증가하지 않음).
+- 세션/listener 수명: 시작 후 최대 120초(PAIRING_TTL)이며, 벽시계와 단조 시계 중 먼저 끝나는 쪽을 따른다. 제출·PC 승인·결과 응답이 모두 이 안에 끝나야 한다. 거절 결과는 한 번 응답하면 세션을 닫는다. 승인 결과는 첫 응답 후 같은 token과 pairingId로 **최대 2회, 첫 응답부터 30초 안에** 다시 받을 수 있으며 120초 한도는 늘어나지 않는다. 그동안 CSR과 reveal은 `410 pairing.closed`이다. 허용 횟수를 다 쓰거나 시간이 지나면 닫힌다. 긴급 차단, 그 기기의 폐기, 취소, Bridge 종료, 새 페어링 시작 시에도 끝난다. 활성 세션은 새 시작으로 바뀌지 않는다.
+- 정상 종료(만료, 실패 5회, 취소 포함) 시 새 연결을 받지 않고, 진행 중인 요청에만 최대 2초를 준다. 유휴 연결과 진행 중인 TLS handshake는 바로 닫는다. 긴급 차단, 그 기기의 폐기, Bridge 종료 시에는 모든 페어링 연결을 즉시 끊는다. 폰에는 연결 오류나 `410`이 보일 수 있다.
+- 승인할 때 서명이 끝나면 세션이 열려 있고 만료되지 않았으며 같은 승인이 진행 중인지 다시 확인한다. 아니면 등록하거나 승인 감사 기록을 남기지 않는다. 확인한 뒤 세션이 끝나면 등록을 철회한다.
+- 연결을 끊은 뒤에는 새 ping·pong·hello·응답을 시작하지 않는다(보내지 않은 데이터가 없을 때의 close frame 1개는 예외). 끊는 순간 실행 중이던 명령 하나의 처리 또는 메시지 하나의 전송 시도 중 **하나만** 끝날 수 있다.
+- 승인됐지만 인증서를 담은 응답을 한 번도 만들지 않고 세션이 끝나면 Bridge는 그 등록을 폐기한다. **응답을 만들었다는 것은 폰이 받았다는 뜻이 아니다.** 응답이 유실되고 다시 받지 못하면 등록이 활성 상태로 남으므로, PC에서 확인하고 폐기해야 한다.
+- `LP(x)` = u32 big-endian 바이트 길이 || x. `bridgeId`는 소문자 UUID의 UTF-8 바이트(대문자가 있는 QR은 거부), SPKI는 DER, nonce는 원시 32바이트.
+- `clientCommitment = SHA-256(LP("agettalk-commit-v1") || LP(bridgeId) || LP(serverSPKI) || LP(deviceSPKI) || LP(clientNonce))`
+- `SAS = decimal6(SHA-256(LP("agettalk-sas-v2") || LP(bridgeId) || LP(serverSPKI) || LP(deviceSPKI) || LP(clientNonce) || LP(serverNonce)))`, `decimal6(h) = format("{:06}", u64_be(h[0..8]) mod 1_000_000)`. v1은 ADR-0006의 공격 때문에 폐기했으며 fallback은 없다.
+- reveal 응답(token·pairingId·본문이 올바를 때). ACK = `200 {"status":"pending_approval"}`이며 **reveal을 받았다는 뜻일 뿐**이다. 진행 상태는 status로만 알린다.
+
+  | 세션 상태 | commitment와 맞는 값 | 다른 값 (모두 `401 pairing.commitment_mismatch`) |
+  |---|---|---|
+  | awaiting_reveal | ACK, 승인 대기로 전환 | 세션 닫음 |
+  | 승인 대기 | ACK, 변화 없음 | 세션 닫음 |
+  | 승인 저장 중 | ACK, 변화 없음 | 세션 닫음. 이미 저장된 등록은 철회하고 소유자에게 오류를 알림 |
+  | 승인됨(첫 승인 응답 전) | ACK, 변화 없음 | **세션 유지**. 닫으면 승인된 기기가 철회되기 때문이다. 실패로 세지 않음 |
+  | 승인 응답 후 | `410 pairing.closed` | 왼쪽과 같음 |
+  | reveal 후 거절됨 | ACK, 변화 없음 | 세션 닫음 |
+  | reveal 전 거절됨 | `410 pairing.closed`. status는 계속 `rejected` | 세션 닫음 |
+  | 닫힘 / 실패 5회 | `410 pairing.closed` / `410 pairing.locked_out` | 왼쪽과 같음 |
+
+- reveal의 잘못된 token은 `401 pairing.unauthorized`(실패로 셈), 잘못된 pairingId는 `404 pairing.not_found`(세지 않음), 잘못된 본문은 `400 proto.invalid`(상태 변화 없음)다. 요청 시간 초과는 `408 pairing.timeout`이다. 413, 405, 없는 경로의 404는 표준 오류 본문을 보장하지 않는다.
+- 5번째 실패로 세션이 닫힌다. 그 요청이 소비된 token 재사용이면 응답은 `401 pairing.already_used`이고, 다음 요청부터 `410 pairing.locked_out`이다.
+- QR host: IP 주소, 또는 밑줄이 없고 마지막 label이 영문자로 시작하는 호스트 이름. zone ID, 끝의 점, 미지정 주소는 허용하지 않는다.
+- QR의 `serverName`은 §9의 이름 규칙을 지키고 UTF-8로 256바이트 이하여야 한다.
+- reveal 응답을 받지 못해도 폰은 다시 보내지 않고 페어링을 중단하며, PC에 기기가 등록되었을 수 있다고 안내한다. 서버의 같은 값 재전송 처리는 방어용이다.
+- QR의 URL에는 항상 명시적 포트를 쓰고, IPv6 주소는 대괄호로 감싼다.
+- HTTP 오류 본문 `{"error": code}`: `401 pairing.unauthorized`, `401 pairing.already_used`, `401 pairing.commitment_mismatch`, `503 emergency.locked`, `410 pairing.locked_out`, `410 pairing.closed`, `400 proto.invalid`, `404 pairing.not_found`. 본문 최대 16 KiB, JSON 깊이 ≤ 4.
+- Pairing listener의 Router에는 `/pair/v1/csr`, `/pair/v1/reveal`, `/pair/v1/status/{pairingId}` 외 라우트가 없다(나머지 404, WS 업그레이드 불가).
+
+## 3. Envelope (WSS 텍스트 프레임, JSON)
+
+```json
+{"protocolVersion":1,"eventId":"uuid","type":"message.send","roomId":"uuid","sessionId":"uuid",
+ "clientRequestId":"uuid","sequence":null,"timestamp":"RFC3339","payload":{}}
+```
+
+- 서버→클라이언트 이벤트: `sequence` = **브릿지 단위 단조 증가 u64 커서**(서버만 할당).
+- 클라이언트→서버 명령: `sequence` 무시(신뢰하지 않음), `clientRequestId` 로 (deviceId, clientRequestId) 중복 제거(24h 보존).
+- `deviceId`는 envelope/payload에 존재해도 **TLS principal과 다르면 거부** (`auth.principal_mismatch`).
+- 제한(상수, `bridge-protocol::limits`): 프레임 ≤ 256 KiB, JSON 깊이 ≤ 16, 문자열 필드 ≤ 64 KiB(메시지 본문) / 256 B(ID·type), 알 수 없는 필드 거부(`deny_unknown_fields`), 알 수 없는 type 거부.
+- (구현 확정) envelope에 선택 필드 `deviceId`를 허용한다 — `deny_unknown_fields` 때문에 이 필드가 없으면 principal 불일치가 `proto.invalid`로만 처리되어 `auth.principal_mismatch`를 구분할 수 없기 때문. 값은 주장일 뿐이며 TLS principal과 다르면 거부한다. `approval.response` payload의 선택 `deviceId`(요청서 §14.2 예시)도 동일 규칙.
+- (구현 확정) 모든 클라이언트 명령에 `clientRequestId`가 **필수**다(없으면 `proto.invalid`). 기기별 보존 상한 10,000개, 상한 초과 시 오래된 ID를 잊지 않고 `rate.limited`로 거부(fail closed).
+- (구현 확정) ID류 필드(eventId, roomId, sessionId, clientRequestId, deviceId, requestId, optionId, actionDigest, op, target) 문자 집합: `[A-Za-z0-9-_.:+/=]`, 1..256 바이트. 텍스트 프레임만 허용, binary 프레임은 `proto.invalid`. 프레임이 256 KiB를 넘으면 WebSocket 계층에서 연결이 종료된다.
+- 서버는 매 명령마다 레지스트리(등록·폐기·serial)와 인증서 `notAfter`를 재확인하고, 실패 시 `4401`로 닫는다.
+
+### 3.1 메시지 타입 (클라이언트 → 서버)
+
+| type | payload | 권한 |
+|---|---|---|
+| `sync.request` | `{afterSequence}` | 연결된 기기 |
+| `room.list` | `{}` | 기기가 접근 가능한 방만 반환 |
+| `room.create` | §10.2 `{profileId, name, strict?}` (S5-2부터. 예전 `{name, profileId, cwd?}`는 없어짐) | `room.create` |
+| `message.send` | `{text}` → 해당 방 PTY 입력 (control lease 보유 시) | `room.write` |
+| `lease.acquire` / `lease.release` | `{}` | `room.write` |
+| `approval.response` | `{requestId, selectedOptionId, actionDigest}` | `room.approve` |
+| `interaction.input` | `{interactionId, optionId}` 또는 `{interactionId, text}` (Detected — 수동 입력) | `room.write` |
+| `control.challenge.request` / `control.signed` | §5 | 작업별 |
+
+### 3.2 서버 → 클라이언트
+
+`message.output`(source=`cli`, 정제된 텍스트/스냅샷), `room.state`, `approval.request`, `approval.resolved`, `interaction.detected`, `session.ended`, `error`, `sync.snapshot`, `sync.complete`.
+
+(구현 추가) `hello` — WS 연결 직후 1회: `{deviceId, bridgeId, protocolVersion, sequence, permissions}`. `room.list.result` — `room.list` 응답 `{rooms: [...]}`. `error` payload = `{code, message}`이며 요청의 `clientRequestId`를 echo한다. `approval.resolved` payload = `{requestId, state, delivered}`.
+
+**현재 빌드의 명령 활성 상태:** `sync.request`, `room.list`, `approval.response`와 §10의 SSH·DB 방 명령(S5-2, §10.8)을 처리한다. `message.send`, `lease.*`, `interaction.input`, `control.*`는 G2/G3 게이트 전이므로 `proto.not_implemented`로 거부한다(원격 CLI 실행 경로 없음). `approval.response`는 승인 상태 기계까지만 연결되어 있고 PTY 전달은 연결되지 않았다(`delivered:false`).
+
+- CLI 출력은 **항상 `message.output` payload 안의 데이터**다. CLI가 출력한 JSON/텍스트는 다른 type으로 승격되지 않는다.
+- `message.output.text`는 ANSI 제거·제어문자 제거된 문자열. OSC 52, OSC 8 자동 열기, HTML 미전송. 모바일 Markdown 렌더러는 raw HTML·자동 링크 실행 비활성.
+
+## 4. 승인
+
+`approval.request`:
+
+```json
+{"requestId":"uuid","roomId":"uuid","sessionId":"uuid","generation":3,"source":"bridge|cli_adapter|pty_detected",
+ "verificationLevel":"verified|detected","title":"...","rawExcerpt":"...","actionDigest":"sha256:...",
+ "options":[{"id":"once","label":"이번만 허용"},{"id":"deny","label":"거절"}],"expiresAt":"RFC3339"}
+```
+
+- `actionDigest = sha256(canonical JSON of {roomId, sessionId, generation, source, title, rawExcerpt, options})`.
+  - (구현 확정) 표기: `"sha256:" + lowercase hex(64자)`. canonical JSON = 모든 객체 키를 사전순 정렬, 공백 없음, serde_json 문자열 escape, `generation`은 정수, `source`는 `bridge|cli_adapter|pty_detected`, `options`는 `[{id,label}]` 배열(순서 유지). 모바일은 이 값을 계산하지 않고 받은 값을 그대로 echo한다.
+  - `source=pty_detected`이면서 `verificationLevel=verified`인 요청은 서버가 생성 자체를 거부한다.
+- `verified`는 Bridge 자체 통제 계층(프로필 승인, 파일 전송, 시스템 제어) 또는 PTY 밖 신뢰 채널을 통한 구조화 어댑터 이벤트에만 부여. PTY 출력 기반은 항상 `detected`.
+- 서버 검사(모두 통과해야 1회 소비): requestId 존재, 상태 `pending`, roomId/sessionId/generation 현재값 일치, `actionDigest` 일치, 미만료, 기기 권한 `room.approve`, `selectedOptionId ∈ options`, 원자적 CAS `pending → consumed`.
+- 입력 바이트 매핑은 서버가 보유(`optionId → bytes`); 클라이언트 문자열 미사용.
+- 결과 상태: `consumed → delivered`(PTY write 성공) / `delivery_unknown`(crash 경계) — 자동 재전송 없음. `stale`(프로세스 종료/generation 변경), `expired`.
+
+## 5. 중요 작업 서명 (기기 키)
+
+`control.challenge.request {op, target}` → 서버 `{challengeId, nonce, expiresAt, digest}`; 클라이언트는 `sign_p256(SHA-256("agettalk-ctl-v1"||bridgeId||op||target||digest||nonce||expiresAt))` 로 `control.signed {challengeId, signature}`. 서버는 해당 기기 인증서 공개키로 검증하고 nonce 1회 소비.
+PC 직접 승인이 필요한 작업(새 기기·새 프로필·Full Access 활성)은 이 경로로 대체 불가.
+
+## 6. 동기화
+
+- 재접속: `sync.request {afterSequence: hwm}` → 서버는 접근 권한 있는 방의 이벤트를 `hwm+1..current` 순서대로 replay 후 `sync.complete {sequence}` → live. 보존 범위 밖이면 `sync.snapshot` 후 진행.
+- 방 접근권한이 박탈된 방의 이벤트는 replay에서 제외.
+
+## 7. 오류 코드
+
+`auth.*`(principal_mismatch, revoked, expired, required — HTTP 401 서비스 미들웨어), `perm.denied`, `proto.invalid`, `proto.too_large`, `proto.unknown_type`, `proto.duplicate`(구현 추가: clientRequestId 중복), `proto.not_implemented`(구현 추가: 게이트 미통과로 비활성화된 명령), `rate.limited`, `approval.{not_found,expired,stale,digest_mismatch,already_consumed,invalid_option}`, `room.{not_found,input_locked}`, `lease.not_held`, `emergency.locked`.
+
+Bridge 종료 시 WebSocket은 `1001`로 닫는다.
+
+WS close codes: `4401` 인증 실패/폐기/만료, `4403` 권한, `4408` 긴급 차단, `4413` 너무 큼, `4429` rate limit.
+
+## 8. 파일 전송 (HTTPS, mTLS)
+
+`POST /files/v1/uploads` → `{uploadId}`; `PUT /files/v1/uploads/{id}/chunks/{n}`; `POST .../commit {sha256, size, overwrite:false}`. Staging 디렉터리 → 해시 검증 → 기본 덮어쓰기 거부 → atomic rename. 다운로드는 방 허용 루트 내부 경로만, OS별 no-follow open 후 handle 기반 경계 재검증.
+
+## 9. 구현 확정 사항 (2026-12-01, Rust ↔ Dart 정렬)
+
+- QR `endpoint`는 WSS 경로를 포함한다(`wss://host:port/v1/ws`). `pairingEndpoint`는 경로 없음.
+- 페어링 HTTP 500 응답 본문: `{"error":"internal"}` (상세 정보 미노출).
+- 교차 언어 테스트 벡터(ADR-0006): bridgeId `00000000-0000-4000-8000-000000000001`, serverSPKI `b"server-spki"`, deviceSPKI `b"device-spki"`, clientNonce `[0x01;32]`, serverNonce `[0x02;32]` → commitment `sybgeWj4xqIV8GDvzVz8VDSb8cG4qvaNp0QyInEN6R0` (hex `b326e07968f8c6a215f060efcd5cfc54349bf1c1b8aaf68da7443222710de91d`), SAS `510148`.
+- 미정: `message.output` 정식 타입(Rust 미정의, Dart는 `{source:"cli", text}` 가정), `room.list.result`의 room 항목 형태, `approval.resolved`·`sync.complete` Dart 모델 — Phase 2에서 확정.
+- 이름 규칙: 사용자가 정하는 이름(기기 이름 `deviceName`, 방 이름 `room.create.name`)은 trim(Unicode White_Space) 후 비어 있지 않아야 하고, 제어 문자·보이지 않는/방향 전환 서식 문자(`is_forbidden_display_char`)와 이모지를 포함할 수 없다(ZWJ 시퀀스만이 아니라 이모지 전체 금지). 이모지 범위: U+20E3, U+2300–23FF, U+25FD–25FE, U+2600–27BF, U+2B00–2BFF, U+FE00–FE0F, U+1F000–1FAFF, U+1FC00–1FFFD, U+E0000–E007F. 길이 제한(256바이트)은 별도. **파일 이름은 이 규칙에서 제외**되며 `sanitize_filename` 동작은 그대로다. 구현: Rust `bridge-protocol::text::is_valid_name`, Dart `lib/protocol/name_rules.dart` `isValidName` (동일 테스트 벡터).
+
+## 10. SSH·DB 방 (초안, rooms.v1 — S1)
+
+Status: **초안 — S5-2부터 daemon에 연결됨(§10.8).** Rust 정의: `crates/bridge-rooms` (`wire.rs` 메시지, `profile.rs` 접속 프로필, `challenge.rs` 서명, `lifecycle.rs` 타이머, `command.rs` 상태 기계, `room.rs`·`acl.rs` 모델). 설계: `docs/design/ssh-db-rooms-and-mobile.md`. 소유자 결정: 승인은 허용 목록 밖의 명령에만 필요하고(D1), 생체 인증이 안 되면 OS 기기 PIN으로 대신할 수 있다. **접속 대상은 PC에서만 등록한다(2026-12-02, §10.7).**
+
+### 10.1 공통
+
+- envelope은 §3 그대로(`protocolVersion` 1). `hello.capabilities`에 `rooms.v1`, `ssh.v1`, `db.v1`, `approve.v1`을 추가한다(S5). 모든 새 이벤트 payload에는 `"v":1`이 들어간다.
+- 모든 payload는 `deny_unknown_fields`이며, ID 필드는 §3의 ID 규칙을 따른다. 방이 정해지는 명령은 payload에 `roomId`를 넣는다. envelope에도 `roomId`가 있으면 둘이 같아야 한다(S5에서 확인).
+- **중복 키 거부:** 프레임 안의 어떤 객체(envelope, payload, 중첩 객체)든 같은 키가 두 번 나오면(escape를 풀어서 비교, `"a"`와 `"a"`은 같은 키) `proto.invalid`다. `bridge_rooms::wire::parse_room_command`가 원본 프레임 바이트로 먼저 검사한다. (`bridge-protocol`의 `parse_client_frame`은 아직 이 검사를 하지 않는다. serde_json은 마지막 값을 쓴다.)
+- **`clientRequestId`:** 방 명령의 중복 제거 키 `(deviceId, clientRequestId)`에서 `clientRequestId`는 **envelope의 `clientRequestId` 필드** 값이다(§3, 필수). payload에는 이 필드가 없다. `deviceId`는 TLS principal이다.
+- 원격 출력과 결과는 sync replay 대상이 아니고 저장하지 않는다. 재부착하면 빠진 구간을 `stream.gap`으로 알린다.
+- §3.1의 기존 `room.create {name, profileId, cwd?}`는 S5에서 아래 `{profileId, name, strict?}`로 바뀐다(`cwd` 없음).
+
+### 10.2 클라이언트 → 서버
+
+| type | payload | 권한 |
+|---|---|---|
+| `room.create` | `{profileId, name, strict?}`. `profileId`는 PC에 등록되고 사용 중인 접속 프로필(§10.7)이어야 하며, 없거나 비활성이면 `profile.not_found`다. **host, port, user, database, tunnel, authMethod, keyId, readOnly, kind, envLabel 필드는 없고, 보내면 알 수 없는 필드로 `proto.invalid`다.** 방 종류·대상·인증 방식·읽기 전용 여부는 모두 프로필에서 온다. `strict`(기본 false)는 승인을 더 요구하는 쪽으로만 작동한다. `name`은 §9 이름 규칙. 비밀 필드는 없다 | 기기 `room.create`. 만든 기기만 방의 모든 권한을 갖는다 |
+| `room.delete` · `room.attach` · `room.disconnect` · `room.connect` | `{roomId}` | 방 ACL(`connect`는 `connect`). `room.delete`는 **방을 만든 기기만**(다른 기기·모르는 방은 똑같이 `perm.denied`) |
+| `secret.submit` | `{attemptId, field, value}`. `value`는 1 KiB 이하다. 디코드된 `value` 문자열 버퍼 하나를 다른 필드 검사 전에 zeroize 저장소로 **옮기고**(복사 아님) 모든 경로에서 drop할 때 지운다. envelope을 읽은 직후 payload는 프레임 객체로 옮겨지고, 그 객체는 `secret.submit`이면 drop할 때 payload의 모든 문자열을 0으로 덮는다. 그래서 envelope 검사, principal 확인, `clientRequestId` 중복 제거, 프레임 속도 제한, 중복 키 검사 등 **어느 단계에서 거부되어도** 값 버퍼는 지워진다. **지우지 않는 것:** envelope 파싱이 실패할 때 serde_json이 만든 부분 값, 원본 WebSocket 프레임 바이트, TLS·WS 스택 내부 버퍼, JSON 문자열에 escape가 있을 때 serde_json이 쓰는 임시 버퍼. S5는 자기가 가진 프레임 버퍼를 디코드 후 지우고, 이 type의 프레임은 로그에 남기지 않는다 | **그 연결 시도(`attemptId`)를 시작한 기기만**(다르면 `perm.denied`, 값 폐기). 시도마다 **한 번만** 쓴다: `(attemptId, field)`의 첫 값만 인증 1회에 쓰고 버리며, 반복은 거부한다. 인증 실패 후에는 새 시도가 필요하다(S5) |
+| `input.submit` | `{roomId, mode:"query"/"direct", text}`. `text`는 1 B 이상 16 KiB 이하다. `mode`는 주장일 뿐이며, Bridge가 다시 판별해 다르면 `proto.invalid`(S2). 로그·`Debug` 출력에는 `text` 대신 길이만 남긴다 | `query` / `exec` |
+| `approval.sign` | `{challengeId, signature}`. `signature`는 표준 base64(패딩 필수, 정규형)로 96자 이하이고, DER로 72 B 이하다 | 그 challenge의 기기 |
+| `command.cancel` · `log.stop` · `session.keepalive` | `{roomId, requestId?}` | 방 ACL. `log.stop`은 `query` 권한이 있는 **세션 소유 기기**만(§10.10) |
+| `approvalKey.enroll` | `{spkiDer, popSignature}`. 둘 다 표준 base64이고 SPKI는 정확히 91 B(아래 형식)다 → `approvalKey.pending` | 연결된 기기 |
+| `profile.list` | `{}`. 필드가 없고, 보내면 `proto.invalid`다. 답은 `profile.list.result`(§10.5). 같은 기기 재확인과 방 프레임 속도 제한(§10.5)을 다른 방 메시지와 똑같이 거친다 | 기기 `room.create`. 없으면 `perm.denied` |
+
+### 10.3 승인 키와 challenge 서명 (approve-v1)
+
+- **키:** ECDSA P-256. Android는 Keystore(StrongBox→TEE), iOS는 Secure Enclave를 쓰며 사용자 인증(생체 또는 OS 기기 PIN)이 있어야 쓸 수 있다. 등록 형식은 DER SubjectPublicKeyInfo 91 B이며, `3059301306072a8648ce3d020106082a8648ce3d030107034200` 뒤에 비압축 점 `04‖X‖Y`(65 B)가 온다. 압축 점, 다른 곡선, 다른 길이는 거부한다.
+- **서명:** ASN.1 DER `ECDSA-Sig-Value`이며, 아래 서명 입력에 SHA-256을 **한 번만** 적용한다(Android `SHA256withECDSA`, iOS `.ecdsaSignatureMessageX962SHA256`). Bridge는 ring `ECDSA_P256_SHA256_ASN1`으로 검증한다. 미리 해시해서 넘기지 않는다.
+- **서명 입력:** `LP(x)`는 §2.1과 같다. 문자열은 `approval.challenge`에 온 값 그대로의 UTF-8이다.
+  `LP("agettalk-approve-v1") ‖ LP(bridgeId) ‖ LP(deviceId) ‖ LP(challengeId) ‖ LP(requestId) ‖ LP(kind) ‖ LP(roomId) ‖ LP(sessionId) ‖ LP(u64be(generation)) ‖ LP(target) ‖ LP(profileId) ‖ LP(profileDigest 32 B) ‖ LP(cwd) ‖ LP(keyId 또는 빈 값) ‖ LP(hostKey 또는 빈 값) ‖ LP(SHA-256(text) 32 B) ‖ LP(nonce 32 B) ‖ LP(expiresAt)`
+  - `kind`는 `ssh.connect` / `ssh.exec` / `db.connect` / `db.query`다. 연결 승인에서 `text`는 빈 문자열이다. DB의 `cwd`도 빈 문자열이다. `nonce`는 wire의 base64url(패딩 없음)을 디코드한 원시 32 B다. `expiresAt`은 wire 문자열 그대로이며 형식은 항상 `YYYY-MM-DDTHH:MM:SS.mmmZ`다.
+  - `hostKey`(2026-12-03, S5-2 리뷰)는 그 세션이 PC의 신뢰 목록으로 확인한 SSH 호스트 키의 OpenSSH 지문(`SHA256:` + base64 43자) 그대로다. SSH 방은 그 서버, 터널을 쓰는 DB 방은 터널 경유지의 키이며, 터널 없는 DB 방은 빈 값이다(`approval.challenge`에 `hostKey`가 없다). 연결 승인과 명령 승인 모두 같은 세션의 값을 묶는다. 폰은 승인 화면에 지문을 보여 준다.
+  - `profileDigest`는 wire의 `sha256:` + 소문자 hex를 디코드한 원시 32 B다. 폰에게는 불투명한 값이며, Bridge가 프로필 전체 내용(대상, DB, **터널 경유지**, **authMethod**, keyId, **readOnly**, 등록 로그, envLabel)으로 계산한다(§10.7).
+  - 네이티브는 `SHA-256(text) == textDigest`를 확인하고, OS 프롬프트에 kind·target·원문 앞부분을 보여 준 뒤 필드로 직접 입력을 조립한다. 임의 바이트는 서명하지 않는다.
+- **Bridge 검사:** 모두 통과해야 하고, 실패하면 실행하지 않는다. 순서가 중요하다.
+  1. challenge가 있고 **그 challenge의 `deviceId`가 TLS principal과 같다.** 다른 기기가 보낸 것은 `approval.not_found`이며 challenge를 **소비하지 않는다**(다른 기기가 태우거나 존재를 알 수 없다).
+  2. 아직 쓰지 않았다(`approval.already_consumed`). **여기부터는 첫 `approval.sign`이 성공하든 실패하든 그 challenge를 소비한다.**
+  3. 30초 안이다. 시간은 단조 시계로 잰다(아래 suspend 규칙도 적용).
+  4. 그 기기의 승인 키가 **PC 승인 상태**다(`pending`·`disabled`면 `approval.key_not_enrolled`).
+  5. 서명이 맞는다.
+  6. 바인딩한 모든 필드(bridgeId, deviceId, requestId, kind, roomId, sessionId, generation, target, profileId, profileDigest, cwd, keyId, textDigest)가 지금 값과 같다.
+  7. 프로필이 지금도 사용 중이고 digest가 같다. 발급 뒤 프로필이 수정되거나 비활성화되면 `approval.stale`이다.
+  8. 방 ACL에 `exec`(실행)이나 `connect`(연결) 권한이 있다.
+- **상한:** 기기당 4개, Bridge 전체 64개. 기기당 개수에는 대기 중인 것과 **실패한 서명으로 소비된 것**을 그 만료 시각까지 함께 센다. 성공한 것은 바로 빠지고, 재사용을 `already_consumed`로 답하기 위한 기록만 만료 시각까지 남는다. 그래서 한 기기는 전체 64개 중 4개보다 많이 차지할 수 없다. 또 10분 안에 서명 실패(만료 제외)가 8번이면 그 기기에는 새 challenge를 발급하지 않는다(`rate.limited`).
+- 방이나 세션이 끝나거나, 기기가 폐기되거나, 키가 바뀌거나, 프로필이 수정·비활성화되면 그 challenge는 무효가 된다.
+- **Suspend:** 두 검사 사이에 벽시계가 단조 시계보다 15초 넘게 더 가면(PC 절전 등) 모든 challenge를 만료시키고 원격 세션을 닫는다(`session.ended` reason `suspended`). 벽시계가 앞으로 튀는 경우(NTP 보정)도 같게 다루며, 이 규칙은 무엇도 늘리지 않는다.
+- **승인 키 등록:** `popSignature`는 `LP("agettalk-approve-enroll-v1") ‖ LP(bridgeId) ‖ LP(deviceId) ‖ LP(spkiDer)`에 대한 서명이다. 검증되면 `pending`으로 저장하고 `approvalKey.pending{enrollmentId, serverNonce, fingerprint}`를 보낸다. `serverNonce`는 키를 받은 **뒤에** 만든 32 B다. PC와 폰이 함께 보여 주는 6자리 코드는 `decimal6(SHA-256(LP("agettalk-approve-code-v1") ‖ LP(bridgeId) ‖ LP(deviceId) ‖ LP(spkiDer) ‖ LP(serverNonce)))`이고, `decimal6`은 §2.1과 같다. 소유자가 PC에서 대조해 승인해야 키가 `approved`가 된다. `fingerprint`는 `sha256:` 뒤에 base64url(SHA-256(SPKI))을 붙인 값이다.
+- **교차 언어 벡터:** 아래 입력을 쓴다.
+  - bridgeId `00000000-0000-4000-8000-000000000001`, deviceId `dev-a`, challengeId `ch-00112233445566778899aabbccddeeff`, requestId `req-1`
+  - kind `ssh.exec`, roomId `room-1`, sessionId `sess-1`, generation 3
+  - target `support@host.example:22`, profileId `prof-1`, profileDigest `[0x02;32]`, cwd `/home/test`, keyId 없음, hostKey `SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE`(`[0x01;32]`의 base64, 패딩 없음), text `rm -rf /tmp/x`
+  - nonce `[0x01;32]`, expiresAt `2026-12-02T00:00:30.000Z`
+
+  결과는 다음과 같다.
+  - textDigest: `sha256:56e9568a063f756214288981d1d1a7eaa6bf8feb375c6e4c64a6843deadabc6e`
+  - 서명 입력: 409 B (hostKey를 묶기 전에는 355 B)
+  - SHA-256(서명 입력): `b007008d769d5a7b7fdb504e42fa8127452917d4a11563c75ef44c3cf440b315`
+
+### 10.4 세션 수명과 명령 상태
+
+- 원격 세션은 `idle → hostkey_check → awaiting_approval → awaiting_secret → authenticating → connected ⇄ detached → closed`로 진행한다.
+  - 연결 전 각 단계는 2분 안에 끝나야 한다.
+  - 인증에 실패하면 `idle`로 돌아가며 비밀을 다시 쓰지 않는다.
+  - 마지막 사용자 조작에서 10분이 지나거나, 연결 성공에서 60분이 지나면(갱신 불가) 닫힌다. 만료 1분 전에 `session.expiring`을 보낸다.
+  - `detached`에서 2분 안에 소유 기기가 `room.attach`하지 않으면 닫힌다. 재부착은 idle을 되돌리지 않는다.
+  - 사용자 조작으로 세는 것은 **세션 소유 기기**가 보낸 `input.submit`(디코드와 ACL 검사를 통과한 것), `session.keepalive`, 그리고 **검증에 성공한** `approval.sign`(같은 방·세션·generation의 승인)뿐이다. 다른 기기(PC가 방 권한을 준 기기 포함)가 보낸 것, 거부되거나 디코드되지 않은 프레임, 실패한 서명, 출력, 로그 증가, heartbeat, polling, sync는 세지 않는다.
+  - 기기는 값을 보낼 수 없고, PC 정책은 값을 낮추기만 할 수 있다. 0인 값은 설정 오류로 거부한다.
+  - suspend가 감지되면 닫힌다(§10.3).
+- 명령은 `prepared → authorized`(자동 허용) 또는 `prepared → awaiting_auth → authorized`를 거쳐 `executing → completed / failed / cancelled / unknown`으로 끝난다. `rejected`(정책·권한·감사 실패, 실행 원문 불일치)와 `expired`도 있다.
+  - 원격 세션마다 진행 중인 명령은 1개뿐이고 큐는 없다(`room.busy`).
+  - `prepared`는 30초 안에 분류(자동 허용 또는 승인 요청)되어야 하며, 아니면 `expired`다.
+  - `(deviceId, clientRequestId)`가 중복되고 원문이 같으면 기존 requestId와 상태를 돌려주고 새로 실행하지 않는다. **원문이 다르면 `command.duplicate_mismatch`**이며 아무것도 만들거나 실행하지 않는다.
+  - 끝난 명령은 끝난 뒤 10분 동안 중복 제거용으로 남고, 그 뒤 잊는다(세션당 1,024개 상한이 영구히 차지 않도록). 그 뒤의 늦은 재전송은 §3의 envelope 단위 중복 제거(24시간)가 막는다.
+  - `authorized → executing`은 CAS로 한 번만 일어난다. 이때 **실제로 보낼 원문의 SHA-256이 prepare 때 저장한 값(승인에 묶인 값)과 같아야** 하며, 다르면 `rejected`(`command.text_mismatch`)다. 감사 기록을 쓰지 못하면 `rejected`가 된다.
+  - 자동 허용된 명령도 30초 안에 시작해야 한다.
+  - `unknown`은 끝 상태이며 자동 재실행은 없다.
+  - 표에 없는 전이는 모두 거부한다.
+
+### 10.5 서버 → 클라이언트 이벤트와 상한
+
+모든 이벤트 payload에는 `"v":1`이 들어간다. 필드 이름은 camelCase이고, 선택 필드는 값이 없으면 생략한다.
+
+| type | payload |
+|---|---|
+| `room.state` | `{roomId, kind, name, envLabel, profileId, target, state, remainingMs?, cwd?, follow?}`. `follow`는 `{subscriptionId, requestId, state:"following"/"stopped", reason?}`(§10.10): 세션의 진행 중인 실시간 로그, 없으면 그 세션에서 마지막으로 끝난 것 |
+| `connection.state` | `{roomId, sessionId, generation, state}` |
+| `hostkey.pending` | `{roomId, algorithm, fingerprint}` |
+| `secret.request` | `{roomId, attemptId, fields:[{field, prompt, echo}]}` |
+| `session.expiring` / `session.ended` | `{roomId, sessionId, remainingMs}` / `{roomId, sessionId, reason}`. `reason`은 `idle_timeout`, `absolute_timeout`, `reattach_timeout`, `setup_timeout`, `cancelled`, `failed`, `disconnected`, `revoked`, `shutdown`, `suspended` 중 하나 |
+| `cwd.updated` | `{roomId, path, verified}` |
+| `command.prepared` | `{roomId, requestId, policy:"auto_readonly"/"approval_required"}` |
+| `approval.challenge` | `{challengeId, kind, bridgeId, deviceId, requestId, roomId, sessionId, generation, target, profileId, profileDigest, cwd, keyId?, hostKey?, text, textDigest, nonce, expiresAt}`. `profileDigest`는 `sha256:` + 소문자 hex. `hostKey`는 그 세션이 확인한 SSH 호스트 키의 OpenSSH 지문(`SHA256:...`)이며 서명에 묶인다(§10.3). 휴대폰은 승인 화면에 보여 준다 |
+| `command.state` | `{roomId, requestId, state, exitCode?, error?}` |
+| `output.chunk` | `{roomId, requestId, stream:"stdout"/"stderr", text, seq}` |
+| `log.batch` / `stream.gap` / `result.truncated` | `{roomId, subscriptionId, requestId, lines, seq, cut?, cont?, cutBytes?}` (§10.10) / `{roomId, requestId?, subscriptionId?, fromSeq, toSeq, droppedBytes}` / `{roomId, requestId, reason}`. `log.batch.requestId`는 줄을 요청한 일반 조회(`q-…`)이고, tail이면 `subscriptionId`도 같은 값이다. `stream.gap`은 `requestId`(출력·DB 행)와 `subscriptionId`(로그) 중 하나만 있거나 둘 다 없다(방 전체). §10.10 |
+| `log.state` | `{roomId, requestId, subscriptionId?, state, reason?}`. `state`는 `following`/`truncated`/`rotated`/`stopped`. `reason`은 `stopped`일 때만 있고 `stopped`(사용자 중지)/`max_duration`/`failed`/`rotation_limit` 또는 `session.ended`의 reason이다. `stopped`가 아니면 `subscriptionId`가 반드시 있다. §10.10 |
+| `sftp.list` | `{roomId, path, entries:[{name, kind, size?, mtime?}], truncated}` |
+| `db.result.schema` / `db.result.rows` / `db.result.done` | `{roomId, requestId, columns:[{name,type}]}` / `{roomId, requestId, rows:[[{t, v?, len?, trunc?}]], seq}` / `{roomId, requestId, rowCount, affected?, elapsedMs}` |
+| `query.unsupported` | `{roomId, suggestions}` |
+| `approvalKey.pending` | `{enrollmentId, serverNonce, fingerprint}` |
+| `room.deleted` | `{roomId}`. `room.delete`가 저장된 뒤 그 기기에 보내는 답 |
+| `profile.list.result` | `{items:[{profileId, name, kind, dialect?, envLabel?, display}]}`. 사용 중인(비활성이 아닌) 프로필만, `profileId` 순서. `kind`는 `ssh`/`db`, `dialect`는 DB만(`mysql`/`mariadb`/`postgres`/`oracle`), `envLabel`은 `prod`/`dev`. `display`는 `user@host:port`, DB는 뒤에 `/database`, 터널이 있으면 ` via user@hop:port`. 프로필에는 별도 이름이 없어 `name`은 SSH는 호스트, DB는 데이터베이스 이름이다. **비밀, keyId, authMethod, readOnly, TLS 앵커·서버 이름, 등록 로그 경로, digest는 절대 넣지 않는다(§10.7)** |
+
+| 상한 | 값 |
+|---|---|
+| `output.chunk` | 32 KiB. 명령당 1 MiB를 넘으면 잘리고 `result.truncated`를 보낸다 |
+| `log.batch` | 200줄·64 KiB. 서버 버퍼는 5,000줄 |
+| 실시간 로그 | 세션당 1개, 1초마다 SFTP 크기 확인, 최대 30분. 한 번에 64 KiB·200줄(= 초당 상한), 한 줄 16 KiB. 밀린 양이 256 KiB를 넘으면 건너뛰고 `stream.gap`으로 알림 |
+| DB | 한 번에 50행, 최대 200행·2 MiB, 셀 미리보기 4 KiB |
+| SFTP 목록 / tail | 2,000개 / 1,000줄·1 MiB |
+| 활성 원격 세션 | Bridge당 8개, 기기당 4개 |
+| 방 | Bridge당 256개, 기기당 16개(만든 기기 기준). `room.create`는 기기당 10분에 8번 |
+| 방 프레임 | 기기당 10초에 100개(§10.2 type 전체). 넘으면 디코드 전에 `rate.limited`, 감사 기록 없음 |
+
+### 10.6 오류 코드 (추가)
+
+`room.busy`, `room.closed`, `room.expired`, `command.illegal_state`, `command.duplicate_mismatch`, `command.text_mismatch`, `approval.signature_invalid`, `approval.key_not_enrolled`, `profile.not_found`, `profile.forbidden_target`(PC 등록 화면·CLI 전용). 다음 코드는 이후 slice에서 쓴다: `hostkey.unknown`, `hostkey.mismatch`, `auth.remote_failed`, `query.unsupported`, `db.tls_required`, `tunnel.denied`. 기존 `approval.{not_found, expired, stale, already_consumed}`, `rate.limited`, `perm.denied`도 그대로 쓴다.
+
+DB 연결 오류 코드(S4·S5, 연결 단계에서 `error`로 보내고 세션은 `failed`로 끝난다. 서버의 오류 문구·SQL·값은 담지 않는다):
+
+| 코드 | 뜻 |
+|---|---|
+| `db.tls_required` | 프로필에 DB TLS 신뢰(인증서)가 등록되지 않았거나, 서버가 TLS를 거부했다(시작 메시지 전에 끊음). 평문으로 내려가지 않는다. |
+| `db.tls_untrusted` | 서버 인증서가 프로필의 anchor로 검증되지 않거나 이름이 맞지 않는다. |
+| `db.tls_version` | 서버가 TLS 1.3을 하지 못한다(TLS 1.2만 하는 서버). 인증서 문제와 구분한다. |
+| `db.channel_binding_required` | PostgreSQL: 서버가 `SCRAM-SHA-256-PLUS`(channel binding `tls-server-end-point`)를 제공하지 않는데 프로필이 `required`(기본)이다. 또는 서버가 제공했지만 인증서로 binding 값을 계산할 수 없다(RSASSA-PSS·EdDSA 인증서, 프로필 설정과 무관하게 거부). PgBouncer·RDS Proxy·Cloud SQL Auth Proxy처럼 TLS를 끝내는 중계 뒤의 서버는 PC에서 프로필을 `ifOffered`로 완화해야 한다(§10.7). |
+| `db.auth_unsupported` | SCRAM-SHA-256(-PLUS) 말고 다른 인증(`trust`, `password`, `md5`, Kerberos, GSS, SSPI, 모르는 요청, SCRAM 없는 SASL, MySQL의 `client_ed25519`·`parsec`·`sha256_password`)을 요구했다. 비밀번호는 보내기 전에 거부한다. SCRAM 매개변수가 정책 밖일 때도 같다: 반복 횟수 4096..=100000 밖, 서버 nonce가 우리 nonce로 시작하지 않음, salt 이상, 서버 서명 검증 실패. |
+| `db.session_policy` | 세션 규칙 위반으로 세션을 닫았다. 크기: 서버 메시지가 16 MiB를 넘음(오류·notice·알림·인증 메시지 64 KiB, `ParameterStatus` 8 KiB), 시작 중 `ParameterStatus` 128개·notice 32개 초과. 설정: 연결 뒤·매 문장 뒤 확인에서 읽기 전용·`statement_timeout`·`search_path`·`current_user`·`session_user`가 바뀜, 읽기 전용 블록을 끝내지 못함. |
+| `db.error` | 문장 수준 오류(SQLSTATE만, 결과의 `failed`). Oracle은 ORA 번호만(연결 단계의 listener 거부는 TNS 번호, 예: 12514 서비스 이름 없음). |
+| `db.redirect_refused` | Oracle: listener가 다른 주소로 redirect했다(RAC/SCAN·shared server). 따라가면 SSH 터널이나 검사한 주소를 벗어나므로 인증 전에 거부한다. 서비스에 직접 붙는 주소·포트(예: 노드 VIP의 dedicated 서비스)로 프로필을 등록해야 한다. |
+
+Oracle(2026-12-03): `db.tls_required`는 `tcps`가 아닌 연결(평문 `tcp`)도 뜻한다(스트림에 아무것도 쓰기 전에 거부). `db.tls_version`·`db.tls_untrusted`는 다른 DB와 같다(Oracle listener에 TLS 1.3 필요). `db.auth_unsupported`는 Oracle의 12C(PBKDF2-SHA512)가 아닌 password verifier(11G SHA-1 `0xb152`·`0x1b25` 등)와 Native Network Encryption 요구를 뜻한다(비밀번호에서 나온 값을 보내기 전에 거부, 계정의 verifier를 12C로 바꿔야 한다). `db.session_policy`는 Oracle에서 패킷이 SDU(8 KiB)를 넘거나 한 응답이 16 MiB를 넘을 때, 읽기 전용 프로필의 `SET TRANSACTION READ ONLY`가 실패할 때(이미 열린 트랜잭션), 문장 뒤 트랜잭션을 끝내지 못할 때, 연결 뒤 고정한 `CURRENT_SCHEMA`·`SESSION_USER`가 바뀔 때다. 읽기 전용 프로필은 **질의만** 보낸다(첫 단어가 `SELECT`·`WITH`이고 주석을 뺀 첫 글자가 영문자, 인라인 `WITH FUNCTION`·`WITH PROCEDURE`·`EXECUTE IMMEDIATE`·`AUTONOMOUS_TRANSACTION` 없음). 그 밖의 모든 문장(PL/SQL 블록·라벨 `<<l>>`이 붙은 블록·`CALL`·DDL(`ALTER SESSION` 포함)·`ADMINISTER KEY MANAGEMENT`·`ASSOCIATE STATISTICS` 같은 "기타" 문장)과, 모든 프로필에서 트랜잭션 제어(`COMMIT`·`ROLLBACK`·`SAVEPOINT`·`SET TRANSACTION`·`LOCK TABLE`)·`EXEC[UTE]`는 보내기 전에 `proto.not_implemented`로 거부한다. 끝의 종결자는 하나만 뗀다(`/` 줄 하나, 또는 PL/SQL이 아니면 `;` 하나). 떼고도 `;`나 `/` 줄이 남으면(`;;` 등) 모든 프로필에서 거부한다. 드라이버 parser와 우리 판단의 문장 종류가 다를 때도 같다. 시간 초과나 취소로 중단된 문장은 질의·DML이면 `cancelled`(취소) 또는 `failed`(시간 초과, 뒤의 `ROLLBACK`으로 되돌림), PL/SQL·DDL·기타 문장이면 일부가 commit됐을 수 있어 `unknown`이다. 문장 뒤의 `COMMIT`/`ROLLBACK`·고정 값 확인·로그오프는 각각 고정된 마감(최소 5초, 데이터가 와도 늘지 않음)이 있고, 그 문장의 `command.cancel`은 아직 아무것도 중단하지 않았다면 이 호출도 중단한다(그러면 결과는 `unknown`이거나 세션이 닫힌다).
+
+### 10.7 접속 프로필 (PC 전용)
+
+- 소유자 결정(2026-12-02): SSH·DB 접속 대상은 **PC(Bridge)의 관리 화면이나 CLI에서만** 등록·수정·비활성화한다. 폰 메시지로 프로필을 만들거나 바꾸는 type은 없다. Rust: `bridge_rooms::profile::ProfileRegistry`의 `create`·`update`·`disable`·`restore`는 PC 쪽 경로에서만 부른다.
+- 프로필 내용: kind(`ssh`/`db`), envLabel(`prod`/`dev`), 대상 `user@host:port`, DB 이름(DB만), SSH 터널 경유지 `{user, host, port, authMethod, keyId?}`(DB만, 선택), authMethod, keyId(`key`일 때만), readOnly(DB만), 등록 로그 경로 목록(SSH만, 절대·정규화 경로, 최대 64개). 비밀번호·키 암호는 저장하지 않고 연결할 때마다 `secret.submit`으로 받는다.
+- `profileId`는 `prof-` + 128비트 난수 hex이며 바뀌지 않는다. 수정해도 id는 같고 digest가 바뀐다. kind는 바꿀 수 없다. 비활성화는 되돌리지 않는다(새로 등록).
+- `profileDigest = SHA-256(LP("agettalk-profile-v1") ‖ LP(profileId) ‖ LP(kind) ‖ LP(envLabel) ‖ LP(user) ‖ LP(host) ‖ LP(u16be(port)) ‖ LP(database 또는 빈 값) ‖ LP(터널 있음 0x01/없음 0x00) ‖ LP(터널 user) ‖ LP(터널 host) ‖ LP(u16be(터널 port)) ‖ LP(터널 authMethod) ‖ LP(터널 keyId) ‖ LP(authMethod) ‖ LP(keyId) ‖ LP(readOnly 0x00/0x01) ‖ LP(u32be(로그 수)) ‖ LP(로그)…)`. 터널이 없으면 터널 필드 5개는 빈 값이다. Bridge만 계산한다.
+- **DB 방언 (2026-12-03):** DB 프로필에는 방언(`mysql`/`mariadb`/`postgres`/`oracle`)이 있다(`DbDialect`, PC에서 `create_with_dialect`·`update_with_dialect`·`restore_with_dialect`로 등록. 이름 없는 `create`·`restore`는 `mysql`). 방언이 `mysql`이 아니면 digest 입력의 DB TLS 항목 뒤에 `‖ LP("dialect") ‖ LP(방언 이름)`이 붙는다. `mysql`과 SSH 프로필은 아무것도 붙지 않으므로 기존 digest와 §10.3 벡터는 그대로다. 방언은 `@c` SQL 허용 목록(분류기 버전 2)과 일반 조회의 고정 metadata 쿼리·식별자 quoting을 고른다. 폰 메시지의 형식은 바뀌지 않는다.
+- **PostgreSQL channel binding (2026-12-03, PC 전용):** PostgreSQL DB 프로필에는 `channelBinding`(`required` 기본, `ifOffered`)이 있다(`ProfileSpec::db_channel_binding`). `required`는 `-PLUS`를 제공하지 않는 서버를 `db.channel_binding_required`로 거부하고, `ifOffered`는 서버가 제공하면 반드시 쓰되 제공하지 않으면 검증된 TLS 위의 일반 SCRAM-SHA-256으로 인증한다(인증서 검사는 같다). 다른 방언과 SSH 프로필은 `required`만 허용한다(`profile` 규칙 위반). 기본값이 아니면 digest 입력 맨 끝(방언 항목 뒤)에 `‖ LP("channelBinding") ‖ LP("ifOffered")`가 붙고, 기본값이면 아무것도 붙지 않아 기존 digest는 그대로다. 저장 기록(`ProfileRecord.db_channel_binding`)에도 기본값이면 쓰지 않는다. admin 프로토콜: `ProfileSpec.channelBinding`(`null` = `required`)과 `ProfileView.channelBinding`(PostgreSQL 프로필만, 나머지는 `null`). CLI: `--channel-binding required|if-offered`. 완화할 때는 TLS를 끝내는 중계에 대한 경고를 보여 주고 `if-offered`를 직접 입력한 뒤 `yes`를 입력해야 한다. 폰 메시지는 바뀌지 않는다.
+- **긴급 차단 중의 설정 변경 (2026-12-03, admin 프로토콜 `configLocked`):** 긴급 차단이 켜져 있으면 daemon은 설정을 넓히는 변경을 아무것도 쓰기 전에 거부한다. 접수 전 검사와 쓰기 직전(`Rooms::changes` 안)에서 두 번 본다. 거부: `profileCreate`, 좁히기만 하지 않는 `profileUpdate`, `hostKeyApprove`, `approvalKeyApprove`, `sshKeyImport`(그리고 폰의 `room.create`·`approvalKey.enroll`, 폰에는 `perm.denied`). 허용: `profileDisable`, `sshKeyRemove`, `hostKeyForget`, `approvalKeyRevoke`, `roomRemove`, 좁히기만 하는 `profileUpdate`. 새 오류 코드 `configLocked`는 앞의 다섯 명령에서 **시작 안 함**(`error_rule`의 `NotRun`)이고 나머지에는 오지 않는다(`NotAllowed`). 쓰기 도중에 걸린 차단은 그 변경 뒤의 차단으로 본다. "좁히기만 하는 수정"의 규칙은 하나다: `bridge_rooms::profile::loosenings(old, new)`가 비어 있을 때(읽기 전용으로 바꾸기, 로그 빼기, 채널 바인딩을 `required`로 되돌리기만 있을 때). daemon의 `narrows`, GUI·CLI의 완화 목록과 `완화` 입력 단계가 모두 이 함수를 쓴다.
+- 등록 거부(`profile.forbidden_target`): link-local `169.254.0.0/16`, `fe80::/10`, 그 IPv4-mapped 형태, 클라우드 메타데이터(`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`, 이름 `metadata`, `metadata.google.internal`, `metadata.goog`, `instance-data`, `instance-data.ec2.internal`), multicast, broadcast. 터널 경유지도 같다. loopback과 사설 LAN 주소는 소유자가 일부러 등록하는 것이므로 허용한다.
+- 호스트 이름은 등록할 때 해석하지 않는다. 연결 어댑터(S3/S4/S5)는 **해석된 모든 주소**를 `is_forbidden_ip`로 다시 검사한 뒤 연결한다(DNS로 우회 방지).
+- 프로필이 수정·비활성화되면 daemon은 그 프로필을 쓰는 방의 challenge를 무효화하고(`invalidate_profile`) 열린 세션을 닫는다. 검증 단계도 digest를 다시 확인하므로 무효화를 놓쳐도 서명은 `approval.stale`이다.
+
+### 10.8 S5-2 구현 확정 사항 (2026-12-03, daemon 연결)
+
+- **프레임:** `bridge_protocol::parse_client_frame`은 §10.2의 13개 type(`ROOM_COMMAND_TYPES`, `room.create` 포함)의 payload를 해석하지 않고 `ClientCommand::Room{kind, payload}`로 넘긴다. daemon이 **원본 프레임 바이트**와 함께 `bridge_rooms::wire::parse_room_command`로 해석한다(중복 키, `secret.submit` zeroize). envelope에 `roomId`가 있으면 payload의 `roomId`와 같아야 한다(다르면 `proto.invalid`, payload에 roomId가 없는 type에 envelope `roomId`가 있어도 `proto.invalid`). `hello.capabilities` = `["rooms.v1","ssh.v1","db.v1","approve.v1"]`.
+- **검사 순서:** 매 명령마다 기기 재확인(폐기·만료·긴급 차단, §3) → `clientRequestId` 중복 제거 → 디코드 → **방 ACL**(방을 모르는 것과 권한이 없는 것은 똑같이 `perm.denied`) → 그 다음 세션·명령 처리. 권한: `room.connect`·`room.attach`·`room.disconnect` = `connect`, `input.submit` = `query`/`exec`, `command.cancel` = `exec`, `log.stop` = `query`, `session.keepalive` = `view`. 세션의 명령·조회·취소·연결 해제는 **세션 소유 기기**만 한다(`perm.denied`).
+- **`room.create`:** 기기 권한 `room.create`(기본 부여 아님) + 사용 중인 프로필. PC 설정 저장 경로로 방 기록과 감사 기록(`roomCreated`)을 한 커밋에 쓴 뒤 `room.state`로 답한다. 만든 기기만 권한을 갖는다.
+- **`room.state` / `room.list.result`:** `room.list.result` = `{rooms: [room.state payload…]}`(`view` 권한이 있는 방만). `room.state`에 선택 필드 `cwd`(Bridge 자체 probe로 **검증된** 관리 cwd만)가 추가되었다. 서버·계정은 PC에 등록된 프로필의 `target`에서만 온다.
+- **연결 순서:** `room.connect` → 답 `connection.state{hostkey_check}` → (SSH 또는 터널) 호스트 키 확인. 모르는 키 = `hostkey.pending{algorithm, fingerprint}` 후 `error hostkey.unknown`·`session.ended{failed}`(PC가 지문 전체로 승인한 뒤 다시 연결). 다른 키 = `hostkey.mismatch`(대기 목록에도 넣지 않음). 키가 계속 바뀌는 끝점은 60초에 한 번만 대기 키를 바꾸고 그 사이는 `rate.limited`. → `approval.challenge{kind: ssh.connect|db.connect, text: ""}`(소유 기기에만) → `approval.sign` 성공의 답 `secret.request{attemptId, fields}` → 필드마다 `secret.submit` → 답 `connection.state`(`awaiting_secret`/`authenticating`) → `connection.state{connected}`, SSH면 `cwd.updated`.
+  - 필드 이름: `sshPassword`, `sshPassphrase`(키 인증), `dbPassword`. SSH 경유 DB는 SSH와 DB 비밀을 따로 받는다.
+  - `secret.submit`: 시도를 시작한 기기만(다른 기기·모르는 시도 = `perm.denied`, 값 폐기, 시도 영향 없음). `(attemptId, field)`마다 한 번(반복 = `proto.duplicate`). 인증 실패 = `auth.remote_failed` + 세션 종료, 새 연결은 새 승인과 새 비밀.
+  - keyboard-interactive 프로필은 아직 연결하지 않는다(`proto.not_implemented`, 연결 시작 전). Oracle 프로필(2026-12-03)은 연결한다: 프로필의 DB 이름이 Oracle **서비스 이름**이다(Oracle 프로필만 영문·숫자·`_`·`.`·`$`·`#`·`-`, 예: `pdb1.example.com`. 다른 DB는 영문·숫자·`_` 그대로). TLS(`tcps`)만, SSH 터널 또는 검사한 주소로만 연결하고, 결과 셀 모양은 PostgreSQL과 같다(LOB은 형식과 크기만).
+- **시도 제한:** (기기, 방)마다 인증 실패 후 1·2·4·8초 지연, 5번 실패면 15분 잠금, Bridge 전체 시간당 인증 30번, **기기마다 시간당 10번**, 한 기기가 1시간 안에 두 방에서 잠기면 그 기기의 모든 방(`rate.limited`, §10.9). `approvalKey.enroll`은 기기당 10분에 3번. 활성 세션 Bridge당 8개, 기기당 4개.
+- **명령:** 일반 조회는 SFTP 목록(`sftp.list`), 등록된 로그의 마지막 N줄(`log.batch`, 200줄·64 KiB 묶음), 관리 cwd 이동·확인(`cwd.updated`), DB 고정 metadata 조회. `실시간 로그 보여줘`·`로그 중지`·`log.stop`은 §10.10(`room.delete`는 §10.9). `@c` 직접 명령: `command.prepared{policy}` → `auto_readonly`면 감사 기록 → `start_direct`(현재 규칙·cwd로 재분류) → 실행. `approval_required`면 `approval.challenge`(소유 기기에만) → `approval.sign` → 감사 기록 → `CommandBook::start` → 실행. **감사 기록을 쓰지 못하면 `command.state{rejected}`이고 실행하지 않는다.** 서명이 거부되면(다른 기기의 서명 시도 제외) 그 명령은 `rejected`, 연결 승인이면 세션 종료.
+  - 진행: `command.state{executing}` → `output.chunk`(32 KiB, ANSI·OSC·제어문자 제거, 스트림별) / `db.result.schema` → `db.result.rows`(50행씩) → `result.truncated{rows|bytes}` → `db.result.done` → `command.state{completed|failed|cancelled|unknown, exitCode?}`. 단순 `cd <경로>`는 관리 cwd 이동으로 처리한다.
+  - DB 셀 태그에 PostgreSQL의 `bool`(v `"true"`/`"false"`)과 `other`(v = 형식 이름, `len` = 크기)가 추가되었다.
+  - `command.cancel`: 시작 전이면 `cancelled`(challenge도 취소), 실행 중이면 exec signal 또는 DB 취소. 연결이 끊기면 실행 중 명령은 `unknown`이고 다시 실행하지 않는다.
+- **폐기·긴급 차단·프로필 변경·종료:** 그 기기(폐기)·모든 세션(긴급 차단·종료)·그 프로필의 세션(수정·비활성화)을 즉시 닫는다. challenge 무효, 실행 중 명령 취소 요청, 대기 중 비밀 폐기, 연결 종료. 원격 프로세스 종료는 보장하지 않는다. `session.ended.reason`: 폐기·긴급 차단·프로필 변경 `revoked`, 종료 `shutdown`.
+- **승인 키 등록:** `approvalKey.enroll`은 항상 TLS principal의 키로 등록되고, 답은 `approvalKey.pending{enrollmentId, serverNonce, fingerprint}`. PC의 6자리 코드 오입력은 대기 키마다 5번까지(그 뒤 폰에서 다시 등록).
+- **추가 오류 코드(어댑터):** `remote.unreachable`, `remote.failed`, `db.error`, `db.tls_untrusted`, `db.tls_version`, `db.channel_binding_required`, `db.session_policy`, `db.auth_unsupported`, `proto.duplicate`(비밀 필드 반복).
+
+### 10.9 S5-2 리뷰 수정 (2026-12-03)
+
+- **`room.delete`:** 방을 만든 기기만 지울 수 있다(다른 기기·모르는 방은 `perm.denied`). 그 방의 세션은 요청을 받자마자 끝나고(`session.ended{revoked}`), 방 기록은 PC 설정 저장 경로로 지운다. 같은 커밋에 감사 기록 `roomDeleted`(`room=<id>`)를 쓰고, 저장된 뒤 `room.deleted{roomId}`로 답한다. 저장이 실패하면 오류로 답하고, 결과를 모르는 쓰기여도 지우기는 적용된다(조이는 변경).
+- **PC에서 방 지우기:** admin 프로토콜 v1에 `roomsList`(읽기, `rooms{items:[{roomId, name, kind, profileId, creatorDeviceId, session}], omitted}`)와 `roomRemove{roomId}`(변경, `Action`으로만, 답은 `configSaved{change:{roomRemoved:{roomId}}}`)를 더했다. 방 ID는 `room-` + 소문자 hex 32자. PC는 만든 기기와 상관없이 지울 수 있고, 감사 기록은 `room=<id> by=pc`. CLI: `agettalk-admin room list`, `room remove <방 ID>`(방 ID 전체를 입력해야 함). 오류 규칙은 `hostKeyForget`과 같다(`itemNotFound`·`configNotSaved`는 시작 안 함, `configSaveUnknown`은 불명).
+- **방 상한:** 기기당 16개(만든 기기 기준, Bridge 전체 256개와 함께), 넘으면 `rate.limited`. `room.create`는 기기당 10분에 8번.
+- **인증 횟수:** Bridge 전체 시간당 30번에 더해 **기기마다 시간당 10번**. (기기, 방) 잠금(5번 실패)이 한 기기에서 1시간 안에 2번 생기면, 그 기기는 가장 오래된 잠금이 1시간 지날 때까지 어느 방에도 인증을 시작할 수 없다. 한 기기가 다 써도 다른 기기는 막히지 않는다(전체 30번에 닿기 전까지).
+- **프레임 속도:** 기기마다 10초에 방 프레임(§10.2 type) 100개. 넘는 프레임은 디코드 전에 `rate.limited`로 답하고 감사 기록을 남기지 않는다.
+- **거부 감사 기록:** `remoteDenied`는 (기기, 종류)마다 10초에 한 번만 쓴다. 그 사이에 빠진 개수는 다음 기록의 `more=N`에 들어간다. 이런 비필수 기록(`remoteConnect`, `remoteDenied`)은 동시에 16개까지만 쓰고, 넘으면 버리고 로그에 남긴다. 명령 감사 기록(`remoteCommand`)과 연결 기록(`remoteConnect`)은 방 생성·승인 키 등록·거부 기록과 다른 저장 slot(4개)을 쓴다. 명령 감사 기록을 쓰지 못하면 여전히 실행하지 않는다.
+- **폐기·긴급 차단·종료와 `room.connect`:** `room.connect`는 세션을 넣는 같은 임계 구역 안에서 기기 활성·긴급 차단·종료 여부를 다시 확인한다(각각 `perm.denied`, `perm.denied`, `room.closed`). 1초 ticker도 소유 기기가 더는 활성이 아닌 세션을 닫는다(`revoked`).
+- **스스로 끝난 세션:** idle·절대·준비 시간이 지나 스스로 닫힌 세션이 ticker가 치우기 전에 새 `room.connect`를 만나면, 그 자리에서 정식으로 끝낸다(연결을 닫고 원래 이유로 `session.ended`). 그 사이에도 세션 상한에 계속 센다.
+- **DB 취소:** 문장이 시작되기 전에 온 취소(`command.cancel`, 세션 종료)는 사라지지 않는다. 그 문장은 아무것도 보내지 않고 `cancelled`로 끝난다. 실행 중 상태지만 취소 handle이 아직 없을 때 온 `command.cancel`도 handle이 생기는 순간 적용된다.
+- **출력 정리:** 휴대폰에 보내는 원격 텍스트(출력, 이름, 셀, 로그 줄)에서 C0/C1 제어 문자와 함께 모든 `Cf` 문자(양방향 제어, zero-width space/joiner, word joiner, BOM, soft hyphen, tag 문자 등), U+034F, U+2028/2029를 뺀다.
+- **`secret.submit` 프레임:** §10.2. 남는 사본은 serde_json의 escape용 임시 버퍼와 envelope 파싱 실패 때의 부분 값, tungstenite 읽기 버퍼와 공유된 프레임 버퍼, TLS 내부 버퍼다.
+- **type 목록:** §10.2의 13개 type 목록은 `bridge_protocol::ROOM_COMMAND_TYPES` 하나뿐이고 `bridge_rooms::wire`는 그것을 다시 내보낸다.
+
+### 10.10 실시간 로그, `log.stop`, `stream.gap` (2026-12-03)
+
+- **실시간 로그 (`<파일> 실시간 로그 보여줘`):** SSH 세션 소유 기기의 일반 조회. 파일은 관리 cwd 기준으로 정규화한 뒤 **PC에 등록된 로그 경로**와 같아야 하며, 아니면 아무것도 열지 않고 `perm.denied`다. 세션마다 하나이며, 이미 있으면 채널을 열기 전에 `room.busy`다. 셸·`tail -f`는 쓰지 않고, SFTP로 파일을 한 번 열어 **그때 크기부터** 읽는다(이전 내용은 tail로 본다).
+  - 1초마다 경로를 `stat`한 뒤 열린 파일을 `fstat`한다. 한 번에 64 KiB와 완성된 200줄까지만 읽는다(초당 상한). 줄 끝이 없는 마지막 조각은 다음 번을 기다린다. 16 KiB를 넘는 줄은 16 KiB 이하 조각으로 나눠 보내며(가능하면 UTF-8 문자 경계) 버리는 바이트는 없다: 마지막이 아닌 조각은 `log.batch.cut`, 첫 조각이 아닌 것은 `log.batch.cont`에 그 번호가 들어간다(줄 수 상한에서는 한 줄로 센다). 읽지 않은 양이 256 KiB를 넘으면 마지막 64 KiB만 남기고 건너뛰며 그만큼을 `stream.gap{subscriptionId, fromSeq = toSeq = 그 순번, droppedBytes}`로 알린다(순번 하나를 쓴다). 이 gap은 아래 gap 경로로 기록되어(WebSocket이 없으면 기기의 다음 WebSocket에) 큐가 차도 버려지지 않는다.
+  - **잘림:** 열린 파일이 읽은 위치보다 작아지면 `log.state{truncated}` 후 0부터 읽는다. **회전:** 경로가 다른 파일을 가리키면(경로 크기가 열린 파일보다 크거나, 이전 확인 때 열린 파일 크기보다 작거나, mtime이 더 늦거나, 소유자·권한이 다름) 옛 파일의 남은 부분을 상한 안에서 읽고(넘으면 `stream.gap`), 마지막 조각을 보낸 뒤 `log.state{rotated}`, 경로를 다시 열어 0부터 읽는다. 경로가 잠시 없으면(이름만 바뀜) 옛 파일을 계속 읽는다. SFTP v3에는 inode가 없어 크기·mtime·소유자가 모두 같은 새 파일은 커질 때까지 알아채지 못한다(최선 노력).
+  - 줄은 터미널 출력과 같게 정리한다(ESC/CSI/OSC/DCS, C0/C1, 모든 `Cf`, U+034F, U+2028/2029 제거). `log.batch{subscriptionId: logf-…, requestId: 시작한 조회, lines, seq}`.
+  - **`log.batch`의 `cut`·`cont`·`cutBytes`:** `cut`은 텍스트가 거기서 끝나지 않은 줄의 번호(오름차순, 없으면 생략), `cont`는 앞 줄(번호 0이면 이전 묶음의 마지막 줄)에 이어지는 조각의 번호, `cutBytes`는 daemon의 한 줄 상한(16 KiB, 정리 뒤 길이 기준. tail이나 잘못된 UTF-8이 늘어난 경우)으로 잘려 보내지 않은 바이트 수(0이면 생략). 잘린 줄은 `cut`에도 들어간다. 폰은 잘린 줄 끝에 `…[잘림]`, 이어지는 조각 앞에 `[이어짐]…`을 붙여 보여 주고 `cutBytes` 합을 알린다.
+  - **회전 상한:** 1분 안에 회전이 5번을 넘으면(서버가 매번 회전처럼 보이게 할 때) 다시 열지 않고 `log.state{stopped, reason:"rotation_limit"}`로 끝난다. 회전 뒤 다시 열기에 실패하면 `failed`. 어느 쪽이든 그 확인에서 읽은 줄은 먼저 보낸다.
+  - 순서: `log.state{following}`(시작한 조회의 `clientRequestId`) → `log.batch`·`log.state{truncated|rotated}`·`stream.gap` → `log.state{stopped, reason}`.
+  - **끝남:** `log.stop`·`로그 중지`(`stopped`), 30분(`max_duration`), 읽기 실패·30초 넘는 확인(`failed`), 회전 상한(`rotation_limit`), 세션이 끝남(폐기·긴급 차단·종료·idle·절대 시간·연결 해제·방 삭제 등, 그 `session.ended` reason). 세션의 취소 token의 자식 token이라 세션이 끝나는 즉시(다음 확인을 기다리지 않고) SFTP 채널을 닫는다. 멈춘 뒤에는(확인 도중에 멈춰도) 그 확인에서 읽은 것을 포함해 `log.batch`·`stream.gap`·`log.state{truncated|rotated}`를 더 보내지 않는다(보내는 중이던 것도 멈추고 바로 채널을 닫는다). 마지막은 `log.state{stopped}`다. 소유 기기가 분리(detached)된 동안에는 읽지 않고, 재부착 뒤 밀린 양은 위 규칙대로 건너뛰고 알린다.
+  - **사용자 조작이 아니다:** 로그 증가·확인은 idle 시간을 늘리지 않는다(§10.4). 시작(`input.submit`)과 `session.keepalive`만 센다. `log.stop`도 세지 않는다.
+- **`log.stop {roomId, requestId?}`:** 방 ACL `query` 다음 **세션 소유 기기**만(다른 기기는 `perm.denied`). `requestId`가 있으면 구독 ID(`logf-…`)나 시작한 조회 ID와 같을 때만 멈춘다. 구독·세션이 없거나 ID가 다르면 아무것도 하지 않는다(멱등). 답은 항상 `room.state`이고, 구독은 `log.state{stopped, reason:"stopped"}`로 끝난다. `로그 중지` 조회는 같은 일을 하고 `log.state{requestId: 그 조회, subscriptionId?: 멈춘 구독, stopped, reason:"stopped"}`로 답한다.
+- **tail 답:** `log.batch`는 줄이 없어도 한 번은 보내며 `requestId`로 그 조회의 카드에 이어진다(폰 카드가 "대기"로 남지 않음). 한 줄은 16 KiB까지이고, 넘는 부분은 보내지 않고 `cut`·`cutBytes`로 알린다.
+- **`stream.gap`(출력 유실 없음):** `output.chunk`·`db.result.rows`·`log.batch`는 WebSocket마다 큐가 5초 안에 받지 못하면 그 이벤트를 그 스트림의 gap으로 기록하고, 그 WebSocket이 아직 보내지 못한 gap을 갖고 있는 동안에는 기다리지 않고 바로 합친다(막힌 WebSocket은 한 번만 기다림). gap은 그 WebSocket에 다음 이벤트보다 **먼저**(또는 1초 ticker가) `stream.gap{fromSeq, toSeq, droppedBytes}`로 보낸다. 닫힌 WebSocket이 알리지 못한 gap은 그 기기에 아직 열린 WebSocket이 있으면(겹친 재연결) 가장 새 WebSocket이 넘겨받아 다음 이벤트 전이나 1초 ticker로 보낸다. 기기에 WebSocket이 하나도 없을 때(분리) 잃은 것은 기기에 남겨 그 기기의 다음 WebSocket에 먼저 보낸다(기기에 WebSocket이 있는 동안에는 기기에 남기지 않는다). 보내던 gap은 보내기가 취소되어도 다시 남는다. `droppedBytes`는 텍스트·줄·셀 JSON 크기의 대략값이다. WebSocket·기기마다 gap 64개까지 스트림별로 합치고, 넘으면 같은 방의 gap에 방 전체 gap(ID 없음)으로 합친다. 스트림이 아닌 이벤트(`command.state`, `log.state`, `session.expiring` 등)는 지금처럼 큐가 차면(5초 대기 또는 즉시) 버리고 로그에 남기며, WebSocket이 없으면 보내지 않는다. 대신 다시 읽을 수 있다: 세션 상태와 실시간 로그 상태는 `room.list`·`room.attach`의 `room.state`(`follow`)로 되찾는다. 폰은 재연결·재부착 때 이것으로 구독 상태를 고치고("연결이 끊겨 모름"에서 벗어남), 같은 구독의 `stopped`(이유 포함)나 `following`을 그대로 쓴다. 정보가 없으면 상태를 모르던 구독과 세션이 없는 방의 구독만 끝난 것(이유 모름)으로 본다. 구독은 절대 자동으로 다시 시작하지 않는다. 명령은 연결이 끊기면 폰에서 `unknown`이 되고, 재연결 뒤에도 Bridge가 그 명령의 `command.state`를 다시 보내 줄 때만 바뀌며, 완료로 보이거나 다시 보내지는 일은 없다.

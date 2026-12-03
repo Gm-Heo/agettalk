@@ -1,0 +1,36 @@
+/target/
+**/target/
+**/node_modules/
+apps/website/.next/
+apps/website/out/
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.pem
+!tests/**/fixtures/**/*.pem
+.env
+.env.*
+.DS_Store
+
+# Local scratch files and test data (never on C:)
+/.work/
+
+# Build outputs of every part (some are also ignored by the sub-project .gitignore files)
+apps/mobile/build/
+**/.dart_tool/
+**/.gradle/
+**/local.properties
+**/ios/Pods/
+**/ios/.symlinks/
+*.tsbuildinfo
+
+# Signing material and credentials: never commit (see docs/RELEASING.md)
+*.keystore
+*.jks
+key.properties
+*.p12
+*.pfx
+*.mobileprovision
+*.p8
+*.cer

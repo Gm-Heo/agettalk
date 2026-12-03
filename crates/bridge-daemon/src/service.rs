@@ -1,0 +1,606 @@
+//! Service router (`/v1/*`) — reachable only through the mTLS listener.
+//!
+//! # What a cut stops
+//!
+//! A lock, a revocation or a shutdown cuts a WebSocket at once. An expired certificate is
+//! noticed within `recheck_interval`. Whatever the WebSocket is doing then is abandoned, even a
+//! send to a client that does not read, and no further command is handled.
+//! * **Not sent any more:** whatever is still in tungstenite's or rustls' buffers. They are
+//!   dropped with the connection. They hold data only while a send is in progress or a pong is
+//!   due, because every send is flushed down to the OS socket before the next message is read.
+//!   In those cases there is not even a close frame: writing it would also send that data.
+//!   (TLS's own messages, such as a key update, carry no application data.)
+//! * **Can still arrive:** whatever the OS socket had already accepted. Closing the socket does
+//!   not take it back, and the bridge cannot tell how much of it the client gets. This can
+//!   include the first part of an abandoned message.
+//! * **Can still be sent:** one close frame, if nothing was unsent, within [`CLOSE_LIMIT`].
+//! * **Can still finish:** the one step that the task is in, if it is running on another thread
+//!   at the moment of the cut. That is **either** one command **or** one message, not both. The
+//!   cut is checked after each wait and again right before each message, including pings, pongs
+//!   and the hello. So a command that had passed the first check is still handled, with all its
+//!   effects, but its reply is not sent. A message that had passed the second check can still be
+//!   handed to the OS in that one attempt. If it blocks there, the rest is dropped.
+//!
+//! The same goes for an HTTP connection. A request that was being handled may finish, but its
+//! response is not handed to hyper, and no further request is handled. A response that hyper
+//! already had can still be written in the attempt that is in progress.
+//!
+//! Nothing waits for the client. The socket is dropped first, then the device's WebSocket slot
+//! and the listener slot are free again.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Extension, Json, Router};
+use bridge_protocol::limits::{MAX_FRAME_BYTES, PROTOCOL_VERSION};
+use bridge_protocol::{
+    ClientCommand, ErrorCode, ParsedCommand, ServerEvent, close_code, parse_client_frame,
+};
+use bridge_security::dedupe::DedupeOutcome;
+use bridge_security::device_cert::DevicePrincipal;
+use bridge_security::registry::{DeviceAuthError, DeviceRecord};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tokio_util::sync::CancellationToken;
+
+use crate::conns::{ConnGuard, CutReason, RegisterError};
+use crate::hooks::HookPoint;
+use crate::server::{AuthedConn, ConnPermit};
+use crate::state::{AccessError, BridgeState};
+
+/// How long a close frame may take. The longest that a cut can be held up.
+const CLOSE_LIMIT: Duration = Duration::from_millis(500);
+
+/// Limit for tungstenite's write buffer (unlimited by default): one frame of the largest size,
+/// with some space for its header and control frames. [`Socket`] already keeps it to a single
+/// message. This also holds if something is ever written without a flush.
+const MAX_WRITE_BUFFER: usize = MAX_FRAME_BYTES + 4 * 1024;
+
+pub fn router(state: Arc<BridgeState>) -> Router {
+    Router::new()
+        .route("/v1/whoami", get(whoami))
+        .route("/v1/ws", get(ws_upgrade))
+        .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(middleware::from_fn_with_state(state.clone(), auth_layer))
+        .with_state(state)
+}
+
+fn auth_code(e: DeviceAuthError) -> ErrorCode {
+    match e {
+        DeviceAuthError::Revoked => ErrorCode::AuthRevoked,
+        DeviceAuthError::Expired => ErrorCode::AuthExpired,
+        // Unknown device / serial no longer bound: treated as revoked credentials.
+        DeviceAuthError::Unknown | DeviceAuthError::SerialMismatch => ErrorCode::AuthRevoked,
+    }
+}
+
+fn access_code(e: AccessError) -> ErrorCode {
+    match e {
+        AccessError::EmergencyLocked => ErrorCode::EmergencyLocked,
+        AccessError::Device(d) => auth_code(d),
+    }
+}
+
+fn access_close_code(e: AccessError) -> u16 {
+    match e {
+        AccessError::EmergencyLocked => close_code::EMERGENCY,
+        AccessError::Device(_) => close_code::AUTH,
+    }
+}
+
+fn access_status(e: AccessError) -> StatusCode {
+    match e {
+        AccessError::EmergencyLocked => StatusCode::SERVICE_UNAVAILABLE,
+        AccessError::Device(_) => StatusCode::UNAUTHORIZED,
+    }
+}
+
+fn access_response(e: AccessError) -> Response {
+    (
+        access_status(e),
+        Json(json!({"error": access_code(e).as_str()})),
+    )
+        .into_response()
+}
+
+/// Per-request re-check of the TLS principal against the *current* registry.
+async fn auth_layer(
+    State(state): State<Arc<BridgeState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let Some(conn) = req.extensions().get::<AuthedConn>().cloned() else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "auth.required"})),
+        )
+            .into_response();
+    };
+    match state.authorize(&conn.principal, OffsetDateTime::now_utc()) {
+        Ok(rec) => {
+            req.extensions_mut().insert(rec);
+            next.run(req).await
+        }
+        Err(e) => access_response(e),
+    }
+}
+
+async fn whoami(Extension(rec): Extension<DeviceRecord>) -> Json<Value> {
+    Json(json!({"deviceId": rec.device_id, "permissions": rec.permissions}))
+}
+
+async fn ws_upgrade(
+    State(state): State<Arc<BridgeState>>,
+    Extension(conn): Extension<AuthedConn>,
+    Extension(slot): Extension<ConnPermit>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    // Reserve the per-device WS slot before answering 101; registration also refuses while the
+    // emergency lock is active, and the guard (registered while the HTTP connection's own guard
+    // is still live) covers the socket from here on, so there is no unregistered window.
+    let guard = match state.conns.register_ws(&conn.principal.device_id) {
+        Ok(g) => g,
+        Err(RegisterError::EmergencyLocked) => {
+            return access_response(AccessError::EmergencyLocked);
+        }
+        Err(RegisterError::ShuttingDown) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(RegisterError::TooManyWebSockets) => {
+            tracing::warn!(device = %conn.principal.device_id, "websocket refused: per-device limit");
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error": ErrorCode::RateLimited.as_str()})),
+            )
+                .into_response();
+        }
+    };
+    // The listener slot must outlive the upgrade (hyper ends the HTTP connection task on
+    // hand-off), so the WebSocket owns it.
+    let Some(permit) = slot.take() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    ws.max_message_size(MAX_FRAME_BYTES)
+        .max_frame_size(MAX_FRAME_BYTES)
+        // Each frame goes straight to the socket. Must be below the maximum.
+        .write_buffer_size(0)
+        .max_write_buffer_size(MAX_WRITE_BUFFER)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            ws_loop(state, conn.principal, guard, socket).await;
+        })
+}
+
+fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_default()
+}
+
+fn event(kind: &str, client_request_id: Option<String>, payload: Value) -> ServerEvent {
+    ServerEvent {
+        protocol_version: PROTOCOL_VERSION,
+        event_id: uuid::Uuid::new_v4().to_string(),
+        kind: kind.into(),
+        room_id: None,
+        session_id: None,
+        client_request_id,
+        sequence: None,
+        timestamp: now_rfc3339(),
+        payload,
+    }
+}
+
+fn error_event(code: ErrorCode, detail: &str, client_request_id: Option<String>) -> ServerEvent {
+    event(
+        "error",
+        client_request_id,
+        json!({"code": code.as_str(), "message": detail}),
+    )
+}
+
+/// RFC 6455 "going away": the server drops an idle (presumed half-open) socket or shuts down.
+const CLOSE_GOING_AWAY: u16 = 1001;
+
+enum Outcome {
+    /// Answered later through the room events (or not at all).
+    None,
+    Reply(ServerEvent),
+    Close(u16, &'static str),
+}
+
+/// A WebSocket that remembers whether it has unsent data. Write to it only through these
+/// methods. They may be dropped at any time, and then nothing more is written.
+struct Socket {
+    ws: WebSocket,
+    /// Cancelled by a cut. After that, only [`Self::close_after_cut`] writes anything.
+    cut: CancellationToken,
+    send_limit: Duration,
+    /// True from before a send starts until the OS socket has accepted all of it, and from a
+    /// ping until its pong has been sent. While it is true, something may still be in a buffer,
+    /// and any later write, even a close frame, would send it too.
+    unsent: bool,
+}
+
+impl Socket {
+    /// Safe to drop: there is no await after the message has been taken.
+    async fn recv(&mut self) -> Option<Result<Message, axum::Error>> {
+        let msg = self.ws.recv().await;
+        if matches!(msg, Some(Ok(Message::Ping(_)))) {
+            // tungstenite has already queued its own pong.
+            self.unsent = true;
+        }
+        msg
+    }
+
+    /// False if the connection must be dropped. Starts nothing after a cut.
+    async fn send(&mut self, msg: Message) -> bool {
+        if self.cut.is_cancelled() {
+            return false;
+        }
+        let limit = self.send_limit;
+        self.send_within(limit, msg).await
+    }
+
+    async fn send_within(&mut self, limit: Duration, msg: Message) -> bool {
+        self.unsent = true;
+        // Also flushes tungstenite and rustls, so afterwards neither holds any data.
+        let sent = tokio::time::timeout(limit, self.ws.send(msg)).await;
+        self.unsent = !matches!(sent, Ok(Ok(())));
+        !self.unsent
+    }
+
+    async fn send_event(&mut self, ev: &ServerEvent) -> bool {
+        match serde_json::to_string(ev) {
+            Ok(s) => self.send(Message::Text(s.into())).await,
+            Err(_) => false,
+        }
+    }
+
+    /// Like [`Self::close_after_cut`], but leaves it to [`ws_loop`] after a cut. It knows the
+    /// reason for the cut.
+    async fn close(&mut self, code: u16, reason: &'static str) {
+        if !self.cut.is_cancelled() {
+            self.close_after_cut(code, reason).await;
+        }
+    }
+
+    /// Best effort, within [`CLOSE_LIMIT`]. Does not wait for the client's close frame.
+    async fn close_after_cut(&mut self, code: u16, reason: &'static str) {
+        if self.unsent {
+            return;
+        }
+        let frame = CloseFrame {
+            code,
+            reason: reason.into(),
+        };
+        self.send_within(CLOSE_LIMIT, Message::Close(Some(frame)))
+            .await;
+    }
+}
+
+/// Races the whole session against everything that can cut it, so no wait inside the session
+/// can delay a cut. Returning drops the socket first, then `guard`, and then the caller's
+/// listener slot.
+async fn ws_loop(
+    state: Arc<BridgeState>,
+    principal: DevicePrincipal,
+    guard: ConnGuard,
+    ws: WebSocket,
+) {
+    let mut socket = Socket {
+        ws,
+        cut: guard.token.clone(),
+        send_limit: state.config.ws_send_timeout,
+        unsent: false,
+    };
+    // `biased`: once cut, the session is not even polled again. The session's pings use the same
+    // ticks as the access check, which comes first. So no ping goes out right before that check
+    // ends the connection. Its pong could still be unread when the socket is closed, and Windows
+    // then resets the connection, which can lose the close frame. (Any other unread data has
+    // the same effect, so a client cannot rely on getting a close code.)
+    let start = tokio::time::Instant::now();
+    let lost = tokio::select! {
+        biased;
+        _ = guard.token.cancelled() => None,
+        e = state.access_lost(&principal, start) => Some(e),
+        _ = ws_session(&state, &principal, &guard, &mut socket, start) => {
+            if !guard.token.is_cancelled() {
+                return;
+            }
+            None
+        }
+    };
+    let (code, reason) = match (lost, guard.reason()) {
+        (Some(e), _) => (access_close_code(e), access_code(e).as_str()),
+        (None, Some(CutReason::Emergency)) => {
+            (close_code::EMERGENCY, ErrorCode::EmergencyLocked.as_str())
+        }
+        (None, Some(CutReason::Shutdown)) => (CLOSE_GOING_AWAY, "shutting down"),
+        (None, _) => (close_code::AUTH, ErrorCode::AuthRevoked.as_str()),
+    };
+    tracing::info!(device = %principal.device_id, code, unsent = socket.unsent, "closing websocket (cut)");
+    socket.close_after_cut(code, reason).await;
+}
+
+/// Ends by itself only for reasons other than a cut. [`ws_loop`] may drop it at any await.
+async fn ws_session(
+    state: &BridgeState,
+    principal: &DevicePrincipal,
+    guard: &ConnGuard,
+    socket: &mut Socket,
+    start: tokio::time::Instant,
+) {
+    state.hooks.sync(HookPoint::WsStart);
+    // `guard` is already registered, so this check cannot miss a concurrent emergency lock:
+    // a lock after registration cancels `guard.token`, which `ws_loop` watches.
+    let rec = match state.authorize(principal, OffsetDateTime::now_utc()) {
+        Ok(r) => r,
+        Err(e) => {
+            return socket
+                .close(access_close_code(e), access_code(e).as_str())
+                .await;
+        }
+    };
+    let hello = event(
+        "hello",
+        None,
+        json!({
+            "deviceId": rec.device_id,
+            "bridgeId": state.identity.bridge_id,
+            "protocolVersion": PROTOCOL_VERSION,
+            "sequence": state.sequence.load(std::sync::atomic::Ordering::SeqCst),
+            "permissions": rec.permissions,
+            // PROTOCOL §10.1: the SSH/DB room protocol is served.
+            "capabilities": bridge_rooms::wire::CAPABILITIES,
+        }),
+    );
+    // Room events for this device (outputs, results, challenges, session ends). Registered
+    // before the hello, so nothing sent after it is missed; dropped with the session.
+    let (_room_guard, mut room_events) = match state.live.get() {
+        Some(live) => {
+            let (g, rx) = live.register(&principal.device_id);
+            (Some(g), rx)
+        }
+        None => (None, tokio::sync::mpsc::channel(1).1),
+    };
+    if !socket.send_event(&hello).await {
+        return;
+    }
+    let mut tick = state.recheck_ticks(start);
+    // Liveness: any inbound frame (incl. Pong) refreshes this. A half-open socket (peer gone
+    // without FIN) never answers the per-tick Ping and is closed after `ws_idle_timeout`, which
+    // drops `guard` (per-device WS slot) and the listener permit.
+    let idle_limit = state.config.ws_idle_timeout;
+    let mut last_seen = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                // This arm may have been ready before a cut. Then neither `send` nor `close`
+                // below writes anything, also if the cut is a shutdown, which `authorize`
+                // knows nothing about.
+                state.hooks.sync(HookPoint::WsTick);
+                if last_seen.elapsed() >= idle_limit {
+                    tracing::info!(device = %principal.device_id, "closing websocket (idle)");
+                    return socket.close(CLOSE_GOING_AWAY, "idle timeout").await;
+                }
+                // In case access ended between the two checks on this tick: see `ws_loop`.
+                if let Err(e) = state.authorize(principal, OffsetDateTime::now_utc()) {
+                    return socket.close(access_close_code(e), access_code(e).as_str()).await;
+                }
+                if !socket.send(Message::Ping(Default::default())).await {
+                    return;
+                }
+            }
+            Some(ev) = room_events.recv() => {
+                // The cut is checked again by `send`.
+                if !socket.send_event(&ev).await {
+                    return;
+                }
+            }
+            msg = socket.recv() => {
+                state.hooks.sync(HookPoint::WsReceived);
+                // Several messages may be handled without giving way to `ws_loop`. After a cut,
+                // none of them may be. (`send` checks again, but this stops the command.)
+                if guard.token.is_cancelled() {
+                    return;
+                }
+                let msg = match msg {
+                    Some(Ok(m)) => {
+                        last_seen = tokio::time::Instant::now();
+                        m
+                    }
+                    // Includes frames above the size limit (tungstenite capacity error).
+                    _ => return,
+                };
+                match msg {
+                    Message::Text(t) => {
+                        let outcome = handle_text(state, principal, t.as_bytes());
+                        // The frame may have held a `secret.submit` value: wipe the buffer we
+                        // own (best effort: only if no other reference to it exists).
+                        wipe_frame(Message::Text(t));
+                        state.hooks.sync(HookPoint::WsHandled);
+                        match outcome {
+                            Outcome::None => {}
+                            Outcome::Reply(ev) => {
+                                if !socket.send_event(&ev).await {
+                                    return;
+                                }
+                            }
+                            Outcome::Close(code, reason) => return socket.close(code, reason).await,
+                        }
+                    }
+                    Message::Binary(_) => {
+                        let ev = error_event(ErrorCode::ProtoInvalid, "binary frames not accepted", None);
+                        if !socket.send_event(&ev).await {
+                            return;
+                        }
+                    }
+                    Message::Close(_) => return,
+                    // tungstenite has prepared its own pong, but would only write it during
+                    // later reads, without waiting. With a client that does not read, the
+                    // bridge would then keep reading, and pongs would fill the write buffer up
+                    // to `MAX_WRITE_BUFFER`. (After that, tungstenite keeps only the newest one,
+                    // so this is bounded, but only by that limit.) A close frame would come after
+                    // them. This replaces that pong, so there is still only one, and waits for
+                    // it like for any reply.
+                    Message::Ping(data) => {
+                        if !socket.send(Message::Pong(data)).await {
+                            return;
+                        }
+                    }
+                    Message::Pong(_) => {}
+                }
+            }
+        }
+    }
+}
+
+fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -> Outcome {
+    let now = OffsetDateTime::now_utc();
+    // Every command re-checks emergency lock / revocation / expiry / serial binding.
+    let rec = match state.authorize(principal, now) {
+        Ok(r) => r,
+        Err(e) => return Outcome::Close(access_close_code(e), access_code(e).as_str()),
+    };
+    let cmd = match parse_client_frame(bytes) {
+        Ok(c) => c,
+        Err(e) if e.code == ErrorCode::ProtoTooLarge && bytes.len() > MAX_FRAME_BYTES => {
+            return Outcome::Close(close_code::TOO_LARGE, ErrorCode::ProtoTooLarge.as_str());
+        }
+        Err(e) => return Outcome::Reply(error_event(e.code, e.detail, None)),
+    };
+    let crid = cmd.client_request_id.clone();
+    // The TLS principal is the only identity. Any claimed deviceId must match it.
+    let claims = [
+        cmd.device_claim.as_deref(),
+        cmd.command.payload_device_claim(),
+    ];
+    if claims.iter().flatten().any(|c| *c != principal.device_id) {
+        tracing::warn!(device = %principal.device_id, "principal mismatch in command");
+        return Outcome::Reply(error_event(
+            ErrorCode::AuthPrincipalMismatch,
+            "deviceId does not match TLS principal",
+            crid,
+        ));
+    }
+    let Some(crid_val) = crid.clone() else {
+        return Outcome::Reply(error_event(
+            ErrorCode::ProtoInvalid,
+            "clientRequestId required",
+            None,
+        ));
+    };
+    match state
+        .dedupe
+        .check_and_record(&principal.device_id, &crid_val, now)
+    {
+        DedupeOutcome::Fresh => {}
+        DedupeOutcome::Duplicate => {
+            return Outcome::Reply(error_event(
+                ErrorCode::ProtoDuplicate,
+                "duplicate clientRequestId",
+                crid,
+            ));
+        }
+        DedupeOutcome::Full => {
+            return Outcome::Reply(error_event(
+                ErrorCode::RateLimited,
+                "too many pending request ids",
+                crid,
+            ));
+        }
+    }
+    match cmd.command {
+        ClientCommand::Room(frame) => {
+            let Some(live) = state.live.get() else {
+                return Outcome::Reply(error_event(
+                    ErrorCode::ProtoNotImplemented,
+                    "not enabled in this build",
+                    crid,
+                ));
+            };
+            match live.handle(&rec, bytes, frame, cmd.room_id.as_deref(), &crid_val) {
+                Some(ev) => Outcome::Reply(ev),
+                None => Outcome::None,
+            }
+        }
+        ClientCommand::RoomList => match state.live.get() {
+            Some(live) => Outcome::Reply(live.room_list(&rec, &crid_val)),
+            None => Outcome::Reply(event("room.list.result", crid, json!({"rooms": []}))),
+        },
+        _ => Outcome::Reply(dispatch(state, &rec, cmd, now)),
+    }
+}
+
+/// Best effort: zero a text frame's buffer once it is handled, if this is its only owner.
+/// tungstenite may still share it with its read buffer, and TLS/WS internals keep their own
+/// copies (PROTOCOL §10.2 `secret.submit`).
+fn wipe_frame(msg: Message) {
+    if let Ok(mut buf) = msg.into_data().try_into_mut() {
+        buf.fill(0);
+        std::hint::black_box(&buf);
+    }
+}
+
+fn dispatch(
+    state: &BridgeState,
+    rec: &DeviceRecord,
+    cmd: ParsedCommand,
+    now: OffsetDateTime,
+) -> ServerEvent {
+    let crid = cmd.client_request_id.clone();
+    match cmd.command {
+        ClientCommand::SyncRequest(_) => event(
+            "sync.complete",
+            crid,
+            json!({"sequence": state.sequence.load(std::sync::atomic::Ordering::SeqCst)}),
+        ),
+        // Handled in `handle_text` (room service).
+        ClientCommand::RoomList | ClientCommand::Room(_) => error_event(
+            ErrorCode::ProtoNotImplemented,
+            "not enabled in this build",
+            crid,
+        ),
+        ClientCommand::ApprovalResponse(p) => {
+            let Some(req) = state.approvals.get(&p.request_id) else {
+                return error_event(ErrorCode::ApprovalNotFound, "unknown requestId", crid);
+            };
+            let current = state.current_session(&req.room_id);
+            match state.approvals.respond(
+                rec,
+                &p.request_id,
+                &p.selected_option_id,
+                &p.action_digest,
+                current.as_ref(),
+                now,
+            ) {
+                // PTY delivery is not wired (G2/G3 not passed): the approval is consumed and the
+                // server-owned bytes are dropped; the client is told delivery did not happen.
+                Ok(_server_bytes) => event(
+                    "approval.resolved",
+                    crid,
+                    json!({"requestId": p.request_id, "state": "consumed", "delivered": false}),
+                ),
+                Err(e) => error_event(e.code(), "approval rejected", crid),
+            }
+        }
+        // Remote execution / room control stays disabled until G2 (authorization) and G3
+        // (input/approval) gates pass.
+        ClientCommand::MessageSend(_)
+        | ClientCommand::LeaseAcquire
+        | ClientCommand::LeaseRelease
+        | ClientCommand::InteractionInput(_)
+        | ClientCommand::ControlChallengeRequest(_)
+        | ClientCommand::ControlSigned(_) => error_event(
+            ErrorCode::ProtoNotImplemented,
+            "not enabled in this build",
+            crid,
+        ),
+    }
+}

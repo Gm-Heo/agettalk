@@ -1,0 +1,1117 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -108,7 +108,7 @@
+ version = "1.9.2"
+ 
+ [dependencies.bytes]
+-version = "1.4"
++version = "1.8"
+ 
+ [dependencies.crossbeam-queue]
+ version = "0.3"
+@@ -237,3 +237,7 @@
+ 
+ [profile.bench]
+ debug = 2
++
++# AGETTALK patch: password and auth scratch buffers are zeroized (see AGETTALK_PATCHES.md).
++[dependencies.zeroize]
++version = "1.9"
+diff -ruN a/src/buffer_pool.rs b/src/buffer_pool.rs
+--- a/src/buffer_pool.rs
++++ b/src/buffer_pool.rs
+@@ -46,7 +46,21 @@
+             .pop()
+             .unwrap_or_else(|| Vec::with_capacity(self.buffer_init_cap));
+         debug_assert_eq!(buf.len(), 0);
+-        PooledBuf(buf, self.clone())
++        PooledBuf(buf, self.clone(), false)
++    }
++
++    // AGETTALK patch (P3): a buffer for authentication data. It never comes from or goes back to
++    // the pool: a fresh allocation of `cap` bytes (so writing up to `cap` bytes does not
++    // reallocate and leave a copy behind), zeroized when dropped.
++    pub fn get_secret(self: &Arc<Self>, cap: usize) -> PooledBuf {
++        PooledBuf(Vec::with_capacity(cap), self.clone(), true)
++    }
++
++    pub fn get_secret_with<T: AsRef<[u8]>>(self: &Arc<Self>, content: T) -> PooledBuf {
++        let content = content.as_ref();
++        let mut buf = self.get_secret(content.len() + 64);
++        buf.as_mut().extend_from_slice(content);
++        buf
+     }
+ 
+     pub fn get_with<T: AsRef<[u8]>>(self: &Arc<Self>, content: T) -> PooledBuf {
+@@ -74,8 +88,21 @@
+     }
+ }
+ 
+-#[derive(Debug)]
+-pub struct PooledBuf(Vec<u8>, Arc<BufferPool>);
++// AGETTALK patch (P3): the third field marks a secret buffer (see `BufferPool::get_secret`).
++pub struct PooledBuf(Vec<u8>, Arc<BufferPool>, bool);
++
++impl std::fmt::Debug for PooledBuf {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        if self.2 {
++            f.write_str("PooledBuf(<redacted>)")
++        } else {
++            f.debug_tuple("PooledBuf")
++                .field(&self.0)
++                .field(&self.1)
++                .finish()
++        }
++    }
++}
+ 
+ impl AsMut<Vec<u8>> for PooledBuf {
+     fn as_mut(&mut self) -> &mut Vec<u8> {
+@@ -93,6 +120,11 @@
+ 
+ impl Drop for PooledBuf {
+     fn drop(&mut self) {
++        if self.2 {
++            // Zeroes the contents and the spare capacity, then frees.
++            zeroize::Zeroize::zeroize(&mut self.0);
++            return;
++        }
+         self.1.put(take(&mut self.0))
+     }
+ }
+diff -ruN a/src/conn/mod.rs b/src/conn/mod.rs
+--- a/src/conn/mod.rs
++++ b/src/conn/mod.rs
+@@ -15,7 +15,7 @@
+     crypto,
+     io::ParseBuf,
+     packets::{
+-        AuthPlugin, AuthSwitchRequest, CommonOkPacket, ErrPacket, HandshakePacket,
++        AuthPlugin, AuthPluginData, AuthSwitchRequest, CommonOkPacket, ErrPacket, HandshakePacket,
+         HandshakeResponse, OkPacket, OkPacketDeserializer, OldAuthSwitchRequest, OldEofPacket,
+         ResultSetTerminator, SslRequest,
+     },
+@@ -40,7 +40,7 @@
+     consts::{CapabilityFlags, Command, StatusFlags},
+     error::*,
+     io::Stream,
+-    opts::Opts,
++    opts::{Opts, SecretPass},
+     queryable::{
+         query_result::{QueryResult, ResultSetMeta},
+         transaction::TxStatus,
+@@ -84,6 +84,23 @@
+     }
+ }
+ 
++/// AGETTALK patch (P3): zero the authentication response (scramble or cleartext) once it has
++/// been serialized. Best effort: earlier stack copies made by moves are not reachable.
++fn wipe_auth_data(data: Option<AuthPluginData<'_>>) {
++    use zeroize::Zeroize;
++    if let Some(mut data) = data {
++        match &mut data {
++            AuthPluginData::Old(x) => x.zeroize(),
++            AuthPluginData::Native(x) => x.zeroize(),
++            AuthPluginData::Sha2(x) => x.zeroize(),
++            AuthPluginData::Ed25519(x) => x.zeroize(),
++            AuthPluginData::Parsec(x) => x.zeroize(),
++            AuthPluginData::Clear(Cow::Owned(x)) => x.zeroize(),
++            AuthPluginData::Clear(Cow::Borrowed(_)) => {}
++        }
++    }
++}
++
+ /// Pending result set.
+ #[derive(Debug, Clone)]
+ pub(crate) enum PendingResult {
+@@ -125,6 +142,9 @@
+     /// One-time connection-level infile handler.
+     infile_handler:
+         Option<Pin<Box<dyn Future<Output = crate::Result<InfileData>> + Send + Sync + 'static>>>,
++    /// AGETTALK patch (P2): the password, only while authenticating (connect, change_user).
++    /// Not in `Debug`.
++    auth_pass: Option<SecretPass>,
+ }
+ 
+ impl fmt::Debug for ConnInner {
+@@ -146,6 +166,11 @@
+ }
+ 
+ impl ConnInner {
++    // AGETTALK patch (P2).
++    fn auth_pass(&self) -> Option<&str> {
++        self.auth_pass.as_ref().map(SecretPass::as_str)
++    }
++
+     /// Constructs an empty connection.
+     fn empty(opts: Opts) -> ConnInner {
+         let ttl_deadline = opts.pool_opts().new_connection_ttl_deadline();
+@@ -177,6 +202,7 @@
+             infile_handler: None,
+             reset_upon_returning_to_a_pool: false,
+             active_since: Instant::now(),
++            auth_pass: None,
+         }
+     }
+ 
+@@ -202,6 +228,38 @@
+     inner: Box<ConnInner>,
+ }
+ 
++/// AGETTALK patch (P3): holds the password of a re-authentication (`change_user`) in the
++/// connection. When it goes out of scope, however that happens (completion, error, or the
++/// future being dropped), the password is dropped (zeroized) and the write buffer is wiped.
++struct AuthScratchGuard<'a>(&'a mut Conn);
++
++impl<'a> AuthScratchGuard<'a> {
++    fn new(conn: &'a mut Conn, pass: Option<SecretPass>) -> Self {
++        conn.inner.auth_pass = pass;
++        AuthScratchGuard(conn)
++    }
++}
++
++impl std::ops::Deref for AuthScratchGuard<'_> {
++    type Target = Conn;
++    fn deref(&self) -> &Conn {
++        self.0
++    }
++}
++
++impl std::ops::DerefMut for AuthScratchGuard<'_> {
++    fn deref_mut(&mut self) -> &mut Conn {
++        self.0
++    }
++}
++
++impl Drop for AuthScratchGuard<'_> {
++    fn drop(&mut self) {
++        self.0.inner.auth_pass = None;
++        self.0.wipe_auth_scratch();
++    }
++}
++
+ impl Conn {
+     /// Returns connection identifier.
+     pub fn id(&self) -> u32 {
+@@ -602,7 +660,7 @@
+         let auth_data = self
+             .inner
+             .auth_plugin
+-            .gen_data(self.inner.opts.pass(), &self.inner.nonce);
++            .gen_data(self.inner.auth_pass(), &self.inner.nonce);
+ 
+         let handshake_response = HandshakeResponse::new(
+             auth_data.as_deref(),
+@@ -620,8 +678,11 @@
+         .with_mariadb_ext_capabilities(self.inner.mariadb_capabilities);
+ 
+         // Serialize here to satisfy borrow checker.
+-        let mut buf = crate::buffer_pool().get();
++        // AGETTALK patch (P3): secret buffer; the scramble is wiped before the write.
++        let mut buf = crate::buffer_pool().get_secret(1024);
+         handshake_response.serialize(buf.as_mut());
++        drop(handshake_response);
++        wipe_auth_data(auth_data);
+ 
+         self.write_packet(buf).await?;
+         self.inner.handshake_complete = true;
+@@ -646,35 +707,65 @@
+ 
+             self.inner.auth_plugin = auth_switch_request.auth_plugin().clone().into_owned();
+ 
++            // AGETTALK patch (P5): refuse, before sending anything, a plugin this build cannot
++            // answer. Upstream panics in `gen_data` for ed25519/parsec without their features.
++            match &self.inner.auth_plugin {
++                #[cfg(not(feature = "client_ed25519"))]
++                AuthPlugin::Ed25519 => {
++                    return Err(DriverError::AuthPluginUnsupported {
++                        name: "client_ed25519".into(),
++                    }
++                    .into());
++                }
++                #[cfg(not(feature = "client_parsec"))]
++                AuthPlugin::MariadbParsec { .. } => {
++                    return Err(DriverError::AuthPluginUnsupported {
++                        name: "parsec".into(),
++                    }
++                    .into());
++                }
++                AuthPlugin::Other(name) => {
++                    return Err(DriverError::AuthPluginUnsupported {
++                        name: String::from_utf8_lossy(name.as_ref()).into_owned(),
++                    }
++                    .into());
++                }
++                _ => {}
++            }
++
+             let plugin_data = match &self.inner.auth_plugin {
+                 x @ AuthPlugin::CachingSha2Password => {
+-                    x.gen_data(self.inner.opts.pass(), &self.inner.nonce)
++                    x.gen_data(self.inner.auth_pass(), &self.inner.nonce)
+                 }
+                 x @ AuthPlugin::MysqlNativePassword => {
+-                    x.gen_data(self.inner.opts.pass(), &self.inner.nonce)
++                    x.gen_data(self.inner.auth_pass(), &self.inner.nonce)
+                 }
+                 x @ AuthPlugin::MysqlOldPassword => {
+                     if self.inner.opts.secure_auth() {
+                         return Err(DriverError::MysqlOldPasswordDisabled.into());
+                     } else {
+-                        x.gen_data(self.inner.opts.pass(), &self.inner.nonce)
++                        x.gen_data(self.inner.auth_pass(), &self.inner.nonce)
+                     }
+                 }
+                 x @ AuthPlugin::MysqlClearPassword => {
+                     if self.inner.opts.enable_cleartext_plugin() {
+-                        x.gen_data(self.inner.opts.pass(), &self.inner.nonce)
++                        x.gen_data(self.inner.auth_pass(), &self.inner.nonce)
+                     } else {
+                         return Err(DriverError::CleartextPluginDisabled.into());
+                     }
+                 }
+-                x @ AuthPlugin::Ed25519 => x.gen_data(self.inner.opts.pass(), &self.inner.nonce),
++                x @ AuthPlugin::Ed25519 => x.gen_data(self.inner.auth_pass(), &self.inner.nonce),
+                 // For parsec at this point we need to send an empty packet first
+                 _x @ AuthPlugin::MariadbParsec { .. } => None,
+-                x @ AuthPlugin::Other(_) => x.gen_data(self.inner.opts.pass(), &self.inner.nonce),
++                x @ AuthPlugin::Other(_) => x.gen_data(self.inner.auth_pass(), &self.inner.nonce),
+             };
+ 
+             if let Some(plugin_data) = plugin_data {
+-                self.write_struct(&plugin_data.into_owned()).await?;
++                // AGETTALK patch (P3): secret buffer; the scramble is wiped before the write.
++                let mut buf = crate::buffer_pool().get_secret(256);
++                plugin_data.serialize(buf.as_mut());
++                wipe_auth_data(Some(plugin_data));
++                self.write_packet(buf).await?;
+             } else {
+                 self.write_packet(crate::buffer_pool().get()).await?;
+             }
+@@ -776,7 +867,7 @@
+             let plugin_data = self
+                 .inner
+                 .auth_plugin
+-                .gen_data(self.inner.opts.pass(), &self.inner.nonce)
++                .gen_data(self.inner.auth_pass(), &self.inner.nonce)
+                 .unwrap();
+ 
+             self.write_struct(&plugin_data.into_owned()).await?;
+@@ -805,8 +896,9 @@
+                     self.drop_packet().await
+                 }
+                 Some(0x04) => {
+-                    let pass = self.inner.opts.pass().unwrap_or_default();
+-                    let mut pass = crate::buffer_pool().get_with(pass.as_bytes());
++                    let pass = self.inner.auth_pass().unwrap_or_default();
++                    // AGETTALK patch (P3): plaintext password in a secret buffer.
++                    let mut pass = crate::buffer_pool().get_secret_with(pass.as_bytes());
+                     pass.as_mut().push(0);
+ 
+                     if self.is_secure() || self.is_socket() {
+@@ -931,14 +1023,9 @@
+         }
+     }
+ 
+-    /// Returns future that reads packets from a server.
+-    pub(crate) async fn read_packets(&mut self, n: usize) -> Result<Vec<PooledBuf>> {
+-        let mut packets = Vec::with_capacity(n);
+-        for _ in 0..n {
+-            packets.push(self.read_packet().await?);
+-        }
+-        Ok(packets)
+-    }
++    // AGETTALK patch (P7): `read_packets(n)` removed. Its only caller (`read_column_defs`) now
++    // reads the packets one by one under a bound; it preallocated `n` entries for a count the
++    // server chose.
+ 
+     pub(crate) async fn write_packet(&mut self, data: PooledBuf) -> Result<()> {
+         crate::io::WritePacket::new(&mut *self, data)
+@@ -1024,8 +1111,7 @@
+     pub fn new<T: Into<Opts>>(opts: T) -> crate::BoxFuture<'static, Conn> {
+         let opts = opts.into();
+         async move {
+-            let mut conn = Conn::empty(opts.clone());
+-
++            Conn::require_tls(&opts)?;
+             let stream = if let Some(_path) = opts.socket() {
+                 #[cfg(unix)]
+                 {
+@@ -1038,23 +1124,90 @@
+                 Stream::connect_tcp(opts.hostport_or_url(), keepalive).await?
+             };
+ 
+-            conn.inner.stream = Some(stream);
+-            conn.setup_stream()?;
+-            conn.handle_handshake().await?;
+-            conn.switch_to_ssl_if_needed().await?;
+-            conn.do_handshake_response().await?;
+-            conn.continue_auth().await?;
+-            conn.switch_to_compression()?;
+-            conn.read_settings().await?;
+-            conn.reconnect_via_socket_if_needed().await?;
+-            conn.run_init_commands().await?;
+-            conn.run_setup_commands().await?;
++            Conn::connect_on(opts, stream, true).await
++        }
++        .boxed()
++    }
+ 
+-            Ok(conn)
++    /// AGETTALK patch (P1): connect over a caller-supplied, already connected byte stream (an
++    /// SSH channel, an in-memory pipe, ...). Address, socket and keepalive options are not used;
++    /// everything else is as in [`Conn::new`]. If `ssl_opts` are set, rustls runs on top of
++    /// `stream` with the same root store, verifier and server-name check (the name is
++    /// `tls_hostname_override` or `ip_or_hostname`). There is never a socket reconnect.
++    #[cfg(feature = "rustls-tls")]
++    pub fn new_on_stream<T, S>(opts: T, stream: S) -> crate::BoxFuture<'static, Conn>
++    where
++        T: Into<Opts>,
++        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
++    {
++        let opts = opts.into();
++        async move {
++            Conn::require_tls(&opts)?;
++            let stream = Stream::connect_custom(Box::new(stream));
++            Conn::connect_on(opts, stream, false).await
+         }
+         .boxed()
+     }
+ 
++    /// AGETTALK patch (P1, P2): the connection phase over an open stream. The password is
++    /// taken out of `opts` first (the connection keeps password-free `Opts`), used for
++    /// authentication only, and dropped (zeroized) right after it.
++    ///
++    /// AGETTALK patch (P6): refuses to run without `ssl_opts`, before anything is sent. The
++    /// write buffer is zeroed on every path: on success right after authentication, otherwise
++    /// when the `Stream` is dropped (`?` returns and a dropped future alike).
++    async fn connect_on(opts: Opts, stream: Stream, socket_reconnect: bool) -> Result<Conn> {
++        Conn::require_tls(&opts)?;
++        let (opts, pass) = opts.take_pass();
++        let mut conn = Conn::empty(opts);
++        conn.inner.auth_pass = pass;
++
++        conn.inner.stream = Some(stream);
++        conn.setup_stream()?;
++        conn.handle_handshake().await?;
++        conn.switch_to_ssl_if_needed().await?;
++        conn.do_handshake_response().await?;
++        conn.continue_auth().await?;
++        let pass = conn.inner.auth_pass.take();
++        conn.wipe_auth_scratch();
++        // Kept only if a socket reconnect (a second authentication) may follow.
++        let pass = if socket_reconnect && conn.inner.opts.prefer_socket() {
++            pass
++        } else {
++            drop(pass);
++            None
++        };
++        conn.switch_to_compression()?;
++        conn.read_settings().await?;
++        if socket_reconnect {
++            conn.reconnect_via_socket_if_needed(pass).await?;
++        }
++        conn.run_init_commands().await?;
++        conn.run_setup_commands().await?;
++
++        Ok(conn)
++    }
++
++    /// AGETTALK patch (P6): there is no plaintext mode in this build.
++    fn require_tls(opts: &Opts) -> Result<()> {
++        if opts.ssl_opts().is_none() {
++            return Err(DriverError::TlsRequired.into());
++        }
++        Ok(())
++    }
++
++    /// AGETTALK patch (P3): zero the framed write buffer after authentication packets.
++    fn wipe_auth_scratch(&mut self) {
++        if let Some(stream) = self.inner.stream.as_mut() {
++            stream.wipe_write_buffer();
++        }
++    }
++
++    /// AGETTALK patch: `true` if the server announced itself as MariaDB in the handshake.
++    pub fn is_mariadb(&self) -> bool {
++        self.inner.is_mariadb
++    }
++
+     /// Returns a future that resolves to [`Conn`].
+     pub async fn from_url<T: AsRef<str>>(url: T) -> Result<Conn> {
+         Conn::new(Opts::from_str(url.as_ref())?).await
+@@ -1063,11 +1216,16 @@
+     /// Will try to reconnect via socket using socket address in `self.inner.socket`.
+     ///
+     /// Won't try to reconnect if socket connection is already enforced in [`Opts`].
+-    async fn reconnect_via_socket_if_needed(&mut self) -> Result<()> {
++    ///
++    /// AGETTALK patch (P2): the connection's `Opts` have no password, so the one used for the
++    /// first authentication is passed in (and dropped when this returns).
++    async fn reconnect_via_socket_if_needed(&mut self, pass: Option<SecretPass>) -> Result<()> {
+         if let Some(socket) = self.inner.socket.as_ref() {
+             let opts = self.inner.opts.clone();
+             if opts.socket().is_none() {
+-                let opts = OptsBuilder::from_opts(opts).socket(Some(&**socket));
++                let opts = OptsBuilder::from_opts(opts)
++                    .socket(Some(&**socket))
++                    .pass(pass.as_ref().map(SecretPass::as_str));
+                 if let Ok(conn) = Conn::new(opts).await {
+                     let old_conn = std::mem::replace(self, conn);
+                     // tidy up the old connection
+@@ -1263,29 +1421,31 @@
+     /// * Connection options will be permanently updated.
+     ///
+     /// [1]: https://dev.mysql.com/doc/c-api/5.7/en/mysql-change-user.html
+-    pub async fn change_user(&mut self, opts: ChangeUserOpts) -> Result<()> {
+-        // We'll kick this connection from a pool if opts are changed.
+-        if opts != ChangeUserOpts::default() {
+-            let mut opts_changed = false;
+-            if let Some(user) = opts.user() {
+-                opts_changed |= user != self.opts().user()
+-            };
+-            if let Some(pass) = opts.pass() {
+-                opts_changed |= pass != self.opts().pass()
+-            };
+-            if let Some(db_name) = opts.db_name() {
+-                opts_changed |= db_name != self.opts().db_name()
+-            };
+-            if opts_changed {
+-                if let Some(pool) = self.inner.pool.take() {
+-                    pool.cancel_connection();
+-                }
+-            }
++    ///
++    /// AGETTALK patch (P2): `COM_CHANGE_USER` authenticates again and the password is not kept
++    /// after the first authentication, so `opts` must carry one (`with_pass`); otherwise this
++    /// fails with `DriverError::PasswordNotRetained` before anything is sent. The given
++    /// password is used for this authentication only and is not stored in the connection's
++    /// `Opts`.
++    pub async fn change_user(&mut self, mut opts: ChangeUserOpts) -> Result<()> {
++        let Some(pass) = opts.take_pass() else {
++            return Err(DriverError::PasswordNotRetained.into());
++        };
++        // AGETTALK patch (P2): the previous password is not known, so the credentials always
++        // count as changed and the connection leaves its pool (upstream compared opts here).
++        if let Some(pool) = self.inner.pool.take() {
++            pool.cancel_connection();
+         }
+ 
+         let conn_opts = &mut self.inner.opts;
+         opts.update_opts(conn_opts);
+-        self.routine(routines::ChangeUser).await?;
++        // The guard drops the password and wipes the write buffer on every exit, a dropped
++        // future included.
++        let res = {
++            let mut guard = AuthScratchGuard::new(self, pass);
++            guard.routine(routines::ChangeUser).await
++        };
++        res?;
+         self.inner.stmt_cache.clear();
+         self.inner.infile_handler = None;
+         self.run_setup_commands().await?;
+diff -ruN a/src/conn/routines/change_user.rs b/src/conn/routines/change_user.rs
+--- a/src/conn/routines/change_user.rs
++++ b/src/conn/routines/change_user.rs
+@@ -3,6 +3,7 @@
+ use mysql_common::{
+     constants::{UTF8MB4_GENERAL_CI, UTF8_GENERAL_CI},
+     packets::{ComChangeUser, ComChangeUserMoreData},
++    proto::MySerialize,
+ };
+ #[cfg(feature = "tracing")]
+ use tracing::debug_span;
+@@ -26,15 +27,17 @@
+             mysql_async.connection.id = conn.id()
+         );
+ 
++        // AGETTALK patch (P2, P3): the password comes from `auth_pass` (set by
++        // `Conn::change_user` for this call only); the scramble is wiped once serialized and the
++        // packet goes through a secret buffer.
++        let auth_data = conn
++            .inner
++            .auth_plugin
++            .gen_data(conn.inner.auth_pass(), &conn.inner.nonce);
+         let com_change_user = ComChangeUser::new()
+             .with_user(conn.opts().user().map(|x| x.as_bytes()))
+             .with_database(conn.opts().db_name().map(|x| x.as_bytes()))
+-            .with_auth_plugin_data(
+-                conn.inner
+-                    .auth_plugin
+-                    .gen_data(conn.opts().pass(), &conn.inner.nonce)
+-                    .as_deref(),
+-            )
++            .with_auth_plugin_data(auth_data.as_deref())
+             .with_more_data(Some(
+                 ComChangeUserMoreData::new(if conn.inner.version >= (5, 5, 3) {
+                     UTF8MB4_GENERAL_CI
+@@ -43,11 +46,16 @@
+                 })
+                 .with_auth_plugin(Some(conn.inner.auth_plugin.clone()))
+                 .with_connect_attributes(conn.opts().connect_attributes().cloned()),
+-            ))
+-            .into_owned();
++            ));
++        let mut buf = crate::buffer_pool().get_secret(1024);
++        com_change_user.serialize(buf.as_mut());
++        drop(com_change_user);
++        crate::conn::wipe_auth_data(auth_data);
+ 
+         let fut = async move {
+-            conn.write_command(&com_change_user).await?;
++            conn.clean_dirty().await?;
++            conn.reset_seq_id();
++            conn.write_packet(buf).await?;
+             conn.inner.auth_switched = false;
+             conn.continue_auth().await?;
+             Ok(())
+diff -ruN a/src/conn/routines/helpers.rs b/src/conn/routines/helpers.rs
+--- a/src/conn/routines/helpers.rs
++++ b/src/conn/routines/helpers.rs
+@@ -135,7 +135,10 @@
+         // Reading 1st byte only if metadata skip is not possible, otherwise it can be a part of the first column definition.
+         // Reading column metadata only if it is not skipped - if skip is not possible or if metadata is present.
+         let meta = if !(P::metadata_skip_possible(self) && packet.first() == Some(&0x00)) {
+-            let columns = self.read_column_defs(column_count as usize).await?;
++            // AGETTALK patch (P7): bounded in `read_column_defs` (no truncating cast).
++            let columns = self
++                .read_column_defs(usize::try_from(column_count).unwrap_or(usize::MAX))
++                .await?;
+             // Statement must have latest version of the metadata.
+             if let Some(stmt) = stmt {
+                 stmt.update_columns_metadata(columns.clone());
+diff -ruN a/src/error/mod.rs b/src/error/mod.rs
+--- a/src/error/mod.rs
++++ b/src/error/mod.rs
+@@ -155,6 +155,22 @@
+     #[error("Unknown authentication plugin `{}'.", name)]
+     UnknownAuthPlugin { name: String },
+ 
++    // AGETTALK patch (P5).
++    #[error("Authentication plugin `{}' is not supported by this build.", name)]
++    AuthPluginUnsupported { name: String },
++
++    // AGETTALK patch (P6).
++    #[error("TLS is required: `ssl_opts` must be set.")]
++    TlsRequired,
++
++    // AGETTALK patch (P2).
++    #[error("The password is not kept after authentication; supply a fresh password.")]
++    PasswordNotRetained,
++
++    // AGETTALK patch (P7).
++    #[error("Result set metadata too large ({} columns announced).", columns)]
++    ResultMetadataTooLarge { columns: u64 },
++
+     #[error("Packet too large.")]
+     PacketTooLarge,
+ 
+diff -ruN a/src/io/mod.rs b/src/io/mod.rs
+--- a/src/io/mod.rs
++++ b/src/io/mod.rs
+@@ -115,6 +115,65 @@
+     }
+ }
+ 
++/// AGETTALK patch (P1): a byte stream supplied by the caller (see `Conn::new_on_stream`).
++#[cfg(feature = "rustls-tls")]
++pub trait CustomIo: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
++#[cfg(feature = "rustls-tls")]
++impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> CustomIo for T {}
++
++/// AGETTALK patch (P1): the caller's stream. The `Mutex` is never locked (only `get_mut`); it
++/// only makes the wrapper `Sync`, as `TcpStream` is, so `Conn` stays `Sync`.
++#[cfg(feature = "rustls-tls")]
++pub(crate) struct CustomStream(std::sync::Mutex<Box<dyn CustomIo>>);
++
++#[cfg(feature = "rustls-tls")]
++impl CustomStream {
++    fn io(&mut self) -> Pin<&mut dyn CustomIo> {
++        let io = self
++            .0
++            .get_mut()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        Pin::new(&mut **io)
++    }
++}
++
++#[cfg(feature = "rustls-tls")]
++impl fmt::Debug for CustomStream {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.write_str("CustomStream")
++    }
++}
++
++#[cfg(feature = "rustls-tls")]
++impl AsyncRead for CustomStream {
++    fn poll_read(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        self.get_mut().io().poll_read(cx, buf)
++    }
++}
++
++#[cfg(feature = "rustls-tls")]
++impl AsyncWrite for CustomStream {
++    fn poll_write(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        self.get_mut().io().poll_write(cx, buf)
++    }
++
++    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        self.get_mut().io().poll_flush(cx)
++    }
++
++    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        self.get_mut().io().poll_shutdown(cx)
++    }
++}
++
+ #[derive(Debug)]
+ pub(crate) enum Endpoint {
+     Plain(Option<TcpStream>),
+@@ -124,6 +183,12 @@
+     Secure(tokio_rustls::client::TlsStream<tokio::net::TcpStream>),
+     #[cfg(unix)]
+     Socket(Socket),
++    /// AGETTALK patch (P1): caller-supplied stream, before TLS.
++    #[cfg(feature = "rustls-tls")]
++    Custom(Option<CustomStream>),
++    /// AGETTALK patch (P1): rustls on top of a caller-supplied stream.
++    #[cfg(feature = "rustls-tls")]
++    CustomSecure(tokio_rustls::client::TlsStream<CustomStream>),
+ }
+ 
+ /// This future will check that TcpStream is live.
+@@ -183,11 +248,18 @@
+                 Ok(())
+             }
+             Endpoint::Plain(None) => unreachable!(),
++            // AGETTALK patch (P1): no liveness probe for a caller-supplied stream.
++            #[cfg(feature = "rustls-tls")]
++            Endpoint::Custom(_) | Endpoint::CustomSecure(_) => Ok(()),
+         }
+     }
+ 
+     #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls"))]
+     pub fn is_secure(&self) -> bool {
++        #[cfg(feature = "rustls-tls")]
++        if matches!(self, Endpoint::CustomSecure(_)) {
++            return true;
++        }
+         matches!(self, Endpoint::Secure(_))
+     }
+ 
+@@ -206,6 +278,9 @@
+             }
+             #[cfg(unix)]
+             Endpoint::Socket(_) => (/* inapplicable */),
++            // AGETTALK patch (P1): the caller configures its own stream.
++            #[cfg(feature = "rustls-tls")]
++            Endpoint::Custom(_) | Endpoint::CustomSecure(_) => (/* inapplicable */),
+         }
+         Ok(())
+     }
+@@ -252,6 +327,10 @@
+             Self::Secure(stream) => Pin::new(stream).poll_read(cx, buf),
+             #[cfg(unix)]
+             Self::Socket(stream) => Pin::new(stream).poll_read(cx, buf),
++            #[cfg(feature = "rustls-tls")]
++            Self::Custom(stream) => Pin::new(stream.as_mut().unwrap()).poll_read(cx, buf),
++            #[cfg(feature = "rustls-tls")]
++            Self::CustomSecure(stream) => Pin::new(stream).poll_read(cx, buf),
+         })
+     }
+ }
+@@ -273,6 +352,10 @@
+             Self::Secure(stream) => Pin::new(stream).poll_write(cx, buf),
+             #[cfg(unix)]
+             Self::Socket(stream) => Pin::new(stream).poll_write(cx, buf),
++            #[cfg(feature = "rustls-tls")]
++            Self::Custom(stream) => Pin::new(stream.as_mut().unwrap()).poll_write(cx, buf),
++            #[cfg(feature = "rustls-tls")]
++            Self::CustomSecure(stream) => Pin::new(stream).poll_write(cx, buf),
+         })
+     }
+ 
+@@ -291,6 +374,10 @@
+             Self::Secure(stream) => Pin::new(stream).poll_flush(cx),
+             #[cfg(unix)]
+             Self::Socket(stream) => Pin::new(stream).poll_flush(cx),
++            #[cfg(feature = "rustls-tls")]
++            Self::Custom(stream) => Pin::new(stream.as_mut().unwrap()).poll_flush(cx),
++            #[cfg(feature = "rustls-tls")]
++            Self::CustomSecure(stream) => Pin::new(stream).poll_flush(cx),
+         })
+     }
+ 
+@@ -309,6 +396,10 @@
+             Self::Secure(stream) => Pin::new(stream).poll_shutdown(cx),
+             #[cfg(unix)]
+             Self::Socket(stream) => Pin::new(stream).poll_shutdown(cx),
++            #[cfg(feature = "rustls-tls")]
++            Self::Custom(stream) => Pin::new(stream.as_mut().unwrap()).poll_shutdown(cx),
++            #[cfg(feature = "rustls-tls")]
++            Self::CustomSecure(stream) => Pin::new(stream).poll_shutdown(cx),
+         })
+     }
+ }
+@@ -377,6 +468,44 @@
+         })
+     }
+ 
++    /// AGETTALK patch (P1): wrap a caller-supplied, already connected stream.
++    #[cfg(feature = "rustls-tls")]
++    pub(crate) fn connect_custom(io: Box<dyn CustomIo>) -> Stream {
++        let endpoint = Endpoint::Custom(Some(CustomStream(std::sync::Mutex::new(io))));
++        Stream {
++            closed: false,
++            codec: Box::new(Framed::new(endpoint, PacketCodec::default())).into(),
++        }
++    }
++
++    /// AGETTALK patch (P3): zero the framed write buffer once everything in it has been flushed
++    /// (after authentication packets). Bytes already advanced past are reclaimed first, so the
++    /// whole allocation is overwritten. Never reallocates.
++    pub(crate) fn wipe_write_buffer(&mut self) {
++        if let Some(codec) = self.codec.as_mut() {
++            let buf = codec.write_buffer_mut();
++            if buf.is_empty() {
++                let cap = buf.capacity();
++                let _ = buf.try_reclaim(cap + 1);
++                let cap = buf.capacity();
++                buf.resize(cap, 0);
++                buf.clear();
++            }
++        }
++    }
++
++    /// AGETTALK patch (P3): like `wipe_write_buffer`, but also zeroes bytes still queued
++    /// (unflushed). Only for a stream that is being dropped. Counts the wipe for the test hook.
++    fn wipe_write_buffer_final(&mut self) {
++        if let Some(codec) = self.codec.as_mut() {
++            let buf = codec.write_buffer_mut();
++            buf.iter_mut().for_each(|b| *b = 0);
++            buf.clear();
++        }
++        self.wipe_write_buffer();
++        FINAL_WIPES.with(|n| n.set(n.get() + 1));
++    }
++
+     #[cfg(unix)]
+     pub(crate) async fn connect_socket<P: AsRef<Path>>(path: P) -> io::Result<Stream> {
+         Ok(Stream::new(Socket::new(path).await?))
+@@ -451,7 +580,8 @@
+ 
+     pub(crate) async fn close(mut self) -> std::result::Result<(), IoError> {
+         self.closed = true;
+-        if let Some(mut codec) = self.codec {
++        // AGETTALK patch (P3): `Stream` has a `Drop` now, so the codec is taken, not moved out.
++        if let Some(mut codec) = self.codec.take() {
+             use futures_sink::Sink;
+             std::future::poll_fn(|cx| match Pin::new(&mut *codec).poll_close(cx) {
+                 Poll::Ready(Err(IoError::Io(err))) if err.kind() == NotConnected => {
+@@ -465,6 +595,27 @@
+     }
+ }
+ 
++thread_local! {
++    /// AGETTALK patch (P3), test hook: streams dropped on this thread whose write buffer was
++    /// zeroed by `Stream::drop`.
++    static FINAL_WIPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
++/// AGETTALK patch (P3), test hook: number of streams dropped on the calling thread whose write
++/// buffer `Stream::drop` zeroed (error paths and dropped connect futures included).
++#[doc(hidden)]
++pub fn agettalk_final_wipes() -> usize {
++    FINAL_WIPES.with(|n| n.get())
++}
++
++/// AGETTALK patch (P3): whatever ends a stream (a failed or abandoned connect, a dropped
++/// connection), its write buffer, which may still hold authentication packets, is zeroed.
++impl Drop for Stream {
++    fn drop(&mut self) {
++        self.wipe_write_buffer_final();
++    }
++}
++
+ impl stream::Stream for Stream {
+     type Item = std::result::Result<PooledBuf, IoError>;
+ 
+diff -ruN a/src/io/tls/rustls_io.rs b/src/io/tls/rustls_io.rs
+--- a/src/io/tls/rustls_io.rs
++++ b/src/io/tls/rustls_io.rs
+@@ -90,7 +90,19 @@
+ 
+                 Endpoint::Secure(connection)
+             }
+-            Endpoint::Secure(_) => unreachable!(),
++            // AGETTALK patch (P1): same connector, root store, verifier and server-name check as
++            // a TCP stream, on top of the caller's stream.
++            Endpoint::Custom(ref mut stream) => {
++                let stream = stream.take().unwrap();
++
++                let server_name = ServerName::try_from(domain.as_str())
++                    .map_err(TlsError::InvalidDnsName)?
++                    .to_owned();
++                let connection = tls_connector.connect(server_name, stream).await?;
++
++                Endpoint::CustomSecure(connection)
++            }
++            Endpoint::Secure(_) | Endpoint::CustomSecure(_) => unreachable!(),
+             #[cfg(unix)]
+             Endpoint::Socket(_) => unreachable!(),
+         };
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -452,7 +452,11 @@
+ mod query;
+ mod queryable;
+ 
+-type BoxFuture<'a, T> = futures_core::future::BoxFuture<'a, Result<T>>;
++/// AGETTALK patch (P3): test hook, see `io::agettalk_final_wipes`.
++#[doc(hidden)]
++pub use self::io::agettalk_final_wipes;
++
++type BoxFuture<'a, T> =futures_core::future::BoxFuture<'a, Result<T>>;
+ 
+ fn buffer_pool() -> &'static Arc<crate::buffer_pool::BufferPool> {
+     static BUFFER_POOL: std::sync::OnceLock<Arc<crate::buffer_pool::BufferPool>> =
+diff -ruN a/src/opts/mod.rs b/src/opts/mod.rs
+--- a/src/opts/mod.rs
++++ b/src/opts/mod.rs
+@@ -556,6 +556,30 @@
+     }
+ }
+ 
++// AGETTALK patch (P2, P4): the password. Zeroized when dropped, redacted in `Debug`. A `Conn`
++// takes it out of its `Opts` before connecting (`Opts::take_pass`) and drops it after
++// authentication, so `Conn::opts().pass()` is `None` afterwards.
++#[derive(Clone, Eq, PartialEq)]
++pub(crate) struct SecretPass(zeroize::Zeroizing<String>);
++
++impl SecretPass {
++    pub(crate) fn as_str(&self) -> &str {
++        self.0.as_str()
++    }
++}
++
++impl From<String> for SecretPass {
++    fn from(s: String) -> Self {
++        SecretPass(zeroize::Zeroizing::new(s))
++    }
++}
++
++impl fmt::Debug for SecretPass {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.write_str("<redacted>")
++    }
++}
++
+ #[derive(Clone, Eq, PartialEq, Default, Debug)]
+ pub(crate) struct InnerOpts {
+     mysql_opts: MysqlOpts,
+@@ -591,8 +615,8 @@
+     /// User (defaults to `None`).
+     user: Option<String>,
+ 
+-    /// Password (defaults to `None`).
+-    pass: Option<String>,
++    /// Password (defaults to `None`). AGETTALK patch: `SecretPass`.
++    pass: Option<SecretPass>,
+ 
+     /// Database name (defaults to `None`).
+     db_name: Option<String>,
+@@ -726,6 +750,8 @@
+         }
+ 
+         let mysql_opts = mysql_opts_from_url(&url)?;
++        // AGETTALK patch (P4): the address keeps the URL; it must not keep the password.
++        let _ = url.set_password(None);
+         let address = HostPortOrUrl::Url(url);
+ 
+         let inner_opts = InnerOpts {
+@@ -788,7 +814,7 @@
+     /// # Ok(()) }
+     /// ```
+     pub fn pass(&self) -> Option<&str> {
+-        self.inner.mysql_opts.pass.as_ref().map(AsRef::as_ref)
++        self.inner.mysql_opts.pass.as_ref().map(SecretPass::as_str)
+     }
+ 
+     /// Database name (defaults to `None`).
+@@ -1186,6 +1212,22 @@
+     pub(crate) fn ssl_opts_and_connector(&self) -> Option<&SslOptsAndCachedConnector> {
+         self.inner.mysql_opts.ssl_opts.as_ref()
+     }
++
++    // AGETTALK patch (P2): split off the password. The returned `Opts` has none. If `self` was
++    // the only reference, its password moves (no copy); otherwise the other holders keep theirs.
++    pub(crate) fn take_pass(self) -> (Opts, Option<SecretPass>) {
++        if self.inner.mysql_opts.pass.is_none() {
++            return (self, None);
++        }
++        let mut inner = Arc::unwrap_or_clone(self.inner);
++        let pass = inner.mysql_opts.pass.take();
++        (
++            Opts {
++                inner: Arc::new(inner),
++            },
++            pass,
++        )
++    }
+ }
+ 
+ impl Default for MysqlOpts {
+@@ -1400,7 +1442,7 @@
+ 
+     /// Defines password. See [`Opts::pass`].
+     pub fn pass<T: Into<String>>(mut self, pass: Option<T>) -> Self {
+-        self.opts.pass = pass.map(Into::into);
++        self.opts.pass = pass.map(|p| SecretPass::from(p.into()));
+         self
+     }
+ 
+@@ -1608,11 +1650,18 @@
+ #[derive(Clone, Eq, PartialEq)]
+ pub struct ChangeUserOpts {
+     user: Option<Option<String>>,
+-    pass: Option<Option<String>>,
++    // AGETTALK patch (P2): `SecretPass`.
++    pass: Option<Option<SecretPass>>,
+     db_name: Option<Option<String>>,
+ }
+ 
+ impl ChangeUserOpts {
++    // AGETTALK patch (P2): the password to authenticate with, taken out so `update_opts` never
++    // stores it in the connection's `Opts`.
++    pub(crate) fn take_pass(&mut self) -> Option<Option<SecretPass>> {
++        self.pass.take()
++    }
++
+     pub(crate) fn update_opts(self, opts: &mut Opts) {
+         if self.user.is_none() && self.pass.is_none() && self.db_name.is_none() {
+             return;
+@@ -1625,7 +1674,7 @@
+         }
+ 
+         if let Some(pass) = self.pass {
+-            builder = builder.pass(pass);
++            builder.opts.pass = pass;
+         }
+ 
+         if let Some(db_name) = self.db_name {
+@@ -1652,7 +1701,7 @@
+ 
+     /// Set [`Opts::pass`] to the given value.
+     pub fn with_pass(mut self, pass: Option<String>) -> Self {
+-        self.pass = Some(pass);
++        self.pass = Some(pass.map(SecretPass::from));
+         self
+     }
+ 
+@@ -1677,7 +1726,9 @@
+     /// * if `Some(None)` then `self` will clear password
+     /// * if `Some(Some(_))` then `self` will change password
+     pub fn pass(&self) -> Option<Option<&str>> {
+-        self.pass.as_ref().map(|x| x.as_deref())
++        self.pass
++            .as_ref()
++            .map(|x| x.as_ref().map(SecretPass::as_str))
+     }
+ 
+     /// Returns database name.
+@@ -1722,11 +1773,13 @@
+     }
+ }
+ 
+-fn get_opts_pass_from_url(url: &Url) -> Option<String> {
++fn get_opts_pass_from_url(url: &Url) -> Option<SecretPass> {
+     url.password().map(|pass| {
+-        percent_decode(pass.as_ref())
+-            .decode_utf8_lossy()
+-            .into_owned()
++        SecretPass::from(
++            percent_decode(pass.as_ref())
++                .decode_utf8_lossy()
++                .into_owned(),
++        )
+     })
+ }
+ 
+@@ -2138,12 +2191,13 @@
+     #[test]
+     fn should_convert_url_into_opts() {
+         let url = "mysql://usr:pw@192.168.1.1:3309/dbname?prefer_socket=true";
++        // AGETTALK patch (P4): the stored address no longer carries the password.
+         let parsed_url =
+-            Url::parse("mysql://usr:pw@192.168.1.1:3309/dbname?prefer_socket=true").unwrap();
++            Url::parse("mysql://usr@192.168.1.1:3309/dbname?prefer_socket=true").unwrap();
+ 
+         let mysql_opts = MysqlOpts {
+             user: Some("usr".to_string()),
+-            pass: Some("pw".to_string()),
++            pass: Some("pw".to_string().into()),
+             db_name: Some("dbname".to_string()),
+             prefer_socket: true,
+             ..MysqlOpts::default()
+diff -ruN a/src/queryable/stmt.rs b/src/queryable/stmt.rs
+--- a/src/queryable/stmt.rs
++++ b/src/queryable/stmt.rs
+@@ -313,6 +313,12 @@
+     }
+ }
+ 
++/// AGETTALK patch (P7): most columns accepted in one result set (the prepared-statement
++/// protocol's own limit is `u16::MAX`).
++const MAX_RESULT_COLUMNS: usize = u16::MAX as usize;
++/// AGETTALK patch (P7): most bytes of column definition packets kept for one result set.
++const MAX_COLUMN_DEFS_BYTES: usize = 16 * 1024 * 1024;
++
+ impl crate::Conn {
+     /// Low-level helpers, that reads the given number of column packets terminated by EOF packet.
+     ///
+@@ -323,12 +329,29 @@
+     {
+         let num = num.into();
+         debug_assert!(num > 0);
+-        let packets = self.read_packets(num).await?;
+-        let defs = packets
+-            .into_iter()
+-            .map(|x| ParseBuf(&x).parse(()))
+-            .collect::<std::result::Result<Vec<Column>, _>>()
+-            .map_err(Error::from)?;
++        // AGETTALK patch (P7): the column count comes from the server (a length-encoded
++        // integer in a result set header, up to 2^64). Upstream preallocated a `Vec` of that
++        // length and kept every definition packet (each up to `max_allowed_packet`). Bounded:
++        // at most `MAX_RESULT_COLUMNS` columns and `MAX_COLUMN_DEFS_BYTES` of definitions.
++        if num > MAX_RESULT_COLUMNS {
++            return Err(DriverError::ResultMetadataTooLarge {
++                columns: num as u64,
++            }
++            .into());
++        }
++        let mut defs = Vec::with_capacity(num.min(1024));
++        let mut bytes = 0usize;
++        for _ in 0..num {
++            let packet = self.read_packet().await?;
++            bytes += packet.len();
++            if bytes > MAX_COLUMN_DEFS_BYTES {
++                return Err(DriverError::ResultMetadataTooLarge {
++                    columns: num as u64,
++                }
++                .into());
++            }
++            defs.push(ParseBuf(&packet).parse::<Column>(()).map_err(Error::from)?);
++        }
+ 
+         if !self.has_capabilities(CapabilityFlags::CLIENT_DEPRECATE_EOF) {
+             self.read_packet().await?;

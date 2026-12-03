@@ -1,0 +1,33 @@
+[package]
+name = "bridge-remote"
+description = "AGETTALK SSH adapter: SSH client with PC-pinned host keys, managed command execution, SFTP listing and log tail, direct-tcpip tunnel (no daemon wiring)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bridge-rooms = { path = "../bridge-rooms" }
+russh.workspace = true
+russh-sftp.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+tracing.workspace = true
+mysql_async.workspace = true
+tokio-postgres.workspace = true
+oracledb.workspace = true
+tokio-rustls.workspace = true
+futures-util.workspace = true
+rustls.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+
+[lints]
+workspace = true

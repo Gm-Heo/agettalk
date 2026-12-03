@@ -1,0 +1,1559 @@
+//! Schema, sealed rows, and the authenticated index over all of them.
+//!
+//! The file is an SQLCipher database (every page encrypted and authenticated). That alone does
+//! not detect an older, still valid page or file being put back, so every `body` column also
+//! holds a separately sealed record (see `seal.rs`) and each
+//! commit also replaces the sealed `manifest` row, which holds
+//! * `generation`: +1 per commit,
+//! * `root`: a hash over every device/state row and the audit chain, and
+//! * `prev_root`: the root of the previous generation.
+//!
+//! So adding, deleting, swapping or replaying single rows (for example putting back the
+//! not-yet-revoked body of a revoked device) no longer matches `root`. Replacing the whole
+//! database with an older copy is consistent in itself; the anchor file in `store.rs` catches
+//! that.
+//!
+//! The next root is always computed from the verified in-memory index, never from rows read
+//! back, so a file modified while the daemon runs is not blessed by the next commit.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
+
+use bridge_security::registry::DeviceRecord;
+use bridge_security::rng::{b64std, b64std_decode, sha256};
+use bridge_security::update::{UpdateState, Version};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::rooms::{
+    ApprovalKeyRecord, HostKeyRecord, ProfileRecord, RoomRecord, RoomsRecords, SshKeyRecord,
+};
+use crate::seal::{KEY_LEN, SealError, Sealer};
+
+pub(crate) type Hash = [u8; 32];
+
+/// Audit entries kept; the oldest are pruned (inside the same authenticated commit).
+pub(crate) const AUDIT_MAX_ROWS: usize = if cfg!(test) { 8 } else { 10_000 };
+
+/// Tables added by one schema version, as `(name, exact SQL)`. Schema version = number of steps.
+/// Upgrading runs the new step and re-seals every record under the new version, in one
+/// transaction, because the version is part of each record's associated data. A step may add
+/// no table and only change what the sealed records hold (see [`V2`]): the re-sealing writes
+/// every record in the new form.
+pub(crate) type Step = &'static [(&'static str, &'static str)];
+
+pub(crate) const V1: Step = &[
+    (
+        "audit",
+        "CREATE TABLE audit (seq INTEGER PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+    (
+        "device",
+        "CREATE TABLE device (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+    (
+        "manifest",
+        "CREATE TABLE manifest (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1), body BLOB NOT NULL)",
+    ),
+    (
+        "state",
+        "CREATE TABLE state (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+];
+
+/// Schema 2: every device record has `device_spki_fingerprint`, the fingerprint of the approved
+/// device key, which may be `null` (admin-gui.md 3.3). It lives in the sealed record, like every
+/// other field of it, so the root covers it: a plain SQL column would not be authenticated. No
+/// table changes; the migration re-seals every record, and so writes the field as `null` for
+/// every device that was registered before. A schema 1 build refuses a schema 2 store
+/// (`Newer`) instead of reading the new field as damage.
+pub(crate) const V2: Step = &[];
+
+/// Schema 3: the SSH/DB room configuration (`rooms.rs`): connection profiles, SSH host keys,
+/// encrypted SSH keys, approval keys and rooms, each as sealed records in a table of its own,
+/// covered by the root like devices. No column is plain. The migration creates the tables and
+/// re-seals every record; a schema 2 store has none of these records. A schema 2 build refuses a
+/// schema 3 store (`Newer`).
+pub(crate) const V3: Step = &[
+    (
+        "approval_key",
+        "CREATE TABLE approval_key (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+    (
+        "host_key",
+        "CREATE TABLE host_key (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+    (
+        "profile",
+        "CREATE TABLE profile (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+    (
+        "room",
+        "CREATE TABLE room (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+    (
+        "ssh_key",
+        "CREATE TABLE ssh_key (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+];
+
+pub(crate) const SCHEMA: &[Step] = &[V1, V2, V3];
+
+/// The first schema version whose device records have `device_spki_fingerprint`.
+const DEVICE_FINGERPRINT_SINCE: u32 = 2;
+/// The first schema version with the room tables.
+const ROOMS_SINCE: u32 = 3;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DbError {
+    #[error("{0}")]
+    Corrupt(String),
+    #[error("schema version {found} is newer than the supported version {supported}")]
+    Newer { found: u32, supported: u32 },
+    #[error("database error: {0}")]
+    Sqlite(rusqlite::Error),
+    #[error("{0}")]
+    Encode(&'static str),
+    /// A counter has reached its largest value, so nothing can ever be written again.
+    #[error("{0}")]
+    Exhausted(&'static str),
+    /// Applying the SQLCipher key failed. Carries nothing on purpose: the statement text holds
+    /// the key, and a `rusqlite::Error` can contain that text (see [`key_error`]).
+    #[error("the database key could not be applied")]
+    KeyRejected,
+}
+
+impl From<rusqlite::Error> for DbError {
+    fn from(e: rusqlite::Error) -> Self {
+        match e.sqlite_error_code() {
+            Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) => {
+                Self::Corrupt(e.to_string())
+            }
+            _ => match e {
+                rusqlite::Error::InvalidColumnType(..)
+                | rusqlite::Error::QueryReturnedNoRows
+                | rusqlite::Error::IntegralValueOutOfRange(..) => Self::Corrupt(e.to_string()),
+                e => Self::Sqlite(e),
+            },
+        }
+    }
+}
+
+impl From<SealError> for DbError {
+    fn from(_: SealError) -> Self {
+        Self::Encode("sealing failed")
+    }
+}
+
+fn corrupt(what: impl Into<String>) -> DbError {
+    DbError::Corrupt(what.into())
+}
+
+// ------------------------------------------------------------------ decoded state
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IdentityRow {
+    pub bridge_id: String,
+    /// SPKI fingerprints tie the separately protected key files to this database.
+    pub server_spki: String,
+    pub device_ca_spki: String,
+    pub device_ca_cert: String,
+}
+
+/// Everything persisted except the audit log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct State {
+    pub identity: IdentityRow,
+    pub devices: BTreeMap<String, DeviceRecord>,
+    pub emergency_locked: bool,
+    pub update: UpdateState,
+    /// Empty before schema 3.
+    pub rooms: RoomsRecords,
+}
+
+/// A device record of schema 1, which has no key fingerprint.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceRowV1 {
+    device_id: String,
+    name: String,
+    platform: String,
+    cert_serial_hex: String,
+    not_after: String,
+    registered_at: String,
+    revoked_at: Option<String>,
+    permissions: Vec<String>,
+}
+
+/// A device record from schema 2 on: the same, and `device_spki_fingerprint`, which must be
+/// there, as a string or `null` (unknown: registered before schema 2).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceRow {
+    device_id: String,
+    name: String,
+    platform: String,
+    cert_serial_hex: String,
+    not_after: String,
+    registered_at: String,
+    revoked_at: Option<String>,
+    permissions: Vec<String>,
+    #[serde(deserialize_with = "present")]
+    device_spki_fingerprint: Option<String>,
+}
+
+/// A nullable field that must be present: with `deserialize_with`, serde refuses a missing one
+/// instead of reading it as `null`.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::deserialize(d)
+}
+
+/// `sha256:` and the 43 unpadded base64url characters of a SHA-256 digest.
+fn fingerprint_is_well_formed(f: &str) -> bool {
+    f.strip_prefix("sha256:").is_some_and(|d| {
+        d.len() == 43
+            && d.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+impl DeviceRow {
+    fn of(d: &DeviceRecord) -> Result<Self, DbError> {
+        Ok(DeviceRow {
+            device_id: d.device_id.clone(),
+            name: d.name.clone(),
+            platform: d.platform.clone(),
+            cert_serial_hex: d.cert_serial_hex.clone(),
+            not_after: fmt_time(d.not_after)?,
+            registered_at: fmt_time(d.registered_at)?,
+            revoked_at: d.revoked_at.map(fmt_time).transpose()?,
+            permissions: d.permissions.iter().cloned().collect(),
+            device_spki_fingerprint: d.device_spki_fingerprint.clone(),
+        })
+    }
+
+    /// Its form in a store of `version`. Schema 1 has no place for a fingerprint, so one that
+    /// is known can't be written there (it would be lost without a word).
+    fn encode(self, version: u32) -> Result<Zeroizing<Vec<u8>>, DbError> {
+        if self
+            .device_spki_fingerprint
+            .as_deref()
+            .is_some_and(|f| !fingerprint_is_well_formed(f))
+        {
+            return Err(DbError::Encode("a malformed device key fingerprint"));
+        }
+        if version >= DEVICE_FINGERPRINT_SINCE {
+            return to_json(&self);
+        }
+        if self.device_spki_fingerprint.is_some() {
+            return Err(DbError::Encode("a device key fingerprint needs schema 2"));
+        }
+        to_json(&DeviceRowV1 {
+            device_id: self.device_id,
+            name: self.name,
+            platform: self.platform,
+            cert_serial_hex: self.cert_serial_hex,
+            not_after: self.not_after,
+            registered_at: self.registered_at,
+            revoked_at: self.revoked_at,
+            permissions: self.permissions,
+        })
+    }
+
+    /// A record of a store of `version`, strictly in that version's form.
+    fn decode(body: &[u8], version: u32) -> Result<Self, DbError> {
+        if version >= DEVICE_FINGERPRINT_SINCE {
+            let r: DeviceRow = from_json(body, "device")?;
+            if r.device_spki_fingerprint
+                .as_deref()
+                .is_some_and(|f| !fingerprint_is_well_formed(f))
+            {
+                return Err(corrupt("a device record has a malformed key fingerprint"));
+            }
+            return Ok(r);
+        }
+        let r: DeviceRowV1 = from_json(body, "device")?;
+        Ok(DeviceRow {
+            device_id: r.device_id,
+            name: r.name,
+            platform: r.platform,
+            cert_serial_hex: r.cert_serial_hex,
+            not_after: r.not_after,
+            registered_at: r.registered_at,
+            revoked_at: r.revoked_at,
+            permissions: r.permissions,
+            device_spki_fingerprint: None,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmergencyRow {
+    locked: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateRow {
+    installed: [u64; 3],
+    highest_counter: u64,
+    floor: [u64; 3],
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestRow {
+    generation: u64,
+    root: Hash,
+    prev_root: Hash,
+    audit_first: u64,
+    audit_len: u64,
+    audit_base: Hash,
+}
+
+/// What happened. Never holds names, tokens, keys or message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditEvent {
+    PairApproved,
+    PairRejected,
+    DeviceRevoked,
+    EmergencyLocked,
+    EmergencyUnlocked,
+    /// The PC owner changed the SSH/DB configuration (S5-2). `detail`: what kind of change.
+    ConfigChanged,
+    /// A phone made an SSH/DB room. `detail`: room and profile id.
+    RoomCreated,
+    /// A remote SSH/DB session was opened or failed to open. `detail`: room, outcome code.
+    RemoteConnect,
+    /// A remote command is about to run (written **before** it starts). `detail`: room,
+    /// request id, kind, policy (`auto_readonly`/`approved`) and, for an allow-listed shell
+    /// command, its name only. Never the command or SQL text, nor a digest of it.
+    RemoteCommand,
+    /// A remote request was refused (bad signature, wrong device, policy). `detail`: code, and
+    /// how many more of the same kind from that device were left out since the last entry
+    /// (`more=N`, at most one entry per device and kind every 10 s).
+    RemoteDenied,
+    /// An SSH/DB room was deleted, by its creator (`room.delete`) or on the PC. `detail`: room
+    /// id, and `by=pc` for the PC. Written in the same commit as the removal.
+    RoomDeleted,
+}
+
+/// Longest audit `detail` (printable ASCII only, see [`check_audit_detail`]).
+pub const MAX_AUDIT_DETAIL: usize = 512;
+
+/// A `detail` is short, printable ASCII: ids, codes and fixed words. Never free text.
+pub fn check_audit_detail(detail: &str) -> bool {
+    detail.len() <= MAX_AUDIT_DETAIL && detail.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub at: OffsetDateTime,
+    pub event: AuditEvent,
+    pub device_id: Option<String>,
+    /// Remote-room events only (S5-2). See [`AuditEvent`].
+    pub detail: Option<String>,
+}
+
+/// An audit entry to write (S5-2). `detail` must pass [`check_audit_detail`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditNote {
+    pub at: OffsetDateTime,
+    pub event: AuditEvent,
+    pub device_id: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditRow {
+    at: String,
+    event: AuditEvent,
+    device_id: Option<String>,
+    /// Absent in every entry written before S5-2, and in the entries that have none, so those
+    /// encode exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+pub(crate) fn encode_audit(
+    at: OffsetDateTime,
+    event: AuditEvent,
+    device_id: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, DbError> {
+    encode_audit_detail(at, event, device_id, None)
+}
+
+pub(crate) fn encode_audit_detail(
+    at: OffsetDateTime,
+    event: AuditEvent,
+    device_id: Option<&str>,
+    detail: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, DbError> {
+    if detail.is_some_and(|d| !check_audit_detail(d)) {
+        return Err(DbError::Encode("audit detail is not short printable ASCII"));
+    }
+    to_json(&AuditRow {
+        at: fmt_time(at)?,
+        event,
+        device_id: device_id.map(Into::into),
+        detail: detail.map(Into::into),
+    })
+}
+
+fn to_json<T: Serialize>(v: &T) -> Result<Zeroizing<Vec<u8>>, DbError> {
+    serde_json::to_vec(v)
+        .map(Zeroizing::new)
+        .map_err(|_| DbError::Encode("record cannot be encoded"))
+}
+
+fn from_json<T: DeserializeOwned>(b: &[u8], what: &str) -> Result<T, DbError> {
+    // The parser's message could quote decrypted content, so it is dropped.
+    serde_json::from_slice(b).map_err(|_| corrupt(format!("unreadable {what} record")))
+}
+
+fn fmt_time(t: OffsetDateTime) -> Result<String, DbError> {
+    t.format(&Rfc3339)
+        .map_err(|_| DbError::Encode("timestamp cannot be encoded"))
+}
+
+fn parse_time(s: &str) -> Result<OffsetDateTime, DbError> {
+    OffsetDateTime::parse(s, &Rfc3339).map_err(|_| corrupt("bad timestamp"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Table {
+    Device,
+    State,
+    Profile,
+    HostKey,
+    SshKey,
+    ApprovalKey,
+    Room,
+}
+
+impl Table {
+    const ALL: [Table; 7] = [
+        Table::Device,
+        Table::State,
+        Table::Profile,
+        Table::HostKey,
+        Table::SshKey,
+        Table::ApprovalKey,
+        Table::Room,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::State => "state",
+            Self::Profile => "profile",
+            Self::HostKey => "host_key",
+            Self::SshKey => "ssh_key",
+            Self::ApprovalKey => "approval_key",
+            Self::Room => "room",
+        }
+    }
+
+    /// The schema version that added the table.
+    fn since(self) -> u32 {
+        match self {
+            Self::Device | Self::State => 1,
+            Self::Profile | Self::HostKey | Self::SshKey | Self::ApprovalKey | Self::Room => {
+                ROOMS_SINCE
+            }
+        }
+    }
+
+    /// Its tag in the root. Never reuse one.
+    fn tag(self) -> u8 {
+        match self {
+            Self::Device => 1,
+            Self::State => 2,
+            Self::Profile => 3,
+            Self::HostKey => 4,
+            Self::SshKey => 5,
+            Self::ApprovalKey => 6,
+            Self::Room => 7,
+        }
+    }
+
+    /// Records of these may be removed in a commit. Devices are revoked, never deleted, and every
+    /// state row is required.
+    fn removable(self) -> bool {
+        match self {
+            Self::Device | Self::State => false,
+            Self::Profile | Self::HostKey | Self::SshKey | Self::ApprovalKey | Self::Room => true,
+        }
+    }
+
+    /// The tables of a store of `version`.
+    fn of_version(version: u32) -> impl Iterator<Item = Table> {
+        Self::ALL.into_iter().filter(move |t| t.since() <= version)
+    }
+}
+
+/// Encode one room record of schema 3 or later.
+fn room_row<T: Serialize>(version: u32, v: &T) -> Result<Zeroizing<Vec<u8>>, DbError> {
+    if version < ROOMS_SINCE {
+        return Err(DbError::Encode("room records need schema 3"));
+    }
+    to_json(v)
+}
+
+/// Decode one room record and check that it is stored under the id its content gives.
+fn room_record<T: DeserializeOwned>(
+    body: &[u8],
+    id: &str,
+    what: &str,
+    row_id: impl FnOnce(&T) -> String,
+    well_formed: impl FnOnce(&T) -> bool,
+) -> Result<T, DbError> {
+    let r: T = from_json(body, what)?;
+    if row_id(&r) != id {
+        return Err(corrupt(format!(
+            "a {what} record is stored under another id"
+        )));
+    }
+    if !well_formed(&r) {
+        return Err(corrupt(format!("a {what} record is malformed")));
+    }
+    Ok(r)
+}
+
+type PlainRows = BTreeMap<(Table, String), Zeroizing<Vec<u8>>>;
+
+impl State {
+    /// Every record, in the form of schema `version`.
+    fn rows(&self, version: u32) -> Result<PlainRows, DbError> {
+        let mut out = PlainRows::new();
+        for (id, d) in &self.devices {
+            let row = DeviceRow::of(d)?.encode(version)?;
+            out.insert((Table::Device, id.clone()), row);
+        }
+        let v = |v: Version| [v.0, v.1, v.2];
+        let mut state = |name: &str, body| out.insert((Table::State, name.to_string()), body);
+        state("identity", to_json(&self.identity)?);
+        state(
+            "emergency",
+            to_json(&EmergencyRow {
+                locked: self.emergency_locked,
+            })?,
+        );
+        state(
+            "update",
+            to_json(&UpdateRow {
+                installed: v(self.update.installed_version),
+                highest_counter: self.update.highest_counter,
+                floor: v(self.update.floor_version),
+            })?,
+        );
+        let r = &self.rooms;
+        for (id, p) in &r.profiles {
+            out.insert((Table::Profile, id.clone()), room_row(version, p)?);
+        }
+        for (id, k) in &r.host_keys {
+            out.insert((Table::HostKey, id.clone()), room_row(version, k)?);
+        }
+        for (id, k) in &r.ssh_keys {
+            out.insert((Table::SshKey, id.clone()), room_row(version, k)?);
+        }
+        for (id, k) in &r.approval_keys {
+            out.insert((Table::ApprovalKey, id.clone()), room_row(version, k)?);
+        }
+        for (id, room) in &r.rooms {
+            out.insert((Table::Room, id.clone()), room_row(version, room)?);
+        }
+        Ok(out)
+    }
+
+    /// Every state row is required and nothing else is allowed, so a missing emergency row can
+    /// never be read as "not locked".
+    fn from_rows(mut rows: PlainRows, version: u32) -> Result<Self, DbError> {
+        let mut take = |name: &str| {
+            rows.remove(&(Table::State, name.to_string()))
+                .ok_or_else(|| corrupt(format!("{name} record is missing")))
+        };
+        let identity: IdentityRow = from_json(&take("identity")?, "identity")?;
+        let emergency: EmergencyRow = from_json(&take("emergency")?, "emergency")?;
+        let update: UpdateRow = from_json(&take("update")?, "update")?;
+        let mut devices = BTreeMap::new();
+        let mut rooms = RoomsRecords::default();
+        for ((table, id), body) in rows {
+            match table {
+                Table::Device => {}
+                Table::State => return Err(corrupt("unexpected state record")),
+                // `load` reads these tables only from schema 3 on.
+                Table::Profile => {
+                    let r = room_record(&body, &id, "profile", ProfileRecord::row_id, |r| {
+                        r.well_formed()
+                    })?;
+                    rooms.profiles.insert(id, r);
+                    continue;
+                }
+                Table::HostKey => {
+                    let r = room_record(&body, &id, "host key", HostKeyRecord::row_id, |r| {
+                        r.well_formed()
+                    })?;
+                    rooms.host_keys.insert(id, r);
+                    continue;
+                }
+                Table::SshKey => {
+                    let r = room_record(&body, &id, "SSH key", SshKeyRecord::row_id, |r| {
+                        r.well_formed()
+                    })?;
+                    rooms.ssh_keys.insert(id, r);
+                    continue;
+                }
+                Table::ApprovalKey => {
+                    let r =
+                        room_record(&body, &id, "approval key", ApprovalKeyRecord::row_id, |r| {
+                            r.well_formed()
+                        })?;
+                    rooms.approval_keys.insert(id, r);
+                    continue;
+                }
+                Table::Room => {
+                    let r =
+                        room_record(&body, &id, "room", RoomRecord::row_id, |r| r.well_formed())?;
+                    rooms.rooms.insert(id, r);
+                    continue;
+                }
+            }
+            let r = DeviceRow::decode(&body, version)?;
+            if r.device_id != id {
+                return Err(corrupt("device record stored under another id"));
+            }
+            devices.insert(
+                id,
+                DeviceRecord {
+                    device_id: r.device_id,
+                    name: r.name,
+                    platform: r.platform,
+                    cert_serial_hex: r.cert_serial_hex,
+                    not_after: parse_time(&r.not_after)?,
+                    registered_at: parse_time(&r.registered_at)?,
+                    revoked_at: r.revoked_at.as_deref().map(parse_time).transpose()?,
+                    permissions: r.permissions.into_iter().collect(),
+                    device_spki_fingerprint: r.device_spki_fingerprint,
+                },
+            );
+        }
+        let v = |v: [u64; 3]| Version(v[0], v[1], v[2]);
+        Ok(Self {
+            identity,
+            devices,
+            emergency_locked: emergency.locked,
+            update: UpdateState {
+                installed_version: v(update.installed),
+                highest_counter: update.highest_counter,
+                floor_version: v(update.floor),
+            },
+            rooms,
+        })
+    }
+}
+
+pub(crate) fn identity_cert(row: &IdentityRow) -> Result<Vec<u8>, DbError> {
+    b64std_decode(&row.device_ca_cert).ok_or_else(|| corrupt("device CA certificate unreadable"))
+}
+
+pub(crate) fn encode_cert(der: &[u8]) -> String {
+    b64std(der)
+}
+
+// ------------------------------------------------------------------ authenticated index
+
+/// Hashes of every sealed row. `root()` commits to all of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Index {
+    pub generation: u64,
+    pub prev_root: Hash,
+    rows: BTreeMap<(Table, String), Hash>,
+    /// Sequence number of the oldest retained audit entry.
+    audit_first: u64,
+    /// Chain value just before the oldest retained entry.
+    audit_base: Hash,
+    /// One chain value per retained entry.
+    audit_chain: VecDeque<Hash>,
+}
+
+impl Index {
+    /// The index before the very first commit.
+    fn empty() -> Self {
+        Self {
+            generation: 0,
+            prev_root: [0; 32],
+            rows: BTreeMap::new(),
+            audit_first: 1,
+            audit_base: [0; 32],
+            audit_chain: VecDeque::new(),
+        }
+    }
+
+    fn audit_head(&self) -> Hash {
+        self.audit_chain.back().copied().unwrap_or(self.audit_base)
+    }
+
+    fn push_audit(&mut self, sealed: &[u8]) {
+        let seq = self.audit_first + self.audit_chain.len() as u64;
+        let mut b = b"agettalk-audit-v1\0".to_vec();
+        b.extend_from_slice(&self.audit_head());
+        b.extend_from_slice(&seq.to_be_bytes());
+        b.extend_from_slice(&sha256(sealed));
+        self.audit_chain.push_back(sha256(&b));
+    }
+
+    pub fn root(&self) -> Hash {
+        let mut b = b"agettalk-root-v1\0".to_vec();
+        b.extend_from_slice(&self.generation.to_be_bytes());
+        b.extend_from_slice(&self.prev_root);
+        b.extend_from_slice(&(self.rows.len() as u64).to_be_bytes());
+        for ((table, key), digest) in &self.rows {
+            b.push(table.tag());
+            b.extend_from_slice(&(key.len() as u64).to_be_bytes());
+            b.extend_from_slice(key.as_bytes());
+            b.extend_from_slice(digest);
+        }
+        b.extend_from_slice(&self.audit_first.to_be_bytes());
+        b.extend_from_slice(&(self.audit_chain.len() as u64).to_be_bytes());
+        b.extend_from_slice(&self.audit_base);
+        b.extend_from_slice(&self.audit_head());
+        sha256(&b)
+    }
+}
+
+/// Decoded state plus the index that authenticates it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    pub state: State,
+    pub index: Index,
+}
+
+/// A fully sealed commit, ready to be written.
+pub(crate) struct Change {
+    rows: Vec<(Table, String, Vec<u8>)>,
+    /// Rows to delete, only ever of [`Table::removable`] tables.
+    deletes: Vec<(Table, String)>,
+    audit: Vec<(u64, Vec<u8>)>,
+    audit_first: u64,
+    manifest: Vec<u8>,
+}
+
+/// Seal the difference between `old` and `next` (plus new audit entries) as one new generation on
+/// top of `base`. Nothing is written yet.
+fn prepare(
+    sealer: &Sealer,
+    version: u32,
+    base: Index,
+    prev_root: Hash,
+    old: &PlainRows,
+    next: State,
+    audit: &[Zeroizing<Vec<u8>>],
+) -> Result<(Snapshot, Change), DbError> {
+    let mut index = base;
+    index.generation = index
+        .generation
+        .checked_add(1)
+        .ok_or(DbError::Exhausted("generation overflow"))?;
+    index.prev_root = prev_root;
+    let new_rows = next.rows(version)?;
+    let mut deletes = Vec::new();
+    for (table, key) in old.keys() {
+        if new_rows.contains_key(&(*table, key.clone())) {
+            continue;
+        }
+        // Devices are revoked, never deleted, and every state row is required.
+        if !table.removable() {
+            return Err(DbError::Encode("records must not be removed"));
+        }
+        index.rows.remove(&(*table, key.clone()));
+        deletes.push((*table, key.clone()));
+    }
+    let mut rows = Vec::new();
+    for ((table, key), plain) in new_rows {
+        if old.get(&(table, key.clone())).is_some_and(|o| *o == plain) {
+            continue;
+        }
+        let body = sealer.seal(version, table.name(), &key, &plain)?;
+        index.rows.insert((table, key.clone()), sha256(&body));
+        rows.push((table, key, body));
+    }
+    let mut audit_rows = Vec::new();
+    for plain in audit {
+        let seq = index.audit_first + index.audit_chain.len() as u64;
+        let body = sealer.seal(version, "audit", &seq.to_string(), plain)?;
+        index.push_audit(&body);
+        audit_rows.push((seq, body));
+    }
+    while index.audit_chain.len() > AUDIT_MAX_ROWS
+        && let Some(v) = index.audit_chain.pop_front()
+    {
+        index.audit_base = v;
+        index.audit_first += 1;
+    }
+    let manifest = to_json(&ManifestRow {
+        generation: index.generation,
+        root: index.root(),
+        prev_root: index.prev_root,
+        audit_first: index.audit_first,
+        audit_len: index.audit_chain.len() as u64,
+        audit_base: index.audit_base,
+    })?;
+    let change = Change {
+        rows,
+        deletes,
+        audit: audit_rows,
+        audit_first: index.audit_first,
+        manifest: sealer.seal(version, "manifest", "1", &manifest)?,
+    };
+    Ok((Snapshot { state: next, index }, change))
+}
+
+pub(crate) fn prepare_next(
+    sealer: &Sealer,
+    version: u32,
+    current: &Snapshot,
+    next: State,
+    audit: &[Zeroizing<Vec<u8>>],
+) -> Result<(Snapshot, Change), DbError> {
+    prepare(
+        sealer,
+        version,
+        current.index.clone(),
+        current.index.root(),
+        &current.state.rows(version)?,
+        next,
+        audit,
+    )
+}
+
+fn seq_i64(seq: u64) -> Result<i64, DbError> {
+    i64::try_from(seq).map_err(|_| DbError::Exhausted("audit sequence overflow"))
+}
+
+impl Change {
+    fn apply(&self, c: &Connection) -> Result<(), DbError> {
+        for (table, key, body) in &self.rows {
+            c.execute(
+                &format!(
+                    "INSERT INTO {} (id, body) VALUES (?1, ?2) \
+                     ON CONFLICT (id) DO UPDATE SET body = excluded.body",
+                    table.name()
+                ),
+                params![key, body],
+            )?;
+        }
+        for (table, key) in &self.deletes {
+            let n = c.execute(
+                &format!("DELETE FROM {} WHERE id = ?1", table.name()),
+                params![key],
+            )?;
+            if n != 1 {
+                // The verified index said it was there.
+                return Err(corrupt("a record to remove was not in the database"));
+            }
+        }
+        for (seq, body) in &self.audit {
+            c.execute(
+                "INSERT INTO audit (seq, body) VALUES (?1, ?2)",
+                params![seq_i64(*seq)?, body],
+            )?;
+        }
+        c.execute(
+            "DELETE FROM audit WHERE seq < ?1",
+            params![seq_i64(self.audit_first)?],
+        )?;
+        c.execute(
+            "INSERT INTO manifest (id, body) VALUES (1, ?1) \
+             ON CONFLICT (id) DO UPDATE SET body = excluded.body",
+            params![self.manifest],
+        )?;
+        Ok(())
+    }
+}
+
+/// Write `change` in one transaction. `before_commit` is a fault-injection point. After any
+/// error the outcome is ambiguous: the caller must drop the connection, reopen and [`load`].
+pub(crate) fn write(
+    conn: &mut Connection,
+    change: &Change,
+    before_commit: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    change.apply(&tx)?;
+    before_commit().map_err(|_| DbError::Encode("write failed"))?;
+    tx.commit()?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------ open, verify, migrate
+
+/// SQLCipher 4.20.0's defaults, pinned explicitly so that a different build default (or a
+/// different `cipher_default_*` in this process) can never change the storage format. Applied
+/// after the key and before the first read, in this order: the later settings are validated
+/// against the page and reserve size the earlier ones produce.
+///
+/// The key is a raw 256-bit key (`x'..'`), which SQLCipher uses as is: the passphrase KDF and
+/// its `kdf_iter` iterations do not run on it, so they add no protection to this key (its
+/// strength comes from being random). `kdf_iter` is still pinned and checked as part of the
+/// format. What does matter for a raw key: `cipher_kdf_algorithm` (it also derives the page
+/// HMAC key from the raw key, with `fast_kdf_iter` = 2 rounds), the HMAC settings, the page
+/// size and the plaintext header size (sqlcipher.c, `sqlcipher_cipher_ctx_key_derive`).
+const CIPHER_SETTINGS: [(&str, &str); 6] = [
+    ("cipher_use_hmac", "1"),
+    ("cipher_hmac_algorithm", "HMAC_SHA512"),
+    ("cipher_kdf_algorithm", "PBKDF2_HMAC_SHA512"),
+    ("kdf_iter", "256000"),
+    ("cipher_page_size", "4096"),
+    ("cipher_plaintext_header_size", "0"),
+];
+
+/// Further format settings that SQLCipher 4.20.0 lets us only read (their setters are
+/// deprecated). Checked, not set.
+const CIPHER_READ_ONLY: [(&str, &str); 3] = [
+    ("fast_kdf_iter", "2"),
+    ("cipher_hmac_pgno", "le"),
+    ("cipher_hmac_salt_mask", "3a"),
+];
+
+/// Turn any failure of the key statement into a fixed error. `rusqlite::Error::SqlInputError`
+/// prints the whole statement, which contains the key, and other variants can carry SQLite's
+/// message text too. Nothing of the original error is kept; the statement copy it holds is
+/// wiped before it is dropped (best effort).
+fn key_error(e: rusqlite::Error) -> DbError {
+    if let rusqlite::Error::SqlInputError {
+        mut sql, mut msg, ..
+    } = e
+    {
+        sql.zeroize();
+        msg.zeroize();
+    }
+    DbError::KeyRejected
+}
+
+/// Unlock `conn` with a raw 256-bit SQLCipher key (no passphrase derivation).
+///
+/// Plain SQLite silently ignores `PRAGMA key` and would write everything in plaintext. So if
+/// SQLCipher is not really linked, this fails before anything is read or written.
+///
+/// Order: `cipher_memory_security` first. It is a process-wide switch that needs no codec
+/// context (sqlcipher.c: its pragma branch has no `ctx` check), so it is valid before the key,
+/// and the allocations that hold the key statement are then already covered. Then the key, then
+/// the format settings (they need the codec context the key creates, and SQLite refuses a page
+/// size change after the first page was read), then a read-back of every setting.
+///
+/// The temporary key string here is wiped; the copies made by rusqlite and SQLCipher are not
+/// under our control.
+pub(crate) fn unlock(conn: &Connection, key: &[u8; KEY_LEN]) -> Result<(), DbError> {
+    let version: Option<String> = conn
+        .query_row("PRAGMA cipher_version", [], |r| r.get(0))
+        .optional()?;
+    if version.is_none_or(|v| v.is_empty()) {
+        return Err(DbError::Encode(
+            "this build has no SQLCipher; refusing to use an unencrypted database",
+        ));
+    }
+    conn.execute_batch("PRAGMA cipher_memory_security = ON;")?;
+    let mut sql = Zeroizing::new(String::with_capacity(96));
+    sql.push_str("PRAGMA key = \"x'");
+    for b in key {
+        for nibble in [b >> 4, b & 15] {
+            sql.push(char::from(b"0123456789abcdef"[usize::from(nibble)]));
+        }
+    }
+    sql.push_str("'\";");
+    conn.execute_batch(&sql).map_err(key_error)?;
+    drop(sql);
+    for (name, value) in CIPHER_SETTINGS {
+        conn.execute_batch(&format!("PRAGMA {name} = {value};"))?;
+    }
+    verify_cipher_settings(conn)
+}
+
+/// Read back every pinned setting. A pragma that returns no row (no codec context, wrong
+/// moment) or a different value refuses the store; an empty answer never passes.
+fn verify_cipher_settings(conn: &Connection) -> Result<(), DbError> {
+    for (name, want) in CIPHER_SETTINGS.into_iter().chain(CIPHER_READ_ONLY) {
+        let got: Option<String> = conn
+            .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+            .optional()?;
+        if got.as_deref() != Some(want) {
+            return Err(corrupt(format!(
+                "SQLCipher setting {name} is {got:?}, expected {want:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Open and unlock the database file. Never creates one unless `create` is set.
+pub(crate) fn connect(
+    path: &Path,
+    key: &[u8; KEY_LEN],
+    create: bool,
+) -> Result<Connection, DbError> {
+    // We never use WAL. A log next to the database was put there by something else, and SQLite
+    // would parse it before any of our checks run (see RUSTSEC-2026-0459).
+    for suffix in ["-wal", "-shm"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(suffix);
+        match crate::fsutil::exists(Path::new(&side)) {
+            Ok(false) => {}
+            Ok(true) => return Err(corrupt(format!("unexpected database{suffix} file"))),
+            Err(_) => return Err(corrupt(format!("cannot check for a database{suffix} file"))),
+        }
+    }
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if create {
+        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let conn = Connection::open_with_flags(path, flags)?;
+    unlock(&conn, key)?;
+    // A rollback journal (not WAL) keeps all committed data in one file. EXTRA also makes the
+    // journal deletion, which is the commit point, durable.
+    conn.execute_batch(
+        "PRAGMA locking_mode = EXCLUSIVE;
+         PRAGMA trusted_schema = OFF;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = 0;
+         PRAGMA synchronous = EXTRA;
+         PRAGMA secure_delete = ON;",
+    )?;
+    let mode: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
+    if mode != "delete" {
+        return Err(corrupt("rollback journal mode is not available"));
+    }
+    Ok(conn)
+}
+
+/// Schema version of an existing database. Zero (also what an empty or truncated file reports)
+/// is corrupt, not new.
+pub(crate) fn schema_version(conn: &Connection, schema: &[Step]) -> Result<u32, DbError> {
+    let found: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let supported = schema.len() as u32;
+    if found > supported {
+        return Err(DbError::Newer { found, supported });
+    }
+    if found == 0 {
+        return Err(corrupt("the database has no schema"));
+    }
+    Ok(found)
+}
+
+/// Create the schema and generation 1 in an empty database.
+pub(crate) fn initialize(
+    conn: &mut Connection,
+    sealer: &Sealer,
+    schema: &[Step],
+    state: State,
+) -> Result<Snapshot, DbError> {
+    let version = schema.len() as u32;
+    let base = Index::empty();
+    let root = base.root();
+    let (snap, change) = prepare(sealer, version, base, root, &PlainRows::new(), state, &[])?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (_, sql) in schema.iter().copied().flatten() {
+        tx.execute_batch(sql)?;
+    }
+    tx.pragma_update(None, "user_version", version)?;
+    change.apply(&tx)?;
+    tx.commit()?;
+    Ok(snap)
+}
+
+/// Upgrade by exactly one version. The caller must bring the anchor up to date after each step.
+pub(crate) fn migrate_one(
+    conn: &mut Connection,
+    sealer: &Sealer,
+    schema: &[Step],
+    from: u32,
+    current: &Snapshot,
+) -> Result<Snapshot, DbError> {
+    let to = from + 1;
+    let mut audit = Vec::new();
+    for (seq, body) in audit_bodies(conn)? {
+        audit.push(open_audit(sealer, from, seq, &body)?);
+    }
+    let base = Index {
+        generation: current.index.generation,
+        audit_first: current.index.audit_first,
+        ..Index::empty()
+    };
+    let (snap, change) = prepare(
+        sealer,
+        to,
+        base,
+        current.index.root(),
+        &PlainRows::new(),
+        current.state.clone(),
+        &audit,
+    )?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (_, sql) in schema[from as usize] {
+        tx.execute_batch(sql)?;
+    }
+    tx.execute_batch("DELETE FROM audit")?;
+    tx.pragma_update(None, "user_version", to)?;
+    change.apply(&tx)?;
+    tx.commit()?;
+    Ok(snap)
+}
+
+/// The schema must be exactly ours: an added trigger or view could change what writes do.
+fn check_objects(conn: &Connection, steps: &[Step]) -> Result<(), DbError> {
+    let mut want: Vec<(String, String)> = steps
+        .iter()
+        .copied()
+        .flatten()
+        .map(|(n, s)| (n.to_string(), s.to_string()))
+        .collect();
+    want.sort();
+    let mut q =
+        conn.prepare("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")?;
+    let have: Vec<(String, String)> = q
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    if have != want {
+        return Err(corrupt("unexpected database schema"));
+    }
+    Ok(())
+}
+
+fn audit_bodies(conn: &Connection) -> Result<Vec<(u64, Vec<u8>)>, DbError> {
+    let mut q = conn.prepare("SELECT seq, body FROM audit ORDER BY seq")?;
+    let rows: Vec<(i64, Vec<u8>)> = q
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    rows.into_iter()
+        .map(|(s, b)| {
+            u64::try_from(s)
+                .map(|s| (s, b))
+                .map_err(|_| corrupt("bad audit sequence"))
+        })
+        .collect()
+}
+
+fn open_audit(
+    sealer: &Sealer,
+    version: u32,
+    seq: u64,
+    body: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, DbError> {
+    sealer
+        .open(version, "audit", &seq.to_string(), body)
+        .map_err(|_| corrupt("an audit record cannot be decrypted"))
+}
+
+/// Read and fully verify the database: structure, schema, every record, and the root.
+pub(crate) fn load(
+    conn: &Connection,
+    sealer: &Sealer,
+    schema: &[Step],
+) -> Result<(u32, Snapshot), DbError> {
+    let version = schema_version(conn, schema)?;
+    let check: String = conn.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+    if check != "ok" {
+        return Err(corrupt("SQLite integrity check failed"));
+    }
+    check_objects(conn, &schema[..version as usize])?;
+
+    let sealed: Vec<u8> =
+        conn.query_row("SELECT body FROM manifest WHERE id = 1", [], |r| r.get(0))?;
+    let plain = sealer
+        .open(version, "manifest", "1", &sealed)
+        .map_err(|_| corrupt("the manifest cannot be decrypted (wrong key or modified data)"))?;
+    let m: ManifestRow = from_json(&plain, "manifest")?;
+
+    let mut index = Index {
+        generation: m.generation,
+        prev_root: m.prev_root,
+        audit_first: m.audit_first,
+        audit_base: m.audit_base,
+        ..Index::empty()
+    };
+    let mut rows = PlainRows::new();
+    for table in Table::of_version(version) {
+        let mut q = conn.prepare(&format!("SELECT id, body FROM {}", table.name()))?;
+        let found: Vec<(String, Vec<u8>)> = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (id, body) in found {
+            let plain = sealer
+                .open(version, table.name(), &id, &body)
+                .map_err(|_| corrupt(format!("a {} record cannot be decrypted", table.name())))?;
+            index.rows.insert((table, id.clone()), sha256(&body));
+            rows.insert((table, id), plain);
+        }
+    }
+    for (n, (seq, body)) in audit_bodies(conn)?.iter().enumerate() {
+        if *seq != m.audit_first + n as u64 {
+            return Err(corrupt("the audit log has a gap"));
+        }
+        index.push_audit(body);
+    }
+    if index.audit_chain.len() as u64 != m.audit_len || index.root() != m.root {
+        return Err(corrupt(
+            "records were removed, replaced or rolled back (root mismatch)",
+        ));
+    }
+    let state = State::from_rows(rows, version)?;
+    Ok((version, Snapshot { state, index }))
+}
+
+/// The newest `limit` audit entries, oldest first, each checked against the in-memory chain.
+pub(crate) fn read_audit(
+    conn: &Connection,
+    sealer: &Sealer,
+    version: u32,
+    index: &Index,
+    limit: usize,
+) -> Result<Vec<AuditEntry>, DbError> {
+    let mut check = Index {
+        audit_first: index.audit_first,
+        audit_base: index.audit_base,
+        ..Index::empty()
+    };
+    let bodies = audit_bodies(conn)?;
+    for (n, (seq, body)) in bodies.iter().enumerate() {
+        if *seq != index.audit_first + n as u64 {
+            return Err(corrupt("the audit log has a gap"));
+        }
+        check.push_audit(body);
+    }
+    if check.audit_chain != index.audit_chain {
+        return Err(corrupt("the audit log was modified"));
+    }
+    let skip = bodies.len().saturating_sub(limit);
+    bodies[skip..]
+        .iter()
+        .map(|(seq, body)| {
+            let row: AuditRow = from_json(&open_audit(sealer, version, *seq, body)?, "audit")?;
+            Ok(AuditEntry {
+                seq: *seq,
+                at: parse_time(&row.at)?,
+                event: row.event,
+                device_id: row.device_id,
+                detail: row.detail,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    use super::*;
+    use crate::store::OpenError;
+    use crate::test_support::TestRoot;
+
+    const KEY: [u8; KEY_LEN] = [0x5a; KEY_LEN];
+    const MARKER: &str = "ZQXKEYMARK-5a5a5a5a-9c41";
+
+    /// No part of `e`'s `Display`, `Debug` (plain and pretty) or `source()` chain may contain
+    /// the marker.
+    fn assert_clean(e: &(dyn std::error::Error + 'static)) {
+        let mut cur = Some(e);
+        while let Some(x) = cur {
+            for text in [x.to_string(), format!("{x:?}"), format!("{x:#?}")] {
+                assert!(!text.contains(MARKER), "key text leaked: {text}");
+            }
+            cur = x.source();
+        }
+    }
+
+    #[test]
+    fn key_statement_errors_carry_no_key_text() {
+        let sql = format!("PRAGMA key = \"x'{MARKER}'\";");
+        let input = rusqlite::Error::SqlInputError {
+            error: rusqlite::ffi::Error::new(1),
+            msg: format!("near \"{MARKER}\": syntax error"),
+            sql,
+            offset: 14,
+        };
+        // The control: rusqlite itself does print the statement.
+        assert!(input.to_string().contains(MARKER));
+        assert!(format!("{input:?}").contains(MARKER));
+        let failure = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(1),
+            Some(format!("near \"{MARKER}\": syntax error")),
+        );
+        assert!(failure.to_string().contains(MARKER));
+
+        for e in [input, failure] {
+            let d = key_error(e);
+            assert_clean(&d);
+            assert!(matches!(d, DbError::KeyRejected));
+            let o = OpenError::from(d);
+            assert!(matches!(o, OpenError::Database(_)));
+            assert_clean(&o);
+        }
+    }
+
+    struct Tmp(
+        PathBuf,
+        #[expect(dead_code, reason = "deletes it")] TestRoot,
+    );
+
+    impl Tmp {
+        fn new() -> Self {
+            let root = TestRoot::new();
+            Self(root.join("test.db"), root)
+        }
+    }
+
+    fn hex_key(salt: &str) -> String {
+        let key: String = KEY.iter().map(|b| format!("{b:02x}")).collect();
+        key + salt
+    }
+
+    /// A database made directly with SQLCipher, not through `unlock`. `pragmas` are applied
+    /// after the key.
+    fn raw_create(path: &Path, salt: &str, pragmas: &str) {
+        let c = Connection::open(path).unwrap();
+        c.execute_batch(&format!("PRAGMA key = \"x'{}'\"; {pragmas}", hex_key(salt)))
+            .unwrap();
+        c.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (7);")
+            .unwrap();
+        c.close().map_err(|(_, e)| e).unwrap();
+    }
+
+    fn raw_read(path: &Path, salt: &str, pragmas: &str) -> rusqlite::Result<i64> {
+        let c = Connection::open(path)?;
+        c.execute_batch(&format!("PRAGMA key = \"x'{}'\"; {pragmas}", hex_key(salt)))?;
+        c.query_row("SELECT x FROM t", [], |r| r.get(0))
+    }
+
+    /// Open the way the store does, and read the table.
+    fn ours(path: &Path) -> Result<i64, DbError> {
+        let c = connect(path, &KEY, false)?;
+        Ok(c.query_row("SELECT x FROM t", [], |r| r.get(0))?)
+    }
+
+    #[test]
+    fn a_default_format_database_still_opens() {
+        let t = Tmp::new();
+        raw_create(&t.0, "", "");
+        assert_eq!(ours(&t.0).unwrap(), 7);
+    }
+
+    #[test]
+    fn a_new_database_has_the_default_format() {
+        let t = Tmp::new();
+        let c = connect(&t.0, &KEY, true).unwrap();
+        c.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (7);")
+            .unwrap();
+        c.close().map_err(|(_, e)| e).unwrap();
+        let bytes = std::fs::read(&t.0).unwrap();
+        assert!(!bytes.is_empty() && bytes.len().is_multiple_of(4096));
+        assert_ne!(&bytes[..15], b"SQLite format 3");
+        // Readable with SQLCipher's own defaults, nothing set.
+        assert_eq!(raw_read(&t.0, "", "").unwrap(), 7);
+    }
+
+    #[test]
+    fn a_different_format_is_refused() {
+        const SALT: &str = "00112233445566778899aabbccddeeff";
+        for (salt, pragmas) in [
+            ("", "PRAGMA cipher_page_size = 8192;"),
+            ("", "PRAGMA cipher_page_size = 1024;"),
+            ("", "PRAGMA cipher_use_hmac = OFF;"),
+            ("", "PRAGMA cipher_hmac_algorithm = HMAC_SHA256;"),
+            ("", "PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA256;"),
+            // A plaintext header needs the salt to come with the key.
+            (SALT, "PRAGMA cipher_plaintext_header_size = 32;"),
+        ] {
+            let t = Tmp::new();
+            raw_create(&t.0, salt, pragmas);
+            // Control: this really is a database in that other format.
+            assert_eq!(
+                raw_read(&t.0, salt, pragmas).unwrap_or_else(|e| panic!("{pragmas}: {e}")),
+                7,
+                "{pragmas}"
+            );
+            assert!(
+                raw_read(&t.0, "", "").is_err(),
+                "{pragmas}: default read worked"
+            );
+            assert!(ours(&t.0).is_err(), "{pragmas}: the store opened it");
+        }
+    }
+
+    #[test]
+    fn an_empty_answer_never_passes() {
+        // No key: no codec context, so SQLCipher returns no row for these pragmas.
+        let c = Connection::open_in_memory().unwrap();
+        let no_row: Option<String> = c
+            .query_row("PRAGMA cipher_page_size", [], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert!(no_row.is_none(), "the control premise changed");
+        assert!(verify_cipher_settings(&c).is_err());
+    }
+
+    #[test]
+    fn a_changed_setting_fails_the_read_back() {
+        let t = Tmp::new();
+        let c = Connection::open(&t.0).unwrap();
+        unlock(&c, &KEY).unwrap();
+        c.execute_batch("PRAGMA cipher_page_size = 8192;").unwrap();
+        assert!(verify_cipher_settings(&c).is_err());
+        c.execute_batch("PRAGMA cipher_page_size = 4096; PRAGMA kdf_iter = 1000;")
+            .unwrap();
+        assert!(verify_cipher_settings(&c).is_err());
+    }
+
+    const CHILD_ENV: &str = "AGETTALK_TEST_CIPHER_DEFAULTS_CHILD";
+    const OTHER_DEFAULTS: &str = "PRAGMA cipher_default_page_size = 8192;
+        PRAGMA cipher_default_use_hmac = OFF;
+        PRAGMA cipher_default_hmac_algorithm = HMAC_SHA256;
+        PRAGMA cipher_default_kdf_algorithm = PBKDF2_HMAC_SHA256;
+        PRAGMA cipher_default_kdf_iter = 1000;
+        PRAGMA cipher_default_plaintext_header_size = 32;";
+    const STANDARD_DEFAULTS: &str = "PRAGMA cipher_default_page_size = 4096;
+        PRAGMA cipher_default_use_hmac = ON;
+        PRAGMA cipher_default_hmac_algorithm = HMAC_SHA512;
+        PRAGMA cipher_default_kdf_algorithm = PBKDF2_HMAC_SHA512;
+        PRAGMA cipher_default_kdf_iter = 256000;
+        PRAGMA cipher_default_plaintext_header_size = 0;";
+
+    /// SQLCipher's `cipher_default_*` settings are process-wide, so this changes them only in a
+    /// child process (this test binary, run for just this test).
+    #[test]
+    fn pins_override_the_process_defaults() {
+        if let Ok(path) = std::env::var(CHILD_ENV) {
+            let path = PathBuf::from(path);
+            let c = Connection::open_in_memory().unwrap();
+            c.execute_batch(OTHER_DEFAULTS).unwrap();
+            // The control: with these defaults a plain keyed connection is not in our format.
+            let other = Connection::open(&path).unwrap();
+            other
+                .execute_batch(&format!("PRAGMA key = \"x'{}'\";", hex_key("")))
+                .unwrap();
+            let size: String = other
+                .query_row("PRAGMA cipher_page_size", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(size, "8192");
+            drop(other);
+            let _ = std::fs::remove_file(&path);
+
+            let conn = connect(&path, &KEY, true).unwrap();
+            conn.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (7);")
+                .unwrap();
+            conn.close().map_err(|(_, e)| e).unwrap();
+            c.execute_batch(STANDARD_DEFAULTS).unwrap();
+            println!("child-ran-ok");
+            return;
+        }
+        let t = Tmp::new();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "db::tests::pins_override_the_process_defaults",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, &t.0)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("child-ran-ok"),
+            "child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(raw_read(&t.0, "", "").unwrap(), 7);
+        assert_eq!(ours(&t.0).unwrap(), 7);
+    }
+    /// A33: a device record has exactly the form of its schema. Schema 1 has no fingerprint and
+    /// refuses one; schema 2 always has the field, as a string or `null`, and refuses a
+    /// record without it. A known fingerprint is never written where it would be lost.
+    #[test]
+    fn device_records_have_the_form_of_their_schema() {
+        let at = OffsetDateTime::UNIX_EPOCH;
+        let record = |fingerprint: Option<&str>| DeviceRecord {
+            device_id: "dev-a".into(),
+            name: "phone".into(),
+            platform: "android".into(),
+            cert_serial_hex: "0a".into(),
+            not_after: at,
+            registered_at: at,
+            revoked_at: None,
+            permissions: Default::default(),
+            device_spki_fingerprint: fingerprint.map(Into::into),
+        };
+        let fp_text = format!("sha256:{}", "A".repeat(43));
+        let fp = fp_text.as_str();
+        let encode = |r: &DeviceRecord, v| DeviceRow::of(r).and_then(|row| row.encode(v));
+        let v1 = encode(&record(None), 1).unwrap();
+        let v2 = encode(&record(None), 2).unwrap();
+        let known = encode(&record(Some(fp)), 2).unwrap();
+        assert!(!String::from_utf8_lossy(&v1).contains("device_spki_fingerprint"));
+        assert!(String::from_utf8_lossy(&v2).contains(r#""device_spki_fingerprint":null"#));
+        assert!(matches!(
+            encode(&record(Some(fp)), 1),
+            Err(DbError::Encode(_))
+        ));
+        let decoded =
+            |body: &[u8], v| DeviceRow::decode(body, v).map(|r| r.device_spki_fingerprint);
+        assert_eq!(decoded(&v1, 1).unwrap(), None);
+        assert_eq!(decoded(&v2, 2).unwrap(), None);
+        assert_eq!(decoded(&known, 3).unwrap().as_deref(), Some(fp));
+        // A malformed fingerprint is refused when written and when read, never passed on.
+        let long = format!("sha256:{}", "A".repeat(44));
+        let bad = [
+            "sha256:AAAA",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            long.as_str(),
+            "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+",
+            "",
+        ];
+        for b in bad {
+            assert!(
+                matches!(encode(&record(Some(b)), 2), Err(DbError::Encode(_))),
+                "{b}"
+            );
+            let body = String::from_utf8(known.to_vec())
+                .unwrap()
+                .replace(fp, b)
+                .into_bytes();
+            assert!(matches!(decoded(&body, 2), Err(DbError::Corrupt(_))), "{b}");
+        }
+        // The other schema's form is damage.
+        assert!(matches!(decoded(&v1, 2), Err(DbError::Corrupt(_))));
+        assert!(matches!(decoded(&v2, 1), Err(DbError::Corrupt(_))));
+        // The whole state, through `rows` and `from_rows`.
+        let state = |fingerprint| State {
+            identity: IdentityRow {
+                bridge_id: "b".into(),
+                server_spki: "s".into(),
+                device_ca_spki: "c".into(),
+                device_ca_cert: "x".into(),
+            },
+            devices: [("dev-a".to_string(), record(fingerprint))].into(),
+            emergency_locked: false,
+            update: UpdateState {
+                installed_version: Version(0, 1, 0),
+                highest_counter: 0,
+                floor_version: Version(0, 1, 0),
+            },
+            rooms: RoomsRecords::default(),
+        };
+        for v in [2, 3] {
+            let rows = state(Some(fp)).rows(v).unwrap();
+            assert_eq!(State::from_rows(rows, v).unwrap(), state(Some(fp)), "{v}");
+        }
+        let rows = state(None).rows(1).unwrap();
+        assert_eq!(State::from_rows(rows, 1).unwrap(), state(None));
+    }
+}

@@ -1,0 +1,192 @@
+/// 검증된 mTLS WSS 연결([PinnedConnection]) 위의 세션 한 번. 연결마다 새로 만든다.
+///
+/// - 첫 프레임은 `hello` 여야 하고, 그 `bridgeId`·`deviceId` 가 저장된 등록과 같아야 한다.
+/// - 그 뒤 프레임은 [IncomingEvent.parse] 로 엄격하게 해석한다. 해석할 수 없는 프레임이 하나라도
+///   오면 연결을 닫는다(fail closed: 모르는 상태로 계속 가지 않는다).
+/// - 프레임 내용은 어디에도 로그로 남기지 않는다.
+library;
+
+import 'dart:async';
+
+import '../protocol/envelope.dart';
+import '../protocol/incoming_event.dart';
+import '../protocol/protocol_exception.dart';
+import '../protocol/server_events.dart';
+import '../security/bridge_credential_store.dart';
+import '../security/pinned_tls_connector.dart';
+import '../security/security_exception.dart';
+
+/// 연결 하나를 연다. 실기기에서는 [CredentialConnector], 시험·개발 모드에서는 가짜.
+abstract interface class BridgeConnector {
+  Future<PinnedConnection> open();
+}
+
+/// 저장된 등록으로 하드웨어 키 mTLS 연결을 연다 (Android, ADR-0005).
+class CredentialConnector implements BridgeConnector {
+  CredentialConnector(this.credential, {PinnedTlsConnector? tls})
+    : _tls = tls ?? HardwareKeyMtlsConnector.instance;
+
+  final BridgeCredential credential;
+  final PinnedTlsConnector _tls;
+
+  @override
+  Future<PinnedConnection> open() => _tls.connectService(
+    endpoint: credential.serviceEndpoint,
+    serverKeyFingerprint: credential.serverKeyFingerprint,
+    deviceKeyAlias: credential.keyAlias,
+  );
+}
+
+/// 세션이 끝난 이유. [code] 는 고정 문자열이다.
+class SessionClosed {
+  const SessionClosed(this.code, {this.closeCode});
+
+  /// `local`(우리가 닫음), `remote`(정상 종료), `protocol`(해석 실패), `hello`(hello 불일치),
+  /// 또는 [BridgeSecurityException.code].
+  final String code;
+  final int? closeCode;
+
+  /// 인증·폐기·긴급 차단이면 자동으로 다시 연결하지 않는다.
+  bool get isAuthFailure =>
+      closeCode == 4401 || closeCode == 4403 || closeCode == 4408;
+
+  @override
+  String toString() => 'SessionClosed($code${closeCode == null ? '' : ', $closeCode'})';
+}
+
+class BridgeSession {
+  BridgeSession._(this._conn);
+
+  static const Duration helloTimeout = Duration(seconds: 15);
+
+  final PinnedConnection _conn;
+  /// 구독 하나만 받으며, hello 직후 구독 전에 온 이벤트도 버리지 않고 쌓아 둔다.
+  final StreamController<IncomingEvent> _events = StreamController();
+  final Completer<SessionClosed> _done = Completer();
+  late final HelloPayload hello;
+  StreamSubscription<String>? _sub;
+
+  /// hello 뒤의 이벤트. 해석된 것만 온다. 한 번만 구독할 수 있다.
+  Stream<IncomingEvent> get events => _events.stream;
+
+  /// 끝나면 한 번 완료된다.
+  Future<SessionClosed> get done => _done.future;
+  bool get isOpen => !_done.isCompleted;
+
+  /// 연결하고 hello 를 확인한다. 실패하면 연결을 닫고 [BridgeSecurityException] 또는
+  /// [ProtocolException] 을 던진다.
+  static Future<BridgeSession> open(
+    BridgeConnector connector, {
+    required String expectedBridgeId,
+    required String expectedDeviceId,
+  }) async {
+    final conn = await connector.open();
+    final s = BridgeSession._(conn);
+    final hello = Completer<HelloPayload>();
+    s._sub = conn.incomingFrames.listen(
+      (frame) {
+        if (!hello.isCompleted) {
+          try {
+            final ev = IncomingEvent.parse(frame);
+            if (ev is! HelloEvent) {
+              throw const ProtocolException.invalid('first frame must be hello');
+            }
+            if (ev.hello.bridgeId.toLowerCase() !=
+                    expectedBridgeId.toLowerCase() ||
+                ev.hello.deviceId.toLowerCase() !=
+                    expectedDeviceId.toLowerCase()) {
+              throw const ProtocolException.invalid('hello does not match');
+            }
+            hello.complete(ev.hello);
+          } on ProtocolException catch (e) {
+            hello.completeError(e);
+          }
+          return;
+        }
+        s._onFrame(frame);
+      },
+      onError: (Object e) {
+        final closed = switch (e) {
+          PinnedConnectionClosed(:final closeCode) => SessionClosed(
+            'remote',
+            closeCode: closeCode,
+          ),
+          BridgeSecurityException(:final code) => SessionClosed(code),
+          _ => const SessionClosed(SecurityErrorCodes.internal),
+        };
+        if (!hello.isCompleted) {
+          hello.completeError(
+            e is BridgeSecurityException
+                ? e
+                : BridgeSecurityException(closed.code),
+          );
+        }
+        s._finish(closed);
+      },
+      onDone: () {
+        if (!hello.isCompleted) {
+          hello.completeError(
+            const BridgeSecurityException(SecurityErrorCodes.wsClosed),
+          );
+        }
+        s._finish(const SessionClosed('remote'));
+      },
+      cancelOnError: true,
+    );
+    try {
+      s.hello = await hello.future.timeout(helloTimeout);
+      return s;
+    } on TimeoutException {
+      await s.close();
+      throw const BridgeSecurityException(SecurityErrorCodes.netTimeout);
+    } catch (_) {
+      await s.close();
+      rethrow;
+    }
+  }
+
+  void _onFrame(String frame) {
+    if (_done.isCompleted) return;
+    final IncomingEvent ev;
+    try {
+      ev = IncomingEvent.parse(frame);
+    } on ProtocolException {
+      // 내용은 남기지 않는다. 연결을 닫는다.
+      unawaited(_closeWith(const SessionClosed('protocol')));
+      return;
+    }
+    if (ev is HelloEvent) {
+      unawaited(_closeWith(const SessionClosed('protocol')));
+      return;
+    }
+    _events.add(ev);
+  }
+
+  /// 명령을 보내고 `clientRequestId` 를 돌려준다. 연결이 끝났으면 [StateError].
+  String send(Envelope command) {
+    final frame = command.encode();
+    sendFrame(frame);
+    return command.clientRequestId!;
+  }
+
+  /// 이미 만든 프레임(`secret.submit`)을 보낸다. 내용은 남기지 않는다.
+  void sendFrame(String frame) {
+    if (_done.isCompleted) throw StateError('session is closed');
+    _conn.sendFrame(frame);
+  }
+
+  Future<void> _closeWith(SessionClosed reason) async {
+    if (_done.isCompleted) return;
+    _finish(reason);
+    await _conn.close();
+  }
+
+  Future<void> close() => _closeWith(const SessionClosed('local'));
+
+  void _finish(SessionClosed reason) {
+    if (_done.isCompleted) return;
+    _done.complete(reason);
+    unawaited(_sub?.cancel());
+    unawaited(_events.close());
+  }
+}

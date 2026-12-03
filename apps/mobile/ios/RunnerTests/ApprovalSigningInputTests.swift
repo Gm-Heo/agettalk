@@ -1,0 +1,194 @@
+// 미검증 (Mac 빌드 필요) — written on Windows; never compiled or run.
+// Pure tests: no Secure Enclave, Keychain or network, so they run on the simulator.
+import XCTest
+
+@testable import Runner
+
+final class ApprovalSigningInputTests: XCTestCase {
+  private func hex(_ b: [UInt8]) -> String { b.map { String(format: "%02x", $0) }.joined() }
+
+  private func bytes(hex: String) -> [UInt8] {
+    var out: [UInt8] = []
+    var i = hex.startIndex
+    while i < hex.endIndex {
+      let j = hex.index(i, offsetBy: 2)
+      out.append(UInt8(hex[i..<j], radix: 16)!)
+      i = j
+    }
+    return out
+  }
+
+  /// PROTOCOL.md §10.3 cross-language vector (same fields as Dart `approve_v1_test.dart`).
+  private func vectorFields(text: String = "rm -rf /tmp/x", textDigest: [UInt8]? = nil, kind: String = "ssh.exec")
+    -> ApprovalSigningFields
+  {
+    ApprovalSigningFields(
+      bridgeId: "00000000-0000-4000-8000-000000000001",
+      deviceId: "dev-a",
+      challengeId: "ch-00112233445566778899aabbccddeeff",
+      requestId: "req-1",
+      kind: kind,
+      roomId: "room-1",
+      sessionId: "sess-1",
+      generation: 3,
+      target: "support@host.example:22",
+      profileId: "prof-1",
+      profileDigest: [UInt8](repeating: 0x02, count: 32),
+      cwd: "/home/test",
+      keyId: "",
+      hostKey: "SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+      text: text,
+      textDigest: textDigest
+        ?? bytes(hex: "56e9568a063f756214288981d1d1a7eaa6bf8feb375c6e4c64a6843deadabc6e"),
+      nonce: [UInt8](repeating: 0x01, count: 32),
+      expiresAt: "2026-12-02T00:00:30.000Z")
+  }
+
+  func testVectorMatchesProtocol() throws {
+    let input = try ApprovalSigningInput.build(vectorFields())
+    XCTAssertEqual(input.count, 409)
+    XCTAssertEqual(
+      hex(Bytes.sha256(input)), "b007008d769d5a7b7fdb504e42fa8127452917d4a11563c75ef44c3cf440b315")
+  }
+
+  func testVectorStartsWithDomainAndEndsWithExpiry() throws {
+    let input = try ApprovalSigningInput.build(vectorFields())
+    XCTAssertEqual(Array(input.prefix(4)), [0, 0, 0, 19])
+    XCTAssertEqual(Array(input[4..<23]), Array("agettalk-approve-v1".utf8))
+    XCTAssertEqual(Array(input.suffix(28)), [0, 0, 0, 24] + Array("2026-12-02T00:00:30.000Z".utf8))
+  }
+
+  func testDigestMismatchIsRejected() {
+    let fields = vectorFields(text: "rm -rf /tmp/y")
+    XCTAssertThrowsError(try ApprovalSigningInput.build(fields)) { error in
+      XCTAssertEqual((error as? SecurityError)?.code, ErrorCodes.approvalDigestMismatch)
+    }
+  }
+
+  func testUnknownKindIsRejected() {
+    XCTAssertThrowsError(try ApprovalSigningInput.build(vectorFields(kind: "ssh.shell"))) { error in
+      XCTAssertEqual((error as? SecurityError)?.code, ErrorCodes.invalidArgument)
+    }
+  }
+
+  func testShortDigestIsRejected() {
+    let fields = vectorFields(textDigest: [UInt8](repeating: 0, count: 31))
+    XCTAssertThrowsError(try ApprovalSigningInput.build(fields)) { error in
+      XCTAssertEqual((error as? SecurityError)?.code, ErrorCodes.invalidArgument)
+    }
+  }
+
+  func testEnrollmentPopLayout() {
+    let spki = P256.spkiPrefix + [UInt8](repeating: 0x07, count: 64)
+    XCTAssertEqual(spki.count, 91)
+    let input = ApprovalSigningInput.enrollmentPop(
+      bridgeId: "00000000-0000-4000-8000-000000000001", deviceId: "dev-a", spki: spki)
+    // LP(26-byte domain) + LP(36) + LP(5) + LP(91)
+    XCTAssertEqual(input.count, 30 + 40 + 9 + 95)
+    XCTAssertEqual(Array(input.suffix(95).prefix(4)), [0, 0, 0, 91])
+  }
+
+  /// Same vector as Dart `test/ui/approval_reveal_test.dart` ("reveal rule vector").
+  func testRevealRuleMatchesDart() {
+    let input = "ls\nrm\u{202E}x\t\u{200B}\u{E0041}\r\u{2028}é"
+    XCTAssertEqual(
+      ApprovalPrompt.reveal(input).text,
+      "ls↵\nrm⟨U+202E⟩x⟨U+0009⟩⟨U+200B⟩⟨U+E0041⟩⟨U+000D⟩⟨U+2028⟩é")
+    XCTAssertFalse(ApprovalPrompt.reveal(input).truncated)
+  }
+
+  func testRevealNeverDeletes() {
+    for v: UInt32 in [0x00, 0x1B, 0x7F, 0x85, 0x00AD, 0x034F, 0x061C, 0x200D, 0x2060, 0x2066, 0xFEFF, 0xE0001] {
+      let s = "a" + String(Character(Unicode.Scalar(v)!)) + "b"
+      let shown = ApprovalPrompt.reveal(s).text
+      XCTAssertTrue(shown.contains("⟨U+"), String(v, radix: 16))
+      XCTAssertTrue(shown.hasPrefix("a") && shown.hasSuffix("b"))
+    }
+  }
+
+  func testPromptTruncationAddsNote() {
+    XCTAssertEqual(ApprovalPrompt.visible(String(repeating: "a", count: 250), limit: 200).count, 201)
+    let long = vectorFields(
+      text: String(repeating: "a", count: 250),
+      textDigest: Bytes.sha256(Array(String(repeating: "a", count: 250).utf8)))
+    XCTAssertTrue(ApprovalPrompt.reason(long).hasSuffix(ApprovalPrompt.fullTextNote))
+    XCTAssertFalse(ApprovalPrompt.reason(vectorFields()).contains(ApprovalPrompt.fullTextNote))
+  }
+
+  func testExpiryIsCheckedBeforeThePrompt() throws {
+    let fields = vectorFields()  // expiresAt 2026-12-02T00:00:30.000Z
+    let deadline = try XCTUnwrap(ApprovalSigningInput.expiry(fields.expiresAt))
+    XCTAssertNoThrow(try ApprovalSigningInput.checkNotExpired(fields, now: deadline))
+    XCTAssertNoThrow(
+      try ApprovalSigningInput.checkNotExpired(
+        fields, now: deadline.addingTimeInterval(ApprovalSigningInput.clockSkewAllowance - 1)))
+    XCTAssertThrowsError(
+      try ApprovalSigningInput.checkNotExpired(
+        fields, now: deadline.addingTimeInterval(ApprovalSigningInput.clockSkewAllowance + 1))
+    ) { error in
+      XCTAssertEqual((error as? SecurityError)?.code, ErrorCodes.approvalExpired)
+    }
+    XCTAssertNil(ApprovalSigningInput.expiry("2026-12-02T00:00:30Z"))
+  }
+
+  func testPromptShowsKindTargetHostKeyAndCommand() {
+    let reason = ApprovalPrompt.reason(vectorFields())
+    XCTAssertTrue(reason.contains("SSH 명령"))
+    XCTAssertTrue(reason.contains("support@host.example:22"))
+    XCTAssertTrue(reason.contains("SHA256:AQEB"))
+    XCTAssertTrue(reason.contains("rm -rf /tmp/x"))
+  }
+}
+
+final class SecurityParsingTests: XCTestCase {
+  func testSpkiPinIsCanonical() throws {
+    let spki = P256.spkiPrefix + [UInt8](repeating: 0x07, count: 64)
+    let pin = try SpkiPin.parse(SpkiPin.fingerprint(of: spki))
+    XCTAssertTrue(pin.matches(spki: spki))
+    XCTAssertThrowsError(try SpkiPin.parse("sha256:abc"))
+    XCTAssertThrowsError(try SpkiPin.parse("sha256:" + String(repeating: "B", count: 43)))
+  }
+
+  func testEndpoints() throws {
+    let wss = try Endpoints.service("wss://192.168.0.10:18443/v1/ws")
+    XCTAssertEqual(wss.host, "192.168.0.10")
+    XCTAssertEqual(wss.port, 18443)
+    XCTAssertEqual(wss.path, "/v1/ws")
+    XCTAssertEqual(try Endpoints.service("wss://[::1]:18443/").authority, "[::1]:18443")
+    XCTAssertThrowsError(try Endpoints.service("wss://host/v1/ws"))  // no port
+    XCTAssertThrowsError(try Endpoints.service("ws://host:1/"))
+    XCTAssertThrowsError(try Endpoints.service("wss://host:1/a/../b"))
+    XCTAssertThrowsError(try Endpoints.pairing("https://host:1/path"))
+    XCTAssertThrowsError(try Endpoints.pairing("https://user@host:1"))
+  }
+
+  func testHttpResponses() {
+    func parse(_ s: String, eof: Bool = false) -> Http1.Parsed {
+      Http1.parse(Array(s.utf8), eof: eof, maxBody: 16)
+    }
+    guard case .complete(200, let body) = parse("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+    else { return XCTFail("content-length") }
+    XCTAssertEqual(body, Array("{}".utf8))
+    guard case .complete(201, let chunked) = parse(
+      "HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
+    else { return XCTFail("chunked") }
+    XCTAssertEqual(chunked, Array("{}".utf8))
+    guard case .incomplete = parse("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n{}") else {
+      return XCTFail("incomplete")
+    }
+    guard case .invalid = parse("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n", eof: true)
+    else { return XCTFail("gzip") }
+    guard case .invalid = parse("HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n") else {
+      return XCTFail("too large")
+    }
+  }
+
+  func testUuidAndAliases() {
+    XCTAssertTrue(KeyAliases.isUuid("00000000-0000-4000-8000-000000000001"))
+    XCTAssertFalse(KeyAliases.isUuid("00000000-0000-4000-8000-00000000000A"))
+    let alias = "agettalk.device.00000000-0000-4000-8000-000000000001." + String(repeating: "a", count: 32)
+    XCTAssertEqual(
+      KeyAliases.bridgeId(ofDeviceAlias: alias), "00000000-0000-4000-8000-000000000001")
+    XCTAssertNil(KeyAliases.bridgeId(ofDeviceAlias: alias + "0"))
+  }
+}

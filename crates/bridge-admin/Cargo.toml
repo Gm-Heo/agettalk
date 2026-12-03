@@ -1,0 +1,56 @@
+[package]
+name = "bridge-admin"
+description = "AGETTALK local admin IPC: wire protocol, framing, Windows pipe transport and process token checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+# Test-only constructors for `ForceExpectation` and `ForceRecord`, so that the daemon's tests can
+# build them without a session. Like the daemon's `test-hooks`, it fails to compile in a release
+# build (guard in src/lib.rs).
+test-support = []
+
+# Same `=` pins as the root Cargo.toml (`[workspace.dependencies]`), which owns the versions.
+[dependencies]
+bridge-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+# The workspace's tokio (`full`), so that the tests use the feature set that the daemon uses.
+# The caller owns the runtime: this crate only needs AsyncRead/AsyncWrite helpers and timeouts.
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Per feature: Authorization = SDDL and GetSecurityInfo, Cryptography = SHA-256 (BCryptHash)
+# and random request IDs (BCryptGenRandom), IO = overlapped operations, Pipes = creating,
+# connecting and impersonation, Threading = tokens and events.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+# Only for tests. Isolation = the AppContainer test (off by default: it creates and deletes a
+# temporary profile), ProcessStatus = measuring what pipe instances cost.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Security_Isolation",
+    "Win32_System_ProcessStatus",
+] }
+
+[lints]
+workspace = true

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 보안 취약점 제보 / Report a vulnerability
+    url: https://github.com/Gm-Heo/agettalk/security/advisories/new
+    about: 공개 이슈에 올리지 말고 비공개로 제보해 주세요. Please report privately.

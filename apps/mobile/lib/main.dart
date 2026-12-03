@@ -1,0 +1,47 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+
+import 'dev/dev_mode.dart';
+import 'session/app_model.dart';
+import 'ui/screens/bridge_list_screen.dart';
+import 'ui/privacy.dart';
+import 'ui/theme.dart';
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  // 개발용 가짜 Bridge 는 debug/profile 에서 --dart-define 으로 켤 때만 쓴다.
+  final model = kDevFakeBridge ? AppModel.devFake() : AppModel();
+  if (!kDevFakeBridge) {
+    // 저장된 브릿지를 되살린다.
+    unawaited(model.restoreFromNative());
+  }
+  runApp(AgettalkApp(model: model));
+}
+
+class AgettalkApp extends StatelessWidget {
+  const AgettalkApp({super.key, required this.model});
+
+  final AppModel model;
+
+  @override
+  Widget build(BuildContext context) {
+    return AppScope(
+      model: model,
+      child: MaterialApp(
+        title: 'AGETTALK',
+        debugShowCheckedModeBanner: false,
+        theme: buildTheme(Brightness.light),
+        darkTheme: buildTheme(Brightness.dark),
+        locale: const Locale('ko'),
+        supportedLocales: const [Locale('ko'), Locale('en')],
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        // 백그라운드로 가면 결과를 지우고 화면을 잠근다 (S6b).
+        builder: (context, child) =>
+            PrivacyGuard(repositories: () => model.bridges, child: child!),
+        home: const BridgeListScreen(),
+      ),
+    );
+  }
+}

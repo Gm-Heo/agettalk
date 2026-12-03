@@ -1,0 +1,77 @@
+# AGETTALK Threat Model
+
+버전 0.1 · 2026-12-01 · 상태: **초안**. 테스트 ID는 `SECURITY_REQUIREMENTS.md`와 매핑된다.
+
+> **이 문서의 방어에는 아직 구현하지 않은 계획도 포함된다.** 실제 구현과 시험 상태는 `SECURITY_REQUIREMENTS.md`의 상태를 따른다. "(계획, 미구현)"이라고 표시한 방어는 2026-12-02에 소스를 검색해 없는 것을 확인했다. 표시가 없다고 구현되었다는 뜻은 아니다.
+
+## 1. 자산
+
+| ID | 자산 | 위치 |
+|---|---|---|
+| A1 | 사용자 계정 권한으로 임의 코드 실행 능력 (PTY/CLI) | Bridge Daemon |
+| A2 | 서버 TLS 신원 개인키 | Windows: DPAPI CurrentUser로 보호한 파일. macOS/Linux: 미지원(시작 거부) |
+| A3 | Device CA 개인키 | 동상, A2와 분리 |
+| A4 | 모바일 기기 개인키 (P-256) | iOS Secure Enclave/Keychain, Android Keystore |
+| A5 | 기기 목록, 긴급 차단 상태, 감사 로그 (대화 기록·승인 이력은 아직 저장하지 않음) | Bridge SQLCipher DB + 레코드별 AEAD (ADR-0004), 모바일 캐시 |
+| A6 | 사용자 파일 | 방별 허용 루트 |
+| A7 | 업데이트 배포 서명 개인키 | 오프라인/HSM — 저장소·설치물에 없음 |
+| A8 | 페어링 토큰 | 메모리, 120초 |
+
+## 2. 진입점과 신뢰 경계
+
+```
+[Internet/LAN] --TB1--> Service listener (mTLS) --> Authz --> Session/PTY --TB3--> CLI process (untrusted output)
+[Internet/LAN] --TB1--> Pairing listener (token, 임시) --> pairing store only
+[Local user procs] --TB2--> Admin IPC (OS ACL)
+[Update host] --TB4--> Update verifier (Ed25519 manifest)
+[CLI output / docs / web / email] --TB3--> Converter/Interaction engine (데이터로만 취급)
+```
+
+- TB1: 네트워크 ↔ Bridge. TB2: 로컬 프로세스 ↔ Daemon. TB3: CLI(및 CLI가 읽은 외부 콘텐츠) ↔ Bridge 제어 평면. TB4: 배포망 ↔ 설치물.
+
+## 3. 공격자 · 시나리오 · 방어 · 테스트
+
+| # | 공격자 / 시나리오 | 방어 | 잔여 위험 | 테스트 |
+|---|---|---|---|---|
+| T1 | 미인증 인터넷 공격자: 포트 스캔 | 기본 loopback 바인드, 외부 바인드는 명시 활성화(G4) | 활성화 후 포트 존재는 노출됨 | SEC-NET-01 |
+| T2 | 인증서 없이 서비스 접근 | rustls `WebPkiClientVerifier` 필수 인증 — handshake 단계 거부 | — | SEC-AUTH-01 |
+| T3 | TLS handshake/연결 폭주 | 전체 동시 연결 상한(handshake 포함, 서비스 64개·페어링 4개), handshake timeout 10초. IP당 연결 제한(계획, 미구현) | 분산 공격엔 대역폭 소진 가능 | SEC-DOS-01 |
+| T4 | 페어링 토큰 추측 | 256bit CSPRNG, 120s, 1회, 5회 실패 시 종료, PC에서만 시작 | — | SEC-PAIR-01..04 |
+| T5 | 비정상/거대 JSON | 프레임 크기·깊이·필드 길이 제한, deny_unknown_fields | 파서 자체 버그 | SEC-PROTO-01..03 |
+| T6 | 대량 파일 전송 | 파일 전송 기능이 아직 없음. 기기별 quota, 동시 업로드 수, 디스크 여유 검사(계획, 미구현) | — | SEC-FILE-05 |
+| T7 | LAN MITM 서버 사칭 / 인증서 교체 | SPKI pin (QR로 전달), 불일치 시 연결 중단 | QR 촬영 시점의 화면 교체는 물리 보안 | SEC-AUTH-03 |
+| T8 | QR 교체, 코드 값 맞추기, 가짜 Bridge의 자동 승인 | nonce commitment(ADR-0006) + PC 코드를 폰에 직접 입력 + PC 직접 승인 + 코드 일치 전 저장 금지 | 공격자의 화면을 자기 PC로 오인; 폰에서 일치를 확인하지 않고 PC에서 승인 | SEC-PAIR-05, SEC-PAIR-10, SEC-PAIR-11 |
+| T9 | DNS/DDNS 변경 | 주소와 신원(pin) 분리, 주소 변경은 pin 유지 | — | SEC-AUTH-03 |
+| T10 | 재전송 | clientRequestId 중복 제거, 승인 1회 소비. challenge nonce 1회(계획, 미구현. 관련 명령은 거부함) | — | SEC-REPLAY-01..02 |
+| T11 | 분실/해제 기기: 기존 연결 유지 | 폐기하면 새 접속을 거부하고 그 기기의 연결을 끊음. 클라이언트를 기다리지 않으며, 전송이 막혀 있어도 소켓을 닫음(보내지 않은 데이터가 없을 때만 close frame을 최대 500ms 시도하며, 도착은 보장하지 않음). 매 명령 폐기 재확인, 끊은 뒤에는 대기 중인 명령을 처리하지 않음 | **이미 OS 소켓에 넘어간 데이터(보내던 메시지의 앞부분 포함)는 회수할 수 없고, 끊은 뒤에도 도착할 수 있음.** 끊는 순간 다른 스레드에서 실행 중이던 단계 하나, 즉 **명령 하나의 처리 또는 메시지 하나의 전송 시도 중 하나만** 끝날 수 있음(처리를 마친 명령의 응답과 새 ping·pong은 보내지 않음). HTTP도 처리 중이던 요청은 끝날 수 있지만, 그 응답을 새로 보내지는 않음 | SEC-REVOKE-01..02, SEC-REVOKE-06 |
+| T12 | 해제 기기: TLS session resumption | 서버 session cache·ticket 비활성 | — | SEC-REVOKE-03 |
+| T13 | 장시간 연결 중 인증서 만료 | 주기 재검사 + 명령별 검사, 4401 종료 | ≤30s 지연 창 | SEC-AUTH-05 |
+| T14 | 제한 기기의 타 방 접근/권한 확대 | 권한은 서버 부여, payload deviceId 불신. 서버 측 방 ACL(계획, 미구현. 방 기능이 아직 없음) | — | SEC-AUTHZ-01..03 |
+| T15 | 악성 CLI: 가짜 승인 화면 | PTY 출력 기반은 `detected`만, 모호하면 카드 미생성 | 사용자가 detected 프롬프트를 신뢰 | SEC-APPR-04 |
+| T16 | 악성 CLI: 가짜 JSON 시스템 이벤트 | CLI 출력은 `message.output` 데이터로만 전달 | — | SEC-APPR-05 |
+| T17 | 터미널 제어 시퀀스 (OSC 52, 하이퍼링크, title) | vt100 상태 머신 후 평문 추출, 시퀀스 길이 상한 | — | SEC-CONV-01..02 |
+| T18 | CLI가 비밀 출력 | 메시지와 원시 로그를 저장하지 않음(저장 기능이 아직 없음). 마스킹(계획, 미구현) | 마스킹 누락 가능 | SEC-DATA-02 |
+| T19 | 경로 탈출 (../, symlink, junction, UNC, 대소문자) | 정제 + no-follow open + handle 경계 재검증 | 같은 사용자 권한 경쟁 공격 일부 | SEC-FILE-01..04 |
+| T20 | 외부 문서/이메일의 "이미 승인됨" 문구 | 승인은 서버 상태 기계에서만 발생 | — | SEC-APPR-06 |
+| T21 | 로컬 비권한 프로세스의 IPC 접근 | daemon에는 아직 IPC 서버가 없음. Pipe DACL(현재 SID), socket 0600 + peer UID(계획, daemon에 미연결) | **같은 사용자 악성 프로세스는 구분 불가.** 관리 IPC 서버(S4, 아직 daemon에 미연결)는 재전송을 알아보려고 페어링 승인 요청의 6자리 승인 코드를 메모리에 보관함(`bridge-admin`의 `StoredRequests`: 승인·시작·해제 요청 256개 상한, 긴급 차단·폐기는 별도 256개, 작업이 끝나고 60초(`REPLAY_WINDOW`)가 지난 뒤 다음 호출에서 지움, 작업이 끝나지 않은 승인은 저장 후 120초(`MAX_CODE_AGE`)가 지난 뒤 다음 호출에서 지움, 해시는 저장하지 않음). **코드는 표를 호출할 때만 지우므로**, S4에 `wipe_expired`를 주기적으로 부르는 timer가 없으면 코드가 60초(끝나지 않은 승인은 120초)보다 오래 남을 수 있음. 서버가 작업 종료(`ended`)를 알리지 않으면 그 승인의 코드는 120초 한도까지 남음. 그동안 daemon이 비정상 종료해 크래시 덤프(WER, 사용자가 설정한 LocalDumps 등)가 생기면 **코드가 덤프 파일에 남을 수 있음.** serde와 pipe 버퍼의 사본은 지운 뒤에도 남을 수 있음. 코드는 해당 페어링이 대기 중일 때만 쓸 수 있지만 덤프 파일은 그 뒤에도 남음. 시스템 설정을 바꾸지 않고 덤프에서 제외하는 방법(예: `WerRegisterExcludedMemoryBlock`)은 아직 구현하거나 시험하지 않았으므로 현재는 한계로 둠. 이 WER 제외 API를 쓰더라도 WER 덤프에만 적용되며, **다른 덤프 도구(디버거, procdump, 작업 관리자의 덤프 파일 만들기 등), 페이지 파일, 최대 절전 파일에 남는 것은 막지 못함** | SEC-IPC-01 |
+| T22 | 키 파일 읽기·교체 | 용도별 DPAPI blob, 용도·store id·SPKI 대조, 평문 강등 금지 | **같은 사용자 악성 코드는 DPAPI를 호출해 키를 얻고 store를 위조할 수 있음** | SEC-KEY-01 |
+| T23 | 실행 프로필 교체 / 승인 후 바이너리 교체 | 원격 실행은 아직 켜지 않음. 프로필 digest(경로+파일 해시+args+env refs), 실행 직전 재해시(계획, 미구현) | 해시~exec 사이 극소 창 | SEC-PROF-01..02 |
+| T24 | 변조 설치물/manifest | Ed25519 서명 manifest, 내장 공개키, artifact sha256+크기 | 서명키 유출 시 | SEC-UPD-01 |
+| T25 | 과거 서명 릴리스 재생 (downgrade) | 단조 counter + 최소 버전 + 만료 | — | SEC-UPD-02..03 |
+| T26 | 같은 셸이 남은 상태에서 메시지가 셸 명령으로 실행 | CLI 종료 감지 시 입력 잠금, 셸 프로필은 고위험 별도 | 감지 실패 가능 → 프로세스 직접 실행(셸 미경유) 기본 | SEC-PROC-02 |
+| T27 | 프로세스/출력 폭주 | 방과 프로세스 기능이 아직 없음. 방 수·프로세스 수·출력 버퍼 상한(계획, 미구현) | — | SEC-DOS-02..03 |
+| T28 | 긴급 차단 우회(재시작 포함) | 로컬에서만 해제, 원격 명령 없음, 차단 상태를 저장하고 listener 시작 전에 복원. 해제는 소유자가 본 차단 하나(epoch)에만 적용되며(화면용 번호와 다른 타입이라 번호로는 해제할 수 없음), epoch는 프로세스마다 52비트 무작위 값에서 시작하므로 재시작 전의 해제 요청은 거부됨(우연히 일치할 확률 약 2^-52) | 차단 저장이 실패하거나, 영구 오류 뒤나 저장소가 닫힌 뒤에 차단하거나, 강제 종료·패닉·작업 관리자로 끝나면, 이미 저장된 차단이 없는 한 재시작 시 풀릴 수 있음(가능하면 오류로 보고하고 종료 코드를 구분). 콘솔 닫기, 로그오프, 시스템 종료는 아직 처리하지 않음(S4 전). 이는 작업 관리자 종료와 같아 저장되지 않은 차단이 풀릴 수 있으며, 콘솔은 종료할 수 없다고 알릴 때마다 이를 경고하고 해결 방법으로 안내하지 않음. 시작이 멈춘 동안 Ctrl-C는 아무것도 하지 않음. 영구 오류나 빠진 감사 기록이 있으면 정상 종료(0)로 보고하지 않고 코드 7로 알림. 차단 직전에 OS 소켓에 넘어간 데이터는 T11과 같이 도착할 수 있음. 인증 전인 TLS handshake는 자리를 최대 10초(`handshake_timeout`) 차지할 수 있지만 접근 권한은 얻지 못함 | SEC-EMERG-01..07, SEC-REVOKE-06 |
+| T29 | 저장 데이터 변조·롤백으로 폐기 기기 복구 | SQLCipher 페이지 HMAC, 레코드 AEAD, 전체 행 root 해시, 별도 anchor, **디렉터리 밖(HKCU)의 DPAPI 기록**. 맞지 않으면 listener를 열기 전에 시작 거부. 성공은 DB, anchor, 기록(flush 포함)이 모두 최신일 때만 보고하며, 롤백 보호가 늦으면 정상 종료와 다른 결과(코드 6)로 알림 | **HKCU까지 같은 시점으로 되돌아가면(디스크 이미지, VM 스냅샷, 프로필 전체) 탐지 불가.** System Restore와 실제 정전은 시험하지 않음. 최신 사본이 없으면 거부된 저장소를 계속 쓸 수 없음(D1): `agettalk-bridge recover`는 진단하고 최신 사본, FORGET(새 신원), 최신 Bridge 설치만 안내하며 검토가 필요한 저장소를 받아들이는 경로(REVOKE ALL 포함)는 없음. 같은 사용자 악성 코드는 범위 밖. 폐기 저장이 실패하면 재시작 후 복귀 가능(오류로 보고) | SEC-REVOKE-04..05, SEC-DATA-05, SEC-DATA-09, SEC-DATA-11 |
+| T30 | 저장소 손실·손상을 이용한 새 신원 생성 | 빈 디렉터리이고 **HKCU 기록도 없을 때만** 첫 실행으로 인정, `initialized` 표시, 원자적 생성, 단일 실행 잠금. DPAPI·레지스트리 오류는 기록 없음으로 보지 않음 | 디렉터리와 기록을 모두 지우거나 새 경로를 쓰면 새 신원이 생김(기존 기기는 신뢰되지 않음). `recover`의 FORGET은 저장소를 옮긴 빈 폴더에서만, 대화형 콘솔의 정확한 문구로만 기록 두 값을 지움. 옮긴 예전 폴더를 되돌리면 기록이 없거나 다른 store라서 거부됨. FORGET 중의 강제 종료는 두 값, 최신 값, 또는 없음만 남김(정전은 시험 안 함) | SEC-DATA-05..06, SEC-DATA-09, SEC-DATA-11 |
+| T31 | 같은 PC의 다른 로컬 사용자가 데이터 디렉터리를 교체·변조하거나 파일을 잠가 저장을 방해 | 로컬 고정 NTFS만 허용. 모든 상위 폴더와 모든 항목의 소유자, DACL, reparse point, 하드 링크를 열기 전에 검사. 다른 계정에는 읽기도 허용하지 않음. 새 폴더는 보호된 DACL로 생성. HKCU 기록 키의 권한도 확인 | 실제 두 번째 계정의 공격과 ACL을 고치기 전에 열린 핸들은 시험하지 않음. 관리자, SYSTEM, 같은 사용자는 범위 밖. 프로그램 파일의 위치는 따로 보호해야 함 | SEC-DATA-10 |
+| T32 | DB(MySQL/MariaDB) 비밀번호가 연결 중 Bridge 메모리에 남거나 Debug·로그로 새어 나감, 터널용 local 포트를 다른 로컬 프로세스가 가로챔 | 휴대폰에서 연결마다 받고 저장하지 않음. 호출자 버퍼는 첫 네트워크 전송 전에 지움. 패치한 mysql_async(`third_party/mysql_async`)는 비밀번호를 `Zeroizing`으로 보관하고 인증이 끝나면 지움(연결의 `Opts`에는 없음), 인증 패킷 버퍼도 지움, Debug에서 가림. 재연결·`change_user`는 새 비밀번호 없이는 거부. SSH 터널은 채널 stream 위에서 바로 TLS를 열어 local listener가 없음. 지원하지 않는 인증 plugin은 보내기 전에 거부. 크기: packet 상한 16 MiB(`max_allowed_packet`, 넘으면 세션 종료), 결과 열 수 65535·열 정의 16 MiB 상한(패치 P7, 이전에는 서버가 정한 열 수만큼 미리 할당), 셀마다 2 MiB 예산 확인, `DECIMAL`·정수 문자열 128자 상한 | 인증 중 rustls 내부 버퍼, mysql_common scramble 함수의 스택 임시값, 할당기 복사본, swap·덤프. `cargo audit`는 path crate인 mysql_async를 검사하지 않음(수동 확인). 실제 MySQL·MariaDB 서버로는 아직 시험하지 않음 | `bridge-remote` db 시험(가짜 서버) |
+| T33 | DB(PostgreSQL) 비밀번호가 Bridge 메모리·로그에 남음, 평문·약한 인증으로 비밀번호가 나감, TLS 없는 서버나 가짜 서버에 연결 | 휴대폰에서 연결마다 받고 저장하지 않음. 호출자 버퍼는 첫 네트워크 전송 전에 지움. 패치한 tokio-postgres·postgres-protocol(`third_party/tokio-postgres`, `third_party/postgres-protocol`): `Config`의 비밀번호는 `Zeroizing`, `connect_raw_once`가 연결 전에 꺼내 인증에만 쓰고 끝나면 지움(이후 `Config`에도 `Client`에도 없음), SCRAM 중간값(정규화한 비밀번호, salted password, 키, proof) 지움. **SCRAM-SHA-256만** 허용하고 `trust`·`password`(평문)·`md5`·Kerberos·GSS·SSPI·그 밖의 방식은 그 요청에 답하기 전에 거부(비밀번호에서 나온 값은 아무것도 나가지 않음). `sslmode=require` + 자체 rustls(TLS 1.3, 프로필 anchor만 root, 서버 이름 검증, ALPN `postgresql`, resumption 없음): 서버가 TLS를 거부하면 startup 패킷 전에 중단. driver는 `runtime` 없이 빌드해 스스로 주소를 풀거나 접속하지 못함(검사한 주소의 소켓이나 SSH 채널만 받음). pool·재연결 없음. 취소 요청도 새 연결에서 같은 TLS 검증을 거침(터널이면 새 채널). SQL·파라미터·notice 로그 제거(단순 질의·batch 텍스트 포함), 오류는 SQLSTATE만. SCRAM channel binding(`tls-server-end-point`, 검증한 서버 인증서의 해시): 서버가 `SCRAM-SHA-256-PLUS`를 제공하면 반드시 사용, 기본값은 제공하지 않는 서버를 SCRAM 시작 전에 거부(`db.channel_binding_required`, 프로필별 완화 `PgChannelBinding::IfOffered`). 반복 횟수 4096..=100000과 서버 nonce를 PBKDF2 전에 확인. TLS 1.3이 없는 서버는 `db.tls_version`. 서버 메시지 길이 상한 16 MiB(오류·notice·알림·인증 64 KiB, `ParameterStatus` 8 KiB, startup 128개), 넘으면 header만 보고 세션 종료. 결과는 셀마다 2 MiB 예산을 확인하고 넘는 행의 나머지 열은 해석하지 않음, `numeric` 1024자 상한 | 비ASCII 비밀번호의 `stringprep` 임시값, 스택 임시값, SASL 메시지가 지나간 write 버퍼(1회용 proof), rustls 내부 버퍼, 할당기 복사본, swap·덤프(지우기 자체는 시험하지 않음). startup 메시지(user·database·`options`·`application_name`)는 서버가 인증 방식을 말하기 전에 검증된 TLS로 나감(비밀번호 없음). 완화한 프로필이나 PSS·EdDSA 인증서 서버는 channel binding 없이 인증서 검증에만 의존. PgBouncer·RDS Proxy 등 TLS를 끝내는 중계는 기본값으로 거부됨. 16 MiB 넘는 한 행·64 KiB 넘는 오류 문구는 세션을 끝냄. `cargo audit`는 path crate를 검사하지 않음(수동 확인). 실제 PostgreSQL 서버로는 아직 시험하지 않음 | `bridge-remote` db::pg 시험(가짜 서버) |
+| T33a | PostgreSQL 읽기 전용 프로필에서 쓰기: `DO`·프로시저 안의 `COMMIT`으로 읽기 전용 트랜잭션을 끝내고 새 트랜잭션에서 쓰기, `SET`·`set_config`로 읽기 전용·`search_path`·역할 변경, `search_path`에 만든 `current_setting`으로 확인 질의 속이기 | 문장마다 `BEGIN READ ONLY` … `COMMIT`(실패·취소·시간 초과면 `ROLLBACK`, 끝내기가 실패하면 세션 종료): 명시적 블록 안에서는 프로시저·`DO`의 `COMMIT`이 실패함. 첫 키워드 `DO`·`CALL`·`SET`·`RESET`과 `set_config`라는 단어는 보내기 전에 거부. 매 문장 뒤 `VERIFY_SQL`(schema 지정 `pg_catalog.current_setting`·`OPERATOR(pg_catalog.=)`, 키워드 `current_user`·`session_user`)으로 읽기 전용·`statement_timeout`·`search_path`·두 역할을 확인하고, 연결 직후 값과 다르면 세션 종료 | 문자열 필터는 Unicode escape 등으로 피할 수 있음(확인 질의가 두 번째 방어). 권한 있는 역할로는 `dblink`·`COPY ... PROGRAM`·외부 함수 등으로 다른 세션에서 쓸 수 있음: **읽기 전용 프로필의 DB 역할은 SELECT(와 schema USAGE)만 가져야 함**(소유권·`CREATE`·`pg_write_server_files`·`pg_execute_server_program`·더 넓은 역할로의 `SET ROLE` 없이). 실제 서버로는 아직 시험하지 않음 | `bridge-remote` db::pg 시험(가짜 서버) |
+
+## 4. 명시적 비범위 / 한계
+
+- PC 관리자/root 탈취, 또는 같은 OS 사용자로 이미 실행 중인 악성 코드에 대한 완전 방어를 주장하지 않는다.
+- Rust·TLS·mTLS는 CLI 자체의 임의 동작을 제한하는 sandbox가 아니다. Full Access 프로필의 CLI는 사용자 권한으로 무엇이든 할 수 있다.
+- Bridge는 CLI가 승인 없이 수행하는 동작을 출력 감지로 차단할 수 없다.
+- 실제 OS 격리(AppContainer/sandbox-exec/컨테이너)가 탈출 테스트를 통과하기 전까지 "Restricted"/"Workspace" 라벨은 사용하지 않는다 — 현재 유일한 프로필 등급은 **Full Access (사용자 권한)** 와 **작업 폴더 지정** 이다.
+- 자동 마스킹은 불완전하며, SSD 상의 완전 삭제는 보장하지 않는다.

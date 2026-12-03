@@ -1,0 +1,388 @@
+diff -ruN a/postgres-protocol/Cargo.toml b/postgres-protocol/Cargo.toml
+--- a/postgres-protocol/Cargo.toml
++++ b/postgres-protocol/Cargo.toml
+@@ -53,6 +53,8 @@
+ 
+ [dependencies.hmac]
+ version = "0.13"
++# AGETTALK patch (P4): HMAC state is zeroized on drop.
++features = ["zeroize"]
+ 
+ [dependencies.md-5]
+ version = "0.11"
+@@ -68,3 +70,7 @@
+ 
+ [dependencies.stringprep]
+ version = "0.1"
++
++# AGETTALK patch (P4): SCRAM secrets zeroized.
++[dependencies.zeroize]
++version = "1.9"
+diff -ruN a/postgres-protocol/src/authentication/sasl.rs b/postgres-protocol/src/authentication/sasl.rs
+--- a/postgres-protocol/src/authentication/sasl.rs
++++ b/postgres-protocol/src/authentication/sasl.rs
+@@ -12,6 +12,7 @@
+ use std::iter;
+ use std::mem;
+ use std::str;
++use zeroize::{Zeroize, Zeroizing};
+ 
+ const NONCE_LENGTH: usize = 24;
+ 
+@@ -25,6 +26,89 @@
+ /// for the same issue (CVE-2026-42198).
+ const MAX_ITERATION_COUNT: u32 = 100_000;
+ 
++/// AGETTALK patch (P6): the minimum SCRAM iteration count accepted from the server (RFC 7677
++/// recommends at least 4096, the PostgreSQL default). A server asking for fewer iterations
++/// would make the client produce a proof that is cheap to attack offline.
++pub const MIN_ITERATION_COUNT: u32 = 4096;
++
++/// AGETTALK patch (P6): `tls-server-end-point` channel binding data (RFC 5929 section 4.1) for
++/// a DER server certificate: the certificate hashed with the hash of its signature algorithm,
++/// SHA-256 when that is MD5 or SHA-1. `None` for algorithms without a single hash (RSASSA-PSS,
++/// Ed25519, Ed448, unknown OIDs) or a certificate that does not parse; PostgreSQL cannot
++/// compute the binding for those either.
++pub fn tls_server_end_point_hash(cert_der: &[u8]) -> Option<Vec<u8>> {
++    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm AlgorithmIdentifier, ... }
++    let (tag, cert, _) = der_tlv(cert_der)?;
++    if tag != 0x30 {
++        return None;
++    }
++    let (tag, _tbs, rest) = der_tlv(cert)?;
++    if tag != 0x30 {
++        return None;
++    }
++    let (tag, alg, _) = der_tlv(rest)?;
++    if tag != 0x30 {
++        return None;
++    }
++    let (tag, oid, _) = der_tlv(alg)?;
++    if tag != 0x06 {
++        return None;
++    }
++    const RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01];
++    const ECDSA_SHA1: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01];
++    const ECDSA_SHA2: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03];
++    enum H {
++        S256,
++        S384,
++        S512,
++    }
++    let h = if oid == ECDSA_SHA1 {
++        H::S256
++    } else if let Some(last) = oid.strip_prefix(RSA) {
++        match last {
++            // md5WithRSA, sha1WithRSA, sha256WithRSA
++            [0x04] | [0x05] | [0x0B] => H::S256,
++            [0x0C] => H::S384,
++            [0x0D] => H::S512,
++            _ => return None,
++        }
++    } else if let Some(last) = oid.strip_prefix(ECDSA_SHA2) {
++        match last {
++            [0x02] => H::S256,
++            [0x03] => H::S384,
++            [0x04] => H::S512,
++            _ => return None,
++        }
++    } else {
++        return None;
++    };
++    Some(match h {
++        H::S256 => Sha256::digest(cert_der).to_vec(),
++        H::S384 => sha2::Sha384::digest(cert_der).to_vec(),
++        H::S512 => sha2::Sha512::digest(cert_der).to_vec(),
++    })
++}
++
++/// One DER tag-length-value: `(tag, content, rest)`. Single-byte tags only.
++fn der_tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
++    let (&tag, b) = b.split_first()?;
++    let (&first, b) = b.split_first()?;
++    let (len, b) = if first < 0x80 {
++        (usize::from(first), b)
++    } else {
++        let n = usize::from(first & 0x7F);
++        if n == 0 || n > 4 || b.len() < n {
++            return None;
++        }
++        let len = b[..n].iter().fold(0usize, |a, x| (a << 8) | usize::from(*x));
++        (len, &b[n..])
++    };
++    if b.len() < len {
++        return None;
++    }
++    Some((tag, &b[..len], &b[len..]))
++}
++
+ /// The identifier of the SCRAM-SHA-256 SASL authentication mechanism.
+ pub const SCRAM_SHA_256: &str = "SCRAM-SHA-256";
+ /// The identifier of the SCRAM-SHA-256-PLUS SASL authentication mechanism.
+@@ -33,38 +117,43 @@
+ // since postgres passwords are not required to exclude saslprep-prohibited
+ // characters or even be valid UTF8, we run saslprep if possible and otherwise
+ // return the raw password.
+-fn normalize(pass: &[u8]) -> Vec<u8> {
++// AGETTALK patch (P4): the normalized copy is `Zeroizing`. Not covered: temporaries inside
++// `stringprep` for non-ASCII passwords (ASCII passwords take its borrowed fast path).
++fn normalize(pass: &[u8]) -> Zeroizing<Vec<u8>> {
+     let pass = match str::from_utf8(pass) {
+         Ok(pass) => pass,
+-        Err(_) => return pass.to_vec(),
++        Err(_) => return Zeroizing::new(pass.to_vec()),
+     };
+ 
+     match stringprep::saslprep(pass) {
+-        Ok(pass) => pass.into_owned().into_bytes(),
+-        Err(_) => pass.as_bytes().to_vec(),
++        Ok(pass) => Zeroizing::new(pass.into_owned().into_bytes()),
++        Err(_) => Zeroizing::new(pass.as_bytes().to_vec()),
+     }
+ }
+ 
+-pub(crate) fn hi(str: &[u8], salt: &[u8], i: u32) -> [u8; 32] {
++// AGETTALK patch (P4): the running PBKDF2 blocks are zeroized; the result is `Zeroizing`.
++// HMAC states zeroize on drop (`hmac/zeroize`). Not covered: compiler stack temporaries.
++pub(crate) fn hi(str: &[u8], salt: &[u8], i: u32) -> Zeroizing<[u8; 32]> {
+     let mut hmac =
+         Hmac::<Sha256>::new_from_slice(str).expect("HMAC is able to accept all key sizes");
+     hmac.update(salt);
+     hmac.update(&[0, 0, 0, 1]);
+-    let mut prev = hmac.finalize().into_bytes();
++    let mut prev: [u8; 32] = hmac.finalize().into_bytes().into();
+ 
+-    let mut hi = prev;
++    let mut hi = Zeroizing::new(prev);
+ 
+     for _ in 1..i {
+         let mut hmac = Hmac::<Sha256>::new_from_slice(str).expect("already checked above");
+         hmac.update(&prev);
+-        prev = hmac.finalize().into_bytes();
++        prev = hmac.finalize().into_bytes().into();
+ 
+         for (hi, prev) in hi.iter_mut().zip(prev) {
+             *hi ^= prev;
+         }
+     }
++    prev.zeroize();
+ 
+-    hi.into()
++    hi
+ }
+ 
+ enum ChannelBindingInner {
+@@ -112,11 +201,11 @@
+ enum State {
+     Update {
+         nonce: String,
+-        password: Vec<u8>,
++        password: Zeroizing<Vec<u8>>,
+         channel_binding: ChannelBinding,
+     },
+     Finish {
+-        salted_password: [u8; 32],
++        salted_password: Zeroizing<[u8; 32]>,
+         auth_message: String,
+     },
+     Done,
+@@ -198,10 +287,19 @@
+ 
+         let parsed = Parser::new(message).server_first_message()?;
+ 
+-        if !parsed.nonce.starts_with(&client_nonce) {
++        // AGETTALK patch (P6): the server must append its own part to our nonce.
++        if !parsed.nonce.starts_with(&client_nonce) || parsed.nonce.len() <= client_nonce.len() {
+             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid nonce"));
+         }
+ 
++        // AGETTALK patch (P6): checked before the PBKDF2 loop runs.
++        if parsed.iteration_count < MIN_ITERATION_COUNT {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "SCRAM iteration count below the minimum allowed",
++            ));
++        }
++
+         if parsed.iteration_count > MAX_ITERATION_COUNT {
+             return Err(io::Error::new(
+                 io::ErrorKind::InvalidInput,
+@@ -216,14 +314,15 @@
+ 
+         let salted_password = hi(&password, &salt, parsed.iteration_count);
+ 
+-        let mut hmac = Hmac::<Sha256>::new_from_slice(&salted_password)
++        // AGETTALK patch (P4): ClientKey and StoredKey are password-equivalent; zeroized below.
++        let mut hmac = Hmac::<Sha256>::new_from_slice(&*salted_password)
+             .expect("HMAC is able to accept all key sizes");
+         hmac.update(b"Client Key");
+-        let client_key = hmac.finalize().into_bytes();
++        let mut client_key: [u8; 32] = hmac.finalize().into_bytes().into();
+ 
+         let mut hash = Sha256::default();
+         hash.update(client_key);
+-        let stored_key = hash.finalize_fixed();
++        let mut stored_key: [u8; 32] = hash.finalize_fixed().into();
+ 
+         let mut cbind_input = vec![];
+         cbind_input.extend(channel_binding.gs2_header().as_bytes());
+@@ -238,7 +337,7 @@
+         let mut hmac = Hmac::<Sha256>::new_from_slice(&stored_key)
+             .expect("HMAC is able to accept all key sizes");
+         hmac.update(auth_message.as_bytes());
+-        let client_signature = hmac.finalize().into_bytes();
++        let mut client_signature: [u8; 32] = hmac.finalize().into_bytes().into();
+ 
+         let mut client_proof = client_key;
+         for (proof, signature) in client_proof.iter_mut().zip(client_signature) {
+@@ -251,6 +350,10 @@
+             Base64Display::new(&client_proof, &STANDARD)
+         )
+         .unwrap();
++        client_key.zeroize();
++        stored_key.zeroize();
++        client_signature.zeroize();
++        client_proof.zeroize();
+ 
+         self.state = State::Finish {
+             salted_password,
+@@ -289,12 +392,13 @@
+             Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidInput, e)),
+         };
+ 
+-        let mut hmac = Hmac::<Sha256>::new_from_slice(&salted_password)
++        let mut hmac = Hmac::<Sha256>::new_from_slice(&*salted_password)
+             .expect("HMAC is able to accept all key sizes");
+         hmac.update(b"Server Key");
+-        let server_key = hmac.finalize().into_bytes();
++        // AGETTALK patch (P4): ServerKey zeroized after use.
++        let server_key = Zeroizing::new(<[u8; 32]>::from(hmac.finalize().into_bytes()));
+ 
+-        let mut hmac = Hmac::<Sha256>::new_from_slice(&server_key)
++        let mut hmac = Hmac::<Sha256>::new_from_slice(&*server_key)
+             .expect("HMAC is able to accept all key sizes");
+         hmac.update(auth_message.as_bytes());
+         hmac.verify_slice(&verifier)
+@@ -302,6 +406,13 @@
+     }
+ }
+ 
++// AGETTALK patch (P4): the last client message holds the SCRAM proof; wipe it with the state.
++impl Drop for ScramSha256 {
++    fn drop(&mut self) {
++        self.message.zeroize();
++    }
++}
++
+ struct Parser<'a> {
+     s: &'a str,
+     it: iter::Peekable<str::CharIndices<'a>>,
+diff -ruN a/postgres-protocol/src/message/backend.rs b/postgres-protocol/src/message/backend.rs
+--- a/postgres-protocol/src/message/backend.rs
++++ b/postgres-protocol/src/message/backend.rs
+@@ -33,6 +33,61 @@
+ pub const ROW_DESCRIPTION_TAG: u8 = b'T';
+ pub const READY_FOR_QUERY_TAG: u8 = b'Z';
+ 
++/// AGETTALK patch (P5): the largest backend message accepted (tag and length word included).
++/// Upstream waited for any length up to 2 GiB and buffered it whole. A larger message is an
++/// [`io::ErrorKind::InvalidData`] error carrying [`MessageTooLarge`]; the session ends there.
++pub const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
++/// AGETTALK patch (P5): `ErrorResponse`, `NoticeResponse`, `NotificationResponse` and
++/// authentication requests carry free text or small tokens; their fields are bounded by this.
++pub const MAX_TEXT_MESSAGE_LEN: usize = 64 * 1024;
++/// AGETTALK patch (P5): one `ParameterStatus` (name and value).
++pub const MAX_PARAMETER_STATUS_LEN: usize = 8 * 1024;
++
++/// AGETTALK patch (P5): the length limit of a backend message with this tag.
++pub fn max_message_len(tag: u8) -> usize {
++    match tag {
++        ERROR_RESPONSE_TAG | NOTICE_RESPONSE_TAG | NOTIFICATION_RESPONSE_TAG
++        | AUTHENTICATION_TAG => MAX_TEXT_MESSAGE_LEN,
++        PARAMETER_STATUS_TAG => MAX_PARAMETER_STATUS_LEN,
++        _ => MAX_MESSAGE_LEN,
++    }
++}
++
++/// AGETTALK patch (P5): a backend message announced a length above [`max_message_len`].
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct MessageTooLarge {
++    /// The message tag.
++    pub tag: u8,
++    /// The announced length (tag excluded, as on the wire).
++    pub len: u32,
++}
++
++impl std::fmt::Display for MessageTooLarge {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(
++            f,
++            "backend message `{}` of {} bytes exceeds the limit of {} bytes",
++            char::from(self.tag).escape_default(),
++            self.len,
++            max_message_len(self.tag)
++        )
++    }
++}
++
++impl std::error::Error for MessageTooLarge {}
++
++/// AGETTALK patch (P5): refuse a message whose announced length passes its tag's limit, before
++/// any of its body is buffered.
++fn check_len(tag: u8, len: u32) -> io::Result<()> {
++    if (len as usize).saturating_add(1) > max_message_len(tag) {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            MessageTooLarge { tag, len },
++        ));
++    }
++    Ok(())
++}
++
+ #[derive(Debug, Copy, Clone)]
+ pub struct Header {
+     tag: u8,
+@@ -56,6 +111,8 @@
+                 "invalid message length: header length < 4",
+             ));
+         }
++        // AGETTALK patch (P5): length limit per tag (the codec frames with this header).
++        check_len(tag, len as u32)?;
+ 
+         Ok(Some(Header { tag, len }))
+     }
+@@ -125,6 +182,8 @@
+                 "invalid message length: parsing u32",
+             ));
+         }
++        // AGETTALK patch (P5): never reserve room for a message above its limit.
++        check_len(tag, len)?;
+ 
+         let total_len = len as usize + 1;
+         if buf.len() < total_len {
+diff -ruN a/postgres-protocol/src/password/mod.rs b/postgres-protocol/src/password/mod.rs
+--- a/postgres-protocol/src/password/mod.rs
++++ b/postgres-protocol/src/password/mod.rs
+@@ -60,11 +60,11 @@
+         Err(_) => Vec::from(password),
+     };
+ 
+-    // salt password
++    // salt password (AGETTALK patch (P4): `hi` now returns `Zeroizing`; deref below)
+     let salted_password = sasl::hi(&prepared, &salt, SCRAM_DEFAULT_ITERATIONS);
+ 
+     // client key
+-    let mut hmac = Hmac::<Sha256>::new_from_slice(&salted_password)
++    let mut hmac = Hmac::<Sha256>::new_from_slice(&*salted_password)
+         .expect("HMAC is able to accept all key sizes");
+     hmac.update(b"Client Key");
+     let client_key = hmac.finalize().into_bytes();
+@@ -75,7 +75,7 @@
+     let stored_key = hash.finalize_fixed();
+ 
+     // server key
+-    let mut hmac = Hmac::<Sha256>::new_from_slice(&salted_password)
++    let mut hmac = Hmac::<Sha256>::new_from_slice(&*salted_password)
+         .expect("HMAC is able to accept all key sizes");
+     hmac.update(b"Server Key");
+     let server_key = hmac.finalize().into_bytes();

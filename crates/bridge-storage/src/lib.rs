@@ -1,0 +1,54 @@
+//! AGETTALK Bridge persistence: an encrypted record store plus OS-protected keys.
+//!
+//! The database is SQLCipher (all pages encrypted and authenticated). Each record is also sealed
+//! with AES-256-GCM under a second key, and a root hash plus an anchor file detect old data being
+//! put back, which SQLCipher alone does not. File names, sizes, timestamps, the SQLCipher salt and
+//! the rollback journal header stay visible. See docs/adr/0004-db-encryption-and-keys.md for the full boundary.
+//!
+//! * [`protect`] keys wrapped by the OS (Windows DPAPI; other platforms refuse)
+//! * [`rooms`]   the SSH/DB room configuration records (schema 3)
+//! * `seal`      per-record encryption bound to store, schema, table and row (inside SQLCipher)
+//! * `db`        schema, migrations, and the root hash that detects edited or replayed rows
+//! * `store`     data directory, crash-safe first run, start-up checks, rollback anchor
+//! * [`Recovery`] what `agettalk-bridge recover` shows, and `FORGET` (Windows only)
+//! * [`StoreHandle`] async API backed by one worker thread
+
+// `test-hooks` adds fault injection. It must never be in a build that ships. Feature unification
+// could turn it on for a workspace build (for example `--all-targets`, which builds the
+// dev-dependency that enables it), so the release profile refuses it. This relies on
+// `debug_assertions`: a custom profile that enables them, or a debug-build release, bypasses
+// the guard. Run the tests in the debug profile (`cargo test`); `cargo test --release` fails on
+// purpose. See ADR-0004.
+#[cfg(all(feature = "test-hooks", not(debug_assertions)))]
+compile_error!(
+    "bridge-storage: the `test-hooks` feature must not be enabled in a release build \
+     (debug_assertions is off). Run tests without --release; see docs/adr/0004-db-encryption-and-keys.md"
+);
+
+#[cfg(windows)]
+mod acl;
+mod db;
+mod fsutil;
+mod handle;
+pub mod protect;
+#[cfg(windows)]
+mod record;
+pub mod rooms;
+mod seal;
+mod store;
+#[cfg(all(feature = "test-hooks", windows))]
+pub mod test_support;
+
+pub use db::{AuditEntry, AuditEvent, AuditNote, MAX_AUDIT_DETAIL, check_audit_detail};
+pub use handle::StoreHandle;
+#[cfg(all(feature = "test-hooks", windows))]
+pub use record::{Fault as RecordFault, RecordFaultHook, SlotName as RecordSlot};
+#[cfg(feature = "test-hooks")]
+pub use store::FaultHook;
+#[cfg(windows)]
+pub use store::recovery::{
+    ForgetError, NothingToDo, Recovery, RecoveryAction, RecoveryReport, SlotView, StoreView,
+};
+pub use store::{
+    FaultPoint, Loaded, OpenError, RevokeResult, StoreCause, StoreError, StoreOptions,
+};

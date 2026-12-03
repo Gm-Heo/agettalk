@@ -1,0 +1,3809 @@
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-03 09:11:15.408484200 +0900
++++ b/Cargo.toml	2026-12-03 08:14:35.000000000 +0900
+@@ -9,6 +9,13 @@
+ # will likely look very different (and much more reasonable).
+ # See Cargo.toml.orig for the original contents.
+ 
++
++# AGETTALK: see AGETTALK_PATCHES.md. The upstream binaries, examples and integration tests (all
++# need a live database and the driver-dialled `connect()`, which this build refuses) are removed.
++# rustls without default features: ring only (no aws-lc-rs/aws-lc-sys, no cmake), no `tls12`
++# feature (TLS 1.3 only across the workspace). webpki-roots, pkcs8 (wallets), whoami and sha1 (11G
++# verifier) are dropped; zeroize is added.
++
+ [package]
+ edition = "2024"
+ rust-version = "1.89"
+@@ -31,252 +38,19 @@
+ repository = "https://github.com/oracle/rust-oracledb"
+ 
+ [features]
+-arrow = [
+-    "dep:arrow-array",
+-    "dep:arrow-schema",
+-]
++# AGETTALK: the Arrow support is not built here; its optional dependencies (arrow-array,
++# arrow-schema, not in the workspace lock or the local cache) are removed. The empty feature
++# keeps the upstream `cfg(feature = "arrow")` code declared; enabling it does not compile.
++arrow = []
+ 
+ [lib]
+ name = "oracledb"
+ path = "src/lib.rs"
+ doctest = false
+ 
+-[[bin]]
+-name = "create_test_schema"
+-path = "src/bin/create_test_schema.rs"
+-
+-[[bin]]
+-name = "drop_test_schema"
+-path = "src/bin/drop_test_schema.rs"
+-
+-[[example]]
+-name = "bind_query"
+-path = "examples/bind_query.rs"
+-
+-[[example]]
+-name = "connection_pool"
+-path = "examples/connection_pool.rs"
+-
+-[[example]]
+-name = "dml_returning"
+-path = "examples/dml_returning.rs"
+-
+-[[example]]
+-name = "interval_ds"
+-path = "examples/interval_ds.rs"
+-
+-[[example]]
+-name = "interval_ym"
+-path = "examples/interval_ym.rs"
+-
+-[[example]]
+-name = "json"
+-path = "examples/json.rs"
+-
+-[[example]]
+-name = "json_arrayagg"
+-path = "examples/json_arrayagg.rs"
+-
+-[[example]]
+-name = "json_duality_view"
+-path = "examples/json_duality_view.rs"
+-
+-[[example]]
+-name = "json_object"
+-path = "examples/json_object.rs"
+-
+-[[example]]
+-name = "plsql_batch_out_binds"
+-path = "examples/plsql_batch_out_binds.rs"
+-
+-[[example]]
+-name = "plsql_function"
+-path = "examples/plsql_function.rs"
+-
+-[[example]]
+-name = "plsql_in_binds"
+-path = "examples/plsql_in_binds.rs"
+-
+-[[example]]
+-name = "plsql_in_out_binds"
+-path = "examples/plsql_in_out_binds.rs"
+-
+-[[example]]
+-name = "plsql_out_binds"
+-path = "examples/plsql_out_binds.rs"
+-
+-[[example]]
+-name = "plsql_procedure"
+-path = "examples/plsql_procedure.rs"
+-
+-[[example]]
+-name = "query_multiple_rows"
+-path = "examples/query_multiple_rows.rs"
+-
+-[[example]]
+-name = "ref_cursor"
+-path = "examples/ref_cursor.rs"
+-
+-[[example]]
+-name = "row_get_take"
+-path = "examples/row_get_take.rs"
+-
+-[[example]]
+-name = "rowid_urowid"
+-path = "examples/rowid_urowid.rs"
+-
+-[[example]]
+-name = "simple_arrow_query"
+-path = "examples/simple_arrow_query.rs"
+-required-features = ["arrow"]
+-
+-[[example]]
+-name = "simple_query"
+-path = "examples/simple_query.rs"
+-
+-[[example]]
+-name = "statement_building"
+-path = "examples/statement_building.rs"
+-
+-[[example]]
+-name = "vectors"
+-path = "examples/vectors.rs"
+-
+-[[example]]
+-name = "vectors_binary"
+-path = "examples/vectors_binary.rs"
+-
+-[[example]]
+-name = "vectors_sparse"
+-path = "examples/vectors_sparse.rs"
+-
+-[[test]]
+-name = "test_1000_strings"
+-path = "tests/test_1000_strings.rs"
+-
+-[[test]]
+-name = "test_1100_numbers"
+-path = "tests/test_1100_numbers.rs"
+-
+-[[test]]
+-name = "test_1200_timestamps"
+-path = "tests/test_1200_timestamps.rs"
+-
+-[[test]]
+-name = "test_1300_binary_floats"
+-path = "tests/test_1300_binary_floats.rs"
+-
+-[[test]]
+-name = "test_1400_binary_doubles"
+-path = "tests/test_1400_binary_doubles.rs"
+-
+-[[test]]
+-name = "test_1500_booleans"
+-path = "tests/test_1500_booleans.rs"
+-
+-[[test]]
+-name = "test_1600_interval_ds"
+-path = "tests/test_1600_interval_ds.rs"
+-
+-[[test]]
+-name = "test_1700_interval_ym"
+-path = "tests/test_1700_interval_ym.rs"
+-
+-[[test]]
+-name = "test_1800_raw"
+-path = "tests/test_1800_raw.rs"
+-
+-[[test]]
+-name = "test_1900_rowid"
+-path = "tests/test_1900_rowid.rs"
+-
+-[[test]]
+-name = "test_2000_connection"
+-path = "tests/test_2000_connection.rs"
+-
+-[[test]]
+-name = "test_2100_json"
+-path = "tests/test_2100_json.rs"
+-
+-[[test]]
+-name = "test_2200_vectors"
+-path = "tests/test_2200_vectors.rs"
+-
+-[[test]]
+-name = "test_2300_utils"
+-path = "tests/test_2300_utils.rs"
+-
+-[[test]]
+-name = "test_2400_blob"
+-path = "tests/test_2400_blob.rs"
+-
+-[[test]]
+-name = "test_2500_clob"
+-path = "tests/test_2500_clob.rs"
+-
+-[[test]]
+-name = "test_2600_metadata"
+-path = "tests/test_2600_metadata.rs"
+-
+-[[test]]
+-name = "test_2700_execution"
+-path = "tests/test_2700_execution.rs"
+-
+-[[test]]
+-name = "test_2800_connection_lifecycle"
+-path = "tests/test_2800_connection_lifecycle.rs"
+-
+-[[test]]
+-name = "test_2900_pool"
+-path = "tests/test_2900_pool.rs"
+-
+-[[test]]
+-name = "test_3000_pool_config"
+-path = "tests/test_3000_pool_config.rs"
+-
+-[[test]]
+-name = "test_3100_arrow_bind"
+-path = "tests/test_3100_arrow_bind.rs"
+-
+-[[test]]
+-name = "test_3200_arrow_fetch"
+-path = "tests/test_3200_arrow_fetch.rs"
+-
+-[[test]]
+-name = "test_3300_config"
+-path = "tests/test_3300_config.rs"
+-
+-[[test]]
+-name = "test_3400_tnsnames"
+-path = "tests/test_3400_tnsnames.rs"
+-
+-[[test]]
+-name = "test_3500_sql_parser"
+-path = "tests/test_3500_sql_parser.rs"
+-
+-[[test]]
+-name = "test_3600_bfile"
+-path = "tests/test_3600_bfile.rs"
+-
+-[[test]]
+-name = "test_3700_dbobject"
+-path = "tests/test_3700_dbobject.rs"
+-
+-[[test]]
+-name = "test_3800_arrow_requested_schema"
+-path = "tests/test_3800_arrow_requested_schema.rs"
+-
+ [dependencies.aes]
+ version = "0.9.1"
+ 
+-[dependencies.arrow-array]
+-version = "60.1.0"
+-optional = true
+-
+-[dependencies.arrow-schema]
+-version = "60.1.0"
+-optional = true
+-
+ [dependencies.base16ct]
+ version = "1.0.0"
+ features = ["alloc"]
+@@ -297,21 +71,13 @@
+ [dependencies.pbkdf2]
+ version = "0.13.0"
+ 
+-[dependencies.pkcs8]
+-version = "0.11.0"
+-features = [
+-    "pem",
+-    "encryption",
+-]
+-
+ [dependencies.rand]
+ version = "0.10.2"
+ 
+ [dependencies.rustls]
+ version = "0.23.42"
+-
+-[dependencies.sha1]
+-version = "0.11.0"
++default-features = false
++features = ["ring", "std"]
+ 
+ [dependencies.sha2]
+ version = "0.11.0"
+@@ -320,11 +86,5 @@
+ version = "1.24.0"
+ features = ["v4"]
+ 
+-[dependencies.webpki-roots]
+-version = "1.0.8"
+-
+-[dependencies.whoami]
+-version = "2.1.2"
+-
+-[dev-dependencies.rstest]
+-version = "0.26.1"
++[dependencies.zeroize]
++version = "1.9"
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/agettalk.rs b/src/agettalk.rs
+--- a/src/agettalk.rs	1970-01-01 09:00:00.000000000 +0900
++++ b/src/agettalk.rs	2026-12-03 07:43:00.000000000 +0900
+@@ -0,0 +1,66 @@
++//-----------------------------------------------------------------------------
++// agettalk.rs
++//
++// AGETTALK addition (not upstream; see AGETTALK_PATCHES.md, O6): a borrowed,
++// conversion-free view of one fetched column value, so the caller can map
++// cells against its own result budget one by one. LOBs are never read: only
++// the size the server sent with the locator is shown.
++//-----------------------------------------------------------------------------
++
++use crate::db_value::DbValue;
++
++/// One column value of a fetched row.
++#[derive(Debug, Clone, PartialEq)]
++#[non_exhaustive]
++pub enum CellView<'a> {
++    Null,
++    /// `VARCHAR2`, `CHAR`, `NVARCHAR2`, `NCHAR`, `LONG` (text as decoded).
++    Str(&'a str),
++    /// `RAW`, `LONG RAW`: the bytes (the caller shows the size only).
++    Bytes(&'a [u8]),
++    /// `NUMBER` (decimal text, at most about 40 digits plus sign and point).
++    Number(String),
++    /// `BINARY_FLOAT`, `BINARY_DOUBLE`.
++    Float(f64),
++    Bool(bool),
++    /// `DATE`, `TIMESTAMP [WITH [LOCAL] TIME ZONE]` as text.
++    DateTime(String),
++    /// `INTERVAL ...`, `ROWID` as text.
++    Text(String),
++    /// `CLOB`, `NCLOB`, `BLOB`, `BFILE`: type name and the size from the
++    /// locator (`None` for BFILE). The contents are never fetched.
++    Lob {
++        type_name: &'static str,
++        size: Option<usize>,
++    },
++    /// Anything else (JSON, VECTOR, objects, collections, cursors): the kind
++    /// only.
++    Other(&'static str),
++}
++
++/// The view of one stored value.
++pub(crate) fn view(value: &Option<DbValue>) -> CellView<'_> {
++    match value {
++        None => CellView::Null,
++        Some(DbValue::String(s)) => CellView::Str(s),
++        Some(DbValue::Bytes(b)) => CellView::Bytes(b),
++        Some(DbValue::Number(n)) => CellView::Number(n.to_string()),
++        Some(DbValue::BinaryDouble(f)) => CellView::Float(*f),
++        Some(DbValue::BinaryFloat(f)) => CellView::Float(f64::from(*f)),
++        Some(DbValue::Boolean(b)) => CellView::Bool(*b),
++        Some(DbValue::Timestamp(t)) => CellView::DateTime(t.to_string()),
++        Some(DbValue::IntervalDS(i)) => CellView::Text(i.to_string()),
++        Some(DbValue::IntervalYM(i)) => CellView::Text(i.to_string()),
++        Some(DbValue::Rowid(r)) => CellView::Text(r.to_string()),
++        Some(DbValue::Lob(lob)) => CellView::Lob {
++            type_name: lob.db_type().name(),
++            size: lob.known_size(),
++        },
++        Some(DbValue::Json(_)) => CellView::Other("json"),
++        Some(DbValue::Vector(_)) => CellView::Other("vector"),
++        Some(DbValue::DbObject(_)) => CellView::Other("object"),
++        Some(DbValue::DbCollection(_)) => CellView::Other("collection"),
++        Some(DbValue::Cursor(_)) => CellView::Other("cursor"),
++        Some(DbValue::Array(_)) => CellView::Other("array"),
++    }
++}
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/agettalk_tests.rs b/src/agettalk_tests.rs
+--- a/src/agettalk_tests.rs	1970-01-01 09:00:00.000000000 +0900
++++ b/src/agettalk_tests.rs	2026-12-03 09:19:44.000000000 +0900
+@@ -0,0 +1,133 @@
++//-----------------------------------------------------------------------------
++// agettalk_tests.rs
++//
++// AGETTALK addition (not upstream; see AGETTALK_PATCHES.md, O6): malformed
++// server values must give an error, never a panic. A panic inside the driver
++// is caught by the caller's blocking thread, but one raised while another
++// unwinds (`Lob::drop`, pending value cleanup) aborts the whole process.
++//-----------------------------------------------------------------------------
++
++use crate::client::Client;
++use crate::config::Config;
++use crate::lob::{Lob, PendingLobData};
++use crate::ora_type::{
++    OracleIntervalDS, OracleIntervalYM, OracleNumber, OracleTimestamp,
++};
++use crate::read_buffer::FromBuf;
++
++fn number(bytes: &[u8]) -> Option<String> {
++    OracleNumber::from_buf(bytes).ok().map(|n| n.to_string())
++}
++
++#[test]
++fn number_decoding_is_checked() {
++    assert_eq!(number(&[0xC1, 0x02]).as_deref(), Some("1"));
++    assert_eq!(number(&[0x3E, 0x64, 0x66]).as_deref(), Some("-1"));
++    assert_eq!(number(&[0x80]).as_deref(), Some("0"));
++    // A lone negative terminator byte (upstream: length underflow).
++    assert!(number(&[0x66]).is_some());
++    // Empty value.
++    assert!(number(&[]).is_none());
++    // More mantissa bytes than a NUMBER holds (upstream: index past the
++    // 40-digit array).
++    let mut long = vec![0xC1];
++    long.extend([0x0B; 30]);
++    assert!(number(&long).is_none());
++    // A mantissa byte outside the encoding (upstream: underflow, or a digit
++    // above 9 that panicked when printed).
++    assert!(number(&[0xC1, 0x00]).is_none());
++    assert!(number(&[0xC1, 0xFF]).is_none());
++    assert!(number(&[0x3E, 0x70, 0x66]).is_none());
++}
++
++#[test]
++fn date_and_interval_decoding_is_checked() {
++    let ok = OracleTimestamp::from_buf(&[120, 124, 1, 2, 4, 5, 6]).unwrap();
++    assert_eq!(ok.to_string(), "2024-01-02T03:04:05");
++    // Short buffers (upstream: index past the end).
++    assert!(OracleTimestamp::from_buf(&[120, 124, 1, 2, 4, 5]).is_err());
++    assert!(OracleTimestamp::from_buf(&[]).is_err());
++    // An hour byte of 0 (upstream: underflow).
++    assert!(OracleTimestamp::from_buf(&[120, 124, 1, 2, 0, 5, 6]).is_err());
++    assert!(OracleIntervalDS::from_buf(&[0; 10]).is_err());
++    assert!(OracleIntervalDS::from_buf(&[0; 11]).is_ok());
++    assert!(OracleIntervalYM::from_buf(&[0; 4]).is_err());
++    assert!(OracleIntervalYM::from_buf(&[0; 5]).is_ok());
++    assert!(f32::from_buf(&[0; 3]).is_err());
++    assert!(f64::from_buf(&[0; 9]).is_err());
++    assert!(bool::from_buf(&[]).is_err());
++    assert!(u16::from_buf(&[1, 2, 3]).is_err());
++    assert_eq!(u32::from_buf(&[1, 2, 3]).unwrap(), 0x010203);
++    assert_eq!(
++        u64::from_buf(&[1, 2, 3, 4, 5, 6, 7]).unwrap(),
++        0x01020304050607
++    );
++}
++
++fn client_ref() -> crate::client::ClientRef {
++    std::sync::Arc::new(std::sync::Mutex::new(Client::new(
++        Config::default(),
++        String::new(),
++    )))
++}
++
++/// A locator shorter than its flag offsets: queuing it to be freed (what
++/// `Lob::drop` and pending value cleanup do) and reading its encoding must
++/// not panic.
++#[test]
++fn short_lob_locator_never_panics() {
++    let client = client_ref();
++    client.lock().unwrap().add_lob_to_close(vec![1, 2, 3]);
++    let lob = Lob::new(
++        client.clone(),
++        PendingLobData::from_locator(crate::DB_TYPE_CLOB, vec![0; 2]),
++    );
++    assert!(lob.agettalk_string_encoding_is_utf8());
++    drop(lob);
++    // A temporary LOB locator (flag 4 bit 0x01) is still queued.
++    let mut temp = vec![0u8; 40];
++    temp[crate::constants::TTC_LOB_LOC_OFFSET_FLAG_4] =
++        crate::constants::TTC_LOB_LOC_FLAGS_TEMP;
++    client.lock().unwrap().add_lob_to_close(temp);
++    assert_eq!(client.lock().unwrap().agettalk_lobs_to_close(), 1);
++}
++
++/// `Lob::drop` on a thread that already holds the client (a row dropped
++/// inside a client call, or while a panic unwinds) must neither block nor
++/// panic.
++#[test]
++fn lob_drop_with_the_client_held_returns() {
++    let client = client_ref();
++    let lob = Lob::new(
++        client.clone(),
++        PendingLobData::from_locator(crate::DB_TYPE_BLOB, vec![0; 40]),
++    );
++    let guard = client.lock().unwrap();
++    drop(lob);
++    drop(guard);
++}
++
++/// A statement dropped while a panic unwinds, with the client mutex poisoned
++/// (a panic inside a client call), must not panic again: that would abort the
++/// process instead of ending only the caller's blocking thread.
++#[test]
++fn statement_drop_during_unwind_with_a_poisoned_client() {
++    let client = client_ref();
++    let stmt =
++        crate::statement::StatementBuilder::new(&client, "SELECT 1 FROM dual")
++            .build()
++            .unwrap();
++    let poison = client.clone();
++    let _ = std::thread::spawn(move || {
++        let _held = poison.lock().unwrap();
++        panic!("poison the client");
++    })
++    .join();
++    assert!(client.is_poisoned());
++    let r =
++        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
++            let _alive = stmt;
++            panic!("unwind with a statement alive");
++        }));
++    assert!(r.is_err());
++}
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/client/mod.rs b/src/client/mod.rs
+--- a/src/client/mod.rs	2026-12-03 09:11:13.798564800 +0900
++++ b/src/client/mod.rs	2026-12-03 08:56:54.000000000 +0900
+@@ -32,15 +32,14 @@
+ mod capabilities;
+ 
+ use std::mem;
+-use std::net::SocketAddr;
+-use std::net::TcpStream;
++
+ use std::sync::Arc;
+ 
+ use crate::bind_params::BindParameters;
+ use crate::config::Address;
+ use crate::config::Config;
+ use crate::config::Description;
+-use crate::config::parse_redirect_data;
++
+ use crate::constants;
+ use crate::db_info::DbInfo;
+ use crate::dbobject::DbObjectTypeCache;
+@@ -70,8 +69,11 @@
+ use crate::statement::CachedStatement;
+ use crate::statement::StatementCache;
+ use crate::statement::StatementOptions;
++use crate::transport::DbStream;
++use crate::transport::TlsSetup;
+ use crate::transport::Transport;
+ use crate::write_buffer::WriteBuffer;
++use zeroize::Zeroizing;
+ 
+ use capabilities::Capabilities;
+ 
+@@ -82,7 +84,16 @@
+     transport: Transport,
+     caps: capabilities::Capabilities,
+     config: Config,
+-    combo_key: Option<Vec<u8>>,
++    // AGETTALK patch (O3): the password lives here, taken out of the
++    // configuration, only until authentication ends (then `None`, zeroized).
++    // The combo key is no longer kept at all.
++    password: Option<Zeroizing<Vec<u8>>>,
++    new_password: Option<Zeroizing<Vec<u8>>>,
++    // AGETTALK patch (O2): the caller's TLS settings (also used if the
++    // server asks to renegotiate TLS while connecting).
++    tls: Option<TlsSetup>,
++    // AGETTALK patch (O6): bytes received for the current round trip.
++    response_bytes: usize,
+     dbobject_type_cache: DbObjectTypeCache,
+     charset_id: u16,
+     ncharset_id: u16,
+@@ -108,6 +119,16 @@
+ 
+ pub(crate) type ClientRef = std::sync::Arc<std::sync::Mutex<Client>>;
+ 
++/// AGETTALK patch (O6): most bytes one response may bring (all of its packets
++/// together), the same bound as the MySQL packet and PostgreSQL message
++/// limits. A larger response ends the call with an error and the connection
++/// must be closed.
++pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
++
++/// AGETTALK patch (O1): most connect packets sent before the listener accepts
++/// (a TLS renegotiation needs one RESEND).
++const MAX_CONNECT_ROUNDS: usize = 8;
++
+ impl Client {
+     /// Performs a round trip to the database by sending the message and
+     /// receiving back the database response.
+@@ -116,6 +137,11 @@
+         message: &mut impl Message,
+     ) -> Result<Response, Error> {
+         message.pre_process(self);
++        // AGETTALK patch (O3): nothing is sent if preparing failed.
++        if let Some(e) = message.take_pre_process_error() {
++            return Err(e);
++        }
++        self.response_bytes = 0;
+         self.send_message(message)?;
+         let mut response = Response::new();
+         if let Err(e) = self.receive_response(message, &mut response) {
+@@ -199,6 +225,11 @@
+         loop {
+             let (packet, check_end_of_response) =
+                 self.receive_data_packet()?;
++            self.response_bytes =
++                self.response_bytes.saturating_add(packet.buf.len());
++            if self.response_bytes > MAX_RESPONSE_BYTES {
++                return Err(Error::packet_too_large());
++            }
+             let wait_for_more = check_end_of_response
+                 && supports_end_of_response
+                 && !packet.has_end_of_response();
+@@ -558,9 +589,17 @@
+ 
+     /// Adds a temporary LOB locator to the list of locators that will be
+     /// freed by the server on the next round trip.
++    ///
++    /// AGETTALK patch (O6): never panics (it runs from `Lob::drop`, also while
++    /// a panic unwinds, where a second panic aborts the process). A locator
++    /// too short to carry the flags is not a temporary LOB; it is dropped.
+     pub(crate) fn add_lob_to_close(&mut self, locator: Vec<u8>) {
+-        let flags1 = locator[constants::TTC_LOB_LOC_OFFSET_FLAG_1];
+-        let flags4 = locator[constants::TTC_LOB_LOC_OFFSET_FLAG_4];
++        let (Some(&flags1), Some(&flags4)) = (
++            locator.get(constants::TTC_LOB_LOC_OFFSET_FLAG_1),
++            locator.get(constants::TTC_LOB_LOC_OFFSET_FLAG_4),
++        ) else {
++            return;
++        };
+ 
+         if flags1 & constants::TTC_LOB_LOC_FLAGS_ABSTRACT != 0
+             || flags4 & constants::TTC_LOB_LOC_FLAGS_TEMP != 0
+@@ -582,22 +621,15 @@
+     }
+ 
+     /// Changes the password of the currently logged on user.
++    ///
++    /// AGETTALK patch (O3): neither the password nor the combo key is kept
++    /// after authentication, so this is refused before anything is sent.
+     pub(crate) fn change_password(
+         &mut self,
+-        old_password: &str,
+-        new_password: &str,
++        _old_password: &str,
++        _new_password: &str,
+     ) -> Result<(), Error> {
+-        let mut temp_config = self
+-            .config
+-            .clone()
+-            .set_password(old_password)
+-            .set_new_password(new_password);
+-        mem::swap(&mut temp_config, &mut self.config);
+-        let mut auth_message = AuthMessage::new();
+-        auth_message.set_combo_key(self.combo_key.as_ref().unwrap());
+-        let result = self.process_message(&mut auth_message);
+-        mem::swap(&mut temp_config, &mut self.config);
+-        result.map(|_| ())
++        Err(Error::password_not_retained())
+     }
+ 
+     /// Removes any Deep Data Security context stored on this client/session.
+@@ -634,78 +666,92 @@
+ 
+     /// Establishes a connection to the database and returns the client object
+     /// as well as database info.
++    ///
++    /// AGETTALK patch (O1): the driver never resolves names or opens sockets
++    /// itself (upstream dialled every resolved address of the connect string
++    /// and followed listener redirects). Use `Connection::connect_on_stream`.
+     pub(crate) fn connect(&mut self) -> Result<DbInfo, Error> {
+-        let mut result = Err(Error::unexpected_result());
+-        let options = self.config.get_options()?;
+-        for option in options.iter() {
+-            match option.connect(self) {
+-                Ok(_) => {
+-                    return self.connect_phase_two();
+-                }
+-                Err(err) => {
+-                    result = Err(err);
+-                }
+-            }
+-        }
++        Err(Error::driver_dial_refused())
++    }
++
++    /// AGETTALK patch (O1, O3): connects over the caller's stream. The
++    /// password is dropped (zeroized) as soon as authentication ends, whatever
++    /// the outcome, and the packet write buffer is wiped.
++    pub(crate) fn connect_on_stream(
++        &mut self,
++        stream: Box<dyn DbStream>,
++        address: &Address,
++        description: &Description,
++        tls: TlsSetup,
++    ) -> Result<DbInfo, Error> {
++        let result = if self.password.is_none() {
++            Err(Error::no_credentials())
++        } else {
++            self.tls = Some(tls);
++            let connect_data = description.build_connect_data(&self.config);
++            self.connect_phase_one(stream, &connect_data, address, description)
++                .and_then(|()| self.connect_phase_two())
++        };
++        self.password = None;
++        self.new_password = None;
++        self.transport.wipe_write_buffer();
+         result
+     }
+ 
++    /// The password for the authentication in progress.
++    pub(crate) fn auth_password(&self) -> Result<Zeroizing<Vec<u8>>, Error> {
++        self.password.clone().ok_or_else(Error::password_not_retained)
++    }
++
++    /// The new password for the authentication in progress, if any.
++    pub(crate) fn auth_new_password(&self) -> Option<Zeroizing<Vec<u8>>> {
++        self.new_password.clone()
++    }
++
++    /// AGETTALK patch (O3): whether any password is still held (client or
++    /// configuration). `false` once `connect_on_stream` has returned.
++    pub(crate) fn holds_password(&self) -> bool {
++        self.password.is_some()
++            || self.new_password.is_some()
++            || self.config.has_password()
++    }
++
+     /// Method for performing the required steps for establishing a connection
+     /// within the scope of a retry. Once the accept packet has been received,
+     /// no further retries are attempted.
++    ///
++    /// AGETTALK patch (O1): over the caller's stream; a listener redirect is
++    /// refused (it would leave the SSH tunnel or the checked address).
+     pub(crate) fn connect_phase_one(
+         &mut self,
+-        sock_addr: SocketAddr,
++        stream: Box<dyn DbStream>,
+         connect_data: &str,
+         address: &Address,
+         description: &Description,
+     ) -> Result<(), Error> {
+-        let stream =
+-            if let Some(timeout) = self.config.transport_connect_timeout() {
+-                TcpStream::connect_timeout(&sock_addr, timeout)?
+-            } else {
+-                TcpStream::connect(sock_addr)?
+-            };
+-        self.transport.connect(stream, address, &self.config)?;
++        let tls = self.tls.clone().ok_or_else(Error::tls_required)?;
++        self.transport.connect(stream, address, &tls)?;
+         self.transport.set_max_packet_size(description.sdu() as usize);
+-        let mut address = address.clone();
+-        let mut connect_data = connect_data.to_string();
+         let mut connect_message =
+-            ConnectMessage::new(&connect_data, &address, description);
++            ConnectMessage::new(connect_data, address, description);
++        // AGETTALK patch (O1): a listener that keeps answering RESEND gets a
++        // bounded number of connect packets (upstream: without end).
++        let mut rounds = 0;
+         while !connect_message.accepted {
++            rounds += 1;
++            if rounds > MAX_CONNECT_ROUNDS {
++                return Err(Error::unexpected_result());
++            }
+             self.process_message(&mut connect_message)?;
+             if connect_message.redirect_data_len > 0 {
+-                let mut response = Response::new();
+-                self.receive_response(&mut connect_message, &mut response)?;
+-                let redirect_data =
+-                    connect_message.redirect_data.take().unwrap();
+-                if let Some((before, after)) =
+-                    redirect_data.split_once('\u{0}')
+-                {
+-                    address = parse_redirect_data(before)?;
+-                    connect_data = after.to_string();
+-                    let new_stream =
+-                        TcpStream::connect((address.host(), address.port()))?;
+-                    self.transport.connect(
+-                        new_stream,
+-                        &address,
+-                        &self.config,
+-                    )?;
+-                    connect_message = ConnectMessage::new(
+-                        &connect_data,
+-                        &address,
+-                        description,
+-                    );
+-                    connect_message.packet_flags =
+-                        constants::PACKET_FLAGS_REDIRECT;
+-                } else {
+-                    return Err(Error::invalid_redirect(&redirect_data));
+-                }
++                return Err(Error::redirect_refused());
+             }
+             if connect_message.tls_renegotiation_needed {
+-                self.transport.negotiate_tls(address.host(), &self.config)?;
++                self.transport.negotiate_tls(&tls)?;
+             }
+         }
++        // AGETTALK patch (O2): verified TLS 1.3 before authentication starts.
++        self.transport.check_tls13()?;
+         self.caps.adjust_for_protocol(
+             connect_message.protocol_version,
+             connect_message.protocol_flags,
+@@ -924,13 +970,19 @@
+     }
+ 
+     /// Creates a new client and returns it.
+-    pub(crate) fn new(config: Config, pool_id: String) -> Self {
++    pub(crate) fn new(mut config: Config, pool_id: String) -> Self {
++        // AGETTALK patch (O3): the configuration kept by the client holds no
++        // password.
++        let (password, new_password) = config.take_passwords();
+         let cache_size = config.stmtcachesize();
+         Self {
+             transport: Transport::new(),
+             caps: Capabilities::new(),
+             config,
+-            combo_key: None,
++            password,
++            new_password,
++            tls: None,
++            response_bytes: 0,
+             dbobject_type_cache: DbObjectTypeCache::default(),
+             charset_id: 0,
+             ncharset_id: 0,
+@@ -968,7 +1020,8 @@
+         auth_message: &mut AuthMessage,
+     ) -> Result<DbInfo, Error> {
+         let db_info = DbInfo::new(self, auth_message);
+-        self.combo_key = auth_message.take_combo_key();
++        // AGETTALK patch (O3): dropped (zeroized), never kept.
++        drop(auth_message.take_combo_key());
+         let max_open_cursors = db_info.get_max_open_cursors();
+         if max_open_cursors < self.statement_cache.max_size() {
+             self.statement_cache.resize(max_open_cursors);
+@@ -1022,7 +1075,7 @@
+     /// Sets the call timeout to use on the connection or an error if the
+     /// connection is not currently established.
+     pub(crate) fn set_call_timeout(
+-        &self,
++        &mut self,
+         duration: Option<std::time::Duration>,
+     ) -> Result<(), Error> {
+         self.transport.set_timeout(duration)
+@@ -1105,3 +1158,11 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++impl Client {
++    /// AGETTALK addition: tests only.
++    pub(crate) fn agettalk_lobs_to_close(&self) -> usize {
++        self.temp_lobs_to_close.len()
++    }
++}
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/config/base.rs b/src/config/base.rs
+--- a/src/config/base.rs	2026-12-03 09:11:12.880513400 +0900
++++ b/src/config/base.rs	2026-12-03 09:19:44.000000000 +0900
+@@ -38,6 +38,23 @@
+ 
+ use crate::error::Error;
+ use crate::secret_value::SecretValue;
++use zeroize::Zeroizing;
++
++/// AGETTALK patch (O3): a password, wiped on drop.
++type SecretBytes = Zeroizing<Vec<u8>>;
++
++/// AGETTALK patch (O1): program, machine and OS user go into the connect
++/// descriptor (`CID`) and the authentication pairs. Letters, digits, `.`, `_`
++/// and `-` only, 1 to 64 bytes. Upstream's network name rule also let quotes,
++/// `\`, `;`, `,` and others through.
++fn agettalk_cid_value(value: &str) -> Result<(), Error> {
++    let ok = !value.is_empty()
++        && value.len() <= 64
++        && value.bytes().all(|b| {
++            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
++        });
++    if ok { Ok(()) } else { Err(Error::invalid_network_name(value.into())) }
++}
+ 
+ /// Represents configuration used to establish a standalone connection to the
+ /// database using [connect()](`crate::connect`).
+@@ -64,7 +81,7 @@
+ 
+ impl Config {
+     /// Returns the new password to use, if one was configured.
+-    pub(crate) fn get_new_password_bytes(&self) -> Option<Vec<u8>> {
++    pub(crate) fn get_new_password_bytes(&self) -> Option<Zeroizing<Vec<u8>>> {
+         self.new_password.as_ref().map(|s| s.get_value())
+     }
+ 
+@@ -75,16 +92,21 @@
+     }
+ 
+     /// Returns the password bytes associated with the configuration.
+-    pub(crate) fn get_password_bytes(&self) -> Vec<u8> {
+-        self.password.as_ref().unwrap().get_value()
++    /// AGETTALK patch (O3): moves the password (and any new password) out of
++    /// the configuration. The client calls this before connecting, so the
++    /// configuration it keeps for the life of the connection holds none.
++    pub(crate) fn take_passwords(
++        &mut self,
++    ) -> (Option<SecretBytes>, Option<SecretBytes>) {
++        (
++            self.password.take().map(SecretValue::into_value),
++            self.new_password.take().map(SecretValue::into_value),
++        )
+     }
+ 
+-    /// Returns the wallet password associated with the configuration.
+-    pub(crate) fn get_wallet_password_bytes(&self) -> Vec<u8> {
+-        self.wallet_password
+-            .as_ref()
+-            .map(|value| value.get_value())
+-            .unwrap_or_default()
++    /// AGETTALK patch (O3): whether the configuration still holds a password.
++    pub(crate) fn has_password(&self) -> bool {
++        self.password.is_some() || self.new_password.is_some()
+     }
+ 
+     /// Validates the configuration.
+@@ -196,7 +218,7 @@
+         value: impl Into<String>,
+     ) -> Result<Self, Error> {
+         let machine = value.into();
+-        connect_string_parser::validate_network_name(&machine)?;
++        agettalk_cid_value(&machine)?;
+         self.machine = Some(machine);
+         Ok(self)
+     }
+@@ -217,7 +239,7 @@
+         value: impl Into<String>,
+     ) -> Result<Self, Error> {
+         let osuser = value.into();
+-        connect_string_parser::validate_network_name(&osuser)?;
++        agettalk_cid_value(&osuser)?;
+         self.osuser = Some(osuser);
+         Ok(self)
+     }
+@@ -238,7 +260,7 @@
+         value: impl Into<String>,
+     ) -> Result<Self, Error> {
+         let program = value.into();
+-        connect_string_parser::validate_network_name(&program)?;
++        agettalk_cid_value(&program)?;
+         self.program = Some(program);
+         Ok(self)
+     }
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/config/connect_options.rs b/src/config/connect_options.rs
+--- a/src/config/connect_options.rs	2026-12-03 09:11:12.941815200 +0900
++++ b/src/config/connect_options.rs	2026-12-03 07:44:54.000000000 +0900
+@@ -282,6 +282,28 @@
+ }
+ 
+ impl Description {
++    /// AGETTALK patch (O1): the one description of a connection over a
++    /// caller-supplied stream: a single address, the service name and the
++    /// SDU, built directly (no connect string, no tnsnames.ora, no DNS).
++    pub(crate) fn for_stream(
++        address: Address,
++        service_name: &str,
++        sdu: u32,
++    ) -> Description {
++        let mut description = Description::new();
++        description.service_name = Some(service_name.to_string());
++        description.sdu = Some(sdu);
++        let mut list = AddressList::new();
++        list.addresses.push(address);
++        description.address_lists.push(list);
++        let mut connection_id_buf = [0u8; 16];
++        rand::rng().fill(&mut connection_id_buf);
++        let connection_id =
++            base64ct::Base64Unpadded::encode_string(&connection_id_buf);
++        description.set_connection_id(&connection_id);
++        description
++    }
++
+     /// Builds the CID segment of a full descriptor.
+     fn build_cid_segment(&self, config: &Config) -> String {
+         format!(
+@@ -294,7 +316,7 @@
+ 
+     /// Builds the DESCRIPTION segment of a full descriptor with connection
+     /// identification.
+-    fn build_connect_data(&self, config: &Config) -> String {
++    pub(crate) fn build_connect_data(&self, config: &Config) -> String {
+         self.build_description_segment(Some(config))
+     }
+ 
+@@ -794,12 +816,9 @@
+         client: &mut Client,
+         description_option: &DescriptionOption,
+     ) -> Result<(), Error> {
+-        client.connect_phase_one(
+-            self.sock_addr,
+-            &description_option.connect_data,
+-            &self.address,
+-            &description_option.description,
+-        )
++        // AGETTALK patch (O1): the driver never dials (see `Client::connect`).
++        let _ = (client, description_option, self.sock_addr, &self.address);
++        Err(Error::driver_dial_refused())
+     }
+ 
+     /// Creates a new address option for the specified socket address and
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/config/connect_string_parser.rs b/src/config/connect_string_parser.rs
+--- a/src/config/connect_string_parser.rs	2026-12-03 09:11:12.978144100 +0900
++++ b/src/config/connect_string_parser.rs	2026-12-03 08:00:35.000000000 +0900
+@@ -34,7 +34,6 @@
+ use super::connect_options::AddressList;
+ use super::connect_options::Description;
+ use super::connect_options::DescriptionList;
+-use super::tnsnames_file_parser::lookup_tns_alias;
+ 
+ use crate::constants;
+ use crate::error::Error;
+@@ -327,14 +326,13 @@
+ /// string is invalid in some way.
+ pub(crate) fn parse_connect_string_or_lookup_alias(
+     connect_string: &str,
+-    config_dir_opt: &Option<String>,
++    _config_dir_opt: &Option<String>,
+ ) -> Result<DescriptionList, Error> {
++    // AGETTALK patch (O1): an alias is never looked up in a tnsnames.ora file
++    // (no file reads, no environment variables).
+     match parse_connect_string(connect_string, true)? {
+         Some(description_list) => Ok(description_list),
+-        None => match config_dir_opt {
+-            Some(config_dir) => lookup_tns_alias(config_dir, connect_string),
+-            None => Err(Error::no_config_dir()),
+-        },
++        None => Err(Error::no_config_dir()),
+     }
+ }
+ 
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/config/defaults.rs b/src/config/defaults.rs
+--- a/src/config/defaults.rs	2026-12-03 09:11:12.921129900 +0900
++++ b/src/config/defaults.rs	2026-12-03 07:36:56.000000000 +0900
+@@ -39,43 +39,17 @@
+     let driver_name =
+         format!("{} : {}", constants::DRIVER_NAME, env!("CARGO_PKG_VERSION"));
+ 
+-    // calculate default configuration directory; this will be either the value
+-    // of the environment variable TNS_ADMIN, or, if the ORACLE_HOME
+-    // environment variable is set, the value of $ORACLE_HOME/network/admin
+-    // instead. If neither environment variable is set, None is used.
+-    let mut config_dir: Option<String> = None;
+-    if let Ok(value) = std::env::var("TNS_ADMIN")
+-        && !value.is_empty()
+-    {
+-        config_dir = Some(value);
+-    } else if let Ok(value) = std::env::var("ORACLE_HOME")
+-        && !value.is_empty()
+-    {
+-        let mut path = std::path::PathBuf::new();
+-        path.push(value);
+-        path.push("network");
+-        path.push("admin");
+-        config_dir = Some(path.to_string_lossy().into_owned());
+-    }
+-
+-    // calculate the program that is being run
+-    let program = std::env::current_exe()
+-        .map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+-        .unwrap_or(None)
+-        .unwrap_or(String::from("unknown"));
+-
+-    // calculate the host name on which the program is being run
+-    let machine = whoami::hostname().unwrap_or(String::from("unknown"));
+-
+-    // calculate the name of the user running the program
+-    let osuser = whoami::username().unwrap_or(String::from("unknown"));
++    // AGETTALK patch (O1): no TNS_ADMIN / ORACLE_HOME lookup (no tnsnames.ora),
++    // and no host name, OS user or program name of this PC sent to the server
++    // (upstream: whoami and current_exe). Fixed values; the setters still work.
++    let fixed = String::from("agettalk");
+ 
+     Defaults {
+-        config_dir,
++        config_dir: None,
+         driver_name,
+-        program: sanitize_network_name(&program),
+-        machine: sanitize_network_name(&machine),
+-        osuser: sanitize_network_name(&osuser),
++        program: sanitize_network_name(&fixed),
++        machine: sanitize_network_name(&fixed),
++        osuser: sanitize_network_name(&fixed),
+     }
+ });
+ 
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/config/mod.rs b/src/config/mod.rs
+--- a/src/config/mod.rs	2026-12-03 09:11:13.014154800 +0900
++++ b/src/config/mod.rs	2026-12-03 07:44:53.000000000 +0900
+@@ -33,10 +33,12 @@
+ mod connect_string_parser;
+ pub(crate) mod defaults;
+ mod pool_config;
+-mod tnsnames_file_parser;
++// AGETTALK patch (O1): tnsnames.ora lookup removed (no files, no TNS_ADMIN/ORACLE_HOME).
+ 
+ pub use base::Config;
+ pub(crate) use connect_options::Address;
+ pub(crate) use connect_options::Description;
++// AGETTALK patch (O1): redirects are refused, so their parser is unused.
++#[allow(unused_imports)]
+ pub(crate) use connect_string_parser::parse_redirect_data;
+ pub use pool_config::PoolConfig;
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/config/tnsnames_file_parser.rs b/src/config/tnsnames_file_parser.rs
+--- a/src/config/tnsnames_file_parser.rs	2026-12-03 09:11:12.907838400 +0900
++++ b/src/config/tnsnames_file_parser.rs	1970-01-01 09:00:00.000000000 +0900
+@@ -1,284 +0,0 @@
+-//-----------------------------------------------------------------------------
+-// Copyright (c) 2026, Oracle and/or its affiliates.
+-//
+-// This software is dual-licensed to you under the Universal Permissive License
+-// (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl and Apache License
+-// 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose
+-// either license.
+-//
+-// If you elect to accept the software under the Apache License, Version 2.0,
+-// the following applies:
+-//
+-// Licensed under the Apache License, Version 2.0 (the "License");
+-// you may not use this file except in compliance with the License.
+-// You may obtain a copy of the License at
+-//
+-//    https://www.apache.org/licenses/LICENSE-2.0
+-//
+-// Unless required by applicable law or agreed to in writing, software
+-// distributed under the License is distributed on an "AS IS" BASIS,
+-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-// See the License for the specific language governing permissions and
+-// limitations under the License.
+-//-----------------------------------------------------------------------------
+-
+-//-----------------------------------------------------------------------------
+-// tnsnames_file_parser.rs
+-//
+-// Defines the structure used for parsing a tnsnames.ora file.
+-//-----------------------------------------------------------------------------
+-
+-use super::connect_options::DescriptionList;
+-use super::connect_string_parser::parse_connect_string;
+-
+-use crate::error::Error;
+-use crate::parser::Parser;
+-
+-use std::collections::HashMap;
+-use std::fs;
+-use std::path::Path;
+-use std::sync::LazyLock;
+-use std::sync::Mutex;
+-use std::time::SystemTime;
+-
+-static TNSNAMES_FILE_CACHE: LazyLock<Mutex<HashMap<String, TnsnamesFile>>> =
+-    LazyLock::new(|| Mutex::new(HashMap::new()));
+-
+-/// Ensures that a file with the specified name is in the cache.
+-fn ensure_file_in_cache(
+-    cache: &mut HashMap<String, TnsnamesFile>,
+-    config_dir: &str,
+-    file_name: &String,
+-    files_in_progress: &mut Vec<String>,
+-) -> Result<(), Error> {
+-    if files_in_progress.contains(file_name) {
+-        let including_file_name = files_in_progress.pop().unwrap();
+-        return Err(Error::ifile_cycle_detected(
+-            including_file_name,
+-            file_name.into(),
+-        ));
+-    }
+-    if let Some(cached_file) = cache.get(file_name)
+-        && cached_file.is_current()?
+-    {
+-        return Ok(());
+-    }
+-    files_in_progress.push(file_name.into());
+-    load_file_in_cache(cache, config_dir, file_name, files_in_progress)?;
+-    files_in_progress.pop();
+-    Ok(())
+-}
+-
+-/// Loads the file with the specified name into the cache.
+-fn load_file_in_cache(
+-    cache: &mut HashMap<String, TnsnamesFile>,
+-    config_dir: &str,
+-    file_name: &String,
+-    files_in_progress: &mut Vec<String>,
+-) -> Result<(), Error> {
+-    let mut file = TnsnamesFile::new(file_name)?;
+-    let contents = fs::read_to_string(file_name)?;
+-    let mut parser = Parser::new(&contents);
+-    loop {
+-        let keys = parse_keys(&mut parser);
+-        if keys.is_empty() {
+-            break;
+-        }
+-        let value = parse_value(&mut parser);
+-        if value.is_empty() {
+-            break;
+-        }
+-        if keys.len() == 1 && keys.first().unwrap() == "ifile" {
+-            let config_dir_path = Path::new(config_dir);
+-            let included_path = config_dir_path.join(&value);
+-            let included_file_name =
+-                included_path.to_str().unwrap().to_owned();
+-            ensure_file_in_cache(
+-                cache,
+-                config_dir,
+-                &included_file_name,
+-                files_in_progress,
+-            )?;
+-            let included_file = cache.get(&included_file_name).unwrap();
+-            for (key, value) in &included_file.entries {
+-                file.entries.insert(key.to_string(), value.to_string());
+-            }
+-        } else {
+-            for key in keys {
+-                file.entries.insert(key, value.clone());
+-            }
+-        }
+-    }
+-    cache.insert(file_name.into(), file);
+-    Ok(())
+-}
+-
+-/// Parses keys from the file contents and returns them. This consists of
+-/// any non-whitespace characters separated by commas and followed by an
+-/// equals sign.
+-fn parse_keys(parser: &mut Parser) -> Vec<String> {
+-    let mut keys = Vec::<String>::new();
+-    skip_whitespace_and_comments(parser);
+-    while let Some(ch) = parser.next_char() {
+-        if ch.is_whitespace() || ch == '#' || ch == ',' || ch == '=' {
+-            let key = parser
+-                .save_pos()
+-                .trim_end_matches(ch)
+-                .to_lowercase()
+-                .to_string();
+-            let mut next_ch = ch;
+-            if ch.is_whitespace() || ch == '#' {
+-                let passed_line_boundary =
+-                    skip_whitespace_and_comments(parser);
+-                next_ch = parser.peek_char().unwrap_or(ch);
+-                if next_ch == ',' || next_ch == '=' {
+-                    parser.next_char();
+-                } else {
+-                    if !passed_line_boundary {
+-                        parser.skip_to_end_of_line();
+-                    }
+-                    continue;
+-                }
+-            }
+-            skip_whitespace_and_comments(parser);
+-            if key.is_empty() {
+-                keys.clear();
+-            } else {
+-                keys.push(key);
+-                if next_ch == '=' {
+-                    break;
+-                }
+-            }
+-        }
+-    }
+-    keys
+-}
+-
+-/// Parses the value from the file contents and returns it. This consists of
+-/// at least a single line of text, with continuation permitted if the contents
+-/// contain parentheses (full connect descriptor).
+-fn parse_value(parser: &mut Parser) -> String {
+-    let mut parts = Vec::<String>::new();
+-    let mut num_parens = 0;
+-    let full_descriptor = parser.peek_char_matches('(');
+-    while !parser.eof() {
+-        while let Some(ch) = parser.next_char() {
+-            if ch == '\n' || ch == '#' {
+-                let part = parser.save_pos().trim_end_matches(ch);
+-                if !part.is_empty() {
+-                    parts.push(part.to_string());
+-                }
+-                if ch == '#' {
+-                    parser.skip_to_end_of_line();
+-                }
+-                break;
+-            } else if ch == '(' {
+-                num_parens += 1;
+-            } else if ch == ')' && num_parens > 0 {
+-                num_parens -= 1;
+-            }
+-        }
+-        if (num_parens == 0 || !full_descriptor) && !parts.is_empty() {
+-            break;
+-        }
+-    }
+-    parts.join("\n")
+-}
+-
+-/// Skips all whitespace and comments. Returns a boolean indicating if a
+-/// line boundary was passed.
+-fn skip_whitespace_and_comments(parser: &mut Parser) -> bool {
+-    let mut passed_line_boundary = false;
+-    while let Some(ch) = parser.peek_char() {
+-        if ch == '\n' {
+-            passed_line_boundary = true;
+-        } else if ch == '#' {
+-            // this consumes the line break, so the next character is the first
+-            // one of the following line
+-            parser.skip_to_end_of_line();
+-            passed_line_boundary = true;
+-            continue;
+-        } else if !ch.is_whitespace() {
+-            break;
+-        }
+-        parser.next_char();
+-    }
+-    parser.save_pos();
+-    passed_line_boundary
+-}
+-
+-/// Looks up the TNS alias in the tnsnames.ora file found in the given
+-/// configuration directory and returns it (or an error if the file cannot be
+-/// read or the alias is not found in the file).
+-pub(crate) fn lookup_tns_alias(
+-    config_dir: &str,
+-    alias: &str,
+-) -> Result<DescriptionList, Error> {
+-    let file_name_buf = Path::new(config_dir).join("tnsnames.ora");
+-    let file_name = file_name_buf.to_str().unwrap().to_owned();
+-    let mut cache = TNSNAMES_FILE_CACHE.lock()?;
+-    let mut files_in_progress = Vec::<String>::new();
+-    ensure_file_in_cache(
+-        &mut cache,
+-        config_dir,
+-        &file_name,
+-        &mut files_in_progress,
+-    )?;
+-    let file = cache.get(&file_name).unwrap();
+-    file.lookup_alias(alias)
+-}
+-
+-struct TnsnamesFile {
+-    file_name: String,
+-    entries: HashMap<String, String>,
+-    included_files: Vec<TnsnamesFile>,
+-    mtime: SystemTime,
+-}
+-
+-impl TnsnamesFile {
+-    /// Returns whether or not the contents of the file are current or not.
+-    /// This is assumed to be true if the mtime of the file matches and all of
+-    /// the included files are also current.
+-    fn is_current(&self) -> Result<bool, Error> {
+-        let metadata = fs::metadata(&self.file_name)?;
+-        let mtime = metadata.modified()?;
+-        if mtime != self.mtime {
+-            return Ok(false);
+-        }
+-        for included_file in self.included_files.iter() {
+-            if !included_file.is_current()? {
+-                return Ok(false);
+-            }
+-        }
+-        Ok(true)
+-    }
+-
+-    /// Lookup an alias in the file and return an error if the alias cannot be
+-    /// found in the file or the alias refers to an invalid connect string.
+-    fn lookup_alias(&self, alias: &str) -> Result<DescriptionList, Error> {
+-        let lookup_value = alias.to_lowercase();
+-        match self.entries.get(&lookup_value) {
+-            Some(connect_string) => {
+-                Ok(parse_connect_string(connect_string, false)?.unwrap())
+-            }
+-            None => Err(Error::tns_alias_not_found(
+-                self.file_name.clone(),
+-                alias.to_string(),
+-            )),
+-        }
+-    }
+-
+-    /// Examines the cache to see if the particular file is present and has not
+-    /// been changed. If missing or updated, the file is read and stored in the
+-    /// cache.
+-    fn new(file_name: &str) -> Result<TnsnamesFile, Error> {
+-        let metadata = fs::metadata(file_name)?;
+-        let mtime = metadata.modified()?;
+-        Ok(TnsnamesFile {
+-            file_name: file_name.into(),
+-            entries: HashMap::new(),
+-            included_files: Vec::new(),
+-            mtime,
+-        })
+-    }
+-}
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/connection/conn_impl.rs b/src/connection/conn_impl.rs
+--- a/src/connection/conn_impl.rs	2026-12-03 09:11:12.747922500 +0900
++++ b/src/connection/conn_impl.rs	2026-12-03 09:17:58.000000000 +0900
+@@ -97,6 +97,34 @@
+         Ok(ConnImpl { client_ref, db_info, returned_to_pool: Instant::now() })
+     }
+ 
++    /// AGETTALK patch (O1, O2, O3): connects over the caller's stream with the
++    /// caller's TLS settings. The client takes the password out of `config`
++    /// before anything is sent and drops it when authentication ends.
++    pub(crate) fn connect_on_stream(
++        config: Config,
++        address: &crate::config::Address,
++        description: &crate::config::Description,
++        stream: Box<dyn crate::transport::DbStream>,
++        tls: crate::transport::TlsSetup,
++    ) -> Result<ConnImpl, Error> {
++        // No wallet files are read in this build.
++        let usable =
++            config.user().is_some() && config.wallet_location().is_none();
++        let mut client = Client::new(config, String::new());
++        if !usable {
++            return Err(Error::no_credentials());
++        }
++        let db_info =
++            client.connect_on_stream(stream, address, description, tls)?;
++        let client_ref = std::sync::Arc::new(std::sync::Mutex::new(client));
++        Ok(ConnImpl { client_ref, db_info, returned_to_pool: Instant::now() })
++    }
++
++    /// AGETTALK patch (O3): whether the client still holds a password.
++    pub(crate) fn holds_password(&self) -> bool {
++        self.client_ref.lock().map(|c| c.holds_password()).unwrap_or(true)
++    }
++
+     /// Creates an empty temporary BLOB, CLOB, or NCLOB.
+     pub(crate) fn create_lob(
+         &self,
+@@ -383,6 +411,12 @@
+ 
+ impl Drop for ConnImpl {
+     fn drop(&mut self) {
++        // AGETTALK patch (O6): no log off (network I/O, server answers to
++        // parse) while a panic unwinds: a second panic would abort the
++        // process. The stream is closed when the client is dropped.
++        if std::thread::panicking() {
++            return;
++        }
+         let _ = self.close();
+     }
+ }
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/connection/mod.rs b/src/connection/mod.rs
+--- a/src/connection/mod.rs	2026-12-03 09:11:12.727312400 +0900
++++ b/src/connection/mod.rs	2026-12-03 08:00:35.000000000 +0900
+@@ -91,6 +91,53 @@
+         Ok(Connection { conn_impl: Some(conn_impl), pool_contents_ref: None })
+     }
+ 
++    /// AGETTALK patch (O1, O2, O3): connects over `stream` (an SSH tunnel
++    /// channel or a socket the caller opened and checked) with the caller's
++    /// TLS settings. The driver resolves and dials nothing, reads no
++    /// tnsnames.ora or environment variable, and refuses listener redirects.
++    /// `target.protocol` must be `tcps`. The user and password come from
++    /// `config`; the password is taken out of it before anything is sent and
++    /// dropped (zeroized) as soon as authentication ends.
++    pub fn connect_on_stream(
++        config: Config,
++        target: &StreamTarget<'_>,
++        stream: Box<dyn crate::transport::DbStream>,
++        tls: crate::transport::TlsSetup,
++    ) -> Result<Connection, Error> {
++        if !is_target_name(target.host, b".:-_")
++            || !is_target_name(target.service_name, b"._$#-")
++        {
++            return Err(Error::invalid_network_name(
++                "connect target".to_string(),
++            ));
++        }
++        let mut address = crate::config::Address::new(
++            Some(target.host.to_string()),
++            Some(target.protocol.to_ascii_lowercase()),
++        );
++        address.set_port(Some(target.port));
++        let description = crate::config::Description::for_stream(
++            address.clone(),
++            target.service_name,
++            target.sdu,
++        );
++        let conn_impl = ConnImpl::connect_on_stream(
++            config,
++            &address,
++            &description,
++            stream,
++            tls,
++        )?;
++        Ok(Connection { conn_impl: Some(conn_impl), pool_contents_ref: None })
++    }
++
++    /// AGETTALK patch (O3): whether this connection still holds a password
++    /// (it must not once `connect_on_stream` has returned).
++    #[doc(hidden)]
++    pub fn agettalk_holds_password(&self) -> bool {
++        self.conn_impl.as_ref().is_some_and(ConnImpl::holds_password)
++    }
++
+     /// Creates a connection from a pooled connection.
+     pub(crate) fn create_pooled(
+         conn_impl: ConnImpl,
+@@ -386,3 +433,29 @@
+         let _ = self.close();
+     }
+ }
++
++/// AGETTALK patch (O1): where a connection over a caller-supplied stream
++/// goes. It becomes the connect descriptor's single address and its
++/// `SERVICE_NAME`; no connect string is parsed.
++#[derive(Debug, Clone, Copy)]
++pub struct StreamTarget<'a> {
++    /// Host name or address as the server knows it (sent in the connect
++    /// descriptor only; the caller's stream decides where bytes go).
++    pub host: &'a str,
++    pub port: u16,
++    pub service_name: &'a str,
++    /// Must be `tcps`; anything else is refused before the stream is used.
++    pub protocol: &'a str,
++    /// Session data unit: also the largest packet accepted from the server.
++    pub sdu: u32,
++}
++
++/// AGETTALK patch (O1): letters, digits and `extra` only, 1..=253 bytes, so
++/// the value cannot change the structure of the connect descriptor.
++fn is_target_name(value: &str, extra: &[u8]) -> bool {
++    !value.is_empty()
++        && value.len() <= 253
++        && value
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
++}
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/dbobject/object.rs b/src/dbobject/object.rs
+--- a/src/dbobject/object.rs	2026-12-03 09:11:12.515456400 +0900
++++ b/src/dbobject/object.rs	2026-12-03 08:54:49.000000000 +0900
+@@ -328,25 +328,25 @@
+             }
+             crate::DB_TYPE_RAW => DbValue::Bytes(bytes.to_vec()),
+             crate::DB_TYPE_NUMBER => {
+-                DbValue::Number(crate::OracleNumber::from_buf(bytes))
++                DbValue::Number(crate::OracleNumber::from_buf(bytes)?)
+             }
+             crate::DB_TYPE_BINARY_INTEGER => {
+                 let value =
+-                    i32::from_be_bytes(bytes.to_vec().try_into().unwrap());
++                    i32::from_be_bytes(crate::read_buffer::exact(bytes)?);
+                 DbValue::Number(value.to_string().parse()?)
+             }
+             crate::DB_TYPE_BINARY_FLOAT => {
+-                DbValue::BinaryFloat(f32::from_buf(bytes))
++                DbValue::BinaryFloat(f32::from_buf(bytes)?)
+             }
+             crate::DB_TYPE_BINARY_DOUBLE => {
+-                DbValue::BinaryDouble(f64::from_buf(bytes))
++                DbValue::BinaryDouble(f64::from_buf(bytes)?)
+             }
+-            crate::DB_TYPE_BOOLEAN => DbValue::Boolean(bool::from_buf(bytes)),
++            crate::DB_TYPE_BOOLEAN => DbValue::Boolean(bool::from_buf(bytes)?),
+             crate::DB_TYPE_INTERVAL_DS => {
+-                DbValue::IntervalDS(crate::OracleIntervalDS::from_buf(bytes))
++                DbValue::IntervalDS(crate::OracleIntervalDS::from_buf(bytes)?)
+             }
+             crate::DB_TYPE_INTERVAL_YM => {
+-                DbValue::IntervalYM(crate::OracleIntervalYM::from_buf(bytes))
++                DbValue::IntervalYM(crate::OracleIntervalYM::from_buf(bytes)?)
+             }
+             value if value.is_date_type() => {
+                 if bytes.len() == 13 && bytes[11] & 0x80 != 0 {
+@@ -354,7 +354,7 @@
+                         "object timestamp with a time zone region".into(),
+                     ));
+                 }
+-                DbValue::Timestamp(crate::OracleTimestamp::from_buf(bytes))
++                DbValue::Timestamp(crate::OracleTimestamp::from_buf(bytes)?)
+             }
+             crate::DB_TYPE_CLOB
+             | crate::DB_TYPE_NCLOB
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/end_user_security_context.rs b/src/end_user_security_context.rs
+--- a/src/end_user_security_context.rs	2026-12-03 09:11:13.606231400 +0900
++++ b/src/end_user_security_context.rs	2026-12-03 07:44:53.000000000 +0900
+@@ -98,7 +98,7 @@
+ impl EndUserSecurityContext {
+     /// Returns the raw OSON payload for the protocol layer.
+     pub(crate) fn oson_bytes(&self) -> Vec<u8> {
+-        self.oson_bytes.get_value()
++        self.oson_bytes.get_value().to_vec()
+     }
+ 
+     /// Creates a builder for a Deep Data Security context with optional roles
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/error.rs b/src/error.rs
+--- a/src/error.rs	2026-12-03 09:11:13.927557700 +0900
++++ b/src/error.rs	2026-12-03 08:00:35.000000000 +0900
+@@ -91,6 +91,13 @@
+     ServerVersionNotSupported,
+     StreamOperation,
+     TlsOperation,
++    // AGETTALK patches (see AGETTALK_PATCHES.md).
++    AgettalkTlsRequired,
++    AgettalkPacketTooLarge,
++    AgettalkVerifierRefused,
++    AgettalkRedirectRefused,
++    AgettalkPasswordNotRetained,
++    AgettalkDriverDialRefused,
+     TnsAliasNotFound(String, String),
+     UnableToRecover,
+     UnexpectedError,
+@@ -385,6 +392,25 @@
+             ErrorKind::TlsOperation => {
+                 fmt.write_str("TLS operation failed")?
+             }
++            ErrorKind::AgettalkTlsRequired => {
++                fmt.write_str("only TLS 1.3 (tcps) connections are allowed")?
++            }
++            ErrorKind::AgettalkPacketTooLarge => {
++                fmt.write_str("server packet or response too large")?
++            }
++            ErrorKind::AgettalkVerifierRefused => fmt.write_str(
++                "password verifier type refused (only 12C is allowed)",
++            )?,
++            ErrorKind::AgettalkRedirectRefused => {
++                fmt.write_str("listener redirect refused")?
++            }
++            ErrorKind::AgettalkPasswordNotRetained => {
++                fmt.write_str("the password is not kept after authentication")?
++            }
++            ErrorKind::AgettalkDriverDialRefused => fmt.write_str(
++                "the driver does not open connections itself; use \
++                 Connection::connect_on_stream",
++            )?,
+             ErrorKind::TnsAliasNotFound(file_name, alias) => {
+                 write!(fmt, "unable to find \"{}\" in {}", alias, file_name)?
+             }
+@@ -778,6 +804,43 @@
+         Error::new(ErrorKind::ServerVersionNotSupported, None)
+     }
+ 
++    /// AGETTALK patch (O2).
++    pub(crate) fn tls_required() -> Error {
++        Error::new(ErrorKind::AgettalkTlsRequired, None)
++    }
++
++    /// AGETTALK patch (O6).
++    pub(crate) fn packet_too_large() -> Error {
++        Error::new(ErrorKind::AgettalkPacketTooLarge, None)
++    }
++
++    /// AGETTALK patch (O3).
++    pub(crate) fn verifier_refused() -> Error {
++        Error::new(ErrorKind::AgettalkVerifierRefused, None)
++    }
++
++    /// AGETTALK patch (O1).
++    pub(crate) fn redirect_refused() -> Error {
++        Error::new(ErrorKind::AgettalkRedirectRefused, None)
++    }
++
++    /// AGETTALK patch (O3).
++    pub(crate) fn password_not_retained() -> Error {
++        Error::new(ErrorKind::AgettalkPasswordNotRetained, None)
++    }
++
++    /// AGETTALK patch (O1).
++    pub(crate) fn driver_dial_refused() -> Error {
++        Error::new(ErrorKind::AgettalkDriverDialRefused, None)
++    }
++
++    /// AGETTALK: whether the driver gave up on a call because the stream
++    /// timed out (or was interrupted) and the reset that followed worked, so
++    /// the connection is still usable.
++    pub fn is_call_timeout(&self) -> bool {
++        matches!(self.0.kind, ErrorKind::CallTimeoutExceeded)
++    }
++
+     pub(crate) fn tls_operation(e: rustls::Error) -> Error {
+         Error::new(ErrorKind::TlsOperation, Some(Box::new(e)))
+     }
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/json.rs b/src/json.rs
+--- a/src/json.rs	2026-12-03 09:11:13.395149800 +0900
++++ b/src/json.rs	2026-12-03 08:54:45.000000000 +0900
+@@ -419,43 +419,43 @@
+             OSON_TYPE_FALSE => Ok(JsonValue::Boolean(false)),
+             OSON_TYPE_DATE | OSON_TYPE_TIMESTAMP7 => {
+                 let bytes = buf.read_bytes(constants::ORA_TYPE_SIZE_DATE)?;
+-                let value = OracleTimestamp::from_buf(bytes);
++                let value = OracleTimestamp::from_buf(bytes)?;
+                 Ok(JsonValue::Timestamp(value))
+             }
+             OSON_TYPE_TIMESTAMP => {
+                 let bytes =
+                     buf.read_bytes(constants::ORA_TYPE_SIZE_TIMESTAMP)?;
+-                let value = OracleTimestamp::from_buf(bytes);
++                let value = OracleTimestamp::from_buf(bytes)?;
+                 Ok(JsonValue::Timestamp(value))
+             }
+             OSON_TYPE_TIMESTAMP_TZ => {
+                 let bytes =
+                     buf.read_bytes(constants::ORA_TYPE_SIZE_TIMESTAMP_TZ)?;
+-                let value = OracleTimestamp::from_buf(bytes);
++                let value = OracleTimestamp::from_buf(bytes)?;
+                 Ok(JsonValue::Timestamp(value))
+             }
+             OSON_TYPE_BINARY_DOUBLE => {
+                 let bytes =
+                     buf.read_bytes(constants::ORA_TYPE_SIZE_BINARY_DOUBLE)?;
+-                let value = f64::from_buf(bytes);
++                let value = f64::from_buf(bytes)?;
+                 Ok(JsonValue::BinaryDouble(value))
+             }
+             OSON_TYPE_BINARY_FLOAT => {
+                 let bytes =
+                     buf.read_bytes(constants::ORA_TYPE_SIZE_BINARY_FLOAT)?;
+-                let value = f32::from_buf(bytes);
++                let value = f32::from_buf(bytes)?;
+                 Ok(JsonValue::BinaryFloat(value))
+             }
+             OSON_TYPE_INTERVAL_DS => {
+                 let bytes =
+                     buf.read_bytes(constants::ORA_TYPE_SIZE_INTERVAL_DS)?;
+-                let value = OracleIntervalDS::from_buf(bytes);
++                let value = OracleIntervalDS::from_buf(bytes)?;
+                 Ok(JsonValue::IntervalDS(value))
+             }
+             OSON_TYPE_INTERVAL_YM => {
+                 let bytes =
+                     buf.read_bytes(constants::ORA_TYPE_SIZE_INTERVAL_YM)?;
+-                let value = OracleIntervalYM::from_buf(bytes);
++                let value = OracleIntervalYM::from_buf(bytes)?;
+                 Ok(JsonValue::IntervalYM(value))
+             }
+             OSON_TYPE_BINARY_LENGTH_UINT16 => {
+@@ -471,7 +471,7 @@
+             OSON_TYPE_NUMBER_LENGTH_UINT8 => {
+                 let len = buf.read_u8()? as usize;
+                 let bytes = buf.read_bytes(len)?;
+-                let value = OracleNumber::from_buf(bytes);
++                let value = OracleNumber::from_buf(bytes)?;
+                 Ok(JsonValue::Number(value))
+             }
+             OSON_TYPE_STRING_LENGTH_UINT8 => {
+@@ -510,13 +510,13 @@
+             0x20..=0x2f | 0x60..=0x6f => {
+                 let num_bytes = ((node_type & 0x0f) + 1) as usize;
+                 let bytes = buf.read_bytes(num_bytes)?;
+-                let value = OracleNumber::from_buf(bytes);
++                let value = OracleNumber::from_buf(bytes)?;
+                 Ok(JsonValue::Number(value))
+             }
+             0x40..=0x5f => {
+                 let num_bytes = (node_type & 0x0f) as usize;
+                 let bytes = buf.read_bytes(num_bytes)?;
+-                let value = OracleNumber::from_buf(bytes);
++                let value = OracleNumber::from_buf(bytes)?;
+                 Ok(JsonValue::Number(value))
+             }
+             _ => Err(Error::unsupported_oson_node_type(node_type)),
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-12-03 09:11:13.511002000 +0900
++++ b/src/lib.rs	2026-12-03 08:56:54.000000000 +0900
+@@ -31,12 +31,19 @@
+ #![crate_type = "lib"]
+ #![crate_name = "oracledb"]
+ #![forbid(unsafe_code)]
++// AGETTALK patch: the upstream dialling, redirect, tnsnames.ora, wallet and
++// 11G verifier paths are cut off at their entry points but their helpers are
++// left in place (smaller diff for rebases), so they are dead code here.
++#![allow(dead_code)]
+ 
+ // deliberately restrict compilation to 64-bit architectures so that usize and
+ // u64 can be freely interchanged without the need for conversion
+ #[cfg(not(target_pointer_width = "64"))]
+ compile_error!("This crate only supports 64-bit architectures.");
+ 
++mod agettalk;
++#[cfg(test)]
++mod agettalk_tests;
+ #[cfg(feature = "arrow")]
+ mod arrow;
+ mod bind_params;
+@@ -80,6 +87,10 @@
+ pub use crate::config::Config;
+ pub use crate::config::PoolConfig;
+ pub use crate::connection::Connection;
++// AGETTALK additions (see AGETTALK_PATCHES.md).
++pub use crate::agettalk::CellView;
++pub use crate::client::MAX_RESPONSE_BYTES;
++pub use crate::connection::StreamTarget;
+ pub use crate::cursor::Cursor;
+ pub use crate::db_type::DbType;
+ pub use crate::dbobject::DbCollection;
+@@ -98,6 +109,8 @@
+ pub use crate::row::Row;
+ pub use crate::statement::Statement;
+ pub use crate::statement::StatementBuilder;
++pub use crate::transport::DbStream;
++pub use crate::transport::TlsSetup;
+ pub use crate::vector::SparseVector;
+ 
+ // public enums
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/lob.rs b/src/lob.rs
+--- a/src/lob.rs	2026-12-03 09:11:13.657545100 +0900
++++ b/src/lob.rs	2026-12-03 08:56:54.000000000 +0900
+@@ -179,9 +179,13 @@
+         if self.db_type.csfrm == constants::CS_FORM_NCHAR {
+             return LobStringEncoding::Utf16Be;
+         }
+-        let flags3 = self.locator[constants::TTC_LOB_LOC_OFFSET_FLAG_3];
++        // AGETTALK patch (O6): a locator too short for the flags reads them
++        // as 0 (upstream indexed past its end). The server refuses such a
++        // locator when it is used.
++        let flag = |i: usize| self.locator.get(i).copied().unwrap_or(0);
++        let flags3 = flag(constants::TTC_LOB_LOC_OFFSET_FLAG_3);
+         if flags3 & constants::TTC_LOB_LOC_FLAGS_VAR_LENGTH_CHARSET != 0 {
+-            let flags4 = self.locator[constants::TTC_LOB_LOC_OFFSET_FLAG_4];
++            let flags4 = flag(constants::TTC_LOB_LOC_OFFSET_FLAG_4);
+             if flags4 & constants::TTC_LOB_LOC_FLAGS_LITTLE_ENDIAN != 0 {
+                 return LobStringEncoding::Utf16Le;
+             }
+@@ -280,6 +284,12 @@
+         Ok(self.chunk_size.unwrap())
+     }
+ 
++    /// AGETTALK addition (O6): the size the server sent with the locator,
++    /// without a round trip (`None` for BFILE).
++    pub fn known_size(&self) -> Option<usize> {
++        self.size
++    }
++
+     /// Returns the size of the data in the LOB.
+     pub fn get_size(&mut self) -> Result<usize, Error> {
+         if self.size.is_none() {
+@@ -325,7 +335,18 @@
+             return;
+         }
+         let locator = std::mem::take(&mut self.locator);
+-        if let Ok(mut client) = self.client_ref.lock() {
++        // AGETTALK patch (O6): never blocks or panics. `try_lock`: this
++        // thread may already hold the client (a row dropped inside a client
++        // call, or while a panic unwinds), where `lock` would deadlock or
++        // panic, and a panic during unwinding aborts the process. If the
++        // client is busy the locator is not queued; the server frees a
++        // temporary LOB when the session ends.
++        let client = match self.client_ref.try_lock() {
++            Ok(guard) => Some(guard),
++            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
++            Err(std::sync::TryLockError::WouldBlock) => None,
++        };
++        if let Some(mut client) = client {
+             client.add_lob_to_close(locator);
+         }
+     }
+@@ -487,3 +508,11 @@
+     /// Little-endian UTF-16 character data.
+     Utf16Le,
+ }
++
++#[cfg(test)]
++impl Lob {
++    /// AGETTALK addition: tests only.
++    pub(crate) fn agettalk_string_encoding_is_utf8(&self) -> bool {
++        matches!(self.string_encoding(), LobStringEncoding::Utf8)
++    }
++}
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/messages/auth.rs b/src/messages/auth.rs
+--- a/src/messages/auth.rs	2026-12-03 09:11:13.049518300 +0900
++++ b/src/messages/auth.rs	2026-12-03 09:19:44.000000000 +0900
+@@ -31,11 +31,19 @@
+ // types messages when fast authentication is available.
+ // -----------------------------------------------------------------------------
+ 
++// AGETTALK patch (O3): the password is read from the client (taken out of the
++// configuration before connecting, dropped right after authentication), every
++// password-derived intermediate is held in a `Zeroizing` buffer, the combo key
++// is not kept after authentication, and the 11G (SHA-1) verifier is refused
++// before anything password-derived is computed or sent. Missing or malformed
++// server values are errors instead of panics.
++
+ use aes::cipher::block_padding::NoPadding;
+ use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
+ use rand::RngExt;
+ use sha2::Digest;
+ use std::collections::HashMap;
++use zeroize::{Zeroize, Zeroizing};
+ 
+ use crate::client::Client;
+ use crate::constants;
+@@ -62,37 +70,58 @@
+     }
+ }
+ 
+-fn decrypt_cbc(key: &[u8], encrypted_text: &[u8], plain_text: &mut [u8]) {
++// AGETTALK patch (O3): the values carry the encrypted password, the
++// encrypted session key half and the speedy key.
++impl Drop for Pair {
++    fn drop(&mut self) {
++        self.value.zeroize();
++    }
++}
++
++/// AGETTALK patch (O3): a key, IV or block size the server chose that the
++/// cipher cannot take is an error, not a panic.
++fn decrypt_cbc(
++    key: &[u8],
++    encrypted_text: &[u8],
++    plain_text: &mut [u8],
++) -> Result<(), Error> {
+     let iv = [0u8; 16];
++    let bad = |_| Error::unexpected_result();
++    let out = plain_text
++        .get_mut(..encrypted_text.len())
++        .ok_or_else(Error::unexpected_result)?;
+     if key.len() == 24 {
+         Aes192CbcDec::new_from_slices(key, &iv)
+-            .unwrap()
+-            .decrypt_padded_b2b::<NoPadding>(
+-                encrypted_text,
+-                &mut plain_text[..encrypted_text.len()],
+-            )
+-            .unwrap();
++            .map_err(|_| Error::unexpected_result())?
++            .decrypt_padded_b2b::<NoPadding>(encrypted_text, out)
++            .map_err(bad)?;
+     } else {
+         Aes256CbcDec::new_from_slices(key, &iv)
+-            .unwrap()
+-            .decrypt_padded_b2b::<NoPadding>(encrypted_text, plain_text)
+-            .unwrap();
++            .map_err(|_| Error::unexpected_result())?
++            .decrypt_padded_b2b::<NoPadding>(encrypted_text, out)
++            .map_err(bad)?;
+     }
++    Ok(())
+ }
+ 
+-fn encrypt_cbc(key: &[u8], plain_text: &[u8], encrypted_text: &mut [u8]) {
++fn encrypt_cbc(
++    key: &[u8],
++    plain_text: &[u8],
++    encrypted_text: &mut [u8],
++) -> Result<(), Error> {
+     let iv = [0u8; 16];
+     if key.len() == 24 {
+         Aes192CbcEnc::new_from_slices(key, &iv)
+-            .unwrap()
++            .map_err(|_| Error::unexpected_result())?
+             .encrypt_padded_b2b::<NoPadding>(plain_text, encrypted_text)
+-            .unwrap();
++            .map_err(|_| Error::unexpected_result())?;
+     } else {
+         Aes256CbcEnc::new_from_slices(key, &iv)
+-            .unwrap()
++            .map_err(|_| Error::unexpected_result())?
+             .encrypt_padded_b2b::<NoPadding>(plain_text, encrypted_text)
+-            .unwrap();
++            .map_err(|_| Error::unexpected_result())?;
+     }
++    Ok(())
+ }
+ 
+ fn get_derived_key(
+@@ -107,9 +136,53 @@
+ pub struct AuthMessage {
+     pub session_data: HashMap<String, String>,
+     pairs: Vec<Pair>,
+-    combo_key: Option<Vec<u8>>,
++    combo_key: Option<Zeroizing<Vec<u8>>>,
+     resend_needed: bool,
+     verifier_type: u32,
++    /// AGETTALK patch (O3): an error found while preparing the message; the
++    /// client returns it instead of sending anything.
++    pending_error: Option<Error>,
++}
++
++/// AGETTALK patch (O3): a server value the verifier needs.
++fn session_value<'a>(
++    data: &'a HashMap<String, String>,
++    key: &str,
++) -> Result<&'a str, Error> {
++    data.get(key).map(String::as_str).ok_or_else(Error::unexpected_result)
++}
++
++fn session_hex(
++    data: &HashMap<String, String>,
++    key: &str,
++) -> Result<Vec<u8>, Error> {
++    base16ct::upper::decode_vec(session_value(data, key)?)
++        .map_err(|_| Error::unexpected_result())
++}
++
++/// AGETTALK patch (O1): the process id sent in `AUTH_PID` (upstream sent the
++/// real one; the server only shows it in `V$SESSION.PROCESS`).
++const AGETTALK_AUTH_PID: &str = "1";
++
++/// AGETTALK patch (O3): most PBKDF2 iterations accepted for the password
++/// key (`AUTH_PBKDF2_VGEN_COUNT`; Oracle's default is 4,096).
++pub(crate) const MAX_VGEN_ITERATIONS: u32 = 100_000;
++/// AGETTALK patch (O3): most PBKDF2 iterations accepted for the combo key
++/// (`AUTH_PBKDF2_SDER_COUNT`; Oracle's default is 3).
++pub(crate) const MAX_SDER_ITERATIONS: u32 = 10_000;
++
++/// AGETTALK patch (O3): PBKDF2 iteration counts from the server are bounded
++/// (upstream used any value, so a hostile server could stall the thread).
++/// 0 is refused too.
++fn session_iterations(
++    data: &HashMap<String, String>,
++    key: &str,
++    max: u32,
++) -> Result<u32, Error> {
++    match session_value(data, key)?.parse::<u32>() {
++        Ok(n) if (1..=max).contains(&n) => Ok(n),
++        _ => Err(Error::unexpected_result()),
++    }
+ }
+ 
+ impl AuthMessage {
+@@ -133,9 +206,11 @@
+         key: &str,
+         password: &[u8],
+         combo_key: &[u8],
+-    ) {
++    ) -> Result<(), Error> {
+         let pad_amount = 16 - password.len() % 16;
+-        let mut padded_input = vec![0u8; password.len() + pad_amount + 16];
++        // AGETTALK patch (O3): the padded plaintext is wiped on drop.
++        let mut padded_input =
++            Zeroizing::new(vec![0u8; password.len() + pad_amount + 16]);
+         rand::rng().fill(&mut padded_input[..16]);
+         padded_input[16..16 + password.len()].copy_from_slice(password);
+         let offset = password.len() + 16;
+@@ -144,156 +219,147 @@
+             padded_input[offset + i] = pad_byte;
+         }
+         let mut output_val = vec![0u8; padded_input.len()];
+-        encrypt_cbc(combo_key, &padded_input, &mut output_val);
++        encrypt_cbc(combo_key, &padded_input, &mut output_val)?;
+         self.add_pair_binary(key, &output_val[..], 0);
++        Ok(())
+     }
+ 
+     /// Encrypts the main password (and the new password, if applicable).
+-    fn encrypt_passwords(&mut self, client: &mut Client, combo_key: &[u8]) {
+-        self.encrypt_password(
+-            "AUTH_PASSWORD",
+-            &client.config().get_password_bytes(),
+-            combo_key,
+-        );
+-        if let Some(new_password) = client.config().get_new_password_bytes() {
++    fn encrypt_passwords(
++        &mut self,
++        client: &mut Client,
++        combo_key: &[u8],
++    ) -> Result<(), Error> {
++        let password = client.auth_password()?;
++        self.encrypt_password("AUTH_PASSWORD", &password, combo_key)?;
++        if let Some(new_password) = client.auth_new_password() {
+             self.encrypt_password(
+                 "AUTH_NEWPASSWORD",
+                 &new_password,
+                 combo_key,
+-            );
++            )?;
+         }
++        Ok(())
+     }
+ 
+     /// Generates the password verifier and the various keys required by the
+     /// server for validation.
+-    fn generate_verifier(&mut self, client: &mut Client) {
+-        // create password hash; the 11g verifier uses SHA-1 (padded to a 24
+-        // byte AES-192 key), whereas the 12c verifier uses PBKDF2/SHA-512
+-        let mut password_key = [0u8; 64];
+-        let password_bytes = client.config().get_password_bytes();
+-        let verifier_data = base16ct::upper::decode_vec(
+-            self.session_data.get("AUTH_VFR_DATA").unwrap(),
+-        )
+-        .unwrap();
+-        let is_12c = self.verifier_type == constants::VERIFIER_TYPE_12C;
+-        let password_hash = if is_12c {
+-            let iterations: u32 = self
+-                .session_data
+-                .get("AUTH_PBKDF2_VGEN_COUNT")
+-                .unwrap()
+-                .parse()
+-                .unwrap();
+-            let mut salt = verifier_data.to_vec();
+-            salt.extend(b"AUTH_PBKDF2_SPEEDY_KEY");
+-            get_derived_key(
+-                &password_bytes,
+-                &salt,
+-                iterations,
+-                &mut password_key,
+-            );
++    ///
++    /// AGETTALK patch (O3): 12C (PBKDF2/SHA-512) only; the 11G SHA-1 branch is
++    /// removed (the verifier type was already refused when the phase one
++    /// answer was read). Every intermediate is `Zeroizing`.
++    fn generate_verifier(&mut self, client: &mut Client) -> Result<(), Error> {
++        if self.verifier_type != constants::VERIFIER_TYPE_12C {
++            return Err(Error::verifier_refused());
++        }
++        let password_bytes = client.auth_password()?;
++        let verifier_data = session_hex(&self.session_data, "AUTH_VFR_DATA")?;
++        let iterations = session_iterations(
++            &self.session_data,
++            "AUTH_PBKDF2_VGEN_COUNT",
++            MAX_VGEN_ITERATIONS,
++        )?;
++        let server_session_key =
++            session_hex(&self.session_data, "AUTH_SESSKEY")?;
++        let session_key_len = server_session_key.len();
++        // 12C session keys are 32 or 48 bytes; anything else (or not a whole
++        // number of AES blocks) is refused before the password is used.
++        if session_key_len != 32 && session_key_len != 48 {
++            return Err(Error::unexpected_result());
++        }
++
++        // create password hash (PBKDF2/SHA-512)
++        let mut password_key = Zeroizing::new([0u8; 64]);
++        let mut salt = verifier_data.to_vec();
++        salt.extend(b"AUTH_PBKDF2_SPEEDY_KEY");
++        get_derived_key(
++            &password_bytes,
++            &salt,
++            iterations,
++            &mut password_key[..],
++        );
++        drop(password_bytes);
++        let password_hash = {
+             let mut hasher = sha2::Sha512::new();
+-            hasher.update(password_key);
+-            hasher.update(verifier_data);
+-            hasher.finalize()[..32].to_vec()
+-        } else {
+-            let mut hasher = sha1::Sha1::new();
+-            hasher.update(&password_bytes);
+-            hasher.update(verifier_data);
+-            let mut password_hash = hasher.finalize().to_vec();
+-            password_hash.extend([0u8; 4]);
+-            password_hash
++            hasher.update(&password_key[..]);
++            hasher.update(&verifier_data);
++            let mut full = hasher.finalize();
++            let hash = Zeroizing::new(full[..32].to_vec());
++            full.as_mut_slice().zeroize();
++            hash
+         };
+ 
+         // decrypt first half of session key
+-        let server_session_key = base16ct::upper::decode_vec(
+-            self.session_data.get("AUTH_SESSKEY").unwrap(),
+-        )
+-        .unwrap();
+-        let session_key_len = server_session_key.len();
+-        let mut session_key_part_a = vec![0u8; session_key_len];
++        let mut session_key_part_a =
++            Zeroizing::new(vec![0u8; session_key_len]);
+         decrypt_cbc(
+             &password_hash,
+             &server_session_key,
+             &mut session_key_part_a,
+-        );
++        )?;
+ 
+         // generate second half of session key
+-        let mut session_key_part_b = vec![0u8; session_key_len];
++        let mut session_key_part_b =
++            Zeroizing::new(vec![0u8; session_key_len]);
+         rand::rng().fill(&mut session_key_part_b[..]);
+         let mut session_key = vec![0; session_key_len];
+-        encrypt_cbc(&password_hash, &session_key_part_b, &mut session_key);
++        encrypt_cbc(&password_hash, &session_key_part_b, &mut session_key)?;
+         self.add_pair_binary("AUTH_SESSKEY", &session_key, 1);
+ 
+         // generate combo key
+         let combo_key = if session_key_len == 48 {
+-            let mut buf = [0u8; 24];
++            let mut buf = Zeroizing::new([0u8; 24]);
+             for i in 16..40 {
+                 buf[i - 16] = session_key_part_a[i] ^ session_key_part_b[i];
+             }
+-            let mut combo_key = md5::Md5::digest(&buf[..16]).to_vec();
++            let mut combo_key =
++                Zeroizing::new(md5::Md5::digest(&buf[..16]).to_vec());
+             combo_key.extend(md5::Md5::digest(&buf[16..]));
+             combo_key.truncate(24);
+             combo_key
+         } else {
+-            let key_len = if is_12c { 32 } else { 24 };
+-            let mut raw_temp_key = session_key_part_b[..key_len].to_vec();
++            let key_len = 32;
++            let mut raw_temp_key =
++                Zeroizing::new(session_key_part_b[..key_len].to_vec());
+             raw_temp_key.extend_from_slice(&session_key_part_a[..key_len]);
+-            let temp_key_str = base16ct::upper::encode_string(&raw_temp_key);
++            let temp_key_str =
++                Zeroizing::new(base16ct::upper::encode_string(&raw_temp_key));
+             let temp_key = temp_key_str.as_bytes();
+-            let mut combo_key = vec![0u8; 32];
+-            let iterations: u32 = self
+-                .session_data
+-                .get("AUTH_PBKDF2_SDER_COUNT")
+-                .unwrap()
+-                .parse()
+-                .unwrap();
+-            let salt = base16ct::upper::decode_vec(
+-                self.session_data.get("AUTH_PBKDF2_CSK_SALT").unwrap(),
+-            )
+-            .unwrap();
++            let mut combo_key = Zeroizing::new(vec![0u8; 32]);
++            let iterations = session_iterations(
++                &self.session_data,
++                "AUTH_PBKDF2_SDER_COUNT",
++                MAX_SDER_ITERATIONS,
++            )?;
++            let salt =
++                session_hex(&self.session_data, "AUTH_PBKDF2_CSK_SALT")?;
+             get_derived_key(temp_key, &salt, iterations, &mut combo_key);
+             combo_key.truncate(key_len);
+             combo_key
+         };
+ 
+-        // generate speedy key (12c only)
+-        if is_12c {
+-            let mut temp_speedy_key = [0u8; 80];
+-            rand::rng().fill(&mut temp_speedy_key[..16]);
+-            temp_speedy_key[16..].copy_from_slice(&password_key);
+-            let mut speedy_key = [0u8; 80];
+-            encrypt_cbc(&combo_key, &temp_speedy_key, &mut speedy_key);
+-            self.add_pair_binary("AUTH_PBKDF2_SPEEDY_KEY", &speedy_key, 0);
+-        }
+-
+-        // encrypt passwords and store combo key for later use
+-        self.encrypt_passwords(client, &combo_key);
++        // generate speedy key
++        let mut temp_speedy_key = Zeroizing::new([0u8; 80]);
++        rand::rng().fill(&mut temp_speedy_key[..16]);
++        temp_speedy_key[16..].copy_from_slice(&password_key[..]);
++        let mut speedy_key = [0u8; 80];
++        encrypt_cbc(&combo_key, &temp_speedy_key[..], &mut speedy_key)?;
++        self.add_pair_binary("AUTH_PBKDF2_SPEEDY_KEY", &speedy_key, 0);
++
++        // encrypt passwords; the combo key is kept only until the client has
++        // finished authenticating (it is then dropped, never stored)
++        self.encrypt_passwords(client, &combo_key)?;
+         self.combo_key = Some(combo_key);
++        Ok(())
+     }
+ 
+     /// Returns the alter session statement that is sent during the initial
+-    /// connection to the database. This includes the directive to change the
+-    /// session time zone to match the time zone in use by the system.
++    /// connection to the database.
++    ///
++    /// AGETTALK patch (O1): the session time zone is always UTC. Upstream read
++    /// `ORA_SDTZ` from the environment, else the PC's local offset.
+     fn get_alter_session_statement(&self) -> String {
+-        let tz_repr = if let Ok(value) = std::env::var("ORA_SDTZ")
+-            && !value.is_empty()
+-        {
+-            match value.to_uppercase().as_str() {
+-                "LOCAL" | "DBTIMEZONE" => value,
+-                _ => crate::enquote_literal(&value),
+-            }
+-        } else {
+-            let offset_seconds =
+-                chrono::Local::now().offset().local_minus_utc();
+-            let tz_hour = offset_seconds / 3600;
+-            let tz_minute = (offset_seconds - (tz_hour * 3600)) / 60;
+-            if tz_hour < 0 || tz_minute < 0 {
+-                format!("'-{:02}:{:02}'", tz_hour.abs(), tz_minute.abs())
+-            } else {
+-                format!("'+{:02}:{:02}'", tz_hour, tz_minute)
+-            }
+-        };
+-        format!("ALTER SESSION SET TIME_ZONE={}\0", tz_repr)
++        "ALTER SESSION SET TIME_ZONE='+00:00'\0".to_string()
+     }
+ 
+     /// Returns the authorization mode to use when performing authentication.
+@@ -303,7 +369,7 @@
+             auth_mode |= constants::TTC_AUTH_MODE_LOGON;
+         } else {
+             auth_mode |= constants::TTC_AUTH_MODE_WITH_PASSWORD;
+-            if client.config().get_new_password_bytes().is_some() {
++            if client.auth_new_password().is_some() {
+                 auth_mode |= constants::TTC_AUTH_MODE_CHANGE_PASSWORD;
+             } else {
+                 auth_mode |= constants::TTC_AUTH_MODE_LOGON;
+@@ -392,40 +458,31 @@
+ 
+     /// Returns the maximum number of bytes allowed to be used in identifiers.
+     pub(crate) fn get_max_identifier_length(&self) -> usize {
+-        if let Some(value) = self.session_data.get("AUTH_MAX_IDEN_LENGTH") {
+-            value.parse::<usize>().unwrap()
+-        } else {
+-            30
+-        }
++        // AGETTALK patch (O3): server values that do not parse are defaults
++        // here and below, not panics.
++        self.session_number("AUTH_MAX_IDEN_LENGTH").unwrap_or(30)
+     }
+ 
+     /// Returns the maximum number of open cursors allowed by the database.
+     pub(crate) fn get_max_open_cursors(&self) -> usize {
+-        if let Some(value) = self.session_data.get("AUTH_MAX_OPEN_CURSORS") {
+-            value.parse::<usize>().unwrap()
+-        } else {
+-            0
+-        }
++        self.session_number("AUTH_MAX_OPEN_CURSORS").unwrap_or(0)
++    }
++
++    /// AGETTALK patch (O3): a numeric session value, if present and valid.
++    fn session_number(&self, key: &str) -> Option<usize> {
++        self.session_data.get(key).and_then(|v| v.parse::<usize>().ok())
+     }
+ 
+     /// Returns the serial number associated with the connection to the
+     /// database.
+     pub(crate) fn get_serial_num(&self) -> usize {
+-        self.session_data
+-            .get("AUTH_SERIAL_NUM")
+-            .unwrap()
+-            .parse::<usize>()
+-            .unwrap()
++        self.session_number("AUTH_SERIAL_NUM").unwrap_or(0)
+     }
+ 
+     /// Returns the server version.
+     pub(crate) fn get_server_version(&self, client: &Client) -> OracleVersion {
+-        let full_version_num = self
+-            .session_data
+-            .get("AUTH_VERSION_NO")
+-            .unwrap()
+-            .parse::<usize>()
+-            .unwrap();
++        let full_version_num =
++            self.session_number("AUTH_VERSION_NO").unwrap_or(0);
+         if client.supports_ttc_field_version(
+             constants::TTC_FIELD_VERSION_18_1_EXT_1,
+         ) {
+@@ -458,11 +515,7 @@
+ 
+     /// Returns the session id associated with the connection to the database.
+     pub(crate) fn get_session_id(&self) -> usize {
+-        self.session_data
+-            .get("AUTH_SESSION_ID")
+-            .unwrap()
+-            .parse::<usize>()
+-            .unwrap()
++        self.session_number("AUTH_SESSION_ID").unwrap_or(0)
+     }
+ 
+     /// Creates a new auth message.
+@@ -473,17 +526,13 @@
+             combo_key: None,
+             resend_needed: false,
+             verifier_type: 0,
++            pending_error: None,
+         }
+     }
+ 
+-    /// Sets the combo key to use for performing authentication.
+-    pub(crate) fn set_combo_key(&mut self, combo_key: &[u8]) {
+-        self.combo_key = Some(combo_key.to_vec());
+-    }
+-
+-    /// Takes the combo key from the auth message so it can be stored
+-    /// elsewhere.
+-    pub(crate) fn take_combo_key(&mut self) -> Option<Vec<u8>> {
++    /// Takes the combo key from the auth message. AGETTALK patch (O3): the
++    /// client drops it (zeroized) instead of keeping it for password changes.
++    pub(crate) fn take_combo_key(&mut self) -> Option<Zeroizing<Vec<u8>>> {
+         self.combo_key.take()
+     }
+ }
+@@ -500,15 +549,12 @@
+             let value = resp.read_utf8_with_double_length()?.to_string();
+             let flags = resp.read_ub4()?;
+             if key == "AUTH_VFR_DATA" {
+-                if !matches!(
+-                    flags,
+-                    constants::VERIFIER_TYPE_12C
+-                        | constants::VERIFIER_TYPE_11G_1
+-                        | constants::VERIFIER_TYPE_11G_2
+-                ) {
+-                    return Err(Error::not_implemented(format!(
+-                        "password verifier type 0x{flags:x}"
+-                    )));
++                // AGETTALK patch (O3): 12C (PBKDF2/SHA-512) only. 11G (SHA-1,
++                // 0xb152 / 0x1b25) and anything else are refused here, while
++                // reading the phase one answer, before anything derived from
++                // the password is computed or sent.
++                if flags != constants::VERIFIER_TYPE_12C {
++                    return Err(Error::verifier_refused());
+                 }
+                 self.verifier_type = flags;
+             }
+@@ -523,13 +569,21 @@
+             self.add_pair("AUTH_TERMINAL", client.config().terminal(), 0);
+             self.add_pair("AUTH_PROGRAM_NM", client.config().program(), 0);
+             self.add_pair("AUTH_MACHINE", client.config().machine(), 0);
+-            self.add_pair("AUTH_PID", &std::process::id().to_string(), 0);
++            // AGETTALK patch (O1): a fixed process id; upstream sent this
++            // process's real id.
++            self.add_pair("AUTH_PID", AGETTALK_AUTH_PID, 0);
+             self.add_pair("AUTH_SID", client.config().osuser(), 0);
+             self.resend_needed = true;
+         } else if let Some(combo_key) = self.combo_key.clone() {
+-            self.encrypt_passwords(client, &combo_key);
++            if let Err(e) = self.encrypt_passwords(client, &combo_key) {
++                self.pending_error = Some(e);
++            }
+         } else {
+-            self.generate_verifier(client);
++            if let Err(e) = self.generate_verifier(client) {
++                // AGETTALK patch (O3): nothing is sent (see `Client`).
++                self.pending_error = Some(e);
++                return;
++            }
+             self.add_pair(
+                 "SESSION_CLIENT_CHARSET",
+                 &constants::CHARSET_ID_UTF8.to_string(),
+@@ -571,6 +625,10 @@
+         self.resend_needed
+     }
+ 
++    fn take_pre_process_error(&mut self) -> Option<Error> {
++        self.pending_error.take()
++    }
++
+     fn serialize(&self, client: &Client, buf: &mut WriteBuffer) {
+         buf.write_function_header(client, self.get_ttc_message_type());
+         let user_bytes = client.config().user().unwrap().as_bytes();
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/messages/connect.rs b/src/messages/connect.rs
+--- a/src/messages/connect.rs	2026-12-03 09:11:13.151187400 +0900
++++ b/src/messages/connect.rs	2026-12-03 08:55:51.000000000 +0900
+@@ -97,7 +97,11 @@
+         resp.advance(12)?;
+         let flags1: u8 = resp.read_u8()?;
+         if flags1 & NSI_NA_REQUIRED != 0 {
+-            todo!();
++            // AGETTALK patch (O6): Native Network Encryption is not supported;
++            // an error instead of a panic.
++            return Err(Error::not_implemented(
++                "native network encryption".into(),
++            ));
+         }
+         resp.advance(9)?;
+         self.sdu = resp.read_u32be()?;
+@@ -124,7 +128,8 @@
+             {
+                 let error_num_str =
+                     &message[start_pos + 5..start_pos + end_pos];
+-                error_num = error_num_str.parse::<usize>().unwrap();
++                // AGETTALK patch (O6): server text that is not a number is no panic.
++                error_num = error_num_str.parse::<usize>().unwrap_or(0);
+             }
+         }
+         let connection_id = self.description.connection_id().to_string();
+@@ -176,7 +181,10 @@
+                     != 0;
+             }
+             constants::PACKET_TYPE_REDIRECT => {
+-                self.redirect_data_len = resp.read_u16be()?;
++                // AGETTALK patch (O1): every redirect is refused here, also
++                // one announcing no address data (length 0), which upstream
++                // answered by sending the connect packet again, without end.
++                return Err(Error::redirect_refused());
+             }
+             constants::PACKET_TYPE_DATA => {
+                 self.redirect_data = Some(
+@@ -185,7 +193,8 @@
+                 );
+             }
+             _ => {
+-                todo!()
++                // AGETTALK patch (O6): an unknown packet is an error, not a panic.
++                return Err(Error::unexpected_result());
+             }
+         }
+         Ok(())
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/messages/data_types.rs b/src/messages/data_types.rs
+--- a/src/messages/data_types.rs	2026-12-03 09:11:13.359653400 +0900
++++ b/src/messages/data_types.rs	2026-12-03 08:54:51.000000000 +0900
+@@ -850,7 +850,7 @@
+         }
+         self.db_timezone_offset = OracleIntervalDS::from_buf(
+             resp.read_bytes(constants::ORA_TYPE_SIZE_INTERVAL_DS)?,
+-        );
++        )?;
+         loop {
+             let data_type = resp.read_u16be()?;
+             if data_type == 0 {
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/messages/execute.rs b/src/messages/execute.rs
+--- a/src/messages/execute.rs	2026-12-03 09:11:13.111681400 +0900
++++ b/src/messages/execute.rs	2026-12-03 08:55:39.000000000 +0900
+@@ -211,9 +211,8 @@
+             buf.write_ub4(0); // number of chunk ids
+         }
+         if !statement.has_cursor() || statement.is_ddl() {
+-            if statement.sql().is_empty() {
+-                todo!();
+-            }
++            // AGETTALK patch (O6): empty SQL is refused before sending
++            // (`take_pre_process_error`); upstream: `todo!()`.
+             let sql_bytes = statement.sql().as_bytes();
+             buf.write_bytes_with_length(sql_bytes);
+             buf.write_ub4(1); // al8i4[0] parse
+@@ -370,8 +369,9 @@
+         if num_bytes > 0 {
+             resp.advance(num_bytes.into())?; // registration
+         }
++        // AGETTALK patch (O6): an error, not a panic (upstream: `todo!()`).
+         if self.array_dml_row_counts {
+-            todo!();
++            return Err(Error::not_implemented("array DML row counts".into()));
+         }
+         Ok(())
+     }
+@@ -416,6 +416,15 @@
+         self.statement.requires_define()
+     }
+ 
++    /// AGETTALK patch (O6): a statement that must be parsed but has no SQL
++    /// is refused before anything is sent (upstream: `todo!()` while
++    /// writing it).
++    fn take_pre_process_error(&mut self) -> Option<Error> {
++        let parse = !self.statement.has_cursor() || self.statement.is_ddl();
++        (parse && self.statement.sql().is_empty())
++            .then(|| Error::not_implemented("empty statement".into()))
++    }
++
+     fn serialize(&self, client: &Client, buf: &mut WriteBuffer) {
+         if !self.statement.has_cursor()
+             || self.statement.no_prefetch()
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/messages/fast_auth.rs b/src/messages/fast_auth.rs
+--- a/src/messages/fast_auth.rs	2026-12-03 09:11:13.223909400 +0900
++++ b/src/messages/fast_auth.rs	2026-12-03 07:41:15.000000000 +0900
+@@ -107,6 +107,10 @@
+         self.auth_message.pre_process(client);
+     }
+ 
++    fn take_pre_process_error(&mut self) -> Option<Error> {
++        self.auth_message.take_pre_process_error()
++    }
++
+     fn post_deserialize(
+         &mut self,
+         client: &mut Client,
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/messages/mod.rs b/src/messages/mod.rs
+--- a/src/messages/mod.rs	2026-12-03 09:11:13.251568500 +0900
++++ b/src/messages/mod.rs	2026-12-03 07:41:14.000000000 +0900
+@@ -251,6 +251,12 @@
+     /// Called just before the message is sent to the database for processing.
+     fn pre_process(&mut self, _client: &mut Client) {}
+ 
++    /// AGETTALK patch (O3): an error found by `pre_process`. The client
++    /// returns it before anything of the message is sent.
++    fn take_pre_process_error(&mut self) -> Option<Error> {
++        None
++    }
++
+     /// Called just before the data sent by the database is deserialized.
+     fn pre_deserialize(&mut self, _client: &mut Client, _resp: &mut Response) {
+     }
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/ora_type/interval_ds.rs b/src/ora_type/interval_ds.rs
+--- a/src/ora_type/interval_ds.rs	2026-12-03 09:11:12.626370600 +0900
++++ b/src/ora_type/interval_ds.rs	2026-12-03 08:54:00.000000000 +0900
+@@ -33,7 +33,8 @@
+ 
+ use crate::constants;
+ use crate::db_type::DbType;
+-use crate::read_buffer::FromBuf;
++use crate::error::Error;
++use crate::read_buffer::{FromBuf, exact};
+ use crate::write_buffer::ToBuf;
+ use crate::write_buffer::WriteBuffer;
+ 
+@@ -106,17 +107,23 @@
+ }
+ 
+ impl FromBuf for OracleIntervalDS {
+-    fn from_buf(buf: &[u8]) -> Self {
+-        let days = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+-        let nanoseconds = u32::from_be_bytes(buf[7..11].try_into().unwrap());
+-        Self {
++    // AGETTALK patch (O6): a value shorter than 11 bytes is an error (upstream
++    // sliced it and panicked).
++    fn from_buf(buf: &[u8]) -> Result<Self, Error> {
++        let buf: [u8; constants::ORA_TYPE_SIZE_INTERVAL_DS] = exact(
++            buf.get(..constants::ORA_TYPE_SIZE_INTERVAL_DS).unwrap_or(&[]),
++        )?;
++        let days = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
++        let nanoseconds =
++            u32::from_be_bytes([buf[7], buf[8], buf[9], buf[10]]);
++        Ok(Self {
+             days: days.wrapping_sub(constants::DURATION_MID) as i32,
+             hours: buf[4].wrapping_sub(constants::DURATION_OFFSET) as i8,
+             minutes: buf[5].wrapping_sub(constants::DURATION_OFFSET) as i8,
+             seconds: buf[6].wrapping_sub(constants::DURATION_OFFSET) as i8,
+             nanoseconds: nanoseconds.wrapping_sub(constants::DURATION_MID)
+                 as i32,
+-        }
++        })
+     }
+ }
+ 
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/ora_type/interval_ym.rs b/src/ora_type/interval_ym.rs
+--- a/src/ora_type/interval_ym.rs	2026-12-03 09:11:12.592684200 +0900
++++ b/src/ora_type/interval_ym.rs	2026-12-03 08:54:08.000000000 +0900
+@@ -32,7 +32,8 @@
+ 
+ use crate::constants;
+ use crate::db_type::DbType;
+-use crate::read_buffer::FromBuf;
++use crate::error::Error;
++use crate::read_buffer::{FromBuf, exact};
+ use crate::write_buffer::ToBuf;
+ use crate::write_buffer::WriteBuffer;
+ 
+@@ -73,12 +74,17 @@
+ }
+ 
+ impl FromBuf for OracleIntervalYM {
+-    fn from_buf(buf: &[u8]) -> Self {
+-        let years = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+-        Self {
++    // AGETTALK patch (O6): a value shorter than 5 bytes is an error (upstream
++    // sliced it and panicked).
++    fn from_buf(buf: &[u8]) -> Result<Self, Error> {
++        let buf: [u8; constants::ORA_TYPE_SIZE_INTERVAL_YM] = exact(
++            buf.get(..constants::ORA_TYPE_SIZE_INTERVAL_YM).unwrap_or(&[]),
++        )?;
++        let years = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
++        Ok(Self {
+             years: years.wrapping_sub(constants::DURATION_MID) as i32,
+             months: buf[4].wrapping_sub(constants::DURATION_OFFSET) as i8,
+-        }
++        })
+     }
+ }
+ 
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/ora_type/number.rs b/src/ora_type/number.rs
+--- a/src/ora_type/number.rs	2026-12-03 09:11:12.575423700 +0900
++++ b/src/ora_type/number.rs	2026-12-03 08:54:38.000000000 +0900
+@@ -247,12 +247,18 @@
+ }
+ 
+ impl FromBuf for OracleNumber {
+-    fn from_buf(buf: &[u8]) -> Self {
++    // AGETTALK patch (O6): checked. An empty value, more than 20 mantissa
++    // bytes, a mantissa byte outside the encoding, or more digits than an
++    // Oracle number holds are errors (upstream indexed past the end of the
++    // value or of `digits`, underflowed, or panicked later when printing).
++    fn from_buf(buf: &[u8]) -> Result<Self, Error> {
++        let bad = Error::unexpected_result;
+         // the first byte is the exponent; positive numbers have the highest
+         // order bit set, whereas negative numbers have the highest order bit
+         // cleared and the bits inverted
+-        let is_positive = buf[0] & 0x80 != 0;
+-        let mut exponent_byte = buf[0];
++        let first = *buf.first().ok_or_else(bad)?;
++        let is_positive = first & 0x80 != 0;
++        let mut exponent_byte = first;
+         if !is_positive {
+             exponent_byte = !exponent_byte;
+         }
+@@ -263,10 +269,14 @@
+         // the remaining bytes are mantissa digits; check for a trailing 102
+         // byte for negative numbers and, if present, reduce the number of
+         // mantissa digits
+-        let mut num_mantissa_digits = buf.len() - 1;
+-        if !is_positive && buf[num_mantissa_digits] == 102 {
+-            num_mantissa_digits -= 1;
++        let mut mantissa = &buf[1..];
++        if !is_positive && let Some((&102, rest)) = mantissa.split_last() {
++            mantissa = rest;
+         }
++        if mantissa.len() > constants::ORA_NUM_MAX_DIGITS / 2 {
++            return Err(bad());
++        }
++        let num_mantissa_digits = mantissa.len();
+ 
+         // a mantissa length of 0 implies a value of 0 (positive) or a value of
+         // -1e126 (if negative)
+@@ -278,39 +288,47 @@
+         // base-100 digit
+         let mut num_digits = 0;
+         let mut digits = [0u8; constants::ORA_NUM_MAX_DIGITS];
+-        for i in 0..num_mantissa_digits {
++        let mut push = |num_digits: &mut usize, digit: u8| {
++            let slot = digits.get_mut(*num_digits).ok_or_else(bad)?;
++            *slot = digit;
++            *num_digits += 1;
++            Ok::<(), Error>(())
++        };
++        for (i, &byte) in mantissa.iter().enumerate() {
+             // positive numbers have 1 added to them whereas negative numbers
+             // are subtracted from the value 101
+-            let mantissa_byte =
+-                if is_positive { buf[i + 1] - 1 } else { 101 - buf[i + 1] };
++            let mantissa_byte = if is_positive {
++                byte.checked_sub(1)
++            } else {
++                101u8.checked_sub(byte)
++            }
++            .filter(|b| *b <= 100)
++            .ok_or_else(bad)?;
+ 
+             // process the first digit; leading zeroes are ignored
+             let mut digit = mantissa_byte / 10;
+             if digit == 0 && num_digits == 0 {
+                 decimal_point_index -= 1;
+             } else if digit == 10 {
+-                digits[num_digits] = 1;
+-                digits[num_digits + 1] = 0;
+-                num_digits += 2;
++                push(&mut num_digits, 1)?;
++                push(&mut num_digits, 0)?;
+             } else if digit != 0 || i > 0 {
+-                digits[num_digits] = digit;
+-                num_digits += 1;
++                push(&mut num_digits, digit)?;
+             }
+ 
+             // process the second digit; trailing zeros are ignored
+             digit = mantissa_byte % 10;
+             if digit != 0 || i < num_mantissa_digits - 1 {
+-                digits[num_digits] = digit;
+-                num_digits += 1;
++                push(&mut num_digits, digit)?;
+             }
+         }
+ 
+-        Self {
++        Ok(Self {
+             is_positive,
+             decimal_point_index,
+-            num_digits: num_digits.try_into().unwrap(),
++            num_digits: num_digits.try_into().map_err(|_| bad())?,
+             digits,
+-        }
++        })
+     }
+ }
+ 
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/ora_type/timestamp.rs b/src/ora_type/timestamp.rs
+--- a/src/ora_type/timestamp.rs	2026-12-03 09:11:12.625391400 +0900
++++ b/src/ora_type/timestamp.rs	2026-12-03 08:54:21.000000000 +0900
+@@ -39,7 +39,7 @@
+ use crate::constants;
+ use crate::db_type::DbType;
+ use crate::error::Error;
+-use crate::read_buffer::FromBuf;
++use crate::read_buffer::{FromBuf, exact};
+ use crate::write_buffer::ToBuf;
+ use crate::write_buffer::WriteBuffer;
+ 
+@@ -269,22 +269,28 @@
+ }
+ 
+ impl FromBuf for OracleTimestamp {
+-    fn from_buf(buf: &[u8]) -> Self {
++    // AGETTALK patch (O6): a value shorter than 7 bytes, or an hour, minute
++    // or second byte of 0, is an error (upstream indexed past the end or
++    // underflowed and panicked).
++    fn from_buf(buf: &[u8]) -> Result<Self, Error> {
++        let bad = Error::unexpected_result;
++        let date: [u8; constants::ORA_TYPE_SIZE_DATE] =
++            exact(buf.get(..constants::ORA_TYPE_SIZE_DATE).unwrap_or(&[]))?;
+         let mut nanoseconds: u32 = 0;
+-        if buf.len() >= constants::ORA_TYPE_SIZE_TIMESTAMP {
+-            nanoseconds = u32::from_be_bytes(buf[7..11].try_into().unwrap());
++        if let Some(n) = buf.get(7..11) {
++            nanoseconds = u32::from_be_bytes(exact(n)?);
+         }
+         let is_utc = buf.len() == constants::ORA_TYPE_SIZE_TIMESTAMP_TZ;
+-        Self {
+-            year: ((buf[0] as i16 - 100) * 100 + buf[1] as i16 - 100),
+-            month: buf[2],
+-            day: buf[3],
+-            hour: buf[4] - 1,
+-            minute: buf[5] - 1,
+-            second: buf[6] - 1,
++        Ok(Self {
++            year: ((date[0] as i16 - 100) * 100 + date[1] as i16 - 100),
++            month: date[2],
++            day: date[3],
++            hour: date[4].checked_sub(1).ok_or_else(bad)?,
++            minute: date[5].checked_sub(1).ok_or_else(bad)?,
++            second: date[6].checked_sub(1).ok_or_else(bad)?,
+             nanoseconds,
+             is_utc,
+-        }
++        })
+     }
+ }
+ 
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/packet.rs b/src/packet.rs
+--- a/src/packet.rs	2026-12-03 09:11:13.889838400 +0900
++++ b/src/packet.rs	2026-12-03 07:39:11.000000000 +0900
+@@ -60,7 +60,9 @@
+     /// containing a reset marker type.
+     pub(crate) fn has_reset_marker(&self) -> bool {
+         if self.packet_type == constants::PACKET_TYPE_MARKER {
+-            self.buf[2] == constants::MARKER_TYPE_RESET
++            // AGETTALK patch (O6): a short marker packet is not a reset (upstream
++            // indexed past its end).
++            self.buf.get(2) == Some(&constants::MARKER_TYPE_RESET)
+         } else {
+             false
+         }
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/read_buffer.rs b/src/read_buffer.rs
+--- a/src/read_buffer.rs	2026-12-03 09:11:13.480337600 +0900
++++ b/src/read_buffer.rs	2026-12-03 08:53:31.000000000 +0900
+@@ -163,7 +163,7 @@
+     /// returned if such an integer cannot be read from the buffer.
+     pub(crate) fn read_sb4(&mut self) -> Result<i32, Error> {
+         let (buf, is_negative) = self.get_integer_buf_and_sign(4)?;
+-        let value = u32::from_buf(buf);
++        let value = u32::from_buf(buf)?;
+         if is_negative {
+             Ok((0_i32) - (value as i32))
+         } else {
+@@ -175,7 +175,7 @@
+     /// returned if such an integer cannot be read from the buffer.
+     pub(crate) fn read_sb8(&mut self) -> Result<i64, Error> {
+         let (buf, is_negative) = self.get_integer_buf_and_sign(8)?;
+-        let value = u64::from_buf(buf);
++        let value = u64::from_buf(buf)?;
+         if is_negative {
+             Ok((0_i64) - (value as i64))
+         } else {
+@@ -197,19 +197,19 @@
+     /// Reads an encoded unsigned 16-bit integer from the buffer.
+     pub(crate) fn read_ub2(&mut self) -> Result<u16, Error> {
+         let buf = self.get_unsigned_integer_buf(2)?;
+-        Ok(u16::from_buf(buf))
++        u16::from_buf(buf)
+     }
+ 
+     /// Reads an encoded unsigned 32-bit integer from the buffer.
+     pub(crate) fn read_ub4(&mut self) -> Result<u32, Error> {
+         let buf = self.get_unsigned_integer_buf(4)?;
+-        Ok(u32::from_buf(buf))
++        u32::from_buf(buf)
+     }
+ 
+     /// Reads an encoded unsigned 64-bit integer from the buffer.
+     pub(crate) fn read_ub8(&mut self) -> Result<u64, Error> {
+         let buf = self.get_unsigned_integer_buf(8)?;
+-        Ok(u64::from_buf(buf))
++        u64::from_buf(buf)
+     }
+ 
+     /// Reads a unsigned 8-bit integer from the buffer.
+@@ -286,7 +286,7 @@
+         if bytes.is_empty() {
+             Ok(None)
+         } else {
+-            Ok(Some(<T>::from_buf(&bytes)))
++            Ok(Some(<T>::from_buf(&bytes)?))
+         }
+     }
+ 
+@@ -320,20 +320,35 @@
+     }
+ }
+ 
+-pub(crate) trait FromBuf {
+-    fn from_buf(buf: &[u8]) -> Self;
++/// AGETTALK patch (O6): decoding a value the server sent is fallible. Upstream
++/// returned `Self` and indexed or sliced the bytes, so a value of the wrong
++/// length (a malformed or hostile answer) panicked.
++pub(crate) trait FromBuf: Sized {
++    fn from_buf(buf: &[u8]) -> Result<Self, Error>;
++}
++
++/// AGETTALK patch (O6): exactly `N` bytes, else an error.
++pub(crate) fn exact<const N: usize>(buf: &[u8]) -> Result<[u8; N], Error> {
++    buf.try_into().map_err(|_| Error::unexpected_result())
++}
++
++/// AGETTALK patch (O6): a big-endian unsigned integer of at most `max` bytes.
++fn unsigned_be(buf: &[u8], max: usize) -> Result<u64, Error> {
++    if buf.len() > max {
++        return Err(Error::unexpected_result());
++    }
++    Ok(buf.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b)))
+ }
+ 
+ impl FromBuf for bool {
+-    fn from_buf(buf: &[u8]) -> bool {
+-        buf[buf.len() - 1] == 1
++    fn from_buf(buf: &[u8]) -> Result<bool, Error> {
++        buf.last().map(|b| *b == 1).ok_or_else(Error::unexpected_result)
+     }
+ }
+ 
+ impl FromBuf for f32 {
+-    fn from_buf(buf: &[u8]) -> f32 {
+-        let mut raw_bytes: [u8; 4] = [0; 4];
+-        raw_bytes.copy_from_slice(buf);
++    fn from_buf(buf: &[u8]) -> Result<f32, Error> {
++        let mut raw_bytes: [u8; 4] = exact(buf)?;
+         if raw_bytes[0] & 0x80 != 0 {
+             raw_bytes[0] &= 0x7f;
+         } else {
+@@ -342,14 +357,13 @@
+             raw_bytes[2] = !raw_bytes[2];
+             raw_bytes[3] = !raw_bytes[3];
+         }
+-        f32::from_be_bytes(raw_bytes)
++        Ok(f32::from_be_bytes(raw_bytes))
+     }
+ }
+ 
+ impl FromBuf for f64 {
+-    fn from_buf(buf: &[u8]) -> f64 {
+-        let mut raw_bytes: [u8; 8] = [0; 8];
+-        raw_bytes.copy_from_slice(buf);
++    fn from_buf(buf: &[u8]) -> Result<f64, Error> {
++        let mut raw_bytes: [u8; 8] = exact(buf)?;
+         if raw_bytes[0] & 0x80 != 0 {
+             raw_bytes[0] &= 0x7f;
+         } else {
+@@ -362,53 +376,25 @@
+             raw_bytes[6] = !raw_bytes[6];
+             raw_bytes[7] = !raw_bytes[7];
+         }
+-        f64::from_be_bytes(raw_bytes)
++        Ok(f64::from_be_bytes(raw_bytes))
+     }
+ }
+ 
+ impl FromBuf for u16 {
+-    fn from_buf(buf: &[u8]) -> u16 {
+-        match buf.len() {
+-            0 => 0,
+-            1 => buf[0] as u16,
+-            _ => u16::from_be_bytes(buf.try_into().unwrap()),
+-        }
++    fn from_buf(buf: &[u8]) -> Result<u16, Error> {
++        Ok(unsigned_be(buf, 2)? as u16)
+     }
+ }
+ 
+ impl FromBuf for u32 {
+-    fn from_buf(buf: &[u8]) -> u32 {
+-        match buf.len() {
+-            3 => {
+-                let first = u16::from_buf(&buf[..2]);
+-                (first as u32) << 8 | (buf[2] as u32)
+-            }
+-            4 => u32::from_be_bytes(buf.try_into().unwrap()),
+-            _ => u16::from_buf(buf) as u32,
+-        }
++    fn from_buf(buf: &[u8]) -> Result<u32, Error> {
++        Ok(unsigned_be(buf, 4)? as u32)
+     }
+ }
+ 
+ impl FromBuf for u64 {
+-    fn from_buf(buf: &[u8]) -> u64 {
+-        match buf.len() {
+-            5 => {
+-                let first = u32::from_buf(&buf[..4]);
+-                (first as u64) << 8 | (buf[4] as u64)
+-            }
+-            6 => {
+-                let first = u32::from_buf(&buf[..4]);
+-                let second = u16::from_buf(&buf[4..]);
+-                (first as u64) << 16 | (second as u64)
+-            }
+-            7 => {
+-                let first = u32::from_buf(&buf[..4]);
+-                let second = u32::from_buf(&buf[4..]);
+-                (first as u64) << 24 | (second as u64)
+-            }
+-            8 => u64::from_be_bytes(buf.try_into().unwrap()),
+-            _ => u32::from_buf(buf) as u64,
+-        }
++    fn from_buf(buf: &[u8]) -> Result<u64, Error> {
++        unsigned_be(buf, 8)
+     }
+ }
+ 
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/response/error_info.rs b/src/response/error_info.rs
+--- a/src/response/error_info.rs	2026-12-03 09:11:12.640687600 +0900
++++ b/src/response/error_info.rs	2026-12-03 08:55:19.000000000 +0900
+@@ -69,17 +69,19 @@
+         if resp.read_ub4()? > 0 {
+             let _logical_rowid = resp.read_bytes_with_length()?;
+         }
++        // AGETTALK patch (O6): batch errors (never requested here) are an
++        // error, not a panic (upstream: `todo!()`).
+         if resp.read_ub2()? > 0 {
+             // batch errors
+-            todo!();
++            return Err(Error::not_implemented("batch errors".into()));
+         }
+         if resp.read_ub4()? > 0 {
+             // batch error offsets
+-            todo!();
++            return Err(Error::not_implemented("batch errors".into()));
+         }
+         if resp.read_ub2()? > 0 {
+             // batch error messages
+-            todo!();
++            return Err(Error::not_implemented("batch errors".into()));
+         }
+         let error_num = resp.read_ub4()?;
+         let rowcount = resp.read_ub8()?;
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/row.rs b/src/row.rs
+--- a/src/row.rs	2026-12-03 09:11:12.554401200 +0900
++++ b/src/row.rs	2026-12-03 07:43:00.000000000 +0900
+@@ -200,6 +200,15 @@
+         }
+     }
+ 
++    /// AGETTALK addition (O6): the value of column `index` without conversion
++    /// (`None` if there is no such column). See `CellView`.
++    pub fn agettalk_cell(
++        &self,
++        index: usize,
++    ) -> Option<crate::agettalk::CellView<'_>> {
++        self.column_values.get(index).ok().map(crate::agettalk::view)
++    }
++
+     /// Returns column information for the row.
+     pub fn columns(&self) -> &[Metadata] {
+         &self.column_info
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/secret_value.rs b/src/secret_value.rs
+--- a/src/secret_value.rs	2026-12-03 09:11:14.102013200 +0900
++++ b/src/secret_value.rs	2026-12-03 08:00:35.000000000 +0900
+@@ -27,46 +27,41 @@
+ //
+ // Defines the SecretValue struct used for storing values that are sensitive
+ // and should not be visible in memory dumps.
++//
++// AGETTALK patch (O3): upstream kept an XOR-obfuscated copy and handed out
++// plain `Vec<u8>` copies that were never wiped. The value is now held in a
++// `Zeroizing` buffer (wiped on drop and on replacement), copies are
++// `Zeroizing` too, and `Debug` never shows it.
+ //-----------------------------------------------------------------------------
+ 
+ use std::fmt;
+ 
+-use rand::RngExt;
++use zeroize::Zeroizing;
+ 
+ #[derive(Clone, Eq, PartialEq)]
+ pub(crate) struct SecretValue {
+-    obfuscated_value: Vec<u8>,
+-    obfuscator: Vec<u8>,
++    value: Zeroizing<Vec<u8>>,
+ }
+ 
+ impl SecretValue {
+-    /// Returns the original secret value.
+-    pub(crate) fn get_value(&self) -> Vec<u8> {
+-        xor_bytes(&self.obfuscated_value, &self.obfuscator)
++    /// Returns a (wiped on drop) copy of the secret value.
++    pub(crate) fn get_value(&self) -> Zeroizing<Vec<u8>> {
++        self.value.clone()
++    }
++
++    /// Moves the secret out (no copy).
++    pub(crate) fn into_value(self) -> Zeroizing<Vec<u8>> {
++        self.value
+     }
+ 
+     /// Creates a new secret value from the specified value.
+     pub(crate) fn new(value: &[u8]) -> Self {
+-        let mut obfuscator = vec![0u8; value.len()];
+-        rand::rng().fill(&mut obfuscator[..]);
+-        Self { obfuscated_value: xor_bytes(value, &obfuscator), obfuscator }
++        Self { value: Zeroizing::new(value.to_vec()) }
+     }
+ }
+ 
+ impl fmt::Debug for SecretValue {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+-        write!(f, "SecretValue")
+-    }
+-}
+-
+-/// Utility function that performs an XOR of the input value with an
+-/// obfuscator. Performing once with the secret value creates an obfuscated
+-/// value. Performing a second time with the obfuscated value returns the
+-/// original secret value.
+-fn xor_bytes(value: &[u8], obfuscator: &[u8]) -> Vec<u8> {
+-    let mut result: Vec<u8> = Vec::with_capacity(value.len());
+-    for (value_byte, obfuscator_byte) in value.iter().zip(obfuscator.iter()) {
+-        result.push(value_byte ^ obfuscator_byte);
++        write!(f, "SecretValue(<redacted>)")
+     }
+-    result
+ }
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/statement/public.rs b/src/statement/public.rs
+--- a/src/statement/public.rs	2026-12-03 09:11:14.006905500 +0900
++++ b/src/statement/public.rs	2026-12-03 09:17:58.000000000 +0900
+@@ -300,9 +300,21 @@
+ 
+ impl Drop for Statement {
+     fn drop(&mut self) {
++        // AGETTALK patch (O6): never panics. Upstream unwrapped the lock, so a
++        // statement dropped while a panic unwinds out of a client call (the
++        // client mutex is then poisoned) panicked again and aborted the
++        // process. While unwinding only `try_lock` is used (this thread may
++        // hold the client); a poisoned or busy client is left alone (the
++        // cursor is closed with the session).
+         if self.return_on_drop {
+-            let mut client = self.client_ref.lock().unwrap();
+-            client.return_statement(&self.statement);
++            let client = if std::thread::panicking() {
++                self.client_ref.try_lock().ok()
++            } else {
++                self.client_ref.lock().ok()
++            };
++            if let Some(mut client) = client {
++                client.return_statement(&self.statement);
++            }
+         }
+     }
+ }
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/transport.rs b/src/transport.rs
+--- a/src/transport.rs	2026-12-03 09:11:12.430783300 +0900
++++ b/src/transport.rs	2026-12-03 08:52:42.000000000 +0900
+@@ -27,41 +27,107 @@
+ //
+ // Defines the structures and methods used for managing the transport used for
+ // sending and receiving messages.
++//
++// AGETTALK patches (see AGETTALK_PATCHES.md):
++// - O1: the transport runs over any caller-supplied `DbStream` (an SSH tunnel
++//   channel or a TCP socket the caller opened); the driver opens no socket.
++// - O2: only `tcps`; the TLS configuration is the caller's (`TlsSetup`, TLS
++//   1.3 only, ring). No webpki-roots, no wallet files, no client certificate.
++// - O4: the packet dump to stdout is gone (it printed every packet, TLS
++//   plaintext included, when an environment variable was set).
++// - O5: the size of the last returned packet is recorded only when a whole
++//   packet is returned (a read cut mid-packet keeps its bytes for the reset).
++// - O6: a packet longer than the negotiated buffer, or shorter than its own
++//   header, is refused instead of being waited for or sliced.
+ //-----------------------------------------------------------------------------
+ 
+-#[cfg(unix)]
+-use std::os::unix::io::AsRawFd;
+-
+-#[cfg(windows)]
+-use std::os::windows::io::AsRawSocket;
+-
+-use pkcs8::DecodePrivateKey;
+-use rustls::ClientConfig as TlsClientConfig;
+ use rustls::ClientConnection as TlsClientConnection;
+ use rustls::StreamOwned as TlsStream;
+-use rustls::crypto::CryptoProvider;
+-use rustls::pki_types::CertificateDer;
+-use rustls::pki_types::PrivateKeyDer;
+-use rustls::pki_types::pem::PemObject;
+-use rustls::sign::CertifiedKey;
++use rustls::pki_types::ServerName;
+ 
+ use std::cmp::min;
+-use std::env;
+-use std::fs;
+ use std::io::{Read, Write};
+ use std::net::TcpStream;
+-use std::path::Path;
+ use std::sync::Arc;
++use std::time::Duration;
++
++use zeroize::Zeroize;
+ 
+ use crate::config::Address;
+-use crate::config::Config;
+ use crate::constants;
+ use crate::error::Error;
+ use crate::packet::Packet;
+ 
++/// AGETTALK patch (O1): a byte stream supplied by the caller. Reads and writes
++/// are blocking; a read or write that passes the call timeout (or that the
++/// caller interrupts) must fail with `ErrorKind::TimedOut` or `WouldBlock`,
++/// which the driver answers with an interrupt marker and a reset.
++pub trait DbStream: Read + Write + Send {
++    /// Sets the deadline of each read and write (`None`: none).
++    fn set_call_timeout(
++        &mut self,
++        timeout: Option<Duration>,
++    ) -> std::io::Result<()>;
++
++    /// Returns the deadline set with `set_call_timeout`.
++    fn call_timeout(&self) -> Option<Duration>;
++
++    /// Closes the stream (both directions).
++    fn shutdown(&mut self) -> std::io::Result<()>;
++}
++
++impl DbStream for TcpStream {
++    fn set_call_timeout(
++        &mut self,
++        timeout: Option<Duration>,
++    ) -> std::io::Result<()> {
++        self.set_read_timeout(timeout)?;
++        self.set_write_timeout(timeout)
++    }
++
++    fn call_timeout(&self) -> Option<Duration> {
++        self.read_timeout().ok().flatten()
++    }
++
++    fn shutdown(&mut self) -> std::io::Result<()> {
++        TcpStream::shutdown(self, std::net::Shutdown::Both)
++    }
++}
++
++type BoxStream = Box<dyn DbStream>;
++
++/// AGETTALK patch (O2): the caller's TLS settings. The configuration must be
++/// TLS 1.3 only; its roots and verifier are the caller's.
++#[derive(Clone)]
++pub struct TlsSetup {
++    config: Arc<rustls::ClientConfig>,
++    server_name: ServerName<'static>,
++}
++
++impl std::fmt::Debug for TlsSetup {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("TlsSetup")
++            .field("server_name", &self.server_name)
++            .finish_non_exhaustive()
++    }
++}
++
++impl TlsSetup {
++    /// The configuration should allow TLS 1.3 only; the negotiated version is
++    /// checked again once the listener has answered (`Transport::check_tls13`)
++    /// and before anything about the user or the password is sent.
++    pub fn new(
++        config: Arc<rustls::ClientConfig>,
++        server_name: ServerName<'static>,
++    ) -> Self {
++        Self { config, server_name }
++    }
++}
++
+ enum LowLevelTransport {
+-    Tcp(TcpStream),
+-    Tls(Box<TlsStream<TlsClientConnection, TcpStream>>),
++    /// Only between taking the stream and starting TLS.
++    Tcp(BoxStream),
++    Tls(Box<TlsStream<TlsClientConnection, BoxStream>>),
+ }
+ 
+ impl LowLevelTransport {
+@@ -74,34 +140,18 @@
+     }
+ 
+     /// Returns the read timeout associated with the low level transport.
+-    pub(crate) fn get_read_timeout(
+-        &self,
+-    ) -> Result<Option<std::time::Duration>, Error> {
++    fn get_read_timeout(&self) -> Option<Duration> {
+         match self {
+-            Self::Tcp(s) => Ok(s.read_timeout()?),
+-            Self::Tls(s) => Ok(s.sock.read_timeout()?),
++            Self::Tcp(s) => s.call_timeout(),
++            Self::Tls(s) => s.sock.call_timeout(),
+         }
+     }
+ 
+-    /// Neogtiate TLS
+-    fn negotiate_tls(
+-        self,
+-        server_name: &str,
+-        config: &Config,
+-    ) -> Result<Self, Error> {
+-        let mut resolver = CustomClientCertResolver::new();
+-        if let Some(wallet_location) = config.wallet_location() {
+-            resolver.populate(
+-                wallet_location,
+-                config.get_wallet_password_bytes(),
+-            )?;
+-        }
+-        let tls_config = resolver.get_tls_config()?;
+-        let tls_server_name: rustls::pki_types::ServerName =
+-            server_name.to_string().try_into().unwrap();
++    /// Negotiate TLS with the caller's configuration.
++    fn negotiate_tls(self, tls: &TlsSetup) -> Result<Self, Error> {
+         let conn = rustls::ClientConnection::new(
+-            Arc::new(tls_config),
+-            tls_server_name,
++            tls.config.clone(),
++            tls.server_name.clone(),
+         )?;
+         let stream = match self {
+             Self::Tcp(stream) => stream,
+@@ -124,16 +174,14 @@
+     }
+ 
+     /// Sets the read and write timeouts for the low level transport.
+-    pub(crate) fn set_timeout(
+-        &self,
+-        duration: Option<std::time::Duration>,
++    fn set_timeout(
++        &mut self,
++        duration: Option<Duration>,
+     ) -> Result<(), Error> {
+-        let stream = match self {
+-            Self::Tcp(s) => s,
+-            Self::Tls(s) => &s.sock,
+-        };
+-        stream.set_read_timeout(duration)?;
+-        Ok(stream.set_write_timeout(duration)?)
++        match self {
++            Self::Tcp(s) => Ok(s.set_call_timeout(duration)?),
++            Self::Tls(s) => Ok(s.sock.set_call_timeout(duration)?),
++        }
+     }
+ 
+     /// Shuts down the low-level transport.
+@@ -142,11 +190,11 @@
+             Self::Tcp(s) => s,
+             Self::Tls(s) => {
+                 s.conn.send_close_notify();
+-                s.flush()?;
++                let _ = s.flush();
+                 &mut s.sock
+             }
+         };
+-        let _ = stream.shutdown(std::net::Shutdown::Both);
++        let _ = stream.shutdown();
+         Ok(())
+     }
+ 
+@@ -161,132 +209,60 @@
+ 
+ pub(crate) struct Transport {
+     low_level_transport: Option<LowLevelTransport>,
+-    socket_num: String,
+     max_packet_size: usize,
+     read_buf: Vec<u8>,
+     write_buf: Vec<u8>,
+     residual_bytes: usize,
+     last_packet_bytes: usize,
+     full_packet_size: bool,
+-    print_packets: bool,
+-    op_num: usize,
+-}
+-
+-// a custom client certificate resolver is required because the client
+-// certificates supplied by Oracle Database are v1 certificates and rustls will
+-// not accept anything less than v3 certificates
+-#[derive(Debug)]
+-struct CustomClientCertResolver {
+-    provider: Arc<CryptoProvider>,
+-    key: Option<Arc<CertifiedKey>>,
+-    root_store: Option<rustls::RootCertStore>,
+-}
+-
+-// how many bytes should be included for each line of packet output
+-const BYTES_PER_LINE: usize = 8;
+-
+-// PEM file header/footers
+-const PEM_ENCRYPTED_PRIVATE_KEY_HEADER: &str =
+-    "-----BEGIN ENCRYPTED PRIVATE KEY-----";
+-const PEM_ENCRYPTED_PRIVATE_KEY_FOOTER: &str =
+-    "-----END ENCRYPTED PRIVATE KEY-----";
+-const PEM_UNENCRYPTED_PRIVATE_KEY_HEADER: &str = "-----BEGIN PRIVATE KEY-----";
+-
+-/// Returns the character to use for the given byte when displaying packet
+-/// data.
+-fn display_char(byte: u8) -> char {
+-    let ch = byte as char;
+-    if ch.is_ascii_alphanumeric() || ch.is_ascii_punctuation() {
+-        ch
+-    } else {
+-        '.'
+-    }
+-}
+-
+-/// Returns a string representation of the socket number. Platform specific
+-/// methods are used for this purpose.
+-#[cfg(unix)]
+-fn get_socket_num(stream: &TcpStream) -> String {
+-    stream.as_raw_fd().to_string()
+-}
+-
+-#[cfg(windows)]
+-fn get_socket_num(stream: &TcpStream) -> String {
+-    stream.as_raw_socket().to_string()
+-}
+-
+-/// Prints packet data in a way convenient for debugging.
+-fn print_packet(operation: &str, data: &[u8]) {
+-    let mut hex_values = Vec::<String>::with_capacity(BYTES_PER_LINE);
+-    let mut display_values = Vec::<char>::with_capacity(BYTES_PER_LINE);
+-    let mut output_lines = Vec::<String>::new();
+-    let mut offset: usize = 0;
+-    output_lines.push(String::from(operation));
+-    while offset < data.len() {
+-        hex_values.clear();
+-        display_values.clear();
+-        let end_index = min(offset + BYTES_PER_LINE, data.len());
+-        let line_data = &data[offset..end_index];
+-        for byte in line_data.iter() {
+-            hex_values.push(format!("{:02X}", byte));
+-            display_values.push(display_char(*byte));
+-        }
+-        while hex_values.len() < BYTES_PER_LINE {
+-            hex_values.push(String::from("  "));
+-            display_values.push(' ');
+-        }
+-        let hex_data = hex_values.join(" ");
+-        let display_data = display_values.iter().collect::<String>();
+-        let line = format!("{:0>4} : {} |{}|", offset, hex_data, display_data);
+-        output_lines.push(line);
+-        offset += BYTES_PER_LINE;
+-    }
+-    println!("{}\n", output_lines.join("\n"));
+ }
+ 
+ impl Transport {
+     /// Extracts a packet from the data that has been received from the
+     /// database. If insufficient bytes have been read, None is returned which
+     /// signals that the caller should wait for some more bytes to be received.
+-    fn extract_packet(&mut self) -> Option<Packet> {
++    fn extract_packet(&mut self) -> Result<Option<Packet>, Error> {
+         if self.residual_bytes <= 4 {
+-            return None;
++            return Ok(None);
+         }
+-        self.last_packet_bytes = self.get_packet_size();
+-        if self.residual_bytes < self.last_packet_bytes {
+-            return None;
+-        }
+-        self.residual_bytes -= self.last_packet_bytes;
+-        let packet_buf = &self.read_buf[0..self.last_packet_bytes];
+-        if self.print_packets {
+-            self.op_num += 1;
+-            let header = self.get_op_header("Receiving packet");
+-            print_packet(&header, packet_buf);
+-        }
+-        Some(Packet::new(packet_buf))
+-    }
+-
+-    /// Returns the op header used when displaying packet data.
+-    fn get_op_header(&self, op: &str) -> String {
+-        let formatted_date =
+-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.6f");
+-
+-        format!(
+-            "{} {} [op {}] on socket {}",
+-            formatted_date, op, self.op_num, self.socket_num
+-        )
++        let size = self.get_packet_size();
++        // AGETTALK patch (O6): the header must fit in the packet, and the
++        // packet must fit in the buffer (sized to the SDU). Upstream waited
++        // forever for a larger packet and sliced a shorter one (panic).
++        let header = if self.read_buf[4] == constants::PACKET_TYPE_DATA {
++            10
++        } else {
++            8
++        };
++        if size < header {
++            return Err(Error::unexpected_result());
++        }
++        if size > self.read_buf.len() {
++            return Err(Error::packet_too_large());
++        }
++        if self.residual_bytes < size {
++            return Ok(None);
++        }
++        // AGETTALK patch (O5): recorded only once the packet is complete and
++        // returned. Upstream recorded it before, so a read that timed out
++        // mid-packet made the next `receive_packet` (the interrupt and reset
++        // exchange) shift the buffer by a packet it never returned (garbage
++        // or an out-of-bounds panic).
++        self.last_packet_bytes = size;
++        self.residual_bytes -= size;
++        let packet_buf = &self.read_buf[0..size];
++        Ok(Some(Packet::new(packet_buf)))
+     }
+ 
+     /// Returns the size of the packet by examining the packet header. The
+     /// first few packets use a 16-bit packet size but once negotiation is
+     /// complete a 32-bit packet size is used.
+     fn get_packet_size(&self) -> usize {
++        let b = &self.read_buf;
+         if self.full_packet_size {
+-            let buf = &self.read_buf[0..4];
+-            u32::from_be_bytes(buf.try_into().unwrap()) as usize
++            u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize
+         } else {
+-            let buf = &self.read_buf[0..2];
+-            u16::from_be_bytes(buf.try_into().unwrap()) as usize
++            u16::from_be_bytes([b[0], b[1]]) as usize
+         }
+     }
+ 
+@@ -302,76 +278,56 @@
+ 
+     /// Writes a packet to the stream, if the stream is currently connected.
+     fn write_packet(&mut self) -> Result<(), Error> {
+-        if self.low_level_transport.is_none() {
+-            return Err(Error::not_connected());
+-        }
+-        let data = &self.write_buf[..];
+-        if self.print_packets {
+-            self.op_num += 1;
+-            let header = self.get_op_header("Sending packet");
+-            print_packet(&header, data);
++        match self.low_level_transport.as_mut() {
++            Some(t) => t.write_all(&self.write_buf[..]),
++            None => Err(Error::not_connected()),
+         }
+-        if let Some(t) = self.low_level_transport.as_mut() {
+-            t.write_all(data)?;
+-        }
+-        Ok(())
+     }
+ 
+-    /// Closes the TCP connection to the database.
++    /// Closes the connection to the database.
+     pub(crate) fn close(&mut self) -> Result<(), Error> {
+-        if self.print_packets {
+-            self.op_num += 1;
+-            let header = self.get_op_header("Disconnecting transport");
+-            println!("{}\n", header);
+-        }
+         self.low_level_transport
+             .take()
+             .ok_or_else(Error::not_connected)
+             .and_then(|mut t| t.shutdown())
+     }
+ 
+-    /// Establishes a TCP connection to the database.
++    /// AGETTALK patch (O1, O2): takes the caller's stream and starts TLS on
++    /// it before anything is written. Only `tcps` is accepted: any other
++    /// protocol is refused before the stream is used.
+     pub(crate) fn connect(
+         &mut self,
+-        stream: TcpStream,
++        stream: BoxStream,
+         address: &Address,
+-        config: &Config,
++        tls: &TlsSetup,
+     ) -> Result<(), Error> {
+-        stream.set_nodelay(true)?;
+-        stream.set_read_timeout(None)?;
+-        stream.set_write_timeout(None)?;
+-        self.socket_num = get_socket_num(&stream);
+-        self.low_level_transport = Some(LowLevelTransport::Tcp(stream));
+-        if address.protocol() == "tcps" {
+-            self.negotiate_tls(address.host(), config)?;
++        if !address.protocol().eq_ignore_ascii_case("tcps") {
++            return Err(Error::tls_required());
+         }
+-        Ok(())
++        self.low_level_transport = Some(LowLevelTransport::Tcp(stream));
++        self.set_timeout(None)?;
++        self.negotiate_tls(tls)
+     }
+ 
+     /// Returns the read timeout associated with the transport.
+-    pub(crate) fn get_read_timeout(
+-        &self,
+-    ) -> Result<Option<std::time::Duration>, Error> {
++    pub(crate) fn get_read_timeout(&self) -> Result<Option<Duration>, Error> {
+         self.low_level_transport
+             .as_ref()
+             .ok_or_else(Error::not_connected)
+-            .and_then(|t| t.get_read_timeout())
++            .map(|t| t.get_read_timeout())
+     }
+ 
+     /// Negotiates TLS on the connection.
+     pub(crate) fn negotiate_tls(
+         &mut self,
+-        server_name: &str,
+-        config: &Config,
++        tls: &TlsSetup,
+     ) -> Result<(), Error> {
+-        if self.print_packets {
+-            self.op_num += 1;
+-            let header = self.get_op_header("Negotiate TLS");
+-            println!("{}\n", header);
+-        }
+-        let low_level_transport = self.low_level_transport.take().unwrap();
++        let low_level_transport = self
++            .low_level_transport
++            .take()
++            .ok_or_else(Error::not_connected)?;
+         self.low_level_transport =
+-            Some(low_level_transport.negotiate_tls(server_name, config)?);
++            Some(low_level_transport.negotiate_tls(tls)?);
+         Ok(())
+     }
+ 
+@@ -379,15 +335,12 @@
+     pub(crate) fn new() -> Self {
+         Self {
+             low_level_transport: None,
+-            socket_num: String::new(),
+             max_packet_size: 0,
+             read_buf: Vec::new(),
+             write_buf: Vec::new(),
+             residual_bytes: 0,
+             last_packet_bytes: 0,
+             full_packet_size: false,
+-            print_packets: env::var_os("RSO_DEBUG_PACKETS").is_some(),
+-            op_num: 0,
+         }
+     }
+ 
+@@ -398,10 +351,10 @@
+             let start_pos = self.last_packet_bytes;
+             let end_pos = self.last_packet_bytes + self.residual_bytes;
+             self.read_buf.copy_within(start_pos..end_pos, 0);
+-            self.last_packet_bytes = 0;
+         }
++        self.last_packet_bytes = 0;
+         loop {
+-            if let Some(packet) = self.extract_packet() {
++            if let Some(packet) = self.extract_packet()? {
+                 return Ok(packet);
+             }
+             let num_bytes = self.read_packet()?;
+@@ -471,11 +424,11 @@
+ 
+     /// Sets the read and write timeouts for the transport.
+     pub(crate) fn set_timeout(
+-        &self,
+-        duration: Option<std::time::Duration>,
++        &mut self,
++        duration: Option<Duration>,
+     ) -> Result<(), Error> {
+         self.low_level_transport
+-            .as_ref()
++            .as_mut()
+             .ok_or_else(Error::not_connected)
+             .and_then(|t| t.set_timeout(duration))
+     }
+@@ -486,122 +439,31 @@
+         self.full_packet_size = true;
+     }
+ 
+-    /// Returns whether this transport is currently wrapped in TLS.
+-    pub(crate) fn uses_tls(&self) -> bool {
+-        matches!(self.low_level_transport, Some(LowLevelTransport::Tls(_)))
+-    }
+-}
+-
+-impl CustomClientCertResolver {
+-    /// Creates a new empty structure and returns it.
+-    fn new() -> Self {
+-        Self {
+-            provider: CryptoProvider::get_default().cloned().unwrap_or_else(
+-                || Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+-            ),
+-            key: None,
+-            root_store: Some(rustls::RootCertStore {
+-                roots: webpki_roots::TLS_SERVER_ROOTS.into(),
+-            }),
+-        }
+-    }
+-
+-    /// Returns the TLS configuration to use when connecting to the database.
+-    fn get_tls_config(mut self) -> Result<TlsClientConfig, Error> {
+-        let root_store = self.root_store.take().unwrap();
+-        Ok(TlsClientConfig::builder_with_provider(self.provider.clone())
+-            .with_safe_default_protocol_versions()?
+-            .with_root_certificates(root_store)
+-            .with_client_cert_resolver(Arc::new(self)))
+-    }
+-
+-    /// Populates the certified key with the contents of the wallet defined in
+-    /// the configuration, if one was defined. If the wallet does not contain a
+-    /// private key, then the certificates that are contained in the wallet are
+-    /// returned directly and used as part of the certificate roots used to
+-    /// validate the server certificate instead.
+-    fn populate(
+-        &mut self,
+-        wallet_location: &str,
+-        wallet_password: Vec<u8>,
+-    ) -> Result<(), Error> {
+-        let file_name = Path::new(wallet_location).join("ewallet.pem");
+-        let contents = fs::read_to_string(&file_name).map_err(|e| {
+-            Error::wallet_missing(e, file_name.display().to_string())
+-        })?;
+-
+-        // retrieve any certificates
+-        let mut certs: Vec<CertificateDer> = Vec::new();
+-        for result in CertificateDer::pem_slice_iter(contents.as_bytes()) {
+-            certs.push(result?);
+-        }
+-
+-        // if an encrypted private key is found, the pkcs8 crate is
+-        // required to decrypt it using the wallet password
+-        let mut private_key: Option<PrivateKeyDer> = None;
+-        if let Some(start_pos) =
+-            contents.find(PEM_ENCRYPTED_PRIVATE_KEY_HEADER)
+-            && let Some(end_pos) =
+-                contents.find(PEM_ENCRYPTED_PRIVATE_KEY_FOOTER)
+-        {
+-            let part = &contents
+-                [start_pos..end_pos + PEM_ENCRYPTED_PRIVATE_KEY_FOOTER.len()];
+-            let (_label, doc) = pkcs8::SecretDocument::from_pem(part)
+-                .map_err(|e| {
+-                    Error::wallet_private_key_invalid(e.to_string())
+-                })?;
+-            let decrypted_key =
+-                pkcs8::SecretDocument::from_pkcs8_encrypted_der(
+-                    doc.as_bytes(),
+-                    wallet_password,
+-                )
+-                .map_err(|e| {
+-                    Error::wallet_password_missing_or_invalid(
+-                        file_name.display().to_string(),
+-                        e.to_string(),
+-                    )
+-                })?;
+-            private_key = Some(PrivateKeyDer::Pkcs8(
+-                decrypted_key.as_bytes().to_vec().into(),
+-            ));
+-
+-        // for the unencrypted private key, the rustls crate can be used
+-        } else if contents.contains(PEM_UNENCRYPTED_PRIVATE_KEY_HEADER) {
+-            private_key = Some(
+-                PrivateKeyDer::from_pem_slice(contents.as_bytes()).map_err(
+-                    |e| Error::wallet_private_key_invalid(e.to_string()),
+-                )?,
+-            );
+-        }
+-
+-        // if a private key was found, setup the certified key to pass to the
+-        // server
+-        if let Some(key) = private_key {
+-            let signing_key =
+-                self.provider.key_provider.load_private_key(key)?;
+-            self.key = Some(Arc::new(CertifiedKey::new(certs, signing_key)));
+-        } else {
+-            let root_store: &mut rustls::RootCertStore =
+-                self.root_store.as_mut().unwrap();
+-            for cert in &certs {
+-                root_store.add(cert.clone())?;
++    /// AGETTALK patch (O2): the session must be TLS 1.3 (completed handshake).
++    pub(crate) fn check_tls13(&self) -> Result<(), Error> {
++        match &self.low_level_transport {
++            Some(LowLevelTransport::Tls(s))
++                if !s.conn.is_handshaking()
++                    && s.conn.protocol_version()
++                        == Some(rustls::ProtocolVersion::TLSv1_3) =>
++            {
++                Ok(())
+             }
++            _ => Err(Error::tls_required()),
+         }
+-
+-        Ok(())
+     }
+-}
+ 
+-impl rustls::client::ResolvesClientCert for CustomClientCertResolver {
+-    fn resolve(
+-        &self,
+-        _acceptable_issuers: &[&[u8]],
+-        _sigschemes: &[rustls::SignatureScheme],
+-    ) -> Option<Arc<CertifiedKey>> {
+-        self.key.clone()
++    /// Returns whether this transport is currently wrapped in TLS.
++    pub(crate) fn uses_tls(&self) -> bool {
++        matches!(self.low_level_transport, Some(LowLevelTransport::Tls(_)))
+     }
+ 
+-    fn has_certs(&self) -> bool {
+-        self.key.is_some()
++    /// AGETTALK patch (O3): zeroes the packet write buffer (its whole
++    /// allocation) once authentication is over. It held the authentication
++    /// packets.
++    pub(crate) fn wipe_write_buffer(&mut self) {
++        let cap = self.write_buf.capacity();
++        self.write_buf.zeroize();
++        self.write_buf.reserve_exact(cap);
+     }
+ }
+diff -ruN -x tests -x examples -x bin -x Cargo.lock -x .github -x .gitignore -x .gitattributes -x .cargo-ok -x .cargo_vcs_info.json -x AGETTALK_PATCHES.md -x AGETTALK_PATCHES.diff a/src/vector.rs b/src/vector.rs
+--- a/src/vector.rs	2026-12-03 09:11:13.731728800 +0900
++++ b/src/vector.rs	2026-12-03 08:58:00.000000000 +0900
+@@ -102,14 +102,14 @@
+             VectorStorageFormat::Float32 => {
+                 let mut values = Vec::with_capacity(num_elements);
+                 for _ in 0..num_elements {
+-                    values.push(f32::from_buf(buf.read_bytes(4)?));
++                    values.push(f32::from_buf(buf.read_bytes(4)?)?);
+                 }
+                 Ok(Self::Float32(values))
+             }
+             VectorStorageFormat::Float64 => {
+                 let mut values = Vec::with_capacity(num_elements);
+                 for _ in 0..num_elements {
+-                    values.push(f64::from_buf(buf.read_bytes(8)?));
++                    values.push(f64::from_buf(buf.read_bytes(8)?)?);
+                 }
+                 Ok(Self::Float64(values))
+             }

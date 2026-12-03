@@ -1,0 +1,436 @@
+package io.initl.agettalk.security
+
+import java.io.File
+import java.io.IOException
+import java.security.KeyPair
+import java.security.PrivateKey
+import java.security.Signature
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+/** Key and record lifecycle, using software keys that stand in for Keystore. */
+class CredentialManagerTest {
+    @get:Rule
+    val folder = TemporaryFolder()
+
+    private class FakeKeys : DeviceKeys {
+        val pairs = LinkedHashMap<String, KeyPair>()
+        var level = KeySecurityLevel.TRUSTED_ENVIRONMENT
+        var failDelete = false
+        var crashOnDelete = false
+        var onGenerate = {}
+
+        override fun aliases() = pairs.keys.toList()
+
+        override fun generate(alias: String) {
+            check(alias !in pairs)
+            onGenerate()
+            pairs[alias] = TestPki.ecKey()
+        }
+
+        override fun info(alias: String) =
+            pairs[alias]?.let { DeviceKeyInfo(it.public.encoded, level) }
+
+        override fun privateKey(alias: String): PrivateKey =
+            pairs[alias]?.private ?: fail(ErrorCodes.KEY_MISSING)
+
+        override fun signSha256(alias: String, message: ByteArray): ByteArray =
+            Signature.getInstance("SHA256withECDSA").run {
+                initSign(privateKey(alias))
+                update(message)
+                sign()
+            }
+
+        override fun delete(alias: String) {
+            if (failDelete) fail(ErrorCodes.KEY_FAILURE)
+            if (crashOnDelete) throw SimulatedCrash()
+            pairs.remove(alias)
+        }
+    }
+
+    /** Not an Exception, so no cleanup code can handle it. */
+    private class SimulatedCrash : Error()
+
+    private val keys = FakeKeys()
+    private val synced = mutableListOf<File>()
+    private var failSync = false
+    private val ca = TestPki.authority()
+    private val bridge = UUID.randomUUID().toString()
+    private val pin = newPin()
+    private val endpoint = "wss://192.168.0.10:18443/v1/ws"
+    private lateinit var dir: File
+    private lateinit var manager: CredentialManager
+
+    @Before
+    fun setUp() {
+        dir = File(folder.root, "credentials")
+        manager = newManager()
+    }
+
+    private fun newStore() = CredentialStore(dir) {
+        synced += it
+        if (failSync) throw IOException("sync")
+    }
+
+    private fun newManager() = CredentialManager(keys, newStore())
+
+    private fun newPin() = SpkiPin.parse(SpkiPin.fingerprintOf(TestPki.ecKey().public.encoded))
+
+    private fun newAlias(bridgeId: String = bridge) =
+        KeyAliases.prefixFor(bridgeId) + UUID.randomUUID().toString().replace("-", "")
+
+    private fun codeOf(block: () -> Unit): String =
+        assertThrows(BridgeSecurityException::class.java) { block() }.code
+
+    private fun commit(
+        alias: String,
+        usePin: SpkiPin = pin,
+        certKeyAlias: String = alias,
+        bridgeId: String = bridge,
+    ) {
+        val deviceId = UUID.randomUUID().toString()
+        val cert =
+            TestPki.deviceCertificate(ca, keys.pairs.getValue(certKeyAlias).public, deviceId)
+        manager.commit(
+            bridgeId, alias, usePin, deviceId, endpoint, cert.encoded, ca.certificate.encoded,
+        )
+    }
+
+    private fun pair(bridgeId: String = bridge): String =
+        newAlias(bridgeId).also {
+            manager.ensureKey(it)
+            commit(it, bridgeId = bridgeId)
+        }
+
+    @Test
+    fun listReturnsReadableRecordsInBridgeOrder() {
+        assertTrue(manager.list().isEmpty())
+        val other = UUID.randomUUID().toString()
+        pair()
+        pair(other)
+        // A damaged record and a stray file are skipped.
+        File(dir, "${UUID.randomUUID()}.cred").writeText("garbage")
+        File(dir, "notes.txt").writeText("x")
+        val listed = manager.list()
+        assertEquals(listOf(bridge, other).sorted(), listed.map { it.bridgeId })
+        assertTrue(listed.all { KeyAliases.isUuid(it.deviceId) })
+    }
+
+    @Test
+    fun newManagerReadsTheStoredCredential() {
+        val alias = pair()
+        manager = newManager()
+        val record = manager.get(bridge)!!
+        assertEquals(alias, record.keyAlias)
+        assertEquals(endpoint, record.serviceEndpoint)
+        assertTrue(record.pin.sameAs(pin))
+        val identity = manager.identityFor(alias, pin)
+        assertEquals(bridge, identity.bridgeId)
+        assertArrayEquals(
+            keys.pairs.getValue(alias).public.encoded,
+            identity.certificate.publicKey.encoded,
+        )
+    }
+
+    @Test
+    fun softwareKeysAreRefusedAndRemoved() {
+        for (level in listOf(KeySecurityLevel.SOFTWARE, KeySecurityLevel.UNKNOWN)) {
+            keys.level = level
+            assertEquals(
+                ErrorCodes.KEY_NOT_HARDWARE_BACKED,
+                codeOf { manager.ensureKey(newAlias()) },
+            )
+            assertTrue(keys.pairs.isEmpty())
+        }
+        // A key that stops being reported as hardware-backed can no longer be used.
+        keys.level = KeySecurityLevel.STRONGBOX
+        val alias = pair()
+        keys.level = KeySecurityLevel.SOFTWARE
+        val refused = ErrorCodes.KEY_NOT_HARDWARE_BACKED
+        assertEquals(refused, codeOf { manager.identityFor(alias, pin) })
+        assertEquals(refused, codeOf { manager.createCsr(alias) })
+    }
+
+    @Test
+    fun ensureKeyReturnsTheExistingKey() {
+        val alias = newAlias()
+        assertArrayEquals(manager.ensureKey(alias).spki, manager.ensureKey(alias).spki)
+        assertEquals(1, keys.pairs.size)
+    }
+
+    @Test
+    fun certificateForAnotherKeyKeepsTheWorkingKey() {
+        val active = pair()
+        val candidate = newAlias()
+        manager.ensureKey(candidate)
+
+        // The certificate was issued for a different key.
+        assertEquals(
+            ErrorCodes.CERT_KEY_MISMATCH,
+            codeOf { commit(candidate, certKeyAlias = active) },
+        )
+        manager.discard(candidate)
+        assertEquals(setOf(active), keys.pairs.keys)
+        assertEquals(active, manager.get(bridge)!!.keyAlias)
+        assertNotNull(manager.identityFor(active, pin))
+    }
+
+    @Test
+    fun failedTemporaryFileWriteKeepsTheWorkingKey() {
+        val active = pair()
+        val candidate = newAlias()
+        manager.ensureKey(candidate)
+        // A directory in place of the temporary file makes the write fail.
+        val blocker = File(dir, "$bridge.tmp")
+        assertTrue(blocker.mkdir() && File(blocker, "x").createNewFile())
+
+        assertEquals(ErrorCodes.CREDENTIAL_STORAGE, codeOf { commit(candidate) })
+        assertEquals(active, manager.get(bridge)!!.keyAlias)
+        assertNotNull(manager.identityFor(active, pin))
+    }
+
+    @Test
+    fun successfulRePairingReplacesTheKeyAndOldAliasStopsWorking() {
+        val old = pair()
+        val new = pair()
+        assertEquals(setOf(new), keys.pairs.keys)
+        assertEquals(new, manager.get(bridge)!!.keyAlias)
+        assertEquals(ErrorCodes.CREDENTIAL_MISSING, codeOf { manager.identityFor(old, pin) })
+    }
+
+    @Test
+    fun failedCleanupAfterCommitIsNotAPairingFailure() {
+        val old = pair()
+        val new = newAlias()
+        manager.ensureKey(new)
+        keys.failDelete = true
+        commit(new)
+        assertEquals(new, manager.get(bridge)!!.keyAlias)
+        assertTrue(old in keys.pairs)
+
+        // The next pairing attempt cleans up the leftover key but not the active one.
+        keys.failDelete = false
+        val next = newAlias()
+        manager.ensureKey(next)
+        assertEquals(setOf(new, next), keys.pairs.keys)
+    }
+
+    @Test
+    fun discardNeverDeletesAnActiveKey() {
+        val active = pair()
+        manager.discard(active)
+        assertNotNull(manager.identityFor(active, pin))
+    }
+
+    @Test
+    fun differentPinForAKnownBridgeNeedsExplicitRemoval() {
+        val active = pair()
+        val candidate = newAlias()
+        manager.ensureKey(candidate)
+        val otherPin = newPin()
+        val conflict = ErrorCodes.CREDENTIAL_PIN_CONFLICT
+        assertEquals(conflict, codeOf { commit(candidate, usePin = otherPin) })
+        assertEquals(conflict, codeOf { manager.identityFor(active, otherPin) })
+        assertEquals(active, manager.get(bridge)!!.keyAlias)
+
+        manager.remove(bridge)
+        assertNull(manager.get(bridge))
+        assertTrue(keys.pairs.isEmpty())
+        manager.ensureKey(candidate)
+        commit(candidate, usePin = otherPin)
+        assertTrue(manager.get(bridge)!!.pin.sameAs(otherPin))
+    }
+
+    @Test
+    fun commitAndRemoveStayWithinOneBridge() {
+        val otherBridge = UUID.randomUUID().toString()
+        val other = pair(otherBridge)
+        val candidate = newAlias()
+        manager.ensureKey(candidate)
+        // An alias of one bridge cannot be committed for another.
+        assertEquals(
+            ErrorCodes.INVALID_ARGUMENT,
+            codeOf { commit(candidate, bridgeId = otherBridge) },
+        )
+        manager.remove(bridge)
+        assertNotNull(manager.identityFor(other, pin))
+    }
+
+    @Test
+    fun damagedRecordIsAnErrorAndCanBeRemoved() {
+        val active = pair()
+        val file = File(dir, "$bridge.cred")
+        val original = file.readText()
+        val damaged = listOf(
+            "", "garbage", original + "x", original.replace("wss://", "ws://"),
+            original.replace(bridge, UUID.randomUUID().toString()),
+            original.replace(pin.text, "sha256:short"),
+        )
+        for (text in damaged) {
+            file.writeText(text)
+            assertEquals(ErrorCodes.CREDENTIAL_CORRUPT, codeOf { manager.get(bridge) })
+            // Nothing may be cleaned up when it is unclear which key is active.
+            assertEquals(ErrorCodes.CREDENTIAL_CORRUPT, codeOf { manager.ensureKey(newAlias()) })
+            assertEquals(ErrorCodes.CREDENTIAL_CORRUPT, codeOf { manager.discard(active) })
+            assertEquals(setOf(active), keys.pairs.keys)
+        }
+        manager.remove(bridge)
+        assertNull(manager.get(bridge))
+        assertTrue(keys.pairs.isEmpty())
+    }
+
+    /** Security review S7 #7: `credential.delete` also deletes the bridge's approval keys. */
+    @Test
+    fun removeAlsoDeletesTheBridgesApprovalKeys() {
+        val deleted = mutableListOf<String>()
+        var failApproval = false
+        manager = CredentialManager(keys, newStore(), approvalKeys = {
+            if (failApproval) fail(ErrorCodes.KEY_FAILURE)
+            deleted += it
+        })
+        pair()
+        failApproval = true
+        assertEquals(ErrorCodes.KEY_FAILURE, codeOf { manager.remove(bridge) })
+        // Not finished: the record stays, so the removal can be retried.
+        assertNotNull(manager.get(bridge))
+        failApproval = false
+        manager.remove(bridge)
+        assertEquals(listOf(bridge), deleted)
+        assertNull(manager.get(bridge))
+    }
+
+    @Test
+    fun lostActiveKeyIsNotSilentlyRecreated() {
+        val active = pair()
+        keys.pairs.remove(active)
+        assertEquals(ErrorCodes.KEY_MISSING, codeOf { manager.identityFor(active, pin) })
+        assertEquals(ErrorCodes.KEY_MISSING, codeOf { manager.ensureKey(active) })
+        assertTrue(keys.pairs.isEmpty())
+    }
+
+    @Test
+    fun expiredCertificateIsNotUsed() {
+        val alias = pair()
+        val later = System.currentTimeMillis() + 91L * 24 * 60 * 60_000
+        val future = CredentialManager(keys, newStore()) { later }
+        assertEquals(ErrorCodes.CERT_EXPIRED, codeOf { future.identityFor(alias, pin) })
+    }
+
+    @Test
+    fun arbitraryAliasesAndBridgeIdsAreRejected() {
+        val bad = listOf(
+            "", "x", "agettalk.device.$bridge", newAlias().uppercase(), newAlias() + "0",
+            "agettalk.device.../../x." + "0".repeat(32),
+        )
+        for (alias in bad) {
+            val invalid = ErrorCodes.INVALID_ARGUMENT
+            assertEquals(invalid, codeOf { manager.ensureKey(alias) })
+            assertEquals(invalid, codeOf { manager.createCsr(alias) })
+            assertEquals(invalid, codeOf { manager.discard(alias) })
+        }
+        for (id in listOf("", "..", "../x", bridge.uppercase() + "x")) {
+            assertEquals(ErrorCodes.INVALID_ARGUMENT, codeOf { manager.get(id) })
+            assertEquals(ErrorCodes.INVALID_ARGUMENT, codeOf { manager.remove(id) })
+        }
+    }
+
+    @Test
+    fun crashBetweenRecordWriteAndOldKeyDeletionKeepsTheNewCredential() {
+        val old = pair()
+        val new = newAlias()
+        manager.ensureKey(new)
+        keys.crashOnDelete = true
+        assertThrows(SimulatedCrash::class.java) { commit(new) }
+
+        // "Restart": same keys and files, new objects.
+        keys.crashOnDelete = false
+        manager = newManager()
+        assertEquals(setOf(old, new), keys.pairs.keys)
+        assertEquals(new, manager.get(bridge)!!.keyAlias)
+        assertNotNull(manager.identityFor(new, pin))
+        assertEquals(ErrorCodes.CREDENTIAL_MISSING, codeOf { manager.identityFor(old, pin) })
+
+        val next = newAlias()
+        manager.ensureKey(next)
+        assertEquals(setOf(new, next), keys.pairs.keys)
+    }
+
+    @Test
+    fun directoryIsSyncedBeforeTheOldKeyIsDeleted() {
+        val old = pair()
+        // The directory itself was new the first time, so its parent is synced too.
+        assertEquals(listOf(dir, dir.parentFile), synced)
+
+        synced.clear()
+        failSync = true
+        val new = pair()
+        assertEquals(listOf(dir), synced)
+        assertEquals(new, manager.get(bridge)!!.keyAlias)
+        // The old record could come back after a power loss, so its key must still exist.
+        assertEquals(setOf(old, new), keys.pairs.keys)
+    }
+
+    @Test
+    fun allManagersInTheProcessShareOneLock() {
+        val generating = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        keys.onGenerate = {
+            generating.countDown()
+            release.await(20, TimeUnit.SECONDS)
+        }
+        val other = newManager()
+        val first = thread { manager.ensureKey(newAlias()) }
+        assertTrue(generating.await(20, TimeUnit.SECONDS))
+        val second = thread {
+            other.get(bridge)
+            done.countDown()
+        }
+        try {
+            assertFalse(done.await(300, TimeUnit.MILLISECONDS))
+        } finally {
+            release.countDown()
+        }
+        assertTrue(done.await(20, TimeUnit.SECONDS))
+        first.join()
+        second.join()
+    }
+
+    /** Covers which connections are picked. Closing them needs Flutter, so it is not covered. */
+    @Test
+    fun retiringSelectsOnlyOldIdentitiesInEveryEngine() {
+        val old = newAlias()
+        val new = newAlias()
+        val other = newAlias(UUID.randomUUID().toString())
+        val closed = List(2) { mutableListOf<String>() }
+        val engines = closed.map { list ->
+            RetiredIdentities.Listener { isRetired ->
+                list += listOf(old, new, other).filter(isRetired)
+            }
+        }
+        engines.forEach(RetiredIdentities::register)
+        try {
+            RetiredIdentities.retire(bridge, new)
+            assertEquals(List(2) { listOf(old) }, closed.map { it.toList() })
+            RetiredIdentities.unregister(engines[1])
+            RetiredIdentities.retire(bridge, null)
+            assertEquals(listOf(old, old, new), closed[0])
+            assertEquals(listOf(old), closed[1])
+        } finally {
+            engines.forEach(RetiredIdentities::unregister)
+        }
+    }
+}

@@ -1,0 +1,104 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:agettalk/dev/server_frames.dart';
+import 'package:agettalk/security/pinned_tls_connector.dart';
+import 'package:agettalk/security/security_exception.dart';
+import 'package:agettalk/session/bridge_session.dart';
+
+const fbBridgeId = '00000000-0000-4000-8000-000000000001';
+const fbDeviceId = '6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b';
+
+/// 시험이 직접 조종하는 Bridge 연결. 보낸 프레임을 기록하고, 서버 이벤트는 [event] 로 넣는다.
+class FakeConnection implements PinnedConnection {
+  final StreamController<String> _in = StreamController<String>();
+  final List<String> rawSent = [];
+  final List<Map<String, Object?>> sent = [];
+  bool closed = false;
+
+  @override
+  String get verifiedServerKeyFingerprint =>
+      'sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+
+  @override
+  Stream<String> get incomingFrames => _in.stream;
+
+  void push(String frame) => _in.add(frame);
+
+  void event(
+    String type,
+    Map<String, Object?> payload, {
+    String? roomId,
+    String? crid,
+  }) => push(serverFrame(type, payload, roomId: roomId, clientRequestId: crid));
+
+  @override
+  void sendFrame(String frame) {
+    if (closed) throw StateError('closed');
+    rawSent.add(frame);
+    sent.add(jsonDecode(frame) as Map<String, Object?>);
+  }
+
+  List<Map<String, Object?>> ofType(String type) =>
+      sent.where((m) => m['type'] == type).toList();
+
+  Map<String, Object?> last(String type) => ofType(type).last;
+
+  String crid(Map<String, Object?> m) => m['clientRequestId']! as String;
+
+  Map<String, Object?> payload(Map<String, Object?> m) =>
+      m['payload']! as Map<String, Object?>;
+
+  List<String> get types => [for (final m in sent) m['type']! as String];
+
+  /// 네트워크가 끊긴 것처럼 끝낸다.
+  void drop() {
+    if (closed) return;
+    closed = true;
+    _in.addError(const BridgeSecurityException(SecurityErrorCodes.netFailure));
+    unawaited(_in.close());
+  }
+
+  @override
+  Future<void> close([int? closeCode]) async {
+    if (closed) return;
+    closed = true;
+    await _in.close();
+  }
+}
+
+class FakeConnector implements BridgeConnector {
+  FakeConnector({this.bridgeId = fbBridgeId, this.deviceId = fbDeviceId});
+
+  final String bridgeId;
+  final String deviceId;
+  final List<FakeConnection> opened = [];
+
+  FakeConnection get current => opened.last;
+
+  @override
+  Future<PinnedConnection> open() async {
+    final c = FakeConnection()
+      ..push(helloFrame(bridgeId: bridgeId, deviceId: deviceId));
+    opened.add(c);
+    return c;
+  }
+}
+
+Map<String, Object?> roomStatePayload({
+  String roomId = 'room-1',
+  String kind = 'ssh',
+  String state = 'none',
+  String profileId = 'prof-1',
+  Map<String, Object?>? follow,
+}) => {
+  'v': 1,
+  'roomId': roomId,
+  'kind': kind,
+  'name': 'app-server',
+  'envLabel': 'prod',
+  'profileId': profileId,
+  'target': 'support@host.example:22',
+  'state': state,
+  'follow': ?follow,
+};

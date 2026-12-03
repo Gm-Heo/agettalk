@@ -1,0 +1,23 @@
+[package]
+name = "admin-view"
+description = "AGETTALK PC admin GUI view-model: every display decision, without egui (docs/design/admin-gui.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+# No egui (design section 9, slice G1). bridge-rooms only for its profile rules, so that the
+# profile form is checked exactly as the daemon checks it (no copy of the rules here).
+[dependencies]
+bridge-admin.workspace = true
+bridge-rooms = { path = "../bridge-rooms" }
+zeroize.workspace = true
+
+[dev-dependencies]
+# Only to build state replies with values that the server helpers can't make (unknown labels).
+serde_json.workspace = true
+
+[lints]
+workspace = true

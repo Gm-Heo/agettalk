@@ -1,0 +1,63 @@
+[package]
+name = "bridge-daemon"
+description = "AGETTALK Bridge daemon (service + pairing listeners)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "agettalk-bridge"
+path = "src/main.rs"
+
+[features]
+# Test-only access to internals and fault injection. Never enabled in a normal build; a release
+# build with it fails to compile (guard in src/lib.rs, so `cargo test --release` does not work).
+test-hooks = ["bridge-storage/test-hooks", "bridge-security/test-hooks"]
+
+[dependencies]
+bridge-admin.workspace = true
+bridge-protocol.workspace = true
+bridge-security.workspace = true
+bridge-storage.workspace = true
+# The room core (profiles, ACL, challenges) and the SSH adapter's host-key trait and key check
+# (slice S5). Workspace crates only.
+bridge-rooms = { path = "../bridge-rooms" }
+bridge-remote = { path = "../bridge-remote" }
+tokio.workspace = true
+tokio-util.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+bridge-daemon = { path = ".", features = ["test-hooks"] }
+# Test-only constructors for `ForceExpectation` and `ForceRecord`, for the force gate's tests.
+bridge-admin = { workspace = true, features = ["test-support"] }
+# Paused time. It adds no package.
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+rcgen.workspace = true
+# The in-test SSH server (with SFTP and direct-tcpip) and the fake MySQL server of the
+# end-to-end room tests (tests/rooms_live.rs). Workspace crates already in the lock file.
+russh.workspace = true
+russh-sftp.workspace = true
+ring.workspace = true
+rustls.workspace = true
+
+[lints]
+workspace = true

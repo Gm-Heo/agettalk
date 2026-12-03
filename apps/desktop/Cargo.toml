@@ -1,0 +1,36 @@
+[package]
+name = "agettalk-desktop"
+description = "AGETTALK PC admin GUI (docs/design/admin-gui.md): attaches to a running Bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+# The GUI needs a newer toolchain than the core crates (design A14 and section 8).
+rust-version = "1.95"
+
+[[bin]]
+name = "agettalk-desktop"
+path = "src/main.rs"
+
+[dependencies]
+admin-view = { path = "../../crates/admin-view" }
+bridge-admin.workspace = true
+# Each worker runs its own current-thread runtime (design section 2).
+tokio.workspace = true
+# Pinned here, not in the root, because only the GUI uses them. Approved downloads (section 8).
+# No egui_kittest, egui_extras, rfd, arboard or tray-icon.
+eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "glow", "default_fonts"] }
+# For the pairing QR (slice G5). Drawn as shapes, never as an image.
+qrcode = { version = "=0.15.0", default-features = false }
+
+# Only the message box shown when no Korean font can be loaded (design section 6).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+# Paused time for the worker tests.
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

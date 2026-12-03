@@ -1,0 +1,27 @@
+[package]
+name = "bridge-pty"
+description = "AGETTALK PTY session wrapper and terminal output converter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+portable-pty.workspace = true
+vt100.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true
+
+# Test fixture: a tiny deterministic CLI used by the PTY integration tests.
+[[bin]]
+name = "agettalk-pty-fixture"
+path = "src/bin/pty_fixture.rs"
+test = false

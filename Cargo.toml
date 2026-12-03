@@ -1,0 +1,126 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/bridge-protocol",
+    "crates/bridge-security",
+    "crates/bridge-storage",
+    "crates/bridge-pty",
+    "crates/bridge-rooms",
+    "crates/bridge-remote",
+    "crates/bridge-admin",
+    "crates/bridge-daemon",
+    "crates/admin-view",
+    "crates/bridge-admin-cli",
+    "apps/desktop",
+]
+# A plain `cargo build` or `cargo test` builds only these, not the GUI: egui is heavy. Build the
+# GUI with `-p agettalk-desktop` (docs/design/admin-gui.md section 8).
+default-members = [
+    "crates/bridge-protocol",
+    "crates/bridge-security",
+    "crates/bridge-storage",
+    "crates/bridge-pty",
+    "crates/bridge-rooms",
+    "crates/bridge-remote",
+    "crates/bridge-admin",
+    "crates/bridge-daemon",
+    "crates/admin-view",
+    "crates/bridge-admin-cli",
+]
+exclude = ["third_party"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Gm-Heo/agettalk"
+publish = false
+rust-version = "1.89"
+
+# All versions pinned exactly (=). Cargo.lock is committed. Update deliberately after
+# reviewing advisories (cargo audit) - see docs/security/SECURITY_REQUIREMENTS.md.
+[workspace.dependencies]
+bridge-protocol = { path = "crates/bridge-protocol" }
+bridge-security = { path = "crates/bridge-security" }
+bridge-storage = { path = "crates/bridge-storage" }
+bridge-admin = { path = "crates/bridge-admin" }
+
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+uuid = { version = "=1.26.1", features = ["v4"] }
+thiserror = "=2.0.21"
+time = { version = "=0.3.47", features = ["formatting", "parsing", "macros"] }
+base64 = "=0.23.1"
+hex = "=0.4.3"
+sha2 = "=0.11.0"
+subtle = "=2.6.1"
+getrandom = "=0.4.3"
+zeroize = "=1.9.2"
+ed25519-dalek = "=3.0.0"
+# TLS: ring provider only, no tls12 feature => rustls is compiled TLS 1.3-only.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "logging"] }
+rcgen = { version = "=0.14.7", default-features = false, features = ["ring", "pem", "x509-parser"] }
+x509-parser = { version = "=0.18.1", features = ["verify"] }
+# SQLCipher (see ADR-0004). Below 0.41 the bundled SQLite is affected by RUSTSEC-2026-0459;
+# 0.41+ needs Rust 1.89. On Windows this needs the patched libsqlite3-sys below.
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled-sqlcipher"] }
+ring = "=0.17.14"
+portable-pty = "=0.9.0"
+vt100 = "=0.18.1"
+tokio = { version = "=1.54.1", features = ["full"] }
+tokio-util = "=0.7.20"
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "logging"] }
+axum = { version = "=0.8.9", default-features = false, features = ["ws", "http1", "json", "tokio"] }
+hyper = { version = "=1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "=0.1.21", features = ["tokio", "service"] }
+tower = { version = "=0.5.3", features = ["util"] }
+tracing = "=0.1.44"
+tracing-subscriber = "=0.3.23"
+tokio-tungstenite = "=0.30.0"
+futures-util = "=0.3.34"
+# Features are chosen per crate.
+windows-sys = "=0.61.2"
+# SSH client, SFTP and tunnel (bridge-remote only, design ssh-db-rooms-and-mobile.md S3). ring backend,
+# no aws-lc-rs, no RSA, no zlib. 0.65.1+ carries the 2026 CVE fixes.
+russh = { version = "=0.65.4", default-features = false, features = ["ring"] }
+russh-sftp = "=4.0.0"
+# MySQL client (bridge-remote only, design ssh-db-rooms-and-mobile.md S4). rustls + ring, no tls12
+# feature (so rustls stays TLS 1.3-only across the build), no native-tls, no zlib C backend.
+# Vendored and patched: see [patch.crates-io] below.
+mysql_async = { version = "=0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring"] }
+# PostgreSQL client (bridge-remote only, owner decision 2026-12-02). No default features: no `runtime`,
+# so the driver never dials or resolves anything itself; the adapter hands it a checked TCP stream or
+# an SSH tunnel stream (`connect_raw`). TLS is our own rustls connector (TLS 1.3, profile anchor).
+# Vendored and patched: see [patch.crates-io] below.
+tokio-postgres = { version = "=0.7.18", default-features = false }
+# Oracle client (bridge-remote only, owner decision 2026-12-03, design ssh-db-rooms-and-mobile.md
+# "Oracle"). Synchronous thin driver, beta: pinned exactly. Vendored and patched (see
+# [patch.crates-io] below): caller-supplied stream only (no dialling, no redirects, no tnsnames),
+# TLS 1.3 with our rustls config (ring), 12C verifier only, password dropped after authentication.
+oracledb = { version = "=26.0.0-beta.6", default-features = false }
+
+# Same code as the published crate; only build.rs differs: on Windows, SQLCipher is compiled with
+# its own libtomcrypt provider instead of OpenSSL. NOTE: `cargo audit` does not check path crates
+# against crates.io advisories. Review third_party/libsqlite3-sys/AGETTALK_PATCH.md on updates.
+[patch.crates-io]
+libsqlite3-sys = { path = "third_party/libsqlite3-sys" }
+# mysql_async with AGETTALK patches: caller-supplied stream, password wiped after authentication,
+# redacted Debug. Review third_party/mysql_async/AGETTALK_PATCHES.md on updates (cargo audit does
+# not check path crates).
+mysql_async = { path = "third_party/mysql_async" }
+# tokio-postgres and postgres-protocol with AGETTALK patches: password taken out of `Config` and
+# zeroized after authentication, SCRAM-SHA-256 only (md5/cleartext/trust refused before anything is
+# sent), SCRAM intermediates zeroized, no SQL/parameter/notice text in logs. Review
+# third_party/tokio-postgres/AGETTALK_PATCHES.md on updates (cargo audit does not check path crates).
+tokio-postgres = { path = "third_party/tokio-postgres" }
+postgres-protocol = { path = "third_party/postgres-protocol" }
+# oracledb with AGETTALK patches O1-O8 (stream injection, TLS, password lifetime, no packet dump,
+# size caps). Review third_party/oracledb/AGETTALK_PATCHES.md on updates (cargo audit does not
+# check path crates).
+oracledb = { path = "third_party/oracledb" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,212 @@
+import 'package:flutter/material.dart';
+
+/// Bridge 가 폰에 보내기 전에 원격 텍스트에서 빼는 문자인지 (PROTOCOL §10.9, Rust
+/// `bridge-daemon/src/rooms/live.rs` 의 `keep` 와 같은 목록). `\n`·`\t` 는 여기 들지 않는다.
+///
+/// C0/C1 제어 문자와 DEL, 모든 `Cf`(양방향 표시·embedding·override·isolate, zero-width
+/// space·joiner, word joiner, 보이지 않는 연산자, BOM, soft hyphen, interlinear annotation,
+/// tag 문자 등), U+034F(combining grapheme joiner), U+2028/2029. 짝 없는 surrogate 도 뺀다.
+bool isHiddenRemoteChar(int r) {
+  if (r == 0x0A || r == 0x09) return false;
+  if (r < 0x20 || (r >= 0x7F && r <= 0x9F)) return true;
+  return r == 0x00AD ||
+      r == 0x034F ||
+      (r >= 0x0600 && r <= 0x0605) ||
+      r == 0x061C ||
+      r == 0x06DD ||
+      r == 0x070F ||
+      (r >= 0x0890 && r <= 0x0891) ||
+      r == 0x08E2 ||
+      r == 0x180E ||
+      (r >= 0x200B && r <= 0x200F) ||
+      (r >= 0x2028 && r <= 0x202E) ||
+      (r >= 0x2060 && r <= 0x2064) ||
+      (r >= 0x2066 && r <= 0x206F) ||
+      r == 0xFEFF ||
+      (r >= 0xFFF9 && r <= 0xFFFB) ||
+      r == 0x110BD ||
+      r == 0x110CD ||
+      (r >= 0x13430 && r <= 0x1343F) ||
+      (r >= 0x1BCA0 && r <= 0x1BCA3) ||
+      (r >= 0x1D173 && r <= 0x1D17A) ||
+      (r >= 0xE0000 && r <= 0xE007F) ||
+      (r >= 0xD800 && r <= 0xDFFF);
+}
+
+/// CLI·원격 텍스트를 화면용으로 정리한다 (서버 정제에 대한 심층 방어). Bridge 와 같은 규칙으로
+/// [isHiddenRemoteChar] 문자를 **뺀다**(§10.9). 승인 화면은 이 함수가 아니라 [revealHidden] 을
+/// 쓴다(서명할 원문과 1:1 이어야 하므로 지우지 않고 보이게 한다).
+String sanitizeCliText(String input) {
+  final out = StringBuffer();
+  for (final r in input.runes) {
+    if (!isHiddenRemoteChar(r)) out.writeCharCode(r);
+  }
+  return out.toString();
+}
+
+/// 한 줄 값(경로 등)을 복사·표시용으로: [sanitizeCliText] 에 더해 줄바꿈·탭도 뺀다. 붙여 넣은
+/// 경로가 셸에서 Enter 로 실행되지 않게 한다.
+String sanitizeSingleLine(String input) =>
+    sanitizeCliText(input).replaceAll(RegExp('[\n\t]'), '');
+
+/// 승인 화면·OS 프롬프트 공통의 "보이게 하기" 규칙 (iOS `ApprovalPrompt.reveal` 과 같다).
+///
+/// - `\n` → `↵` 다음 실제 줄바꿈.
+/// - [isHiddenRemoteChar] 문자와 `\t` → `⟨U+XXXX⟩` (대문자 hex, 최소 4자리).
+/// - 그 밖의 문자는 그대로.
+///
+/// 아무것도 지우지 않으므로 화면의 글자는 서명할 바이트와 1:1 로 대응한다.
+String revealHidden(String input) {
+  final out = StringBuffer();
+  for (final r in input.runes) {
+    if (r == 0x0A) {
+      out.write('↵\n');
+    } else if (r == 0x09 || isHiddenRemoteChar(r)) {
+      out.write('⟨U+${r.toRadixString(16).toUpperCase().padLeft(4, '0')}⟩');
+    } else {
+      out.writeCharCode(r);
+    }
+  }
+  return out.toString();
+}
+
+/// 화면에 그리는 한 줄의 최대 글자 수(UTF-16 단위). 넘으면 자르고 [lineCutMarker] 를 붙인다.
+const int maxDisplayLineChars = 4096;
+const String lineCutMarker = ' … [줄 잘림]';
+
+/// 각 줄을 [maxChars] 로 자른다(표시 전용, 원본은 바꾸지 않는다).
+String capDisplayLines(String text, {int maxChars = maxDisplayLineChars}) {
+  if (text.length <= maxChars) return text;
+  final lines = text.split('\n');
+  var changed = false;
+  for (var i = 0; i < lines.length; i++) {
+    if (lines[i].length > maxChars) {
+      lines[i] = capDisplayLine(lines[i], maxChars: maxChars);
+      changed = true;
+    }
+  }
+  return changed ? lines.join('\n') : text;
+}
+
+/// 한 줄을 [maxChars] 로 자른다. surrogate 쌍을 가르지 않는다.
+String capDisplayLine(String line, {int maxChars = maxDisplayLineChars}) {
+  if (line.length <= maxChars) return line;
+  var end = maxChars;
+  final u = line.codeUnitAt(end - 1);
+  if (u >= 0xD800 && u <= 0xDBFF) end--;
+  return '${line.substring(0, end)}$lineCutMarker';
+}
+
+/// 텍스트 조각: 일반 텍스트 또는 ``` 코드 블록.
+class CliSegment {
+  const CliSegment(this.text, {required this.isCode});
+  final String text;
+  final bool isCode;
+}
+
+/// 최소한의 안전 Markdown: ``` 펜스 코드 블록만 구분한다.
+/// 그 외 Markdown/HTML 은 해석하지 않고 문자 그대로 보여준다.
+List<CliSegment> splitCliSegments(String text) {
+  final segments = <CliSegment>[];
+  final lines = text.split('\n');
+  final buf = <String>[];
+  var inCode = false;
+  void flush() {
+    if (buf.isEmpty) return;
+    segments.add(CliSegment(buf.join('\n'), isCode: inCode));
+    buf.clear();
+  }
+
+  for (final line in lines) {
+    if (line.trimLeft().startsWith('```')) {
+      flush();
+      inCode = !inCode;
+      continue;
+    }
+    buf.add(line);
+  }
+  flush();
+  return segments;
+}
+
+/// CLI 출력 렌더러.
+///
+/// raw HTML 렌더링 없음, 링크 감지/자동 열기 없음 (URL 은 일반 문자열로 표시).
+/// 텍스트는 선택·복사만 가능하다.
+class SafeCliText extends StatelessWidget {
+  const SafeCliText(this.text, {super.key, this.style});
+
+  final String text;
+  final TextStyle? style;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final segments = splitCliSegments(sanitizeCliText(text));
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (final s in segments)
+          if (s.isCode)
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.symmetric(vertical: 4),
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: SelectableText(
+                s.text,
+                style: (style ?? const TextStyle()).copyWith(
+                  fontFamily: 'monospace',
+                  fontSize: 13,
+                ),
+              ),
+            )
+          else
+            SelectableText(s.text, style: style),
+      ],
+    );
+  }
+}
+
+/// 원격 텍스트를 글자 그대로 그린다 (S6b). [SafeCliText] 와 달리 ``` 펜스를 해석하지 않으므로
+/// 원문의 어떤 줄도 사라지지 않는다. 선택·복사 메뉴와 링크 감지가 없다(복사는 화면의 명시적
+/// 버튼으로만).
+class PlainRemoteText extends StatelessWidget {
+  const PlainRemoteText(
+    this.text, {
+    super.key,
+    this.style,
+    this.softWrap = true,
+    this.maxLines,
+  });
+
+  final String text;
+  final TextStyle? style;
+  final bool softWrap;
+  final int? maxLines;
+
+  @override
+  Widget build(BuildContext context) => Text(
+    sanitizeCliText(text),
+    style: style,
+    softWrap: softWrap,
+    maxLines: maxLines,
+    overflow: maxLines == null ? null : TextOverflow.ellipsis,
+  );
+}
+
+/// 승인 화면용: [revealHidden] 규칙으로 숨은 문자를 `⟨U+XXXX⟩` 로 보여 준다. 지우거나 자르지
+/// 않으며 항상 줄바꿈한다.
+class RevealedText extends StatelessWidget {
+  const RevealedText(this.text, {super.key, this.style});
+
+  final String text;
+  final TextStyle? style;
+
+  @override
+  Widget build(BuildContext context) =>
+      Text(revealHidden(text), style: style, softWrap: true);
+}

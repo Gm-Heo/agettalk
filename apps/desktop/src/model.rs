@@ -1,0 +1,695 @@
+//! The UI thread's state, without egui: the view-model, the shared `StateLog`, and what the
+//! workers reported. It turns worker events into view-model calls, and the view-model's
+//! intents into worker commands. **No I/O.**
+//!
+//! The owner's clicks arrive as [`UiAction`]s ([`Model::act`]). Only those can lead to a
+//! change; [`Model::apply`], [`Model::tick`] and [`Model::reads`] send reads at most.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use admin_view::abandon::{AbandonOffer, abandon_digits};
+use admin_view::app::AppVm;
+use admin_view::config::{ConfigList, ConfigLists, ConfigScreen};
+use admin_view::convert::{AbandonOutcome, ForceOutcome};
+use admin_view::convert::{ChangeOutcome, lock_outcome};
+use admin_view::dialog::Dialog;
+use admin_view::intent::{ChangeIntent, Intent};
+use bridge_admin::proto::{
+    AbandonWarning, ActionState, ConfigDone, ConfigSaved, Device, DeviceId, ErrorCode,
+    ForceWarning, InstanceId, OkResult, OperationStatus, PairingPhase, ReadResult, Refusal,
+    SessionId, StateLog,
+};
+use bridge_admin::transport::{RequestError, StopResult};
+
+use crate::ui::UiAction;
+use crate::worker::Event;
+use crate::worker::control::{ActionId, ChangeReport, ControlCmd, ControlEvent, ReadKind};
+
+/// Where intents go. [`crate::worker::Workers`] in the app; a recorder in tests.
+pub trait Dispatch {
+    fn press_lock(&self);
+    fn send(&self, cmd: ControlCmd);
+}
+
+impl Dispatch for crate::worker::Workers {
+    fn press_lock(&self) {
+        crate::worker::Workers::press_lock(self);
+    }
+
+    fn send(&self, cmd: ControlCmd) {
+        crate::worker::Workers::send(self, cmd);
+    }
+}
+
+/// Which screen shows the result of an owner action. The newest of each kind is shown first;
+/// earlier ones stay below it until their result has been drawn, and forever if it is
+/// unconfirmed (see [`ActionRecord::can_go`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActionKind {
+    Unlock,
+    Revoke,
+    Pairing,
+    Shutdown,
+    Force,
+    Abandon,
+    Audit,
+    /// An SSH/DB configuration change, shown on its screen.
+    Config(ConfigScreen),
+}
+
+impl ActionKind {
+    fn of(intent: &ChangeIntent) -> Self {
+        match intent {
+            ChangeIntent::Unlock { .. } => ActionKind::Unlock,
+            ChangeIntent::Revoke { .. } => ActionKind::Revoke,
+            ChangeIntent::PairingStart { .. }
+            | ChangeIntent::PairingApprove { .. }
+            | ChangeIntent::PairingReject { .. }
+            | ChangeIntent::PairingCancel { .. } => ActionKind::Pairing,
+            ChangeIntent::Shutdown { .. } => ActionKind::Shutdown,
+            ChangeIntent::ForceShutdown(_) => ActionKind::Force,
+            ChangeIntent::AbandonShutdown(_) => ActionKind::Abandon,
+            ChangeIntent::AuditLoad { .. } => ActionKind::Audit,
+            ChangeIntent::Config { change, .. } => ActionKind::Config(change.screen()),
+        }
+    }
+}
+
+/// One owner action and what became of it.
+#[derive(Debug)]
+pub struct ActionRecord {
+    pub id: ActionId,
+    /// `None`: sent to the worker, no result yet.
+    pub report: Option<ChangeReport>,
+    /// The newest `operationGet` answer for an operation that it may have started.
+    pub operation: Option<OperationStatus>,
+    /// A frame has drawn `report` and `operation` as they are now.
+    pub drawn: bool,
+}
+
+impl ActionRecord {
+    /// Whether a newer action of the same kind may replace this one in the list: its final
+    /// result is known and has been drawn. Never while it has no result, while an operation it
+    /// started is still unanswered, or when anything about it is unconfirmed.
+    pub fn can_go(&self) -> bool {
+        self.drawn && self.settled()
+    }
+
+    /// Its final result is known: it has a result, nothing about it is unconfirmed, and no
+    /// operation it started is still open. A configuration screen takes no new change until
+    /// its newest one is settled.
+    pub fn settled(&self) -> bool {
+        let Some(report) = &self.report else {
+            return false;
+        };
+        let (unconfirmed, started) = match report {
+            ChangeReport::NotSent(_) => (false, false),
+            ChangeReport::Change(outcome, state) => (
+                *state == ActionState::Unconfirmed
+                    || matches!(outcome, ChangeOutcome::Unconfirmed(_)),
+                matches!(
+                    outcome,
+                    ChangeOutcome::Answered {
+                        ok: OkResult::Accepted(_),
+                        ..
+                    }
+                ),
+            ),
+            ChangeReport::Force(outcome, state) => (
+                *state == ActionState::Unconfirmed
+                    || matches!(outcome, ForceOutcome::Unconfirmed(_)),
+                false,
+            ),
+            ChangeReport::Abandon(outcome, state) => (
+                *state == ActionState::Unconfirmed
+                    || matches!(outcome, AbandonOutcome::Unconfirmed(_)),
+                false,
+            ),
+            ChangeReport::Stop(result) => (matches!(result, StopResult::Unconfirmed(_)), false),
+        };
+        let operation_open = match &self.operation {
+            None => started,
+            Some(OperationStatus::Running | OperationStatus::NoAnswer(_)) => true,
+            Some(OperationStatus::Done(_)) => false,
+            // "결과 확인 안 됨": kept like an unconfirmed result.
+            Some(OperationStatus::Unknown | OperationStatus::Lost) => true,
+        };
+        !unconfirmed && !operation_open
+    }
+}
+
+/// The device list (design section 3.3): pages of 50, from the start again whenever
+/// `devicesRevision` changes.
+#[derive(Debug, Default)]
+pub struct Devices {
+    /// The revision of the pages in `items`. `None`: nothing read yet.
+    pub revision: Option<u64>,
+    /// The daemon run that the pages in `items` came from.
+    pub instance: Option<InstanceId>,
+    pub items: Vec<Device>,
+    pub omitted: u32,
+    pub next_after: Option<DeviceId>,
+    /// A `devicesList` is on its way, with this cursor.
+    pub waiting: Option<Option<DeviceId>>,
+    pub error: Option<DevicesError>,
+}
+
+#[derive(Debug)]
+pub enum DevicesError {
+    Read(RequestError),
+    NoAnswer,
+    /// A page that doesn't follow its cursor: paging stopped.
+    OutOfOrder,
+}
+
+pub struct Model {
+    pub vm: AppVm,
+    log: StateLog,
+    /// From the newest accepted `snapshot`, for the forced shutdown screen. `Some` only when
+    /// that reply can be forced (`Reply::force_warning`).
+    pub force_warning: Option<ForceWarning>,
+    /// From the newest `snapshot` reply that offered "확인 후 종료" (`Reply::abandon_warning`),
+    /// also an `internal` one. The view-model has the same reply's [`AbandonOffer`]: the button
+    /// follows that, never this crate's own view of the state.
+    pub abandon_warning: Option<AbandonWarning>,
+    /// Per kind, oldest first: the newest action and the earlier ones that can't go yet.
+    pub actions: HashMap<ActionKind, Vec<ActionRecord>>,
+    pub devices: Devices,
+    /// The lists of the SSH/DB configuration screens.
+    pub config: ConfigLists,
+    /// Later profile pages to read (reads), sent with the next `config_reads`.
+    pending_config: Vec<ConfigList>,
+    /// How many profile creations and updates were answered `configSaved`: the profile form
+    /// closes when this goes up.
+    pub profiles_saved: u64,
+    /// The session whose QR was asked for, so that it is asked for once.
+    qr_asked: Option<SessionId>,
+    /// State replies that the view-model dropped as old (design section 4, "순서").
+    pub dropped: u64,
+    next_action: u64,
+}
+
+impl Model {
+    pub fn new(log: StateLog) -> Self {
+        Model {
+            vm: AppVm::new(),
+            log,
+            force_warning: None,
+            abandon_warning: None,
+            actions: HashMap::new(),
+            devices: Devices::default(),
+            config: ConfigLists::default(),
+            pending_config: Vec::new(),
+            profiles_saved: 0,
+            qr_asked: None,
+            dropped: 0,
+            next_action: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn log(&self) -> &StateLog {
+        &self.log
+    }
+
+    /// The newest action of `kind`.
+    pub fn action(&self, kind: ActionKind) -> Option<&ActionRecord> {
+        self.actions.get(&kind).and_then(|list| list.last())
+    }
+
+    /// The earlier actions of `kind` that are still kept, newest first.
+    pub fn earlier(&self, kind: ActionKind) -> impl Iterator<Item = &ActionRecord> {
+        let list = self.actions.get(&kind).map_or(&[][..], Vec::as_slice);
+        list.iter().rev().skip(1)
+    }
+
+    fn record_mut(&mut self, id: ActionId) -> Option<&mut ActionRecord> {
+        self.actions
+            .values_mut()
+            .flat_map(|list| list.iter_mut())
+            .find(|r| r.id == id)
+    }
+
+    /// A frame drew the results of these kinds: what they have now has been shown.
+    pub fn results_drawn(&mut self, kinds: &[ActionKind]) {
+        for kind in kinds {
+            for record in self.actions.get_mut(kind).into_iter().flatten() {
+                if record.report.is_some() {
+                    record.drawn = true;
+                }
+            }
+        }
+    }
+
+    /// The `devicesRevision` of the newest full state.
+    pub fn devices_revision(&self) -> Option<u64> {
+        self.vm
+            .last_state()
+            .and_then(|l| l.state.full())
+            .map(|s| s.devices_revision.get())
+    }
+
+    /// One worker event. Never sends anything.
+    pub fn apply(&mut self, event: Event, now: Instant) {
+        match event {
+            Event::Lock(result) => {
+                let current = self.vm.last_state().map(|l| l.instance_id);
+                self.vm.on_lock_result(lock_outcome(result, current), now);
+            }
+            Event::Control(ControlEvent::Link(link)) => self.vm.on_link(link, now),
+            Event::Control(ControlEvent::State {
+                state,
+                force_warning,
+                abandon_warning,
+            }) => {
+                let (instance_id, conn_no, read_at) =
+                    (state.instance_id, state.conn_no, state.read_at);
+                // The phrase's digits from the same reply as the warning.
+                let digits = abandon_digits(Some(state.state.unsaved().revision()), state.seq);
+                match self.vm.on_state(state, &self.log, now) {
+                    Ok(()) => {
+                        self.force_warning = force_warning;
+                        let offer = abandon_warning.is_some().then_some(AbandonOffer {
+                            instance_id,
+                            conn_no,
+                            read_at,
+                            digits,
+                        });
+                        self.abandon_warning = abandon_warning;
+                        self.vm.on_abandon_offer(conn_no, offer, &self.log, now);
+                    }
+                    Err(_) => self.dropped += 1,
+                }
+            }
+            Event::Control(ControlEvent::Unreadable {
+                instance_id,
+                conn_no,
+                seq,
+                read_at,
+                abandon_warning,
+            }) => {
+                // No state: only the abandon of a stuck shutdown can be offered (A31).
+                let offer = AbandonOffer {
+                    instance_id,
+                    conn_no,
+                    read_at,
+                    digits: abandon_digits(None, seq),
+                };
+                self.vm
+                    .on_abandon_offer(conn_no, Some(offer), &self.log, now);
+                if self.vm.abandon_offer() == Some(offer) {
+                    self.abandon_warning = Some(abandon_warning);
+                }
+            }
+            Event::Control(ControlEvent::Change { id, report }) => {
+                // `pairingChanged`: clear the values and ask again from the beginning.
+                if let ChangeReport::Change(
+                    ChangeOutcome::NotRun(Refusal::Error(ErrorCode::PairingChanged)),
+                    _,
+                ) = &report
+                {
+                    self.vm.on_pairing_changed();
+                }
+                // Also for an action that a newer one of its kind followed: it is kept.
+                if let Some(record) = self.record_mut(id) {
+                    record.report = Some(report);
+                    record.drawn = false;
+                }
+                // A configuration change, whatever its answer: its screen's lists are read
+                // again (reads only), so that they show what is in effect now.
+                let screen = self.actions.iter().find_map(|(kind, list)| match kind {
+                    ActionKind::Config(screen) if list.iter().any(|r| r.id == id) => Some(*screen),
+                    _ => None,
+                });
+                let saved_profile = matches!(
+                    self.record_mut(id).and_then(|r| r.report.as_ref()),
+                    Some(ChangeReport::Change(
+                        ChangeOutcome::Answered {
+                            ok: OkResult::ConfigSaved(ConfigSaved {
+                                change: ConfigDone::ProfileCreated(_)
+                                    | ConfigDone::ProfileUpdated(_),
+                                ..
+                            }),
+                            ..
+                        },
+                        _,
+                    ))
+                );
+                if saved_profile {
+                    self.profiles_saved += 1;
+                }
+                if let Some(screen) = screen {
+                    self.config.reload(screen);
+                    if screen == ConfigScreen::SshKeys {
+                        // Whether a key is in use shows on the profile form too.
+                        self.config.reload(ConfigScreen::Profiles);
+                    }
+                }
+            }
+            Event::Control(ControlEvent::Config { list, result }) => {
+                let current = self.vm.last_state().map(|l| l.instance_id);
+                let next = match result {
+                    Ok(r) => self
+                        .config
+                        .on_reply(&list, current, Ok((r.instance_id, r.result))),
+                    Err(e) => self.config.on_reply(&list, current, Err(&e)),
+                };
+                // The next page of profiles: a read.
+                if let Some(next) = next {
+                    self.pending_config.push(next);
+                }
+            }
+            Event::Control(ControlEvent::Operation { id, status }) => {
+                if let Some(record) = self.record_mut(id) {
+                    record.operation = Some(status);
+                    record.drawn = false;
+                }
+            }
+            Event::Control(ControlEvent::Read {
+                kind: ReadKind::Devices,
+                result,
+                ..
+            }) => self.on_devices(result),
+            Event::Control(ControlEvent::Read {
+                kind: ReadKind::PairingQr,
+                result,
+                ..
+            }) => {
+                if let Ok(reply) = result
+                    && Some(reply.instance_id) == self.vm.last_state().map(|l| l.instance_id)
+                    && let ReadResult::Answered(OkResult::PairingQr(qr)) = reply.result
+                {
+                    // Kept only while the newest state has that session in `open`.
+                    self.vm.on_pairing_qr(qr);
+                }
+            }
+        }
+    }
+
+    fn on_devices(&mut self, result: Result<crate::worker::port::ReadReply, RequestError>) {
+        let Some(after) = self.devices.waiting.take() else {
+            return;
+        };
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(e) => {
+                self.devices.error = Some(DevicesError::Read(e));
+                return;
+            }
+        };
+        // A reply from another daemon run than the shown state's: dropped, and the list read
+        // again from the start once the state and the session agree.
+        let current = self.vm.last_state().map(|l| l.instance_id);
+        if current.is_some_and(|run| run != reply.instance_id)
+            || (after.is_some() && self.devices.instance != Some(reply.instance_id))
+        {
+            self.devices.revision = None;
+            self.devices.instance = None;
+            self.devices.next_after = None;
+            return;
+        }
+        let ReadResult::Answered(OkResult::Devices(page)) = reply.result else {
+            self.devices.error = Some(DevicesError::NoAnswer);
+            return;
+        };
+        if page.check_follows(after).is_err() {
+            self.devices.error = Some(DevicesError::OutOfOrder);
+            self.devices.next_after = None;
+            return;
+        }
+        let revision = page.devices_revision.get();
+        // A later page of another revision: the list is read from the start again.
+        if after.is_some() && self.devices.revision != Some(revision) {
+            self.devices.revision = None;
+            return;
+        }
+        if after.is_none() {
+            self.devices.items.clear();
+        }
+        self.devices.instance = Some(reply.instance_id);
+        self.devices.revision = Some(revision);
+        self.devices.omitted = page.omitted;
+        self.devices.next_after = page.next_after;
+        self.devices.error = None;
+        self.devices.items.extend(page.items.into_vec());
+    }
+
+    /// Sends an intent where it belongs: the lock to the safety worker, everything else to
+    /// the control worker. Returns the number given to a change.
+    pub fn dispatch(&mut self, intent: Intent, to: &impl Dispatch) -> Option<ActionId> {
+        match intent {
+            Intent::EmergencyLock => {
+                to.press_lock();
+                None
+            }
+            Intent::Read(read) => {
+                to.send(ControlCmd::Read(read));
+                None
+            }
+            Intent::Change(change) => {
+                self.next_action += 1;
+                let id = ActionId(self.next_action);
+                // Earlier actions of this kind stay until they can go: no result yet, an
+                // unconfirmed one, or one not drawn yet is never dropped.
+                let list = self.actions.entry(ActionKind::of(&change)).or_default();
+                list.retain(|r| !r.can_go());
+                list.push(ActionRecord {
+                    id,
+                    report: None,
+                    operation: None,
+                    drawn: false,
+                });
+                to.send(ControlCmd::Change { id, intent: change });
+                Some(id)
+            }
+        }
+    }
+
+    /// The lock button or Ctrl+Shift+L.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the app sends from inside the shell")
+    )]
+    pub fn press_lock(&mut self, now: Instant, to: &impl Dispatch) {
+        let intent = self.vm.press_lock(now);
+        self.dispatch(intent, to);
+    }
+
+    /// The shell has already sent the lock to the safety worker in this frame (`on_lock`):
+    /// only the view-model learns of the press, for "차단 요청 중…".
+    pub fn lock_sent(&mut self, now: Instant) {
+        // `Intent::EmergencyLock`, already sent.
+        let _ = self.vm.press_lock(now);
+    }
+
+    /// Once per frame: the reads that are due. Never a change.
+    pub fn tick(&mut self, now: Instant, to: &impl Dispatch) {
+        for intent in self.vm.tick(now) {
+            self.dispatch(intent, to);
+        }
+    }
+
+    /// The screens' reads (design section 4): the device list while its screen is open and
+    /// its revision has changed, and the QR once per `open` session on the pairing screen.
+    /// **Reads only.**
+    pub fn reads(
+        &mut self,
+        devices_open: bool,
+        pairing_open: bool,
+        now: Instant,
+        to: &impl Dispatch,
+    ) {
+        if devices_open && self.devices.waiting.is_none() && self.devices.error.is_none() {
+            // Without a full state the revision is unknown: no reason to read again.
+            let changed = match (self.devices_revision(), self.devices.revision) {
+                (Some(current), Some(read)) => current != read,
+                (_, None) => true,
+                (None, Some(_)) => false,
+            };
+            // Pages of another daemon run than the shown state's: read again.
+            let current = self.vm.last_state().map(|l| l.instance_id);
+            let other_run = current.is_some() && self.devices.instance != current;
+            let changed = changed || other_run;
+            if changed {
+                self.devices_page(None, to);
+            }
+        }
+        let open_session = match self.vm.pairing(now).phase {
+            Some((session, PairingPhase::Open)) => Some(session),
+            Some(_) | None => None,
+        };
+        match open_session {
+            Some(session)
+                if pairing_open
+                    && self.qr_asked != Some(session)
+                    && self.vm.pairing(now).qr.is_none() =>
+            {
+                self.qr_asked = Some(session);
+                to.send(ControlCmd::PairingQr {
+                    session_id: session,
+                });
+            }
+            Some(_) if pairing_open => {}
+            // Another screen, or no session in `open`: ask again next time.
+            Some(_) | None => self.qr_asked = None,
+        }
+    }
+
+    /// Whether the newest change of `screen` is still on its way, unanswered or unconfirmed:
+    /// no new change is offered there until it is settled.
+    pub fn config_busy(&self, screen: ConfigScreen) -> bool {
+        self.action(ActionKind::Config(screen))
+            .is_some_and(|r| !r.settled())
+    }
+
+    /// The SSH/DB configuration screen that is open, if any: its lists when they aren't read
+    /// yet (or were read from another daemon run), and the profile pages still to come.
+    /// **Reads only**, and only while connected.
+    pub fn config_reads(&mut self, open: Option<ConfigScreen>, to: &impl Dispatch) {
+        if !matches!(self.vm.link(), admin_view::actions::Link::Connected { .. }) {
+            return;
+        }
+        for next in self.pending_config.drain(..) {
+            to.send(ControlCmd::ConfigList(next));
+        }
+        if let Some(screen) = open {
+            let current = self.vm.last_state().map(|l| l.instance_id);
+            for list in self.config.due(screen, current) {
+                to.send(ControlCmd::ConfigList(list));
+            }
+        }
+    }
+
+    fn devices_page(&mut self, after: Option<DeviceId>, to: &impl Dispatch) {
+        if after.is_none() {
+            self.devices.next_after = None;
+        }
+        self.devices.error = None;
+        self.devices.waiting = Some(after);
+        to.send(ControlCmd::DevicesPage { after });
+    }
+
+    /// The owner came to the device screen: read it from the start (design section 4).
+    pub fn entered_devices(&mut self) {
+        if self.devices.waiting.is_none() {
+            self.devices.revision = None;
+            self.devices.error = None;
+        }
+    }
+
+    /// The owner left the pairing screen or minimised the window: the QR may be asked for
+    /// again when they come back.
+    pub fn forget_qr(&mut self) {
+        self.qr_asked = None;
+    }
+
+    /// One owner action from the screens or dialogs. Each click is at most one intent.
+    pub fn act(&mut self, action: UiAction, now: Instant, to: &impl Dispatch) {
+        let vm = &mut self.vm;
+        let intent = match action {
+            UiAction::OpenUnlock => {
+                vm.open_unlock(now);
+                None
+            }
+            UiAction::SetUnlockChecked(on) => {
+                vm.set_unlock_checked(on);
+                None
+            }
+            UiAction::ConfirmUnlock => vm.confirm_unlock(now),
+            UiAction::OpenRevoke {
+                device_id,
+                fingerprint,
+            } => {
+                vm.open_revoke(device_id, fingerprint, now);
+                None
+            }
+            UiAction::ConfirmRevoke => vm.confirm_revoke(now),
+            UiAction::CancelDialog => {
+                vm.cancel_dialog();
+                None
+            }
+            UiAction::LoadAudit => vm.load_audit(now),
+            UiAction::DevicesMore => {
+                if let (None, Some(after)) = (self.devices.waiting, self.devices.next_after) {
+                    self.devices_page(Some(after), to);
+                }
+                None
+            }
+            UiAction::DevicesReload => {
+                if self.devices.waiting.is_none() {
+                    self.devices_page(None, to);
+                }
+                None
+            }
+            UiAction::QrAgain => {
+                self.qr_asked = None;
+                None
+            }
+            UiAction::StartPairing => vm.start_pairing(now),
+            UiAction::CancelPairing => vm.cancel_pairing(now),
+            UiAction::SetPairingChecked(on) => {
+                vm.set_pairing_checked(on);
+                None
+            }
+            UiAction::ApprovePairing => vm.approve_pairing(now),
+            UiAction::RejectPairing => vm.reject_pairing(now),
+            UiAction::Shutdown => vm.shutdown(now),
+            UiAction::OpenForce => {
+                // From the same reply as the newest state, so its revision fits.
+                let revision = vm.last_state().map(|l| l.state.unsaved().revision());
+                if let (Some(warning), Some(revision)) = (self.force_warning.take(), revision) {
+                    vm.open_force(warning, revision, &self.log, now);
+                }
+                None
+            }
+            UiAction::SetForceTyped(text) => {
+                vm.set_force_typed(&text);
+                None
+            }
+            UiAction::ConfirmForce => vm.confirm_force(&self.log, now),
+            UiAction::OpenAbandon => {
+                // From the same reply as the view-model's offer.
+                if let Some(warning) = self.abandon_warning.take() {
+                    vm.open_abandon(warning, &self.log, now);
+                }
+                None
+            }
+            UiAction::SetAbandonTyped(text) => {
+                vm.set_abandon_typed(&text);
+                None
+            }
+            UiAction::ConfirmAbandon => vm.confirm_abandon(&self.log, now),
+            UiAction::ConfigReload(screen) => {
+                // Read again with the next frame's `config_reads`.
+                self.config.reload(screen);
+                None
+            }
+            UiAction::OpenConfig(target) => {
+                // Not while the screen's last change is in flight or unconfirmed.
+                if !self.config_busy(target.screen()) {
+                    self.vm.open_config(*target, now);
+                }
+                None
+            }
+            UiAction::SetConfigTyped(i, text) => {
+                vm.set_config_typed(i, &text);
+                None
+            }
+            UiAction::ConfirmConfig => {
+                let busy = match self.vm.dialog() {
+                    Some(Dialog::Config(d)) => self.config_busy(d.screen()),
+                    _ => false,
+                };
+                if busy {
+                    None
+                } else {
+                    self.vm.confirm_config(now)
+                }
+            }
+        };
+        if let Some(intent) = intent {
+            self.dispatch(intent, to);
+        }
+    }
+}

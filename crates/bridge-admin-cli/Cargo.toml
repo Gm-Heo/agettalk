@@ -1,0 +1,25 @@
+[package]
+name = "bridge-admin-cli"
+description = "AGETTALK PC admin CLI (`agettalk-admin`): a thin wrapper over bridge-admin's typed client (docs/design/admin-ipc-and-gui.md, A30.6)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "agettalk-admin"
+path = "src/main.rs"
+
+# Only packages that are already in Cargo.lock. The Korean texts come from admin-view.
+[dependencies]
+bridge-admin.workspace = true
+admin-view = { path = "../admin-view" }
+tokio.workspace = true
+zeroize.workspace = true
+# The same pin and features as apps/desktop: only the Unicode renderer is used.
+qrcode = { version = "=0.15.0", default-features = false }
+
+[lints]
+workspace = true
