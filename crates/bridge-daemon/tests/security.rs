@@ -1894,6 +1894,92 @@ async fn sec_dos_ws_02_websockets_count_against_listener_limit() {
     }
 }
 
+/// L6: the accept loop's per-source limit, on loopback with its exemption turned off (no other
+/// address is ever bound in tests). A WebSocket keeps its source's place for its whole life;
+/// once it ends, the place is free again.
+#[tokio::test]
+async fn per_source_place_is_held_by_a_websocket_and_freed_when_it_ends() {
+    use bridge_daemon::netpolicy::SourceLimits;
+    let h = start_with(BridgeConfig {
+        service_sources: SourceLimits {
+            per_source: 1,
+            exempt_loopback: false,
+            ..SourceLimits::SERVICE
+        },
+        ..test_config()
+    })
+    .await;
+    let a = mint_ok(&h).await;
+    let mut ws = ws_ready(&h, &a).await;
+    // Give a (regressed) server time to release the place after the upgrade hand-off.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let whoami = || {
+        http(
+            h.service_addr(),
+            client(&h, Some(&a)),
+            "GET",
+            "/v1/whoami",
+            &[],
+            None,
+        )
+    };
+    // Dropped right after accept(), before TLS: no HTTP answer at all.
+    let r = whoami().await;
+    assert!(r.is_err(), "a second connection from the source: {r:?}");
+    ws.close(None).await.unwrap();
+    while ws.next().await.is_some() {}
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match whoami().await {
+            Ok((200, _)) => break,
+            _ if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            other => panic!("the source's place was not given back: {other:?}"),
+        }
+    }
+}
+
+/// L6: the pairing listener's per-source share of wrong tokens, end to end over TLS (loopback
+/// counted, as a host on the network would be). Two wrong tokens get `401`; from then on the
+/// source gets `429` and the pairing manager never sees it, so the owner's session stays open.
+#[tokio::test]
+async fn sec_pair_wrong_tokens_from_one_source_get_429_and_leave_the_session_open() {
+    use bridge_daemon::netpolicy::SourceLimits;
+    let h = start_with(BridgeConfig {
+        pairing_sources: SourceLimits {
+            exempt_loopback: false,
+            ..SourceLimits::PAIRING
+        },
+        ..test_config()
+    })
+    .await;
+    let p = h.start_pairing().await.unwrap();
+    let pc = pairing_client(&p.qr);
+    let wrong =
+        base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [1u8; 32]);
+    let mut statuses = vec![];
+    for _ in 0..5 {
+        let (status, body) = http(
+            p.addr,
+            pc.clone(),
+            "POST",
+            "/pair/v1/csr",
+            &[],
+            Some(&csr_body(&wrong)),
+        )
+        .await
+        .unwrap();
+        if status == 429 {
+            assert!(body.contains("rate.limited"), "{body}");
+        }
+        statuses.push(status);
+    }
+    assert_eq!(statuses, vec![401, 401, 429, 429, 429]);
+    // Three more would have ended it; with two counted, it is still open.
+    assert_eq!(h.active_pairing(), Some(p.session_id));
+}
+
 /// SEC-PAIR-DOS-01 (L2): a slow-body client on the pairing listener is answered 408 (with the
 /// usual error body) after the request timeout instead of holding a pairing slot for the whole pairing window.
 #[tokio::test]

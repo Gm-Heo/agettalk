@@ -5,20 +5,21 @@
 //! The owner's clicks arrive as [`UiAction`]s ([`Model::act`]). Only those can lead to a
 //! change; [`Model::apply`], [`Model::tick`] and [`Model::reads`] send reads at most.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use admin_view::abandon::{AbandonOffer, abandon_digits};
 use admin_view::app::AppVm;
-use admin_view::config::{ConfigList, ConfigLists, ConfigScreen};
+use admin_view::config::{ConfigChange, ConfigList, ConfigLists, ConfigScreen};
 use admin_view::convert::{AbandonOutcome, ForceOutcome};
 use admin_view::convert::{ChangeOutcome, lock_outcome};
 use admin_view::dialog::Dialog;
+use admin_view::exit::{DaemonExit, daemon_exit};
 use admin_view::intent::{ChangeIntent, Intent};
 use bridge_admin::proto::{
     AbandonWarning, ActionState, ConfigDone, ConfigSaved, Device, DeviceId, ErrorCode,
     ForceWarning, InstanceId, OkResult, OperationStatus, PairingPhase, ReadResult, Refusal,
-    SessionId, StateLog,
+    SessionId, ShutdownMeaning, StateLog,
 };
 use bridge_admin::transport::{RequestError, StopResult};
 
@@ -163,8 +164,31 @@ pub enum DevicesError {
     OutOfOrder,
 }
 
+/// How a Bridge that this window started ended, for the run it served. Set by the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildExit {
+    /// The exit code as Windows reports it. `None`: not known.
+    pub code: Option<u32>,
+    /// The daemon run that the child served, as read while it ran.
+    pub run: InstanceId,
+    /// The last shutdown meaning read from that run.
+    pub meaning: ShutdownMeaning,
+}
+
+impl ChildExit {
+    /// What the help and shutdown screens say about the exit of `run`: the real code if this
+    /// window started that run and saw it end, else `None`.
+    pub fn known_for(this: Option<&ChildExit>, run: Option<InstanceId>) -> Option<DaemonExit> {
+        let exit = this?;
+        let code = exit.code?;
+        (Some(exit.run) == run).then(|| daemon_exit(code, Some(exit.meaning)))
+    }
+}
+
 pub struct Model {
     pub vm: AppVm,
+    /// The exit of the last Bridge that this window started, if it served a run.
+    pub child_exit: Option<ChildExit>,
     log: StateLog,
     /// From the newest accepted `snapshot`, for the forced shutdown screen. `Some` only when
     /// that reply can be forced (`Reply::force_warning`).
@@ -188,6 +212,20 @@ pub struct Model {
     /// State replies that the view-model dropped as old (design section 4, "순서").
     pub dropped: u64,
     next_action: u64,
+    /// The network saves and permission changes sent, by action, with the run they went to.
+    tracked: HashMap<ActionId, (Tracked, InstanceId)>,
+    /// Per run, the ones whose newest result is unclear (`configSaveUnknown`, or no answer):
+    /// what is on disk may differ from what the run shows, until a later save of the same one
+    /// is answered `configSaved`, or the run ends.
+    unclear: HashSet<(Tracked, InstanceId)>,
+}
+
+/// A setting whose disk state the owner may have to make sure of again: the network settings,
+/// or one device's `room.create`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Tracked {
+    Network,
+    Permission(DeviceId),
 }
 
 impl Model {
@@ -200,11 +238,14 @@ impl Model {
             actions: HashMap::new(),
             devices: Devices::default(),
             config: ConfigLists::default(),
+            child_exit: None,
             pending_config: Vec::new(),
             profiles_saved: 0,
             qr_asked: None,
             dropped: 0,
             next_action: 0,
+            tracked: HashMap::new(),
+            unclear: HashSet::new(),
         }
     }
 
@@ -311,10 +352,31 @@ impl Model {
                 {
                     self.vm.on_pairing_changed();
                 }
+                let saved = matches!(
+                    &report,
+                    ChangeReport::Change(
+                        ChangeOutcome::Answered {
+                            ok: OkResult::ConfigSaved(_),
+                            ..
+                        },
+                        _
+                    )
+                );
                 // Also for an action that a newer one of its kind followed: it is kept.
+                let mut unsettled = false;
                 if let Some(record) = self.record_mut(id) {
                     record.report = Some(report);
                     record.drawn = false;
+                    unsettled = !record.settled();
+                }
+                // A network save or permission change: on disk as sent, or not known to be.
+                // Refused ones (nothing written) change nothing.
+                if let Some(key) = self.tracked.get(&id).copied() {
+                    if saved {
+                        self.unclear.remove(&key);
+                    } else if unsettled {
+                        self.unclear.insert(key);
+                    }
                 }
                 // A configuration change, whatever its answer: its screen's lists are read
                 // again (reads only), so that they show what is in effect now.
@@ -450,6 +512,22 @@ impl Model {
             Intent::Change(change) => {
                 self.next_action += 1;
                 let id = ActionId(self.next_action);
+                if let ChangeIntent::Config {
+                    instance_id,
+                    change,
+                } = &change
+                {
+                    let tracked = match change {
+                        ConfigChange::NetworkSet(_) => Some(Tracked::Network),
+                        ConfigChange::DevicePermissionSet(p) => {
+                            Some(Tracked::Permission(p.device_id))
+                        }
+                        _ => None,
+                    };
+                    if let Some(t) = tracked {
+                        self.tracked.insert(id, (t, *instance_id));
+                    }
+                }
                 // Earlier actions of this kind stay until they can go: no result yet, an
                 // unconfirmed one, or one not drawn yet is never dropped.
                 let list = self.actions.entry(ActionKind::of(&change)).or_default();
@@ -541,6 +619,49 @@ impl Model {
     pub fn config_busy(&self, screen: ConfigScreen) -> bool {
         self.action(ActionKind::Config(screen))
             .is_some_and(|r| !r.settled())
+    }
+
+    /// Whether a change on `screen` that loosens (`loosens`) or only tightens is held back now.
+    /// Like [`Self::config_busy`], with one exception: on the network and permission screens,
+    /// once the newest change has its answer, even an unclear one, a change that only tightens
+    /// (same-network access off, `room.create` taken) may be sent again. That is the only way
+    /// to make sure it is on disk before the next start. A loosening is never let through.
+    pub fn config_blocks(&self, screen: ConfigScreen, loosens: bool) -> bool {
+        // Also when a newer change has been settled since: an unclear result of this run stays
+        // until a save of the same setting or device is confirmed.
+        let current = self.vm.last_state().map(|l| l.instance_id);
+        let unclear = self.unclear.iter().any(|(key, run)| {
+            Some(*run) == current
+                && matches!(
+                    (screen, key),
+                    (ConfigScreen::Network, Tracked::Network)
+                        | (ConfigScreen::DevicePermissions, Tracked::Permission(_))
+                )
+        });
+        if loosens && unclear {
+            return true;
+        }
+        let Some(r) = self.action(ActionKind::Config(screen)) else {
+            return false;
+        };
+        let retightening = matches!(
+            screen,
+            ConfigScreen::Network | ConfigScreen::DevicePermissions
+        ) && !loosens
+            && r.report.is_some();
+        !r.settled() && !retightening
+    }
+
+    /// The newest network save sent to `run` has an unclear result: the saved settings that
+    /// `run` lists may not be what is on disk.
+    pub fn network_unclear(&self, run: Option<InstanceId>) -> bool {
+        run.is_some_and(|run| self.unclear.contains(&(Tracked::Network, run)))
+    }
+
+    /// The newest `room.create` change of `device` sent to `run` has an unclear result: after a
+    /// restart, the device may have the permission.
+    pub fn permission_unclear(&self, device: DeviceId, run: Option<InstanceId>) -> bool {
+        run.is_some_and(|run| self.unclear.contains(&(Tracked::Permission(device), run)))
     }
 
     /// The SSH/DB configuration screen that is open, if any: its lists when they aren't read
@@ -666,8 +787,9 @@ impl Model {
                 None
             }
             UiAction::OpenConfig(target) => {
-                // Not while the screen's last change is in flight or unconfirmed.
-                if !self.config_busy(target.screen()) {
+                // Not while the screen's last change is in flight or unconfirmed (except a
+                // tightening sent again: `config_blocks`).
+                if !self.config_blocks(target.screen(), target.loosens()) {
                     self.vm.open_config(*target, now);
                 }
                 None
@@ -678,7 +800,7 @@ impl Model {
             }
             UiAction::ConfirmConfig => {
                 let busy = match self.vm.dialog() {
-                    Some(Dialog::Config(d)) => self.config_busy(d.screen()),
+                    Some(Dialog::Config(d)) => self.config_blocks(d.screen(), d.loosens()),
                     _ => false,
                 };
                 if busy {

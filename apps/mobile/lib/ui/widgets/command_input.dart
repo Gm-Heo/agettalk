@@ -9,6 +9,7 @@ library;
 import 'package:flutter/material.dart';
 
 import '../../protocol/rooms.dart';
+import '../theme.dart';
 
 class CommandInput extends StatefulWidget {
   const CommandInput({
@@ -51,36 +52,58 @@ class _CommandInputState extends State<CommandInput> {
       valueListenable: widget.controller,
       builder: (context, value, _) {
         final direct = directCommand(value.text) != null;
-        final scheme = Theme.of(context).colorScheme;
+        final p = AppPalette.of(context);
+        final theme = Theme.of(context);
         final modeLabel = direct
             ? (widget.kind == RoomKind.db ? '직접 SQL' : '직접 명령')
             : '일반 조회';
+        final canSend = widget.enabled && value.text.trim().isNotEmpty;
+        // 직접 모드는 경고 색 테두리로 입력창 자체가 달라 보이게 한다.
+        final edge = direct ? p.softBorder(p.warn) : p.border;
+        OutlineInputBorder border(Color c, [double w = 1]) => OutlineInputBorder(
+          borderRadius: BorderRadius.circular(Radii.control),
+          borderSide: BorderSide(color: c, width: w),
+        );
         return Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Semantics(
               liveRegion: true,
-              child: Container(
+              child: AnimatedContainer(
                 key: const ValueKey('input-mode'),
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                duration: Motion.of(context, Motion.fast),
+                padding: const EdgeInsets.symmetric(horizontal: Space.x2, vertical: 3),
                 decoration: BoxDecoration(
-                  color: direct ? scheme.tertiaryContainer : scheme.surfaceContainerHigh,
-                  borderRadius: BorderRadius.circular(6),
+                  color: direct ? p.warnSoft : p.surface,
+                  borderRadius: BorderRadius.circular(Radii.chip),
+                  border: Border.all(color: edge),
                 ),
-                child: Text(
-                  direct
-                      ? '$modeLabel · Enter는 줄바꿈, 실행 버튼으로 보냅니다'
-                      : modeLabel,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: direct ? FontWeight.bold : null,
-                    color: direct ? scheme.onTertiaryContainer : null,
-                  ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      direct ? Icons.terminal : Icons.search,
+                      size: 14,
+                      color: direct ? p.warn : p.textMuted,
+                    ),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        direct
+                            ? '$modeLabel · Enter는 줄바꿈, 실행 버튼으로 보냅니다'
+                            : modeLabel,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontWeight: direct ? FontWeight.w700 : FontWeight.w600,
+                          color: direct ? p.warn : p.textMuted,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
-            const SizedBox(height: 4),
+            const SizedBox(height: Space.x2),
             Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
@@ -107,28 +130,45 @@ class _CommandInputState extends State<CommandInput> {
                       smartDashesType: SmartDashesType.disabled,
                       smartQuotesType: SmartQuotesType.disabled,
                       style: direct
-                          ? const TextStyle(fontFamily: 'monospace')
-                          : null,
+                          ? AppFonts.monoStyle(fontSize: 14, color: p.text)
+                          : theme.textTheme.bodyLarge,
                       decoration: InputDecoration(
                         hintText: widget.enabled
                             ? (widget.kind == RoomKind.db
                                   ? '예: 테이블 목록 보여줘 · @c SELECT …'
                                   : '예: /home 파일목록 보여줘 · @c ls -al')
                             : '연결되지 않음',
-                        border: const OutlineInputBorder(),
-                        isDense: true,
+                        hintMaxLines: 1,
+                        fillColor: widget.enabled ? p.surface : p.bg,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 12,
+                        ),
+                        enabledBorder: border(edge),
+                        focusedBorder: border(direct ? p.warn : p.accent, 1.5),
                       ),
                     ),
                   ),
                 ),
-                const SizedBox(width: 4),
-                IconButton.filled(
-                  key: const ValueKey('chat-send'),
-                  tooltip: direct ? '$modeLabel 실행' : '조회 보내기',
-                  icon: Icon(direct ? Icons.play_arrow : Icons.send),
-                  onPressed: widget.enabled && value.text.trim().isNotEmpty
-                      ? _run
-                      : null,
+                const SizedBox(width: Space.x2),
+                SizedBox(
+                  width: 48,
+                  height: 48,
+                  child: IconButton.filled(
+                    key: const ValueKey('chat-send'),
+                    tooltip: direct ? '$modeLabel 실행' : '조회 보내기',
+                    style: IconButton.styleFrom(
+                      backgroundColor: direct ? p.warn : p.accent,
+                      foregroundColor: p.isDark ? p.bg : Colors.white,
+                      disabledBackgroundColor: p.surfaceAlt,
+                      disabledForegroundColor: p.textMuted,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(Radii.control),
+                      ),
+                    ),
+                    icon: Icon(direct ? Icons.play_arrow_rounded : Icons.arrow_upward_rounded),
+                    onPressed: canSend ? _run : null,
+                  ),
                 ),
               ],
             ),

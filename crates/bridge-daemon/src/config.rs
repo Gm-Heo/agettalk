@@ -32,6 +32,14 @@ pub struct BridgeConfig {
     /// External access switch. Must only be set through the local admin path (admin IPC is not
     /// implemented, so the binary never sets it). Even when set, [`G4_GATE_PASSED`] blocks it.
     pub allow_external: bool,
+    /// Same-network access (owner decision 2026-12-03): binding a private address of this PC
+    /// ([`crate::netpolicy::is_lan_bindable`]) is allowed. Only [`apply_saved`] sets it, from the
+    /// settings that the PC owner saved through the admin channel. Public and unspecified
+    /// addresses stay refused whatever this says.
+    pub lan_access: bool,
+    /// Read the saved network settings at start ([`apply_saved`]). Only the program sets it;
+    /// library users and tests bind exactly the addresses they name.
+    pub use_saved_network: bool,
     /// Host/IP mobiles use to reach the bridge (goes into the QR code). An IPv4 address, a host
     /// name, or an IPv6 address with or without brackets. No scheme, port or zone id.
     pub advertised_host: String,
@@ -51,6 +59,11 @@ pub struct BridgeConfig {
     /// Total time a pairing request may take, body read included, before the bridge answers
     /// 408. Stops slow-body clients from pinning the few pairing slots for the whole window.
     pub pairing_request_timeout: Duration,
+    /// Per-source limits of the service and the pairing listener ([`crate::netpolicy`]). Only
+    /// tests change them, to check the limits on loopback; [`BridgeConfig::validate`] refuses
+    /// anything looser than the built-in ones.
+    pub service_sources: crate::netpolicy::SourceLimits,
+    pub pairing_sources: crate::netpolicy::SourceLimits,
 }
 
 impl Default for BridgeConfig {
@@ -62,6 +75,8 @@ impl Default for BridgeConfig {
             service_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_SERVICE_PORT),
             pairing_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_PAIRING_PORT),
             allow_external: false,
+            lan_access: false,
+            use_saved_network: false,
             advertised_host: "127.0.0.1".into(),
             recheck_interval: bridge_security::policy::CONNECTION_RECHECK_INTERVAL,
             ws_idle_timeout: bridge_security::policy::CONNECTION_RECHECK_INTERVAL * 2,
@@ -70,6 +85,8 @@ impl Default for BridgeConfig {
             max_service_connections: 64,
             max_pairing_connections: 4,
             pairing_request_timeout: Duration::from_secs(10),
+            service_sources: crate::netpolicy::SourceLimits::SERVICE,
+            pairing_sources: crate::netpolicy::SourceLimits::PAIRING,
         }
     }
 }
@@ -90,6 +107,8 @@ pub enum ConfigError {
     BadRecheckInterval,
     #[error("websocket idle timeout must be at least the recheck interval")]
     BadWsIdleTimeout,
+    #[error("the per-source connection limits must not be looser than the built-in ones")]
+    LooseSourceLimits,
     #[error(
         "the server name is invalid: it must not be blank, must be at most {MAX_NAME_BYTES} bytes, \
          and must not contain emoji, control characters or invisible characters"
@@ -122,9 +141,18 @@ pub fn default_data_dir() -> Option<PathBuf> {
     base.is_absolute().then(|| base.join("AGETTALK"))
 }
 
-/// Bind policy: loopback always allowed; anything else needs `allow_external` AND the G4 gate.
-pub fn check_bind(addr: SocketAddr, allow_external: bool) -> Result<(), ConfigError> {
+/// Bind policy: loopback always allowed; a private address of this PC with same-network access
+/// on (`lan_access`); anything else needs `allow_external` AND the G4 gate. The unspecified
+/// address (`0.0.0.0`, `[::]`) is never a private address.
+pub fn check_bind(
+    addr: SocketAddr,
+    allow_external: bool,
+    lan_access: bool,
+) -> Result<(), ConfigError> {
     if addr.ip().is_loopback() {
+        return Ok(());
+    }
+    if lan_access && crate::netpolicy::is_lan_bindable(addr.ip()) {
         return Ok(());
     }
     if !allow_external {
@@ -193,8 +221,8 @@ impl BridgeConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        check_bind(self.service_addr, self.allow_external)?;
-        check_bind(self.pairing_addr, self.allow_external)?;
+        check_bind(self.service_addr, self.allow_external, self.lan_access)?;
+        check_bind(self.pairing_addr, self.allow_external, self.lan_access)?;
         if self.server_name.len() > MAX_NAME_BYTES || !is_valid_name(&self.server_name) {
             return Err(ConfigError::BadServerName);
         }
@@ -207,13 +235,309 @@ impl BridgeConfig {
         if self.ws_idle_timeout < self.recheck_interval {
             return Err(ConfigError::BadWsIdleTimeout);
         }
+        use crate::netpolicy::SourceLimits;
+        if !self.service_sources.within(&SourceLimits::SERVICE)
+            || !self.pairing_sources.within(&SourceLimits::PAIRING)
+        {
+            return Err(ConfigError::LooseSourceLimits);
+        }
         Ok(())
     }
+}
+
+/// What the network of this run is, after [`apply_saved`]. Shown on the PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkStatus {
+    /// The saved settings are not used: addresses named on the command line, or a library
+    /// user's own configuration.
+    NotUsed,
+    /// Same-network access is off: this PC only.
+    LoopbackOnly,
+    /// Phones on the same network can connect to this address.
+    Lan(IpAddr),
+    /// Same-network access is on, but the chosen address is not one of this PC's addresses now
+    /// (for example after the router gave the PC another one). This PC only, until the owner
+    /// picks an address again and restarts.
+    AddressMissing(IpAddr),
+    /// The saved settings break a rule of this build. This PC only, with the default name and
+    /// ports.
+    Refused,
+    /// The service listener could not be opened with the saved settings (the port is held by
+    /// another program or in a range that Windows keeps for itself, or the address can't be
+    /// bound yet). This PC only (127.0.0.1) with the default ports ([`bind_fallback`]), so that
+    /// the owner can pick other settings on the PC and restart.
+    BindFailed,
+}
+
+/// The configuration to start with when the service listener can't be opened with `applied`
+/// (from [`apply_saved`]): this PC only, on the ports of `base` (for the program, the default
+/// ports), with the saved name kept. `None` when the saved settings are not in use (addresses
+/// named on the command line fail as they are), or when `applied` already listens there, so a
+/// second try could only fail the same way.
+pub fn bind_fallback(base: &BridgeConfig, applied: &BridgeConfig) -> Option<BridgeConfig> {
+    if !base.use_saved_network {
+        return None;
+    }
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut c = applied.clone();
+    c.lan_access = false;
+    c.advertised_host = loopback.to_string();
+    c.service_addr = SocketAddr::new(loopback, base.service_addr.port());
+    c.pairing_addr = SocketAddr::new(loopback, base.pairing_addr.port());
+    (c.service_addr != applied.service_addr).then_some(c)
+}
+
+/// Lowest port the settings accept: below this are well-known service ports.
+pub const MIN_PORT: u16 = 1024;
+
+/// Whether a server name may go into the QR code (the phones apply the same rule).
+pub fn server_name_ok(name: &str) -> bool {
+    name.len() <= MAX_NAME_BYTES && is_valid_name(name)
+}
+
+/// The saved settings that this build accepts: the name follows the rule for names, the ports
+/// are at least [`MIN_PORT`] and differ, and a LAN address is one that may be bound.
+pub fn saved_ok(s: &bridge_storage::network::NetworkSettings) -> bool {
+    let address_ok = s.lan_address.as_deref().is_none_or(|a| {
+        a.parse::<IpAddr>()
+            .is_ok_and(crate::netpolicy::is_lan_bindable)
+    });
+    s.well_formed()
+        && s.server_name.as_deref().is_none_or(server_name_ok)
+        && s.service_port >= MIN_PORT
+        && s.pairing_port >= MIN_PORT
+        && address_ok
+}
+
+/// The configuration of this run from `base` and the saved settings, given the PC's current
+/// private addresses (`local`, from `netif::lan_addresses`). Fails closed: anything not accepted
+/// stays on loopback. Never widens anything when `base.use_saved_network` is off.
+pub fn apply_saved(
+    base: &BridgeConfig,
+    saved: &bridge_storage::network::NetworkSettings,
+    local: &[IpAddr],
+) -> (BridgeConfig, NetworkStatus) {
+    let mut c = base.clone();
+    c.lan_access = false;
+    if !base.use_saved_network {
+        return (c, NetworkStatus::NotUsed);
+    }
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    c.advertised_host = loopback.to_string();
+    if !saved_ok(saved) {
+        c.service_addr = SocketAddr::new(loopback, DEFAULT_SERVICE_PORT);
+        c.pairing_addr = SocketAddr::new(loopback, DEFAULT_PAIRING_PORT);
+        return (c, NetworkStatus::Refused);
+    }
+    if let Some(name) = &saved.server_name {
+        c.server_name = name.clone();
+    }
+    let chosen = saved.lan_address.as_deref().and_then(|a| a.parse().ok());
+    let (ip, status) = match chosen {
+        Some(ip) if saved.lan_access && local.contains(&ip) => (ip, NetworkStatus::Lan(ip)),
+        Some(ip) if saved.lan_access => (loopback, NetworkStatus::AddressMissing(ip)),
+        _ => (loopback, NetworkStatus::LoopbackOnly),
+    };
+    if let NetworkStatus::Lan(_) = status {
+        c.lan_access = true;
+        c.advertised_host = ip.to_string();
+    }
+    c.service_addr = SocketAddr::new(ip, saved.service_port);
+    c.pairing_addr = SocketAddr::new(ip, saved.pairing_port);
+    (c, status)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bridge_storage::network::NetworkSettings;
+
+    fn program() -> BridgeConfig {
+        BridgeConfig {
+            use_saved_network: true,
+            ..BridgeConfig::default()
+        }
+    }
+
+    fn lan(addr: &str) -> NetworkSettings {
+        NetworkSettings {
+            server_name: Some("거실 PC".into()),
+            lan_access: true,
+            lan_address: Some(addr.into()),
+            service_port: 28443,
+            pairing_port: 28444,
+        }
+    }
+
+    /// Same-network access binds the chosen private address of this PC, and nothing wider.
+    #[test]
+    fn saved_settings_bind_the_chosen_private_address() {
+        let ip: IpAddr = "192.168.0.10".parse().unwrap();
+        let (c, status) = apply_saved(&program(), &lan("192.168.0.10"), &[ip]);
+        assert_eq!(status, NetworkStatus::Lan(ip));
+        assert_eq!(c.service_addr, "192.168.0.10:28443".parse().unwrap());
+        assert_eq!(c.pairing_addr, "192.168.0.10:28444".parse().unwrap());
+        assert_eq!(c.advertised_host, "192.168.0.10");
+        assert_eq!(c.server_name, "거실 PC");
+        assert!(c.lan_access);
+        assert_eq!(c.validate(), Ok(()));
+        assert_eq!(
+            c.pairing_endpoint(28444).unwrap(),
+            "https://192.168.0.10:28444"
+        );
+    }
+
+    /// Off by default, and every doubt falls back to loopback.
+    #[test]
+    fn anything_else_stays_on_loopback() {
+        let ip: IpAddr = "192.168.0.10".parse().unwrap();
+        let loopback = |c: &BridgeConfig| {
+            c.service_addr.ip().is_loopback()
+                && c.pairing_addr.ip().is_loopback()
+                && c.advertised_host == "127.0.0.1"
+                && !c.lan_access
+                && c.validate().is_ok()
+        };
+        let (c, s) = apply_saved(&program(), &NetworkSettings::default(), &[ip]);
+        assert_eq!(s, NetworkStatus::LoopbackOnly);
+        assert!(loopback(&c));
+        assert_eq!(c.service_addr.port(), DEFAULT_SERVICE_PORT);
+        // Off, with an address kept for later.
+        let off = NetworkSettings {
+            lan_access: false,
+            ..lan("192.168.0.10")
+        };
+        let (c, s) = apply_saved(&program(), &off, &[ip]);
+        assert_eq!(s, NetworkStatus::LoopbackOnly);
+        assert!(loopback(&c));
+        assert_eq!(c.service_addr.port(), 28443);
+        // The address is gone (DHCP gave the PC another one).
+        let (c, s) = apply_saved(
+            &program(),
+            &lan("192.168.0.10"),
+            &["192.168.0.11".parse().unwrap()],
+        );
+        assert_eq!(s, NetworkStatus::AddressMissing(ip));
+        assert!(loopback(&c));
+        // Saved values this build doesn't accept: defaults, loopback.
+        for bad in [
+            lan("8.8.8.8"),
+            lan("0.0.0.0"),
+            lan("127.0.0.1"),
+            lan("fe80::1"),
+            NetworkSettings {
+                service_port: 80,
+                ..lan("192.168.0.10")
+            },
+            NetworkSettings {
+                server_name: Some("PC\u{202E}".into()),
+                ..lan("192.168.0.10")
+            },
+        ] {
+            let local: Vec<IpAddr> = bad
+                .lan_address
+                .iter()
+                .filter_map(|a| a.parse().ok())
+                .collect();
+            let (c, s) = apply_saved(&program(), &bad, &local);
+            assert_eq!(s, NetworkStatus::Refused, "{bad:?}");
+            assert!(loopback(&c), "{bad:?}");
+            assert_eq!(c.service_addr.port(), DEFAULT_SERVICE_PORT);
+        }
+        // Not the program: the saved settings are never used.
+        let (c, s) = apply_saved(&BridgeConfig::default(), &lan("192.168.0.10"), &[ip]);
+        assert_eq!(s, NetworkStatus::NotUsed);
+        assert_eq!(c.service_addr, BridgeConfig::default().service_addr);
+        assert!(!c.lan_access);
+    }
+
+    /// M1: a start whose saved settings can't be bound falls back to this PC only, on the
+    /// program's default ports, and keeps the saved name. Addresses from the command line, or
+    /// settings that already are the fallback, never fall back.
+    #[test]
+    fn bind_fallback_is_this_pc_on_the_default_ports() {
+        let ip: IpAddr = "192.168.0.10".parse().unwrap();
+        let (applied, _) = apply_saved(&program(), &lan("192.168.0.10"), &[ip]);
+        let c = bind_fallback(&program(), &applied).unwrap();
+        assert_eq!(c.service_addr, "127.0.0.1:18443".parse().unwrap());
+        assert_eq!(c.pairing_addr, "127.0.0.1:18444".parse().unwrap());
+        assert_eq!(c.advertised_host, "127.0.0.1");
+        assert_eq!(c.server_name, "거실 PC");
+        assert!(!c.lan_access);
+        assert_eq!(c.validate(), Ok(()));
+        // Loopback with ports of its own falls back too.
+        let off = NetworkSettings {
+            lan_access: false,
+            ..lan("192.168.0.10")
+        };
+        let (applied, _) = apply_saved(&program(), &off, &[ip]);
+        assert!(bind_fallback(&program(), &applied).is_some());
+        // Already on the default ports: nothing else to try.
+        let (applied, _) = apply_saved(&program(), &NetworkSettings::default(), &[ip]);
+        assert!(bind_fallback(&program(), &applied).is_none());
+        // Addresses named on the command line.
+        let named = BridgeConfig {
+            service_addr: "127.0.0.1:28443".parse().unwrap(),
+            ..BridgeConfig::default()
+        };
+        assert!(bind_fallback(&named, &named).is_none());
+    }
+
+    #[test]
+    fn looser_source_limits_are_refused() {
+        use crate::netpolicy::SourceLimits;
+        let strict = BridgeConfig {
+            service_sources: SourceLimits {
+                exempt_loopback: false,
+                ..SourceLimits::SERVICE
+            },
+            ..BridgeConfig::default()
+        };
+        assert_eq!(strict.validate(), Ok(()));
+        let loose = BridgeConfig {
+            pairing_sources: SourceLimits::SERVICE,
+            ..BridgeConfig::default()
+        };
+        assert_eq!(loose.validate(), Err(ConfigError::LooseSourceLimits));
+    }
+
+    /// Same-network access never opens a public or unspecified address, and the G4 gate still
+    /// refuses everything else.
+    #[test]
+    fn lan_access_only_allows_private_addresses() {
+        for a in [
+            "192.168.0.10:1",
+            "10.0.0.2:1",
+            "172.16.5.5:1",
+            "[fd00::1]:1",
+        ] {
+            let addr: SocketAddr = a.parse().unwrap();
+            assert_eq!(check_bind(addr, false, true), Ok(()), "{a}");
+            assert_eq!(
+                check_bind(addr, false, false),
+                Err(ConfigError::ExternalNotEnabled(addr))
+            );
+        }
+        for a in [
+            "0.0.0.0:1",
+            "[::]:1",
+            "203.0.113.5:1",
+            "8.8.8.8:1",
+            "[2001:db8::1]:1",
+        ] {
+            let addr: SocketAddr = a.parse().unwrap();
+            assert_eq!(
+                check_bind(addr, false, true),
+                Err(ConfigError::ExternalNotEnabled(addr)),
+                "{a}"
+            );
+            assert_eq!(
+                check_bind(addr, true, true),
+                Err(ConfigError::G4GateNotPassed(addr)),
+                "{a}"
+            );
+        }
+    }
 
     /// The phone applies the same rule and limit to `serverName` in the QR code.
     #[test]
@@ -341,16 +665,16 @@ mod tests {
         ] {
             let addr: SocketAddr = a.parse().unwrap();
             assert_eq!(
-                check_bind(addr, false),
+                check_bind(addr, false, false),
                 Err(ConfigError::ExternalNotEnabled(addr))
             );
             assert_eq!(
-                check_bind(addr, true),
+                check_bind(addr, true, false),
                 Err(ConfigError::G4GateNotPassed(addr))
             );
         }
         for a in ["127.0.0.1:18443", "[::1]:18443", "127.0.0.2:0"] {
-            assert!(check_bind(a.parse().unwrap(), false).is_ok());
+            assert!(check_bind(a.parse().unwrap(), false, false).is_ok());
         }
         assert!(BridgeConfig::default().validate().is_ok());
         let c = BridgeConfig {

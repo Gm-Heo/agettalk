@@ -726,6 +726,9 @@ pub struct Loaded {
     pub emergency_locked: bool,
     /// The SSH/DB room configuration (schema 3). Empty for a new store.
     pub rooms: crate::rooms::RoomsRecords,
+    /// The network settings (schema 4). The defaults (same-network access off) for a new or
+    /// upgraded store.
+    pub network: crate::network::NetworkSettings,
 }
 
 pub(crate) struct Store {
@@ -959,6 +962,7 @@ impl Store {
             devices: store.current.state.devices.values().cloned().collect(),
             emergency_locked: store.current.state.emergency_locked,
             rooms: store.current.state.rooms.clone(),
+            network: store.current.state.network.clone(),
         };
         Ok((store, loaded))
     }
@@ -1387,6 +1391,46 @@ impl Store {
         self.note(result)
     }
 
+    /// Replace the network settings, with one audit entry in the same commit. `Refused` for a
+    /// malformed record: nothing is written then. The entry is written even if nothing changes.
+    pub fn save_network(
+        &mut self,
+        settings: crate::network::NetworkSettings,
+        note: AuditNote,
+    ) -> Result<(), StoreError> {
+        self.ready()?;
+        if !settings.well_formed() {
+            return Err(StoreError::Refused("malformed network settings"));
+        }
+        let mut next = self.current.state.clone();
+        next.network = settings;
+        self.commit_note(next, note)
+    }
+
+    /// Give or take one permission of a registered device that is not revoked, with one audit
+    /// entry in the same commit. `Refused` (nothing written) for an unknown or revoked device.
+    pub fn set_device_permission(
+        &mut self,
+        device_id: &str,
+        permission: &str,
+        on: bool,
+        note: AuditNote,
+    ) -> Result<(), StoreError> {
+        self.ready()?;
+        let mut next = self.current.state.clone();
+        match next.devices.get_mut(device_id) {
+            Some(d) if d.revoked_at.is_none() => {
+                if on {
+                    d.permissions.insert(permission.to_owned());
+                } else {
+                    d.permissions.remove(permission);
+                }
+            }
+            _ => return Err(StoreError::Refused("no such active device")),
+        }
+        self.commit_note(next, note)
+    }
+
     pub fn set_emergency(&mut self, locked: bool, at: OffsetDateTime) -> Result<(), StoreError> {
         self.ready()?;
         let mut next = self.current.state.clone();
@@ -1511,6 +1555,7 @@ pub(crate) fn create_store(opts: &StoreOptions, schema: &[Step]) -> Result<(), O
                 floor_version: Version(0, 0, 0),
             },
             rooms: Default::default(),
+            network: Default::default(),
         },
     )?;
     conn.close().map_err(|(_, e)| DbError::from(e))?;

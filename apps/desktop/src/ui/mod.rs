@@ -18,6 +18,7 @@ pub mod shutdown;
 pub mod status;
 #[cfg(test)]
 mod tests;
+pub mod theme;
 pub mod unlock;
 pub mod warnings;
 
@@ -190,6 +191,7 @@ pub fn draw(
             Screen::Shutdown => shutdown::draw(ui, model, now, &mut frame),
             Screen::Warnings => warnings::draw(ui, model, now),
             Screen::Help => help::draw(ui, model),
+            Screen::Network => config::network(ui, config_ui, model, now, &mut frame),
             Screen::Profiles => config::profiles(ui, config_ui, model, now, &mut frame),
             Screen::SshKeys => config::ssh_keys(ui, config_ui, model, now, &mut frame),
             Screen::HostKeys => config::host_keys(ui, model, now, &mut frame),
@@ -263,7 +265,7 @@ pub fn earlier_results(ui: &mut Ui, model: &Model, kind: ActionKind, frame: &mut
     frame.results_drawn.push(kind);
     for record in model.earlier(kind) {
         for line in result_lines(record) {
-            ui.label(text::earlier_request(&line));
+            ui.weak(text::earlier_request(&line));
         }
     }
 }

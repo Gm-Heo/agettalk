@@ -10,6 +10,7 @@
 
 mod app;
 mod fonts;
+mod launch;
 mod model;
 #[cfg(test)]
 mod test_support;
@@ -93,7 +94,10 @@ fn main() -> ExitCode {
         eprintln!("agettalk-desktop: invalid client name or version");
         return ExitCode::FAILURE;
     };
-    let port = RealPort::new(check_current_process().ok(), data_dir(), client, version);
+    let dir = data_dir();
+    let port = RealPort::new(check_current_process().ok(), dir.clone(), client, version);
+    // Section 5, option B: only the daemon next to this exe, with this GUI's folder.
+    let bridge_exe = launch::bridge_exe();
 
     let fonts = fonts::load();
     let lang = match &fonts {
@@ -138,13 +142,30 @@ fn main() -> ExitCode {
             if let Ok(defs) = fonts {
                 cc.egui_ctx.set_fonts(defs);
             }
+            ui::theme::apply(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
             let wake: worker::Wake = Arc::new(move || ctx.request_repaint());
             let no_target = port.problem().map(NoTarget::reason);
+            // Not without a folder, and not from a process that the admin channel refuses (for
+            // example, an elevated one): the daemon would inherit that.
+            let start_unavailable = match (port.problem(), &dir) {
+                (Some(_), _) => Some(admin_view::text::START_PROCESS_REFUSED),
+                (None, None) => Some(admin_view::text::START_NO_DATA_DIR),
+                (None, Some(_)) => None,
+            };
+            let launcher = match (port.problem(), dir) {
+                (None, Some(dir)) => Some(launch::Launcher::spawn(
+                    launch::Supervisor::new(launch::RealSpawner, bridge_exe, dir),
+                    Arc::clone(&wake),
+                )?),
+                _ => None,
+            };
             let workers = Workers::start(Arc::new(port), log.clone(), wake)?;
             Ok(Box::new(app::DesktopApp::new(
                 Model::new(log),
                 workers,
+                launcher,
+                start_unavailable,
                 lang,
                 notes,
                 no_target,

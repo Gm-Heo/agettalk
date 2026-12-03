@@ -65,11 +65,13 @@ class RoomRepository extends ChangeNotifier {
     required this.connector,
     required ApprovalKeyStore approvalKeys,
     Duration Function()? monotonic,
+    DateTime Function()? wallClock,
     this.autoReconnect = false,
     this.isDevFake = false,
     this.profileListTimeout = const Duration(seconds: 10),
   }) : _keys = approvalKeys,
-       _monotonic = monotonic ?? _defaultMonotonic();
+       _monotonic = monotonic ?? _defaultMonotonic(),
+       _wallClock = wallClock ?? DateTime.now;
 
   static Duration Function() _defaultMonotonic() {
     final sw = Stopwatch()..start();
@@ -103,6 +105,9 @@ class RoomRepository extends ChangeNotifier {
   final BridgeConnector connector;
   final ApprovalKeyStore _keys;
   final Duration Function() _monotonic;
+
+  /// 로그 줄을 받은 시각 표시용(화면 표시만, 순서·만료 판단에는 [_monotonic]).
+  final DateTime Function() _wallClock;
 
   BridgeSession? _session;
   LinkState link = LinkState.offline;
@@ -627,6 +632,10 @@ class RoomRepository extends ChangeNotifier {
     _notify();
   }
 
+  /// 이 휴대폰에 있는 이 브릿지의 승인 키 상태 (`approvalKey.status`, OS 프롬프트 없음).
+  /// PC 가 등록을 승인했는지는 알려 주지 않는다. 읽지 못하면 오류를 던진다.
+  Future<ApprovalKeyStatus> approvalKeyStatus() => _keys.status(bridgeId: bridgeId);
+
   /// 승인 키를 만들고 `approvalKey.enroll` 을 보낸다. 6자리 코드는 [enrollment] 에 나온다.
   Future<void> enrollApprovalKey() async {
     _requireUnlocked();
@@ -733,6 +742,7 @@ class RoomRepository extends ChangeNotifier {
         }
       }
       r.logLines.clear();
+      r.logTimes.clear();
       r.logBytes = 0;
       r.logCutBytes = 0;
       r.logGaps.clear();
@@ -1478,8 +1488,10 @@ class RoomRepository extends ChangeNotifier {
   /// 넘으면 이 방의 오래된 줄부터, 그래도 넘으면 다른 방의 오래된 줄부터 버린다.
   void _addLogLines(RoomView r, List<String> lines) {
     r.logLinesReceived += lines.length;
+    final at = _wallClock();
     for (final l in lines) {
       r.logLines.add(l);
+      r.logTimes.add(at);
       r.logBytes += utf8ByteLength(l);
     }
     if (r.logLines.length > maxLogLines) {
@@ -1487,7 +1499,7 @@ class RoomRepository extends ChangeNotifier {
       for (var i = 0; i < drop; i++) {
         r.logBytes -= utf8ByteLength(r.logLines[i]);
       }
-      r.logLines.removeRange(0, drop);
+      r.dropLogFront(drop);
     }
     var total = _rooms.values.fold<int>(0, (a, x) => a + x.logBytes);
     for (final victim in [r, ..._rooms.values.where((x) => !identical(x, r))]) {
@@ -1498,7 +1510,7 @@ class RoomRepository extends ChangeNotifier {
         total -= b;
         n++;
       }
-      if (n > 0) victim.logLines.removeRange(0, n);
+      if (n > 0) victim.dropLogFront(n);
       if (total <= maxLogBytesTotal) break;
     }
   }

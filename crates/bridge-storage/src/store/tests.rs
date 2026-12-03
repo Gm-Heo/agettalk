@@ -1700,7 +1700,7 @@ fn database_is_sqlcipher_and_needs_its_own_key() {
 
 const EXTRA: Step = &[("extra", "CREATE TABLE extra (id INTEGER PRIMARY KEY)")];
 /// One migration more than the real schema. (The name is older than the real schema 2.)
-const TEST_SCHEMA_2: &[Step] = &[db::V1, db::V2, db::V3, EXTRA];
+const TEST_SCHEMA_2: &[Step] = &[db::V1, db::V2, db::V3, db::V4, EXTRA];
 
 #[test]
 fn newer_schema_is_refused_and_untouched() {
@@ -1711,8 +1711,8 @@ fn newer_schema_is_refused_and_untouched() {
     assert!(matches!(
         open_err(&d.0),
         OpenError::NewerSchema {
-            found: 4,
-            supported: 3
+            found: 5,
+            supported: 4
         }
     ));
     assert_eq!(before, fs::read(d.db()).unwrap());
@@ -1739,8 +1739,8 @@ fn newer_schema_is_refused_and_untouched() {
     );
     assert_eq!((tree(&d.0), d.record()), before);
 
-    // S5-1: a real schema 3 store with room records, and a schema 2 build: refused as newer,
-    // never read as damage, and untouched.
+    // S5-1: a real store (schema 4 now) with room records, and a schema 2 build: refused as
+    // newer, never read as damage, and untouched.
     let d = TestDir::new();
     let (mut s, _) = open(&d.0);
     save_every_room_record(&mut s);
@@ -1753,7 +1753,7 @@ fn newer_schema_is_refused_and_untouched() {
         matches!(
             e,
             OpenError::NewerSchema {
-                found: 3,
+                found: 4,
                 supported: 2
             }
         ),
@@ -1797,8 +1797,12 @@ fn a_schema_1_store_migrates_to_2_and_keeps_its_devices_without_a_fingerprint() 
     drop(s);
 
     let (mut s, l) = open(&d.0);
-    // To 2, and on to 3 (S5-1).
-    assert_eq!(s.current.index.generation, generation + 2, "two migrations");
+    // To 2, on to 3 (S5-1), and on to 4 (network settings).
+    assert_eq!(
+        s.current.index.generation,
+        generation + 3,
+        "three migrations"
+    );
     assert_eq!(l.identity.bridge_id, first.identity.bridge_id);
     let a = find(&l, "dev-a").unwrap();
     assert_eq!(
@@ -2920,4 +2924,75 @@ fn a_review_at_start_names_no_option() {
             assert!(!text.contains(wrong), "{why:?} says '{wrong}': {text}");
         }
     }
+}
+
+// ------------------------------------------------------------------ network settings, permissions
+
+fn config_note(detail: &str) -> AuditNote {
+    AuditNote {
+        at: now(),
+        event: AuditEvent::ConfigChanged,
+        device_id: None,
+        detail: Some(detail.into()),
+    }
+}
+
+/// Schema 4: a new store has the defaults (same-network access off). Saved settings and a
+/// changed permission come back after a restart, each with its audit entry; a malformed record
+/// and an unknown or revoked device write nothing.
+#[test]
+fn network_settings_and_permissions_are_saved_with_an_audit_entry() {
+    use crate::network::NetworkSettings;
+    let d = TestDir::new();
+    let (mut s, first) = open(&d.0);
+    assert_eq!(first.network, NetworkSettings::default());
+    s.register_device(device("dev-a")).unwrap();
+    s.register_device(device("dev-b")).unwrap();
+    s.revoke_device("dev-b", now()).unwrap();
+    let lan = NetworkSettings {
+        server_name: Some("Home PC".into()),
+        lan_access: true,
+        lan_address: Some("192.168.0.10".into()),
+        service_port: 18443,
+        pairing_port: 18444,
+    };
+    let before = s.audit_log(100).unwrap().len();
+    s.save_network(lan.clone(), config_note("network lan=on"))
+        .unwrap();
+    let bad = NetworkSettings {
+        lan_address: None,
+        ..lan.clone()
+    };
+    assert!(matches!(
+        s.save_network(bad, config_note("x")),
+        Err(StoreError::Refused(_))
+    ));
+    s.set_device_permission("dev-a", "room.create", true, config_note("perm on"))
+        .unwrap();
+    for id in ["dev-b", "dev-x"] {
+        assert!(matches!(
+            s.set_device_permission(id, "room.create", true, config_note("perm on")),
+            Err(StoreError::Refused(_))
+        ));
+    }
+    assert_eq!(s.audit_log(100).unwrap().len(), before + 2);
+    drop(s);
+    let (mut s, loaded) = open(&d.0);
+    assert_eq!(loaded.network, lan);
+    let a = loaded
+        .devices
+        .iter()
+        .find(|d| d.device_id == "dev-a")
+        .unwrap();
+    assert!(a.permissions.contains("room.create"));
+    s.set_device_permission("dev-a", "room.create", false, config_note("perm off"))
+        .unwrap();
+    drop(s);
+    let (_, loaded) = open(&d.0);
+    let a = loaded
+        .devices
+        .iter()
+        .find(|d| d.device_id == "dev-a")
+        .unwrap();
+    assert!(!a.permissions.contains("room.create"));
 }

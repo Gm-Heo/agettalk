@@ -7,9 +7,9 @@ use admin_view::actions::UserAction;
 use admin_view::app::AppVm;
 use admin_view::dialog::RevokeDialog;
 use admin_view::text;
-use eframe::egui::{Button, Context, Rect, RichText};
+use eframe::egui::{Context, Rect, RichText};
 
-use super::{Frame, Probe, UiAction, risky, shell};
+use super::{Frame, Probe, UiAction, risky, shell, theme};
 
 pub fn draw(
     ctx: &Context,
@@ -26,15 +26,15 @@ pub fn draw(
         ui.label(text::REVOKE_BODY);
         ui.label(RichText::new(format!("기기 ID: {}", dialog.device_id)).monospace());
         ui.label(text::fingerprint_line(dialog.fingerprint.as_deref()));
-        ui.weak(text::DIALOG_KEYS);
+        theme::caption(ui, text::DIALOG_KEYS);
         ui.horizontal(|ui| {
-            let cancel = ui.add(Button::new(text::CANCEL));
+            let cancel = ui.add(theme::button(text::CANCEL));
             frame.probe(Probe::RevokeCancel, &cancel);
             if risky::clicked(ui, &cancel) {
                 frame.act(UiAction::CancelDialog);
             }
             let enabled = vm.allowed(UserAction::Revoke, now);
-            let confirm = ui.add_enabled(enabled, Button::new(text::REVOKE_CONFIRM));
+            let confirm = ui.add_enabled(enabled, theme::danger(ui, text::REVOKE_CONFIRM));
             frame.probe(Probe::RevokeConfirm, &confirm);
             if risky::clicked(ui, &confirm) {
                 frame.act(UiAction::ConfirmRevoke);

@@ -4,7 +4,8 @@
 1. 실행
    - 시작 메뉴 > agettalk > "agettalk Bridge": Bridge(콘솔 창)를 시작합니다.
      창에 명령을 입력해 관리하며, 끝낼 때는 quit 을 입력하세요. 창을 그냥 닫지 마세요.
-   - 시작 메뉴 > agettalk > "agettalk 관리": 실행 중인 Bridge에 연결하는 관리 GUI입니다.
+   - 시작 메뉴 > agettalk > "agettalk 관리": 관리 GUI입니다. 실행 중인 Bridge에 연결하고,
+     없으면 [Bridge 시작]으로 창 없이 시작합니다(창을 닫아도 Bridge는 계속 실행됨).
    - agettalk-admin.exe: 명령줄 관리 도구입니다(설치 폴더에서 agettalk-admin help).
    - 로그인 시 자동 실행은 아직 지원하지 않습니다(계획 단계). 설치 프로그램도 설정하지 않습니다.
 

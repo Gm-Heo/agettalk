@@ -103,10 +103,8 @@ class SecretInput {
         maxLines: 1,
         inputFormatters: [LengthLimitingTextInputFormatter(1024)],
         onSubmitted: onSubmitted == null ? null : (_) => onSubmitted(),
-        decoration: InputDecoration(
-          labelText: label,
-          border: const OutlineInputBorder(),
-        ),
+        // 모양은 앱 테마(입력창 모서리 12)를 따른다.
+        decoration: InputDecoration(labelText: label),
       );
 
   @override

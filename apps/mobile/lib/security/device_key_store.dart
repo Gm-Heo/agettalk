@@ -42,7 +42,8 @@ abstract final class DeviceKeyAlias {
 
 /// 기기 키 저장소 추상화 (요청서 §8.2, PROTOCOL.md §2).
 ///
-/// 개인키는 Android Keystore 안에서 생성되고 나오지 않는다 (iOS 는 미구현).
+/// 개인키는 Android Keystore·iOS Secure Enclave 안에서 생성되고 나오지 않는다 (iOS 는
+/// `DeviceKeys.swift`, 미검증 (Mac 빌드 필요)).
 /// Dart 는 공개키(SPKI)와 CSR 만 받는다. 개인키를 Dart 메모리, SharedPreferences, 파일,
 /// SQLite, 로그에 두지 않는다.
 ///
@@ -59,7 +60,8 @@ abstract interface class DeviceKeyStore {
   Future<void> discardCandidate(String alias);
 }
 
-/// Android Keystore 구현 (`AndroidDeviceKeys.kt`, `CredentialManager.kt`).
+/// 네이티브 구현: Android `AndroidDeviceKeys.kt`·`CredentialManager.kt`, iOS `DeviceKeys.swift`·
+/// `CredentialManager.swift` (iOS 미검증 (Mac 빌드 필요)).
 class NativeDeviceKeyStore implements DeviceKeyStore {
   const NativeDeviceKeyStore();
 

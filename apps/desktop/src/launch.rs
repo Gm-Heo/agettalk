@@ -1,0 +1,785 @@
+//! Starting the Bridge from the GUI (design section 5, option B, slice G6).
+//!
+//! # Rules
+//! - Only `agettalk-bridge.exe` from **this GUI exe's own canonical folder** is started: no
+//!   PATH search, no shell, the arguments passed one by one. It gets `--data-dir` with the
+//!   folder that this GUI uses, so both always meet at the same admin pipe.
+//! - Detached (`DETACHED_PROCESS`, a process group of its own), stdin, stdout and stderr null,
+//!   and out of the GUI's job (`CREATE_BREAKAWAY_FROM_JOB`). If the job refuses the breakaway,
+//!   it is tried once more without it, and the owner is warned. Error 740 (elevation required)
+//!   is a failure: nothing is ever started elevated.
+//! - **Never a second daemon while the child started here is alive.** The folder lock
+//!   (`DirLock`) keeps one daemon per folder anyway: a start refused because another one has it
+//!   ends with code 1, and the GUI connects to the running one as it always does.
+//! - Nothing here ends the child: no `TerminateProcess`, and dropping a `std::process::Child`
+//!   doesn't end it either. Closing the GUI leaves the Bridge running.
+//! - The UI thread does no I/O: the spawn and the polling of the child's exit code run on a
+//!   thread of their own ([`Launcher`]).
+//!
+//! Waiting for the connection (15 s) is only shown ([`lines`]): the control worker reconnects
+//! as it always does, and nothing is started again because of a timeout.
+
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use admin_view::actions::ConnState;
+use admin_view::text;
+use bridge_admin::proto::ShutdownMeaning;
+
+use crate::worker::Wake;
+
+/// The daemon's file name, next to the GUI's.
+pub const BRIDGE_EXE: &str = "agettalk-bridge.exe";
+/// How long a start waits for the connection before it says "still starting" (section 5).
+pub const CONNECT_WAIT: Duration = Duration::from_secs(15);
+/// How often the launcher thread looks at the child's exit code.
+const POLL: Duration = Duration::from_millis(250);
+
+const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_ELEVATION_REQUIRED: i32 = 740;
+
+/// Where the daemon must be: the folder of this exe's canonical path. `None` if the exe's own
+/// path can't be read.
+pub fn bridge_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = std::fs::canonicalize(exe).ok()?;
+    Some(plain(&exe.parent()?.join(BRIDGE_EXE)))
+}
+
+/// `\\?\D:\…` as `D:\…`, so that the child's own path (and what it prints) reads normally.
+/// Any other verbatim form (UNC, a device) is kept as it is.
+fn plain(path: &Path) -> PathBuf {
+    let s = path.as_os_str().to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest)
+            if rest.len() >= 3
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && &rest[1..3] == ":\\" =>
+        {
+            PathBuf::from(rest)
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+// ------------------------------------------------------------------ the process seam
+
+/// A started process. Only its exit code is ever looked at.
+pub trait ChildProcess: Send {
+    /// `Ok(None)` while it runs. The code as Windows reports it.
+    fn try_wait(&mut self) -> io::Result<Option<Option<u32>>>;
+}
+
+/// Starts processes. Real in the app, fake in the tests.
+pub trait Spawner: Send + 'static {
+    type Child: ChildProcess;
+    fn is_file(&self, path: &Path) -> bool;
+    /// Detached, null stdio, the arguments one by one. `breakaway`: out of the caller's job.
+    fn spawn(&self, exe: &Path, args: &[OsString], breakaway: bool) -> io::Result<Self::Child>;
+}
+
+pub struct RealSpawner;
+
+impl ChildProcess for std::process::Child {
+    fn try_wait(&mut self) -> io::Result<Option<Option<u32>>> {
+        // `code() as u32`: an NTSTATUS such as 0xC0000409 comes back negative.
+        Ok(std::process::Child::try_wait(self)?.map(|s| s.code().map(|c| c as u32)))
+    }
+}
+
+impl Spawner for RealSpawner {
+    type Child = std::process::Child;
+
+    fn is_file(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+
+    fn spawn(&self, exe: &Path, args: &[OsString], breakaway: bool) -> io::Result<Self::Child> {
+        use std::process::{Command, Stdio};
+        let mut command = Command::new(exe);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(dir) = exe.parent() {
+            command.current_dir(dir);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+            let mut flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+            if breakaway {
+                flags |= CREATE_BREAKAWAY_FROM_JOB;
+            }
+            command.creation_flags(flags);
+        }
+        #[cfg(not(windows))]
+        let _ = breakaway;
+        command.spawn()
+    }
+}
+
+// ------------------------------------------------------------------ the rules
+
+/// Why nothing was started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartFailure {
+    /// The daemon isn't next to the GUI (or the GUI's own path is unknown).
+    NotFound(Option<PathBuf>),
+    /// Error 740.
+    Elevation,
+    /// Any other error of the start, with Windows' code if there is one.
+    Os(Option<i32>),
+    /// The child started here earlier is still alive: never a second one.
+    ChildAlive,
+}
+
+/// What the launcher reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchEvent {
+    Started {
+        /// `false`: started inside the GUI's job after a refused breakaway (warned).
+        breakaway: bool,
+    },
+    NotStarted(StartFailure),
+    /// The child started here has ended. `None`: no code.
+    Exited(Option<u32>),
+}
+
+/// The rules of a start, apart from threads, so that the tests can drive them.
+pub struct Supervisor<S: Spawner> {
+    spawner: S,
+    exe: Option<PathBuf>,
+    data_dir: PathBuf,
+    child: Option<S::Child>,
+}
+
+impl<S: Spawner> Supervisor<S> {
+    pub fn new(spawner: S, exe: Option<PathBuf>, data_dir: PathBuf) -> Self {
+        Supervisor {
+            spawner,
+            exe,
+            data_dir,
+            child: None,
+        }
+    }
+
+    /// The owner pressed "Bridge 시작". An exit of the earlier child is reported first.
+    pub fn start(&mut self) -> Vec<LaunchEvent> {
+        let mut out: Vec<LaunchEvent> = self.poll().into_iter().collect();
+        if self.child.is_some() {
+            out.push(LaunchEvent::NotStarted(StartFailure::ChildAlive));
+            return out;
+        }
+        let exe = match &self.exe {
+            Some(exe) if self.spawner.is_file(exe) => exe.clone(),
+            other => {
+                out.push(LaunchEvent::NotStarted(StartFailure::NotFound(
+                    other.clone(),
+                )));
+                return out;
+            }
+        };
+        let args = [OsString::from("--data-dir"), self.data_dir.clone().into()];
+        let failure = |e: &io::Error| match e.raw_os_error() {
+            Some(ERROR_ELEVATION_REQUIRED) => StartFailure::Elevation,
+            code => StartFailure::Os(code),
+        };
+        let started = match self.spawner.spawn(&exe, &args, true) {
+            Ok(child) => Ok((child, true)),
+            // The job doesn't allow a breakaway: once more, inside it, and say so.
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                match self.spawner.spawn(&exe, &args, false) {
+                    Ok(child) => Ok((child, false)),
+                    Err(e) => Err(failure(&e)),
+                }
+            }
+            Err(e) => Err(failure(&e)),
+        };
+        out.push(match started {
+            Ok((child, breakaway)) => {
+                self.child = Some(child);
+                LaunchEvent::Started { breakaway }
+            }
+            Err(why) => LaunchEvent::NotStarted(why),
+        });
+        out
+    }
+
+    /// The child's exit, once. Nothing while it runs or when its state can't be read.
+    pub fn poll(&mut self) -> Option<LaunchEvent> {
+        let code = match self.child.as_mut()?.try_wait() {
+            Ok(Some(code)) => code,
+            Ok(None) | Err(_) => return None,
+        };
+        self.child = None;
+        Some(LaunchEvent::Exited(code))
+    }
+
+    pub fn has_child(&self) -> bool {
+        self.child.is_some()
+    }
+}
+
+// ------------------------------------------------------------------ the thread
+
+/// The launcher thread, as the UI thread holds it. Dropping it ends the thread; the child, if
+/// any, keeps running.
+pub struct Launcher {
+    starts: mpsc::Sender<()>,
+    events: mpsc::Receiver<LaunchEvent>,
+}
+
+impl Launcher {
+    pub fn spawn<S: Spawner>(mut supervisor: Supervisor<S>, wake: Wake) -> io::Result<Self> {
+        let (starts, requests) = mpsc::channel::<()>();
+        let (tx, events) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("agettalk-launcher".into())
+            .spawn(move || {
+                let send = |event| {
+                    let _ = tx.send(event);
+                    wake();
+                };
+                loop {
+                    let wait = if supervisor.has_child() {
+                        POLL
+                    } else {
+                        Duration::from_secs(3600)
+                    };
+                    match requests.recv_timeout(wait) {
+                        Ok(()) => supervisor.start().into_iter().for_each(send),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(event) = supervisor.poll() {
+                                send(event);
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })?;
+        Ok(Launcher { starts, events })
+    }
+
+    pub fn start(&self) {
+        let _ = self.starts.send(());
+    }
+
+    pub fn drain(&self) -> Vec<LaunchEvent> {
+        self.events.try_iter().collect()
+    }
+}
+
+// ------------------------------------------------------------------ what the UI shows
+
+/// What the UI knows of the start, from the launcher's events.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LaunchState {
+    #[default]
+    Idle,
+    /// Sent to the launcher, no answer yet.
+    Requested,
+    NotStarted(StartFailure),
+    /// The child runs.
+    Running {
+        since: Instant,
+        breakaway: bool,
+    },
+    Exited(Option<u32>),
+}
+
+impl LaunchState {
+    pub fn apply(&mut self, event: LaunchEvent, now: Instant) {
+        *self = match event {
+            LaunchEvent::Started { breakaway } => LaunchState::Running {
+                since: now,
+                breakaway,
+            },
+            // The child that was there keeps running: so does its state.
+            LaunchEvent::NotStarted(StartFailure::ChildAlive) => match self {
+                LaunchState::Running { .. } => return,
+                _ => LaunchState::NotStarted(StartFailure::ChildAlive),
+            },
+            LaunchEvent::NotStarted(why) => LaunchState::NotStarted(why),
+            LaunchEvent::Exited(code) => LaunchState::Exited(code),
+        };
+    }
+
+    /// Whether "Bridge 시작" may be pressed (besides the connection state's own rule).
+    pub fn can_start(&self) -> bool {
+        !matches!(self, LaunchState::Requested | LaunchState::Running { .. })
+    }
+
+    /// A Bridge answers now. "Did not start" would be wrong while one runs, so a refused start
+    /// is forgotten, and so is an exit that asks nothing more of the owner (0, 1, 6). An exit
+    /// that may have lost changes (3, 5, 7, an internal error, an unknown code) stays until
+    /// the owner dismisses it ([`LaunchState::dismiss`]).
+    pub fn on_connected(&mut self) {
+        let clear = match self {
+            LaunchState::NotStarted(_) => true,
+            LaunchState::Exited(code) => !sticky(*code),
+            LaunchState::Idle | LaunchState::Requested | LaunchState::Running { .. } => false,
+        };
+        if clear {
+            *self = LaunchState::Idle;
+        }
+    }
+
+    /// Whether the banner offers "닫기" for the start's result.
+    pub fn dismissable(&self) -> bool {
+        matches!(self, LaunchState::NotStarted(_) | LaunchState::Exited(_))
+    }
+
+    /// The owner closed the start's result.
+    pub fn dismiss(&mut self) {
+        if self.dismissable() {
+            *self = LaunchState::Idle;
+        }
+    }
+}
+
+/// An exit that stays on screen until dismissed, even once a Bridge answers again.
+fn sticky(code: Option<u32>) -> bool {
+    !matches!(code, Some(0 | 1 | 6))
+}
+
+/// The lines about the start for the banner: (text, needs attention).
+pub fn lines(
+    state: &LaunchState,
+    conn: ConnState,
+    last: Option<ShutdownMeaning>,
+    now: Instant,
+) -> Vec<(String, bool)> {
+    let waiting = conn == ConnState::DisconnectedOrStale;
+    match state {
+        LaunchState::Idle => Vec::new(),
+        LaunchState::Requested => vec![(text::START_REQUESTED.to_owned(), false)],
+        // Never "did not start" while a Bridge answers.
+        LaunchState::NotStarted(_) if conn == ConnState::Connected => Vec::new(),
+        LaunchState::NotStarted(why) => vec![(
+            match why {
+                StartFailure::NotFound(path) => text::start_not_found(
+                    &path
+                        .as_ref()
+                        .map_or_else(|| BRIDGE_EXE.to_owned(), |p| p.display().to_string()),
+                ),
+                StartFailure::Elevation => text::START_ELEVATION.to_owned(),
+                StartFailure::Os(code) => text::start_failed(*code),
+                StartFailure::ChildAlive => text::START_CHILD_ALIVE.to_owned(),
+            },
+            true,
+        )],
+        LaunchState::Running { since, breakaway } => {
+            let mut out = Vec::new();
+            if !breakaway {
+                out.push((text::START_NO_BREAKAWAY.to_owned(), true));
+            }
+            if waiting {
+                if now.saturating_duration_since(*since) < CONNECT_WAIT {
+                    out.push((text::STARTING.to_owned(), false));
+                } else {
+                    out.push((text::STILL_STARTING.to_owned(), true));
+                }
+            }
+            out
+        }
+        LaunchState::Exited(code) => {
+            let mut out = vec![(text::start_exited(*code, last), true)];
+            if *code == Some(1) {
+                out.push((text::START_HOW_TO_SEE_WHY.to_owned(), false));
+            }
+            out
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    /// One spawn as the fake saw it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Call {
+        exe: PathBuf,
+        args: Vec<OsString>,
+        breakaway: bool,
+    }
+
+    #[derive(Default)]
+    struct Script {
+        calls: Vec<Call>,
+        /// The results of the next spawns, in order. `Ok` makes a child.
+        results: VecDeque<Result<(), i32>>,
+        /// What every child's `try_wait` says next (shared: one child at a time here).
+        exit: Option<Option<u32>>,
+    }
+
+    #[derive(Clone, Default)]
+    struct Fake {
+        script: Arc<Mutex<Script>>,
+        exists: bool,
+    }
+
+    struct FakeChild(Arc<Mutex<Script>>);
+
+    impl ChildProcess for FakeChild {
+        fn try_wait(&mut self) -> io::Result<Option<Option<u32>>> {
+            Ok(self.0.lock().unwrap().exit)
+        }
+    }
+
+    impl Spawner for Fake {
+        type Child = FakeChild;
+        fn is_file(&self, _: &Path) -> bool {
+            self.exists
+        }
+        fn spawn(&self, exe: &Path, args: &[OsString], breakaway: bool) -> io::Result<FakeChild> {
+            let mut s = self.script.lock().unwrap();
+            s.calls.push(Call {
+                exe: exe.to_path_buf(),
+                args: args.to_vec(),
+                breakaway,
+            });
+            match s.results.pop_front().unwrap_or(Ok(())) {
+                Ok(()) => Ok(FakeChild(Arc::clone(&self.script))),
+                Err(code) => Err(io::Error::from_raw_os_error(code)),
+            }
+        }
+    }
+
+    fn exe() -> PathBuf {
+        PathBuf::from(r"C:\Program Files\agettalk\agettalk-bridge.exe")
+    }
+
+    fn data() -> PathBuf {
+        PathBuf::from(r"D:\agettalk-data")
+    }
+
+    fn supervisor(fake: &Fake) -> Supervisor<Fake> {
+        Supervisor::new(fake.clone(), Some(exe()), data())
+    }
+
+    fn calls(fake: &Fake) -> Vec<Call> {
+        fake.script.lock().unwrap().calls.clone()
+    }
+
+    #[test]
+    fn starts_the_exe_next_to_the_gui_with_the_same_folder_detached() {
+        let fake = Fake {
+            exists: true,
+            ..Fake::default()
+        };
+        let mut s = supervisor(&fake);
+        assert_eq!(s.start(), vec![LaunchEvent::Started { breakaway: true }]);
+        let call = &calls(&fake)[0];
+        assert_eq!(call.exe, exe());
+        assert_eq!(
+            call.args,
+            vec![OsString::from("--data-dir"), data().into_os_string()]
+        );
+        assert!(call.breakaway);
+    }
+
+    #[test]
+    fn never_a_second_daemon_while_the_child_is_alive() {
+        let fake = Fake {
+            exists: true,
+            ..Fake::default()
+        };
+        let mut s = supervisor(&fake);
+        s.start();
+        for _ in 0..3 {
+            assert_eq!(
+                s.start(),
+                vec![LaunchEvent::NotStarted(StartFailure::ChildAlive)]
+            );
+        }
+        assert_eq!(calls(&fake).len(), 1);
+        // Once it has ended, its code first, then a new start.
+        fake.script.lock().unwrap().exit = Some(Some(1));
+        assert_eq!(
+            s.start(),
+            vec![
+                LaunchEvent::Exited(Some(1)),
+                LaunchEvent::Started { breakaway: true }
+            ]
+        );
+        assert_eq!(calls(&fake).len(), 2);
+    }
+
+    #[test]
+    fn a_refused_breakaway_is_tried_once_more_without_it() {
+        let fake = Fake {
+            exists: true,
+            ..Fake::default()
+        };
+        fake.script.lock().unwrap().results = [Err(ERROR_ACCESS_DENIED), Ok(())].into();
+        let mut s = supervisor(&fake);
+        assert_eq!(s.start(), vec![LaunchEvent::Started { breakaway: false }]);
+        let calls = calls(&fake);
+        assert_eq!(
+            calls.iter().map(|c| c.breakaway).collect::<Vec<_>>(),
+            [true, false]
+        );
+
+        // Refused twice: one retry only, and nothing runs.
+        let fake = Fake {
+            exists: true,
+            ..Fake::default()
+        };
+        fake.script.lock().unwrap().results =
+            [Err(ERROR_ACCESS_DENIED), Err(ERROR_ACCESS_DENIED)].into();
+        let mut s = supervisor(&fake);
+        assert_eq!(
+            s.start(),
+            vec![LaunchEvent::NotStarted(StartFailure::Os(Some(
+                ERROR_ACCESS_DENIED
+            )))]
+        );
+        assert_eq!(super::tests::calls(&fake).len(), 2);
+        assert!(!s.has_child());
+    }
+
+    #[test]
+    fn elevation_required_is_a_failure_without_a_retry() {
+        let fake = Fake {
+            exists: true,
+            ..Fake::default()
+        };
+        fake.script.lock().unwrap().results = [Err(ERROR_ELEVATION_REQUIRED)].into();
+        let mut s = supervisor(&fake);
+        assert_eq!(
+            s.start(),
+            vec![LaunchEvent::NotStarted(StartFailure::Elevation)]
+        );
+        assert_eq!(calls(&fake).len(), 1);
+        assert!(!s.has_child());
+    }
+
+    #[test]
+    fn a_missing_exe_starts_nothing() {
+        let fake = Fake::default();
+        let mut s = supervisor(&fake);
+        assert_eq!(
+            s.start(),
+            vec![LaunchEvent::NotStarted(StartFailure::NotFound(Some(exe())))]
+        );
+        let mut s = Supervisor::new(fake.clone(), None, data());
+        assert_eq!(
+            s.start(),
+            vec![LaunchEvent::NotStarted(StartFailure::NotFound(None))]
+        );
+        assert!(calls(&fake).is_empty());
+    }
+
+    #[test]
+    fn the_exit_code_is_reported_once() {
+        let fake = Fake {
+            exists: true,
+            ..Fake::default()
+        };
+        let mut s = supervisor(&fake);
+        s.start();
+        assert_eq!(s.poll(), None);
+        fake.script.lock().unwrap().exit = Some(Some(0));
+        assert_eq!(s.poll(), Some(LaunchEvent::Exited(Some(0))));
+        assert_eq!(s.poll(), None);
+    }
+
+    #[test]
+    fn the_thread_reports_the_start_and_the_exit() {
+        let fake = Fake {
+            exists: true,
+            ..Fake::default()
+        };
+        let woken = Arc::new(Mutex::new(0));
+        let w = Arc::clone(&woken);
+        let launcher =
+            Launcher::spawn(supervisor(&fake), Arc::new(move || *w.lock().unwrap() += 1)).unwrap();
+        launcher.start();
+        let seen = RefCell::new(Vec::new());
+        let wait_for = |n: usize| {
+            let start = Instant::now();
+            while seen.borrow().len() < n {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "{:?}",
+                    seen.borrow()
+                );
+                seen.borrow_mut().extend(launcher.drain());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for(1);
+        fake.script.lock().unwrap().exit = Some(Some(3));
+        wait_for(2);
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                LaunchEvent::Started { breakaway: true },
+                LaunchEvent::Exited(Some(3))
+            ]
+        );
+        assert!(*woken.lock().unwrap() >= 2);
+    }
+
+    #[test]
+    fn the_banner_says_starting_then_still_starting_and_never_while_connected() {
+        let t0 = Instant::now();
+        let mut state = LaunchState::Idle;
+        state.apply(LaunchEvent::Started { breakaway: true }, t0);
+        assert!(!state.can_start());
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let only = |l: Vec<(String, bool)>| l.into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+        assert_eq!(
+            only(lines(&state, ConnState::DisconnectedOrStale, None, at(1))),
+            [text::STARTING]
+        );
+        assert_eq!(
+            only(lines(&state, ConnState::DisconnectedOrStale, None, at(15))),
+            [text::STILL_STARTING]
+        );
+        assert!(lines(&state, ConnState::Connected, None, at(20)).is_empty());
+        // A second press while it runs keeps the running state.
+        state.apply(LaunchEvent::NotStarted(StartFailure::ChildAlive), at(2));
+        assert!(matches!(state, LaunchState::Running { .. }));
+        // A refused breakaway is always said.
+        let mut inside = LaunchState::Idle;
+        inside.apply(LaunchEvent::Started { breakaway: false }, t0);
+        assert_eq!(
+            only(lines(&inside, ConnState::Connected, None, at(1))),
+            [text::START_NO_BREAKAWAY]
+        );
+    }
+
+    #[test]
+    fn an_exit_shows_its_code_and_meaning() {
+        let now = Instant::now();
+        let mut state = LaunchState::Running {
+            since: now,
+            breakaway: true,
+        };
+        state.apply(LaunchEvent::Exited(Some(1)), now);
+        assert!(state.can_start());
+        let l = lines(&state, ConnState::DisconnectedOrStale, None, now);
+        assert!(l[0].0.contains("종료 코드 1"), "{l:?}");
+        assert_eq!(l[1].0, text::START_HOW_TO_SEE_WHY);
+        let l = lines(
+            &LaunchState::Exited(Some(0xC000_0409)),
+            ConnState::DisconnectedOrStale,
+            None,
+            now,
+        );
+        assert!(l[0].0.contains("내부 오류"), "{l:?}");
+        for failure in [
+            StartFailure::NotFound(Some(exe())),
+            StartFailure::Elevation,
+            StartFailure::Os(Some(2)),
+            StartFailure::ChildAlive,
+        ] {
+            let l = lines(
+                &LaunchState::NotStarted(failure),
+                ConnState::DisconnectedOrStale,
+                None,
+                now,
+            );
+            assert_eq!(l.len(), 1);
+            assert!(!l[0].0.contains("실패"), "{l:?}");
+        }
+    }
+
+    #[test]
+    fn a_start_result_clears_once_a_bridge_answers_unless_it_may_have_lost_changes() {
+        let now = Instant::now();
+        // A refused start: never said while connected, and forgotten once connected.
+        let mut s = LaunchState::NotStarted(StartFailure::Elevation);
+        assert!(lines(&s, ConnState::Connected, None, now).is_empty());
+        assert!(s.dismissable());
+        s.on_connected();
+        assert_eq!(s, LaunchState::Idle);
+        // Exits that ask nothing more go; 3, 5, 7, internal and unknown stay until dismissed.
+        for code in [0, 1, 6] {
+            let mut s = LaunchState::Exited(Some(code));
+            s.on_connected();
+            assert_eq!(s, LaunchState::Idle, "{code}");
+        }
+        for code in [
+            Some(3),
+            Some(5),
+            Some(7),
+            Some(101),
+            Some(0xC000_0409),
+            Some(42),
+            None,
+        ] {
+            let mut s = LaunchState::Exited(code);
+            s.on_connected();
+            assert_eq!(s, LaunchState::Exited(code));
+            assert!(!lines(&s, ConnState::Connected, None, now).is_empty());
+            s.dismiss();
+            assert_eq!(s, LaunchState::Idle);
+        }
+        // Nothing to dismiss while a start is on its way or the child runs.
+        let mut running = LaunchState::Running {
+            since: now,
+            breakaway: true,
+        };
+        running.dismiss();
+        running.on_connected();
+        assert!(matches!(running, LaunchState::Running { .. }));
+    }
+
+    /// The real spawner: detached, null stdio, separate arguments, and the child's code read
+    /// back. With `cmd.exe` from System32 as the child (tests only), so that no Bridge runs.
+    #[cfg(windows)]
+    #[test]
+    fn the_real_spawner_starts_detached_and_reads_the_exit_code() {
+        let root = std::env::var_os("SystemRoot").map(PathBuf::from);
+        let Some(cmd) = root.map(|r| r.join("System32").join("cmd.exe")) else {
+            return;
+        };
+        let args = [OsString::from("/d"), "/c".into(), "exit 7".into()];
+        let mut child = match RealSpawner.spawn(&cmd, &args, true) {
+            Ok(child) => child,
+            // A job that refuses a breakaway: the same as the retry does.
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                RealSpawner.spawn(&cmd, &args, false).unwrap()
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let start = Instant::now();
+        let code = loop {
+            if let Some(code) = ChildProcess::try_wait(&mut child).unwrap() {
+                break code;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(code, Some(7));
+        assert!(RealSpawner.is_file(&cmd));
+        assert!(!RealSpawner.is_file(&cmd.with_file_name("no-such-agettalk.exe")));
+    }
+
+    #[test]
+    fn a_verbatim_drive_path_reads_plainly() {
+        assert_eq!(
+            plain(Path::new(
+                r"\\?\C:\Program Files\agettalk\agettalk-bridge.exe"
+            )),
+            PathBuf::from(r"C:\Program Files\agettalk\agettalk-bridge.exe")
+        );
+        let unc = Path::new(r"\\?\UNC\server\share\agettalk-bridge.exe");
+        assert_eq!(plain(unc), unc.to_path_buf());
+    }
+}

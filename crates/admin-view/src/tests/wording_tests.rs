@@ -539,8 +539,8 @@ fn exit_code_table() {
         (5, D::Unsaved),
         (6, D::ProtectionBehind),
         (7, D::SavingFailed(None)),
-        (101, D::Internal),
-        (0xC000_0409, D::Internal),
+        (101, D::Internal(101)),
+        (0xC000_0409, D::Internal(0xC000_0409)),
         (2, D::Unknown(2)),
         (42, D::Unknown(42)),
     ];

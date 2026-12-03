@@ -113,10 +113,13 @@ class CredentialManager(
         serviceEndpoint: String,
         certificateDer: ByteArray,
         caCertDer: ByteArray,
+        /** The bridge's name for the list. Null keeps the name of an earlier record, if any. */
+        displayName: String? = null,
     ) = locked {
         if (bridgeIdOf(alias) != bridgeId || !KeyAliases.isUuid(deviceId)) {
             fail(ErrorCodes.INVALID_ARGUMENT)
         }
+        CredentialStore.requireValidName(displayName)
         Endpoints.service(serviceEndpoint)
         val previous = store.read(bridgeId)
         if (previous != null && !previous.pin.sameAs(pin)) fail(ErrorCodes.CREDENTIAL_PIN_CONFLICT)
@@ -124,7 +127,10 @@ class CredentialManager(
         val spki = requireHardware(alias).spki
         DeviceCertificate.verifyIssued(certificateDer, caCertDer, spki, deviceId, clock())
         val durable = store.write(
-            BridgeCredential(bridgeId, pin, alias, deviceId, serviceEndpoint, certificateDer),
+            BridgeCredential(
+                bridgeId, pin, alias, deviceId, serviceEndpoint, certificateDer,
+                displayName ?: previous?.displayName,
+            ),
         )
         // Already committed: a failed cleanup must not be reported as a failed pairing. The old
         // key is now an unused candidate and is removed when the next pairing starts. If the

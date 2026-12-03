@@ -181,6 +181,28 @@ impl StoreHandle {
         self.run(move |s| s.record_audit(note)).await
     }
 
+    /// The network settings with one audit entry, in one commit. `Ok` only once it is on disk.
+    pub async fn save_network(
+        &self,
+        settings: crate::network::NetworkSettings,
+        note: crate::db::AuditNote,
+    ) -> Result<(), StoreError> {
+        self.run(move |s| s.save_network(settings, note)).await
+    }
+
+    /// One permission of an active device, with one audit entry, in one commit.
+    pub async fn set_device_permission(
+        &self,
+        device_id: &str,
+        permission: &'static str,
+        on: bool,
+        note: crate::db::AuditNote,
+    ) -> Result<(), StoreError> {
+        let id = device_id.to_string();
+        self.run(move |s| s.set_device_permission(&id, permission, on, note))
+            .await
+    }
+
     pub async fn set_emergency(&self, locked: bool, at: OffsetDateTime) -> Result<(), StoreError> {
         self.run(move |s| s.set_emergency(locked, at)).await
     }

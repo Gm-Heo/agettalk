@@ -26,11 +26,12 @@ use std::time::{Duration, Instant};
 
 use bridge_admin::proto::{
     ApprovalKeyApprove, ApprovalKeyRef, ApprovalKeyStatus, ApprovalKeyView, ApprovalKeysPage,
-    AttemptProblem, Command, DbChannelBinding, DisplayName, Empty, EndpointRef, HostKeyApprove,
-    HostKeyView, HostKeysPage, InstanceId, OkResult, PROFILES_PAGE_MAX, PageLimit, PcPath,
-    ProfileId, ProfileKind, ProfileRef, ProfileSpec, ProfileUpdate, ProfileView, ProfilesList,
-    ReadResult, RoomId, RoomRef, RoomView, RoomsPage, Sas, SshKeyId, SshKeyImport, SshKeyRef,
-    SshKeyView, SshKeysPage, TlsAnchor,
+    AttemptProblem, Command, DbChannelBinding, Device, DeviceId, DevicePermissionSet, DisplayName,
+    Empty, EndpointRef, GrantablePermission, HostKeyApprove, HostKeyView, HostKeysPage, InstanceId,
+    LanAddress, NetworkRunning, NetworkSpec, NetworkView, OkResult, PROFILES_PAGE_MAX, PageLimit,
+    PcPath, ProfileId, ProfileKind, ProfileRef, ProfileSpec, ProfileUpdate, ProfileView,
+    ProfilesList, ReadResult, Revocation, RoomId, RoomRef, RoomView, RoomsPage, Sas, SshKeyId,
+    SshKeyImport, SshKeyRef, SshKeyView, SshKeysPage, TlsAnchor,
 };
 use bridge_admin::transport::RequestError;
 pub use zeroize::Zeroizing;
@@ -48,15 +49,21 @@ pub enum ConfigScreen {
     HostKeys,
     ApprovalKeys,
     Rooms,
+    /// The network settings (server name, same-network access, address, ports).
+    Network,
+    /// A device permission. Has no list of its own: the devices screen shows the devices.
+    DevicePermissions,
 }
 
 impl ConfigScreen {
-    pub const ALL: [ConfigScreen; 5] = [
+    pub const ALL: [ConfigScreen; 7] = [
         ConfigScreen::Profiles,
         ConfigScreen::SshKeys,
         ConfigScreen::HostKeys,
         ConfigScreen::ApprovalKeys,
         ConfigScreen::Rooms,
+        ConfigScreen::Network,
+        ConfigScreen::DevicePermissions,
     ];
 
     /// The lists that the screen shows. The profile form picks keys from the key list.
@@ -67,6 +74,8 @@ impl ConfigScreen {
             ConfigScreen::HostKeys => &[ConfigScreen::HostKeys],
             ConfigScreen::ApprovalKeys => &[ConfigScreen::ApprovalKeys],
             ConfigScreen::Rooms => &[ConfigScreen::Rooms],
+            ConfigScreen::Network => &[ConfigScreen::Network],
+            ConfigScreen::DevicePermissions => &[],
         }
     }
 }
@@ -82,6 +91,7 @@ pub enum ConfigList {
     HostKeys,
     ApprovalKeys,
     Rooms,
+    Network,
 }
 
 impl ConfigList {
@@ -93,6 +103,8 @@ impl ConfigList {
             ConfigScreen::HostKeys => ConfigList::HostKeys,
             ConfigScreen::ApprovalKeys => ConfigList::ApprovalKeys,
             ConfigScreen::Rooms => ConfigList::Rooms,
+            // Never asked: the permission screen has no list.
+            ConfigScreen::Network | ConfigScreen::DevicePermissions => ConfigList::Network,
         }
     }
 
@@ -103,6 +115,7 @@ impl ConfigList {
             ConfigList::HostKeys => ConfigScreen::HostKeys,
             ConfigList::ApprovalKeys => ConfigScreen::ApprovalKeys,
             ConfigList::Rooms => ConfigScreen::Rooms,
+            ConfigList::Network => ConfigScreen::Network,
         }
     }
 
@@ -117,6 +130,7 @@ impl ConfigList {
             ConfigList::HostKeys => Command::HostKeysList(Empty {}),
             ConfigList::ApprovalKeys => Command::ApprovalKeysList(Empty {}),
             ConfigList::Rooms => Command::RoomsList(Empty {}),
+            ConfigList::Network => Command::NetworkGet(Empty {}),
         })
     }
 }
@@ -201,6 +215,7 @@ pub struct ConfigLists {
     pub host_keys: Listed<HostKeysPage>,
     pub approval_keys: Listed<ApprovalKeysPage>,
     pub rooms: Listed<RoomsPage>,
+    pub network: Listed<NetworkView>,
 }
 
 impl ConfigLists {
@@ -211,6 +226,8 @@ impl ConfigLists {
             ConfigScreen::HostKeys => self.host_keys.wants(current),
             ConfigScreen::ApprovalKeys => self.approval_keys.wants(current),
             ConfigScreen::Rooms => self.rooms.wants(current),
+            ConfigScreen::Network => self.network.wants(current),
+            ConfigScreen::DevicePermissions => false,
         }
     }
 
@@ -221,6 +238,8 @@ impl ConfigLists {
             ConfigScreen::HostKeys => self.host_keys.waiting = waiting,
             ConfigScreen::ApprovalKeys => self.approval_keys.waiting = waiting,
             ConfigScreen::Rooms => self.rooms.waiting = waiting,
+            ConfigScreen::Network => self.network.waiting = waiting,
+            ConfigScreen::DevicePermissions => {}
         }
     }
 
@@ -245,6 +264,8 @@ impl ConfigLists {
                 ConfigScreen::HostKeys => self.host_keys.reload(),
                 ConfigScreen::ApprovalKeys => self.approval_keys.reload(),
                 ConfigScreen::Rooms => self.rooms.reload(),
+                ConfigScreen::Network => self.network.reload(),
+                ConfigScreen::DevicePermissions => {}
             }
         }
     }
@@ -335,6 +356,10 @@ impl ConfigLists {
                 store(&mut self.rooms, instance, page);
                 None
             }
+            (ConfigList::Network, OkResult::Network(view)) => {
+                store(&mut self.network, instance, view);
+                None
+            }
             (_, _) => {
                 self.set_problem(screen, text::config_list_unexpected(what));
                 None
@@ -349,6 +374,8 @@ impl ConfigLists {
             ConfigScreen::HostKeys => self.host_keys.take_dirty(),
             ConfigScreen::ApprovalKeys => self.approval_keys.take_dirty(),
             ConfigScreen::Rooms => self.rooms.take_dirty(),
+            ConfigScreen::Network => self.network.take_dirty(),
+            ConfigScreen::DevicePermissions => false,
         }
     }
 
@@ -359,6 +386,8 @@ impl ConfigLists {
             ConfigScreen::HostKeys => &mut self.host_keys.problem,
             ConfigScreen::ApprovalKeys => &mut self.approval_keys.problem,
             ConfigScreen::Rooms => &mut self.rooms.problem,
+            ConfigScreen::Network => &mut self.network.problem,
+            ConfigScreen::DevicePermissions => return,
         };
         *slot = Some(problem);
     }
@@ -395,6 +424,8 @@ pub enum ConfigChange {
     ApprovalKeyApprove(ApprovalKeyApprove),
     ApprovalKeyRevoke(ApprovalKeyRef),
     RoomRemove(RoomRef),
+    NetworkSet(NetworkSpec),
+    DevicePermissionSet(DevicePermissionSet),
 }
 
 impl ConfigChange {
@@ -412,6 +443,8 @@ impl ConfigChange {
                 ConfigScreen::ApprovalKeys
             }
             ConfigChange::RoomRemove(_) => ConfigScreen::Rooms,
+            ConfigChange::NetworkSet(_) => ConfigScreen::Network,
+            ConfigChange::DevicePermissionSet(_) => ConfigScreen::DevicePermissions,
         }
     }
 
@@ -427,6 +460,8 @@ impl ConfigChange {
             ConfigChange::ApprovalKeyApprove(a) => Command::ApprovalKeyApprove(a),
             ConfigChange::ApprovalKeyRevoke(a) => Command::ApprovalKeyRevoke(a),
             ConfigChange::RoomRemove(r) => Command::RoomRemove(r),
+            ConfigChange::NetworkSet(s) => Command::NetworkSet(s),
+            ConfigChange::DevicePermissionSet(p) => Command::DevicePermissionSet(p),
         }
     }
 }
@@ -473,6 +508,21 @@ enum Target {
     ApprovalApprove(ApprovalKeyRef),
     ApprovalRevoke(ApprovalKeyRef),
     RoomRemove(RoomId),
+    /// Save the network settings. `old`: the saved ones, as listed. `lan_now`: the running
+    /// Bridge listens on the network now. `old_unclear`: the newest save's result isn't known,
+    /// so the disk may hold other values than `old`.
+    NetworkSet {
+        spec: NetworkSpec,
+        old: Box<NetworkSpec>,
+        lan_now: bool,
+        old_unclear: bool,
+    },
+    /// Give or take `room.create`. `name`: the device as listed, for the dialog.
+    Permission {
+        device_id: DeviceId,
+        granted: bool,
+        name: String,
+    },
 }
 
 impl Target {
@@ -494,6 +544,9 @@ impl Target {
             | Target::KeyImport(_)
             | Target::HostKeyApprove(_)
             | Target::ApprovalApprove(_) => true,
+            // Turning same-network access on (or keeping it on), or giving a permission.
+            Target::NetworkSet { spec, .. } => spec.lan_access,
+            Target::Permission { granted, .. } => *granted,
             Target::ProfileUpdate { .. } => !matches!(
                 self.update_loosenings(),
                 Some(Some(list)) if list.is_empty()
@@ -515,6 +568,29 @@ impl Target {
             Target::HostKeyApprove(_) | Target::HostKeyForget { .. } => ConfigScreen::HostKeys,
             Target::ApprovalApprove(_) | Target::ApprovalRevoke(_) => ConfigScreen::ApprovalKeys,
             Target::RoomRemove(_) => ConfigScreen::Rooms,
+            Target::NetworkSet { .. } => ConfigScreen::Network,
+            Target::Permission { .. } => ConfigScreen::DevicePermissions,
+        }
+    }
+
+    /// Same-network access goes on, or to another address or port, with this change.
+    fn opens_lan(&self) -> bool {
+        match self {
+            Target::NetworkSet {
+                spec,
+                old,
+                old_unclear,
+                ..
+            } => {
+                // Old values that may not be on disk count as off.
+                spec.lan_access
+                    && (*old_unclear
+                        || !old.lan_access
+                        || old.lan_address != spec.lan_address
+                        || old.service_port != spec.service_port
+                        || old.pairing_port != spec.pairing_port)
+            }
+            _ => false,
         }
     }
 }
@@ -662,6 +738,52 @@ impl ConfigTarget {
         ConfigTarget::listed(Target::RoomRemove(view.room_id.clone()), run)
     }
 
+    /// Save the network settings, from the network screen's form. Checked like the daemon
+    /// checks them (`config::saved_ok`): a name that follows the rule, ports from 1024 that
+    /// differ, and with same-network access on, one of this PC's private addresses as listed.
+    /// `current` is the screen's last read, of run `run`.
+    pub fn network_set(
+        form: &NetworkForm,
+        current: &NetworkView,
+        run: Option<InstanceId>,
+    ) -> Result<Self, String> {
+        let spec = form.validate(current)?;
+        Ok(ConfigTarget::listed(
+            Target::NetworkSet {
+                spec,
+                old: Box::new(current.saved.clone()),
+                lan_now: matches!(current.running, NetworkRunning::Lan(_)),
+                old_unclear: false,
+            },
+            run,
+        ))
+    }
+
+    /// The newest network save's result isn't known (`configSaveUnknown`, or no answer): the
+    /// listed saved values may not be what is on disk. Turning same-network access on then
+    /// always needs its words, and the dialog says so.
+    pub fn saved_unclear(mut self) -> Self {
+        if let Target::NetworkSet { old_unclear, .. } = &mut self.target {
+            *old_unclear = true;
+        }
+        self
+    }
+
+    /// Give (`granted`) or take `room.create` of a listed device that is not revoked.
+    pub fn permission_set(device: &Device, granted: bool, run: Option<InstanceId>) -> Option<Self> {
+        if !matches!(device.revocation, Revocation::NotRevoked(_)) {
+            return None;
+        }
+        Some(ConfigTarget::listed(
+            Target::Permission {
+                device_id: device.device_id,
+                granted,
+                name: text::device_name(device.name.as_ref().map(|n| n.as_str())),
+            },
+            run,
+        ))
+    }
+
     /// The screen that shows its result.
     pub fn screen(&self) -> ConfigScreen {
         self.target.screen()
@@ -807,6 +929,9 @@ impl ConfigDialog {
             Target::ApprovalApprove(_) => "승인 키 승인",
             Target::ApprovalRevoke(_) => "승인 키 폐기",
             Target::RoomRemove(_) => "방 지우기",
+            Target::NetworkSet { .. } => "네트워크 설정 저장",
+            Target::Permission { granted: true, .. } => "방 만들기 권한 주기",
+            Target::Permission { .. } => "방 만들기 권한 빼기",
         }
     }
 
@@ -821,6 +946,9 @@ impl ConfigDialog {
             Target::HostKeyForget { .. } => "잊기",
             Target::ApprovalApprove(_) => "승인",
             Target::ApprovalRevoke(_) => "폐기",
+            Target::NetworkSet { .. } => "저장",
+            Target::Permission { granted: true, .. } => "권한 주기",
+            Target::Permission { .. } => "권한 빼기",
         }
     }
 
@@ -845,6 +973,23 @@ impl ConfigDialog {
             Target::ApprovalApprove(r) => text::approval_approve_lines(r),
             Target::ApprovalRevoke(r) => vec![text::approval_revoke_line(r)],
             Target::RoomRemove(id) => vec![text::room_remove_line(id)],
+            Target::NetworkSet {
+                spec,
+                old,
+                old_unclear,
+                ..
+            } => {
+                let mut lines = text::network_set_lines(old, spec);
+                if *old_unclear {
+                    lines.insert(0, text::NETWORK_SAVE_UNCLEAR.to_owned());
+                }
+                lines
+            }
+            Target::Permission {
+                device_id,
+                granted,
+                name,
+            } => text::permission_lines(device_id, name, *granted),
         }
     }
 
@@ -867,6 +1012,16 @@ impl ConfigDialog {
                 trusted,
                 ..
             } if *trusted > 0 => out.push(text::HOST_KEY_TRUSTED_TOO.to_owned()),
+            Target::NetworkSet { spec, .. } if spec.lan_access => {
+                out.extend(text::LAN_DIALOG_WARNING.iter().map(|l| (*l).to_owned()));
+            }
+            // Off only at the next start: until then the network can still reach the Bridge.
+            Target::NetworkSet { lan_now: true, .. } => {
+                out.extend(text::LAN_OFF_WARNING.iter().map(|l| (*l).to_owned()));
+            }
+            Target::Permission { granted: true, .. } => {
+                out.extend(text::ROOM_CREATE_WARNING.iter().map(|l| (*l).to_owned()));
+            }
             _ => {}
         }
         if let Some(found) = self.target.update_loosenings() {
@@ -919,6 +1074,13 @@ impl ConfigDialog {
                 vec![exact(text::DEVICE_ID_PROMPT, &r.device_id.to_string())]
             }
             Target::RoomRemove(id) => vec![exact(text::ROOM_ID_PROMPT, id.as_str())],
+            // Opening the PC to the network: its own words. Anything else: the button only.
+            Target::NetworkSet { .. } if self.target.opens_lan() => {
+                vec![exact(text::LAN_PROMPT, text::LAN_WORD)]
+            }
+            Target::NetworkSet { .. } => Vec::new(),
+            Target::Permission { granted: true, .. } => vec![exact(text::PERMISSION_PROMPT, "yes")],
+            Target::Permission { .. } => Vec::new(),
         }
     }
 
@@ -994,6 +1156,14 @@ impl ConfigDialog {
             Target::RoomRemove(id) => ConfigChange::RoomRemove(RoomRef {
                 room_id: id.clone(),
             }),
+            Target::NetworkSet { spec, .. } => ConfigChange::NetworkSet(spec.clone()),
+            Target::Permission {
+                device_id, granted, ..
+            } => ConfigChange::DevicePermissionSet(DevicePermissionSet {
+                device_id: *device_id,
+                permission: GrantablePermission::RoomCreate,
+                granted: *granted,
+            }),
         })
     }
 }
@@ -1028,5 +1198,84 @@ pub(crate) fn attempt_refusal(problem: AttemptProblem) -> Option<bridge_admin::p
         | AttemptProblem::OtherInstance
         | AttemptProblem::SameInstanceChanged
         | AttemptProblem::WrongAnswer => None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Network settings form
+// ---------------------------------------------------------------------------------------------
+
+/// Lowest port the daemon accepts (`config::MIN_PORT`).
+pub const MIN_PORT: u16 = 1024;
+
+/// The network screen's form, filled from the saved settings. Nothing is sent until the owner
+/// confirms its dialog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkForm {
+    /// Empty: the built-in name.
+    pub server_name: String,
+    pub lan_access: bool,
+    /// One of the listed addresses of this PC, or the saved one.
+    pub lan_address: Option<String>,
+    pub service_port: String,
+    pub pairing_port: String,
+}
+
+impl NetworkForm {
+    pub fn from_saved(s: &NetworkSpec) -> Self {
+        NetworkForm {
+            server_name: s
+                .server_name
+                .as_ref()
+                .map(|n| n.as_str().to_owned())
+                .unwrap_or_default(),
+            lan_access: s.lan_access,
+            lan_address: s.lan_address.as_ref().map(|a| a.as_str().to_owned()),
+            service_port: s.service_port.to_string(),
+            pairing_port: s.pairing_port.to_string(),
+        }
+    }
+
+    /// The settings to send, or what is wrong (shown next to the form). With same-network
+    /// access on, the address must be one that `current` lists as this PC's now.
+    pub fn validate(&self, current: &NetworkView) -> Result<NetworkSpec, String> {
+        let server_name = if self.server_name.is_empty() {
+            None
+        } else {
+            Some(
+                DisplayName::new(self.server_name.as_str())
+                    .map_err(|_| text::NETWORK_NAME_BAD.to_owned())?,
+            )
+        };
+        let port = |s: &str| -> Result<u16, String> {
+            match s.parse::<u16>() {
+                Ok(p) if p >= MIN_PORT => Ok(p),
+                _ => Err(text::network_port_bad(s)),
+            }
+        };
+        let service_port = port(&self.service_port)?;
+        let pairing_port = port(&self.pairing_port)?;
+        if service_port == pairing_port {
+            return Err(text::NETWORK_PORTS_SAME.to_owned());
+        }
+        let lan_address = match self.lan_address.as_deref() {
+            None => None,
+            Some(a) => Some(LanAddress::new(a).map_err(|_| text::NETWORK_ADDRESS_PICK.to_owned())?),
+        };
+        if self.lan_access {
+            let listed = lan_address
+                .as_ref()
+                .is_some_and(|a| current.candidates.as_slice().contains(a));
+            if !listed {
+                return Err(text::NETWORK_ADDRESS_PICK.to_owned());
+            }
+        }
+        Ok(NetworkSpec {
+            server_name,
+            lan_access: self.lan_access,
+            lan_address,
+            service_port,
+            pairing_port,
+        })
     }
 }

@@ -1857,6 +1857,8 @@ wire_enum! {
         /// forget, revoke) is in effect now anyway; anything else isn't, but may come back
         /// after a restart.
         ConfigSaveUnknown = "configSaveUnknown",
+        /// `networkSet` with values that this build doesn't accept. Nothing was saved.
+        InvalidSetting = "invalidSetting",
         /// The daemon couldn't build its real reply. This says nothing about the request, which
         /// may have taken effect.
         ReplyUnavailable = "replyUnavailable",
@@ -2874,6 +2876,16 @@ strict_enum! {
         /// Delete a room on the PC: its session ends, and the record goes with a `roomDeleted`
         /// audit entry in the same commit.
         RoomRemove(RoomRef) = "roomRemove",
+        /// The saved network settings, this PC's private addresses, and what runs now.
+        NetworkGet(Empty) = "networkGet",
+        /// Save the network settings, with an audit entry in the same commit. They take effect
+        /// at the next start. Turning same-network access on is refused during the emergency
+        /// lock (`configLocked`).
+        NetworkSet(NetworkSpec) = "networkSet",
+        /// Give or take one permission of a paired device, with an audit entry in the same
+        /// commit. Takes effect for the device's next request, also on live connections.
+        /// Giving one is refused during the emergency lock (`configLocked`).
+        DevicePermissionSet(DevicePermissionSet) = "devicePermissionSet",
     }
 }
 
@@ -4405,6 +4417,7 @@ impl OkResult {
             | OkResult::HostKeys(_)
             | OkResult::ApprovalKeys(_)
             | OkResult::Rooms(_)
+            | OkResult::Network(_)
             | OkResult::ConfigSaved(_) => None,
         }
     }
@@ -5206,6 +5219,95 @@ strict_struct! {
     }
 }
 
+// ------------------------------------------------------------------------------------------
+// Network settings and device permissions (owner decision 2026-12-03)
+// ------------------------------------------------------------------------------------------
+
+/// Most addresses of this PC offered for same-network access.
+pub const LAN_CANDIDATES_MAX: usize = 16;
+
+fn is_lan_address(s: &str) -> bool {
+    s.len() <= 45
+        && s.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_string() == s)
+}
+
+validated_string!(
+    /// An IP address of this PC in its canonical text form (no brackets, port or zone). The
+    /// daemon decides which ones may be used; this only checks the form.
+    LanAddress,
+    is_lan_address
+);
+
+strict_struct! {
+    /// The network settings that the PC owner saves (`networkSet`) and that `networkGet` shows.
+    /// They take effect when the Bridge starts the next time.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct NetworkSpec {
+        /// `null`: the built-in name. Goes into the pairing QR code.
+        pub server_name: Option<DisplayName> = "serverName",
+        /// Phones on the same home network may connect. Off by default. Never internet access.
+        pub lan_access: bool = "lanAccess",
+        /// The address of this PC that is bound and goes into the QR code. Required when
+        /// `lanAccess` is on; kept when it is off.
+        pub lan_address: Option<LanAddress> = "lanAddress",
+        pub service_port: u16 = "servicePort",
+        pub pairing_port: u16 = "pairingPort",
+    }
+}
+
+strict_enum! {
+    /// What the running Bridge does now (it reads the settings only when it starts).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum NetworkRunning {
+        /// The settings are not used (addresses given on the command line).
+        NotUsed(Empty) = "notUsed",
+        /// This PC only.
+        LoopbackOnly(Empty) = "loopbackOnly",
+        /// Phones on the same network can connect to this address.
+        Lan(LanAddress) = "lan",
+        /// Same-network access is on, but this address isn't the PC's any more (for example
+        /// the router gave it another one): this PC only, until another is picked.
+        AddressMissing(LanAddress) = "addressMissing",
+        /// The saved settings break a rule of this build: this PC only, with the defaults.
+        Refused(Empty) = "refused",
+        /// The service port could not be opened with the saved settings (held by another
+        /// program, kept by Windows, or the address not ready): this PC only (127.0.0.1), with
+        /// the default ports, so that other settings can be saved and the Bridge restarted.
+        BindFailed(Empty) = "bindFailed",
+    }
+}
+
+strict_struct! {
+    /// The answer to `networkGet`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct NetworkView {
+        pub saved: NetworkSpec = "saved",
+        /// This PC's private addresses now (read when asked), to pick from.
+        pub candidates: Bounded<LanAddress, LAN_CANDIDATES_MAX> = "candidates",
+        pub running: NetworkRunning = "running",
+        /// The ports that are in use now.
+        pub service_port: u16 = "servicePort",
+        pub pairing_port: u16 = "pairingPort",
+        /// The saved settings differ from what runs: they take effect after a restart.
+        pub restart_needed: bool = "restartNeeded",
+    }
+}
+
+wire_enum! {
+    /// A permission that the PC owner may give a paired device. Off by default.
+    pub enum GrantablePermission { RoomCreate = "room.create" }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DevicePermissionSet {
+        pub device_id: DeviceId = "deviceId",
+        pub permission: GrantablePermission = "permission",
+        pub granted: bool = "granted",
+    }
+}
+
 strict_enum! {
     /// What a configuration change did. Each belongs to one command.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5220,6 +5322,10 @@ strict_enum! {
         ApprovalKeyApproved(ApprovalKeyRef) = "approvalKeyApproved",
         ApprovalKeyRevoked(ApprovalKeyRef) = "approvalKeyRevoked",
         RoomRemoved(RoomRef) = "roomRemoved",
+        /// The network settings as saved. They take effect at the next start.
+        NetworkSaved(NetworkSpec) = "networkSaved",
+        /// The permission as it is now.
+        DevicePermissionSet(DevicePermissionSet) = "devicePermissionSet",
     }
 }
 
@@ -5271,6 +5377,8 @@ strict_enum! {
         HostKeys(HostKeysPage) = "hostKeys",
         ApprovalKeys(ApprovalKeysPage) = "approvalKeys",
         Rooms(RoomsPage) = "rooms",
+        /// Only in the answer to `networkGet`.
+        Network(NetworkView) = "network",
         /// A configuration change, in effect and on disk.
         ConfigSaved(ConfigSaved) = "configSaved",
     }
@@ -5407,6 +5515,7 @@ enum ConfigRead {
     HostKeys,
     ApprovalKeys,
     Rooms,
+    Network,
 }
 
 /// Tells two transmissions' arguments apart **inside this process**, without keeping them:
@@ -5438,6 +5547,8 @@ enum ConfigCmd {
     ApprovalKeyApprove(ArgsTag),
     ApprovalKeyRevoke(ArgsTag),
     RoomRemove(ArgsTag),
+    NetworkSet(ArgsTag),
+    DevicePermissionSet(ArgsTag),
 }
 
 impl ConfigCmd {
@@ -5454,6 +5565,8 @@ impl ConfigCmd {
             ConfigDone::ApprovalKeyApproved(_) => matches!(self, Self::ApprovalKeyApprove(_)),
             ConfigDone::ApprovalKeyRevoked(_) => matches!(self, Self::ApprovalKeyRevoke(_)),
             ConfigDone::RoomRemoved(_) => matches!(self, Self::RoomRemove(_)),
+            ConfigDone::NetworkSaved(_) => matches!(self, Self::NetworkSet(_)),
+            ConfigDone::DevicePermissionSet(_) => matches!(self, Self::DevicePermissionSet(_)),
         }
     }
 }
@@ -5498,6 +5611,11 @@ impl Asked {
             Command::ApprovalKeysList(_) => Asked::ConfigRead(ConfigRead::ApprovalKeys),
             Command::RoomsList(_) => Asked::ConfigRead(ConfigRead::Rooms),
             Command::RoomRemove(r) => Asked::ConfigChange(ConfigCmd::RoomRemove(ArgsTag::of(r))),
+            Command::NetworkGet(_) => Asked::ConfigRead(ConfigRead::Network),
+            Command::NetworkSet(s) => Asked::ConfigChange(ConfigCmd::NetworkSet(ArgsTag::of(s))),
+            Command::DevicePermissionSet(p) => {
+                Asked::ConfigChange(ConfigCmd::DevicePermissionSet(ArgsTag::of(p)))
+            }
             Command::ProfileCreate(s) => {
                 Asked::ConfigChange(ConfigCmd::ProfileCreate(ArgsTag::of(s)))
             }
@@ -5783,6 +5901,7 @@ impl SentRequest {
             OkResult::HostKeys(_) => asked == Asked::ConfigRead(ConfigRead::HostKeys),
             OkResult::ApprovalKeys(_) => asked == Asked::ConfigRead(ConfigRead::ApprovalKeys),
             OkResult::Rooms(_) => asked == Asked::ConfigRead(ConfigRead::Rooms),
+            OkResult::Network(_) => asked == Asked::ConfigRead(ConfigRead::Network),
             OkResult::ConfigSaved(s) => {
                 matches!(asked, Asked::ConfigChange(c) if c.is_done_by(&s.change))
             }
@@ -5993,7 +6112,8 @@ fn error_rule(asked: Asked, code: ErrorCode) -> Rule {
         | ErrorCode::CodeMismatch
         | ErrorCode::ConfigLocked
         | ErrorCode::ConfigNotSaved
-        | ErrorCode::ConfigSaveUnknown => match asked {
+        | ErrorCode::ConfigSaveUnknown
+        | ErrorCode::InvalidSetting => match asked {
             ConfigChange(change) => config_error_rule(change, code),
             Snapshot | DevicesList | AuditList | OperationGet(_) | PairingStart | PairingQr(_)
             | PairingCancel(_) | PairingApprove(..) | PairingReject(..) | DeviceRevoke(_)
@@ -6013,62 +6133,73 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
             NotRun: ProfileCreate(_) | ProfileUpdate(_),
             NotAllowed: ProfileDisable(_) | SshKeyImport(_) | SshKeyRemove(_)
                 | HostKeyApprove(_) | HostKeyForget(_) | ApprovalKeyApprove(_)
-                | ApprovalKeyRevoke(_) | RoomRemove(_)),
+                | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+        // Network settings that this build doesn't accept (an address that may not be bound,
+        // a port below 1024 or both ports the same, a name that breaks the rule).
+        ErrorCode::InvalidSetting => decide!(change,
+            NotRun: NetworkSet(_),
+            NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
+                | SshKeyImport(_) | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
+                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)
+                | DevicePermissionSet(_)),
         // A profile's key, the profile itself, a host key, an approval key or its device.
         // A repeat of a lost removal, forget or revoke gets this too: it says only that this
-        // request started nothing.
+        // request started nothing. For a permission: no such device, or it is revoked.
         ErrorCode::ItemNotFound => decide!(change,
             NotRun: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_) | SshKeyRemove(_)
-                | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_),
-            NotAllowed: SshKeyImport(_) | HostKeyApprove(_)),
+                | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)
+                | DevicePermissionSet(_),
+            NotAllowed: SshKeyImport(_) | HostKeyApprove(_) | NetworkSet(_)),
         // A TLS anchor file of a profile, or a key file.
         ErrorCode::FileUnreadable => decide!(change,
             NotRun: ProfileCreate(_) | ProfileUpdate(_) | SshKeyImport(_),
             NotAllowed: ProfileDisable(_) | SshKeyRemove(_) | HostKeyApprove(_)
-                | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)),
+                | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
         ErrorCode::KeyNotEncrypted | ErrorCode::KeyUnsupported | ErrorCode::AlreadyExists => {
             decide!(change,
                 NotRun: SshKeyImport(_),
                 NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
                     | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
-                    | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_))
+                    | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_))
         }
         ErrorCode::KeyInUse => decide!(change,
             NotRun: SshKeyRemove(_),
             NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
                 | SshKeyImport(_) | HostKeyApprove(_) | HostKeyForget(_)
-                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)),
+                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
         ErrorCode::TooMany => decide!(change,
             NotRun: ProfileCreate(_) | SshKeyImport(_) | HostKeyApprove(_),
             NotAllowed: ProfileUpdate(_) | ProfileDisable(_) | SshKeyRemove(_)
-                | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)),
+                | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
         // Also the repeat of a lost approval: that one may have run.
         ErrorCode::NotPending | ErrorCode::FingerprintMismatch => decide!(change,
             NotRun: HostKeyApprove(_),
             NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
                 | SshKeyImport(_) | SshKeyRemove(_) | HostKeyForget(_)
-                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)),
+                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
         ErrorCode::CodeMismatch => decide!(change,
             NotRun: ApprovalKeyApprove(_),
             NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
                 | SshKeyImport(_) | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
-                | ApprovalKeyRevoke(_) | RoomRemove(_)),
+                | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
         // Checked before admission and again right before the write: nothing was written.
         // Never for a change that only tightens.
         ErrorCode::ConfigLocked => decide!(change,
             NotRun: ProfileCreate(_) | ProfileUpdate(_) | SshKeyImport(_) | HostKeyApprove(_)
-                | ApprovalKeyApprove(_),
+                | ApprovalKeyApprove(_)
+                // Only turning same-network access on, or giving a permission, gets it.
+                | NetworkSet(_) | DevicePermissionSet(_),
             NotAllowed: ProfileDisable(_) | SshKeyRemove(_) | HostKeyForget(_)
                 | ApprovalKeyRevoke(_) | RoomRemove(_)),
         // The write said that nothing was written, and nothing was put in effect.
         ErrorCode::ConfigNotSaved => decide!(change,
             NotRun: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_) | SshKeyImport(_)
                 | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
-                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)),
+                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
         ErrorCode::ConfigSaveUnknown => decide!(change,
             Unclear: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_) | SshKeyImport(_)
                 | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
-                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)),
+                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
         // Decided in `error_rule`: these never reach here.
         ErrorCode::InvalidRequest
         | ErrorCode::PairingChanged

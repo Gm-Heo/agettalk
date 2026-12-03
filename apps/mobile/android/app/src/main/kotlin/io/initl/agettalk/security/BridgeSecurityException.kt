@@ -38,6 +38,13 @@ object ErrorCodes {
     const val APPROVAL_DIGEST_MISMATCH = "approval.digest_mismatch"
     const val APPROVAL_LOCKED_OUT = "approval.locked_out"
     const val APPROVAL_EXPIRED = "approval.expired"
+
+    // QR camera scan (`qr.scan`, docs/design/mobile-approval-key-channel.md §9).
+    const val QR_NO_CAMERA = "qr.no_camera"
+    const val QR_PERMISSION_DENIED = "qr.permission_denied"
+    const val QR_PERMISSION_PERMANENTLY_DENIED = "qr.permission_permanently_denied"
+    const val QR_CAMERA_FAILED = "qr.camera_failed"
+    const val QR_TOO_LARGE = "qr.too_large"
 }
 
 internal fun fail(code: String, cause: Throwable? = null): Nothing =

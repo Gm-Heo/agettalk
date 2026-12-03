@@ -201,6 +201,19 @@ fn commands() -> Vec<(&'static str, String)> {
             "roomRemove",
             t(r#"{"roomRemove":{"roomId":"room-0123456789abcdef0123456789abcdef"}}"#),
         ),
+        ("networkGet", t(r#"{"networkGet":{}}"#)),
+        (
+            "networkSet",
+            t(
+                r#"{"networkSet":{"serverName":"Home PC","lanAccess":true,"lanAddress":"192.168.0.10","servicePort":18443,"pairingPort":18444}}"#,
+            ),
+        ),
+        (
+            "devicePermissionSet",
+            t(
+                r#"{"devicePermissionSet":{"deviceId":"<DEV>","permission":"room.create","granted":true}}"#,
+            ),
+        ),
     ]
 }
 
@@ -361,6 +374,12 @@ fn ok_results() -> Vec<(&'static str, String)> {
                 r#"{"configSaved":{"change":{"hostKeyForgotten":{"host":"host.example","port":22}},"save":"savedRollbackProtectionBehind"}}"#,
             ),
         ),
+        (
+            "network",
+            t(
+                r#"{"network":{"saved":{"serverName":null,"lanAccess":false,"lanAddress":null,"servicePort":18443,"pairingPort":18444},"candidates":["192.168.0.10","fd00::5"],"running":{"addressMissing":"192.168.0.9"},"servicePort":18443,"pairingPort":18444,"restartNeeded":true}}"#,
+            ),
+        ),
     ]
 }
 
@@ -399,6 +418,20 @@ fn config_saved() -> Vec<(&'static str, String)> {
             one(
                 "roomRemoved",
                 r#"{"roomId":"room-0123456789abcdef0123456789abcdef"}"#,
+            ),
+        ),
+        (
+            "networkSet",
+            one(
+                "networkSaved",
+                r#"{"serverName":"Home PC","lanAccess":true,"lanAddress":"192.168.0.10","servicePort":18443,"pairingPort":18444}"#,
+            ),
+        ),
+        (
+            "devicePermissionSet",
+            one(
+                "devicePermissionSet",
+                &t(r#"{"deviceId":"<DEV>","permission":"room.create","granted":false}"#),
             ),
         ),
     ]
@@ -579,6 +612,7 @@ const ERROR_CODES: &[&str] = &[
     "configLocked",
     "configNotSaved",
     "configSaveUnknown",
+    "invalidSetting",
     "replyUnavailable",
     "internal",
 ];
@@ -1429,7 +1463,7 @@ fn every_corpus_document_is_valid_before_it_is_corrupted() {
     let corpus = corpus();
     let of = |kind| corpus.iter().filter(|(k, _)| *k == kind).count();
     assert_eq!((of(Kind::First), of(Kind::FirstReply)), (3, 5));
-    assert_eq!((of(Kind::Request), of(Kind::Response)), (32, 106));
+    assert_eq!((of(Kind::Request), of(Kind::Response)), (35, 108));
     for (kind, doc) in &corpus {
         assert_eq!(decodes(*kind, doc), Ok(()), "{doc}");
         assert!(doc.len() <= MAX_REQUEST_BYTES || !matches!(kind, Kind::First | Kind::Request));
@@ -2410,6 +2444,9 @@ fn no_other_command_takes_the_arguments_of_a_forced_shutdown() {
             Command::ApprovalKeyRevoke(_) => "approvalKeyRevoke",
             Command::RoomsList(_) => "roomsList",
             Command::RoomRemove(_) => "roomRemove",
+            Command::NetworkGet(_) => "networkGet",
+            Command::NetworkSet(_) => "networkSet",
+            Command::DevicePermissionSet(_) => "devicePermissionSet",
         };
         assert_eq!(known, name);
         // With any other spelling, or with the arguments of a forced stop, it doesn't decode.
@@ -4097,7 +4134,10 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "sshKeyRemove",
             "hostKeyApprove",
             "hostKeyForget",
+            "networkGet",
             "roomRemove",
+            "networkSet",
+            "devicePermissionSet",
             "approvalKeyApprove",
             "approvalKeyRevoke",
         ],
@@ -4118,6 +4158,8 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "hostKeyApprove",
             "hostKeyForget",
             "roomRemove",
+            "networkSet",
+            "devicePermissionSet",
             "approvalKeyApprove",
             "approvalKeyRevoke",
         ],
@@ -4129,6 +4171,7 @@ const NOT_RUN: &[(&str, &[&str])] = &[
     // S5-1: the daemon checks each of these before it writes or changes anything.
     ("invalidProfile", &["profileCreate", "profileUpdate"]),
     ("forbiddenTarget", &["profileCreate", "profileUpdate"]),
+    ("invalidSetting", &["networkSet"]),
     (
         "itemNotFound",
         &[
@@ -4138,6 +4181,7 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "sshKeyRemove",
             "hostKeyForget",
             "roomRemove",
+            "devicePermissionSet",
             "approvalKeyApprove",
             "approvalKeyRevoke",
         ],
@@ -4165,6 +4209,8 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "sshKeyImport",
             "hostKeyApprove",
             "approvalKeyApprove",
+            "networkSet",
+            "devicePermissionSet",
         ],
     ),
     (
@@ -4178,6 +4224,8 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "hostKeyApprove",
             "hostKeyForget",
             "roomRemove",
+            "networkSet",
+            "devicePermissionSet",
             "approvalKeyApprove",
             "approvalKeyRevoke",
         ],
@@ -4220,6 +4268,8 @@ const UNCLEAR: &[(&str, &[&str])] = &[
             "hostKeyApprove",
             "hostKeyForget",
             "roomRemove",
+            "networkSet",
+            "devicePermissionSet",
             "approvalKeyApprove",
             "approvalKeyRevoke",
         ],
@@ -4267,6 +4317,8 @@ const NOT_STARTED: &[(&str, &[&str])] = &[
             "hostKeyApprove",
             "hostKeyForget",
             "roomRemove",
+            "networkSet",
+            "devicePermissionSet",
             "approvalKeyApprove",
             "approvalKeyRevoke",
         ],
@@ -4309,7 +4361,7 @@ fn every_command_and_refusal_is_decided_only_for_its_own_reply() {
     }
 
     let commands = one_of_each_command();
-    assert_eq!((commands.len(), refusals.len()), (30, 40 + 5));
+    assert_eq!((commands.len(), refusals.len()), (33, 41 + 5));
     let right = RequestId::parse(REQ).unwrap();
     let other = RequestId::parse(PAIR).unwrap();
     let (mut not_run, mut unconfirmed, mut lost, mut allowed) = (0, 0, 0, 0);
@@ -4389,12 +4441,12 @@ fn every_command_and_refusal_is_decided_only_for_its_own_reply() {
     );
     let safe: usize = NOT_RUN.iter().chain(NOT_STARTED).map(|e| e.1.len()).sum();
     assert_eq!(not_run, safe);
-    assert_eq!(lost, 45);
-    assert_eq!(not_run + lost + unconfirmed, 30 * 45 * 3 * 2);
+    assert_eq!(lost, 46);
+    assert_eq!(not_run + lost + unconfirmed, 33 * 46 * 3 * 2);
     // Those, the 12 pairs of one code (3 more since a repeated reject or cancel is unclear)
-    // and the 10 configuration changes with `configSaveUnknown`,
-    // 3 codes for all 30, and `instanceChanged` for all 30.
-    assert_eq!(allowed, safe + 12 + 10 + 3 * 30 + 30);
+    // and the 12 configuration changes with `configSaveUnknown`,
+    // 3 codes for all 33, and `instanceChanged` for all 33.
+    assert_eq!(allowed, safe + 12 + 12 + 3 * 33 + 33);
 }
 
 /// From the design and the daemon's code, not from `Asked::effect`. A new command doesn't
@@ -4426,7 +4478,8 @@ fn every_command_is_a_read_or_a_change() {
             | Command::SshKeysList(_)
             | Command::HostKeysList(_)
             | Command::ApprovalKeysList(_)
-            | Command::RoomsList(_) => Effect::Read,
+            | Command::RoomsList(_)
+            | Command::NetworkGet(_) => Effect::Read,
             // They write the store and change what can connect or approve.
             Command::ProfileCreate(_)
             | Command::ProfileUpdate(_)
@@ -4437,7 +4490,9 @@ fn every_command_is_a_read_or_a_change() {
             | Command::HostKeyForget(_)
             | Command::ApprovalKeyApprove(_)
             | Command::ApprovalKeyRevoke(_)
-            | Command::RoomRemove(_) => Effect::Change,
+            | Command::RoomRemove(_)
+            | Command::NetworkSet(_)
+            | Command::DevicePermissionSet(_) => Effect::Change,
         };
         assert_eq!(effect(&request.cmd), expected, "{name}");
     }
@@ -4468,7 +4523,7 @@ fn a_config_change_is_answered_only_by_its_own_kind() {
             }
         }
     }
-    assert_eq!(answered, 10);
+    assert_eq!(answered, 12);
     // Another host, another action; the same arguments, the same action, whatever the code.
     let approve = |host: &str| {
         parse_request(&format!(
@@ -4509,6 +4564,7 @@ fn a_success_only_answers_its_own_request() {
             "sshKeys" => &["sshKeysList"],
             "hostKeys" => &["hostKeysList"],
             "rooms" => &["roomsList"],
+            "network" => &["networkGet"],
             "approvalKeys" => &["approvalKeysList"],
             "configSaved" => &["hostKeyForget"],
             // These are about another operation than the request's (its ID is REQ), or they
@@ -5257,6 +5313,8 @@ fn only_operations_are_stored_and_only_some_can_be_refused() {
                 "hostKeyApprove",
                 "hostKeyForget",
                 "roomRemove",
+                "networkSet",
+                "devicePermissionSet",
             ]
             .contains(&name)
             || name.starts_with("approvalKey") && name != "approvalKeysList";

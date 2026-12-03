@@ -1,8 +1,9 @@
 import 'package:flutter/material.dart';
 
+import '../theme.dart';
 import 'safe_cli_text.dart';
 
-/// 채팅 말풍선. [fromUser] 가 true 면 오른쪽, CLI 출력은 왼쪽.
+/// 채팅 말풍선. [fromUser] 가 true 면 오른쪽 강조색, CLI 출력은 왼쪽 카드.
 class MessageBubble extends StatelessWidget {
   const MessageBubble({
     super.key,
@@ -18,9 +19,8 @@ class MessageBubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final bg = fromUser ? scheme.primary : scheme.surfaceContainerHigh;
-    final fg = fromUser ? scheme.onPrimary : scheme.onSurface;
+    final p = AppPalette.of(context);
+    final fg = fromUser ? p.onAccent : p.text;
     return Align(
       alignment: fromUser ? Alignment.centerRight : Alignment.centerLeft,
       child: ConstrainedBox(
@@ -28,15 +28,16 @@ class MessageBubble extends StatelessWidget {
           maxWidth: MediaQuery.sizeOf(context).width * 0.85,
         ),
         child: Container(
-          margin: const EdgeInsets.symmetric(vertical: 4),
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+          margin: const EdgeInsets.symmetric(vertical: Space.x1),
+          padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
           decoration: BoxDecoration(
-            color: bg,
+            color: fromUser ? p.accent : p.surface,
+            border: fromUser ? null : Border.all(color: p.border),
             borderRadius: BorderRadius.only(
-              topLeft: const Radius.circular(16),
-              topRight: const Radius.circular(16),
-              bottomLeft: Radius.circular(fromUser ? 16 : 4),
-              bottomRight: Radius.circular(fromUser ? 4 : 16),
+              topLeft: const Radius.circular(Radii.bubble),
+              topRight: const Radius.circular(Radii.bubble),
+              bottomLeft: Radius.circular(fromUser ? Radii.bubble : Radii.bubbleTail),
+              bottomRight: Radius.circular(fromUser ? Radii.bubbleTail : Radii.bubble),
             ),
           ),
           child: Column(
@@ -44,7 +45,7 @@ class MessageBubble extends StatelessWidget {
             children: [
               if (caption != null)
                 Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
+                  padding: const EdgeInsets.only(bottom: Space.x1),
                   child: Text(
                     caption!,
                     style: theme.textTheme.labelSmall?.copyWith(

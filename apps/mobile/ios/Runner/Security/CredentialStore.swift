@@ -10,6 +10,8 @@ struct BridgeCredential {
   let deviceId: String
   let serviceEndpoint: String
   let certificateDer: [UInt8]
+  /// Shown in the bridge list. Nil for v1 records, which were written without one.
+  var displayName: String? = nil
 }
 
 /// Keychain storage (Kotlin `CredentialStore` keeps files; iOS keeps Keychain items).
@@ -23,8 +25,30 @@ struct BridgeCredential {
 /// there is no directory fsync step as on Android.
 enum CredentialStore {
   private static let service = "io.initl.agettalk.credential"
-  private static let magic = "agettalk-credential-v1"
+  /// Written by older builds: no display name. Still read.
+  private static let magicV1 = "agettalk-credential-v1"
+  private static let magic = "agettalk-credential-v2"
   private static let maxRecordBytes = 64 * 1024
+
+  /// Same limit as Dart `BridgeCredential.maxDisplayNameBytes` and Kotlin `MAX_NAME_BYTES`.
+  static let maxNameBytes = 256
+
+  /// 1..[maxNameBytes] UTF-8 bytes, no control characters (Dart checks the full name rules).
+  static func isValidName(_ name: String) -> Bool {
+    let count = name.utf8.count
+    return count > 0 && count <= maxNameBytes
+      // Cc only, as in Dart and Kotlin. `CharacterSet.controlCharacters` would also cover Cf.
+      && !name.unicodeScalars.contains { $0.properties.generalCategory == .control }
+  }
+
+  /// Empty → nil. Bad base64 or a bad name → nil from the throwing caller (corrupt).
+  private static func decodeName(_ field: String) throws -> String? {
+    if field.isEmpty { return nil }
+    guard let data = Data(base64Encoded: field), let name = String(data: data, encoding: .utf8),
+      isValidName(name)
+    else { throw SecurityError(ErrorCodes.credentialCorrupt) }
+    return name
+  }
 
   /// Null if there is no record. A damaged record is an error, never "not paired".
   static func read(_ bridgeId: String) throws -> BridgeCredential? {
@@ -46,23 +70,31 @@ enum CredentialStore {
       throw corrupt
     }
     let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-    guard lines.count == 8, lines[0] == magic, lines[1] == bridgeId, lines[7].isEmpty,
+    // v1: 8 lines, no name. v2: 9 lines, the name (base64 UTF-8, may be empty) is line 7.
+    let v1 = lines.count == 8 && lines[0] == magicV1
+    let v2 = lines.count == 9 && lines[0] == magic
+    guard v1 || v2, lines[1] == bridgeId, lines[lines.count - 1].isEmpty,
       let pin = try? SpkiPin.parse(lines[2]),
       KeyAliases.bridgeId(ofDeviceAlias: lines[3]) == bridgeId,
       KeyAliases.isUuid(lines[4]),
       (try? Endpoints.service(lines[5])) != nil,
       let cert = Data(base64Encoded: lines[6]), !cert.isEmpty
     else { throw corrupt }
+    let name: String? = try v2 ? decodeName(lines[7]) : nil
     return BridgeCredential(
       bridgeId: bridgeId, pin: pin, keyAlias: lines[3], deviceId: lines[4],
-      serviceEndpoint: lines[5], certificateDer: Array(cert))
+      serviceEndpoint: lines[5], certificateDer: Array(cert), displayName: name)
   }
 
   /// Replaces the record atomically, or throws and leaves the old one.
   static func write(_ c: BridgeCredential) throws {
+    if let name = c.displayName, !isValidName(name) {
+      throw SecurityError(ErrorCodes.invalidArgument)
+    }
     let lines = [
       magic, c.bridgeId, c.pin.text, c.keyAlias, c.deviceId, c.serviceEndpoint,
-      Data(c.certificateDer).base64EncodedString(), "",
+      Data(c.certificateDer).base64EncodedString(),
+      c.displayName.map { Data($0.utf8).base64EncodedString() } ?? "", "",
     ]
     let data = Data(lines.joined(separator: "\n").utf8)
     let query = try recordQuery(c.bridgeId)

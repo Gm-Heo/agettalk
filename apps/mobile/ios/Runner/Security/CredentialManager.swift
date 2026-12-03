@@ -69,10 +69,13 @@ enum CredentialManager {
   // swiftlint:disable:next function_parameter_count
   static func commit(
     bridgeId: String, alias: String, pin: SpkiPin, deviceId: String, serviceEndpoint: String,
-    certificateDer: [UInt8], caCertDer: [UInt8]
+    certificateDer: [UInt8], caCertDer: [UInt8], displayName: String? = nil
   ) throws {
     try locked {
       guard try bridgeIdOf(alias) == bridgeId, KeyAliases.isUuid(deviceId) else {
+        throw SecurityError(ErrorCodes.invalidArgument)
+      }
+      if let displayName, !CredentialStore.isValidName(displayName) {
         throw SecurityError(ErrorCodes.invalidArgument)
       }
       _ = try Endpoints.service(serviceEndpoint)
@@ -95,7 +98,9 @@ enum CredentialManager {
         try CredentialStore.write(
           BridgeCredential(
             bridgeId: bridgeId, pin: pin, keyAlias: alias, deviceId: deviceId,
-            serviceEndpoint: serviceEndpoint, certificateDer: certificateDer))
+            serviceEndpoint: serviceEndpoint, certificateDer: certificateDer,
+            // No name keeps the earlier record's name (same as Kotlin).
+            displayName: displayName ?? previous?.displayName))
       } catch {
         try? CredentialStore.deleteCertificates { $0 == alias }
         throw error

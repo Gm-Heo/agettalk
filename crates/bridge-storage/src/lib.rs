@@ -7,6 +7,7 @@
 //!
 //! * [`protect`] keys wrapped by the OS (Windows DPAPI; other platforms refuse)
 //! * [`rooms`]   the SSH/DB room configuration records (schema 3)
+//! * [`network`] the network settings record (schema 4)
 //! * `seal`      per-record encryption bound to store, schema, table and row (inside SQLCipher)
 //! * `db`        schema, migrations, and the root hash that detects edited or replayed rows
 //! * `store`     data directory, crash-safe first run, start-up checks, rollback anchor
@@ -30,6 +31,7 @@ mod acl;
 mod db;
 mod fsutil;
 mod handle;
+pub mod network;
 pub mod protect;
 #[cfg(windows)]
 mod record;

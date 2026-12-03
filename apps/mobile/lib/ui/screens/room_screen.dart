@@ -15,6 +15,7 @@ import '../../session/room_repository.dart';
 import '../command_runs.dart';
 import '../privacy.dart';
 import '../room_text.dart';
+import '../theme.dart';
 import '../widgets/approval_sheet.dart';
 import '../widgets/command_card.dart';
 import '../widgets/command_input.dart';
@@ -23,6 +24,8 @@ import '../widgets/log_panel.dart';
 import '../widgets/room_header.dart';
 import '../widgets/room_prompts.dart';
 import '../widgets/safe_cli_text.dart';
+import '../widgets/ui_kit.dart';
+import 'room_list_screen.dart' show connectTone;
 
 /// 만료 경고를 보이기 시작하는 남은 시간 (§5 "만료 1분 전에 알림").
 const Duration kExpiryWarning = Duration(minutes: 1);
@@ -171,14 +174,31 @@ class _RoomScreenState extends State<RoomScreen> {
         final mq = MediaQuery.of(context);
         final bodyHeight = mq.size.height - mq.padding.top - kToolbarHeight;
 
+        final p = AppPalette.of(context);
+        final (stageTone, stageFilled) = connectTone(r.stage);
+
         return Scaffold(
           appBar: AppBar(
-            title: PlainRemoteText(r.info.name, maxLines: 1),
+            titleSpacing: 0,
+            title: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                PlainRemoteText(r.info.name, maxLines: 1),
+                StatusLabel(
+                  text: connectStageLabel(r.stage),
+                  tone: stageTone,
+                  filled: stageFilled,
+                  maxLines: 1,
+                ),
+              ],
+            ),
             actions: [
               if (canConnect)
                 IconButton(
                   key: const ValueKey('room-connect'),
                   tooltip: '연결',
+                  color: p.accent,
                   icon: const Icon(Icons.power_settings_new),
                   onPressed: () => _guard(() => repo.connectRoom(r.roomId)),
                 ),
@@ -189,7 +209,7 @@ class _RoomScreenState extends State<RoomScreen> {
                   icon: Badge(
                     isLabelVisible: r.logLines.isNotEmpty,
                     label: Text('${r.logLines.length}'),
-                    child: const Icon(Icons.article_outlined),
+                    child: const Icon(Icons.subject),
                   ),
                   onPressed: () => Navigator.of(context).push(
                     MaterialPageRoute<void>(
@@ -201,6 +221,7 @@ class _RoomScreenState extends State<RoomScreen> {
                     ),
                   ),
                 ),
+              const SizedBox(width: Space.x1),
             ],
           ),
           body: Column(
@@ -210,41 +231,32 @@ class _RoomScreenState extends State<RoomScreen> {
               ConstrainedBox(
                 constraints: BoxConstraints(maxHeight: bodyHeight * 0.4),
                 child: SingleChildScrollView(
+                  padding: const EdgeInsets.only(bottom: Space.x2),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       if (repo.isDevFake) const DevFakeNotice(),
                       if (protectionMissing)
-                        const _Banner(
+                        const NoticeBanner(
                           key: ValueKey('privacy-missing'),
-                          text:
-                              '화면 보호 미구현: 이 빌드는 화면 캡처·녹화를 막지 못합니다.',
+                          tone: Tone.danger,
+                          icon: Icons.screenshot_monitor_outlined,
+                          text: '화면 보호 미구현: 이 빌드는 화면 캡처·녹화를 막지 못합니다.',
                         ),
                       if (waiting != null)
-                        Container(
+                        NoticeBanner(
                           key: const ValueKey('approval-banner'),
-                          width: double.infinity,
-                          color: Theme.of(context).colorScheme.tertiaryContainer,
-                          padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
-                          child: Row(
-                            children: [
-                              const Icon(Icons.fingerprint),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  waiting.challenge.kind.isConnect
-                                      ? '연결 승인 요청이 왔습니다'
-                                      : '실행 승인 요청이 왔습니다',
-                                ),
-                              ),
-                              TextButton(
-                                key: const ValueKey('approval-open'),
-                                onPressed: _sheetOpen
-                                    ? null
-                                    : () => _openApproval(r, waiting),
-                                child: const Text('승인 요청 보기'),
-                              ),
-                            ],
+                          tone: Tone.accent,
+                          icon: Icons.fingerprint,
+                          text: waiting.challenge.kind.isConnect
+                              ? '연결 승인 요청이 왔습니다'
+                              : '실행 승인 요청이 왔습니다',
+                          action: TextButton(
+                            key: const ValueKey('approval-open'),
+                            onPressed: _sheetOpen
+                                ? null
+                                : () => _openApproval(r, waiting),
+                            child: const Text('승인 요청 보기'),
                           ),
                         ),
                       RoomHeader(
@@ -258,65 +270,55 @@ class _RoomScreenState extends State<RoomScreen> {
                             _guard(() => repo.disconnectRoom(r.roomId)),
                       ),
                       if (warn)
-                        Container(
+                        NoticeBanner(
                           key: const ValueKey('expiry-warning'),
-                          width: double.infinity,
-                          color: Theme.of(context).colorScheme.errorContainer,
-                          padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
-                          child: Row(
-                            children: [
-                              const Icon(Icons.timer_outlined),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  '세션이 곧 끝납니다'
-                                  '${remaining == null ? '' : ' (남은 시간 ${formatClock(remaining)})'}. '
-                                  '사용하지 않아 끝나는 경우만 연장되며 최대 60분은 늘어나지 않습니다.',
-                                ),
-                              ),
-                              TextButton(
-                                key: const ValueKey('keepalive'),
-                                onPressed: () =>
-                                    _guard(() => repo.keepAlive(r.roomId)),
-                                child: const Text('계속 사용'),
-                              ),
-                            ],
+                          tone: Tone.warn,
+                          icon: Icons.timer_outlined,
+                          text:
+                              '세션이 곧 끝납니다'
+                              '${remaining == null ? '' : ' (남은 시간 ${formatClock(remaining)})'}. '
+                              '사용하지 않아 끝나는 경우만 연장되며 최대 60분은 늘어나지 않습니다.',
+                          action: TextButton(
+                            key: const ValueKey('keepalive'),
+                            onPressed: () =>
+                                _guard(() => repo.keepAlive(r.roomId)),
+                            child: const Text('계속 사용'),
                           ),
                         ),
                       if (r.stage == ConnectStage.hostkeyUnknown)
-                        _Banner(
+                        NoticeBanner(
                           key: const ValueKey('hostkey-banner'),
-                          text:
-                              'PC가 모르는 호스트 키입니다. PC 관리 화면에서 지문 전체를 대조해 승인한 뒤 '
-                              '다시 연결하세요.'
-                              '${r.pendingHostKey == null ? '' : '\n${r.pendingHostKey!.algorithm} ${r.pendingHostKey!.fingerprint}'}',
+                          tone: Tone.danger,
+                          icon: Icons.key_off_outlined,
+                          child: PlainRemoteText(
+                            'PC가 모르는 호스트 키입니다. PC 관리 화면에서 지문 전체를 대조해 승인한 뒤 '
+                            '다시 연결하세요.'
+                            '${r.pendingHostKey == null ? '' : '\n${r.pendingHostKey!.algorithm} ${r.pendingHostKey!.fingerprint}'}',
+                          ),
                         ),
                       if (r.lastError != null &&
                           r.stage != ConnectStage.hostkeyUnknown)
-                        _Banner(text: errorLabel(r.lastError!)),
+                        NoticeBanner(
+                          tone: Tone.danger,
+                          icon: Icons.error_outline,
+                          child: PlainRemoteText(errorLabel(r.lastError!)),
+                        ),
                     ],
                   ),
                 ),
               ),
               Expanded(
                 child: entries.isEmpty
-                    ? Center(
-                        child: Padding(
-                          padding: const EdgeInsets.all(24),
-                          child: Text(
-                            connected
-                                ? (isSsh
-                                      ? '예: "/home 파일목록 보여줘", "app.log 마지막 100줄 보여줘", "@c ls -al"'
-                                      : '예: "테이블 목록 보여줘", "orders 구조 보여줘", "@c SELECT …"')
-                                : '연결 버튼을 눌러 연결하세요. 비밀번호는 연결할 때마다 묻고 저장하지 않습니다.',
-                            textAlign: TextAlign.center,
-                          ),
-                        ),
-                      )
+                    ? _EmptyRoom(connected: connected, isSsh: isSsh)
                     : ListView.builder(
                         key: const ValueKey('chat-list'),
                         reverse: true,
-                        padding: const EdgeInsets.all(8),
+                        padding: const EdgeInsets.fromLTRB(
+                          Space.x3,
+                          Space.x2,
+                          Space.x3,
+                          Space.x2,
+                        ),
                         itemCount: entries.length,
                         itemBuilder: (context, i) => switch (entries[i]) {
                           NoticeEntry n => _NoticeLine(notice: n),
@@ -335,35 +337,51 @@ class _RoomScreenState extends State<RoomScreen> {
                       ),
               ),
               // 하단 고정 영역(비밀번호 입력·입력창)도 높이를 제한한다.
-              ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: bodyHeight * 0.5),
-                child: SingleChildScrollView(
-                  reverse: true,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (secret != null)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                          child: SecretPromptCard(
-                            key: ValueKey(secret.attemptId),
-                            repo: repo,
-                            prompt: secret,
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: p.bg,
+                  border: Border(top: BorderSide(color: p.border)),
+                ),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: bodyHeight * 0.5),
+                  child: SingleChildScrollView(
+                    reverse: true,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (secret != null)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(
+                              Space.x3,
+                              Space.x3,
+                              Space.x3,
+                              0,
+                            ),
+                            child: SecretPromptCard(
+                              key: ValueKey(secret.attemptId),
+                              repo: repo,
+                              prompt: secret,
+                            ),
+                          ),
+                        SafeArea(
+                          top: false,
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(
+                              Space.x3,
+                              Space.x2,
+                              Space.x3,
+                              Space.x2,
+                            ),
+                            child: CommandInput(
+                              controller: _input,
+                              kind: r.info.kind,
+                              enabled: connected,
+                              onRun: _send,
+                            ),
                           ),
                         ),
-                      SafeArea(
-                        top: false,
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
-                          child: CommandInput(
-                            controller: _input,
-                            kind: r.info.kind,
-                            enabled: connected,
-                            onRun: _send,
-                          ),
-                        ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -375,26 +393,46 @@ class _RoomScreenState extends State<RoomScreen> {
   }
 }
 
-class _Banner extends StatelessWidget {
-  const _Banner({super.key, required this.text});
+/// 대화가 비었을 때의 안내.
+class _EmptyRoom extends StatelessWidget {
+  const _EmptyRoom({required this.connected, required this.isSsh});
 
-  final String text;
+  final bool connected;
+  final bool isSsh;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
-      width: double.infinity,
-      color: scheme.errorContainer,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      child: PlainRemoteText(
-        text,
-        style: TextStyle(color: scheme.onErrorContainer),
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(Space.x6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            AppAvatar(
+              icon: connected ? Icons.chat_bubble_outline : Icons.power_settings_new,
+              tone: connected ? Tone.accent : Tone.neutral,
+              size: 48,
+            ),
+            const SizedBox(height: Space.x4),
+            Text(
+              connected
+                  ? (isSsh
+                        ? '예: "/home 파일목록 보여줘", "app.log 마지막 100줄 보여줘", "@c ls -al"'
+                        : '예: "테이블 목록 보여줘", "orders 구조 보여줘", "@c SELECT …"')
+                  : '연결 버튼을 눌러 연결하세요. 비밀번호는 연결할 때마다 묻고 저장하지 않습니다.',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyMedium?.copyWith(color: p.textMuted),
+            ),
+          ],
+        ),
       ),
     );
   }
 }
 
+/// 시스템 알림: 가운데 작은 글자.
 class _NoticeLine extends StatelessWidget {
   const _NoticeLine({required this.notice});
 
@@ -403,6 +441,7 @@ class _NoticeLine extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final d = notice.detail;
+    final p = AppPalette.of(context);
     final text = switch (notice.code) {
       'session.ended' =>
         d != null && EndReason.byWire[d] != null
@@ -423,11 +462,31 @@ class _NoticeLine extends StatelessWidget {
       'stream.gap' => d == null ? '출력·로그 누락 구간이 있습니다' : '출력·로그 누락 구간: 순번 $d',
       _ => d == null ? notice.code : '${notice.code} · $d',
     };
+    final warn = const {
+      'session.expiring',
+      'session.lost',
+      'hostkey.pending',
+      'secret.error',
+      'stream.gap',
+    }.contains(notice.code);
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 8),
-      child: PlainRemoteText(
-        text,
-        style: Theme.of(context).textTheme.bodySmall,
+      padding: const EdgeInsets.symmetric(vertical: Space.x2),
+      child: Center(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: 5),
+          decoration: BoxDecoration(
+            color: warn ? p.warnSoft : p.surface,
+            borderRadius: BorderRadius.circular(Radii.control),
+            border: Border.all(color: warn ? p.softBorder(p.warn) : p.border),
+          ),
+          child: PlainRemoteText(
+            text,
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              color: warn ? p.warn : p.textMuted,
+              height: 1.4,
+            ),
+          ),
+        ),
       ),
     );
   }

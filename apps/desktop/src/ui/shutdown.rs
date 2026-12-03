@@ -22,10 +22,10 @@ use admin_view::force::{ForceDialog, ForceScreenRecorder, confirm_allowed};
 use admin_view::status::{RunningLine, UnsavedLine};
 use admin_view::text;
 use bridge_admin::proto::{SavingStopped, ShutdownMeaning};
-use eframe::egui::{Button, Context, Rect, RichText, ScrollArea, TextEdit, Ui};
+use eframe::egui::{Context, Rect, ScrollArea, TextEdit, Ui};
 
-use super::{Frame, Probe, UiAction, earlier_results, result_lines, risky, shell};
-use crate::model::{ActionKind, Model};
+use super::{Frame, Probe, UiAction, earlier_results, result_lines, risky, shell, theme};
+use crate::model::{ActionKind, ChildExit, Model};
 use crate::worker::control::ChangeReport;
 
 pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
@@ -34,104 +34,109 @@ pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
     let conn = vm.conn_state(now);
     let no_dialog = vm.dialog().is_none();
 
-    ui.horizontal_wrapped(|ui| {
+    theme::card(ui, |ui| {
         let r = ui.add_enabled(
             vm.allowed(UserAction::ShutdownGraceful, now),
-            Button::new(text::SHUTDOWN_BUTTON),
+            theme::button(text::SHUTDOWN_BUTTON),
         );
         frame.probe(Probe::Shutdown, &r);
         if r.clicked() {
             frame.act(UiAction::Shutdown);
         }
         ui.label(format!("→ {}", text::SHUTDOWN_NOTE));
+        theme::caption(ui, text::LOGOFF_NOTE);
     });
-    ui.weak(text::LOGOFF_NOTE);
-    ui.separator();
 
-    ui.label(format!(
-        "단계: {}",
-        status
-            .shutdown
-            .map_or(text::UNKNOWN, text::shutdown_meaning)
-    ));
-    ui.label(format!(
-        "저장 안 된 차단·폐기: {}",
-        text::unsaved_line(&status.unsaved)
-    ));
-    ui.label(text::blockers(status.blockers.as_deref()));
-    match &status.running {
-        Some(list) if !list.is_empty() => {
-            let names: Vec<String> = list
-                .iter()
-                .map(|RunningLine { kind, count }| {
-                    format!(
-                        "{} {}",
-                        text::operation_kind(*kind),
-                        text::running_count(*count)
-                    )
-                })
-                .collect();
-            ui.label(format!("실행 중인 작업: {}", names.join(", ")));
+    theme::card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.label(format!(
+            "단계: {}",
+            status
+                .shutdown
+                .map_or(text::UNKNOWN, text::shutdown_meaning)
+        ));
+        ui.label(format!(
+            "저장 안 된 차단·폐기: {}",
+            text::unsaved_line(&status.unsaved)
+        ));
+        ui.label(text::blockers(status.blockers.as_deref()));
+        match &status.running {
+            Some(list) if !list.is_empty() => {
+                let names: Vec<String> = list
+                    .iter()
+                    .map(|RunningLine { kind, count }| {
+                        format!(
+                            "{} {}",
+                            text::operation_kind(*kind),
+                            text::running_count(*count)
+                        )
+                    })
+                    .collect();
+                ui.label(format!("실행 중인 작업: {}", names.join(", ")))
+            }
+            Some(_) => ui.label("실행 중인 작업: 보고된 것 없음"),
+            None => ui.label(format!("실행 중인 작업: {}", text::UNKNOWN)),
+        };
+        let unsaved_left = match status.unsaved {
+            UnsavedLine::Known {
+                locks, revocations, ..
+            } => locks + revocations > 0,
+            UnsavedLine::Unknown | UnsavedLine::NoDetails { .. } => false,
+        };
+        if conn == ConnState::ShuttingDown && unsaved_left {
+            ui.label(theme::attention(ui, text::STOP_BLOCKED).strong());
         }
-        Some(_) => {
-            ui.label("실행 중인 작업: 보고된 것 없음");
-        }
-        None => {
-            ui.label(format!("실행 중인 작업: {}", text::UNKNOWN));
-        }
-    }
-    let unsaved_left = match status.unsaved {
-        UnsavedLine::Known {
-            locks, revocations, ..
-        } => locks + revocations > 0,
-        UnsavedLine::Unknown | UnsavedLine::NoDetails { .. } => false,
-    };
-    if conn == ConnState::ShuttingDown && unsaved_left {
-        ui.label(RichText::new(text::STOP_BLOCKED).strong());
-    }
-    ui.separator();
+    });
 
-    ui.horizontal_wrapped(|ui| {
-        if conn == ConnState::ShuttingDown {
-            if vm.retry_shown(UserAction::ShutdownRetry) {
-                if ui
-                    .add_enabled(
-                        vm.allowed(UserAction::ShutdownRetry, now),
-                        Button::new(text::RETRY_BUTTON),
-                    )
-                    .clicked()
-                {
-                    frame.act(UiAction::Shutdown);
+    let retry = conn == ConnState::ShuttingDown;
+    let force = model.force_warning.is_some();
+    let abandon = vm.abandon_allowed(now);
+    let wait = vm.abandon_wait(now);
+    if retry || force || abandon || wait.is_some() {
+        theme::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if retry {
+                    if vm.retry_shown(UserAction::ShutdownRetry) {
+                        if ui
+                            .add_enabled(
+                                vm.allowed(UserAction::ShutdownRetry, now),
+                                theme::button(text::RETRY_BUTTON),
+                            )
+                            .clicked()
+                        {
+                            frame.act(UiAction::Shutdown);
+                        }
+                    } else {
+                        ui.label(text::RETRY_USELESS);
+                    }
                 }
-            } else {
-                ui.label(text::RETRY_USELESS);
+                // Only for a reply whose state can be forced.
+                if force {
+                    let r = ui.add_enabled(
+                        vm.allowed(UserAction::ForceShutdown, now) && no_dialog,
+                        theme::danger(ui, text::FORCE_BUTTON),
+                    );
+                    frame.probe(Probe::ForceOpen, &r);
+                    if r.clicked() {
+                        frame.act(UiAction::OpenForce);
+                    }
+                }
+                // Only for a reply that offers it (`Reply::abandon_warning`): nothing unsaved, a
+                // shutdown that can't finish by itself, or a daemon that can't read its own state.
+                if abandon {
+                    let r = ui.add_enabled(no_dialog, theme::danger(ui, text::ABANDON_BUTTON));
+                    frame.probe(Probe::Abandon, &r);
+                    if r.clicked() {
+                        frame.act(UiAction::OpenAbandon);
+                    }
+                }
+            });
+            // A33: the store's close counts as stuck only after 30 s. Until then, say how long is
+            // left (the same rule as the offer above).
+            if let Some(left) = wait {
+                ui.weak(text::abandon_wait(left));
             }
-        }
-        // Only for a reply whose state can be forced.
-        if model.force_warning.is_some() {
-            let r = ui.add_enabled(
-                vm.allowed(UserAction::ForceShutdown, now) && no_dialog,
-                Button::new(text::FORCE_BUTTON),
-            );
-            frame.probe(Probe::ForceOpen, &r);
-            if r.clicked() {
-                frame.act(UiAction::OpenForce);
-            }
-        }
-        // Only for a reply that offers it (`Reply::abandon_warning`): nothing unsaved, a shutdown
-        // that can't finish by itself, or a daemon that can't read its own state.
-        if vm.abandon_allowed(now) {
-            let r = ui.add_enabled(no_dialog, Button::new(text::ABANDON_BUTTON));
-            frame.probe(Probe::Abandon, &r);
-            if r.clicked() {
-                frame.act(UiAction::OpenAbandon);
-            }
-        }
-    });
-    // A33: the store's close counts as stuck only after 30 s. Until then, say how long is left
-    // (the same rule as the offer above).
-    if let Some(left) = vm.abandon_wait(now) {
-        ui.label(text::abandon_wait(left));
+        });
     }
 
     for (kind, title) in [
@@ -140,30 +145,35 @@ pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
         (ActionKind::Abandon, "마지막 확인 후 종료 요청"),
     ] {
         if let Some(record) = model.action(kind) {
-            ui.separator();
-            ui.strong(title);
-            for line in result_lines(record) {
-                ui.label(line);
-            }
-            earlier_results(ui, model, kind, frame);
-            if matches!(kind, ActionKind::Force | ActionKind::Abandon) {
-                // The GUI didn't launch the daemon (until G6): the code it expects. A committed
-                // abandon is 5 even when the state can't be read.
-                let committed_abandon = matches!(
-                    &record.report,
-                    Some(ChangeReport::Abandon(AbandonOutcome::Committed { .. }, _))
-                );
-                let expected = if committed_abandon {
-                    ShutdownMeaning::Abandoned.daemon_exit_code()
-                } else {
-                    vm.last_state()
-                        .and_then(|l| l.state.shutdown_meaning().daemon_exit_code())
-                };
-                ui.label(format!(
-                    "종료 코드: {}",
-                    text::exit_knowledge(ExitKnowledge::NotLaunched { expected })
-                ));
-            }
+            theme::section(ui, title, |ui| {
+                for line in result_lines(record) {
+                    ui.label(line);
+                }
+                earlier_results(ui, model, kind, frame);
+                if matches!(kind, ActionKind::Force | ActionKind::Abandon) {
+                    // The real code when this window started that run and saw it end. Otherwise
+                    // the code it expects; a committed abandon is 5 even when the state can't be
+                    // read.
+                    let committed_abandon = matches!(
+                        &record.report,
+                        Some(ChangeReport::Abandon(AbandonOutcome::Committed { .. }, _))
+                    );
+                    let expected = if committed_abandon {
+                        ShutdownMeaning::Abandoned.daemon_exit_code()
+                    } else {
+                        vm.last_state()
+                            .and_then(|l| l.state.shutdown_meaning().daemon_exit_code())
+                    };
+                    let knowledge = match ChildExit::known_for(
+                        model.child_exit.as_ref(),
+                        vm.last_state().map(|l| l.instance_id),
+                    ) {
+                        Some(exit) => ExitKnowledge::Known(exit),
+                        None => ExitKnowledge::NotLaunched { expected },
+                    };
+                    ui.strong(format!("종료 코드: {}", text::exit_knowledge(knowledge)));
+                }
+            });
         }
     }
 }
@@ -201,7 +211,7 @@ pub fn force_dialog(ctx: &Context, content: Rect, parts: &ForceParts<'_>, frame:
             frame.act(UiAction::CancelDialog);
         }
         ScrollArea::vertical()
-            .max_height((content.height() - 160.0).max(120.0))
+            .max_height((content.height() - 240.0).max(48.0))
             .show(ui, |ui| force_parts(ui, parts.screen, parts.observed_age));
         ui.separator();
         ui.horizontal(|ui| {
@@ -213,16 +223,16 @@ pub fn force_dialog(ctx: &Context, content: Rect, parts: &ForceParts<'_>, frame:
                 frame.act(UiAction::SetForceTyped(typed));
             }
         });
-        ui.weak(text::DIALOG_KEYS);
+        theme::caption(ui, text::DIALOG_KEYS);
         ui.horizontal(|ui| {
-            let cancel = ui.add(Button::new(text::CANCEL));
+            let cancel = ui.add(theme::button(text::CANCEL));
             frame.probe(Probe::ForceCancel, &cancel);
             if risky::clicked(ui, &cancel) {
                 frame.act(UiAction::CancelDialog);
             }
             ui.add_space(40.0);
             let enabled = confirm_allowed(parts.open, parts.screen, parts.phrase, parts.typed);
-            let confirm = ui.add_enabled(enabled, Button::new(text::FORCE_CONFIRM));
+            let confirm = ui.add_enabled(enabled, theme::danger(ui, text::FORCE_CONFIRM));
             frame.probe(Probe::ForceConfirm, &confirm);
             if risky::clicked(ui, &confirm) {
                 frame.act(UiAction::ConfirmForce);
@@ -235,7 +245,7 @@ pub fn force_dialog(ctx: &Context, content: Rect, parts: &ForceParts<'_>, frame:
 fn force_parts(ui: &mut Ui, s: &ForceScreenRecorder, observed_age: u64) {
     // 1. The risks.
     for risk in &s.risks {
-        ui.label(RichText::new(text::force_risk(*risk)).strong());
+        ui.label(theme::risk(ui, text::force_risk(*risk)).strong());
     }
     // 2. Counts.
     let omitted = s.items.as_ref().map_or(0, |(_, n)| *n);
@@ -342,7 +352,7 @@ pub fn abandon_dialog(ctx: &Context, content: Rect, parts: &AbandonParts<'_>, fr
             frame.act(UiAction::CancelDialog);
         }
         ScrollArea::vertical()
-            .max_height((content.height() - 160.0).max(120.0))
+            .max_height((content.height() - 240.0).max(48.0))
             .show(ui, |ui| abandon_parts(ui, parts.screen, parts.observed_age));
         ui.separator();
         ui.horizontal(|ui| {
@@ -354,9 +364,9 @@ pub fn abandon_dialog(ctx: &Context, content: Rect, parts: &AbandonParts<'_>, fr
                 frame.act(UiAction::SetAbandonTyped(typed));
             }
         });
-        ui.weak(text::DIALOG_KEYS);
+        theme::caption(ui, text::DIALOG_KEYS);
         ui.horizontal(|ui| {
-            let cancel = ui.add(Button::new(text::CANCEL));
+            let cancel = ui.add(theme::button(text::CANCEL));
             frame.probe(Probe::AbandonCancel, &cancel);
             if risky::clicked(ui, &cancel) {
                 frame.act(UiAction::CancelDialog);
@@ -368,7 +378,7 @@ pub fn abandon_dialog(ctx: &Context, content: Rect, parts: &AbandonParts<'_>, fr
                 parts.phrase,
                 parts.typed,
             );
-            let confirm = ui.add_enabled(enabled, Button::new(text::ABANDON_CONFIRM));
+            let confirm = ui.add_enabled(enabled, theme::danger(ui, text::ABANDON_CONFIRM));
             frame.probe(Probe::AbandonConfirm, &confirm);
             if risky::clicked(ui, &confirm) {
                 frame.act(UiAction::ConfirmAbandon);
@@ -381,7 +391,7 @@ pub fn abandon_dialog(ctx: &Context, content: Rect, parts: &AbandonParts<'_>, fr
 /// observed. Each also when it is empty or unknown.
 fn abandon_parts(ui: &mut Ui, s: &AbandonScreenRecorder, observed_age: u64) {
     for risk in &s.risks {
-        ui.label(RichText::new(text::abandon_risk(*risk)).strong());
+        ui.label(theme::risk(ui, text::abandon_risk(*risk)).strong());
     }
     match &s.why {
         Some(why) => {

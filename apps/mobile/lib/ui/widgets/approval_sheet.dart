@@ -26,7 +26,9 @@ import '../../session/room_models.dart';
 import '../../session/room_repository.dart';
 import '../privacy.dart';
 import '../room_text.dart';
+import '../theme.dart';
 import 'safe_cli_text.dart';
+import 'ui_kit.dart';
 
 /// 모든 값이 배치된 뒤 승인 버튼이 켜지기까지의 최소 시간.
 const Duration kApprovalDwell = Duration(seconds: 1);
@@ -162,8 +164,16 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
   Widget build(BuildContext context) {
     final c = widget.prompt.challenge;
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final mono = const TextStyle(fontFamily: 'monospace', fontSize: 13);
+    final p = AppPalette.of(context);
+    final mono = AppFonts.monoStyle(fontSize: 13, color: p.text, height: 1.45);
+    // 대상과 명령을 가장 크게 (ui-style.md "승인 요청은 하단 시트, 대상과 명령을 가장 크게").
+    final targetStyle = AppFonts.monoStyle(
+      fontSize: 19,
+      fontWeight: FontWeight.w700,
+      color: p.text,
+      height: 1.35,
+    );
+    final commandStyle = AppFonts.monoStyle(fontSize: 15.5, color: p.text, height: 1.5);
     final isConnect = c.kind.isConnect;
     final title = switch (c.kind) {
       ChallengeKind.sshConnect => 'SSH 연결 승인',
@@ -172,16 +182,29 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
       ChallengeKind.dbQuery => 'SQL 실행 승인',
     };
     final left = _left;
+    final urgent = left.inSeconds <= 10;
     final busy = widget.prompt.state != ApprovalPromptState.waiting;
 
-    Widget field(String label, Widget value, {Key? key}) => Padding(
+    Widget field(String label, Widget value, {Key? key, bool boxed = false}) => Padding(
       key: key,
-      padding: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.only(bottom: Space.x3),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(label, style: theme.textTheme.labelMedium),
-          value,
+          const SizedBox(height: Space.x1),
+          if (boxed)
+            Container(
+              padding: const EdgeInsets.all(Space.x3),
+              decoration: BoxDecoration(
+                color: p.code,
+                borderRadius: BorderRadius.circular(Radii.control),
+                border: Border.all(color: p.border),
+              ),
+              child: value,
+            )
+          else
+            value,
         ],
       ),
     );
@@ -189,9 +212,10 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
     final hostKey = field(
       '호스트 키 지문',
       c.hostKey == null
-          ? const Text('없음 (터널 없는 DB 연결)')
+          ? Text('없음 (터널 없는 DB 연결)', style: theme.textTheme.bodyMedium)
           : RevealedText(c.hostKey!, style: mono),
       key: const ValueKey('approval-hostkey'),
+      boxed: isConnect && c.hostKey != null,
     );
 
     return DraggableScrollableSheet(
@@ -212,45 +236,101 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
                 // 모든 값을 한 번에 배치한다(지연 생성 목록을 쓰지 않는다).
                 child: SingleChildScrollView(
                   controller: scroll,
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  padding: const EdgeInsets.fromLTRB(Space.x5, 0, Space.x5, Space.x2),
                   child: Column(
                     key: _contentKey,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Text(title, style: theme.textTheme.titleLarge),
-                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          AppAvatar(
+                            icon: Icons.fingerprint,
+                            tone: Tone.accent,
+                            size: 40,
+                          ),
+                          const SizedBox(width: Space.x3),
+                          Expanded(
+                            child: Text(title, style: theme.textTheme.titleLarge),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: Space.x3),
                       Text(
                         isConnect
                             ? '이 서버에 연결하려면 승인하세요. 호스트 키가 PC에 등록한 서버와 같은지 확인하세요. '
                                   '승인한 뒤 비밀번호를 따로 묻습니다.'
                             : '아래 원문 그대로 이 대상에서 실행됩니다. 원문 전체를 확인하세요. '
                                   '보이지 않는 문자는 ⟨U+XXXX⟩ 로, 줄바꿈은 ↵ 로 표시합니다.',
+                        style: theme.textTheme.bodyMedium?.copyWith(color: p.textMuted),
                       ),
-                      const SizedBox(height: 8),
+                      const SizedBox(height: Space.x3),
                       Semantics(
                         liveRegion: false,
                         label: '남은 승인 시간 ${left.inSeconds}초',
                         child: Container(
                           key: const ValueKey('approval-expiry'),
-                          padding: const EdgeInsets.all(8),
-                          color: left.inSeconds <= 10
-                              ? scheme.errorContainer
-                              : scheme.surfaceContainerHigh,
-                          child: Text(
-                            '만료까지 ${left.inSeconds}초 (${c.expiresAt}) · 시간이 지나면 실행되지 않습니다',
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: Space.x3,
+                            vertical: Space.x2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: urgent ? p.dangerSoft : p.surfaceAlt,
+                            borderRadius: BorderRadius.circular(Radii.control),
+                            border: Border.all(
+                              color: urgent ? p.softBorder(p.danger) : p.border,
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.timer_outlined,
+                                size: 18,
+                                color: urgent ? p.danger : p.textMuted,
+                              ),
+                              const SizedBox(width: Space.x2),
+                              Expanded(
+                                child: Text(
+                                  '만료까지 ${left.inSeconds}초 (${c.expiresAt}) · 시간이 지나면 실행되지 않습니다',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: urgent ? p.danger : p.text,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ),
-                      const SizedBox(height: 12),
-                      if (isConnect) hostKey,
+                      const SizedBox(height: Space.x5),
                       field(
                         '대상',
-                        RevealedText(c.target, style: mono),
+                        RevealedText(c.target, style: targetStyle),
                         key: const ValueKey('approval-target'),
                       ),
+                      if (!isConnect)
+                        field(
+                          c.kind.isDb ? 'SQL 원문 (전체)' : '명령 원문 (전체)',
+                          RevealedText(
+                            c.text,
+                            key: const ValueKey('approval-text'),
+                            style: commandStyle,
+                          ),
+                          boxed: true,
+                        ),
+                      if (isConnect) hostKey,
+                      field(
+                        '작업 경로 (cwd)',
+                        c.cwd.isEmpty
+                            ? Text(c.kind.isDb ? '없음 (DB)' : '없음', style: mono)
+                            : RevealedText(c.cwd, style: mono),
+                        key: const ValueKey('approval-cwd'),
+                      ),
+                      Divider(height: Space.x5, color: p.border),
                       field(
                         '방',
-                        RevealedText('${widget.roomName} (${c.roomId})'),
+                        RevealedText(
+                          '${widget.roomName} (${c.roomId})',
+                          style: theme.textTheme.bodyMedium,
+                        ),
                         key: const ValueKey('approval-room'),
                       ),
                       field(
@@ -262,32 +342,11 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
                         key: const ValueKey('approval-profile'),
                       ),
                       if (!isConnect) hostKey,
-                      field(
-                        '작업 경로 (cwd)',
-                        c.cwd.isEmpty
-                            ? Text(c.kind.isDb ? '없음 (DB)' : '없음', style: mono)
-                            : RevealedText(c.cwd, style: mono),
-                        key: const ValueKey('approval-cwd'),
-                      ),
                       if (c.keyId != null)
                         field(
                           'SSH 키',
                           RevealedText(c.keyId!, style: mono),
                           key: const ValueKey('approval-keyid'),
-                        ),
-                      if (!isConnect)
-                        field(
-                          c.kind.isDb ? 'SQL 원문 (전체)' : '명령 원문 (전체)',
-                          Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(8),
-                            color: scheme.surfaceContainerHighest,
-                            child: RevealedText(
-                              c.text,
-                              key: const ValueKey('approval-text'),
-                              style: mono,
-                            ),
-                          ),
                         ),
                       Text(
                         '세션 ${c.sessionId} · 세대 ${c.generation} · 요청 ${c.requestId}',
@@ -302,38 +361,52 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
               Container(
                 key: const ValueKey('approval-more'),
                 width: double.infinity,
-                color: scheme.tertiaryContainer,
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                decoration: BoxDecoration(
+                  color: p.warnSoft,
+                  border: Border(top: BorderSide(color: p.softBorder(p.warn))),
+                ),
+                padding: const EdgeInsets.symmetric(horizontal: Space.x5, vertical: 6),
                 child: Text(
                   '▼ 아래에 더 있음 — 끝까지 스크롤해 확인하세요',
-                  style: TextStyle(color: scheme.onTertiaryContainer),
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: p.warn,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
-            SafeArea(
-              top: false,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton(
-                        key: const ValueKey('approval-decline'),
-                        onPressed: () => _close(false),
-                        child: const Text('취소 (실행 안 함)'),
+            DecoratedBox(
+              decoration: BoxDecoration(
+                border: Border(top: BorderSide(color: p.border)),
+              ),
+              child: SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(Space.x4, Space.x3, Space.x4, Space.x3),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          key: const ValueKey('approval-decline'),
+                          onPressed: () => _close(false),
+                          child: const Text('취소 (실행 안 함)', textAlign: TextAlign.center),
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: FilledButton.icon(
-                        key: const ValueKey('approval-approve'),
-                        onPressed: !_ready || busy || left == Duration.zero
-                            ? null
-                            : _approve,
-                        icon: const Icon(Icons.fingerprint),
-                        label: Text(_ready ? '승인 (생체·기기 인증)' : '내용 확인 중…'),
+                      const SizedBox(width: Space.x2),
+                      Expanded(
+                        child: FilledButton.icon(
+                          key: const ValueKey('approval-approve'),
+                          onPressed: !_ready || busy || left == Duration.zero
+                              ? null
+                              : _approve,
+                          icon: const Icon(Icons.fingerprint),
+                          label: Text(
+                            _ready ? '승인 (생체·기기 인증)' : '내용 확인 중…',
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),

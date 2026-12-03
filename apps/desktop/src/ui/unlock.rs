@@ -9,9 +9,9 @@ use admin_view::actions::UserAction;
 use admin_view::app::AppVm;
 use admin_view::dialog::UnlockDialog;
 use admin_view::text;
-use eframe::egui::{Button, Context, Rect};
+use eframe::egui::{Context, Rect};
 
-use super::{Frame, Probe, UiAction, risky, shell};
+use super::{Frame, Probe, UiAction, risky, shell, theme};
 
 pub fn draw(
     ctx: &Context,
@@ -26,20 +26,20 @@ pub fn draw(
             frame.act(UiAction::CancelDialog);
         }
         ui.label(text::unlock_body(dialog.number));
-        ui.weak(text::DIALOG_KEYS);
+        theme::caption(ui, text::DIALOG_KEYS);
         let (r, changed) = risky::checkbox(ui, dialog.checked(), text::UNLOCK_CHECKBOX);
         frame.probe(Probe::UnlockCheck, &r);
         if let Some(on) = changed {
             frame.act(UiAction::SetUnlockChecked(on));
         }
         ui.horizontal(|ui| {
-            let cancel = ui.add(Button::new(text::CANCEL));
+            let cancel = ui.add(theme::button(text::CANCEL));
             frame.probe(Probe::UnlockCancel, &cancel);
             if risky::clicked(ui, &cancel) {
                 frame.act(UiAction::CancelDialog);
             }
             let enabled = dialog.checked() && vm.allowed(UserAction::Unlock, now);
-            let confirm = ui.add_enabled(enabled, Button::new(text::UNLOCK_CONFIRM));
+            let confirm = ui.add_enabled(enabled, theme::primary(ui, text::UNLOCK_CONFIRM));
             frame.probe(Probe::UnlockConfirm, &confirm);
             if risky::clicked(ui, &confirm) {
                 frame.act(UiAction::ConfirmUnlock);

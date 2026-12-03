@@ -6,100 +6,170 @@
 use std::time::Instant;
 
 use admin_view::actions::UserAction;
+use admin_view::config::{ConfigScreen, ConfigTarget};
 use admin_view::text;
-use eframe::egui::{Button, RichText, Ui};
+use bridge_admin::proto::Permission;
+use eframe::egui::{RichText, Ui};
 
-use super::{Frame, Probe, UiAction, earlier_results, result_lines};
+use super::{Frame, Probe, UiAction, earlier_results, result_lines, theme};
 use crate::model::{ActionKind, DevicesError, Model};
 
 pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
     let vm = &model.vm;
     let list = &model.devices;
-    ui.weak(text::DEVICES_NOTE);
+    theme::caption(ui, text::DEVICES_NOTE);
+    ui.add_space(4.0);
     if let Some(record) = model.action(ActionKind::Revoke) {
-        ui.strong("마지막 폐기 요청");
-        for line in result_lines(record) {
-            ui.label(line);
-        }
-        earlier_results(ui, model, ActionKind::Revoke, frame);
-        ui.separator();
+        theme::section(ui, "마지막 폐기 요청", |ui| {
+            for line in result_lines(record) {
+                ui.label(line);
+            }
+            earlier_results(ui, model, ActionKind::Revoke, frame);
+        });
     }
-    match &list.error {
-        Some(DevicesError::Read(e)) => {
-            ui.label(text::read_error("기기 목록", e));
-        }
+    let error = match &list.error {
+        Some(DevicesError::Read(e)) => Some(text::read_error("기기 목록", e)),
         Some(DevicesError::NoAnswer) => {
-            ui.label("기기 목록의 응답을 받지 못했습니다. 다시 읽으세요.");
+            Some("기기 목록의 응답을 받지 못했습니다. 다시 읽으세요.".to_owned())
         }
-        Some(DevicesError::OutOfOrder) => {
-            ui.label(text::DEVICES_OUT_OF_ORDER);
-        }
-        None => {}
-    }
-    if let Some(warning) = text::devices_omitted(list.omitted) {
-        ui.label(RichText::new(warning).strong());
-    }
-    if list.waiting.is_some() {
-        ui.label(text::DEVICES_LOADING);
+        Some(DevicesError::OutOfOrder) => Some(text::DEVICES_OUT_OF_ORDER.to_owned()),
+        None => None,
+    };
+    let omitted = text::devices_omitted(list.omitted);
+    if error.is_some() || omitted.is_some() || list.waiting.is_some() {
+        theme::card(ui, |ui| {
+            if let Some(error) = error {
+                ui.label(theme::attention(ui, error));
+            }
+            if let Some(warning) = omitted {
+                ui.label(theme::attention(ui, warning));
+            }
+            if list.waiting.is_some() {
+                ui.weak(text::DEVICES_LOADING);
+            }
+        });
     }
 
     let can_revoke = vm.allowed(UserAction::Revoke, now) && vm.dialog().is_none();
-    for (i, device) in list.items.iter().enumerate() {
-        ui.separator();
-        ui.label(text::PHONE_NAME_LABEL);
-        ui.label(
-            RichText::new(text::device_name(device.name.as_ref().map(|n| n.as_str()))).strong(),
-        );
-        let id = device.device_id.to_string();
-        ui.label(format!(
-            "ID {} · {} · 일련번호 {}",
-            text::short_id(&id),
-            text::platform_label(&device.platform),
-            device.serial.as_ref().map_or(text::UNKNOWN, |s| s.as_str()),
-        ));
-        ui.label(text::fingerprint_line(
-            device.device_spki_fingerprint.as_ref().map(|f| f.as_str()),
-        ));
-        ui.label(text::times(device));
-        ui.label(text::revocation(&device.revocation));
-        ui.label(format!(
-            "{} · {}",
-            text::permissions(device),
-            text::connections(device)
-        ));
-        if let Some(hidden) = text::hidden(&device.hidden) {
-            ui.label(RichText::new(hidden).strong());
-        }
-        let r = ui.add_enabled(can_revoke, Button::new(text::REVOKE_BUTTON));
-        if i == 0 {
-            frame.probe(Probe::RevokeOpen, &r);
-        }
-        if r.clicked() {
-            // The fingerprint from the list, or "알 수 없음" in the dialog.
-            frame.act(UiAction::OpenRevoke {
-                device_id: device.device_id,
-                fingerprint: device
-                    .device_spki_fingerprint
-                    .as_ref()
-                    .map(|f| f.as_str().to_owned()),
-            });
-        }
+    // Taking room.create may be sent again after an unclear answer; giving it may not.
+    let can_permission = |loosens| {
+        vm.allowed(UserAction::ConfigChange, now)
+            && vm.dialog().is_none()
+            && !model.config_blocks(ConfigScreen::DevicePermissions, loosens)
+    };
+    if let Some(record) = model.action(ActionKind::Config(ConfigScreen::DevicePermissions)) {
+        theme::section(ui, "마지막 권한 변경 요청", |ui| {
+            for line in result_lines(record) {
+                ui.label(line);
+            }
+        });
     }
-    ui.separator();
+    for (i, device) in list.items.iter().enumerate() {
+        theme::card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            theme::caption(ui, text::PHONE_NAME_LABEL);
+            ui.label(
+                RichText::new(text::device_name(device.name.as_ref().map(|n| n.as_str())))
+                    .size(16.0)
+                    .strong(),
+            );
+            let id = device.device_id.to_string();
+            ui.label(format!(
+                "ID {} · {} · 일련번호 {}",
+                text::short_id(&id),
+                text::platform_label(&device.platform),
+                device.serial.as_ref().map_or(text::UNKNOWN, |s| s.as_str()),
+            ));
+            ui.label(
+                RichText::new(text::fingerprint_line(
+                    device.device_spki_fingerprint.as_ref().map(|f| f.as_str()),
+                ))
+                .monospace()
+                .small(),
+            );
+            ui.weak(text::times(device));
+            ui.weak(text::revocation(&device.revocation));
+            ui.weak(format!(
+                "{} · {}",
+                text::permissions(device),
+                text::connections(device)
+            ));
+            if let Some(hidden) = text::hidden(&device.hidden) {
+                ui.label(theme::attention(ui, hidden));
+            }
+            let room_create = device
+                .permissions
+                .as_slice()
+                .iter()
+                .any(|p| p.known() == Some(Permission::RoomCreate));
+            ui.weak(text::room_create_line(room_create));
+            // Its newest change isn't known to be on disk: the permission may come back at
+            // the next start, so taking it is offered again.
+            let unclear = model.permission_unclear(device.device_id, list.instance);
+            if unclear {
+                ui.label(theme::attention(ui, text::PERMISSION_UNCLEAR).strong());
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let r = ui.add_enabled(can_revoke, theme::danger(ui, text::REVOKE_BUTTON));
+                if i == 0 {
+                    frame.probe(Probe::RevokeOpen, &r);
+                }
+                if r.clicked() {
+                    // The fingerprint from the list, or "알 수 없음" in the dialog.
+                    frame.act(UiAction::OpenRevoke {
+                        device_id: device.device_id,
+                        fingerprint: device
+                            .device_spki_fingerprint
+                            .as_ref()
+                            .map(|f| f.as_str().to_owned()),
+                    });
+                }
+                // Give or take room.create: its own dialog, bound to this ID and this run.
+                // Giving is refused during the emergency lock.
+                if let Some(target) =
+                    ConfigTarget::permission_set(device, !room_create, list.instance)
+                {
+                    let label = if room_create {
+                        "방 만들기 권한 빼기…"
+                    } else {
+                        "방 만들기 권한 주기…"
+                    };
+                    let allowed =
+                        can_permission(!room_create) && (room_create || !vm.config_locked());
+                    if ui.add_enabled(allowed, theme::button(label)).clicked() {
+                        frame.act(UiAction::OpenConfig(Box::new(target)));
+                    }
+                }
+                if unclear
+                    && !room_create
+                    && let Some(target) = ConfigTarget::permission_set(device, false, list.instance)
+                    && ui
+                        .add_enabled(
+                            can_permission(false),
+                            theme::button(text::PERMISSION_REMOVE_AGAIN),
+                        )
+                        .clicked()
+                {
+                    frame.act(UiAction::OpenConfig(Box::new(target)));
+                }
+            });
+        });
+    }
     ui.horizontal(|ui| {
         let idle = list.waiting.is_none();
         if list.next_after.is_some() {
             if ui
-                .add_enabled(idle, Button::new(text::DEVICES_MORE))
+                .add_enabled(idle, theme::button(text::DEVICES_MORE))
                 .clicked()
             {
                 frame.act(UiAction::DevicesMore);
             }
         } else if list.revision.is_some() {
-            ui.label(text::DEVICES_END);
+            ui.weak(text::DEVICES_END);
         }
         if ui
-            .add_enabled(idle, Button::new(text::DEVICES_RELOAD))
+            .add_enabled(idle, theme::button(text::DEVICES_RELOAD))
             .clicked()
         {
             frame.act(UiAction::DevicesReload);

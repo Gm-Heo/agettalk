@@ -46,7 +46,7 @@ QR payload (JSON, UTF-8):
    - reveal이 성공하기 전에는 PC에 SAS를 표시하지 않고 PC 승인을 거부한다.
 4. PC에 SAS(§2.1)를 표시한다. 사용자가 이를 **폰에 입력**하고 폰이 자신이 계산한 값과 비교한다. 일치하기 전에는 폰에 코드를 표시하지 않으며 3회 틀리면 중단한다. 일치하면 폰에도 코드를 표시하고, PC 소유자가 이를 확인한 뒤 승인/거절한다(모바일 생체 인증으로 대체 불가).
 5. 모바일 폴링 `GET /pair/v1/status/{pairingId}` (token 헤더) → `awaiting_reveal | pending_approval | approved | rejected`. 승인 시 `{deviceId, certificateDer, caCertDer, serviceEndpoint, permissions}`. 폰은 **코드 일치와 승인이 모두 끝난 뒤에만** 인증서를 저장하고, 승인이 먼저 오면 메모리에만 둔다.
-6. 실패 시도 제한: listener당 5회 실패 시 페어링 세션 종료. 토큰 원문 로그 금지(hash 앞 8자만).
+6. 실패 시도 제한: listener당 5회 실패 시 페어링 세션 종료. 토큰 원문 로그 금지(hash 앞 8자만). 출발지마다(루프백 제외) 2회 실패하면 그 출발지는 그 listener가 끝날 때까지 `429 rate.limited`를 받는다(세션까지 가지 않음, §10.11).
 
 ### 2.1 구현 확정 사항 (bridge-security / bridge-daemon, 2026-12-01)
 
@@ -369,3 +369,26 @@ Oracle(2026-12-03): `db.tls_required`는 `tcps`가 아닌 연결(평문 `tcp`)�
 - **`log.stop {roomId, requestId?}`:** 방 ACL `query` 다음 **세션 소유 기기**만(다른 기기는 `perm.denied`). `requestId`가 있으면 구독 ID(`logf-…`)나 시작한 조회 ID와 같을 때만 멈춘다. 구독·세션이 없거나 ID가 다르면 아무것도 하지 않는다(멱등). 답은 항상 `room.state`이고, 구독은 `log.state{stopped, reason:"stopped"}`로 끝난다. `로그 중지` 조회는 같은 일을 하고 `log.state{requestId: 그 조회, subscriptionId?: 멈춘 구독, stopped, reason:"stopped"}`로 답한다.
 - **tail 답:** `log.batch`는 줄이 없어도 한 번은 보내며 `requestId`로 그 조회의 카드에 이어진다(폰 카드가 "대기"로 남지 않음). 한 줄은 16 KiB까지이고, 넘는 부분은 보내지 않고 `cut`·`cutBytes`로 알린다.
 - **`stream.gap`(출력 유실 없음):** `output.chunk`·`db.result.rows`·`log.batch`는 WebSocket마다 큐가 5초 안에 받지 못하면 그 이벤트를 그 스트림의 gap으로 기록하고, 그 WebSocket이 아직 보내지 못한 gap을 갖고 있는 동안에는 기다리지 않고 바로 합친다(막힌 WebSocket은 한 번만 기다림). gap은 그 WebSocket에 다음 이벤트보다 **먼저**(또는 1초 ticker가) `stream.gap{fromSeq, toSeq, droppedBytes}`로 보낸다. 닫힌 WebSocket이 알리지 못한 gap은 그 기기에 아직 열린 WebSocket이 있으면(겹친 재연결) 가장 새 WebSocket이 넘겨받아 다음 이벤트 전이나 1초 ticker로 보낸다. 기기에 WebSocket이 하나도 없을 때(분리) 잃은 것은 기기에 남겨 그 기기의 다음 WebSocket에 먼저 보낸다(기기에 WebSocket이 있는 동안에는 기기에 남기지 않는다). 보내던 gap은 보내기가 취소되어도 다시 남는다. `droppedBytes`는 텍스트·줄·셀 JSON 크기의 대략값이다. WebSocket·기기마다 gap 64개까지 스트림별로 합치고, 넘으면 같은 방의 gap에 방 전체 gap(ID 없음)으로 합친다. 스트림이 아닌 이벤트(`command.state`, `log.state`, `session.expiring` 등)는 지금처럼 큐가 차면(5초 대기 또는 즉시) 버리고 로그에 남기며, WebSocket이 없으면 보내지 않는다. 대신 다시 읽을 수 있다: 세션 상태와 실시간 로그 상태는 `room.list`·`room.attach`의 `room.state`(`follow`)로 되찾는다. 폰은 재연결·재부착 때 이것으로 구독 상태를 고치고("연결이 끊겨 모름"에서 벗어남), 같은 구독의 `stopped`(이유 포함)나 `following`을 그대로 쓴다. 정보가 없으면 상태를 모르던 구독과 세션이 없는 방의 구독만 끝난 것(이유 모름)으로 본다. 구독은 절대 자동으로 다시 시작하지 않는다. 명령은 연결이 끊기면 폰에서 `unknown`이 되고, 재연결 뒤에도 Bridge가 그 명령의 `command.state`를 다시 보내 줄 때만 바뀌며, 완료로 보이거나 다시 보내지는 일은 없다.
+
+### 10.11 같은 네트워크 접속과 기기 권한 (2026-12-03, admin 프로토콜)
+
+소유자 결정(2026-12-03)에 따라 G4 전에도 같은 집 네트워크의 휴대폰을 받을 수 있다. 설명과 한계는 [NETWORK.md](NETWORK.md)의 "같은 네트워크(집 공유기) 접속"에 있다. admin 프로토콜 v1에 세 명령을 더했다(휴대폰 프로토콜은 바뀌지 않음).
+
+- **`networkGet`** (읽기, `{}`): 답은 `network{saved, candidates, running, servicePort, pairingPort, restartNeeded}`.
+  - `saved` = `{serverName: 이름|null, lanAccess, lanAddress: 주소|null, servicePort, pairingPort}`(모든 키 필수, 모르는 키 거부).
+  - `candidates`: 지금 이 PC의 사설 주소(최대 16개, 정규형 IP 문자열).
+  - `running`: `notUsed{}`(실행 옵션의 주소 사용) | `loopbackOnly{}` | `lan:"주소"` | `addressMissing:"주소"`(저장된 주소가 없어 127.0.0.1로 시작) | `refused{}`(저장값이 규칙에 맞지 않아 기본값으로 시작) | `bindFailed{}`(저장값으로 서비스 포트를 열지 못해 127.0.0.1의 기본 포트로 시작. 저장된 이름은 유지. 실행 옵션으로 준 주소는 이렇게 되지 않고 시작이 끝난다).
+  - `servicePort`·`pairingPort`: 실행 중인 값. `restartNeeded`: 저장값이 이번 실행이 시작할 때 읽은 값과 하나라도(서버 이름 포함) 다르거나, `refused`·`bindFailed`로 기본값에서 실행 중이라 다시 시작해야 적용됨. `notUsed`에서는 늘 `false`.
+- **`networkSet`** (변경, `Action`으로만): body는 `saved`와 같은 모양. 답은 `configSaved{change:{networkSaved:{…}}, save}`.
+  - 다음 시작부터 적용된다.
+  - 규칙에 맞지 않으면(이름 규칙, 포트 1024 미만 또는 같음, `lanAccess`인데 주소 없음, 바인드할 수 없는 주소) 새 오류 코드 `invalidSetting`(시작 안 함)이다.
+  - 같은 네트워크 접속을 켠 채 저장하는 것은 긴급 차단 중 `configLocked`(시작 안 함)다. 꺼는 저장은 차단 중에도 된다.
+  - `itemNotFound`는 오지 않는다. `configNotSaved`는 시작 안 함, `configSaveUnknown`은 불명이다.
+- **`devicePermissionSet`** (변경, `Action`으로만): `{deviceId, permission:"room.create", granted}`. 답은 `configSaved{change:{devicePermissionSet:{…}}, save}`.
+  - 활성 기기만 대상이고, 없거나 폐기된 기기는 `itemNotFound`(시작 안 함)다.
+  - 주기는 긴급 차단 중 `configLocked`(시작 안 함)다. 빼기는 차단 중에도 된다.
+  - 주기는 디스크에 먼저 쓰고 메모리에 반영한다. 빼기는 메모리에서 먼저 빼고 쓴다. 빼기를 저장하지 못하면 `configSaveUnknown`(불명)으로 답한다: 그 실행 동안은 빠진 채지만 다시 시작하면 돌아온다.
+  - 권한은 명령마다 다시 읽으므로 연결 중인 휴대폰에도 다음 요청부터 적용된다.
+  - 감사 기록: `configChanged`, `permission room.create=granted|removed`, 기기 ID.
+- **출발지 거르기:** 두 listener 모두 TLS 전에 출발지를 거르고 출발지별 한도를 둔다(NETWORK.md). 페어링 HTTP는 출발지마다 2번 실패(401) 뒤 `429 rate.limited`로 답한다. 요청마다 세션에 닿기 전에 자리를 잡아(실패 + 처리 중 < 2), 동시에 보낸 요청도 그 이상 세지 않는다.
+- CLI 대응 명령은 아직 없다. GUI와 admin 프로토콜만 쓴다.

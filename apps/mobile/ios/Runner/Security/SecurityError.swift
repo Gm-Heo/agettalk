@@ -46,6 +46,13 @@ enum ErrorCodes {
   static let approvalLockedOut = "approval.locked_out"
   /// The challenge's `expiresAt` has passed (checked before the prompt and again before signing).
   static let approvalExpired = "approval.expired"
+
+  // QR camera scan (`qr.scan`, docs/design/mobile-approval-key-channel.md §9).
+  static let qrNoCamera = "qr.no_camera"
+  static let qrPermissionDenied = "qr.permission_denied"
+  static let qrPermissionPermanentlyDenied = "qr.permission_permanently_denied"
+  static let qrCameraFailed = "qr.camera_failed"
+  static let qrTooLarge = "qr.too_large"
 }
 
 /// Any error that is not a [SecurityError] becomes `internal`, without its message.

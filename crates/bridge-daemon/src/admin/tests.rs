@@ -1358,6 +1358,125 @@ mod config {
         within(h.shutdown()).await;
     }
 
+    /// Gap audit P0 #1 and #2: the network settings are read and saved only through the admin
+    /// channel (checked as at the start, applied at the next start), and `room.create` is given
+    /// and taken per device, at once for the running Bridge; giving is refused during the lock.
+    #[tokio::test]
+    async fn network_settings_and_room_create_are_changed_on_the_pc() {
+        use bridge_admin::proto::{
+            DevicePermissionSet, GrantablePermission, NetworkRunning, NetworkSpec,
+        };
+        use bridge_security::registry::perm::ROOM_CREATE;
+
+        let (root, pipe) = (TestRoot::new(), PipeDir::new());
+        let h = within(Bridge::start(config(&root))).await.unwrap();
+        let device = uuid::Uuid::new_v4().to_string();
+        let now = OffsetDateTime::now_utc();
+        within(h.seed_device(DeviceRecord {
+            device_id: device.clone(),
+            name: "phone".into(),
+            platform: "android".into(),
+            cert_serial_hex: "01".into(),
+            not_after: now + time::Duration::days(1),
+            registered_at: now,
+            revoked_at: None,
+            permissions: BTreeSet::new(),
+            device_spki_fingerprint: None,
+        }))
+        .await
+        .unwrap();
+        let _server = serve(&h, &pipe).await;
+        let log = StateLog::new();
+        let mut s = open(&pipe, &log).await;
+
+        // The test start names its addresses: the saved settings are not used.
+        let view = match read(&mut s, Command::NetworkGet(Empty {})).await {
+            ReadResult::Answered(OkResult::Network(v)) => v,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(view.running, NetworkRunning::NotUsed(_)));
+        assert!(!view.saved.lan_access);
+        assert!(view.saved.lan_address.is_none());
+        assert!(!view.restart_needed);
+
+        let spec = |lan_access: bool, address: Option<&str>, service_port: u16| NetworkSpec {
+            server_name: Some(DisplayName::new("거실 PC").unwrap()),
+            lan_access,
+            lan_address: address.map(|a| bridge_admin::proto::LanAddress::new(a).unwrap()),
+            service_port,
+            pairing_port: 28444,
+        };
+        let off = spec(false, None, 28443);
+        match saved(answered(&mut s, Command::NetworkSet(off.clone())).await.0) {
+            ConfigDone::NetworkSaved(n) => assert_eq!(n, off),
+            other => panic!("{other:?}"),
+        }
+        match read(&mut s, Command::NetworkGet(Empty {})).await {
+            ReadResult::Answered(OkResult::Network(v)) => assert_eq!(v.saved, off),
+            other => panic!("{other:?}"),
+        }
+        // Not the daemon's rules: a low port, or on without an address of this PC (a
+        // documentation address, which no adapter has).
+        assert_eq!(
+            not_run(&mut s, Command::NetworkSet(spec(false, None, 80))).await,
+            Refusal::Error(ErrorCode::InvalidSetting)
+        );
+        assert_eq!(
+            not_run(
+                &mut s,
+                Command::NetworkSet(spec(true, Some("192.168.255.254"), 28443))
+            )
+            .await,
+            Refusal::Error(ErrorCode::InvalidSetting)
+        );
+
+        let set = |granted| {
+            Command::DevicePermissionSet(DevicePermissionSet {
+                device_id: bridge_admin::proto::DeviceId::parse(&device).unwrap(),
+                permission: GrantablePermission::RoomCreate,
+                granted,
+            })
+        };
+        let has = |h: &BridgeHandle| {
+            h.devices()
+                .iter()
+                .any(|d| d.device_id == device && d.permissions.contains(ROOM_CREATE))
+        };
+        match saved(answered(&mut s, set(true)).await.0) {
+            ConfigDone::DevicePermissionSet(p) => assert!(p.granted),
+            other => panic!("{other:?}"),
+        }
+        assert!(has(&h), "in effect for the running Bridge");
+        match saved(answered(&mut s, set(false)).await.0) {
+            ConfigDone::DevicePermissionSet(p) => assert!(!p.granted),
+            other => panic!("{other:?}"),
+        }
+        assert!(!has(&h));
+        // An unknown device.
+        let unknown = Command::DevicePermissionSet(DevicePermissionSet {
+            device_id: bridge_admin::proto::DeviceId::parse(&uuid::Uuid::new_v4().to_string())
+                .unwrap(),
+            permission: GrantablePermission::RoomCreate,
+            granted: true,
+        });
+        assert_eq!(
+            not_run(&mut s, unknown).await,
+            Refusal::Error(ErrorCode::ItemNotFound)
+        );
+        // During the lock: giving is refused, taking still works.
+        within(h.lock_now().saved()).await.unwrap();
+        assert_eq!(
+            not_run(&mut s, set(true)).await,
+            Refusal::Error(ErrorCode::ConfigLocked)
+        );
+        assert!(!has(&h));
+        match saved(answered(&mut s, set(false)).await.0) {
+            ConfigDone::DevicePermissionSet(p) => assert!(!p.granted),
+            other => panic!("{other:?}"),
+        }
+        within(h.shutdown()).await;
+    }
+
     const FP: &str = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
 
     fn ssh_spec(host: &str) -> ProfileSpec {

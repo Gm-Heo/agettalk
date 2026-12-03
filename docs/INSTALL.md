@@ -48,6 +48,10 @@ cargo test -p bridge-storage -p bridge-daemon   # 또는 cargo test --workspace 
 - 다른 crate의 일부 테스트(예: `bridge-security`의 경로 시험)는 아직 `TEMP`를 쓴다. 저장소를 열지는 않지만, C 드라이브를 쓰지 않으려면 `TEMP`와 `TMP`도 다른 드라이브로 지정한다(`.work/env.sh`가 설정함).
 - `bridge-daemon`의 테스트는 실제 프로세스를 실행해 정상 종료, 강제 종료, 패닉, 시작 실패, Ctrl-C를 확인한다. 이 프로세스들도 시험용 폴더와 키만 쓰며, 시험에서 종료하는 것은 자신이 시작한 프로세스뿐이다.
 
+### 같은 네트워크의 휴대폰 (선택)
+
+기본 Bridge는 이 PC 안(127.0.0.1)에서만 받는다. 집 Wi-Fi의 휴대폰을 쓰려면 관리 GUI의 [네트워크] 화면에서 켜고 이 PC의 사설 주소를 골라 저장한 뒤 Bridge를 다시 시작한다. 설치 프로그램과 Bridge는 Windows 방화벽·공유기 설정을 바꾸지 않는다. 처음 시작할 때 방화벽 창이 뜨면 **"개인 네트워크"만** 허용한다. 자세한 조건과 한계: [NETWORK.md](NETWORK.md).
+
 ## 모바일
 ```sh
 cd apps/mobile && flutter pub get && flutter test && flutter run

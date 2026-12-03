@@ -301,6 +301,7 @@ void main() {
       expect(stored, same(result.credential));
       expect(stored.bridgeId, testBridgeId);
       expect(stored.serverKeyFingerprint, serverPin);
+      expect(stored.displayName, 'Home PC', reason: 'the QR serverName is kept');
       expect(stored.keyAlias, keys.created.single);
       expect(stored.deviceId, testDeviceId);
       expect(stored.keyAlias, startsWith('agettalk.device.$testBridgeId.'));

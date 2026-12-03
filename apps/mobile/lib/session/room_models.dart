@@ -76,6 +76,24 @@ class RoomView {
   final List<RoomEntry> timeline = [];
   final List<String> logLines = [];
 
+  /// [logLines] 의 각 줄을 이 휴대폰이 받은 시각(서버 시각이 아니다). 줄은 뒤에 붙고 앞에서
+  /// 버려지므로 끝을 맞춰 대응시킨다([logTimeAt]). 둘의 길이가 달라도(오래된 줄) 안전하다.
+  final List<DateTime> logTimes = [];
+
+  /// [logLines] 의 [i] 번째 줄을 받은 시각. 모르면 null.
+  DateTime? logTimeAt(int i) {
+    final j = i - (logLines.length - logTimes.length);
+    return j >= 0 && j < logTimes.length ? logTimes[j] : null;
+  }
+
+  /// 앞의 [n] 줄을 버린다(시각도 같이).
+  void dropLogFront(int n) {
+    if (n <= 0) return;
+    final keep = logLines.length - n;
+    logLines.removeRange(0, n);
+    if (logTimes.length > keep) logTimes.removeRange(0, logTimes.length - keep);
+  }
+
   /// [logLines] 의 UTF-8 바이트 합 (저장소의 바이트 상한용).
   int logBytes = 0;
 

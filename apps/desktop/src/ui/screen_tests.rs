@@ -107,6 +107,9 @@ struct Window {
     time: f64,
     /// An abandon dialog drawn over every frame: `(screen, phrase, typed)`.
     abandon: Option<(AbandonScreenRecorder, String, String)>,
+    size: egui::Vec2,
+    /// The banner's start lines and its "Bridge 시작" row.
+    start_lines: Vec<(String, bool)>,
 }
 
 impl Window {
@@ -114,10 +117,12 @@ impl Window {
         let mut state = UiState::default();
         state.shell.screen = screen;
         Window {
-            ctx: egui::Context::default(),
+            ctx: super::theme::test_context(),
             state,
             time: 0.0,
             abandon: None,
+            size: vec2(1000.0, 900.0),
+            start_lines: Vec::new(),
         }
     }
 
@@ -132,7 +137,7 @@ impl Window {
     ) -> (ShellOutput, Frame) {
         self.time += 1.0 / 60.0;
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 900.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
             events,
             ..Default::default()
@@ -143,6 +148,13 @@ impl Window {
             notes: &notes,
             gui_version: "0.1.0",
             no_target: None,
+            start: super::shell::StartView {
+                available: false,
+                can_start: false,
+                unavailable: None,
+                dismissable: !self.start_lines.is_empty(),
+                lines: self.start_lines.clone(),
+            },
         };
         model
             .vm
@@ -1219,4 +1231,177 @@ fn the_profile_form_closes_once_saved() {
     w.settle(&mut model, None, t0);
     assert!(w.state.config.form.is_none(), "closed once saved");
     assert!(!model.config_busy(admin_view::config::ConfigScreen::Profiles));
+}
+
+/// At the smallest window (720×480), with long start lines in the banner, the abandon
+/// dialog's buttons stay inside the window and clear of the lock button: the banner's lines
+/// scroll inside a capped height. (They may cover the foot strip, which is drawn below.)
+#[test]
+fn abandon_dialog_buttons_fit_the_smallest_window_with_long_start_lines() {
+    let t0 = Instant::now();
+    let (screen, phrase) = abandon_screen(t0);
+    let mut model = model_with(&Spec::default(), t0);
+    let mut w = Window::new(Screen::Shutdown);
+    w.size = vec2(720.0, 480.0);
+    w.start_lines = vec![
+        (admin_view::text::start_exited(Some(7), None), true),
+        (admin_view::text::START_HOW_TO_SEE_WHY.to_owned(), false),
+        (admin_view::text::start_exited(None, None), true),
+        (admin_view::text::START_NO_BREAKAWAY.to_owned(), true),
+    ];
+    w.abandon = Some((screen, phrase.clone(), phrase));
+    let (out, frame) = w.settle(&mut model, None, t0);
+    let window = Rect::from_min_size(Pos2::ZERO, w.size);
+    for probe in [Probe::AbandonConfirm, Probe::AbandonCancel] {
+        let r = frame.probes[&probe].rect;
+        assert!(
+            window.contains_rect(r),
+            "{probe:?} off screen: {r:?}, content {:?}",
+            out.content_rect
+        );
+        assert!(
+            !r.intersects(out.lock_rect),
+            "{probe:?} over the lock button: {r:?}"
+        );
+    }
+    assert!(window.contains_rect(out.lock_rect));
+}
+
+/// L2: a `room.create` change or a network save whose result is unclear (`configSaveUnknown`)
+/// leaves its screen busy, but a change that only tightens may be sent again: the removal, or
+/// access off. Giving the permission or turning access on stays held back. An answer
+/// `configSaved` for the same setting clears it.
+#[test]
+fn an_unclear_permission_or_network_save_can_be_tightened_again() {
+    use crate::worker::Event;
+    use crate::worker::control::{ChangeReport, ControlEvent};
+    use admin_view::config::{ConfigChange, ConfigScreen};
+    use admin_view::convert::ChangeOutcome;
+    use bridge_admin::proto::{
+        ActionState, AttemptProblem, ConfigDone, ConfigSave, ConfigSaved, DevicePermissionSet,
+        ErrorCode, GrantablePermission, NetworkSpec, OkResult, Refusal,
+    };
+    use bridge_admin::transport::LastAttempt;
+    let t0 = Instant::now();
+    let sent = Sent::default();
+    let mut model = model_with(&Spec::default(), t0);
+    let device = DeviceId::parse(&uuid(0xa1)).unwrap();
+    let permission = |granted| DevicePermissionSet {
+        device_id: device,
+        permission: GrantablePermission::RoomCreate,
+        granted,
+    };
+    let send = |model: &mut Model, change| {
+        model
+            .dispatch(
+                Intent::Change(ChangeIntent::Config {
+                    instance_id: inst(1),
+                    change,
+                }),
+                &sent,
+            )
+            .expect("an action")
+    };
+    let unclear = || {
+        ChangeReport::Change(
+            ChangeOutcome::Unconfirmed(LastAttempt::Unclear(AttemptProblem::Refusal(
+                Refusal::Error(ErrorCode::ConfigSaveUnknown),
+            ))),
+            ActionState::Unconfirmed,
+        )
+    };
+    let saved = |change| {
+        ChangeReport::Change(
+            ChangeOutcome::Answered {
+                ok: OkResult::ConfigSaved(ConfigSaved {
+                    change,
+                    save: ConfigSave::Saved,
+                }),
+                earlier_unknown: false,
+                instance_id: inst(1),
+                seq: 2,
+                force_warning: None,
+            },
+            ActionState::Answered,
+        )
+    };
+    let report = |model: &mut Model, id, report| {
+        model.apply(Event::Control(ControlEvent::Change { id, report }), t0);
+    };
+    let screen = ConfigScreen::DevicePermissions;
+
+    let id = send(
+        &mut model,
+        ConfigChange::DevicePermissionSet(permission(false)),
+    );
+    // In flight: nothing at all.
+    assert!(model.config_blocks(screen, false) && model.config_blocks(screen, true));
+    report(&mut model, id, unclear());
+    assert!(model.config_busy(screen));
+    assert!(model.permission_unclear(device, Some(inst(1))));
+    assert!(
+        !model.permission_unclear(device, Some(inst(2))),
+        "another run"
+    );
+    assert!(!model.config_blocks(screen, false), "taking it again");
+    assert!(model.config_blocks(screen, true), "never giving it");
+    // Sent again and saved: known again.
+    let again = send(
+        &mut model,
+        ConfigChange::DevicePermissionSet(permission(false)),
+    );
+    report(
+        &mut model,
+        again,
+        saved(ConfigDone::DevicePermissionSet(permission(false))),
+    );
+    assert!(!model.permission_unclear(device, Some(inst(1))));
+    assert!(!model.config_blocks(screen, true));
+
+    // Unclear for this device, then a saved change for another one: the newest record is
+    // settled, but giving stays held back until this device's removal is confirmed.
+    let id = send(
+        &mut model,
+        ConfigChange::DevicePermissionSet(permission(false)),
+    );
+    report(&mut model, id, unclear());
+    let other = DevicePermissionSet {
+        device_id: DeviceId::parse(&uuid(0xb2)).unwrap(),
+        permission: GrantablePermission::RoomCreate,
+        granted: false,
+    };
+    let id = send(&mut model, ConfigChange::DevicePermissionSet(other.clone()));
+    report(
+        &mut model,
+        id,
+        saved(ConfigDone::DevicePermissionSet(other)),
+    );
+    assert!(model.permission_unclear(device, Some(inst(1))));
+    assert!(model.config_blocks(screen, true), "still unclear");
+    assert!(!model.config_blocks(screen, false));
+    let id = send(
+        &mut model,
+        ConfigChange::DevicePermissionSet(permission(false)),
+    );
+    report(
+        &mut model,
+        id,
+        saved(ConfigDone::DevicePermissionSet(permission(false))),
+    );
+    assert!(!model.config_blocks(screen, true));
+
+    // The network: the same, for access off.
+    let screen = ConfigScreen::Network;
+    let on = NetworkSpec {
+        server_name: None,
+        lan_access: true,
+        lan_address: Some(bridge_admin::proto::LanAddress::new("192.168.0.10").unwrap()),
+        service_port: 18443,
+        pairing_port: 18444,
+    };
+    let id = send(&mut model, ConfigChange::NetworkSet(on));
+    report(&mut model, id, unclear());
+    assert!(model.network_unclear(Some(inst(1))));
+    assert!(!model.config_blocks(screen, false));
+    assert!(model.config_blocks(screen, true));
 }

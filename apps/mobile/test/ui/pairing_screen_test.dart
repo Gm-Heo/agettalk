@@ -1,8 +1,10 @@
 import 'dart:convert';
 
+import 'package:agettalk/security/bridge_credential_store.dart';
 import 'package:agettalk/security/native_security_channel.dart';
 import 'package:agettalk/security/pairing_token_registry.dart';
 import 'package:agettalk/security/sas.dart';
+import 'package:agettalk/session/app_model.dart';
 import 'package:agettalk/ui/screens/pairing_screen.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -71,7 +73,7 @@ void main() {
     await tester.pump();
   }
 
-  Future<void> open(WidgetTester tester) async {
+  Future<void> open(WidgetTester tester, {AppModel? model}) async {
     tester.view.physicalSize = const Size(1080, 4000);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
@@ -88,8 +90,9 @@ void main() {
         null,
       ),
     );
+    final app = MaterialApp(home: PairingScreen(registry: registry));
     await tester.pumpWidget(
-      MaterialApp(home: PairingScreen(registry: registry)),
+      model == null ? app : AppScope(model: model, child: app),
     );
     await paste(tester);
   }
@@ -419,6 +422,42 @@ void main() {
     expect(calls, contains('credential.delete'));
     expect(delete, findsNothing);
     expect(success, findsNothing);
+  });
+
+  testWidgets('deleting a listed bridge also removes its repository', (
+    tester,
+  ) async {
+    handlers['credential.get'] = (_) => {
+      'bridgeId': testBridgeId,
+      'pin': 'sha256:${'A' * 43}',
+      'alias': testAlias,
+      'deviceId': testDeviceId,
+      'serviceEndpoint': 'wss://192.168.0.10:18443/v1/ws',
+    };
+    final deleted = <String>[];
+    final model = AppModel(const [], (id) async => deleted.add(id));
+    addTearDown(model.dispose);
+    model.addPaired(
+      BridgeCredential(
+        bridgeId: testBridgeId,
+        serverKeyFingerprint: 'sha256:${'A' * 43}',
+        keyAlias: testAlias,
+        deviceId: testDeviceId,
+        serviceEndpoint: Uri.parse('wss://192.168.0.10:18443/v1/ws'),
+      ),
+      'Home PC',
+    );
+    await open(tester, model: model);
+    await start(tester);
+    await tester.tap(find.byKey(const ValueKey('delete-existing')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('confirm-delete')));
+    await tester.pumpAndSettle();
+    expect(deleted, [testBridgeId]);
+    expect(model.bridges, isEmpty);
+    // 모델이 지우므로 화면이 따로 지우지 않는다.
+    expect(calls, isNot(contains('credential.delete')));
+    expect(find.byKey(const ValueKey('delete-existing')), findsNothing);
   });
 
   testWidgets(

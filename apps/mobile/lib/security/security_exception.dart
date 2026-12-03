@@ -43,7 +43,29 @@ abstract final class SecurityErrorCodes {
   /// challenge 의 `expiresAt` 이 지났다(네이티브가 프롬프트 전에 확인). 서명하지 않았다.
   static const String approvalExpired = 'approval.expired';
 
+  // QR 카메라 스캔 (`qr.scan`, 계약 §9).
+  /// 카메라가 없다(또는 쓸 수 있는 카메라를 찾지 못했다).
+  static const String qrNoCamera = 'qr.no_camera';
+
+  /// 이번 요청에서 카메라 권한을 거절했다. 다음에 다시 물을 수 있다.
+  static const String qrPermissionDenied = 'qr.permission_denied';
+
+  /// 카메라 권한이 거부된 채로 고정되어 있다(설정에서만 바꿀 수 있다).
+  static const String qrPermissionPermanentlyDenied =
+      'qr.permission_permanently_denied';
+
+  /// 카메라를 열거나 쓰다가 실패했다.
+  static const String qrCameraFailed = 'qr.camera_failed';
+
+  /// QR 내용이 `ProtocolLimits.maxQrPayloadBytes` 보다 길다. 내용은 버렸다.
+  static const String qrTooLarge = 'qr.too_large';
+
   static const Set<String> native = {
+    qrNoCamera,
+    qrPermissionDenied,
+    qrPermissionPermanentlyDenied,
+    qrCameraFailed,
+    qrTooLarge,
     approvalCancelled,
     approvalNoCredential,
     approvalKeyInvalidated,

@@ -95,7 +95,7 @@ Source: "{#Root}\third_party\postgres-protocol\LICENSE-APACHE"; DestDir: "{app}\
 
 [Icons]
 ; Per-user Start Menu ({autoprograms} is the user's folder under PrivilegesRequired=lowest).
-Name: "{autoprograms}\agettalk\agettalk 관리"; Filename: "{app}\agettalk-desktop.exe"; WorkingDir: "{app}"; Comment: "실행 중인 Bridge에 연결하는 관리 GUI"
+Name: "{autoprograms}\agettalk\agettalk 관리"; Filename: "{app}\agettalk-desktop.exe"; WorkingDir: "{app}"; Comment: "관리 GUI (실행 중인 Bridge에 연결, 없으면 시작)"
 ; The GUI attaches to a running Bridge and cannot start one, so the Bridge needs its own shortcut.
 Name: "{autoprograms}\agettalk\agettalk Bridge"; Filename: "{app}\agettalk-bridge.exe"; WorkingDir: "{app}"; Comment: "Bridge 시작 (콘솔 창, 끝낼 때는 quit 입력)"
 Name: "{autoprograms}\agettalk\설치 안내"; Filename: "{app}\AFTER-INSTALL-ko.txt"

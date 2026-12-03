@@ -1397,6 +1397,28 @@ impl Saves {
         registered.map_err(NotRegistered::Registry)
     }
 
+    /// Give or take one permission of an active device, in memory; every later check sees it.
+    /// `false`: unknown or revoked device, nothing changed. A grant is only applied after it is
+    /// on disk; a removal before its write, so that it takes effect whatever the write does.
+    ///
+    /// **A grant is refused with a poisoned mutex** (A31), like a registration; a removal still
+    /// applies.
+    pub(crate) fn set_permission(&self, device_id: &str, permission: &str, on: bool) -> bool {
+        let mut g = if on {
+            match self.sound() {
+                Some(g) => g,
+                None => return false,
+            }
+        } else {
+            self.lock()
+        };
+        let changed = g.registry.set_permission(device_id, permission, on);
+        if changed {
+            g.devices_changed();
+        }
+        changed
+    }
+
     // ------------------------------------------------------------- rejections
 
     /// Call this for each rejection, after it took effect. If there is no room for its audit

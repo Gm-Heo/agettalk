@@ -161,6 +161,25 @@ impl RegistryWriter {
         Ok(())
     }
 
+    /// Memory only; takes effect for every later check (every command re-reads the record).
+    /// Gives (`on`) or takes one permission of a device that is not revoked. Returns false and
+    /// changes nothing for an unknown or revoked device. The caller persists the change: a grant
+    /// only after it is on disk, a removal before its write.
+    pub fn set_permission(&mut self, device_id: &str, permission: &str, on: bool) -> bool {
+        let mut g = self.0.inner.write().unwrap_or_else(|p| p.into_inner());
+        match g.get_mut(device_id) {
+            Some(r) if r.revoked_at.is_none() => {
+                if on {
+                    r.permissions.insert(permission.to_owned());
+                } else {
+                    r.permissions.remove(permission);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Memory only; takes effect for every later check. Returns true if the device existed and
     /// was not already revoked. The caller must also persist the revocation.
     pub fn revoke(&mut self, device_id: &str, now: OffsetDateTime) -> bool {
@@ -242,5 +261,21 @@ mod tests {
             RegistryError::Duplicate
         );
         assert!(!rec("x", "y", now).has(perm::ROOM_CREATE));
+    }
+
+    #[test]
+    fn set_permission_only_for_active_devices() {
+        let now = OffsetDateTime::now_utc();
+        let (r, mut writer) = InMemoryDeviceRegistry::load([rec("d1", "aa", now)]);
+        assert!(!r.get("d1").unwrap().has(perm::ROOM_CREATE));
+        assert!(writer.set_permission("d1", perm::ROOM_CREATE, true));
+        assert!(r.check("d1", "aa", now).unwrap().has(perm::ROOM_CREATE));
+        assert!(writer.set_permission("d1", perm::ROOM_CREATE, false));
+        assert!(!r.get("d1").unwrap().has(perm::ROOM_CREATE));
+        assert!(r.get("d1").unwrap().has(perm::ROOM_READ));
+        assert!(!writer.set_permission("nope", perm::ROOM_CREATE, true));
+        writer.revoke("d1", now);
+        assert!(!writer.set_permission("d1", perm::ROOM_CREATE, true));
+        assert!(!r.get("d1").unwrap().has(perm::ROOM_CREATE));
     }
 }

@@ -8,15 +8,16 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use admin_view::actions::UserAction;
-use admin_view::config::{ConfigScreen, ConfigTarget, Listed};
+use admin_view::config::{ConfigScreen, ConfigTarget, Listed, NetworkForm};
 use admin_view::profile_form::{ProfileForm, TlsChoice};
 use admin_view::text;
 use bridge_admin::proto::{
-    ApprovalKeyStatus, AuthMethod, DbChannelBinding, DbDialect, EnvLabel, ProfileKind, SshKeyId,
+    ApprovalKeyStatus, AuthMethod, DbChannelBinding, DbDialect, EnvLabel, NetworkSpec, ProfileKind,
+    SshKeyId,
 };
-use eframe::egui::{Button, ComboBox, RichText, TextEdit, Ui};
+use eframe::egui::{ComboBox, RichText, TextEdit, Ui};
 
-use super::{Frame, Probe, UiAction, earlier_results, result_lines};
+use super::{Frame, Probe, UiAction, earlier_results, result_lines, theme};
 use crate::model::{ActionKind, Model};
 use crate::worker::control::ChangeReport;
 
@@ -33,6 +34,10 @@ pub struct ConfigUi {
     /// The configuration dialog whose fields were drawn last (see
     /// [`super::config_dialog::forget_fields`]).
     pub drawn_fields: super::config_dialog::DrawnFields,
+    /// The network form, and the saved settings it was filled from: filled again when the
+    /// saved settings read differ (after a save, or another run).
+    pub network_form: Option<NetworkForm>,
+    pub network_seen: Option<NetworkSpec>,
 }
 
 /// Whether the owner may open a change's dialog on `screen` now: not while another dialog is
@@ -52,13 +57,13 @@ fn same_run<T>(model: &Model, list: &Listed<T>) -> bool {
 /// The notes above a list's rows: another run, the last change unsettled, the lock.
 fn notes(ui: &mut Ui, model: &Model, screen: ConfigScreen, fresh: bool, loosening: bool) {
     if !fresh {
-        ui.label(RichText::new(text::CONFIG_OTHER_RUN).strong());
+        ui.label(theme::attention(ui, text::CONFIG_OTHER_RUN).strong());
     }
     if model.config_busy(screen) {
-        ui.label(RichText::new(text::CONFIG_BUSY).strong());
+        ui.label(theme::attention(ui, text::CONFIG_BUSY).strong());
     }
     if loosening && model.vm.config_locked() {
-        ui.label(RichText::new(text::CONFIG_LOCKED_NOTE).strong());
+        ui.label(theme::attention(ui, text::CONFIG_LOCKED_NOTE).strong());
     }
 }
 
@@ -74,22 +79,22 @@ fn results(ui: &mut Ui, model: &Model, screen: ConfigScreen, frame: &mut Frame) 
     let Some(record) = model.action(kind) else {
         return;
     };
-    ui.strong("마지막 변경 요청");
-    match &record.report {
-        Some(ChangeReport::Change(outcome, _)) => {
-            ui.label(text::config_outcome(screen, outcome));
-            if let Some(status) = &record.operation {
-                ui.label(text::operation_status(status));
+    theme::section(ui, "마지막 변경 요청", |ui| {
+        match &record.report {
+            Some(ChangeReport::Change(outcome, _)) => {
+                ui.label(text::config_outcome(screen, outcome));
+                if let Some(status) = &record.operation {
+                    ui.label(text::operation_status(status));
+                }
+            }
+            _ => {
+                for line in result_lines(record) {
+                    ui.label(line);
+                }
             }
         }
-        _ => {
-            for line in result_lines(record) {
-                ui.label(line);
-            }
-        }
-    }
-    earlier_results(ui, model, kind, frame);
-    ui.separator();
+        earlier_results(ui, model, kind, frame);
+    });
 }
 
 /// The common head of a list: its problem, "읽는 중", the omitted count and "다시 읽기".
@@ -101,20 +106,23 @@ fn list_head<T>(
     frame: &mut Frame,
 ) {
     if let Some(problem) = &list.problem {
-        ui.label(problem);
-    }
-    if list.waiting {
-        ui.label(text::CONFIG_LOADING);
+        ui.label(theme::attention(ui, problem));
     }
     if let Some(line) = text::config_omitted(omitted) {
-        ui.label(RichText::new(line).strong());
+        ui.label(theme::attention(ui, line).strong());
     }
-    if ui
-        .add_enabled(!list.waiting, Button::new(text::CONFIG_RELOAD))
-        .clicked()
-    {
-        frame.act(UiAction::ConfigReload(screen));
-    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(!list.waiting, theme::button(text::CONFIG_RELOAD))
+            .clicked()
+        {
+            frame.act(UiAction::ConfigReload(screen));
+        }
+        if list.waiting {
+            ui.weak(text::CONFIG_LOADING);
+        }
+    });
+    ui.add_space(4.0);
 }
 
 fn open(frame: &mut Frame, target: ConfigTarget) {
@@ -129,7 +137,8 @@ pub fn profiles(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, 
         state.profiles_saved_seen = model.profiles_saved;
         state.form = None;
     }
-    ui.weak(text::CONFIG_PC_ONLY);
+    theme::caption(ui, text::CONFIG_PC_ONLY);
+    ui.add_space(4.0);
     results(ui, model, ConfigScreen::Profiles, frame);
     let list = &model.config.profiles;
     let omitted = list.page.as_ref().map_or(0, |p| p.omitted);
@@ -143,56 +152,63 @@ pub fn profiles(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, 
         fresh || list.page.is_none(),
         true,
     );
-    ui.horizontal(|ui| {
-        if ui.button("새 SSH 프로필").clicked() {
+    ui.horizontal_wrapped(|ui| {
+        if ui.add(theme::button("새 SSH 프로필")).clicked() {
             state.form = Some(ProfileForm::new(ProfileKind::Ssh, DbDialect::Mysql));
         }
-        if ui.button("새 DB 프로필").clicked() {
+        if ui.add(theme::button("새 DB 프로필")).clicked() {
             state.form = Some(ProfileForm::new(ProfileKind::Db, DbDialect::Mysql));
         }
     });
+    ui.add_space(8.0);
     if let Some(form) = &mut state.form {
-        ui.separator();
-        let close = profile_form(ui, form, model, change, frame);
+        let close = theme::card(ui, |ui| profile_form(ui, form, model, change, frame));
         if close {
             state.form = None;
         }
     }
     let items = list.page.as_ref().map_or(&[][..], |p| p.items.as_slice());
     if list.page.is_some() && items.is_empty() {
-        ui.label("등록된 접속 프로필이 없습니다.");
+        theme::card(ui, |ui| {
+            ui.weak("등록된 접속 프로필이 없습니다.");
+        });
     }
     ui.add_enabled_ui(fresh, |ui| {
         for view in items {
-            ui.separator();
-            let lines = text::profile_lines(view);
-            for (i, line) in lines.iter().enumerate() {
-                if i == 0 {
-                    ui.label(RichText::new(line).strong());
-                } else {
-                    ui.label(line);
+            theme::card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let lines = text::profile_lines(view);
+                for (i, line) in lines.iter().enumerate() {
+                    if i == 0 {
+                        ui.label(RichText::new(line).size(16.0).strong());
+                    } else {
+                        ui.weak(line);
+                    }
                 }
-            }
-            if view.enabled {
-                ui.horizontal(|ui| {
-                    if ui.button("수정…").clicked() {
-                        state.form = Some(ProfileForm::edit(view, list.instance));
-                    }
-                    if ui.add_enabled(change, Button::new("비활성화…")).clicked()
-                        && let Some(target) = ConfigTarget::profile_disable(view, list.instance)
-                    {
-                        open(frame, target);
-                    }
-                });
-            } else {
-                ui.weak("비활성 프로필은 다시 켤 수 없습니다. 새로 등록하세요.");
-            }
+                ui.add_space(8.0);
+                if view.enabled {
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::button("수정…")).clicked() {
+                            state.form = Some(ProfileForm::edit(view, list.instance));
+                        }
+                        if ui
+                            .add_enabled(change, theme::danger(ui, "비활성화…"))
+                            .clicked()
+                            && let Some(target) = ConfigTarget::profile_disable(view, list.instance)
+                        {
+                            open(frame, target);
+                        }
+                    });
+                } else {
+                    ui.weak("비활성 프로필은 다시 켤 수 없습니다. 새로 등록하세요.");
+                }
+            });
         }
     });
 }
 
 fn auth_choice(ui: &mut Ui, auth: &mut AuthMethod, salt: &str) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("인증:");
         ui.push_id(salt, |ui| {
             ui.radio_value(auth, AuthMethod::Password, "비밀번호");
@@ -245,12 +261,12 @@ fn profile_form(
     change: bool,
     frame: &mut Frame,
 ) -> bool {
-    ui.strong(match &form.update {
+    ui.label(theme::section_title(&match &form.update {
         Some(id) => format!("프로필 수정: {}", text::safe_name(id.as_str())),
         None => "새 프로필".to_owned(),
-    });
+    }));
     if form.update.is_none() {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("종류:");
             ui.radio_value(&mut form.kind, ProfileKind::Ssh, "SSH");
             ui.radio_value(&mut form.kind, ProfileKind::Db, "DB");
@@ -258,7 +274,7 @@ fn profile_form(
     }
     let db = form.kind == ProfileKind::Db;
     if db {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("DB 종류:");
             for d in [
                 DbDialect::Mysql,
@@ -275,12 +291,12 @@ fn profile_form(
         form.read_only = false;
         form.tunnel = false;
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("구분:");
         ui.radio_value(&mut form.env, EnvLabel::Dev, "개발");
         ui.radio_value(&mut form.env, EnvLabel::Prod, "운영");
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("계정");
         ui.add(TextEdit::singleline(&mut form.user).desired_width(120.0));
         ui.label("@ 호스트");
@@ -289,7 +305,7 @@ fn profile_form(
         ui.add(TextEdit::singleline(&mut form.port).desired_width(60.0));
     });
     if db {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(if form.dialect == DbDialect::Oracle {
                 "서비스 이름(예: pdb1.example.com)"
             } else {
@@ -306,7 +322,7 @@ fn profile_form(
         }
         ui.checkbox(&mut form.tunnel, "SSH 터널을 거쳐 연결");
         if form.tunnel {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("터널 계정");
                 ui.add(TextEdit::singleline(&mut form.tunnel_user).desired_width(120.0));
                 ui.label("@ 호스트");
@@ -319,7 +335,7 @@ fn profile_form(
                 key_choice(ui, &mut form.tunnel_key_id, model, "tunnel-key");
             }
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("TLS 인증서:");
             ui.radio_value(&mut form.tls, TlsChoice::None, "없음");
             if form.update.is_some() && form.has_anchor {
@@ -335,12 +351,12 @@ fn profile_form(
             );
             ui.weak("DER 또는 PEM 인증서 하나. Bridge가 파일을 직접 읽습니다(링크·바로가기 거부).");
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("TLS 서버 이름(선택)");
             ui.add(TextEdit::singleline(&mut form.tls_server_name).desired_width(200.0));
         });
         if form.dialect == DbDialect::Postgres {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("채널 바인딩:");
                 ui.radio_value(
                     &mut form.channel_binding,
@@ -354,7 +370,7 @@ fn profile_form(
                 );
             });
             if form.channel_binding == DbChannelBinding::IfOffered {
-                ui.label(RichText::new(text::CHANNEL_BINDING_WARNING[0]).strong());
+                ui.label(theme::attention(ui, text::CHANNEL_BINDING_WARNING[0]).strong());
             }
         }
     } else {
@@ -369,14 +385,14 @@ fn profile_form(
     let checked = ConfigTarget::profile_save(form);
     if let Err(problems) = &checked {
         for p in problems {
-            ui.label(RichText::new(format!("▲ {}", p.text)).strong());
+            ui.label(theme::attention(ui, format!("▲ {}", p.text)));
         }
     }
     // An update filled from a list of another run: never sent (the view-model refuses it too).
     let other_run =
         form.update.is_some() && form.listed_in != model.vm.last_state().map(|l| l.instance_id);
     if other_run {
-        ui.label(RichText::new(text::CONFIG_OTHER_RUN).strong());
+        ui.label(theme::attention(ui, text::CONFIG_OTHER_RUN).strong());
     }
     let mut close = false;
     ui.horizontal(|ui| {
@@ -386,12 +402,12 @@ fn profile_form(
             && checked
                 .as_ref()
                 .is_ok_and(|t| !(t.loosens() && model.vm.config_locked()));
-        if ui.add_enabled(ready, Button::new("확인…")).clicked()
+        if ui.add_enabled(ready, theme::primary(ui, "확인…")).clicked()
             && let Ok(target) = checked
         {
             open(frame, target);
         }
-        if ui.button("닫기").clicked() {
+        if ui.add(theme::button("닫기")).clicked() {
             close = true;
         }
     });
@@ -400,40 +416,51 @@ fn profile_form(
 
 // ------------------------------------------------------------------ SSH keys
 
+/// An empty list's line, in a card of its own.
+fn empty(ui: &mut Ui, line: &str) {
+    theme::card(ui, |ui| {
+        ui.weak(line);
+    });
+}
+
 pub fn ssh_keys(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, frame: &mut Frame) {
-    ui.weak(text::KEY_IMPORT_NOTE);
+    theme::caption(ui, text::KEY_IMPORT_NOTE);
+    ui.add_space(4.0);
     results(ui, model, ConfigScreen::SshKeys, frame);
     let change = can_change(model, now, ConfigScreen::SshKeys);
     let locked = model.vm.config_locked();
-    ui.strong("가져오기 (이 PC의 파일)");
-    for rule in text::KEY_PATH_RULES {
-        ui.weak(rule);
-    }
-    ui.horizontal(|ui| {
-        ui.label("이름");
-        ui.add(TextEdit::singleline(&mut state.key_name).desired_width(140.0));
-        ui.label("파일");
-        ui.add(
-            TextEdit::singleline(&mut state.key_path)
-                .hint_text("D:\\keys\\id_ed25519")
-                .desired_width(320.0),
-        );
+    theme::section(ui, "가져오기 (이 PC의 파일)", |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for rule in text::KEY_PATH_RULES {
+            ui.weak(rule);
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("이름");
+            ui.add(TextEdit::singleline(&mut state.key_name).desired_width(140.0));
+            ui.label("파일");
+            ui.add(
+                TextEdit::singleline(&mut state.key_path)
+                    .hint_text("D:\\keys\\id_ed25519")
+                    .desired_width(320.0),
+            );
+        });
+        let checked = ConfigTarget::key_import(&state.key_name, &state.key_path);
+        if let (Err(problem), false) = (&checked, state.key_path.is_empty()) {
+            ui.label(theme::attention(ui, format!("▲ {problem}")));
+        }
+        ui.add_space(4.0);
+        if ui
+            .add_enabled(
+                change && !locked && checked.is_ok(),
+                theme::primary(ui, "가져오기…"),
+            )
+            .clicked()
+            && let Ok(target) = checked
+        {
+            open(frame, target);
+        }
     });
-    let checked = ConfigTarget::key_import(&state.key_name, &state.key_path);
-    if let (Err(problem), false) = (&checked, state.key_path.is_empty()) {
-        ui.label(RichText::new(format!("▲ {problem}")).strong());
-    }
-    if ui
-        .add_enabled(
-            change && !locked && checked.is_ok(),
-            Button::new("가져오기…"),
-        )
-        .clicked()
-        && let Ok(target) = checked
-    {
-        open(frame, target);
-    }
-    ui.separator();
     let list = &model.config.ssh_keys;
     let omitted = list.page.as_ref().map_or(0, |p| p.omitted);
     list_head(ui, list, omitted, ConfigScreen::SshKeys, frame);
@@ -447,25 +474,31 @@ pub fn ssh_keys(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, 
     );
     let items = list.page.as_ref().map_or(&[][..], |p| p.items.as_slice());
     if list.page.is_some() && items.is_empty() {
-        ui.label("가져온 SSH 키가 없습니다.");
+        empty(ui, "가져온 SSH 키가 없습니다.");
     }
     ui.add_enabled_ui(fresh, |ui| {
         for key in items {
-            ui.separator();
-            ui.label(text::ssh_key_line(key));
-            ui.weak(format!("ID {}", key.key_id.as_str()));
-            match ConfigTarget::key_remove(key, list.instance) {
-                Ok(target) => {
-                    if ui.add_enabled(change, Button::new("지우기…")).clicked() {
-                        open(frame, target);
+            theme::card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(RichText::new(text::ssh_key_line(key)).strong());
+                ui.weak(RichText::new(format!("ID {}", key.key_id.as_str())).monospace());
+                ui.add_space(8.0);
+                match ConfigTarget::key_remove(key, list.instance) {
+                    Ok(target) => {
+                        if ui
+                            .add_enabled(change, theme::danger(ui, "지우기…"))
+                            .clicked()
+                        {
+                            open(frame, target);
+                        }
+                    }
+                    Err(why) => {
+                        ui.add_enabled(false, theme::danger(ui, "지우기…"))
+                            .on_disabled_hover_text(why);
+                        ui.weak(why);
                     }
                 }
-                Err(why) => {
-                    ui.add_enabled(false, Button::new("지우기…"))
-                        .on_disabled_hover_text(why);
-                    ui.weak(why);
-                }
-            }
+            });
         }
     });
 }
@@ -473,7 +506,11 @@ pub fn ssh_keys(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, 
 // ------------------------------------------------------------------ host keys
 
 pub fn host_keys(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
-    ui.weak("연결이 처음 본 호스트 키는 승인 대기에 들어가며, 승인하기 전에는 아무것도 그 키로 연결하지 않습니다.");
+    theme::caption(
+        ui,
+        "연결이 처음 본 호스트 키는 승인 대기에 들어가며, 승인하기 전에는 아무것도 그 키로 연결하지 않습니다.",
+    );
+    ui.add_space(4.0);
     results(ui, model, ConfigScreen::HostKeys, frame);
     let change = can_change(model, now, ConfigScreen::HostKeys);
     let locked = model.vm.config_locked();
@@ -487,44 +524,56 @@ pub fn host_keys(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
     notes(ui, model, ConfigScreen::HostKeys, fresh, true);
     let run = list.instance;
     ui.add_enabled_ui(fresh, |ui| {
-        ui.strong("승인 대기");
-        if page.pending.as_slice().is_empty() {
-            ui.label("승인 대기 중인 호스트 키가 없습니다.");
-        }
-        for key in page.pending.as_slice() {
-            ui.separator();
-            ui.label(text::host_key_line(key));
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(change && !locked, Button::new("신뢰…"))
-                    .clicked()
-                {
-                    open(frame, ConfigTarget::host_key_approve(key, run));
+        theme::section(ui, "승인 대기", |ui| {
+            if page.pending.as_slice().is_empty() {
+                ui.weak("승인 대기 중인 호스트 키가 없습니다.");
+            }
+            for (i, key) in page.pending.as_slice().iter().enumerate() {
+                if i > 0 {
+                    ui.separator();
                 }
-                if ui.add_enabled(change, Button::new("거절(잊기)…")).clicked() {
+                ui.label(RichText::new(text::host_key_line(key)).monospace());
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(change && !locked, theme::primary(ui, "신뢰…"))
+                        .clicked()
+                    {
+                        open(frame, ConfigTarget::host_key_approve(key, run));
+                    }
+                    if ui
+                        .add_enabled(change, theme::danger(ui, "거절(잊기)…"))
+                        .clicked()
+                    {
+                        open(frame, ConfigTarget::host_key_forget(key, page, run));
+                    }
+                });
+            }
+        });
+        theme::section(ui, "신뢰함", |ui| {
+            if page.trusted.as_slice().is_empty() {
+                ui.weak("신뢰한 호스트 키가 없습니다.");
+            }
+            for (i, key) in page.trusted.as_slice().iter().enumerate() {
+                if i > 0 {
+                    ui.separator();
+                }
+                ui.label(RichText::new(text::host_key_line(key)).monospace());
+                if ui.add_enabled(change, theme::danger(ui, "잊기…")).clicked() {
                     open(frame, ConfigTarget::host_key_forget(key, page, run));
                 }
-            });
-        }
-        ui.separator();
-        ui.strong("신뢰함");
-        if page.trusted.as_slice().is_empty() {
-            ui.label("신뢰한 호스트 키가 없습니다.");
-        }
-        for key in page.trusted.as_slice() {
-            ui.separator();
-            ui.label(text::host_key_line(key));
-            if ui.add_enabled(change, Button::new("잊기…")).clicked() {
-                open(frame, ConfigTarget::host_key_forget(key, page, run));
             }
-        }
+        });
     });
 }
 
 // ------------------------------------------------------------------ approval keys
 
 pub fn approval_keys(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
-    ui.weak("휴대폰이 등록한 승인 키는 이 PC에서 휴대폰의 6자리 코드를 입력해야 쓸 수 있습니다. 대기 키는 등록 24시간 뒤 만료됩니다.");
+    theme::caption(
+        ui,
+        "휴대폰이 등록한 승인 키는 이 PC에서 휴대폰의 6자리 코드를 입력해야 쓸 수 있습니다. 대기 키는 등록 24시간 뒤 만료됩니다.",
+    );
+    ui.add_space(4.0);
     results(ui, model, ConfigScreen::ApprovalKeys, frame);
     let change = can_change(model, now, ConfigScreen::ApprovalKeys);
     let locked = model.vm.config_locked();
@@ -541,28 +590,35 @@ pub fn approval_keys(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame
     );
     let items = list.page.as_ref().map_or(&[][..], |p| p.items.as_slice());
     if list.page.is_some() && items.is_empty() {
-        ui.label("승인 키가 없습니다.");
+        empty(ui, "승인 키가 없습니다.");
     }
     let clock = unix_now();
     let run = list.instance;
     ui.add_enabled_ui(fresh, |ui| {
         for key in items {
-            ui.separator();
-            for line in text::approval_key_lines(key, clock) {
-                ui.label(line);
-            }
-            ui.horizontal(|ui| {
-                if key.status == ApprovalKeyStatus::Pending
-                    && let Some(target) = ConfigTarget::approval_approve(key, run)
-                    && ui
-                        .add_enabled(change && !locked, Button::new("승인…"))
-                        .clicked()
-                {
-                    open(frame, target);
+            theme::card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for (i, line) in text::approval_key_lines(key, clock).into_iter().enumerate() {
+                    if i == 0 {
+                        ui.label(RichText::new(line).strong());
+                    } else {
+                        ui.label(line);
+                    }
                 }
-                if ui.add_enabled(change, Button::new("폐기…")).clicked() {
-                    open(frame, ConfigTarget::approval_revoke(key, run));
-                }
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if key.status == ApprovalKeyStatus::Pending
+                        && let Some(target) = ConfigTarget::approval_approve(key, run)
+                        && ui
+                            .add_enabled(change && !locked, theme::primary(ui, "승인…"))
+                            .clicked()
+                    {
+                        open(frame, target);
+                    }
+                    if ui.add_enabled(change, theme::danger(ui, "폐기…")).clicked() {
+                        open(frame, ConfigTarget::approval_revoke(key, run));
+                    }
+                });
             });
         }
     });
@@ -571,7 +627,11 @@ pub fn approval_keys(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame
 // ------------------------------------------------------------------ rooms
 
 pub fn rooms(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
-    ui.weak("휴대폰이 만든 SSH·DB 방입니다. 이 PC에서는 지우기만 합니다. 이름은 휴대폰이 보낸 것이며 확인되지 않았습니다.");
+    theme::caption(
+        ui,
+        "휴대폰이 만든 SSH·DB 방입니다. 이 PC에서는 지우기만 합니다. 이름은 휴대폰이 보낸 것이며 확인되지 않았습니다.",
+    );
+    ui.add_space(4.0);
     results(ui, model, ConfigScreen::Rooms, frame);
     let change = can_change(model, now, ConfigScreen::Rooms);
     let list = &model.config.rooms;
@@ -587,20 +647,169 @@ pub fn rooms(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
     );
     let items = list.page.as_ref().map_or(&[][..], |p| p.items.as_slice());
     if list.page.is_some() && items.is_empty() {
-        ui.label("방이 없습니다.");
+        empty(ui, "방이 없습니다.");
     }
     ui.add_enabled_ui(fresh, |ui| {
         for (i, room) in items.iter().enumerate() {
-            ui.separator();
-            ui.label(text::room_line(room));
-            ui.weak(format!("방 ID {}", room.room_id.as_str()));
-            let remove = ui.add_enabled(change, Button::new("지우기…"));
-            if i == 0 {
-                frame.probe(Probe::ConfigRow, &remove);
-            }
-            if remove.clicked() {
-                open(frame, ConfigTarget::room_remove(room, list.instance));
-            }
+            theme::card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(RichText::new(text::room_line(room)).strong());
+                ui.weak(RichText::new(format!("방 ID {}", room.room_id.as_str())).monospace());
+                ui.add_space(8.0);
+                let remove = ui.add_enabled(change, theme::danger(ui, "지우기…"));
+                if i == 0 {
+                    frame.probe(Probe::ConfigRow, &remove);
+                }
+                if remove.clicked() {
+                    open(frame, ConfigTarget::room_remove(room, list.instance));
+                }
+            });
         }
+    });
+}
+
+// ------------------------------------------------------------------ network
+
+/// The network settings (gap audit P0 #1): server name, same-network access on one private
+/// address of this PC, and the ports. Saved only through its dialog; applied at the next start.
+pub fn network(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, frame: &mut Frame) {
+    theme::caption(ui, text::NETWORK_INTRO);
+    ui.add_space(4.0);
+    results(ui, model, ConfigScreen::Network, frame);
+    // Turning access off may be sent again after an unclear answer; turning it on may not.
+    let change = |loosens| {
+        model.vm.allowed(UserAction::ConfigChange, now)
+            && model.vm.dialog().is_none()
+            && !model.config_blocks(ConfigScreen::Network, loosens)
+    };
+    let locked = model.vm.config_locked();
+    let list = &model.config.network;
+    list_head(ui, list, 0, ConfigScreen::Network, frame);
+    let Some(view) = &list.page else {
+        return;
+    };
+    let fresh = same_run(model, list);
+    let unclear = model.network_unclear(list.instance);
+    let lan_now = matches!(view.running, bridge_admin::proto::NetworkRunning::Lan(_));
+    notes(ui, model, ConfigScreen::Network, fresh, true);
+    theme::card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let running =
+            text::network_running_line(&view.running, view.service_port, view.pairing_port);
+        if matches!(
+            view.running,
+            bridge_admin::proto::NetworkRunning::AddressMissing(_)
+                | bridge_admin::proto::NetworkRunning::Refused(_)
+                | bridge_admin::proto::NetworkRunning::BindFailed(_)
+        ) {
+            ui.label(theme::attention(ui, running).strong());
+        } else {
+            ui.label(running);
+        }
+        if view.restart_needed {
+            ui.label(theme::attention(ui, text::NETWORK_RESTART_NEEDED));
+        }
+        if unclear {
+            ui.label(theme::attention(ui, text::NETWORK_SAVE_UNCLEAR).strong());
+        }
+    });
+    // Filled from what is saved, again whenever that changes.
+    if state.network_seen.as_ref() != Some(&view.saved) || state.network_form.is_none() {
+        state.network_seen = Some(view.saved.clone());
+        state.network_form = Some(NetworkForm::from_saved(&view.saved));
+    }
+    let Some(form) = state.network_form.as_mut() else {
+        return;
+    };
+    ui.add_enabled_ui(fresh, |ui| {
+        theme::section(ui, "설정", |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            theme::row(ui, "서버 이름", |ui| {
+                ui.add(
+                    TextEdit::singleline(&mut form.server_name)
+                        .hint_text("비우면 기본 이름")
+                        .desired_width(240.0),
+                );
+            });
+            theme::row(ui, "서비스 포트", |ui| {
+                ui.add(TextEdit::singleline(&mut form.service_port).desired_width(80.0));
+            });
+            theme::row(ui, "페어링 포트", |ui| {
+                ui.add(TextEdit::singleline(&mut form.pairing_port).desired_width(80.0));
+            });
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut form.lan_access,
+                "같은 네트워크(집 공유기)의 휴대폰 접속 받기",
+            );
+            let candidates = view.candidates.as_slice();
+            if candidates.is_empty() {
+                ui.label(theme::attention(ui, text::NETWORK_NO_CANDIDATES));
+            }
+            theme::row(ui, "이 PC의 사설 주소", |ui| {
+                ui.vertical(|ui| {
+                    for a in candidates {
+                        let picked = form.lan_address.as_deref() == Some(a.as_str());
+                        if ui.radio(picked, text::safe_name(a.as_str())).clicked() {
+                            form.lan_address = Some(a.as_str().to_owned());
+                        }
+                    }
+                    // A saved address that this PC no longer has: shown, never picked silently.
+                    if let Some(saved) = form.lan_address.as_deref()
+                        && !candidates.iter().any(|a| a.as_str() == saved)
+                    {
+                        ui.label(theme::attention(
+                            ui,
+                            format!("{} (지금 이 PC에 없음)", text::safe_name(saved)),
+                        ));
+                    }
+                });
+            });
+            if form.lan_access {
+                for line in text::LAN_WARNING {
+                    ui.label(theme::attention(ui, line));
+                }
+            } else if lan_now {
+                // Off only from the next start: until then the network still reaches it.
+                for line in text::LAN_OFF_WARNING {
+                    ui.label(theme::attention(ui, line).strong());
+                }
+            }
+            theme::caption(ui, text::NETWORK_FIREWALL_NOTE);
+            theme::caption(ui, text::NETWORK_NAT_NOTE);
+            theme::caption(ui, text::NETWORK_RESTART_NOTE);
+            ui.add_space(4.0);
+            let checked = ConfigTarget::network_set(form, view, list.instance)
+                .map(|t| if unclear { t.saved_unclear() } else { t });
+            // After an unclear save, the listed values may not be on disk: saving with access
+            // off is offered again even if they look the same.
+            let unchanged = form.validate(view).ok().as_ref() == Some(&view.saved)
+                && !(unclear && !form.lan_access);
+            match &checked {
+                Err(problem) => {
+                    ui.label(theme::attention(ui, format!("▲ {problem}")));
+                }
+                Ok(_) if unchanged => {
+                    ui.weak(text::NETWORK_FORM_UNCHANGED);
+                }
+                Ok(_) => {}
+            }
+            // During the emergency lock, same-network access can't be turned on (or kept on).
+            let refused_by_lock = locked && form.lan_access;
+            if ui
+                .add_enabled(
+                    change(form.lan_access)
+                        && fresh
+                        && !refused_by_lock
+                        && !unchanged
+                        && checked.is_ok(),
+                    theme::primary(ui, "저장…"),
+                )
+                .clicked()
+                && let Ok(target) = checked
+            {
+                open(frame, target);
+            }
+        });
     });
 }

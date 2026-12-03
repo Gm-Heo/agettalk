@@ -329,6 +329,7 @@ fn chain() -> &'static [Index] {
                 floor_version: Version(0, 0, 0),
             },
             rooms: Default::default(),
+            network: Default::default(),
         };
         let mut snap = db::initialize(&mut conn, &sealer, db::SCHEMA, state).unwrap();
         let mut all = vec![snap.index.clone()];
@@ -2831,7 +2832,7 @@ const V2_0: Version = Version(0, 2, 0);
 const STEP_2: Step = &[("extra", "CREATE TABLE extra (id INTEGER PRIMARY KEY)")];
 const STEP_3: Step = &[("more", "CREATE TABLE more (id INTEGER PRIMARY KEY)")];
 /// Two migrations more than the real schema. (The name is older than the real schema 2.)
-const SCHEMA_3: &[Step] = &[db::V1, db::V2, db::V3, STEP_2, STEP_3];
+const SCHEMA_3: &[Step] = &[db::V1, db::V2, db::V3, db::V4, STEP_2, STEP_3];
 
 /// Options with a record root of their own, next to the one of [`TestKey`]. So a store made with
 /// them has no record as far as the rest of these tests is concerned, like one from before there
@@ -2923,7 +2924,7 @@ fn f1_facts_from_real_stores_are_accepted() {
     expect_update(db::SCHEMA, 2, true);
     let old_db = std::fs::read(data.join(STORE_DIR).join("bridge.db")).unwrap();
     // After a migration.
-    const SCHEMA_2: &[Step] = &[db::V1, db::V2, db::V3, STEP_2];
+    const SCHEMA_2: &[Step] = &[db::V1, db::V2, db::V3, db::V4, STEP_2];
     drop(Store::open_with_schema(options(&place, V2_0), SCHEMA_2).unwrap());
     expect_update(SCHEMA_2, 3, true);
     // The anchor is one generation behind.
@@ -3325,13 +3326,34 @@ fn a_process_killed_while_migrating_to_schema_2_never_needs_a_review() {
 /// S5-1: the same for the migration from schema 2 to 3 (the room tables).
 #[test]
 fn a_stop_at_any_boundary_of_the_migration_to_schema_3_never_needs_a_review() {
-    assert_eq!(db::SCHEMA.len(), 3, "the real schema is 3");
     stop_at_every_boundary_of_one_migration(3);
 }
 
 #[test]
 fn a_process_killed_while_migrating_to_schema_3_never_needs_a_review() {
     kill_at_every_boundary_of_one_migration(3);
+}
+
+/// The same for the migration from schema 3 to 4 (the network settings). A migrated store has
+/// the defaults: same-network access off.
+#[test]
+fn a_stop_at_any_boundary_of_the_migration_to_schema_4_never_needs_a_review() {
+    assert_eq!(db::SCHEMA.len(), 4, "the real schema is 4");
+    stop_at_every_boundary_of_one_migration(4);
+    let t = TestKey::empty();
+    let place = Place::of(&t);
+    old_store(&place, 3);
+    start_up(&place, db::SCHEMA, V1_0, &Stops::none()).unwrap();
+    let opened = Opened::new(&t.data(), db::SCHEMA);
+    assert_eq!(
+        opened.current.state.network,
+        crate::network::NetworkSettings::default()
+    );
+}
+
+#[test]
+fn a_process_killed_while_migrating_to_schema_4_never_needs_a_review() {
+    kill_at_every_boundary_of_one_migration(4);
 }
 
 // ------------------------------------------------------------------ process kill

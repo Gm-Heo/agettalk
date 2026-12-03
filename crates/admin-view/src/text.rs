@@ -16,15 +16,16 @@ use std::time::Duration;
 use bridge_admin::proto::{
     AbandonRisk, AbandonWhy, ActionState, AppliedPersistence, ApprovalKeyRef, ApprovalKeyStatus,
     ApprovalKeyView, ApprovalStop, AttemptProblem, AuditDevice, AuditEvent, AuthMethod, ConfigDone,
-    ConfigSave, ConfigSaved, DbChannelBinding, DbDialect, Device, EndpointRef, EnvLabel, ErrorCode,
-    ExitBlocker, ForceRisk, FrozenPersistence, HelloMismatch, HiddenRecords, HostKeyApprove,
-    HostKeyView, Label, Lifecycle, LockPersistence, LockSaveResult, LogPath, NoDetails,
-    NotStartedReason, NotWithdrawnSave, OkResult, OperationKind, OperationStatus, Outcome,
-    PairingPhase, PairingStartFailure, Permission, Platform, ProfileId, ProfileKind, ProfileSpec,
-    ProfileView, Refusal, RemoteHost, RemoteUser, RetryHint, Revocation, RoomId, RoomView,
-    SaveResult, SaveState, SavingFailure, SavingStopped, ShutdownConcerns, ShutdownMeaning,
-    SshKeyId, SshKeyImport, SshKeyView, StoreErrorKind, TlsAnchor, TunnelSpec, UnclearLock,
-    UnixTime, UnlockSave, UnsavedKind, UnsavedObserved, UnsavedState,
+    ConfigSave, ConfigSaved, DbChannelBinding, DbDialect, Device, DeviceId, EndpointRef, EnvLabel,
+    ErrorCode, ExitBlocker, ForceRisk, FrozenPersistence, HelloMismatch, HiddenRecords,
+    HostKeyApprove, HostKeyView, Label, Lifecycle, LockPersistence, LockSaveResult, LogPath,
+    NetworkRunning, NetworkSpec, NoDetails, NotStartedReason, NotWithdrawnSave, OkResult,
+    OperationKind, OperationStatus, Outcome, PairingPhase, PairingStartFailure, Permission,
+    Platform, ProfileId, ProfileKind, ProfileSpec, ProfileView, Refusal, RemoteHost, RemoteUser,
+    RetryHint, Revocation, RoomId, RoomView, SaveResult, SaveState, SavingFailure, SavingStopped,
+    ShutdownConcerns, ShutdownMeaning, SshKeyId, SshKeyImport, SshKeyView, StoreErrorKind,
+    TlsAnchor, TunnelSpec, UnclearLock, UnixTime, UnlockSave, UnsavedKind, UnsavedObserved,
+    UnsavedState,
 };
 use bridge_admin::transport::{
     ConnectError, LastAttempt, NotSentReason, NothingThisTime, RequestError, StopResult,
@@ -438,6 +439,9 @@ pub fn error_code(c: ErrorCode) -> &'static str {
             "대기 중인 호스트 키의 지문이 다릅니다. 신뢰하지 않았습니다"
         }
         ErrorCode::CodeMismatch => "6자리 코드가 다릅니다. 승인하지 않았습니다",
+        ErrorCode::InvalidSetting => {
+            "이 설정은 받을 수 없습니다(이 PC의 사설 주소가 아님, 1024 미만이거나 같은 포트, 쓸 수 없는 이름). 저장하지 않았습니다"
+        }
         ErrorCode::ConfigLocked => {
             "긴급 차단 중이라 설정을 넓히는 변경(등록·완화하는 수정·신뢰·승인·키 가져오기)은 하지 않았습니다. 비활성화·지우기·잊기·폐기와 좁히기만 하는 수정은 됩니다. 차단을 해제한 뒤 다시 하세요"
         }
@@ -496,6 +500,7 @@ pub fn ok_result(ok: &OkResult) -> String {
         OkResult::HostKeys(_) => "호스트 키 목록을 읽었습니다.".to_owned(),
         OkResult::ApprovalKeys(_) => "승인 키 목록을 읽었습니다.".to_owned(),
         OkResult::Rooms(_) => "방 목록을 읽었습니다.".to_owned(),
+        OkResult::Network(_) => "네트워크 설정을 읽었습니다.".to_owned(),
         OkResult::ConfigSaved(s) => config_saved(s),
     }
 }
@@ -543,6 +548,19 @@ pub fn config_saved(s: &ConfigSaved) -> String {
                 r.room_id.as_str()
             )
         }
+        ConfigDone::NetworkSaved(n) => format!(
+            "네트워크 설정을 저장했습니다(같은 네트워크 접속: {}). Bridge를 다시 시작해야 적용됩니다",
+            if n.lan_access { "켬" } else { "끔" }
+        ),
+        ConfigDone::DevicePermissionSet(p) => format!(
+            "기기 {}의 방 만들기 권한을 {}. 연결 중인 휴대폰에도 다음 요청부터 적용됩니다",
+            p.device_id,
+            if p.granted {
+                "주었습니다"
+            } else {
+                "뺐습니다"
+            }
+        ),
     };
     let save = match s.save {
         ConfigSave::Saved => "저장됨",
@@ -1117,14 +1135,23 @@ pub fn warning(w: Warning) -> String {
 pub fn daemon_exit(e: DaemonExit) -> String {
     match e {
         DaemonExit::Clean => "0 · 정상 종료. 차단·폐기가 모두 저장되었습니다. 다음 시작이 된다는 보장은 아닙니다.".to_owned(),
-        DaemonExit::StartRefused => "1 · Bridge가 시작하지 못했습니다. 서비스와 페어링은 열리지 않았습니다. 원인은 콘솔에만 표시됩니다. [콘솔에서 시작]으로 다시 실행하거나 `agettalk-bridge recover`를 실행하세요.".to_owned(),
+        DaemonExit::StartRefused => "1 · Bridge가 시작하지 못했습니다. 서비스와 페어링은 열리지 않았습니다. 원인은 콘솔에만 표시됩니다. 시작 메뉴의 ‘agettalk Bridge’(콘솔 창)로 다시 시작해 원인을 보거나 `agettalk-bridge recover`를 실행하세요.".to_owned(),
         DaemonExit::Forced => "3 · 강제 종료되었습니다. 저장이 보장되지 않습니다. 먼저 네트워크를 끊고, 다시 시작한 뒤 기기 목록과 차단 상태를 확인하세요.".to_owned(),
         DaemonExit::Unsaved => "5 · 저장되지 않았거나 저장 여부를 알 수 없는 변경이 있습니다(확인 후 종료 포함). 먼저 네트워크를 끊고 ‘저장이 멈춘 경우’를 따르세요.".to_owned(),
         DaemonExit::ProtectionBehind => "6 · 차단·폐기는 저장됐지만 보호 정보가 갱신되지 않았습니다. 다음 시작이 거부될 수 있습니다. 폴더를 그대로 두고 이전 사본으로 바꾸지 마세요.".to_owned(),
         DaemonExit::SavingFailed(Some(SavingFailure::AuditEntriesOnly)) => "7 · 거절한 페어링의 감사 기록 일부만 빠졌습니다. 차단·폐기·승인은 저장되었습니다.".to_owned(),
         DaemonExit::SavingFailed(Some(SavingFailure::RecordsMayBeMissing) | None) => "7 · 이 실행의 일부 기록이 저장되지 않았을 수 있습니다. 먼저 네트워크를 끊고, 다시 시작한 뒤 기기 목록과 차단 상태를 확인하세요.".to_owned(),
-        DaemonExit::Internal => "내부 오류로 중단되었습니다. 저장 중이던 변경이 사라졌을 수 있습니다. 먼저 네트워크를 끊고 확인하세요.".to_owned(),
+        DaemonExit::Internal(code) => format!("{} · 내부 오류로 중단되었습니다. 저장 중이던 변경이 사라졌을 수 있습니다. 먼저 네트워크를 끊고 확인하세요.", exit_code_text(code)),
         DaemonExit::Unknown(code) => format!("{code} · 알 수 없는 종료입니다(작업 관리자 등 외부에서 끝냈을 수 있음). 저장이 보장되지 않습니다. 먼저 네트워크를 끊고, 다시 시작한 뒤 기기 목록과 차단 상태를 확인하세요."),
+    }
+}
+
+/// A code as Windows reports it: small codes in decimal, an NTSTATUS in hex.
+fn exit_code_text(code: u32) -> String {
+    if code > 0xFFFF {
+        format!("0x{code:08X}")
+    } else {
+        code.to_string()
     }
 }
 
@@ -1495,7 +1522,7 @@ pub const WARNINGS_STAY: &str =
 
 // Help (section 3.8).
 
-pub const EXIT_CODES_NOTE: &str = "실제 종료 코드는 GUI가 Bridge를 실행했을 때만 알 수 있습니다. 지금은 이미 실행 중인 Bridge에 연결만 합니다.";
+pub const EXIT_CODES_NOTE: &str = "실제 종료 코드는 이 창의 ‘Bridge 시작’으로 시작한 Bridge가 끝났을 때만 알 수 있습니다. 이미 실행 중이던 Bridge에 연결한 경우에는 마지막 상태가 예상한 코드만 보여 줍니다.";
 pub const RECOVER_CONSOLE_NOTE: &str = "이 명령은 대화형 콘솔에서만 실행되며, 파이프나 파일로 연결하면 코드 2로 끝납니다. GUI는 이 명령을 직접 실행하지 않습니다.";
 
 /// Every row of the daemon's exit code table.
@@ -1515,10 +1542,10 @@ pub fn daemon_exit_table() -> Vec<String> {
             SavingFailure::AuditEntriesOnly
         )))
     ));
-    rows.push(format!(
-        "101, 0x{STATUS_STACK_BUFFER_OVERRUN:08X} · {}",
-        daemon_exit(DaemonExit::Internal)
-    ));
+    rows.push(daemon_exit(DaemonExit::Internal(101)));
+    rows.push(daemon_exit(DaemonExit::Internal(
+        STATUS_STACK_BUFFER_OVERRUN,
+    )));
     rows.push(format!(
         "4, 그 밖 — {}",
         daemon_exit(DaemonExit::Unknown(4))
@@ -1593,6 +1620,8 @@ pub fn config_list_name(screen: ConfigScreen) -> &'static str {
         ConfigScreen::HostKeys => "호스트 키 목록",
         ConfigScreen::ApprovalKeys => "승인 키 목록",
         ConfigScreen::Rooms => "방 목록",
+        ConfigScreen::Network => "네트워크 설정",
+        ConfigScreen::DevicePermissions => "기기 권한",
     }
 }
 
@@ -2211,4 +2240,216 @@ pub fn room_remove_line(id: &RoomId) -> String {
 
 pub fn config_omitted(omitted: u32) -> Option<String> {
     (omitted > 0).then(|| format!("표시할 수 없는 항목 {omitted}개는 빼고 보여 줍니다."))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Starting the Bridge from the GUI (section 5, option B)
+// ---------------------------------------------------------------------------------------------
+
+pub const START_BUTTON: &str = "Bridge 시작";
+pub const START_NOTE: &str = "이 PC에서 Bridge를 시작합니다. 이 창을 닫아도 Bridge는 계속 실행됩니다. 끝내려면 ‘종료’ 화면의 ‘Bridge 종료’를 쓰세요.";
+pub const START_REQUESTED: &str = "Bridge 시작을 요청했습니다…";
+pub const STARTING: &str = "Bridge 시작 중… 연결을 기다립니다(최대 15초).";
+pub const STILL_STARTING: &str = "Bridge가 15초 안에 연결되지 않았지만 아직 실행 중입니다. 시작이 끝나기를 기다리는 중이며, 두 번째 Bridge는 실행하지 않습니다.";
+pub const START_CHILD_ALIVE: &str =
+    "이 창이 시작한 Bridge가 아직 실행 중이라 다시 시작하지 않습니다.";
+pub const START_NO_BREAKAWAY: &str = "Bridge를 시작했지만 이 창을 실행한 프로그램의 작업 그룹을 벗어나지 못했습니다. 그 프로그램이 끝나면 Bridge도 함께 끝날 수 있습니다.";
+pub const START_ELEVATION: &str = "Bridge를 시작하지 못했습니다: 관리자 권한을 요구합니다(Windows 오류 740). 관리자 권한으로는 실행하지 않습니다. 설치를 확인하세요. Bridge는 실행되지 않았습니다.";
+pub const START_NO_DATA_DIR: &str = "데이터 폴더를 알 수 없어 Bridge를 시작할 수 없습니다.";
+/// The GUI runs in a way that the admin channel refuses (for example, elevated): a Bridge
+/// started from it would run the same way.
+/// Closes the result of the last start in the banner.
+pub const START_DISMISS: &str = "시작 결과 닫기";
+pub const START_PROCESS_REFUSED: &str = "이 창은 관리 채널이 받지 않는 방식(예: 관리자 권한)으로 실행되어 Bridge를 시작하지 않습니다. 관리자 권한 없이 다시 여세요.";
+/// A start that ended with code 1 is often refused because another Bridge already has the
+/// folder; the GUI then connects to that one.
+pub const START_HOW_TO_SEE_WHY: &str = "원인을 보려면 시작 메뉴의 ‘agettalk Bridge’(콘솔 창)로 시작하세요. 이미 다른 Bridge가 이 폴더를 쓰고 있으면 이 창은 그 Bridge에 연결합니다.";
+
+pub fn start_not_found(path: &str) -> String {
+    format!(
+        "Bridge 실행 파일을 찾지 못했습니다: {}. 이 관리 프로그램과 같은 폴더에 agettalk-bridge.exe가 있어야 합니다. 다시 설치하세요. Bridge는 실행되지 않았습니다.",
+        safe_name(path)
+    )
+}
+
+pub fn start_failed(os_error: Option<i32>) -> String {
+    match os_error {
+        Some(code) => format!(
+            "Bridge를 시작하지 못했습니다(Windows 오류 {code}). Bridge는 실행되지 않았습니다."
+        ),
+        None => "Bridge를 시작하지 못했습니다. Bridge는 실행되지 않았습니다.".to_owned(),
+    }
+}
+
+/// The Bridge that this window started has ended: its code and what that code means.
+pub fn start_exited(code: Option<u32>, last: Option<ShutdownMeaning>) -> String {
+    match code {
+        Some(code) => format!(
+            "이 창이 시작한 Bridge가 끝났습니다. 종료 코드 {}",
+            daemon_exit(crate::exit::daemon_exit(code, last))
+        ),
+        None => "이 창이 시작한 Bridge가 끝났습니다. 종료 코드를 알 수 없습니다. 저장이 보장되지 않습니다. 먼저 네트워크를 끊고, 다시 시작한 뒤 기기 목록과 차단 상태를 확인하세요.".to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Network settings and device permissions
+// ---------------------------------------------------------------------------------------------
+
+/// Shown in the dialog that turns same-network access on, and on the network screen.
+pub const LAN_WARNING: [&str; 4] = [
+    "같은 네트워크 접속을 켜면 Bridge가 이 PC의 사설 주소에서 기다립니다. 같은 공유기에 연결된 다른 기기도 이 포트에 연결을 시도할 수 있습니다.",
+    "사설·링크 로컬·루프백 주소에서 온 연결만 받고, 그 밖의 연결은 TLS 전에 끊습니다. 주소마다 연결 수와 빈도를 제한합니다.",
+    "외부(인터넷) 접속은 여전히 막혀 있습니다. 공유기에서 포트 포워딩을 열지 마세요.",
+    "다음 시작 때 Windows 방화벽이 agettalk-bridge의 '개인 네트워크' 허용을 물을 수 있습니다. 개인 네트워크만 허용하고 공용 네트워크는 허용하지 마세요.",
+];
+/// The same, short, for the dialog: it must fit the smallest window with its buttons.
+pub const LAN_DIALOG_WARNING: [&str; 2] = [
+    "같은 공유기에 연결된 다른 기기도 이 PC의 포트에 연결을 시도할 수 있습니다(사설 주소에서 온 연결만, 주소마다 한도).",
+    "외부 접속은 여전히 막혀 있습니다. 포트 포워딩을 열지 말고, 방화벽은 개인 네트워크만 허용하세요.",
+];
+/// Typed to open the PC to the home network.
+pub const LAN_PROMPT: &str = "같은 네트워크에서 접속을 받으려면 다음 낱말을 그대로 입력하세요";
+pub const LAN_WORD: &str = "같은 네트워크";
+
+pub const NETWORK_NAME_BAD: &str =
+    "서버 이름은 256바이트 이하로, 제어 문자나 줄바꿈 없이 쓰세요(비우면 기본 이름)";
+pub const NETWORK_PORTS_SAME: &str = "서비스 포트와 페어링 포트는 달라야 합니다";
+pub const NETWORK_ADDRESS_PICK: &str =
+    "같은 네트워크 접속을 켜려면 아래 목록에서 이 PC의 사설 주소를 하나 고르세요";
+
+pub fn network_port_bad(typed: &str) -> String {
+    format!("포트는 1024~65535의 숫자여야 합니다: {}", safe_name(typed))
+}
+
+fn onoff(on: bool) -> &'static str {
+    if on { "켬" } else { "끔" }
+}
+
+fn spec_name(s: &NetworkSpec) -> String {
+    s.server_name
+        .as_ref()
+        .map_or_else(|| "(기본 이름)".to_owned(), |n| safe_name(n.as_str()))
+}
+
+fn spec_address(s: &NetworkSpec) -> String {
+    s.lan_address
+        .as_ref()
+        .map_or_else(|| "(없음)".to_owned(), |a| safe_name(a.as_str()))
+}
+
+/// The network dialog: each value as saved and as it will be. Applied at the next start.
+pub fn network_set_lines(old: &NetworkSpec, new: &NetworkSpec) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut row = |what: &str, a: String, b: String| {
+        if a == b {
+            out.push(format!("{what}: {a} (그대로)"));
+        } else {
+            out.push(format!("{what}: {a} → {b}"));
+        }
+    };
+    row("서버 이름", spec_name(old), spec_name(new));
+    row(
+        "같은 네트워크 접속",
+        onoff(old.lan_access).to_owned(),
+        onoff(new.lan_access).to_owned(),
+    );
+    row("사설 주소", spec_address(old), spec_address(new));
+    row(
+        "서비스 포트",
+        old.service_port.to_string(),
+        new.service_port.to_string(),
+    );
+    row(
+        "페어링 포트",
+        old.pairing_port.to_string(),
+        new.pairing_port.to_string(),
+    );
+    out.push(NETWORK_RESTART_NOTE.to_owned());
+    out
+}
+
+/// Saved settings apply only when Bridge starts.
+pub const NETWORK_RESTART_NOTE: &str = "저장한 설정은 Bridge를 다시 시작해야 적용됩니다. 이미 페어링한 휴대폰은 주소가 바뀌면 다시 페어링해야 할 수 있습니다.";
+
+/// Shown when giving a device `room.create`.
+pub const ROOM_CREATE_WARNING: [&str; 2] = [
+    "이 기기는 등록된 접속 프로필로 SSH·DB 방을 만들 수 있게 됩니다. 연결 중이면 다음 요청부터 바로 적용됩니다.",
+    "휴대폰을 잃어버렸거나 믿을 수 없으면 주지 마세요. 언제든 이 화면에서 뺄 수 있습니다.",
+];
+pub const PERMISSION_PROMPT: &str = "방 만들기 권한을 주려면 yes를 입력하세요";
+
+pub fn permission_lines(id: &DeviceId, name: &str, granted: bool) -> Vec<String> {
+    vec![
+        format!("기기: {name} ({id})"),
+        if granted {
+            "방 만들기(room.create) 권한을 줍니다.".to_owned()
+        } else {
+            "방 만들기(room.create) 권한을 뺍니다. 이미 만든 방은 그대로 있고, 새 방은 만들 수 없습니다."
+                .to_owned()
+        },
+    ]
+}
+
+pub const NETWORK_INTRO: &str = "Bridge가 어디에서 휴대폰의 연결을 기다릴지 정합니다. 이 PC에서만 바꿀 수 있고, 바꿀 때마다 감사 기록에 남습니다. 기본은 이 PC 안(127.0.0.1)에서만 받는 것입니다.";
+pub const NETWORK_FIREWALL_NOTE: &str = "같은 네트워크 접속을 켠 뒤 처음 시작하면 Windows 방화벽이 agettalk-bridge를 허용할지 물을 수 있습니다. '개인 네트워크'만 허용하세요. 방화벽이나 공유기 설정은 이 프로그램이 바꾸지 않습니다.";
+pub const NETWORK_NAT_NOTE: &str = "공유기가 들어오는 연결의 출발 주소를 공유기 자신의 주소로 바꾸면(source NAT), 서로 다른 휴대폰이 한 출발지로 보여 연결 한도를 함께 씁니다.";
+pub const NETWORK_RESTART_NEEDED: &str =
+    "저장한 설정이 지금 실행 중인 Bridge와 다릅니다. Bridge를 다시 시작해야 적용됩니다.";
+pub const NETWORK_NO_CANDIDATES: &str = "이 PC에서 쓸 수 있는 사설 주소를 찾지 못했습니다(유선·무선 연결 확인). 같은 네트워크 접속을 켤 수 없습니다.";
+pub const NETWORK_FORM_UNCHANGED: &str = "저장된 설정과 같습니다.";
+
+/// What the running Bridge does with the network now.
+pub fn network_running_line(running: &NetworkRunning, service: u16, pairing: u16) -> String {
+    let pairing = if pairing == 0 {
+        "페어링 포트 닫힘".to_owned()
+    } else {
+        format!("페어링 포트 {pairing}")
+    };
+    match running {
+        NetworkRunning::NotUsed(_) => format!(
+            "지금: 실행 옵션의 주소를 씁니다(저장된 설정은 쓰지 않음). 서비스 포트 {service}, {pairing}"
+        ),
+        NetworkRunning::LoopbackOnly(_) => format!(
+            "지금: 이 PC 안(127.0.0.1)에서만 받습니다. 서비스 포트 {service}, {pairing}"
+        ),
+        NetworkRunning::Lan(a) => format!(
+            "지금: 같은 네트워크 접속 켬, {} 에서 받습니다. 서비스 포트 {service}, {pairing}",
+            safe_name(a.as_str())
+        ),
+        NetworkRunning::AddressMissing(a) => format!(
+            "지금: 저장된 주소 {}가 이 PC에 없어(공유기가 주소를 바꿨을 수 있음) 이 PC 안(127.0.0.1)에서만 받습니다. 아래에서 지금 주소를 골라 저장하고 다시 시작하세요",
+            safe_name(a.as_str())
+        ),
+        NetworkRunning::Refused(_) => {
+            "지금: 저장된 네트워크 설정이 규칙에 맞지 않아 쓰지 않고, 기본값(127.0.0.1, 기본 포트)으로 받습니다. 설정을 다시 저장하세요"
+                .to_owned()
+        }
+        NetworkRunning::BindFailed(_) => format!(
+            "지금: 저장된 주소·포트를 열지 못해(다른 프로그램이 쓰는 포트, Windows가 막아 둔 포트, 아직 준비되지 않은 주소) 이 PC 안(127.0.0.1)에서만 기본 포트로 받습니다. 서비스 포트 {service}, {pairing}. 다른 포트나 주소를 골라 저장하고 다시 시작하세요"
+        ),
+    }
+}
+
+/// Shown when the change turns same-network access off, and on the network screen while the
+/// running Bridge still listens on the network.
+pub const LAN_OFF_WARNING: [&str; 2] = [
+    "같은 네트워크 접속을 끄는 설정은 Bridge를 다시 시작해야 적용됩니다. 그때까지 같은 공유기의 기기가 지금처럼 이 PC에 연결할 수 있습니다.",
+    "지금 바로 막으려면 긴급 차단을 누르세요. 모든 연결을 즉시 끊고, 해제할 때까지 새 연결을 받지 않습니다.",
+];
+
+/// The newest network save's result is not known: the disk may hold either settings.
+pub const NETWORK_SAVE_UNCLEAR: &str = "마지막 네트워크 설정 저장이 디스크에 기록됐는지 알 수 없습니다. 위의 '저장된 설정'은 그 전 값일 수 있고, 다음 시작 때 같은 네트워크 접속이 켜질 수도 있습니다. 끄려면 접속을 끈 채로 다시 저장하세요(끄기는 다시 보낼 수 있습니다).";
+
+/// The newest room.create change of a device isn't known to be on disk.
+pub const PERMISSION_UNCLEAR: &str = "마지막 방 만들기 권한 변경이 저장됐는지 알 수 없습니다. 지금은 꺼져 있어도 다시 시작하면 권한이 돌아올 수 있습니다. '권한 빼기'를 다시 보내세요.";
+pub const PERMISSION_REMOVE_AGAIN: &str = "방 만들기 권한 다시 빼기…";
+
+/// The room.create line of a device row.
+pub fn room_create_line(granted: bool) -> &'static str {
+    if granted {
+        "방 만들기 권한: 있음"
+    } else {
+        "방 만들기 권한: 없음(기본)"
+    }
 }
