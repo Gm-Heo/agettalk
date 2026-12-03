@@ -24,7 +24,7 @@ agt_version() {
   printf '%s' "$v"
 }
 
-# x64 or arm64, as in apps/website/src/config/releases.ts.
+# x64 or arm64, matching the release asset names in docs/RELEASING.md.
 agt_arch() {
   case "$(uname -m)" in
     x86_64 | amd64) printf 'x64' ;;

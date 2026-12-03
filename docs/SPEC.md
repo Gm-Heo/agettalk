@@ -11,7 +11,6 @@
 | Bridge Daemon (실제 서버) | `crates/bridge-*` | Rust, Tokio, Axum, rustls(TLS 1.3, mTLS), portable-pty, vt100 |
 | Desktop GUI (관리 화면) | `apps/desktop` | Rust + egui, Admin IPC로 Daemon 제어 (GUI 종료 ≠ Daemon 종료) |
 | Mobile | `apps/mobile` | Flutter, `io.initl.agettalk` |
-| 홈페이지 | `apps/website` | Next.js static export |
 
 ## 핵심 기능과 보안 조건 요약
 

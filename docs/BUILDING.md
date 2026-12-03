@@ -12,7 +12,7 @@ maintainer signs them. Do not use development builds with real data.
 ## 공통 준비
 
 - 저장소 받기: `git clone https://github.com/Gm-Heo/agettalk.git`
-- Rust stable(1.89 이상, `rustup`), Flutter stable, Node.js 20.18+ (홈페이지만)
+- Rust stable(1.89 이상, `rustup`), Flutter stable
 - 모든 Rust 의존성은 `Cargo.lock`으로 고정되어 있습니다. 재현 가능한 빌드는 `--locked`를 붙입니다.
 
 ## 빌드 스크립트 (설치 파일, OS별)
@@ -176,14 +176,3 @@ xcodebuild test -workspace Runner.xcworkspace -scheme Runner \
 - 서명(개발 팀, 프로비저닝 프로파일, 인증서)은 Xcode에서 소유자가 로컬로 설정합니다. 인증서, `.p12`, `.mobileprovision`,
   `.p8` 키는 저장소에 넣지 않습니다(`.gitignore`가 막습니다).
 - 이 노트의 항목을 Mac에서 확인하기 전에는 iOS 배포를 하지 않습니다.
-
-## 홈페이지
-
-```sh
-cd apps/website
-npm ci
-npm run typecheck
-npm run build        # 결과: apps/website/out (정적 파일)
-```
-
-다운로드 링크는 `src/config/releases.ts`의 릴리스 목록에서 오며, 빌드 시 네트워크를 쓰지 않습니다.

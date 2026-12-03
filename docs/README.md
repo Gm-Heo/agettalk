@@ -71,4 +71,3 @@ check the status line at the top of each file, and `security/SECURITY_TEST_RESUL
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | 기여 방법과 보안 규칙 |
 | [../THIRD_PARTY.md](../THIRD_PARTY.md) | 벤더링한 외부 crate와 라이선스 |
 | [../apps/mobile/ios/AGETTALK_IOS_NOTES.md](../apps/mobile/ios/AGETTALK_IOS_NOTES.md) | iOS 네이티브 보안 코드와 Mac 검증 절차 |
-| [../apps/website/README.md](../apps/website/README.md) | 홈페이지 개발과 릴리스 항목 추가 |

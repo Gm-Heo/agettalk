@@ -17,7 +17,6 @@ AGETTALK은 보안이 중요한 프로젝트입니다. 작은 수정이라도 �
 | Bridge, CLI, GUI | Rust stable(1.89 이상, `rust-version` 참고). Windows는 MSVC Build Tools. 현재 Bridge는 Windows에서만 시작됩니다 |
 | 모바일 | Flutter stable(Dart 3.13 이상), Android SDK(+JDK, Gradle wrapper 사용) |
 | iOS | Mac, Xcode. Windows/Linux에서는 iOS를 빌드할 수 없습니다([iOS 노트](apps/mobile/ios/AGETTALK_IOS_NOTES.md)) |
-| 홈페이지 | Node.js 20.18 이상, npm. 홈페이지 빌드에만 쓰며 Bridge와 무관합니다 |
 
 ## 저장소 구조
 
@@ -31,7 +30,6 @@ AGETTALK은 보안이 중요한 프로젝트입니다. 작은 수정이라도 �
 | `crates/bridge-daemon` | Bridge 데몬(`agettalk-bridge`) |
 | `apps/desktop` | egui 관리 GUI |
 | `apps/mobile` | Flutter 앱, Android(Kotlin), iOS(Swift) 네이티브 보안 코드 |
-| `apps/website` | Next.js 정적 홈페이지 |
 | `third_party/` | 패치한 외부 crate([THIRD_PARTY.md](THIRD_PARTY.md)) |
 | `tests/` | 통합, 프로토콜, 보안 시험과 픽스처 |
 | `docs/` | 설계·프로토콜·보안 문서([색인](docs/README.md)) |
@@ -68,15 +66,6 @@ cd android && ./gradlew :app:testDebugUnitTest      # Windows: gradlew.bat
 
 실기기가 필요한 시험(하드웨어 키, 생체 인증)은 실행하지 않은 채 통과로 적지 마세요. iOS 변경은 Mac에서 빌드하고
 시험한 경우에만 검증으로 적습니다.
-
-### 홈페이지
-
-```sh
-cd apps/website
-npm ci
-npm run typecheck
-npm run build
-```
 
 ## 보안 규칙 (모든 변경에 적용)
 

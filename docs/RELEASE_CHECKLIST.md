@@ -7,7 +7,7 @@
 - [ ] SECURITY_REQUIREMENTS의 모든 MUST 항목 테스트 통과
 - [ ] 위협 모델 + 인증/인가/업데이트 경로 **독립 보안 검토** 완료
 - [ ] DB 암호화(ADR-0004) 구현·검증
-- [ ] `cargo audit`, `cargo deny`, `npm audit`(홈페이지), `flutter pub outdated` 검토 — 미해결 중대 취약점 없음
+- [ ] `cargo audit`, `cargo deny`, `flutter pub outdated` 검토 — 미해결 중대 취약점 없음
 - [ ] 비밀정보 스캔(gitleaks 등) 통과, 배포 개인키 저장소 부재 확인
 
 ## 빌드 산출물
@@ -30,7 +30,3 @@
 - [ ] Ed25519 manifest 서명키는 오프라인 보관, 앱에는 공개키만
 - [ ] downgrade/replay/만료/변조 테스트 통과
 - [ ] 활성 작업 중 자동 종료 없음
-
-## 홈페이지
-- [ ] releases 설정에 실제 URL/크기/SHA-256/서명 상태만 기재
-- [ ] 검증되지 않은 보안 보장 문구 없음

@@ -1,8 +1,7 @@
 /target/
 **/target/
 **/node_modules/
-apps/website/.next/
-apps/website/out/
+/apps/website/
 *.db
 *.db-wal
 *.db-shm

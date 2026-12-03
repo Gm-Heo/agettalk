@@ -10,7 +10,6 @@
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test` (변경한 부분)
 - [ ] `flutter analyze` / `flutter test` / Gradle 단위 시험 (모바일을 바꾼 경우)
-- [ ] `npm run typecheck` / `npm run build` (홈페이지를 바꾼 경우)
 - 실행하지 못한 항목과 이유:
 
 ## 보안 체크리스트 / Security checklist
