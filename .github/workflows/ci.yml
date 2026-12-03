@@ -19,7 +19,7 @@ jobs:
         run: |
           rustc --version
           cargo --version
-      - name: Prepare test folders (D: drive of the runner)
+      - name: "Prepare test folders (D: drive of the runner)"
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force D:\agettalk-admin-tests | Out-Null
