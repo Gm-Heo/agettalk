@@ -256,6 +256,9 @@ pub struct ChangeDone {
 /// Why a change didn't happen. Every variant but [`ChangeError::SaveUnknown`] changed nothing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ChangeError {
+    /// Network settings that this build does not accept. Nothing was written.
+    #[error("the network settings break a rule")]
+    InvalidSetting,
     #[error("the profile breaks a rule")]
     InvalidProfile,
     #[error("link-local and cloud metadata targets are never registered")]

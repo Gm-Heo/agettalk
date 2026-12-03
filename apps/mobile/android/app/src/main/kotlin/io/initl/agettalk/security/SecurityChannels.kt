@@ -28,7 +28,8 @@ import java.util.concurrent.TimeUnit
  * interceptor.
  *
  * [connections], [events] and the prompt gates ([PromptGate]) are only touched on the main thread.
- * [activity] is the window for `FLAG_SECURE` and the BiometricPrompt host.
+ * [activity] is the window for `FLAG_SECURE`, the BiometricPrompt host and the [QrScanner] host.
+ * The scanned QR text holds the pairing token: it goes from native to Dart only, in the reply.
  */
 class SecurityChannels(
     context: Context,
@@ -64,6 +65,7 @@ class SecurityChannels(
         SensitiveClipboard(context, File(context.noBackupFilesDir, "clipboard-pending"))
     private val approvalGate = PromptGate { main.post(it) }
     private val appLockGate = PromptGate { main.post(it) }
+    private val qrScanner = QrScanner { activity }
 
     private val connections = HashMap<String, Connection>()
     private var events: EventChannel.EventSink? = null
@@ -87,6 +89,7 @@ class SecurityChannels(
         approvalGate.dispose()
         appLockGate.dispose()
         prompts.cancelAll()
+        qrScanner.dispose()
         // Clears our clip now if it can; otherwise the owed clear stays persisted.
         clipboard.dispose()
         activity = null
@@ -96,6 +99,16 @@ class SecurityChannels(
 
     /** From the activity: the clipboard can only be checked while the app has input focus. */
     fun onWindowFocusChanged(hasFocus: Boolean) = clipboard.onWindowFocusChanged(hasFocus)
+
+    /** From the activity; true if the result belonged to the QR scanner. */
+    fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray): Boolean =
+        qrScanner.onRequestPermissionsResult(requestCode, grantResults)
+
+    /** From the activity: leaving the screen ends a QR scan and releases the camera. */
+    fun onStop() = qrScanner.onStop()
+
+    /** From the activity; true if the QR scanner was open and is now cancelled. */
+    fun onBackPressed(): Boolean = qrScanner.onBackPressed()
 
     override fun onListen(arguments: Any?, sink: EventChannel.EventSink) {
         // A new listener means Dart restarted; nothing owns the old connections any more.
@@ -176,13 +189,16 @@ class SecurityChannels(
                 val bridgeId = call.string("bridgeId")
                 run(keyExecutor, result) {
                     credentials.get(bridgeId)?.let {
-                        mapOf(
+                        val reply = mutableMapOf<String, Any>(
                             "bridgeId" to it.bridgeId,
                             "pin" to it.pin.text,
                             "alias" to it.keyAlias,
                             "deviceId" to it.deviceId,
                             "serviceEndpoint" to it.serviceEndpoint,
                         )
+                        // Only records written with a name have one (v1 records do not).
+                        it.displayName?.let { name -> reply["displayName"] = name }
+                        reply
                     }
                 }
             }
@@ -267,6 +283,11 @@ class SecurityChannels(
                 clipboard.clearOwn()
                 result.success(null)
             }
+            "qr.scan" -> qrScanner.scan(result)
+            "qr.cancel" -> {
+                qrScanner.cancel()
+                result.success(null)
+            }
             // `privacy.setSnapshotBlur` is iOS only (contract §7): not implemented here.
             else -> result.notImplemented()
         }
@@ -349,6 +370,7 @@ class SecurityChannels(
         val serviceEndpoint = call.string("serviceEndpoint")
         val certificate = call.bytes("certificateDer")
         val caCertificate = call.bytes("caCertDer")
+        val displayName = call.optionalString("displayName")
         // Connections made with the old identity must not outlive it. An attempt that already
         // loaded the old identity is also in `connections`, so its `open` will do nothing.
         run(keyExecutor, result, { RetiredIdentities.retire(bridgeId, alias) }) {
@@ -360,6 +382,7 @@ class SecurityChannels(
                 serviceEndpoint,
                 certificate,
                 caCertificate,
+                displayName,
             )
             null
         }
@@ -499,6 +522,10 @@ class SecurityChannels(
 
     private fun MethodCall.string(name: String): String =
         argument<Any>(name) as? String ?: fail(ErrorCodes.INVALID_ARGUMENT)
+
+    /** Absent → null. Present but not a string (including null) → `invalid_argument`. */
+    private fun MethodCall.optionalString(name: String): String? =
+        if (!hasArgument(name)) null else argument<Any>(name) as? String ?: fail(ErrorCodes.INVALID_ARGUMENT)
 
     private fun MethodCall.bytes(name: String): ByteArray =
         argument<Any>(name) as? ByteArray ?: fail(ErrorCodes.INVALID_ARGUMENT)

@@ -12,6 +12,7 @@ import '../../protocol/rooms.dart';
 import '../../session/room_models.dart';
 import '../room_text.dart';
 import '../screens/db_table_screen.dart';
+import '../theme.dart';
 import 'safe_cli_text.dart';
 
 /// 카드에 미리 보여 줄 행 수와 행마다 필드 수.
@@ -33,10 +34,13 @@ class DbResultView extends StatelessWidget {
     final cols = e.columns ?? const <DbColumn>[];
     final done = e.dbDone;
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final p = AppPalette.of(context);
     final db = TargetParts.parse(target).database;
-    final failed = e.state == CommandState.failed || e.state == CommandState.rejected;
-    final zero = done != null && done.rowCount == 0 && done.affected == null && !failed;
+    final failed =
+        e.state == CommandState.failed || e.state == CommandState.rejected;
+    final zero =
+        done != null && done.rowCount == 0 && done.affected == null && !failed;
+    final stat = theme.textTheme.bodySmall?.copyWith(color: p.text);
 
     return Column(
       key: const ValueKey('db-result'),
@@ -44,75 +48,103 @@ class DbResultView extends StatelessWidget {
       children: [
         Container(
           key: const ValueKey('db-summary'),
-          margin: const EdgeInsets.only(top: 6),
-          padding: const EdgeInsets.all(8),
+          margin: const EdgeInsets.only(top: Space.x2),
+          padding: const EdgeInsets.symmetric(
+            horizontal: Space.x3,
+            vertical: Space.x2 + 2,
+          ),
           decoration: BoxDecoration(
-            color: scheme.surfaceContainerHigh,
-            borderRadius: BorderRadius.circular(6),
+            color: p.surfaceAlt,
+            borderRadius: BorderRadius.circular(Radii.control),
+            border: Border.all(color: p.border),
           ),
           child: Wrap(
-            spacing: 12,
-            runSpacing: 4,
+            spacing: Space.x3,
+            runSpacing: Space.x1,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Text('상태 ${commandStateLabel(e)}'),
-              if (done != null) Text('받은 행 ${done.rowCount}개'),
+              Text('상태 ${commandStateLabel(e)}', style: stat),
+              if (done != null) Text('받은 행 ${done.rowCount}개', style: stat),
               if (done?.affected != null)
                 Text(
                   '영향받은 행 ${done!.affected} (드라이버 보고)',
                   key: const ValueKey('db-affected'),
+                  style: stat,
                 ),
-              if (done != null) Text('실행 ${formatElapsed(Duration(milliseconds: done.elapsedMs))}'),
-              if (db != null) PlainRemoteText('DB $db'),
+              if (done != null)
+                Text(
+                  '실행 ${formatElapsed(Duration(milliseconds: done.elapsedMs))}',
+                  style: stat,
+                ),
+              if (db != null)
+                PlainRemoteText('DB $db', style: theme.textTheme.bodySmall),
               Text(
                 e.truncated == null
                     ? (done == null ? '받는 중' : '잘림 없음')
                     : '잘림: ${e.truncated == TruncReason.rows ? '200행' : '2 MiB'} 상한, 더 있을 수 있음',
                 key: const ValueKey('db-truncated'),
                 style: e.truncated == null
-                    ? null
-                    : TextStyle(color: scheme.error, fontWeight: FontWeight.bold),
+                    ? theme.textTheme.bodySmall
+                    : theme.textTheme.bodySmall?.copyWith(
+                        color: p.danger,
+                        fontWeight: FontWeight.w700,
+                      ),
               ),
             ],
           ),
         ),
         if (zero)
-          const Padding(
-            padding: EdgeInsets.all(8),
-            child: Text('조건에 맞는 데이터 없음', key: ValueKey('db-empty')),
+          Padding(
+            padding: const EdgeInsets.all(Space.x2),
+            child: Text(
+              '조건에 맞는 데이터 없음',
+              key: const ValueKey('db-empty'),
+              style: theme.textTheme.bodySmall,
+            ),
           ),
         for (var i = 0; i < e.rows.length && i < dbPreviewRows; i++)
           _RowCard(columns: cols, row: e.rows[i], index: i),
         if (e.rows.isNotEmpty)
-          Row(
-            children: [
-              TextButton.icon(
-                key: const ValueKey('db-open-table'),
-                icon: const Icon(Icons.table_chart_outlined),
-                label: Text('표로 보기 (${e.rows.length}행)'),
-                onPressed: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => DbTableScreen(columns: cols, rows: e.rows),
+          Padding(
+            padding: const EdgeInsets.only(top: Space.x1),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: TextButton.icon(
+                      key: const ValueKey('db-open-table'),
+                      icon: const Icon(Icons.table_chart_outlined, size: 18),
+                      label: Text('표로 보기 (${e.rows.length}행)'),
+                      onPressed: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) =>
+                              DbTableScreen(columns: cols, rows: e.rows),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
-              ),
-              const Spacer(),
-              const Tooltip(
-                message: '결과 복사·내보내기는 허용되지 않습니다',
-                child: IconButton(
-                  key: ValueKey('db-copy-disabled'),
-                  onPressed: null,
-                  icon: Icon(Icons.copy),
+                const Tooltip(
+                  message: '결과 복사·내보내기는 허용되지 않습니다',
+                  child: IconButton(
+                    key: ValueKey('db-copy-disabled'),
+                    onPressed: null,
+                    iconSize: 18,
+                    icon: Icon(Icons.copy_rounded),
+                  ),
                 ),
-              ),
-              const Tooltip(
-                message: '결과 복사·내보내기는 허용되지 않습니다',
-                child: IconButton(
-                  key: ValueKey('db-export-disabled'),
-                  onPressed: null,
-                  icon: Icon(Icons.ios_share),
+                const Tooltip(
+                  message: '결과 복사·내보내기는 허용되지 않습니다',
+                  child: IconButton(
+                    key: ValueKey('db-export-disabled'),
+                    onPressed: null,
+                    iconSize: 18,
+                    icon: Icon(Icons.ios_share),
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         if (e.rows.length > dbPreviewRows)
           Text(
@@ -125,7 +157,11 @@ class DbResultView extends StatelessWidget {
 }
 
 class _RowCard extends StatelessWidget {
-  const _RowCard({required this.columns, required this.row, required this.index});
+  const _RowCard({
+    required this.columns,
+    required this.row,
+    required this.index,
+  });
 
   final List<DbColumn> columns;
   final List<DbCell> row;
@@ -133,34 +169,44 @@ class _RowCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
     final n = row.length < dbKeyFields ? row.length : dbKeyFields;
-    return Card(
+    return Container(
       key: ValueKey('db-row-$index'),
-      margin: const EdgeInsets.only(top: 6),
-      child: Padding(
-        padding: const EdgeInsets.all(8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            for (var i = 0; i < n; i++)
-              DbFieldLine(name: _colName(columns, i), cell: row[i]),
-            if (row.isNotEmpty)
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton(
-                  key: ValueKey('db-row-all-$index'),
-                  onPressed: () => showDbRowDetail(context, columns, row, index),
-                  child: Text('전체 필드 (${row.length})'),
-                ),
+      margin: const EdgeInsets.only(top: Space.x2),
+      padding: const EdgeInsets.fromLTRB(
+        Space.x3,
+        Space.x2,
+        Space.x1,
+        Space.x1,
+      ),
+      decoration: BoxDecoration(
+        color: p.surfaceAlt,
+        borderRadius: BorderRadius.circular(Radii.control),
+        border: Border.all(color: p.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var i = 0; i < n; i++)
+            DbFieldLine(name: _colName(columns, i), cell: row[i]),
+          if (row.isNotEmpty)
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                key: ValueKey('db-row-all-$index'),
+                onPressed: () => showDbRowDetail(context, columns, row, index),
+                child: Text('전체 필드 (${row.length})'),
               ),
-          ],
-        ),
+            ),
+        ],
       ),
     );
   }
 }
 
-String _colName(List<DbColumn> cols, int i) => i < cols.length ? cols[i].name : '#${i + 1}';
+String _colName(List<DbColumn> cols, int i) =>
+    i < cols.length ? cols[i].name : '#${i + 1}';
 
 /// 행 하나의 전체 필드.
 Future<void> showDbRowDetail(
@@ -180,7 +226,7 @@ Future<void> showDbRowDetail(
     builder: (context, scroll) => ListView.builder(
       key: const ValueKey('db-row-detail'),
       controller: scroll,
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(Space.x5, 0, Space.x5, Space.x6),
       itemCount: row.length + 1,
       itemBuilder: (context, i) => i == 0
           ? Padding(
@@ -200,7 +246,12 @@ Future<void> showDbRowDetail(
 );
 
 class DbFieldLine extends StatelessWidget {
-  const DbFieldLine({super.key, required this.name, required this.cell, this.type});
+  const DbFieldLine({
+    super.key,
+    required this.name,
+    required this.cell,
+    this.type,
+  });
 
   final String name;
   final String? type;
@@ -244,12 +295,9 @@ class _DbCellViewState extends State<DbCellView> {
   @override
   Widget build(BuildContext context) {
     final c = widget.cell;
-    final scheme = Theme.of(context).colorScheme;
-    const mono = TextStyle(fontFamily: 'monospace');
-    final marker = TextStyle(
-      fontStyle: FontStyle.italic,
-      color: scheme.outline,
-    );
+    final p = AppPalette.of(context);
+    final mono = AppFonts.monoStyle(fontSize: 13, color: p.text);
+    final marker = TextStyle(fontStyle: FontStyle.italic, color: p.textMuted);
 
     Widget tagged(String tag, Widget value) => Row(
       mainAxisSize: MainAxisSize.min,
@@ -266,9 +314,16 @@ class _DbCellViewState extends State<DbCellView> {
           label: 'NULL 값',
           child: Container(
             key: const ValueKey('cell-null'),
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            color: scheme.surfaceContainerHighest,
-            child: Text('NULL', style: marker.copyWith(fontWeight: FontWeight.bold)),
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            decoration: BoxDecoration(
+              color: p.surface,
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: p.border),
+            ),
+            child: Text(
+              'NULL',
+              style: marker.copyWith(fontWeight: FontWeight.bold),
+            ),
           ),
         );
       case DbCellTag.bytes:
@@ -289,7 +344,10 @@ class _DbCellViewState extends State<DbCellView> {
           ),
         );
       case DbCellTag.bool_:
-        return tagged('bool', Text(c.v ?? '', key: const ValueKey('cell-bool'), style: mono));
+        return tagged(
+          'bool',
+          Text(c.v ?? '', key: const ValueKey('cell-bool'), style: mono),
+        );
       case DbCellTag.int_ || DbCellTag.dec:
         return Text(c.v ?? '', key: const ValueKey('cell-number'), style: mono);
       case DbCellTag.str || DbCellTag.json || DbCellTag.dt:
@@ -322,7 +380,7 @@ class _DbCellViewState extends State<DbCellView> {
           children: [
             c.tag == DbCellTag.str ? text : tagged(c.tag.wire, text),
             if (trunc.isNotEmpty)
-              Text(trunc, style: TextStyle(color: scheme.error, fontSize: 12)),
+              Text(trunc, style: TextStyle(color: p.danger, fontSize: 12)),
             if (long && !widget.compact)
               TextButton(
                 onPressed: () => setState(() => _expanded = !_expanded),
@@ -342,14 +400,14 @@ class _Tag extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final p = AppPalette.of(context);
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 5),
       decoration: BoxDecoration(
-        border: Border.all(color: scheme.outline),
+        border: Border.all(color: p.border),
         borderRadius: BorderRadius.circular(4),
       ),
-      child: Text(text, style: TextStyle(fontSize: 11, color: scheme.outline)),
+      child: Text(text, style: TextStyle(fontSize: 11, color: p.textMuted)),
     );
   }
 }

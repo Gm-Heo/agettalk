@@ -6,7 +6,7 @@ use bridge_admin::proto::{SavingFailure, ShutdownMeaning};
 /// `STATUS_STACK_BUFFER_OVERRUN`: how Windows reports an aborting panic.
 pub const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
 
-/// What a daemon exit code means. Only known when the GUI launched the daemon itself.
+/// What a daemon exit code means. Only known when the GUI started the daemon itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonExit {
     /// 0.
@@ -21,8 +21,8 @@ pub enum DaemonExit {
     ProtectionBehind,
     /// 7. `None`: the last state didn't say which kind, so it reads as the worse one.
     SavingFailed(Option<SavingFailure>),
-    /// 101 or 0xC0000409.
-    Internal,
+    /// 101 or 0xC0000409, with the code as it came.
+    Internal(u32),
     /// 4 (retired, never used by the daemon) or any other code: maybe ended from outside.
     Unknown(u32),
 }
@@ -40,7 +40,7 @@ pub fn daemon_exit(code: u32, last: Option<ShutdownMeaning>) -> DaemonExit {
             Some(ShutdownMeaning::ClosedSavingFailed(kind)) => Some(kind),
             _ => None,
         }),
-        101 | STATUS_STACK_BUFFER_OVERRUN => DaemonExit::Internal,
+        101 | STATUS_STACK_BUFFER_OVERRUN => DaemonExit::Internal(code),
         other => DaemonExit::Unknown(other),
     }
 }

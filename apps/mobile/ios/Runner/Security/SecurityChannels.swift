@@ -6,7 +6,7 @@ import Security
 
 /// Platform channels between Dart and the native security code. Same methods, arguments,
 /// replies and error codes as Kotlin `SecurityChannels`, plus `approvalKey.*`, `privacy.*`,
-/// `appLock.authenticate`, `clipboard.*` and `credential.list` (contract:
+/// `appLock.authenticate`, `clipboard.*`, `credential.list` and `qr.*` ([QrScanner]) (contract:
 /// docs/design/mobile-approval-key-channel.md; Dart names: lib/security/channel_methods.dart).
 ///
 /// Only public data (SPKI, CSR, certificates, signatures), the pairing token and revealed nonce
@@ -33,6 +33,7 @@ final class SecurityChannels: NSObject, FlutterStreamHandler {
   /// Pairing requests block while they wait for the network.
   private let networkQueue = DispatchQueue(label: "io.initl.agettalk.net", attributes: .concurrent)
   private let approvalKeys: ApprovalKeys
+  private let qrScanner = QrScanner()
 
   private var connections: [String: Connection] = [:]
   private var events: FlutterEventSink?
@@ -133,10 +134,13 @@ final class SecurityChannels: NSObject, FlutterStreamHandler {
       let bridgeId = try a.string("bridgeId")
       run(keyQueue, result) {
         guard let c = try CredentialManager.get(bridgeId: bridgeId) else { return nil }
-        return [
+        var reply: [String: Any] = [
           "bridgeId": c.bridgeId, "pin": c.pin.text, "alias": c.keyAlias,
           "deviceId": c.deviceId, "serviceEndpoint": c.serviceEndpoint,
         ]
+        // Only records written with a name have one (v1 records do not).
+        if let name = c.displayName { reply["displayName"] = name }
+        return reply
       }
     case "credential.list":
       // Only ids: no pin, alias, endpoint or certificate.
@@ -148,6 +152,10 @@ final class SecurityChannels: NSObject, FlutterStreamHandler {
       Self.retire(bridgeId: bridgeId, activeAlias: nil)
       // Again afterwards: another engine may have connected while this was queued.
       run(keyQueue, result, onSuccess: { Self.retire(bridgeId: bridgeId, activeAlias: nil) }) {
+        [approvalKeys] in
+        // Keys first, the record last (as Kotlin, security review S7 #7): a failure leaves the
+        // record, so a retry finishes the job.
+        try approvalKeys.delete(bridgeId: bridgeId)
         try CredentialManager.remove(bridgeId: bridgeId)
         return nil
       }
@@ -219,6 +227,18 @@ final class SecurityChannels: NSObject, FlutterStreamHandler {
     case "clipboard.clearOwn":
       SensitivePasteboard.clearOwn()
       result(nil)
+    case "qr.scan":
+      // The text holds the pairing token: only into the reply, never logged.
+      try qrScanner.scan { outcome in
+        switch outcome {
+        case .scanned(let text): result(["text": text])
+        case .cancelled: result(nil)
+        case .failed(let code): result(Self.error(code))
+        }
+      }
+    case "qr.cancel":
+      qrScanner.cancel()
+      result(nil)
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -232,11 +252,13 @@ final class SecurityChannels: NSObject, FlutterStreamHandler {
     let serviceEndpoint = try a.string("serviceEndpoint")
     let certificate = try a.bytes("certificateDer")
     let caCertificate = try a.bytes("caCertDer")
+    let displayName = try a.optionalString("displayName")
     // Connections made with the old identity must not outlive it.
     run(keyQueue, result, onSuccess: { Self.retire(bridgeId: bridgeId, activeAlias: alias) }) {
       try CredentialManager.commit(
         bridgeId: bridgeId, alias: alias, pin: pin, deviceId: deviceId,
-        serviceEndpoint: serviceEndpoint, certificateDer: certificate, caCertDer: caCertificate)
+        serviceEndpoint: serviceEndpoint, certificateDer: certificate, caCertDer: caCertificate,
+        displayName: displayName)
       return nil
     }
   }
@@ -456,6 +478,13 @@ struct Arguments {
 
   func string(_ name: String) throws -> String {
     guard let s = map[name] as? String else { throw SecurityError(ErrorCodes.invalidArgument) }
+    return s
+  }
+
+  /// Absent → nil. Present but not a string (including `NSNull`) → `invalid_argument`.
+  func optionalString(_ name: String) throws -> String? {
+    guard let raw = map[name] else { return nil }
+    guard let s = raw as? String else { throw SecurityError(ErrorCodes.invalidArgument) }
     return s
   }
 

@@ -4,21 +4,25 @@
 use std::time::Instant;
 
 use admin_view::text;
-use eframe::egui::{RichText, Ui};
+use eframe::egui::Ui;
 
+use super::theme;
 use crate::model::Model;
 
 pub fn draw(ui: &mut Ui, model: &Model, now: Instant) {
     let warnings = model.vm.warnings(now);
-    ui.label(text::channel_line(model.vm.channel(now).as_ref()));
-    ui.separator();
+    theme::card(ui, |ui| {
+        ui.label(text::channel_line(model.vm.channel(now).as_ref()));
+    });
     if warnings.is_empty() {
-        ui.label(text::NO_KNOWN_WARNINGS);
+        theme::card(ui, |ui| {
+            ui.label(text::NO_KNOWN_WARNINGS);
+        });
     }
     for warning in warnings {
-        ui.label(RichText::new(format!("▲ {}", text::warning(warning))).strong());
-        ui.add_space(4.0);
+        theme::card(ui, |ui| {
+            ui.label(theme::attention(ui, format!("▲ {}", text::warning(warning))).strong());
+        });
     }
-    ui.separator();
-    ui.weak(text::WARNINGS_STAY);
+    theme::caption(ui, text::WARNINGS_STAY);
 }

@@ -104,6 +104,7 @@
 - **minSdk 29 (Android 10):** 플랫폼 TLS에서 TLS 1.3을 지원하고 기본으로 켜는 첫 버전이다. 더 낮은 버전을 지원하려면 별도의 TLS 라이브러리를 앱에 넣어야 하는데, 그 라이브러리로 Keystore 키를 쓸 수 있는지 따로 검증해야 한다.
 - **OkHttp 5.4.0 (고정):** 유지보수되는 HTTP/WebSocket 클라이언트다. `SSLSocketFactory`를 직접 지정할 수 있어 TLS를 플랫폼 Conscrypt에 맡기고 Keystore 키를 쓸 수 있다. 5.4.0은 compileSdk 36을 지원하는 최신 버전이다(5.5.0부터는 37이 필요하고, AGP 9.1.0은 36까지 권장한다). 크기 제한이 `Response.socket`에 의존하므로 버전을 올릴 때마다 `PinnedTlsTest`를 다시 실행한다.
 - BouncyCastle 1.87은 테스트에서만 쓰며 앱에는 들어가지 않는다.
+- **QR 카메라 (2026-12-03, 소유자 요청):** CameraX 1.5.3(`camera-core`·`camera-camera2`·`camera-lifecycle`·`camera-view`)과 ZXing `core` 3.5.4(순수 Java QR 해석기)를 고정 버전으로 넣었다. ML Kit·Play 서비스·pub.dev 스캐너 플러그인은 쓰지 않는다. 1.5.3은 compileSdk 35면 되는 최신 CameraX이고, 1.6.0부터는 `camera-camera2-pipe`·Dagger·atomicfu가 함께 들어온다. iOS는 AVFoundation만 쓴다. 채널 계약·잠금·화면 보호는 `docs/design/mobile-approval-key-channel.md` §9, 이유와 라이선스는 `THIRD_PARTY.md`.
 
 ## 실제 Bridge 연동 테스트
 
@@ -212,4 +213,5 @@ Android 10 이상의 **실제 휴대폰**이 필요하다. 에뮬레이터 결�
 - PROTOCOL §5 중요 작업 서명: Dart는 바이트가 아니라 구조화된 필드만 넘기고, 네이티브가 `agettalk-ctl-v1` 도메인과 모든 필드를 검증해 서명할 입력을 직접 만드는 전용 기능이 필요하다. 임의의 바이트나 해시를 받으면 안 된다. 또 §5의 `sign_p256(SHA-256(...))`에서 해시를 한 번 하는지 두 번 하는지와 필드에 길이를 붙이는지를 먼저 정해야 한다.
 - 위 실기기 테스트와, Dart를 포함한 앱 전체를 휴대폰에서 실제 Bridge와 연동하는 테스트
 - iOS: Secure Enclave `SecKey` + `SecIdentity` → `URLSessionWebSocketTask` + `URLAuthenticationChallenge` client cert, 서버 trust는 SPKI pin으로 직접 검증
-- 인증서 갱신(만료 14일 전), key attestation, 키 사용 시 사용자 인증 정책, QR 카메라, 채팅 연결
+- 인증서 갱신(만료 14일 전), key attestation, 키 사용 시 사용자 인증 정책, 채팅 연결
+- QR 카메라 스캔: 구현함(2026-12-03). Android는 빌드와 JVM 시험(`QrDecoderTest`)만 했고 **실기기 미검증**, iOS는 **미검증 (Mac 빌드 필요)**. 휴대폰에서 권한 거부·뒤로·백그라운드·화면 녹화 중 동작을 확인해야 한다

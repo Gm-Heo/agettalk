@@ -12,7 +12,7 @@ String securityErrorMessage(Object error) {
   if (error is! BridgeSecurityException) return '알 수 없는 오류로 중단했습니다.';
   return switch (error.code) {
     SecurityErrorCodes.unsupportedPlatform =>
-      '이 플랫폼에서는 하드웨어 키 페어링을 지원하지 않습니다. 현재 Android만 지원합니다.',
+      '이 플랫폼에서는 하드웨어 키 페어링을 지원하지 않습니다. Android와 iOS에서만 지원합니다.',
     SecurityErrorCodes.keyNotHardwareBacked =>
       '이 기기의 키가 보안 하드웨어로 보호되지 않아 사용하지 않습니다. 소프트웨어 키로 대신하지 않습니다.',
     SecurityErrorCodes.keyMissing =>
@@ -36,6 +36,17 @@ String securityErrorMessage(Object error) {
       '저장된 등록 정보가 손상되었습니다. 기존 등록을 삭제해야 다시 페어링할 수 있습니다.',
     SecurityErrorCodes.credentialMissing => '이 브릿지에 등록된 기기 인증서가 없습니다.',
     SecurityErrorCodes.credentialStorage => '등록 정보를 읽거나 저장하지 못했습니다.',
+    SecurityErrorCodes.qrNoCamera =>
+      '이 기기에서 쓸 수 있는 카메라를 찾지 못했습니다. QR 내용을 붙여넣으세요.',
+    SecurityErrorCodes.qrPermissionDenied =>
+      '카메라 권한을 허용하지 않아 스캔할 수 없습니다. 다시 시도하거나 QR 내용을 붙여넣으세요.',
+    SecurityErrorCodes.qrPermissionPermanentlyDenied =>
+      '카메라 권한이 꺼져 있어 스캔할 수 없습니다. 휴대폰 설정에서 AGETTALK의 카메라 권한을 '
+          '허용하거나, QR 내용을 붙여넣으세요.',
+    SecurityErrorCodes.qrCameraFailed =>
+      '카메라를 열지 못했습니다. 다른 앱이 카메라를 쓰고 있는지 확인하고 다시 시도하세요.',
+    SecurityErrorCodes.qrTooLarge =>
+      'QR 코드의 내용이 너무 깁니다. 내 PC의 AGETTALK 화면에 표시된 페어링 QR 코드인지 확인하세요.',
     SecurityErrorCodes.invalidArgument =>
       '입력값이 올바르지 않습니다. 기기 이름과 QR 내용을 확인하세요.',
     SecurityErrorCodes.pairingExpired =>

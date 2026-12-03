@@ -4,6 +4,8 @@ import '../../protocol/rooms.dart';
 import '../../session/room_models.dart';
 import '../../session/room_repository.dart';
 import '../../session/secret_input.dart';
+import '../theme.dart';
+import 'ui_kit.dart';
 
 /// 비밀번호 입력 카드. 입력창은 [SecretInput.buildField] 고정 설정, 제출·취소·백그라운드 때 비운다.
 class SecretPromptCard extends StatefulWidget {
@@ -56,39 +58,53 @@ class _SecretPromptCardState extends State<SecretPromptCard> {
   @override
   Widget build(BuildContext context) {
     final p = widget.prompt;
-    return Card(
+    final pal = AppPalette.of(context);
+    final theme = Theme.of(context);
+    return SurfaceCard(
       key: ValueKey('secret-${p.attemptId}'),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('원격 서버 인증 정보를 입력하세요. 저장하지 않습니다.'),
-            const SizedBox(height: 8),
-            for (final f in p.request.fields)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: _inputs.inputs[f.field]!.buildField(
-                  key: ValueKey('secret-field-${f.field}'),
-                  label: secretFieldLabel(f.field),
+      padding: const EdgeInsets.all(Space.x4),
+      borderColor: pal.softBorder(pal.accent),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.lock_outline, size: 18, color: pal.accent),
+              const SizedBox(width: Space.x2),
+              Expanded(
+                child: Text(
+                  '원격 서버 인증 정보를 입력하세요. 저장하지 않습니다.',
+                  style: theme.textTheme.titleSmall,
                 ),
               ),
-            Row(
-              children: [
-                FilledButton(
-                  key: const ValueKey('secret-submit'),
-                  onPressed: _submit,
-                  child: const Text('보내기'),
-                ),
-                const SizedBox(width: 8),
-                TextButton(
-                  onPressed: () => widget.repo.cancelSecret(p, _inputs),
-                  child: const Text('취소'),
-                ),
-              ],
+            ],
+          ),
+          const SizedBox(height: Space.x3),
+          for (final f in p.request.fields)
+            Padding(
+              padding: const EdgeInsets.only(bottom: Space.x2),
+              child: _inputs.inputs[f.field]!.buildField(
+                key: ValueKey('secret-field-${f.field}'),
+                label: secretFieldLabel(f.field),
+              ),
             ),
-          ],
-        ),
+          const SizedBox(height: Space.x1),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                onPressed: () => widget.repo.cancelSecret(p, _inputs),
+                child: const Text('취소'),
+              ),
+              const SizedBox(width: Space.x2),
+              FilledButton(
+                key: const ValueKey('secret-submit'),
+                onPressed: _submit,
+                child: const Text('보내기'),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

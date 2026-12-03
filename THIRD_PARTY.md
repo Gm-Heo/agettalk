@@ -56,3 +56,25 @@ Rust 의존성은 루트 `Cargo.toml`에서 정확한 버전(`=`)으로 고정�
 
 libsqlite3-sys가 컴파일하는 SQLCipher, SQLite, libtomcrypt C 코드는 crates.io의 `sqlcipher-src` 패키지에서 오며, 각자의
 라이선스(SQLCipher는 BSD 계열 등)를 따릅니다. 배포물에 라이선스 목록을 넣을 때 이 항목도 포함하세요.
+
+## 모바일 앱(Android) 의존성
+
+`apps/mobile/android/app/build.gradle.kts`에서 정확한 버전으로 고정합니다(테스트 전용 의존성은 생략).
+
+| 의존성 | 버전 | 라이선스 | 용도 |
+|---|---|---|---|
+| `com.squareup.okhttp3:okhttp` | 5.4.0 | Apache-2.0 | Bridge와의 HTTPS·WebSocket(플랫폼 TLS, Keystore 키). [ADR-0005](docs/adr/0005-mobile-hardware-key-mtls.md) |
+| `androidx.camera:camera-core`, `camera-camera2`, `camera-lifecycle`, `camera-view` | 1.5.3 | Apache-2.0 | 페어링 QR 카메라 스캔: 카메라 열기, 미리보기(`PreviewView`), 프레임 분석 |
+| `com.google.zxing:core` | 3.5.4 | Apache-2.0 | 페어링 QR 해석. 순수 Java 해석기(`QRCodeReader`)만 씁니다 |
+
+**QR 카메라 의존성을 넣은 이유 (2026-12-03, 소유자 요청):** 붙여넣기만으로는 휴대폰에서 페어링하기 어렵습니다.
+Camera2를 직접 다루지 않고 CameraX를 쓴 것은 기기별 카메라 차이와 미리보기 회전·비율을 실기기 없이 검증할 수 없기
+때문입니다. ZXing `core`는 네트워크, Play 서비스, 모델 파일이 없는 순수 해석기입니다. ML Kit 바코드 스캐너(Play 서비스
+또는 내장 모델)와 pub.dev 스캐너 플러그인(추가 네이티브 코드와 전이 의존성)은 쓰지 않습니다.
+
+- CameraX는 1.5.3을 골랐습니다. compileSdk 35면 되고, 1.6.0 이후는 `camera-camera2-pipe`, Dagger, atomicfu까지 가져옵니다.
+- `camera-view`는 `camera-video`, AppCompat 1.1.0, Fragment 1.1.0을 전이로 가져옵니다(앱 코드는 쓰지 않음). 그 밖의 전이
+  의존성은 AndroidX, Kotlin 코루틴, Guava `listenablefuture`, AutoValue 주석, JSpecify입니다. 이들의 공개 라이선스는
+  Apache-2.0이지만 목록을 자동으로 만들지는 않았으므로 릴리스 전에 다시 확인하세요.
+- 카메라 권한은 처음 스캔할 때 묻고, 거부해도 붙여넣기로 페어링할 수 있습니다.
+- iOS는 AVFoundation만 쓰며 서드파티 코드가 없습니다.

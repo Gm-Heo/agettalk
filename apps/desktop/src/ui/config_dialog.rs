@@ -19,9 +19,9 @@ use admin_view::app::AppVm;
 use admin_view::config::{ConfigDialog, Expect, Zeroizing};
 use admin_view::text;
 use eframe::egui::text_edit::TextEditState;
-use eframe::egui::{Button, Context, Id, Rect, RichText, TextEdit};
+use eframe::egui::{Context, Id, Rect, ScrollArea, TextEdit};
 
-use super::{Frame, Probe, UiAction, risky, shell};
+use super::{Frame, Probe, UiAction, risky, shell, theme};
 
 /// The id of input field `i` of the dialog with this serial.
 fn field_id(serial: u64, i: usize) -> Id {
@@ -61,12 +61,22 @@ pub fn draw(
         if risky::escape(ui) {
             frame.act(UiAction::CancelDialog);
         }
-        for line in dialog.lines() {
-            ui.label(line);
-        }
+        // The warnings (a loosening, trusted keys that go too, same-network access) are never
+        // scrolled out of sight: they come first, outside the scroll area.
+        let top = ui.cursor().min.y;
         for line in dialog.warnings() {
-            ui.label(RichText::new(line).strong());
+            ui.label(theme::attention(ui, line).strong());
         }
+        let warnings_height = ui.cursor().min.y - top;
+        // Long change lists scroll inside the dialog, so that the fields and buttons stay in
+        // the window even at its smallest size.
+        ScrollArea::vertical()
+            .max_height((content.height() - 240.0 - warnings_height).max(60.0))
+            .show(ui, |ui| {
+                for line in dialog.lines() {
+                    ui.label(line);
+                }
+            });
         for (i, prompt) in dialog.prompts().iter().enumerate() {
             ui.label(prompt.label);
             let before = dialog.typed(i);
@@ -90,11 +100,11 @@ pub fn draw(
         }
         let locked = dialog.loosens() && vm.config_locked();
         if locked {
-            ui.label(RichText::new(text::CONFIG_LOCKED_NOTE).strong());
+            ui.label(theme::attention(ui, text::CONFIG_LOCKED_NOTE).strong());
         }
-        ui.weak(text::DIALOG_KEYS);
+        theme::caption(ui, text::DIALOG_KEYS);
         ui.horizontal(|ui| {
-            let cancel = ui.add(Button::new(text::CANCEL));
+            let cancel = ui.add(theme::button(text::CANCEL));
             frame.probe(Probe::ConfigCancel, &cancel);
             if risky::clicked(ui, &cancel) {
                 frame.act(UiAction::CancelDialog);
@@ -104,7 +114,7 @@ pub fn draw(
                 && dialog.armed(now)
                 && !locked
                 && vm.allowed(UserAction::ConfigChange, now);
-            let confirm = ui.add_enabled(enabled, Button::new(dialog.confirm_label()));
+            let confirm = ui.add_enabled(enabled, theme::primary(ui, dialog.confirm_label()));
             frame.probe(Probe::ConfigConfirm, &confirm);
             if risky::clicked(ui, &confirm) {
                 frame.act(UiAction::ConfirmConfig);

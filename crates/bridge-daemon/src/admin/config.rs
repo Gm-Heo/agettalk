@@ -11,8 +11,9 @@ use bridge_admin::proto::{
     AlgorithmName, ApprovalKeyRef, ApprovalKeyStatus, ApprovalKeyView, ApprovalKeysPage,
     AuthMethod as WireAuth, Bounded, CommandResult, ConfigDone, ConfigSave, ConfigSaved,
     DbChannelBinding as WireBinding, DbDialect as WireDialect, DbName, DeviceId, DisplayName,
-    EndpointRef, EnvLabel as WireEnv, ErrorBody, ErrorCode, Fingerprint, HostKeyView, HostKeysPage,
-    LogPath, NotStarted, NotStartedReason, OkResult, PROFILES_PAGE_MAX, ProfileId, ProfileKind,
+    Empty, EndpointRef, EnvLabel as WireEnv, ErrorBody, ErrorCode, Fingerprint, HostKeyView,
+    HostKeysPage, LAN_CANDIDATES_MAX, LanAddress, LogPath, NetworkRunning, NetworkSpec,
+    NetworkView, NotStarted, NotStartedReason, OkResult, PROFILES_PAGE_MAX, ProfileId, ProfileKind,
     ProfileRef, ProfileSpec as WireSpec, ProfileView, ProfilesList, ProfilesPage, RemoteHost,
     RemoteUser, RoomId, RoomRef, RoomView, RoomsPage, Sha256Hex, SshFingerprint, SshKeyId,
     SshKeyRef, SshKeyView, SshKeysPage, TlsAnchor, TunnelSpec, UnixTime,
@@ -381,6 +382,7 @@ pub(super) fn profile_input(w: &WireSpec) -> Result<ProfileInput, ChangeError> {
 /// A refused or failed change as its wire result.
 pub(super) fn change_error(e: &ChangeError) -> CommandResult {
     let code = match e {
+        ChangeError::InvalidSetting => ErrorCode::InvalidSetting,
         ChangeError::InvalidProfile => ErrorCode::InvalidProfile,
         ChangeError::ForbiddenTarget => ErrorCode::ForbiddenTarget,
         ChangeError::NotFound => ErrorCode::ItemNotFound,
@@ -458,6 +460,120 @@ pub(super) fn change_done(done: &ChangeDone) -> CommandResult {
     CommandResult::Ok(OkResult::ConfigSaved(ConfigSaved { change, save }))
 }
 
+// ------------------------------------------------------------------ network, permissions
+
+/// The wire spec as the stored settings. Its values are checked by the daemon
+/// (`config::saved_ok`), not here.
+fn network_settings(s: &NetworkSpec) -> bridge_storage::network::NetworkSettings {
+    bridge_storage::network::NetworkSettings {
+        server_name: s.server_name.as_ref().map(|n| n.as_str().to_owned()),
+        lan_access: s.lan_access,
+        lan_address: s.lan_address.as_ref().map(|a| a.as_str().to_owned()),
+        service_port: s.service_port,
+        pairing_port: s.pairing_port,
+    }
+}
+
+/// The stored settings as their wire form. `None` if a value can't be sent.
+fn network_spec(s: &bridge_storage::network::NetworkSettings) -> Option<NetworkSpec> {
+    Some(NetworkSpec {
+        server_name: opt(s.server_name.as_deref(), |n| DisplayName::new(n).ok())?,
+        lan_access: s.lan_access,
+        lan_address: opt(s.lan_address.as_deref(), |a| LanAddress::new(a).ok())?,
+        service_port: s.service_port,
+        pairing_port: s.pairing_port,
+    })
+}
+
+/// Whether the saved settings take a restart to apply: they differ from the ones this run
+/// started with, in any value (the server name too). A run that could not use what it read
+/// (refused, or not bindable) runs on the defaults, so whatever is saved differs from what runs.
+/// Never for a run on addresses from the command line, which doesn't use them.
+fn restart_needed(info: &crate::bridge::NetworkInfo) -> bool {
+    use crate::config::NetworkStatus;
+    match info.running {
+        NetworkStatus::NotUsed => false,
+        NetworkStatus::Refused | NetworkStatus::BindFailed => true,
+        NetworkStatus::LoopbackOnly | NetworkStatus::Lan(_) | NetworkStatus::AddressMissing(_) => {
+            info.saved != info.started
+        }
+    }
+}
+
+/// `networkGet`: the saved settings, this PC's private addresses now, and what runs.
+pub(super) fn network(bridge: &BridgeHandle) -> CommandResult {
+    use crate::config::NetworkStatus;
+    let (info, service_port, pairing_port) = bridge.network_info();
+    let address = |ip: std::net::IpAddr| LanAddress::new(ip.to_string()).ok();
+    let running = match info.running {
+        NetworkStatus::NotUsed => Some(NetworkRunning::NotUsed(Empty {})),
+        NetworkStatus::LoopbackOnly => Some(NetworkRunning::LoopbackOnly(Empty {})),
+        NetworkStatus::Refused => Some(NetworkRunning::Refused(Empty {})),
+        NetworkStatus::BindFailed => Some(NetworkRunning::BindFailed(Empty {})),
+        NetworkStatus::Lan(ip) => address(ip).map(NetworkRunning::Lan),
+        NetworkStatus::AddressMissing(ip) => address(ip).map(NetworkRunning::AddressMissing),
+    };
+    let candidates: Vec<LanAddress> = crate::netif::lan_addresses()
+        .into_iter()
+        .filter_map(address)
+        .take(LAN_CANDIDATES_MAX)
+        .collect();
+    let restart_needed = restart_needed(&info);
+    let (Some(saved), Some(running), Ok(candidates)) =
+        (network_spec(&info.saved), running, Bounded::new(candidates))
+    else {
+        return internal();
+    };
+    CommandResult::Ok(OkResult::Network(NetworkView {
+        saved,
+        candidates,
+        running,
+        service_port,
+        pairing_port,
+        restart_needed,
+    }))
+}
+
+/// `networkSet` and `devicePermissionSet`, answered once on disk or refused. `None`: another
+/// command.
+pub(super) fn settings_change(
+    bridge: &BridgeHandle,
+    cmd: &bridge_admin::proto::Command,
+) -> Option<std::pin::Pin<Box<dyn Future<Output = CommandResult> + Send>>> {
+    use bridge_admin::proto::Command;
+    let saved = |behind: bool, change: ConfigDone| {
+        let save = if behind {
+            ConfigSave::SavedRollbackProtectionBehind
+        } else {
+            ConfigSave::Saved
+        };
+        CommandResult::Ok(OkResult::ConfigSaved(ConfigSaved { change, save }))
+    };
+    match cmd {
+        Command::NetworkSet(spec) => {
+            let task = bridge.network_set(network_settings(spec));
+            let spec = spec.clone();
+            Some(Box::pin(async move {
+                match task.await {
+                    Ok(behind) => saved(behind, ConfigDone::NetworkSaved(spec)),
+                    Err(e) => change_error(&e),
+                }
+            }))
+        }
+        Command::DevicePermissionSet(p) => {
+            let task = bridge.device_permission_set(&p.device_id.to_string(), p.granted);
+            let p = p.clone();
+            Some(Box::pin(async move {
+                match task.await {
+                    Ok(behind) => saved(behind, ConfigDone::DevicePermissionSet(p)),
+                    Err(e) => change_error(&e),
+                }
+            }))
+        }
+        _ => None,
+    }
+}
+
 /// The daemon's request for a configuration command. `Err`: refused before anything started
 /// (the wire values break a rule). `None`: not a configuration change.
 pub(super) fn change_request(
@@ -501,4 +617,67 @@ pub(super) fn change_request(
         }),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::restart_needed;
+    use crate::bridge::NetworkInfo;
+    use crate::config::NetworkStatus;
+    use bridge_storage::network::NetworkSettings;
+
+    /// M2: every saved value counts against the ones the run started with, the name too.
+    #[test]
+    fn restart_needed_compares_every_saved_value_with_the_started_ones() {
+        let started = NetworkSettings {
+            server_name: Some("거실 PC".into()),
+            lan_access: true,
+            lan_address: Some("192.168.0.10".into()),
+            service_port: 28443,
+            pairing_port: 28444,
+        };
+        let ip = "192.168.0.10".parse().unwrap();
+        let info = |saved: NetworkSettings, running| NetworkInfo {
+            saved,
+            started: started.clone(),
+            running,
+        };
+        assert!(!restart_needed(&info(
+            started.clone(),
+            NetworkStatus::Lan(ip)
+        )));
+        let renamed = NetworkSettings {
+            server_name: Some("서재".into()),
+            ..started.clone()
+        };
+        assert!(restart_needed(&info(
+            renamed.clone(),
+            NetworkStatus::Lan(ip)
+        )));
+        let default_name = NetworkSettings {
+            server_name: None,
+            ..started.clone()
+        };
+        assert!(restart_needed(&info(default_name, NetworkStatus::Lan(ip))));
+        let off = NetworkSettings {
+            lan_access: false,
+            ..started.clone()
+        };
+        assert!(restart_needed(&info(off.clone(), NetworkStatus::Lan(ip))));
+        let moved = NetworkSettings {
+            pairing_port: 28445,
+            ..started.clone()
+        };
+        assert!(restart_needed(&info(moved, NetworkStatus::Lan(ip))));
+        // The address is gone: a restart alone changes nothing.
+        let missing = NetworkStatus::AddressMissing(ip);
+        assert!(!restart_needed(&info(started.clone(), missing)));
+        assert!(restart_needed(&info(off, missing)));
+        // Running on the defaults: whatever is saved differs.
+        for running in [NetworkStatus::Refused, NetworkStatus::BindFailed] {
+            assert!(restart_needed(&info(started.clone(), running)));
+        }
+        // Addresses from the command line: the saved settings aren't used.
+        assert!(!restart_needed(&info(renamed, NetworkStatus::NotUsed)));
+    }
 }

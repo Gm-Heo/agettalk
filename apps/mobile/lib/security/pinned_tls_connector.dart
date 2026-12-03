@@ -5,9 +5,9 @@
 /// - **Android: 구현됨, 실기기 미검증** (ADR-0005). TLS 는 네이티브(`MtlsWebSocket.kt`,
 ///   OkHttp + 플랫폼 Conscrypt)가 처리한다. 커스텀 `X509KeyManager` 가 Keystore 키 핸들을
 ///   쓰므로 개인키는 네이티브 프로세스 메모리로도, Dart 로도 나오지 않는다.
-/// - **iOS 및 기타 플랫폼: 미구현.** `platform.unsupported` 로 실패한다. 계획: Secure
-///   Enclave `SecKey` → `SecIdentity` → `URLSessionWebSocketTask` (서버 trust 챌린지에서
-///   SPKI pin 검증).
+/// - **iOS: 구현됨, 미검증 (Mac 빌드 필요).** `MtlsWebSocket.swift`: Secure Enclave `SecKey` →
+///   `SecIdentity` → `URLSessionWebSocketTask` (서버 trust 챌린지에서 SPKI pin 검증).
+/// - **기타 플랫폼: 없음.** `platform.unsupported` 로 실패한다.
 ///
 /// Dart `SecurityContext.usePrivateKeyBytes` 는 개인키 바이트가 필요해 하드웨어 키와 함께
 /// 쓸 수 없다. 소프트웨어 키나 검증 생략으로 대체하는 경로는 없다.

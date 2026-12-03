@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 
 import '../../protocol/rooms.dart';
 import '../room_text.dart';
+import '../theme.dart';
 import 'safe_cli_text.dart';
 
 /// 폴더 [name] 의 절대 경로. 공백이 있으면 조회 문형에 넣을 수 없으므로 null.
@@ -38,13 +39,14 @@ class SftpListView extends StatefulWidget {
 }
 
 class _SftpListViewState extends State<SftpListView> {
-  static const double _rowExtent = 64;
+  static const double _rowExtent = 60;
   bool _showHidden = false;
 
   @override
   Widget build(BuildContext context) {
     final l = widget.listing;
     final theme = Theme.of(context);
+    final p = AppPalette.of(context);
     final hiddenCount = l.entries.where((e) => e.name.startsWith('.')).length;
     final entries = [
       for (final e in l.entries)
@@ -56,18 +58,22 @@ class _SftpListViewState extends State<SftpListView> {
       });
     return Container(
       key: const ValueKey('sftp-list'),
-      margin: const EdgeInsets.only(top: 6),
+      margin: const EdgeInsets.only(top: Space.x2),
+      clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
-        border: Border.all(color: theme.colorScheme.outlineVariant),
-        borderRadius: BorderRadius.circular(6),
+        color: p.surfaceAlt,
+        border: Border.all(color: p.border),
+        borderRadius: BorderRadius.circular(Radii.control),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(8, 4, 4, 0),
+            padding: const EdgeInsets.fromLTRB(Space.x3, Space.x2, Space.x2, Space.x2),
             child: Row(
               children: [
+                Icon(Icons.folder_open_outlined, size: 16, color: p.textMuted),
+                const SizedBox(width: 6),
                 Expanded(
                   child: PlainRemoteText(
                     'SFTP 경로 ${l.path} · ${l.entries.length}개',
@@ -78,33 +84,47 @@ class _SftpListViewState extends State<SftpListView> {
                   key: const ValueKey('sftp-hidden-toggle'),
                   label: Text('숨김 파일 $hiddenCount'),
                   selected: _showHidden,
+                  visualDensity: VisualDensity.compact,
                   onSelected: (v) => setState(() => _showHidden = v),
                 ),
               ],
             ),
           ),
+          Divider(height: 1, color: p.border),
           // 최대 2,000개: 보이는 줄만 만든다(높이 고정, 목록 안에서 스크롤).
           if (entries.isNotEmpty)
             SizedBox(
               height: _rowExtent * (entries.length < 8 ? entries.length : 8),
-              child: ListView.builder(
-                key: const ValueKey('sftp-entries'),
-                itemExtent: _rowExtent,
-                itemCount: entries.length,
-                itemBuilder: (context, i) => _row(context, entries[i]),
+              // ListTile 의 눌림 효과가 위의 색 상자에 가리지 않게 한다.
+              child: Material(
+                type: MaterialType.transparency,
+                child: ListView.builder(
+                  key: const ValueKey('sftp-entries'),
+                  itemExtent: _rowExtent,
+                  itemCount: entries.length,
+                  itemBuilder: (context, i) => _row(context, entries[i]),
+                ),
               ),
             ),
           if (entries.isEmpty)
-            const Padding(
-              padding: EdgeInsets.all(8),
-              child: Text('표시할 항목이 없습니다'),
+            Padding(
+              padding: const EdgeInsets.all(Space.x3),
+              child: Text('표시할 항목이 없습니다', style: theme.textTheme.bodySmall),
             ),
           if (l.truncated)
             Container(
               key: const ValueKey('sftp-truncated'),
-              color: theme.colorScheme.errorContainer,
-              padding: const EdgeInsets.all(6),
-              child: const Text('목록이 2,000개에서 잘렸습니다. 나머지는 표시하지 않습니다.'),
+              decoration: BoxDecoration(
+                color: p.dangerSoft,
+                border: Border(top: BorderSide(color: p.softBorder(p.danger))),
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x2),
+              child: Text(
+                '목록이 2,000개에서 잘렸습니다. 나머지는 표시하지 않습니다.',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onErrorContainer,
+                ),
+              ),
             ),
         ],
       ),
@@ -112,6 +132,7 @@ class _SftpListViewState extends State<SftpListView> {
   }
 
   Widget _row(BuildContext context, SftpEntry e) {
+    final p = AppPalette.of(context);
     final isDir = e.kind == SftpEntryKind.dir;
     final path = isDir ? childPath(widget.listing.path, e.name) : null;
     final open = widget.onOpenDir;
@@ -120,18 +141,34 @@ class _SftpListViewState extends State<SftpListView> {
       if (e.size != null && !isDir) formatBytes(e.size!),
       if (e.mtime != null) formatMtime(e.mtime!),
     ].join(' · ');
+    final canOpen = isDir && path != null;
     return ListTile(
       key: ValueKey('sftp-entry-${e.name}'),
       dense: true,
-      leading: Icon(switch (e.kind) {
-        SftpEntryKind.dir => Icons.folder,
-        SftpEntryKind.file => Icons.description_outlined,
-        SftpEntryKind.symlink => Icons.link,
-        SftpEntryKind.other => Icons.help_outline,
-      }),
+      shape: const RoundedRectangleBorder(),
+      contentPadding: const EdgeInsets.symmetric(horizontal: Space.x3),
+      leading: Container(
+        width: 32,
+        height: 32,
+        decoration: BoxDecoration(
+          color: isDir ? p.accentSoft : p.surface,
+          borderRadius: BorderRadius.circular(Radii.chip),
+          border: Border.all(color: isDir ? p.softBorder(p.accent) : p.border),
+        ),
+        child: Icon(
+          switch (e.kind) {
+            SftpEntryKind.dir => Icons.folder_outlined,
+            SftpEntryKind.file => Icons.description_outlined,
+            SftpEntryKind.symlink => Icons.link,
+            SftpEntryKind.other => Icons.help_outline,
+          },
+          size: 18,
+          color: isDir ? p.accent : p.textMuted,
+        ),
+      ),
       title: PlainRemoteText(
         e.name,
-        style: const TextStyle(fontFamily: 'monospace'),
+        style: Theme.of(context).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
         maxLines: 1,
       ),
       subtitle: Text(
@@ -139,9 +176,9 @@ class _SftpListViewState extends State<SftpListView> {
         overflow: TextOverflow.ellipsis,
         isDir && path == null ? '$details · 이름에 공백이 있어 열 수 없음' : details,
       ),
-      trailing: isDir && path != null ? const Icon(Icons.chevron_right) : null,
+      trailing: canOpen ? Icon(Icons.chevron_right, color: p.textMuted) : null,
       // 폴더만 조회. 파일·링크·기타는 누를 수 없다(실행·열기 없음).
-      onTap: isDir && path != null && open != null ? () => open(path) : null,
+      onTap: canOpen && open != null ? () => open(path) : null,
     );
   }
 }

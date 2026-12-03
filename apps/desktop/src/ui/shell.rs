@@ -16,7 +16,7 @@
 
 use std::time::Instant;
 
-use admin_view::actions::{ConnState, Link};
+use admin_view::actions::{ConnState, Link, UserAction};
 use admin_view::app::{AppVm, LockResultView, Notice};
 use admin_view::config::ConfigScreen;
 use admin_view::convert::{LockNotConfirmed, LockOutcome};
@@ -24,11 +24,12 @@ use admin_view::status::LockLine;
 use admin_view::text;
 use bridge_admin::transport::NothingThisTime;
 use eframe::egui::{
-    self, Align2, Color32, Id, Key, Modifiers, Panel, Rect, RichText, ScrollArea, Ui, Vec2,
+    self, Align2, Color32, CornerRadius, Frame, Id, Key, Margin, Modifiers, Panel, Rect, RichText,
+    ScrollArea, Stroke, Ui, Vec2,
 };
 
 use crate::fonts::Lang;
-use crate::ui::english;
+use crate::ui::{english, theme};
 
 /// The left menu (section 3). The first seven have Ctrl+1 to Ctrl+7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,7 @@ pub enum Screen {
     Shutdown,
     Warnings,
     Help,
+    Network,
     Profiles,
     SshKeys,
     HostKeys,
@@ -48,7 +50,7 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub const ALL: [Screen; 12] = [
+    pub const ALL: [Screen; 13] = [
         Screen::Status,
         Screen::Devices,
         Screen::Pairing,
@@ -56,6 +58,7 @@ impl Screen {
         Screen::Shutdown,
         Screen::Warnings,
         Screen::Help,
+        Screen::Network,
         Screen::Profiles,
         Screen::SshKeys,
         Screen::HostKeys,
@@ -83,6 +86,7 @@ impl Screen {
             Screen::Shutdown => ("종료", "종료"),
             Screen::Warnings => ("경고", "경고"),
             Screen::Help => ("도움말·복구", "도움말"),
+            Screen::Network => ("네트워크", "네트워크"),
             Screen::Profiles => ("접속 프로필", "프로필"),
             Screen::SshKeys => ("SSH 키", "SSH"),
             Screen::HostKeys => ("호스트 키", "호스트"),
@@ -100,6 +104,7 @@ impl Screen {
             Screen::Shutdown => "Shutdown",
             Screen::Warnings => "Warnings",
             Screen::Help => "Help",
+            Screen::Network => "Network",
             Screen::Profiles => "Profiles",
             Screen::SshKeys => "SSH keys",
             Screen::HostKeys => "Host keys",
@@ -116,6 +121,7 @@ impl Screen {
             Screen::HostKeys => Some(ConfigScreen::HostKeys),
             Screen::ApprovalKeys => Some(ConfigScreen::ApprovalKeys),
             Screen::Rooms => Some(ConfigScreen::Rooms),
+            Screen::Network => Some(ConfigScreen::Network),
             Screen::Status
             | Screen::Devices
             | Screen::Pairing
@@ -127,7 +133,7 @@ impl Screen {
     }
 
     fn config(self) -> bool {
-        self.config_screen().is_some()
+        self != Screen::Network && self.config_screen().is_some()
     }
 }
 
@@ -153,6 +159,23 @@ pub struct ShellView<'a> {
     /// Why this GUI can't send anything at all (no process token, no data folder), for the
     /// lock result. `None` when it can.
     pub no_target: Option<&'a str>,
+    /// Starting the Bridge from here (section 5, option B).
+    pub start: StartView,
+}
+
+/// What the banner shows about starting the Bridge.
+#[derive(Debug, Default)]
+pub struct StartView {
+    /// This GUI may start one at all (a folder, a process that the admin channel accepts).
+    pub available: bool,
+    /// No start is on its way and no child started here runs.
+    pub can_start: bool,
+    /// Why it may not start one at all (the hover of the disabled button).
+    pub unavailable: Option<&'static str>,
+    /// What happened to the last start: (text, needs attention).
+    pub lines: Vec<(String, bool)>,
+    /// The result of the last start can be closed.
+    pub dismissable: bool,
 }
 
 /// What the owner did in this frame. The app turns it into view-model calls.
@@ -172,26 +195,27 @@ pub struct ShellOutput {
     /// The owner went from the pairing screen to another one.
     pub left_pairing: bool,
     pub dismiss_notice: bool,
+    /// The owner closed the result of the last start.
+    pub dismiss_start: bool,
+    /// The owner pressed "Bridge 시작" in this frame.
+    pub start_bridge: bool,
+    /// Where "Bridge 시작" was drawn and whether it was enabled, if it was.
+    pub start_button: Option<(Rect, bool)>,
 }
 
 /// Colours that never mean "safe": no green (section 7). Shapes and words carry the meaning.
+/// ■ 차단됨 is the accent (blue), as in section 7.
 fn locked_color(ui: &Ui) -> Color32 {
-    if ui.visuals().dark_mode {
-        Color32::from_rgb(0x8F, 0xB8, 0xFF)
-    } else {
-        Color32::from_rgb(0x1F, 0x4E, 0xA8)
-    }
+    theme::palette(ui).accent
 }
 
 fn warning_color(ui: &Ui) -> Color32 {
-    if ui.visuals().dark_mode {
-        Color32::from_rgb(0xFF, 0xB8, 0x6B)
-    } else {
-        Color32::from_rgb(0x9A, 0x48, 0x00)
-    }
+    theme::palette(ui).warning
 }
 
-const LOCK_FILL: Color32 = Color32::from_rgb(0x1F, 0x4E, 0xA8);
+/// The menu's width: the short names below 800 px (section 7).
+const MENU_WIDTH: f32 = 176.0;
+const MENU_WIDTH_SHORT: f32 = 112.0;
 
 /// Takes every Ctrl+Shift+L key event of this frame, so that no widget sees one. Returns
 /// whether one of them was a real press: the repeats of a held key never count.
@@ -242,76 +266,96 @@ pub fn draw(
     let warning_count = vm.warnings(now).len();
 
     // The global bar: outside the scroll area and every dialog.
-    let bar = Panel::top("global-bar").resizable(false).show(ui, |ui| {
-        ui.add_space(4.0);
-        let mut lock_response = None;
-        ui.horizontal(|ui| {
-            let label = match view.lang {
-                Lang::Korean => text::LOCK_BUTTON,
-                Lang::English => english::LOCK_BUTTON,
-            };
-            let button = egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
-                .fill(LOCK_FILL)
-                .min_size(Vec2::new(0.0, 32.0));
-            // No `add_enabled`: the lock has no disabled state.
-            let response = ui.add(button);
-            lock_response = Some(response);
-            ui.vertical(|ui| {
-                let (line, color) = lock_line(ui, &status.lock, view.lang);
-                ui.label(RichText::new(line).color(color));
-                let shown = vm.lock_result(now);
-                if let Some(result) = lock_result(shown, view.lang) {
-                    let age = vm.lock_result_age(now);
-                    let old = age.is_some_and(|a| a.old);
-                    let result = if old {
-                        RichText::new(result).weak()
-                    } else {
-                        RichText::new(result)
-                    };
-                    ui.label(result);
-                    if view.lang == Lang::Korean {
-                        if let (Some(reason), LockResultView::Outcome(outcome)) =
-                            (view.no_target, shown)
-                            && not_sent_here(&outcome)
-                        {
-                            ui.label(text::lock_not_sent_here(reason));
-                        }
-                        if let Some(age) = age {
-                            ui.weak(text::lock_result_age(age));
+    let bar_frame = Frame::new()
+        .fill(theme::palette(ui).bg)
+        .inner_margin(Margin::symmetric(theme::SCREEN_MARGIN, 12));
+    let bar = Panel::top("global-bar")
+        .resizable(false)
+        .frame(bar_frame)
+        .show(ui, |ui| {
+            let mut lock_response = None;
+            ui.horizontal(|ui| {
+                let label = match view.lang {
+                    Lang::Korean => text::LOCK_BUTTON,
+                    Lang::English => english::LOCK_BUTTON,
+                };
+                let p = theme::palette(ui);
+                // Solid, the one accent: the most visible control of the window.
+                let button = egui::Button::new(RichText::new(label).strong().color(p.on_accent))
+                    .fill(p.accent)
+                    .stroke(Stroke::new(1.0, p.accent))
+                    .corner_radius(CornerRadius::same(theme::CONTROL_RADIUS))
+                    .min_size(Vec2::new(0.0, 40.0));
+                // No `add_enabled`: the lock has no disabled state.
+                let response = ui.add(button);
+                lock_response = Some(response);
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let shown = vm.lock_result(now);
+                    if matches!(shown, LockResultView::None) {
+                        // One line only: level with the button's text.
+                        ui.add_space(10.0);
+                    }
+                    let (line, color) = lock_line(ui, &status.lock, view.lang);
+                    ui.label(RichText::new(line).color(color).strong());
+                    if let Some(result) = lock_result(shown, view.lang) {
+                        let age = vm.lock_result_age(now);
+                        let old = age.is_some_and(|a| a.old);
+                        let result = if old {
+                            RichText::new(result).weak()
+                        } else {
+                            RichText::new(result)
+                        };
+                        ui.label(result);
+                        if view.lang == Lang::Korean {
+                            if let (Some(reason), LockResultView::Outcome(outcome)) =
+                                (view.no_target, shown)
+                                && not_sent_here(&outcome)
+                            {
+                                ui.label(text::lock_not_sent_here(reason));
+                            }
+                            if let Some(age) = age {
+                                ui.weak(text::lock_result_age(age));
+                            }
                         }
                     }
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let age = status.read_at.map(|at| now.saturating_duration_since(at));
+                let (dot, filled) = conn_dot(ui, conn);
+                theme::dot(ui, dot, filled);
+                let muted = theme::palette(ui).muted;
+                let small = |s: &str| RichText::new(s).small().color(muted);
+                match view.lang {
+                    Lang::Korean => {
+                        ui.label(RichText::new(text::conn_state(conn)).small());
+                        ui.label(small("·"));
+                        ui.label(small(&text::freshness(status.freshness, age)));
+                        ui.label(small("·"));
+                        ui.label(small(&text::channel_line(vm.channel(now).as_ref())));
+                    }
+                    Lang::English => {
+                        ui.label(RichText::new(english::conn_state(conn)).small());
+                    }
+                }
+                ui.label(small("·"));
+                let warnings = match view.lang {
+                    Lang::Korean => format!("▲ 경고 {warning_count}"),
+                    Lang::English => english::warnings(warning_count),
+                };
+                if ui
+                    .link(RichText::new(warnings).small().color(warning_color(ui)))
+                    .clicked()
+                {
+                    state.screen = Screen::Warnings;
                 }
             });
+            lock_response
         });
-        ui.horizontal_wrapped(|ui| {
-            let age = status.read_at.map(|at| now.saturating_duration_since(at));
-            match view.lang {
-                Lang::Korean => {
-                    ui.label(text::conn_state(conn));
-                    ui.label("·");
-                    ui.label(text::freshness(status.freshness, age));
-                    ui.label("·");
-                    ui.label(text::channel_line(vm.channel(now).as_ref()));
-                }
-                Lang::English => {
-                    ui.label(english::conn_state(conn));
-                }
-            }
-            ui.label("·");
-            let warnings = match view.lang {
-                Lang::Korean => format!("▲ 경고 {warning_count}"),
-                Lang::English => english::warnings(warning_count),
-            };
-            if ui
-                .link(RichText::new(warnings).color(warning_color(ui)))
-                .clicked()
-            {
-                state.screen = Screen::Warnings;
-            }
-        });
-        ui.add_space(2.0);
-        lock_response
-    });
     let lock = bar.inner;
     let lock_clicked = lock.as_ref().is_some_and(|r| r.clicked());
     // Right after the bar, before anything else is drawn. One send per frame at most.
@@ -321,11 +365,32 @@ pub fn draw(
     let lock_enabled = lock.as_ref().is_some_and(|r| r.enabled());
     let lock_rect = lock.as_ref().map_or(Rect::NOTHING, |r| r.rect);
 
-    let dismiss_notice = banner(ui, vm, view, conn, now);
+    let banner = banner(ui, vm, view, conn, now);
+    foot(ui, view);
     menu(ui, state, view, warning_count);
 
-    let content = egui::CentralPanel::default().show(ui, |ui| {
-        ScrollArea::vertical().show(ui, |ui| content(ui, state.screen, view, screens));
+    let frame = Frame::new()
+        .fill(theme::palette(ui).bg)
+        .inner_margin(Margin {
+            left: theme::SCREEN_MARGIN,
+            right: theme::SCREEN_MARGIN - 8,
+            top: 16,
+            bottom: 0,
+        });
+    let content = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Room for the scroll bar, so that it never covers a card's border.
+                Frame::new()
+                    .inner_margin(Margin {
+                        left: 0,
+                        right: 8,
+                        top: 0,
+                        bottom: 16,
+                    })
+                    .show(ui, |ui| content(ui, state.screen, view, screens));
+            });
         ui.max_rect()
     });
 
@@ -335,7 +400,10 @@ pub fn draw(
         lock_rect,
         content_rect: content.inner,
         left_pairing: before == Screen::Pairing && state.screen != Screen::Pairing,
-        dismiss_notice,
+        dismiss_notice: banner.dismiss_notice,
+        dismiss_start: banner.dismiss_start,
+        start_bridge: banner.start,
+        start_button: banner.button,
     }
 }
 
@@ -351,6 +419,20 @@ fn lock_line(ui: &Ui, line: &LockLine, lang: Lang) -> (String, Color32) {
         Lang::English => english::lock_line(line),
     };
     (text, color)
+}
+
+/// The dot before the connection words: filled when connected, hollow when not known, the
+/// warning or danger colour when something is off. The words say it all the same.
+fn conn_dot(ui: &Ui, conn: ConnState) -> (Color32, bool) {
+    let p = theme::palette(ui);
+    match conn {
+        ConnState::Connected => (p.accent, true),
+        ConnState::Starting | ConnState::DisconnectedOrStale => (p.muted, false),
+        ConnState::ShuttingDown | ConnState::VersionMismatch | ConnState::ModeUnknown => {
+            (p.warning, true)
+        }
+        ConnState::UntrustedServer => (p.danger, true),
+    }
 }
 
 /// The press wrote nothing at all.
@@ -381,8 +463,8 @@ fn lock_result(view: LockResultView, lang: Lang) -> Option<String> {
 }
 
 /// The connection banner (section 3.10), start problems and notices. Returns whether the owner
-/// closed the notice.
-fn banner(ui: &mut Ui, vm: &AppVm, view: &ShellView<'_>, conn: ConnState, now: Instant) -> bool {
+/// closed the notice, and whether they pressed "Bridge 시작".
+fn banner(ui: &mut Ui, vm: &AppVm, view: &ShellView<'_>, conn: ConnState, now: Instant) -> Banner {
     let status = vm.status(now);
     let mut lines: Vec<String> = view.notes.to_vec();
     let korean = view.lang == Lang::Korean;
@@ -433,75 +515,176 @@ fn banner(ui: &mut Ui, vm: &AppVm, view: &ShellView<'_>, conn: ConnState, now: I
         (Notice::DialogClosed(why), _) => text::dialog_closed(why).to_owned(),
         (Notice::ForceClosed(why), _) => text::force_closed(why).to_owned(),
     });
-    let start_bridge = korean && conn == ConnState::DisconnectedOrStale;
-    if lines.is_empty() && notice.is_none() && !start_bridge {
-        return false;
+    let start_row = korean && conn == ConnState::DisconnectedOrStale;
+    let start_lines: &[(String, bool)] = if korean { &view.start.lines } else { &[] };
+    if lines.is_empty() && notice.is_none() && !start_row && start_lines.is_empty() {
+        return Banner::default();
     }
-    let mut dismiss = false;
-    Panel::top("banner").resizable(false).show(ui, |ui| {
-        ui.add_space(2.0);
-        for line in &lines {
-            ui.label(RichText::new(line).color(warning_color(ui)));
-        }
-        if let Some(notice) = &notice {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(notice).strong());
-                if ui.button("닫기").clicked() {
-                    dismiss = true;
-                }
-            });
-        }
-        if start_bridge {
-            // Section 5, option A: the GUI only attaches to a running Bridge for now.
-            ui.horizontal_wrapped(|ui| {
-                ui.add_enabled(false, egui::Button::new("Bridge 시작"))
-                    .on_disabled_hover_text(text::NOT_YET_AVAILABLE);
-                ui.label(format!(
-                    "{} — 명령줄이나 콘솔에서 Bridge를 시작하세요. 시작되면 이 창이 연결합니다.",
-                    text::NOT_YET_AVAILABLE
-                ));
-            });
-        }
-        ui.add_space(2.0);
-    });
-    dismiss
+    let mut out = Banner::default();
+    // The lines scroll inside a capped height, so that a long start result or many notes
+    // never push a dialog (which stays inside the content area) off the smallest window.
+    let cap = (ui.ctx().content_rect().height() * 0.15).clamp(48.0, 180.0);
+    let outer = Frame::new()
+        .fill(theme::palette(ui).bg)
+        .inner_margin(Margin {
+            left: theme::SCREEN_MARGIN,
+            right: theme::SCREEN_MARGIN,
+            top: 12,
+            bottom: 12,
+        });
+    Panel::top("banner")
+        .resizable(false)
+        .frame(outer)
+        .show_separator_line(true)
+        .show(ui, |ui| {
+            let p = *theme::palette(ui);
+            Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.warning))
+                .corner_radius(CornerRadius::same(theme::CONTROL_RADIUS))
+                .inner_margin(Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ScrollArea::vertical()
+                        .id_salt("banner-lines")
+                        .max_height(cap)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            for line in &lines {
+                                ui.label(RichText::new(line).color(p.warning));
+                            }
+                            if let Some(notice) = &notice {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(notice).strong());
+                                    if ui.button("닫기").clicked() {
+                                        out.dismiss_notice = true;
+                                    }
+                                });
+                            }
+                            for (line, attention) in start_lines {
+                                let color = if *attention { p.warning } else { p.text };
+                                ui.label(RichText::new(line).color(color));
+                            }
+                        });
+                    let dismissable = korean && view.start.dismissable;
+                    if dismissable && !start_row && ui.button(text::START_DISMISS).clicked() {
+                        out.dismiss_start = true;
+                    }
+                    if start_row {
+                        // Section 5, option B: only the owner's press starts it, never a timer.
+                        ui.horizontal_wrapped(|ui| {
+                            let enabled = view.start.available
+                                && view.start.can_start
+                                && vm.allowed(UserAction::StartBridge, now);
+                            let r = ui.add_enabled(enabled, theme::primary(ui, text::START_BUTTON));
+                            let r = match view.start.unavailable {
+                                Some(why) if !view.start.available => r.on_disabled_hover_text(why),
+                                _ => r,
+                            };
+                            out.start = r.clicked();
+                            out.button = Some((r.rect, r.enabled()));
+                            // On the same row: the banner stays as low as it can.
+                            if dismissable && ui.button(text::START_DISMISS).clicked() {
+                                out.dismiss_start = true;
+                            }
+                            ui.label(RichText::new(text::START_NOTE).color(p.muted));
+                        });
+                    }
+                });
+        });
+    out
+}
+
+/// What the banner reports of this frame.
+#[derive(Default)]
+struct Banner {
+    dismiss_notice: bool,
+    dismiss_start: bool,
+    start: bool,
+    button: Option<(Rect, bool)>,
 }
 
 fn menu(ui: &mut Ui, state: &mut ShellState, view: &ShellView<'_>, warning_count: usize) {
     let short = ui.ctx().content_rect().width() < 800.0;
-    Panel::left("menu").resizable(false).show(ui, |ui| {
-        ui.add_space(4.0);
-        let mut config_heading = false;
-        for screen in Screen::ALL {
-            if screen.config() && !config_heading {
-                config_heading = true;
-                ui.separator();
-                ui.weak(match view.lang {
-                    Lang::Korean => "─ SSH·DB ─",
-                    Lang::English => "- SSH/DB -",
+    let frame = Frame::new()
+        .fill(theme::palette(ui).bg)
+        .inner_margin(Margin::symmetric(12, 12));
+    Panel::left("menu")
+        .resizable(false)
+        .exact_size(if short { MENU_WIDTH_SHORT } else { MENU_WIDTH })
+        .frame(frame)
+        .show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt("menu-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut config_heading = false;
+                    for screen in Screen::ALL {
+                        if screen.config() && !config_heading {
+                            config_heading = true;
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(14.0);
+                                theme::caption(
+                                    ui,
+                                    match view.lang {
+                                        Lang::Korean => "SSH·DB",
+                                        Lang::English => "SSH/DB",
+                                    },
+                                );
+                            });
+                            ui.add_space(2.0);
+                        }
+                        let (full, abbreviated) = screen.names();
+                        let name = if short { abbreviated } else { full };
+                        let name = if screen == Screen::Warnings {
+                            format!("{name} ({warning_count})")
+                        } else {
+                            name.to_owned()
+                        };
+                        let name = match view.lang {
+                            Lang::Korean => name,
+                            Lang::English => screen.english_name().to_owned(),
+                        };
+                        if theme::nav_item(ui, state.screen == screen, &name).clicked() {
+                            state.screen = screen;
+                        }
+                    }
                 });
-            }
-            let (full, abbreviated) = screen.names();
-            let name = if short { abbreviated } else { full };
-            let name = if screen == Screen::Warnings {
-                format!("{name} ({warning_count})")
-            } else {
-                name.to_owned()
-            };
-            let name = match view.lang {
-                Lang::Korean => name,
-                Lang::English => screen.english_name().to_owned(),
-            };
-            if ui.selectable_label(state.screen == screen, name).clicked() {
-                state.screen = screen;
-            }
-        }
-        if view.lang == Lang::Korean {
-            ui.separator();
-            ui.weak(text::CLOSE_WINDOW);
-            ui.weak(text::LOGOFF_NOTE);
-        }
-    });
+        });
+}
+
+/// The strip under the menu and the screen: the theme choice, and that closing the window
+/// doesn't stop Bridge (and to stop it before logging off). Its own panel across the whole
+/// width, outside every scroll area, so that it is never cut off and is seen at the smallest
+/// window without scrolling.
+fn foot(ui: &mut Ui, view: &ShellView<'_>) {
+    let frame = Frame::new()
+        .fill(theme::palette(ui).bg)
+        .inner_margin(Margin::symmetric(12, 6));
+    Panel::bottom("foot")
+        .resizable(false)
+        .frame(frame)
+        .show_separator_line(true)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                theme::theme_choice(
+                    ui,
+                    match view.lang {
+                        Lang::Korean => ["시스템", "어둡게", "밝게"],
+                        Lang::English => ["System", "Dark", "Light"],
+                    },
+                );
+                if view.lang == Lang::Korean {
+                    ui.add_space(8.0);
+                    theme::caption(ui, format!("{} {}", text::CLOSE_WINDOW, text::LOGOFF_NOTE));
+                }
+            });
+        });
 }
 
 /// The selected screen, with its heading. Without the Korean font, only the English notice:
@@ -514,11 +697,14 @@ fn content(
 ) {
     match view.lang {
         Lang::English => {
-            ui.label(english::FONT_MISSING);
-            ui.label(english::NOT_AVAILABLE);
+            theme::card(ui, |ui| {
+                ui.label(theme::attention(ui, english::FONT_MISSING));
+                ui.label(english::NOT_AVAILABLE);
+            });
         }
         Lang::Korean => {
-            ui.heading(screen.names().0);
+            ui.label(RichText::new(screen.names().0).size(22.0).strong());
+            ui.add_space(theme::GAP);
             screens(ui, screen);
         }
     }
@@ -533,10 +719,15 @@ pub fn dialog<R>(
     title: &str,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
-    egui::Window::new(title)
+    // Wide enough for the safety texts to read as paragraphs, never wider than the content.
+    let width = (content.width() - 48.0).clamp(240.0, 560.0);
+    egui::Window::new(RichText::new(title).size(17.0).strong())
         .id(Id::unique(("agettalk-dialog", id)))
         .collapsible(false)
         .resizable(false)
+        .default_width(width)
+        .min_width(width)
+        .max_width(width)
         .constrain_to(content)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, add_contents)

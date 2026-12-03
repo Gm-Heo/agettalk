@@ -30,6 +30,29 @@ class MainActivity : FlutterActivity() {
         securityChannels?.onWindowFocusChanged(hasFocus)
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (securityChannels?.onRequestPermissionsResult(requestCode, grantResults) == true) return
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    override fun onStop() {
+        // A QR scan never outlives the screen: the camera is released and, on return, Flutter's
+        // lock screen is not hidden under the scanner.
+        securityChannels?.onStop()
+        super.onStop()
+    }
+
+    @Deprecated("Still called on Android 12L and older, and without back callbacks")
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (securityChannels?.onBackPressed() == true) return
+        super.onBackPressed()
+    }
+
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         securityChannels?.dispose()
         securityChannels = null

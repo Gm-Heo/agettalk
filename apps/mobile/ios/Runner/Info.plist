@@ -28,6 +28,8 @@
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>PC의 AGETTALK 화면에 표시된 페어링 QR 코드를 읽을 때만 카메라를 사용합니다. 사진이나 영상은 저장하지 않습니다.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>화면 잠금을 풀거나 원격 명령과 연결을 승인할 때 Face ID로 본인임을 확인합니다.</string>
 	<key>NSLocalNetworkUsageDescription</key>

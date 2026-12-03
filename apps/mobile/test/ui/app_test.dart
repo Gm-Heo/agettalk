@@ -1,4 +1,5 @@
 import 'package:agettalk/main.dart';
+import 'package:agettalk/security/bridge_credential_store.dart';
 import 'package:agettalk/session/app_model.dart';
 import 'package:agettalk/session/room_models.dart';
 import 'package:agettalk/ui/widgets/approval_sheet.dart';
@@ -35,7 +36,11 @@ void main() {
       await tester.pumpWidget(AgettalkApp(model: AppModel()));
       await tester.tap(find.text('QR 페어링'));
       await tester.pumpAndSettle();
-      expect(find.text('카메라 QR 스캔 (미구현)'), findsOneWidget);
+      // 카메라 스캔이 주 버튼이고, 붙여넣기는 대체 경로로 남는다.
+      expect(find.byKey(const ValueKey('qr-scan')), findsOneWidget);
+      expect(find.text('QR 스캔'), findsOneWidget);
+      expect(find.textContaining('미구현'), findsNothing);
+      expect(find.text('카메라를 쓸 수 없을 때'), findsOneWidget);
 
       await tester.enterText(find.byKey(const ValueKey('qr-input')), '{"v":1}');
       await tester.tap(find.byKey(const ValueKey('qr-parse')));
@@ -98,6 +103,47 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('chat-send')));
     await _settle(tester);
     expect(find.textContaining('(개발용 가짜 출력)'), findsOneWidget);
+    model.dispose();
+  });
+
+  testWidgets('a bridge can be removed from this phone after a confirmation', (tester) async {
+    _usePhoneSurface(tester);
+    final deleted = <String>[];
+    final model = AppModel(const [], (id) async => deleted.add(id));
+    model.addPaired(
+      BridgeCredential(
+        bridgeId: testBridgeId,
+        serverKeyFingerprint: serverPin,
+        keyAlias: 'agettalk.device.$testBridgeId.${'0' * 32}',
+        deviceId: testDeviceId,
+        serviceEndpoint: Uri.parse('wss://192.168.0.2:8443/ws'),
+      ),
+      'Home PC',
+    );
+    await tester.pumpWidget(AgettalkApp(model: model));
+    expect(find.text('Home PC'), findsOneWidget);
+
+    Future<void> openRemove() async {
+      await tester.tap(find.byKey(const ValueKey('bridge-menu-$testBridgeId')));
+      await _settle(tester);
+      await tester.tap(find.byKey(const ValueKey('bridge-remove')));
+      await _settle(tester);
+    }
+
+    await openRemove();
+    expect(find.textContaining('PC'), findsWidgets);
+    await tester.tap(find.text('취소'));
+    await _settle(tester);
+    expect(deleted, isEmpty, reason: 'nothing happens without the confirmation');
+    expect(find.text('Home PC'), findsOneWidget);
+
+    await openRemove();
+    await tester.tap(find.byKey(const ValueKey('bridge-remove-confirm')));
+    await _settle(tester);
+    expect(deleted, [testBridgeId]);
+    expect(model.bridges, isEmpty);
+    expect(find.text('Home PC'), findsNothing);
+    expect(find.text('이 휴대폰에서 브릿지를 지웠습니다'), findsOneWidget);
     model.dispose();
   });
 

@@ -250,6 +250,8 @@ class PairingFlow {
         keyAlias: alias,
         deviceId: approved.deviceId!,
         serviceEndpoint: approved.serviceEndpoint!,
+        // 다시 시작해도 목록에 같은 이름으로 보이도록 함께 저장한다.
+        displayName: _payload.serverName,
       );
       await _commit(credential, approved, onStep);
       committed = true;

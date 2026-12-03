@@ -28,6 +28,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::network::NetworkSettings;
 use crate::rooms::{
     ApprovalKeyRecord, HostKeyRecord, ProfileRecord, RoomRecord, RoomsRecords, SshKeyRecord,
 };
@@ -100,12 +101,20 @@ pub(crate) const V3: Step = &[
     ),
 ];
 
-pub(crate) const SCHEMA: &[Step] = &[V1, V2, V3];
+/// Schema 4: the network settings (`network.rs`) as one more required state record. No table
+/// changes; the migration re-seals every record and writes the default settings (same-network
+/// access off), so an upgraded store never opens to more than it did before. A schema 3 build
+/// refuses a schema 4 store (`Newer`).
+pub(crate) const V4: Step = &[];
+
+pub(crate) const SCHEMA: &[Step] = &[V1, V2, V3, V4];
 
 /// The first schema version whose device records have `device_spki_fingerprint`.
 const DEVICE_FINGERPRINT_SINCE: u32 = 2;
 /// The first schema version with the room tables.
 const ROOMS_SINCE: u32 = 3;
+/// The first schema version with the network settings record.
+const NETWORK_SINCE: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DbError {
@@ -173,6 +182,8 @@ pub(crate) struct State {
     pub update: UpdateState,
     /// Empty before schema 3.
     pub rooms: RoomsRecords,
+    /// The defaults before schema 4.
+    pub network: NetworkSettings,
 }
 
 /// A device record of schema 1, which has no key fingerprint.
@@ -555,6 +566,14 @@ impl State {
                 floor: v(self.update.floor_version),
             })?,
         );
+        if version >= NETWORK_SINCE {
+            if !self.network.well_formed() {
+                return Err(DbError::Encode("malformed network settings"));
+            }
+            state("network", to_json(&self.network)?);
+        } else if self.network != NetworkSettings::default() {
+            return Err(DbError::Encode("network settings need schema 4"));
+        }
         let r = &self.rooms;
         for (id, p) in &r.profiles {
             out.insert((Table::Profile, id.clone()), room_row(version, p)?);
@@ -584,6 +603,16 @@ impl State {
         let identity: IdentityRow = from_json(&take("identity")?, "identity")?;
         let emergency: EmergencyRow = from_json(&take("emergency")?, "emergency")?;
         let update: UpdateRow = from_json(&take("update")?, "update")?;
+        // Fail closed: a record that can't be read refuses the start; it is never read as "off".
+        let network = if version >= NETWORK_SINCE {
+            let n: NetworkSettings = from_json(&take("network")?, "network")?;
+            if !n.well_formed() {
+                return Err(corrupt("the network settings record is malformed"));
+            }
+            n
+        } else {
+            NetworkSettings::default()
+        };
         let mut devices = BTreeMap::new();
         let mut rooms = RoomsRecords::default();
         for ((table, id), body) in rows {
@@ -657,6 +686,7 @@ impl State {
                 floor_version: v(update.floor),
             },
             rooms,
+            network,
         })
     }
 }
@@ -1548,11 +1578,38 @@ mod tests {
                 floor_version: Version(0, 1, 0),
             },
             rooms: RoomsRecords::default(),
+            network: NetworkSettings::default(),
         };
-        for v in [2, 3] {
+        for v in [2, 3, 4] {
             let rows = state(Some(fp)).rows(v).unwrap();
             assert_eq!(State::from_rows(rows, v).unwrap(), state(Some(fp)), "{v}");
         }
+        // Schema 4 needs its network record, and an older schema has no place for settings.
+        let mut rows = state(Some(fp)).rows(4).unwrap();
+        rows.remove(&(Table::State, "network".to_string()));
+        assert!(matches!(
+            State::from_rows(rows, 4),
+            Err(DbError::Corrupt(_))
+        ));
+        let mut lan = state(Some(fp));
+        lan.network.lan_access = true;
+        lan.network.lan_address = Some("192.168.0.10".into());
+        assert!(lan.rows(3).is_err());
+        let rows = lan.rows(4).unwrap();
+        assert_eq!(State::from_rows(rows, 4).unwrap(), lan);
+        // A malformed record (LAN on without an address) is damage, never "off".
+        let mut rows = state(Some(fp)).rows(4).unwrap();
+        rows.insert(
+            (Table::State, "network".to_string()),
+            Zeroizing::new(
+                br#"{"serverName":null,"lanAccess":true,"lanAddress":null,"servicePort":1,"pairingPort":2}"#
+                    .to_vec(),
+            ),
+        );
+        assert!(matches!(
+            State::from_rows(rows, 4),
+            Err(DbError::Corrupt(_))
+        ));
         let rows = state(None).rows(1).unwrap();
         assert_eq!(State::from_rows(rows, 1).unwrap(), state(None));
     }

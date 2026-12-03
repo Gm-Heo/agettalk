@@ -32,6 +32,7 @@
 		A65EC0000000000000000213 /* ApprovalKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = A65EC0000000000000000113 /* ApprovalKeys.swift */; };
 		A65EC0000000000000000214 /* PrivacyShield.swift in Sources */ = {isa = PBXBuildFile; fileRef = A65EC0000000000000000114 /* PrivacyShield.swift */; };
 		A65EC0000000000000000215 /* SecurityChannels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A65EC0000000000000000115 /* SecurityChannels.swift */; };
+		A65EC0000000000000000216 /* QrScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = A65EC0000000000000000116 /* QrScanner.swift */; };
 		A65EC0000000000000000299 /* ApprovalSigningInputTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A65EC0000000000000000199 /* ApprovalSigningInputTests.swift */; };
 /* End PBXBuildFile section */
 
@@ -92,6 +93,7 @@
 		A65EC0000000000000000113 /* ApprovalKeys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalKeys.swift; sourceTree = "<group>"; };
 		A65EC0000000000000000114 /* PrivacyShield.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivacyShield.swift; sourceTree = "<group>"; };
 		A65EC0000000000000000115 /* SecurityChannels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecurityChannels.swift; sourceTree = "<group>"; };
+		A65EC0000000000000000116 /* QrScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QrScanner.swift; sourceTree = "<group>"; };
 		A65EC0000000000000000199 /* ApprovalSigningInputTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalSigningInputTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -183,6 +185,7 @@
 				A65EC0000000000000000113 /* ApprovalKeys.swift */,
 				A65EC0000000000000000114 /* PrivacyShield.swift */,
 				A65EC0000000000000000115 /* SecurityChannels.swift */,
+				A65EC0000000000000000116 /* QrScanner.swift */,
 			);
 			path = Security;
 			sourceTree = "<group>";
@@ -360,6 +363,7 @@
 				A65EC0000000000000000213 /* ApprovalKeys.swift in Sources */,
 				A65EC0000000000000000214 /* PrivacyShield.swift in Sources */,
 				A65EC0000000000000000215 /* SecurityChannels.swift in Sources */,
+				A65EC0000000000000000216 /* QrScanner.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

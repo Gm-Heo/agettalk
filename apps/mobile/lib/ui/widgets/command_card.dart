@@ -12,10 +12,12 @@ import '../../protocol/rooms.dart';
 import '../../session/room_models.dart';
 import '../command_runs.dart';
 import '../room_text.dart';
+import '../theme.dart';
 import 'db_result.dart';
 import 'safe_cli_text.dart';
 import 'sftp_list.dart';
 import 'terminal_panel.dart';
+import 'ui_kit.dart';
 
 class CommandCard extends StatelessWidget {
   const CommandCard({
@@ -49,7 +51,7 @@ class CommandCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final e = entry;
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final p = AppPalette.of(context);
     final run = commandRunOf(e);
     final direct = e.mode == InputMode.direct;
     final shownText = e.redacted
@@ -60,115 +62,178 @@ class CommandCard extends StatelessWidget {
       CommandState.failed,
       CommandState.rejected,
     }.contains(e.state);
-    final stateColor = _unknown
-        ? scheme.error
-        : failed
-        ? scheme.error
-        : (e.isFinished ? scheme.primary : scheme.tertiary);
+    final (Tone stateTone, bool stateFilled) = _unknown || failed
+        ? (Tone.danger, true)
+        : e.isFinished
+        ? (Tone.accent, true)
+        : (Tone.warn, false);
     final elapsed = run?.elapsed(now);
     final cancellable = !e.isFinished && e.requestId != null && onCancel != null;
+    final onBubble = p.onAccent;
 
-    return Card(
+    return LayoutBuilder(
       key: ValueKey('command-${e.clientRequestId}'),
-      margin: const EdgeInsets.symmetric(vertical: 4),
-      shape: _unknown
-          ? RoundedRectangleBorder(
-              side: BorderSide(color: scheme.error, width: 2),
-              borderRadius: BorderRadius.circular(12),
-            )
-          : null,
-      child: Padding(
-        padding: const EdgeInsets.all(10),
-        child: Column(
+      builder: (context, box) {
+        final bubbleMax = box.maxWidth * 0.86;
+        return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Wrap(
-              spacing: 8,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                _Chip(
-                  text: direct ? (kind == RoomKind.db ? '직접 SQL' : '직접 명령') : '조회',
-                  color: direct ? scheme.tertiaryContainer : scheme.surfaceContainerHigh,
-                ),
-                Semantics(
-                  label: '상태 $label',
-                  child: Text(
-                    label,
-                    key: const ValueKey('command-state'),
-                    style: TextStyle(color: stateColor, fontWeight: FontWeight.bold),
-                  ),
-                ),
-                if (elapsed != null)
-                  Text('경과 ${formatElapsed(elapsed)}', style: theme.textTheme.bodySmall),
-                if (e.exitCode != null)
-                  Text(
-                    'exit ${e.exitCode}',
-                    key: const ValueKey('command-exit'),
-                    style: TextStyle(
-                      fontFamily: 'monospace',
-                      color: e.exitCode == 0 ? null : scheme.error,
+            // 내가 보낸 입력: 오른쪽 강조색 말풍선 (원문 전체, 여러 줄 그대로).
+            Align(
+              alignment: Alignment.centerRight,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: bubbleMax),
+                child: Container(
+                  margin: const EdgeInsets.only(top: Space.x3),
+                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                  decoration: BoxDecoration(
+                    color: p.accent,
+                    borderRadius: const BorderRadius.only(
+                      topLeft: Radius.circular(Radii.bubble),
+                      topRight: Radius.circular(Radii.bubble),
+                      bottomLeft: Radius.circular(Radii.bubble),
+                      bottomRight: Radius.circular(Radii.bubbleTail),
                     ),
                   ),
-                if (e.policy == ExecPolicy.autoReadonly)
-                  const _Chip(text: '읽기 전용 자동 허용'),
-                if (e.policy == ExecPolicy.approvalRequired)
-                  const _Chip(text: '승인 필요'),
-              ],
-            ),
-            const SizedBox(height: 6),
-            // 보낸 원문 전체 (여러 줄 그대로).
-            Container(
-              padding: const EdgeInsets.all(6),
-              color: scheme.surfaceContainerHighest,
-              child: PlainRemoteText(
-                shownText,
-                key: const ValueKey('command-text'),
-                style: direct ? const TextStyle(fontFamily: 'monospace') : null,
-              ),
-            ),
-            const SizedBox(height: 4),
-            PlainRemoteText(
-              _where(run),
-              style: theme.textTheme.bodySmall,
-            ),
-            if (_unknown)
-              Container(
-                key: const ValueKey('command-unknown'),
-                margin: const EdgeInsets.only(top: 6),
-                padding: const EdgeInsets.all(8),
-                color: scheme.errorContainer,
-                child: Text(
-                  '실행 여부 불확실: 결과를 받기 전에 연결이 끊겼거나 세션이 끝났습니다. '
-                  '실제로 실행되었을 수 있습니다. 자동으로 다시 실행하지 않습니다. '
-                  '서버 상태를 먼저 확인하세요.',
-                  style: TextStyle(color: scheme.onErrorContainer),
-                ),
-              ),
-            if (e.error != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  '오류: ${errorLabel(e.error!)}',
-                  style: TextStyle(color: scheme.error),
-                ),
-              ),
-            ..._result(context),
-            if (cancellable)
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton.icon(
-                  key: const ValueKey('command-cancel'),
-                  onPressed: onCancel,
-                  icon: const Icon(Icons.stop_circle_outlined),
-                  label: Text(
-                    e.state == CommandState.executing ? '실행 취소 요청' : '취소',
+                  child: PlainRemoteText(
+                    shownText,
+                    key: const ValueKey('command-text'),
+                    style: direct
+                        ? AppFonts.monoStyle(fontSize: 13.5, color: onBubble, height: 1.4)
+                        : theme.textTheme.bodyMedium?.copyWith(
+                            color: onBubble,
+                            fontStyle: e.redacted ? FontStyle.italic : null,
+                          ),
                   ),
                 ),
               ),
+            ),
+            Padding(
+              padding: const EdgeInsets.only(top: Space.x1, right: Space.x1),
+              child: Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 6,
+                runSpacing: Space.x1,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Tag(
+                    direct ? (kind == RoomKind.db ? '직접 SQL' : '직접 명령') : '조회',
+                    tone: direct ? Tone.warn : Tone.neutral,
+                  ),
+                  if (e.policy == ExecPolicy.autoReadonly)
+                    const Tag('읽기 전용 자동 허용'),
+                  if (e.policy == ExecPolicy.approvalRequired)
+                    const Tag('승인 필요', tone: Tone.accent),
+                  if (elapsed != null)
+                    Text(
+                      '경과 ${formatElapsed(elapsed)}',
+                      style: theme.textTheme.labelSmall,
+                    ),
+                ],
+              ),
+            ),
+            // 결과: 왼쪽 카드.
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(top: Space.x2, bottom: Space.x1),
+                padding: const EdgeInsets.fromLTRB(Space.x3 + 2, Space.x3, Space.x3 + 2, Space.x3),
+                decoration: BoxDecoration(
+                  color: p.surface,
+                  borderRadius: const BorderRadius.only(
+                    topLeft: Radius.circular(Radii.bubbleTail),
+                    topRight: Radius.circular(Radii.card),
+                    bottomLeft: Radius.circular(Radii.card),
+                    bottomRight: Radius.circular(Radii.card),
+                  ),
+                  border: Border.all(
+                    color: _unknown ? p.danger : p.border,
+                    width: _unknown ? 1.5 : 1,
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        StatusDot(tone: stateTone, filled: stateFilled),
+                        const SizedBox(width: Space.x2),
+                        Expanded(
+                          child: Semantics(
+                            label: '상태 $label',
+                            child: Text(
+                              label,
+                              key: const ValueKey('command-state'),
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                color: toneColor(p, stateTone),
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (e.exitCode != null)
+                          Text(
+                            'exit ${e.exitCode}',
+                            key: const ValueKey('command-exit'),
+                            style: AppFonts.monoStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: e.exitCode == 0 ? p.textMuted : p.danger,
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: Space.x1),
+                    PlainRemoteText(_where(run), style: theme.textTheme.bodySmall),
+                    if (_unknown)
+                      Container(
+                        key: const ValueKey('command-unknown'),
+                        margin: const EdgeInsets.only(top: Space.x2),
+                        padding: const EdgeInsets.all(Space.x3),
+                        decoration: BoxDecoration(
+                          color: p.dangerSoft,
+                          borderRadius: BorderRadius.circular(Radii.control),
+                          border: Border.all(color: p.softBorder(p.danger)),
+                        ),
+                        child: Text(
+                          '실행 여부 불확실: 결과를 받기 전에 연결이 끊겼거나 세션이 끝났습니다. '
+                          '실제로 실행되었을 수 있습니다. 자동으로 다시 실행하지 않습니다. '
+                          '서버 상태를 먼저 확인하세요.',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onErrorContainer,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    if (e.error != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: Space.x2),
+                        child: Text(
+                          '오류: ${errorLabel(e.error!)}',
+                          style: theme.textTheme.bodySmall?.copyWith(color: p.danger),
+                        ),
+                      ),
+                    ..._result(context),
+                    if (cancellable)
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton.icon(
+                          key: const ValueKey('command-cancel'),
+                          style: TextButton.styleFrom(foregroundColor: p.danger),
+                          onPressed: onCancel,
+                          icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                          label: Text(
+                            e.state == CommandState.executing ? '실행 취소 요청' : '취소',
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
           ],
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -184,24 +249,32 @@ class CommandCard extends StatelessWidget {
 
   List<Widget> _result(BuildContext context) {
     final e = entry;
+    final theme = Theme.of(context);
+    final p = AppPalette.of(context);
+    final note = theme.textTheme.bodySmall;
     final out = <Widget>[];
     final unsupported = e.unsupportedSuggestions;
     if (unsupported != null) {
       out.add(
         Padding(
-          padding: const EdgeInsets.only(top: 6),
+          padding: const EdgeInsets.only(top: Space.x2),
           child: Column(
             key: const ValueKey('command-unsupported'),
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('이 표현은 지원하지 않습니다'),
-              if (unsupported.isNotEmpty) const Text('가능한 조회:'),
+              Text('이 표현은 지원하지 않습니다', style: theme.textTheme.bodyMedium),
+              if (unsupported.isNotEmpty) ...[
+                const SizedBox(height: Space.x1),
+                Text('가능한 조회:', style: note),
+              ],
+              const SizedBox(height: Space.x1),
               Wrap(
                 spacing: 6,
+                runSpacing: 6,
                 children: [
                   for (final s in unsupported)
                     ActionChip(
-                      label: PlainRemoteText(s),
+                      label: PlainRemoteText(s, style: TextStyle(color: p.accent)),
                       tooltip: '입력창에 넣기 (보내지 않음)',
                       onPressed: onSuggestion == null ? null : () => onSuggestion!(s),
                     ),
@@ -233,46 +306,41 @@ class CommandCard extends StatelessWidget {
     } else {
       if (e.truncated != null && e.columns == null && e.dbDone == null) {
         out.add(
-          Text(
-            '결과가 잘렸습니다 (${e.truncated!.wire})',
-            key: const ValueKey('terminal-truncated'),
+          Padding(
+            padding: const EdgeInsets.only(top: Space.x2),
+            child: Text(
+              '결과가 잘렸습니다 (${e.truncated!.wire})',
+              key: const ValueKey('terminal-truncated'),
+              style: note?.copyWith(color: p.danger),
+            ),
           ),
         );
       }
       if (e.droppedWhileLocked > 0) {
         out.add(
-          Text(
-            '화면이 잠긴 동안 받은 결과 ${e.droppedWhileLocked}건은 표시하지 않습니다.',
-            key: const ValueKey('command-dropped-locked'),
+          Padding(
+            padding: const EdgeInsets.only(top: Space.x2),
+            child: Text(
+              '화면이 잠긴 동안 받은 결과 ${e.droppedWhileLocked}건은 표시하지 않습니다.',
+              key: const ValueKey('command-dropped-locked'),
+              style: note,
+            ),
           ),
         );
       }
     }
     if (e.resultsCleared && !e.redacted && e.droppedWhileLocked == 0) {
       out.add(
-        const Text(
-          '메모리 상한으로 이 결과를 지웠습니다.',
-          key: ValueKey('command-results-cleared'),
+        Padding(
+          padding: const EdgeInsets.only(top: Space.x2),
+          child: Text(
+            '메모리 상한으로 이 결과를 지웠습니다.',
+            key: const ValueKey('command-results-cleared'),
+            style: note,
+          ),
         ),
       );
     }
     return out;
   }
-}
-
-class _Chip extends StatelessWidget {
-  const _Chip({required this.text, this.color});
-
-  final String text;
-  final Color? color;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-    decoration: BoxDecoration(
-      color: color ?? Theme.of(context).colorScheme.secondaryContainer,
-      borderRadius: BorderRadius.circular(6),
-    ),
-    child: Text(text, style: const TextStyle(fontSize: 12)),
-  );
 }

@@ -52,6 +52,14 @@ abstract final class ChannelMethods {
   /// `{}` → null. 이 앱이 넣은 항목이 아직 클립보드에 있을 때만 비운다.
   static const String clipboardClearOwn = 'clipboard.clearOwn';
 
+  /// `{}` → `{text: String}` 또는 null(취소). 페어링 QR 카메라 스캔. 네이티브 화면이 같은 창 위에
+  /// 열리므로 앱 생명 주기가 바뀌지 않는다. 동시에 하나만(`busy`). 결과(1회용 토큰 포함)는
+  /// 로그·저장·복사하지 않는다 (계약 §9).
+  static const String qrScan = 'qr.scan';
+
+  /// `{}` → null. 진행 중인 스캔을 끝낸다(그 스캔의 응답은 null).
+  static const String qrCancel = 'qr.cancel';
+
   /// 모든 이름.
   static const Set<String> all = {
     keyEnsure,
@@ -78,6 +86,8 @@ abstract final class ChannelMethods {
     appLockAuthenticate,
     clipboardCopySensitive,
     clipboardClearOwn,
+    qrScan,
+    qrCancel,
   };
 
   /// iOS(`SecurityChannels.swift`)가 처리해야 하는 이름.

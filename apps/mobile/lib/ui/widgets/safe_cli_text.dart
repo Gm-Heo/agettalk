@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../theme.dart';
+
 /// Bridge 가 폰에 보내기 전에 원격 텍스트에서 빼는 문자인지 (PROTOCOL §10.9, Rust
 /// `bridge-daemon/src/rooms/live.rs` 의 `keep` 와 같은 목록). `\n`·`\t` 는 여기 들지 않는다.
 ///
@@ -141,7 +143,7 @@ class SafeCliText extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final p = AppPalette.of(context);
     final segments = splitCliSegments(sanitizeCliText(text));
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -151,15 +153,17 @@ class SafeCliText extends StatelessWidget {
             Container(
               width: double.infinity,
               margin: const EdgeInsets.symmetric(vertical: 4),
-              padding: const EdgeInsets.all(8),
+              padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: scheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(6),
+                color: p.code,
+                borderRadius: BorderRadius.circular(Radii.control),
+                border: Border.all(color: p.border),
               ),
               child: SelectableText(
                 s.text,
                 style: (style ?? const TextStyle()).copyWith(
-                  fontFamily: 'monospace',
+                  fontFamily: AppFonts.mono,
+                  fontFamilyFallback: AppFonts.monoFallback,
                   fontSize: 13,
                 ),
               ),

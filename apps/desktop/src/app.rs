@@ -6,8 +6,12 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::fonts::Lang;
-use crate::model::Model;
-use crate::ui::shell::{Screen, ShellView};
+use admin_view::actions::ConnState;
+use bridge_admin::proto::{InstanceId, ShutdownMeaning};
+
+use crate::launch::{self, LaunchEvent, LaunchState, Launcher};
+use crate::model::{ChildExit, Model};
+use crate::ui::shell::{Screen, ShellView, StartView};
 use crate::ui::{self, UiState};
 use crate::worker::Workers;
 use crate::worker::control::ControlCmd;
@@ -18,6 +22,17 @@ const REFRESH: Duration = Duration::from_millis(250);
 pub struct DesktopApp {
     model: Model,
     workers: Workers,
+    /// Starts the Bridge (section 5, option B). `None` when this GUI may not start one.
+    launcher: Option<Launcher>,
+    launch: LaunchState,
+    /// Why this GUI may not start a Bridge (the hover of the disabled button).
+    start_unavailable: Option<&'static str>,
+    /// The run shown when "Bridge 시작" was pressed: the child's own run is any other one.
+    start_before: Option<InstanceId>,
+    /// The run that the running child serves, and the newest shutdown meaning read from it.
+    child_run: Option<(InstanceId, ShutdownMeaning)>,
+    /// The meaning read from the run of the child whose exit is shown, if it served one.
+    exit_meaning: Option<ShutdownMeaning>,
     ui: UiState,
     lang: Lang,
     notes: Vec<String>,
@@ -31,6 +46,8 @@ impl DesktopApp {
     pub fn new(
         model: Model,
         workers: Workers,
+        launcher: Option<Launcher>,
+        start_unavailable: Option<&'static str>,
         lang: Lang,
         notes: Vec<String>,
         no_target: Option<&'static str>,
@@ -38,6 +55,12 @@ impl DesktopApp {
         DesktopApp {
             model,
             workers,
+            launcher,
+            launch: LaunchState::default(),
+            start_unavailable,
+            start_before: None,
+            child_run: None,
+            exit_meaning: None,
             ui: UiState::default(),
             lang,
             notes,
@@ -54,6 +77,36 @@ impl eframe::App for DesktopApp {
         let now = Instant::now();
         for event in self.workers.drain() {
             self.model.apply(event, now);
+        }
+        // While the child started here runs, any run other than the one shown at the press is
+        // its own: remember the newest meaning read from it, for its exit code (7).
+        if matches!(
+            self.launch,
+            LaunchState::Requested | LaunchState::Running { .. }
+        ) && let Some(last) = self.model.vm.last_state()
+            && Some(last.instance_id) != self.start_before
+        {
+            self.child_run = Some((last.instance_id, last.state.shutdown_meaning()));
+        }
+        if let Some(launcher) = &self.launcher {
+            for event in launcher.drain() {
+                if let LaunchEvent::Exited(code) = event {
+                    // Code 1: the child never served (another Bridge may hold the folder),
+                    // so the run seen meanwhile isn't its own. An exit without a run of its own
+                    // leaves what is known of an earlier one.
+                    let run = self.child_run.take();
+                    self.exit_meaning = run.map(|(_, meaning)| meaning);
+                    if let Some((run, meaning)) = run
+                        && code != Some(1)
+                    {
+                        self.model.child_exit = Some(ChildExit { code, run, meaning });
+                    }
+                }
+                self.launch.apply(event, now);
+            }
+        }
+        if self.model.vm.conn_state(now) == ConnState::Connected {
+            self.launch.on_connected();
         }
         if let Some(minimized) = ctx.input(|i| i.viewport().minimized)
             && self.minimized != Some(minimized)
@@ -91,11 +144,25 @@ impl eframe::App for DesktopApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let now = Instant::now();
+        // An exit's meaning (7) only from the state of the run that the child served.
+        let start_lines = launch::lines(
+            &self.launch,
+            self.model.vm.conn_state(now),
+            self.exit_meaning,
+            now,
+        );
         let view = ShellView {
             lang: self.lang,
             notes: &self.notes,
             gui_version: env!("CARGO_PKG_VERSION"),
             no_target: self.no_target,
+            start: StartView {
+                available: self.launcher.is_some(),
+                can_start: self.launch.can_start(),
+                unavailable: self.start_unavailable,
+                dismissable: self.launch.dismissable() && !start_lines.is_empty(),
+                lines: start_lines,
+            },
         };
         // The lock goes to the safety worker from inside the shell, as soon as the press is
         // known: before the screens are drawn, so that a slow frame can't hold it up.
@@ -119,6 +186,20 @@ impl eframe::App for DesktopApp {
         }
         if out.dismiss_notice {
             self.model.vm.dismiss_notice();
+        }
+        if out.dismiss_start {
+            self.launch.dismiss();
+        }
+        // The owner's own press only: nothing starts the Bridge by itself (A21). The shell
+        // only offers it in a state that allows it.
+        if out.start_bridge
+            && self.launch.can_start()
+            && let Some(launcher) = &self.launcher
+        {
+            self.launch = LaunchState::Requested;
+            self.start_before = self.model.vm.last_state().map(|l| l.instance_id);
+            self.child_run = None;
+            launcher.start();
         }
         // The owner's clicks of this frame, with the same `now` that drew them.
         for action in frame.actions {

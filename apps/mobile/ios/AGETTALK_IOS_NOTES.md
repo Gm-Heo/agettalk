@@ -11,7 +11,7 @@
 | `Runner/Security/SecurityChannels.swift` | `io.initl.agettalk/security`(메서드), `io.initl.agettalk/ws_events`(이벤트). Kotlin `SecurityChannels`와 같은 메서드·인자·응답·오류 코드 + `approvalKey.*` + `privacy.setSecure`·`privacy.setSnapshotBlur`·`appLock.authenticate`·`clipboard.copySensitive`·`clipboard.clearOwn`·`credential.list`(2026-12-03 보안 리뷰). 이름 목록은 Dart `lib/security/channel_methods.dart` 와 시험으로 대조한다 |
 | `Runner/Security/SecureEnclaveKeys.swift` | Secure Enclave P-256 키 생성·조회·삭제·서명·검증 (공통) |
 | `Runner/Security/DeviceKeys.swift` | TLS 기기 키(`agettalk.device.<bridgeId>.<32 hex>`), 별칭 규칙, PKCS#10 CSR (Android와 같은 바이트: `CN=agettalk-device`, 빈 attributes, `ecdsa-with-SHA256`) |
-| `Runner/Security/CredentialManager.swift`, `CredentialStore.swift` | 후보/사용 중 키 수명주기(Kotlin과 같은 규칙), Keychain 기록·인증서·`SecIdentity` |
+| `Runner/Security/CredentialManager.swift`, `CredentialStore.swift` | 후보/사용 중 키 수명주기(Kotlin과 같은 규칙), Keychain 기록·인증서·`SecIdentity`. 기록 v2(2026-12-03): 7번째 줄에 브릿지 표시 이름(base64 UTF-8, 비어 있을 수 있음). v1 기록(이름 없음)도 읽는다. `credential.delete`는 승인 키도 지운다(Android와 같음) |
 | `Runner/Security/DeviceCertificate.swift` | 발급 인증서 검사(CN, SAN URI, EKU=clientAuth, KU, CA 아님, Device CA 서명, 유효기간, notBefore 24시간 허용). iOS에 SAN/EKU 공개 API가 없어 DER을 직접 읽는다 |
 | `Runner/Security/PinnedTls.swift` | Network.framework TLS 옵션: TLS 1.3만, 재개·티켓 끔, verify block에서 SPKI pin, 연결 후 2차 확인 |
 | `Runner/Security/PairingClient.swift` | `pairing.server_key/csr/reveal/status`. pin 확인된 TLS 1.3 연결 위의 최소 HTTP/1.1 |
@@ -21,7 +21,8 @@
 | `Runner/Security/PrivacyShield.swift` | 앱 전환 화면 가림(`privacy.setSnapshotBlur`, 기본 켜짐), 녹화·미러링 중 가림(`privacy.setSecure`), `SensitivePasteboard`(`.localOnly` + 만료 복사, 자기 항목만 지우기) |
 | `Runner/Security/SpkiPin.swift`, `Endpoints.swift`, `Der.swift`, `SecurityError.swift` | pin, 주소, DER, 오류 코드 |
 | `Runner/AppDelegate.swift` | 채널 등록(`didInitializeImplicitFlutterEngine`), `PrivacyShield.install()` |
-| `Runner/Info.plist` | `NSFaceIDUsageDescription`(잠금 해제·승인), `NSLocalNetworkUsageDescription`(2026-12-03 추가) |
+| `Runner/Security/QrScanner.swift` | 페어링 QR 카메라 스캔 `qr.scan`·`qr.cancel`(2026-12-03). AVFoundation 메타데이터 출력(`.qr`만), 창 위에 얹는 뷰(presented view controller 아님), `PrivacyShield` 덮개 아래에 넣음, 백그라운드로 가면 취소. 계약: `docs/design/mobile-approval-key-channel.md` §9 |
+| `Runner/Info.plist` | `NSFaceIDUsageDescription`(잠금 해제·승인), `NSLocalNetworkUsageDescription`(2026-12-03 추가), `NSCameraUsageDescription`(QR 스캔, 2026-12-03 추가) |
 | `Runner.xcodeproj/project.pbxproj` | `Security` 그룹과 위 16개 파일을 Runner 타깃에, 시험 파일을 RunnerTests 타깃에 등록(ID 접두사 `A65EC0`). **손으로 고쳤다**: Xcode가 열지 못하면 이 파일부터 본다 |
 | `RunnerTests/ApprovalSigningInputTests.swift` | 순수 시험(Secure Enclave·네트워크 없음) |
 | `lib/security/native_security_channel.dart` | `isSupported`에 iOS 추가 |
@@ -74,8 +75,9 @@ Face ID 기기와 Touch ID 기기에서 각각 하는 것이 좋다.
 9. **앱 잠금**: 앱을 백그라운드로 보냈다 돌아오면 잠금 화면, "기기 인증으로 열기" → Face ID/암호(`appLock.authenticate`). 취소하면 잠금 유지. 인증 중 다시 홈으로 가면 그 결과로는 열리지 않는다.
 10. **클립보드**: 터미널 출력·경로 복사 뒤 같은 Apple ID 의 Mac 에서 붙여 넣으면 안 된다(`.localOnly`). 60초 뒤, 또는 앱을 백그라운드로 보낸 뒤 앱 안에서 붙여 넣으면 비어 있다. 그 사이 다른 앱에서 복사한 것은 지워지지 않아야 한다.
 11. **로컬 네트워크**: LAN 주소 Bridge 에 처음 연결할 때 "로컬 네트워크" 권한 문구가 한국어로 나온다.
-12. **저장된 브릿지 되살리기**: 페어링 뒤 앱을 완전히 종료했다 다시 열면 브릿지 목록에 "브릿지 xxxxxxxx"로 다시 보인다(`credential.list`).
+12. **저장된 브릿지 되살리기**: 페어링 뒤 앱을 완전히 종료했다 다시 열면 브릿지 목록에 QR의 서버 이름으로 다시 보인다(`credential.list`, `credential.get.displayName`). 이 변경 전에 저장된 기록은 "브릿지 xxxxxxxx"로 보인다. 목록의 ⋮ → "이 휴대폰에서 삭제" → 확인하면 목록에서 사라지고 다시 열어도 없다(Keychain 기록·기기 키·승인 키 삭제).
 13. **로그**: Xcode 콘솔과 Console.app에 프레임·토큰·명령 원문이 나오지 않는다(이 코드에는 `print`/`NSLog`/`os_log`가 없다).
+14. **QR 카메라 스캔** (`QrScanner.swift`, 2026-12-03): 페어링 화면 "QR 스캔" → 처음에 카메라 권한 문구가 한국어로 나온다. 허용하면 미리보기(세로·가로 모두 똑바로)가 뜨고 PC의 QR을 읽으면 바로 닫히며 서버 이름이 보인다. 거부하면 "설정에서 허용" 안내가 나오고 붙여넣기로 페어링할 수 있다. "취소"·VoiceOver 두 손가락 Z 는 화면 변화 없이 닫는다. 스캔 중 홈으로 가면 스캐너가 닫히고, 돌아오면 잠금 화면이 보인다(스캐너가 잠금 화면을 덮지 않음). 권한 대화 상자만으로는 잠기지 않는다. 스캔 중 화면 녹화를 켜면 미리보기도 가려진다. 다른 바코드는 반응하지 않고, 페어링이 아닌 QR은 그 내용을 보이지 않고 오류만 보인다.
 
 결과는 `docs/security/SECURITY_TEST_RESULTS.md`에 기종·iOS 버전과 함께 적는다. 실행한 기종만 검증된 것으로 적는다.
 
@@ -146,3 +148,7 @@ iOS에는 Android key attestation에 해당하는 공개 API가 없다(App Attes
 | `ISO8601DateFormatter` `[.withInternetDateTime, .withFractionalSeconds]` 로 `…T00:00:30.000Z` 파싱 (2026-12-03) | 밀리초 3자리 형식을 받는지 | 모든 승인이 `invalid_argument` |
 | `switch` 에서 `UInt32` 값과 정수 범위 패턴(`0x0600...0x0605`) (2026-12-03) | 리터럴 타입 추론 | 컴파일 오류 → `UInt32(0x0600)...UInt32(0x0605)` |
 | `SecurityChannels.run(_:_:onSuccess:_:)`의 기본값 있는 `onSuccess` + 후행 클로저(SE-0286 forward scan) | 후행 클로저가 `block`에 붙는지 | 컴파일 오류 → `onSuccess:`를 명시 |
+| `QrScanner`: 창(`UIWindow`)에 직접 `addSubview` 한 뷰가 Flutter 뷰 위에 보이고 터치를 가로채는지, `FlutterViewController` 생명 주기를 건드리지 않는지 (2026-12-03) | Flutter 가 창 계층을 다시 짜면 뒤로 숨을 수 있음 | 스캐너가 안 보이거나, 스캔 중 앱이 잠김 |
+| `AVCaptureConnection.videoRotationAngle`(iOS 17+)·`videoOrientation`(15–16) 값과 `UIInterfaceOrientation` 대응 (2026-12-03) | 가로 방향 각도(0/180) | 가로에서 미리보기가 거꾸로 또는 옆으로 보임(인식에는 영향 없음) |
+| `AVCaptureSession.startRunning()` 을 전용 큐에서, 구성은 메인에서 (2026-12-03) | 스레드 경고 | Xcode 런타임 경고, 미리보기 지연 |
+| `NSNotification.Name.AVCaptureSessionRuntimeError`(`QrScanner`), `UIButton.Configuration`·`UIButton(configuration:)` (2026-12-03) | 최신 SDK 의 이름(`AVCaptureSession.runtimeErrorNotification`) | 컴파일 오류 → 새 이름으로 바꿈 |

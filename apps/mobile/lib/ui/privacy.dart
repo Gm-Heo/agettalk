@@ -26,6 +26,8 @@ import '../security/native_security_channel.dart';
 import '../security/security_exception.dart';
 import '../session/room_repository.dart';
 import 'sensitive_clipboard.dart';
+import 'theme.dart';
+import 'widgets/ui_kit.dart';
 
 /// 화면 보호 채널. 기존 보안 채널(`io.initl.agettalk/security`)의 메서드다
 /// (계약: docs/design/mobile-approval-key-channel.md §7).
@@ -347,11 +349,25 @@ class _PrivacyGuardState extends State<PrivacyGuard> with WidgetsBindingObserver
 class _ObscureView extends StatelessWidget {
   const _ObscureView();
 
+  /// 불투명한 바탕만(내용 없음). 가운데 앱 표시는 무엇도 드러내지 않는다.
   @override
-  Widget build(BuildContext context) => ColoredBox(
-    key: const ValueKey('privacy-obscure'),
-    color: Theme.of(context).colorScheme.surface,
-  );
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    return ColoredBox(
+      key: const ValueKey('privacy-obscure'),
+      color: p.bg,
+      child: Center(
+        child: Container(
+          width: 14,
+          height: 14,
+          decoration: BoxDecoration(
+            color: p.accent,
+            borderRadius: BorderRadius.circular(4),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _LockedView extends StatelessWidget {
@@ -362,55 +378,62 @@ class _LockedView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final p = AppPalette.of(context);
     final message = lock.message;
     return Material(
       key: const ValueKey('app-locked'),
-      color: scheme.surface,
+      color: p.bg,
       child: SafeArea(
         child: Center(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(32),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.lock, size: 56, color: scheme.primary),
-                const SizedBox(height: 16),
-                Text(
-                  '화면이 잠겼습니다',
-                  style: theme.textTheme.titleLarge,
-                  textAlign: TextAlign.center,
-                ),
-                const SizedBox(height: 8),
-                const Text(
-                  '앱이 백그라운드로 가서 받은 결과·출력·로그, 입력 중이던 명령·비밀번호, '
-                  '답하지 않은 승인 요청, 승인 키 등록 코드를 지웠습니다. 잠긴 동안 온 결과는 '
-                  '표시하지 않습니다.\n'
-                  '원격 세션은 끊지 않았습니다. 사용하지 않은 지 10분, 연결이 끊긴 지 2분이 '
-                  '지나면 Bridge가 세션을 끝냅니다.',
-                  textAlign: TextAlign.center,
-                ),
-                if (message != null) ...[
-                  const SizedBox(height: 12),
+            padding: const EdgeInsets.symmetric(horizontal: Space.x8, vertical: Space.x6),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const AppAvatar(icon: Icons.lock_outline, size: 64),
+                  const SizedBox(height: Space.x5),
                   Text(
-                    message,
-                    key: const ValueKey('app-lock-message'),
+                    '화면이 잠겼습니다',
+                    style: theme.textTheme.titleLarge,
                     textAlign: TextAlign.center,
-                    style: TextStyle(color: scheme.error),
+                  ),
+                  const SizedBox(height: Space.x3),
+                  Text(
+                    '앱이 백그라운드로 가서 받은 결과·출력·로그, 입력 중이던 명령·비밀번호, '
+                    '답하지 않은 승인 요청, 승인 키 등록 코드를 지웠습니다. 잠긴 동안 온 결과는 '
+                    '표시하지 않습니다.\n'
+                    '원격 세션은 끊지 않았습니다. 사용하지 않은 지 10분, 연결이 끊긴 지 2분이 '
+                    '지나면 Bridge가 세션을 끝냅니다.',
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.bodyMedium?.copyWith(color: p.textMuted),
+                  ),
+                  if (message != null) ...[
+                    const SizedBox(height: Space.x4),
+                    Text(
+                      message,
+                      key: const ValueKey('app-lock-message'),
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodyMedium?.copyWith(color: p.danger),
+                    ),
+                  ],
+                  const SizedBox(height: Space.x6),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      key: const ValueKey('app-unlock'),
+                      onPressed: lock.authenticating
+                          ? null
+                          : () => unawaited(lock.requestUnlock()),
+                      icon: const Icon(Icons.fingerprint),
+                      label: Text(
+                        lock.authenticating ? '기기 인증 중…' : '기기 인증으로 열기',
+                      ),
+                    ),
                   ),
                 ],
-                const SizedBox(height: 24),
-                FilledButton.icon(
-                  key: const ValueKey('app-unlock'),
-                  onPressed: lock.authenticating
-                      ? null
-                      : () => unawaited(lock.requestUnlock()),
-                  icon: const Icon(Icons.fingerprint),
-                  label: Text(
-                    lock.authenticating ? '기기 인증 중…' : '기기 인증으로 열기',
-                  ),
-                ),
-              ],
+              ),
             ),
           ),
         ),

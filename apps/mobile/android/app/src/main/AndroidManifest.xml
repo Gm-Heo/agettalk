@@ -1,6 +1,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- Needed in release builds too: the app talks directly to the user's bridge. -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Pairing QR scan only (QrScanner). Asked at the first scan; pasting the QR text works
+         without it. Not required, so devices without a camera can still install the app. -->
+    <uses-permission android:name="android.permission.CAMERA"/>
+    <uses-feature android:name="android.hardware.camera.any" android:required="false"/>
+    <!-- The CAMERA permission implies these two as required unless declared here. -->
+    <uses-feature android:name="android.hardware.camera" android:required="false"/>
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false"/>
     <application
         android:label="AGETTALK"
         android:name="${applicationName}"

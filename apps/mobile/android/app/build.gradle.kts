@@ -95,6 +95,16 @@ dependencies {
     // that supports compileSdk 36; 5.5.0 and later need 37.
     implementation("com.squareup.okhttp3:okhttp:5.4.0")
 
+    // Pairing QR scan (QrScanner, QrDecoder). Exact versions. CameraX runs the camera and the
+    // preview; ZXing core is only the pure-Java QR decoder (no ML Kit, no Play services, no
+    // network). CameraX 1.5.3 is the newest release that needs only compileSdk 35 and does not
+    // pull in camera2-pipe, Dagger and atomicfu (1.6.0 and later do). See THIRD_PARTY.md.
+    implementation("androidx.camera:camera-core:1.5.3")
+    implementation("androidx.camera:camera-camera2:1.5.3")
+    implementation("androidx.camera:camera-lifecycle:1.5.3")
+    implementation("androidx.camera:camera-view:1.5.3")
+    implementation("com.google.zxing:core:3.5.4")
+
     // BouncyCastle is test-only. It builds test certificates and checks our CSRs independently.
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.bouncycastle:bcpkix-jdk18on:1.87")

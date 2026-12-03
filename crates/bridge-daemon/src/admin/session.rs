@@ -163,7 +163,10 @@ fn rate_limited(cmd: &Command) -> bool {
         | Command::ApprovalKeyApprove(_)
         | Command::ApprovalKeyRevoke(_)
         | Command::RoomsList(_)
-        | Command::RoomRemove(_) => true,
+        | Command::RoomRemove(_)
+        | Command::NetworkGet(_)
+        | Command::NetworkSet(_)
+        | Command::DevicePermissionSet(_) => true,
         Command::DeviceRevoke(_)
         | Command::EmergencyLock(_)
         | Command::Shutdown(_)
@@ -330,6 +333,7 @@ fn dispatch(shared: &Arc<Shared>, request: &Request, now: Instant) -> Step {
         Command::HostKeysList(_) => config_read(shared, config::host_keys),
         Command::ApprovalKeysList(_) => config_read(shared, config::approval_keys),
         Command::RoomsList(_) => config_read(shared, config::rooms),
+        Command::NetworkGet(_) => config_read(shared, config::network),
         // S5-1: changes, answered once they are on disk.
         Command::ProfileCreate(_)
         | Command::ProfileUpdate(_)
@@ -340,7 +344,9 @@ fn dispatch(shared: &Arc<Shared>, request: &Request, now: Instant) -> Step {
         | Command::HostKeyForget(_)
         | Command::ApprovalKeyApprove(_)
         | Command::ApprovalKeyRevoke(_)
-        | Command::RoomRemove(_) => return Step::Config,
+        | Command::RoomRemove(_)
+        | Command::NetworkSet(_)
+        | Command::DevicePermissionSet(_) => return Step::Config,
     };
     Step::Answer(answer)
 }
@@ -357,6 +363,19 @@ fn config_read(shared: &Shared, read: impl FnOnce(&BridgeHandle) -> CommandResul
 /// A configuration change (S5-1). Admission is decided in one synchronous call; the change
 /// then runs to its end, also if this stops waiting ([`config::CHANGE_LIMIT`]).
 async fn config_change(shared: &Shared, request: &Request) -> Answer {
+    // Network settings and device permissions: admitted in the synchronous call, then waited
+    // for like any other change.
+    let settings = match shared.admitted() {
+        None => return reply(shared, internal()),
+        Some(_admitted) => config::settings_change(&shared.bridge, &request.cmd),
+    };
+    if let Some(task) = settings {
+        let result = match tokio::time::timeout(config::CHANGE_LIMIT, task).await {
+            Ok(result) => result,
+            Err(_) => error(ErrorCode::ConfigSaveUnknown),
+        };
+        return reply(shared, result);
+    }
     let request = match config::change_request(&request.cmd) {
         Some(Ok(request)) => request,
         Some(Err(e)) => return reply(shared, config::change_error(&e)),

@@ -17,7 +17,8 @@ import UIKit
 final class PrivacyShield {
   static let shared = PrivacyShield()
 
-  private static let coverTag = 0x4147_544b  // "AGTK"
+  /// Also read by `QrScanner`, which puts its view below the cover.
+  static let coverTag = 0x4147_544b  // "AGTK"
   private var installed = false
   private var secure = false
   private var snapshotBlur = true

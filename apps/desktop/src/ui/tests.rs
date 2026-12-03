@@ -67,16 +67,25 @@ struct Frames {
     time: f64,
     /// How often the shell sent the lock (`on_lock`).
     sent: usize,
+    /// Whether this GUI may start a Bridge (`StartView::available`).
+    start_available: bool,
+    /// The banner's start lines.
+    start_lines: Vec<(String, bool)>,
+    /// The window's size.
+    size: egui::Vec2,
 }
 
 impl Frames {
     fn new() -> Self {
         Frames {
-            ctx: egui::Context::default(),
+            ctx: super::theme::test_context(),
             shell: ShellState::default(),
             text: String::new(),
             time: 0.0,
             sent: 0,
+            size: vec2(1000.0, 700.0),
+            start_available: false,
+            start_lines: Vec::new(),
         }
     }
 
@@ -91,7 +100,7 @@ impl Frames {
     ) -> ShellOutput {
         self.time += 1.0 / 60.0;
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
             events,
             ..Default::default()
@@ -102,6 +111,13 @@ impl Frames {
             notes: &notes,
             gui_version: "0.1.0",
             no_target: None,
+            start: super::shell::StartView {
+                available: self.start_available,
+                can_start: true,
+                unavailable: None,
+                dismissable: !self.start_lines.is_empty(),
+                lines: self.start_lines.clone(),
+            },
         };
         let mut out = None;
         let (shell_state, text, sent) = (&mut self.shell, &mut self.text, &mut self.sent);
@@ -237,6 +253,96 @@ fn lock_button_works_in_every_state_with_and_without_a_dialog() {
                 );
                 assert!(shortcut.lock_pressed, "Ctrl+Shift+L did nothing: {case}");
             }
+        }
+    }
+}
+
+/// Section 5, option B: "Bridge 시작" is offered only while no Bridge is connected, starts
+/// nothing by itself, and a click on it is reported once. Without a folder (or from a refused
+/// process) it is shown disabled.
+#[test]
+fn the_start_button_only_starts_on_a_click_and_only_when_disconnected() {
+    let now = Instant::now();
+    for state in ConnState::ALL {
+        let vm = vm_in(state, false, now);
+        let mut frames = Frames::new();
+        frames.start_available = true;
+        frames.run(&vm, Lang::Korean, false, Vec::new(), now);
+        let out = frames.run(&vm, Lang::Korean, false, Vec::new(), now);
+        assert!(!out.start_bridge, "{state:?}: pressed by itself");
+        let offered = state == ConnState::DisconnectedOrStale;
+        assert_eq!(out.start_button.is_some(), offered, "{state:?}");
+        // English: only the safety texts, no start.
+        let english = frames.run(&vm, Lang::English, false, Vec::new(), now);
+        assert!(english.start_button.is_none(), "{state:?}");
+    }
+
+    let vm = vm_in(ConnState::DisconnectedOrStale, false, now);
+    let mut frames = Frames::new();
+    frames.start_available = true;
+    frames.run(&vm, Lang::Korean, false, Vec::new(), now);
+    let out = frames.run(&vm, Lang::Korean, false, Vec::new(), now);
+    let (rect, enabled) = out.start_button.expect("offered");
+    assert!(enabled);
+    let at = rect.center();
+    let press = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let a = frames.run(
+        &vm,
+        Lang::Korean,
+        false,
+        vec![Event::PointerMoved(at), press(true)],
+        now,
+    );
+    let b = frames.run(&vm, Lang::Korean, false, vec![press(false)], now);
+    assert!(a.start_bridge != b.start_bridge, "one click, one start");
+    assert!(!a.lock_pressed && !b.lock_pressed);
+
+    let mut frames = Frames::new();
+    frames.run(&vm, Lang::Korean, false, Vec::new(), now);
+    let out = frames.run(&vm, Lang::Korean, false, Vec::new(), now);
+    assert_eq!(out.start_button.map(|(_, e)| e), Some(false));
+}
+
+/// Design section 7: at the smallest window (720×480), in every state, with a dialog and the
+/// start notes, the lock button is whole inside the window, enabled, and clear of the content
+/// area where dialogs go.
+#[test]
+fn lock_button_fits_the_smallest_window() {
+    let now = Instant::now();
+    let window = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 480.0));
+    for lang in [Lang::Korean, Lang::English] {
+        for state in ConnState::ALL {
+            let case = format!("{state:?}, {lang:?}");
+            let vm = vm_in(state, true, now);
+            let mut frames = Frames::new();
+            frames.size = window.size();
+            // Long start lines, as after an exit that may have lost changes.
+            frames.start_lines = vec![
+                (admin_view::text::start_exited(Some(7), None), true),
+                (admin_view::text::START_HOW_TO_SEE_WHY.to_owned(), false),
+                (admin_view::text::start_exited(None, None), true),
+                (admin_view::text::START_NO_BREAKAWAY.to_owned(), true),
+            ];
+            frames.run(&vm, lang, true, Vec::new(), now);
+            let out = frames.run(&vm, lang, true, Vec::new(), now);
+            assert!(out.lock_enabled, "lock button disabled: {case}");
+            assert!(out.lock_rect.is_positive(), "no lock button: {case}");
+            assert!(
+                window.contains_rect(out.lock_rect),
+                "lock button cut off: {case}: {:?}",
+                out.lock_rect
+            );
+            assert!(
+                !out.content_rect.intersects(out.lock_rect),
+                "dialogs could cover the lock button: {case}"
+            );
+            let shortcut = frames.run(&vm, lang, true, vec![lock_key(true, false)], now);
+            assert!(shortcut.lock_pressed, "Ctrl+Shift+L did nothing: {case}");
         }
     }
 }

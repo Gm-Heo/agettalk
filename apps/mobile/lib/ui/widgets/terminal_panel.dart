@@ -12,6 +12,7 @@ import 'package:flutter/material.dart';
 import '../../protocol/rooms.dart';
 import '../room_text.dart';
 import '../sensitive_clipboard.dart';
+import '../theme.dart';
 import 'safe_cli_text.dart';
 
 class TerminalPanel extends StatefulWidget {
@@ -53,7 +54,7 @@ class _TerminalPanelState extends State<TerminalPanel> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final p = AppPalette.of(context);
     final lines = widget.text.split('\n');
     if (lines.isNotEmpty && lines.last.isEmpty) lines.removeLast();
     final folded = !_expanded && lines.length > widget.foldLines;
@@ -62,66 +63,82 @@ class _TerminalPanelState extends State<TerminalPanel> {
       for (final l in folded ? lines.take(widget.foldLines) : lines)
         capDisplayLine(l),
     ].join('\n');
-    final mono = TextStyle(
-      fontFamily: 'monospace',
-      fontSize: 13,
-      color: scheme.onSurface,
-    );
+    final mono = AppFonts.monoStyle(fontSize: 12.5, color: p.text, height: 1.45);
 
     final body = PlainRemoteText(
       shown.isEmpty ? '(출력 없음)' : shown,
       key: const ValueKey('terminal-text'),
-      style: mono,
+      style: shown.isEmpty ? mono.copyWith(color: p.textMuted) : mono,
       softWrap: _wrap,
     );
 
+    Widget tool(Key key, String tooltip, IconData icon, VoidCallback? onPressed, {bool? selected}) =>
+        IconButton(
+          key: key,
+          tooltip: tooltip,
+          visualDensity: VisualDensity.compact,
+          iconSize: 18,
+          isSelected: selected,
+          color: p.textMuted,
+          selectedIcon: Icon(icon, color: p.accent),
+          icon: Icon(icon),
+          onPressed: onPressed,
+        );
+
     return Container(
       key: const ValueKey('terminal-panel'),
-      margin: const EdgeInsets.only(top: 6),
+      margin: const EdgeInsets.only(top: Space.x2),
+      clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
-        color: scheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(6),
+        color: p.code,
+        borderRadius: BorderRadius.circular(Radii.control),
+        border: Border.all(color: p.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  '출력 ${lines.length}줄 · ${formatBytes(widget.text.length)}',
-                  style: theme.textTheme.labelSmall,
+          Container(
+            decoration: BoxDecoration(
+              border: Border(bottom: BorderSide(color: p.border)),
+            ),
+            padding: const EdgeInsets.only(left: Space.x3),
+            child: Row(
+              children: [
+                Icon(Icons.terminal, size: 14, color: p.textMuted),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '출력 ${lines.length}줄 · ${formatBytes(widget.text.length)}',
+                    style: theme.textTheme.labelSmall,
+                  ),
                 ),
-              ),
-              IconButton(
-                key: const ValueKey('terminal-wrap'),
-                tooltip: _wrap ? '줄바꿈 끄기' : '줄바꿈 켜기',
-                visualDensity: VisualDensity.compact,
-                isSelected: _wrap,
-                icon: const Icon(Icons.wrap_text),
-                onPressed: () => setState(() => _wrap = !_wrap),
-              ),
-              IconButton(
-                key: const ValueKey('terminal-copy'),
-                tooltip: '출력 복사',
-                visualDensity: VisualDensity.compact,
-                icon: const Icon(Icons.copy),
-                onPressed: widget.text.isEmpty
-                    ? null
-                    : () {
-                        unawaited(
-                          SensitiveClipboard.copy(sanitizeCliText(widget.text)),
-                        );
-                        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                          const SnackBar(content: Text('출력을 복사했습니다')),
-                        );
-                      },
-              ),
-            ],
+                tool(
+                  const ValueKey('terminal-wrap'),
+                  _wrap ? '줄바꿈 끄기' : '줄바꿈 켜기',
+                  Icons.wrap_text,
+                  () => setState(() => _wrap = !_wrap),
+                  selected: _wrap,
+                ),
+                tool(
+                  const ValueKey('terminal-copy'),
+                  '출력 복사',
+                  Icons.copy_rounded,
+                  widget.text.isEmpty
+                      ? null
+                      : () {
+                          unawaited(
+                            SensitiveClipboard.copy(sanitizeCliText(widget.text)),
+                          );
+                          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                            const SnackBar(content: Text('출력을 복사했습니다')),
+                          );
+                        },
+                ),
+              ],
+            ),
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+            padding: const EdgeInsets.fromLTRB(Space.x3, Space.x2 + 2, Space.x3, Space.x3),
             child: _wrap
                 ? body
                 : SingleChildScrollView(
@@ -130,13 +147,18 @@ class _TerminalPanelState extends State<TerminalPanel> {
                   ),
           ),
           if (lines.length > widget.foldLines)
-            TextButton(
-              key: const ValueKey('terminal-fold'),
-              onPressed: () => setState(() => _expanded = !_expanded),
-              child: Text(
-                _expanded
-                    ? '접기'
-                    : '전체 보기 (${lines.length - widget.foldLines}줄 더)',
+            Container(
+              decoration: BoxDecoration(
+                border: Border(top: BorderSide(color: p.border)),
+              ),
+              child: TextButton(
+                key: const ValueKey('terminal-fold'),
+                onPressed: () => setState(() => _expanded = !_expanded),
+                child: Text(
+                  _expanded
+                      ? '접기'
+                      : '전체 보기 (${lines.length - widget.foldLines}줄 더)',
+                ),
               ),
             ),
           for (final g in widget.gaps)
@@ -184,16 +206,23 @@ class _Notice extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final p = AppPalette.of(context);
+    final fg = Theme.of(context).colorScheme.onErrorContainer;
     return Container(
-      color: scheme.errorContainer,
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: p.dangerSoft,
+        border: Border(top: BorderSide(color: p.softBorder(p.danger))),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: 6),
       child: Row(
         children: [
-          Icon(icon, size: 16, color: scheme.onErrorContainer),
-          const SizedBox(width: 6),
+          Icon(icon, size: 16, color: p.danger),
+          const SizedBox(width: Space.x2),
           Expanded(
-            child: Text(text, style: TextStyle(color: scheme.onErrorContainer)),
+            child: Text(
+              text,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(color: fg),
+            ),
           ),
         ],
       ),

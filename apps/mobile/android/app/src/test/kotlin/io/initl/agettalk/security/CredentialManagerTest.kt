@@ -100,13 +100,75 @@ class CredentialManagerTest {
         usePin: SpkiPin = pin,
         certKeyAlias: String = alias,
         bridgeId: String = bridge,
+        name: String? = null,
     ) {
         val deviceId = UUID.randomUUID().toString()
         val cert =
             TestPki.deviceCertificate(ca, keys.pairs.getValue(certKeyAlias).public, deviceId)
         manager.commit(
             bridgeId, alias, usePin, deviceId, endpoint, cert.encoded, ca.certificate.encoded,
+            name,
         )
+    }
+
+    @Test
+    fun displayNameSurvivesARestartAndARepairWithoutOne() {
+        val first = newAlias()
+        manager.ensureKey(first)
+        commit(first, name = "집 PC · 서재")
+        manager = newManager()
+        assertEquals("집 PC · 서재", manager.get(bridge)!!.displayName)
+        assertTrue(File(dir, "$bridge.cred").readText().startsWith("agettalk-credential-v2\n"))
+
+        // A later pairing that sends no name keeps the stored one; a new name replaces it.
+        val second = newAlias()
+        manager.ensureKey(second)
+        commit(second)
+        assertEquals("집 PC · 서재", manager.get(bridge)!!.displayName)
+        val third = newAlias()
+        manager.ensureKey(third)
+        commit(third, name = "Office")
+        assertEquals("Office", newManager().get(bridge)!!.displayName)
+    }
+
+    @Test
+    fun v1RecordsWithoutANameStillLoad() {
+        val alias = pair()
+        val file = File(dir, "$bridge.cred")
+        // Rewrite as an older build did: v1 magic, no name line.
+        val lines = file.readText().split('\n').toMutableList()
+        assertEquals(9, lines.size)
+        lines[0] = "agettalk-credential-v1"
+        lines.removeAt(7)
+        file.writeText(lines.joinToString("\n"))
+
+        manager = newManager()
+        val record = manager.get(bridge)!!
+        assertNull(record.displayName)
+        assertEquals(alias, record.keyAlias)
+        assertEquals(listOf(bridge), manager.list().map { it.bridgeId })
+        assertEquals(bridge, manager.identityFor(alias, pin).bridgeId)
+
+        // A v1 header with a v2 body (or the reverse) is damaged, not guessed at.
+        file.writeText(file.readText().replaceFirst("-v1", "-v2"))
+        assertEquals(ErrorCodes.CREDENTIAL_CORRUPT, codeOf { manager.get(bridge) })
+    }
+
+    @Test
+    fun badNamesAreRefusedAndADamagedNameIsCorrupt() {
+        val alias = newAlias()
+        manager.ensureKey(alias)
+        for (bad in listOf("", "a\nb", "tab\there", "x".repeat(CredentialStore.MAX_NAME_BYTES + 1))) {
+            assertEquals(ErrorCodes.INVALID_ARGUMENT, codeOf { commit(alias, name = bad) })
+        }
+        assertNull(manager.get(bridge))
+        commit(alias, name = "가".repeat(CredentialStore.MAX_NAME_BYTES / 3))
+
+        val file = File(dir, "$bridge.cred")
+        val lines = file.readText().split('\n').toMutableList()
+        lines[7] = "not base64!"
+        file.writeText(lines.joinToString("\n"))
+        assertEquals(ErrorCodes.CREDENTIAL_CORRUPT, codeOf { manager.get(bridge) })
     }
 
     private fun pair(bridgeId: String = bridge): String =

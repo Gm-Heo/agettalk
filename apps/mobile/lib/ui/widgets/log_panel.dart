@@ -8,14 +8,21 @@
 /// - 구독 상태(받는 중·중지됨과 이유·연결 끊김), 파일 회전·잘림, 누락 구간(`stream.gap`)을
 ///   보여 준다.
 /// - 줄마다 화면 읽기 알림을 내지 않는다(liveRegion 없음).
+/// - 줄마다 이 휴대폰이 **받은** 시각을 보인다(서버 시각이 아니다, 끌 수 있다).
+/// - 자동 스크롤: 새 줄이 오면 맨 아래로 따라간다. 위로 끌면 꺼지고, 끝까지 내리거나 켜면 다시
+///   따라간다. 표시 일시정지 중에는 움직이지 않는다.
 library;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
 
 import '../../protocol/rooms.dart';
 import '../../session/room_models.dart';
+import '../privacy.dart';
 import '../room_text.dart';
+import '../theme.dart';
 import 'safe_cli_text.dart';
+import 'ui_kit.dart';
 
 /// `log.state.reason` 문구.
 String logStopReasonLabel(String? reason) => switch (reason) {
@@ -29,6 +36,13 @@ String logStopReasonLabel(String? reason) => switch (reason) {
     null => '끝났습니다',
   },
 };
+
+/// 받은 시각 표시(이 휴대폰의 현지 시각, `HH:mm:ss`).
+String formatLogTime(DateTime t) {
+  String two(int v) => v.toString().padLeft(2, '0');
+  final l = t.toLocal();
+  return '${two(l.hour)}:${two(l.minute)}:${two(l.second)}';
+}
 
 class LogPanel extends StatefulWidget {
   const LogPanel({
@@ -50,16 +64,76 @@ class LogPanel extends StatefulWidget {
 
 class _LogPanelState extends State<LogPanel> {
   final _filter = TextEditingController();
-  List<String>? _paused;
+  final _scroll = ScrollController();
+
+  /// 표시 일시정지 때 찍어 둔 줄과 받은 시각.
+  List<(String, DateTime?)>? _paused;
 
   /// 일시정지한 때의 [RoomView.logLinesReceived]. 줄 목록이 상한에 차서 길이가 그대로여도 새
   /// 줄을 센다.
   int _receivedAtPause = 0;
 
+  /// 새 줄이 오면 맨 아래로 따라간다. 사용자가 위로 스크롤하면 꺼진다.
+  bool _autoScroll = true;
+  bool _showTime = true;
+
+  AppLock? _lock;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final lock = AppLockScope.maybeOf(context);
+    if (!identical(lock, _lock)) {
+      _lock?.removeListener(_onLock);
+      _lock = lock?..addListener(_onLock);
+    }
+  }
+
+  /// 잠기면 일시정지 때 찍어 둔 줄과 받은 시각을 버린다(저장소가 지운 로그가 화면에 남지 않게).
+  void _onLock() {
+    if ((_lock?.locked ?? false) && _paused != null) setState(() => _paused = null);
+  }
+
   @override
   void dispose() {
+    _lock?.removeListener(_onLock);
     _filter.dispose();
+    _scroll.dispose();
     super.dispose();
+  }
+
+  List<(String, DateTime?)> _entries() {
+    final r = widget.room;
+    return [for (var i = 0; i < r.logLines.length; i++) (r.logLines[i], r.logTimeAt(i))];
+  }
+
+  /// 지연 목록의 `maxScrollExtent` 는 추정값이라(줄 높이가 제각각이다) 한 번의 이동으로는 끝에
+  /// 닿지 않을 수 있다. 다음 프레임에 다시 확인해, 끝에 닿을 때까지 따라간다.
+  void _toBottom() {
+    if (!mounted || !_scroll.hasClients) return;
+    final position = _scroll.position;
+    if ((position.maxScrollExtent - position.pixels).abs() < 0.5) return;
+    _scroll.jumpTo(position.maxScrollExtent);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_autoScroll) _toBottom();
+    });
+  }
+
+  void _setAutoScroll(bool on) {
+    setState(() => _autoScroll = on);
+    if (on) WidgetsBinding.instance.addPostFrameCallback((_) => _toBottom());
+  }
+
+  bool _onUserScroll(UserScrollNotification n) {
+    // 위로 끌면(앞쪽으로) 따라가기를 멈춘다. 끝까지 내리면 다시 따라간다.
+    if (n.direction == ScrollDirection.forward && _autoScroll) {
+      setState(() => _autoScroll = false);
+    } else if (n.direction == ScrollDirection.idle &&
+        !_autoScroll &&
+        n.metrics.extentAfter < 1) {
+      setState(() => _autoScroll = true);
+    }
+    return false;
   }
 
   List<String> _gaps() => [
@@ -90,36 +164,50 @@ class _LogPanelState extends State<LogPanel> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final live = widget.room.logLines;
-    final source = _paused ?? live;
-    final q = _filter.text;
+    final p = AppPalette.of(context);
+    final paused = _paused;
+    final source = paused ?? _entries();
+    final q = _filter.text.toLowerCase();
     final matched = q.isEmpty
         ? source
-        : [for (final l in source) if (l.toLowerCase().contains(q.toLowerCase())) l];
+        : [for (final l in source) if (l.$1.toLowerCase().contains(q)) l];
     final shown = matched.length > widget.maxShown
         ? matched.sublist(matched.length - widget.maxShown)
         : matched;
-    final newSincePause = _paused == null
+    final newSincePause = paused == null
         ? 0
         : (widget.room.logLinesReceived - _receivedAtPause).clamp(0, 1 << 30);
     final gaps = _gaps();
     final follow = widget.room.follow;
     final canStop = follow != null && follow.active && widget.onStop != null;
+    final receiving = follow != null && follow.active && !follow.linkLost;
+    if (_autoScroll && paused == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _autoScroll) _toBottom();
+      });
+    }
+    final mono = AppFonts.monoStyle(fontSize: 12, color: p.text, height: 1.45);
+    final timeStyle = AppFonts.monoStyle(fontSize: 11, color: p.textMuted, height: 1.6);
+
+    Widget strip(Key? key, String text, Tone tone) => NoticeBanner(
+      key: key,
+      tone: tone,
+      text: text,
+      margin: const EdgeInsets.fromLTRB(Space.x3, Space.x2, Space.x3, 0),
+    );
 
     return Column(
       key: const ValueKey('log-panel'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Container(
+        NoticeBanner(
           key: const ValueKey('log-follow-state'),
-          color: follow != null && follow.active && !follow.linkLost
-              ? theme.colorScheme.primaryContainer
-              : theme.colorScheme.secondaryContainer,
-          padding: const EdgeInsets.all(8),
-          child: Text(_followText(follow)),
+          tone: receiving ? Tone.accent : (follow?.linkLost ?? false ? Tone.warn : Tone.neutral),
+          icon: receiving ? Icons.sensors : Icons.sensors_off_outlined,
+          text: _followText(follow),
         ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+          padding: const EdgeInsets.fromLTRB(Space.x3, Space.x3, Space.x3, 0),
           child: TextField(
             key: const ValueKey('log-filter'),
             controller: _filter,
@@ -128,24 +216,25 @@ class _LogPanelState extends State<LogPanel> {
             enableSuggestions: false,
             decoration: const InputDecoration(
               isDense: true,
-              prefixIcon: Icon(Icons.filter_list),
-              labelText: '받은 줄에서 검색·필터',
-              border: OutlineInputBorder(),
+              prefixIcon: Icon(Icons.filter_list, size: 20),
+              hintText: '받은 줄에서 검색·필터',
             ),
           ),
         ),
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8),
+          padding: const EdgeInsets.fromLTRB(Space.x3, Space.x2, Space.x3, 0),
           child: Wrap(
-            spacing: 8,
+            spacing: Space.x2,
+            runSpacing: Space.x2,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               OutlinedButton.icon(
                 key: const ValueKey('log-pause'),
-                icon: Icon(_paused == null ? Icons.pause : Icons.play_arrow),
-                label: Text(_paused == null ? '표시 일시정지' : '표시 재개'),
+                style: OutlinedButton.styleFrom(minimumSize: const Size(0, 40)),
+                icon: Icon(paused == null ? Icons.pause : Icons.play_arrow, size: 18),
+                label: Text(paused == null ? '표시 일시정지' : '표시 재개'),
                 onPressed: () => setState(() {
-                  _paused = _paused == null ? List.of(live) : null;
+                  _paused = _paused == null ? _entries() : null;
                   _receivedAtPause = widget.room.logLinesReceived;
                 }),
               ),
@@ -153,61 +242,115 @@ class _LogPanelState extends State<LogPanel> {
                 message: '서버에서 받기를 멈춥니다 (표시 일시정지와 다름)',
                 child: OutlinedButton(
                   key: const ValueKey('log-stop'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(0, 40),
+                    foregroundColor: p.danger,
+                  ),
                   onPressed: canStop ? widget.onStop : null,
                   child: const Text('구독 중지'),
                 ),
               ),
+              FilterChip(
+                key: const ValueKey('log-autoscroll'),
+                label: const Text('자동 스크롤'),
+                tooltip: '새 줄이 오면 맨 아래로 따라갑니다',
+                selected: _autoScroll,
+                onSelected: _setAutoScroll,
+              ),
+              FilterChip(
+                key: const ValueKey('log-show-time'),
+                label: const Text('받은 시각'),
+                tooltip: '줄마다 이 휴대폰이 받은 시각을 보입니다 (서버 시각 아님)',
+                selected: _showTime,
+                onSelected: (v) => setState(() => _showTime = v),
+              ),
               Text(
                 '${shown.length}/${source.length}줄'
-                '${_paused == null ? '' : ' · 일시정지 중 새 줄 $newSincePause개 (받기는 계속됨)'}',
+                '${paused == null ? '' : ' · 일시정지 중 새 줄 $newSincePause개 (받기는 계속됨)'}',
                 style: theme.textTheme.bodySmall,
               ),
             ],
           ),
         ),
         if (widget.room.logLinesDroppedWhileLocked > 0)
-          Container(
-            key: const ValueKey('log-dropped-locked'),
-            color: theme.colorScheme.secondaryContainer,
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-            child: Text(
-              '화면이 잠긴 동안 받은 ${widget.room.logLinesDroppedWhileLocked}줄은 표시하지 않습니다',
-            ),
+          strip(
+            const ValueKey('log-dropped-locked'),
+            '화면이 잠긴 동안 받은 ${widget.room.logLinesDroppedWhileLocked}줄은 표시하지 않습니다',
+            Tone.neutral,
           ),
         if (widget.room.logCutBytes > 0)
-          Container(
-            key: const ValueKey('log-cut-bytes'),
-            color: theme.colorScheme.secondaryContainer,
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-            child: Text(
-              '한 줄 상한(16 KiB)을 넘어 잘린 부분 ${formatBytes(widget.room.logCutBytes)}은 받지 못했습니다',
-            ),
+          strip(
+            const ValueKey('log-cut-bytes'),
+            '한 줄 상한(16 KiB)을 넘어 잘린 부분 ${formatBytes(widget.room.logCutBytes)}은 받지 못했습니다',
+            Tone.warn,
           ),
-        for (final g in gaps)
-          Container(
-            color: theme.colorScheme.errorContainer,
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-            child: Text('누락 구간: $g'),
-          ),
+        for (final g in gaps) strip(null, '누락 구간: $g', Tone.danger),
         if (widget.room.logGapsDropped > 0)
-          Container(
-            key: const ValueKey('log-gaps-more'),
-            color: theme.colorScheme.errorContainer,
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-            child: Text('누락 구간 ${widget.room.logGapsDropped}개 더'),
+          strip(
+            const ValueKey('log-gaps-more'),
+            '누락 구간 ${widget.room.logGapsDropped}개 더',
+            Tone.danger,
           ),
         Expanded(
-          child: shown.isEmpty
-              ? const Center(child: Text('받은 로그가 없습니다'))
-              : ListView.builder(
-                  key: const ValueKey('log-lines'),
-                  padding: const EdgeInsets.all(8),
-                  itemCount: shown.length,
-                  itemBuilder: (context, i) => PlainRemoteText(
-                    capDisplayLine(shown[i]),
-                    style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+          child: Container(
+            margin: const EdgeInsets.all(Space.x3),
+            clipBehavior: Clip.antiAlias,
+            decoration: BoxDecoration(
+              color: p.code,
+              borderRadius: BorderRadius.circular(Radii.control),
+              border: Border.all(color: p.border),
+            ),
+            child: shown.isEmpty
+                ? Center(
+                    child: Text('받은 로그가 없습니다', style: theme.textTheme.bodySmall),
+                  )
+                : Stack(
+                    children: [
+                      NotificationListener<UserScrollNotification>(
+                        onNotification: _onUserScroll,
+                        child: ListView.builder(
+                          key: const ValueKey('log-lines'),
+                          controller: _scroll,
+                          padding: const EdgeInsets.fromLTRB(Space.x3, Space.x2, Space.x3, Space.x2),
+                          itemCount: shown.length,
+                          itemBuilder: (context, i) {
+                            final (line, at) = shown[i];
+                            final text = PlainRemoteText(capDisplayLine(line), style: mono);
+                            if (!_showTime) return text;
+                            return Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                SizedBox(
+                                  width: 64,
+                                  child: Text(
+                                    at == null ? '--:--:--' : formatLogTime(at),
+                                    style: timeStyle,
+                                  ),
+                                ),
+                                Expanded(child: text),
+                              ],
+                            );
+                          },
+                        ),
+                      ),
+                      if (!_autoScroll && paused == null)
+                        Positioned(
+                          right: Space.x2,
+                          bottom: Space.x2,
+                          child: IconButton.filled(
+                            key: const ValueKey('log-jump-bottom'),
+                            tooltip: '맨 아래로 (자동 스크롤 켜기)',
+                            style: IconButton.styleFrom(
+                              backgroundColor: p.accent,
+                              foregroundColor: p.onAccent,
+                            ),
+                            icon: const Icon(Icons.arrow_downward_rounded),
+                            onPressed: () => _setAutoScroll(true),
+                          ),
+                        ),
+                    ],
                   ),
-                ),
+          ),
         ),
       ],
     );
@@ -232,14 +375,17 @@ class LogScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: const Text('로그')),
-    body: ListenableBuilder(
-      listenable: listenable,
-      builder: (context, _) {
-        final r = room();
-        return r == null
-            ? const Center(child: Text('방이 없습니다'))
-            : LogPanel(room: r, onStop: onStop);
-      },
+    body: SafeArea(
+      top: false,
+      child: ListenableBuilder(
+        listenable: listenable,
+        builder: (context, _) {
+          final r = room();
+          return r == null
+              ? const Center(child: Text('방이 없습니다'))
+              : LogPanel(room: r, onStop: onStop);
+        },
+      ),
     ),
   );
 }

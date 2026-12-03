@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import '../protocol/endpoint.dart';
 import '../protocol/json_guard.dart';
+import '../protocol/name_rules.dart';
 import '../protocol/protocol_exception.dart';
 import 'native_security_channel.dart';
 import 'security_exception.dart';
@@ -16,6 +17,7 @@ class BridgeCredential {
     required this.keyAlias,
     required this.deviceId,
     required this.serviceEndpoint,
+    this.displayName,
   });
 
   final String bridgeId;
@@ -23,6 +25,16 @@ class BridgeCredential {
   final String keyAlias;
   final String deviceId;
   final Uri serviceEndpoint;
+
+  /// 브릿지 표시 이름(QR 의 `serverName`). 이름 없이 저장된 이전 기록은 null.
+  final String? displayName;
+
+  /// 저장할 수 있는 표시 이름의 최대 UTF-8 바이트 (QR 문자열 상한과 같다).
+  static const int maxDisplayNameBytes = 256;
+
+  /// 저장·표시해도 되는 이름인지 ([isValidName] + 길이).
+  static bool isStorableName(String name) =>
+      isValidName(name) && utf8ByteLength(name) <= maxDisplayNameBytes;
 }
 
 /// 브릿지별 기기 인증서 저장소. 인증서는 bridgeId·pin·키 별칭과 함께 저장된다.
@@ -91,13 +103,23 @@ class NativeBridgeCredentialStore implements BridgeCredentialStore {
       'bridgeId': id,
     });
     if (raw == null) return null;
-    final r = NativeReply(raw, const {
+    // `displayName` 은 이름을 함께 저장한 기록에만 있다(이전 기록에는 없다).
+    final hasName = raw is Map && raw.containsKey('displayName');
+    final r = NativeReply(raw, {
       'bridgeId',
       'pin',
       'alias',
       'deviceId',
       'serviceEndpoint',
+      if (hasName) 'displayName',
     });
+    String? name;
+    if (hasName) {
+      final v = raw['displayName'];
+      if (v is! String) NativeSecurityChannel.malformed();
+      // 규칙에 맞지 않는 이름은 쓰지 않는다(접속 정보는 그대로 쓸 수 있다).
+      name = BridgeCredential.isStorableName(v) ? v : null;
+    }
     final pin = r.string('pin');
     final alias = r.string('alias');
     final deviceId = r.string('deviceId');
@@ -124,6 +146,7 @@ class NativeBridgeCredentialStore implements BridgeCredentialStore {
       keyAlias: alias,
       deviceId: deviceId,
       serviceEndpoint: endpoint,
+      displayName: name,
     );
   }
 
@@ -138,6 +161,9 @@ class NativeBridgeCredentialStore implements BridgeCredentialStore {
     'pin': credential.serverKeyFingerprint,
     'deviceId': credential.deviceId,
     'serviceEndpoint': endpointText(credential.serviceEndpoint),
+    if (credential.displayName case final name?
+        when BridgeCredential.isStorableName(name))
+      'displayName': name,
     'certificateDer': certificateDer,
     'caCertDer': caCertDer,
   });

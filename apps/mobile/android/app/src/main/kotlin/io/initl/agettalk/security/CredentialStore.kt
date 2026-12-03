@@ -18,6 +18,8 @@ class BridgeCredential(
     val deviceId: String,
     val serviceEndpoint: String,
     val certificateDer: ByteArray,
+    /** Shown in the bridge list. Null for v1 records, which were written without one. */
+    val displayName: String? = null,
 )
 
 /**
@@ -39,7 +41,10 @@ class CredentialStore(private val dir: File, private val syncDirectory: (File) -
         } catch (e: IOException) {
             fail(ErrorCodes.CREDENTIAL_STORAGE, e)
         }
-        if (lines.size != 8 || lines[0] != MAGIC || lines[1] != bridgeId || lines[7].isNotEmpty()) {
+        // v1: 8 lines, no name. v2: 9 lines, the name (base64 UTF-8, may be empty) is line 7.
+        val v1 = lines.size == 8 && lines[0] == MAGIC_V1
+        val v2 = lines.size == 9 && lines[0] == MAGIC
+        if (!(v1 || v2) || lines[1] != bridgeId || lines.last().isNotEmpty()) {
             fail(ErrorCodes.CREDENTIAL_CORRUPT)
         }
         return try {
@@ -50,6 +55,7 @@ class CredentialStore(private val dir: File, private val syncDirectory: (File) -
                 deviceId = lines[4].also { require(KeyAliases.isUuid(it)) },
                 serviceEndpoint = lines[5].also { Endpoints.service(it) },
                 certificateDer = Base64.getDecoder().decode(lines[6]),
+                displayName = if (v2) decodeName(lines[7]) else null,
             )
         } catch (e: IllegalArgumentException) {
             fail(ErrorCodes.CREDENTIAL_CORRUPT, e)
@@ -63,9 +69,13 @@ class CredentialStore(private val dir: File, private val syncDirectory: (File) -
      * could not be synced, so after a power loss the old record could come back.
      */
     fun write(c: BridgeCredential): Boolean {
+        requireValidName(c.displayName)
+        val name = c.displayName?.let {
+            Base64.getEncoder().encodeToString(it.toByteArray(Charsets.UTF_8))
+        } ?: ""
         val lines = listOf(
             MAGIC, c.bridgeId, c.pin.text, c.keyAlias, c.deviceId, c.serviceEndpoint,
-            Base64.getEncoder().encodeToString(c.certificateDer), "",
+            Base64.getEncoder().encodeToString(c.certificateDer), name, "",
         )
         val target = file(c.bridgeId)
         val temp = File(dir, "${c.bridgeId}.tmp")
@@ -121,9 +131,39 @@ class CredentialStore(private val dir: File, private val syncDirectory: (File) -
     }
 
     companion object {
-        private const val MAGIC = "agettalk-credential-v1"
+        /** Written by older builds: no display name. Still read. */
+        private const val MAGIC_V1 = "agettalk-credential-v1"
+        private const val MAGIC = "agettalk-credential-v2"
         private const val SUFFIX = ".cred"
         private const val MAX_FILE_BYTES = 64 * 1024L
+
+        /** Same limit as Dart `BridgeCredential.maxDisplayNameBytes`. */
+        const val MAX_NAME_BYTES = 256
+
+        /**
+         * A display name is 1..[MAX_NAME_BYTES] UTF-8 bytes without line breaks or other control
+         * characters. Dart checks the full name rules; this only keeps the record sane.
+         */
+        fun isValidName(name: String): Boolean {
+            val bytes = name.toByteArray(Charsets.UTF_8)
+            return name.isNotEmpty() &&
+                bytes.size <= MAX_NAME_BYTES &&
+                // An unpaired surrogate would not survive the UTF-8 round trip.
+                String(bytes, Charsets.UTF_8) == name &&
+                name.none { it.isISOControl() }
+        }
+
+        fun requireValidName(name: String?) {
+            if (name != null && !isValidName(name)) fail(ErrorCodes.INVALID_ARGUMENT)
+        }
+
+        /** Empty → no name. Bad base64 or a bad name throws [IllegalArgumentException] (corrupt). */
+        private fun decodeName(field: String): String? {
+            if (field.isEmpty()) return null
+            val name = String(Base64.getDecoder().decode(field), Charsets.UTF_8)
+            require(isValidName(name))
+            return name
+        }
 
         /** `fsync` on the directory itself, through Android's public system call API. */
         fun fsyncDirectory(dir: File) {

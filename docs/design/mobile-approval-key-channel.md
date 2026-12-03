@@ -114,7 +114,9 @@ Dart가 지키는 것(네이티브가 믿지 말 것, 심층 방어): 화면이 
 | `clipboard.copySensitive` | `{text: String, expirySeconds: int 1..600}` → `null` | `UIPasteboard` `.localOnly` + `.expirationDate`, 넣은 `changeCount` 를 기억 | S7: `ClipDescription.EXTRA_IS_SENSITIVE` + 설명 extras 의 무작위 표식, 만료는 앱 타이머 |
 | `clipboard.clearOwn` | `{}` → `null` | `changeCount` 가 같을 때만(그 사이 다른 복사가 없을 때만) 비움. 읽지 않음(붙여넣기 알림 없음) | S7: 설명(`ClipDescription`)의 표식이 같을 때만 비움. 내용은 읽지 않음. 백그라운드라 볼 수 없으면 비우지 않고 다시 포커스를 얻을 때 확인(§8) |
 | `credential.list` | `{}` → `[{bridgeId, deviceId}]` (최대 64, 정확히 두 키) | 읽을 수 있는 기록만, bridgeId 순서. pin·별칭·주소·인증서는 넣지 않는다 | S7: 같은 규칙(손상된 기록은 건너뜀) |
-| `credential.delete` | `{bridgeId}` → `null` | 있음(기존) | 있음(기존) |
+| `credential.delete` | `{bridgeId}` → `null` | 기기 키·인증서·승인 키·기록을 지운다(2026-12-03부터 승인 키 포함, Android 와 같음). 미검증 (Mac 빌드 필요) | 기기 키·승인 키·기록(기존) |
+| `credential.commit` 의 `displayName` | 선택 인자 `displayName: String`(1..256 B UTF-8, Dart 가 이름 규칙 확인) | 기록 v2 의 8번째 줄에 base64 로 저장 | 같음. 기록 v2(`agettalk-credential-v2`, 9줄) |
+| `credential.get` 의 `displayName` | 이름을 저장한 기록이면 응답에 `displayName: String` 이 더 있다. v1 기록(이름 없음)은 키가 없다 | v1·v2 둘 다 읽는다 | 같음 |
 
 - **알 수 없는 메서드:** 네이티브는 `notImplemented`(Dart `MissingPluginException`)로 답한다. Dart 는 조용히 넘기지 않는다: 화면 보호는 `PrivacyChannel.missing` 에 이름을 남기고 방 화면이 "화면 보호 미구현" 경고를 보인다. `credential.list` 는 빈 목록으로 본다. `appLock.authenticate` 는 아래 규칙.
 - **`appLock.authenticate` (S7 뒤):** 인증 없이 여는 대체 경로("기기 인증 미구현 (S7)" 경고와 "인증 없이 열기" 버튼)는 지웠다. 어느 플랫폼에서든 `notImplemented`·오류·`{ok:false}`·형식 오류는 잠금을 유지한다.
@@ -149,3 +151,21 @@ Dart가 지키는 것(네이티브가 믿지 말 것, 심층 방어): 화면이 
   - **남은 틈:** 사용자가 복사한 뒤 다른 앱으로 가서 돌아오지 않으면 우리 항목은 만료가 지나도 남는다(민감 표시로 미리보기·키보드 기록에서는 가려진다. Android 13+ 는 1시간 뒤 OS 가 지운다). 다음에 앱을 열어 포커스를 얻으면 정리된다.
 - **로그:** Kotlin 보안 코드에 `Log`·`println`·`printStackTrace` 가 없고 OkHttp 로깅 인터셉터도 없다(`ws.send` 프레임·`secret.submit` 포함).
 - **시험(JVM, 실기기 아님):** `ApprovalSigningInputTest`(§10.3 벡터 409 B·`b007008d…b315`, 필드 변경, 보이게 하기 벡터, 잘림 표시, 숨은 글자 확장 뒤 길이 상한과 잘림 줄, 만료), `ApprovalKeysTest`(소프트웨어 키·가짜 프롬프트: PoP·서명 검증, 재등록은 성공 뒤에만 이전 키 삭제, 취소·검증 실패·정책 실패면 새 키 없음·이전 키 유지, 72 B 초과·DER 아님 거부, digest 불일치·만료는 키 사용·프롬프트 전에 거부, 프롬프트 뒤 만료, `status` 는 signer 를 쓰지 않음, 취소·무효·없음 코드), `ApprovalKeyPolicyTest`(`KeyInfo` 판단, 색인 파일), `PromptGateTest`(`busy`·한 번만 답·시작 예외 뒤 해제·`dispose`, BiometricPrompt 코드 대응, `onAuthenticationFailed` 뒤 재시도), `OwnClipTest`(저장된 비우기 정리·표식 유실·파일), `CredentialManagerTest`(`listReturnsReadableRecordsInBridgeOrder`, `removeAlsoDeletesTheBridgesApprovalKeys`). Keystore·`KeyInfo` 실제 값·BiometricPrompt·클립보드·`FLAG_SECURE` 는 실기기에서 확인해야 한다.
+
+## 9. QR 카메라 스캔 (`qr.*`, 2026-12-03)
+
+상태: Android 구현·빌드 확인(**실기기 미검증**), iOS **미검증 (Mac 빌드 필요)**. 붙여넣기는 대체 경로로 남는다(권한 거부, 카메라 없음).
+
+| 메서드 | 인자 → 응답 |
+|---|---|
+| `qr.scan` | `{}` → `{text: String}`(정확히 한 키, 비어 있지 않음) 또는 `null`(취소) |
+| `qr.cancel` | `{}` → `null`. 진행 중인 스캔을 끝내며 그 스캔의 응답은 `null`. 없으면 아무것도 하지 않는다 |
+
+- **오류 코드:** `qr.no_camera`, `qr.permission_denied`(Android: 다음에 다시 물을 수 있음), `qr.permission_permanently_denied`(Android: "다시 묻지 않음"·두 번 거절·설정에서 끔. 첫 대화 상자를 답 없이 닫은 Android 11+ 도 여기로 올 수 있어 문구가 "설정에서 허용"과 "붙여넣기"를 함께 안내한다. iOS: 거절·제한은 모두 이것. iOS 는 한 번만 묻는다), `qr.camera_failed`, `qr.too_large`(UTF-8 4096 B 초과, `ProtocolLimits.maxQrPayloadBytes`; 내용은 버린다), 동시 호출 `busy`. Dart 는 응답 길이를 다시 확인한다.
+- **비밀:** `text` 에는 1회용 페어링 토큰이 있다. 네이티브는 응답에만 넣고 로그·저장·복사하지 않는다(Kotlin `QrDecoder.Outcome.Text` 는 data class 가 아니어서 `toString` 에도 없다). Dart 는 곧바로 `QrPairingPayload.parse` 에 넘기고 입력창에 넣지 않는다. 페어링 QR 이 아니면 그 내용(키 이름 등)을 화면에 옮기지 않고 오류 코드만 보인다.
+- **QR 만:** Android 는 ZXing `QRCodeReader` 만 쓰고(다른 바코드는 읽지 않음), QR 이 없는 프레임은 무시한다. iOS 는 `AVCaptureMetadataOutput.metadataObjectTypes = [.qr]`.
+- **생명 주기·잠금(`lib/ui/privacy.dart`):** 스캐너는 새 Activity·대화 상자 창·presented view controller 가 아니라 **같은 창에 얹은 뷰**다. 그래서 Flutter 생명 주기가 바뀌지 않아 앱이 잠기거나 페어링 화면 상태가 지워지지 않는다. 권한 대화 상자는 Android 에서 `onPause`(→ `inactive`, 가림만), iOS 에서 resign active(→ `inactive`)만 일으킨다. 사용자가 실제로 앱을 떠나면(Android `onStop`, iOS `didEnterBackground`) 스캔을 취소(`null`)하고 카메라를 놓는다. 이때 Flutter 는 평소처럼 `paused` 로 잠그며, 돌아왔을 때 스캐너가 잠금 화면을 덮지 않는다.
+- **화면 보호:** Dart 는 스캔하는 동안 `privacy.setSecure{enabled:true}` 를 잡는다(`PrivacyChannel.retainSecure`). Android 는 스캐너를 열 때 `FLAG_SECURE` 를 다시 켜고, 미리보기를 `TextureView`(`PreviewView` COMPATIBLE)로 그려 같은 창 표면에 들어가게 한다(별도 표면인 `SurfaceView` 를 쓰지 않음). iOS 는 스캐너 뷰를 `PrivacyShield` 덮개 아래에 넣고, 나중 덮개는 그 위에 얹힌다(녹화·미러링·앱 전환 화면에서 미리보기도 가림. 스크린샷은 iOS 에서 막을 수 없음, 기존 한계).
+- **취소 경로:** 화면의 "취소" 버튼, 뒤로(Android 13+ `OnBackInvokedCallback` `PRIORITY_OVERLAY`, 그 이전은 `onBackPressed`), VoiceOver 두 손가락 Z(iOS), `qr.cancel`(페어링 화면이 닫힐 때), 백그라운드. 엔진 종료(Android `cleanUpFlutterEngine`)는 응답 없이 닫는다.
+- **파일:** Android `QrScanner.kt`(권한·CameraX·화면), `QrDecoder.kt`(순수 ZXing 해석, JVM 시험 `QrDecoderTest`), `MainActivity.kt`(권한 결과·`onStop`·뒤로 전달). iOS `Runner/Security/QrScanner.swift`, `Info.plist` `NSCameraUsageDescription`. Dart `lib/security/qr_scanner.dart`, `lib/ui/screens/pairing_screen.dart`, 시험 `test/ui/pairing_scan_test.dart`.
+- **의존성(Android):** CameraX 1.5.3(`camera-core`·`camera-camera2`·`camera-lifecycle`·`camera-view`), ZXing `core` 3.5.4. ML Kit·Play 서비스·pub.dev 스캐너 플러그인은 쓰지 않는다. 이유와 전이 의존성은 `THIRD_PARTY.md`.

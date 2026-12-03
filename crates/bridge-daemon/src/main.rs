@@ -9,6 +9,8 @@
 //!        the Bridge)
 //! Keys and state are kept in %LOCALAPPDATA%/AGETTALK unless `--data-dir` is given.
 //! Non-loopback addresses are refused (G4 gate). There is no flag to enable external access.
+//! Without address options, the network settings saved on the PC apply (`config::apply_saved`):
+//! the server name, the ports, and same-network access to one private address of this PC.
 
 mod exit;
 #[cfg(windows)]
@@ -65,6 +67,7 @@ fn parse_args() -> Command {
     let mut args = std::env::args().skip(1).peekable();
     // Only as the first argument.
     let recover = args.next_if(|a| a == "recover").is_some();
+    let mut addresses_given = false;
     while let Some(a) = args.next() {
         if a == "--data-dir" {
             cfg.data_dir = Some(args.next().unwrap_or_else(|| usage()).into());
@@ -84,7 +87,13 @@ fn parse_args() -> Command {
             "--pairing-addr" => cfg.pairing_addr = addr(),
             _ => usage(),
         }
+        // Addresses named here are used as they are (loopback only); the saved network
+        // settings are then not read.
+        addresses_given = true;
     }
+    // The saved network settings (server name, same-network access, ports) apply only to a
+    // start without address options. They are changed only on the PC (admin channel).
+    cfg.use_saved_network = !recover && !addresses_given;
     if cfg.data_dir.is_none() {
         cfg.data_dir = default_data_dir();
     }

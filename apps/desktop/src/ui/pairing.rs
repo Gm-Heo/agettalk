@@ -16,10 +16,10 @@ use std::time::Instant;
 use admin_view::actions::UserAction;
 use admin_view::text;
 use bridge_admin::proto::{PairingPhase, PairingQr, SessionId};
-use eframe::egui::{Button, RichText, Ui};
+use eframe::egui::{self, RichText, Ui};
 
 use super::qr::{self, QrModules};
-use super::{Frame, Probe, UiAction, earlier_results, result_lines, risky, short_session};
+use super::{Frame, Probe, UiAction, earlier_results, result_lines, risky, short_session, theme};
 use crate::model::{ActionKind, Model};
 
 /// The QR's modules, made once per payload. Dropped as soon as the view-model has no QR.
@@ -75,60 +75,83 @@ pub fn draw(ui: &mut Ui, state: &mut PairingUi, model: &Model, now: Instant, fra
         )
     );
 
-    ui.horizontal(|ui| {
-        let start = vm.allowed(UserAction::PairingStart, now) && !active;
-        if ui.add_enabled(start, Button::new("페어링 시작")).clicked() {
-            frame.act(UiAction::StartPairing);
+    theme::card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let start = vm.allowed(UserAction::PairingStart, now) && !active;
+            if ui
+                .add_enabled(start, theme::primary(ui, "페어링 시작"))
+                .clicked()
+            {
+                frame.act(UiAction::StartPairing);
+            }
+            let cancellable = matches!(
+                phase,
+                Some(PairingPhase::Open | PairingPhase::AwaitingReveal | PairingPhase::Pending)
+            );
+            let cancel = vm.allowed(UserAction::PairingCancel, now) && cancellable;
+            if ui
+                .add_enabled(cancel, theme::button("페어링 취소"))
+                .clicked()
+            {
+                frame.act(UiAction::CancelPairing);
+            }
+        });
+        ui.add_space(4.0);
+        match screen.phase {
+            Some((session, phase)) => {
+                ui.label(format!(
+                    "페어링 요청   세션 {} · {} · {}",
+                    short_session(session),
+                    text::pairing_phase(phase),
+                    remaining(screen.remaining_ms)
+                ));
+            }
+            None => {
+                ui.weak("진행 중인 페어링 없음");
+            }
         }
-        let cancellable = matches!(
-            phase,
-            Some(PairingPhase::Open | PairingPhase::AwaitingReveal | PairingPhase::Pending)
-        );
-        let cancel = vm.allowed(UserAction::PairingCancel, now) && cancellable;
-        if ui.add_enabled(cancel, Button::new("페어링 취소")).clicked() {
-            frame.act(UiAction::CancelPairing);
+        if let Some(why) = screen.last_clear {
+            ui.weak(text::clear_reason(why));
         }
     });
-
-    match screen.phase {
-        Some((session, phase)) => {
-            ui.label(format!(
-                "페어링 요청   세션 {} · {} · {}",
-                short_session(session),
-                text::pairing_phase(phase),
-                remaining(screen.remaining_ms)
-            ));
-        }
-        None => {
-            ui.label("진행 중인 페어링 없음");
-        }
-    }
-    if let Some(why) = screen.last_clear {
-        ui.weak(text::clear_reason(why));
-    }
 
     // QR: only in `open`, only while the view-model keeps it.
     let modules = state.modules(screen.qr);
     if phase == Some(PairingPhase::Open) {
-        match modules {
+        theme::card(ui, |ui| match modules {
             Some(modules) => {
-                ui.horizontal(|ui| {
-                    qr::paint(ui, modules, 220.0);
-                    ui.label("휴대폰의 AGETTALK 앱으로 이 QR을 읽으세요.");
-                });
+                let note = "휴대폰의 AGETTALK 앱으로 이 QR을 읽으세요.";
+                // Beside the note when there is room for the QR at full size and the note.
+                let wide = ui.available_width() >= qr::MAX_SIDE + 160.0;
+                if wide {
+                    ui.horizontal_top(|ui| {
+                        let room = ui.available_width() - 160.0;
+                        qr::paint(ui, modules, 240.0, room);
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(note).strong());
+                        });
+                    });
+                } else {
+                    ui.label(RichText::new(note).strong());
+                    let room = ui.available_width();
+                    qr::paint(ui, modules, 240.0, room);
+                }
             }
             None => {
-                ui.horizontal(|ui| {
-                    ui.label("QR을 불러오는 중…");
-                    if ui.button("QR 다시 불러오기").clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("QR을 불러오는 중…");
+                    if ui.add(theme::button("QR 다시 불러오기")).clicked() {
                         frame.act(UiAction::QrAgain);
                     }
                 });
             }
-        }
+        });
     }
     if phase == Some(PairingPhase::AwaitingReveal) {
-        ui.label(text::WAITING_FOR_PHONE);
+        theme::card(ui, |ui| {
+            ui.label(text::WAITING_FOR_PHONE);
+        });
     }
 
     if let Some(shown) = screen.shown {
@@ -137,66 +160,96 @@ pub fn draw(ui: &mut Ui, state: &mut PairingUi, model: &Model, now: Instant, fra
         if risky::escape(ui) && screen.checked {
             frame.act(UiAction::SetPairingChecked(false));
         }
-        ui.separator();
-        ui.label(format!("세션 ID: {}", shown.session_id));
-        ui.label(format!("요청 ID: {}", shown.pairing_id));
-        ui.label(text::PHONE_NAME_LABEL);
-        ui.label(
-            RichText::new(text::quoted_name(&text::safe_name(
-                shown.device_name.as_str(),
-            )))
-            .strong(),
-        );
-        ui.label(format!("플랫폼: {}", text::platform(shown.platform)));
-        ui.label(text::fingerprint_line(Some(
-            shown.device_spki_fingerprint.as_str(),
-        )));
-        ui.horizontal(|ui| {
-            let sas = shown.sas.expose();
-            let (a, b) = sas.split_at(sas.len() / 2);
-            ui.label(
-                RichText::new(format!("{a} {b}"))
-                    .size(36.0)
-                    .monospace()
+        theme::card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            theme::row(ui, "세션 ID", |ui| {
+                ui.label(RichText::new(shown.session_id.to_string()).monospace())
+            });
+            theme::row(ui, "요청 ID", |ui| {
+                ui.label(RichText::new(shown.pairing_id.to_string()).monospace())
+            });
+            theme::row(ui, "이름", |ui| {
+                theme::caption(ui, text::PHONE_NAME_LABEL);
+                ui.label(
+                    RichText::new(text::quoted_name(&text::safe_name(
+                        shown.device_name.as_str(),
+                    )))
+                    .size(16.0)
                     .strong(),
-            );
-            ui.vertical(|ui| {
-                for step in text::PAIRING_STEPS {
-                    ui.label(step);
-                }
+                )
+            });
+            theme::row(ui, "플랫폼", |ui| {
+                ui.label(text::platform(shown.platform))
+            });
+            theme::row(ui, "기기 키", |ui| {
+                ui.label(
+                    RichText::new(text::fingerprint_line(Some(
+                        shown.device_spki_fingerprint.as_str(),
+                    )))
+                    .monospace(),
+                )
             });
         });
-        ui.label(RichText::new(text::PAIRING_WARNING).strong());
-        let (r, changed) = risky::checkbox(ui, screen.checked, text::PAIRING_CHECKBOX);
-        frame.probe(Probe::PairingCheck, &r);
-        if let Some(on) = changed {
-            frame.act(UiAction::SetPairingChecked(on));
-        }
-        ui.weak(text::DIALOG_KEYS);
-        ui.horizontal(|ui| {
-            let reject = ui.add_enabled(
-                vm.allowed(UserAction::PairingReject, now),
-                Button::new("거절"),
-            );
-            frame.probe(Probe::PairingReject, &reject);
-            if risky::clicked(ui, &reject) {
-                frame.act(UiAction::RejectPairing);
+        theme::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let sas = shown.sas.expose();
+                let (a, b) = sas.split_at(sas.len() / 2);
+                let p = *theme::palette(ui);
+                egui::Frame::new()
+                    .fill(p.bg)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .corner_radius(egui::CornerRadius::same(theme::CONTROL_RADIUS))
+                    .inner_margin(egui::Margin::symmetric(20, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{a} {b}"))
+                                .size(36.0)
+                                .monospace()
+                                .strong(),
+                        );
+                    });
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for step in text::PAIRING_STEPS {
+                        ui.label(step);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(theme::attention(ui, text::PAIRING_WARNING).strong());
+            let (r, changed) = risky::checkbox(ui, screen.checked, text::PAIRING_CHECKBOX);
+            frame.probe(Probe::PairingCheck, &r);
+            if let Some(on) = changed {
+                frame.act(UiAction::SetPairingChecked(on));
             }
-            ui.add_space(40.0);
-            let approve = ui.add_enabled(screen.approve_enabled, Button::new("승인"));
-            frame.probe(Probe::PairingApprove, &approve);
-            if risky::clicked(ui, &approve) {
-                frame.act(UiAction::ApprovePairing);
-            }
+            theme::caption(ui, text::DIALOG_KEYS);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let reject = ui.add_enabled(
+                    vm.allowed(UserAction::PairingReject, now),
+                    theme::button("거절"),
+                );
+                frame.probe(Probe::PairingReject, &reject);
+                if risky::clicked(ui, &reject) {
+                    frame.act(UiAction::RejectPairing);
+                }
+                ui.add_space(40.0);
+                let approve = ui.add_enabled(screen.approve_enabled, theme::primary(ui, "승인"));
+                frame.probe(Probe::PairingApprove, &approve);
+                if risky::clicked(ui, &approve) {
+                    frame.act(UiAction::ApprovePairing);
+                }
+            });
         });
     }
 
     if let Some(record) = model.action(ActionKind::Pairing) {
-        ui.separator();
-        ui.strong("마지막 페어링 요청");
-        for line in result_lines(record) {
-            ui.label(line);
-        }
-        earlier_results(ui, model, ActionKind::Pairing, frame);
+        theme::section(ui, "마지막 페어링 요청", |ui| {
+            for line in result_lines(record) {
+                ui.label(line);
+            }
+            earlier_results(ui, model, ActionKind::Pairing, frame);
+        });
     }
 }

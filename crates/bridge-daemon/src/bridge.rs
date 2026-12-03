@@ -564,6 +564,16 @@ async fn wait<T: Clone>(outcome: &mut Outcome<T>) -> Option<T> {
 
 pub struct Bridge;
 
+/// The saved network settings, and what the running Bridge made of them at its start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkInfo {
+    /// As on disk now (updated once a change is saved).
+    pub saved: bridge_storage::network::NetworkSettings,
+    /// As read at the start of this run: what `running` was made from.
+    pub started: bridge_storage::network::NetworkSettings,
+    pub running: crate::config::NetworkStatus,
+}
+
 #[cfg(test)]
 type InstallHook = Box<dyn FnOnce(&Arc<Ops>) + Send>;
 
@@ -576,6 +586,11 @@ pub struct PreparedBridge {
     saves: Arc<Saves>,
     first_run: bool,
     rooms: Arc<crate::rooms::Rooms>,
+    /// The saved network settings and what this run made of them (`config::apply_saved`).
+    network: NetworkInfo,
+    /// What to listen on instead if the service listener can't be opened with `config`
+    /// (`config::bind_fallback`). `None`: such a failure ends the start.
+    fallback: Option<BridgeConfig>,
 }
 
 /// PC-side control surface for the console, and later for admin IPC and the GUI. It exposes no
@@ -644,6 +659,13 @@ struct Ops {
     hooks: Hooks,
     /// The SSH/DB room state (S5-1). A leaf mutex: see `rooms/mod.rs`.
     rooms: Arc<crate::rooms::Rooms>,
+    /// The saved network settings (updated once a change is on disk) and what this run made of
+    /// them at its start. A leaf mutex, never held across an `await`.
+    network_info: Mutex<NetworkInfo>,
+    /// The port the pairing listener asks for (0: any).
+    pairing_port: u16,
+    /// Orders the writes of network settings and device permissions. Held across the write.
+    settings_writes: tokio::sync::Mutex<()>,
     /// Ends once every service connection, WebSockets included, has given back its slot.
     #[cfg(feature = "test-hooks")]
     service_task: tokio::task::JoinHandle<()>,
@@ -1164,6 +1186,174 @@ impl Ops {
         done
     }
 
+    // ------------------------------------------------------------- network settings, permissions
+
+    /// Save the network settings (they take effect at the next start). Checked, admitted
+    /// (`Work::Config`) and started now; the returned future only waits for the result, and the
+    /// write finishes even if it is dropped. `Ok(true)`: saved, but the rollback protection is
+    /// behind. **Fail closed during the emergency lock:** settings with same-network access on
+    /// are refused before anything is written; switching it off is always allowed.
+    fn network_set(
+        self: &Arc<Self>,
+        settings: bridge_storage::network::NetworkSettings,
+    ) -> impl Future<Output = Result<bool, crate::rooms::ChangeError>> + Send + use<> {
+        use crate::rooms::ChangeError;
+        let admitted = (|| {
+            if !crate::config::saved_ok(&settings) {
+                return Err(ChangeError::InvalidSetting);
+            }
+            // Turned on only for an address that this PC has now (as `networkGet` offers it).
+            // A saved address that vanished later is handled at the start (`apply_saved`).
+            if settings.lan_access {
+                let here = crate::netif::lan_addresses();
+                let chosen = settings
+                    .lan_address
+                    .as_deref()
+                    .and_then(|a| a.parse::<std::net::IpAddr>().ok());
+                if !chosen.is_some_and(|ip| here.contains(&ip)) {
+                    return Err(ChangeError::InvalidSetting);
+                }
+            }
+            if settings.lan_access && self.state.is_emergency_locked() {
+                return Err(ChangeError::Locked);
+            }
+            match self.saves.admit(Work::Config) {
+                Ok(permit) => Ok(permit),
+                Err(NotAdmitted::ShuttingDown) => Err(ChangeError::ShuttingDown),
+                Err(NotAdmitted::Busy) => Err(ChangeError::Busy),
+            }
+        })();
+        let ops = self.clone();
+        async move {
+            let permit = admitted?;
+            let runtime = ops.runtime.clone();
+            detached(&runtime, async move {
+                let _permit = permit;
+                let _order = ops.settings_writes.lock().await;
+                // Again, right before the write: a lock that came after admission refuses it too.
+                if settings.lan_access && ops.state.is_emergency_locked() {
+                    return Err(ChangeError::Locked);
+                }
+                let detail = format!(
+                    "network lanAccess={} lanAddress={} servicePort={} pairingPort={} serverName={}",
+                    if settings.lan_access { "on" } else { "off" },
+                    settings.lan_address.as_deref().unwrap_or("-"),
+                    settings.service_port,
+                    settings.pairing_port,
+                    if settings.server_name.is_some() { "custom" } else { "default" },
+                );
+                let note = bridge_storage::AuditNote {
+                    at: OffsetDateTime::now_utc(),
+                    event: bridge_storage::AuditEvent::ConfigChanged,
+                    device_id: None,
+                    detail: Some(detail),
+                };
+                let result = ops
+                    .write(ops.store.save_network(settings.clone(), note))
+                    .await;
+                let behind = match result {
+                    Ok(()) => false,
+                    Err(StoreError::AnchorBehind(_)) => true,
+                    Err(e) if e.nothing_written() => return Err(ChangeError::NotSaved(e.to_string())),
+                    Err(e) => {
+                        // Nothing runs on these settings before a restart, and the restart reads
+                        // what is on disk.
+                        tracing::error!(error = %e, "it is unknown whether the network settings were saved");
+                        return Err(ChangeError::SaveUnknown(e.to_string()));
+                    }
+                };
+                tracing::warn!(
+                    lan_access = settings.lan_access,
+                    "network settings saved: they take effect when the Bridge starts the next time"
+                );
+                ops.network_info
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .saved = settings;
+                Ok(behind)
+            })
+            .await
+        }
+    }
+
+    /// Give or take `room.create` of a paired device. Like [`Self::network_set`]: checked,
+    /// admitted and started now. A removal takes effect in memory first, for every later request
+    /// of the device (live connections included), whatever the write does; a grant only once it
+    /// is on disk. Giving it is refused during the emergency lock.
+    fn permission_set(
+        self: &Arc<Self>,
+        device_id: String,
+        granted: bool,
+    ) -> impl Future<Output = Result<bool, crate::rooms::ChangeError>> + Send + use<> {
+        use crate::rooms::ChangeError;
+        use bridge_security::registry::perm::ROOM_CREATE;
+        let admitted = (|| {
+            if !self.device_active(&device_id) {
+                return Err(ChangeError::NotFound);
+            }
+            if granted && self.state.is_emergency_locked() {
+                return Err(ChangeError::Locked);
+            }
+            match self.saves.admit(Work::Config) {
+                Ok(permit) => Ok(permit),
+                Err(NotAdmitted::ShuttingDown) => Err(ChangeError::ShuttingDown),
+                Err(NotAdmitted::Busy) => Err(ChangeError::Busy),
+            }
+        })();
+        let ops = self.clone();
+        async move {
+            let permit = admitted?;
+            let runtime = ops.runtime.clone();
+            detached(&runtime, async move {
+                let _permit = permit;
+                let _order = ops.settings_writes.lock().await;
+                if granted && ops.state.is_emergency_locked() {
+                    return Err(ChangeError::Locked);
+                }
+                if !granted && !ops.saves.set_permission(&device_id, ROOM_CREATE, false) {
+                    return Err(ChangeError::NotFound);
+                }
+                let note = bridge_storage::AuditNote {
+                    at: OffsetDateTime::now_utc(),
+                    event: bridge_storage::AuditEvent::ConfigChanged,
+                    device_id: Some(device_id.clone()),
+                    detail: Some(format!(
+                        "permission {ROOM_CREATE}={}",
+                        if granted { "granted" } else { "removed" }
+                    )),
+                };
+                let call = ops
+                    .store
+                    .set_device_permission(&device_id, ROOM_CREATE, granted, note);
+                let behind = match ops.write(call).await {
+                    Ok(()) => false,
+                    Err(StoreError::AnchorBehind(_)) => true,
+                    // Revoked or unknown on disk: nothing was written.
+                    Err(StoreError::Refused(_)) => return Err(ChangeError::NotFound),
+                    // A removal is already in effect in memory: "not run" would be wrong. It
+                    // is said as unclear (a restart gives the permission back).
+                    Err(e) if e.nothing_written() && !granted => {
+                        tracing::error!(device = %device_id, error = %e, "room.create was removed until the next start, but not saved");
+                        return Err(ChangeError::SaveUnknown(e.to_string()));
+                    }
+                    Err(e) if e.nothing_written() => return Err(ChangeError::NotSaved(e.to_string())),
+                    Err(e) => {
+                        tracing::error!(device = %device_id, error = %e, "it is unknown whether a permission change was saved");
+                        return Err(ChangeError::SaveUnknown(e.to_string()));
+                    }
+                };
+                if granted && !ops.saves.set_permission(&device_id, ROOM_CREATE, true) {
+                    // Revoked (or the state can't be trusted) while this was written: the device
+                    // can't use it, and nothing is given in memory.
+                    tracing::warn!(device = %device_id, "a permission was saved for a device that is no longer active");
+                }
+                tracing::info!(device = %device_id, granted, "room.create permission changed");
+                Ok(behind)
+            })
+            .await
+        }
+    }
+
     // ------------------------------------------------------------- emergency lock
 
     fn lock(self: &Arc<Self>) -> LockApplied {
@@ -1378,6 +1568,7 @@ impl Ops {
                 self.pairing.clone(),
                 Arc::new(move || conns.is_emergency_locked()),
                 self.hooks.clone(),
+                cfg.pairing_sources.exempt_loopback,
             ),
             ListenerKind::Pairing,
             ListenerLimits {
@@ -1385,6 +1576,7 @@ impl Ops {
                 max_connections: cfg.max_pairing_connections,
                 handshake_timeout: cfg.handshake_timeout,
                 request_timeout: Some(cfg.pairing_request_timeout),
+                sources: cfg.pairing_sources,
             },
             stop.clone(),
         );
@@ -1891,6 +2083,46 @@ impl Bridge {
     ) -> Result<PreparedBridge, StartError> {
         let start = StartValues::new(random)?;
         let (store, loaded) = StoreHandle::open(options).await?;
+        // The network of this run, from the saved settings (only for the program). Fails closed:
+        // anything that is not accepted, or an address that is not this PC's now, stays on
+        // loopback. The addresses are read only now, so a DHCP change shows up at each start.
+        let local = if config.use_saved_network {
+            crate::netif::lan_addresses()
+        } else {
+            Vec::new()
+        };
+        let base = config;
+        let (config, running) = crate::config::apply_saved(&base, &loaded.network, &local);
+        let fallback = crate::config::bind_fallback(&base, &config);
+        match running {
+            crate::config::NetworkStatus::Lan(ip) => tracing::warn!(
+                %ip,
+                "SAME-NETWORK ACCESS IS ON: phones on this PC's network can connect (internet access stays refused)"
+            ),
+            crate::config::NetworkStatus::AddressMissing(ip) => tracing::warn!(
+                %ip,
+                "same-network access is on, but this address is not this PC's any more: listening on this PC only. Pick an address again on the network settings screen and restart"
+            ),
+            crate::config::NetworkStatus::Refused => tracing::error!(
+                "the saved network settings are not accepted by this build: listening on this PC only, with the default name and ports"
+            ),
+            crate::config::NetworkStatus::NotUsed
+            | crate::config::NetworkStatus::LoopbackOnly
+            // Only `start_network` finds this out.
+            | crate::config::NetworkStatus::BindFailed => {}
+        }
+        if let Err(e) = config.validate() {
+            // Not expected: `apply_saved` only makes valid configurations. Nothing was written.
+            if let Err(cause) = store.close().await {
+                tracing::error!(error = %cause, "the storage worker died while the start failed");
+            }
+            return Err(e.into());
+        }
+        let network = NetworkInfo {
+            saved: loaded.network.clone(),
+            started: loaded.network.clone(),
+            running,
+        };
         let identity: Arc<BridgeIdentity> = Arc::new(loaded.identity);
         // The persisted lock is in place before any connection can be accepted. Device ids are
         // unique: they are the key of the verified store.
@@ -1906,6 +2138,8 @@ impl Bridge {
             saves,
             first_run: loaded.first_run,
             rooms,
+            network,
+            fallback,
         })
     }
 }
@@ -1942,14 +2176,40 @@ impl PreparedBridge {
         let Self {
             config,
             store,
-            state,
+            mut state,
             saves,
             first_run,
             rooms,
+            network: mut network_info,
+            fallback,
         } = self;
         let tls = service_server_config(&state.identity, state.registry.clone())
             .map_err(|_| StartError::Tls)?;
-        let listener = TcpListener::bind(config.service_addr).await?;
+        let (listener, config) = match TcpListener::bind(config.service_addr).await {
+            Ok(listener) => (listener, config),
+            Err(e) => {
+                // Only for the saved settings: they change only through a running Bridge, so a
+                // start that fails on them could never be repaired from the PC. Addresses named
+                // on the command line fail as they are.
+                let Some(fallback) = fallback else {
+                    return Err(e.into());
+                };
+                // `state` is not shared before the network starts.
+                let Some(only) = Arc::get_mut(&mut state) else {
+                    return Err(e.into());
+                };
+                tracing::error!(
+                    addr = %config.service_addr,
+                    error = %e,
+                    fallback = %fallback.service_addr,
+                    "THE SAVED NETWORK SETTINGS CAN'T BE USED: the service port could not be opened (held by another program, kept by Windows, or the address is not ready). Listening on this PC only, with the default ports. Pick other settings on the network screen and restart"
+                );
+                let listener = TcpListener::bind(fallback.service_addr).await?;
+                only.config = fallback.clone();
+                network_info.running = crate::config::NetworkStatus::BindFailed;
+                (listener, fallback)
+            }
+        };
         let service_addr = listener.local_addr()?;
         let service_endpoint = config.service_endpoint(service_addr.port())?;
         let checked = state.clone();
@@ -1980,6 +2240,7 @@ impl PreparedBridge {
                 max_connections: config.max_service_connections,
                 handshake_timeout: config.handshake_timeout,
                 request_timeout: None,
+                sources: config.service_sources,
             },
             ListenerStop::new(network.clone()),
         ));
@@ -2002,6 +2263,9 @@ impl PreparedBridge {
             pairing_start_slots: Arc::new(Semaphore::new(MAX_PAIRING_STARTS)),
             pairing_listener: Mutex::new(None),
             pairing_qr: Mutex::new(None),
+            network_info: Mutex::new(network_info),
+            pairing_port: config.pairing_addr.port(),
+            settings_writes: tokio::sync::Mutex::new(()),
             service_addr,
             first_run,
             network,
@@ -2525,6 +2789,36 @@ impl BridgeHandle {
             .clone()
             .admitted_change(request, file, Work::Config)
             .await
+    }
+
+    /// The saved network settings and what this run made of them, with the ports in use now
+    /// (service, pairing; the pairing port is the one asked for, 0 for any).
+    pub fn network_info(&self) -> (NetworkInfo, u16, u16) {
+        let info = self
+            .ops
+            .network_info
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        (info, self.ops.service_addr.port(), self.ops.pairing_port)
+    }
+
+    /// Save the network settings: see `Ops::network_set`. Admitted when called; `Ok(true)`
+    /// means saved with the rollback protection behind.
+    pub fn network_set(
+        &self,
+        settings: bridge_storage::network::NetworkSettings,
+    ) -> impl Future<Output = Result<bool, crate::rooms::ChangeError>> + Send + use<> {
+        self.ops.network_set(settings)
+    }
+
+    /// Give or take `room.create` of a paired device: see `Ops::permission_set`.
+    pub fn device_permission_set(
+        &self,
+        device_id: &str,
+        granted: bool,
+    ) -> impl Future<Output = Result<bool, crate::rooms::ChangeError>> + Send + use<> {
+        self.ops.permission_set(device_id.to_owned(), granted)
     }
 
     /// The SSH/DB room state, for reads (admin lists) and for S5-2.
@@ -6781,5 +7075,69 @@ pub(crate) mod tests {
         assert_eq!(again, Some(RejectRefusal::Changed));
         assert_eq!(phone.status(&h).unwrap(), "rejected");
         within(h.shutdown()).await;
+    }
+
+    /// M1: saved settings whose service port can't be opened (here held by another socket, as
+    /// another program would hold it) don't stop every later start: the Bridge listens on this
+    /// PC only, on the default ports (the base configuration's, port 0 in tests), says so, and
+    /// the owner can save other settings. Addresses named on the command line still fail.
+    #[tokio::test]
+    async fn a_saved_port_that_cannot_be_opened_falls_back_to_this_pc_only() {
+        use crate::config::NetworkStatus;
+        use bridge_storage::network::NetworkSettings;
+        let dir = TestDir::new();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(port >= crate::config::MIN_PORT);
+        let other = |p: u16| if p == port { p - 1 } else { p };
+        let saved = NetworkSettings {
+            server_name: Some("서재 PC".into()),
+            lan_access: false,
+            lan_address: None,
+            service_port: port,
+            pairing_port: other(28444),
+        };
+        let h = Bridge::start(dir.config()).await.unwrap();
+        within(h.network_set(saved.clone())).await.unwrap();
+        within(h.shutdown()).await;
+
+        // As the program starts: the saved settings are used.
+        let program = BridgeConfig {
+            use_saved_network: true,
+            ..dir.config()
+        };
+        let h = Bridge::start(program.clone()).await.unwrap();
+        let (info, service_port, pairing_port) = h.network_info();
+        assert_eq!(info.running, NetworkStatus::BindFailed);
+        assert_eq!((&info.saved, &info.started), (&saved, &saved));
+        assert!(h.service_addr().ip().is_loopback());
+        assert_ne!(service_port, port);
+        assert_eq!(pairing_port, 0, "the base's pairing port");
+        assert_eq!(h.server_name(), "서재 PC");
+        // Pairing works, on this PC only.
+        let session = within(h.start_pairing()).await.unwrap();
+        assert!(session.addr.ip().is_loopback());
+        assert!(session.qr.endpoint.starts_with("wss://127.0.0.1:"));
+        // The owner repairs it from the PC.
+        let fixed = NetworkSettings {
+            service_port: other(28443),
+            ..saved.clone()
+        };
+        within(h.network_set(fixed.clone())).await.unwrap();
+        assert_eq!(h.network_info().0.saved, fixed);
+        within(h.shutdown()).await;
+
+        // The same port named on the command line: the start fails as before.
+        let named = BridgeConfig {
+            service_addr: SocketAddr::new([127, 0, 0, 1].into(), port),
+            ..dir.config()
+        };
+        assert!(matches!(Bridge::start(named).await, Err(StartError::Io(_))));
+        // Repaired: the saved port is used again.
+        let h = Bridge::start(program).await.unwrap();
+        assert_eq!(h.network_info().0.running, NetworkStatus::LoopbackOnly);
+        assert_eq!(h.service_addr().port(), fixed.service_port);
+        within(h.shutdown()).await;
+        drop(held);
     }
 }

@@ -469,6 +469,9 @@ fn nothing_is_written_without_a_confirmed_action() {
                 ) | (
                     ConfigList::Rooms,
                     Some(bridge_admin::proto::Command::RoomsList(_))
+                ) | (
+                    ConfigList::Network,
+                    Some(bridge_admin::proto::Command::NetworkGet(_))
                 )
             );
             assert!(read, "{list:?}");
@@ -1009,4 +1012,253 @@ fn rejecting_a_pending_key_says_that_a_trusted_one_goes_too() {
     assert!(d.warnings().is_empty());
     let d = dialog(ConfigTarget::host_key_forget(&trusted, &page, r1()), t0);
     assert!(d.warnings().is_empty());
+}
+
+// ------------------------------------------------------------------ network and permissions
+
+fn network_view(
+    saved: crate::config::NetworkForm,
+    candidates: &[&str],
+) -> bridge_admin::proto::NetworkView {
+    use bridge_admin::proto::{LanAddress, NetworkRunning, NetworkSpec};
+    let saved = NetworkSpec {
+        server_name: None,
+        lan_access: saved.lan_access,
+        lan_address: saved.lan_address.map(|a| LanAddress::new(a).unwrap()),
+        service_port: saved.service_port.parse().unwrap(),
+        pairing_port: saved.pairing_port.parse().unwrap(),
+    };
+    bridge_admin::proto::NetworkView {
+        saved,
+        candidates: Bounded::new(
+            candidates
+                .iter()
+                .map(|a| LanAddress::new(*a).unwrap())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap(),
+        running: NetworkRunning::LoopbackOnly(bridge_admin::proto::Empty {}),
+        service_port: 18443,
+        pairing_port: 18444,
+        restart_needed: false,
+    }
+}
+
+fn off() -> crate::config::NetworkForm {
+    crate::config::NetworkForm {
+        server_name: String::new(),
+        lan_access: false,
+        lan_address: None,
+        service_port: "18443".into(),
+        pairing_port: "18444".into(),
+    }
+}
+
+/// The network form is checked as the daemon checks it: ports from 1024 that differ, a name
+/// under the name rule, and same-network access only on an address that this PC has now.
+#[test]
+fn the_network_form_follows_the_daemons_rules() {
+    let view = network_view(off(), &["192.168.0.10"]);
+    assert!(off().validate(&view).is_ok());
+    let with = |f: fn(&mut crate::config::NetworkForm)| {
+        let mut form = off();
+        f(&mut form);
+        form.validate(&view)
+    };
+    assert!(with(|f| f.service_port = "80".into()).is_err());
+    assert!(with(|f| f.pairing_port = "x".into()).is_err());
+    assert_eq!(
+        with(|f| f.pairing_port = "18443".into()),
+        Err(text::NETWORK_PORTS_SAME.to_owned())
+    );
+    assert!(with(|f| f.server_name = "a\nb".into()).is_err());
+    // On, but no address, or one that this PC doesn't list now.
+    assert_eq!(
+        with(|f| f.lan_access = true),
+        Err(text::NETWORK_ADDRESS_PICK.to_owned())
+    );
+    assert!(
+        with(|f| {
+            f.lan_access = true;
+            f.lan_address = Some("192.168.0.99".into());
+        })
+        .is_err()
+    );
+    let on = with(|f| {
+        f.lan_access = true;
+        f.lan_address = Some("192.168.0.10".into());
+        f.server_name = "거실 PC".into();
+    })
+    .unwrap();
+    assert!(on.lan_access);
+    assert_eq!(on.server_name.unwrap().as_str(), "거실 PC");
+}
+
+/// Turning same-network access on needs its own words and shows the warning; turning it off
+/// is the button only. During the emergency lock, only turning it on is refused.
+#[test]
+fn opening_the_pc_to_the_network_needs_its_own_typed_words() {
+    let t0 = Instant::now();
+    let view = network_view(off(), &["192.168.0.10"]);
+    let mut on = off();
+    on.lan_access = true;
+    on.lan_address = Some("192.168.0.10".into());
+    let target = ConfigTarget::network_set(&on, &view, r1()).unwrap();
+    assert!(target.loosens());
+    let mut d = dialog(target, t0);
+    assert_eq!(d.prompts().len(), 1);
+    assert_eq!(d.prompts()[0].label, text::LAN_PROMPT);
+    assert!(!d.warnings().is_empty());
+    assert!(d.confirm().is_none());
+    d.set_typed(0, "같은네트워크");
+    assert!(d.confirm().is_none());
+    d.set_typed(0, text::LAN_WORD);
+    match d.confirm() {
+        Some(ConfigChange::NetworkSet(spec)) => assert!(spec.lan_access),
+        other => panic!("{other:?}"),
+    }
+    // Saved on: turning it off asks nothing, and the lock doesn't refuse it.
+    let view = network_view(on.clone(), &["192.168.0.10"]);
+    let target = ConfigTarget::network_set(&off(), &view, r1()).unwrap();
+    assert!(!target.loosens());
+    let d = dialog(target, t0);
+    assert!(d.prompts().is_empty());
+    assert!(d.warnings().is_empty());
+    assert!(matches!(d.confirm(), Some(ConfigChange::NetworkSet(s)) if !s.lan_access));
+    // Kept on with only a new name: no words, but still refused by the lock.
+    let mut renamed = on.clone();
+    renamed.server_name = "서재".into();
+    let target = ConfigTarget::network_set(&renamed, &view, r1()).unwrap();
+    assert!(target.loosens());
+    assert!(dialog(target, t0).prompts().is_empty());
+}
+
+/// L3: turning same-network access off while the running Bridge listens on the network says
+/// plainly that it stays reachable until the restart, and that the emergency lock cuts at once.
+#[test]
+fn turning_lan_off_says_it_stays_reachable_until_the_restart() {
+    use bridge_admin::proto::{LanAddress, NetworkRunning};
+    let t0 = Instant::now();
+    let mut on = off();
+    on.lan_access = true;
+    on.lan_address = Some("192.168.0.10".into());
+    let mut view = network_view(on, &["192.168.0.10"]);
+    view.running = NetworkRunning::Lan(LanAddress::new("192.168.0.10").unwrap());
+    let d = dialog(ConfigTarget::network_set(&off(), &view, r1()).unwrap(), t0);
+    let warnings = d.warnings();
+    for line in text::LAN_OFF_WARNING {
+        assert!(warnings.iter().any(|w| w == line), "{line}");
+    }
+    assert!(d.prompts().is_empty(), "turning off asks for nothing");
+    // The running line names the fallback after a failed bind.
+    let line = text::network_running_line(
+        &NetworkRunning::BindFailed(bridge_admin::proto::Empty {}),
+        18443,
+        18444,
+    );
+    assert!(
+        line.contains("127.0.0.1") && line.contains("18443"),
+        "{line}"
+    );
+}
+
+/// L2: when the newest save's result isn't known, the listed saved values may not be on disk:
+/// turning same-network access on always needs its words (never easier), and the dialog says
+/// that the result was unclear.
+#[test]
+fn an_unclear_save_never_makes_turning_lan_on_easier() {
+    let t0 = Instant::now();
+    let mut on = off();
+    on.lan_access = true;
+    on.lan_address = Some("192.168.0.10".into());
+    // Listed as on (perhaps stale): keeping it on with a new name.
+    let view = network_view(on.clone(), &["192.168.0.10"]);
+    let mut renamed = on.clone();
+    renamed.server_name = "서재".into();
+    let target = ConfigTarget::network_set(&renamed, &view, r1()).unwrap();
+    assert!(dialog(target.clone(), t0).prompts().is_empty());
+    let d = dialog(target.saved_unclear(), t0);
+    assert_eq!(d.prompts().len(), 1);
+    assert_eq!(d.prompts()[0].label, text::LAN_PROMPT);
+    assert_eq!(d.lines()[0], text::NETWORK_SAVE_UNCLEAR);
+    // Off again: still the button only.
+    let d = dialog(
+        ConfigTarget::network_set(&off(), &view, r1())
+            .unwrap()
+            .saved_unclear(),
+        t0,
+    );
+    assert!(d.prompts().is_empty());
+    assert!(!d.loosens());
+}
+
+/// room.create: given only to a device that isn't revoked, with `yes` typed and a warning;
+/// taken with the button only. Bound to the device's full ID.
+#[test]
+fn room_create_is_given_with_a_typed_yes_and_taken_with_the_button() {
+    use bridge_admin::proto::{
+        DEVICES_PAGE_MAX, DeviceInput, DevicesPage, GrantablePermission, PageLimit, RevokedInput,
+        SaveState,
+    };
+    let t0 = Instant::now();
+    let (a, b) = (uuid(0xa1), uuid(0xb2));
+    let input = |id: &'static str, revoked| DeviceInput {
+        device_id: id,
+        name: "Pixel",
+        platform: "android",
+        serial: "0a",
+        device_spki_fingerprint: None,
+        registered_at: 0,
+        expires_at: 0,
+        revoked,
+        permissions: vec!["room.read"],
+        connection_count: 0,
+    };
+    let (a, b): (&'static str, &'static str) = (a.leak(), b.leak());
+    let page = DevicesPage::build(
+        1,
+        [
+            input(a, None),
+            input(
+                b,
+                Some(RevokedInput {
+                    at: 1,
+                    save: SaveState::Saved,
+                }),
+            ),
+        ],
+        None,
+        PageLimit::<DEVICES_PAGE_MAX>::new(50).unwrap(),
+    );
+    let items = page.items.as_slice();
+    let active = items.iter().find(|d| d.device_id.to_string() == a).unwrap();
+    let revoked = items.iter().find(|d| d.device_id.to_string() == b).unwrap();
+    assert!(ConfigTarget::permission_set(revoked, true, r1()).is_none());
+
+    let give = ConfigTarget::permission_set(active, true, r1()).unwrap();
+    assert!(give.loosens());
+    let mut d = dialog(give, t0);
+    assert_eq!(d.prompts().len(), 1);
+    assert!(!d.warnings().is_empty());
+    assert!(d.confirm().is_none());
+    d.set_typed(0, "yes");
+    assert_eq!(
+        d.confirm(),
+        Some(ConfigChange::DevicePermissionSet(
+            bridge_admin::proto::DevicePermissionSet {
+                device_id: active.device_id,
+                permission: GrantablePermission::RoomCreate,
+                granted: true,
+            }
+        ))
+    );
+
+    let take = ConfigTarget::permission_set(active, false, r1()).unwrap();
+    assert!(!take.loosens());
+    let d = dialog(take, t0);
+    assert!(d.prompts().is_empty());
+    assert!(matches!(
+        d.confirm(),
+        Some(ConfigChange::DevicePermissionSet(p)) if !p.granted
+    ));
 }

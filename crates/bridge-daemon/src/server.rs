@@ -1,8 +1,9 @@
 //! TLS accept loop + per-connection hyper HTTP/1.1 serving (with upgrades for WebSocket).
 
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -21,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 use crate::hooks::{HookPoint, Hooks};
+use crate::netpolicy::{Refusal, SourceGate, SourceLimits, SourceTicket, canonical};
 use crate::state::BridgeState;
 
 /// Pause after a failed `accept()` (e.g. EMFILE) so the loop does not spin at 100% CPU.
@@ -43,17 +45,37 @@ pub struct AuthedConn {
 /// the connection task alone would be released while the WebSocket lives on. The upgrade handler
 /// [`take`](Self::take)s the permit and keeps it for the WebSocket's lifetime instead.
 #[derive(Clone)]
-pub struct ConnPermit(Arc<Mutex<Option<OwnedSemaphorePermit>>>);
+pub struct ConnPermit(Arc<Mutex<Option<ConnSlot>>>);
+
+/// The listener slot and the source's place ([`SourceTicket`]) of one connection. Holding it
+/// keeps both; a WebSocket holds it for its whole life, so it counts for its source too.
+pub struct ConnSlot {
+    _permit: OwnedSemaphorePermit,
+    _source: Option<SourceTicket>,
+}
 
 impl ConnPermit {
+    #[cfg(test)]
     fn new(p: OwnedSemaphorePermit) -> Self {
-        Self(Arc::new(Mutex::new(Some(p))))
+        Self::with_source(p, None)
     }
 
-    pub fn take(&self) -> Option<OwnedSemaphorePermit> {
+    fn with_source(p: OwnedSemaphorePermit, source: Option<SourceTicket>) -> Self {
+        Self(Arc::new(Mutex::new(Some(ConnSlot {
+            _permit: p,
+            _source: source,
+        }))))
+    }
+
+    pub fn take(&self) -> Option<ConnSlot> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 }
+
+/// The source address of the connection a request came on (canonical: an IPv4-mapped address
+/// as IPv4), in every request's extensions. The pairing listener counts wrong tokens by it.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerIp(pub IpAddr);
 
 #[derive(Clone)]
 pub enum ListenerKind {
@@ -87,6 +109,8 @@ pub struct ListenerLimits {
     /// `None` = unbounded (the handler decides). Only the pairing listener sets it, so the 408
     /// answer uses the pairing error format.
     pub request_timeout: Option<Duration>,
+    /// Which sources may connect, and how much each ([`crate::netpolicy`]).
+    pub sources: SourceLimits,
 }
 
 /// Wait for the next accepted item. Accept errors (EMFILE, ENFILE, ...) are logged and followed
@@ -135,15 +159,32 @@ pub async fn serve(
         ListenerKind::Service(_) => "service",
         ListenerKind::Pairing => "pairing",
     };
+    let gate = SourceGate::new(limits.sources);
+    // Refusals are logged at most once per period and reason, with the number left out.
+    let refused = |why: Refusal, peer: IpAddr| {
+        if let Some(skipped) = gate.should_log(why, Instant::now()) {
+            tracing::warn!(listener = label, %peer, reason = why.as_str(), skipped, "connection refused");
+        }
+    };
     while let Some((tcp, peer)) = accept_next(|| listener.accept(), &stop.drain, label).await {
+        let peer_ip = canonical(peer.ip());
+        // Before anything else, TLS included: only sources on this PC's own networks.
+        let source = match gate.admit(peer_ip, Instant::now()) {
+            Ok(t) => t,
+            Err(why) => {
+                drop(tcp);
+                refused(why, peer_ip);
+                continue;
+            }
+        };
         if let ListenerKind::Service(st) = &kind
             && st.is_emergency_locked()
         {
-            tracing::warn!(listener = label, %peer, "connection refused: emergency lock");
+            refused(Refusal::EmergencyLocked, peer_ip);
             continue;
         }
         let Ok(permit) = sem.clone().try_acquire_owned() else {
-            tracing::warn!(listener = label, %peer, "connection refused: limit reached");
+            refused(Refusal::ListenerFull, peer_ip);
             continue;
         };
         let acceptor = acceptor.clone();
@@ -153,15 +194,18 @@ pub async fn serve(
         let hs_timeout = limits.handshake_timeout;
         let request_timeout = limits.request_timeout;
         tokio::spawn(async move {
-            // Released when this task ends unless a WebSocket upgrade took it over.
-            let permit = ConnPermit::new(permit);
-            // Dropped after the connection itself, so that a free slot means a closed socket.
-            let _slot = permit.clone();
+            let mut source = source;
             let handshake = tokio::select! {
                 biased;
                 _ = stop.drain.cancelled() => return,
                 r = tokio::time::timeout(hs_timeout, acceptor.accept(tcp)) => r,
             };
+            // Authenticated or not, its pre-auth place is free from here on.
+            source.handshake_done();
+            // Released when this task ends unless a WebSocket upgrade took it over.
+            let permit = ConnPermit::with_source(permit, Some(source));
+            // Dropped after the connection itself, so that a free slot means a closed socket.
+            let _slot = permit.clone();
             let tls = match handshake {
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
@@ -207,6 +251,7 @@ pub async fn serve(
                         router,
                         Some(authed),
                         permit,
+                        peer_ip,
                         request_timeout,
                         cancel,
                         stop,
@@ -231,6 +276,7 @@ pub async fn serve(
                         router,
                         None,
                         permit,
+                        peer_ip,
                         request_timeout,
                         CancellationToken::new(),
                         stop,
@@ -261,6 +307,7 @@ async fn serve_http<IO>(
     router: Router,
     authed: Option<AuthedConn>,
     permit: ConnPermit,
+    peer: IpAddr,
     request_timeout: Option<Duration>,
     cancel: CancellationToken,
     stop: ListenerStop,
@@ -280,6 +327,7 @@ async fn serve_http<IO>(
             req.extensions_mut().insert(a.clone());
         }
         req.extensions_mut().insert(permit.clone());
+        req.extensions_mut().insert(PeerIp(peer));
         let fut = router.clone().oneshot(req);
         async move {
             if cut() {
@@ -386,7 +434,19 @@ mod tests {
                 let cancel = guard.token.clone();
                 let stop = ListenerStop::new(CancellationToken::new());
                 let hooks = Hooks::default();
-                serve_http(io, router, Some(authed), permit, None, cancel, stop, hooks).await;
+                let peer = IpAddr::from([127, 0, 0, 1]);
+                serve_http(
+                    io,
+                    router,
+                    Some(authed),
+                    permit,
+                    peer,
+                    None,
+                    cancel,
+                    stop,
+                    hooks,
+                )
+                .await;
                 drop(guard);
             });
             let request = b"GET /v1/ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\n\

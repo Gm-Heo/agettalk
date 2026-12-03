@@ -1,5 +1,6 @@
 import 'package:agettalk/protocol/rooms.dart';
 import 'package:agettalk/session/room_models.dart';
+import 'package:agettalk/ui/privacy.dart';
 import 'package:agettalk/ui/widgets/log_panel.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -83,5 +84,89 @@ void main() {
     await show(t, r, () {});
     expect(r.logLines.length, 3);
     expect(find.textContaining('새 줄 2개'), findsOneWidget);
+  });
+
+  testWidgets('follows the bottom when line heights vary', (t) async {
+    final long = 'wrapped ' * 100;
+    final r = room()
+      ..logLines.addAll([
+        for (var i = 0; i < 300; i++) 'short $i',
+        for (var i = 0; i < 300; i++) '$long$i',
+        'LAST',
+      ]);
+    await show(t, r, () {});
+    await t.pumpAndSettle();
+    expect(find.text('LAST').hitTestable(), findsOneWidget, reason: 'on open');
+
+    r.logLines.addAll([for (var i = 0; i < 50; i++) '$long$i', 'APPENDED']);
+    await show(t, r, () {});
+    await t.pumpAndSettle();
+    expect(find.text('APPENDED').hitTestable(), findsOneWidget, reason: 'after an append');
+  });
+
+  testWidgets('app lock drops the paused snapshot', (t) async {
+    final lock = AppLock();
+    addTearDown(lock.dispose);
+    final r = room()..logLines.addAll(['secret line']);
+    await t.pumpWidget(
+      AppLockScope(
+        lock: lock,
+        child: MaterialApp(home: Scaffold(body: LogPanel(room: r))),
+      ),
+    );
+    await t.tap(find.byKey(const ValueKey('log-pause')));
+    await t.pump();
+
+    // What RoomRepository.lock() does to the room, then the screen lock.
+    r
+      ..logLines.clear()
+      ..logTimes.clear();
+    lock.lock();
+    await t.pump();
+    expect(find.text('secret line'), findsNothing);
+    expect(find.text('표시 일시정지'), findsOneWidget);
+    expect(find.textContaining('0/0줄'), findsOneWidget);
+  });
+
+  test('log times line up from the end and are dropped with their lines', () {
+    final r = room()..logLines.addAll(['old']);
+    final t1 = DateTime(2026, 1, 1, 9, 5, 7);
+    final t2 = t1.add(const Duration(seconds: 1));
+    r
+      ..logLines.addAll(['a', 'b'])
+      ..logTimes.addAll([t1, t2]);
+    expect([for (var i = 0; i < 3; i++) r.logTimeAt(i)], [null, t1, t2]);
+    r.dropLogFront(2);
+    expect(r.logLines, ['b']);
+    expect(r.logTimes, [t2]);
+    expect(r.logTimeAt(0), t2);
+    expect(formatLogTime(t1), '09:05:07');
+  });
+
+  testWidgets('each line shows its time; time and auto-scroll can be turned off', (t) async {
+    final at = DateTime(2026, 1, 1, 13, 4, 5);
+    final r = room()
+      ..logLines.addAll([for (var i = 0; i < 200; i++) 'line $i'])
+      ..logTimes.addAll(List.filled(200, at));
+    await show(t, r, () {});
+    await t.pump();
+    expect(find.text('line 199'), findsOneWidget, reason: 'follows the bottom');
+    expect(find.text('13:04:05'), findsWidgets);
+
+    await t.tap(find.byKey(const ValueKey('log-show-time')));
+    await t.pump();
+    expect(find.text('13:04:05'), findsNothing);
+
+    expect(find.byKey(const ValueKey('log-jump-bottom')), findsNothing);
+    await t.tap(find.byKey(const ValueKey('log-autoscroll')));
+    await t.pump();
+    expect(find.byKey(const ValueKey('log-jump-bottom')), findsOneWidget);
+    await t.drag(find.byKey(const ValueKey('log-lines')), const Offset(0, 20000));
+    await t.pumpAndSettle();
+    expect(find.text('line 0'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('log-jump-bottom')));
+    await t.pumpAndSettle();
+    expect(find.text('line 199'), findsOneWidget);
+    expect(find.byKey(const ValueKey('log-jump-bottom')), findsNothing);
   });
 }

@@ -11,7 +11,9 @@ import '../../protocol/name_rules.dart';
 import '../../protocol/rooms.dart';
 import '../../session/room_repository.dart';
 import '../room_text.dart';
+import '../theme.dart';
 import 'safe_cli_text.dart';
+import 'ui_kit.dart';
 
 /// 프로필 목록을 읽는다. 기본은 `repo.listProfiles`.
 typedef ProfileLoader = Future<List<ProfileSummary>> Function(RoomRepository repo);
@@ -74,30 +76,47 @@ class _CreateRoomSheetState extends State<CreateRoomSheet> {
 
   Widget _list(List<ProfileSummary> list) {
     if (list.isEmpty) {
-      return const ListTile(
+      return const NoticeBanner(
         key: ValueKey('profiles-empty'),
-        leading: Icon(Icons.info_outline),
-        title: Text('PC에 등록된 프로필이 없습니다'),
-        subtitle: Text('PC 관리 화면이나 CLI에서 먼저 등록하세요.'),
+        tone: Tone.neutral,
+        icon: Icons.info_outline,
+        margin: EdgeInsets.zero,
+        text: 'PC에 등록된 프로필이 없습니다\nPC 관리 화면이나 CLI에서 먼저 등록하세요.',
       );
     }
+    final p = AppPalette.of(context);
     return RadioGroup<String>(
       groupValue: _picked,
       onChanged: (id) => setState(() => _picked = id),
       child: Column(
         children: [
-          for (final p in list)
-            RadioListTile<String>(
-              key: ValueKey('profile-${p.profileId}'),
-              value: p.profileId,
-              title: PlainRemoteText(p.name),
-              subtitle: PlainRemoteText(
-                [
-                  kindLabel(p.kind),
-                  if (p.envLabel != null) envLabel(p.envLabel!),
-                  ?p.dialect,
-                  p.display,
-                ].join(' · '),
+          for (final pr in list)
+            Padding(
+              padding: const EdgeInsets.only(bottom: Space.x2),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: _picked == pr.profileId ? p.accentSoft : p.surfaceAlt,
+                  borderRadius: BorderRadius.circular(Radii.control),
+                  border: Border.all(
+                    color: _picked == pr.profileId ? p.softBorder(p.accent) : p.border,
+                  ),
+                ),
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: RadioListTile<String>(
+                    key: ValueKey('profile-${pr.profileId}'),
+                    value: pr.profileId,
+                    title: PlainRemoteText(pr.name),
+                    subtitle: PlainRemoteText(
+                      [
+                        kindLabel(pr.kind),
+                        if (pr.envLabel != null) envLabel(pr.envLabel!),
+                        ?pr.dialect,
+                        pr.display,
+                      ].join(' · '),
+                    ),
+                  ),
+                ),
               ),
             ),
         ],
@@ -108,13 +127,14 @@ class _CreateRoomSheetState extends State<CreateRoomSheet> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final p = AppPalette.of(context);
     return SafeArea(
       child: Padding(
         padding: EdgeInsets.only(
-          left: 16,
-          right: 16,
-          top: 16,
-          bottom: 16 + MediaQuery.viewInsetsOf(context).bottom,
+          left: Space.x5,
+          right: Space.x5,
+          top: 0,
+          bottom: Space.x4 + MediaQuery.viewInsetsOf(context).bottom,
         ),
         child: FutureBuilder<List<ProfileSummary>>(
           future: _profiles,
@@ -132,42 +152,49 @@ class _CreateRoomSheetState extends State<CreateRoomSheet> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Text('방 만들기', style: theme.textTheme.titleLarge),
-                  const SizedBox(height: 4),
-                  const Text('PC(Bridge)에 등록된 접속 프로필에서만 방을 만들 수 있습니다.'),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: Space.x1),
+                  Text(
+                    'PC(Bridge)에 등록된 접속 프로필에서만 방을 만들 수 있습니다.',
+                    style: theme.textTheme.bodyMedium?.copyWith(color: p.textMuted),
+                  ),
+                  const SizedBox(height: Space.x4),
                   if (loading)
-                    const Center(child: CircularProgressIndicator())
+                    const Padding(
+                      padding: EdgeInsets.all(Space.x4),
+                      child: Center(child: CircularProgressIndicator()),
+                    )
                   else if (list != null)
                     _list(list)
                   else if (devTyped) ...[
                     const Text('개발용 가짜 Bridge: 프로필 ID를 직접 입력합니다.'),
+                    const SizedBox(height: Space.x2),
                     TextField(
                       key: const ValueKey('create-profile'),
                       controller: _typedId,
                       decoration: const InputDecoration(labelText: '프로필 ID'),
                     ),
                   ] else
-                    ListTile(
+                    NoticeBanner(
                       key: const ValueKey('profiles-unavailable'),
-                      leading: const Icon(Icons.error_outline),
-                      title: const Text('PC 프로필 목록을 받을 수 없습니다'),
-                      subtitle: Text(
-                        code == 'perm.denied'
-                            ? '이 기기에는 방 만들기 권한이 없습니다. PC에서 권한을 주세요.'
-                            : errorLabel(code),
-                      ),
-                      trailing: IconButton(
+                      tone: Tone.danger,
+                      icon: Icons.error_outline,
+                      margin: EdgeInsets.zero,
+                      text:
+                          'PC 프로필 목록을 받을 수 없습니다\n'
+                          '${code == 'perm.denied' ? '이 기기에는 방 만들기 권한이 없습니다. PC에서 권한을 주세요.' : errorLabel(code)}',
+                      action: IconButton(
                         tooltip: '다시 불러오기',
                         icon: const Icon(Icons.refresh),
                         onPressed: () => setState(() => _profiles = _load()),
                       ),
                     ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: Space.x4),
                   TextField(
                     key: const ValueKey('create-name'),
                     controller: _name,
                     decoration: const InputDecoration(labelText: '방 이름'),
                   ),
+                  const SizedBox(height: Space.x2),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: const Text('엄격 모드'),
@@ -176,8 +203,14 @@ class _CreateRoomSheetState extends State<CreateRoomSheet> {
                     onChanged: (v) => setState(() => _strict = v),
                   ),
                   if (_error != null)
-                    Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
-                  const SizedBox(height: 8),
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: Space.x2),
+                      child: Text(
+                        _error!,
+                        style: theme.textTheme.bodySmall?.copyWith(color: p.danger),
+                      ),
+                    ),
+                  const SizedBox(height: Space.x2),
                   FilledButton(
                     key: const ValueKey('create-submit'),
                     onPressed: devTyped
