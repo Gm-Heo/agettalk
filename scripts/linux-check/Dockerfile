@@ -21,6 +21,11 @@ RUN useradd --create-home --uid 1000 --shell /bin/bash agt \
  && chown agt:agt /cargo-home /target /work/tmp /work/agettalk-tests \
  && chmod 0700 /work/tmp /work/agettalk-tests
 
+# The per-user runtime folder that systemd would make (/run/user/1000, 0700): the admin socket
+# goes there (bridge-admin, design 2.4). setpriv (util-linux) runs the cross-account tests of
+# scripts/linux-check/cross-account.sh as either account.
+RUN install -d -m 0700 -o agt -g agt /work/run && command -v setpriv
+
 # Second-account fixtures for crates/bridge-os/tests/foreign.rs: only root can make entries that
 # another account owns, so they are made here. uid 1001 is the "other" account. root-0711 is a
 # folder the tests may go through but not read, like /home on some systems.
@@ -51,6 +56,7 @@ ENV CARGO_HOME=/cargo-home \
     CARGO_TERM_COLOR=never \
     TMPDIR=/work/tmp \
     AGETTALK_TEST_ROOT=/work/agettalk-tests \
+    XDG_RUNTIME_DIR=/work/run \
     AGETTALK_OS_FIXTURES=/work/fixtures \
     AGETTALK_OS_OTHER_UID=1001
 

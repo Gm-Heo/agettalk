@@ -6,6 +6,8 @@
 #   scripts/linux-check.sh test -p bridge-rooms cargo test with the given arguments
 #   scripts/linux-check.sh cargo <args...>      any cargo command
 #   scripts/linux-check.sh shell                interactive bash in the container
+#   scripts/linux-check.sh cross-account        admin socket tests across two accounts (uid 1000
+#                                               and 1001); the container starts as root for it
 #   scripts/linux-check.sh --rebuild ...        rebuild the image first
 #
 # Source: mounted read-only at /src. Cargo registry and build output: the named volumes
@@ -39,6 +41,7 @@ fi
 # An empty array and an empty "$@" are expanded as ${a[@]+"${a[@]}"} and ${1+"$@"}: bash 3.2
 # (macOS) calls them unbound under set -u.
 interactive=()
+user=()
 case "${1:-check}" in
   check)
     [[ $# -gt 0 ]] && shift
@@ -51,13 +54,17 @@ case "${1:-check}" in
     cmd=(cargo ${1+"$@"}) ;;
   shell)
     cmd=(bash); interactive=(-it) ;;
+  cross-account)
+    # Only root can start processes as two accounts. The script drops to each account with
+    # setpriv before it builds or runs anything.
+    cmd=(bash /src/scripts/linux-check/cross-account.sh); user=(--user 0) ;;
   -h | --help)
-    sed -n '2,13p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    sed -n '2,15p' "${BASH_SOURCE[0]}"; exit 0 ;;
   *)
-    echo "unknown command: $1 (use check, test, cargo, shell)" >&2; exit 1 ;;
+    echo "unknown command: $1 (use check, test, cargo, shell, cross-account)" >&2; exit 1 ;;
 esac
 
-exec docker run --rm ${interactive[@]+"${interactive[@]}"} --name "$container" \
+exec docker run --rm ${interactive[@]+"${interactive[@]}"} ${user[@]+"${user[@]}"} --name "$container" \
   --memory 2800m \
   -v "$repo:/src:ro" \
   -v agettalk-cargo-home:/cargo-home \

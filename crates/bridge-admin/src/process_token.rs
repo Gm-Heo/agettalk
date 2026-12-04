@@ -26,6 +26,12 @@
 //!
 //! A token that only has deny-only SIDs or removed privileges has no such list. Write-restricted
 //! tokens do have one, so they are refused too (both measured).
+//!
+//! # Linux and macOS
+//! There are no tokens. The rule is design `docs/design/unix-bridge.md` W14: root (real or
+//! effective uid 0) and setuid or setgid execution (real and effective ids differ) are refused
+//! ([`IdRefusal`]). The user is the real uid ([`UserId`]). Nothing like an AppContainer or an
+//! integrity level exists there, so a same-uid sandbox is not told apart (design R11).
 
 use std::fmt;
 
@@ -208,6 +214,20 @@ pub struct FactError {
     pub code: u32,
 }
 
+/// Why Linux or macOS refused this process (design W14). Never returned on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum IdRefusal {
+    /// Real or effective uid 0.
+    #[error("the process runs as root")]
+    Root,
+    /// Real and effective uid differ: setuid execution, or a partial change of user.
+    #[error("the process runs setuid (real and effective user differ)")]
+    SetUid,
+    /// Real and effective gid differ: setgid execution.
+    #[error("the process runs setgid (real and effective group differ)")]
+    SetGid,
+}
+
 /// Why this process may not be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ProcessRefused {
@@ -218,38 +238,67 @@ pub enum ProcessRefused {
     /// Called on a thread that is impersonating someone, so "this process" is ambiguous.
     #[error("the calling thread is impersonating another user")]
     Impersonating,
+    /// Linux and macOS: the process ids break the rule (see [`IdRefusal`]).
+    #[error(transparent)]
+    Ids(#[from] IdRefusal),
     #[error("not supported on this platform")]
     Unsupported,
 }
 
-/// Proof that [`check_current_process`] allowed this process. Holds its user SID.
+/// The user a process runs as. On Windows it is the user SID.
+#[cfg(windows)]
+pub type UserId = Sid;
+
+/// The user a process runs as. On Linux and macOS it is the real uid; the policy makes sure that
+/// it equals the effective uid. It can only come from [`check_current_process`].
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserId(u32);
+
+#[cfg(not(windows))]
+impl UserId {
+    /// The uid.
+    pub fn uid(&self) -> u32 {
+        self.0
+    }
+}
+
+#[cfg(not(windows))]
+impl fmt::Display for UserId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "uid {}", self.0)
+    }
+}
+
+/// Proof that [`check_current_process`] allowed this process. Holds its user ([`UserId`]).
 ///
 /// It can't be built by hand, so the check can't be skipped. The control comes first:
 /// ```
-/// use bridge_admin::process_token::{AllowedProcess, Sid};
-/// let user = Sid::new(5, &[21, 1, 2, 3, 1001]).unwrap();
-/// let same = |process: &AllowedProcess| *process.user() == user;
-/// # let _ = same;
+/// use bridge_admin::process_token::{AllowedProcess, UserId};
+/// let same = |a: &AllowedProcess, b: &AllowedProcess| a.user() == b.user();
+/// let copy = |process: &AllowedProcess| -> UserId { process.user().clone() };
+/// # let _ = (same, copy);
 /// ```
 /// ```compile_fail,E0451
-/// use bridge_admin::process_token::{AllowedProcess, Sid};
-/// let user = Sid::new(5, &[21, 1, 2, 3, 1001]).unwrap();
-/// let _ = AllowedProcess { user };
+/// use bridge_admin::process_token::{AllowedProcess, UserId};
+/// let forge = |process: &AllowedProcess| AllowedProcess { user: process.user().clone() };
+/// # let _ = forge;
 /// ```
 /// (Stable rustdoc doesn't check the error code, only that it doesn't compile.)
 #[derive(Debug, Clone)]
 pub struct AllowedProcess {
-    user: Sid,
+    user: UserId,
 }
 
 impl AllowedProcess {
     /// The user this process runs as.
-    pub fn user(&self) -> &Sid {
+    pub fn user(&self) -> &UserId {
         &self.user
     }
 }
 
-/// Checks the process token. Call this before opening the store or the pipe.
+/// Checks the process token (Windows) or the process ids (Linux, macOS). Call this before
+/// opening the store or the admin channel.
 pub fn check_current_process() -> Result<AllowedProcess, ProcessRefused> {
     #[cfg(windows)]
     {
@@ -257,8 +306,27 @@ pub fn check_current_process() -> Result<AllowedProcess, ProcessRefused> {
         evaluate(&facts)?;
         Ok(AllowedProcess { user: facts.user })
     }
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let ids = bridge_os::ids::ProcessIds::current();
+        unix_policy(&ids)?;
+        Ok(AllowedProcess {
+            user: UserId(ids.uid),
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     Err(ProcessRefused::Unsupported)
+}
+
+/// The Unix rule, from bridge-os (which has its own table test), as this crate's error.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unix_policy(ids: &bridge_os::ids::ProcessIds) -> Result<(), IdRefusal> {
+    use bridge_os::ids::IdViolation;
+    ids.check_unprivileged().map_err(|v| match v {
+        IdViolation::Root => IdRefusal::Root,
+        IdViolation::SetUid => IdRefusal::SetUid,
+        IdViolation::SetGid => IdRefusal::SetGid,
+    })
 }
 
 /// Token queries. The only FFI in this file. `transport::windows` uses them for peer tokens.
@@ -695,6 +763,43 @@ mod tests {
             change(&mut facts);
             assert_eq!(evaluate(&facts), *expected, "{name}");
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unix_policy_refuses_root_and_setuid() {
+        use bridge_os::ids::ProcessIds;
+        let ids = |uid, euid, gid, egid| ProcessIds {
+            uid,
+            euid,
+            gid,
+            egid,
+        };
+        let table = [
+            (ids(1000, 1000, 1000, 1000), Ok(())),
+            (ids(1000, 1000, 0, 0), Ok(())),
+            (ids(0, 0, 0, 0), Err(IdRefusal::Root)),
+            (ids(1000, 0, 1000, 1000), Err(IdRefusal::Root)),
+            (ids(0, 1000, 1000, 1000), Err(IdRefusal::Root)),
+            (ids(1000, 1001, 1000, 1000), Err(IdRefusal::SetUid)),
+            (ids(1000, 1000, 1000, 1001), Err(IdRefusal::SetGid)),
+        ];
+        for (facts, expected) in table {
+            assert_eq!(unix_policy(&facts), expected, "{facts:?}");
+        }
+    }
+
+    /// The tests run as an ordinary account (the Linux check uses uid 1000), never as root.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn this_unix_process_is_allowed_as_its_real_uid() {
+        let process = check_current_process().unwrap();
+        assert_eq!(process.user().uid(), bridge_os::ids::current_uid());
+        assert_ne!(process.user().uid(), 0);
+        assert_eq!(
+            process.user().to_string(),
+            format!("uid {}", process.user().uid())
+        );
     }
 
     #[test]

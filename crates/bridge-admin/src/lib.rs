@@ -1,10 +1,12 @@
 //! AGETTALK local admin IPC: wire protocol v1, framing, Windows pipe transport and process
 //! token checks. Design: `docs/design/admin-ipc-and-gui.md`, sections 1 to 3 and appendix A.
+//! Linux and macOS: `docs/design/unix-bridge.md` 2.4 (a Unix domain socket) and W14.
 //!
 //! - [`proto`]: strict, validated message types and their decoders.
 //! - [`process_token`]: which processes may run the daemon or talk to it.
-//! - [`transport`]: the named pipe, with the owner check (client) and the peer check (server)
-//!   built into its types, and the typed calls of both sides. Windows only.
+//! - [`transport`]: the named pipe (Windows) or the Unix socket (Linux, macOS), with the owner
+//!   check (client) and the peer check (server) built into its types, and the typed calls of
+//!   both sides.
 //! - `frame` (private): `u32 LE length || UTF-8 JSON` framing with size limits and end times.
 //!
 //! It has no admin server and no CLI. This crate must not depend on `bridge-daemon`,

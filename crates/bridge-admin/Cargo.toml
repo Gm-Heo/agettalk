@@ -1,6 +1,6 @@
 [package]
 name = "bridge-admin"
-description = "AGETTALK local admin IPC: wire protocol, framing, Windows pipe transport and process token checks"
+description = "AGETTALK local admin IPC: wire protocol, framing, Windows pipe and Unix socket transports and process checks"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -40,6 +40,14 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
+
+# Linux and macOS admin socket (docs/design/unix-bridge.md S6): the checked folder walk and the
+# process ids from bridge-os, and libc for the few socket calls that std doesn't offer (a
+# non-blocking probe of a leftover socket, random bytes). No C build: the crate still checks for
+# aarch64-apple-darwin in the Linux container.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+bridge-os = { path = "../bridge-os" }
+libc = "=0.2.191"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

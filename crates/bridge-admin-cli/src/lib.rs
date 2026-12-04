@@ -85,6 +85,11 @@ fn program(argv: &[String], console: &mut dyn Console) -> Code {
                     "관리 채널 이름을 만들 수 없습니다"
                 }
                 TargetError::Unsupported => "이 운영체제에서는 지원하지 않습니다",
+                // Linux and macOS only.
+                TargetError::RuntimeDir(_) => {
+                    "관리 채널 폴더를 쓸 수 없습니다(Linux는 XDG_RUNTIME_DIR이 설정되어 있고 이 계정 전용이어야 함)"
+                }
+                TargetError::PathTooLong => "관리 채널 경로가 너무 깁니다",
             };
             console.print(&format!(
                 "Bridge에 연결할 수 없습니다: {why}. 아무것도 보내지 않았습니다."

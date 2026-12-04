@@ -1,7 +1,9 @@
 //! Pipe transport for the admin IPC. Design: section 2 and appendices A3, A6 to A18.
 //!
-//! Windows only. Everywhere else, every entry point returns `Unsupported` and no other
-//! transport is used instead.
+//! Windows: a named pipe (`windows.rs`). Linux and macOS: a Unix domain socket in a folder
+//! private to the user (`unix.rs`, `docs/design/unix-bridge.md` 2.4). Both have the same public
+//! API and the same order of checks. Everywhere else, every entry point returns `Unsupported`
+//! and no other transport is used instead. "Pipe" below means either.
 //!
 //! # What can be done with it
 //! There are only typed, complete calls. Outside this crate there is no raw connection, no raw
@@ -46,7 +48,10 @@
 //! - Process IDs are never used.
 
 // Elsewhere, only tests use the frame code here.
-#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+#![cfg_attr(
+    not(any(windows, target_os = "linux", target_os = "macos")),
+    allow(dead_code, unused_imports)
+)]
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -63,6 +68,8 @@ use crate::frame::{Direction, Frame, FrameReader, FrameWriter, ReadDeadline};
 
 mod client;
 mod server;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix;
 #[cfg(windows)]
 mod windows;
 
@@ -81,9 +88,14 @@ pub use windows::{AdminListener, AdminTarget, HealthMonitor, PendingConn};
 #[cfg(windows)]
 use windows::{connect, os_random};
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use unix::{AdminListener, AdminTarget, HealthMonitor, PendingConn};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use unix::{connect, os_random};
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub use unsupported::{AdminListener, AdminTarget, HealthMonitor, PendingConn};
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use unsupported::{connect, os_random};
 
 /// Pipe instances: the most clients that can be connected at once.
@@ -131,6 +143,43 @@ pub enum TargetError {
     Hash(u32),
     #[error("not supported on this platform")]
     Unsupported,
+    /// Linux and macOS: the per-user folder for the admin socket can't be used. Linux:
+    /// `$XDG_RUNTIME_DIR` (there is no fallback to `/tmp`). macOS: the per-user temporary folder.
+    /// Or the `agettalk` folder inside it. Never on Windows.
+    #[error("the per-user folder of the admin socket can't be used: {0}")]
+    RuntimeDir(FolderProblem),
+    /// Linux and macOS: the socket's path is longer than a socket address can hold. Never on
+    /// Windows.
+    #[error("the admin socket's path is too long")]
+    PathTooLong,
+}
+
+/// Linux and macOS: what is wrong with the admin socket's folder, or with the per-user folder
+/// that holds it. Never on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FolderProblem {
+    /// `$XDG_RUNTIME_DIR` isn't set, or is empty.
+    #[error("XDG_RUNTIME_DIR is not set")]
+    NotSet,
+    /// Not an absolute path of plain names (`..` included).
+    #[error("not an absolute path of plain names")]
+    NotAbsolute,
+    /// A symbolic link somewhere on the path. It is never followed.
+    #[error("a symbolic link is on the path")]
+    Link,
+    /// Something other than a folder.
+    #[error("not a folder")]
+    NotAFolder,
+    /// Owned by another account, or a folder on the way is.
+    #[error("owned by uid {0}")]
+    Owner(u32),
+    /// Another account can get in: the folder isn't private (mode below), or a folder on the
+    /// way is writable by others.
+    #[error("other accounts have access (mode {0:o})")]
+    NotPrivate(u32),
+    /// Anything else, with its error number (`ENOENT`: it doesn't exist).
+    #[error("error {0}")]
+    Os(i32),
 }
 
 /// Why the listener couldn't be created. There is no fallback. Everything is closed again
@@ -245,6 +294,10 @@ pub enum UntrustedReason {
     /// The pipe exists but refuses us. Our own daemon lets its user in.
     #[error("the pipe refuses this user")]
     AccessDenied,
+    /// Linux and macOS: the socket's folder, or the per-user folder above it, isn't private to
+    /// this account, so the socket in it could be anyone's. Nothing was opened. Never on Windows.
+    #[error("the admin socket's folder isn't private to this account: {0}")]
+    UnsafeFolder(FolderProblem),
 }
 
 /// Why the peer check failed. The frame was wiped, and nothing can use the connection any more.
@@ -655,9 +708,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FramedIo<S> {
     }
 }
 
-/// Not Windows: the entry points return `Unsupported`. The other types have no values, so their
-/// methods can never run. They exist only so that shared code compiles.
-#[cfg(not(windows))]
+/// Neither Windows nor Linux nor macOS: the entry points return `Unsupported`. The other types
+/// have no values, so their methods can never run. They exist only so that shared code compiles.
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod unsupported {
     use std::convert::Infallible;
     use std::path::Path;

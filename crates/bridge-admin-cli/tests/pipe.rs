@@ -2,6 +2,10 @@
 //! bridge-admin's own server API (`AdminListener`, `FirstRequest`, `ServerSession`). The pipe is
 //! named after a new folder below `AGETTALK_ADMIN_TEST_ROOT`, which must be on D (there is no
 //! default).
+//!
+//! Linux and macOS: the same over the admin socket. The folder is below `AGETTALK_TEST_ROOT`,
+//! and the socket goes where the Bridge puts it (Linux: `$XDG_RUNTIME_DIR`, which the Linux
+//! check sets to a private folder).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,11 +45,16 @@ impl Console for Out {
 
 struct PipeDir(PathBuf);
 
+#[cfg(windows)]
+const ROOT: &str = "AGETTALK_ADMIN_TEST_ROOT";
+#[cfg(not(windows))]
+const ROOT: &str = "AGETTALK_TEST_ROOT";
+
 impl PipeDir {
     fn new() -> Self {
-        let root = std::env::var_os("AGETTALK_ADMIN_TEST_ROOT")
+        let root = std::env::var_os(ROOT)
             .filter(|r| !r.is_empty())
-            .expect("AGETTALK_ADMIN_TEST_ROOT is not set (source .work/env.sh)");
+            .unwrap_or_else(|| panic!("{ROOT} is not set (source .work/env.sh)"));
         let root = PathBuf::from(root);
         let upper = root.to_string_lossy().to_ascii_uppercase();
         assert!(

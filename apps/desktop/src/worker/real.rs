@@ -101,6 +101,10 @@ impl RealPort {
             | TargetError::DirectoryId(code)
             | TargetError::Hash(code) => NotSentReason::Connect(ConnectError::Unreachable(code)),
             TargetError::Unsupported => NotSentReason::Connect(ConnectError::Unsupported),
+            // Linux and macOS only (no per-user socket folder, or a path that is too long).
+            TargetError::RuntimeDir(_) | TargetError::PathTooLong => {
+                NotSentReason::Connect(ConnectError::Unreachable(0))
+            }
         })
     }
 }

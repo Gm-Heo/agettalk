@@ -127,6 +127,8 @@ pub fn untrusted(r: UntrustedReason) -> &'static str {
         UntrustedReason::WrongOwner => "관리 채널이 다른 계정의 것입니다.",
         UntrustedReason::OwnerUnreadable(_) => "관리 채널의 소유자를 확인할 수 없습니다.",
         UntrustedReason::AccessDenied => "관리 채널이 이 사용자를 거부합니다.",
+        // Linux and macOS only.
+        UntrustedReason::UnsafeFolder(_) => "관리 채널 폴더가 이 계정 전용이 아닙니다.",
     }
 }
 

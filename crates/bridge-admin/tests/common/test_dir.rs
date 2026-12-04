@@ -1,5 +1,8 @@
 //! The one place where this crate's tests get directories. The unit tests include this file too.
 //!
+//! On Linux and macOS, see [`check_root`] there: the root is `AGETTALK_TEST_ROOT`, a private
+//! folder of this account. Everything below is about Windows.
+//!
 //! They are below `AGETTALK_ADMIN_TEST_ROOT`. **There is no default.** Without it, or if it
 //! isn't allowed, the test fails. Nothing falls back to the temp directory or to drive C. It
 //! must be
@@ -19,11 +22,50 @@
 //! test leaves behind is never guessed or cleaned up by another one.
 
 use std::ffi::OsStr;
-use std::path::{Component, Path, PathBuf, Prefix};
+#[cfg(windows)]
+use std::path::{Component, Prefix};
+use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 pub const ROOT_VARIABLE: &str = "AGETTALK_ADMIN_TEST_ROOT";
+/// Linux and macOS: the same root as the other crates' tests (the Linux check sets it).
+#[cfg(not(windows))]
+pub const ROOT_VARIABLE: &str = "AGETTALK_TEST_ROOT";
+
+/// Linux and macOS: checks the value of [`ROOT_VARIABLE`]. **There is no default.** It must be
+/// an absolute path with no link anywhere in it, every folder on the way must belong to root or
+/// to this account and be writable by nobody else (bridge-os `Dir::open_checked`), and the root
+/// itself must belong to this account with no access for group or other. Nothing is created or
+/// repaired.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn check_root(value: Option<&OsStr>) -> Result<PathBuf, String> {
+    let fail = |why: String| {
+        let value = value.unwrap_or_default().to_string_lossy();
+        Err(format!(
+            "{ROOT_VARIABLE} {why} (it is {value:?}). Set it to an existing private folder of this \
+             account. There is no default on purpose"
+        ))
+    };
+    let Some(root) = value.filter(|v| !v.is_empty()).map(Path::new) else {
+        return fail("is not set".to_owned());
+    };
+    let uid = bridge_os::ids::current_uid();
+    let dir = match bridge_os::Dir::open_checked(root, uid) {
+        Ok(dir) => dir,
+        Err(e) => return fail(format!("can't be used: {e}")),
+    };
+    let checked = dir
+        .meta()
+        .map_err(|e| e.to_string())
+        .and_then(|m| bridge_os::meta::check_private_dir(&m, uid).map_err(|e| e.to_string()));
+    if let Err(why) = checked {
+        return fail(format!("is not private to this account: {why}"));
+    }
+    Ok(root.to_owned())
+}
 
 /// Checks the value of [`ROOT_VARIABLE`].
+#[cfg(windows)]
 pub fn check_root(value: Option<&OsStr>) -> Result<PathBuf, String> {
     let fail = |why: &str| {
         let value = value.unwrap_or_default().to_string_lossy();
@@ -68,6 +110,7 @@ pub fn check_root(value: Option<&OsStr>) -> Result<PathBuf, String> {
 }
 
 /// What Windows says about drive D and the root. `None` where a call failed.
+#[cfg(windows)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DriveFacts {
     /// What `D:` stands for (`QueryDosDeviceW`). A local volume is `\Device\HarddiskVolumeN`;
@@ -85,10 +128,12 @@ pub struct DriveFacts {
     pub volume_c: Option<String>,
 }
 
+#[cfg(windows)]
 const DRIVE_FIXED: u32 = 3;
 
 /// Pure: whether these facts show a drive D that is its own local volume. Anything missing or
 /// unexpected is refused. There is no fallback.
+#[cfg(windows)]
 pub fn judge_drive(facts: &DriveFacts) -> Result<(), &'static str> {
     let same =
         |a: &Option<String>, b: &str| a.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(b));
@@ -165,14 +210,6 @@ impl DriveFacts {
     }
 }
 
-#[cfg(not(windows))]
-impl DriveFacts {
-    /// There is no drive D.
-    pub fn read(_: &Path) -> Self {
-        DriveFacts::default()
-    }
-}
-
 #[cfg(windows)]
 fn is_reparse_point(info: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -180,16 +217,21 @@ fn is_reparse_point(info: &std::fs::Metadata) -> bool {
     info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-#[cfg(not(windows))]
-fn is_reparse_point(info: &std::fs::Metadata) -> bool {
-    info.file_type().is_symlink()
-}
-
 /// Creates a new directory with this name, which must be unique. Fails the test if the variable
-/// isn't set or isn't allowed.
+/// isn't set or isn't allowed. On Linux and macOS it is made 0700.
 pub fn create(name: &str) -> PathBuf {
     let root = check_root(std::env::var_os(ROOT_VARIABLE).as_deref());
     let dir = root.unwrap_or_else(|e| panic!("{e}")).join(name);
-    std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    #[cfg(unix)]
+    let builder = {
+        let mut builder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    builder
+        .create(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     dir
 }
