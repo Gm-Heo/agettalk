@@ -64,8 +64,10 @@
 //! **Linux and macOS** (design unix-bridge.md W17, W18, D5): [`terminate`] calls `_exit`, which
 //! likewise runs no `atexit` handlers and no destructors. SIGINT is an interrupt, like Ctrl-C.
 //! SIGTERM and SIGHUP take the place of the three console events, with [`CLOSE_LIMIT`] of 20 s
-//! and the same codes; the texts name the signals instead. While the start waits for the key's
-//! passphrase, nothing is open yet: an interrupt or a signal then ends it with [`FAILED`].
+//! and the same codes; the texts name the signals instead. While the start, or `recover` (Linux),
+//! waits for the key's passphrase, nothing is open yet: an interrupt or a signal then ends it at
+//! once with [`FAILED`], after the terminal's settings are put back and a half-typed passphrase is
+//! discarded. Every end after [`CLOSE_LIMIT`] puts a waiting prompt's terminal back as well.
 
 use std::io::{self, Write};
 use std::mem::ManuallyDrop;
@@ -480,8 +482,21 @@ impl CloseEnd {
     }
 
     /// The same for `recover`, which reads no events: it ends when its console input does.
+    /// Linux and macOS use [`Self::prepare_for_recover_with_events`].
+    #[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
     pub fn prepare_for_recover() -> io::Result<Self> {
         Self::register(CloseMode::Recover).map(|(end, _)| end)
+    }
+
+    /// Linux and macOS: [`Self::prepare_for_recover`], and `recover` reads the events while it
+    /// asks for the key file's passphrase (Linux, S7 review): SIGTERM or SIGHUP then ends it at
+    /// once with [`FAILED`], the terminal put back and nothing opened, instead of after
+    /// [`CLOSE_LIMIT`]. Once the passphrase is taken, it drops the receiver and the rest of
+    /// `recover` ends as on Windows.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn prepare_for_recover_with_events()
+    -> io::Result<(Self, tokio::sync::mpsc::UnboundedReceiver<CloseEvent>)> {
+        Self::register(CloseMode::Recover)
     }
 
     fn register(
@@ -552,6 +567,7 @@ fn end_after_close(event: CloseEvent) -> ! {
         quietly(|| watch.and_then(committed_code)).flatten()
     };
     if let Some(code) = committed() {
+        restore_terminal();
         terminate(code);
     }
     let (text, code) = quietly(|| {
@@ -579,8 +595,18 @@ fn end_after_close(event: CloseEvent) -> ! {
     if spawned.is_ok() {
         let _ = written.recv_timeout(CLOSE_OUTPUT_LIMIT);
     }
+    restore_terminal();
     // Right before the end: a forced shutdown that was committed meanwhile is still 3.
     terminate(committed().unwrap_or(code))
+}
+
+/// Linux and macOS: a passphrase prompt that still waits on another thread gets the terminal's
+/// settings back, and what was typed into it is discarded (`bridge_os::tty::restore_now`; S7
+/// review), so an end after [`CLOSE_LIMIT`] never leaves the terminal without echo. Does nothing
+/// if no prompt waits. Takes only the short lock of that prompt's record, inside [`quietly`].
+fn restore_terminal() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    quietly(bridge_os::tty::restore_now);
 }
 
 /// Tests only: what the handler does for this event, on a thread of its own, as Windows would

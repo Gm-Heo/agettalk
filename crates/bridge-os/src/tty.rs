@@ -124,11 +124,19 @@ fn active() -> std::sync::MutexGuard<'static, Option<(std::os::fd::RawFd, libc::
 /// Puts the settings of a terminal whose prompt is waiting on another thread back now (echo on
 /// again), for a program that is about to end itself. Does nothing if no prompt waits. The
 /// prompt's descriptor stays open while it waits, so the saved descriptor is still that terminal.
+///
+/// First it discards what was typed and not read yet (`tcflush(TCIFLUSH)`, S7 review): a
+/// half-typed passphrase must not be left in the input queue, where the shell would read it as a
+/// command and echo it. Not `TCSAFLUSH`, which would also wait for the output to drain: a
+/// terminal stopped with Ctrl-S could hold the end up.
 #[allow(unsafe_code)]
 pub fn restore_now() {
     if let Some((fd, saved)) = *active() {
         // SAFETY: `fd` is the open terminal of the waiting prompt; `saved` came from `tcgetattr`.
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
+        unsafe {
+            libc::tcflush(fd, libc::TCIFLUSH);
+            libc::tcsetattr(fd, libc::TCSANOW, &saved);
+        }
     }
 }
 

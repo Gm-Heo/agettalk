@@ -143,9 +143,23 @@ Bridge는 로컬 고정 NTFS 드라이브에 있고, 다른 사용자가 바꾸�
 - 처음 한 번 `agettalk-bridge init-key`로 키 파일을 만든다. **Bridge는 키를 스스로 만들지 않는다.** 키 파일이 없으면 `Run agettalk-bridge init-key first`로 거부한다.
 - **터미널에서 시작하면** 비밀번호를 화면에 보이지 않게 묻는다. 3번 틀리면 1로 끝난다(틀릴 때마다 1초 쉼).
 - **터미널 없이 시작하면**(systemd 사용자 유닛, 부팅 직후) 저장소·관리 채널·네트워크는 하나도 열지 않고 `$XDG_RUNTIME_DIR/agettalk/unlock-<16자리>.sock`만 열어 기다린다. 같은 계정으로(예: SSH 접속 후) `agettalk-admin unlock-keys`를 실행해 비밀번호를 입력한다. 틀리면 Bridge는 계속 기다리며, 틀린 횟수가 늘면 답하기 전에 더 오래 쉰다(최대 30초). 다른 계정의 연결은 읽지 않고 끊는다. 비밀번호는 로그·출력에 남기지 않는다.
-- `unlock-keys` 종료 코드: 0 풀림, 1 틀림·기다리는 Bridge 없음(바뀐 것 없음), 2 터미널이 아님·길이 오류, 4 보냈지만 답을 못 받음(`agettalk-admin status`로 확인), 5 소켓이나 Bridge가 이 계정의 것이 아님(보내지 않음).
-- 기다리는 중의 Ctrl-C, SIGTERM, SIGHUP은 터미널 설정을 되돌리고 **1**로 끝난다. 아무것도 열지 않았다.
-- `agettalk-bridge recover`도 키 파일을 먼저 풀어야 하므로 터미널에서 비밀번호를 묻는다.
+- `unlock-keys` 종료 코드: 0 풀림, 1 틀림·기다리는 Bridge 없음(바뀐 것 없음), 2 터미널이 아님·길이 오류, 4 보냈지만 답을 못 받음(`agettalk-admin status`로 확인), 5 소켓·그 폴더·`XDG_RUNTIME_DIR`를 믿을 수 없거나 쓸 수 없음(이유를 함께 보여 줌, 보내지 않음). 질문하기 전에도 같은 기준으로 확인하므로, 폴더 문제를 "기다리는 Bridge 없음"(1)으로 보이지 않는다. 질문에서 Ctrl-C(또는 SIGTERM, SIGHUP)를 받으면 echo를 되돌리고 입력하던 글자를 버린 뒤, 보내기 전이면 1, 보낸 뒤면 4로 끝난다.
+- Bridge가 `Reply::Failed`(키 파일이 그사이 없어졌거나 안전하지 않게 됨, 메모리 부족, 내부 오류)를 답하면 **Bridge는 이미 코드 1로 끝났다**(아무것도 열지 않음). 원인을 고치고 다시 시작한다.
+- **키 파일은 시도할 때마다 다시 읽는다.** 기다리는 중에 `change-passphrase`를 하면 새 비밀번호로 풀리고 예전 비밀번호는 거부된다.
+- 같은 데이터 폴더로 **두 번째 Bridge를 시작하면**(서비스와 터미널에서 함께 등) 기다리는 Bridge가 쥔 잠금(`$XDG_RUNTIME_DIR/agettalk/unlock-<16자리>.lock`) 때문에 `another Bridge of this account already waits`로 바로 1로 끝난다. 첫 번째의 소켓은 건드리지 않는다. 잠금 파일은 지우지 않는다(tmpfs라 재부팅 때 사라짐).
+- 기다리는 중의 Ctrl-C, SIGTERM, SIGHUP은 터미널 설정을 되돌리고(입력하던 비밀번호는 버림) **1**로 끝난다. 아무것도 열지 않았다.
+- `agettalk-bridge recover`도 키 파일을 먼저 풀어야 하므로 터미널에서 비밀번호를 묻는다. 이 질문에서 Ctrl-C, SIGTERM, SIGHUP을 받으면 20초를 기다리지 않고 **바로 1**로 끝나며 터미널을 되돌린다(아무것도 열지 않음). 질문에 답한 뒤의 신호는 아래 표대로 8 또는 9다.
+- 비밀번호를 묻기 전에 Bridge·`recover`·`init-key`·`change-passphrase`·`unlock-keys`는 코어 덤프를 끈다(`RLIMIT_CORE` 0, Linux `PR_SET_DUMPABLE` 0: 같은 계정의 다른 프로세스가 메모리를 읽거나 디버거를 붙일 수 없고 `/proc/<pid>`의 파일이 root 소유로 보임). 끄지 못하면 묻지 않고 거부한다. **한계:** root, 파이프형 코어 처리기(`kernel.core_pattern = |…`, `fs.suid_dumpable=2`인 시스템의 systemd-coredump·apport)는 막지 못하며, swap도 범위 밖이다.
+
+### systemd 사용자 서비스 (Linux)
+
+설치와 운영 순서는 [LINUX-ko.md](LINUX-ko.md). `systemctl --user stop`은 SIGTERM이라 아래 "SIGTERM, SIGHUP"과 같다(30초 뒤 SIGKILL, `TimeoutStopSec=30`). 성공으로 보는 종료 코드는 **0뿐**이다(`SuccessExitStatus=0`). 1(시작 거부, 또는 잠금 해제 대기 중 멈춤), 3·5·6·7, 101이면 서비스가 `failed`로 남아 `systemctl --user status`에 보인다. 대기 중 멈춤(1)은 정상이며 `systemctl --user reset-failed agettalk-bridge`로 지운다. 서비스는 스스로 다시 시작하지 않는다(`Restart=no`): 3·5·101 뒤에는 위의 "저장이 멈춘 경우"처럼 **먼저 네트워크를 끊고** 확인한 뒤 시작한다. `kill -9`와 OOM 종료는 작업 관리자와 같다.
+
+### 백업과 복원 (Linux)
+
+- 서비스를 멈추고(코드 0 확인) 데이터 폴더 **전체**와 키 파일 `bridge-key`를 복사한다. 롤백 기록 폴더(`$XDG_STATE_HOME/agettalk/rollback`)는 백업하거나 되돌리지 않는다.
+- 데이터 폴더만 예전 사본으로 되돌리면 Windows와 같이 시작을 거부하고(`ReviewRequired`) `recover`가 이유를 보여 준다. **홈 폴더 전체 백업, btrfs·zfs 스냅샷, VM 이미지처럼 기록까지 같은 시점으로 돌아간 복원은 탐지하지 못한다**(Windows의 HKCU 한계와 같은 종류이며, Linux에서는 더 흔하다).
+- 키 파일 사본은 그 시점의 비밀번호로 계속 풀린다(비밀번호를 바꿔도 같은 KEK).
 
 ### SIGTERM, SIGHUP (Linux·macOS)
 

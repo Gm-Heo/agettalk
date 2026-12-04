@@ -122,7 +122,8 @@ fn resolves_to_itself(path: &Path) -> bool {
 /// Linux and macOS (design S7): the folder walked from `/` one name at a time without following a
 /// link (`Dir::open_checked`: every folder owned by root or this account and writable by nobody
 /// else, `..` refused), then the file opened in it with `O_NOFOLLOW`, as a regular file only. The
-/// walk holds the folder, so a rename above it can't redirect the open.
+/// walk holds the folder, so a rename above it can't redirect the open. The open file must belong
+/// to this account or root ([`read_owner_file`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_unix(path: &Path) -> Result<std::fs::File, Unreadable> {
     use std::path::Component;
@@ -169,6 +170,16 @@ pub(crate) fn read_owner_file(path: &Path, max: usize) -> Result<Vec<u8>, Unread
     {
         use std::os::windows::fs::MetadataExt;
         if meta.file_attributes() & ATTRIBUTE_REPARSE_POINT != 0 || !resolves_to_itself(path) {
+            return Err(Unreadable);
+        }
+    }
+    // Owned by this account or root (S7 review): a file that another account owns, even one that
+    // lets others read it, is not taken as this owner's key or certificate.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = meta.uid();
+        if owner != 0 && owner != bridge_os::ids::current_uid() {
             return Err(Unreadable);
         }
     }
@@ -321,5 +332,29 @@ mod unix_tests {
         );
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(read_owner_file(&key, 10).unwrap(), b"abc");
+    }
+
+    /// S7 review: a readable file that another account owns is refused; one of root's is read.
+    /// Needs the fixtures that root makes in scripts/linux-check/Dockerfile (`mine-readable`, a
+    /// folder of this account holding `foreign-content`, 0644 of uid 1001, and `root-content`,
+    /// 0644 of root): `scripts/linux-check.sh test -p bridge-daemon -- --include-ignored`.
+    #[test]
+    #[ignore = "needs the second-account fixtures of scripts/linux-check/Dockerfile"]
+    fn only_files_of_this_account_or_root_are_read() {
+        let f = std::path::PathBuf::from(
+            std::env::var_os("AGETTALK_OS_FIXTURES").expect("AGETTALK_OS_FIXTURES is not set"),
+        )
+        .join("mine-readable");
+        let foreign = f.join("foreign-content");
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"abc", "readable to us");
+        assert_eq!(
+            read_owner_file(&foreign, 10),
+            Err(Unreadable),
+            "another account's"
+        );
+        assert_eq!(
+            read_owner_file(&f.join("root-content"), 10).unwrap(),
+            b"abc"
+        );
     }
 }

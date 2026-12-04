@@ -1,14 +1,13 @@
-# Shared body of installers/macos/build.sh and installers/linux/build.sh. Source it after setting
-# AGT_OS (macos | linux) and AGT_UNAME (Darwin | Linux).
+# Body of installers/macos/build.sh (Linux has its own packaging since S9:
+# installers/linux/build.sh -> scripts/package-linux.sh). Source it after setting AGT_OS=macos and
+# AGT_UNAME=Darwin.
 #
-# The Bridge starts only on Windows (docs/INSTALL.md): key protection is not implemented on
-# macOS/Linux, so agettalk-bridge refuses to start there, and agettalk-admin has no admin
-# channel (its transport returns Unsupported). There is therefore no installer for these OSes.
-# By default this script says so and exits 2 (= not supported, "skip" for scripts/build-all.sh).
-# --allow-unsupported builds a compile-check archive that is clearly marked as not usable.
+# macOS has no installer yet (docs/design/unix-bridge.md S10: .app, LaunchAgent, .dmg), and its
+# Keychain path was never run on a Mac. By default this script says so and exits 2 (= not
+# supported, "skip" for scripts/build-all.sh). --allow-unsupported builds a compile-check archive
+# that is clearly marked as not usable.
 #
-# TODO(macos): .dmg + LaunchAgent once the Bridge starts on macOS (hdiutil, no new tools).
-# TODO(linux): .deb / systemd --user unit once the Bridge starts on Linux (dpkg-deb, no new tools).
+# TODO(macos): .dmg + LaunchAgent in S10 (hdiutil, no new tools).
 
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
@@ -32,9 +31,8 @@ done
 if [[ $allow -eq 0 ]]; then
   cat >&2 <<MSG
 
-[미지원] agettalk Bridge는 현재 Windows에서만 시작됩니다.
-  $AGT_OS 에서는 키 보호가 구현되지 않아 agettalk-bridge가 시작을 거부하고,
-  agettalk-admin도 관리 채널이 없어 쓸 수 없습니다. 그래서 $AGT_OS 설치 파일은 만들지 않습니다.
+[미지원] macOS 설치 파일은 아직 없습니다(설계 S10: .app, LaunchAgent, .dmg).
+  macOS의 키체인 경로는 Mac에서 실행해 본 적이 없습니다. Linux는 installers/linux/build.sh를 쓰세요.
   컴파일 확인용 압축 파일(배포 금지)이 필요하면 --allow-unsupported 를 붙이세요.
 MSG
   exit 2
@@ -63,8 +61,8 @@ mkdir -p "$stage/$name/third_party/oracledb"
 cp "$AGT_ROOT/third_party/oracledb/"{LICENSE.txt,NOTICE.txt} "$stage/$name/third_party/oracledb/"
 cat > "$stage/$name/UNSUPPORTED-ko.txt" <<TXT
 미지원 컴파일 확인용 빌드 - 배포 금지. 미서명 개발 빌드 (서명 없음).
-agettalk Bridge는 현재 Windows에서만 시작됩니다. 이 $AGT_OS 빌드의 agettalk-bridge는 시작을 거부하고,
-agettalk-admin은 관리 채널이 없어 동작하지 않습니다. docs/INSTALL.md 참고.
+macOS 설치 파일은 아직 없습니다(S10). 이 $AGT_OS 빌드는 Mac에서 확인되지 않았습니다.
+docs/design/unix-bridge.md S10, docs/INSTALL.md 참고.
 TXT
 mkdir -p "$AGT_OUT"
 tar -C "$stage" -czf "$AGT_OUT/$name.tar.gz" "$name"

@@ -1198,6 +1198,13 @@ fn key_command(
         ));
         return exit::FAILED;
     }
+    // Passphrases and the key are in memory from here on.
+    if let Err(e) = bridge_os::process::keep_out_of_core_dumps() {
+        exit::say_error(format!(
+            "refused: core dumps could not be turned off ({e}). Nothing was written"
+        ));
+        return exit::FAILED;
+    }
     let path = match bridge_daemon::config::default_key_file() {
         Ok(p) => p,
         Err(e) => {
@@ -1243,9 +1250,10 @@ async fn recover_main(cfg: BridgeConfig) -> u8 {
 }
 
 /// `recover` on Linux and macOS. Ctrl-C (SIGINT) is taken over before anything is opened, as for
-/// a start, and so are SIGTERM and SIGHUP (`exit::CloseEnd::prepare_for_recover`, with the same
-/// codes as on Windows after 20 s). Linux: the key file is unlocked first, with the passphrase
-/// from the terminal (recover always has one).
+/// a start, and so are SIGTERM and SIGHUP (`exit::CloseEnd::prepare_for_recover_with_events`,
+/// with the same codes as on Windows after 20 s). Linux: the key file is unlocked first, with the
+/// passphrase from the terminal (recover always has one); Ctrl-C, SIGTERM or SIGHUP at that
+/// question end it at once with code 1, the terminal put back and nothing opened.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn recover_main(#[allow(unused_mut)] mut cfg: BridgeConfig) -> u8 {
     use std::io::IsTerminal;
@@ -1256,23 +1264,27 @@ async fn recover_main(#[allow(unused_mut)] mut cfg: BridgeConfig) -> u8 {
         return exit::USAGE;
     }
     let ends = read_interrupts().and_then(|interrupts| {
-        exit::CloseEnd::prepare_for_recover().map(|close| (interrupts, close))
+        exit::CloseEnd::prepare_for_recover_with_events()
+            .map(|(close, closes)| (interrupts, close, closes))
     });
     match ends {
         // It never watches a bridge: there is none.
         #[allow(unused_mut)]
-        Ok((mut interrupts, _close)) => {
+        Ok((mut interrupts, _close, mut closes)) => {
+            // Linux: SIGTERM or SIGHUP at the passphrase ends it at once (`unlock.rs`). The
+            // receiver goes with this block; later events end it after the limit, as on Windows.
             #[cfg(target_os = "linux")]
             {
                 let waits = unlock::Waits {
                     interrupts: &mut interrupts,
-                    closes: None,
+                    closes: Some(&mut closes),
                 };
                 match unlock::unlock_key(&cfg, waits, unlock::Source::Terminal).await {
                     Ok(key) => cfg.key_protector = Some(key),
                     Err(code) => return code,
                 }
             }
+            drop(closes);
             let read: recover::ReadLine = Box::new(recover::read_console_line);
             recover::run(cfg, console, interrupts, read, exit::say, exit::say_error).await
         }

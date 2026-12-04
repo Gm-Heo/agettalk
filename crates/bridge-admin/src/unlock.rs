@@ -26,6 +26,13 @@
 //!   wiped on drop on both sides; it is never logged.
 //! - A daemon that ends removes its socket if the name still refers to it. A leftover socket is
 //!   removed only if it is this account's and nothing listens (as for the admin socket).
+//! - **One waiting daemon per data directory** (S7 review): before it looks at a leftover socket,
+//!   the server takes an exclusive `flock` on `unlock-<same digits>.lock` in the same folder
+//!   (0600, never removed; the folder is on a tmpfs that the system empties) and holds it until
+//!   the listener is dropped or the process ends. Without it, two starts at once could each find
+//!   the same leftover, and the later removal could delete the other's live socket, leaving that
+//!   daemon waiting where no client can reach it. A second start now gets
+//!   [`UnlockError::AlreadyWaiting`] and opens nothing.
 //!
 //! Not covered, as everywhere: code running as the same account can connect to the socket (and
 //! try passphrases at the daemon's pace, or read the key file and try offline), or pretend to be
@@ -37,8 +44,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use bridge_os::dir::Dir;
-use bridge_os::meta::Meta;
+use bridge_os::dir::{Dir, LockError, LockFile};
+use bridge_os::meta::{self, Meta};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::{Instant, timeout_at};
@@ -65,9 +72,11 @@ pub enum Reply {
     Unlocked,
     /// Wrong passphrase (or the key file was changed). The Bridge waits for another attempt.
     Rejected,
-    /// The request was not in the protocol's form. Nothing was tried.
+    /// The request was not in the protocol's form. Nothing was tried. The Bridge waits.
     BadRequest,
-    /// The passphrase could not be tried (out of memory, an internal error). The Bridge waits.
+    /// The passphrase could not be tried: the key file is missing or unsafe now (it is read again
+    /// for every attempt), out of memory, or an internal error. **The Bridge has ended** with code
+    /// 1 without opening anything (S7 review: the reply used to say that it waits).
     Failed,
 }
 
@@ -111,6 +120,15 @@ pub fn socket_name(dir: &Path) -> OsString {
     format!("unlock-{:016x}.sock", fnv1a(bytes)).into()
 }
 
+/// The lock file's name for the socket `name` (`unlock-<digits>.lock`).
+fn lock_name(socket: &OsStr) -> OsString {
+    let bytes = socket.as_bytes();
+    let stem = bytes.strip_suffix(b".sock").unwrap_or(bytes);
+    let mut name = OsStr::from_bytes(stem).to_os_string();
+    name.push(".lock");
+    name
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum UnlockError {
     #[error("the folder for the unlock socket can't be used: {0}")]
@@ -119,27 +137,46 @@ pub enum UnlockError {
     Bind(#[from] BindError),
     #[error("the unlock socket can't be used (error {0})")]
     Io(u32),
+    /// Another Bridge of this account already waits for the passphrase of the same data
+    /// directory (it holds the lock). Nothing was opened or removed.
+    #[error(
+        "another Bridge of this account already waits for the passphrase of this data directory \
+         (send it with 'agettalk-admin unlock-keys', or stop that one first)"
+    )]
+    AlreadyWaiting,
+    /// The lock file is not a private file of this account, or could not be locked.
+    #[error("the unlock socket's lock file can't be used: {0}")]
+    Lock(String),
 }
 
-/// The waiting daemon's side. Dropping it removes the socket (if the name still refers to it).
+/// The waiting daemon's side. Dropping it removes the socket (if the name still refers to it),
+/// then lets go of the lock.
 pub struct UnlockListener {
     listener: UnixListener,
     folder: Dir,
     name: OsString,
     socket: Meta,
     uid: u32,
+    /// Held while this listener lives (module text). `None` only in the cross-account test,
+    /// which binds in a shared folder.
+    _lock: Option<LockFile>,
 }
 
 impl UnlockListener {
-    /// Checks the folders (making `agettalk` if it is missing), removes a leftover socket, binds,
-    /// makes the socket 0600 and checks it. Call it inside a Tokio runtime.
+    /// Checks the folders (making `agettalk` if it is missing), takes the lock of this data
+    /// directory, removes a leftover socket, binds, makes the socket 0600 and checks it. Call it
+    /// inside a Tokio runtime.
     pub fn bind(data_dir: &Path, process: &AllowedProcess) -> Result<Self, UnlockError> {
         let uid = process.user().uid();
         let base = runtime_base()?;
         let folder = open_folder(&base, uid, true)?;
         let name = socket_name(data_dir);
+        // Before the leftover is judged: only the holder may remove or bind the name.
+        let lock = take_lock(&folder, &lock_name(&name), uid)?;
         remove_leftover(&folder, &name, uid)?;
-        Self::listen_in(folder, name, uid, SOCKET_MODE)
+        let mut listener = Self::listen_in(folder, name, uid, SOCKET_MODE)?;
+        listener._lock = Some(lock);
+        Ok(listener)
     }
 
     /// Binds in a folder that was checked already (the cross-account test uses a shared folder
@@ -159,6 +196,7 @@ impl UnlockListener {
             name,
             socket,
             uid,
+            _lock: None,
         })
     }
 
@@ -184,6 +222,19 @@ impl Drop for UnlockListener {
     fn drop(&mut self) {
         remove_if_same(&self.folder, &self.name, &self.socket);
     }
+}
+
+/// The exclusive lock `name` in `folder`: a private regular file of this account (made 0600 if
+/// missing; a loose or foreign one is refused, never repaired), locked without waiting.
+fn take_lock(folder: &Dir, name: &OsStr, uid: u32) -> Result<LockFile, UnlockError> {
+    let lock = match folder.lock_file(name) {
+        Ok(lock) => lock,
+        Err(LockError::InUse) => return Err(UnlockError::AlreadyWaiting),
+        Err(e) => return Err(UnlockError::Lock(e.to_string())),
+    };
+    let held = Meta::of(lock.file()).map_err(|e| UnlockError::Lock(e.to_string()))?;
+    meta::check_private_file(&held, uid).map_err(|v| UnlockError::Lock(v.to_string()))?;
+    Ok(lock)
 }
 
 /// What [`UnlockListener::accept`] got.
@@ -338,14 +389,27 @@ async fn send_in(
 /// Whether a Bridge of this data directory waits for its passphrase: its unlock socket exists and
 /// belongs to this account. Connects to nothing.
 pub fn is_waiting(data_dir: &Path, process: &AllowedProcess) -> bool {
-    let uid = process.user().uid();
-    let Ok(base) = runtime_base() else {
-        return false;
-    };
-    let Ok(folder) = open_folder(&base, uid, false) else {
-        return false;
-    };
-    check_socket(&folder, &socket_name(data_dir), uid).is_ok()
+    check_waiting(data_dir, process).is_ok()
+}
+
+/// [`is_waiting`] with the reason when not: [`SendError::NotWaiting`] if there is no socket (or
+/// no folder for it yet), [`SendError::Untrusted`] if the folder, the runtime directory or the
+/// socket can't be trusted (another owner, loose permissions, a link, `XDG_RUNTIME_DIR` not set),
+/// as [`send_passphrase`] would report it (S7 review: `unlock-keys` used to call all of these "no
+/// Bridge waiting"). Connects to nothing.
+pub fn check_waiting(data_dir: &Path, process: &AllowedProcess) -> Result<(), SendError> {
+    check_waiting_in(runtime_base(), data_dir, process.user().uid())
+}
+
+/// [`check_waiting`] with the runtime directory given (tests use folders of their own).
+fn check_waiting_in(
+    base: Result<PathBuf, FolderProblem>,
+    data_dir: &Path,
+    uid: u32,
+) -> Result<(), SendError> {
+    let base = base.map_err(|p| untrusted(folder_refusal(p)))?;
+    let folder = open_folder(&base, uid, false).map_err(|p| untrusted(folder_refusal(p)))?;
+    check_socket(&folder, &socket_name(data_dir), uid).map_err(untrusted)
 }
 
 /// [`is_waiting`], and something listens on the socket now (a connect that isn't refused), so it

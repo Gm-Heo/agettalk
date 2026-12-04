@@ -3,12 +3,25 @@
 //! (`bridge_admin::unlock`), not the admin channel. The passphrase is read from the terminal
 //! without echo, never from arguments, the environment or a pipe; it is wiped after use and never
 //! printed. The socket and the waiting Bridge must belong to this account before it is sent.
+//!
+//! S7 review:
+//! - The check before the question reports the real reason: nobody waits (1), or the socket, its
+//!   folder or `XDG_RUNTIME_DIR` can't be trusted or used (5, with the reason).
+//! - Core dumps are turned off before the passphrase is read
+//!   (`bridge_os::process::keep_out_of_core_dumps`).
+//! - Ctrl-C (and SIGTERM, SIGHUP) at the question or while waiting for the answer put the
+//!   terminal back (echo on, a half-typed passphrase discarded) and end the program: 1 if nothing
+//!   was sent yet, 4 once it may have been sent. The signals are read on a thread of their own
+//!   (`bridge_os::signals`), which ends the process through `_exit`; this CLI never opens the
+//!   store, so nothing can be cut short.
 
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bridge_admin::process_token::AllowedProcess;
-use bridge_admin::unlock::{MAX_PASSPHRASE, Reply, SendError, is_waiting, send_passphrase};
+use bridge_admin::unlock::{MAX_PASSPHRASE, Reply, SendError, check_waiting, send_passphrase};
 use bridge_os::tty::{TtyError, read_secret};
 
 use crate::codes::Code;
@@ -18,12 +31,25 @@ use crate::console::Console;
 /// serves one client at a time, and the key derivation takes a moment.
 const ANSWER_LIMIT: Duration = Duration::from_secs(120);
 
+/// Set right before the passphrase is handed to the socket: from then on an interrupt can't say
+/// that nothing was sent.
+static SENDING: AtomicBool = AtomicBool::new(false);
+
 pub fn run(dir: &Path, process: &AllowedProcess, console: &mut dyn Console) -> Code {
-    // Before the question: nothing to type if nobody waits.
-    if !is_waiting(dir, process) {
-        console.print(NOT_WAITING);
+    // Before the question: nothing to type if nobody waits, or if the socket can't be trusted.
+    if let Err(e) = check_waiting(dir, process) {
+        let (code, text) = shown(&Err(e));
+        console.print(&text);
+        return code;
+    }
+    if let Err(e) = bridge_os::process::keep_out_of_core_dumps() {
+        console.print(&format!(
+            "코어 덤프를 끌 수 없어 비밀번호를 묻지 않습니다({e}). 아무것도 보내지 않았습니다."
+        ));
         return Code::NotRun;
     }
+    // Failing to watch the signals only loses the terminal repair on Ctrl-C.
+    let _ = watch_interrupts();
     let secret = match read_secret("키 파일 비밀번호: ", MAX_PASSPHRASE) {
         Ok(s) => s,
         Err(TtyError::NoTerminal) => {
@@ -58,6 +84,7 @@ pub fn run(dir: &Path, process: &AllowedProcess, console: &mut dyn Console) -> C
         }
     };
     console.print("Bridge의 답을 기다립니다(틀린 시도가 많았다면 최대 30초).");
+    SENDING.store(true, Ordering::SeqCst);
     let sent = runtime.block_on(send_passphrase(
         dir,
         process,
@@ -66,23 +93,49 @@ pub fn run(dir: &Path, process: &AllowedProcess, console: &mut dyn Console) -> C
     ));
     drop(secret);
     let (code, text) = shown(&sent);
-    console.print(text);
+    console.print(&text);
     code
 }
+
+/// Ctrl-C, SIGTERM and SIGHUP from now on: the terminal back, a line, and the end (module text).
+fn watch_interrupts() -> std::io::Result<()> {
+    use bridge_os::signals::{self, HANG_UP, INTERRUPT, TERMINATE};
+    let pipe = signals::watch(&[INTERRUPT, TERMINATE, HANG_UP])?;
+    std::thread::Builder::new()
+        .name("agettalk-admin-signals".into())
+        .spawn(move || {
+            if pipe.wait().is_err() {
+                return;
+            }
+            bridge_os::tty::restore_now();
+            let sent = SENDING.load(Ordering::SeqCst);
+            let (code, text) = if sent {
+                (Code::Unconfirmed, INTERRUPTED_SENT)
+            } else {
+                (Code::NotRun, INTERRUPTED)
+            };
+            let _ = writeln!(std::io::stderr(), "\n{text}");
+            bridge_os::process::exit_now(code.as_i32())
+        })?;
+    Ok(())
+}
+
+const INTERRUPTED: &str = "중단했습니다. 비밀번호를 보내지 않았습니다.";
+const INTERRUPTED_SENT: &str = "중단했습니다. 비밀번호를 이미 보냈을 수 있어 풀렸는지 알 수 없습니다. 'agettalk-admin status'로 확인하세요.";
 
 /// `status` while a Bridge of this data directory waits for the passphrase: it serves nothing
 /// yet, and its admin channel isn't open (code 4: the state can't be read).
 pub const WAITING_STATUS: [&str; 3] = [
     "상태: 키 파일 비밀번호 대기 중. Bridge가 시작됐지만 키를 풀기 전이라 아직 아무 연결도 받지 않고, 관리 채널도 열리지 않았습니다.",
     "비밀번호 보내기: agettalk-admin unlock-keys (같은 계정, 같은 --data-dir, 터미널에서 입력)",
-    "기다리는 동안에는 저장소·네트워크를 열지 않습니다. 그만두려면 Bridge를 실행한 터미널에서 Ctrl+C를 누르거나 SIGTERM을 보내세요.",
+    "기다리는 동안에는 저장소·네트워크를 열지 않습니다. 그만두려면 'systemctl --user stop agettalk-bridge'(서비스로 실행한 경우), Bridge를 실행한 터미널에서 Ctrl+C, 또는 SIGTERM을 보내세요.",
 ];
 
 const NOT_WAITING: &str = "이 데이터 폴더의 비밀번호를 기다리는 Bridge가 없습니다(이미 풀렸거나, 실행 중이 아니거나, 다른 --data-dir). 아무것도 보내지 않았습니다.";
 
 /// The code and the text of a result.
-pub fn shown(sent: &Result<Reply, SendError>) -> (Code, &'static str) {
-    match sent {
+pub fn shown(sent: &Result<Reply, SendError>) -> (Code, String) {
+    let (code, text) = match sent {
         Ok(Reply::Unlocked) => (
             Code::Done,
             "키 파일의 잠금을 풀었습니다. Bridge가 이제 시작합니다(상태는 'agettalk-admin status').",
@@ -97,13 +150,18 @@ pub fn shown(sent: &Result<Reply, SendError>) -> (Code, &'static str) {
         ),
         Ok(Reply::Failed) => (
             Code::NotRun,
-            "Bridge가 비밀번호를 확인하지 못하고 끝났습니다. 잠금은 풀리지 않았습니다. Bridge의 로그를 보세요.",
+            "Bridge가 비밀번호를 확인하지 못하고 끝났습니다(키 파일이 없어졌거나 권한이 바뀜 등). 잠금은 풀리지 않았습니다. Bridge의 로그를 보세요.",
         ),
         Err(SendError::NotWaiting) => (Code::NotRun, NOT_WAITING),
-        Err(SendError::Untrusted(_)) => (
-            Code::Untrusted,
-            "비밀번호 소켓을 믿을 수 없습니다(이 계정의 것이 아님). 비밀번호를 보내지 않았습니다.",
-        ),
+        Err(SendError::Untrusted(e)) => {
+            return (
+                Code::Untrusted,
+                format!(
+                    "비밀번호 소켓을 믿을 수 없거나 쓸 수 없습니다({e}). 비밀번호를 보내지 않았습니다. \
+                     같은 계정으로 SSH 로그인했는지, XDG_RUNTIME_DIR가 설정되어 있고 이 계정 전용(0700)인지 확인하세요."
+                ),
+            );
+        }
         Err(SendError::BadLength) => (
             Code::Usage,
             "비밀번호는 1~1024바이트여야 합니다. 아무것도 보내지 않았습니다.",
@@ -112,7 +170,8 @@ pub fn shown(sent: &Result<Reply, SendError>) -> (Code, &'static str) {
             Code::Unconfirmed,
             "비밀번호를 보냈지만 답을 받지 못했습니다. 풀렸는지 알 수 없습니다. 'agettalk-admin status'로 확인하세요.",
         ),
-    }
+    };
+    (code, text.to_owned())
 }
 
 #[cfg(test)]
@@ -143,6 +202,20 @@ mod tests {
         for (sent, code) in cases {
             assert_eq!(shown(&sent).0, code, "{sent:?}");
         }
+    }
+
+    /// S7 review: an untrusted or unusable socket folder is 5 with its reason, never "nobody
+    /// waits" (1).
+    #[test]
+    fn an_untrusted_folder_is_named_with_its_reason() {
+        use bridge_admin::transport::{ConnectError, FolderProblem, UntrustedReason};
+        let e = SendError::Untrusted(ConnectError::UntrustedServer(
+            UntrustedReason::UnsafeFolder(FolderProblem::NotSet),
+        ));
+        let (code, text) = shown(&Err(e));
+        assert_eq!(code, Code::Untrusted);
+        assert!(text.contains("XDG_RUNTIME_DIR is not set"), "{text}");
+        assert!(!text.contains("기다리는 Bridge가 없습니다"), "{text}");
     }
 
     #[test]

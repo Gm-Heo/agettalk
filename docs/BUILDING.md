@@ -29,7 +29,7 @@ cargo, pub, Gradle, CocoaPods가 의존성을 내려받을 수 있습니다**(�
 | `installers/android/build.ps1`, `build.sh` | Windows / macOS / Linux | `android/key.properties`가 있으면 `agettalk-mobile-<버전>-android.apk`(+`-Aab`/`--aab`: `.aab`), 없으면 `agettalk-mobile-<버전>-android-debug.apk`(디버그 키, 배포 금지) | 미검증 |
 | `installers/ios/build.sh` | macOS 전용 | 기본: `agettalk-mobile-<버전>-ios-unsigned.xcarchive.tar.gz`(서명 없음) / `--signed`: `agettalk-mobile-<버전>-ios.ipa`(Xcode 팀 설정) | 미검증(iOS 코드는 빌드된 적 없음) |
 | `installers/macos/build.sh` | macOS 전용 | 기본: **만들지 않음**(Bridge 미지원 안내, 종료 코드 2) / `--allow-unsupported`: `agettalk-bridge-<버전>-macos-<arch>.tar.gz`(컴파일 확인용, 배포 금지) | 미검증. TODO: `.dmg` |
-| `installers/linux/build.sh` | Linux 전용 | 위와 같음, `agettalk-bridge-<버전>-linux-<arch>.tar.gz` | 미검증. TODO: `.deb` |
+| `scripts/package-linux.sh` (`installers/linux/build.sh`는 이것을 부름) | Linux 전용(Windows에서는 `scripts/linux-check.sh package`로 Docker 안에서) | `agettalk-bridge-<버전>-linux-<x64|arm64>.tar.gz`, `agettalk-bridge_<버전>_<amd64|arm64>.deb`, `SHA256SUMS` (미서명) | x86_64만 검증됨(2026-12-04, Docker의 Debian 12: 빌드, 설치·제거 시험 `pkg-test`, `systemd-analyze verify`). aarch64는 그 기기에서 직접 빌드(미검증) |
 | `scripts/build-all.ps1`, `build-all.bat` | Windows | windows → android, iOS는 SKIP | windows 단계만 검증됨 |
 | `scripts/build-all.sh` | macOS / Linux | 그 OS 스크립트 → android → (macOS면) iOS | 미검증(`bash -n`만) |
 
@@ -38,8 +38,8 @@ cargo, pub, Gradle, CocoaPods가 의존성을 내려받을 수 있습니다**(�
   하지 않습니다(시험은 아래 "시험" 절). 끝에 단계별 OK/SKIP/FAIL 요약과 출력 폴더, `SHA256SUMS`를 보여 줍니다.
 - `--offline`/`-Offline`: cargo(`CARGO_NET_OFFLINE=true`)와 `flutter pub get --offline`. `flutter build`는 Gradle의 `--offline`을
   넘길 방법이 없어 Gradle 캐시가 비어 있으면 네트워크를 쓸 수 있습니다.
-- **macOS/Linux:** Bridge는 현재 Windows에서만 시작됩니다(키 보호 미구현으로 시작 거부, `agettalk-admin`은 관리 채널 없음). 그래서
-  설치 파일을 만들지 않고 이유를 알리며 끝납니다. 이 OS들의 빌드는 확인된 적이 없습니다.
+- **macOS:** Bridge는 Mac에서 실행된 적이 없습니다. 그래서 기본으로는
+  설치 파일을 만들지 않고 이유를 알리며 끝납니다. **Linux**는 `installers/linux/build.sh`가 `scripts/package-linux.sh`로 tar.gz와 .deb를 만듭니다.
 - **Android 서명:** 릴리스 빌드 타입에는 서명 설정이 없고 `requireReleaseSigning`이 막습니다(아래 "Android"). 파일 이름의 버전은
   Cargo 버전이며, 앱 자체의 버전은 `pubspec.yaml`의 `version`입니다(스크립트가 둘 다 표시).
 
@@ -117,7 +117,7 @@ cargo와 ISCC는 호출한 환경의 `TMP`/`TEMP`를 임시 폴더로 씁니다.
 - DLL 로딩: 설치 폴더는 현재 사용자만 쓸 수 있는 사용자 프로필 아래이고, 설치 프로그램은 실행 파일 옆에 DLL을 두지
   않습니다. 내려받은 설치 파일은 다른 DLL이 없는 폴더에서 실행하는 것이 안전합니다.
 
-macOS와 Linux 설치 프로그램(`installers/macos`, `installers/linux`)은 아직 없습니다.
+macOS 설치 프로그램은 아직 없습니다. Linux는 tar.gz(계정별 `install.sh`, root 없이 `~/.local`)와 .deb(`/usr/lib/agettalk`, 사용자 유닛 `/usr/lib/systemd/user`, 아무 계정에서도 켜지 않음)를 만들며, 설치·업데이트·제거는 데이터와 키 파일을 지우지 않습니다. 순서는 [LINUX-ko.md](LINUX-ko.md).
 
 ### 시험
 

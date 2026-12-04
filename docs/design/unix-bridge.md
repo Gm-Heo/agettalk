@@ -197,7 +197,7 @@
 
 ### 2.5 단일 인스턴스
 
-데이터 폴더의 `flock`이 유일한 보증입니다(§2.2). 잠금 해제 대기 중에는 아직 잠금이 없으므로, 대기하는 데몬이 둘 생길 수 있습니다. 해제 뒤 둘째는 `InUse`로 끝나므로 해는 없습니다.
+데이터 폴더의 `flock`이 유일한 보증입니다(§2.2). **S9 변경(S7 리뷰):** 잠금 해제 대기에도 잠금을 둡니다. 대기하는 데몬은 소켓을 만들기 전에 `$XDG_RUNTIME_DIR/agettalk/unlock-<16자리>.lock`을 `flock`으로 쥐며, 같은 데이터 폴더의 두 번째 시작은 첫 번째의 소켓을 지우지 않고 `AlreadyWaiting`(코드 1)으로 끝납니다. 잠금 파일은 지우지 않습니다(tmpfs). 해제 뒤에는 지금처럼 데이터 폴더의 잠금이 다시 보증합니다.
 
 ---
 
@@ -274,6 +274,7 @@
 **S9. Linux 패키징과 문서** (implementer, 보안 문구는 senior 리뷰)
 - 파일: `installers/unix-bridge.sh`, `installers/linux/`(tar.gz, `.deb`, user unit), `docs/INSTALL.md`, ADR-0004(키, 기록, provider), `RECOVERY.md`의 Unix 절, THREAT_MODEL T29~T31, A10 문서.
 - [소유자] 실제 설치.
+- **구현 메모(2026-12-04):** `scripts/package-linux.sh`(dpkg-deb와 tar만, 그 기기에서 직접 실행 가능. Windows에서는 `scripts/linux-check.sh package`), `installers/linux/agettalk-bridge.service.in`, `installers/linux/install.sh`(계정별, root 거부, 기록한 파일만 지우는 `--uninstall`), 소유자 안내 `docs/LINUX-ko.md`(확인 목록 포함). 설치 시험 `scripts/linux-check.sh pkg-test`(새 컨테이너, `systemd-analyze verify`). unit은 위 §5에 `LimitCORE=0`, `SuccessExitStatus=0`(0만 성공; 1·3·5·6·7·101은 `failed`로 남겨 소유자가 보게 함)을 더했습니다. aarch64는 그 기기에서 직접 빌드합니다(교차 빌드 미지원·미검증). 함께 들어간 S7 리뷰 수정: `recover` 질문 중 신호는 바로 1(터미널 복구), 시도마다 키 파일 다시 읽기, `unlock-keys` 사전 검사의 실제 오류(5), `restore_now`의 `tcflush`, 대기 잠금(§2.5), 비밀번호 전 코어 덤프 끄기, 첨부 파일 소유자 검사(본인·root), `unlock-keys` Ctrl-C의 echo 복구.
 
 **S10. macOS GUI와 패키징** (senior, [Mac 필요])
 - 파일: `apps/desktop`(글꼴, `launch.rs`, 종료 코드, 데이터 폴더), `.app` 묶기와 ad-hoc 서명, LaunchAgent, `installers/macos/`(dmg).
@@ -321,7 +322,7 @@
   - `ExecStart=.../agettalk-bridge`
   - `UMask=0077`, `NoNewPrivileges=yes`
   - `KillSignal=SIGTERM`, `TimeoutStopSec=30`
-  - `Restart=no`(시작 거부가 반복되지 않게)
+  - `Restart=no`(시작 거부가 반복되지 않게), `LimitCORE=0`, `SuccessExitStatus=0`(S9)
   - `WantedBy=default.target`
 - 부팅 시 시작하려면 `sudo loginctl enable-linger <사용자>`를 한 번 실행해야 합니다.
 

@@ -48,3 +48,7 @@ G4 전이라도 **같은 집 네트워크의 휴대폰**은 아래 조건으로 
 ### Windows 방화벽
 
 이 프로그램은 Windows 방화벽과 공유기 설정을 **바꾸지 않는다.** 같은 네트워크 접속을 켠 뒤 처음 시작하면 Windows가 "agettalk-bridge의 일부 기능을 차단했습니다" 창을 띄울 수 있다. **"개인 네트워크"만** 허용하고 "공용 네트워크"는 허용하지 않는다. 그 창이 뜨지 않거나 거부했다면 휴대폰이 연결하지 못한다: Windows 보안 → 방화벽 및 네트워크 보호 → 앱 허용에서 `agettalk-bridge.exe`의 "개인"만 켠다. 집 Wi-Fi가 Windows에서 "공용"으로 잡혀 있으면 개인 허용으로는 연결되지 않는다. 이때는 그 네트워크를 "개인"으로 바꾼다(공용 허용으로 바꾸지 않는다).
+
+### Linux 방화벽
+
+Bridge와 Linux 패키지(.deb, `install.sh`)도 방화벽(ufw, firewalld, nftables, iptables)과 공유기를 **바꾸지 않는다.** 화면 없는 PC에서는 같은 네트워크 접속을 명령줄(`agettalk-admin network set --lan on --address <사설 주소>`, 확인 문구 `같은 네트워크`)로 켜고 재시작·잠금 해제한다. 방화벽이 켜져 있으면 소유자가 **같은 공유기 대역에서만** TCP 18443·18444(바꿨다면 그 포트)를 허용한다. 예: `sudo ufw allow from 192.168.0.0/24 to any port 18443,18444 proto tcp`. 어디서나 허용하는 규칙이나 포트 포워딩은 만들지 않는다. 순서: [LINUX-ko.md](LINUX-ko.md) 6절.

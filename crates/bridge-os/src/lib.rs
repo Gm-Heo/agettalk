@@ -10,7 +10,8 @@
 //! - [`ids`]      uid/gid of the process and the "no root, no setuid" rule; the uid at the
 //!   other end of a Unix socket
 //! - [`netif`]    addresses of interfaces that are up (`getifaddrs`)
-//! - [`process`]  leaving the process without `atexit` handlers (`_exit`)
+//! - [`process`]  leaving the process without `atexit` handlers (`_exit`); no core dumps
+//!   (`RLIMIT_CORE`, Linux `PR_SET_DUMPABLE`) while secrets are in memory
 //! - [`signals`]  `SIGTERM` and `SIGHUP` handed to a thread through a self-pipe, never blocked
 //! - [`tty`]      reading a secret from the terminal without echo
 //! - [`macos`]    macOS only: the per-user temporary folder (`confstr`)

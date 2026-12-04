@@ -11,6 +11,11 @@
 #   scripts/linux-check.sh e2e                  the Linux locked start end to end (S7): init-key,
 #                                               unlock-keys, status, SIGTERM, and the CLI's owner
 #                                               operations (S8); test folders only, no ports
+#   scripts/linux-check.sh package              release build (-j 1) and the Linux packages (S9):
+#                                               tar.gz and .deb into dist/linux/ of the repository
+#   scripts/linux-check.sh pkg-test             install test of those packages in a fresh
+#                                               container (image agettalk-pkg-test; as root, then
+#                                               as ordinary accounts)
 #   scripts/linux-check.sh --rebuild ...        rebuild the image first
 #
 # Source: mounted read-only at /src. Cargo registry and build output: the named volumes
@@ -45,6 +50,7 @@ fi
 # (macOS) calls them unbound under set -u.
 interactive=()
 user=()
+mounts=()
 case "${1:-check}" in
   check)
     [[ $# -gt 0 ]] && shift
@@ -64,15 +70,34 @@ case "${1:-check}" in
   e2e)
     # The locked start end to end: init-key, unlock-keys, status, SIGTERM (S7). Test folders only.
     cmd=(bash /src/scripts/linux-check/e2e-unlock.sh) ;;
+  package)
+    # The only writable mount of the repository: its dist/linux folder (ignored by git).
+    mkdir -p "$here/../dist/linux"
+    out="$repo/dist/linux"
+    commit="$(git -C "$repo" describe --always --dirty 2>/dev/null || echo unknown)"
+    mounts=(-v "$out:/out" -e "AGETTALK_COMMIT=$commit")
+    cmd=(bash /src/scripts/package-linux.sh --out /out --jobs 1) ;;
+  pkg-test)
+    # A fresh container from its own small image; the packages read-only. Nothing is built.
+    pkg_image=agettalk-pkg-test
+    pkg_want="$("${hash[@]}" "$here/linux-check/Dockerfile.pkgtest" | cut -c1-64)"
+    pkg_have="$(docker image inspect -f '{{index .Config.Labels "agettalk.dockerfile"}}' "$pkg_image" 2>/dev/null || true)"
+    if [[ "$pkg_have" != "$pkg_want" ]]; then
+      docker build --label "agettalk.dockerfile=$pkg_want" -t "$pkg_image" - <"$here/linux-check/Dockerfile.pkgtest"
+    fi
+    exec docker run --rm --name agettalk-pkg-test --memory 1g --user 0 \
+      -v "$repo/dist/linux:/out:ro" -v "$repo/scripts/linux-check/pkg-test.sh:/pkg-test.sh:ro" \
+      "$pkg_image" bash /pkg-test.sh ;;
   -h | --help)
-    sed -n '2,17p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    sed -n '2,22p' "${BASH_SOURCE[0]}"; exit 0 ;;
   *)
-    echo "unknown command: $1 (use check, test, cargo, shell, cross-account, e2e)" >&2; exit 1 ;;
+    echo "unknown command: $1 (use check, test, cargo, shell, cross-account, e2e, package, pkg-test)" >&2; exit 1 ;;
 esac
 
 exec docker run --rm ${interactive[@]+"${interactive[@]}"} ${user[@]+"${user[@]}"} --name "$container" \
   --memory 2800m \
   -v "$repo:/src:ro" \
+  ${mounts[@]+"${mounts[@]}"} \
   -v agettalk-cargo-home:/cargo-home \
   -v agettalk-cargo-target:/target \
   "$image" "${cmd[@]}"

@@ -8,8 +8,20 @@
 //!   longer before answering ([`socket_delay`]).
 //!
 //! While it waits, no store, no admin channel and no network are open. Ctrl-C, SIGTERM and SIGHUP
-//! end it with code 1 (`exit::FAILED`), after putting the terminal's settings back. A missing key
-//! file is never made here: that is `init-key`'s job, and only for a first run.
+//! end it with code 1 (`exit::FAILED`), after putting the terminal's settings back (and
+//! discarding a half-typed passphrase). That holds for `recover` too, which reads the close
+//! events while it asks for the passphrase. A missing key file is never made here: that is
+//! `init-key`'s job, and only for a first run.
+//!
+//! **The key file is read again for every attempt** (S7 review): a Bridge that waits while the
+//! owner runs `change-passphrase` takes the new passphrase and refuses the old one. The file is
+//! checked once at the start as well, so a missing or unsafe one is refused before anyone types.
+//! If it has become missing or unsafe by the time of an attempt, the start ends with code 1
+//! (`Reply::Failed` on the socket).
+//!
+//! Before anything else, core dumps are turned off for the process
+//! (`bridge_os::process::keep_out_of_core_dumps`): the passphrase, the key and later the store's
+//! keys are in its memory. A start where that fails is refused.
 //!
 //! The passphrase is never logged or printed, and every copy of it is wiped on drop
 //! (`Zeroizing`, `Passphrase`, `Secret`).
@@ -91,19 +103,22 @@ pub(crate) async fn unlock_key(
     // The same check as the admin channel's, before anything else: never as root or setuid.
     let process = bridge_admin::process_token::check_current_process()
         .map_err(|e| refuse(format!("cannot start: {e}")))?;
+    bridge_os::process::keep_out_of_core_dumps()
+        .map_err(|e| refuse(format!("cannot turn core dumps off: {e}")))?;
     let path = bridge_daemon::config::default_key_file()
         .map_err(|e| refuse(format!("cannot find the key file: {e}")))?;
-    // Checked and read now: a missing or unsafe file needs no passphrase to refuse.
-    let file = KeyFile::open(&path).map_err(|e| refuse(e.to_string()))?;
-    let file = Arc::new(file);
+    // Checked now: a missing or unsafe file needs no passphrase to refuse. Read again for every
+    // attempt (module text).
+    KeyFile::open(&path).map_err(|e| refuse(e.to_string()))?;
+    let path: Arc<Path> = path.into();
     let terminal = source == Source::Terminal || std::io::stdin().is_terminal();
     let key = if terminal {
-        from_terminal(&file, &mut waits).await?
+        from_terminal(&path, &mut waits).await?
     } else {
         let Some(data_dir) = cfg.data_dir.as_deref() else {
             return Err(refuse("the data directory is not known".into()));
         };
-        from_socket(&file, data_dir, &process, &mut waits).await?
+        from_socket(&path, data_dir, &process, &mut waits).await?
     };
     exit::say("key file unlocked");
     tracing::info!("the key file was unlocked");
@@ -120,10 +135,11 @@ fn ended(what: &str) -> u8 {
     FAILED
 }
 
-/// Try `pass` on another thread (the key derivation takes a while).
-async fn try_passphrase(file: &Arc<KeyFile>, pass: Passphrase) -> Result<UnlockedKey, String> {
-    let file = file.clone();
-    let tried = tokio::task::spawn_blocking(move || file.unlock(&pass)).await;
+/// Read the key file again and try `pass` on it, on another thread (the key derivation takes a
+/// while). `Err("")` is a wrong passphrase; any other `Err` is why it could not be tried.
+async fn try_passphrase(path: &Arc<Path>, pass: Passphrase) -> Result<UnlockedKey, String> {
+    let path = path.clone();
+    let tried = tokio::task::spawn_blocking(move || KeyFile::open(&path)?.unlock(&pass)).await;
     match tried {
         Ok(Ok(kek)) => Ok(UnlockedKey(Arc::new(kek))),
         Ok(Err(e)) if e.is_rejected() => Err(String::new()),
@@ -132,10 +148,10 @@ async fn try_passphrase(file: &Arc<KeyFile>, pass: Passphrase) -> Result<Unlocke
     }
 }
 
-async fn from_terminal(file: &Arc<KeyFile>, waits: &mut Waits<'_>) -> Result<UnlockedKey, u8> {
+async fn from_terminal(path: &Arc<Path>, waits: &mut Waits<'_>) -> Result<UnlockedKey, u8> {
     exit::say(format!(
         "The Bridge's key file ({}) is locked.",
-        file.path().display()
+        path.display()
     ));
     for attempt in 1..=TERMINAL_TRIES {
         // A blocking read on a thread of its own. If the wait ends first, the thread stays in its
@@ -155,7 +171,7 @@ async fn from_terminal(file: &Arc<KeyFile>, waits: &mut Waits<'_>) -> Result<Unl
             what = waits.ended() => return Err(ended(&what)),
         };
         let tried = tokio::select! {
-            tried = try_passphrase(file, pass) => tried,
+            tried = try_passphrase(path, pass) => tried,
             what = waits.ended() => return Err(ended(&what)),
         };
         match tried {
@@ -182,7 +198,7 @@ async fn from_terminal(file: &Arc<KeyFile>, waits: &mut Waits<'_>) -> Result<Unl
 }
 
 async fn from_socket(
-    file: &Arc<KeyFile>,
+    path: &Arc<Path>,
     data_dir: &Path,
     process: &bridge_admin::process_token::AllowedProcess,
     waits: &mut Waits<'_>,
@@ -195,7 +211,7 @@ async fn from_socket(
         "The Bridge's key file ({}) is locked, and there is no terminal. WAITING FOR THE \
          PASSPHRASE: run 'agettalk-admin unlock-keys' as this account (over SSH, for example). \
          Nothing else is open until then.",
-        file.path().display()
+        path.display()
     ));
     tracing::info!(socket = %listener.path().display(), "waiting for the key file's passphrase");
     let mut wrong: u32 = 0;
@@ -249,7 +265,7 @@ async fn from_socket(
         };
         drop(bytes);
         let tried = tokio::select! {
-            tried = try_passphrase(file, pass) => tried,
+            tried = try_passphrase(path, pass) => tried,
             what = waits.ended() => return Err(ended(&what)),
         };
         match tried {

@@ -117,6 +117,77 @@ async fn a_leftover_unlock_socket_is_not_a_waiting_bridge() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// S7 review: a second start for the same data directory never touches the first one's live
+/// socket. It gets `AlreadyWaiting` while the first holds the lock (also over a leftover socket
+/// that both could otherwise have judged), and binds normally once the first is gone. Another
+/// data directory is not held up.
+#[tokio::test]
+async fn a_second_waiting_bridge_is_refused_and_the_first_stays_reachable() {
+    let dir = data_dir();
+    let p = process();
+    let first = UnlockListener::bind(&dir, &p).unwrap();
+    let path = first.path();
+    assert!(matches!(
+        UnlockListener::bind(&dir, &p),
+        Err(UnlockError::AlreadyWaiting)
+    ));
+    assert!(path.exists(), "the first one's socket is still there");
+    assert!(is_waiting_now(&dir, &p), "and still reachable");
+    let lock = path.with_extension("lock");
+    let mode = std::fs::symlink_metadata(&lock)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let other = UnlockListener::bind(&data_dir(), &p).unwrap();
+    drop(other);
+    // A leftover from a killed one: the next start removes it, under the lock.
+    drop(first);
+    let leftover = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    drop(leftover);
+    let again = UnlockListener::bind(&dir, &p).unwrap();
+    assert!(matches!(
+        UnlockListener::bind(&dir, &p),
+        Err(UnlockError::AlreadyWaiting)
+    ));
+    drop(again);
+    assert!(lock.exists(), "the lock file is never removed");
+}
+
+/// S7 review: `unlock-keys`'s check before the question tells "nobody waits" from "the folder
+/// can't be trusted", which must be code 5 and not "no Bridge waiting".
+#[tokio::test]
+async fn the_check_before_the_question_names_an_untrusted_folder() {
+    let dir = data_dir();
+    let p = process();
+    assert_eq!(check_waiting(&dir, &p), Err(SendError::NotWaiting));
+    let listener = UnlockListener::bind(&dir, &p).unwrap();
+    assert_eq!(check_waiting(&dir, &p), Ok(()));
+    drop(listener);
+    let uid = me();
+    let not_set = check_waiting_in(Err(FolderProblem::NotSet), &dir, uid);
+    assert!(
+        matches!(not_set, Err(SendError::Untrusted(_))),
+        "{not_set:?}"
+    );
+    // A runtime folder that others may read: refused before the socket is looked at.
+    let root = PathBuf::from(std::env::var_os("AGETTALK_TEST_ROOT").unwrap())
+        .join(format!("unlock-loose-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let loose = check_waiting_in(Ok(root.clone()), &dir, uid);
+    std::fs::remove_dir(&root).unwrap();
+    assert!(
+        matches!(
+            loose,
+            Err(SendError::Untrusted(ConnectError::UntrustedServer(
+                UntrustedReason::UnsafeFolder(FolderProblem::NotPrivate(_))
+            )))
+        ),
+        "{loose:?}"
+    );
+}
+
 #[tokio::test]
 async fn nothing_is_sent_that_breaks_the_length_rule() {
     let dir = data_dir();

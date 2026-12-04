@@ -45,7 +45,11 @@ RUN useradd --no-create-home --uid 1001 --shell /usr/sbin/nologin agt2 \
  && install -m 0600 -o root -g root /dev/null root-file \
  && mkdir -m 0700 foreign-dir && chown agt2:agt2 foreign-dir \
  && ln -s mine-file foreign-link && chown -h agt2:agt2 foreign-link \
- && chown agt:agt $f/mine-mixed
+ && chown agt:agt $f/mine-mixed \
+ && mkdir -m 0700 $f/mine-readable && cd $f/mine-readable \
+ && printf 'abc' > foreign-content && chown agt2:agt2 foreign-content && chmod 0644 foreign-content \
+ && printf 'abc' > root-content && chmod 0644 root-content \
+ && chown agt:agt $f/mine-readable
 
 ENV CARGO_HOME=/cargo-home \
     CARGO_TARGET_DIR=/target \

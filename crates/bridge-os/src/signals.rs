@@ -21,6 +21,9 @@ use crate::sys::{check, retry};
 pub const TERMINATE: i32 = libc::SIGTERM;
 /// `SIGHUP`.
 pub const HANG_UP: i32 = libc::SIGHUP;
+/// `SIGINT` (Ctrl-C). The daemon reads it through Tokio; `agettalk-admin unlock-keys` watches it
+/// here to put the terminal back before it ends.
+pub const INTERRUPT: i32 = libc::SIGINT;
 
 /// The writing end of the pipe, for the handler. -1 until [`watch`] made it.
 static WRITE_END: AtomicI32 = AtomicI32::new(-1);
