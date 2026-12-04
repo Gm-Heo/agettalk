@@ -7,7 +7,9 @@
 //! What is checked, for each shell: commands and Korean text, the exit code and the locked input
 //! after `exit`, a resize reaching the shell, `kill` and dropping the session ending an idle shell
 //! and a foreground program, `kill` ending a shell that ignores `SIGHUP`, and the `Exited` event
-//! arriving although a process left behind still holds the terminal open.
+//! arriving although a process left behind still holds the terminal open. With bash only: `kill`
+//! ending a group member that ignores `SIGHUP` when the shell itself obeys it, a slow consumer
+//! getting the end of the output, and `Exited` arriving while a write to the input is blocked.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
@@ -349,4 +351,113 @@ async fn exited_arrives_although_a_job_left_behind_holds_the_terminal() {
         assert!(t0.elapsed() < Duration::from_secs(10), "{what}");
         assert!(s.is_input_locked(), "{what}");
     }
+}
+
+/// A process group member that ignores `SIGHUP` is ended by `kill` even when the child itself
+/// obeys the `SIGHUP` and ends at once: the group is ended before the child is reaped.
+#[tokio::test]
+async fn kill_ends_a_group_member_that_ignores_hang_up_when_the_child_obeys() {
+    let sh = bash();
+    let body = "sh -c 'trap \"\" HUP; echo \"HELPER:$$\"; exec sleep 300' & \
+                echo \"LEAD:$$\"; wait";
+    let (s, mut rx) = PtySession::spawn(script(&sh, body), 16).unwrap();
+    let mut conv = TerminalConverter::new(ROWS, COLS);
+    until(&mut rx, &mut conv, "LEAD:", "leader").await;
+    until(&mut rx, &mut conv, "HELPER:", "leader").await;
+    let helper = number_after(&conv.snapshot_text(), "HELPER:");
+    s.kill();
+    let (_, ok) = exited(&mut rx, &mut conv, "leader").await;
+    let helper_gone = gone_soon(helper);
+    kill_hard(helper);
+    assert!(!ok);
+    assert!(helper_gone, "helper {helper} still runs");
+}
+
+/// A slow consumer gets the whole output, also the part still in the terminal when the child
+/// ended: the reader stops only after it really waited for output that did not come, not because
+/// it was held up by the full channel.
+#[tokio::test]
+async fn a_slow_consumer_gets_the_end_of_the_output() {
+    const N: usize = 60_000;
+    let sh = bash();
+    let body = format!("head -c {N} /dev/zero | tr '\\000' x; printf END");
+    let (_s, mut rx) = PtySession::spawn(script(&sh, &body), 1).unwrap();
+    // Nothing is taken for a while: the child writes what the terminal holds. Then every chunk is
+    // taken slowly, so the child ends while the reader is held up with a part still to read.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut out = Vec::new();
+    let ended = loop {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("timeout")
+            .expect("channel closed without Exited");
+        match ev {
+            PtyEvent::Output(b) => {
+                out.extend_from_slice(&b);
+                // Slower than the quiet spell after the exit (250 ms).
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            PtyEvent::Exited { code, success } => break (code, success),
+        }
+    };
+    let xs = out.iter().filter(|&&b| b == b'x').count();
+    assert_eq!(ended, (0, true));
+    assert_eq!(xs, N, "{} bytes in all", out.len());
+    // A line end may follow: the echo of the newline that closing the writer types (portable-pty).
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.trim_end().ends_with("xEND"),
+        "{:?}",
+        &out[out.len().saturating_sub(20)..]
+    );
+}
+
+/// `Exited` does not wait for a write that is blocked because nobody reads the terminal's input
+/// (here a process left behind holds the terminal open, so the write does not fail either).
+#[tokio::test]
+async fn exited_arrives_while_a_write_is_blocked() {
+    let sh = bash();
+    // The helper ignores SIGHUP, so it outlives the shell (which is not killed here).
+    let body = "sh -c 'trap \"\" HUP; echo \"HELPER:$$\"; exec sleep 300' & sleep 2; exit 4";
+    let (s, mut rx) = PtySession::spawn(script(&sh, body), 16).unwrap();
+    let s = std::sync::Arc::new(s);
+    let mut conv = TerminalConverter::new(ROWS, COLS);
+    until(&mut rx, &mut conv, "HELPER:", "writer").await;
+    let helper = number_after(&conv.snapshot_text(), "HELPER:");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let writer = s.clone();
+    std::thread::spawn(move || {
+        let r = writer.write_input(&b"x\n".repeat(1 << 20));
+        let _ = done_tx.send(r.is_ok());
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let blocked = done_rx.try_recv().is_err();
+    let ended = tokio::time::timeout(
+        Duration::from_secs(10),
+        pump(&mut rx, &mut conv, None, "writer"),
+    )
+    .await;
+    kill_hard(helper);
+    // Not checked: that the write ends once the helper is gone. Linux leaves a write to the
+    // master blocked even after the last holder of the terminal closed it (seen in the container),
+    // so that thread stays blocked until the test process ends.
+    // Linux blocks a writer once the input queue is full. Should a macOS terminal drop the input
+    // instead, the test shows nothing there, but the rest must still hold.
+    if !blocked && cfg!(target_os = "macos") {
+        eprintln!("SKIPPED: the write did not block on this system");
+    } else {
+        assert!(
+            blocked,
+            "the write did not block, so this test shows nothing"
+        );
+    }
+    let (code, ok) = ended
+        .expect("no Exited while the write was blocked")
+        .expect("Exited");
+    assert_eq!((code, ok), (4, false));
+    assert!(s.is_input_locked());
+    assert!(matches!(s.write_input(b"x"), Err(PtyError::InputLocked)));
+    // The resize after the exit is refused, as before: the master was taken first.
+    assert!(matches!(s.resize(20, 80), Err(PtyError::InputLocked)));
 }

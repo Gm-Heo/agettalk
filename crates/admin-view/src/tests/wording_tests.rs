@@ -601,6 +601,22 @@ fn unix_signal_exits() {
     assert_eq!(crate::exit::signal_of(193), None);
 }
 
+/// The help table names this system's code for an aborting panic: the NTSTATUS on Windows,
+/// `SIGABRT` (134) on Linux and macOS, never the other system's.
+#[test]
+fn exit_table_shows_this_systems_abort_code() {
+    let table = text::daemon_exit_table();
+    let row = |prefix: &str| table.iter().any(|r| r.starts_with(prefix));
+    assert!(row("101 · 내부 오류"), "{table:?}");
+    if cfg!(windows) {
+        assert!(row("0xC0000409 · 내부 오류"), "{table:?}");
+        assert!(!table.iter().any(|r| r.starts_with("134 ")), "{table:?}");
+    } else {
+        assert!(row("134 · 내부 오류"), "{table:?}");
+        assert!(!table.iter().any(|r| r.contains("0xC0000409")), "{table:?}");
+    }
+}
+
 #[test]
 fn exit_code_table() {
     use DaemonExit as D;

@@ -227,20 +227,27 @@ impl PtySession {
                     let st = child.wait();
                     exited.store(true, Ordering::SeqCst);
                     input_locked.store(true, Ordering::SeqCst);
-                    let w = writer.lock().ok().and_then(|mut w| w.take());
+                    // The master first, so that a resize after the exit is refused. Its lock is
+                    // only held for a resize, which does not block.
                     let m = master.lock().ok().and_then(|mut m| m.take());
                     let (code, ok) = match st {
                         Ok(s) => (s.exit_code(), s.success()),
                         Err(_) => (u32::MAX, false),
                     };
-                    // The status goes out before the handles are closed. The reader takes it
-                    // only after the end of the output, so the order of events is unchanged. On
-                    // Unix, closing the writer types a newline and end-of-file into the terminal
-                    // (portable-pty), which can block while a process left behind holds the
-                    // terminal without reading; `Exited` must not wait for that.
+                    // The status goes out before the writer's lock is taken and before the
+                    // handles are closed. The reader takes it only after the end of the output,
+                    // so the order of events is unchanged. `Exited` must wait for neither: a
+                    // `write_input` that was already running holds the writer's lock while its
+                    // write blocks (nobody reads the terminal's input, for example a process left
+                    // behind holds it), and on Unix closing the writer types a newline and
+                    // end-of-file into the terminal (portable-pty), which can block the same way.
                     let _ = status_tx.send((code, ok));
-                    drop(w);
+                    // The master before the writer, so that a blocked write cannot delay closing
+                    // the pseudo console (Windows: the reader's end of file comes only then; the
+                    // writer is a separate pipe handle that does not keep it open).
                     drop(m);
+                    let w = writer.lock().ok().and_then(|mut w| w.take());
+                    drop(w);
                 })?;
         }
 

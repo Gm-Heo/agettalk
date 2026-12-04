@@ -26,6 +26,7 @@
 터미널(응용 프로그램 → 유틸리티 → 터미널)에서:
 
 ```sh
+setopt interactive_comments    # 줄 끝의 '# …' 설명을 무시하게 한다(아래 참고)
 sw_vers                        # macOS 버전
 uname -m                       # arm64 이어야 함 (Apple Silicon)
 xcode-select --install         # Xcode 명령줄 도구(C 컴파일러, codesign, iconutil). 창이 뜨면 "설치"
@@ -36,6 +37,7 @@ rustup default stable
 rustc -V                       # 1.95 이상이어야 GUI가 빌드됨
 ```
 
+- **새 터미널 창을 열 때마다 먼저 `setopt interactive_comments`를 입력한다.** 이 문서의 명령 줄 끝 `# …`는 설명인데, macOS 기본 셸(zsh)은 그대로 붙여 넣으면 `#`부터를 명령의 인자로 읽어 명령이 실패하거나 엉뚱하게 동작한다. (매번 입력하기 싫으면 `~/.zshrc`에 그 한 줄을 넣는다.)
 - Xcode 전체(App Store)는 필요 없다. OpenSSL, Homebrew도 필요 없다(SQLCipher는 함께 들어 있는 libtomcrypt로 컴파일한다).
 - 소스 받기: `git clone https://github.com/Gm-Heo/agettalk.git ~/src/agettalk && cd ~/src/agettalk && git checkout feature/unix-bridge` (또는 받은 소스를 복사).
 - 디스크: 빌드에 약 5 GB(`target/`).
@@ -77,7 +79,7 @@ ditto dist/macos/AGETTALK.app /Applications/AGETTALK.app
 ## 5. 처음 실행
 
 1. `AGETTALK.app`을 연다. 창 제목 "AGETTALK 관리", 한글이 깨지지 않아야 한다(글꼴: Apple SD Gothic Neo).
-2. "Bridge 시작"을 누른다. 첫 실행이면 Bridge가 데이터 폴더를 만들고 로그인 키체인에 키 항목을 **새로 만든다**(이때는 보통 창이 뜨지 않는다).
+2. "Bridge 시작"을 누른다. 첫 실행이면 Bridge가 데이터 폴더를 만들고 로그인 키체인에 키 항목을 **새로 만든다**(이때는 보통 창이 뜨지 않는다). 이 첫 실행은 한 번뿐이므로, 12절 11번 확인을 할 거라면 **누르기 전에** 11번의 첫 단계를 먼저 한다.
 3. 몇 초 뒤 창이 연결된다. 확인:
    ```sh
    A=/Applications/AGETTALK.app/Contents/MacOS
@@ -122,7 +124,8 @@ ditto dist/macos/AGETTALK.app /Applications/AGETTALK.app
 
 ## 8. 백업과 한계
 
-- Bridge를 정상 종료한 뒤 데이터 폴더 **전체**를 복사한다. 키는 로그인 키체인에 있으므로 키체인도 함께 보관해야 복원할 수 있다(Time Machine은 둘 다 담는다).
+- Bridge를 정상 종료한 뒤 데이터 폴더 **전체**를 복사한다. 권한이 그대로 남도록 `ditto`로, 이 계정만 읽을 수 있는 폴더에 둔다: `mkdir -m 700 -p ~/agettalk-backup && ditto ~/Library/Application\ Support/AGETTALK ~/agettalk-backup/AGETTALK-$(date +%Y%m%d)`. iCloud Drive·Dropbox 같은 동기화 폴더, 공유 폴더, 다른 사람도 쓰는 디스크에는 두지 않는다.
+- 데이터는 키 없이 열 수 없고, 키는 로그인 키체인에 있다. 그래서 복원하려면 키체인도 있어야 한다(Time Machine은 둘 다 담는다). 반대로 **둘을 함께 가진 사람은 데이터를 열 수 있으므로**, Time Machine은 "백업 암호화"를 켜고, 사본을 외장 디스크에 둔다면 암호화된(APFS 암호화) 디스크에 둔다. 키체인 항목을 따로 내보내 데이터 사본 옆에 두지 않는다.
 - 롤백 기록(`AGETTALK Guard/rollback`)은 따로 되돌리지 않는다. 기록이 있어야 "데이터 폴더만 예전 사본으로 바뀐 것"을 알아챈다.
 - **한계(과장하지 않음):** Time Machine 전체 복원이나 Migration Assistant처럼 **데이터·기록·키체인이 함께 같은 시점으로 돌아가는 복원은 탐지하지 못한다.** 그러면 백업 뒤에 폐기한 기기와 풀린 차단이 되살아날 수 있다. 그런 복원 뒤에는 네트워크를 연결하기 전에 기기 목록과 차단 상태를 직접 확인한다.
 - 같은 계정에서 도는 다른 프로그램(그리고 키체인에서 "항상 허용"을 받은 프로그램)은 막지 못한다(Windows의 DPAPI와 같은 수준).
@@ -154,11 +157,12 @@ ditto dist/macos/AGETTALK.app /Applications/AGETTALK.app
 
 ## 12. 확인 목록 (소유자가 이 Mac에서)
 
-**각 단계의 출력(또는 화면 사진)을 모아 보내 준다.** 시험 명령은 결과를 `~/agettalk-mac-results/`에 남기도록 썼다. 시험은 실제 데이터 폴더·키체인 항목을 쓰지 않고 테스트 폴더만 쓴다(키체인 창이 뜨면 "거부"를 누르고 그 사실을 적어 보낸다).
+**각 단계의 출력(또는 화면 사진)을 모아 보내 준다.** 시험 명령은 결과를 `~/agettalk-mac-results/`에 남기도록 썼다. 시험은 실제 데이터 폴더·키체인 항목을 쓰지 않고 테스트 폴더만 쓴다(키체인 창이 뜨면 "거부"를 누르고 그 사실을 적어 보낸다). **11번의 첫 단계만은 5절의 처음 실행 전에 해야 한다**(먼저 읽어 둔다).
 
 ### 시험 준비 (한 번)
 
 ```sh
+setopt interactive_comments    # 1절: 줄 끝 '# …' 설명을 무시
 cd ~/src/agettalk
 mkdir -m 700 -p ~/agettalk-tests ~/agettalk-admin-tests ~/agettalk-mac-results
 export AGETTALK_TEST_ROOT="$HOME/agettalk-tests" AGETTALK_ADMIN_TEST_ROOT="$HOME/agettalk-admin-tests"
@@ -167,7 +171,7 @@ A=/Applications/AGETTALK.app/Contents/MacOS
 ```
 
 - 두 폴더는 홈 바로 아래, 링크 없는 경로, `drwx------`이어야 한다(시험이 그 밖의 폴더를 거부한다). 기본(대소문자 무시) APFS 볼륨에 둔다.
-- 새 터미널을 열면 `export` 줄과 `R=`, `A=`를 다시 입력한다.
+- 새 터미널을 열면 `setopt` 줄, `export` 줄과 `R=`, `A=`를 다시 입력한다.
 
 ### 목록
 
@@ -182,13 +186,13 @@ A=/Applications/AGETTALK.app/Contents/MacOS
   (`spctl`이 "rejected"라고 하는 것은 ad-hoc 서명이면 정상이다. 그 줄도 그대로 보낸다.)
 - [ ] 3. **전체 시험**(Mac에서 처음 도는 시험; 수십 분):
   ```sh
-  cargo test --locked -p bridge-os -p bridge-pty -p bridge-security -p bridge-admin -p admin-view \
+  cargo test --locked --no-fail-fast -p bridge-os -p bridge-pty -p bridge-security -p bridge-admin -p admin-view \
     -p bridge-admin-cli -p bridge-storage -p bridge-daemon 2>&1 | tee $R/03-tests.txt
-  cargo test --locked -p agettalk-desktop 2>&1 | tee $R/03-desktop-tests.txt
+  cargo test --locked --no-fail-fast -p agettalk-desktop 2>&1 | tee $R/03-desktop-tests.txt
   cargo clippy --locked --workspace --all-targets -- -D warnings 2>&1 | tee $R/03-clippy.txt
   ```
-  `agettalk-desktop` 시험에는 한글 글꼴 확인(`the_system_korean_font_covers_every_probe_character`)과 Bridge 시작기의 실제 프로세스 시험(`the_real_spawner_on_unix_reads_codes_and_signals_and_starts_a_group`: 종료 코드, 신호 = 128+번호, 자기 프로세스 그룹)이 있다. 실패가 있으면 그 시험만 다시 돌린 출력도 함께: `cargo test --locked -p <패키지> <시험 이름> -- --nocapture`.
-- [ ] 4. **zsh·bash 터미널(PTY)**(S11): `cargo test --locked -p bridge-pty -- --nocapture 2>&1 | tee $R/04-pty.txt`. `unix_shells`의 7개가 bash와 zsh(`/bin/zsh`) 둘 다로 통과해야 한다(한글 입력·출력, 종료 코드, 크기 변경, `kill`, `SIGHUP`을 무시하는 프로그램 종료, 남겨진 백그라운드 작업이 있어도 끝남). macOS는 터미널에 `poll`이 동작하지 않아 `select`를 쓰는 곳이다(`bridge_os::child`).
+  `--no-fail-fast`: 한 시험 묶음이 실패해도 나머지를 끝까지 돌린다(실패 목록이 한 번에 나온다). `agettalk-desktop` 시험에는 한글 글꼴 확인(`the_system_korean_font_covers_every_probe_character`)과 Bridge 시작기의 실제 프로세스 시험(`the_real_spawner_on_unix_reads_codes_and_signals_and_starts_a_group`: 종료 코드, 신호 = 128+번호, 자기 프로세스 그룹)이 있다. 실패가 있으면 그 시험만 다시 돌린 출력도 함께: `cargo test --locked -p <패키지> <시험 이름> -- --nocapture`.
+- [ ] 4. **zsh·bash 터미널(PTY)**(S11): `cargo test --locked --no-fail-fast -p bridge-pty -- --nocapture 2>&1 | tee $R/04-pty.txt`. `unix_shells`의 7개가 bash와 zsh(`/bin/zsh`) 둘 다로 통과해야 한다(한글 입력·출력, 종료 코드, 크기 변경, `kill`, `SIGHUP`을 무시하는 프로그램 종료, 남겨진 백그라운드 작업이 있어도 끝남). macOS는 터미널에 `poll`이 동작하지 않아 `select`를 쓰는 곳이다(`bridge_os::child`).
 - [ ] 5. **실제 경로**(S5 리뷰): `cargo test --locked -p bridge-storage --lib real_paths_on_this_mac -- --nocapture 2>&1 | tee $R/05-real-paths.txt`. 출력의 `real path`가 `/Users/...`(또는 `/System/Volumes/Data/Users/...`) 중 하나로 일정하고, 모든 표기의 `path id`가 같아야 한다.
 - [ ] 6. **상대가 닫은 뒤의 uid**(`getpeereid`):
   ```sh
@@ -198,14 +202,23 @@ A=/Applications/AGETTALK.app/Contents/MacOS
 - [ ] 7. **확장 ACL 거부**: 시험 `cargo test --locked -p bridge-admin --lib a_folder_with_an_extended_acl_is_refused 2>&1 | tee $R/07-acl.txt`. 그리고 실제 데이터 폴더로(Bridge를 끈 상태에서):
   ```sh
   chmod +a "everyone allow read" ~/Library/Application\ Support/AGETTALK
-  "$A/agettalk-bridge" 2>&1 | tee -a $R/07-acl.txt; echo "exit $?" >> $R/07-acl.txt     # 거부(코드 1)여야 함
+  "$A/agettalk-bridge" >> $R/07-acl.txt 2>&1; echo "exit $?" >> $R/07-acl.txt          # 거부(코드 1)여야 함
+  cat $R/07-acl.txt                                                                    # 화면으로 확인
   chmod -a "everyone allow read" ~/Library/Application\ Support/AGETTALK               # 되돌림
   ls -lde ~/Library/Application\ Support/AGETTALK >> $R/07-acl.txt                     # ACL 줄이 없어야 함
   ```
 - [ ] 8. **꽉 찬 대기열**(S8 ③, 진단만): `cargo test --locked -p bridge-admin --lib a_full_queue_on_this_mac -- --ignored --nocapture 2>&1 | tee $R/08-full-queue.txt`. 결과에 따라 대기열 길이나 남은 소켓 처리를 조정한다.
 - [ ] 9. **`unclear` 기록과 네트워크·권한 흐름**: `cargo test --locked -p bridge-admin --lib unclear 2>&1 | tee $R/09-unclear.txt`. 그리고 실제로 `"$A/agettalk-admin" network`, `network set --lan on --address <이 Mac의 사설 주소>`(`같은 네트워크` 입력), `device permission <기기 ID> room.create on`(`yes`)/`off`의 출력.
 - [ ] 10. **GUI와 한글**: 앱을 열어 첫 화면 사진. 한글, ■▲①②③ 기호, 아이콘(Dock)이 제대로 보이는지. 문구에 "Windows", "%LOCALAPPDATA%", "시작 메뉴", ".exe"가 보이면 그 화면 사진.
-- [ ] 11. **키체인 첫 실행과 창**: 데이터 폴더가 없는 상태에서 "Bridge 시작" → 키 항목 생성(5절 3번 명령 출력). 그다음 2절로 **다시 빌드·설치**하고 시작 → "허용" 창이 뜨는지, 창에 나온 이름. 한 번은 **거부**해서 시작이 거부되는지(종료 코드, 창의 문구 사진), 다시 시작해 허용.
+- [ ] 11. **키체인 첫 실행과 창**: 키 항목이 생기는 첫 실행은 데이터 폴더가 처음 생길 때 **한 번뿐**이다. 그래서 첫 단계는 5절의 처음 실행 때 한다(7번 등 다른 단계보다 먼저).
+  - **첫 단계**(5절 2번에서 "Bridge 시작"을 누르기 **전에**, 새 터미널이면 `setopt interactive_comments` 먼저):
+    ```sh
+    mkdir -m 700 -p ~/agettalk-mac-results
+    { ls -lad ~/Library/Application\ Support/AGETTALK; security find-generic-password -s io.initl.agettalk.bridge -a kek-v1; } > ~/agettalk-mac-results/11-keychain.txt 2>&1    # 둘 다 "없음"이어야 첫 실행
+    ```
+    그다음 "Bridge 시작" → 5절 3번 명령의 출력을 `>> ~/agettalk-mac-results/11-keychain.txt 2>&1`로 덧붙인다(키 항목이 새로 생겼는지).
+  - **이미 데이터 폴더나 키 항목이 있으면 첫 단계는 건너뛰고 "건너뜀"이라고 적는다.** 이 확인을 위해 데이터 폴더, 롤백 기록(`AGETTALK Guard`), 키체인 항목 중 **어느 것도 지우거나 옮기지 않는다.** 키 항목을 지우면 데이터를 다시 열 수 없고, 데이터 폴더만 지우거나 바꾸면 롤백 기록과 어긋나 시작이 거부된다(9절 복구가 필요해진다).
+  - **다음 단계**(데이터는 그대로): 2절로 **다시 빌드·설치**하고 시작 → "허용" 창이 뜨는지, 창에 나온 이름. 한 번은 **거부**해서 시작이 거부되는지(종료 코드, 창의 문구 사진), 다시 시작해 허용.
 - [ ] 12. **GUI를 닫아도 Bridge가 남음**: 창을 닫고(⌘Q) `"$A/agettalk-admin" status > $R/12-status.txt 2>&1`.
 - [ ] 13. **SSH에서 거부**: 시스템 설정 → 일반 → 공유 → 원격 로그인을 잠시 켜고, Bridge를 끈 상태에서 `ssh localhost '/Applications/AGETTALK.app/Contents/MacOS/agettalk-bridge; echo exit $?' > $R/13-ssh.txt 2>&1`. `KeyLocked`(키체인이 키를 주지 않음)로 거부되어야 한다. 끝나면 원격 로그인을 끈다.
 - [ ] 14. **LaunchAgent**(6절): `install`, `status`, 로그아웃·로그인 뒤 `status`와 `"$A/agettalk-admin" status`, 로그 권한 `ls -la ~/Library/Logs/AGETTALK`(`-rw-------`), `launchctl kill TERM gui/$(id -u)/io.initl.agettalk.bridge` 뒤 `status`의 `last exit code`(0이어야 함), `uninstall`(돌고 있으면 거부되는지), 제거 뒤 데이터 폴더·키체인 항목이 그대로인지. 모두 `$R/14-launchagent.txt`에.
@@ -232,4 +245,4 @@ A=/Applications/AGETTALK.app/Contents/MacOS
 - [ ] 19. **방화벽 질문**: 방화벽을 켠 상태에서 같은 네트워크를 켜고 다시 시작 → 질문이 뜨는지(사진). 다시 빌드 뒤 또 뜨는지.
 - [ ] 20. **확장 ACL이 홈에 있을 때의 영향 없음**: `ls -lde ~ ~/Library/Application\ Support >> $R/20-home-acl.txt`(홈의 기본 "everyone deny delete"는 상위 폴더라 검사하지 않는다; 시작이 정상인지 함께 적는다).
 
-다 되면 `~/agettalk-mac-results/`와 `~/agettalk-mac-build.txt`를 압축해 보낸다(`tar -czf ~/agettalk-mac-results.tar.gz -C ~ agettalk-mac-results agettalk-mac-build.txt`). 시험 폴더는 그 뒤 지워도 된다: `rm -rf ~/agettalk-tests ~/agettalk-admin-tests`(남은 것이 있으면 무작위 이름의 시험 폴더뿐이다).
+다 되면 `~/agettalk-mac-results/`와 `~/agettalk-mac-build.txt`를 압축해 보낸다. 압축 파일은 이 계정만 읽을 수 있게 만든다(출력에 경로·계정 이름이 들어 있다): `(umask 077 && tar -czf ~/agettalk-mac-results.tar.gz -C ~ agettalk-mac-results agettalk-mac-build.txt)`. 보낸 뒤에는 지운다. 시험 폴더는 그 뒤 지워도 된다: `rm -rf ~/agettalk-tests ~/agettalk-admin-tests`(남은 것이 있으면 무작위 이름의 시험 폴더뿐이다).

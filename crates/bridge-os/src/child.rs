@@ -5,6 +5,8 @@
 //!   manual: "does not support devices"), so there it is `select`, which only takes descriptors
 //!   below `FD_SETSIZE` (1024): a higher one is refused and the caller falls back to a read
 //!   without a time limit.
+//! - [`has_ended`] tells whether a child ended without reaping it, so that its group can still be
+//!   ended safely after it.
 //! - [`hang_up`] and [`kill_group`] take the process id of a child **that the caller has not
 //!   reaped yet**. Only then the id (and the process group id of a session leader, which equals
 //!   its process id) cannot belong to another process. The caller must make sure of that, for
@@ -98,6 +100,37 @@ pub fn hang_up(pid: u32) -> io::Result<()> {
     check(unsafe { libc::kill(p, libc::SIGHUP) }).map(drop)
 }
 
+/// Whether the child `pid` has ended, **without reaping it** (`waitid` with `WNOWAIT`; on Linux
+/// and macOS alike). While it stays unreaped its id, and so the id of its process group, cannot be
+/// reused: the caller can still end the rest of the group with [`kill_group`], then reap it.
+/// `pid` must be a child of this process that nobody else reaps (module text).
+#[allow(unsafe_code)]
+pub fn has_ended(pid: u32) -> io::Result<bool> {
+    let p = leader(pid)?;
+    let id = libc::id_t::try_from(p).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    loop {
+        // Zeroed: with `WNOHANG` and no ended child, `si_pid` stays 0 (POSIX leaves the rest
+        // unspecified, and older macOS does not clear it).
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: `info` is a writable `siginfo_t` for the call; the other arguments are plain
+        // integers.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        match check(rc) {
+            // SAFETY: zeroed above, and `waitid` only writes a valid `siginfo_t` into it.
+            Ok(_) => return Ok(unsafe { info.assume_init().si_pid() } != 0),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Sends `SIGKILL` to the process group whose id is `pid`: the child, which leads its own session
 /// and group, and every process of that group (children of a script that ignore `SIGHUP`, for
 /// example). Processes that moved to another group (the jobs of an interactive shell, anything
@@ -130,7 +163,33 @@ mod tests {
                 io::ErrorKind::InvalidInput,
                 "{pid}"
             );
+            assert_eq!(
+                has_ended(pid).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{pid}"
+            );
         }
+    }
+
+    /// `has_ended` sees a running child as running and an ended one as ended, and leaves it to
+    /// be reaped (its status is still there for `wait`).
+    #[test]
+    fn has_ended_does_not_reap() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "read _; exit 3"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(!has_ended(pid).unwrap());
+        drop(child.stdin.take());
+        let end = Instant::now() + Duration::from_secs(10);
+        while !has_ended(pid).unwrap() {
+            assert!(Instant::now() < end, "the child did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(has_ended(pid).unwrap());
+        assert_eq!(child.wait().unwrap().code(), Some(3));
     }
 
     /// Both ways of waiting (the macOS one runs here on Linux too) time out, see data, and see

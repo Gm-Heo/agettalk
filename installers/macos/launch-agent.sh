@@ -33,9 +33,13 @@ uid="$(id -u)"
 domain="gui/$uid"
 
 loaded() { launchctl print "$domain/$label" >/dev/null 2>&1; }
-# The pid of the running Bridge under launchd, or nothing.
+# The pid of the running Bridge under launchd, or nothing. Never fails: under set -e and pipefail
+# a failing launchctl (unloaded meanwhile), or one killed by SIGPIPE because awk stopped reading
+# early, would otherwise end the script without a word. So the output is read in full first.
 running_pid() {
-  launchctl print "$domain/$label" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }'
+  local out
+  out="$(launchctl print "$domain/$label" 2>/dev/null)" || return 0
+  awk '$1 == "pid" && $2 == "=" && !found { print $3; found = 1 }' <<<"$out"
 }
 
 # Default app: the one this script is in, else /Applications/AGETTALK.app.

@@ -1587,7 +1587,12 @@ pub const RECOVER_CONSOLE_NOTE: &str = "이 명령은 대화형 콘솔에서만 
 
 /// Every row of the daemon's exit code table.
 pub fn daemon_exit_table() -> Vec<String> {
-    use crate::exit::{STATUS_STACK_BUFFER_OVERRUN, daemon_exit as code};
+    use crate::exit::daemon_exit as code;
+    // How an aborting panic ends the daemon: an NTSTATUS on Windows, `SIGABRT` elsewhere.
+    #[cfg(not(windows))]
+    use crate::exit::SIGNAL_ABORT as ABORT;
+    #[cfg(windows)]
+    use crate::exit::STATUS_STACK_BUFFER_OVERRUN as ABORT;
     let mut rows: Vec<String> = [0, 1, 3, 5, 6]
         .into_iter()
         .map(|c| daemon_exit(code(c, None)))
@@ -1603,9 +1608,7 @@ pub fn daemon_exit_table() -> Vec<String> {
         )))
     ));
     rows.push(daemon_exit(DaemonExit::Internal(101)));
-    rows.push(daemon_exit(DaemonExit::Internal(
-        STATUS_STACK_BUFFER_OVERRUN,
-    )));
+    rows.push(daemon_exit(DaemonExit::Internal(ABORT)));
     rows.push(format!(
         "4, 그 밖 — {}",
         daemon_exit(DaemonExit::Unknown(4))
