@@ -1,5 +1,11 @@
 //! End-to-end security tests against a real daemon over real TLS (rustls client).
 //! Every test asserts that a request which must fail actually fails.
+//!
+//! Windows only for now: every test starts a real bridge on a store below `AGETTALK_TEST_ROOT`
+//! (`bridge_storage::test_support`), and the store opens only on Windows until the Unix store
+//! lands (docs/design/unix-bridge.md S5).
+
+#![cfg(windows)]
 
 use std::net::SocketAddr;
 use std::sync::Arc;

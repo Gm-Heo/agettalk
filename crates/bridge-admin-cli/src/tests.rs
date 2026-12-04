@@ -18,6 +18,14 @@ use crate::console::{
 };
 use crate::render;
 
+/// Absolute paths on this OS. The Windows values are the ones these tests always used.
+const ABS_DIR: &str = if cfg!(windows) { r"D:\x" } else { "/x" };
+const ABS_KEY: &str = if cfg!(windows) {
+    r"D:\keys\id_ed25519"
+} else {
+    "/keys/id_ed25519"
+};
+
 /// A console with typed lines. `reads` counts what was read: a refusal must read nothing.
 struct Fake {
     terminal: bool,
@@ -80,7 +88,7 @@ fn parsing() {
     for words in [["stop", "--abandon"], ["shutdown", "--abandon"]] {
         assert_eq!(parse(&argv(&words)).unwrap().cmd, Cmd::Abandon);
     }
-    let with_dir = parse(&argv(&["--data-dir", r"D:\x", "lock"])).unwrap();
+    let with_dir = parse(&argv(&["--data-dir", ABS_DIR, "lock"])).unwrap();
     assert_eq!(with_dir.cmd, Cmd::Lock);
     for bad in [
         &["unlock"][..],
@@ -442,7 +450,7 @@ fn config_commands_parse_and_need_the_console() {
     for (words, console) in [
         (&["profile", "list"][..], false),
         (&["key", "list"], false),
-        (&["key", "import", "ops", r"D:\keys\id_ed25519"], false),
+        (&["key", "import", "ops", ABS_KEY], false),
         (
             &["key", "remove", "key-0123456789abcdef0123456789abcdef"],
             true,

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Local Linux check for the Bridge workspace in Docker (not CI; docs/design/unix-bridge.md S0).
+# Runs from Git Bash on Windows or from any shell with Docker. Needs a running Docker engine.
+#
+#   scripts/linux-check.sh                      cargo check of the workspace without the GUI
+#   scripts/linux-check.sh test -p bridge-rooms cargo test with the given arguments
+#   scripts/linux-check.sh cargo <args...>      any cargo command
+#   scripts/linux-check.sh shell                interactive bash in the container
+#   scripts/linux-check.sh --rebuild ...        rebuild the image first
+#
+# Source: mounted read-only at /src. Cargo registry and build output: the named volumes
+# agettalk-cargo-home and agettalk-cargo-target (inside Docker's own disk image). Everything this
+# script creates is named agettalk-*; it never touches other images, containers or volumes.
+# Remove them with: docker volume rm agettalk-cargo-home agettalk-cargo-target; docker image rm agettalk-linux-check
+set -euo pipefail
+
+image=agettalk-linux-check
+container=agettalk-linux-check
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(cd "$here/.." && pwd)"
+# Docker Desktop on Windows wants a Windows path for the bind mount.
+if repo_w="$(cd "$repo" && pwd -W 2>/dev/null)"; then repo="$repo_w"; fi
+# Stop Git Bash from rewriting /src and the other container paths.
+export MSYS_NO_PATHCONV=1
+
+rebuild=0
+if [[ "${1:-}" == "--rebuild" ]]; then rebuild=1; shift; fi
+
+# The image is rebuilt when the Dockerfile changed (its hash is kept in a label).
+want="$(sha256sum "$here/linux-check/Dockerfile" | cut -c1-64)"
+have="$(docker image inspect -f '{{index .Config.Labels "agettalk.dockerfile"}}' "$image" 2>/dev/null || true)"
+if [[ $rebuild == 1 || "$have" != "$want" ]]; then
+  # No build context: the Dockerfile comes from stdin.
+  docker build --label "agettalk.dockerfile=$want" -t "$image" - <"$here/linux-check/Dockerfile"
+fi
+
+interactive=()
+case "${1:-check}" in
+  check)
+    [[ $# -gt 0 ]] && shift
+    cmd=(cargo check --locked --workspace --exclude agettalk-desktop --all-targets "$@") ;;
+  test)
+    shift
+    cmd=(cargo test --locked "$@") ;;
+  cargo)
+    shift
+    cmd=(cargo "$@") ;;
+  shell)
+    cmd=(bash); interactive=(-it) ;;
+  -h | --help)
+    sed -n '2,13p' "${BASH_SOURCE[0]}"; exit 0 ;;
+  *)
+    echo "unknown command: $1 (use check, test, cargo, shell)" >&2; exit 1 ;;
+esac
+
+exec docker run --rm "${interactive[@]}" --name "$container" \
+  --memory 2800m \
+  -v "$repo:/src:ro" \
+  -v agettalk-cargo-home:/cargo-home \
+  -v agettalk-cargo-target:/target \
+  "$image" "${cmd[@]}"
