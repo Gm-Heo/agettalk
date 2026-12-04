@@ -73,11 +73,12 @@ impl std::error::Error for WalkError {
     }
 }
 
-/// Whether a file system is on this machine.
+/// Whether a file system is on this machine, and (macOS) keeps owners.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Locality {
     Local,
-    /// A network or user-space file system; the text names it for messages.
+    /// A network or user-space file system, or on macOS a local volume mounted with ownership
+    /// ignored (then every account can change everything on it); the text names it for messages.
     Remote(String),
 }
 
@@ -262,6 +263,20 @@ impl Dir {
         Ok(dir)
     }
 
+    /// `/` opened only to go through it ([`Dir::open_dir_search`]), and checked with
+    /// [`meta::check_ancestor`] for the account `me`: the start of a walk that opens each folder
+    /// below by name. Needs search permission on `/`, not read permission.
+    pub fn open_root(me: u32) -> Result<Dir, Error> {
+        let fd = openat_raw(libc::AT_FDCWD, c"/", SEARCH_FLAGS)?;
+        let dir = Dir {
+            fd,
+            path: PathBuf::from("/"),
+            search_only: true,
+        };
+        dir.check_ancestor(me)?;
+        Ok(dir)
+    }
+
     fn check_ancestor(&self, me: u32) -> Result<(), Error> {
         meta::check_ancestor(&self.meta()?, me)?;
         Ok(())
@@ -338,6 +353,33 @@ impl Dir {
         let d = self.open_dir(name)?;
         fchmod(d.as_fd(), DIR_MODE)?;
         Ok(d)
+    }
+
+    /// [`Dir::create_dir`], then flush this directory, so that the new name survives a crash. If
+    /// that flush fails, the new folder is removed again (only while it is empty, which it is
+    /// unless someone else filled it meanwhile) and the flush error is returned: a later attempt
+    /// then creates it again and flushes again, instead of finding a folder whose name may not be
+    /// on disk and never flushing it. If the removal fails too, the folder stays, unflushed.
+    pub fn create_dir_flushed(&self, name: &OsStr) -> Result<Dir, Error> {
+        let d = self.create_dir(name)?;
+        if let Err(e) = self.sync() {
+            drop(d);
+            let _ = self.remove_dir(name);
+            return Err(Error::Io(e));
+        }
+        Ok(d)
+    }
+
+    /// Remove the empty subdirectory `name` (`unlinkat(AT_REMOVEDIR)`; a link is never followed:
+    /// it is not a directory, so this fails). This directory is not flushed.
+    #[allow(unsafe_code)]
+    pub fn remove_dir(&self, name: &OsStr) -> Result<(), Error> {
+        let c = name_of(name)?;
+        // SAFETY: `c` is NUL-terminated and outlives the call.
+        retry(|| {
+            check(unsafe { libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR) })
+        })?;
+        Ok(())
     }
 
     /// Create the new file `name` for writing with mode 0600 (set exactly, whatever the umask).
@@ -452,6 +494,8 @@ impl Dir {
     /// ordinary `fsync`. Any other error is returned.
     #[allow(unsafe_code)]
     pub fn sync(&self) -> io::Result<()> {
+        #[cfg(feature = "test-hooks")]
+        crate::test_hooks::sync_fault()?;
         let reopened = if self.search_only {
             Some(self.reopen()?)
         } else {
@@ -581,7 +625,7 @@ impl Dir {
 
     /// Whether the file system holding this directory is on this machine (design 2.2): on Linux
     /// `statfs` `f_type` is not a network or FUSE file system ([`remote_fs_name`]); on macOS
-    /// `MNT_LOCAL` is set.
+    /// `MNT_LOCAL` is set and `MNT_IGNORE_OWNERSHIP` is not.
     pub fn locality(&self) -> io::Result<Locality> {
         locality(self.as_fd())
     }
@@ -594,6 +638,23 @@ impl Dir {
             return has_extended_acl(&self.reopen()?);
         }
         has_extended_acl(self)
+    }
+
+    /// macOS: the path of this directory as the kernel knows it from the open handle
+    /// (`fcntl(F_GETPATH_NOFIRMLINK)`), so without firmlinks: `/Users/me` is reported as
+    /// `/System/Volumes/Data/Users/me`, whichever of the two spellings opened it. The letter case
+    /// and Unicode form of its names are not guaranteed: see [`Dir::disk_name`].
+    #[cfg(target_os = "macos")]
+    pub fn kernel_path(&self) -> io::Result<PathBuf> {
+        crate::macos::path_without_firmlinks(self.as_fd())
+    }
+
+    /// macOS: the name of this directory as it is stored on disk (`fgetattrlist(ATTR_CMN_NAME)` on
+    /// the open handle), in its stored letter case and Unicode form, whatever spelling a
+    /// case-insensitive or normalization-insensitive file system accepted when it was opened.
+    #[cfg(target_os = "macos")]
+    pub fn disk_name(&self) -> io::Result<std::ffi::OsString> {
+        crate::macos::stored_name(self.as_fd())
     }
 }
 
@@ -702,12 +763,32 @@ fn locality(fd: BorrowedFd<'_>) -> io::Result<Locality> {
     retry(|| check(unsafe { libc::fstatfs(fd.as_raw_fd(), st.as_mut_ptr()) }))?;
     // SAFETY: `fstatfs` succeeded, so it filled the whole structure.
     let st = unsafe { st.assume_init_ref() };
-    if st.f_flags & (libc::MNT_LOCAL as u32) != 0 {
-        return Ok(Locality::Local);
-    }
     // SAFETY: `f_fstypename` is a NUL-terminated array inside `st`.
     let name = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) };
-    Ok(Locality::Remote(name.to_string_lossy().into_owned()))
+    let name = name.to_string_lossy();
+    Ok(macos_locality(st.f_flags, &name))
+}
+
+/// `MNT_LOCAL` in `<sys/mount.h>`.
+#[cfg(any(target_os = "macos", test))]
+const MNT_LOCAL: u32 = 0x0000_1000;
+/// `MNT_IGNORE_OWNERSHIP` (also named `MNT_UNKNOWNPERMISSIONS`) in `<sys/mount.h>`: the volume is
+/// mounted so that the owner and mode of every file are ignored (the default for external drives
+/// until "Ignore ownership on this volume" is turned off). Every account may then read and change
+/// everything on it, whatever the mode bits say.
+#[cfg(any(target_os = "macos", test))]
+const MNT_IGNORE_OWNERSHIP: u32 = 0x0020_0000;
+
+/// The macOS rule on the `statfs` flags and file system name: local, and owners not ignored.
+#[cfg(any(target_os = "macos", test))]
+fn macos_locality(flags: u32, fs_name: &str) -> Locality {
+    if flags & MNT_LOCAL == 0 {
+        Locality::Remote(fs_name.to_owned())
+    } else if flags & MNT_IGNORE_OWNERSHIP != 0 {
+        Locality::Remote(format!("{fs_name} (mounted with ownership ignored)"))
+    } else {
+        Locality::Local
+    }
 }
 
 /// Whether an access control list on this open file or directory may grant access that the mode
@@ -733,7 +814,54 @@ pub fn has_extended_acl(handle: &impl AsFd) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dir, LockError, remote_fs_name};
+    use super::{
+        Dir, Locality, LockError, MNT_IGNORE_OWNERSHIP, MNT_LOCAL, macos_locality, remote_fs_name,
+    };
+
+    /// macOS (judged on Linux from the flags alone): only a local volume that keeps owners is
+    /// local. A drive mounted with ownership ignored lets every account change everything.
+    #[test]
+    fn macos_volumes_that_ignore_owners_are_refused() {
+        assert_eq!(macos_locality(MNT_LOCAL, "apfs"), Locality::Local);
+        assert_eq!(macos_locality(MNT_LOCAL | 0x1, "apfs"), Locality::Local);
+        assert_eq!(macos_locality(0, "smbfs"), Locality::Remote("smbfs".into()));
+        let ignored = macos_locality(MNT_LOCAL | MNT_IGNORE_OWNERSHIP, "apfs");
+        assert_eq!(
+            ignored,
+            Locality::Remote("apfs (mounted with ownership ignored)".into())
+        );
+        assert!(matches!(
+            macos_locality(MNT_IGNORE_OWNERSHIP, "msdos"),
+            Locality::Remote(_)
+        ));
+    }
+
+    /// `/` is opened only to go through it, and checked like every folder on a path.
+    #[test]
+    fn the_root_is_opened_for_search_only() {
+        let root = Dir::open_root(crate::ids::current_uid()).unwrap();
+        assert_eq!(root.path(), std::path::Path::new("/"));
+        assert!(root.search_only);
+        assert!(root.meta().unwrap().kind() == crate::Kind::Dir);
+    }
+
+    /// A created folder is flushed with its parent; an empty one can be removed again.
+    #[test]
+    fn folders_are_created_flushed_and_removed() {
+        let t = temp("create-flushed");
+        let d = Dir::open_checked(&t.0, crate::ids::current_uid()).unwrap();
+        let name = OsStr::new("sub");
+        let sub = d.create_dir_flushed(name).unwrap();
+        assert!(sub.meta().unwrap().kind() == crate::Kind::Dir);
+        assert!(matches!(
+            d.create_dir_flushed(name),
+            Err(super::Error::Exists)
+        ));
+        drop(sub);
+        d.remove_dir(name).unwrap();
+        assert!(!t.0.join("sub").exists());
+        assert!(d.remove_dir(name).unwrap_err().is_not_found());
+    }
     use std::ffi::OsStr;
     use std::path::PathBuf;
 

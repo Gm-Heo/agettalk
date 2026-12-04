@@ -6,13 +6,16 @@
 //! the rollback journal header stay visible. See docs/adr/0004-db-encryption-and-keys.md for the full boundary.
 //!
 //! * [`protect`] keys wrapped by the OS (Windows DPAPI; macOS Keychain; the Linux passphrase key
-//!   file, which the start cannot unlock yet; other platforms refuse)
+//!   file, whose unlocked protector the caller passes in [`StoreOptions`]; other platforms
+//!   refuse)
 //! * [`rooms`]   the SSH/DB room configuration records (schema 3)
 //! * [`network`] the network settings record (schema 4)
 //! * `seal`      per-record encryption bound to store, schema, table and row (inside SQLCipher)
 //! * `db`        schema, migrations, and the root hash that detects edited or replayed rows
 //! * `store`     data directory, crash-safe first run, start-up checks, rollback anchor
-//! * [`Recovery`] what `agettalk-bridge recover` shows, and `FORGET` (Windows only)
+//! * `record`  the rollback record outside the data directory (Windows registry; Linux and macOS
+//!   files in a checked folder)
+//! * [`Recovery`] what `agettalk-bridge recover` shows, and `FORGET`
 //! * [`StoreHandle`] async API backed by one worker thread
 
 // `test-hooks` adds fault injection. It must never be in a build that ships. Feature unification
@@ -39,7 +42,7 @@ mod handle;
 mod layout;
 pub mod network;
 pub mod protect;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod record;
 pub mod rooms;
 mod seal;
@@ -48,14 +51,21 @@ mod store;
 mod test_dir_unix;
 #[cfg(all(feature = "test-hooks", windows))]
 pub mod test_support;
+// The same API on Linux and macOS: a private test folder and a record root of tests.
+#[cfg(all(feature = "test-hooks", any(target_os = "linux", target_os = "macos")))]
+#[path = "test_support_unix.rs"]
+pub mod test_support;
 
 pub use db::{AuditEntry, AuditEvent, AuditNote, MAX_AUDIT_DETAIL, check_audit_detail};
 pub use handle::StoreHandle;
-#[cfg(all(feature = "test-hooks", windows))]
+#[cfg(all(
+    feature = "test-hooks",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
 pub use record::{Fault as RecordFault, RecordFaultHook, SlotName as RecordSlot};
 #[cfg(feature = "test-hooks")]
 pub use store::FaultHook;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use store::recovery::{
     ForgetError, NothingToDo, Recovery, RecoveryAction, RecoveryReport, SlotView, StoreView,
 };

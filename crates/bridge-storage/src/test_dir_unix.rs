@@ -21,6 +21,7 @@ pub(crate) struct TestDir(PathBuf);
 
 impl TestDir {
     pub(crate) fn new() -> TestDir {
+        bridge_os::test_hooks::private_umask();
         let base = std::env::var_os(ROOT_VARIABLE)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)

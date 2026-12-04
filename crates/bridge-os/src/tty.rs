@@ -85,6 +85,18 @@ pub fn read_secret_from(tty: &File, prompt: &str, max_len: usize) -> Result<Secr
     r
 }
 
+/// Discard whatever was typed on the terminal of standard input and not read yet
+/// (`tcflush(TCIFLUSH)`), so that a line typed before a question cannot answer it (`recover`).
+/// `false` if standard input is not a terminal or the call fails.
+#[allow(unsafe_code)]
+pub fn discard_typed_ahead() -> bool {
+    // SAFETY: plain calls on a descriptor number; neither takes ownership of it.
+    unsafe {
+        libc::isatty(libc::STDIN_FILENO) == 1
+            && libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) == 0
+    }
+}
+
 /// Puts the saved settings back, also when reading fails. TCSAFLUSH: input typed after the line
 /// (or the rest of a line that was too long) is dropped rather than echoed by the restored
 /// settings or read by the next program as a command.

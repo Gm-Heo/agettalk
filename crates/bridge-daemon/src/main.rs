@@ -17,7 +17,7 @@
 mod exit;
 #[cfg(target_os = "linux")]
 mod keycmd;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod recover;
 
 use std::io::{self, BufRead};
@@ -1193,8 +1193,35 @@ async fn recover_main(cfg: BridgeConfig) -> u8 {
     }
 }
 
+/// `recover` on Linux and macOS. Ctrl-C and `SIGTERM` are taken over before anything is opened, as
+/// for a start; a hang-up of the terminal still ends the process as the system does (there is no
+/// `CloseEnd` here). Until design S7 sets the data directory, the record root and the key of these
+/// platforms, it ends at `Bridge::store_options`, before anything is opened.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn recover_main(cfg: BridgeConfig) -> u8 {
+    use std::io::IsTerminal;
+    // Checked before anything else, so that piped input never reaches the question.
+    let console = io::stdin().is_terminal() && io::stdout().is_terminal();
+    if !console {
+        exit::say_error(recover::NOT_A_CONSOLE);
+        return exit::USAGE;
+    }
+    match read_interrupts() {
+        Ok(interrupts) => {
+            let read: recover::ReadLine = Box::new(recover::read_console_line);
+            recover::run(cfg, console, interrupts, read, exit::say, exit::say_error).await
+        }
+        Err(e) => {
+            exit::say_error(format!(
+                "recover cannot start: {e}. Nothing was opened or changed"
+            ));
+            exit::FAILED
+        }
+    }
+}
+
 /// The store never opens on other platforms, so there is nothing to recover.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 async fn recover_main(_cfg: BridgeConfig) -> u8 {
     exit::say_error("recover is only available on Windows. Nothing was opened or changed");
     exit::FAILED

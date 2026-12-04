@@ -73,6 +73,112 @@ pub(crate) fn has_extended_acl(fd: BorrowedFd<'_>) -> io::Result<bool> {
     }
 }
 
+/// `<sys/fcntl.h>`: the path of an open file without firmlinks (macOS 10.15 and later).
+const F_GETPATH_NOFIRMLINK: libc::c_int = 102;
+/// `MAXPATHLEN`, the buffer size `F_GETPATH_NOFIRMLINK` needs.
+const MAXPATHLEN: usize = 1024;
+
+/// The path of the open `fd` as the kernel knows it, without firmlinks
+/// (`fcntl(F_GETPATH_NOFIRMLINK)`).
+#[allow(unsafe_code)]
+pub(crate) fn path_without_firmlinks(fd: BorrowedFd<'_>) -> io::Result<PathBuf> {
+    let mut buf = vec![0u8; MAXPATHLEN];
+    // SAFETY: valid descriptor; `buf` is writable for MAXPATHLEN bytes, which the call needs.
+    crate::sys::check(unsafe {
+        libc::fcntl(fd.as_raw_fd(), F_GETPATH_NOFIRMLINK, buf.as_mut_ptr())
+    })?;
+    let s = CStr::from_bytes_until_nul(&buf).map_err(io::Error::other)?;
+    let path = PathBuf::from(OsStr::from_bytes(s.to_bytes()));
+    if !path.is_absolute() {
+        return Err(io::Error::other(
+            "F_GETPATH_NOFIRMLINK: not an absolute path",
+        ));
+    }
+    Ok(path)
+}
+
+/// `<sys/attr.h>`; declared here like the ACL calls above.
+#[allow(non_camel_case_types, unsafe_code)]
+mod attr {
+    use std::ffi::{c_int, c_uint, c_void};
+
+    #[repr(C)]
+    pub struct attrlist {
+        pub bitmapcount: u16,
+        pub reserved: u16,
+        pub commonattr: u32,
+        pub volattr: u32,
+        pub dirattr: u32,
+        pub fileattr: u32,
+        pub forkattr: u32,
+    }
+
+    pub const ATTR_BIT_MAP_COUNT: u16 = 5;
+    pub const ATTR_CMN_NAME: u32 = 0x0000_0001;
+
+    unsafe extern "C" {
+        pub fn fgetattrlist(
+            fd: c_int,
+            list: *mut c_void,
+            buf: *mut c_void,
+            size: usize,
+            options: c_uint,
+        ) -> c_int;
+    }
+}
+
+/// The name of the open `fd` as stored on disk (`fgetattrlist(ATTR_CMN_NAME)`): the stored letter
+/// case and Unicode form. The buffer holds the returned length (`u32`), then an
+/// `attrreference_t` (`i32` offset from itself, `u32` length including the NUL), then the name.
+#[allow(unsafe_code)]
+pub(crate) fn stored_name(fd: BorrowedFd<'_>) -> io::Result<std::ffi::OsString> {
+    let mut list = attr::attrlist {
+        bitmapcount: attr::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: attr::ATTR_CMN_NAME,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // 4 + 8 bytes of header and NAME_MAX (255) UTF-8 characters of up to 3 bytes each, and NUL.
+    let mut buf = vec![0u8; 4 + 8 + 255 * 3 + 1];
+    // SAFETY: valid descriptor; `list` and `buf` are writable for their sizes, which are passed.
+    crate::sys::check(unsafe {
+        attr::fgetattrlist(
+            fd.as_raw_fd(),
+            (&raw mut list).cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            0,
+        )
+    })?;
+    let bad = || io::Error::other("fgetattrlist: malformed name");
+    let word = |at: usize| -> io::Result<[u8; 4]> {
+        buf.get(at..at + 4)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .ok_or_else(bad)
+    };
+    let returned = u32::from_ne_bytes(word(0)?) as usize;
+    let offset = i32::from_ne_bytes(word(4)?);
+    let length = u32::from_ne_bytes(word(8)?) as usize;
+    // The offset is relative to the `attrreference_t` itself, at byte 4.
+    let start = usize::try_from(offset)
+        .ok()
+        .and_then(|o| o.checked_add(4))
+        .ok_or_else(bad)?;
+    let end = start.checked_add(length).ok_or_else(bad)?;
+    if end > returned.min(buf.len()) || length == 0 {
+        return Err(bad());
+    }
+    let name = CStr::from_bytes_until_nul(&buf[start..end]).map_err(|_| bad())?;
+    let name = name.to_bytes();
+    if name.is_empty() || name.contains(&b'/') || name == b"." || name == b".." {
+        return Err(bad());
+    }
+    Ok(OsStr::from_bytes(name).to_os_string())
+}
+
 /// The per-user temporary folder (`confstr(_CS_DARWIN_USER_TEMP_DIR)`, under `/var/folders`,
 /// owned by the user, 0700), canonical: `/var` is a link to `/private/var`, and
 /// [`crate::Dir::open_checked`] refuses links, so the result is `/private/var/folders/...`.

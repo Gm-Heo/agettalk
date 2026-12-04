@@ -15,11 +15,21 @@
 //! - [`keychain`] the Bridge's key-encryption key in the macOS Keychain (the rule is compiled and
 //!   tested on Linux too; the Keychain calls are macOS only)
 //!
+//! - [`errno`]    the few error numbers that callers keep as plain codes
+//!
 //! On every other platform (Windows included) the crate is empty.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+// Like bridge-storage: fault injection must never be in a build that ships.
+#[cfg(all(feature = "test-hooks", not(debug_assertions)))]
+compile_error!(
+    "bridge-os: the `test-hooks` feature must not be enabled in a release build (debug_assertions \
+     is off). Run tests without --release"
+);
+
 pub mod dir;
+pub mod errno;
 pub mod ids;
 pub mod keychain;
 #[cfg(target_os = "macos")]
@@ -30,6 +40,8 @@ pub mod process;
 pub mod tty;
 
 mod sys;
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks;
 
 pub use dir::{Dir, Error, Locality, LockError, LockFile, WalkError};
 pub use meta::{Kind, Meta, Violation};

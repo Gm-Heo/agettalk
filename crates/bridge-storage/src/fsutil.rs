@@ -280,11 +280,11 @@ mod imp {
         dir.rename_replace(&tmp, &dir, name).map_err(io_error)
     }
 
-    /// Create the new folder `path` with mode 0700 and flush its parent.
+    /// Create the new folder `path` with mode 0700 and flush its parent. If that flush fails, the
+    /// folder is removed again, so that a retry makes and flushes it anew.
     pub fn create_dir(path: &Path) -> io::Result<()> {
         let (dir, name) = parent_of(path)?;
-        dir.create_dir(name).map_err(io_error)?;
-        dir.sync()
+        dir.create_dir_flushed(name).map(drop).map_err(io_error)
     }
 
     /// Rename `from` to `to` (files or folders) and flush both folders. Without `overwrite`, an
@@ -413,6 +413,33 @@ mod imp {
             fs::set_permissions(t.join("real"), fs::Permissions::from_mode(0o777)).unwrap();
             assert!(write_new(&t.join("real/file"), b"x").is_err());
             assert!(!t.join("real/file").exists());
+        }
+
+        /// A failed folder flush is an error, also after the rename was done (`NotFlushed`), and
+        /// a new folder whose parent was not flushed is removed again, so a retry flushes it.
+        #[test]
+        fn failed_folder_flushes_are_errors() {
+            use bridge_os::test_hooks::{clear, fail_sync_after};
+            let t = TestDir::new();
+            let file = t.join("anchor");
+            replace(&file, b"old").unwrap();
+            fail_sync_after(0);
+            let e = replace(&file, b"new").unwrap_err();
+            assert!(!clear());
+            assert!(e.to_string().contains("renamed, but flushing"), "{e}");
+            // The rename was done; only its flush is in doubt.
+            assert_eq!(fs::read(&file).unwrap(), b"new");
+            assert!(!t.join("anchor.tmp").exists());
+
+            fail_sync_after(0);
+            assert!(write_new(&t.join("new"), b"x").is_err());
+            assert!(!clear());
+
+            fail_sync_after(0);
+            assert!(create_dir(&t.join("store")).is_err());
+            assert!(!clear());
+            assert!(!t.join("store").exists(), "an unflushed folder was kept");
+            create_dir(&t.join("store")).unwrap();
         }
     }
 }

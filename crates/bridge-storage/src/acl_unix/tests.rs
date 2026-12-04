@@ -650,3 +650,38 @@ fn folders_of_another_account_are_refused() {
     // Below it, nothing can even be opened, so nothing is created.
     assert!(CheckedDir::prepare(&foreign.join("data")).is_err());
 }
+
+/// How a lock that was not taken is reported: another instance, a lock file replaced meanwhile,
+/// and any other error, each as itself.
+#[test]
+fn lock_failures_are_reported_as_they_are() {
+    let (dir, lock) = (Path::new("/x/data"), Path::new("/x/data/bridge.lock"));
+    let e = lock_error(LockError::InUse, dir, lock);
+    assert!(
+        matches!(&e, DirError::InUse { path } if *path == show(dir)),
+        "{e:?}"
+    );
+    assert_kind(
+        &lock_error(LockError::Replaced, dir, lock),
+        lock,
+        KindProblem::LockReplaced,
+    );
+    let other = lock_error(LockError::Os(OsError::Link), dir, lock);
+    assert_kind(&other, lock, KindProblem::Link);
+}
+
+/// Checking the directory again opens and closes every file in it, which would drop SQLite's
+/// `fcntl` locks on its database. So once the database may be open, it is refused.
+#[test]
+fn no_check_again_while_the_database_is_open() {
+    let t = TestDir::new();
+    let data = filled(&t);
+    let mut verified = locked(&data).check_contents().unwrap();
+    assert_eq!(verified.recheck().unwrap(), Layout::Store);
+    verified.note_database();
+    assert_kind(
+        &verified.recheck().unwrap_err(),
+        &data,
+        KindProblem::DatabaseOpen,
+    );
+}

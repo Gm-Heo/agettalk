@@ -11,7 +11,8 @@ rust-version.workspace = true
 [features]
 # Fault injection for tests. Never enabled by a normal (non-dev) dependency; a release build with
 # it fails to compile (guard in src/lib.rs, so `cargo test --release` does not work).
-test-hooks = []
+# On Linux and macOS it also lets tests make a directory flush fail (bridge-os).
+test-hooks = ["bridge-os/test-hooks"]
 
 [dependencies]
 bridge-security.workspace = true

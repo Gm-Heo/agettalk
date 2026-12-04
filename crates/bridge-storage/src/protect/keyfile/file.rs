@@ -411,27 +411,28 @@ fn walk(folder: &Path, me: u32, create: bool) -> Result<Option<Dir>, KeyFileErro
         error,
     };
     let root = Path::new("/");
-    let mut dir = Dir::open_checked(root, me).map_err(|e| unsafe_at(&e.at, e.error))?;
+    // `/` and the folders on the way are only gone through (a root-owned 0711 `/home`).
+    let mut dir = Dir::open_root(me).map_err(|e| unsafe_at(root, e))?;
     let mut at = root.to_path_buf();
     let names: Vec<&OsStr> = folder.components().skip(1).map(|c| c.as_os_str()).collect();
     for (i, &name) in names.iter().enumerate() {
         at.push(name);
-        // The folders on the way only need to be gone through (a root-owned 0711 `/home`); the
-        // key folder is opened for reading.
-        let opened = if i + 1 == names.len() {
-            dir.open_dir(name)
-        } else {
-            dir.open_dir_search(name)
+        // The key folder is opened for reading.
+        let open = |d: &Dir| {
+            if i + 1 == names.len() {
+                d.open_dir(name)
+            } else {
+                d.open_dir_search(name)
+            }
         };
-        let next = match opened {
+        let next = match open(&dir) {
             Ok(d) => d,
-            Err(e) if e.is_not_found() && create => match dir.create_dir(name) {
-                Ok(d) => {
-                    dir.sync().map_err(|e| KeyFileError::Io(at.clone(), e))?;
-                    d
-                }
+            // Flushed with its parent. If that flush fails, the new folder is removed again, so
+            // that the next run creates and flushes it again.
+            Err(e) if e.is_not_found() && create => match dir.create_dir_flushed(name) {
+                Ok(d) => d,
                 // Made by someone else meanwhile: open it like any other.
-                Err(DirError::Exists) => dir.open_dir(name).map_err(|e| unsafe_at(&at, e))?,
+                Err(DirError::Exists) => open(&dir).map_err(|e| unsafe_at(&at, e))?,
                 Err(e) => return Err(unsafe_at(&at, e)),
             },
             Err(e) if e.is_not_found() => return Ok(None),

@@ -7,8 +7,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
-use crate::protect::platform_protector;
 use crate::test_support::{SavedRecord, TestRoot, plant_record, restore_record, save_record};
+
+/// Windows: the real DPAPI. Linux and macOS: the fixed test key of `test_support` (the Keychain
+/// and the key file need a person).
+#[cfg(windows)]
+use crate::protect::platform_protector;
+#[cfg(not(windows))]
+fn platform_protector() -> Result<Arc<dyn KeyProtector>, ProtectError> {
+    Ok(crate::test_support::protector())
+}
 use rusqlite::params;
 use time::Duration as TDuration;
 
@@ -68,6 +76,13 @@ impl TestDir {
 }
 
 /// The record root of the [`TestRoot`] that `dir` is in, from the 32 digits in its path.
+#[cfg(not(windows))]
+pub(super) fn record_root(dir: &Path) -> String {
+    crate::test_support::record_root_of(dir)
+}
+
+/// The record root of the [`TestRoot`] that `dir` is in, from the 32 digits in its path.
+#[cfg(windows)]
 pub(super) fn record_root(dir: &Path) -> String {
     let is_name = |n: &String| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit());
     let mut names = dir.components().map(|c| c.as_os_str().to_string_lossy());
@@ -570,7 +585,9 @@ fn known_limit_restoring_the_registry_as_well_is_not_detected() {
 }
 
 /// A store without a record gets one at generation 1 only. After that, it may be an old copy from
-/// before its record existed, so it needs a review.
+/// before its record existed, so it needs a review. Linux and macOS: not even at generation 1 once
+/// the marker shows that its record was confirmed (`no_second_first_record`), and a store that
+/// lost only the marker still gets its record.
 #[test]
 fn a_store_without_a_record_is_accepted_only_at_generation_1() {
     let none = |d: &TestDir| {
@@ -582,8 +599,15 @@ fn a_store_without_a_record_is_accepted_only_at_generation_1() {
     let d = TestDir::new();
     drop(open(&d.0));
     none(&d);
+    #[cfg(not(windows))]
+    {
+        let e = assert_refused_unchanged(&d, is_review);
+        assert!(e.to_string().contains("no rollback record"), "{e}");
+        fs::remove_file(d.0.join(MARKER_FILE)).unwrap();
+    }
     let (mut s, l) = open(&d.0);
     assert!(!l.first_run && !d.record().is_empty());
+    assert!(d.0.join(MARKER_FILE).exists());
     s.register_device(device("dev-a")).unwrap();
     drop(s);
     none(&d);
@@ -813,6 +837,8 @@ fn record_errors_stop_a_start() {
 
 /// Everything that another account could use against the store is refused before anything in it
 /// is opened, also the lock file, and nothing is changed.
+/// Windows ACLs and junctions; Linux and macOS have their own in `acl_unix` and `unix_tests`.
+#[cfg(windows)]
 #[test]
 fn unsafe_directories_are_refused_and_not_changed() {
     use crate::acl::tests::{junction, loose, private_dacl, set_dacl};
@@ -1077,7 +1103,8 @@ fn after_a_success_reading_the_audit_log_never_writes() {
 
 /// When the store is dropped, also on an error during the start, its database is already closed
 /// when the record is, and the lock is released last. The protector is the last thing that the
-/// record drops before its lock.
+/// record drops before its lock. Windows only: it needs a sharing mode to see an open file.
+#[cfg(windows)]
 #[test]
 fn the_database_closes_before_the_record_and_the_lock() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -2641,9 +2668,16 @@ fn second_instance_is_refused() {
     let d = TestDir::new();
     let (s, first) = open(&d.0);
     assert!(matches!(open_err(&d.0), OpenError::InUse(_)));
-    // Another spelling of the same directory does not help.
-    let alias = PathBuf::from(d.0.to_string_lossy().to_uppercase());
-    assert!(matches!(open_err(&alias), OpenError::InUse(_)));
+    // Another spelling of the same directory does not help. (Linux names are case-sensitive, so
+    // there the other letter case is another, missing directory.)
+    #[cfg(not(target_os = "linux"))]
+    let alias = {
+        let alias = PathBuf::from(d.0.to_string_lossy().to_uppercase());
+        assert!(matches!(open_err(&alias), OpenError::InUse(_)));
+        alias
+    };
+    #[cfg(target_os = "linux")]
+    let alias = d.0.clone();
     let dotted = alias.join("..").join("data");
     let e = open_err(&dotted);
     assert!(matches!(e, OpenError::UnsafeDirectory(_)), "{e}");

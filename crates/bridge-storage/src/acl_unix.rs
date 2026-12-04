@@ -18,8 +18,11 @@
 //! * [`LockedDir::check_contents`] first walks the path again: it must still lead to the held
 //!   directory. Then it checks every entry, known or not: `store` and `store.init` are the only
 //!   folders (holding files only), every file is a regular file of this account with no access for
-//!   group or other and exactly one link, everything is on the data directory's file system (no
-//!   mount points), and on macOS nothing has an extended ACL. Entries are judged by `lstat` before
+//!   group or other and exactly one link, every entry has the device number (`st_dev`) of the data
+//!   directory, and on macOS nothing has an extended ACL. The device number refuses a mount of
+//!   another file system inside the directory. It does **not** see a bind mount of a folder or
+//!   file of the same file system (same `st_dev`): only root can make one, which is out of scope.
+//!   Entries are judged by `lstat` before
 //!   they are opened, then again on the open handle, which must be the same object. The lock file
 //!   is judged on the handle that holds the lock, which must be the file listed under that name.
 //!
@@ -31,12 +34,23 @@
 //! (the home folder carries an "everyone deny delete" entry by default). Linux POSIX ACLs need no
 //! check of their own: with no group or other bits in the mode, the ACL mask grants nothing. Out
 //! of scope, as on Windows: the same account and root.
+//!
+//! [`PathId`]: Linux takes the checked path itself (`realpath` of a path without links is that
+//! path). **A bind mount gives one directory a second path**, and so a second `PathId` and a
+//! second rollback record, which is absent when the directory is opened through the other path.
+//! Past generation 1 that is a review (`NoRecord`), never a new record; at generation 1 a store
+//! that was ever initialized is refused as well (`Store::inspect`). Only root can make a bind
+//! mount. macOS takes the path from the open handle without firmlinks, with each name in its
+//! stored spelling (`real_path`), so `/Users/me` and `/System/Volumes/Data/Users/me`, and every
+//! letter case or Unicode form that the file system accepts, give the same `PathId` (not run on a
+//! Mac yet).
 
 use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bridge_os::dir::{Dir, Error as OsError, Locality};
 use bridge_os::ids::current_uid;
@@ -53,7 +67,7 @@ use crate::store::LOCK_FILE;
 /// The names of a strictly written absolute path: `/` followed by plain names, at least one, each
 /// separated by exactly one `/`. One trailing `/` is fine. Refuses relative paths, `.`, `..` and
 /// repeated `/`, which `Path::components` would hide.
-fn parse(path: &Path) -> Result<Vec<&OsStr>, &'static str> {
+pub(crate) fn parse(path: &Path) -> Result<Vec<&OsStr>, &'static str> {
     let mut parts = path.components();
     if parts.next() != Some(Component::RootDir) {
         return Err("it must be an absolute path, such as /home/me/.local/share/agettalk");
@@ -82,7 +96,7 @@ fn parse(path: &Path) -> Result<Vec<&OsStr>, &'static str> {
 
 /// A path for an error message. Planted names must not be able to inject control or
 /// direction-changing characters into the owner's terminal.
-fn show(path: &Path) -> String {
+pub(crate) fn show(path: &Path) -> String {
     let mut out = String::new();
     for c in path.to_string_lossy().chars() {
         match c {
@@ -94,8 +108,9 @@ fn show(path: &Path) -> String {
 }
 
 /// Identifies a data directory by its real path (design 2.2): SHA-256 of
-/// `"agettalk-data-dir-unix-v1\0"` and the bytes of the path. It will name the rollback record of
-/// the directory, as the Windows `PathId` names its registry key.
+/// `"agettalk-data-dir-unix-v1\0"` and the bytes of the path. It names the folder of the rollback
+/// record of the directory, as the Windows `PathId` names its registry key. See the module text
+/// for the path it is computed from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PathId(pub [u8; 32]);
 
@@ -141,6 +156,15 @@ pub(crate) enum KindProblem {
     LockNotListed,
     #[error("the lock file was removed or replaced while it was being locked")]
     LockReplaced,
+    /// A program error: see [`VerifiedDir::recheck`].
+    #[error(
+        "it cannot be checked again while this process has its database open (a program error)"
+    )]
+    DatabaseOpen,
+    /// macOS: the stored spelling of its real path could not be determined.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[error("its real path could not be determined")]
+    NoRealPath,
 }
 
 /// A permission rule that an entry breaks.
@@ -318,11 +342,10 @@ fn open_or_create(
     }
     #[cfg(test)]
     tests::before_create(path);
-    match dir.create_dir(name) {
-        Ok(d) => {
-            dir.sync().map_err(io_err("create", path))?;
-            Ok(d)
-        }
+    // Flushed with its parent. If that flush fails, the new folder is removed again, so that the
+    // next start creates and flushes it again instead of trusting a name that may not be on disk.
+    match dir.create_dir_flushed(name) {
+        Ok(d) => Ok(d),
         // Made by someone else meanwhile: open it like any other.
         Err(OsError::Exists) => open(dir).map_err(os_err("open", path)),
         Err(e) => Err(os_err("create", path)(e)),
@@ -353,8 +376,8 @@ impl CheckedDir {
         })?;
         let me = current_uid();
         let mut at = PathBuf::from("/");
-        // Checks `/` with the ancestor rule.
-        let mut dir = Dir::open_checked(&at, me).map_err(|e| os_err("open", &e.at)(e.error))?;
+        // Checks `/` with the ancestor rule. Only gone through, like every folder on the way.
+        let mut dir = Dir::open_root(me).map_err(os_err("open", &at))?;
         let last = names.len();
         for (i, name) in names.iter().enumerate() {
             at.push(name);
@@ -383,7 +406,7 @@ impl CheckedDir {
                 });
             }
         }
-        let real = real_path(&at, &meta, me)?;
+        let real = real_path(&at, &dir, &meta, me)?;
         Ok(Self {
             dir,
             path: at,
@@ -398,11 +421,7 @@ impl CheckedDir {
         let path = self.path.join(LOCK_FILE);
         match DirLock::acquire_at(&self.dir, OsStr::new(LOCK_FILE)) {
             Ok(lock) => Ok(LockedDir { dir: self, lock }),
-            Err(LockError::InUse) => Err(DirError::InUse {
-                path: show(&self.path),
-            }),
-            Err(LockError::Replaced) => Err(kind_err(&path, KindProblem::LockReplaced)),
-            Err(LockError::Os(e)) => Err(os_err("lock", &path)(e)),
+            Err(e) => Err(lock_error(e, &self.path, &path)),
         }
     }
 
@@ -472,15 +491,57 @@ impl CheckedDir {
     }
 }
 
-/// The real path of the checked directory at `path` (whose `fstat` is `held`), for [`PathId`]:
-/// `realpath`, which is expected to give the on-disk spelling where the file system ignores case
-/// (macOS; not run on a Mac yet), and which must lead to the same directory, again without links
-/// and through checked folders only.
-fn real_path(path: &Path, held: &Meta, me: u32) -> Result<Vec<u8>, DirError> {
+/// Why the lock was not taken. `dir` is the data directory, `path` the lock file.
+fn lock_error(e: LockError, dir: &Path, path: &Path) -> DirError {
+    match e {
+        LockError::InUse => DirError::InUse { path: show(dir) },
+        LockError::Replaced => kind_err(path, KindProblem::LockReplaced),
+        LockError::Os(e) => os_err("lock", path)(e),
+    }
+}
+
+/// Linux: the real path of the checked directory at `path` (whose `fstat` is `held`), for
+/// [`PathId`]: `realpath`, which must lead to the same directory, again without links and through
+/// checked folders only. As `path` has no links, this is `path` itself; see the module text for
+/// bind mounts.
+#[cfg(target_os = "linux")]
+fn real_path(path: &Path, _dir: &Dir, held: &Meta, me: u32) -> Result<Vec<u8>, DirError> {
     let real = std::fs::canonicalize(path).map_err(io_err("find the real path of", path))?;
     let again = Dir::open_checked(&real, me).map_err(|e| os_err("open", &e.at)(e.error))?;
     let again = again.meta().map_err(io_err("inspect", &real))?;
     if !again.same_object(held) {
+        return Err(kind_err(path, KindProblem::Elsewhere));
+    }
+    Ok(real.into_os_string().into_vec())
+}
+
+/// macOS: one spelling for each directory, whatever spelling opened it. The path comes from the
+/// held handle without firmlinks (`Dir::kernel_path`), and each of its names is replaced by the
+/// name stored on disk (`Dir::disk_name`, on the handle of that folder, opened again from `/`
+/// without links and through checked folders only). The walk must end at the held directory. Not
+/// run on a Mac yet (design S5 "[Mac 필요]").
+#[cfg(target_os = "macos")]
+fn real_path(path: &Path, dir: &Dir, held: &Meta, me: u32) -> Result<Vec<u8>, DirError> {
+    let kernel = dir
+        .kernel_path()
+        .map_err(io_err("find the real path of", path))?;
+    let names = parse(&kernel).map_err(|_| kind_err(path, KindProblem::NoRealPath))?;
+    let mut real = PathBuf::from("/");
+    let mut at = PathBuf::from("/");
+    let mut walk = Dir::open_root(me).map_err(os_err("open", &at))?;
+    for name in names {
+        at.push(name);
+        let next = walk.open_dir_search(name).map_err(os_err("open", &at))?;
+        let m = next.meta().map_err(io_err("inspect", &at))?;
+        meta::check_ancestor(&m, me).map_err(|v| violation(&at, v))?;
+        let stored = next
+            .disk_name()
+            .map_err(io_err("find the stored name of", &at))?;
+        real.push(stored);
+        walk = next;
+    }
+    let end = walk.meta().map_err(io_err("inspect", &at))?;
+    if !end.same_object(held) {
         return Err(kind_err(path, KindProblem::Elsewhere));
     }
     Ok(real.into_os_string().into_vec())
@@ -501,6 +562,7 @@ impl LockedDir {
         Ok(VerifiedDir {
             locked: self,
             layout,
+            database: AtomicBool::new(false),
         })
     }
 
@@ -515,6 +577,8 @@ impl LockedDir {
 pub(crate) struct VerifiedDir {
     locked: LockedDir,
     layout: Layout,
+    /// Set once a database in the directory may be open in this process ([`Self::recheck`]).
+    database: AtomicBool,
 }
 
 impl VerifiedDir {
@@ -527,9 +591,25 @@ impl VerifiedDir {
         self.layout
     }
 
+    /// A database in this directory was opened, or may be: from now on [`Self::recheck`] refuses.
+    pub(crate) fn note_database(&self) {
+        self.database.store(true, Ordering::Relaxed);
+    }
+
     /// Check everything again, for example after a store was created. If this fails, the layout is
     /// [`Layout::Unexpected`] until it succeeds.
+    ///
+    /// **Never while this process has a database in the directory open.** The check opens and
+    /// closes every file, and on Unix closing *any* descriptor of a file drops every `fcntl` lock
+    /// that the process holds on it, also SQLite's on `bridge.db`: another process could then
+    /// write to the database under SQLite's feet. `RecordStore::recheck_contents` refuses once a
+    /// database was checked under this record; the only callers recheck after a new store was
+    /// created and closed again, or for `FORGET`, where the directory holds no store. So this
+    /// refuses for good once [`Self::note_database`] was called.
     pub(crate) fn recheck(&mut self) -> Result<Layout, DirError> {
+        if self.database.load(Ordering::Relaxed) {
+            return Err(kind_err(&self.locked.dir.path, KindProblem::DatabaseOpen));
+        }
         self.layout = Layout::Unexpected;
         self.layout = self.locked.check()?;
         Ok(self.layout)

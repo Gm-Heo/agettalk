@@ -250,6 +250,7 @@
 - macOS `platform_protector()`의 거부를 풀 때: Keychain 항목은 빈 데이터 폴더(첫 실행)에서만 만들고, 기존 store에 항목이 없으면 거부합니다(§2.1 "S2 리뷰 후 추가").
 - 테스트: 판단 표 전체(백엔드 무관 테스트로 바꿔 두 OS에서 실행), 프로세스를 죽이는 시험(`fault hook`), FORGET 순서.
 - [여기] 컨테이너. [소유자] 실제 Linux에서 재부팅 뒤 열기, 데이터 폴더만 복원했을 때 거부.
+- 구현 메모(2026-12-04): `record/files.rs`의 `SlotDir`(§2.3: `<root>/<path id>/A`·`B`, `.tmp`에 쓰고 fsync 후 rename, 폴더 fsync, 삭제된 폴더는 `ENOENT`=`GONE`). `RecordRoot`는 Unix에서 절대 경로(이름 하나가 `agettalk`로 시작, 테스트 빌드는 `AGETTALK-Test-`만). Unix에서는 마커가 있는 generation 1 store에 기록이 없으면 새로 만들지 않고 검토(`NoRecord`)로 보냅니다(다른 경로 표기·bind mount로 두 번째 기록이 생기는 것을 막음). macOS Keychain 항목은 `KeyProtector::first_run`(빈 폴더 첫 실행) 뒤에만 만들고, 그 밖에는 조회만 하며 없으면 `KeyMissing`. Linux는 `KeyFile::unlock`의 protector를 `StoreOptions`로 받습니다(데몬 연결은 S7). 데몬 `recover`는 Unix에서도 컴파일되지만 S7 전에는 `store_options`에서 멈춥니다. `record/tests.rs`(판단 표 단위 시험)는 레지스트리에 묶여 있어 아직 Windows 전용이고, 두 OS에서는 같은 표를 실제 store로 도는 `store::recovery::tests`와 `store::tests`가 실행됩니다.
 
 **S6. 관리 IPC(UDS)와 프로세스 정책** (senior, bridge-admin. **S2~S5와 병렬 가능**, crate가 다름)
 - 파일: `transport/unix.rs`, `transport/mod.rs`, `process_token.rs`(`UserId`), `tests/common`.

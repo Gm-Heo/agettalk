@@ -44,7 +44,8 @@ base64.workspace = true
 time.workspace = true
 
 # `init-key` and `change-passphrase` (Linux): passphrase input without echo, and the account check.
-[target.'cfg(target_os = "linux")'.dependencies]
+# `recover` (Linux and macOS): discarding what was typed before its question.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 bridge-os = { path = "../bridge-os" }
 
 [target.'cfg(windows)'.dependencies]

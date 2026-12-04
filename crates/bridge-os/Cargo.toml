@@ -11,6 +11,12 @@ rust-version.workspace = true
 # No C build dependency on purpose (docs/design/unix-bridge.md "새 crate crates/bridge-os"): the
 # crate can be checked for aarch64-apple-darwin in the Linux container without an Apple SDK.
 # On Windows the crate is empty and has no dependencies.
+
+[features]
+# Fault injection for the tests of the crates that use this one (bridge-storage turns it on with
+# its own `test-hooks`). Never in a build that ships: a release build with it fails to compile
+# (guard in src/lib.rs).
+test-hooks = []
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "=0.2.191"
 thiserror.workspace = true

@@ -13,6 +13,10 @@
 //! before it is used. A new key cannot open an existing store, so losing the item makes the start
 //! fail rather than create a second identity (design 2.1).
 //!
+//! Only a first run (an empty data directory) may make the key at all: every other start uses
+//! [`load`] (`find_bridge_kek`), which reports a missing item as [`KeychainError::Missing`] and
+//! adds nothing (design 2.1, "S2 리뷰 후 추가").
+//!
 //! The rule is tested with a fake keychain on Linux. The calls to the real Keychain are
 //! compile-checked only (`--target aarch64-apple-darwin`) until they are run on a Mac (design S2
 //! "[Mac 필요]").
@@ -52,6 +56,10 @@ pub enum KeychainError {
     /// A new key was needed, but the system random generator failed.
     #[error("the system random generator failed")]
     Random,
+    /// The item does not exist, and the caller did not allow a new one ([`load`]): only a first
+    /// run, in an empty data directory, may make the key (design 2.1, S5).
+    #[error("the Keychain holds no key for the Bridge")]
+    Missing,
 }
 
 /// What [`load_or_create`] needs from a keychain. The system Keychain on macOS, a fake in tests.
@@ -83,6 +91,17 @@ pub(crate) fn load_or_create(
     }
 }
 
+/// The KEK from `store`, never a new one: [`KeychainError::Missing`] if the item does not exist.
+/// For every start that is not a first run (design 2.1, S5): a new key could not open an existing
+/// store, and must not be left behind by a start that is then refused.
+pub(crate) fn load(store: &impl Store) -> Result<Zeroizing<[u8; KEK_LEN]>, KeychainError> {
+    match store.find() {
+        Ok(data) => to_kek(&data),
+        Err(ERR_ITEM_NOT_FOUND) => Err(KeychainError::Missing),
+        Err(code) => Err(KeychainError::Locked(code)),
+    }
+}
+
 fn to_kek(data: &[u8]) -> Result<Zeroizing<[u8; KEK_LEN]>, KeychainError> {
     let mut kek = Zeroizing::new([0u8; KEK_LEN]);
     if data.len() != KEK_LEN {
@@ -100,6 +119,14 @@ pub fn bridge_kek(
 ) -> Result<Zeroizing<[u8; KEK_LEN]>, KeychainError> {
     let keychain = system::Keychain::default_keychain().map_err(KeychainError::Locked)?;
     load_or_create(&keychain, make)
+}
+
+/// The Bridge's KEK from the user's default keychain, never a new one ([`load`]). May show the
+/// Keychain's "allow" prompt.
+#[cfg(target_os = "macos")]
+pub fn find_bridge_kek() -> Result<Zeroizing<[u8; KEK_LEN]>, KeychainError> {
+    let keychain = system::Keychain::default_keychain().map_err(KeychainError::Locked)?;
+    load(&keychain)
 }
 
 #[cfg(target_os = "macos")]
@@ -281,6 +308,35 @@ mod tests {
             );
             assert_eq!(*fake.adds.borrow(), 0);
         }
+    }
+
+    /// Without the permission to make a key, a missing item is an error of its own, and nothing
+    /// is added; every other result is the same as with [`load_or_create`].
+    #[test]
+    fn loading_alone_never_adds_a_key() {
+        let empty = Fake::default();
+        assert_eq!(load(&empty), Err(KeychainError::Missing));
+        assert_eq!(*empty.adds.borrow(), 0);
+        assert!(empty.item.borrow().is_none());
+
+        let present = Fake {
+            item: RefCell::new(Some(vec![5; KEK_LEN])),
+            ..Fake::default()
+        };
+        assert_eq!(*load(&present).unwrap(), [5; KEK_LEN]);
+        for code in [DENIED, NO_UI, LOCKED] {
+            let fake = Fake {
+                find_fails: Some(code),
+                ..Fake::default()
+            };
+            assert_eq!(load(&fake), Err(KeychainError::Locked(code)));
+            assert_eq!(*fake.adds.borrow(), 0);
+        }
+        let bad = Fake {
+            item: RefCell::new(Some(vec![5; 3])),
+            ..Fake::default()
+        };
+        assert_eq!(load(&bad), Err(KeychainError::BadItem));
     }
 
     #[test]

@@ -518,3 +518,43 @@ fn another_accounts_file_is_refused() {
     let e = KeyFile::open(&fixtures.join("foreign-0755/bridge-key")).unwrap_err();
     assert_eq!(violation(&e), Some(Violation::Owner { uid: other }), "{e}");
 }
+
+/// A failed folder flush is never a success: after the rename it is `NotConfirmed` (the new file
+/// is in place, nothing is left behind), and a new folder whose parent was not flushed is removed
+/// again, so that the next attempt makes and flushes it anew (S3 review 4 and 7).
+#[test]
+fn failed_folder_flushes_are_not_confirmed() {
+    use bridge_os::test_hooks::{clear, fail_sync_after};
+    let t = Temp::new();
+    let key = t.key();
+    create(&key, &pass(PASS)).unwrap();
+    let file = KeyFile::open(&key).unwrap();
+    fail_sync_after(0);
+    let e = file
+        .change_passphrase(&pass(PASS), &pass(NEW_PASS))
+        .unwrap_err();
+    assert!(!clear());
+    assert!(
+        matches!(
+            e,
+            KeyFileError::NotConfirmed {
+                error: DirError::NotFlushed(_),
+                ..
+            }
+        ),
+        "{e}"
+    );
+    KeyFile::open(&key)
+        .unwrap()
+        .unlock(&pass(NEW_PASS))
+        .unwrap();
+    assert!(!tmp_of(&key).exists());
+
+    let t = Temp::new();
+    let key = t.key();
+    fail_sync_after(0);
+    assert!(create(&key, &pass(PASS)).is_err());
+    assert!(!clear());
+    assert!(!t.0.join("state").exists(), "an unflushed folder was kept");
+    create(&key, &pass(PASS)).unwrap();
+}

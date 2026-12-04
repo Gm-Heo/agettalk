@@ -7,7 +7,11 @@
 //! copy back, or starting over, helps.
 //!
 //! The record describes the last commit: store id, generation and root. It is protected with
-//! DPAPI and stored in `HKCU\<root>\<path id>` as two values, `A` and `B`:
+//! DPAPI and stored in `HKCU\<root>\<path id>` as two values, `A` and `B` (Windows, `reg`). On
+//! Linux and macOS it is protected with the store's key protector and stored in the files
+//! `<root>/<path id>/A` and `B` (`files`, design unix-bridge.md 2.3); "the registry", "a value"
+//! and "DPAPI" below then mean that folder, a file, and that protector, and a flush is an
+//! `fsync` of the files and of their folder. The rules are the same:
 //!
 //! * A write goes to the slot that does not hold the last *confirmed* record. Only a successful
 //!   `RegFlushKey` confirms a write. After a failure the target is therefore still the same slot,
@@ -58,7 +62,8 @@
 //! development build could). One that is found is still decoded, and needs a review for good.
 //!
 //! Limits: the same user, administrators, and anything that rolls back HKCU together with the
-//! store. Tests that kill a process show nothing about power loss. The checksum does not stop
+//! store (on Linux and macOS: the record folder, which backups and snapshots of the whole home
+//! folder include, design 2.3). Tests that kill a process show nothing about power loss. The checksum does not stop
 //! tampering by the same user, which is out of scope. If a power loss changes **only the two version
 //! bytes**, the value looks like a newer version and every start is refused (see [`decode`]).
 
@@ -66,7 +71,10 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(windows)]
 use crate::acl::{self, DirError, Layout, PathId, Sid, VerifiedDir, Violation};
+#[cfg(not(windows))]
+use crate::acl_unix::{DirError, Layout, PathId, Rule as Violation, VerifiedDir};
 use crate::db::{Hash, Index};
 use crate::protect::{KeyProtector, KeyPurpose, ProtectError};
 use crate::seal::STORE_ID_LEN;
@@ -74,6 +82,23 @@ use crate::store::{OpenError, StoreCause, StoreError, protect_payload, unprotect
 use ring::digest;
 
 type StoreId = [u8; STORE_ID_LEN];
+
+/// The account whose records these are, as the backend checks owners: a Windows SID, a Unix uid.
+#[cfg(windows)]
+type User = Sid;
+#[cfg(not(windows))]
+type User = u32;
+
+#[cfg(windows)]
+fn current_user() -> Result<User, RecordError> {
+    acl::current_user().map_err(|_| RecordError::User)
+}
+
+/// Never fails; the same signature as on Windows.
+#[cfg(not(windows))]
+fn current_user() -> Result<User, RecordError> {
+    Ok(bridge_os::ids::current_uid())
+}
 
 // ---------------------------------------------------------------------------- format
 
@@ -376,7 +401,7 @@ pub(crate) struct Slots {
 }
 
 impl Slots {
-    const ABSENT: Self = Self {
+    pub(crate) const ABSENT: Self = Self {
         a: Slot::Absent,
         b: Slot::Absent,
     };
@@ -592,11 +617,24 @@ pub(crate) enum ReviewReason {
     /// The store is past generation 1. The key depends on the volume GUID, and the record holds
     /// only a hash of the path. So this cannot safely tell a changed volume ID from a moved or
     /// copied directory, and no cause makes a review unnecessary.
-    #[error(
-        "this directory has no rollback record, so an older copy cannot be ruled out. This also \
-         happens if the directory was moved, copied or renamed (even only its letter case), or if \
-         the volume ID changed, for example after cloning a disk, restoring an image or \
-         formatting. The Bridge cannot tell these causes apart, and all of them need a review"
+    #[cfg_attr(
+        windows,
+        error(
+            "this directory has no rollback record, so an older copy cannot be ruled out. This \
+             also happens if the directory was moved, copied or renamed (even only its letter \
+             case), or if the volume ID changed, for example after cloning a disk, restoring an \
+             image or formatting. The Bridge cannot tell these causes apart, and all of them need \
+             a review"
+        )
+    )]
+    #[cfg_attr(
+        not(windows),
+        error(
+            "this directory has no rollback record, so an older copy cannot be ruled out. This \
+             also happens if the directory was moved, copied or renamed, if it is reached through \
+             another path than before (a bind mount, for example), or if the record folder was \
+             lost. The Bridge cannot tell these causes apart, and all of them need a review"
+        )
     )]
     NoRecord,
     /// Records exist, but none is readable, and the store is past generation 1.
@@ -731,9 +769,51 @@ fn decide(dir: &DirFacts, slots: &Slots) -> Decision {
 
 /// The registry key above all records, relative to HKCU. There is deliberately no default: the
 /// program and each test must name their own.
+#[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecordRoot(Vec<String>);
 
+/// Linux and macOS: the folder above all records (design unix-bridge.md 2.3 and W9), an absolute
+/// path outside every data directory, such as `$XDG_STATE_HOME/agettalk/rollback`. There is
+/// deliberately no default: the program and each test must name their own.
+#[cfg(not(windows))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordRoot(std::path::PathBuf);
+
+#[cfg(not(windows))]
+impl RecordRoot {
+    /// Accepts only an absolute path of plain names (no `.`, `..`, repeated `/`, control
+    /// characters, or the root folder itself) in which one name starts with `agettalk`, in any
+    /// letter case. That keeps a mistyped root from filling an unrelated folder with records.
+    pub(crate) fn parse(path: &str) -> Result<Self, RecordError> {
+        let p = std::path::Path::new(path);
+        let names = crate::acl_unix::parse(p).map_err(|_| RecordError::InvalidRoot)?;
+        let ours = |n: &&std::ffi::OsStr| {
+            n.to_str()
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with("agettalk"))
+        };
+        if path.chars().any(char::is_control) || !names.iter().any(ours) {
+            return Err(RecordError::InvalidRoot);
+        }
+        let names: std::path::PathBuf = names.iter().collect();
+        Ok(Self(std::path::Path::new("/").join(names)))
+    }
+
+    /// Whether this is below a folder that only tests use. A test build accepts nothing else.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn is_for_tests(&self) -> bool {
+        let prefix = crate::test_support::KEY_PREFIX;
+        self.0
+            .iter()
+            .any(|n| n.to_str().is_some_and(|n| n.starts_with(prefix)))
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(windows)]
 impl RecordRoot {
     /// Accepts only `Software\AGETTALK...`, optionally followed by more plain names.
     pub(crate) fn parse(path: &str) -> Result<Self, RecordError> {
@@ -762,6 +842,7 @@ impl RecordRoot {
     }
 }
 
+#[cfg(windows)]
 const SOFTWARE: &str = "Software";
 
 // ---------------------------------------------------------------------------- errors
@@ -771,22 +852,56 @@ const SOFTWARE: &str = "Software";
 /// Windows had not written yet. At start-up, this always refuses.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum RecordError {
-    #[error("the registry location for the rollback record is not valid")]
+    #[cfg_attr(
+        windows,
+        error("the registry location for the rollback record is not valid")
+    )]
+    #[cfg_attr(
+        not(windows),
+        error("the folder for the rollback records is not valid")
+    )]
     InvalidRoot,
+    /// Windows only: Unix takes the uid, which cannot fail.
+    #[cfg_attr(not(windows), allow(dead_code))]
     #[error("cannot determine the current Windows user")]
     User,
-    #[error("cannot {what} the registry key '{key}' (error {code})")]
+    #[cfg_attr(
+        windows,
+        error("cannot {what} the registry key '{key}' (error {code})")
+    )]
+    #[cfg_attr(
+        not(windows),
+        error("cannot {what} '{key}' ({})", os_error_text(*.code))
+    )]
     Access {
         what: &'static str,
         key: String,
         code: u32,
     },
-    #[error("the registry key '{0}' is a symbolic link")]
+    #[cfg_attr(windows, error("the registry key '{0}' is a symbolic link"))]
+    #[cfg_attr(
+        not(windows),
+        error("'{0}' is a symbolic link. Links are never followed")
+    )]
     Link(String),
-    #[error("the permissions of the registry key '{key}' are not safe: {violation}")]
+    #[cfg_attr(
+        windows,
+        error("the permissions of the registry key '{key}' are not safe: {violation}")
+    )]
+    #[cfg_attr(
+        not(windows),
+        error("the permissions of '{key}' are not safe: {violation}")
+    )]
     Permissions { key: String, violation: Violation },
     #[error("{}", protector_text(.0))]
     Protector(ProtectError),
+}
+
+/// An OS error number as a message: the number and what it means.
+#[cfg(not(windows))]
+fn os_error_text(code: u32) -> String {
+    let text = i32::try_from(code).map_or_else(|_| "unknown error".into(), bridge_os::errno::text);
+    format!("error {code}: {text}")
 }
 
 /// Trying again can never help on a system that cannot protect keys, so it must not be suggested.
@@ -796,14 +911,22 @@ fn protector_text(e: &ProtectError) -> String {
             "the rollback record cannot be protected or decrypted on this system: {e}. Do not \
              delete the record"
         ),
+        #[cfg(windows)]
         ProtectError::Os(_) | ProtectError::Size | ProtectError::Empty => format!(
             "Windows could not protect or decrypt the rollback record ({e}). This does not show \
              whether the record is damaged or its key is only unavailable for now. Sign in to \
              the usual Windows profile and try again. Do not delete the record"
         ),
+        #[cfg(not(windows))]
+        ProtectError::Os(_) | ProtectError::Size | ProtectError::Empty => format!(
+            "the rollback record could not be protected or decrypted ({e}). This does not show \
+             whether the record is damaged or its key is only unavailable for now. Do not delete \
+             the record"
+        ),
         // Only the macOS and Linux protectors return these; DPAPI never does.
         ProtectError::Rejected
         | ProtectError::KeyLocked(_)
+        | ProtectError::KeyMissing
         | ProtectError::BadKeyItem
         | ProtectError::Random => format!(
             "the rollback record could not be protected or decrypted ({e}). This does not show \
@@ -846,6 +969,7 @@ impl Failure {
                 // Not from DPAPI. Like a DPAPI failure, the key may only be unavailable for now.
                 ProtectError::Rejected
                 | ProtectError::KeyLocked(_)
+                | ProtectError::KeyMissing
                 | ProtectError::BadKeyItem
                 | ProtectError::Random => true,
             },
@@ -893,7 +1017,7 @@ pub(crate) struct Behind(Failure);
 
 impl Behind {
     /// False if only stopping the Bridge can help. The text then says so.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn can_retry(&self) -> bool {
         self.0.can_retry()
     }
@@ -913,7 +1037,7 @@ pub(crate) struct NotReady(Failure);
 
 impl NotReady {
     /// False if only stopping the Bridge can help. The text then says so.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn can_retry(&self) -> bool {
         self.0.can_retry()
     }
@@ -932,7 +1056,7 @@ pub(crate) struct StartError(Failure);
 
 impl StartError {
     /// False if only a closer look by the owner can help. The text then says so.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn can_retry(&self) -> bool {
         self.0.can_retry()
     }
@@ -964,9 +1088,16 @@ pub(crate) enum DeleteError {
 
 // ---------------------------------------------------------------------------- slot backend
 
-// The registry, on Windows. Each platform has exactly one backend (docs/design/unix-bridge.md W8).
+// Each platform has exactly one backend (docs/design/unix-bridge.md W8): the registry on Windows,
+// files in a checked folder on Linux and macOS (design 2.3).
+#[cfg(windows)]
 pub(crate) mod reg;
+#[cfg(windows)]
 type Backend = reg::Key;
+#[cfg(not(windows))]
+pub(crate) mod files;
+#[cfg(not(windows))]
+type Backend = files::SlotDir;
 /// One slot exactly as the backend read it.
 type StoredValue = <Backend as SlotBackend>::Value;
 
@@ -983,7 +1114,7 @@ pub(crate) enum Stored<'a> {
 
 /// Where the two slots `A` and `B` of one record are kept, and the only calls [`RecordStore`] makes
 /// to them. Everything else, the order of these calls included, stays in [`RecordStore`]. Errors
-/// are OS error codes.
+/// are OS error codes (Windows error codes, Unix `errno`).
 pub(crate) trait SlotBackend: Sized {
     /// One slot exactly as read. `FORGET` compares the values again ([`RecordStore::delete`]).
     type Value: PartialEq + fmt::Debug;
@@ -999,7 +1130,7 @@ pub(crate) trait SlotBackend: Sized {
     fn locate(
         root: &RecordRoot,
         path_id: &PathId,
-        user: &Sid,
+        user: &User,
         create: bool,
     ) -> Result<Option<Self>, RecordError>;
     /// Returns only once everything set or deleted through this place is durable.
@@ -1081,7 +1212,7 @@ pub(crate) struct RecordStore {
     root: RecordRoot,
     path_id: PathId,
     protector: Arc<dyn KeyProtector>,
-    user: Sid,
+    user: User,
     session: Session,
     /// `None` until the key exists. Only a write creates it.
     key: Option<Backend>,
@@ -1107,12 +1238,24 @@ const DELETED: &str = "the record was deleted";
 const DELETE_UNKNOWN: &str = "the outcome of deleting the record is unknown";
 const REVIEWING: &str = "a recovery is not finished";
 const WRONG_SESSION: &str = "this was not checked under the lock of this record";
+#[cfg(windows)]
+const PLACE_MISSING: &str = "the registry key is missing";
+#[cfg(not(windows))]
+const PLACE_MISSING: &str = "the record folder is missing";
+#[cfg(windows)]
+const PLACE_GONE: &str = "the registry key is gone";
+#[cfg(not(windows))]
+const PLACE_GONE: &str = "the record folder is gone";
+#[cfg(windows)]
+const PLACE_UNKNOWN: &str = "the registry key holds something that this version does not know";
+#[cfg(not(windows))]
+const PLACE_UNKNOWN: &str = "the record folder holds something that this version does not know";
 
 impl RecordStore {
     /// Check the keys, flush, and read both slots. Creates and changes nothing. `dir` proves that
     /// the directory was checked and locked first. On failure, the lock is released and the start
     /// must stop, whatever the directory holds.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn open(
         dir: VerifiedDir,
         root: RecordRoot,
@@ -1127,7 +1270,7 @@ impl RecordStore {
         protector: Arc<dyn KeyProtector>,
         faults: Faults,
     ) -> Result<Self, RecordError> {
-        let user = acl::current_user().map_err(|_| RecordError::User)?;
+        let user = current_user()?;
         let path_id = dir.path_id();
         let key = Backend::locate(&root, &path_id, &user, false)?;
         let mut store = Self {
@@ -1175,7 +1318,8 @@ impl RecordStore {
         self.path_id.to_string()
     }
 
-    /// The full name of this directory's record key, from `HKCU`.
+    /// The full name of this directory's record key, from `HKCU` (Linux and macOS: the full path
+    /// of its record folder).
     pub(crate) fn key_name(&self) -> String {
         Backend::display_name(&self.root, &self.path_id)
     }
@@ -1194,6 +1338,8 @@ impl RecordStore {
 
     /// Check the directory and everything in it again, under the same lock. Required after a store
     /// was created, before its keys are read. [`Self::decide`] refuses the new store otherwise.
+    /// Unix: never while a database of the directory is open, see `VerifiedDir::recheck`; refused
+    /// once [`Self::facts`] was called.
     pub(crate) fn recheck_contents(&mut self) -> Result<Layout, DirError> {
         self.dir.recheck()
     }
@@ -1202,6 +1348,10 @@ impl RecordStore {
     /// was loaded and fully checked while this record was open, or from a commit made on top of
     /// that. This proves that the directory contents were checked and that the lock is still held.
     pub(crate) fn facts(&self, store_id: StoreId, index: &Index) -> StoreFacts {
+        // The database of this directory is open now: checking the directory again would drop
+        // SQLite's `fcntl` locks on Unix, so it is refused from here on (`VerifiedDir::recheck`).
+        #[cfg(not(windows))]
+        self.dir.note_database();
         StoreFacts {
             session: self.session,
             store_id,
@@ -1496,7 +1646,7 @@ impl RecordStore {
         self.check_target(slot, &record)?;
         self.attempted = Some(record);
         let Some(key) = &self.key else {
-            return Err(Failure::Refused("the registry key is missing"));
+            return Err(Failure::Refused(PLACE_MISSING));
         };
         self.faults
             .check(Fault::Set(slot))
@@ -1560,15 +1710,13 @@ impl RecordStore {
             .map_err(DeleteError::Record)?
             .is_none()
         {
-            return Err(DeleteError::Refused("the registry key is gone"));
+            return Err(DeleteError::Refused(PLACE_GONE));
         }
         let only_slots = key
             .holds_only_slots()
             .map_err(|code| DeleteError::Record(self.access("list", code)))?;
         if !only_slots {
-            return Err(DeleteError::Refused(
-                "the registry key holds something that this version does not know",
-            ));
+            return Err(DeleteError::Refused(PLACE_UNKNOWN));
         }
         if self.read(key).map_err(DeleteError::Record)? != found.values {
             return Err(DeleteError::Refused("the record changed"));
@@ -1680,5 +1828,7 @@ impl fmt::Debug for RecordStore {
     }
 }
 
-#[cfg(test)]
+// The decision table, the slot rules and the registry. The Linux and macOS backend has its own
+// tests (`files`), and the store and recovery tests run on every platform.
+#[cfg(all(test, windows))]
 mod tests;
