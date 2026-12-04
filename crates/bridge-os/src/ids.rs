@@ -58,6 +58,54 @@ pub fn current_uid() -> u32 {
     ProcessIds::current().uid
 }
 
+/// The uid of the process at the other end of the connected Unix stream socket `socket`, as the
+/// kernel recorded it when the connection was made (the client's at `connect`, the server's at
+/// `listen`). It stays readable after the other end has closed, as long as `socket` is open.
+///
+/// - Linux: `getsockopt(SO_PEERCRED)`.
+/// - macOS: `getpeereid` (`LOCAL_PEERCRED`) only. Tokio's `peer_cred` also asks for the peer's
+///   process ID (`LOCAL_PEEREPID`), which fails once the peer has closed, so a client that wrote
+///   its frame and closed at once would be refused (S6 review F2). Not run on a Mac yet.
+#[allow(unsafe_code)]
+pub fn peer_uid(socket: std::os::fd::BorrowedFd<'_>) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let fd = socket.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `ucred` is plain data, for which all zeroes is a valid value.
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: valid descriptor; `cred` is `len` writable bytes, and the call writes at most
+        // that many and sets `len` to what it wrote.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if len as usize != size_of::<libc::ucred>() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(cred.uid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+        // SAFETY: valid descriptor; both out-pointers are writable and outlive the call.
+        let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(uid)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +153,20 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         assert_eq!(owner, me.euid);
         assert_eq!(current_uid(), me.uid);
+    }
+
+    /// Both ends see this process's uid, also after the other end has closed (F2: a client that
+    /// writes its frame and closes at once).
+    #[test]
+    fn the_peer_uid_survives_the_peer_closing() {
+        use std::os::fd::AsFd;
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(peer_uid(a.as_fd()).unwrap(), current_uid());
+        assert_eq!(peer_uid(b.as_fd()).unwrap(), current_uid());
+        drop(b);
+        assert_eq!(peer_uid(a.as_fd()).unwrap(), current_uid());
+        // Not a socket.
+        let file = std::fs::File::open("/").unwrap();
+        assert!(peer_uid(file.as_fd()).is_err());
     }
 }

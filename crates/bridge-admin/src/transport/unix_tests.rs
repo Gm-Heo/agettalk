@@ -20,9 +20,9 @@ use crate::proto::{
 };
 
 #[path = "../../tests/common/test_dir.rs"]
-mod test_dir;
+pub(crate) mod test_dir;
 
-const LIMIT: Duration = Duration::from_secs(20);
+pub(crate) const LIMIT: Duration = Duration::from_secs(20);
 const LOCK_NOW: &[u8] =
     br#"{"lockNow":{"magic":"agettalk-admin","requestId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}}"#;
 /// Set to `1` to make every skip fail.
@@ -30,11 +30,11 @@ const REQUIRE_ALL: &str = "AGETTALK_REQUIRE_ALL";
 /// The shared folder of the cross-account tests (root-owned, sticky).
 const CROSS_DIR: &str = "AGETTALK_ADMIN_CROSS_DIR";
 
-fn ms(n: u64) -> Duration {
+pub(crate) fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
-fn me() -> u32 {
+pub(crate) fn me() -> u32 {
     bridge_os::ids::current_uid()
 }
 
@@ -56,7 +56,7 @@ fn mkdir(path: &Path, mode: u32) {
 }
 
 /// A skip is never a pass: with [`REQUIRE_ALL`] it fails.
-fn skipped(test: &str, reason: &str) {
+pub(crate) fn skipped(test: &str, reason: &str) {
     assert!(
         std::env::var_os(REQUIRE_ALL).is_none_or(|v| v != "1"),
         "{test} would be skipped ({reason}), and {REQUIRE_ALL}=1"
@@ -148,7 +148,7 @@ async fn serve(mut listener: AdminListener, count: usize) -> AdminListener {
 }
 
 /// A whole frame: length, then the bytes.
-fn frame_bytes(body: &[u8]) -> Vec<u8> {
+pub(crate) fn frame_bytes(body: &[u8]) -> Vec<u8> {
     let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
     bytes.extend(body);
     bytes
@@ -418,6 +418,34 @@ async fn the_folders_must_be_private_and_are_never_repaired() {
     );
 }
 
+/// S6 review F3, macOS only (compile-checked, not run yet: the Mac checklist in unix-bridge.md):
+/// an extended ACL on the socket's folder lets others in whatever the mode says, so it is refused
+/// on both sides, and left as it is.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_folder_with_an_extended_acl_is_refused() {
+    let place = Place::new("acl");
+    mkdir(&place.folder(), 0o700);
+    let added = std::process::Command::new("/bin/chmod")
+        .args(["+a", "everyone allow list"])
+        .arg(place.folder())
+        .status()
+        .unwrap();
+    assert!(added.success());
+    assert_eq!(
+        place.bind().err(),
+        Some(BindError::Target(TargetError::RuntimeDir(
+            FolderProblem::ExtendedAcl
+        )))
+    );
+    assert_eq!(
+        connect_error(&place.target()).await,
+        Some(ConnectError::UntrustedServer(
+            UntrustedReason::UnsafeFolder(FolderProblem::ExtendedAcl)
+        ))
+    );
+}
+
 /// The folders that the container's root made for bridge-os (`AGETTALK_OS_FIXTURES`): another
 /// account's, root's and a shared folder are refused as the per-user folder; a private folder of
 /// this account inside root's sticky folder (like one in `/tmp`) is fine.
@@ -591,6 +619,73 @@ async fn sixteen_connections_at_most_and_a_lock_now_fits_beside_fifteen() {
     drop(listener);
 }
 
+/// S6 review F5: a client that connected while it waited in the queue, wrote its whole frame and
+/// closed, before the server accepted it, still has its frame read (a LockNow is not lost
+/// because its client gave up). Once with free places, once with every place held first.
+#[tokio::test]
+async fn a_frame_written_and_closed_before_accept_is_still_read() {
+    async fn send_and_close(path: &Path) {
+        let mut client = UnixStream::connect(path).await.unwrap();
+        client.write_all(&frame_bytes(LOCK_NOW)).await.unwrap();
+        drop(client);
+    }
+    async fn read_lock_now(pending: PendingConn) {
+        let first = pending.verify_after_first_read().await.unwrap();
+        assert!(
+            matches!(first.frame(), Ok(FirstFrame::LockNow(_))),
+            "{first:?}"
+        );
+    }
+    let place = Place::new("wc");
+    let mut listener = place.bind().unwrap();
+    let path = place.socket();
+
+    send_and_close(&path).await;
+    tokio::time::sleep(ms(50)).await;
+    read_lock_now(timeout(LIMIT, listener.accept()).await.unwrap().unwrap()).await;
+
+    let mut clients = Vec::new();
+    let mut held = Vec::new();
+    for _ in 0..PIPE_INSTANCES {
+        clients.push(UnixStream::connect(&path).await.unwrap());
+        held.push(timeout(LIMIT, listener.accept()).await.unwrap().unwrap());
+    }
+    send_and_close(&path).await;
+    assert!(timeout(ms(300), listener.accept()).await.is_err());
+    held.pop();
+    read_lock_now(timeout(LIMIT, listener.accept()).await.unwrap().unwrap()).await;
+    drop((held, clients));
+}
+
+/// S6 review F1 (Linux): the kernel's queue is short, so once it is full a client sees `Busy`
+/// at once (and tries again) instead of waiting behind thousands of connections.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_queue_is_short_and_a_full_one_makes_clients_busy() {
+    let place = Place::new("bq");
+    // Bound and listening, never accepting.
+    let listener = place.bind().unwrap();
+    let backlog = LISTEN_BACKLOG as usize;
+    let mut queued = Vec::new();
+    loop {
+        match UnixStream::connect(place.socket()).await {
+            Ok(stream) => queued.push(stream),
+            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => break,
+            Err(e) => panic!("{e}"),
+        }
+        assert!(
+            queued.len() <= backlog + 1,
+            "the queue is longer than {backlog}"
+        );
+    }
+    // Linux takes one more than the length it was given.
+    assert!(queued.len() >= backlog, "{}", queued.len());
+    let end = Instant::now() + ms(200);
+    let busy = connect(&place.target(), Lane::LockNow, end).await.err();
+    assert_eq!(busy, Some(ConnectError::Busy));
+    drop((queued, listener));
+}
+
 // ---------------------------------------------------------------------------
 // Client errors, names, random bytes
 // ---------------------------------------------------------------------------
@@ -680,7 +775,7 @@ fn the_test_root_must_be_private() {
 // Another account (scripts/linux-check.sh cross-account)
 // ---------------------------------------------------------------------------
 
-fn cross_dir(test: &str) -> Option<PathBuf> {
+pub(crate) fn cross_dir(test: &str) -> Option<PathBuf> {
     let dir = std::env::var_os(CROSS_DIR).map(PathBuf::from);
     if dir.is_none() {
         skipped(
@@ -692,12 +787,51 @@ fn cross_dir(test: &str) -> Option<PathBuf> {
 }
 
 /// Waits until `path` exists.
-async fn wait_for(path: &Path) {
+pub(crate) async fn wait_for(path: &Path) {
     let end = Instant::now() + LIMIT;
     while fs::symlink_metadata(path).is_err() {
         assert!(Instant::now() < end, "{} didn't appear", path.display());
         tokio::time::sleep(ms(20)).await;
     }
+}
+
+/// A server at `path` that anyone can reach (0666), on a thread of its own: it accepts every
+/// client and counts the bytes they send, until `done` exists (or a time limit), then returns
+/// the count. The other account's squatter in the cross-account tests.
+pub(crate) fn squatter(path: &Path, done: PathBuf) -> std::thread::JoinHandle<usize> {
+    let squatter = std::os::unix::net::UnixListener::bind(path).unwrap();
+    set_mode(path, 0o666);
+    squatter.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let mut received = 0usize;
+        let mut streams = Vec::new();
+        let end = std::time::Instant::now() + LIMIT * 2;
+        while !done.exists() && std::time::Instant::now() < end {
+            if let Ok((stream, _)) = squatter.accept() {
+                stream.set_nonblocking(true).unwrap();
+                streams.push(stream);
+            }
+            for stream in &mut streams {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = stream.read(&mut buf) {
+                    received += n;
+                }
+            }
+            std::thread::sleep(ms(10));
+        }
+        // Whatever arrived last.
+        std::thread::sleep(ms(100));
+        for stream in &mut streams {
+            let mut buf = [0u8; 256];
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                received += n;
+            }
+        }
+        received
+    })
 }
 
 /// This account (uid 1000) in `cross_account_*`. The other account runs
@@ -759,44 +893,7 @@ async fn cross_account_other_side() {
     };
     assert_ne!(me(), 1000, "run this one as the other account");
     // A squatting server that anyone can reach. It counts what it receives.
-    let path = shared.join("other.sock");
-    let squatter = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    set_mode(&path, 0o666);
-    squatter.set_nonblocking(true).unwrap();
-    let done = shared.join("owner-done");
-    let counting = std::thread::spawn({
-        let done = done.clone();
-        move || {
-            let mut received = 0usize;
-            let mut streams = Vec::new();
-            let end = std::time::Instant::now() + LIMIT * 2;
-            while !done.exists() && std::time::Instant::now() < end {
-                if let Ok((stream, _)) = squatter.accept() {
-                    stream.set_nonblocking(true).unwrap();
-                    streams.push(stream);
-                }
-                for stream in &mut streams {
-                    let mut buf = [0u8; 256];
-                    if let Ok(n) = stream.read(&mut buf) {
-                        received += n;
-                    }
-                }
-                std::thread::sleep(ms(10));
-            }
-            // Whatever arrived last.
-            std::thread::sleep(ms(100));
-            for stream in &mut streams {
-                let mut buf = [0u8; 256];
-                while let Ok(n) = stream.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    received += n;
-                }
-            }
-            received
-        }
-    });
+    let counting = squatter(&shared.join("other.sock"), shared.join("owner-done"));
 
     // The owner's open socket: this frame is refused unread, with no reply.
     let owner = shared.join("owner.sock");

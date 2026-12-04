@@ -10,8 +10,10 @@ pub mod codes;
 pub mod config_args;
 pub mod config_run;
 pub mod console;
+pub mod note;
 pub mod render;
 pub mod run;
+pub mod settings_run;
 #[cfg(target_os = "linux")]
 pub mod unlock_keys;
 
@@ -80,6 +82,14 @@ fn program(argv: &[String], console: &mut dyn Console) -> Code {
     #[cfg(target_os = "linux")]
     if args.cmd == Cmd::UnlockKeys {
         return unlock_keys::run(&dir, &process, console);
+    }
+    // A Bridge that waits for its key file's passphrase has no admin channel yet (S7-S8).
+    #[cfg(target_os = "linux")]
+    if args.cmd == Cmd::Status && bridge_admin::unlock::is_waiting_now(&dir, &process) {
+        for line in unlock_keys::WAITING_STATUS {
+            console.print(line);
+        }
+        return Code::Unconfirmed;
     }
     let target = match AdminTarget::for_existing_dir(&dir, &process) {
         Ok(target) => target,

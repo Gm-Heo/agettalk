@@ -134,12 +134,27 @@ pub const LOW_LISTENING: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TargetError {
     /// Missing, not a directory, or it can't be opened. It is never created.
-    #[error("the data directory can't be opened (Windows error {0})")]
+    #[cfg_attr(
+        windows,
+        error("the data directory can't be opened (Windows error {0})")
+    )]
+    #[cfg_attr(not(windows), error("the data directory can't be opened (error {0})"))]
     Directory(u32),
     /// Some file systems have no usable file IDs. There is no other way to make the name.
-    #[error("the data directory's ID can't be read (Windows error {0})")]
+    #[cfg_attr(
+        windows,
+        error("the data directory's ID can't be read (Windows error {0})")
+    )]
+    #[cfg_attr(
+        not(windows),
+        error("the data directory's ID can't be read (error {0})")
+    )]
     DirectoryId(u32),
-    #[error("the pipe name can't be calculated (NTSTATUS {0:#x})")]
+    #[cfg_attr(windows, error("the pipe name can't be calculated (NTSTATUS {0:#x})"))]
+    #[cfg_attr(
+        not(windows),
+        error("the socket name can't be calculated (error {0:#x})")
+    )]
     Hash(u32),
     #[error("not supported on this platform")]
     Unsupported,
@@ -177,6 +192,10 @@ pub enum FolderProblem {
     /// way is writable by others.
     #[error("other accounts have access (mode {0:o})")]
     NotPrivate(u32),
+    /// macOS: the folder has an extended ACL, which may let other accounts in whatever the mode
+    /// says. Never on Linux.
+    #[error("the folder has an access control list")]
+    ExtendedAcl,
     /// Anything else, with its error number (`ENOENT`: it doesn't exist).
     #[error("error {0}")]
     Os(i32),
@@ -203,15 +222,33 @@ pub enum BindError {
     /// failed `bind` of **this** process that still holds it (see
     /// [`IoThreadSlow`](Self::IoThreadSlow)), or something squatting on it. Don't suggest ending
     /// processes with Task Manager: that can lose unsaved locks and revocations.
-    #[error(
-        "the admin channel name is in use or couldn't be created (Windows error {0}). Another \
+    #[cfg_attr(
+        windows,
+        error(
+            "the admin channel name is in use or couldn't be created (Windows error {0}). Another \
          Bridge may be running for this data directory, an earlier one on this PC may not have \
          fully ended yet, or an earlier failed attempt of this process may still hold the name"
+        )
+    )]
+    #[cfg_attr(
+        not(windows),
+        error(
+            "the socket's name is in use (error {0}). Another Bridge may be running for this data \
+             directory, or something else is at the name; it is removed only if it is a socket \
+             of this account that nothing listens on"
+        )
     )]
     NameInUse(u32),
     /// One of the [`PIPE_INSTANCES`] instances couldn't be created, or Windows refused to let it
     /// listen.
-    #[error("pipe instance {index} couldn't be created (Windows error {code})")]
+    #[cfg_attr(
+        windows,
+        error("pipe instance {index} couldn't be created (Windows error {code})")
+    )]
+    #[cfg_attr(
+        not(windows),
+        error("the admin socket couldn't be created or set to listen (error {code})")
+    )]
     Instance { index: usize, code: u32 },
     /// The instance was created, but the pipe's I/O thread didn't answer its request to listen
     /// within the start limit (2 s). It may still be starting it, so that instance, and with it
@@ -226,13 +263,33 @@ pub enum BindError {
     /// The I/O thread or a worker couldn't be created. No instance had listened, and all of
     /// them are closed again. A thread that had been created and doesn't end in time doesn't
     /// use any instance.
-    #[error("a pipe thread couldn't be created (Windows error {0})")]
+    #[cfg_attr(
+        windows,
+        error("a pipe thread couldn't be created (Windows error {0})")
+    )]
+    #[cfg_attr(not(windows), error("a thread couldn't be created (error {0})"))]
     Thread(u32),
     /// The security descriptor couldn't be built, or couldn't be read back.
-    #[error("the pipe's security descriptor can't be built or read (Windows error {0})")]
+    #[cfg_attr(
+        windows,
+        error("the pipe's security descriptor can't be built or read (Windows error {0})")
+    )]
+    #[cfg_attr(
+        not(windows),
+        error("the socket's mode can't be set or read (error {0})")
+    )]
     Descriptor(u32),
     /// The owner or DACL that was read back isn't exactly what was requested.
-    #[error("the pipe's owner or access list isn't the requested one")]
+    #[cfg_attr(
+        windows,
+        error("the pipe's owner or access list isn't the requested one")
+    )]
+    #[cfg_attr(
+        not(windows),
+        error(
+            "the socket at the name isn't the one just bound, or not with the requested owner and mode"
+        )
+    )]
     WrongDescriptor,
     /// The integrity label that was read back isn't exactly what was requested.
     #[error("the pipe's integrity label isn't the requested one")]
@@ -249,10 +306,12 @@ pub enum AcceptError {
     /// No instance can ever take a client again. Connections that have passed their peer check
     /// may still work. Keep the listener until the daemon has stopped, so that the name stays
     /// taken.
-    #[error("every pipe instance is broken")]
+    #[cfg_attr(windows, error("every pipe instance is broken"))]
+    #[cfg_attr(not(windows), error("the admin socket can't take a client any more"))]
     AllInstancesBroken,
     /// Without the I/O thread, nothing can be read, written or accepted any more.
-    #[error("the pipe's I/O thread has ended")]
+    #[cfg_attr(windows, error("the pipe's I/O thread has ended"))]
+    #[cfg_attr(not(windows), error("the admin socket can't be used any more"))]
     IoThreadDead,
 }
 
@@ -260,7 +319,8 @@ pub enum AcceptError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectError {
     /// No such pipe (the daemon isn't running), or it can't be opened.
-    #[error("the daemon can't be reached (Windows error {0})")]
+    #[cfg_attr(windows, error("the daemon can't be reached (Windows error {0})"))]
+    #[cfg_attr(not(windows), error("the daemon can't be reached (error {0})"))]
     Unreachable(u32),
     /// The pipe exists, but every instance was in use until the deadline.
     #[error("the daemon is busy")]
@@ -276,7 +336,11 @@ pub enum ConnectError {
     #[error("too many earlier connection attempts are stuck")]
     TooManyAttempts,
     /// The thread that opens the pipe couldn't be created, or ended without a result.
-    #[error("the connection attempt couldn't run (Windows error {0})")]
+    #[cfg_attr(
+        windows,
+        error("the connection attempt couldn't run (Windows error {0})")
+    )]
+    #[cfg_attr(not(windows), error("the connection attempt couldn't run (error {0})"))]
     Thread(u32),
     #[error("not supported on this platform")]
     Unsupported,
@@ -286,13 +350,19 @@ pub enum ConnectError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum UntrustedReason {
     /// The pipe belongs to another account.
-    #[error("the pipe belongs to another account")]
+    #[cfg_attr(windows, error("the pipe belongs to another account"))]
+    #[cfg_attr(
+        not(windows),
+        error("the socket or its server belongs to another account")
+    )]
     WrongOwner,
     /// The owner can't be read, so it can't be checked.
-    #[error("the pipe owner can't be read (Windows error {0})")]
+    #[cfg_attr(windows, error("the pipe owner can't be read (Windows error {0})"))]
+    #[cfg_attr(not(windows), error("the server's account can't be read (error {0})"))]
     OwnerUnreadable(u32),
     /// The pipe exists but refuses us. Our own daemon lets its user in.
-    #[error("the pipe refuses this user")]
+    #[cfg_attr(windows, error("the pipe refuses this user"))]
+    #[cfg_attr(not(windows), error("the socket refuses this user"))]
     AccessDenied,
     /// Linux and macOS: the socket's folder, or the per-user folder above it, isn't private to
     /// this account, so the socket in it could be anyone's. Nothing was opened. Never on Windows.
@@ -316,7 +386,14 @@ pub enum PeerError {
     #[error("more than the first frame was read")]
     ReadTooFar,
     /// The client's token couldn't be opened (this includes Anonymous clients) or read.
-    #[error("the client's identity can't be read: {what} (Windows error {code})")]
+    #[cfg_attr(
+        windows,
+        error("the client's identity can't be read: {what} (Windows error {code})")
+    )]
+    #[cfg_attr(
+        not(windows),
+        error("the client's identity can't be read: {what} (error {code})")
+    )]
     IdentityUnreadable { what: &'static str, code: u32 },
     /// The peer check hadn't finished, or hadn't been looked at, by the first frame's deadline.
     /// **Its result is never used**, even if it passes later. The instance is cleaned up once

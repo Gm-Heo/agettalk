@@ -7,7 +7,8 @@
 //! - [`meta`]     `fstat` results and the permission judgements of design section 2.2 (pure)
 //! - [`dir`]      directory handles: the `/`-down walk without links, `*at` calls on a held
 //!   directory, `flock`, renames that never overwrite, directory `fsync`, local file system check
-//! - [`ids`]      uid/gid of the process and the "no root, no setuid" rule
+//! - [`ids`]      uid/gid of the process and the "no root, no setuid" rule; the uid at the
+//!   other end of a Unix socket
 //! - [`netif`]    addresses of interfaces that are up (`getifaddrs`)
 //! - [`process`]  leaving the process without `atexit` handlers (`_exit`)
 //! - [`signals`]  `SIGTERM` and `SIGHUP` handed to a thread through a self-pipe, never blocked

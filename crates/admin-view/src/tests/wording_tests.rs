@@ -528,6 +528,37 @@ fn no_text_says_failed() {
     }
 }
 
+/// Linux and macOS (unix-bridge.md S8, W28): no text names Windows or its folders. The Windows
+/// texts themselves are unchanged (`cfg(windows)` constants).
+#[cfg(not(windows))]
+#[test]
+fn texts_on_linux_and_macos_never_say_windows() {
+    let mut texts = all_texts();
+    texts.extend(text::LAN_WARNING.map(str::to_owned));
+    texts.extend(text::LAN_DIALOG_WARNING.map(str::to_owned));
+    texts.extend(
+        [
+            text::NETWORK_FIREWALL_NOTE,
+            text::NO_TARGET_DATA_DIR,
+            text::START_ELEVATION,
+            text::LOGOFF_NOTE,
+        ]
+        .map(str::to_owned),
+    );
+    texts.push(text::start_failed(Some(13)));
+    texts.push(text::network_running_line(
+        &bridge_admin::proto::NetworkRunning::BindFailed(bridge_admin::proto::Empty {}),
+        18443,
+        18444,
+    ));
+    for t in &texts {
+        assert!(
+            !t.contains("Windows") && !t.contains("LOCALAPPDATA") && !t.contains("오류 740"),
+            "{t:?}"
+        );
+    }
+}
+
 #[test]
 fn exit_code_table() {
     use DaemonExit as D;

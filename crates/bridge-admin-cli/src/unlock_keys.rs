@@ -70,6 +70,14 @@ pub fn run(dir: &Path, process: &AllowedProcess, console: &mut dyn Console) -> C
     code
 }
 
+/// `status` while a Bridge of this data directory waits for the passphrase: it serves nothing
+/// yet, and its admin channel isn't open (code 4: the state can't be read).
+pub const WAITING_STATUS: [&str; 3] = [
+    "상태: 키 파일 비밀번호 대기 중. Bridge가 시작됐지만 키를 풀기 전이라 아직 아무 연결도 받지 않고, 관리 채널도 열리지 않았습니다.",
+    "비밀번호 보내기: agettalk-admin unlock-keys (같은 계정, 같은 --data-dir, 터미널에서 입력)",
+    "기다리는 동안에는 저장소·네트워크를 열지 않습니다. 그만두려면 Bridge를 실행한 터미널에서 Ctrl+C를 누르거나 SIGTERM을 보내세요.",
+];
+
 const NOT_WAITING: &str = "이 데이터 폴더의 비밀번호를 기다리는 Bridge가 없습니다(이미 풀렸거나, 실행 중이 아니거나, 다른 --data-dir). 아무것도 보내지 않았습니다.";
 
 /// The code and the text of a result.

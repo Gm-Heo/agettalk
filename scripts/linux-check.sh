@@ -9,7 +9,8 @@
 #   scripts/linux-check.sh cross-account        admin socket tests across two accounts (uid 1000
 #                                               and 1001); the container starts as root for it
 #   scripts/linux-check.sh e2e                  the Linux locked start end to end (S7): init-key,
-#                                               unlock-keys, status, SIGTERM; test folders only
+#                                               unlock-keys, status, SIGTERM, and the CLI's owner
+#                                               operations (S8); test folders only, no ports
 #   scripts/linux-check.sh --rebuild ...        rebuild the image first
 #
 # Source: mounted read-only at /src. Cargo registry and build output: the named volumes

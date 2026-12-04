@@ -79,6 +79,7 @@ pub fn needs_console(cmd: &Cmd) -> bool {
             | Cmd::Shutdown { force: true }
             | Cmd::Abandon
     ) || crate::config_run::needs_console(cmd)
+        || crate::settings_run::needs_console(cmd)
 }
 
 /// Runs one command. `Help` is handled by the caller.
@@ -108,7 +109,9 @@ pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>) -> Code {
         | Cmd::Key(_)
         | Cmd::HostKey(_)
         | Cmd::ApprovalKey(_)
-        | Cmd::Room(_) => {}
+        | Cmd::Room(_)
+        | Cmd::Network(_)
+        | Cmd::Permission { .. } => {}
         // `program` handles it before any admin target exists.
         #[cfg(target_os = "linux")]
         Cmd::UnlockKeys => return Code::Usage,
@@ -130,6 +133,7 @@ pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>) -> Code {
         Cmd::Profile(_) | Cmd::Key(_) | Cmd::HostKey(_) | Cmd::ApprovalKey(_) | Cmd::Room(_) => {
             crate::config_run::run(cmd, ctx, s).await
         }
+        Cmd::Network(_) | Cmd::Permission { .. } => crate::settings_run::run(cmd, ctx, s).await,
         Cmd::Help | Cmd::Status | Cmd::Lock | Cmd::Stop => Code::Done,
         #[cfg(target_os = "linux")]
         Cmd::UnlockKeys => Code::Usage,
@@ -174,7 +178,7 @@ fn last_state(reply: Reply) -> Result<LastState, Shown> {
     })
 }
 
-async fn state(s: &mut Session) -> Result<LastState, Shown> {
+pub(crate) async fn state(s: &mut Session) -> Result<LastState, Shown> {
     let reply = read_snapshot(s).await?;
     last_state(reply)
 }

@@ -50,6 +50,14 @@ use crate::status::{BlockerLine, LockLine, LockSaveLine, ModeLine, UnsavedLine};
 // ---------------------------------------------------------------------------------------------
 
 /// The order for every advice that involves a restart (section 6).
+#[cfg(not(windows))]
+pub const RESTART_STEPS: [&str; 3] = [
+    "① 먼저 PC의 네트워크 연결을 끊으세요.",
+    "② ‘종료’ 화면(agettalk-admin status)에서 저장 안 된 차단·폐기를 확인하세요.",
+    "③ 그다음 Bridge를 정상 종료(agettalk-admin shutdown)하고 다시 시작하세요. kill -KILL 등으로 강제로 끝내지 마세요.",
+];
+/// The order for every advice that involves a restart (section 6).
+#[cfg(windows)]
 pub const RESTART_STEPS: [&str; 3] = [
     "① 먼저 PC의 네트워크 연결을 끊으세요.",
     "② ‘종료’ 화면에서 저장 안 된 차단·폐기를 확인하세요.",
@@ -57,6 +65,16 @@ pub const RESTART_STEPS: [&str; 3] = [
 ];
 
 /// "저장이 멈춘 경우" of RECOVERY.md, in short. The network always comes first.
+#[cfg(not(windows))]
+pub const SAVING_STOPPED_STEPS: [&str; 5] = [
+    "1. 아무것도 종료하거나 다시 시작하기 전에 PC의 네트워크를 끊으세요(Wi-Fi 끄기, 랜선 뽑기). 실행 중인 CLI는 계속 동작할 수 있습니다. 네트워크를 끊어도 차단·폐기가 저장되지는 않습니다.",
+    "2. 저장되지 않은 항목(차단, 폐기한 기기 ID)을 적어 두세요. 영구 오류가 아니면 원인(디스크 공간 등)을 해결한 뒤 Bridge를 켜 둔 채 같은 차단·폐기를 다시 하세요.",
+    "3. 다시 시작해도 원인이 해결되거나 저장되지 않은 변경이 돌아오지는 않습니다. kill -KILL, 터미널 닫기, 로그아웃, 시스템 종료는 해결 방법이 아닙니다.",
+    "4. Bridge가 끝났다면 네트워크를 끊은 채 다시 시작하세요. 시작이 거부되면 폴더를 그대로 두고 `agettalk-bridge recover`로 원인과 선택지를 확인하세요.",
+    "5. 시작되면 네트워크를 연결하기 전에 기기 목록과 긴급 차단 상태를 확인하세요. 풀렸거나 다시 나타났으면 다시 차단·폐기하고 저장됐는지 확인하세요.",
+];
+/// "저장이 멈춘 경우" of RECOVERY.md, in short. The network always comes first.
+#[cfg(windows)]
 pub const SAVING_STOPPED_STEPS: [&str; 5] = [
     "1. 아무것도 종료하거나 다시 시작하기 전에 PC의 네트워크를 끊으세요(Wi-Fi 끄기, 랜선 뽑기). 실행 중인 CLI는 계속 동작할 수 있습니다. 네트워크를 끊어도 차단·폐기가 저장되지는 않습니다.",
     "2. 저장되지 않은 항목(차단, 폐기한 기기 ID)을 적어 두세요. 영구 오류가 아니면 원인(디스크 공간 등)을 해결한 뒤 Bridge를 켜 둔 채 같은 차단·폐기를 다시 하세요.",
@@ -76,8 +94,12 @@ pub const RESTARTED_BANNER: &str =
     "Bridge가 다시 시작되었습니다. 이전 실행의 결과는 확인할 수 없습니다.";
 pub const CLOSE_WINDOW: &str =
     "이 창을 닫아도 Bridge는 계속 실행됩니다. 끝내려면 ‘Bridge 종료’를 선택하세요.";
+#[cfg(windows)]
 pub const LOGOFF_NOTE: &str =
     "로그오프하거나 Windows를 끄기 전에 ‘Bridge 종료’로 끝내고 저장을 확인하세요.";
+#[cfg(not(windows))]
+pub const LOGOFF_NOTE: &str =
+    "로그아웃하거나 시스템을 끄기 전에 ‘Bridge 종료’로 끝내고 저장을 확인하세요.";
 pub const NOT_YET_AVAILABLE: &str = "아직 제공되지 않음";
 pub const UNKNOWN: &str = "알 수 없음";
 
@@ -271,7 +293,14 @@ pub fn lock_not_sent_here(reason: &str) -> String {
 /// Why this GUI can't make a pipe target, so that nothing, not even a lock, is sent.
 pub const NO_TARGET_PROCESS: &str =
     "이 프로그램이 관리 채널을 쓸 수 없는 방식으로 실행되었습니다(예: 관리자 권한)";
+#[cfg(windows)]
 pub const NO_TARGET_DATA_DIR: &str = "데이터 폴더(%LOCALAPPDATA%\\AGETTALK)를 알 수 없습니다";
+#[cfg(target_os = "macos")]
+pub const NO_TARGET_DATA_DIR: &str =
+    "데이터 폴더(~/Library/Application Support/AGETTALK)를 알 수 없습니다";
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const NO_TARGET_DATA_DIR: &str =
+    "데이터 폴더($XDG_DATA_HOME/agettalk, 기본 ~/.local/share/agettalk)를 알 수 없습니다";
 
 pub fn frozen_persistence(p: FrozenPersistence) -> &'static str {
     match p {
@@ -2256,7 +2285,10 @@ pub const STILL_STARTING: &str = "Bridge가 15초 안에 연결되지 않았지�
 pub const START_CHILD_ALIVE: &str =
     "이 창이 시작한 Bridge가 아직 실행 중이라 다시 시작하지 않습니다.";
 pub const START_NO_BREAKAWAY: &str = "Bridge를 시작했지만 이 창을 실행한 프로그램의 작업 그룹을 벗어나지 못했습니다. 그 프로그램이 끝나면 Bridge도 함께 끝날 수 있습니다.";
+#[cfg(windows)]
 pub const START_ELEVATION: &str = "Bridge를 시작하지 못했습니다: 관리자 권한을 요구합니다(Windows 오류 740). 관리자 권한으로는 실행하지 않습니다. 설치를 확인하세요. Bridge는 실행되지 않았습니다.";
+#[cfg(not(windows))]
+pub const START_ELEVATION: &str = "Bridge를 시작하지 못했습니다: 관리자 권한을 요구합니다. 관리자 권한으로는 실행하지 않습니다. 설치를 확인하세요. Bridge는 실행되지 않았습니다.";
 pub const START_NO_DATA_DIR: &str = "데이터 폴더를 알 수 없어 Bridge를 시작할 수 없습니다.";
 /// The GUI runs in a way that the admin channel refuses (for example, elevated): a Bridge
 /// started from it would run the same way.
@@ -2274,10 +2306,16 @@ pub fn start_not_found(path: &str) -> String {
     )
 }
 
+/// How an operating system error number is named.
+#[cfg(windows)]
+const OS_ERROR: &str = "Windows 오류";
+#[cfg(not(windows))]
+const OS_ERROR: &str = "시스템 오류";
+
 pub fn start_failed(os_error: Option<i32>) -> String {
     match os_error {
         Some(code) => format!(
-            "Bridge를 시작하지 못했습니다(Windows 오류 {code}). Bridge는 실행되지 않았습니다."
+            "Bridge를 시작하지 못했습니다({OS_ERROR} {code}). Bridge는 실행되지 않았습니다."
         ),
         None => "Bridge를 시작하지 못했습니다. Bridge는 실행되지 않았습니다.".to_owned(),
     }
@@ -2303,8 +2341,12 @@ pub const LAN_WARNING: [&str; 4] = [
     "같은 네트워크 접속을 켜면 Bridge가 이 PC의 사설 주소에서 기다립니다. 같은 공유기에 연결된 다른 기기도 이 포트에 연결을 시도할 수 있습니다.",
     "사설·링크 로컬·루프백 주소에서 온 연결만 받고, 그 밖의 연결은 TLS 전에 끊습니다. 주소마다 연결 수와 빈도를 제한합니다.",
     "외부(인터넷) 접속은 여전히 막혀 있습니다. 공유기에서 포트 포워딩을 열지 마세요.",
-    "다음 시작 때 Windows 방화벽이 agettalk-bridge의 '개인 네트워크' 허용을 물을 수 있습니다. 개인 네트워크만 허용하고 공용 네트워크는 허용하지 마세요.",
+    LAN_FIREWALL,
 ];
+#[cfg(windows)]
+const LAN_FIREWALL: &str = "다음 시작 때 Windows 방화벽이 agettalk-bridge의 '개인 네트워크' 허용을 물을 수 있습니다. 개인 네트워크만 허용하고 공용 네트워크는 허용하지 마세요.";
+#[cfg(not(windows))]
+const LAN_FIREWALL: &str = "이 PC의 방화벽이 켜져 있으면 다음 시작부터 들어오는 연결을 허용해야 할 수 있습니다. 같은 네트워크(사설 주소)에서 오는 연결만 허용하고, 인터넷 쪽에는 열지 마세요.";
 /// The same, short, for the dialog: it must fit the smallest window with its buttons.
 pub const LAN_DIALOG_WARNING: [&str; 2] = [
     "같은 공유기에 연결된 다른 기기도 이 PC의 포트에 연결을 시도할 수 있습니다(사설 주소에서 온 연결만, 주소마다 한도).",
@@ -2394,7 +2436,10 @@ pub fn permission_lines(id: &DeviceId, name: &str, granted: bool) -> Vec<String>
 }
 
 pub const NETWORK_INTRO: &str = "Bridge가 어디에서 휴대폰의 연결을 기다릴지 정합니다. 이 PC에서만 바꿀 수 있고, 바꿀 때마다 감사 기록에 남습니다. 기본은 이 PC 안(127.0.0.1)에서만 받는 것입니다.";
+#[cfg(windows)]
 pub const NETWORK_FIREWALL_NOTE: &str = "같은 네트워크 접속을 켠 뒤 처음 시작하면 Windows 방화벽이 agettalk-bridge를 허용할지 물을 수 있습니다. '개인 네트워크'만 허용하세요. 방화벽이나 공유기 설정은 이 프로그램이 바꾸지 않습니다.";
+#[cfg(not(windows))]
+pub const NETWORK_FIREWALL_NOTE: &str = "같은 네트워크 접속을 켠 뒤에는 이 PC의 방화벽(ufw, firewalld, macOS 방화벽 등)이 서비스·페어링 포트로 들어오는 연결을 막을 수 있습니다. 허용하려면 같은 네트워크(사설 주소)에서 오는 연결만 허용하세요. 방화벽이나 공유기 설정은 이 프로그램이 바꾸지 않습니다.";
 pub const NETWORK_NAT_NOTE: &str = "공유기가 들어오는 연결의 출발 주소를 공유기 자신의 주소로 바꾸면(source NAT), 서로 다른 휴대폰이 한 출발지로 보여 연결 한도를 함께 씁니다.";
 pub const NETWORK_RESTART_NEEDED: &str =
     "저장한 설정이 지금 실행 중인 Bridge와 다릅니다. Bridge를 다시 시작해야 적용됩니다.";
@@ -2428,10 +2473,16 @@ pub fn network_running_line(running: &NetworkRunning, service: u16, pairing: u16
                 .to_owned()
         }
         NetworkRunning::BindFailed(_) => format!(
-            "지금: 저장된 주소·포트를 열지 못해(다른 프로그램이 쓰는 포트, Windows가 막아 둔 포트, 아직 준비되지 않은 주소) 이 PC 안(127.0.0.1)에서만 기본 포트로 받습니다. 서비스 포트 {service}, {pairing}. 다른 포트나 주소를 골라 저장하고 다시 시작하세요"
+            "지금: 저장된 주소·포트를 열지 못해(다른 프로그램이 쓰는 포트, {BLOCKED_PORTS}, 아직 준비되지 않은 주소) 이 PC 안(127.0.0.1)에서만 기본 포트로 받습니다. 서비스 포트 {service}, {pairing}. 다른 포트나 주소를 골라 저장하고 다시 시작하세요"
         ),
     }
 }
+
+/// Ports that the system keeps from programs, in [`network_running_line`].
+#[cfg(windows)]
+const BLOCKED_PORTS: &str = "Windows가 막아 둔 포트";
+#[cfg(not(windows))]
+const BLOCKED_PORTS: &str = "시스템이 막아 둔 포트";
 
 /// Shown when the change turns same-network access off, and on the network screen while the
 /// running Bridge still listens on the network.

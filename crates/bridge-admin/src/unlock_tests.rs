@@ -6,8 +6,12 @@
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use tokio::time::timeout;
+
 use super::*;
 use crate::process_token::check_current_process;
+use crate::transport::UntrustedReason;
+use crate::transport::unix::tests::{LIMIT, cross_dir, me, ms, squatter, wait_for};
 
 /// A data directory path of its own for each test. It need not exist: the name then comes from
 /// the path as written.
@@ -23,8 +27,6 @@ fn data_dir() -> PathBuf {
 fn process() -> AllowedProcess {
     check_current_process().unwrap()
 }
-
-const LIMIT: Duration = Duration::from_secs(5);
 
 #[test]
 fn the_name_depends_on_the_data_directory_only() {
@@ -96,6 +98,25 @@ async fn a_passphrase_goes_to_the_waiting_bridge_and_back() {
     assert!(!is_waiting(&dir, &p));
 }
 
+/// `status`'s check: a socket that nothing listens on (a Bridge killed while it waited) is not
+/// a waiting Bridge, though it is still this account's socket.
+#[tokio::test]
+async fn a_leftover_unlock_socket_is_not_a_waiting_bridge() {
+    let dir = data_dir();
+    let p = process();
+    let listener = UnlockListener::bind(&dir, &p).unwrap();
+    let path = listener.path();
+    assert!(is_waiting(&dir, &p) && is_waiting_now(&dir, &p));
+    drop(listener);
+    assert!(!is_waiting_now(&dir, &p));
+    let leftover = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    drop(leftover);
+    assert!(path.exists());
+    assert!(is_waiting(&dir, &p));
+    assert!(!is_waiting_now(&dir, &p));
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[tokio::test]
 async fn nothing_is_sent_that_breaks_the_length_rule() {
     let dir = data_dir();
@@ -134,6 +155,120 @@ async fn malformed_and_slow_requests_give_no_passphrase() {
         };
         assert_eq!(conn.read_passphrase().await.unwrap_err(), want, "{bytes:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Another account (scripts/linux-check.sh cross-account)
+// ---------------------------------------------------------------------------
+
+/// The data directory both sides name, so that they agree on the socket's name.
+const CROSS_DATA_DIR: &str = "/nonexistent/agettalk-cross-unlock/data";
+
+/// This account (uid 1000). [`cross_account_unlock_other_side`] runs at the same time as uid
+/// 1001. The passphrase never reaches the other account's server, the other account can't reach
+/// this account's waiting Bridge, and a client of the other account on a socket it can reach is
+/// refused before anything is read.
+#[tokio::test]
+async fn cross_account_unlock_owner_side() {
+    let Some(shared) = cross_dir("cross_account_unlock_owner_side") else {
+        return;
+    };
+    let p = process();
+    // 1. A waiting Bridge of this account, in its private runtime folder.
+    let private = UnlockListener::bind(Path::new(CROSS_DATA_DIR), &p).unwrap();
+    std::fs::write(
+        shared.join("unlock-owner-private-path"),
+        private.path().as_os_str().as_bytes(),
+    )
+    .unwrap();
+
+    // 2. One the other account can reach (only here: 0666 in the shared folder). Its client is
+    //    refused, with its uid, before anything is read.
+    let folder = Dir::open_checked(&shared, me()).unwrap();
+    let open = UnlockListener::listen_in(folder, "owner-unlock.sock".into(), me(), 0o666).unwrap();
+    match timeout(LIMIT, open.accept()).await.unwrap().unwrap() {
+        Accepted::Refused(Some(uid)) => assert_ne!(uid, me()),
+        Accepted::Refused(None) => panic!("the other account's uid was not read"),
+        Accepted::Client(_) => panic!("a client of another account was let in"),
+    }
+
+    // 3. The other account's server: the passphrase is not sent, by the socket's owner, and by
+    //    the server's uid on its own.
+    let other = shared.join("other-unlock.sock");
+    wait_for(&other).await;
+    let folder = Dir::open_checked(&shared, me()).unwrap();
+    let end = Instant::now() + LIMIT;
+    let wrong_owner = ConnectError::UntrustedServer(UntrustedReason::WrongOwner);
+    let sent = send_in(
+        &folder,
+        OsStr::new("other-unlock.sock"),
+        me(),
+        b"owner secret",
+        end,
+    )
+    .await;
+    assert_eq!(sent, Err(SendError::Untrusted(wrong_owner)));
+    let stream = UnixStream::connect(&other).await.unwrap();
+    assert_eq!(verify_server(&stream, me()).err(), Some(wrong_owner));
+    drop(stream);
+
+    // 4. Nobody reached the private one.
+    assert!(timeout(ms(300), private.accept()).await.is_err());
+    std::fs::write(shared.join("unlock-owner-done"), b"").unwrap();
+    let result = shared.join("unlock-other-result");
+    wait_for(&result).await;
+    tokio::time::sleep(ms(50)).await;
+    assert_eq!(
+        std::fs::read_to_string(result).unwrap().trim(),
+        "received 0"
+    );
+    drop((open, private));
+}
+
+/// The other account (uid 1001). See [`cross_account_unlock_owner_side`].
+#[tokio::test]
+async fn cross_account_unlock_other_side() {
+    let Some(shared) = cross_dir("cross_account_unlock_other_side") else {
+        return;
+    };
+    assert_ne!(me(), 1000, "run this one as the other account");
+    let counting = squatter(
+        &shared.join("other-unlock.sock"),
+        shared.join("unlock-owner-done"),
+    );
+
+    // The owner's open socket: the request is refused unread, with no answer.
+    let owner = shared.join("owner-unlock.sock");
+    wait_for(&owner).await;
+    let mut stream = UnixStream::connect(&owner).await.unwrap();
+    let mut request = MAGIC.to_vec();
+    request.extend_from_slice(&3u16.to_le_bytes());
+    request.extend_from_slice(b"abc");
+    // A refusal can come before this write (broken pipe) or after it.
+    let _ = stream.write_all(&request).await;
+    let mut reply = Vec::new();
+    let _ = timeout(LIMIT, stream.read_to_end(&mut reply)).await;
+    assert_eq!(reply, Vec::<u8>::new());
+
+    // The owner's waiting Bridge: not the socket, and not through this account's own client,
+    // which may not even open the owner's runtime folder ($XDG_RUNTIME_DIR is the owner's here,
+    // and it is the folder the walk ends at).
+    let path = shared.join("unlock-owner-private-path");
+    wait_for(&path).await;
+    let socket = std::fs::read_to_string(path).unwrap();
+    let e = std::os::unix::net::UnixStream::connect(&socket).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+    let sent = send_passphrase(Path::new(CROSS_DATA_DIR), &process(), b"other", LIMIT).await;
+    let refused = ConnectError::UntrustedServer(UntrustedReason::AccessDenied);
+    assert_eq!(sent, Err(SendError::Untrusted(refused)));
+    assert!(!is_waiting(Path::new(CROSS_DATA_DIR), &process()));
+
+    let received = counting.join().unwrap();
+    std::fs::write(
+        shared.join("unlock-other-result"),
+        format!("received {received}"),
+    )
+    .unwrap();
 }
 
 #[tokio::test(start_paused = true)]

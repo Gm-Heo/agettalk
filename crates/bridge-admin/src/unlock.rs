@@ -13,8 +13,9 @@
 //!   of two data directories don't share one socket. The hash is only a name: a collision could
 //!   only send the passphrase to another waiting Bridge of the same account, which unlocks the
 //!   same key file.
-//! - **Server:** the peer's uid (`SO_PEERCRED`, fixed at `connect`) must be this process's uid
-//!   before a byte is read; anyone else is disconnected unread. Root is another uid.
+//! - **Server:** the peer's uid (`SO_PEERCRED`, fixed at `connect`; `bridge_os::ids::peer_uid`)
+//!   must be this process's uid before a byte is read; anyone else is disconnected unread. Root
+//!   is another uid.
 //! - **Client:** the folder and the socket are checked before connecting, and the server's uid
 //!   (fixed at `listen`) must be this process's uid **before the passphrase is written**.
 //! - Protocol: the client sends `AGTUNL01 | length (u16, little-endian) | passphrase`, 1 to
@@ -30,7 +31,7 @@
 //! try passphrases at the daemon's pace, or read the key file and try offline), or pretend to be
 //! the daemon and receive the passphrase. Design 2.1 A10.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -45,8 +46,8 @@ use zeroize::Zeroizing;
 
 use crate::process_token::AllowedProcess;
 use crate::transport::unix::{
-    SOCKET_MODE, bind_socket, check_socket, folder_refusal, open_folder, os_code, remove_if_same,
-    remove_leftover, runtime_base, verify_server,
+    SOCKET_MODE, bind_socket, check_socket, folder_refusal, open_folder, os_code, peer_uid, probe,
+    remove_if_same, remove_leftover, runtime_base, verify_server,
 };
 use crate::transport::{BindError, ConnectError, FolderProblem};
 
@@ -138,7 +139,13 @@ impl UnlockListener {
         let folder = open_folder(&base, uid, true)?;
         let name = socket_name(data_dir);
         remove_leftover(&folder, &name, uid)?;
-        let (std_listener, socket) = bind_socket(&folder, &name, uid, SOCKET_MODE)?;
+        Self::listen_in(folder, name, uid, SOCKET_MODE)
+    }
+
+    /// Binds in a folder that was checked already (the cross-account test uses a shared folder
+    /// and another mode).
+    fn listen_in(folder: Dir, name: OsString, uid: u32, mode: u32) -> Result<Self, UnlockError> {
+        let (std_listener, socket) = bind_socket(&folder, &name, uid, mode)?;
         let listener = match UnixListener::from_std(std_listener) {
             Ok(l) => l,
             Err(e) => {
@@ -165,11 +172,9 @@ impl UnlockListener {
     pub async fn accept(&self) -> io::Result<Accepted> {
         let (stream, _) = self.listener.accept().await?;
         let started = Instant::now();
-        match stream.peer_cred() {
-            Ok(cred) if cred.uid() == self.uid => {
-                Ok(Accepted::Client(UnlockConn { stream, started }))
-            }
-            Ok(cred) => Ok(Accepted::Refused(Some(cred.uid()))),
+        match peer_uid(&stream) {
+            Ok(uid) if uid == self.uid => Ok(Accepted::Client(UnlockConn { stream, started })),
+            Ok(uid) => Ok(Accepted::Refused(Some(uid))),
             Err(_) => Ok(Accepted::Refused(None)),
         }
     }
@@ -279,15 +284,30 @@ pub async fn send_passphrase(
     }
     let end = Instant::now() + limit;
     let uid = process.user().uid();
-    let untrusted = |e: ConnectError| match e {
-        ConnectError::Unreachable(_) => SendError::NotWaiting,
-        e => SendError::Untrusted(e),
-    };
     let base = runtime_base().map_err(|p| untrusted(folder_refusal(p)))?;
     let folder = open_folder(&base, uid, false).map_err(|p| untrusted(folder_refusal(p)))?;
-    let name = socket_name(data_dir);
-    check_socket(&folder, &name, uid).map_err(untrusted)?;
-    let path = folder.path().join(&name);
+    send_in(&folder, &socket_name(data_dir), uid, pass, end).await
+}
+
+/// A connect error as a send error: nothing listening is "not waiting".
+fn untrusted(e: ConnectError) -> SendError {
+    match e {
+        ConnectError::Unreachable(_) => SendError::NotWaiting,
+        e => SendError::Untrusted(e),
+    }
+}
+
+/// [`send_passphrase`] in a folder that was checked already (the cross-account test uses a shared
+/// folder). `pass` has the right length.
+async fn send_in(
+    folder: &Dir,
+    name: &OsStr,
+    uid: u32,
+    pass: &[u8],
+    end: Instant,
+) -> Result<Reply, SendError> {
+    check_socket(folder, name, uid).map_err(untrusted)?;
+    let path = folder.path().join(name);
     let mut stream = match timeout_at(end, UnixStream::connect(&path)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
@@ -326,6 +346,23 @@ pub fn is_waiting(data_dir: &Path, process: &AllowedProcess) -> bool {
         return false;
     };
     check_socket(&folder, &socket_name(data_dir), uid).is_ok()
+}
+
+/// [`is_waiting`], and something listens on the socket now (a connect that isn't refused), so it
+/// isn't the leftover of a Bridge that was killed while it waited. For `agettalk-admin status`.
+/// The probe connects and closes at once without writing: the waiting Bridge counts that as a
+/// client that sent nothing (no attempt, no pause).
+pub fn is_waiting_now(data_dir: &Path, process: &AllowedProcess) -> bool {
+    let uid = process.user().uid();
+    let Ok(base) = runtime_base() else {
+        return false;
+    };
+    let Ok(folder) = open_folder(&base, uid, false) else {
+        return false;
+    };
+    let name = socket_name(data_dir);
+    check_socket(&folder, &name, uid).is_ok()
+        && probe(&folder.path().join(&name)) == crate::transport::unix::Probe::Live
 }
 
 #[cfg(test)]

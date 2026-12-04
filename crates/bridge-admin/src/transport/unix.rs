@@ -16,13 +16,15 @@
 //! - `<base>` is walked from `/` without following any link (bridge-os `Dir::open_checked`):
 //!   every folder on the way belongs to root or to this account, and nobody else may write in it
 //!   (except a root-owned sticky folder such as `/tmp`). `<base>` itself and `agettalk` must
-//!   belong to this account, with no access at all for group or other. A loose mode is refused,
-//!   never repaired. Both sides check this on every bind and every connection. So **no other
+//!   belong to this account, with no access at all for group or other, and (macOS) no extended
+//!   ACL. A loose mode or an ACL is refused, never repaired. Both sides check this on every bind and every connection. So **no other
 //!   account can reach the socket, or put anything at its name**.
 //! - The socket is made 0600 right after `bind` (not through the process-wide umask, which other
 //!   threads share; the folder keeps everyone else out meanwhile), and checked.
-//! - **Server:** the peer's uid (`SO_PEERCRED` on Linux, `getpeereid` on macOS, through Tokio's
-//!   `peer_cred`) must equal this process's uid, **before the first byte is read**. A refused
+//! - **Server:** the peer's uid (`SO_PEERCRED` on Linux, `getpeereid` on macOS, through
+//!   `bridge_os::ids::peer_uid`; not Tokio's `peer_cred`, which on macOS also asks for the peer's
+//!   process ID and fails once the peer has closed) must equal this process's uid, **before the
+//!   first byte is read**. A refused
 //!   client is disconnected unread. Unix credentials are fixed when the client connects, so the
 //!   race of the Windows pipe (whose bytes were read last) doesn't exist here. Root is another
 //!   uid, so it is refused too. Process IDs are never used.
@@ -53,7 +55,9 @@
 //! At most [`PIPE_INSTANCES`] connections exist at once, peer checks included. Further clients
 //! wait in the kernel's queue until one ends (their connect has already succeeded, so a client
 //! sees a slow reply, not "busy"; it sees [`ConnectError::Busy`] only when that queue is full,
-//! on Linux; macOS refuses the connect then, which the client reports as unreachable).
+//! on Linux; macOS refuses the connect then, which the client reports as unreachable). On Linux
+//! that queue is short ([`LISTEN_BACKLOG`]), so a LockNow never waits behind more than that many
+//! connections: the rest get `Busy` and try again. macOS keeps std's queue (see the constant).
 //! The first frame's deadline starts when the server accepts the connection. The daemon limits
 //! control sessions to [`MAX_CONTROL_CONNECTIONS`](super::MAX_CONTROL_CONNECTIONS) as on Windows,
 //! so the rest stays free for first frames such as LockNow.
@@ -104,6 +108,15 @@ pub(crate) const FOLDER: &str = "agettalk";
 pub(crate) const SOCKET_MODE: u32 = 0o600;
 /// Pause between attempts while the server's queue is full.
 const BUSY_RETRY: Duration = Duration::from_millis(20);
+/// Linux: how many connections may wait in the kernel's queue for a free place (S6 review F1).
+/// std listens with the system's maximum (`SOMAXCONN`, 4096 on current kernels), so a LockNow
+/// could sit behind thousands of idle connections, each holding a place until its first frame's
+/// deadline. With a short queue, further clients see `EAGAIN` at once and try again (`Busy`), so
+/// a LockNow waits behind at most this many. Not on macOS: a full queue refuses the connect there
+/// (`ECONNREFUSED`, reported as unreachable, and indistinguishable from a leftover socket), so it
+/// keeps std's queue (module docs).
+#[cfg(target_os = "linux")]
+pub(crate) const LISTEN_BACKLOG: libc::c_int = 16;
 /// Pause after an `accept` error that can pass (too many open files, a connection that was
 /// aborted before it was accepted).
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -194,11 +207,19 @@ fn violation(v: Violation) -> FolderProblem {
     }
 }
 
+/// Owned by `uid`, no access for group or other, and (macOS) no extended ACL, which grants access
+/// whatever the mode bits say (S6 review F3; Linux has none that matters, see
+/// `bridge_os::dir::has_extended_acl`).
 fn private(dir: &Dir, uid: u32) -> Result<(), FolderProblem> {
     let m = dir
         .meta()
         .map_err(|e| FolderProblem::Os(os_code(&e) as i32))?;
-    meta::check_private_dir(&m, uid).map_err(violation)
+    meta::check_private_dir(&m, uid).map_err(violation)?;
+    match dir.has_extended_acl() {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(FolderProblem::ExtendedAcl),
+        Err(e) => Err(FolderProblem::Os(os_code(&e) as i32)),
+    }
 }
 
 /// Walks `base` from `/` without following links, checks it and its `agettalk` folder (see the
@@ -228,9 +249,9 @@ pub(crate) fn open_folder(base: &Path, uid: u32, create: bool) -> Result<Dir, Fo
 /// that was replaced gets another name.
 #[derive(Debug, Clone)]
 pub struct AdminTarget {
-    base: PathBuf,
-    name: OsString,
-    uid: u32,
+    pub(crate) base: PathBuf,
+    pub(crate) name: OsString,
+    pub(crate) uid: u32,
 }
 
 impl AdminTarget {
@@ -241,7 +262,11 @@ impl AdminTarget {
         Self::in_base(dir, process, base)
     }
 
-    fn in_base(dir: &Path, process: &AllowedProcess, base: PathBuf) -> Result<Self, TargetError> {
+    pub(crate) fn in_base(
+        dir: &Path,
+        process: &AllowedProcess,
+        base: PathBuf,
+    ) -> Result<Self, TargetError> {
         let name = socket_name(dir)?;
         // The NUL needs the last byte.
         if socket_path(&base, &name).as_os_str().len() >= SUN_PATH {
@@ -261,7 +286,7 @@ impl AdminTarget {
 
 /// What happens to a socket that is already at the name.
 #[derive(Debug, PartialEq, Eq)]
-enum Probe {
+pub(crate) enum Probe {
     /// Nothing listens: it is a leftover.
     Refused,
     /// Something listens, or may (the attempt is still going on, or its queue is full).
@@ -293,7 +318,7 @@ fn socket_address(path: &Path) -> Option<(libc::sockaddr_un, libc::socklen_t)> {
 /// Connects to `path` without waiting, and closes again at once. A live server whose queue is
 /// full makes a blocking connect wait forever on Linux, so this sets `O_NONBLOCK` before it
 /// connects. Nothing is written.
-fn probe(path: &Path) -> Probe {
+pub(crate) fn probe(path: &Path) -> Probe {
     let Some((address, len)) = socket_address(path) else {
         return Probe::Failed(libc::ENAMETOOLONG as u32);
     };
@@ -424,6 +449,14 @@ pub(crate) fn bind_socket(
             Err(e) => Err(BindError::Descriptor(dir_code(&e))),
         })
         .and_then(|now| {
+            shorten_queue(&listener)
+                .map_err(|e| BindError::Instance {
+                    index: 0,
+                    code: os_code(&e),
+                })
+                .map(|()| now)
+        })
+        .and_then(|now| {
             listener
                 .set_nonblocking(true)
                 .map_err(|e| BindError::Instance {
@@ -439,6 +472,21 @@ pub(crate) fn bind_socket(
             Err(e)
         }
     }
+}
+
+/// Linux: listens again with [`LISTEN_BACKLOG`]. Linux lets `listen` change the queue's length
+/// of a socket that already listens; connections that are already queued stay. macOS: nothing.
+fn shorten_queue(listener: &std::os::unix::net::UnixListener) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: plain call on a valid, bound and listening socket.
+        if unsafe { libc::listen(listener.as_raw_fd(), LISTEN_BACKLOG) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = listener;
+    Ok(())
 }
 
 /// Removes `name` if it still is the socket `bound`.
@@ -757,15 +805,19 @@ fn evaluate_peer(peer: u32, server: u32) -> Result<(), PeerRefusal> {
     }
 }
 
+/// The uid at the other end of `stream` (`bridge_os::ids::peer_uid`: not Tokio's `peer_cred`,
+/// which on macOS fails once the peer has closed).
+pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    bridge_os::ids::peer_uid(stream.as_fd())
+}
+
 /// The client's uid, as the kernel recorded it when the client connected.
 fn check_peer(stream: &UnixStream, server: u32) -> Result<(), PeerError> {
-    let cred = stream
-        .peer_cred()
-        .map_err(|e| PeerError::IdentityUnreadable {
-            what: "the client's credentials",
-            code: os_code(&e),
-        })?;
-    evaluate_peer(cred.uid(), server).map_err(PeerError::Refused)
+    let uid = peer_uid(stream).map_err(|e| PeerError::IdentityUnreadable {
+        what: "the client's credentials",
+        code: os_code(&e),
+    })?;
+    evaluate_peer(uid, server).map_err(PeerError::Refused)
 }
 
 /// A connected client that hasn't been checked. It can't read, write or reveal anything.
@@ -855,8 +907,8 @@ pub(crate) fn check_socket(folder: &Dir, name: &OsStr, uid: u32) -> Result<(), C
 /// The server's uid, as the kernel recorded it when the server called `listen`, must be this
 /// account's. Nothing has been written yet.
 pub(crate) fn verify_server(stream: &UnixStream, uid: u32) -> Result<(), ConnectError> {
-    let reason = match stream.peer_cred() {
-        Ok(cred) if cred.uid() == uid => return Ok(()),
+    let reason = match peer_uid(stream) {
+        Ok(peer) if peer == uid => return Ok(()),
         Ok(_) => UntrustedReason::WrongOwner,
         Err(e) => UntrustedReason::OwnerUnreadable(os_code(&e)),
     };
@@ -928,4 +980,4 @@ async fn connect_in(
 
 #[cfg(test)]
 #[path = "unix_tests.rs"]
-mod tests;
+pub(crate) mod tests;

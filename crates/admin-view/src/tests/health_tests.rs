@@ -153,7 +153,10 @@ fn warnings_have_network_first_and_never_say_healthy() {
     let network = advice.find("네트워크 연결을 끊으세요").expect(&advice);
     let restart = advice.find("다시 시작하세요").expect(&advice);
     assert!(network < restart, "{advice}");
+    #[cfg(windows)]
     assert!(advice.contains("작업 관리자로 끝내지 마세요"));
+    #[cfg(not(windows))]
+    assert!(advice.contains("강제로 끝내지 마세요"));
     for (i, step) in text::RESTART_STEPS.iter().enumerate() {
         assert!(advice.contains(step), "step {i}");
     }

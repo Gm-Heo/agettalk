@@ -1,0 +1,457 @@
+//! The network settings and the `room.create` permission (unix-bridge.md S8): the GUI's network
+//! screen and the permission buttons of its device list, through the GUI's own dialog
+//! (`admin_view::config::ConfigDialog`): its lines and warnings are printed, and its typed
+//! confirmations are asked in the same order, exactly. Like every change here: **one**
+//! transmission per run, never again automatically.
+//!
+//! The GUI's rules, checked here before anything is sent (the daemon checks the values, the lock
+//! and the device again):
+//! - the values follow the daemon's rules (`NetworkForm::validate`); with same-network access on,
+//!   the address must be one of this PC's private addresses that the Bridge lists now;
+//! - nothing is sent if nothing would change;
+//! - during the emergency lock, same-network access can't be turned on or kept on, and
+//!   `room.create` can't be given;
+//! - after an unclear result of the same kind of change in this daemon run ([`crate::note`]), a
+//!   loosening is refused until a save of it is confirmed or the Bridge restarts. A tightening
+//!   (access off, the permission taken) may always be sent again, and the network dialog then
+//!   counts the listed values as possibly not on disk;
+//! - right before the one transmission, a new state must still allow it: another daemon run, or
+//!   an emergency lock that came on meanwhile, cancels a loosening.
+
+use admin_view::config::{ConfigDialog, ConfigTarget, Expect, NetworkForm, locked};
+use admin_view::convert::ChangeOutcome;
+use admin_view::status::LastState;
+use admin_view::text;
+use bridge_admin::proto::{
+    Command, ConfigSave, DEVICES_PAGE_MAX, Device, DeviceId, DevicesList, Empty, InstanceId,
+    NetworkRunning, NetworkSpec, NetworkView, OkResult, PageLimit, Permission, ReadResult,
+};
+use bridge_admin::transport::{Reply, RequestError, Session};
+
+use crate::args::{Cmd, NetworkChange, NetworkCmd};
+use crate::codes::Code;
+use crate::console;
+use crate::note::{self, Earlier, Tracked};
+use crate::render::{self, Shown};
+use crate::run::{Ctx, T, internal, send_once, state};
+
+/// Typed confirmations that are always needed, so the console is checked before connecting.
+/// Others (keeping same-network access on while its address or a port changes) are found once
+/// the saved settings are read, and the console is checked again then.
+pub fn needs_console(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Network(NetworkCmd::Set(NetworkChange {
+            lan: Some(true),
+            ..
+        })) | Cmd::Permission { granted: true, .. }
+    )
+}
+
+/// Whether the device has `room.create`, as its row shows it.
+pub fn has_room_create(d: &Device) -> bool {
+    d.permissions
+        .as_slice()
+        .iter()
+        .any(|p| p.known() == Some(Permission::RoomCreate))
+}
+
+pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>, s: &mut Session) -> Code {
+    match cmd {
+        Cmd::Network(NetworkCmd::Show) => show(ctx, s).await,
+        Cmd::Network(NetworkCmd::Set(change)) => set(ctx, s, change).await,
+        Cmd::Permission { device, granted } => permission(ctx, s, *device, *granted).await,
+        _ => ctx.show(&internal()),
+    }
+}
+
+const NOTHING_SENT: &str = "아무것도 보내지 않았습니다.";
+
+fn not_run(lines: Vec<String>) -> Shown {
+    let mut lines = lines;
+    lines.push(NOTHING_SENT.to_owned());
+    Shown::new(Code::NotRun, lines)
+}
+
+// ------------------------------------------------------------------ network
+
+async fn network_view(ctx: &mut Ctx<'_>, s: &mut Session) -> Result<NetworkView, Code> {
+    let reply = match s.request(Command::NetworkGet(Empty {})) {
+        Ok(request) => request.send(T).await,
+        Err(reason) => Err(RequestError::NotSent(reason)),
+    };
+    match reply.map(Reply::into_result) {
+        Ok(ReadResult::Answered(OkResult::Network(view))) => Ok(view),
+        Ok(ReadResult::Answered(other)) => Err(ctx.show(&render::unexpected(&other))),
+        Ok(ReadResult::NoAnswer(_)) => Err(ctx.show(&Shown::one(
+            Code::Unconfirmed,
+            "네트워크 설정의 응답을 이해하지 못했습니다.",
+        ))),
+        Err(e) => Err(ctx.show(&render::read_error("네트워크 설정", &e))),
+    }
+}
+
+fn saved_lines(s: &NetworkSpec) -> Vec<String> {
+    let name = s
+        .server_name
+        .as_ref()
+        .map_or_else(|| "(기본 이름)".to_owned(), |n| text::safe_name(n.as_str()));
+    let address = s
+        .lan_address
+        .as_ref()
+        .map_or_else(|| "(없음)".to_owned(), |a| text::safe_name(a.as_str()));
+    vec![
+        "저장된 설정 (Bridge를 다시 시작하면 적용):".to_owned(),
+        format!("  서버 이름: {name}"),
+        format!(
+            "  같은 네트워크 접속: {}",
+            if s.lan_access { "켬" } else { "끔" }
+        ),
+        format!("  사설 주소: {address}"),
+        format!("  서비스 포트: {}", s.service_port),
+        format!("  페어링 포트: {}", s.pairing_port),
+    ]
+}
+
+/// This PC's private addresses, to pick with `--address`, and a saved one that it lacks.
+fn candidate_lines(view: &NetworkView) -> Vec<String> {
+    let candidates = view.candidates.as_slice();
+    let mut lines = Vec::new();
+    if candidates.is_empty() {
+        lines.push(text::NETWORK_NO_CANDIDATES.to_owned());
+    } else {
+        lines.push("이 PC의 사설 주소 (--address로 고름):".to_owned());
+        lines.extend(
+            candidates
+                .iter()
+                .map(|a| format!("  {}", text::safe_name(a.as_str()))),
+        );
+    }
+    if let Some(saved) = &view.saved.lan_address
+        && !candidates.contains(saved)
+    {
+        lines.push(format!(
+            "  {} (저장된 주소, 지금 이 PC에 없음)",
+            text::safe_name(saved.as_str())
+        ));
+    }
+    lines
+}
+
+/// The running line, red flags and an unclear newest save, as on top of the GUI's screen.
+fn running_lines(view: &NetworkView, earlier: &Earlier) -> Vec<String> {
+    let mut lines = vec![text::network_running_line(
+        &view.running,
+        view.service_port,
+        view.pairing_port,
+    )];
+    if view.restart_needed {
+        lines.push(text::NETWORK_RESTART_NEEDED.to_owned());
+    }
+    match earlier {
+        Earlier::Unclear(_) if earlier.has(Tracked::Network) => {
+            lines.push(format!("▲ {}", text::NETWORK_SAVE_UNCLEAR));
+        }
+        Earlier::Unclear(_) => {}
+        Earlier::Unreadable(why) => lines.push(format!("▲ {why}")),
+    }
+    lines
+}
+
+async fn show(ctx: &mut Ctx<'_>, s: &mut Session) -> Code {
+    let view = match network_view(ctx, s).await {
+        Ok(view) => view,
+        Err(code) => return code,
+    };
+    let earlier = note::read(ctx.target, s.hello().instance_id);
+    let mut lines = vec![text::NETWORK_INTRO.to_owned()];
+    lines.extend(running_lines(&view, &earlier));
+    lines.extend(saved_lines(&view.saved));
+    lines.extend(candidate_lines(&view));
+    if view.saved.lan_access {
+        lines.extend(text::LAN_WARNING.iter().map(|l| format!("▲ {l}")));
+    } else if matches!(view.running, NetworkRunning::Lan(_)) {
+        lines.extend(text::LAN_OFF_WARNING.iter().map(|l| format!("▲ {l}")));
+    }
+    lines.push(text::NETWORK_FIREWALL_NOTE.to_owned());
+    lines.push(text::NETWORK_NAT_NOTE.to_owned());
+    lines.push(text::NETWORK_RESTART_NOTE.to_owned());
+    lines.push("바꾸려면: agettalk-admin network set --lan on|off --address <주소> ...".to_owned());
+    ctx.show(&Shown::new(Code::Done, lines))
+}
+
+/// The form filled from the saved settings, with the changes on top.
+pub fn changed_form(saved: &NetworkSpec, change: &NetworkChange) -> NetworkForm {
+    let mut form = NetworkForm::from_saved(saved);
+    if let Some(on) = change.lan {
+        form.lan_access = on;
+    }
+    if let Some(a) = &change.address {
+        form.lan_address = Some(a.clone());
+    }
+    if let Some(p) = &change.service_port {
+        form.service_port = p.clone();
+    }
+    if let Some(p) = &change.pairing_port {
+        form.pairing_port = p.clone();
+    }
+    if let Some(name) = &change.name {
+        form.server_name = name.clone().unwrap_or_default();
+    }
+    form
+}
+
+async fn set(ctx: &mut Ctx<'_>, s: &mut Session, change: &NetworkChange) -> Code {
+    let view = match network_view(ctx, s).await {
+        Ok(view) => view,
+        Err(code) => return code,
+    };
+    let last = match state(s).await {
+        Ok(last) => last,
+        Err(why) => return ctx.show(&why),
+    };
+    let run = s.hello().instance_id;
+    let earlier = note::read(ctx.target, run);
+    let unclear = earlier.has(Tracked::Network);
+    for line in running_lines(&view, &earlier) {
+        ctx.print(&line);
+    }
+    let form = changed_form(&view.saved, change);
+    let target = match ConfigTarget::network_set(&form, &view, Some(run)) {
+        Ok(target) => target,
+        Err(problem) => {
+            let mut lines = vec![format!("▲ {problem}")];
+            lines.extend(candidate_lines(&view));
+            lines.push(NOTHING_SENT.to_owned());
+            return ctx.show(&Shown::new(Code::Usage, lines));
+        }
+    };
+    // After an unclear save, the listed values may not be on disk: saving with access off is
+    // sent again even if they look the same.
+    let unchanged =
+        form.validate(&view).ok().as_ref() == Some(&view.saved) && !(unclear && !form.lan_access);
+    if unchanged {
+        return ctx.show(&not_run(vec![text::NETWORK_FORM_UNCHANGED.to_owned()]));
+    }
+    if form.lan_access && locked(&last) {
+        return ctx.show(&not_run(vec![
+            "긴급 차단 중에는 같은 네트워크 접속을 켜거나 켜 둔 채 저장할 수 없습니다. 끄는 저장은 할 수 있습니다."
+                .to_owned(),
+        ]));
+    }
+    if form.lan_access && earlier.blocks(true) {
+        return ctx.show(&not_run(vec![
+            "마지막 네트워크 설정 저장의 결과를 확인하지 못해, 같은 네트워크 접속을 켜거나 켜 둔 채 바꾸는 저장은 보내지 않습니다. 먼저 --lan off로 다시 저장해 결과를 확인하거나, Bridge를 다시 시작한 뒤 하세요."
+                .to_owned(),
+        ]));
+    }
+    let target = if unclear {
+        target.saved_unclear()
+    } else {
+        target
+    };
+    confirm_and_send(ctx, s, &last, target, (run, Tracked::Network)).await
+}
+
+// ------------------------------------------------------------------ room.create
+
+/// One device as the device list shows it, read page by page (reads only). `None`: not listed.
+async fn find_device(
+    ctx: &mut Ctx<'_>,
+    s: &mut Session,
+    id: DeviceId,
+) -> Result<Option<Device>, Code> {
+    let Ok(limit) = PageLimit::<DEVICES_PAGE_MAX>::new(DEVICES_PAGE_MAX) else {
+        return Err(ctx.show(&internal()));
+    };
+    let mut after = None;
+    // Pages always move forward; this only bounds a list that keeps changing.
+    for _ in 0..1_000 {
+        let reply = match s.request(Command::DevicesList(DevicesList { after, limit })) {
+            Ok(request) => request.send(T).await,
+            Err(reason) => Err(RequestError::NotSent(reason)),
+        };
+        let page = match reply.map(Reply::into_result) {
+            Ok(ReadResult::Answered(OkResult::Devices(page))) => page,
+            Ok(ReadResult::Answered(other)) => return Err(ctx.show(&render::unexpected(&other))),
+            Ok(ReadResult::NoAnswer(_)) => {
+                return Err(ctx.show(&Shown::one(
+                    Code::Unconfirmed,
+                    "기기 목록의 응답을 이해하지 못했습니다.",
+                )));
+            }
+            Err(e) => return Err(ctx.show(&render::read_error("기기 목록", &e))),
+        };
+        if page.check_follows(after).is_err() {
+            return Err(ctx.show(&Shown::one(Code::Unconfirmed, text::DEVICES_OUT_OF_ORDER)));
+        }
+        let items = page.items.as_slice();
+        if let Some(d) = items.iter().find(|d| d.device_id == id) {
+            return Ok(Some(d.clone()));
+        }
+        // Sorted by ID: it isn't in the rest either.
+        if items.last().is_some_and(|d| d.device_id > id) {
+            return Ok(None);
+        }
+        match page.next_after {
+            Some(next) => after = Some(next),
+            None => return Ok(None),
+        }
+    }
+    Err(ctx.show(&Shown::one(
+        Code::Unconfirmed,
+        "기기 목록이 계속 바뀌어 끝까지 읽지 못했습니다. 다시 실행하세요.",
+    )))
+}
+
+async fn permission(ctx: &mut Ctx<'_>, s: &mut Session, id: DeviceId, granted: bool) -> Code {
+    let device = match find_device(ctx, s, id).await {
+        Ok(Some(device)) => device,
+        Ok(None) => {
+            return ctx.show(&not_run(vec![format!("기기 목록에 {id} 기기가 없습니다.")]));
+        }
+        Err(code) => return code,
+    };
+    let last = match state(s).await {
+        Ok(last) => last,
+        Err(why) => return ctx.show(&why),
+    };
+    let run = s.hello().instance_id;
+    let earlier = note::read(ctx.target, run);
+    let has = has_room_create(&device);
+    let unclear = earlier.has(Tracked::Permission(id));
+    ctx.print(&format!(
+        "{} {} ({id})",
+        text::PHONE_NAME_LABEL,
+        text::device_name(device.name.as_ref().map(|n| n.as_str()))
+    ));
+    ctx.print(text::room_create_line(has));
+    if let Earlier::Unreadable(why) = &earlier {
+        ctx.print(&format!("▲ {why}"));
+    } else if unclear {
+        ctx.print(&format!("▲ {}", text::PERMISSION_UNCLEAR));
+    }
+    if granted && has {
+        return ctx.show(&not_run(vec![
+            "이 기기에는 이미 방 만들기 권한이 있습니다.".to_owned(),
+        ]));
+    }
+    // Taking it again is offered only after an unclear change: it may come back at a restart.
+    if !granted && !has && !unclear {
+        return ctx.show(&not_run(vec![
+            "이 기기에는 방 만들기 권한이 없습니다.".to_owned(),
+        ]));
+    }
+    if granted && locked(&last) {
+        return ctx.show(&not_run(vec![
+            "긴급 차단 중에는 방 만들기 권한을 줄 수 없습니다. 빼기는 할 수 있습니다.".to_owned(),
+        ]));
+    }
+    if granted && earlier.blocks(false) {
+        return ctx.show(&not_run(vec![
+            "결과를 확인하지 못한 방 만들기 권한 변경이 있어, 권한을 주는 변경은 보내지 않습니다. 먼저 그 기기의 권한 빼기를 다시 보내 결과를 확인하거나, Bridge를 다시 시작한 뒤 하세요."
+                .to_owned(),
+        ]));
+    }
+    let Some(target) = ConfigTarget::permission_set(&device, granted, Some(run)) else {
+        return ctx.show(&not_run(vec![
+            "폐기된 기기의 권한은 바꿀 수 없습니다.".to_owned(),
+        ]));
+    };
+    confirm_and_send(ctx, s, &last, target, (run, Tracked::Permission(id))).await
+}
+
+// ------------------------------------------------------------------ the dialog
+
+/// The dialog's lines and warnings, its typed confirmations, a new state that still allows it,
+/// then the one transmission, and what it means for the note of unclear results.
+async fn confirm_and_send(
+    ctx: &mut Ctx<'_>,
+    s: &mut Session,
+    last: &LastState,
+    target: ConfigTarget,
+    (run, tracked): (InstanceId, Tracked),
+) -> Code {
+    let Some(mut dialog) = ConfigDialog::open(last, target) else {
+        return ctx.show(&internal());
+    };
+    ctx.print(&format!("[{}]", dialog.title()));
+    for line in dialog.lines() {
+        ctx.print(&line);
+    }
+    for line in dialog.warnings() {
+        ctx.print(&format!("▲ {line}"));
+    }
+    for (i, prompt) in dialog.prompts().iter().enumerate() {
+        let Expect::Exact(expected) = &prompt.expect else {
+            return ctx.show(&internal());
+        };
+        let question = format!("{}: {expected}\n>", prompt.label);
+        if let Err(code) = console::confirm_text(ctx.console, &question, expected) {
+            return code;
+        }
+        dialog.set_typed(i, expected);
+    }
+    // Right before the transmission: a new state of the same run that still allows it.
+    if !s.is_open() {
+        match ctx.open().await {
+            Ok(new) => *s = new,
+            Err(shown) => return ctx.show(&shown),
+        }
+    }
+    let fresh = match state(s).await {
+        Ok(fresh) => fresh,
+        Err(why) => return ctx.show(&why),
+    };
+    if dialog.still_valid(&fresh).is_err() {
+        return ctx.show(&not_run(vec![
+            "그사이 상태가 바뀌었습니다(Bridge가 다시 시작했거나 긴급 차단이 켜짐). 다시 실행해 새 상태를 확인하세요."
+                .to_owned(),
+        ]));
+    }
+    let Some(change) = dialog.confirm() else {
+        return ctx.show(&internal());
+    };
+    let outcome = send_once(s, change.into_command()).await.0;
+    // As the GUI's model: confirmed on disk clears it, refused changes nothing, anything else
+    // may be on disk or not.
+    let noted = match &outcome {
+        ChangeOutcome::Answered {
+            ok: OkResult::ConfigSaved(_),
+            ..
+        } => note::clear(ctx.target, run, tracked),
+        ChangeOutcome::NotSent(_) | ChangeOutcome::NotRun(_) => Ok(()),
+        _ => note::mark(ctx.target, run, tracked),
+    };
+    let shown = match &outcome {
+        ChangeOutcome::Answered {
+            ok: ok @ OkResult::ConfigSaved(c),
+            ..
+        } => {
+            let code = if c.save == ConfigSave::Saved {
+                Code::Done
+            } else {
+                Code::AppliedUnsaved
+            };
+            Shown::one(code, text::ok_result(ok))
+        }
+        ChangeOutcome::Answered { ok, .. } => render::unexpected(ok),
+        other => {
+            let mut shown = render::change_not_answered(other);
+            if !matches!(other, ChangeOutcome::NotSent(_) | ChangeOutcome::NotRun(_)) {
+                shown.lines.push(match tracked {
+                    Tracked::Network => text::NETWORK_SAVE_UNCLEAR.to_owned(),
+                    Tracked::Permission(_) => text::PERMISSION_UNCLEAR.to_owned(),
+                });
+            }
+            shown
+        }
+    };
+    let code = ctx.show(&shown);
+    if let Err(why) = noted {
+        ctx.print(&format!(
+            "▲ {why}. 다음 실행은 이 결과를 모를 수 있습니다: 결과를 확인하기 전에는 같은 네트워크 접속을 켜거나 권한을 주지 마세요."
+        ));
+    }
+    code
+}

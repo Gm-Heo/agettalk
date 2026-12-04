@@ -144,6 +144,8 @@ pub mod paths;
 pub mod process_token;
 pub mod proto;
 pub mod transport;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod unclear;
 #[cfg(target_os = "linux")]
 pub mod unlock;
 
