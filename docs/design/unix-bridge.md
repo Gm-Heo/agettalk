@@ -243,6 +243,7 @@
 - `record.rs`의 `reg::Key`/`Value` 사용을 `SlotBackend` trait 뒤로 옮깁니다. 동작 변화 0이 목표입니다.
 - 테스트: 기존 `record/tests.rs`, `store/tests.rs`, `recover_tests`, `bridge-daemon` 기록 관련 테스트가 전부 그대로 통과해야 합니다. 변경 전후 diff를 리뷰어가 따로 검토합니다.
 - [여기] Windows에서 bridge-storage와 bridge-daemon 테스트.
+- 구현 메모(2026-12-04): `record.rs`의 `SlotBackend` trait(`locate`(경로 따라가며 링크·권한 검사, 필요하면 생성), `flush_slots`, `read`, `stored`(값 종류 판정. Windows는 REG_BINARY가 아니면 `OtherType`), `write`, `remove`, `holds_only_slots`, `display_name`, 상수 `ABSENT`·`GONE`)과 `type Backend = reg::Key`. `reg` 모듈은 내용 그대로 `record/reg.rs`로 옮겼습니다. fault 검사와 호출 순서, `decide`/`decode`/`forget_order`는 `record.rs`에 그대로 있습니다. `record`는 아직 Windows 전용입니다(`Sid`, `RecordRoot`, `acl` 의존). S5에서 `locate`의 사용자 인자와 `RecordRoot`(W9)를 플랫폼별로 나눕니다.
 
 **S5. Unix 파일 슬롯 백엔드, Unix store 열기, recover** (senior)
 - 파일: `record_unix.rs`(또는 `record/files.rs`), `store.rs`, `test_support`, `daemon recover.rs`와 `main.rs:16, 1143`.
