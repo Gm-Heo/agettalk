@@ -614,6 +614,23 @@ fn a_store_without_a_record_is_accepted_only_at_generation_1() {
     assert_refused_unchanged(&d, is_review);
 }
 
+/// Linux and macOS (`no_second_first_record`, S5 review f): a generation 1 store with the marker
+/// whose record is there but unreadable is a review too (`NoReadableRecord`), never a new record
+/// over the damaged one. Without the marker it gets its record, as on Windows.
+#[cfg(not(windows))]
+#[test]
+fn a_damaged_record_at_generation_1_is_a_review_once_the_marker_is_there() {
+    let d = TestDir::new();
+    drop(open(&d.0));
+    plant_record(&d.0, &record_root(&d.0), 0, b"torn");
+    let e = assert_refused_unchanged(&d, is_review);
+    let reason = crate::record::ReviewReason::NoReadableRecord.to_string();
+    assert!(e.to_string().contains(&reason), "{e}");
+    fs::remove_file(d.0.join(MARKER_FILE)).unwrap();
+    let (_s, l) = open(&d.0);
+    assert!(!l.first_run && d.0.join(MARKER_FILE).exists());
+}
+
 /// A copied or moved directory has no record at its new path, and one that was deleted has a
 /// record but no store. Neither may be used, and a first run needs a place that has neither.
 #[test]

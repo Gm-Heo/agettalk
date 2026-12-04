@@ -141,7 +141,7 @@ impl Table {
         let _ = self.stored.ended(id, now);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(super) fn is_done(&self, id: RequestId) -> Option<bool> {
         self.ops.get(&id).map(|r| r.done.is_some())
     }

@@ -226,6 +226,13 @@ pub enum OpenError {
         error("the folder for the rollback records is missing or not valid: '{0}'")
     )]
     RecordRoot(String),
+    /// Linux and macOS: the record root is the data directory or inside it. Refused before
+    /// anything is touched.
+    #[error(
+        "the folder for the rollback records ('{0}') is the data directory or inside it. It must \
+         be outside, so that a copy of the data directory can never bring its own record back"
+    )]
+    RecordRootInside(String),
     /// No saved data and no record value was changed, unless it says that something may not be
     /// saved. Like any refused start, it may have created folders and the lock file, and flushed
     /// the record. This never means that the record or the store is missing.
@@ -391,6 +398,7 @@ impl OpenError {
             | Self::InUse(_)
             | Self::UnsafeDirectory(_)
             | Self::RecordRoot(_)
+            | Self::RecordRootInside(_)
             | Self::Record(_)
             | Self::RecordRefused(_)
             | Self::ReviewRequired(_)
@@ -508,6 +516,36 @@ fn no_second_first_record(decision: Decision, marker: bool, record: &RecordStore
         }
         other => other,
     }
+}
+
+/// Linux and macOS: the record root must not be the data directory or inside it (a copy of the
+/// directory would carry its record along). Both paths are walked without links later, so their
+/// plain names are compared; macOS compares them without ASCII letter case (a case-insensitive
+/// volume, which is the default; other case or Unicode spellings are not caught here, and the
+/// directory check then refuses the record folder as an unexpected entry anyway). A data
+/// directory that is not a plain absolute path is left to the directory check, which refuses it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn record_root_outside(record_root: &RecordRoot, data: &Path) -> Result<(), OpenError> {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(data) = crate::acl_unix::parse(data) else {
+        return Ok(());
+    };
+    let fold = |name: &std::ffi::OsStr| -> Vec<u8> {
+        let bytes = name.as_bytes();
+        if cfg!(target_os = "macos") {
+            bytes.to_ascii_lowercase()
+        } else {
+            bytes.to_vec()
+        }
+    };
+    let root: Vec<Vec<u8>> = record_root.path().iter().skip(1).map(fold).collect();
+    let data: Vec<Vec<u8>> = data.into_iter().map(fold).collect();
+    if root.starts_with(&data) {
+        return Err(OpenError::RecordRootInside(crate::acl_unix::show(
+            record_root.path(),
+        )));
+    }
+    Ok(())
 }
 
 /// What to do with the record once the anchor is up to date.
@@ -1065,6 +1103,8 @@ impl Store {
         }
         // Before the directory is touched.
         let record_root = opts.parsed_record_root()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        record_root_outside(&record_root, root)?;
         let verified = CheckedDir::prepare(root)
             .and_then(CheckedDir::lock)
             .and_then(LockedDir::check_contents)
@@ -1654,7 +1694,10 @@ pub(crate) fn create_store(opts: &StoreOptions, schema: &[Step]) -> Result<(), O
 /// Read-only access to a closed store, for tests of `record`: they must use what a real store
 /// produces, not made-up values. Nothing is repaired.
 #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
-#[cfg_attr(not(windows), allow(dead_code, reason = "read by the Windows record tests"))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "read by the Windows record tests")
+)]
 pub(crate) struct Opened {
     pub store_id: [u8; STORE_ID_LEN],
     pub version: u32,
@@ -1782,6 +1825,37 @@ mod unix_tests {
         }
         assert!(StoreOptions::check_record_root("/home/me/AGETTALK-Test-x/Rollback").is_ok());
         assert!(StoreOptions::check_record_root("/home/me/state").is_err());
+    }
+
+    /// The record root may be neither the data directory nor inside it. Refused before anything
+    /// is created; a sibling folder is fine.
+    #[test]
+    fn a_record_root_in_the_data_directory_is_refused_before_anything_is_touched() {
+        let t = TestRoot::new();
+        let inside = t.join("AGETTALK-Test-in/data");
+        for (data, root) in [
+            (inside.clone(), inside.join("Rollback")),
+            (inside.clone(), inside.join("store/Rollback")),
+            (inside.clone(), inside.clone()),
+        ] {
+            let mut o = opts(&t, &data);
+            o.record_root = root.to_str().unwrap().into();
+            let e = Store::open(o).err().unwrap();
+            assert!(matches!(e, OpenError::RecordRootInside(_)), "{e}");
+            assert!(e.to_string().contains("must be outside"), "{e}");
+            assert!(!t.join("AGETTALK-Test-in").exists(), "{}", root.display());
+            let mut o = opts(&t, &data);
+            o.record_root = root.to_str().unwrap().into();
+            let e = crate::Recovery::inspect(o).err().unwrap();
+            assert!(matches!(e, OpenError::RecordRootInside(_)), "{e}");
+        }
+        let mut o = opts(&t, &inside);
+        o.record_root = t
+            .join("AGETTALK-Test-in/data-records")
+            .to_str()
+            .unwrap()
+            .into();
+        drop(Store::open(o).unwrap());
     }
 
     /// Linux: the key-encryption key of the passphrase-locked key file (design 2.1), unlocked by

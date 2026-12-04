@@ -21,6 +21,9 @@ test-hooks = []
 libc = "=0.2.191"
 thiserror.workspace = true
 zeroize.workspace = true
+# SIGTERM and SIGHUP for the daemon (design W18, owner approval D3 2026-12-04). Already in
+# Cargo.lock through Tokio; pure Rust over libc, no C build.
+signal-hook-registry = "=1.4.8"
 
 # macOS Keychain (design 2.1, owner approval D3 2026-12-04). Bindings to Security.framework: no C
 # build, only a link to the system framework, so the crate still checks without an Apple SDK.

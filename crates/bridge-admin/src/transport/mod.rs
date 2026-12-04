@@ -69,7 +69,7 @@ use crate::frame::{Direction, Frame, FrameReader, FrameWriter, ReadDeadline};
 mod client;
 mod server;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod unix;
+pub(crate) mod unix;
 #[cfg(windows)]
 mod windows;
 

@@ -10,6 +10,7 @@
 //! - [`ids`]      uid/gid of the process and the "no root, no setuid" rule
 //! - [`netif`]    addresses of interfaces that are up (`getifaddrs`)
 //! - [`process`]  leaving the process without `atexit` handlers (`_exit`)
+//! - [`signals`]  `SIGTERM` and `SIGHUP` handed to a thread through a self-pipe, never blocked
 //! - [`tty`]      reading a secret from the terminal without echo
 //! - [`macos`]    macOS only: the per-user temporary folder (`confstr`)
 //! - [`keychain`] the Bridge's key-encryption key in the macOS Keychain (the rule is compiled and
@@ -37,6 +38,7 @@ pub mod macos;
 pub mod meta;
 pub mod netif;
 pub mod process;
+pub mod signals;
 pub mod tty;
 
 mod sys;

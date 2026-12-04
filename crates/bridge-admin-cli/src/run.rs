@@ -109,6 +109,9 @@ pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>) -> Code {
         | Cmd::HostKey(_)
         | Cmd::ApprovalKey(_)
         | Cmd::Room(_) => {}
+        // `program` handles it before any admin target exists.
+        #[cfg(target_os = "linux")]
+        Cmd::UnlockKeys => return Code::Usage,
     }
     let mut s = match ctx.open().await {
         Ok(s) => s,
@@ -128,6 +131,8 @@ pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>) -> Code {
             crate::config_run::run(cmd, ctx, s).await
         }
         Cmd::Help | Cmd::Status | Cmd::Lock | Cmd::Stop => Code::Done,
+        #[cfg(target_os = "linux")]
+        Cmd::UnlockKeys => Code::Usage,
     }
 }
 

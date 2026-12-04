@@ -518,8 +518,10 @@ fn real_path(path: &Path, _dir: &Dir, held: &Meta, me: u32) -> Result<Vec<u8>, D
 /// macOS: one spelling for each directory, whatever spelling opened it. The path comes from the
 /// held handle without firmlinks (`Dir::kernel_path`), and each of its names is replaced by the
 /// name stored on disk (`Dir::disk_name`, on the handle of that folder, opened again from `/`
-/// without links and through checked folders only). The walk must end at the held directory. Not
-/// run on a Mac yet (design S5 "[Mac 필요]").
+/// without links and through checked folders only), **except where the folder is on another
+/// device than its parent** (a mount point): there `ATTR_CMN_NAME` gives the volume's name, so the
+/// kernel's name is kept (S5 review a). The walk must end at the held directory. Not run on a Mac
+/// yet (design S5 "[Mac 필요]"): `real_paths_on_this_mac` prints what it gives there.
 #[cfg(target_os = "macos")]
 fn real_path(path: &Path, dir: &Dir, held: &Meta, me: u32) -> Result<Vec<u8>, DirError> {
     let kernel = dir
@@ -529,15 +531,23 @@ fn real_path(path: &Path, dir: &Dir, held: &Meta, me: u32) -> Result<Vec<u8>, Di
     let mut real = PathBuf::from("/");
     let mut at = PathBuf::from("/");
     let mut walk = Dir::open_root(me).map_err(os_err("open", &at))?;
+    let mut parent_dev = walk.meta().map_err(io_err("inspect", &at))?.dev;
     for name in names {
         at.push(name);
         let next = walk.open_dir_search(name).map_err(os_err("open", &at))?;
         let m = next.meta().map_err(io_err("inspect", &at))?;
         meta::check_ancestor(&m, me).map_err(|v| violation(&at, v))?;
-        let stored = next
-            .disk_name()
-            .map_err(io_err("find the stored name of", &at))?;
+        // The root of a mounted volume (`/System/Volumes/Data`, `/Volumes/X`): its stored name is
+        // the volume's name, not the name of the mount point, so the kernel's name is kept there.
+        // That name comes from the mount table, which has one spelling.
+        let stored = if m.dev == parent_dev {
+            next.disk_name()
+                .map_err(io_err("find the stored name of", &at))?
+        } else {
+            name.to_os_string()
+        };
         real.push(stored);
+        parent_dev = m.dev;
         walk = next;
     }
     let end = walk.meta().map_err(io_err("inspect", &at))?;

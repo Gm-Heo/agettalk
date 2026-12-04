@@ -112,7 +112,16 @@ mod os {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod os {
+    /// `getifaddrs`: interfaces that are up and running, not loopback (`bridge_os::netif`). An
+    /// error only means "nothing to offer".
+    pub(super) fn unicast_addresses() -> Vec<std::net::IpAddr> {
+        bridge_os::netif::up_addresses().unwrap_or_default()
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod os {
     /// Not implemented on other platforms: nothing to offer, so the Bridge stays on loopback.
     pub(super) fn unicast_addresses() -> Vec<std::net::IpAddr> {

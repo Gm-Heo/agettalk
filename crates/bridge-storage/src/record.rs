@@ -893,6 +893,13 @@ pub(crate) enum RecordError {
         error("the permissions of '{key}' are not safe: {violation}")
     )]
     Permissions { key: String, violation: Violation },
+    /// Linux and macOS: the record root or a record folder is on a network or other non-local
+    /// file system, whose flushes and owners can't be relied on.
+    #[cfg(not(windows))]
+    #[error(
+        "'{key}' is on a {file_system} file system. The rollback records must be on a local disk"
+    )]
+    Remote { key: String, file_system: String },
     #[error("{}", protector_text(.0))]
     Protector(ProtectError),
 }
@@ -979,6 +986,8 @@ impl Failure {
                 | RecordError::Link(_)
                 | RecordError::Permissions { .. },
             ) => true,
+            #[cfg(not(windows))]
+            Self::NotWritten(RecordError::Remote { .. }) => true,
         }
     }
 
@@ -1796,8 +1805,12 @@ impl RecordStore {
 /// | two valid records never written together | the one that sorts older | the other | `StoreRemoved` | a copy that matches what is left: `Serve`; it was `ImpossibleSlots` or `DifferentStore` |
 ///
 /// After both deletions nothing is left: a first run, and a copy past generation 1 is `NoRecord`.
-/// A copy at generation 1 is accepted (`CreateRecord`) wherever no valid record is left. That is
-/// by design: generation 1 holds no device and no emergency lock.
+/// On Windows, a copy at generation 1 is accepted (`CreateRecord`) wherever no valid record is
+/// left. That is by design: generation 1 holds no device and no emergency lock. **On Linux and
+/// macOS** such a copy has the `initialized` marker (every store gets it right after its first
+/// record), so it is a review instead (`NoRecord` if nothing is left, else `NoReadableRecord`;
+/// `no_second_first_record` in store.rs): only a generation 1 copy without the marker gets a
+/// record there.
 ///
 /// The last row is the only one where a stop lets a copy pass that the pair refused. This program
 /// never writes such a pair: only a program error or tampering by the same user, which is out of

@@ -1316,7 +1316,7 @@ impl Saves {
     /// error, it always does, in the same step that would have started the write. (The store
     /// itself also refuses writes that had already reached its queue by then.)
     /// Tests only: store writes that are queued or running.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn writes_running(&self) -> usize {
         self.lock().writes
     }

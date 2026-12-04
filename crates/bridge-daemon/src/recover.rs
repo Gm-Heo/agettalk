@@ -62,7 +62,8 @@ const RECORD_PLACE: &str = "in its record folder";
 #[cfg(windows)]
 const FORGET_DELETES: &str = "exactly the two values A and B of";
 #[cfg(not(windows))]
-const FORGET_DELETES: &str = "exactly the two files A and B (and leftovers of their writes) in";
+const FORGET_DELETES: &str = "exactly the two files A and B (not the leftovers A.tmp and B.tmp \
+     of interrupted writes, which are never read) in";
 /// What `FORGET` keeps.
 #[cfg(windows)]
 const FORGET_KEEPS: &str =
@@ -424,8 +425,8 @@ pub async fn run(
     }
 }
 
-// Real stores with DPAPI and the registry. Linux and macOS need the record root and the key of
-// design S7 first; their store and recovery rules are tested in bridge-storage.
+// Real stores with DPAPI and the registry. On Linux and macOS the store and recovery rules are
+// tested in bridge-storage, and the program's flow by scripts/linux-check/e2e-unlock.sh.
 #[cfg(all(test, windows))]
 #[path = "recover_tests.rs"]
 mod tests;

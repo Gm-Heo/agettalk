@@ -125,3 +125,39 @@ Bridge는 로컬 고정 NTFS 드라이브에 있고, 다른 사용자가 바꾸�
 개발할 때는 한 번도 쓰지 않은 다른 경로를 `--data-dir`로 지정해도 된다(그 경로의 새 신원).
 
 삭제 한계: SSD/백업/스냅샷에서 완전 삭제는 보장하지 않는다.
+
+## Linux·macOS
+
+설계: `docs/design/unix-bridge.md`(S7). 경로는 `bridge_admin::paths` 한 곳에서 정한다.
+
+| | Linux | macOS |
+|---|---|---|
+| 데이터 디렉터리 | `$XDG_DATA_HOME/agettalk`(기본 `~/.local/share/agettalk`) | `~/Library/Application Support/AGETTALK` |
+| 롤백 기록 | `$XDG_STATE_HOME/agettalk/rollback/<경로 id>/`(기본 `~/.local/state/...`) | `~/Library/Application Support/AGETTALK Guard/rollback/<경로 id>/` |
+| 키 | 비밀번호로 잠근 키 파일 `$XDG_STATE_HOME/agettalk/bridge-key` | 로그인 키체인 |
+
+롤백 기록 폴더는 데이터 디렉터리 밖에 있어야 한다. 같거나 안쪽이면 아무것도 만들지 않고 시작을 거부한다.
+
+### 키 잠금 해제 (Linux)
+
+- 처음 한 번 `agettalk-bridge init-key`로 키 파일을 만든다. **Bridge는 키를 스스로 만들지 않는다.** 키 파일이 없으면 `Run agettalk-bridge init-key first`로 거부한다.
+- **터미널에서 시작하면** 비밀번호를 화면에 보이지 않게 묻는다. 3번 틀리면 1로 끝난다(틀릴 때마다 1초 쉼).
+- **터미널 없이 시작하면**(systemd 사용자 유닛, 부팅 직후) 저장소·관리 채널·네트워크는 하나도 열지 않고 `$XDG_RUNTIME_DIR/agettalk/unlock-<16자리>.sock`만 열어 기다린다. 같은 계정으로(예: SSH 접속 후) `agettalk-admin unlock-keys`를 실행해 비밀번호를 입력한다. 틀리면 Bridge는 계속 기다리며, 틀린 횟수가 늘면 답하기 전에 더 오래 쉰다(최대 30초). 다른 계정의 연결은 읽지 않고 끊는다. 비밀번호는 로그·출력에 남기지 않는다.
+- `unlock-keys` 종료 코드: 0 풀림, 1 틀림·기다리는 Bridge 없음(바뀐 것 없음), 2 터미널이 아님·길이 오류, 4 보냈지만 답을 못 받음(`agettalk-admin status`로 확인), 5 소켓이나 Bridge가 이 계정의 것이 아님(보내지 않음).
+- 기다리는 중의 Ctrl-C, SIGTERM, SIGHUP은 터미널 설정을 되돌리고 **1**로 끝난다. 아무것도 열지 않았다.
+- `agettalk-bridge recover`도 키 파일을 먼저 풀어야 하므로 터미널에서 비밀번호를 묻는다.
+
+### SIGTERM, SIGHUP (Linux·macOS)
+
+- Windows의 콘솔 창 닫기·로그오프·종료와 같다. 정상 종료를 시도하고, **20초 안에** 끝나지 않으면 소유자 확인 없이 코드 5(그 사이 강제 종료가 확정됐으면 3)로 끝나며 `SIGTERM or SIGHUP asked the Bridge to stop`으로 시작하는 문구를 남긴다. 시작 중이었으면 `STILL STARTING` 문구, `recover` 중이면 8 또는 9로 위 Windows 설명과 같다. SIGINT(Ctrl-C)는 Windows의 Ctrl-C와 같다.
+- 끝날 때는 `_exit`로 끝나므로 SQLCipher의 종료 처리기가 돌지 않는다. `kill -9`는 작업 관리자와 같아 결과를 알 수 없다.
+
+### 키를 잃어버렸을 때 (Linux 비밀번호, macOS 키체인 항목)
+
+키가 없으면 저장소도 롤백 기록도 열 수 없다(기록이 같은 키로 보호됨). 그래서 `recover`의 FORGET도 쓸 수 없고, **새 키를 자동으로 만들지 않는다**(새 키로는 예전 저장소를 열 수 없고, 남은 기록과 맞지 않음). macOS에서 `the macOS Keychain holds no key for the Bridge, and this is not a first run`이 나오면 먼저 로그인 키체인을 백업에서 되살린다. 정말 잃었다면 처음부터 다시 시작하는 수밖에 없다:
+
+1. 모든 AGETTALK Bridge를 끝낸다.
+2. 데이터 디렉터리 **전체**를 다른 곳으로 옮긴다(지우지 말고 보관).
+3. 롤백 기록 폴더 `<롤백 기록>/<경로 id>/`를 직접 지운다. 키 없이 기록을 지울 수 있는 유일한 방법이며, **이 경우에만** 허용되는 예외다(경로 id는 시작 거부 문구나 `recover`가 보여 준다. 모르면 `rollback/` 안의 폴더가 하나뿐인지 확인한다). 다른 경로의 폴더는 건드리지 않는다.
+4. Linux: 예전 키 파일 `bridge-key`를 다른 이름으로 옮기고 `agettalk-bridge init-key`로 새 키를 만든다. macOS: 다음 시작이 데이터 디렉터리도 기록도 없는 첫 실행이므로 새 키체인 항목을 만든다.
+5. 정상 시작하면 새 신원이 만들어진다. 위 "처음부터 다시 시작" 4·5단계와 같다(모든 휴대폰을 다시 페어링).

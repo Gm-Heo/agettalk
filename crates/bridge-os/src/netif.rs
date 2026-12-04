@@ -5,7 +5,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::sys::check;
 
-/// IPv4 and IPv6 addresses of interfaces that are up (`IFF_UP`) and not loopback
+/// IPv4 and IPv6 addresses of interfaces that are up and running (`IFF_UP` and `IFF_RUNNING`, like
+/// the operational status "up" that the Windows list uses) and not loopback
 /// (`IFF_LOOPBACK`), from `getifaddrs`, in the order the OS lists them, possibly with duplicates.
 /// The caller filters further (bridge-daemon `netpolicy::is_lan_bindable`). Binds nothing.
 #[allow(unsafe_code)]
@@ -21,14 +22,14 @@ pub fn up_addresses() -> io::Result<Vec<IpAddr>> {
         }
     }
     let list = List(head);
-    let wanted = libc::IFF_UP as libc::c_uint;
+    let wanted = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_uint;
     let loopback = libc::IFF_LOOPBACK as libc::c_uint;
     let mut out = Vec::new();
     let mut cur = list.0.cast_const();
     // SAFETY: every `ifa_next` is null or points to the next node of the same list, which is
     // alive until `list` is dropped.
     while let Some(ifa) = unsafe { cur.as_ref() } {
-        if ifa.ifa_flags & wanted != 0 && ifa.ifa_flags & loopback == 0 {
+        if ifa.ifa_flags & wanted == wanted && ifa.ifa_flags & loopback == 0 {
             // SAFETY: `ifa_addr` is null or points to a socket address of the family it names,
             // inside the same list.
             if let Some(ip) = unsafe { sockaddr_ip(ifa.ifa_addr) } {

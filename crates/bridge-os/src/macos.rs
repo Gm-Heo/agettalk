@@ -128,8 +128,11 @@ mod attr {
 }
 
 /// The name of the open `fd` as stored on disk (`fgetattrlist(ATTR_CMN_NAME)`): the stored letter
-/// case and Unicode form. The buffer holds the returned length (`u32`), then an
-/// `attrreference_t` (`i32` offset from itself, `u32` length including the NUL), then the name.
+/// case and Unicode form. **At the root of a mounted volume this is the volume's name**, not the
+/// name of the folder it is mounted on (`/System/Volumes/Data` gives "Macintosh HD - Data"):
+/// callers keep their own name where the device changes. The buffer holds the returned length
+/// (`u32`), then an `attrreference_t` (`i32` offset from itself, `u32` length including the NUL),
+/// then the name.
 #[allow(unsafe_code)]
 pub(crate) fn stored_name(fd: BorrowedFd<'_>) -> io::Result<std::ffi::OsString> {
     let mut list = attr::attrlist {

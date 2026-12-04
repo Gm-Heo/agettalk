@@ -251,3 +251,28 @@ fn failed_flushes_are_errors_and_are_done_again() {
     s.flush_slots().unwrap();
     assert_eq!(data(s.read(SlotName::A, 64).unwrap()), b"value");
 }
+
+/// S5 review c: a write finds folders that exist already, possibly from a creation that was
+/// interrupted before its parent was flushed. So locating for a write flushes the record root and
+/// the folder above it every time (two flushes; a failure of either is an error), and locating
+/// only to read flushes neither.
+#[test]
+fn locating_for_a_write_flushes_the_root_and_its_parent_again() {
+    let p = Place::new();
+    drop(p.open());
+    for skip in [0, 1] {
+        test_hooks::fail_sync_after(skip);
+        let e = p.locate(true).unwrap_err();
+        assert!(!test_hooks::clear(), "flush {skip} was not done");
+        assert!(
+            matches!(e, RecordError::Access { code, .. } if code == errno::EIO as u32),
+            "{e}"
+        );
+    }
+    test_hooks::fail_sync_after(2);
+    assert!(p.locate(true).unwrap().is_some());
+    assert!(test_hooks::clear(), "more than two flushes");
+    test_hooks::fail_sync_after(0);
+    assert!(p.locate(false).unwrap().is_some());
+    assert!(test_hooks::clear(), "a read flushed a folder");
+}

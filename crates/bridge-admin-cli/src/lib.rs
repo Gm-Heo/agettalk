@@ -12,6 +12,8 @@ pub mod config_run;
 pub mod console;
 pub mod render;
 pub mod run;
+#[cfg(target_os = "linux")]
+pub mod unlock_keys;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -24,14 +26,15 @@ use crate::args::Cmd;
 use crate::codes::Code;
 use crate::console::{Console, StdConsole};
 
-/// The daemon's own default (`bridge-daemon::config::default_data_dir`): `%LOCALAPPDATA%\AGETTALK`.
+/// The daemon's own default (`bridge_admin::paths`, which the daemon uses too).
 fn default_data_dir() -> Option<PathBuf> {
-    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    base.is_absolute().then(|| base.join("AGETTALK"))
+    bridge_admin::paths::default_data_dir()
 }
 
 fn help(console: &mut dyn Console) {
     console.print(args::USAGE);
+    #[cfg(target_os = "linux")]
+    console.print(args::UNLOCK_USAGE);
     console.print("");
     console.print(config_args::USAGE);
     console.print("");
@@ -74,6 +77,10 @@ fn program(argv: &[String], console: &mut dyn Console) -> Code {
         console.print("데이터 폴더를 알 수 없습니다. --data-dir로 절대 경로를 지정하세요.");
         return Code::Usage;
     };
+    #[cfg(target_os = "linux")]
+    if args.cmd == Cmd::UnlockKeys {
+        return unlock_keys::run(&dir, &process, console);
+    }
     let target = match AdminTarget::for_existing_dir(&dir, &process) {
         Ok(target) => target,
         Err(e) => {

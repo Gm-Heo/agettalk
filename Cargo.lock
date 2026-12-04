@@ -692,6 +692,7 @@ version = "0.1.0"
 dependencies = [
  "admin-view",
  "bridge-admin",
+ "bridge-os",
  "qrcode",
  "tokio",
  "zeroize",
@@ -740,6 +741,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "security-framework",
+ "signal-hook-registry",
  "thiserror 2.0.21",
  "zeroize",
 ]

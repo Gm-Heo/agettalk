@@ -272,7 +272,7 @@ async fn handle(
 
 /// Tests only: [`dispatch`] for a command that answers at once, as its result. `None` for a
 /// command that needs more (an audit read, a forced shutdown) or an answer with no `seq`.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(super) fn dispatch_now(shared: &Arc<Shared>, request: &Request) -> Option<CommandResult> {
     match dispatch(shared, request, Instant::now()) {
         Step::Answer(Answer::Reply(Some(_), result)) => Some(result),

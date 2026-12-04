@@ -46,11 +46,16 @@ pub enum Cmd {
     ApprovalKey(ApprovalKeyCmd),
     /// Rooms that phones made (S5-2 review).
     Room(RoomCmd),
+    /// Linux: send the key file's passphrase to a Bridge that waits for it (unix-bridge.md D1).
+    /// Not the admin channel: the unlock socket (`bridge_admin::unlock`).
+    #[cfg(target_os = "linux")]
+    UnlockKeys,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
-    /// `None`: the default folder (`%LOCALAPPDATA%\AGETTALK`, like the daemon).
+    /// `None`: the default folder, like the daemon (`bridge_admin::paths::default_data_dir`:
+    /// `%LOCALAPPDATA%\AGETTALK`, Linux `$XDG_DATA_HOME/agettalk`).
     pub data_dir: Option<PathBuf>,
     pub cmd: Cmd,
 }
@@ -78,6 +83,12 @@ pub const USAGE: &str = "\
 
 한 번 실행에 요청은 하나입니다. 자동으로 다시 보내지 않습니다.
 확인 입력은 대화형 콘솔에서만 받습니다. 파이프·파일·환경 변수·--yes로는 확인할 수 없습니다.";
+
+/// Linux only, added to the help.
+#[cfg(target_os = "linux")]
+pub const UNLOCK_USAGE: &str = "\
+  unlock-keys                (Linux) 키 파일 비밀번호를 기다리는 Bridge에 비밀번호를 보냄.
+                             터미널에서 화면에 보이지 않게 입력. 같은 계정으로만 동작";
 
 pub fn parse(args: &[String]) -> Result<Args, String> {
     let mut data_dir = None;
@@ -143,6 +154,8 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         ["hostkey", rest @ ..] => Cmd::HostKey(crate::config_args::host_key(rest)?),
         ["approvalkey", rest @ ..] => Cmd::ApprovalKey(crate::config_args::approval_key(rest)?),
         ["room", rest @ ..] => Cmd::Room(crate::config_args::room(rest)?),
+        #[cfg(target_os = "linux")]
+        ["unlock-keys"] => Cmd::UnlockKeys,
         _ => return Err(format!("알 수 없는 명령: {}", words.join(" "))),
     };
     Ok(Args { data_dir, cmd })

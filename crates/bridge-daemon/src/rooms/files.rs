@@ -25,6 +25,7 @@
 //! name a file on the same volume that the owner could already read, and the content is checked
 //! like any other (an encrypted OpenSSH key, or one certificate).
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
@@ -118,6 +119,24 @@ fn resolves_to_itself(path: &Path) -> bool {
     real.to_string_lossy().to_lowercase() == expected.to_lowercase()
 }
 
+/// Linux and macOS (design S7): the folder walked from `/` one name at a time without following a
+/// link (`Dir::open_checked`: every folder owned by root or this account and writable by nobody
+/// else, `..` refused), then the file opened in it with `O_NOFOLLOW`, as a regular file only. The
+/// walk holds the folder, so a rename above it can't redirect the open.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_unix(path: &Path) -> Result<std::fs::File, Unreadable> {
+    use std::path::Component;
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(Unreadable);
+    }
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(Unreadable);
+    };
+    let dir = bridge_os::dir::Dir::open_checked(folder, bridge_os::ids::current_uid())
+        .map_err(|_| Unreadable)?;
+    dir.open_file(name, false).map_err(|_| Unreadable)
+}
+
 /// The whole file, at most `max` bytes.
 pub(crate) fn read_owner_file(path: &Path, max: usize) -> Result<Vec<u8>, Unreadable> {
     if !path.is_absolute() {
@@ -131,15 +150,20 @@ pub(crate) fn read_owner_file(path: &Path, max: usize) -> Result<Vec<u8>, Unread
     if before.file_type().is_symlink() || !before.is_file() {
         return Err(Unreadable);
     }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(OPEN_REPARSE_POINT);
-        options.share_mode(SHARE_READ);
-    }
-    let file = options.open(path).map_err(|_| Unreadable)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let file = open_unix(path)?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let file = {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(OPEN_REPARSE_POINT);
+            options.share_mode(SHARE_READ);
+        }
+        options.open(path).map_err(|_| Unreadable)?
+    };
     let meta = file.metadata().map_err(|_| Unreadable)?;
     #[cfg(windows)]
     {
@@ -246,5 +270,56 @@ mod tests {
             );
         }
         std::fs::remove_dir(&link).unwrap();
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod unix_tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    /// A plain file within the limit is read; a link at the file or above it, `..`, a folder, a
+    /// FIFO and a folder that others may write to are refused.
+    #[test]
+    fn only_a_plain_file_reached_without_links_is_read() {
+        let dir = bridge_storage::test_support::TestRoot::new();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let key = real.join("key");
+        std::fs::write(&key, b"abc").unwrap();
+        assert_eq!(read_owner_file(&key, 3).unwrap(), b"abc");
+        assert_eq!(read_owner_file(&key, 2), Err(Unreadable), "too large");
+        assert_eq!(read_owner_file(&real, 10), Err(Unreadable), "a folder");
+        let link = dir.path().join("link");
+        symlink(&real, &link).unwrap();
+        assert_eq!(
+            read_owner_file(&link.join("key"), 10),
+            Err(Unreadable),
+            "a linked folder"
+        );
+        symlink(&key, real.join("key-link")).unwrap();
+        assert_eq!(
+            read_owner_file(&real.join("key-link"), 10),
+            Err(Unreadable),
+            "a link"
+        );
+        let dotdot = real.join("../real/key");
+        assert_eq!(read_owner_file(&dotdot, 10), Err(Unreadable), "..");
+        let fifo = real.join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert_eq!(read_owner_file(&fifo, 10), Err(Unreadable), "a FIFO");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            read_owner_file(&key, 10),
+            Err(Unreadable),
+            "a folder others may write"
+        );
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(read_owner_file(&key, 10).unwrap(), b"abc");
     }
 }

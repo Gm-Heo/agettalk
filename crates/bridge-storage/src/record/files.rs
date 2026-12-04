@@ -155,8 +155,11 @@ impl Walk<'_> {
         }
         match dir.locality().map_err(self.io("inspect"))? {
             Locality::Local => Ok(m),
-            // Not a permission, but the same answer: never keep the record there.
-            Locality::Remote(_) => Err(self.access("use", code_of(errno::EXDEV))),
+            // Never keep the record there.
+            Locality::Remote(file_system) => Err(RecordError::Remote {
+                key: show(self.at),
+                file_system,
+            }),
         }
     }
 }
@@ -217,6 +220,8 @@ pub(crate) fn locate(
     let names: Vec<&OsStr> = root.path().iter().skip(1).collect();
     let mut at = PathBuf::from("/");
     let mut dir = Dir::open_root(me).map_err(Walk { at: &at }.os("open"))?;
+    // The folder above the record root, kept for the flush below.
+    let mut parent = None;
     for (i, name) in names.iter().enumerate() {
         at.push(name);
         let walk = Walk { at: &at };
@@ -230,7 +235,7 @@ pub(crate) fn locate(
             let m = next.meta().map_err(walk.io("inspect"))?;
             meta::check_ancestor(&m, me).map_err(|v| walk.unsafe_(v))?;
         }
-        dir = next;
+        parent = Some(std::mem::replace(&mut dir, next));
     }
     let id = OsString::from(path_id.to_string());
     at.push(&id);
@@ -238,6 +243,23 @@ pub(crate) fn locate(
     let Some(slots) = open_or_create(&dir, &id, &walk, me, false, create)? else {
         return Ok(None);
     };
+    // For a write: a folder whose creation was interrupted before its parent was flushed is found
+    // as an existing one next time, and nothing else would ever flush that parent. So the record
+    // root (which lists the record folder) and the folder above it (which lists the root) are
+    // flushed here, whether they were made now or before. Only for the folders this record needs
+    // most; folders higher up were flushed when this program made them, or were there already.
+    // A folder above that this account may only go through (a root-owned 0711 folder) can't be
+    // opened to be flushed; this program could not have made the root there either.
+    if create {
+        let root_at = root.path();
+        dir.sync().map_err(Walk { at: root_at }.io("flush"))?;
+        if let (Some(parent), Some(parent_at)) = (&parent, root_at.parent()) {
+            match parent.sync() {
+                Err(e) if matches!(e.raw_os_error(), Some(errno::EACCES | errno::EPERM)) => {}
+                r => r.map_err(Walk { at: parent_at }.io("flush"))?,
+            }
+        }
+    }
     let m = walk.private(&slots, me)?;
     for slot in [SlotName::A, SlotName::B] {
         let at = at.join(slot.value_name());

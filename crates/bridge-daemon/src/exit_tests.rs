@@ -1767,7 +1767,8 @@ const ALLOWED_ENDS: [(&str, &str, usize, &str); 11] = [
         "crates/bridge-daemon/src/exit.rs",
         "exit",
         1,
-        "`terminate` on platforms where the store never opens, so its worker never runs",
+        "`terminate` on platforms other than Windows, Linux and macOS, where the store never \
+         opens, so its worker never runs",
     ),
     (
         "crates/bridge-daemon/src/exit_tests.rs",
@@ -1781,8 +1782,8 @@ const ALLOWED_ENDS: [(&str, &str, usize, &str); 11] = [
         "_exit",
         1,
         "`exit_now`, the Unix counterpart of `TerminateProcess` for `terminate` in exit.rs: `_exit` \
-         skips SQLCipher's `atexit` handlers (unix-bridge.md W17). Linux and macOS only; nothing \
-         calls it until exit.rs uses it (S7)",
+         skips SQLCipher's `atexit` handlers (unix-bridge.md W17). Linux and macOS only, where \
+         `terminate` calls it (S7)",
     ),
     (
         "crates/bridge-os/tests/exit.rs",

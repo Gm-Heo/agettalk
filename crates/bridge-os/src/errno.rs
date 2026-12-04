@@ -14,6 +14,8 @@ pub const EINVAL: i32 = libc::EINVAL;
 /// On another file system than expected.
 pub const EXDEV: i32 = libc::EXDEV;
 pub const ENOTDIR: i32 = libc::ENOTDIR;
+/// Permission denied.
+pub const EACCES: i32 = libc::EACCES;
 
 /// The text of an error number, as `strerror` gives it, for messages.
 pub fn text(code: i32) -> String {

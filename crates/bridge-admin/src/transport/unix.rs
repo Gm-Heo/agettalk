@@ -99,9 +99,9 @@ use crate::frame::{Direction, FIRST_FRAME_TIMEOUT, Frame, ReadDeadline};
 use crate::process_token::AllowedProcess;
 
 /// The folder inside `<base>` that holds the sockets.
-const FOLDER: &str = "agettalk";
+pub(crate) const FOLDER: &str = "agettalk";
 /// The socket's mode once it is bound.
-const SOCKET_MODE: u32 = 0o600;
+pub(crate) const SOCKET_MODE: u32 = 0o600;
 /// Pause between attempts while the server's queue is full.
 const BUSY_RETRY: Duration = Duration::from_millis(20);
 /// Pause after an `accept` error that can pass (too many open files, a connection that was
@@ -114,7 +114,7 @@ const S_IFMT: u32 = 0o170_000;
 const S_IFSOCK: u32 = 0o140_000;
 
 /// The error number, or 0 if the error didn't come from the system.
-fn os_code(e: &io::Error) -> u32 {
+pub(crate) fn os_code(e: &io::Error) -> u32 {
     e.raw_os_error().unwrap_or(0) as u32
 }
 
@@ -132,7 +132,7 @@ fn is_socket(m: &Meta) -> bool {
 
 /// `<base>`, from the environment (Linux) or the system (macOS). Not checked yet: every user of
 /// it walks it with [`open_folder`].
-fn runtime_base() -> Result<PathBuf, FolderProblem> {
+pub(crate) fn runtime_base() -> Result<PathBuf, FolderProblem> {
     #[cfg(target_os = "linux")]
     {
         linux_base(std::env::var_os("XDG_RUNTIME_DIR"))
@@ -204,7 +204,7 @@ fn private(dir: &Dir, uid: u32) -> Result<(), FolderProblem> {
 /// Walks `base` from `/` without following links, checks it and its `agettalk` folder (see the
 /// module docs), and returns that folder open. Only the server (`create`) makes the folder, with
 /// 0700. Nothing is ever repaired.
-fn open_folder(base: &Path, uid: u32, create: bool) -> Result<Dir, FolderProblem> {
+pub(crate) fn open_folder(base: &Path, uid: u32, create: bool) -> Result<Dir, FolderProblem> {
     let base = Dir::open_checked(base, uid).map_err(|e| problem(&e.error))?;
     private(&base, uid)?;
     let name = OsStr::new(FOLDER);
@@ -338,7 +338,7 @@ fn dir_code(e: &DirError) -> u32 {
 
 /// Removes a leftover socket at `name` (see "A leftover socket" in the module docs). Anything
 /// else there is left alone, and the bind fails.
-fn remove_leftover(folder: &Dir, name: &OsStr, uid: u32) -> Result<(), BindError> {
+pub(crate) fn remove_leftover(folder: &Dir, name: &OsStr, uid: u32) -> Result<(), BindError> {
     let found = match folder.stat_at(name) {
         Ok(found) => found,
         Err(e) if e.is_not_found() => return Ok(()),
@@ -387,7 +387,7 @@ fn chmod_at(folder: &Dir, name: &OsStr, mode: u32) -> io::Result<()> {
 
 /// Binds a new socket at `name` in `folder`, sets its mode and checks it. On any failure after
 /// the bind, the socket is removed again if the name still refers to it.
-fn bind_socket(
+pub(crate) fn bind_socket(
     folder: &Dir,
     name: &OsStr,
     uid: u32,
@@ -442,7 +442,7 @@ fn bind_socket(
 }
 
 /// Removes `name` if it still is the socket `bound`.
-fn remove_if_same(folder: &Dir, name: &OsStr, bound: &Meta) {
+pub(crate) fn remove_if_same(folder: &Dir, name: &OsStr, bound: &Meta) {
     if let Ok(now) = folder.stat_at(name)
         && now.same_object(bound)
     {
@@ -827,7 +827,7 @@ pub(super) fn os_random(bytes: &mut [u8; 16]) -> Result<(), u32> {
 }
 
 /// What a folder problem means to a client. Nothing was opened.
-fn folder_refusal(p: FolderProblem) -> ConnectError {
+pub(crate) fn folder_refusal(p: FolderProblem) -> ConnectError {
     match p {
         // No daemon has ever bound here, or the per-user folder is gone.
         FolderProblem::Os(code @ (libc::ENOENT | libc::ENOTDIR)) => {
@@ -842,7 +842,7 @@ fn folder_refusal(p: FolderProblem) -> ConnectError {
 }
 
 /// The socket at `name` must belong to this account. Checked before every attempt.
-fn check_socket(folder: &Dir, name: &OsStr, uid: u32) -> Result<(), ConnectError> {
+pub(crate) fn check_socket(folder: &Dir, name: &OsStr, uid: u32) -> Result<(), ConnectError> {
     match folder.stat_at(name) {
         Ok(m) if m.uid != uid => Err(ConnectError::UntrustedServer(UntrustedReason::WrongOwner)),
         Ok(m) if !is_socket(&m) => Err(ConnectError::Unreachable(libc::ENOTSOCK as u32)),
@@ -854,7 +854,7 @@ fn check_socket(folder: &Dir, name: &OsStr, uid: u32) -> Result<(), ConnectError
 
 /// The server's uid, as the kernel recorded it when the server called `listen`, must be this
 /// account's. Nothing has been written yet.
-fn verify_server(stream: &UnixStream, uid: u32) -> Result<(), ConnectError> {
+pub(crate) fn verify_server(stream: &UnixStream, uid: u32) -> Result<(), ConnectError> {
     let reason = match stream.peer_cred() {
         Ok(cred) if cred.uid() == uid => return Ok(()),
         Ok(_) => UntrustedReason::WrongOwner,

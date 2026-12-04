@@ -532,7 +532,10 @@ fn path_id_is_the_documented_hash() {
     let first = CheckedDir::prepare(&data).unwrap();
     let mut ctx = digest::Context::new(&digest::SHA256);
     ctx.update(b"agettalk-data-dir-unix-v1\0");
-    ctx.update(data.as_os_str().as_bytes());
+    // Linux: the checked path itself. macOS: the real path (`real_paths_on_this_mac`).
+    #[cfg(target_os = "linux")]
+    assert_eq!(first.real, data.as_os_str().as_bytes());
+    ctx.update(&first.real);
     assert_eq!(first.path_id().0, ctx.finish().as_ref());
     assert_eq!(first.path_id().to_string().len(), 64);
     // The same directory, also written with a trailing '/'.
@@ -684,4 +687,56 @@ fn no_check_again_while_the_database_is_open() {
         &data,
         KindProblem::DatabaseOpen,
     );
+}
+
+/// macOS, for the owner to run on a Mac (S5 review a; not run here):
+/// `cargo test -p bridge-storage --lib real_paths_on_this_mac -- --nocapture`. Prints the real
+/// path of a test data directory, and checks that every spelling of it that names the same folder
+/// (with and without `/System/Volumes/Data`, and another letter case on a case-insensitive volume)
+/// gives the same `PathId`, and that the real path itself leads to the folder: a mount point must
+/// keep its own name, not the volume's.
+#[cfg(target_os = "macos")]
+#[test]
+fn real_paths_on_this_mac() {
+    use std::os::unix::ffi::OsStrExt;
+    let t = TestDir::new();
+    let data = t.join("data");
+    let first = CheckedDir::prepare(&data).unwrap();
+    let real = PathBuf::from(OsStr::from_bytes(&first.real));
+    eprintln!("data directory: {}", data.display());
+    eprintln!(
+        "kernel path:    {}",
+        first.dir.kernel_path().unwrap().display()
+    );
+    eprintln!("real path:      {}", real.display());
+    eprintln!("path id:        {}", first.path_id());
+    let at_real = Dir::open_checked(&real, current_uid()).unwrap();
+    assert!(
+        at_real.meta().unwrap().same_object(&first.meta),
+        "{}",
+        real.display()
+    );
+    let data_volume = Path::new("/System/Volumes/Data");
+    let mut spellings = vec![real.clone()];
+    match data.strip_prefix(data_volume) {
+        Ok(rest) => spellings.push(Path::new("/").join(rest)),
+        Err(_) => spellings.push(data_volume.join(data.strip_prefix("/").unwrap())),
+    }
+    let upper = data.with_file_name("DATA");
+    let same =
+        |p: &Path| fs::metadata(p).is_ok_and(|m| m.ino() == fs::metadata(&data).unwrap().ino());
+    if same(&upper) {
+        spellings.push(upper);
+    } else {
+        eprintln!("this volume is case-sensitive: no other letter case to try");
+    }
+    for s in spellings {
+        if !same(&s) {
+            eprintln!("{}: not the same folder here, skipped", s.display());
+            continue;
+        }
+        let d = CheckedDir::prepare(&s).unwrap();
+        eprintln!("{} -> {}", s.display(), d.path_id());
+        assert_eq!(d.path_id(), first.path_id(), "{}", s.display());
+    }
 }

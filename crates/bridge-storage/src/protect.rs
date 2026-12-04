@@ -12,9 +12,10 @@
 //!   directory without any rollback record, design S5); otherwise it is only looked up, and a
 //!   missing item is [`ProtectError::KeyMissing`]. So a refused start never leaves a new item.
 //! - Linux: [`WrappedKek`] with the KEK from the passphrase-locked key file ([`keyfile`], made by
-//!   `agettalk-bridge init-key`). Unlocking it at start needs the passphrase from the terminal
-//!   or the unlock socket, which is design slice S7: until then [`platform_protector`] refuses,
-//!   and S7 passes the protector from [`keyfile::KeyFile::unlock`] to the store instead.
+//!   `agettalk-bridge init-key`). Unlocking it needs the passphrase, which only the daemon's start
+//!   can ask for (from the terminal, or over the unlock socket, design S7). So
+//!   [`platform_protector`] refuses here, and the daemon passes the protector from
+//!   [`keyfile::KeyFile::unlock`] in `StoreOptions` instead. Nothing makes a key on its own.
 //!
 //! Limit: Windows DPAPI (CurrentUser) protects against other users and offline disk access. Any
 //! process already running as the same user can call DPAPI too. The entropy below is public and
@@ -84,11 +85,14 @@ pub enum ProtectError {
     /// replaced.
     #[error("the Keychain item of the Bridge's key does not hold a valid key; it was not replaced")]
     BadKeyItem,
-    /// macOS: the Keychain item of the Bridge's key does not exist, and this is not a first run,
-    /// so no new key was made (a new key could never open the existing store).
+    /// macOS: the Keychain item of the Bridge's key does not exist, and this is not a first run
+    /// (the data directory has a store, or the rollback record of a removed store is left), so no
+    /// new key was made: a new key could never open what the old one protected.
     #[error(
-        "the macOS Keychain holds no key for the Bridge, but this data directory already has a \
-         store; no new key was made. Restore the login keychain, or see docs/RECOVERY.md"
+        "the macOS Keychain holds no key for the Bridge, and this is not a first run: the data \
+         directory has a store, or the rollback record of a store that was removed is still \
+         there, so no new key was made. Restore the login keychain from a backup; if the key is \
+         lost for good, see \"A lost key\" in docs/RECOVERY.md"
     )]
     KeyMissing,
     /// A new key or nonce was needed and the system random generator failed.
@@ -123,12 +127,13 @@ pub fn platform_protector() -> Result<Arc<dyn KeyProtector>, ProtectError> {
     {
         Ok(Arc::new(keychain::Keychain::default()))
     }
-    // The key file needs the passphrase, which only the start flow can ask for (design S7). Until
-    // then the caller passes the protector of `keyfile::KeyFile::unlock` in `StoreOptions`.
+    // The key file needs the passphrase, which only the daemon's start can ask for (design S7):
+    // it passes the protector of `keyfile::KeyFile::unlock` in `StoreOptions` instead.
     #[cfg(target_os = "linux")]
     {
         Err(ProtectError::Unsupported(
-            "linux: unlocking the passphrase-locked key file at start is not implemented yet",
+            "linux: the key file must be unlocked with its passphrase first (agettalk-bridge asks \
+             for it at start)",
         ))
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -243,8 +248,8 @@ mod keychain_tests {
         );
     }
 
-    /// Until the start flow can ask for the passphrase (S7), Linux refuses; it never makes or
-    /// uses a key on its own.
+    /// Only the daemon's start can ask for the passphrase, and it passes the unlocked protector in
+    /// the store options; on its own, Linux refuses and never makes or uses a key.
     #[test]
     fn linux_start_refuses_without_the_unlock_flow() {
         assert!(matches!(

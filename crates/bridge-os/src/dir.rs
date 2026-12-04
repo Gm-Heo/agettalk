@@ -652,6 +652,7 @@ impl Dir {
     /// macOS: the name of this directory as it is stored on disk (`fgetattrlist(ATTR_CMN_NAME)` on
     /// the open handle), in its stored letter case and Unicode form, whatever spelling a
     /// case-insensitive or normalization-insensitive file system accepted when it was opened.
+    /// At the root of a mounted volume it is the volume's name instead (see `macos::stored_name`).
     #[cfg(target_os = "macos")]
     pub fn disk_name(&self) -> io::Result<std::ffi::OsString> {
         crate::macos::stored_name(self.as_fd())

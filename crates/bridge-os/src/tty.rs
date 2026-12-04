@@ -1,8 +1,9 @@
 //! Reading a secret (a passphrase) from the terminal without echo (design 2.1, "termios").
 //!
-//! Limitation: if the process is killed while the prompt waits (Ctrl-C, `SIGTERM`), the terminal
-//! stays without echo until `stty sane`/`reset`. Restoring it from a signal handler is left to the
-//! daemon's signal handling (design S7).
+//! A program that ends itself while a prompt waits on another thread (the daemon after Ctrl-C or
+//! `SIGTERM`, design S7) calls [`restore_now`] first, which puts the terminal's settings back.
+//! Limitation: if the process is killed without that (`SIGKILL`, or a program that does not call
+//! it), the terminal stays without echo until `stty sane`/`reset`.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -77,6 +78,7 @@ pub fn read_secret_from(tty: &File, prompt: &str, max_len: usize) -> Result<Secr
     quiet.c_iflag &= !(libc::INLCR | libc::IGNCR);
     // TCSAFLUSH: drop anything typed before the prompt, so it cannot end up in the secret.
     set_attr(tty, libc::TCSAFLUSH, &quiet)?;
+    *active() = Some((tty.as_raw_fd(), saved));
     let restore = Restore { tty, saved };
     (&*restore.tty).write_all(prompt.as_bytes())?;
     (&*restore.tty).flush()?;
@@ -108,6 +110,25 @@ struct Restore<'a> {
 impl Drop for Restore<'_> {
     fn drop(&mut self) {
         let _ = set_attr(self.tty, libc::TCSAFLUSH, &self.saved);
+        *active() = None;
+    }
+}
+
+/// The terminal and its saved settings while a prompt waits, for [`restore_now`].
+fn active() -> std::sync::MutexGuard<'static, Option<(std::os::fd::RawFd, libc::termios)>> {
+    static ACTIVE: std::sync::Mutex<Option<(std::os::fd::RawFd, libc::termios)>> =
+        std::sync::Mutex::new(None);
+    ACTIVE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Puts the settings of a terminal whose prompt is waiting on another thread back now (echo on
+/// again), for a program that is about to end itself. Does nothing if no prompt waits. The
+/// prompt's descriptor stays open while it waits, so the saved descriptor is still that terminal.
+#[allow(unsafe_code)]
+pub fn restore_now() {
+    if let Some((fd, saved)) = *active() {
+        // SAFETY: `fd` is the open terminal of the waiting prompt; `saved` came from `tcgetattr`.
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
     }
 }
 

@@ -8,6 +8,9 @@
 //!   check (client) and the peer check (server) built into its types, and the typed calls of
 //!   both sides.
 //! - `frame` (private): `u32 LE length || UTF-8 JSON` framing with size limits and end times.
+//! - [`paths`]: where the Bridge keeps its data directory, rollback records and key, per OS.
+//! - `unlock` (Linux): the socket that carries the key file's passphrase to a Bridge that waits
+//!   for it (design unix-bridge.md 2.1), separate from the admin protocol.
 //!
 //! It has no admin server and no CLI. This crate must not depend on `bridge-daemon`,
 //! `bridge-security` or `bridge-storage`.
@@ -137,9 +140,12 @@ compile_error!(
 );
 
 mod frame;
+pub mod paths;
 pub mod process_token;
 pub mod proto;
 pub mod transport;
+#[cfg(target_os = "linux")]
+pub mod unlock;
 
 /// The permanent control for the examples above: every name that they expect to be private
 /// exists. If one is renamed, this doesn't compile, and the example must change too.

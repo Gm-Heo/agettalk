@@ -8,6 +8,8 @@
 #   scripts/linux-check.sh shell                interactive bash in the container
 #   scripts/linux-check.sh cross-account        admin socket tests across two accounts (uid 1000
 #                                               and 1001); the container starts as root for it
+#   scripts/linux-check.sh e2e                  the Linux locked start end to end (S7): init-key,
+#                                               unlock-keys, status, SIGTERM; test folders only
 #   scripts/linux-check.sh --rebuild ...        rebuild the image first
 #
 # Source: mounted read-only at /src. Cargo registry and build output: the named volumes
@@ -58,10 +60,13 @@ case "${1:-check}" in
     # Only root can start processes as two accounts. The script drops to each account with
     # setpriv before it builds or runs anything.
     cmd=(bash /src/scripts/linux-check/cross-account.sh); user=(--user 0) ;;
+  e2e)
+    # The locked start end to end: init-key, unlock-keys, status, SIGTERM (S7). Test folders only.
+    cmd=(bash /src/scripts/linux-check/e2e-unlock.sh) ;;
   -h | --help)
-    sed -n '2,15p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    sed -n '2,17p' "${BASH_SOURCE[0]}"; exit 0 ;;
   *)
-    echo "unknown command: $1 (use check, test, cargo, shell, cross-account)" >&2; exit 1 ;;
+    echo "unknown command: $1 (use check, test, cargo, shell, cross-account, e2e)" >&2; exit 1 ;;
 esac
 
 exec docker run --rm ${interactive[@]+"${interactive[@]}"} ${user[@]+"${user[@]}"} --name "$container" \
