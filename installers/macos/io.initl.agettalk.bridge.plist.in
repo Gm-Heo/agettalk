@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- LaunchAgent of the AGETTALK Bridge (docs/design/unix-bridge.md section 5, decision D5).
+     installers/macos/launch-agent.sh fills in @BRIDGE@ and @LOGS@ and installs it as
+     ~/Library/LaunchAgents/io.initl.agettalk.bridge.plist.
+     - Only in the owner's login session (Aqua): the login Keychain is unlocked there.
+     - Started at login, never restarted by launchd (a refused start stays refused; after an
+       abnormal end the owner looks first).
+     - launchd sends SIGTERM to stop it and SIGKILL after ExitTimeOut (30 s). The Bridge ends
+       itself with code 5 if its shutdown has not finished 20 s after SIGTERM.
+     - Umask 63 = 0o077: nothing it creates is readable by other accounts. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.initl.agettalk.bridge</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@BRIDGE@</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ProcessType</key>
+	<string>Standard</string>
+	<key>ExitTimeOut</key>
+	<integer>30</integer>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>StandardInPath</key>
+	<string>/dev/null</string>
+	<key>StandardOutPath</key>
+	<string>@LOGS@/bridge.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>@LOGS@/bridge.err.log</string>
+</dict>
+</plist>

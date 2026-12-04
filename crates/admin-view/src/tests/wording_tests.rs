@@ -551,12 +551,54 @@ fn texts_on_linux_and_macos_never_say_windows() {
         18443,
         18444,
     ));
+    // S10: what the desktop says about starting the Bridge, and every exit code.
+    texts.extend(
+        [
+            text::START_HOW_TO_SEE_WHY,
+            text::RECOVER_GUIDE,
+            text::NETWORK_FIREWALL_NOTE,
+        ]
+        .map(str::to_owned),
+    );
+    texts.push(text::start_not_found("/Applications/AGETTALK.app"));
+    for code in [0, 1, 3, 4, 5, 6, 7, 101, 134, 137, 143, 42, 0xC000_0409] {
+        texts.push(text::daemon_exit(daemon_exit(code, None)));
+    }
     for t in &texts {
         assert!(
             !t.contains("Windows") && !t.contains("LOCALAPPDATA") && !t.contains("오류 740"),
             "{t:?}"
         );
+        for word in [
+            "시작 메뉴",
+            "콘솔 창",
+            "작업 관리자",
+            "agettalk-bridge.exe",
+            "로그오프",
+        ] {
+            assert!(!t.contains(word), "{word}: {t:?}");
+        }
     }
+}
+
+/// Linux and macOS (S10): a code from a signal (`128 + signal`, the desktop's launcher) names
+/// the signal; `SIGABRT` is an internal error like an aborting panic on Windows. Network first.
+#[cfg(not(windows))]
+#[test]
+fn unix_signal_exits() {
+    assert_eq!(daemon_exit(134, None), DaemonExit::Internal(134));
+    assert_eq!(daemon_exit(137, None), DaemonExit::Unknown(137));
+    let killed = text::daemon_exit(daemon_exit(137, None));
+    assert!(killed.starts_with("137 · 신호 9로 끝났습니다"), "{killed}");
+    let terminated = text::daemon_exit(daemon_exit(143, None));
+    assert!(terminated.contains("신호 15로"), "{terminated}");
+    for t in [killed, terminated] {
+        assert!(t.contains("먼저 네트워크를 끊고"), "{t}");
+    }
+    let other = text::daemon_exit(daemon_exit(42, None));
+    assert!(other.contains("알 수 없는 종료"), "{other}");
+    assert_eq!(crate::exit::signal_of(128), None);
+    assert_eq!(crate::exit::signal_of(193), None);
 }
 
 #[test]

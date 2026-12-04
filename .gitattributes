@@ -6,3 +6,5 @@
 *.iss text eol=crlf
 # The systemd unit template of the Linux packages (installers/linux).
 *.service.in text eol=lf
+# The plist templates of the macOS app and LaunchAgent (installers/macos).
+*.plist.in text eol=lf

@@ -36,7 +36,9 @@ const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 
 const TITLE: &str = "AGETTALK 관리";
 
-/// `--data-dir <folder>`, else `%LOCALAPPDATA%\AGETTALK` (the daemon's default). Only read.
+/// `--data-dir <folder>`, else the daemon's default (`bridge_admin::paths::default_data_dir`:
+/// `%LOCALAPPDATA%\AGETTALK` on Windows, `~/Library/Application Support/AGETTALK` on macOS).
+/// Only read.
 fn data_dir() -> Option<PathBuf> {
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -44,16 +46,23 @@ fn data_dir() -> Option<PathBuf> {
             return args.next().map(PathBuf::from).filter(|p| p.is_absolute());
         }
     }
-    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    base.is_absolute().then(|| base.join("AGETTALK"))
+    bridge_admin::paths::default_data_dir()
 }
+
+/// How the notes name the default data folder.
+#[cfg(windows)]
+const DATA_DIR: &str = "%LOCALAPPDATA%\\AGETTALK";
+#[cfg(target_os = "macos")]
+const DATA_DIR: &str = "~/Library/Application Support/AGETTALK";
+#[cfg(not(any(windows, target_os = "macos")))]
+const DATA_DIR: &str = "$XDG_DATA_HOME/agettalk";
 
 fn note(problem: NoTarget, lang: Lang) -> String {
     match (problem, lang) {
         (NoTarget::ProcessRefused, Lang::Korean) => "이 프로그램은 관리 채널을 쓸 수 없는 방식으로 실행되었습니다(예: 관리자 권한). 긴급 차단도 보낼 수 없습니다. 일반 권한으로 다시 실행하거나, 차단이 필요하면 PC의 네트워크 연결을 끊으세요.".to_owned(),
         (NoTarget::ProcessRefused, Lang::English) => "This program runs in a way that can't use the admin channel (for example, elevated). Even the emergency lock can't be sent. Run it again without elevation, or disconnect this PC from the network if you need to lock.".to_owned(),
-        (NoTarget::NoDataDir, Lang::Korean) => "데이터 폴더(%LOCALAPPDATA%\\AGETTALK)를 알 수 없습니다. 긴급 차단도 보낼 수 없습니다. 차단이 필요하면 PC의 네트워크 연결을 끊으세요.".to_owned(),
-        (NoTarget::NoDataDir, Lang::English) => "The data folder (%LOCALAPPDATA%\\AGETTALK) is unknown. Even the emergency lock can't be sent. Disconnect this PC from the network if you need to lock.".to_owned(),
+        (NoTarget::NoDataDir, Lang::Korean) => format!("데이터 폴더({DATA_DIR})를 알 수 없습니다. 긴급 차단도 보낼 수 없습니다. 차단이 필요하면 PC의 네트워크 연결을 끊으세요."),
+        (NoTarget::NoDataDir, Lang::English) => format!("The data folder ({DATA_DIR}) is unknown. Even the emergency lock can't be sent. Disconnect this PC from the network if you need to lock."),
     }
 }
 

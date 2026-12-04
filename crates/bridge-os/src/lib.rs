@@ -14,6 +14,8 @@
 //!   (`RLIMIT_CORE`, Linux `PR_SET_DUMPABLE`) while secrets are in memory
 //! - [`signals`]  `SIGTERM` and `SIGHUP` handed to a thread through a self-pipe, never blocked
 //! - [`tty`]      reading a secret from the terminal without echo
+//! - [`child`]    terminal sessions of rooms (bridge-pty): waiting for output with a time limit
+//!   (`select` on macOS, where `poll` does not work on terminals), ending a child and its group
 //! - [`macos`]    macOS only: the per-user temporary folder (`confstr`)
 //! - [`keychain`] the Bridge's key-encryption key in the macOS Keychain (the rule is compiled and
 //!   tested on Linux too; the Keychain calls are macOS only)
@@ -31,6 +33,7 @@ compile_error!(
      is off). Run tests without --release"
 );
 
+pub mod child;
 pub mod dir;
 pub mod errno;
 pub mod ids;

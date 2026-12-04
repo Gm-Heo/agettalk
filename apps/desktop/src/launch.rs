@@ -18,6 +18,16 @@
 //!
 //! Waiting for the connection (15 s) is only shown ([`lines`]): the control worker reconnects
 //! as it always does, and nothing is started again because of a timeout.
+//!
+//! # macOS (design W26, S10)
+//! - The daemon is `agettalk-bridge` in the same `AGETTALK.app/Contents/MacOS` folder.
+//! - Detached as far as Unix goes without `unsafe`: a process group of its own
+//!   (`process_group(0)`), so Ctrl-C in a terminal that started the GUI never reaches it, and
+//!   null stdio. There are no jobs to break away from, so `breakaway` means nothing and no start
+//!   is ever retried. Quitting the GUI leaves the Bridge running, as on Windows.
+//! - The daemon reads its key from the login Keychain itself (design 2.1); the GUI passes nothing
+//!   but `--data-dir`. macOS may ask the owner to allow `agettalk-bridge` to use the Keychain.
+//! - A daemon ended by a signal reports `128 + signal`, as shells do (`admin_view::exit`).
 
 use std::ffi::OsString;
 use std::io;
@@ -32,7 +42,11 @@ use bridge_admin::proto::ShutdownMeaning;
 use crate::worker::Wake;
 
 /// The daemon's file name, next to the GUI's.
+#[cfg(windows)]
 pub const BRIDGE_EXE: &str = "agettalk-bridge.exe";
+/// The daemon's file name, next to the GUI's (macOS: in `AGETTALK.app/Contents/MacOS`).
+#[cfg(not(windows))]
+pub const BRIDGE_EXE: &str = "agettalk-bridge";
 /// How long a start waits for the connection before it says "still starting" (section 5).
 pub const CONNECT_WAIT: Duration = Duration::from_secs(15);
 /// How often the launcher thread looks at the child's exit code.
@@ -86,8 +100,24 @@ pub struct RealSpawner;
 impl ChildProcess for std::process::Child {
     fn try_wait(&mut self) -> io::Result<Option<Option<u32>>> {
         // `code() as u32`: an NTSTATUS such as 0xC0000409 comes back negative.
-        Ok(std::process::Child::try_wait(self)?.map(|s| s.code().map(|c| c as u32)))
+        Ok(std::process::Child::try_wait(self)?
+            .map(|s| s.code().map(|c| c as u32).or_else(|| signal(s))))
     }
+}
+
+/// Unix: a process ended by a signal has no code; it is reported as `128 + signal`.
+#[cfg(unix)]
+fn signal(status: std::process::ExitStatus) -> Option<u32> {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .signal()
+        .and_then(|n| u32::try_from(n).ok())
+        .map(|n| 128 + n)
+}
+
+#[cfg(not(unix))]
+fn signal(_: std::process::ExitStatus) -> Option<u32> {
+    None
 }
 
 impl Spawner for RealSpawner {
@@ -120,8 +150,14 @@ impl Spawner for RealSpawner {
             }
             command.creation_flags(flags);
         }
-        #[cfg(not(windows))]
-        let _ = breakaway;
+        #[cfg(unix)]
+        {
+            // A group of its own: a Ctrl-C in the terminal that started the GUI goes to the
+            // terminal's foreground group only. There are no jobs to break away from.
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+            let _ = breakaway;
+        }
         command.spawn()
     }
 }
@@ -188,14 +224,16 @@ impl<S: Spawner> Supervisor<S> {
             }
         };
         let args = [OsString::from("--data-dir"), self.data_dir.clone().into()];
+        // Windows error numbers. On Unix 5 is EIO and nothing is 740: neither means a job or
+        // elevation there, so neither is looked at.
         let failure = |e: &io::Error| match e.raw_os_error() {
-            Some(ERROR_ELEVATION_REQUIRED) => StartFailure::Elevation,
+            Some(ERROR_ELEVATION_REQUIRED) if cfg!(windows) => StartFailure::Elevation,
             code => StartFailure::Os(code),
         };
         let started = match self.spawner.spawn(&exe, &args, true) {
             Ok(child) => Ok((child, true)),
             // The job doesn't allow a breakaway: once more, inside it, and say so.
-            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
                 match self.spawner.spawn(&exe, &args, false) {
                     Ok(child) => Ok((child, false)),
                     Err(e) => Err(failure(&e)),
@@ -518,6 +556,7 @@ mod tests {
         assert_eq!(calls(&fake).len(), 2);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_refused_breakaway_is_tried_once_more_without_it() {
         let fake = Fake {
@@ -551,6 +590,7 @@ mod tests {
         assert!(!s.has_child());
     }
 
+    #[cfg(windows)]
     #[test]
     fn elevation_required_is_a_failure_without_a_retry() {
         let fake = Fake {
@@ -769,6 +809,67 @@ mod tests {
         assert_eq!(code, Some(7));
         assert!(RealSpawner.is_file(&cmd));
         assert!(!RealSpawner.is_file(&cmd.with_file_name("no-such-agettalk.exe")));
+    }
+
+    /// Unix (macOS): 5 is EIO and 740 is nothing. Neither is a refused breakaway or elevation, so
+    /// there is no second try and no warning about a job.
+    #[cfg(unix)]
+    #[test]
+    fn unix_errors_are_plain_errors_without_a_retry() {
+        for code in [ERROR_ACCESS_DENIED, ERROR_ELEVATION_REQUIRED] {
+            let fake = Fake {
+                exists: true,
+                ..Fake::default()
+            };
+            fake.script.lock().unwrap().results = [Err(code), Ok(())].into();
+            let mut s = supervisor(&fake);
+            assert_eq!(
+                s.start(),
+                vec![LaunchEvent::NotStarted(StartFailure::Os(Some(code)))]
+            );
+            assert_eq!(calls(&fake).len(), 1);
+            assert!(!s.has_child());
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_code(child: &mut std::process::Child) -> Option<u32> {
+        let start = Instant::now();
+        loop {
+            if let Some(code) = ChildProcess::try_wait(child).unwrap() {
+                return code;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The real spawner on Unix (run by the owner on the Mac): the exit code, a signal as
+    /// `128 + signal`, and a process group of the child's own. With `/bin/sh` as the child (tests
+    /// only), so that no Bridge runs.
+    #[cfg(unix)]
+    #[test]
+    fn the_real_spawner_on_unix_reads_codes_and_signals_and_starts_a_group() {
+        let sh = PathBuf::from("/bin/sh");
+        let run = |script: &str| {
+            let args = [OsString::from("-c"), script.into()];
+            RealSpawner.spawn(&sh, &args, true).unwrap()
+        };
+        assert_eq!(wait_for_code(&mut run("exit 7")), Some(7));
+        assert_eq!(wait_for_code(&mut run("kill -TERM $$")), Some(128 + 15));
+
+        let mut sleeper = run("sleep 30");
+        let pid = sleeper.id();
+        let group = std::process::Command::new("ps")
+            .args(["-o", "pgid=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let group = String::from_utf8_lossy(&group.stdout).trim().to_owned();
+        let _ = sleeper.kill();
+        assert_eq!(wait_for_code(&mut sleeper), Some(128 + 9));
+        assert_eq!(group, pid.to_string(), "the child leads a group of its own");
+        assert!(RealSpawner.is_file(&sh));
+        assert!(!RealSpawner.is_file(Path::new("/bin/no-such-agettalk")));
     }
 
     #[test]

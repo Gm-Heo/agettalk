@@ -279,10 +279,12 @@
 **S10. macOS GUI와 패키징** (senior, [Mac 필요])
 - 파일: `apps/desktop`(글꼴, `launch.rs`, 종료 코드, 데이터 폴더), `.app` 묶기와 ad-hoc 서명, LaunchAgent, `installers/macos/`(dmg).
 - [여기] desktop은 Windows 회귀 테스트만. Mac 빌드와 실행은 소유자.
+- 구현 메모(2026-12-05, **Mac에서 빌드·실행 미검증**): ① GUI: 데이터 폴더 기본값은 `bridge_admin::paths::default_data_dir()`(문구의 폴더 표기는 OS별 `DATA_DIR`), Bridge는 GUI 옆의 `agettalk-bridge`(`.app`의 `Contents/MacOS`), Unix에서 자식은 자기 프로세스 그룹(`process_group(0)`, GUI를 닫아도 Bridge가 남음), 신호 종료는 128+신호(`launch.rs` `signal`), 740·오류 5 재시도는 Windows만. 한글 글꼴은 macOS에서 Apple SD Gothic Neo → AppleGothic → Arial Unicode. 키체인은 Bridge가 직접 묻으므로(GUI는 잠금 해제를 하지 않음) GUI 변경 없음. ② `admin-view`: 시작 거부·알 수 없는 종료(`신호 N`, 134=SIGABRT는 내부 오류)·복구 안내·방화벽 문구를 OS별로 나눴고 Windows 문자열은 바이트 그대로. ③ 패키징: `installers/macos/build.sh`(`.app` + ad-hoc 서명 + `hdiutil` dmg, 아이콘은 `icon-full.png`에서 `sips`·`iconutil`), `Info.plist.in`, LaunchAgent `io.initl.agettalk.bridge.plist.in`(Aqua, RunAtLoad, KeepAlive false, ExitTimeOut 30, Umask 077)과 `launch-agent.sh install|uninstall|status`(데이터·기록·키체인·로그를 지우지 않음). 예전 `installers/unix-bridge.sh`(미지원 안내용)는 지웠습니다. 메뉴 막대는 D4로 미룸. ④ 꽉 찬 대기열 진단 `a_full_queue_on_this_mac`(ignored, 출력만). ⑤ 확인: `bridge-os`·`bridge-pty`·`bridge-admin`은 `aarch64-apple-darwin` clippy 통과. SQLCipher·ring을 쓰는 crate와 GUI는 Apple SDK(C 컴파일러)가 필요해 교차 검사하지 못했고 코드 검토만 했습니다. 소유자 순서와 확인 목록은 `docs/MACOS-ko.md` 12절.
 
 **S11. PTY Unix 확인 (A7 일부)** (implementer)
 - `bridge-pty` 테스트를 bash와 zsh로 실행합니다. 데몬 연결은 E2 범위라 여기서 하지 않습니다.
 - [여기] 컨테이너(bash, zsh 설치). [Mac 필요] zsh.
+- 구현 메모(2026-12-05): `tests/unix_shells.rs`(bash, zsh 각각: 한글 입출력, 종료 코드, 크기, `kill`, drop, SIGHUP 무시, 남겨진 백그라운드 작업). 컨테이너는 `AGETTALK_PTY_REQUIRE_ZSH=1`로 zsh가 없으면 실패. 찾은 결함 두 가지와 수정(`session/unix.rs`, `bridge_os::child`): ① portable-pty의 `kill`은 pid에 SIGHUP 한 번뿐이라 SIGHUP을 무시하는 프로그램이 `kill`·drop 뒤에도 살아남음(시험으로 확인) → 대기 스레드(유일한 회수자라 pid 재사용 위험 없음)가 SIGHUP 뒤 3초(`KILL_GRACE`) 안에 끝나지 않으면 그 프로세스 그룹에 SIGKILL. ② 남겨진 작업이 터미널을 쥐고 있으면 읽기가 EOF를 보지 못해 `Exited`가 오지 않음(추론, 수정 전 시험은 다른 이유로 실패해 재현 기록 없음) → Unix 읽기는 `poll`(macOS는 터미널에서 `poll`이 동작하지 않아 `select`)로 100 ms씩 기다리고, 자식이 끝난 뒤 250 ms 조용하거나 10초·1 MiB를 넘으면 끝으로 봄. 대기 스레드는 이제 상태를 먼저 보낸 뒤 writer·master를 닫음(모든 OS. 읽기 쪽은 출력이 끝난 뒤에야 상태를 받으므로 사건 순서는 같고, Unix에서 writer를 닫을 때 쓰는 EOF가 막혀도 `Exited`가 기다리지 않음). 한계: 프로세스 그룹을 떠난(`setsid`) 프로세스는 죽이지 않고 터미널만 잃음.
 
 **의존 관계**
 - S0 → S1 → (S2 → S3 → S4 → S5)와 (S6 → S8)을 병렬로.

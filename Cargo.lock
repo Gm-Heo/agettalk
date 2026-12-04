@@ -759,6 +759,7 @@ dependencies = [
 name = "bridge-pty"
 version = "0.1.0"
 dependencies = [
+ "bridge-os",
  "portable-pty",
  "thiserror 2.0.21",
  "tokio",

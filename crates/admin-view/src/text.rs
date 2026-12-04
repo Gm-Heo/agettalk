@@ -1166,15 +1166,41 @@ pub fn warning(w: Warning) -> String {
 pub fn daemon_exit(e: DaemonExit) -> String {
     match e {
         DaemonExit::Clean => "0 · 정상 종료. 차단·폐기가 모두 저장되었습니다. 다음 시작이 된다는 보장은 아닙니다.".to_owned(),
-        DaemonExit::StartRefused => "1 · Bridge가 시작하지 못했습니다. 서비스와 페어링은 열리지 않았습니다. 원인은 콘솔에만 표시됩니다. 시작 메뉴의 ‘agettalk Bridge’(콘솔 창)로 다시 시작해 원인을 보거나 `agettalk-bridge recover`를 실행하세요.".to_owned(),
+        DaemonExit::StartRefused => START_REFUSED.to_owned(),
         DaemonExit::Forced => "3 · 강제 종료되었습니다. 저장이 보장되지 않습니다. 먼저 네트워크를 끊고, 다시 시작한 뒤 기기 목록과 차단 상태를 확인하세요.".to_owned(),
         DaemonExit::Unsaved => "5 · 저장되지 않았거나 저장 여부를 알 수 없는 변경이 있습니다(확인 후 종료 포함). 먼저 네트워크를 끊고 ‘저장이 멈춘 경우’를 따르세요.".to_owned(),
         DaemonExit::ProtectionBehind => "6 · 차단·폐기는 저장됐지만 보호 정보가 갱신되지 않았습니다. 다음 시작이 거부될 수 있습니다. 폴더를 그대로 두고 이전 사본으로 바꾸지 마세요.".to_owned(),
         DaemonExit::SavingFailed(Some(SavingFailure::AuditEntriesOnly)) => "7 · 거절한 페어링의 감사 기록 일부만 빠졌습니다. 차단·폐기·승인은 저장되었습니다.".to_owned(),
         DaemonExit::SavingFailed(Some(SavingFailure::RecordsMayBeMissing) | None) => "7 · 이 실행의 일부 기록이 저장되지 않았을 수 있습니다. 먼저 네트워크를 끊고, 다시 시작한 뒤 기기 목록과 차단 상태를 확인하세요.".to_owned(),
         DaemonExit::Internal(code) => format!("{} · 내부 오류로 중단되었습니다. 저장 중이던 변경이 사라졌을 수 있습니다. 먼저 네트워크를 끊고 확인하세요.", exit_code_text(code)),
-        DaemonExit::Unknown(code) => format!("{code} · 알 수 없는 종료입니다(작업 관리자 등 외부에서 끝냈을 수 있음). 저장이 보장되지 않습니다. 먼저 네트워크를 끊고, 다시 시작한 뒤 기기 목록과 차단 상태를 확인하세요."),
+        DaemonExit::Unknown(code) => unknown_exit(code),
     }
+}
+
+#[cfg(windows)]
+const START_REFUSED: &str = "1 · Bridge가 시작하지 못했습니다. 서비스와 페어링은 열리지 않았습니다. 원인은 콘솔에만 표시됩니다. 시작 메뉴의 ‘agettalk Bridge’(콘솔 창)로 다시 시작해 원인을 보거나 `agettalk-bridge recover`를 실행하세요.";
+#[cfg(target_os = "macos")]
+const START_REFUSED: &str = "1 · Bridge가 시작하지 못했습니다. 서비스와 페어링은 열리지 않았습니다. 원인은 터미널(LaunchAgent로 시작했다면 ~/Library/Logs/AGETTALK)에만 표시됩니다. 터미널에서 /Applications/AGETTALK.app/Contents/MacOS/agettalk-bridge 를 실행해 원인을 보거나 `agettalk-bridge recover`를 실행하세요.";
+#[cfg(not(any(windows, target_os = "macos")))]
+const START_REFUSED: &str = "1 · Bridge가 시작하지 못했습니다. 서비스와 페어링은 열리지 않았습니다. 원인은 터미널이나 서비스 기록(journalctl --user -u agettalk-bridge)에만 표시됩니다. 터미널에서 agettalk-bridge를 실행해 원인을 보거나 `agettalk-bridge recover`를 실행하세요.";
+
+#[cfg(windows)]
+fn unknown_exit(code: u32) -> String {
+    format!(
+        "{code} · 알 수 없는 종료입니다(작업 관리자 등 외부에서 끝냈을 수 있음). 저장이 보장되지 않습니다. 먼저 네트워크를 끊고, 다시 시작한 뒤 기기 목록과 차단 상태를 확인하세요."
+    )
+}
+
+/// Linux and macOS: a code from a signal (`128 + signal`) names the signal.
+#[cfg(not(windows))]
+fn unknown_exit(code: u32) -> String {
+    let how = match crate::exit::signal_of(code) {
+        Some(signal) => format!("신호 {signal}로 끝났습니다(kill 등 외부에서 끝냈을 수 있음)"),
+        None => "알 수 없는 종료입니다(kill 등 외부에서 끝냈을 수 있음)".to_owned(),
+    };
+    format!(
+        "{code} · {how}. 저장이 보장되지 않습니다. 먼저 네트워크를 끊고, 다시 시작한 뒤 기기 목록과 차단 상태를 확인하세요."
+    )
 }
 
 /// A code as Windows reports it: small codes in decimal, an NTSTATUS in hex.
@@ -1198,7 +1224,10 @@ pub fn exit_knowledge(k: ExitKnowledge) -> String {
     }
 }
 
+#[cfg(windows)]
 pub const RECOVER_GUIDE: &str = "시작이 거부되었습니다. 폴더를 그대로 두고 `agettalk-bridge recover`로 원인과 선택지를 확인하세요. 이 명령은 새 콘솔 창에서만 실행됩니다.";
+#[cfg(not(windows))]
+pub const RECOVER_GUIDE: &str = "시작이 거부되었습니다. 폴더를 그대로 두고 `agettalk-bridge recover`로 원인과 선택지를 확인하세요. 이 명령은 터미널에서만 실행됩니다.";
 
 pub fn recover_exit(r: RecoverExit) -> String {
     match r {
@@ -2297,11 +2326,25 @@ pub const START_DISMISS: &str = "시작 결과 닫기";
 pub const START_PROCESS_REFUSED: &str = "이 창은 관리 채널이 받지 않는 방식(예: 관리자 권한)으로 실행되어 Bridge를 시작하지 않습니다. 관리자 권한 없이 다시 여세요.";
 /// A start that ended with code 1 is often refused because another Bridge already has the
 /// folder; the GUI then connects to that one.
+#[cfg(windows)]
 pub const START_HOW_TO_SEE_WHY: &str = "원인을 보려면 시작 메뉴의 ‘agettalk Bridge’(콘솔 창)로 시작하세요. 이미 다른 Bridge가 이 폴더를 쓰고 있으면 이 창은 그 Bridge에 연결합니다.";
+#[cfg(target_os = "macos")]
+pub const START_HOW_TO_SEE_WHY: &str = "원인을 보려면 터미널에서 /Applications/AGETTALK.app/Contents/MacOS/agettalk-bridge 를 실행하세요. 이미 다른 Bridge가 이 폴더를 쓰고 있으면 이 창은 그 Bridge에 연결합니다.";
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const START_HOW_TO_SEE_WHY: &str = "원인을 보려면 터미널에서 agettalk-bridge를 실행하세요. 이미 다른 Bridge가 이 폴더를 쓰고 있으면 이 창은 그 Bridge에 연결합니다.";
+
+/// Where the daemon must be, in [`start_not_found`].
+#[cfg(windows)]
+const BRIDGE_BESIDE: &str = "이 관리 프로그램과 같은 폴더에 agettalk-bridge.exe가 있어야 합니다";
+#[cfg(target_os = "macos")]
+const BRIDGE_BESIDE: &str =
+    "AGETTALK.app 안의 Contents/MacOS 폴더에 agettalk-bridge가 함께 있어야 합니다";
+#[cfg(not(any(windows, target_os = "macos")))]
+const BRIDGE_BESIDE: &str = "이 관리 프로그램과 같은 폴더에 agettalk-bridge가 있어야 합니다";
 
 pub fn start_not_found(path: &str) -> String {
     format!(
-        "Bridge 실행 파일을 찾지 못했습니다: {}. 이 관리 프로그램과 같은 폴더에 agettalk-bridge.exe가 있어야 합니다. 다시 설치하세요. Bridge는 실행되지 않았습니다.",
+        "Bridge 실행 파일을 찾지 못했습니다: {}. {BRIDGE_BESIDE}. 다시 설치하세요. Bridge는 실행되지 않았습니다.",
         safe_name(path)
     )
 }
@@ -2345,13 +2388,19 @@ pub const LAN_WARNING: [&str; 4] = [
 ];
 #[cfg(windows)]
 const LAN_FIREWALL: &str = "다음 시작 때 Windows 방화벽이 agettalk-bridge의 '개인 네트워크' 허용을 물을 수 있습니다. 개인 네트워크만 허용하고 공용 네트워크는 허용하지 마세요.";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const LAN_FIREWALL: &str = "macOS 방화벽이 켜져 있으면 다음 시작 때 agettalk-bridge가 들어오는 연결을 받을지 물을 수 있습니다(서명 없는 개발 빌드는 다시 빌드할 때마다). 허용해도 Bridge는 사설 주소에서 온 연결만 받습니다. 공유기의 포트 포워딩은 열지 마세요.";
+#[cfg(not(any(windows, target_os = "macos")))]
 const LAN_FIREWALL: &str = "이 PC의 방화벽이 켜져 있으면 다음 시작부터 들어오는 연결을 허용해야 할 수 있습니다. 같은 네트워크(사설 주소)에서 오는 연결만 허용하고, 인터넷 쪽에는 열지 마세요.";
 /// The same, short, for the dialog: it must fit the smallest window with its buttons.
 pub const LAN_DIALOG_WARNING: [&str; 2] = [
     "같은 공유기에 연결된 다른 기기도 이 PC의 포트에 연결을 시도할 수 있습니다(사설 주소에서 온 연결만, 주소마다 한도).",
-    "외부 접속은 여전히 막혀 있습니다. 포트 포워딩을 열지 말고, 방화벽은 개인 네트워크만 허용하세요.",
+    LAN_DIALOG_FIREWALL,
 ];
+#[cfg(windows)]
+const LAN_DIALOG_FIREWALL: &str = "외부 접속은 여전히 막혀 있습니다. 포트 포워딩을 열지 말고, 방화벽은 개인 네트워크만 허용하세요.";
+#[cfg(not(windows))]
+const LAN_DIALOG_FIREWALL: &str = "외부 접속은 여전히 막혀 있습니다. 포트 포워딩을 열지 말고, 방화벽은 같은 네트워크만 허용하세요.";
 /// Typed to open the PC to the home network.
 pub const LAN_PROMPT: &str = "같은 네트워크에서 접속을 받으려면 다음 낱말을 그대로 입력하세요";
 pub const LAN_WORD: &str = "같은 네트워크";
@@ -2438,7 +2487,9 @@ pub fn permission_lines(id: &DeviceId, name: &str, granted: bool) -> Vec<String>
 pub const NETWORK_INTRO: &str = "Bridge가 어디에서 휴대폰의 연결을 기다릴지 정합니다. 이 PC에서만 바꿀 수 있고, 바꿀 때마다 감사 기록에 남습니다. 기본은 이 PC 안(127.0.0.1)에서만 받는 것입니다.";
 #[cfg(windows)]
 pub const NETWORK_FIREWALL_NOTE: &str = "같은 네트워크 접속을 켠 뒤 처음 시작하면 Windows 방화벽이 agettalk-bridge를 허용할지 물을 수 있습니다. '개인 네트워크'만 허용하세요. 방화벽이나 공유기 설정은 이 프로그램이 바꾸지 않습니다.";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub const NETWORK_FIREWALL_NOTE: &str = "같은 네트워크 접속을 켠 뒤 처음 시작하면 macOS 방화벽(시스템 설정 → 네트워크 → 방화벽, 켜져 있을 때)이 agettalk-bridge의 들어오는 연결을 허용할지 물을 수 있습니다. 서명 없는 개발 빌드는 다시 빌드할 때마다 다시 물을 수 있습니다. 방화벽이나 공유기 설정은 이 프로그램이 바꾸지 않습니다.";
+#[cfg(not(any(windows, target_os = "macos")))]
 pub const NETWORK_FIREWALL_NOTE: &str = "같은 네트워크 접속을 켠 뒤에는 이 PC의 방화벽(ufw, firewalld, macOS 방화벽 등)이 서비스·페어링 포트로 들어오는 연결을 막을 수 있습니다. 허용하려면 같은 네트워크(사설 주소)에서 오는 연결만 허용하세요. 방화벽이나 공유기 설정은 이 프로그램이 바꾸지 않습니다.";
 pub const NETWORK_NAT_NOTE: &str = "공유기가 들어오는 연결의 출발 주소를 공유기 자신의 주소로 바꾸면(source NAT), 서로 다른 휴대폰이 한 출발지로 보여 연결 한도를 함께 씁니다.";
 pub const NETWORK_RESTART_NEEDED: &str =

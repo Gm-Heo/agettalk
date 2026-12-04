@@ -313,6 +313,62 @@ async fn a_live_socket_is_never_removed_even_with_a_full_queue() {
     drop((squatter, queued));
 }
 
+/// macOS, for the owner (Mac checklist ③, design S6 ④; docs/MACOS-ko.md): what a live socket
+/// with a full queue looks like on this Mac. It prints what it sees and asserts only that nothing
+/// waits for ever. Expected from the macOS documentation (not verified): the connect that finds
+/// the queue full is refused with `ECONNREFUSED`, the probe then says `Leftover`, and a bind over
+/// it removes the live socket (the limit in the module text of `unix.rs`). Run:
+/// `cargo test -p bridge-admin --lib a_full_queue_on_this_mac -- --ignored --nocapture`
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "a diagnostic for the owner's Mac: it prints what it sees"]
+async fn a_full_queue_on_this_mac() {
+    use std::os::unix::fs::MetadataExt;
+    let place = Place::new("fq");
+    mkdir(&place.folder(), 0o700);
+    // A listener of this account that never accepts, with a queue of one.
+    let squatter = std::os::unix::net::UnixListener::bind(place.socket()).unwrap();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&squatter);
+    // SAFETY: plain call on a valid listening socket.
+    assert_eq!(unsafe { libc::listen(fd, 1) }, 0);
+    let before = fs::symlink_metadata(place.socket()).unwrap().ino();
+    eprintln!("empty queue: probe = {:?}", probe(&place.socket()));
+    let mut queued = Vec::new();
+    let why = loop {
+        match timeout(ms(500), tokio::net::UnixStream::connect(place.socket())).await {
+            Ok(Ok(stream)) => queued.push(stream),
+            Ok(Err(e)) => break format!("refused: {e} (errno {:?})", e.raw_os_error()),
+            Err(_) => break "a connect waited 500 ms".to_owned(),
+        }
+        if queued.len() >= 200 {
+            break "200 connections queued without a refusal".to_owned();
+        }
+    };
+    eprintln!("after {} queued connections: {why}", queued.len());
+    eprintln!("full queue: probe = {:?}", probe(&place.socket()));
+    let target = place.target();
+    let client = connect(&target, Lane::LockNow, Instant::now() + ms(200))
+        .await
+        .err();
+    eprintln!("a client now gets: {client:?}");
+    let result = tokio::task::spawn_blocking({
+        let (data, base) = (place.data.clone(), place.base.clone());
+        move || AdminListener::bind_in(&data, &process(), base).err()
+    });
+    let result = timeout(LIMIT, result).await.expect("bind waited").unwrap();
+    eprintln!("a bind over it gives: {result:?} (None: it bound)");
+    let after = fs::symlink_metadata(place.socket()).map(|m| m.ino());
+    eprintln!(
+        "the live socket afterwards: {}",
+        if after.as_ref().ok() == Some(&before) {
+            "kept"
+        } else {
+            "REMOVED or replaced"
+        }
+    );
+    drop((squatter, queued));
+}
+
 #[tokio::test]
 async fn a_replaced_socket_is_lost_for_good_and_never_removed() {
     let place = Place::new("rp");

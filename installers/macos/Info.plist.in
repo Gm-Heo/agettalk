@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- AGETTALK.app (installers/macos/build.sh fills in @VERSION@ and @BUILD@). The main executable
+     is the admin GUI; agettalk-bridge and agettalk-admin sit next to it in Contents/MacOS, where
+     the GUI looks for the Bridge (apps/desktop/src/launch.rs). Unsigned development build:
+     ad-hoc signature only (docs/MACOS-ko.md). -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>ko</string>
+	<key>CFBundleDisplayName</key>
+	<string>AGETTALK</string>
+	<key>CFBundleExecutable</key>
+	<string>agettalk-desktop</string>
+	<key>CFBundleIconFile</key>
+	<string>AGETTALK</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.initl.agettalk.desktop</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>AGETTALK</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@BUILD@</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>MIT OR Apache-2.0. 미서명 개발 빌드</string>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+</dict>
+</plist>

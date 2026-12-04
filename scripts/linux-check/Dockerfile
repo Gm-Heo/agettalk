@@ -4,7 +4,8 @@
 # Same Rust release as the Windows host (rustc 1.100.1, 2026-12-04).
 FROM rust:1.100.1-slim-bookworm
 
-# gcc and libc6-dev come with the slim image. bash runs the PTY tests; zsh is for S11.
+# gcc and libc6-dev come with the slim image. bash and zsh run the PTY tests of S11
+# (crates/bridge-pty/tests/unix_shells.rs; AGETTALK_PTY_REQUIRE_ZSH below makes a missing zsh fail).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends bash zsh procps \
  && rm -rf /var/lib/apt/lists/* \
@@ -62,7 +63,8 @@ ENV CARGO_HOME=/cargo-home \
     AGETTALK_TEST_ROOT=/work/agettalk-tests \
     XDG_RUNTIME_DIR=/work/run \
     AGETTALK_OS_FIXTURES=/work/fixtures \
-    AGETTALK_OS_OTHER_UID=1001
+    AGETTALK_OS_OTHER_UID=1001 \
+    AGETTALK_PTY_REQUIRE_ZSH=1
 
 USER agt
 WORKDIR /src
