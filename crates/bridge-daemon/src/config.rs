@@ -141,6 +141,40 @@ pub fn default_data_dir() -> Option<PathBuf> {
     base.is_absolute().then(|| base.join("AGETTALK"))
 }
 
+/// Linux: the passphrase-locked key file that `init-key` makes and a start will unlock (design
+/// unix-bridge.md 2.1, W16): `$XDG_STATE_HOME/agettalk/bridge-key`, or
+/// `$HOME/.local/state/agettalk/bridge-key` when `XDG_STATE_HOME` is unset or empty (the XDG
+/// default). A variable that is set but not an absolute path is refused, not skipped.
+#[cfg(target_os = "linux")]
+pub fn default_key_file() -> Result<PathBuf, &'static str> {
+    key_file_from(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
+}
+
+/// [`default_key_file`] for given values of `XDG_STATE_HOME` and `HOME`.
+#[cfg(target_os = "linux")]
+pub fn key_file_from(
+    state_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Result<PathBuf, &'static str> {
+    let state = match state_home.filter(|v| !v.is_empty()) {
+        Some(v) => {
+            let p = PathBuf::from(v);
+            if !p.is_absolute() {
+                return Err("XDG_STATE_HOME is set but is not an absolute path");
+            }
+            p
+        }
+        None => {
+            let home = PathBuf::from(home.filter(|v| !v.is_empty()).ok_or("HOME is not set")?);
+            if !home.is_absolute() {
+                return Err("HOME is not an absolute path");
+            }
+            home.join(".local/state")
+        }
+    };
+    Ok(state.join("agettalk/bridge-key"))
+}
+
 /// Bind policy: loopback always allowed; a private address of this PC with same-network access
 /// on (`lan_access`); anything else needs `allow_external` AND the G4 gate. The unspecified
 /// address (`0.0.0.0`, `[::]`) is never a private address.
@@ -688,5 +722,41 @@ mod tests {
             ..BridgeConfig::default()
         };
         assert_eq!(c.validate(), Err(ConfigError::BadWsIdleTimeout));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod key_file_tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::key_file_from;
+
+    fn os(s: &str) -> Option<OsString> {
+        Some(s.into())
+    }
+
+    #[test]
+    fn xdg_state_home_or_the_xdg_default() {
+        assert_eq!(
+            key_file_from(os("/var/state"), os("/home/me")),
+            Ok(PathBuf::from("/var/state/agettalk/bridge-key"))
+        );
+        for unset in [None, os("")] {
+            assert_eq!(
+                key_file_from(unset, os("/home/me")),
+                Ok(PathBuf::from("/home/me/.local/state/agettalk/bridge-key"))
+            );
+        }
+    }
+
+    /// A relative value would depend on the current folder: refused, never skipped or joined.
+    #[test]
+    fn relative_or_missing_values_are_refused() {
+        assert!(key_file_from(os("state"), os("/home/me")).is_err());
+        assert!(key_file_from(os("./state"), os("/home/me")).is_err());
+        assert!(key_file_from(None, os("home/me")).is_err());
+        assert!(key_file_from(None, None).is_err());
+        assert!(key_file_from(os(""), os("")).is_err());
     }
 }

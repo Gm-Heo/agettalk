@@ -5,7 +5,8 @@
 //! put back, which SQLCipher alone does not. File names, sizes, timestamps, the SQLCipher salt and
 //! the rollback journal header stay visible. See docs/adr/0004-db-encryption-and-keys.md for the full boundary.
 //!
-//! * [`protect`] keys wrapped by the OS (Windows DPAPI; other platforms refuse)
+//! * [`protect`] keys wrapped by the OS (Windows DPAPI; macOS Keychain; the Linux passphrase key
+//!   file, which the start cannot unlock yet; other platforms refuse)
 //! * [`rooms`]   the SSH/DB room configuration records (schema 3)
 //! * [`network`] the network settings record (schema 4)
 //! * `seal`      per-record encryption bound to store, schema, table and row (inside SQLCipher)

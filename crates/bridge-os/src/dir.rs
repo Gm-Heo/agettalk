@@ -311,6 +311,16 @@ impl Dir {
         Ok(File::from(fd))
     }
 
+    /// Remove the name `name` of a non-directory entry (`unlinkat` without `AT_REMOVEDIR`; a link
+    /// is removed itself, never its target). The directory is not flushed.
+    #[allow(unsafe_code)]
+    pub fn remove_file(&self, name: &OsStr) -> Result<(), Error> {
+        let c = name_of(name)?;
+        // SAFETY: `c` is NUL-terminated and outlives the call.
+        retry(|| check(unsafe { libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), 0) }))?;
+        Ok(())
+    }
+
     /// `lstat` of `name`: a link is described, not followed. For judging entries without opening
     /// them (an entry that another account owns may not be openable at all).
     pub fn stat_at(&self, name: &OsStr) -> Result<Meta, Error> {

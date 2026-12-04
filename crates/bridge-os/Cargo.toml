@@ -16,5 +16,10 @@ libc = "=0.2.191"
 thiserror.workspace = true
 zeroize.workspace = true
 
+# macOS Keychain (design 2.1, owner approval D3 2026-12-04). Bindings to Security.framework: no C
+# build, only a link to the system framework, so the crate still checks without an Apple SDK.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "=3.7.0", default-features = false }
+
 [lints]
 workspace = true

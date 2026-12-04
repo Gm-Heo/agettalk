@@ -43,6 +43,10 @@ thiserror.workspace = true
 base64.workspace = true
 time.workspace = true
 
+# `init-key` and `change-passphrase` (Linux): passphrase input without echo, and the account check.
+[target.'cfg(target_os = "linux")'.dependencies]
+bridge-os = { path = "../bridge-os" }
+
 [target.'cfg(windows)'.dependencies]
 # Only to list the PC's own addresses for same-network access (`netif.rs`).
 windows-sys = { workspace = true, features = [

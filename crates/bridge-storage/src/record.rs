@@ -806,6 +806,15 @@ fn protector_text(e: &ProtectError) -> String {
              whether the record is damaged or its key is only unavailable for now. Sign in to \
              the usual Windows profile and try again. Do not delete the record"
         ),
+        // Only the macOS and Linux protectors return these; DPAPI never does.
+        ProtectError::Rejected
+        | ProtectError::KeyLocked(_)
+        | ProtectError::BadKeyItem
+        | ProtectError::Random => format!(
+            "the rollback record could not be protected or decrypted ({e}). This does not show \
+             whether the record is damaged or its key is only unavailable for now. Do not delete \
+             the record"
+        ),
     }
 }
 
@@ -839,6 +848,11 @@ impl Failure {
             Self::NotWritten(RecordError::Protector(e)) => match e {
                 ProtectError::Unsupported(_) => false,
                 ProtectError::Os(_) | ProtectError::Size | ProtectError::Empty => true,
+                // Not from DPAPI. Like a DPAPI failure, the key may only be unavailable for now.
+                ProtectError::Rejected
+                | ProtectError::KeyLocked(_)
+                | ProtectError::BadKeyItem
+                | ProtectError::Random => true,
             },
             Self::NotWritten(
                 RecordError::InvalidRoot

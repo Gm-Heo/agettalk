@@ -121,6 +121,13 @@ postgres-protocol = { path = "third_party/postgres-protocol" }
 # check path crates).
 oracledb = { path = "third_party/oracledb" }
 
+# Argon2id of the Linux key file (bridge-storage protect/keyfile.rs, 64 MiB) takes about 1.5 s per
+# derivation unoptimised, so its tests and a debug `init-key` crawl. Only speed changes.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 

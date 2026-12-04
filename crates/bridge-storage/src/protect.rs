@@ -4,13 +4,29 @@
 //! [`KeyPurpose`]. There is no plaintext fallback: a platform without an implementation returns
 //! [`ProtectError::Unsupported`].
 //!
+//! - Windows: DPAPI CurrentUser (below).
+//! - macOS: [`WrappedKek`] with the KEK from the login keychain (`bridge_os::keychain`): read, or
+//!   made only if the item does not exist; any other Keychain failure is
+//!   [`ProtectError::KeyLocked`]. Not run on a Mac yet (design unix-bridge.md S2 "[Mac 필요]").
+//! - Linux: [`WrappedKek`] with the KEK from the passphrase-locked key file ([`keyfile`], made by
+//!   `agettalk-bridge init-key`). Unlocking it at start needs the passphrase from the terminal
+//!   or the unlock socket, which is design slice S7: until then [`platform_protector`] refuses,
+//!   and S7 passes the protector from [`keyfile::KeyFile::unlock`] to the store instead.
+//!
 //! Limit: Windows DPAPI (CurrentUser) protects against other users and offline disk access. Any
 //! process already running as the same user can call DPAPI too. The entropy below is public and
-//! only separates uses from each other; it is not a secret.
+//! only separates uses from each other; it is not a secret. The same holds for the Keychain
+//! (a process the user allowed) and for an unlocked key file (the KEK is in the Bridge's memory).
 
 use std::sync::Arc;
 
 use zeroize::Zeroizing;
+
+#[cfg(any(target_os = "linux", test))]
+pub mod keyfile;
+mod wrapped;
+
+pub use wrapped::{KEK_LEN, WrappedKek};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyPurpose {
@@ -49,6 +65,25 @@ pub enum ProtectError {
     /// It reported success, but the result was empty. Such a value could never be decrypted.
     #[error("the OS key store returned no data")]
     Empty,
+    /// [`WrappedKek`]: the blob did not authenticate. It was made for another purpose, was
+    /// changed, or was wrapped with another key.
+    #[error("the protected key was rejected (another purpose, changed data, or another key)")]
+    Rejected,
+    /// macOS: the Keychain did not give the Bridge's key (status code): access denied, keychain
+    /// locked, no prompt possible (SSH), or any other failure except "not found". No new key was
+    /// made.
+    #[error(
+        "the macOS Keychain did not give the Bridge's key (status {0}). Unlock the login \
+         keychain and allow access when asked (on the Mac itself, not over SSH), then start again"
+    )]
+    KeyLocked(i32),
+    /// macOS: the Keychain item of the Bridge's key does not hold a valid key. It was not
+    /// replaced.
+    #[error("the Keychain item of the Bridge's key does not hold a valid key; it was not replaced")]
+    BadKeyItem,
+    /// A new key or nonce was needed and the system random generator failed.
+    #[error("the system random generator failed")]
+    Random,
 }
 
 /// Wraps and unwraps a secret with a key held by the OS. Implementations must bind the purpose,
@@ -68,9 +103,90 @@ pub fn platform_protector() -> Result<Arc<dyn KeyProtector>, ProtectError> {
     {
         Ok(Arc::new(dpapi::Dpapi))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        keychain::protector()
+    }
+    // The key file needs the passphrase, which only the start flow can ask for (design S7).
+    #[cfg(target_os = "linux")]
+    {
+        Err(ProtectError::Unsupported(
+            "linux: unlocking the passphrase-locked key file at start is not implemented yet",
+        ))
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         Err(ProtectError::Unsupported(std::env::consts::OS))
+    }
+}
+
+/// macOS: the KEK from the Keychain, read once per process and kept for its life (design 2.1), so
+/// the Keychain is asked (and may prompt) only once.
+#[cfg(target_os = "macos")]
+mod keychain {
+    use std::sync::{Arc, OnceLock};
+
+    use bridge_security::rng::random_bytes;
+    use zeroize::Zeroizing;
+
+    use super::{KeyProtector, ProtectError, WrappedKek, from_keychain};
+
+    pub(super) fn protector() -> Result<Arc<dyn KeyProtector>, ProtectError> {
+        static KEK: OnceLock<Arc<WrappedKek>> = OnceLock::new();
+        if let Some(k) = KEK.get() {
+            return Ok(k.clone());
+        }
+        let kek = bridge_os::keychain::bridge_kek(|| random_bytes().ok().map(Zeroizing::new))
+            .map_err(from_keychain)?;
+        // A second caller that raced here read the same item.
+        Ok(KEK.get_or_init(|| Arc::new(WrappedKek::new(kek))).clone())
+    }
+}
+
+/// How a Keychain failure is reported. Compiled on Linux for its test.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn from_keychain(e: bridge_os::keychain::KeychainError) -> ProtectError {
+    use bridge_os::keychain::KeychainError;
+    match e {
+        KeychainError::Locked(code) => ProtectError::KeyLocked(code),
+        KeychainError::BadItem => ProtectError::BadKeyItem,
+        KeychainError::Random => ProtectError::Random,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod keychain_tests {
+    use bridge_os::keychain::KeychainError;
+
+    use super::{ProtectError, from_keychain};
+
+    /// Every Keychain failure stops the start; none of them reads as "try a new key".
+    #[test]
+    fn keychain_failures_are_reported_as_they_are() {
+        assert_eq!(
+            from_keychain(KeychainError::Locked(-25308)),
+            ProtectError::KeyLocked(-25308)
+        );
+        assert_eq!(
+            from_keychain(KeychainError::BadItem),
+            ProtectError::BadKeyItem
+        );
+        assert_eq!(from_keychain(KeychainError::Random), ProtectError::Random);
+        assert!(
+            ProtectError::KeyLocked(-128)
+                .to_string()
+                .contains("not over SSH")
+        );
+    }
+
+    /// Until the start flow can ask for the passphrase (S7), Linux refuses; it never makes or
+    /// uses a key on its own.
+    #[test]
+    fn linux_start_refuses_without_the_unlock_flow() {
+        assert!(matches!(
+            super::platform_protector(),
+            Err(ProtectError::Unsupported(_))
+        ));
     }
 }
 

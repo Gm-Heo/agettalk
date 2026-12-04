@@ -326,6 +326,29 @@ fn rename_replace_replaces_a_file() {
 }
 
 #[test]
+fn remove_file_removes_names_never_targets_or_folders() {
+    let t = Temp::new("remove");
+    let d = walk(t.path()).unwrap();
+    std::fs::write(t.join("target"), b"kept").unwrap();
+    symlink(t.join("target"), t.join("link")).unwrap();
+    d.remove_file(os("link")).unwrap();
+    assert!(std::fs::symlink_metadata(t.join("link")).is_err());
+    assert_eq!(std::fs::read(t.join("target")).unwrap(), b"kept");
+    d.remove_file(os("target")).unwrap();
+    assert!(!t.join("target").exists());
+    assert!(d.remove_file(os("target")).unwrap_err().is_not_found());
+    std::fs::create_dir(t.join("sub")).unwrap();
+    assert!(d.remove_file(os("sub")).is_err());
+    assert!(t.join("sub").is_dir());
+    for bad in ["", ".", "..", "a/b"] {
+        assert!(
+            matches!(d.remove_file(os(bad)), Err(Error::BadPath)),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
 fn temp_folder_is_local() {
     let t = Temp::new("local");
     let d = walk(t.path()).unwrap();

@@ -7,12 +7,16 @@
 //!        [--pairing-addr IP:PORT]
 //!        agettalk-bridge recover [--data-dir ABSOLUTE_PATH]   (see `recover.rs`; never starts
 //!        the Bridge)
+//!        agettalk-bridge init-key | change-passphrase   (Linux only, see `keycmd.rs`; never
+//!        start the Bridge)
 //! Keys and state are kept in %LOCALAPPDATA%/AGETTALK unless `--data-dir` is given.
 //! Non-loopback addresses are refused (G4 gate). There is no flag to enable external access.
 //! Without address options, the network settings saved on the PC apply (`config::apply_saved`):
 //! the server name, the ports, and same-network access to one private address of this PC.
 
 mod exit;
+#[cfg(target_os = "linux")]
+mod keycmd;
 #[cfg(windows)]
 mod recover;
 
@@ -42,10 +46,14 @@ const MAX_SLOW_COMMANDS: usize = 8;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 
 fn usage() -> ! {
-    exit::say_error(
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut text = String::from(
         "usage: agettalk-bridge [--data-dir ABSOLUTE_PATH] [--service-addr IP:PORT] \
          [--pairing-addr IP:PORT]\n       agettalk-bridge recover [--data-dir ABSOLUTE_PATH]",
     );
+    #[cfg(target_os = "linux")]
+    text.push_str("\n       agettalk-bridge init-key\n       agettalk-bridge change-passphrase");
+    exit::say_error(text);
     exit::end(exit::USAGE)
 }
 
@@ -56,6 +64,12 @@ enum Command {
     /// `recover`: explain a refused start, and offer `FORGET` where it applies. Never starts the
     /// Bridge.
     Recover(BridgeConfig),
+    /// `init-key`: make the passphrase-locked key file. Never starts the Bridge.
+    #[cfg(target_os = "linux")]
+    InitKey,
+    /// `change-passphrase`: lock the key file with a new passphrase. Never starts the Bridge.
+    #[cfg(target_os = "linux")]
+    ChangePassphrase,
 }
 
 fn parse_args() -> Command {
@@ -65,6 +79,18 @@ fn parse_args() -> Command {
         ..BridgeConfig::default()
     };
     let mut args = std::env::args().skip(1).peekable();
+    // Only as the first and only argument. Elsewhere these words stay unknown (usage).
+    #[cfg(target_os = "linux")]
+    if let Some(command) = args.next_if(|a| a == "init-key" || a == "change-passphrase") {
+        if args.next().is_some() {
+            usage();
+        }
+        return if command == "init-key" {
+            Command::InitKey
+        } else {
+            Command::ChangePassphrase
+        };
+    }
     // Only as the first argument.
     let recover = args.next_if(|a| a == "recover").is_some();
     let mut addresses_given = false;
@@ -1102,8 +1128,36 @@ fn main() -> ! {
                 }
             },
             Command::Recover(cfg) => recover_main(cfg).await,
+            #[cfg(target_os = "linux")]
+            Command::InitKey => key_command(keycmd::init_key),
+            #[cfg(target_os = "linux")]
+            Command::ChangePassphrase => key_command(keycmd::change_passphrase),
         }
     })
+}
+
+/// `init-key` or `change-passphrase` on the key file of this account. Refuses root and setuid
+/// runs (the file would belong to the wrong account) and a key file location that cannot be
+/// known safely.
+#[cfg(target_os = "linux")]
+fn key_command(
+    run: fn(&std::path::Path, keycmd::Ask<'_>, keycmd::Say<'_>, keycmd::Say<'_>) -> u8,
+) -> u8 {
+    if let Err(e) = bridge_os::ids::ProcessIds::current().check_unprivileged() {
+        exit::say_error(format!(
+            "refused: {e}. Run it as the account that runs the Bridge, without sudo"
+        ));
+        return exit::FAILED;
+    }
+    let path = match bridge_daemon::config::default_key_file() {
+        Ok(p) => p,
+        Err(e) => {
+            exit::say_error(format!("cannot place the key file: {e}"));
+            return exit::FAILED;
+        }
+    };
+    let mut ask = keycmd::ask_terminal;
+    run(&path, &mut ask, &|l| exit::say(l), &|l| exit::say_error(l))
 }
 
 /// `recover`. Ctrl-C and Ctrl-Break are taken over before anything is opened, as for a start, so

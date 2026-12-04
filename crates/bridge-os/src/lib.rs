@@ -12,6 +12,8 @@
 //! - [`process`]  leaving the process without `atexit` handlers (`_exit`)
 //! - [`tty`]      reading a secret from the terminal without echo
 //! - [`macos`]    macOS only: the per-user temporary folder (`confstr`)
+//! - [`keychain`] the Bridge's key-encryption key in the macOS Keychain (the rule is compiled and
+//!   tested on Linux too; the Keychain calls are macOS only)
 //!
 //! On every other platform (Windows included) the crate is empty.
 
@@ -19,6 +21,7 @@
 
 pub mod dir;
 pub mod ids;
+pub mod keychain;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod meta;
