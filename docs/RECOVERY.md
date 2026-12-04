@@ -157,7 +157,7 @@ Bridge는 로컬 고정 NTFS 드라이브에 있고, 다른 사용자가 바꾸�
 
 ### 백업과 복원 (Linux)
 
-- 서비스를 멈추고(코드 0 확인) 데이터 폴더 **전체**와 키 파일 `bridge-key`를 복사한다. 롤백 기록 폴더(`$XDG_STATE_HOME/agettalk/rollback`)는 백업하거나 되돌리지 않는다.
+- 서비스를 멈추고(코드 0 확인) 데이터 폴더 **전체**와 키 파일 `bridge-key`를 복사한다. 백업 파일은 이 계정만 읽게 만든다(`umask 077`, 명령은 [LINUX-ko.md](LINUX-ko.md) "백업"). 롤백 기록 폴더(`$XDG_STATE_HOME/agettalk/rollback`)는 백업하거나 되돌리지 않는다.
 - 데이터 폴더만 예전 사본으로 되돌리면 Windows와 같이 시작을 거부하고(`ReviewRequired`) `recover`가 이유를 보여 준다. **홈 폴더 전체 백업, btrfs·zfs 스냅샷, VM 이미지처럼 기록까지 같은 시점으로 돌아간 복원은 탐지하지 못한다**(Windows의 HKCU 한계와 같은 종류이며, Linux에서는 더 흔하다).
 - 키 파일 사본은 그 시점의 비밀번호로 계속 풀린다(비밀번호를 바꿔도 같은 KEK).
 

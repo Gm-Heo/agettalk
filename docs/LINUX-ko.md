@@ -19,6 +19,8 @@
 | 서비스 파일 | .deb: `/usr/lib/systemd/user/agettalk-bridge.service`, tar.gz: `~/.config/systemd/user/agettalk-bridge.service` |
 | 포트(같은 네트워크를 켰을 때) | 서비스 TCP 18443, 페어링 TCP 18444 |
 
+- **`XDG_DATA_HOME`·`XDG_STATE_HOME`을 기본값에서 바꾸지 않는 것을 권한다.** 셸에서만 `export`한 값은 systemd 사용자 관리자(서비스로 도는 Bridge)에 보이지 않는다. 그러면 서비스는 기본 위치를 쓰고, 셸의 `agettalk-admin`·`init-key`는 다른 위치를 보아 "기다리는 Bridge가 없습니다"나 연결 실패가 된다. 꼭 바꾸려면 `~/.config/environment.d/agettalk.conf`에 `XDG_DATA_HOME=...`처럼 적어(다음에 사용자 관리자가 시작될 때부터, linger를 켰다면 재부팅 뒤부터 적용) 지금 도는 관리자에는 `systemctl --user import-environment XDG_DATA_HOME XDG_STATE_HOME`으로도 알리고, `systemctl --user show-environment`로 확인한 뒤 서비스를 시작한다. 로그인 셸에도 같은 값이 설정되어 있어야 한다.
+
 ## 1. 준비
 
 - x86_64 Linux, systemd(사용자 서비스와 `loginctl`), glibc **2.34 이상**(2026-12-04 빌드 기준: Debian 12, Ubuntu 22.04 이상, RHEL 9 등)일 때 이 PC(Windows)의 컨테이너에서 만든 패키지를 그대로 쓸 수 있다. `ldd --version`으로 확인한다. 정확한 요구 버전은 패키지 안 `BUILD-INFO.txt`의 `Needs:` 줄이다. 더 오래된 Linux(예: Debian 11은 2.31, Ubuntu 20.04는 2.31)이면 **3절처럼 그 PC에서 직접 빌드**한다.
@@ -117,13 +119,17 @@ systemctl --user status agettalk-bridge     # Main PID: ... (code=exited, status
 ```sh
 agettalk-admin network                                  # 이 PC의 사설 주소 후보가 보인다
 agettalk-admin network set --lan on --address 192.168.0.20    # '같은 네트워크'를 직접 입력
-systemctl --user restart agettalk-bridge                # 다음 시작부터 적용
-agettalk-admin unlock-keys                              # 재시작하면 다시 잠긴다
+systemctl --user stop agettalk-bridge                   # 다음 시작부터 적용되므로 멈추고
+systemctl --user status agettalk-bridge                 # 멈춘 실행이 status=0/SUCCESS로 끝났는지 확인
+systemctl --user start agettalk-bridge                  # 0일 때만 시작한다
+agettalk-admin unlock-keys                              # 시작할 때마다 다시 잠긴다
 agettalk-admin network                                  # 지금 받는 곳이 그 주소인지 확인
 ```
 
+- `restart`는 쓰지 않는다: 멈춘 실행의 종료 코드를 보기 전에 새로 시작해 버린다. 0이 아니면(3·5·6·7·101) 시작하지 말고 [RECOVERY.md](RECOVERY.md)를 본다(먼저 네트워크를 끊는다). 잠금 해제 대기 중에 멈췄다면 1이며 정상이다(5절).
+
 - 공유기에서 이 PC의 주소를 고정(DHCP 예약)해 둔다. 주소가 바뀌면 Bridge는 127.0.0.1로만 열고 로그와 `network`에 알린다.
-- 공용·회사 네트워크에서는 켜지 않는다. 끄기: `agettalk-admin network set --lan off` 후 재시작. 당장 막으려면 `agettalk-admin lock`(긴급 차단).
+- 공용·회사 네트워크에서는 켜지 않는다. 끄기: `agettalk-admin network set --lan off` 후 위와 같이 멈추기·확인·시작. 당장 막으려면 `agettalk-admin lock`(긴급 차단).
 
 **페어링 (명령줄):**
 
@@ -150,18 +156,27 @@ sudo ufw allow from 192.168.0.0/24 to any port 18443,18444 proto tcp
 
 1. 새 패키지를 복사하고 체크섬을 확인한다.
 2. 설치: `sudo apt install ./agettalk-bridge_<새 버전>_amd64.deb` 또는 새 tar.gz를 풀고 `./install.sh`. 실행 중인 Bridge는 예전 프로그램 그대로 계속 돈다.
-3. `systemctl --user restart agettalk-bridge` → `systemctl --user status`에서 이전 실행이 `status=0`으로 끝났는지 본다.
-4. `agettalk-admin unlock-keys` → `agettalk-admin status`.
+3. 서비스 파일이 바뀌었을 수 있으므로 다시 읽게 한다: `systemctl --user daemon-reload`.
+4. 멈추고 이전 실행의 종료 코드를 확인한다(`restart`는 쓰지 않는다: 확인하기 전에 새로 시작해 버린다):
+   ```sh
+   systemctl --user stop agettalk-bridge
+   systemctl --user status agettalk-bridge     # Main PID: ... (code=exited, status=0/SUCCESS)
+   ```
+   잠금을 풀고 돌던 Bridge는 `status=0/SUCCESS`, 잠금 해제 대기 중이던 Bridge는 `status=1`이 정상이다(5절, `systemctl --user reset-failed agettalk-bridge`). 그 밖의 코드(3·5·6·7·101)면 시작하지 말고 [RECOVERY.md](RECOVERY.md)를 본다(먼저 네트워크를 끊는다).
+5. `systemctl --user start agettalk-bridge`.
+6. `agettalk-admin unlock-keys` → `agettalk-admin status`.
 
 데이터, 키 파일, 기록은 그대로 쓴다. 더 새로운 Bridge가 저장한 데이터를 예전 Bridge로 열면 거부된다(되돌리기는 지원하지 않음).
 
 ## 8. 백업
 
 1. `systemctl --user stop agettalk-bridge`(코드 0 확인).
-2. 데이터 폴더 **전체**와 키 파일을 복사한다:
+2. 데이터 폴더 **전체**와 키 파일을 복사한다. 백업 파일에 키 파일이 들어가므로 이 계정만 읽을 수 있게(`umask 077`, 0600) 만든다:
    ```sh
-   tar -C ~ -czf agettalk-backup-$(date +%Y%m%d).tar.gz .local/share/agettalk .local/state/agettalk/bridge-key
+   (umask 077 && tar -C ~ -czf agettalk-backup-$(date +%Y%m%d).tar.gz .local/share/agettalk .local/state/agettalk/bridge-key)
+   ls -l agettalk-backup-*.tar.gz      # -rw------- 인지 확인
    ```
+   백업을 옮길 때도(`scp`, USB) 받는 쪽에서 다른 계정이 읽을 수 없는 곳에 둔다.
    롤백 기록(`~/.local/state/agettalk/rollback`)은 **백업하지도 되돌리지도 않는다.** 기록이 있어야 "데이터 폴더만 예전 사본으로 바뀐 것"을 알아챈다.
 3. 백업 파일은 이 PC 밖에 둔다. 키 파일은 비밀번호로 잠겨 있지만 오프라인 추측을 받을 수 있으므로 백업도 안전하게 보관한다. **비밀번호를 백업과 같은 곳에 적어 두지 않는다.**
 4. 다시 시작하고 `unlock-keys`.

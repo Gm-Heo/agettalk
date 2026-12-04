@@ -4,6 +4,8 @@
 //! next to the admin socket (`bridge_admin::unclear`). Windows keeps nothing between runs: there
 //! every run starts without unclear results, as a newly opened GUI does.
 
+use std::time::Duration;
+
 use bridge_admin::proto::{DeviceId, InstanceId};
 use bridge_admin::transport::AdminTarget;
 
@@ -79,19 +81,47 @@ mod imp {
         }
     }
 
-    pub fn read(target: &AdminTarget, run: InstanceId) -> Earlier {
-        match unclear::read(target, run) {
+    fn earlier(target: &AdminTarget, read: Result<Vec<Setting>, NoteError>) -> Earlier {
+        match read {
             Ok(list) => Earlier::Unclear(list.into_iter().map(tracked).collect()),
             Err(e) => Earlier::Unreadable(why(target, &e)),
         }
     }
 
-    pub fn mark(target: &AdminTarget, run: InstanceId, t: Tracked) -> Result<(), String> {
-        unclear::mark(target, run, setting(t)).map_err(|e| why(target, &e))
+    pub fn read(target: &AdminTarget, run: InstanceId) -> Earlier {
+        earlier(target, unclear::read(target, run))
     }
 
-    pub fn clear(target: &AdminTarget, run: InstanceId, t: Tracked) -> Result<(), String> {
-        unclear::clear(target, run, setting(t)).map_err(|e| why(target, &e))
+    /// The note, locked against other runs' changes until dropped.
+    pub struct Held<'a> {
+        target: &'a AdminTarget,
+        lock: unclear::NoteLock,
+    }
+
+    pub fn lock(target: &AdminTarget, wait: Duration) -> Result<Held<'_>, Locking> {
+        match unclear::lock(target, wait) {
+            Ok(lock) => Ok(Held { target, lock }),
+            Err(NoteError::Busy) => Err(Locking::Busy),
+            Err(e) => Err(Locking::Failed(why(target, &e))),
+        }
+    }
+
+    impl Held<'_> {
+        pub fn read(&self, run: InstanceId) -> Earlier {
+            earlier(self.target, self.lock.read(run))
+        }
+
+        pub fn mark(&self, run: InstanceId, t: Tracked) -> Result<bool, String> {
+            self.lock
+                .mark(run, setting(t))
+                .map_err(|e| why(self.target, &e))
+        }
+
+        pub fn clear(&self, run: InstanceId, t: Tracked) -> Result<(), String> {
+            self.lock
+                .clear(run, setting(t))
+                .map_err(|e| why(self.target, &e))
+        }
     }
 }
 
@@ -103,16 +133,38 @@ mod imp {
         Earlier::Unclear(Vec::new())
     }
 
-    pub fn mark(_: &AdminTarget, _: InstanceId, _: Tracked) -> Result<(), String> {
-        Ok(())
+    /// Nothing is kept between runs here.
+    pub struct Held<'a>(std::marker::PhantomData<&'a ()>);
+
+    pub fn lock(_: &AdminTarget, _: Duration) -> Result<Held<'_>, Locking> {
+        Ok(Held(std::marker::PhantomData))
     }
 
-    pub fn clear(_: &AdminTarget, _: InstanceId, _: Tracked) -> Result<(), String> {
-        Ok(())
+    impl Held<'_> {
+        pub fn read(&self, _: InstanceId) -> Earlier {
+            Earlier::Unclear(Vec::new())
+        }
+
+        pub fn mark(&self, _: InstanceId, _: Tracked) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        pub fn clear(&self, _: InstanceId, _: Tracked) -> Result<(), String> {
+            Ok(())
+        }
     }
 }
 
-pub use imp::{clear, mark, read};
+/// Why [`lock`] did not take the note's lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Locking {
+    /// Another run of this CLI holds it, still after the time given.
+    Busy,
+    /// The note's folder or lock file can't be used (the text says why and where).
+    Failed(String),
+}
+
+pub use imp::{Held, lock, read};
 
 #[cfg(test)]
 mod tests {

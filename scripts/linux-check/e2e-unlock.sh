@@ -201,6 +201,12 @@ else
 fi
 expect 0 network set --service-port 20443 --name e2e-bridge
 expect 0 network set --service-port 18443 --default-name
+# Confirmed saves: the mark made before each transmission was cleared again (no note, no .tmp);
+# the note's lock file stays, private to this account.
+notes="$(find "$XDG_RUNTIME_DIR/agettalk" -name 'cli-unclear-*' ! -name '*.lock' | wc -l)"
+[[ $notes == 0 ]] || fail "a note of unclear results was left after confirmed saves"
+lockf="$(find "$XDG_RUNTIME_DIR/agettalk" -name 'cli-unclear-*.lock' | head -n 1)"
+[[ -n "$lockf" && "$(stat -c '%a' "$lockf")" == 600 ]] || fail "the note's lock file is missing or not 0600"
 
 step "4b. the emergency lock: no loosening while locked, then unlock by its number"
 # The lock is in effect at once; code 3 says its save is still pending. Wait for the save.

@@ -83,17 +83,23 @@ fn program(argv: &[String], console: &mut dyn Console) -> Code {
     if args.cmd == Cmd::UnlockKeys {
         return unlock_keys::run(&dir, &process, console);
     }
-    // A Bridge that waits for its key file's passphrase has no admin channel yet (S7-S8).
+    // A Bridge that waits for its key file's passphrase has no admin channel yet (S7-S8); the
+    // admin channel is still tried, in case something answers there.
     #[cfg(target_os = "linux")]
-    if args.cmd == Cmd::Status && bridge_admin::unlock::is_waiting_now(&dir, &process) {
-        for line in unlock_keys::WAITING_STATUS {
-            console.print(line);
+    let waiting: Option<&[&str]> = (args.cmd == Cmd::Status
+        && bridge_admin::unlock::is_waiting_now(&dir, &process))
+    .then_some(&unlock_keys::WAITING_STATUS[..]);
+    #[cfg(not(target_os = "linux"))]
+    let waiting: Option<&[&str]> = None;
+    let target = match (AdminTarget::for_existing_dir(&dir, &process), waiting) {
+        (Ok(target), _) => target,
+        (Err(_), Some(lines)) => {
+            for line in lines {
+                console.print(line);
+            }
+            return Code::Unconfirmed;
         }
-        return Code::Unconfirmed;
-    }
-    let target = match AdminTarget::for_existing_dir(&dir, &process) {
-        Ok(target) => target,
-        Err(e) => {
+        (Err(e), None) => {
             let why = match e {
                 TargetError::Directory(_) => {
                     "데이터 폴더를 열 수 없습니다(Bridge가 이 폴더로 실행된 적이 없을 수 있음)"
@@ -131,7 +137,10 @@ fn program(argv: &[String], console: &mut dyn Console) -> Code {
         log: &log,
         console,
     };
-    runtime.block_on(run::run(&args.cmd, &mut ctx))
+    match waiting {
+        Some(lines) => runtime.block_on(run::status_waiting(&mut ctx, lines)),
+        None => runtime.block_on(run::run(&args.cmd, &mut ctx)),
+    }
 }
 
 #[cfg(test)]

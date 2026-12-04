@@ -43,6 +43,13 @@ markers_intact() {
 step "deb: $(basename "$deb")"
 dpkg-deb --info "$deb" | sed 's/^/  /'
 dpkg-deb --contents "$deb" | sed 's/^/  /'
+# Modes independent of the builder's umask: the two programs 0755, other files 0644, folders 0755.
+bad="$(dpkg-deb --contents "$deb" | awk '
+  $1 ~ /^d/ && $1 != "drwxr-xr-x" { print; next }
+  $1 ~ /^-/ && $6 ~ /\/usr\/lib\/agettalk\/agettalk-(bridge|admin)$/ { if ($1 != "-rwxr-xr-x") print; next }
+  $1 ~ /^-/ && $1 != "-rw-r--r--" { print }')"
+[[ -z "$bad" ]] || fail "unexpected modes in the .deb: $bad"
+echo "modes in the .deb: programs 0755, files 0644, folders 0755"
 markers owner
 dpkg -i "$deb" >/dev/null || fail "dpkg -i"
 dpkg -s agettalk-bridge | grep -q '^Status: install ok installed' || fail "not installed"
@@ -109,6 +116,9 @@ out="$(as owner systemd-analyze --user verify /home/owner/.config/systemd/user/a
 printf '%s\n' "${out:-  (no findings in user mode)}"
 markers_intact owner "install.sh"
 as owner "$dir/install.sh" >/dev/null || fail "install.sh a second time (update)"
+as owner bash -c 'm=~/.local/lib/agettalk/INSTALLED-FILES
+  [[ -z "$(sort "$m" | uniq -d)" ]] && grep -qx "$HOME/.local/lib/agettalk/agettalk-bridge" "$m" &&
+  grep -qx "$HOME/.local/bin/agettalk-admin" "$m"' || fail "the manifest after the update"
 echo "installed twice (update) as the account"
 
 step "tar.gz: --uninstall refuses while a Bridge runs, then removes only what it installed"
@@ -129,5 +139,20 @@ as owner bash -c '[[ ! -e ~/.local/lib/agettalk && ! -e ~/.local/bin/agettalk-ad
   "$(cat ~/.local/bin/other-tool)" == mine ]]' || fail "files after --uninstall"
 markers_intact owner "--uninstall"
 echo "uninstalled; data, key file, records and other files intact"
+
+step "tar.gz: a first install cut short leaves a manifest that --uninstall uses"
+# The unit folder can't be written: the programs and links are placed, then install.sh stops.
+as owner bash -c 'mkdir -p ~/.config/systemd/user && chmod 500 ~/.config/systemd/user'
+code=0; as owner "$dir/install.sh" >/tmp/cut.log 2>&1 || code=$?
+[[ $code != 0 ]] || { cat /tmp/cut.log; fail "install.sh into an unwritable unit folder: code 0"; }
+as owner bash -c 'chmod 700 ~/.config/systemd/user
+  [[ -x ~/.local/lib/agettalk/agettalk-bridge ]] &&
+  grep -qx "$HOME/.local/lib/agettalk/agettalk-bridge" ~/.local/lib/agettalk/INSTALLED-FILES &&
+  [[ -z "$(find ~/.config/systemd/user -name "*.new.*")" ]]' || fail "the state after a cut-short install"
+as owner "$dir/install.sh" --uninstall >/dev/null || fail "--uninstall after a cut-short install"
+as owner bash -c '[[ ! -e ~/.local/lib/agettalk && ! -e ~/.local/bin/agettalk-admin ]]' \
+  || fail "files after --uninstall of a cut-short install"
+markers_intact owner "a cut-short install"
+echo "cut-short install: manifest written first, --uninstall removed what was placed"
 
 printf '\nALL PACKAGE TESTS PASSED\n'

@@ -98,15 +98,24 @@ want_arch="$(cat "$here/ARCH" 2>/dev/null || echo x86_64)"
 
 umask 022
 mkdir -p "$lib" "$bindir" "$unitdir" "$docdir/third_party/oracledb"
-installed=()
 
-# Copy to <name>.new, then rename over the old one: never a half-written program, and a running
-# Bridge keeps its old file.
+# The manifest grows **before** each file is placed: an install cut short (Ctrl-C, a full disk)
+# still leaves a list that --uninstall can use. It keeps what an earlier install listed (removing
+# only checks that a link still points into $lib).
+remember() { # remember <path>
+  grep -qxF -- "$1" "$manifest" 2>/dev/null || printf '%s\n' "$1" >> "$manifest"
+}
+
+# Copy to <name>.new.<pid>, then rename over the old one: never a half-written program, and a
+# running Bridge keeps its old file. A copy cut short is removed on the way out.
+tmp=""
+trap '[[ -z "$tmp" ]] || rm -f "$tmp"' EXIT
 place() { # place <source> <destination> <mode>
-  local tmp="$2.new.$$"
+  remember "$2"
+  tmp="$2.new.$$"
   install -m "$3" "$1" "$tmp"
   mv -f "$tmp" "$2"
-  installed+=("$2")
+  tmp=""
 }
 
 for p in "${programs[@]}"; do
@@ -115,12 +124,12 @@ done
 for p in "${programs[@]}"; do
   link="$bindir/$p"
   if [[ -L "$link" && "$(readlink "$link")" == "$lib/$p" ]]; then
-    installed+=("$link")
+    remember "$link"
   elif [[ -e "$link" || -L "$link" ]]; then
     say "참고: $link 이 이미 있어 바꾸지 않았습니다. $lib/$p 을 직접 실행하세요."
   else
+    remember "$link"
     ln -s "$lib/$p" "$link"
-    installed+=("$link")
   fi
 done
 if [[ -f "$unit" ]] && ! cmp -s "$here/agettalk-bridge.service" "$unit"; then
@@ -135,8 +144,6 @@ done
 for f in LICENSE.txt NOTICE.txt; do
   [[ -f "$here/third_party/oracledb/$f" ]] && place "$here/third_party/oracledb/$f" "$docdir/third_party/oracledb/$f" 0644
 done
-printf '%s\n' "${installed[@]}" > "$manifest.new.$$"
-mv -f "$manifest.new.$$" "$manifest"
 
 reloaded=0
 if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then

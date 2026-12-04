@@ -14,6 +14,20 @@
 //!   was sent yet, 4 once it may have been sent. The signals are read on a thread of their own
 //!   (`bridge_os::signals`), which ends the process through `_exit`; this CLI never opens the
 //!   store, so nothing can be cut short.
+//! - The windows of that thread, as they are on purpose:
+//!   - before the signals are watched (the checks before the question), a signal has its default
+//!     action: the program ends, and nothing was sent and the terminal not yet changed;
+//!   - if watching them fails part way (a handler in place, no thread), nothing is asked: a
+//!     handler without its thread would swallow Ctrl-C;
+//!   - `SENDING` is set before the connection to the socket is made, so a signal from then on
+//!     says "may have been sent" (4), also when the passphrase had not left yet: 4 never claims
+//!     less than happened;
+//!   - a signal after the answer arrived but before its line is printed also ends with 4 and
+//!     the "may have been sent" line, not with the answer's code: the owner checks with
+//!     `status`. The thread is never stopped: the process ends right after the main thread's
+//!     line, and `_exit` from the thread loses only a line that was not written yet;
+//!   - `tty::restore_now` from the thread and the question's own restore may both run; both
+//!     put back the same saved terminal settings.
 
 use std::io::Write;
 use std::path::Path;
@@ -48,8 +62,15 @@ pub fn run(dir: &Path, process: &AllowedProcess, console: &mut dyn Console) -> C
         ));
         return Code::NotRun;
     }
-    // Failing to watch the signals only loses the terminal repair on Ctrl-C.
-    let _ = watch_interrupts();
+    // Once their handlers are in place, the signals end the program only through the thread: a
+    // failure part way (a handler registered, no thread to read it) would leave Ctrl-C doing
+    // nothing during the question and the wait. Nothing is asked then.
+    if let Err(e) = watch_interrupts() {
+        console.print(&format!(
+            "Ctrl-C를 받을 준비를 하지 못해 비밀번호를 묻지 않습니다({e}). 아무것도 보내지 않았습니다."
+        ));
+        return Code::NotRun;
+    }
     let secret = match read_secret("키 파일 비밀번호: ", MAX_PASSPHRASE) {
         Ok(s) => s,
         Err(TtyError::NoTerminal) => {

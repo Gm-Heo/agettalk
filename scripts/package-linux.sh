@@ -23,6 +23,10 @@
 # aarch64-unknown-linux-gnu Rust target, an aarch64 C cross compiler for SQLCipher, ring and the
 # other C parts, and the matching linker settings) and was never tried.
 set -euo pipefail
+# The modes in the packages must not depend on the caller's umask (077 would make every generated
+# file 0600 and every folder 0700). Every file and folder of both packages is also set explicitly
+# below.
+umask 022
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 out="$root/dist/linux"
@@ -136,6 +140,7 @@ install -m 0644 "$root/third_party/oracledb/"{LICENSE.txt,NOTICE.txt} "$t/third_
 printf '%s\n' "$arch" > "$t/ARCH"
 info > "$t/BUILD-INFO.txt"
 chmod 0644 "$t/agettalk-bridge.service" "$t/ARCH" "$t/BUILD-INFO.txt"
+find "$t" -type d -exec chmod 0755 {} +
 tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
   -czf "$out/$tname.tar.gz" "$tname"
 echo "built: $out/$tname.tar.gz"
@@ -159,7 +164,9 @@ if [[ $deb == 1 ]]; then
 AGETTALK Bridge. Licensed under MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).
 Third-party components and their licenses: THIRD_PARTY.md, third_party/oracledb/.
 TXT
-  find "$d/usr" -type f -exec chmod go-w {} +
+  # Explicit modes: the two programs 0755, every other file 0644, every folder 0755.
+  find "$d/usr" -type f -exec chmod 0644 {} +
+  chmod 0755 "$d/usr/lib/agettalk/agettalk-bridge" "$d/usr/lib/agettalk/agettalk-admin"
   find "$d" -type d -exec chmod 0755 {} +
   size="$(du -sk "$d/usr" | cut -f1)"
   cat > "$d/DEBIAN/control" <<CTL

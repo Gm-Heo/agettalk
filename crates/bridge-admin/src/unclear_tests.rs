@@ -174,3 +174,80 @@ fn the_folder_must_be_private() {
     ));
     assert!(!place.note().exists());
 }
+
+/// One run at a time changes the note: a second lock waits, then gives up with `Busy`; the lock
+/// file is private and stays; a mark says whether it was there already, so a mark made before a
+/// transmission that was not sent can be taken back without taking back an older one.
+#[test]
+fn the_note_is_changed_under_one_lock() {
+    use std::time::{Duration, Instant};
+
+    let place = Place::new("lk");
+    let t = &place.target;
+    let held = lock(t, Duration::ZERO).unwrap();
+    let mut lock_path = place.note().into_os_string();
+    lock_path.push(".lock");
+    let mode = fs::symlink_metadata(&lock_path)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o600);
+    let started = Instant::now();
+    assert!(matches!(
+        lock(t, Duration::from_millis(300)),
+        Err(NoteError::Busy)
+    ));
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(matches!(
+        clear(t, run(), Setting::Network),
+        Err(NoteError::Busy)
+    ));
+
+    // A new mark, then taken back (the transmission was not sent): nothing is left.
+    assert!(!held.mark(run(), Setting::Network).unwrap());
+    assert_eq!(held.read(run()).unwrap(), vec![Setting::Network]);
+    held.clear(run(), Setting::Network).unwrap();
+    assert!(!place.note().exists());
+
+    // An older mark of the same run: the new mark finds it, and is not taken back.
+    assert!(!held.mark(run(), device()).unwrap());
+    assert!(held.mark(run(), device()).unwrap());
+    assert_eq!(held.read(run()).unwrap(), vec![device()]);
+    // A mark of another run replaces the note and counts as new.
+    let other = InstanceId::parse(OTHER_RUN).unwrap();
+    assert!(!held.mark(other, device()).unwrap());
+    assert_eq!(held.read(run()).unwrap(), vec![]);
+    drop(held);
+
+    // Free again; the lock file stays, and only the note's own files are there.
+    assert!(Path::new(&lock_path).exists());
+    let again = lock(t, Duration::ZERO).unwrap();
+    assert_eq!(again.read(other).unwrap(), vec![device()]);
+    drop(again);
+    assert!(mark(t, other, device()).unwrap());
+    let mut tmp = place.note().into_os_string();
+    tmp.push(".tmp");
+    assert!(!Path::new(&tmp).exists());
+}
+
+/// A lock file that is not private to this account is refused and kept, as a loose note is.
+#[test]
+fn a_loose_lock_file_is_refused() {
+    use std::time::Duration;
+
+    let place = Place::new("ll");
+    let mut lock_path = place.note().into_os_string();
+    lock_path.push(".lock");
+    fs::write(&lock_path, b"").unwrap();
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(
+        lock(&place.target, Duration::ZERO),
+        Err(NoteError::Damaged)
+    ));
+    assert!(matches!(
+        mark(&place.target, run(), Setting::Network),
+        Err(NoteError::Damaged)
+    ));
+    assert!(!place.note().exists());
+    assert!(Path::new(&lock_path).exists());
+}

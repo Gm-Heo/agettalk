@@ -785,3 +785,91 @@ fn network_and_permission_commands_parse() {
         assert!(parse(&argv(bad)).is_err(), "{bad:?}");
     }
 }
+
+/// The note read again right before a transmission (S8): a loosening held back now is refused,
+/// and so is a change whose setting became unclear since its dialog was built; a tightening of
+/// a setting already unclear goes. After the transmission: a confirmed save clears the mark, a
+/// change not sent or refused takes back only its own mark, anything else keeps it.
+#[test]
+fn the_note_is_checked_again_and_marked_around_the_send() {
+    use bridge_admin::proto::{
+        ConfigDone, ConfigSave, ConfigSaved, DeviceId, DevicePermissionSet, GrantablePermission,
+        InstanceId, OkResult,
+    };
+
+    use crate::note::{Earlier, Tracked};
+    use crate::settings_run::{NoteStep, note_step, recheck};
+
+    let id = DeviceId::parse("0b7f1c2a-3d4e-4f50-8a6b-7c8d9e0f1a2b").unwrap();
+    let other = DeviceId::parse("1b7f1c2a-3d4e-4f50-8a6b-7c8d9e0f1a2b").unwrap();
+    let device = Tracked::Permission(id);
+    let none = Earlier::Unclear(Vec::new());
+    let network = Earlier::Unclear(vec![Tracked::Network]);
+    let other_device = Earlier::Unclear(vec![Tracked::Permission(other)]);
+    let unreadable = Earlier::Unreadable("x".to_owned());
+
+    // Nothing new: everything goes.
+    for loosens in [true, false] {
+        assert!(recheck(&none, Tracked::Network, loosens, false).is_ok());
+        assert!(recheck(&none, device, loosens, false).is_ok());
+    }
+    // Became unclear meanwhile: a loosening is held back as before the dialog...
+    assert!(recheck(&network, Tracked::Network, true, false).is_err());
+    assert!(recheck(&other_device, device, true, false).is_err());
+    assert!(recheck(&unreadable, device, true, true).is_err());
+    // ...and a tightening is asked again (its dialog would differ).
+    assert!(recheck(&network, Tracked::Network, false, false).is_err());
+    assert!(recheck(&unreadable, Tracked::Network, false, false).is_err());
+    // Already unclear when the dialog was built: the tightening goes.
+    assert!(recheck(&network, Tracked::Network, false, true).is_ok());
+    assert!(recheck(&unreadable, device, false, true).is_ok());
+    // Another kind's mark doesn't concern it.
+    assert!(recheck(&network, device, true, false).is_ok());
+    assert!(recheck(&other_device, Tracked::Network, true, false).is_ok());
+    assert!(recheck(&other_device, device, false, false).is_ok());
+
+    let saved = ChangeOutcome::Answered {
+        ok: OkResult::ConfigSaved(ConfigSaved {
+            change: ConfigDone::DevicePermissionSet(DevicePermissionSet {
+                device_id: id,
+                permission: GrantablePermission::RoomCreate,
+                granted: false,
+            }),
+            save: ConfigSave::Saved,
+        }),
+        earlier_unknown: false,
+        instance_id: InstanceId::parse("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee").unwrap(),
+        seq: 2,
+        force_warning: None,
+    };
+    assert_eq!(note_step(&saved), NoteStep::Clear);
+    assert_eq!(
+        note_step(&ChangeOutcome::NotSent(NotSentReason::SessionClosed)),
+        NoteStep::TakeBack
+    );
+    assert_eq!(
+        note_step(&ChangeOutcome::NotRun(Refusal::Error(
+            ErrorCode::ConfigNotSaved
+        ))),
+        NoteStep::TakeBack
+    );
+    for unclear in [
+        ChangeOutcome::Unconfirmed(LastAttempt::NoReply(Unconfirmed::NoReply)),
+        ChangeOutcome::Unconfirmed(LastAttempt::NoReply(Unconfirmed::TimedOut)),
+        ChangeOutcome::AnsweredEarlier(LastAttempt::NoReply(Unconfirmed::NoReply)),
+        ChangeOutcome::Answered {
+            ok: OkResult::Accepted(bridge_admin::proto::Accepted {
+                operation_id: bridge_admin::proto::OperationId::parse(
+                    "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+                )
+                .unwrap(),
+            }),
+            earlier_unknown: false,
+            instance_id: InstanceId::parse("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee").unwrap(),
+            seq: 2,
+            force_warning: None,
+        },
+    ] {
+        assert_eq!(note_step(&unclear), NoteStep::Keep, "{unclear:?}");
+    }
+}

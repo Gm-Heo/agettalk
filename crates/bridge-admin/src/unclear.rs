@@ -12,6 +12,13 @@
 //! from `/` without links); the file must be a regular file of this account with mode 0600 and
 //! one link, and is replaced atomically (written to `.tmp`, flushed, renamed).
 //!
+//! Every change of the note is made under an exclusive `flock` on `cli-unclear-<dev>-<ino>.lock`
+//! in the same folder ([`lock`], [`NoteLock`]): two CLI runs never read-modify-write it at once
+//! (and never share the `.tmp`). The CLI holds it from the last check before a transmission until
+//! the note says what that transmission means, so a check and its mark can't interleave with
+//! another run's. The lock file stays (removing it would let two runs lock two files); the kernel
+//! releases the lock when the process ends in any way.
+//!
 //! Its content names the daemon run it is about. A note of another run means nothing for the
 //! current one (a restart reads what is on disk) and is replaced by the next mark. A file that
 //! can't be read or isn't in this form is **not** ignored: [`read`] fails, the CLI refuses every
@@ -23,8 +30,9 @@
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use bridge_os::dir::{Dir, Error as DirError};
+use bridge_os::dir::{Dir, Error as DirError, LockError, LockFile};
 use bridge_os::meta::{self, Meta};
 
 use crate::proto::{DeviceId, InstanceId};
@@ -53,7 +61,13 @@ pub enum NoteError {
     /// Not a private regular file of this account, too large, or not in the note's form.
     #[error("the note is not in its expected form or not private to this account")]
     Damaged,
+    /// Another run holds the note's lock, still after the time given to [`lock`].
+    #[error("another agettalk-admin run is changing the note")]
+    Busy,
 }
+
+/// How often [`lock`] tries again while another run holds the lock.
+const LOCK_RETRY: Duration = Duration::from_millis(100);
 
 impl From<DirError> for NoteError {
     fn from(e: DirError) -> Self {
@@ -98,32 +112,96 @@ pub fn read(target: &AdminTarget, run: InstanceId) -> Result<Vec<Setting>, NoteE
         .unwrap_or_default())
 }
 
-/// Records that the newest change of `setting`, sent to `run`, has an unclear result.
-pub fn mark(target: &AdminTarget, run: InstanceId, setting: Setting) -> Result<(), NoteError> {
-    let folder = folder(target)?;
-    let name = note_name(target);
-    let mut list = match read_in(&folder, &name, target.uid)? {
-        Some((of, list)) if of == run => list,
-        // Another run's: nothing of it counts now.
-        _ => Vec::new(),
-    };
-    if !list.contains(&setting) {
-        list.push(setting);
-    }
-    write_in(&folder, &name, run, &list)
+/// The note, locked against every other run's change until this is dropped.
+#[derive(Debug)]
+pub struct NoteLock {
+    folder: Dir,
+    name: OsString,
+    uid: u32,
+    _lock: LockFile,
 }
 
-/// Records that a save of `setting`, sent to `run`, was confirmed.
-pub fn clear(target: &AdminTarget, run: InstanceId, setting: Setting) -> Result<(), NoteError> {
+/// Takes the note's lock, trying again for up to `wait` while another run holds it
+/// ([`NoteError::Busy`] after that). The lock file must be a private regular file of this account
+/// ([`NoteError::Damaged`] otherwise; it is kept for the owner).
+pub fn lock(target: &AdminTarget, wait: Duration) -> Result<NoteLock, NoteError> {
     let folder = folder(target)?;
     let name = note_name(target);
-    match read_in(&folder, &name, target.uid)? {
-        Some((of, mut list)) if of == run && list.contains(&setting) => {
-            list.retain(|s| *s != setting);
-            write_in(&folder, &name, run, &list)
+    let mut lock_name = name.clone();
+    lock_name.push(".lock");
+    let end = Instant::now() + wait;
+    let lock = loop {
+        match folder.lock_file(&lock_name) {
+            Ok(lock) => break lock,
+            // Held by another run, or replaced while it was being locked: try again.
+            Err(LockError::InUse | LockError::Replaced) if Instant::now() < end => {
+                std::thread::sleep(LOCK_RETRY);
+            }
+            Err(LockError::InUse | LockError::Replaced) => return Err(NoteError::Busy),
+            Err(LockError::Other(e)) => return Err(e.into()),
         }
-        _ => Ok(()),
+    };
+    let m = Meta::of(lock.file())?;
+    if meta::check_private_file(&m, target.uid).is_err() {
+        return Err(NoteError::Damaged);
     }
+    Ok(NoteLock {
+        folder,
+        name,
+        uid: target.uid,
+        _lock: lock,
+    })
+}
+
+impl NoteLock {
+    /// As [`read`], under this lock.
+    pub fn read(&self, run: InstanceId) -> Result<Vec<Setting>, NoteError> {
+        Ok(read_in(&self.folder, &self.name, self.uid)?
+            .filter(|(of, _)| *of == run)
+            .map(|(_, list)| list)
+            .unwrap_or_default())
+    }
+
+    /// Records that the newest change of `setting`, sent to `run`, has (or may get) an unclear
+    /// result. Returns whether it was already recorded for `run` (then nothing is written).
+    pub fn mark(&self, run: InstanceId, setting: Setting) -> Result<bool, NoteError> {
+        let mut list = match read_in(&self.folder, &self.name, self.uid)? {
+            Some((of, list)) if of == run => list,
+            // Another run's: nothing of it counts now.
+            _ => Vec::new(),
+        };
+        if list.contains(&setting) {
+            return Ok(true);
+        }
+        list.push(setting);
+        write_in(&self.folder, &self.name, run, &list)?;
+        Ok(false)
+    }
+
+    /// Records that a save of `setting`, sent to `run`, was confirmed (or, for a mark made
+    /// before a transmission that then was not sent, takes that mark back).
+    pub fn clear(&self, run: InstanceId, setting: Setting) -> Result<(), NoteError> {
+        match read_in(&self.folder, &self.name, self.uid)? {
+            Some((of, mut list)) if of == run && list.contains(&setting) => {
+                list.retain(|s| *s != setting);
+                write_in(&self.folder, &self.name, run, &list)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// How long the one-call [`mark`] and [`clear`] wait for the lock.
+const CALL_WAIT: Duration = Duration::from_secs(5);
+
+/// [`NoteLock::mark`] under a lock of its own.
+pub fn mark(target: &AdminTarget, run: InstanceId, setting: Setting) -> Result<bool, NoteError> {
+    lock(target, CALL_WAIT)?.mark(run, setting)
+}
+
+/// [`NoteLock::clear`] under a lock of its own.
+pub fn clear(target: &AdminTarget, run: InstanceId, setting: Setting) -> Result<(), NoteError> {
+    lock(target, CALL_WAIT)?.clear(run, setting)
 }
 
 /// The note's run and settings, `None` if there is none.

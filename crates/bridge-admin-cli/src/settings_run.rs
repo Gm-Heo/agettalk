@@ -16,7 +16,16 @@
 //!   (access off, the permission taken) may always be sent again, and the network dialog then
 //!   counts the listed values as possibly not on disk;
 //! - right before the one transmission, a new state must still allow it: another daemon run, or
-//!   an emergency lock that came on meanwhile, cancels a loosening.
+//!   an emergency lock that came on meanwhile, cancels a loosening;
+//! - after the typed confirmations, the note is locked ([`note::lock`]) and read again, and its
+//!   rules are applied again ([`recheck`]); then, **before** the transmission, the change is
+//!   marked as unclear, so that a run ended by a signal or a closed terminal while it waits for
+//!   the answer leaves the mark. A loosening is not sent if the note can't be locked or marked;
+//!   a tightening is, with a warning. A confirmed save clears the mark; a change that was not
+//!   sent or was refused takes back only the mark made for it ([`note_step`]). The lock is held
+//!   until then, so another run's check and mark can't come in between.
+
+use std::time::Duration;
 
 use admin_view::config::{ConfigDialog, ConfigTarget, Expect, NetworkForm, locked};
 use admin_view::convert::ChangeOutcome;
@@ -31,7 +40,7 @@ use bridge_admin::transport::{Reply, RequestError, Session};
 use crate::args::{Cmd, NetworkChange, NetworkCmd};
 use crate::codes::Code;
 use crate::console;
-use crate::note::{self, Earlier, Tracked};
+use crate::note::{self, Earlier, Locking, Tracked};
 use crate::render::{self, Shown};
 use crate::run::{Ctx, T, internal, send_once, state};
 
@@ -66,6 +75,14 @@ pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>, s: &mut Session) -> Code {
 }
 
 const NOTHING_SENT: &str = "아무것도 보내지 않았습니다.";
+
+const NETWORK_BLOCKED: &str = "마지막 네트워크 설정 저장의 결과를 확인하지 못해, 같은 네트워크 접속을 켜거나 켜 둔 채 바꾸는 저장은 보내지 않습니다. 먼저 --lan off로 다시 저장해 결과를 확인하거나, Bridge를 다시 시작한 뒤 하세요.";
+const PERMISSION_BLOCKED: &str = "결과를 확인하지 못한 방 만들기 권한 변경이 있어, 권한을 주는 변경은 보내지 않습니다. 먼저 그 기기의 권한 빼기를 다시 보내 결과를 확인하거나, Bridge를 다시 시작한 뒤 하세요.";
+const NEWLY_UNCLEAR: &str = "그사이 다른 실행이 이 설정의 결과를 확인하지 못한 변경을 기록했습니다. 다시 실행해 새 상태를 확인하세요.";
+const NOTE_BUSY: &str =
+    "다른 agettalk-admin 실행이 설정을 바꾸는 중이라 결과 기록을 잠그지 못했습니다";
+/// How long a run waits for another run's change to end (its reads and its one transmission).
+const NOTE_LOCK_WAIT: Duration = Duration::from_secs(30);
 
 fn not_run(lines: Vec<String>) -> Shown {
     let mut lines = lines;
@@ -240,17 +257,14 @@ async fn set(ctx: &mut Ctx<'_>, s: &mut Session, change: &NetworkChange) -> Code
         ]));
     }
     if form.lan_access && earlier.blocks(true) {
-        return ctx.show(&not_run(vec![
-            "마지막 네트워크 설정 저장의 결과를 확인하지 못해, 같은 네트워크 접속을 켜거나 켜 둔 채 바꾸는 저장은 보내지 않습니다. 먼저 --lan off로 다시 저장해 결과를 확인하거나, Bridge를 다시 시작한 뒤 하세요."
-                .to_owned(),
-        ]));
+        return ctx.show(&not_run(vec![NETWORK_BLOCKED.to_owned()]));
     }
     let target = if unclear {
         target.saved_unclear()
     } else {
         target
     };
-    confirm_and_send(ctx, s, &last, target, (run, Tracked::Network)).await
+    confirm_and_send(ctx, s, &last, target, (run, Tracked::Network, unclear)).await
 }
 
 // ------------------------------------------------------------------ room.create
@@ -348,29 +362,87 @@ async fn permission(ctx: &mut Ctx<'_>, s: &mut Session, id: DeviceId, granted: b
         ]));
     }
     if granted && earlier.blocks(false) {
-        return ctx.show(&not_run(vec![
-            "결과를 확인하지 못한 방 만들기 권한 변경이 있어, 권한을 주는 변경은 보내지 않습니다. 먼저 그 기기의 권한 빼기를 다시 보내 결과를 확인하거나, Bridge를 다시 시작한 뒤 하세요."
-                .to_owned(),
-        ]));
+        return ctx.show(&not_run(vec![PERMISSION_BLOCKED.to_owned()]));
     }
     let Some(target) = ConfigTarget::permission_set(&device, granted, Some(run)) else {
         return ctx.show(&not_run(vec![
             "폐기된 기기의 권한은 바꿀 수 없습니다.".to_owned(),
         ]));
     };
-    confirm_and_send(ctx, s, &last, target, (run, Tracked::Permission(id))).await
+    confirm_and_send(
+        ctx,
+        s,
+        &last,
+        target,
+        (run, Tracked::Permission(id), unclear),
+    )
+    .await
+}
+
+// ------------------------------------------------------------------ the note around the send
+
+/// The note read again under its lock, after the typed confirmations, right before the
+/// transmission: the rules checked before the dialog, applied again. `was_unclear`: whether this
+/// setting's change counted as unclear when the dialog was built. Refused: a loosening that is
+/// held back now, or a setting that became unclear since (the dialog, and whether it is sent at
+/// all, could differ: the owner runs it again to see the new state).
+pub(crate) fn recheck(
+    earlier: &Earlier,
+    tracked: Tracked,
+    loosens: bool,
+    was_unclear: bool,
+) -> Result<(), &'static str> {
+    let network = tracked == Tracked::Network;
+    if loosens && earlier.blocks(network) {
+        return Err(if network {
+            NETWORK_BLOCKED
+        } else {
+            PERMISSION_BLOCKED
+        });
+    }
+    if earlier.has(tracked) && !was_unclear {
+        return Err(NEWLY_UNCLEAR);
+    }
+    Ok(())
+}
+
+/// What the note does after the transmission, whose change was marked before it was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoteStep {
+    /// Confirmed on disk: the mark goes (also an older one).
+    Clear,
+    /// Not sent, or refused with nothing written: only the mark made for this transmission goes.
+    TakeBack,
+    /// May be on disk or not: the mark stays.
+    Keep,
+}
+
+/// As the GUI's model: confirmed on disk clears it, refused changes nothing, anything else may
+/// be on disk or not.
+pub(crate) fn note_step(outcome: &ChangeOutcome) -> NoteStep {
+    match outcome {
+        ChangeOutcome::Answered {
+            ok: OkResult::ConfigSaved(_),
+            ..
+        } => NoteStep::Clear,
+        ChangeOutcome::NotSent(_) | ChangeOutcome::NotRun(_) => NoteStep::TakeBack,
+        ChangeOutcome::Answered { .. }
+        | ChangeOutcome::AnsweredEarlier(_)
+        | ChangeOutcome::Unconfirmed(_) => NoteStep::Keep,
+    }
 }
 
 // ------------------------------------------------------------------ the dialog
 
-/// The dialog's lines and warnings, its typed confirmations, a new state that still allows it,
-/// then the one transmission, and what it means for the note of unclear results.
+/// The dialog's lines and warnings, its typed confirmations, the note locked and checked again,
+/// a new state that still allows it, the mark, then the one transmission, and what it means for
+/// the note of unclear results.
 async fn confirm_and_send(
     ctx: &mut Ctx<'_>,
     s: &mut Session,
     last: &LastState,
     target: ConfigTarget,
-    (run, tracked): (InstanceId, Tracked),
+    (run, tracked, was_unclear): (InstanceId, Tracked, bool),
 ) -> Code {
     let Some(mut dialog) = ConfigDialog::open(last, target) else {
         return ctx.show(&internal());
@@ -392,6 +464,38 @@ async fn confirm_and_send(
         }
         dialog.set_typed(i, expected);
     }
+    let loosens = dialog.loosens();
+    // The note's lock, held until the note says what the transmission means.
+    let held = match note::lock(ctx.target, Duration::ZERO) {
+        Err(Locking::Busy) => {
+            ctx.print("다른 agettalk-admin 실행이 설정을 바꾸는 중입니다. 끝나기를 기다립니다…");
+            note::lock(ctx.target, NOTE_LOCK_WAIT)
+        }
+        other => other,
+    };
+    let (held, earlier, mut note_problem) = match held {
+        Ok(held) => {
+            let earlier = held.read(run);
+            (Some(held), earlier, None)
+        }
+        Err(locking) => {
+            let why = match locking {
+                Locking::Busy => NOTE_BUSY.to_owned(),
+                Locking::Failed(why) => why,
+            };
+            if loosens {
+                return ctx.show(&not_run(vec![
+                    format!("▲ {why}."),
+                    "결과를 기록할 수 없으면 같은 네트워크 접속을 켜거나 권한을 주는 변경은 보내지 않습니다."
+                        .to_owned(),
+                ]));
+            }
+            (None, note::read(ctx.target, run), Some(why))
+        }
+    };
+    if let Err(why) = recheck(&earlier, tracked, loosens, was_unclear) {
+        return ctx.show(&not_run(vec![why.to_owned()]));
+    }
     // Right before the transmission: a new state of the same run that still allows it.
     if !s.is_open() {
         match ctx.open().await {
@@ -412,16 +516,39 @@ async fn confirm_and_send(
     let Some(change) = dialog.confirm() else {
         return ctx.show(&internal());
     };
+    // Marked before it is sent: a run that ends while it waits for the answer leaves the mark.
+    let mut marked = None;
+    if let Some(held) = &held {
+        match held.mark(run, tracked) {
+            Ok(already) => marked = Some(already),
+            Err(why) if loosens => {
+                return ctx.show(&not_run(vec![
+                    format!("▲ {why}."),
+                    "결과를 기록할 수 없으면 같은 네트워크 접속을 켜거나 권한을 주는 변경은 보내지 않습니다."
+                        .to_owned(),
+                ]));
+            }
+            Err(why) => note_problem = Some(why),
+        }
+    }
+    if let Some(why) = &note_problem {
+        ctx.print(&format!(
+            "▲ {why}. 줄이는 변경이라 보내지만, 결과를 확인하지 못하면 다음 실행은 그것을 모릅니다."
+        ));
+    }
     let outcome = send_once(s, change.into_command()).await.0;
-    // As the GUI's model: confirmed on disk clears it, refused changes nothing, anything else
-    // may be on disk or not.
-    let noted = match &outcome {
-        ChangeOutcome::Answered {
-            ok: OkResult::ConfigSaved(_),
-            ..
-        } => note::clear(ctx.target, run, tracked),
-        ChangeOutcome::NotSent(_) | ChangeOutcome::NotRun(_) => Ok(()),
-        _ => note::mark(ctx.target, run, tracked),
+    let step = note_step(&outcome);
+    let noted = match (&held, marked) {
+        (Some(held), Some(already)) => match step {
+            NoteStep::Clear => held.clear(run, tracked),
+            NoteStep::TakeBack if !already => held.clear(run, tracked),
+            NoteStep::TakeBack | NoteStep::Keep => Ok(()),
+        },
+        // Not marked: an unclear result is not in the note.
+        _ => match (step, note_problem) {
+            (NoteStep::Keep, Some(why)) => Err(why),
+            _ => Ok(()),
+        },
     };
     let shown = match &outcome {
         ChangeOutcome::Answered {
