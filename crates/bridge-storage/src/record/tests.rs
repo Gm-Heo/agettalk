@@ -26,15 +26,15 @@ use crate::store::{FaultPoint, Opened, STORE_DIR, Store, StoreOptions};
 use crate::test_support::{KEY_PREFIX, TestRoot};
 use bridge_security::update::{UpdateState, Version};
 use time::OffsetDateTime;
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_KEY_DELETED, ERROR_SUCCESS};
 use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{DELETE, READ_CONTROL, WRITE_DAC};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, KEY_CREATE_LINK, REG_LINK, REG_NONE,
-    REG_OPTION_CREATE_LINK, REG_SZ, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW,
-    RegSetKeySecurity, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, KEY_CREATE_LINK, KEY_CREATE_SUB_KEY, KEY_READ,
+    REG_BINARY, REG_LINK, REG_NONE, REG_OPTION_CREATE_LINK, REG_SZ, RegCreateKeyExW,
+    RegDeleteTreeW, RegOpenKeyExW, RegSetKeySecurity, RegSetValueExW,
 };
 use zeroize::Zeroizing;
 
@@ -2695,6 +2695,24 @@ fn nothing_is_deleted_if_the_key_is_not_as_expected() {
         }
         assert_eq!(t.both(), before, "{what}");
         assert!(t.both().0.is_some() && t.both().1.is_some(), "{what}");
+    }
+}
+
+/// The record's key, or a key above it, was deleted after the owner confirmed, and nothing created
+/// it again. The walk from the top finds no key, so nothing is deleted, and nothing is created.
+#[test]
+fn nothing_is_deleted_if_the_key_is_gone_after_the_permit() {
+    for depth in [4, 2] {
+        let t = TestKey::empty();
+        t.put_record(A, &active(5, 5));
+        let mut s = t.open();
+        let permit = permit(&mut s);
+        t.delete_key(depth);
+        assert_kept(s.delete(permit), "the registry key is gone");
+        assert!(
+            t.key(depth, KEY_READ).is_none(),
+            "depth {depth} was created again"
+        );
     }
 }
 

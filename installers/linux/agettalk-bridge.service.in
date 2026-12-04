@@ -1,0 +1,37 @@
+# AGETTALK Bridge as a systemd *user* service (docs/LINUX-ko.md, docs/design/unix-bridge.md S9).
+# scripts/package-linux.sh fills in @LIBDIR@ (the .deb: /usr/lib/agettalk; the tar.gz:
+# %h/.local/lib/agettalk) and @DOCLINE@.
+#
+# It runs as the account that enables it (never root: the Bridge refuses root). After every start
+# it opens nothing but its unlock socket and waits for the key file's passphrase:
+#   agettalk-admin unlock-keys        (same account, e.g. over SSH)
+# To start at boot without logging in: sudo loginctl enable-linger <account>  (once).
+[Unit]
+Description=AGETTALK Bridge (waits for 'agettalk-admin unlock-keys' after each start)
+@DOCLINE@
+
+[Service]
+Type=simple
+ExecStart=@LIBDIR@/agettalk-bridge
+# New files private to this account (the Bridge sets its own modes too).
+UMask=0077
+NoNewPrivileges=yes
+# No core files: the key and the store's keys are in memory (the Bridge also turns core dumps
+# off itself before it asks for the passphrase).
+LimitCORE=0
+# SIGTERM starts the Bridge's graceful shutdown; it ends itself within 20 s (code 5 if the
+# shutdown did not finish by then). systemd waits 30 s before SIGKILL.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+# Exit codes (docs/RECOVERY.md): only 0 means "stopped with everything saved". 1 = start refused
+# (no key file, unsafe folder, another Bridge...) or stopped while it still waited for the
+# passphrase (nothing was opened); 3, 5, 6, 7 = stopped, but something needs the owner's
+# attention; 101 = internal error. They leave the unit "failed" on purpose, so that
+# 'systemctl --user status agettalk-bridge' shows them.
+SuccessExitStatus=0
+# Never restarted automatically: a refused start would only be refused again, and after codes 3,
+# 5 or 101 the owner decides when to start again (docs/RECOVERY.md: network first).
+Restart=no
+
+[Install]
+WantedBy=default.target

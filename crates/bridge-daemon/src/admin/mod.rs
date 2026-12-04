@@ -221,12 +221,12 @@ impl AdminServer {
 
     /// Tests only: ends the accept loop (which drops the listener), the timer and the health
     /// check. Sessions end with their clients.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn stop(&self) {
         self.shared.stop.cancel();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn shared(&self) -> &Arc<Shared> {
         &self.shared
     }

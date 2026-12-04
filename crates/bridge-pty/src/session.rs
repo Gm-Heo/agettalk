@@ -7,8 +7,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+use portable_pty::ChildKiller;
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::mpsc;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PtyError {
@@ -49,13 +54,32 @@ pub enum PtyEvent {
 type SharedWriter = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
 type SharedMaster = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
 
+/// How [`PtySession::kill`] reaches the child. Linux and macOS: a request to the thread that waits
+/// for the child, which alone sends the signals (see [`unix::wait`]). Elsewhere: portable-pty's
+/// killer.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type Killer = std::sync::mpsc::SyncSender<()>;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+type Killer = Box<dyn ChildKiller + Send + Sync>;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn request_end(k: &mut Killer) {
+    // A full channel means an earlier request is still waiting: one is enough.
+    let _ = k.try_send(());
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn request_end(k: &mut Killer) {
+    let _ = k.kill();
+}
+
 /// Owns the child: dropping the session terminates it (see the `Drop` impl).
 pub struct PtySession {
     writer: SharedWriter,
     master: SharedMaster,
     input_locked: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    killer: Mutex<Killer>,
     pid: Option<u32>,
     cursor_replies: Arc<AtomicU32>,
 }
@@ -163,7 +187,14 @@ impl PtySession {
         // Drop our copy of the slave so EOF is observable once the child is gone.
         drop(pair.slave);
         let pid = child.process_id();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (killer, kill_requests) = std::sync::mpsc::sync_channel::<()>(1);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let killer = child.clone_killer();
+        let exited = Arc::new(AtomicBool::new(false));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut reader = unix::Reader::new(&*pair.master, exited.clone())?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let mut reader = pair
             .master
             .try_clone_reader()
@@ -175,7 +206,6 @@ impl PtySession {
         )));
         let master: SharedMaster = Arc::new(Mutex::new(Some(pair.master)));
         let input_locked = Arc::new(AtomicBool::new(false));
-        let exited = Arc::new(AtomicBool::new(false));
         let cursor_replies = Arc::new(AtomicU32::new(0));
         let (tx, rx) = mpsc::channel::<PtyEvent>(channel_capacity.max(1));
         let (status_tx, status_rx) = std::sync::mpsc::sync_channel::<(u32, bool)>(1);
@@ -191,20 +221,33 @@ impl PtySession {
             std::thread::Builder::new()
                 .name("pty-wait".into())
                 .spawn(move || {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let st = unix::wait(&mut *child, pid, &kill_requests);
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                     let st = child.wait();
                     exited.store(true, Ordering::SeqCst);
                     input_locked.store(true, Ordering::SeqCst);
-                    if let Ok(mut w) = writer.lock() {
-                        w.take();
-                    }
-                    if let Ok(mut m) = master.lock() {
-                        m.take();
-                    }
+                    // The master first, so that a resize after the exit is refused. Its lock is
+                    // only held for a resize, which does not block.
+                    let m = master.lock().ok().and_then(|mut m| m.take());
                     let (code, ok) = match st {
                         Ok(s) => (s.exit_code(), s.success()),
                         Err(_) => (u32::MAX, false),
                     };
+                    // The status goes out before the writer's lock is taken and before the
+                    // handles are closed. The reader takes it only after the end of the output,
+                    // so the order of events is unchanged. `Exited` must wait for neither: a
+                    // `write_input` that was already running holds the writer's lock while its
+                    // write blocks (nobody reads the terminal's input, for example a process left
+                    // behind holds it), and on Unix closing the writer types a newline and
+                    // end-of-file into the terminal (portable-pty), which can block the same way.
                     let _ = status_tx.send((code, ok));
+                    // The master before the writer, so that a blocked write cannot delay closing
+                    // the pseudo console (Windows: the reader's end of file comes only then; the
+                    // writer is a separate pipe handle that does not keep it open).
+                    drop(m);
+                    let w = writer.lock().ok().and_then(|mut w| w.take());
+                    drop(w);
                 })?;
         }
 
@@ -240,6 +283,7 @@ impl PtySession {
                 let mut buf = vec![0u8; READ_CHUNK];
                 loop {
                     match reader.read(&mut buf) {
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             // Answer only ConPTY's startup cursor query: the first one within
@@ -312,10 +356,14 @@ impl PtySession {
     }
 
     /// Terminate the child. Input is locked immediately.
+    ///
+    /// Linux and macOS: `SIGHUP` to the child at once (what a terminal does when it goes away),
+    /// then `SIGKILL` to its process group if it still runs after [`unix::KILL_GRACE`]. Both are
+    /// sent by the thread that waits for the child, so they never reach a reused process id.
     pub fn kill(&self) {
         self.input_locked.store(true, Ordering::SeqCst);
         if let Ok(mut k) = self.killer.lock() {
-            let _ = k.kill();
+            request_end(&mut k);
         }
     }
 }

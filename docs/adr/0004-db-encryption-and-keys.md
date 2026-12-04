@@ -1,6 +1,6 @@
 # ADR-0004: DB 암호화와 키 보관
 
-- 상태: **채택 — Windows 구현 / macOS·Linux 미지원(시작 거부)** · 2026-12-01
+- 상태: **채택 — Windows 구현 · Linux 구현(2026-12-04, S2~S9, 실제 기기 검증은 소유자) · macOS 코드만(Mac에서 미실행)** · 2026-12-01
 - 구현: `crates/bridge-storage` (`seal.rs`, `db.rs`, `store.rs`, `protect.rs`, `handle.rs`, `acl.rs`, `record.rs`)
 - **복구는 진단만 한다(4단계, 부록 7-나).** `agettalk-bridge recover`는 거부된 시작의 원인과 선택지(최신 사본, FORGET, 최신 Bridge 설치)를 보여 줄 뿐 검토가 필요한 저장소를 받아들이지 않는다. 독립 리뷰 전에는 배포하거나 실제 데이터에 쓰지 않는다.
 
@@ -8,7 +8,7 @@
 
 1. **SQLCipher 4.20.0으로 DB 전체를 페이지 단위로 암호화한다.** Windows에서는 SQLCipher에 포함된 libtomcrypt provider를 C 컴파일러만으로 빌드한다. OpenSSL, perl, nasm은 필요 없다.
 2. SQLCipher는 **예전의 유효한 페이지나 파일을 되돌려 놓는 것**을 탐지하지 못한다. 그래서 각 레코드를 **별도 키의 AES-256-GCM으로 한 번 더 암호화**하고, 커밋마다 갱신하는 **root 해시**와 DB 밖의 **anchor 파일**로 삭제·재생·롤백을 탐지한다.
-3. DB 키, 서버 TLS 키, Device CA 키는 각각 별도의 **DPAPI(CurrentUser)** blob으로 보관한다. 다른 OS는 `ProtectError::Unsupported`로 시작을 거부한다. 평문/메모리 대체 경로는 없다.
+3. DB 키, 서버 TLS 키, Device CA 키는 각각 별도의 **DPAPI(CurrentUser)** blob으로 보관한다(Windows). Linux는 비밀번호로 잠근 키 파일, macOS는 로그인 키체인의 KEK로 감싼다(아래 "키 보호"). 평문/메모리 대체 경로는 없다.
 
 ## SQLCipher 평가 결과 (2026-12-01, 이 PC에서 실제 빌드)
 
@@ -31,7 +31,7 @@ upstream은 Windows에서 OpenSSL 없이 SQLCipher를 빌드할 수 없다. 그�
 - **`cargo audit`은 패치한 path 패키지 `libsqlite3-sys`를 crates.io 권고와 대조하지 않는다.** 따라서 `libsqlite3-sys` 권고는 자동으로 보고되지 않는다. 반면 SQLCipher/SQLite/libtomcrypt의 C 소스를 담은 `sqlcipher-src`는 crates.io registry에서 오므로(`Cargo.lock`에 registry source와 checksum이 있다) audit이 대조한다. 다만 RustSec에 그 crate 이름으로 등록된 권고만 잡히고, C 라이브러리 자체의 공지(SQLite, SQLCipher, libtomcrypt)가 자동으로 반영된다는 뜻은 아니다. audit 결과 0건이 안전을 뜻하지 않으며, 업데이트할 때마다 RustSec과 그 공지를 직접 확인해야 한다.
 - 원본 crate를 이 저장소에서 재현 가능하게 비교하는 자동 검사는 아직 없다.
 - libtomcrypt 1.18.2는 순수 소프트웨어 구현이다. **AES-NI를 쓰지 않으며, 표 기반 AES는 상수 시간이 아닐 수 있다.** 같은 PC에서 실행되는 공격자의 캐시 타이밍 공격은 방어 대상으로 주장하지 않는다. libtomcrypt의 다른 기능(ASN.1, 공개키 등)도 컴파일되지만 SQLCipher provider는 AES, SHA-1/256/512, HMAC, PBKDF2, Fortuna만 사용한다. libtomcrypt 자체에 대한 감사나 취약점 검토는 하지 않았다.
-- macOS/Linux에서는 upstream 방식(CommonCrypto/OpenSSL)을 그대로 쓴다. **빌드하거나 실행하지 않았다.**
+- **macOS·Linux(설계 D2, S0):** 모든 OS에서 libtomcrypt provider를 쓴다(OpenSSL·CommonCrypto는 명시적으로 요청할 때만, 출시 빌드는 요청하지 않음). Unix에서는 `-DSQLITE_DEFAULT_FILE_PERMISSIONS=0600`을 더한다. Linux 출시 빌드는 glibc와 libgcc_s만 동적으로 링크한다(`scripts/package-linux.sh`가 다른 라이브러리가 있으면 패키지를 만들지 않음). Unix의 난수는 `/dev/urandom`이며, 실패하면 아래와 같이 `_rng_ansic()`으로 넘어간다. macOS 빌드는 실행하지 않았다.
 
 ### SQLCipher provider의 난수 (정정, 소스로 확인)
 
@@ -117,7 +117,7 @@ journal은 `DELETE` 모드다(WAL 미사용). `synchronous=EXTRA`, `temp_store=M
 
 **성능:** 이 PC에서 다른 빌드가 실행 중일 때 커밋 300번을 측정했다. HKCU flush는 중앙값 3.8 ms, p99 12.4 ms, 최대 18.0 ms였다. 커밋 전체는 중앙값 174.3 ms, 최대 684.3 ms였고 대부분 느린 디스크의 DB 시간이다. 다른 PC, 큰 hive, 부하가 큰 환경의 값은 아니다. 커밋은 소유자의 승인·거절·폐기·차단·해제와 소유자가 승인한 기기의 철회에서만 발생한다. 페어링 요청, 틀린 token, 세션 종료만으로는 저장소를 호출하지 않는다(`pairing_requests_alone_never_reach_the_store`). G4 전에는 실제 네트워크 부하에서도 확인해야 한다. **빈번한 메시지 저장에는 이 커밋 경로를 쓰지 않는다.**
 
-**한계:** HKCU까지 같은 시점으로 돌아간 복원은 탐지하지 못한다(`known_limit_restoring_the_registry_as_well_is_not_detected`). 같은 사용자의 악성 코드와 관리자는 범위 밖이다. 실제 정전, System Restore, 두 번째 Windows 계정, 로밍·필수·임시 프로필은 시험하지 않았다. **프로세스 강제 종료 시험은 정전 시험이 아니다.** Windows 밖에서는 열지 않으며 빌드도 확인하지 않았다. 성공을 보고하기 전의 변경은 잃을 수 있다. `AnchorBehind` 상태에서 직전 사본으로 교체하면 탐지하지 못한다.
+**한계:** HKCU까지 같은 시점으로 돌아간 복원은 탐지하지 못한다(`known_limit_restoring_the_registry_as_well_is_not_detected`). 같은 사용자의 악성 코드와 관리자는 범위 밖이다. 실제 정전, System Restore, 두 번째 Windows 계정, 로밍·필수·임시 프로필은 시험하지 않았다. **프로세스 강제 종료 시험은 정전 시험이 아니다.** Linux는 같은 판단 표를 Docker 컨테이너의 실제 store로 시험했고(S5), 실제 기기·재부팅·정전은 소유자 확인 전이다. macOS는 실행하지 않았다. 성공을 보고하기 전의 변경은 잃을 수 있다. `AnchorBehind` 상태에서 직전 사본으로 교체하면 탐지하지 못한다.
 
 ### 복구 명령 (`agettalk-bridge recover`, 부록 7-나)
 
@@ -146,7 +146,12 @@ journal은 `DELETE` 모드다(WAL 미사용). `synchronous=EXTRA`, `temp_store=M
 - **한계:** DPAPI는 다른 사용자와 오프라인 디스크 접근으로부터 보호한다. **같은 사용자로 실행 중인 악성 코드는 DPAPI를 호출해 키를 얻고 store를 위조할 수 있다.** 관리자나 도메인 DPAPI 백업 키를 가진 주체도 범위 밖이다. 관리자가 비밀번호를 강제로 재설정하면 DPAPI 데이터를 잃을 수 있고, 그러면 시작이 거부된다.
 - **Zeroize는 가능한 범위에서만 적용한다.** 키를 감싸고 푸는 버퍼, DPAPI 출력 버퍼, 복호화 버퍼는 지운다. `ring`의 확장 키, `PRAGMA key`를 처리하며 rusqlite/SQLCipher가 만든 키 사본, rustls와 rcgen `KeyPair` 내부 사본, 파싱된 구조체는 지우지 못하며 프로세스 메모리에 남는다. 페이지 파일과 크래시 덤프도 보호하지 않는다.
 - 기본 위치와 `--data-dir`에 같은 규칙을 쓴다. 로컬 고정 NTFS 볼륨만 허용하고, 볼륨 루트부터 모든 상위 폴더와 데이터 디렉터리 안의 모든 항목을 열기 전에 검사한다. 다른 계정에는 데이터 디렉터리의 읽기 권한도 허용하지 않으며 reparse point와 하드 링크를 거부한다. 새 디렉터리는 보호된 DACL로 만든다. **안전하지 않은 기존 ACL은 바꾸지 않고 시작을 거부한다.** HKCU 기록 키의 권한도 확인한다. ACL을 고치기 전에 열린 핸들과 두 번째 계정의 실제 공격은 시험하지 않았다.
-- macOS Keychain, Linux Secret Service, 비밀번호로 잠근 키 파일은 **구현하지 않았다.** Linux에서 무인 잠금 해제를 쓰면 같은 사용자 권한으로 키에 접근할 수 있다. 구현할 때 기본값은 수동 잠금 해제로 하고, 무인 모드는 경고를 보여준 뒤 사용자가 켤 때만 쓴다.
+- **macOS·Linux 키 보호(docs/design/unix-bridge.md 2.1, 2026-12-04).** 두 OS 모두 `WrappedKek`를 쓴다. 각 비밀은 KEK(32바이트)로 AES-256-GCM 암호화하며 blob은 `AGTWRP01 | nonce(12) | 암호문 | tag(16)`, AAD는 DPAPI entropy와 같은 `AGETTALK/bridge-storage/v1/<용도>`다. 다른 용도, 변조, 다른 KEK는 모두 인증 실패로 거부한다.
+  - **macOS Keychain:** 로그인 키체인의 generic password(service `io.initl.agettalk.bridge`, account `kek-v1`)에 KEK를 둔다. "항목 없음"일 때만 새로 만들고 다시 읽어 확인하며, 그 밖의 실패(거부, 잠김, SSH 등)는 시작 거부다. **Mac에서 한 번도 실행하지 않았다**(Linux에서 `aarch64-apple-darwin` 컴파일 검사와 가짜 키체인 시험만 했다). S5 전까지 `platform_protector()`는 macOS에서도 거부하고 Keychain을 부르지 않는다. S5에서는 빈 데이터 폴더일 때만 항목을 만든다.
+  - **Linux 비밀번호 키 파일:** `$XDG_STATE_HOME/agettalk/bridge-key`(폴더 0700, 파일 0600, 소유자 본인, 링크 1개, 경로에 링크 없음, 로컬 파일시스템). 형식은 97바이트 `AGTKEK01 | kdf=1(Argon2id v0x13) | m_kib, t, p(각 u32 LE) | salt(16) | nonce(12) | GCM(Argon2id(비밀번호), KEK)+tag`, AAD는 헤더 전체(0..49)다. 기본 m=64 MiB, t=3, p=1이고, 헤더 값은 Argon2를 돌리기 전에 상한(m 19 MiB~1 GiB, t 1~16, p 1~8)으로 검사한다. 비밀번호는 12자 이상. `agettalk-bridge init-key`로 만들고 `change-passphrase`로 같은 KEK를 다시 감싼다. 데몬은 키를 만들지 않는다(없으면 `init-key` 안내와 함께 거부).
+  - **Linux 잠금 해제(S7, 결정 D1):** 시작은 아무것도 열기 전에 키 파일을 검사하고, 터미널이 있으면 echo 없이 묻고(3번), 없으면(systemd 사용자 서비스) `$XDG_RUNTIME_DIR/agettalk/unlock-<16자리>.sock`(0600, 폴더 0700, 서버·클라이언트가 서로의 uid를 확인한 뒤에만 읽고 씀)만 열어 `agettalk-admin unlock-keys`를 기다린다. **키 파일은 시도마다 다시 읽는다**(S7 리뷰: 기다리는 동안 `change-passphrase`를 하면 새 비밀번호만 통함). 같은 데이터 폴더의 대기는 `unlock-<16자리>.lock`의 `flock`으로 하나뿐이며, 두 번째 시작은 첫 번째의 소켓을 건드리지 않고 거부된다. 비밀번호를 받기 전에 코어 덤프를 끈다(`RLIMIT_CORE` 0, `PR_SET_DUMPABLE` 0; CLI의 `unlock-keys`, `init-key`, `change-passphrase`, `recover`도 같음). 무인 잠금 해제는 없다.
+  - **Unix 롤백 기록(S5):** 레지스트리 대신 `$XDG_STATE_HOME/agettalk/rollback/<경로 id>/A`·`B`(macOS는 `~/Library/Application Support/AGETTALK Guard/…`). 쓰기는 `.tmp`에 쓰고 fsync → rename → 폴더 fsync로 "set 후 flush"를 대신한다. 값 형식, `decide`, A/B 교대, FORGET 순서는 Windows와 같은 코드다. 기록 폴더가 데이터 폴더와 같거나 안쪽이면 거부한다.
+  - **한계:** 비밀번호를 바꿔도 **예전 키 파일 사본과 예전 비밀번호로는 같은 KEK가 풀린다**(백업, 스냅샷). KEK 교체는 나중 과제다. **홈 폴더 전체 백업·스냅샷처럼 데이터와 Unix 기록이 함께 돌아간 복원은 탐지하지 못한다**(HKCU 한계와 같은 종류이며 Linux에서 더 흔함). 코어 덤프 차단은 root, 파이프형 코어 처리기(`fs.suid_dumpable=2`), swap을 막지 못한다. 키 파일은 오프라인 추측 공격을 받을 수 있어 강도는 비밀번호와 Argon2 비용에 달려 있다. 같은 사용자의 프로세스(허용된 Keychain 접근, 잠금 해제된 Bridge 메모리)는 DPAPI와 같이 범위 밖이다. Linux Secret Service와 무인 잠금 해제(TPM2)는 구현하지 않았다. 무인 모드를 만들 때는 경고를 보여준 뒤 사용자가 켤 때만 쓴다.
 
 ## 데이터 디렉터리와 첫 실행
 

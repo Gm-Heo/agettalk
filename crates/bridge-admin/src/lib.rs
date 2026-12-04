@@ -1,11 +1,16 @@
 //! AGETTALK local admin IPC: wire protocol v1, framing, Windows pipe transport and process
 //! token checks. Design: `docs/design/admin-ipc-and-gui.md`, sections 1 to 3 and appendix A.
+//! Linux and macOS: `docs/design/unix-bridge.md` 2.4 (a Unix domain socket) and W14.
 //!
 //! - [`proto`]: strict, validated message types and their decoders.
 //! - [`process_token`]: which processes may run the daemon or talk to it.
-//! - [`transport`]: the named pipe, with the owner check (client) and the peer check (server)
-//!   built into its types, and the typed calls of both sides. Windows only.
+//! - [`transport`]: the named pipe (Windows) or the Unix socket (Linux, macOS), with the owner
+//!   check (client) and the peer check (server) built into its types, and the typed calls of
+//!   both sides.
 //! - `frame` (private): `u32 LE length || UTF-8 JSON` framing with size limits and end times.
+//! - [`paths`]: where the Bridge keeps its data directory, rollback records and key, per OS.
+//! - `unlock` (Linux): the socket that carries the key file's passphrase to a Bridge that waits
+//!   for it (design unix-bridge.md 2.1), separate from the admin protocol.
 //!
 //! It has no admin server and no CLI. This crate must not depend on `bridge-daemon`,
 //! `bridge-security` or `bridge-storage`.
@@ -135,9 +140,14 @@ compile_error!(
 );
 
 mod frame;
+pub mod paths;
 pub mod process_token;
 pub mod proto;
 pub mod transport;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod unclear;
+#[cfg(target_os = "linux")]
+pub mod unlock;
 
 /// The permanent control for the examples above: every name that they expect to be private
 /// exists. If one is renamed, this doesn't compile, and the example must change too.

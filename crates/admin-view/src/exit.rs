@@ -6,6 +6,17 @@ use bridge_admin::proto::{SavingFailure, ShutdownMeaning};
 /// `STATUS_STACK_BUFFER_OVERRUN`: how Windows reports an aborting panic.
 pub const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
 
+/// Linux and macOS: a process ended by a signal is reported as `128 + signal` (the desktop's
+/// launcher, like shells). `SIGABRT` (6) is how an aborting panic ends there.
+#[cfg(not(windows))]
+pub const SIGNAL_ABORT: u32 = 128 + 6;
+
+/// The signal of a Unix code from [`SIGNAL_ABORT`]'s rule, if the code is one: 129 to 192.
+#[cfg(not(windows))]
+pub fn signal_of(code: u32) -> Option<u32> {
+    (129..=192).contains(&code).then(|| code - 128)
+}
+
 /// What a daemon exit code means. Only known when the GUI started the daemon itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonExit {
@@ -21,7 +32,7 @@ pub enum DaemonExit {
     ProtectionBehind,
     /// 7. `None`: the last state didn't say which kind, so it reads as the worse one.
     SavingFailed(Option<SavingFailure>),
-    /// 101 or 0xC0000409, with the code as it came.
+    /// 101 or 0xC0000409 (Linux and macOS: 101 or 134, `SIGABRT`), with the code as it came.
     Internal(u32),
     /// 4 (retired, never used by the daemon) or any other code: maybe ended from outside.
     Unknown(u32),
@@ -41,6 +52,8 @@ pub fn daemon_exit(code: u32, last: Option<ShutdownMeaning>) -> DaemonExit {
             _ => None,
         }),
         101 | STATUS_STACK_BUFFER_OVERRUN => DaemonExit::Internal(code),
+        #[cfg(not(windows))]
+        SIGNAL_ABORT => DaemonExit::Internal(code),
         other => DaemonExit::Unknown(other),
     }
 }

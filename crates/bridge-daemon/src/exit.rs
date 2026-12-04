@@ -60,6 +60,14 @@
 //!   inspecting or waiting at its question: not confirmed, nothing changed) or, once the answer
 //!   was read, [`NOT_FINISHED`] (9) and [`RECOVER_FORGET_CLOSE_TEXT`] (FORGET may not have
 //!   finished). Running `recover` again settles what it was doing.
+//!
+//! **Linux and macOS** (design unix-bridge.md W17, W18, D5): [`terminate`] calls `_exit`, which
+//! likewise runs no `atexit` handlers and no destructors. SIGINT is an interrupt, like Ctrl-C.
+//! SIGTERM and SIGHUP take the place of the three console events, with [`CLOSE_LIMIT`] of 20 s
+//! and the same codes; the texts name the signals instead. While the start, or `recover` (Linux),
+//! waits for the key's passphrase, nothing is open yet: an interrupt or a signal then ends it at
+//! once with [`FAILED`], after the terminal's settings are put back and a half-typed passphrase is
+//! discarded. Every end after [`CLOSE_LIMIT`] puts a waiting prompt's terminal back as well.
 
 use std::io::{self, Write};
 use std::mem::ManuallyDrop;
@@ -139,8 +147,16 @@ pub fn terminate(code: u8) -> ! {
     }
 }
 
+/// Linux and macOS: `_exit` (`bridge_os::process::exit_now`, design W17), the counterpart of
+/// `TerminateProcess`: no `atexit` handlers (SQLCipher's among them), no destructors, no stdio
+/// flush. The kernel closes the files, which drops `bridge.lock`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn terminate(code: u8) -> ! {
+    bridge_os::process::exit_now(code.into())
+}
+
 /// The store never opens on these platforms, so its worker never runs.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn terminate(code: u8) -> ! {
     std::process::exit(code.into())
 }
@@ -266,15 +282,31 @@ fn end_when_forced(watch: &ShutdownWatch) -> ! {
 
 /// How long a close of the console window, a logoff or a shutdown of Windows waits for the
 /// graceful shutdown to end, counted from the event (owner's decision A30-가).
+#[cfg(windows)]
 pub const CLOSE_LIMIT: Duration = Duration::from_secs(4);
+/// Linux and macOS: how long SIGTERM or SIGHUP waits for the graceful shutdown (design D5, 20 s).
+/// systemd waits 90 s and launchd 20 s before SIGKILL by default; the units of S9 set a limit
+/// above this one.
+#[cfg(not(windows))]
+pub const CLOSE_LIMIT: Duration = Duration::from_secs(20);
 /// How long the text of an end after [`CLOSE_LIMIT`] may take, at most. Together they stay below
 /// the 5 s after which Windows ends a process whose console was closed.
 pub const CLOSE_OUTPUT_LIMIT: Duration = Duration::from_millis(400);
 
+#[cfg(windows)]
 const _: () = assert!(CLOSE_LIMIT.as_millis() + CLOSE_OUTPUT_LIMIT.as_millis() < 5000);
 
 /// Printed when a close, logoff or shutdown of Windows ended the process after [`CLOSE_LIMIT`],
 /// once the Bridge had started.
+#[cfg(not(windows))]
+pub const CLOSE_TEXT: &str = "SIGTERM or SIGHUP asked the Bridge to stop (a service manager, \
+     the system shutting down, or the terminal closing), and the shutdown did not finish within \
+     20 s. The Bridge ended itself with code 5 (or 3, if a forced shutdown was committed at the \
+     last moment), without waiting any longer. A lock or revocation that was not saved yet may \
+     be lost, and a write may have been interrupted. Disconnect this computer from the network \
+     before you start the Bridge again (running CLIs can keep working), then check the devices \
+     and the emergency lock. See docs/RECOVERY.md";
+#[cfg(windows)]
 pub const CLOSE_TEXT: &str = "the console window was closed, or Windows is logging off or \
      shutting down, and the shutdown did not finish within 4 s. The Bridge ended itself with \
      code 5 (or 3, if a forced shutdown was committed at the last moment), without waiting any \
@@ -288,6 +320,20 @@ pub const CLOSE_TEXT: &str = "the console window was closed, or Windows is loggi
 /// (`admin::start`, A30.4): the data directory is opened (and may be written to), then the
 /// admin channel is bound, then **the network service starts**, and only then is the start over
 /// (A33). So the network service may already be running.
+#[cfg(not(windows))]
+pub const CLOSE_START_TEXT: &str = "SIGTERM or SIGHUP asked the Bridge to stop while it was \
+     STILL STARTING, and the start did not finish within 20 s. The Bridge ended itself with \
+     code 5, without waiting any longer. No lock or revocation was made in this run, because \
+     nothing is accepted before the start has finished. An emergency lock that an earlier run \
+     saved STAYS SAVED, and is in effect again at the next start. What is NOT known: how far the \
+     start had got. It opens the data directory first (a write of it, such as creating a new \
+     identity or repairing the rollback protection, may have been interrupted), then the admin \
+     channel, then the NETWORK SERVICE, which MAY ALREADY HAVE STARTED and taken connections. \
+     Disconnect this computer from the network before you start the Bridge again (running CLIs \
+     can keep working), then check the devices and the emergency lock. The next start handles \
+     an interrupted write, or asks for a review. If the start seems stuck again, see \
+     docs/RECOVERY.md";
+#[cfg(windows)]
 pub const CLOSE_START_TEXT: &str = "the console window was closed, or Windows is logging off or \
      shutting down, while the Bridge was STILL STARTING, and the start did not finish within \
      4 s. The Bridge ended itself with code 5, without waiting any longer. No lock or \
@@ -304,6 +350,13 @@ pub const CLOSE_START_TEXT: &str = "the console window was closed, or Windows is
 /// The same for `agettalk-bridge recover`, with [`NOT_CONFIRMED`], while it was not running
 /// FORGET yet: it was inspecting the data directory or waiting at its question, and neither
 /// changes anything (A33).
+#[cfg(not(windows))]
+pub const RECOVER_CLOSE_TEXT: &str = "SIGTERM or SIGHUP asked recover to stop while it was \
+     inspecting the data directory or WAITING FOR YOUR ANSWER, and it did not finish within \
+     20 s. It ended itself with code 8 (not confirmed), without waiting any longer. FORGET had \
+     NOT started: nothing was changed. Run 'agettalk-bridge recover' again to see the options. \
+     See docs/RECOVERY.md";
+#[cfg(windows)]
 pub const RECOVER_CLOSE_TEXT: &str = "the console window was closed, or Windows is logging off \
      or shutting down, while recover was inspecting the data directory or WAITING FOR YOUR \
      ANSWER, and it did not finish within 4 s. It ended itself with code 8 (not confirmed), \
@@ -312,6 +365,13 @@ pub const RECOVER_CLOSE_TEXT: &str = "the console window was closed, or Windows 
 
 /// The same once the owner's answer was read and FORGET may have run (A33): it may not have
 /// finished.
+#[cfg(not(windows))]
+pub const RECOVER_FORGET_CLOSE_TEXT: &str = "SIGTERM or SIGHUP asked recover to stop while it \
+     was RUNNING FORGET (checking the answer and deleting the rollback record), and it did not \
+     finish within 20 s. It ended itself with code 9, without waiting any longer. FORGET MAY NOT \
+     HAVE FINISHED. Run 'agettalk-bridge recover' again: it shows what is left and settles it. \
+     See docs/RECOVERY.md";
+#[cfg(windows)]
 pub const RECOVER_FORGET_CLOSE_TEXT: &str = "the console window was closed, or Windows is \
      logging off or shutting down, while recover was RUNNING FORGET (checking the answer and \
      deleting the rollback record), and it did not finish within 4 s. It ended itself with code \
@@ -331,16 +391,32 @@ pub fn recover_forget_started() {
 }
 
 /// Which console event ends the process (`CTRL_CLOSE_EVENT`, `CTRL_LOGOFF_EVENT`,
-/// `CTRL_SHUTDOWN_EVENT`).
+/// `CTRL_SHUTDOWN_EVENT`), or on Linux and macOS which signal (SIGTERM, SIGHUP; SIGINT stays
+/// with the interrupts, like Ctrl-C on Windows).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseEvent {
     Close,
     Logoff,
     Shutdown,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Terminate,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    HangUp,
 }
 
 impl CloseEvent {
+    /// `None` for every other signal.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn from_signal(signal: i32) -> Option<Self> {
+        match signal {
+            bridge_os::signals::TERMINATE => Some(CloseEvent::Terminate),
+            bridge_os::signals::HANG_UP => Some(CloseEvent::HangUp),
+            _ => None,
+        }
+    }
+
     /// `None` for every other event, Ctrl-C and Ctrl-Break included.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     fn from_ctrl(event: u32) -> Option<Self> {
         match event {
             2 => Some(CloseEvent::Close),
@@ -406,9 +482,21 @@ impl CloseEnd {
     }
 
     /// The same for `recover`, which reads no events: it ends when its console input does.
-    #[cfg(windows)]
+    /// Linux and macOS use [`Self::prepare_for_recover_with_events`].
+    #[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
     pub fn prepare_for_recover() -> io::Result<Self> {
         Self::register(CloseMode::Recover).map(|(end, _)| end)
+    }
+
+    /// Linux and macOS: [`Self::prepare_for_recover`], and `recover` reads the events while it
+    /// asks for the key file's passphrase (Linux, S7 review): SIGTERM or SIGHUP then ends it at
+    /// once with [`FAILED`], the terminal put back and nothing opened, instead of after
+    /// [`CLOSE_LIMIT`]. Once the passphrase is taken, it drops the receiver and the rest of
+    /// `recover` ends as on Windows.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn prepare_for_recover_with_events()
+    -> io::Result<(Self, tokio::sync::mpsc::UnboundedReceiver<CloseEvent>)> {
+        Self::register(CloseMode::Recover)
     }
 
     fn register(
@@ -479,6 +567,7 @@ fn end_after_close(event: CloseEvent) -> ! {
         quietly(|| watch.and_then(committed_code)).flatten()
     };
     if let Some(code) = committed() {
+        restore_terminal();
         terminate(code);
     }
     let (text, code) = quietly(|| {
@@ -497,21 +586,32 @@ fn end_after_close(event: CloseEvent) -> ! {
         tracing::error!(
             ?event,
             code,
-            "the shutdown or the start did not finish within 4 s of a console close, logoff or \
-             Windows shutdown; the process ended itself"
+            limit_s = CLOSE_LIMIT.as_secs(),
+            "the shutdown or the start did not finish within the limit after a console close, \
+             logoff or system shutdown (or SIGTERM or SIGHUP); the process ended itself"
         );
         let _ = told.send(());
     });
     if spawned.is_ok() {
         let _ = written.recv_timeout(CLOSE_OUTPUT_LIMIT);
     }
+    restore_terminal();
     // Right before the end: a forced shutdown that was committed meanwhile is still 3.
     terminate(committed().unwrap_or(code))
 }
 
+/// Linux and macOS: a passphrase prompt that still waits on another thread gets the terminal's
+/// settings back, and what was typed into it is discarded (`bridge_os::tty::restore_now`; S7
+/// review), so an end after [`CLOSE_LIMIT`] never leaves the terminal without echo. Does nothing
+/// if no prompt waits. Takes only the short lock of that prompt's record, inside [`quietly`].
+fn restore_terminal() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    quietly(bridge_os::tty::restore_now);
+}
+
 /// Tests only: what the handler does for this event, on a thread of its own, as Windows would
 /// call it. Real close events can't be sent safely: closing a console that a test runs in.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub fn simulate_console_event(event: u32) {
     std::thread::spawn(move || {
         if let Some(event) = CloseEvent::from_ctrl(event) {
@@ -551,8 +651,35 @@ mod console {
     }
 }
 
-/// No console events on these platforms. SIGTERM is read with the interrupts.
-#[cfg(not(windows))]
+/// Linux and macOS: SIGTERM and SIGHUP (design W18, D5). The signal handler only writes a byte to
+/// a pipe (`bridge_os::signals`); a thread of its own reads it and does all the rest of
+/// [`end_after_close`], as Windows' handler thread does. Only the first signal counts: a later one
+/// is written to the pipe and never read, since the end is already under way. Nothing is
+/// blocked, so the children (rooms) start with the default dispositions.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod console {
+    use bridge_os::signals;
+
+    pub(super) fn register() -> std::io::Result<()> {
+        let pipe = signals::watch(&[signals::TERMINATE, signals::HANG_UP])?;
+        let thread = std::thread::Builder::new().name("agettalk-signals".into());
+        thread.spawn(move || {
+            loop {
+                match pipe.wait().map(super::CloseEvent::from_signal) {
+                    Ok(Some(event)) => super::end_after_close(event),
+                    Ok(None) => {}
+                    // The write end lives as long as the process, so this does not happen; if it
+                    // did, the signals would only go unanswered (the default action is gone).
+                    Err(_) => return,
+                }
+            }
+        })?;
+        Ok(())
+    }
+}
+
+/// No console events on these platforms.
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod console {
     pub(super) fn register() -> std::io::Result<()> {
         Ok(())
@@ -627,6 +754,40 @@ mod tests {
             ]
         );
         assert_eq!(CloseEvent::from_ctrl(u32::MAX), None);
+    }
+
+    /// Linux and macOS: SIGTERM and SIGHUP close, nothing else does (SIGINT is an interrupt), and
+    /// the texts name them and the 20 s.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn only_sigterm_and_sighup_close() {
+        use bridge_os::signals::{HANG_UP, TERMINATE};
+        let kept: Vec<_> = (0..=64)
+            .filter_map(|s| CloseEvent::from_signal(s).map(|c| (s, c)))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (HANG_UP, CloseEvent::HangUp),
+                (TERMINATE, CloseEvent::Terminate)
+            ]
+        );
+        assert_eq!(CLOSE_LIMIT, Duration::from_secs(20));
+        for text in [
+            CLOSE_TEXT,
+            CLOSE_START_TEXT,
+            RECOVER_CLOSE_TEXT,
+            RECOVER_FORGET_CLOSE_TEXT,
+        ] {
+            assert!(
+                text.contains("SIGTERM or SIGHUP") && text.contains("20 s"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("Windows") && !text.contains("console"),
+                "{text}"
+            );
+        }
     }
 
     fn close_state(mode: CloseMode) -> CloseState {

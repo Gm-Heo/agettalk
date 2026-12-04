@@ -40,6 +40,10 @@ pub struct BridgeConfig {
     /// Read the saved network settings at start ([`apply_saved`]). Only the program sets it;
     /// library users and tests bind exactly the addresses they name.
     pub use_saved_network: bool,
+    /// The key protector to use instead of the platform's. Linux: the key file, unlocked with the
+    /// owner's passphrase before the start (`agettalk-bridge` asks for it; design unix-bridge.md
+    /// 2.1). `None` everywhere else: Windows uses DPAPI and macOS the Keychain.
+    pub key_protector: Option<UnlockedKey>,
     /// Host/IP mobiles use to reach the bridge (goes into the QR code). An IPv4 address, a host
     /// name, or an IPv6 address with or without brackets. No scheme, port or zone id.
     pub advertised_host: String,
@@ -77,6 +81,7 @@ impl Default for BridgeConfig {
             allow_external: false,
             lan_access: false,
             use_saved_network: false,
+            key_protector: None,
             advertised_host: "127.0.0.1".into(),
             recheck_interval: bridge_security::policy::CONNECTION_RECHECK_INTERVAL,
             ws_idle_timeout: bridge_security::policy::CONNECTION_RECHECK_INTERVAL * 2,
@@ -88,6 +93,17 @@ impl Default for BridgeConfig {
             service_sources: crate::netpolicy::SourceLimits::SERVICE,
             pairing_sources: crate::netpolicy::SourceLimits::PAIRING,
         }
+    }
+}
+
+/// A key protector that was unlocked before the start ([`BridgeConfig::key_protector`]). Its
+/// `Debug` shows nothing of the key.
+#[derive(Clone)]
+pub struct UnlockedKey(pub std::sync::Arc<dyn bridge_storage::protect::KeyProtector>);
+
+impl std::fmt::Debug for UnlockedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UnlockedKey(..)")
     }
 }
 
@@ -121,8 +137,20 @@ pub enum ConfigError {
     BadAdvertisedHost,
     #[error("no data directory is configured")]
     NoDataDir,
-    #[error(
-        "no registry location for the rollback record is configured, so the Bridge does not start"
+    #[cfg_attr(
+        windows,
+        error(
+            "no registry location for the rollback record is configured, so the Bridge does not \
+             start"
+        )
+    )]
+    #[cfg_attr(
+        not(windows),
+        error(
+            "the folder for the rollback records is not known (it is below $XDG_STATE_HOME or \
+             $HOME on Linux, $HOME on macOS, which must be absolute paths), so the Bridge does \
+             not start"
+        )
     )]
     NoRecordRoot,
 }
@@ -131,14 +159,38 @@ pub enum ConfigError {
 /// build with `test-hooks` refuses it.
 pub const RECORD_ROOT: &str = r"Software\AGETTALK\Bridge\Rollback";
 
-/// The per-user data directory: `%LOCALAPPDATA%/AGETTALK`. `None` if the variable is missing or
-/// not absolute, and on other platforms (no key protection there yet).
+/// The per-user data directory (`bridge_admin::paths`, the one place for every program):
+/// Windows `%LOCALAPPDATA%\AGETTALK`, Linux `$XDG_DATA_HOME/agettalk`, macOS
+/// `~/Library/Application Support/AGETTALK`. `None` if it can't be known safely.
 pub fn default_data_dir() -> Option<PathBuf> {
-    if !cfg!(windows) {
-        return None;
+    bridge_admin::paths::default_data_dir()
+}
+
+/// The program's rollback record root: [`RECORD_ROOT`] on Windows; on Linux and macOS the
+/// `rollback` folder of `bridge_admin::paths::state_dir`. `None` if it can't be known safely, or
+/// is not Unicode text.
+pub fn default_record_root() -> Option<String> {
+    #[cfg(windows)]
+    {
+        Some(RECORD_ROOT.into())
     }
-    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    base.is_absolute().then(|| base.join("AGETTALK"))
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let root = bridge_admin::paths::default_record_root().ok()?;
+        root.into_os_string().into_string().ok()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Linux: the passphrase-locked key file that `init-key` makes and a start unlocks (design
+/// unix-bridge.md 2.1, W16): `$XDG_STATE_HOME/agettalk/bridge-key`, or
+/// `$HOME/.local/state/agettalk/bridge-key` (`bridge_admin::paths`).
+#[cfg(target_os = "linux")]
+pub fn default_key_file() -> Result<PathBuf, &'static str> {
+    bridge_admin::paths::default_key_file()
 }
 
 /// Bind policy: loopback always allowed; a private address of this PC with same-network access

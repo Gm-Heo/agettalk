@@ -25,7 +25,8 @@ use super::port::{AdminPort, CHANGE_TOTAL, READ_TOTAL, ReadReply, SessionPort};
 pub enum NoTarget {
     /// The process token policy refused this process (for example, it runs elevated).
     ProcessRefused,
-    /// `%LOCALAPPDATA%` is missing or not absolute, and no `--data-dir` was given.
+    /// The default data folder is unknown (Windows: `%LOCALAPPDATA%` missing or not absolute;
+    /// macOS: `$HOME`), and no `--data-dir` was given.
     NoDataDir,
 }
 
@@ -101,6 +102,10 @@ impl RealPort {
             | TargetError::DirectoryId(code)
             | TargetError::Hash(code) => NotSentReason::Connect(ConnectError::Unreachable(code)),
             TargetError::Unsupported => NotSentReason::Connect(ConnectError::Unsupported),
+            // Linux and macOS only (no per-user socket folder, or a path that is too long).
+            TargetError::RuntimeDir(_) | TargetError::PathTooLong => {
+                NotSentReason::Connect(ConnectError::Unreachable(0))
+            }
         })
     }
 }

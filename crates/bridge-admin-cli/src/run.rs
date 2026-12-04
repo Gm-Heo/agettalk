@@ -79,6 +79,7 @@ pub fn needs_console(cmd: &Cmd) -> bool {
             | Cmd::Shutdown { force: true }
             | Cmd::Abandon
     ) || crate::config_run::needs_console(cmd)
+        || crate::settings_run::needs_console(cmd)
 }
 
 /// Runs one command. `Help` is handled by the caller.
@@ -108,7 +109,12 @@ pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>) -> Code {
         | Cmd::Key(_)
         | Cmd::HostKey(_)
         | Cmd::ApprovalKey(_)
-        | Cmd::Room(_) => {}
+        | Cmd::Room(_)
+        | Cmd::Network(_)
+        | Cmd::Permission { .. } => {}
+        // `program` handles it before any admin target exists.
+        #[cfg(target_os = "linux")]
+        Cmd::UnlockKeys => return Code::Usage,
     }
     let mut s = match ctx.open().await {
         Ok(s) => s,
@@ -127,7 +133,10 @@ pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>) -> Code {
         Cmd::Profile(_) | Cmd::Key(_) | Cmd::HostKey(_) | Cmd::ApprovalKey(_) | Cmd::Room(_) => {
             crate::config_run::run(cmd, ctx, s).await
         }
+        Cmd::Network(_) | Cmd::Permission { .. } => crate::settings_run::run(cmd, ctx, s).await,
         Cmd::Help | Cmd::Status | Cmd::Lock | Cmd::Stop => Code::Done,
+        #[cfg(target_os = "linux")]
+        Cmd::UnlockKeys => Code::Usage,
     }
 }
 
@@ -169,7 +178,7 @@ fn last_state(reply: Reply) -> Result<LastState, Shown> {
     })
 }
 
-async fn state(s: &mut Session) -> Result<LastState, Shown> {
+pub(crate) async fn state(s: &mut Session) -> Result<LastState, Shown> {
     let reply = read_snapshot(s).await?;
     last_state(reply)
 }
@@ -189,24 +198,44 @@ fn pairing_of(last: &LastState) -> Result<Option<&PairingView>, Shown> {
 }
 
 async fn status(ctx: &mut Ctx<'_>) -> Code {
-    let header;
-    let result = match ctx.open().await {
-        Ok(mut s) => {
-            header = Some(format!(
-                "Bridge {} · 실행 {}",
-                s.hello().daemon_version.as_str(),
-                s.hello().instance_id
-            ));
-            state(&mut s).await
+    match ctx.open().await {
+        Ok(s) => session_status(ctx, s).await,
+        Err(why) => {
+            for line in render::status(None, Instant::now()) {
+                ctx.print(&line);
+            }
+            ctx.show(&why)
         }
-        Err(shown) => {
-            header = None;
-            Err(shown)
-        }
-    };
-    if let Some(h) = header {
-        ctx.print(&h);
     }
+}
+
+/// `status` while a Bridge of this data folder waits for its key file's passphrase (Linux):
+/// `waiting` says so. The admin channel is tried too, and if it answers (the Bridge was unlocked
+/// just now, or another Bridge run serves this data folder), its state is shown as well and
+/// decides the code. Otherwise 4: the state can't be read.
+pub async fn status_waiting(ctx: &mut Ctx<'_>, waiting: &[&str]) -> Code {
+    for line in waiting {
+        ctx.print(line);
+    }
+    match ctx.open().await {
+        Ok(s) => {
+            ctx.print(
+                "그런데 관리 채널도 응답합니다(방금 잠금이 풀렸거나, 같은 데이터 폴더의 다른 Bridge 실행). 그 상태:",
+            );
+            session_status(ctx, s).await
+        }
+        Err(_) => Code::Unconfirmed,
+    }
+}
+
+/// The header and the state of an open session.
+async fn session_status(ctx: &mut Ctx<'_>, mut s: Session) -> Code {
+    ctx.print(&format!(
+        "Bridge {} · 실행 {}",
+        s.hello().daemon_version.as_str(),
+        s.hello().instance_id
+    ));
+    let result = state(&mut s).await;
     let now = Instant::now();
     match result {
         Ok(last) => {

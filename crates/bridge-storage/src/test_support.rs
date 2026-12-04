@@ -33,6 +33,12 @@ use crate::record::{RecordRoot, reg};
 pub const ROOT_VARIABLE: &str = "AGETTALK_TEST_ROOT";
 pub(crate) const KEY_PREFIX: &str = "AGETTALK-Test-";
 
+/// The key protector of tests, the same as on Linux and macOS (`test_support_unix`): here the
+/// real DPAPI of this user.
+pub fn protector() -> std::sync::Arc<dyn crate::protect::KeyProtector> {
+    crate::protect::platform_protector().expect("DPAPI is always there on Windows")
+}
+
 /// A private directory, made by the production code, and the name of a registry key, which does
 /// not exist yet. Both are deleted when this is dropped, so it must outlive every store in it.
 #[derive(Debug)]

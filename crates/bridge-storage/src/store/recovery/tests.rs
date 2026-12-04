@@ -14,7 +14,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::*;
+#[cfg(windows)]
 use crate::acl::CheckedDir;
+#[cfg(not(windows))]
+use crate::acl_unix::CheckedDir;
 use crate::record::{Fault, RefuseReason, ReviewReason};
 use crate::store::tests::{
     TestDir, copy_dir, device, is_review, now, open, open_err, opts, opts_fault, record_root, tree,
@@ -72,10 +75,17 @@ fn check_report(r: &Recovery) {
     };
     assert_eq!(action, summary(r.offer()), "{report:?}");
     assert_eq!(report.path_id.len(), 8);
+    #[cfg(windows)]
     assert!(
         report
             .record_key
             .starts_with(r"HKCU\Software\AGETTALK-Test-")
+    );
+    #[cfg(not(windows))]
+    assert!(
+        report.record_key.starts_with('/') && report.record_key.contains("/AGETTALK-Test-"),
+        "{}",
+        report.record_key
     );
     assert!(report.record_key.contains(&report.path_id));
 }
@@ -172,6 +182,17 @@ fn generation_1_without_a_record_has_nothing_to_do() {
     let d = TestDir::new();
     drop(open(&d.0));
     remove_record(&d);
+    // Linux and macOS: the marker shows that a record was confirmed, so it was lost, or this path
+    // is not the one it was made for. Only without the marker is it made again.
+    #[cfg(not(windows))]
+    {
+        let got = inspected(&d);
+        let review = matches!(got, Got::NewestCopyOnly(Why::NoRecord))
+            || matches!(got, Got::ForgetOnly(Why::NoRecord));
+        assert!(review, "{got:?}");
+        start_reviews(&d, Why::NoRecord);
+        fs::remove_file(d.0.join(MARKER_FILE)).unwrap();
+    }
     assert_eq!(inspected(&d), Got::Nothing(NothingToDo::CreateRecord));
     assert!(d.record().is_empty(), "recover must not create the record");
     let (_s, l) = open(&d.0);

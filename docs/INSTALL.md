@@ -17,7 +17,7 @@ cargo test --workspace
 **4단계가 끝나기 전에는 `cargo run -p bridge-daemon`을 실행하지 않는다.** 기본값으로 실제 데이터 디렉터리(`%LOCALAPPDATA%\AGETTALK`)를 쓴다. `--data-dir`로 다른 폴더를 지정해도 롤백 기록은 실제 위치(`HKCU\Software\AGETTALK\Bridge\Rollback`)에 남는다. 동작은 아래의 테스트로 확인한다.
 
 
-- 현재 Bridge는 **Windows에서만 시작된다.** macOS/Linux는 키 보호가 구현되지 않아 시작을 거부한다.
+- Bridge는 **Windows와 Linux에서 시작된다.** Linux는 비밀번호 키 파일과 systemd 사용자 서비스로 돌며 설치·운영 순서는 [LINUX-ko.md](LINUX-ko.md)에 있다(실제 기기 확인은 소유자). macOS는 키체인 키와 `.app`·LaunchAgent가 구현되어 있으나 Mac에서 빌드·실행하지 않았다(미검증, [MACOS-ko.md](MACOS-ko.md)).
 - Rust 1.89 이상이 필요하다. Windows에서는 SQLCipher를 libtomcrypt와 함께 컴파일하므로 MSVC Build Tools가 필요하다(첫 빌드 약 1분). OpenSSL, perl, nasm은 필요 없다. 다른 OS의 빌드는 확인하지 않았다.
 - 데이터 디렉터리는 로컬 고정 NTFS 드라이브에 있어야 하고, 다른 사용자가 접근할 수 없어야 한다. 안전하지 않으면 권한을 바꾸지 않고 시작을 거부한다. 새 폴더는 현재 사용자, SYSTEM, Administrators만 접근할 수 있게 만든다. `D:\Project` 아래의 폴더는 다른 사용자가 바꿀 수 있으므로 거부된다. 거기서 실행한 프로그램으로 외부 접속을 시험하지 않는다.
 - 마지막 커밋은 `HKCU\Software\AGETTALK\Bridge\Rollback`에도 기록된다. 출시할 프로그램만 이 위치를 쓰며, 이를 바꾸는 옵션은 없다. 기록 위치가 없거나 잘못되었으면 시작을 거부한다.
@@ -59,5 +59,5 @@ cd apps/mobile && flutter pub get && flutter test && flutter run
 
 ## 플랫폼별 실행 형태 (계획)
 - Windows: 로그인 시 자동 실행 + 트레이. 관리자 권한 불필요.
-- macOS: LaunchAgent + 메뉴바.
-- Linux: `systemctl --user enable --now agettalk-bridge`, 관리 CLI `agettalk-bridge admin ...`. GUI 트레이 선택.
+- macOS(구현, S10, 미검증): `AGETTALK.app`의 관리 GUI에서 "Bridge 시작", 로그인 자동 시작은 LaunchAgent(`launch-agent.sh install`). 메뉴 막대 아이콘은 미룸(D4). [MACOS-ko.md](MACOS-ko.md).
+- Linux(구현, S9): `systemctl --user enable --now agettalk-bridge` 뒤 SSH에서 `agettalk-admin unlock-keys`, 관리는 `agettalk-admin ...`. 부팅 시작은 `loginctl enable-linger`. GUI·트레이 없음. [LINUX-ko.md](LINUX-ko.md).

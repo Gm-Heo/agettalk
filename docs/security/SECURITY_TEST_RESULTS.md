@@ -170,3 +170,35 @@ Rust 묶음별 결과(passed / failed / ignored):
 - 홈페이지 빌드, 서명, 릴리스는 하지 않았다.
 - Windows 외 플랫폼(Unix 경로 검사, Unix PTY 등)은 이번에도 검증하지 않았다.
 - 이 결과는 자동 시험이며 독립적인 사람의 보안 검토를 대신하지 않는다.
+
+## 최종 통합 테스트 (2026-12-05, macOS·Linux Bridge, `feature/unix-bridge` 3dbfa31)
+
+macOS·Linux 개발(S0–S11)과 검토 수정을 모두 커밋한 뒤 한 번 실행했다. 명령은 한 번에 하나씩, cargo는 컴파일 1개씩(`-j 1`) 실행했고 기존 빌드 폴더를 썼다(새 폴더 아님). 로그는 D의 `.work/final`에 두었다가 이 기록을 쓴 뒤 지웠다. **Linux 전체 실행에서 통과하지 못한 시험이 1개 있다.**
+
+| 단계 | 명령 | 결과 |
+|---|---|---|
+| Windows Rust 전체 시험 | `cargo test --workspace --locked --offline --all-targets --no-fail-fast` (`RUST_TEST_THREADS=2`) | **1522 passed / 0 failed / 13 ignored** (`test result` 34줄 합계) |
+| Windows 형식·lint·릴리스 확인 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo check --release -p bridge-daemon` | 모두 통과 |
+| 의존성 취약점 | `cargo audit --no-fetch` | 취약점 0건, 허용된 경고 5건(unmaintained 4, yanked 1). PC에 받아 둔 정보 기준 |
+| Linux 전체 시험 (Docker) | `scripts/linux-check.sh test --workspace --exclude agettalk-desktop --all-targets --no-fail-fast -- --test-threads=2` | **1153 passed / 1 failed / 10 ignored.** 실패는 아래 |
+| 실패 묶음 재실행 | `scripts/linux-check.sh test -p bridge-storage --lib store::recovery` | 27 passed / 0 failed. 전체 실행은 다시 하지 않았다 |
+| bridge-os (ignored 포함) | `... test -p bridge-os -- --include-ignored` | 59 passed / 0 failed |
+| 두 계정 시험 (uid 1000/1001) | `scripts/linux-check.sh cross-account` | 관리 통로·잠금 해제 통로 두 쌍 모두 통과 |
+| Linux 처음부터 끝까지 | `scripts/linux-check.sh e2e` | 모든 단계 통과 |
+| Linux lint | `... clippy --workspace --exclude agettalk-desktop --all-targets -- -D warnings` | 통과 |
+| macOS 교차 lint | `... clippy --target aarch64-apple-darwin -p bridge-os -p bridge-pty -p bridge-admin --all-targets -- -D warnings` | 통과. **컴파일 검사만이며 이 세 패키지뿐이다** |
+| Linux 설치 파일 | `scripts/linux-check.sh package`, `pkg-test` (Debian 12 컨테이너) | 3dbfa31에서 `.deb`와 `.tar.gz` 생성, 설치·제거 시험 통과. 서명 없는 개발 빌드 |
+| Flutter | `flutter analyze --no-pub`, `flutter test --no-pub` | No issues / **343 passed** |
+| Android 단위 시험 | `./gradlew --offline --no-daemon :app:testDebugUnitTest` | 156 tests / 0 failures / 12 skipped(`BridgeInteropTest`, 선택 시험) |
+
+### 실패한 시험
+
+- Linux의 `bridge-storage` `store::recovery::tests::what_a_start_refuses_recover_refuses_too`가 전체 실행에서 한 번 실패했다(`tests.rs:591`, `Recovery::inspect`가 `InUse`를 돌려줌). 같은 묶음만 다시 실행하면 통과했다.
+- 추정 원인: 같은 시험 프로세스의 다른 시험이 보조 프로세스를 만드는 순간(fork와 exec 사이)에 자식이 잠금 파일 설명자를 잠시 함께 갖는다. **확인하지 않았고 고치지 않았다.** 간헐 실패로 남아 있다.
+
+### 이번에 검증하지 않은 것
+
+- **macOS는 실행한 적이 없다.** `bridge-storage`, `bridge-daemon`, `bridge-admin-cli`, `admin-view`, 데스크톱 프로그램은 Mac용으로 컴파일한 적도 없다. `docs/MACOS-ko.md`의 확인 목록을 소유자가 Mac에서 실행해야 한다.
+- Linux는 Docker 컨테이너에서만 시험했다. systemd로 실제 실행, 재부팅, 실제 PC, 휴대폰 페어링, ARM Linux는 미검증이다(`docs/LINUX-ko.md` 확인 목록).
+- 전원 차단 시험, 실제 SSH·DB 서버, iOS 컴파일, 실기기, 서명·배포는 하지 않았다.
+- `SKIPPED`와 `ignored`는 통과가 아니다.

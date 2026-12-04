@@ -2,8 +2,8 @@
 //! exactly these versions work. It compares their version, source and checksum.
 //!
 //! It also goes through everything else that this package depends on in the lock file. Each
-//! package must come from crates.io and have a checksum, except for our own two, which must have
-//! neither. So a git or patched dependency fails too. The other checksums aren't compared with
+//! package must come from crates.io and have a checksum, except for our own three, which must
+//! have neither. So a git or patched dependency fails too. The other checksums aren't compared with
 //! reviewed values here.
 //!
 //! **This only reads the lock file. It doesn't prove that a build used it, or `--locked`.**
@@ -21,8 +21,9 @@ const MIO: &str = "1.2.5";
 const MIO_CHECKSUM: &str = "20521a903f02b0a573cd6840e9d0a5a0cc043d361fe924092cd70f8556cc9c4a";
 const TOKIO: &str = "1.54.1";
 const TOKIO_CHECKSUM: &str = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3";
-/// The only packages without a source. They are in this repository.
-const OURS: [&str; 2] = ["bridge-admin", "bridge-protocol"];
+/// The only packages without a source. They are in this repository. bridge-os is the Linux and
+/// macOS system call crate of the Unix socket transport.
+const OURS: [&str; 3] = ["bridge-admin", "bridge-protocol", "bridge-os"];
 
 const TO_DO: &str = "A locked version isn't the reviewed one (mio 1.2.5, Tokio 1.54.1). Before \
 changing the version in this test:

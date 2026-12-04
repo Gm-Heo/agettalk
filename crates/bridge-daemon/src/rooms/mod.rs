@@ -32,7 +32,7 @@
 
 pub(crate) mod files;
 pub(crate) mod live;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) mod test_keys;
 #[cfg(all(test, windows))]
 pub(crate) mod tests;

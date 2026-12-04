@@ -14,6 +14,12 @@ vt100.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 
+# Linux and macOS (design S11): waiting for output with a time limit (`select` on macOS, whose
+# `poll` does not work on terminals) and the signals that end a child, in the crate that holds the
+# Unix system calls. No C build.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+bridge-os = { path = "../bridge-os" }
+
 [dev-dependencies]
 tokio.workspace = true
 

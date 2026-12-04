@@ -65,7 +65,8 @@ MIT OR Apache-2.0. Documentation is Korean first, with a short English summary a
 |---|---|---|
 | Bridge, 관리 CLI (Windows 11 x64) | 검증(자동 테스트) | Windows에서만 시작됩니다. 실제 출시 빌드 설치 파일은 아직 없음 |
 | 관리 GUI (Windows) | 검증(자동 테스트 32개) | `-p agettalk-desktop`으로 빌드 (화면 수동 점검 기록은 문서에 없음) |
-| Bridge (macOS, Linux) | **미검증** | 키 보호 미구현으로 시작을 거부합니다 |
+| Bridge (Linux) | 검증(컨테이너 자동 테스트) | 실제 기기 확인은 소유자, [LINUX-ko.md](docs/LINUX-ko.md) |
+| Bridge·관리 GUI (macOS) | **미검증** | Mac에서 빌드·실행된 적 없음, [MACOS-ko.md](docs/MACOS-ko.md) |
 | 모바일 Dart 코드 | 검증(`flutter analyze`, `flutter test`) | Windows PC에서 실행 |
 | Android (JVM 단위 시험, Bridge 연동 시험) | 검증 | 소프트웨어 키 사용 |
 | Android 실기기(하드웨어 키 mTLS, 생체 인증) | **미검증** | 실기기 시험 없음 |

@@ -1,12 +1,15 @@
 //! The Korean font (design sections 6 and 7).
 //!
-//! egui's own fonts have no Hangul. The GUI reads a Windows system font at start (Malgun
-//! Gothic, else Gulim) from `%SystemRoot%\Fonts`. It only reads it, and nothing is copied into
-//! the repository. Then it checks with egui itself that every probe character has a glyph,
-//! including the shapes ■ ▲ that the states use (section 7).
+//! egui's own fonts have no Hangul. The GUI reads a system font at start and checks with egui
+//! itself that every probe character has a glyph, including the shapes ■ ▲ that the states use
+//! (section 7). It only reads the font, and nothing is copied into the repository.
 //!
-//! If that fails, the safety texts switch to English ([`Lang::English`]) and `main` shows a
-//! Windows message box (section 6, "글꼴을 불러오지 못함").
+//! - Windows: Malgun Gothic, else Gulim, from `%SystemRoot%\Fonts`.
+//! - macOS (design W27): Apple SD Gothic Neo (`/System/Library/Fonts/AppleSDGothicNeo.ttc`, the
+//!   first face of the collection), else AppleGothic, else Arial Unicode.
+//!
+//! If that fails, the safety texts switch to English ([`Lang::English`]) and `main` says so (a
+//! message box on Windows, standard error elsewhere).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,8 +27,19 @@ pub enum Lang {
 /// Every character class that the safety texts use (section 7: also ■ and ▲).
 pub const PROBE: &str = "원격 접속 긴급 차단 확인하지 못했습니다 ■▲?!·…‘’①②③—#0123456789";
 
-/// The system fonts to try, in order.
+/// The system fonts to try, in order (file names in `%SystemRoot%\Fonts`).
+#[cfg(not(target_os = "macos"))]
 const CANDIDATES: [&str; 2] = ["malgun.ttf", "gulim.ttc"];
+
+/// The system fonts to try, in order. A collection (`.ttc`) gives its first face, the regular
+/// weight of Apple SD Gothic Neo.
+#[cfg(target_os = "macos")]
+const CANDIDATES: [&str; 4] = [
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/Library/Fonts/Arial Unicode.ttf",
+];
 
 const FONT_NAME: &str = "agettalk-korean";
 
@@ -51,13 +65,20 @@ impl FontProblem {
     }
 }
 
-fn fonts_dir() -> PathBuf {
+#[cfg(not(target_os = "macos"))]
+fn candidates() -> Vec<PathBuf> {
     let root = std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("windir"))
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("Fonts")
+    let dir = root.join("Fonts");
+    CANDIDATES.iter().map(|name| dir.join(name)).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn candidates() -> Vec<PathBuf> {
+    CANDIDATES.iter().map(PathBuf::from).collect()
 }
 
 /// The definitions with `bytes` first for text and as a fallback for monospace.
@@ -90,11 +111,9 @@ pub fn covers_probe(defs: &FontDefinitions) -> bool {
 
 /// Finds and checks a Korean font. Doesn't touch any context.
 pub fn load() -> Result<FontDefinitions, FontProblem> {
-    let dir = fonts_dir();
     let mut tried = Vec::new();
     let mut lacking = None;
-    for name in CANDIDATES {
-        let path = dir.join(name);
+    for path in candidates() {
         let Ok(bytes) = std::fs::read(&path) else {
             tried.push(path);
             continue;
@@ -110,15 +129,13 @@ pub fn load() -> Result<FontDefinitions, FontProblem> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CANDIDATES, fonts_dir, load};
+    use super::{candidates, load};
 
-    /// Reads the system font (never copies it). Skipped where Windows has no Korean font.
+    /// Reads the system font (never copies it). Skipped where Windows has no Korean font. Every
+    /// macOS has Apple SD Gothic Neo, so there it always runs.
     #[test]
     fn the_system_korean_font_covers_every_probe_character() {
-        if !CANDIDATES
-            .iter()
-            .any(|name| fonts_dir().join(name).is_file())
-        {
+        if !cfg!(target_os = "macos") && !candidates().iter().any(|path| path.is_file()) {
             return;
         }
         if let Err(problem) = load() {

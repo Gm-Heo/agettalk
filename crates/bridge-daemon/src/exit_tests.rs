@@ -1721,7 +1721,7 @@ mod scan {
 
 /// The only places that may end a process, by file (from the workspace root), name and exact
 /// count, each with its reason. Fewer is an error too, so that the list stays true.
-const ALLOWED_ENDS: [(&str, &str, usize, &str); 9] = [
+const ALLOWED_ENDS: [(&str, &str, usize, &str); 11] = [
     (
         "apps/desktop/src/main.rs",
         "ExitCode",
@@ -1767,7 +1767,8 @@ const ALLOWED_ENDS: [(&str, &str, usize, &str); 9] = [
         "crates/bridge-daemon/src/exit.rs",
         "exit",
         1,
-        "`terminate` on platforms where the store never opens, so its worker never runs",
+        "`terminate` on platforms other than Windows, Linux and macOS, where the store never \
+         opens, so its worker never runs",
     ),
     (
         "crates/bridge-daemon/src/exit_tests.rs",
@@ -1775,6 +1776,21 @@ const ALLOWED_ENDS: [(&str, &str, usize, &str); 9] = [
         3,
         "controls of the cleanup detector, only in child processes of these tests: the CRT's \
          `exit` (declared and called) and `std::process::exit`",
+    ),
+    (
+        "crates/bridge-os/src/process.rs",
+        "_exit",
+        1,
+        "`exit_now`, the Unix counterpart of `TerminateProcess` for `terminate` in exit.rs: `_exit` \
+         skips SQLCipher's `atexit` handlers (unix-bridge.md W17). Linux and macOS only, where \
+         `terminate` calls it (S7)",
+    ),
+    (
+        "crates/bridge-os/tests/exit.rs",
+        "exit",
+        1,
+        "the control of the `exit_now` test, only in a child process of that test: \
+         `std::process::exit` must run the `atexit` handler that `exit_now` skips",
     ),
     (
         "crates/bridge-pty/src/bin/pty_fixture.rs",

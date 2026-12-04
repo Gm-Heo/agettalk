@@ -1284,7 +1284,41 @@ mod tests {
 
     use super::*;
     use crate::store::OpenError;
+    #[cfg(windows)]
     use crate::test_support::TestRoot;
+
+    /// Unix stand-in until the Unix `test_support` lands (docs/design/unix-bridge.md S5): a new
+    /// 0700 folder below `AGETTALK_TEST_ROOT` (no default; scripts/linux-check.sh sets it),
+    /// deleted on drop. These tests use SQLCipher directly and need no checked data folder.
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct TestRoot(PathBuf);
+
+    #[cfg(unix)]
+    impl TestRoot {
+        fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let base = std::env::var_os("AGETTALK_TEST_ROOT")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .expect("AGETTALK_TEST_ROOT must name an absolute folder; there is no default");
+            let name = format!("db-test-{}", uuid::Uuid::new_v4().simple());
+            let dir = base.join(name);
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn join(&self, rel: &str) -> PathBuf {
+            self.0.join(rel)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     const KEY: [u8; KEY_LEN] = [0x5a; KEY_LEN];
     const MARKER: &str = "ZQXKEYMARK-5a5a5a5a-9c41";
@@ -1374,6 +1408,18 @@ mod tests {
         let t = Tmp::new();
         raw_create(&t.0, "", "");
         assert_eq!(ours(&t.0).unwrap(), 7);
+    }
+
+    /// `-DSQLITE_DEFAULT_FILE_PERMISSIONS=0600` from `third_party/libsqlite3-sys/build.rs`: the
+    /// file is private even under the usual umask 022, which alone would give 0644.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_database_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tmp::new();
+        raw_create(&t.0, "", "");
+        let mode = std::fs::metadata(&t.0).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
     }
 
     #[test]

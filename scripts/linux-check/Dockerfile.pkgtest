@@ -1,0 +1,12 @@
+# Install test of the Linux packages (scripts/linux-check.sh pkg-test; not CI). A fresh container
+# each run: only the packages from dist/linux (mounted read-only at /out) and the test script.
+# Same Debian release as the build container (bookworm, glibc 2.36); no Rust, no compiler is used.
+# systemd is installed only for `systemd-analyze verify`: PID 1 is not systemd here, so the user
+# unit can be checked but not run.
+FROM rust:1.100.1-slim-bookworm
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends systemd util-linux \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home --uid 1000 --shell /bin/bash owner \
+ && useradd --create-home --uid 1001 --shell /bin/bash other

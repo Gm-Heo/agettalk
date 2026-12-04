@@ -501,6 +501,11 @@ pub fn device(d: &Device) -> Vec<String> {
         ),
         format!("  {}", text::revocation(&d.revocation)),
         format!("  {}", text::permissions(d)),
+        // Given or taken with `device permission` (S8), as on the GUI's device list.
+        format!(
+            "  {}",
+            text::room_create_line(crate::settings_run::has_room_create(d))
+        ),
     ];
     if let Some(h) = text::hidden(&d.hidden) {
         lines.push(format!("  {h}"));

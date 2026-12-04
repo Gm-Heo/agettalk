@@ -7,9 +7,9 @@
 //! under the same directory lock, and never creates a store.
 //!
 //! **Read-only until the owner confirms**, apart from what every start may do before it decides:
-//! a missing data directory and its lock file may be created, the registry record is flushed to
-//! disk (its values are not changed), and SQLite may roll back a write that an interrupted run left
-//! behind. The screen says so first.
+//! a missing data directory and its lock file may be created, the registry record (Linux and
+//! macOS: the record files) is flushed to disk (its values are not changed), and SQLite may roll
+//! back a write that an interrupted run left behind. The screen says so first.
 //!
 //! The only change it can make is `FORGET`, and only for an empty data directory whose record is
 //! left (the store was moved away first). The owner must type exactly `FORGET <8 hex digits of the
@@ -38,12 +38,43 @@ pub const MAX_LINE: usize = 128;
 pub const NOT_A_CONSOLE: &str = "recover must be run in an interactive console window: its input \
      and its output must both be a console. Nothing was opened or changed";
 
+#[cfg(windows)]
 const HEADER: &str = "RECOVER: this only reads the data directory and explains what you can do. \
      It never starts the Bridge and never opens the network. It changes nothing unless you type \
      the confirmation that it asks for. Before that, only what every start may do can happen: a \
      missing data directory and its lock file may be created, the rollback record in the registry \
      is flushed to disk (its values are not changed), and SQLite may roll back a write that an \
      interrupted run left behind.";
+#[cfg(not(windows))]
+const HEADER: &str = "RECOVER: this only reads the data directory and explains what you can do. \
+     It never starts the Bridge and never opens the network. It changes nothing unless you type \
+     the confirmation that it asks for. Before that, only what every start may do can happen: a \
+     missing data directory and its lock file may be created, the rollback record files are \
+     flushed to disk (their contents are not changed), and SQLite may roll back a write that an \
+     interrupted run left behind.";
+
+/// Where the rollback record is, for the texts below.
+#[cfg(windows)]
+const RECORD_PLACE: &str = "in the registry";
+#[cfg(not(windows))]
+const RECORD_PLACE: &str = "in its record folder";
+/// What `FORGET` deletes, before the name of the record's place.
+#[cfg(windows)]
+const FORGET_DELETES: &str = "exactly the two values A and B of";
+#[cfg(not(windows))]
+const FORGET_DELETES: &str = "exactly the two files A and B (not the leftovers A.tmp and B.tmp \
+     of interrupted writes, which are never read) in";
+/// What `FORGET` keeps.
+#[cfg(windows)]
+const FORGET_KEEPS: &str =
+    "It deletes no file, no folder and no registry key, and not the Windows (DPAPI) keys.";
+#[cfg(not(windows))]
+const FORGET_KEEPS: &str = "It deletes nothing in the data directory, no folder, and not the key \
+     of the Bridge (the macOS Keychain item or the Linux key file).";
+#[cfg(windows)]
+const DO_NOT_TOUCH: &str = "Do not delete or change the registry record.";
+#[cfg(not(windows))]
+const DO_NOT_TOUCH: &str = "Do not delete or change the rollback record files.";
 
 pub const NOT_CONFIRMED: &str = "NOT CONFIRMED: nothing was changed";
 
@@ -54,9 +85,17 @@ const ANSWERED: &str = "Checking the answer. If it is exactly the line above, th
 const IN_USE: &str = "Stop the Bridge that is running with this data directory first. recover \
      never runs next to it.";
 
+#[cfg(windows)]
 const START_OVER: &str = "Stop every AGETTALK Bridge, and move the whole data directory to \
      another place (keep it). Then run 'agettalk-bridge recover' again: it offers FORGET, which \
      deletes only the rollback record of this path in the registry. Afterwards a normal start \
+     creates a new identity: EVERY PHONE MUST BE PAIRED AGAIN, and the emergency lock, the audit \
+     log and the update rollback protection start anew. Never put the moved folder back here: it \
+     would be refused.";
+#[cfg(not(windows))]
+const START_OVER: &str = "Stop every AGETTALK Bridge, and move the whole data directory to \
+     another place (keep it). Then run 'agettalk-bridge recover' again: it offers FORGET, which \
+     deletes only the rollback record of this path. Afterwards a normal start \
      creates a new identity: EVERY PHONE MUST BE PAIRED AGAIN, and the emergency lock, the audit \
      log and the update rollback protection start anew. Never put the moved folder back here: it \
      would be refused.";
@@ -145,10 +184,10 @@ fn discard_console_input(handle: *mut std::ffi::c_void) -> bool {
     unsafe { FlushConsoleInputBuffer(handle) != 0 }
 }
 
-/// `recover` runs only on Windows.
+/// Linux and macOS: everything typed on the terminal of standard input and not read yet.
 #[cfg(not(windows))]
 fn discard_typed_ahead() -> bool {
-    false
+    bridge_os::tty::discard_typed_ahead()
 }
 
 fn slot_text(name: &str, slot: &SlotView) -> String {
@@ -242,10 +281,9 @@ fn advice(r: &RecoveryReport) -> (String, u8) {
             newer_bridge,
         } => {
             let what = if *newer_bridge {
-                "What you can do: install the newest AGETTALK Bridge. Do not delete or change the \
-                 registry record."
+                format!("What you can do: install the newest AGETTALK Bridge. {DO_NOT_TOUCH}")
             } else {
-                "What you can do: follow the advice above and docs/RECOVERY.md."
+                "What you can do: follow the advice above and docs/RECOVERY.md.".into()
             };
             let text = format!(
                 "THE BRIDGE CANNOT START WITH THIS DATA DIRECTORY, and recover cannot change \
@@ -273,10 +311,9 @@ fn advice(r: &RecoveryReport) -> (String, u8) {
         RecoveryAction::NewestCopyOrForget { code } => {
             let text = format!(
                 "THE STORE OF THIS DATA DIRECTORY WAS REMOVED, but its rollback record is still \
-                 in the registry.\nWhat you can do:\n  1. {NEWEST_COPY} Do not FORGET then.\n  \
+                 {RECORD_PLACE}.\nWhat you can do:\n  1. {NEWEST_COPY} Do not FORGET then.\n  \
                  2. Or FORGET the record and start over with a new identity.\nFORGET deletes \
-                 exactly the two values A and B of {key}. It deletes no file, no folder and no \
-                 registry key, and not the Windows (DPAPI) keys. Afterwards a normal start \
+                 {FORGET_DELETES} {key}. {FORGET_KEEPS} Afterwards a normal start \
                  creates a new identity here: EVERY PHONE MUST BE PAIRED AGAIN, and the emergency \
                  lock, the audit log and the update rollback protection start anew. The old data \
                  directory must already have been moved away (this folder holds nothing else): \
@@ -388,6 +425,8 @@ pub async fn run(
     }
 }
 
-#[cfg(test)]
+// Real stores with DPAPI and the registry. On Linux and macOS the store and recovery rules are
+// tested in bridge-storage, and the program's flow by scripts/linux-check/e2e-unlock.sh.
+#[cfg(all(test, windows))]
 #[path = "recover_tests.rs"]
 mod tests;

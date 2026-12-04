@@ -21,5 +21,9 @@ zeroize.workspace = true
 # The same pin and features as apps/desktop: only the Unicode renderer is used.
 qrcode = { version = "=0.15.0", default-features = false }
 
+# `unlock-keys` (Linux): the passphrase from the terminal without echo. A workspace crate.
+[target.'cfg(target_os = "linux")'.dependencies]
+bridge-os = { path = "../bridge-os" }
+
 [lints]
 workspace = true

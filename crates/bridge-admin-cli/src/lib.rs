@@ -10,8 +10,12 @@ pub mod codes;
 pub mod config_args;
 pub mod config_run;
 pub mod console;
+pub mod note;
 pub mod render;
 pub mod run;
+pub mod settings_run;
+#[cfg(target_os = "linux")]
+pub mod unlock_keys;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -24,14 +28,15 @@ use crate::args::Cmd;
 use crate::codes::Code;
 use crate::console::{Console, StdConsole};
 
-/// The daemon's own default (`bridge-daemon::config::default_data_dir`): `%LOCALAPPDATA%\AGETTALK`.
+/// The daemon's own default (`bridge_admin::paths`, which the daemon uses too).
 fn default_data_dir() -> Option<PathBuf> {
-    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    base.is_absolute().then(|| base.join("AGETTALK"))
+    bridge_admin::paths::default_data_dir()
 }
 
 fn help(console: &mut dyn Console) {
     console.print(args::USAGE);
+    #[cfg(target_os = "linux")]
+    console.print(args::UNLOCK_USAGE);
     console.print("");
     console.print(config_args::USAGE);
     console.print("");
@@ -74,9 +79,27 @@ fn program(argv: &[String], console: &mut dyn Console) -> Code {
         console.print("데이터 폴더를 알 수 없습니다. --data-dir로 절대 경로를 지정하세요.");
         return Code::Usage;
     };
-    let target = match AdminTarget::for_existing_dir(&dir, &process) {
-        Ok(target) => target,
-        Err(e) => {
+    #[cfg(target_os = "linux")]
+    if args.cmd == Cmd::UnlockKeys {
+        return unlock_keys::run(&dir, &process, console);
+    }
+    // A Bridge that waits for its key file's passphrase has no admin channel yet (S7-S8); the
+    // admin channel is still tried, in case something answers there.
+    #[cfg(target_os = "linux")]
+    let waiting: Option<&[&str]> = (args.cmd == Cmd::Status
+        && bridge_admin::unlock::is_waiting_now(&dir, &process))
+    .then_some(&unlock_keys::WAITING_STATUS[..]);
+    #[cfg(not(target_os = "linux"))]
+    let waiting: Option<&[&str]> = None;
+    let target = match (AdminTarget::for_existing_dir(&dir, &process), waiting) {
+        (Ok(target), _) => target,
+        (Err(_), Some(lines)) => {
+            for line in lines {
+                console.print(line);
+            }
+            return Code::Unconfirmed;
+        }
+        (Err(e), None) => {
             let why = match e {
                 TargetError::Directory(_) => {
                     "데이터 폴더를 열 수 없습니다(Bridge가 이 폴더로 실행된 적이 없을 수 있음)"
@@ -85,6 +108,11 @@ fn program(argv: &[String], console: &mut dyn Console) -> Code {
                     "관리 채널 이름을 만들 수 없습니다"
                 }
                 TargetError::Unsupported => "이 운영체제에서는 지원하지 않습니다",
+                // Linux and macOS only.
+                TargetError::RuntimeDir(_) => {
+                    "관리 채널 폴더를 쓸 수 없습니다(Linux는 XDG_RUNTIME_DIR이 설정되어 있고 이 계정 전용이어야 함)"
+                }
+                TargetError::PathTooLong => "관리 채널 경로가 너무 깁니다",
             };
             console.print(&format!(
                 "Bridge에 연결할 수 없습니다: {why}. 아무것도 보내지 않았습니다."
@@ -109,7 +137,10 @@ fn program(argv: &[String], console: &mut dyn Console) -> Code {
         log: &log,
         console,
     };
-    runtime.block_on(run::run(&args.cmd, &mut ctx))
+    match waiting {
+        Some(lines) => runtime.block_on(run::status_waiting(&mut ctx, lines)),
+        None => runtime.block_on(run::run(&args.cmd, &mut ctx)),
+    }
 }
 
 #[cfg(test)]

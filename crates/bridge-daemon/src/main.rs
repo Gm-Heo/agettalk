@@ -7,24 +7,33 @@
 //!        [--pairing-addr IP:PORT]
 //!        agettalk-bridge recover [--data-dir ABSOLUTE_PATH]   (see `recover.rs`; never starts
 //!        the Bridge)
-//! Keys and state are kept in %LOCALAPPDATA%/AGETTALK unless `--data-dir` is given.
+//!        agettalk-bridge init-key | change-passphrase   (Linux only, see `keycmd.rs`; never
+//!        start the Bridge)
+//! Keys and state are kept in %LOCALAPPDATA%/AGETTALK (Linux `$XDG_DATA_HOME/agettalk`, macOS
+//! `~/Library/Application Support/AGETTALK`; `bridge_admin::paths`) unless `--data-dir` is given.
+//! Linux: the start first unlocks the key file made by `init-key`, with the passphrase from the
+//! terminal or, without one, from `agettalk-admin unlock-keys` (`unlock.rs`).
 //! Non-loopback addresses are refused (G4 gate). There is no flag to enable external access.
 //! Without address options, the network settings saved on the PC apply (`config::apply_saved`):
 //! the server name, the ports, and same-network access to one private address of this PC.
 
 mod exit;
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+mod keycmd;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod recover;
+#[cfg(target_os = "linux")]
+mod unlock;
 
 use std::io::{self, BufRead};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 use bridge_daemon::Bridge;
 use bridge_daemon::admin::{self, AdminServer};
-use bridge_daemon::config::{RECORD_ROOT, default_data_dir};
+use bridge_daemon::config::{default_data_dir, default_record_root};
 use bridge_daemon::ending::{Ending, ending, only_audit_entries_missing};
 use bridge_daemon::{
     BridgeConfig, BridgeHandle, ExitBlocker, LockEpoch, LockNumber, LockView, MissedRejections,
@@ -42,10 +51,14 @@ const MAX_SLOW_COMMANDS: usize = 8;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 
 fn usage() -> ! {
-    exit::say_error(
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut text = String::from(
         "usage: agettalk-bridge [--data-dir ABSOLUTE_PATH] [--service-addr IP:PORT] \
          [--pairing-addr IP:PORT]\n       agettalk-bridge recover [--data-dir ABSOLUTE_PATH]",
     );
+    #[cfg(target_os = "linux")]
+    text.push_str("\n       agettalk-bridge init-key\n       agettalk-bridge change-passphrase");
+    exit::say_error(text);
     exit::end(exit::USAGE)
 }
 
@@ -56,15 +69,34 @@ enum Command {
     /// `recover`: explain a refused start, and offer `FORGET` where it applies. Never starts the
     /// Bridge.
     Recover(BridgeConfig),
+    /// `init-key`: make the passphrase-locked key file. Never starts the Bridge.
+    #[cfg(target_os = "linux")]
+    InitKey,
+    /// `change-passphrase`: lock the key file with a new passphrase. Never starts the Bridge.
+    #[cfg(target_os = "linux")]
+    ChangePassphrase,
 }
 
 fn parse_args() -> Command {
-    // There is no option for this: the same records protect every data directory.
+    // There is no option for this: the same records protect every data directory. `None` (Linux
+    // and macOS, without a usable home or state folder) refuses the start before anything opens.
     let mut cfg = BridgeConfig {
-        record_root: Some(RECORD_ROOT.into()),
+        record_root: default_record_root(),
         ..BridgeConfig::default()
     };
     let mut args = std::env::args().skip(1).peekable();
+    // Only as the first and only argument. Elsewhere these words stay unknown (usage).
+    #[cfg(target_os = "linux")]
+    if let Some(command) = args.next_if(|a| a == "init-key" || a == "change-passphrase") {
+        if args.next().is_some() {
+            usage();
+        }
+        return if command == "init-key" {
+            Command::InitKey
+        } else {
+            Command::ChangePassphrase
+        };
+    }
     // Only as the first argument.
     let recover = args.next_if(|a| a == "recover").is_some();
     let mut addresses_given = false;
@@ -178,9 +210,21 @@ const NO_WAY_OUT: &str = "This console cannot force an exit, and closing this wi
      way out either";
 /// Wherever the owner is told that the Bridge cannot exit yet. These events start a shutdown,
 /// and if it has not finished 4 s later, the Bridge ends itself with code 5 (A30-가, `exit.rs`).
+/// Linux and macOS: SIGTERM and SIGHUP, with 20 s (design D5).
+#[cfg(windows)]
 const CLOSE_WINDOW: &str = "Closing this window, logging off or shutting down Windows is not a \
      safe way out either: the Bridge then tries to shut down, but if that has not finished \
      within 4 s, it ends itself with code 5, and unsaved locks and revocations may be lost";
+#[cfg(not(windows))]
+const CLOSE_WINDOW: &str = "Stopping the service, closing the terminal or shutting the system \
+     down (SIGTERM or SIGHUP) is not a safe way out either: the Bridge then tries to shut down, \
+     but if that has not finished within 20 s, it ends itself with code 5, and unsaved locks and \
+     revocations may be lost";
+/// Ending the process from outside, which runs nothing of the Bridge's.
+#[cfg(windows)]
+const KILL: &str = "Task Manager is not a safe way out";
+#[cfg(not(windows))]
+const KILL: &str = "Killing it (kill -9) is not a safe way out";
 
 /// Everything that a restart might undo or that needs attention; empty if there is nothing.
 fn unsaved_text(v: &ShutdownView) -> String {
@@ -299,7 +343,7 @@ fn blockers_text(v: &ShutdownView) -> String {
     let reasons: String = reasons.map(|why| format!("\n  - {why}")).collect();
     format!(
         "\n  The Bridge cannot exit by itself now, because:{reasons}\n  \
-         It never gives up by itself. Task Manager is not a safe way out: the result of \
+         It never gives up by itself. {KILL}: the result of \
          anything that is still running is then unknown, and what is not saved may be lost. \
          {CLOSE_WINDOW}. {NETWORK_FIRST}. See docs/RECOVERY.md"
     )
@@ -837,8 +881,9 @@ async fn run_to_end(
             Some(event) = closes.recv() => {
                 console.closing = true;
                 console.say(format!(
-                    "{event:?}: shutting down. If that has not finished within 4 s, the Bridge \
-                     ends itself with code 5"
+                    "{event:?}: shutting down. If that has not finished within {} s, the Bridge \
+                     ends itself with code 5",
+                    exit::CLOSE_LIMIT.as_secs()
                 ));
                 console.quit();
             }
@@ -941,11 +986,19 @@ async fn run_to_end(
 }
 
 /// Shown at the start when there is no console.
+#[cfg(windows)]
 const NO_CONSOLE: &str = "no console: commands are off. Ctrl-C, Ctrl-Break or the admin channel \
      shut the Bridge down";
+#[cfg(not(windows))]
+const NO_CONSOLE: &str = "no console: commands are off. Ctrl-C (SIGINT), SIGTERM or the admin \
+     channel shut the Bridge down";
 /// Shown when the commands' input ends. It shuts nothing down.
+#[cfg(windows)]
 const INPUT_ENDED: &str = "the input has ended, so commands are off. That does not shut the \
      Bridge down: use Ctrl-C, Ctrl-Break or the admin channel";
+#[cfg(not(windows))]
+const INPUT_ENDED: &str = "the input has ended, so commands are off. That does not shut the \
+     Bridge down: use Ctrl-C or the admin channel";
 
 /// The console's commands, **only if stdin is a real console** (A30.5). A daemon started without
 /// one, such as by the GUI with null or piped stdin, reads no commands, so the end of that input
@@ -974,6 +1027,8 @@ fn read_lines() -> mpsc::Receiver<String> {
 /// Ctrl-C, and Ctrl-Break on Windows. **Once this returns, neither ends the process any more**
 /// (Windows would use `ExitProcess`). The signals that arrive before the console is ready are
 /// kept for it. Must be called inside the runtime. The default action never comes back.
+/// Linux and macOS: SIGINT only. SIGTERM and SIGHUP are close events (`exit::CloseEnd`), with a
+/// limit like the console close on Windows.
 fn read_interrupts() -> io::Result<mpsc::Receiver<()>> {
     #[cfg(windows)]
     let (mut interrupt, mut other) = (
@@ -981,20 +1036,20 @@ fn read_interrupts() -> io::Result<mpsc::Receiver<()>> {
         tokio::signal::windows::ctrl_break()?,
     );
     #[cfg(not(windows))]
-    let (mut interrupt, mut other) = {
+    let mut interrupt = {
         use tokio::signal::unix::{SignalKind, signal};
-        (
-            signal(SignalKind::interrupt())?,
-            signal(SignalKind::terminate())?,
-        )
+        signal(SignalKind::interrupt())?
     };
     let (tx, rx) = mpsc::channel(4);
     tokio::spawn(async move {
         loop {
+            #[cfg(windows)]
             let received = tokio::select! {
                 r = interrupt.recv() => r,
                 r = other.recv() => r,
             };
+            #[cfg(not(windows))]
+            let received = interrupt.recv().await;
             if received.is_none() {
                 return;
             }
@@ -1031,9 +1086,13 @@ impl Ends {
 }
 
 /// Shown before the store is opened.
+#[cfg(windows)]
 const STARTING: &str = "starting: opening the data directory. Until the start has finished, \
      Ctrl-C and Ctrl-Break only take effect afterwards. If the start seems stuck, see \
      docs/RECOVERY.md";
+#[cfg(not(windows))]
+const STARTING: &str = "starting: opening the data directory. Until the start has finished, \
+     Ctrl-C only takes effect afterwards. If the start seems stuck, see docs/RECOVERY.md";
 
 /// What a start gives: the owner's handle, and the admin server if there is one (only tests
 /// start without it).
@@ -1086,9 +1145,25 @@ fn main() -> ! {
     exit::run(|| async {
         bridge_daemon::logging::init();
         match parse_args() {
-            Command::Run(cfg) => match Ends::prepare() {
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            Command::Run(mut cfg) => match Ends::prepare() {
                 // The admin server is kept, so that `run_to_end` can close its admission.
-                Ok(ends) => {
+                #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+                Ok(mut ends) => {
+                    // Linux: nothing is opened before the key file is unlocked.
+                    #[cfg(target_os = "linux")]
+                    {
+                        let waits = unlock::Waits {
+                            interrupts: &mut ends.interrupts,
+                            closes: Some(&mut ends.closes),
+                        };
+                        match unlock::unlock_key(&cfg, waits, unlock::Source::TerminalOrSocket)
+                            .await
+                        {
+                            Ok(key) => cfg.key_protector = Some(key),
+                            Err(code) => return code,
+                        }
+                    }
                     let start = async {
                         let (handle, server) = admin::start_with_server(cfg).await?;
                         Ok((handle, Some(server)))
@@ -1102,8 +1177,43 @@ fn main() -> ! {
                 }
             },
             Command::Recover(cfg) => recover_main(cfg).await,
+            #[cfg(target_os = "linux")]
+            Command::InitKey => key_command(keycmd::init_key),
+            #[cfg(target_os = "linux")]
+            Command::ChangePassphrase => key_command(keycmd::change_passphrase),
         }
     })
+}
+
+/// `init-key` or `change-passphrase` on the key file of this account. Refuses root and setuid
+/// runs (the file would belong to the wrong account) and a key file location that cannot be
+/// known safely.
+#[cfg(target_os = "linux")]
+fn key_command(
+    run: fn(&std::path::Path, keycmd::Ask<'_>, keycmd::Say<'_>, keycmd::Say<'_>) -> u8,
+) -> u8 {
+    if let Err(e) = bridge_os::ids::ProcessIds::current().check_unprivileged() {
+        exit::say_error(format!(
+            "refused: {e}. Run it as the account that runs the Bridge, without sudo"
+        ));
+        return exit::FAILED;
+    }
+    // Passphrases and the key are in memory from here on.
+    if let Err(e) = bridge_os::process::keep_out_of_core_dumps() {
+        exit::say_error(format!(
+            "refused: core dumps could not be turned off ({e}). Nothing was written"
+        ));
+        return exit::FAILED;
+    }
+    let path = match bridge_daemon::config::default_key_file() {
+        Ok(p) => p,
+        Err(e) => {
+            exit::say_error(format!("cannot place the key file: {e}"));
+            return exit::FAILED;
+        }
+    };
+    let mut ask = keycmd::ask_terminal;
+    run(&path, &mut ask, &|l| exit::say(l), &|l| exit::say_error(l))
 }
 
 /// `recover`. Ctrl-C and Ctrl-Break are taken over before anything is opened, as for a start, so
@@ -1139,8 +1249,56 @@ async fn recover_main(cfg: BridgeConfig) -> u8 {
     }
 }
 
+/// `recover` on Linux and macOS. Ctrl-C (SIGINT) is taken over before anything is opened, as for
+/// a start, and so are SIGTERM and SIGHUP (`exit::CloseEnd::prepare_for_recover_with_events`,
+/// with the same codes as on Windows after 20 s). Linux: the key file is unlocked first, with the
+/// passphrase from the terminal (recover always has one); Ctrl-C, SIGTERM or SIGHUP at that
+/// question end it at once with code 1, the terminal put back and nothing opened.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn recover_main(#[allow(unused_mut)] mut cfg: BridgeConfig) -> u8 {
+    use std::io::IsTerminal;
+    // Checked before anything else, so that piped input never reaches the question.
+    let console = io::stdin().is_terminal() && io::stdout().is_terminal();
+    if !console {
+        exit::say_error(recover::NOT_A_CONSOLE);
+        return exit::USAGE;
+    }
+    let ends = read_interrupts().and_then(|interrupts| {
+        exit::CloseEnd::prepare_for_recover_with_events()
+            .map(|(close, closes)| (interrupts, close, closes))
+    });
+    match ends {
+        // It never watches a bridge: there is none.
+        #[allow(unused_mut)]
+        Ok((mut interrupts, _close, mut closes)) => {
+            // Linux: SIGTERM or SIGHUP at the passphrase ends it at once (`unlock.rs`). The
+            // receiver goes with this block; later events end it after the limit, as on Windows.
+            #[cfg(target_os = "linux")]
+            {
+                let waits = unlock::Waits {
+                    interrupts: &mut interrupts,
+                    closes: Some(&mut closes),
+                };
+                match unlock::unlock_key(&cfg, waits, unlock::Source::Terminal).await {
+                    Ok(key) => cfg.key_protector = Some(key),
+                    Err(code) => return code,
+                }
+            }
+            drop(closes);
+            let read: recover::ReadLine = Box::new(recover::read_console_line);
+            recover::run(cfg, console, interrupts, read, exit::say, exit::say_error).await
+        }
+        Err(e) => {
+            exit::say_error(format!(
+                "recover cannot start: {e}. Nothing was opened or changed"
+            ));
+            exit::FAILED
+        }
+    }
+}
+
 /// The store never opens on other platforms, so there is nothing to recover.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 async fn recover_main(_cfg: BridgeConfig) -> u8 {
     exit::say_error("recover is only available on Windows. Nothing was opened or changed");
     exit::FAILED
@@ -1157,6 +1315,7 @@ mod tests {
 
     /// [`run_to_end`] in this process, with commands, the interrupts, no close events, no admin
     /// server, and an end that only returns.
+    #[cfg(windows)]
     fn console(
         handle: Arc<BridgeHandle>,
         lines: mpsc::Receiver<String>,
@@ -1796,7 +1955,10 @@ mod tests {
         view.saving_stopped = true;
         let blocked = shutdown_text(&view);
         assert!(blocked.contains("A restart does not fix the cause"));
+        #[cfg(windows)]
         assert!(blocked.contains("Task Manager is not a safe way out"));
+        #[cfg(not(windows))]
+        assert!(blocked.contains("Killing it (kill -9) is not a safe way out"));
         let permanent = StoreError::NotSaved(StoreCause::permanent("test")).to_string();
         assert!(permanent.contains("Trying again will not help"));
         assert!(permanent.contains("next start may be refused"));
@@ -1821,10 +1983,16 @@ mod tests {
     #[test]
     fn closing_the_window_is_never_offered_as_a_way_out() {
         use ExitBlocker::*;
+        #[cfg(windows)]
         let warning = "Closing this window, logging off or shutting down Windows is not a safe \
                        way out either: the Bridge then tries to shut down, but if that has not \
                        finished within 4 s, it ends itself with code 5, and unsaved locks and \
                        revocations may be lost";
+        #[cfg(not(windows))]
+        let warning = "Stopping the service, closing the terminal or shutting the system down \
+                       (SIGTERM or SIGHUP) is not a safe way out either: the Bridge then tries \
+                       to shut down, but if that has not finished within 20 s, it ends itself \
+                       with code 5, and unsaved locks and revocations may be lost";
         let short = "This console cannot force an exit, and closing this window is no safe way \
                      out either";
         let blockers = [
@@ -1960,7 +2128,10 @@ mod tests {
                 "{why:?}: {text}"
             );
         }
+        #[cfg(windows)]
         assert!(text.contains("Task Manager"), "{text}");
+        #[cfg(not(windows))]
+        assert!(text.contains("kill -9"), "{text}");
         assert!(!text.contains("123456789"), "{text}");
         assert_eq!(blockers_text(&view).matches("\n  - ").count(), 8);
 

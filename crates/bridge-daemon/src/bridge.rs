@@ -33,7 +33,7 @@ use crate::conns::{LockEpoch, LockNumber, StartValues};
 use crate::hooks::{HookPoint, Hooks};
 #[cfg(feature = "test-hooks")]
 use crate::saves::ForceError;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 use crate::saves::MissedRejections;
 use crate::saves::{
     AdminView, AppliedRevocation, LockSave, LockSaved, LockView, NotAdmitted, NotChecked, OnDisk,
@@ -2065,9 +2065,14 @@ impl Bridge {
             .ok_or(ConfigError::NoRecordRoot)?;
         StoreOptions::check_record_root(&record_root)?;
         let version = Version::parse(env!("CARGO_PKG_VERSION")).ok_or(StartError::Version)?;
+        // Linux: the key file that the program unlocked before the start. Nothing else.
+        let protector = match &config.key_protector {
+            Some(key) => key.0.clone(),
+            None => platform_protector()?,
+        };
         Ok(StoreOptions::new(
             data_dir,
-            platform_protector()?,
+            protector,
             vec![config.host()?],
             version,
             record_root,
@@ -2198,11 +2203,19 @@ impl PreparedBridge {
                 let Some(only) = Arc::get_mut(&mut state) else {
                     return Err(e.into());
                 };
+                #[cfg(windows)]
                 tracing::error!(
                     addr = %config.service_addr,
                     error = %e,
                     fallback = %fallback.service_addr,
                     "THE SAVED NETWORK SETTINGS CAN'T BE USED: the service port could not be opened (held by another program, kept by Windows, or the address is not ready). Listening on this PC only, with the default ports. Pick other settings on the network screen and restart"
+                );
+                #[cfg(not(windows))]
+                tracing::error!(
+                    addr = %config.service_addr,
+                    error = %e,
+                    fallback = %fallback.service_addr,
+                    "THE SAVED NETWORK SETTINGS CAN'T BE USED: the service port could not be opened (held by another program, or the address is not ready). Listening on this computer only, with the default ports. Pick other settings with 'agettalk-admin' and restart"
                 );
                 let listener = TcpListener::bind(fallback.service_addr).await?;
                 only.config = fallback.clone();
@@ -2443,7 +2456,7 @@ impl BridgeHandle {
     ///
     /// Test only: it would hide a poisoned state. Read [`ShutdownView::missed_rejections`] with
     /// [`ShutdownView::poisoned`] instead (A31).
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     fn missed_rejections(&self) -> MissedRejections {
         self.ops.saves.missed_rejections()
     }

@@ -63,7 +63,9 @@ use crate::seal::{KEY_LEN, STORE_ID_LEN, Sealer};
 
 #[cfg(windows)]
 use crate::acl::{CheckedDir, DirError, Layout, LockedDir};
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::acl_unix::{CheckedDir, DirError, Layout, LockedDir};
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use crate::record::{
     Decision, Faults, FirstRecord, MissingCommit, RecordRoot, RecordStore, RefuseReason, StoreCheck,
 };
@@ -134,12 +136,16 @@ pub struct StoreOptions {
     pub server_names: Vec<String>,
     /// The running version. Seeds the update state, and raises it if this build is newer.
     pub installed_version: Version,
-    /// The registry key below HKCU that holds the rollback records. There is deliberately no
-    /// default. A build with `test-hooks` accepts only the keys of tests.
+    /// Where the rollback records are: Windows, the registry key below HKCU; Linux and macOS, an
+    /// absolute folder outside the data directory (design unix-bridge.md W9). There is
+    /// deliberately no default. A build with `test-hooks` accepts only the places of tests.
     pub record_root: String,
     #[cfg(feature = "test-hooks")]
     pub fault_hook: Option<FaultHook>,
-    #[cfg(all(feature = "test-hooks", windows))]
+    #[cfg(all(
+        feature = "test-hooks",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
     pub record_fault_hook: Option<crate::record::RecordFaultHook>,
 }
 
@@ -159,26 +165,29 @@ impl StoreOptions {
             record_root,
             #[cfg(feature = "test-hooks")]
             fault_hook: None,
-            #[cfg(all(feature = "test-hooks", windows))]
+            #[cfg(all(
+                feature = "test-hooks",
+                any(windows, target_os = "linux", target_os = "macos")
+            ))]
             record_fault_hook: None,
         }
     }
 
     /// Whether the record root is valid. Touches nothing.
     pub fn check_record_root(record_root: &str) -> Result<(), OpenError> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         parse_record_root(record_root)?;
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let _ = record_root;
         Ok(())
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn parsed_record_root(&self) -> Result<RecordRoot, OpenError> {
         parse_record_root(&self.record_root)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn record_faults(&self) -> Faults {
         Faults {
             #[cfg(feature = "test-hooks")]
@@ -208,14 +217,35 @@ pub enum OpenError {
     /// permission was changed, but missing folders and the lock file may have been created.
     #[error("the data directory is not safe to use: {0}")]
     UnsafeDirectory(String),
-    #[error("the registry location for the rollback record is missing or not valid: '{0}'")]
+    #[cfg_attr(
+        windows,
+        error("the registry location for the rollback record is missing or not valid: '{0}'")
+    )]
+    #[cfg_attr(
+        not(windows),
+        error("the folder for the rollback records is missing or not valid: '{0}'")
+    )]
     RecordRoot(String),
+    /// Linux and macOS: the record root is the data directory or inside it. Refused before
+    /// anything is touched.
+    #[error(
+        "the folder for the rollback records ('{0}') is the data directory or inside it. It must \
+         be outside, so that a copy of the data directory can never bring its own record back"
+    )]
+    RecordRootInside(String),
     /// No saved data and no record value was changed, unless it says that something may not be
     /// saved. Like any refused start, it may have created folders and the lock file, and flushed
     /// the record. This never means that the record or the store is missing.
-    #[error(
-        "the rollback record in the Windows registry cannot be used: {0}. The Bridge does not \
-         start without it"
+    #[cfg_attr(
+        windows,
+        error(
+            "the rollback record in the Windows registry cannot be used: {0}. The Bridge does not \
+             start without it"
+        )
+    )]
+    #[cfg_attr(
+        not(windows),
+        error("the rollback record cannot be used: {0}. The Bridge does not start without it")
     )]
     Record(String),
     /// A newer version may have written the record, or it changed during the start.
@@ -225,23 +255,51 @@ pub enum OpenError {
     /// accepts this store as it is. Whether putting the newest copy back can help depends on the
     /// reason (`review_action`): for some, no copy can pass. So this text names no option, and
     /// only `recover` shows the ones that apply.
-    #[error(
-        "AN OWNER'S REVIEW IS REQUIRED: {0}. An older copy could restore revoked devices or lift \
-         an emergency lock, so neither the service nor pairing has started. No saved change and \
-         no value of the rollback record was changed. But folders and the lock file may have \
-         been created, the record was flushed to disk, and SQLite may have rolled back a write \
-         that had been interrupted. Keep this folder, and starting again does not help. Run \
-         'agettalk-bridge recover' to see which options apply here. Do not change or delete the \
-         registry record yourself. See docs/RECOVERY.md"
+    #[cfg_attr(
+        windows,
+        error(
+            "AN OWNER'S REVIEW IS REQUIRED: {0}. An older copy could restore revoked devices or \
+             lift an emergency lock, so neither the service nor pairing has started. No saved \
+             change and no value of the rollback record was changed. But folders and the lock \
+             file may have been created, the record was flushed to disk, and SQLite may have \
+             rolled back a write that had been interrupted. Keep this folder, and starting again \
+             does not help. Run 'agettalk-bridge recover' to see which options apply here. Do not \
+             change or delete the registry record yourself. See docs/RECOVERY.md"
+        )
+    )]
+    #[cfg_attr(
+        not(windows),
+        error(
+            "AN OWNER'S REVIEW IS REQUIRED: {0}. An older copy could restore revoked devices or \
+             lift an emergency lock, so neither the service nor pairing has started. No saved \
+             change and no part of the rollback record was changed. But folders and the lock \
+             file may have been created, the record was flushed to disk, and SQLite may have \
+             rolled back a write that had been interrupted. Keep this folder, and starting again \
+             does not help. Run 'agettalk-bridge recover' to see which options apply here. Do not \
+             change or delete the rollback record files yourself. See docs/RECOVERY.md"
+        )
     )]
     ReviewRequired(String),
     /// The directory is empty, but its record still exists.
-    #[error(
-        "the store of {0} was removed, but its rollback record still exists. The Bridge does not \
-         create a new identity there. Put the newest copy of the whole data directory back, or \
-         run 'agettalk-bridge recover' to forget the record and start over (every phone must \
-         then be paired again). Do not change or delete the registry record yourself. See \
-         docs/RECOVERY.md"
+    #[cfg_attr(
+        windows,
+        error(
+            "the store of {0} was removed, but its rollback record still exists. The Bridge does \
+             not create a new identity there. Put the newest copy of the whole data directory \
+             back, or run 'agettalk-bridge recover' to forget the record and start over (every \
+             phone must then be paired again). Do not change or delete the registry record \
+             yourself. See docs/RECOVERY.md"
+        )
+    )]
+    #[cfg_attr(
+        not(windows),
+        error(
+            "the store of {0} was removed, but its rollback record still exists. The Bridge does \
+             not create a new identity there. Put the newest copy of the whole data directory \
+             back, or run 'agettalk-bridge recover' to forget the record and start over (every \
+             phone must then be paired again). Do not change or delete the rollback record files \
+             yourself. See docs/RECOVERY.md"
+        )
     )]
     StoreRemoved(PathBuf),
     /// A write of the start failed. The next start checks everything again.
@@ -328,7 +386,7 @@ impl OpenError {
     /// What this says about the store itself, if it is certain. An error that does not prove
     /// anything about the store must never count as a damaged one. That includes every error of
     /// the key store: the same keys may work again later.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn store_check(&self) -> Option<StoreCheck> {
         match self {
             Self::MissingPart(_) | Self::KeyMismatch(_) | Self::Corrupt(_) => {
@@ -340,6 +398,7 @@ impl OpenError {
             | Self::InUse(_)
             | Self::UnsafeDirectory(_)
             | Self::RecordRoot(_)
+            | Self::RecordRootInside(_)
             | Self::Record(_)
             | Self::RecordRefused(_)
             | Self::ReviewRequired(_)
@@ -357,7 +416,7 @@ impl OpenError {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn parse_record_root(text: &str) -> Result<RecordRoot, OpenError> {
     let invalid = || OpenError::RecordRoot(text.into());
     let root = RecordRoot::parse(text).map_err(|_| invalid())?;
@@ -368,7 +427,7 @@ fn parse_record_root(text: &str) -> Result<RecordRoot, OpenError> {
     Ok(root)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn dir_error(e: DirError, root: &Path) -> OpenError {
     match e {
         DirError::InUse { .. } => OpenError::InUse(root.to_path_buf()),
@@ -376,15 +435,16 @@ fn dir_error(e: DirError, root: &Path) -> OpenError {
         | DirError::Volume { .. }
         | DirError::Kind { .. }
         | DirError::Permissions { .. }
-        | DirError::Io { .. }
-        | DirError::User(_)) => OpenError::UnsafeDirectory(e.to_string()),
+        | DirError::Io { .. }) => OpenError::UnsafeDirectory(e.to_string()),
+        #[cfg(windows)]
+        e @ DirError::User(_) => OpenError::UnsafeDirectory(e.to_string()),
     }
 }
 
 /// The error for every decision that does not allow the start to continue. `found` is what the
 /// checks of the store found. It is the clearest error, but only if the decision is about the
 /// store. None of these suggests to change the registry.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn refused(decision: Decision, root: &Path, found: Option<OpenError>) -> OpenError {
     match decision {
         Decision::Review(reason) => OpenError::ReviewRequired(reason.to_string()),
@@ -416,7 +476,7 @@ fn refused(decision: Decision, root: &Path, found: Option<OpenError>) -> OpenErr
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn unexpected_contents(root: &Path) -> OpenError {
     let found = if matches!(exists(&root.join(STORE_DIR)), Ok(true)) {
         STAGING_DIR.into()
@@ -432,8 +492,64 @@ fn unexpected_contents(root: &Path) -> OpenError {
     }
 }
 
+/// Linux and macOS: a store that was ever initialized never gets a first record again. The marker
+/// is written only after the first record was confirmed, and every later write keeps one valid
+/// slot, so a generation 1 store with the marker and no valid record lost its record, or is
+/// reached through another path than before (a bind mount, see `acl_unix`), whose record is
+/// elsewhere. Creating a second record there could later let an older copy pass through the path
+/// whose record falls behind. So that is a review, like the same case past generation 1. (Windows
+/// keeps creating it: stores from before the record existed have the marker and no record. No
+/// Unix store is older than its record.)
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn no_second_first_record(decision: Decision, marker: bool, record: &RecordStore) -> Decision {
+    use crate::record::ReviewReason;
+    match decision {
+        Decision::CreateRecord(_) if marker => {
+            let absent = record
+                .found_slots()
+                .is_some_and(|s| s == crate::record::Slots::ABSENT);
+            Decision::Review(if absent {
+                ReviewReason::NoRecord
+            } else {
+                ReviewReason::NoReadableRecord
+            })
+        }
+        other => other,
+    }
+}
+
+/// Linux and macOS: the record root must not be the data directory or inside it (a copy of the
+/// directory would carry its record along). Both paths are walked without links later, so their
+/// plain names are compared; macOS compares them without ASCII letter case (a case-insensitive
+/// volume, which is the default; other case or Unicode spellings are not caught here, and the
+/// directory check then refuses the record folder as an unexpected entry anyway). A data
+/// directory that is not a plain absolute path is left to the directory check, which refuses it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn record_root_outside(record_root: &RecordRoot, data: &Path) -> Result<(), OpenError> {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(data) = crate::acl_unix::parse(data) else {
+        return Ok(());
+    };
+    let fold = |name: &std::ffi::OsStr| -> Vec<u8> {
+        let bytes = name.as_bytes();
+        if cfg!(target_os = "macos") {
+            bytes.to_ascii_lowercase()
+        } else {
+            bytes.to_vec()
+        }
+    };
+    let root: Vec<Vec<u8>> = record_root.path().iter().skip(1).map(fold).collect();
+    let data: Vec<Vec<u8>> = data.into_iter().map(fold).collect();
+    if root.starts_with(&data) {
+        return Err(OpenError::RecordRootInside(crate::acl_unix::show(
+            record_root.path(),
+        )));
+    }
+    Ok(())
+}
+
 /// What to do with the record once the anchor is up to date.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 enum RecordStep {
     Keep,
     Create(FirstRecord),
@@ -441,7 +557,7 @@ enum RecordStep {
 }
 
 /// Why a data directory is inspected. Both use exactly the same checks and the same decision.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Purpose {
     /// A normal start. Only this creates a store, and only after [`Decision::FirstRun`].
@@ -452,7 +568,7 @@ pub(crate) enum Purpose {
 
 /// What [`Store::inspect`] found, under the directory lock, before anything was written (apart
 /// from a first run at [`Purpose::Start`]).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) struct Inspection {
     pub(crate) decision: Decision,
     /// `None` unless the layout is a store. Otherwise the store checks: everything that was checked,
@@ -468,7 +584,7 @@ pub(crate) struct Inspection {
 }
 
 /// A store that passed every check, before anything is written.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) struct Checked {
     store_id: [u8; STORE_ID_LEN],
     sealer: Sealer,
@@ -483,7 +599,7 @@ pub(crate) struct Checked {
 /// Every check of an existing store, in one place: its parts, keys, database, anchor, and that the
 /// identity belongs to the keys. Writes nothing itself. Opening the database can make SQLite roll
 /// back an interrupted transaction.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn check_existing(opts: &StoreOptions, schema: &[Step]) -> Result<Checked, OpenError> {
     let dir = opts.data_dir.join(STORE_DIR);
     let parts = KEYS.iter().map(|k| k.1).chain([DB_FILE, ANCHOR_FILE]);
@@ -541,10 +657,10 @@ fn check_existing(opts: &StoreOptions, schema: &[Step]) -> Result<Checked, OpenE
 }
 
 /// Cannot exist: other platforms never open a store.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 enum RecordStore {}
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 impl RecordStore {
     fn facts(&self, _: [u8; STORE_ID_LEN], _: &db::Index) {
         match *self {}
@@ -884,7 +1000,7 @@ impl Store {
     }
 
     /// Other platforms have no protected record, so they never open a store.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     fn open_checked(
         _opts: StoreOptions,
         _schema: &'static [Step],
@@ -902,7 +1018,7 @@ impl Store {
     ///
     /// Everything that can keep the database open is declared after `record`. So on every error,
     /// the database closes before the lock is released.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn open_checked(
         opts: StoreOptions,
         schema: &'static [Step],
@@ -975,7 +1091,7 @@ impl Store {
     ///
     /// An error that says nothing about the store itself, such as a key that cannot be unlocked
     /// now, ends this without a decision, for both purposes.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) fn inspect(
         opts: &StoreOptions,
         schema: &'static [Step],
@@ -987,6 +1103,8 @@ impl Store {
         }
         // Before the directory is touched.
         let record_root = opts.parsed_record_root()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        record_root_outside(&record_root, root)?;
         let verified = CheckedDir::prepare(root)
             .and_then(CheckedDir::lock)
             .and_then(LockedDir::check_contents)
@@ -1010,6 +1128,9 @@ impl Store {
             // Only an empty directory without any record may get a new store, and only at a start.
             Layout::Empty => match (record.decide(None), purpose) {
                 (Decision::FirstRun, Purpose::Start) => {
+                    // The only point where a protector may make a new key of its own (the macOS
+                    // Keychain item): an empty directory without any record.
+                    opts.protector.first_run();
                     create_store(opts, schema)?;
                     record.recheck_contents().map_err(|e| dir_error(e, root))?;
                     true
@@ -1042,6 +1163,8 @@ impl Store {
         };
         // The only decision about this store.
         let decision = record.decide(Some(check));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let decision = no_second_first_record(decision, marker, &record);
         Ok(Inspection {
             decision,
             store: Some(checked),
@@ -1054,7 +1177,7 @@ impl Store {
     /// The writes of a start, in this order: the anchor, the record, each migration step, the
     /// marker, and the installed version. Each of them starts only after everything before it is
     /// current. Nothing is served until all of it has succeeded.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn finish_start(
         &mut self,
         next: RecordStep,
@@ -1099,7 +1222,7 @@ impl Store {
         self.raise_installed_version()
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn start_fault(&self, p: FaultPoint) -> Result<(), OpenError> {
         self.opts.fault(p).map_err(io_err("start the store"))
     }
@@ -1516,7 +1639,7 @@ fn identity_row(id: &BridgeIdentity) -> IdentityRow {
 pub(crate) fn create_store(opts: &StoreOptions, schema: &[Step]) -> Result<(), OpenError> {
     let fault = |p| opts.fault(p).map_err(io_err("create the store"));
     let staging = opts.data_dir.join(STAGING_DIR);
-    fs::create_dir(&staging).map_err(io_err("create the store"))?;
+    fsutil::create_dir(&staging).map_err(io_err("create the store"))?;
     fault(FaultPoint::InitStagingCreated)?;
 
     let identity = BridgeIdentity::generate(&opts.server_names, OffsetDateTime::now_utc())?;
@@ -1570,7 +1693,11 @@ pub(crate) fn create_store(opts: &StoreOptions, schema: &[Step]) -> Result<(), O
 
 /// Read-only access to a closed store, for tests of `record`: they must use what a real store
 /// produces, not made-up values. Nothing is repaired.
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "read by the Windows record tests")
+)]
 pub(crate) struct Opened {
     pub store_id: [u8; STORE_ID_LEN],
     pub version: u32,
@@ -1579,11 +1706,11 @@ pub(crate) struct Opened {
     pub anchor: Result<bool, OpenError>,
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
 impl Opened {
     pub(crate) fn new(data_dir: &Path, schema: &[Step]) -> Self {
         let dir = data_dir.join(STORE_DIR);
-        let protector = crate::protect::platform_protector().unwrap();
+        let protector = crate::test_support::protector();
         let file = fs::read(dir.join(KEYS[0].1)).unwrap();
         let (store_id, secret) = unwrap_key(&*protector, KEYS[0].0, KEYS[0].1, &file).unwrap();
         let (seal_key, cipher_key) = split_db_key(&secret).unwrap();
@@ -1600,9 +1727,215 @@ impl Opened {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
 mod tests;
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod unix_tests {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use super::*;
+    use crate::test_support::TestRoot;
+
+    fn opts_with(t: &TestRoot, data: &Path, protector: Arc<dyn KeyProtector>) -> StoreOptions {
+        StoreOptions::new(
+            data.to_path_buf(),
+            protector,
+            Vec::new(),
+            Version(0, 1, 0),
+            t.record_root(),
+        )
+    }
+
+    fn opts(t: &TestRoot, data: &Path) -> StoreOptions {
+        opts_with(t, data, crate::test_support::protector())
+    }
+
+    fn open_err(t: &TestRoot, data: &Path) -> OpenError {
+        match Store::open(opts(t, data)) {
+            Ok(_) => panic!("the store opened but had to be refused"),
+            Err(e) => e,
+        }
+    }
+
+    fn mode(p: &Path) -> u32 {
+        fs::symlink_metadata(p).unwrap().mode() & 0o7777
+    }
+
+    /// A start makes the store in a private directory and its record outside it, below the record
+    /// root, and the next start serves it. Other instances, loose directories and relative paths
+    /// are refused as on Windows.
+    #[test]
+    fn a_start_keeps_its_record_outside_the_directory() {
+        let t = TestRoot::new();
+        let data = t.data();
+        let (s, l) = Store::open(opts(&t, &data)).unwrap();
+        assert!(l.first_run);
+        drop(s);
+        assert_eq!(mode(&data), 0o700);
+        let record = crate::test_support::save_record(&data, &t.record_root());
+        assert!(record.slot(0).is_some() && record.slot(1).is_none());
+        let root = PathBuf::from(t.record_root());
+        assert!(!root.starts_with(&data));
+        let folders: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap()).collect();
+        assert_eq!(folders.len(), 1);
+        for f in [folders[0].path(), folders[0].path().join("A")] {
+            let want = if f.is_dir() { 0o700 } else { 0o600 };
+            assert_eq!(mode(&f), want, "{}", f.display());
+        }
+        let (s, l) = Store::open(opts(&t, &data)).unwrap();
+        assert!(!l.first_run);
+
+        // Held by this instance.
+        assert!(matches!(open_err(&t, &data), OpenError::InUse(_)));
+        drop(s);
+
+        // Not safe: refused as such, and left alone.
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o750)).unwrap();
+        let e = open_err(&t, &data);
+        assert!(matches!(&e, OpenError::UnsafeDirectory(_)), "{e}");
+        assert_eq!(mode(&data), 0o750);
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        drop(Store::open(opts(&t, &data)).unwrap());
+
+        assert!(matches!(
+            open_err(&t, Path::new("relative/data")),
+            OpenError::NotAbsolute(_)
+        ));
+    }
+
+    /// A record root that could be anything but this program's own folder is refused before the
+    /// directory is touched. A test build accepts only the roots of tests.
+    #[test]
+    fn a_record_root_must_be_absolute_and_named_for_the_program() {
+        let t = TestRoot::new();
+        let data = t.data();
+        for root in [
+            "",
+            "relative/AGETTALK-Test-x",
+            "/var/lib/other",
+            "/x/AGETTALK-Test-x/../y",
+            "/home/me/.local/state/agettalk/rollback",
+        ] {
+            let mut o = opts(&t, &data);
+            o.record_root = root.into();
+            let e = Store::open(o).err().unwrap();
+            assert!(matches!(e, OpenError::RecordRoot(_)), "{root}: {e}");
+            assert!(!data.exists(), "{root}");
+        }
+        assert!(StoreOptions::check_record_root("/home/me/AGETTALK-Test-x/Rollback").is_ok());
+        assert!(StoreOptions::check_record_root("/home/me/state").is_err());
+    }
+
+    /// The record root may be neither the data directory nor inside it. Refused before anything
+    /// is created; a sibling folder is fine.
+    #[test]
+    fn a_record_root_in_the_data_directory_is_refused_before_anything_is_touched() {
+        let t = TestRoot::new();
+        let inside = t.join("AGETTALK-Test-in/data");
+        for (data, root) in [
+            (inside.clone(), inside.join("Rollback")),
+            (inside.clone(), inside.join("store/Rollback")),
+            (inside.clone(), inside.clone()),
+        ] {
+            let mut o = opts(&t, &data);
+            o.record_root = root.to_str().unwrap().into();
+            let e = Store::open(o).err().unwrap();
+            assert!(matches!(e, OpenError::RecordRootInside(_)), "{e}");
+            assert!(e.to_string().contains("must be outside"), "{e}");
+            assert!(!t.join("AGETTALK-Test-in").exists(), "{}", root.display());
+            let mut o = opts(&t, &data);
+            o.record_root = root.to_str().unwrap().into();
+            let e = crate::Recovery::inspect(o).err().unwrap();
+            assert!(matches!(e, OpenError::RecordRootInside(_)), "{e}");
+        }
+        let mut o = opts(&t, &inside);
+        o.record_root = t
+            .join("AGETTALK-Test-in/data-records")
+            .to_str()
+            .unwrap()
+            .into();
+        drop(Store::open(o).unwrap());
+    }
+
+    /// Linux: the key-encryption key of the passphrase-locked key file (design 2.1), unlocked by
+    /// the caller and passed in the options (design S7 wires the daemon). A store made with it
+    /// opens only with the same key; another key is a refused start, never a review or a first
+    /// run, and changes nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_store_opens_with_the_unlocked_key_file() {
+        use crate::protect::keyfile::{self, KeyFile, Passphrase};
+        let t = TestRoot::new();
+        let key = t.join("key/bridge-key");
+        let pass = Passphrase::new(b"correct horse battery").unwrap();
+        keyfile::create(&key, &pass).unwrap();
+        let unlocked = || -> Arc<dyn KeyProtector> {
+            Arc::new(KeyFile::open(&key).unwrap().unlock(&pass).unwrap())
+        };
+        let data = t.data();
+        let (mut s, l) = Store::open(opts_with(&t, &data, unlocked())).unwrap();
+        assert!(l.first_run);
+        s.set_emergency(true, OffsetDateTime::now_utc()).unwrap();
+        drop(s);
+        let record = crate::test_support::save_record(&data, &t.record_root());
+
+        let e = Store::open(opts(&t, &data)).err().unwrap();
+        assert!(e.store_check().is_none(), "{e}");
+        assert!(
+            matches!(e, OpenError::KeyLocked { .. } | OpenError::Record(_)),
+            "{e}"
+        );
+        assert_eq!(
+            crate::test_support::save_record(&data, &t.record_root()),
+            record
+        );
+        let (_s, l) = Store::open(opts_with(&t, &data, unlocked())).unwrap();
+        assert!(l.emergency_locked && !l.first_run);
+    }
+
+    /// A protector may make a key of its own (the macOS Keychain item) only for a first run: an
+    /// empty directory without any record. Never for an existing store, a removed one, or
+    /// `recover`.
+    #[test]
+    fn only_a_first_run_lets_the_protector_make_a_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counting(Arc<dyn KeyProtector>, Arc<AtomicUsize>);
+        impl KeyProtector for Counting {
+            fn protect(&self, p: KeyPurpose, s: &[u8]) -> Result<Vec<u8>, ProtectError> {
+                self.0.protect(p, s)
+            }
+            fn unprotect(
+                &self,
+                p: KeyPurpose,
+                b: &[u8],
+            ) -> Result<Zeroizing<Vec<u8>>, ProtectError> {
+                self.0.unprotect(p, b)
+            }
+            fn first_run(&self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let t = TestRoot::new();
+        let data = t.data();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counting = || -> Arc<dyn KeyProtector> {
+            Arc::new(Counting(crate::test_support::protector(), calls.clone()))
+        };
+        // `recover` in an empty directory: no store, and no key.
+        drop(crate::Recovery::inspect(opts_with(&t, &data, counting())).unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(Store::open(opts_with(&t, &data, counting())).unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(Store::open(opts_with(&t, &data, counting())).unwrap());
+        // Removed: the record is left, so it is not a first run.
+        fs::remove_dir_all(&data).unwrap();
+        let e = Store::open(opts_with(&t, &data, counting())).err().unwrap();
+        assert!(matches!(e, OpenError::StoreRemoved(_)), "{e}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
 /// What `agettalk-bridge recover` uses.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) mod recovery;

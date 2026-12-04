@@ -23,6 +23,16 @@ use crate::intent::{ChangeIntent, Intent};
 use crate::profile_form::{Field, ProfileForm, TlsChoice};
 use crate::text;
 
+/// An absolute path on this OS: `D:\<rel>` on Windows (the strings these tests always used),
+/// `/<rel>` with `/` separators elsewhere.
+fn abs(rel: &str) -> String {
+    if cfg!(windows) {
+        format!("D:\\{rel}")
+    } else {
+        format!("/{}", rel.replace('\\', "/"))
+    }
+}
+
 fn ssh_form() -> ProfileForm {
     let mut f = ProfileForm::new(ProfileKind::Ssh, DbDialect::Mysql);
     f.user = "deploy".into();
@@ -436,7 +446,7 @@ fn key_rules_are_the_clis() {
         ConfigTarget::key_import("배포 키", "keys\\id_ed25519"),
         Err(text::path_not_absolute("keys\\id_ed25519"))
     );
-    let import = ConfigTarget::key_import("배포 키", "D:\\keys\\id_ed25519").unwrap();
+    let import = ConfigTarget::key_import("배포 키", &abs("keys\\id_ed25519")).unwrap();
     let d = dialog(import, Instant::now());
     assert!(d.prompts().is_empty());
     assert!(matches!(d.confirm(), Some(ConfigChange::SshKeyImport(_))));
@@ -561,7 +571,7 @@ fn every_shown_text_reveals_bidi_and_format_characters() {
         );
         let view = view_of(&spec, false);
         shown("profile_lines", &text::profile_lines(&view));
-        let typed = format!("D:\\keys\\a{c}");
+        let typed = abs(&format!("keys\\a{c}"));
         let target = ConfigTarget::key_import("키", &typed).expect("the wire takes it in a path");
         shown("key_import", &dialog(target, Instant::now()).lines());
         shown("bad_host", &[text::bad_host(&format!("h{c}"))]);
@@ -651,7 +661,7 @@ fn pg_registered() -> bridge_admin::proto::ProfileView {
     f.tunnel_user = "jump".into();
     f.tunnel_host = "bastion.example".into();
     f.tls = TlsChoice::Path;
-    f.tls_path = "D:\\certs\\ca.pem".into();
+    f.tls_path = abs("certs\\ca.pem");
     view_of(&f.validate().unwrap(), true)
 }
 
@@ -779,7 +789,7 @@ fn rows_of_another_run_open_no_dialog() {
     let mut form = ProfileForm::edit(&pg_registered(), other);
     form.read_only = true;
     assert!(ConfigDialog::open(&state, ConfigTarget::profile_save(&form).unwrap()).is_none());
-    let import = ConfigTarget::key_import("키", "D:\\keys\\a").unwrap();
+    let import = ConfigTarget::key_import("키", &abs("keys\\a")).unwrap();
     assert!(ConfigDialog::open(&state, import).is_some());
     assert!(ConfigDialog::open(&state, ConfigTarget::room_remove(&room(), r1())).is_some());
 }
@@ -907,7 +917,7 @@ fn the_lock_turns_off_loosening_changes() {
     };
     let mut vm = connected_vm(t0);
     assert!(!vm.config_locked());
-    assert!(vm.open_config(ConfigTarget::key_import("키", "D:\\keys\\a").unwrap(), t0));
+    assert!(vm.open_config(ConfigTarget::key_import("키", &abs("keys\\a")).unwrap(), t0));
     vm.on_state(last(locked.kind(), 1, 1, 2, t0), &StateLog::new(), t0)
         .unwrap();
     assert!(vm.config_locked());
@@ -921,7 +931,7 @@ fn the_lock_turns_off_loosening_changes() {
     loosening.read_only = false;
     for (target, allowed) in [
         (
-            ConfigTarget::key_import("키", "D:\\keys\\a").unwrap(),
+            ConfigTarget::key_import("키", &abs("keys\\a")).unwrap(),
             false,
         ),
         (ConfigTarget::profile_save(&ssh_form()).unwrap(), false),
@@ -966,7 +976,7 @@ fn the_lock_turns_off_loosening_changes() {
 fn an_import_dialog_arms_only_after_it_was_drawn() {
     let t0 = Instant::now();
     let mut vm = connected_vm(t0);
-    assert!(vm.open_config(ConfigTarget::key_import("키", "D:\\keys\\a").unwrap(), t0));
+    assert!(vm.open_config(ConfigTarget::key_import("키", &abs("keys\\a")).unwrap(), t0));
     let ms = std::time::Duration::from_millis;
     assert!(vm.confirm_config(t0 + ms(500)).is_none(), "never drawn");
     vm.on_config_drawn(t0 + ms(10));

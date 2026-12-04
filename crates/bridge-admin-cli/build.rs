@@ -1,0 +1,12 @@
+//! Puts the agettalk icon (`icon.png`) into the Windows executables. The compiled resource is
+//! made by `installers/windows/make-icon.ps1`.
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let res = "../../assets/windows/agettalk.res";
+    println!("cargo:rerun-if-changed={res}");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        let dir = std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo");
+        println!("cargo:rustc-link-arg-bins={dir}/{res}");
+    }
+}

@@ -1,0 +1,34 @@
+[package]
+name = "bridge-os"
+description = "AGETTALK Unix system calls (Linux, macOS): checked directory walk, locks, durable renames, TTY input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+# No C build dependency on purpose (docs/design/unix-bridge.md "새 crate crates/bridge-os"): the
+# crate can be checked for aarch64-apple-darwin in the Linux container without an Apple SDK.
+# On Windows the crate is empty and has no dependencies.
+
+[features]
+# Fault injection for the tests of the crates that use this one (bridge-storage turns it on with
+# its own `test-hooks`). Never in a build that ships: a release build with it fails to compile
+# (guard in src/lib.rs).
+test-hooks = []
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "=0.2.191"
+thiserror.workspace = true
+zeroize.workspace = true
+# SIGTERM and SIGHUP for the daemon (design W18, owner approval D3 2026-12-04). Already in
+# Cargo.lock through Tokio; pure Rust over libc, no C build.
+signal-hook-registry = "=1.4.8"
+
+# macOS Keychain (design 2.1, owner approval D3 2026-12-04). Bindings to Security.framework: no C
+# build, only a link to the system framework, so the crate still checks without an Apple SDK.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "=3.7.0", default-features = false }
+
+[lints]
+workspace = true

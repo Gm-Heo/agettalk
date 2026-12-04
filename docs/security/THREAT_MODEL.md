@@ -9,7 +9,7 @@
 | ID | 자산 | 위치 |
 |---|---|---|
 | A1 | 사용자 계정 권한으로 임의 코드 실행 능력 (PTY/CLI) | Bridge Daemon |
-| A2 | 서버 TLS 신원 개인키 | Windows: DPAPI CurrentUser로 보호한 파일. macOS/Linux: 미지원(시작 거부) |
+| A2 | 서버 TLS 신원 개인키 | Windows: DPAPI CurrentUser로 보호한 파일. Linux: 비밀번호 키 파일(Argon2id)로 잠근 KEK로 감싼 파일. macOS: 로그인 키체인의 KEK(Mac에서 미실행) |
 | A3 | Device CA 개인키 | 동상, A2와 분리 |
 | A4 | 모바일 기기 개인키 (P-256) | iOS Secure Enclave/Keychain, Android Keystore |
 | A5 | 기기 목록, 긴급 차단 상태, 감사 로그 (대화 기록·승인 이력은 아직 저장하지 않음) | Bridge SQLCipher DB + 레코드별 AEAD (ADR-0004), 모바일 캐시 |
@@ -22,7 +22,7 @@
 ```
 [Internet/LAN] --TB1--> Service listener (mTLS) --> Authz --> Session/PTY --TB3--> CLI process (untrusted output)
 [Internet/LAN] --TB1--> Pairing listener (token, 임시) --> pairing store only
-[Local user procs] --TB2--> Admin IPC (OS ACL)
+[Local user procs] --TB2--> Admin IPC (OS ACL), Linux 잠금 해제 소켓 (0600 + peer uid)
 [Update host] --TB4--> Update verifier (Ed25519 manifest)
 [CLI output / docs / web / email] --TB3--> Converter/Interaction engine (데이터로만 취급)
 ```
@@ -67,6 +67,7 @@
 | T32 | DB(MySQL/MariaDB) 비밀번호가 연결 중 Bridge 메모리에 남거나 Debug·로그로 새어 나감, 터널용 local 포트를 다른 로컬 프로세스가 가로챔 | 휴대폰에서 연결마다 받고 저장하지 않음. 호출자 버퍼는 첫 네트워크 전송 전에 지움. 패치한 mysql_async(`third_party/mysql_async`)는 비밀번호를 `Zeroizing`으로 보관하고 인증이 끝나면 지움(연결의 `Opts`에는 없음), 인증 패킷 버퍼도 지움, Debug에서 가림. 재연결·`change_user`는 새 비밀번호 없이는 거부. SSH 터널은 채널 stream 위에서 바로 TLS를 열어 local listener가 없음. 지원하지 않는 인증 plugin은 보내기 전에 거부. 크기: packet 상한 16 MiB(`max_allowed_packet`, 넘으면 세션 종료), 결과 열 수 65535·열 정의 16 MiB 상한(패치 P7, 이전에는 서버가 정한 열 수만큼 미리 할당), 셀마다 2 MiB 예산 확인, `DECIMAL`·정수 문자열 128자 상한 | 인증 중 rustls 내부 버퍼, mysql_common scramble 함수의 스택 임시값, 할당기 복사본, swap·덤프. `cargo audit`는 path crate인 mysql_async를 검사하지 않음(수동 확인). 실제 MySQL·MariaDB 서버로는 아직 시험하지 않음 | `bridge-remote` db 시험(가짜 서버) |
 | T33 | DB(PostgreSQL) 비밀번호가 Bridge 메모리·로그에 남음, 평문·약한 인증으로 비밀번호가 나감, TLS 없는 서버나 가짜 서버에 연결 | 휴대폰에서 연결마다 받고 저장하지 않음. 호출자 버퍼는 첫 네트워크 전송 전에 지움. 패치한 tokio-postgres·postgres-protocol(`third_party/tokio-postgres`, `third_party/postgres-protocol`): `Config`의 비밀번호는 `Zeroizing`, `connect_raw_once`가 연결 전에 꺼내 인증에만 쓰고 끝나면 지움(이후 `Config`에도 `Client`에도 없음), SCRAM 중간값(정규화한 비밀번호, salted password, 키, proof) 지움. **SCRAM-SHA-256만** 허용하고 `trust`·`password`(평문)·`md5`·Kerberos·GSS·SSPI·그 밖의 방식은 그 요청에 답하기 전에 거부(비밀번호에서 나온 값은 아무것도 나가지 않음). `sslmode=require` + 자체 rustls(TLS 1.3, 프로필 anchor만 root, 서버 이름 검증, ALPN `postgresql`, resumption 없음): 서버가 TLS를 거부하면 startup 패킷 전에 중단. driver는 `runtime` 없이 빌드해 스스로 주소를 풀거나 접속하지 못함(검사한 주소의 소켓이나 SSH 채널만 받음). pool·재연결 없음. 취소 요청도 새 연결에서 같은 TLS 검증을 거침(터널이면 새 채널). SQL·파라미터·notice 로그 제거(단순 질의·batch 텍스트 포함), 오류는 SQLSTATE만. SCRAM channel binding(`tls-server-end-point`, 검증한 서버 인증서의 해시): 서버가 `SCRAM-SHA-256-PLUS`를 제공하면 반드시 사용, 기본값은 제공하지 않는 서버를 SCRAM 시작 전에 거부(`db.channel_binding_required`, 프로필별 완화 `PgChannelBinding::IfOffered`). 반복 횟수 4096..=100000과 서버 nonce를 PBKDF2 전에 확인. TLS 1.3이 없는 서버는 `db.tls_version`. 서버 메시지 길이 상한 16 MiB(오류·notice·알림·인증 64 KiB, `ParameterStatus` 8 KiB, startup 128개), 넘으면 header만 보고 세션 종료. 결과는 셀마다 2 MiB 예산을 확인하고 넘는 행의 나머지 열은 해석하지 않음, `numeric` 1024자 상한 | 비ASCII 비밀번호의 `stringprep` 임시값, 스택 임시값, SASL 메시지가 지나간 write 버퍼(1회용 proof), rustls 내부 버퍼, 할당기 복사본, swap·덤프(지우기 자체는 시험하지 않음). startup 메시지(user·database·`options`·`application_name`)는 서버가 인증 방식을 말하기 전에 검증된 TLS로 나감(비밀번호 없음). 완화한 프로필이나 PSS·EdDSA 인증서 서버는 channel binding 없이 인증서 검증에만 의존. PgBouncer·RDS Proxy 등 TLS를 끝내는 중계는 기본값으로 거부됨. 16 MiB 넘는 한 행·64 KiB 넘는 오류 문구는 세션을 끝냄. `cargo audit`는 path crate를 검사하지 않음(수동 확인). 실제 PostgreSQL 서버로는 아직 시험하지 않음 | `bridge-remote` db::pg 시험(가짜 서버) |
 | T33a | PostgreSQL 읽기 전용 프로필에서 쓰기: `DO`·프로시저 안의 `COMMIT`으로 읽기 전용 트랜잭션을 끝내고 새 트랜잭션에서 쓰기, `SET`·`set_config`로 읽기 전용·`search_path`·역할 변경, `search_path`에 만든 `current_setting`으로 확인 질의 속이기 | 문장마다 `BEGIN READ ONLY` … `COMMIT`(실패·취소·시간 초과면 `ROLLBACK`, 끝내기가 실패하면 세션 종료): 명시적 블록 안에서는 프로시저·`DO`의 `COMMIT`이 실패함. 첫 키워드 `DO`·`CALL`·`SET`·`RESET`과 `set_config`라는 단어는 보내기 전에 거부. 매 문장 뒤 `VERIFY_SQL`(schema 지정 `pg_catalog.current_setting`·`OPERATOR(pg_catalog.=)`, 키워드 `current_user`·`session_user`)으로 읽기 전용·`statement_timeout`·`search_path`·두 역할을 확인하고, 연결 직후 값과 다르면 세션 종료 | 문자열 필터는 Unicode escape 등으로 피할 수 있음(확인 질의가 두 번째 방어). 권한 있는 역할로는 `dblink`·`COPY ... PROGRAM`·외부 함수 등으로 다른 세션에서 쓸 수 있음: **읽기 전용 프로필의 DB 역할은 SELECT(와 schema USAGE)만 가져야 함**(소유권·`CREATE`·`pg_write_server_files`·`pg_execute_server_program`·더 넓은 역할로의 `SET ROLE` 없이). 실제 서버로는 아직 시험하지 않음 | `bridge-remote` db::pg 시험(가짜 서버) |
+| T34 | (Linux) 잠금 해제 소켓으로 비밀번호를 가로채거나 대기 중인 Bridge를 사칭, 키 파일 오프라인 추측, 코어 덤프로 키·비밀번호 유출, 다른 계정이 넣은 첨부 파일 | 키를 풀기 전에는 잠금 해제 소켓 하나만 연다(`$XDG_RUNTIME_DIR/agettalk/`, 폴더 0700·소켓 0600, 양쪽이 상대의 uid를 확인한 뒤에만 비밀번호를 보내고 받음, 묻기 전에 같은 기준으로 검사해 실패 이유와 코드 5). 같은 데이터 폴더의 대기는 `flock` 잠금으로 하나뿐이라 두 번째 시작이 첫 번째의 소켓을 지우고 바꿔치지 못함. 키 파일은 Argon2id(64 MiB, t=3), 12자 이상, 헤더 비용 상한 검사, 시도마다 다시 읽음, 틀린 횟수에 따라 답을 늦춤(최대 30초). 비밀번호를 받는 모든 프로세스는 먼저 `RLIMIT_CORE` 0과 `PR_SET_DUMPABLE` 0(실패하면 묻지 않음), systemd 유닛도 `LimitCORE=0`. 첨부 파일은 이 계정이나 root 소유 파일만 읽음 | **같은 uid의 프로세스는 구분할 수 없음**(소켓에 먼저 붙거나 가짜 대기 Bridge를 띄울 수 있으며, 잠금 해제된 Bridge의 메모리도 범위 밖). root, 파이프형 코어 처리기(`fs.suid_dumpable=2`의 systemd-coredump·apport), swap은 막지 못함. 키 파일 사본(백업)은 예전 비밀번호로 계속 풀림. 홈 폴더 전체 복원은 롤백으로 탐지하지 못함(T29와 같음). 실제 기기·systemd·재부팅에서는 아직 소유자 확인 전(Docker 컨테이너 e2e만) | `scripts/linux-check.sh e2e`, `cross-account`, `bridge-admin` unlock 시험, `bridge-os` dumps·tty_restore 시험 |
 
 ## 4. 명시적 비범위 / 한계
 
@@ -75,3 +76,4 @@
 - Bridge는 CLI가 승인 없이 수행하는 동작을 출력 감지로 차단할 수 없다.
 - 실제 OS 격리(AppContainer/sandbox-exec/컨테이너)가 탈출 테스트를 통과하기 전까지 "Restricted"/"Workspace" 라벨은 사용하지 않는다 — 현재 유일한 프로필 등급은 **Full Access (사용자 권한)** 와 **작업 폴더 지정** 이다.
 - 자동 마스킹은 불완전하며, SSD 상의 완전 삭제는 보장하지 않는다.
+- SQLCipher의 libtomcrypt provider는 프로세스마다 한 번 `rng_get_bytes`로 Fortuna를 seed하고, DB salt·페이지 IV·내부 mask를 여기서 얻는다. `rng_get_bytes`는 `/dev/urandom`, 그다음 `/dev/random`(Windows는 `CryptGenRandom`)을 쓰지만, **이를 열거나 읽지 못하면(chroot·sandbox에 `/dev`가 없음, descriptor 한도 초과 등) 알리지 않고 `clock()` 시간 흔들림으로 만든 약하고 일부 예측 가능한 값으로 대신한다.** 시스템 난수원이 정상이면 이 경로는 쓰이지 않는다. C 소스를 바꾸지 않으므로 끌 수 없다(`third_party/libsqlite3-sys/AGETTALK_PATCH.md`). 저장소 키 자체는 Rust의 OS 난수로 만든다.

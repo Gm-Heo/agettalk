@@ -7,7 +7,11 @@
 //! copy back, or starting over, helps.
 //!
 //! The record describes the last commit: store id, generation and root. It is protected with
-//! DPAPI and stored in `HKCU\<root>\<path id>` as two values, `A` and `B`:
+//! DPAPI and stored in `HKCU\<root>\<path id>` as two values, `A` and `B` (Windows, `reg`). On
+//! Linux and macOS it is protected with the store's key protector and stored in the files
+//! `<root>/<path id>/A` and `B` (`files`, design unix-bridge.md 2.3); "the registry", "a value"
+//! and "DPAPI" below then mean that folder, a file, and that protector, and a flush is an
+//! `fsync` of the files and of their folder. The rules are the same:
 //!
 //! * A write goes to the slot that does not hold the last *confirmed* record. Only a successful
 //!   `RegFlushKey` confirms a write. After a failure the target is therefore still the same slot,
@@ -58,7 +62,8 @@
 //! development build could). One that is found is still decoded, and needs a review for good.
 //!
 //! Limits: the same user, administrators, and anything that rolls back HKCU together with the
-//! store. Tests that kill a process show nothing about power loss. The checksum does not stop
+//! store (on Linux and macOS: the record folder, which backups and snapshots of the whole home
+//! folder include, design 2.3). Tests that kill a process show nothing about power loss. The checksum does not stop
 //! tampering by the same user, which is out of scope. If a power loss changes **only the two version
 //! bytes**, the value looks like a newer version and every start is refused (see [`decode`]).
 
@@ -66,12 +71,10 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows_sys::Win32::Foundation::ERROR_KEY_DELETED;
-use windows_sys::Win32::System::Registry::{
-    KEY_CREATE_SUB_KEY, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, REG_BINARY,
-};
-
-use crate::acl::{self, DirError, Layout, Object, PathId, Sid, VerifiedDir, Violation};
+#[cfg(windows)]
+use crate::acl::{self, DirError, Layout, PathId, Sid, VerifiedDir, Violation};
+#[cfg(not(windows))]
+use crate::acl_unix::{DirError, Layout, PathId, Rule as Violation, VerifiedDir};
 use crate::db::{Hash, Index};
 use crate::protect::{KeyProtector, KeyPurpose, ProtectError};
 use crate::seal::STORE_ID_LEN;
@@ -79,6 +82,23 @@ use crate::store::{OpenError, StoreCause, StoreError, protect_payload, unprotect
 use ring::digest;
 
 type StoreId = [u8; STORE_ID_LEN];
+
+/// The account whose records these are, as the backend checks owners: a Windows SID, a Unix uid.
+#[cfg(windows)]
+type User = Sid;
+#[cfg(not(windows))]
+type User = u32;
+
+#[cfg(windows)]
+fn current_user() -> Result<User, RecordError> {
+    acl::current_user().map_err(|_| RecordError::User)
+}
+
+/// Never fails; the same signature as on Windows.
+#[cfg(not(windows))]
+fn current_user() -> Result<User, RecordError> {
+    Ok(bridge_os::ids::current_uid())
+}
 
 // ---------------------------------------------------------------------------- format
 
@@ -381,7 +401,7 @@ pub(crate) struct Slots {
 }
 
 impl Slots {
-    const ABSENT: Self = Self {
+    pub(crate) const ABSENT: Self = Self {
         a: Slot::Absent,
         b: Slot::Absent,
     };
@@ -597,11 +617,24 @@ pub(crate) enum ReviewReason {
     /// The store is past generation 1. The key depends on the volume GUID, and the record holds
     /// only a hash of the path. So this cannot safely tell a changed volume ID from a moved or
     /// copied directory, and no cause makes a review unnecessary.
-    #[error(
-        "this directory has no rollback record, so an older copy cannot be ruled out. This also \
-         happens if the directory was moved, copied or renamed (even only its letter case), or if \
-         the volume ID changed, for example after cloning a disk, restoring an image or \
-         formatting. The Bridge cannot tell these causes apart, and all of them need a review"
+    #[cfg_attr(
+        windows,
+        error(
+            "this directory has no rollback record, so an older copy cannot be ruled out. This \
+             also happens if the directory was moved, copied or renamed (even only its letter \
+             case), or if the volume ID changed, for example after cloning a disk, restoring an \
+             image or formatting. The Bridge cannot tell these causes apart, and all of them need \
+             a review"
+        )
+    )]
+    #[cfg_attr(
+        not(windows),
+        error(
+            "this directory has no rollback record, so an older copy cannot be ruled out. This \
+             also happens if the directory was moved, copied or renamed, if it is reached through \
+             another path than before (a bind mount, for example), or if the record folder was \
+             lost. The Bridge cannot tell these causes apart, and all of them need a review"
+        )
     )]
     NoRecord,
     /// Records exist, but none is readable, and the store is past generation 1.
@@ -736,9 +769,51 @@ fn decide(dir: &DirFacts, slots: &Slots) -> Decision {
 
 /// The registry key above all records, relative to HKCU. There is deliberately no default: the
 /// program and each test must name their own.
+#[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecordRoot(Vec<String>);
 
+/// Linux and macOS: the folder above all records (design unix-bridge.md 2.3 and W9), an absolute
+/// path outside every data directory, such as `$XDG_STATE_HOME/agettalk/rollback`. There is
+/// deliberately no default: the program and each test must name their own.
+#[cfg(not(windows))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordRoot(std::path::PathBuf);
+
+#[cfg(not(windows))]
+impl RecordRoot {
+    /// Accepts only an absolute path of plain names (no `.`, `..`, repeated `/`, control
+    /// characters, or the root folder itself) in which one name starts with `agettalk`, in any
+    /// letter case. That keeps a mistyped root from filling an unrelated folder with records.
+    pub(crate) fn parse(path: &str) -> Result<Self, RecordError> {
+        let p = std::path::Path::new(path);
+        let names = crate::acl_unix::parse(p).map_err(|_| RecordError::InvalidRoot)?;
+        let ours = |n: &&std::ffi::OsStr| {
+            n.to_str()
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with("agettalk"))
+        };
+        if path.chars().any(char::is_control) || !names.iter().any(ours) {
+            return Err(RecordError::InvalidRoot);
+        }
+        let names: std::path::PathBuf = names.iter().collect();
+        Ok(Self(std::path::Path::new("/").join(names)))
+    }
+
+    /// Whether this is below a folder that only tests use. A test build accepts nothing else.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn is_for_tests(&self) -> bool {
+        let prefix = crate::test_support::KEY_PREFIX;
+        self.0
+            .iter()
+            .any(|n| n.to_str().is_some_and(|n| n.starts_with(prefix)))
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(windows)]
 impl RecordRoot {
     /// Accepts only `Software\AGETTALK...`, optionally followed by more plain names.
     pub(crate) fn parse(path: &str) -> Result<Self, RecordError> {
@@ -767,6 +842,7 @@ impl RecordRoot {
     }
 }
 
+#[cfg(windows)]
 const SOFTWARE: &str = "Software";
 
 // ---------------------------------------------------------------------------- errors
@@ -776,22 +852,63 @@ const SOFTWARE: &str = "Software";
 /// Windows had not written yet. At start-up, this always refuses.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum RecordError {
-    #[error("the registry location for the rollback record is not valid")]
+    #[cfg_attr(
+        windows,
+        error("the registry location for the rollback record is not valid")
+    )]
+    #[cfg_attr(
+        not(windows),
+        error("the folder for the rollback records is not valid")
+    )]
     InvalidRoot,
+    /// Windows only: Unix takes the uid, which cannot fail.
+    #[cfg_attr(not(windows), allow(dead_code))]
     #[error("cannot determine the current Windows user")]
     User,
-    #[error("cannot {what} the registry key '{key}' (error {code})")]
+    #[cfg_attr(
+        windows,
+        error("cannot {what} the registry key '{key}' (error {code})")
+    )]
+    #[cfg_attr(
+        not(windows),
+        error("cannot {what} '{key}' ({})", os_error_text(*.code))
+    )]
     Access {
         what: &'static str,
         key: String,
         code: u32,
     },
-    #[error("the registry key '{0}' is a symbolic link")]
+    #[cfg_attr(windows, error("the registry key '{0}' is a symbolic link"))]
+    #[cfg_attr(
+        not(windows),
+        error("'{0}' is a symbolic link. Links are never followed")
+    )]
     Link(String),
-    #[error("the permissions of the registry key '{key}' are not safe: {violation}")]
+    #[cfg_attr(
+        windows,
+        error("the permissions of the registry key '{key}' are not safe: {violation}")
+    )]
+    #[cfg_attr(
+        not(windows),
+        error("the permissions of '{key}' are not safe: {violation}")
+    )]
     Permissions { key: String, violation: Violation },
+    /// Linux and macOS: the record root or a record folder is on a network or other non-local
+    /// file system, whose flushes and owners can't be relied on.
+    #[cfg(not(windows))]
+    #[error(
+        "'{key}' is on a {file_system} file system. The rollback records must be on a local disk"
+    )]
+    Remote { key: String, file_system: String },
     #[error("{}", protector_text(.0))]
     Protector(ProtectError),
+}
+
+/// An OS error number as a message: the number and what it means.
+#[cfg(not(windows))]
+fn os_error_text(code: u32) -> String {
+    let text = i32::try_from(code).map_or_else(|_| "unknown error".into(), bridge_os::errno::text);
+    format!("error {code}: {text}")
 }
 
 /// Trying again can never help on a system that cannot protect keys, so it must not be suggested.
@@ -801,10 +918,27 @@ fn protector_text(e: &ProtectError) -> String {
             "the rollback record cannot be protected or decrypted on this system: {e}. Do not \
              delete the record"
         ),
+        #[cfg(windows)]
         ProtectError::Os(_) | ProtectError::Size | ProtectError::Empty => format!(
             "Windows could not protect or decrypt the rollback record ({e}). This does not show \
              whether the record is damaged or its key is only unavailable for now. Sign in to \
              the usual Windows profile and try again. Do not delete the record"
+        ),
+        #[cfg(not(windows))]
+        ProtectError::Os(_) | ProtectError::Size | ProtectError::Empty => format!(
+            "the rollback record could not be protected or decrypted ({e}). This does not show \
+             whether the record is damaged or its key is only unavailable for now. Do not delete \
+             the record"
+        ),
+        // Only the macOS and Linux protectors return these; DPAPI never does.
+        ProtectError::Rejected
+        | ProtectError::KeyLocked(_)
+        | ProtectError::KeyMissing
+        | ProtectError::BadKeyItem
+        | ProtectError::Random => format!(
+            "the rollback record could not be protected or decrypted ({e}). This does not show \
+             whether the record is damaged or its key is only unavailable for now. Do not delete \
+             the record"
         ),
     }
 }
@@ -834,11 +968,17 @@ impl Failure {
             Self::Refused(_) | Self::SequenceExhausted => false,
             // This handle can never be used again, even if someone creates the key again.
             Self::NotWritten(RecordError::Access { code, .. }) | Self::Unconfirmed { code, .. } => {
-                *code != ERROR_KEY_DELETED
+                *code != Backend::GONE
             }
             Self::NotWritten(RecordError::Protector(e)) => match e {
                 ProtectError::Unsupported(_) => false,
                 ProtectError::Os(_) | ProtectError::Size | ProtectError::Empty => true,
+                // Not from DPAPI. Like a DPAPI failure, the key may only be unavailable for now.
+                ProtectError::Rejected
+                | ProtectError::KeyLocked(_)
+                | ProtectError::KeyMissing
+                | ProtectError::BadKeyItem
+                | ProtectError::Random => true,
             },
             Self::NotWritten(
                 RecordError::InvalidRoot
@@ -846,6 +986,8 @@ impl Failure {
                 | RecordError::Link(_)
                 | RecordError::Permissions { .. },
             ) => true,
+            #[cfg(not(windows))]
+            Self::NotWritten(RecordError::Remote { .. }) => true,
         }
     }
 
@@ -884,7 +1026,7 @@ pub(crate) struct Behind(Failure);
 
 impl Behind {
     /// False if only stopping the Bridge can help. The text then says so.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn can_retry(&self) -> bool {
         self.0.can_retry()
     }
@@ -904,7 +1046,7 @@ pub(crate) struct NotReady(Failure);
 
 impl NotReady {
     /// False if only stopping the Bridge can help. The text then says so.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn can_retry(&self) -> bool {
         self.0.can_retry()
     }
@@ -923,7 +1065,7 @@ pub(crate) struct StartError(Failure);
 
 impl StartError {
     /// False if only a closer look by the owner can help. The text then says so.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn can_retry(&self) -> bool {
         self.0.can_retry()
     }
@@ -951,6 +1093,68 @@ pub(crate) enum DeleteError {
     /// Some, all or none of the record may be gone, or may come back after a power loss.
     #[error("it is unknown whether the rollback record was deleted: {what} (error {code})")]
     Unknown { what: &'static str, code: u32 },
+}
+
+// ---------------------------------------------------------------------------- slot backend
+
+// Each platform has exactly one backend (docs/design/unix-bridge.md W8): the registry on Windows,
+// files in a checked folder on Linux and macOS (design 2.3).
+#[cfg(windows)]
+pub(crate) mod reg;
+#[cfg(windows)]
+type Backend = reg::Key;
+#[cfg(not(windows))]
+pub(crate) mod files;
+#[cfg(not(windows))]
+type Backend = files::SlotDir;
+/// One slot exactly as the backend read it.
+type StoredValue = <Backend as SlotBackend>::Value;
+
+/// One slot as the backend read it, before [`decode`]. Row a of [`decode`] is decided here.
+pub(crate) enum Stored<'a> {
+    /// The backend confirmed that the slot, or the place that holds it, does not exist.
+    Absent,
+    /// Larger than the limit, which is known before the content is read.
+    TooLarge,
+    /// A value of another type than the one every record has (Windows: not REG_BINARY).
+    OtherType,
+    Bytes(&'a [u8]),
+}
+
+/// Where the two slots `A` and `B` of one record are kept, and the only calls [`RecordStore`] makes
+/// to them. Everything else, the order of these calls included, stays in [`RecordStore`]. Errors
+/// are OS error codes (Windows error codes, Unix `errno`).
+pub(crate) trait SlotBackend: Sized {
+    /// One slot exactly as read. `FORGET` compares the values again ([`RecordStore::delete`]).
+    type Value: PartialEq + fmt::Debug;
+    /// What an absent slot reads as.
+    const ABSENT: Self::Value;
+    /// The error after which this handle can never work again, even if the place is created again.
+    const GONE: u32;
+
+    /// How errors and `recover` name this record's place.
+    fn display_name(root: &RecordRoot, path_id: &PathId) -> String;
+    /// Find this directory's place from the top, checking every level (no link, safe permissions).
+    /// `None` if it does not exist and `create` is false.
+    fn locate(
+        root: &RecordRoot,
+        path_id: &PathId,
+        user: &User,
+        create: bool,
+    ) -> Result<Option<Self>, RecordError>;
+    /// Returns only once everything set or deleted through this place is durable.
+    fn flush_slots(&self) -> Result<(), u32>;
+    /// Read one slot of at most `max` bytes.
+    fn read(&self, slot: SlotName, max: usize) -> Result<Self::Value, u32>;
+    /// What the read value is, before its content is decoded.
+    fn stored(value: &Self::Value) -> Stored<'_>;
+    /// Set one slot. Not durable before [`Self::flush_slots`].
+    fn write(&self, slot: SlotName, data: &[u8]) -> Result<(), u32>;
+    /// Delete one slot. Also succeeds if it does not exist. Not durable before
+    /// [`Self::flush_slots`].
+    fn remove(&self, slot: SlotName) -> Result<(), u32>;
+    /// Whether the place holds nothing but the slots `A` and `B`.
+    fn holds_only_slots(&self) -> Result<bool, u32>;
 }
 
 // ---------------------------------------------------------------------------- store
@@ -1007,7 +1211,7 @@ struct Prepared {
 /// Both slots as they were when the record was opened.
 struct Found {
     /// The exact stored values. [`RecordStore::delete`] compares them again.
-    values: [reg::Value; 2],
+    values: [StoredValue; 2],
     slots: Slots,
 }
 
@@ -1017,10 +1221,10 @@ pub(crate) struct RecordStore {
     root: RecordRoot,
     path_id: PathId,
     protector: Arc<dyn KeyProtector>,
-    user: Sid,
+    user: User,
     session: Session,
     /// `None` until the key exists. Only a write creates it.
-    key: Option<reg::Key>,
+    key: Option<Backend>,
     /// What [`Self::decide`] uses. `None` after the first attempt to change anything, because it
     /// may no longer be true then.
     found: Option<Found>,
@@ -1043,12 +1247,24 @@ const DELETED: &str = "the record was deleted";
 const DELETE_UNKNOWN: &str = "the outcome of deleting the record is unknown";
 const REVIEWING: &str = "a recovery is not finished";
 const WRONG_SESSION: &str = "this was not checked under the lock of this record";
+#[cfg(windows)]
+const PLACE_MISSING: &str = "the registry key is missing";
+#[cfg(not(windows))]
+const PLACE_MISSING: &str = "the record folder is missing";
+#[cfg(windows)]
+const PLACE_GONE: &str = "the registry key is gone";
+#[cfg(not(windows))]
+const PLACE_GONE: &str = "the record folder is gone";
+#[cfg(windows)]
+const PLACE_UNKNOWN: &str = "the registry key holds something that this version does not know";
+#[cfg(not(windows))]
+const PLACE_UNKNOWN: &str = "the record folder holds something that this version does not know";
 
 impl RecordStore {
     /// Check the keys, flush, and read both slots. Creates and changes nothing. `dir` proves that
     /// the directory was checked and locked first. On failure, the lock is released and the start
     /// must stop, whatever the directory holds.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn open(
         dir: VerifiedDir,
         root: RecordRoot,
@@ -1063,9 +1279,9 @@ impl RecordStore {
         protector: Arc<dyn KeyProtector>,
         faults: Faults,
     ) -> Result<Self, RecordError> {
-        let user = acl::current_user().map_err(|_| RecordError::User)?;
+        let user = current_user()?;
         let path_id = dir.path_id();
-        let key = reg::walk(&root, &path_id, &user, false)?;
+        let key = Backend::locate(&root, &path_id, &user, false)?;
         let mut store = Self {
             root,
             path_id,
@@ -1081,14 +1297,14 @@ impl RecordStore {
             faults,
             dir,
         };
-        let mut values = [reg::Value::Absent, reg::Value::Absent];
+        let mut values = [Backend::ABSENT, Backend::ABSENT];
         if let Some(key) = &store.key {
             // Everything visible must be on disk before any of it is relied on, even if both
             // values are gone: that may be a deletion whose flush failed.
             store
                 .faults
                 .check(Fault::OpenFlush)
-                .and_then(|()| key.flush())
+                .and_then(|()| key.flush_slots())
                 .map_err(|code| store.access("flush", code))?;
             values = store.read(key)?;
         }
@@ -1111,10 +1327,10 @@ impl RecordStore {
         self.path_id.to_string()
     }
 
-    /// The full name of this directory's record key, from `HKCU`.
+    /// The full name of this directory's record key, from `HKCU` (Linux and macOS: the full path
+    /// of its record folder).
     pub(crate) fn key_name(&self) -> String {
-        let names = self.root.0.iter().map(String::as_str);
-        reg::show(names.chain([self.path_id.to_string().as_str()]))
+        Backend::display_name(&self.root, &self.path_id)
     }
 
     /// Tests only: store a pending review for this store, as an older development build did. No
@@ -1131,6 +1347,8 @@ impl RecordStore {
 
     /// Check the directory and everything in it again, under the same lock. Required after a store
     /// was created, before its keys are read. [`Self::decide`] refuses the new store otherwise.
+    /// Unix: never while a database of the directory is open, see `VerifiedDir::recheck`; refused
+    /// once [`Self::facts`] was called.
     pub(crate) fn recheck_contents(&mut self) -> Result<Layout, DirError> {
         self.dir.recheck()
     }
@@ -1139,6 +1357,10 @@ impl RecordStore {
     /// was loaded and fully checked while this record was open, or from a commit made on top of
     /// that. This proves that the directory contents were checked and that the lock is still held.
     pub(crate) fn facts(&self, store_id: StoreId, index: &Index) -> StoreFacts {
+        // The database of this directory is open now: checking the directory again would drop
+        // SQLite's `fcntl` locks on Unix, so it is refused from here on (`VerifiedDir::recheck`).
+        #[cfg(not(windows))]
+        self.dir.note_database();
         StoreFacts {
             session: self.session,
             store_id,
@@ -1178,30 +1400,29 @@ impl RecordStore {
     }
 
     fn access(&self, what: &'static str, code: u32) -> RecordError {
-        let names = self.root.0.iter().map(String::as_str);
         RecordError::Access {
             what,
-            key: reg::show(names.chain([self.path_id.to_string().as_str()])),
+            key: Backend::display_name(&self.root, &self.path_id),
             code,
         }
     }
 
-    fn read(&self, key: &reg::Key) -> Result<[reg::Value; 2], RecordError> {
+    fn read(&self, key: &Backend) -> Result<[StoredValue; 2], RecordError> {
         Ok([
             self.read_slot(key, SlotName::A)?,
             self.read_slot(key, SlotName::B)?,
         ])
     }
 
-    fn read_slot(&self, key: &reg::Key, slot: SlotName) -> Result<reg::Value, RecordError> {
+    fn read_slot(&self, key: &Backend, slot: SlotName) -> Result<StoredValue, RecordError> {
         self.faults
             .check(Fault::Read(slot))
-            .and_then(|()| key.value(slot.value_name(), MAX_VALUE))
+            .and_then(|()| key.read(slot, MAX_VALUE))
             .map_err(|code| self.access("read", code))
     }
 
     /// Fails if DPAPI does not decrypt even one of the values.
-    fn decode_all(&self, values: &[reg::Value; 2]) -> Result<Slots, RecordError> {
+    fn decode_all(&self, values: &[StoredValue; 2]) -> Result<Slots, RecordError> {
         let [a, b] = values;
         Ok(Slots {
             a: self.decode_slot(a)?,
@@ -1209,14 +1430,12 @@ impl RecordStore {
         })
     }
 
-    fn decode_slot(&self, value: &reg::Value) -> Result<Slot, RecordError> {
-        Ok(match value {
-            reg::Value::Absent => Slot::Absent,
-            reg::Value::TooLarge => Slot::Unknown("too large"),
-            reg::Value::Data { kind, .. } if *kind != REG_BINARY => {
-                Slot::Unknown("unknown value type")
-            }
-            reg::Value::Data { data, .. } => {
+    fn decode_slot(&self, value: &StoredValue) -> Result<Slot, RecordError> {
+        Ok(match Backend::stored(value) {
+            Stored::Absent => Slot::Absent,
+            Stored::TooLarge => Slot::Unknown("too large"),
+            Stored::OtherType => Slot::Unknown("unknown value type"),
+            Stored::Bytes(data) => {
                 decode(&*self.protector, &self.path_id, data).map_err(RecordError::Protector)?
             }
         })
@@ -1430,24 +1649,24 @@ impl RecordStore {
             value,
         } = prepared;
         if self.key.is_none() {
-            self.key = reg::walk(&self.root, &self.path_id, &self.user, true)
+            self.key = Backend::locate(&self.root, &self.path_id, &self.user, true)
                 .map_err(Failure::NotWritten)?;
         }
         self.check_target(slot, &record)?;
         self.attempted = Some(record);
         let Some(key) = &self.key else {
-            return Err(Failure::Refused("the registry key is missing"));
+            return Err(Failure::Refused(PLACE_MISSING));
         };
         self.faults
             .check(Fault::Set(slot))
-            .and_then(|()| key.set_value(slot.value_name(), &value))
+            .and_then(|()| key.write(slot, &value))
             .map_err(|code| Failure::Unconfirmed {
                 what: "set the value",
                 code,
             })?;
         self.faults
             .check(Fault::Flush)
-            .and_then(|()| key.flush())
+            .and_then(|()| key.flush_slots())
             .map_err(|code| Failure::Unconfirmed {
                 what: "flush it",
                 code,
@@ -1496,24 +1715,17 @@ impl RecordStore {
         }
         // The path, from the top, without following links. Values are then only read and deleted
         // through the handle that was inspected: if that key was deleted, every call fails.
-        if reg::walk(&self.root, &self.path_id, &self.user, false)
+        if Backend::locate(&self.root, &self.path_id, &self.user, false)
             .map_err(DeleteError::Record)?
             .is_none()
         {
-            return Err(DeleteError::Refused("the registry key is gone"));
+            return Err(DeleteError::Refused(PLACE_GONE));
         }
-        let (subkeys, names) = key
-            .contents()
+        let only_slots = key
+            .holds_only_slots()
             .map_err(|code| DeleteError::Record(self.access("list", code)))?;
-        let ours = |n: &String| {
-            [SlotName::A, SlotName::B]
-                .iter()
-                .any(|s| s.value_name() == n)
-        };
-        if subkeys != 0 || !names.iter().all(ours) {
-            return Err(DeleteError::Refused(
-                "the registry key holds something that this version does not know",
-            ));
+        if !only_slots {
+            return Err(DeleteError::Refused(PLACE_UNKNOWN));
         }
         if self.read(key).map_err(DeleteError::Record)? != found.values {
             return Err(DeleteError::Refused("the record changed"));
@@ -1534,34 +1746,34 @@ impl RecordStore {
     /// Delete one value, then flush, with `flush` as the fault point of the flush.
     fn delete_slot(
         &self,
-        key: &reg::Key,
+        key: &Backend,
         slot: SlotName,
         flush: Fault,
     ) -> Result<(), (&'static str, u32)> {
         self.faults
             .check(Fault::Delete(slot))
-            .and_then(|()| key.delete_value(slot.value_name()))
+            .and_then(|()| key.remove(slot))
             .map_err(|code| ("cannot delete a value", code))?;
         self.faults
             .check(flush)
-            .and_then(|()| key.flush())
+            .and_then(|()| key.flush_slots())
             .map_err(|code| ("cannot flush the deletion", code))
     }
 
     fn delete_values(
         &self,
-        key: &reg::Key,
+        key: &Backend,
         order: [SlotName; 2],
     ) -> Result<(), (&'static str, u32)> {
         for slot in order {
             self.faults
                 .check(Fault::Delete(slot))
-                .and_then(|()| key.delete_value(slot.value_name()))
+                .and_then(|()| key.remove(slot))
                 .map_err(|code| ("cannot delete a value", code))?;
         }
         self.faults
             .check(Fault::DeleteFlush)
-            .and_then(|()| key.flush())
+            .and_then(|()| key.flush_slots())
             .map_err(|code| ("cannot flush the deletion", code))
     }
 }
@@ -1593,8 +1805,12 @@ impl RecordStore {
 /// | two valid records never written together | the one that sorts older | the other | `StoreRemoved` | a copy that matches what is left: `Serve`; it was `ImpossibleSlots` or `DifferentStore` |
 ///
 /// After both deletions nothing is left: a first run, and a copy past generation 1 is `NoRecord`.
-/// A copy at generation 1 is accepted (`CreateRecord`) wherever no valid record is left. That is
-/// by design: generation 1 holds no device and no emergency lock.
+/// On Windows, a copy at generation 1 is accepted (`CreateRecord`) wherever no valid record is
+/// left. That is by design: generation 1 holds no device and no emergency lock. **On Linux and
+/// macOS** such a copy has the `initialized` marker (every store gets it right after its first
+/// record), so it is a review instead (`NoRecord` if nothing is left, else `NoReadableRecord`;
+/// `no_second_first_record` in store.rs): only a generation 1 copy without the marker gets a
+/// record there.
 ///
 /// The last row is the only one where a stop lets a copy pass that the pair refused. This program
 /// never writes such a pair: only a program error or tampering by the same user, which is out of
@@ -1625,336 +1841,7 @@ impl fmt::Debug for RecordStore {
     }
 }
 
-// ---------------------------------------------------------------------------- registry
-
-/// The few registry calls needed here. Errors are Windows error codes. Only
-/// `ERROR_FILE_NOT_FOUND` counts as "does not exist".
-pub(crate) mod reg {
-    use super::{
-        KEY_CREATE_SUB_KEY, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, Object, PathId, REG_BINARY,
-        RecordError, RecordRoot, SOFTWARE, Sid, acl,
-    };
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{
-        ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_MORE_DATA,
-        ERROR_SUCCESS,
-    };
-    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
-    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, REG_OPTION_NON_VOLATILE, REG_OPTION_OPEN_LINK, RegCloseKey,
-        RegCreateKeyExW, RegDeleteValueW, RegEnumValueW, RegFlushKey, RegGetKeySecurity,
-        RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
-    };
-
-    /// An open key. Never a predefined one, so closing it is always right.
-    pub struct Key(pub(super) HKEY);
-
-    // SAFETY: a registry handle belongs to the process, not to a thread, and `Key` is its only
-    // owner. It is not `Sync`, so it is never used by two threads at once.
-    #[allow(unsafe_code)]
-    unsafe impl Send for Key {}
-
-    impl Drop for Key {
-        #[allow(unsafe_code)]
-        fn drop(&mut self) {
-            // SAFETY: `self.0` is an open handle that we own, and it is closed only here.
-            unsafe { RegCloseKey(self.0) };
-        }
-    }
-
-    #[derive(Debug, PartialEq, Eq)]
-    pub enum Value {
-        Absent,
-        TooLarge,
-        Data { kind: u32, data: Vec<u8> },
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
-    }
-
-    fn check(code: u32) -> Result<(), u32> {
-        if code == ERROR_SUCCESS {
-            Ok(())
-        } else {
-            Err(code)
-        }
-    }
-
-    pub fn show<'a>(names: impl Iterator<Item = &'a str>) -> String {
-        names.fold(format!(r"HKCU\{SOFTWARE}"), |path, n| path + "\\" + n)
-    }
-
-    impl Key {
-        /// Open one key below `parent` (or HKCU). A symbolic link is opened itself, never
-        /// followed.
-        #[allow(unsafe_code)]
-        pub fn open(parent: Option<&Self>, name: &str, access: u32) -> Result<Option<Self>, u32> {
-            let name = wide(name);
-            let mut key = null_mut();
-            // SAFETY: the parent is predefined or kept open by `parent`. `name` is NUL-terminated
-            // and outlives the call, and `key` is writable.
-            let code = unsafe {
-                RegOpenKeyExW(
-                    parent.map_or(HKEY_CURRENT_USER, |p| p.0),
-                    name.as_ptr(),
-                    REG_OPTION_OPEN_LINK,
-                    access,
-                    &mut key,
-                )
-            };
-            match code {
-                ERROR_SUCCESS => Ok(Some(Self(key))),
-                ERROR_FILE_NOT_FOUND => Ok(None),
-                code => Err(code),
-            }
-        }
-
-        /// Create one key below this one. It inherits this key's ACL. The handle is dropped: the
-        /// caller opens the key again with [`Self::open`], which does not follow links.
-        ///
-        /// `RegCreateKeyExW` is documented to need `KEY_CREATE_SUB_KEY` on the parent, but also to
-        /// check the parent's ACL instead of the rights of the handle. A read-only handle really
-        /// is enough; a test shows that. Still, ask for the documented right, and only here:
-        /// reading must not need it. An empty name opens the same key again, not the same path, so
-        /// the key that was checked cannot be swapped.
-        #[allow(unsafe_code)]
-        fn create(&self, name: &str) -> Result<(), u32> {
-            let parent = Self::open(Some(self), "", KEY_CREATE_SUB_KEY)?;
-            let parent = parent.ok_or(ERROR_FILE_NOT_FOUND)?;
-            let name = wide(name);
-            let mut key = null_mut();
-            // SAFETY: `parent` stays open during the call. `name` is NUL-terminated and outlives
-            // the call, `key` is writable, and the optional pointers are null.
-            check(unsafe {
-                RegCreateKeyExW(
-                    parent.0,
-                    name.as_ptr(),
-                    0,
-                    null(),
-                    REG_OPTION_NON_VOLATILE,
-                    READ_CONTROL,
-                    null(),
-                    &mut key,
-                    null_mut(),
-                )
-            })?;
-            drop(Self(key));
-            Ok(())
-        }
-
-        /// Read a value of at most `max` bytes. The buffer only grows, up to that limit, so a
-        /// value that changes between two calls cannot overflow it or loop forever.
-        #[allow(unsafe_code)]
-        pub fn value(&self, name: &str, max: usize) -> Result<Value, u32> {
-            let name = wide(name);
-            let mut data = vec![0u8; max.min(512)];
-            loop {
-                let (mut kind, mut len) = (0, data.len() as u32);
-                // SAFETY: `self` keeps the key open. `name` is NUL-terminated, `data` is writable
-                // for `len` bytes, and `kind` and `len` are writable.
-                let code = unsafe {
-                    RegQueryValueExW(
-                        self.0,
-                        name.as_ptr(),
-                        null(),
-                        &mut kind,
-                        data.as_mut_ptr(),
-                        &mut len,
-                    )
-                };
-                let len = len as usize;
-                match code {
-                    ERROR_SUCCESS if len <= data.len() => {
-                        data.truncate(len);
-                        return Ok(Value::Data { kind, data });
-                    }
-                    ERROR_SUCCESS => return Err(ERROR_INVALID_DATA),
-                    ERROR_FILE_NOT_FOUND => return Ok(Value::Absent),
-                    ERROR_MORE_DATA if data.len() >= max => return Ok(Value::TooLarge),
-                    ERROR_MORE_DATA => data.resize(len.max(data.len() * 2).min(max), 0),
-                    code => return Err(code),
-                }
-            }
-        }
-
-        #[allow(unsafe_code)]
-        pub fn set_value(&self, name: &str, data: &[u8]) -> Result<(), u32> {
-            let name = wide(name);
-            let len = u32::try_from(data.len()).map_err(|_| ERROR_INVALID_DATA)?;
-            // SAFETY: `self` keeps the key open. `name` is NUL-terminated, `data` is readable for
-            // `len` bytes, and both outlive the call.
-            check(unsafe {
-                RegSetValueExW(self.0, name.as_ptr(), 0, REG_BINARY, data.as_ptr(), len)
-            })
-        }
-
-        /// Also succeeds if the value does not exist.
-        #[allow(unsafe_code)]
-        pub fn delete_value(&self, name: &str) -> Result<(), u32> {
-            let name = wide(name);
-            // SAFETY: `self` keeps the key open; `name` is NUL-terminated and outlives the call.
-            match unsafe { RegDeleteValueW(self.0, name.as_ptr()) } {
-                ERROR_FILE_NOT_FOUND => Ok(()),
-                code => check(code),
-            }
-        }
-
-        /// The number of subkeys, and the names of all values. Fails if they change while they are
-        /// listed. Needs `KEY_QUERY_VALUE`.
-        #[allow(unsafe_code)]
-        pub fn contents(&self) -> Result<(u32, Vec<String>), u32> {
-            let (mut subkeys, mut values, mut longest) = (0u32, 0u32, 0u32);
-            // SAFETY: `self` keeps the key open, the three counts are writable, and every other
-            // pointer is null, which the function allows.
-            check(unsafe {
-                RegQueryInfoKeyW(
-                    self.0,
-                    null_mut(),
-                    null_mut(),
-                    null(),
-                    &mut subkeys,
-                    null_mut(),
-                    null_mut(),
-                    &mut values,
-                    &mut longest,
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                )
-            })?;
-            let mut names = Vec::new();
-            for index in 0..values {
-                // The length is in characters, without the terminating NUL.
-                let mut name = vec![0u16; longest as usize + 1];
-                let mut len = name.len() as u32;
-                // SAFETY: `name` is writable for `len` characters, `len` is writable, and the
-                // optional pointers are null.
-                let code = unsafe {
-                    RegEnumValueW(
-                        self.0,
-                        index,
-                        name.as_mut_ptr(),
-                        &mut len,
-                        null(),
-                        null_mut(),
-                        null_mut(),
-                        null_mut(),
-                    )
-                };
-                // `ERROR_NO_MORE_ITEMS` and `ERROR_MORE_DATA`: fewer values, or a longer name, than
-                // a moment ago. It changed, which is an error like any other.
-                if code != ERROR_SUCCESS {
-                    return Err(code);
-                }
-                names.push(String::from_utf16_lossy(&name[..len as usize]));
-            }
-            Ok((subkeys, names))
-        }
-
-        /// Returns only after the whole hive was written to its file.
-        #[allow(unsafe_code)]
-        pub fn flush(&self) -> Result<(), u32> {
-            // SAFETY: `self` keeps the key open.
-            check(unsafe { RegFlushKey(self.0) })
-        }
-
-        /// Owner and DACL. Same growing buffer as in [`Self::value`]; `u32` keeps it aligned.
-        #[allow(unsafe_code)]
-        pub fn security(&self) -> Result<Vec<u8>, u32> {
-            let mut buf = vec![0u32; 128];
-            while buf.len() <= 64 * 1024 {
-                let mut len = (buf.len() * 4) as u32;
-                // SAFETY: `self` keeps the key open, `buf` is writable for `len` bytes, and `len`
-                // is writable.
-                let code = unsafe {
-                    RegGetKeySecurity(
-                        self.0,
-                        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                        buf.as_mut_ptr().cast(),
-                        &mut len,
-                    )
-                };
-                match code {
-                    // `len` is only documented for the too-small case, so keep the whole zeroed
-                    // buffer. The parser uses only what the descriptor refers to.
-                    ERROR_SUCCESS => return Ok(buf.iter().flat_map(|w| w.to_ne_bytes()).collect()),
-                    ERROR_INSUFFICIENT_BUFFER => {
-                        let needed = (len as usize).div_ceil(4);
-                        buf.resize(needed.max(buf.len() * 2), 0);
-                    }
-                    code => return Err(code),
-                }
-            }
-            Err(ERROR_INSUFFICIENT_BUFFER)
-        }
-    }
-
-    /// Open the record's key one name at a time from `HKCU\Software`, checking each key on its
-    /// own handle. Returns `None` if a key does not exist and `create` is false. A new key is
-    /// opened again and checked like any other.
-    pub fn walk(
-        root: &RecordRoot,
-        path_id: &PathId,
-        user: &Sid,
-        create: bool,
-    ) -> Result<Option<Key>, RecordError> {
-        let id = path_id.to_string();
-        let names: Vec<&str> = root.0.iter().map(String::as_str).chain([&*id]).collect();
-        let access = |what, depth: usize, code| RecordError::Access {
-            what,
-            key: show(names[..depth].iter().copied()),
-            code,
-        };
-        let verify = |key: &Key, depth: usize| {
-            // A link to another key is a REG_LINK value with this name. Refuse it whatever its
-            // type is, and refuse if that cannot be checked.
-            match key.value("SymbolicLinkValue", 512) {
-                Ok(Value::Absent) => {}
-                Ok(_) => return Err(RecordError::Link(show(names[..depth].iter().copied()))),
-                Err(code) => return Err(access("inspect", depth, code)),
-            }
-            let sd = key
-                .security()
-                .map_err(|code| access("read the permissions of", depth, code))?;
-            acl::check_sd(Object::RegistryKey, &sd, user).map_err(|violation| {
-                RecordError::Permissions {
-                    key: show(names[..depth].iter().copied()),
-                    violation,
-                }
-            })
-        };
-        let read = READ_CONTROL | KEY_READ;
-        let mut key = Key::open(None, SOFTWARE, read)
-            .and_then(|k| k.ok_or(ERROR_FILE_NOT_FOUND))
-            .map_err(|code| access("open", 0, code))?;
-        verify(&key, 0)?;
-        for (i, name) in names.iter().enumerate() {
-            let depth = i + 1;
-            // Asking for write access here means that a missing permission shows up at start-up.
-            let rights = if depth == names.len() {
-                READ_CONTROL | KEY_QUERY_VALUE | KEY_SET_VALUE
-            } else {
-                read
-            };
-            let open = || Key::open(Some(&key), name, rights);
-            let mut next = open().map_err(|code| access("open", depth, code))?;
-            if next.is_none() {
-                if !create {
-                    return Ok(None);
-                }
-                key.create(name)
-                    .map_err(|code| access("create", depth, code))?;
-                next = open().map_err(|code| access("open", depth, code))?;
-            }
-            let next = next.ok_or_else(|| access("open", depth, ERROR_FILE_NOT_FOUND))?;
-            verify(&next, depth)?;
-            key = next;
-        }
-        Ok(Some(key))
-    }
-}
-
-#[cfg(test)]
+// The decision table, the slot rules and the registry. The Linux and macOS backend has its own
+// tests (`files`), and the store and recovery tests run on every platform.
+#[cfg(all(test, windows))]
 mod tests;

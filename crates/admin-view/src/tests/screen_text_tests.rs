@@ -79,7 +79,7 @@ fn new_texts_never_say_failed_or_normal() {
     ] {
         texts.push(text::revocation_save(s).to_owned());
     }
-    // 101 and 0xC0000409 each have their own row, with their number.
+    // 101 and the abort code (0xC0000409 on Windows, 134 elsewhere) each have their own row.
     assert_eq!(text::daemon_exit_table().len(), 10);
     assert_eq!(text::recover_exit_table().len(), 8);
     for t in &texts {

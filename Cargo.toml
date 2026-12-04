@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/bridge-protocol",
+    "crates/bridge-os",
     "crates/bridge-security",
     "crates/bridge-storage",
     "crates/bridge-pty",
@@ -17,6 +18,7 @@ members = [
 # GUI with `-p agettalk-desktop` (docs/design/admin-gui.md section 8).
 default-members = [
     "crates/bridge-protocol",
+    "crates/bridge-os",
     "crates/bridge-security",
     "crates/bridge-storage",
     "crates/bridge-pty",
@@ -118,6 +120,13 @@ postgres-protocol = { path = "third_party/postgres-protocol" }
 # size caps). Review third_party/oracledb/AGETTALK_PATCHES.md on updates (cargo audit does not
 # check path crates).
 oracledb = { path = "third_party/oracledb" }
+
+# Argon2id of the Linux key file (bridge-storage protect/keyfile.rs, 64 MiB) takes about 1.5 s per
+# derivation unoptimised, so its tests and a debug `init-key` crawl. Only speed changes.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
 
 [workspace.lints.rust]
 unsafe_code = "deny"

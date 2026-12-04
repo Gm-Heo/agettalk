@@ -18,6 +18,14 @@ use crate::console::{
 };
 use crate::render;
 
+/// Absolute paths on this OS. The Windows values are the ones these tests always used.
+const ABS_DIR: &str = if cfg!(windows) { r"D:\x" } else { "/x" };
+const ABS_KEY: &str = if cfg!(windows) {
+    r"D:\keys\id_ed25519"
+} else {
+    "/keys/id_ed25519"
+};
+
 /// A console with typed lines. `reads` counts what was read: a refusal must read nothing.
 struct Fake {
     terminal: bool,
@@ -80,7 +88,7 @@ fn parsing() {
     for words in [["stop", "--abandon"], ["shutdown", "--abandon"]] {
         assert_eq!(parse(&argv(&words)).unwrap().cmd, Cmd::Abandon);
     }
-    let with_dir = parse(&argv(&["--data-dir", r"D:\x", "lock"])).unwrap();
+    let with_dir = parse(&argv(&["--data-dir", ABS_DIR, "lock"])).unwrap();
     assert_eq!(with_dir.cmd, Cmd::Lock);
     for bad in [
         &["unlock"][..],
@@ -442,7 +450,7 @@ fn config_commands_parse_and_need_the_console() {
     for (words, console) in [
         (&["profile", "list"][..], false),
         (&["key", "list"], false),
-        (&["key", "import", "ops", r"D:\keys\id_ed25519"], false),
+        (&["key", "import", "ops", ABS_KEY], false),
         (
             &["key", "remove", "key-0123456789abcdef0123456789abcdef"],
             true,
@@ -668,4 +676,200 @@ fn a_loosening_update_needs_its_own_word() {
         confirm_profile_update(&mut c, &id, Some(&rw), &form(true)),
         Ok(())
     );
+}
+
+/// S8: `network` and `device permission`. Values are only parsed here; the daemon's rules are
+/// checked with the saved settings (`settings_run::changed_form` and `NetworkForm::validate`).
+#[test]
+fn network_and_permission_commands_parse() {
+    use crate::args::{NetworkChange, NetworkCmd};
+    use crate::run::needs_console;
+    use crate::settings_run::changed_form;
+    use bridge_admin::proto::{DeviceId, LanAddress, NetworkSpec};
+    let ok = |w: &[&str]| parse(&argv(w)).unwrap().cmd;
+    assert_eq!(ok(&["network"]), Cmd::Network(NetworkCmd::Show));
+    assert_eq!(ok(&["network", "show"]), Cmd::Network(NetworkCmd::Show));
+    assert!(!needs_console(&ok(&["network"])));
+    let on = ok(&[
+        "network",
+        "set",
+        "--lan",
+        "on",
+        "--address",
+        "192.168.0.10",
+        "--service-port",
+        "20443",
+    ]);
+    let Cmd::Network(NetworkCmd::Set(change)) = &on else {
+        panic!("{on:?}");
+    };
+    assert_eq!(
+        change,
+        &NetworkChange {
+            lan: Some(true),
+            address: Some("192.168.0.10".to_owned()),
+            service_port: Some("20443".to_owned()),
+            ..NetworkChange::default()
+        }
+    );
+    assert!(
+        needs_console(&on),
+        "turning it on always asks for the words"
+    );
+    let off = ok(&["network", "set", "--lan", "off"]);
+    assert!(!needs_console(&off));
+    let named = ok(&[
+        "network",
+        "set",
+        "--default-name",
+        "--pairing-port",
+        "20444",
+    ]);
+    let Cmd::Network(NetworkCmd::Set(change)) = &named else {
+        panic!("{named:?}");
+    };
+    assert_eq!(change.name, Some(None));
+
+    // Changed on top of the saved settings: what isn't given stays as saved.
+    let saved = NetworkSpec {
+        server_name: None,
+        lan_access: true,
+        lan_address: Some(LanAddress::new("192.168.0.10").unwrap()),
+        service_port: 18443,
+        pairing_port: 18444,
+    };
+    let form = changed_form(&saved, change);
+    assert!(form.lan_access);
+    assert_eq!(form.lan_address.as_deref(), Some("192.168.0.10"));
+    assert_eq!(
+        (form.service_port.as_str(), form.pairing_port.as_str()),
+        ("18443", "20444")
+    );
+    assert_eq!(form.server_name, "");
+
+    let id = "0b7f1c2a-3d4e-4f50-8a6b-7c8d9e0f1a2b";
+    let grant = ok(&["device", "permission", id, "room.create", "on"]);
+    assert_eq!(
+        grant,
+        Cmd::Permission {
+            device: DeviceId::parse(id).unwrap(),
+            granted: true
+        }
+    );
+    assert!(needs_console(&grant));
+    let take = ok(&["device", "permission", id, "room.create", "off"]);
+    assert!(!needs_console(&take));
+
+    for bad in [
+        &["network", "set"][..],
+        &["network", "set", "--lan"],
+        &["network", "set", "--lan", "yes"],
+        &["network", "set", "--lan", "on", "--lan", "off"],
+        &["network", "set", "--address", "a", "--address", "b"],
+        &["network", "set", "--name", "x", "--default-name"],
+        &["network", "set", "--default-name", "--name", "x"],
+        &["network", "set", "--name", ""],
+        &["network", "set", "--port", "1"],
+        &["network", "show", "--lan"],
+        &["device", "permission", id, "room.create"],
+        &["device", "permission", id, "room.read", "on"],
+        &["device", "permission", id, "room.create", "yes"],
+        &[
+            "device",
+            "permission",
+            "0B7F1C2A-3D4E-4F50-8A6B-7C8D9E0F1A2B",
+            "room.create",
+            "on",
+        ],
+    ] {
+        assert!(parse(&argv(bad)).is_err(), "{bad:?}");
+    }
+}
+
+/// The note read again right before a transmission (S8): a loosening held back now is refused,
+/// and so is a change whose setting became unclear since its dialog was built; a tightening of
+/// a setting already unclear goes. After the transmission: a confirmed save clears the mark, a
+/// change not sent or refused takes back only its own mark, anything else keeps it.
+#[test]
+fn the_note_is_checked_again_and_marked_around_the_send() {
+    use bridge_admin::proto::{
+        ConfigDone, ConfigSave, ConfigSaved, DeviceId, DevicePermissionSet, GrantablePermission,
+        InstanceId, OkResult,
+    };
+
+    use crate::note::{Earlier, Tracked};
+    use crate::settings_run::{NoteStep, note_step, recheck};
+
+    let id = DeviceId::parse("0b7f1c2a-3d4e-4f50-8a6b-7c8d9e0f1a2b").unwrap();
+    let other = DeviceId::parse("1b7f1c2a-3d4e-4f50-8a6b-7c8d9e0f1a2b").unwrap();
+    let device = Tracked::Permission(id);
+    let none = Earlier::Unclear(Vec::new());
+    let network = Earlier::Unclear(vec![Tracked::Network]);
+    let other_device = Earlier::Unclear(vec![Tracked::Permission(other)]);
+    let unreadable = Earlier::Unreadable("x".to_owned());
+
+    // Nothing new: everything goes.
+    for loosens in [true, false] {
+        assert!(recheck(&none, Tracked::Network, loosens, false).is_ok());
+        assert!(recheck(&none, device, loosens, false).is_ok());
+    }
+    // Became unclear meanwhile: a loosening is held back as before the dialog...
+    assert!(recheck(&network, Tracked::Network, true, false).is_err());
+    assert!(recheck(&other_device, device, true, false).is_err());
+    assert!(recheck(&unreadable, device, true, true).is_err());
+    // ...and a tightening is asked again (its dialog would differ).
+    assert!(recheck(&network, Tracked::Network, false, false).is_err());
+    assert!(recheck(&unreadable, Tracked::Network, false, false).is_err());
+    // Already unclear when the dialog was built: the tightening goes.
+    assert!(recheck(&network, Tracked::Network, false, true).is_ok());
+    assert!(recheck(&unreadable, device, false, true).is_ok());
+    // Another kind's mark doesn't concern it.
+    assert!(recheck(&network, device, true, false).is_ok());
+    assert!(recheck(&other_device, Tracked::Network, true, false).is_ok());
+    assert!(recheck(&other_device, device, false, false).is_ok());
+
+    let saved = ChangeOutcome::Answered {
+        ok: OkResult::ConfigSaved(ConfigSaved {
+            change: ConfigDone::DevicePermissionSet(DevicePermissionSet {
+                device_id: id,
+                permission: GrantablePermission::RoomCreate,
+                granted: false,
+            }),
+            save: ConfigSave::Saved,
+        }),
+        earlier_unknown: false,
+        instance_id: InstanceId::parse("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee").unwrap(),
+        seq: 2,
+        force_warning: None,
+    };
+    assert_eq!(note_step(&saved), NoteStep::Clear);
+    assert_eq!(
+        note_step(&ChangeOutcome::NotSent(NotSentReason::SessionClosed)),
+        NoteStep::TakeBack
+    );
+    assert_eq!(
+        note_step(&ChangeOutcome::NotRun(Refusal::Error(
+            ErrorCode::ConfigNotSaved
+        ))),
+        NoteStep::TakeBack
+    );
+    for unclear in [
+        ChangeOutcome::Unconfirmed(LastAttempt::NoReply(Unconfirmed::NoReply)),
+        ChangeOutcome::Unconfirmed(LastAttempt::NoReply(Unconfirmed::TimedOut)),
+        ChangeOutcome::AnsweredEarlier(LastAttempt::NoReply(Unconfirmed::NoReply)),
+        ChangeOutcome::Answered {
+            ok: OkResult::Accepted(bridge_admin::proto::Accepted {
+                operation_id: bridge_admin::proto::OperationId::parse(
+                    "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+                )
+                .unwrap(),
+            }),
+            earlier_unknown: false,
+            instance_id: InstanceId::parse("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee").unwrap(),
+            seq: 2,
+            force_warning: None,
+        },
+    ] {
+        assert_eq!(note_step(&unclear), NoteStep::Keep, "{unclear:?}");
+    }
 }

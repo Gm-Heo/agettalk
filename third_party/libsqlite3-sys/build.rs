@@ -200,7 +200,17 @@ mod build_bundled {
             let is_windows = host.contains("windows") && target.contains("windows");
             let is_apple = host.contains("apple") && target.contains("apple");
 
-            if is_windows {
+            // AGETTALK: libtomcrypt on every OS. OpenSSL is used only when asked for explicitly with
+            // the `bundled-sqlcipher-vendored-openssl` feature, and never on Windows.
+            let use_libtomcrypt =
+                is_windows || !cfg!(feature = "bundled-sqlcipher-vendored-openssl");
+            // AGETTALK: on Unix, SQLite creates the database and its journals as 0600 instead of
+            // 0644 & ~umask, so the data folder check does not refuse them.
+            if env::var_os("CARGO_CFG_UNIX").is_some() {
+                cfg.flag("-DSQLITE_DEFAULT_FILE_PERMISSIONS=0600");
+            }
+
+            if use_libtomcrypt {
                 let dir = sqlcipher_src::source_dir();
                 let inc = dir.join(sqlcipher_src::LIBTOMCRYPT_INCLUDE_DIR);
                 cfg.flag("-DSQLCIPHER_CRYPTO_LIBTOMCRYPT").include(&inc);
@@ -210,7 +220,10 @@ mod build_bundled {
                     ltc.file(dir.join(f));
                 }
                 ltc.compile("tomcrypt");
-                println!("cargo:rustc-link-lib=dylib=advapi32");
+                // `CryptGenRandom`. Unix uses /dev/urandom and needs no extra library.
+                if target.contains("windows") {
+                    println!("cargo:rustc-link-lib=dylib=advapi32");
+                }
             } else {
             let lib_dir = env("OPENSSL_LIB_DIR").map(PathBuf::from);
             let inc_dir = env("OPENSSL_INCLUDE_DIR").map(PathBuf::from);
