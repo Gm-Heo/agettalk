@@ -29,9 +29,14 @@ compile_error!(
 
 #[cfg(windows)]
 mod acl;
+// The same API as `acl`, for the store flow (docs/design/unix-bridge.md 2.2).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod acl_unix;
 mod db;
 mod fsutil;
 mod handle;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod layout;
 pub mod network;
 pub mod protect;
 #[cfg(windows)]
@@ -39,6 +44,8 @@ mod record;
 pub mod rooms;
 mod seal;
 mod store;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod test_dir_unix;
 #[cfg(all(feature = "test-hooks", windows))]
 pub mod test_support;
 

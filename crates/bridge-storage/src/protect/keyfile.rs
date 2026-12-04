@@ -192,7 +192,8 @@ pub(crate) fn seal_with(
     nonce: [u8; NONCE_LEN],
 ) -> Result<[u8; FILE_LEN], FormatError> {
     params.check()?;
-    let mut out = [0u8; FILE_LEN];
+    // Holds the plain KEK until it is encrypted in place: wiped on drop, also if anything fails.
+    let mut out = Zeroizing::new([0u8; FILE_LEN]);
     out[..MAGIC.len()].copy_from_slice(MAGIC);
     out[MAGIC.len()] = KDF_ARGON2ID;
     for (i, v) in [params.m_kib, params.t, params.p].into_iter().enumerate() {
@@ -211,7 +212,8 @@ pub(crate) fn seal_with(
         )
         .map_err(|_| FormatError::Internal)?;
     body[KEK_LEN..].copy_from_slice(tag.as_ref());
-    Ok(out)
+    // Only ciphertext now: this copy needs no wiping, the buffer is wiped anyway.
+    Ok(*out)
 }
 
 /// The header's parameters, if `file` is a key file of this format whose parameters are within

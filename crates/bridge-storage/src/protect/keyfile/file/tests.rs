@@ -11,13 +11,17 @@ use bridge_os::meta::{Kind, Violation};
 use super::*;
 use crate::protect::{KeyProtector, KeyPurpose};
 
-/// A fresh 0700 folder under the canonical temporary folder, removed on drop.
+/// A fresh 0700 folder below `AGETTALK_TEST_ROOT` (no default, see `crate::test_dir_unix`),
+/// removed on drop.
 struct Temp(PathBuf);
 
 impl Temp {
     fn new() -> Temp {
         static N: AtomicU32 = AtomicU32::new(0);
-        let base = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let base = PathBuf::from(
+            std::env::var_os(crate::test_dir_unix::ROOT_VARIABLE)
+                .expect("AGETTALK_TEST_ROOT is not set; there is no default"),
+        );
         let p = base.join(format!(
             "keyfile-{}-{}",
             std::process::id(),
@@ -158,12 +162,60 @@ fn a_leftover_new_file_stops_both_writers_and_is_kept() {
     create(&key, &pass(PASS)).unwrap();
     fs::write(tmp_of(&key), b"left").unwrap();
     let before = fs::read(&key).unwrap();
-    let r = KeyFile::open(&key)
-        .unwrap()
-        .change_passphrase(&pass(PASS), &pass(NEW_PASS));
+    let file = KeyFile::open(&key).unwrap();
+    // Found before any passphrase is asked for.
+    assert!(matches!(
+        file.check_no_leftover(),
+        Err(KeyFileError::Leftover(_))
+    ));
+    let r = file.change_passphrase(&pass(PASS), &pass(NEW_PASS));
     assert!(matches!(r, Err(KeyFileError::Leftover(_))), "{r:?}");
     assert_eq!(fs::read(&key).unwrap(), before);
     assert_eq!(fs::read(tmp_of(&key)).unwrap(), b"left");
+    fs::remove_file(tmp_of(&key)).unwrap();
+    file.check_no_leftover().unwrap();
+}
+
+/// The file was written over in place (same inode) after it was read: not replaced either.
+#[test]
+fn a_file_rewritten_in_place_meanwhile_is_not_overwritten() {
+    let t = Temp::new();
+    let key = t.key();
+    create(&key, &pass(PASS)).unwrap();
+    let file = KeyFile::open(&key).unwrap();
+    let ino = fs::metadata(&key).unwrap().ino();
+    let other = Temp::new();
+    create(&other.key(), &pass(PASS)).unwrap();
+    let rewritten = fs::read(other.key()).unwrap();
+    // `fs::write` truncates and writes the same file.
+    fs::write(&key, &rewritten).unwrap();
+    assert_eq!(fs::metadata(&key).unwrap().ino(), ino);
+    let e = file
+        .change_passphrase(&pass(PASS), &pass(NEW_PASS))
+        .unwrap_err();
+    assert!(matches!(e, KeyFileError::Changed(_)), "{e}");
+    assert_eq!(fs::read(&key).unwrap(), rewritten);
+    assert!(!tmp_of(&key).exists());
+}
+
+/// Removed and a new file made under the name after it was read: the old inode is held open, so
+/// the new file cannot get it, and the change is refused.
+#[test]
+fn a_file_removed_and_made_again_meanwhile_is_not_overwritten() {
+    let t = Temp::new();
+    let key = t.key();
+    create(&key, &pass(PASS)).unwrap();
+    let file = KeyFile::open(&key).unwrap();
+    let held = fs::metadata(&key).unwrap().ino();
+    fs::remove_file(&key).unwrap();
+    create(&key, &pass(PASS)).unwrap();
+    assert_ne!(fs::metadata(&key).unwrap().ino(), held);
+    let replaced = fs::read(&key).unwrap();
+    let e = file
+        .change_passphrase(&pass(PASS), &pass(NEW_PASS))
+        .unwrap_err();
+    assert!(matches!(e, KeyFileError::Changed(_)), "{e}");
+    assert_eq!(fs::read(&key).unwrap(), replaced);
 }
 
 /// The daemon must never make a key file on its own (design 2.1).

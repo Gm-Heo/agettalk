@@ -109,6 +109,7 @@
 - 레거시 키체인은 iCloud와 동기화되지 않습니다.
 - `ItemNotFound`일 때만 새로 만듭니다(`SecItemAdd`가 중복이면 거부). 사용자가 거부했거나, 상호작용이 불가능하거나(SSH), 잠겨 있으면 모두 `KeyLocked`로 시작을 거부합니다.
 - 새 KEK로 기존 store를 열면 key/record를 풀지 못해 거부됩니다. 그래서 고아 store나 새 identity가 생기지 않습니다(fail-closed).
+- **(S2 리뷰 후 추가, 2026-12-04) S5 전까지 macOS의 `platform_protector()`는 Linux처럼 `Unsupported`로 거부하고 Keychain을 전혀 부르지 않습니다.** store가 열리지 않는 시작이 Keychain 항목만 새로 남기면 안 되기 때문입니다. Keychain 코드(`protect.rs`의 `keychain`, `bridge_os::keychain`)는 그대로 둡니다. **S5에서 항목 생성은 빈 데이터 폴더(첫 실행)일 때만 허용합니다.** 기존 store가 있는데 항목이 없으면 새로 만들지 않고 시작을 거부합니다.
 - 한계:
   - 미서명 빌드는 다시 빌드할 때마다 cdhash가 바뀌어 "허용" 창이 다시 뜹니다.
   - 같은 사용자가 허용한 프로세스와 Migration Assistant 이전은 범위 밖입니다(DPAPI와 같은 수준).
@@ -236,6 +237,7 @@
 **S3. 데이터 폴더 검사, 잠금, fsutil의 Unix 구현과 store 흐름의 cfg 정리** (senior)
 - 파일: `acl_unix.rs`, `fsutil.rs`, `store.rs`(cfg 정리. 아직 Unix에서는 기록 단계가 없어서 store가 열리지 않는 상태), `lib.rs`, `Layout` 공용화.
 - [여기] 컨테이너에서 권한 위반 표 전체를 시험. Windows `acl`·`store` 테스트는 변화 없이 통과해야 합니다.
+- 구현 메모(2026-12-04): `acl_unix.rs`는 데이터 폴더 fd를 쥔 채 이름 단위(`*at`)로만 검사하고, `check_contents`에서 경로를 `/`부터 다시 따라가 같은 폴더(dev/ino)인지 확인합니다(Windows의 `Elsewhere`와 같은 역할). 항목은 `lstat`으로 먼저 판단한 뒤 열어서 같은 객체인지 다시 봅니다. 하위 항목이 데이터 폴더와 다른 장치에 있으면(마운트 지점) 거부합니다. 열 수 없는 폴더는 `lstat`으로 소유자를 판단해 "다른 계정 소유"로 알립니다. PathId의 실제 경로는 `realpath`이고, 그 경로를 다시 검사해 같은 폴더인지 확인합니다(macOS 대소문자 처리는 미검증). Unix `Store::open`은 폴더 검사·잠금·내용 검사까지 한 뒤 `Unsupported`로 거부합니다(기록 백엔드는 S4·S5).
 
 **S4. 기록 백엔드 추상화 (Windows 리팩터링만)** (senior, **Windows에 가장 위험한 단계**)
 - `record.rs`의 `reg::Key`/`Value` 사용을 `SlotBackend` trait 뒤로 옮깁니다. 동작 변화 0이 목표입니다.
@@ -244,6 +246,7 @@
 
 **S5. Unix 파일 슬롯 백엔드, Unix store 열기, recover** (senior)
 - 파일: `record_unix.rs`(또는 `record/files.rs`), `store.rs`, `test_support`, `daemon recover.rs`와 `main.rs:16, 1143`.
+- macOS `platform_protector()`의 거부를 풀 때: Keychain 항목은 빈 데이터 폴더(첫 실행)에서만 만들고, 기존 store에 항목이 없으면 거부합니다(§2.1 "S2 리뷰 후 추가").
 - 테스트: 판단 표 전체(백엔드 무관 테스트로 바꿔 두 OS에서 실행), 프로세스를 죽이는 시험(`fault hook`), FORGET 순서.
 - [여기] 컨테이너. [소유자] 실제 Linux에서 재부팅 뒤 열기, 데이터 폴더만 복원했을 때 거부.
 

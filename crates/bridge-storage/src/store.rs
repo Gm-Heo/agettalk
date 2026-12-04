@@ -63,6 +63,8 @@ use crate::seal::{KEY_LEN, STORE_ID_LEN, Sealer};
 
 #[cfg(windows)]
 use crate::acl::{CheckedDir, DirError, Layout, LockedDir};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::acl_unix::{CheckedDir, DirError, LockedDir};
 #[cfg(windows)]
 use crate::record::{
     Decision, Faults, FirstRecord, MissingCommit, RecordRoot, RecordStore, RefuseReason, StoreCheck,
@@ -368,7 +370,7 @@ fn parse_record_root(text: &str) -> Result<RecordRoot, OpenError> {
     Ok(root)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn dir_error(e: DirError, root: &Path) -> OpenError {
     match e {
         DirError::InUse { .. } => OpenError::InUse(root.to_path_buf()),
@@ -376,8 +378,9 @@ fn dir_error(e: DirError, root: &Path) -> OpenError {
         | DirError::Volume { .. }
         | DirError::Kind { .. }
         | DirError::Permissions { .. }
-        | DirError::Io { .. }
-        | DirError::User(_)) => OpenError::UnsafeDirectory(e.to_string()),
+        | DirError::Io { .. }) => OpenError::UnsafeDirectory(e.to_string()),
+        #[cfg(windows)]
+        e @ DirError::User(_) => OpenError::UnsafeDirectory(e.to_string()),
     }
 }
 
@@ -883,8 +886,30 @@ impl Store {
         Self::open_checked(opts, schema, root)
     }
 
+    /// Linux and macOS: the data directory is checked, locked and its contents checked exactly as
+    /// at a Windows start (design unix-bridge.md 2.2), and then the start is refused. There is no
+    /// rollback record outside the directory yet (design S4, S5), and a store without one must
+    /// never open. Writes nothing but missing folders and the lock file; the lock is released
+    /// before this returns.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn open_checked(
+        _opts: StoreOptions,
+        _schema: &'static [Step],
+        root: PathBuf,
+    ) -> Result<(Self, Loaded), OpenError> {
+        let verified = CheckedDir::prepare(&root)
+            .and_then(CheckedDir::lock)
+            .and_then(LockedDir::check_contents)
+            .map_err(|e| dir_error(e, &root))?;
+        drop(verified);
+        Err(OpenError::Io {
+            what: "keep the rollback record on this platform (not implemented yet)",
+            source: io::ErrorKind::Unsupported.into(),
+        })
+    }
+
     /// Other platforms have no protected record, so they never open a store.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     fn open_checked(
         _opts: StoreOptions,
         _schema: &'static [Step],
@@ -1516,7 +1541,7 @@ fn identity_row(id: &BridgeIdentity) -> IdentityRow {
 pub(crate) fn create_store(opts: &StoreOptions, schema: &[Step]) -> Result<(), OpenError> {
     let fault = |p| opts.fault(p).map_err(io_err("create the store"));
     let staging = opts.data_dir.join(STAGING_DIR);
-    fs::create_dir(&staging).map_err(io_err("create the store"))?;
+    fsutil::create_dir(&staging).map_err(io_err("create the store"))?;
     fault(FaultPoint::InitStagingCreated)?;
 
     let identity = BridgeIdentity::generate(&opts.server_names, OffsetDateTime::now_utc())?;
@@ -1602,6 +1627,72 @@ impl Opened {
 
 #[cfg(all(test, windows))]
 mod tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod unix_tests {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use super::*;
+    use crate::protect::{KEK_LEN, WrappedKek};
+    use crate::test_dir_unix::TestDir;
+
+    fn open(data: &Path) -> OpenError {
+        let protector = Arc::new(WrappedKek::new(Zeroizing::new([7; KEK_LEN])));
+        let opts = StoreOptions::new(
+            data.to_path_buf(),
+            protector,
+            Vec::new(),
+            Version(0, 1, 0),
+            "no record root on this platform yet".into(),
+        );
+        match Store::open(opts) {
+            Ok(_) => panic!("a store must not open without a rollback record"),
+            Err(e) => e,
+        }
+    }
+
+    fn mode(p: &Path) -> u32 {
+        fs::symlink_metadata(p).unwrap().mode() & 0o7777
+    }
+
+    /// Until the record backend exists (design S4, S5), a start checks and locks the directory
+    /// like a Windows start, and then refuses. It writes nothing but the folder and the lock.
+    #[test]
+    fn a_start_checks_the_directory_and_then_refuses() {
+        let t = TestDir::new();
+        let data = t.join("data");
+        let e = open(&data);
+        assert!(
+            matches!(&e, OpenError::Io { source, .. } if source.kind() == io::ErrorKind::Unsupported),
+            "{e}"
+        );
+        assert_eq!(mode(&data), 0o700);
+        let names: Vec<_> = fs::read_dir(&data)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [LOCK_FILE]);
+        assert_eq!(mode(&data.join(LOCK_FILE)), 0o600);
+        // The lock was released.
+        drop(CheckedDir::prepare(&data).unwrap().lock().unwrap());
+
+        // Held by another instance.
+        let held = CheckedDir::prepare(&data).unwrap().lock().unwrap();
+        assert!(matches!(open(&data), OpenError::InUse(_)));
+        drop(held);
+
+        // Not safe: refused as such, and left alone.
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o750)).unwrap();
+        let e = open(&data);
+        assert!(matches!(&e, OpenError::UnsafeDirectory(_)), "{e}");
+        assert_eq!(mode(&data), 0o750);
+
+        assert!(matches!(
+            open(Path::new("relative/data")),
+            OpenError::NotAbsolute(_)
+        ));
+    }
+}
 
 /// What `agettalk-bridge recover` uses.
 #[cfg(windows)]

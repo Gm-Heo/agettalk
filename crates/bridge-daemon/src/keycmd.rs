@@ -57,7 +57,9 @@ pub(crate) fn init_key(path: &Path, ask: Ask<'_>, say: Say<'_>, error: Say<'_>) 
 
 /// `change-passphrase`: lock the same key with a new passphrase. The Bridge's data stays as it is.
 pub(crate) fn change_passphrase(path: &Path, ask: Ask<'_>, say: Say<'_>, error: Say<'_>) -> u8 {
-    let file = match KeyFile::open(path) {
+    // Before any question: a missing or unsafe file, or a leftover `.new` that would stop the
+    // change at the end, needs no passphrase to refuse.
+    let file = match KeyFile::open(path).and_then(|f| f.check_no_leftover().map(|()| f)) {
         Ok(f) => f,
         Err(e) => {
             error(&e.to_string());
@@ -156,13 +158,16 @@ mod tests {
     impl Temp {
         fn new() -> Temp {
             static N: AtomicU32 = AtomicU32::new(0);
-            let p = fs::canonicalize(std::env::temp_dir())
-                .unwrap()
-                .join(format!(
-                    "keycmd-{}-{}",
-                    std::process::id(),
-                    N.fetch_add(1, Ordering::Relaxed)
-                ));
+            // No default: the key file rules refuse a folder that others may write to.
+            let p = PathBuf::from(
+                std::env::var_os("AGETTALK_TEST_ROOT")
+                    .expect("AGETTALK_TEST_ROOT is not set; there is no default"),
+            )
+            .join(format!(
+                "keycmd-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
             fs::DirBuilder::new().mode(0o700).create(&p).unwrap();
             Temp(p)
         }
@@ -335,6 +340,25 @@ mod tests {
         );
         assert!(!unlocks(&t.key(), PASS));
         assert!(unlocks(&t.key(), NEW));
+    }
+
+    /// A leftover `<key>.new` is reported before any passphrase is asked for, and kept.
+    #[test]
+    fn change_passphrase_refuses_a_leftover_before_asking() {
+        let t = Temp::new();
+        let out = Out::new();
+        assert_eq!(
+            out.run(init_key, &t.key(), &mut Script::new(&[PASS, PASS])),
+            OK
+        );
+        let leftover = t.key().with_file_name("bridge-key.new");
+        fs::write(&leftover, b"left").unwrap();
+        let mut none = Script::new(&[]);
+        assert_eq!(out.run(change_passphrase, &t.key(), &mut none), FAILED);
+        assert!(none.prompts.borrow().is_empty());
+        assert!(out.error().contains("bridge-key.new"), "{}", out.error());
+        assert_eq!(fs::read(&leftover).unwrap(), b"left");
+        assert!(unlocks(&t.key(), PASS));
     }
 
     #[test]

@@ -8,6 +8,10 @@
 //! - macOS: [`WrappedKek`] with the KEK from the login keychain (`bridge_os::keychain`): read, or
 //!   made only if the item does not exist; any other Keychain failure is
 //!   [`ProtectError::KeyLocked`]. Not run on a Mac yet (design unix-bridge.md S2 "[Mac 필요]").
+//!   **Not used yet:** [`platform_protector`] refuses on macOS until the start can open a store
+//!   (design S5), because a refused start must not leave a new Keychain item behind. In S5 the
+//!   item may be made only for an empty data directory (a first run); for an existing store a
+//!   missing item is an error.
 //! - Linux: [`WrappedKek`] with the KEK from the passphrase-locked key file ([`keyfile`], made by
 //!   `agettalk-bridge init-key`). Unlocking it at start needs the passphrase from the terminal
 //!   or the unlock socket, which is design slice S7: until then [`platform_protector`] refuses,
@@ -103,9 +107,14 @@ pub fn platform_protector() -> Result<Arc<dyn KeyProtector>, ProtectError> {
     {
         Ok(Arc::new(dpapi::Dpapi))
     }
+    // Asking the Keychain could make a new item (the KEK) for a start that is then refused: the
+    // store cannot open on macOS before design S5. So nothing touches the Keychain until then, and
+    // S5 must make the item only for an empty data directory.
     #[cfg(target_os = "macos")]
     {
-        keychain::protector()
+        Err(ProtectError::Unsupported(
+            "macos: the Keychain key is used only once the store can open on macOS (design S5)",
+        ))
     }
     // The key file needs the passphrase, which only the start flow can ask for (design S7).
     #[cfg(target_os = "linux")]
@@ -121,8 +130,13 @@ pub fn platform_protector() -> Result<Arc<dyn KeyProtector>, ProtectError> {
 }
 
 /// macOS: the KEK from the Keychain, read once per process and kept for its life (design 2.1), so
-/// the Keychain is asked (and may prompt) only once.
+/// the Keychain is asked (and may prompt) only once. Kept ready for design S5; nothing calls it
+/// yet (see [`platform_protector`]).
 #[cfg(target_os = "macos")]
+#[allow(
+    dead_code,
+    reason = "used from design S5 on, for an empty data directory only"
+)]
 mod keychain {
     use std::sync::{Arc, OnceLock};
 
@@ -138,13 +152,20 @@ mod keychain {
         }
         let kek = bridge_os::keychain::bridge_kek(|| random_bytes().ok().map(Zeroizing::new))
             .map_err(from_keychain)?;
-        // A second caller that raced here read the same item.
+        // Two callers can get here at once (threads of this process, or another process). Each
+        // then read the item, or found none and tried to add its own key: only one add succeeds,
+        // the other fails as a duplicate and returns an error above (never a second key). A key
+        // that got here was read back from the item, so whichever one is kept equals the item.
         Ok(KEK.get_or_init(|| Arc::new(WrappedKek::new(kek))).clone())
     }
 }
 
 /// How a Keychain failure is reported. Compiled on Linux for its test.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+#[cfg_attr(
+    target_os = "macos",
+    allow(dead_code, reason = "used from design S5 on, see `keychain`")
+)]
 fn from_keychain(e: bridge_os::keychain::KeychainError) -> ProtectError {
     use bridge_os::keychain::KeychainError;
     match e {
@@ -183,6 +204,21 @@ mod keychain_tests {
     /// uses a key on its own.
     #[test]
     fn linux_start_refuses_without_the_unlock_flow() {
+        assert!(matches!(
+            super::platform_protector(),
+            Err(ProtectError::Unsupported(_))
+        ));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::ProtectError;
+
+    /// Until the store can open on macOS (design S5), a start never asks the Keychain, so it
+    /// cannot leave a new item behind.
+    #[test]
+    fn macos_start_refuses_before_the_keychain_is_asked() {
         assert!(matches!(
             super::platform_protector(),
             Err(ProtectError::Unsupported(_))

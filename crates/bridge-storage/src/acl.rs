@@ -67,10 +67,11 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 use crate::fsutil::{DirLock, LockError};
-use crate::store::{LOCK_FILE, MARKER_FILE, STAGING_DIR, STORE_DIR};
-
-/// The only directories allowed inside the data directory. They hold files only.
-const SUBDIRS: [&str; 2] = [STORE_DIR, STAGING_DIR];
+pub(crate) use crate::layout::Layout;
+use crate::layout::{Names, SUBDIRS};
+use crate::store::LOCK_FILE;
+#[cfg(test)]
+use crate::store::{STAGING_DIR, STORE_DIR};
 
 // ---------------------------------------------------------------------------- SIDs (pure)
 
@@ -1014,15 +1015,9 @@ impl CheckedDir {
             return Err(kind_err(&self.path, KindProblem::Elsewhere));
         }
         let mut lock_seen = false;
-        let (mut store, mut staging, mut marker, mut other) = (false, false, false, false);
+        let mut names = Names::default();
         for (path, name) in entries(&self.path)? {
-            match name.to_str() {
-                Some(LOCK_FILE) => {}
-                Some(STORE_DIR) => store = true,
-                Some(STAGING_DIR) => staging = true,
-                Some(MARKER_FILE) => marker = true,
-                _ => other = true,
-            }
+            names.note(&name);
             if name == LOCK_FILE {
                 // Through the handle that holds the lock. This also proves that the lock was taken
                 // on this file, not on something else through a link.
@@ -1050,15 +1045,7 @@ impl CheckedDir {
                 KindProblem::LockNotListed,
             ));
         }
-        // The same rows, in the same order, as `Store::open`.
-        Ok(match (store, marker, staging) {
-            (true, _, false) => Layout::Store,
-            (true, _, true) => Layout::Unexpected,
-            (false, true, _) => Layout::StoreMissing,
-            (false, false, true) => Layout::StagingOnly,
-            (false, false, false) if other => Layout::Unexpected,
-            (false, false, false) => Layout::Empty,
-        })
+        Ok(names.layout())
     }
 
     /// Like [`check_handle`], and the opened name must be exactly the listed one.
@@ -1087,22 +1074,6 @@ impl CheckedDir {
         }
         Ok(())
     }
-}
-
-/// What the checked directory holds, judged by its names only. A name in another letter case is
-/// "something else", so it can never make a directory look emptier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Layout {
-    /// Only the lock file.
-    Empty,
-    /// A `store`, whose parts still have to be checked.
-    Store,
-    /// The `initialized` marker, but no store.
-    StoreMissing,
-    /// `store.init`, but neither a store nor a marker.
-    StagingOnly,
-    /// `store` next to `store.init`, or something else and no store.
-    Unexpected,
 }
 
 /// A checked directory that is locked by this process. Only its lock file was opened. The one

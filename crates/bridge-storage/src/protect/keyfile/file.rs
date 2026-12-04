@@ -19,6 +19,7 @@
 //! `<name>.new` stops both writers until the owner deletes it: it is never removed silently.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -89,12 +90,16 @@ impl KeyFileError {
 }
 
 /// A checked key file, read into memory. Holds the key folder open, so a rename of anything above
-/// it cannot redirect a later write.
+/// it cannot redirect a later write. Holds the file open too: while it is open its inode cannot be
+/// freed and given to another file, so "the name still has the device and inode of `meta`" means
+/// "the name is still this file".
 #[derive(Debug)]
 pub struct KeyFile {
     dir: Dir,
     name: OsString,
     path: PathBuf,
+    /// Kept open only so that `meta` keeps naming this file (see above).
+    _file: File,
     meta: Meta,
     bytes: [u8; FILE_LEN],
 }
@@ -140,9 +145,25 @@ impl KeyFile {
             dir,
             name: name.to_os_string(),
             path: path.into(),
+            _file: file,
             meta: held,
             bytes,
         })
+    }
+
+    /// For `change-passphrase`, before asking for anything: [`KeyFileError::Leftover`] if a
+    /// `<name>.new` is there (another writer is running, or one was interrupted), which would
+    /// stop [`KeyFile::change_passphrase`] only after every passphrase was typed. Creates nothing.
+    pub fn check_no_leftover(&self) -> Result<(), KeyFileError> {
+        let tmp = tmp_name(&self.name);
+        match self.dir.stat_at(&tmp) {
+            Ok(_) => Err(KeyFileError::Leftover(sibling(&self.path, &tmp))),
+            Err(e) if e.is_not_found() => Ok(()),
+            Err(error) => Err(KeyFileError::Unsafe {
+                at: sibling(&self.path, &tmp),
+                error,
+            }),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -161,8 +182,10 @@ impl KeyFile {
 
     /// Lock the same KEK with `new` instead of `old` (design 2.1: only the wrapping changes, so
     /// the store, its keys and its records stay as they are). The file is replaced only if `old`
-    /// unlocks it, the new file unlocks with `new`, and the name still refers to the file that
-    /// was read.
+    /// unlocks it, the new file unlocks with `new`, and, right before the rename, the name still
+    /// refers to the file that was read (held open, see [`KeyFile`]) with the bytes that were read.
+    /// What another process of this account does between that check and the rename is not
+    /// covered (the same account is out of scope).
     pub fn change_passphrase(
         &self,
         old: &Passphrase,
@@ -171,17 +194,7 @@ impl KeyFile {
         let kek = self.kek(old)?;
         let bytes = seal_checked(&kek, new, &self.path)?;
         let tmp = NewFile::write(&self.dir, &self.name, &bytes, &self.path)?;
-        let still = match self.dir.stat_at(&self.name) {
-            Ok(m) => m.same_object(&self.meta),
-            Err(e) if e.is_not_found() => false,
-            Err(e) => {
-                return Err(KeyFileError::Unsafe {
-                    at: self.path.clone(),
-                    error: e,
-                });
-            }
-        };
-        if !still {
+        if !self.unchanged()? {
             return Err(KeyFileError::Changed(self.path.clone()));
         }
         tmp.rename_into_place(&self.dir, &self.name, true)
@@ -189,6 +202,37 @@ impl KeyFile {
                 at: self.path.clone(),
                 error: e,
             })
+    }
+
+    /// Whether the name still refers to the file that was read, and that file still holds the
+    /// bytes that were read: the same device and inode (meaningful because the file is held
+    /// open), and the same content when opened again by name, without following a link.
+    fn unchanged(&self) -> Result<bool, KeyFileError> {
+        let unsafe_file = |error: DirError| KeyFileError::Unsafe {
+            at: self.path.clone(),
+            error,
+        };
+        match self.dir.stat_at(&self.name) {
+            Ok(m) if m.same_object(&self.meta) => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.is_not_found() => return Ok(false),
+            Err(e) => return Err(unsafe_file(e)),
+        }
+        let mut file = match self.dir.open_file(&self.name, false) {
+            Ok(f) => f,
+            Err(e) if e.is_not_found() => return Ok(false),
+            Err(e) => return Err(unsafe_file(e)),
+        };
+        let io = |e| KeyFileError::Io(self.path.clone(), e);
+        if !Meta::of(&file).map_err(io)?.same_object(&self.meta) {
+            return Ok(false);
+        }
+        let mut now = Vec::with_capacity(FILE_LEN + 1);
+        (&mut file)
+            .take(FILE_LEN as u64 + 1)
+            .read_to_end(&mut now)
+            .map_err(io)?;
+        Ok(now.as_slice() == self.bytes.as_slice())
     }
 }
 

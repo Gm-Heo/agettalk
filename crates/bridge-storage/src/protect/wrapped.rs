@@ -63,12 +63,15 @@ impl KeyProtector for WrappedKek {
             return Err(ProtectError::Size);
         }
         let nonce = random_bytes::<NONCE_LEN>().map_err(|_| ProtectError::Random)?;
-        let mut out = Vec::with_capacity(HEADER_LEN + secret.len() + TAG_LEN);
+        let key = self.key()?;
+        // The secret is copied in before it is encrypted in place: wiped on drop if anything
+        // fails. The capacity covers the tag, so the buffer is never moved (which would leave an
+        // unwiped copy behind).
+        let mut out = Zeroizing::new(Vec::with_capacity(HEADER_LEN + secret.len() + TAG_LEN));
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&nonce);
         out.extend_from_slice(secret);
-        let tag = self
-            .key()?
+        let tag = key
             .seal_in_place_separate_tag(
                 Nonce::assume_unique_for_key(nonce),
                 Aad::from(aad(purpose)),
@@ -76,7 +79,8 @@ impl KeyProtector for WrappedKek {
             )
             .map_err(|_| ProtectError::Size)?;
         out.extend_from_slice(tag.as_ref());
-        Ok(out)
+        // Only ciphertext now; taken out, leaving an empty vector to the wipe.
+        Ok(std::mem::take(&mut *out))
     }
 
     fn unprotect(
