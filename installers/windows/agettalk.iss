@@ -51,6 +51,7 @@ WizardStyle=modern
 InfoBeforeFile=before-install-ko.txt
 InfoAfterFile=AFTER-INSTALL-ko.txt
 UninstallDisplayName=agettalk Bridge
+SetupIconFile={#Root}\assets\windows\agettalk.ico
 UninstallDisplayIcon={app}\agettalk-desktop.exe
 ; Never close the Bridge for the user: closing its console window is not a safe way to stop it
 ; (docs/RECOVERY.md). The [Code] section below refuses to go on while it runs instead.
