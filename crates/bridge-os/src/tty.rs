@@ -67,9 +67,14 @@ pub fn read_secret_from(tty: &File, prompt: &str, max_len: usize) -> Result<Secr
     })?;
     let mut quiet = saved;
     // No echo of the characters, but echo the final newline so the next output starts on a new
-    // line. Line editing (ICANON) and signals (ISIG) stay as they are.
+    // line. Line editing (ICANON) on, whatever the terminal was left in, so the kernel hands over
+    // whole lines and erase/kill work; Enter (CR) arrives as NL (ICRNL; INLCR and IGNCR off, which
+    // would turn NL into CR or drop CR, so a line might never end). Signals (ISIG) stay as they
+    // are.
     quiet.c_lflag &= !(libc::ECHO | libc::ECHOE | libc::ECHOK);
-    quiet.c_lflag |= libc::ECHONL;
+    quiet.c_lflag |= libc::ECHONL | libc::ICANON;
+    quiet.c_iflag |= libc::ICRNL;
+    quiet.c_iflag &= !(libc::INLCR | libc::IGNCR);
     // TCSAFLUSH: drop anything typed before the prompt, so it cannot end up in the secret.
     set_attr(tty, libc::TCSAFLUSH, &quiet)?;
     let restore = Restore { tty, saved };
@@ -80,7 +85,9 @@ pub fn read_secret_from(tty: &File, prompt: &str, max_len: usize) -> Result<Secr
     r
 }
 
-/// Puts the saved settings back, also when reading fails.
+/// Puts the saved settings back, also when reading fails. TCSAFLUSH: input typed after the line
+/// (or the rest of a line that was too long) is dropped rather than echoed by the restored
+/// settings or read by the next program as a command.
 struct Restore<'a> {
     tty: &'a File,
     saved: libc::termios,
@@ -88,7 +95,7 @@ struct Restore<'a> {
 
 impl Drop for Restore<'_> {
     fn drop(&mut self) {
-        let _ = set_attr(self.tty, libc::TCSANOW, &self.saved);
+        let _ = set_attr(self.tty, libc::TCSAFLUSH, &self.saved);
     }
 }
 

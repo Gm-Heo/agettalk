@@ -75,3 +75,4 @@
 - Bridge는 CLI가 승인 없이 수행하는 동작을 출력 감지로 차단할 수 없다.
 - 실제 OS 격리(AppContainer/sandbox-exec/컨테이너)가 탈출 테스트를 통과하기 전까지 "Restricted"/"Workspace" 라벨은 사용하지 않는다 — 현재 유일한 프로필 등급은 **Full Access (사용자 권한)** 와 **작업 폴더 지정** 이다.
 - 자동 마스킹은 불완전하며, SSD 상의 완전 삭제는 보장하지 않는다.
+- SQLCipher의 libtomcrypt provider는 프로세스마다 한 번 `rng_get_bytes`로 Fortuna를 seed하고, DB salt·페이지 IV·내부 mask를 여기서 얻는다. `rng_get_bytes`는 `/dev/urandom`, 그다음 `/dev/random`(Windows는 `CryptGenRandom`)을 쓰지만, **이를 열거나 읽지 못하면(chroot·sandbox에 `/dev`가 없음, descriptor 한도 초과 등) 알리지 않고 `clock()` 시간 흔들림으로 만든 약하고 일부 예측 가능한 값으로 대신한다.** 시스템 난수원이 정상이면 이 경로는 쓰이지 않는다. C 소스를 바꾸지 않으므로 끌 수 없다(`third_party/libsqlite3-sys/AGETTALK_PATCH.md`). 저장소 키 자체는 Rust의 OS 난수로 만든다.

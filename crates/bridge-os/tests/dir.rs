@@ -109,6 +109,28 @@ fn walk_refuses_writable_ancestors_of_our_own() {
     }
 }
 
+/// Folders on the way need only search permission; the last one is opened for reading.
+#[test]
+fn walk_passes_folders_it_may_not_read() {
+    let t = Temp::new("search-anc");
+    std::fs::create_dir_all(t.join("mid/inner/data")).unwrap();
+    for mode in [0o100, 0o300] {
+        chmod(&t.join("mid"), mode);
+        chmod(&t.join("mid/inner"), 0o100);
+        let d = walk(&t.join("mid/inner/data")).unwrap_or_else(|e| panic!("{mode:o}: {e}"));
+        assert_eq!(d.path(), t.join("mid/inner/data"));
+        // the end of the walk itself must be readable
+        let e = walk(&t.join("mid/inner")).unwrap_err();
+        assert_eq!(e.at, t.join("mid/inner"));
+        assert!(
+            matches!(&e.error, Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+            "{e}"
+        );
+    }
+    chmod(&t.join("mid/inner"), 0o700);
+    chmod(&t.join("mid"), 0o700);
+}
+
 #[test]
 fn private_rules_on_real_entries() {
     let t = Temp::new("entries");
@@ -176,6 +198,77 @@ fn private_rules_on_real_entries() {
     assert_eq!(names, ["file", "link", "store"]);
     // twice: the listing starts from the beginning each time
     assert_eq!(d.entries().unwrap().len(), 3);
+}
+
+/// Several threads list the same handle at once; each listing has its own read position, so none
+/// misses a name. Enough names that a listing takes several `getdents` calls.
+#[test]
+fn concurrent_listings_see_every_name() {
+    let t = Temp::new("list-many");
+    let d = walk(t.path()).unwrap();
+    let mut want: Vec<String> = (0..3000)
+        .map(|i| format!("entry-with-a-rather-long-name-to-fill-the-buffer-{i:05}"))
+        .collect();
+    for n in &want {
+        drop(d.create_file(os(n)).unwrap());
+    }
+    want.sort();
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                for _ in 0..10 {
+                    let mut got: Vec<String> = d
+                        .entries()
+                        .unwrap()
+                        .into_iter()
+                        .map(|n| n.into_string().unwrap())
+                        .collect();
+                    got.sort();
+                    assert!(
+                        got == want,
+                        "a listing saw {} of {} names",
+                        got.len(),
+                        want.len()
+                    );
+                }
+            });
+        }
+    });
+}
+
+/// A folder opened only to go through it: links and non-folders are refused as by `open_dir`,
+/// and the methods that need a readable handle still work.
+#[test]
+fn search_only_handles() {
+    let t = Temp::new("search");
+    let top = walk(t.path()).unwrap();
+    std::fs::create_dir(t.join("real")).unwrap();
+    std::fs::write(t.join("f"), b"x").unwrap();
+    symlink(t.join("real"), t.join("link")).unwrap();
+    assert!(matches!(top.open_dir_search(os("link")), Err(Error::Link)));
+    assert!(matches!(
+        top.open_dir_search(os("f")),
+        Err(Error::WrongKind {
+            expected: Kind::Dir,
+            found: Kind::File
+        })
+    ));
+    let d = top.open_dir_search(os("real")).unwrap();
+    assert!(
+        d.meta()
+            .unwrap()
+            .same_object(&top.stat_at(os("real")).unwrap())
+    );
+    drop(d.create_file(os("a")).unwrap());
+    d.create_dir(os("b")).unwrap();
+    let mut names = d.entries().unwrap();
+    names.sort();
+    assert_eq!(names, ["a", "b"]);
+    d.sync().unwrap();
+    d.rename_noreplace(os("a"), &d, os("c")).unwrap();
+    assert_eq!(d.locality().unwrap(), Locality::Local);
+    assert!(!d.has_extended_acl().unwrap());
+    drop(d.lock_file(os("l")).unwrap());
 }
 
 #[test]

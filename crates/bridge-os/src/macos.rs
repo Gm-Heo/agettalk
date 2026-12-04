@@ -56,14 +56,27 @@ pub(crate) fn has_extended_acl(fd: BorrowedFd<'_>) -> io::Result<bool> {
     // SAFETY: `acl` is a valid ACL; `entry` is writable. The entry points into `acl` and is not
     // used after `acl_free`.
     let rc = unsafe { ffi::acl_get_entry(acl, ffi::ACL_FIRST_ENTRY, &mut entry) };
+    // Read before `acl_free`, which may change errno.
+    let err = io::Error::last_os_error();
     // SAFETY: `acl` came from `acl_get_fd_np` and is freed exactly once.
     unsafe { ffi::acl_free(acl.cast()) };
-    // 0: there is a first entry. -1 (EINVAL): the list is empty.
-    Ok(rc == 0)
+    // 0: there is a first entry. -1 with EINVAL: the list is empty (`acl` is valid and
+    // ACL_FIRST_ENTRY is a valid entry id, so the empty list is the only EINVAL left). Anything
+    // else is an error, never "no ACL".
+    match rc {
+        0 => Ok(true),
+        -1 if err.raw_os_error() == Some(libc::EINVAL) => Ok(false),
+        -1 => Err(err),
+        other => Err(io::Error::other(format!(
+            "acl_get_entry: unexpected result {other}"
+        ))),
+    }
 }
 
 /// The per-user temporary folder (`confstr(_CS_DARWIN_USER_TEMP_DIR)`, under `/var/folders`,
-/// owned by the user, 0700). Without the trailing `/`.
+/// owned by the user, 0700), canonical: `/var` is a link to `/private/var`, and
+/// [`crate::Dir::open_checked`] refuses links, so the result is `/private/var/folders/...`.
+/// Without the trailing `/`.
 #[allow(unsafe_code)]
 pub fn user_temp_dir() -> io::Result<PathBuf> {
     let name = libc::_CS_DARWIN_USER_TEMP_DIR;
@@ -87,6 +100,7 @@ pub fn user_temp_dir() -> io::Result<PathBuf> {
             "confstr: user temporary folder is not absolute",
         ));
     }
-    // Rebuilt from its components: `.../T/` becomes `.../T`.
-    Ok(raw.components().collect())
+    // Links resolved (`/var` -> `/private/var`); the result has no trailing `/`. The walk that
+    // uses it checks every folder of the canonical path again.
+    std::fs::canonicalize(raw)
 }

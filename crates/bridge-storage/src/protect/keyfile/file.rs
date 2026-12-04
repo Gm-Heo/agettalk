@@ -239,17 +239,19 @@ impl<'a> NewFile<'a> {
         Ok(new)
     }
 
-    /// Rename into `name` in `dir` (replacing it or not) and flush the folder. An error after a
-    /// successful rename (the flush) is still an error: the caller cannot know which file is in
-    /// place.
+    /// Rename into `name` in `dir` (replacing it or not) and flush the folder. The data was
+    /// flushed by [`NewFile::write`] before. An error after a successful rename
+    /// ([`DirError::NotFlushed`]) is still an error: the new file is in place, but after a crash
+    /// either file could be there.
     fn rename_into_place(mut self, dir: &Dir, name: &OsStr, replace: bool) -> Result<(), DirError> {
         let r = if replace {
             self.dir.rename_replace(&self.name, dir, name)
         } else {
             self.dir.rename_noreplace(&self.name, dir, name)
         };
-        // Once the name is gone, `Drop` finds another file or none and leaves it.
-        self.placed = r.is_ok();
+        // Renamed (also when only the flush failed): `<name>.new` no longer names this file, and
+        // `Drop` has nothing to remove.
+        self.placed = matches!(r, Ok(()) | Err(DirError::NotFlushed(_)));
         r
     }
 }
@@ -367,10 +369,17 @@ fn walk(folder: &Path, me: u32, create: bool) -> Result<Option<Dir>, KeyFileErro
     let root = Path::new("/");
     let mut dir = Dir::open_checked(root, me).map_err(|e| unsafe_at(&e.at, e.error))?;
     let mut at = root.to_path_buf();
-    for part in folder.components().skip(1) {
-        let name = part.as_os_str();
+    let names: Vec<&OsStr> = folder.components().skip(1).map(|c| c.as_os_str()).collect();
+    for (i, &name) in names.iter().enumerate() {
         at.push(name);
-        let next = match dir.open_dir(name) {
+        // The folders on the way only need to be gone through (a root-owned 0711 `/home`); the
+        // key folder is opened for reading.
+        let opened = if i + 1 == names.len() {
+            dir.open_dir(name)
+        } else {
+            dir.open_dir_search(name)
+        };
+        let next = match opened {
             Ok(d) => d,
             Err(e) if e.is_not_found() && create => match dir.create_dir(name) {
                 Ok(d) => {

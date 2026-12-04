@@ -15,10 +15,21 @@ use common::{fixtures, me, os, other_uid};
 #[ignore = "needs the second-account fixtures of scripts/linux-check/Dockerfile"]
 fn root_owned_ancestors_are_fine() {
     let f = fixtures();
-    for p in ["root-0755/mine", "root-sticky/mine"] {
+    // root-0711: we may go through but not read it, like `/home` on some systems
+    for p in ["root-0755/mine", "root-sticky/mine", "root-0711/mine"] {
         let d = Dir::open_checked(&f.join(p), me()).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert_eq!(check_private_dir(&d.meta().unwrap(), me()), Ok(()), "{p}");
     }
+    // ...and the listing of the folder below it is ours to read
+    let d = Dir::open_checked(&f.join("root-0711/mine"), me()).unwrap();
+    assert!(d.entries().unwrap().is_empty());
+    // as the end of the walk it is opened for reading, which root does not allow us
+    let e = Dir::open_checked(&f.join("root-0711"), me()).unwrap_err();
+    assert_eq!(e.at, f.join("root-0711"));
+    assert!(
+        matches!(&e.error, Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+        "{e}"
+    );
 }
 
 /// Root's folders where others may write (and that are not sticky): the next name could be

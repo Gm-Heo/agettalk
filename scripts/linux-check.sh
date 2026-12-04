@@ -26,25 +26,29 @@ export MSYS_NO_PATHCONV=1
 rebuild=0
 if [[ "${1:-}" == "--rebuild" ]]; then rebuild=1; shift; fi
 
-# The image is rebuilt when the Dockerfile changed (its hash is kept in a label).
-want="$(sha256sum "$here/linux-check/Dockerfile" | cut -c1-64)"
+# The image is rebuilt when the Dockerfile changed (its hash is kept in a label). macOS has no
+# sha256sum; shasum -a 256 prints the same.
+if command -v sha256sum >/dev/null 2>&1; then hash=(sha256sum); else hash=(shasum -a 256); fi
+want="$("${hash[@]}" "$here/linux-check/Dockerfile" | cut -c1-64)"
 have="$(docker image inspect -f '{{index .Config.Labels "agettalk.dockerfile"}}' "$image" 2>/dev/null || true)"
 if [[ $rebuild == 1 || "$have" != "$want" ]]; then
   # No build context: the Dockerfile comes from stdin.
   docker build --label "agettalk.dockerfile=$want" -t "$image" - <"$here/linux-check/Dockerfile"
 fi
 
+# An empty array and an empty "$@" are expanded as ${a[@]+"${a[@]}"} and ${1+"$@"}: bash 3.2
+# (macOS) calls them unbound under set -u.
 interactive=()
 case "${1:-check}" in
   check)
     [[ $# -gt 0 ]] && shift
-    cmd=(cargo check --locked --workspace --exclude agettalk-desktop --all-targets "$@") ;;
+    cmd=(cargo check --locked --workspace --exclude agettalk-desktop --all-targets ${1+"$@"}) ;;
   test)
     shift
-    cmd=(cargo test --locked "$@") ;;
+    cmd=(cargo test --locked ${1+"$@"}) ;;
   cargo)
     shift
-    cmd=(cargo "$@") ;;
+    cmd=(cargo ${1+"$@"}) ;;
   shell)
     cmd=(bash); interactive=(-it) ;;
   -h | --help)
@@ -53,7 +57,7 @@ case "${1:-check}" in
     echo "unknown command: $1 (use check, test, cargo, shell)" >&2; exit 1 ;;
 esac
 
-exec docker run --rm "${interactive[@]}" --name "$container" \
+exec docker run --rm ${interactive[@]+"${interactive[@]}"} --name "$container" \
   --memory 2800m \
   -v "$repo:/src:ro" \
   -v agettalk-cargo-home:/cargo-home \

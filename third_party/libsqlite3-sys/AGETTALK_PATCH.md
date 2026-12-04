@@ -20,6 +20,16 @@ Changes:
 3. Removed files that this build does not use: everything in `sqlite3/` except
    `wasm32-wasi-vfs.c` (`build.rs` watches that file), and cargo's own metadata files.
 
+Known weakness of the libtomcrypt provider (not patched; recorded in docs/security/THREAT_MODEL.md
+section 4): SQLCipher seeds libtomcrypt's Fortuna once per process from `rng_get_bytes`
+(`libtomcrypt/prngs/rng_get_bytes.c`), and draws the database salt, every page IV and its
+internal masks from it. `rng_get_bytes` tries `/dev/urandom`, then `/dev/random` (Windows:
+`CryptGenRandom`), and when that source cannot be opened or read (no `/dev` in a chroot or
+sandbox, descriptor limit reached, `CryptAcquireContext` failure) it silently falls back to
+`_rng_ansic`, bits from `clock()` timing jitter, which is weak and partly predictable. SQLCipher
+does not tell the two apart. The fallback is not reachable while the system source works; there
+is no build switch to turn it off without changing C source.
+
 No C source was changed. SQLCipher, SQLite and libtomcrypt come from the crates.io package
 `sqlcipher-src` (exact version in this crate's `Cargo.toml`, checksum in the workspace
 `Cargo.lock`).

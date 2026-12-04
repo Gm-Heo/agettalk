@@ -22,14 +22,16 @@ RUN useradd --create-home --uid 1000 --shell /bin/bash agt \
  && chmod 0700 /work/tmp /work/agettalk-tests
 
 # Second-account fixtures for crates/bridge-os/tests/foreign.rs: only root can make entries that
-# another account owns, so they are made here. uid 1001 is the "other" account.
+# another account owns, so they are made here. uid 1001 is the "other" account. root-0711 is a
+# folder the tests may go through but not read, like /home on some systems.
 RUN useradd --no-create-home --uid 1001 --shell /usr/sbin/nologin agt2 \
  && f=/work/fixtures && mkdir -m 0755 $f && cd $f \
- && mkdir -m 0755 root-0755 root-sticky root-group-w root-other-w \
+ && mkdir -m 0755 root-0755 root-sticky root-group-w root-other-w root-0711 \
  && chmod 1777 root-sticky && chmod 0775 root-group-w && chmod 0777 root-other-w \
+ && chmod 0711 root-0711 \
  && mkdir -m 0755 foreign-0755 && mkdir -m 1777 foreign-sticky && mkdir -m 0700 foreign-private \
  && chown agt2:agt2 foreign-0755 foreign-sticky foreign-private \
- && for d in root-0755 root-sticky root-group-w root-other-w foreign-0755 foreign-sticky; do \
+ && for d in root-0755 root-sticky root-group-w root-other-w root-0711 foreign-0755 foreign-sticky; do \
       mkdir -m 0700 $d/mine && chown agt:agt $d/mine; done \
  && mkdir -m 0700 mine-mixed && cd mine-mixed \
  && install -m 0600 -o agt -g agt /dev/null mine-file \

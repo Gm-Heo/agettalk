@@ -14,7 +14,7 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -38,6 +38,11 @@ pub enum Error {
     Exists,
     #[error("{0}")]
     Unsafe(#[from] Violation),
+    /// A rename was done, but flushing a directory after it failed: the new name is in place
+    /// now, but whether it survives a crash or power loss is not known. Not the same as
+    /// [`Error::Io`] from a rename, which means nothing was renamed.
+    #[error("renamed, but flushing the folder failed: {0}")]
+    NotFlushed(io::Error),
     #[error("{0}")]
     Io(#[from] io::Error),
 }
@@ -82,6 +87,8 @@ pub enum Locality {
 pub struct Dir {
     fd: OwnedFd,
     path: PathBuf,
+    /// Opened with [`SEARCH_FLAGS`] ([`Dir::open_dir_search`]): only for going through.
+    search_only: bool,
 }
 
 impl AsFd for Dir {
@@ -109,12 +116,28 @@ pub enum LockError {
     /// Another open file description holds the lock (another instance).
     #[error("locked by another instance")]
     InUse,
+    /// The lock was taken, but by then the name no longer referred to the locked file (it was
+    /// removed or replaced meanwhile). The lock is let go: it would not keep out an instance that
+    /// opens the name now.
+    #[error("the lock file was removed or replaced while it was being locked")]
+    Replaced,
     #[error("{0}")]
     Other(#[from] Error),
 }
 
 const DIR_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY;
+/// A directory opened only to go through it: needs search (x) permission, not read (r), so a
+/// root-owned 0711 folder such as `/home` on some systems can be passed. The handle serves as the
+/// directory of `*at` calls and for `fstat`/`fstatfs`. Linux `O_PATH` (`O_DIRECTORY` and
+/// `O_NOFOLLOW` keep their meaning: a link is refused with `ENOTDIR`); macOS `O_SEARCH`
+/// (`O_EXEC | O_DIRECTORY`).
+#[cfg(target_os = "linux")]
+const SEARCH_FLAGS: libc::c_int =
+    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+#[cfg(target_os = "macos")]
+const SEARCH_FLAGS: libc::c_int =
+    libc::O_SEARCH | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY;
 /// `O_NONBLOCK`: opening a FIFO that was put in place of a file must not hang. It has no effect
 /// on regular files, and anything else is refused right after the open.
 const FILE_FLAGS: libc::c_int =
@@ -198,6 +221,10 @@ impl Dir {
     /// open handle. A symbolic link anywhere is refused, not followed: give the canonical path.
     ///
     /// `.` components are dropped by [`Path::components`]; `..` is refused.
+    ///
+    /// The folders on the way are opened only to go through them ([`Dir::open_dir_search`]), so
+    /// they need search permission, not read permission; only `path` itself is opened for
+    /// reading, like [`Dir::open_dir`].
     pub fn open_checked(path: &Path, me: u32) -> Result<Dir, WalkError> {
         let fail = |at: &Path, error: Error| WalkError {
             at: at.to_path_buf(),
@@ -209,19 +236,27 @@ impl Dir {
         {
             return Err(fail(path, Error::BadPath));
         }
+        let names: Vec<&OsStr> = parts.map(|c| c.as_os_str()).collect();
         let mut at = PathBuf::from("/");
         // The directory argument is ignored for an absolute name.
-        let fd =
-            openat_raw(libc::AT_FDCWD, c"/", DIR_FLAGS).map_err(|e| fail(&at, Error::Io(e)))?;
+        let search_only = !names.is_empty();
+        let flags = if search_only { SEARCH_FLAGS } else { DIR_FLAGS };
+        let fd = openat_raw(libc::AT_FDCWD, c"/", flags).map_err(|e| fail(&at, Error::Io(e)))?;
         let mut dir = Dir {
             fd,
             path: at.clone(),
+            search_only,
         };
         dir.check_ancestor(me).map_err(|e| fail(&at, e))?;
-        for part in parts {
-            let name = part.as_os_str();
+        for (i, name) in names.iter().enumerate() {
             at.push(name);
-            dir = dir.open_dir(name).map_err(|e| fail(&at, e))?;
+            let last = i + 1 == names.len();
+            dir = if last {
+                dir.open_dir(name)
+            } else {
+                dir.open_dir_search(name)
+            }
+            .map_err(|e| fail(&at, e))?;
             dir.check_ancestor(me).map_err(|e| fail(&at, e))?;
         }
         Ok(dir)
@@ -246,17 +281,48 @@ impl Dir {
     /// Open the subdirectory `name` without following a link. Checks nothing about its owner or
     /// mode.
     pub fn open_dir(&self, name: &OsStr) -> Result<Dir, Error> {
+        self.open_dir_with(name, DIR_FLAGS)
+    }
+
+    /// Open the subdirectory `name` only to go through it, without following a link: needs
+    /// search (x) permission on it, not read (r). Checks nothing about its owner or mode.
+    ///
+    /// The handle works as the directory of every `*at` method here and for [`Dir::meta`] and
+    /// [`Dir::locality`]. [`Dir::entries`], [`Dir::sync`] and [`Dir::has_extended_acl`] open
+    /// the folder again for reading (`openat(".")`) and so need read permission. Calls that need
+    /// a readable descriptor on [`AsFd::as_fd`] itself (`fchmod`, `fsync`, `getdents`) fail on
+    /// Linux with `EBADF`.
+    ///
+    /// macOS: `O_SEARCH`; a system that does not know the flag opens for reading instead, which
+    /// then needs read permission as before.
+    pub fn open_dir_search(&self, name: &OsStr) -> Result<Dir, Error> {
+        self.open_dir_with(name, SEARCH_FLAGS)
+    }
+
+    fn open_dir_with(&self, name: &OsStr, flags: libc::c_int) -> Result<Dir, Error> {
         let c = name_of(name)?;
-        let fd = openat(self.as_fd(), &c, DIR_FLAGS)
+        let fd = openat(self.as_fd(), &c, flags)
             .map_err(|e| classify_open_error(self.as_fd(), &c, e))?;
         Ok(Dir {
             fd,
             path: self.path.join(name),
+            search_only: flags == SEARCH_FLAGS,
         })
     }
 
-    /// Create the subdirectory `name` with mode 0700 (set exactly, whatever the umask) and open
-    /// it. [`Error::Exists`] if the name exists in any form, a link included.
+    /// This folder opened again for reading: a new open file description with its own read
+    /// position. Needs read permission.
+    fn reopen(&self) -> io::Result<OwnedFd> {
+        openat(self.as_fd(), c".", DIR_FLAGS)
+    }
+
+    /// Create the subdirectory `name` with mode 0700 and open it. [`Error::Exists`] if the name
+    /// exists in any form, a link included.
+    ///
+    /// The mode is set exactly after the open, so a umask that removes group, other, or the
+    /// owner's write or search bits does not matter. A umask that removes the owner's read bit
+    /// (0400) does: the folder is made, but the open fails with `PermissionDenied` and the empty
+    /// folder stays.
     #[allow(unsafe_code)]
     pub fn create_dir(&self, name: &OsStr) -> Result<Dir, Error> {
         let c = name_of(name)?;
@@ -328,21 +394,22 @@ impl Dir {
         Ok(fstatat_nofollow(self.as_fd(), &c)?)
     }
 
-    /// The names in this directory, without `.` and `..`, in no particular order.
+    /// The names in this directory, without `.` and `..`, in no particular order. Several
+    /// threads may list the same handle at once: each listing has its own read position.
     #[allow(unsafe_code)]
     pub fn entries(&self) -> Result<Vec<OsString>, Error> {
-        // A duplicate, because `closedir` closes the descriptor it was given.
-        let dup = retry(|| {
-            // SAFETY: plain call on a valid descriptor.
-            check(unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })
-        })?;
-        // SAFETY: `dup` is a valid directory descriptor that nothing else owns; on success the
+        // A new open file description, not a duplicate of `self.fd`: a duplicate would share the
+        // read position, so two listings at once would each miss names (and macOS `fdopendir`
+        // may start from where the last listing stopped). Also needed because `closedir` closes
+        // the descriptor it was given.
+        let own = self.reopen()?.into_raw_fd();
+        // SAFETY: `own` is a valid directory descriptor that nothing else owns; on success the
         // stream owns it.
-        let stream = unsafe { libc::fdopendir(dup) };
+        let stream = unsafe { libc::fdopendir(own) };
         if stream.is_null() {
             let e = io::Error::last_os_error();
-            // SAFETY: `fdopendir` failed, so `dup` is still ours to close.
-            drop(unsafe { OwnedFd::from_raw_fd(dup) });
+            // SAFETY: `fdopendir` failed, so `own` is still ours to close.
+            drop(unsafe { OwnedFd::from_raw_fd(own) });
             return Err(e.into());
         }
         struct Stream(*mut libc::DIR);
@@ -353,9 +420,6 @@ impl Dir {
             }
         }
         let stream = Stream(stream);
-        // The duplicate shares the read position with `self.fd`: start from the beginning.
-        // SAFETY: valid, open stream.
-        unsafe { libc::rewinddir(stream.0) };
         let mut names = Vec::new();
         loop {
             clear_errno();
@@ -370,7 +434,11 @@ impl Dir {
             }
             // SAFETY: a non-null entry from `readdir` holds a NUL-terminated name and stays valid
             // until the next `readdir` or `closedir` on this stream; the bytes are copied first.
-            let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+            // `&raw const` takes the address of `d_name` without making a reference to the whole
+            // declared array, which the C library may not have filled (names are often shorter
+            // than the array, and Linux entries may even end before its end).
+            let name = unsafe { CStr::from_ptr((&raw const (*ent).d_name).cast::<libc::c_char>()) }
+                .to_bytes();
             if name != b"." && name != b".." {
                 names.push(OsStr::from_bytes(name).to_os_string());
             }
@@ -379,17 +447,29 @@ impl Dir {
     }
 
     /// Flush this directory's entries to disk (after a create or rename in it). On macOS with
-    /// `F_FULLFSYNC`, which also empties the drive's cache, like `File::sync_all` does there.
+    /// `F_FULLFSYNC`, which also empties the drive's cache, like `File::sync_all` does there; only
+    /// where the file system does not support that (`ENOTSUP`, `EINVAL`, `ENOTTY`) with an
+    /// ordinary `fsync`. Any other error is returned.
     #[allow(unsafe_code)]
     pub fn sync(&self) -> io::Result<()> {
-        let fd = self.fd.as_raw_fd();
+        let reopened = if self.search_only {
+            Some(self.reopen()?)
+        } else {
+            None
+        };
+        let fd = reopened.as_ref().unwrap_or(&self.fd).as_raw_fd();
         #[cfg(target_os = "macos")]
         {
             // SAFETY: plain call on a valid descriptor.
-            if retry(|| check(unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) })).is_ok() {
-                return Ok(());
+            match retry(|| check(unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) })) {
+                Ok(_) => return Ok(()),
+                // Not supported by this file system: an ordinary fsync is the best there is.
+                Err(e)
+                    if [libc::ENOTSUP, libc::EINVAL, libc::ENOTTY]
+                        .iter()
+                        .any(|&code| errno_is(&e, code)) => {}
+                Err(e) => return Err(e),
             }
-            // Not supported by this file system: an ordinary fsync is the best there is.
         }
         // SAFETY: plain call on a valid descriptor.
         retry(|| check(unsafe { libc::fsync(fd) })).map(drop)
@@ -400,18 +480,30 @@ impl Dir {
     /// for directories too, also onto an empty directory that a plain `rename` would replace).
     /// [`Error::Exists`] leaves both names untouched. A file system without this support fails
     /// with an error; there is no non-atomic fallback. Both directories are flushed afterwards.
+    ///
+    /// Errors: see [`Dir::rename_replace`].
     pub fn rename_noreplace(&self, from: &OsStr, to_dir: &Dir, to: &OsStr) -> Result<(), Error> {
         self.rename(from, to_dir, to, false)
     }
 
     /// Rename `from` to `to` in `to_dir`, atomically replacing a file `to` (a reader sees the old
     /// or the new file, never neither). Both directories are flushed afterwards.
+    ///
+    /// Only the directories are flushed, not the file: **flush the file's data first**
+    /// (`File::sync_all`), or after a crash the new name may refer to an empty or partly written
+    /// file.
+    ///
+    /// Errors: [`Error::NotFlushed`] means the rename was done and only the flush after it
+    /// failed (the new name is in place, but may not survive a crash). Any other error means
+    /// nothing was renamed.
     pub fn rename_replace(&self, from: &OsStr, to_dir: &Dir, to: &OsStr) -> Result<(), Error> {
         self.rename(from, to_dir, to, true)
     }
 
     fn rename(&self, from: &OsStr, to_dir: &Dir, to: &OsStr, replace: bool) -> Result<(), Error> {
         let (from_c, to_c) = (name_of(from)?, name_of(to)?);
+        // Before the rename, so that every error after it is a flush error.
+        let same_dir = self.meta()?.same_object(&to_dir.meta()?);
         retry(|| rename_at(self.as_fd(), &from_c, to_dir.as_fd(), &to_c, replace)).map_err(
             |e| {
                 if !replace && errno_is(&e, libc::EEXIST) {
@@ -421,9 +513,9 @@ impl Dir {
                 }
             },
         )?;
-        to_dir.sync()?;
-        if !self.meta()?.same_object(&to_dir.meta()?) {
-            self.sync()?;
+        to_dir.sync().map_err(Error::NotFlushed)?;
+        if !same_dir {
+            self.sync().map_err(Error::NotFlushed)?;
         }
         Ok(())
     }
@@ -432,8 +524,17 @@ impl Dir {
     /// without following a link, and take an exclusive `flock` without waiting (design 2.2
     /// "단일 인스턴스"). The lock belongs to this open file description: another open of the same
     /// file, in this process or another, gets [`LockError::InUse`].
-    #[allow(unsafe_code)]
+    ///
+    /// After the lock is taken, the name must still refer to the locked file
+    /// ([`LockError::Replaced`] if it was removed or replaced in between).
     pub fn lock_file(&self, name: &OsStr) -> Result<LockFile, LockError> {
+        self.lock_file_then(name, || {})
+    }
+
+    /// [`Dir::lock_file`], running `between` after the `flock` and before the name is checked
+    /// again (for tests).
+    #[allow(unsafe_code)]
+    fn lock_file_then(&self, name: &OsStr, between: impl FnOnce()) -> Result<LockFile, LockError> {
         let c = name_of(name)?;
         let file = match self.create_file_rw(&c) {
             Ok(f) => f,
@@ -449,7 +550,16 @@ impl Dir {
                 LockError::Other(e.into())
             });
         }
-        Ok(LockFile { file })
+        between();
+        // The file could have been removed or replaced between the open and the lock: then this
+        // lock is on a file that nobody else will open by this name.
+        let held = Meta::of(&file).map_err(Error::Io)?;
+        match self.stat_at(name) {
+            Ok(now) if now.same_object(&held) => Ok(LockFile { file }),
+            Ok(_) => Err(LockError::Replaced),
+            Err(e) if e.is_not_found() => Err(LockError::Replaced),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn create_file_rw(&self, c: &CStr) -> Result<File, Error> {
@@ -479,6 +589,10 @@ impl Dir {
     /// Whether an access control list grants something the mode bits don't show. See
     /// [`has_extended_acl`].
     pub fn has_extended_acl(&self) -> io::Result<bool> {
+        // An `O_SEARCH` handle is not opened for reading; the ACL call gets a readable one.
+        if self.search_only && cfg!(target_os = "macos") {
+            return has_extended_acl(&self.reopen()?);
+        }
         has_extended_acl(self)
     }
 }
@@ -538,7 +652,8 @@ fn rename_at(
 }
 
 /// Linux network and user-space file systems by `statfs` `f_type` (design 2.2 lists NFS, CIFS,
-/// SMB2, 9P and FUSE; the older SMB and the other network file systems are added). `None` means
+/// SMB2, 9P and FUSE; the older SMB, the other network file systems, the cluster file systems on
+/// shared disks (Lustre, GFS2, OCFS2) and VirtualBox shared folders are added). `None` means
 /// local.
 pub fn remote_fs_name(magic: u64) -> Option<&'static str> {
     Some(match magic {
@@ -553,6 +668,10 @@ pub fn remote_fs_name(magic: u64) -> Option<&'static str> {
         0x00c3_6400 => "ceph",
         0x7375_7245 => "coda",
         0x0000_564c => "ncp",
+        0x0bd0_0bd0 => "lustre",
+        0x0116_1970 => "gfs2",
+        0x7461_636f => "ocfs2",
+        0x786f_4256 => "vboxsf",
         _ => return None,
     })
 }
@@ -614,7 +733,53 @@ pub fn has_extended_acl(handle: &impl AsFd) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::remote_fs_name;
+    use super::{Dir, LockError, remote_fs_name};
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    /// A fresh 0700 folder under the canonical temporary folder, removed on drop.
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn temp(tag: &str) -> Temp {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let p = base.join(format!("bridge-os-unit-{tag}-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Temp(p)
+    }
+
+    /// The name is checked again after the `flock`: a lock on a file that was replaced or removed
+    /// in the meantime is let go, never reported as held.
+    #[test]
+    fn lock_file_refuses_a_name_changed_while_locking() {
+        let t = temp("lock-swap");
+        let d = Dir::open_checked(&t.0, crate::ids::current_uid()).unwrap();
+        let name = OsStr::new("bridge.lock");
+        let lock = t.0.join(name);
+
+        // replaced by another file
+        let r = d.lock_file_then(name, || {
+            std::fs::write(t.0.join("other"), b"").unwrap();
+            std::fs::rename(t.0.join("other"), &lock).unwrap();
+        });
+        assert!(matches!(r, Err(LockError::Replaced)), "{r:?}");
+        // the replacement is not locked by the failed attempt
+        drop(d.lock_file(name).unwrap());
+
+        // removed
+        let r = d.lock_file_then(name, || std::fs::remove_file(&lock).unwrap());
+        assert!(matches!(r, Err(LockError::Replaced)), "{r:?}");
+
+        // left alone: locked, and the name is the locked file
+        let held = d.lock_file_then(name, || {}).unwrap();
+        let m = crate::Meta::of(held.file()).unwrap();
+        assert!(m.same_object(&d.stat_at(name).unwrap()));
+    }
 
     #[test]
     fn remote_magics() {
@@ -624,6 +789,10 @@ mod tests {
             (0xfe53_4d42, "smb2"),
             (0x0102_1997, "9p"),
             (0x6573_5546, "fuse"),
+            (0x0bd0_0bd0, "lustre"),
+            (0x0116_1970, "gfs2"),
+            (0x7461_636f, "ocfs2"),
+            (0x786f_4256, "vboxsf"),
         ] {
             assert_eq!(remote_fs_name(magic), Some(name));
         }

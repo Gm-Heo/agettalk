@@ -21,7 +21,7 @@ fn try_lock(p: &Path) -> &'static str {
     match dir(p).lock_file(os(LOCK)) {
         Ok(_) => "locked",
         Err(LockError::InUse) => "in-use",
-        Err(LockError::Other(e)) => panic!("lock failed: {e}"),
+        Err(e @ (LockError::Other(_) | LockError::Replaced)) => panic!("lock failed: {e}"),
     }
 }
 

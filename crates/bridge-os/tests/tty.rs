@@ -121,6 +121,33 @@ fn too_long_input_is_refused_and_discarded() {
     assert_ne!(lflag(&slave) & libc::ECHO, 0);
 }
 
+/// A terminal left in raw-like mode (no line editing, CR not mapped): the prompt still reads a
+/// whole line ended by Enter (CR), and the settings are put back afterwards.
+#[test]
+fn raw_terminal_still_reads_a_line() {
+    let (mut master, slave) = open_pty();
+    // SAFETY: valid descriptor and a termios filled by `tcgetattr`.
+    unsafe {
+        let mut t = MaybeUninit::<libc::termios>::uninit();
+        assert_eq!(libc::tcgetattr(slave.as_raw_fd(), t.as_mut_ptr()), 0);
+        let mut t = t.assume_init();
+        t.c_lflag &= !libc::ICANON;
+        t.c_iflag &= !libc::ICRNL;
+        t.c_iflag |= libc::IGNCR;
+        assert_eq!(libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &t), 0);
+    }
+    let reader = std::thread::spawn(move || {
+        let r = read_secret_from(&slave, "P: ", 64);
+        (r, slave)
+    });
+    read_until(&mut master, "P: ");
+    master.write_all(b"pass word\x7fd\r").unwrap();
+    let (r, slave) = reader.join().unwrap();
+    // line editing is on: DEL (the erase character) removed the 'd' that was then typed again
+    assert_eq!(r.unwrap().as_bytes(), b"pass word");
+    assert_eq!(lflag(&slave) & libc::ICANON, 0, "settings restored");
+}
+
 #[test]
 fn not_a_terminal() {
     let p = std::env::temp_dir().join(format!("bridge-os-tty-{}", std::process::id()));
