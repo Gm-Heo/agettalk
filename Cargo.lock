@@ -731,6 +731,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge-os"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "bridge-protocol"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,20 @@
+[package]
+name = "bridge-os"
+description = "AGETTALK Unix system calls (Linux, macOS): checked directory walk, locks, durable renames, TTY input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+# No C build dependency on purpose (docs/design/unix-bridge.md "새 crate crates/bridge-os"): the
+# crate can be checked for aarch64-apple-darwin in the Linux container without an Apple SDK.
+# On Windows the crate is empty and has no dependencies.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "=0.2.191"
+thiserror.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

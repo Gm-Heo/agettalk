@@ -1,0 +1,139 @@
+//! Reading a secret (a passphrase) from the terminal without echo (design 2.1, "termios").
+//!
+//! Limitation: if the process is killed while the prompt waits (Ctrl-C, `SIGTERM`), the terminal
+//! stays without echo until `stty sane`/`reset`. Restoring it from a signal handler is left to the
+//! daemon's signal handling (design S7).
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::sys::{check, retry};
+
+/// Secret bytes, wiped from memory on drop. `Debug` shows only the length.
+pub struct Secret(Zeroizing<Vec<u8>>);
+
+impl Secret {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Secret({} bytes)", self.0.len())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TtyError {
+    /// No controlling terminal (a service, a pipe), or the handle is not a terminal.
+    #[error("no terminal to read from")]
+    NoTerminal,
+    /// The line was longer than allowed. The rest of the line was read and discarded.
+    #[error("input too long")]
+    TooLong,
+    /// End of input before a complete line.
+    #[error("input ended before a complete line")]
+    Ended,
+    #[error("{0}")]
+    Io(#[from] io::Error),
+}
+
+/// Write `prompt` to the controlling terminal (`/dev/tty`, not stdin/stdout, which may be
+/// redirected) and read one line without echo. At most `max_len` bytes, without the line end.
+pub fn read_secret(prompt: &str, max_len: usize) -> Result<Secret, TtyError> {
+    let tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open("/dev/tty")
+        .map_err(|_| TtyError::NoTerminal)?;
+    read_secret_from(&tty, prompt, max_len)
+}
+
+/// [`read_secret`] on a given terminal handle (opened for reading and writing).
+pub fn read_secret_from(tty: &File, prompt: &str, max_len: usize) -> Result<Secret, TtyError> {
+    let saved = get_attr(tty).map_err(|e| {
+        if crate::sys::errno_is(&e, libc::ENOTTY) {
+            TtyError::NoTerminal
+        } else {
+            TtyError::Io(e)
+        }
+    })?;
+    let mut quiet = saved;
+    // No echo of the characters, but echo the final newline so the next output starts on a new
+    // line. Line editing (ICANON) and signals (ISIG) stay as they are.
+    quiet.c_lflag &= !(libc::ECHO | libc::ECHOE | libc::ECHOK);
+    quiet.c_lflag |= libc::ECHONL;
+    // TCSAFLUSH: drop anything typed before the prompt, so it cannot end up in the secret.
+    set_attr(tty, libc::TCSAFLUSH, &quiet)?;
+    let restore = Restore { tty, saved };
+    (&*restore.tty).write_all(prompt.as_bytes())?;
+    (&*restore.tty).flush()?;
+    let r = read_line(restore.tty, max_len);
+    drop(restore);
+    r
+}
+
+/// Puts the saved settings back, also when reading fails.
+struct Restore<'a> {
+    tty: &'a File,
+    saved: libc::termios,
+}
+
+impl Drop for Restore<'_> {
+    fn drop(&mut self) {
+        let _ = set_attr(self.tty, libc::TCSANOW, &self.saved);
+    }
+}
+
+fn read_line(mut tty: &File, max_len: usize) -> Result<Secret, TtyError> {
+    // Room for the whole line up front: the buffer never reallocates, so no copy of the secret
+    // is left behind in freed memory.
+    let mut line = Zeroizing::new(Vec::with_capacity(max_len.saturating_add(1)));
+    let mut too_long = false;
+    let mut byte = [0u8; 1];
+    loop {
+        let n = retry(|| tty.read(&mut byte))?;
+        if n == 0 {
+            byte.zeroize();
+            return Err(TtyError::Ended);
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        if line.len() < max_len.saturating_add(1) {
+            line.push(byte[0]);
+        } else {
+            too_long = true;
+        }
+    }
+    byte.zeroize();
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if too_long || line.len() > max_len {
+        return Err(TtyError::TooLong);
+    }
+    Ok(Secret(line))
+}
+
+#[allow(unsafe_code)]
+fn get_attr(tty: &File) -> io::Result<libc::termios> {
+    let mut t = MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: valid descriptor; `t` is writable memory of the size `tcgetattr` fills.
+    check(unsafe { libc::tcgetattr(tty.as_raw_fd(), t.as_mut_ptr()) })?;
+    // SAFETY: `tcgetattr` succeeded, so it filled the whole structure.
+    Ok(unsafe { t.assume_init() })
+}
+
+#[allow(unsafe_code)]
+fn set_attr(tty: &File, when: libc::c_int, t: &libc::termios) -> io::Result<()> {
+    // SAFETY: valid descriptor; `t` points to a complete `termios` from `tcgetattr`.
+    retry(|| check(unsafe { libc::tcsetattr(tty.as_raw_fd(), when, t) })).map(drop)
+}
