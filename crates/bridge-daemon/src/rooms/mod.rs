@@ -30,6 +30,7 @@
 //! Nothing here holds a password, passphrase or decrypted key. The SSH key blobs are the
 //! encrypted files as imported.
 
+pub mod ai;
 pub mod exec;
 pub(crate) mod files;
 pub(crate) mod live;

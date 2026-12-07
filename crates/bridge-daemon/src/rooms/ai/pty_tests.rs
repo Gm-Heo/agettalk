@@ -1,0 +1,263 @@
+//! The AI room core with real processes (Windows): the bridge-pty test fixture, copied into a
+//! temporary folder, measured and registered like an approved profile. Needs the fixture built
+//! (`cargo build -p bridge-pty --bin agettalk-pty-fixture`) and `TMP` on D: (`.work/env.sh`).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bridge_os::exe_identity::{self, HeldDir};
+use bridge_rooms::clock::SystemClock;
+use bridge_rooms::exec_profile::{
+    ApprovalPolicy, Converter, ExecAccess, ExecClass, ExecProfileRegistry, ExecProfileSpec,
+    ExecProfileState, FileId, PtySize, Readiness, ReapprovalReason,
+};
+use tokio::sync::mpsc;
+
+use super::*;
+
+const T: Duration = Duration::from_secs(20);
+const PROFILE: &str = "exec-fixture";
+
+struct Persist(AtomicUsize);
+
+impl RoomPersist for Persist {
+    fn persist_ai_room(&self, _record: &AiRoomRecord) -> Result<(), PersistError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A folder of its own under `TMP`, removed at the end.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The fixture in the profile's output folder (`target/debug`), an ancestor of this test binary.
+fn fixture() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    exe.ancestors()
+        .skip(1)
+        .map(|d| d.join("agettalk-pty-fixture.exe"))
+        .find(|f| f.is_file())
+        .expect("build the fixture first: cargo build -p bridge-pty --bin agettalk-pty-fixture")
+}
+
+fn scratch(tag: &str) -> Scratch {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let base = std::env::temp_dir();
+    let drive = base.to_string_lossy().to_ascii_uppercase();
+    assert!(
+        !drive.starts_with("C:") && !drive.starts_with(r"\\?\C:"),
+        "TMP must not be on C: (source .work/env.sh)"
+    );
+    let dir = base.join(format!(
+        "agettalk-ai-{tag}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("work")).unwrap();
+    Scratch(dir)
+}
+
+fn file_id(id: exe_identity::FileId) -> FileId {
+    match id {
+        exe_identity::FileId::Windows {
+            volume_serial,
+            file_id,
+        } => FileId::Windows {
+            volume_serial,
+            file_id,
+        },
+        exe_identity::FileId::Unix { dev, ino } => FileId::Unix { dev, ino },
+    }
+}
+
+/// The fixture copied and measured as the PC would register it.
+fn measured(s: &Scratch, args: &[&str]) -> ExecProfileSpec {
+    let exe = s.0.join("bin").join("agettalk-pty-fixture.exe");
+    std::fs::copy(fixture(), &exe).unwrap();
+    let snap = exe_identity::measure(&exe).unwrap().snapshot().clone();
+    let work = HeldDir::open(&s.0.join("work"))
+        .unwrap()
+        .canonical_path()
+        .to_string_lossy()
+        .into_owned();
+    ExecProfileSpec {
+        name: "Fixture".into(),
+        class: ExecClass::Cli,
+        requested_path: exe.to_string_lossy().into_owned(),
+        canonical_path: snap.canonical_path.to_string_lossy().into_owned(),
+        file_sha256: snap.sha256,
+        file_size: snap.size,
+        file_id: file_id(snap.file_id),
+        entry_files: vec![],
+        args: args.iter().map(|a| (*a).to_owned()).collect(),
+        resume_args: None,
+        cwd_choices: vec![work],
+        env_set: vec![],
+        env_pass: vec![],
+        access: ExecAccess::Workdir,
+        converter: Converter::Universal,
+        approval: ApprovalPolicy::default(),
+        readiness: Readiness::FirstOutput,
+        pty_default: PtySize::default(),
+    }
+}
+
+/// Rooms over a registry that holds `spec` as restored from the store (`approved`).
+fn rooms(spec: ExecProfileSpec) -> (AiRooms, Arc<Persist>) {
+    let mut registry = ExecProfileRegistry::new();
+    registry
+        .restore(PROFILE, spec, ExecProfileState::Approved, |_| false)
+        .unwrap();
+    let persist = Arc::new(Persist(AtomicUsize::new(0)));
+    let rooms = AiRooms::new(AiDeps {
+        clock: Arc::new(SystemClock),
+        launcher: Arc::new(PtyLauncher),
+        profiles: Arc::new(Mutex::new(registry)),
+        persist: persist.clone(),
+        limits: Arc::new(Mutex::new(AiLimits::new())),
+        env: bridge_environment(),
+    });
+    (rooms, persist)
+}
+
+fn req(room: &str) -> CreateRequest {
+    CreateRequest {
+        room_id: room.into(),
+        name: "fixture".into(),
+        profile_id: PROFILE.into(),
+        cwd_index: None,
+        device_id: "dev-a".into(),
+        counts: RoomCounts::default(),
+    }
+}
+
+async fn next_where(
+    rx: &mut mpsc::Receiver<AiEvent>,
+    mut f: impl FnMut(&AiEvent) -> bool,
+) -> AiEvent {
+    tokio::time::timeout(T, async {
+        loop {
+            let ev = rx.recv().await.expect("events open");
+            if f(&ev) {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("event in time")
+}
+
+fn output_has(s: &'static str) -> impl FnMut(&AiEvent) -> bool {
+    move |e| matches!(e, AiEvent::RawOutput { text, .. } if text.contains(s))
+}
+
+/// A real child: started after the identity check, text reaches it and its answer comes back,
+/// and its own end locks the room (SEC-PROC-03 path end to end, §4.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_real_cli_round_trip_then_its_end_locks_the_room() {
+    let s = scratch("rt");
+    let (rooms, persist) = rooms(measured(&s, &["echo-stdin"]));
+    let st = rooms.create_ai_room(req("r1")).unwrap();
+    let mut rx = st.events;
+    tokio::time::timeout(T, st.done)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(persist.0.load(Ordering::SeqCst), 1);
+    let h = st.handle;
+    next_where(&mut rx, output_has("ready")).await;
+    h.send_text("dev-a", "m1", "hello\x1b[201~").unwrap();
+    next_where(&mut rx, |e| {
+        matches!(
+            e,
+            AiEvent::MessageDelivery {
+                state: DeliveryState::Sent,
+                ..
+            }
+        )
+    })
+    .await;
+    next_where(&mut rx, output_has("got:hello[201~")).await;
+    h.send_text("dev-a", "m2", "quit").unwrap();
+    let ended = next_where(&mut rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
+    assert!(
+        matches!(
+            ended,
+            AiEvent::SessionEnded {
+                exit_code: Some(0),
+                reason: EndReason::Exited,
+                ..
+            }
+        ),
+        "{ended:?}"
+    );
+    assert_eq!(h.phase(), Phase::Ended);
+    assert_eq!(h.send_text("dev-a", "m3", "x"), Err(AiError::InputLocked));
+}
+
+/// `room.stop` ends a real child (ConPTY closed) and the room is `ended`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_real_cli_is_stopped() {
+    let s = scratch("stop");
+    let (rooms, _) = rooms(measured(&s, &["echo-stdin"]));
+    let st = rooms.create_ai_room(req("r1")).unwrap();
+    let mut rx = st.events;
+    tokio::time::timeout(T, st.done)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    st.handle.stop().unwrap();
+    let ended = next_where(&mut rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
+    assert!(matches!(
+        ended,
+        AiEvent::SessionEnded {
+            reason: EndReason::Killed,
+            ..
+        }
+    ));
+    next_where(&mut rx, |e| {
+        matches!(
+            e,
+            AiEvent::RoomState {
+                phase: Phase::Ended,
+                ..
+            }
+        )
+    })
+    .await;
+}
+
+/// SEC-PROF-02 and S6 required (b): the file changed after the approval; a profile restored as
+/// `approved` is refused before the spawn (no process, no input, no room).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sec_prof_02_a_changed_binary_is_refused_before_the_spawn() {
+    let s = scratch("changed");
+    let mut spec = measured(&s, &["echo-stdin"]);
+    // Same size, another hash: as if the file was rewritten after the approval.
+    spec.file_sha256[0] ^= 0xff;
+    let (rooms, persist) = rooms(spec);
+    let st = rooms.create_ai_room(req("r1")).unwrap();
+    let f = tokio::time::timeout(T, st.done)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (f.stage, f.code),
+        (Stage::Validating, FailCode::ExecIdentity)
+    );
+    assert_eq!(f.reasons, [ReapprovalReason::FileHashMismatch]);
+    assert_eq!(persist.0.load(Ordering::SeqCst), 0);
+    assert!(rooms.get("r1").is_none());
+}

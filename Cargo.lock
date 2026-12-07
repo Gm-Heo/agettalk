@@ -708,6 +708,7 @@ dependencies = [
  "bridge-daemon",
  "bridge-os",
  "bridge-protocol",
+ "bridge-pty",
  "bridge-remote",
  "bridge-rooms",
  "bridge-security",

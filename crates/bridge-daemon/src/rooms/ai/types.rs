@@ -1,0 +1,327 @@
+//! Events, errors and failure codes of an AI room (design §4.1, §6.2, PROTOCOL §11.2, §11.6).
+//!
+//! Only the minimal fields of slice S6. The wire form (JSON, `"v":1`, `seq`) is S7's; output
+//! assembly and deltas are S8's; approvals are S9's.
+
+use bridge_rooms::RoomError;
+use bridge_rooms::exec_profile::ReapprovalReason;
+
+/// `room.state.phase`. `draft` is not a phase: before validation the room does not exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Phase {
+    Validating,
+    Starting,
+    AwaitingReady,
+    Active,
+    Ended,
+    /// Loaded from the store after a Bridge restart; never started automatically (S6b).
+    Interrupted,
+    /// The first start failed: the room was never stored and is gone.
+    Failed,
+}
+
+impl Phase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Phase::Validating => "validating",
+            Phase::Starting => "starting",
+            Phase::AwaitingReady => "awaiting_ready",
+            Phase::Active => "active",
+            Phase::Ended => "ended",
+            Phase::Interrupted => "interrupted",
+            Phase::Failed => "failed",
+        }
+    }
+
+    /// A process exists or is being started for the room.
+    pub fn is_running(self) -> bool {
+        matches!(
+            self,
+            Phase::Validating | Phase::Starting | Phase::AwaitingReady | Phase::Active
+        )
+    }
+}
+
+/// Why a queued item did not reach the child (`message.delivery{failed, reason}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailReason {
+    /// The child ended (or was ended) before the item was written.
+    Exited,
+    /// The emergency lock invalidated the queue.
+    EmergencyLocked,
+    /// An earlier write timed out or failed: the queue was closed.
+    InputBlocked,
+}
+
+impl FailReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FailReason::Exited => "exited",
+            FailReason::EmergencyLocked => "emergency",
+            FailReason::InputBlocked => "input_blocked",
+        }
+    }
+}
+
+/// `message.delivery.state`. No state is ever sent twice for one item, and nothing is resent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryState {
+    Queued,
+    Sent,
+    Failed(FailReason),
+    /// The write timed out or failed part-way: some, all or none of it may have reached the
+    /// child. Never retried (SEC-PROC-08, SEC-APPR-10).
+    DeliveryUnknown,
+}
+
+impl DeliveryState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeliveryState::Queued => "queued",
+            DeliveryState::Sent => "sent",
+            DeliveryState::Failed(_) => "failed",
+            DeliveryState::DeliveryUnknown => "delivery_unknown",
+        }
+    }
+}
+
+/// `session.ended.reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndReason {
+    /// The child ended by itself.
+    Exited,
+    /// Ended by the Bridge: `room.stop`, or its profile changed (S6 required (a)).
+    Killed,
+    /// The Bridge is shutting down.
+    BridgeRestart,
+}
+
+impl EndReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EndReason::Exited => "exited",
+            EndReason::Killed => "killed",
+            EndReason::BridgeRestart => "bridge_restart",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityState {
+    Output,
+    /// Quiet is not "done" (design §6.1).
+    Quiet,
+}
+
+/// The lease as shown in `room.state`. The caller turns the device ID into `mine`/`holderName`
+/// per connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseView {
+    pub holder_device_id: String,
+    /// Wall time, Unix milliseconds (display only; the limit is enforced on the monotonic clock).
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenRow {
+    pub i: u16,
+    pub text: String,
+}
+
+/// What a room reports, in order, on its bounded channel ([`super::EVENT_CAPACITY`]). Every
+/// event comes from the room's actor thread. `RawOutput`, `ScreenSnapshot` and `RoomActivity`
+/// are dropped when the channel is full; the others wait for room in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiEvent {
+    RoomState {
+        room_id: String,
+        phase: Phase,
+        generation: u32,
+        input_locked: bool,
+        lease: Option<LeaseView>,
+    },
+    MessageDelivery {
+        room_id: String,
+        message_id: String,
+        state: DeliveryState,
+    },
+    /// Delivery of an interaction or approval reply (S9 maps it onto its own states).
+    InteractionDelivery {
+        room_id: String,
+        request_id: String,
+        state: DeliveryState,
+    },
+    SessionEnded {
+        room_id: String,
+        generation: u32,
+        exit_code: Option<u32>,
+        reason: EndReason,
+    },
+    RoomActivity {
+        room_id: String,
+        state: ActivityState,
+        since_ms: u64,
+    },
+    ScreenSnapshot {
+        room_id: String,
+        generation: u32,
+        rev: u64,
+        /// Changed rows only, except after [`super::AiRoomHandle::request_snapshot`] (all).
+        rows: Vec<ScreenRow>,
+        cursor: (u16, u16),
+        alt: bool,
+    },
+    /// Placeholder until S8: the sanitized text of the screen rows that one output chunk changed.
+    /// Never persisted, never parsed (CLI output is data).
+    RawOutput {
+        room_id: String,
+        generation: u32,
+        text: String,
+    },
+    /// The lease was taken over (`lease.lost` to the previous holder; audit by the caller).
+    LeaseLost {
+        room_id: String,
+        previous_holder: String,
+        by_device_id: String,
+    },
+}
+
+/// Refusal of a room command. Nothing was queued or changed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AiError {
+    /// The input queue is full (16 items or 256 KiB).
+    #[error("room busy")]
+    Busy,
+    /// Another device holds the lease.
+    #[error("lease held by another device")]
+    LeaseNotHeld { holder: String },
+    /// No input is accepted: not active, ended, or the input was blocked by a stuck write.
+    #[error("input locked")]
+    InputLocked,
+    #[error("emergency locked")]
+    EmergencyLocked,
+    /// Unknown key, a multi-line text in a shell room, a size out of range, a wrong generation.
+    #[error("invalid")]
+    Invalid,
+    #[error("too large")]
+    TooLarge,
+    #[error("room not found")]
+    NotFound,
+    /// The command does not fit the room's phase (start while running, ready when not waiting).
+    #[error("illegal state")]
+    IllegalState,
+}
+
+impl AiError {
+    /// Wire error code (PROTOCOL §7, §11.6).
+    pub fn code(&self) -> &'static str {
+        match self {
+            AiError::Busy => "room.busy",
+            AiError::LeaseNotHeld { .. } => "lease.not_held",
+            AiError::InputLocked => "room.input_locked",
+            AiError::EmergencyLocked => "emergency.locked",
+            AiError::Invalid => "proto.invalid",
+            AiError::TooLarge => "proto.too_large",
+            AiError::NotFound => "room.not_found",
+            AiError::IllegalState => "command.illegal_state",
+        }
+    }
+}
+
+/// `room.create.failed.stage` (PROTOCOL §11.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Draft,
+    Validating,
+    Starting,
+    Identity,
+    AwaitingReady,
+    Active,
+}
+
+impl Stage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stage::Draft => "draft",
+            Stage::Validating => "validating",
+            Stage::Starting => "starting",
+            Stage::Identity => "identity",
+            Stage::AwaitingReady => "awaiting_ready",
+            Stage::Active => "active",
+        }
+    }
+}
+
+/// `room.create.failed.code` (design §4.1 table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailCode {
+    RoomLimit,
+    EmergencyLocked,
+    /// `startable` refused: `profile.not_found`, `profile.reapproval_required`.
+    Profile(RoomError),
+    /// The profile is not usable as stored (environment names, argument list).
+    ProfileInvalid,
+    /// The profile changed (digest, state) while the room was starting.
+    ProfileChanged,
+    ExecIdentity,
+    ExecCwd,
+    /// Too many running AI processes, or too many starts per minute.
+    RateLimited,
+    SpawnFailed,
+    ExitedEarly,
+    ReadyTimeout,
+    /// The room record could not be stored (`RoomPersist`).
+    Store,
+    /// Stopped, revoked or shut down while starting.
+    Cancelled,
+    /// The caller's room ID is already in use.
+    Invalid,
+}
+
+impl FailCode {
+    pub fn code(self) -> &'static str {
+        match self {
+            FailCode::RoomLimit => "room.limit",
+            FailCode::EmergencyLocked => "emergency.locked",
+            FailCode::Profile(e) => e.code(),
+            FailCode::ProfileInvalid => "profile.invalid",
+            FailCode::ProfileChanged => "profile.changed",
+            FailCode::ExecIdentity => "exec.identity",
+            FailCode::ExecCwd => "exec.cwd",
+            FailCode::RateLimited => "rate.limited",
+            FailCode::SpawnFailed => "exec.spawn_failed",
+            FailCode::ExitedEarly => "exec.exited_early",
+            FailCode::ReadyTimeout => "room.ready_timeout",
+            FailCode::Store => "store.failed",
+            FailCode::Cancelled => "room.closed",
+            FailCode::Invalid => "proto.invalid",
+        }
+    }
+}
+
+/// `room.create.failed` (and a failed restart). The process, if any, was ended; nothing was
+/// stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateFailed {
+    pub stage: Stage,
+    pub code: FailCode,
+    /// `exec.spawn_failed{osCode}`.
+    pub os_code: Option<i32>,
+    /// `exec.exited_early{exitCode}`.
+    pub exit_code: Option<u32>,
+    /// What the identity check found (design §3.3): the caller marks the profile
+    /// `needs_reapproval` with these and audits `execIdentityMismatch` (S6b).
+    pub reasons: Vec<ReapprovalReason>,
+}
+
+impl CreateFailed {
+    pub fn new(stage: Stage, code: FailCode) -> Self {
+        Self {
+            stage,
+            code,
+            os_code: None,
+            exit_code: None,
+            reasons: Vec::new(),
+        }
+    }
+}
