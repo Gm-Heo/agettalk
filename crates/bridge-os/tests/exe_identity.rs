@@ -481,6 +481,8 @@ mod unix {
         let held = measure(&copy).unwrap();
         let child = spawn(held.canonical_path(), &["30"], cwd.canonical_path());
         verify_running(child.0.id(), &held, &cwd).unwrap();
+        // The change time has a coarse clock on some file systems: let one tick pass.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         // A mode change moves the change time (the content of a running file cannot be written:
         // ETXTBSY).
         chmod(&copy, 0o500);
