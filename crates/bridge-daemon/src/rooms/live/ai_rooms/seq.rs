@@ -287,6 +287,7 @@ pub(super) fn is_droppable(ev: &AiEvent) -> bool {
             | AiEvent::ScreenSnapshot { .. }
             | AiEvent::MessageDelta { .. }
             | AiEvent::OutputGap { .. }
+            | AiEvent::InteractionGap { .. }
     )
 }
 
@@ -817,6 +818,7 @@ impl AiLive {
                 room_id,
                 generation,
                 dropped_bytes,
+                message_ids,
             } => {
                 let p = json!({
                     "v": wire::EVENT_VERSION,
@@ -824,6 +826,21 @@ impl AiLive {
                     "generation": generation,
                     "reason": "output_limit",
                     "droppedBytes": dropped_bytes,
+                    "messageIds": message_ids,
+                });
+                (room_id, "stream.gap", p)
+            }
+            AiEvent::InteractionGap {
+                room_id,
+                generation,
+                dropped,
+            } => {
+                let p = json!({
+                    "v": wire::EVENT_VERSION,
+                    "roomId": room_id,
+                    "generation": generation,
+                    "reason": "interaction_limit",
+                    "droppedCount": dropped,
                 });
                 (room_id, "stream.gap", p)
             }
@@ -1048,7 +1065,8 @@ impl AiLive {
             AiEvent::RoomActivity { .. }
             | AiEvent::ScreenSnapshot { .. }
             | AiEvent::MessageDelta { .. }
-            | AiEvent::OutputGap { .. } => return None,
+            | AiEvent::OutputGap { .. }
+            | AiEvent::InteractionGap { .. } => return None,
         })
     }
 

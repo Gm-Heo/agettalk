@@ -1725,16 +1725,24 @@ async fn rows_after_a_secret_are_masked_until_the_next_enter() {
         "{seen:?}"
     );
     assert!(!output_texts(&seen).contains("hunter2"));
-    // The next Enter ends the masking; the masked row stays masked while it shows the same.
+    // The next Enter lets the masking end, once `SECRET_MASK_MIN` passed since the write; the
+    // masked row stays masked while it shows the same.
     l.h.send_key("a", "enter").unwrap();
     eventually(|| l.term.written().len() == 2).await;
+    r.clock.advance(SECRET_MASK_MIN - QUIET_AFTER);
     l.term.output(b"ok\r\n");
     next_where(&mut l.rx, snapshot_with("ok")).await;
+    l.h.request_snapshot();
+    let full = next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await;
+    let AiEvent::ScreenSnapshot { rows, .. } = &full else {
+        unreachable!()
+    };
+    assert!(rows[0].masked && rows[0].text.is_empty(), "{:?}", rows[0]);
     r.clock.advance(QUIET_AFTER);
     l.h.poke();
     let out = next_where(&mut l.rx, output_with("ok")).await;
     assert!(matches!(out, AiEvent::MessageOutput { masked: false, .. }));
-    // A secret with no Enter after it: masked for `SECRET_MASK_FOR` only.
+    // A secret with no Enter after it: masked for `SECRET_MASK_FOR` after its write only.
     l.h.send_text("a", "s2", "pw2", true).unwrap();
     next_where(&mut l.rx, delivery_of("s2")).await;
     r.clock.advance(SECRET_MASK_FOR);
@@ -1744,6 +1752,196 @@ async fn rows_after_a_secret_are_masked_until_the_next_enter() {
     l.h.poke();
     let out = next_where(&mut l.rx, output_with("later")).await;
     assert!(matches!(out, AiEvent::MessageOutput { masked: false, .. }));
+}
+
+/// M2: a message queued right behind a secret is written at once, but its Enter does not end
+/// the masking before `SECRET_MASK_MIN`: the echo the child shows after both is masked.
+#[tokio::test]
+async fn a_message_right_after_a_secret_does_not_end_the_masking() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    l.h.send_text("a", "s1", "hunter2", true).unwrap();
+    l.h.text("a", "m2", "next").unwrap();
+    next_where(&mut l.rx, delivery_of("m2")).await;
+    assert_eq!(
+        l.term.written(),
+        [b"hunter2\r".to_vec(), b"next\r".to_vec()]
+    );
+    // The child shows both only now.
+    l.term.output(b"hunter2\r\nnext\r\nresult\r\n");
+    next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await;
+    r.clock.advance(QUIET_AFTER);
+    l.h.poke();
+    let seen = until(&mut l.rx, |e| matches!(e, AiEvent::MessageOutput { .. })).await;
+    assert!(!format!("{seen:?}").contains("hunter2"), "{seen:?}");
+    assert!(matches!(
+        seen.last(),
+        Some(AiEvent::MessageOutput { masked: true, .. })
+    ));
+    // Past `SECRET_MASK_MIN` the Enter that came counts: the masking ends.
+    r.clock.advance(SECRET_MASK_MIN);
+    l.h.poke();
+    l.term.output(b"after\r\n> ");
+    let out = next_where(&mut l.rx, output_with("after")).await;
+    assert!(
+        matches!(out, AiEvent::MessageOutput { masked: false, .. }),
+        "{out:?}"
+    );
+}
+
+/// M1, M3: the echo of a secret is in no event at all: through more than 256 rows (the echo
+/// again among them), a resize, the end of the masking, a would-be prompt, a full-screen view and
+/// the end of the process (snapshots, deltas, blocks, the last screen, prompt excerpts).
+#[tokio::test]
+async fn a_secret_s_echo_is_in_no_event() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    l.h.send_text("a", "s1", "hunter2", true).unwrap();
+    let mut seen = until(&mut l.rx, delivery_of("s1")).await;
+    l.term.output(b"Password: hunter2\r\n");
+    seen.extend(until(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await);
+    for c in 0..4 {
+        let mut b = Vec::new();
+        for i in 0..80 {
+            b.extend_from_slice(format!("row {c}-{i}\r\n").as_bytes());
+        }
+        if c == 2 {
+            b.extend_from_slice(b"again hunter2\r\n");
+        }
+        r.clock.advance(SNAPSHOT_EVERY);
+        l.term.output(&b);
+        seen.extend(until(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await);
+    }
+    r.clock.advance(SNAPSHOT_EVERY);
+    l.term.output(b"pw: hunter2 ok? (y/n) ");
+    seen.extend(until(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await);
+    r.clock.advance(QUIET_AFTER);
+    l.h.poke();
+    seen.extend(until(&mut l.rx, |e| matches!(e, AiEvent::MessageOutput { .. })).await);
+    // A resize: every row that may show it stays masked (the full snapshot after it).
+    l.h.resize("a", 20, 50).unwrap();
+    seen.extend(
+        until(
+            &mut l.rx,
+            |e| matches!(e, AiEvent::ScreenSnapshot { rows, .. } if rows.len() == 20),
+        )
+        .await,
+    );
+    // The masking ends; a prompt shows up below: its region holds masked rows (no excerpt of
+    // them).
+    r.clock.advance(SECRET_MASK_FOR);
+    l.term.output(b"\r\nContinue? (y/n) ");
+    seen.extend(until(&mut l.rx, snapshot_with("Continue")).await);
+    r.clock.advance(DETECT_SETTLE);
+    l.h.poke();
+    seen.extend(drain_for(&mut l.rx, Duration::from_millis(100)).await);
+    // A full-screen view of it (while a second secret is answered), then the end.
+    l.h.send_text("a", "s2", "hunter2", true).unwrap();
+    seen.extend(until(&mut l.rx, delivery_of("s2")).await);
+    r.clock.advance(SNAPSHOT_EVERY);
+    l.term.output(b"\x1b[?1049h\x1b[Hview: hunter2");
+    seen.extend(until(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await);
+    l.term.exit(0);
+    seen.extend(until(&mut l.rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await);
+    let all = format!("{seen:?}");
+    assert!(!all.contains("hunter2"), "{all}");
+    assert!(
+        all.contains("Continue? (y/n)"),
+        "rows after the masking show"
+    );
+    assert!(seen.iter().any(|e| matches!(
+        e,
+        AiEvent::MessageOutput {
+            screen: true,
+            masked: true,
+            ..
+        }
+    )));
+}
+
+/// D3: an input uses the prompt shown up (stale at once); the same prompt asked again is a new
+/// request. A prompt that leaves the screen is stale at once, also while a spinner never lets
+/// the output be quiet.
+#[tokio::test]
+async fn prompts_are_used_up_by_input_and_go_stale_at_once() {
+    let detected = |e: &AiEvent| matches!(e, AiEvent::InteractionDetected { .. });
+    let id_of = |e: AiEvent| match e {
+        AiEvent::InteractionDetected { request_id, .. } => request_id,
+        _ => unreachable!(),
+    };
+    let stale_of = |id: String| move |e: &AiEvent| matches!(e, AiEvent::InteractionStale { request_id, .. } if *request_id == id);
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    l.term.output(b"Continue? (y/n) ");
+    next_where(&mut l.rx, snapshot_with("Continue")).await;
+    r.clock.advance(DETECT_SETTLE);
+    l.h.poke();
+    let first = id_of(next_where(&mut l.rx, detected).await);
+    l.h.text("a", "m1", "y").unwrap();
+    next_where(&mut l.rx, stale_of(first.clone())).await;
+    next_where(&mut l.rx, delivery_of("m1")).await;
+    // The very same prompt, on the same row.
+    r.clock.advance(SNAPSHOT_EVERY);
+    l.term.output(b"\r\x1b[2KContinue? (y/n) ");
+    next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await;
+    r.clock.advance(DETECT_SETTLE);
+    l.h.poke();
+    let second = id_of(next_where(&mut l.rx, detected).await);
+    assert_ne!(first, second);
+    // A spinner replaces it and keeps going (no quiet, the clock does not move): stale anyway.
+    l.term.output("\r\x1b[2K⠋ working".as_bytes());
+    l.term.output("\r\x1b[2K⠙ working".as_bytes());
+    next_where(&mut l.rx, stale_of(second)).await;
+    assert_eq!(
+        l.term.written(),
+        [b"y\r".to_vec()],
+        "nothing written for a prompt"
+    );
+}
+
+/// D4: a room reports at most `INTERACTIONS_PER_MIN` prompts a minute; past it a prompt is not
+/// reported (`InteractionGap`), never stale, never written for.
+#[tokio::test]
+async fn prompts_over_the_room_s_limit_are_a_gap() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    let (mut detected, mut dropped) = (0u64, 0u64);
+    let mut ids = std::collections::BTreeSet::new();
+    let mut stale = Vec::new();
+    for i in 0..16 {
+        r.clock.advance(SNAPSHOT_EVERY);
+        l.term
+            .output(format!("\r\nQuestion {i}? (y/n) ").as_bytes());
+        next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await;
+        r.clock.advance(DETECT_SETTLE);
+        l.h.poke();
+        let seen = until(&mut l.rx, |e| {
+            matches!(
+                e,
+                AiEvent::InteractionDetected { .. } | AiEvent::InteractionGap { .. }
+            )
+        })
+        .await;
+        for e in &seen {
+            match e {
+                AiEvent::InteractionDetected { request_id, .. } => {
+                    detected += 1;
+                    ids.insert(request_id.clone());
+                }
+                AiEvent::InteractionGap { dropped: n, .. } => dropped += n,
+                AiEvent::InteractionStale { request_id, .. } => stale.push(request_id.clone()),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(detected + dropped, 16);
+    assert!(
+        dropped >= 2 && detected >= INTERACTIONS_PER_MIN,
+        "{detected} {dropped}"
+    );
+    // Only reported ones go stale.
+    assert!(!stale.is_empty() && stale.iter().all(|s| ids.contains(s)));
+    assert!(l.term.written().is_empty());
 }
 
 /// S8: output becomes deltas and closed blocks; the echo of a (non-secret) message is left out,
@@ -1828,11 +2026,9 @@ async fn output_blocks_echo_and_prompt_candidates() {
     );
     // Nothing was written because of it.
     assert_eq!(l.term.written().len(), 1);
-    // It leaves the screen: stale.
+    // It leaves the screen: stale at once (D3: no quiet needed, it may come before the
+    // snapshot).
     l.term.output(b"\r\x1b[2Kdone\r\n");
-    next_where(&mut l.rx, snapshot_with("done")).await;
-    r.clock.advance(DETECT_SETTLE);
-    l.h.poke();
     let id = request_id.clone();
     next_where(
         &mut l.rx,
@@ -1858,8 +2054,15 @@ async fn output_over_the_limit_is_a_gap() {
         .await
         {
             AiEvent::MessageOutput { .. } => stored += 1,
-            AiEvent::OutputGap { dropped_bytes, .. } => {
+            AiEvent::OutputGap {
+                dropped_bytes,
+                message_ids,
+                ..
+            } => {
                 assert!(dropped_bytes > 0);
+                // A3: the block not stored is named (its deltas are dropped by the client).
+                assert_eq!(message_ids.len(), 1, "{message_ids:?}");
+                assert!(message_ids[0].starts_with("out-"));
                 dropped += 1;
             }
             _ => unreachable!(),

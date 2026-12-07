@@ -11,20 +11,37 @@
 //!   ends. A block holds at most [`MAX_BLOCK_BYTES`]; what does not fit opens the next block.
 //! * **screen**: the alternate screen is on, or one row other than the cursor's was redrawn more
 //!   than [`REDRAW_LIMIT`] times within [`REDRAW_WINDOW`] (a TUI). No messages are made (the
-//!   caller's `screen.snapshot` carries the screen). It ends when neither holds for
-//!   [`SCREEN_LEAVE_AFTER`]; then the last screen becomes one block (`screen: true`) and line
-//!   mode starts over below what is on the screen.
+//!   caller's `screen.snapshot` carries the screen). When the alternate screen comes, what the
+//!   main screen shows above its cursor and was not taken yet is taken first (it is hidden
+//!   then). It ends when neither holds for [`SCREEN_LEAVE_AFTER`]; then the last
+//!   screen becomes one block (`screen: true`) and line mode starts over below what is on the
+//!   screen.
+//!
+//! # Secret masking (one gate)
+//! While the caller says a `secret` is being answered ([`Assembler::set_masking`]), every row
+//! whose text changes, or that scrolls through unseen, is **marked** by its position (screen row,
+//! moved along as the screen scrolls; a row pushed off the top is judged by the mark it had).
+//! A marked row is masked everywhere: in blocks and deltas (an empty line, the block `masked`),
+//! in [`Assembler::masked_rows`] (the caller's `screen.snapshot` and prompt detection), and in the
+//! last screen of screen mode. Once the masking ends a mark stays while its row still shows what
+//! it showed (appended text included) and is not blank, for at most [`MARK_TTL`]; a row that is
+//! cleared, rewritten or scrolls away loses it. A resize, rows that scrolled while the alternate
+//! screen was shown, or more than [`MAX_MARKS`] marks make positions untrustworthy: then every
+//! non-blank row is marked (fail closed), each until it changes. Nothing is ever kept or dropped
+//! first-in-first-out.
 //!
 //! # What a block never holds
 //! * Terminal controls of any kind: only [`crate::converter::sanitize_text`]ed screen text is used
 //!   (no escape sequences, no OSC 8 link targets, no OSC 52 clipboard data, no titles, no bidi
-//!   overrides). It is plain text; a client renders Markdown from it only with its own safe
-//!   subset.
-//! * The echo of what the user sent ([`Assembler::user_input`]): a line that ends with the next
-//!   expected line of the input, after nothing or a short prompt, is left out.
+//!   overrides, no invisible format characters). It is plain text; a client renders Markdown from
+//!   it only with its own safe subset.
+//! * The echo of what the user sent ([`Assembler::user_input`]): a line that starts on the row
+//!   the cursor was on when the input was sent (and the rows right after it, for the next lines)
+//!   and ends with the next expected line of the input, after nothing or a short prompt, is left
+//!   out. An input of [`ECHO_SHORT`] characters or fewer counts only as a whole line (after a bare
+//!   prompt).
 //! * Spinner frames and progress bars ([`is_noise`]).
-//! * Masked text: a row the caller's `mask` names (what a `secret` made the child echo) is taken
-//!   as an empty line and the block is marked `masked`.
+//! * Masked rows (see above).
 //!
 //! The rules are heuristics over a screen. A wrong guess costs a split, a merged or a missing
 //! line in a message, never a byte written to the child: nothing here produces input.
@@ -47,6 +64,12 @@ pub const REDRAW_LIMIT: u32 = 4;
 pub const REDRAW_WINDOW: Duration = Duration::from_secs(1);
 /// Screen mode ends once nothing kept it for this long.
 pub const SCREEN_LEAVE_AFTER: Duration = Duration::from_secs(3);
+/// After a masking ends, a row it marked stays masked at most this long (while it shows the same).
+pub const MARK_TTL: Duration = Duration::from_secs(60);
+/// More marked rows than this (both screens together): every non-blank row is masked instead.
+pub const MAX_MARKS: usize = 256;
+/// An input this short (characters) is an echo only as a whole line after a bare prompt.
+pub const ECHO_SHORT: usize = 3;
 /// An expected echo is looked for in this many taken lines after the input, at most this long.
 const ECHO_LINES: usize = 4;
 const ECHO_FOR: Duration = Duration::from_secs(10);
@@ -54,6 +77,8 @@ const ECHO_FOR: Duration = Duration::from_secs(10);
 const ECHO_MAX: usize = 16;
 /// The most characters before an echoed line (a prompt such as `> ` or `user@host:~$ `).
 const ECHO_PREFIX: usize = 32;
+/// Characters a prompt is made of.
+const PROMPT_CHARS: [char; 7] = ['>', '$', '#', ':', '❯', '›', '»'];
 
 /// How the room's output is read now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,25 +127,54 @@ struct Open {
     masked: bool,
 }
 
-/// Is this a row the caller masks? Called with sanitized row text.
-pub type Mask<'a> = &'a dyn Fn(&str) -> bool;
+/// `None` while the masking lasts, then the end of the mark.
+type Until = Option<Instant>;
+
+/// A masked row (see the module docs). Its text stays in memory only, like the screen's.
+#[derive(Clone)]
+struct Mark {
+    /// What the row showed when it was marked.
+    text: String,
+    until: Until,
+}
+
+impl Mark {
+    fn live(&self, now: Instant) -> bool {
+        self.until.is_none_or(|u| now < u)
+    }
+}
+
+/// The main screen's rows and marks while the alternate screen is shown.
+struct Saved {
+    rows: Vec<String>,
+    marks: Vec<Option<Mark>>,
+    /// Positions cannot be trusted any more: on the way back every non-blank row is marked,
+    /// until this.
+    blanket: Option<Until>,
+}
 
 /// The assembly state of one generation of a room. See the module docs.
 pub struct Assembler {
     prefix: String,
     next: u64,
     open: Option<Open>,
-    /// The visible rows as last seen, their wrap flags and when each last changed.
+    /// The visible rows as last seen, their wrap flags, when each last changed, their marks.
     rows: Vec<String>,
     wraps: Vec<bool>,
     changed: Vec<Instant>,
+    marks: Vec<Option<Mark>>,
+    saved_main: Option<Saved>,
+    /// A secret is being answered: rows that change are marked.
+    masking: bool,
     cursor: (u16, u16),
     alt: bool,
     /// Visible rows `[0, taken)` are in a block already (or were left out).
     taken: usize,
-    /// A line whose rows wrap and whose end was not taken yet.
+    /// A line whose rows wrap and whose end was not taken yet, its first row and its row count.
     partial: String,
     partial_masked: bool,
+    line_start: Option<i64>,
+    line_rows: i64,
     /// Rows were lost while no block was open: the next block is `truncated`.
     lost: bool,
     last_output: Option<Instant>,
@@ -134,7 +188,18 @@ pub struct Assembler {
     echo: VecDeque<String>,
     echo_since: Option<Instant>,
     echo_looked: usize,
+    /// The row where the next expected echo line starts (moved along with the screen).
+    echo_row: Option<i64>,
+    #[cfg(test)]
+    max_marks: usize,
 }
+
+fn pos(i: usize) -> i64 {
+    i64::try_from(i).unwrap_or(i64::MAX)
+}
+
+/// Candidates for what a row was before: `(text, mark)`.
+type Before<'a> = (Option<&'a String>, Option<&'a Mark>);
 
 impl Assembler {
     /// Message ids are `<prefix>-<n>`; the caller gives a prefix unique to the generation.
@@ -146,11 +211,16 @@ impl Assembler {
             rows: Vec::new(),
             wraps: Vec::new(),
             changed: Vec::new(),
+            marks: Vec::new(),
+            saved_main: None,
+            masking: false,
             cursor: (0, 0),
             alt: false,
             taken: 0,
             partial: String::new(),
             partial_masked: false,
+            line_start: None,
+            line_rows: 0,
             lost: false,
             last_output: None,
             mode: Mode::Line,
@@ -161,6 +231,9 @@ impl Assembler {
             echo: VecDeque::new(),
             echo_since: None,
             echo_looked: 0,
+            echo_row: None,
+            #[cfg(test)]
+            max_marks: MAX_MARKS,
         }
     }
 
@@ -177,13 +250,222 @@ impl Assembler {
         format!("{}-{n}", self.prefix)
     }
 
-    /// Output was fed to `conv`: take what scrolled off, follow the screen, maybe close.
-    pub fn on_output(
-        &mut self,
-        conv: &mut TerminalConverter,
+    // ------------------------------------------------------------------ masking
+
+    /// A secret is being answered (`true`) or no longer (`false`, its marks get [`MARK_TTL`]
+    /// from `now`). Call it right after the secret's [`Self::user_input`].
+    pub fn set_masking(&mut self, on: bool, now: Instant) {
+        if on || !self.masking {
+            self.masking |= on;
+            return;
+        }
+        self.masking = false;
+        let until = Some(now + MARK_TTL);
+        let saved = self.saved_main.as_mut().map(|s| s.marks.iter_mut());
+        for m in self
+            .marks
+            .iter_mut()
+            .chain(saved.into_iter().flatten())
+            .flatten()
+        {
+            if m.until.is_none() {
+                m.until = until;
+            }
+        }
+        if let Some(s) = &mut self.saved_main
+            && s.blanket == Some(None)
+        {
+            s.blanket = Some(until);
+        }
+    }
+
+    pub fn masking(&self) -> bool {
+        self.masking
+    }
+
+    /// **The** masking gate of a visible row (its index on the screen as last seen).
+    pub fn row_masked(&self, i: usize, now: Instant) -> bool {
+        self.rows.get(i).is_some_and(|r| !r.trim().is_empty())
+            && self
+                .marks
+                .get(i)
+                .is_some_and(|m| m.as_ref().is_some_and(|m| m.live(now)))
+    }
+
+    /// [`Self::row_masked`] of every visible row.
+    pub fn masked_rows(&self, now: Instant) -> Vec<bool> {
+        (0..self.rows.len())
+            .map(|i| self.row_masked(i, now))
+            .collect()
+    }
+
+    /// Drop marks that ran out; true if a visible row is no longer masked because of it.
+    pub fn prune_marks(&mut self, now: Instant) -> bool {
+        let mut shown = false;
+        for m in &mut self.marks {
+            if m.as_ref().is_some_and(|m| !m.live(now)) {
+                *m = None;
+                shown = true;
+            }
+        }
+        if let Some(s) = &mut self.saved_main {
+            for m in &mut s.marks {
+                if m.as_ref().is_some_and(|m| !m.live(now)) {
+                    *m = None;
+                }
+            }
+            if s.blanket.is_some_and(|u| u.is_some_and(|u| now >= u)) {
+                s.blanket = None;
+            }
+        }
+        shown
+    }
+
+    /// The mark a row showing `new` has, given what it was before (`before`).
+    fn derive(&self, new: &str, before: &[Before<'_>], now: Instant) -> Option<Mark> {
+        if new.trim().is_empty() {
+            return None;
+        }
+        let kept = before
+            .iter()
+            .filter_map(|b| b.1)
+            .find(|m| m.live(now) && new.contains(m.text.trim()));
+        if self.masking {
+            let changed = before.iter().all(|b| b.0.is_none_or(|t| t != new));
+            return (changed || kept.is_some()).then(|| Mark {
+                text: new.to_owned(),
+                until: None,
+            });
+        }
+        kept.cloned()
+    }
+
+    /// The mark of a row when positions cannot be trusted (`until` of the blanket).
+    fn blanket_mark(&self, row: &str, until: Until, now: Instant) -> Option<Mark> {
+        let until = if self.masking { None } else { until };
+        let mark = Mark {
+            text: row.to_owned(),
+            until,
+        };
+        (!row.trim().is_empty() && mark.live(now)).then_some(mark)
+    }
+
+    /// What a blanket over these marks must last: `Some(None)` while masking, the latest end of
+    /// a live mark otherwise, `None` if nothing is masked.
+    fn blanket_of<'a>(
+        &self,
+        marks: impl Iterator<Item = &'a Option<Mark>>,
         now: Instant,
-        mask: Mask<'_>,
-    ) -> Vec<Piece> {
+    ) -> Option<Until> {
+        if self.masking {
+            return Some(None);
+        }
+        marks
+            .flatten()
+            .filter(|m| m.live(now))
+            .filter_map(|m| m.until)
+            .max()
+            .map(Some)
+    }
+
+    fn old(&self, i: usize) -> Before<'_> {
+        (self.rows.get(i), self.marks.get(i).and_then(Option::as_ref))
+    }
+
+    /// The marks of the new view `rows` (the old view is moved already).
+    fn new_marks(
+        &mut self,
+        rows: &[String],
+        alt: bool,
+        pushed: usize,
+        unmoved: Option<&(Vec<String>, Vec<Option<Mark>>)>,
+        now: Instant,
+    ) -> Vec<Option<Mark>> {
+        if alt && !self.alt {
+            // The main screen stays behind the alternate one: its marks wait for it.
+            self.saved_main = Some(Saved {
+                rows: self.rows.clone(),
+                marks: std::mem::take(&mut self.marks),
+                blanket: None,
+            });
+            return rows.iter().map(|r| self.derive(r, &[], now)).collect();
+        }
+        if !alt && self.alt {
+            let Some(mut s) = self.saved_main.take() else {
+                return rows.iter().map(|r| self.derive(r, &[], now)).collect();
+            };
+            if pushed > 0 && s.blanket.is_none() {
+                // Rows scrolled before the alternate screen came: the positions moved.
+                s.blanket = self.blanket_of(s.marks.iter(), now);
+            }
+            return match s.blanket {
+                Some(until) => rows
+                    .iter()
+                    .map(|r| self.blanket_mark(r, until, now))
+                    .collect(),
+                None => rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let before = (s.rows.get(i), s.marks.get(i).and_then(Option::as_ref));
+                        self.derive(r, &[before], now)
+                    })
+                    .collect(),
+            };
+        }
+        rows.iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let mut before = vec![self.old(i)];
+                if let Some((ur, um)) = unmoved {
+                    before.push((ur.get(i), um.get(i).and_then(Option::as_ref)));
+                }
+                self.derive(r, &before, now)
+            })
+            .collect()
+    }
+
+    /// More than [`MAX_MARKS`] marks: the hidden main screen's become a blanket (fail closed).
+    fn limit_marks(&mut self, now: Instant) {
+        #[cfg(test)]
+        let max = self.max_marks;
+        #[cfg(not(test))]
+        let max = MAX_MARKS;
+        let count = |m: &[Option<Mark>]| m.iter().flatten().filter(|m| m.live(now)).count();
+        let saved = self.saved_main.as_ref().map_or(0, |s| count(&s.marks));
+        if count(&self.marks) + saved <= max {
+            return;
+        }
+        if let Some(s) = self.saved_main.take() {
+            let blanket = s.blanket.or_else(|| self.blanket_of(s.marks.iter(), now));
+            self.saved_main = Some(Saved {
+                rows: s.rows,
+                marks: Vec::new(),
+                blanket,
+            });
+        }
+        if count(&self.marks) > max {
+            // More rows than the cap on one screen: every non-blank one (they are all bounded by
+            // the screen's height anyway).
+            if let Some(until) = self.blanket_of(self.marks.iter(), now) {
+                self.marks = self
+                    .rows
+                    .iter()
+                    .map(|r| self.blanket_mark(r, until, now))
+                    .collect();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn set_max_marks(&mut self, n: usize) {
+        self.max_marks = n;
+    }
+
+    // ------------------------------------------------------------------ output
+
+    /// Output was fed to `conv`: take what scrolled off, follow the screen, maybe close.
+    pub fn on_output(&mut self, conv: &mut TerminalConverter, now: Instant) -> Vec<Piece> {
         let mut out = Vec::new();
         self.last_output = Some(now);
         let scrolled = conv.take_scrolled();
@@ -193,32 +475,61 @@ impl Assembler {
             .collect();
         let cursor = conv.cursor_position();
         let alt = conv.alternate_screen();
-        let pushed = scrolled.lost + scrolled.rows.len() as u64;
-        let pushed = usize::try_from(pushed).unwrap_or(usize::MAX);
+        let lost = usize::try_from(scrolled.lost).unwrap_or(usize::MAX);
+        let pushed = lost.saturating_add(scrolled.rows.len());
         if self.mode == Mode::Line {
             // Pushed row `p` (0 = the old top row) was taken iff `p < taken`. The lost ones were
-            // the first `lost`, the readable ones the rest.
-            let lost = usize::try_from(scrolled.lost).unwrap_or(usize::MAX);
+            // the first `lost`, the readable ones the rest. Each is masked by its old row's mark
+            // (or as new, while masking).
             if lost > self.taken {
                 self.mark_lost();
             }
             for (r, (text, wrapped)) in scrolled.rows.iter().enumerate() {
-                if lost.saturating_add(r) >= self.taken {
-                    self.take_row(text, *wrapped, now, mask, &mut out);
+                let p = lost.saturating_add(r);
+                if p >= self.taken {
+                    let masked = self.derive(text, &[self.old(p)], now).is_some();
+                    self.take_row(text, *wrapped, pos(p), masked, now, &mut out);
                 }
             }
         }
+        // The old view, moved up by what scrolled off. Rows that did not move (below a scroll
+        // region) are compared with the unmoved view too.
+        let unmoved = (pushed > 0).then(|| (self.rows.clone(), self.marks.clone()));
+        let old_cursor = usize::from(self.cursor.0).saturating_sub(pushed);
         self.taken = self.taken.saturating_sub(pushed);
-        // The old view, moved up by what scrolled off.
         let shift = pushed.min(self.rows.len());
         self.rows.drain(..shift);
-        self.wraps.drain(..shift);
-        self.changed.drain(..shift);
+        self.wraps.drain(..shift.min(self.wraps.len()));
+        self.changed.drain(..shift.min(self.changed.len()));
         self.redraws.drain(..shift.min(self.redraws.len()));
+        self.marks.drain(..shift.min(self.marks.len()));
+        let by = pos(pushed);
+        self.echo_row = self.echo_row.map(|r| r.saturating_sub(by));
+        self.line_start = self.line_start.map(|r| r.saturating_sub(by));
         let mut burst = false;
         for (i, row) in rows.iter().enumerate() {
             let old = self.rows.get(i);
             if old == Some(row) {
+                continue;
+            }
+            let redraw = old.is_some_and(|o| !o.trim().is_empty()) && i != usize::from(cursor.0);
+            if redraw {
+                burst |= self.count_redraw(i, now);
+            }
+        }
+        if burst {
+            self.last_burst = Some(now);
+        }
+        let to_screen = self.mode == Mode::Line && (alt || burst);
+        if to_screen && alt {
+            // The alternate screen hides what the main one shows above its cursor: what was not
+            // taken yet is taken now, from the old view. (Redraws keep the rows on the screen:
+            // the screen block has them.)
+            self.take_until(old_cursor.min(self.rows.len()), now, &mut out);
+        }
+        let marks = self.new_marks(&rows, alt, pushed, unmoved.as_ref(), now);
+        for (i, row) in rows.iter().enumerate() {
+            if self.rows.get(i) == Some(row) {
                 continue;
             }
             if let Some(t) = self.changed.get_mut(i) {
@@ -228,41 +539,36 @@ impl Assembler {
                 // A row already taken shows something else: it is read again from there.
                 self.taken = i;
             }
-            let redraw = old.is_some_and(|o| !o.trim().is_empty()) && i != usize::from(cursor.0);
-            if redraw {
-                burst |= self.count_redraw(i, now);
-            }
         }
         self.changed.resize(rows.len(), now);
         self.rows = rows;
         self.wraps = wraps;
+        self.marks = marks;
         self.cursor = cursor;
         self.alt = alt;
-        if burst {
-            self.last_burst = Some(now);
-        }
+        self.limit_marks(now);
         match self.mode {
-            Mode::Line if alt || burst => {
+            Mode::Line if to_screen => {
                 // What was taken is closed; the rest belongs to the full-screen program.
                 self.close(now, &mut out);
                 self.mode = Mode::Screen;
-                self.capture_screen(mask);
+                self.capture_screen(now);
             }
             Mode::Line => {
-                self.settle(now, false, mask, &mut out);
+                self.settle(now, false, &mut out);
                 let at = usize::from(cursor.0);
                 let prompt = self
                     .rows
                     .get(at)
                     .is_some_and(|r| detect::is_prompt(r, cursor.1));
                 if prompt && self.has_pending() {
-                    self.settle(now, true, mask, &mut out);
+                    self.settle(now, true, &mut out);
                     self.close(now, &mut out);
                 }
             }
             Mode::Screen => {
                 if !self.leave_screen(now, &mut out) {
-                    self.capture_screen(mask);
+                    self.capture_screen(now);
                 }
             }
         }
@@ -271,19 +577,19 @@ impl Assembler {
     }
 
     /// Time passed (no output): settle rows, close a quiet block, leave screen mode.
-    pub fn tick(&mut self, now: Instant, mask: Mask<'_>) -> Vec<Piece> {
+    pub fn tick(&mut self, now: Instant) -> Vec<Piece> {
         let mut out = Vec::new();
         match self.mode {
             Mode::Screen => {
                 self.leave_screen(now, &mut out);
             }
             Mode::Line => {
-                self.settle(now, false, mask, &mut out);
+                self.settle(now, false, &mut out);
                 let quiet = self
                     .last_output
                     .is_some_and(|t| now.saturating_duration_since(t) >= QUIET_CLOSE);
                 if quiet && self.has_pending() {
-                    self.settle(now, true, mask, &mut out);
+                    self.settle(now, true, &mut out);
                     self.close(now, &mut out);
                 }
             }
@@ -293,15 +599,24 @@ impl Assembler {
     }
 
     /// The user sent input: the open block is closed (rows above the cursor taken), and if it
-    /// was text, its lines are expected back as an echo and left out.
-    pub fn user_input(&mut self, now: Instant, echo: Option<&str>, mask: Mask<'_>) -> Vec<Piece> {
+    /// was text, its lines are expected back as an echo, from the cursor's row on, and left out.
+    pub fn user_input(&mut self, now: Instant, echo: Option<&str>) -> Vec<Piece> {
         let mut out = Vec::new();
         if self.mode == Mode::Line {
-            self.settle(now, true, mask, &mut out);
+            self.settle(now, true, &mut out);
             self.close(now, &mut out);
         }
         if let Some(text) = echo {
-            // After what an earlier input still expects (two messages sent quickly).
+            // After what an earlier input still expects if nothing moved since (two messages sent
+            // quickly); otherwise from the cursor's row on.
+            let here = Some(i64::from(self.cursor.0));
+            let stale = self
+                .echo_since
+                .is_some_and(|t| now.saturating_duration_since(t) > ECHO_FOR);
+            if stale || self.echo.is_empty() || self.echo_row != here {
+                self.echo.clear();
+                self.echo_row = here;
+            }
             for line in text.split('\n').map(str::trim).filter(|l| !l.is_empty()) {
                 if self.echo.len() >= ECHO_MAX {
                     break;
@@ -316,29 +631,30 @@ impl Assembler {
 
     /// Close the open block now, with every row above the cursor (a message of the user is on
     /// its way: what the CLI said before it comes before it). Expected echoes stay expected.
-    pub fn close_block(&mut self, now: Instant, mask: Mask<'_>) -> Vec<Piece> {
+    pub fn close_block(&mut self, now: Instant) -> Vec<Piece> {
         let mut out = Vec::new();
         if self.mode == Mode::Line {
-            self.settle(now, true, mask, &mut out);
+            self.settle(now, true, &mut out);
             self.close(now, &mut out);
         }
         out
     }
 
     /// Before the terminal is resized: [`Self::close_block`].
-    pub fn before_resize(&mut self, now: Instant, mask: Mask<'_>) -> Vec<Piece> {
-        self.close_block(now, mask)
+    pub fn before_resize(&mut self, now: Instant) -> Vec<Piece> {
+        self.close_block(now)
     }
 
-    /// After [`TerminalConverter::resize`]: what is on the screen above the cursor counts as
-    /// taken (the rows were cut or padded, not new output).
+    /// After [`TerminalConverter::resize`] (and once at the start): what is on the screen above
+    /// the cursor counts as taken (the rows were cut or padded, not new output). If anything was
+    /// masked, every non-blank row is masked now, each until it changes.
     pub fn after_resize(&mut self, conv: &TerminalConverter, now: Instant) {
         self.rebase(conv, now);
     }
 
     /// The process ended: everything still on the screen is taken (the cursor row too) and the
     /// block closed; in screen mode the last screen is the block.
-    pub fn finish(&mut self, now: Instant, mask: Mask<'_>) -> Vec<Piece> {
+    pub fn finish(&mut self, now: Instant) -> Vec<Piece> {
         let mut out = Vec::new();
         match self.mode {
             Mode::Screen => self.screen_card(&mut out),
@@ -350,8 +666,7 @@ impl Assembler {
                     .map_or(0, |i| i + 1);
                 while self.taken < end {
                     let i = self.taken;
-                    let (text, wrapped) = (self.rows[i].clone(), self.wraps[i]);
-                    self.take_row(&text, wrapped && i + 1 < end, now, mask, &mut out);
+                    self.take_visible(i, self.wraps[i] && i + 1 < end, now, &mut out);
                     self.taken += 1;
                 }
                 self.close(now, &mut out);
@@ -371,9 +686,10 @@ impl Assembler {
         }
     }
 
-    /// The next moment [`Self::tick`] has something to do, if any.
+    /// The next moment [`Self::tick`] (or [`Self::prune_marks`]) has something to do, if any.
     pub fn next_deadline(&self) -> Option<Instant> {
-        match self.mode {
+        let mark = self.marks.iter().flatten().filter_map(|m| m.until).min();
+        let mode = match self.mode {
             Mode::Screen => (!self.alt)
                 .then(|| self.last_burst.map(|t| t + SCREEN_LEAVE_AFTER))
                 .flatten(),
@@ -387,7 +703,8 @@ impl Assembler {
                     .flatten();
                 [settle, quiet].into_iter().flatten().min()
             }
-        }
+        };
+        [mode, mark].into_iter().flatten().min()
     }
 
     // ------------------------------------------------------------------ internals
@@ -418,17 +735,15 @@ impl Assembler {
         *n > REDRAW_LIMIT
     }
 
-    fn capture_screen(&mut self, mask: Mask<'_>) {
+    fn capture_screen(&mut self, now: Instant) {
         let mut masked = false;
-        self.screen = self
-            .rows
-            .iter()
-            .map(|r| {
-                if !r.trim().is_empty() && mask(r) {
+        self.screen = (0..self.rows.len())
+            .map(|i| {
+                if self.row_masked(i, now) {
                     masked = true;
                     String::new()
                 } else {
-                    r.clone()
+                    self.rows[i].clone()
                 }
             })
             .collect();
@@ -482,12 +797,28 @@ impl Assembler {
         self.screen_masked = false;
     }
 
-    /// A new view as the base (nothing on it is new output).
+    /// A new view as the base (nothing on it is new output; its positions are new).
     fn rebase(&mut self, conv: &TerminalConverter, now: Instant) {
+        let saved = self.saved_main.as_ref().map(|s| s.marks.iter());
+        let blanket = self.blanket_of(self.marks.iter().chain(saved.into_iter().flatten()), now);
         self.rows = conv.row_texts();
         self.wraps = (0..self.rows.len())
             .map(|i| u16::try_from(i).is_ok_and(|i| conv.row_wrapped(i)))
             .collect();
+        self.marks = match blanket {
+            Some(until) => self
+                .rows
+                .iter()
+                .map(|r| self.blanket_mark(r, until, now))
+                .collect(),
+            None => vec![None; self.rows.len()],
+        };
+        if let Some(s) = &mut self.saved_main
+            && let Some(until) = blanket.or(s.blanket)
+        {
+            s.blanket = Some(until);
+            s.marks.clear();
+        }
         self.changed = vec![now; self.rows.len()];
         self.redraws.clear();
         self.cursor = conv.cursor_position();
@@ -495,10 +826,13 @@ impl Assembler {
         self.taken = usize::from(self.cursor.0).min(self.rows.len());
         self.partial.clear();
         self.partial_masked = false;
+        self.line_start = None;
+        self.line_rows = 0;
+        self.echo_row = None;
     }
 
     /// Take the rows above the cursor in order: those that settled (or all, `force`).
-    fn settle(&mut self, now: Instant, force: bool, mask: Mask<'_>, out: &mut Vec<Piece>) {
+    fn settle(&mut self, now: Instant, force: bool, out: &mut Vec<Piece>) {
         let end = usize::from(self.cursor.0).min(self.rows.len());
         while self.taken < end {
             let i = self.taken;
@@ -509,21 +843,42 @@ impl Assembler {
             if !(force || settled) {
                 break;
             }
-            let (text, wrapped) = (self.rows[i].clone(), self.wraps[i]);
-            self.take_row(&text, wrapped, now, mask, out);
+            self.take_visible(i, self.wraps[i], now, out);
             self.taken += 1;
         }
     }
 
+    /// Take every visible row up to `end` (exclusive).
+    fn take_until(&mut self, end: usize, now: Instant, out: &mut Vec<Piece>) {
+        while self.taken < end {
+            let i = self.taken;
+            self.take_visible(i, self.wraps.get(i).copied().unwrap_or(false), now, out);
+            self.taken += 1;
+        }
+    }
+
+    fn take_visible(&mut self, i: usize, wrapped: bool, now: Instant, out: &mut Vec<Piece>) {
+        let text = self.rows[i].clone();
+        let masked = self.row_masked(i, now);
+        self.take_row(&text, wrapped, pos(i), masked, now, out);
+    }
+
+    /// One row into the line in progress; `at` is its position (for the echo).
     fn take_row(
         &mut self,
         text: &str,
         wrapped: bool,
+        at: i64,
+        masked: bool,
         now: Instant,
-        mask: Mask<'_>,
         out: &mut Vec<Piece>,
     ) {
-        if !text.trim().is_empty() && mask(text) {
+        if self.line_start.is_none() {
+            self.line_start = Some(at);
+            self.line_rows = 0;
+        }
+        self.line_rows += 1;
+        if masked && !text.trim().is_empty() {
             self.partial_masked = true;
         } else {
             self.partial.push_str(text);
@@ -535,6 +890,8 @@ impl Assembler {
 
     fn finish_line(&mut self, now: Instant, out: &mut Vec<Piece>) {
         let line = std::mem::take(&mut self.partial);
+        let start = self.line_start.take();
+        let rows = std::mem::take(&mut self.line_rows);
         if std::mem::take(&mut self.partial_masked) {
             // A masked line is an empty line in a block marked `masked`.
             self.add_line("", true, out);
@@ -545,38 +902,35 @@ impl Assembler {
             self.add_line("", false, out);
             return;
         }
-        if self.is_echo(line, now) || is_noise(line) || only_prompt(line) {
+        if self.is_echo(line, start, rows, now) || is_noise(line) || only_prompt(line) {
             return;
         }
         self.add_line(line, false, out);
     }
 
-    /// The line is the expected echo of the user's input (and is consumed as such).
-    fn is_echo(&mut self, line: &str, now: Instant) -> bool {
+    /// The line (starting on row `start`, `rows` rows long) is the expected echo of the user's
+    /// input (and is consumed as such).
+    fn is_echo(&mut self, line: &str, start: Option<i64>, rows: i64, now: Instant) -> bool {
         let expired = self
             .echo_since
             .is_some_and(|t| now.saturating_duration_since(t) > ECHO_FOR);
         if expired || self.echo_looked >= ECHO_LINES {
             self.echo.clear();
+            self.echo_row = None;
         }
         if self.echo.is_empty() {
             return false;
         }
-        let echoes = |expected: &String| {
-            line.strip_suffix(expected.as_str()).is_some_and(|prefix| {
-                let short = prefix.chars().count() <= ECHO_PREFIX;
-                let separate = prefix.is_empty()
-                    || prefix.ends_with(|c: char| {
-                        c.is_whitespace() || matches!(c, '>' | '$' | '#' | ':' | '❯' | '›' | '»')
-                    });
-                short && separate
-            })
-        };
-        // The first expected line it echoes; the ones before it were not seen and are dropped.
-        if let Some(k) = self.echo.iter().position(echoes) {
-            self.echo.drain(..=k);
-            self.echo_looked = 0;
-            return true;
+        // Only where the input was typed (and the rows right after it).
+        if start.is_some() && start == self.echo_row {
+            // The first expected line it echoes; the ones before it were not seen and are
+            // dropped.
+            if let Some(k) = self.echo.iter().position(|e| echoes(line, e)) {
+                self.echo.drain(..=k);
+                self.echo_looked = 0;
+                self.echo_row = start.map(|s| s.saturating_add(rows));
+                return true;
+            }
         }
         self.echo_looked += 1;
         false
@@ -670,6 +1024,8 @@ impl Assembler {
         if !self.partial.is_empty() || self.partial_masked {
             self.finish_line(now, out);
         }
+        self.line_start = None;
+        self.line_rows = 0;
         self.emit_open(out);
     }
 
@@ -710,6 +1066,22 @@ impl Assembler {
             }));
         }
     }
+}
+
+/// `line` ends with the expected input line, after nothing or a prompt (see the module docs).
+fn echoes(line: &str, expected: &str) -> bool {
+    line.strip_suffix(expected).is_some_and(|prefix| {
+        if expected.chars().count() <= ECHO_SHORT {
+            // `1` must not eat `Choose option 1`: only a bare prompt may come before it.
+            return prefix
+                .chars()
+                .all(|c| c.is_whitespace() || PROMPT_CHARS.contains(&c));
+        }
+        let short = prefix.chars().count() <= ECHO_PREFIX;
+        let separate = prefix.is_empty()
+            || prefix.ends_with(|c: char| c.is_whitespace() || PROMPT_CHARS.contains(&c));
+        short && separate
+    })
 }
 
 /// Characters that spinners cycle through, shown before a short status.

@@ -30,8 +30,10 @@
 //!
 //! Output (S8, `output.rs` and `bridge_pty::{assemble, detect}`): the actor turns the screen into
 //! `message.delta` (droppable) and `message.output` blocks (stored, within a per-room limit; past
-//! it `stream.gap`), masks what a `secret` made the child echo, and reports prompt candidates
-//! (`interaction.detected`, `stale` when gone). It never writes to the child because of output.
+//! it `stream.gap`), masks what a `secret` made the child echo (by row position, see
+//! `bridge_pty::assemble`), and reports prompt candidates (`interaction.detected`, within a
+//! per-room limit; `stale` when gone, changed or used up by input). It never writes to the child
+//! because of output.
 //!
 //! Not here: the store and audit (S6b), history and sequence numbers (S7, `rooms/live/ai_rooms/
 //! seq.rs`), approvals (S9). What S7 needs of the core: a session ID per
@@ -62,8 +64,8 @@ use tokio::sync::{mpsc, oneshot};
 
 pub use actor::{
     AiDeps, AiRoomHandle, AiRoomRecord, CONSUMER_STALL, IDLE_WAKE, POLL, PersistError,
-    ProfileSource, QUIET_AFTER, READY_TIMEOUT, RoomPersist, SECRET_MASK_FOR, SNAPSHOT_EVERY,
-    StartProfile, WRITE_TIMEOUT,
+    ProfileSource, QUIET_AFTER, READY_TIMEOUT, RoomPersist, SECRET_MASK_FOR, SECRET_MASK_MIN,
+    SNAPSHOT_EVERY, StartProfile, WRITE_TIMEOUT,
 };
 pub use launch::{
     EnvLookup, LaunchPlan, Launched, Launcher, PTY_CHANNEL, Prepared, PtyLauncher, Terminal,
@@ -76,8 +78,8 @@ pub use limits::{
     RoomCounts, STARTS_PER_MINUTE,
 };
 pub use output::{
-    DETECT_SETTLE, OUTPUT_BYTES_BURST, OUTPUT_BYTES_PER_SEC, OUTPUTS_BURST, OUTPUTS_PER_SEC,
-    region_digest,
+    DETECT_SETTLE, GAP_IDS, INTERACTIONS_PER_MIN, OUTPUT_BYTES_BURST, OUTPUT_BYTES_PER_SEC,
+    OUTPUTS_BURST, OUTPUTS_PER_SEC, region_digest,
 };
 pub use queue::{InputItem, QUEUE_MAX_BYTES, QUEUE_MAX_ITEMS};
 pub use types::{

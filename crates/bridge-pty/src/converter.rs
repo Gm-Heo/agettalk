@@ -190,19 +190,46 @@ impl TerminalConverter {
     }
 }
 
-/// Remove anything that could act as a control sequence on the receiving side: C0/C1 controls
-/// (except `\n` and `\t`), DEL, and Unicode bidi embedding/override/isolate characters.
+/// Characters that are invisible or change the direction or look of the text around them. The
+/// same set as the store's name rule (`bridge-storage` `rooms.rs` `is_invisible_char`): every
+/// Unicode `Cf` format character (soft hyphen, Arabic/Syriac marks, the Mongolian vowel
+/// separator, zero-width space/joiners, LRM/RLM, bidi embeddings, overrides and isolates, word
+/// joiner, invisible operators, BOM, interlinear annotation, shorthand and musical format
+/// controls), the combining grapheme joiner, the line/paragraph separators, and the whole tag
+/// block `U+E0000..=U+E007F`.
+pub fn is_invisible_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+/// Remove anything that could act as a control sequence on the receiving side or hide what the
+/// text says: C0/C1 controls (except `\n` and `\t`), DEL, and [`is_invisible_char`] (bidi
+/// controls, zero-width characters, BOM, tag characters, ...).
 pub fn sanitize_text(s: &str) -> String {
     s.chars()
-        .filter(|&c| {
-            if c == '\n' || c == '\t' {
-                return true;
-            }
-            if c.is_control() {
-                return false;
-            }
-            !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')
-        })
+        .filter(|&c| c == '\n' || c == '\t' || !(c.is_control() || is_invisible_char(c)))
         .collect()
 }
 
@@ -298,6 +325,27 @@ mod tests {
             sanitize_text("a\u{1b}b\u{7}c\u{202E}d\u{9b}e\n\tf"),
             "abcde\n\tf"
         );
+    }
+
+    /// D2: invisible format characters go too (zero-width, word joiner, BOM, soft hyphen,
+    /// Mongolian vowel separator, line/paragraph separators, tags, interlinear annotation);
+    /// visible text, Korean, emoji and variation selectors stay.
+    #[test]
+    fn sanitize_removes_invisible_characters() {
+        let s = "a\u{200B}b\u{200C}c\u{200D}d\u{2060}e\u{FEFF}f\u{00AD}g\u{180E}h\u{2028}i\u{2029}j\u{E0001}\u{E0041}\u{E007F}k\u{FFF9}l\u{FFFB}m\u{2066}n\u{034F}o";
+        assert_eq!(sanitize_text(s), "abcdefghijklmno");
+        for c in ['\u{E0000}', '\u{2064}', '\u{206F}', '\u{0600}', '\u{1D173}'] {
+            assert!(is_invisible_char(c), "{c:?}");
+        }
+        let kept = "한글 😀 ☺\u{FE0F} café ─ ✓";
+        assert_eq!(sanitize_text(kept), kept);
+        for c in ['\u{2065}', '\u{E0080}', '\u{FFFC}', '\u{2027}', '\u{200A}'] {
+            assert!(!is_invisible_char(c), "{c:?}");
+        }
+        // Through the terminal: nothing invisible reaches a row.
+        let mut t = TerminalConverter::new(4, 40);
+        t.feed("pay\u{200B}pal\u{2060}.com\u{E0041}".as_bytes());
+        assert_eq!(t.row_texts()[0], "paypal.com");
     }
 
     /// SEC-APPR-05 (converter level): JSON printed by the CLI stays plain text.

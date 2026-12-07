@@ -138,6 +138,10 @@ struct Fake {
     audits: Mutex<Vec<AuditNote>>,
     /// `audit` fails (nothing is written).
     fail_audit: AtomicBool,
+    /// Runs once inside the next `audit`, before it is written (something that happens while
+    /// an audit entry is on its way).
+    #[allow(clippy::type_complexity)]
+    on_audit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     mismatches: Mutex<Vec<(String, String, Vec<ReapprovalReason>)>>,
 }
 
@@ -187,6 +191,10 @@ impl Backend for FakeBackend {
         Box::pin(async move {
             if fake.fail_audit.load(Ordering::SeqCst) {
                 return Err(());
+            }
+            let hook = fake.on_audit.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
             }
             fake.audits.lock().unwrap().push(note);
             Ok(())
@@ -2628,36 +2636,43 @@ fn has_history(r: &Rig, room: &str) -> bool {
     r.log.events().iter().any(|e| e.room_id == room)
 }
 
-/// The sweep of noted orphans, with no grace, and time for what it starts.
-async fn sweep_now(r: &Rig) {
+/// The sweep of noted orphans, with no grace. What it decides it decides at once (a deletion
+/// starts only after an audit entry, in a task).
+fn sweep_now(r: &Rig) {
     quick(r, |t| t.orphan_grace = Duration::ZERO);
     r.live.tick();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// A deleted room whose history could not be deleted (the try is over and failed).
+async fn deleted_with_history_left(r: &Rig, room: &str) {
+    r.log.fail_clear.store(true, Ordering::SeqCst);
+    delete_record(r, room);
+    r.live.tick();
+    until(|| r.ai().rooms.get(room).is_none()).await;
+    until(|| r.ai().clearing_failed(room)).await;
+    assert!(has_history(r, room));
+    r.log.fail_clear.store(false, Ordering::SeqCst);
 }
 
 /// S7 review (6), S8 item 0: the history of a deleted room whose clearing failed is not deleted
 /// at the next start: it is noted, kept for the grace (24 h), and deleted only then, if still no
 /// record names it, after its audit entry `historyOrphanCleared room=<id>`. No entry, no
-/// deletion.
+/// deletion. (T2: every "kept" is decided, not waited for.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_history_of_a_deleted_room_is_cleared_after_a_grace_with_an_audit() {
     let r = rig().await;
     let room = room_with_history(&r).await;
-    r.log.fail_clear.store(true, Ordering::SeqCst);
-    delete_record(&r, &room);
-    r.live.tick();
-    until(|| r.ai().rooms.get(&room).is_none()).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(has_history(&r, &room));
-    r.log.fail_clear.store(false, Ordering::SeqCst);
+    deleted_with_history_left(&r, &room).await;
     let r2 = reopen(&r).await;
-    // Within the grace: kept.
+    // Noted at the start; within the grace the sweep leaves it noted (nothing started).
+    assert_eq!(r2.ai().suspect_ids(), std::slice::from_ref(&room));
     r2.live.tick();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(r2.ai().suspect_ids(), std::slice::from_ref(&room));
     assert!(has_history(&r, &room));
-    // The audit entry cannot be written: kept.
+    // The audit entry cannot be written: kept, and noted again once that is known.
     r.fake.fail_audit.store(true, Ordering::SeqCst);
-    sweep_now(&r2).await;
+    sweep_now(&r2);
+    until(|| r2.ai().suspect_ids() == [room.clone()]).await;
     assert!(has_history(&r, &room));
     let cleared = || {
         r.fake
@@ -2666,9 +2681,37 @@ async fn the_history_of_a_deleted_room_is_cleared_after_a_grace_with_an_audit() 
     assert!(cleared().is_empty());
     // Then it can: the entry first, then the deletion.
     r.fake.fail_audit.store(false, Ordering::SeqCst);
-    sweep_now(&r2).await;
+    sweep_now(&r2);
     until(|| !has_history(&r, &room)).await;
     assert_eq!(cleared(), [format!("room={room}")]);
+}
+
+/// O1: a room named again (or in use) between the audit entry and the deletion keeps its
+/// history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_orphan_named_again_before_its_deletion_is_kept() {
+    let r = rig().await;
+    let room = room_with_history(&r).await;
+    deleted_with_history_left(&r, &room).await;
+    let r2 = reopen(&r).await;
+    assert_eq!(r2.ai().suspect_ids(), std::slice::from_ref(&room));
+    // While the audit entry is written, a record of the room shows up that did not load (the
+    // store is not known in full any more).
+    let rooms = r2.live.rooms.clone();
+    let named = room.clone();
+    *r.fake.on_audit.lock().unwrap() = Some(Box::new(move || {
+        rooms.lock().unwrap().unloaded_rooms.insert(named);
+    }));
+    sweep_now(&r2);
+    until(|| r2.ai().audit_followups_done() == 1).await;
+    assert_eq!(
+        r.fake
+            .audits_of(bridge_storage::AuditEvent::HistoryOrphanCleared),
+        [format!("room={room}")]
+    );
+    // Decided: kept, and no deletion started.
+    assert!(has_history(&r, &room));
+    assert!(!r2.ai().deletion_started(&room));
 }
 
 /// S8 item 0: a room whose record did not load at the start (a restore failure) is never
@@ -2679,12 +2722,7 @@ async fn no_history_is_deleted_while_a_record_did_not_load() {
         let r = rig().await;
         let room = room_with_history(&r).await;
         // Deleted while its clearing failed (as above): an orphan at the next start.
-        r.log.fail_clear.store(true, Ordering::SeqCst);
-        delete_record(&r, &room);
-        r.live.tick();
-        until(|| r.ai().rooms.get(&room).is_none()).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        r.log.fail_clear.store(false, Ordering::SeqCst);
+        deleted_with_history_left(&r, &room).await;
         let r2 = reopen_with(&r, || {
             let other = if unloaded_is_the_room {
                 room.clone()
@@ -2694,8 +2732,11 @@ async fn no_history_is_deleted_while_a_record_did_not_load() {
             r.live.rooms.lock().unwrap().unloaded_rooms.insert(other);
         })
         .await;
-        sweep_now(&r2).await;
-        sweep_now(&r2).await;
+        // Nothing was noted at the start, so no sweep can start a deletion.
+        assert!(r2.ai().suspect_ids().is_empty(), "{tag}");
+        sweep_now(&r2);
+        assert!(r2.ai().suspect_ids().is_empty(), "{tag}");
+        assert!(!r2.ai().deletion_started(&room), "{tag}");
         assert!(has_history(&r, &room), "{tag}");
         assert!(
             r.fake
@@ -2797,7 +2838,9 @@ async fn a_stored_room_s_history_is_kept() {
     let r = rig().await;
     let room = room_with_history(&r).await;
     let r2 = reopen(&r).await;
-    sweep_now(&r2).await;
+    assert!(r2.ai().suspect_ids().is_empty());
+    sweep_now(&r2);
+    assert!(!r2.ai().deletion_started(&room));
     assert!(has_history(&r, &room));
     assert!(r.live.rooms.lock().unwrap().may_be_stored(&room));
 }
@@ -2927,6 +2970,68 @@ async fn the_sequencer_over_a_real_history() {
     );
     drop(r);
     history.close().await.unwrap();
+}
+
+/// S8 review (M): over a real `history.db`, a secret and its echo (scrolled off with more rows
+/// than the screen has, and shown again) are in no stored event read back, and in no byte of the
+/// files on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_is_in_no_byte_of_a_real_history() {
+    use bridge_storage::history::{History, HistoryKey, HistoryOptions};
+    const SECRET: &str = "pw-Zq7-s3cret-phrase";
+    let root = bridge_storage::test_support::TestRoot::new();
+    let o = HistoryOptions::new(root.data(), HistoryKey::for_tests(6), None);
+    let (history, _) = History::open_with(o).await.unwrap();
+    let r = rig_on(ExecClass::Cli, Some(Arc::new(history.clone()))).await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let t = r.launch.last();
+    let ev = cmd(
+        &r,
+        &owner(A),
+        "message.send",
+        json!({"roomId": room, "text": SECRET, "secret": true}),
+        None,
+        "c-s",
+    );
+    let id = mid(&ev);
+    next(&mut rx, delivered(&id, "sent")).await;
+    assert_eq!(t.written(), [format!("{SECRET}\r").into_bytes()]);
+    let mut b = format!("Password: {SECRET}\r\n").into_bytes();
+    for i in 0..60 {
+        b.extend_from_slice(format!("line {i}\r\n").as_bytes());
+    }
+    b.extend_from_slice(format!("echo {SECRET}\r\n> ").as_bytes());
+    t.output(&b);
+    let out = next(&mut rx, |e| e.kind == "message.output").await;
+    assert_eq!(out.payload["masked"], true);
+    assert!(!out.payload.to_string().contains(SECRET));
+    let page = history.page(&room, None, 100).await.unwrap();
+    assert!(page.events.iter().any(|e| e.kind == "message.output"));
+    assert!(
+        page.events
+            .iter()
+            .any(|e| e.kind == "message.user" && e.redacted)
+    );
+    for e in &page.events {
+        assert!(!String::from_utf8_lossy(&e.body).contains(SECRET), "{e:?}");
+    }
+    drop(r);
+    history.close().await.unwrap();
+    let mut files = 0;
+    for entry in std::fs::read_dir(root.data()).unwrap() {
+        let p = entry.unwrap().path();
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with(bridge_storage::history::HISTORY_FILE) {
+            files += 1;
+            let bytes = std::fs::read(&p).unwrap();
+            assert!(
+                !bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()),
+                "{name}"
+            );
+        }
+    }
+    assert!(files >= 1);
 }
 
 // ---------------------------------------------------------------- one real bridge, real child

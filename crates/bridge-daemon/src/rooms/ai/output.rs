@@ -1,5 +1,5 @@
-//! The output side of a room's actor (design §6.1, §6.2; slice S8): the limit on what one room
-//! may store, and the prompt candidates' bookkeeping (no repeats, stale when gone).
+//! The output side of a room's actor (design §6.1, §6.2; slice S8): the limits on what one room
+//! may store, and the prompt candidates' bookkeeping (no repeats, stale when gone or answered).
 //!
 //! The text rules themselves are bridge-pty's (`assemble`, `detect`); this is what the daemon
 //! adds around them. Nothing here writes to the child.
@@ -9,14 +9,21 @@ use std::time::{Duration, Instant};
 use bridge_pty::detect::Candidate;
 
 /// What one room may store of its output (`message.output`), on average and at once. Past it the
-/// block is not stored: `stream.gap{droppedBytes}` and the next stored block is `truncated`.
+/// block is not stored: `stream.gap{droppedBytes, messageIds}` and the next stored block is
+/// `truncated`.
 pub const OUTPUT_BYTES_PER_SEC: u64 = 64 * 1024;
 pub const OUTPUT_BYTES_BURST: u64 = 512 * 1024;
 /// `message.output` events one room may store, on average and at once.
 pub const OUTPUTS_PER_SEC: u64 = 8;
 pub const OUTPUTS_BURST: u64 = 32;
-/// The screen is looked at for a prompt once the output was quiet for this long.
+/// `interaction.detected` events one room may store per minute (and at once). Past it a
+/// candidate is not announced: `stream.gap{reason:"interaction_limit"}`.
+pub const INTERACTIONS_PER_MIN: u64 = 12;
+/// The screen is looked at for a new prompt once the output was quiet for this long (a prompt
+/// shown already goes stale at once when its region changes).
 pub const DETECT_SETTLE: Duration = Duration::from_millis(500);
+/// At most this many ids of blocks that were not stored ride on one `stream.gap`.
+pub const GAP_IDS: usize = 64;
 
 /// A token bucket over bytes and events (room clock).
 pub(super) struct Budget {
@@ -53,11 +60,43 @@ impl Budget {
     }
 }
 
-/// `sha256:<hex>` of the screen region `[first, last]` (`rows` as the converter gives them):
-/// what a later answer is checked against (S9: stale when the region changed).
-pub fn region_digest(rows: &[String], first: u16, last: u16) -> String {
+/// A token bucket over prompt candidates: [`INTERACTIONS_PER_MIN`] a minute, as many at once.
+pub(super) struct PromptBudget {
+    tokens: f64,
+    at: Instant,
+}
+
+impl PromptBudget {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            tokens: INTERACTIONS_PER_MIN as f64,
+            at: now,
+        }
+    }
+
+    pub(super) fn take(&mut self, now: Instant) -> bool {
+        let dt = now.saturating_duration_since(self.at).as_secs_f64();
+        if now > self.at {
+            self.at = now;
+        }
+        let max = INTERACTIONS_PER_MIN as f64;
+        self.tokens = (self.tokens + dt * max / 60.0).min(max);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// `sha256:<hex>` of the screen region `[first, last]` (`rows` as the converter gives them) and
+/// the room's input count `epoch` (one more for every input written): what a later answer is
+/// checked against (S9: stale when the region changed or input came in between). The same text
+/// asked again after an input has another digest.
+pub fn region_digest(rows: &[String], first: u16, last: u16, epoch: u64) -> String {
     let (a, b) = (usize::from(first), usize::from(last));
-    let mut data = format!("{first}:{last}\n").into_bytes();
+    let mut data = format!("{epoch}:{first}:{last}\n").into_bytes();
     for r in rows
         .get(a..=b.min(rows.len().saturating_sub(1)))
         .unwrap_or(&[])
@@ -83,11 +122,20 @@ pub(super) struct PromptChange {
     pub(super) new: Option<(String, Candidate, String)>,
 }
 
+struct Shown {
+    id: String,
+    digest: String,
+    rows: (u16, u16),
+    /// It went out (`interaction.detected`); one over the limit did not, and never goes stale.
+    announced: bool,
+}
+
 /// The prompt candidate shown now (at most one per room). The same region (same digest) is
-/// never reported twice in a row; a changed or vanished one is stale.
+/// never reported twice in a row; a changed or vanished one is stale, and so is the one shown
+/// when input is written (the same text asked again is a new request).
 #[derive(Default)]
 pub(super) struct Prompts {
-    current: Option<(String, String)>,
+    current: Option<Shown>,
 }
 
 impl Prompts {
@@ -99,15 +147,20 @@ impl Prompts {
     ) -> PromptChange {
         let mut change = PromptChange::default();
         match (found, self.current.take()) {
-            (Some((_, digest)), Some((id, d))) if d == digest => {
+            (Some((_, digest)), Some(s)) if s.digest == digest => {
                 // Still the same prompt: nothing new.
-                self.current = Some((id, d));
+                self.current = Some(s);
             }
             (found, previous) => {
-                change.stale = previous.map(|(id, _)| id);
+                change.stale = previous.filter(|s| s.announced).map(|s| s.id);
                 if let Some((c, digest)) = found {
                     let id = new_id();
-                    self.current = Some((id.clone(), digest.clone()));
+                    self.current = Some(Shown {
+                        id: id.clone(),
+                        digest: digest.clone(),
+                        rows: c.rows,
+                        announced: true,
+                    });
                     change.new = Some((id, c, digest));
                 }
             }
@@ -115,9 +168,38 @@ impl Prompts {
         change
     }
 
+    /// The new prompt was not announced (over the room's limit): it is not reported again while
+    /// it stays, and never reported stale.
+    pub(super) fn unannounced(&mut self) {
+        if let Some(s) = &mut self.current {
+            s.announced = false;
+        }
+    }
+
+    /// Whether a prompt is shown.
+    pub(super) fn shown(&self) -> bool {
+        self.current.is_some()
+    }
+
+    /// The screen changed: the prompt shown is stale at once (no quiet needed, a spinner
+    /// elsewhere does not hold it up) if `digest` of its region is another now.
+    pub(super) fn recheck(&mut self, digest: impl FnOnce(u16, u16) -> String) -> Option<String> {
+        let s = self.current.as_ref()?;
+        if digest(s.rows.0, s.rows.1) == s.digest {
+            return None;
+        }
+        self.end()
+    }
+
+    /// Input is written to the child: the prompt shown is used up (stale); the same text asked
+    /// again is a new request.
+    pub(super) fn consume(&mut self) -> Option<String> {
+        self.end()
+    }
+
     /// The process ended: the prompt shown, if any, is stale.
     pub(super) fn end(&mut self) -> Option<String> {
-        self.current.take().map(|(id, _)| id)
+        self.current.take().filter(|s| s.announced).map(|s| s.id)
     }
 }
 
@@ -152,6 +234,34 @@ mod tests {
         assert!(b.take(t0 + Duration::from_millis(200), 1));
     }
 
+    /// T1: the byte limit alone (few, large blocks) stops a block while events are left.
+    #[test]
+    fn the_byte_limit_alone_stops_a_block() {
+        let t0 = Instant::now();
+        let mut b = Budget::new(t0);
+        let block = 32 * 1024;
+        for _ in 0..(OUTPUT_BYTES_BURST as usize / block) {
+            assert!(b.take(t0, block));
+        }
+        // 16 events used of 32: still refused, for the bytes.
+        assert!(!b.take(t0, block));
+        assert!(!b.take(t0 + Duration::from_millis(100), block));
+        // Six tenths of a second refill more than 32 KiB.
+        assert!(b.take(t0 + Duration::from_millis(600), block));
+    }
+
+    #[test]
+    fn the_prompt_budget_is_twelve_a_minute() {
+        let t0 = Instant::now();
+        let mut b = PromptBudget::new(t0);
+        for _ in 0..INTERACTIONS_PER_MIN {
+            assert!(b.take(t0));
+        }
+        assert!(!b.take(t0));
+        assert!(!b.take(t0 + Duration::from_secs(4)));
+        assert!(b.take(t0 + Duration::from_secs(6)));
+    }
+
     #[test]
     fn a_prompt_is_reported_once_and_goes_stale() {
         let mut p = Prompts::default();
@@ -181,17 +291,46 @@ mod tests {
         assert_eq!(p.end(), None);
     }
 
+    /// D3: input used the prompt up: the same region asked again is a new request; a change of
+    /// the region is stale at once; one over the limit is never stale.
     #[test]
-    fn the_digest_covers_the_region_only() {
+    fn input_uses_a_prompt_up() {
+        let mut p = Prompts::default();
+        let mut n = 0;
+        let mut id = || {
+            n += 1;
+            format!("int-{n}")
+        };
+        p.seen(Some((cand("a"), "d1".into())), &mut id);
+        assert_eq!(p.consume().as_deref(), Some("int-1"));
+        assert!(!p.shown());
+        let c = p.seen(Some((cand("a"), "d1".into())), &mut id);
+        assert_eq!(c.new.as_ref().map(|x| x.0.as_str()), Some("int-2"));
+        assert_eq!(c.stale, None);
+        assert_eq!(p.recheck(|_, _| "d1".into()), None);
+        assert_eq!(p.recheck(|_, _| "other".into()).as_deref(), Some("int-2"));
+        p.seen(Some((cand("b"), "d2".into())), &mut id);
+        p.unannounced();
+        assert_eq!(
+            p.seen(Some((cand("b"), "d2".into())), &mut id),
+            PromptChange::default()
+        );
+        assert_eq!(p.recheck(|_, _| "gone".into()), None);
+        assert!(!p.shown());
+    }
+
+    #[test]
+    fn the_digest_covers_the_region_and_the_input_count() {
         let rows: Vec<String> = ["x", "Continue? (y/n)", "  "].map(String::from).to_vec();
-        let a = region_digest(&rows, 1, 1);
+        let a = region_digest(&rows, 1, 1, 0);
         assert!(a.starts_with("sha256:") && a.len() == 71);
         let mut other = rows.clone();
         other[0] = "changed above".into();
-        assert_eq!(region_digest(&other, 1, 1), a);
+        assert_eq!(region_digest(&other, 1, 1, 0), a);
+        assert_ne!(region_digest(&rows, 1, 1, 1), a, "after an input");
         other[1] = "Continue? [y/N]".into();
-        assert_ne!(region_digest(&other, 1, 1), a);
+        assert_ne!(region_digest(&other, 1, 1, 0), a);
         // Out of range: no panic.
-        let _ = region_digest(&rows, 5, 9);
+        let _ = region_digest(&rows, 5, 9, 0);
     }
 }

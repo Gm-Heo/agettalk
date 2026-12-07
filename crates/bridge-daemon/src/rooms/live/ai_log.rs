@@ -200,9 +200,6 @@ pub(crate) mod mem {
         pub reads: Mutex<(usize, usize)>,
         /// Appends of these rooms fail (`NotSaved`), the others of the same call go through.
         pub fail_rooms: Mutex<HashSet<String>>,
-        /// Once set, the first append in which some event fails sets `hold` before it answers
-        /// (the appends after it wait): the state right after that batch can be looked at.
-        pub hold_after_failure: AtomicBool,
         /// `page`, `range` and `replay_complete` wait for `read_release` while this is set (a
         /// slow history).
         pub hold_reads: AtomicBool,
@@ -317,7 +314,7 @@ pub(crate) mod mem {
                 me.wait_writes().await;
                 let failing = me.fail_rooms.lock().unwrap().clone();
                 let mut s = me.state.lock().unwrap();
-                let results: Vec<Result<u64, HistoryError>> = events
+                events
                     .into_iter()
                     .map(|e| {
                         if !is_persistent_kind(&e.kind) {
@@ -337,13 +334,7 @@ pub(crate) mod mem {
                         });
                         Ok(seq)
                     })
-                    .collect();
-                if results.iter().any(Result::is_err)
-                    && me.hold_after_failure.swap(false, Ordering::SeqCst)
-                {
-                    me.hold.store(true, Ordering::SeqCst);
-                }
-                results
+                    .collect()
             })
         }
 

@@ -121,6 +121,9 @@ pub(crate) struct AiLive {
     /// (S8 item 0). Their history is deleted only after `Times::orphan_grace`, if then the store
     /// is still known in full and still names none of them ([`AiLive::sweep_suspects`]).
     suspects: Mutex<BTreeMap<String, Instant>>,
+    /// **Tests only**: orphan audit entries whose follow-up (delete or keep) has decided.
+    #[cfg(test)]
+    orphan_followups: std::sync::atomic::AtomicUsize,
 }
 
 /// A room that is being created has no record and no ACL (its creator only).
@@ -265,6 +268,8 @@ impl Live {
             unsettled: Mutex::new(BTreeSet::new()),
             orphans: Mutex::new(BTreeMap::new()),
             suspects: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            orphan_followups: Default::default(),
         });
         if self.ai.set(ai.clone()).is_err() {
             return false;
@@ -336,6 +341,25 @@ impl AiLive {
     #[cfg(test)]
     pub(crate) fn set_times(&self, t: Times) {
         *self.times.lock().unwrap_or_else(|p| p.into_inner()) = t;
+    }
+
+    /// **Tests only**: the rooms whose history is noted as possibly orphaned.
+    #[cfg(test)]
+    pub(crate) fn suspect_ids(&self) -> Vec<String> {
+        self.suspects().keys().cloned().collect()
+    }
+
+    /// **Tests only**: the deletion of `room`'s history failed and waits to be tried again.
+    #[cfg(test)]
+    pub(crate) fn clearing_failed(&self, room: &str) -> bool {
+        self.orphans().get(room).is_some_and(Option::is_some)
+    }
+
+    /// **Tests only**: a deletion of `room`'s history was started in this run (running, or
+    /// failed and waiting).
+    #[cfg(test)]
+    pub(crate) fn deletion_started(&self, room: &str) -> bool {
+        self.orphans().contains_key(room)
     }
 
     // ------------------------------------------------------------------ hooks
@@ -465,22 +489,42 @@ impl AiLive {
                     };
                     let audit = live.backend.audit(note);
                     let ai = Arc::downgrade(self);
+                    let weak_live = Arc::downgrade(live);
                     self.runtime.spawn(async move {
                         let written = audit.await.is_ok();
-                        let Some(ai) = ai.upgrade() else {
-                            return;
-                        };
-                        if written {
-                            tracing::warn!(room = %id, "the history of an AI room that is not stored any more is deleted");
-                            ai.clear_history(id);
-                        } else {
-                            tracing::error!(room = %id, "the audit entry of an orphaned AI room history was not saved; the history is kept");
-                            ai.suspects().insert(id, Instant::now());
+                        if let (Some(ai), Some(live)) = (ai.upgrade(), weak_live.upgrade()) {
+                            ai.after_orphan_audit(&live, id, written);
                         }
                     });
                 }
             }
         }
+    }
+
+    /// The audit entry `historyOrphanCleared` of `id` was written (or not). The deletion follows
+    /// only if the room is **still** known to have no record and to be unused (O1: looked at
+    /// again here, a record that came back meanwhile keeps the history); an entry that was not
+    /// written notes the room again.
+    fn after_orphan_audit(self: &Arc<Self>, live: &Arc<Live>, id: String, written: bool) {
+        if !written {
+            tracing::error!(room = %id, "the audit entry of an orphaned AI room history was not saved; the history is kept");
+            self.suspects().insert(id, Instant::now());
+        } else if self.known_unstored(live, &id) == Some(true) {
+            tracing::warn!(room = %id, "the history of an AI room that is not stored any more is deleted");
+            self.clear_history(id);
+        } else {
+            tracing::warn!(room = %id, "an AI room history noted as orphaned is named again or in use; it is kept");
+        }
+        #[cfg(test)]
+        self.orphan_followups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// **Tests only**: how many orphan audit entries were followed up.
+    #[cfg(test)]
+    pub(crate) fn audit_followups_done(&self) -> usize {
+        self.orphan_followups
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Delete the history of a deleted room (bridge-storage `clear_room`), in a task; if that

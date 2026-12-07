@@ -144,15 +144,16 @@ pub struct ScreenRow {
     pub i: u16,
     /// Empty when `masked`.
     pub text: String,
-    /// The row may show what a `secret` message made the child echo (minimal until S8).
+    /// The row may show what a `secret` message made the child echo (`bridge_pty::assemble`'s
+    /// masking gate).
     pub masked: bool,
 }
 
 /// What a room reports, in order, on its bounded channel ([`super::EVENT_CAPACITY`]). Every
-/// event comes from the room's actor thread. `MessageDelta`, `ScreenSnapshot`, `RoomActivity`
-/// and `OutputGap` are dropped when the channel is full (a dropped snapshot makes the next one
-/// full, a dropped delta is sent again from where it started, a dropped gap is counted into the
-/// next); the others wait for room in it, at most [`super::CONSUMER_STALL`].
+/// event comes from the room's actor thread. `MessageDelta`, `ScreenSnapshot`, `RoomActivity`,
+/// `OutputGap` and `InteractionGap` are dropped when the channel is full (a dropped snapshot
+/// makes the next one full, a dropped delta is sent again from where it started, a dropped gap
+/// is counted into the next); the others wait for room in it, at most [`super::CONSUMER_STALL`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AiEvent {
     RoomState {
@@ -235,11 +236,21 @@ pub enum AiEvent {
     },
     /// Output blocks were not stored because of the room's output limit
     /// ([`super::OUTPUT_BYTES_PER_SEC`]): `stream.gap`, droppable (what it misses is counted
-    /// on until one gets through, and the next stored block is `truncated`).
+    /// on until one gets through, and the next stored block is `truncated`). `message_ids`: the
+    /// blocks not stored (at most [`super::GAP_IDS`]), whose deltas the client drops.
     OutputGap {
         room_id: String,
         generation: u32,
         dropped_bytes: u64,
+        message_ids: Vec<String>,
+    },
+    /// Prompt candidates were not announced because of the room's limit
+    /// ([`super::INTERACTIONS_PER_MIN`]): `stream.gap{reason:"interaction_limit"}`, droppable
+    /// (counted on until one gets through).
+    InteractionGap {
+        room_id: String,
+        generation: u32,
+        dropped: u64,
     },
     /// A prompt candidate on the screen (`interaction.detected`, stored; S8). Detected only:
     /// nothing is ever written to the child because of it here (answers are S9).
