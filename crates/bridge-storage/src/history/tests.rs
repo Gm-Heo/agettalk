@@ -1511,3 +1511,95 @@ fn set_aside_moves_the_file_and_its_log_and_replaces_the_older_generation() {
     assert_eq!(fs::read(&wal).unwrap(), b"wal-4");
     assert!(!kept_wal.exists());
 }
+
+/// A flood of output past its own limit costs only output events: the user's messages, delivery
+/// states and `session.ended` stay; the room's floor goes past the newest output dropped, so a
+/// replay from below it is not complete (a snapshot), while `page` still has the kept events.
+#[tokio::test]
+async fn a_flood_of_output_drops_output_before_the_other_kinds() {
+    let d = Dir::new();
+    let limits = Limits {
+        room_output_events: 4,
+        ..Limits::default()
+    };
+    let h = open_limited(&d, limits).await;
+    let user = h
+        .append(NewEvent::new("room-a", "message.user", body(1)))
+        .await
+        .unwrap();
+    let mut outs = Vec::new();
+    for i in 0..3 {
+        outs.push(h.append(ev("room-a", 10 + i)).await.unwrap());
+    }
+    let delivery = h
+        .append(NewEvent::new("room-a", "message.delivery", body(2)))
+        .await
+        .unwrap();
+    for i in 0..5 {
+        outs.push(h.append(ev("room-a", 20 + i)).await.unwrap());
+    }
+    let ended = h
+        .append(NewEvent::new("room-a", "session.ended", body(3)))
+        .await
+        .unwrap();
+    // 8 outputs were appended; the 4 newest are kept.
+    let kept = &outs[4..];
+    let mut want = vec![user, delivery];
+    want.extend_from_slice(kept);
+    want.push(ended);
+    want.sort_unstable();
+    assert_eq!(seqs(&h.recent("room-a", 100).await.unwrap()), want);
+    // The floor is just past the newest output dropped, above the user message.
+    let floor = outs[3] + 1;
+    assert_eq!(h.room_oldest_seq("room-a").await.unwrap(), floor);
+    let a = rooms(&["room-a"]);
+    assert!(h.replay_complete(floor - 1, &a).await);
+    assert!(!h.replay_complete(floor - 2, &a).await);
+    assert!(!h.replay_complete(0, &a).await);
+    // Another room is not touched.
+    assert!(h.replay_complete(0, &rooms(&["room-b"])).await);
+    h.close().await.unwrap();
+    // The counts are read back from the file: one more output drops exactly one more.
+    let h = open_limited(&d, limits).await;
+    let more = h.append(ev("room-a", 99)).await.unwrap();
+    let got = seqs(&h.recent("room-a", 100).await.unwrap());
+    assert!(got.contains(&user) && got.contains(&delivery) && got.contains(&ended));
+    assert!(got.contains(&more) && !got.contains(&kept[0]));
+    assert_eq!(got.len(), want.len());
+    h.close().await.unwrap();
+}
+
+/// Past the room's total event limit the output goes first too; the others only when no output
+/// is left to drop.
+#[tokio::test]
+async fn the_event_limit_takes_output_first_and_the_rest_only_after() {
+    let d = Dir::new();
+    let limits = Limits {
+        room_events: 4,
+        ..Limits::default()
+    };
+    let h = open_limited(&d, limits).await;
+    let user = h
+        .append(NewEvent::new("room-a", "message.user", body(1)))
+        .await
+        .unwrap();
+    let out = h.append(ev("room-a", 2)).await.unwrap();
+    let delivery = h
+        .append(NewEvent::new("room-a", "message.delivery", body(3)))
+        .await
+        .unwrap();
+    for i in 0..3 {
+        h.append(NewEvent::new("room-a", "message.user", body(10 + i)))
+            .await
+            .unwrap();
+    }
+    // 5 user messages and the delivery would be 6 > 4 with the output gone: the oldest of the
+    // others go now.
+    let got = h.recent("room-a", 100).await.unwrap();
+    assert_eq!(got.len(), 4);
+    assert!(!seqs(&got).contains(&out) && !seqs(&got).contains(&user));
+    assert!(seqs(&got).contains(&delivery));
+    assert!(got.iter().all(|e| e.kind != "message.output"));
+    assert_eq!(h.room_oldest_seq("room-a").await.unwrap(), out + 1);
+    h.close().await.unwrap();
+}

@@ -54,7 +54,13 @@
 //!   wants that event); until then its events stay in the file and in [`History::range`].
 //! * **Retention (AI-D7)**: per room [`MAX_ROOM_EVENTS`] events and [`MAX_ROOM_BYTES`], in all
 //!   [`MAX_TOTAL_BYTES`] (sealed body bytes, not the file size). The oldest go first, in the
-//!   commit that went over; `room_trim` or `oldestSeq` say what is gone.
+//!   commit that went over; `room_trim` or `oldestSeq` say what is gone. **Output first**: the
+//!   kinds of [`OUTPUT_KINDS`] (a flood of output) also have their own limit per room,
+//!   [`MAX_ROOM_OUTPUT_EVENTS`], and a room that is over any of its limits loses its oldest
+//!   output events before anything else (the user's messages, delivery states, approvals and
+//!   `session.ended` stay until the room holds nothing else to drop). The room's floor goes to
+//!   just past the newest event dropped, so a replay from below it is incomplete (a snapshot, as
+//!   after any trim), even if older events of the other kinds are still there (`page` has them).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -86,6 +92,8 @@ pub const CHECKPOINT_EVERY: u64 = 4096;
 
 /// Events kept per room; the oldest go first.
 pub const MAX_ROOM_EVENTS: u64 = 20_000;
+/// Events of [`OUTPUT_KINDS`] kept per room; the oldest go first.
+pub const MAX_ROOM_OUTPUT_EVENTS: u64 = 15_000;
 /// Sealed body bytes kept per room.
 pub const MAX_ROOM_BYTES: u64 = 32 << 20;
 /// Sealed body bytes kept in all.
@@ -116,6 +124,26 @@ pub const PERSISTENT_KINDS: [&str; 11] = [
     "approval.resolved",
     "session.ended",
 ];
+
+/// The kinds a flood of output makes: dropped before any other kind (retention, AI-D7).
+pub const OUTPUT_KINDS: [&str; 3] = [
+    "message.output",
+    "interaction.detected",
+    "interaction.resolved",
+];
+
+fn is_output_kind(kind: &str) -> bool {
+    OUTPUT_KINDS.contains(&kind)
+}
+
+/// `'a', 'b'`: the output kinds for an SQL `IN (...)` (fixed names, never user input).
+fn output_kinds_sql() -> String {
+    OUTPUT_KINDS
+        .iter()
+        .map(|k| format!("'{k}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 const MAX_ROOM_ID: usize = 128;
 /// Queued requests; when it is full, callers wait without blocking a thread.
@@ -511,6 +539,7 @@ pub type HistoryFaultHook = Arc<dyn Fn(HistoryFault) -> io::Result<()> + Send + 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Limits {
     pub(crate) room_events: u64,
+    pub(crate) room_output_events: u64,
     pub(crate) room_bytes: u64,
     pub(crate) total_bytes: u64,
 }
@@ -519,6 +548,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             room_events: MAX_ROOM_EVENTS,
+            room_output_events: MAX_ROOM_OUTPUT_EVENTS,
             room_bytes: MAX_ROOM_BYTES,
             total_bytes: MAX_TOTAL_BYTES,
         }
@@ -725,6 +755,8 @@ fn open_event(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RoomStats {
     events: u64,
+    /// Of `events`, those of [`OUTPUT_KINDS`].
+    output_events: u64,
     bytes: u64,
 }
 
@@ -811,14 +843,18 @@ fn read_facts(conn: &Connection, sealer: &Sealer) -> Result<Facts, DbError> {
 
     let mut rooms = HashMap::new();
     let mut total_bytes = 0u64;
-    let mut q =
-        conn.prepare("SELECT room_id, COUNT(*), SUM(length(body)) FROM event GROUP BY room_id")?;
+    let mut q = conn.prepare(&format!(
+        "SELECT room_id, COUNT(*), SUM(length(body)), \
+         SUM(CASE WHEN kind IN ({}) THEN 1 ELSE 0 END) FROM event GROUP BY room_id",
+        output_kinds_sql()
+    ))?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
         let room: String = r.get(0)?;
         let stats = RoomStats {
             events: to_u64(r.get(1)?, "count")?,
             bytes: to_u64(r.get(2)?, "size")?,
+            output_events: to_u64(r.get(3)?, "count")?,
         };
         total_bytes = total_bytes.saturating_add(stats.bytes);
         rooms.insert(room, stats);
@@ -1501,6 +1537,7 @@ fn write_batch(
                 .map_err(sq)?;
             let st = next.rooms.entry(e.room_id.clone()).or_default();
             st.events += 1;
+            st.output_events += u64::from(is_output_kind(&e.kind));
             st.bytes += sealed.len() as u64;
             next.total_bytes += sealed.len() as u64;
             touched.insert(e.room_id.as_str());
@@ -1542,26 +1579,68 @@ fn trim(
     let mut deleted = false;
     for &room in touched {
         let st = next.rooms.get(room).copied().unwrap_or_default();
-        if st.events <= limits.room_events && st.bytes <= limits.room_bytes {
+        let over = |s: RoomStats| {
+            s.events > limits.room_events
+                || s.bytes > limits.room_bytes
+                || s.output_events > limits.room_output_events
+        };
+        if !over(st) {
             continue;
         }
-        let (mut left, mut cut) = (st, None);
+        let mut left = st;
+        let mut cut_out = None;
+        // First the oldest output events, as far as they help (the event and byte limits too).
         {
-            let mut q =
-                tx.prepare("SELECT seq, length(body) FROM event WHERE room_id = ?1 ORDER BY seq")?;
+            let mut q = tx.prepare(&format!(
+                "SELECT seq, length(body) FROM event WHERE room_id = ?1 AND kind IN ({}) \
+                 ORDER BY seq",
+                output_kinds_sql()
+            ))?;
             let mut rows = q.query(params![room])?;
-            while left.events > limits.room_events || left.bytes > limits.room_bytes {
+            while over(left) && left.output_events > 0 {
                 let Some(r) = rows.next()? else { break };
-                cut = Some(to_u64(r.get(0)?, "sequence")?);
+                cut_out = Some(to_u64(r.get(0)?, "sequence")?);
                 left.events = left.events.saturating_sub(1);
+                left.output_events = left.output_events.saturating_sub(1);
                 left.bytes = left.bytes.saturating_sub(to_u64(r.get(1)?, "size")?);
             }
         }
-        let Some(cut) = cut else { continue };
-        tx.execute(
-            "DELETE FROM event WHERE room_id = ?1 AND seq <= ?2",
-            params![room, to_i64(cut)?],
-        )?;
+        if let Some(cut) = cut_out {
+            tx.execute(
+                &format!(
+                    "DELETE FROM event WHERE room_id = ?1 AND seq <= ?2 AND kind IN ({})",
+                    output_kinds_sql()
+                ),
+                params![room, to_i64(cut)?],
+            )?;
+        }
+        // Then, if that was not enough, the oldest of any kind.
+        let mut cut_any = None;
+        if over(left) {
+            let mut q = tx.prepare(
+                "SELECT seq, length(body), kind FROM event WHERE room_id = ?1 ORDER BY seq",
+            )?;
+            let mut rows = q.query(params![room])?;
+            while over(left) {
+                let Some(r) = rows.next()? else { break };
+                let seq = to_u64(r.get(0)?, "sequence")?;
+                cut_any = Some(seq);
+                left.events = left.events.saturating_sub(1);
+                if is_output_kind(&r.get::<_, String>(2)?) {
+                    left.output_events = left.output_events.saturating_sub(1);
+                }
+                left.bytes = left.bytes.saturating_sub(to_u64(r.get(1)?, "size")?);
+            }
+        }
+        if let Some(cut) = cut_any {
+            tx.execute(
+                "DELETE FROM event WHERE room_id = ?1 AND seq <= ?2",
+                params![room, to_i64(cut)?],
+            )?;
+        }
+        let Some(cut) = cut_out.max(cut_any) else {
+            continue;
+        };
         next.total_bytes = next
             .total_bytes
             .saturating_sub(st.bytes.saturating_sub(left.bytes));
@@ -1579,7 +1658,8 @@ fn trim(
         let mut cut = None;
         let mut minus: HashMap<String, RoomStats> = HashMap::new();
         {
-            let mut q = tx.prepare("SELECT seq, room_id, length(body) FROM event ORDER BY seq")?;
+            let mut q =
+                tx.prepare("SELECT seq, room_id, length(body), kind FROM event ORDER BY seq")?;
             let mut rows = q.query([])?;
             let mut total = next.total_bytes;
             while total > limits.total_bytes {
@@ -1588,6 +1668,7 @@ fn trim(
                 let len = to_u64(r.get(2)?, "size")?;
                 let m = minus.entry(r.get(1)?).or_default();
                 m.events += 1;
+                m.output_events += u64::from(is_output_kind(&r.get::<_, String>(3)?));
                 m.bytes += len;
                 total = total.saturating_sub(len);
             }
@@ -1598,6 +1679,7 @@ fn trim(
                 next.total_bytes = next.total_bytes.saturating_sub(m.bytes);
                 if let Some(st) = next.rooms.get_mut(&room) {
                     st.events = st.events.saturating_sub(m.events);
+                    st.output_events = st.output_events.saturating_sub(m.output_events);
                     st.bytes = st.bytes.saturating_sub(m.bytes);
                     if st.events == 0 {
                         next.rooms.remove(&room);

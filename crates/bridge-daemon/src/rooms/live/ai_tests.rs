@@ -2310,33 +2310,46 @@ async fn a_batch_that_fails_in_part_sends_only_what_was_committed() {
     quick(&r, |t| t.probe_every = Duration::from_secs(600));
     drain(&mut rx);
     r.log.hold.store(true, Ordering::SeqCst);
-    let a = mid(&send(&r, A, &one, "a", "c-1"));
+    let _a = mid(&send(&r, A, &one, "a", "c-1"));
     tokio::time::sleep(Duration::from_millis(100)).await;
     r.log.fail_rooms.lock().unwrap().insert(two.clone());
     // Both wait behind the held commit, and go in the next batch together.
     let b = mid(&send(&r, A, &two, "b", "c-2"));
     let c = mid(&send(&r, A, &one, "c", "c-3"));
     tokio::time::sleep(Duration::from_millis(200)).await;
+    // The commit after this mixed batch waits, so the state right after it can be looked at.
+    r.log.hold_after_failure.store(true, Ordering::SeqCst);
     r.log.release_hold();
-    let (mut sent_a, mut sent_c, mut unavailable) = (false, false, None);
+    let mut seen: Vec<ServerEvent> = Vec::new();
+    let mut unavailable = None;
+    let is_c = |e: &ServerEvent| e.kind == "message.user" && e.payload["messageId"] == c.as_str();
     tokio::time::timeout(T, async {
-        while !(sent_a && sent_c && unavailable.is_some()) {
+        while unavailable.is_none() || !seen.iter().any(&is_c) {
             let e = rx.recv().await.unwrap();
-            sent_a |= delivered(&a, "sent")(&e);
-            sent_c |= delivered(&c, "sent")(&e);
             if e.kind == "history.unavailable" {
                 unavailable = Some(e.payload["roomId"].clone());
             }
+            seen.push(e);
         }
     })
     .await
     .expect("in time");
     assert_eq!(unavailable.unwrap(), two.as_str());
+    until(|| terminal(&r, 0).written().len() == 2).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
+    seen.extend(drain(&mut rx));
+    // Verifies: right after the mixed batch the failed room's events were not sent and the
+    // other room's were (with a sequence), and the failed room is locked while the other is not.
     assert!(
-        drain(&mut rx)
-            .iter()
-            .all(|e| e.payload["messageId"] != b.as_str() || e.sequence.is_none()),
+        seen.iter()
+            .filter(|e| e.payload["messageId"] == b.as_str())
+            .all(|e| e.sequence.is_none()),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|e| is_c(e) && e.sequence.is_some() && e.payload["roomId"] == one.as_str()),
+        "{seen:?}"
     );
     let (h1, h2) = (
         r.ai().rooms.get(&one).unwrap(),
@@ -2354,7 +2367,8 @@ async fn a_batch_that_fails_in_part_sends_only_what_was_committed() {
             .iter()
             .any(|e| e.room_id == two && String::from_utf8_lossy(&e.body).contains(&b))
     );
-    // A commit of another room that works unlocks it.
+    // S7 rule: the next commit that works unlocks it; let the held commits go.
+    r.log.release_hold();
     r.log.fail_rooms.lock().unwrap().clear();
     let d = mid(&send(&r, A, &one, "d", "c-4"));
     next(&mut rx, delivered(&d, "sent")).await;

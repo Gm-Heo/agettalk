@@ -37,3 +37,4 @@ key.properties
 *.p8
 *.cer
 target-ui/
+target-*/
