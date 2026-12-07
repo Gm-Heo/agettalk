@@ -241,13 +241,15 @@ fn commands() -> Vec<(&'static str, String)> {
         (
             "execProfileCwdLabelsSet",
             format!(
-                r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":["앱",""]}}}}"#
+                r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":["앱",""],"expectedDigest":"{EXEC_DIGEST}"}}}}"#
             ),
         ),
     ]
 }
 
 const EXEC_ID: &str = "exec-0123456789abcdef0123456789abcdef";
+/// The `digest` of [`EXEC_VIEW`]: what a label change expects.
+const EXEC_DIGEST: &str = "sha256:abababababababababababababababababababababababababababababababab";
 /// What the owner types for an execution profile: no hash, size or file ID.
 const EXEC_SPEC: &str = r#"{"name":"Claude","path":"D:\\tools\\claude.exe","shell":false,"entryFiles":[],"args":["--verbose",""],"resumeArgs":["--continue"],"cwdChoices":["D:\\work\\app","D:\\work\\lib"],"envSet":[{"name":"LANG","value":"ko_KR.UTF-8"}],"envPass":["ANTHROPIC_API_KEY"],"approval":{"signAllow":true,"detectors":"basic","interactionTtlSec":300},"readiness":"userConfirm","ptyDefault":{"rows":40,"cols":100}}"#;
 const EXEC_CONFIRM: &str = r#"{"word":"재승인","review":"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}"#;
@@ -8071,16 +8073,30 @@ fn a_review_of_another_profile_does_not_answer_an_update() {
 fn exec_cwd_labels_are_checked_on_the_wire() {
     let set = |labels: &str| {
         req_doc(&format!(
-            r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":{labels}}}}}"#
+            r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":{labels},"expectedDigest":"{EXEC_DIGEST}"}}}}"#
         ))
     };
     let long_ok = format!(r#"["{}"]"#, "a".repeat(64));
-    for ok in [r#"[]"#, r#"[""]"#, r#"["앱","","문서"]"#, long_ok.as_str()] {
+    // Kept as typed: the rule only refuses separators, so these are not "paths" (decided, not
+    // widened).
+    for ok in [
+        r#"[]"#,
+        r#"[""]"#,
+        r#"["앱","","문서"]"#,
+        r#"["","",""]"#,
+        long_ok.as_str(),
+        r#"["a／b"]"#,
+        r#"["a＼b"]"#,
+        r#"[".."]"#,
+        r#"["C："]"#,
+        r#"["D 드라이브"]"#,
+    ] {
         let r = decode_request(set(ok).as_bytes()).unwrap();
         let Command::ExecProfileCwdLabelsSet(l) = r.cmd else {
             panic!("{ok}");
         };
         assert_eq!(l.profile_id.as_str(), EXEC_ID);
+        assert_eq!(l.expected_digest.as_str(), EXEC_DIGEST);
     }
     let too_long = format!(r#"["{}"]"#, "a".repeat(65));
     let seventeen = format!("[{}]", vec![r#""x""#; 17].join(","));
@@ -8097,14 +8113,34 @@ fn exec_cwd_labels_are_checked_on_the_wire() {
         r#"["😀"]"#,
         r#"[1]"#,
         r#"null"#,
+        // The same label on two folders.
+        r#"["앱","앱"]"#,
+        r#"["앱","","앱"]"#,
     ] {
         assert!(decode_request(set(bad).as_bytes()).is_err(), "{bad}");
     }
-    // Without the labels, or with another key: refused.
-    let missing = req_doc(&format!(
-        r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}"}}}}"#
-    ));
-    assert!(decode_request(missing.as_bytes()).is_err());
+    // Without the labels, without the digest, a digest of another form, or another key:
+    // refused.
+    for missing in [
+        format!(
+            r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","expectedDigest":"{EXEC_DIGEST}"}}}}"#
+        ),
+        format!(r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":[]}}}}"#),
+        format!(
+            r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":[],"expectedDigest":null}}}}"#
+        ),
+        format!(
+            r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":[],"expectedDigest":"abab"}}}}"#
+        ),
+        format!(
+            r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":[],"expectedDigest":"{EXEC_DIGEST}","x":1}}}}"#
+        ),
+    ] {
+        assert!(
+            decode_request(req_doc(&missing).as_bytes()).is_err(),
+            "{missing}"
+        );
+    }
 
     // A view: the labels are required, and never more than the folders.
     let page = |view: &str| {

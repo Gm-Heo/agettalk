@@ -1384,8 +1384,9 @@ mod tests {
         let mut spec = win_spec();
         spec.cwd_choices = (0..MAX_CWD_CHOICES).map(|i| format!(r"D:\w\{i}")).collect();
         let id = reg.create(spec, |_| false).unwrap();
-        let label = "a".repeat(64);
-        reg.set_cwd_labels(&id, vec![label.clone(); MAX_CWD_CHOICES])
+        // Distinct: one label may not be on two folders.
+        let label = |i: usize| format!("{}{i:x}", "a".repeat(63));
+        reg.set_cwd_labels(&id, (0..MAX_CWD_CHOICES).map(label).collect())
             .unwrap();
         let full = ExecProfileListResult::from_registry(&reg, true);
         assert!(!full.truncated);
@@ -1394,7 +1395,8 @@ mod tests {
         assert!(
             slots
                 .iter()
-                .all(|s| s.label.as_deref() == Some(label.as_str()))
+                .enumerate()
+                .all(|(i, s)| s.label.as_deref() == Some(label(i).as_str()))
         );
         assert!(serde_json::to_vec(&full.items[0]).unwrap().len() < 4096);
     }

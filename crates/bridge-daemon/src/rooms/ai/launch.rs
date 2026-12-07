@@ -576,7 +576,9 @@ mod tests {
     #[test]
     fn open_dir_fd_refuses_links_and_files() {
         use std::os::unix::fs::MetadataExt;
-        let base = std::env::temp_dir().join(format!("agettalk-openfd-{}", std::process::id()));
+        // A private folder below `AGETTALK_TEST_ROOT`, deleted when `root` is dropped.
+        let root = bridge_storage::test_support::TestRoot::new();
+        let base = root.path();
         let dir = base.join("d");
         let other = base.join("o");
         std::fs::create_dir_all(&dir).unwrap();
@@ -592,7 +594,6 @@ mod tests {
         let link = open_dir_fd(&base.join("l"), id);
         let file = open_dir_fd(&base.join("f"), id);
         let moved = open_dir_fd(&other, id);
-        let _ = std::fs::remove_dir_all(&base);
         assert!(ok.is_ok(), "{ok:?}");
         assert!(link.is_err() && file.is_err() && moved.is_err());
     }

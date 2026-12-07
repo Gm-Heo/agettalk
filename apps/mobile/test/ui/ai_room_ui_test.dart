@@ -802,10 +802,10 @@ void main() {
       ],
     };
 
-    Future<void> answer(WidgetTester t, AiUi h, List<Map<String, Object?>> items) async {
+    Future<void> answer(WidgetTester t, AiUi h, List<Map<String, Object?>> items, {bool truncated = false}) async {
       h.bridge.event(
         'exec.profile.list.result',
-        {'v': 1, 'items': items, 'truncated': false},
+        {'v': 1, 'items': items, 'truncated': truncated},
         crid: h.bridge.crid(h.bridge.last('exec.profile.list')),
       );
       await flush(t);
@@ -858,6 +858,19 @@ void main() {
       await t.tap(find.byKey(const ValueKey('ai-create-submit')));
       await flush(t);
       expect(h.bridge.payload(h.bridge.last('room.create')), {'profileId': 'exec-1', 'name': '작업', 'cwdIndex': 1});
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('create screen: a truncated list says one line, a whole list does not', (t) async {
+      final h = await openCreate(t);
+      await answer(t, h, [profile('exec-1')], truncated: true);
+      expect(find.byKey(const ValueKey('ai-profile-0')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-profiles-truncated')), findsOneWidget);
+      expect(find.text('프로필이 더 있습니다(PC에서 정리하세요)'), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+      final g = await openCreate(t);
+      await answer(t, g, [profile('exec-1')]);
+      expect(find.byKey(const ValueKey('ai-profiles-truncated')), findsNothing);
       await t.pumpWidget(const SizedBox());
     });
 

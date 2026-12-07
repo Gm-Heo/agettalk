@@ -580,7 +580,8 @@ pub fn spec_is_shell(spec: &ExecProfileSpec) -> bool {
 /// **Shown on the phone** instead of "폴더 N". Saving them needs no approval (display only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecLabelsForm {
-    /// The profile as listed: its folders, and the labels it has now.
+    /// The profile as listed: its folders, the labels it has now, and its `digest`, which the
+    /// save sends as `expectedDigest`.
     pub profile: ExecProfileView,
     /// One per folder of `profile`, as typed.
     pub labels: Vec<String>,
@@ -618,6 +619,18 @@ impl ExecLabelsForm {
         if out.len() > self.profile.cwd_choices.as_slice().len() {
             problems.push((0, text::EXEC_LABELS_TOO_MANY.to_owned()));
         }
+        // The phone tells the folders apart by their labels: one label, one folder. (Only when
+        // every label passed: then `out` has one entry per folder, in order.)
+        if problems.is_empty() {
+            for (i, l) in out.iter().enumerate() {
+                if l.as_str().is_empty() {
+                    continue;
+                }
+                if let Some(first) = out[..i].iter().position(|o| o == l) {
+                    problems.push((i, text::exec_same_cwd_label(first, i)));
+                }
+            }
+        }
         while out.last().is_some_and(|l| l.as_str().is_empty()) {
             out.pop();
         }
@@ -626,9 +639,12 @@ impl ExecLabelsForm {
         }
         let cwd_labels =
             Bounded::new(out).map_err(|_| vec![(0, text::EXEC_LABELS_TOO_MANY.to_owned())])?;
+        // The digest of the profile as listed: the daemon refuses the labels if the profile
+        // (its folders, their order) changed since.
         Ok(ExecCwdLabelsSet {
             profile_id: self.profile.profile_id.clone(),
             cwd_labels,
+            expected_digest: self.profile.digest.clone(),
         })
     }
 }

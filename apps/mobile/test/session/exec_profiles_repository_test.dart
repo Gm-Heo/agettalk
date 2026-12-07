@@ -3,6 +3,7 @@ import 'package:agettalk/dev/dev_fake_ai.dart';
 import 'package:agettalk/dev/dev_fake_bridge.dart';
 import 'package:agettalk/dev/fake_approval_key_store.dart';
 import 'package:agettalk/protocol/protocol.dart';
+import 'package:agettalk/session/room_models.dart';
 import 'package:agettalk/session/room_repository.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -117,6 +118,33 @@ void main() {
       future,
       throwsA(isA<ProfileListException>().having((e) => e.code, 'code', 'timeout')),
     );
+    h.repo.dispose();
+  });
+
+  test('a result that does not parse ends only that request (invalid), the link stays', () async {
+    final h = H();
+    await h.online();
+    final future = h.repo.listExecProfiles();
+    final expectation = expectLater(
+      future,
+      throwsA(isA<ProfileListException>().having((e) => e.code, 'code', 'invalid')),
+    );
+    await pumpEventQueue();
+    final bad = listResult()..['items'] = 'not a list';
+    h.bridge.event('exec.profile.list.result', bad, crid: h.sentCrid());
+    await expectation;
+    await pumpEventQueue();
+    expect(h.repo.link, LinkState.online);
+    expect(h.repo.execProfileResume('exec-1'), isNull);
+    // A malformed answer to nobody's request changes nothing.
+    h.bridge.event('exec.profile.list.result', bad, crid: '11111111-2222-4333-8444-555555555555');
+    await pumpEventQueue();
+    expect(h.repo.link, LinkState.online);
+    // The next request works.
+    final next = h.repo.listExecProfiles();
+    await pumpEventQueue();
+    h.bridge.event('exec.profile.list.result', listResult(), crid: h.sentCrid());
+    expect((await next)!.items.single.profileId, 'exec-1');
     h.repo.dispose();
   });
 

@@ -873,6 +873,28 @@ fn folder_labels_are_typed_per_folder_and_need_no_approval() {
     f.labels = vec!["  개인 ".into(), "   ".into()];
     let set = f.validate().unwrap();
     assert_eq!(set.profile_id, id('1'));
+    // The digest of the profile as listed goes with it (the daemon refuses a changed profile).
+    assert_eq!(set.expected_digest, v.digest);
+    // One label on two folders: refused here already (the second one is marked).
+    f.labels = vec!["같음".into(), " 같음 ".into()];
+    let problems = f.validate().unwrap_err();
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].0, 1);
+    assert!(
+        problems[0].1.contains("폴더 2 이름이 폴더 1과 같습니다"),
+        "{}",
+        problems[0].1
+    );
+    f.labels = vec![String::new(), String::new()];
+    assert!(f.validate().is_ok(), "several folders without a label");
+    // Look-alikes of a path are allowed as typed (the rule is not widened).
+    f.labels = vec!["a／b".into(), "..".into()];
+    assert!(f.validate().is_ok());
+    assert!(
+        text::exec_error(ErrorCode::ItemNotFound)
+            .unwrap()
+            .contains("다시 읽")
+    );
     assert_eq!(
         set.cwd_labels.as_slice(),
         &[ExecCwdLabel::new("개인").unwrap()]

@@ -1218,9 +1218,9 @@ fn exec_profile_labels_parse() {
         let mut all = vec!["exec-profile", "labels", &id];
         all.extend_from_slice(w);
         match parse(&argv(&all)).unwrap().cmd {
-            Cmd::ExecProfile(ExecProfileCmd::Labels(set)) => {
-                assert_eq!(set.profile_id.as_str(), id);
-                set.cwd_labels
+            Cmd::ExecProfile(ExecProfileCmd::Labels { id: got, labels }) => {
+                assert_eq!(got.as_str(), id);
+                labels
                     .as_slice()
                     .iter()
                     .map(|l| l.as_str().to_owned())
@@ -1242,10 +1242,33 @@ fn exec_profile_labels_parse() {
         assert!(e.contains("폴더 1 이름을 쓸 수 없습니다"), "{bad:?}: {e}");
     }
     let mut many = vec!["exec-profile".to_owned(), "labels".to_owned(), id.clone()];
-    for _ in 0..17 {
-        many.extend(["--label".to_owned(), "x".to_owned()]);
+    for i in 0..17 {
+        many.extend(["--label".to_owned(), format!("x{i}")]);
     }
     assert!(parse(&many).unwrap_err().contains("16"));
+    // One label on two folders: refused before anything is sent; empty ones may repeat.
+    let e = parse(&argv(&[
+        "exec-profile",
+        "labels",
+        &id,
+        "--label",
+        "앱",
+        "--label",
+        "",
+        "--label",
+        "앱",
+    ]))
+    .unwrap_err();
+    assert!(e.contains("폴더 3 이름이 폴더 1과 같습니다"), "{e}");
+    assert_eq!(
+        labels(&["--label", "", "--label", "", "--label", "x"]),
+        ["", "", "x"]
+    );
+    // Look-alikes of a path are allowed as typed.
+    assert_eq!(
+        labels(&["--label", "a／b", "--label", ".."]),
+        ["a／b", ".."]
+    );
     assert!(parse(&argv(&["exec-profile", "labels", &id, "--name", "x"])).is_err());
     assert!(parse(&argv(&["exec-profile", "labels", &id, "--label"])).is_err());
     assert!(parse(&argv(&["exec-profile", "labels", "exec-1"])).is_err());

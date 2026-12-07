@@ -3092,6 +3092,15 @@ pub fn exec_bad_cwd_label(i: usize, v: &str) -> String {
     )
 }
 
+/// Folder `i` (0-based) has the label of folder `first` already.
+pub fn exec_same_cwd_label(first: usize, i: usize) -> String {
+    format!(
+        "폴더 {} 이름이 폴더 {}과 같습니다. 휴대폰에서 구별되도록 다른 이름을 적으세요.",
+        i + 1,
+        first + 1
+    )
+}
+
 pub fn exec_disable_line(p: &ExecProfileView) -> String {
     format!(
         "비활성화할 AI CLI 프로필: {} ({})",
@@ -3287,7 +3296,9 @@ pub fn exec_error(code: ErrorCode) -> Option<&'static str> {
         ErrorCode::InvalidProfile => {
             "AI CLI 프로필이 규칙에 맞지 않습니다(경로 모양, 인자·폴더·환경 변수 개수와 이름, 승인 시간, 화면 크기, 셸 표시, 폴더 이름). Bridge가 받지 않았습니다"
         }
-        ErrorCode::ItemNotFound => "그런 AI CLI 프로필이 없거나 이미 비활성화되었습니다",
+        ErrorCode::ItemNotFound => {
+            "그런 AI CLI 프로필이 없거나 이미 비활성화되었습니다. 작업 폴더 이름 저장이라면 목록을 읽은 뒤 프로필이 바뀌었을 수 있습니다: 목록을 다시 읽고 다시 적으세요"
+        }
         _ => return None,
     })
 }

@@ -236,6 +236,16 @@ impl ExecProfileRecord {
         self.checked(text_ok)
     }
 
+    /// No label on two folders (`""` aside), as `bridge-rooms` requires. Checked only where a
+    /// whole record is written (create, update): a record stored before this rule still loads
+    /// (the daemon drops its labels) and its state can still be set (disable, mark).
+    pub(crate) fn labels_distinct(&self) -> bool {
+        let l = &self.cwd_labels;
+        l.iter()
+            .enumerate()
+            .all(|(i, x)| x.is_empty() || !l[..i].contains(x))
+    }
+
     fn checked(&self, text_ok: fn(&str) -> bool) -> bool {
         let argv_ok =
             |argv: &[String]| argv.len() <= MAX_ARGS && argv.iter().all(|a| value_ok(a, MAX_ARG));
@@ -300,7 +310,7 @@ pub(crate) fn create(
     record: ExecProfileRecord,
     connection_id_in_use: bool,
 ) -> Result<(), &'static str> {
-    if !record.well_formed_strict() {
+    if !record.well_formed_strict() || !record.labels_distinct() {
         return Err("an execution profile record is malformed");
     }
     if profiles.contains_key(&record.profile_id) || connection_id_in_use {
@@ -333,7 +343,7 @@ pub(crate) fn update(
     expected_digest: &[u8; 32],
     record: ExecProfileRecord,
 ) -> Result<(), &'static str> {
-    if !record.well_formed_strict() {
+    if !record.well_formed_strict() || !record.labels_distinct() {
         return Err("an execution profile record is malformed");
     }
     let p = current(profiles, &record.profile_id, expected_digest)?;
@@ -568,6 +578,43 @@ pub(crate) mod tests {
             };
             assert!(!p.well_formed_strict(), "{bad:?}");
         }
+    }
+
+    /// The same label on two folders is never written (create, update), but a record that has
+    /// one still loads and its state can still be set: the daemon drops such labels at start.
+    #[test]
+    fn duplicate_cwd_labels_are_not_written_but_still_load() {
+        let dup = ExecProfileRecord {
+            cwd_labels: vec!["앱".into(), "앱".into()],
+            ..exec_profile("exec-1")
+        };
+        assert!(!dup.labels_distinct());
+        assert!(dup.well_formed() && dup.well_formed_strict(), "still loads");
+        let ok = ExecProfileRecord {
+            cwd_labels: vec![String::new(), String::new(), "앱".into()],
+            cwd_choices: vec![r"D:\a".into(), r"D:\b".into(), r"D:\c".into()],
+            ..exec_profile("exec-1")
+        };
+        assert!(ok.labels_distinct());
+
+        let mut profiles = ExecProfiles::new();
+        assert!(create(&mut profiles, dup.clone(), false).is_err());
+        assert!(profiles.is_empty());
+        let plain = exec_profile("exec-1");
+        create(&mut profiles, plain.clone(), false).unwrap();
+        assert!(update(&mut profiles, &plain.digest, dup.clone()).is_err());
+        assert_eq!(profiles["exec-1"], plain);
+        // A record stored before the rule: its state can still be set.
+        profiles.insert("exec-1".into(), dup.clone());
+        set_state(
+            &mut profiles,
+            "exec-1",
+            &dup.digest,
+            ExecStateRecord::Disabled,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(profiles["exec-1"].state, ExecStateRecord::Disabled);
     }
 
     #[test]

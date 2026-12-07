@@ -622,7 +622,7 @@ async fn a_changed_screen_or_an_ended_process_is_stale() {
     );
     let det = prompt(&r, &mut rx, &room, b"Again? (y/n) ").await;
     let id = det["requestId"].as_str().unwrap().to_owned();
-    r.launch.last().exit(0);
+    r.launch.last().child_exits(0);
     next(&mut rx, resolved(&id, "stale")).await;
     assert_eq!(
         code(&answer(&r, &approver(A), &det, "no", "c-2")),

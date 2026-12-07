@@ -1,6 +1,7 @@
 //! The AI room core with real processes (Windows): the bridge-pty test fixture, copied into a
-//! temporary folder, measured and registered like an approved profile. Needs the fixture built
-//! (`cargo build -p bridge-pty --bin agettalk-pty-fixture`) and `TMP` on D: (`.work/env.sh`).
+//! private test folder (`AGETTALK_TEST_ROOT`), measured and registered like an approved profile.
+//! Needs the fixture built (`cargo build -p bridge-pty --bin agettalk-pty-fixture`) and
+//! `AGETTALK_TEST_ROOT` set (`.work/env.sh`).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,6 +14,7 @@ use bridge_rooms::exec_profile::{
     ApprovalPolicy, Converter, ExecAccess, ExecClass, ExecProfileRegistry, ExecProfileSpec,
     ExecProfileState, FileId, PtySize, Readiness, ReapprovalReason,
 };
+use bridge_storage::test_support::TestRoot;
 use tokio::sync::mpsc;
 
 use super::tests::SendText;
@@ -30,14 +32,11 @@ impl RoomPersist for Persist {
     }
 }
 
-/// A folder of its own under `TMP`, removed at the end.
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+/// A folder of its own below `AGETTALK_TEST_ROOT`, removed at the end (by the `TestRoot`).
+struct Scratch(
+    PathBuf,
+    #[expect(dead_code, reason = "held for its drop, which deletes the folder")] TestRoot,
+);
 
 /// The fixture in the profile's output folder (`target/debug`), an ancestor of this test binary.
 fn fixture() -> PathBuf {
@@ -49,22 +48,13 @@ fn fixture() -> PathBuf {
         .expect("build the fixture first: cargo build -p bridge-pty --bin agettalk-pty-fixture")
 }
 
+/// `TestRoot` refuses a root on the system drive and has no default.
 fn scratch(tag: &str) -> Scratch {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let base = std::env::temp_dir();
-    let drive = base.to_string_lossy().to_ascii_uppercase();
-    assert!(
-        !drive.starts_with("C:") && !drive.starts_with(r"\\?\C:"),
-        "TMP must not be on C: (source .work/env.sh)"
-    );
-    let dir = base.join(format!(
-        "agettalk-ai-{tag}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
+    let root = TestRoot::new();
+    let dir = root.path().join(format!("agettalk-ai-{tag}"));
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     std::fs::create_dir_all(dir.join("work")).unwrap();
-    Scratch(dir)
+    Scratch(dir, root)
 }
 
 fn file_id(id: exe_identity::FileId) -> FileId {

@@ -107,10 +107,13 @@ pub enum ExecRequest {
         id: String,
     },
     /// Replace the working folders' display labels (by index, `""`: none). Display only: no
-    /// file is measured, no word is needed, the digest and the state stay.
+    /// file is measured, no word is needed, the digest and the state stay. `expected_digest`:
+    /// the profile's digest as the owner's list showed it; the labels go by folder position,
+    /// so they are refused (`NotFound`, nothing written) for a profile that changed since.
     CwdLabels {
         id: String,
         labels: Vec<String>,
+        expected_digest: [u8; 32],
     },
 }
 
@@ -129,7 +132,8 @@ enum Kind {
     Update(String),
     Reapprove(String),
     Disable(String),
-    CwdLabels(String, Vec<String>),
+    /// ID, labels, the expected digest.
+    CwdLabels(String, Vec<String>, [u8; 32]),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,8 +449,12 @@ pub(crate) fn measure(
             spec: None,
         },
         // Nothing to open: labels name no file.
-        ExecRequest::CwdLabels { id, labels } => ExecChange {
-            kind: Kind::CwdLabels(id, labels),
+        ExecRequest::CwdLabels {
+            id,
+            labels,
+            expected_digest,
+        } => ExecChange {
+            kind: Kind::CwdLabels(id, labels, expected_digest),
             confirm: None,
             spec: None,
         },
@@ -723,7 +731,7 @@ impl ExecBook {
     /// `startable` alone is never enough to run it.
     pub(crate) fn load(records: ExecProfiles, id_in_use: &dyn Fn(&str) -> bool) -> Self {
         let mut book = Self::default();
-        for (id, r) in records {
+        for (id, mut r) in records {
             let restored = spec_of(&r).and_then(|(spec, state)| {
                 let state = if exec_profile_digest(&id, &spec) == Ok(r.digest) {
                     state
@@ -734,7 +742,8 @@ impl ExecBook {
                 book.registry.restore(&id, spec, state, id_in_use)
             });
             // Display only: labels that no longer pass the rule are dropped (logged), never the
-            // profile. A disabled profile keeps them on disk; nothing shows them.
+            // profile; the record in memory drops them too, so that what is kept, shown and
+            // written next agree. A disabled profile keeps them on disk; nothing shows them.
             let disabled = r.state == ExecStateRecord::Disabled;
             if restored.is_ok()
                 && !disabled
@@ -745,6 +754,7 @@ impl ExecBook {
                     .is_err()
             {
                 tracing::warn!(profile = %id, "the stored folder labels of an execution profile break a rule; they are not shown");
+                r.cwd_labels.clear();
             }
             match restored {
                 Ok(()) => {
@@ -950,8 +960,14 @@ impl ExecBook {
                     content: true,
                 })))
             }
-            Kind::CwdLabels(id, labels) => {
-                self.active(id)?;
+            Kind::CwdLabels(id, labels, seen) => {
+                // The digest the owner's list showed (the content's, whatever the state; a
+                // mark needing the PC again leaves it). Labels go by position, and the digest
+                // covers the folders and their order: a profile changed since it was read gets
+                // no labels for its old order. Checked again under `changes` (`run_exec`).
+                if self.active(id)?.digest() != *seen {
+                    return Err(ChangeError::NotFound);
+                }
                 let expected = self.stored_digest(id)?;
                 next.set_cwd_labels(id, labels.clone())
                     .map_err(room_error)?;
@@ -1248,11 +1264,13 @@ mod tests {
     fn folder_labels_need_no_approval_and_keep_the_digest() {
         let (mut book, id) = book_with(spec());
         let labels = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let seen = book.registry().get(&id).unwrap().digest();
         // Measuring a label change opens nothing (the folders here do not exist).
         let measured = measure(
             ExecRequest::CwdLabels {
                 id: id.clone(),
                 labels: labels(&["앱", "비밀 아님"]),
+                expected_digest: seen,
             },
             None,
             &AtomicBool::new(false),
@@ -1289,19 +1307,29 @@ mod tests {
         assert_eq!(*p.state(), ExecProfileState::Approved);
         assert_eq!(p.digest(), before.digest);
 
-        // Refused: more labels than folders (two), a path-like label.
-        for bad in [labels(&["a", "b", "c"]), labels(&[r"D:\work"])] {
-            let c = change(Kind::CwdLabels(id.clone(), bad), None, None);
+        // Refused: more labels than folders (two), a path-like label, one label on two folders.
+        for bad in [
+            labels(&["a", "b", "c"]),
+            labels(&[r"D:\work"]),
+            labels(&["같음", "같음"]),
+        ] {
+            let c = change(Kind::CwdLabels(id.clone(), bad, seen), None, None);
             assert_eq!(
                 book.plan(&c, &|_| false).err(),
                 Some(ChangeError::InvalidProfile)
             );
         }
 
-        // A profile that needs the PC again keeps that state on disk too.
+        // A profile that needs the PC again keeps that state on disk too; its digest (what the
+        // list shows) is the same as before the mark.
         book.mark_needs_reapproval(&id, &[ReapprovalReason::FileHashMismatch])
             .unwrap();
-        let c = change(Kind::CwdLabels(id.clone(), labels(&["", "x"])), None, None);
+        assert_eq!(book.registry().get(&id).unwrap().digest(), seen);
+        let c = change(
+            Kind::CwdLabels(id.clone(), labels(&["", "x"]), seen),
+            None,
+            None,
+        );
         let w = write(book.plan(&c, &|_| false).unwrap());
         let StoreOp::Update { record, .. } = &w.op else {
             panic!("an update");
@@ -1324,17 +1352,36 @@ mod tests {
             again.registry().get(&id).unwrap().cwd_labels(),
             labels(&["", "x"]).as_slice()
         );
-        let broken = ExecProfileRecord {
+        // Dropped from the record in memory too (L4): a later write or disable starts from what
+        // is shown. A label on two folders (stored before that rule) is dropped the same way.
+        for bad in [labels(&["a/b"]), labels(&["같음", "같음"])] {
+            let broken = ExecProfileRecord {
+                cwd_labels: bad.clone(),
+                ..stored.clone()
+            };
+            let again = ExecBook::load(ExecProfiles::from([(id.clone(), broken)]), &|_| false);
+            assert_eq!(again.omitted(), 0);
+            assert!(again.registry().get(&id).unwrap().cwd_labels().is_empty());
+            assert!(again.records[&id].cwd_labels.is_empty(), "{bad:?}");
+        }
+        // A disabled profile's record is left as it is (nothing shows it).
+        let off = ExecProfileRecord {
             cwd_labels: labels(&["a/b"]),
+            state: ExecStateRecord::Disabled,
+            reapproval_reasons: vec![],
             ..stored
         };
-        let again = ExecBook::load(ExecProfiles::from([(id.clone(), broken)]), &|_| false);
-        assert_eq!(again.omitted(), 0);
-        assert!(again.registry().get(&id).unwrap().cwd_labels().is_empty());
+        let again = ExecBook::load(ExecProfiles::from([(id.clone(), off)]), &|_| false);
+        assert_eq!(again.records[&id].cwd_labels, labels(&["a/b"]));
 
         // An update keeps the record's labels with their folders; a disabled profile takes none.
         let (mut book, id) = book_with(spec());
-        let c = change(Kind::CwdLabels(id.clone(), labels(&["W", "X"])), None, None);
+        let seen = book.registry().get(&id).unwrap().digest();
+        let c = change(
+            Kind::CwdLabels(id.clone(), labels(&["W", "X"]), seen),
+            None,
+            None,
+        );
         let w = write(book.plan(&c, &|_| false).unwrap());
         book.apply(w);
         let mut narrow = spec();
@@ -1357,7 +1404,139 @@ mod tests {
                 .unwrap(),
         );
         book.apply(d);
-        let c = change(Kind::CwdLabels(id.clone(), labels(&["Y"])), None, None);
+        let c = change(
+            Kind::CwdLabels(id.clone(), labels(&["Y"]), seen),
+            None,
+            None,
+        );
         assert_eq!(book.plan(&c, &|_| false).err(), Some(ChangeError::NotFound));
+    }
+
+    /// M1: labels go by folder position, so they carry the digest the owner's list showed. A
+    /// profile whose folders were reordered (or changed at all) since then refuses them
+    /// (`NotFound`, nothing planned); the digest read again is accepted. A profile that needs
+    /// the PC again is checked against the digest of its content as well, and one whose stored
+    /// digest was off at load against the digest the list shows (the recomputed one).
+    #[test]
+    fn folder_labels_need_the_digest_that_was_read() {
+        let labels = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let (mut book, id) = book_with(spec());
+        let old = book.registry().get(&id).unwrap().digest();
+
+        // The owner swaps the two folders (reviewed: the indexes move).
+        let mut swapped = spec();
+        swapped.cwd_choices.reverse();
+        let r = review(
+            book.plan(
+                &change(Kind::Update(id.clone()), Some(swapped.clone()), None),
+                &|_| false,
+            )
+            .unwrap(),
+        );
+        assert!(r.loosenings.contains(&ExecLoosening::CwdReordered));
+        let ok = Some(ExecConfirm {
+            word: r.word.into(),
+            review: r.review,
+        });
+        let w = write(
+            book.plan(
+                &change(Kind::Update(id.clone()), Some(swapped), ok),
+                &|_| false,
+            )
+            .unwrap(),
+        );
+        book.apply(w);
+        let new = book.registry().get(&id).unwrap().digest();
+        assert_ne!(new, old, "the order of the folders is in the digest");
+
+        // Labels typed for the old order: refused, nothing changes.
+        let stale = change(
+            Kind::CwdLabels(id.clone(), labels(&["앱", "문서"]), old),
+            None,
+            None,
+        );
+        assert_eq!(
+            book.plan(&stale, &|_| false).err(),
+            Some(ChangeError::NotFound)
+        );
+        assert!(book.registry().get(&id).unwrap().cwd_labels().is_empty());
+        // Read again: accepted.
+        let fresh = change(
+            Kind::CwdLabels(id.clone(), labels(&["문서", "앱"]), new),
+            None,
+            None,
+        );
+        let w = write(book.plan(&fresh, &|_| false).unwrap());
+        book.apply(w);
+        assert_eq!(
+            book.registry().get(&id).unwrap().cwd_labels(),
+            labels(&["문서", "앱"]).as_slice()
+        );
+        // Any other digest, also a zero one: refused.
+        let zero = change(Kind::CwdLabels(id.clone(), vec![], [0; 32]), None, None);
+        assert_eq!(
+            book.plan(&zero, &|_| false).err(),
+            Some(ChangeError::NotFound)
+        );
+
+        // Needs the PC again (a mark): the content's digest is unchanged, so the list's digest
+        // still works; a stale one still does not.
+        book.mark_needs_reapproval(&id, &[ReapprovalReason::FileIdChanged])
+            .unwrap();
+        let c = change(Kind::CwdLabels(id.clone(), vec![], new), None, None);
+        assert!(matches!(book.plan(&c, &|_| false), Ok(ExecPlan::Write(_))));
+        let c = change(Kind::CwdLabels(id.clone(), vec![], old), None, None);
+        assert_eq!(book.plan(&c, &|_| false).err(), Some(ChangeError::NotFound));
+
+        // A stored digest that was off at load: the list shows the recomputed digest, and that
+        // is the one to send; the write still expects the stored one on disk.
+        let (book2, id2) = book_with(spec());
+        let shown = book2.registry().get(&id2).unwrap().digest();
+        let mut r = book2.records[&id2].clone();
+        r.digest = [9; 32];
+        let book2 = ExecBook::load(ExecProfiles::from([(id2.clone(), r)]), &|_| false);
+        let p = book2.registry().get(&id2).unwrap();
+        assert!(matches!(p.state(), ExecProfileState::NeedsReapproval(_)));
+        assert_eq!(p.digest(), shown);
+        let c = change(
+            Kind::CwdLabels(id2.clone(), labels(&["앱"]), shown),
+            None,
+            None,
+        );
+        match write(book2.plan(&c, &|_| false).unwrap()).op {
+            StoreOp::Update { expected, record } => {
+                assert_eq!(expected, [9; 32]);
+                assert_eq!(record.digest, [9; 32]);
+            }
+            other => panic!("{other:?}"),
+        }
+        let c = change(Kind::CwdLabels(id2.clone(), vec![], [9; 32]), None, None);
+        assert_eq!(
+            book2.plan(&c, &|_| false).err(),
+            Some(ChangeError::NotFound)
+        );
+    }
+
+    /// Decided: labels that only look like paths (full-width separators, `..`, a drive letter
+    /// without an ASCII colon) are accepted as typed; the rule is not widened.
+    #[test]
+    fn folder_labels_that_only_look_like_paths_are_allowed() {
+        let (book, id) = book_with(spec());
+        let seen = book.registry().get(&id).unwrap().digest();
+        for ok in [["a／b", "C："], ["..", "D 드라이브"], ["a＼b", "..."]] {
+            let c = change(
+                Kind::CwdLabels(
+                    id.clone(),
+                    ok.iter().map(|x| (*x).to_owned()).collect(),
+                    seen,
+                ),
+                None,
+                None,
+            );
+            assert!(
+                matches!(book.plan(&c, &|_| false), Ok(ExecPlan::Write(_))),
+                "{ok:?}"
+            );
+        }
     }
 }

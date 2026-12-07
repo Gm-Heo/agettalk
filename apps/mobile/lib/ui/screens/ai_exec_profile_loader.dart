@@ -30,8 +30,8 @@ String? aiCwdTitleFrom(String? label) {
 }
 
 /// 고를 수 있는(`approved`) 프로필만, 받은 순서대로. 재승인이 필요한 프로필은 PC 에서 승인할
-/// 때까지 고를 수 없으므로 뺀다.
-List<AiProfileChoice> aiProfileChoicesFrom(AiExecProfileList list) => [
+/// 때까지 고를 수 없으므로 뺀다. 서버가 목록을 잘랐으면(`truncated`) 그 표시를 함께 넘긴다.
+AiProfileChoices aiProfileChoicesFrom(AiExecProfileList list) => AiProfileChoices([
   for (final p in list.items)
     if (p.usable)
       AiProfileChoice(
@@ -42,7 +42,7 @@ List<AiProfileChoice> aiProfileChoicesFrom(AiExecProfileList list) => [
         cwdTitles: [for (final l in p.cwdLabels) aiCwdTitleFrom(l)],
         shell: p.shell,
       ),
-];
+], truncated: list.truncated);
 
 /// 개발용 가짜 Bridge 는 [defaultAiProfiles], 실제 Bridge 는 [fetch] 의 목록. [fetch] 가 `null`
 /// 이면 이 Bridge 에서 목록을 받을 수 없다는 뜻이다.

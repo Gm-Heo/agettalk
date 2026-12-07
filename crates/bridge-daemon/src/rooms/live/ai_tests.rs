@@ -48,7 +48,7 @@ struct FakeTerminal {
 }
 
 impl FakeTerminal {
-    fn exit(&self, code: u32) {
+    fn child_exits(&self, code: u32) {
         if let Some(tx) = self.events.lock().unwrap().take() {
             let _ = tx.try_send(PtyEvent::Exited {
                 code,
@@ -80,7 +80,7 @@ impl Terminal for FakeTerminal {
     }
     fn kill(&self) {
         self.kills.fetch_add(1, Ordering::SeqCst);
-        self.exit(u32::MAX);
+        self.child_exits(u32::MAX);
     }
 }
 
@@ -549,7 +549,7 @@ async fn a_room_is_stored_when_it_becomes_active() {
     assert!(list.payload["rooms"].as_array().unwrap().is_empty());
 
     // The child ends: `session.ended` and `aiRoomEnded` (codes only).
-    r.launch.last().exit(3);
+    r.launch.last().child_exits(3);
     let ended = next(&mut rx, |e| e.kind == "session.ended").await;
     assert_eq!(ended.payload["reason"], "exited");
     assert_eq!(ended.payload["exitCode"], 3);
@@ -1073,7 +1073,7 @@ async fn a_restart_checks_the_stored_folder() {
     let r = rig().await;
     let (_g, mut rx) = r.live.register(A);
     let room = active(&r, &mut rx).await;
-    r.launch.last().exit(0);
+    r.launch.last().child_exits(0);
     next(&mut rx, phase_is("ended")).await;
     {
         let mut g = r.live.rooms.lock().unwrap();

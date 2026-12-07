@@ -8,11 +8,11 @@ use admin_view::profile_form::update_loosenings;
 use admin_view::text;
 use bridge_admin::proto::{
     ApprovalKeyApprove, ApprovalKeyStatus, Command, ConfigSave, ConfirmText, DbChannelBinding,
-    EXEC_PROFILES_PAGE_MAX, Empty, ExecConfirm, ExecProfileCreate, ExecProfileId,
-    ExecProfileReapprove, ExecProfileRef, ExecProfileReview, ExecProfileUpdate, ExecProfileView,
-    ExecProfilesList, OkResult, PROFILES_PAGE_MAX, PageLimit, ProfileId, ProfileKind, ProfileRef,
-    ProfileSpec, ProfileUpdate, ProfileView, ProfilesList, ReadResult, Refusal, RoomRef, Sas,
-    SshKeyImport, SshKeyRef, TlsAnchor,
+    EXEC_PROFILES_PAGE_MAX, Empty, ErrorCode, ExecConfirm, ExecCwdLabelsSet, ExecProfileCreate,
+    ExecProfileId, ExecProfileReapprove, ExecProfileRef, ExecProfileReview, ExecProfileUpdate,
+    ExecProfileView, ExecProfilesList, OkResult, PROFILES_PAGE_MAX, PageLimit, ProfileId,
+    ProfileKind, ProfileRef, ProfileSpec, ProfileUpdate, ProfileView, ProfilesList, ReadResult,
+    Refusal, RoomRef, Sas, SshKeyImport, SshKeyRef, TlsAnchor,
 };
 use bridge_admin::transport::{RequestError, Session};
 
@@ -608,7 +608,7 @@ fn exec_command(cmd: &ExecProfileCmd, confirm: Option<ExecConfirm>) -> Option<Co
                 confirm,
             })
         }
-        ExecProfileCmd::List | ExecProfileCmd::Disable(_) | ExecProfileCmd::Labels(_) => {
+        ExecProfileCmd::List | ExecProfileCmd::Disable(_) | ExecProfileCmd::Labels { .. } => {
             return None;
         }
     })
@@ -690,7 +690,7 @@ async fn exec_change(ctx: &mut Ctx<'_>, s: &mut Session, cmd: &ExecProfileCmd) -
         ExecProfileCmd::Create { confirm, .. }
         | ExecProfileCmd::Update { confirm, .. }
         | ExecProfileCmd::Reapprove { confirm, .. } => confirm.clone(),
-        ExecProfileCmd::List | ExecProfileCmd::Disable(_) | ExecProfileCmd::Labels(_) => {
+        ExecProfileCmd::List | ExecProfileCmd::Disable(_) | ExecProfileCmd::Labels { .. } => {
             return ctx.show(&internal());
         }
     };
@@ -723,7 +723,7 @@ async fn exec_change(ctx: &mut Ctx<'_>, s: &mut Session, cmd: &ExecProfileCmd) -
                 ctx.print(&format!("다시 승인할 AI CLI 프로필: {}", id.as_str()));
                 ctx.print(text::EXEC_REAPPROVE_INFO);
             }
-            ExecProfileCmd::List | ExecProfileCmd::Disable(_) | ExecProfileCmd::Labels(_) => {}
+            ExecProfileCmd::List | ExecProfileCmd::Disable(_) | ExecProfileCmd::Labels { .. } => {}
         }
     }
     let Some(first) = exec_command(cmd, given.clone()) else {
@@ -849,21 +849,37 @@ async fn exec_profile(ctx: &mut Ctx<'_>, s: &mut Session, e: &ExecProfileCmd) ->
                 ExecSent::Review(_) => ctx.show(&internal()),
             }
         }
-        ExecProfileCmd::Labels(set) => {
-            // Display only, no approval. At the console the change is shown and confirmed with
-            // `yes`; a script has given its labels on the command line.
+        ExecProfileCmd::Labels { id, labels } => {
+            // Display only, no approval. The labels go by folder position, so the profile is
+            // read from Bridge's list first, and its digest goes with them: Bridge refuses them
+            // if the profile changed in between. At the console the change is shown and
+            // confirmed with `yes`; a script has given its labels on the command line.
+            let view = match listed_exec_profile(ctx, s, id).await {
+                Ok(Some(view)) => view,
+                Ok(None) => {
+                    let line =
+                        text::exec_error(ErrorCode::ItemNotFound).unwrap_or(text::EXEC_NO_PROFILES);
+                    return ctx.show(&Shown::new(
+                        Code::NotRun,
+                        vec![
+                            format!(
+                                "작업 폴더 이름을 바꿀 AI CLI 프로필: {} (목록에 없음)",
+                                id.as_str()
+                            ),
+                            line.to_owned(),
+                        ],
+                    ));
+                }
+                Err(code) => return code,
+            };
+            let set = ExecCwdLabelsSet {
+                profile_id: id.clone(),
+                cwd_labels: labels.clone(),
+                expected_digest: view.digest.clone(),
+            };
             if console::require_interactive(ctx.console).is_ok() {
-                match listed_exec_profile(ctx, s, &set.profile_id).await {
-                    Ok(Some(view)) => {
-                        for line in text::exec_labels_lines(&view, set) {
-                            ctx.print(&line);
-                        }
-                    }
-                    Ok(None) => ctx.print(&format!(
-                        "작업 폴더 이름을 바꿀 AI CLI 프로필: {} (목록에 없음)",
-                        set.profile_id.as_str()
-                    )),
-                    Err(code) => return code,
+                for line in text::exec_labels_lines(&view, &set) {
+                    ctx.print(&line);
                 }
                 ctx.print(text::EXEC_LABELS_WARNING);
                 if let Err(code) = console::confirm_yes(ctx.console, text::EXEC_YES_PROMPT) {
@@ -872,7 +888,7 @@ async fn exec_profile(ctx: &mut Ctx<'_>, s: &mut Session, e: &ExecProfileCmd) ->
             } else {
                 ctx.print(text::EXEC_LABELS_WARNING);
             }
-            let cmd = Command::ExecProfileCwdLabelsSet(set.clone());
+            let cmd = Command::ExecProfileCwdLabelsSet(set);
             match send_exec(ctx, s, cmd).await {
                 ExecSent::Done(code) => code,
                 // A label change has no review.

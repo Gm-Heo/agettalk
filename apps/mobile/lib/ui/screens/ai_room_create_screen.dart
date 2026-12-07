@@ -13,6 +13,7 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/material.dart';
 
@@ -62,8 +63,27 @@ class AiProfileChoice {
   }
 }
 
-/// 실행 프로필 목록을 읽는다. null 이면 이 Bridge 에서 목록을 받을 수 없다.
+/// 실행 프로필 목록을 읽는다. null 이면 이 Bridge 에서 목록을 받을 수 없다. 서버가 목록을
+/// 잘랐다고 알렸으면(`truncated`) [AiProfileChoices] 로 돌려준다.
 typedef AiProfileLoader = Future<List<AiProfileChoice>?> Function(RoomRepository repo);
+
+/// 고를 수 있는 프로필 목록과, 서버가 상한 때문에 목록을 잘랐는지([truncated]).
+class AiProfileChoices extends ListBase<AiProfileChoice> {
+  AiProfileChoices(List<AiProfileChoice> items, {this.truncated = false})
+    : _items = List.unmodifiable(items);
+
+  final List<AiProfileChoice> _items;
+  final bool truncated;
+
+  @override
+  int get length => _items.length;
+  @override
+  set length(int _) => throw UnsupportedError('read-only');
+  @override
+  AiProfileChoice operator [](int i) => _items[i];
+  @override
+  void operator []=(int i, AiProfileChoice v) => throw UnsupportedError('read-only');
+}
 
 /// 기본 목록: 개발용 가짜 Bridge 만 프로필을 준다(실제 Bridge 는 `execProfileLoader` 를 쓴다).
 Future<List<AiProfileChoice>?> defaultAiProfiles(RoomRepository repo) async => repo.isDevFake
@@ -272,6 +292,14 @@ class _AiRoomCreateScreenState extends State<AiRoomCreateScreen> {
                       ),
                   ],
                 ),
+              ),
+            if (list is AiProfileChoices && list.truncated)
+              const NoticeBanner(
+                key: ValueKey('ai-profiles-truncated'),
+                tone: Tone.neutral,
+                icon: Icons.info_outline,
+                margin: EdgeInsets.only(top: Space.x2),
+                text: '프로필이 더 있습니다(PC에서 정리하세요)',
               ),
             if (picked != null) ...[
               const SizedBox(height: Space.x3),

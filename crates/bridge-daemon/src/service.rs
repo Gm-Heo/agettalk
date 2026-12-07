@@ -787,4 +787,127 @@ mod tests {
         assert!(covered(Some(5), &gap(5)));
         assert!(!covered(Some(5), &gap(6)));
     }
+
+    /// The phone-facing rooms with nothing behind them: AI rooms stay off.
+    struct NoBackend;
+
+    impl crate::rooms::live::Backend for NoBackend {
+        fn change(
+            &self,
+            _: crate::rooms::ChangeRequest,
+        ) -> crate::rooms::live::BoxFut<Result<crate::rooms::ChangeDone, crate::rooms::ChangeError>>
+        {
+            Box::pin(async { Err(crate::rooms::ChangeError::Internal) })
+        }
+        fn audit(
+            &self,
+            _: bridge_storage::AuditNote,
+        ) -> crate::rooms::live::BoxFut<Result<(), ()>> {
+            Box::pin(async { Err(()) })
+        }
+        fn device_active(&self, _: &str) -> bool {
+            true
+        }
+        fn emergency_locked(&self) -> bool {
+            false
+        }
+    }
+
+    struct NoKeys;
+
+    impl bridge_remote::hostkey::HostKeyStore for NoKeys {
+        fn check(
+            &self,
+            _: &str,
+            _: u16,
+            _: &bridge_remote::hostkey::HostKey,
+        ) -> bridge_remote::hostkey::HostKeyVerdict {
+            bridge_remote::hostkey::HostKeyVerdict::Mismatch
+        }
+        fn record_pending(&self, _: &str, _: u16, _: &bridge_remote::hostkey::HostKey) -> bool {
+            false
+        }
+        fn trusted(&self, _: &str, _: u16) -> Vec<bridge_remote::hostkey::HostKey> {
+            Vec::new()
+        }
+    }
+
+    /// A state with one paired device, that device's principal, and the saves to keep.
+    fn one_device() -> (BridgeState, DevicePrincipal, impl Sized) {
+        use bridge_security::identity::BridgeIdentity;
+        use rcgen::PublicKeyData;
+        let now = OffsetDateTime::now_utc();
+        let identity = Arc::new(BridgeIdentity::generate(&[], now).unwrap());
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let spki = key.subject_public_key_info();
+        let spki = rcgen::SubjectPublicKeyInfo::from_der(&spki).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let not_after = now + time::Duration::days(1);
+        let issued = identity
+            .device_ca()
+            .issue_with_validity(&id, &spki, now - time::Duration::hours(1), not_after)
+            .unwrap();
+        let device = DeviceRecord {
+            device_id: id,
+            name: "phone".into(),
+            platform: "android".into(),
+            cert_serial_hex: issued.serial_hex.clone(),
+            not_after,
+            registered_at: now,
+            revoked_at: None,
+            permissions: Default::default(),
+            device_spki_fingerprint: None,
+        };
+        let start = crate::conns::StartValues::fixed(1, 1);
+        let (saves, registry, conns) = crate::saves::Saves::new(vec![device], false, start);
+        let state = BridgeState::new(Default::default(), identity, registry, conns);
+        let principal = DevicePrincipal::from_cert_der(&issued.cert_der).unwrap();
+        (state, principal, saves)
+    }
+
+    fn not_implemented(outcome: Outcome, crid: &str) {
+        let Outcome::Reply(ev) = outcome else {
+            panic!("not a reply");
+        };
+        assert_eq!(ev.kind, "error");
+        assert_eq!(
+            ev.payload["code"], "proto.not_implemented",
+            "{:?}",
+            ev.payload
+        );
+        assert_eq!(ev.client_request_id.as_deref(), Some(crid));
+    }
+
+    /// `exec.profile.list` without AI rooms is `proto.not_implemented` (PROTOCOL §11.3): with no
+    /// phone-facing rooms at all, with rooms but AI rooms off, and in `dispatch` as well.
+    #[tokio::test]
+    async fn exec_profile_list_without_ai_rooms_is_not_implemented() {
+        let frame = |crid: &str| {
+            format!(
+                r#"{{"protocolVersion":1,"eventId":"e-1","type":"exec.profile.list","clientRequestId":"{crid}","payload":{{}}}}"#
+            )
+        };
+        let (state, principal, _saves) = one_device();
+        not_implemented(
+            handle_text(&state, &principal, frame("c-1").as_bytes()),
+            "c-1",
+        );
+        let now = OffsetDateTime::now_utc();
+        let rec = state.authorize(&principal, now).unwrap();
+        let cmd = parse_client_frame(frame("c-2").as_bytes()).unwrap();
+        not_implemented(Outcome::Reply(dispatch(&state, &rec, cmd, now)), "c-2");
+
+        let rooms = Arc::new(crate::rooms::Rooms::new(crate::rooms::RoomsState::load(
+            Default::default(),
+            &[],
+            "00000000-0000-4000-8000-000000000001",
+        )));
+        let live = crate::rooms::live::Live::start(rooms, Arc::new(NoBackend), Arc::new(NoKeys));
+        assert!(!live.capabilities().contains(&"ai.v1"));
+        assert!(state.live.set(live).is_ok());
+        not_implemented(
+            handle_text(&state, &principal, frame("c-3").as_bytes()),
+            "c-3",
+        );
+    }
 }

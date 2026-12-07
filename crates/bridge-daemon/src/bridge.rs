@@ -5911,8 +5911,18 @@ pub(crate) mod tests {
         let dir = TestDir::new();
         let (data, root) = (dir.0.data(), dir.0.record_root());
         let (h, _) = start_failing_record(&dir, false).await;
+        let before = save_record(&data, &root);
         seed(&h, "dev-a").await;
-        plant_record(&data, &root, 0, b"AGTREC99 newer");
+        let after = save_record(&data, &root);
+        // The record alternates between two slots, and a write looks again only at the slot it
+        // replaces. The newer record goes there: into the slot that the commit of `seed` did not
+        // write. Which one that is depends on how many commits the start made (the history
+        // checkpoint is one of them), so it is found out, not assumed.
+        let written: Vec<usize> = (0..2)
+            .filter(|&i| before.slot(i) != after.slot(i))
+            .collect();
+        assert_eq!(written.len(), 1, "seed wrote {written:?}");
+        plant_record(&data, &root, 1 - written[0], b"AGTREC99 newer");
         let planted = save_record(&data, &root);
         let lock = within(h.emergency_lock()).await.unwrap_err();
         let behind = matches!(&lock, LockError::RollbackProtectionBehind { .. });

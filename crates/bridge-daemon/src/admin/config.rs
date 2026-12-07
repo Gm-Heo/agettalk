@@ -918,25 +918,29 @@ fn exec_input(w: &WireExecSpec) -> ExecInput {
     }
 }
 
-fn exec_confirm(c: &Option<WireExecConfirm>) -> Result<Option<ExecConfirm>, ChangeError> {
-    let Some(c) = c else { return Ok(None) };
-    let hex = c
-        .review
+/// A wire `sha256:<hex>` as its 32 bytes.
+fn sha_bytes(s: &Sha256Hex) -> Result<[u8; 32], ChangeError> {
+    let hex = s
         .as_str()
         .strip_prefix("sha256:")
         .ok_or(ChangeError::InvalidProfile)?;
-    let mut review = [0u8; 32];
-    for (i, out) in review.iter_mut().enumerate() {
-        *out = u8::from_str_radix(
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(
             hex.get(2 * i..2 * i + 2)
                 .ok_or(ChangeError::InvalidProfile)?,
             16,
         )
         .map_err(|_| ChangeError::InvalidProfile)?;
     }
+    Ok(out)
+}
+
+fn exec_confirm(c: &Option<WireExecConfirm>) -> Result<Option<ExecConfirm>, ChangeError> {
+    let Some(c) = c else { return Ok(None) };
     Ok(Some(ExecConfirm {
         word: c.word.as_str().to_owned(),
-        review,
+        review: sha_bytes(&c.review)?,
     }))
 }
 
@@ -968,15 +972,18 @@ pub(super) fn exec_request(
         Command::ExecProfileDisable(d) => Ok(ExecRequest::Disable {
             id: d.profile_id.as_str().to_owned(),
         }),
-        Command::ExecProfileCwdLabelsSet(l) => Ok(ExecRequest::CwdLabels {
-            id: l.profile_id.as_str().to_owned(),
-            labels: l
-                .cwd_labels
-                .as_slice()
-                .iter()
-                .map(|x| x.as_str().to_owned())
-                .collect(),
-        }),
+        Command::ExecProfileCwdLabelsSet(l) => {
+            sha_bytes(&l.expected_digest).map(|expected_digest| ExecRequest::CwdLabels {
+                id: l.profile_id.as_str().to_owned(),
+                labels: l
+                    .cwd_labels
+                    .as_slice()
+                    .iter()
+                    .map(|x| x.as_str().to_owned())
+                    .collect(),
+                expected_digest,
+            })
+        }
         _ => return None,
     })
 }

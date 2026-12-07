@@ -6,8 +6,8 @@ use std::path::Path;
 
 use bridge_admin::proto::{
     ApprovalKeyRef, AuthMethod, Bounded, ConfirmText, DbChannelBinding, DbDialect, DbName,
-    DeviceId, DisplayName, Empty, EndpointRef, EnvLabel, EnvName, EnvValue, ExecApproval, ExecArg,
-    ExecConfirm, ExecCwdLabel, ExecCwdLabelsSet, ExecDetectors, ExecEnvVar, ExecPath,
+    DeviceId, DisplayName, EXEC_CWD_MAX, Empty, EndpointRef, EnvLabel, EnvName, EnvValue,
+    ExecApproval, ExecArg, ExecConfirm, ExecCwdLabel, ExecDetectors, ExecEnvVar, ExecPath,
     ExecProfileId, ExecProfileSpec, ExecPty, ExecReadiness, Fingerprint, HostKeyApprove, LogPath,
     PROFILE_LOGS_MAX, PathRef, PcPath, ProfileId, ProfileKind, ProfileSpec, RemoteHost, RemoteUser,
     RoomId, Sha256Hex, SshFingerprint, SshKeyId, TlsAnchor, TunnelSpec,
@@ -71,8 +71,12 @@ pub enum ExecProfileCmd {
     },
     /// Confirmed by typing the whole profile ID at the console.
     Disable(ExecProfileId),
-    /// The folder labels shown on the phone, by folder position. No approval.
-    Labels(ExecCwdLabelsSet),
+    /// The folder labels shown on the phone, by folder position. No approval. The profile's
+    /// digest (`expectedDigest`) is read from Bridge's list in the same session before sending.
+    Labels {
+        id: ExecProfileId,
+        labels: Bounded<ExecCwdLabel, EXEC_CWD_MAX>,
+    },
 }
 
 pub const USAGE: &str = "\
@@ -114,7 +118,9 @@ AI CLI 실행 프로필 (PC에서만. 휴대폰은 등록된 프로필을 고르
   exec-profile labels <프로필 ID> [--label <이름> (작업 폴더 순서대로, 여러 번)]
                                        휴대폰에 보이는 작업 폴더 이름. 재승인 없음. 빈 이름(\"\")은
                                        '폴더 N'으로 보임. --label 없이 실행하면 모두 지움.
-                                       64바이트까지, 줄바꿈·제어 문자·/ \\ : 는 안 됨. 비밀을 적지 마세요
+                                       64바이트까지, 줄바꿈·제어 문자·/ \\ : 는 안 됨. 같은 이름 두 번 불가.
+                                       비밀을 적지 마세요. 먼저 목록을 읽어 보내며, 그 사이 프로필이
+                                       바뀌면 Bridge가 거부합니다(다시 실행)
     옵션: --name 이름  --path <실행 파일 절대경로>  [--shell](셸로 등록)
           [--entry <진입 파일> (여러 번)]  [--arg <인자> (여러 번)]  [--resume-arg <인자> (여러 번)]
           --cwd <작업 폴더> (1~16번)  [--env 이름=값 (여러 번)]  [--env-pass 이름 (여러 번)]
@@ -571,6 +577,11 @@ pub fn exec_profile(words: &[&str]) -> Result<ExecProfileCmd, String> {
                         admin_view::text::safe_name(value)
                     )
                 })?;
+                if !label.as_str().is_empty()
+                    && let Some(first) = labels.iter().position(|l| *l == label)
+                {
+                    return Err(admin_view::text::exec_same_cwd_label(first, n - 1));
+                }
                 labels.push(label);
                 rest = tail;
             }
@@ -579,10 +590,10 @@ pub fn exec_profile(words: &[&str]) -> Result<ExecProfileCmd, String> {
             }
             let cwd_labels = Bounded::new(labels)
                 .map_err(|_| "작업 폴더는 16개까지라 --label도 16번까지입니다".to_owned())?;
-            Ok(ExecProfileCmd::Labels(ExecCwdLabelsSet {
-                profile_id: exec_profile_id(id)?,
-                cwd_labels,
-            }))
+            Ok(ExecProfileCmd::Labels {
+                id: exec_profile_id(id)?,
+                labels: cwd_labels,
+            })
         }
         _ => Err("exec-profile list|create|update|reapprove|disable|labels".into()),
     }

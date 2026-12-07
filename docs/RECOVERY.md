@@ -14,6 +14,7 @@
 | 긴급 차단 저장 실패 | 지금은 차단됐지만 재시작하면 풀릴 수 있음. **재시작하기 전에 다시 차단.** 저장할 수 없거나 `Trying again will not help`가 나오면 아래 "저장이 멈춘 경우"를 따를 것 |
 | `first-run setup was interrupted` | 페어링된 기기가 있을 수 없는 상태. 데이터 디렉터리에서 **`store.init`만** 삭제한 뒤 다시 시작. `store`가 함께 있으면 삭제하지 말 것 |
 | `its store is missing` / `the store is incomplete` / `corrupt or was modified` | 자동 복구하지 않음. 원인을 확인하고 **디렉터리 전체**를 같은 시점의 백업에서 복원. 파일을 섞어서 복원하면 거부됨 |
+| 옛 빌드로 되돌린 뒤 저장소를 손상으로 보고 시작을 거부(AI CLI 프로필 작업 폴더 이름) | 작업 폴더 이름(`cwdLabels`)을 한 번이라도 저장한 저장소는 그 기능 전 빌드가 읽지 못해 손상으로 보고 열지 않는다(스키마 버전은 올리지 않았음). **저장소를 고치거나 파일을 바꾸지 말 것.** 새 빌드로 돌아가 `exec-profile labels <프로필 ID>`를 `--label` 없이 실행해 프로필마다 이름을 모두 지운 뒤에 되돌린다. 비활성화한 프로필에 남은 이름은 지울 수 없으므로 그런 저장소는 되돌릴 수 없다 |
 | `does not match its rollback anchor` | 예전 DB가 복원되었을 수 있음. `anchor`를 지우거나 예전 것으로 바꿔서 해결하려 하지 말 것. 같은 시점의 `store` 전체를 복원 |
 | `AN OWNER'S REVIEW IS REQUIRED` | 예전 사본이 복원되었거나, 폴더를 옮기거나 복사했거나, 기록이 없거나 손상됨. **서비스와 페어링은 열리지 않으며**, 저장된 변경과 롤백 기록의 값도 바뀌지 않음(아래 "시작을 거부했을 때 바뀔 수 있는 것" 참고). **현재 폴더는 그대로 보관한다.** 다시 시작해도 해결되지 않는다. 시작 오류 문구는 선택지를 말하지 않는다. **`agettalk-bridge recover`가 이 경우에 맞는 선택지를 보여 준다**(아래 "복구 명령"). 사유에 따라 가장 최신인 데이터 디렉터리 **전체**를 원래 경로에 되돌리면 열리거나(`NoRecord`, `DifferentStore`, `DamagedSlot`, `Mismatch`), **어떤 사본도 통과하지 못해** 처음부터 다시 시작하는 수밖에 없다(`NoReadableRecord`, `RecoveryUnfinished`, `ImpossibleSlots`: 폴더를 옮긴 뒤 `recover`의 FORGET, 모든 휴대폰 다시 페어링). 레지스트리를 직접 고치거나 지우지 말 것 |
 | `the store of ... was removed` | 폴더는 비어 있지만 롤백 기록이 남아 있음. 새 신원을 만들지 않음. 최신 사본 전체를 원래 경로에 되돌리거나, 처음부터 다시 시작하려면 `agettalk-bridge recover`의 FORGET(아래 "처음부터 다시 시작") |

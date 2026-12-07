@@ -453,14 +453,18 @@ pub fn check_cwd_label(label: &str) -> Result<(), RoomError> {
 }
 
 /// The labels of a profile with `slots` folders, by index: at most one per folder, each `""`
-/// (no label) or a [`check_cwd_label`] label.
+/// (no label) or a [`check_cwd_label`] label, and no label on two folders (the phone tells the
+/// folders apart by them). Equal means the same string; nothing is normalized.
 pub fn check_cwd_labels(labels: &[String], slots: usize) -> Result<(), RoomError> {
     if labels.len() > slots {
         return Err(RoomError::Invalid);
     }
-    for l in labels {
+    for (i, l) in labels.iter().enumerate() {
         if !l.is_empty() {
             check_cwd_label(l)?;
+            if labels[..i].contains(l) {
+                return Err(RoomError::Invalid);
+            }
         }
     }
     Ok(())
@@ -2875,6 +2879,39 @@ pub(crate) mod tests {
             check_cwd_labels(&s(&["", "x/y"]), 2),
             Err(RoomError::Invalid)
         );
+        // No label on two folders; several "no label" are fine; nothing is normalized.
+        assert_eq!(check_cwd_labels(&s(&["", "", ""]), 3), Ok(()));
+        for dup in [&["앱", "앱"][..], &["앱", "", "앱"], &["", "x", "x"]] {
+            assert_eq!(
+                check_cwd_labels(&s(dup), 3),
+                Err(RoomError::Invalid),
+                "{dup:?}"
+            );
+        }
+        assert_eq!(check_cwd_labels(&s(&["App", "app"]), 2), Ok(()));
+    }
+
+    /// Decided: the rule refuses only `/`, `\` and `:` and the name rules. Look-alikes of a path
+    /// (full-width separators, `..`, a drive letter without the colon) are allowed and shown as
+    /// typed; the rule is not widened to guess at them.
+    #[test]
+    fn cwd_labels_that_only_look_like_paths_are_allowed() {
+        for ok in [
+            "a／b",
+            "a＼b",
+            "C：",
+            "C：＼Users",
+            "..",
+            "...",
+            "D 드라이브",
+            "C드라이브",
+        ] {
+            assert_eq!(check_cwd_label(ok), Ok(()), "{ok}");
+        }
+        // The ASCII forms stay refused.
+        for bad in ["../", r"..\", "C:"] {
+            assert_eq!(check_cwd_label(bad), Err(RoomError::Invalid), "{bad}");
+        }
     }
 
     /// Setting labels changes neither the digest nor the state, and needs no confirmation; an

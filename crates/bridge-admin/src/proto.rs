@@ -1825,7 +1825,8 @@ wire_enum! {
         /// A link-local or cloud metadata target. Never registered.
         ForbiddenTarget = "forbiddenTarget",
         /// The named profile, SSH key, host key, approval key or device isn't there (or a
-        /// profile isn't enabled any more).
+        /// profile isn't enabled any more). For `execProfileCwdLabelsSet` also: the profile is
+        /// no longer the one that was read (`expectedDigest`); read the list again.
         ItemNotFound = "itemNotFound",
         /// The file on this PC can't be read: missing, a link, not a file or too large.
         FileUnreadable = "fileUnreadable",
@@ -3170,11 +3171,29 @@ strict_struct! {
     /// The working folders' labels of a profile that is not disabled, by index (`""`: none; at
     /// most one per folder, the daemon checks against the profile). Display only: no file is
     /// measured, no word is needed, the digest and the state stay, and the phone sees them in
-    /// `exec.profile.list.result`.
+    /// `exec.profile.list.result`. No two folders have the same label (`""` aside).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ExecCwdLabelsSet {
         pub profile_id: ExecProfileId = "profileId",
         pub cwd_labels: Bounded<ExecCwdLabel, EXEC_CWD_MAX> = "cwdLabels",
+        /// The profile's `digest` as the list showed it ([`ExecProfileView::digest`]). The
+        /// labels go by folder position, and the digest covers the folders and their order: if
+        /// the profile changed since it was read, the daemon refuses with `itemNotFound` and
+        /// writes nothing (read the list again).
+        pub expected_digest: Sha256Hex = "expectedDigest",
+    }
+    check = ExecCwdLabelsSet::check;
+}
+
+impl ExecCwdLabelsSet {
+    fn check(&self) -> Result<(), &'static str> {
+        let labels = self.cwd_labels.as_slice();
+        for (i, l) in labels.iter().enumerate() {
+            if !l.as_str().is_empty() && labels[..i].iter().any(|o| o.as_str() == l.as_str()) {
+                return Err("the same folder label twice");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -6755,7 +6774,8 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
         // A profile's key, the profile itself, a host key, an approval key or its device.
         // A repeat of a lost removal, forget or revoke gets this too: it says only that this
         // request started nothing. For a permission: no such device, or it is revoked. For an
-        // execution profile: none with that ID, or it is disabled (also a repeated disable).
+        // execution profile: none with that ID, or it is disabled (also a repeated disable);
+        // for folder labels also a profile whose digest is not `expectedDigest` any more.
         ErrorCode::ItemNotFound => decide!(change,
             NotRun: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_) | SshKeyRemove(_)
                 | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)

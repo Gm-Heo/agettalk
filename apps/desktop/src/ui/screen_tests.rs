@@ -1769,6 +1769,8 @@ fn folder_labels_open_a_form_and_close_once_saved() {
                 },
         }) => {
             assert_eq!(s.cwd_labels.as_slice()[0].as_str(), "회사 일");
+            // The digest of the profile as listed goes with the labels.
+            assert_eq!(s.expected_digest, form.profile.digest);
             *id
         }
         other => panic!("{other:?}"),

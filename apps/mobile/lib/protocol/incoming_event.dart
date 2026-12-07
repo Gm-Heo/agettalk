@@ -27,12 +27,18 @@ sealed class IncomingEvent {
   /// [MalformedAiPersistedEvent] 를 돌려준다. 그것이 replay 의 한 줄인지 live 인지는 이벤트 순서를
   /// 아는 쪽(AI 컨트롤러)이 정한다: replay 면 그 이벤트만 건너뛰고, live 면 연결을 닫는다.
   /// envelope 자체·그 밖의 type 의 해석 실패는 그대로 [ProtocolException] 이다.
+  ///
+  /// `exec.profile.list.result`(seq 없음, 요청 기기에만 오는 답) 의 payload 를 해석하지 못하면
+  /// [MalformedExecProfileListEvent]: 그 요청의 대기만 끝내고 연결은 닫지 않는다.
   static IncomingEvent parseForSession(String frame) {
     final e = Envelope.parseIncoming(frame);
     try {
       return _classify(e);
     } on ProtocolException {
       if (_isAiPersisted(e)) return MalformedAiPersistedEvent(e);
+      if (e.type == MessageTypes.execProfileListResult && e.sequence == null) {
+        return MalformedExecProfileListEvent(e);
+      }
       rethrow;
     }
   }
@@ -84,6 +90,12 @@ sealed class IncomingEvent {
 class ExecProfileListEvent extends IncomingEvent {
   const ExecProfileListEvent(super.envelope, this.list);
   final AiExecProfileList list;
+}
+
+/// `exec.profile.list.result` 인데 payload 를 해석하지 못했다([IncomingEvent.parseForSession]).
+/// 내용은 쓰지 않는다. 그 `clientRequestId` 의 목록 요청만 `invalid` 로 끝난다.
+class MalformedExecProfileListEvent extends IncomingEvent {
+  const MalformedExecProfileListEvent(super.envelope);
 }
 
 class ApprovalRequestEvent extends IncomingEvent {

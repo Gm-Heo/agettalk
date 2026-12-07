@@ -52,7 +52,7 @@ impl FakeTerminal {
     }
 
     /// The child ends: `Exited` is the last event (the channel closes after it).
-    fn exit(&self, code: u32) {
+    fn child_exits(&self, code: u32) {
         if let Some(tx) = self.events.lock().unwrap().take() {
             let _ = tx.try_send(PtyEvent::Exited {
                 code,
@@ -104,7 +104,7 @@ impl Terminal for FakeTerminal {
 
     fn kill(&self) {
         self.kills.fetch_add(1, Ordering::SeqCst);
-        self.exit(u32::MAX);
+        self.child_exits(u32::MAX);
     }
 }
 
@@ -574,7 +574,7 @@ async fn every_failing_stage_leaves_no_room_and_stores_nothing() {
     let st = r.rooms.create_ai_room(req("r", "a")).unwrap();
     let mut rx = st.events;
     next_where(&mut rx, phase_is(Phase::AwaitingReady)).await;
-    r.launch.last().exit(3);
+    r.launch.last().child_exits(3);
     let mut early = fail(Stage::AwaitingReady, FailCode::ExitedEarly);
     early.exit_code = Some(3);
     assert_eq!(outcome(st.done).await.unwrap_err(), early);
@@ -916,7 +916,7 @@ async fn the_end_of_the_child_locks_input_and_fails_what_waits() {
     eventually(|| l.term.started.load(Ordering::SeqCst) == 1).await;
     l.h.text("a", "m2", "two").unwrap();
     l.h.text("a", "m3", "three").unwrap();
-    l.term.exit(0);
+    l.term.child_exits(0);
     let m1 = next_where(&mut l.rx, delivery_of("m1")).await;
     assert!(matches!(
         m1,
@@ -1846,7 +1846,7 @@ async fn a_secret_s_echo_is_in_no_event() {
     r.clock.advance(SNAPSHOT_EVERY);
     l.term.output(b"\x1b[?1049h\x1b[Hview: hunter2");
     seen.extend(until(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await);
-    l.term.exit(0);
+    l.term.child_exits(0);
     seen.extend(until(&mut l.rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await);
     let all = format!("{seen:?}");
     assert!(!all.contains("hunter2"), "{all}");
@@ -2229,7 +2229,7 @@ async fn the_last_screen_goes_out_before_session_ended() {
     l.term.output(b"first\r\n");
     next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await;
     l.term.output(b"last words\r\n");
-    l.term.exit(0);
+    l.term.child_exits(0);
     let seen = until(&mut l.rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
     assert!(
         seen.iter().any(|e| matches!(e, AiEvent::ScreenSnapshot { rows, .. } if rows.iter().any(|r| r.text.contains("last words")))),

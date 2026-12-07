@@ -1619,14 +1619,22 @@ async fn sec_proto_ws_validation_and_dedupe() {
     ws.send(cmd("room.list", "", json!({}))).await.unwrap();
     assert_eq!(ws_next(&mut ws).await["payload"]["code"], "proto.invalid");
 
-    // Remote execution is not enabled in this build.
+    // `message.send` belongs to the AI rooms (PROTOCOL §11.3) and must name its room: without a
+    // `roomId` it is malformed (§11.1).
     ws.send(cmd("message.send", "c4", json!({"text":"dir\r"})))
         .await
         .unwrap();
-    assert_eq!(
-        ws_next(&mut ws).await["payload"]["code"],
-        "proto.not_implemented"
-    );
+    assert_eq!(ws_next(&mut ws).await["payload"]["code"], "proto.invalid");
+    // A room that is not an AI room this device may use, including one that does not exist, is
+    // refused without saying which (§10.1, §11): nothing reaches any process.
+    ws.send(cmd(
+        "message.send",
+        "c4b",
+        json!({"roomId":"room-00000000000000000000000000000000","text":"dir\r"}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(ws_next(&mut ws).await["payload"]["code"], "perm.denied");
 
     // Oversized frame: connection is terminated, nothing processed.
     let big = "a".repeat(300 * 1024);

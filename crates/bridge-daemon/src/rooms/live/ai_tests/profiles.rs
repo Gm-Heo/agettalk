@@ -217,3 +217,198 @@ async fn exec_profile_list_is_strict_and_needs_ai_rooms() {
     assert!(list(&off, &owner(A), json!({}), None).is_none());
     assert!(!off.capabilities().contains(&"ai.v1"));
 }
+
+/// The order of the checks, fixed as it is: the frame rate limit first, then the form (a named
+/// room, a repeated key), then the permission. A device without `room.create` that repeats a
+/// key gets `proto.invalid`, not `perm.denied`.
+#[tokio::test]
+async fn exec_profile_list_checks_the_form_before_the_permission() {
+    let (r, ..) = rig_with_profiles().await;
+    let raw = br#"{"protocolVersion":1,"eventId":"e-1","type":"exec.profile.list","clientRequestId":"c","clientRequestId":"c","payload":{}}"#;
+    let nobody = device(B, &[perm::ROOM_READ]);
+    let ev = r
+        .live
+        .ai_exec_profile_list(&nobody, raw, None, "c")
+        .unwrap();
+    assert_eq!(code(&ev), "proto.invalid", "the form first");
+    let ev = list(&r.live, &nobody, json!({}), Some("room-1")).unwrap();
+    assert_eq!(
+        code(&ev),
+        "proto.invalid",
+        "a named room, also without the permission"
+    );
+    let ev = list(&r.live, &nobody, json!({}), None).unwrap();
+    assert_eq!(code(&ev), "perm.denied");
+}
+
+/// `exec.profile.list` counts against the device's frame limit (100 in 10 s), refused ones
+/// too, and over it the answer is `rate.limited` before any other check; another device has
+/// its own window.
+#[tokio::test]
+async fn exec_profile_list_is_rate_limited_per_device() {
+    let (r, ..) = rig_with_profiles().await;
+    let limited = bridge_rooms::RoomError::RateLimited.code();
+    let nobody = device(B, &[perm::ROOM_READ]);
+    let mut answered = 0;
+    loop {
+        let ev = list(&r.live, &nobody, json!({}), None).unwrap();
+        if code(&ev) == limited {
+            break;
+        }
+        assert_eq!(code(&ev), "perm.denied");
+        answered += 1;
+        assert!(answered <= 100, "never limited");
+    }
+    assert_eq!(answered, 100);
+    // Over the limit: before the form check too.
+    let ev = list(&r.live, &nobody, json!({}), Some("room-1")).unwrap();
+    assert_eq!(code(&ev), limited);
+    let ev = list(&r.live, &owner(A), json!({}), None).unwrap();
+    assert_eq!(ev.kind, "exec.profile.list.result");
+}
+
+/// M1 at the bridge (`run_exec` under `Rooms::changes`): a label change and an update that
+/// swaps the two folders, both planned on the same profile and then run at the same time. In
+/// either order no label ends up on the other folder: the labels go first (and then move with
+/// their folders), or the update goes first and the labels, planned for the old order, are
+/// refused (`NotFound`). Labels sent later with the old digest are refused before admission.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn folder_labels_and_an_update_of_the_folders_never_mix_them_up() {
+    use crate::rooms::ChangeError;
+    use crate::rooms::exec::{ExecConfirm, ExecDone, ExecInput, ExecOutcome, ExecRequest};
+    use crate::{Bridge, BridgeConfig};
+    use bridge_rooms::exec_profile::PtySize;
+    use bridge_storage::test_support::TestRoot;
+
+    let root = TestRoot::new();
+    for d in ["bin", "a", "b"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let fixture = std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .skip(1)
+        .map(|d| d.join("agettalk-pty-fixture.exe"))
+        .find(|f| f.is_file())
+        .expect("build the fixture first: cargo build -p bridge-pty --bin agettalk-pty-fixture");
+    let exe = root.join("bin").join("agettalk-pty-fixture.exe");
+    std::fs::copy(fixture, &exe).unwrap();
+    let config = BridgeConfig {
+        data_dir: Some(root.data()),
+        record_root: Some(root.record_root()),
+        service_addr: "127.0.0.1:0".parse().unwrap(),
+        pairing_addr: "127.0.0.1:0".parse().unwrap(),
+        ..BridgeConfig::default()
+    };
+    let h = tokio::time::timeout(T * 6, Bridge::start(config))
+        .await
+        .unwrap()
+        .unwrap();
+    let folder = |d: &str| root.join(d).to_string_lossy().into_owned();
+    let input = |cwd: Vec<String>| ExecInput {
+        name: "Fixture".into(),
+        path: exe.to_string_lossy().into_owned(),
+        shell: false,
+        entry_files: vec![],
+        args: vec![],
+        resume_args: None,
+        cwd_choices: cwd,
+        env_set: vec![],
+        env_pass: vec![],
+        approval: Default::default(),
+        readiness: bridge_rooms::exec_profile::Readiness::UserConfirm,
+        pty_default: PtySize::default(),
+    };
+    let change = h
+        .exec_measure(ExecRequest::Create {
+            input: input(vec![folder("a"), folder("b")]),
+            confirm: None,
+        })
+        .await
+        .unwrap();
+    let Ok(ExecDone::Changed {
+        outcome: ExecOutcome::Created(id),
+        ..
+    }) = h.exec_change(change).await
+    else {
+        panic!("not created")
+    };
+    let live = h.state().live.get().unwrap().clone();
+    let profile = || {
+        let g = live.rooms.lock().unwrap();
+        let p = g.exec.registry().get(&id).unwrap();
+        (
+            p.spec().cwd_choices.clone(),
+            p.cwd_labels().to_vec(),
+            p.digest(),
+        )
+    };
+    let (folders, _, read) = profile();
+
+    // The swap needs the owner's word: get the review, then the confirmed change.
+    let swap = |confirm| ExecRequest::Update {
+        id: id.clone(),
+        input: input(vec![folder("b"), folder("a")]),
+        confirm,
+    };
+    let first = h.exec_measure(swap(None)).await.unwrap();
+    let Ok(ExecDone::Review(r)) = h.exec_change(first).await else {
+        panic!("a swap is reviewed")
+    };
+    let update = h
+        .exec_measure(swap(Some(ExecConfirm {
+            word: r.word.into(),
+            review: r.review,
+        })))
+        .await
+        .unwrap();
+    // "A" for folder a, "B" for folder b, as the owner read the list.
+    let labels = h
+        .exec_measure(ExecRequest::CwdLabels {
+            id: id.clone(),
+            labels: vec!["A".into(), "B".into()],
+            expected_digest: read,
+        })
+        .await
+        .unwrap();
+    // Both are planned (and admitted) now, before either runs.
+    let (u, l) = tokio::join!(h.exec_change(update), h.exec_change(labels));
+    assert!(
+        matches!(
+            u,
+            Ok(ExecDone::Changed {
+                outcome: ExecOutcome::Updated(_),
+                ..
+            })
+        ),
+        "{u:?}"
+    );
+    let (now, shown, _) = profile();
+    assert_eq!(now, vec![folders[1].clone(), folders[0].clone()]);
+    match l {
+        Ok(ExecDone::Changed {
+            outcome: ExecOutcome::CwdLabelsSet(_),
+            ..
+        }) => assert_eq!(shown, vec!["B".to_owned(), "A".to_owned()], "moved along"),
+        Err(ChangeError::NotFound) => assert!(shown.is_empty(), "{shown:?}"),
+        other => panic!("{other:?}"),
+    }
+
+    // Later, with the digest read before the update: refused at once, nothing changes.
+    let stale = h
+        .exec_measure(ExecRequest::CwdLabels {
+            id: id.clone(),
+            labels: vec!["X".into()],
+            expected_digest: read,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        h.exec_change(stale).await.err(),
+        Some(ChangeError::NotFound)
+    );
+    assert_eq!(profile().1, shown);
+    drop(live);
+    tokio::time::timeout(T * 6, h.shutdown()).await.unwrap();
+}

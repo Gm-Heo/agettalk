@@ -889,6 +889,13 @@ class RoomRepository extends ChangeNotifier {
             pc.complete(list);
           }
         }
+      case MalformedExecProfileListEvent():
+        // 그 요청의 대기만 `invalid` 로 끝낸다(연결은 그대로). 모르는 요청이면 무시한다.
+        final pending = crid == null ? null : _pending[crid];
+        if (pending?.type == MessageTypes.execProfileList) {
+          _pending.remove(crid);
+          _failList(pending!.ref, 'invalid');
+        }
       case MalformedAiPersistedEvent():
         // replay 의 한 줄이면 건너뛴다. live 면 해석할 수 없는 프레임이므로 연결을 닫는다.
         if (!ai.handleMalformed(ev)) {
