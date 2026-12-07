@@ -2833,6 +2833,327 @@ strict_struct! {
 
 opaque_debug!(ApprovalKeyApprove);
 
+// ------------------------------------------------------------------------------------------
+// Execution profiles of AI CLI rooms (S5a, design `ai-cli-rooms.md` §0 AI-D1, §3)
+// ------------------------------------------------------------------------------------------
+//
+// PC only, like the SSH/DB profiles: a phone never names a path, an argument or an environment
+// value. The owner sends what was typed (the path, the arguments, the folder candidates, the
+// environment and the policy); **the daemon measures** the file itself (canonical path, size,
+// file ID and SHA-256, `bridge_os::exe_identity`) and canonicalises the folders. Nothing here can
+// carry a hash for the daemon to take over.
+//
+// A change that needs the owner's typed word (a shell, a reapproval, an update that loosens) is
+// first answered with [`ExecProfileReview`]: **nothing is changed then**. It lists what the change
+// does (the loosenings, the measured file) and the word to type. The same command sent again with
+// [`ExecConfirm`] (the word and the review's `review` digest) is applied only if the daemon gets
+// the very same review again; otherwise it answers with the new review. A change that only
+// narrows needs no word. The text checks here are about form only; the daemon checks every value
+// again with `bridge_rooms::exec_profile`.
+
+/// Execution profiles in one `execProfiles` reply. The daemon also ends a page early so that it
+/// fits the reply limit (long canonical paths).
+pub const EXEC_PROFILES_PAGE_MAX: usize = 8;
+/// Arguments of one argv (as `bridge_rooms::exec_profile::MAX_ARGS`).
+pub const EXEC_ARGS_MAX: usize = 64;
+/// Working folder choices (as `MAX_CWD_CHOICES`).
+pub const EXEC_CWD_MAX: usize = 16;
+/// Interpreter entry files (as `MAX_ENTRY_FILES`).
+pub const EXEC_ENTRY_FILES_MAX: usize = 8;
+/// `envSet` entries, and `envPass` names (as `MAX_ENV_SET`, `MAX_ENV_PASS`).
+pub const EXEC_ENV_MAX: usize = 64;
+/// Distinct loosening kinds (`bridge_rooms::exec_profile::ExecLoosening` has 19).
+pub const EXEC_LOOSENINGS_MAX: usize = 32;
+/// Distinct reapproval reasons.
+pub const EXEC_REASONS_MAX: usize = 8;
+/// What every execution profile's access is, to show as it is (AI-D10, `ai-cli-rooms.md` §8).
+/// Never "Restricted", "Workspace", "제한 모드", "격리됨" or "샌드박스".
+pub const EXEC_ACCESS_LABEL: &str = "작업 폴더 지정: 격리 아님, 이 PC 사용자 계정 권한";
+/// The risk shown with a `shell` profile (§3.4).
+pub const EXEC_SHELL_LABEL: &str = "셸: 보낸 글이 명령으로 실행됨";
+/// The word for registering a shell, or turning a profile into one (§3.4).
+pub const EXEC_SHELL_WORD: &str = "셸 실행";
+/// The word for a reapproval, and for an update that loosens (§3.3).
+pub const EXEC_REAPPROVE_WORD: &str = "재승인";
+
+/// `exec-` and 32 lowercase hex digits (`bridge_rooms` makes them).
+fn is_exec_profile_id(s: &str) -> bool {
+    s.strip_prefix("exec-")
+        .is_some_and(|h| h.len() == 32 && is_lower_hex(h))
+}
+
+/// An absolute path on this PC: 1 to 4096 bytes, no control characters. The daemon applies the
+/// path rules (absolute, `.exe` only on Windows, no device names, ...).
+fn is_exec_path(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)
+}
+
+/// One argv element: at most 4096 bytes, no NUL. It may be empty.
+fn is_exec_arg(s: &str) -> bool {
+    s.len() <= 4096 && !s.contains('\0')
+}
+
+/// `[A-Za-z_][A-Za-z0-9_]*`, at most 256 bytes.
+fn is_env_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 256
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+/// A non-secret environment value: at most 4096 bytes, no NUL.
+fn is_env_value(s: &str) -> bool {
+    s.len() <= 4096 && !s.contains('\0')
+}
+
+/// The first 12 lowercase hex digits of a SHA-256.
+fn is_hash_prefix(s: &str) -> bool {
+    s.len() == 12 && is_lower_hex(s)
+}
+
+/// What the owner typed as the confirmation word: 1 to 64 bytes, no control characters. The
+/// daemon compares it with the word that the review asked for.
+fn is_confirm_text(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control)
+}
+
+validated_string!(
+    /// ID of an execution profile.
+    ExecProfileId,
+    is_exec_profile_id
+);
+validated_string!(
+    /// An absolute path on this PC (executable, entry file or folder).
+    ExecPath,
+    is_exec_path
+);
+validated_string!(
+    /// One argv element of an execution profile.
+    ExecArg,
+    is_exec_arg
+);
+validated_string!(
+    /// An environment variable name.
+    EnvName,
+    is_env_name
+);
+validated_string!(
+    /// A non-secret environment value (`envSet`).
+    EnvValue,
+    is_env_value
+);
+validated_string!(
+    /// The first 12 hex digits of a SHA-256, for display.
+    HashPrefix,
+    is_hash_prefix
+);
+validated_string!(
+    /// The confirmation word as typed.
+    ConfirmText,
+    is_confirm_text
+);
+
+wire_enum! {
+    /// `shell` is high risk: what the user sends runs as a command (§3.4).
+    pub enum ExecClass { Cli = "cli", Shell = "shell" }
+}
+
+wire_enum! {
+    /// AI-D10. Shown as [`EXEC_ACCESS_LABEL`].
+    pub enum ExecAccess { Workdir = "workdir" }
+}
+
+impl ExecAccess {
+    /// The one text to show for it.
+    pub fn label(self) -> &'static str {
+        match self {
+            ExecAccess::Workdir => EXEC_ACCESS_LABEL,
+        }
+    }
+}
+
+wire_enum! {
+    pub enum ExecDetectors { Off = "off", Basic = "basic" }
+}
+
+wire_enum! {
+    pub enum ExecReadiness { UserConfirm = "userConfirm", FirstOutput = "firstOutput" }
+}
+
+wire_enum! {
+    pub enum ExecState {
+        Approved = "approved",
+        /// No new start until the PC approves it again (`execProfileReapprove`).
+        NeedsReapproval = "needsReapproval",
+        /// Final.
+        Disabled = "disabled",
+    }
+}
+
+wire_enum! {
+    /// Why a profile needs the PC again (`bridge_rooms::exec_profile::ReapprovalReason`).
+    pub enum ReapprovalCode {
+        FileHash = "fileHash",
+        CanonicalPath = "canonicalPath",
+        SetidBit = "setidBit",
+        EntryFileHash = "entryFileHash",
+        FileId = "fileId",
+        /// The stored profile did not match its digest when the Bridge started.
+        StoredRecord = "storedRecord",
+    }
+}
+
+wire_enum! {
+    /// One way a change does not only narrow a profile
+    /// (`bridge_rooms::exec_profile::ExecLoosening`, the one rule).
+    pub enum ExecLooseningCode {
+        NameChanged = "nameChanged",
+        ClassChanged = "classChanged",
+        PathChanged = "pathChanged",
+        FileChanged = "fileChanged",
+        EntryFilesChanged = "entryFilesChanged",
+        ArgsChanged = "argsChanged",
+        ResumeArgsChanged = "resumeArgsChanged",
+        CwdAdded = "cwdAdded",
+        CwdReordered = "cwdReordered",
+        CwdIndexShifted = "cwdIndexShifted",
+        EnvSetChanged = "envSetChanged",
+        EnvPassAdded = "envPassAdded",
+        AccessChanged = "accessChanged",
+        ConverterChanged = "converterChanged",
+        SignAllowOff = "signAllowOff",
+        DetectorsOn = "detectorsOn",
+        InteractionTtlChanged = "interactionTtlChanged",
+        ReadinessChanged = "readinessChanged",
+        PtyDefaultChanged = "ptyDefaultChanged",
+    }
+}
+
+wire_enum! {
+    /// Which command an [`ExecProfileReview`] answers.
+    pub enum ExecReviewAction { Create = "create", Update = "update", Reapprove = "reapprove" }
+}
+
+strict_struct! {
+    /// One non-secret `envSet` entry.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecEnvVar {
+        pub name: EnvName = "name",
+        pub value: EnvValue = "value",
+    }
+}
+
+strict_struct! {
+    /// AI-D4 and AI-D9.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecApproval {
+        pub sign_allow: bool = "signAllow",
+        pub detectors: ExecDetectors = "detectors",
+        /// 30 to 3600 (the daemon checks).
+        pub interaction_ttl_sec: u32 = "interactionTtlSec",
+    }
+}
+
+strict_struct! {
+    /// Rows 10 to 60, columns 40 to 200 (the daemon checks).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ExecPty {
+        pub rows: u16 = "rows",
+        pub cols: u16 = "cols",
+    }
+}
+
+strict_struct! {
+    /// What the owner registers for an AI CLI, as typed. No hash, size or file ID: the daemon
+    /// measures them. The paths are canonicalised by the daemon too (an argument that is exactly
+    /// one of `entryFiles` as typed becomes its canonical path).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileSpec {
+        pub name: DisplayName = "name",
+        /// The executable. Windows: an absolute path ending in `.exe`.
+        pub path: ExecPath = "path",
+        /// Register it as a shell even if its name doesn't say so. A shell by name always is one.
+        pub shell: bool = "shell",
+        /// Interpreter profiles only (AI-D3).
+        pub entry_files: Bounded<ExecPath, EXEC_ENTRY_FILES_MAX> = "entryFiles",
+        pub args: Bounded<ExecArg, EXEC_ARGS_MAX> = "args",
+        pub resume_args: Option<Bounded<ExecArg, EXEC_ARGS_MAX>> = "resumeArgs",
+        /// 1 to 16 existing folders. A phone picks one by its index.
+        pub cwd_choices: Bounded<ExecPath, EXEC_CWD_MAX> = "cwdChoices",
+        pub env_set: Bounded<ExecEnvVar, EXEC_ENV_MAX> = "envSet",
+        /// Names only: their values are read from the Bridge's environment at start.
+        pub env_pass: Bounded<EnvName, EXEC_ENV_MAX> = "envPass",
+        pub approval: ExecApproval = "approval",
+        pub readiness: ExecReadiness = "readiness",
+        pub pty_default: ExecPty = "ptyDefault",
+    }
+    check = ExecProfileSpec::check;
+}
+
+impl ExecProfileSpec {
+    fn check(&self) -> Result<(), &'static str> {
+        if self.cwd_choices.as_slice().is_empty() {
+            return Err("no working folder");
+        }
+        Ok(())
+    }
+}
+
+strict_struct! {
+    /// The owner's confirmation of an [`ExecProfileReview`]: the word as typed, and the review's
+    /// digest, so that only what was shown is applied.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecConfirm {
+        pub word: ConfirmText = "word",
+        pub review: Sha256Hex = "review",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileCreate {
+        pub spec: ExecProfileSpec = "spec",
+        /// `null` the first time. Needed for a shell.
+        pub confirm: Option<ExecConfirm> = "confirm",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileUpdate {
+        pub profile_id: ExecProfileId = "profileId",
+        pub spec: ExecProfileSpec = "spec",
+        /// `null` the first time. Needed unless the change only narrows.
+        pub confirm: Option<ExecConfirm> = "confirm",
+    }
+}
+
+strict_struct! {
+    /// Measure the profile's files again and approve them. Always needs the word.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileReapprove {
+        pub profile_id: ExecProfileId = "profileId",
+        pub confirm: Option<ExecConfirm> = "confirm",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileRef {
+        pub profile_id: ExecProfileId = "profileId",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfilesList {
+        /// Continue after this profile ID, or `null` for the first page.
+        pub after: Option<ExecProfileId> = "after",
+        pub limit: PageLimit<EXEC_PROFILES_PAGE_MAX> = "limit",
+    }
+}
+
 strict_enum! {
     /// Commands after Hello. There is deliberately no command for external access, processes,
     /// updates or quarantine. The SSH/DB configuration commands (S5-1) register what a phone may
@@ -2886,6 +3207,18 @@ strict_enum! {
         /// commit. Takes effect for the device's next request, also on live connections.
         /// Giving one is refused during the emergency lock (`configLocked`).
         DevicePermissionSet(DevicePermissionSet) = "devicePermissionSet",
+        /// The execution profiles of AI rooms (S5a), from memory.
+        ExecProfilesList(ExecProfilesList) = "execProfilesList",
+        /// Register an AI CLI. The daemon measures the file. A shell needs the word: the first
+        /// answer is then an [`ExecProfileReview`] and nothing is registered.
+        ExecProfileCreate(ExecProfileCreate) = "execProfileCreate",
+        /// Change a profile that is not disabled. One that loosens needs the word (as above);
+        /// one that only narrows is applied at once. The state stays as it is.
+        ExecProfileUpdate(ExecProfileUpdate) = "execProfileUpdate",
+        /// Measure the files again and approve the profile (`approved`). Always reviewed first.
+        ExecProfileReapprove(ExecProfileReapprove) = "execProfileReapprove",
+        /// Final. Allowed during the emergency lock.
+        ExecProfileDisable(ExecProfileRef) = "execProfileDisable",
     }
 }
 
@@ -4418,7 +4751,9 @@ impl OkResult {
             | OkResult::ApprovalKeys(_)
             | OkResult::Rooms(_)
             | OkResult::Network(_)
-            | OkResult::ConfigSaved(_) => None,
+            | OkResult::ConfigSaved(_)
+            | OkResult::ExecProfiles(_)
+            | OkResult::ExecProfileReview(_) => None,
         }
     }
 }
@@ -5220,6 +5555,131 @@ strict_struct! {
 }
 
 // ------------------------------------------------------------------------------------------
+// Execution profiles: replies (S5a)
+// ------------------------------------------------------------------------------------------
+
+strict_struct! {
+    /// An interpreter entry file: canonical path and the start of its SHA-256.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecEntryFileView {
+        pub path: ExecPath = "path",
+        pub sha256_prefix: HashPrefix = "sha256Prefix",
+    }
+}
+
+strict_struct! {
+    /// One execution profile as it is now. `envSet` values are not secret and are shown;
+    /// `envPass` has names only. Show [`ExecAccess::label`] for `access`, and [`EXEC_SHELL_LABEL`]
+    /// with a `shell` profile.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileView {
+        pub profile_id: ExecProfileId = "profileId",
+        pub name: DisplayName = "name",
+        pub class: ExecClass = "class",
+        pub requested_path: ExecPath = "requestedPath",
+        /// The file that is run.
+        pub canonical_path: ExecPath = "canonicalPath",
+        pub file_sha256_prefix: HashPrefix = "fileSha256Prefix",
+        pub file_size: SafeU64 = "fileSize",
+        pub state: ExecState = "state",
+        /// Not empty exactly when `state` is `needsReapproval`.
+        pub reapproval_reasons: Bounded<ReapprovalCode, EXEC_REASONS_MAX> = "reapprovalReasons",
+        /// AI-D3 "부분 확인": an interpreter with entry files. What they load is not checked.
+        pub partial_check: bool = "partialCheck",
+        pub entry_files: Bounded<ExecEntryFileView, EXEC_ENTRY_FILES_MAX> = "entryFiles",
+        pub args: Bounded<ExecArg, EXEC_ARGS_MAX> = "args",
+        pub resume_args: Option<Bounded<ExecArg, EXEC_ARGS_MAX>> = "resumeArgs",
+        /// Canonical, in the order a phone names them by index.
+        pub cwd_choices: Bounded<ExecPath, EXEC_CWD_MAX> = "cwdChoices",
+        pub env_set: Bounded<ExecEnvVar, EXEC_ENV_MAX> = "envSet",
+        pub env_pass: Bounded<EnvName, EXEC_ENV_MAX> = "envPass",
+        pub access: ExecAccess = "access",
+        pub approval: ExecApproval = "approval",
+        pub readiness: ExecReadiness = "readiness",
+        pub pty_default: ExecPty = "ptyDefault",
+        /// What approval challenges bind.
+        pub digest: Sha256Hex = "digest",
+    }
+    check = ExecProfileView::check;
+}
+
+impl ExecProfileView {
+    fn check(&self) -> Result<(), &'static str> {
+        let needs = self.state == ExecState::NeedsReapproval;
+        if needs == self.reapproval_reasons.as_slice().is_empty() {
+            return Err("reasons only with needsReapproval");
+        }
+        if self.cwd_choices.as_slice().is_empty() {
+            return Err("no working folder");
+        }
+        Ok(())
+    }
+}
+
+strict_struct! {
+    /// Sorted by profile ID.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfilesPage {
+        pub items: Bounded<ExecProfileView, EXEC_PROFILES_PAGE_MAX> = "items",
+        /// Profiles of this page that can't be shown, or that did not load at the start.
+        pub omitted: u32 = "omitted",
+        /// `null` on the last page.
+        pub next_after: Option<ExecProfileId> = "nextAfter",
+    }
+}
+
+strict_struct! {
+    /// **Nothing was changed.** What the change would do, as the daemon measured it now, and the
+    /// word that the owner must type. Send the same command again with
+    /// `confirm: {"word": <typed>, "review": <this review>}`; the daemon applies it only if it
+    /// gets this same review again.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileReview {
+        pub action: ExecReviewAction = "action",
+        /// `null` exactly for `create`.
+        pub profile_id: Option<ExecProfileId> = "profileId",
+        pub name: DisplayName = "name",
+        pub class: ExecClass = "class",
+        pub partial_check: bool = "partialCheck",
+        pub requested_path: ExecPath = "requestedPath",
+        pub canonical_path: ExecPath = "canonicalPath",
+        /// Measured now, in full.
+        pub file_sha256: Sha256Hex = "fileSha256",
+        pub file_size: SafeU64 = "fileSize",
+        /// The approved values before the change; `null` exactly for `create`.
+        pub old_canonical_path: Option<ExecPath> = "oldCanonicalPath",
+        pub old_file_sha256: Option<Sha256Hex> = "oldFileSha256",
+        /// Canonical, as they would be stored.
+        pub cwd_choices: Bounded<ExecPath, EXEC_CWD_MAX> = "cwdChoices",
+        pub entry_files: Bounded<ExecEntryFileView, EXEC_ENTRY_FILES_MAX> = "entryFiles",
+        /// Every item to show (empty for a new profile).
+        pub loosenings: Bounded<ExecLooseningCode, EXEC_LOOSENINGS_MAX> = "loosenings",
+        /// Why the profile needs the PC now (empty unless it does).
+        pub reapproval_reasons: Bounded<ReapprovalCode, EXEC_REASONS_MAX> = "reapprovalReasons",
+        /// [`EXEC_SHELL_WORD`] or [`EXEC_REAPPROVE_WORD`].
+        pub word: ConfirmText = "word",
+        pub review: Sha256Hex = "review",
+    }
+    check = ExecProfileReview::check;
+}
+
+impl ExecProfileReview {
+    fn check(&self) -> Result<(), &'static str> {
+        let create = self.action == ExecReviewAction::Create;
+        if create != self.profile_id.is_none()
+            || create != self.old_canonical_path.is_none()
+            || create != self.old_file_sha256.is_none()
+        {
+            return Err("old values exactly when not create");
+        }
+        if ![EXEC_SHELL_WORD, EXEC_REAPPROVE_WORD].contains(&self.word.as_str()) {
+            return Err("unknown word");
+        }
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------------------------------
 // Network settings and device permissions (owner decision 2026-12-03)
 // ------------------------------------------------------------------------------------------
 
@@ -5326,6 +5786,11 @@ strict_enum! {
         NetworkSaved(NetworkSpec) = "networkSaved",
         /// The permission as it is now.
         DevicePermissionSet(DevicePermissionSet) = "devicePermissionSet",
+        ExecProfileCreated(ExecProfileRef) = "execProfileCreated",
+        ExecProfileUpdated(ExecProfileRef) = "execProfileUpdated",
+        /// Approved again, with the files as measured for the review.
+        ExecProfileReapproved(ExecProfileRef) = "execProfileReapproved",
+        ExecProfileDisabled(ExecProfileRef) = "execProfileDisabled",
     }
 }
 
@@ -5381,6 +5846,11 @@ strict_enum! {
         Network(NetworkView) = "network",
         /// A configuration change, in effect and on disk.
         ConfigSaved(ConfigSaved) = "configSaved",
+        /// Only in the answer to `execProfilesList`.
+        ExecProfiles(ExecProfilesPage) = "execProfiles",
+        /// Only in the answer to `execProfileCreate`, `execProfileUpdate` or
+        /// `execProfileReapprove`: **nothing was changed**, the owner must confirm.
+        ExecProfileReview(ExecProfileReview) = "execProfileReview",
     }
 }
 
@@ -5516,6 +5986,7 @@ enum ConfigRead {
     ApprovalKeys,
     Rooms,
     Network,
+    ExecProfiles,
 }
 
 /// Tells two transmissions' arguments apart **inside this process**, without keeping them:
@@ -5549,12 +6020,30 @@ enum ConfigCmd {
     RoomRemove(ArgsTag),
     NetworkSet(ArgsTag),
     DevicePermissionSet(ArgsTag),
+    ExecProfileCreate(ArgsTag),
+    ExecProfileUpdate(ArgsTag),
+    ExecProfileReapprove(ArgsTag),
+    ExecProfileDisable(ArgsTag),
 }
 
 impl ConfigCmd {
+    /// Whether `review` answers this command: nothing changed, the owner must confirm. No
+    /// wildcard.
+    fn is_reviewed_by(self, review: &ExecProfileReview) -> bool {
+        match review.action {
+            ExecReviewAction::Create => matches!(self, Self::ExecProfileCreate(_)),
+            ExecReviewAction::Update => matches!(self, Self::ExecProfileUpdate(_)),
+            ExecReviewAction::Reapprove => matches!(self, Self::ExecProfileReapprove(_)),
+        }
+    }
+
     /// Whether `done` is what this command does. No wildcard.
     fn is_done_by(self, done: &ConfigDone) -> bool {
         match done {
+            ConfigDone::ExecProfileCreated(_) => matches!(self, Self::ExecProfileCreate(_)),
+            ConfigDone::ExecProfileUpdated(_) => matches!(self, Self::ExecProfileUpdate(_)),
+            ConfigDone::ExecProfileReapproved(_) => matches!(self, Self::ExecProfileReapprove(_)),
+            ConfigDone::ExecProfileDisabled(_) => matches!(self, Self::ExecProfileDisable(_)),
             ConfigDone::ProfileCreated(_) => matches!(self, Self::ProfileCreate(_)),
             ConfigDone::ProfileUpdated(_) => matches!(self, Self::ProfileUpdate(_)),
             ConfigDone::ProfileDisabled(_) => matches!(self, Self::ProfileDisable(_)),
@@ -5646,6 +6135,20 @@ impl Asked {
             )),
             Command::ApprovalKeyRevoke(a) => {
                 Asked::ConfigChange(ConfigCmd::ApprovalKeyRevoke(ArgsTag::of(a)))
+            }
+            Command::ExecProfilesList(_) => Asked::ConfigRead(ConfigRead::ExecProfiles),
+            // The typed word is in the tag: another word is another action.
+            Command::ExecProfileCreate(c) => {
+                Asked::ConfigChange(ConfigCmd::ExecProfileCreate(ArgsTag::of(c)))
+            }
+            Command::ExecProfileUpdate(u) => {
+                Asked::ConfigChange(ConfigCmd::ExecProfileUpdate(ArgsTag::of(u)))
+            }
+            Command::ExecProfileReapprove(r) => {
+                Asked::ConfigChange(ConfigCmd::ExecProfileReapprove(ArgsTag::of(r)))
+            }
+            Command::ExecProfileDisable(d) => {
+                Asked::ConfigChange(ConfigCmd::ExecProfileDisable(ArgsTag::of(d)))
             }
         }
     }
@@ -5905,6 +6408,10 @@ impl SentRequest {
             OkResult::ConfigSaved(s) => {
                 matches!(asked, Asked::ConfigChange(c) if c.is_done_by(&s.change))
             }
+            OkResult::ExecProfiles(_) => asked == Asked::ConfigRead(ConfigRead::ExecProfiles),
+            OkResult::ExecProfileReview(r) => {
+                matches!(asked, Asked::ConfigChange(c) if c.is_reviewed_by(r))
+            }
         }
     }
 
@@ -6129,11 +6636,15 @@ fn error_rule(asked: Asked, code: ErrorCode) -> Rule {
 fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
     use ConfigCmd::*;
     match code {
+        // An execution profile that breaks a rule, or a measured file that isn't allowed (an
+        // elevation tool, a setuid or group-writable file on Unix).
         ErrorCode::InvalidProfile | ErrorCode::ForbiddenTarget => decide!(change,
-            NotRun: ProfileCreate(_) | ProfileUpdate(_),
+            NotRun: ProfileCreate(_) | ProfileUpdate(_) | ExecProfileCreate(_)
+                | ExecProfileUpdate(_) | ExecProfileReapprove(_),
             NotAllowed: ProfileDisable(_) | SshKeyImport(_) | SshKeyRemove(_)
                 | HostKeyApprove(_) | HostKeyForget(_) | ApprovalKeyApprove(_)
-                | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+                | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)
+                | ExecProfileDisable(_)),
         // Network settings that this build doesn't accept (an address that may not be bound,
         // a port below 1024 or both ports the same, a name that breaks the rule).
         ErrorCode::InvalidSetting => decide!(change,
@@ -6141,65 +6652,87 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
             NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
                 | SshKeyImport(_) | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
                 | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)
-                | DevicePermissionSet(_)),
+                | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)),
         // A profile's key, the profile itself, a host key, an approval key or its device.
         // A repeat of a lost removal, forget or revoke gets this too: it says only that this
-        // request started nothing. For a permission: no such device, or it is revoked.
+        // request started nothing. For a permission: no such device, or it is revoked. For an
+        // execution profile: none with that ID, or it is disabled (also a repeated disable).
         ErrorCode::ItemNotFound => decide!(change,
             NotRun: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_) | SshKeyRemove(_)
                 | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)
-                | DevicePermissionSet(_),
-            NotAllowed: SshKeyImport(_) | HostKeyApprove(_) | NetworkSet(_)),
-        // A TLS anchor file of a profile, or a key file.
+                | DevicePermissionSet(_) | ExecProfileUpdate(_) | ExecProfileReapprove(_)
+                | ExecProfileDisable(_),
+            NotAllowed: SshKeyImport(_) | HostKeyApprove(_) | NetworkSet(_)
+                | ExecProfileCreate(_)),
+        // A TLS anchor file of a profile, or a key file. For an execution profile: the
+        // executable, an entry file or a folder can't be opened and measured.
         ErrorCode::FileUnreadable => decide!(change,
-            NotRun: ProfileCreate(_) | ProfileUpdate(_) | SshKeyImport(_),
+            NotRun: ProfileCreate(_) | ProfileUpdate(_) | SshKeyImport(_) | ExecProfileCreate(_)
+                | ExecProfileUpdate(_) | ExecProfileReapprove(_),
             NotAllowed: ProfileDisable(_) | SshKeyRemove(_) | HostKeyApprove(_)
-                | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+                | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)
+                | NetworkSet(_) | DevicePermissionSet(_) | ExecProfileDisable(_)),
         ErrorCode::KeyNotEncrypted | ErrorCode::KeyUnsupported | ErrorCode::AlreadyExists => {
             decide!(change,
                 NotRun: SshKeyImport(_),
                 NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
                     | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
-                    | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_))
+                    | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
+                    | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
+                    | ExecProfileReapprove(_) | ExecProfileDisable(_))
         }
         ErrorCode::KeyInUse => decide!(change,
             NotRun: SshKeyRemove(_),
             NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
                 | SshKeyImport(_) | HostKeyApprove(_) | HostKeyForget(_)
-                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
+                | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)),
         ErrorCode::TooMany => decide!(change,
-            NotRun: ProfileCreate(_) | SshKeyImport(_) | HostKeyApprove(_),
+            NotRun: ProfileCreate(_) | SshKeyImport(_) | HostKeyApprove(_) | ExecProfileCreate(_),
             NotAllowed: ProfileUpdate(_) | ProfileDisable(_) | SshKeyRemove(_)
-                | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+                | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)
+                | NetworkSet(_) | DevicePermissionSet(_) | ExecProfileUpdate(_)
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)),
         // Also the repeat of a lost approval: that one may have run.
         ErrorCode::NotPending | ErrorCode::FingerprintMismatch => decide!(change,
             NotRun: HostKeyApprove(_),
             NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
                 | SshKeyImport(_) | SshKeyRemove(_) | HostKeyForget(_)
-                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
+                | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)),
         ErrorCode::CodeMismatch => decide!(change,
             NotRun: ApprovalKeyApprove(_),
             NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
                 | SshKeyImport(_) | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
-                | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+                | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)
+                | ExecProfileCreate(_) | ExecProfileUpdate(_) | ExecProfileReapprove(_)
+                | ExecProfileDisable(_)),
         // Checked before admission and again right before the write: nothing was written.
-        // Never for a change that only tightens.
+        // Never for a change that only tightens (a disable, an update that only narrows).
         ErrorCode::ConfigLocked => decide!(change,
             NotRun: ProfileCreate(_) | ProfileUpdate(_) | SshKeyImport(_) | HostKeyApprove(_)
                 | ApprovalKeyApprove(_)
                 // Only turning same-network access on, or giving a permission, gets it.
-                | NetworkSet(_) | DevicePermissionSet(_),
+                | NetworkSet(_) | DevicePermissionSet(_)
+                | ExecProfileCreate(_) | ExecProfileUpdate(_) | ExecProfileReapprove(_),
             NotAllowed: ProfileDisable(_) | SshKeyRemove(_) | HostKeyForget(_)
-                | ApprovalKeyRevoke(_) | RoomRemove(_)),
+                | ApprovalKeyRevoke(_) | RoomRemove(_) | ExecProfileDisable(_)),
         // The write said that nothing was written, and nothing was put in effect.
         ErrorCode::ConfigNotSaved => decide!(change,
             NotRun: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_) | SshKeyImport(_)
                 | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
-                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
+                | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)),
         ErrorCode::ConfigSaveUnknown => decide!(change,
             Unclear: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_) | SshKeyImport(_)
                 | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
-                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
+                | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)),
         // Decided in `error_rule`: these never reach here.
         ErrorCode::InvalidRequest
         | ErrorCode::PairingChanged
@@ -8891,6 +9424,131 @@ pub(crate) fn encode_response_or_fallback(response: &Response) -> Result<Frame, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EXEC_SPEC: &str = r#"{"name":"AI","path":"D:\\t\\a.exe","shell":false,"entryFiles":[],"args":[],"resumeArgs":null,"cwdChoices":["D:\\w"],"envSet":[],"envPass":[],"approval":{"signAllow":true,"detectors":"off","interactionTtlSec":300},"readiness":"userConfirm","ptyDefault":{"rows":40,"cols":100}}"#;
+
+    fn exec_request(cmd: &str) -> Result<Request, ProtoError> {
+        let doc = format!(
+            r#"{{"id":"11111111-1111-4111-8111-111111111111","instanceId":"22222222-2222-4222-8222-222222222222","cmd":{cmd}}}"#
+        );
+        decode_request(doc.as_bytes())
+    }
+
+    fn create(spec: &str) -> Result<Request, ProtoError> {
+        exec_request(&format!(
+            r#"{{"execProfileCreate":{{"spec":{spec},"confirm":null}}}}"#
+        ))
+    }
+
+    /// S5a: the typed profile is strict. No hash, no unknown or repeated key, and the limits.
+    #[test]
+    fn an_exec_profile_request_is_strict_and_bounded() {
+        assert!(create(EXEC_SPEC).is_ok());
+        // A hash or a file ID from the client is an unknown field.
+        let with = |extra: &str| EXEC_SPEC.replacen(r#""shell":false"#, extra, 1);
+        let hash = with(r#""shell":false,"sha256":"sha256:00""#);
+        assert!(create(&hash).is_err());
+        assert!(create(&with(r#""shell":false,"fileId":"1""#)).is_err());
+        // A key twice.
+        assert!(create(&with(r#""shell":false,"shell":true"#)).is_err());
+        // A missing key.
+        assert!(create(&EXEC_SPEC.replacen(r#""shell":false,"#, "", 1)).is_err());
+        // No working folder; more than 16; more than 64 arguments.
+        let cwd = |n: usize| {
+            let list = vec![r#""D:\\w""#; n].join(",");
+            EXEC_SPEC.replacen(r#"["D:\\w"]"#, &format!("[{list}]"), 1)
+        };
+        assert!(create(&cwd(0)).is_err());
+        assert!(create(&cwd(16)).is_ok());
+        assert!(create(&cwd(17)).is_err());
+        let args = |n: usize| {
+            let list = vec![r#""a""#; n].join(",");
+            EXEC_SPEC.replacen(r#""args":[]"#, &format!(r#""args":[{list}]"#), 1)
+        };
+        assert!(create(&args(64)).is_ok());
+        assert!(create(&args(65)).is_err());
+        // A NUL in an argument, a bad environment name, an empty path.
+        assert!(create(&EXEC_SPEC.replacen(r#""args":[]"#, r#""args":["a\u0000"]"#, 1)).is_err());
+        let env = EXEC_SPEC.replacen(r#""envPass":[]"#, r#""envPass":["1X"]"#, 1);
+        assert!(create(&env).is_err());
+        assert!(create(&EXEC_SPEC.replacen(r#""D:\\t\\a.exe""#, r#""""#, 1)).is_err());
+        // The request limit (4 KiB) holds for a long profile too.
+        let long = "x".repeat(2100);
+        let big = EXEC_SPEC.replacen(r#""args":[]"#, &format!(r#""args":["{long}","{long}"]"#), 1);
+        assert!(create(&big).is_err());
+        // The word as typed: not empty, no control characters, at most 64 bytes.
+        let confirm = |word: &str| {
+            exec_request(&format!(
+                r#"{{"execProfileReapprove":{{"profileId":"exec-0123456789abcdef0123456789abcdef","confirm":{{"word":"{word}","review":"sha256:{}"}}}}}}"#,
+                "ab".repeat(32)
+            ))
+        };
+        assert!(confirm("재승인").is_ok());
+        assert!(confirm("").is_err());
+        assert!(confirm("a\\n").is_err());
+        assert!(confirm(&"a".repeat(65)).is_err());
+        // Only the daemon's own ID form.
+        for bad in [
+            "exec-0123",
+            "exec-0123456789ABCDEF0123456789abcdef",
+            "prof-0123456789abcdef0123456789abcdef",
+        ] {
+            let disable = format!(r#"{{"execProfileDisable":{{"profileId":"{bad}"}}}}"#);
+            assert!(exec_request(&disable).is_err(), "{bad}");
+        }
+    }
+
+    /// The reply types check what belongs together.
+    #[test]
+    fn exec_replies_only_hold_what_belongs_together() {
+        assert_eq!(ExecAccess::Workdir.label(), EXEC_ACCESS_LABEL);
+        let cmd = ConfigCmd::ExecProfileCreate(ArgsTag(0));
+        let review = |action, id: bool, word: &str| ExecProfileReview {
+            action,
+            profile_id: id
+                .then(|| ExecProfileId::new("exec-0123456789abcdef0123456789abcdef").unwrap()),
+            name: DisplayName::new("AI").unwrap(),
+            class: ExecClass::Shell,
+            partial_check: false,
+            requested_path: ExecPath::new("D:\\a.exe").unwrap(),
+            canonical_path: ExecPath::new("D:\\a.exe").unwrap(),
+            file_sha256: Sha256Hex::new(format!("sha256:{}", "ab".repeat(32))).unwrap(),
+            file_size: SafeU64::new(1).unwrap(),
+            old_canonical_path: id.then(|| ExecPath::new("D:\\a.exe").unwrap()),
+            old_file_sha256: id
+                .then(|| Sha256Hex::new(format!("sha256:{}", "ab".repeat(32))).unwrap()),
+            cwd_choices: Bounded::new(vec![ExecPath::new("D:\\w").unwrap()]).unwrap(),
+            entry_files: Bounded::new(vec![]).unwrap(),
+            loosenings: Bounded::new(vec![]).unwrap(),
+            reapproval_reasons: Bounded::new(vec![]).unwrap(),
+            word: ConfirmText::new(word).unwrap(),
+            review: Sha256Hex::new(format!("sha256:{}", "cd".repeat(32))).unwrap(),
+        };
+        assert!(
+            review(ExecReviewAction::Create, false, EXEC_SHELL_WORD)
+                .check()
+                .is_ok()
+        );
+        assert!(
+            review(ExecReviewAction::Create, true, EXEC_SHELL_WORD)
+                .check()
+                .is_err()
+        );
+        assert!(
+            review(ExecReviewAction::Update, false, EXEC_SHELL_WORD)
+                .check()
+                .is_err()
+        );
+        assert!(
+            review(ExecReviewAction::Update, true, "ok")
+                .check()
+                .is_err()
+        );
+        // A review answers only its own command.
+        assert!(cmd.is_reviewed_by(&review(ExecReviewAction::Create, false, EXEC_SHELL_WORD)));
+        let update = review(ExecReviewAction::Update, true, EXEC_REAPPROVE_WORD);
+        assert!(!cmd.is_reviewed_by(&update));
+    }
 
     /// The wire carries Oracle service names; quotes, parentheses, `=` and spaces never pass
     /// (the per-dialect rule is the daemon's).

@@ -1186,6 +1186,176 @@ impl Ops {
         done
     }
 
+    // ------------------------------------------------------------- execution profiles (S5a)
+
+    /// Plan, check the lock and admit an execution-profile change that is already measured
+    /// (`rooms/exec.rs`), then run it to its end even if the caller goes away. A review answers
+    /// at once and admits nothing.
+    fn exec_change(
+        self: &Arc<Self>,
+        change: crate::rooms::exec::ExecChange,
+    ) -> impl Future<Output = Result<crate::rooms::exec::ExecDone, crate::rooms::ChangeError>>
+    + Send
+    + use<> {
+        use crate::rooms::ChangeError;
+        use crate::rooms::exec::{ExecDone, ExecPlan};
+        let admitted = (|| {
+            let write = match self.rooms.exec_plan(&change)? {
+                // A change that needs the owner's word never only tightens: during the lock it
+                // is refused at once, not reviewed first.
+                ExecPlan::Review(r) => {
+                    self.exec_lock_allows(false)?;
+                    return Ok(Err(ExecDone::Review(r)));
+                }
+                ExecPlan::Write(w) => w,
+            };
+            self.exec_lock_allows(write.tightening)?;
+            match self.saves.admit(Work::Config) {
+                Ok(permit) => Ok(Ok(permit)),
+                Err(NotAdmitted::ShuttingDown) => Err(ChangeError::ShuttingDown),
+                Err(NotAdmitted::Busy) => Err(ChangeError::Busy),
+            }
+        })();
+        let ops = self.clone();
+        async move {
+            let permit = match admitted? {
+                Ok(permit) => permit,
+                Err(review) => return Ok(review),
+            };
+            let runtime = ops.runtime.clone();
+            detached(&runtime, async move {
+                let _permit = permit;
+                ops.run_exec(change).await
+            })
+            .await
+        }
+    }
+
+    /// **Fail closed during the emergency lock:** only a disable or an update that only narrows.
+    fn exec_lock_allows(&self, tightening: bool) -> Result<(), crate::rooms::ChangeError> {
+        if !tightening && self.state.is_emergency_locked() {
+            return Err(crate::rooms::ChangeError::Locked);
+        }
+        Ok(())
+    }
+
+    /// The admitted change, under [`crate::rooms::Rooms::changes`]: plan again, check the lock
+    /// again, write with its audit entry in one commit, then memory.
+    async fn run_exec(
+        &self,
+        change: crate::rooms::exec::ExecChange,
+    ) -> Result<crate::rooms::exec::ExecDone, crate::rooms::ChangeError> {
+        use crate::rooms::ChangeError;
+        use crate::rooms::exec::{ExecDone, ExecPlan, StoreOp};
+        use bridge_storage::exec_profiles::ExecStateRecord;
+        let _order = self.rooms.changes.lock().await;
+        // The state may have changed since the check before admission; then the owner sees the
+        // new review, and nothing is written.
+        let write = match self.rooms.exec_plan(&change)? {
+            ExecPlan::Review(r) => {
+                self.exec_lock_allows(false)?;
+                return Ok(ExecDone::Review(r));
+            }
+            ExecPlan::Write(w) => *w,
+        };
+        self.exec_lock_allows(write.tightening)?;
+        let note = write.note.clone();
+        let result = match write.op.clone() {
+            StoreOp::Create(record) => {
+                self.write(self.store.create_exec_profile(record, note))
+                    .await
+            }
+            StoreOp::Update { expected, record } => {
+                self.write(self.store.update_exec_profile(expected, record, note))
+                    .await
+            }
+            StoreOp::Disable { id, expected } => {
+                let call = self.store.set_exec_profile_state(
+                    &id,
+                    expected,
+                    ExecStateRecord::Disabled,
+                    vec![],
+                    note,
+                );
+                self.write(call).await
+            }
+        };
+        let outcome = write.outcome.clone();
+        let done = |protection_behind| {
+            Ok(ExecDone::Changed {
+                outcome: outcome.clone(),
+                protection_behind,
+            })
+        };
+        match result {
+            Ok(()) => {
+                self.rooms.exec_apply(write);
+                done(false)
+            }
+            Err(StoreError::AnchorBehind(_)) => {
+                self.rooms.exec_apply(write);
+                done(true)
+            }
+            Err(e) if e.nothing_written() => Err(ChangeError::NotSaved(e.to_string())),
+            Err(e) => {
+                // A disable or a narrowing may be on disk: keep it in effect. A new or loosened
+                // profile stays out until a restart shows what was saved.
+                if write.tightening {
+                    self.rooms.exec_apply(write);
+                }
+                tracing::error!(error = %e, "it is unknown whether an execution profile change was saved");
+                Err(ChangeError::SaveUnknown(e.to_string()))
+            }
+        }
+    }
+
+    /// The identity check of one profile against its files now (design §3.3). A difference
+    /// makes it need the PC again: in memory at once, whatever the write does, then saved with an
+    /// `execIdentityMismatch` entry in the same commit. Returns the reasons found (empty: as
+    /// approved). `Err(FileUnreadable)`: a file can't be opened now, nothing changes.
+    async fn exec_identity_check(
+        self: Arc<Self>,
+        id: String,
+    ) -> Result<Vec<bridge_rooms::exec_profile::ReapprovalReason>, crate::rooms::ChangeError> {
+        use crate::rooms::ChangeError;
+        use bridge_storage::exec_profiles::ExecStateRecord;
+        let spec = self.rooms.exec_spec(&id).ok_or(ChangeError::NotFound)?;
+        let reasons =
+            tokio::task::spawn_blocking(move || crate::rooms::exec::identity_reasons(&spec))
+                .await
+                .map_err(|_| ChangeError::Internal)??;
+        if reasons.is_empty() {
+            return Ok(reasons);
+        }
+        let _order = self.rooms.changes.lock().await;
+        let Some((expected, state, saved)) = self.rooms.exec_mark(&id, &reasons) else {
+            return Err(ChangeError::NotFound);
+        };
+        debug_assert_eq!(state, ExecStateRecord::NeedsReapproval);
+        let mut detail = format!("profile={id}");
+        for r in &reasons {
+            detail.push_str(" reason=");
+            detail.push_str(r.as_str());
+        }
+        let note = bridge_storage::AuditNote {
+            at: OffsetDateTime::now_utc(),
+            event: bridge_storage::AuditEvent::ExecIdentityMismatch,
+            device_id: None,
+            detail: Some(detail),
+        };
+        let call = self
+            .store
+            .set_exec_profile_state(&id, expected, state, saved, note);
+        match self.write(call).await {
+            Ok(()) | Err(StoreError::AnchorBehind(_)) => Ok(reasons),
+            Err(e) => {
+                // It needs the PC until the next start anyway; the start checks again.
+                tracing::error!(profile = %id, error = %e, "an execution profile that needs the PC again was not saved");
+                Err(ChangeError::SaveUnknown(e.to_string()))
+            }
+        }
+    }
+
     // ------------------------------------------------------------- network settings, permissions
 
     /// Save the network settings (they take effect at the next start). Checked, admitted
@@ -2132,7 +2302,8 @@ impl Bridge {
         // The persisted lock is in place before any connection can be accepted. Device ids are
         // unique: they are the key of the verified store.
         let rooms =
-            crate::rooms::RoomsState::load(loaded.rooms, &loaded.devices, &identity.bridge_id);
+            crate::rooms::RoomsState::load(loaded.rooms, &loaded.devices, &identity.bridge_id)
+                .with_exec_profiles(loaded.exec_profiles);
         let rooms = Arc::new(crate::rooms::Rooms::new(rooms));
         let (saves, registry, conns) = Saves::new(loaded.devices, loaded.emergency_locked, start);
         let state = Arc::new(BridgeState::new(config.clone(), identity, registry, conns));
@@ -2832,6 +3003,55 @@ impl BridgeHandle {
         granted: bool,
     ) -> impl Future<Output = Result<bool, crate::rooms::ChangeError>> + Send + use<> {
         self.ops.permission_set(device_id.to_owned(), granted)
+    }
+
+    /// **PC only.** Step 1 of an execution-profile change (S5a, `rooms/exec.rs`): open and measure
+    /// the files and folders that the request names, on a blocking thread, with no mutex held and
+    /// nothing admitted. Over [`crate::rooms::exec::MEASURE_LIMIT`] it is `FileUnreadable`.
+    pub fn exec_measure(
+        &self,
+        request: crate::rooms::exec::ExecRequest,
+    ) -> impl Future<Output = Result<crate::rooms::exec::ExecChange, crate::rooms::ChangeError>>
+    + Send
+    + use<> {
+        use crate::rooms::ChangeError;
+        use crate::rooms::exec::{ExecRequest, MEASURE_LIMIT, measure};
+        // A reapproval measures what is stored now.
+        let stored = match &request {
+            ExecRequest::Reapprove { id, .. } => self.ops.rooms.exec_spec(id),
+            _ => None,
+        };
+        async move {
+            let task = tokio::task::spawn_blocking(move || measure(request, stored));
+            match tokio::time::timeout(MEASURE_LIMIT, task).await {
+                Ok(Ok(measured)) => measured,
+                Ok(Err(_)) => Err(ChangeError::Internal),
+                Err(_) => Err(ChangeError::FileUnreadable),
+            }
+        }
+    }
+
+    /// Step 2: plan, admit and run a measured change; see `Ops::exec_change`. Admitted when
+    /// called. A review is answered at once and changes nothing.
+    pub fn exec_change(
+        &self,
+        change: crate::rooms::exec::ExecChange,
+    ) -> impl Future<Output = Result<crate::rooms::exec::ExecDone, crate::rooms::ChangeError>>
+    + Send
+    + use<> {
+        self.ops.exec_change(change)
+    }
+
+    /// The identity check of an execution profile against its files now; see
+    /// `Ops::exec_identity_check`. The start of an AI room (S6) runs it too.
+    pub async fn exec_identity_check(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<bridge_rooms::exec_profile::ReapprovalReason>, crate::rooms::ChangeError> {
+        self.ops
+            .clone()
+            .exec_identity_check(profile_id.to_owned())
+            .await
     }
 
     /// The SSH/DB room state, for reads (admin lists) and for S5-2.

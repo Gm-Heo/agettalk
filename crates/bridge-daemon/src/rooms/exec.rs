@@ -1,0 +1,1093 @@
+//! Execution profiles of AI CLI rooms on the daemon (S5a, design `ai-cli-rooms.md` §0 AI-D1,
+//! §3): what the PC owner registers, measured by the daemon, kept in memory and in the store.
+//!
+//! # Order of a change (PC only, admin channel)
+//! 1. **Measure** ([`measure`], on a blocking thread, no mutex held): the executable, every entry
+//!    file and every working folder are opened with `bridge_os::exe_identity` and measured
+//!    (canonical path, size, file ID, SHA-256). The owner's input never carries a hash. An argument
+//!    that is exactly an entry file as typed becomes its canonical path, so that the interpreter
+//!    rule (`classify`) compares the stored values.
+//! 2. **Plan** ([`ExecBook::plan`], under the rooms mutex, nothing changed): every rule of
+//!    `bridge_rooms::exec_profile` on a copy of the registry. A change that needs the owner's
+//!    word (a shell, a reapproval, an update that loosens) and doesn't carry the very review that
+//!    the daemon makes now is answered with that review ([`ExecPlan::Review`]): nothing changes.
+//! 3. Admission (`Work::Config`), then again under `Rooms::changes`: plan, emergency-lock check,
+//!    one store commit with its audit entry, and only then memory ([`ExecBook::apply`]). A write
+//!    whose outcome is unknown leaves only a disable or an update that only narrows in effect.
+//!
+//! # At start
+//! [`ExecBook::load`] restores every stored profile. A profile whose stored digest is not the one
+//! of its content is kept, but needs the PC again ([`ReapprovalReason::StoredDigestMismatch`]);
+//! one that no longer loads at all is left on disk, unused, and its ID is never given again.
+//! Neither stops the start; the reason is logged with the profile ID only, never audited.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use bridge_admin::proto::{EXEC_REAPPROVE_WORD, EXEC_SHELL_WORD};
+use bridge_os::exe_identity::{self, ExeSnapshot, HeldDir, IdentityError};
+use bridge_rooms::RoomError;
+use bridge_rooms::exec_profile::{
+    ApprovalPolicy, Converter, Detectors, EntryFile, EnvVar, ExecAccess, ExecClass, ExecLoosening,
+    ExecProfile, ExecProfileRegistry, ExecProfileSpec, ExecProfileState, FileId, PtySize,
+    Readiness, ReapprovalReason, check_dir_path, check_executable_path, classify, exec_loosenings,
+    exec_profile_digest, validate_exec_spec,
+};
+use bridge_security::rng::sha256;
+use bridge_storage::exec_profiles::{
+    ApprovalPolicyRecord, EntryFileRecord, EnvVarRecord, ExecProfileRecord, ExecProfiles,
+    ExecStateRecord, FileIdRecord, PtySizeRecord,
+};
+use bridge_storage::{AuditEvent, AuditNote};
+use time::OffsetDateTime;
+
+use super::ChangeError;
+
+/// How long the measurement of one change may take (hashing a large executable on a slow disk).
+/// It runs before admission: when it is over, nothing has started (`fileUnreadable`).
+pub const MEASURE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What the owner typed for an execution profile. No hash, size or file ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecInput {
+    pub name: String,
+    /// The executable as typed (absolute).
+    pub path: String,
+    /// Register it as a shell even if its name doesn't say so.
+    pub shell: bool,
+    /// Interpreter entry files as typed (absolute).
+    pub entry_files: Vec<String>,
+    pub args: Vec<String>,
+    pub resume_args: Option<Vec<String>>,
+    /// Working folders as typed (absolute, existing).
+    pub cwd_choices: Vec<String>,
+    pub env_set: Vec<EnvVar>,
+    pub env_pass: Vec<String>,
+    pub approval: ApprovalPolicy,
+    pub readiness: Readiness,
+    pub pty_default: PtySize,
+}
+
+/// The owner's answer to an [`ExecReview`]: the word as typed and the review's digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecConfirm {
+    pub word: String,
+    pub review: [u8; 32],
+}
+
+/// A change of the execution profiles that the PC owner asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecRequest {
+    Create {
+        input: ExecInput,
+        confirm: Option<ExecConfirm>,
+    },
+    Update {
+        id: String,
+        input: ExecInput,
+        confirm: Option<ExecConfirm>,
+    },
+    /// Measure the stored paths again and approve what is found.
+    Reapprove {
+        id: String,
+        confirm: Option<ExecConfirm>,
+    },
+    Disable {
+        id: String,
+    },
+}
+
+/// A request with its files measured: what [`ExecBook::plan`] takes. Only [`measure`] makes one.
+#[derive(Debug, Clone)]
+pub struct ExecChange {
+    kind: Kind,
+    confirm: Option<ExecConfirm>,
+    /// `None` exactly for a disable.
+    spec: Option<ExecProfileSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kind {
+    Create,
+    Update(String),
+    Reapprove(String),
+    Disable(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewAction {
+    Create,
+    Update,
+    Reapprove,
+}
+
+impl ReviewAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Update => "update",
+            Self::Reapprove => "reapprove",
+        }
+    }
+}
+
+/// **Nothing was changed**: what the change would do, and the word the owner must type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecReview {
+    pub action: ReviewAction,
+    /// `None` exactly for a new profile.
+    pub profile_id: Option<String>,
+    /// As it would be stored (measured now).
+    pub spec: ExecProfileSpec,
+    /// The approved canonical path and SHA-256 before the change; `None` for a new profile.
+    pub old: Option<(String, [u8; 32])>,
+    pub loosenings: Vec<ExecLoosening>,
+    /// Why the profile needs the PC now (empty unless it does).
+    pub reasons: Vec<ReapprovalReason>,
+    pub word: &'static str,
+    /// What the owner sends back ([`ExecConfirm::review`]).
+    pub review: [u8; 32],
+}
+
+/// What a change did. It is in effect and on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecOutcome {
+    Created(String),
+    Updated(String),
+    Reapproved(String),
+    Disabled(String),
+}
+
+/// The answer to an execution-profile change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecDone {
+    /// Nothing changed: the owner must confirm this.
+    Review(Box<ExecReview>),
+    Changed {
+        outcome: ExecOutcome,
+        /// Saved, but the rollback protection is one generation behind.
+        protection_behind: bool,
+    },
+}
+
+/// A checked change.
+pub(crate) enum ExecPlan {
+    Review(Box<ExecReview>),
+    Write(Box<ExecWrite>),
+}
+
+/// The store call of a checked change.
+#[derive(Debug, Clone)]
+pub(crate) enum StoreOp {
+    Create(ExecProfileRecord),
+    /// Content and state; `expected` is the stored digest.
+    Update {
+        expected: [u8; 32],
+        record: ExecProfileRecord,
+    },
+    Disable {
+        id: String,
+        expected: [u8; 32],
+    },
+}
+
+/// A change ready to write. Nothing has changed yet.
+pub(crate) struct ExecWrite {
+    pub(crate) op: StoreOp,
+    pub(crate) note: AuditNote,
+    /// A disable, or an update that only narrows: allowed during the emergency lock, and kept
+    /// in effect when the write's outcome is unknown.
+    pub(crate) tightening: bool,
+    pub(crate) outcome: ExecOutcome,
+    /// Replaces the registry once the op is on disk.
+    registry: ExecProfileRegistry,
+    /// The profile's record as it will be on disk.
+    record: ExecProfileRecord,
+}
+
+impl ExecWrite {
+    /// The profile whose approval challenges become stale.
+    pub(crate) fn profile_id(&self) -> &str {
+        &self.record.profile_id
+    }
+}
+
+// ------------------------------------------------------------------------------------ measure
+
+fn room_error(e: RoomError) -> ChangeError {
+    match e {
+        RoomError::ProfileForbiddenTarget => ChangeError::ForbiddenTarget,
+        RoomError::RateLimited => ChangeError::TooMany,
+        RoomError::ProfileNotFound => ChangeError::NotFound,
+        _ => ChangeError::InvalidProfile,
+    }
+}
+
+/// An identity error at registration. The path's form is the owner's mistake; a setuid file or
+/// one that others may write (Unix) is never registered; anything else is a file that can't be
+/// opened and measured now.
+fn identity_error(e: &IdentityError) -> ChangeError {
+    match e {
+        IdentityError::NotAbsolute => ChangeError::InvalidProfile,
+        IdentityError::SetId { .. } | IdentityError::Mode { .. } | IdentityError::Owner { .. } => {
+            ChangeError::ForbiddenTarget
+        }
+        _ => ChangeError::FileUnreadable,
+    }
+}
+
+fn text(p: &Path) -> Result<String, ChangeError> {
+    p.to_str()
+        .map(str::to_owned)
+        .ok_or(ChangeError::InvalidProfile)
+}
+
+fn file_id(id: exe_identity::FileId) -> FileId {
+    match id {
+        exe_identity::FileId::Windows {
+            volume_serial,
+            file_id,
+        } => FileId::Windows {
+            volume_serial,
+            file_id,
+        },
+        exe_identity::FileId::Unix { dev, ino } => FileId::Unix { dev, ino },
+    }
+}
+
+fn snapshot_of(spec: &ExecProfileSpec) -> ExeSnapshot {
+    ExeSnapshot {
+        canonical_path: PathBuf::from(&spec.canonical_path),
+        file_id: match spec.file_id {
+            FileId::Windows {
+                volume_serial,
+                file_id,
+            } => exe_identity::FileId::Windows {
+                volume_serial,
+                file_id,
+            },
+            FileId::Unix { dev, ino } => exe_identity::FileId::Unix { dev, ino },
+        },
+        size: spec.file_size,
+        sha256: spec.file_sha256,
+    }
+}
+
+/// Open and measure what `input` names, and make the spec that would be stored. The handles are
+/// closed again before this returns. `shell`: at least `shell` whatever the name says.
+fn measure_input(input: &ExecInput, shell: bool) -> Result<ExecProfileSpec, ChangeError> {
+    // The path rules first (`.exe` only on Windows, no device names, ...): nothing is opened for
+    // a path that can never be registered.
+    check_executable_path(&input.path).map_err(room_error)?;
+    for c in &input.cwd_choices {
+        check_dir_path(c).map_err(room_error)?;
+    }
+    let exe = exe_identity::measure(Path::new(&input.path)).map_err(|e| identity_error(&e))?;
+    let snap = exe.snapshot().clone();
+    drop(exe);
+    let mut entry_files = Vec::with_capacity(input.entry_files.len());
+    let mut canonical_of = BTreeMap::new();
+    for typed in &input.entry_files {
+        let held = exe_identity::measure(Path::new(typed)).map_err(|e| identity_error(&e))?;
+        let path = text(held.canonical_path())?;
+        canonical_of.insert(typed.clone(), path.clone());
+        entry_files.push(EntryFile {
+            path,
+            sha256: held.snapshot().sha256,
+        });
+    }
+    let argv = |a: &[String]| {
+        a.iter()
+            .map(|s| canonical_of.get(s).cloned().unwrap_or_else(|| s.clone()))
+            .collect::<Vec<_>>()
+    };
+    let mut cwd_choices = Vec::with_capacity(input.cwd_choices.len());
+    for c in &input.cwd_choices {
+        let held = HeldDir::open(Path::new(c)).map_err(|e| identity_error(&e))?;
+        cwd_choices.push(text(held.canonical_path())?);
+    }
+    let mut spec = ExecProfileSpec {
+        name: input.name.clone(),
+        class: ExecClass::Cli,
+        requested_path: input.path.clone(),
+        canonical_path: text(&snap.canonical_path)?,
+        file_sha256: snap.sha256,
+        file_size: snap.size,
+        file_id: file_id(snap.file_id),
+        entry_files,
+        args: argv(&input.args),
+        resume_args: input.resume_args.as_deref().map(argv),
+        cwd_choices,
+        env_set: input.env_set.clone(),
+        env_pass: input.env_pass.clone(),
+        access: ExecAccess::Workdir,
+        converter: Converter::Universal,
+        approval: input.approval,
+        readiness: input.readiness,
+        pty_default: input.pty_default,
+    };
+    if shell || input.shell || classify(&spec).map_err(room_error)? == ExecClass::Shell {
+        spec.class = ExecClass::Shell;
+    }
+    validate_exec_spec(&spec).map_err(room_error)?;
+    Ok(spec)
+}
+
+/// What the owner registered, as input again: for a reapproval, which measures the stored
+/// (canonical) paths once more.
+fn input_of(spec: &ExecProfileSpec) -> ExecInput {
+    ExecInput {
+        name: spec.name.clone(),
+        path: spec.requested_path.clone(),
+        shell: spec.class == ExecClass::Shell,
+        entry_files: spec.entry_files.iter().map(|e| e.path.clone()).collect(),
+        args: spec.args.clone(),
+        resume_args: spec.resume_args.clone(),
+        cwd_choices: spec.cwd_choices.clone(),
+        env_set: spec.env_set.clone(),
+        env_pass: spec.env_pass.clone(),
+        approval: spec.approval,
+        readiness: spec.readiness,
+        pty_default: spec.pty_default,
+    }
+}
+
+/// Step 1 of a change, on a blocking thread. `stored`: for a reapproval, the profile's spec as
+/// it is in memory now (`None`: no such profile, or disabled).
+pub(crate) fn measure(
+    request: ExecRequest,
+    stored: Option<ExecProfileSpec>,
+) -> Result<ExecChange, ChangeError> {
+    Ok(match request {
+        ExecRequest::Create { input, confirm } => ExecChange {
+            kind: Kind::Create,
+            confirm,
+            spec: Some(measure_input(&input, false)?),
+        },
+        ExecRequest::Update { id, input, confirm } => ExecChange {
+            kind: Kind::Update(id),
+            confirm,
+            spec: Some(measure_input(&input, false)?),
+        },
+        ExecRequest::Reapprove { id, confirm } => {
+            let old = stored.ok_or(ChangeError::NotFound)?;
+            let shell = old.class == ExecClass::Shell;
+            ExecChange {
+                kind: Kind::Reapprove(id),
+                confirm,
+                spec: Some(measure_input(&input_of(&old), shell)?),
+            }
+        }
+        ExecRequest::Disable { id } => ExecChange {
+            kind: Kind::Disable(id),
+            confirm: None,
+            spec: None,
+        },
+    })
+}
+
+/// The identity check of a profile against its files now (design §3.3, §3.5): the reasons it
+/// needs the PC again, empty if everything is as approved. `Err`: a file can't be opened now
+/// (that alone is no reason; a start would fail closed on it).
+pub(crate) fn identity_reasons(
+    spec: &ExecProfileSpec,
+) -> Result<Vec<ReapprovalReason>, ChangeError> {
+    let mut reasons = BTreeSet::new();
+    match exe_identity::open_and_hash(Path::new(&spec.requested_path), &snapshot_of(spec)) {
+        Ok(_held) => {}
+        Err(IdentityError::PathMismatch { .. }) => {
+            reasons.insert(ReapprovalReason::CanonicalPathChanged);
+        }
+        Err(IdentityError::FileIdMismatch { .. }) => {
+            reasons.insert(ReapprovalReason::FileIdChanged);
+        }
+        Err(IdentityError::SizeMismatch { .. } | IdentityError::HashMismatch { .. }) => {
+            reasons.insert(ReapprovalReason::FileHashMismatch);
+        }
+        Err(IdentityError::SetId { .. }) => {
+            reasons.insert(ReapprovalReason::SetIdBit);
+        }
+        Err(_) => return Err(ChangeError::FileUnreadable),
+    }
+    for e in &spec.entry_files {
+        match exe_identity::open_entry_file(Path::new(&e.path), &e.sha256) {
+            Ok(_held) => {}
+            Err(IdentityError::HashMismatch { .. }) => {
+                reasons.insert(ReapprovalReason::EntryFileHashMismatch);
+            }
+            Err(IdentityError::PathMismatch { .. }) => {
+                reasons.insert(ReapprovalReason::CanonicalPathChanged);
+            }
+            Err(_) => return Err(ChangeError::FileUnreadable),
+        }
+    }
+    Ok(reasons.into_iter().collect())
+}
+
+// ------------------------------------------------------------------------------------ records
+
+fn state_record(state: &ExecProfileState) -> (ExecStateRecord, Vec<String>) {
+    match state {
+        ExecProfileState::Approved => (ExecStateRecord::Approved, vec![]),
+        ExecProfileState::NeedsReapproval(r) => (
+            ExecStateRecord::NeedsReapproval,
+            r.iter().map(|x| x.as_str().to_owned()).collect(),
+        ),
+        ExecProfileState::Disabled => (ExecStateRecord::Disabled, vec![]),
+    }
+}
+
+/// A registered profile as its store record.
+pub(crate) fn record_of(p: &ExecProfile) -> ExecProfileRecord {
+    let s = p.spec();
+    let (state, reapproval_reasons) = state_record(p.state());
+    ExecProfileRecord {
+        profile_id: p.id().to_owned(),
+        name: s.name.clone(),
+        class: s.class.as_str().to_owned(),
+        requested_path: s.requested_path.clone(),
+        canonical_path: s.canonical_path.clone(),
+        file_sha256: s.file_sha256,
+        file_size: s.file_size,
+        file_id: match s.file_id {
+            FileId::Windows {
+                volume_serial,
+                file_id,
+            } => FileIdRecord::Windows {
+                volume_serial,
+                file_id,
+            },
+            FileId::Unix { dev, ino } => FileIdRecord::Unix { dev, ino },
+        },
+        entry_files: s
+            .entry_files
+            .iter()
+            .map(|e| EntryFileRecord {
+                path: e.path.clone(),
+                sha256: e.sha256,
+            })
+            .collect(),
+        args: s.args.clone(),
+        resume_args: s.resume_args.clone(),
+        cwd_choices: s.cwd_choices.clone(),
+        env_set: s
+            .env_set
+            .iter()
+            .map(|v| EnvVarRecord {
+                name: v.name.clone(),
+                value: v.value.clone(),
+            })
+            .collect(),
+        env_pass: s.env_pass.clone(),
+        access: s.access.as_str().to_owned(),
+        converter: s.converter.as_str().to_owned(),
+        approval: ApprovalPolicyRecord {
+            sign_allow: s.approval.sign_allow,
+            detectors: s.approval.detectors.as_str().to_owned(),
+            interaction_ttl_sec: s.approval.interaction_ttl_sec,
+        },
+        readiness: s.readiness.as_str().to_owned(),
+        pty_default: PtySizeRecord {
+            rows: s.pty_default.rows,
+            cols: s.pty_default.cols,
+        },
+        state,
+        reapproval_reasons,
+        digest: p.digest(),
+    }
+}
+
+/// A stored profile as `bridge-rooms` types.
+fn spec_of(r: &ExecProfileRecord) -> Result<(ExecProfileSpec, ExecProfileState), RoomError> {
+    let spec = ExecProfileSpec {
+        name: r.name.clone(),
+        class: ExecClass::parse(&r.class)?,
+        requested_path: r.requested_path.clone(),
+        canonical_path: r.canonical_path.clone(),
+        file_sha256: r.file_sha256,
+        file_size: r.file_size,
+        file_id: match r.file_id {
+            FileIdRecord::Windows {
+                volume_serial,
+                file_id,
+            } => FileId::Windows {
+                volume_serial,
+                file_id,
+            },
+            FileIdRecord::Unix { dev, ino } => FileId::Unix { dev, ino },
+        },
+        entry_files: r
+            .entry_files
+            .iter()
+            .map(|e| EntryFile {
+                path: e.path.clone(),
+                sha256: e.sha256,
+            })
+            .collect(),
+        args: r.args.clone(),
+        resume_args: r.resume_args.clone(),
+        cwd_choices: r.cwd_choices.clone(),
+        env_set: r
+            .env_set
+            .iter()
+            .map(|v| EnvVar {
+                name: v.name.clone(),
+                value: v.value.clone(),
+            })
+            .collect(),
+        env_pass: r.env_pass.clone(),
+        access: ExecAccess::parse(&r.access)?,
+        converter: Converter::parse(&r.converter)?,
+        approval: ApprovalPolicy {
+            sign_allow: r.approval.sign_allow,
+            detectors: Detectors::parse(&r.approval.detectors)?,
+            interaction_ttl_sec: r.approval.interaction_ttl_sec,
+        },
+        readiness: Readiness::parse(&r.readiness)?,
+        pty_default: PtySize {
+            rows: r.pty_default.rows,
+            cols: r.pty_default.cols,
+        },
+    };
+    let reasons = r
+        .reapproval_reasons
+        .iter()
+        .map(|s| ReapprovalReason::parse(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let state = match r.state {
+        ExecStateRecord::Approved => "approved",
+        ExecStateRecord::NeedsReapproval => "needs_reapproval",
+        ExecStateRecord::Disabled => "disabled",
+    };
+    Ok((spec, ExecProfileState::parse(state, &reasons)?))
+}
+
+/// `state` with `reason` added (a disabled profile stays disabled).
+fn with_reason(state: ExecProfileState, reason: ReapprovalReason) -> ExecProfileState {
+    match state {
+        ExecProfileState::Disabled => ExecProfileState::Disabled,
+        ExecProfileState::Approved => ExecProfileState::NeedsReapproval(vec![reason]),
+        ExecProfileState::NeedsReapproval(r) => {
+            let all: BTreeSet<_> = r.into_iter().chain([reason]).collect();
+            ExecProfileState::NeedsReapproval(all.into_iter().collect())
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------ review
+
+fn push_lp(out: &mut Vec<u8>, b: &[u8]) {
+    // Every value here is far below 4 GiB (bounded by the wire and the rules).
+    out.extend_from_slice(&u32::try_from(b.len()).unwrap_or(u32::MAX).to_be_bytes());
+    out.extend_from_slice(b);
+}
+
+/// What the owner confirms: every value of the review, bound together. Not stored; the daemon
+/// makes it again for the confirmed request and applies it only if it is the same.
+fn review_digest(
+    action: ReviewAction,
+    id: Option<&str>,
+    old_digest: Option<[u8; 32]>,
+    spec: &ExecProfileSpec,
+    loosenings: &[ExecLoosening],
+    reasons: &[ReapprovalReason],
+    word: &str,
+) -> Result<[u8; 32], ChangeError> {
+    let content = exec_profile_digest(id.unwrap_or(""), spec).map_err(room_error)?;
+    let mut out = Vec::with_capacity(512);
+    push_lp(&mut out, b"agettalk-exec-review-v1");
+    push_lp(&mut out, action.as_str().as_bytes());
+    push_lp(&mut out, id.unwrap_or("").as_bytes());
+    push_lp(&mut out, &old_digest.unwrap_or_default());
+    push_lp(&mut out, &content);
+    // What the digest leaves out but the review shows.
+    push_lp(&mut out, spec.name.as_bytes());
+    push_lp(&mut out, spec.requested_path.as_bytes());
+    push_lp(&mut out, &spec.file_size.to_be_bytes());
+    match spec.file_id {
+        FileId::Windows {
+            volume_serial,
+            file_id,
+        } => {
+            push_lp(&mut out, b"windows");
+            push_lp(&mut out, &volume_serial.to_be_bytes());
+            push_lp(&mut out, &file_id);
+        }
+        FileId::Unix { dev, ino } => {
+            push_lp(&mut out, b"unix");
+            push_lp(&mut out, &dev.to_be_bytes());
+            push_lp(&mut out, &ino.to_be_bytes());
+        }
+    }
+    push_lp(&mut out, &spec.pty_default.rows.to_be_bytes());
+    push_lp(&mut out, &spec.pty_default.cols.to_be_bytes());
+    push_lp(&mut out, &(loosenings.len() as u32).to_be_bytes());
+    for l in loosenings {
+        push_lp(&mut out, l.as_str().as_bytes());
+    }
+    push_lp(&mut out, &(reasons.len() as u32).to_be_bytes());
+    for r in reasons {
+        push_lp(&mut out, r.as_str().as_bytes());
+    }
+    push_lp(&mut out, word.as_bytes());
+    Ok(sha256(&out))
+}
+
+// ------------------------------------------------------------------------------------ book
+
+/// The execution profiles in memory. Behind the rooms mutex (`RoomsState::exec`).
+#[derive(Debug, Default)]
+pub struct ExecBook {
+    registry: ExecProfileRegistry,
+    /// The records as on disk, of the profiles in the registry: a write expects their digest.
+    records: ExecProfiles,
+    /// Stored profiles that did not load: never used, and their IDs are never given again.
+    omitted: BTreeSet<String>,
+}
+
+impl ExecBook {
+    /// From the store at start. `id_in_use`: a connection profile has that ID. Never fails; see
+    /// the module docs.
+    pub(crate) fn load(records: ExecProfiles, id_in_use: &dyn Fn(&str) -> bool) -> Self {
+        let mut book = Self::default();
+        for (id, r) in records {
+            let restored = spec_of(&r).and_then(|(spec, state)| {
+                let state = if exec_profile_digest(&id, &spec) == Ok(r.digest) {
+                    state
+                } else {
+                    tracing::error!(profile = %id, "a stored execution profile does not match its digest; it needs the PC's approval again");
+                    with_reason(state, ReapprovalReason::StoredDigestMismatch)
+                };
+                book.registry.restore(&id, spec, state, id_in_use)
+            });
+            match restored {
+                Ok(()) => {
+                    book.records.insert(id, r);
+                }
+                Err(_) => {
+                    tracing::error!(profile = %id, "a stored execution profile does not load; it is not used");
+                    book.omitted.insert(id);
+                }
+            }
+        }
+        book
+    }
+
+    pub fn registry(&self) -> &ExecProfileRegistry {
+        &self.registry
+    }
+
+    /// Stored profiles that did not load at the start.
+    pub fn omitted(&self) -> usize {
+        self.omitted.len()
+    }
+
+    /// The spec of a profile that is not disabled.
+    pub(crate) fn active_spec(&self, id: &str) -> Option<ExecProfileSpec> {
+        self.registry
+            .get(id)
+            .filter(|p| *p.state() != ExecProfileState::Disabled)
+            .map(|p| p.spec().clone())
+    }
+
+    fn known(&self, id: &str) -> bool {
+        self.registry.contains(id) || self.records.contains_key(id) || self.omitted.contains(id)
+    }
+
+    fn active(&self, id: &str) -> Result<&ExecProfile, ChangeError> {
+        self.registry
+            .get(id)
+            .filter(|p| *p.state() != ExecProfileState::Disabled)
+            .ok_or(ChangeError::NotFound)
+    }
+
+    fn stored_digest(&self, id: &str) -> Result<[u8; 32], ChangeError> {
+        self.records
+            .get(id)
+            .map(|r| r.digest)
+            .ok_or(ChangeError::Internal)
+    }
+
+    /// Step 2 of a change. Nothing is changed.
+    pub(crate) fn plan(
+        &self,
+        change: &ExecChange,
+        id_in_use: &dyn Fn(&str) -> bool,
+    ) -> Result<ExecPlan, ChangeError> {
+        let confirmed = |word: &str, review: &[u8; 32]| {
+            change
+                .confirm
+                .as_ref()
+                .is_some_and(|c| c.word == word && c.review == *review)
+        };
+        let note = |event, detail: String| AuditNote {
+            at: OffsetDateTime::now_utc(),
+            event,
+            device_id: None,
+            detail: Some(detail),
+        };
+        let mut next = self.registry.clone();
+        let spec = change.spec.clone();
+        match &change.kind {
+            Kind::Create => {
+                let spec = spec.ok_or(ChangeError::Internal)?;
+                if spec.class == ExecClass::Shell {
+                    let word = EXEC_SHELL_WORD;
+                    let review =
+                        review_digest(ReviewAction::Create, None, None, &spec, &[], &[], word)?;
+                    if !confirmed(word, &review) {
+                        return Ok(ExecPlan::Review(Box::new(ExecReview {
+                            action: ReviewAction::Create,
+                            profile_id: None,
+                            spec,
+                            old: None,
+                            loosenings: vec![],
+                            reasons: vec![],
+                            word,
+                            review,
+                        })));
+                    }
+                }
+                let class = spec.class;
+                let id = next
+                    .create(spec, |id| id_in_use(id) || self.known(id))
+                    .map_err(room_error)?;
+                let record = record_of(next.get(&id).ok_or(ChangeError::Internal)?);
+                Ok(ExecPlan::Write(Box::new(ExecWrite {
+                    op: StoreOp::Create(record.clone()),
+                    note: note(
+                        AuditEvent::ExecProfileCreated,
+                        format!("profile={id} class={}", class.as_str()),
+                    ),
+                    tightening: false,
+                    outcome: ExecOutcome::Created(id),
+                    registry: next,
+                    record,
+                })))
+            }
+            Kind::Update(id) | Kind::Reapprove(id) => {
+                let spec = spec.ok_or(ChangeError::Internal)?;
+                let reapprove = matches!(change.kind, Kind::Reapprove(_));
+                let old = self.active(id)?;
+                let loosenings = exec_loosenings(old.spec(), &spec);
+                let reasons = match old.state() {
+                    ExecProfileState::NeedsReapproval(r) => r.clone(),
+                    _ => vec![],
+                };
+                let word = if spec.class == ExecClass::Shell && old.class() != ExecClass::Shell {
+                    Some(EXEC_SHELL_WORD)
+                } else if reapprove || !loosenings.is_empty() {
+                    Some(EXEC_REAPPROVE_WORD)
+                } else {
+                    None
+                };
+                if let Some(word) = word {
+                    let action = if reapprove {
+                        ReviewAction::Reapprove
+                    } else {
+                        ReviewAction::Update
+                    };
+                    let review = review_digest(
+                        action,
+                        Some(id),
+                        Some(old.digest()),
+                        &spec,
+                        &loosenings,
+                        &reasons,
+                        word,
+                    )?;
+                    if !confirmed(word, &review) {
+                        let o = old.spec();
+                        return Ok(ExecPlan::Review(Box::new(ExecReview {
+                            action,
+                            profile_id: Some(id.clone()),
+                            spec,
+                            old: Some((o.canonical_path.clone(), o.file_sha256)),
+                            loosenings,
+                            reasons,
+                            word,
+                            review,
+                        })));
+                    }
+                }
+                let expected = self.stored_digest(id)?;
+                let (event, detail) = if reapprove {
+                    next.reapprove(id, spec).map_err(room_error)?;
+                    (AuditEvent::ExecProfileApproved, format!("profile={id}"))
+                } else {
+                    next.update(id, spec, &loosenings).map_err(room_error)?;
+                    let mut detail = format!("profile={id}");
+                    for l in &loosenings {
+                        detail.push_str(" loosening=");
+                        detail.push_str(l.as_str());
+                    }
+                    (AuditEvent::ExecProfileUpdated, detail)
+                };
+                let record = record_of(next.get(id).ok_or(ChangeError::Internal)?);
+                Ok(ExecPlan::Write(Box::new(ExecWrite {
+                    op: StoreOp::Update {
+                        expected,
+                        record: record.clone(),
+                    },
+                    note: note(event, detail),
+                    tightening: !reapprove && loosenings.is_empty(),
+                    outcome: if reapprove {
+                        ExecOutcome::Reapproved(id.clone())
+                    } else {
+                        ExecOutcome::Updated(id.clone())
+                    },
+                    registry: next,
+                    record,
+                })))
+            }
+            Kind::Disable(id) => {
+                self.active(id)?;
+                let expected = self.stored_digest(id)?;
+                next.disable(id).map_err(room_error)?;
+                let record = ExecProfileRecord {
+                    state: ExecStateRecord::Disabled,
+                    reapproval_reasons: vec![],
+                    ..self.records.get(id).ok_or(ChangeError::Internal)?.clone()
+                };
+                Ok(ExecPlan::Write(Box::new(ExecWrite {
+                    op: StoreOp::Disable {
+                        id: id.clone(),
+                        expected,
+                    },
+                    note: note(AuditEvent::ExecProfileDisabled, format!("profile={id}")),
+                    tightening: true,
+                    outcome: ExecOutcome::Disabled(id.clone()),
+                    registry: next,
+                    record,
+                })))
+            }
+        }
+    }
+
+    /// Step 3, once the write is on disk (or, for a tightening change, may be).
+    pub(crate) fn apply(&mut self, write: ExecWrite) {
+        self.registry = write.registry;
+        self.records
+            .insert(write.record.profile_id.clone(), write.record);
+    }
+
+    /// The identity check found `reasons` (not empty): the profile needs the PC again, in memory
+    /// at once. Returns what to save: the stored digest that the write expects, and the state
+    /// with all its reasons (`None`: no such active profile).
+    pub(crate) fn mark_needs_reapproval(
+        &mut self,
+        id: &str,
+        reasons: &[ReapprovalReason],
+    ) -> Option<([u8; 32], ExecStateRecord, Vec<String>)> {
+        let expected = self.records.get(id)?.digest;
+        self.registry.mark_needs_reapproval(id, reasons).ok()?;
+        let (state, reasons) = state_record(self.registry.get(id)?.state());
+        if let Some(r) = self.records.get_mut(id) {
+            r.state = state;
+            r.reapproval_reasons = reasons.clone();
+        }
+        Some((expected, state, reasons))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> ExecProfileSpec {
+        ExecProfileSpec {
+            name: "AI".into(),
+            class: ExecClass::Cli,
+            requested_path: r"D:\t\tool.exe".into(),
+            canonical_path: r"\\?\D:\t\tool.exe".into(),
+            file_sha256: [1; 32],
+            file_size: 10,
+            file_id: FileId::Windows {
+                volume_serial: 1,
+                file_id: [2; 16],
+            },
+            entry_files: vec![],
+            args: vec![],
+            resume_args: None,
+            cwd_choices: vec![r"\\?\D:\w".into(), r"\\?\D:\x".into()],
+            env_set: vec![],
+            env_pass: vec!["A".into()],
+            access: ExecAccess::Workdir,
+            converter: Converter::Universal,
+            approval: ApprovalPolicy::default(),
+            readiness: Readiness::UserConfirm,
+            pty_default: PtySize::default(),
+        }
+    }
+
+    fn book_with(spec: ExecProfileSpec) -> (ExecBook, String) {
+        let mut registry = ExecProfileRegistry::new();
+        let id = registry.create(spec, |_| false).unwrap();
+        let record = record_of(registry.get(&id).unwrap());
+        let records = ExecProfiles::from([(id.clone(), record)]);
+        (ExecBook::load(records, &|_| false), id)
+    }
+
+    fn change(
+        kind: Kind,
+        spec: Option<ExecProfileSpec>,
+        confirm: Option<ExecConfirm>,
+    ) -> ExecChange {
+        ExecChange {
+            kind,
+            confirm,
+            spec,
+        }
+    }
+
+    fn review(plan: ExecPlan) -> ExecReview {
+        match plan {
+            ExecPlan::Review(r) => *r,
+            ExecPlan::Write(_) => panic!("written without a review"),
+        }
+    }
+
+    fn write(plan: ExecPlan) -> ExecWrite {
+        match plan {
+            ExecPlan::Write(w) => *w,
+            ExecPlan::Review(r) => panic!("{r:?}"),
+        }
+    }
+
+    /// The record round-trips, and a stored record whose digest is off needs the PC again.
+    #[test]
+    fn a_record_round_trips_and_a_wrong_digest_needs_the_pc() {
+        let (book, id) = book_with(spec());
+        let p = book.registry().get(&id).unwrap();
+        assert_eq!(*p.state(), ExecProfileState::Approved);
+        let mut r = record_of(p);
+        assert_eq!(spec_of(&r).unwrap().0, *p.spec());
+        r.digest = [9; 32];
+        let book = ExecBook::load(ExecProfiles::from([(id.clone(), r.clone())]), &|_| false);
+        assert_eq!(
+            *book.registry().get(&id).unwrap().state(),
+            ExecProfileState::NeedsReapproval(vec![ReapprovalReason::StoredDigestMismatch])
+        );
+        // One that doesn't parse is left out, and its ID stays taken.
+        r.class = "weird".into();
+        let book = ExecBook::load(ExecProfiles::from([(id.clone(), r)]), &|_| false);
+        assert_eq!((book.registry().iter().count(), book.omitted()), (0, 1));
+        assert!(book.known(&id));
+        // An ID that a connection profile has is not loaded.
+        let (book2, id2) = book_with(spec());
+        let r2 = book2.records[&id2].clone();
+        let book = ExecBook::load(ExecProfiles::from([(id2.clone(), r2)]), &|x| x == id2);
+        assert_eq!(book.omitted(), 1);
+    }
+
+    /// A shell is reviewed with its word, and only that review with that word registers it.
+    #[test]
+    fn a_shell_needs_its_word_and_the_same_review() {
+        let book = ExecBook::default();
+        let mut shell = spec();
+        shell.class = ExecClass::Shell;
+        let first = review(
+            book.plan(&change(Kind::Create, Some(shell.clone()), None), &|_| false)
+                .unwrap(),
+        );
+        assert_eq!(
+            (first.word, first.action),
+            (EXEC_SHELL_WORD, ReviewAction::Create)
+        );
+        let confirm = |word: &str, review| {
+            Some(ExecConfirm {
+                word: word.into(),
+                review,
+            })
+        };
+        for wrong in [
+            confirm(EXEC_REAPPROVE_WORD, first.review),
+            confirm("셸실행", first.review),
+            confirm(EXEC_SHELL_WORD, [0; 32]),
+        ] {
+            let again = book.plan(&change(Kind::Create, Some(shell.clone()), wrong), &|_| {
+                false
+            });
+            assert_eq!(review(again.unwrap()), first);
+        }
+        // The file changed after the review: a new review, not the old confirmation.
+        let mut other = shell.clone();
+        other.file_sha256 = [7; 32];
+        let ok = confirm(EXEC_SHELL_WORD, first.review);
+        let again = book.plan(&change(Kind::Create, Some(other), ok.clone()), &|_| false);
+        assert_ne!(review(again.unwrap()).review, first.review);
+        let w = write(
+            book.plan(&change(Kind::Create, Some(shell), ok), &|_| false)
+                .unwrap(),
+        );
+        assert!(!w.tightening);
+        assert!(w.note.detail.as_deref().unwrap().ends_with("class=shell"));
+    }
+
+    /// Narrowing needs no word; loosening is reviewed with every item; a disabled profile is gone.
+    #[test]
+    fn narrowing_is_applied_and_loosening_is_reviewed() {
+        let (mut book, id) = book_with(spec());
+        let mut narrow = spec();
+        narrow.cwd_choices.pop();
+        narrow.env_pass.clear();
+        let w = write(
+            book.plan(
+                &change(Kind::Update(id.clone()), Some(narrow), None),
+                &|_| false,
+            )
+            .unwrap(),
+        );
+        assert!(w.tightening);
+        assert_eq!(
+            w.note.detail.as_deref(),
+            Some(format!("profile={id}").as_str())
+        );
+        let mut loose = spec();
+        loose.args = vec!["--yolo".into()];
+        loose.approval.sign_allow = false;
+        let r = review(
+            book.plan(
+                &change(Kind::Update(id.clone()), Some(loose.clone()), None),
+                &|_| false,
+            )
+            .unwrap(),
+        );
+        assert_eq!(r.word, EXEC_REAPPROVE_WORD);
+        assert_eq!(
+            r.loosenings,
+            vec![ExecLoosening::ArgsChanged, ExecLoosening::SignAllowOff]
+        );
+        let ok = Some(ExecConfirm {
+            word: EXEC_REAPPROVE_WORD.into(),
+            review: r.review,
+        });
+        let w = write(
+            book.plan(&change(Kind::Update(id.clone()), Some(loose), ok), &|_| {
+                false
+            })
+            .unwrap(),
+        );
+        assert!(!w.tightening);
+        assert!(
+            w.note
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("loosening=sign_allow_off")
+        );
+        // Disabled: no update, reapproval or second disable.
+        let d = write(
+            book.plan(&change(Kind::Disable(id.clone()), None, None), &|_| false)
+                .unwrap(),
+        );
+        assert!(d.tightening);
+        book.apply(d);
+        for kind in [Kind::Update(id.clone()), Kind::Reapprove(id.clone())] {
+            let c = change(kind, Some(spec()), None);
+            assert_eq!(book.plan(&c, &|_| false).err(), Some(ChangeError::NotFound));
+        }
+        let c = change(Kind::Disable(id.clone()), None, None);
+        assert_eq!(book.plan(&c, &|_| false).err(), Some(ChangeError::NotFound));
+    }
+}

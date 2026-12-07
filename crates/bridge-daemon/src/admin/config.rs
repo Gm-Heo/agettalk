@@ -18,12 +18,27 @@ use bridge_admin::proto::{
     RemoteUser, RoomId, RoomRef, RoomView, RoomsPage, Sha256Hex, SshFingerprint, SshKeyId,
     SshKeyRef, SshKeyView, SshKeysPage, TlsAnchor, TunnelSpec, UnixTime,
 };
+use bridge_admin::proto::{
+    ConfirmText, EXEC_ARGS_MAX, EXEC_ENTRY_FILES_MAX, EXEC_PROFILES_PAGE_MAX, EnvName, EnvValue,
+    ExecAccess as WireExecAccess, ExecApproval as WireExecApproval, ExecArg,
+    ExecClass as WireExecClass, ExecConfirm as WireExecConfirm, ExecDetectors, ExecEntryFileView,
+    ExecEnvVar, ExecLooseningCode, ExecPath, ExecProfileId, ExecProfileRef, ExecProfileReview,
+    ExecProfileSpec as WireExecSpec, ExecProfileView, ExecProfilesList, ExecProfilesPage, ExecPty,
+    ExecReadiness, ExecReviewAction, ExecState, HashPrefix, ReapprovalCode, SafeU64,
+};
+use bridge_rooms::exec_profile::{
+    ApprovalPolicy, Detectors, EnvVar, ExecAccess, ExecClass, ExecLoosening, ExecProfile,
+    ExecProfileSpec, ExecProfileState, PtySize, Readiness, ReapprovalReason,
+};
 use bridge_rooms::profile::{DbChannelBinding, DbDialect, ProfileSpec};
 use bridge_rooms::room::{AuthMethod, Endpoint, EnvLabel, RoomKind, RoomTarget, Tunnel};
 use bridge_storage::rooms::{HostKeyRecord, ProfileRecord};
 
 use super::map::internal;
 use crate::bridge::BridgeHandle;
+use crate::rooms::exec::{
+    ExecConfirm, ExecDone, ExecInput, ExecOutcome, ExecRequest, ExecReview, ReviewAction,
+};
 use crate::rooms::{
     ChangeDone, ChangeError, ChangeOutcome, ChangeRequest, ProfileInput, SshKeyMeta, TlsInput,
     record_of, sha256_text,
@@ -617,6 +632,405 @@ pub(super) fn change_request(
         }),
         _ => return None,
     })
+}
+
+// ------------------------------------------------------------------ execution profiles (S5a)
+
+/// What fits in one `execProfiles` reply (the limit is 256 KiB; this leaves room for the rest).
+const EXEC_PAGE_BUDGET: usize = 192 * 1024;
+
+fn lower_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn sha_text(b: &[u8; 32]) -> Option<Sha256Hex> {
+    Sha256Hex::new(format!("sha256:{}", lower_hex(b))).ok()
+}
+
+fn hash_prefix(b: &[u8; 32]) -> Option<HashPrefix> {
+    HashPrefix::new(lower_hex(&b[..6])).ok()
+}
+
+fn exec_paths<const N: usize>(paths: &[String]) -> Option<Bounded<ExecPath, N>> {
+    let v = paths
+        .iter()
+        .map(|p| ExecPath::new(p.clone()).ok())
+        .collect::<Option<Vec<_>>>()?;
+    Bounded::new(v).ok()
+}
+
+fn exec_args(args: &[String]) -> Option<Bounded<ExecArg, EXEC_ARGS_MAX>> {
+    let v = args
+        .iter()
+        .map(|a| ExecArg::new(a.clone()).ok())
+        .collect::<Option<Vec<_>>>()?;
+    Bounded::new(v).ok()
+}
+
+fn wire_class(c: ExecClass) -> WireExecClass {
+    match c {
+        ExecClass::Cli => WireExecClass::Cli,
+        ExecClass::Shell => WireExecClass::Shell,
+    }
+}
+
+fn reason_code(r: ReapprovalReason) -> ReapprovalCode {
+    match r {
+        ReapprovalReason::FileHashMismatch => ReapprovalCode::FileHash,
+        ReapprovalReason::CanonicalPathChanged => ReapprovalCode::CanonicalPath,
+        ReapprovalReason::SetIdBit => ReapprovalCode::SetidBit,
+        ReapprovalReason::EntryFileHashMismatch => ReapprovalCode::EntryFileHash,
+        ReapprovalReason::FileIdChanged => ReapprovalCode::FileId,
+        ReapprovalReason::StoredDigestMismatch => ReapprovalCode::StoredRecord,
+    }
+}
+
+fn loosening_code(l: ExecLoosening) -> ExecLooseningCode {
+    use ExecLoosening as L;
+    use ExecLooseningCode as C;
+    match l {
+        L::NameChanged => C::NameChanged,
+        L::ClassChanged => C::ClassChanged,
+        L::PathChanged => C::PathChanged,
+        L::FileChanged => C::FileChanged,
+        L::EntryFilesChanged => C::EntryFilesChanged,
+        L::ArgsChanged => C::ArgsChanged,
+        L::ResumeArgsChanged => C::ResumeArgsChanged,
+        L::CwdAdded => C::CwdAdded,
+        L::CwdReordered => C::CwdReordered,
+        L::CwdIndexShifted => C::CwdIndexShifted,
+        L::EnvSetChanged => C::EnvSetChanged,
+        L::EnvPassAdded => C::EnvPassAdded,
+        L::AccessChanged => C::AccessChanged,
+        L::ConverterChanged => C::ConverterChanged,
+        L::SignAllowOff => C::SignAllowOff,
+        L::DetectorsOn => C::DetectorsOn,
+        L::InteractionTtlChanged => C::InteractionTtlChanged,
+        L::ReadinessChanged => C::ReadinessChanged,
+        L::PtyDefaultChanged => C::PtyDefaultChanged,
+    }
+}
+
+fn entry_views(s: &ExecProfileSpec) -> Option<Bounded<ExecEntryFileView, EXEC_ENTRY_FILES_MAX>> {
+    let v = s
+        .entry_files
+        .iter()
+        .map(|e| {
+            Some(ExecEntryFileView {
+                path: ExecPath::new(e.path.clone()).ok()?,
+                sha256_prefix: hash_prefix(&e.sha256)?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Bounded::new(v).ok()
+}
+
+/// One profile as its wire view. `None` if a value can't be sent.
+fn exec_view(p: &ExecProfile) -> Option<ExecProfileView> {
+    let s = p.spec();
+    let (state, reasons) = match p.state() {
+        ExecProfileState::Approved => (ExecState::Approved, vec![]),
+        ExecProfileState::NeedsReapproval(r) => (
+            ExecState::NeedsReapproval,
+            r.iter().map(|x| reason_code(*x)).collect(),
+        ),
+        ExecProfileState::Disabled => (ExecState::Disabled, vec![]),
+    };
+    Some(ExecProfileView {
+        profile_id: ExecProfileId::new(p.id().to_owned()).ok()?,
+        name: DisplayName::new(s.name.clone()).ok()?,
+        class: wire_class(s.class),
+        requested_path: ExecPath::new(s.requested_path.clone()).ok()?,
+        canonical_path: ExecPath::new(s.canonical_path.clone()).ok()?,
+        file_sha256_prefix: hash_prefix(&s.file_sha256)?,
+        file_size: SafeU64::new(s.file_size).ok()?,
+        state,
+        reapproval_reasons: Bounded::new(reasons).ok()?,
+        partial_check: p.partial_check(),
+        entry_files: entry_views(s)?,
+        args: exec_args(&s.args)?,
+        resume_args: match &s.resume_args {
+            None => None,
+            Some(r) => Some(exec_args(r)?),
+        },
+        cwd_choices: exec_paths(&s.cwd_choices)?,
+        env_set: Bounded::new(
+            s.env_set
+                .iter()
+                .map(|v| {
+                    Some(ExecEnvVar {
+                        name: EnvName::new(v.name.clone()).ok()?,
+                        value: EnvValue::new(v.value.clone()).ok()?,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?,
+        )
+        .ok()?,
+        env_pass: Bounded::new(
+            s.env_pass
+                .iter()
+                .map(|n| EnvName::new(n.clone()).ok())
+                .collect::<Option<Vec<_>>>()?,
+        )
+        .ok()?,
+        access: match s.access {
+            ExecAccess::Workdir => WireExecAccess::Workdir,
+        },
+        approval: WireExecApproval {
+            sign_allow: s.approval.sign_allow,
+            detectors: match s.approval.detectors {
+                Detectors::Off => ExecDetectors::Off,
+                Detectors::Basic => ExecDetectors::Basic,
+            },
+            interaction_ttl_sec: s.approval.interaction_ttl_sec,
+        },
+        readiness: match s.readiness {
+            Readiness::UserConfirm => ExecReadiness::UserConfirm,
+            Readiness::FirstOutput => ExecReadiness::FirstOutput,
+        },
+        pty_default: ExecPty {
+            rows: s.pty_default.rows,
+            cols: s.pty_default.cols,
+        },
+        digest: sha_text(&p.digest())?,
+    })
+}
+
+/// `execProfilesList`: from memory, sorted by ID, every state. A page ends early when the next
+/// view would not fit [`EXEC_PAGE_BUDGET`]; a view that can't be sent at all is counted in
+/// `omitted`, and so are (on the first page) the stored profiles that did not load.
+pub(super) fn exec_profiles(bridge: &BridgeHandle, list: &ExecProfilesList) -> CommandResult {
+    let Some(g) = bridge.rooms().lock() else {
+        return internal();
+    };
+    let after = list.after.as_ref().map(ExecProfileId::as_str);
+    let book = g.exec();
+    let mut all = book
+        .registry()
+        .iter()
+        .filter(|p| after.is_none_or(|a| p.id() > a))
+        .peekable();
+    let mut items = Vec::new();
+    let mut omitted = if after.is_none() {
+        u32::try_from(book.omitted()).unwrap_or(u32::MAX)
+    } else {
+        0
+    };
+    let (mut used, mut last) = (0usize, None);
+    while items.len() < list.limit.get() {
+        let Some(p) = all.peek() else { break };
+        match exec_view(p) {
+            Some(view) => {
+                let size = serde_json::to_vec(&view).map_or(usize::MAX, |v| v.len());
+                if size > EXEC_PAGE_BUDGET {
+                    omitted = omitted.saturating_add(1);
+                } else if used + size > EXEC_PAGE_BUDGET {
+                    break;
+                } else {
+                    used += size;
+                    items.push(view);
+                }
+            }
+            None => omitted = omitted.saturating_add(1),
+        }
+        last = Some(p.id().to_owned());
+        all.next();
+    }
+    let next_after = match (all.peek().is_some(), last) {
+        (true, Some(id)) => match ExecProfileId::new(id) {
+            Ok(id) => Some(id),
+            Err(_) => return internal(),
+        },
+        _ => None,
+    };
+    match Bounded::<_, EXEC_PROFILES_PAGE_MAX>::new(items) {
+        Ok(items) => CommandResult::Ok(OkResult::ExecProfiles(ExecProfilesPage {
+            items,
+            omitted,
+            next_after,
+        })),
+        Err(_) => internal(),
+    }
+}
+
+fn exec_input(w: &WireExecSpec) -> ExecInput {
+    let texts = |v: &[ExecArg]| v.iter().map(|a| a.as_str().to_owned()).collect::<Vec<_>>();
+    ExecInput {
+        name: w.name.as_str().to_owned(),
+        path: w.path.as_str().to_owned(),
+        shell: w.shell,
+        entry_files: w
+            .entry_files
+            .as_slice()
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
+        args: texts(w.args.as_slice()),
+        resume_args: w.resume_args.as_ref().map(|r| texts(r.as_slice())),
+        cwd_choices: w
+            .cwd_choices
+            .as_slice()
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
+        env_set: w
+            .env_set
+            .as_slice()
+            .iter()
+            .map(|v| EnvVar {
+                name: v.name.as_str().to_owned(),
+                value: v.value.as_str().to_owned(),
+            })
+            .collect(),
+        env_pass: w
+            .env_pass
+            .as_slice()
+            .iter()
+            .map(|n| n.as_str().to_owned())
+            .collect(),
+        approval: ApprovalPolicy {
+            sign_allow: w.approval.sign_allow,
+            detectors: match w.approval.detectors {
+                ExecDetectors::Off => Detectors::Off,
+                ExecDetectors::Basic => Detectors::Basic,
+            },
+            interaction_ttl_sec: w.approval.interaction_ttl_sec,
+        },
+        readiness: match w.readiness {
+            ExecReadiness::UserConfirm => Readiness::UserConfirm,
+            ExecReadiness::FirstOutput => Readiness::FirstOutput,
+        },
+        pty_default: PtySize {
+            rows: w.pty_default.rows,
+            cols: w.pty_default.cols,
+        },
+    }
+}
+
+fn exec_confirm(c: &Option<WireExecConfirm>) -> Result<Option<ExecConfirm>, ChangeError> {
+    let Some(c) = c else { return Ok(None) };
+    let hex = c
+        .review
+        .as_str()
+        .strip_prefix("sha256:")
+        .ok_or(ChangeError::InvalidProfile)?;
+    let mut review = [0u8; 32];
+    for (i, out) in review.iter_mut().enumerate() {
+        *out = u8::from_str_radix(
+            hex.get(2 * i..2 * i + 2)
+                .ok_or(ChangeError::InvalidProfile)?,
+            16,
+        )
+        .map_err(|_| ChangeError::InvalidProfile)?;
+    }
+    Ok(Some(ExecConfirm {
+        word: c.word.as_str().to_owned(),
+        review,
+    }))
+}
+
+/// The daemon's request for an execution-profile command. `None`: another command.
+pub(super) fn exec_request(
+    cmd: &bridge_admin::proto::Command,
+) -> Option<Result<ExecRequest, ChangeError>> {
+    use bridge_admin::proto::Command;
+    Some(match cmd {
+        Command::ExecProfileCreate(c) => {
+            exec_confirm(&c.confirm).map(|confirm| ExecRequest::Create {
+                input: exec_input(&c.spec),
+                confirm,
+            })
+        }
+        Command::ExecProfileUpdate(u) => {
+            exec_confirm(&u.confirm).map(|confirm| ExecRequest::Update {
+                id: u.profile_id.as_str().to_owned(),
+                input: exec_input(&u.spec),
+                confirm,
+            })
+        }
+        Command::ExecProfileReapprove(r) => {
+            exec_confirm(&r.confirm).map(|confirm| ExecRequest::Reapprove {
+                id: r.profile_id.as_str().to_owned(),
+                confirm,
+            })
+        }
+        Command::ExecProfileDisable(d) => Ok(ExecRequest::Disable {
+            id: d.profile_id.as_str().to_owned(),
+        }),
+        _ => return None,
+    })
+}
+
+fn exec_review(r: &ExecReview) -> Option<ExecProfileReview> {
+    let s = &r.spec;
+    Some(ExecProfileReview {
+        action: match r.action {
+            ReviewAction::Create => ExecReviewAction::Create,
+            ReviewAction::Update => ExecReviewAction::Update,
+            ReviewAction::Reapprove => ExecReviewAction::Reapprove,
+        },
+        profile_id: match &r.profile_id {
+            None => None,
+            Some(id) => Some(ExecProfileId::new(id.clone()).ok()?),
+        },
+        name: DisplayName::new(s.name.clone()).ok()?,
+        class: wire_class(s.class),
+        partial_check: !s.entry_files.is_empty(),
+        requested_path: ExecPath::new(s.requested_path.clone()).ok()?,
+        canonical_path: ExecPath::new(s.canonical_path.clone()).ok()?,
+        file_sha256: sha_text(&s.file_sha256)?,
+        file_size: SafeU64::new(s.file_size).ok()?,
+        old_canonical_path: match &r.old {
+            None => None,
+            Some((p, _)) => Some(ExecPath::new(p.clone()).ok()?),
+        },
+        old_file_sha256: match &r.old {
+            None => None,
+            Some((_, h)) => Some(sha_text(h)?),
+        },
+        cwd_choices: exec_paths(&s.cwd_choices)?,
+        entry_files: entry_views(s)?,
+        loosenings: Bounded::new(r.loosenings.iter().map(|l| loosening_code(*l)).collect()).ok()?,
+        reapproval_reasons: Bounded::new(r.reasons.iter().map(|x| reason_code(*x)).collect())
+            .ok()?,
+        word: ConfirmText::new(r.word).ok()?,
+        review: sha_text(&r.review)?,
+    })
+}
+
+/// An execution-profile change as its wire result: the review (nothing changed), or the change
+/// that is on disk. `internal` if a value can't be sent.
+pub(super) fn exec_done(done: &ExecDone) -> CommandResult {
+    let (outcome, behind) = match done {
+        ExecDone::Review(r) => {
+            return match exec_review(r) {
+                Some(review) => CommandResult::Ok(OkResult::ExecProfileReview(review)),
+                None => internal(),
+            };
+        }
+        ExecDone::Changed {
+            outcome,
+            protection_behind,
+        } => (outcome, *protection_behind),
+    };
+    let (id, make): (&str, fn(ExecProfileRef) -> ConfigDone) = match outcome {
+        ExecOutcome::Created(id) => (id, ConfigDone::ExecProfileCreated),
+        ExecOutcome::Updated(id) => (id, ConfigDone::ExecProfileUpdated),
+        ExecOutcome::Reapproved(id) => (id, ConfigDone::ExecProfileReapproved),
+        ExecOutcome::Disabled(id) => (id, ConfigDone::ExecProfileDisabled),
+    };
+    let Ok(profile_id) = ExecProfileId::new(id.to_owned()) else {
+        return internal();
+    };
+    let save = if behind {
+        ConfigSave::SavedRollbackProtectionBehind
+    } else {
+        ConfigSave::Saved
+    };
+    CommandResult::Ok(OkResult::ConfigSaved(ConfigSaved {
+        change: make(ExecProfileRef { profile_id }),
+        save,
+    }))
 }
 
 #[cfg(test)]

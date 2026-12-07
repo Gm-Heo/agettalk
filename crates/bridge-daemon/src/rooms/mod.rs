@@ -30,6 +30,7 @@
 //! Nothing here holds a password, passphrase or decrypted key. The SSH key blobs are the
 //! encrypted files as imported.
 
+pub mod exec;
 pub(crate) mod files;
 pub(crate) mod live;
 #[cfg(all(test, windows))]
@@ -354,6 +355,8 @@ pub struct RoomsState {
     /// The bridge is shutting down ([`Rooms::shutdown_sessions`]): no session starts any more.
     /// Checked by `room.connect` in the same critical section as its insert.
     pub(crate) closed: bool,
+    /// The execution profiles of AI rooms (S5a). Loaded by [`RoomsState::with_exec_profiles`].
+    pub(crate) exec: exec::ExecBook,
 }
 
 impl std::fmt::Debug for RoomsState {
@@ -694,11 +697,39 @@ impl RoomsState {
             needs_save: Default::default(),
             stale_approval_rows,
             closed: false,
+            exec: exec::ExecBook::default(),
         }
     }
 
     pub fn profiles(&self) -> &ProfileRegistry {
         &self.profiles
+    }
+
+    /// The execution profiles from the store at start (S5a), after [`RoomsState::load`]: their IDs
+    /// share one space with the connection profiles. See `exec.rs`; nothing here stops a start.
+    pub fn with_exec_profiles(
+        mut self,
+        records: bridge_storage::exec_profiles::ExecProfiles,
+    ) -> Self {
+        let profiles = &self.profiles;
+        let stored = &self.records.profiles;
+        let in_use = |id: &str| profiles.get(id).is_some() || stored.contains_key(id);
+        self.exec = exec::ExecBook::load(records, &in_use);
+        self
+    }
+
+    /// The execution profiles in memory.
+    pub fn exec(&self) -> &exec::ExecBook {
+        &self.exec
+    }
+
+    /// Whether `id` is taken outside the execution profiles: a connection profile (loaded or
+    /// not), or the profile a room names.
+    fn id_in_use(&self, id: &str) -> bool {
+        self.profiles.get(id).is_some()
+            || self.records.profiles.contains_key(id)
+            || self.rooms.values().any(|(r, _)| r.profile_id() == id)
+            || self.records.rooms.values().any(|r| r.profile_id == id)
     }
 
     /// **Test only** (`test-hooks`): run the approval challenges on another clock (expiry).
@@ -1515,6 +1546,54 @@ impl Rooms {
             Err(p) => p.into_inner(),
         };
         g.apply(plan, is_active_device);
+    }
+
+    /// Plan an execution-profile change against the current state (S5a). Nothing changes.
+    pub(crate) fn exec_plan(
+        &self,
+        change: &exec::ExecChange,
+    ) -> Result<exec::ExecPlan, ChangeError> {
+        let g = self.lock().ok_or(ChangeError::Internal)?;
+        let in_use = |id: &str| g.id_in_use(id);
+        g.exec.plan(change, &in_use)
+    }
+
+    /// Put a planned execution-profile change in effect. Call with [`Rooms::changes`] held,
+    /// after its write. Its approval challenges are void.
+    pub(crate) fn exec_apply(&self, write: exec::ExecWrite) {
+        let mut g = match self.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.challenges.invalidate_profile(write.profile_id());
+        g.exec.apply(write);
+    }
+
+    /// The spec of an execution profile that is not disabled.
+    pub(crate) fn exec_spec(
+        &self,
+        id: &str,
+    ) -> Option<bridge_rooms::exec_profile::ExecProfileSpec> {
+        self.lock()?.exec.active_spec(id)
+    }
+
+    /// The identity check found `reasons`: the profile needs the PC again, in memory now, and its
+    /// challenges are void. Returns what to save (see [`exec::ExecBook::mark_needs_reapproval`]).
+    pub(crate) fn exec_mark(
+        &self,
+        id: &str,
+        reasons: &[bridge_rooms::exec_profile::ReapprovalReason],
+    ) -> Option<(
+        [u8; 32],
+        bridge_storage::exec_profiles::ExecStateRecord,
+        Vec<String>,
+    )> {
+        let mut g = match self.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.challenges.invalidate_profile(id);
+        g.exec.mark_needs_reapproval(id, reasons)
     }
 
     /// Remember a host key that a connection saw, for the owner's approval. Memory first; the

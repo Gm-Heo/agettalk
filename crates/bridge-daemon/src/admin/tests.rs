@@ -1666,4 +1666,421 @@ mod config {
         }
         within(h.shutdown()).await;
     }
+
+    // ------------------------------------------------------------ execution profiles (S5a)
+
+    mod exec {
+        use bridge_admin::proto::{
+            ConfirmText, EXEC_ACCESS_LABEL, EXEC_REAPPROVE_WORD, EXEC_SHELL_WORD, EnvName,
+            EnvValue, ExecAccess, ExecApproval, ExecClass, ExecConfirm, ExecDetectors, ExecEnvVar,
+            ExecLooseningCode, ExecPath, ExecProfileCreate, ExecProfileId, ExecProfileReapprove,
+            ExecProfileRef, ExecProfileReview, ExecProfileSpec, ExecProfileUpdate, ExecProfileView,
+            ExecProfilesList, ExecPty, ExecReadiness, ExecReviewAction, ExecState, ReapprovalCode,
+        };
+        use bridge_rooms::exec_profile::ReapprovalReason;
+        use bridge_storage::AuditEvent;
+
+        use super::*;
+
+        /// A small real executable on D: a copy of this PC's `cmd.exe` (read only from C).
+        fn copy_exe(dir: &Path, name: &str) -> PathBuf {
+            let system = std::env::var_os("SystemRoot").expect("SystemRoot");
+            let source = Path::new(&system).join("System32").join("cmd.exe");
+            let to = dir.join(name);
+            std::fs::copy(source, &to).unwrap();
+            to
+        }
+
+        fn path(p: &Path) -> ExecPath {
+            ExecPath::new(p.to_str().unwrap()).unwrap()
+        }
+
+        fn spec(exe: &Path, cwd: &[&Path]) -> ExecProfileSpec {
+            ExecProfileSpec {
+                name: DisplayName::new("Claude").unwrap(),
+                path: path(exe),
+                shell: false,
+                entry_files: Bounded::new(vec![]).unwrap(),
+                args: Bounded::new(vec![]).unwrap(),
+                resume_args: None,
+                cwd_choices: Bounded::new(cwd.iter().map(|c| path(c)).collect()).unwrap(),
+                env_set: Bounded::new(vec![ExecEnvVar {
+                    name: EnvName::new("LANG").unwrap(),
+                    value: EnvValue::new("ko_KR.UTF-8").unwrap(),
+                }])
+                .unwrap(),
+                env_pass: Bounded::new(vec![EnvName::new("OPENAI_API_KEY").unwrap()]).unwrap(),
+                approval: ExecApproval {
+                    sign_allow: true,
+                    detectors: ExecDetectors::Basic,
+                    interaction_ttl_sec: 300,
+                },
+                readiness: ExecReadiness::UserConfirm,
+                pty_default: ExecPty {
+                    rows: 40,
+                    cols: 100,
+                },
+            }
+        }
+
+        fn confirm(word: &str, review: &ExecProfileReview) -> Option<ExecConfirm> {
+            Some(ExecConfirm {
+                word: ConfirmText::new(word).unwrap(),
+                review: review.review.clone(),
+            })
+        }
+
+        fn create(spec: ExecProfileSpec, confirm: Option<ExecConfirm>) -> Command {
+            Command::ExecProfileCreate(ExecProfileCreate { spec, confirm })
+        }
+
+        fn update(id: &ExecProfileId, spec: ExecProfileSpec, c: Option<ExecConfirm>) -> Command {
+            Command::ExecProfileUpdate(ExecProfileUpdate {
+                profile_id: id.clone(),
+                spec,
+                confirm: c,
+            })
+        }
+
+        fn reapprove(id: &ExecProfileId, c: Option<ExecConfirm>) -> Command {
+            Command::ExecProfileReapprove(ExecProfileReapprove {
+                profile_id: id.clone(),
+                confirm: c,
+            })
+        }
+
+        fn disable(id: &ExecProfileId) -> Command {
+            Command::ExecProfileDisable(ExecProfileRef {
+                profile_id: id.clone(),
+            })
+        }
+
+        async fn review(s: &mut Session, cmd: Command) -> ExecProfileReview {
+            match answered(s, cmd).await.0 {
+                OkResult::ExecProfileReview(r) => r,
+                other => panic!("not a review: {other:?}"),
+            }
+        }
+
+        async fn listed(s: &mut Session) -> Vec<ExecProfileView> {
+            let list = ExecProfilesList {
+                after: None,
+                limit: PageLimit::new(8).unwrap(),
+            };
+            match read(s, Command::ExecProfilesList(list)).await {
+                ReadResult::Answered(OkResult::ExecProfiles(page)) => {
+                    assert_eq!(page.omitted, 0);
+                    page.items.into_vec()
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn one(list: &[ExecProfileView], id: &ExecProfileId) -> ExecProfileView {
+            list.iter().find(|v| v.profile_id == *id).unwrap().clone()
+        }
+
+        fn prefix(file: &Path) -> String {
+            let hash = bridge_security::rng::sha256(&std::fs::read(file).unwrap());
+            hash[..6].iter().map(|b| format!("{b:02x}")).collect()
+        }
+
+        fn created(ok: OkResult) -> ExecProfileId {
+            match saved(ok) {
+                ConfigDone::ExecProfileCreated(r) => r.profile_id,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// S5a: the daemon measures what the owner typed; a shell is registered only with its
+        /// word and the review it answers; a narrowing update needs nothing, a loosening one the
+        /// word; a changed file needs the PC again and is approved only with the word; a
+        /// disabled profile can't come back; the lock refuses everything that loosens. The
+        /// profiles come back after a restart, and the audit holds IDs and codes only.
+        #[tokio::test]
+        async fn exec_profiles_are_measured_reviewed_and_reapproved() {
+            let (root, pipe, files) = (TestRoot::new(), PipeDir::new(), TestRoot::new());
+            let tool = copy_exe(&files.path(), "tool.exe");
+            let shell = copy_exe(&files.path(), "cmd.exe");
+            let (w1, w2) = (files.path().join("w1"), files.path().join("w2"));
+            std::fs::create_dir(&w1).unwrap();
+            std::fs::create_dir(&w2).unwrap();
+            let h = within(Bridge::start(config(&root))).await.unwrap();
+            let server = serve(&h, &pipe).await;
+            let log = StateLog::new();
+            let mut s = open(&pipe, &log).await;
+            assert!(listed(&mut s).await.is_empty());
+
+            // Refusals before anything is measured or written.
+            let before = unchanged(&h);
+            let missing = files.path().join("missing.exe");
+            let script = files.path().join("tool.cmd");
+            std::fs::write(&script, "@echo off").unwrap();
+            for (cmd, code) in [
+                (
+                    create(spec(&missing, &[&w1]), None),
+                    ErrorCode::FileUnreadable,
+                ),
+                // N2: only `.exe` on Windows.
+                (
+                    create(spec(&script, &[&w1]), None),
+                    ErrorCode::ForbiddenTarget,
+                ),
+                (
+                    create(spec(&tool, &[&files.path().join("nowhere")]), None),
+                    ErrorCode::FileUnreadable,
+                ),
+                (
+                    create(spec(&tool, &[&w1, &w1]), None),
+                    ErrorCode::InvalidProfile,
+                ),
+            ] {
+                assert_eq!(not_run(&mut s, cmd).await, Refusal::Error(code));
+            }
+            assert!(listed(&mut s).await.is_empty());
+            assert_eq!(unchanged(&h), before);
+
+            // A CLI: no word. The daemon measured the file and canonicalised the folders.
+            let cli = created(
+                answered(&mut s, create(spec(&tool, &[&w1, &w2]), None))
+                    .await
+                    .0,
+            );
+            let v = one(&listed(&mut s).await, &cli);
+            assert_eq!((v.class, v.state), (ExecClass::Cli, ExecState::Approved));
+            assert!(v.canonical_path.as_str().starts_with(r"\\?\"), "{v:?}");
+            assert_eq!(v.file_sha256_prefix.as_str(), prefix(&tool));
+            assert_eq!(v.cwd_choices.as_slice().len(), 2);
+            assert!(v.cwd_choices.as_slice()[0].as_str().starts_with(r"\\?\"));
+            assert_eq!(v.env_set.as_slice()[0].value.as_str(), "ko_KR.UTF-8");
+            assert_eq!(v.env_pass.as_slice()[0].as_str(), "OPENAI_API_KEY");
+            assert_eq!(v.access, ExecAccess::Workdir);
+            assert_eq!(v.access.label(), EXEC_ACCESS_LABEL);
+            assert!(!v.partial_check);
+
+            // A shell: reviewed first; another word, or no word, changes nothing.
+            let first = review(&mut s, create(spec(&shell, &[&w1]), None)).await;
+            assert_eq!(first.action, ExecReviewAction::Create);
+            assert_eq!(
+                (first.class, first.word.as_str()),
+                (ExecClass::Shell, EXEC_SHELL_WORD)
+            );
+            let wrong = review(
+                &mut s,
+                create(spec(&shell, &[&w1]), confirm(EXEC_REAPPROVE_WORD, &first)),
+            )
+            .await;
+            assert_eq!(wrong, first);
+            assert_eq!(listed(&mut s).await.len(), 1);
+            let sh = created(
+                answered(
+                    &mut s,
+                    create(spec(&shell, &[&w1]), confirm(EXEC_SHELL_WORD, &first)),
+                )
+                .await
+                .0,
+            );
+            assert_eq!(one(&listed(&mut s).await, &sh).class, ExecClass::Shell);
+
+            // Narrowing (the last folder and a passed name removed): applied at once.
+            let mut narrow = spec(&tool, &[&w1]);
+            narrow.env_pass = Bounded::new(vec![]).unwrap();
+            assert!(matches!(
+                saved(answered(&mut s, update(&cli, narrow.clone(), None)).await.0),
+                ConfigDone::ExecProfileUpdated(_)
+            ));
+            assert_eq!(
+                one(&listed(&mut s).await, &cli)
+                    .cwd_choices
+                    .as_slice()
+                    .len(),
+                1
+            );
+            // Loosening: every item is shown, nothing changes without the word.
+            let mut loose = narrow.clone();
+            loose.args = Bounded::new(vec![
+                bridge_admin::proto::ExecArg::new("--verbose").unwrap(),
+            ])
+            .unwrap();
+            let r = review(&mut s, update(&cli, loose.clone(), None)).await;
+            assert_eq!(r.word.as_str(), EXEC_REAPPROVE_WORD);
+            assert_eq!(r.loosenings.as_slice(), &[ExecLooseningCode::ArgsChanged]);
+            assert!(one(&listed(&mut s).await, &cli).args.as_slice().is_empty());
+            assert!(matches!(
+                saved(
+                    answered(
+                        &mut s,
+                        update(&cli, loose, confirm(EXEC_REAPPROVE_WORD, &r))
+                    )
+                    .await
+                    .0
+                ),
+                ConfigDone::ExecProfileUpdated(_)
+            ));
+            assert_eq!(one(&listed(&mut s).await, &cli).args.as_slice().len(), 1);
+
+            // The file changed: the identity check marks it, the list shows why.
+            let old_prefix = prefix(&tool);
+            {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&tool)
+                    .unwrap();
+                f.write_all(&[0]).unwrap();
+            }
+            assert_eq!(
+                within(h.exec_identity_check(cli.as_str())).await.unwrap(),
+                vec![ReapprovalReason::FileHashMismatch]
+            );
+            let v = one(&listed(&mut s).await, &cli);
+            assert_eq!(v.state, ExecState::NeedsReapproval);
+            assert_eq!(v.reapproval_reasons.as_slice(), &[ReapprovalCode::FileHash]);
+            assert_eq!(v.file_sha256_prefix.as_str(), old_prefix);
+            // Reapproval: reviewed, refused without the word or with another one.
+            let r = review(&mut s, reapprove(&cli, None)).await;
+            assert_eq!(r.action, ExecReviewAction::Reapprove);
+            assert_eq!(r.word.as_str(), EXEC_REAPPROVE_WORD);
+            assert_eq!(r.reapproval_reasons.as_slice(), &[ReapprovalCode::FileHash]);
+            assert!(
+                r.loosenings
+                    .as_slice()
+                    .contains(&ExecLooseningCode::FileChanged)
+            );
+            assert!(
+                r.file_sha256
+                    .as_str()
+                    .starts_with(&format!("sha256:{}", prefix(&tool)))
+            );
+            assert_ne!(r.old_file_sha256, Some(r.file_sha256.clone()));
+            let again = review(&mut s, reapprove(&cli, confirm(EXEC_SHELL_WORD, &r))).await;
+            assert_eq!(again, r);
+            assert_eq!(
+                one(&listed(&mut s).await, &cli).state,
+                ExecState::NeedsReapproval
+            );
+            assert!(matches!(
+                saved(
+                    answered(&mut s, reapprove(&cli, confirm(EXEC_REAPPROVE_WORD, &r)))
+                        .await
+                        .0
+                ),
+                ConfigDone::ExecProfileReapproved(_)
+            ));
+            let v = one(&listed(&mut s).await, &cli);
+            assert_eq!(v.state, ExecState::Approved);
+            assert!(v.reapproval_reasons.as_slice().is_empty());
+            assert_eq!(v.file_sha256_prefix.as_str(), prefix(&tool));
+            assert!(
+                within(h.exec_identity_check(cli.as_str()))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // During the emergency lock: nothing that loosens, not even a review.
+            within(h.lock_now().saved()).await.unwrap();
+            let mut looser = narrow.clone();
+            looser.approval.sign_allow = false;
+            for cmd in [
+                create(spec(&tool, &[&w1]), None),
+                create(spec(&shell, &[&w2]), None),
+                update(&cli, looser, None),
+                reapprove(&sh, None),
+            ] {
+                let name = cmd.wire_name();
+                assert_eq!(
+                    not_run(&mut s, cmd).await,
+                    Refusal::Error(ErrorCode::ConfigLocked),
+                    "{name}"
+                );
+            }
+            // Narrowing and disabling still work.
+            let mut narrower = narrow.clone();
+            narrower.approval.detectors = ExecDetectors::Off;
+            narrower.args = one(&listed(&mut s).await, &cli).args;
+            assert!(matches!(
+                saved(answered(&mut s, update(&cli, narrower, None)).await.0),
+                ConfigDone::ExecProfileUpdated(_)
+            ));
+            assert!(matches!(
+                saved(answered(&mut s, disable(&sh)).await.0),
+                ConfigDone::ExecProfileDisabled(_)
+            ));
+            // Disabled is final.
+            for cmd in [
+                disable(&sh),
+                reapprove(&sh, None),
+                update(&sh, spec(&shell, &[&w1]), None),
+            ] {
+                let name = cmd.wire_name();
+                assert_eq!(
+                    not_run(&mut s, cmd).await,
+                    Refusal::Error(ErrorCode::ItemNotFound),
+                    "{name}"
+                );
+            }
+
+            // The audit: IDs and codes, never a path, an argument or an environment value.
+            let entries = within(h.audit_log(100)).await.unwrap();
+            let exec: Vec<_> = entries
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.event,
+                        AuditEvent::ExecProfileCreated
+                            | AuditEvent::ExecProfileUpdated
+                            | AuditEvent::ExecProfileApproved
+                            | AuditEvent::ExecProfileDisabled
+                            | AuditEvent::ExecIdentityMismatch
+                    )
+                })
+                .map(|e| (e.event, e.detail.clone().unwrap_or_default()))
+                .collect();
+            let events: Vec<_> = exec.iter().map(|e| e.0).collect();
+            assert_eq!(
+                events,
+                [
+                    AuditEvent::ExecProfileCreated,
+                    AuditEvent::ExecProfileCreated,
+                    AuditEvent::ExecProfileUpdated,
+                    AuditEvent::ExecProfileUpdated,
+                    AuditEvent::ExecIdentityMismatch,
+                    AuditEvent::ExecProfileApproved,
+                    AuditEvent::ExecProfileUpdated,
+                    AuditEvent::ExecProfileDisabled,
+                ]
+            );
+            assert_eq!(exec[1].1, format!("profile={} class=shell", sh.as_str()));
+            assert_eq!(
+                exec[3].1,
+                format!("profile={} loosening=args_changed", cli.as_str())
+            );
+            assert_eq!(
+                exec[4].1,
+                format!("profile={} reason=file_hash", cli.as_str())
+            );
+            for (_, detail) in &exec {
+                assert!(
+                    !detail.contains('\\') && !detail.contains("verbose"),
+                    "{detail}"
+                );
+            }
+
+            // A restart restores both, in their states.
+            server.stop();
+            drop(s);
+            within(h.shutdown()).await;
+            let h = within(Bridge::start(config(&root))).await.unwrap();
+            let pipe2 = PipeDir::new();
+            let _server = serve(&h, &pipe2).await;
+            let mut s = open(&pipe2, &StateLog::new()).await;
+            let list = listed(&mut s).await;
+            assert_eq!(list.len(), 2);
+            assert_eq!(one(&list, &cli).state, ExecState::Approved);
+            assert_eq!(one(&list, &cli).approval.detectors, ExecDetectors::Off);
+            assert_eq!(one(&list, &sh).state, ExecState::Disabled);
+            within(h.shutdown()).await;
+        }
+    }
 }

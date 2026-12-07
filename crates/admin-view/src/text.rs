@@ -533,6 +533,12 @@ pub fn ok_result(ok: &OkResult) -> String {
         OkResult::Rooms(_) => "방 목록을 읽었습니다.".to_owned(),
         OkResult::Network(_) => "네트워크 설정을 읽었습니다.".to_owned(),
         OkResult::ConfigSaved(s) => config_saved(s),
+        OkResult::ExecProfiles(_) => "실행 프로필 목록을 읽었습니다.".to_owned(),
+        // S5b shows the review itself (items, measured file, the word to type).
+        OkResult::ExecProfileReview(r) => format!(
+            "아직 바뀐 것은 없습니다. 내용을 확인한 뒤 확인 문구로 \"{}\" 입력이 필요합니다.",
+            r.word.as_str()
+        ),
     }
 }
 
@@ -583,6 +589,18 @@ pub fn config_saved(s: &ConfigSaved) -> String {
             "네트워크 설정을 저장했습니다(같은 네트워크 접속: {}). Bridge를 다시 시작해야 적용됩니다",
             if n.lan_access { "켬" } else { "끔" }
         ),
+        ConfigDone::ExecProfileCreated(p) => {
+            format!("실행 프로필을 등록했습니다: {}", p.profile_id.as_str())
+        }
+        ConfigDone::ExecProfileUpdated(p) => {
+            format!("실행 프로필을 고쳤습니다: {}", p.profile_id.as_str())
+        }
+        ConfigDone::ExecProfileReapproved(p) => {
+            format!("실행 프로필을 다시 승인했습니다: {}", p.profile_id.as_str())
+        }
+        ConfigDone::ExecProfileDisabled(p) => {
+            format!("실행 프로필을 비활성화했습니다: {}", p.profile_id.as_str())
+        }
         ConfigDone::DevicePermissionSet(p) => format!(
             "기기 {}의 방 만들기 권한을 {}. 연결 중인 휴대폰에도 다음 요청부터 적용됩니다",
             p.device_id,

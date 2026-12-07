@@ -166,7 +166,12 @@ fn rate_limited(cmd: &Command) -> bool {
         | Command::RoomRemove(_)
         | Command::NetworkGet(_)
         | Command::NetworkSet(_)
-        | Command::DevicePermissionSet(_) => true,
+        | Command::DevicePermissionSet(_)
+        | Command::ExecProfilesList(_)
+        | Command::ExecProfileCreate(_)
+        | Command::ExecProfileUpdate(_)
+        | Command::ExecProfileReapprove(_)
+        | Command::ExecProfileDisable(_) => true,
         Command::DeviceRevoke(_)
         | Command::EmergencyLock(_)
         | Command::Shutdown(_)
@@ -334,6 +339,7 @@ fn dispatch(shared: &Arc<Shared>, request: &Request, now: Instant) -> Step {
         Command::ApprovalKeysList(_) => config_read(shared, config::approval_keys),
         Command::RoomsList(_) => config_read(shared, config::rooms),
         Command::NetworkGet(_) => config_read(shared, config::network),
+        Command::ExecProfilesList(list) => config_read(shared, |b| config::exec_profiles(b, list)),
         // S5-1: changes, answered once they are on disk.
         Command::ProfileCreate(_)
         | Command::ProfileUpdate(_)
@@ -346,7 +352,11 @@ fn dispatch(shared: &Arc<Shared>, request: &Request, now: Instant) -> Step {
         | Command::ApprovalKeyRevoke(_)
         | Command::RoomRemove(_)
         | Command::NetworkSet(_)
-        | Command::DevicePermissionSet(_) => return Step::Config,
+        | Command::DevicePermissionSet(_)
+        | Command::ExecProfileCreate(_)
+        | Command::ExecProfileUpdate(_)
+        | Command::ExecProfileReapprove(_)
+        | Command::ExecProfileDisable(_) => return Step::Config,
     };
     Step::Answer(answer)
 }
@@ -363,6 +373,32 @@ fn config_read(shared: &Shared, read: impl FnOnce(&BridgeHandle) -> CommandResul
 /// A configuration change (S5-1). Admission is decided in one synchronous call; the change
 /// then runs to its end, also if this stops waiting ([`config::CHANGE_LIMIT`]).
 async fn config_change(shared: &Shared, request: &Request) -> Answer {
+    // Execution profiles (S5a): the files are measured first, before admission and outside the
+    // change limit (`MEASURE_LIMIT`); then admitted and waited for like any other change.
+    if let Some(exec) = config::exec_request(&request.cmd) {
+        let exec = match exec {
+            Ok(exec) => exec,
+            Err(e) => return reply(shared, config::change_error(&e)),
+        };
+        let measuring = match shared.admitted() {
+            None => return reply(shared, internal()),
+            Some(_admitted) => shared.bridge.exec_measure(exec),
+        };
+        let change = match measuring.await {
+            Ok(change) => change,
+            Err(e) => return reply(shared, config::change_error(&e)),
+        };
+        let task = match shared.admitted() {
+            None => return reply(shared, internal()),
+            Some(_admitted) => shared.bridge.exec_change(change),
+        };
+        let result = match tokio::time::timeout(config::CHANGE_LIMIT, task).await {
+            Ok(Ok(done)) => config::exec_done(&done),
+            Ok(Err(e)) => config::change_error(&e),
+            Err(_) => error(ErrorCode::ConfigSaveUnknown),
+        };
+        return reply(shared, result);
+    }
     // Network settings and device permissions: admitted in the synchronous call, then waited
     // for like any other change.
     let settings = match shared.admitted() {

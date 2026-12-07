@@ -241,6 +241,9 @@ str_enum! {
         EntryFileHashMismatch => "entry_file_hash",
         /// The file identity (volume + file ID, or dev + inode) differs.
         FileIdChanged => "file_id",
+        /// At the daemon's start, the stored profile did not match the digest stored with it
+        /// (S5a). Its content may not be what the owner approved.
+        StoredDigestMismatch => "stored_digest",
     }
 }
 

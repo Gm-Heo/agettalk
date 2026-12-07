@@ -41,7 +41,7 @@ const MAX_ENV_SET: usize = 64;
 const MAX_ENV_PASS: usize = 64;
 const MAX_ENV_NAME: usize = 256;
 const MAX_ENV_VALUE: usize = 4096;
-/// Reapproval reasons of one profile (`bridge-rooms` has five kinds).
+/// Reapproval reasons of one profile (`bridge-rooms` has six kinds).
 const MAX_REASONS: usize = 16;
 
 /// Fixed-size bytes as lowercase hex (one form only, so one record has one encoding).
