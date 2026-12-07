@@ -741,8 +741,10 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "security-framework",
+ "sha2 0.11.0",
  "signal-hook-registry",
  "thiserror 2.0.21",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
