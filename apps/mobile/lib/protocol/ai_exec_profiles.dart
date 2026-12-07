@@ -8,9 +8,9 @@
 ///   `proto.too_large` 다([StrictJsonReader]).
 /// - `name` 은 원격 텍스트(PC 소유자가 정한 이름)이며 해석하지 않는다.
 ///
-/// 연결(아직 하지 않음, `lib/session` 수정 중이라): `MessageTypes` 에 두 type 을 넣고,
-/// `IncomingEvent` 가 [AiExecProfileTypes.result] 를 [AiExecProfileList.fromPayload] 로 풀고,
-/// `RoomRepository` 가 `profile.list` 처럼 clientRequestId 로 답을 기다린다.
+/// 연결: `MessageTypes` 에 두 type 이 있고, `IncomingEvent` 가 [AiExecProfileTypes.result] 를
+/// [AiExecProfileList.fromPayload] 로 풀고, `RoomRepository.listExecProfiles` 가 `profile.list` 처럼
+/// clientRequestId 로 답을 기다린다.
 library;
 
 import 'json_guard.dart';
@@ -35,6 +35,9 @@ abstract final class AiExecProfileLimits {
 
   /// 이름 규칙(PROTOCOL §9) 256 B.
   static const int maxNameBytes = 256;
+
+  /// 작업 폴더 항목의 선택 필드 `label` 최대 바이트.
+  static const int maxCwdLabelBytes = 64;
 }
 
 /// `state`: 사용할 수 있음 / PC 재승인 필요(`room.create` 는 `profile.reapproval_required`).
@@ -74,6 +77,7 @@ class AiExecProfile {
     required this.readiness,
     required this.resume,
     required this.cwdCount,
+    this.cwdLabels = const [],
     this.profileDigest,
   });
 
@@ -101,6 +105,9 @@ class AiExecProfile {
 
   /// 작업 폴더 개수. 번호는 `0 ..< cwdCount` 이다(경로·이름은 오지 않는다).
   final int cwdCount;
+
+  /// 작업 폴더 번호마다의 표시 이름(원격 텍스트, 선택 필드 `label`). 길이는 [cwdCount], 없으면 null.
+  final List<String?> cwdLabels;
 
   /// `sha256:` + hex. `approved` 이고 이 기기에 `room.approve` 가 있을 때만 온다.
   /// `ai.approve` challenge 의 `profileDigest` 와 같다.
@@ -140,15 +147,24 @@ class AiExecProfile {
     if (slots.isEmpty) {
       throw ProtocolException.invalid('$ctx.cwdSlots: empty');
     }
+    final labels = <String?>[];
     for (var i = 0; i < slots.length; i++) {
       final s = slots[i];
       final sctx = '$ctx.cwdSlots[$i]';
       if (s is! Map<String, Object?>) {
         throw ProtocolException.invalid('$sctx: must be an object');
       }
-      // 번호만. 경로·이름 필드는 알 수 없는 필드로 거부된다.
-      final sr = StrictJsonReader(s, sctx, const {'index'}, allowNull: false);
+      // 번호와 선택적 `label` 만. 경로 필드는 알 수 없는 필드로 거부된다.
+      final sr = StrictJsonReader(s, sctx, const {
+        'index',
+        'label',
+      }, allowNull: false);
       sr.integer('index', min: i, max: i);
+      labels.add(
+        sr.has('label')
+            ? sr.string('label', maxBytes: AiExecProfileLimits.maxCwdLabelBytes)
+            : null,
+      );
     }
     final digest = r.has('profileDigest')
         ? r.matching('profileDigest', actionDigestPattern, 'sha256:<64 hex>')
@@ -168,6 +184,7 @@ class AiExecProfile {
           .byWire[r.oneOf('readiness', AiExecReadiness.byWire.keys.toSet())]!,
       resume: r.boolean('resume'),
       cwdCount: slots.length,
+      cwdLabels: List.unmodifiable(labels),
       profileDigest: digest,
     );
   }

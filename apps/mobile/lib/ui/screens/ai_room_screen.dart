@@ -13,6 +13,7 @@
 ///   늘 보이게 한다. 가로 모드는 좌우 SafeArea 를 둔다.
 library;
 
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -82,6 +83,12 @@ bool aiLeaseHeldByOther(AiLease l, DateTime now) {
   if (exp != null && !exp.isAfter(now)) return false;
   return l.holderName != null || exp != null;
 }
+
+/// "이어서 시작"(`room.start{resume:true}`) 버튼을 보일지. 방이 끝났거나(`ended`) Bridge 재시작으로
+/// 멈췄을(`interrupted`) 때만, 그리고 프로필이 `resume` 을 지원한다고 **확인됐을** 때만
+/// ([profileResume] == true; 프로필 정보를 못 구했으면 null → 숨김).
+bool aiCanResume(AiPhase phase, bool? profileResume) =>
+    (phase == AiPhase.ended || phase == AiPhase.interrupted) && profileResume == true;
 
 class AiRoomScreen extends StatefulWidget {
   const AiRoomScreen({super.key, required this.repo, required this.roomId});
@@ -154,6 +161,24 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
       _snack(fail);
     }
     if (mounted) setState(() {});
+  }
+
+  /// 방 화면이 끝난 방을 처음 보였을 때 프로필 목록을 한 번 요청했다(실패해도 다시 묻지 않는다).
+  bool _resumeAsked = false;
+
+  void _askResume() {
+    if (_resumeAsked) return;
+    _resumeAsked = true;
+    unawaited(
+      Future<void>.microtask(() async {
+        try {
+          await repo.listExecProfiles();
+        } on Object catch (_) {
+          // 프로필 정보를 못 구하면 "이어서 시작"은 숨긴다.
+        }
+        if (mounted) setState(() {});
+      }),
+    );
   }
 
   bool get _appLocked => AppLockScope.maybeOf(context)?.locked ?? false;
@@ -272,6 +297,11 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
         final items = r.items.reversed.toList();
         final hasOlderRow = r.hasOlder || r.pageRequestId != null;
         final ended = const {AiPhase.ended, AiPhase.interrupted, AiPhase.failed}.contains(s.phase);
+        final resumeInfo = repo.execProfileResume(s.profileId);
+        if ((s.phase == AiPhase.ended || s.phase == AiPhase.interrupted) && resumeInfo == null && online) {
+          _askResume();
+        }
+        final canResume = aiCanResume(s.phase, resumeInfo);
         final running = const {
           AiPhase.validating,
           AiPhase.starting,
@@ -488,6 +518,20 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                                         style: Theme.of(context).textTheme.bodySmall?.copyWith(color: p.textMuted),
                                       ),
                                     ),
+                                    if (canResume) ...[
+                                      PressScale(
+                                        enabled: online,
+                                        child: OutlinedButton.icon(
+                                          key: const ValueKey('ai-resume'),
+                                          onPressed: online
+                                              ? () => _guard(() => ai.start(r.roomId, resume: true))
+                                              : null,
+                                          icon: const Icon(Icons.history),
+                                          label: const Text('이어서 시작'),
+                                        ),
+                                      ),
+                                      const SizedBox(width: Space.x2),
+                                    ],
                                     PressScale(
                                       enabled: online,
                                       child: FilledButton.icon(

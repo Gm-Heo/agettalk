@@ -27,6 +27,7 @@ import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 
+import '../protocol/ai_exec_profiles.dart';
 import '../protocol/approve_v1.dart';
 import '../protocol/envelope.dart';
 import '../protocol/incoming_event.dart';
@@ -281,12 +282,10 @@ class RoomRepository extends ChangeNotifier {
   /// 연결이 끊겼다. 끝나지 않은 명령은 `unknown` 이며 **다시 보내지 않는다**.
   void _markLinkLost() {
     for (final p in _pending.values) {
-      final pc = p.ref;
-      if (pc is Completer<List<ProfileSummary>> && !pc.isCompleted) {
-        pc.completeError(const ProfileListException('link.lost'));
-      }
+      _failList(p.ref, 'link.lost');
     }
     _pending.clear();
+    _execResume = null;
     for (final r in _rooms.values) {
       final f = r.follow;
       if (f != null && f.active) f.linkLost = true;
@@ -416,16 +415,72 @@ class RoomRepository extends ChangeNotifier {
 
   final Set<Timer> _timers = {};
 
-  /// 아직 답이 없는 `profile.list` 를 모두 [code] 로 끝낸다.
+  /// 마지막으로 받은 `exec.profile.list` 의 프로필별 "이어서 시작" 가능 여부(`resume` 이고 사용
+  /// 가능). 아직 받지 못했으면 null. 연결이 끊기면 비운다.
+  Map<String, bool>? _execResume;
+
+  /// [profileId] 프로필이 "이어서 시작"을 지원하는지. 목록을 받지 못했거나 목록에 없으면 null.
+  bool? execProfileResume(String profileId) => _execResume?[profileId];
+
+  /// 목록 요청(`profile.list`·`exec.profile.list`)의 대기를 [code] 로 끝낸다.
+  void _failList(Object? ref, String code) {
+    if (ref is Completer<List<ProfileSummary>> && !ref.isCompleted) {
+      ref.completeError(ProfileListException(code));
+    } else if (ref is Completer<AiExecProfileList?> && !ref.isCompleted) {
+      ref.completeError(ProfileListException(code));
+    }
+  }
+
+  /// 아직 답이 없는 목록 요청을 모두 [code] 로 끝낸다.
   void _failProfileLists(String code) {
     _pending.removeWhere((_, p) {
-      final pc = p.ref;
-      if (p.type != MessageTypes.profileList) return false;
-      if (pc is Completer<List<ProfileSummary>> && !pc.isCompleted) {
-        pc.completeError(ProfileListException(code));
+      if (p.type != MessageTypes.profileList &&
+          p.type != MessageTypes.execProfileList) {
+        return false;
       }
+      _failList(p.ref, code);
       return true;
     });
+  }
+
+  /// PC 에 등록된 AI 실행 프로필 목록(`exec.profile.list`, §11.3). `hello` 에 `ai.v1` 이 없거나
+  /// 답이 `proto.not_implemented` 이면 `null`(이 Bridge 는 목록을 주지 않는다). 권한 오류 등은
+  /// [ProfileListException], 연결이 끊기면 `link.lost`, [profileListTimeout] 안에 답이 없으면
+  /// `timeout`.
+  Future<AiExecProfileList?> listExecProfiles() {
+    final s = _session;
+    if (s != null && link == LinkState.online && !s.hello.supportsAi) {
+      return Future.value(null);
+    }
+    final done = Completer<AiExecProfileList?>();
+    final String crid;
+    try {
+      crid = _sendTracked(
+        Envelope.command(
+          type: MessageTypes.execProfileList,
+          payload: AiExecProfileList.requestPayload,
+        ),
+        _Pending(MessageTypes.execProfileList, null, done),
+      );
+    } on StateError catch (e) {
+      done.completeError(e);
+      return done.future;
+    }
+    late final Timer timer;
+    timer = Timer(profileListTimeout, () {
+      _timers.remove(timer);
+      if (done.isCompleted) return;
+      if (identical(_pending[crid]?.ref, done)) _pending.remove(crid);
+      done.completeError(const ProfileListException('timeout'));
+    });
+    _timers.add(timer);
+    void stop([Object? _, Object? _]) {
+      timer.cancel();
+      _timers.remove(timer);
+    }
+
+    unawaited(done.future.then<void>(stop, onError: stop));
+    return done.future;
   }
 
   /// 원격 세션 연결을 시작한다.
@@ -821,6 +876,19 @@ class RoomRepository extends ChangeNotifier {
         _onRoomPayload(payload, crid);
       case AiServerEvent():
         ai.handle(ev);
+      case ExecProfileListEvent(:final list):
+        final pending = crid == null ? null : _pending[crid];
+        final pc = pending?.ref;
+        if (pending?.type == MessageTypes.execProfileList &&
+            pc is Completer<AiExecProfileList?>) {
+          _pending.remove(crid);
+          if (!pc.isCompleted) {
+            _execResume = {
+              for (final x in list.items) x.profileId: x.resume && x.usable,
+            };
+            pc.complete(list);
+          }
+        }
       case MalformedAiPersistedEvent():
         // replay 의 한 줄이면 건너뛴다. live 면 해석할 수 없는 프레임이므로 연결을 닫는다.
         if (!ai.handleMalformed(ev)) {
@@ -845,9 +913,15 @@ class RoomRepository extends ChangeNotifier {
     final r = p.roomId == null ? null : _rooms[p.roomId];
     switch (p.type) {
       case MessageTypes.profileList:
+        _failList(p.ref, code);
+      case MessageTypes.execProfileList:
         final pc = p.ref;
-        if (pc is Completer<List<ProfileSummary>> && !pc.isCompleted) {
-          pc.completeError(ProfileListException(code));
+        if (code == 'proto.not_implemented' &&
+            pc is Completer<AiExecProfileList?> &&
+            !pc.isCompleted) {
+          pc.complete(null);
+        } else {
+          _failList(pc, code);
         }
       case MessageTypes.roomCreate:
         createError = code;

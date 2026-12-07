@@ -1,3 +1,4 @@
+import 'ai_exec_profiles.dart';
 import 'ai_rooms.dart';
 import 'approval.dart';
 import 'envelope.dart';
@@ -70,9 +71,19 @@ sealed class IncomingEvent {
         e,
         RoomListResult.fromEnvelope(e),
       ),
+      MessageTypes.execProfileListResult => ExecProfileListEvent(
+        e,
+        AiExecProfileList.fromPayload(e.payload),
+      ),
       _ => UnmodeledServerEvent(e),
     };
   }
+}
+
+/// `exec.profile.list.result` (PROTOCOL.md §11.2). 요청 기기에만, seq 없음.
+class ExecProfileListEvent extends IncomingEvent {
+  const ExecProfileListEvent(super.envelope, this.list);
+  final AiExecProfileList list;
 }
 
 class ApprovalRequestEvent extends IncomingEvent {

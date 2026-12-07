@@ -12,6 +12,7 @@ import 'package:agettalk/ui/ai_text.dart';
 import 'package:agettalk/ui/layout/duo_layout.dart';
 import 'package:agettalk/ui/privacy.dart';
 import 'package:agettalk/ui/room_text.dart' show errorLabel;
+import 'package:agettalk/ui/screens/ai_exec_profile_loader.dart';
 import 'package:agettalk/ui/screens/ai_room_create_screen.dart';
 import 'package:agettalk/ui/screens/ai_room_screen.dart';
 import 'package:agettalk/ui/screens/room_list_screen.dart';
@@ -562,6 +563,8 @@ void main() {
     await t.tap(find.byKey(const ValueKey('ai-restart')));
     await flush(t);
     expect(h.bridge.payload(h.bridge.last('room.start'))['resume'], isFalse);
+    // 끝난 방을 보이면 프로필 목록을 한 번 묻는다. 끝내 둔다(시간 제한 타이머가 남지 않게).
+    await h.live(t, 'error', {'code': 'perm.denied', 'message': 'x'}, crid: h.bridge.crid(h.bridge.last('exec.profile.list')));
     await t.pumpWidget(const SizedBox());
 
     // 문구 파일(SEC-ISO-LABEL): AI 화면·위젯 소스에 금지어 0건.
@@ -780,6 +783,173 @@ void main() {
     await t.pump(const Duration(milliseconds: 300));
     expect(find.byType(AiRoomCreateScreen), findsOneWidget);
     await t.pumpWidget(const SizedBox());
+  });
+
+  group('exec profile list wiring', () {
+    Map<String, Object?> profile(String id, {String state = 'approved', bool resume = true, List<Object?>? slots}) => {
+      'profileId': id,
+      'name': 'Claude $id',
+      'state': state,
+      'shell': false,
+      'access': 'workdir',
+      'partialCheck': false,
+      'signAllow': false,
+      'detectors': 'basic',
+      'readiness': 'user_confirm',
+      'resume': resume,
+      'cwdSlots': slots ?? [
+        {'index': 0},
+      ],
+    };
+
+    Future<void> answer(WidgetTester t, AiUi h, List<Map<String, Object?>> items) async {
+      h.bridge.event(
+        'exec.profile.list.result',
+        {'v': 1, 'items': items, 'truncated': false},
+        crid: h.bridge.crid(h.bridge.last('exec.profile.list')),
+      );
+      await flush(t);
+    }
+
+    Future<void> fail(WidgetTester t, AiUi h, String code) async {
+      h.bridge.event(
+        'error',
+        {'code': code, 'message': code},
+        crid: h.bridge.crid(h.bridge.last('exec.profile.list')),
+      );
+      await flush(t);
+    }
+
+    Future<AiUi> openCreate(WidgetTester t) async {
+      phone(t);
+      final h = AiUi();
+      await h.online(t);
+      await t.pumpWidget(
+        h.app(AiRoomCreateScreen(repo: h.repo, loadProfiles: execProfileLoader((r) => r.listExecProfiles()))),
+      );
+      await flush(t);
+      return h;
+    }
+
+    testWidgets('create screen: usable profiles only, folder count and titles from the server, cwdIndex sent', (t) async {
+      final h = await openCreate(t);
+      expect(h.bridge.payload(h.bridge.last('exec.profile.list')), isEmpty);
+      await answer(t, h, [
+        profile(
+          'exec-1',
+          slots: [
+            {'index': 0, 'label': 'a\u202ePI\n'},
+            {'index': 1},
+          ],
+        ),
+        profile('exec-2', state: 'needs_reapproval'),
+      ]);
+      expect(find.byKey(const ValueKey('ai-profile-0')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-profile-1')), findsNothing);
+      await t.tap(find.byKey(const ValueKey('ai-profile-0')));
+      await t.pump();
+      expect(find.text('aPI'), findsOneWidget);
+      expect(find.text('폴더 2'), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-cwd-1')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-cwd-2')), findsNothing);
+      await t.tap(find.byKey(const ValueKey('ai-cwd-1')));
+      await t.pump();
+      await t.enterText(find.byKey(const ValueKey('ai-create-name')), '작업');
+      await t.tap(find.byKey(const ValueKey('ai-create-submit')));
+      await flush(t);
+      expect(h.bridge.payload(h.bridge.last('room.create')), {'profileId': 'exec-1', 'name': '작업', 'cwdIndex': 1});
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('create screen: proto.not_implemented -> "이 Bridge는 ...", a denied list -> "받지 못했습니다"', (t) async {
+      final h = await openCreate(t);
+      await fail(t, h, 'proto.not_implemented');
+      expect(find.byKey(const ValueKey('ai-profiles-unavailable')), findsOneWidget);
+      expect(find.textContaining('이 Bridge는'), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+      final g = await openCreate(t);
+      await fail(t, g, 'perm.denied');
+      expect(find.textContaining('받지 못했습니다'), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('room list: the AI create flow asks the Bridge for the exec profiles', (t) async {
+      phone(t);
+      final h = AiUi();
+      await h.online(t);
+      await t.pumpWidget(h.app(RoomListScreen(repo: h.repo)));
+      await t.pump(const Duration(milliseconds: 300));
+      await t.tap(find.byKey(const ValueKey('room-create')));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 500));
+      await t.tap(find.byKey(const ValueKey('create-kind-ai')));
+      await t.pump(const Duration(milliseconds: 50));
+      await t.pump(const Duration(milliseconds: 300));
+      expect(h.bridge.ofType('exec.profile.list'), hasLength(1));
+      await answer(t, h, [profile('exec-1')]);
+      expect(find.byKey(const ValueKey('ai-profile-0')), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    test('aiCanResume: only an ended or interrupted room whose profile is known to resume', () {
+      for (final phase in AiPhase.values) {
+        final endedOrInterrupted = phase == AiPhase.ended || phase == AiPhase.interrupted;
+        expect(aiCanResume(phase, true), endedOrInterrupted, reason: '$phase');
+        expect(aiCanResume(phase, false), isFalse, reason: '$phase');
+        expect(aiCanResume(phase, null), isFalse, reason: '$phase');
+      }
+    });
+
+    Future<AiUi> openRoom(WidgetTester t, String phase) async {
+      phone(t);
+      final h = AiUi();
+      await h.online(t, aiState(phase: phase));
+      await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room)));
+      await flush(t);
+      return h;
+    }
+
+    testWidgets('resume button: shown for an ended room when the profile resumes, sends resume: true', (t) async {
+      final h = await openRoom(t, 'ended');
+      await answer(t, h, [profile(devAiProfileId)]);
+      expect(find.byKey(const ValueKey('ai-resume')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-restart')), findsOneWidget);
+      await t.tap(find.byKey(const ValueKey('ai-resume')));
+      await flush(t);
+      expect(h.bridge.payload(h.bridge.last('room.start')), {'roomId': room, 'resume': true});
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('resume button: interrupted too; hidden when resume is false, the profile is missing or the list failed', (t) async {
+      final a = await openRoom(t, 'interrupted');
+      await answer(t, a, [profile(devAiProfileId)]);
+      expect(find.byKey(const ValueKey('ai-resume')), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+
+      final b = await openRoom(t, 'ended');
+      await answer(t, b, [profile(devAiProfileId, resume: false)]);
+      expect(find.byKey(const ValueKey('ai-resume')), findsNothing);
+      expect(find.byKey(const ValueKey('ai-restart')), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+
+      final c = await openRoom(t, 'ended');
+      await answer(t, c, [profile('exec-other')]);
+      expect(find.byKey(const ValueKey('ai-resume')), findsNothing);
+      await t.pumpWidget(const SizedBox());
+
+      final d = await openRoom(t, 'ended');
+      await fail(t, d, 'perm.denied');
+      expect(find.byKey(const ValueKey('ai-resume')), findsNothing);
+      expect(find.byKey(const ValueKey('ai-restart')), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('resume button: a running room neither shows it nor asks for the list', (t) async {
+      final h = await openRoom(t, 'active');
+      expect(h.bridge.ofType('exec.profile.list'), isEmpty);
+      expect(find.byKey(const ValueKey('ai-resume')), findsNothing);
+      await t.pumpWidget(const SizedBox());
+    });
   });
 
   group('S11 review fixes', () {

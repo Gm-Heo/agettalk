@@ -7,10 +7,9 @@
 /// 3. 실패는 코드(`exec.*`, `rate.limited`, `room.limit` 등)를 사람 말로 보인다. 실패한 방은 남지
 ///    않는다.
 ///
-/// 실행 프로필 목록: 지금 프로토콜에는 휴대폰이 실행 프로필(이름·작업 폴더 이름)을 받는 메시지가
-/// 없다(`profile.list` 는 SSH·DB 접속 프로필만). 그래서 기본 [defaultAiProfiles] 는 실제 Bridge 에서
-/// `null`(받을 수 없음)이고, 개발용 가짜 Bridge 에서만 그 프로필을 준다. 서버가 목록을 주게 되면
-/// [AiProfileLoader] 만 바꾸면 된다.
+/// 실행 프로필 목록: `exec.profile.list`(§11.3) 로 받는다(`execProfileLoader`, 방 목록 화면이 넘긴다).
+/// 기본 [defaultAiProfiles] 는 실제 Bridge 에서 `null`(받을 수 없음)이고, 개발용 가짜 Bridge 에서만
+/// 그 프로필을 준다.
 library;
 
 import 'dart:async';
@@ -31,26 +30,42 @@ import '../widgets/terminal_screen_view.dart';
 import '../widgets/ui_kit.dart';
 import 'ai_room_screen.dart';
 
-/// 휴대폰에 보일 실행 프로필 하나. [cwdLabels] 는 작업 폴더 번호(0부터)마다의 표시 이름이며 비어
-/// 있으면 번호만 고른다.
+/// 휴대폰에 보일 실행 프로필 하나. [cwdLabels] 는 작업 폴더 번호(0부터)마다의 보조 설명이며 비어
+/// 있으면 번호만 고른다. [cwdCount] 는 고를 수 있는 작업 폴더 개수(서버가 준 값); null 이면
+/// [cwdLabels] 길이, 그것도 비면 [kAiCwdChoices]. [cwdTitles] 는 번호마다 서버가 준 폴더 이름(정제된
+/// 한 줄, 없으면 null → "폴더 N").
 class AiProfileChoice {
   const AiProfileChoice({
     required this.profileId,
     required this.name,
     this.cwdLabels = const [],
     this.shell = false,
+    this.cwdCount,
+    this.cwdTitles = const [],
   });
 
   final String profileId;
   final String name;
   final List<String> cwdLabels;
   final bool shell;
+  final int? cwdCount;
+  final List<String?> cwdTitles;
+
+  /// 화면에 그릴 작업 폴더 개수(1..[kAiCwdChoices]).
+  int get cwdChoices =>
+      (cwdCount ?? (cwdLabels.isEmpty ? kAiCwdChoices : cwdLabels.length)).clamp(1, kAiCwdChoices);
+
+  /// 번호 [i] 의 제목: 서버가 준 이름, 없으면 "폴더 N".
+  String cwdTitle(int i) {
+    final t = i < cwdTitles.length ? cwdTitles[i] : null;
+    return t == null || t.isEmpty ? '폴더 ${i + 1}' : t;
+  }
 }
 
 /// 실행 프로필 목록을 읽는다. null 이면 이 Bridge 에서 목록을 받을 수 없다.
 typedef AiProfileLoader = Future<List<AiProfileChoice>?> Function(RoomRepository repo);
 
-/// 기본 목록: 개발용 가짜 Bridge 만 프로필을 준다(실제 Bridge 는 아직 목록 메시지가 없다).
+/// 기본 목록: 개발용 가짜 Bridge 만 프로필을 준다(실제 Bridge 는 `execProfileLoader` 를 쓴다).
 Future<List<AiProfileChoice>?> defaultAiProfiles(RoomRepository repo) async => repo.isDevFake
     ? const [
         AiProfileChoice(
@@ -196,9 +211,7 @@ class _AiRoomCreateScreenState extends State<AiRoomCreateScreen> {
         final list = snap.data;
         final unsupported = !loading && list == null;
         final picked = list?.where((x) => x.profileId == _picked).firstOrNull;
-        final cwdCount = picked == null
-            ? 0
-            : (picked.cwdLabels.isEmpty ? kAiCwdChoices : picked.cwdLabels.length.clamp(1, kAiCwdChoices));
+        final cwdCount = picked?.cwdChoices ?? 0;
         return ListView(
           padding: const EdgeInsets.fromLTRB(Space.x5, Space.x2, Space.x5, Space.x6),
           children: [
@@ -280,7 +293,11 @@ class _AiRoomCreateScreenState extends State<AiRoomCreateScreen> {
                         value: i,
                         dense: true,
                         contentPadding: EdgeInsets.zero,
-                        title: Text('폴더 ${i + 1}', style: AppFonts.monoStyle(fontSize: 13, color: p.text)),
+                        title: PlainRemoteText(
+                          picked.cwdTitle(i),
+                          maxLines: 1,
+                          style: AppFonts.monoStyle(fontSize: 13, color: p.text),
+                        ),
                         subtitle: i < picked.cwdLabels.length
                             ? PlainRemoteText(
                                 picked.cwdLabels[i],

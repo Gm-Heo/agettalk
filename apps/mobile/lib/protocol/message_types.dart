@@ -71,6 +71,7 @@ abstract final class MessageTypes {
   static const String messageKey = 'message.key';
   static const String roomResize = 'room.resize';
   static const String historyPage = 'history.page';
+  static const String execProfileList = 'exec.profile.list';
 
   // 서버 → 클라이언트, AI 방 (§11.2, §11.4).
   static const String messageAccepted = 'message.accepted';
@@ -86,6 +87,7 @@ abstract final class MessageTypes {
   static const String historyUnavailable = 'history.unavailable';
   static const String historyPageResult = 'history.page.result';
   static const String syncGap = 'sync.gap';
+  static const String execProfileListResult = 'exec.profile.list.result';
 
   /// §10.2 의 13개 type (Rust `bridge_protocol::ROOM_COMMAND_TYPES` 와 같다).
   static const Set<String> roomCommands = {
@@ -121,6 +123,7 @@ abstract final class MessageTypes {
     messageKey,
     roomResize,
     historyPage,
+    execProfileList,
   };
 
   static const Set<String> serverToClient = {
@@ -169,5 +172,6 @@ abstract final class MessageTypes {
     historyUnavailable,
     historyPageResult,
     syncGap,
+    execProfileListResult,
   };
 }

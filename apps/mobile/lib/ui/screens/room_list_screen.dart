@@ -22,6 +22,7 @@ import '../widgets/dev_fake_banner.dart';
 import '../widgets/profile_picker.dart';
 import '../widgets/safe_cli_text.dart';
 import '../widgets/ui_kit.dart';
+import 'ai_exec_profile_loader.dart';
 import 'ai_room_create_screen.dart';
 import 'ai_room_screen.dart';
 import 'bridge_list_screen.dart' show linkLabel, linkTone;
@@ -32,8 +33,11 @@ class RoomListScreen extends StatefulWidget {
     super.key,
     required this.repo,
     this.loadProfiles = repositoryProfiles,
-    this.loadAiProfiles = defaultAiProfiles,
+    this.loadAiProfiles = _repoExecProfiles,
   });
+
+  static Future<List<AiProfileChoice>?> _repoExecProfiles(RoomRepository repo) =>
+      execProfileLoader((r) => r.listExecProfiles())(repo);
 
   final RoomRepository repo;
   final ProfileLoader loadProfiles;

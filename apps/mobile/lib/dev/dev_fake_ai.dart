@@ -134,6 +134,29 @@ class DevFakeAi {
   /// AI 방 명령이면 처리하고 true.
   bool handle(String type, Map<String, Object?> p, String? crid) {
     switch (type) {
+      case 'exec.profile.list':
+        // 요청 기기에만, seq 없음(§11.2). 경로·실행 파일은 보내지 않는다.
+        _live('exec.profile.list.result', {
+          'v': 1,
+          'items': [
+            {
+              'profileId': devAiProfileId,
+              'name': devAiProfileName,
+              'state': 'approved',
+              'shell': false,
+              'access': 'workdir',
+              'partialCheck': false,
+              'signAllow': false,
+              'detectors': 'basic',
+              'readiness': 'user_confirm',
+              'resume': true,
+              'cwdSlots': [
+                {'index': 0, 'label': 'dev'},
+              ],
+            },
+          ],
+          'truncated': false,
+        }, crid: crid);
       case 'sync.request':
         _sync(p['afterSequence']! as int, p['historyEpoch'] as String?, crid);
       // 실행 프로필(`exec-…`)이면 AI 방. 서버도 프로필 종류로 나눈다.

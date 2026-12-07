@@ -88,7 +88,10 @@ void main() {
   test('a folder is an index only: a path or name field is refused', () {
     for (final slot in [
       {'index': 0, 'path': r'C:\Users\alice\proj'},
-      {'index': 0, 'label': 'proj'},
+      {'index': 0, 'label': 'x', 'path': 'y'},
+      {'index': 0, 'label': null},
+      {'index': 0, 'label': ''},
+      {'index': 0, 'label': 5},
       {'index': 0, 'name': 'alice'},
       {'path': r'C:\Users\alice'},
     ]) {
@@ -241,5 +244,60 @@ void main() {
     expect(c.single.profileId, 'exec-1');
     expect(c.single.shell, isTrue);
     expect(c.single.cwdLabels, List.filled(3, aiCwdSlotCaption));
+  });
+
+  test('a folder label is optional text up to 64 bytes', () {
+    final l = parse(
+      result([
+        withField(item(slots: 3), 'cwdSlots', [
+          {'index': 0, 'label': 'api'},
+          {'index': 1},
+          {'index': 2, 'label': '한' * 21},
+        ]),
+      ]),
+    );
+    expect(l.items.single.cwdLabels, ['api', null, '한' * 21]);
+    expect(l.items.single.cwdCount, 3);
+    expect(parse(result([item()])).items.single.cwdLabels, [null, null]);
+    expect(
+      () => parse(
+        result([
+          withField(item(), 'cwdSlots', [
+            {'index': 0, 'label': 'x' * 65},
+          ]),
+        ]),
+      ),
+      throwsProto(ProtocolErrorCodes.tooLarge),
+    );
+    expect(
+      parse(
+        result([
+          withField(item(), 'cwdSlots', [
+            {'index': 0, 'label': 'x' * 64},
+            {'index': 1},
+          ]),
+        ]),
+      ).items.single.cwdLabels.first,
+      hasLength(64),
+    );
+  });
+
+  test('choices carry cwdCount and sanitized folder titles', () {
+    final c = aiProfileChoicesFrom(
+      parse(
+        result([
+          withField(item(slots: 3), 'cwdSlots', [
+            {'index': 0, 'label': 'a\u202eb\nc'},
+            {'index': 1},
+            {'index': 2, 'label': '​'},
+          ]),
+        ]),
+      ),
+    ).single;
+    expect(c.cwdCount, 3);
+    expect(c.cwdChoices, 3);
+    expect(c.cwdTitle(0), 'abc');
+    expect(c.cwdTitle(1), '폴더 2');
+    expect(c.cwdTitle(2), '폴더 3');
   });
 }
