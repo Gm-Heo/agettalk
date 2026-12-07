@@ -845,6 +845,9 @@ pub struct Loaded {
     /// The network settings (schema 4). The defaults (same-network access off) for a new or
     /// upgraded store.
     pub network: crate::network::NetworkSettings,
+    /// The execution profiles of AI rooms (schema 5), by profile id. Empty for a new or
+    /// upgraded store.
+    pub exec_profiles: crate::exec_profiles::ExecProfiles,
 }
 
 pub(crate) struct Store {
@@ -1079,6 +1082,7 @@ impl Store {
             emergency_locked: store.current.state.emergency_locked,
             rooms: store.current.state.rooms.clone(),
             network: store.current.state.network.clone(),
+            exec_profiles: store.current.state.exec_profiles.clone(),
         };
         Ok((store, loaded))
     }
@@ -1438,20 +1442,7 @@ impl Store {
     pub fn save_rooms(&mut self, ops: Vec<crate::rooms::RoomsOp>) -> Result<(), StoreError> {
         self.ready()?;
         let mut next = self.current.state.clone();
-        // An approval key only for a registered device that is not revoked: a revocation that
-        // was committed first must not get its keys back.
-        let active = |id: &str| next.devices.get(id).is_some_and(|d| d.revoked_at.is_none());
-        let keys_ok = ops.iter().all(|op| match op {
-            crate::rooms::RoomsOp::Put(crate::rooms::RoomsRecord::ApprovalKey(k)) => {
-                active(&k.device_id)
-            }
-            _ => true,
-        });
-        if !keys_ok {
-            return Err(StoreError::Refused(
-                "an approval key of a revoked or unknown device",
-            ));
-        }
+        rooms_ops_allowed(&next, &ops)?;
         next.rooms.apply(ops).map_err(StoreError::Refused)?;
         if next == self.current.state {
             return Ok(());
@@ -1469,20 +1460,84 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.ready()?;
         let mut next = self.current.state.clone();
-        let active = |id: &str| next.devices.get(id).is_some_and(|d| d.revoked_at.is_none());
-        let keys_ok = ops.iter().all(|op| match op {
-            crate::rooms::RoomsOp::Put(crate::rooms::RoomsRecord::ApprovalKey(k)) => {
-                active(&k.device_id)
-            }
-            _ => true,
-        });
-        if !keys_ok {
-            return Err(StoreError::Refused(
-                "an approval key of a revoked or unknown device",
-            ));
-        }
+        rooms_ops_allowed(&next, &ops)?;
         next.rooms.apply(ops).map_err(StoreError::Refused)?;
         self.commit_note(next, note)
+    }
+
+    // -------------------------------------------------------------- execution profiles (schema 5)
+
+    fn exec_profiles_supported(&self) -> Result<(), StoreError> {
+        if (self.schema.len() as u32) < db::AI_ROOMS_SINCE {
+            return Err(StoreError::Refused("execution profiles need schema 5"));
+        }
+        Ok(())
+    }
+
+    /// Register a new execution profile, with one audit entry (`execProfileCreated`) in the same
+    /// commit. `Refused` (nothing written) for a malformed record, an id that an execution or a
+    /// connection profile already has, or one active profile more than
+    /// [`crate::exec_profiles::MAX_EXEC_PROFILES`].
+    pub fn create_exec_profile(
+        &mut self,
+        record: crate::exec_profiles::ExecProfileRecord,
+        note: AuditNote,
+    ) -> Result<(), StoreError> {
+        self.ready()?;
+        self.exec_profiles_supported()?;
+        let mut next = self.current.state.clone();
+        let in_use = next.rooms.profiles.contains_key(&record.profile_id);
+        crate::exec_profiles::create(&mut next.exec_profiles, record, in_use)
+            .map_err(StoreError::Refused)?;
+        self.commit_note(next, note)
+    }
+
+    /// Replace a profile that is not disabled (content, state and digest), if its digest is still
+    /// `expected_digest`, with one audit entry (`execProfileUpdated` or, for a reapproval,
+    /// `execProfileApproved`) in the same commit. `Refused` (nothing written) otherwise.
+    pub fn update_exec_profile(
+        &mut self,
+        expected_digest: [u8; 32],
+        record: crate::exec_profiles::ExecProfileRecord,
+        note: AuditNote,
+    ) -> Result<(), StoreError> {
+        self.ready()?;
+        self.exec_profiles_supported()?;
+        let mut next = self.current.state.clone();
+        crate::exec_profiles::update(&mut next.exec_profiles, &expected_digest, record)
+            .map_err(StoreError::Refused)?;
+        self.commit_note(next, note)
+    }
+
+    /// Set the state of a profile whose digest is still `expected_digest` (`approved`,
+    /// `needs_reapproval` with its reasons, or the final `disabled`), with one audit entry in the
+    /// same commit. Disabling a disabled profile again writes only the entry. `Refused` (nothing
+    /// written) otherwise.
+    pub fn set_exec_profile_state(
+        &mut self,
+        id: &str,
+        expected_digest: [u8; 32],
+        state: crate::exec_profiles::ExecStateRecord,
+        reasons: Vec<String>,
+        note: AuditNote,
+    ) -> Result<(), StoreError> {
+        self.ready()?;
+        self.exec_profiles_supported()?;
+        let mut next = self.current.state.clone();
+        crate::exec_profiles::set_state(
+            &mut next.exec_profiles,
+            id,
+            &expected_digest,
+            state,
+            reasons,
+        )
+        .map_err(StoreError::Refused)?;
+        self.commit_note(next, note)
+    }
+
+    /// Every execution profile, as last committed.
+    pub fn exec_profiles(&self) -> crate::exec_profiles::ExecProfiles {
+        self.current.state.exec_profiles.clone()
     }
 
     /// One audit entry with a `detail` and no other change (S5-2: a remote connect, a command
@@ -1615,6 +1670,37 @@ fn not_open() -> StoreCause {
     StoreCause::temporary("the database is not open")
 }
 
+/// What [`Store::save_rooms`] checks against the rest of the state before it applies `ops`.
+fn rooms_ops_allowed(state: &State, ops: &[crate::rooms::RoomsOp]) -> Result<(), StoreError> {
+    use crate::rooms::{RoomsOp, RoomsRecord};
+    // An approval key only for a registered device that is not revoked: a revocation that was
+    // committed first must not get its keys back.
+    let active = |id: &str| {
+        state
+            .devices
+            .get(id)
+            .is_some_and(|d| d.revoked_at.is_none())
+    };
+    let keys_ok = ops.iter().all(|op| match op {
+        RoomsOp::Put(RoomsRecord::ApprovalKey(k)) => active(&k.device_id),
+        _ => true,
+    });
+    if !keys_ok {
+        return Err(StoreError::Refused(
+            "an approval key of a revoked or unknown device",
+        ));
+    }
+    // Connection and execution profiles share one id space (ai-cli-rooms.md §2.5).
+    let ids_ok = ops.iter().all(|op| match op {
+        RoomsOp::Put(RoomsRecord::Profile(p)) => !state.exec_profiles.contains_key(&p.profile_id),
+        _ => true,
+    });
+    if !ids_ok {
+        return Err(StoreError::Refused("the profile id is already in use"));
+    }
+    Ok(())
+}
+
 pub(crate) fn replace_anchor(
     dir: &Path,
     sealer: &Sealer,
@@ -1679,6 +1765,7 @@ pub(crate) fn create_store(opts: &StoreOptions, schema: &[Step]) -> Result<(), O
             },
             rooms: Default::default(),
             network: Default::default(),
+            exec_profiles: Default::default(),
         },
     )?;
     conn.close().map_err(|(_, e)| DbError::from(e))?;

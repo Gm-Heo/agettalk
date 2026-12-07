@@ -1397,6 +1397,9 @@ pub fn room_record(room: &Room, acl: &RoomAcl) -> RoomRecord {
                 )
             })
             .collect(),
+        // SSH/DB rooms have no working folder; AI rooms (S6) set both.
+        cwd_index: None,
+        cwd_canonical: None,
     }
 }
 

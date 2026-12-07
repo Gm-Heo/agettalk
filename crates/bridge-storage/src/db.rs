@@ -28,9 +28,11 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::exec_profiles::{ExecProfileRecord, ExecProfiles};
 use crate::network::NetworkSettings;
 use crate::rooms::{
-    ApprovalKeyRecord, HostKeyRecord, ProfileRecord, RoomRecord, RoomsRecords, SshKeyRecord,
+    ApprovalKeyRecord, HostKeyRecord, ProfileRecord, RoomRecord, RoomRowV3, RoomsRecords,
+    SshKeyRecord,
 };
 use crate::seal::{KEY_LEN, SealError, Sealer};
 
@@ -107,7 +109,18 @@ pub(crate) const V3: Step = &[
 /// refuses a schema 4 store (`Newer`).
 pub(crate) const V4: Step = &[];
 
-pub(crate) const SCHEMA: &[Step] = &[V1, V2, V3, V4];
+/// Schema 5: AI CLI rooms (`ai-cli-rooms.md` §5.1). The execution profiles
+/// (`exec_profiles.rs`), as sealed records in a table of their own, covered by the root like
+/// connection profiles; and every room record has `cwd_index` and `cwd_canonical` (values for an
+/// AI room, `null` for any other). The migration creates the table and re-seals every record, so
+/// it writes both fields as `null` for every room made before. A schema 4 build refuses a
+/// schema 5 store (`Newer`); this can't be undone, so a downgrade needs the release note.
+pub(crate) const V5: Step = &[(
+    "exec_profile",
+    "CREATE TABLE exec_profile (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+)];
+
+pub(crate) const SCHEMA: &[Step] = &[V1, V2, V3, V4, V5];
 
 /// The first schema version whose device records have `device_spki_fingerprint`.
 const DEVICE_FINGERPRINT_SINCE: u32 = 2;
@@ -115,6 +128,8 @@ const DEVICE_FINGERPRINT_SINCE: u32 = 2;
 const ROOMS_SINCE: u32 = 3;
 /// The first schema version with the network settings record.
 const NETWORK_SINCE: u32 = 4;
+/// The first schema version with execution profiles and AI rooms.
+pub(crate) const AI_ROOMS_SINCE: u32 = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DbError {
@@ -184,6 +199,8 @@ pub(crate) struct State {
     pub rooms: RoomsRecords,
     /// The defaults before schema 4.
     pub network: NetworkSettings,
+    /// Empty before schema 5.
+    pub exec_profiles: ExecProfiles,
 }
 
 /// A device record of schema 1, which has no key fingerprint.
@@ -353,6 +370,33 @@ pub enum AuditEvent {
     /// An SSH/DB room was deleted, by its creator (`room.delete`) or on the PC. `detail`: room
     /// id, and `by=pc` for the PC. Written in the same commit as the removal.
     RoomDeleted,
+    // AI CLI rooms (schema 5, `ai-cli-rooms.md` §5.1). Never a message, an output, a path, an
+    // argument, an environment value, nor a digest of any of them: ids, codes and fixed words.
+    /// The PC owner registered an execution profile. `detail`: profile id, class.
+    ExecProfileCreated,
+    /// The PC owner changed an execution profile. `detail`: profile id, and the confirmed
+    /// loosening codes (`bridge_rooms::exec_profile::ExecLoosening::as_str`).
+    ExecProfileUpdated,
+    /// The PC owner approved an execution profile again. `detail`: profile id.
+    ExecProfileApproved,
+    /// The PC owner disabled an execution profile. `detail`: profile id.
+    ExecProfileDisabled,
+    /// The identity check before or after a start found a difference: the profile needs the PC
+    /// again, and a started process was killed before any input. `detail`: profile id, room id
+    /// if any, and the reason codes (`ReapprovalReason::as_str`).
+    ExecIdentityMismatch,
+    /// A phone made an AI room (written in the commit of the room record). `detail`: room id,
+    /// profile id, `cwd=<index>`.
+    AiRoomCreated,
+    /// An AI room's process started. `detail`: room id, generation, `resume=0|1`.
+    AiRoomStarted,
+    /// An AI room's process ended. `detail`: room id, generation, reason code, exit code if any.
+    AiRoomEnded,
+    /// A device took the control lease of an AI room from another one. `detail`: room id and
+    /// the previous holder's device id.
+    LeaseTakeover,
+    /// An answer to a CLI prompt of an AI room. `detail`: [`ai_approval_detail`] only.
+    AiApproval,
 }
 
 /// Longest audit `detail` (printable ASCII only, see [`check_audit_detail`]).
@@ -361,6 +405,26 @@ pub const MAX_AUDIT_DETAIL: usize = 512;
 /// A `detail` is short, printable ASCII: ids, codes and fixed words. Never free text.
 pub fn check_audit_detail(detail: &str) -> bool {
     detail.len() <= MAX_AUDIT_DETAIL && detail.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
+/// Longest value in [`ai_approval_detail`].
+const MAX_AI_APPROVAL_VALUE: usize = 128;
+
+/// The `detail` of [`AuditEvent::AiApproval`]: `request=<requestId> option=<optionId>
+/// result=<state>`. Each value is an id or a fixed word: 1 to 128 of `A-Z a-z 0-9 . _ : -`, so no
+/// prompt text, typed text or output can get in, and no value can look like another key. `None`
+/// for anything else; the caller must not write the entry with other text instead.
+pub fn ai_approval_detail(request_id: &str, option: &str, result: &str) -> Option<String> {
+    let ok = |v: &str| {
+        !v.is_empty()
+            && v.len() <= MAX_AI_APPROVAL_VALUE
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    };
+    [request_id, option, result]
+        .into_iter()
+        .all(ok)
+        .then(|| format!("request={request_id} option={option} result={result}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -448,10 +512,11 @@ pub(crate) enum Table {
     SshKey,
     ApprovalKey,
     Room,
+    ExecProfile,
 }
 
 impl Table {
-    const ALL: [Table; 7] = [
+    const ALL: [Table; 8] = [
         Table::Device,
         Table::State,
         Table::Profile,
@@ -459,6 +524,7 @@ impl Table {
         Table::SshKey,
         Table::ApprovalKey,
         Table::Room,
+        Table::ExecProfile,
     ];
 
     fn name(self) -> &'static str {
@@ -470,6 +536,7 @@ impl Table {
             Self::SshKey => "ssh_key",
             Self::ApprovalKey => "approval_key",
             Self::Room => "room",
+            Self::ExecProfile => "exec_profile",
         }
     }
 
@@ -480,6 +547,7 @@ impl Table {
             Self::Profile | Self::HostKey | Self::SshKey | Self::ApprovalKey | Self::Room => {
                 ROOMS_SINCE
             }
+            Self::ExecProfile => AI_ROOMS_SINCE,
         }
     }
 
@@ -493,14 +561,16 @@ impl Table {
             Self::SshKey => 5,
             Self::ApprovalKey => 6,
             Self::Room => 7,
+            Self::ExecProfile => 8,
         }
     }
 
     /// Records of these may be removed in a commit. Devices are revoked, never deleted, and every
-    /// state row is required.
+    /// state row is required. Execution profiles are disabled, never deleted, so an id is never
+    /// used again.
     fn removable(self) -> bool {
         match self {
-            Self::Device | Self::State => false,
+            Self::Device | Self::State | Self::ExecProfile => false,
             Self::Profile | Self::HostKey | Self::SshKey | Self::ApprovalKey | Self::Room => true,
         }
     }
@@ -528,6 +598,17 @@ fn room_record<T: DeserializeOwned>(
     well_formed: impl FnOnce(&T) -> bool,
 ) -> Result<T, DbError> {
     let r: T = from_json(body, what)?;
+    room_record_checked(r, id, what, row_id, well_formed)
+}
+
+/// Check that a decoded record is stored under the id its content gives, and well formed.
+fn room_record_checked<T>(
+    r: T,
+    id: &str,
+    what: &str,
+    row_id: impl FnOnce(&T) -> String,
+    well_formed: impl FnOnce(&T) -> bool,
+) -> Result<T, DbError> {
     if row_id(&r) != id {
         return Err(corrupt(format!(
             "a {what} record is stored under another id"
@@ -588,7 +669,23 @@ impl State {
             out.insert((Table::ApprovalKey, id.clone()), room_row(version, k)?);
         }
         for (id, room) in &r.rooms {
-            out.insert((Table::Room, id.clone()), room_row(version, room)?);
+            let body = if version >= AI_ROOMS_SINCE {
+                room_row(version, room)?
+            } else {
+                // A schema 3/4 store has no place for an AI room: refused, never dropped.
+                let old = room
+                    .before_ai()
+                    .ok_or(DbError::Encode("an AI room needs schema 5"))?;
+                room_row(version, &old)?
+            };
+            out.insert((Table::Room, id.clone()), body);
+        }
+        if version >= AI_ROOMS_SINCE {
+            for (id, p) in &self.exec_profiles {
+                out.insert((Table::ExecProfile, id.clone()), to_json(p)?);
+            }
+        } else if !self.exec_profiles.is_empty() {
+            return Err(DbError::Encode("execution profiles need schema 5"));
         }
         Ok(out)
     }
@@ -615,6 +712,7 @@ impl State {
         };
         let mut devices = BTreeMap::new();
         let mut rooms = RoomsRecords::default();
+        let mut exec_profiles = ExecProfiles::new();
         for ((table, id), body) in rows {
             match table {
                 Table::Device => {}
@@ -650,9 +748,30 @@ impl State {
                     continue;
                 }
                 Table::Room => {
-                    let r =
-                        room_record(&body, &id, "room", RoomRecord::row_id, |r| r.well_formed())?;
+                    // Strictly in the form of the store's schema: a schema 5 record must have
+                    // both AI room fields, an older one must have neither.
+                    let r = if version >= AI_ROOMS_SINCE {
+                        room_record(&body, &id, "room", RoomRecord::row_id, |r| r.well_formed())?
+                    } else {
+                        let old: RoomRowV3 = from_json(&body, "room")?;
+                        let r = old.into_record();
+                        room_record_checked(r, &id, "room", RoomRecord::row_id, |r| {
+                            r.well_formed()
+                        })?
+                    };
                     rooms.rooms.insert(id, r);
+                    continue;
+                }
+                // `load` reads this table only from schema 5 on.
+                Table::ExecProfile => {
+                    let r = room_record(
+                        &body,
+                        &id,
+                        "execution profile",
+                        ExecProfileRecord::row_id,
+                        |r| r.well_formed(),
+                    )?;
+                    exec_profiles.insert(id, r);
                     continue;
                 }
             }
@@ -687,6 +806,7 @@ impl State {
             },
             rooms,
             network,
+            exec_profiles,
         })
     }
 }
@@ -1625,8 +1745,9 @@ mod tests {
             },
             rooms: RoomsRecords::default(),
             network: NetworkSettings::default(),
+            exec_profiles: ExecProfiles::new(),
         };
-        for v in [2, 3, 4] {
+        for v in [2, 3, 4, 5] {
             let rows = state(Some(fp)).rows(v).unwrap();
             assert_eq!(State::from_rows(rows, v).unwrap(), state(Some(fp)), "{v}");
         }
@@ -1658,5 +1779,180 @@ mod tests {
         ));
         let rows = state(None).rows(1).unwrap();
         assert_eq!(State::from_rows(rows, 1).unwrap(), state(None));
+    }
+
+    fn base_state() -> State {
+        State {
+            identity: IdentityRow {
+                bridge_id: "b".into(),
+                server_spki: "s".into(),
+                device_ca_spki: "c".into(),
+                device_ca_cert: "x".into(),
+            },
+            devices: BTreeMap::new(),
+            emergency_locked: false,
+            update: UpdateState {
+                installed_version: Version(0, 1, 0),
+                highest_counter: 0,
+                floor_version: Version(0, 1, 0),
+            },
+            rooms: RoomsRecords::default(),
+            network: NetworkSettings::default(),
+            exec_profiles: ExecProfiles::new(),
+        }
+    }
+
+    fn ssh_room(id: &str) -> RoomRecord {
+        RoomRecord {
+            room_id: id.into(),
+            profile_id: "prof-1".into(),
+            kind: "ssh".into(),
+            creator_device_id: "dev-a".into(),
+            name: "ops".into(),
+            strict: true,
+            acl: BTreeMap::new(),
+            cwd_index: None,
+            cwd_canonical: None,
+        }
+    }
+
+    fn ai_room(id: &str) -> RoomRecord {
+        RoomRecord {
+            profile_id: "exec-1".into(),
+            kind: crate::rooms::ROOM_KIND_AI.into(),
+            strict: false,
+            cwd_index: Some(1),
+            cwd_canonical: Some(r"D:\work\lib".into()),
+            ..ssh_room(id)
+        }
+    }
+
+    /// S4a: a room record has exactly the form of its schema. Schema 3/4 has no AI room fields
+    /// and refuses an AI room; schema 5 always has both fields, as values or `null`, and refuses
+    /// a record without them. Execution profiles exist only from schema 5 on.
+    #[test]
+    fn room_records_and_exec_profiles_have_the_form_of_their_schema() {
+        let room_body =
+            |state: &State, v| state.rows(v).unwrap()[&(Table::Room, "r1".into())].clone();
+        let mut state = base_state();
+        state.rooms.rooms.insert("r1".into(), ssh_room("r1"));
+        let v4 = room_body(&state, 4);
+        let v5 = room_body(&state, 5);
+        assert!(!String::from_utf8_lossy(&v4).contains("cwd_"));
+        assert!(String::from_utf8_lossy(&v5).contains(r#""cwd_index":null,"cwd_canonical":null"#));
+        for v in [3, 4, 5] {
+            let rows = state.rows(v).unwrap();
+            assert_eq!(State::from_rows(rows, v).unwrap(), state, "{v}");
+        }
+        // The other schema's form is damage.
+        let with = |body: &Zeroizing<Vec<u8>>, v| {
+            let mut rows = base_state().rows(v).unwrap();
+            rows.insert((Table::Room, "r1".into()), body.clone());
+            State::from_rows(rows, v)
+        };
+        assert!(matches!(with(&v4, 5), Err(DbError::Corrupt(_))));
+        assert!(matches!(with(&v5, 4), Err(DbError::Corrupt(_))));
+        // An AI room and an execution profile can't be written before schema 5: refused, not
+        // dropped.
+        let mut ai = base_state();
+        ai.rooms.rooms.insert("r2".into(), ai_room("r2"));
+        assert!(matches!(ai.rows(4), Err(DbError::Encode(_))));
+        let mut exec = base_state();
+        let p = crate::exec_profiles::tests::exec_profile("exec-1");
+        exec.exec_profiles.insert("exec-1".into(), p.clone());
+        assert!(matches!(exec.rows(4), Err(DbError::Encode(_))));
+        // Both round-trip in schema 5.
+        let mut both = base_state();
+        both.rooms.rooms.insert("r2".into(), ai_room("r2"));
+        both.exec_profiles.insert("exec-1".into(), p.clone());
+        let rows = both.rows(5).unwrap();
+        assert_eq!(State::from_rows(rows, 5).unwrap(), both);
+        // An AI room record whose folder fields were taken away, a profile under another id,
+        // and a malformed profile are damage.
+        let mut rows = both.rows(5).unwrap();
+        let body = String::from_utf8(rows[&(Table::Room, "r2".into())].to_vec())
+            .unwrap()
+            .replace(r#""cwd_index":1"#, r#""cwd_index":null"#);
+        rows.insert(
+            (Table::Room, "r2".into()),
+            Zeroizing::new(body.into_bytes()),
+        );
+        assert!(matches!(
+            State::from_rows(rows, 5),
+            Err(DbError::Corrupt(_))
+        ));
+        let mut rows = both.rows(5).unwrap();
+        let body = rows.remove(&(Table::ExecProfile, "exec-1".into())).unwrap();
+        rows.insert((Table::ExecProfile, "exec-2".into()), body);
+        assert!(matches!(
+            State::from_rows(rows, 5),
+            Err(DbError::Corrupt(_))
+        ));
+        let mut rows = both.rows(5).unwrap();
+        let malformed = crate::exec_profiles::ExecProfileRecord {
+            cwd_choices: vec![],
+            ..p
+        };
+        rows.insert(
+            (Table::ExecProfile, "exec-1".into()),
+            to_json(&malformed).unwrap(),
+        );
+        assert!(matches!(
+            State::from_rows(rows, 5),
+            Err(DbError::Corrupt(_))
+        ));
+    }
+
+    /// The stored names of the audit events are part of the format: never renamed.
+    #[test]
+    fn audit_event_names_are_stable() {
+        let names = [
+            (AuditEvent::RoomDeleted, "room_deleted"),
+            (AuditEvent::ExecProfileCreated, "exec_profile_created"),
+            (AuditEvent::ExecProfileUpdated, "exec_profile_updated"),
+            (AuditEvent::ExecProfileApproved, "exec_profile_approved"),
+            (AuditEvent::ExecProfileDisabled, "exec_profile_disabled"),
+            (AuditEvent::ExecIdentityMismatch, "exec_identity_mismatch"),
+            (AuditEvent::AiRoomCreated, "ai_room_created"),
+            (AuditEvent::AiRoomStarted, "ai_room_started"),
+            (AuditEvent::AiRoomEnded, "ai_room_ended"),
+            (AuditEvent::LeaseTakeover, "lease_takeover"),
+            (AuditEvent::AiApproval, "ai_approval"),
+        ];
+        for (event, name) in names {
+            assert_eq!(
+                serde_json::to_string(&event).unwrap(),
+                format!("\"{name}\"")
+            );
+            let body =
+                encode_audit_detail(OffsetDateTime::UNIX_EPOCH, event, None, Some("x=1")).unwrap();
+            let row: AuditRow = from_json(&body, "audit").unwrap();
+            assert_eq!(row.event, event);
+        }
+    }
+
+    /// `aiApproval` holds ids and fixed words only: never prompt, typed or output text.
+    #[test]
+    fn an_ai_approval_detail_holds_ids_only() {
+        let d = ai_approval_detail("req-01AB", "opt_2", "sent").unwrap();
+        assert_eq!(d, "request=req-01AB option=opt_2 result=sent");
+        assert!(check_audit_detail(&d));
+        let long = "a".repeat(MAX_AI_APPROVAL_VALUE + 1);
+        for (r, o, s) in [
+            ("", "o", "sent"),
+            ("r", "o", ""),
+            ("r x", "o", "sent"),
+            ("r", "o result=handled", "sent"),
+            ("r", "o=1", "sent"),
+            ("r", "Yes, allow rm -rf", "sent"),
+            ("r", "o", "sent\n"),
+            ("r", "허용", "sent"),
+            (long.as_str(), "o", "sent"),
+        ] {
+            assert_eq!(ai_approval_detail(r, o, s), None, "{r:?} {o:?} {s:?}");
+        }
+        let max = "a".repeat(MAX_AI_APPROVAL_VALUE);
+        let d = ai_approval_detail(&max, &max, &max).unwrap();
+        assert!(check_audit_detail(&d), "fits the audit limit");
     }
 }

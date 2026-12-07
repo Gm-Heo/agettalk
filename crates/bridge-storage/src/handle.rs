@@ -176,6 +176,47 @@ impl StoreHandle {
         self.run(move |s| s.save_rooms_audited(ops, note)).await
     }
 
+    /// A new execution profile with one audit entry, in one commit. `Ok` only once it is on disk.
+    pub async fn create_exec_profile(
+        &self,
+        record: crate::exec_profiles::ExecProfileRecord,
+        note: crate::db::AuditNote,
+    ) -> Result<(), StoreError> {
+        self.run(move |s| s.create_exec_profile(record, note)).await
+    }
+
+    /// Replace an execution profile whose digest is still `expected_digest`, with one audit
+    /// entry, in one commit.
+    pub async fn update_exec_profile(
+        &self,
+        expected_digest: [u8; 32],
+        record: crate::exec_profiles::ExecProfileRecord,
+        note: crate::db::AuditNote,
+    ) -> Result<(), StoreError> {
+        self.run(move |s| s.update_exec_profile(expected_digest, record, note))
+            .await
+    }
+
+    /// The state of an execution profile whose digest is still `expected_digest`, with one audit
+    /// entry, in one commit.
+    pub async fn set_exec_profile_state(
+        &self,
+        id: &str,
+        expected_digest: [u8; 32],
+        state: crate::exec_profiles::ExecStateRecord,
+        reasons: Vec<String>,
+        note: crate::db::AuditNote,
+    ) -> Result<(), StoreError> {
+        let id = id.to_string();
+        self.run(move |s| s.set_exec_profile_state(&id, expected_digest, state, reasons, note))
+            .await
+    }
+
+    /// Every execution profile, as last committed.
+    pub async fn exec_profiles(&self) -> Result<crate::exec_profiles::ExecProfiles, StoreError> {
+        self.run(|s| Ok(s.exec_profiles())).await
+    }
+
     /// One audit entry. `Ok` only once it is on disk.
     pub async fn record_audit(&self, note: crate::db::AuditNote) -> Result<(), StoreError> {
         self.run(move |s| s.record_audit(note)).await

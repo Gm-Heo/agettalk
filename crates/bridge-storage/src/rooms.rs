@@ -36,7 +36,9 @@ const MAX_LOGS: usize = 64;
 const MAX_GRANTS: usize = 64;
 
 /// A nullable field that must be present (serde would read a missing one as `null`).
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     Option::deserialize(d)
 }
 
@@ -136,14 +138,14 @@ fn is_invisible_char(c: char) -> bool {
 
 /// Text that may be **written**: non-empty, bounded, no control and no invisible or
 /// direction-changing character ([`is_invisible_char`]).
-fn text_ok(s: &str) -> bool {
+pub(crate) fn text_ok(s: &str) -> bool {
     text_loadable(s) && !s.chars().any(is_invisible_char)
 }
 
 /// Text that is **read back**: the rule before invisible characters were refused. Loading keeps
 /// it, so that a record written under it can never make the store fail to open; the daemon
 /// checks every loaded value again with its own, stricter rules before it uses it.
-fn text_loadable(s: &str) -> bool {
+pub(crate) fn text_loadable(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_TEXT && !s.chars().any(char::is_control)
 }
 
@@ -426,23 +428,89 @@ impl ApprovalKeyRecord {
     }
 }
 
+/// The room kind of an AI CLI room (schema 5, design `ai-cli-rooms.md` §5.1).
+pub const ROOM_KIND_AI: &str = "ai";
+
 /// A room: its profile, the device that made it, and its ACL (device id → permission names).
+///
+/// From schema 5 on the record always has `cwd_index` and `cwd_canonical`, as values or `null`
+/// (`present`): both are set for an AI room and `null` for every other room, including every
+/// room that was made before schema 5. A schema 3 or 4 record has neither field
+/// ([`RoomRowV3`]), and an AI room can't be written there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoomRecord {
     pub room_id: String,
+    /// A connection profile (`ssh`, `db`) or an execution profile ([`ROOM_KIND_AI`]).
     pub profile_id: String,
-    /// `ssh` or `db`, copied from the profile when the room was made.
+    /// `ssh`, `db` or `ai`, copied from the profile when the room was made.
     pub kind: String,
     pub creator_device_id: String,
     pub name: String,
+    /// Always `false` for an AI room.
     pub strict: bool,
     pub acl: BTreeMap<String, Vec<String>>,
+    /// AI rooms only: the index into the execution profile's `cwdChoices` that the room was
+    /// made with.
+    #[serde(deserialize_with = "present")]
+    pub cwd_index: Option<u8>,
+    /// AI rooms only: the canonical folder at `cwd_index` when the room was made. Kept so the
+    /// room still says which folder it was for after the PC owner removed or reordered the
+    /// choices of the profile. The daemon compares it with the profile's current choice before
+    /// a start; it never runs in a folder taken only from here.
+    #[serde(deserialize_with = "present")]
+    pub cwd_canonical: Option<String>,
+}
+
+/// A room record of schema 3 and 4: the same without the AI room fields.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RoomRowV3 {
+    room_id: String,
+    profile_id: String,
+    kind: String,
+    creator_device_id: String,
+    name: String,
+    strict: bool,
+    acl: BTreeMap<String, Vec<String>>,
+}
+
+impl RoomRowV3 {
+    pub(crate) fn into_record(self) -> RoomRecord {
+        RoomRecord {
+            room_id: self.room_id,
+            profile_id: self.profile_id,
+            kind: self.kind,
+            creator_device_id: self.creator_device_id,
+            name: self.name,
+            strict: self.strict,
+            acl: self.acl,
+            cwd_index: None,
+            cwd_canonical: None,
+        }
+    }
 }
 
 impl RoomRecord {
     pub fn row_id(&self) -> String {
         self.room_id.clone()
+    }
+
+    /// Its form in a schema 3 or 4 store. `None` for an AI room, or for anything else that has
+    /// a value only schema 5 can hold: it would be lost without a word.
+    pub(crate) fn before_ai(&self) -> Option<RoomRowV3> {
+        if self.kind == ROOM_KIND_AI || self.cwd_index.is_some() || self.cwd_canonical.is_some() {
+            return None;
+        }
+        Some(RoomRowV3 {
+            room_id: self.room_id.clone(),
+            profile_id: self.profile_id.clone(),
+            kind: self.kind.clone(),
+            creator_device_id: self.creator_device_id.clone(),
+            name: self.name.clone(),
+            strict: self.strict,
+            acl: self.acl.clone(),
+        })
     }
 
     /// As read from the store (the older, more lenient text rule: see [`text_loadable`]).
@@ -456,6 +524,17 @@ impl RoomRecord {
     }
 
     fn checked(&self, text_ok: fn(&str) -> bool) -> bool {
+        // An AI room has both folder fields and is never strict; any other room has neither.
+        let ai = self.kind == ROOM_KIND_AI;
+        let cwd_ok = match (self.cwd_index, &self.cwd_canonical) {
+            (None, None) => !ai,
+            (Some(i), Some(folder)) => {
+                ai && !self.strict
+                    && usize::from(i) < crate::exec_profiles::MAX_CWD_CHOICES
+                    && crate::exec_profiles::path_ok(folder)
+            }
+            _ => false,
+        };
         [
             &self.room_id,
             &self.profile_id,
@@ -465,6 +544,7 @@ impl RoomRecord {
         ]
         .into_iter()
         .all(|s| text_ok(s))
+            && cwd_ok
             && self.acl.len() <= MAX_GRANTS
             && self
                 .acl
@@ -599,7 +679,62 @@ mod tests {
             name: name.into(),
             strict: false,
             acl: BTreeMap::new(),
+            cwd_index: None,
+            cwd_canonical: None,
         }
+    }
+
+    /// An AI room has both folder fields and is not strict; no other room has either field.
+    #[test]
+    fn only_an_ai_room_has_a_folder() {
+        let ai = RoomRecord {
+            kind: ROOM_KIND_AI.into(),
+            cwd_index: Some(3),
+            cwd_canonical: Some(r"D:\work\app".into()),
+            ..room("ai room")
+        };
+        assert!(ai.well_formed_strict());
+        assert!(ai.before_ai().is_none(), "no schema 3/4 form");
+        for bad in [
+            RoomRecord {
+                cwd_index: None,
+                ..ai.clone()
+            },
+            RoomRecord {
+                cwd_canonical: None,
+                ..ai.clone()
+            },
+            RoomRecord {
+                cwd_index: None,
+                cwd_canonical: None,
+                ..ai.clone()
+            },
+            RoomRecord {
+                strict: true,
+                ..ai.clone()
+            },
+            RoomRecord {
+                cwd_index: Some(16),
+                ..ai.clone()
+            },
+            RoomRecord {
+                cwd_canonical: Some(String::new()),
+                ..ai.clone()
+            },
+            RoomRecord {
+                cwd_canonical: Some("D:\\a\u{0}b".into()),
+                ..ai.clone()
+            },
+            RoomRecord {
+                kind: "ssh".into(),
+                ..ai.clone()
+            },
+        ] {
+            assert!(!bad.well_formed(), "{bad:?}");
+        }
+        let ssh = room("ssh room");
+        assert!(ssh.well_formed_strict());
+        assert!(ssh.before_ai().is_some());
     }
 
     /// Bidi controls, zero-width and other format characters are never written; a record that

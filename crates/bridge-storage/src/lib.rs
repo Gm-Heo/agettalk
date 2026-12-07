@@ -10,6 +10,7 @@
 //!   refuse)
 //! * [`rooms`]   the SSH/DB room configuration records (schema 3)
 //! * [`network`] the network settings record (schema 4)
+//! * [`exec_profiles`] the execution profiles of AI CLI rooms (schema 5)
 //! * `seal`      per-record encryption bound to store, schema, table and row (inside SQLCipher)
 //! * `db`        schema, migrations, and the root hash that detects edited or replayed rows
 //! * `store`     data directory, crash-safe first run, start-up checks, rollback anchor
@@ -36,6 +37,7 @@ mod acl;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod acl_unix;
 mod db;
+pub mod exec_profiles;
 mod fsutil;
 mod handle;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -56,7 +58,9 @@ pub mod test_support;
 #[path = "test_support_unix.rs"]
 pub mod test_support;
 
-pub use db::{AuditEntry, AuditEvent, AuditNote, MAX_AUDIT_DETAIL, check_audit_detail};
+pub use db::{
+    AuditEntry, AuditEvent, AuditNote, MAX_AUDIT_DETAIL, ai_approval_detail, check_audit_detail,
+};
 pub use handle::StoreHandle;
 #[cfg(all(
     feature = "test-hooks",

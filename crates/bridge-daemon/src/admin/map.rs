@@ -441,6 +441,17 @@ pub(super) fn audit_event(e: AuditEvent) -> bridge_admin::proto::Label<w::AuditE
         AuditEvent::RemoteCommand => Label::from_stored("remoteCommand"),
         AuditEvent::RemoteDenied => Label::from_stored("remoteDenied"),
         AuditEvent::RoomDeleted => Label::from_stored("roomDeleted"),
+        // AI CLI rooms (schema 5): no wire name in admin protocol v1 yet either.
+        AuditEvent::ExecProfileCreated => Label::from_stored("execProfileCreated"),
+        AuditEvent::ExecProfileUpdated => Label::from_stored("execProfileUpdated"),
+        AuditEvent::ExecProfileApproved => Label::from_stored("execProfileApproved"),
+        AuditEvent::ExecProfileDisabled => Label::from_stored("execProfileDisabled"),
+        AuditEvent::ExecIdentityMismatch => Label::from_stored("execIdentityMismatch"),
+        AuditEvent::AiRoomCreated => Label::from_stored("aiRoomCreated"),
+        AuditEvent::AiRoomStarted => Label::from_stored("aiRoomStarted"),
+        AuditEvent::AiRoomEnded => Label::from_stored("aiRoomEnded"),
+        AuditEvent::LeaseTakeover => Label::from_stored("leaseTakeover"),
+        AuditEvent::AiApproval => Label::from_stored("aiApproval"),
     }
 }
 

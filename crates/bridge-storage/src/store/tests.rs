@@ -1728,8 +1728,8 @@ fn database_is_sqlcipher_and_needs_its_own_key() {
     drop(wrong);
     let right = d.unlocked(&d.db());
     // 4 base tables (audit, device, manifest, state) + 5 room tables from schema 3
-    // (approval_key, host_key, profile, room, ssh_key).
-    assert_eq!(count(&right).unwrap(), 9);
+    // (approval_key, host_key, profile, room, ssh_key) + exec_profile from schema 5.
+    assert_eq!(count(&right).unwrap(), 10);
     let version: String = right
         .query_row("PRAGMA cipher_version", [], |r| r.get(0))
         .unwrap();
@@ -1744,7 +1744,7 @@ fn database_is_sqlcipher_and_needs_its_own_key() {
 
 const EXTRA: Step = &[("extra", "CREATE TABLE extra (id INTEGER PRIMARY KEY)")];
 /// One migration more than the real schema. (The name is older than the real schema 2.)
-const TEST_SCHEMA_2: &[Step] = &[db::V1, db::V2, db::V3, db::V4, EXTRA];
+const TEST_SCHEMA_2: &[Step] = &[db::V1, db::V2, db::V3, db::V4, db::V5, EXTRA];
 
 #[test]
 fn newer_schema_is_refused_and_untouched() {
@@ -1755,8 +1755,8 @@ fn newer_schema_is_refused_and_untouched() {
     assert!(matches!(
         open_err(&d.0),
         OpenError::NewerSchema {
-            found: 5,
-            supported: 4
+            found: 6,
+            supported: 5
         }
     ));
     assert_eq!(before, fs::read(d.db()).unwrap());
@@ -1783,7 +1783,7 @@ fn newer_schema_is_refused_and_untouched() {
     );
     assert_eq!((tree(&d.0), d.record()), before);
 
-    // S5-1: a real store (schema 4 now) with room records, and a schema 2 build: refused as
+    // S5-1: a real store (schema 5 now) with room records, and a schema 2 build: refused as
     // newer, never read as damage, and untouched.
     let d = TestDir::new();
     let (mut s, _) = open(&d.0);
@@ -1797,8 +1797,31 @@ fn newer_schema_is_refused_and_untouched() {
         matches!(
             e,
             OpenError::NewerSchema {
-                found: 4,
+                found: 5,
                 supported: 2
+            }
+        ),
+        "{e}"
+    );
+    assert_eq!((tree(&d.0), d.record()), before);
+
+    // S4a: a real schema 5 store with an execution profile and an AI room, and a schema 4
+    // build: refused as newer, never read as damage, and untouched.
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    save_every_room_record(&mut s);
+    save_ai_records(&mut s);
+    drop(s);
+    let before = (tree(&d.0), d.record());
+    let e = Store::open_with_schema(opts(&d.0), &db::SCHEMA[..4])
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            e,
+            OpenError::NewerSchema {
+                found: 5,
+                supported: 4
             }
         ),
         "{e}"
@@ -1841,11 +1864,11 @@ fn a_schema_1_store_migrates_to_2_and_keeps_its_devices_without_a_fingerprint() 
     drop(s);
 
     let (mut s, l) = open(&d.0);
-    // To 2, on to 3 (S5-1), and on to 4 (network settings).
+    // To 2, on to 3 (S5-1), on to 4 (network settings), and on to 5 (S4a, AI rooms).
     assert_eq!(
         s.current.index.generation,
-        generation + 3,
-        "three migrations"
+        generation + 4,
+        "four migrations"
     );
     assert_eq!(l.identity.bridge_id, first.identity.bridge_id);
     let a = find(&l, "dev-a").unwrap();
@@ -1977,6 +2000,8 @@ fn room_record() -> RoomRecord {
         name: "shop db".into(),
         strict: true,
         acl: [("dev-a".to_string(), vec!["view".into(), "exec".into()])].into(),
+        cwd_index: None,
+        cwd_canonical: None,
     }
 }
 
@@ -2160,6 +2185,374 @@ fn revoking_a_device_removes_its_approval_keys() {
             "{device}"
         );
     }
+}
+
+// ------------------------------------------------------------------ AI rooms (schema 5, S4a)
+
+use crate::exec_profiles::tests::exec_profile;
+use crate::exec_profiles::{ExecProfileRecord, ExecStateRecord};
+
+/// In the canonical path of the profiles, so a plain copy of one would be found.
+const PATH_MARKER: &str = "zqxmarker-exec-path-5521";
+
+fn exec_record(id: &str) -> ExecProfileRecord {
+    ExecProfileRecord {
+        canonical_path: format!(r"C:\Tools\{PATH_MARKER}\codex.exe"),
+        ..exec_profile(id)
+    }
+}
+
+fn note(event: AuditEvent, detail: &str) -> AuditNote {
+    AuditNote {
+        at: now(),
+        event,
+        device_id: None,
+        detail: Some(detail.into()),
+    }
+}
+
+fn ai_room_record(id: &str, profile: &str, cwd: u8) -> RoomRecord {
+    RoomRecord {
+        room_id: id.into(),
+        profile_id: profile.into(),
+        kind: crate::rooms::ROOM_KIND_AI.into(),
+        creator_device_id: "dev-a".into(),
+        name: format!("ai {id}"),
+        strict: false,
+        acl: [(
+            "dev-a".to_string(),
+            vec!["view".into(), "connect".into(), "exec".into()],
+        )]
+        .into(),
+        cwd_index: Some(cwd),
+        cwd_canonical: Some(exec_record(profile).cwd_choices[usize::from(cwd)].clone()),
+    }
+}
+
+/// Two execution profiles and an AI room of the first, each with its audit entry.
+fn save_ai_records(s: &mut Store) {
+    for id in ["exec-1", "exec-2"] {
+        let created = note(
+            AuditEvent::ExecProfileCreated,
+            &format!("profile={id} class=cli"),
+        );
+        s.create_exec_profile(exec_record(id), created).unwrap();
+    }
+    let room = RoomsOp::Put(RoomsRecord::Room(ai_room_record("room-ai", "exec-1", 1)));
+    let created = note(
+        AuditEvent::AiRoomCreated,
+        "room=room-ai profile=exec-1 cwd=1",
+    );
+    s.save_rooms_audited(vec![room], created).unwrap();
+}
+
+/// S4a: a schema 4 store with several profiles and rooms migrates to schema 5 when it is opened,
+/// in one commit. Every record is kept, every room gets `null` folder fields, the audit log is
+/// the same, and the anchor holds the root of the migrated generation. A schema 4 store has no
+/// place for an execution profile or an AI room: they are refused, never dropped.
+#[test]
+fn a_schema_4_store_with_profiles_and_rooms_migrates_to_5() {
+    let d = TestDir::new();
+    let (mut s, _) = Store::open_with_schema(opts(&d.0), &db::SCHEMA[..4]).unwrap();
+    save_every_room_record(&mut s);
+    let p2 = ProfileRecord {
+        profile_id: "prof-fedcba9876543210fedcba9876543210".into(),
+        ..profile_record()
+    };
+    s.save_rooms(vec![
+        RoomsOp::Put(RoomsRecord::Profile(p2.clone())),
+        RoomsOp::Put(RoomsRecord::Room(RoomRecord {
+            room_id: "room-2".into(),
+            profile_id: p2.profile_id.clone(),
+            ..room_record()
+        })),
+        RoomsOp::Put(RoomsRecord::Room(RoomRecord {
+            room_id: "room-3".into(),
+            kind: "ssh".into(),
+            strict: false,
+            ..room_record()
+        })),
+    ])
+    .unwrap();
+    s.set_emergency(true, now()).unwrap();
+    let generation = s.current.index.generation;
+    let created = note(AuditEvent::ExecProfileCreated, "profile=exec-1 class=cli");
+    assert_eq!(
+        s.create_exec_profile(exec_record("exec-1"), created),
+        Err(StoreError::Refused("execution profiles need schema 5"))
+    );
+    let ai = RoomsOp::Put(RoomsRecord::Room(ai_room_record("room-ai", "exec-1", 0)));
+    let refused = s.save_rooms(vec![ai]);
+    assert!(
+        matches!(refused, Err(StoreError::NotSaved(_))),
+        "{refused:?}"
+    );
+    assert_eq!(s.current.index.generation, generation, "nothing written");
+    let rooms = s.current.state.rooms.clone();
+    assert_eq!((rooms.profiles.len(), rooms.rooms.len()), (2, 3));
+    let log = s.audit_log(100).unwrap();
+    drop(s);
+    let schema_4_db = fs::read(d.db()).unwrap();
+
+    let (mut s, l) = open(&d.0);
+    assert_eq!(s.current.index.generation, generation + 1, "one migration");
+    assert_eq!(l.rooms, rooms);
+    assert!(
+        l.rooms
+            .rooms
+            .values()
+            .all(|r| r.cwd_index.is_none() && r.cwd_canonical.is_none())
+    );
+    assert!(l.exec_profiles.is_empty());
+    assert!(l.emergency_locked);
+    assert_eq!(s.audit_log(100).unwrap(), log);
+    assert_eq!(
+        read_anchor(&s.sealer, &s.dir).unwrap(),
+        (s.current.index.generation, s.current.index.root()),
+        "the anchor is current"
+    );
+    // Re-sealed as schema 5, in the schema 5 form.
+    let body: Vec<u8> = s
+        .conn
+        .as_ref()
+        .unwrap()
+        .query_row("SELECT body FROM room WHERE id = 'room-3'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(s.sealer.open(4, "room", "room-3", &body).is_err());
+    let plain = s.sealer.open(5, "room", "room-3", &body).unwrap();
+    let plain = String::from_utf8_lossy(&plain);
+    assert!(
+        plain.contains(r#""cwd_index":null,"cwd_canonical":null"#),
+        "{plain}"
+    );
+    let root = s.current.index.root();
+    drop(s);
+    // It opens again as it is: no second migration, the same root.
+    let (mut s, _) = open(&d.0);
+    assert_eq!(s.current.index.root(), root);
+    // Now schema 5 records fit.
+    save_ai_records(&mut s);
+    drop(s);
+    let (_, l) = open(&d.0);
+    assert_eq!(l.exec_profiles.len(), 2);
+    assert_eq!(l.exec_profiles["exec-1"], exec_record("exec-1"));
+    assert_eq!(
+        l.rooms.rooms["room-ai"],
+        ai_room_record("room-ai", "exec-1", 1)
+    );
+    assert_eq!(l.rooms.rooms.len(), 4);
+    // Putting the schema 4 database back is a rollback.
+    fs::write(d.db(), schema_4_db).unwrap();
+    assert!(matches!(open_err(&d.0), OpenError::RolledBack { .. }));
+}
+
+/// S4a: execution profiles survive a restart exactly, with their audit entries. Ids are unique
+/// across execution and connection profiles; a change needs the digest the caller saw; disabled
+/// is final. Every refusal writes nothing.
+#[test]
+fn exec_profiles_round_trip_and_refuse_what_they_must() {
+    let d = TestDir::new();
+    let (mut s, first) = open(&d.0);
+    assert!(first.exec_profiles.is_empty());
+    s.register_device(device("dev-a")).unwrap();
+    save_ai_records(&mut s);
+    s.save_rooms(vec![RoomsOp::Put(RoomsRecord::Profile(profile_record()))])
+        .unwrap();
+    let generation = s.current.index.generation;
+    let in_use = Err(StoreError::Refused("the profile id is already in use"));
+    let created = || note(AuditEvent::ExecProfileCreated, "profile=x class=cli");
+    assert_eq!(
+        s.create_exec_profile(exec_record("exec-1"), created()),
+        in_use
+    );
+    let conn_id = profile_record().profile_id;
+    assert_eq!(
+        s.create_exec_profile(exec_record(&conn_id), created()),
+        in_use
+    );
+    let clash = || {
+        vec![RoomsOp::Put(RoomsRecord::Profile(ProfileRecord {
+            profile_id: "exec-1".into(),
+            ..profile_record()
+        }))]
+    };
+    assert_eq!(s.save_rooms(clash()), in_use);
+    let changed = note(AuditEvent::ConfigChanged, "profile=exec-1");
+    assert_eq!(s.save_rooms_audited(clash(), changed), in_use);
+    let mut malformed = exec_record("exec-3");
+    malformed.cwd_choices.clear();
+    assert_eq!(
+        s.create_exec_profile(malformed, created()),
+        Err(StoreError::Refused(
+            "an execution profile record is malformed"
+        ))
+    );
+    let digest = exec_record("exec-2").digest;
+    let mismatch = || {
+        note(
+            AuditEvent::ExecIdentityMismatch,
+            "profile=exec-2 reasons=file_hash,canonical_path",
+        )
+    };
+    let needs = ExecStateRecord::NeedsReapproval;
+    let reasons = || vec!["file_hash".to_string(), "canonical_path".to_string()];
+    assert_eq!(
+        s.set_exec_profile_state("exec-2", [0x99; 32], needs, reasons(), mismatch()),
+        Err(StoreError::Refused("the execution profile has changed"))
+    );
+    assert_eq!(s.current.index.generation, generation, "nothing written");
+
+    s.set_exec_profile_state("exec-2", digest, needs, reasons(), mismatch())
+        .unwrap();
+    let reapproved = ExecProfileRecord {
+        args: vec!["--new".into()],
+        digest: [0x22; 32],
+        ..exec_record("exec-2")
+    };
+    let approved = note(AuditEvent::ExecProfileApproved, "profile=exec-2");
+    s.update_exec_profile(digest, reapproved.clone(), approved)
+        .unwrap();
+    let disabled = || note(AuditEvent::ExecProfileDisabled, "profile=exec-1");
+    let off = ExecStateRecord::Disabled;
+    s.set_exec_profile_state("exec-1", digest, off, vec![], disabled())
+        .unwrap();
+    drop(s);
+
+    let (mut s, l) = open(&d.0);
+    assert_eq!(l.exec_profiles["exec-2"], reapproved);
+    assert_eq!(l.exec_profiles["exec-1"].state, ExecStateRecord::Disabled);
+    assert_eq!(s.exec_profiles(), l.exec_profiles);
+    assert_eq!(
+        l.rooms.rooms["room-ai"],
+        ai_room_record("room-ai", "exec-1", 1)
+    );
+    // Final: disabling again only writes its entry; nothing else is allowed.
+    s.set_exec_profile_state("exec-1", digest, off, vec![], disabled())
+        .unwrap();
+    let approved = note(AuditEvent::ExecProfileApproved, "profile=exec-1");
+    assert_eq!(
+        s.set_exec_profile_state(
+            "exec-1",
+            digest,
+            ExecStateRecord::Approved,
+            vec![],
+            approved
+        ),
+        Err(StoreError::Refused("the execution profile is disabled"))
+    );
+    let events: Vec<AuditEvent> = s.audit_log(100).unwrap().iter().map(|e| e.event).collect();
+    assert_eq!(
+        events[events.len() - 6..],
+        [
+            AuditEvent::ExecProfileCreated,
+            AuditEvent::AiRoomCreated,
+            AuditEvent::ExecIdentityMismatch,
+            AuditEvent::ExecProfileApproved,
+            AuditEvent::ExecProfileDisabled,
+            AuditEvent::ExecProfileDisabled,
+        ]
+    );
+    let entry = s.audit_log(1).unwrap().pop().unwrap();
+    assert_eq!(entry.detail.as_deref(), Some("profile=exec-1"));
+}
+
+/// T43, S4a: execution profiles are sealed rows covered by the root, like devices. No plain copy
+/// is in the database, and putting back an older row, swapping two rows, copying a row under
+/// another id or removing one is refused at the next start.
+#[test]
+fn exec_profiles_are_sealed_and_covered_by_the_root() {
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    s.register_device(device("dev-a")).unwrap();
+    save_ai_records(&mut s);
+    drop(s);
+    let body = |id: &str| -> Vec<u8> {
+        d.raw(|c| {
+            c.query_row("SELECT body FROM exec_profile WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        })
+    };
+    let approved = body("exec-1");
+    let marker = PATH_MARKER.as_bytes();
+    let whole = fs::read(d.db()).unwrap();
+    for bytes in [&approved, &whole] {
+        assert!(
+            !bytes.windows(marker.len()).any(|w| w == marker),
+            "the profile is stored in plain text"
+        );
+    }
+    // Disable it; then try each change on a copy of that store.
+    let (mut s, _) = open(&d.0);
+    let digest = exec_record("exec-1").digest;
+    let off = ExecStateRecord::Disabled;
+    let disabled = note(AuditEvent::ExecProfileDisabled, "profile=exec-1");
+    s.set_exec_profile_state("exec-1", digest, off, vec![], disabled)
+        .unwrap();
+    drop(s);
+    let copy = d.0.with_extension("copy");
+    copy_dir(&d.0, &copy);
+    let other = body("exec-2");
+    let disabled_body = body("exec-1");
+    type Change<'a> = Box<dyn Fn(&Connection) + 'a>;
+    let tamper: [(&str, Change); 4] = [
+        (
+            "replayed row",
+            Box::new(|c| {
+                c.execute(
+                    "UPDATE exec_profile SET body = ?1 WHERE id = 'exec-1'",
+                    params![approved],
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "swapped rows",
+            Box::new(|c| {
+                c.execute(
+                    "UPDATE exec_profile SET body = ?1 WHERE id = 'exec-1'",
+                    params![other],
+                )
+                .unwrap();
+                c.execute(
+                    "UPDATE exec_profile SET body = ?1 WHERE id = 'exec-2'",
+                    params![disabled_body],
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "row copied under another id",
+            Box::new(|c| {
+                c.execute(
+                    "INSERT INTO exec_profile (id, body) VALUES ('exec-3', ?1)",
+                    params![other],
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "removed row",
+            Box::new(|c| {
+                c.execute("DELETE FROM exec_profile WHERE id = 'exec-2'", [])
+                    .unwrap();
+            }),
+        ),
+    ];
+    for (what, change) in tamper {
+        fs::remove_dir_all(&d.0).unwrap();
+        copy_dir(&copy, &d.0);
+        d.raw(|c| change(c));
+        assert!(matches!(open_err(&d.0), OpenError::Corrupt(_)), "{what}");
+    }
+    // The control: the copy itself opens, with the profile disabled.
+    fs::remove_dir_all(&d.0).unwrap();
+    copy_dir(&copy, &d.0);
+    let (_, l) = open(&d.0);
+    assert_eq!(l.exec_profiles["exec-1"].state, ExecStateRecord::Disabled);
 }
 
 // ------------------------------------------------------------------ audit log
