@@ -1,0 +1,1039 @@
+/// AI CLI 방 화면 (S11, 설계 ai-cli-rooms §7·§8, PROTOCOL.md §11).
+///
+/// - 채팅 형식: CLI 출력은 왼쪽 카드(기본 고정폭 일반 텍스트, 메시지마다 "Markdown으로 보기"),
+///   내 메시지는 오른쪽 흰 말풍선. 진행 중(delta) 출력은 커서(▍)로 표시하고 최종본이 오면 바뀐다.
+/// - 상단 얇은 바: 방 이름, 단계(점 모양+글자), 실행 프로필 이름, **"작업 폴더 지정 · 격리 아님"
+///   배지(항상)**, 셸 배지, 입력 권한(lease) 표시와 가져오기.
+/// - 입력이 잠겼거나(이유 표시) 연결이 끊기면 보내지 않고 **초안으로 둔다**. 자동으로 보내지 않는다.
+/// - 비밀 입력: [SecretInput] 규칙 그대로(`message.send{secret:true}`), 화면·기록에 값을 남기지 않는다.
+/// - 원격 텍스트로 위젯 key·명령·화면 이동을 만들지 않는다. 로그를 남기지 않는다.
+/// - 열려 있는 동안 화면 보호를 요청한다(SSH·DB 방과 같다, [PrivacyChannel]).
+library;
+
+import 'package:flutter/material.dart';
+
+import '../../protocol/ai_rooms.dart';
+import '../../session/ai_room_model.dart';
+import '../../session/ai_rooms_controller.dart';
+import '../../session/room_repository.dart';
+import '../../session/secret_input.dart';
+import '../ai_text.dart';
+import '../privacy.dart';
+import '../room_text.dart' show formatBytes;
+import '../theme.dart';
+import '../widgets/delivery_chip.dart';
+import '../widgets/dev_fake_banner.dart';
+import '../widgets/interaction_card.dart';
+import '../widgets/key_bar.dart';
+import '../widgets/safe_cli_text.dart';
+import '../widgets/safe_markdown.dart';
+import '../widgets/terminal_screen_view.dart';
+import '../widgets/ui_kit.dart';
+
+/// 입력을 지금 보낼 수 없는 이유(고정 문구). null 이면 보낼 수 있다.
+String? aiInputLockReason(
+  AiRoom r, {
+  required bool online,
+  required bool appLocked,
+  DateTime? now,
+}) {
+  final s = r.state;
+  if (!online) return '연결 끊김';
+  if (appLocked) return '화면 잠김';
+  if (s.emergency) return 'PC에서 긴급 차단 중 (CLI는 계속 실행됨)';
+  if (r.historyBlocked) return '기록 저장 문제 (다음 시작까지)';
+  switch (s.phase) {
+    case AiPhase.validating || AiPhase.starting:
+      return 'CLI 시작 중';
+    case AiPhase.awaitingReady:
+      return '시작 확인 전';
+    case AiPhase.ended || AiPhase.interrupted || AiPhase.failed:
+      return 'CLI가 실행 중이 아님';
+    case AiPhase.active:
+      break;
+  }
+  if (s.inputLocked) return '입력 막힘 (CLI가 읽지 않음 또는 종료 중)';
+  if (aiLeaseHeldByOther(s.lease, now ?? DateTime.now())) return '다른 기기가 입력 권한을 가짐';
+  return null;
+}
+
+/// 다른 기기가 지금 입력 권한을 가졌다(만료 시각이 지났으면 아니다).
+bool aiLeaseHeldByOther(AiLease l, DateTime now) {
+  if (l.mine) return false;
+  final exp = l.expiresAt;
+  if (exp != null && !exp.isAfter(now)) return false;
+  return l.holderName != null || exp != null;
+}
+
+class AiRoomScreen extends StatefulWidget {
+  const AiRoomScreen({super.key, required this.repo, required this.roomId});
+
+  final RoomRepository repo;
+  final String roomId;
+
+  @override
+  State<AiRoomScreen> createState() => _AiRoomScreenState();
+}
+
+class _AiRoomScreenState extends State<AiRoomScreen> {
+  final _input = TextEditingController();
+  final SecretInputGroup _secrets = SecretInputGroup(const ['ai']);
+  bool _secretMode = false;
+  AppLock? _lock;
+
+  /// 처음 한 번만 등장 효과.
+  final _appeared = Expando<bool>('appeared');
+
+  /// 출력 블록마다 Markdown 보기를 켰는지(기본 끔: 고정폭 일반 텍스트).
+  final _markdown = Expando<bool>('markdown');
+
+  RoomRepository get repo => widget.repo;
+  AiRoomsController get ai => repo.ai;
+  SecretInput get _secret => _secrets.inputs['ai']!;
+
+  @override
+  void initState() {
+    super.initState();
+    PrivacyChannel.retainSecure();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final lock = AppLockScope.maybeOf(context);
+    if (!identical(lock, _lock)) {
+      _lock?.removeListener(_onLock);
+      _lock = lock?..addListener(_onLock);
+    }
+  }
+
+  /// 잠기면 초안과 비밀 입력을 지운다(글에 비밀이 들어갈 수 있다).
+  void _onLock() {
+    if (_lock?.locked ?? false) {
+      _input.value = TextEditingValue.empty;
+      _secrets.clearAll();
+    }
+  }
+
+  @override
+  void dispose() {
+    _lock?.removeListener(_onLock);
+    _input.dispose();
+    _secrets.dispose();
+    PrivacyChannel.releaseSecure();
+    super.dispose();
+  }
+
+  void _snack(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  void _guard(void Function() action, [String fail = '지금은 할 수 없습니다']) {
+    try {
+      action();
+    } on Object catch (_) {
+      _snack(fail);
+    }
+    if (mounted) setState(() {});
+  }
+
+  bool get _appLocked => AppLockScope.maybeOf(context)?.locked ?? false;
+
+  String? _reason(AiRoom r) => aiInputLockReason(r, online: ai.online, appLocked: _appLocked);
+
+  void _send(AiRoom r) {
+    final text = _input.text;
+    if (text.trim().isEmpty) return;
+    final why = _reason(r);
+    if (why != null) {
+      // 보내지 않는다. 글은 입력창에 초안으로 남고 나중에도 저절로 보내지 않는다.
+      _snack('보내지 않았습니다 ($why). 쓴 글은 초안으로 남겨 두었습니다.');
+      setState(() {});
+      return;
+    }
+    try {
+      ai.sendMessage(r.roomId, text);
+      _input.clear();
+    } on Object catch (_) {
+      _snack('보내지 못했습니다 (연결·길이 확인). 쓴 글은 초안으로 남겨 두었습니다.');
+    }
+    setState(() {});
+  }
+
+  void _sendSecret(AiRoom r) {
+    if (_secret.isEmpty) return;
+    final why = _reason(r);
+    if (why != null) {
+      // 비밀은 초안으로 남기지 않는다.
+      _secret.clear();
+      _snack('보내지 않았습니다 ($why). 비밀 입력은 남기지 않고 지웠습니다.');
+      setState(() {});
+      return;
+    }
+    try {
+      ai.sendSecret(r.roomId, _secret); // 성공·실패와 상관없이 비운다.
+    } on Object catch (_) {
+      _secret.clear();
+      _snack('비밀 입력을 보내지 못했습니다. 값은 지웠습니다.');
+    }
+    setState(() {});
+  }
+
+  Future<void> _takeover(AiRoom r) async {
+    final name = r.state.lease.holderName;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('입력 권한 가져오기'),
+        content: PlainRemoteText(
+          '${name == null ? '다른 기기' : '"$name" 기기'}가 가진 입력 권한을 이 기기로 가져옵니다. '
+          '그 기기가 보내고 아직 쓰지 않은 입력은 취소됩니다.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('취소')),
+          FilledButton(
+            key: const ValueKey('ai-takeover-confirm'),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('가져오기'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    _guard(() => ai.acquireLease(r.roomId, takeover: true));
+  }
+
+  Future<void> _stop(AiRoom r) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        final p = AppPalette.of(ctx);
+        return AlertDialog(
+          title: const Text('CLI 종료'),
+          content: const Text('이 방의 CLI 프로세스를 끝냅니다. 다시 시작은 따로 눌러야 합니다.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('취소')),
+            FilledButton(
+              key: const ValueKey('ai-stop-confirm'),
+              style: FilledButton.styleFrom(
+                backgroundColor: p.danger,
+                foregroundColor: p.isDark ? p.bg : Colors.white,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('종료'),
+            ),
+          ],
+        );
+      },
+    );
+    if (ok != true) return;
+    _guard(() => ai.stop(r.roomId));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([repo, PrivacyChannel.missing]),
+      builder: (context, _) {
+        final r = ai.room(widget.roomId);
+        if (r == null) {
+          return Scaffold(
+            appBar: AppBar(),
+            body: const Center(child: Text('방이 없습니다 (삭제되었거나 목록에 없음)')),
+          );
+        }
+        final s = r.state;
+        final p = AppPalette.of(context);
+        final (tone, filled) = aiPhaseTone(s.phase);
+        final why = _reason(r);
+        final online = ai.online;
+        final keysOn = why == null && s.lease.mine;
+        final mq = MediaQuery.of(context);
+        final bodyHeight = mq.size.height - mq.padding.top - kToolbarHeight;
+        final items = r.items.reversed.toList();
+        final hasOlderRow = r.hasOlder || r.pageRequestId != null;
+        final ended = const {AiPhase.ended, AiPhase.interrupted, AiPhase.failed}.contains(s.phase);
+        final running = const {
+          AiPhase.validating,
+          AiPhase.starting,
+          AiPhase.awaitingReady,
+          AiPhase.active,
+        }.contains(s.phase);
+        final protectionMissing = PrivacyChannel.missing.value.isNotEmpty;
+        final canText = why == null;
+
+        return Scaffold(
+          appBar: AppBar(
+            titleSpacing: 0,
+            toolbarHeight: 52,
+            title: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                PlainRemoteText(s.name, maxLines: 1),
+                StatusLabel(
+                  text: aiPhaseLabel(s.phase),
+                  textKey: const ValueKey('ai-phase'),
+                  tone: tone,
+                  filled: filled,
+                  maxLines: 1,
+                ),
+              ],
+            ),
+            actions: [
+              if (running)
+                IconButton(
+                  key: const ValueKey('ai-stop'),
+                  tooltip: 'CLI 종료',
+                  icon: const Icon(Icons.stop_circle_outlined),
+                  onPressed: online ? () => _stop(r) : null,
+                ),
+              const SizedBox(width: Space.x1),
+            ],
+          ),
+          body: Column(
+            children: [
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: bodyHeight * 0.4),
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.only(bottom: Space.x2),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (repo.isDevFake) const DevFakeNotice(),
+                      if (protectionMissing)
+                        const NoticeBanner(
+                          key: ValueKey('privacy-missing'),
+                          tone: Tone.danger,
+                          icon: Icons.screenshot_monitor_outlined,
+                          text: '화면 보호 미구현: 이 빌드는 화면 캡처·녹화를 막지 못합니다.',
+                        ),
+                      _AiHeader(
+                        room: r,
+                        onTakeover: online ? () => _takeover(r) : null,
+                        onRelease: online ? () => _guard(() => ai.releaseLease(r.roomId)) : null,
+                      ),
+                      if (s.emergency)
+                        const NoticeBanner(
+                          key: ValueKey('ai-emergency'),
+                          tone: Tone.danger,
+                          icon: Icons.gpp_maybe_outlined,
+                          text: 'PC에서 긴급 차단 중입니다. 입력은 막혔지만 CLI는 계속 실행됩니다. '
+                              'CLI 종료는 PC에서 따로 고릅니다.',
+                        ),
+                      if (s.phase == AiPhase.awaitingReady)
+                        NoticeBanner(
+                          key: const ValueKey('ai-awaiting-ready'),
+                          tone: Tone.warn,
+                          icon: Icons.play_circle_outline,
+                          text: '첫 출력과 CLI 화면을 확인한 뒤 시작을 확인하세요. 확인 전에는 보낼 수 없습니다.',
+                          action: TextButton(
+                            key: const ValueKey('ai-confirm-ready'),
+                            onPressed: online && s.sessionId != null
+                                ? () => _guard(() => ai.confirmReady(r.roomId))
+                                : null,
+                            child: const Text('시작 확인'),
+                          ),
+                        ),
+                      if (r.lastError != null)
+                        NoticeBanner(
+                          key: const ValueKey('ai-last-error'),
+                          tone: Tone.danger,
+                          icon: Icons.error_outline,
+                          text: aiErrorLabel(r.lastError!),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              Expanded(
+                child: items.isEmpty && !hasOlderRow
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(Space.x6),
+                          child: Text(
+                            s.phase == AiPhase.active
+                                ? 'CLI에 보낼 글을 아래에 쓰세요. Enter는 줄바꿈이고, 보내기 버튼으로 보냅니다.'
+                                : '아직 대화가 없습니다.',
+                            textAlign: TextAlign.center,
+                            style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: p.textMuted),
+                          ),
+                        ),
+                      )
+                    : ListView.builder(
+                        key: const ValueKey('ai-chat-list'),
+                        reverse: true,
+                        padding: const EdgeInsets.fromLTRB(Space.x3, Space.x2, Space.x3, Space.x2),
+                        itemCount: items.length + (hasOlderRow ? 1 : 0),
+                        itemBuilder: (context, i) {
+                          if (i == items.length) return _OlderRow(room: r, onLoad: () => _guard(() => ai.loadOlder(r.roomId)));
+                          final item = items[i];
+                          final fresh = _appeared[item] != true && i < Motion.appearMaxItems;
+                          _appeared[item] = true;
+                          final Widget child = switch (item) {
+                            AiUserItem u => _UserBubble(
+                              item: u,
+                              canRetry: online && !_appLocked,
+                              onRetry: () => _guard(() => ai.retrySame(u)),
+                            ),
+                            AiOutputItem o => _OutputBubble(
+                              item: o,
+                              markdown: _markdown[o] ?? false,
+                              onToggle: () => setState(() => _markdown[o] = !(_markdown[o] ?? false)),
+                            ),
+                            AiApprovalCard c => Padding(
+                              padding: const EdgeInsets.symmetric(vertical: Space.x2),
+                              child: InteractionCard(
+                                card: c,
+                                ai: ai,
+                                roomName: s.name,
+                                canText: canText,
+                                clock: repo.monotonicNow,
+                                onChanged: () {
+                                  if (mounted) setState(() {});
+                                },
+                              ),
+                            ),
+                            AiNoticeItem n => _NoticeLine(item: n),
+                            AiGapItem g => _GapMarker(item: g),
+                          };
+                          // 질문 카드는 등장 효과 없이 바로 보인다(보안 표시 먼저).
+                          return Appear(
+                            key: ObjectKey(item),
+                            animate: fresh && item is! AiApprovalCard,
+                            child: child,
+                          );
+                        },
+                      ),
+              ),
+              if (r.screen.rows.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(Space.x3, 0, Space.x3, Space.x2),
+                  child: TerminalScreenView(
+                    screen: r.screen,
+                    autoExpand: s.phase == AiPhase.awaitingReady,
+                    maxHeight: bodyHeight * 0.35,
+                  ),
+                ),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: p.bg,
+                  border: Border(top: BorderSide(color: p.border)),
+                ),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: bodyHeight * 0.5),
+                  child: SingleChildScrollView(
+                    reverse: true,
+                    child: SafeArea(
+                      top: false,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(Space.x3, Space.x2, Space.x3, Space.x2),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            if (ended)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: Space.x2),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        s.phase == AiPhase.interrupted
+                                            ? 'Bridge가 다시 시작되어 멈췄습니다. 저절로 다시 실행하지 않습니다.'
+                                            : 'CLI가 실행 중이 아닙니다.',
+                                        style: Theme.of(context).textTheme.bodySmall?.copyWith(color: p.textMuted),
+                                      ),
+                                    ),
+                                    PressScale(
+                                      enabled: online,
+                                      child: FilledButton.icon(
+                                        key: const ValueKey('ai-restart'),
+                                        onPressed: online ? () => _guard(() => ai.start(r.roomId)) : null,
+                                        icon: const Icon(Icons.restart_alt),
+                                        label: const Text('다시 시작'),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            if (why != null)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: Space.x2),
+                                child: Semantics(
+                                  liveRegion: true,
+                                  child: Row(
+                                    key: const ValueKey('ai-input-lock'),
+                                    children: [
+                                      Icon(Icons.lock_outline, size: 14, color: p.warn),
+                                      const SizedBox(width: Space.x1 + 2),
+                                      Expanded(
+                                        child: ValueListenableBuilder<TextEditingValue>(
+                                          valueListenable: _input,
+                                          builder: (context, v, _) => Text(
+                                            '입력 잠김: $why'
+                                            '${!_secretMode && v.text.trim().isNotEmpty ? ' · 쓴 글은 초안으로 보관 (자동으로 보내지 않음)' : ''}',
+                                            style: Theme.of(context).textTheme.labelSmall?.copyWith(color: p.warn),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            KeyBar(
+                              enabled: keysOn,
+                              disabledReason: why ?? (s.lease.mine ? null : '입력 권한이 이 기기에 없음'),
+                              onKey: (k) => _guard(() => ai.sendKey(r.roomId, k)),
+                            ),
+                            const SizedBox(height: Space.x2),
+                            _InputRow(
+                              input: _input,
+                              secret: _secret,
+                              secretMode: _secretMode,
+                              locked: why != null,
+                              onToggleSecret: () {
+                                setState(() {
+                                  _secretMode = !_secretMode;
+                                  _secret.clear();
+                                });
+                              },
+                              onSend: () => _secretMode ? _sendSecret(r) : _send(r),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// 상단 정보: 실행 프로필, 격리 표시 배지(항상), 셸 배지, 입력 권한, 출력 상태.
+class _AiHeader extends StatelessWidget {
+  const _AiHeader({required this.room, required this.onTakeover, required this.onRelease});
+
+  final AiRoom room;
+  final VoidCallback? onTakeover;
+  final VoidCallback? onRelease;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = room.state;
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    final other = aiLeaseHeldByOther(s.lease, DateTime.now());
+    final holder = s.lease.holderName;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(Space.x4, Space.x2, Space.x4, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.smart_toy_outlined, size: 16, color: p.textMuted),
+              const SizedBox(width: Space.x2),
+              Expanded(
+                child: PlainRemoteText(
+                  s.profileName ?? '(PC에서 지워진 프로필)',
+                  key: const ValueKey('ai-profile-name'),
+                  maxLines: 1,
+                  style: AppFonts.monoStyle(fontSize: 13, color: p.text, fontWeight: FontWeight.w500),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: Space.x2),
+          Wrap(
+            spacing: Space.x2,
+            runSpacing: Space.x1 + 2,
+            children: [
+              Tooltip(
+                message: aiAccessStatement,
+                child: Semantics(
+                  label: aiAccessStatement,
+                  child: ExcludeSemantics(
+                    child: Tag(
+                      aiAccessBadge,
+                      key: const ValueKey('ai-access-badge'),
+                      icon: Icons.folder_outlined,
+                    ),
+                  ),
+                ),
+              ),
+              if (s.shell)
+                const Tag(
+                  aiShellBadge,
+                  key: ValueKey('ai-shell-badge'),
+                  tone: Tone.warn,
+                  solid: true,
+                  icon: Icons.warning_amber_rounded,
+                ),
+              if (room.quiet)
+                const Tag(aiQuietLabel, key: ValueKey('ai-quiet'), icon: Icons.pause_circle_outline),
+            ],
+          ),
+          const SizedBox(height: Space.x2),
+          Row(
+            key: const ValueKey('ai-lease'),
+            children: [
+              Expanded(
+                child: s.lease.mine
+                    ? const StatusLabel(text: '입력 권한: 이 기기', tone: Tone.accent, maxLines: 1)
+                    : other
+                    ? StatusLabel(
+                        text: '입력 권한: 다른 기기${holder == null ? '' : ' · ${sanitizeSingleLine(holder)}'}',
+                        tone: Tone.warn,
+                        maxLines: 1,
+                      )
+                    : const StatusLabel(
+                        text: '입력 권한: 없음 (보내면 자동으로 얻음)',
+                        tone: Tone.neutral,
+                        filled: false,
+                        maxLines: 1,
+                      ),
+              ),
+              if (s.lease.mine)
+                TextButton(
+                  key: const ValueKey('ai-lease-release'),
+                  onPressed: onRelease,
+                  style: TextButton.styleFrom(textStyle: theme.textTheme.labelMedium),
+                  child: const Text('놓기'),
+                )
+              else if (other)
+                TextButton(
+                  key: const ValueKey('ai-takeover'),
+                  onPressed: onTakeover,
+                  style: TextButton.styleFrom(textStyle: theme.textTheme.labelMedium),
+                  child: const Text('가져오기'),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 하단 둥근 입력창. 비밀 모드면 [SecretInput.buildField] 고정 설정.
+class _InputRow extends StatelessWidget {
+  const _InputRow({
+    required this.input,
+    required this.secret,
+    required this.secretMode,
+    required this.locked,
+    required this.onToggleSecret,
+    required this.onSend,
+  });
+
+  final TextEditingController input;
+  final SecretInput secret;
+  final bool secretMode;
+  final bool locked;
+  final VoidCallback onToggleSecret;
+  final VoidCallback onSend;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    OutlineInputBorder border(Color c, [double w = 1]) => OutlineInputBorder(
+      borderRadius: BorderRadius.circular(Radii.input),
+      borderSide: BorderSide(color: c, width: w),
+    );
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: input,
+      builder: (context, value, _) {
+        final hasText = secretMode || value.text.trim().isNotEmpty;
+        final canSend = !locked && hasText;
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            SizedBox(
+              width: 44,
+              height: 48,
+              child: IconButton(
+                key: const ValueKey('ai-secret-toggle'),
+                tooltip: secretMode ? '일반 입력으로' : '비밀 입력 (화면·기록에 남지 않음)',
+                isSelected: secretMode,
+                icon: Icon(secretMode ? Icons.lock : Icons.lock_open_outlined, color: secretMode ? p.warn : p.textMuted),
+                onPressed: onToggleSecret,
+              ),
+            ),
+            Expanded(
+              child: secretMode
+                  ? secret.buildField(
+                      key: const ValueKey('ai-secret-field'),
+                      label: '비밀 입력 (화면·기록에 남지 않음)',
+                      onSubmitted: onSend,
+                    )
+                  : ConstrainedBox(
+                      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.3),
+                      child: TextField(
+                        key: const ValueKey('ai-input'),
+                        controller: input,
+                        minLines: 1,
+                        maxLines: null,
+                        keyboardType: TextInputType.multiline,
+                        textInputAction: TextInputAction.newline,
+                        autocorrect: false,
+                        enableIMEPersonalizedLearning: false,
+                        smartDashesType: SmartDashesType.disabled,
+                        smartQuotesType: SmartQuotesType.disabled,
+                        style: theme.textTheme.bodyLarge,
+                        decoration: InputDecoration(
+                          hintText: locked ? '입력 잠김 · 쓴 글은 초안으로 남습니다' : 'CLI에 보낼 글',
+                          hintMaxLines: 1,
+                          fillColor: p.surface,
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                          enabledBorder: border(p.border),
+                          focusedBorder: border(p.accent, 1.5),
+                        ),
+                      ),
+                    ),
+            ),
+            const SizedBox(width: Space.x2),
+            SizedBox(
+              width: 48,
+              height: 48,
+              child: PressScale(
+                enabled: canSend,
+                child: IconButton.filled(
+                  key: const ValueKey('ai-send'),
+                  tooltip: secretMode ? '비밀 입력 보내기' : '보내기',
+                  style: IconButton.styleFrom(
+                    backgroundColor: p.accent,
+                    foregroundColor: p.onAccent,
+                    disabledBackgroundColor: p.surfaceAlt,
+                    disabledForegroundColor: p.textMuted,
+                    shape: const CircleBorder(),
+                  ),
+                  icon: const Icon(Icons.arrow_upward_rounded),
+                  onPressed: canSend ? onSend : null,
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// 내 메시지(오른쪽, 흰 말풍선·검은 글자)와 전달 상태.
+class _UserBubble extends StatelessWidget {
+  const _UserBubble({required this.item, required this.canRetry, required this.onRetry});
+
+  final AiUserItem item;
+  final bool canRetry;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    final text = item.text;
+    final retry = canRetry && item.mine && !item.secret && text != null && item.linkLost;
+    return Align(
+      alignment: Alignment.centerRight,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.85),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: Space.x1),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              if (!item.mine)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 2, right: Space.x1),
+                  child: Text('다른 기기', style: theme.textTheme.labelSmall),
+                ),
+              Container(
+                key: const ValueKey('ai-user-bubble'),
+                padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                decoration: BoxDecoration(
+                  color: p.accent,
+                  borderRadius: const BorderRadius.only(
+                    topLeft: Radius.circular(Radii.bubble),
+                    topRight: Radius.circular(Radii.bubble),
+                    bottomLeft: Radius.circular(Radii.bubble),
+                    bottomRight: Radius.circular(Radii.bubbleTail),
+                  ),
+                ),
+                child: item.secret || text == null
+                    ? Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.lock, size: 16, color: p.onAccent),
+                          const SizedBox(width: Space.x2),
+                          Text(
+                            '비밀 입력 (표시하지 않음)',
+                            style: theme.textTheme.bodyMedium?.copyWith(color: p.onAccent),
+                          ),
+                        ],
+                      )
+                    : PlainRemoteText(
+                        capDisplayLines(text),
+                        style: theme.textTheme.bodyMedium?.copyWith(color: p.onAccent),
+                      ),
+              ),
+              const SizedBox(height: Space.x1),
+              DeliveryChip(
+                look: DeliveryLook.ofMessage(item),
+                reason: item.reason == null ? null : aiReasonLabel(item.reason!),
+              ),
+              if (retry)
+                Padding(
+                  padding: const EdgeInsets.only(top: Space.x1),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Text(
+                        '연결이 끊겨 결과를 모릅니다. 다시 보내지 않았습니다.',
+                        textAlign: TextAlign.end,
+                        style: theme.textTheme.labelSmall?.copyWith(color: p.warn),
+                      ),
+                      TextButton(
+                        key: const ValueKey('ai-retry-same'),
+                        onPressed: onRetry,
+                        child: const Text('같은 요청으로 상태 확인'),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// CLI 출력(왼쪽 카드). 기본은 고정폭 일반 텍스트, 사용자가 고르면 [SafeMarkdown].
+class _OutputBubble extends StatelessWidget {
+  const _OutputBubble({required this.item, required this.markdown, required this.onToggle});
+
+  final AiOutputItem item;
+  final bool markdown;
+  final VoidCallback onToggle;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    final live = !item.isFinal;
+    final mono = AppFonts.monoStyle(fontSize: 13, color: p.text, height: 1.45);
+    final body = sanitizeCliText(item.text);
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.92),
+        child: Container(
+          key: ValueKey(live ? 'ai-output-live' : 'ai-output'),
+          margin: const EdgeInsets.symmetric(vertical: Space.x1),
+          padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+          decoration: BoxDecoration(
+            color: p.surface,
+            border: Border.all(color: p.border),
+            borderRadius: const BorderRadius.only(
+              topLeft: Radius.circular(Radii.bubble),
+              topRight: Radius.circular(Radii.bubble),
+              bottomLeft: Radius.circular(Radii.bubbleTail),
+              bottomRight: Radius.circular(Radii.bubble),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Text('CLI', style: AppFonts.monoStyle(fontSize: 11, color: p.textMuted)),
+                  const SizedBox(width: Space.x2),
+                  Expanded(
+                    child: Wrap(
+                      spacing: Space.x1,
+                      runSpacing: 2,
+                      children: [
+                        if (live) const Tag('출력 중', key: ValueKey('ai-output-live-tag')),
+                        if (item.screen) const Tag('마지막 화면'),
+                        if (item.lowConfidence) const Tag('정확도 낮음', tone: Tone.warn),
+                        if (item.truncated) const Tag('일부 잘림', tone: Tone.warn),
+                        if (item.masked) const Tag('가린 줄 있음', icon: Icons.visibility_off_outlined),
+                      ],
+                    ),
+                  ),
+                  if (!live && body.isNotEmpty)
+                    TextButton(
+                      key: const ValueKey('ai-md-toggle'),
+                      onPressed: onToggle,
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        textStyle: theme.textTheme.labelSmall,
+                      ),
+                      child: Text(markdown ? '일반 텍스트로 보기' : 'Markdown으로 보기'),
+                    ),
+                ],
+              ),
+              const SizedBox(height: Space.x1),
+              if (markdown && !live)
+                SafeMarkdown(item.text, style: theme.textTheme.bodyMedium?.copyWith(color: p.text))
+              else
+                Text.rich(
+                  TextSpan(
+                    children: [
+                      TextSpan(text: capDisplayLines(body)),
+                      if (live)
+                        TextSpan(
+                          text: '▍',
+                          semanticsLabel: '출력 중',
+                          style: TextStyle(color: p.textMuted),
+                        ),
+                    ],
+                  ),
+                  key: const ValueKey('ai-output-text'),
+                  style: mono,
+                ),
+              if (item.broken)
+                Padding(
+                  padding: const EdgeInsets.only(top: Space.x1),
+                  child: Text(
+                    '중간 출력을 놓쳤습니다. 최종 출력을 기다리는 중',
+                    style: theme.textTheme.labelSmall?.copyWith(color: p.warn),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 시스템 알림: 가운데 작은 글자.
+class _NoticeLine extends StatelessWidget {
+  const _NoticeLine({required this.item});
+
+  final AiNoticeItem item;
+
+  static String label(AiNoticeItem n) {
+    final c = n.code;
+    if (c.startsWith('session.ended.')) return aiEndLabel(c.substring('session.ended.'.length), n.number);
+    return switch (c) {
+      'lease.lost' => n.deviceName == null
+          ? '다른 기기가 입력 권한을 가져갔습니다'
+          : '"${sanitizeSingleLine(n.deviceName!)}" 기기가 입력 권한을 가져갔습니다',
+      'history.cleared' => '이 방의 기록이 지워졌습니다',
+      'history.unavailable' => '기록을 저장하지 못해 다음 시작까지 입력이 잠깁니다 (CLI는 계속 실행됨)',
+      'room.create.failed' =>
+        '시작 실패: ${aiErrorLabel(n.detail ?? '')}${n.number == null ? '' : ' (종료 코드 ${n.number})'}',
+      'approval.unsolicited' => '이 기기가 요청하지 않은 서명 요청을 무시했습니다',
+      'approval.mismatch' => '서명 요청이 질문과 맞지 않아 서명하지 않았습니다',
+      _ => c,
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final warn = item.code != 'history.cleared' && !item.code.startsWith('session.ended.killed');
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: Space.x2),
+      child: Center(
+        child: Container(
+          key: const ValueKey('ai-notice'),
+          padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: 5),
+          decoration: BoxDecoration(
+            color: warn ? p.warnSoft : p.surface,
+            borderRadius: BorderRadius.circular(Radii.control),
+            border: Border.all(color: warn ? p.softBorder(p.warn) : p.border),
+          ),
+          child: Text(
+            label(item),
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              color: warn ? p.warn : p.textMuted,
+              height: 1.4,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 끊김 표시(출력 일부 누락·감지 후보 누락·기록 일부 없음).
+class _GapMarker extends StatelessWidget {
+  const _GapMarker({required this.item});
+
+  final AiGapItem item;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final text = switch (item.kind) {
+      AiGapKind.output =>
+        '출력 일부가 빠졌습니다${item.count > 0 ? ' (${formatBytes(item.count)})' : ''}',
+      AiGapKind.interaction => '감지한 질문 ${item.count}개를 알리지 않았습니다 (분당 상한)',
+      AiGapKind.history => '여기서부터 앞쪽 기록 일부를 받지 못했습니다',
+    };
+    return Padding(
+      key: const ValueKey('ai-gap'),
+      padding: const EdgeInsets.symmetric(vertical: Space.x2),
+      child: Row(
+        children: [
+          Expanded(child: Divider(color: p.softBorder(p.warn))),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Space.x2),
+            child: Text(
+              '⋯ $text ⋯',
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(color: p.warn),
+            ),
+          ),
+          Expanded(child: Divider(color: p.softBorder(p.warn))),
+        ],
+      ),
+    );
+  }
+}
+
+/// 목록 맨 위(가장 오래된 쪽): 이전 기록 불러오기.
+class _OlderRow extends StatelessWidget {
+  const _OlderRow({required this.room, required this.onLoad});
+
+  final AiRoom room;
+  final VoidCallback onLoad;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    final Widget child;
+    if (room.pageRequestId != null) {
+      child = Text('이전 기록 불러오는 중…', style: theme.textTheme.labelSmall?.copyWith(color: p.textMuted));
+    } else if (room.canLoadOlder) {
+      child = TextButton.icon(
+        key: const ValueKey('ai-load-older'),
+        onPressed: onLoad,
+        icon: const Icon(Icons.history, size: 16),
+        label: const Text('이전 기록 불러오기'),
+      );
+    } else {
+      child = Text(
+        '더 오래된 기록은 이 화면에 두지 않습니다 (메모리 상한)',
+        style: theme.textTheme.labelSmall?.copyWith(color: p.textMuted),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: Space.x2),
+      child: Center(child: child),
+    );
+  }
+}

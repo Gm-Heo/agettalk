@@ -282,14 +282,24 @@ void main() {
               reason: 'missing $k',
             );
           }
-          expect(
-            () => ai(type, {
+          if (type == 'history.page.result' && k == 'events') {
+            // 목록 안의 틀린 이벤트 하나는 그 자리만 건너뛴다(S10 리뷰).
+            final p = ai(type, {
               ...payload,
               k: [1],
-            }),
-            throwsA(anything),
-            reason: 'wrong type $k',
-          );
+            }) as AiHistoryPageResult;
+            expect(p.events, isEmpty);
+            expect(p.skippedAt, [0]);
+          } else {
+            expect(
+              () => ai(type, {
+                ...payload,
+                k: [1],
+              }),
+              throwsA(anything),
+              reason: 'wrong type $k',
+            );
+          }
           if (nullable.contains(k)) {
             ai(type, {...payload, k: null});
           } else {
@@ -481,8 +491,8 @@ void main() {
         res('unconfirmed'),
         res('delivery_unknown'),
         res('stale'),
-        res('stale', {'reason': 'signature_refused'}),
         res('stale', {'reason': 'bridge_restart'}),
+        res('stale', {'reason': 'lease_lost'}),
         res('expired'),
         res('queued'),
         res('failed', {'reason': 'exited'}),
@@ -498,6 +508,8 @@ void main() {
         res('pending'),
         res('handled', {'reason': 'exited'}),
         res('stale', {'reason': 'because'}),
+        // S9 리뷰 뒤 서버가 보내지 않는 값(서명 무효 5회는 rate.limited).
+        res('stale', {'reason': 'signature_refused'}),
         res('stale', {'deviceId': 'd', 'optionId': 'yes'}),
         res('consumed', {'deviceId': 'd'}),
       ]) {
@@ -652,26 +664,102 @@ void main() {
       );
     });
 
-    test('history events: increasing seq, persisted types, same room', () {
-      final base = valid['history.page.result']!.$1;
-      Map<String, Object?> ev(int seq, String type, Map<String, Object?> p) => {
-        'seq': seq,
-        'type': type,
-        'timestamp': '2026-12-07T00:00:00Z',
-        'payload': p,
-      };
-      for (final events in [
-        [ev(3, 'message.output', output()), ev(3, 'message.output', output())],
-        [ev(3, 'message.delta', valid['message.delta']!.$1)],
-        [
-          ev(3, 'message.output', {...output(), 'roomId': 'other'}),
-        ],
-      ]) {
+    test(
+      'history events: a bad event (seq order, non-persisted type, other room, '
+      'bad payload) is skipped in place, the rest is kept',
+      () {
+        final base = valid['history.page.result']!.$1;
+        Map<String, Object?> ev(int seq, String type, Map<String, Object?> p) =>
+            {
+              'seq': seq,
+              'type': type,
+              'timestamp': '2026-12-07T00:00:00Z',
+              'payload': p,
+            };
+        for (final (events, kept, skipped) in [
+          (
+            [
+              ev(3, 'message.output', output()),
+              ev(3, 'message.output', output()),
+            ],
+            [3],
+            [1],
+          ),
+          ([ev(3, 'message.delta', valid['message.delta']!.$1)], <int>[], [0]),
+          (
+            [
+              ev(2, 'message.output', output()),
+              ev(3, 'message.output', {...output(), 'roomId': 'other'}),
+              ev(4, 'message.output', {...output(), 'confidence': 'x'}),
+              ev(5, 'message.output', output()),
+            ],
+            [2, 5],
+            [1, 1],
+          ),
+          (<Object?>[1, 'x', null], <int>[], [0, 0, 0]),
+        ]) {
+          final p = ai('history.page.result', {
+            ...base,
+            'events': events,
+          }) as AiHistoryPageResult;
+          expect(p.events.map((e) => e.seq), kept);
+          expect(p.skippedAt, skipped);
+        }
+        // 목록 자체가 틀리면 프레임 전체를 거부한다.
         expect(
-          () => ai('history.page.result', {...base, 'events': events}),
+          () => ai('history.page.result', {...base, 'events': 'x'}),
           throwsA(anything),
         );
+        expect(
+          () => ai('history.page.result', {
+            ...base,
+            'events': List.filled(AiLimits.maxPageEvents + 1, 1),
+          }),
+          throwsA(anything),
+        );
+      },
+    );
+
+    test('a malformed persisted event with a seq is surfaced, not thrown, for the session', () {
+      final bad = {...output(), 'confidence': 'x'};
+      final f = serverFrame('message.output', bad, roomId: room, sequence: 7);
+      expect(() => IncomingEvent.parse(f), throwsA(anything));
+      final ev = IncomingEvent.parseForSession(f);
+      expect(ev, isA<MalformedAiPersistedEvent>());
+      expect((ev as MalformedAiPersistedEvent).sequence, 7);
+      expect(ev.roomIdHint, room);
+      // seq 없는(비영속) 것, 영속이 아닌 type, envelope 오류는 그대로 거부한다.
+      for (final frame in [
+        serverFrame('message.output', bad, roomId: room),
+        serverFrame('message.delta', {
+          ...valid['message.delta']!.$1,
+          'text': 1,
+        }, sequence: 8),
+        serverFrame('room.state', {...state(), 'kind': 'ssh'}, sequence: 9),
+        '{"type":"message.output"}',
+      ]) {
+        expect(() => IncomingEvent.parseForSession(frame), throwsA(anything));
       }
+      // AI 형식의 room.state 는 영속 대상이다.
+      expect(
+        IncomingEvent.parseForSession(
+          serverFrame('room.state', {...state(), 'phase': 'x'}, sequence: 9),
+        ),
+        isA<MalformedAiPersistedEvent>(),
+      );
+    });
+
+    test('room.state of an unknown room kind is hidden, as in room.list', () {
+      final ev = IncomingEvent.parse(
+        serverFrame('room.state', {'v': 1, 'roomId': 'r-9', 'kind': 'k8s'}),
+      );
+      expect(ev, isA<UnmodeledServerEvent>());
+      expect(
+        () => IncomingEvent.parse(
+          serverFrame('room.state', {'v': 1, 'roomId': 'r-9', 'kind': 3}),
+        ),
+        throwsA(anything),
+      );
     });
 
     test('sync.snapshot/complete: epoch format', () {

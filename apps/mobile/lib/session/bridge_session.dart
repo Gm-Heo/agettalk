@@ -1,8 +1,11 @@
 /// 검증된 mTLS WSS 연결([PinnedConnection]) 위의 세션 한 번. 연결마다 새로 만든다.
 ///
 /// - 첫 프레임은 `hello` 여야 하고, 그 `bridgeId`·`deviceId` 가 저장된 등록과 같아야 한다.
-/// - 그 뒤 프레임은 [IncomingEvent.parse] 로 엄격하게 해석한다. 해석할 수 없는 프레임이 하나라도
-///   오면 연결을 닫는다(fail closed: 모르는 상태로 계속 가지 않는다).
+/// - 그 뒤 프레임은 [IncomingEvent.parseForSession] 으로 엄격하게 해석한다. 해석할 수 없는
+///   프레임이 하나라도 오면 연결을 닫는다(fail closed: 모르는 상태로 계속 가지 않는다).
+///   예외 하나: envelope 은 정상이고 seq 가 붙은 AI 방 영속 이벤트의 payload 만 틀리면
+///   [MalformedAiPersistedEvent] 로 넘긴다. 받는 쪽이 replay 의 한 줄이면 건너뛰고, 아니면
+///   [closeProtocol] 로 닫는다(PROTOCOL.md §11.4, S10 리뷰).
 /// - 프레임 내용은 어디에도 로그로 남기지 않는다.
 library;
 
@@ -149,7 +152,7 @@ class BridgeSession {
     if (_done.isCompleted) return;
     final IncomingEvent ev;
     try {
-      ev = IncomingEvent.parse(frame);
+      ev = IncomingEvent.parseForSession(frame);
     } on ProtocolException {
       // 내용은 남기지 않는다. 연결을 닫는다.
       unawaited(_closeWith(const SessionClosed('protocol')));
@@ -182,6 +185,9 @@ class BridgeSession {
   }
 
   Future<void> close() => _closeWith(const SessionClosed('local'));
+
+  /// 받은 이벤트를 해석·적용할 수 없어 닫는다(`protocol`, 자동 재접속 대상).
+  Future<void> closeProtocol() => _closeWith(const SessionClosed('protocol'));
 
   void _finish(SessionClosed reason) {
     if (_done.isCompleted) return;

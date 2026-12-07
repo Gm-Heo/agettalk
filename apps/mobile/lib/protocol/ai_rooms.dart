@@ -123,6 +123,10 @@ enum AiMessageState {
 }
 
 /// 실패 이유 (Rust `FailReason`) 와 `interaction.resolved.reason` 의 추가 값.
+///
+/// S9 리뷰 뒤 서버는 `stale{reason:"signature_refused"}` 를 보내지 않는다(서명 무효 5회는 그 기기의
+/// 허용 답에 `rate.limited`, PROTOCOL.md §11.5). 그래서 그 값은 목록에 없다: 오면 `proto.invalid`
+/// (live 는 연결 종료, replay·기록 안이면 그 이벤트만 건너뛴다).
 abstract final class AiReasons {
   static const Set<String> delivery = {
     'exited',
@@ -132,11 +136,7 @@ abstract final class AiReasons {
     'history_unavailable',
     'stale',
   };
-  static const Set<String> interaction = {
-    ...delivery,
-    'bridge_restart',
-    'signature_refused',
-  };
+  static const Set<String> interaction = {...delivery, 'bridge_restart'};
 }
 
 /// `session.ended.reason` (§11.2).
@@ -1226,7 +1226,11 @@ const Set<String> aiPersistedTypes = {
   MessageTypes.roomHistoryCleared,
 };
 
-List<AiHistoryEvent> _historyEvents(
+/// 기록 목록(`events`)을 읽는다. 목록 자체(배열·개수 상한)가 틀리면 프레임 전체를 거부하지만,
+/// **이벤트 하나**가 틀리면(형식·모르는 값·다른 방·seq 역순) 그 이벤트만 건너뛰고 그 자리를
+/// [skippedAt] 에 남긴다: 기록 한 줄 때문에 방 전체(또는 연결)를 잃지 않게 한다. 건너뛴 이벤트는
+/// 어디에도 적용하지 않으며 화면은 그 자리에 끊김 표시를 둔다.
+({List<AiHistoryEvent> events, List<int> skippedAt}) _historyEvents(
   StrictJsonReader r,
   String ctx,
   String roomId,
@@ -1234,31 +1238,39 @@ List<AiHistoryEvent> _historyEvents(
 ) {
   final raw = r.list('events', maxLength: maxLength);
   final out = <AiHistoryEvent>[];
+  final skipped = <int>[];
   var last = -1;
   for (var i = 0; i < raw.length; i++) {
-    final m = raw[i];
-    if (m is! Map<String, Object?>) {
-      throw ProtocolException.invalid('$ctx.events[$i] must be an object');
+    try {
+      final m = raw[i];
+      if (m is! Map<String, Object?>) {
+        throw ProtocolException.invalid('$ctx.events[$i] must be an object');
+      }
+      final e = _reader(m, '$ctx.events', const {
+        'seq',
+        'type',
+        'timestamp',
+        'payload',
+      }, versioned: false);
+      final seq = e.integer('seq', min: 1);
+      if (seq <= last) {
+        throw ProtocolException.invalid('$ctx.events: seq not increasing');
+      }
+      last = seq;
+      final type = e.oneOf('type', aiPersistedTypes);
+      final payload = _decodeTyped(type, _object(e, 'payload'));
+      if (payload == null || payload.roomId != roomId) {
+        throw ProtocolException.invalid('$ctx.events[$i]: another room');
+      }
+      out.add(AiHistoryEvent(seq, type, e.timestamp('timestamp'), payload));
+    } on ProtocolException {
+      skipped.add(out.length);
     }
-    final e = _reader(m, '$ctx.events', const {
-      'seq',
-      'type',
-      'timestamp',
-      'payload',
-    }, versioned: false);
-    final seq = e.integer('seq', min: 1);
-    if (seq <= last) {
-      throw ProtocolException.invalid('$ctx.events: seq not increasing');
-    }
-    last = seq;
-    final type = e.oneOf('type', aiPersistedTypes);
-    final payload = _decodeTyped(type, _object(e, 'payload'));
-    if (payload == null || payload.roomId != roomId) {
-      throw ProtocolException.invalid('$ctx.events[$i]: another room');
-    }
-    out.add(AiHistoryEvent(seq, type, e.timestamp('timestamp'), payload));
   }
-  return List.unmodifiable(out);
+  return (
+    events: List.unmodifiable(out),
+    skippedAt: List.unmodifiable(skipped),
+  );
 }
 
 /// `history.page.result` (요청 기기에만). 오래된 것부터, ≤ 100개·200 KiB.
@@ -1267,12 +1279,16 @@ class AiHistoryPageResult extends AiPayload {
     required this.roomId,
     required this.events,
     required this.more,
+    this.skippedAt = const [],
   });
 
   @override
   final String roomId;
   final List<AiHistoryEvent> events;
   final bool more;
+
+  /// 해석하지 못해 건너뛴 이벤트의 자리: 값 `k` 는 "[events] 의 `k` 번째 앞"(끝이면 길이).
+  final List<int> skippedAt;
 
   static AiHistoryPageResult fromPayload(Map<String, Object?> p) {
     final r = _reader(p, 'history.page.result', const {
@@ -1281,14 +1297,16 @@ class AiHistoryPageResult extends AiPayload {
       'more',
     });
     final roomId = r.protocolId('roomId');
+    final h = _historyEvents(
+      r,
+      'history.page.result',
+      roomId,
+      AiLimits.maxPageEvents,
+    );
     return AiHistoryPageResult(
       roomId: roomId,
-      events: _historyEvents(
-        r,
-        'history.page.result',
-        roomId,
-        AiLimits.maxPageEvents,
-      ),
+      events: h.events,
+      skippedAt: h.skippedAt,
       more: r.boolean('more'),
     );
   }
@@ -1302,12 +1320,16 @@ class AiSnapshotRoom {
     required this.events,
     required this.more,
     required this.history,
+    this.skippedAt = const [],
   });
 
   final String roomId;
   final AiRoomState state;
   final List<AiHistoryEvent> events;
   final bool more;
+
+  /// 해석하지 못해 건너뛴 이벤트의 자리([AiHistoryPageResult.skippedAt] 와 같은 뜻).
+  final List<int> skippedAt;
 
   /// `ok` / `damaged` / `unavailable`.
   final String history;
@@ -1362,16 +1384,18 @@ class AiSyncSnapshot extends AiPayload {
           'sync.snapshot.rooms: bad roomId',
         );
       }
+      final h = _historyEvents(
+        x,
+        'sync.snapshot',
+        roomId,
+        AiLimits.maxSnapshotEvents,
+      );
       rooms.add(
         AiSnapshotRoom(
           roomId: roomId,
           state: state,
-          events: _historyEvents(
-            x,
-            'sync.snapshot',
-            roomId,
-            AiLimits.maxSnapshotEvents,
-          ),
+          events: h.events,
+          skippedAt: h.skippedAt,
           more: x.boolean('more'),
           history: x.oneOf('history', const {'ok', 'damaged', 'unavailable'}),
         ),

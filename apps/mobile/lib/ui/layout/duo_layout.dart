@@ -24,6 +24,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../session/room_repository.dart';
+import '../screens/ai_room_screen.dart';
 import '../screens/room_screen.dart';
 import '../theme.dart';
 import '../widgets/app_rail.dart';
@@ -109,11 +110,12 @@ class RailController extends ChangeNotifier {
   }
 }
 
-/// 둘째 영역에 열린 방.
+/// 둘째 영역에 열린 방. [ai] 면 AI CLI 방 화면, 아니면 SSH·DB 방 화면.
 class PaneSelection {
-  const PaneSelection(this.repo, this.roomId);
+  const PaneSelection(this.repo, this.roomId, {this.ai = false});
   final RoomRepository repo;
   final String roomId;
+  final bool ai;
 }
 
 class PaneController extends ChangeNotifier {
@@ -128,11 +130,11 @@ class PaneController extends ChangeNotifier {
 
   PaneSelection? get selected => _selected;
 
-  void select(RoomRepository repo, String roomId) {
+  void select(RoomRepository repo, String roomId, {bool ai = false}) {
     if (_disposed) return;
     final cur = _selected;
-    if (cur != null && identical(cur.repo, repo) && cur.roomId == roomId) return;
-    _selected = PaneSelection(repo, roomId);
+    if (cur != null && identical(cur.repo, repo) && cur.roomId == roomId && cur.ai == ai) return;
+    _selected = PaneSelection(repo, roomId, ai: ai);
     notifyListeners();
   }
 
@@ -360,9 +362,11 @@ class _DetailPane extends StatelessWidget {
         // Hero 컨트롤러는 Navigator 하나만 쓸 수 있다(앱의 Navigator 가 이미 쓴다).
         return HeroControllerScope.none(
           child: Navigator(
-            key: ValueKey('detail-${sel.repo.bridgeId}-${sel.roomId}'),
+            key: ValueKey('detail-${sel.ai ? 'ai' : 'room'}-${sel.repo.bridgeId}-${sel.roomId}'),
             onGenerateRoute: (_) => MaterialPageRoute<void>(
-              builder: (_) => RoomScreen(repo: sel.repo, roomId: sel.roomId),
+              builder: (_) => sel.ai
+                  ? AiRoomScreen(repo: sel.repo, roomId: sel.roomId)
+                  : RoomScreen(repo: sel.repo, roomId: sel.roomId),
             ),
           ),
         );

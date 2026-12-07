@@ -9,12 +9,15 @@ import 'package:agettalk/dev/server_frames.dart';
 import 'package:agettalk/protocol/protocol.dart';
 import 'package:agettalk/session/ai_room_model.dart';
 import 'package:agettalk/session/ai_rooms_controller.dart';
+import 'package:agettalk/session/room_models.dart' show LinkState;
 import 'package:agettalk/session/room_repository.dart';
 import 'package:agettalk/session/secret_input.dart';
 import 'package:agettalk/session/sync_client.dart';
+import 'package:agettalk/ui/widgets/approval_sheet.dart' show kApprovalDwell;
 import 'package:flutter_test/flutter_test.dart';
 
 import '../support/fake_bridge.dart';
+import '../support/fake_timers.dart';
 
 const room = 'room-ai-1';
 const epochA = '0123456789abcdef0123456789abcdef';
@@ -83,7 +86,7 @@ Map<String, Object?> detected({
 };
 
 class H {
-  H() {
+  H({bool autoReconnect = false}) {
     repo = RoomRepository(
       bridgeId: fbBridgeId,
       deviceId: fbDeviceId,
@@ -92,13 +95,34 @@ class H {
       approvalKeys: keys,
       monotonic: () => clock,
       wallClock: () => now,
+      aiTimer: timers.create,
+      autoReconnect: autoReconnect,
     );
   }
 
   final connector = FakeConnector(historyEpoch: epochA);
   final keys = FakeApprovalKeyStore();
-  Duration clock = Duration.zero;
+  final timers = FakeTimers();
+
+  /// 단조 시계. 바꾸기만 하면 타이머는 울리지 않는다(울리려면 [advance]).
+  Duration get clock => timers.now;
+  set clock(Duration v) => timers.now = v;
   DateTime now = DateTime.utc(2026, 12, 7);
+
+  Future<void> advance(Duration d) async {
+    timers.advance(d);
+    await pumpEventQueue();
+  }
+
+  int get syncRequests => bridge.ofType('sync.request').length;
+
+  /// 서명 확인: 보여 주고, 최소 표시 시간을 기다린 뒤 서명한다.
+  Future<void> showAndConfirm(AiApprovalCard c) async {
+    c.flow!.markShown();
+    clock += AiRoomLimits.approvalDwell;
+    await ai.confirmSignature(c);
+  }
+
   late final RoomRepository repo;
 
   AiRoomsController get ai => repo.ai;
@@ -250,10 +274,10 @@ void main() {
       await h.live('message.output', out('m-11', 'live'), seq: 11);
       await h.reconnect();
       expect(h.lastSync(), {'afterSequence': 10, 'historyEpoch': epochA});
-      final crid = h.bridge.crid(h.bridge.last('sync.request'));
-      await h.live('message.output', out('m-9', 'old'), seq: 9, crid: crid);
-      await h.live('message.output', out('m-11', 'live'), seq: 11, crid: crid);
-      await h.live('message.output', out('m-12', 'new'), seq: 12, crid: crid);
+      // replay 이벤트는 live 와 같은 형식(원래 seq·timestamp)이며 clientRequestId 가 없다(§11.4).
+      await h.live('message.output', out('m-9', 'old'), seq: 9);
+      await h.live('message.output', out('m-11', 'live'), seq: 11);
+      await h.live('message.output', out('m-12', 'new'), seq: 12);
       await h.complete(12);
       expect(h.r.items.whereType<AiOutputItem>().map((i) => i.messageId), [
         'm-11',
@@ -284,32 +308,40 @@ void main() {
       () async {
         final h = H();
         await h.online(10);
+        h.clock += const Duration(seconds: 5);
         await h.live('sync.gap', {'v': 1, 'fromSequence': 7, 'toSequence': 9});
         expect(h.lastSync(), {'afterSequence': 6, 'historyEpoch': epochA});
-        final n = h.bridge.ofType('sync.request').length;
+        final n = h.syncRequests;
         // 진행 중: 바로 보내지 않는다. W(12) 이하이면 덮였다.
         await h.live('sync.gap', {
           'v': 1,
           'fromSequence': 11,
           'toSequence': 12,
         });
-        expect(h.bridge.ofType('sync.request').length, n);
+        expect(h.syncRequests, n);
         await h.complete(12);
-        expect(h.bridge.ofType('sync.request').length, n);
-        // W 밖이면 끝난 뒤 다시.
+        expect(h.syncRequests, n);
+        // W 밖이면 끝난 뒤 다시(앞 요청에서 최소 간격 뒤).
         await h.live('sync.gap', {
           'v': 1,
           'fromSequence': 13,
           'toSequence': 13,
         });
-        expect(h.bridge.ofType('sync.request').length, n + 1);
+        expect(
+          h.syncRequests,
+          n,
+          reason: 'min interval since the last request',
+        );
+        await h.advance(SyncCursor.minInterval);
+        expect(h.syncRequests, n + 1);
         await h.live('sync.gap', {
           'v': 1,
           'fromSequence': 20,
           'toSequence': 30,
         });
         await h.complete(25);
-        expect(h.bridge.ofType('sync.request').length, n + 2);
+        await h.advance(SyncCursor.minInterval);
+        expect(h.syncRequests, n + 2);
         expect(h.lastSync()['afterSequence'], 19);
       },
     );
@@ -628,8 +660,7 @@ void main() {
         throwsStateError,
         reason: 'not shown',
       );
-      c.flow!.markShown();
-      await h.ai.confirmSignature(c);
+      await h.showAndConfirm(c);
       final f = h.keys.signCalls.single;
       expect(f.kind, 'ai.approve');
       expect(f.keyId, '');
@@ -703,8 +734,7 @@ void main() {
           crid: h.bridge.crid(h.bridge.last('approval.response')),
         );
         h.keys.failSignWith = 'approval.cancelled';
-        c.flow!.markShown();
-        await h.ai.confirmSignature(c);
+        await h.showAndConfirm(c);
         expect(c.flow!.stage, AiAnswerStage.signFailed);
         expect(c.flow!.error, 'approval.cancelled');
         expect(h.bridge.ofType('approval.sign'), isEmpty);
@@ -712,34 +742,129 @@ void main() {
       },
     );
 
-    test('server refuses the signature; after 5 the card is stale', () async {
+    test('after 5 refused signatures the allow answer gets rate.limited; '
+        'the card stays open and "no" still works', () async {
       final (h, c) = await card();
+      for (var i = 1; i <= 5; i++) {
+        h.ai.answer(c, 'yes');
+        await h.live(
+          'approval.challenge',
+          h.challenge(id: 'ch-$i'),
+          crid: h.bridge.crid(h.bridge.last('approval.response')),
+        );
+        await h.showAndConfirm(c);
+        await h.live('error', {
+          'code': 'approval.signature_invalid',
+          'message': 'x',
+        }, crid: h.bridge.crid(h.bridge.last('approval.sign')));
+        expect(c.flow!.stage, AiAnswerStage.refused);
+        expect(c.flow!.error, 'approval.signature_invalid');
+        expect(h.ai.answerable(c), isTrue);
+      }
+      // 서버(S9 리뷰): 이 기기는 이 요청에 새 challenge 를 받지 못한다. 요청은 닫히지 않는다.
+      h.ai.answer(c, 'yes');
+      final resp = h.bridge.last('approval.response');
+      await h.live('error', {
+        'code': 'rate.limited',
+        'message': 'x',
+      }, crid: h.bridge.crid(resp));
+      expect(c.flow!.stage, AiAnswerStage.refused);
+      expect(c.flow!.error, 'rate.limited');
+      expect(c.state, AiInteractionState.pending);
+      expect(h.repo.linkError, isNull);
+      expect(h.ai.owns(h.bridge.crid(resp)), isFalse);
+      expect(h.ai.answerable(c), isTrue);
+      h.ai.answer(c, 'no');
+      await h.live('approval.resolved', {
+        'v': 1,
+        'roomId': room,
+        'requestId': 'ir-1',
+        'optionId': 'no',
+        'state': 'consumed',
+      }, crid: h.bridge.crid(h.bridge.last('approval.response')));
+      expect(c.flow!.stage, AiAnswerStage.consumed);
+      expect(h.keys.signCalls, hasLength(5));
+    });
+
+    test('approval is confirmed only after the minimum display time', () async {
+      final (h, c) = await card();
+      expect(AiRoomLimits.approvalDwell, kApprovalDwell);
       h.ai.answer(c, 'yes');
       await h.live(
         'approval.challenge',
         h.challenge(),
         crid: h.bridge.crid(h.bridge.last('approval.response')),
       );
+      h.clock += const Duration(seconds: 5);
       c.flow!.markShown();
+      expect(c.flow!.shownAt, const Duration(seconds: 5));
+      await expectLater(h.ai.confirmSignature(c), throwsStateError);
+      h.clock += AiRoomLimits.approvalDwell - const Duration(milliseconds: 1);
+      // 다시 그려 markShown 을 또 불러도 처음 시각이 남는다.
+      c.flow!.markShown();
+      await expectLater(h.ai.confirmSignature(c), throwsStateError);
+      expect(c.flow!.stage, AiAnswerStage.challenged);
+      expect(h.keys.signCalls, isEmpty);
+      h.clock += const Duration(milliseconds: 1);
       await h.ai.confirmSignature(c);
-      await h.live('error', {
-        'code': 'approval.signature_invalid',
-        'message': 'x',
-      }, crid: h.bridge.crid(h.bridge.last('approval.sign')));
-      expect(c.flow!.stage, AiAnswerStage.refused);
-      expect(c.flow!.error, 'approval.signature_invalid');
-      expect(h.ai.answerable(c), isTrue);
-      await h.live('interaction.resolved', {
-        'v': 1,
-        'roomId': room,
-        'requestId': 'ir-1',
-        'state': 'stale',
-        'reason': 'signature_refused',
-      }, seq: 9);
-      expect(c.state, AiInteractionState.stale);
-      expect(c.reason, 'signature_refused');
-      expect(h.ai.answerable(c), isFalse);
+      expect(c.flow!.stage, AiAnswerStage.signSent);
+      expect(h.keys.signCalls, hasLength(1));
     });
+
+    test(
+      'two challenges, a late challenge, a challenge after a new session',
+      () async {
+        final (h, c) = await card();
+        h.ai.answer(c, 'yes');
+        final crid = h.bridge.crid(h.bridge.last('approval.response'));
+        await h.live('approval.challenge', h.challenge(id: 'ch-a'), crid: crid);
+        expect(c.flow!.challenge!.challengeId, 'ch-a');
+        // 같은 답에 두 번째 challenge: 받지 않는다(첫 것이 그대로).
+        await h.live('approval.challenge', h.challenge(id: 'ch-b'), crid: crid);
+        expect(c.flow!.challenge!.challengeId, 'ch-a');
+        expect((h.r.items.last as AiNoticeItem).code, 'approval.unsolicited');
+
+        // 세션이 바뀌면 받아 둔 challenge 는 서명하지 않는다.
+        await h.live('room.state', aiState(generation: 3, sessionId: 'sess-3'));
+        expect(c.flow!.stage, AiAnswerStage.voided);
+        c.flow!.markShown();
+        h.clock += AiRoomLimits.approvalDwell;
+        await expectLater(h.ai.confirmSignature(c), throwsStateError);
+        expect(h.keys.signCalls, isEmpty);
+      },
+    );
+
+    test(
+      'a late challenge for a voided answer is dropped and not awaited',
+      () async {
+        final (h, c) = await card();
+        h.ai.answer(c, 'yes');
+        final crid = h.bridge.crid(h.bridge.last('approval.response'));
+        await h.live('room.state', aiState(generation: 3, sessionId: 'sess-3'));
+        expect(c.flow!.stage, AiAnswerStage.voided);
+        expect(h.ai.owns(crid), isTrue);
+        await h.live('approval.challenge', h.challenge(), crid: crid);
+        expect(c.flow!.challenge, isNull);
+        expect(h.ai.owns(crid), isFalse);
+        expect((h.r.items.last as AiNoticeItem).code, 'approval.unsolicited');
+      },
+    );
+
+    test(
+      'a resync snapshot voids the answer in progress (no orphan flow)',
+      () async {
+        final (h, c) = await card();
+        h.ai.answer(c, 'yes');
+        final f = c.flow!;
+        h.ai.requestSync();
+        await h.snapshot([hist(3, 'interaction.detected', detected())]);
+        expect(f.stage, AiAnswerStage.voided);
+        expect(f.error, 'resync');
+        final fresh = h.r.items.whereType<AiApprovalCard>().single;
+        expect(fresh, isNot(same(c)));
+        expect(fresh.flow, isNull);
+      },
+    );
 
     test(
       'challenge older than 30 s is not signed; expired card not answerable',
@@ -828,15 +953,22 @@ void main() {
   });
 
   test('dev fake bridge: create -> ready -> output -> approval -> reconnect replay', () async {
+    // 시간에 기대지 않는다: 가짜 Bridge 는 프레임을 microtask 로 보내고(지연 0), 시험은 이벤트
+    // 큐만 비운다. AI 기록은 이 시험만의 저장소에 둔다(싱글턴 상태가 다른 시험으로 새지 않게).
+    var clock = Duration.zero;
     final repo = RoomRepository(
       bridgeId: devFakeBridgeId,
       deviceId: devFakeDeviceId,
       displayName: 'dev',
-      connector: DevFakeConnector(),
+      connector: DevFakeConnector(
+        latency: Duration.zero,
+        aiStore: DevFakeAiStore(),
+      ),
       approvalKeys: FakeApprovalKeyStore(),
+      monotonic: () => clock,
     );
-    Future<void> settle() =>
-        Future<void>.delayed(const Duration(milliseconds: 120));
+    addTearDown(repo.dispose);
+    Future<void> settle() => pumpEventQueue();
     await repo.connect();
     await settle();
     final ai = repo.ai;
@@ -858,6 +990,7 @@ void main() {
     ai.answer(c, 'yes');
     await settle();
     c.flow!.markShown();
+    clock += AiRoomLimits.approvalDwell;
     await ai.confirmSignature(c);
     await settle();
     expect(c.state, AiInteractionState.handled);
@@ -866,14 +999,460 @@ void main() {
     await repo.disconnect();
     await settle();
     await repo.connect();
-    await Future<void>.delayed(const Duration(milliseconds: 400));
+    await settle();
+    expect(ai.sync.hasCompleted, isTrue);
+    expect(ai.sync.phase, SyncPhase.idle);
     expect(ai.sync.hwm, greaterThanOrEqualTo(hwm));
     expect(
       ai.room(id)!.items.length,
       before,
       reason: 'replay adds nothing twice',
     );
-    repo.dispose();
+  });
+
+  test('dev fake stores are separate per test (no singleton leak)', () {
+    final a = DevFakeAiStore();
+    a.seq = 5;
+    expect(DevFakeAiStore().seq, 0);
+    expect(identical(DevFakeAiStore.instance, a), isFalse);
+  });
+
+  group('S10 review', () {
+    Map<String, Object?> badOut(String id) => {
+      ...out(id, 'x'),
+      'confidence': 'certain', // 목록 밖의 값
+    };
+
+    List<String> outputs(H h) => [
+      for (final i in h.r.items)
+        if (i is AiOutputItem)
+          i.messageId
+        else if (i is AiGapItem)
+          'gap:${i.kind.name}',
+    ];
+
+    test('a malformed persisted event in a replay is skipped with a gap; the room opens', () async {
+      final h = H();
+      await h.online(10);
+      await h.reconnect();
+      await h.live('message.output', out('m-11', 'a'), seq: 11);
+      await h.live('message.output', badOut('m-12'), seq: 12);
+      await h.live('message.output', out('m-13', 'c'), seq: 13);
+      await h.complete(13);
+      expect(h.repo.link, LinkState.online);
+      expect(h.bridge.closed, isFalse);
+      expect(outputs(h), ['m-11', 'gap:history', 'm-13']);
+      expect(h.ai.sync.hwm, 13);
+    });
+
+    test('a malformed live persisted event closes the connection; later frames are not applied', () async {
+      final h = H();
+      await h.online(10);
+      h.bridge.event(
+        'message.output',
+        badOut('m-11'),
+        roomId: room,
+        sequence: 11,
+      );
+      h.bridge.event(
+        'message.output',
+        out('m-12', 'after'),
+        roomId: room,
+        sequence: 12,
+      );
+      await pumpEventQueue();
+      expect(h.repo.link, LinkState.failed);
+      expect(h.repo.linkError, 'protocol');
+      expect(h.r.items.whereType<AiOutputItem>(), isEmpty);
+    });
+
+    test(
+      'malformed events inside a snapshot and a page are skipped in place',
+      () async {
+        final h = H();
+        await h.connect();
+        await h.snapshot([
+          hist(3, 'message.output', out('m-3', 'a')),
+          hist(4, 'message.output', badOut('m-4')),
+          hist(5, 'message.bogus', out('m-5', 'x')),
+          hist(6, 'message.output', out('m-6', 'b')),
+        ], more: true);
+        await h.complete(6);
+        expect(outputs(h), ['m-3', 'gap:history', 'm-6']);
+        expect(h.ai.loadOlder(room), isTrue);
+        await h.live('history.page.result', {
+          'v': 1,
+          'roomId': room,
+          'events': [
+            'not an object',
+            hist(1, 'message.output', out('m-1', 'old')),
+            hist(2, 'message.output', {
+              ...out('m-2', 'x'),
+              'roomId': 'room-other',
+            }),
+          ],
+          'more': false,
+        }, crid: h.bridge.crid(h.bridge.last('history.page')));
+        expect(outputs(h), [
+          'gap:history',
+          'm-1',
+          'gap:history',
+          'm-3',
+          'gap:history',
+          'm-6',
+        ]);
+        expect(h.repo.link, LinkState.online);
+      },
+    );
+
+    test(
+      'an older replayed room.state does not overwrite a newer one',
+      () async {
+        final h = H();
+        await h.online(10);
+        await h.live('room.state', {...aiState(), 'emergency': true}, seq: 20);
+        expect(h.r.state.emergency, isTrue);
+        expect(h.r.stateSeq, 20);
+        // gap 으로 다시 받은 replay 에 더 오래된 room.state(seq 15)가 있다.
+        h.clock += const Duration(seconds: 5);
+        await h.live('sync.gap', {
+          'v': 1,
+          'fromSequence': 15,
+          'toSequence': 15,
+        });
+        await h.live('room.state', {
+          ...aiState(generation: 1, sessionId: 'sess-1'),
+          'emergency': false,
+        }, seq: 15);
+        await h.complete(20);
+        expect(h.r.state.emergency, isTrue);
+        expect(h.r.state.generation, 2);
+        expect(h.r.state.sessionId, 'sess-2');
+        // seq 없는 room.state 는 언제나 최신.
+        await h.live('room.state', {...aiState(), 'inputLocked': true});
+        expect(h.r.state.inputLocked, isTrue);
+        expect(h.r.stateSeq, 20);
+        // 더 새로운 영속 상태는 적용한다.
+        await h.live('room.state', aiState(phase: 'ended'), seq: 21);
+        expect(h.r.state.phase, AiPhase.ended);
+        expect(h.r.stateSeq, 21);
+      },
+    );
+
+    test(
+      'room.list state is newer than replayed room.state up to hello.sequence',
+      () async {
+        final h = H();
+        await h.online(10);
+        h.connector.helloSequence = 30;
+        await h.reconnect(); // room.list: active, emergency false
+        expect(h.r.stateSeq, 30);
+        await h.live('room.state', {
+          ...aiState(phase: 'ended'),
+          'emergency': true,
+        }, seq: 25);
+        expect(
+          h.r.state.phase,
+          AiPhase.active,
+          reason: 'seq 25 <= hello.sequence 30',
+        );
+        await h.live('room.state', aiState(phase: 'ended'), seq: 31);
+        expect(h.r.state.phase, AiPhase.ended);
+        expect(h.r.stateSeq, 31);
+        // snapshot 의 state 는 W 시점이다: 그 이하의 replay state 는 덮지 못한다.
+        h.clock += const Duration(seconds: 5);
+        h.connector.historyEpoch = epochB; // 기록이 새로 만들어졌다: 예전 하한은 버린다.
+        h.connector.helloSequence = 0;
+        await h.reconnect();
+        expect(h.r.stateSeq, isNull);
+        await h.snapshot([], w: 40, epoch: epochB);
+        expect(h.r.stateSeq, 40);
+        await h.live('room.state', aiState(phase: 'ended'), seq: 39);
+        expect(h.r.state.phase, AiPhase.active);
+      },
+    );
+
+    test(
+      'sync request times out after 20 s and retries with backoff',
+      () async {
+        final h = H();
+        await h.connect();
+        expect(h.syncRequests, 1);
+        await h.advance(SyncCursor.requestTimeout - const Duration(seconds: 1));
+        expect(h.ai.sync.phase, SyncPhase.requested);
+        // 늦게 온 snapshot·complete 는 timeout 뒤에는 쓰지 않는다.
+        final firstCrid = h.bridge.crid(h.bridge.last('sync.request'));
+        await h.advance(const Duration(seconds: 1));
+        expect(h.ai.sync.failures, 1);
+        // 실패 뒤 자동 재요청(앞 요청에서 20초가 지나 간격 2초는 이미 지났다).
+        expect(h.syncRequests, 2);
+        h.bridge.event('sync.complete', {
+          'sequence': 5,
+          'historyEpoch': epochA,
+        }, crid: firstCrid);
+        await pumpEventQueue();
+        expect(h.ai.sync.hasCompleted, isFalse);
+        await h.complete(5);
+        expect(h.ai.sync.failures, 0);
+        expect(h.ai.sync.hwm, 5);
+        expect(h.timers.pending, 0);
+      },
+    );
+
+    test(
+      'in the failed state gaps do not re-request at once; backoff grows',
+      () async {
+        final h = H();
+        await h.connect();
+        Future<void> fail() async {
+          h.bridge.event('error', {
+            'code': 'history.unavailable',
+            'message': 'x',
+          }, crid: h.bridge.crid(h.bridge.last('sync.request')));
+          await pumpEventQueue();
+        }
+
+        await fail();
+        expect(h.ai.sync.phase, SyncPhase.failed);
+        for (var i = 0; i < 5; i++) {
+          await h.live('sync.gap', {
+            'v': 1,
+            'fromSequence': 3,
+            'toSequence': 4,
+          });
+        }
+        expect(h.syncRequests, 1, reason: 'no request per gap while failed');
+        await h.advance(const Duration(milliseconds: 1999));
+        expect(h.syncRequests, 1);
+        await h.advance(const Duration(milliseconds: 1));
+        expect(h.syncRequests, 2, reason: '1 s x 2^1 after the failed request');
+        await fail();
+        await h.advance(const Duration(milliseconds: 3999));
+        expect(h.syncRequests, 2);
+        await h.advance(const Duration(milliseconds: 1));
+        expect(h.syncRequests, 3, reason: '1 s x 2^2');
+        expect(h.lastSync()['afterSequence'], 0);
+        // 권한 오류는 자동으로 다시 묻지 않는다.
+        h.bridge.event('error', {
+          'code': 'perm.denied',
+          'message': 'x',
+        }, crid: h.bridge.crid(h.bridge.last('sync.request')));
+        await pumpEventQueue();
+        await h.advance(const Duration(minutes: 5));
+        expect(h.syncRequests, 3);
+      },
+    );
+
+    test('SyncCursor backoff is capped', () {
+      final c = SyncCursor()
+        ..lastRequestAt = Duration.zero
+        ..failures = 20;
+      expect(c.delayBeforeNext(Duration.zero), SyncCursor.maxBackoff);
+      c.failures = 0;
+      expect(c.delayBeforeNext(Duration.zero), SyncCursor.minInterval);
+      expect(c.delayBeforeNext(const Duration(seconds: 2)), Duration.zero);
+    });
+
+    test('duplicate and out-of-order seqs; _seen beyond 8192', () async {
+      final h = H();
+      await h.online(10);
+      await h.live('message.output', out('m-12', 'b'), seq: 12);
+      await h.live('message.output', out('m-11', 'a'), seq: 11);
+      await h.live('message.output', out('m-12', 'b'), seq: 12);
+      await h.live('message.output', out('m-9', 'old'), seq: 9);
+      expect(outputs(h), ['m-12', 'm-11']);
+
+      final c = SyncCursor();
+      for (var s = 1; s <= SyncCursor.maxSeen + 1; s++) {
+        expect(c.accept(s), isTrue);
+      }
+      expect(c.accept(SyncCursor.maxSeen + 1), isFalse);
+      expect(c.accept(2), isFalse, reason: 'still remembered');
+      // 가장 오래된 기억은 버려졌다: 커서는 다시 받지만 방은 seq 로 한 번 더 거른다.
+      expect(c.accept(1), isTrue);
+      expect(c.accept(null), isTrue);
+    });
+
+    test('events of an unknown room: the room is filled with one page once it is known', () async {
+      final h = H();
+      await h.online(10);
+      const other = 'room-ai-2';
+      h.bridge.event(
+        'message.output',
+        {...out('m-30', 'x'), 'roomId': other},
+        roomId: other,
+        sequence: 30,
+      );
+      await pumpEventQueue();
+      expect(h.ai.room(other), isNull);
+      expect(h.bridge.ofType('history.page'), isEmpty);
+      h.bridge.event('room.list.result', {
+        'rooms': [
+          aiState(),
+          aiStatePayload(
+            roomId: other,
+            name: '둘째',
+            phase: 'active',
+            generation: 1,
+            sessionId: 's-1',
+          ),
+        ],
+      }, crid: h.bridge.crid(h.bridge.last('room.list')));
+      // 목록을 다시 받는다(재접속 없이 같은 연결의 두 번째 목록이 오는 경우와 같다).
+      await pumpEventQueue();
+      final page = h.bridge.last('history.page');
+      expect(h.bridge.payload(page), {'roomId': other, 'limit': 50});
+      h.bridge.event(
+        'history.page.result',
+        {
+          'v': 1,
+          'roomId': other,
+          'events': [
+            hist(30, 'message.output', {...out('m-30', 'x'), 'roomId': other}),
+          ],
+          'more': false,
+        },
+        roomId: other,
+        crid: h.bridge.crid(page),
+      );
+      await pumpEventQueue();
+      expect(
+        h.ai.room(other)!.items.whereType<AiOutputItem>().single.messageId,
+        'm-30',
+      );
+      // 한 번만.
+      h.bridge.event('room.list.result', {
+        'rooms': [aiState()],
+      });
+      await pumpEventQueue();
+      expect(h.bridge.ofType('history.page'), hasLength(1));
+    });
+
+    test('retrySame refuses a message the server already knows', () async {
+      final h = H();
+      await h.online();
+      final item = h.ai.sendMessage(room, 'x');
+      await h.reconnect();
+      await h.complete(0);
+      item.messageId = 'm-1';
+      expect(() => h.ai.retrySame(item), throwsStateError);
+      item
+        ..messageId = null
+        ..seq = 4;
+      expect(() => h.ai.retrySame(item), throwsStateError);
+      expect(h.bridge.ofType('message.send'), isEmpty);
+    });
+
+    test('interaction.input is answered by room.state; unknown room kinds are hidden live', () async {
+      final h = H();
+      await h.online();
+      await h.live(
+        'interaction.detected',
+        {...detected(), 'options': <Object?>[]}..removeWhere(
+          (k, _) =>
+              k == 'actionDigest' || k == 'expiresAt' || k == 'signOptions',
+        ),
+        seq: 3,
+      );
+      final c = h.r.items.whereType<AiApprovalCard>().single;
+      h.ai.answerText(c, 'skip');
+      final crid = h.bridge.crid(h.bridge.last('interaction.input'));
+      expect(h.ai.owns(crid), isTrue);
+      await h.live('room.state', aiState(), crid: crid);
+      expect(h.ai.owns(crid), isFalse);
+
+      h.bridge.event('room.state', {
+        'v': 1,
+        'roomId': 'room-k8s',
+        'kind': 'k8s',
+        'name': 'future',
+      }, roomId: 'room-k8s');
+      await pumpEventQueue();
+      expect(h.repo.link, LinkState.online);
+      expect(h.ai.room('room-k8s'), isNull);
+      expect(h.repo.room('room-k8s'), isNull);
+    });
+
+    test('unlock asks for pages a few at a time', () async {
+      final h = H();
+      await h.connect();
+      h.bridge.event('room.list.result', {
+        'rooms': [
+          for (var i = 1; i <= 4; i++)
+            aiStatePayload(
+              roomId: 'room-ai-$i',
+              name: 'r$i',
+              phase: 'active',
+              generation: 1,
+              sessionId: 's',
+            ),
+        ],
+      }, crid: h.bridge.crid(h.bridge.last('room.list')));
+      await pumpEventQueue();
+      await h.complete(1);
+      h.repo.lock();
+      h.repo.unlock();
+      final pages = h.bridge.ofType('history.page');
+      expect(pages, hasLength(AiRoomsController.maxPagesInFlight));
+      expect(
+        h.ai.queuedPages,
+        hasLength(4 - AiRoomsController.maxPagesInFlight),
+      );
+      final first = pages.first;
+      final firstRoom = h.bridge.payload(first)['roomId']! as String;
+      h.bridge.event(
+        'history.page.result',
+        {'v': 1, 'roomId': firstRoom, 'events': <Object?>[], 'more': false},
+        roomId: firstRoom,
+        crid: h.bridge.crid(first),
+      );
+      await pumpEventQueue();
+      expect(
+        h.bridge.ofType('history.page'),
+        hasLength(AiRoomsController.maxPagesInFlight + 1),
+      );
+      h.bridge.event('error', {
+        'code': 'rate.limited',
+        'message': 'x',
+      }, crid: h.bridge.crid(pages[1]));
+      await pumpEventQueue();
+      expect(h.bridge.ofType('history.page'), hasLength(4));
+      expect(h.ai.queuedPages, isEmpty);
+    });
+
+    test(
+      'reconnect backoff resets on sync.complete or after 30 s, not on hello',
+      () async {
+        final h = H(autoReconnect: true);
+        addTearDown(h.repo.dispose);
+        await h.connect();
+        h.bridge.drop();
+        await pumpEventQueue();
+        expect(h.repo.reconnectAttempt, 1);
+        // hello 직후 끊기는 연결: 간격이 계속 늘어난다.
+        await h.connect();
+        h.bridge.drop();
+        await pumpEventQueue();
+        expect(h.repo.reconnectAttempt, 2);
+        // sync.complete 까지 받은 연결은 건강하다.
+        await h.connect();
+        await h.complete(0);
+        expect(h.repo.reconnectAttempt, 0);
+        h.bridge.drop();
+        await pumpEventQueue();
+        expect(h.repo.reconnectAttempt, 1);
+        // AI 동기화 없이도 30초 넘게 열려 있었으면 처음부터.
+        await h.connect();
+        h.bridge.drop();
+        await pumpEventQueue();
+        expect(h.repo.reconnectAttempt, 2);
+        await h.connect();
+        h.clock += RoomRepository.stableConnection;
+        h.bridge.drop();
+        await pumpEventQueue();
+        expect(h.repo.reconnectAttempt, 1);
+      },
+    );
   });
 
   test('approval card and items never print remote text', () {

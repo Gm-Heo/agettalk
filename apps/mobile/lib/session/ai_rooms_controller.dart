@@ -16,7 +16,14 @@
 ///   이 기기가 보낸 `approval.response` 의 답(같은 clientRequestId)이고 카드·방·hello 와 맞을 때만
 ///   받는다. 화면이 [AiAnswerFlow.markShown] 을 부른 challenge 에만, 30초 안에, 한 번 서명한다.
 /// - **잠금**: 본문을 지우고 진행 중인 답 흐름을 버린다. 잠긴 동안 오는 본문 이벤트는 버리고(seq 는
-///   소비), 풀리면 방마다 최근 기록 한 페이지를 다시 받는다.
+///   소비), 풀리면 방마다 최근 기록 한 페이지를 다시 받는다(한 번에 [maxPagesInFlight] 개씩).
+/// - **해석 못 한 기록 한 줄**(S10 리뷰): snapshot·page 안의 이벤트 하나, 또는 sync 진행 중(replay)에
+///   온 seq 있는 영속 이벤트 하나를 해석하지 못하면 그것만 건너뛰고 그 방에 끊김([AiGapItem],
+///   history)을 남긴다. sync 밖(live)에서 그러면 [handleMalformed] 가 false 를 돌려 연결을 닫게 한다.
+/// - **`room.state` 순서**: 방마다 [AiRoom.stateSeq] 보다 낮거나 같은 seq 의 영속 `room.state` 는
+///   적용하지 않는다(replay 가 더 새로운 상태를 덮지 않게). seq 없는 `room.state` 는 언제나 적용한다.
+/// - **모르는 방의 영속 이벤트**: seq 는 소비되고(hwm 이 그 위로 가므로 다시 오지 않는다) 그 방을
+///   기억했다가, 방을 처음 알게 되면 최근 기록 한 페이지를 한 번 받아 채운다.
 /// - 로그를 남기지 않는다. 원격 텍스트로 명령·화면 동작을 만들지 않는다.
 library;
 
@@ -50,25 +57,49 @@ class _AiPending {
   final Object? ref;
 }
 
+/// 타이머를 만든다(시험은 가짜를 넣는다).
+typedef AiTimerFactory = Timer Function(Duration after, void Function() fire);
+
 class AiRoomsController {
   AiRoomsController({
     required ApprovalKeyStore approvalKeys,
     required Duration Function() clock,
     required DateTime Function() now,
     required void Function() onChanged,
+    AiTimerFactory? timer,
+    void Function()? onSyncComplete,
   }) : _keys = approvalKeys,
        _monotonic = clock,
        _wallClock = now,
-       _changed = onChanged;
+       _changed = onChanged,
+       _timer = timer ?? Timer.new,
+       _onSyncCompleted = onSyncComplete;
+
+  /// 잠금 해제·처음 알게 된 방을 채우는 `history.page` 를 동시에 몇 개까지 보내는가.
+  static const int maxPagesInFlight = 2;
 
   final ApprovalKeyStore _keys;
   final Duration Function() _monotonic;
   final DateTime Function() _wallClock;
   final void Function() _changed;
+  final AiTimerFactory _timer;
+  final void Function()? _onSyncCompleted;
 
   AiLink? _link;
   String? _bridgeId;
   String? _deviceId;
+
+  /// 이 연결의 `hello.sequence` (epoch 가 있을 때만). `room.list` 의 상태가 반영하는 seq 하한.
+  int? _helloFloor;
+
+  Timer? _syncRetry;
+  Timer? _syncTimeout;
+
+  /// 모르는 방이라 버린 영속 이벤트가 있던 방(처음 알게 되면 한 페이지를 받는다).
+  final Set<String> _unknownRoomDrops = {};
+
+  /// 최근 기록 한 페이지를 받을 방(차례대로, [maxPagesInFlight] 개씩).
+  final List<String> _pageQueue = [];
 
   /// 연결된 Bridge 가 `ai.v1` 을 지원한다.
   bool supported = false;
@@ -104,11 +135,21 @@ class AiRoomsController {
     required String deviceId,
     required String? historyEpoch,
     required bool supportsAi,
+    int? helloSequence,
   }) {
     _link = link;
     _bridgeId = bridgeId;
     _deviceId = deviceId;
     supported = supportsAi;
+    _cancelSyncTimers();
+    // 기록이 새로 만들어졌으면(epoch 가 다름) 예전 seq 하한은 뜻이 없다.
+    final known = sync.epoch;
+    if (known != null && historyEpoch != known) {
+      for (final r in _rooms.values) {
+        r.stateSeq = null;
+      }
+    }
+    _helloFloor = historyEpoch == null ? null : helloSequence;
     sync.onConnected(historyEpoch);
     _snapshotRooms = null;
     if (supportsAi) requestSync();
@@ -117,6 +158,7 @@ class AiRoomsController {
   /// 연결이 끊겼다. 답을 못 받은 메시지는 `delivery_unknown` 으로 보이며 다시 보내지 않는다.
   void onDisconnected() {
     _link = null;
+    _cancelSyncTimers();
     sync.onDisconnected();
     _snapshotRooms = null;
     _pending.clear();
@@ -133,18 +175,21 @@ class AiRoomsController {
     }
   }
 
-  /// `sync.request(historyEpoch, hwm)`. 수동 재시도(오류 뒤)에도 쓴다.
+  /// `sync.request(historyEpoch, hwm)` 를 지금 보낸다. 연결 직후와 사용자의 수동 재시도(오류 뒤)에
+  /// 쓴다. 자동 재요청(gap·resync·실패 뒤)은 간격을 지키는 [_scheduleSync] 를 거친다.
   void requestSync() {
     final l = _link;
     if (l == null || !l.online || !supported) return;
     if (sync.phase == SyncPhase.requested) return;
+    _syncRetry?.cancel();
+    _syncRetry = null;
     final r = sync.nextRequest();
     final env = AiCommands.syncRequest(
       afterSequence: r.afterSequence,
       historyEpoch: r.historyEpoch,
     );
     final crid = env.clientRequestId!;
-    sync.begin(crid);
+    sync.begin(crid, at: _monotonic());
     _snapshotRooms = {};
     _pending[crid] = const _AiPending(MessageTypes.syncRequest);
     try {
@@ -155,12 +200,60 @@ class AiRoomsController {
       _snapshotRooms = null;
       rethrow;
     }
+    _syncTimeout?.cancel();
+    _syncTimeout = _timer(
+      SyncCursor.requestTimeout,
+      () => _onSyncTimeout(crid),
+    );
+  }
+
+  /// 자동 재요청. 진행 중이면 아무것도 하지 않고(진행 중 gap 은 [SyncCursor] 가 기억한다), 앞 요청과
+  /// 간격이 모자라면 한 번만 타이머를 건다.
+  void _scheduleSync() {
+    final l = _link;
+    if (l == null || !l.online || !supported) return;
+    if (sync.phase == SyncPhase.requested || _syncRetry != null) return;
+    final wait = sync.delayBeforeNext(_monotonic());
+    if (wait <= Duration.zero) {
+      requestSync();
+      return;
+    }
+    _syncRetry = _timer(wait, () {
+      _syncRetry = null;
+      _scheduleSync();
+      _changed();
+    });
+  }
+
+  void _onSyncTimeout(String crid) {
+    _syncTimeout = null;
+    if (sync.phase != SyncPhase.requested || sync.inFlight != crid) return;
+    // 늦게 온 snapshot·complete 는 inFlight 와 맞지 않아 무시된다.
+    _pending.remove(crid);
+    sync.failed('timeout');
+    _snapshotRooms = null;
+    _scheduleSync();
+    _changed();
+  }
+
+  void _cancelSyncTimers() {
+    _syncRetry?.cancel();
+    _syncRetry = null;
+    _syncTimeout?.cancel();
+    _syncTimeout = null;
+  }
+
+  /// 저장소가 버려질 때.
+  void dispose() {
+    _cancelSyncTimers();
+    _link = null;
   }
 
   // ------------------------------------------------------------ lock
 
   void lock() {
     _locked = true;
+    _pageQueue.clear();
     for (final r in _rooms.values) {
       for (final c in r.cards) {
         _voidFlow(c, 'app.locked');
@@ -171,29 +264,61 @@ class AiRoomsController {
     }
   }
 
-  /// 잠금 해제: 방마다 최근 기록 한 페이지를 다시 받는다.
+  /// 잠금 해제: 방마다 최근 기록 한 페이지를 다시 받는다. 한꺼번에 보내지 않고
+  /// [maxPagesInFlight] 개씩 차례로 보낸다(오프라인이면 다음 연결의 `sync.complete` 뒤에).
   void unlock() {
     if (!_locked) return;
     _locked = false;
-    if (!online) return;
     for (final r in _rooms.values) {
-      _requestPage(r, null);
+      _enqueuePage(r.roomId);
+    }
+    _pumpPages();
+  }
+
+  void _enqueuePage(String roomId) {
+    if (!_pageQueue.contains(roomId)) _pageQueue.add(roomId);
+  }
+
+  /// 기다리는 "최근 한 페이지" 요청을 동시에 [maxPagesInFlight] 개까지 보낸다.
+  void _pumpPages() {
+    if (_locked || !online || !supported) return;
+    var inFlight = _rooms.values.where((r) => r.pageRequestId != null).length;
+    while (inFlight < maxPagesInFlight && _pageQueue.isNotEmpty) {
+      final id = _pageQueue.removeAt(0);
+      final r = _rooms[id];
+      if (r == null || r.pageRequestId != null) continue;
+      try {
+        _requestPage(r, null);
+      } on Object {
+        _pageQueue.insert(0, id);
+        return;
+      }
+      inFlight++;
     }
   }
+
+  /// 기다리는 페이지 요청이 있는 방(시험·표시용).
+  List<String> get queuedPages => List.unmodifiable(_pageQueue);
 
   // ------------------------------------------------------------ incoming
 
   void onRoomList(List<AiRoomState> list) {
     final ids = {for (final s in list) s.roomId};
     _rooms.removeWhere((id, _) => !ids.contains(id));
+    final floor = _helloFloor;
     for (final s in list) {
-      _applyState(_ensure(s), s);
+      final r = _ensure(s);
+      _applyState(r, s);
+      // 목록의 상태는 hello.sequence 까지의 기록보다 새롭다(그 뒤에 답했다).
+      if (floor != null && (r.stateSeq ?? 0) < floor) r.stateSeq = floor;
     }
   }
 
   void onRoomDeleted(String roomId) {
     _rooms.remove(roomId);
     _pending.removeWhere((_, p) => p.roomId == roomId);
+    _unknownRoomDrops.remove(roomId);
+    _pageQueue.remove(roomId);
   }
 
   /// 오류 답. 이 컨트롤러의 요청이 아니면 false.
@@ -204,8 +329,13 @@ class AiRoomsController {
     switch (p.type) {
       case MessageTypes.syncRequest:
         if (crid == sync.inFlight) {
+          _syncTimeout?.cancel();
+          _syncTimeout = null;
           sync.failed(code);
           _snapshotRooms = null;
+          // 권한이 없으면 다시 물어도 같다. 그 밖(`history.unavailable`·`rate.limited` 등)은
+          // 간격을 늘려 가며 다시 요청한다.
+          if (code != 'perm.denied') _scheduleSync();
         }
       case MessageTypes.roomCreate:
         createError = code;
@@ -229,6 +359,7 @@ class AiRoomsController {
       case MessageTypes.historyPage:
         if (r != null && r.pageRequestId == crid) r.pageRequestId = null;
         r?.lastError = code;
+        _pumpPages();
       case MessageTypes.interactionInput:
         final c = p.ref;
         if (c is AiApprovalCard && c.textRequestId == crid) {
@@ -253,7 +384,7 @@ class AiRoomsController {
         _onSyncComplete(p, crid);
         return;
       case AiSyncGap():
-        if (sync.onGap(p)) requestSync();
+        if (sync.onGap(p)) _scheduleSync();
         return;
       case AiHistoryPageResult():
         _onPage(p, crid);
@@ -264,7 +395,7 @@ class AiRoomsController {
     if (!sync.accept(seq)) return;
     final roomId = p.roomId!;
     if (p is AiRoomState) {
-      _onRoomState(p, crid);
+      _onRoomState(p, crid, seq);
       return;
     }
     if (p is AiCreateFailed) {
@@ -272,7 +403,12 @@ class AiRoomsController {
       return;
     }
     final r = _rooms[roomId];
-    if (r == null) return; // 모르는 방(목록 갱신 전): 다음 sync·목록이 채운다.
+    if (r == null) {
+      // 모르는 방(목록 갱신 전). seq 는 이미 소비됐고 hwm 이 그 위로 가므로 다시 오지 않는다:
+      // 방을 처음 알게 되면 최근 기록 한 페이지로 채운다.
+      if (seq != null) _noteUnknownRoomDrop(roomId);
+      return;
+    }
     if (seq != null && r.knowsSeq(seq)) return;
     if (_locked) {
       droppedWhileLocked++;
@@ -304,6 +440,35 @@ class AiRoomsController {
     }
   }
 
+  /// seq 가 붙은 AI 영속 이벤트인데 payload 를 해석하지 못했다. sync 가 진행 중이면(서버는 replay 가
+  /// 끝날 때까지 live 를 큐에 둔다) replay 의 한 줄로 보고 그것만 건너뛴다: seq 를 소비하고 그 방에
+  /// 끊김을 남긴 뒤 true. 그 밖(live)이면 false — 호출자가 연결을 닫는다(fail closed).
+  bool handleMalformed(MalformedAiPersistedEvent ev) {
+    if (sync.phase != SyncPhase.requested) return false;
+    if (!sync.accept(ev.sequence)) return true;
+    final id = ev.roomIdHint;
+    final r = id == null ? null : _rooms[id];
+    if (r == null) {
+      if (id != null) _noteUnknownRoomDrop(id);
+    } else if (!_locked) {
+      _markHistoryGap(r);
+    }
+    return true;
+  }
+
+  void _noteUnknownRoomDrop(String roomId) {
+    if (_unknownRoomDrops.length < AiLimits.maxRooms) {
+      _unknownRoomDrops.add(roomId);
+    }
+  }
+
+  /// 기록 일부를 받지 못한 자리. 바로 앞이 같은 표시면 하나로 둔다.
+  void _markHistoryGap(AiRoom r) {
+    final last = r.items.isEmpty ? null : r.items.last;
+    if (last is AiGapItem && last.kind == AiGapKind.history) return;
+    r.add(AiGapItem(AiGapKind.history));
+  }
+
   /// `approval.challenge{kind: ai.approve}`. 이 기기가 보낸 `approval.response` 의 답이고 카드·방·
   /// 연결과 모두 맞을 때만 받는다. 그 밖은 보여 주지도 서명하지도 않는다.
   void handleChallenge(ApprovalChallenge c, String? crid) {
@@ -319,6 +484,8 @@ class AiRoomsController {
         f.responseRequestId != crid ||
         f.stage != AiAnswerStage.responding ||
         !f.needsSignature) {
+      // 버려진 흐름(세션 변경·잠금 등)의 늦은 challenge: 기다림을 끝내고 서명하지 않는다.
+      if (f == null || !f.stage.inProgress) _pending.remove(crid);
       if (r != null && !_locked) r.add(AiNoticeItem('approval.unsolicited'));
       return;
     }
@@ -503,6 +670,10 @@ class AiRoomsController {
     if (!item.mine || item.secret || text == null) {
       throw StateError('cannot resend this message');
     }
+    // 서버가 이미 받았다(messageId 또는 기록의 seq 가 있다): 다시 물을 것이 없다.
+    if (item.messageId != null || item.seq != null) {
+      throw StateError('message is already known to the server');
+    }
     if (!item.linkLost && item.state != AiDelivery.sending) {
       throw StateError('message state is known');
     }
@@ -594,6 +765,7 @@ class AiRoomsController {
       optionId: optionId,
       needsSignature: d.signOptions.contains(optionId),
       responseRequestId: env.clientRequestId!,
+      clock: _monotonic,
     );
     try {
       _send(env, _AiPending(MessageTypes.approvalResponse, card.roomId, card));
@@ -627,6 +799,8 @@ class AiRoomsController {
   }
 
   /// 화면이 보여 준 challenge 에 서명해 보낸다. 서명기는 challenge 의 필드만 받는다(형식 그대로).
+  /// 보여 준 뒤([AiAnswerFlow.markShown]) [AiRoomLimits.approvalDwell] 이 지나기 전에는 거부한다
+  /// (화면의 버튼 지연과 별개로 모델에서 강제, 단조 시계). 거부해도 challenge 는 그대로 남는다.
   Future<void> confirmSignature(AiApprovalCard card) async {
     _requireUnlocked();
     final f = card.flow;
@@ -635,6 +809,11 @@ class AiRoomsController {
       throw StateError('no challenge is waiting');
     }
     if (!f.shown) throw StateError('challenge was not shown');
+    final shownAt = f.shownAt;
+    if (shownAt == null ||
+        _monotonic() - shownAt < AiRoomLimits.approvalDwell) {
+      throw StateError('challenge was shown too briefly');
+    }
     if (!_stillValid(card, f)) {
       _changed();
       return;
@@ -726,8 +905,25 @@ class AiRoomsController {
 
   // ------------------------------------------------------------ apply
 
-  AiRoom _ensure(AiRoomState s) =>
-      _rooms.putIfAbsent(s.roomId, () => AiRoom(s));
+  AiRoom _ensure(AiRoomState s) {
+    final existing = _rooms[s.roomId];
+    if (existing != null) return existing;
+    final r = AiRoom(s);
+    _rooms[s.roomId] = r;
+    if (_unknownRoomDrops.remove(s.roomId)) {
+      _enqueuePage(s.roomId);
+      _pumpPages();
+    }
+    return r;
+  }
+
+  /// 방 항목을 모두 지운다. 진행 중이던 답 흐름은 카드와 함께 사라지므로 먼저 버린다(고아 방지).
+  void _clearRoom(AiRoom r, String why) {
+    for (final c in r.cards) {
+      _voidFlow(c, why);
+    }
+    r.clearItems();
+  }
 
   void _applyState(AiRoom r, AiRoomState s) {
     final old = r.state;
@@ -743,7 +939,7 @@ class AiRoomsController {
     }
   }
 
-  void _onRoomState(AiRoomState s, String? crid) {
+  void _onRoomState(AiRoomState s, String? crid, int? seq) {
     final p = _take(crid, const {
       MessageTypes.roomCreate,
       MessageTypes.roomReady,
@@ -753,9 +949,16 @@ class AiRoomsController {
       MessageTypes.roomResize,
       MessageTypes.leaseAcquire,
       MessageTypes.leaseRelease,
+      MessageTypes.interactionInput,
     });
     if (p?.type == MessageTypes.roomCreate) createdRoomId = s.roomId;
-    _applyState(_ensure(s), s);
+    final known = _rooms[s.roomId];
+    final last = known?.stateSeq;
+    // 이미 더 새로운 상태를 반영했다(replay 가 뒤늦게 옛 상태를 보냄): 덮지 않는다.
+    if (seq != null && last != null && seq <= last) return;
+    final r = _ensure(s);
+    _applyState(r, s);
+    if (seq != null) r.stateSeq = seq;
   }
 
   void _onCreateFailed(AiCreateFailed f, String? crid) {
@@ -981,7 +1184,7 @@ class AiRoomsController {
             ..seq = seq,
         );
       case AiHistoryCleared():
-        r.clearItems();
+        _clearRoom(r, 'history.cleared');
         r.hasOlder = false;
         r.add(AiNoticeItem('history.cleared')..seq = seq);
       default:
@@ -994,8 +1197,13 @@ class AiRoomsController {
   void _onSnapshot(AiSyncSnapshot s, String? crid) {
     if (crid == null || crid != sync.inFlight) return;
     for (final room in s.rooms) {
+      // snapshot 이 최근 기록을 담으므로 따로 페이지를 받을 필요가 없다.
+      _unknownRoomDrops.remove(room.roomId);
+      _pageQueue.remove(room.roomId);
       final r = _ensure(room.state);
       _applyState(r, room.state);
+      // 이 state 는 W 시점의 것이다.
+      if ((r.stateSeq ?? 0) < s.sequence) r.stateSeq = s.sequence;
       _snapshotRooms?.add(room.roomId);
       if (_locked) {
         r.clearSensitive();
@@ -1007,10 +1215,8 @@ class AiRoomsController {
           if (i is AiUserItem && i.mine && i.seq == null && !i.state.isTerminal)
             i,
       ];
-      r.clearItems();
-      for (final e in room.events) {
-        _applyPersisted(r, e.payload, e.seq, live: false);
-      }
+      _clearRoom(r, 'resync');
+      _applyHistory(r, room.events, room.skippedAt);
       for (final i in keep) {
         if (r.userByRequest(i.clientRequestId) == null) r.add(i);
       }
@@ -1028,14 +1234,17 @@ class AiRoomsController {
     _take(crid, const {MessageTypes.syncRequest});
     final res = sync.complete(c, crid);
     if (res == null) return;
+    _syncTimeout?.cancel();
+    _syncTimeout = null;
     final snap = _snapshotRooms;
     _snapshotRooms = null;
     if (res.epochChanged) {
       // 기록이 새로 만들어졌다: 스냅샷을 받지 못한 방의 옛 항목은 버린다.
       for (final r in _rooms.values) {
         if (snap != null && snap.contains(r.roomId)) continue;
+        _clearRoom(r, 'resync');
         r
-          ..clearItems()
+          ..stateSeq = null
           ..hasOlder = false
           ..add(AiGapItem(AiGapKind.history));
       }
@@ -1045,7 +1254,9 @@ class AiRoomsController {
         r.historyBlocked = c.historyUnavailable.contains(r.roomId);
       }
     }
-    if (res.resync) requestSync();
+    _onSyncCompleted?.call();
+    if (res.resync) _scheduleSync();
+    _pumpPages();
   }
 
   void _onPage(AiHistoryPageResult p, String? crid) {
@@ -1055,13 +1266,33 @@ class AiRoomsController {
     r.pageRequestId = null;
     if (_locked) return;
     final tmp = AiRoom(r.state);
-    for (final e in p.events) {
-      if (r.knowsSeq(e.seq)) continue;
-      _applyPersisted(tmp, e.payload, e.seq, live: false);
-    }
+    _applyHistory(tmp, p.events, p.skippedAt, skip: r.knowsSeq);
     // prepend 가 상한 때문에 버리면 hasOlder 를 다시 true 로 둔다.
     r
       ..hasOlder = p.more
       ..prepend(tmp.items);
+    _pumpPages();
+  }
+
+  /// 기록 이벤트를 순서대로 적용하고, 해석하지 못해 건너뛴 자리([skippedAt])에 끊김을 둔다.
+  void _applyHistory(
+    AiRoom r,
+    List<AiHistoryEvent> events,
+    List<int> skippedAt, {
+    bool Function(int seq)? skip,
+  }) {
+    var k = 0;
+    for (var i = 0; i <= events.length; i++) {
+      var gap = false;
+      while (k < skippedAt.length && skippedAt[k] <= i) {
+        gap = true;
+        k++;
+      }
+      if (gap) _markHistoryGap(r);
+      if (i == events.length) break;
+      final e = events[i];
+      if (skip != null && skip(e.seq)) continue;
+      _applyPersisted(r, e.payload, e.seq, live: false);
+    }
   }
 }

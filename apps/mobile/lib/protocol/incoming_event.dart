@@ -2,7 +2,9 @@ import 'ai_rooms.dart';
 import 'approval.dart';
 import 'envelope.dart';
 import 'error_payload.dart';
+import 'json_guard.dart';
 import 'message_types.dart';
+import 'protocol_exception.dart';
 import 'rooms.dart';
 import 'server_events.dart';
 
@@ -16,8 +18,43 @@ sealed class IncomingEvent {
   /// 순서: SSH·DB 방(§10.5) → AI 방(§11.2, §11.4) → 그 밖. 같은 type 이름(`room.state`,
   /// `session.ended`, `stream.gap`, `approval.challenge`)은 형식으로 나눈다([isAiRoomFrame]).
   /// `message.output` 은 AI 방 형식(§11.2)만 받는다.
-  static IncomingEvent parse(String frame) {
+  static IncomingEvent parse(String frame) =>
+      _classify(Envelope.parseIncoming(frame));
+
+  /// 세션(`BridgeSession`)이 쓰는 해석. [parse] 와 같지만 **envelope 은 정상이고 seq 가 붙은 AI 방
+  /// 영속 이벤트**(§11.2 영속 type)의 payload 만 해석하지 못하면 던지지 않고
+  /// [MalformedAiPersistedEvent] 를 돌려준다. 그것이 replay 의 한 줄인지 live 인지는 이벤트 순서를
+  /// 아는 쪽(AI 컨트롤러)이 정한다: replay 면 그 이벤트만 건너뛰고, live 면 연결을 닫는다.
+  /// envelope 자체·그 밖의 type 의 해석 실패는 그대로 [ProtocolException] 이다.
+  static IncomingEvent parseForSession(String frame) {
     final e = Envelope.parseIncoming(frame);
+    try {
+      return _classify(e);
+    } on ProtocolException {
+      if (_isAiPersisted(e)) return MalformedAiPersistedEvent(e);
+      rethrow;
+    }
+  }
+
+  static bool _isAiPersisted(Envelope e) {
+    if (e.sequence == null || !aiPersistedTypes.contains(e.type)) return false;
+    return switch (e.type) {
+      // SSH·DB 방과 같은 이름: AI 형식으로 보이는 것만.
+      MessageTypes.roomState || MessageTypes.sessionEnded => isAiRoomFrame(e),
+      _ => true,
+    };
+  }
+
+  static IncomingEvent _classify(Envelope e) {
+    // 이 앱이 모르는 종류의 방 `room.state` 는 `room.list.result` 처럼 숨긴다(연결을 닫지 않는다).
+    if (e.type == MessageTypes.roomState) {
+      final kind = e.payload['kind'];
+      if (kind is String &&
+          kind != 'ai' &&
+          !RoomKind.byWire.containsKey(kind)) {
+        return UnmodeledServerEvent(e);
+      }
+    }
     final room = decodeRoomPayload(e);
     if (room != null) return RoomServerEvent(e, room);
     final ai = decodeAiPayload(e);
@@ -70,6 +107,23 @@ class AiServerEvent extends IncomingEvent {
   const AiServerEvent(super.envelope, this.payload);
   final AiPayload payload;
   int? get sequence => envelope.sequence;
+}
+
+/// seq 가 붙은 AI 방 영속 이벤트인데 payload 를 해석하지 못했다([IncomingEvent.parseForSession]).
+/// payload 는 크기·깊이·중복키 검사만 통과했으므로 **내용을 쓰지 않는다**. [roomIdHint] 는 끊김
+/// 표시를 둘 방을 고르는 데만 쓴다(그 방이 이미 있을 때만).
+class MalformedAiPersistedEvent extends IncomingEvent {
+  const MalformedAiPersistedEvent(super.envelope);
+
+  int get sequence => envelope.sequence!;
+
+  /// envelope `roomId`, 없으면 payload `roomId`(식별자 형식일 때만).
+  String? get roomIdHint {
+    final r = envelope.roomId;
+    if (r != null) return r;
+    final p = envelope.payload['roomId'];
+    return p is String && isProtocolId(p) ? p : null;
+  }
 }
 
 /// 알려진 서버 type 이지만 payload 모델이 없는 이벤트(예전 `approval.resolved{requestId, state,

@@ -29,6 +29,11 @@ abstract final class AiRoomLimits {
 
   /// `approval.challenge` 를 받은 뒤 서명할 수 있는 시간 (§10.3 TTL 30초).
   static const Duration challengeTtl = Duration(seconds: 30);
+
+  /// 서명 대상을 보여 준 뒤([AiAnswerFlow.markShown]) 서명을 받기까지의 최소 시간. 화면의
+  /// `kApprovalDwell`(lib/ui/widgets/approval_sheet.dart)과 같은 값이며, 컨트롤러가 모델 수준에서
+  /// 다시 강제한다([AiRoomsController.confirmSignature]).
+  static const Duration approvalDwell = Duration(seconds: 1);
 }
 
 sealed class AiItem {
@@ -209,7 +214,11 @@ class AiAnswerFlow {
     required this.optionId,
     required this.needsSignature,
     required this.responseRequestId,
+    this._clock,
   });
+
+  /// 단조 시계(컨트롤러가 넣는다). [markShown] 의 시각을 잰다.
+  final Duration Function()? _clock;
 
   final String optionId;
 
@@ -224,12 +233,19 @@ class AiAnswerFlow {
   String? signRequestId;
   String? error;
   bool _shown = false;
+  Duration? _shownAt;
 
   bool get shown => _shown;
 
+  /// 처음 [markShown] 을 부른 단조 시각(시계가 없으면 null).
+  Duration? get shownAt => _shownAt;
+
   /// 화면이 challenge 의 대상(프로필)·작업 폴더·프로필 digest·감지 원문을 보여 준 뒤 부른다.
+  /// 처음 부른 시각만 남는다(다시 그려도 최소 표시 시간이 늘어나지 않는다).
   void markShown() {
-    if (challenge != null) _shown = true;
+    if (challenge == null || _shown) return;
+    _shown = true;
+    _shownAt = _clock?.call();
   }
 
   @override
@@ -345,6 +361,12 @@ class AiRoom {
 
   AiRoomState state;
   String get roomId => state.roomId;
+
+  /// [state] 가 적어도 이 seq 까지의 기록을 반영한다(마지막으로 적용한 영속 `room.state` 의 seq,
+  /// 또는 snapshot W·hello.sequence 같은 하한). 이보다 낮은 seq 의 replay `room.state` 는 더 새로운
+  /// 상태(lease·emergency·inputLocked·sessionId·generation)를 덮지 않는다. seq 없는(비영속)
+  /// `room.state` 는 언제나 최신으로 적용한다. 기록 epoch 가 바뀌면 null 로 돌아간다.
+  int? stateSeq;
 
   final List<AiItem> items = [];
 

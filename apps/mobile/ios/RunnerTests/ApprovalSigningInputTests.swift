@@ -19,7 +19,11 @@ final class ApprovalSigningInputTests: XCTestCase {
   }
 
   /// PROTOCOL.md §10.3 cross-language vector (same fields as Dart `approve_v1_test.dart`).
-  private func vectorFields(text: String = "rm -rf /tmp/x", textDigest: [UInt8]? = nil, kind: String = "ssh.exec")
+  private func vectorFields(
+    text: String = "rm -rf /tmp/x", textDigest: [UInt8]? = nil, kind: String = "ssh.exec",
+    cwd: String = "/home/test", keyId: String = "",
+    hostKey: String = "SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+  )
     -> ApprovalSigningFields
   {
     ApprovalSigningFields(
@@ -34,9 +38,9 @@ final class ApprovalSigningInputTests: XCTestCase {
       target: "support@host.example:22",
       profileId: "prof-1",
       profileDigest: [UInt8](repeating: 0x02, count: 32),
-      cwd: "/home/test",
-      keyId: "",
-      hostKey: "SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+      cwd: cwd,
+      keyId: keyId,
+      hostKey: hostKey,
       text: text,
       textDigest: textDigest
         ?? bytes(hex: "56e9568a063f756214288981d1d1a7eaa6bf8feb375c6e4c64a6843deadabc6e"),
@@ -76,6 +80,33 @@ final class ApprovalSigningInputTests: XCTestCase {
     XCTAssertThrowsError(try ApprovalSigningInput.build(fields)) { error in
       XCTAssertEqual((error as? SecurityError)?.code, ErrorCodes.invalidArgument)
     }
+  }
+
+  /// PROTOCOL.md §11.5: `ai.approve` binds `keyId = hostKey = ""`; anything else is refused.
+  func testAiApproveRequiresEmptyKeyIdAndHostKey() throws {
+    XCTAssertNoThrow(try ApprovalSigningInput.build(vectorFields(kind: "ai.approve", hostKey: "")))
+    for f in [
+      vectorFields(kind: "ai.approve", hostKey: "SHA256:AQEB"),
+      vectorFields(kind: "ai.approve", keyId: "key-1", hostKey: ""),
+    ] {
+      XCTAssertThrowsError(try ApprovalSigningInput.build(f)) { error in
+        XCTAssertEqual((error as? SecurityError)?.code, ErrorCodes.invalidArgument)
+      }
+    }
+    XCTAssertNoThrow(try ApprovalSigningInput.build(vectorFields(keyId: "key-1")))
+  }
+
+  /// A long AI working folder keeps its end (the folder itself), with `…` in front.
+  func testLongWorkingFolderKeepsItsEnd() {
+    let cwd = "C:\\Users\\someone\\" + String(repeating: "x", count: 200) + "\\projects\\agettalk"
+    let reason = ApprovalPrompt.reason(vectorFields(kind: "ai.approve", cwd: cwd, hostKey: ""))
+    let line = reason.split(separator: "\n").first { $0.hasPrefix("작업 폴더: ") }.map(String.init)
+    XCTAssertEqual(line?.hasPrefix("작업 폴더: …"), true)
+    XCTAssertEqual(line?.hasSuffix("\\projects\\agettalk"), true)
+    XCTAssertTrue(reason.hasSuffix(ApprovalPrompt.fullTextNote))
+    XCTAssertEqual(ApprovalPrompt.revealTail("abcd", limit: 2).text, "…cd")
+    XCTAssertEqual(ApprovalPrompt.revealTail("D:\\work", limit: 80).text, "D:\\work")
+    XCTAssertFalse(ApprovalPrompt.reason(vectorFields()).contains("작업 폴더"))
   }
 
   func testEnrollmentPopLayout() {
@@ -142,6 +173,9 @@ final class ApprovalSigningInputTests: XCTestCase {
   // MARK: - Cross-language vectors (docs/security/approve-v1-vectors.json, S10)
 
   private func loadVectors() throws -> [[String: Any]] {
+    // 한계: 벡터 파일을 이 소스 파일의 빌드 시 경로(#filePath)에서 찾는다. 저장소를 그대로 둔 Mac에서
+    // 빌드·실행할 때만 동작하며, 기기에서 돌리거나 소스 경로가 다른 곳(CI 캐시·복사본)에서는 파일을
+    // 찾지 못해 실패한다(번들 리소스로 넣지 않은 이유: 문서 파일을 앱 번들에 넣지 않기 위해).
     // RunnerTests/ → ios/ → mobile/ → apps/ → repository root.
     var url = URL(fileURLWithPath: #filePath)
     for _ in 0..<5 { url.deleteLastPathComponent() }

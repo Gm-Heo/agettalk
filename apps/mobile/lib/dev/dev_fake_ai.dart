@@ -37,10 +37,11 @@ class DevAiLogged {
   final Map<String, Object?> payload;
 }
 
-/// 연결이 바뀌어도 남는 가짜 기록(앱 실행 동안).
+/// 연결이 바뀌어도 남는 가짜 기록(앱 실행 동안). 앱은 [instance] 하나를 쓰고, 시험은 상태가 다른
+/// 시험으로 새지 않게 새 저장소를 만들어 [DevFakeConnector] 에 넘긴다.
 class DevFakeAiStore {
-  DevFakeAiStore._();
-  static final DevFakeAiStore instance = DevFakeAiStore._();
+  DevFakeAiStore();
+  static final DevFakeAiStore instance = DevFakeAiStore();
 
   final String epoch = List.generate(
     32,
@@ -91,12 +92,17 @@ Map<String, Object?> aiStatePayload({
 };
 
 class DevFakeAi {
-  DevFakeAi(this._emit, {required this.bridgeId, required this.deviceId});
+  DevFakeAi(
+    this._emit, {
+    required this.bridgeId,
+    required this.deviceId,
+    DevFakeAiStore? store,
+  }) : _s = store ?? DevFakeAiStore.instance;
 
   final DevAiEmit _emit;
   final String bridgeId;
   final String deviceId;
-  DevFakeAiStore get _s => DevFakeAiStore.instance;
+  final DevFakeAiStore _s;
   int _n = 0;
 
   String get epoch => _s.epoch;

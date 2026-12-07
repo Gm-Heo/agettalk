@@ -70,9 +70,14 @@ class RoomRepository extends ChangeNotifier {
     this.autoReconnect = false,
     this.isDevFake = false,
     this.profileListTimeout = const Duration(seconds: 10),
+    this._aiTimer,
   }) : _keys = approvalKeys,
        _monotonic = monotonic ?? _defaultMonotonic(),
        _wallClock = wallClock ?? DateTime.now;
+
+  /// 이만큼 열려 있던 연결이 끊기면 재접속 간격을 처음(1초)부터 다시 센다. 그보다 짧으면
+  /// `sync.complete` 를 받았을 때만 되돌린다(hello 직후 끊기는 연결로 1초 재접속이 이어지지 않게).
+  static const Duration stableConnection = Duration(seconds: 30);
 
   static Duration Function() _defaultMonotonic() {
     final sw = Stopwatch()..start();
@@ -127,7 +132,11 @@ class RoomRepository extends ChangeNotifier {
     clock: _monotonic,
     now: _wallClock,
     onChanged: _notify,
+    timer: _aiTimer,
+    // 기록 동기화까지 끝난 연결은 건강하다: 재접속 간격을 처음부터 센다.
+    onSyncComplete: () => _reconnectAttempt = 0,
   );
+  final AiTimerFactory? _aiTimer;
 
   /// 마지막 `room.create` 결과.
   String? createdRoomId;
@@ -135,6 +144,13 @@ class RoomRepository extends ChangeNotifier {
 
   Timer? _reconnectTimer;
   int _reconnectAttempt = 0;
+
+  /// 지금 연결이 열린(hello 를 받은) 단조 시각.
+  Duration? _connectedAt;
+
+  /// 다음 재접속 간격을 정하는 연속 실패 수(시험용).
+  @visibleForTesting
+  int get reconnectAttempt => _reconnectAttempt;
   bool _disposed = false;
   bool _locked = false;
 
@@ -196,14 +212,18 @@ class RoomRepository extends ChangeNotifier {
       return;
     }
     _session = s;
-    _reconnectAttempt = 0;
+    // 재접속 간격은 hello 가 아니라 sync.complete 또는 [stableConnection] 뒤에 되돌린다.
+    _connectedAt = _monotonic();
     hello = HelloPayloadView(
       s.hello.bridgeId,
       s.hello.deviceId,
       s.hello.supportsRooms,
     );
     link = LinkState.online;
-    s.events.listen(_onEvent);
+    s.events.listen((ev) {
+      // 닫기로 한 세션에 이미 쌓여 있던 이벤트는 적용하지 않는다(fail closed).
+      if (identical(s, _session) && s.isOpen) _onEvent(ev);
+    });
     unawaited(s.done.then((r) => _onClosed(s, r)));
     _sendTracked(
       Envelope.command(type: MessageTypes.roomList, payload: const {}),
@@ -216,6 +236,7 @@ class RoomRepository extends ChangeNotifier {
       deviceId: s.hello.deviceId,
       historyEpoch: s.hello.historyEpoch,
       supportsAi: s.hello.supportsAi,
+      helloSequence: s.hello.sequence,
     );
     _notify();
   }
@@ -235,6 +256,11 @@ class RoomRepository extends ChangeNotifier {
   void _onClosed(BridgeSession s, SessionClosed reason) {
     if (!identical(s, _session)) return;
     _session = null;
+    final at = _connectedAt;
+    _connectedAt = null;
+    if (at != null && _monotonic() - at >= stableConnection) {
+      _reconnectAttempt = 0;
+    }
     link = reason.code == 'local' ? LinkState.offline : LinkState.failed;
     linkError = reason.code == 'local' ? null : reason.code;
     _markLinkLost();
@@ -795,6 +821,12 @@ class RoomRepository extends ChangeNotifier {
         _onRoomPayload(payload, crid);
       case AiServerEvent():
         ai.handle(ev);
+      case MalformedAiPersistedEvent():
+        // replay 의 한 줄이면 건너뛴다. live 면 해석할 수 없는 프레임이므로 연결을 닫는다.
+        if (!ai.handleMalformed(ev)) {
+          final s = _session;
+          if (s != null) unawaited(s.closeProtocol());
+        }
       case HelloEvent() || ApprovalRequestEvent() || UnmodeledServerEvent():
         break;
     }
@@ -1553,6 +1585,7 @@ class RoomRepository extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _reconnectTimer?.cancel();
+    ai.dispose();
     for (final t in _timers) {
       t.cancel();
     }

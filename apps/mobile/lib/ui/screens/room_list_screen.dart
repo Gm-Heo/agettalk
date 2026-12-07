@@ -7,10 +7,13 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../protocol/ai_rooms.dart' show AiPhase;
 import '../../protocol/rooms.dart';
 import '../../security/approval_key.dart';
+import '../../session/ai_room_model.dart';
 import '../../session/room_models.dart';
 import '../../session/room_repository.dart';
+import '../ai_text.dart';
 import '../room_text.dart';
 import '../layout/duo_layout.dart';
 import '../theme.dart';
@@ -19,6 +22,8 @@ import '../widgets/dev_fake_banner.dart';
 import '../widgets/profile_picker.dart';
 import '../widgets/safe_cli_text.dart';
 import '../widgets/ui_kit.dart';
+import 'ai_room_create_screen.dart';
+import 'ai_room_screen.dart';
 import 'bridge_list_screen.dart' show linkLabel, linkTone;
 import 'room_screen.dart';
 
@@ -27,10 +32,14 @@ class RoomListScreen extends StatefulWidget {
     super.key,
     required this.repo,
     this.loadProfiles = repositoryProfiles,
+    this.loadAiProfiles = defaultAiProfiles,
   });
 
   final RoomRepository repo;
   final ProfileLoader loadProfiles;
+
+  /// AI CLI 방 만들기의 실행 프로필 목록.
+  final AiProfileLoader loadAiProfiles;
 
   @override
   State<RoomListScreen> createState() => _RoomListScreenState();
@@ -87,6 +96,60 @@ class _RoomListScreenState extends State<RoomListScreen> {
   }
 
   Future<void> _create() async {
+    // AI CLI 방을 지원하는 Bridge 면 먼저 종류를 고른다.
+    if (repo.ai.supported) {
+      final kind = await showModalBottomSheet<String>(
+        context: context,
+        useSafeArea: true,
+        showDragHandle: true,
+        builder: (ctx) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                key: const ValueKey('create-kind-remote'),
+                leading: const Icon(Icons.terminal),
+                title: const Text('SSH · DB 방'),
+                subtitle: const Text('PC에 등록된 접속 프로필로 원격 서버에 연결'),
+                onTap: () => Navigator.pop(ctx, 'remote'),
+              ),
+              ListTile(
+                key: const ValueKey('create-kind-ai'),
+                leading: const Icon(Icons.smart_toy_outlined),
+                title: const Text('AI CLI 방'),
+                subtitle: const Text('PC에 등록된 실행 프로필로 이 PC에서 CLI 실행'),
+                onTap: () => Navigator.pop(ctx, 'ai'),
+              ),
+              const SizedBox(height: Space.x2),
+            ],
+          ),
+        ),
+      );
+      if (!mounted || kind == null) return;
+      if (kind == 'ai') {
+        await Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => AiRoomCreateScreen(
+              repo: repo,
+              loadProfiles: widget.loadAiProfiles,
+              onOpenRoom: (ctx, id) {
+                final scope = AppLayoutScope.maybeOf(context);
+                if (scope != null && scope.twoPane) {
+                  Navigator.of(ctx).pop();
+                  scope.panes.select(repo, id, ai: true);
+                } else {
+                  Navigator.of(ctx).pushReplacement(
+                    MaterialPageRoute<void>(builder: (_) => AiRoomScreen(repo: repo, roomId: id)),
+                  );
+                }
+              },
+            ),
+          ),
+        );
+        return;
+      }
+    }
+    if (!mounted) return;
     await showModalBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
@@ -94,6 +157,51 @@ class _RoomListScreenState extends State<RoomListScreen> {
       showDragHandle: true,
       builder: (_) => CreateRoomSheet(repo: repo, loadProfiles: widget.loadProfiles),
     );
+  }
+
+  void _openAi(AiRoom r) {
+    final scope = AppLayoutScope.maybeOf(context);
+    if (scope != null && scope.twoPane) {
+      scope.panes.select(repo, r.roomId, ai: true);
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => AiRoomScreen(repo: repo, roomId: r.roomId)),
+    );
+  }
+
+  Future<void> _deleteAi(AiRoom r) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        final p = AppPalette.of(ctx);
+        return AlertDialog(
+          title: const Text('방 삭제'),
+          content: PlainRemoteText(
+            '"${r.state.name}" 방을 삭제할까요?\n'
+            '실행 중인 CLI는 끝납니다. PC에 등록된 실행 프로필은 지워지지 않습니다.',
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('취소')),
+            FilledButton(
+              key: const ValueKey('room-delete-confirm'),
+              style: FilledButton.styleFrom(
+                backgroundColor: p.danger,
+                foregroundColor: p.isDark ? p.bg : Colors.white,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('삭제'),
+            ),
+          ],
+        );
+      },
+    );
+    if (ok != true) return;
+    try {
+      repo.deleteRoom(r.roomId);
+    } on Object catch (_) {
+      _snack('지금은 삭제할 수 없습니다');
+    }
   }
 
   Future<void> _delete(RoomView r) async {
@@ -157,6 +265,8 @@ class _RoomListScreenState extends State<RoomListScreen> {
       listenable: Listenable.merge([repo, ?scope?.panes]),
       builder: (context, _) {
         final rooms = repo.rooms;
+        final aiRooms = repo.ai.rooms;
+        final noRooms = rooms.isEmpty && aiRooms.isEmpty;
         final e = repo.enrollment;
         final online = repo.link == LinkState.online;
         final theme = Theme.of(context);
@@ -236,7 +346,7 @@ class _RoomListScreenState extends State<RoomListScreen> {
             ],
           ),
           // 방이 없을 때는 빈 상태의 주 버튼 하나만 둔다(같은 key).
-          floatingActionButton: rooms.isEmpty || hasRail
+          floatingActionButton: noRooms || hasRail
               ? null
               : FloatingActionButton.extended(
                   key: const ValueKey('room-create'),
@@ -249,7 +359,7 @@ class _RoomListScreenState extends State<RoomListScreen> {
           body: ListView(
             padding: const EdgeInsets.only(bottom: 96),
             children: [
-              if (rooms.isEmpty)
+              if (noRooms)
                 const SizedBox(height: 150, child: GrainBackdrop(shape: GrainShape.hills))
               else
                 const GrainHeader(title: '어느 서버와 대화할까요', highlight: ['대화']),
@@ -269,17 +379,17 @@ class _RoomListScreenState extends State<RoomListScreen> {
               _ApprovalKeyPanel(status: _keyStatus!, enrollment: e),
               SectionLabel(
                 'ROOMS',
-                trailing: rooms.isEmpty
+                trailing: noRooms
                     ? null
                     : Text(
-                        '${rooms.length}',
+                        '${rooms.length + aiRooms.length}',
                         style: AppFonts.monoStyle(
                           fontSize: 11,
                           color: AppPalette.of(context).textMuted,
                         ),
                       ),
               ),
-              if (rooms.isEmpty)
+              if (noRooms)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(Space.x5, Space.x2, Space.x5, Space.x4),
                   child: Column(
@@ -288,7 +398,9 @@ class _RoomListScreenState extends State<RoomListScreen> {
                       const DimHeadline('채팅방이 없습니다', highlight: ['채팅방']),
                       const SizedBox(height: Space.x3),
                       Text(
-                        'PC에 등록된 접속 프로필로 방을 만듭니다.',
+                        repo.ai.supported
+                            ? 'PC에 등록된 접속 프로필·실행 프로필로 방을 만듭니다.'
+                            : 'PC에 등록된 접속 프로필로 방을 만듭니다.',
                         style: theme.textTheme.bodyMedium?.copyWith(
                           color: AppPalette.of(context).textMuted,
                         ),
@@ -307,7 +419,7 @@ class _RoomListScreenState extends State<RoomListScreen> {
                     ],
                   ),
                 )
-              else
+              else ...[
                 for (final (i, r) in rooms.indexed)
                   Appear(
                     key: ValueKey('room-appear-${r.roomId}'),
@@ -318,10 +430,25 @@ class _RoomListScreenState extends State<RoomListScreen> {
                       now: repo.monotonicNow(),
                       onOpen: () => _open(r),
                       onDelete: online ? () => _delete(r) : null,
-                      selected: scope?.panes.selected?.roomId == r.roomId &&
+                      selected: scope?.panes.selected?.ai != true &&
+                          scope?.panes.selected?.roomId == r.roomId &&
                           identical(scope?.panes.selected?.repo, repo),
                     ),
                   ),
+                for (final (i, r) in aiRooms.indexed)
+                  Appear(
+                    key: ValueKey('room-appear-ai-${r.roomId}'),
+                    animate: rooms.length + i < Motion.appearMaxItems && _seenRooms.add('ai:${r.roomId}'),
+                    child: _AiRoomTile(
+                      room: r,
+                      onOpen: () => _openAi(r),
+                      onDelete: online ? () => _deleteAi(r) : null,
+                      selected: scope?.panes.selected?.ai == true &&
+                          scope?.panes.selected?.roomId == r.roomId &&
+                          identical(scope?.panes.selected?.repo, repo),
+                    ),
+                  ),
+              ],
             ],
           ),
           ),
@@ -576,6 +703,114 @@ class _RoomTile extends StatelessWidget {
         ),
         ),
       ),
+      ),
+    );
+  }
+}
+
+/// AI 방 목록의 상태 한 줄(고정 문구만; 대화 본문은 목록에 보이지 않는다).
+String aiRoomSummary(AiRoom r) {
+  final s = r.state;
+  if (s.emergency) return '긴급 차단 중';
+  if (r.cards.any((c) => c.isPending)) return '응답을 기다리는 질문 있음';
+  if (r.historyBlocked) return '기록 저장 문제로 입력 잠김';
+  if (s.phase == AiPhase.active) {
+    if (r.openDelta != null) return '출력 중';
+    if (r.quiet) return aiQuietLabel;
+    if (s.inputLocked) return '입력 막힘';
+  }
+  return aiPhaseLabel(s.phase);
+}
+
+class _AiRoomTile extends StatelessWidget {
+  const _AiRoomTile({
+    required this.room,
+    required this.onOpen,
+    required this.onDelete,
+    this.selected = false,
+  });
+
+  final AiRoom room;
+  final VoidCallback onOpen;
+  final VoidCallback? onDelete;
+  final bool selected;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = room.state;
+    final theme = Theme.of(context);
+    final p = AppPalette.of(context);
+    final (tone, filled) = aiPhaseTone(s.phase);
+    return PressScale(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: Space.x2, vertical: 2),
+        child: Material(
+          type: MaterialType.transparency,
+          child: Ink(
+            decoration: BoxDecoration(
+              color: selected ? p.surface : null,
+              borderRadius: BorderRadius.circular(Radii.card),
+            ),
+            child: InkWell(
+              // key 는 원격 텍스트가 아닌 방 ID(프로토콜 ID 검사를 거친 값)로만 만든다(기존 타일과 같다).
+              key: ValueKey('ai-room-tile-${room.roomId}'),
+              borderRadius: BorderRadius.circular(Radii.card),
+              onTap: onOpen,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(Space.x3, Space.x3, 0, Space.x3),
+                child: Row(
+                  children: [
+                    AppAvatar(
+                      icon: Icons.smart_toy_outlined,
+                      tone: s.shell ? Tone.warn : Tone.accent,
+                      size: 48,
+                      badge: StatusDot(tone: tone, filled: filled, size: 10),
+                    ),
+                    const SizedBox(width: Space.x3),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Flexible(
+                                child: PlainRemoteText(s.name, maxLines: 1, style: theme.textTheme.titleMedium),
+                              ),
+                              const SizedBox(width: Space.x2),
+                              Tag('AI', key: const ValueKey('ai-kind-tag'), tone: s.shell ? Tone.warn : Tone.neutral),
+                              if (s.shell) ...[
+                                const SizedBox(width: Space.x1),
+                                const Tag('셸', tone: Tone.warn, solid: true),
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          StatusLabel(text: aiPhaseLabel(s.phase), tone: tone, filled: filled, maxLines: 1),
+                          const SizedBox(height: 2),
+                          PlainRemoteText(
+                            '${s.profileName ?? '(지워진 프로필)'} · ${aiRoomSummary(room)}',
+                            maxLines: 1,
+                            style: theme.textTheme.bodySmall?.copyWith(color: p.textMuted),
+                          ),
+                        ],
+                      ),
+                    ),
+                    PopupMenuButton<String>(
+                      tooltip: '방 메뉴',
+                      icon: Icon(Icons.more_vert, color: p.textMuted),
+                      onSelected: (v) {
+                        if (v == 'delete') onDelete?.call();
+                      },
+                      itemBuilder: (_) => [
+                        PopupMenuItem(value: 'delete', enabled: onDelete != null, child: const Text('방 삭제')),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

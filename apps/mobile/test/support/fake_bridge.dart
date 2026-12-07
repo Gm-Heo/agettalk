@@ -88,6 +88,9 @@ class FakeConnector implements BridgeConnector {
 
   /// 값이 있으면 hello 가 `ai.v1` 과 이 epoch 를 알린다. 시험이 바꿀 수 있다(기록 재생성).
   String? historyEpoch;
+
+  /// hello 의 `sequence`(그 순간의 마지막 커밋 seq).
+  int helloSequence = 0;
   final List<FakeConnection> opened = [];
 
   FakeConnection get current => opened.last;
@@ -100,6 +103,7 @@ class FakeConnector implements BridgeConnector {
           bridgeId: bridgeId,
           deviceId: deviceId,
           historyEpoch: historyEpoch,
+          sequence: helloSequence,
         ),
       );
     opened.add(c);

@@ -67,7 +67,9 @@ enum ApprovalSigningInput {
     ]
     guard KeyAliases.isUuid(f.bridgeId), kinds.contains(f.kind),
       f.profileDigest.count == 32, f.textDigest.count == 32, f.nonce.count == 32,
-      strings.allSatisfy({ $0.utf8.count <= maxFieldBytes })
+      strings.allSatisfy({ $0.utf8.count <= maxFieldBytes }),
+      // PROTOCOL.md §11.5: an AI answer never binds an SSH key or host key.
+      f.kind != "ai.approve" || (f.keyId.isEmpty && f.hostKey.isEmpty)
     else { throw SecurityError(ErrorCodes.invalidArgument) }
   }
 
@@ -162,7 +164,12 @@ enum ApprovalPrompt {
       "AGETTALK \(kindLabel(f.kind)) 승인",
       "\(ai ? "프로필" : "대상"): \(shown(f.target, 120))",
     ]
-    if ai && !f.cwd.isEmpty { lines.append("작업 폴더: \(shown(f.cwd, 80))") }
+    if ai && !f.cwd.isEmpty {
+      // A long folder keeps its end (the folder itself), not its drive or home prefix.
+      let r = revealTail(f.cwd, limit: 80)
+      if r.truncated { truncated = true }
+      lines.append("작업 폴더: \(r.text)")
+    }
     if !f.hostKey.isEmpty { lines.append("호스트 키: \(shown(f.hostKey, 80))") }
     if !f.text.isEmpty {
       lines.append("\(ai ? "감지된 질문" : "명령"): \(shown(f.text, maxCommandCharacters))")
@@ -224,6 +231,24 @@ enum ApprovalPrompt {
       count += 1
     }
     return (out, false)
+  }
+
+  /// [reveal] that keeps the **end**: at most [limit] source characters (Unicode scalars) counted
+  /// from the end, with `…` in front when cut. Used for paths, where the last folder matters.
+  static func revealTail(_ s: String, limit: Int = Int.max) -> (text: String, truncated: Bool) {
+    var pieces: [String] = []
+    for scalar in s.unicodeScalars.reversed() {
+      if pieces.count == limit { return ("…" + pieces.reversed().joined(), true) }
+      let v = scalar.value
+      if v == 0x0A {
+        pieces.append("↵\n")
+      } else if v == 0x09 || isHidden(v) {
+        pieces.append("⟨U+\(hex4(v))⟩")
+      } else {
+        pieces.append(String(scalar))
+      }
+    }
+    return (pieces.reversed().joined(), false)
   }
 
   /// [reveal]'s text only.

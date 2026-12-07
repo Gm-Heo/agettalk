@@ -14,6 +14,11 @@
 ///   (기록이 새로 만들어져 seq 가 다시 작아질 수 있다) 버리지 않는다.
 /// - hwm 위에서 이미 적용한 seq 는 기억해 두고 같은 seq 를 다시 적용하지 않는다(재접속 replay 가
 ///   live 로 받은 이벤트를 다시 보낼 수 있다). 기억은 [maxSeen] 개까지.
+/// - **다시 요청하는 속도(S10 리뷰):** 자동 요청(gap·resync·실패 뒤)은 앞 요청을 보낸 때부터
+///   [minInterval] 뒤에만, 실패가 이어지면 `minInterval × 2^실패수`(최대 [maxBackoff]) 뒤에만
+///   보낸다([delayBeforeNext]). 요청이 [requestTimeout] 안에 끝나지 않으면 실패로 본다.
+///   실패 상태에서 오는 gap 은 바로 요청하지 않고 이 간격을 따른다. 성공(`sync.complete`)하면
+///   실패 수를 0으로 되돌린다.
 library;
 
 import 'dart:collection';
@@ -45,6 +50,34 @@ class SyncCompletion {
 
 class SyncCursor {
   static const int maxSeen = 8192;
+
+  /// 자동 요청 사이의 최소 간격.
+  static const Duration minInterval = Duration(seconds: 1);
+
+  /// 실패가 이어질 때 간격의 상한.
+  static const Duration maxBackoff = Duration(seconds: 60);
+
+  /// `sync.complete`(또는 오류)를 기다리는 시간. 넘으면 실패(`timeout`)로 본다.
+  static const Duration requestTimeout = Duration(seconds: 20);
+
+  /// 연속 실패 수(`sync.complete` 를 받으면 0).
+  int failures = 0;
+
+  /// 마지막 요청을 보낸 단조 시각.
+  Duration? lastRequestAt;
+
+  /// 자동 요청을 보내기 전에 기다려야 하는 시간(0이면 지금 보내도 된다).
+  Duration delayBeforeNext(Duration now) {
+    final last = lastRequestAt;
+    if (last == null) return Duration.zero;
+    var gap = minInterval;
+    for (var i = 0; i < failures && gap < maxBackoff; i++) {
+      gap *= 2;
+    }
+    if (gap > maxBackoff) gap = maxBackoff;
+    final wait = last + gap - now;
+    return wait.isNegative ? Duration.zero : wait;
+  }
 
   String? _epoch;
   int _hwm = 0;
@@ -98,18 +131,20 @@ class SyncCursor {
     return (afterSequence: after, historyEpoch: _epoch);
   }
 
-  void begin(String clientRequestId) {
+  void begin(String clientRequestId, {Duration? at}) {
     phase = SyncPhase.requested;
     inFlight = clientRequestId;
     _gapFrom = null;
     _gapTo = null;
     lastError = null;
+    if (at != null) lastRequestAt = at;
   }
 
   void failed(String code) {
     phase = SyncPhase.failed;
     inFlight = null;
     lastError = code;
+    failures++;
   }
 
   /// seq 있는 이벤트를 적용해도 되는가. 되면 기억한다. seq 가 없는(비영속) 이벤트는 언제나 된다.
@@ -146,6 +181,7 @@ class SyncCursor {
     _completed = true;
     phase = SyncPhase.idle;
     inFlight = null;
+    failures = 0;
     if (changed) {
       _seen.clear();
     } else {

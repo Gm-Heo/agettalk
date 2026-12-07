@@ -19,8 +19,19 @@ const String devFakeBridgeId = '0f0f0f0f-0000-4000-8000-00000000d0d0';
 const String devFakeDeviceId = '0f0f0f0f-0000-4000-8000-00000000d1d1';
 
 class DevFakeConnector implements BridgeConnector {
+  /// [latency] 가 0이면 프레임을 microtask 로 보낸다(시험이 시간에 기대지 않고 이벤트 큐만 비우면
+  /// 된다). [aiStore] 를 주면 AI 기록을 그 저장소에 둔다(시험마다 새 상태).
+  DevFakeConnector({
+    this.latency = const Duration(milliseconds: 30),
+    this.aiStore,
+  });
+
+  final Duration latency;
+  final DevFakeAiStore? aiStore;
+
   @override
-  Future<PinnedConnection> open() async => DevFakeBridge();
+  Future<PinnedConnection> open() async =>
+      DevFakeBridge(latency: latency, aiStore: aiStore);
 }
 
 class _FakeRoom {
@@ -53,8 +64,12 @@ class _FakeRoom {
 }
 
 class DevFakeBridge implements PinnedConnection {
-  DevFakeBridge() {
+  DevFakeBridge({
+    this.latency = const Duration(milliseconds: 30),
+    DevFakeAiStore? aiStore,
+  }) {
     _ai = DevFakeAi(
+      store: aiStore,
       (type, payload, {room, crid, sequence}) => _emit(
         serverFrame(
           type,
@@ -104,12 +119,21 @@ class DevFakeBridge implements PinnedConnection {
   @override
   Stream<String> get incomingFrames => _out.stream;
 
+  /// 프레임이 도착하기까지의 지연.
+  final Duration latency;
+
   void _emit(String frame) {
     if (_closed) return;
-    // 실제 네트워크처럼 다음 이벤트 루프에서 도착한다.
-    Timer(const Duration(milliseconds: 30), () {
+    void deliver() {
       if (!_closed) _out.add(frame);
-    });
+    }
+
+    // 실제 네트워크처럼 다음 이벤트 루프에서 도착한다(0이면 보낸 순서대로 microtask 로).
+    if (latency == Duration.zero) {
+      scheduleMicrotask(deliver);
+    } else {
+      Timer(latency, deliver);
+    }
   }
 
   void _event(

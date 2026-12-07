@@ -92,7 +92,9 @@ object ApprovalSigningInput {
             f.profileDigest.size != 32 ||
             f.textDigest.size != 32 ||
             f.nonce.size != 32 ||
-            strings.any { it.toByteArray(Charsets.UTF_8).size > MAX_FIELD_BYTES }
+            strings.any { it.toByteArray(Charsets.UTF_8).size > MAX_FIELD_BYTES } ||
+            // PROTOCOL.md §11.5: an AI answer never binds an SSH key or host key.
+            (f.kind == "ai.approve" && (f.keyId.isNotEmpty() || f.hostKey.isNotEmpty()))
         ) {
             fail(ErrorCodes.INVALID_ARGUMENT)
         }
@@ -216,8 +218,11 @@ object ApprovalPrompt {
         val target = shown(f.target, MAX_TARGET_CHARACTERS, MAX_TARGET_SHOWN)
         val lines = mutableListOf(if (ai) "프로필: $target" else "대상: $target")
         if (ai && f.cwd.isNotEmpty()) {
-            // Same total budget as the host key line, which AI rooms never have.
-            lines += "작업 폴더: ${shown(f.cwd, MAX_HOST_KEY_CHARACTERS, MAX_HOST_KEY_SHOWN)}"
+            // Same total budget as the host key line, which AI rooms never have. A long folder
+            // keeps its end (the folder itself), not its drive or home prefix.
+            val r = revealTail(f.cwd, MAX_HOST_KEY_CHARACTERS, MAX_HOST_KEY_SHOWN)
+            if (r.truncated) truncated = true
+            lines += "작업 폴더: ${r.text}"
         }
         if (f.hostKey.isNotEmpty()) {
             lines += "호스트 키: ${shown(f.hostKey, MAX_HOST_KEY_CHARACTERS, MAX_HOST_KEY_SHOWN)}"
@@ -285,6 +290,35 @@ object ApprovalPrompt {
             i += Character.charCount(v)
         }
         return Revealed(out.toString(), false)
+    }
+
+    /**
+     * [reveal] that keeps the **end**: at most [limit] source code points and [maxShown] UTF-16
+     * units counted from the end, then `…` in front (a revealed character is never split). Used
+     * for paths, where the last folder is the part that matters.
+     */
+    fun revealTail(s: String, limit: Int = Int.MAX_VALUE, maxShown: Int = Int.MAX_VALUE): Revealed {
+        val pieces = ArrayList<String>()
+        var length = 0
+        var i = s.length
+        while (i > 0) {
+            if (pieces.size == limit) return Revealed("…" + pieces.asReversed().joinToString(""), true)
+            val v = s.codePointBefore(i)
+            val piece = revealOne(v)
+            if (length + piece.length > maxShown) {
+                return Revealed("…" + pieces.asReversed().joinToString(""), true)
+            }
+            pieces += piece
+            length += piece.length
+            i -= Character.charCount(v)
+        }
+        return Revealed(pieces.asReversed().joinToString(""), false)
+    }
+
+    private fun revealOne(v: Int): String = when {
+        v == 0x0A -> "↵\n"
+        v == 0x09 || isHidden(v) -> "⟨U+${hex4(v)}⟩"
+        else -> String(Character.toChars(v))
     }
 
     private fun hex4(v: Int): String =
