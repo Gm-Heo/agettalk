@@ -39,6 +39,10 @@ pub enum RoomError {
     /// PC-side registration only: link-local or cloud-metadata target.
     #[error("profile target forbidden")]
     ProfileForbiddenTarget,
+    /// The execution profile changed since the PC approved it (AI rooms, design §3.3): no new
+    /// start until the PC owner approves it again.
+    #[error("profile needs reapproval")]
+    ProfileReapprovalRequired,
     /// Same `(deviceId, clientRequestId)` was resent with a different text.
     #[error("duplicate request with different text")]
     DuplicateMismatch,
@@ -70,6 +74,7 @@ impl RoomError {
             RoomError::ApprovalKeyNotEnrolled => "approval.key_not_enrolled",
             RoomError::ProfileNotFound => "profile.not_found",
             RoomError::ProfileForbiddenTarget => "profile.forbidden_target",
+            RoomError::ProfileReapprovalRequired => "profile.reapproval_required",
             RoomError::DuplicateMismatch => "command.duplicate_mismatch",
             RoomError::TextMismatch => "command.text_mismatch",
             RoomError::Internal => "internal",
