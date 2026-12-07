@@ -594,6 +594,15 @@ fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -
                 crid,
             )),
         },
+        // AI rooms (PROTOCOL §11.3): only once `ai.v1` is announced.
+        ClientCommand::ExecProfileList => {
+            let reply = state.live.get().and_then(|live| {
+                live.ai_exec_profile_list(&rec, bytes, cmd.room_id.as_deref(), &crid_val)
+            });
+            Outcome::Reply(reply.unwrap_or_else(|| {
+                error_event(ErrorCode::ProtoNotImplemented, "not enabled", crid)
+            }))
+        }
         ClientCommand::RoomList => match state.live.get() {
             Some(live) => Outcome::Reply(live.room_list(&rec, &crid_val)),
             None => Outcome::Reply(event("room.list.result", crid, json!({"rooms": []}))),
@@ -697,7 +706,7 @@ fn dispatch(
             json!({"sequence": state.sequence.load(std::sync::atomic::Ordering::SeqCst)}),
         ),
         // Handled in `handle_text` (AI rooms).
-        ClientCommand::HistoryPage(_) => error_event(
+        ClientCommand::HistoryPage(_) | ClientCommand::ExecProfileList => error_event(
             ErrorCode::ProtoNotImplemented,
             "not enabled in this build",
             crid,

@@ -3058,6 +3058,7 @@ async fn a_secret_is_in_no_byte_of_a_real_history() {
 // ---------------------------------------------------------------- one real bridge, real child
 
 mod approve;
+mod profiles;
 
 #[cfg(windows)]
 mod real {

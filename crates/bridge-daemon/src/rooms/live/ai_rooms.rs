@@ -334,6 +334,41 @@ impl Live {
         Some(ai.command(self, rec, raw, cmd, envelope_room, crid))
     }
 
+    /// `exec.profile.list {}` (PROTOCOL §11.3): the execution profiles a device may create an AI
+    /// room with, for a device with `room.create` (as `profile.list`). `None`: AI rooms are not
+    /// on (`ai.v1` not announced). Same frame rate limit and strictness as every AI command; no
+    /// room may be named. The answer never holds a path (see `ExecProfileListResult`); the
+    /// digest goes only to a device that may answer approvals (`room.approve`).
+    pub(crate) fn ai_exec_profile_list(
+        &self,
+        rec: &DeviceRecord,
+        raw: &[u8],
+        envelope_room: Option<&str>,
+        crid: &str,
+    ) -> Option<ServerEvent> {
+        self.ai.get()?;
+        let c = Some(crid);
+        let device = rec.device_id.as_str();
+        if !self.limiter().may_send_frame(device, Instant::now()) {
+            return Some(error(RoomError::RateLimited.code(), c));
+        }
+        if envelope_room.is_some() || wire::check_unique_keys(raw).is_err() {
+            return Some(error(RoomError::Invalid.code(), c));
+        }
+        if !rec.has(perm::ROOM_CREATE) {
+            return Some(error(RoomError::PermDenied.code(), c));
+        }
+        let Some(g) = self.rooms.lock() else {
+            return Some(error(RoomError::Internal.code(), c));
+        };
+        let ev = wire::ExecProfileListResult::from_registry(
+            g.exec.registry(),
+            rec.has(perm::ROOM_APPROVE),
+        );
+        drop(g);
+        Some(super::event(&ev, None, c).unwrap_or_else(|| error(RoomError::Internal.code(), c)))
+    }
+
     /// `hello.capabilities`: the room protocol's, and `ai.v1` once AI rooms are on.
     pub(crate) fn capabilities(&self) -> Vec<&'static str> {
         let mut caps = wire::CAPABILITIES.to_vec();

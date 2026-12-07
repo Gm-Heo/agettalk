@@ -451,10 +451,17 @@ S7 현재(`rooms/live/ai_rooms/seq.rs`, `rooms/live/ai_log.rs`, 2026-12-07):
 | `room.history_cleared` | 예 | `{roomId}` (기록 삭제 뒤) |
 | `history.unavailable` | 아니오 | `{roomId, code:"history.unavailable"}` — 기록 저장 실패. 방 입력을 다음 시작까지 잠근다(fail closed, 프로세스는 유지) |
 | `stream.gap` | 아니오 | §10.10 재사용. AI 방(S8): `{roomId, generation, reason:"output_limit", droppedBytes, messageIds}` 또는 `{roomId, generation, reason:"interaction_limit", droppedCount}` |
+| `exec.profile.list.result` | 아니오(요청 기기) | `{items:[{profileId, name, state, shell, access:"workdir", partialCheck, signAllow, detectors, readiness, resume, cwdSlots:[{index}], profileDigest?}], truncated}` — `exec.profile.list`의 답. 아래 "실행 프로필 목록" |
 
 - 영속 대상은 `room.state`(단계 변화), `message.user`, `message.delivery`, `message.output`, `interaction.detected`, `approval.request`, `*.resolved`, `session.ended`, `room.deleted`, `room.history_cleared`다. 원시 PTY 바이트는 저장하지 않는다.
 - CLI 출력은 언제나 데이터이며 JSON처럼 보여도 이벤트로 승격하지 않는다(SEC-APPR-05). universal 변환기의 `format`은 `plain`이다.
 - 파일·이미지 경로가 출력에 보여도 자동으로 읽거나 전송하지 않는다.
+- **실행 프로필 목록(`exec.profile.list.result`, 2026-12-07):** 기기가 AI 방을 만들 때 고를 프로필이다. 프로필별 기기 허용 목록은 없으므로(방 ACL은 방마다) 기준은 기기 권한 `room.create`이고, **비활성(`disabled`) 프로필은 빠진다.** `state`는 `approved` 또는 `needs_reapproval`(이 상태로 `room.create`하면 `profile.reapproval_required`). 순서는 `profileId` 순.
+  - 보내는 것: `name`(PC 소유자가 정한 이름, §9 이름 규칙을 다시 확인하고 어긋나면 그 항목을 뺀다), `shell`(셸 프로필, 고위험), `access`(언제나 `workdir`), `partialCheck`(인터프리터의 진입 파일만 확인하는 "부분 확인"), `signAllow`(허용 답에 `ai.approve` 서명 필요), `detectors`(`off`/`basic`), `readiness`(`user_confirm`/`first_output`), `resume`(`resumeArgs`가 있어 `room.start{resume:true}`가 가능), `cwdSlots`(작업 폴더 **번호만**: `[{index:0}, …]`, 최대 16개, `room.create{cwdIndex}`에 그 번호를 보낸다).
+  - `profileDigest`: `sha256:` + 소문자 hex, `ai.approve` challenge의 `profileDigest`와 같은 값. **`approved` 프로필이고 요청 기기에 `room.approve`가 있을 때만** 넣는다(승인 카드와 맞춰 보는 용도뿐이다).
+  - **절대 보내지 않는 것:** 실행 파일 경로(`requestedPath`·`canonicalPath`), 진입 파일 경로, 작업 폴더 경로(사용자 이름·홈 폴더가 들어 있다), 작업 폴더 이름·마지막 경로 조각, `args`·`resumeArgs`의 내용, `env.set`·`env.pass`, 파일 해시·크기·fileId, 재승인 이유, PTY 기본값. 작업 폴더의 표시 이름(라벨)은 아직 없다: PC에 라벨 필드가 생기기 전에는 휴대폰은 "폴더 1, 2, …"로만 보인다.
+  - 상한: 항목 128개, 항목 JSON 합계 128 KiB. 넘는 항목은 빼고 `truncated:true`다. 비영속(`sequence:null`)이며 요청 기기에만 간다. 프레임 속도 제한과 중복 키 거부는 다른 AI 명령과 같다.
+  - `room.state`에 "이어서 시작 가능"(`canResume`)은 넣지 않는다: 설계에 "저장된 세션" 개념이 없어 그 값은 프로필의 `resume`과 방의 `phase`(`ended`/`interrupted`)로 정해지고, `room.state`는 `history.db`에 저장·replay되므로 프로필 값을 실으면 PC가 프로필을 바꾼 뒤에도 옛 값이 남는다. 휴대폰은 `room.state.profileId`로 이 목록의 `resume`을 찾아 쓴다(서버는 `room.start{resume:true}`를 매번 다시 검사한다).
 
 ### 11.3 클라이언트 → 서버 (설계 §6.4)
 
@@ -471,9 +478,10 @@ S7 현재(`rooms/live/ai_rooms/seq.rs`, `rooms/live/ai_log.rs`, 2026-12-07):
 | `room.resize` | `{roomId, rows, cols}` (40..200 × 10..60) | `room.write` / `exec` + lease |
 | `lease.acquire` / `lease.release` | `{roomId, takeover?:bool}`. `takeover`는 `lease.lost` 이벤트와 감사를 남긴다 | `room.write` / `exec` |
 | `approval.response` | `{requestId, selectedOptionId, actionDigest, deviceId?}` (S9). 허용·거절 모두 | `room.write`+`room.approve` / `exec` + lease |
-| `approval.sign` | `{challengeId, signatureDer}` (§10.2) | `room.write`+`room.approve` / `exec` + lease |
+| `approval.sign` | `{challengeId, signature}` — `signature`는 DER 서명의 표준 base64(패딩 포함, §10.2와 같음) | `room.write`+`room.approve` / `exec` + lease |
 | `interaction.input` | `{interactionId, optionId}` 또는 `{interactionId, text}` (정확히 하나, 아니면 `proto.invalid`) | text: `room.write` / `exec` + lease. optionId: `room.write`+`room.approve` / `exec` + lease |
 | `history.page` | `{roomId, beforeSeq?, limit 1..100}` | `room.read` / `view` |
+| `exec.profile.list` | `{}`. 필드가 없고 envelope `roomId`도 없다(있으면 `proto.invalid`). 답은 `exec.profile.list.result`(§11.2). `ai.v1`이 없는 Bridge는 `proto.not_implemented`다 | `room.create` / — (없으면 `perm.denied`) |
 | `room.delete` | 기존 | 기존 |
 
 - **lease:** 방당 `{holderDeviceId, expiresAt}` 하나, 120초. 쓰기 명령이 있을 때만 갱신하고 출력·ping으로는 갱신하지 않는다. `message.send`는 lease가 비었거나 만료됐으면 자동으로 얻고, 다른 기기가 갖고 있으면 `lease.not_held{holder}`다. 보유 기기의 WS가 모두 끊기면 30초 뒤, 폐기·긴급 차단·방 삭제·프로세스 종료 때는 즉시 해제한다. 읽기(`view`)에는 필요 없다.

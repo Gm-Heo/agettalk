@@ -199,6 +199,10 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
             }
             ClientCommand::HistoryPage(p)
         }
+        "exec.profile.list" => {
+            payload::<Empty>(env.payload)?;
+            ClientCommand::ExecProfileList
+        }
         "approval.response" => {
             let p: ApprovalResponse = payload(env.payload)?;
             check_id(&p.request_id)?;
@@ -547,6 +551,27 @@ mod tests {
             "history.page",
             json!({"roomId":"r-1","limit":5,"rooms":["x"]}),
         );
+    }
+
+    /// `exec.profile.list {}`: no field at all (no profile, path or folder can be named).
+    #[test]
+    fn exec_profile_list_takes_an_empty_payload_only() {
+        let p = parse_client_frame(&frame(base("exec.profile.list", json!({})))).unwrap();
+        assert_eq!(p.command, ClientCommand::ExecProfileList);
+        assert_eq!(p.command.payload_room_id(), None);
+        for extra in [
+            json!({"profileId":"p-1"}),
+            json!({"all":true}),
+            json!({"cwd":"D:\\w"}),
+        ] {
+            assert_eq!(
+                parse_client_frame(&frame(base("exec.profile.list", extra)))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ProtoInvalid
+            );
+        }
+        assert!(parse_client_frame(&frame(base("exec.profile.list", json!([])))).is_err());
     }
 
     #[test]

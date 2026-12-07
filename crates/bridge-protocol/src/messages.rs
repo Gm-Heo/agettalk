@@ -298,6 +298,9 @@ pub enum ClientCommand {
     MessageKey(MessageKey),
     RoomResize(RoomResize),
     HistoryPage(HistoryPage),
+    /// `exec.profile.list {}` (AI rooms, PROTOCOL §11.3): the execution profiles a device may
+    /// create an AI room with. Read only; no field at all.
+    ExecProfileList,
 }
 
 impl ClientCommand {

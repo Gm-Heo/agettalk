@@ -585,6 +585,128 @@ impl ProfileListResult {
     }
 }
 
+/// Caps of `exec.profile.list.result` (PROTOCOL §11.2): at most this many items, and the items
+/// together at most this many bytes of JSON. What does not fit is left out and `truncated` set.
+pub const MAX_EXEC_PROFILE_LIST_ITEMS: usize = 128;
+pub const MAX_EXEC_PROFILE_LIST_BYTES: usize = 128 * 1024;
+
+/// One work folder of an execution profile as the phone sees it: **its index only**. The
+/// folder's path (which holds the user name and the home folder) never leaves the PC; the
+/// phone sends the index back in `room.create{cwdIndex}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecCwdSlot {
+    pub index: u8,
+}
+
+/// One execution profile as the phone sees it: what is needed to choose one and to show what
+/// it does. Never a path (executable, entry file, work folder), argument, environment name or
+/// value, file hash, file ID or size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecProfileItem {
+    pub profile_id: String,
+    /// The owner's display name (name rules, PROTOCOL §9).
+    pub name: String,
+    /// `approved`, or `needs_reapproval` (a `room.create` is refused until the PC approves).
+    pub state: &'static str,
+    /// High risk: what the user sends runs as a command (design §3.4).
+    pub shell: bool,
+    /// Always `workdir` (ADR-0003: "작업 폴더 지정: 격리 아님").
+    pub access: &'static str,
+    /// AI-D3 "부분 확인": an interpreter whose listed entry files only are checked.
+    pub partial_check: bool,
+    /// Allow-type answers need an approve-v1 signature (`ai.approve`).
+    pub sign_allow: bool,
+    /// `off` | `basic`.
+    pub detectors: &'static str,
+    /// `user_confirm` | `first_output`.
+    pub readiness: &'static str,
+    /// The profile has `resumeArgs`: `room.start{resume:true}` is possible.
+    pub resume: bool,
+    pub cwd_slots: Vec<ExecCwdSlot>,
+    /// `sha256:` + hex of the profile digest, as in an `ai.approve` challenge. Only for an
+    /// approved profile and a device that may answer approvals (`room.approve`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_digest: Option<String>,
+}
+
+event!("exec.profile.list.result", ExecProfileListResult {
+    items: Vec<ExecProfileItem>,
+    /// Some profiles were left out by the caps.
+    truncated: bool,
+});
+
+impl ExecProfileListResult {
+    /// The profiles of `registry` that a device with `room.create` may pick, in profile-id
+    /// order: approved and needing reapproval; a disabled one is hidden. `with_digest`: the
+    /// device has `room.approve`.
+    pub fn from_registry(
+        registry: &crate::exec_profile::ExecProfileRegistry,
+        with_digest: bool,
+    ) -> Self {
+        Self::capped(
+            registry,
+            with_digest,
+            MAX_EXEC_PROFILE_LIST_ITEMS,
+            MAX_EXEC_PROFILE_LIST_BYTES,
+        )
+    }
+
+    fn capped(
+        registry: &crate::exec_profile::ExecProfileRegistry,
+        with_digest: bool,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> Self {
+        use crate::exec_profile::ExecProfileState;
+        let mut items = Vec::new();
+        let mut bytes = 0usize;
+        let mut truncated = false;
+        for p in registry.iter() {
+            let approved = match p.state() {
+                ExecProfileState::Approved => true,
+                ExecProfileState::NeedsReapproval(_) => false,
+                ExecProfileState::Disabled => continue,
+            };
+            let spec = p.spec();
+            // Registered under the same rules; checked again so that nothing else is ever sent.
+            if check_room_name(&spec.name).is_err() {
+                continue;
+            }
+            let item = ExecProfileItem {
+                profile_id: p.id().to_owned(),
+                name: spec.name.clone(),
+                state: p.state().as_str(),
+                shell: p.is_shell(),
+                access: spec.access.as_str(),
+                partial_check: p.partial_check(),
+                sign_allow: spec.approval.sign_allow,
+                detectors: spec.approval.detectors.as_str(),
+                readiness: spec.readiness.as_str(),
+                resume: spec.resume_args.is_some(),
+                cwd_slots: (0..spec.cwd_choices.len())
+                    .filter_map(|i| u8::try_from(i).ok())
+                    .map(|index| ExecCwdSlot { index })
+                    .collect(),
+                profile_digest: (with_digest && approved).then(|| text_digest_hex(&p.digest())),
+            };
+            let size = serde_json::to_vec(&item).map_or(usize::MAX, |v| v.len() + 1);
+            if items.len() >= max_items || bytes.saturating_add(size) > max_bytes {
+                truncated = true;
+                break;
+            }
+            bytes += size;
+            items.push(item);
+        }
+        Self {
+            v: EVENT_VERSION,
+            items,
+            truncated,
+        }
+    }
+}
+
 event!("connection.state", ConnectionState {
     room_id: String,
     session_id: String,
@@ -1057,6 +1179,184 @@ mod tests {
         ] {
             assert!(!text.contains(bad), "leaked {bad}");
         }
+    }
+
+    /// `exec.profile.list.result`: approved and reapproval-needing profiles only, the folders by
+    /// index only, the digest only for an approved profile and an approving device, and never a
+    /// path, argument, environment entry or file fact.
+    #[test]
+    fn exec_profile_list_result_shows_no_path_and_hides_disabled() {
+        use crate::exec_profile::{
+            EntryFile, ExecProfileRegistry, ReapprovalReason, tests::win_spec,
+        };
+        let mut reg = ExecProfileRegistry::new();
+        let mut spec = win_spec();
+        spec.requested_path = r"C:\Users\alice\AppData\Local\bin\claude.exe".into();
+        spec.canonical_path = r"C:\Users\alice\AppData\Local\bin\claude.exe".into();
+        spec.cwd_choices = vec![
+            r"C:\Users\alice\proj-secret".into(),
+            r"D:\clients\acme".into(),
+        ];
+        let approved = reg.create(spec.clone(), |_| false).unwrap();
+        let mut stale_spec = spec.clone();
+        stale_spec.name = "Old CLI".into();
+        stale_spec.resume_args = None;
+        let stale = reg.create(stale_spec, |_| false).unwrap();
+        reg.mark_needs_reapproval(&stale, &[ReapprovalReason::FileHashMismatch])
+            .unwrap();
+        let gone = reg.create(spec.clone(), |_| false).unwrap();
+        reg.disable(&gone).unwrap();
+
+        let ev = ExecProfileListResult::from_registry(&reg, true);
+        assert_eq!(ExecProfileListResult::TYPE, "exec.profile.list.result");
+        let p = ev.to_payload().unwrap();
+        assert_eq!(p["v"], 1);
+        assert_eq!(p["truncated"], false);
+        let items = p["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "the disabled profile is hidden");
+        assert!(items.iter().all(|i| i["profileId"] != gone.as_str()));
+        let a = items
+            .iter()
+            .find(|i| i["profileId"] == approved.as_str())
+            .unwrap();
+        assert_eq!(a["name"], "Claude");
+        assert_eq!(a["state"], "approved");
+        assert_eq!(a["shell"], false);
+        assert_eq!(a["access"], "workdir");
+        assert_eq!(a["partialCheck"], false);
+        assert_eq!(a["signAllow"], true);
+        assert_eq!(a["detectors"], "basic");
+        assert_eq!(a["readiness"], "user_confirm");
+        assert_eq!(a["resume"], true);
+        assert_eq!(a["cwdSlots"], json!([{"index":0},{"index":1}]));
+        assert_eq!(
+            a["profileDigest"],
+            text_digest_hex(&reg.current_digest(&approved).unwrap())
+        );
+        let s = items
+            .iter()
+            .find(|i| i["profileId"] == stale.as_str())
+            .unwrap();
+        assert_eq!(s["state"], "needs_reapproval");
+        assert_eq!(s["resume"], false);
+        assert!(
+            s.get("profileDigest").is_none(),
+            "no digest that no challenge can carry"
+        );
+
+        // Only these keys may ever appear, and nothing that names a path or the user.
+        let allowed = [
+            "profileId",
+            "name",
+            "state",
+            "shell",
+            "access",
+            "partialCheck",
+            "signAllow",
+            "detectors",
+            "readiness",
+            "resume",
+            "cwdSlots",
+            "profileDigest",
+        ];
+        for i in items {
+            for k in i.as_object().unwrap().keys() {
+                assert!(allowed.contains(&k.as_str()), "forbidden field {k}");
+            }
+            for slot in i["cwdSlots"].as_array().unwrap() {
+                assert_eq!(
+                    slot.as_object().unwrap().len(),
+                    1,
+                    "a slot is its index only"
+                );
+            }
+        }
+        let text = p.to_string();
+        for bad in [
+            "alice",
+            "Users",
+            "AppData",
+            "claude.exe",
+            "proj-secret",
+            "acme",
+            "clients",
+            "\\\\",
+            "C:",
+            "D:",
+            "--verbose",
+            "--continue",
+            "NO_COLOR",
+            "ANTHROPIC_API_KEY",
+            "HTTPS_PROXY",
+        ] {
+            assert!(!text.contains(bad), "leaked {bad}");
+        }
+
+        // Without `room.approve`: no digest at all.
+        let p = ExecProfileListResult::from_registry(&reg, false)
+            .to_payload()
+            .unwrap();
+        assert!(!p.to_string().contains("profileDigest"));
+
+        // An interpreter with entry files is "부분 확인"; its entry file stays on the PC.
+        let mut reg = ExecProfileRegistry::new();
+        let mut node = win_spec();
+        node.canonical_path = r"C:\Program Files\nodejs\node.exe".into();
+        node.requested_path = node.canonical_path.clone();
+        node.entry_files = vec![EntryFile {
+            path: r"C:\Users\alice\cli\main.js".into(),
+            sha256: [9; 32],
+        }];
+        node.args = vec![r"C:\Users\alice\cli\main.js".into()];
+        node.resume_args = None;
+        reg.create(node, |_| false).unwrap();
+        let p = ExecProfileListResult::from_registry(&reg, true)
+            .to_payload()
+            .unwrap();
+        assert_eq!(p["items"][0]["partialCheck"], true);
+        assert!(!p.to_string().contains("main.js"));
+    }
+
+    /// The caps: at most `max_items` items and `max_bytes` of item JSON; the rest is left out
+    /// and said so.
+    #[test]
+    fn exec_profile_list_result_is_capped() {
+        use crate::exec_profile::{ExecProfileRegistry, MAX_CWD_CHOICES, tests::win_spec};
+        let mut reg = ExecProfileRegistry::new();
+        let mut spec = win_spec();
+        spec.name = "가".repeat(80);
+        spec.cwd_choices = (0..MAX_CWD_CHOICES).map(|i| format!(r"D:\w\{i}")).collect();
+        for _ in 0..(MAX_EXEC_PROFILE_LIST_ITEMS + 5) {
+            reg.create(spec.clone(), |_| false).unwrap();
+        }
+        let full = ExecProfileListResult::from_registry(&reg, true);
+        assert_eq!(full.items.len(), MAX_EXEC_PROFILE_LIST_ITEMS);
+        assert!(full.truncated);
+        let p = full.to_payload().unwrap();
+        assert!(
+            serde_json::to_vec(&p).unwrap().len() <= MAX_EXEC_PROFILE_LIST_BYTES + 64,
+            "the whole payload stays near the byte cap"
+        );
+        assert_eq!(
+            p["items"][0]["cwdSlots"].as_array().unwrap().len(),
+            MAX_CWD_CHOICES
+        );
+        assert_eq!(p["items"][0]["cwdSlots"][15]["index"], 15);
+
+        // The byte cap on its own.
+        let one = serde_json::to_vec(&full.items[0]).unwrap().len() + 1;
+        let few = ExecProfileListResult::capped(&reg, true, usize::MAX, one * 3);
+        assert_eq!(few.items.len(), 3);
+        assert!(few.truncated);
+        let none = ExecProfileListResult::capped(&reg, true, usize::MAX, one - 1);
+        assert!(none.items.is_empty());
+        assert!(none.truncated);
+        let fits = ExecProfileListResult::capped(&reg, true, 3, usize::MAX);
+        assert_eq!(fits.items.len(), 3);
+        assert!(fits.truncated);
+        let empty = ExecProfileListResult::from_registry(&ExecProfileRegistry::new(), true);
+        assert!(empty.items.is_empty());
+        assert!(!empty.truncated);
     }
 
     #[test]
