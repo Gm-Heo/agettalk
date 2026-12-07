@@ -22,7 +22,8 @@ const SET_ID: u32 = 0o6000;
 const GO_WRITE: u32 = 0o022;
 
 /// Size and change time of the held file when it was opened: a write in place changes the change
-/// time even when the size stays.
+/// time even when the size stays. ctime is a coarse clock, so a change inside the same tick is
+/// not seen; the only writers are the owner and root, and size and hash are checked separately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Stamp {
     size: u64,

@@ -43,6 +43,10 @@ pub enum RoomError {
     /// start until the PC owner approves it again.
     #[error("profile needs reapproval")]
     ProfileReapprovalRequired,
+    /// PC-side update of an execution profile that loosens it (design §3.3) without the owner's
+    /// confirmation of every loosening.
+    #[error("profile change needs confirmation")]
+    ProfileConfirmationRequired,
     /// Same `(deviceId, clientRequestId)` was resent with a different text.
     #[error("duplicate request with different text")]
     DuplicateMismatch,
@@ -75,6 +79,7 @@ impl RoomError {
             RoomError::ProfileNotFound => "profile.not_found",
             RoomError::ProfileForbiddenTarget => "profile.forbidden_target",
             RoomError::ProfileReapprovalRequired => "profile.reapproval_required",
+            RoomError::ProfileConfirmationRequired => "profile.confirmation_required",
             RoomError::DuplicateMismatch => "command.duplicate_mismatch",
             RoomError::TextMismatch => "command.text_mismatch",
             RoomError::Internal => "internal",

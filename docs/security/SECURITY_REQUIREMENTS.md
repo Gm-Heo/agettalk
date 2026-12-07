@@ -108,10 +108,10 @@
 | SEC-SUPPLY-01 | 수정한 `libsqlite3-sys` 관리 | `third_party/libsqlite3-sys/AGETTALK_PATCH.md` | — | **수동.** `cargo audit`이 이 path crate를 검사하지 않으므로 권고를 직접 확인해야 함 |
 | SEC-DATA-07 | schema 버전 관리와 마이그레이션 | `db.rs::migrate_one` | `migration_reseals_everything_and_keeps_state` (테스트용 v2) | 부분. 실제 schema는 v1뿐. 시작과 시험용 마이그레이션의 각 경계에서 실제 프로세스를 강제 종료함(`a_process_killed_at_any_startup_boundary_*`). 정전은 시험 안 함 |
 | SEC-AUDIT-01 | 감사 로그(승인/거절/폐기/차단/해제). 이름·토큰·키·메시지 제외, 최근 10,000건 보관. 남기지 못한 거절 기록은 개수를 셈 | `db.rs` (root에 포함된 해시 체인), `saves.rs::RejectionRecord` | `audit_log_records_events_and_is_bounded`, `rejection_is_final_and_audited`, `missing_rejection_entries_*`, `rejections_always_apply_*` | 검증(Windows). 누락 개수는 프로세스가 끝나면 사라지며, 감사 로그에는 누락 사실이 남지 않음(저장 형식 변경 필요). 기간별 보관 설정 없음 |
-| SEC-PROF-01 | 모든 필드가 digest에 들어감(필드 하나만 바꾼 변형은 전부 다른 digest, 고정 벡터) (설계 AI 방, T43) | `bridge-rooms/src/exec_profile.rs`(S1, 예정) | — | **미구현**(설계 2026-12-07) |
+| SEC-PROF-01 | 내용 필드(경로·해시·인자·환경·폴더·접근·변환·승인·준비 정책)가 digest에 들어감(필드 하나만 바꾼 변형은 전부 다른 digest, 고정 벡터). 이름·requestedPath·크기·fileId·PTY 기본 크기는 digest 밖이지만 재승인 목록(`exec_loosenings`)에 나온다 (설계 AI 방, T43) | `bridge-rooms/src/exec_profile.rs`(S1, 예정) | — | **미구현**(설계 2026-12-07) |
 | SEC-PROF-02 | 승인 뒤 바이너리 변경 → 시작 거부(`needs_reapproval`) | `exec_profile.rs`, `bridge-os/src/exe_identity.rs`(S2, 예정) | — | **미구현** |
 | SEC-PROF-03 | 심볼릭 링크 대상 변경 → 거부 | `exe_identity.rs`(S2) | — | **미구현** |
-| SEC-PROF-04 | 해시와 spawn 사이 교체 시도: Windows는 삭제·이름 변경 실패, Unix는 실행 후 불일치 → kill, 입력 0바이트 | `exe_identity.rs`(S2), `bridge-pty`(S3) | — | **미구현** |
+| SEC-PROF-04 | 해시와 spawn 사이 교체 시도: Windows는 삭제·이름 변경 실패, Unix는 실행 후 불일치 → kill, 입력 0바이트. Unix의 변경 감지(크기·ctime)는 ctime이 거친 시계라 같은 틱 안의 변경은 못 본다. 쓰기 가능한 주체는 소유자·root뿐이고 크기·해시는 별도로 확인한다 | `exe_identity.rs`(S2), `bridge-pty`(S3) | — | **미구현** |
 | SEC-PROF-05 | Windows `.cmd/.bat/.ps1`·확장자 없는 경로 등록 거부 | `exec_profile.rs`(S1) | — | **미구현** |
 | SEC-PROF-06 | Unix setuid·setgid, 그룹·기타 쓰기 가능한 파일·부모 폴더 → 거부 | `exe_identity.rs`(S2) | — | **미구현** |
 | SEC-PROF-07 | 셸 분류 표, `sudo` 등 등록 거부, 확인 단어 없이 셸 활성 불가 | `exec_profile.rs`(S1), 관리 명령(S5) | — | **미구현** |

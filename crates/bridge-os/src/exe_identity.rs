@@ -31,7 +31,13 @@
 //!   group or others; its parent folder likewise (no sticky exception there). Unix cannot forbid
 //!   other openers, so a short window stays between the hash and `execve` (T43 residual); the
 //!   check after the start covers a replaced file, and [`verify_running`] also refuses when the
-//!   held file was changed in place (size or change time) since it was hashed.
+//!   held file was changed in place (size or change time) since it was hashed. The change time
+//!   is a coarse clock, so a change inside the same tick is not seen; the only writers are the
+//!   owner and root, and size and hash are checked separately.
+//!
+//! Before anything is opened on Windows, `\\.\` paths, `\\?\` paths that are not `\\?\X:\` and
+//! device names (`CON`, `NUL`, `COM1`, ...) as a component are refused (small copy of the S1
+//! string rule; this crate does not depend on bridge-rooms).
 //!
 //! The check after the start ([`verify_running`]):
 //! - **Windows**: `QueryFullProcessImageNameW` gives the image path; the file ID of that path

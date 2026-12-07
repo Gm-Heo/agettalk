@@ -109,7 +109,9 @@
 - 분류: canonical 파일 이름(대소문자 무시, `.exe` 제거)이 `cmd, powershell, pwsh, bash, sh, dash, zsh, fish, ksh, csh, tcsh, nu, wsl, busybox`이면 `shell`이다. `python, node, deno, bun, ruby, perl, php`이면서 `entryFiles`가 없으면(REPL) 역시 `shell`이다.
 - `shell`은 PC에서만 켤 수 있고, 위험 문구를 보여 주고 확인 단어를 입력받는다. 모바일 방 상단에 "셸: 보낸 글이 명령으로 실행됨" 배지를 고정한다.
 - `sudo, doas, su, runas, pkexec, gsudo`는 등록을 거부한다.
-- **잔여 위험:** 셸을 다른 이름으로 복사해 등록하면 이름 분류를 피한다. 등록 자체가 PC 소유자 행위이므로 수용하고 THREAT_MODEL에 적는다.
+- 이름 표는 `.bin/.real/.static` 꼬리와 `.name-wrapped`를 벗기고, 버전·하이픈 꼬리(`pwsh-preview`, `python3.12`, `node18`)를 처리해 비교한다. 셸 표에는 `rbash, ash, mksh, oksh, yash, elvish, xonsh, wt, mshta, wscript, cscript`와 WSL 배포판 런처 이름(`ubuntu, debian, kali, opensuse, sles, oracle`)이 들어가고, 다른 명령을 실행하는 래퍼(`env, xargs, ssh, nsenter, script, expect, nohup, timeout, setsid, runuser`)도 셸로 취급한다. 인터프리터 표에는 `pythonw, py, pypy, nodejs, ipython, lua, tclsh, osascript`가 더해지고 `python*`, `node*`는 버전 꼬리까지 접두사로 본다.
+- 인터프리터에 `entryFiles`가 있어도 `args[0]`(과 `resumeArgs[0]`)이 정확히 entry 파일 경로일 때만 `cli`다. 그 앞에 `-i -c -e -m -r --eval --interactive --require --import -` 같은 인터프리터 옵션이 하나라도 있으면(entry가 첫 인자가 아니면) `shell`로 본다.
+- **잔여 위험:** 셸을 다른 이름으로 복사하거나 이름을 바꿔 등록하면 이름 분류를 피한다. 등록 자체가 PC 소유자 행위이므로 수용하고 THREAT_MODEL에 적는다(T55 수용). 이름 표는 실수 방지이지 막는 장치가 아니다.
 
 ### 3.5 실행 직전 정체 확인 (T23, N1·N2)
 1. canonical 경로를 다시 계산해 `canonicalPath`와 비교한다.
@@ -118,6 +120,9 @@
 4. spawn한다.
 5. 실행 후 확인을 **입력을 한 바이트라도 쓰기 전에** 한다. Windows: `QueryFullProcessImageNameW`와 그 경로의 `fileId`. Linux: `/proc/<pid>/exe`의 stat(dev, ino), `/proc/<pid>/cwd`. macOS: `proc_pidpath`와 `proc_pidinfo(PROC_PIDVNODEPATHINFO)`의 cwd. 다르면 즉시 kill하고 `room.create.failed{stage:"identity"}`를 보내고 감사에 남긴다.
 6. 열어 둔 핸들은 확인이 끝나면 닫는다.
+
+**S3 구현 항목(리뷰 지적 4):** Unix의 cwd는 spawn 때 3단계에서 열어 둔 디렉터리 핸들을 `fchdir`로 써서 자식의 작업 폴더로 삼는다(경로 문자열로 다시 `chdir`하지 않는다).
+**Windows 열기 전 검사:** `measure`·`open_*`는 열기 전에 `\\.\` 접두사와 장치 이름 구성요소(`CON`, `NUL`, `COM1` 등)를 거부한다.
 
 **잔여:** Windows는 실행 후 cwd를 확인하지 못한다(핸들 유지로 대신한다). 실행 직후 자식이 스스로 바뀌는 것은 막지 못한다. 이것은 격리가 아니라 바꿔치기 방지다.
 
@@ -342,7 +347,7 @@ CLI 화면 → 감지기/어댑터 → ApprovalEngine.create (source=pty_detecte
 | T55 | 이름을 바꾼 셸로 셸 분류 회피 | PC 전용 등록 | 소유자 행위 |
 
 ### 10.2 테스트 (SECURITY_REQUIREMENTS에 추가)
-**SEC-PROF**: 01 모든 필드가 digest에 들어감(필드 하나만 바꾼 변형 전부 다른 digest, 고정 벡터). 02 승인 뒤 바이너리 변경 → 시작 거부. 03 심볼릭 링크 대상 변경 → 거부. 04 해시와 spawn 사이 교체 시도(Windows 삭제·이름 변경 실패, Unix 실행 후 불일치 → kill, 입력 0바이트). 05 Windows `.cmd/.bat/.ps1`·확장자 없는 경로 등록 거부. 06 Unix setuid·setgid, 그룹·기타 쓰기 가능한 파일·부모 폴더 → 거부. 07 셸 분류 표, `sudo` 등 거부, 확인 단어 없이 셸 활성 불가. 08 `room.create`에 `executable`·`args`·`env`·`cwd` 필드 → `proto.invalid`, `cwdIndex` 범위 밖 거부. 09 자식 환경 = 기본 목록 + 선언분. 10 없는 cwd → 실패(HOME에서 실행 안 됨).
+**SEC-PROF**: 01 내용 필드(경로·해시·인자·환경·폴더·접근·변환·승인·준비 정책)가 digest에 들어감(필드 하나만 바꾼 변형 전부 다른 digest, 고정 벡터). 이름·requestedPath·크기·fileId·PTY 기본 크기는 digest 밖이지만 재승인 목록에 나온다. 02 승인 뒤 바이너리 변경 → 시작 거부. 03 심볼릭 링크 대상 변경 → 거부. 04 해시와 spawn 사이 교체 시도(Windows 삭제·이름 변경 실패, Unix 실행 후 불일치 → kill, 입력 0바이트; Unix의 ctime은 거친 시계라 같은 틱 안의 변경은 못 보며, 쓰기 가능한 주체는 소유자·root뿐이고 크기·해시는 별도로 확인한다). 05 Windows `.cmd/.bat/.ps1`·확장자 없는 경로 등록 거부. 06 Unix setuid·setgid, 그룹·기타 쓰기 가능한 파일·부모 폴더 → 거부. 07 셸 분류 표, `sudo` 등 거부, 확인 단어 없이 셸 활성 불가. 08 `room.create`에 `executable`·`args`·`env`·`cwd` 필드 → `proto.invalid`, `cwdIndex` 범위 밖 거부. 09 자식 환경 = 기본 목록 + 선언분. 10 없는 cwd → 실패(HOME에서 실행 안 됨).
 
 **SEC-PROC**: 03 제어문자 제거, `ESC[201~` 주입 불가. 04 큐 상한 → `room.busy`. 05 프로세스 상한·시작 속도. 06 긴급 차단 → 입력 거부, 큐 무효, CLI 유지(표시). 07 Bridge 재시작 → `interrupted`, 자동 실행 없음. 08 쓰기 막힘 → 5초 뒤 `delivery_unknown`, Tokio 스레드 막힘 없음. 09 자식 토큰이 관리자 아님/euid ≠ 0. 10 100 MB 출력 + 느린 모바일 → 메모리 상한, `stream.gap`과 snapshot.
 

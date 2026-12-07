@@ -80,9 +80,15 @@ pub const BASE_ENV_TERM: (&str, &str) = ("TERM", "xterm-256color");
 /// (compared without case).
 pub const BRIDGE_ENV_PREFIX: &str = "AGETTALK_";
 
-/// Canonical file names (case ignored, `.exe` and a version suffix removed) that are shells:
-/// a profile running one is [`ExecClass::Shell`] (§3.4).
-pub const SHELL_NAMES: [&str; 14] = [
+/// Canonical file names (see [`table_name`]) that are shells: a profile running one is
+/// [`ExecClass::Shell`] (§3.4). Includes terminal and script hosts (`wt`, `mshta`, `wscript`,
+/// `cscript`), WSL distribution launchers, and programs that run another command line
+/// (`env`, `xargs`, `ssh`, `nsenter`, `script`, `expect`, `nohup`, `timeout`, `setsid`,
+/// `runuser`): what they start is not what the profile approved.
+///
+/// **Limit (T55, accepted):** this is a table of names. A shell that is copied or renamed to
+/// another name is not recognised; registering is the PC owner's own act.
+pub const SHELL_NAMES: [&str; 41] = [
     "cmd",
     "powershell",
     "pwsh",
@@ -97,9 +103,54 @@ pub const SHELL_NAMES: [&str; 14] = [
     "nu",
     "wsl",
     "busybox",
+    "rbash",
+    "ash",
+    "mksh",
+    "oksh",
+    "yash",
+    "elvish",
+    "xonsh",
+    "wt",
+    "ubuntu",
+    "debian",
+    "kali",
+    "opensuse",
+    "sles",
+    "oracle",
+    "mshta",
+    "wscript",
+    "cscript",
+    "env",
+    "xargs",
+    "ssh",
+    "nsenter",
+    "script",
+    "expect",
+    "nohup",
+    "timeout",
+    "setsid",
+    "runuser",
 ];
-/// Interpreters (AI-D3). Without an entry file they are a REPL, so [`ExecClass::Shell`].
-pub const INTERPRETER_NAMES: [&str; 7] = ["python", "node", "deno", "bun", "ruby", "perl", "php"];
+/// Interpreters (AI-D3). Without an entry file they are a REPL, so [`ExecClass::Shell`]. Names
+/// starting with `python` or `node` followed only by a version-like tail are interpreters too
+/// (see [`name_kind`]).
+pub const INTERPRETER_NAMES: [&str; 15] = [
+    "python",
+    "node",
+    "deno",
+    "bun",
+    "ruby",
+    "perl",
+    "php",
+    "pythonw",
+    "py",
+    "pypy",
+    "nodejs",
+    "ipython",
+    "lua",
+    "tclsh",
+    "osascript",
+];
 /// Privilege-raising tools. Registration is refused (`profile.forbidden_target`).
 pub const ELEVATION_NAMES: [&str; 6] = ["sudo", "doas", "su", "runas", "pkexec", "gsudo"];
 
@@ -484,29 +535,82 @@ pub enum NameKind {
     Other,
 }
 
-/// The name used by the tables: last component, lower case, `.exe` removed, then a version
-/// suffix removed (`python3.12` → `python`, `ksh93` → `ksh`, `zsh-5.9` → `zsh`).
-pub fn table_name(path: &str) -> String {
+/// Suffixes of a file name that do not change what the program is.
+const NAME_SUFFIXES: [&str; 4] = [".exe", ".bin", ".real", ".static"];
+/// Words after a hyphen that are release labels (`pwsh-preview`), removed like a version.
+const NAME_TAIL_WORDS: [&str; 6] = ["preview", "beta", "alpha", "rc", "lts", "dev"];
+
+/// Last component, lower case, without `.exe`, `.bin`, `.real`, `.static` (any number, any
+/// order) and without the Nix wrapper form `.name-wrapped`. No version handling.
+fn clean_name(path: &str) -> String {
     let file = path.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
-    let file = file.strip_suffix(".exe").unwrap_or(&file);
-    let base = file.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    let base = if base.len() < file.len() {
-        base.strip_suffix('-').unwrap_or(base)
-    } else {
-        base
-    };
-    base.to_owned()
+    let mut s: &str = &file;
+    loop {
+        let before = s.len();
+        for suf in NAME_SUFFIXES {
+            if let Some(x) = s.strip_suffix(suf).filter(|x| !x.is_empty()) {
+                s = x;
+            }
+        }
+        if let Some(x) = s
+            .strip_prefix('.')
+            .and_then(|x| x.strip_suffix("-wrapped"))
+            .filter(|x| !x.is_empty())
+        {
+            s = x;
+        }
+        if s.len() == before {
+            return s.to_owned();
+        }
+    }
 }
 
-/// Table lookup of [`table_name`].
+/// The name used by the tables: [`clean_name`], then version and release tails removed
+/// (`python3.12` → `python`, `ksh93` → `ksh`, `zsh-5.9` → `zsh`, `pwsh-preview` → `pwsh`,
+/// `pwsh-7-rc1` → `pwsh`).
+pub fn table_name(path: &str) -> String {
+    let mut s = clean_name(path);
+    loop {
+        let before = s.len();
+        let trimmed = s.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        if trimmed.len() < s.len() {
+            s = trimmed.strip_suffix('-').unwrap_or(trimmed).to_owned();
+        }
+        for w in NAME_TAIL_WORDS {
+            if let Some(x) = s.strip_suffix(w).and_then(|x| x.strip_suffix('-')) {
+                s = x.trim_end_matches('-').to_owned();
+            }
+        }
+        if s.len() == before {
+            return s;
+        }
+    }
+}
+
+/// `rest` follows a `python` or `node` prefix and only looks like a version: digits, dots,
+/// hyphens and the build letters of the family (`python3.12m`, `pythonw3`, `node-v18.0.0`).
+fn version_like_tail(rest: &str, letters: &str) -> bool {
+    rest.chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-') || letters.contains(c))
+}
+
+/// Table lookup of [`table_name`], plus the prefix rule: `python*` and `node*` followed by a
+/// version-like tail are interpreters. Copies and renames are not recognised (T55).
 pub fn name_kind(path: &str) -> NameKind {
     let name = table_name(path);
     let n = name.as_str();
+    let cleaned = clean_name(path);
+    let prefixed = cleaned
+        .strip_prefix("python")
+        .is_some_and(|r| version_like_tail(r, "wdmt"))
+        || cleaned
+            .strip_prefix("node")
+            .is_some_and(|r| version_like_tail(r, "v"));
     if ELEVATION_NAMES.contains(&n) {
         NameKind::Elevation
     } else if SHELL_NAMES.contains(&n) {
         NameKind::Shell
-    } else if INTERPRETER_NAMES.contains(&n) {
+    } else if INTERPRETER_NAMES.contains(&n) || prefixed {
         NameKind::Interpreter
     } else {
         NameKind::Other
@@ -516,7 +620,8 @@ pub fn name_kind(path: &str) -> NameKind {
 /// The lowest class a spec may be registered as. Both the requested and the canonical name are
 /// looked at (a link named `node` to a renamed shell is still a shell). Elevation tools are
 /// refused (`profile.forbidden_target`). An interpreter is a shell (REPL) unless it has entry
-/// files and its argv (and resume argv, if any) names at least one of them as a whole element.
+/// files and its first argument (and the first resume argument, if any) is exactly the path of
+/// one of them.
 /// Entry files on anything but an interpreter are refused.
 pub fn classify(spec: &ExecProfileSpec) -> Result<ExecClass, RoomError> {
     let kinds = [
@@ -534,7 +639,14 @@ pub fn classify(spec: &ExecProfileSpec) -> Result<ExecClass, RoomError> {
         return Ok(ExecClass::Shell);
     }
     if interpreter {
-        let names_entry = |argv: &[String]| spec.entry_files.iter().any(|e| argv.contains(&e.path));
+        // Strict: the entry file must be the **first** argument, as a whole element. Any option
+        // before it (`-i`, `-c`, `-e`, `-m`, `-r`, `--eval`, `--interactive`, `--require`,
+        // `--import`, `-`, ...) could make the interpreter run something else or open a REPL, and
+        // the list of such options is open-ended, so none is accepted.
+        let names_entry = |argv: &[String]| {
+            argv.first()
+                .is_some_and(|a| spec.entry_files.iter().any(|e| e.path == *a))
+        };
         let runs_entry =
             names_entry(&spec.args) && spec.resume_args.as_deref().is_none_or(names_entry);
         if !runs_entry {
@@ -569,6 +681,44 @@ pub fn check_env_name(name: &str) -> Result<(), RoomError> {
     if ok { Ok(()) } else { Err(RoomError::Invalid) }
 }
 
+/// Names a profile may not declare in `env.set` or `env.pass` (compared without case, as Windows
+/// does): they change how a program or its interpreter loads code or runs commands, so a value
+/// there is code execution outside the approved executable. `PATH` is refused too: it is in the
+/// base environment and keeps the Bridge's value (it can neither be overwritten by `env.set` nor
+/// listed in `env.pass`). Prefixes `LD_` and `DYLD_` (dynamic loader) are refused as well.
+pub const DENIED_ENV_NAMES: [&str; 19] = [
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+    "PATHEXT",
+    "COMSPEC",
+    "IFS",
+    "PS4",
+    "PATH",
+    "LD_",
+    "DYLD_",
+];
+
+/// [`DENIED_ENV_NAMES`] applied to a name that already passed [`check_env_name`]. The last two
+/// entries of the table are prefixes.
+pub fn check_env_name_allowed(name: &str) -> Result<(), RoomError> {
+    let up = name.to_ascii_uppercase();
+    let (exact, prefixes) = DENIED_ENV_NAMES.split_at(DENIED_ENV_NAMES.len() - 2);
+    if exact.contains(&up.as_str()) || prefixes.iter().any(|p| up.starts_with(p)) {
+        return Err(RoomError::Invalid);
+    }
+    Ok(())
+}
+
 fn validate_exec_profile(spec: &ExecProfileSpec) -> Result<(), RoomError> {
     check_room_name(&spec.name)?;
     let form = check_executable_path(&spec.canonical_path)?;
@@ -598,6 +748,10 @@ fn validate_exec_profile(spec: &ExecProfileSpec) -> Result<(), RoomError> {
     if !(MIN_CWD_CHOICES..=MAX_CWD_CHOICES).contains(&spec.cwd_choices.len()) {
         return Err(RoomError::Invalid);
     }
+    // Caller contract (S5/S6): every `cwdChoices` entry must be the value of
+    // `HeldDir::open(..).canonical_path()` (bridge-os `exe_identity`), because the start compares
+    // the canonical path of the opened folder with the stored string exactly. This function only
+    // checks the shape of the string; it cannot tell whether it is canonical.
     let mut seen = BTreeSet::new();
     for c in &spec.cwd_choices {
         if check_dir_path(c)? != form || !seen.insert(path_key(c, form)) {
@@ -611,6 +765,7 @@ fn validate_exec_profile(spec: &ExecProfileSpec) -> Result<(), RoomError> {
     let mut names = BTreeSet::new();
     for v in &spec.env_set {
         check_env_name(&v.name)?;
+        check_env_name_allowed(&v.name)?;
         if v.value.len() > MAX_ENV_VALUE_BYTES
             || v.value.contains('\0')
             || !names.insert(v.name.to_ascii_uppercase())
@@ -620,6 +775,7 @@ fn validate_exec_profile(spec: &ExecProfileSpec) -> Result<(), RoomError> {
     }
     for n in &spec.env_pass {
         check_env_name(n)?;
+        check_env_name_allowed(n)?;
         if !names.insert(n.to_ascii_uppercase()) {
             return Err(RoomError::Invalid);
         }
@@ -737,43 +893,51 @@ pub fn exec_profile_digest(id: &str, spec: &ExecProfileSpec) -> Result<[u8; 32],
 // ---------------------------------------------------------------------------------------------
 // Change rule (§3.3)
 
-/// One way an update does not only narrow the profile (see [`exec_loosenings`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ExecLoosening {
-    NameChanged,
-    ClassChanged,
-    /// Another requested or canonical path.
-    PathChanged,
-    /// Another hash, size or file identity of the executable.
-    FileChanged,
-    /// An entry file added, removed or with another hash.
-    EntryFilesChanged,
-    ArgsChanged,
-    /// Resume argv added, removed or changed.
-    ResumeArgsChanged,
-    /// A folder that was not a choice before.
-    CwdAdded,
-    /// The remaining folders are in another order (an index now names another folder).
-    CwdReordered,
-    /// An `env.set` entry added, removed or with another value.
-    EnvSetChanged,
-    /// An `env.pass` name that was not passed before.
-    EnvPassAdded,
-    AccessChanged,
-    ConverterChanged,
-    /// Allow answers no longer need a signature.
-    SignAllowOff,
-    /// Detectors switched on.
-    DetectorsOn,
-    InteractionTtlChanged,
-    ReadinessChanged,
-    PtyDefaultChanged,
+str_enum! {
+    /// One way an update does not only narrow the profile (see [`exec_loosenings`]). The strings
+    /// are what the PC tools and the admin protocol show and send back as "confirmed".
+    ExecLoosening {
+        NameChanged => "name_changed",
+        ClassChanged => "class_changed",
+        /// Another requested or canonical path.
+        PathChanged => "path_changed",
+        /// Another hash, size or file identity of the executable.
+        FileChanged => "file_changed",
+        /// An entry file added, removed or with another hash.
+        EntryFilesChanged => "entry_files_changed",
+        ArgsChanged => "args_changed",
+        /// Resume argv added, removed or changed.
+        ResumeArgsChanged => "resume_args_changed",
+        /// A folder that was not a choice before.
+        CwdAdded => "cwd_added",
+        /// The remaining folders are in another order (an index now names another folder).
+        CwdReordered => "cwd_reordered",
+        /// A folder was removed from the middle or the front: the folders after it keep their
+        /// order, but their index now names another folder than the one a phone remembers.
+        /// Removing only the last folders is a plain narrowing.
+        CwdIndexShifted => "cwd_index_shifted",
+        /// An `env.set` entry added, removed or with another value.
+        EnvSetChanged => "env_set_changed",
+        /// An `env.pass` name that was not passed before.
+        EnvPassAdded => "env_pass_added",
+        AccessChanged => "access_changed",
+        ConverterChanged => "converter_changed",
+        /// Allow answers no longer need a signature.
+        SignAllowOff => "sign_allow_off",
+        /// Detectors switched on.
+        DetectorsOn => "detectors_on",
+        InteractionTtlChanged => "interaction_ttl_changed",
+        ReadinessChanged => "readiness_changed",
+        PtyDefaultChanged => "pty_default_changed",
+    }
 }
 
 /// **The one rule** of what an update loosens, shared by the daemon and the PC tools (which
 /// show each item and ask for a typed word). Empty exactly when the update only narrows:
-/// everything as before, except that folders are removed (the rest keep their order), `env.pass`
-/// names are removed, `signAllow` goes on, or detectors go off. Anything else that differs is
+/// everything as before, except that folders are removed **from the end** (every kept folder
+/// keeps its index; a removal that shifts an index is [`ExecLoosening::CwdIndexShifted`]),
+/// `env.pass` names are removed, `signAllow` goes on, or detectors go off. Anything else that
+/// differs is
 /// listed, even a change that looks harmless. Disabling is not an update
 /// ([`ExecProfileRegistry::disable`]).
 pub fn exec_loosenings(old: &ExecProfileSpec, new: &ExecProfileSpec) -> Vec<ExecLoosening> {
@@ -820,6 +984,10 @@ pub fn exec_loosenings(old: &ExecProfileSpec, new: &ExecProfileSpec) -> Vec<Exec
             .collect();
         if positions.windows(2).any(|w| w[0] >= w[1]) {
             out.push(L::CwdReordered);
+        } else if positions.iter().enumerate().any(|(i, p)| i != *p) {
+            // Order kept, but something before a kept folder was removed: its index moved. Only
+            // a removal at the end leaves every kept folder at its old index.
+            out.push(L::CwdIndexShifted);
         }
     }
     let set = |s: &ExecProfileSpec| {
@@ -892,6 +1060,14 @@ impl ExecProfileRegistry {
         })
     }
 
+    /// Profiles that are not disabled (the ones [`MAX_EXEC_PROFILES`] limits).
+    fn active_count(&self) -> usize {
+        self.profiles
+            .values()
+            .filter(|p| p.state != ExecProfileState::Disabled)
+            .count()
+    }
+
     /// PC only. Register a new, approved profile; returns its new stable `profileId`.
     /// `id_in_use` must answer whether a connection profile already has an id.
     pub fn create(
@@ -899,7 +1075,8 @@ impl ExecProfileRegistry {
         spec: ExecProfileSpec,
         id_in_use: impl Fn(&str) -> bool,
     ) -> Result<String, RoomError> {
-        if self.profiles.len() >= MAX_EXEC_PROFILES {
+        // Disabled profiles are final and cannot start anything: they do not count.
+        if self.active_count() >= MAX_EXEC_PROFILES {
             return Err(RoomError::RateLimited);
         }
         validate_exec_profile(&spec)?;
@@ -928,7 +1105,7 @@ impl ExecProfileRegistry {
         if self.profiles.contains_key(id) || id_in_use(id) {
             return Err(RoomError::Invalid);
         }
-        if self.profiles.len() >= MAX_EXEC_PROFILES {
+        if state != ExecProfileState::Disabled && self.active_count() >= MAX_EXEC_PROFILES {
             return Err(RoomError::RateLimited);
         }
         // Stored reasons must already be sorted, unique and not empty.
@@ -953,11 +1130,23 @@ impl ExecProfileRegistry {
 
     /// PC only. Replace the content of a profile that is not disabled. The state is kept: a
     /// profile that needs reapproval still does (only [`ExecProfileRegistry::reapprove`] clears
-    /// it). Whether the owner confirmed the items of [`exec_loosenings`] is the caller's check.
-    /// The digest changes, so outstanding challenges become stale.
-    pub fn update(&mut self, id: &str, spec: ExecProfileSpec) -> Result<(), RoomError> {
-        let state = self.not_disabled(id)?.state.clone();
+    /// it). Every item of [`exec_loosenings`] must be listed in `confirmed_loosenings` (the PC
+    /// tool showed it and the owner confirmed it); otherwise nothing changes and the result is
+    /// `profile.confirmation_required`. A change that only narrows needs no confirmation. The
+    /// digest changes, so outstanding challenges become stale.
+    pub fn update(
+        &mut self,
+        id: &str,
+        spec: ExecProfileSpec,
+        confirmed_loosenings: &[ExecLoosening],
+    ) -> Result<(), RoomError> {
+        let old = self.not_disabled(id)?;
+        let state = old.state.clone();
+        let loosened = exec_loosenings(&old.spec, &spec);
         let p = Self::build(id, spec, state)?;
+        if loosened.iter().any(|l| !confirmed_loosenings.contains(l)) {
+            return Err(RoomError::ProfileConfirmationRequired);
+        }
         self.profiles.insert(id.to_owned(), p);
         Ok(())
     }
@@ -1250,10 +1439,216 @@ mod tests {
             ("/usr/bin/shx", NameKind::Other),
             ("/usr/bin/nodejs-helper", NameKind::Other),
             ("/usr/bin/7z", NameKind::Other),
+            // Release tails, more shells, launchers, script hosts.
+            ("/usr/bin/pwsh-preview", NameKind::Shell),
+            (r"C:\p\pwsh-preview.exe", NameKind::Shell),
+            ("/opt/microsoft/powershell/7-preview/pwsh", NameKind::Shell),
+            ("/usr/bin/pwsh-7-rc1", NameKind::Shell),
+            ("/bin/rbash", NameKind::Shell),
+            ("/bin/ash", NameKind::Shell),
+            ("/bin/mksh", NameKind::Shell),
+            ("/bin/oksh", NameKind::Shell),
+            ("/bin/yash", NameKind::Shell),
+            ("/usr/bin/elvish", NameKind::Shell),
+            ("/usr/bin/xonsh", NameKind::Shell),
+            (
+                r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\wt.exe",
+                NameKind::Shell,
+            ),
+            (r"C:\x\ubuntu.exe", NameKind::Shell),
+            (r"C:\x\ubuntu2204.exe", NameKind::Shell),
+            (r"C:\x\Ubuntu-22.04.exe", NameKind::Shell),
+            (r"C:\x\debian.exe", NameKind::Shell),
+            (r"C:\x\kali.exe", NameKind::Shell),
+            (r"C:\x\opensuse.exe", NameKind::Shell),
+            (r"C:\x\sles.exe", NameKind::Shell),
+            (r"C:\x\oracle.exe", NameKind::Shell),
+            (r"C:\Windows\System32\mshta.exe", NameKind::Shell),
+            (r"C:\Windows\System32\wscript.exe", NameKind::Shell),
+            (r"C:\Windows\System32\cscript.exe", NameKind::Shell),
+            // Command wrappers count as shells.
+            ("/usr/bin/env", NameKind::Shell),
+            ("/usr/bin/xargs", NameKind::Shell),
+            ("/usr/bin/ssh", NameKind::Shell),
+            ("/usr/bin/nsenter", NameKind::Shell),
+            ("/usr/bin/script", NameKind::Shell),
+            ("/usr/bin/expect", NameKind::Shell),
+            ("/usr/bin/nohup", NameKind::Shell),
+            ("/usr/bin/timeout", NameKind::Shell),
+            ("/usr/bin/setsid", NameKind::Shell),
+            ("/usr/sbin/runuser", NameKind::Shell),
+            // Interpreters, prefix rule, suffix and wrapper forms.
+            (r"C:\Py\pythonw.exe", NameKind::Interpreter),
+            (r"C:\Windows\py.exe", NameKind::Interpreter),
+            ("/usr/bin/pypy3", NameKind::Interpreter),
+            ("/usr/bin/nodejs", NameKind::Interpreter),
+            ("/usr/bin/nodejs20", NameKind::Interpreter),
+            ("/usr/bin/ipython", NameKind::Interpreter),
+            ("/usr/bin/ipython3", NameKind::Interpreter),
+            ("/usr/bin/lua5.4", NameKind::Interpreter),
+            ("/usr/bin/tclsh8.6", NameKind::Interpreter),
+            ("/usr/bin/osascript", NameKind::Interpreter),
+            ("/usr/bin/python3.12m", NameKind::Interpreter),
+            ("/usr/bin/pythonw3", NameKind::Interpreter),
+            ("/usr/bin/node18", NameKind::Interpreter),
+            ("/opt/n/node-v18.0.0", NameKind::Interpreter),
+            ("/usr/bin/python-3.12", NameKind::Interpreter),
+            ("/usr/bin/python3-config", NameKind::Other),
+            ("/usr/bin/nodemon", NameKind::Other),
+            ("/usr/bin/pythonista", NameKind::Other),
+            ("/opt/x/node.bin", NameKind::Interpreter),
+            ("/opt/x/node.real", NameKind::Interpreter),
+            ("/opt/x/bash.static", NameKind::Shell),
+            ("/opt/x/bash.real.bin", NameKind::Shell),
+            (
+                "/nix/store/h-nodejs/bin/.node-wrapped",
+                NameKind::Interpreter,
+            ),
+            ("/nix/store/h-bash/bin/.bash-wrapped", NameKind::Shell),
+            ("/nix/store/h-sudo/bin/.sudo-wrapped", NameKind::Elevation),
+            ("/usr/bin/sudo.bin", NameKind::Elevation),
+            ("/usr/bin/environ", NameKind::Other),
+            ("/usr/bin/.hidden", NameKind::Other),
         ];
         for (p, kind) in table {
             assert_eq!(name_kind(p), kind, "{p}");
         }
+        assert_eq!(table_name("/usr/bin/pwsh-preview"), "pwsh");
+        assert_eq!(table_name("/x/.node-wrapped"), "node");
+    }
+
+    /// Interpreter + entry file: the entry file must be the first argument.
+    #[test]
+    fn interpreter_entry_file_must_be_first_argument() {
+        let node = |args: &[&str]| {
+            with(&unix_node_spec(), |s| {
+                s.args = args.iter().map(|a| (*a).to_owned()).collect();
+                s.resume_args = None;
+            })
+        };
+        let python = |args: &[&str]| {
+            with(&unix_node_spec(), |s| {
+                s.requested_path = "/usr/bin/python3".into();
+                s.canonical_path = "/usr/bin/python3.12".into();
+                s.entry_files[0].path = "/opt/x.py".into();
+                s.args = args.iter().map(|a| (*a).to_owned()).collect();
+                s.resume_args = None;
+            })
+        };
+        let js = "/opt/codex/cli.js";
+        let table = [
+            (node(&[js]), ExecClass::Cli),
+            (node(&[js, "--flag"]), ExecClass::Cli),
+            (node(&["-i", js]), ExecClass::Shell),
+            (node(&["-e", "code", js]), ExecClass::Shell),
+            (node(&["--eval", "x", js]), ExecClass::Shell),
+            (node(&["--interactive", js]), ExecClass::Shell),
+            (node(&["-r", "m", js]), ExecClass::Shell),
+            (node(&["--require", "m", js]), ExecClass::Shell),
+            (node(&["--import", "m", js]), ExecClass::Shell),
+            (node(&["-", js]), ExecClass::Shell),
+            (node(&["--inspect", js]), ExecClass::Shell),
+            (node(&[]), ExecClass::Shell),
+            (node(&["x", js]), ExecClass::Shell),
+            (python(&["/opt/x.py"]), ExecClass::Cli),
+            (python(&["/opt/x.py", "-i"]), ExecClass::Cli),
+            (python(&["-m", "mod"]), ExecClass::Shell),
+            (python(&["-c", "print(1)"]), ExecClass::Shell),
+            (python(&["-i", "/opt/x.py"]), ExecClass::Shell),
+            (python(&["-m", "mod", "/opt/x.py"]), ExecClass::Shell),
+        ];
+        for (spec, class) in &table {
+            assert_eq!(classify(spec), Ok(*class), "{:?}", spec.args);
+        }
+        // Resume argv follows the same rule.
+        let resume = |r: &[&str]| {
+            with(&unix_node_spec(), |s| {
+                s.resume_args = Some(r.iter().map(|a| (*a).to_owned()).collect());
+            })
+        };
+        assert_eq!(classify(&resume(&[js, "resume"])), Ok(ExecClass::Cli));
+        assert_eq!(classify(&resume(&["-i", js])), Ok(ExecClass::Shell));
+        assert_eq!(classify(&resume(&["-e", "c", js])), Ok(ExecClass::Shell));
+        assert_eq!(classify(&resume(&[])), Ok(ExecClass::Shell));
+        // Registering the REPL form as `cli` is refused; as `shell` it is accepted.
+        let repl = node(&["-i", js]);
+        assert_eq!(validate_exec_spec(&repl), Err(RoomError::Invalid));
+        validate_exec_spec(&with(&repl, |s| s.class = ExecClass::Shell)).unwrap();
+        validate_exec_spec(&python(&["/opt/x.py"])).unwrap();
+        assert_eq!(
+            validate_exec_spec(&python(&["-m", "mod"])),
+            Err(RoomError::Invalid)
+        );
+    }
+
+    #[test]
+    fn env_deny_list() {
+        let denied = [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "ld_preload",
+            "LD_",
+            "DYLD_INSERT_LIBRARIES",
+            "dyld_library_path",
+            "NODE_OPTIONS",
+            "node_options",
+            "NODE_PATH",
+            "PYTHONPATH",
+            "PythonStartup",
+            "PYTHONHOME",
+            "PERL5OPT",
+            "PERL5LIB",
+            "RUBYOPT",
+            "RUBYLIB",
+            "BASH_ENV",
+            "ENV",
+            "env",
+            "PROMPT_COMMAND",
+            "PATHEXT",
+            "PathExt",
+            "COMSPEC",
+            "ComSpec",
+            "IFS",
+            "PS4",
+            "PATH",
+            "Path",
+        ];
+        let w = win_spec();
+        for n in denied {
+            let set = with(&w, |x| {
+                x.env_pass.clear();
+                x.env_set = vec![EnvVar {
+                    name: n.to_owned(),
+                    value: "1".into(),
+                }];
+            });
+            assert_eq!(validate_exec_spec(&set), Err(RoomError::Invalid), "set {n}");
+            let pass = with(&w, |x| x.env_pass = vec![n.to_owned()]);
+            assert_eq!(
+                validate_exec_spec(&pass),
+                Err(RoomError::Invalid),
+                "pass {n}"
+            );
+        }
+        // Near misses are fine.
+        for n in [
+            "LDX",
+            "LD",
+            "DYLD",
+            "NODE_ENV",
+            "PYTHONUNBUFFERED",
+            "ENVIRON",
+            "PS1",
+            "MYPATH",
+        ] {
+            let pass = with(&w, |x| x.env_pass = vec![n.to_owned()]);
+            validate_exec_spec(&pass).unwrap_or_else(|e| panic!("{n}: {e}"));
+        }
+        // `check_env_name` itself still accepts base-environment names (PATH, ComSpec, ...).
+        for n in DEFAULT_ENV_WINDOWS.iter().chain(DEFAULT_ENV_UNIX.iter()) {
+            assert!(check_env_name(n).is_ok(), "{n}");
+        }
+        assert_eq!(DENIED_ENV_NAMES.last(), Some(&"DYLD_"));
     }
 
     #[test]
@@ -1817,10 +2212,11 @@ mod tests {
             },
             ..new.clone()
         } == *old;
-        let mut it = old.cwd_choices.iter();
-        let cwd_subsequence = new.cwd_choices.iter().all(|c| it.any(|o| o == c));
+        // Folders may only be cut from the end: every kept folder keeps its index.
+        let cwd_prefix = new.cwd_choices.len() <= old.cwd_choices.len()
+            && old.cwd_choices[..new.cwd_choices.len()] == new.cwd_choices[..];
         rest_same
-            && cwd_subsequence
+            && cwd_prefix
             && new.env_pass.iter().all(|n| old.env_pass.contains(n))
             && (new.approval.sign_allow || !old.approval.sign_allow)
             && (new.approval.detectors == Detectors::Off
@@ -1834,14 +2230,34 @@ mod tests {
         let node = unix_node_spec();
         let cases: Vec<(ExecProfileSpec, Vec<ExecLoosening>)> = vec![
             (base.clone(), vec![]),
-            // Narrowing only.
+            // Narrowing only. Folders only from the end.
             (
                 with(&base, |s| {
-                    s.cwd_choices.remove(1);
+                    s.cwd_choices.pop();
                 }),
                 vec![],
             ),
             (with(&base, |s| s.cwd_choices.truncate(1)), vec![]),
+            // A folder removed in the middle or at the front shifts the indexes after it.
+            (
+                with(&base, |s| {
+                    s.cwd_choices.remove(1);
+                }),
+                vec![L::CwdIndexShifted],
+            ),
+            (
+                with(&base, |s| {
+                    s.cwd_choices.remove(0);
+                }),
+                vec![L::CwdIndexShifted],
+            ),
+            (
+                with(&base, |s| {
+                    s.cwd_choices.remove(0);
+                    s.cwd_choices.remove(0);
+                }),
+                vec![L::CwdIndexShifted],
+            ),
             (
                 with(&base, |s| {
                     s.env_pass.pop();
@@ -1941,6 +2357,14 @@ mod tests {
         assert_eq!(exec_loosenings(&fewer, &base), vec![L::EnvPassAdded]);
         let one = with(&base, |s| s.cwd_choices.truncate(1));
         assert_eq!(exec_loosenings(&one, &base), vec![L::CwdAdded]);
+        // Several removals: from the end only is narrowing; any gap before a kept folder is not.
+        let wide = with(&base, |s| s.cwd_choices.push(r"D:\work\d".into()));
+        let tail2 = with(&wide, |s| s.cwd_choices.truncate(2));
+        assert!(exec_loosenings(&wide, &tail2).is_empty());
+        let gap = with(&wide, |s| {
+            s.cwd_choices.remove(2);
+        });
+        assert_eq!(exec_loosenings(&wide, &gap), vec![L::CwdIndexShifted]);
         // Entry files: added, removed, other hash.
         for new in [
             with(&node, |s| s.entry_files[0].sha256 = H1),
@@ -2003,7 +2427,7 @@ mod tests {
 
         // An update keeps the state; only reapproval clears it.
         let narrowed = with(&win_spec(), |s| s.cwd_choices.truncate(1));
-        reg.update(&id, narrowed.clone()).unwrap();
+        reg.update(&id, narrowed.clone(), &[]).unwrap();
         assert!(matches!(
             reg.get(&id).unwrap().state(),
             ExecProfileState::NeedsReapproval(_)
@@ -2017,7 +2441,7 @@ mod tests {
 
         // Invalid specs change nothing.
         let bad = with(&win_spec(), |s| s.cwd_choices.clear());
-        assert_eq!(reg.update(&id, bad.clone()), Err(RoomError::Invalid));
+        assert_eq!(reg.update(&id, bad.clone(), &[]), Err(RoomError::Invalid));
         assert_eq!(reg.reapprove(&id, bad), Err(RoomError::Invalid));
         assert_eq!(reg.current_digest(&id), Some(d1));
         assert_eq!(reg.mark_needs_reapproval(&id, &[]), Err(RoomError::Invalid));
@@ -2027,7 +2451,10 @@ mod tests {
         reg.disable(&id).unwrap();
         assert_eq!(reg.startable(&id).unwrap_err(), RoomError::ProfileNotFound);
         assert_eq!(reg.current_digest(&id), None);
-        assert_eq!(reg.update(&id, win_spec()), Err(RoomError::ProfileNotFound));
+        assert_eq!(
+            reg.update(&id, win_spec(), &[]),
+            Err(RoomError::ProfileNotFound)
+        );
         assert_eq!(
             reg.reapprove(&id, win_spec()),
             Err(RoomError::ProfileNotFound)
@@ -2042,6 +2469,108 @@ mod tests {
             RoomError::ProfileNotFound
         );
         assert_eq!(reg.disable("missing"), Err(RoomError::ProfileNotFound));
+    }
+
+    #[test]
+    fn update_needs_confirmation_of_every_loosening() {
+        use ExecLoosening as L;
+        let mut reg = ExecProfileRegistry::new();
+        let base = with(&win_spec(), |s| s.approval.sign_allow = false);
+        let id = reg.create(base.clone(), none_in_use).unwrap();
+        let d0 = reg.current_digest(&id).unwrap();
+        assert_eq!(
+            RoomError::ProfileConfirmationRequired.code(),
+            "profile.confirmation_required"
+        );
+
+        // A loosening without confirmation changes nothing.
+        let looser = with(&base, |s| s.args.push("--x".into()));
+        for confirmed in [&[][..], &[L::EnvPassAdded][..], &[L::NameChanged][..]] {
+            assert_eq!(
+                reg.update(&id, looser.clone(), confirmed),
+                Err(RoomError::ProfileConfirmationRequired),
+                "{confirmed:?}"
+            );
+            assert_eq!(reg.get(&id).unwrap().spec(), &base);
+            assert_eq!(reg.current_digest(&id), Some(d0));
+        }
+        // Confirmed: applied (extra confirmations do no harm).
+        reg.update(&id, looser.clone(), &[L::ArgsChanged]).unwrap();
+        assert_eq!(reg.get(&id).unwrap().spec(), &looser);
+        assert_ne!(reg.current_digest(&id), Some(d0));
+
+        // Several loosenings: all must be confirmed.
+        let many = with(&looser, |s| {
+            s.file_sha256 = H2;
+            s.env_pass.push("Z".into());
+        });
+        assert_eq!(
+            reg.update(&id, many.clone(), &[L::FileChanged]),
+            Err(RoomError::ProfileConfirmationRequired)
+        );
+        reg.update(&id, many.clone(), &[L::EnvPassAdded, L::FileChanged])
+            .unwrap();
+
+        // Narrowing needs no confirmation: end removal, env.pass removal, signAllow on.
+        let narrow = with(&many, |s| {
+            s.cwd_choices.truncate(2);
+            s.env_pass.pop();
+            s.approval.sign_allow = true;
+        });
+        reg.update(&id, narrow.clone(), &[]).unwrap();
+        assert_eq!(reg.get(&id).unwrap().spec(), &narrow);
+        // A removal that shifts an index does.
+        let shifted = with(&narrow, |s| {
+            s.cwd_choices.remove(0);
+        });
+        assert_eq!(
+            reg.update(&id, shifted.clone(), &[]),
+            Err(RoomError::ProfileConfirmationRequired)
+        );
+        reg.update(&id, shifted, &[L::CwdIndexShifted]).unwrap();
+        // An invalid spec is `invalid` even when everything is confirmed.
+        let bad = with(&narrow, |s| s.cwd_choices.clear());
+        assert_eq!(
+            reg.update(&id, bad, &[L::CwdIndexShifted, L::CwdAdded]),
+            Err(RoomError::Invalid)
+        );
+    }
+
+    #[test]
+    fn disabled_profiles_do_not_count_toward_the_limit() {
+        let mut reg = ExecProfileRegistry::new();
+        let mut ids = Vec::new();
+        for _ in 0..MAX_EXEC_PROFILES {
+            ids.push(reg.create(win_spec(), none_in_use).unwrap());
+        }
+        assert_eq!(
+            reg.create(win_spec(), none_in_use),
+            Err(RoomError::RateLimited)
+        );
+        reg.disable(&ids[0]).unwrap();
+        let fresh = reg.create(win_spec(), none_in_use).unwrap();
+        assert!(reg.startable(&fresh).is_ok());
+        assert_eq!(
+            reg.create(win_spec(), none_in_use),
+            Err(RoomError::RateLimited)
+        );
+        // Restoring a disabled profile is not limited either; an active one is.
+        reg.restore(
+            "exec-old",
+            win_spec(),
+            ExecProfileState::Disabled,
+            none_in_use,
+        )
+        .unwrap();
+        assert_eq!(
+            reg.restore(
+                "exec-new",
+                win_spec(),
+                ExecProfileState::Approved,
+                none_in_use
+            ),
+            Err(RoomError::RateLimited)
+        );
     }
 
     #[test]
@@ -2156,6 +2685,17 @@ mod tests {
         for r in ReapprovalReason::ALL {
             assert_eq!(ReapprovalReason::parse(r.as_str()), Ok(*r));
         }
+        let mut seen = BTreeSet::new();
+        for l in ExecLoosening::ALL {
+            assert_eq!(ExecLoosening::parse(l.as_str()), Ok(*l));
+            assert!(seen.insert(l.as_str()), "{l:?}");
+        }
+        assert_eq!(ExecLoosening::ALL.len(), 19);
+        assert_eq!(ExecLoosening::CwdIndexShifted.as_str(), "cwd_index_shifted");
+        assert_eq!(
+            ExecLoosening::parse("CwdIndexShifted"),
+            Err(RoomError::Invalid)
+        );
         assert_eq!(ExecAccess::parse("workdir"), Ok(ExecAccess::Workdir));
         assert_eq!(Converter::parse("universal"), Ok(Converter::Universal));
         assert_eq!(ExecClass::parse("Shell"), Err(RoomError::Invalid));

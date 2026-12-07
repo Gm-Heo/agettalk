@@ -34,7 +34,59 @@ pub(super) struct DirHandle {
 /// Longest path accepted from the system (UTF-16 units).
 const MAX_PATH_UNITS: usize = 32 * 1024;
 
+/// Device names refused as a path component, with or without an extension.
+const DEVICE_NAMES: [&str; 24] = [
+    "con", "prn", "aux", "nul", "conin$", "conout$", "com1", "com2", "com3", "com4", "com5",
+    "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8",
+    "lpt9",
+];
+
+/// Refuse a device path before anything is opened: a `\\.\` prefix, a `\\?\` prefix that is not
+/// `\\?\X:\`, and a device name (`CON`, `NUL`, `COM1`, ...) as any component. Opening `CON` or a
+/// pipe would block or read from a device instead of a file. The same rule exists in bridge-rooms
+/// `exec_profile` (S1) for registered strings; it is repeated here in a small form because this
+/// crate must not depend on bridge-rooms and `measure` also gets paths that never went through
+/// S1 (a `cwdChoices` candidate, an entry file). `\\?\X:\` itself stays valid: it is what
+/// [`final_path`] reports.
+pub(super) fn check_not_device_path(path: &Path) -> Result<(), IdentityError> {
+    let s = path.to_string_lossy();
+    let local = if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest
+    } else if s.starts_with(r"\\.\") || s.starts_with("//./") || s.starts_with("//?/") {
+        return Err(device_error());
+    } else {
+        &s
+    };
+    let b = local.as_bytes();
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    if local.len() != s.len() && !drive {
+        // `\\?\GLOBALROOT\...`, `\\?\UNC\...`, `\\?\Volume{...}\...`, `\\?\PIPE\...`.
+        return Err(device_error());
+    }
+    let rest = if drive { &local[2..] } else { local };
+    for c in rest.split(['\\', '/']) {
+        let stem = c
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .to_ascii_lowercase();
+        if DEVICE_NAMES.contains(&stem.as_str()) {
+            return Err(device_error());
+        }
+    }
+    Ok(())
+}
+
+fn device_error() -> IdentityError {
+    IdentityError::Io(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "device path refused",
+    ))
+}
+
 pub(super) fn open_file(path: &Path, expected: Option<&Path>) -> Result<Opened, IdentityError> {
+    check_not_device_path(path)?;
     // GENERIC_READ; FILE_SHARE_READ only: while this handle is open, every open for writing or
     // deleting fails (ERROR_SHARING_VIOLATION), and so do rename and delete. An open that some
     // other process already holds for writing or deleting makes this one fail instead. Links are
@@ -72,6 +124,7 @@ pub(super) fn open_dir(
     path: &Path,
     expected: Option<&Path>,
 ) -> Result<(DirHandle, PathBuf, FileId), IdentityError> {
+    check_not_device_path(path)?;
     // FILE_FLAG_BACKUP_SEMANTICS opens a folder (and refuses nothing a file open would). Windows
     // ignores the share mode of a handle that can only read attributes, so the handle asks to
     // list the folder: then the missing FILE_SHARE_DELETE counts and the folder can be neither
@@ -211,4 +264,48 @@ fn file_id(file: &File) -> Result<FileId, IdentityError> {
         volume_serial: info.VolumeSerialNumber,
         file_id: id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_paths_are_refused_before_opening() {
+        for p in [
+            r"\\.\C:\x.exe",
+            r"\\.\PIPE\x",
+            r"\\.\GLOBALROOT\Device\x",
+            r"\\?\GLOBALROOT\Device\x",
+            r"\\?\UNC\server\share\x.exe",
+            r"\\?\Volume{1234}\x.exe",
+            r"C:\a\CON",
+            r"C:\a\nul.txt\x.exe",
+            r"C:\a\COM1",
+            r"C:\a\lpt9.exe",
+            r"C:\a\NUL .exe",
+            r"\\?\C:\a\aux\x.exe",
+            r"C:\a\CONIN$",
+        ] {
+            assert!(
+                matches!(
+                    check_not_device_path(Path::new(p)),
+                    Err(IdentityError::Io(_))
+                ),
+                "{p}"
+            );
+            assert!(open_file(Path::new(p), None).is_err(), "{p}");
+            assert!(open_dir(Path::new(p), None).is_err(), "{p}");
+        }
+        for p in [
+            r"C:\a\claude.exe",
+            r"\\?\C:\a\claude.exe",
+            r"D:\Program Files\x.y\tool.exe",
+            r"C:\a\console.exe",
+            r"C:\a\com10.exe",
+            r"C:\",
+        ] {
+            assert!(check_not_device_path(Path::new(p)).is_ok(), "{p}");
+        }
+    }
 }
