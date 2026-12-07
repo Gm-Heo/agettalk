@@ -7,6 +7,7 @@ library;
 import 'package:flutter/material.dart';
 
 import '../theme.dart';
+import 'motion_kit.dart';
 
 /// 사이드바에 놓이는 주 동작 하나. [onPressed] 가 null 이면 비활성.
 class RailAction {
@@ -85,27 +86,30 @@ class _RailButton extends StatelessWidget {
       enabled: enabled,
       label: action.label,
       excludeSemantics: true,
-      child: InkWell(
-        key: action.key,
-        onTap: action.onPressed,
-        borderRadius: BorderRadius.circular(Radii.control),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 64, minWidth: 64),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: Space.x2),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(action.icon, size: 22, color: color),
-                const SizedBox(height: 4),
-                Text(
-                  action.label.toUpperCase(),
-                  textAlign: TextAlign.center,
-                  maxLines: 2,
-                  style: AppFonts.monoStyle(fontSize: 9.5, color: color, height: 1.25)
-                      .copyWith(letterSpacing: 0.8),
-                ),
-              ],
+      child: PressScale(
+        enabled: enabled,
+        child: InkWell(
+          key: action.key,
+          onTap: action.onPressed,
+          borderRadius: BorderRadius.circular(Radii.control),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 64, minWidth: 64),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: Space.x2),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(action.icon, size: 22, color: color),
+                  const SizedBox(height: 4),
+                  Text(
+                    action.label.toUpperCase(),
+                    textAlign: TextAlign.center,
+                    maxLines: 2,
+                    style: AppFonts.monoStyle(fontSize: 9.5, color: color, height: 1.25)
+                        .copyWith(letterSpacing: 0.8),
+                  ),
+                ],
+              ),
             ),
           ),
         ),

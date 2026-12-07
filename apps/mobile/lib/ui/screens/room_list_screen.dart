@@ -40,6 +40,9 @@ class _RoomListScreenState extends State<RoomListScreen> {
   Timer? _tick;
   PaneController? _panes;
 
+  /// 등장 효과를 이미 보인 방(방마다 한 번만).
+  final _seenRooms = <String>{};
+
   /// 이 휴대폰의 승인 키 상태. 등록 단계가 바뀌면 다시 읽는다.
   Future<ApprovalKeyStatus>? _keyStatus;
   EnrollmentStage? _keyStatusStage;
@@ -292,24 +295,32 @@ class _RoomListScreenState extends State<RoomListScreen> {
                       ),
                       const SizedBox(height: Space.x6),
                       if (!hasRail)
-                        FilledButton.icon(
-                          key: const ValueKey('room-create'),
-                          onPressed: online ? _create : null,
-                          icon: const Icon(Icons.add),
-                          label: const Text('방 만들기'),
+                        PressScale(
+                          enabled: online,
+                          child: FilledButton.icon(
+                            key: const ValueKey('room-create'),
+                            onPressed: online ? _create : null,
+                            icon: const Icon(Icons.add),
+                            label: const Text('방 만들기'),
+                          ),
                         ),
                     ],
                   ),
                 )
               else
-                for (final r in rooms)
-                  _RoomTile(
-                    room: r,
-                    now: repo.monotonicNow(),
-                    onOpen: () => _open(r),
-                    onDelete: online ? () => _delete(r) : null,
-                    selected: scope?.panes.selected?.roomId == r.roomId &&
-                        identical(scope?.panes.selected?.repo, repo),
+                for (final (i, r) in rooms.indexed)
+                  Appear(
+                    key: ValueKey('room-appear-${r.roomId}'),
+                    // 처음 보이는 몇 개만, 방마다 한 번만.
+                    animate: i < Motion.appearMaxItems && _seenRooms.add(r.roomId),
+                    child: _RoomTile(
+                      room: r,
+                      now: repo.monotonicNow(),
+                      onOpen: () => _open(r),
+                      onDelete: online ? () => _delete(r) : null,
+                      selected: scope?.panes.selected?.roomId == r.roomId &&
+                          identical(scope?.panes.selected?.repo, repo),
+                    ),
                   ),
             ],
           ),
@@ -464,7 +475,8 @@ class _RoomTile extends StatelessWidget {
     final target =
         '${t.account == null ? '' : '${t.account}@'}${t.hostPort}'
         '${t.database == null ? '' : ' · DB ${t.database}'}';
-    return Padding(
+    return PressScale(
+      child: Padding(
       padding: const EdgeInsets.symmetric(horizontal: Space.x2, vertical: 2),
       child: Material(
         type: MaterialType.transparency,
@@ -563,6 +575,7 @@ class _RoomTile extends StatelessWidget {
           ),
         ),
         ),
+      ),
       ),
     );
   }

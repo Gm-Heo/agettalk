@@ -12,6 +12,7 @@ import 'grain_backdrop.dart';
 
 export 'dim_headline.dart';
 export 'grain_backdrop.dart';
+export 'motion_kit.dart';
 export 'section_label.dart';
 
 /// 상태의 색 계열.
@@ -41,14 +42,18 @@ class StatusDot extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = toneColor(AppPalette.of(context), tone);
+    // 채움↔고리와 색이 함께 부드럽게 바뀐다(모양이 달라 색을 못 봐도 구분된다). 테두리는 늘 같은 색이라
+    // 채운 점의 크기·모양은 그대로다. 움직임이 꺼져 있으면 즉시 바뀐다.
     return ExcludeSemantics(
-      child: Container(
+      child: AnimatedContainer(
+        duration: Motion.of(context, Motion.status),
+        curve: Motion.standard,
         width: size,
         height: size,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
-          color: filled ? c : null,
-          border: filled ? null : Border.all(color: c, width: 1.5),
+          color: filled ? c : Colors.transparent,
+          border: Border.all(color: c, width: 1.5),
         ),
       ),
     );

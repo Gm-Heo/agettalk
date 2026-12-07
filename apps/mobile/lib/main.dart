@@ -7,6 +7,7 @@ import 'dev/dev_mode.dart';
 import 'session/app_model.dart';
 import 'ui/screens/bridge_list_screen.dart';
 import 'ui/layout/duo_layout.dart';
+import 'ui/motion.dart';
 import 'ui/privacy.dart';
 import 'ui/theme.dart';
 
@@ -23,15 +24,20 @@ void main() {
 }
 
 class AgettalkApp extends StatelessWidget {
-  const AgettalkApp({super.key, required this.model});
+  const AgettalkApp({super.key, required this.model, this.motion});
 
   final AppModel model;
+
+  /// 앱 설정 "움직임". 없으면 앱 공용 값([MotionPrefs.shared], 메모리만).
+  final MotionPrefs? motion;
 
   @override
   Widget build(BuildContext context) {
     return AppScope(
       model: model,
-      child: MaterialApp(
+      child: MotionScope(
+        prefs: motion ?? MotionPrefs.shared,
+        child: MaterialApp(
         title: 'AGETTALK',
         debugShowCheckedModeBanner: false,
         theme: buildTheme(Brightness.light),
@@ -49,6 +55,7 @@ class AgettalkApp extends StatelessWidget {
               child: DuoLayout(child: child!),
             ),
         home: const BridgeListScreen(),
+        ),
       ),
     );
   }

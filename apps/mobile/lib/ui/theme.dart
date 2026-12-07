@@ -13,6 +13,10 @@ library;
 import 'package:flutter/cupertino.dart' show CupertinoPageTransitionsBuilder;
 import 'package:flutter/material.dart';
 
+import 'motion.dart';
+
+export 'motion.dart' show Motion;
+
 /// 색 역할 (ui-style.md "색" 표). [ThemeData.extensions] 로 들어간다.
 @immutable
 class AppPalette extends ThemeExtension<AppPalette> {
@@ -196,16 +200,7 @@ abstract final class Radii {
 }
 
 /// 움직임: 150–200ms, 페이드·이동만. 동작 줄이기가 켜져 있으면 0.
-abstract final class Motion {
-  static const Duration fast = Duration(milliseconds: 150);
-  static const Duration normal = Duration(milliseconds: 200);
-
-  static bool reduced(BuildContext context) =>
-      MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-
-  static Duration of(BuildContext context, [Duration d = normal]) =>
-      reduced(context) ? Duration.zero : d;
-}
+// 움직임 토큰은 lib/ui/motion.dart (Motion, MotionPrefs) 한 곳에 있다.
 
 /// 글꼴. 고정폭은 번들한 JetBrains Mono(OFL, Regular·Medium), 본문 문장은 시스템 산세리프.
 /// JetBrains Mono 에 한글이 없어 한글은 [monoFallback] 뒤 시스템 글꼴로 그려진다.
@@ -225,32 +220,6 @@ abstract final class AppFonts {
       );
 }
 
-/// 페이지 전환: 200ms 페이드 + 짧은 위쪽 이동. 동작 줄이기가 켜져 있으면 바로 바뀐다.
-class _FadeSlidePageTransitionsBuilder extends PageTransitionsBuilder {
-  const _FadeSlidePageTransitionsBuilder();
-
-  @override
-  Duration get transitionDuration => Motion.normal;
-
-  @override
-  Widget buildTransitions<T>(
-    PageRoute<T> route,
-    BuildContext context,
-    Animation<double> animation,
-    Animation<double> secondaryAnimation,
-    Widget child,
-  ) {
-    if (Motion.reduced(context)) return child;
-    final curved = CurvedAnimation(parent: animation, curve: Curves.easeOutCubic);
-    return FadeTransition(
-      opacity: curved,
-      child: SlideTransition(
-        position: Tween(begin: const Offset(0, 0.02), end: Offset.zero).animate(curved),
-        child: child,
-      ),
-    );
-  }
-}
 
 ThemeData buildTheme(Brightness brightness) {
   final p = brightness == Brightness.dark ? AppPalette.dark : AppPalette.light;
@@ -381,10 +350,10 @@ ThemeData buildTheme(Brightness brightness) {
     materialTapTargetSize: MaterialTapTargetSize.padded,
     pageTransitionsTheme: const PageTransitionsTheme(
       builders: {
-        TargetPlatform.android: _FadeSlidePageTransitionsBuilder(),
-        TargetPlatform.fuchsia: _FadeSlidePageTransitionsBuilder(),
-        TargetPlatform.windows: _FadeSlidePageTransitionsBuilder(),
-        TargetPlatform.linux: _FadeSlidePageTransitionsBuilder(),
+        TargetPlatform.android: MotionPageTransitionsBuilder(),
+        TargetPlatform.fuchsia: MotionPageTransitionsBuilder(),
+        TargetPlatform.windows: MotionPageTransitionsBuilder(),
+        TargetPlatform.linux: MotionPageTransitionsBuilder(),
         // iOS 는 가장자리 밀어 뒤로 가기 동작을 유지한다(이동 전환).
         TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
         TargetPlatform.macOS: CupertinoPageTransitionsBuilder(),

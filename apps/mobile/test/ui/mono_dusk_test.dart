@@ -87,6 +87,9 @@ void main() {
         _app(const DimHeadline('Work from anywhere', highlight: ['anywhere'])),
       );
       expect(find.text('Work from anywhere'), findsOneWidget);
+      // 첫 로드에서 한 번 밝아진다(600ms). 끝나면 밝은 단어는 본문 색.
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 700));
       final t = tester.widget<Text>(find.byType(Text));
       expect(t.textSpan!.toPlainText(), 'Work from anywhere');
       final spans = (t.textSpan! as TextSpan).children!.cast<TextSpan>();
@@ -112,7 +115,9 @@ void main() {
       final ex = find.descendant(of: find.byType(GrainBackdrop), matching: find.byType(ExcludeSemantics));
       expect(ex, findsOneWidget);
       expect(tester.widget<ExcludeSemantics>(ex).excluding, isTrue);
-      expect(find.descendant(of: find.byType(GrainBackdrop), matching: find.byType(IgnorePointer)), findsWidgets);
+      // 입자는 터치를 막지 않는다: IgnorePointer 대신 위치만 읽는 Listener.
+      expect(find.descendant(of: find.byType(GrainBackdrop), matching: find.byType(IgnorePointer)), findsNothing);
+      expect(find.descendant(of: find.byType(GrainBackdrop), matching: find.byType(Listener)), findsOneWidget);
       expect(find.descendant(of: find.byType(GrainBackdrop), matching: find.byType(RepaintBoundary)), findsOneWidget);
       expect(find.bySemanticsLabel('visible'), findsOneWidget);
       handle.dispose();

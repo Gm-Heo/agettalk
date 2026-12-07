@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 
 import '../../protocol/rooms.dart';
 import '../theme.dart';
+import 'motion_kit.dart';
 
 class CommandInput extends StatefulWidget {
   const CommandInput({
@@ -154,18 +155,21 @@ class _CommandInputState extends State<CommandInput> {
                 SizedBox(
                   width: 48,
                   height: 48,
-                  child: IconButton.filled(
-                    key: const ValueKey('chat-send'),
-                    tooltip: direct ? '$modeLabel 실행' : '조회 보내기',
-                    style: IconButton.styleFrom(
-                      backgroundColor: direct ? p.warn : p.accent,
-                      foregroundColor: direct ? (p.isDark ? p.bg : Colors.white) : p.onAccent,
-                      disabledBackgroundColor: p.surfaceAlt,
-                      disabledForegroundColor: p.textMuted,
-                      shape: const CircleBorder(),
+                  child: PressScale(
+                    enabled: canSend,
+                    child: IconButton.filled(
+                      key: const ValueKey('chat-send'),
+                      tooltip: direct ? '$modeLabel 실행' : '조회 보내기',
+                      style: IconButton.styleFrom(
+                        backgroundColor: direct ? p.warn : p.accent,
+                        foregroundColor: direct ? (p.isDark ? p.bg : Colors.white) : p.onAccent,
+                        disabledBackgroundColor: p.surfaceAlt,
+                        disabledForegroundColor: p.textMuted,
+                        shape: const CircleBorder(),
+                      ),
+                      icon: Icon(direct ? Icons.play_arrow_rounded : Icons.arrow_upward_rounded),
+                      onPressed: canSend ? _run : null,
                     ),
-                    icon: Icon(direct ? Icons.play_arrow_rounded : Icons.arrow_upward_rounded),
-                    onPressed: canSend ? _run : null,
                   ),
                 ),
               ],

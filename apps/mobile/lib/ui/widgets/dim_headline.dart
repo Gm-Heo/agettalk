@@ -6,18 +6,24 @@ library;
 
 import 'package:flutter/material.dart';
 
+import '../motion.dart';
 import '../theme.dart';
 
-class DimHeadline extends StatelessWidget {
+class DimHeadline extends StatefulWidget {
   const DimHeadline(
     this.text, {
     super.key,
     this.highlight = const [],
     this.fontSize = 30,
     this.textAlign = TextAlign.start,
+    this.animate = true,
   });
 
   final String text;
+
+  /// 처음 나타날 때 밝은 단어가 흐린 색에서 밝아지는 효과(600ms, 한 번). 움직임이 꺼져 있으면 없다.
+  /// 보안 문구·확인 절차 화면에서는 false.
+  final bool animate;
 
   /// 밝게 보일 단어(문장 안에서 처음 나오는 곳부터 모두). 하나도 없으면 문장 전체를 밝게 둔다.
   final List<String> highlight;
@@ -49,26 +55,66 @@ class DimHeadline extends StatelessWidget {
   }
 
   @override
+  State<DimHeadline> createState() => _DimHeadlineState();
+}
+
+class _DimHeadlineState extends State<DimHeadline> with SingleTickerProviderStateMixin {
+  // 1 = 다 밝아진 상태. 효과가 없으면 처음부터 1.
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: Motion.headline,
+    value: 1,
+  );
+  late final CurvedAnimation _t = CurvedAnimation(parent: _c, curve: Motion.headlineCurve);
+  bool _started = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 처음 한 번만(첫 로드). 다시 만들어져도 재생하지 않는다.
+    if (_started) return;
+    _started = true;
+    if (widget.animate && MotionPrefs.allowed(context)) _c.forward(from: 0);
+  }
+
+  @override
+  void dispose() {
+    _t.dispose();
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final p = AppPalette.of(context);
-    final parts = split(text, highlight);
+    final parts = DimHeadline.split(widget.text, widget.highlight);
     final anyBright = parts.any((e) => e.$2);
+    final fontSize = widget.fontSize;
     final base = AppFonts.monoStyle(
       fontSize: fontSize,
       fontWeight: FontWeight.w500,
       height: 1.25,
     ).copyWith(letterSpacing: -fontSize * 0.02);
-    return Text.rich(
-      TextSpan(
-        children: [
-          for (final (s, bright) in parts)
-            TextSpan(
-              text: s,
-              style: base.copyWith(color: bright || !anyBright ? p.text : p.headlineDim),
-            ),
-        ],
-      ),
-      textAlign: textAlign,
+    return AnimatedBuilder(
+      animation: _t,
+      builder: (context, _) {
+        // 밝은 단어: 흐린 색 -> 밝은 색. 흐린 단어는 그대로.
+        final bright = Color.lerp(p.headlineDim, p.text, _t.value)!;
+        return Text.rich(
+          TextSpan(
+            children: [
+              for (final (s, isBright) in parts)
+                TextSpan(
+                  text: s,
+                  style: base.copyWith(
+                    color: isBright || !anyBright ? bright : p.headlineDim,
+                  ),
+                ),
+            ],
+          ),
+          textAlign: widget.textAlign,
+        );
+      },
     );
   }
 }
