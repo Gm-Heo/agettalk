@@ -452,6 +452,7 @@ pub(super) fn audit_event(e: AuditEvent) -> bridge_admin::proto::Label<w::AuditE
         AuditEvent::AiRoomEnded => Label::from_stored("aiRoomEnded"),
         AuditEvent::LeaseTakeover => Label::from_stored("leaseTakeover"),
         AuditEvent::AiApproval => Label::from_stored("aiApproval"),
+        AuditEvent::HistoryOrphanCleared => Label::from_stored("historyOrphanCleared"),
     }
 }
 

@@ -59,6 +59,12 @@ impl FakeTerminal {
     fn written(&self) -> Vec<Vec<u8>> {
         self.written.lock().unwrap().clone()
     }
+    /// What the child prints.
+    fn output(&self, bytes: &[u8]) {
+        if let Some(tx) = self.events.lock().unwrap().as_ref() {
+            tx.try_send(PtyEvent::Output(bytes.to_vec())).unwrap();
+        }
+    }
     fn kills(&self) -> usize {
         self.kills.load(Ordering::SeqCst)
     }
@@ -130,6 +136,8 @@ struct Fake {
     /// `request.audit()` of every change that reached the "disk".
     commits: Mutex<Vec<(bridge_storage::AuditEvent, Option<String>, String)>>,
     audits: Mutex<Vec<AuditNote>>,
+    /// `audit` fails (nothing is written).
+    fail_audit: AtomicBool,
     mismatches: Mutex<Vec<(String, String, Vec<ReapprovalReason>)>>,
 }
 
@@ -177,6 +185,9 @@ impl Backend for FakeBackend {
     fn audit(&self, note: AuditNote) -> BoxFut<Result<(), ()>> {
         let fake = self.fake.clone();
         Box::pin(async move {
+            if fake.fail_audit.load(Ordering::SeqCst) {
+                return Err(());
+            }
             fake.audits.lock().unwrap().push(note);
             Ok(())
         })
@@ -2596,25 +2607,199 @@ async fn a_room_trimmed_during_its_replay_gets_a_snapshot_after_it() {
     assert_eq!(complete(&out), last);
 }
 
-/// S7 review (6): the history of a deleted room whose clearing failed is cleared at the next
-/// start (or by a later reconcile).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_history_of_a_deleted_room_is_cleared_later() {
-    let r = rig().await;
+/// A room with history (one message sent), then the rig is dropped from it.
+async fn room_with_history(r: &Rig) -> String {
     let (ga, mut rx) = r.live.register(A);
-    let room = active(&r, &mut rx).await;
-    let x = mid(&send(&r, A, &room, "x", "c-1"));
+    let room = active(r, &mut rx).await;
+    let x = mid(&send(r, A, &room, "x", "c-1"));
     next(&mut rx, delivered(&x, "sent")).await;
     drop((ga, rx));
+    room
+}
+
+/// The room is deleted on the PC as `RoomsState::apply` does it: its record row and its entry go.
+fn delete_record(r: &Rig, room: &str) {
+    let mut g = r.live.rooms.lock().unwrap();
+    g.ai_rooms.remove(room);
+    g.records.rooms.retain(|_, rec| rec.room_id != room);
+}
+
+fn has_history(r: &Rig, room: &str) -> bool {
+    r.log.events().iter().any(|e| e.room_id == room)
+}
+
+/// The sweep of noted orphans, with no grace, and time for what it starts.
+async fn sweep_now(r: &Rig) {
+    quick(r, |t| t.orphan_grace = Duration::ZERO);
+    r.live.tick();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// S7 review (6), S8 item 0: the history of a deleted room whose clearing failed is not deleted
+/// at the next start: it is noted, kept for the grace (24 h), and deleted only then, if still no
+/// record names it, after its audit entry `historyOrphanCleared room=<id>`. No entry, no
+/// deletion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_history_of_a_deleted_room_is_cleared_after_a_grace_with_an_audit() {
+    let r = rig().await;
+    let room = room_with_history(&r).await;
     r.log.fail_clear.store(true, Ordering::SeqCst);
-    r.live.rooms.lock().unwrap().ai_rooms.remove(&room);
+    delete_record(&r, &room);
     r.live.tick();
     until(|| r.ai().rooms.get(&room).is_none()).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(r.log.events().iter().any(|e| e.room_id == room));
+    assert!(has_history(&r, &room));
     r.log.fail_clear.store(false, Ordering::SeqCst);
-    let _r2 = reopen(&r).await;
-    until(|| !r.log.events().iter().any(|e| e.room_id == room)).await;
+    let r2 = reopen(&r).await;
+    // Within the grace: kept.
+    r2.live.tick();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(has_history(&r, &room));
+    // The audit entry cannot be written: kept.
+    r.fake.fail_audit.store(true, Ordering::SeqCst);
+    sweep_now(&r2).await;
+    assert!(has_history(&r, &room));
+    let cleared = || {
+        r.fake
+            .audits_of(bridge_storage::AuditEvent::HistoryOrphanCleared)
+    };
+    assert!(cleared().is_empty());
+    // Then it can: the entry first, then the deletion.
+    r.fake.fail_audit.store(false, Ordering::SeqCst);
+    sweep_now(&r2).await;
+    until(|| !has_history(&r, &room)).await;
+    assert_eq!(cleared(), [format!("room={room}")]);
+}
+
+/// S8 item 0: a room whose record did not load at the start (a restore failure) is never
+/// taken for an orphan, nor is any room while some record did not load (partial loading).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_history_is_deleted_while_a_record_did_not_load() {
+    for (tag, unloaded_is_the_room) in [("restore failure", true), ("partial load", false)] {
+        let r = rig().await;
+        let room = room_with_history(&r).await;
+        // Deleted while its clearing failed (as above): an orphan at the next start.
+        r.log.fail_clear.store(true, Ordering::SeqCst);
+        delete_record(&r, &room);
+        r.live.tick();
+        until(|| r.ai().rooms.get(&room).is_none()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        r.log.fail_clear.store(false, Ordering::SeqCst);
+        let r2 = reopen_with(&r, || {
+            let other = if unloaded_is_the_room {
+                room.clone()
+            } else {
+                "room-other".to_owned()
+            };
+            r.live.rooms.lock().unwrap().unloaded_rooms.insert(other);
+        })
+        .await;
+        sweep_now(&r2).await;
+        sweep_now(&r2).await;
+        assert!(has_history(&r, &room), "{tag}");
+        assert!(
+            r.fake
+                .audits_of(bridge_storage::AuditEvent::HistoryOrphanCleared)
+                .is_empty(),
+            "{tag}"
+        );
+    }
+}
+
+/// S8: a closed output block is `message.output`, stored with its sequence and found again in a
+/// replay and a page; the open block's `message.delta` is never stored; after a secret the rows
+/// are masked and the secret is recorded nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn output_blocks_are_stored_and_deltas_are_not() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let t = r.launch.last();
+    // More lines than the screen has: the ones that scroll off are taken at once (a delta).
+    let mut bytes = Vec::new();
+    for i in 0..45 {
+        bytes.extend_from_slice(format!("line {i}\r\n").as_bytes());
+    }
+    t.output(&bytes);
+    let d = next(&mut rx, |e| e.kind == "message.delta").await;
+    assert!(d.sequence.is_none());
+    assert_eq!(d.payload["replaceFrom"], 0);
+    assert!(d.payload["text"].as_str().unwrap().starts_with("line 0\n"));
+    // A prompt closes the block.
+    t.output(b"> ");
+    let out = next(&mut rx, |e| e.kind == "message.output").await;
+    let seq = out.sequence.expect("stored");
+    let p = &out.payload;
+    assert_eq!(p["messageId"], d.payload["messageId"]);
+    assert_eq!(
+        (&p["origin"], &p["format"], &p["confidence"]),
+        (&json!("cli"), &json!("plain"), &json!("normal"))
+    );
+    assert_eq!(
+        (&p["truncated"], &p["masked"]),
+        (&json!(false), &json!(false))
+    );
+    let text = p["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("line 0\n") && text.ends_with("line 44"),
+        "{text}"
+    );
+    let kinds: Vec<String> = r
+        .log
+        .events()
+        .iter()
+        .filter(|e| e.room_id == room)
+        .map(|e| e.kind.clone())
+        .collect();
+    assert!(kinds.iter().any(|k| k == "message.output"));
+    assert!(kinds.iter().all(|k| k != "message.delta"));
+    let replay = sync(&r, A, 0, Some(r.log.epoch_hex())).await;
+    assert!(replay.iter().any(|e| e.kind == "message.output"
+        && e.sequence == Some(seq)
+        && e.payload["text"] == text));
+    let pg = page(&r, &owner(A), json!({"roomId": room, "limit": 100}), None).await;
+    assert!(
+        pg.payload["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "message.output" && e["seq"] == seq)
+    );
+    // A secret: what the child shows after it is masked; the secret is stored nowhere.
+    const SECRET: &str = "pw-s3cret-phrase";
+    let ev = cmd(
+        &r,
+        &owner(A),
+        "message.send",
+        json!({"roomId": room, "text": SECRET, "secret": true}),
+        None,
+        "c-s",
+    );
+    let id = mid(&ev);
+    next(&mut rx, delivered(&id, "sent")).await;
+    t.output(format!("{SECRET}\r\naccepted\r\n> ").as_bytes());
+    let out = next(&mut rx, |e| e.kind == "message.output").await;
+    assert!(out.sequence.is_some());
+    assert_eq!(out.payload["masked"], true);
+    assert!(!out.payload.to_string().contains(SECRET));
+    assert!(
+        r.log
+            .events()
+            .iter()
+            .all(|e| !String::from_utf8_lossy(&e.body).contains(SECRET))
+    );
+}
+
+/// S8 item 0: the history of a stored AI room is never deleted by the sweep, even when it is
+/// not running here (any record of it keeps it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_room_s_history_is_kept() {
+    let r = rig().await;
+    let room = room_with_history(&r).await;
+    let r2 = reopen(&r).await;
+    sweep_now(&r2).await;
+    assert!(has_history(&r, &room));
+    assert!(r.live.rooms.lock().unwrap().may_be_stored(&room));
 }
 
 /// S7 review (6): a `history.unavailable` that a WebSocket did not take (its queue was full) is
@@ -2867,6 +3052,15 @@ mod real {
             e.kind == "screen.snapshot" && e.payload["rows"].to_string().contains("got:hello")
         })
         .await;
+        // S8: the answer is a stored `message.output` (closed after 1.5 s of quiet), without the
+        // console's echo of the input.
+        let out = next(&mut rx, |e| {
+            e.kind == "message.output" && e.payload["text"].to_string().contains("got:hello")
+        })
+        .await;
+        assert!(out.sequence.is_some());
+        let text = out.payload["text"].as_str().unwrap();
+        assert!(text.lines().all(|l| l.trim() != "hello"), "{text:?}");
         // S7: a secret goes to the child, and into the history only as `redacted`.
         const SECRET: &str = "s3cr3t-pass-phrase";
         let raw = serde_json::to_vec(&json!({"protocolVersion": 1, "eventId": "e",

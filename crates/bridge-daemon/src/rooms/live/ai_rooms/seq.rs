@@ -142,6 +142,11 @@ pub(crate) struct Times {
     pub(crate) stream_max: Duration,
     /// For a read slot (else `rate.limited`).
     pub(crate) read_wait: Duration,
+    /// How often the history of a deleted room is cleared again after a failure.
+    pub(crate) orphan_retry: Duration,
+    /// How long the history of a room that no record names (found at the start) is kept before
+    /// it is deleted (S8 item 0).
+    pub(crate) orphan_grace: Duration,
 }
 
 impl Default for Times {
@@ -153,6 +158,8 @@ impl Default for Times {
             read_each: Duration::from_secs(15),
             stream_max: Duration::from_secs(60),
             read_wait: Duration::from_secs(2),
+            orphan_retry: Duration::from_secs(30),
+            orphan_grace: Duration::from_secs(24 * 60 * 60),
         }
     }
 }
@@ -278,7 +285,7 @@ pub(super) fn is_droppable(ev: &AiEvent) -> bool {
         ev,
         AiEvent::RoomActivity { .. }
             | AiEvent::ScreenSnapshot { .. }
-            | AiEvent::RawOutput { .. }
+            | AiEvent::MessageDelta { .. }
             | AiEvent::OutputGap { .. }
     )
 }
@@ -770,7 +777,13 @@ impl AiLive {
             } => {
                 let rows: Vec<Value> = rows
                     .into_iter()
-                    .map(|r| json!({"i": r.i, "text": r.text}))
+                    .map(|r| {
+                        let mut v = json!({"i": r.i, "text": r.text});
+                        if r.masked {
+                            v["masked"] = json!(true);
+                        }
+                        v
+                    })
                     .collect();
                 let p = json!({
                     "v": wire::EVENT_VERSION,
@@ -783,7 +796,37 @@ impl AiLive {
                 });
                 (room_id, "screen.snapshot", p)
             }
-            // S8 turns output into messages (and reports their gaps as `stream.gap`).
+            AiEvent::MessageDelta {
+                room_id,
+                generation,
+                message_id,
+                text,
+                replace_from,
+            } => {
+                let p = json!({
+                    "v": wire::EVENT_VERSION,
+                    "roomId": room_id,
+                    "generation": generation,
+                    "messageId": message_id,
+                    "text": text,
+                    "replaceFrom": replace_from,
+                });
+                (room_id, "message.delta", p)
+            }
+            AiEvent::OutputGap {
+                room_id,
+                generation,
+                dropped_bytes,
+            } => {
+                let p = json!({
+                    "v": wire::EVENT_VERSION,
+                    "roomId": room_id,
+                    "generation": generation,
+                    "reason": "output_limit",
+                    "droppedBytes": dropped_bytes,
+                });
+                (room_id, "stream.gap", p)
+            }
             _ => return,
         };
         let ev = super::ai_event(kind, &room, None, p);
@@ -932,9 +975,79 @@ impl AiLive {
                     After::LeaseLost(previous_holder),
                 )
             }
+            AiEvent::MessageOutput {
+                room_id,
+                generation,
+                message_id,
+                text,
+                truncated,
+                masked,
+                screen,
+            } => {
+                let p = json!({
+                    "v": wire::EVENT_VERSION,
+                    "roomId": room_id,
+                    "generation": generation,
+                    "messageId": message_id,
+                    "origin": "cli",
+                    "format": "plain",
+                    "text": text,
+                    "confidence": if screen { "low" } else { "normal" },
+                    "truncated": truncated,
+                    "masked": masked,
+                    "screen": screen,
+                });
+                let persist = stored(&room_id);
+                item(room_id, "message.output", p, persist, After::None)
+            }
+            AiEvent::InteractionDetected {
+                room_id,
+                generation,
+                session_id,
+                request_id,
+                kind,
+                title,
+                excerpt,
+                options,
+                screen_digest,
+            } => {
+                let options: Vec<Value> = options
+                    .into_iter()
+                    .map(|(id, label)| json!({"id": id, "label": label}))
+                    .collect();
+                let p = json!({
+                    "v": wire::EVENT_VERSION,
+                    "roomId": room_id,
+                    "requestId": request_id,
+                    "sessionId": session_id,
+                    "generation": generation,
+                    "source": "pty_detected",
+                    "verificationLevel": "detected",
+                    "kind": kind,
+                    "title": title,
+                    "rawExcerpt": excerpt,
+                    "options": options,
+                    "screenDigest": screen_digest,
+                });
+                let persist = stored(&room_id);
+                item(room_id, "interaction.detected", p, persist, After::None)
+            }
+            AiEvent::InteractionStale {
+                room_id,
+                request_id,
+            } => {
+                let p = json!({
+                    "v": wire::EVENT_VERSION,
+                    "roomId": room_id,
+                    "requestId": request_id,
+                    "state": "stale",
+                });
+                let persist = stored(&room_id);
+                item(room_id, "interaction.resolved", p, persist, After::None)
+            }
             AiEvent::RoomActivity { .. }
             | AiEvent::ScreenSnapshot { .. }
-            | AiEvent::RawOutput { .. }
+            | AiEvent::MessageDelta { .. }
             | AiEvent::OutputGap { .. } => return None,
         })
     }

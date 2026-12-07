@@ -175,12 +175,13 @@ async fn next_where(
     .expect("event in time")
 }
 
-fn output_has(s: &'static str) -> impl FnMut(&AiEvent) -> bool {
-    move |e| matches!(e, AiEvent::RawOutput { text, .. } if text.contains(s))
+fn screen_has(s: &'static str) -> impl FnMut(&AiEvent) -> bool {
+    move |e| matches!(e, AiEvent::ScreenSnapshot { rows, .. } if rows.iter().any(|r| r.text.contains(s)))
 }
 
-/// A real child: started after the identity check, text reaches it and its answer comes back,
-/// and its own end locks the room (SEC-PROC-03 path end to end, §4.4).
+/// A real child: started after the identity check, text reaches it and its answer comes back
+/// as a `message.output` block without the console's echo of the input (S8), and its own end
+/// locks the room (SEC-PROC-03 path end to end, §4.4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_real_cli_round_trip_then_its_end_locks_the_room() {
     let s = scratch("rt");
@@ -194,19 +195,29 @@ async fn a_real_cli_round_trip_then_its_end_locks_the_room() {
         .unwrap();
     assert_eq!(persist.0.load(Ordering::SeqCst), 1);
     let h = st.handle;
-    next_where(&mut rx, output_has("ready")).await;
+    next_where(&mut rx, screen_has("ready")).await;
     h.text("dev-a", "m1", "hello\x1b[201~").unwrap();
+    let mut seen = Vec::new();
     next_where(&mut rx, |e| {
-        matches!(
-            e,
-            AiEvent::MessageDelivery {
-                state: DeliveryState::Sent,
-                ..
-            }
-        )
+        seen.push(e.clone());
+        matches!(e, AiEvent::MessageOutput { text, .. } if text.contains("got:hello[201~"))
     })
     .await;
-    next_where(&mut rx, output_has("got:hello[201~")).await;
+    assert!(seen.iter().any(|e| matches!(
+        e,
+        AiEvent::MessageDelivery {
+            state: DeliveryState::Sent,
+            ..
+        }
+    )));
+    for e in &seen {
+        if let AiEvent::MessageOutput { text, .. } | AiEvent::MessageDelta { text, .. } = e {
+            assert!(
+                text.lines().all(|l| l.trim() != "hello[201~"),
+                "the echo is not output: {text:?}"
+            );
+        }
+    }
     h.text("dev-a", "m2", "quit").unwrap();
     let ended = next_where(&mut rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
     assert!(

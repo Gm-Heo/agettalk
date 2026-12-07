@@ -9,8 +9,13 @@
 //!   overrides). CLI output is only ever data: it is never parsed into protocol events here.
 //! * [`env`], [`keys`] and [`input`] are the pure rules for the child's environment, key buttons
 //!   and user text (docs/design/ai-cli-rooms.md 3.1 and 4.2).
+//! * [`assemble`] turns the virtual screen into CLI response blocks (line / screen mode, echo,
+//!   spinners, size bound) and [`detect`] finds prompt candidates on it (design §6.1, S8). Both
+//!   are pure text rules: they never produce input for the child.
 
+pub mod assemble;
 pub mod converter;
+pub mod detect;
 pub mod env;
 pub mod input;
 pub mod keys;

@@ -1,7 +1,8 @@
 //! Events, errors and failure codes of an AI room (design §4.1, §6.2, PROTOCOL §11.2, §11.6).
 //!
-//! Only the minimal fields of slice S6. The wire form (JSON, `"v":1`, `seq`) is S7's; output
-//! assembly and deltas are S8's; approvals are S9's.
+//! The wire form (JSON, `"v":1`, `seq`) is made in `rooms/live/ai_rooms/seq.rs` (S7); output
+//! blocks, deltas and prompt candidates are S8's (`bridge_pty::{assemble, detect}`); answering
+//! prompts is S9's.
 
 use bridge_rooms::RoomError;
 use bridge_rooms::exec_profile::ReapprovalReason;
@@ -148,10 +149,10 @@ pub struct ScreenRow {
 }
 
 /// What a room reports, in order, on its bounded channel ([`super::EVENT_CAPACITY`]). Every
-/// event comes from the room's actor thread. `RawOutput`, `ScreenSnapshot`, `RoomActivity` and
-/// `OutputGap` are dropped when the channel is full (a dropped snapshot makes the next one
-/// full, a dropped `RawOutput` is reported by `OutputGap`); the others wait for room in it, at
-/// most [`super::CONSUMER_STALL`].
+/// event comes from the room's actor thread. `MessageDelta`, `ScreenSnapshot`, `RoomActivity`
+/// and `OutputGap` are dropped when the channel is full (a dropped snapshot makes the next one
+/// full, a dropped delta is sent again from where it started, a dropped gap is counted into the
+/// next); the others wait for room in it, at most [`super::CONSUMER_STALL`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AiEvent {
     RoomState {
@@ -206,18 +207,59 @@ pub enum AiEvent {
         cursor: (u16, u16),
         alt: bool,
     },
-    /// Placeholder until S8: the sanitized text of the screen rows that one output chunk changed.
-    /// Never persisted, never parsed (CLI output is data).
-    RawOutput {
+    /// The open output block grew (`message.delta`, never stored, droppable): `text` replaces
+    /// what the client has of `message_id` from character `replace_from` on. A dropped one is
+    /// made good by the next (it starts again where the dropped one did) and by the block's
+    /// `MessageOutput`.
+    MessageDelta {
         room_id: String,
         generation: u32,
-        /// Masked lines are empty.
+        message_id: String,
         text: String,
-        /// Some or all of it was masked after a `secret` message.
-        masked: bool,
+        replace_from: u64,
     },
-    /// One or more `RawOutput` were dropped (full channel) before this point.
-    OutputGap { room_id: String, generation: u32 },
+    /// A closed output block (`message.output`, stored). CLI output is data: plain text, never
+    /// parsed into anything else.
+    MessageOutput {
+        room_id: String,
+        generation: u32,
+        message_id: String,
+        /// At most 32 KiB; masked lines are empty.
+        text: String,
+        /// Output was lost before or inside it (too much at once, or the room's output limit).
+        truncated: bool,
+        /// Some lines were masked after a `secret` message.
+        masked: bool,
+        /// The last screen of a full-screen program (`confidence:"low"`).
+        screen: bool,
+    },
+    /// Output blocks were not stored because of the room's output limit
+    /// ([`super::OUTPUT_BYTES_PER_SEC`]): `stream.gap`, droppable (what it misses is counted
+    /// on until one gets through, and the next stored block is `truncated`).
+    OutputGap {
+        room_id: String,
+        generation: u32,
+        dropped_bytes: u64,
+    },
+    /// A prompt candidate on the screen (`interaction.detected`, stored; S8). Detected only:
+    /// nothing is ever written to the child because of it here (answers are S9).
+    InteractionDetected {
+        room_id: String,
+        generation: u32,
+        session_id: Option<String>,
+        request_id: String,
+        /// `yes_no`, `press_enter`, `menu`.
+        kind: &'static str,
+        title: String,
+        excerpt: String,
+        /// `(id, label)` as shown.
+        options: Vec<(String, String)>,
+        /// `sha256:<hex>` of the screen region it was found in.
+        screen_digest: String,
+    },
+    /// A detected prompt is gone from the screen, or its process ended
+    /// (`interaction.resolved{state:"stale"}`, stored).
+    InteractionStale { room_id: String, request_id: String },
     /// The lease was taken over (`lease.lost` to the previous holder; audit by the caller).
     LeaseLost {
         room_id: String,

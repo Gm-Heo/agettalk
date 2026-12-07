@@ -394,9 +394,9 @@ Oracle(2026-12-03): `db.tls_required`는 `tcps`가 아닌 연결(평문 `tcp`)�
 - **출발지 거르기:** 두 listener 모두 TLS 전에 출발지를 거르고 출발지별 한도를 둔다(NETWORK.md). 페어링 HTTP는 출발지마다 2번 실패(401) 뒤 `429 rate.limited`로 답한다. 요청마다 세션에 닿기 전에 자리를 잡아(실패 + 처리 중 < 2), 동시에 보낸 요청도 그 이상 세지 않는다.
 - CLI 대응 명령은 아직 없다. GUI와 admin 프로토콜만 쓴다.
 
-## 11. AI CLI 방 (설계 확정, 일부 구현 — S6b)
+## 11. AI CLI 방 (설계 확정, 일부 구현 — S8)
 
-Status: **설계 확정(2026-12-07), S6b까지 구현.** 기준 문서는 [design/ai-cli-rooms.md](design/ai-cli-rooms.md)이며 아래 번호 §5.4·§6.1~§6.4는 그 문서의 절을 뜻한다. 구조(PC 전용 프로필, profile digest, 방 ACL, approve-v1 challenge, 감사 선기록, `unknown` 결과, 자동 재실행 금지)는 §10(SSH·DB 방)을 그대로 재사용한다.
+Status: **설계 확정(2026-12-07), S8까지 구현.** 기준 문서는 [design/ai-cli-rooms.md](design/ai-cli-rooms.md)이며 아래 번호 §5.4·§6.1~§6.4는 그 문서의 절을 뜻한다. 구조(PC 전용 프로필, profile digest, 방 ACL, approve-v1 challenge, 감사 선기록, `unknown` 결과, 자동 재실행 금지)는 §10(SSH·DB 방)을 그대로 재사용한다.
 
 S6b 현재(`crates/bridge-daemon/src/rooms/live/ai_rooms.rs`): §11.3의 `room.create`(실행 프로필)·`room.ready`·`room.start`·`room.stop`·`message.send`·`message.key`·`room.resize`·`lease.acquire`·`lease.release`·`interaction.input`(`text`만; `optionId`는 S9까지 `proto.not_implemented`)를 받는다. 이벤트는 `seq` 없이 지금 연결된 `view` 기기에만 간다(seq·replay·`history.*`는 S7). `message.output`·`message.delta`는 S8, `interaction.detected`·`approval.*`·`ai.approve`는 S9다. 그때까지의 차이: `message.send` 중복은 §10.1처럼 `proto.duplicate`이고, `room.state`에 `sessionId`가 없으며(대신 `emergency`), `room.create.failed`에는 `roomId`와 `exitCode?`가 더 있고, Bridge 재시작 뒤 복원된 방의 `generation`은 0부터 다시 센다.
 
@@ -412,7 +412,7 @@ S7 현재(`rooms/live/ai_rooms/seq.rs`, `rooms/live/ai_log.rs`, 2026-12-07):
 - **커밋 실패:** 그 이벤트는 보내지 않는다. 방 입력을 잠그고(대기 항목은 `failed{reason:"history_unavailable"}`), 프로세스는 그대로 두며, 그 방 viewer에게 `history.unavailable{roomId, code}`를 한 번 보낸다. 잠금은 다음 `room.start`까지다. `history.db`를 열 수 없으면 Bridge는 기록 없이 뜨고 모든 AI 방 입력이 같은 방식으로 잠긴다.
 - **입력과 기록:** `message.send`의 답은 `message.accepted{roomId, messageId, state:"accepted", duplicate:false}`다. 이어서 `message.user`와 `message.delivery{queued}`가 sequencer를 거쳐 이 순서로(연속 seq) 모든 viewer에게 간다. **텍스트는 두 이벤트가 커밋된 뒤에만** CLI에 쓴다.
 - **전송:** 커밋 뒤에는 연결별 outbox에 기다리지 않고(`try_send`) 넣는다. 큐가 차서 넣지 못한 seq 이벤트는 그 연결의 빈 구간으로 기록되고, 다음 AI 이벤트 전(또는 1초 ticker)에 `sync.gap{fromSequence, toSequence}`(비영속)로 알린다. 클라이언트는 `sync.request`로 메운다. 느린 기기 하나가 sequencer·다른 기기·방 actor를 막지 않는다.
-- **재시작:** 방은 `interrupted`로 돌아오며 `generation`은 history의 마지막 `room.state`/`session.ended` 값에서 이어간다(다음 시작은 +1). 끝 상태가 없는 입력(`message.user` 또는 `queued`가 마지막)은 `message.delivery{delivery_unknown}`으로, 단계가 바뀌었으면 `room.state{interrupted}`도 영속한다. 지워진 방의 기록은 `clear_room`으로 지운다.
+- **재시작:** 방은 `interrupted`로 돌아오며 `generation`은 history의 마지막 `room.state`/`session.ended` 값에서 이어간다(다음 시작은 +1). 끝 상태가 없는 입력(`message.user` 또는 `queued`가 마지막)은 `message.delivery{delivery_unknown}`으로, 단계가 바뀌었으면 `room.state{interrupted}`도 영속한다. 지워진 방의 기록은 `clear_room`으로 지운다(재시작 뒤 발견한 고아 기록은 S8 규칙: 24시간 유예와 감사 뒤).
 - **`sessionId`:** 시작마다 새 랜덤 값(`ses-…`)이며 `room.state`·`session.ended`에 실린다(재시작 뒤 첫 시작 전에는 `null`). `room.ready`는 `{roomId, generation, sessionId}`이고 둘 다 지금 기다리는 시작과 같아야 한다(다르면 `proto.invalid`). 그래서 재시작 전의 `ready`는 generation 번호가 같아도 새 세션을 확정하지 못한다.
 - **중복 `message.send`:** 같은 `(deviceId, clientRequestId)`이면 다시 쓰지 않고 `message.accepted{messageId, state, reason?, duplicate:true}`로 그 메시지의 지금 상태(`accepted`/`queued`/`sent`/`failed`/`delivery_unknown`)를 돌려준다. 최근 4096건을 메모리에 기억하며, 그 밖이거나 방을 볼 수 없으면 예전처럼 `proto.duplicate`다(재시작을 넘지 않는다).
 - **secret:** `message.user`는 `redacted:true`이고 텍스트는 이벤트·history·replay 어디에도 없다(`NewEvent::redacted`).
@@ -438,9 +438,9 @@ S7 현재(`rooms/live/ai_rooms/seq.rs`, `rooms/live/ai_log.rs`, 2026-12-07):
 | `room.create.failed` | 아니오(요청 기기) | `{stage, code, osCode?}` |
 | `message.user` | 예 | `{messageId, deviceId, text 또는 redacted:true, clientRequestId}` |
 | `message.delivery` | 예 | `{messageId, state: queued/sent/failed/delivery_unknown}` |
-| `message.delta` | 아니오 | `{messageId, text, replaceFrom?}` |
-| `message.output` | 예 | `{messageId, origin:"cli", format:"plain", text(≤ 32 KiB), confidence:"normal"/"low", truncated}` |
-| `screen.snapshot` | 아니오 | `{generation, rev, rows:[{i, text}], cursor, alt}` (≤ 4 Hz, 바뀐 행만) |
+| `message.delta` | 아니오 | `{generation, messageId, text, replaceFrom}` (S8: `replaceFrom`은 문자 수, 항상 있음) |
+| `message.output` | 예 | `{generation, messageId, origin:"cli", format:"plain", text(≤ 32 KiB), confidence:"normal"/"low", truncated, masked, screen}` |
+| `screen.snapshot` | 아니오 | `{generation, rev, rows:[{i, text, masked?}], cursor, alt}` (≤ 4 Hz, 바뀐 행만) |
 | `room.activity` | 아니오 | `{state:"output"/"quiet", sinceMs}`. `quiet`는 완료가 아니다 |
 | `interaction.detected` / `approval.request` | 예 | §4 형식 + `screenDigest`(감지 영역). `detected`는 `verificationLevel=detected`만 |
 | `interaction.resolved` / `approval.resolved` | 예 | `{requestId, state, deviceId}` |
@@ -448,7 +448,7 @@ S7 현재(`rooms/live/ai_rooms/seq.rs`, `rooms/live/ai_log.rs`, 2026-12-07):
 | `session.ended` | 예 | `{generation, sessionId, exitCode?, reason: exited/killed/bridge_restart/consumer_stalled/identity}` |
 | `room.history_cleared` | 예 | `{roomId}` (기록 삭제 뒤) |
 | `history.unavailable` | 아니오 | `{roomId, code:"history.unavailable"}` — 기록 저장 실패. 방 입력을 다음 시작까지 잠근다(fail closed, 프로세스는 유지) |
-| `stream.gap` | 아니오 | §10.10 재사용 |
+| `stream.gap` | 아니오 | §10.10 재사용. AI 방(S8): `{roomId, generation, reason:"output_limit", droppedBytes}` |
 
 - 영속 대상은 `room.state`(단계 변화), `message.user`, `message.delivery`, `message.output`, `interaction.detected`, `approval.request`, `*.resolved`, `session.ended`, `room.deleted`, `room.history_cleared`다. 원시 PTY 바이트는 저장하지 않는다.
 - CLI 출력은 언제나 데이터이며 JSON처럼 보여도 이벤트로 승격하지 않는다(SEC-APPR-05). universal 변환기의 `format`은 `plain`이다.
@@ -507,7 +507,19 @@ S7 리뷰 반영(2026-12-07):
 - **`historyUnavailable`:** `room.state`·`room.list`·snapshot의 `state`에 `historyUnavailable: bool`(지금 기록 문제로 입력이 잠겼는가)을 단다. `sync.complete`에는 `historyUnavailable: [roomId]`가 붙는다. seq 없는 `history.unavailable`을 큐가 가득 차 못 받은 연결에는 `sync.gap` 뒤에 그것을 다시 보낸다.
 - **재시작 때 기록을 못 읽은 방:** `interrupted`로 복원하되 generation은 기록에 있을 수 없는 값(마지막 seq + 1)으로 정하고, 그 방 snapshot은 `history:"damaged"`다(그 방의 끝나지 않은 입력을 알 수 없음).
 - **클라이언트 규칙:** hwm(재개 지점, 중복 판단)은 `sync.complete.sequence`로만 갱신한다. live 이벤트의 seq는 연결마다 연속이 아니다(다른 방·`view` 없는 방의 seq가 빠진다). 그래서 빈 구간은 seq 차이로 추정하지 말고 `sync.gap`으로만 판단하며, `sync.gap`을 받으면 `min(hwm, fromSequence-1)`부터 `sync.request`를 보낸다. `hello.sequence`는 그 순간의 마지막 커밋 seq일 뿐 그 연결이 그것까지 받았다는 뜻이 아니다.
-- **삭제된 방:** `room.deleted`는 영속 이벤트가 아니다(S7 범위 밖). 오프라인이던 기기는 `room.list`에서 방이 사라진 것으로 삭제를 안다. 삭제된 방의 기록 삭제가 실패하면 30초마다, 그리고 다음 시작 때 다시 지운다.
+- **삭제된 방:** `room.deleted`는 영속 이벤트가 아니다(S7 범위 밖). 오프라인이던 기기는 `room.list`에서 방이 사라진 것으로 삭제를 안다. 실행 중에 지워진 방의 기록 삭제가 실패하면 30초마다 다시 지운다. 다음 시작 때의 처리는 아래 S8 "고아 기록"을 따른다(바로 지우지 않는다).
+
+S8 현재(`bridge-pty/src/{assemble,detect}.rs`, `rooms/ai/output.rs`, 2026-12-07):
+- **출력 조립:** 가상 화면에서 응답 블록을 만든다. line 모드에서 scrollback으로 밀려난 줄과, 커서 위에서 700 ms 동안 바뀌지 않은 줄을 "확정"해 열린 블록에 붙이고 그때마다 `message.delta`를 보낸다. 블록은 프롬프트가 돌아올 때(커서 행이 `>`·`$`·`#`·`❯`·`›`·`»`로 끝남), 1.5초 조용할 때, 사용자 입력이 CLI에 넘어갈 때(`message.user` 직전), 크기 변경 직전, 프로세스 종료 때 `message.output`으로 닫힌다. 32 KiB를 넘으면 줄 끝에서 다음 블록으로 넘긴다(버리지 않음). 감싸진(wrap) 행은 한 줄로 잇고, 스피너 행(점자·`✻` 등으로 시작)과 진행 막대 행(막대 문자 10개 이상 + `%`나 `n/m`), 프롬프트만 있는 행은 넣지 않으며, 빈 줄은 연속 하나까지다. 보낸 텍스트의 echo(프롬프트 뒤에 그대로 보이는 입력 줄, 10초·4줄 안)는 빼고, secret의 echo는 아래처럼 가린다.
+- **screen 모드:** alternate screen이거나 커서 행이 아닌 행이 1초에 4번 넘게 다시 그려지면 메시지를 만들지 않고 `screen.snapshot`만 보낸다. 빠져나갈 때(alternate screen 해제, 또는 3초 동안 다시 그림 없음) 마지막 화면을 `message.output{screen:true, confidence:"low"}` 하나로 남긴다.
+- **안전한 텍스트만:** 모든 제어열·OSC(8·52·제목)·bidi 제어는 변환기에서 사라진다. CLI 출력은 데이터이며 다른 이벤트로 승격하지 않는다.
+- **secret 가림:** secret을 쓴 뒤 다음 Enter(또는 10초)까지 블록에 들어가는 모든 행(화면에서 밀려난 행 포함)과 그동안 바뀐 행의 텍스트를 보이는 행은 빈 줄이 되고 블록은 `masked:true`다. 원문은 `message.delta`·`message.output`·`history.db`·snapshot 어디에도 없다. snapshot 행에는 `masked:true`가 붙는다.
+- **방별 출력 상한:** 방마다 `message.output`을 초당 64 KiB(한 번에 512 KiB)·초당 8개(한 번에 32개)까지 저장한다. 넘는 블록은 저장·전송하지 않고 `stream.gap{roomId, generation, reason:"output_limit", droppedBytes}`(비영속)로 알리며, 다음에 저장되는 블록은 `truncated:true`다. 한 번에 scrollback보다 많이 밀려 읽지 못한 행이 있을 때도 그 블록은 `truncated:true`다.
+- **`message.delta`:** 비영속(`sequence:null`), 버려질 수 있다. `{v, roomId, generation, messageId, text, replaceFrom}`: 클라이언트는 그 `messageId`의 텍스트를 `replaceFrom`(문자 수, UTF-16이 아닌 Unicode scalar 개수) 위치부터 `text`로 바꾼다. 방 채널이 가득 차 버려진 delta는 다음 delta가 그 위치부터 다시 보낸다. 같은 `messageId`의 `message.output`이 최종본이다.
+- **`message.output`:** 영속. `{v, roomId, generation, messageId, origin:"cli", format:"plain", text(≤ 32 KiB), confidence:"normal"|"low", truncated, masked, screen}`.
+- **프롬프트 후보(감지만):** 프로필 `detectors:"basic"`이고 방이 `active`일 때 출력이 500 ms 조용하면 화면의 마지막 6줄(마지막 비어 있지 않은 행까지)을 본다. `[y/N]`·`(y/n)`류가 커서 행이나 그 위 2행 안의 줄 끝에 있으면 `yes_no`, `Press Enter`류 고정 문구면 `press_enter`, 1부터 연속 번호 목록에 선택 커서(`❯`·`>`·`›`·`▸`·`→`)가 정확히 하나면 `menu`다. 가려진 행이 있으면 감지하지 않는다. `interaction.detected`(영속) `{v, roomId, requestId, sessionId, generation, source:"pty_detected", verificationLevel:"detected", kind:"yes_no"|"press_enter"|"menu", title, rawExcerpt(≤ 1 KiB), options:[{id,label}], screenDigest:"sha256:<hex>"}`. 같은 영역(같은 digest)은 다시 알리지 않고, 화면에서 사라지거나 바뀌거나 프로세스가 끝나면 `interaction.resolved{v, roomId, requestId, state:"stale"}`(영속)다. **S8은 아무 입력도 만들지 않는다**(답·`actionDigest`·`expiresAt`·`interaction.input{optionId}`는 S9).
+- **크기 변경:** `room.resize`는 열린 블록을 닫고 PTY 크기를 바꾼 뒤, 성공하면 변환기도 같은 크기로 바꾼다(bracketed paste·application cursor 모드와 화면 내용 유지). 다음 snapshot은 전체 행이다.
+- **고아 기록(안전 우선):** 시작할 때 store의 방 목록을 **모두** 읽었고(읽지 못한 레코드가 하나도 없음) 어떤 레코드(종류 무관, 읽지 못한 것 포함)도 그 방을 가리키지 않으며 지금 쓰이지 않는 방의 기록만 "의심"으로 표시한다. 24시간이 지난 뒤에도 같은 조건이면 감사 `historyOrphanCleared room=<id>`(경로·내용 없음)를 먼저 쓰고, 그것이 저장된 경우에만 기록을 지운다. 표시는 메모리에만 있으므로 재시작하면 다시 24시간을 기다린다. 레코드 하나라도 읽지 못했으면 그 실행에서는 아무 기록도 고아로 보지 않는다.
 
 ### 11.5 승인 왕복과 `ai.approve` (설계 §6.3)
 

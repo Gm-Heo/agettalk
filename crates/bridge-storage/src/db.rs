@@ -403,6 +403,10 @@ pub enum AuditEvent {
     LeaseTakeover,
     /// An answer to a CLI prompt of an AI room. `detail`: [`ai_approval_detail`] only.
     AiApproval,
+    /// The conversation history of a room that no stored room record names any more was
+    /// deleted (S8: only after the store was read in full, and after a grace period). `detail`:
+    /// `room=<id>` only, never a path or any content.
+    HistoryOrphanCleared,
 }
 
 /// Longest audit `detail` (printable ASCII only, see [`check_audit_detail`]).
@@ -459,7 +463,7 @@ pub fn check_event_detail(event: AuditEvent, detail: Option<&str>) -> bool {
     use AuditEvent::{
         AiApproval, AiRoomCreated, AiRoomEnded, AiRoomStarted, ExecIdentityMismatch,
         ExecProfileApproved, ExecProfileCreated, ExecProfileDisabled, ExecProfileUpdated,
-        LeaseTakeover,
+        HistoryOrphanCleared, LeaseTakeover,
     };
     match event {
         AiApproval => detail.is_some_and(|d| {
@@ -478,15 +482,14 @@ pub fn check_event_detail(event: AuditEvent, detail: Option<&str>) -> bool {
             parts.next().is_none()
         }),
         ExecProfileCreated | ExecProfileUpdated | ExecProfileApproved | ExecProfileDisabled
-        | ExecIdentityMismatch | AiRoomCreated | AiRoomStarted | AiRoomEnded | LeaseTakeover => {
-            detail.is_none_or(|d| {
-                !d.is_empty()
-                    && d.split(' ').all(|pair| {
-                        pair.split_once('=')
-                            .is_some_and(|(k, v)| ai_detail_key_ok(k) && ai_detail_value_ok(v))
-                    })
-            })
-        }
+        | ExecIdentityMismatch | AiRoomCreated | AiRoomStarted | AiRoomEnded | LeaseTakeover
+        | HistoryOrphanCleared => detail.is_none_or(|d| {
+            !d.is_empty()
+                && d.split(' ').all(|pair| {
+                    pair.split_once('=')
+                        .is_some_and(|(k, v)| ai_detail_key_ok(k) && ai_detail_value_ok(v))
+                })
+        }),
         _ => true,
     }
 }
@@ -2050,6 +2053,7 @@ mod tests {
             AiRoomStarted,
             AiRoomEnded,
             LeaseTakeover,
+            HistoryOrphanCleared,
         ];
         let good = [
             "profile=exec-1",
@@ -2142,6 +2146,7 @@ mod tests {
             (AuditEvent::AiRoomEnded, "ai_room_ended"),
             (AuditEvent::LeaseTakeover, "lease_takeover"),
             (AuditEvent::AiApproval, "ai_approval"),
+            (AuditEvent::HistoryOrphanCleared, "history_orphan_cleared"),
         ];
         for (event, name) in names {
             assert_eq!(

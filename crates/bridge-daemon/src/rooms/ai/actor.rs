@@ -42,12 +42,14 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use bridge_pty::assemble::{Assembler, Piece};
+use bridge_pty::detect;
 use bridge_pty::input::{InputError, InputMode, MAX_TEXT_BYTES, text_to_input};
 use bridge_pty::keys::key_bytes;
 use bridge_pty::{PtyEvent, TerminalConverter};
 use bridge_rooms::RoomError;
 use bridge_rooms::clock::Clock;
-use bridge_rooms::exec_profile::{ExecProfileRegistry, ExecProfileSpec, Readiness};
+use bridge_rooms::exec_profile::{Detectors, ExecProfileRegistry, ExecProfileSpec, Readiness};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
@@ -56,6 +58,7 @@ use super::launch::{
 };
 use super::lease::Lease;
 use super::limits::{AiLimits, PendingRoom, ProcessSlot};
+use super::output::{Budget, DETECT_SETTLE, Prompts, region_digest};
 use super::queue::{InputItem, InputQueue};
 use super::types::{
     ActivityState, AiError, AiEvent, CreateFailed, DeliveryState, EndReason, FailCode, FailReason,
@@ -78,7 +81,8 @@ pub const IDLE_WAKE: Duration = Duration::from_secs(1);
 /// the consumer counts as stalled and the room's process is ended (`consumer_stalled`).
 pub const CONSUMER_STALL: Duration = Duration::from_secs(30);
 /// After a `secret` message is written: how long the screen rows that change are masked, unless
-/// another Enter is written first (minimal until S8).
+/// another Enter is written first. While it lasts, every row taken into an output block is
+/// masked too (also rows that scrolled off before they were seen).
 pub const SECRET_MASK_FOR: Duration = Duration::from_secs(10);
 /// At most this many masked row texts are remembered per generation.
 const MASKED_TEXTS_MAX: usize = 256;
@@ -982,9 +986,26 @@ struct Actor {
     in_flight: Option<InFlight>,
     next_seq: u64,
     saw_output: bool,
+    /// The rows after the last output (which rows a chunk changed, for the masking).
     raw_rows: Vec<String>,
-    /// A `RawOutput` was dropped: `OutputGap` goes out before the next one.
-    raw_gap: bool,
+    /// Output blocks of this generation (S8).
+    asm: Assembler,
+    /// What this room may store of its output.
+    budget: Budget,
+    /// Bytes of blocks not stored (over the limit) that no `OutputGap` reported yet.
+    gap_bytes: u64,
+    /// A block was not stored: the next stored one is `truncated`.
+    truncate_next: bool,
+    /// The prompt candidate shown now.
+    prompts: Prompts,
+    /// The profile's `detectors` is `basic`.
+    detectors: bool,
+    /// The screen was looked at for a prompt since the last output.
+    prompt_checked: bool,
+    /// The room is `active` (prompts are looked for only then).
+    active: bool,
+    /// Pieces made under the room lock, handled once it is released.
+    held: Vec<Piece>,
     /// The rows of the last snapshot that was **delivered** (the base of the next diff).
     snap_rows: Vec<String>,
     snapshot_dirty: bool,
@@ -1000,6 +1021,13 @@ struct Actor {
     mask_until: Option<Instant>,
     /// Row texts seen while masking: shown empty for as long as a row shows exactly that.
     masked_texts: VecDeque<String>,
+}
+
+/// Which rows the assembler must give as empty: while a `secret` mask lasts every non-blank row
+/// it takes (rows that scrolled off unseen included), and afterwards rows that still show text
+/// seen while masking.
+fn masker(masking: bool, texts: &VecDeque<String>) -> impl Fn(&str) -> bool + '_ {
+    move |row: &str| !row.trim().is_empty() && (masking || texts.iter().any(|t| t == row))
 }
 
 fn set_phase(core: &RoomCore, phase: Phase) {
@@ -1182,7 +1210,15 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
         next_seq: 0,
         saw_output: false,
         raw_rows: Vec::new(),
-        raw_gap: false,
+        asm: Assembler::new(format!("out-{}", uuid::Uuid::new_v4().simple())),
+        budget: Budget::new(core.deps.clock.now()),
+        gap_bytes: 0,
+        truncate_next: false,
+        prompts: Prompts::default(),
+        detectors: plan.spec.approval.detectors == Detectors::Basic,
+        prompt_checked: true,
+        active: false,
+        held: Vec::new(),
         snap_rows: Vec::new(),
         snapshot_dirty: false,
         need_full: false,
@@ -1279,15 +1315,28 @@ impl Actor {
             .last_output
             .filter(|_| !self.quiet_sent)
             .map(|t| t + QUIET_AFTER);
-        let snapshot = (self.snapshot_dirty || self.raw_gap)
+        let snapshot = (self.snapshot_dirty || self.gap_bytes > 0)
             .then(|| self.last_snapshot.map_or(now, |t| t + SNAPSHOT_EVERY));
         let write = self.in_flight.as_ref().map(|f| f.started + WRITE_TIMEOUT);
-        [extra, lease, quiet, snapshot, write, self.mask_until]
-            .into_iter()
-            .flatten()
-            .min()
-            .map_or(IDLE_WAKE, |t| t.saturating_duration_since(now))
-            .clamp(Duration::from_millis(1), IDLE_WAKE)
+        let detect = (self.active && self.detectors && !self.prompt_checked)
+            .then(|| self.last_output.map(|t| t + DETECT_SETTLE))
+            .flatten();
+        let assembly = self.asm.next_deadline();
+        [
+            extra,
+            lease,
+            quiet,
+            snapshot,
+            write,
+            self.mask_until,
+            detect,
+            assembly,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map_or(IDLE_WAKE, |t| t.saturating_duration_since(now))
+        .clamp(Duration::from_millis(1), IDLE_WAKE)
     }
 
     /// Wait for one message or the next deadline, and handle it.
@@ -1398,6 +1447,7 @@ impl Actor {
     }
 
     fn run_active(&mut self) {
+        self.active = true;
         loop {
             self.receive(None);
             if let Some(code) = self.exited {
@@ -1460,15 +1510,39 @@ impl Actor {
         if let Some(h) = hook {
             h();
         }
+        if out.iter().any(|e| matches!(e, AiEvent::MessageUser { .. })) {
+            // What the CLI said before the user's message comes before it.
+            let pieces = {
+                let mask = masker(self.mask_until.is_some(), &self.masked_texts);
+                self.asm.close_block(now, &mask)
+            };
+            self.handle_pieces(pieces, now);
+        }
         for ev in out {
             core.emit(ev);
         }
         if let Some((rows, cols)) = resize {
-            // The converter keeps its size until bridge-pty can resize it (S8).
-            let _ = self.terminal.resize(rows, cols);
+            self.resize(now, rows, cols);
         }
         if let Some(item) = next {
             self.hand_over(item);
+        }
+    }
+
+    /// `room.resize`: the open block is closed first, then the PTY and, if that worked, the
+    /// converter (its modes and screen kept) follow; the next snapshot has every row.
+    fn resize(&mut self, now: Instant, rows: u16, cols: u16) {
+        let pieces = {
+            let mask = masker(self.mask_until.is_some(), &self.masked_texts);
+            self.asm.before_resize(now, &mask)
+        };
+        self.handle_pieces(pieces, now);
+        if self.terminal.resize(rows, cols).is_ok() {
+            self.conv.resize(rows, cols);
+            self.asm.after_resize(&self.conv, now);
+            self.raw_rows = self.conv.row_texts();
+            self.need_full = true;
+            self.snapshot_dirty = true;
         }
     }
 
@@ -1511,6 +1585,8 @@ impl Actor {
         for ev in out {
             core.emit(ev);
         }
+        let held = std::mem::take(&mut self.held);
+        self.handle_pieces(held, now);
     }
 
     /// Hand one item to the writer, as bytes made with the terminal modes of now. Called with
@@ -1545,6 +1621,26 @@ impl Actor {
             out.extend(delivery_event(&self.core.room_id, &item, failed));
             return;
         };
+        // What the CLI showed before this input is one block; a text's echo is left out of the
+        // next (a secret's is masked instead). Handled once the room lock is released.
+        // As the child gets it: controls other than `\n` removed (as `text_to_input` does).
+        let echo: Option<String> = match &item {
+            InputItem::UserText {
+                text,
+                secret: false,
+                ..
+            } => Some(
+                text.chars()
+                    .filter(|c| *c == '\n' || !c.is_control())
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let pieces = {
+            let mask = masker(self.mask_until.is_some(), &self.masked_texts);
+            self.asm.user_input(now, echo.as_deref(), &mask)
+        };
+        self.held.extend(pieces);
         match &item {
             InputItem::UserText { secret: true, .. } => {
                 self.mask_until = Some(now + SECRET_MASK_FOR);
@@ -1732,45 +1828,119 @@ impl Actor {
                 }
             }
         }
-        if !changed.is_empty() && self.send_gap() {
-            let mut masked = false;
-            let text = changed
-                .iter()
-                .map(|r| {
-                    if self.is_masked(r) {
-                        masked = true;
-                        ""
-                    } else {
-                        r.as_str()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let sent = self.core.emit_droppable(AiEvent::RawOutput {
-                room_id: self.core.room_id.clone(),
-                generation: self.generation,
-                text,
-                masked,
-            });
-            self.raw_gap = !sent;
-        }
         self.raw_rows = rows;
         self.snapshot_dirty = true;
+        self.prompt_checked = false;
+        // The rows masked above are known before the assembler takes any of them.
+        let pieces = {
+            let mask = masker(self.mask_until.is_some(), &self.masked_texts);
+            self.asm.on_output(&mut self.conv, now, &mask)
+        };
+        self.handle_pieces(pieces, now);
     }
 
-    /// `OutputGap` if a `RawOutput` was dropped. False while it cannot go out either (then the
-    /// next `RawOutput` is dropped too, and the gap stays).
-    fn send_gap(&mut self) -> bool {
-        if self.raw_gap {
-            self.raw_gap = !self.core.emit_droppable(AiEvent::OutputGap {
+    /// Deltas go out if there is room (a dropped one is sent again from where it started);
+    /// closed blocks are stored within the room's limit, past it they are counted for
+    /// `OutputGap` and the next stored block is `truncated`.
+    fn handle_pieces(&mut self, pieces: Vec<Piece>, now: Instant) {
+        for p in pieces {
+            match p {
+                Piece::Delta(d) => {
+                    let sent = self.core.emit_droppable(AiEvent::MessageDelta {
+                        room_id: self.core.room_id.clone(),
+                        generation: self.generation,
+                        message_id: d.message_id.clone(),
+                        text: d.text,
+                        replace_from: d.replace_from as u64,
+                    });
+                    if !sent {
+                        self.asm.delta_lost(&d.message_id, d.replace_from);
+                    }
+                }
+                Piece::Output(b) => {
+                    if self.budget.take(now, b.text.len()) {
+                        let truncated = b.truncated || std::mem::take(&mut self.truncate_next);
+                        self.core.emit(AiEvent::MessageOutput {
+                            room_id: self.core.room_id.clone(),
+                            generation: self.generation,
+                            message_id: b.message_id,
+                            text: b.text,
+                            truncated,
+                            masked: b.masked,
+                            screen: b.screen,
+                        });
+                    } else {
+                        tracing::warn!(room = %self.core.room_id, "an AI room's output is over its limit; a block is not stored");
+                        self.gap_bytes = self.gap_bytes.saturating_add(b.text.len().max(1) as u64);
+                        self.truncate_next = true;
+                    }
+                }
+            }
+        }
+        self.send_gap();
+    }
+
+    /// `OutputGap` for blocks not stored. While it cannot go out (full channel) the bytes are
+    /// counted on and it is tried again at the next step.
+    fn send_gap(&mut self) {
+        if self.gap_bytes > 0
+            && self.core.emit_droppable(AiEvent::OutputGap {
                 room_id: self.core.room_id.clone(),
                 generation: self.generation,
-            });
+                dropped_bytes: self.gap_bytes,
+            })
+        {
+            self.gap_bytes = 0;
         }
-        !self.raw_gap
     }
 
-    /// `room.activity{quiet}`, a pending `OutputGap` and throttled `screen.snapshot`.
+    /// Once the output was quiet for [`DETECT_SETTLE`] (active rooms, `detectors: basic`): a
+    /// prompt candidate is reported once; one that left the screen is stale. Never input.
+    fn look_for_prompt(&mut self, now: Instant) {
+        let quiet = self
+            .last_output
+            .is_some_and(|t| now.saturating_duration_since(t) >= DETECT_SETTLE);
+        if !(self.active && self.detectors && !self.prompt_checked && quiet) {
+            return;
+        }
+        self.prompt_checked = true;
+        let rows = self.conv.row_texts();
+        let found = {
+            let mask = masker(self.mask_until.is_some(), &self.masked_texts);
+            let masked = |i: usize| rows.get(i).is_some_and(|r| !r.trim().is_empty() && mask(r));
+            detect::detect(&rows, self.conv.cursor_position(), &masked)
+        };
+        let found = found.map(|c| {
+            let digest = region_digest(&rows, c.rows.0, c.rows.1);
+            (c, digest)
+        });
+        let change = self
+            .prompts
+            .seen(found, || format!("int-{}", uuid::Uuid::new_v4().simple()));
+        if let Some(id) = change.stale {
+            self.core.emit(AiEvent::InteractionStale {
+                room_id: self.core.room_id.clone(),
+                request_id: id,
+            });
+        }
+        if let Some((request_id, c, screen_digest)) = change.new {
+            let session_id = self.core.lock().session_id.clone();
+            self.core.emit(AiEvent::InteractionDetected {
+                room_id: self.core.room_id.clone(),
+                generation: self.generation,
+                session_id,
+                request_id,
+                kind: c.kind.as_str(),
+                title: c.title,
+                excerpt: c.excerpt,
+                options: c.options.into_iter().map(|o| (o.id, o.label)).collect(),
+                screen_digest,
+            });
+        }
+    }
+
+    /// `room.activity{quiet}`, output blocks, a pending `OutputGap`, prompts and throttled
+    /// `screen.snapshot`.
     fn output_step(&mut self) {
         let now = self.now();
         self.expire_mask(now);
@@ -1786,14 +1956,30 @@ impl Actor {
                     .unwrap_or(u64::MAX),
             });
         }
-        self.send_gap();
+        let pieces = {
+            let mask = masker(self.mask_until.is_some(), &self.masked_texts);
+            self.asm.tick(now, &mask)
+        };
+        self.handle_pieces(pieces, now);
+        self.look_for_prompt(now);
         self.snapshot(now, false);
     }
 
-    /// The screen's last change and a pending gap, right before the end (no throttle).
+    /// The screen's last change, the last block and a pending gap, right before the end (no
+    /// throttle); a prompt still shown is stale.
     fn flush_output(&mut self) {
         let now = self.now();
-        self.send_gap();
+        let pieces = {
+            let mask = masker(self.mask_until.is_some(), &self.masked_texts);
+            self.asm.finish(now, &mask)
+        };
+        self.handle_pieces(pieces, now);
+        if let Some(id) = self.prompts.end() {
+            self.core.emit(AiEvent::InteractionStale {
+                room_id: self.core.room_id.clone(),
+                request_id: id,
+            });
+        }
         self.snapshot(now, true);
     }
 

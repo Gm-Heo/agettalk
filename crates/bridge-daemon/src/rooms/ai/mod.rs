@@ -28,8 +28,13 @@
 //! [`AiRooms::on_bridge_shutdown`] and [`AiRooms::shutdown_and_wait`] (also run, without the
 //! wait, when the rooms are dropped).
 //!
+//! Output (S8, `output.rs` and `bridge_pty::{assemble, detect}`): the actor turns the screen into
+//! `message.delta` (droppable) and `message.output` blocks (stored, within a per-room limit; past
+//! it `stream.gap`), masks what a `secret` made the child echo, and reports prompt candidates
+//! (`interaction.detected`, `stale` when gone). It never writes to the child because of output.
+//!
 //! Not here: the store and audit (S6b), history and sequence numbers (S7, `rooms/live/ai_rooms/
-//! seq.rs`), output assembly (S8), approvals (S9). What S7 needs of the core: a session ID per
+//! seq.rs`), approvals (S9). What S7 needs of the core: a session ID per
 //! start (`room.ready` must name it), the generation to count on from after a restart
 //! ([`AiRooms::register_interrupted`]), and with [`AiDeps::recorded_input`] a message waits in
 //! the queue until the daemon recorded it ([`AiRoomHandle::input_recorded`]); if it can't,
@@ -39,6 +44,7 @@ mod actor;
 mod launch;
 mod lease;
 mod limits;
+mod output;
 mod queue;
 mod types;
 
@@ -68,6 +74,10 @@ pub use lease::{LEASE_OFFLINE_GRACE, LEASE_TTL, Lease};
 pub use limits::{
     AiLimits, MAX_PROCESSES_BRIDGE, MAX_PROCESSES_DEVICE, MAX_ROOMS_BRIDGE, MAX_ROOMS_DEVICE,
     RoomCounts, STARTS_PER_MINUTE,
+};
+pub use output::{
+    DETECT_SETTLE, OUTPUT_BYTES_BURST, OUTPUT_BYTES_PER_SEC, OUTPUTS_BURST, OUTPUTS_PER_SEC,
+    region_digest,
 };
 pub use queue::{InputItem, QUEUE_MAX_BYTES, QUEUE_MAX_ITEMS};
 pub use types::{

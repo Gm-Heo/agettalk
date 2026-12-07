@@ -427,6 +427,11 @@ pub struct RoomsState {
     pub(crate) exec: exec::ExecBook,
     /// The stored AI rooms (S6b), by room id. Their records are also in `records.rooms`.
     pub(crate) ai_rooms: BTreeMap<String, AiRoomEntry>,
+    /// Room ids (and row ids) of records that are on disk but did not load at start (S8 item 0:
+    /// their history is never taken for an orphan's).
+    pub(crate) unloaded_rooms: std::collections::BTreeSet<String>,
+    /// Built by [`RoomsState::load`] from the store's complete record set.
+    loaded_from_store: bool,
 }
 
 impl std::fmt::Debug for RoomsState {
@@ -746,6 +751,7 @@ impl RoomsState {
         });
         let mut rooms = BTreeMap::new();
         let mut ai_rooms = BTreeMap::new();
+        let mut unloaded_rooms = std::collections::BTreeSet::new();
         records.rooms.retain(|id, r| {
             // AI rooms (S6b) have their own map; the daemon restores them as `interrupted`.
             let loaded = if r.kind == bridge_storage::rooms::ROOM_KIND_AI {
@@ -759,6 +765,9 @@ impl RoomsState {
             };
             if loaded.is_err() {
                 tracing::error!(room = %id, "a stored room does not load; it is not used");
+                // Still on disk: nothing of it (its history included) may be taken for gone.
+                unloaded_rooms.insert(id.clone());
+                unloaded_rooms.insert(r.room_id.clone());
             }
             loaded.is_ok()
         });
@@ -776,7 +785,25 @@ impl RoomsState {
             closed: false,
             exec: exec::ExecBook::default(),
             ai_rooms,
+            unloaded_rooms,
+            loaded_from_store: true,
         }
+    }
+
+    /// Whether `room` may have a room record on disk: one in memory (any kind), one that did not
+    /// load at start, or one whose row id it is. The history of such a room is never deleted as
+    /// an orphan (S8 item 0).
+    pub(crate) fn may_be_stored(&self, room: &str) -> bool {
+        self.ai_rooms.contains_key(room)
+            || self.unloaded_rooms.contains(room)
+            || self.records.rooms.contains_key(room)
+            || self.records.rooms.values().any(|r| r.room_id == room)
+    }
+
+    /// The room records were read from the store in full and every one of them loaded: only
+    /// then can a room be known to be gone (S8 item 0).
+    pub(crate) fn rooms_known_in_full(&self) -> bool {
+        self.loaded_from_store && self.unloaded_rooms.is_empty() && !self.closed
     }
 
     pub fn profiles(&self) -> &ProfileRegistry {

@@ -30,9 +30,10 @@
 //! slow device never holds up the sequencer, another device or a room. Screen and activity
 //! (never stored) go straight from the pump, also without waiting. `room.state` is made per
 //! device (`lease.mine`, `expiresAt`). `lease.lost` goes to the previous holder only, and only
-//! while it still has `view`; `room.create.failed` to the requesting device only. The raw text
-//! of an output chunk (`AiEvent::RawOutput`) is not sent: `screen.snapshot` carries the screen
-//! until S8 assembles messages.
+//! while it still has `view`; `room.create.failed` to the requesting device only. Output (S8):
+//! closed blocks are `message.output` (stored, through the sequencer), the open block's growth
+//! is `message.delta` and an output-limit gap is `stream.gap` (both never stored, straight from
+//! the pump); prompt candidates are `interaction.detected` (stored).
 //!
 //! # Store and audit
 //! A room is stored only when it becomes `active` (`ChangeRequest::AiRoomCreate`, with
@@ -114,12 +115,13 @@ pub(crate) struct AiLive {
     /// `damaged`; what they waited for is not known).
     unsettled: Mutex<BTreeSet<String>>,
     /// Deleted rooms whose history is still to be cleared: when the last try failed (`None`:
-    /// one is under way). Tried again by [`AiLive::reconcile`] every [`ORPHAN_RETRY`].
+    /// one is under way). Tried again by [`AiLive::reconcile`] every `Times::orphan_retry`.
     orphans: Mutex<BTreeMap<String, Option<Instant>>>,
+    /// Rooms that have a history but that no room record names, found at the start, and when
+    /// (S8 item 0). Their history is deleted only after `Times::orphan_grace`, if then the store
+    /// is still known in full and still names none of them ([`AiLive::sweep_suspects`]).
+    suspects: Mutex<BTreeMap<String, Instant>>,
 }
-
-/// How often the history of a deleted room is cleared again after a failure.
-const ORPHAN_RETRY: Duration = Duration::from_secs(30);
 
 /// A room that is being created has no record and no ACL (its creator only).
 fn is_creating(phase: Option<Phase>) -> bool {
@@ -262,6 +264,7 @@ impl Live {
             times: Mutex::new(Times::default()),
             unsettled: Mutex::new(BTreeSet::new()),
             orphans: Mutex::new(BTreeMap::new()),
+            suspects: Mutex::new(BTreeMap::new()),
         });
         if self.ai.set(ai.clone()).is_err() {
             return false;
@@ -273,7 +276,7 @@ impl Live {
             ai.restore(self, r).await;
         }
         ai.rooms.sync_emergency(|| self.backend.emergency_locked());
-        ai.clear_orphans(self).await;
+        ai.find_orphans(self).await;
         true
     }
 
@@ -321,6 +324,10 @@ impl AiLive {
         self.orphans.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn suspects(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Instant>> {
+        self.suspects.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn times(&self) -> Times {
         *self.times.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -358,14 +365,121 @@ impl AiLive {
                 .spawn(async move { ai.restore(&live, r).await });
         }
         // The history of deleted rooms whose clearing failed: again, now and then.
+        let retry = self.times().orphan_retry;
         let due: Vec<String> = self
             .orphans()
             .iter()
-            .filter(|(_, t)| t.is_some_and(|t| t.elapsed() >= ORPHAN_RETRY))
+            .filter(|(_, t)| t.is_some_and(|t| t.elapsed() >= retry))
             .map(|(id, _)| id.clone())
             .collect();
         for id in due {
             self.clear_history(id);
+        }
+        self.sweep_suspects(live);
+    }
+
+    /// Whether `room` is known to have no room record at all: `Some(true)` only if the store's
+    /// rooms were read in full and all of them loaded, no record (of any kind, loaded or not)
+    /// names it, and it is not in use here (running, being created, being restored, or a deletion
+    /// of this run being cleared). `None`: it cannot be known now (fail-safe: keep).
+    fn known_unstored(&self, live: &Live, room: &str) -> Option<bool> {
+        {
+            let g = live.rooms.lock()?;
+            if !g.rooms_known_in_full() {
+                return None;
+            }
+            if g.may_be_stored(room) {
+                return Some(false);
+            }
+        }
+        let restoring = self
+            .restoring
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(room);
+        let in_use = restoring
+            || self.rooms.get(room).is_some()
+            || self.stored().contains(room)
+            || self.orphans().contains_key(room);
+        Some(!in_use)
+    }
+
+    /// At the start, after the stored rooms are back: rooms with a history that no record names
+    /// (deleted while a clearing failed, or before the Bridge stopped) are **noted**, not
+    /// deleted (S8 item 0). Nothing is noted if the store's rooms are not known in full (a
+    /// record that did not load, a closed state) or the history cannot be listed.
+    async fn find_orphans(self: &Arc<Self>, live: &Arc<Live>) {
+        let each = self.times().read_each;
+        let ids = match tokio::time::timeout(each, self.log.room_ids()).await {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(_)) | Err(_) => return,
+        };
+        let now = Instant::now();
+        for id in ids {
+            match self.known_unstored(live, &id) {
+                Some(true) => {
+                    tracing::warn!(room = %id, "an AI room's history names a room that is not stored; it is kept for now and deleted later if that stays so");
+                    self.suspects().entry(id).or_insert(now);
+                }
+                Some(false) => {}
+                None => {
+                    tracing::warn!(
+                        "the stored rooms are not known in full; no AI room history is taken for an orphan's in this run"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The noted rooms whose grace is over: those still known to have no record are deleted,
+    /// each after its audit entry `historyOrphanCleared room=<id>` was written (no entry, no
+    /// deletion: it is tried again after another grace). One that a record names again is
+    /// forgotten (kept).
+    fn sweep_suspects(self: &Arc<Self>, live: &Arc<Live>) {
+        let grace = self.times().orphan_grace;
+        let due: Vec<String> = self
+            .suspects()
+            .iter()
+            .filter(|(_, t)| t.elapsed() >= grace)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            match self.known_unstored(live, &id) {
+                // Not known now: kept, looked at again later.
+                None => continue,
+                Some(false) => {
+                    self.suspects().remove(&id);
+                }
+                Some(true) => {
+                    self.suspects().remove(&id);
+                    if !audit_ok(&id) {
+                        tracing::error!("an AI room history with an unusual room id is kept");
+                        continue;
+                    }
+                    let note = bridge_storage::AuditNote {
+                        at: OffsetDateTime::now_utc(),
+                        event: AuditEvent::HistoryOrphanCleared,
+                        device_id: None,
+                        detail: Some(format!("room={id}")),
+                    };
+                    let audit = live.backend.audit(note);
+                    let ai = Arc::downgrade(self);
+                    self.runtime.spawn(async move {
+                        let written = audit.await.is_ok();
+                        let Some(ai) = ai.upgrade() else {
+                            return;
+                        };
+                        if written {
+                            tracing::warn!(room = %id, "the history of an AI room that is not stored any more is deleted");
+                            ai.clear_history(id);
+                        } else {
+                            tracing::error!(room = %id, "the audit entry of an orphaned AI room history was not saved; the history is kept");
+                            ai.suspects().insert(id, Instant::now());
+                        }
+                    });
+                }
+            }
         }
     }
 
@@ -390,30 +504,6 @@ impl AiLive {
                 }
             }
         });
-    }
-
-    /// At the start: the history of rooms that are not in the store any more (deleted while a
-    /// clearing failed, or before the Bridge stopped) is deleted. Only AI rooms have a history,
-    /// and only a stored one has events in it.
-    async fn clear_orphans(self: &Arc<Self>, live: &Arc<Live>) {
-        let each = self.times().read_each;
-        let ids = match tokio::time::timeout(each, self.log.room_ids()).await {
-            Ok(Ok(ids)) => ids,
-            Ok(Err(_)) | Err(_) => return,
-        };
-        let Some(known) = live
-            .rooms
-            .lock()
-            .map(|g| g.ai_rooms.keys().cloned().collect::<BTreeSet<String>>())
-        else {
-            return;
-        };
-        for id in ids {
-            if !known.contains(&id) {
-                tracing::warn!(room = %id, "the history of an AI room that is not stored any more is deleted");
-                self.clear_history(id);
-            }
-        }
     }
 
     /// Drops what was deleted; returns the stored rooms to bring back (marked as restoring).

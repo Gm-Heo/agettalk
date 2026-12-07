@@ -601,7 +601,7 @@ async fn awaiting_ready_times_out_after_60_seconds_and_ends_the_process() {
     next_where(&mut rx, phase_is(Phase::AwaitingReady)).await;
     // Output is not readiness for `user_confirm`.
     r.launch.last().output(b"Welcome\r\n");
-    next_where(&mut rx, |e| matches!(e, AiEvent::RawOutput { .. })).await;
+    next_where(&mut rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await;
     r.clock.advance(READY_TIMEOUT - Duration::from_millis(1));
     st.handle.poke();
     assert!(
@@ -974,7 +974,7 @@ async fn sec_proc_03_controls_are_removed_and_the_paste_end_cannot_be_injected()
     l.term.output(b"\x1b[?2004h\x1b[?1hready>");
     next_where(
         &mut l.rx,
-        |e| matches!(e, AiEvent::RawOutput { text, .. } if text.contains("ready>")),
+        |e| matches!(e, AiEvent::ScreenSnapshot { rows, .. } if rows.iter().any(|r| r.text.contains("ready>"))),
     )
     .await;
     l.h.text("a", "m2", "x\x1b[201~\x1b[200~y\u{9b}201~z")
@@ -1316,7 +1316,8 @@ fn reply_of<'a>(id: &'a str) -> impl FnMut(&AiEvent) -> bool + 'a {
 
 const LEASE_LOST: Option<DeliveryState> = Some(DeliveryState::Failed(FailReason::LeaseLost));
 
-/// Output until the room's event channel is full (droppable `RawOutput`, nobody reading).
+/// Output until the room's event channel is full (droppable `MessageDelta` of the rows that
+/// scroll off, nobody reading).
 async fn fill(l: &Live) {
     let mut i = 0;
     while l.rx.len() < EVENT_CAPACITY {
@@ -1552,8 +1553,7 @@ async fn a_stalled_consumer_ends_the_room_instead_of_blocking_it() {
 }
 
 /// Review (4): a snapshot dropped on a full channel does not move the diff base: once there is
-/// room again the next one has every row and the next `rev`; a dropped `RawOutput` is reported
-/// by `OutputGap` before the next output.
+/// room again the next one has every row and the next `rev`.
 #[tokio::test]
 async fn a_dropped_snapshot_is_made_good_by_a_full_one() {
     let r = rig(Readiness::UserConfirm);
@@ -1577,12 +1577,7 @@ async fn a_dropped_snapshot_is_made_good_by_a_full_one() {
     r.clock.advance(SNAPSHOT_EVERY);
     l.h.poke();
     seen.extend(until(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await);
-    let gap = seen
-        .iter()
-        .position(|e| matches!(e, AiEvent::OutputGap { generation: 1, .. }))
-        .expect("the gap is reported");
     let snap = seen.len() - 1;
-    assert!(gap < snap);
     let AiEvent::ScreenSnapshot { rev, rows, .. } = &seen[snap] else {
         unreachable!()
     };
@@ -1671,8 +1666,32 @@ async fn shutdown_waits_and_dropping_the_rooms_ends_the_processes() {
     eventually(|| counts_clear(&r)).await;
 }
 
-/// Review (6): a secret is written as is, and the rows the child changes after it are masked
-/// (empty) in `RawOutput` and in snapshots, full ones included, until the next Enter.
+/// The text of every output block and delta among `seen`.
+fn output_texts(seen: &[AiEvent]) -> String {
+    seen.iter()
+        .filter_map(|e| match e {
+            AiEvent::MessageOutput { text, .. } | AiEvent::MessageDelta { text, .. } => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn output_with(s: &'static str) -> impl FnMut(&AiEvent) -> bool {
+    move |e| matches!(e, AiEvent::MessageOutput { text, .. } if text.contains(s))
+}
+
+/// A snapshot with a row that shows `s`: the actor has taken the output in (at the room time of
+/// then), so the clock may be moved on.
+fn snapshot_with(s: &'static str) -> impl FnMut(&AiEvent) -> bool {
+    move |e| matches!(e, AiEvent::ScreenSnapshot { rows, .. } if rows.iter().any(|r| r.text.contains(s)))
+}
+
+/// Review (6) and S8: a secret is written as is, and the rows the child changes after it are
+/// masked (empty) in output blocks, deltas and snapshots, full ones included, until the next
+/// Enter. Its echo never reaches an output event.
 #[tokio::test]
 async fn rows_after_a_secret_are_masked_until_the_next_enter() {
     let r = rig(Readiness::UserConfirm);
@@ -1681,11 +1700,6 @@ async fn rows_after_a_secret_are_masked_until_the_next_enter() {
     next_where(&mut l.rx, delivery_of("s1")).await;
     assert_eq!(l.term.written(), [b"hunter2\r".to_vec()]);
     l.term.output(b"pw: hunter2\r\n");
-    let raw = next_where(&mut l.rx, |e| matches!(e, AiEvent::RawOutput { .. })).await;
-    assert!(
-        matches!(raw, AiEvent::RawOutput { ref text, masked: true, .. } if !text.contains("hunter2")),
-        "{raw:?}"
-    );
     let snap = next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await;
     let AiEvent::ScreenSnapshot { rows, .. } = &snap else {
         unreachable!()
@@ -1699,27 +1713,172 @@ async fn rows_after_a_secret_are_masked_until_the_next_enter() {
     };
     assert_eq!(rows.len(), 40);
     assert!(rows.iter().all(|r| !r.text.contains("hunter2")));
+    // 1.5 s of quiet closes the block: masked, the secret nowhere.
+    r.clock.advance(QUIET_AFTER);
+    l.h.poke();
+    let seen = until(&mut l.rx, |e| matches!(e, AiEvent::MessageOutput { .. })).await;
+    assert!(
+        matches!(
+            seen.last(),
+            Some(AiEvent::MessageOutput { masked: true, .. })
+        ),
+        "{seen:?}"
+    );
+    assert!(!output_texts(&seen).contains("hunter2"));
     // The next Enter ends the masking; the masked row stays masked while it shows the same.
     l.h.send_key("a", "enter").unwrap();
     eventually(|| l.term.written().len() == 2).await;
     l.term.output(b"ok\r\n");
-    let raw = next_where(
-        &mut l.rx,
-        |e| matches!(e, AiEvent::RawOutput { text, .. } if text.contains("ok")),
-    )
-    .await;
-    assert!(matches!(raw, AiEvent::RawOutput { masked: false, .. }));
+    next_where(&mut l.rx, snapshot_with("ok")).await;
+    r.clock.advance(QUIET_AFTER);
+    l.h.poke();
+    let out = next_where(&mut l.rx, output_with("ok")).await;
+    assert!(matches!(out, AiEvent::MessageOutput { masked: false, .. }));
     // A secret with no Enter after it: masked for `SECRET_MASK_FOR` only.
     l.h.send_text("a", "s2", "pw2", true).unwrap();
     next_where(&mut l.rx, delivery_of("s2")).await;
     r.clock.advance(SECRET_MASK_FOR);
     l.term.output(b"later\r\n");
-    let raw = next_where(
+    next_where(&mut l.rx, snapshot_with("later")).await;
+    r.clock.advance(QUIET_AFTER);
+    l.h.poke();
+    let out = next_where(&mut l.rx, output_with("later")).await;
+    assert!(matches!(out, AiEvent::MessageOutput { masked: false, .. }));
+}
+
+/// S8: output becomes deltas and closed blocks; the echo of a (non-secret) message is left out,
+/// what the CLI said before a message is closed before it, and a prompt candidate is reported
+/// once (stale when it leaves the screen), never answered.
+#[tokio::test]
+async fn output_blocks_echo_and_prompt_candidates() {
+    // `message.user` exists only when input is recorded (S7): the daemon's way.
+    let r = rig_recorded(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    l.term.output(b"intro line\r\n");
+    // The actor has the output (its snapshot) before the message comes.
+    next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await;
+    l.h.text("a", "m1", "hello there").unwrap();
+    let seen = until(&mut l.rx, |e| matches!(e, AiEvent::MessageUser { .. })).await;
+    // Closed before `message.user` (the last of `seen`).
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, AiEvent::MessageOutput { text, .. } if text == "intro line")),
+        "{seen:?}"
+    );
+    l.h.input_recorded("m1");
+    next_where(&mut l.rx, delivery_of("m1")).await;
+    // The child echoes the input, answers and shows a prompt.
+    l.term.output(b"> hello there\r\nanswer one\r\n> ");
+    let out = next_where(&mut l.rx, |e| matches!(e, AiEvent::MessageOutput { .. })).await;
+    let AiEvent::MessageOutput {
+        text,
+        truncated,
+        screen,
+        generation,
+        ..
+    } = &out
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (text.as_str(), *truncated, *screen, *generation),
+        ("answer one", false, false, 1)
+    );
+    // A yes/no prompt, seen after 500 ms of quiet; reported once. (The clock moves past the
+    // snapshot throttle first, and the one still held back goes out, so the next snapshot shows
+    // when the actor has the output.)
+    r.clock.advance(SNAPSHOT_EVERY);
+    l.h.poke();
+    next_where(&mut l.rx, snapshot_with("answer one")).await;
+    r.clock.advance(SNAPSHOT_EVERY);
+    l.term.output(b"Overwrite file? [y/N] ");
+    next_where(&mut l.rx, snapshot_with("Overwrite")).await;
+    r.clock.advance(DETECT_SETTLE);
+    l.h.poke();
+    let det = next_where(&mut l.rx, |e| {
+        matches!(e, AiEvent::InteractionDetected { .. })
+    })
+    .await;
+    let AiEvent::InteractionDetected {
+        request_id,
+        kind,
+        options,
+        screen_digest,
+        session_id,
+        ..
+    } = &det
+    else {
+        unreachable!()
+    };
+    assert_eq!(*kind, "yes_no");
+    assert!(session_id.is_some());
+    assert!(screen_digest.starts_with("sha256:"));
+    assert_eq!(
+        options.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(),
+        ["yes", "no"]
+    );
+    r.clock.advance(DETECT_SETTLE);
+    l.h.poke();
+    let again = drain_for(&mut l.rx, Duration::from_millis(100)).await;
+    assert!(
+        again
+            .iter()
+            .all(|e| !matches!(e, AiEvent::InteractionDetected { .. })),
+        "{again:?}"
+    );
+    // Nothing was written because of it.
+    assert_eq!(l.term.written().len(), 1);
+    // It leaves the screen: stale.
+    l.term.output(b"\r\x1b[2Kdone\r\n");
+    next_where(&mut l.rx, snapshot_with("done")).await;
+    r.clock.advance(DETECT_SETTLE);
+    l.h.poke();
+    let id = request_id.clone();
+    next_where(
         &mut l.rx,
-        |e| matches!(e, AiEvent::RawOutput { text, .. } if text.contains("later")),
+        |e| matches!(e, AiEvent::InteractionStale { request_id, .. } if *request_id == id),
     )
     .await;
-    assert!(matches!(raw, AiEvent::RawOutput { masked: false, .. }));
+}
+
+/// S8: past the room's output limit a block is not stored: `OutputGap` with its bytes, and the
+/// next stored block is `truncated`.
+#[tokio::test]
+async fn output_over_the_limit_is_a_gap() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    // Many small blocks at one instant (each closed by a prompt): more than the burst.
+    let mut stored = 0;
+    let mut dropped = 0;
+    for i in 0..(OUTPUTS_BURST + 3) {
+        l.term.output(format!("block {i}\r\n> ").as_bytes());
+        match next_where(&mut l.rx, |e| {
+            matches!(e, AiEvent::MessageOutput { .. } | AiEvent::OutputGap { .. })
+        })
+        .await
+        {
+            AiEvent::MessageOutput { .. } => stored += 1,
+            AiEvent::OutputGap { dropped_bytes, .. } => {
+                assert!(dropped_bytes > 0);
+                dropped += 1;
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!((stored, dropped), (OUTPUTS_BURST, 3));
+    r.clock.advance(Duration::from_secs(5));
+    l.term.output(b"after\r\n> ");
+    let out = next_where(&mut l.rx, output_with("after")).await;
+    assert!(
+        matches!(
+            out,
+            AiEvent::MessageOutput {
+                truncated: true,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
 }
 
 /// Review (7): a first start that fails after its room was deleted and registered again under
