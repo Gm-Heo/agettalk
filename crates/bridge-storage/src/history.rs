@@ -27,8 +27,10 @@
 //!   that are queued together go into one commit, at most [`GROUP_COMMIT_MAX`]; the worker never
 //!   waits for more (so no event waits longer than one commit, well within 50 ms). A failed
 //!   commit returns the error to every caller of the batch and uses up no sequence number (fail
-//!   closed). If it is not certain that nothing was written, the history stops for good:
-//!   [`HistoryError::Unknown`], then [`HistoryError::Stopped`].
+//!   closed). Only a failure **before** the commit is called (the rows, the trim, the metadata)
+//!   is [`HistoryError::NotSaved`]. If `commit` itself fails, or it is not certain that nothing
+//!   was written, the history stops for good: [`HistoryError::Unknown`], then
+//!   [`HistoryError::Stopped`].
 //! * **Sequence**: one counter for all rooms. It starts after the largest of `max(seq)`,
 //!   `lastSeq` and the checkpoint, and never goes back, also not across a new file or epoch.
 //! * **Rollback (T53, §5.3)**: the caller keeps a [`HistoryCheckpoint`] in the store
@@ -36,6 +38,19 @@
 //!   with another epoch, or one that ends before the checkpoint, gets a new epoch
 //!   ([`OpenReport::rolled_back`]): clients then take a snapshot. A missing or damaged file is
 //!   created anew, also with a new epoch, and the reason is reported. The store is not affected.
+//!   A damaged file is not deleted: it is renamed to `history.db.damaged` (its `-wal` to
+//!   `history.db.damaged-wal`), **one generation** kept, an older one overwritten. If the rename
+//!   fails the file stays and the open fails (fail closed). Both names are plain private files,
+//!   which the store's start-up check of the data directory accepts like any other file of the
+//!   owner with mode 0600.
+//! * **Checkpoint duty**: [`OpenReport::needs_checkpoint`] says to save [`History::checkpoint`] in
+//!   the store right after the open; after that call [`History::checkpoint_due`] now and then and
+//!   save what it returns, then tell [`History::checkpoint_saved`]. Save it at a normal stop too.
+//!   A save that the store refuses with "must not go backwards" means that the store already has
+//!   a newer value: count it as saved.
+//! * **Deleting a room**: the history does not follow the room records. When a room is deleted,
+//!   the caller must also call [`History::clear_room`] for it (and append `room.deleted` if it
+//!   wants that event); until then its events stay in the file and in [`History::range`].
 //! * **Retention (AI-D7)**: per room [`MAX_ROOM_EVENTS`] events and [`MAX_ROOM_BYTES`], in all
 //!   [`MAX_TOTAL_BYTES`] (sealed body bytes, not the file size). The oldest go first, in the
 //!   commit that went over; `room_trim` or `oldestSeq` say what is gone.
@@ -44,8 +59,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bridge_security::rng::random_bytes;
 use ring::hkdf;
@@ -61,6 +76,12 @@ use crate::seal::{KEY_LEN, STORE_ID_LEN, SealError, Sealer};
 pub const HISTORY_FILE: &str = "history.db";
 /// What SQLite may keep next to it.
 const SIDE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
+/// What a damaged `history.db` and its `-wal` are renamed to (appended to the file name).
+pub const DAMAGED: &str = ".damaged";
+pub const DAMAGED_WAL: &str = ".damaged-wal";
+/// An event every this many sequence numbers past the saved checkpoint makes
+/// [`History::checkpoint_due`] answer (§5.3).
+pub const CHECKPOINT_EVERY: u64 = 4096;
 
 /// Events kept per room; the oldest go first.
 pub const MAX_ROOM_EVENTS: u64 = 20_000;
@@ -279,8 +300,10 @@ pub enum NewEpochReason {
     /// No file, but a checkpoint: it was removed.
     Missing,
     /// The file could not be read as a history of this store (damaged, truncated, another key,
-    /// a modified `meta` row). It was removed and created anew.
-    Damaged(String),
+    /// a modified `meta` row). It was set aside and a new one created. `kept` says that the old
+    /// file is now `history.db.damaged` (always, when this is reported: a failed rename fails the
+    /// open instead).
+    Damaged { why: String, kept: bool },
     /// The file has another epoch than the checkpoint.
     EpochMismatch,
     /// The file ends before the checkpoint: an older copy was put back.
@@ -293,7 +316,7 @@ impl NewEpochReason {
         match self {
             Self::Created => "created",
             Self::Missing => "missing",
-            Self::Damaged(_) => "damaged",
+            Self::Damaged { .. } => "damaged",
             Self::EpochMismatch => "epoch_mismatch",
             Self::Behind { .. } => "behind",
         }
@@ -313,10 +336,14 @@ pub struct OpenReport {
     pub last_seq: u64,
     /// See [`History::oldest_seq`].
     pub oldest_seq: u64,
+    /// Save [`History::checkpoint`] in the store now: there is no saved checkpoint, or it has
+    /// another epoch, or a new epoch was made (also for [`NewEpochReason::Created`], so that a
+    /// start that was cut off while a lost file was made anew cannot look like a first start).
+    pub needs_checkpoint: bool,
 }
 
-/// Why [`History::open`] failed. Nothing was removed, except after [`NewEpochReason::Damaged`]
-/// for [`Self::Database`] and [`Self::Remove`].
+/// Why [`History::open`] failed. Nothing was removed or renamed, except after
+/// [`NewEpochReason::Damaged`] for [`Self::Database`] and [`Self::Remove`].
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryOpenError {
     #[error("the data directory must be an absolute path: {0}")]
@@ -337,6 +364,12 @@ pub enum HistoryOpenError {
     Database(String),
     #[error("cannot remove the damaged conversation history '{path}': {source}")]
     Remove { path: PathBuf, source: io::Error },
+    /// The damaged file could not be set aside (renamed), so it was left where it is.
+    #[error("cannot set aside the damaged conversation history '{path}': {source}")]
+    SetAside { path: PathBuf, source: io::Error },
+    /// The empty private file for a new history could not be made.
+    #[error("cannot create the conversation history file '{path}': {source}")]
+    CreateFile { path: PathBuf, source: io::Error },
     #[error("the conversation history is not supported on this platform")]
     Unsupported,
     #[error("the history worker could not start")]
@@ -442,6 +475,10 @@ pub struct RangeFrame {
     /// Every event up to here was looked at. Ask again with this as `after_seq` unless `done`.
     pub scanned_to: u64,
     pub done: bool,
+    /// `after_seq` is **larger than the last sequence**: this client has seen more than this
+    /// history has (it was rolled back or replaced). The frame is empty and `done`, but it is not
+    /// "nothing new": the caller must answer with a snapshot instead.
+    pub ahead: bool,
 }
 
 /// Points at which tests can make a history write fail.
@@ -449,6 +486,8 @@ pub struct RangeFrame {
 pub enum HistoryFault {
     /// Every row of the commit was written, the transaction was not committed.
     BeforeCommit,
+    /// `commit` itself failed (nothing is written in the test, but the history cannot know).
+    AtCommit,
     /// Committed, but reported as failed.
     AfterCommit,
 }
@@ -695,6 +734,15 @@ impl Facts {
             .unwrap_or(0)
             .max(self.oldest_seq)
     }
+
+    /// See [`History::replay_complete`]. The global floor is part of every `room_oldest`; it is
+    /// checked on its own too, so that an empty `rooms` still sees it.
+    fn replay_complete(&self, after_seq: u64, rooms: &HashSet<String>) -> bool {
+        let next = after_seq.saturating_add(1);
+        after_seq <= self.last_seq
+            && next >= self.oldest_seq
+            && rooms.iter().all(|r| next >= self.room_oldest(r))
+    }
 }
 
 /// Read and check everything except the event bodies (those are checked when read).
@@ -839,6 +887,58 @@ fn remove_files(path: &Path, with_main: bool) -> Result<(), HistoryOpenError> {
     Ok(())
 }
 
+/// Set a damaged history aside instead of deleting it: `history.db` becomes `history.db.damaged`
+/// and its `-wal` `history.db.damaged-wal`, replacing what an earlier damage left there (one
+/// generation is kept). Regular files only. If a rename fails the files stay where they are as
+/// far as possible (the `-wal` is put back) and the error is returned.
+fn keep_damaged(path: &Path) -> Result<(), HistoryOpenError> {
+    let (kept, kept_wal) = (side_file(path, DAMAGED), side_file(path, DAMAGED_WAL));
+    let wal = side_file(path, "-wal");
+    let set_aside = |path: &Path, source: io::Error| HistoryOpenError::SetAside {
+        path: path.to_path_buf(),
+        source,
+    };
+    // What would be replaced must be a plain file too.
+    for p in [&kept, &kept_wal] {
+        is_regular_file(p)?;
+    }
+    let moved_wal = is_regular_file(&wal)?;
+    if moved_wal {
+        crate::fsutil::durable_rename(&wal, &kept_wal, true).map_err(|e| set_aside(&wal, e))?;
+    } else if is_regular_file(&kept_wal)? {
+        // The log of an older damage does not belong to this file.
+        std::fs::remove_file(&kept_wal).map_err(|source| HistoryOpenError::Remove {
+            path: kept_wal.clone(),
+            source,
+        })?;
+    }
+    if let Err(e) = crate::fsutil::durable_rename(path, &kept, true) {
+        if moved_wal {
+            let _ = crate::fsutil::durable_rename(&kept_wal, &wal, true);
+        }
+        return Err(set_aside(path, e));
+    }
+    Ok(())
+}
+
+/// Unix: make the empty file of a new history first, with the same call as every other file of
+/// the store (`create_new`, mode 0600 whatever the umask, then the folder is flushed). SQLite
+/// gives its `-wal` and `-journal` the mode of the main file, so none of them is looser than the
+/// store's start-up check allows. Fails if the name exists in any form.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn precreate(path: &Path) -> Result<(), HistoryOpenError> {
+    crate::fsutil::write_new(path, b"").map_err(|source| HistoryOpenError::CreateFile {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Windows: the file inherits the protected ACL of the data directory; SQLite creates it.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn precreate(_path: &Path) -> Result<(), HistoryOpenError> {
+    Ok(())
+}
+
 #[cfg(windows)]
 fn check_dir(dir: &Path) -> Result<(), HistoryOpenError> {
     crate::acl::CheckedDir::prepare(dir)
@@ -867,14 +967,43 @@ fn open_error(e: DbError) -> HistoryOpenError {
 
 // ------------------------------------------------------------------ the worker's state
 
+/// What [`History::checkpoint_due`] reads without asking the worker: the worker publishes the
+/// epoch and the last committed sequence after every request, and the caller says what it saved.
+#[derive(Debug, Default)]
+struct Progress {
+    epoch: Option<HistoryEpoch>,
+    last_seq: u64,
+    /// The newest checkpoint known to be saved in the store.
+    saved: Option<HistoryCheckpoint>,
+}
+
+type SharedProgress = Arc<Mutex<Progress>>;
+
+fn lock_progress(shared: &SharedProgress) -> MutexGuard<'_, Progress> {
+    // Plain numbers: whatever a panicking holder left is still a valid value.
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct Db {
     conn: Connection,
     sealer: Sealer,
     facts: Facts,
     limits: Limits,
     fault: Fault,
+    progress: SharedProgress,
     /// Set when it is not certain what is on disk. Nothing is written after it.
     stopped: Option<String>,
+}
+
+/// How a write of the worker failed.
+enum WriteFailure {
+    /// Before `commit` was called: the transaction was dropped, so the file may still be
+    /// checked for being unchanged ([`Db::settle`]).
+    Before(String),
+    /// `commit` itself failed: it is never certain what is on disk.
+    Commit(String),
+    /// After a commit that returned `Ok` (a test fault reports it as failed).
+    After(String),
 }
 
 /// One queued append.
@@ -884,7 +1013,10 @@ struct Pending {
 }
 
 impl Db {
-    fn open(opts: &HistoryOptions) -> Result<(Self, OpenReport), HistoryOpenError> {
+    fn open(
+        opts: &HistoryOptions,
+        progress: SharedProgress,
+    ) -> Result<(Self, OpenReport), HistoryOpenError> {
         let dir = &opts.data_dir;
         if !dir.is_absolute() {
             return Err(HistoryOpenError::NotAbsolute(dir.clone()));
@@ -907,8 +1039,9 @@ impl Db {
                 Ok(found) => existing = Some(found),
                 // Only a certain fault of the file's content. The connection is closed by now.
                 Err(DbError::Corrupt(why)) => {
-                    remove_files(&path, true)?;
-                    reason = Some(NewEpochReason::Damaged(why));
+                    // Set aside, not deleted (one generation); if that fails, nothing changes.
+                    keep_damaged(&path)?;
+                    reason = Some(NewEpochReason::Damaged { why, kept: true });
                 }
                 Err(e) => return Err(open_error(e)),
             }
@@ -924,6 +1057,7 @@ impl Db {
                     NewEpochReason::Created
                 });
                 let floor = cp.map_or(0, |c| c.seq);
+                precreate(&path)?;
                 let conn = create(&path, &opts.key, &sealer, floor).map_err(open_error)?;
                 let facts = read_facts(&conn, &sealer).map_err(open_error)?;
                 (conn, facts, false)
@@ -935,6 +1069,7 @@ impl Db {
             facts,
             limits: opts.limits,
             fault: opts.fault(),
+            progress,
             stopped: None,
         };
         if accepted && let Some(cp) = cp {
@@ -950,16 +1085,29 @@ impl Db {
                 db.new_epoch(cp.seq).map_err(open_error)?;
             }
         }
+        // A checkpoint of this epoch is the only one that counts as saved. Any new epoch (a new
+        // file included) and any other state asks for a save right away.
+        let saved = cp.filter(|c| reason.is_none() && c.epoch == db.facts.epoch);
         let report = OpenReport {
             epoch: db.facts.epoch,
             rolled_back: reason
                 .as_ref()
                 .is_some_and(|r| *r != NewEpochReason::Created),
+            needs_checkpoint: saved.is_none(),
             reason,
             last_seq: db.facts.last_seq,
             oldest_seq: db.facts.oldest_seq,
         };
+        lock_progress(&db.progress).saved = saved;
+        db.publish();
         Ok((db, report))
+    }
+
+    /// Tell [`History::checkpoint_due`] where the history is.
+    fn publish(&self) {
+        let mut p = lock_progress(&self.progress);
+        p.epoch = Some(self.facts.epoch);
+        p.last_seq = self.facts.last_seq;
     }
 
     /// A new epoch. The sequence goes on after the checkpoint, and a replay from before it is
@@ -1009,9 +1157,23 @@ impl Db {
         }
     }
 
+    /// After a failed `commit`: whatever is on disk, nothing more is written. The facts are read
+    /// again if the file can be read, so that reads are right, but the answer is always
+    /// [`HistoryError::Unknown`].
+    fn stop(&mut self, why: String) -> HistoryError {
+        if let Ok(found) = read_facts(&self.conn, &self.sealer) {
+            self.facts = found;
+        }
+        self.stopped = Some(why.clone());
+        HistoryError::Unknown(why)
+    }
+
     fn append_batch(&mut self, batch: Vec<Pending>) {
         let events: Vec<&NewEvent> = batch.iter().map(|p| &p.event).collect();
-        match self.try_append(&events) {
+        let result = self.try_append(&events);
+        // Before anyone is told: a caller that got its sequence sees it in `checkpoint_due`.
+        self.publish();
+        match result {
             Ok(first) => {
                 for (seq, p) in (first..).zip(batch) {
                     let _ = p.reply.send(Ok(seq));
@@ -1054,14 +1216,15 @@ impl Db {
         .and_then(|()| {
             self.fault
                 .at(HistoryFault::AfterCommit)
-                .map_err(|e| e.to_string())
+                .map_err(|e| WriteFailure::After(e.to_string()))
         });
         match written {
             Ok(()) => {
                 self.facts = next;
                 Ok(first)
             }
-            Err(why) => Err(self.settle(why)),
+            Err(WriteFailure::Before(why) | WriteFailure::After(why)) => Err(self.settle(why)),
+            Err(WriteFailure::Commit(why)) => Err(self.stop(why)),
         }
     }
 
@@ -1072,8 +1235,8 @@ impl Db {
         }
         let floor = self.facts.last_seq + 1;
         let fault = self.fault.clone();
-        let written = (|| -> Result<(), String> {
-            let s = |e: DbError| e.to_string();
+        let written = (|| -> Result<(), WriteFailure> {
+            let s = |e: DbError| WriteFailure::Before(e.to_string());
             let tx = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1083,15 +1246,12 @@ impl Db {
             set_floor(&tx, room_id, floor).map_err(s)?;
             tx.execute_batch("PRAGMA incremental_vacuum;")
                 .map_err(|e| s(e.into()))?;
-            fault
-                .at(HistoryFault::BeforeCommit)
-                .map_err(|e| e.to_string())?;
-            tx.commit().map_err(|e| s(e.into()))
+            commit(tx, &fault)
         })()
         .and_then(|()| {
             fault
                 .at(HistoryFault::AfterCommit)
-                .map_err(|e| e.to_string())
+                .map_err(|e| WriteFailure::After(e.to_string()))
         });
         match written {
             Ok(()) => {
@@ -1101,18 +1261,21 @@ impl Db {
                 self.facts.floors.insert(room_id.to_string(), floor);
                 Ok(floor)
             }
-            Err(why) => match read_facts(&self.conn, &self.sealer) {
-                Ok(found) if found == self.facts => Err(HistoryError::NotSaved(why)),
-                // Removing it twice is the same: say so if that is what the file shows.
-                Ok(found)
-                    if !found.rooms.contains_key(room_id)
-                        && found.floors.get(room_id) == Some(&floor) =>
-                {
-                    self.facts = found;
-                    Ok(floor)
+            Err(WriteFailure::Commit(why)) => Err(self.stop(why)),
+            Err(WriteFailure::Before(why) | WriteFailure::After(why)) => {
+                match read_facts(&self.conn, &self.sealer) {
+                    Ok(found) if found == self.facts => Err(HistoryError::NotSaved(why)),
+                    // Removing it twice is the same: say so if that is what the file shows.
+                    Ok(found)
+                        if !found.rooms.contains_key(room_id)
+                            && found.floors.get(room_id) == Some(&floor) =>
+                    {
+                        self.facts = found;
+                        Ok(floor)
+                    }
+                    _ => Err(self.settle(why)),
                 }
-                _ => Err(self.settle(why)),
-            },
+            }
         }
     }
 
@@ -1162,6 +1325,8 @@ impl Db {
                 events: Vec::new(),
                 scanned_to: after_seq.max(up_to),
                 done: true,
+                // Not an empty answer: the client is ahead of this history.
+                ahead: after_seq > self.facts.last_seq,
             });
         }
         let clamp = |s: u64| i64::try_from(s).unwrap_or(i64::MAX);
@@ -1195,6 +1360,7 @@ impl Db {
                         events,
                         scanned_to,
                         done: false,
+                        ahead: false,
                     });
                 }
                 bytes += e.frame_size();
@@ -1210,6 +1376,7 @@ impl Db {
             events,
             scanned_to,
             done: scanned_to >= up_to,
+            ahead: false,
         })
     }
 }
@@ -1232,9 +1399,9 @@ fn write_batch(
     next: &mut Facts,
     limits: Limits,
     fault: &Fault,
-) -> Result<(), String> {
-    let s = |e: DbError| e.to_string();
-    let sq = |e: rusqlite::Error| DbError::from(e).to_string();
+) -> Result<(), WriteFailure> {
+    let s = |e: DbError| WriteFailure::Before(e.to_string());
+    let sq = |e: rusqlite::Error| WriteFailure::Before(DbError::from(e).to_string());
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sq)?;
@@ -1263,10 +1430,20 @@ fn write_batch(
     if trimmed {
         tx.execute_batch("PRAGMA incremental_vacuum;").map_err(sq)?;
     }
+    commit(tx, fault)
+}
+
+/// The last step of a write. Only a failure up to the hooks leaves the transaction to be rolled
+/// back with a certain result; a failure of `commit` itself never does (L1).
+fn commit(tx: rusqlite::Transaction<'_>, fault: &Fault) -> Result<(), WriteFailure> {
     fault
         .at(HistoryFault::BeforeCommit)
-        .map_err(|e| e.to_string())?;
-    tx.commit().map_err(sq)
+        .map_err(|e| WriteFailure::Before(e.to_string()))?;
+    fault
+        .at(HistoryFault::AtCommit)
+        .map_err(|e| WriteFailure::Commit(e.to_string()))?;
+    tx.commit()
+        .map_err(|e| WriteFailure::Commit(DbError::from(e).to_string()))
 }
 
 /// Delete the oldest events of each touched room over its limits, then the oldest of all while
@@ -1419,7 +1596,10 @@ fn serve(mut db: Db, mut rx: mpsc::Receiver<Msg>) {
                 }
                 db.append_batch(batch);
             }
-            Msg::Run(job) => job(&mut db),
+            Msg::Run(job) => {
+                job(&mut db);
+                db.publish();
+            }
             // Refuse new requests, finish the accepted ones.
             Msg::Close => rx.close(),
         }
@@ -1435,6 +1615,7 @@ pub struct History {
     tx: mpsc::Sender<Msg>,
     closing: Arc<AtomicBool>,
     ended: watch::Receiver<Option<WorkerEnd>>,
+    progress: SharedProgress,
 }
 
 impl fmt::Debug for History {
@@ -1457,8 +1638,10 @@ impl History {
     pub async fn open_with(opts: HistoryOptions) -> Result<(Self, OpenReport), HistoryOpenError> {
         let (tx, rx) = mpsc::channel::<Msg>(QUEUE);
         let (opened_tx, opened_rx) = oneshot::channel();
+        let shared = SharedProgress::default();
+        let worker_progress = shared.clone();
         let ended = spawn(move || {
-            let db = match Db::open(&opts) {
+            let db = match Db::open(&opts, worker_progress) {
                 Ok((db, report)) => {
                     if opened_tx.send(Ok(report)).is_err() {
                         return;
@@ -1479,6 +1662,7 @@ impl History {
                 Self {
                     tx,
                     closing: Arc::default(),
+                    progress: shared,
                     ended,
                 },
                 report,
@@ -1534,6 +1718,10 @@ impl History {
 
     /// Delete every event of a room (H3). Returns the room's new first sequence; the caller then
     /// appends `room.history_cleared`.
+    ///
+    /// **Also the way to delete a room's history when the room itself is deleted**: the history
+    /// does not follow the room records, so the caller must call this separately (and, if the
+    /// room is gone for good, may then append `room.deleted`). Without it the events stay.
     pub async fn clear_room(&self, room_id: &str) -> Result<u64, HistoryError> {
         if !room_id_ok(room_id) {
             return Err(HistoryError::Refused("malformed room id"));
@@ -1576,6 +1764,11 @@ impl History {
     /// One replay frame: the events with `after_seq < seq <= up_to_seq` of the rooms in `rooms`
     /// only (those the device may `view` now), in order, at most [`MAX_FRAME_BYTES`]. Call again
     /// from `scanned_to` until `done`.
+    ///
+    /// **If `after_seq` is larger than the last sequence, this is not an empty `done` answer:
+    /// the frame has [`RangeFrame::ahead`] set, and the caller must handle the request as a
+    /// snapshot.** (`after_seq == last_seq` is the normal "nothing new".) Whether a replay is
+    /// complete at all, with the floors of the rooms, is [`Self::replay_complete`].
     pub async fn range(
         &self,
         after_seq: u64,
@@ -1587,8 +1780,11 @@ impl History {
     }
 
     /// The smallest sequence S such that every event with a sequence of S or more is still kept
-    /// (apart from what [`Self::room_oldest_seq`] says about one room). A replay after `A` is
-    /// complete only if `A + 1 >= S`; otherwise send a snapshot.
+    /// (apart from what [`Self::room_oldest_seq`] says about one room). A replay after `A` has
+    /// lost nothing only if `A + 1 >= S` **and** `A + 1 >= `[`Self::room_oldest_seq`] of every
+    /// room that is replayed: the floor of a room can be higher than `S` (it was trimmed or
+    /// cleared on its own). Use [`Self::replay_complete`], which checks both; otherwise send a
+    /// snapshot.
     pub async fn oldest_seq(&self) -> Result<u64, HistoryError> {
         self.run(|db| Ok(db.facts.oldest_seq)).await
     }
@@ -1599,9 +1795,56 @@ impl History {
         self.run(move |db| Ok(db.facts.room_oldest(&room))).await
     }
 
-    /// The epoch and the last committed sequence, to save in the store.
+    /// Whether a replay of `rooms` after `after_seq` loses nothing: `after_seq + 1` reaches the
+    /// global [`Self::oldest_seq`] **and** the [`Self::room_oldest_seq`] of each room in `rooms`
+    /// (a room's own floor can be above the global one, so the global one alone is not enough),
+    /// and `after_seq` is not beyond the last sequence ([`RangeFrame::ahead`]). `false` means:
+    /// send a snapshot. It is also `false` if the history cannot answer (closed, stopped): a
+    /// snapshot is always the safe choice.
+    pub async fn replay_complete(&self, after_seq: u64, rooms: &HashSet<String>) -> bool {
+        let rooms = rooms.clone();
+        self.run(move |db| Ok(db.facts.replay_complete(after_seq, &rooms)))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// The epoch and the last committed sequence, to save in the store. Save it right after
+    /// [`Self::open`] when [`OpenReport::needs_checkpoint`] is set, every [`CHECKPOINT_EVERY`]
+    /// events ([`Self::checkpoint_due`]) and at a normal stop; then call
+    /// [`Self::checkpoint_saved`]. If the store refuses it because it must not go backwards, the
+    /// store already holds a newer one: count it as saved and go on.
     pub async fn checkpoint(&self) -> Result<HistoryCheckpoint, HistoryError> {
         self.run(|db| Ok(db.checkpoint())).await
+    }
+
+    /// For a caller that looks every now and then: the checkpoint to save now, or `None`. It is
+    /// due if none is known to be saved for this epoch (see [`OpenReport::needs_checkpoint`]), or
+    /// the history is [`CHECKPOINT_EVERY`] or more events past the saved one. It keeps answering
+    /// until [`Self::checkpoint_saved`] is told that it was saved. Does not wait for the worker.
+    pub fn checkpoint_due(&self) -> Option<HistoryCheckpoint> {
+        let p = lock_progress(&self.progress);
+        let epoch = p.epoch?;
+        let due = match p.saved {
+            Some(s) => s.epoch != epoch || p.last_seq.saturating_sub(s.seq) >= CHECKPOINT_EVERY,
+            None => true,
+        };
+        due.then_some(HistoryCheckpoint {
+            epoch,
+            seq: p.last_seq,
+        })
+    }
+
+    /// Tell [`Self::checkpoint_due`] that `checkpoint` is saved in the store (or that the store
+    /// already holds a newer one). An older one than the one known is ignored.
+    pub fn checkpoint_saved(&self, checkpoint: HistoryCheckpoint) {
+        let mut p = lock_progress(&self.progress);
+        let newer = match p.saved {
+            Some(s) if s.epoch == checkpoint.epoch => checkpoint.seq > s.seq,
+            _ => true,
+        };
+        if newer {
+            p.saved = Some(checkpoint);
+        }
     }
 
     /// Finish accepted requests and close the file. Returns once the worker's thread has ended;

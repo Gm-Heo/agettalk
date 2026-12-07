@@ -2393,7 +2393,7 @@ fn exec_profiles_round_trip_and_refuse_what_they_must() {
     let mismatch = || {
         note(
             AuditEvent::ExecIdentityMismatch,
-            "profile=exec-2 reasons=file_hash,canonical_path",
+            "profile=exec-2 reason=file_hash reason=canonical_path",
         )
     };
     let needs = ExecStateRecord::NeedsReapproval;
@@ -2553,6 +2553,102 @@ fn exec_profiles_are_sealed_and_covered_by_the_root() {
     copy_dir(&copy, &d.0);
     let (_, l) = open(&d.0);
     assert_eq!(l.exec_profiles["exec-1"].state, ExecStateRecord::Disabled);
+}
+
+/// M1: an AI event is written only with a `detail` of its grammar, by every way in. The earlier
+/// events keep their free (printable ASCII) detail. A refusal writes nothing.
+#[test]
+fn ai_audit_details_follow_their_grammar() {
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    s.register_device(device("dev-a")).unwrap();
+    save_ai_records(&mut s);
+    let generation = s.current.index.generation;
+    let refused = Err(StoreError::Refused(
+        "audit detail does not fit the form of this event",
+    ));
+    for (event, detail) in [
+        (AuditEvent::AiApproval, "allow rm -rf /x"),
+        (
+            AuditEvent::AiApproval,
+            "request=r option=allow rm -rf /x result=s",
+        ),
+        (AuditEvent::AiApproval, "profile=exec-1"),
+        (AuditEvent::ExecIdentityMismatch, r"path=C:\Tools\codex.exe"),
+        (AuditEvent::ExecIdentityMismatch, "path=/usr/bin/codex"),
+        (AuditEvent::AiRoomStarted, "room=r1 note='x'"),
+        (AuditEvent::LeaseTakeover, "device dev-a took it"),
+        (AuditEvent::AiRoomEnded, "room=r1  code=0"),
+    ] {
+        assert_eq!(s.record_audit(note(event, detail)), refused, "{detail}");
+    }
+    let none = AuditNote {
+        detail: None,
+        ..note(AuditEvent::AiApproval, "")
+    };
+    assert_eq!(s.record_audit(none), refused);
+    // Every other way in is judged the same.
+    let record = ai_room_record("room-x", "exec-1", 0);
+    let ops = || vec![RoomsOp::Put(RoomsRecord::Room(record.clone()))];
+    let bad = note(AuditEvent::AiRoomCreated, "room=room-x cwd=C:/x");
+    assert_eq!(s.save_rooms_audited(ops(), bad), refused);
+    let bad = note(AuditEvent::ExecProfileCreated, "profile=exec-9 class=cli x");
+    assert_eq!(s.create_exec_profile(exec_record("exec-9"), bad), refused);
+    assert_eq!(s.current.index.generation, generation, "nothing written");
+    assert!(!s.exec_profiles().contains_key("exec-9"));
+
+    let ok = [
+        (
+            AuditEvent::AiApproval,
+            "request=req-1 option=opt_2 result=sent",
+        ),
+        (AuditEvent::LeaseTakeover, "room=room-ai from=dev-b"),
+        (
+            AuditEvent::AiRoomStarted,
+            "room=room-ai generation=1 resume=0",
+        ),
+    ];
+    for (event, detail) in ok {
+        s.record_audit(note(event, detail)).unwrap();
+    }
+    // Earlier events are not touched by the grammar.
+    s.record_audit(note(AuditEvent::RemoteDenied, "bad signature 'x' /a/b"))
+        .unwrap();
+    let entry = s.audit_log(1).unwrap().pop().unwrap();
+    assert_eq!(entry.detail.as_deref(), Some("bad signature 'x' /a/b"));
+}
+
+/// L9: a room that names an id as its profile blocks an execution profile of that id, and a
+/// store with one id in both kinds of profile does not open.
+#[test]
+fn an_exec_profile_id_a_room_already_uses_is_refused() {
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    s.register_device(device("dev-a")).unwrap();
+    // An SSH/DB room whose profile is not (yet) registered.
+    s.save_rooms(vec![RoomsOp::Put(RoomsRecord::Room(RoomRecord {
+        profile_id: "exec-late".into(),
+        ..room_record()
+    }))])
+    .unwrap();
+    let generation = s.current.index.generation;
+    let created = note(
+        AuditEvent::ExecProfileCreated,
+        "profile=exec-late class=cli",
+    );
+    assert_eq!(
+        s.create_exec_profile(exec_record("exec-late"), created),
+        Err(StoreError::Refused("the profile id is already in use"))
+    );
+    assert_eq!(s.current.index.generation, generation, "nothing written");
+    assert!(s.exec_profiles().is_empty());
+    // Another id is fine.
+    let created = note(AuditEvent::ExecProfileCreated, "profile=exec-1 class=cli");
+    s.create_exec_profile(exec_record("exec-1"), created)
+        .unwrap();
+    drop(s);
+    let (_, l) = open(&d.0);
+    assert_eq!(l.exec_profiles.len(), 1);
 }
 
 // ------------------------------------------------------------------ audit log

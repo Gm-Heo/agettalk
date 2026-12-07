@@ -371,7 +371,7 @@ async fn a_damaged_file_is_created_anew_with_a_new_epoch() {
         let (h, rep) = d.open(Some(cp)).await;
         assert!(rep.rolled_back, "{what}");
         assert!(
-            matches!(rep.reason, Some(NewEpochReason::Damaged(_))),
+            matches!(rep.reason, Some(NewEpochReason::Damaged { .. })),
             "{what}: {:?}",
             rep.reason
         );
@@ -391,7 +391,7 @@ async fn another_key_cannot_read_the_file_which_is_replaced() {
     let other = HistoryKey::derive(&[8; KEY_LEN], [1; STORE_ID_LEN]).unwrap();
     let (h, rep) = History::open(d.data.clone(), other, None).await.unwrap();
     assert!(rep.rolled_back);
-    assert!(matches!(rep.reason, Some(NewEpochReason::Damaged(_))));
+    assert!(matches!(rep.reason, Some(NewEpochReason::Damaged { .. })));
     assert_eq!(
         rep.reason.as_ref().map(NewEpochReason::code),
         Some("damaged")
@@ -766,10 +766,19 @@ async fn pages_recent_and_ranges_keep_their_bounds() {
         (seqs(&f.events), f.scanned_to, f.done),
         (vec![11, 12, 13], 13, true)
     );
-    for (after, up_to) in [(5, 5), (13, 20), (20, 30), (7, 3)] {
+    for (after, up_to) in [(5, 5), (13, 20), (7, 3)] {
         let f = h.range(after, up_to, rooms(&["room-a"])).await.unwrap();
         assert!(f.events.is_empty() && f.done, "{after}..{up_to}");
+        assert!(!f.ahead, "{after}..{up_to}: nothing new, not ahead");
     }
+    // M3: a client that is ahead of the history is not told "nothing new".
+    for (after, up_to) in [(14, 20), (20, 30), (u64::MAX, u64::MAX), (14, 3)] {
+        let f = h.range(after, up_to, rooms(&["room-a"])).await.unwrap();
+        assert!(f.events.is_empty() && f.done, "{after}..{up_to}");
+        assert!(f.ahead, "{after}..{up_to}");
+    }
+    let f = h.range(0, 13, rooms(&["room-a"])).await.unwrap();
+    assert!(!f.ahead);
     h.close().await.unwrap();
 }
 
@@ -907,4 +916,452 @@ async fn the_store_gives_the_key_and_keeps_the_checkpoint() {
     assert_eq!(h.append(ev("room-a", 2)).await.unwrap(), 2);
     h.close().await.unwrap();
     drop(store);
+}
+
+// ------------------------------------------------------------------ review fixes (H1, M2, M3, L1, L2, L6, L9)
+
+/// H1 (Unix only, run in Docker by the owner): the files of the history are created with mode
+/// 0600 whatever the umask, so the store's start-up check of the data directory accepts them.
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_history_files_are_private_and_the_store_starts_after_them() {
+    use crate::store::{Store, StoreOptions};
+    use std::os::unix::fs::MetadataExt;
+    let mode = |p: &Path| fs::symlink_metadata(p).unwrap().mode() & 0o7777;
+    let root = TestRoot::new();
+    let data = root.data();
+    let opts = || {
+        StoreOptions::new(
+            data.clone(),
+            crate::test_support::protector(),
+            vec![],
+            Version(0, 1, 0),
+            root.record_root(),
+        )
+    };
+    let (store, loaded) = Store::open(opts()).unwrap();
+    let (h, _) = History::open(data.clone(), loaded.history_key.clone(), None)
+        .await
+        .unwrap();
+    append_all(&h, "room-a", 1, 3).await;
+    let file = data.join(HISTORY_FILE);
+    assert_eq!(mode(&file), 0o600);
+    // While it is open, with its log.
+    for side in ["-wal", "-journal"] {
+        let p = side_file(&file, side);
+        if p.exists() {
+            assert_eq!(mode(&p), 0o600, "{side}");
+        }
+    }
+    assert!(
+        side_file(&file, "-wal").exists(),
+        "the log is what is checked"
+    );
+    h.close().await.unwrap();
+    drop(store);
+    // The next start accepts what the history left.
+    let (store, _) = Store::open(opts()).unwrap();
+    drop(store);
+    // A file that is already there is never made again or written through.
+    assert!(crate::fsutil::write_new(&file, b"").is_err());
+}
+
+#[tokio::test]
+async fn needs_checkpoint_says_when_the_store_must_save_one() {
+    let d = Dir::new();
+    let (h, rep) = d.open(None).await;
+    assert_eq!(rep.reason, Some(NewEpochReason::Created));
+    assert!(rep.needs_checkpoint, "first start: none saved yet");
+    append_all(&h, "room-a", 1, 4).await;
+    let cp = h.checkpoint().await.unwrap();
+    h.close().await.unwrap();
+
+    // Saved, same epoch: nothing to do.
+    let (h, rep) = d.open(Some(cp)).await;
+    assert_eq!(rep.reason, None);
+    assert!(!rep.needs_checkpoint);
+    h.close().await.unwrap();
+    // An accepted file with no checkpoint, for example a start that was cut off.
+    let (h, rep) = d.open(None).await;
+    assert_eq!(rep.reason, None);
+    assert!(rep.needs_checkpoint);
+    h.close().await.unwrap();
+    // Another epoch than the saved one.
+    let other = HistoryCheckpoint {
+        epoch: HistoryEpoch::from_bytes([5; 16]),
+        seq: 1,
+    };
+    let (h, rep) = d.open(Some(other)).await;
+    assert_eq!(rep.reason, Some(NewEpochReason::EpochMismatch));
+    assert!(rep.needs_checkpoint);
+    let cp = h.checkpoint().await.unwrap();
+    h.close().await.unwrap();
+    // The file ends before the checkpoint.
+    let ahead = HistoryCheckpoint {
+        seq: cp.seq + 10,
+        ..cp
+    };
+    let (h, rep) = d.open(Some(ahead)).await;
+    assert!(matches!(rep.reason, Some(NewEpochReason::Behind { .. })));
+    assert!(rep.needs_checkpoint);
+    h.close().await.unwrap();
+    // A lost file after a checkpoint, and a lost file without one (M2: a start cut off between
+    // the removal and the first save must not look like a clean first start).
+    let cp = {
+        let (h, rep) = d.open(None).await;
+        let cp = h.checkpoint().await.unwrap();
+        assert!(rep.needs_checkpoint);
+        h.close().await.unwrap();
+        cp
+    };
+    fs::remove_file(d.file()).unwrap();
+    let (h, rep) = d.open(Some(cp)).await;
+    assert_eq!(rep.reason, Some(NewEpochReason::Missing));
+    assert!(rep.needs_checkpoint);
+    h.close().await.unwrap();
+    fs::remove_file(d.file()).unwrap();
+    let (h, rep) = d.open(None).await;
+    assert_eq!(rep.reason, Some(NewEpochReason::Created));
+    assert!(rep.needs_checkpoint);
+    h.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn checkpoint_due_follows_the_saved_checkpoint_by_4096_events() {
+    let d = Dir::new();
+    let (h, rep) = d.open(None).await;
+    assert!(rep.needs_checkpoint);
+    // Nothing saved yet: due at once, with the start of the history.
+    let first = h.checkpoint_due().unwrap();
+    assert_eq!((first.epoch, first.seq), (rep.epoch, 0));
+    h.checkpoint_saved(first);
+    assert_eq!(h.checkpoint_due(), None);
+
+    async fn fill(h: &History, n: u64) {
+        let tasks: Vec<_> = (0..n)
+            .map(|i| {
+                let h = h.clone();
+                tokio::spawn(async move { h.append(ev("room-a", i)).await.unwrap() })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+    }
+    fill(&h, CHECKPOINT_EVERY - 1).await;
+    assert_eq!(h.checkpoint_due(), None, "4095 events");
+    fill(&h, 1).await;
+    let due = h.checkpoint_due().unwrap();
+    assert_eq!((due.epoch, due.seq), (rep.epoch, CHECKPOINT_EVERY));
+    assert_eq!(due, h.checkpoint().await.unwrap());
+    // It keeps answering until it is told that the store has it.
+    assert_eq!(h.checkpoint_due(), Some(due));
+    h.checkpoint_saved(due);
+    assert_eq!(h.checkpoint_due(), None);
+    // An older one does not take the newer one's place.
+    h.checkpoint_saved(first);
+    assert_eq!(h.checkpoint_due(), None);
+    h.close().await.unwrap();
+
+    // After a start with an accepted checkpoint, the gap counts from it.
+    let (h, rep) = d.open(Some(due)).await;
+    assert!(!rep.needs_checkpoint);
+    assert_eq!(h.checkpoint_due(), None);
+    fill(&h, 10).await;
+    assert_eq!(h.checkpoint_due(), None);
+    h.close().await.unwrap();
+    // A new epoch has nothing saved: due at once.
+    let foreign = HistoryCheckpoint {
+        epoch: HistoryEpoch::from_bytes([3; 16]),
+        seq: 1,
+    };
+    let (h, rep) = d.open(Some(foreign)).await;
+    assert!(rep.needs_checkpoint);
+    assert_eq!(h.checkpoint_due().map(|c| c.epoch), Some(rep.epoch));
+    h.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_damaged_file_is_set_aside_for_one_generation_not_deleted() {
+    let d = Dir::new();
+    let damaged = side_file(&d.file(), DAMAGED);
+    let damaged_wal = side_file(&d.file(), DAMAGED_WAL);
+    let (h, _) = d.open(None).await;
+    append_all(&h, "room-a", 1, 2).await;
+    let cp = h.checkpoint().await.unwrap();
+    h.close().await.unwrap();
+    // First damage, with a stale log of an older damage next to it.
+    // First damage, with a log next to it.
+    let garbage1 = random_bytes::<4096>().unwrap().to_vec();
+    fs::write(d.file(), &garbage1).unwrap();
+    fs::write(&damaged_wal, b"stale").unwrap();
+    let (h, rep) = d.open(Some(cp)).await;
+    assert!(matches!(
+        rep.reason,
+        Some(NewEpochReason::Damaged { kept: true, .. })
+    ));
+    assert!(rep.rolled_back && rep.needs_checkpoint);
+    assert_eq!(fs::read(&damaged).unwrap(), garbage1);
+    assert!(
+        !damaged_wal.exists(),
+        "a log of an older damage is not this file's"
+    );
+    assert_eq!(h.append(ev("room-a", 3)).await.unwrap(), 3);
+    let cp = h.checkpoint().await.unwrap();
+    h.close().await.unwrap();
+
+    // Second damage, without a log: the older generation is replaced, also its log.
+    let garbage2 = random_bytes::<4096>().unwrap().to_vec();
+    fs::write(d.file(), &garbage2).unwrap();
+    let (h, rep) = d.open(Some(cp)).await;
+    assert!(matches!(rep.reason, Some(NewEpochReason::Damaged { .. })));
+    assert_eq!(fs::read(&damaged).unwrap(), garbage2);
+    assert!(!damaged_wal.exists(), "the log of the older damage is gone");
+    assert_eq!(h.recent("room-a", 10).await.unwrap().len(), 0);
+    h.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_damaged_file_that_cannot_be_set_aside_is_left_where_it_is() {
+    let d = Dir::new();
+    let (h, _) = d.open(None).await;
+    h.close().await.unwrap();
+    let garbage = random_bytes::<4096>().unwrap().to_vec();
+    fs::write(d.file(), &garbage).unwrap();
+    // A folder has the name of the kept file: never replaced, so the rename is not done.
+    fs::create_dir(side_file(&d.file(), DAMAGED)).unwrap();
+    let e = History::open_with(d.opts(None)).await.unwrap_err();
+    assert!(matches!(e, HistoryOpenError::UnsafeFile(_)), "{e:?}");
+    assert_eq!(fs::read(d.file()).unwrap(), garbage);
+    assert!(!side_file(&d.file(), DAMAGED_WAL).exists());
+    // Same with a folder in place of the kept log.
+    fs::remove_dir(side_file(&d.file(), DAMAGED)).unwrap();
+    fs::create_dir(side_file(&d.file(), DAMAGED_WAL)).unwrap();
+    let e = History::open_with(d.opts(None)).await.unwrap_err();
+    assert!(matches!(e, HistoryOpenError::UnsafeFile(_)), "{e:?}");
+    assert_eq!(fs::read(d.file()).unwrap(), garbage);
+    assert!(!side_file(&d.file(), DAMAGED).exists());
+}
+
+/// M2: the store's start-up check of the data directory accepts the two kept names.
+#[tokio::test]
+async fn the_store_accepts_the_kept_damaged_files() {
+    use crate::store::{Store, StoreOptions};
+    let root = TestRoot::new();
+    let data = root.data();
+    let opts = || {
+        StoreOptions::new(
+            data.clone(),
+            crate::test_support::protector(),
+            vec![],
+            Version(0, 1, 0),
+            root.record_root(),
+        )
+    };
+    let (store, loaded) = Store::open(opts()).unwrap();
+    let key = loaded.history_key.clone();
+    let (h, _) = History::open(data.clone(), key.clone(), None)
+        .await
+        .unwrap();
+    let cp = h.checkpoint().await.unwrap();
+    h.close().await.unwrap();
+    let file = data.join(HISTORY_FILE);
+    fs::write(&file, random_bytes::<4096>().unwrap()).unwrap();
+    let (h, rep) = History::open(data.clone(), key, Some(cp)).await.unwrap();
+    assert!(matches!(rep.reason, Some(NewEpochReason::Damaged { .. })));
+    h.close().await.unwrap();
+    assert!(side_file(&file, DAMAGED).exists());
+    drop(store);
+    let (store, _) = Store::open(opts()).unwrap();
+    drop(store);
+}
+
+/// L1: a failure of `commit` itself is never "nothing was written": the history stops for good.
+#[tokio::test]
+async fn a_failed_commit_call_stops_the_history() {
+    let d = Dir::new();
+    let (on, hook) = switch(HistoryFault::AtCommit);
+    let mut o = d.opts(None);
+    o.fault_hook = Some(hook);
+    let (h, _) = History::open_with(o).await.unwrap();
+    assert_eq!(h.append(ev("room-a", 1)).await.unwrap(), 1);
+    on.store(true, Ordering::SeqCst);
+    let e = h.append(ev("room-a", 2)).await.unwrap_err();
+    assert!(matches!(e, HistoryError::Unknown(_)), "{e:?}");
+    assert!(!e.nothing_written());
+    on.store(false, Ordering::SeqCst);
+    let e = h.append(ev("room-a", 3)).await.unwrap_err();
+    assert!(matches!(e, HistoryError::Stopped(_)), "{e:?}");
+    assert!(matches!(
+        h.clear_room("room-a").await,
+        Err(HistoryError::Stopped(_))
+    ));
+    assert_eq!(seqs(&h.recent("room-a", 10).await.unwrap()), [1]);
+    h.close().await.unwrap();
+    let (h, rep) = d.open(None).await;
+    assert_eq!(rep.last_seq, 1);
+    assert_eq!(h.append(ev("room-a", 2)).await.unwrap(), 2);
+    h.close().await.unwrap();
+
+    // The same for clearing a room, and a failure before the commit stays "not saved".
+    let (on, hook) = switch(HistoryFault::AtCommit);
+    let mut o = d.opts(None);
+    o.fault_hook = Some(hook);
+    let (h, _) = History::open_with(o).await.unwrap();
+    on.store(true, Ordering::SeqCst);
+    let e = h.clear_room("room-a").await.unwrap_err();
+    assert!(matches!(e, HistoryError::Unknown(_)), "{e:?}");
+    assert!(matches!(
+        h.append(ev("room-a", 9)).await,
+        Err(HistoryError::Stopped(_))
+    ));
+    h.close().await.unwrap();
+    let (h, _) = d.open(None).await;
+    assert_eq!(seqs(&h.recent("room-a", 10).await.unwrap()), [1, 2]);
+    h.close().await.unwrap();
+}
+
+/// L2: a room's own floor can be above the global one, and the global one reaches back to the
+/// start: `A + 1 >= S` (not `A >= S`), for the whole history and for each room replayed.
+#[tokio::test]
+async fn a_replay_is_complete_only_above_the_global_and_each_room_floor() {
+    let d = Dir::new();
+    let limits = Limits {
+        room_events: 3,
+        ..Limits::default()
+    };
+    let h = open_limited(&d, limits).await;
+    append_all(&h, "room-a", 1, 6).await; // seq 1..=6, room-a keeps 4, 5, 6
+    append_all(&h, "room-b", 7, 2).await; // seq 7, 8
+    assert_eq!(h.oldest_seq().await.unwrap(), 1);
+    assert_eq!(h.room_oldest_seq("room-a").await.unwrap(), 4);
+    let (a, b) = (rooms(&["room-a"]), rooms(&["room-b"]));
+    let both = rooms(&["room-a", "room-b"]);
+    // A + 1 >= floor: A = 3 sees 4 onward for room-a, A = 2 does not.
+    assert!(h.replay_complete(3, &a).await);
+    assert!(!h.replay_complete(2, &a).await);
+    assert!(!h.replay_complete(0, &a).await);
+    // Room-b has no trim: the global floor 1 is reached from 0 on.
+    assert!(h.replay_complete(0, &b).await);
+    assert!(h.replay_complete(0, &rooms(&[])).await);
+    // Every room counts: the high floor of room-a is not hidden behind room-b's low one.
+    assert!(!h.replay_complete(2, &both).await);
+    assert!(h.replay_complete(3, &both).await);
+    assert!(h.replay_complete(8, &both).await, "up to date");
+    // Ahead of the history: a snapshot.
+    assert!(!h.replay_complete(9, &both).await);
+    assert!(!h.replay_complete(u64::MAX, &both).await);
+
+    // The global floor: the total limit takes the oldest of all rooms.
+    h.close().await.unwrap();
+    let d2 = Dir::new();
+    let one = sealed_len(body(1).len());
+    let limits = Limits {
+        total_bytes: 3 * one,
+        ..Limits::default()
+    };
+    let h = open_limited(&d2, limits).await;
+    append_all(&h, "room-a", 1, 5).await; // keeps 3, 4, 5
+    assert_eq!(h.oldest_seq().await.unwrap(), 3);
+    assert!(!h.replay_complete(1, &rooms(&[])).await, "A + 1 = 2 < 3");
+    assert!(h.replay_complete(2, &rooms(&[])).await, "A + 1 = 3 >= 3");
+    assert!(h.replay_complete(2, &a).await);
+    assert!(!h.replay_complete(1, &a).await);
+    h.close().await.unwrap();
+    // A closed history cannot answer: a snapshot.
+    assert!(!h.replay_complete(2, &a).await);
+}
+
+/// L6: deleting a room's record does not touch the history; `clear_room` does.
+#[tokio::test]
+async fn a_deleted_room_keeps_its_events_until_clear_room() {
+    let d = Dir::new();
+    let (h, _) = d.open(None).await;
+    append_all(&h, "room-a", 1, 3).await;
+    h.append(NewEvent::new("room-a", "room.deleted", b"{}".to_vec()))
+        .await
+        .unwrap();
+    assert_eq!(h.recent("room-a", 10).await.unwrap().len(), 4);
+    let f = h.range(0, 4, rooms(&["room-a"])).await.unwrap();
+    assert_eq!(f.events.len(), 4, "still replayed");
+    h.clear_room("room-a").await.unwrap();
+    assert!(h.recent("room-a", 10).await.unwrap().is_empty());
+    h.close().await.unwrap();
+}
+
+/// L7: the store refuses an older checkpoint, which the caller counts as "already saved".
+#[tokio::test]
+async fn an_older_checkpoint_is_refused_by_the_store_and_counted_as_saved() {
+    use crate::store::{Store, StoreError, StoreOptions};
+    let root = TestRoot::new();
+    let data = root.data();
+    let (mut store, loaded) = Store::open(StoreOptions::new(
+        data.clone(),
+        crate::test_support::protector(),
+        vec![],
+        Version(0, 1, 0),
+        root.record_root(),
+    ))
+    .unwrap();
+    let (h, _) = History::open(data, loaded.history_key.clone(), None)
+        .await
+        .unwrap();
+    let old = h.checkpoint().await.unwrap();
+    append_all(&h, "room-a", 1, 2).await;
+    let new = h.checkpoint().await.unwrap();
+    store.save_history_checkpoint(new).unwrap();
+    // A late save of the older one: refused, and that means "a newer one is there".
+    let e = store.save_history_checkpoint(old).unwrap_err();
+    assert!(
+        matches!(e, StoreError::Refused(m) if m.contains("must not go backwards")),
+        "{e:?}"
+    );
+    h.checkpoint_saved(old);
+    h.checkpoint_saved(new);
+    assert_eq!(h.checkpoint_due(), None);
+    h.close().await.unwrap();
+}
+
+/// M2: the files are renamed with their log, one generation; nothing changes if a rename cannot
+/// be done. (Called directly: SQLite itself may remove a log that it cannot use when it fails to
+/// open the file, so a log is not always left by then.)
+#[test]
+fn set_aside_moves_the_file_and_its_log_and_replaces_the_older_generation() {
+    let d = Dir::new();
+    fs::create_dir_all(&d.data).unwrap();
+    let main = d.file();
+    let (wal, kept, kept_wal) = (
+        side_file(&main, "-wal"),
+        side_file(&main, DAMAGED),
+        side_file(&main, DAMAGED_WAL),
+    );
+    fs::write(&main, b"main-1").unwrap();
+    fs::write(&wal, b"wal-1").unwrap();
+    keep_damaged(&main).unwrap();
+    assert!(!main.exists() && !wal.exists());
+    assert_eq!(fs::read(&kept).unwrap(), b"main-1");
+    assert_eq!(fs::read(&kept_wal).unwrap(), b"wal-1");
+    // The next one replaces both.
+    fs::write(&main, b"main-2").unwrap();
+    fs::write(&wal, b"wal-2").unwrap();
+    keep_damaged(&main).unwrap();
+    assert_eq!(fs::read(&kept).unwrap(), b"main-2");
+    assert_eq!(fs::read(&kept_wal).unwrap(), b"wal-2");
+    // Without a log, the older log goes: it is not this file's.
+    fs::write(&main, b"main-3").unwrap();
+    keep_damaged(&main).unwrap();
+    assert_eq!(fs::read(&kept).unwrap(), b"main-3");
+    assert!(!kept_wal.exists());
+    // A folder in the way: refused, and the log stays where it is.
+    fs::write(&main, b"main-4").unwrap();
+    fs::write(&wal, b"wal-4").unwrap();
+    fs::remove_file(&kept).unwrap();
+    fs::create_dir(&kept).unwrap();
+    assert!(matches!(
+        keep_damaged(&main),
+        Err(HistoryOpenError::UnsafeFile(_))
+    ));
+    assert_eq!(fs::read(&main).unwrap(), b"main-4");
+    assert_eq!(fs::read(&wal).unwrap(), b"wal-4");
+    assert!(!kept_wal.exists());
 }

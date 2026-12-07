@@ -1489,7 +1489,8 @@ impl Store {
 
     /// Register a new execution profile, with one audit entry (`execProfileCreated`) in the same
     /// commit. `Refused` (nothing written) for a malformed record, an id that an execution or a
-    /// connection profile already has, or one active profile more than
+    /// connection profile already has, an id that an existing room names as its `profile_id`, or
+    /// one active profile more than
     /// [`crate::exec_profiles::MAX_EXEC_PROFILES`].
     pub fn create_exec_profile(
         &mut self,
@@ -1499,7 +1500,14 @@ impl Store {
         self.ready()?;
         self.exec_profiles_supported()?;
         let mut next = self.current.state.clone();
-        let in_use = next.rooms.profiles.contains_key(&record.profile_id);
+        // A room that already names this id as its profile would silently start to use the new
+        // execution profile.
+        let in_use = next.rooms.profiles.contains_key(&record.profile_id)
+            || next
+                .rooms
+                .rooms
+                .values()
+                .any(|r| r.profile_id == record.profile_id);
         crate::exec_profiles::create(&mut next.exec_profiles, record, in_use)
             .map_err(StoreError::Refused)?;
         self.commit_note(next, note)
@@ -1557,6 +1565,10 @@ impl Store {
     /// an audit entry. Its sequence never goes down, also not with a new epoch (`History` goes on
     /// from the checkpoint): `Refused` then, and for a store before schema 5. Saving the same
     /// checkpoint again writes nothing.
+    ///
+    /// The `Refused("the history checkpoint must not go backwards")` is not a failure of the
+    /// caller's data: the store already holds a **newer** value. Treat it as "already saved" and go
+    /// on, never as a reason to stop the history.
     pub fn save_history_checkpoint(
         &mut self,
         checkpoint: crate::history::HistoryCheckpoint,
@@ -1595,6 +1607,11 @@ impl Store {
         {
             return Err(StoreError::Refused(
                 "audit detail is not short printable ASCII",
+            ));
+        }
+        if !db::check_event_detail(note.event, note.detail.as_deref()) {
+            return Err(StoreError::Refused(
+                "audit detail does not fit the form of this event",
             ));
         }
         let entry = db::encode_audit_detail(

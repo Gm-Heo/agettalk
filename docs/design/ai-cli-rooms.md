@@ -177,7 +177,7 @@ draft에서 awaiting_ready까지는 메모리에만 있다. Bridge가 이 사이
 - `bridge-storage/src/db.rs`에 `V5`로 `exec_profile(id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)`을 추가하고 `SCHEMA = [V1..V5]`로 바꾼다. 기존 방식대로 한 트랜잭션에서 모든 레코드를 다시 봉인하고 anchor를 갱신한다.
 - `RoomRecord.kind`에 `"ai"`를 허용하고 `cwd_index: Option<u8>`을 추가한다(`deny_unknown_fields`라서 V5 재봉인 때 모든 방 레코드에 `null`을 쓴다).
 - **영향**: schema 4 빌드는 schema 5 store를 `Newer`로 거부한다(되돌림 불가 → 출시 노트). 마이그레이션은 한 번만 돈다. macOS·Linux store도 같은 경로이므로 세 OS에서 마이그레이션 시험이 필요하다.
-- 감사 종류 추가: `execProfileCreated/Updated/Approved/Disabled`, `execIdentityMismatch`, `aiRoomCreated/Started/Ended`, `leaseTakeover`, `aiApproval{requestId, option, result}`. 원문 메시지와 출력은 감사에 남기지 않는다.
+- 감사 종류 추가: `execProfileCreated/Updated/Approved/Disabled`, `execIdentityMismatch`, `aiRoomCreated/Started/Ended`, `leaseTakeover`, `aiApproval{requestId, option, result}`. 원문 메시지와 출력은 감사에 남기지 않는다. store가 문법을 강제한다: `aiApproval`의 detail은 정확히 `request=<id> option=<id> result=<id>`, 그 밖의 AI 이벤트는 `key=value` 쌍 목록(키 `[a-z][a-zA-Z0-9]{0,31}`, 값 `[A-Za-z0-9._:-]{1,128}`, 공백 하나로 구분, 같은 키 반복 가능)만 허용하며 공백·따옴표·경로 구분자가 든 값은 거부한다.
 
 ### 5.2 `history.db` (AI-D5)
 - 위치: 데이터 폴더의 `history.db`. 같은 ACL, SQLCipher, `secure_delete=ON`, WAL.
@@ -191,20 +191,27 @@ draft에서 awaiting_ready까지는 메모리에만 있다. Bridge가 이 사이
 ### 5.3 되돌림 감지
 - store의 state 레코드에 `historyCheckpoint{epoch, seq}`를 정상 종료할 때와 4,096개마다 갱신한다.
 - 시작할 때 `history.max(seq) < checkpoint.seq`이거나 epoch가 다르면 되돌려진 것으로 보고 `historyEpoch`를 새로 만들며 감사를 남긴다. 클라이언트는 epoch가 다르면 전체 snapshot으로 다시 맞춘다.
-- `history.db`가 없거나 손상되면 새로 만들고(새 epoch) PC에 알린다. 권한·설정 데이터(store)는 영향받지 않는다.
+- `history.db`가 없거나 손상되면 새로 만들고(새 epoch) PC에 알린다. 권한·설정 데이터(store)는 영향받지 않는다. 손상된 파일은 지우지 않고 `history.db.damaged`(`-wal`이 있으면 `history.db.damaged-wal`)로 이름을 바꿔 한 세대만 보관한다(이미 있으면 덮어씀). 이름 변경이 실패하면 파일은 그대로 두고 시작을 실패시킨다(fail closed).
+- 새 epoch를 만들었거나 저장된 체크포인트가 없거나 epoch가 다르면 `OpenReport.needs_checkpoint`가 켜지므로 시작 직후 체크포인트를 저장한다. 그 뒤 `History::checkpoint_due()`를 주기적으로 불러 마지막 저장값과 4,096 이상 벌어졌을 때 저장하고 `checkpoint_saved`로 알린다. `save_history_checkpoint`의 "must not go backwards" 거부는 "store에 이미 더 새로운 값이 있음"으로 취급한다.
+- 방을 삭제할 때 history는 따라 지워지지 않는다: 호출자가 `History::clear_room`을 따로 불러야 한다.
 
 ### 5.4 replay 프로토콜 (CC G(101-102), PROTOCOL §6)
 - `hello`에 `{sequence, historyEpoch}`를 추가한다.
 - `sync.request{afterSequence, historyEpoch}`:
   1. 서버가 그 연결의 live 구독을 먼저 등록하고 watermark W(현재 seq)를 고정한다.
-  2. epoch가 다르거나 `afterSequence < oldestSeq`(방별 `first_seq` 포함)면 `sync.snapshot{rooms:[{room.state, 최근 메시지 N=50개}], sequence:W, historyEpoch}`를 보낸다.
+  2. epoch가 다르거나 `afterSequence + 1 < oldestSeq`(즉 `A+1 >= S`가 아니면)면 `sync.snapshot{rooms:[{room.state, 최근 메시지 N=50개}], sequence:W, historyEpoch}`를 보낸다. **방별 `first_seq`(`room_trim`)를 반드시 함께 본다**: 전역 `oldestSeq`와 요청 대상 각 방의 floor 모두 `A+1 >= floor`여야 replay가 완전하다(`History::replay_complete`). 방 하나만 크게 잘려도 전역 값은 낮을 수 있기 때문이다.
   3. 그 밖에는 `afterSequence+1..W`를 **현재 ACL `view`가 있는 방만** 순서대로, 프레임당 ≤ 200 KiB씩 보낸다.
   4. `sync.complete{sequence:W}`를 보낸다.
   5. 그 뒤 seq가 W보다 큰 live 이벤트를 보낸다.
-- `afterSequence`가 현재 seq보다 크면 `sync.snapshot`으로 처리한다.
+- `afterSequence`가 현재 seq보다 크면 `sync.snapshot`으로 처리한다. `History::range`는 이 경우 빈 `done`이 아니라 `RangeFrame.ahead = true`를 돌려주며, 호출자가 snapshot으로 처리해야 한다.
 - 클라이언트 규칙: seq가 hwm 이하인 이벤트는 버리고, 빈 구간을 감지하면 `sync.request`를 보낸다.
 - `history.page{roomId, beforeSeq, limit≤100}`는 오래된 기록 페이지를 가져온다(`view` 필요).
 - 클라이언트 명령은 지금처럼 `(deviceId, clientRequestId)`로 중복을 제거한다. `message.send`가 중복이면 이미 만든 `messageId`의 상태를 돌려준다.
+- **S7 메모 (S4b 리뷰, 이번에 고치지 않음)**:
+  - L3: `range`/`page`/`recent`는 변조된 행 하나(봉인 검증 실패, `Corrupt`)만 있어도 그 호출 전체가 실패한다. S7은 이를 방 단위 오류로 처리하고 해당 방은 snapshot으로 대체한다.
+  - L4: 읽기(`page`/`range`/`recent`)가 쓰기와 같은 worker 스레드를 쓰므로 긴 읽기가 `append`를 막는다. S7은 읽기 부하(페이지 크기, 동시 replay 수)를 보며 필요하면 읽기 전용 연결을 따로 둔다.
+  - L5: 시작 비용(`read_facts`의 전체 `GROUP BY`, 큰 파일에서의 열기 시간)을 측정해야 한다. 512 MiB 상한 근처에서 측정하고, 느리면 방별 통계를 `meta`에 캐시한다.
+  - L8: 개발 빌드가 만든 `history.db`를 더 낮은 스키마(`user_version`) 빌드가 열 수 없고(`Newer`), 되돌리는 방법이 없다. 개발 중 다운그레이드는 지원하지 않는다(파일을 지우고 새로 만든다).
 
 ## 6. 출력 변환, 표준 이벤트, 승인 왕복
 

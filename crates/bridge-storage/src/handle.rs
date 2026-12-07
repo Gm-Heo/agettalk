@@ -218,7 +218,9 @@ impl StoreHandle {
     }
 
     /// Save the `history.db` checkpoint. `Ok` only once it is on disk. See
-    /// [`crate::history::History::checkpoint`] for when to call this.
+    /// [`crate::history::History::checkpoint`] for when to call this. A `Refused` that says the
+    /// checkpoint "must not go backwards" means the store already holds a newer value: treat it as
+    /// saved.
     pub async fn save_history_checkpoint(
         &self,
         checkpoint: crate::history::HistoryCheckpoint,

@@ -413,24 +413,82 @@ pub fn check_audit_detail(detail: &str) -> bool {
     detail.len() <= MAX_AUDIT_DETAIL && detail.bytes().all(|b| (0x20..0x7f).contains(&b))
 }
 
-/// Longest value in [`ai_approval_detail`].
+/// Longest value in [`ai_approval_detail`] and in the `key=value` details of the AI events.
 const MAX_AI_APPROVAL_VALUE: usize = 128;
+/// Longest key of a `key=value` detail.
+const MAX_AI_DETAIL_KEY: usize = 32;
+
+/// 1 to 128 of `A-Z a-z 0-9 . _ : -`: an id or a fixed word. No space, quote or path separator.
+fn ai_detail_value_ok(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= MAX_AI_APPROVAL_VALUE
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// `[a-z][a-zA-Z0-9]{0,31}`.
+fn ai_detail_key_ok(k: &str) -> bool {
+    let b = k.as_bytes();
+    (1..=MAX_AI_DETAIL_KEY).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b.iter().all(u8::is_ascii_alphanumeric)
+}
 
 /// The `detail` of [`AuditEvent::AiApproval`]: `request=<requestId> option=<optionId>
 /// result=<state>`. Each value is an id or a fixed word: 1 to 128 of `A-Z a-z 0-9 . _ : -`, so no
 /// prompt text, typed text or output can get in, and no value can look like another key. `None`
 /// for anything else; the caller must not write the entry with other text instead.
 pub fn ai_approval_detail(request_id: &str, option: &str, result: &str) -> Option<String> {
-    let ok = |v: &str| {
-        !v.is_empty()
-            && v.len() <= MAX_AI_APPROVAL_VALUE
-            && v.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-    };
     [request_id, option, result]
         .into_iter()
-        .all(ok)
+        .all(ai_detail_value_ok)
         .then(|| format!("request={request_id} option={option} result={result}"))
+}
+
+/// Whether `detail` is allowed for `event` when the store writes the entry. Only the AI events
+/// (schema 5) are bound by a grammar; the earlier events are judged by [`check_audit_detail`]
+/// alone.
+///
+/// * [`AuditEvent::AiApproval`]: exactly what [`ai_approval_detail`] makes, and nothing else.
+///   No detail is refused.
+/// * The other AI events: a list of `key=value` pairs separated by one space (a key is
+///   `[a-z][a-zA-Z0-9]{0,31}`, a value 1 to 128 of `A-Z a-z 0-9 . _ : -`), so a command line, a
+///   path, quoted or free text cannot be put in. A key may repeat (`reason=a reason=b`). No detail
+///   is allowed.
+pub fn check_event_detail(event: AuditEvent, detail: Option<&str>) -> bool {
+    use AuditEvent::{
+        AiApproval, AiRoomCreated, AiRoomEnded, AiRoomStarted, ExecIdentityMismatch,
+        ExecProfileApproved, ExecProfileCreated, ExecProfileDisabled, ExecProfileUpdated,
+        LeaseTakeover,
+    };
+    match event {
+        AiApproval => detail.is_some_and(|d| {
+            let mut parts = d.split(' ');
+            let mut value = |key: &str| {
+                parts
+                    .next()
+                    .and_then(|p| p.strip_prefix(key))
+                    .and_then(|p| p.strip_prefix('='))
+                    .filter(|v| ai_detail_value_ok(v))
+            };
+            let (Some(_), Some(_), Some(_)) = (value("request"), value("option"), value("result"))
+            else {
+                return false;
+            };
+            parts.next().is_none()
+        }),
+        ExecProfileCreated | ExecProfileUpdated | ExecProfileApproved | ExecProfileDisabled
+        | ExecIdentityMismatch | AiRoomCreated | AiRoomStarted | AiRoomEnded | LeaseTakeover => {
+            detail.is_none_or(|d| {
+                !d.is_empty()
+                    && d.split(' ').all(|pair| {
+                        pair.split_once('=')
+                            .is_some_and(|(k, v)| ai_detail_key_ok(k) && ai_detail_value_ok(v))
+                    })
+            })
+        }
+        _ => true,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -818,6 +876,15 @@ impl State {
                     device_spki_fingerprint: r.device_spki_fingerprint,
                 },
             );
+        }
+        // One id names one kind of profile: a room's `profile_id` must never be able to mean both.
+        if exec_profiles
+            .keys()
+            .any(|id| rooms.profiles.contains_key(id))
+        {
+            return Err(corrupt(
+                "a profile id is both an execution profile and a connection profile",
+            ));
         }
         let v = |v: [u64; 3]| Version(v[0], v[1], v[2]);
         Ok(Self {
@@ -1929,6 +1996,135 @@ mod tests {
             State::from_rows(rows, 5),
             Err(DbError::Corrupt(_))
         ));
+    }
+
+    /// L9: one id is never both a connection profile and an execution profile, also not in a
+    /// store whose rows were edited behind the daemon's back.
+    #[test]
+    fn a_profile_id_in_both_kinds_of_profile_is_damage() {
+        let conn = crate::rooms::ProfileRecord {
+            profile_id: "exec-1".into(),
+            kind: "ssh".into(),
+            env_label: "dev".into(),
+            user: "u".into(),
+            host: "h".into(),
+            port: 22,
+            database: None,
+            tunnel: None,
+            auth_method: "key".into(),
+            key_id: None,
+            read_only: false,
+            registered_logs: vec![],
+            db_tls: None,
+            db_channel_binding: None,
+            dialect: None,
+            enabled: true,
+            digest: [0; 32],
+        };
+        let mut state = base_state();
+        state.rooms.profiles.insert("exec-1".into(), conn.clone());
+        let rows = state.rows(5).unwrap();
+        assert_eq!(State::from_rows(rows, 5).unwrap(), state, "alone: fine");
+        state.exec_profiles.insert(
+            "exec-1".into(),
+            crate::exec_profiles::tests::exec_profile("exec-1"),
+        );
+        let rows = state.rows(5).unwrap();
+        assert!(matches!(
+            State::from_rows(rows, 5),
+            Err(DbError::Corrupt(_))
+        ));
+    }
+
+    /// M1: the AI events have a grammar for their `detail`; the earlier events keep theirs.
+    #[test]
+    fn the_details_of_ai_events_follow_a_grammar() {
+        use AuditEvent::*;
+        let others = [
+            ExecProfileCreated,
+            ExecProfileUpdated,
+            ExecProfileApproved,
+            ExecProfileDisabled,
+            ExecIdentityMismatch,
+            AiRoomCreated,
+            AiRoomStarted,
+            AiRoomEnded,
+            LeaseTakeover,
+        ];
+        let good = [
+            "profile=exec-1",
+            "room=room-ai profile=exec-1 cwd=1",
+            "profile=exec-2 reason=file_hash reason=canonical_path",
+            "room=r1 generation=3 resume=0",
+            "a=b.c_d:e-F",
+        ];
+        let long_key = format!("a{}=1", "b".repeat(31));
+        let long_value = format!("k={}", "v".repeat(128));
+        let bad = [
+            "",
+            " ",
+            "profile=",
+            "=x",
+            "profile",
+            "profile=exec-1 ",
+            " profile=exec-1",
+            "profile=exec-1  room=r",
+            "Profile=x",
+            "1a=x",
+            "pro_file=x",
+            "profile=a,b",
+            "profile=a=b",
+            "profile=a b",
+            "profile='x'",
+            "profile=\"x\"",
+            "path=C:\\Tools\\codex.exe",
+            "path=/usr/bin/codex",
+            "path=a/b",
+            "allow rm -rf /x",
+            "profile=exec-1\n",
+            "profile=허용",
+            &format!("a{}=1", "b".repeat(32)),
+            &format!("k={}", "v".repeat(129)),
+        ];
+        for event in others {
+            for d in good {
+                assert!(check_event_detail(event, Some(d)), "{event:?} {d}");
+            }
+            for d in [long_key.as_str(), long_value.as_str()] {
+                assert!(check_event_detail(event, Some(d)), "{event:?} {d}");
+            }
+            for d in bad {
+                assert!(!check_event_detail(event, Some(d)), "{event:?} {d:?}");
+            }
+        }
+        // AiApproval: exactly the three pairs, in order.
+        let ok = "request=req-1 option=opt_2 result=sent";
+        assert!(check_event_detail(AiApproval, Some(ok)));
+        for d in [
+            "",
+            "profile=exec-1",
+            "request=r option=o",
+            "option=o request=r result=s",
+            "request=r option=o result=s extra=1",
+            "request=r option=o result=s ",
+            "request=r  option=o result=s",
+            "request=r option=Yes,allow result=s",
+            "request=r option=o result=s/t",
+            "allow rm -rf /x",
+            "request=r option=allow rm -rf /x result=s",
+            "request=r option=o result=",
+            "requestx=r option=o result=s",
+        ] {
+            assert!(!check_event_detail(AiApproval, Some(d)), "{d:?}");
+        }
+        assert!(!check_event_detail(AiApproval, None));
+        // Made by the helper means accepted.
+        let made = ai_approval_detail("req-01AB", "opt_2", "sent").unwrap();
+        assert!(check_event_detail(AiApproval, Some(&made)));
+        // Earlier events: only the general rule of `check_audit_detail`.
+        for e in [ConfigChanged, RemoteCommand, RoomCreated] {
+            assert!(check_event_detail(e, Some("network lan=on 'x' /a/b")));
+        }
     }
 
     /// The stored names of the audit events are part of the format: never renamed.
