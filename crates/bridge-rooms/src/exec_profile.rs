@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bridge_protocol::text::has_forbidden_display_char;
+use bridge_protocol::text::{has_forbidden_display_char, is_valid_name};
 use bridge_protocol::validate::check_id;
 
 use crate::challenge::{push_lp, sha256};
@@ -33,6 +33,8 @@ pub const MAX_ARGS: usize = 64;
 pub const MAX_ARG_BYTES: usize = 4096;
 pub const MIN_CWD_CHOICES: usize = 1;
 pub const MAX_CWD_CHOICES: usize = 16;
+/// Longest display label of one working folder ([`check_cwd_label`]), in UTF-8 bytes.
+pub const MAX_CWD_LABEL_BYTES: usize = 64;
 pub const MAX_ENTRY_FILES: usize = 8;
 pub const MAX_ENV_SET: usize = 64;
 pub const MAX_ENV_PASS: usize = 64;
@@ -389,6 +391,10 @@ pub struct ExecProfile {
     spec: ExecProfileSpec,
     digest: [u8; 32],
     state: ExecProfileState,
+    /// Display labels of the working folders, by index (see [`check_cwd_labels`]): `""` is no
+    /// label, never a trailing `""`. **Not content:** outside the spec and the digest, so a
+    /// change never needs an approval and never voids a challenge.
+    cwd_labels: Vec<String>,
 }
 
 impl ExecProfile {
@@ -416,6 +422,75 @@ impl ExecProfile {
     pub fn state(&self) -> &ExecProfileState {
         &self.state
     }
+    /// The owner's folder labels by index (`""`: none), at most one per folder.
+    pub fn cwd_labels(&self) -> &[String] {
+        &self.cwd_labels
+    }
+    /// The label of folder `index`, if it has one.
+    pub fn cwd_label(&self, index: usize) -> Option<&str> {
+        self.cwd_labels
+            .get(index)
+            .map(String::as_str)
+            .filter(|l| !l.is_empty())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Folder labels
+
+/// One working folder's display label, typed by the PC owner and **shown on the phone**
+/// (`exec.profile.list.result`). The name rules (PROTOCOL §9: not blank, no control, bidi,
+/// invisible or emoji character, so no line break), at most [`MAX_CWD_LABEL_BYTES`], and none of
+/// `/`, `\` and `:`: a label must not look like a path (the path never leaves the PC).
+pub fn check_cwd_label(label: &str) -> Result<(), RoomError> {
+    if label.len() > MAX_CWD_LABEL_BYTES
+        || !is_valid_name(label)
+        || label.contains(['/', '\\', ':'])
+    {
+        return Err(RoomError::Invalid);
+    }
+    Ok(())
+}
+
+/// The labels of a profile with `slots` folders, by index: at most one per folder, each `""`
+/// (no label) or a [`check_cwd_label`] label.
+pub fn check_cwd_labels(labels: &[String], slots: usize) -> Result<(), RoomError> {
+    if labels.len() > slots {
+        return Err(RoomError::Invalid);
+    }
+    for l in labels {
+        if !l.is_empty() {
+            check_cwd_label(l)?;
+        }
+    }
+    Ok(())
+}
+
+/// Without trailing `""`, so that one set of labels has one form.
+fn trim_labels(mut labels: Vec<String>) -> Vec<String> {
+    while labels.last().is_some_and(String::is_empty) {
+        labels.pop();
+    }
+    labels
+}
+
+/// The labels after the folders changed from `old` to `new`: a label belongs to its folder (the
+/// same canonical string), wherever that folder is now. A folder that is new has none.
+fn carry_labels(old: &ExecProfile, new: &ExecProfileSpec) -> Vec<String> {
+    trim_labels(
+        new.cwd_choices
+            .iter()
+            .map(|c| {
+                old.spec
+                    .cwd_choices
+                    .iter()
+                    .position(|o| o == c)
+                    .and_then(|i| old.cwd_labels.get(i))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect(),
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1060,6 +1135,7 @@ impl ExecProfileRegistry {
             spec,
             digest,
             state,
+            cwd_labels: Vec::new(),
         })
     }
 
@@ -1146,10 +1222,12 @@ impl ExecProfileRegistry {
         let old = self.not_disabled(id)?;
         let state = old.state.clone();
         let loosened = exec_loosenings(&old.spec, &spec);
-        let p = Self::build(id, spec, state)?;
+        let labels = carry_labels(old, &spec);
+        let mut p = Self::build(id, spec, state)?;
         if loosened.iter().any(|l| !confirmed_loosenings.contains(l)) {
             return Err(RoomError::ProfileConfirmationRequired);
         }
+        p.cwd_labels = labels;
         self.profiles.insert(id.to_owned(), p);
         Ok(())
     }
@@ -1157,9 +1235,25 @@ impl ExecProfileRegistry {
     /// PC only. The owner approved this spec (typically with newly measured identity values,
     /// after seeing old and new): replace the content and set `approved`.
     pub fn reapprove(&mut self, id: &str, spec: ExecProfileSpec) -> Result<(), RoomError> {
-        self.not_disabled(id)?;
-        let p = Self::build(id, spec, ExecProfileState::Approved)?;
+        let labels = carry_labels(self.not_disabled(id)?, &spec);
+        let mut p = Self::build(id, spec, ExecProfileState::Approved)?;
+        p.cwd_labels = labels;
         self.profiles.insert(id.to_owned(), p);
+        Ok(())
+    }
+
+    /// PC only. Replace the folder labels of a profile that is not disabled ([`check_cwd_labels`];
+    /// trailing `""` are dropped). Display only: the spec, the digest and the state stay as they
+    /// are, so no approval is needed and no challenge becomes stale. Also used to restore stored
+    /// labels at start.
+    pub fn set_cwd_labels(&mut self, id: &str, labels: Vec<String>) -> Result<(), RoomError> {
+        let slots = self.not_disabled(id)?.spec.cwd_choices.len();
+        check_cwd_labels(&labels, slots)?;
+        let p = self
+            .profiles
+            .get_mut(id)
+            .ok_or(RoomError::ProfileNotFound)?;
+        p.cwd_labels = trim_labels(labels);
         Ok(())
     }
 
@@ -2735,6 +2829,133 @@ pub(crate) mod tests {
             };
             assert_eq!(ExecProfileState::parse(s.as_str(), &reasons), Ok(s));
         }
+    }
+
+    /// Folder labels: the name rules, 64 bytes, nothing that looks like a path, at most one per
+    /// folder.
+    #[test]
+    fn cwd_labels_are_checked() {
+        let long_ko = "가".repeat(21);
+        let long_a = "a".repeat(64);
+        for ok in [
+            "앱",
+            "work app",
+            long_ko.as_str(),
+            long_a.as_str(),
+            "v1.2_x-y",
+        ] {
+            assert_eq!(check_cwd_label(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            String::new(),
+            "  ".into(),
+            "a".repeat(65),
+            "가".repeat(22),
+            "a/b".into(),
+            r"a\b".into(),
+            "C:".into(),
+            "a\nb".into(),
+            "a\tb".into(),
+            "a\u{202E}b".into(),
+            "a\u{200B}b".into(),
+            "a\u{7F}".into(),
+            "\u{1F600}".into(),
+        ] {
+            assert_eq!(check_cwd_label(&bad), Err(RoomError::Invalid), "{bad:?}");
+        }
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(check_cwd_labels(&s(&["", "b", ""]), 3), Ok(()));
+        assert_eq!(check_cwd_labels(&[], 1), Ok(()));
+        assert_eq!(
+            check_cwd_labels(&s(&["a", "b"]), 1),
+            Err(RoomError::Invalid),
+            "more labels than folders"
+        );
+        assert_eq!(
+            check_cwd_labels(&s(&["", "x/y"]), 2),
+            Err(RoomError::Invalid)
+        );
+    }
+
+    /// Setting labels changes neither the digest nor the state, and needs no confirmation; an
+    /// update or a reapproval keeps each label with its folder.
+    #[test]
+    fn cwd_labels_are_display_only_and_follow_their_folder() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let mut reg = ExecProfileRegistry::new();
+        let id = reg.create(win_spec(), none_in_use).unwrap();
+        let digest = reg.current_digest(&id).unwrap();
+        assert!(reg.get(&id).unwrap().cwd_labels().is_empty());
+        assert_eq!(reg.get(&id).unwrap().cwd_label(0), None);
+
+        // More labels than folders (three).
+        assert_eq!(
+            reg.set_cwd_labels(&id, s(&["앱", "", "문서", ""])),
+            Err(RoomError::Invalid)
+        );
+        reg.set_cwd_labels(&id, s(&["앱", "", "문서"])).unwrap();
+        let p = reg.get(&id).unwrap();
+        assert_eq!(p.cwd_labels(), s(&["앱", "", "문서"]).as_slice());
+        assert_eq!(p.cwd_label(0), Some("앱"));
+        assert_eq!(p.cwd_label(1), None);
+        assert_eq!(p.cwd_label(2), Some("문서"));
+        assert_eq!(p.cwd_label(9), None);
+        assert_eq!(*p.state(), ExecProfileState::Approved);
+        assert_eq!(reg.current_digest(&id), Some(digest), "the digest stays");
+        // Trailing empty labels are dropped (one form).
+        reg.set_cwd_labels(&id, s(&["앱", "", ""])).unwrap();
+        assert_eq!(reg.get(&id).unwrap().cwd_labels(), s(&["앱"]).as_slice());
+        reg.set_cwd_labels(&id, s(&["", ""])).unwrap();
+        assert!(reg.get(&id).unwrap().cwd_labels().is_empty());
+        // A refused set changes nothing.
+        reg.set_cwd_labels(&id, s(&["앱", "", "문서"])).unwrap();
+        assert_eq!(
+            reg.set_cwd_labels(&id, s(&["x:y"])),
+            Err(RoomError::Invalid)
+        );
+        assert_eq!(reg.get(&id).unwrap().cwd_label(0), Some("앱"));
+
+        // A profile that needs reapproval keeps that state; a reapproval keeps the labels.
+        reg.mark_needs_reapproval(&id, &[ReapprovalReason::FileHashMismatch])
+            .unwrap();
+        reg.set_cwd_labels(&id, s(&["새 앱"])).unwrap();
+        assert!(matches!(
+            reg.get(&id).unwrap().state(),
+            ExecProfileState::NeedsReapproval(_)
+        ));
+        reg.reapprove(&id, win_spec()).unwrap();
+        assert_eq!(reg.get(&id).unwrap().cwd_labels(), s(&["새 앱"]).as_slice());
+
+        // An update: the labels move with their folders (reordered, removed, added).
+        reg.set_cwd_labels(&id, s(&["A", "B", "C"])).unwrap();
+        let moved = with(&win_spec(), |x| {
+            x.cwd_choices = vec![r"D:\work\c".into(), r"D:\new".into(), r"D:\work\a".into()];
+        });
+        reg.update(&id, moved, ExecLoosening::ALL).unwrap();
+        assert_eq!(
+            reg.get(&id).unwrap().cwd_labels(),
+            s(&["C", "", "A"]).as_slice()
+        );
+        // Removing from the end drops the removed folder's label, and trailing "".
+        let narrowed = with(reg.get(&id).unwrap().spec(), |x| x.cwd_choices.truncate(2));
+        reg.update(&id, narrowed, &[]).unwrap();
+        assert_eq!(reg.get(&id).unwrap().cwd_labels(), s(&["C"]).as_slice());
+        assert_eq!(
+            reg.get(&id).unwrap().spec().cwd_choices.len(),
+            2,
+            "never more labels than folders"
+        );
+
+        // A disabled or missing profile takes none.
+        reg.disable(&id).unwrap();
+        assert_eq!(
+            reg.set_cwd_labels(&id, s(&["x"])),
+            Err(RoomError::ProfileNotFound)
+        );
+        assert_eq!(
+            reg.set_cwd_labels("exec-none", vec![]),
+            Err(RoomError::ProfileNotFound)
+        );
     }
 
     #[test]

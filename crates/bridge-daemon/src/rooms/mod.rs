@@ -1770,13 +1770,16 @@ impl Rooms {
     }
 
     /// Put a planned execution-profile change in effect. Call with [`Rooms::changes`] held,
-    /// after its write. Its approval challenges are void.
+    /// after its write. Its approval challenges are void, unless only the folder labels changed
+    /// (they are outside the digest).
     pub(crate) fn exec_apply(&self, write: exec::ExecWrite) {
         let mut g = match self.state.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        g.challenges.invalidate_profile(write.profile_id());
+        if write.changes_content() {
+            g.challenges.invalidate_profile(write.profile_id());
+        }
         g.exec.apply(write);
     }
 

@@ -238,6 +238,12 @@ fn commands() -> Vec<(&'static str, String)> {
             "execProfileDisable",
             format!(r#"{{"execProfileDisable":{{"profileId":"{EXEC_ID}"}}}}"#),
         ),
+        (
+            "execProfileCwdLabelsSet",
+            format!(
+                r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":["앱",""]}}}}"#
+            ),
+        ),
     ]
 }
 
@@ -245,7 +251,7 @@ const EXEC_ID: &str = "exec-0123456789abcdef0123456789abcdef";
 /// What the owner types for an execution profile: no hash, size or file ID.
 const EXEC_SPEC: &str = r#"{"name":"Claude","path":"D:\\tools\\claude.exe","shell":false,"entryFiles":[],"args":["--verbose",""],"resumeArgs":["--continue"],"cwdChoices":["D:\\work\\app","D:\\work\\lib"],"envSet":[{"name":"LANG","value":"ko_KR.UTF-8"}],"envPass":["ANTHROPIC_API_KEY"],"approval":{"signAllow":true,"detectors":"basic","interactionTtlSec":300},"readiness":"userConfirm","ptyDefault":{"rows":40,"cols":100}}"#;
 const EXEC_CONFIRM: &str = r#"{"word":"재승인","review":"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}"#;
-const EXEC_VIEW: &str = r#"{"profileId":"exec-0123456789abcdef0123456789abcdef","name":"Claude","class":"cli","requestedPath":"D:\\tools\\claude.exe","canonicalPath":"\\\\?\\D:\\tools\\claude.exe","fileSha256Prefix":"0123456789ab","fileSize":1234,"state":"needsReapproval","reapprovalReasons":["fileHash","storedRecord"],"partialCheck":false,"entryFiles":[],"args":["--verbose"],"resumeArgs":null,"cwdChoices":["\\\\?\\D:\\work\\app"],"envSet":[{"name":"LANG","value":"ko_KR.UTF-8"}],"envPass":["ANTHROPIC_API_KEY"],"access":"workdir","approval":{"signAllow":true,"detectors":"basic","interactionTtlSec":300},"readiness":"userConfirm","ptyDefault":{"rows":40,"cols":100},"digest":"sha256:abababababababababababababababababababababababababababababababab"}"#;
+const EXEC_VIEW: &str = r#"{"profileId":"exec-0123456789abcdef0123456789abcdef","name":"Claude","class":"cli","requestedPath":"D:\\tools\\claude.exe","canonicalPath":"\\\\?\\D:\\tools\\claude.exe","fileSha256Prefix":"0123456789ab","fileSize":1234,"state":"needsReapproval","reapprovalReasons":["fileHash","storedRecord"],"partialCheck":false,"entryFiles":[],"args":["--verbose"],"resumeArgs":null,"cwdChoices":["\\\\?\\D:\\work\\app"],"cwdLabels":["앱"],"envSet":[{"name":"LANG","value":"ko_KR.UTF-8"}],"envPass":["ANTHROPIC_API_KEY"],"access":"workdir","approval":{"signAllow":true,"detectors":"basic","interactionTtlSec":300},"readiness":"userConfirm","ptyDefault":{"rows":40,"cols":100},"digest":"sha256:abababababababababababababababababababababababababababababababab"}"#;
 const EXEC_REVIEW: &str = r#"{"action":"update","profileId":"exec-0123456789abcdef0123456789abcdef","name":"Claude","class":"shell","partialCheck":false,"requestedPath":"D:\\tools\\claude.exe","canonicalPath":"\\\\?\\D:\\tools\\claude.exe","fileSha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000","fileSize":1234,"oldCanonicalPath":"\\\\?\\D:\\tools\\claude.exe","oldFileSha256":"sha256:abababababababababababababababababababababababababababababababab","cwdChoices":["\\\\?\\D:\\work\\app"],"entryFiles":[{"path":"\\\\?\\D:\\tools\\cli.js","sha256Prefix":"abcdef012345"}],"args":["--verbose"],"resumeArgs":null,"envSet":[{"name":"LANG","value":"ko_KR.UTF-8"}],"envPass":["ANTHROPIC_API_KEY"],"approval":{"signAllow":true,"detectors":"basic","interactionTtlSec":300},"readiness":"userConfirm","ptyDefault":{"rows":40,"cols":100},"truncated":false,"loosenings":["classChanged","fileChanged"],"reapprovalReasons":[],"word":"셸 실행","review":"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}"#;
 
 /// A `shutdownAbandon` of a closing state whose store doesn't close.
@@ -480,6 +486,10 @@ fn config_saved() -> Vec<(&'static str, String)> {
         ("execProfileUpdate", one("execProfileUpdated", &exec)),
         ("execProfileReapprove", one("execProfileReapproved", &exec)),
         ("execProfileDisable", one("execProfileDisabled", &exec)),
+        (
+            "execProfileCwdLabelsSet",
+            one("execProfileCwdLabelsSaved", &exec),
+        ),
     ]
 }
 
@@ -1509,7 +1519,7 @@ fn every_corpus_document_is_valid_before_it_is_corrupted() {
     let corpus = corpus();
     let of = |kind| corpus.iter().filter(|(k, _)| *k == kind).count();
     assert_eq!((of(Kind::First), of(Kind::FirstReply)), (3, 5));
-    assert_eq!((of(Kind::Request), of(Kind::Response)), (40, 110));
+    assert_eq!((of(Kind::Request), of(Kind::Response)), (41, 110));
     for (kind, doc) in &corpus {
         assert_eq!(decodes(*kind, doc), Ok(()), "{doc}");
         assert!(doc.len() <= MAX_REQUEST_BYTES || !matches!(kind, Kind::First | Kind::Request));
@@ -2498,6 +2508,7 @@ fn no_other_command_takes_the_arguments_of_a_forced_shutdown() {
             Command::ExecProfileUpdate(_) => "execProfileUpdate",
             Command::ExecProfileReapprove(_) => "execProfileReapprove",
             Command::ExecProfileDisable(_) => "execProfileDisable",
+            Command::ExecProfileCwdLabelsSet(_) => "execProfileCwdLabelsSet",
         };
         assert_eq!(known, name);
         // With any other spelling, or with the arguments of a forced stop, it doesn't decode.
@@ -4195,6 +4206,7 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "execProfileUpdate",
             "execProfileReapprove",
             "execProfileDisable",
+            "execProfileCwdLabelsSet",
             "approvalKeyRevoke",
         ],
     ),
@@ -4221,6 +4233,7 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "execProfileUpdate",
             "execProfileReapprove",
             "execProfileDisable",
+            "execProfileCwdLabelsSet",
             "approvalKeyRevoke",
         ],
     ),
@@ -4237,6 +4250,7 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "execProfileCreate",
             "execProfileUpdate",
             "execProfileReapprove",
+            "execProfileCwdLabelsSet",
         ],
     ),
     (
@@ -4265,6 +4279,7 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "execProfileUpdate",
             "execProfileReapprove",
             "execProfileDisable",
+            "execProfileCwdLabelsSet",
         ],
     ),
     (
@@ -4307,6 +4322,7 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "execProfileCreate",
             "execProfileUpdate",
             "execProfileReapprove",
+            "execProfileCwdLabelsSet",
         ],
     ),
     (
@@ -4327,6 +4343,7 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "execProfileUpdate",
             "execProfileReapprove",
             "execProfileDisable",
+            "execProfileCwdLabelsSet",
             "approvalKeyRevoke",
         ],
     ),
@@ -4375,6 +4392,7 @@ const UNCLEAR: &[(&str, &[&str])] = &[
             "execProfileUpdate",
             "execProfileReapprove",
             "execProfileDisable",
+            "execProfileCwdLabelsSet",
             "approvalKeyRevoke",
         ],
     ),
@@ -4428,6 +4446,7 @@ const NOT_STARTED: &[(&str, &[&str])] = &[
             "execProfileUpdate",
             "execProfileReapprove",
             "execProfileDisable",
+            "execProfileCwdLabelsSet",
             "approvalKeyRevoke",
         ],
     ),
@@ -4469,7 +4488,7 @@ fn every_command_and_refusal_is_decided_only_for_its_own_reply() {
     }
 
     let commands = one_of_each_command();
-    assert_eq!((commands.len(), refusals.len()), (38, 41 + 5));
+    assert_eq!((commands.len(), refusals.len()), (39, 41 + 5));
     let right = RequestId::parse(REQ).unwrap();
     let other = RequestId::parse(PAIR).unwrap();
     let (mut not_run, mut unconfirmed, mut lost, mut allowed) = (0, 0, 0, 0);
@@ -4550,11 +4569,11 @@ fn every_command_and_refusal_is_decided_only_for_its_own_reply() {
     let safe: usize = NOT_RUN.iter().chain(NOT_STARTED).map(|e| e.1.len()).sum();
     assert_eq!(not_run, safe);
     assert_eq!(lost, 46);
-    assert_eq!(not_run + lost + unconfirmed, 38 * 46 * 3 * 2);
+    assert_eq!(not_run + lost + unconfirmed, 39 * 46 * 3 * 2);
     // Those, the 12 pairs of one code (3 more since a repeated reject or cancel is unclear)
-    // and the 16 configuration changes with `configSaveUnknown`,
-    // 3 codes for all 38, and `instanceChanged` for all 38.
-    assert_eq!(allowed, safe + 12 + 16 + 3 * 38 + 38);
+    // and the 17 configuration changes with `configSaveUnknown`,
+    // 3 codes for all 39, and `instanceChanged` for all 39.
+    assert_eq!(allowed, safe + 12 + 17 + 3 * 39 + 39);
 }
 
 /// From the design and the daemon's code, not from `Asked::effect`. A new command doesn't
@@ -4605,7 +4624,8 @@ fn every_command_is_a_read_or_a_change() {
             | Command::ExecProfileCreate(_)
             | Command::ExecProfileUpdate(_)
             | Command::ExecProfileReapprove(_)
-            | Command::ExecProfileDisable(_) => Effect::Change,
+            | Command::ExecProfileDisable(_)
+            | Command::ExecProfileCwdLabelsSet(_) => Effect::Change,
         };
         assert_eq!(effect(&request.cmd), expected, "{name}");
     }
@@ -4636,7 +4656,7 @@ fn a_config_change_is_answered_only_by_its_own_kind() {
             }
         }
     }
-    assert_eq!(answered, 16);
+    assert_eq!(answered, 17);
     // Another host, another action; the same arguments, the same action, whatever the code.
     let approve = |host: &str| {
         parse_request(&format!(
@@ -5435,6 +5455,7 @@ fn only_operations_are_stored_and_only_some_can_be_refused() {
                 "execProfileUpdate",
                 "execProfileReapprove",
                 "execProfileDisable",
+                "execProfileCwdLabelsSet",
             ]
             .contains(&name)
             || name.starts_with("approvalKey") && name != "approvalKeysList";
@@ -8042,4 +8063,60 @@ fn a_review_of_another_profile_does_not_answer_an_update() {
     let own = ok_doc(&format!(r#"{{"execProfileReview":{EXEC_REVIEW}}}"#));
     let reply = decode_response(own.as_bytes()).unwrap();
     assert!(sent.may_answer(reply.instance_id, &reply.result));
+}
+
+/// Folder labels: `""` (none) or the name rules, at most 64 bytes, nothing that looks like a path;
+/// at most 16. A profile view never has more labels than folders.
+#[test]
+fn exec_cwd_labels_are_checked_on_the_wire() {
+    let set = |labels: &str| {
+        req_doc(&format!(
+            r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":{labels}}}}}"#
+        ))
+    };
+    let long_ok = format!(r#"["{}"]"#, "a".repeat(64));
+    for ok in [r#"[]"#, r#"[""]"#, r#"["앱","","문서"]"#, long_ok.as_str()] {
+        let r = decode_request(set(ok).as_bytes()).unwrap();
+        let Command::ExecProfileCwdLabelsSet(l) = r.cmd else {
+            panic!("{ok}");
+        };
+        assert_eq!(l.profile_id.as_str(), EXEC_ID);
+    }
+    let too_long = format!(r#"["{}"]"#, "a".repeat(65));
+    let seventeen = format!("[{}]", vec![r#""x""#; 17].join(","));
+    for bad in [
+        too_long.as_str(),
+        seventeen.as_str(),
+        r#"["a/b"]"#,
+        r#"["a\b"]"#,
+        r#"["C:"]"#,
+        r#"["a\nb"]"#,
+        r#"["a\u202eb"]"#,
+        r#"["a\u200bb"]"#,
+        r#"["  "]"#,
+        r#"["😀"]"#,
+        r#"[1]"#,
+        r#"null"#,
+    ] {
+        assert!(decode_request(set(bad).as_bytes()).is_err(), "{bad}");
+    }
+    // Without the labels, or with another key: refused.
+    let missing = req_doc(&format!(
+        r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}"}}}}"#
+    ));
+    assert!(decode_request(missing.as_bytes()).is_err());
+
+    // A view: the labels are required, and never more than the folders.
+    let page = |view: &str| {
+        ok_doc(&format!(
+            r#"{{"execProfiles":{{"items":[{view}],"omitted":0,"nextAfter":null}}}}"#
+        ))
+    };
+    assert!(decode_response(page(EXEC_VIEW).as_bytes()).is_ok());
+    let more = EXEC_VIEW.replace(r#""cwdLabels":["앱"]"#, r#""cwdLabels":["앱","둘"]"#);
+    assert!(decode_response(page(&more).as_bytes()).is_err());
+    let none = EXEC_VIEW.replace(r#""cwdLabels":["앱"],"#, "");
+    assert!(decode_response(page(&none).as_bytes()).is_err());
+    let path = EXEC_VIEW.replace(r#""cwdLabels":["앱"]"#, r#""cwdLabels":["D:\w"]"#);
+    assert!(decode_response(page(&path).as_bytes()).is_err());
 }

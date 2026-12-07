@@ -220,6 +220,9 @@ pub struct Model {
     /// How many AI CLI profile registrations and updates were answered `configSaved`: the form
     /// closes when this goes up.
     pub exec_saved: u64,
+    /// How many folder-label saves were answered `configSaved`: the label form closes when this
+    /// goes up.
+    pub exec_labels_saved: u64,
     /// Per run, the ones whose newest result is unclear (`configSaveUnknown`, or no answer):
     /// what is on disk may differ from what the run shows, until a later save of the same one
     /// is answered `configSaved`, or the run ends.
@@ -253,6 +256,7 @@ impl Model {
             tracked: HashMap::new(),
             exec_sent: HashMap::new(),
             exec_saved: 0,
+            exec_labels_saved: 0,
             unclear: HashSet::new(),
         }
     }
@@ -464,7 +468,7 @@ impl Model {
     fn on_exec_change(&mut self, id: ActionId, now: Instant) {
         let sent = self.exec_sent.remove(&id);
         let report = self.record_mut(id).and_then(|r| r.report.as_ref());
-        let (done, review) = match report {
+        let (done, labels, review) = match report {
             Some(ChangeReport::Change(
                 ChangeOutcome::Answered {
                     ok: OkResult::ConfigSaved(saved),
@@ -476,6 +480,7 @@ impl Model {
                     saved.change,
                     ConfigDone::ExecProfileCreated(_) | ConfigDone::ExecProfileUpdated(_)
                 ),
+                matches!(saved.change, ConfigDone::ExecProfileCwdLabelsSaved(_)),
                 None,
             ),
             Some(ChangeReport::Change(
@@ -484,11 +489,15 @@ impl Model {
                     ..
                 },
                 _,
-            )) => (false, Some(review.clone())),
-            _ => (false, None),
+            )) => (false, false, Some(review.clone())),
+            _ => (false, false, None),
         };
         if done {
             self.exec_saved += 1;
+        }
+        // The folder-label form closes once its labels are saved.
+        if labels {
+            self.exec_labels_saved += 1;
         }
         if let (Some((run, change)), Some(review)) = (sent, review)
             && let Some(target) = ConfigTarget::exec_review(change, review, run)

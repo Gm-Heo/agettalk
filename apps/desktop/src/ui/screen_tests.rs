@@ -1433,6 +1433,7 @@ fn exec_view(state: bridge_admin::proto::ExecState) -> bridge_admin::proto::Exec
         args: Bounded::new(vec![]).unwrap(),
         resume_args: None,
         cwd_choices: Bounded::new(vec![ExecPath::new(r"C:\Work").unwrap()]).unwrap(),
+        cwd_labels: Bounded::new(vec![]).unwrap(),
         env_set: Bounded::new(vec![]).unwrap(),
         env_pass: Bounded::new(vec![]).unwrap(),
         access: ExecAccess::Workdir,
@@ -1713,6 +1714,90 @@ fn a_review_opens_its_dialog_and_is_confirmed_with_the_word() {
     w.settle(&mut model, None, t0);
     assert!(w.state.config.exec_form.is_none(), "closed once saved");
     assert!(model.vm.dialog().is_none(), "a saved change has no review");
+}
+
+/// "폴더 이름…" opens the label form filled from the list (sends nothing); its dialog asks
+/// nothing to type and sends only the labels; once saved, the form closes.
+#[test]
+fn folder_labels_open_a_form_and_close_once_saved() {
+    use crate::worker::Event;
+    use crate::worker::control::{ChangeReport, ControlEvent};
+    use admin_view::config::{ConfigChange, ConfigTarget};
+    use admin_view::convert::ChangeOutcome;
+    use admin_view::dialog::Dialog;
+    use bridge_admin::proto::{
+        ActionState, ConfigDone, ConfigSave, ConfigSaved, ExecProfileRef, ExecState, OkResult,
+    };
+    let t0 = Instant::now();
+    let sent = Sent::default();
+    let mut model = model_with(&Spec::default(), t0);
+    model.config.exec_profiles.page = Some(exec_page(vec![exec_view(ExecState::Approved)]));
+    model.config.exec_profiles.instance = Some(inst(1));
+    let mut w = Window::new(Screen::ExecProfiles);
+    let (_, frame) = w.settle(&mut model, None, t0);
+    let button = frame.probes[&Probe::ExecLabels];
+    assert!(button.enabled);
+    let (_, actions) = w.click(&mut model, None, button.rect.center(), t0);
+    act_all(&mut model, actions, t0, &sent);
+    assert_eq!(sent.changes(), 0, "the form sends nothing");
+    let form = w.state.config.exec_labels.clone().expect("the label form");
+    assert_eq!(form.labels, vec![String::new()]);
+
+    let mut form = form;
+    form.labels[0] = "회사 일".into();
+    let target = ConfigTarget::exec_labels(&form).unwrap();
+    model.act(UiAction::OpenConfig(Box::new(target)), t0, &sent);
+    match model.vm.dialog() {
+        Some(Dialog::Config(d)) => {
+            assert_eq!(d.title(), "작업 폴더 이름 저장");
+            assert!(d.prompts().is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    w.settle(&mut model, None, t0);
+    let later = t0 + ms(400);
+    w.settle(&mut model, None, later);
+    model.act(UiAction::ConfirmConfig, later, &sent);
+    assert_eq!(sent.changes(), 1);
+    let id = match sent.cmds.borrow().last() {
+        Some(ControlCmd::Change {
+            id,
+            intent:
+                ChangeIntent::Config {
+                    change: ConfigChange::ExecProfileCwdLabelsSet(s),
+                    ..
+                },
+        }) => {
+            assert_eq!(s.cwd_labels.as_slice()[0].as_str(), "회사 일");
+            *id
+        }
+        other => panic!("{other:?}"),
+    };
+    let saved = OkResult::ConfigSaved(ConfigSaved {
+        change: ConfigDone::ExecProfileCwdLabelsSaved(ExecProfileRef {
+            profile_id: form.profile.profile_id.clone(),
+        }),
+        save: ConfigSave::Saved,
+    });
+    model.apply(
+        Event::Control(ControlEvent::Change {
+            id,
+            report: ChangeReport::Change(
+                ChangeOutcome::Answered {
+                    ok: saved,
+                    earlier_unknown: false,
+                    instance_id: inst(1),
+                    seq: 2,
+                    force_warning: None,
+                },
+                ActionState::Answered,
+            ),
+        }),
+        later,
+    );
+    w.settle(&mut model, None, later);
+    assert!(w.state.config.exec_labels.is_none(), "closed once saved");
+    assert_eq!(model.exec_saved, 0, "not a profile save");
 }
 
 /// SEC-ISO-LABEL on the drawing code too: the screen's own labels never say that a profile is

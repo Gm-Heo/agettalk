@@ -601,6 +601,10 @@ pub fn config_saved(s: &ConfigSaved) -> String {
         ConfigDone::ExecProfileDisabled(p) => {
             format!("실행 프로필을 비활성화했습니다: {}", p.profile_id.as_str())
         }
+        ConfigDone::ExecProfileCwdLabelsSaved(p) => format!(
+            "작업 폴더 이름을 저장했습니다: {}. 재승인은 필요 없고, 휴대폰은 프로필 목록을 다시 읽을 때 새 이름을 봅니다",
+            p.profile_id.as_str()
+        ),
         ConfigDone::DevicePermissionSet(p) => format!(
             "기기 {}의 방 만들기 권한을 {}. 연결 중인 휴대폰에도 다음 요청부터 적용됩니다",
             p.device_id,
@@ -2598,8 +2602,9 @@ pub fn room_create_line(granted: bool) -> &'static str {
 
 use bridge_admin::proto::{
     EXEC_ACCESS_LABEL, EXEC_APPROVAL_LIMIT_LABEL, EXEC_REAPPROVE_WORD, EXEC_SHELL_LABEL,
-    EXEC_SHELL_WORD, ExecApproval, ExecClass, ExecDetectors, ExecLooseningCode, ExecProfileReview,
-    ExecProfileSpec, ExecProfileView, ExecReadiness, ExecReviewAction, ExecState, ReapprovalCode,
+    EXEC_SHELL_WORD, ExecApproval, ExecClass, ExecCwdLabelsSet, ExecDetectors, ExecLooseningCode,
+    ExecProfileReview, ExecProfileSpec, ExecProfileView, ExecReadiness, ExecReviewAction,
+    ExecState, ReapprovalCode,
 };
 
 pub const EXEC_NOTE: &str = "AI CLI 실행 파일은 이 PC에서만 등록합니다. 휴대폰은 등록된 프로필을 고르기만 하고 경로·인자·환경 변수를 보내지 않도록 되어 있습니다(AI 방 시작은 아직 연결 전). 파일의 해시·크기·실제 경로는 Bridge가 파일을 직접 읽어 잽니다.";
@@ -2622,6 +2627,10 @@ pub const EXEC_REVIEW_NOTHING: &str =
     "아직 아무것도 바뀌지 않았습니다. 아래 내용을 확인하고 확인 단어를 입력하면 적용합니다.";
 pub const EXEC_SHELL_WARNING: &str = "▲ 셸은 휴대폰이 보낸 글을 명령으로 실행합니다. 이 PC 사용자 계정이 할 수 있는 모든 일이 그 대상입니다.";
 pub const EXEC_DISABLE_WARNING: &str = "비활성화는 되돌릴 수 없습니다. 이 프로필로는 새 방을 시작할 수 없고, 다시 쓰려면 새로 등록해야 합니다.";
+pub const EXEC_LABELS_NOTE: &str = "휴대폰에서 AI 방을 만들 때 작업 폴더를 이 이름으로 고릅니다(경로는 보내지 않음). 비워 두면 휴대폰에는 ‘폴더 1’, ‘폴더 2’처럼 보입니다. 이름만 바꾸는 것은 재승인이 필요 없고, 실행 중인 방도 그대로입니다.";
+pub const EXEC_LABELS_WARNING: &str =
+    "▲ 폴더 이름은 휴대폰에 그대로 보입니다. 비밀번호·토큰 같은 비밀이나 경로를 적지 마세요.";
+pub const EXEC_LABELS_TOO_MANY: &str = "폴더 이름이 폴더 수보다 많습니다.";
 pub const EXEC_REAPPROVE_INFO: &str = "다시 승인하려면 Bridge가 파일을 지금 다시 잰 뒤, 이전 값과 비교한 내용을 보여 줍니다. 이 단계에서는 아무것도 바뀌지 않습니다.";
 
 /// A word that a review asks for → the prompt that asks for it.
@@ -2800,6 +2809,19 @@ pub fn exec_profile_detail(p: &ExecProfileView) -> Vec<String> {
         "작업 폴더: {}",
         exec_list_text(p.cwd_choices.as_slice().iter().map(|c| c.as_str()))
     ));
+    if p.cwd_labels
+        .as_slice()
+        .iter()
+        .any(|l| !l.as_str().is_empty())
+    {
+        lines.push(format!(
+            "휴대폰에 보이는 폴더 이름: {}",
+            (0..p.cwd_choices.as_slice().len())
+                .map(|i| cwd_label_text(i, p.cwd_labels.as_slice().get(i).map(|l| l.as_str())))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ));
+    }
     for v in p.env_set.as_slice() {
         lines.push(format!(
             "환경 변수: {}={}",
@@ -3026,6 +3048,50 @@ pub fn exec_reapprove_lines(p: &ExecProfileView) -> Vec<String> {
     lines
 }
 
+/// What the phone shows for folder `i` (0-based): its label, or "폴더 N".
+fn cwd_label_text(i: usize, label: Option<&str>) -> String {
+    match label.filter(|l| !l.is_empty()) {
+        Some(l) => quoted_name(&safe_name(l)),
+        None => format!("폴더 {}(이름 없음)", i + 1),
+    }
+}
+
+/// The dialog of a label change: each folder with its label now and after.
+pub fn exec_labels_lines(p: &ExecProfileView, set: &ExecCwdLabelsSet) -> Vec<String> {
+    let mut lines = vec![format!(
+        "작업 폴더 이름을 바꿀 AI CLI 프로필: {} ({})",
+        exec_profile_title(p),
+        safe_name(p.profile_id.as_str())
+    )];
+    let old = p.cwd_labels.as_slice();
+    let new = set.cwd_labels.as_slice();
+    for (i, folder) in p.cwd_choices.as_slice().iter().enumerate() {
+        let was = old.get(i).map(|l| l.as_str());
+        let now = new.get(i).map(|l| l.as_str());
+        let (was, now) = (cwd_label_text(i, was), cwd_label_text(i, now));
+        let change = if was == now {
+            format!("{now} (그대로)")
+        } else {
+            format!("{was} → {now}")
+        };
+        lines.push(format!(
+            "폴더 {} {}: {change}",
+            i + 1,
+            safe_name(folder.as_str())
+        ));
+    }
+    lines.push(EXEC_LABELS_NOTE.to_owned());
+    lines
+}
+
+pub fn exec_bad_cwd_label(i: usize, v: &str) -> String {
+    format!(
+        "폴더 {} 이름을 쓸 수 없습니다(64바이트까지, 줄바꿈·제어 문자·보이지 않는 문자·이모지·/ \\ : 는 안 됨): {}",
+        i + 1,
+        safe_name(v)
+    )
+}
+
 pub fn exec_disable_line(p: &ExecProfileView) -> String {
     format!(
         "비활성화할 AI CLI 프로필: {} ({})",
@@ -3210,7 +3276,7 @@ pub fn exec_review_lines(r: &ExecProfileReview) -> Vec<String> {
 pub fn exec_error(code: ErrorCode) -> Option<&'static str> {
     Some(match code {
         ErrorCode::ConfigLocked => {
-            "긴급 차단 중이라 AI CLI 프로필을 넓히는 변경(등록·재승인·완화하는 수정)은 하지 않았습니다. 비활성화와 좁히기만 하는 수정은 됩니다. 차단을 해제한 뒤 다시 하세요"
+            "긴급 차단 중이라 AI CLI 프로필을 넓히는 변경(등록·재승인·완화하는 수정)과 작업 폴더 이름 저장은 하지 않았습니다. 비활성화와 좁히기만 하는 수정은 됩니다. 차단을 해제한 뒤 다시 하세요"
         }
         ErrorCode::FileUnreadable => {
             "실행 파일이나 진입 파일, 작업 폴더를 읽을 수 없습니다(없음, 파일이 아님, 512 MiB를 넘는 큰 파일, 다른 프로그램이 열어 둠, 재는 데 너무 오래 걸림, Linux·macOS에서 경로를 따라가는 도중 링크가 나타남). 링크는 실제 경로로 따라가며 그 자체로는 원인이 아닙니다. 경로를 확인하세요"
@@ -3219,7 +3285,7 @@ pub fn exec_error(code: ErrorCode) -> Option<&'static str> {
             "이 실행 파일은 등록할 수 없습니다(Windows는 .exe만 가능하며 .cmd·.bat·.ps1·.lnk는 안 됨, sudo·runas 같은 권한 상승 도구도 안 됨). Linux·macOS에서는 setuid·setgid 파일, 그룹이나 다른 사용자가 쓸 수 있는 파일, 소유자가 맞지 않는 파일도 등록할 수 없습니다"
         }
         ErrorCode::InvalidProfile => {
-            "AI CLI 프로필이 규칙에 맞지 않습니다(경로 모양, 인자·폴더·환경 변수 개수와 이름, 승인 시간, 화면 크기, 셸 표시). Bridge가 받지 않았습니다"
+            "AI CLI 프로필이 규칙에 맞지 않습니다(경로 모양, 인자·폴더·환경 변수 개수와 이름, 승인 시간, 화면 크기, 셸 표시, 폴더 이름). Bridge가 받지 않았습니다"
         }
         ErrorCode::ItemNotFound => "그런 AI CLI 프로필이 없거나 이미 비활성화되었습니다",
         _ => return None,

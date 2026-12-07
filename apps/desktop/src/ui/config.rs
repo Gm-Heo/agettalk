@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use admin_view::actions::UserAction;
 use admin_view::config::{ConfigScreen, ConfigTarget, Listed, NetworkForm};
-use admin_view::exec_profile::ExecForm;
+use admin_view::exec_profile::{ExecForm, ExecLabelsForm};
 use admin_view::profile_form::{ProfileForm, TlsChoice};
 use admin_view::text;
 use bridge_admin::proto::{
@@ -43,6 +43,10 @@ pub struct ConfigUi {
     /// (`Model::exec_saved`).
     pub exec_form: Option<ExecForm>,
     pub exec_saved_seen: u64,
+    /// The folder-label form of one profile. Closes once its labels are saved
+    /// (`Model::exec_labels_saved`).
+    pub exec_labels: Option<ExecLabelsForm>,
+    pub exec_labels_saved_seen: u64,
 }
 
 /// Whether the owner may open a change's dialog on `screen` now: not while another dialog is
@@ -444,6 +448,10 @@ pub fn exec_profiles(
         state.exec_saved_seen = model.exec_saved;
         state.exec_form = None;
     }
+    if model.exec_labels_saved != state.exec_labels_saved_seen {
+        state.exec_labels_saved_seen = model.exec_labels_saved;
+        state.exec_labels = None;
+    }
     let screen = ConfigScreen::ExecProfiles;
     theme::caption(ui, text::EXEC_NOTE);
     ui.add_space(4.0);
@@ -462,6 +470,12 @@ pub fn exec_profiles(
         let close = theme::card(ui, |ui| exec_form(ui, form, model, change, frame));
         if close {
             state.exec_form = None;
+        }
+    }
+    if let Some(form) = &mut state.exec_labels {
+        let close = theme::card(ui, |ui| exec_labels_form(ui, form, model, change, frame));
+        if close {
+            state.exec_labels = None;
         }
     }
     let items = list.page.as_ref().map_or(&[][..], |p| p.items.as_slice());
@@ -512,6 +526,13 @@ pub fn exec_profiles(
                 ui.horizontal_wrapped(|ui| {
                     if ui.add(theme::button("수정…")).clicked() {
                         state.exec_form = Some(ExecForm::edit(view, list.instance));
+                    }
+                    let labels = ui.add(theme::button("폴더 이름…"));
+                    if i == 0 {
+                        frame.probe(Probe::ExecLabels, &labels);
+                    }
+                    if labels.clicked() {
+                        state.exec_labels = Some(ExecLabelsForm::new(view, list.instance));
                     }
                     let reapprove = ui.add_enabled(change, theme::primary(ui, "다시 승인…"));
                     if i == 0 {
@@ -631,6 +652,74 @@ fn exec_form(
     // An update filled from a list of another run: never sent (the view-model refuses it too).
     let other_run =
         form.update.is_some() && form.listed_in != model.vm.last_state().map(|l| l.instance_id);
+    if other_run {
+        ui.label(theme::attention(ui, text::CONFIG_OTHER_RUN).strong());
+    }
+    let mut close = false;
+    ui.horizontal(|ui| {
+        let ready = change
+            && !other_run
+            && checked
+                .as_ref()
+                .is_ok_and(|t| !(t.loosens() && model.vm.config_locked()));
+        if ui.add_enabled(ready, theme::primary(ui, "확인…")).clicked()
+            && let Ok(target) = checked
+        {
+            open(frame, target);
+        }
+        if ui.add(theme::button("닫기")).clicked() {
+            close = true;
+        }
+    });
+    close
+}
+
+/// The folder-label form of one listed profile: one line per folder, shown with its path. The
+/// labels go to the phone, so the form says so and asks for no secret. Returns whether the owner
+/// closed it.
+fn exec_labels_form(
+    ui: &mut Ui,
+    form: &mut ExecLabelsForm,
+    model: &Model,
+    change: bool,
+    frame: &mut Frame,
+) -> bool {
+    ui.label(theme::section_title(&format!(
+        "작업 폴더 이름: {}",
+        text::exec_profile_title(&form.profile)
+    )));
+    ui.spacing_mut().item_spacing.y = 6.0;
+    theme::caption(ui, text::EXEC_LABELS_NOTE);
+    ui.label(theme::attention(ui, text::EXEC_LABELS_WARNING).strong());
+    let folders: Vec<String> = form
+        .profile
+        .cwd_choices
+        .as_slice()
+        .iter()
+        .map(|c| text::safe_name(c.as_str()))
+        .collect();
+    for (i, folder) in folders.iter().enumerate() {
+        let Some(label) = form.labels.get_mut(i) else {
+            break;
+        };
+        let key = format!("폴더 {}", i + 1);
+        theme::row(ui, &key, |ui| {
+            ui.add(
+                TextEdit::singleline(label)
+                    .hint_text(key.as_str())
+                    .desired_width(200.0),
+            );
+            ui.weak(folder.as_str());
+        });
+    }
+    let checked = ConfigTarget::exec_labels(form);
+    if let Err(problems) = &checked {
+        for (_, p) in problems {
+            ui.label(theme::attention(ui, format!("▲ {p}")));
+        }
+    }
+    // Filled from a list of another run: never sent (the view-model refuses it too).
+    let other_run = form.listed_in != model.vm.last_state().map(|l| l.instance_id);
     if other_run {
         ui.label(theme::attention(ui, text::CONFIG_OTHER_RUN).strong());
     }

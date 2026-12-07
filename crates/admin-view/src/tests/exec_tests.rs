@@ -6,9 +6,9 @@ use std::time::Instant;
 use bridge_admin::proto::{
     Bounded, DisplayName, EXEC_ACCESS_LABEL, EXEC_REAPPROVE_WORD, EXEC_SHELL_LABEL,
     EXEC_SHELL_WORD, EnvName, EnvValue, ErrorCode, ExecAccess, ExecApproval, ExecArg, ExecClass,
-    ExecDetectors, ExecEntryFileView, ExecEnvVar, ExecLooseningCode, ExecPath, ExecProfileId,
-    ExecProfileReview, ExecProfileView, ExecPty, ExecReadiness, ExecReviewAction, ExecState,
-    HashPrefix, OkResult, ReadResult, ReapprovalCode, SafeU64, Sha256Hex,
+    ExecCwdLabel, ExecDetectors, ExecEntryFileView, ExecEnvVar, ExecLooseningCode, ExecPath,
+    ExecProfileId, ExecProfileReview, ExecProfileView, ExecPty, ExecReadiness, ExecReviewAction,
+    ExecState, HashPrefix, OkResult, ReadResult, ReapprovalCode, SafeU64, Sha256Hex,
 };
 use bridge_admin::proto::{ConfirmText, ExecProfilesPage};
 
@@ -16,7 +16,7 @@ use super::{Spec, inst, last};
 use crate::config::{
     ConfigChange, ConfigDialog, ConfigList, ConfigLists, ConfigScreen, ConfigTarget,
 };
-use crate::exec_profile::{ExecField, ExecForm};
+use crate::exec_profile::{ExecField, ExecForm, ExecLabelsForm};
 use crate::text;
 
 const FORBIDDEN: [&str; 5] = ["restricted", "workspace", "제한 모드", "격리됨", "샌드박스"];
@@ -45,6 +45,7 @@ fn view(state: ExecState, reasons: &[ReapprovalCode], class: ExecClass) -> ExecP
         args: Bounded::new(vec![ExecArg::new("--resume").unwrap()]).unwrap(),
         resume_args: None,
         cwd_choices: Bounded::new(vec![ExecPath::new(r"C:\Work").unwrap()]).unwrap(),
+        cwd_labels: Bounded::new(vec![]).unwrap(),
         env_set: Bounded::new(vec![ExecEnvVar {
             name: EnvName::new("MODE").unwrap(),
             value: EnvValue::new("fast").unwrap(),
@@ -823,4 +824,119 @@ fn the_errors_of_this_screen_say_what_they_mean_for_a_profile() {
         &[],
     )));
     assert!(answered.contains("아직 바뀐 것은 없습니다"), "{answered}");
+}
+
+// ------------------------------------------------------------------ folder labels
+
+fn two_folders() -> ExecProfileView {
+    let mut v = approved();
+    v.cwd_choices = Bounded::new(vec![
+        ExecPath::new(r"C:\Work").unwrap(),
+        ExecPath::new(r"D:\Clients\acme").unwrap(),
+    ])
+    .unwrap();
+    v.cwd_labels = Bounded::new(vec![ExecCwdLabel::new("회사").unwrap()]).unwrap();
+    v
+}
+
+/// The label form: one input per folder, filled from the list; each label checked by the rule;
+/// trailing empty ones not sent. The dialog warns that the phone sees them, asks nothing to type
+/// (no approval), is refused during the lock, and sends only the labels.
+#[test]
+fn folder_labels_are_typed_per_folder_and_need_no_approval() {
+    let t0 = Instant::now();
+    let v = two_folders();
+    let mut f = ExecLabelsForm::new(&v, Some(inst(1)));
+    assert_eq!(f.labels, vec!["회사".to_owned(), String::new()]);
+
+    for bad in [
+        "a/b",
+        r"a\b",
+        "C:",
+        "a\nb",
+        "a\u{202E}b",
+        "😀",
+        &"a".repeat(65),
+    ] {
+        f.labels[1] = bad.to_owned();
+        let problems = f.validate().unwrap_err();
+        assert_eq!(problems.len(), 1, "{bad:?}");
+        assert_eq!(problems[0].0, 1);
+        assert!(
+            problems[0].1.starts_with("폴더 2 이름"),
+            "{}",
+            problems[0].1
+        );
+        assert!(ConfigTarget::exec_labels(&f).is_err());
+    }
+    // Spaces around are dropped; an empty last label is not sent.
+    f.labels = vec!["  개인 ".into(), "   ".into()];
+    let set = f.validate().unwrap();
+    assert_eq!(set.profile_id, id('1'));
+    assert_eq!(
+        set.cwd_labels.as_slice(),
+        &[ExecCwdLabel::new("개인").unwrap()]
+    );
+    f.labels = vec![String::new(), "고객".into()];
+    let target = ConfigTarget::exec_labels(&f).unwrap();
+    assert!(target.loosens(), "refused during the emergency lock");
+    let d = open(target, t0);
+    assert_eq!(d.title(), "작업 폴더 이름 저장");
+    assert!(d.prompts().is_empty(), "no word: no approval");
+    assert!(
+        d.warnings()
+            .iter()
+            .any(|w| w.contains("휴대폰에 그대로") && w.contains("비밀"))
+    );
+    let lines = d.lines().join("\n");
+    assert!(lines.contains("폴더 1"), "{lines}");
+    assert!(lines.contains("\"회사\" → 폴더 1(이름 없음)"), "{lines}");
+    assert!(lines.contains("폴더 2(이름 없음) → \"고객\""), "{lines}");
+    assert!(lines.contains("재승인이 필요 없"), "{lines}");
+    // Nothing to type: armed only once drawn and a moment later.
+    assert!(!d.armed(t0));
+    match d.confirm() {
+        Some(ConfigChange::ExecProfileCwdLabelsSet(s)) => {
+            assert_eq!(s.profile_id, id('1'));
+            let labels: Vec<&str> = s.cwd_labels.as_slice().iter().map(|l| l.as_str()).collect();
+            assert_eq!(labels, ["", "고객"]);
+            let cmd = ConfigChange::ExecProfileCwdLabelsSet(s).into_command();
+            assert!(matches!(
+                cmd,
+                bridge_admin::proto::Command::ExecProfileCwdLabelsSet(_)
+            ));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Not for a disabled profile.
+    let mut off = two_folders();
+    off.state = ExecState::Disabled;
+    assert!(ConfigTarget::exec_labels(&ExecLabelsForm::new(&off, Some(inst(1)))).is_err());
+
+    // The card shows what the phone sees; without labels the line is left out.
+    let card = text::exec_profile_detail(&v).join("\n");
+    assert!(
+        card.contains("휴대폰에 보이는 폴더 이름: \"회사\" · 폴더 2(이름 없음)"),
+        "{card}"
+    );
+    assert!(
+        !text::exec_profile_detail(&approved())
+            .join("\n")
+            .contains("휴대폰에 보이는")
+    );
+    // The saved answer says no reapproval was needed.
+    let saved = text::config_saved(&bridge_admin::proto::ConfigSaved {
+        change: bridge_admin::proto::ConfigDone::ExecProfileCwdLabelsSaved(
+            bridge_admin::proto::ExecProfileRef {
+                profile_id: id('1'),
+            },
+        ),
+        save: bridge_admin::proto::ConfigSave::Saved,
+    });
+    assert!(saved.contains("재승인은 필요 없"), "{saved}");
+    // No text of it says "isolated".
+    for line in [text::EXEC_LABELS_NOTE, text::EXEC_LABELS_WARNING] {
+        let lower = line.to_lowercase();
+        assert!(FORBIDDEN.iter().all(|w| !lower.contains(w)), "{line}");
+    }
 }

@@ -27,20 +27,20 @@ use std::time::{Duration, Instant};
 use bridge_admin::proto::{
     ApprovalKeyApprove, ApprovalKeyRef, ApprovalKeyStatus, ApprovalKeyView, ApprovalKeysPage,
     AttemptProblem, Command, ConfirmText, DbChannelBinding, Device, DeviceId, DevicePermissionSet,
-    DisplayName, EXEC_PROFILES_PAGE_MAX, Empty, EndpointRef, ExecConfirm, ExecProfileCreate,
-    ExecProfileId, ExecProfileReapprove, ExecProfileRef, ExecProfileReview, ExecProfileSpec,
-    ExecProfileUpdate, ExecProfileView, ExecProfilesList, ExecReviewAction, ExecState,
-    GrantablePermission, HostKeyApprove, HostKeyView, HostKeysPage, InstanceId, LanAddress,
-    NetworkRunning, NetworkSpec, NetworkView, OkResult, PROFILES_PAGE_MAX, PageLimit, PcPath,
-    ProfileId, ProfileKind, ProfileRef, ProfileSpec, ProfileUpdate, ProfileView, ProfilesList,
-    ReadResult, Revocation, RoomId, RoomRef, RoomView, RoomsPage, Sas, SshKeyId, SshKeyImport,
-    SshKeyRef, SshKeyView, SshKeysPage, TlsAnchor,
+    DisplayName, EXEC_PROFILES_PAGE_MAX, Empty, EndpointRef, ExecConfirm, ExecCwdLabelsSet,
+    ExecProfileCreate, ExecProfileId, ExecProfileReapprove, ExecProfileRef, ExecProfileReview,
+    ExecProfileSpec, ExecProfileUpdate, ExecProfileView, ExecProfilesList, ExecReviewAction,
+    ExecState, GrantablePermission, HostKeyApprove, HostKeyView, HostKeysPage, InstanceId,
+    LanAddress, NetworkRunning, NetworkSpec, NetworkView, OkResult, PROFILES_PAGE_MAX, PageLimit,
+    PcPath, ProfileId, ProfileKind, ProfileRef, ProfileSpec, ProfileUpdate, ProfileView,
+    ProfilesList, ReadResult, Revocation, RoomId, RoomRef, RoomView, RoomsPage, Sas, SshKeyId,
+    SshKeyImport, SshKeyRef, SshKeyView, SshKeysPage, TlsAnchor,
 };
 use bridge_admin::transport::RequestError;
 pub use zeroize::Zeroizing;
 
 use crate::dialog::DialogClosed;
-use crate::exec_profile::ExecForm;
+use crate::exec_profile::{ExecForm, ExecLabelsForm};
 use crate::profile_form::{FormProblem, Loosening, ProfileForm, update_loosenings};
 use crate::status::{LastState, StateKind};
 use crate::text;
@@ -499,6 +499,8 @@ pub enum ConfigChange {
     ExecProfileUpdate(ExecProfileUpdate),
     ExecProfileReapprove(ExecProfileReapprove),
     ExecProfileDisable(ExecProfileRef),
+    /// The folder labels only: never reviewed.
+    ExecProfileCwdLabelsSet(ExecCwdLabelsSet),
 }
 
 impl ConfigChange {
@@ -558,7 +560,8 @@ impl ConfigChange {
             ConfigChange::ExecProfileCreate(_)
             | ConfigChange::ExecProfileUpdate(_)
             | ConfigChange::ExecProfileReapprove(_)
-            | ConfigChange::ExecProfileDisable(_) => ConfigScreen::ExecProfiles,
+            | ConfigChange::ExecProfileDisable(_)
+            | ConfigChange::ExecProfileCwdLabelsSet(_) => ConfigScreen::ExecProfiles,
         }
     }
 
@@ -580,6 +583,7 @@ impl ConfigChange {
             ConfigChange::ExecProfileUpdate(u) => Command::ExecProfileUpdate(u),
             ConfigChange::ExecProfileReapprove(r) => Command::ExecProfileReapprove(r),
             ConfigChange::ExecProfileDisable(d) => Command::ExecProfileDisable(d),
+            ConfigChange::ExecProfileCwdLabelsSet(l) => Command::ExecProfileCwdLabelsSet(l),
         }
     }
 }
@@ -650,6 +654,11 @@ enum Target {
     },
     ExecReapprove(Box<ExecProfileView>),
     ExecDisable(Box<ExecProfileView>),
+    /// Save the folder labels of a listed profile (shown on the phone; no approval).
+    ExecLabels {
+        view: Box<ExecProfileView>,
+        set: ExecCwdLabelsSet,
+    },
     /// The daemon's answer to one of the four, **with nothing changed**: what it measured and
     /// the word to type. `change` is what was sent (`again`: with a confirmation, which the
     /// daemon didn't take because its review is another now).
@@ -686,6 +695,8 @@ impl Target {
             | Target::ExecUpdate { .. }
             | Target::ExecReapprove(_)
             | Target::ExecReview { .. } => true,
+            // Not a tightening: the daemon refuses it during the lock.
+            Target::ExecLabels { .. } => true,
             Target::ExecDisable(_) => false,
             // Turning same-network access on (or keeping it on), or giving a permission.
             Target::NetworkSet { spec, .. } => spec.lan_access,
@@ -717,6 +728,7 @@ impl Target {
             | Target::ExecUpdate { .. }
             | Target::ExecReapprove(_)
             | Target::ExecDisable(_)
+            | Target::ExecLabels { .. }
             | Target::ExecReview { .. } => ConfigScreen::ExecProfiles,
         }
     }
@@ -968,6 +980,22 @@ impl ConfigTarget {
             .then(|| ConfigTarget::listed(Target::ExecDisable(Box::new(view.clone())), run))
     }
 
+    /// Save the folder labels typed in `form`, for the run whose list showed the profile. Not
+    /// for a disabled profile; every label must pass the rule.
+    pub fn exec_labels(form: &ExecLabelsForm) -> Result<Self, Vec<(usize, String)>> {
+        if form.profile.state == ExecState::Disabled {
+            return Err(vec![(0, text::EXEC_DISABLED_NOTE.to_owned())]);
+        }
+        let set = form.validate()?;
+        Ok(ConfigTarget::listed(
+            Target::ExecLabels {
+                view: Box::new(form.profile.clone()),
+                set,
+            },
+            form.listed_in,
+        ))
+    }
+
     /// The daemon's review of `change`, sent to run `run`: the dialog that shows it and asks
     /// for its word. `None` if the review doesn't answer that change (another action or
     /// profile), so a review can't be confirmed for another command. `again`: `change` already
@@ -1154,6 +1182,7 @@ impl ConfigDialog {
             Target::ExecUpdate { .. } => "AI CLI 프로필 수정",
             Target::ExecReapprove(_) => "AI CLI 프로필 재승인",
             Target::ExecDisable(_) => "AI CLI 프로필 비활성화",
+            Target::ExecLabels { .. } => "작업 폴더 이름 저장",
             Target::ExecReview { review, .. } => text::exec_review_title(review.action),
         }
     }
@@ -1176,6 +1205,7 @@ impl ConfigDialog {
             Target::ExecUpdate { .. } => "수정",
             Target::ExecReapprove(_) => "측정해서 확인 화면 열기",
             Target::ExecDisable(_) => "비활성화",
+            Target::ExecLabels { .. } => "저장",
             Target::ExecReview { review, .. } => match review.action {
                 ExecReviewAction::Create => "등록 확정",
                 ExecReviewAction::Update => "수정 확정",
@@ -1228,6 +1258,7 @@ impl ConfigDialog {
             }
             Target::ExecReapprove(view) => text::exec_reapprove_lines(view),
             Target::ExecDisable(view) => vec![text::exec_disable_line(view)],
+            Target::ExecLabels { view, set } => text::exec_labels_lines(view, set),
             Target::ExecReview { review, .. } => text::exec_review_lines(review),
         }
     }
@@ -1267,6 +1298,7 @@ impl ConfigDialog {
                 out.push(text::EXEC_SHELL_WARNING.to_owned());
             }
             Target::ExecDisable(_) => out.push(text::EXEC_DISABLE_WARNING.to_owned()),
+            Target::ExecLabels { .. } => out.push(text::EXEC_LABELS_WARNING.to_owned()),
             Target::ExecReview { review, again, .. } => {
                 out.extend(text::exec_review_warnings(review, *again));
             }
@@ -1337,6 +1369,8 @@ impl ConfigDialog {
             Target::ExecDisable(view) => {
                 vec![exact(text::EXEC_ID_PROMPT, view.profile_id.as_str())]
             }
+            // Display only, no approval: the dialog and its button are the confirmation.
+            Target::ExecLabels { .. } => Vec::new(),
             Target::ExecReview { review, .. } => vec![exact(
                 text::exec_word_prompt(review.word.as_str()),
                 review.word.as_str(),
@@ -1444,6 +1478,7 @@ impl ConfigDialog {
             Target::ExecDisable(view) => ConfigChange::ExecProfileDisable(ExecProfileRef {
                 profile_id: view.profile_id.clone(),
             }),
+            Target::ExecLabels { set, .. } => ConfigChange::ExecProfileCwdLabelsSet(set.clone()),
             // The word as typed (it equals the review's word, which `ready` checked) and the
             // review it was typed for: the daemon applies it only if it gets this very review.
             Target::ExecReview { change, review, .. } => change.with_confirm(ExecConfirm {

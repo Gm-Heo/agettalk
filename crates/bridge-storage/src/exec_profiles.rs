@@ -36,6 +36,8 @@ const MAX_ARG: usize = 4096;
 const MIN_CWD_CHOICES: usize = 1;
 /// As `bridge_rooms::exec_profile::MAX_CWD_CHOICES`; also bounds a room's `cwd_index`.
 pub const MAX_CWD_CHOICES: usize = 16;
+/// As `bridge_rooms::exec_profile::MAX_CWD_LABEL_BYTES`.
+const MAX_CWD_LABEL: usize = 64;
 const MAX_ENTRY_FILES: usize = 8;
 const MAX_ENV_SET: usize = 64;
 const MAX_ENV_PASS: usize = 64;
@@ -87,6 +89,18 @@ pub(crate) fn path_ok(p: &str) -> bool {
 /// allows any other character).
 fn value_ok(v: &str, max: usize) -> bool {
     v.len() <= max && !v.contains('\0')
+}
+
+/// `cwd_labels` is written only when it has a label, and never as `[]`: one record, one form.
+/// A record without it (every record written before labels) reads as no label.
+fn non_empty_labels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v = Vec::<String>::deserialize(d)?;
+    if v.is_empty() {
+        return Err(serde::de::Error::custom(
+            "cwd_labels is left out when empty",
+        ));
+    }
+    Ok(v)
 }
 
 /// An environment variable name as stored (`bridge-rooms` checks the exact rule).
@@ -177,6 +191,16 @@ pub struct ExecProfileRecord {
     pub resume_args: Option<Vec<String>>,
     /// In registered order: a room names a folder by its index.
     pub cwd_choices: Vec<String>,
+    /// The owner's display labels of `cwd_choices`, by index: `""` is no label, at most one per
+    /// folder. Not content: outside the digest (`bridge-rooms` checks the label rule). Optional
+    /// in the record (added after schema 5 without a migration): left out when empty, and a
+    /// record without it has no label.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "non_empty_labels"
+    )]
+    pub cwd_labels: Vec<String>,
     pub env_set: Vec<EnvVarRecord>,
     pub env_pass: Vec<String>,
     /// `workdir`.
@@ -242,6 +266,11 @@ impl ExecProfileRecord {
             && self.resume_args.as_deref().is_none_or(argv_ok)
             && (MIN_CWD_CHOICES..=MAX_CWD_CHOICES).contains(&self.cwd_choices.len())
             && self.cwd_choices.iter().all(|c| path_ok(c))
+            && self.cwd_labels.len() <= self.cwd_choices.len()
+            && self
+                .cwd_labels
+                .iter()
+                .all(|l| l.is_empty() || (l.len() <= MAX_CWD_LABEL && text_ok(l)))
             && self.env_set.len() <= MAX_ENV_SET
             && self
                 .env_set
@@ -367,6 +396,7 @@ pub(crate) mod tests {
             args: vec!["--no-color".into(), String::new()],
             resume_args: Some(vec!["resume".into()]),
             cwd_choices: vec![r"D:\work\app".into(), r"D:\work\lib".into()],
+            cwd_labels: vec![],
             env_set: vec![EnvVarRecord {
                 name: "LANG".into(),
                 value: "ko_KR.UTF-8".into(),
@@ -491,6 +521,53 @@ pub(crate) mod tests {
             p.reapproval_reasons = vec!["file_hash".into(), "canonical_path".into()];
         });
         assert!(p.well_formed_strict());
+    }
+
+    /// Folder labels: added without a migration. A record without them (every record written
+    /// before) reads as no label and is written back byte for byte the same; labels round-trip;
+    /// `[]` is not a second form of "none"; more labels than folders, or a bad label, is
+    /// malformed.
+    #[test]
+    fn cwd_labels_are_optional_and_bounded() {
+        let p = exec_profile("exec-1");
+        let old_form = serde_json::to_string(&p).unwrap();
+        assert!(!old_form.contains("cwd_labels"), "left out when empty");
+        let read: ExecProfileRecord = serde_json::from_str(&old_form).unwrap();
+        assert!(read.cwd_labels.is_empty());
+        assert_eq!(serde_json::to_string(&read).unwrap(), old_form);
+
+        let labelled = ExecProfileRecord {
+            cwd_labels: vec![String::new(), "라이브러리".into()],
+            ..exec_profile("exec-1")
+        };
+        assert!(labelled.well_formed_strict());
+        let json = serde_json::to_string(&labelled).unwrap();
+        assert!(json.contains(r#""cwd_labels":["","라이브러리"]"#));
+        assert_eq!(
+            serde_json::from_str::<ExecProfileRecord>(&json).unwrap(),
+            labelled
+        );
+        let empty_list =
+            old_form.replacen(r#""cwd_choices":"#, r#""cwd_labels":[],"cwd_choices":"#, 1);
+        assert!(serde_json::from_str::<ExecProfileRecord>(&empty_list).is_err());
+
+        let max = ExecProfileRecord {
+            cwd_labels: vec!["a".repeat(MAX_CWD_LABEL); 2],
+            ..exec_profile("exec-1")
+        };
+        assert!(max.well_formed_strict());
+        for bad in [
+            vec!["a".into(), "b".into(), "c".into()],
+            vec!["a".repeat(MAX_CWD_LABEL + 1)],
+            vec!["a\nb".into()],
+            vec!["a\u{202E}b".into()],
+        ] {
+            let p = ExecProfileRecord {
+                cwd_labels: bad.clone(),
+                ..exec_profile("exec-1")
+            };
+            assert!(!p.well_formed_strict(), "{bad:?}");
+        }
     }
 
     #[test]

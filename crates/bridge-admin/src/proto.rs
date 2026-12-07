@@ -2862,6 +2862,8 @@ pub const EXEC_CWD_MAX: usize = 16;
 pub const EXEC_ENTRY_FILES_MAX: usize = 8;
 /// `envSet` entries, and `envPass` names (as `MAX_ENV_SET`, `MAX_ENV_PASS`).
 pub const EXEC_ENV_MAX: usize = 64;
+/// Longest working-folder label, in UTF-8 bytes (as `MAX_CWD_LABEL_BYTES`).
+pub const EXEC_CWD_LABEL_MAX_BYTES: usize = 64;
 /// Distinct loosening kinds (`bridge_rooms::exec_profile::ExecLoosening` has 19).
 pub const EXEC_LOOSENINGS_MAX: usize = 32;
 /// Distinct reapproval reasons.
@@ -2911,6 +2913,16 @@ fn is_env_value(s: &str) -> bool {
     s.len() <= 4096 && !s.contains('\0')
 }
 
+/// A working folder's label, or `""` for none: the name rules, at most 64 bytes, and none of
+/// `/`, `\` and `:` (a label must not look like a path; `bridge_rooms::exec_profile::
+/// check_cwd_label` is the same rule).
+fn is_exec_cwd_label(s: &str) -> bool {
+    s.is_empty()
+        || (s.len() <= EXEC_CWD_LABEL_MAX_BYTES
+            && is_valid_name(s)
+            && !s.contains(['/', '\\', ':']))
+}
+
 /// The first 12 lowercase hex digits of a SHA-256.
 fn is_hash_prefix(s: &str) -> bool {
     s.len() == 12 && is_lower_hex(s)
@@ -2946,6 +2958,11 @@ validated_string!(
     /// A non-secret environment value (`envSet`).
     EnvValue,
     is_env_value
+);
+validated_string!(
+    /// The owner's label of one working folder, `""` for none. **Shown on the phone.**
+    ExecCwdLabel,
+    is_exec_cwd_label
 );
 validated_string!(
     /// The first 12 hex digits of a SHA-256, for display.
@@ -3150,6 +3167,18 @@ strict_struct! {
 }
 
 strict_struct! {
+    /// The working folders' labels of a profile that is not disabled, by index (`""`: none; at
+    /// most one per folder, the daemon checks against the profile). Display only: no file is
+    /// measured, no word is needed, the digest and the state stay, and the phone sees them in
+    /// `exec.profile.list.result`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecCwdLabelsSet {
+        pub profile_id: ExecProfileId = "profileId",
+        pub cwd_labels: Bounded<ExecCwdLabel, EXEC_CWD_MAX> = "cwdLabels",
+    }
+}
+
+strict_struct! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ExecProfilesList {
         /// Continue after this profile ID, or `null` for the first page.
@@ -3223,6 +3252,9 @@ strict_enum! {
         ExecProfileReapprove(ExecProfileReapprove) = "execProfileReapprove",
         /// Final. Allowed during the emergency lock.
         ExecProfileDisable(ExecProfileRef) = "execProfileDisable",
+        /// Replace the folder labels. No review and no approval (display only); refused during
+        /// the emergency lock; written with an `execProfileUpdated` audit entry.
+        ExecProfileCwdLabelsSet(ExecCwdLabelsSet) = "execProfileCwdLabelsSet",
     }
 }
 
@@ -5595,6 +5627,9 @@ strict_struct! {
         pub resume_args: Option<Bounded<ExecArg, EXEC_ARGS_MAX>> = "resumeArgs",
         /// Canonical, in the order a phone names them by index.
         pub cwd_choices: Bounded<ExecPath, EXEC_CWD_MAX> = "cwdChoices",
+        /// The labels of `cwdChoices` by index (`""`: none), never more than folders. What the
+        /// phone shows instead of "폴더 N".
+        pub cwd_labels: Bounded<ExecCwdLabel, EXEC_CWD_MAX> = "cwdLabels",
         pub env_set: Bounded<ExecEnvVar, EXEC_ENV_MAX> = "envSet",
         pub env_pass: Bounded<EnvName, EXEC_ENV_MAX> = "envPass",
         pub access: ExecAccess = "access",
@@ -5615,6 +5650,9 @@ impl ExecProfileView {
         }
         if self.cwd_choices.as_slice().is_empty() {
             return Err("no working folder");
+        }
+        if self.cwd_labels.as_slice().len() > self.cwd_choices.as_slice().len() {
+            return Err("more folder labels than folders");
         }
         Ok(())
     }
@@ -5807,6 +5845,8 @@ strict_enum! {
         /// Approved again, with the files as measured for the review.
         ExecProfileReapproved(ExecProfileRef) = "execProfileReapproved",
         ExecProfileDisabled(ExecProfileRef) = "execProfileDisabled",
+        /// The folder labels as sent are in effect (digest and state as before).
+        ExecProfileCwdLabelsSaved(ExecProfileRef) = "execProfileCwdLabelsSaved",
     }
 }
 
@@ -6053,6 +6093,7 @@ enum ConfigCmd {
     ExecProfileUpdate(ArgsTag),
     ExecProfileReapprove(ArgsTag),
     ExecProfileDisable(ArgsTag),
+    ExecProfileCwdLabelsSet(ArgsTag),
 }
 
 impl ConfigCmd {
@@ -6086,6 +6127,9 @@ impl ConfigCmd {
             ConfigDone::ExecProfileUpdated(_) => matches!(self, Self::ExecProfileUpdate(_)),
             ConfigDone::ExecProfileReapproved(_) => matches!(self, Self::ExecProfileReapprove(_)),
             ConfigDone::ExecProfileDisabled(_) => matches!(self, Self::ExecProfileDisable(_)),
+            ConfigDone::ExecProfileCwdLabelsSaved(_) => {
+                matches!(self, Self::ExecProfileCwdLabelsSet(_))
+            }
             ConfigDone::ProfileCreated(_) => matches!(self, Self::ProfileCreate(_)),
             ConfigDone::ProfileUpdated(_) => matches!(self, Self::ProfileUpdate(_)),
             ConfigDone::ProfileDisabled(_) => matches!(self, Self::ProfileDisable(_)),
@@ -6191,6 +6235,9 @@ impl Asked {
             ),
             Command::ExecProfileDisable(d) => {
                 Asked::ConfigChange(ConfigCmd::ExecProfileDisable(ArgsTag::of(d)))
+            }
+            Command::ExecProfileCwdLabelsSet(l) => {
+                Asked::ConfigChange(ConfigCmd::ExecProfileCwdLabelsSet(ArgsTag::of(l)))
             }
         }
     }
@@ -6680,13 +6727,21 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
     match code {
         // An execution profile that breaks a rule, or a measured file that isn't allowed (an
         // elevation tool, a setuid or group-writable file on Unix).
-        ErrorCode::InvalidProfile | ErrorCode::ForbiddenTarget => decide!(change,
+        // Folder labels: one breaks the rule, or there are more than folders (`invalidProfile`).
+        ErrorCode::InvalidProfile => decide!(change,
+            NotRun: ProfileCreate(_) | ProfileUpdate(_) | ExecProfileCreate(_)
+                | ExecProfileUpdate(_) | ExecProfileReapprove(_) | ExecProfileCwdLabelsSet(_),
+            NotAllowed: ProfileDisable(_) | SshKeyImport(_) | SshKeyRemove(_)
+                | HostKeyApprove(_) | HostKeyForget(_) | ApprovalKeyApprove(_)
+                | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)
+                | ExecProfileDisable(_)),
+        ErrorCode::ForbiddenTarget => decide!(change,
             NotRun: ProfileCreate(_) | ProfileUpdate(_) | ExecProfileCreate(_)
                 | ExecProfileUpdate(_) | ExecProfileReapprove(_),
             NotAllowed: ProfileDisable(_) | SshKeyImport(_) | SshKeyRemove(_)
                 | HostKeyApprove(_) | HostKeyForget(_) | ApprovalKeyApprove(_)
                 | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)
-                | ExecProfileDisable(_)),
+                | ExecProfileDisable(_) | ExecProfileCwdLabelsSet(_)),
         // Network settings that this build doesn't accept (an address that may not be bound,
         // a port below 1024 or both ports the same, a name that breaks the rule).
         ErrorCode::InvalidSetting => decide!(change,
@@ -6695,7 +6750,8 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | SshKeyImport(_) | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
                 | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)
                 | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
-                | ExecProfileReapprove(_) | ExecProfileDisable(_)),
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_)),
         // A profile's key, the profile itself, a host key, an approval key or its device.
         // A repeat of a lost removal, forget or revoke gets this too: it says only that this
         // request started nothing. For a permission: no such device, or it is revoked. For an
@@ -6704,7 +6760,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
             NotRun: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_) | SshKeyRemove(_)
                 | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)
                 | DevicePermissionSet(_) | ExecProfileUpdate(_) | ExecProfileReapprove(_)
-                | ExecProfileDisable(_),
+                | ExecProfileDisable(_) | ExecProfileCwdLabelsSet(_),
             NotAllowed: SshKeyImport(_) | HostKeyApprove(_) | NetworkSet(_)
                 | ExecProfileCreate(_)),
         // A TLS anchor file of a profile, or a key file. For an execution profile: the
@@ -6714,7 +6770,8 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | ExecProfileUpdate(_) | ExecProfileReapprove(_),
             NotAllowed: ProfileDisable(_) | SshKeyRemove(_) | HostKeyApprove(_)
                 | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)
-                | NetworkSet(_) | DevicePermissionSet(_) | ExecProfileDisable(_)),
+                | NetworkSet(_) | DevicePermissionSet(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_)),
         ErrorCode::KeyNotEncrypted | ErrorCode::KeyUnsupported | ErrorCode::AlreadyExists => {
             decide!(change,
                 NotRun: SshKeyImport(_),
@@ -6722,7 +6779,8 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                     | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
                     | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
                     | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
-                    | ExecProfileReapprove(_) | ExecProfileDisable(_))
+                    | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                    | ExecProfileCwdLabelsSet(_))
         }
         ErrorCode::KeyInUse => decide!(change,
             NotRun: SshKeyRemove(_),
@@ -6730,13 +6788,15 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | SshKeyImport(_) | HostKeyApprove(_) | HostKeyForget(_)
                 | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
                 | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
-                | ExecProfileReapprove(_) | ExecProfileDisable(_)),
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_)),
         ErrorCode::TooMany => decide!(change,
             NotRun: ProfileCreate(_) | SshKeyImport(_) | HostKeyApprove(_) | ExecProfileCreate(_),
             NotAllowed: ProfileUpdate(_) | ProfileDisable(_) | SshKeyRemove(_)
                 | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)
                 | NetworkSet(_) | DevicePermissionSet(_) | ExecProfileUpdate(_)
-                | ExecProfileReapprove(_) | ExecProfileDisable(_)),
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_)),
         // Also the repeat of a lost approval: that one may have run.
         ErrorCode::NotPending | ErrorCode::FingerprintMismatch => decide!(change,
             NotRun: HostKeyApprove(_),
@@ -6744,22 +6804,25 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | SshKeyImport(_) | SshKeyRemove(_) | HostKeyForget(_)
                 | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
                 | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
-                | ExecProfileReapprove(_) | ExecProfileDisable(_)),
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_)),
         ErrorCode::CodeMismatch => decide!(change,
             NotRun: ApprovalKeyApprove(_),
             NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
                 | SshKeyImport(_) | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
                 | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)
                 | ExecProfileCreate(_) | ExecProfileUpdate(_) | ExecProfileReapprove(_)
-                | ExecProfileDisable(_)),
+                | ExecProfileDisable(_) | ExecProfileCwdLabelsSet(_)),
         // Checked before admission and again right before the write: nothing was written.
         // Never for a change that only tightens (a disable, an update that only narrows).
+        // Folder labels are not a tightening: refused during the lock.
         ErrorCode::ConfigLocked => decide!(change,
             NotRun: ProfileCreate(_) | ProfileUpdate(_) | SshKeyImport(_) | HostKeyApprove(_)
                 | ApprovalKeyApprove(_)
                 // Only turning same-network access on, or giving a permission, gets it.
                 | NetworkSet(_) | DevicePermissionSet(_)
-                | ExecProfileCreate(_) | ExecProfileUpdate(_) | ExecProfileReapprove(_),
+                | ExecProfileCreate(_) | ExecProfileUpdate(_) | ExecProfileReapprove(_)
+                | ExecProfileCwdLabelsSet(_),
             NotAllowed: ProfileDisable(_) | SshKeyRemove(_) | HostKeyForget(_)
                 | ApprovalKeyRevoke(_) | RoomRemove(_) | ExecProfileDisable(_)),
         // The write said that nothing was written, and nothing was put in effect.
@@ -6768,13 +6831,15 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
                 | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
                 | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
-                | ExecProfileReapprove(_) | ExecProfileDisable(_)),
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_)),
         ErrorCode::ConfigSaveUnknown => decide!(change,
             Unclear: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_) | SshKeyImport(_)
                 | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
                 | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
                 | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
-                | ExecProfileReapprove(_) | ExecProfileDisable(_)),
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_)),
         // Decided in `error_rule`: these never reach here.
         ErrorCode::InvalidRequest
         | ErrorCode::PairingChanged

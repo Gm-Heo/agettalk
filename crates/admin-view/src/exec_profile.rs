@@ -24,8 +24,9 @@ use std::collections::BTreeSet;
 
 use bridge_admin::proto::{
     Bounded, DisplayName, EXEC_ARGS_MAX, EXEC_CWD_MAX, EXEC_ENTRY_FILES_MAX, EXEC_ENV_MAX, EnvName,
-    EnvValue, ExecApproval, ExecArg, ExecClass, ExecDetectors, ExecEnvVar, ExecPath, ExecProfileId,
-    ExecProfileSpec, ExecProfileView, ExecPty, ExecReadiness, InstanceId,
+    EnvValue, ExecApproval, ExecArg, ExecClass, ExecCwdLabel, ExecCwdLabelsSet, ExecDetectors,
+    ExecEnvVar, ExecPath, ExecProfileId, ExecProfileSpec, ExecProfileView, ExecPty, ExecReadiness,
+    InstanceId,
 };
 use bridge_rooms::RoomError;
 use bridge_rooms::exec_profile as rooms;
@@ -573,6 +574,63 @@ fn daemon_rules(spec: &ExecProfileSpec) -> Result<(), RoomError> {
 /// Whether the spec, as the daemon classifies it, is a shell.
 pub fn spec_is_shell(spec: &ExecProfileSpec) -> bool {
     stand_in(spec).is_ok_and(|s| s.class == rooms::ExecClass::Shell)
+}
+
+/// The working folders' labels of one listed profile: one input per folder, empty for none.
+/// **Shown on the phone** instead of "폴더 N". Saving them needs no approval (display only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecLabelsForm {
+    /// The profile as listed: its folders, and the labels it has now.
+    pub profile: ExecProfileView,
+    /// One per folder of `profile`, as typed.
+    pub labels: Vec<String>,
+    /// The daemon run whose list showed `profile`.
+    pub listed_in: Option<InstanceId>,
+}
+
+impl ExecLabelsForm {
+    /// The form for a listed profile, filled with its labels.
+    pub fn new(profile: &ExecProfileView, listed_in: Option<InstanceId>) -> Self {
+        let now = profile.cwd_labels.as_slice();
+        let labels = (0..profile.cwd_choices.as_slice().len())
+            .map(|i| now.get(i).map_or(String::new(), |l| l.as_str().to_owned()))
+            .collect();
+        ExecLabelsForm {
+            profile: profile.clone(),
+            labels,
+            listed_in,
+        }
+    }
+
+    /// What to send, or one problem per bad label (`(folder index, text)`). Leading and trailing
+    /// spaces are dropped; an empty input is no label.
+    pub fn validate(&self) -> Result<ExecCwdLabelsSet, Vec<(usize, String)>> {
+        let mut problems = Vec::new();
+        let mut out = Vec::new();
+        for (i, typed) in self.labels.iter().enumerate() {
+            let t = typed.trim();
+            let ok = t.is_empty() || rooms::check_cwd_label(t).is_ok();
+            match (ok, ExecCwdLabel::new(t)) {
+                (true, Ok(l)) => out.push(l),
+                _ => problems.push((i, text::exec_bad_cwd_label(i, typed))),
+            }
+        }
+        if out.len() > self.profile.cwd_choices.as_slice().len() {
+            problems.push((0, text::EXEC_LABELS_TOO_MANY.to_owned()));
+        }
+        while out.last().is_some_and(|l| l.as_str().is_empty()) {
+            out.pop();
+        }
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+        let cwd_labels =
+            Bounded::new(out).map_err(|_| vec![(0, text::EXEC_LABELS_TOO_MANY.to_owned())])?;
+        Ok(ExecCwdLabelsSet {
+            profile_id: self.profile.profile_id.clone(),
+            cwd_labels,
+        })
+    }
 }
 
 /// The daemon's default interaction time of a prompt, in seconds.

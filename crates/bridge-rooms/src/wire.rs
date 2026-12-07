@@ -590,13 +590,18 @@ impl ProfileListResult {
 pub const MAX_EXEC_PROFILE_LIST_ITEMS: usize = 128;
 pub const MAX_EXEC_PROFILE_LIST_BYTES: usize = 128 * 1024;
 
-/// One work folder of an execution profile as the phone sees it: **its index only**. The
-/// folder's path (which holds the user name and the home folder) never leaves the PC; the
-/// phone sends the index back in `room.create{cwdIndex}`.
+/// One work folder of an execution profile as the phone sees it: its index, and the label the PC
+/// owner gave it, if any. The folder's path (which holds the user name and the home folder)
+/// never leaves the PC; the phone sends the index back in `room.create{cwdIndex}`, and shows
+/// "폴더 N" for a folder without a label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecCwdSlot {
     pub index: u8,
+    /// The owner's label (`exec_profile::check_cwd_label`: name rules, at most 64 bytes, no
+    /// `/`, `\` or `:`). Left out when there is none. Display only: not in the digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// One execution profile as the phone sees it: what is needed to choose one and to show what
@@ -686,8 +691,16 @@ impl ExecProfileListResult {
                 readiness: spec.readiness.as_str(),
                 resume: spec.resume_args.is_some(),
                 cwd_slots: (0..spec.cwd_choices.len())
-                    .filter_map(|i| u8::try_from(i).ok())
-                    .map(|index| ExecCwdSlot { index })
+                    .filter_map(|i| {
+                        let index = u8::try_from(i).ok()?;
+                        // Registered under the same rule; checked again so that nothing else (a
+                        // path, a control character) is ever sent. A bad one is left out.
+                        let label = p
+                            .cwd_label(i)
+                            .filter(|l| crate::exec_profile::check_cwd_label(l).is_ok())
+                            .map(str::to_owned);
+                        Some(ExecCwdSlot { index, label })
+                    })
                     .collect(),
                 profile_digest: (with_digest && approved).then(|| text_digest_hex(&p.digest())),
             };
@@ -1315,6 +1328,75 @@ mod tests {
             .unwrap();
         assert_eq!(p["items"][0]["partialCheck"], true);
         assert!(!p.to_string().contains("main.js"));
+    }
+
+    /// The owner's folder labels go out with their index (none: no `label` key); setting them
+    /// changes neither the digest nor the state, and the folder path still never goes out.
+    #[test]
+    fn exec_profile_list_result_carries_folder_labels() {
+        use crate::exec_profile::{ExecProfileRegistry, MAX_CWD_CHOICES, tests::win_spec};
+        let mut reg = ExecProfileRegistry::new();
+        let mut spec = win_spec();
+        spec.cwd_choices = vec![
+            r"C:\Users\alice\proj-secret".into(),
+            r"D:\clients\acme".into(),
+            r"D:\w\third".into(),
+        ];
+        let id = reg.create(spec, |_| false).unwrap();
+        let before = ExecProfileListResult::from_registry(&reg, true)
+            .to_payload()
+            .unwrap();
+        assert_eq!(
+            before["items"][0]["cwdSlots"],
+            json!([{"index":0},{"index":1},{"index":2}])
+        );
+        reg.set_cwd_labels(&id, vec!["회사 일".into(), String::new(), "개인".into()])
+            .unwrap();
+        let p = ExecProfileListResult::from_registry(&reg, true)
+            .to_payload()
+            .unwrap();
+        let item = &p["items"][0];
+        assert_eq!(
+            item["cwdSlots"],
+            json!([{"index":0,"label":"회사 일"},{"index":1},{"index":2,"label":"개인"}])
+        );
+        assert_eq!(item["state"], "approved");
+        assert_eq!(item["profileDigest"], before["items"][0]["profileDigest"]);
+        assert_eq!(
+            item["profileDigest"],
+            text_digest_hex(&reg.current_digest(&id).unwrap())
+        );
+        let text = p.to_string();
+        for bad in [
+            "alice",
+            "proj-secret",
+            "acme",
+            "clients",
+            "third",
+            "C:",
+            "D:",
+        ] {
+            assert!(!text.contains(bad), "leaked {bad}");
+        }
+
+        // Sixteen labels of 64 bytes: an item stays far below the caps.
+        let mut reg = ExecProfileRegistry::new();
+        let mut spec = win_spec();
+        spec.cwd_choices = (0..MAX_CWD_CHOICES).map(|i| format!(r"D:\w\{i}")).collect();
+        let id = reg.create(spec, |_| false).unwrap();
+        let label = "a".repeat(64);
+        reg.set_cwd_labels(&id, vec![label.clone(); MAX_CWD_CHOICES])
+            .unwrap();
+        let full = ExecProfileListResult::from_registry(&reg, true);
+        assert!(!full.truncated);
+        let slots = &full.items[0].cwd_slots;
+        assert_eq!(slots.len(), MAX_CWD_CHOICES);
+        assert!(
+            slots
+                .iter()
+                .all(|s| s.label.as_deref() == Some(label.as_str()))
+        );
+        assert!(serde_json::to_vec(&full.items[0]).unwrap().len() < 4096);
     }
 
     /// The caps: at most `max_items` items and `max_bytes` of item JSON; the rest is left out

@@ -608,7 +608,9 @@ fn exec_command(cmd: &ExecProfileCmd, confirm: Option<ExecConfirm>) -> Option<Co
                 confirm,
             })
         }
-        ExecProfileCmd::List | ExecProfileCmd::Disable(_) => return None,
+        ExecProfileCmd::List | ExecProfileCmd::Disable(_) | ExecProfileCmd::Labels(_) => {
+            return None;
+        }
     })
 }
 
@@ -688,7 +690,9 @@ async fn exec_change(ctx: &mut Ctx<'_>, s: &mut Session, cmd: &ExecProfileCmd) -
         ExecProfileCmd::Create { confirm, .. }
         | ExecProfileCmd::Update { confirm, .. }
         | ExecProfileCmd::Reapprove { confirm, .. } => confirm.clone(),
-        ExecProfileCmd::List | ExecProfileCmd::Disable(_) => return ctx.show(&internal()),
+        ExecProfileCmd::List | ExecProfileCmd::Disable(_) | ExecProfileCmd::Labels(_) => {
+            return ctx.show(&internal());
+        }
     };
     let interactive = console::require_interactive(ctx.console).is_ok();
     // At the console, a registration or update is shown and confirmed with `yes` first, like a
@@ -719,7 +723,7 @@ async fn exec_change(ctx: &mut Ctx<'_>, s: &mut Session, cmd: &ExecProfileCmd) -
                 ctx.print(&format!("다시 승인할 AI CLI 프로필: {}", id.as_str()));
                 ctx.print(text::EXEC_REAPPROVE_INFO);
             }
-            ExecProfileCmd::List | ExecProfileCmd::Disable(_) => {}
+            ExecProfileCmd::List | ExecProfileCmd::Disable(_) | ExecProfileCmd::Labels(_) => {}
         }
     }
     let Some(first) = exec_command(cmd, given.clone()) else {
@@ -842,6 +846,36 @@ async fn exec_profile(ctx: &mut Ctx<'_>, s: &mut Session, e: &ExecProfileCmd) ->
             match send_exec(ctx, s, cmd).await {
                 ExecSent::Done(code) => code,
                 // A disable has no review.
+                ExecSent::Review(_) => ctx.show(&internal()),
+            }
+        }
+        ExecProfileCmd::Labels(set) => {
+            // Display only, no approval. At the console the change is shown and confirmed with
+            // `yes`; a script has given its labels on the command line.
+            if console::require_interactive(ctx.console).is_ok() {
+                match listed_exec_profile(ctx, s, &set.profile_id).await {
+                    Ok(Some(view)) => {
+                        for line in text::exec_labels_lines(&view, set) {
+                            ctx.print(&line);
+                        }
+                    }
+                    Ok(None) => ctx.print(&format!(
+                        "작업 폴더 이름을 바꿀 AI CLI 프로필: {} (목록에 없음)",
+                        set.profile_id.as_str()
+                    )),
+                    Err(code) => return code,
+                }
+                ctx.print(text::EXEC_LABELS_WARNING);
+                if let Err(code) = console::confirm_yes(ctx.console, text::EXEC_YES_PROMPT) {
+                    return code;
+                }
+            } else {
+                ctx.print(text::EXEC_LABELS_WARNING);
+            }
+            let cmd = Command::ExecProfileCwdLabelsSet(set.clone());
+            match send_exec(ctx, s, cmd).await {
+                ExecSent::Done(code) => code,
+                // A label change has no review.
                 ExecSent::Review(_) => ctx.show(&internal()),
             }
         }

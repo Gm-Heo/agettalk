@@ -110,6 +110,8 @@ pub enum Probe {
     ConfigCancel,
     /// The first row's change button on a configuration screen (rooms: "지우기…").
     ConfigRow,
+    /// The first AI CLI profile's "폴더 이름…" button.
+    ExecLabels,
     AuditLoad,
     Shutdown,
 }

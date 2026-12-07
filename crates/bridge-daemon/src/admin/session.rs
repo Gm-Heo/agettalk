@@ -171,7 +171,8 @@ fn rate_limited(cmd: &Command) -> bool {
         | Command::ExecProfileCreate(_)
         | Command::ExecProfileUpdate(_)
         | Command::ExecProfileReapprove(_)
-        | Command::ExecProfileDisable(_) => true,
+        | Command::ExecProfileDisable(_)
+        | Command::ExecProfileCwdLabelsSet(_) => true,
         Command::DeviceRevoke(_)
         | Command::EmergencyLock(_)
         | Command::Shutdown(_)
@@ -356,7 +357,8 @@ fn dispatch(shared: &Arc<Shared>, request: &Request, now: Instant) -> Step {
         | Command::ExecProfileCreate(_)
         | Command::ExecProfileUpdate(_)
         | Command::ExecProfileReapprove(_)
-        | Command::ExecProfileDisable(_) => return Step::Config,
+        | Command::ExecProfileDisable(_)
+        | Command::ExecProfileCwdLabelsSet(_) => return Step::Config,
     };
     Step::Answer(answer)
 }

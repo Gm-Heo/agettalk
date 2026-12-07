@@ -106,6 +106,12 @@ pub enum ExecRequest {
     Disable {
         id: String,
     },
+    /// Replace the working folders' display labels (by index, `""`: none). Display only: no
+    /// file is measured, no word is needed, the digest and the state stay.
+    CwdLabels {
+        id: String,
+        labels: Vec<String>,
+    },
 }
 
 /// A request with its files measured: what [`ExecBook::plan`] takes. Only [`measure`] makes one.
@@ -123,6 +129,7 @@ enum Kind {
     Update(String),
     Reapprove(String),
     Disable(String),
+    CwdLabels(String, Vec<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +174,8 @@ pub enum ExecOutcome {
     Updated(String),
     Reapproved(String),
     Disabled(String),
+    /// Only the folder labels changed.
+    CwdLabelsSet(String),
 }
 
 /// The answer to an execution-profile change.
@@ -214,12 +223,21 @@ pub(crate) struct ExecWrite {
     registry: ExecProfileRegistry,
     /// The profile's record as it will be on disk.
     record: ExecProfileRecord,
+    /// `false` only for a change of the folder labels: the spec, digest and state stay, so the
+    /// approval challenges stay valid and the running AI sessions go on.
+    content: bool,
 }
 
 impl ExecWrite {
     /// The profile whose approval challenges become stale.
     pub(crate) fn profile_id(&self) -> &str {
         &self.record.profile_id
+    }
+
+    /// Whether the profile itself changes (anything but its folder labels): then its approval
+    /// challenges become stale and its AI sessions end.
+    pub(crate) fn changes_content(&self) -> bool {
+        self.content
     }
 }
 
@@ -426,6 +444,12 @@ pub(crate) fn measure(
             confirm: None,
             spec: None,
         },
+        // Nothing to open: labels name no file.
+        ExecRequest::CwdLabels { id, labels } => ExecChange {
+            kind: Kind::CwdLabels(id, labels),
+            confirm: None,
+            spec: None,
+        },
     })
 }
 
@@ -513,6 +537,7 @@ pub(crate) fn record_of(p: &ExecProfile) -> ExecProfileRecord {
         args: s.args.clone(),
         resume_args: s.resume_args.clone(),
         cwd_choices: s.cwd_choices.clone(),
+        cwd_labels: p.cwd_labels().to_vec(),
         env_set: s
             .env_set
             .iter()
@@ -708,6 +733,19 @@ impl ExecBook {
                 };
                 book.registry.restore(&id, spec, state, id_in_use)
             });
+            // Display only: labels that no longer pass the rule are dropped (logged), never the
+            // profile. A disabled profile keeps them on disk; nothing shows them.
+            let disabled = r.state == ExecStateRecord::Disabled;
+            if restored.is_ok()
+                && !disabled
+                && !r.cwd_labels.is_empty()
+                && book
+                    .registry
+                    .set_cwd_labels(&id, r.cwd_labels.clone())
+                    .is_err()
+            {
+                tracing::warn!(profile = %id, "the stored folder labels of an execution profile break a rule; they are not shown");
+            }
             match restored {
                 Ok(()) => {
                     book.records.insert(id, r);
@@ -811,6 +849,7 @@ impl ExecBook {
                     outcome: ExecOutcome::Created(id),
                     registry: next,
                     record,
+                    content: true,
                 })))
             }
             Kind::Update(id) | Kind::Reapprove(id) => {
@@ -886,6 +925,7 @@ impl ExecBook {
                     },
                     registry: next,
                     record,
+                    content: true,
                 })))
             }
             Kind::Disable(id) => {
@@ -907,6 +947,38 @@ impl ExecBook {
                     outcome: ExecOutcome::Disabled(id.clone()),
                     registry: next,
                     record,
+                    content: true,
+                })))
+            }
+            Kind::CwdLabels(id, labels) => {
+                self.active(id)?;
+                let expected = self.stored_digest(id)?;
+                next.set_cwd_labels(id, labels.clone())
+                    .map_err(room_error)?;
+                let p = next.get(id).ok_or(ChangeError::Internal)?;
+                let count = p.cwd_labels().iter().filter(|l| !l.is_empty()).count();
+                // The stored record with only its labels replaced: its digest and state stay.
+                let record = ExecProfileRecord {
+                    cwd_labels: p.cwd_labels().to_vec(),
+                    ..self.records.get(id).ok_or(ChangeError::Internal)?.clone()
+                };
+                Ok(ExecPlan::Write(Box::new(ExecWrite {
+                    op: StoreOp::Update {
+                        expected,
+                        record: record.clone(),
+                    },
+                    // How many labels, never what they say.
+                    note: note(
+                        AuditEvent::ExecProfileUpdated,
+                        format!("profile={id} cwdLabels={count}"),
+                    ),
+                    // Not a tightening: refused during the emergency lock, and not in effect
+                    // while it is unknown whether it was saved.
+                    tightening: false,
+                    outcome: ExecOutcome::CwdLabelsSet(id.clone()),
+                    registry: next,
+                    record,
+                    content: false,
                 })))
             }
         }
@@ -1166,6 +1238,126 @@ mod tests {
             assert_eq!(book.plan(&c, &|_| false).err(), Some(ChangeError::NotFound));
         }
         let c = change(Kind::Disable(id.clone()), None, None);
+        assert_eq!(book.plan(&c, &|_| false).err(), Some(ChangeError::NotFound));
+    }
+
+    /// Folder labels: no word, no review, no file; the stored record keeps its digest and state
+    /// (also when it needs the PC again), only its labels change; the audit entry has the count,
+    /// never the text. Bad labels or too many are refused. They survive a load.
+    #[test]
+    fn folder_labels_need_no_approval_and_keep_the_digest() {
+        let (mut book, id) = book_with(spec());
+        let labels = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        // Measuring a label change opens nothing (the folders here do not exist).
+        let measured = measure(
+            ExecRequest::CwdLabels {
+                id: id.clone(),
+                labels: labels(&["앱", "비밀 아님"]),
+            },
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let before = book.records[&id].clone();
+        let w = write(book.plan(&measured, &|_| false).unwrap());
+        assert!(!w.changes_content());
+        assert!(!w.tightening);
+        assert_eq!(w.outcome, ExecOutcome::CwdLabelsSet(id.clone()));
+        assert_eq!(
+            w.note.detail.as_deref(),
+            Some(format!("profile={id} cwdLabels=2").as_str())
+        );
+        assert_eq!(w.note.event, AuditEvent::ExecProfileUpdated);
+        match &w.op {
+            StoreOp::Update { expected, record } => {
+                assert_eq!(*expected, before.digest);
+                assert_eq!(record.digest, before.digest);
+                assert_eq!(record.cwd_labels, labels(&["앱", "비밀 아님"]));
+                assert_eq!(
+                    ExecProfileRecord {
+                        cwd_labels: vec![],
+                        ..record.clone()
+                    },
+                    before
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        book.apply(w);
+        let p = book.registry().get(&id).unwrap();
+        assert_eq!(p.cwd_label(1), Some("비밀 아님"));
+        assert_eq!(*p.state(), ExecProfileState::Approved);
+        assert_eq!(p.digest(), before.digest);
+
+        // Refused: more labels than folders (two), a path-like label.
+        for bad in [labels(&["a", "b", "c"]), labels(&[r"D:\work"])] {
+            let c = change(Kind::CwdLabels(id.clone(), bad), None, None);
+            assert_eq!(
+                book.plan(&c, &|_| false).err(),
+                Some(ChangeError::InvalidProfile)
+            );
+        }
+
+        // A profile that needs the PC again keeps that state on disk too.
+        book.mark_needs_reapproval(&id, &[ReapprovalReason::FileHashMismatch])
+            .unwrap();
+        let c = change(Kind::CwdLabels(id.clone(), labels(&["", "x"])), None, None);
+        let w = write(book.plan(&c, &|_| false).unwrap());
+        let StoreOp::Update { record, .. } = &w.op else {
+            panic!("an update");
+        };
+        assert_eq!(record.state, ExecStateRecord::NeedsReapproval);
+        assert_eq!(record.reapproval_reasons, vec!["file_hash".to_string()]);
+        assert_eq!(
+            w.note.detail.as_deref(),
+            Some(format!("profile={id} cwdLabels=1").as_str())
+        );
+        book.apply(w);
+
+        // Stored labels come back at the next start; ones that break the rule are dropped, the
+        // profile is not.
+        let stored = book.records[&id].clone();
+        let again = ExecBook::load(ExecProfiles::from([(id.clone(), stored.clone())]), &|_| {
+            false
+        });
+        assert_eq!(
+            again.registry().get(&id).unwrap().cwd_labels(),
+            labels(&["", "x"]).as_slice()
+        );
+        let broken = ExecProfileRecord {
+            cwd_labels: labels(&["a/b"]),
+            ..stored
+        };
+        let again = ExecBook::load(ExecProfiles::from([(id.clone(), broken)]), &|_| false);
+        assert_eq!(again.omitted(), 0);
+        assert!(again.registry().get(&id).unwrap().cwd_labels().is_empty());
+
+        // An update keeps the record's labels with their folders; a disabled profile takes none.
+        let (mut book, id) = book_with(spec());
+        let c = change(Kind::CwdLabels(id.clone(), labels(&["W", "X"])), None, None);
+        let w = write(book.plan(&c, &|_| false).unwrap());
+        book.apply(w);
+        let mut narrow = spec();
+        narrow.cwd_choices.pop();
+        let w = write(
+            book.plan(
+                &change(Kind::Update(id.clone()), Some(narrow), None),
+                &|_| false,
+            )
+            .unwrap(),
+        );
+        assert!(w.changes_content());
+        let StoreOp::Update { record, .. } = &w.op else {
+            panic!("an update");
+        };
+        assert_eq!(record.cwd_labels, labels(&["W"]));
+        book.apply(w);
+        let d = write(
+            book.plan(&change(Kind::Disable(id.clone()), None, None), &|_| false)
+                .unwrap(),
+        );
+        book.apply(d);
+        let c = change(Kind::CwdLabels(id.clone(), labels(&["Y"])), None, None);
         assert_eq!(book.plan(&c, &|_| false).err(), Some(ChangeError::NotFound));
     }
 }

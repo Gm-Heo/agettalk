@@ -1195,6 +1195,7 @@ fn a_review_is_printed_with_how_to_confirm_it() {
         "exec-profile update",
         "exec-profile reapprove",
         "exec-profile disable",
+        "exec-profile labels",
         "--confirm",
         "--review",
         "4 KiB",
@@ -1204,4 +1205,48 @@ fn a_review_is_printed_with_how_to_confirm_it() {
     for word in ["restricted", "workspace", "제한 모드", "격리됨", "샌드박스"] {
         assert!(!help.to_lowercase().contains(word), "{word}");
     }
+}
+
+/// `exec-profile labels`: one `--label` per folder in order, each checked like the daemon does;
+/// trailing empty ones are not sent; no `--label` clears them all. No console from the start.
+#[test]
+fn exec_profile_labels_parse() {
+    use crate::args::ExecProfileCmd;
+    use crate::run::needs_console;
+    let id = format!("exec-{}", "1".repeat(32));
+    let labels = |w: &[&str]| -> Vec<String> {
+        let mut all = vec!["exec-profile", "labels", &id];
+        all.extend_from_slice(w);
+        match parse(&argv(&all)).unwrap().cmd {
+            Cmd::ExecProfile(ExecProfileCmd::Labels(set)) => {
+                assert_eq!(set.profile_id.as_str(), id);
+                set.cwd_labels
+                    .as_slice()
+                    .iter()
+                    .map(|l| l.as_str().to_owned())
+                    .collect()
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        labels(&["--label", "회사 일", "--label", "", "--label", "개인"]),
+        ["회사 일", "", "개인"]
+    );
+    assert_eq!(labels(&["--label", "회사", "--label", ""]), ["회사"]);
+    assert!(labels(&[]).is_empty(), "clears them all");
+    let all = parse(&argv(&["exec-profile", "labels", &id])).unwrap().cmd;
+    assert!(!needs_console(&all));
+    for bad in ["a/b", r"a\b", "C:", "a\nb", "a\u{202E}b", &"가".repeat(22)] {
+        let e = parse(&argv(&["exec-profile", "labels", &id, "--label", bad])).unwrap_err();
+        assert!(e.contains("폴더 1 이름을 쓸 수 없습니다"), "{bad:?}: {e}");
+    }
+    let mut many = vec!["exec-profile".to_owned(), "labels".to_owned(), id.clone()];
+    for _ in 0..17 {
+        many.extend(["--label".to_owned(), "x".to_owned()]);
+    }
+    assert!(parse(&many).unwrap_err().contains("16"));
+    assert!(parse(&argv(&["exec-profile", "labels", &id, "--name", "x"])).is_err());
+    assert!(parse(&argv(&["exec-profile", "labels", &id, "--label"])).is_err());
+    assert!(parse(&argv(&["exec-profile", "labels", "exec-1"])).is_err());
 }

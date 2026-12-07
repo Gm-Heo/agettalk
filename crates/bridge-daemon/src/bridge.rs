@@ -1327,11 +1327,15 @@ impl Ops {
 
     /// An execution-profile change in memory, then (S6 required (a)) every AI session of that
     /// profile ends: a disable, an update, a reapproval or a mark. After the rooms mutex is
-    /// released: the AI rooms read the profiles under it.
+    /// released: the AI rooms read the profiles under it. A change of the folder labels only
+    /// ends nothing (display only, outside the digest).
     fn exec_apply(&self, write: crate::rooms::exec::ExecWrite) {
         let id = write.profile_id().to_owned();
+        let content = write.changes_content();
         self.rooms.exec_apply(write);
-        self.exec_changed(&id);
+        if content {
+            self.exec_changed(&id);
+        }
     }
 
     fn exec_changed(&self, id: &str) {

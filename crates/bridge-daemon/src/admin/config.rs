@@ -21,10 +21,11 @@ use bridge_admin::proto::{
 use bridge_admin::proto::{
     ConfirmText, EXEC_ARGS_MAX, EXEC_ENTRY_FILES_MAX, EXEC_PROFILES_PAGE_MAX, EnvName, EnvValue,
     ExecAccess as WireExecAccess, ExecApproval as WireExecApproval, ExecArg,
-    ExecClass as WireExecClass, ExecConfirm as WireExecConfirm, ExecDetectors, ExecEntryFileView,
-    ExecEnvVar, ExecLooseningCode, ExecPath, ExecProfileId, ExecProfileRef, ExecProfileReview,
-    ExecProfileSpec as WireExecSpec, ExecProfileView, ExecProfilesList, ExecProfilesPage, ExecPty,
-    ExecReadiness, ExecReviewAction, ExecState, HashPrefix, ReapprovalCode, SafeU64,
+    ExecClass as WireExecClass, ExecConfirm as WireExecConfirm, ExecCwdLabel, ExecDetectors,
+    ExecEntryFileView, ExecEnvVar, ExecLooseningCode, ExecPath, ExecProfileId, ExecProfileRef,
+    ExecProfileReview, ExecProfileSpec as WireExecSpec, ExecProfileView, ExecProfilesList,
+    ExecProfilesPage, ExecPty, ExecReadiness, ExecReviewAction, ExecState, HashPrefix,
+    ReapprovalCode, SafeU64,
 };
 use bridge_rooms::exec_profile::{
     ApprovalPolicy, Detectors, EnvVar, ExecAccess, ExecClass, ExecLoosening, ExecProfile,
@@ -754,6 +755,16 @@ fn exec_view(p: &ExecProfile) -> Option<ExecProfileView> {
             Some(r) => Some(exec_args(r)?),
         },
         cwd_choices: exec_paths(&s.cwd_choices)?,
+        // Checked when set and at load; one that still can't be sent shows as no label rather
+        // than hiding the profile.
+        cwd_labels: Bounded::new(
+            p.cwd_labels()
+                .iter()
+                .map(|l| ExecCwdLabel::new(l.clone()).or_else(|_| ExecCwdLabel::new("")))
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?,
+        )
+        .ok()?,
         env_set: Bounded::new(
             s.env_set
                 .iter()
@@ -957,6 +968,15 @@ pub(super) fn exec_request(
         Command::ExecProfileDisable(d) => Ok(ExecRequest::Disable {
             id: d.profile_id.as_str().to_owned(),
         }),
+        Command::ExecProfileCwdLabelsSet(l) => Ok(ExecRequest::CwdLabels {
+            id: l.profile_id.as_str().to_owned(),
+            labels: l
+                .cwd_labels
+                .as_slice()
+                .iter()
+                .map(|x| x.as_str().to_owned())
+                .collect(),
+        }),
         _ => return None,
     })
 }
@@ -1100,6 +1120,7 @@ pub(super) fn exec_done(done: &ExecDone) -> CommandResult {
         ExecOutcome::Updated(id) => (id, ConfigDone::ExecProfileUpdated),
         ExecOutcome::Reapproved(id) => (id, ConfigDone::ExecProfileReapproved),
         ExecOutcome::Disabled(id) => (id, ConfigDone::ExecProfileDisabled),
+        ExecOutcome::CwdLabelsSet(id) => (id, ConfigDone::ExecProfileCwdLabelsSaved),
     };
     let Ok(profile_id) = ExecProfileId::new(id.to_owned()) else {
         return internal();

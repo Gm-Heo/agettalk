@@ -2458,6 +2458,49 @@ fn exec_profiles_round_trip_and_refuse_what_they_must() {
     assert_eq!(entry.detail.as_deref(), Some("profile=exec-1"));
 }
 
+/// Folder labels are saved like any update, under the digest the caller saw, which they do not
+/// change (they are outside it): the same digest is expected again afterwards. They survive a
+/// restart; a record saved without them still has none.
+#[test]
+fn exec_profile_cwd_labels_are_saved_under_the_same_digest() {
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    s.register_device(device("dev-a")).unwrap();
+    save_ai_records(&mut s);
+    let digest = exec_record("exec-1").digest;
+    let labelled = ExecProfileRecord {
+        cwd_labels: vec!["앱".into()],
+        ..exec_record("exec-1")
+    };
+    let note_labels = || note(AuditEvent::ExecProfileUpdated, "profile=exec-1 cwdLabels=1");
+    s.update_exec_profile(digest, labelled.clone(), note_labels())
+        .unwrap();
+    let relabelled = ExecProfileRecord {
+        cwd_labels: vec![String::new(), "라이브러리".into()],
+        ..labelled.clone()
+    };
+    s.update_exec_profile(digest, relabelled.clone(), note_labels())
+        .unwrap();
+    let too_many = ExecProfileRecord {
+        cwd_labels: vec!["a".into(), "b".into(), "c".into()],
+        ..labelled
+    };
+    assert_eq!(
+        s.update_exec_profile(digest, too_many, note_labels()),
+        Err(StoreError::Refused(
+            "an execution profile record is malformed"
+        ))
+    );
+    drop(s);
+
+    let (mut s, l) = open(&d.0);
+    assert_eq!(l.exec_profiles["exec-1"], relabelled);
+    assert!(l.exec_profiles["exec-2"].cwd_labels.is_empty());
+    let entry = s.audit_log(1).unwrap().pop().unwrap();
+    assert_eq!(entry.event, AuditEvent::ExecProfileUpdated);
+    assert_eq!(entry.detail.as_deref(), Some("profile=exec-1 cwdLabels=1"));
+}
+
 /// T43, S4a: execution profiles are sealed rows covered by the root, like devices. No plain copy
 /// is in the database, and putting back an older row, swapping two rows, copying a row under
 /// another id or removing one is refused at the next start.
