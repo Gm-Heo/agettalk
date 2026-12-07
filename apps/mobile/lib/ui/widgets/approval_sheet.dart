@@ -33,6 +33,23 @@ import 'ui_kit.dart';
 /// 모든 값이 배치된 뒤 승인 버튼이 켜지기까지의 최소 시간.
 const Duration kApprovalDwell = Duration(seconds: 1);
 
+/// 시트 경로 [route] 만 닫는다. 위에 다른 경로(대화 상자 등)가 있을 때 `pop` 은 맨 위 경로를 닫아
+/// 버리므로, 그때는 [NavigatorState.removeRoute] 로 이 경로만 없앤다(시트를 띄운 쪽은 [result] 를
+/// 받는다). 이미 닫히는 중이면 아무것도 하지 않는다.
+void closeSheetRoute(BuildContext context, ModalRoute<Object?>? route, bool result) {
+  if (route == null) {
+    Navigator.of(context).pop(result);
+    return;
+  }
+  if (!route.isActive) return;
+  final nav = route.navigator ?? Navigator.of(context);
+  if (route.isCurrent) {
+    nav.pop(result);
+  } else {
+    nav.removeRoute(route, result);
+  }
+}
+
 /// 시트를 띄우고 닫힐 때까지 기다린다. 승인하지 않고 닫히면 거절한다.
 Future<void> showApprovalSheet(
   BuildContext context, {
@@ -71,6 +88,9 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
   Timer? _tick;
   Timer? _dwell;
   AppLock? _lock;
+
+  /// 이 시트의 경로(닫을 때 이것만 없앤다).
+  ModalRoute<Object?>? _route;
   ScrollController? _scroll;
   bool _closing = false;
   bool _ready = false;
@@ -123,6 +143,7 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _route ??= ModalRoute.of(context);
     final lock = AppLockScope.maybeOf(context);
     if (!identical(lock, _lock)) {
       _lock?.removeListener(_onLock);
@@ -137,7 +158,7 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
   void _close(bool approved) {
     if (_closing || !mounted) return;
     _closing = true;
-    Navigator.of(context).pop(approved);
+    closeSheetRoute(context, _route, approved);
   }
 
   @override

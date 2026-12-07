@@ -8,7 +8,12 @@
 /// - 비밀 입력: [SecretInput] 규칙 그대로(`message.send{secret:true}`), 화면·기록에 값을 남기지 않는다.
 /// - 원격 텍스트로 위젯 key·명령·화면 이동을 만들지 않는다. 로그를 남기지 않는다.
 /// - 열려 있는 동안 화면 보호를 요청한다(SSH·DB 방과 같다, [PrivacyChannel]).
+/// - 높이 배분은 실제 가용 높이(`LayoutBuilder`, AppBar·키보드 제외)로 정한다. 키보드가 열리면
+///   터미널 보기와 상단 부가 정보를 접고 꼭 필요한 배지(격리 아님·셸·긴급 차단)만 한 줄로 남겨 입력창이
+///   늘 보이게 한다. 가로 모드는 좌우 SafeArea 를 둔다.
 library;
+
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
@@ -56,6 +61,19 @@ String? aiInputLockReason(
   if (aiLeaseHeldByOther(s.lease, now ?? DateTime.now())) return '다른 기기가 입력 권한을 가짐';
   return null;
 }
+
+/// 내 메시지에 "같은 요청으로 상태 확인" 버튼을 보일지. 연결이 끊겨 결과를 모르고, 서버가 아직
+/// 받았다고 알린 적이 없으며(messageId·seq 없음), 값이 화면에 있는(비밀 아님) 내 메시지일 때만.
+/// [AiRoomsController.retrySame] 이 거절할 경우에는 버튼을 보이지 않는다.
+bool aiCanRetrySame(AiUserItem item, {required bool online, required bool appLocked}) =>
+    online &&
+    !appLocked &&
+    item.mine &&
+    !item.secret &&
+    item.text != null &&
+    item.linkLost &&
+    item.messageId == null &&
+    item.seq == null;
 
 /// 다른 기기가 지금 입력 권한을 가졌다(만료 시각이 지났으면 아니다).
 bool aiLeaseHeldByOther(AiLease l, DateTime now) {
@@ -249,8 +267,8 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
         final why = _reason(r);
         final online = ai.online;
         final keysOn = why == null && s.lease.mine;
-        final mq = MediaQuery.of(context);
-        final bodyHeight = mq.size.height - mq.padding.top - kToolbarHeight;
+        // 키보드가 열렸다: 터미널 보기·상단 부가 정보를 접어 입력창이 언제나 보이게 한다.
+        final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
         final items = r.items.reversed.toList();
         final hasOlderRow = r.hasOlder || r.pageRequestId != null;
         final ended = const {AiPhase.ended, AiPhase.interrupted, AiPhase.failed}.contains(s.phase);
@@ -292,11 +310,25 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
               const SizedBox(width: Space.x1),
             ],
           ),
-          body: Column(
+          // 가로 모드: 노치·둥근 모서리 쪽 여백(좌우). 위는 AppBar, 아래는 입력 영역의 SafeArea.
+          body: SafeArea(
+            top: false,
+            bottom: false,
+            child: LayoutBuilder(
+              builder: (context, box) {
+            // 실제 가용 높이(AppBar·키보드를 뺀 body). 각 영역의 최대 높이 합이 이것을 넘지 않는다.
+            final bodyHeight = box.maxHeight;
+            final topMax = keyboardOpen ? math.min(40.0, bodyHeight * 0.15) : bodyHeight * 0.28;
+            final showScreen = r.screen.rows.isNotEmpty && !keyboardOpen;
+            final screenMax = bodyHeight * 0.25;
+            final inputMax = bodyHeight * (keyboardOpen ? 0.55 : 0.4);
+            return Column(
             children: [
               ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: bodyHeight * 0.4),
-                child: SingleChildScrollView(
+                constraints: BoxConstraints(maxHeight: topMax),
+                child: keyboardOpen
+                    ? _CompactStrip(room: r)
+                    : SingleChildScrollView(
                   padding: const EdgeInsets.only(bottom: Space.x2),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
@@ -375,7 +407,7 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                           final Widget child = switch (item) {
                             AiUserItem u => _UserBubble(
                               item: u,
-                              canRetry: online && !_appLocked,
+                              retry: aiCanRetrySame(u, online: online, appLocked: _appLocked),
                               onRetry: () => _guard(() => ai.retrySame(u)),
                             ),
                             AiOutputItem o => _OutputBubble(
@@ -391,6 +423,7 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                                 roomName: s.name,
                                 canText: canText,
                                 clock: repo.monotonicNow,
+                                changes: repo,
                                 onChanged: () {
                                   if (mounted) setState(() {});
                                 },
@@ -408,13 +441,20 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                         },
                       ),
               ),
-              if (r.screen.rows.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(Space.x3, 0, Space.x3, Space.x2),
-                  child: TerminalScreenView(
-                    screen: r.screen,
-                    autoExpand: s.phase == AiPhase.awaitingReady,
-                    maxHeight: bodyHeight * 0.35,
+              if (showScreen)
+                ConstrainedBox(
+                  key: const ValueKey('ai-screen-area'),
+                  constraints: BoxConstraints(maxHeight: screenMax),
+                  // 머리줄까지 넣어 넘치지 않게(글자 크기를 키워도) 바깥도 스크롤한다.
+                  child: SingleChildScrollView(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(Space.x3, 0, Space.x3, Space.x2),
+                      child: TerminalScreenView(
+                        screen: r.screen,
+                        autoExpand: s.phase == AiPhase.awaitingReady,
+                        maxHeight: math.max(48.0, screenMax - 56),
+                      ),
+                    ),
                   ),
                 ),
               DecoratedBox(
@@ -423,7 +463,8 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                   border: Border(top: BorderSide(color: p.border)),
                 ),
                 child: ConstrainedBox(
-                  constraints: BoxConstraints(maxHeight: bodyHeight * 0.5),
+                  key: const ValueKey('ai-input-area'),
+                  constraints: BoxConstraints(maxHeight: inputMax),
                   child: SingleChildScrollView(
                     reverse: true,
                     child: SafeArea(
@@ -510,9 +551,65 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                 ),
               ),
             ],
+            );
+              },
+            ),
           ),
         );
       },
+    );
+  }
+}
+
+/// 키보드가 열렸을 때의 한 줄 상단: 꼭 보여야 하는 표시(격리 아님 배지, 셸, 긴급 차단)만 남긴다.
+class _CompactStrip extends StatelessWidget {
+  const _CompactStrip({required this.room});
+
+  final AiRoom room;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = room.state;
+    // 높이가 모자라면 잘린다(넘치지 않게 세로로도 스크롤 영역에 둔다).
+    return SingleChildScrollView(
+      key: const ValueKey('ai-compact-strip'),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x1),
+        child: Row(
+          children: [
+            Tooltip(
+              message: aiAccessStatement,
+              child: Semantics(
+                label: aiAccessStatement,
+                child: const ExcludeSemantics(
+                  child: Tag(aiAccessBadge, key: ValueKey('ai-access-badge'), icon: Icons.folder_outlined),
+                ),
+              ),
+            ),
+            if (s.shell) ...[
+              const SizedBox(width: Space.x2),
+              const Tag(
+                aiShellBadge,
+                key: ValueKey('ai-shell-badge'),
+                tone: Tone.warn,
+                solid: true,
+                icon: Icons.warning_amber_rounded,
+              ),
+            ],
+            if (s.emergency) ...[
+              const SizedBox(width: Space.x2),
+              const Tag(
+                'PC에서 긴급 차단 중',
+                key: ValueKey('ai-emergency-compact'),
+                tone: Tone.danger,
+                solid: true,
+                icon: Icons.gpp_maybe_outlined,
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }
@@ -590,7 +687,7 @@ class _AiHeader extends StatelessWidget {
                     ? const StatusLabel(text: '입력 권한: 이 기기', tone: Tone.accent, maxLines: 1)
                     : other
                     ? StatusLabel(
-                        text: '입력 권한: 다른 기기${holder == null ? '' : ' · ${sanitizeSingleLine(holder)}'}',
+                        text: '입력 권한: 다른 기기${holder == null ? '' : ' · ${serverToken(holder, maxChars: 64)}'}',
                         tone: Tone.warn,
                         maxLines: 1,
                       )
@@ -730,10 +827,12 @@ class _InputRow extends StatelessWidget {
 
 /// 내 메시지(오른쪽, 흰 말풍선·검은 글자)와 전달 상태.
 class _UserBubble extends StatelessWidget {
-  const _UserBubble({required this.item, required this.canRetry, required this.onRetry});
+  const _UserBubble({required this.item, required this.retry, required this.onRetry});
 
   final AiUserItem item;
-  final bool canRetry;
+
+  /// [aiCanRetrySame].
+  final bool retry;
   final VoidCallback onRetry;
 
   @override
@@ -741,7 +840,6 @@ class _UserBubble extends StatelessWidget {
     final p = AppPalette.of(context);
     final theme = Theme.of(context);
     final text = item.text;
-    final retry = canRetry && item.mine && !item.secret && text != null && item.linkLost;
     return Align(
       alignment: Alignment.centerRight,
       child: ConstrainedBox(
@@ -929,14 +1027,15 @@ class _NoticeLine extends StatelessWidget {
     return switch (c) {
       'lease.lost' => n.deviceName == null
           ? '다른 기기가 입력 권한을 가져갔습니다'
-          : '"${sanitizeSingleLine(n.deviceName!)}" 기기가 입력 권한을 가져갔습니다',
+          : '"${serverToken(n.deviceName!, maxChars: 64)}" 기기가 입력 권한을 가져갔습니다',
       'history.cleared' => '이 방의 기록이 지워졌습니다',
       'history.unavailable' => '기록을 저장하지 못해 다음 시작까지 입력이 잠깁니다 (CLI는 계속 실행됨)',
       'room.create.failed' =>
         '시작 실패: ${aiErrorLabel(n.detail ?? '')}${n.number == null ? '' : ' (종료 코드 ${n.number})'}',
       'approval.unsolicited' => '이 기기가 요청하지 않은 서명 요청을 무시했습니다',
       'approval.mismatch' => '서명 요청이 질문과 맞지 않아 서명하지 않았습니다',
-      _ => c,
+      // 모르는 코드: 원문을 그대로 두지 않는다(숨은 문자·줄바꿈 제거, 길이 상한).
+      _ => serverToken(c),
     };
   }
 

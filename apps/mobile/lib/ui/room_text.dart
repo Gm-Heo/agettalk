@@ -4,6 +4,7 @@ library;
 
 import '../protocol/rooms.dart';
 import '../session/room_models.dart';
+import 'widgets/safe_cli_text.dart' show serverToken;
 
 String envLabel(EnvLabel e) => switch (e) {
   EnvLabel.prod => '운영',
@@ -138,7 +139,8 @@ String errorLabel(String code) => switch (code) {
   'timeout' => '응답이 없습니다',
   'command.text_mismatch' => '실행 원문이 승인 원문과 달라 거부했습니다',
   'db.error' => 'DB 오류',
-  _ => code,
+  // 모르는 코드: 숨은 문자·줄바꿈을 빼고 길이를 자른다.
+  _ => serverToken(code),
 };
 
 String formatClock(Duration d) {

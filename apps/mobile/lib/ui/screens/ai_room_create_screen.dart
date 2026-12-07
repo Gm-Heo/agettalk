@@ -13,6 +13,8 @@
 /// [AiProfileLoader] 만 바꾸면 된다.
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../dev/dev_fake_ai.dart' show devAiCwd, devAiProfileId, devAiProfileName;
@@ -59,6 +61,10 @@ Future<List<AiProfileChoice>?> defaultAiProfiles(RoomRepository repo) async => r
       ]
     : null;
 
+/// 만들기 요청 뒤 이 시간 동안 답(방 상태·실패)이 없으면 "응답이 없습니다"를 보인다. 다시 보내지는
+/// 않는다.
+const Duration kAiCreateNoResponse = Duration(seconds: 20);
+
 /// 휴대폰이 고를 수 있는 작업 폴더 번호 개수(`cwdIndex` 0..15).
 const int kAiCwdChoices = AiLimits.maxCwdIndex + 1;
 
@@ -88,6 +94,10 @@ class _AiRoomCreateScreenState extends State<AiRoomCreateScreen> {
   String? _error;
   bool _submitted = false;
 
+  /// 요청 뒤 [kAiCreateNoResponse] 가 지났다.
+  bool _slow = false;
+  Timer? _slowTimer;
+
   RoomRepository get repo => widget.repo;
 
   Future<List<AiProfileChoice>?> _load() {
@@ -107,6 +117,7 @@ class _AiRoomCreateScreenState extends State<AiRoomCreateScreen> {
 
   @override
   void dispose() {
+    _slowTimer?.cancel();
     _name.dispose();
     PrivacyChannel.releaseSecure();
     super.dispose();
@@ -126,9 +137,14 @@ class _AiRoomCreateScreenState extends State<AiRoomCreateScreen> {
       setState(() => _error = '지금은 만들 수 없습니다 (연결 확인)');
       return;
     }
+    _slowTimer?.cancel();
+    _slowTimer = Timer(kAiCreateNoResponse, () {
+      if (mounted) setState(() => _slow = true);
+    });
     setState(() {
       _error = null;
       _submitted = true;
+      _slow = false;
     });
   }
 
@@ -146,11 +162,23 @@ class _AiRoomCreateScreenState extends State<AiRoomCreateScreen> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: repo,
+      listenable: Listenable.merge([repo, PrivacyChannel.missing]),
       builder: (context, _) => Scaffold(
         appBar: AppBar(title: const Text('AI CLI 방 만들기')),
         body: SafeArea(
-          child: _submitted ? _progress(context) : _form(context),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (PrivacyChannel.missing.value.isNotEmpty)
+                const NoticeBanner(
+                  key: ValueKey('privacy-missing'),
+                  tone: Tone.danger,
+                  icon: Icons.screenshot_monitor_outlined,
+                  text: '화면 보호 미구현: 이 빌드는 화면 캡처·녹화를 막지 못합니다.',
+                ),
+              Expanded(child: _submitted ? _progress(context) : _form(context)),
+            ],
+          ),
         ),
       ),
     );
@@ -314,12 +342,28 @@ class _AiRoomCreateScreenState extends State<AiRoomCreateScreen> {
         const SizedBox(height: Space.x4),
         OutlinedButton(
           key: const ValueKey('ai-create-back'),
-          onPressed: () => setState(() => _submitted = false),
+          onPressed: () {
+            _slowTimer?.cancel();
+            setState(() {
+              _submitted = false;
+              _slow = false;
+            });
+          },
           child: const Text('다시 고르기'),
         ),
       ],
     );
   }
+
+  /// 요청 뒤 오래 답이 없다. 다시 보내지 않는다(같은 방이 두 번 만들어지지 않게).
+  Widget _noResponse() => NoticeBanner(
+    key: const ValueKey('ai-create-no-response'),
+    tone: Tone.warn,
+    icon: Icons.hourglass_bottom_rounded,
+    margin: EdgeInsets.zero,
+    text: '응답이 없습니다 (${kAiCreateNoResponse.inSeconds}초 넘음). 연결을 확인하세요. '
+        '요청은 다시 보내지 않았습니다.',
+  );
 
   Widget _progress(BuildContext context) {
     final ai = repo.ai;
@@ -330,7 +374,16 @@ class _AiRoomCreateScreenState extends State<AiRoomCreateScreen> {
       if (err != null) {
         return _failure(context, err, stage: f?.stage, osCode: f?.osCode, exitCode: f?.exitCode);
       }
-      return const Center(child: CircularProgressIndicator(key: ValueKey('ai-create-waiting')));
+      return ListView(
+        padding: const EdgeInsets.all(Space.x5),
+        children: [
+          const Center(child: CircularProgressIndicator(key: ValueKey('ai-create-waiting'))),
+          if (_slow) ...[
+            const SizedBox(height: Space.x4),
+            _noResponse(),
+          ],
+        ],
+      );
     }
     final r = ai.room(id);
     if (r == null || r.state.phase == AiPhase.failed) {
@@ -373,6 +426,10 @@ class _AiRoomCreateScreenState extends State<AiRoomCreateScreen> {
               : 'CLI를 시작하는 중입니다.',
           style: theme.textTheme.bodyMedium?.copyWith(color: p.textMuted),
         ),
+        if (_slow && (s.phase == AiPhase.validating || s.phase == AiPhase.starting)) ...[
+          const SizedBox(height: Space.x2),
+          _noResponse(),
+        ],
         const SizedBox(height: Space.x3),
         if (r.screen.rows.isNotEmpty) ...[
           TerminalScreenView(screen: r.screen, autoExpand: true),

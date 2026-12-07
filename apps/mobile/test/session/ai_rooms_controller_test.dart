@@ -894,6 +894,68 @@ void main() {
       },
     );
 
+    test('cancelling after the 30 s TTL is recorded as expired, not cancelled', () async {
+      final (h, c) = await card();
+      h.ai.answer(c, 'yes');
+      await h.live(
+        'approval.challenge',
+        h.challenge(),
+        crid: h.bridge.crid(h.bridge.last('approval.response')),
+      );
+      h.clock += const Duration(seconds: 10);
+      h.ai.cancelSignature(c);
+      expect(c.flow!.error, 'approval.cancelled');
+
+      h.ai.answer(c, 'yes');
+      await h.live(
+        'approval.challenge',
+        h.challenge(id: 'ch-2'),
+        crid: h.bridge.crid(h.bridge.last('approval.response')),
+      );
+      h.clock += AiRoomLimits.challengeTtl;
+      h.ai.cancelSignature(c);
+      expect(c.flow!.stage, AiAnswerStage.signFailed);
+      expect(c.flow!.error, 'approval.expired');
+      expect(h.keys.signCalls, isEmpty);
+    });
+
+    test('an ai.approve challenge carrying keyId or hostKey is refused (defence in depth)', () async {
+      for (final (keyId, hostKey) in [
+        ('key-1', null),
+        (null, 'SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE'),
+      ]) {
+        final (h, c) = await card();
+        h.ai.answer(c, 'yes');
+        final crid = h.bridge.crid(h.bridge.last('approval.response'));
+        // 파서는 이런 프레임을 막으므로 객체를 직접 만들어 넣는다.
+        final ok = ApprovalChallenge.fromPayload(h.challenge());
+        final bad = ApprovalChallenge(
+          challengeId: ok.challengeId,
+          kind: ok.kind,
+          bridgeId: ok.bridgeId,
+          deviceId: ok.deviceId,
+          requestId: ok.requestId,
+          roomId: ok.roomId,
+          sessionId: ok.sessionId,
+          generation: ok.generation,
+          target: ok.target,
+          profileId: ok.profileId,
+          profileDigest: ok.profileDigest,
+          cwd: ok.cwd,
+          keyId: keyId,
+          hostKey: hostKey,
+          text: ok.text,
+          textDigest: ok.textDigest,
+          nonce: ok.nonce,
+          expiresAt: ok.expiresAt,
+        );
+        h.ai.handleChallenge(bad, crid);
+        expect(c.flow!.stage, AiAnswerStage.refused);
+        expect(c.flow!.error, 'approval.mismatch');
+        expect(c.flow!.challenge, isNull);
+      }
+    });
+
     test('unsolicited or mismatched challenges are never signed', () async {
       final (h, c) = await card();
       await h.live('approval.challenge', h.challenge());

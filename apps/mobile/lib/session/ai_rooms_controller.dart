@@ -501,6 +501,10 @@ class AiRoomsController {
         s != null &&
         b != null &&
         d != null &&
+        // §11.5: AI 서명 입력의 keyId·hostKey 는 빈 값이다(파서도 막지만 여기서 다시 본다).
+        c.kind.isAi &&
+        c.keyId == null &&
+        c.hostKey == null &&
         c.bridgeId.toLowerCase() == b.toLowerCase() &&
         c.deviceId.toLowerCase() == d.toLowerCase() &&
         c.roomId == card.roomId &&
@@ -788,14 +792,18 @@ class AiRoomsController {
     card.textRequestId = crid;
   }
 
-  /// 받은 challenge 를 사용자가 거절했다. 서버로는 아무것도 보내지 않는다(30초 뒤 만료, 카드는
-  /// 그대로 대기).
+  /// 받은 challenge 를 사용자가 거절했다(또는 서명 화면이 만료로 닫혔다). 서버로는 아무것도 보내지
+  /// 않는다(30초 뒤 만료, 카드는 그대로 대기). 이미 30초가 지났으면 취소가 아니라 만료로 남긴다.
   void cancelSignature(AiApprovalCard card) {
     final f = card.flow;
     if (f == null || f.stage != AiAnswerStage.challenged) return;
+    final at = f.challengeReceivedAt;
+    final expired = at == null || _monotonic() - at >= AiRoomLimits.challengeTtl;
     f
       ..stage = AiAnswerStage.signFailed
-      ..error = SecurityErrorCodes.approvalCancelled;
+      ..error = expired
+          ? SecurityErrorCodes.approvalExpired
+          : SecurityErrorCodes.approvalCancelled;
   }
 
   /// 화면이 보여 준 challenge 에 서명해 보낸다. 서명기는 challenge 의 필드만 받는다(형식 그대로).

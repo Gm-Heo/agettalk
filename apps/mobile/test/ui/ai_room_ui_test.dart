@@ -10,6 +10,8 @@ import 'package:agettalk/session/ai_room_model.dart';
 import 'package:agettalk/session/room_repository.dart';
 import 'package:agettalk/ui/ai_text.dart';
 import 'package:agettalk/ui/layout/duo_layout.dart';
+import 'package:agettalk/ui/privacy.dart';
+import 'package:agettalk/ui/room_text.dart' show errorLabel;
 import 'package:agettalk/ui/screens/ai_room_create_screen.dart';
 import 'package:agettalk/ui/screens/ai_room_screen.dart';
 import 'package:agettalk/ui/screens/room_list_screen.dart';
@@ -36,6 +38,7 @@ const forbidden = ['Restricted', 'Workspace', '제한 모드', '격리됨', '샌
 Map<String, Object?> aiState({
   String phase = 'active',
   String? sessionId = 'sess-2',
+  int generation = 2,
   bool mine = true,
   String? holder,
   bool inputLocked = false,
@@ -46,7 +49,7 @@ Map<String, Object?> aiState({
     roomId: roomId,
     name: 'AI 작업',
     phase: phase,
-    generation: 2,
+    generation: generation,
     sessionId: sessionId,
     leaseMine: mine,
   ),
@@ -78,7 +81,7 @@ Map<String, Object?> delta(String id, String text, int from) => {
   'replaceFrom': from,
 };
 
-Map<String, Object?> detected() => {
+Map<String, Object?> detected({String raw = excerpt}) => {
   'v': 1,
   'roomId': room,
   'requestId': 'ir-1',
@@ -88,7 +91,7 @@ Map<String, Object?> detected() => {
   'verificationLevel': 'detected',
   'kind': 'yes_no',
   'title': 'Overwrite?',
-  'rawExcerpt': excerpt,
+  'rawExcerpt': raw,
   'options': [
     {'id': 'yes', 'label': 'y'},
     {'id': 'no', 'label': 'N'},
@@ -152,7 +155,91 @@ class AiUi {
     await flush(t);
   }
 
-  Widget app(Widget home) => MaterialApp(theme: buildTheme(Brightness.dark), home: home);
+  Widget app(Widget home, {AppLock? lock, NavigatorObserver? observer}) => MaterialApp(
+    theme: buildTheme(Brightness.dark),
+    navigatorObservers: [?observer],
+    builder: lock == null ? null : (context, child) => AppLockScope(lock: lock, child: child!),
+    home: home,
+  );
+}
+
+Map<String, Object?> aiChallenge({String text = excerpt, String cwdText = cwd}) => challengePayload(
+  challengeId: 'ch-1',
+  kind: ChallengeKind.aiApprove,
+  bridgeId: fbBridgeId,
+  deviceId: fbDeviceId,
+  requestId: 'ir-1',
+  roomId: room,
+  sessionId: 'sess-2',
+  generation: 2,
+  target: devAiProfileName,
+  profileId: devAiProfileId,
+  profileDigest: digest,
+  cwd: cwdText,
+  text: text,
+  expiresAt: '2026-12-07T00:00:30.000Z',
+);
+
+/// 사라진(닫힌) 경로를 적는다.
+class GoneRoutes extends NavigatorObserver {
+  final List<Route<dynamic>> gone = [];
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) => gone.add(route);
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) => gone.add(route);
+
+  bool get sheetGone => gone.any((r) => r is ModalBottomSheetRoute);
+}
+
+/// 방 화면을 열고 카드에서 서명이 필요한 답을 골라 challenge 까지 받는다(시트는 아직 닫힘).
+Future<AiUi> challenged(
+  WidgetTester t, {
+  String raw = excerpt,
+  String cwdText = cwd,
+  AppLock? lock,
+  NavigatorObserver? observer,
+}) async {
+  phone(t);
+  final h = AiUi();
+  await h.online(t);
+  await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room), lock: lock, observer: observer));
+  await flush(t);
+  await h.live(t, 'interaction.detected', detected(raw: raw), seq: 6);
+  await t.ensureVisible(find.byKey(const ValueKey('ai-option-0')));
+  await t.pump();
+  await t.tap(find.byKey(const ValueKey('ai-option-0')));
+  await flush(t);
+  await h.live(
+    t,
+    'approval.challenge',
+    aiChallenge(text: raw, cwdText: cwdText),
+    crid: h.bridge.crid(h.bridge.last('approval.response')),
+  );
+  return h;
+}
+
+Future<void> openSheet(WidgetTester t) async {
+  await t.ensureVisible(find.byKey(const ValueKey('ai-sign-open')));
+  await t.pump();
+  await t.tap(find.byKey(const ValueKey('ai-sign-open')));
+  await flush(t, 10);
+}
+
+AiApprovalCard cardOf(AiUi h) => h.repo.ai.room(room)!.items.whereType<AiApprovalCard>().single;
+
+final signSheet = find.byKey(const ValueKey('ai-sign-sheet'));
+FilledButton approveButton(WidgetTester t) => t.widget<FilledButton>(find.byKey(const ValueKey('ai-sign-approve')));
+
+/// 서명 시트를 내용 끝까지 끌어 올린다(끝까지 본 뒤에만 승인할 수 있다).
+Future<void> scrollSheetToEnd(WidgetTester t) async {
+  final more = find.byKey(const ValueKey('ai-sign-more'));
+  final scrollable = find.descendant(of: signSheet, matching: find.byType(Scrollable)).first;
+  for (var i = 0; i < 20 && more.evaluate().isNotEmpty; i++) {
+    await t.drag(scrollable, const Offset(0, -400));
+    await t.pump(const Duration(milliseconds: 300));
+  }
 }
 
 /// 화면의 모든 글자(Text·RichText·Tooltip·Semantics 라벨).
@@ -384,11 +471,14 @@ void main() {
     expect(inSheet(find.byType(GrainBackdrop)), findsNothing);
     expect(find.byType(GrainBackdrop), findsNothing);
 
-    // 버튼 지연: 바로는 꺼져 있고 1초가 지나야 켜진다.
+    // 버튼 지연: 바로는 꺼져 있고 진입 애니메이션이 끝난 뒤 1초가 지나야 켜진다.
     expect(t.widget<FilledButton>(find.byKey(const ValueKey('ai-sign-approve'))).onPressed, isNull);
     await t.pump(const Duration(milliseconds: 500));
     expect(t.widget<FilledButton>(find.byKey(const ValueKey('ai-sign-approve'))).onPressed, isNull);
-    await t.pump(const Duration(milliseconds: 600));
+    await t.pump(const Duration(milliseconds: 1100));
+    // 폰 화면보다 길면 끝까지 본 뒤에야 켜진다.
+    await scrollSheetToEnd(t);
+    expect(find.byKey(const ValueKey('ai-sign-more')), findsNothing);
     expect(t.widget<FilledButton>(find.byKey(const ValueKey('ai-sign-approve'))).onPressed, isNotNull);
     expect(h.keys.signCalls, isEmpty);
 
@@ -690,5 +780,361 @@ void main() {
     await t.pump(const Duration(milliseconds: 300));
     expect(find.byType(AiRoomCreateScreen), findsOneWidget);
     await t.pumpWidget(const SizedBox());
+  });
+
+  group('S11 review fixes', () {
+    setUp(PrivacyChannel.resetForTest);
+    tearDown(PrivacyChannel.resetForTest);
+
+    testWidgets('L2: a session change closes the sheet at once (no tick wait) and signs nothing', (t) async {
+      final gone = GoneRoutes();
+      final h = await challenged(t, observer: gone);
+      await openSheet(t);
+      expect(signSheet, findsOneWidget);
+      final c = cardOf(h);
+      // 시트의 500ms 주기보다 짧은 40ms 안에 닫히기 시작한다.
+      await h.live(t, 'room.state', aiState(sessionId: 'sess-3', generation: 3));
+      expect(gone.sheetGone, isTrue);
+      await t.pump(const Duration(milliseconds: 400));
+      expect(signSheet, findsNothing);
+      expect(c.flow!.stage, AiAnswerStage.voided);
+      expect(h.keys.signCalls, isEmpty);
+      expect(h.bridge.ofType('approval.sign'), isEmpty);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('L2: TTL expiry closes the sheet and the card says the signing time ran out', (t) async {
+      final h = await challenged(t);
+      await openSheet(t);
+      h.clock += const Duration(seconds: 30);
+      await t.pump(const Duration(milliseconds: 600));
+      await t.pump(const Duration(milliseconds: 400));
+      await flush(t);
+      expect(signSheet, findsNothing);
+      expect(cardOf(h).flow!.error, 'approval.expired');
+      expect(find.text('서명 시간이 지났습니다 (보내지 않음)'), findsOneWidget);
+      expect(find.text('서명 취소 (보내지 않음)'), findsNothing);
+      expect(h.keys.signCalls, isEmpty);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('app lock during the sheet closes it, signs nothing; screen protection is held in pairs', (t) async {
+      final lock = AppLock();
+      addTearDown(lock.dispose);
+      final h = await challenged(t, lock: lock);
+      expect(PrivacyChannel.secureRequested, isTrue, reason: 'room screen');
+      await openSheet(t);
+      expect(PrivacyChannel.secureRequested, isTrue);
+      final c = cardOf(h);
+      lock.lock();
+      h.repo.lock();
+      await flush(t);
+      await t.pump(const Duration(milliseconds: 400));
+      expect(signSheet, findsNothing);
+      expect(c.flow!.stage, AiAnswerStage.voided);
+      expect(c.flow!.error, 'app.locked');
+      expect(h.keys.signCalls, isEmpty);
+      // 시트가 놓아도 방 화면이 잡은 보호는 남는다(짝이 맞음).
+      expect(PrivacyChannel.secureRequested, isTrue);
+      await t.pumpWidget(const SizedBox());
+      expect(PrivacyChannel.secureRequested, isFalse);
+    });
+
+    testWidgets('L1: with a dialog above the sheet, closing removes only the sheet', (t) async {
+      final lock = AppLock();
+      addTearDown(lock.dispose);
+      final h = await challenged(t, lock: lock);
+      await openSheet(t);
+      await t.pump(const Duration(milliseconds: 400));
+      showDialog<void>(
+        context: t.element(find.byKey(const ValueKey('ai-sign-target'))),
+        builder: (_) => const AlertDialog(content: Text('above the sheet')),
+      );
+      await t.pump(const Duration(milliseconds: 300));
+      expect(find.text('above the sheet'), findsOneWidget);
+      lock.lock(); // 잠금 알림만(저장소 잠금 전): 시트가 스스로 닫힌다.
+      await t.pump();
+      await t.pump(const Duration(seconds: 1));
+      expect(signSheet, findsNothing);
+      expect(find.text('above the sheet'), findsOneWidget, reason: 'the dialog on top is not popped');
+      expect(cardOf(h).flow!.error, 'approval.cancelled');
+      expect(h.keys.signCalls, isEmpty);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('L3: the dwell starts when the entrance animation ends', (t) async {
+      final h = await challenged(t);
+      // 내용이 한 화면에 다 들어가게(스크롤 잠금과 떼어 시간만 본다).
+      t.view.physicalSize = const Size(1080, 4000);
+      t.view.devicePixelRatio = 2;
+      await t.pump();
+      await t.ensureVisible(find.byKey(const ValueKey('ai-sign-open')));
+      await t.pump();
+      await t.tap(find.byKey(const ValueKey('ai-sign-open')));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 100));
+      expect(cardOf(h).flow!.shown, isFalse, reason: 'still sliding in');
+      // 진입이 끝난 프레임(+400ms)부터 1초를 잰다.
+      await t.pump(const Duration(milliseconds: 300));
+      expect(cardOf(h).flow!.shown, isTrue);
+      await t.pump(const Duration(milliseconds: 800));
+      expect(approveButton(t).onPressed, isNull, reason: '1 s has not passed since the sheet settled');
+      await t.pump(const Duration(milliseconds: 300));
+      expect(approveButton(t).onPressed, isNotNull);
+      await t.tap(find.byKey(const ValueKey('ai-sign-cancel')));
+      await t.pump(const Duration(milliseconds: 500));
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('L3: a long excerpt locks approval until scrolled to the end', (t) async {
+      final long = List.generate(110, (i) => 'line $i').join('\n');
+      final h = await challenged(t, raw: long);
+      await openSheet(t);
+      await t.pump(const Duration(seconds: 2));
+      expect(find.byKey(const ValueKey('ai-sign-more')), findsOneWidget);
+      expect(approveButton(t).onPressed, isNull);
+      expect(find.text('끝까지 스크롤한 뒤 서명'), findsOneWidget);
+      await scrollSheetToEnd(t);
+      expect(find.byKey(const ValueKey('ai-sign-more')), findsNothing);
+      expect(approveButton(t).onPressed, isNotNull);
+      // 다시 위로 올려도 한 번 끝까지 본 것은 그대로다.
+      await t.drag(find.descendant(of: signSheet, matching: find.byType(Scrollable)).first, const Offset(0, 400));
+      await t.pump(const Duration(milliseconds: 300));
+      expect(approveButton(t).onPressed, isNotNull);
+      expect(h.keys.signCalls, isEmpty);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('L4: right-to-left letters in the folder and excerpt are spelled out on the sheet', (t) async {
+      const raw = 'Delete \u05D0\u05D1.txt? [y/N]';
+      const rtlCwd = 'D:\\w\\\u0627\u0644';
+      await challenged(t, raw: raw, cwdText: rtlCwd);
+      await openSheet(t);
+      Finder inSheet(Finder f) => find.descendant(of: signSheet, matching: f);
+      expect(inSheet(find.text('Delete ⟨U+05D0⟩⟨U+05D1⟩.txt? [y/N]')), findsOneWidget);
+      expect(inSheet(find.text('D:\\w\\⟨U+0627⟩⟨U+0644⟩')), findsOneWidget);
+      expect(inSheet(find.textContaining('\u05D0')), findsNothing);
+      expect(revealForSigning('a\u202Eb\u0645'), 'a⟨U+202E⟩b⟨U+0645⟩');
+      expect(revealForSigning('한글 é'), '한글 é');
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('lock clears the chat draft and the card direct-input text', (t) async {
+      phone(t);
+      final lock = AppLock();
+      addTearDown(lock.dispose);
+      final h = AiUi();
+      await h.online(t);
+      await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room), lock: lock));
+      await flush(t);
+      await h.live(t, 'interaction.detected', detected(), seq: 6);
+      await t.enterText(find.byKey(const ValueKey('ai-input')), 'draft with secret');
+      await t.ensureVisible(find.byKey(const ValueKey('ai-text-open')));
+      await t.pump();
+      await t.tap(find.byKey(const ValueKey('ai-text-open')));
+      await t.pump();
+      await t.enterText(find.byKey(const ValueKey('ai-text-field')), 'answer text');
+      final cardText = t.widget<TextField>(find.byKey(const ValueKey('ai-text-field'))).controller!;
+      final chat = t.widget<TextField>(find.byKey(const ValueKey('ai-input'))).controller!;
+      lock.lock();
+      await t.pump();
+      expect(chat.text, isEmpty);
+      expect(cardText.text, isEmpty);
+      expect(find.byKey(const ValueKey('ai-text-field')), findsNothing);
+      expect(h.bridge.ofType('interaction.input'), isEmpty);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('L6: the card can send its answer as a secret (message.send secret) without showing it', (t) async {
+      phone(t);
+      final h = AiUi();
+      await h.online(t);
+      await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room)));
+      await flush(t);
+      await h.live(t, 'interaction.detected', detected(), seq: 6);
+      await t.ensureVisible(find.byKey(const ValueKey('ai-text-open')));
+      await t.pump();
+      await t.tap(find.byKey(const ValueKey('ai-text-open')));
+      await t.pump();
+      await t.tap(find.byKey(const ValueKey('ai-text-secret-toggle')));
+      await t.pump();
+      const value = 'card-secret-42';
+      await t.enterText(find.byKey(const ValueKey('ai-text-secret-field')), value);
+      await t.pump();
+      await t.tap(find.byKey(const ValueKey('ai-text-send')));
+      await flush(t);
+      final send = h.bridge.payload(h.bridge.last('message.send'));
+      expect(send['secret'], isTrue);
+      expect(h.bridge.ofType('interaction.input'), isEmpty);
+      for (final s in allText(t)) {
+        expect(s.contains(value), isFalse);
+      }
+      for (final e in t.widgetList<EditableText>(find.byType(EditableText))) {
+        expect(e.controller.text.contains(value), isFalse);
+      }
+      await t.pumpWidget(const SizedBox());
+    });
+
+    test('retry button: only for my own visible message whose result is unknown to both sides', () {
+      AiUserItem u({bool mine = true, bool secret = false, bool lost = true, String? mid, int? seq}) =>
+          AiUserItem(clientRequestId: 'c-1', mine: mine, text: secret ? null : 'x', secret: secret, messageId: mid)
+            ..linkLost = lost
+            ..seq = seq;
+      bool can(AiUserItem i, {bool online = true, bool locked = false}) =>
+          aiCanRetrySame(i, online: online, appLocked: locked);
+      expect(can(u()), isTrue);
+      expect(can(u(), online: false), isFalse);
+      expect(can(u(), locked: true), isFalse);
+      expect(can(u(mine: false)), isFalse);
+      expect(can(u(secret: true)), isFalse);
+      expect(can(u(lost: false)), isFalse);
+      expect(can(u(mid: 'm-1')), isFalse, reason: 'the server already accepted it');
+      expect(can(u(seq: 9)), isFalse, reason: 'it is in the server history');
+    });
+
+    test('aiInputLockReason: priority order', () {
+      AiRoom r({
+        AiPhase phase = AiPhase.active,
+        bool emergency = false,
+        bool inputLocked = false,
+        bool other = false,
+        bool blocked = false,
+      }) => AiRoom(
+        AiRoomState(
+          roomId: room,
+          name: 'n',
+          profileId: 'p',
+          profileName: 'p',
+          phase: phase,
+          generation: 1,
+          sessionId: 's',
+          inputLocked: inputLocked,
+          emergency: emergency,
+          lease: AiLease(mine: false, holderName: other ? 'iPad' : null),
+          ptyRows: 24,
+          ptyCols: 80,
+          shell: false,
+        ),
+      )..historyBlocked = blocked;
+      String? why(AiRoom x, {bool online = true, bool locked = false}) =>
+          aiInputLockReason(x, online: online, appLocked: locked, now: DateTime.utc(2026));
+      final all = r(phase: AiPhase.starting, emergency: true, inputLocked: true, other: true, blocked: true);
+      expect(why(all, online: false, locked: true), '연결 끊김');
+      expect(why(all, locked: true), '화면 잠김');
+      expect(why(all), startsWith('PC에서 긴급 차단'));
+      expect(why(r(phase: AiPhase.starting, inputLocked: true, other: true, blocked: true)), startsWith('기록 저장 문제'));
+      expect(why(r(phase: AiPhase.starting, inputLocked: true, other: true)), 'CLI 시작 중');
+      expect(why(r(phase: AiPhase.awaitingReady, inputLocked: true)), '시작 확인 전');
+      expect(why(r(phase: AiPhase.ended, inputLocked: true)), 'CLI가 실행 중이 아님');
+      expect(why(r(inputLocked: true, other: true)), startsWith('입력 막힘'));
+      expect(why(r(other: true)), '다른 기기가 입력 권한을 가짐');
+      expect(why(r()), isNull);
+    });
+
+    test('L7: unknown server codes are shown without hidden characters and length-capped', () {
+      final long = 'x' * 500;
+      expect(errorLabel('weird\u202E.code\nnext'), 'weird.codenext');
+      expect(errorLabel(long).length, lessThan(100));
+      expect(aiErrorLabel('profile.\u200Bodd'), contains('(profile.odd)'));
+      expect(aiCreateStageLabel('st\u0007age'), 'stage');
+      expect(aiOptionMeaning('9\n9'), '99번');
+    });
+
+    testWidgets('M2: with the keyboard open the input stays visible, extras fold, nothing overflows', (t) async {
+      phone(t);
+      final h = AiUi();
+      await h.online(t, aiState(shell: true));
+      h.repo.ai.room(room)!.screen.rows[0] = const AiScreenRow(0, 'screen line', false);
+      for (var i = 0; i < 6; i++) {
+        await h.live(t, 'message.output', out('m-$i', 'output $i\n' * 6), seq: 1 + i);
+      }
+      await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room)));
+      await flush(t);
+      expect(find.byKey(const ValueKey('ai-screen-area')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-compact-strip')), findsNothing);
+
+      t.view.viewInsets = const FakeViewPadding(bottom: 900);
+      await t.pump();
+      await flush(t);
+      expect(t.takeException(), isNull);
+      expect(find.byKey(const ValueKey('ai-screen-area')), findsNothing);
+      expect(find.byKey(const ValueKey('ai-compact-strip')), findsOneWidget);
+      expect(find.text(aiAccessBadge), findsOneWidget, reason: 'the access badge never disappears');
+      expect(find.byKey(const ValueKey('ai-shell-badge')), findsOneWidget);
+      final visibleBottom = (2340 - 900) / 2.75;
+      final input = t.getRect(find.byKey(const ValueKey('ai-input')));
+      expect(input.bottom, lessThanOrEqualTo(visibleBottom + 0.5));
+      expect(input.top, greaterThan(0));
+      expect(find.byKey(const ValueKey('ai-input')).hitTestable(), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('M2/L8: landscape with a notch and the keyboard: side safe area, no overflow', (t) async {
+      t.view.physicalSize = const Size(2340, 1080);
+      t.view.devicePixelRatio = 2.75;
+      t.view.padding = const FakeViewPadding(left: 132);
+      t.view.viewPadding = const FakeViewPadding(left: 132);
+      addTearDown(t.view.reset);
+      final h = AiUi();
+      await h.online(t, aiState(phase: 'awaiting_ready'));
+      h.repo.ai.room(room)!.screen.rows[0] = const AiScreenRow(0, 'screen line', false);
+      await h.live(t, 'interaction.detected', detected(), seq: 3);
+      await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room)));
+      await flush(t);
+      expect(t.takeException(), isNull);
+      final inset = 132 / 2.75;
+      expect(t.getRect(find.byKey(const ValueKey('ai-input'))).left, greaterThanOrEqualTo(inset));
+      expect(t.getRect(find.byKey(const ValueKey('ai-chat-list'))).left, greaterThanOrEqualTo(inset));
+
+      t.view.viewInsets = const FakeViewPadding(bottom: 500);
+      await t.pump();
+      await flush(t);
+      expect(t.takeException(), isNull);
+      final input = t.getRect(find.byKey(const ValueKey('ai-input')));
+      expect(input.bottom, lessThanOrEqualTo((1080 - 500) / 2.75 + 0.5));
+      expect(input.left, greaterThanOrEqualTo(inset));
+      expect(find.byKey(const ValueKey('ai-input')).hitTestable(), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    group('L9 create screen', () {
+      Future<List<AiProfileChoice>?> one(RoomRepository _) async => const [
+        AiProfileChoice(profileId: 'exec-1', name: 'Claude', cwdLabels: [r'D:\w']),
+      ];
+
+      testWidgets('warns when screen protection is missing and holds protection in pairs', (t) async {
+        phone(t);
+        final h = AiUi();
+        await h.online(t);
+        PrivacyChannel.missing.value = const {'privacy.setSecure'};
+        await t.pumpWidget(h.app(AiRoomCreateScreen(repo: h.repo, loadProfiles: one)));
+        await flush(t);
+        expect(find.byKey(const ValueKey('privacy-missing')), findsOneWidget);
+        expect(PrivacyChannel.secureRequested, isTrue);
+        await t.pumpWidget(const SizedBox());
+        expect(PrivacyChannel.secureRequested, isFalse);
+      });
+
+      testWidgets('no answer for 20 s shows "응답이 없습니다" and does not resend', (t) async {
+        phone(t);
+        final h = AiUi();
+        await h.online(t);
+        await t.pumpWidget(h.app(AiRoomCreateScreen(repo: h.repo, loadProfiles: one)));
+        await flush(t);
+        await t.tap(find.byKey(const ValueKey('ai-profile-0')));
+        await t.pump();
+        await t.enterText(find.byKey(const ValueKey('ai-create-name')), '작업');
+        await t.tap(find.byKey(const ValueKey('ai-create-submit')));
+        await flush(t);
+        expect(find.byKey(const ValueKey('ai-create-waiting')), findsOneWidget);
+        await t.pump(const Duration(seconds: 19));
+        expect(find.byKey(const ValueKey('ai-create-no-response')), findsNothing);
+        await t.pump(const Duration(seconds: 2));
+        expect(find.byKey(const ValueKey('ai-create-no-response')), findsOneWidget);
+        expect(find.textContaining('응답이 없습니다'), findsOneWidget);
+        expect(h.bridge.ofType('room.create'), hasLength(1));
+        await t.pumpWidget(const SizedBox());
+      });
+    });
   });
 }

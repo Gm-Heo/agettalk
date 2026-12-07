@@ -1,7 +1,8 @@
 /// AI CLI 방 화면의 고정 문구 (S11, 설계 ai-cli-rooms §7·§8, PROTOCOL.md §11).
 ///
 /// 서버가 보낸 값은 코드·열거값으로만 받아 여기서 한국어로 바꾼다. 원격 텍스트는 이 파일에서
-/// 해석하지 않는다.
+/// 해석하지 않는다. 모르는 코드를 문구에 그대로 끼울 때는 [serverToken](숨은 문자·줄바꿈 제거,
+/// 길이 상한)을 거친다.
 ///
 /// **격리 표시 원칙(§8, SEC-ISO-LABEL):** 이 파일과 AI 방 화면에는 실제 격리가 생기기 전까지
 /// 격리·제한을 뜻하는 금지어를 쓰지 않는다. 표시는 [aiAccessBadge]·[aiAccessStatement] 뿐이다.
@@ -9,6 +10,7 @@ library;
 
 import '../protocol/ai_rooms.dart';
 import 'room_text.dart' show errorLabel;
+import 'widgets/safe_cli_text.dart' show serverToken;
 import 'widgets/ui_kit.dart' show Tone;
 
 /// 방 상단 배지(필수 문구, 항상 보인다).
@@ -72,7 +74,7 @@ String aiErrorLabel(String code) => switch (code) {
   'session.ended' => 'CLI가 끝나 중단했습니다',
   'send' => '보내지 못했습니다',
   _ when code.startsWith('store.') => 'PC 저장소 오류로 방을 만들지 못했습니다',
-  _ when code.startsWith('profile.') => 'PC의 실행 프로필에 문제가 있습니다 ($code)',
+  _ when code.startsWith('profile.') => 'PC의 실행 프로필에 문제가 있습니다 (${serverToken(code)})',
   _ => errorLabel(code),
 };
 
@@ -84,7 +86,7 @@ String aiCreateStageLabel(String stage) => switch (stage) {
   'identity' => '실행 후 정체 확인',
   'awaiting_ready' => '시작 확인 대기',
   'active' => '방 저장',
-  _ => stage,
+  _ => serverToken(stage),
 };
 
 /// 전달 실패·무효 이유(`reason`).
@@ -129,5 +131,5 @@ String aiOptionMeaning(String id) => switch (id) {
   'yes' => '예',
   'no' => '아니오',
   'enter' => 'Enter',
-  _ => '$id번',
+  _ => '${serverToken(id, maxChars: 16)}번',
 };

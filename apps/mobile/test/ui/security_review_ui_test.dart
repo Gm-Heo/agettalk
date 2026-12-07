@@ -244,6 +244,47 @@ void main() {
       expect(find.textContaining('아래에 더 있음'), findsOneWidget);
     });
 
+    testWidgets('S11 L1: locking with a dialog above the sheet removes only the sheet (declined)', (t) async {
+      _phone(t);
+      final lock = AppLock();
+      addTearDown(lock.dispose);
+      final repo = _repo();
+      addTearDown(repo.dispose);
+      final p = _prompt();
+      var result = 'open';
+      await t.pumpWidget(
+        MaterialApp(
+          builder: (context, child) => AppLockScope(lock: lock, child: child!),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () async {
+                  await showApprovalSheet(context, repo: repo, prompt: p, roomName: 'app');
+                  result = 'closed';
+                },
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await t.tap(find.text('open'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 400));
+      showDialog<void>(
+        context: t.element(find.byKey(const ValueKey('approval-target'))),
+        builder: (_) => const AlertDialog(content: Text('above the sheet')),
+      );
+      await t.pump(const Duration(milliseconds: 300));
+      lock.lock();
+      await t.pump();
+      await t.pump(const Duration(seconds: 1));
+      expect(find.byKey(const ValueKey('approval-target')), findsNothing);
+      expect(find.text('above the sheet'), findsOneWidget, reason: 'the dialog on top is not popped');
+      expect(result, 'closed');
+      expect(p.state, ApprovalPromptState.declined);
+    });
+
     testWidgets('a short connect approval shows no cue', (t) async {
       t.view.physicalSize = const Size(1080, 4000);
       t.view.devicePixelRatio = 1;

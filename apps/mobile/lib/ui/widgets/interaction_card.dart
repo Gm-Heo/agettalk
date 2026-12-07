@@ -8,14 +8,19 @@
 /// - 선택지 버튼은 **서버가 준 것만**(`options`). 바이트는 서버가 정하고 폰은 ID 만 보낸다.
 ///   `signOptions` 에 든 답은 서명 확인 시트를 거친다([AiRoomsController.answer] →
 ///   `approval.challenge{ai.approve}` → [showAiSignatureSheet] → [AiRoomsController.confirmSignature]).
-/// - "직접 입력"은 `interaction.input{text}` ([AiRoomsController.answerText]).
+/// - "직접 입력"은 `interaction.input{text}` ([AiRoomsController.answerText]). 비밀 프롬프트일 수
+///   있으므로 "비밀로 보내기"를 켜면 방 화면의 비밀 입력과 같은 경로([SecretInput] →
+///   [AiRoomsController.sendSecret])로 보낸다. 앱이 잠기면 쓴 글·비밀 입력을 지운다.
 /// - 시트는 저절로 뜨지 않는다: challenge 를 받으면 카드에 "서명 확인 보기"가 생기고 사용자가 눌러야
 ///   열린다(손가락 아래에서 갑자기 뜬 시트를 실수로 승인하지 않게, 기존 승인 시트와 같은 규칙).
 ///
 /// 서명 시트: 기존 `approval_sheet.dart` 규칙을 그대로 쓴다 — 서명에 묶이는 값(대상 프로필, 작업
-/// 폴더, 프로필 ID·digest, 감지 원문, 방·세션·요청)을 모두 [RevealedText] 로 그리고, 모든 값이
-/// 배치된 뒤 [AiAnswerFlow.markShown] 을 부르고 [kApprovalDwell] 이 지나야 승인 버튼이 켜진다.
-/// 입자·등장 효과 등 움직임을 쓰지 않는다. 화면 보호를 요청하고, 앱이 잠기면 닫힌다(서명 안 함).
+/// 폴더, 프로필 ID·digest, 감지 원문, 방·세션·요청)을 모두 [RevealedText] 로 그리고(강한 RTL
+/// 문자도 ⟨U+XXXX⟩), 모든 값이 배치되고 **시트 진입 애니메이션이 끝난 뒤** [AiAnswerFlow.markShown]
+/// 을 부르고 [kApprovalDwell] 이 지나야 하며, 내용이 화면보다 길면 **끝까지 스크롤한 뒤에야** 승인
+/// 버튼이 켜진다. 입자·등장 효과 등 움직임을 쓰지 않는다. 화면 보호를 요청하고, 앱이 잠기거나
+/// 컨트롤러가 흐름을 무효로 하면(세션 변경·연결 끊김) 바로, 만료되면 닫힌다(서명 안 함). 닫을 때는
+/// 시트 경로만 없앤다([closeSheetRoute]).
 library;
 
 import 'dart:async';
@@ -25,11 +30,12 @@ import 'package:flutter/material.dart';
 import '../../protocol/ai_rooms.dart';
 import '../../session/ai_room_model.dart';
 import '../../session/ai_rooms_controller.dart';
+import '../../session/secret_input.dart';
 import '../../security/security_exception.dart';
 import '../ai_text.dart';
 import '../privacy.dart';
 import '../theme.dart';
-import 'approval_sheet.dart' show kApprovalDwell;
+import 'approval_sheet.dart' show closeSheetRoute, kApprovalDwell;
 import 'delivery_chip.dart';
 import 'safe_cli_text.dart';
 import 'ui_kit.dart';
@@ -53,7 +59,7 @@ String? aiFlowLabel(AiAnswerFlow? f) {
         : '거부됨${e == null ? '' : ': ${aiErrorLabel(e)}'}',
     AiAnswerStage.signFailed => switch (e) {
       SecurityErrorCodes.approvalCancelled => '서명 취소 (보내지 않음)',
-      SecurityErrorCodes.approvalExpired => '서명 시간 만료 (보내지 않음)',
+      SecurityErrorCodes.approvalExpired => '서명 시간이 지났습니다 (보내지 않음)',
       null => '서명하지 못했습니다 (보내지 않음)',
       _ => '서명하지 못했습니다: ${aiErrorLabel(e)} (보내지 않음)',
     },
@@ -70,6 +76,7 @@ class InteractionCard extends StatefulWidget {
     required this.canText,
     required this.onChanged,
     required this.clock,
+    this.changes,
   });
 
   final AiApprovalCard card;
@@ -78,6 +85,9 @@ class InteractionCard extends StatefulWidget {
 
   /// 컨트롤러와 같은 단조 시계(서명 만료 표시).
   final Duration Function() clock;
+
+  /// 컨트롤러 변경 통지(보통 `RoomRepository`). 서명 시트가 이것을 듣고 흐름이 바뀌면 바로 닫힌다.
+  final Listenable? changes;
 
   /// 직접 입력을 보낼 수 있다(연결됨·입력 잠금 없음·다른 기기가 입력 권한을 갖지 않음).
   final bool canText;
@@ -91,14 +101,45 @@ class InteractionCard extends StatefulWidget {
 
 class _InteractionCardState extends State<InteractionCard> {
   final _text = TextEditingController();
+
+  /// "비밀로 보내기": 방 화면의 비밀 입력과 같은 규칙([SecretInput], `message.send{secret:true}`).
+  final SecretInputGroup _secrets = SecretInputGroup(const ['card']);
   bool _typing = false;
+  bool _secretMode = false;
   bool _sheetOpen = false;
+  AppLock? _lock;
 
   AiApprovalCard get card => widget.card;
+  SecretInput get _secret => _secrets.inputs['card']!;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final lock = AppLockScope.maybeOf(context);
+    if (!identical(lock, _lock)) {
+      _lock?.removeListener(_onLock);
+      _lock = lock?..addListener(_onLock);
+    }
+  }
+
+  /// 잠기면 직접 입력 글과 비밀 입력을 지운다(답에 비밀이 들어갈 수 있다).
+  void _onLock() {
+    if (!(_lock?.locked ?? false)) return;
+    _text.value = TextEditingValue.empty;
+    _secrets.clearAll();
+    if (mounted && (_typing || _secretMode)) {
+      setState(() {
+        _typing = false;
+        _secretMode = false;
+      });
+    }
+  }
 
   @override
   void dispose() {
+    _lock?.removeListener(_onLock);
     _text.dispose();
+    _secrets.dispose();
     super.dispose();
   }
 
@@ -129,6 +170,37 @@ class _InteractionCardState extends State<InteractionCard> {
     widget.onChanged();
   }
 
+  /// 비밀 답: 방의 비밀 입력과 같은 경로(`message.send{secret:true}`). 값은 성공·실패와 상관없이
+  /// 지우고 초안으로 남기지 않는다.
+  void _sendSecret() {
+    if (_secret.isEmpty) return;
+    if (!widget.canText) {
+      _secret.clear();
+      _snack('보내지 않았습니다. 비밀 입력은 남기지 않고 지웠습니다.');
+      setState(() {});
+      return;
+    }
+    try {
+      widget.ai.sendSecret(card.roomId, _secret);
+      setState(() {
+        _typing = false;
+        _secretMode = false;
+      });
+    } on Object catch (_) {
+      _secret.clear();
+      _snack('비밀 입력을 보내지 못했습니다. 값은 지웠습니다.');
+      setState(() {});
+    }
+    widget.onChanged();
+  }
+
+  void _toggleSecret() {
+    setState(() {
+      _secretMode = !_secretMode;
+      _secret.clear();
+    });
+  }
+
   Future<void> _openSheet() async {
     if (_sheetOpen) return;
     _sheetOpen = true;
@@ -138,6 +210,7 @@ class _InteractionCardState extends State<InteractionCard> {
       card: card,
       roomName: widget.roomName,
       clock: widget.clock,
+      changes: widget.changes,
     );
     _sheetOpen = false;
     if (mounted) setState(() {});
@@ -283,29 +356,51 @@ class _InteractionCardState extends State<InteractionCard> {
             else
               Row(
                 children: [
-                  Expanded(
-                    child: TextField(
-                      key: const ValueKey('ai-text-field'),
-                      controller: _text,
-                      autocorrect: false,
-                      enableIMEPersonalizedLearning: false,
-                      smartDashesType: SmartDashesType.disabled,
-                      smartQuotesType: SmartQuotesType.disabled,
-                      maxLines: 1,
-                      decoration: const InputDecoration(hintText: 'CLI에 보낼 답'),
-                      onSubmitted: (_) => _sendText(),
+                  IconButton(
+                    key: const ValueKey('ai-text-secret-toggle'),
+                    tooltip: _secretMode ? '일반 입력으로' : '비밀로 보내기 (화면·기록에 남지 않음)',
+                    isSelected: _secretMode,
+                    onPressed: _toggleSecret,
+                    icon: Icon(
+                      _secretMode ? Icons.lock : Icons.lock_open_outlined,
+                      color: _secretMode ? p.warn : p.textMuted,
                     ),
+                  ),
+                  Expanded(
+                    child: _secretMode
+                        ? _secret.buildField(
+                            key: const ValueKey('ai-text-secret-field'),
+                            label: '비밀 답 (화면·기록에 남지 않음)',
+                            onSubmitted: _sendSecret,
+                          )
+                        : TextField(
+                            key: const ValueKey('ai-text-field'),
+                            controller: _text,
+                            autocorrect: false,
+                            enableIMEPersonalizedLearning: false,
+                            smartDashesType: SmartDashesType.disabled,
+                            smartQuotesType: SmartQuotesType.disabled,
+                            maxLines: 1,
+                            decoration: const InputDecoration(hintText: 'CLI에 보낼 답'),
+                            onSubmitted: (_) => _sendText(),
+                          ),
                   ),
                   const SizedBox(width: Space.x2),
                   IconButton(
                     key: const ValueKey('ai-text-send'),
-                    tooltip: '직접 입력 보내기',
-                    onPressed: waitingText ? _sendText : null,
+                    tooltip: _secretMode ? '비밀 답 보내기' : '직접 입력 보내기',
+                    onPressed: _secretMode
+                        ? (card.isPending && widget.canText ? _sendSecret : null)
+                        : (waitingText ? _sendText : null),
                     icon: const Icon(Icons.arrow_upward_rounded),
                   ),
                   IconButton(
                     tooltip: '닫기',
-                    onPressed: () => setState(() => _typing = false),
+                    onPressed: () => setState(() {
+                      _typing = false;
+                      _secretMode = false;
+                      _secret.clear();
+                    }),
                     icon: const Icon(Icons.close),
                   ),
                 ],
@@ -327,13 +422,20 @@ Future<void> showAiSignatureSheet(
   required AiApprovalCard card,
   required String roomName,
   required Duration Function() clock,
+  Listenable? changes,
 }) async {
   final approved = await showModalBottomSheet<bool>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
     showDragHandle: true,
-    builder: (_) => AiSignatureSheet(ai: ai, card: card, roomName: roomName, clock: clock),
+    builder: (_) => AiSignatureSheet(
+      ai: ai,
+      card: card,
+      roomName: roomName,
+      clock: clock,
+      changes: changes,
+    ),
   );
   if (approved == true) {
     try {
@@ -353,6 +455,7 @@ class AiSignatureSheet extends StatefulWidget {
     required this.card,
     required this.roomName,
     required this.clock,
+    this.changes,
   });
 
   final AiRoomsController ai;
@@ -361,6 +464,10 @@ class AiSignatureSheet extends StatefulWidget {
 
   /// 컨트롤러와 같은 단조 시계(`RoomRepository.monotonicNow`).
   final Duration Function() clock;
+
+  /// 컨트롤러 변경 통지. 흐름이 `challenged` 가 아니게 되면(잠금·세션 변경·연결 끊김·다른 답)
+  /// 기다리지 않고 바로 닫힌다.
+  final Listenable? changes;
 
   @override
   State<AiSignatureSheet> createState() => _AiSignatureSheetState();
@@ -371,10 +478,21 @@ class _AiSignatureSheetState extends State<AiSignatureSheet> {
   Timer? _tick;
   Timer? _dwell;
   AppLock? _lock;
+
+  /// 이 시트의 경로. 닫을 때 이 경로만 없앤다(위에 다른 경로가 있어도 그것을 닫지 않는다).
+  ModalRoute<Object?>? _route;
+
+  /// 진입 애니메이션을 기다리는 중이면 그 애니메이션.
+  Animation<double>? _entrance;
   ScrollController? _scroll;
+  AiAnswerFlow? _flowAtOpen;
   bool _closing = false;
+  bool _shown = false;
   bool _ready = false;
   bool _moreBelow = false;
+
+  /// 내용의 끝까지 한 번이라도 화면에 들어왔다(작업 폴더·digest 까지 보였다).
+  bool _seenEnd = false;
 
   AiAnswerFlow? get _flow => widget.card.flow;
 
@@ -386,14 +504,23 @@ class _AiSignatureSheetState extends State<AiSignatureSheet> {
     return l.isNegative ? Duration.zero : l;
   }
 
+  /// 만료·무효·다른 시도로 바뀜: 서명하지 않고 닫아야 한다.
+  bool get _invalid =>
+      _left == Duration.zero ||
+      !identical(widget.card.flow, _flowAtOpen) ||
+      _flow?.stage != AiAnswerStage.challenged;
+
   @override
   void initState() {
     super.initState();
+    _flowAtOpen = widget.card.flow;
     PrivacyChannel.retainSecure();
+    widget.changes?.addListener(_onChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) => _afterLayout());
+    // 남은 시간 표시와 만료(단조 시계) 확인.
     _tick = Timer.periodic(const Duration(milliseconds: 500), (_) {
       if (!mounted) return;
-      if (_left == Duration.zero || _flow?.stage != AiAnswerStage.challenged) {
+      if (_invalid) {
         _close(false); // 만료·무효: 서명하지 않는다.
       } else {
         setState(() {});
@@ -402,14 +529,31 @@ class _AiSignatureSheetState extends State<AiSignatureSheet> {
     });
   }
 
-  /// 서명에 묶이는 값을 모두 담은 내용이 배치된 뒤에야 보였다고 표시하고 머무름 시간을 잰다.
+  /// 컨트롤러가 바뀌었다고 알렸다: 흐름이 무효가 되었으면 바로 닫는다.
+  void _onChanged() {
+    if (!mounted || _closing) return;
+    if (_invalid) _close(false);
+  }
+
+  /// 서명에 묶이는 값을 모두 담은 내용이 배치되고 시트 진입 애니메이션이 끝난 뒤에야 보였다고
+  /// 표시하고([AiAnswerFlow.markShown]) 머무름 시간을 잰다. 컨트롤러도 같은 시각부터
+  /// [AiRoomLimits.approvalDwell] 을 다시 잰다.
   void _afterLayout() {
-    if (!mounted) return;
+    if (!mounted || _closing || _shown) return;
     final box = _contentKey.currentContext?.findRenderObject();
     if (box is! RenderBox || !box.hasSize) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _afterLayout());
       return;
     }
+    final anim = _route?.animation;
+    if (anim != null && anim.status != AnimationStatus.completed) {
+      if (_entrance == null) {
+        _entrance = anim;
+        anim.addStatusListener(_onEntrance);
+      }
+      return;
+    }
+    _shown = true;
     _flow?.markShown();
     _updateMore();
     _dwell = Timer(kApprovalDwell, () {
@@ -417,16 +561,30 @@ class _AiSignatureSheetState extends State<AiSignatureSheet> {
     });
   }
 
+  void _onEntrance(AnimationStatus s) {
+    if (s != AnimationStatus.completed) return;
+    _entrance?.removeStatusListener(_onEntrance);
+    _entrance = null;
+    _afterLayout();
+  }
+
   void _updateMore() {
     final s = _scroll;
     if (!mounted || s == null || !s.hasClients) return;
     final more = s.position.extentAfter > 1;
-    if (more != _moreBelow) setState(() => _moreBelow = more);
+    final seen = _seenEnd || (_shown && !more);
+    if (more != _moreBelow || seen != _seenEnd) {
+      setState(() {
+        _moreBelow = more;
+        _seenEnd = seen;
+      });
+    }
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _route ??= ModalRoute.of(context);
     final lock = AppLockScope.maybeOf(context);
     if (!identical(lock, _lock)) {
       _lock?.removeListener(_onLock);
@@ -441,13 +599,15 @@ class _AiSignatureSheetState extends State<AiSignatureSheet> {
   void _close(bool approved) {
     if (_closing || !mounted) return;
     _closing = true;
-    Navigator.of(context).pop(approved);
+    closeSheetRoute(context, _route, approved);
   }
 
   @override
   void dispose() {
     _tick?.cancel();
     _dwell?.cancel();
+    _entrance?.removeStatusListener(_onEntrance);
+    widget.changes?.removeListener(_onChanged);
     _lock?.removeListener(_onLock);
     PrivacyChannel.releaseSecure();
     super.dispose();
@@ -534,7 +694,8 @@ class _AiSignatureSheetState extends State<AiSignatureSheet> {
                       Text(
                         '서명하면 고른 답이 이 CLI의 입력으로 쓰입니다. 아래 원문은 화면에서 감지한 것이며 '
                         '실제로 무엇을 승인하는지는 확인되지 않았습니다. '
-                        '보이지 않는 문자는 ⟨U+XXXX⟩ 로, 줄바꿈은 ↵ 로 표시합니다.',
+                        '보이지 않는 문자와 오른쪽에서 왼쪽으로 쓰는 문자는 ⟨U+XXXX⟩ 로, 줄바꿈은 ↵ 로 표시합니다. '
+                        '끝까지 스크롤해 모든 값을 본 뒤에 서명할 수 있습니다.',
                         style: theme.textTheme.bodyMedium?.copyWith(color: p.textMuted),
                       ),
                       const SizedBox(height: Space.x3),
@@ -554,7 +715,7 @@ class _AiSignatureSheetState extends State<AiSignatureSheet> {
                               const SizedBox(width: Space.x2),
                               Expanded(
                                 child: Text(
-                                  '만료까지 ${left.inSeconds}초 (${c.expiresAt}) · 시간이 지나면 보내지 않습니다',
+                                  '만료까지 ${left.inSeconds}초 (${revealForSigning(c.expiresAt)}) · 시간이 지나면 보내지 않습니다',
                                   style: theme.textTheme.bodySmall?.copyWith(color: urgent ? p.danger : p.text),
                                 ),
                               ),
@@ -565,7 +726,7 @@ class _AiSignatureSheetState extends State<AiSignatureSheet> {
                       const SizedBox(height: Space.x5),
                       field(
                         '대상 (실행 프로필)',
-                        RevealedText(c.target, style: targetStyle),
+                        RevealedText(c.target, style: targetStyle, revealRtl: true),
                         key: const ValueKey('ai-sign-target'),
                       ),
                       field(
@@ -575,33 +736,40 @@ class _AiSignatureSheetState extends State<AiSignatureSheet> {
                               ? aiOptionMeaning(f.optionId)
                               : '${aiOptionMeaning(option.id)} · ${option.label}',
                           style: mono,
+                          revealRtl: true,
                         ),
                         key: const ValueKey('ai-sign-option'),
                       ),
                       field(
                         '감지 원문 (전체)',
-                        RevealedText(c.text, key: const ValueKey('ai-sign-excerpt'), style: excerptStyle),
+                        RevealedText(c.text, key: const ValueKey('ai-sign-excerpt'), style: excerptStyle, revealRtl: true),
                         boxed: true,
                       ),
                       field(
                         '작업 폴더',
-                        c.cwd.isEmpty ? Text('없음', style: mono) : RevealedText(c.cwd, style: mono),
+                        c.cwd.isEmpty ? Text('없음', style: mono) : RevealedText(c.cwd, style: mono, revealRtl: true),
                         key: const ValueKey('ai-sign-cwd'),
                       ),
                       Divider(height: Space.x5, color: p.border),
                       field(
                         '프로필 (ID · digest)',
-                        RevealedText('${c.profileId} · ${c.profileDigest}', style: mono),
+                        RevealedText('${c.profileId} · ${c.profileDigest}', style: mono, revealRtl: true),
                         key: const ValueKey('ai-sign-digest'),
                       ),
                       field(
                         '방',
-                        RevealedText('${widget.roomName} (${c.roomId})', style: theme.textTheme.bodyMedium),
+                        RevealedText(
+                          '${widget.roomName} (${c.roomId})',
+                          style: theme.textTheme.bodyMedium,
+                          revealRtl: true,
+                        ),
                         key: const ValueKey('ai-sign-room'),
                       ),
-                      Text(
+                      RevealedText(
                         '세션 ${c.sessionId} · 세대 ${c.generation} · 요청 ${c.requestId}',
+                        key: const ValueKey('ai-sign-ids'),
                         style: theme.textTheme.bodySmall,
+                        revealRtl: true,
                       ),
                     ],
                   ),
@@ -641,10 +809,14 @@ class _AiSignatureSheetState extends State<AiSignatureSheet> {
                       Expanded(
                         child: FilledButton.icon(
                           key: const ValueKey('ai-sign-approve'),
-                          onPressed: !_ready || left == Duration.zero ? null : () => _close(true),
+                          onPressed: !_ready || !_seenEnd || _closing || left == Duration.zero ? null : () => _close(true),
                           icon: const Icon(Icons.fingerprint),
                           label: Text(
-                            _ready ? '서명 (생체·기기 인증)' : '내용 확인 중…',
+                            _shown && !_seenEnd
+                                ? '끝까지 스크롤한 뒤 서명'
+                                : _ready
+                                ? '서명 (생체·기기 인증)'
+                                : '내용 확인 중…',
                             textAlign: TextAlign.center,
                           ),
                         ),
