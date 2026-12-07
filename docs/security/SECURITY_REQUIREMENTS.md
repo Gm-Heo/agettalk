@@ -35,7 +35,12 @@
 | SEC-PAIR-15 | 정상적으로 끝나면 새 연결을 막고 진행 중인 응답에 최대 2초를 줌. 긴급 차단·폐기·종료는 즉시 끊음. 승인 결과는 같은 token과 pairingId로 최대 2회, 30초, 세션 한도 안에서만 다시 받을 수 있음 | `server.rs::{ListenerStop,serve}`, `pairing.rs::status` | `f3_*` (2), `lock_revocation_and_shutdown_cut_pairing_at_once`, `f7_stuck_request_*`, `repeated_result_is_bounded`, `sec_pair_end_to_end_and_token_reuse` | 검증(Rust). 폰이 실제로 받았는지는 알 수 없음 |
 | SEC-PAIR-16 | 코드(SAS)가 `PendingView`의 Debug 출력에 나오지 않음. 인증서는 세션 mutex 밖에서 서명하므로 차단이 서명을 기다리지 않음 | `pairing.rs::{PendingView,begin_approval,sign}` | `debug_output_hides_the_code`, `signing_does_not_hold_the_session_mutex` | 검증 |
 | SEC-AUTHZ-01 | payload/envelope deviceId ≠ principal 거부 | `service.rs::handle_text` | `sec_authz_01_principal_mismatch_rejected` | 검증 |
-| SEC-AUTHZ-02..03 | 방 ACL, 권한 확대 방지 | — | — | **미구현 (G2)** |
+| SEC-AUTHZ-02 | 모든 AI 명령의 방 ACL 표(설계 §6.4) 시험 (설계 AI 방, T14) | `bridge-daemon`(S6) | — | **미구현**(설계 2026-12-07, G2) |
+| SEC-AUTHZ-03 | 휴대폰이 ACL을 부여하지 못함(권한 확대 방지) | `bridge-daemon`(S6) | — | **미구현** |
+| SEC-AUTHZ-04 | lease: 비보유자 거부, takeover 감사, 폐기 기기의 lease 해제 | `rooms/ai`(S6) | — | **미구현** |
+| SEC-AUTHZ-05 | replay·`history.page`가 `view` 없는 방을 제외, 도중 회수 반영 | `bridge-daemon`(S7) | — | **미구현** |
+| SEC-AUTHZ-06 | `room.approve` 또는 `exec`가 없는 기기의 응답 거부 | `rooms/ai`(S9) | — | **미구현** |
+| SEC-AUTHZ-07 | envelope와 payload `roomId` 불일치 → `proto.invalid` | `bridge-protocol`(S6) | — | **미구현** |
 | SEC-PROTO-01 | 크기 제한 | `bridge-protocol/src/validate.rs`, WS max frame | `sec_proto_01_*`, `sec_proto_ws_validation_and_dedupe` | 검증 |
 | SEC-PROTO-02 | 깊이 제한(역직렬화 전) | `check_json_depth` | `sec_proto_02_deep_json_rejected` | 검증 |
 | SEC-PROTO-03 | 미지 type/필드 거부 | `deny_unknown_fields`, type match | `sec_proto_03_*` | 검증 |
@@ -47,10 +52,24 @@
 | SEC-APPR-04 | PTY 감지는 verified 불가 | `ApprovalEngine::create` | `sec_appr_04_*` | 검증(엔진 수준). 감지기 자체 미구현 |
 | SEC-APPR-05 | CLI 출력 JSON이 이벤트로 승격 안 됨 | 변환기는 텍스트만 생성 | `sec_appr_05_cli_json_is_just_text`, `real_process_osc52_is_stripped` | 부분(변환기 수준; message.output 경로 미연결) |
 | SEC-APPR-07/08 | generation 변경 stale, 선택지/권한 검증 | `respond` | `sec_appr_07_*`, `sec_appr_08_*` | 검증 |
+| SEC-APPR-09 | 감지 영역 화면 digest 변경·generation 변경·프로세스 종료 → stale (설계 AI 방, T49·T50) | `bridge-security`, `rooms/ai`(S9, 예정) | — | **미구현**(설계 2026-12-07) |
+| SEC-APPR-10 | `delivery_unknown`은 다시 보내지 않음, 재시작 뒤 끝 상태 없는 항목은 unknown | `rooms/ai`(S9) | — | **미구현** |
+| SEC-APPR-11 | 출력 속 승인 문구·JSON이 상태를 바꾸지 않음 | `rooms/ai`(S8·S9) | — | **미구현** |
+| SEC-APPR-12 | `ai.approve` 서명이 profileDigest·generation·text digest에 묶임, 서명 없는 허용 거부 | `bridge-rooms/challenge.rs`, `bridge-security`(S9), Kotlin·Swift(S10) | — | **미구현** |
 | SEC-CONV-01 | OSC 52/OSC 8/title 제거 | `bridge-pty/src/converter.rs` | `sec_conv_01_*`, `real_process_osc52_is_stripped` | 검증 |
 | SEC-CONV-02 | 긴 escape 시퀀스 | vt100/vte 상태기계 | `sec_conv_02_long_escape_sequence_bounded` | 검증(4 MiB OSC, 1 MiB CSI) |
+| SEC-CONV-03 | 자식이 보낸 DSR·질의에 응답하지 않음 (ConPTY 시작 DSR 1회 제외) (설계 AI 방) | `bridge-pty` | — | **미구현**(AI 방 경로 기준, 설계 2026-12-07) |
+| SEC-CONV-04 | 모바일 Markdown: HTML·이미지 미해석, 링크 자동 열기 없음 | `apps/mobile/lib/ui/widgets/safe_markdown.dart`(S11, 예정) | — | **미구현** |
 | SEC-PROC-01 | 인자 주입 방지(셸 미경유) | `bridge-pty/src/session.rs` (`executable`+`args`, 절대경로 강제) | `argv_is_not_shell_interpreted` | 검증(ConPTY) |
 | SEC-PROC-02 | 종료 후 입력 잠금 | waiter thread → `input_locked` | `conpty_cmd_echo_korean_then_input_locked`, `interactive_input_then_exit_locks_input` | 검증(ConPTY) |
+| SEC-PROC-03 | 사용자 텍스트의 제어문자 제거, `ESC[201~` 주입 불가 (설계 AI 방, T48) | `bridge-pty`(S3, 예정) | — | **미구현**(설계 2026-12-07) |
+| SEC-PROC-04 | 입력 큐 상한(방당 16개·256 KiB) 초과 → `room.busy` | `bridge-daemon/src/rooms/ai`(S6) | — | **미구현** |
+| SEC-PROC-05 | 실행 중 AI 프로세스 상한(Bridge 8·기기 4)과 기기당 분당 시작 4 | `rooms/ai`(S6) | — | **미구현** |
+| SEC-PROC-06 | 긴급 차단 → 입력 거부, 큐 무효, lease 해제, CLI는 유지(표시) | `rooms/ai`(S6) | — | **미구현** |
+| SEC-PROC-07 | Bridge 재시작 → 저장된 AI 방 `interrupted`, 자동 실행 없음 | `rooms/ai`(S6) | — | **미구현** |
+| SEC-PROC-08 | 자식이 읽지 않아 쓰기가 막히면 5초 뒤 `delivery_unknown`, Tokio 스레드는 막히지 않음 | `rooms/ai` 쓰기 작업자(S6) | — | **미구현** |
+| SEC-PROC-09 | 자식 토큰이 관리자 아님 / euid ≠ 0 | `bridge-pty`(S3), `process_token.rs`·`ids.rs` | — | **미구현** |
+| SEC-PROC-10 | 100 MB 출력 + 느린 모바일 → 메모리 상한 유지, `stream.gap`과 snapshot | `rooms/ai`(S6), `assemble.rs`(S8) | — | **미구현** |
 | SEC-FILE-01..03 | traversal/절대·UNC/ADS·예약명 | `bridge-security/src/safe_path.rs` | `sec_file_01..03_*` | 검증(Windows) |
 | SEC-FILE-04 | junction/symlink 탈출 | no-follow open + `GetFinalPathNameByHandleW` | `sec_file_04_junction_escape_rejected` (실행), `sec_file_04_file_symlink_rejected` (**ignored**: 권한 필요), unix 테스트(미실행) | 부분 |
 | SEC-FILE-05 | 업로드 quota | — | — | **미구현** |
@@ -89,4 +108,17 @@
 | SEC-SUPPLY-01 | 수정한 `libsqlite3-sys` 관리 | `third_party/libsqlite3-sys/AGETTALK_PATCH.md` | — | **수동.** `cargo audit`이 이 path crate를 검사하지 않으므로 권고를 직접 확인해야 함 |
 | SEC-DATA-07 | schema 버전 관리와 마이그레이션 | `db.rs::migrate_one` | `migration_reseals_everything_and_keeps_state` (테스트용 v2) | 부분. 실제 schema는 v1뿐. 시작과 시험용 마이그레이션의 각 경계에서 실제 프로세스를 강제 종료함(`a_process_killed_at_any_startup_boundary_*`). 정전은 시험 안 함 |
 | SEC-AUDIT-01 | 감사 로그(승인/거절/폐기/차단/해제). 이름·토큰·키·메시지 제외, 최근 10,000건 보관. 남기지 못한 거절 기록은 개수를 셈 | `db.rs` (root에 포함된 해시 체인), `saves.rs::RejectionRecord` | `audit_log_records_events_and_is_bounded`, `rejection_is_final_and_audited`, `missing_rejection_entries_*`, `rejections_always_apply_*` | 검증(Windows). 누락 개수는 프로세스가 끝나면 사라지며, 감사 로그에는 누락 사실이 남지 않음(저장 형식 변경 필요). 기간별 보관 설정 없음 |
-| SEC-PROF-01..02 | 실행 프로필 digest/재해시 | — | — | **미구현** |
+| SEC-PROF-01 | 모든 필드가 digest에 들어감(필드 하나만 바꾼 변형은 전부 다른 digest, 고정 벡터) (설계 AI 방, T43) | `bridge-rooms/src/exec_profile.rs`(S1, 예정) | — | **미구현**(설계 2026-12-07) |
+| SEC-PROF-02 | 승인 뒤 바이너리 변경 → 시작 거부(`needs_reapproval`) | `exec_profile.rs`, `bridge-os/src/exe_identity.rs`(S2, 예정) | — | **미구현** |
+| SEC-PROF-03 | 심볼릭 링크 대상 변경 → 거부 | `exe_identity.rs`(S2) | — | **미구현** |
+| SEC-PROF-04 | 해시와 spawn 사이 교체 시도: Windows는 삭제·이름 변경 실패, Unix는 실행 후 불일치 → kill, 입력 0바이트 | `exe_identity.rs`(S2), `bridge-pty`(S3) | — | **미구현** |
+| SEC-PROF-05 | Windows `.cmd/.bat/.ps1`·확장자 없는 경로 등록 거부 | `exec_profile.rs`(S1) | — | **미구현** |
+| SEC-PROF-06 | Unix setuid·setgid, 그룹·기타 쓰기 가능한 파일·부모 폴더 → 거부 | `exe_identity.rs`(S2) | — | **미구현** |
+| SEC-PROF-07 | 셸 분류 표, `sudo` 등 등록 거부, 확인 단어 없이 셸 활성 불가 | `exec_profile.rs`(S1), 관리 명령(S5) | — | **미구현** |
+| SEC-PROF-08 | `room.create`에 `executable`·`args`·`env`·`cwd` 필드 → `proto.invalid`, `cwdIndex` 범위 밖 거부 | `bridge-protocol`, `bridge-daemon`(S6) | — | **미구현** |
+| SEC-PROF-09 | 자식 환경 = 기본 목록 + 선언분(`AGETTALK_*` 없음) | `bridge-pty`(S3) | — | **미구현** |
+| SEC-PROF-10 | 없는 cwd → 실패(HOME에서 실행되지 않음) | `bridge-pty`(S3), `exe_identity.rs`(S2) | — | **미구현** |
+| SEC-SYNC-01 | 재시작을 거쳐도 seq 단조 증가, 커밋 뒤에만 전송 (설계 AI 방, T53) | `bridge-storage/src/history.rs`(S4b), `bridge-daemon`(S7, 예정) | — | **미구현**(설계 2026-12-07) |
+| SEC-SYNC-02 | 중복·역순·빈 구간 → 클라이언트 재동기화 | `apps/mobile/lib/session/sync_client.dart`(S10) | — | **미구현** |
+| SEC-SYNC-03 | `history.db` 되돌림 → 새 `historyEpoch` → snapshot | `history.rs`(S4b), `bridge-daemon`(S7) | — | **미구현** |
+| SEC-ISO-LABEL | 금지어("Restricted", "Workspace", "제한 모드", "격리됨", "샌드박스") 0건: PC GUI·CLI·모바일 문구, ADR-0003·AI-D10 | `admin-view/src/text.rs`, 모바일 문구 파일(S5·S11, 예정) | — | **미구현** |

@@ -152,6 +152,7 @@ PC 직접 승인이 필요한 작업(새 기기·새 프로필·Full Access 활�
 
 - 재접속: `sync.request {afterSequence: hwm}` → 서버는 접근 권한 있는 방의 이벤트를 `hwm+1..current` 순서대로 replay 후 `sync.complete {sequence}` → live. 보존 범위 밖이면 `sync.snapshot` 후 진행.
 - 방 접근권한이 박탈된 방의 이벤트는 replay에서 제외.
+- AI 방의 `hello.historyEpoch`, `sync.snapshot`/`sync.complete`, `history.page` 세부는 §11.4.
 
 ## 7. 오류 코드
 
@@ -392,3 +393,91 @@ Oracle(2026-12-03): `db.tls_required`는 `tcps`가 아닌 연결(평문 `tcp`)�
   - 감사 기록: `configChanged`, `permission room.create=granted|removed`, 기기 ID.
 - **출발지 거르기:** 두 listener 모두 TLS 전에 출발지를 거르고 출발지별 한도를 둔다(NETWORK.md). 페어링 HTTP는 출발지마다 2번 실패(401) 뒤 `429 rate.limited`로 답한다. 요청마다 세션에 닿기 전에 자리를 잡아(실패 + 처리 중 < 2), 동시에 보낸 요청도 그 이상 세지 않는다.
 - CLI 대응 명령은 아직 없다. GUI와 admin 프로토콜만 쓴다.
+
+## 11. AI CLI 방 (설계 확정, 미구현 — S0)
+
+Status: **설계 확정(2026-12-07), 구현 전.** 기준 문서는 [design/ai-cli-rooms.md](design/ai-cli-rooms.md)이며 아래 번호 §5.4·§6.1~§6.4는 그 문서의 절을 뜻한다. 구조(PC 전용 프로필, profile digest, 방 ACL, approve-v1 challenge, 감사 선기록, `unknown` 결과, 자동 재실행 금지)는 §10(SSH·DB 방)을 그대로 재사용한다. 지금 데몬은 AI 방 명령을 `proto.not_implemented`로 거부한다.
+
+### 11.1 공통
+
+- envelope은 §3 그대로, 모든 새 이벤트 payload에 `"v":1`, payload는 `deny_unknown_fields`, 중복 키 거부는 §10.1과 같다. `hello.capabilities`에 `ai.v1`을 추가한다(S6).
+- **휴대폰은 경로·인자·환경·작업 폴더 경로를 보내지 않는다.** `room.create`는 `{profileId, name, cwdIndex?}`뿐이며(`strict`는 AI 방에서 거부), `profileId`는 PC에 등록·승인된 실행 프로필이다. `executable`·`args`·`env`·`cwd` 필드가 있으면 `proto.invalid`, `cwdIndex`가 프로필의 `cwdChoices` 범위 밖이면 `exec.cwd`다. 연결 프로필과 실행 프로필은 ID 공간을 함께 쓰며 중복을 금지한다.
+- 모든 AI 방 명령에서 envelope `roomId`와 payload `roomId`가 같아야 한다(다르면 `proto.invalid`).
+- `(deviceId, clientRequestId)` 중복 제거는 §10.1과 같다. `message.send`가 중복이면 이미 만든 `messageId`의 상태를 돌려주며 다시 쓰지 않는다.
+- 방 종류는 `RoomRecord.kind = "ai"`(store schema 5)다. 방은 `active`가 될 때만 store에 커밋된다. 그 전(`draft`~`awaiting_ready`)은 메모리에만 있고 실패하면 방이 남지 않는다.
+- AI 방 표시 문구는 "작업 폴더 지정: 격리 아님, 이 PC 사용자 계정 권한" 하나뿐이다. `access`는 `"workdir"` 한 값이다(ADR-0003, SEC-ISO-LABEL).
+
+### 11.2 서버 → 클라이언트 이벤트 (설계 §6.2)
+
+모두 `"v":1`. "영속"은 `history.db`에 seq와 함께 저장되어 replay 대상이라는 뜻이다. 비영속 이벤트는 `seq`가 `null`이다.
+
+| 이벤트 | 영속 | payload 요지 |
+|---|---|---|
+| `room.state` | 단계 변화만 | `{roomId, kind:"ai", phase: validating/starting/awaiting_ready/active/ended/interrupted/failed, generation, sessionId, inputLocked, lease{mine, holderName?, expiresAt?}, pty{rows,cols}, access:"workdir", shell:bool, profileName}` |
+| `room.create.failed` | 아니오(요청 기기) | `{stage, code, osCode?}` |
+| `message.user` | 예 | `{messageId, deviceId, text 또는 redacted:true, clientRequestId}` |
+| `message.delivery` | 예 | `{messageId, state: queued/sent/failed/delivery_unknown}` |
+| `message.delta` | 아니오 | `{messageId, text, replaceFrom?}` |
+| `message.output` | 예 | `{messageId, origin:"cli", format:"plain", text(≤ 32 KiB), confidence:"normal"/"low", truncated}` |
+| `screen.snapshot` | 아니오 | `{generation, rev, rows:[{i, text}], cursor, alt}` (≤ 4 Hz, 바뀐 행만) |
+| `room.activity` | 아니오 | `{state:"output"/"quiet", sinceMs}`. `quiet`는 완료가 아니다 |
+| `interaction.detected` / `approval.request` | 예 | §4 형식 + `screenDigest`(감지 영역). `detected`는 `verificationLevel=detected`만 |
+| `interaction.resolved` / `approval.resolved` | 예 | `{requestId, state, deviceId}` |
+| `lease.lost` | 아니오 | `{roomId, byDeviceName}` |
+| `session.ended` | 예 | `{generation, exitCode?, reason: exited/killed/bridge_restart/identity}` |
+| `room.history_cleared` | 예 | `{roomId}` (기록 삭제 뒤) |
+| `history.unavailable` | 아니오 | `{roomId}` — 기록 저장 실패. 방 입력을 잠근다(fail closed) |
+| `stream.gap` | 아니오 | §10.10 재사용 |
+
+- 영속 대상은 `room.state`(단계 변화), `message.user`, `message.delivery`, `message.output`, `interaction.detected`, `approval.request`, `*.resolved`, `session.ended`, `room.deleted`, `room.history_cleared`다. 원시 PTY 바이트는 저장하지 않는다.
+- CLI 출력은 언제나 데이터이며 JSON처럼 보여도 이벤트로 승격하지 않는다(SEC-APPR-05). universal 변환기의 `format`은 `plain`이다.
+- 파일·이미지 경로가 출력에 보여도 자동으로 읽거나 전송하지 않는다.
+
+### 11.3 클라이언트 → 서버 (설계 §6.4)
+
+권한은 `기기 권한 / 방 ACL`이다.
+
+| type | payload | 권한 |
+|---|---|---|
+| `room.create` | `{profileId, name, cwdIndex?}` | `room.create` / — |
+| `room.ready` | `{roomId, generation}` | `room.write` / `connect` |
+| `room.start` | `{roomId, resume:bool}`. `resume:true`는 프로필에 `resumeArgs`가 있을 때만 | `room.write` / `connect` |
+| `room.stop` | `{roomId}` | `room.write` / `connect` |
+| `message.send` | `{roomId, text(≤ 16 KiB), secret?:bool}` | `room.write` / `exec` + lease |
+| `message.key` | `{roomId, key}`. 서버 고정 표(`enter, esc, tab, up, down, left, right, ctrl_c, ctrl_d, y, n`)만 | `room.write` / `exec` + lease |
+| `room.resize` | `{roomId, rows, cols}` (40..200 × 10..60) | `room.write` / `exec` + lease |
+| `lease.acquire` / `lease.release` | `{roomId, takeover?:bool}`. `takeover`는 `lease.lost` 이벤트와 감사를 남긴다 | `room.write` / `exec` |
+| `approval.response`, `approval.sign` | 기존(§4, §10.2) | `room.approve` / `exec` |
+| `interaction.input` | `{interactionId, optionId}` 또는 `{interactionId, text}` | `room.write` / `exec` + lease |
+| `history.page` | `{roomId, beforeSeq, limit ≤ 100}` | `room.read` / `view` |
+| `room.delete` | 기존 | 기존 |
+
+- **lease:** 방당 `{holderDeviceId, expiresAt}` 하나, 120초. 쓰기 명령이 있을 때만 갱신하고 출력·ping으로는 갱신하지 않는다. `message.send`는 lease가 비었거나 만료됐으면 자동으로 얻고, 다른 기기가 갖고 있으면 `lease.not_held{holder}`다. 보유 기기의 WS가 모두 끊기면 30초 뒤, 폐기·긴급 차단·방 삭제·프로세스 종료 때는 즉시 해제한다. 읽기(`view`)에는 필요 없다.
+- **사용자 텍스트:** 제어문자는 `\n`·`\t`만 남기고 제거한다(ESC가 없으므로 bracketed paste 종료열 주입 불가). 입력 큐는 방당 16개·256 KiB이며 넘으면 `room.busy`다. 쓰기 하나당 5초를 넘으면 `delivery_unknown`이고 큐를 닫으며 **자동 재전송하지 않는다.**
+- 기기당 시작 속도 분당 4, 실행 중 AI 프로세스 Bridge 8·기기 4, 방 수 Bridge 256·기기 16 상한을 넘으면 `rate.limited`/`room.limit`다.
+
+### 11.4 동기화·replay (설계 §5.4, §6의 구체화)
+
+- `hello`에 `{sequence, historyEpoch}`를 추가한다. `historyEpoch`는 `history.db` 생성 때의 랜덤 128비트이고, 되돌림이 감지되면 바뀐다.
+- `sync.request{afterSequence, historyEpoch}`:
+  1. 서버가 그 연결의 live 구독을 먼저 등록하고 watermark W(현재 seq)를 고정한다.
+  2. epoch가 다르거나, `afterSequence`가 보존 범위(`oldestSeq`, 방별 `first_seq`) 밖이거나 현재 seq보다 크면 `sync.snapshot{rooms:[{room.state, 최근 메시지 50개}], sequence:W, historyEpoch}`를 보낸다.
+  3. 그 밖에는 `afterSequence+1..W`를 **그 시점의 ACL `view`가 있는 방만** 순서대로, 프레임당 ≤ 200 KiB씩 보낸다.
+  4. `sync.complete{sequence:W}`를 보낸다.
+  5. 그 뒤 seq가 W보다 큰 live 이벤트를 보낸다.
+- 클라이언트는 seq가 hwm 이하인 이벤트를 버리고, 빈 구간을 감지하면 `sync.request`를 다시 보낸다.
+- `history.page{roomId, beforeSeq, limit ≤ 100}`는 오래된 기록 페이지를 돌려준다(`view` 필요). 답에도 `view` 없는 방은 포함되지 않는다.
+- seq는 `history.db` 쓰기 worker의 **커밋이 끝난 뒤에** 연결에 보낸다. 커밋 실패 시 방 입력을 잠그고 `history.unavailable`을 보낸다. 서버 재시작을 거쳐도 seq는 단조 증가한다(`next = max(seq)+1`).
+- 원격 출력(SSH·DB)은 여전히 replay 대상이 아니다(§10.1).
+
+### 11.5 승인 왕복과 `ai.approve` (설계 §6.3)
+
+- 흐름: CLI 화면 → 감지기/어댑터 → `ApprovalEngine.create`(source `pty_detected`|`cli_adapter`|`bridge`) → `interaction.detected`/`approval.request`(영속, `view` 기기 모두) → `approval.response{requestId, selectedOptionId, actionDigest}`(허용이고 프로필이 `signAllow`면 `approval.sign` 선행) → 서버 검사 → 입력 큐에 서버 매핑 바이트(optionId→bytes).
+- 서버 검사: principal, 방 ACL `exec` + 기기 `room.approve`, lease, 현재 `generation`/`sessionId`, 미만료, 선택지 ∈ 실제 선택지, 감지 영역 `screenDigest`가 지금 화면과 같음(아니면 `stale`), CAS `pending→consumed`.
+- 상태: `pending → consumed → sent → handled|unconfirmed`, 실패하면 `delivery_unknown`(재전송 없음), 그 밖에 `stale`(프로세스 종료·generation 변경·화면 변경)·`expired`(기본 300초). Bridge가 재시작되면 대기 중 요청은 모두 `stale`이고, 끝 상태가 없는 입력은 모두 `delivery_unknown`으로 영속한다. `handled`는 5초 안에 감지 영역이 바뀐 것을 본 경우만이다.
+- **challenge kind `ai.approve`** (§10.3의 approve-v1에 추가): 서명 입력 형식은 그대로 두고 `target`=프로필 이름, `profileId/profileDigest`=실행 프로필, `cwd`=선택한 작업 폴더, `text`=`rawExcerpt`, `requestId`=승인 requestId, `keyId`·`hostKey`=`""`로 채운다. **허용 선택지만** 서명하고 거절·취소는 `optionId`만 보낸다. 서명은 `profileDigest`·`generation`·text digest에 묶이며 서명 없는 허용은 거부된다.
+- 기본 자동 승인은 없다. CLI가 "이미 승인했다"고 출력해도 출력일 뿐이며 승인 상태를 바꾸는 것은 Bridge 엔진뿐이다.
+
+### 11.6 오류 코드 (추가)
+
+`profile.reapproval_required`(프로필이 `needs_reapproval`), `profile.*`(`not_found`, `disabled` 등 §10.6과 같은 계열), `exec.identity`(실행 파일·이미지 불일치), `exec.cwd`(작업 폴더 확인 실패), `exec.spawn_failed{osCode}`, `exec.exited_early{exitCode}`, `room.ready_timeout`(60초), `room.limit`, `room.busy`(입력 큐 가득), `lease.not_held{holder}`, `history.unavailable`, `rate.limited`, `emergency.locked`, `perm.denied`, `proto.invalid`, `store.*`. `room.create.failed`의 `stage`는 `draft`·`validating`·`starting`·`identity`·`awaiting_ready`·`active` 중 하나다.
