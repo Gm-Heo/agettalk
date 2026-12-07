@@ -12,20 +12,67 @@ use super::types::AiError;
 pub const QUEUE_MAX_ITEMS: usize = 16;
 pub const QUEUE_MAX_BYTES: usize = 256 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One waiting input. Every item carries the device that queued it (the lease holder of that
+/// moment): when the lease leaves that device, its waiting items fail (`lease_lost`).
+#[derive(Clone, PartialEq, Eq)]
 pub enum InputItem {
     UserText {
+        device_id: String,
         message_id: String,
         text: String,
+        /// `message.send{secret}`: never shown in `Debug`, and the screen rows that change after
+        /// it is written are masked for a while (`actor.rs`, minimal until S8).
+        secret: bool,
     },
     Key {
+        device_id: String,
         name: String,
     },
     /// Server-mapped bytes of an interaction or approval answer (S9). Never from the phone.
     InteractionReply {
+        device_id: String,
         request_id: String,
         bytes: Vec<u8>,
     },
+}
+
+/// The text of a secret is never printed; nor are reply bytes (they may hold typed text).
+impl std::fmt::Debug for InputItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InputItem::UserText {
+                device_id,
+                message_id,
+                text,
+                secret,
+            } => {
+                let mut d = f.debug_struct("UserText");
+                d.field("device_id", device_id)
+                    .field("message_id", message_id);
+                if *secret {
+                    d.field("text", &format_args!("<secret, {} bytes>", text.len()));
+                } else {
+                    d.field("text", text);
+                }
+                d.field("secret", secret).finish()
+            }
+            InputItem::Key { device_id, name } => f
+                .debug_struct("Key")
+                .field("device_id", device_id)
+                .field("name", name)
+                .finish(),
+            InputItem::InteractionReply {
+                device_id,
+                request_id,
+                bytes,
+            } => f
+                .debug_struct("InteractionReply")
+                .field("device_id", device_id)
+                .field("request_id", request_id)
+                .field("bytes", &format_args!("<{} bytes>", bytes.len()))
+                .finish(),
+        }
+    }
 }
 
 impl InputItem {
@@ -33,10 +80,19 @@ impl InputItem {
     pub fn cost(&self) -> usize {
         let n = match self {
             InputItem::UserText { text, .. } => text.len(),
-            InputItem::Key { name } => name.len(),
+            InputItem::Key { name, .. } => name.len(),
             InputItem::InteractionReply { bytes, .. } => bytes.len(),
         };
         n.max(1)
+    }
+
+    /// The device that queued the item.
+    pub fn device_id(&self) -> &str {
+        match self {
+            InputItem::UserText { device_id, .. }
+            | InputItem::Key { device_id, .. }
+            | InputItem::InteractionReply { device_id, .. } => device_id,
+        }
     }
 }
 
@@ -69,6 +125,22 @@ impl InputQueue {
         self.items.drain(..).collect()
     }
 
+    /// The items `device` queued, in order; the others keep their place.
+    pub fn drain_device(&mut self, device: &str) -> Vec<InputItem> {
+        let mut out = Vec::new();
+        let mut keep = VecDeque::with_capacity(self.items.len());
+        for item in self.items.drain(..) {
+            if item.device_id() == device {
+                out.push(item);
+            } else {
+                keep.push_back(item);
+            }
+        }
+        self.items = keep;
+        self.bytes = self.items.iter().map(InputItem::cost).sum();
+        out
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.items.len()
@@ -91,8 +163,17 @@ mod tests {
 
     fn text(n: usize) -> InputItem {
         InputItem::UserText {
+            device_id: "d".into(),
             message_id: "m".into(),
             text: "a".repeat(n),
+            secret: false,
+        }
+    }
+
+    fn key(device: &str, name: &str) -> InputItem {
+        InputItem::Key {
+            device_id: device.into(),
+            name: name.into(),
         }
     }
 
@@ -101,7 +182,7 @@ mod tests {
     fn sec_proc_04_items_and_bytes_are_bounded() {
         let mut q = InputQueue::default();
         for _ in 0..QUEUE_MAX_ITEMS {
-            q.push(InputItem::Key { name: "y".into() }).unwrap();
+            q.push(key("d", "y")).unwrap();
         }
         assert_eq!(q.push(text(1)), Err(AiError::Busy));
         assert_eq!(q.len(), QUEUE_MAX_ITEMS);
@@ -110,6 +191,7 @@ mod tests {
 
         let mut q = InputQueue::default();
         q.push(InputItem::InteractionReply {
+            device_id: "d".into(),
             request_id: "r".into(),
             bytes: vec![b'x'; QUEUE_MAX_BYTES - 10],
         })
@@ -124,11 +206,48 @@ mod tests {
     #[test]
     fn order_is_arrival_order() {
         let mut q = InputQueue::default();
-        q.push(InputItem::Key { name: "a".into() }).unwrap();
+        q.push(key("d", "a")).unwrap();
         q.push(text(3)).unwrap();
-        assert_eq!(q.pop(), Some(InputItem::Key { name: "a".into() }));
+        assert_eq!(q.pop(), Some(key("d", "a")));
         assert_eq!(q.pop(), Some(text(3)));
         assert_eq!(q.pop(), None);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn one_device_s_items_leave_and_the_others_keep_their_order() {
+        let mut q = InputQueue::default();
+        q.push(key("a", "y")).unwrap();
+        q.push(key("b", "enter")).unwrap();
+        q.push(text(5)).unwrap();
+        q.push(key("a", "n")).unwrap();
+        let out = q.drain_device("a");
+        assert_eq!(out, [key("a", "y"), key("a", "n")]);
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.bytes(), "enter".len() + 5);
+        assert_eq!(q.pop(), Some(key("b", "enter")));
+        assert!(q.drain_device("a").is_empty());
+    }
+
+    /// A secret's text never shows in `Debug`, nor do reply bytes.
+    #[test]
+    fn debug_hides_a_secret() {
+        let item = InputItem::UserText {
+            device_id: "d".into(),
+            message_id: "m".into(),
+            text: "hunter2".into(),
+            secret: true,
+        };
+        let shown = format!("{item:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("7 bytes"), "{shown}");
+        let reply = InputItem::InteractionReply {
+            device_id: "d".into(),
+            request_id: "r".into(),
+            bytes: b"pw".to_vec(),
+        };
+        let shown = format!("{reply:?}");
+        assert!(!shown.contains("112") && !shown.contains("pw"), "{shown}");
+        assert!(format!("{:?}", text(2)).contains("aa"));
     }
 }

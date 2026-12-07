@@ -15,6 +15,7 @@ use bridge_rooms::exec_profile::{
 };
 use tokio::sync::mpsc;
 
+use super::tests::SendText;
 use super::*;
 
 const T: Duration = Duration::from_secs(20);
@@ -111,8 +112,25 @@ fn measured(s: &Scratch, args: &[&str]) -> ExecProfileSpec {
     }
 }
 
+/// The rooms of one test. No real child outlives its test, even one that fails: dropped, they
+/// end every process and wait for it (as the `Rig` of `tests.rs` does).
+struct Rooms(AiRooms);
+
+impl std::ops::Deref for Rooms {
+    type Target = AiRooms;
+    fn deref(&self) -> &AiRooms {
+        &self.0
+    }
+}
+
+impl Drop for Rooms {
+    fn drop(&mut self) {
+        self.0.shutdown_and_wait(T);
+    }
+}
+
 /// Rooms over a registry that holds `spec` as restored from the store (`approved`).
-fn rooms(spec: ExecProfileSpec) -> (AiRooms, Arc<Persist>) {
+fn rooms(spec: ExecProfileSpec) -> (Rooms, Arc<Persist>) {
     let mut registry = ExecProfileRegistry::new();
     registry
         .restore(PROFILE, spec, ExecProfileState::Approved, |_| false)
@@ -126,7 +144,7 @@ fn rooms(spec: ExecProfileSpec) -> (AiRooms, Arc<Persist>) {
         limits: Arc::new(Mutex::new(AiLimits::new())),
         env: bridge_environment(),
     });
-    (rooms, persist)
+    (Rooms(rooms), persist)
 }
 
 fn req(room: &str) -> CreateRequest {
@@ -176,7 +194,7 @@ async fn a_real_cli_round_trip_then_its_end_locks_the_room() {
     assert_eq!(persist.0.load(Ordering::SeqCst), 1);
     let h = st.handle;
     next_where(&mut rx, output_has("ready")).await;
-    h.send_text("dev-a", "m1", "hello\x1b[201~").unwrap();
+    h.text("dev-a", "m1", "hello\x1b[201~").unwrap();
     next_where(&mut rx, |e| {
         matches!(
             e,
@@ -188,7 +206,7 @@ async fn a_real_cli_round_trip_then_its_end_locks_the_room() {
     })
     .await;
     next_where(&mut rx, output_has("got:hello[201~")).await;
-    h.send_text("dev-a", "m2", "quit").unwrap();
+    h.text("dev-a", "m2", "quit").unwrap();
     let ended = next_where(&mut rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
     assert!(
         matches!(
@@ -202,7 +220,7 @@ async fn a_real_cli_round_trip_then_its_end_locks_the_room() {
         "{ended:?}"
     );
     assert_eq!(h.phase(), Phase::Ended);
-    assert_eq!(h.send_text("dev-a", "m3", "x"), Err(AiError::InputLocked));
+    assert_eq!(h.text("dev-a", "m3", "x"), Err(AiError::InputLocked));
 }
 
 /// `room.stop` ends a real child (ConPTY closed) and the room is `ended`.

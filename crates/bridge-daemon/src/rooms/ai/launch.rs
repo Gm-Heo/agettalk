@@ -32,8 +32,9 @@ use super::types::{CreateFailed, FailCode, Stage};
 pub const PTY_CHANNEL: usize = 64;
 
 /// Everything a start needs, decided by the Bridge from the approved profile. Nothing in it comes
-/// from the phone except the choice of `cwd` by index and `resume`.
-#[derive(Debug, Clone)]
+/// from the phone except the choice of `cwd` by index and `resume`. Its `Debug` shows
+/// environment names only ([`redacted_spec`]).
+#[derive(Clone)]
 pub struct LaunchPlan {
     pub profile_id: String,
     pub spec: ExecProfileSpec,
@@ -47,6 +48,42 @@ pub struct LaunchPlan {
     pub env: Vec<(OsString, OsString)>,
     pub rows: u16,
     pub cols: u16,
+}
+
+impl std::fmt::Debug for LaunchPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env: Vec<_> = self.env.iter().map(|(k, _)| k).collect();
+        f.debug_struct("LaunchPlan")
+            .field("profile_id", &self.profile_id)
+            .field("spec", &redacted_spec(&self.spec))
+            .field("cwd", &self.cwd)
+            .field("args", &self.args)
+            .field("env_names", &env)
+            .field("rows", &self.rows)
+            .field("cols", &self.cols)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An execution profile for `Debug`: what identifies it, and the names of its environment
+/// variables, never their values (`ExecProfileSpec`'s own `Debug` prints `env.set` values).
+pub fn redacted_spec(spec: &ExecProfileSpec) -> impl std::fmt::Debug + '_ {
+    struct Shown<'a>(&'a ExecProfileSpec);
+    impl std::fmt::Debug for Shown<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let s = self.0;
+            let set: Vec<&str> = s.env_set.iter().map(|v| v.name.as_str()).collect();
+            f.debug_struct("ExecProfileSpec")
+                .field("name", &s.name)
+                .field("class", &s.class)
+                .field("canonical_path", &s.canonical_path)
+                .field("env_set_names", &set)
+                .field("env_pass", &s.env_pass)
+                .field("readiness", &s.readiness)
+                .finish_non_exhaustive()
+        }
+    }
+    Shown(spec)
 }
 
 /// The child's terminal, shared by the room actor and its writer thread.
@@ -100,13 +137,27 @@ pub fn bridge_environment() -> EnvLookup {
 
 /// The child's environment (N3, SEC-PROF-09): the base list of this OS and `TERM`, then the
 /// profile's `env.set`, then its `env.pass` names that the Bridge has a value for. A later
-/// entry replaces an earlier one of the same name (case-insensitive on Windows). A
-/// Bridge-internal name (`AGETTALK_*`) is refused even though registration already refuses it.
+/// entry replaces an earlier one of the same name (case-insensitive on Windows). Defence in
+/// depth, although registration refuses them already: a Bridge-internal name (`AGETTALK_*`) or a
+/// denied one (`DENIED_ENV_NAMES`: loaders `LD_*`/`DYLD_*`, interpreter options, `PATH`) declared
+/// by the profile refuses the start, and no `LD_*`/`DYLD_*` name ever reaches the child.
 pub fn child_environment(
     spec: &ExecProfileSpec,
     get: &(dyn Fn(&str) -> Option<OsString> + Send + Sync),
 ) -> Result<Vec<(OsString, OsString)>, CreateFailed> {
     let invalid = || CreateFailed::new(Stage::Validating, FailCode::ProfileInvalid);
+    let declared = spec
+        .env_set
+        .iter()
+        .map(|v| v.name.as_str())
+        .chain(spec.env_pass.iter().map(String::as_str));
+    for name in declared {
+        if bridge_pty::env::is_internal(OsStr::new(name))
+            || bridge_rooms::exec_profile::check_env_name_allowed(name).is_err()
+        {
+            return Err(invalid());
+        }
+    }
     let mut env = bridge_pty::env::base_environment_from(get);
     let same = |a: &OsString, b: &str| {
         if cfg!(windows) {
@@ -120,20 +171,21 @@ pub fn child_environment(
         env.push((OsString::from(name), value));
     };
     for v in &spec.env_set {
-        if bridge_pty::env::is_internal(OsStr::new(&v.name)) {
-            return Err(invalid());
-        }
         put(&mut env, &v.name, OsString::from(&v.value));
     }
     for name in &spec.env_pass {
-        if bridge_pty::env::is_internal(OsStr::new(name)) {
-            return Err(invalid());
-        }
         if let Some(value) = get(name) {
             put(&mut env, name, value);
         }
     }
+    env.retain(|(k, _)| !is_loader_variable(k));
     Ok(env)
+}
+
+/// `LD_*` (Linux loader) and `DYLD_*` (macOS loader), without case.
+fn is_loader_variable(name: &OsStr) -> bool {
+    let n = name.to_string_lossy().to_ascii_uppercase();
+    n.starts_with("LD_") || n.starts_with("DYLD_")
 }
 
 /// The argument list: `args`, or `resume_args` for a resume (`None` when the profile has none).
@@ -275,7 +327,7 @@ impl Prepared for PtyPrepared {
         let options = SpawnOptions {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             cwd_dir: Some(
-                open_dir_fd(dir.canonical_path())
+                open_dir_fd(dir.canonical_path(), dir.file_id())
                     .map_err(|_| CreateFailed::new(Stage::Starting, FailCode::ExecCwd))?,
             ),
             identity: Some(identity),
@@ -292,12 +344,79 @@ impl Prepared for PtyPrepared {
 }
 
 /// Linux and macOS (**Unix 미확인**: not run in this slice): the folder to start in, as an open
-/// descriptor. `HeldDir` does not lend its own, so the canonical path is opened again; the check
-/// after the spawn compares the child's working folder with the held one (dev and inode), which
-/// catches a swap in between.
+/// descriptor. `HeldDir` does not lend its own, so the canonical path is opened again, with
+/// `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK` (a link or a FIFO put in its place is refused instead
+/// of followed or waited on), and must be the very folder that is held (dev and inode on the
+/// open descriptor). The check after the spawn compares the child's working folder with the held
+/// one as well.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn open_dir_fd(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
-    Ok(std::fs::File::open(path)?.into())
+fn open_dir_fd(path: &Path, held: exe_identity::FileId) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(open_flags::DIRECTORY | open_flags::NOFOLLOW | open_flags::NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    let same = matches!(held, exe_identity::FileId::Unix { dev, ino } if dev == meta.dev() && ino == meta.ino());
+    if !meta.is_dir() || !same {
+        return Err(std::io::Error::other("not the held folder"));
+    }
+    Ok(file.into())
+}
+
+/// `open(2)` flags. The crate has no `libc` dependency (none is added for this), so the values of
+/// the supported targets are written out; `open_dir_fd_refuses_links_and_files` checks them on
+/// each Unix target. `O_CLOEXEC` is added by `std` itself.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod open_flags {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    pub const DIRECTORY: i32 = 0o40000;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    pub const NOFOLLOW: i32 = 0o100000;
+    // asm-generic values.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x"
+        )
+    ))]
+    pub const DIRECTORY: i32 = 0o200000;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x"
+        )
+    ))]
+    pub const NOFOLLOW: i32 = 0o400000;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x"
+        ))
+    ))]
+    compile_error!("open_flags: write out O_DIRECTORY and O_NOFOLLOW of this Linux target");
+    #[cfg(target_os = "linux")]
+    pub const NONBLOCK: i32 = 0o4000;
+    #[cfg(target_os = "macos")]
+    pub const DIRECTORY: i32 = 0x0010_0000;
+    #[cfg(target_os = "macos")]
+    pub const NOFOLLOW: i32 = 0x0100;
+    #[cfg(target_os = "macos")]
+    pub const NONBLOCK: i32 = 0x0004;
 }
 
 #[cfg(test)]
@@ -387,6 +506,95 @@ mod tests {
             }];
             assert!(child_environment(&s, &get).is_err());
         }
+    }
+
+    /// Defence in depth: a loader or interpreter variable that slipped past registration refuses
+    /// the start, and none of `LD_*`/`DYLD_*` reaches the child from the base list either.
+    #[test]
+    fn loader_and_denied_variables_never_reach_the_child() {
+        let get = |n: &str| Some(OsString::from(format!("v-{n}")));
+        for bad in [
+            "LD_PRELOAD",
+            "ld_library_path",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+            "PATH",
+        ] {
+            let mut s = spec();
+            s.env_pass = vec![bad.into()];
+            assert_eq!(
+                child_environment(&s, &get).unwrap_err().code,
+                FailCode::ProfileInvalid,
+                "{bad}"
+            );
+            let mut s = spec();
+            s.env_set = vec![EnvVar {
+                name: bad.into(),
+                value: "x".into(),
+            }];
+            assert!(child_environment(&s, &get).is_err(), "{bad}");
+        }
+        let env = child_environment(&spec(), &get).unwrap();
+        assert!(env.iter().all(|(k, _)| !is_loader_variable(k)));
+        assert!(is_loader_variable(OsStr::new("Ld_x")));
+        assert!(is_loader_variable(OsStr::new("dyld_x")));
+        assert!(!is_loader_variable(OsStr::new("OLD_X")));
+    }
+
+    /// `Debug` of a plan shows environment names, never values.
+    #[test]
+    fn debug_of_a_plan_hides_environment_values() {
+        let mut s = spec();
+        s.env_set = vec![EnvVar {
+            name: "MODE".into(),
+            value: "set-secret-value".into(),
+        }];
+        let plan = LaunchPlan {
+            profile_id: "p".into(),
+            spec: s,
+            digest: [0; 32],
+            cwd: "w".into(),
+            args: vec![],
+            env: vec![(
+                OsString::from("API_KEY"),
+                OsString::from("pass-secret-value"),
+            )],
+            rows: 40,
+            cols: 100,
+        };
+        let shown = format!("{plan:?}");
+        assert!(
+            shown.contains("API_KEY") && shown.contains("MODE"),
+            "{shown}"
+        );
+        assert!(!shown.contains("secret-value"), "{shown}");
+    }
+
+    /// The open flags written out for this Unix target: a folder opens, a link to it, a file and
+    /// a folder other than the held one are refused (**Unix 미확인** on this PC).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn open_dir_fd_refuses_links_and_files() {
+        use std::os::unix::fs::MetadataExt;
+        let base = std::env::temp_dir().join(format!("agettalk-openfd-{}", std::process::id()));
+        let dir = base.join("d");
+        let other = base.join("o");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(base.join("f"), b"x").unwrap();
+        std::os::unix::fs::symlink(&dir, base.join("l")).unwrap();
+        let m = std::fs::metadata(&dir).unwrap();
+        let id = exe_identity::FileId::Unix {
+            dev: m.dev(),
+            ino: m.ino(),
+        };
+        let ok = open_dir_fd(&dir, id);
+        let link = open_dir_fd(&base.join("l"), id);
+        let file = open_dir_fd(&base.join("f"), id);
+        let moved = open_dir_fd(&other, id);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(ok.is_ok(), "{ok:?}");
+        assert!(link.is_err() && file.is_err() && moved.is_err());
     }
 
     #[test]

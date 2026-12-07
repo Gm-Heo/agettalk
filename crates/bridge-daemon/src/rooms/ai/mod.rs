@@ -25,7 +25,8 @@
 //! # Hooks the daemon calls
 //! [`AiRooms::on_profile_changed`] (S6 required (a)), [`AiRooms::on_emergency_lock`] (the
 //! process keeps running), [`AiRooms::on_device_revoked`], the connection hooks for the lease,
-//! [`AiRooms::on_bridge_shutdown`].
+//! [`AiRooms::on_bridge_shutdown`] and [`AiRooms::shutdown_and_wait`] (also run, without the
+//! wait, when the rooms are dropped).
 //!
 //! Not here: the store and audit (S6b), history and sequence numbers (S7), output assembly (S8),
 //! approvals (S9).
@@ -42,19 +43,22 @@ mod pty_tests;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bridge_rooms::exec_profile::ExecClass;
 use tokio::sync::{mpsc, oneshot};
 
 pub use actor::{
-    AiDeps, AiRoomHandle, AiRoomRecord, POLL, PersistError, ProfileSource, QUIET_AFTER,
-    READY_TIMEOUT, RoomPersist, SNAPSHOT_EVERY, StartProfile, WRITE_TIMEOUT,
+    AiDeps, AiRoomHandle, AiRoomRecord, CONSUMER_STALL, IDLE_WAKE, POLL, PersistError,
+    ProfileSource, QUIET_AFTER, READY_TIMEOUT, RoomPersist, SECRET_MASK_FOR, SNAPSHOT_EVERY,
+    StartProfile, WRITE_TIMEOUT,
 };
 pub use launch::{
     EnvLookup, LaunchPlan, Launched, Launcher, PTY_CHANNEL, Prepared, PtyLauncher, Terminal,
     approved_snapshot, argv, bridge_environment, checked_size, child_environment, pty_size,
+    redacted_spec,
 };
 pub use lease::{LEASE_OFFLINE_GRACE, LEASE_TTL, Lease};
 pub use limits::{
@@ -173,6 +177,9 @@ impl AiRooms {
         if self.hub.emergency.load(Ordering::SeqCst) {
             return Err(draft(FailCode::EmergencyLocked));
         }
+        if self.hub.revoked().contains(&req.device_id) {
+            return Err(draft(FailCode::Cancelled));
+        }
         if self.hub.table().contains_key(&req.room_id) {
             return Err(draft(FailCode::Invalid));
         }
@@ -196,6 +203,7 @@ impl AiRooms {
             events: tx,
             deps: self.deps.clone(),
             hub: Arc::downgrade(&self.hub),
+            lossy: AtomicBool::new(false),
         });
         let handle = AiRoomHandle(core.clone());
         {
@@ -205,6 +213,13 @@ impl AiRooms {
             }
             table.insert(req.room_id.clone(), handle.clone());
         }
+        // A revocation that came after the check above: it either sees the room in the table
+        // (and cancels its start) or is seen here.
+        if self.hub.revoked().contains(&core.created_by) {
+            self.hub.remove_if(&req.room_id, &core);
+            handle.0.lock().phase = Phase::Failed;
+            return Err(draft(FailCode::Cancelled));
+        }
         let (done_tx, done) = oneshot::channel();
         let job = StartJob {
             generation: 1,
@@ -213,11 +228,15 @@ impl AiRooms {
             slot,
             pending_room: Some(pending),
             done: done_tx,
+            after: None,
         };
-        if spawn_actor(core, job).is_err() {
-            self.hub.table().remove(&req.room_id);
-            handle.0.lock().phase = Phase::Failed;
-            return Err(CreateFailed::new(Stage::Starting, FailCode::SpawnFailed));
+        match spawn_actor(core.clone(), job) {
+            Ok(thread) => core.lock().actor = Some(thread),
+            Err(_) => {
+                self.hub.remove_if(&req.room_id, &core);
+                handle.0.lock().phase = Phase::Failed;
+                return Err(CreateFailed::new(Stage::Starting, FailCode::SpawnFailed));
+            }
         }
         Ok(Starting {
             handle,
@@ -256,7 +275,7 @@ impl AiRooms {
             .map_err(StartRefused::Failed)?;
         let slot = ProcessSlot::take(&self.deps.limits, device_id, self.deps.clock.now())
             .map_err(|c| StartRefused::Failed(CreateFailed::new(Stage::Validating, c)))?;
-        let generation = {
+        let (generation, after) = {
             let mut s = core.lock();
             // Another start may have won in between.
             if !matches!(s.phase, Phase::Ended | Phase::Interrupted) {
@@ -264,6 +283,10 @@ impl AiRooms {
             }
             if s.emergency {
                 return Err(StartRefused::Room(AiError::EmergencyLocked));
+            }
+            // Under the room lock: a revocation after this sees `started_by` and cancels.
+            if core.is_revoked(device_id) {
+                return Err(StartRefused::Room(AiError::Revoked));
             }
             s.generation += 1;
             s.phase = Phase::Validating;
@@ -276,8 +299,9 @@ impl AiRooms {
             s.pending.clear();
             s.full_snapshot = false;
             s.resize = None;
-            s.generation
+            (s.generation, s.actor.take())
         };
+        core.lossy.store(false, Ordering::SeqCst);
         let (done_tx, done) = oneshot::channel();
         let job = StartJob {
             generation,
@@ -286,13 +310,17 @@ impl AiRooms {
             slot,
             pending_room: None,
             done: done_tx,
+            after,
         };
-        if spawn_actor(core.clone(), job).is_err() {
-            core.lock().phase = Phase::Ended;
-            return Err(StartRefused::Failed(CreateFailed::new(
-                Stage::Starting,
-                FailCode::SpawnFailed,
-            )));
+        match spawn_actor(core.clone(), job) {
+            Ok(thread) => core.lock().actor = Some(thread),
+            Err(_) => {
+                core.lock().phase = Phase::Ended;
+                return Err(StartRefused::Failed(CreateFailed::new(
+                    Stage::Starting,
+                    FailCode::SpawnFailed,
+                )));
+            }
         }
         Ok(done)
     }
@@ -313,6 +341,7 @@ impl AiRooms {
             events: tx,
             deps: self.deps.clone(),
             hub: Arc::downgrade(&self.hub),
+            lossy: AtomicBool::new(false),
         });
         if self.hub.emergency.load(Ordering::SeqCst) {
             core.lock().emergency = true;
@@ -363,9 +392,12 @@ impl AiRooms {
         }
     }
 
-    /// A revoked device: its leases go at once; processes keep running. Its starts that are not
-    /// active yet are cancelled.
+    /// A revoked device: its leases and what it queued (`lease_lost`) go at once; processes keep
+    /// running. Its starts that are not active yet are cancelled. From now on it takes no lease,
+    /// queues nothing and starts nothing here, even with a command that passed the connection's
+    /// check just before (the set is written before the rooms are visited).
     pub fn on_device_revoked(&self, device_id: &str) {
+        self.hub.revoked().insert(device_id.to_owned());
         for h in self.handles() {
             h.device_revoked(device_id);
         }
@@ -392,5 +424,36 @@ impl AiRooms {
         for h in self.handles() {
             h.end(Cancel::Shutdown, EndReason::BridgeRestart);
         }
+    }
+
+    /// [`Self::on_bridge_shutdown`], then wait (blocking, monotonic clock) until every room in
+    /// the table is `ended` (or `interrupted`) and its actor is gone (last event emitted, process
+    /// slot given back), at most `timeout`. True if all were. Call from a blocking thread.
+    pub fn shutdown_and_wait(&self, timeout: Duration) -> bool {
+        self.on_bridge_shutdown();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left: Vec<String> = self
+                .handles()
+                .into_iter()
+                .filter(|h| !h.actor_finished())
+                .map(|h| h.room_id().to_owned())
+                .collect();
+            if left.is_empty() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!(rooms = ?left, "AI rooms did not end within the shutdown wait");
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// Dropping the rooms ends every process, as a shutdown does (without waiting).
+impl Drop for AiRooms {
+    fn drop(&mut self) {
+        self.on_bridge_shutdown();
     }
 }

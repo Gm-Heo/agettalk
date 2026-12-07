@@ -553,8 +553,9 @@ impl AiLive {
                 });
                 self.to_viewers_now(live, &room_id, "screen.snapshot", p);
             }
-            // S8 turns output into messages; the screen goes out as `screen.snapshot`.
-            AiEvent::RawOutput { .. } => {}
+            // S8 turns output into messages (and reports their gaps as `stream.gap`); the screen
+            // goes out as `screen.snapshot`.
+            AiEvent::RawOutput { .. } | AiEvent::OutputGap { .. } => {}
             AiEvent::LeaseLost {
                 room_id,
                 previous_holder,
@@ -838,7 +839,7 @@ impl AiLive {
         let Some(message_id) = new_id("msg-") else {
             return error(RoomError::Internal.code(), Some(crid));
         };
-        let sent = h.send_text(device, &message_id, &text);
+        let sent = h.send_text(device, &message_id, &text, secret);
         let mut p = json!({
             "v": wire::EVENT_VERSION,
             "roomId": h.room_id(),

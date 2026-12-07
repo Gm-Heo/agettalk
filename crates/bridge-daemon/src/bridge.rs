@@ -49,6 +49,9 @@ const PAIRING_DRAIN: Duration = Duration::from_secs(2);
 const PAIRING_RELEASE: Duration = Duration::from_secs(5);
 /// Pairing starts that may run or wait at once. Only one of them can succeed anyway.
 const MAX_PAIRING_STARTS: usize = 4;
+/// How long a shutdown waits for the AI rooms' processes to be gone before the store closes:
+/// a little more than an actor waits after a kill (5 s), far below the 20 s of a signal.
+const AI_SHUTDOWN_WAIT: Duration = Duration::from_secs(6);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -2072,6 +2075,17 @@ impl Ops {
                         drop(self.cut_off(&id, at, Some(&permit), None));
                     }
                 }
+            }
+        }
+        // The AI rooms' processes were ended by `begin_shutdown`. Before the store closes, wait a
+        // bounded time (`AI_SHUTDOWN_WAIT`, well inside the 20 s of a signal or console close)
+        // for them to be gone: last events emitted, processes reaped, slots given back.
+        if let Some(ai) = self.ai().cloned() {
+            let waited =
+                tokio::task::spawn_blocking(move || ai.rooms.shutdown_and_wait(AI_SHUTDOWN_WAIT))
+                    .await;
+            if !matches!(waited, Ok(true)) {
+                tracing::warn!("AI rooms were still ending when the store closed");
             }
         }
         // The only way to an end that was not forced. Do not add a time limit here: this must

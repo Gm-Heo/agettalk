@@ -20,6 +20,17 @@ use super::*;
 const T: Duration = Duration::from_secs(10);
 const PROFILE: &str = "exec-p1";
 
+/// `send_text` of a message that is not secret.
+pub(super) trait SendText {
+    fn text(&self, device: &str, message_id: &str, text: &str) -> Result<(), AiError>;
+}
+
+impl SendText for AiRoomHandle {
+    fn text(&self, device: &str, message_id: &str, text: &str) -> Result<(), AiError> {
+        self.send_text(device, message_id, text, false)
+    }
+}
+
 // ------------------------------------------------------------------------------------- fakes
 
 /// A child's terminal. Writes can be held (a child that does not read).
@@ -48,6 +59,11 @@ impl FakeTerminal {
                 success: code == 0,
             });
         }
+    }
+
+    /// The PTY's channel closes without `Exited` (a reader that died).
+    fn close_without_exit(&self) {
+        drop(self.events.lock().unwrap().take());
     }
 
     fn release(&self) {
@@ -161,14 +177,23 @@ impl ProfileSource for FakeProfiles {
     }
 }
 
+type Gate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
 #[derive(Default)]
 struct FakePersist {
     fail: AtomicBool,
     calls: Mutex<Vec<AiRoomRecord>>,
+    /// The next write says it began, then waits for a go (a slow store).
+    gate: Mutex<Option<Gate>>,
 }
 
 impl RoomPersist for FakePersist {
     fn persist_ai_room(&self, record: &AiRoomRecord) -> Result<(), PersistError> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some((began, go)) = gate {
+            began.send(()).unwrap();
+            go.recv().unwrap();
+        }
         self.calls.lock().unwrap().push(record.clone());
         if self.fail.load(Ordering::SeqCst) {
             return Err(PersistError);
@@ -364,10 +389,7 @@ async fn a_room_becomes_active_and_is_stored_once_only_then() {
     next_where(&mut rx, phase_is(Phase::AwaitingReady)).await;
     // Nothing stored and no input before `active`.
     assert_eq!(r.persist.count(), 0);
-    assert_eq!(
-        st.handle.send_text("a", "m0", "x"),
-        Err(AiError::InputLocked)
-    );
+    assert_eq!(st.handle.text("a", "m0", "x"), Err(AiError::InputLocked));
     assert_eq!(st.handle.confirm_ready(2), Err(AiError::Invalid));
     st.handle.confirm_ready(1).unwrap();
     outcome(st.done).await.unwrap();
@@ -402,7 +424,7 @@ async fn a_room_becomes_active_and_is_stored_once_only_then() {
     assert_eq!(r.limits.lock().unwrap().pending_rooms(), 0);
 
     // A normal message: queued, then sent, with `\r`.
-    st.handle.send_text("a", "m1", "hello").unwrap();
+    st.handle.text("a", "m1", "hello").unwrap();
     let q = next_where(&mut rx, |e| matches!(e, AiEvent::MessageDelivery { .. })).await;
     assert!(matches!(
         q,
@@ -674,7 +696,7 @@ async fn sec_authz_04_two_devices_sending_at_once_one_wins_the_lease() {
                 let (h, b) = (l.h.clone(), barrier.clone());
                 std::thread::spawn(move || {
                     b.wait();
-                    (d, h.send_text(d, &format!("{d}{round}"), "x"))
+                    (d, h.text(d, &format!("{d}{round}"), "x"))
                 })
             })
             .collect();
@@ -701,7 +723,7 @@ async fn sec_authz_04_non_holder_is_refused_and_takeover_emits_lease_lost() {
     let mut l = live(&r, "r", "a").await;
     l.h.send_key("a", "enter").unwrap();
     let held = Err(AiError::LeaseNotHeld { holder: "a".into() });
-    assert_eq!(l.h.send_text("b", "m", "x"), held);
+    assert_eq!(l.h.text("b", "m", "x"), held);
     assert_eq!(l.h.send_key("b", "y"), held);
     assert_eq!(l.h.resize("b", 40, 100), held);
     assert_eq!(l.h.send_interaction_reply("b", "q", b"1".to_vec()), held);
@@ -725,10 +747,10 @@ async fn sec_authz_04_non_holder_is_refused_and_takeover_emits_lease_lost() {
         matches!(state, AiEvent::RoomState { lease: Some(LeaseView { ref holder_device_id, .. }), .. } if holder_device_id == "b")
     );
     assert_eq!(
-        l.h.send_text("a", "m", "x"),
+        l.h.text("a", "m", "x"),
         Err(AiError::LeaseNotHeld { holder: "b".into() })
     );
-    l.h.send_text("b", "m2", "x").unwrap();
+    l.h.text("b", "m2", "x").unwrap();
 }
 
 /// SEC-AUTHZ-04: the lease lasts 120 s after the last write command, and goes 30 s after its
@@ -772,16 +794,16 @@ async fn sec_proc_04_a_full_queue_is_room_busy() {
     let r = rig(Readiness::UserConfirm);
     r.launch.hold_writes.store(true, Ordering::SeqCst);
     let l = live(&r, "r", "a").await;
-    l.h.send_text("a", "m0", "first").unwrap();
+    l.h.text("a", "m0", "first").unwrap();
     eventually(|| l.term.started.load(Ordering::SeqCst) == 1).await;
     for i in 1..=QUEUE_MAX_ITEMS {
-        l.h.send_text("a", &format!("m{i}"), "x").unwrap();
+        l.h.text("a", &format!("m{i}"), "x").unwrap();
     }
-    assert_eq!(l.h.send_text("a", "over", "x"), Err(AiError::Busy));
+    assert_eq!(l.h.text("a", "over", "x"), Err(AiError::Busy));
     assert_eq!(l.h.send_key("a", "enter"), Err(AiError::Busy));
     // Too large for one message is refused on its own, not cut.
     assert_eq!(
-        l.h.send_text("a", "big", &"a".repeat(16 * 1024 + 1)),
+        l.h.text("a", "big", &"a".repeat(16 * 1024 + 1)),
         Err(AiError::TooLarge)
     );
     assert_eq!(l.h.send_key("a", "F1"), Err(AiError::Invalid));
@@ -800,8 +822,8 @@ async fn sec_proc_08_a_stuck_write_is_delivery_unknown_after_5s_and_locks_input(
     r.launch.hold_writes.store(true, Ordering::SeqCst);
     let mut l = live(&r, "r", "a").await;
     let t0 = Instant::now();
-    l.h.send_text("a", "m1", "one").unwrap();
-    l.h.send_text("a", "m2", "two").unwrap();
+    l.h.text("a", "m1", "one").unwrap();
+    l.h.text("a", "m2", "two").unwrap();
     // The calls return at once, while the writer thread is stuck.
     assert!(t0.elapsed() < Duration::from_millis(200));
     eventually(|| l.term.started.load(Ordering::SeqCst) == 1).await;
@@ -852,7 +874,7 @@ async fn sec_proc_08_a_stuck_write_is_delivery_unknown_after_5s_and_locks_input(
     })
     .await;
     assert!(l.h.input_locked());
-    assert_eq!(l.h.send_text("a", "m3", "x"), Err(AiError::InputLocked));
+    assert_eq!(l.h.text("a", "m3", "x"), Err(AiError::InputLocked));
 
     // The stuck write finishes late: no `sent`, and nothing is written again.
     l.term.release();
@@ -881,10 +903,10 @@ async fn the_end_of_the_child_locks_input_and_fails_what_waits() {
     let r = rig(Readiness::UserConfirm);
     r.launch.hold_writes.store(true, Ordering::SeqCst);
     let mut l = live(&r, "r", "a").await;
-    l.h.send_text("a", "m1", "one").unwrap();
+    l.h.text("a", "m1", "one").unwrap();
     eventually(|| l.term.started.load(Ordering::SeqCst) == 1).await;
-    l.h.send_text("a", "m2", "two").unwrap();
-    l.h.send_text("a", "m3", "three").unwrap();
+    l.h.text("a", "m2", "two").unwrap();
+    l.h.text("a", "m3", "three").unwrap();
     l.term.exit(0);
     let m1 = next_where(&mut l.rx, delivery_of("m1")).await;
     assert!(matches!(
@@ -923,7 +945,7 @@ async fn the_end_of_the_child_locks_input_and_fails_what_waits() {
             ..
         }
     ));
-    assert_eq!(l.h.send_text("a", "m4", "x"), Err(AiError::InputLocked));
+    assert_eq!(l.h.text("a", "m4", "x"), Err(AiError::InputLocked));
     assert_eq!(l.h.send_key("a", "enter"), Err(AiError::InputLocked));
     assert_eq!(l.h.stop(), Err(AiError::IllegalState));
     assert_eq!(l.h.lease_holder(), None);
@@ -938,7 +960,7 @@ async fn the_end_of_the_child_locks_input_and_fails_what_waits() {
 async fn sec_proc_03_controls_are_removed_and_the_paste_end_cannot_be_injected() {
     let r = rig(Readiness::UserConfirm);
     let mut l = live(&r, "r", "a").await;
-    l.h.send_text("a", "m1", "a\x1b[201~rm -rf ~\x07\r\nb\tc")
+    l.h.text("a", "m1", "a\x1b[201~rm -rf ~\x07\r\nb\tc")
         .unwrap();
     next_where(&mut l.rx, delivery_of("m1")).await;
     assert_eq!(l.term.written()[0], b"a[201~rm -rf ~\nb\tc\r");
@@ -950,7 +972,7 @@ async fn sec_proc_03_controls_are_removed_and_the_paste_end_cannot_be_injected()
         |e| matches!(e, AiEvent::RawOutput { text, .. } if text.contains("ready>")),
     )
     .await;
-    l.h.send_text("a", "m2", "x\x1b[201~\x1b[200~y\u{9b}201~z")
+    l.h.text("a", "m2", "x\x1b[201~\x1b[200~y\u{9b}201~z")
         .unwrap();
     next_where(&mut l.rx, delivery_of("m2")).await;
     let w = l.term.written()[1].clone();
@@ -972,8 +994,8 @@ async fn a_shell_room_takes_one_line_at_a_time() {
     p.spec.class = ExecClass::Shell;
     r.profiles.set(Ok(p));
     let l = live(&r, "r", "a").await;
-    assert_eq!(l.h.send_text("a", "m", "ls\nrm x"), Err(AiError::Invalid));
-    l.h.send_text("a", "m", "ls").unwrap();
+    assert_eq!(l.h.text("a", "m", "ls\nrm x"), Err(AiError::Invalid));
+    l.h.text("a", "m", "ls").unwrap();
 }
 
 // ---------------------------------------------------------------------------------- the hooks
@@ -985,9 +1007,9 @@ async fn sec_proc_06_emergency_lock_keeps_the_process_and_refuses_input() {
     let r = rig(Readiness::UserConfirm);
     r.launch.hold_writes.store(true, Ordering::SeqCst);
     let mut l = live(&r, "r", "a").await;
-    l.h.send_text("a", "m1", "one").unwrap();
+    l.h.text("a", "m1", "one").unwrap();
     eventually(|| l.term.started.load(Ordering::SeqCst) == 1).await;
-    l.h.send_text("a", "m2", "two").unwrap();
+    l.h.text("a", "m2", "two").unwrap();
     r.rooms.on_emergency_lock();
     let m2 = next_where(&mut l.rx, delivery_of("m2")).await;
     assert!(matches!(
@@ -1008,7 +1030,7 @@ async fn sec_proc_06_emergency_lock_keeps_the_process_and_refuses_input() {
         }
     ));
     for res in [
-        l.h.send_text("a", "m3", "x"),
+        l.h.text("a", "m3", "x"),
         l.h.send_key("a", "y"),
         l.h.resize("a", 40, 100),
         l.h.acquire_lease("a", true).map(|_| ()),
@@ -1026,7 +1048,7 @@ async fn sec_proc_06_emergency_lock_keeps_the_process_and_refuses_input() {
 
     l.term.release();
     r.rooms.on_emergency_cleared();
-    l.h.send_text("b", "m4", "x").unwrap();
+    l.h.text("b", "m4", "x").unwrap();
     next_where(&mut l.rx, delivery_of("m4")).await;
     // m2 was never written.
     assert_eq!(l.term.written(), [b"one\r".to_vec(), b"x\r".to_vec()]);
@@ -1198,7 +1220,7 @@ async fn a_restart_has_the_next_generation() {
     assert_eq!(r.launch.plans.lock().unwrap()[1].args, ["--resume"]);
     assert_eq!(r.persist.count(), 1);
     let term = r.launch.last();
-    l.h.send_text("a", "m", "hi").unwrap();
+    l.h.text("a", "m", "hi").unwrap();
     next_where(&mut l.rx, delivery_of("m")).await;
     assert_eq!(term.written(), [b"hi\r".to_vec()]);
     assert!(l.term.written().is_empty());
@@ -1266,4 +1288,584 @@ fn codes_are_the_protocol_ones() {
     assert_eq!(DeliveryState::DeliveryUnknown.as_str(), "delivery_unknown");
     assert_eq!(Stage::Identity.as_str(), "identity");
     let _ = ManualClock::new(0).now();
+}
+
+// ------------------------------------------------------------------- review fixes (S6a review)
+
+fn state_of(ev: &AiEvent) -> Option<DeliveryState> {
+    match ev {
+        AiEvent::MessageDelivery { state, .. } | AiEvent::InteractionDelivery { state, .. } => {
+            Some(*state)
+        }
+        _ => None,
+    }
+}
+
+fn reply_of<'a>(id: &'a str) -> impl FnMut(&AiEvent) -> bool + 'a {
+    move |ev| matches!(ev, AiEvent::InteractionDelivery { request_id, state, .. } if request_id == id && *state != DeliveryState::Queued)
+}
+
+const LEASE_LOST: Option<DeliveryState> = Some(DeliveryState::Failed(FailReason::LeaseLost));
+
+/// Output until the room's event channel is full (droppable `RawOutput`, nobody reading).
+async fn fill(l: &Live) {
+    let mut i = 0;
+    while l.rx.len() < EVENT_CAPACITY {
+        assert!(i < 10_000, "the channel did not fill");
+        l.term.output(format!("line {i}\r\n").as_bytes());
+        i += 1;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Every event until `f` holds (that one included).
+async fn until(
+    rx: &mut mpsc::Receiver<AiEvent>,
+    mut f: impl FnMut(&AiEvent) -> bool,
+) -> Vec<AiEvent> {
+    let mut seen = Vec::new();
+    next_where(rx, |e| {
+        seen.push(e.clone());
+        f(e)
+    })
+    .await;
+    seen
+}
+
+/// Review (1): a takeover fails what the previous holder queued (`lease_lost`, keys included:
+/// never written); the item already being written ends as before; only the new holder's items
+/// are written.
+#[tokio::test]
+async fn a_takeover_fails_the_previous_holder_s_waiting_items() {
+    let r = rig(Readiness::UserConfirm);
+    r.launch.hold_writes.store(true, Ordering::SeqCst);
+    let mut l = live(&r, "r", "a").await;
+    l.h.text("a", "m1", "one").unwrap();
+    eventually(|| l.term.started.load(Ordering::SeqCst) == 1).await;
+    l.h.text("a", "m2", "two").unwrap();
+    l.h.send_key("a", "y").unwrap();
+    l.h.send_interaction_reply("a", "q1", b"1".to_vec())
+        .unwrap();
+    assert_eq!(l.h.acquire_lease("b", true), Ok(Some("a".into())));
+    l.h.text("b", "m4", "four").unwrap();
+    let m2 = next_where(&mut l.rx, delivery_of("m2")).await;
+    assert_eq!(state_of(&m2), LEASE_LOST);
+    let q1 = next_where(&mut l.rx, reply_of("q1")).await;
+    assert_eq!(state_of(&q1), LEASE_LOST);
+    l.term.release();
+    let m1 = next_where(&mut l.rx, delivery_of("m1")).await;
+    assert_eq!(state_of(&m1), Some(DeliveryState::Sent));
+    let m4 = next_where(&mut l.rx, delivery_of("m4")).await;
+    assert_eq!(state_of(&m4), Some(DeliveryState::Sent));
+    assert_eq!(l.term.written(), [b"one\r".to_vec(), b"four\r".to_vec()]);
+}
+
+/// Review (1): a release, the TTL and the offline grace fail the holder's waiting items too.
+#[tokio::test]
+async fn every_way_the_lease_leaves_fails_its_waiting_items() {
+    for case in ["release", "ttl", "offline"] {
+        let r = rig(Readiness::UserConfirm);
+        r.launch.hold_writes.store(true, Ordering::SeqCst);
+        let mut l = live(&r, "r", "a").await;
+        l.h.text("a", "m1", "one").unwrap();
+        eventually(|| l.term.started.load(Ordering::SeqCst) == 1).await;
+        l.h.text("a", "m2", "two").unwrap();
+        match case {
+            "release" => assert!(l.h.release_lease("a")),
+            "ttl" => {
+                r.clock.advance(LEASE_TTL);
+                l.h.poke();
+            }
+            _ => {
+                r.rooms.on_device_disconnected("a");
+                r.clock.advance(LEASE_OFFLINE_GRACE);
+                l.h.poke();
+            }
+        }
+        let m2 = next_where(&mut l.rx, delivery_of("m2")).await;
+        assert_eq!(state_of(&m2), LEASE_LOST, "{case}");
+        assert_eq!(l.h.lease_holder(), None, "{case}");
+        l.term.release();
+        // The item being written ends as before: `sent`, or (the clock moved past the 5 s
+        // write limit with the lease's) `delivery_unknown`; never `lease_lost`.
+        let m1 = next_where(&mut l.rx, delivery_of("m1")).await;
+        let expected = if case == "release" {
+            DeliveryState::Sent
+        } else {
+            DeliveryState::DeliveryUnknown
+        };
+        assert_eq!(state_of(&m1), Some(expected), "{case}");
+        eventually(|| l.term.written().len() == 1).await;
+        assert_eq!(l.term.written(), [b"one\r".to_vec()], "{case}");
+    }
+}
+
+/// Review (1), SEC-AUTHZ-04: a revoked device's waiting items fail (`lease_lost`), the item
+/// being written stays `delivery_unknown` after its limit, and the device never takes the lease,
+/// queues or starts again, even by a command that passed the connection's check just before.
+#[tokio::test]
+async fn a_revoked_device_s_items_fail_and_it_cannot_take_the_lease_again() {
+    let r = rig(Readiness::UserConfirm);
+    r.launch.hold_writes.store(true, Ordering::SeqCst);
+    let mut l = live(&r, "r", "a").await;
+    l.h.text("a", "m1", "one").unwrap();
+    eventually(|| l.term.started.load(Ordering::SeqCst) == 1).await;
+    l.h.text("a", "m2", "two").unwrap();
+    r.rooms.on_device_revoked("a");
+    let m2 = next_where(&mut l.rx, delivery_of("m2")).await;
+    assert_eq!(state_of(&m2), LEASE_LOST);
+    assert_eq!(l.h.text("a", "m3", "x"), Err(AiError::Revoked));
+    assert_eq!(l.h.send_key("a", "y"), Err(AiError::Revoked));
+    assert_eq!(l.h.resize("a", 40, 100), Err(AiError::Revoked));
+    assert_eq!(l.h.acquire_lease("a", true), Err(AiError::Revoked));
+    assert_eq!(AiError::Revoked.code(), "perm.denied");
+    assert_eq!(l.h.lease_holder(), None);
+    assert_eq!(
+        r.rooms.create_ai_room(req("r2", "a")).unwrap_err(),
+        CreateFailed::new(Stage::Draft, FailCode::Cancelled)
+    );
+    // The write being made when it was revoked: its limit, then `delivery_unknown`.
+    r.clock.advance(WRITE_TIMEOUT);
+    l.h.poke();
+    let m1 = next_where(&mut l.rx, delivery_of("m1")).await;
+    assert_eq!(state_of(&m1), Some(DeliveryState::DeliveryUnknown));
+    // Another device goes on; a restart by the revoked one is refused.
+    l.h.stop().unwrap();
+    next_where(&mut l.rx, phase_is(Phase::Ended)).await;
+    assert!(matches!(
+        r.rooms.start("r", "a", false),
+        Err(StartRefused::Room(AiError::Revoked))
+    ));
+    // Only the write already under way reaches the child.
+    l.term.release();
+    eventually(|| l.term.written().len() == 1).await;
+    drain_for(&mut l.rx, Duration::from_millis(50)).await;
+    assert_eq!(l.term.written(), [b"one\r".to_vec()]);
+}
+
+/// Review (2): the emergency lock that comes between taking an item off the queue and handing
+/// it to the writer: the item fails (`emergency`) and is never written.
+#[tokio::test]
+async fn an_emergency_lock_between_pop_and_hand_over_stops_the_item() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    let popped = Arc::new(Barrier::new(2));
+    let locked = Arc::new(Barrier::new(2));
+    let (p, k) = (popped.clone(), locked.clone());
+    l.h.set_after_pop(Box::new(move || {
+        p.wait();
+        k.wait();
+    }));
+    l.h.text("a", "m1", "one").unwrap();
+    // The actor holds m1, off the queue, in the hook.
+    popped.wait();
+    r.rooms.on_emergency_lock();
+    locked.wait();
+    let m1 = next_where(&mut l.rx, delivery_of("m1")).await;
+    assert_eq!(
+        state_of(&m1),
+        Some(DeliveryState::Failed(FailReason::EmergencyLocked))
+    );
+    drain_for(&mut l.rx, Duration::from_millis(100)).await;
+    assert!(l.term.written().is_empty());
+    assert_eq!(l.term.started.load(Ordering::SeqCst), 0);
+    assert_eq!(l.h.phase(), Phase::Active);
+}
+
+/// Review (2): no restart while the emergency lock is on (an ended room and an interrupted one).
+#[tokio::test]
+async fn no_restart_during_the_emergency_lock() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    l.h.stop().unwrap();
+    next_where(&mut l.rx, phase_is(Phase::Ended)).await;
+    r.rooms.on_emergency_lock();
+    assert!(matches!(
+        r.rooms.start("r", "a", false),
+        Err(StartRefused::Room(AiError::EmergencyLocked))
+    ));
+    let (h, _rx) = r
+        .rooms
+        .register_interrupted(AiRoomRecord {
+            room_id: "i".into(),
+            name: "n".into(),
+            profile_id: PROFILE.into(),
+            cwd_index: 0,
+            created_by: "a".into(),
+        })
+        .unwrap();
+    assert!(h.emergency());
+    assert!(matches!(
+        r.rooms.start("i", "a", false),
+        Err(StartRefused::Room(AiError::EmergencyLocked))
+    ));
+    assert_eq!(r.launch.prepares.load(Ordering::SeqCst), 1);
+    r.rooms.on_emergency_cleared();
+    let done = r.rooms.start("r", "a", false).unwrap();
+    next_where(&mut l.rx, phase_is(Phase::AwaitingReady)).await;
+    l.h.confirm_ready(2).unwrap();
+    outcome(done).await.unwrap();
+}
+
+/// Review (3): a consumer that stops reading: a persistent event waits at most
+/// `CONSUMER_STALL` (room clock), then the process is ended, the room is `ended` and its slot is
+/// given back. A restart works again.
+#[tokio::test]
+async fn a_stalled_consumer_ends_the_room_instead_of_blocking_it() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    fill(&l).await;
+    // `queued` is persistent: the actor waits for a place.
+    l.h.text("a", "m1", "one").unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(l.term.kills(), 0);
+    eventually(|| {
+        r.clock.advance(CONSUMER_STALL);
+        l.term.kills() == 1
+    })
+    .await;
+    eventually(|| counts_clear(&r) && l.h.phase() == Phase::Ended).await;
+    let seen = drain_for(&mut l.rx, Duration::from_millis(100)).await;
+    // `session.ended` was tried; if it found a place, it says why.
+    for e in &seen {
+        if let AiEvent::SessionEnded { reason, .. } = e {
+            assert_eq!(*reason, EndReason::ConsumerStalled);
+        }
+    }
+    assert_eq!(EndReason::ConsumerStalled.as_str(), "consumer_stalled");
+    let done = r.rooms.start("r", "a", false).unwrap();
+    next_where(&mut l.rx, phase_is(Phase::AwaitingReady)).await;
+    l.h.confirm_ready(2).unwrap();
+    outcome(done).await.unwrap();
+}
+
+/// Review (4): a snapshot dropped on a full channel does not move the diff base: once there is
+/// room again the next one has every row and the next `rev`; a dropped `RawOutput` is reported
+/// by `OutputGap` before the next output.
+#[tokio::test]
+async fn a_dropped_snapshot_is_made_good_by_a_full_one() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    l.term.output(b"first\r\n");
+    let first = next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await;
+    let AiEvent::ScreenSnapshot { rev: rev0, .. } = first else {
+        unreachable!()
+    };
+    drain_for(&mut l.rx, Duration::from_millis(50)).await;
+    fill(&l).await;
+    r.clock.advance(SNAPSHOT_EVERY);
+    l.term.output(b"dropped\r\n");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut seen = drain_for(&mut l.rx, Duration::from_millis(100)).await;
+    assert!(
+        seen.iter()
+            .all(|e| !matches!(e, AiEvent::ScreenSnapshot { .. })),
+        "the snapshot was dropped"
+    );
+    r.clock.advance(SNAPSHOT_EVERY);
+    l.h.poke();
+    seen.extend(until(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await);
+    let gap = seen
+        .iter()
+        .position(|e| matches!(e, AiEvent::OutputGap { generation: 1, .. }))
+        .expect("the gap is reported");
+    let snap = seen.len() - 1;
+    assert!(gap < snap);
+    let AiEvent::ScreenSnapshot { rev, rows, .. } = &seen[snap] else {
+        unreachable!()
+    };
+    assert_eq!(*rev, rev0 + 1);
+    assert_eq!(rows.len(), 40, "every row");
+    assert!(rows.iter().any(|r| r.text.contains("dropped")));
+    // Back to diffs.
+    l.term.output(b"x");
+    r.clock.advance(SNAPSHOT_EVERY);
+    l.h.poke();
+    let next = next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await;
+    assert!(
+        matches!(next, AiEvent::ScreenSnapshot { rev, ref rows, .. } if rev == rev0 + 2 && rows.len() < 40)
+    );
+}
+
+/// Review (3)/(11): a stop and a shutdown while the channel is full: the end still comes, the
+/// slot is given back; the shutdown does not wait for a reader.
+#[tokio::test]
+async fn a_stop_and_a_shutdown_with_a_full_channel() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    fill(&l).await;
+    l.h.stop().unwrap();
+    let ended = next_where(&mut l.rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
+    assert!(matches!(
+        ended,
+        AiEvent::SessionEnded {
+            reason: EndReason::Killed,
+            ..
+        }
+    ));
+    next_where(&mut l.rx, phase_is(Phase::Ended)).await;
+    eventually(|| counts_clear(&r)).await;
+
+    let r = rig(Readiness::UserConfirm);
+    let l = live(&r, "r", "a").await;
+    fill(&l).await;
+    let t0 = Instant::now();
+    assert!(r.rooms.shutdown_and_wait(T));
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    assert_eq!(l.term.kills(), 1);
+    assert_eq!(l.h.phase(), Phase::Ended);
+    assert!(counts_clear(&r));
+}
+
+/// Review (5): `shutdown_and_wait` returns once every room ended; dropping the rooms ends their
+/// processes too.
+#[tokio::test]
+async fn shutdown_waits_and_dropping_the_rooms_ends_the_processes() {
+    let r = rig(Readiness::UserConfirm);
+    let a = live(&r, "r1", "a").await;
+    let b = live(&r, "r2", "b").await;
+    assert!(r.rooms.shutdown_and_wait(T));
+    for l in [&a, &b] {
+        assert_eq!(l.h.phase(), Phase::Ended);
+        assert_eq!(l.term.kills(), 1);
+    }
+    assert!(counts_clear(&r));
+
+    let r = rig(Readiness::FirstOutput);
+    let other = AiRooms::new(AiDeps {
+        clock: r.clock.clone(),
+        launcher: Arc::new(FakeLauncher(r.launch.clone())),
+        profiles: r.profiles.clone(),
+        persist: r.persist.clone(),
+        limits: r.limits.clone(),
+        env: Arc::new(|_: &str| None),
+    });
+    let st = other.create_ai_room(req("x", "a")).unwrap();
+    let mut rx = st.events;
+    next_where(&mut rx, phase_is(Phase::AwaitingReady)).await;
+    r.launch.last().output(b">");
+    outcome(st.done).await.unwrap();
+    drop(other);
+    let ended = next_where(&mut rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
+    assert!(matches!(
+        ended,
+        AiEvent::SessionEnded {
+            reason: EndReason::BridgeRestart,
+            ..
+        }
+    ));
+    assert_eq!(r.launch.last().kills(), 1);
+    eventually(|| counts_clear(&r)).await;
+}
+
+/// Review (6): a secret is written as is, and the rows the child changes after it are masked
+/// (empty) in `RawOutput` and in snapshots, full ones included, until the next Enter.
+#[tokio::test]
+async fn rows_after_a_secret_are_masked_until_the_next_enter() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    l.h.send_text("a", "s1", "hunter2", true).unwrap();
+    next_where(&mut l.rx, delivery_of("s1")).await;
+    assert_eq!(l.term.written(), [b"hunter2\r".to_vec()]);
+    l.term.output(b"pw: hunter2\r\n");
+    let raw = next_where(&mut l.rx, |e| matches!(e, AiEvent::RawOutput { .. })).await;
+    assert!(
+        matches!(raw, AiEvent::RawOutput { ref text, masked: true, .. } if !text.contains("hunter2")),
+        "{raw:?}"
+    );
+    let snap = next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await;
+    let AiEvent::ScreenSnapshot { rows, .. } = &snap else {
+        unreachable!()
+    };
+    assert!(rows.iter().any(|r| r.masked && r.text.is_empty()));
+    assert!(rows.iter().all(|r| !r.text.contains("hunter2")));
+    l.h.request_snapshot();
+    let full = next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await;
+    let AiEvent::ScreenSnapshot { rows, .. } = &full else {
+        unreachable!()
+    };
+    assert_eq!(rows.len(), 40);
+    assert!(rows.iter().all(|r| !r.text.contains("hunter2")));
+    // The next Enter ends the masking; the masked row stays masked while it shows the same.
+    l.h.send_key("a", "enter").unwrap();
+    eventually(|| l.term.written().len() == 2).await;
+    l.term.output(b"ok\r\n");
+    let raw = next_where(
+        &mut l.rx,
+        |e| matches!(e, AiEvent::RawOutput { text, .. } if text.contains("ok")),
+    )
+    .await;
+    assert!(matches!(raw, AiEvent::RawOutput { masked: false, .. }));
+    // A secret with no Enter after it: masked for `SECRET_MASK_FOR` only.
+    l.h.send_text("a", "s2", "pw2", true).unwrap();
+    next_where(&mut l.rx, delivery_of("s2")).await;
+    r.clock.advance(SECRET_MASK_FOR);
+    l.term.output(b"later\r\n");
+    let raw = next_where(
+        &mut l.rx,
+        |e| matches!(e, AiEvent::RawOutput { text, .. } if text.contains("later")),
+    )
+    .await;
+    assert!(matches!(raw, AiEvent::RawOutput { masked: false, .. }));
+}
+
+/// Review (7): a first start that fails after its room was deleted and registered again under
+/// the same ID leaves the new entry alone.
+#[tokio::test]
+async fn a_failed_first_start_removes_only_its_own_table_entry() {
+    let r = rig(Readiness::UserConfirm);
+    let (began_tx, began) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    *r.launch.on_prepare.lock().unwrap() = Some(Box::new(move || {
+        began_tx.send(()).unwrap();
+        go_rx.recv().unwrap();
+    }));
+    *r.launch.fail_prepare.lock().unwrap() =
+        Some(CreateFailed::new(Stage::Validating, FailCode::ExecCwd));
+    let st = r.rooms.create_ai_room(req("r", "a")).unwrap();
+    began.recv_timeout(T).unwrap();
+    let old = r.rooms.remove_room("r").unwrap();
+    let (fresh, _rx) = r
+        .rooms
+        .register_interrupted(AiRoomRecord {
+            room_id: "r".into(),
+            name: "n".into(),
+            profile_id: PROFILE.into(),
+            cwd_index: 0,
+            created_by: "a".into(),
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(outcome(st.done).await.unwrap_err().code, FailCode::ExecCwd);
+    assert_eq!(old.phase(), Phase::Failed);
+    let now = r.rooms.get("r").expect("the new entry stays");
+    assert!(Arc::ptr_eq(&now.0, &fresh.0));
+    assert_eq!(now.phase(), Phase::Interrupted);
+    eventually(|| counts_clear(&r)).await;
+}
+
+/// Review (8): a restart right after the end: every event of the old generation comes before
+/// the first of the new one.
+#[tokio::test]
+async fn a_restart_s_events_follow_the_previous_generation_s() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    l.h.stop().unwrap();
+    eventually(|| l.h.phase() == Phase::Ended).await;
+    let done = r.rooms.start("r", "a", false).unwrap();
+    let seen = until(&mut l.rx, |e| {
+        matches!(
+            e,
+            AiEvent::RoomState {
+                phase: Phase::Validating,
+                generation: 2,
+                ..
+            }
+        )
+    })
+    .await;
+    let ended = seen
+        .iter()
+        .position(|e| matches!(e, AiEvent::SessionEnded { generation: 1, .. }))
+        .expect("session.ended of generation 1");
+    let state = seen
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                AiEvent::RoomState {
+                    phase: Phase::Ended,
+                    generation: 1,
+                    ..
+                }
+            )
+        })
+        .expect("ended of generation 1");
+    assert!(ended < state && state < seen.len() - 1);
+    next_where(&mut l.rx, phase_is(Phase::AwaitingReady)).await;
+    l.h.confirm_ready(2).unwrap();
+    outcome(done).await.unwrap();
+}
+
+/// Review (11): a persist that is slow and a stop during it: the room is stored (it cannot be
+/// taken back), then ends as stopped; the slot is given back.
+#[tokio::test]
+async fn a_stop_while_the_room_is_being_stored() {
+    let r = rig(Readiness::UserConfirm);
+    let (began_tx, began) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel();
+    *r.persist.gate.lock().unwrap() = Some((began_tx, go_rx));
+    let st = r.rooms.create_ai_room(req("r", "a")).unwrap();
+    let mut rx = st.events;
+    next_where(&mut rx, phase_is(Phase::AwaitingReady)).await;
+    st.handle.confirm_ready(1).unwrap();
+    began.recv_timeout(T).unwrap();
+    st.handle.stop().unwrap();
+    assert_eq!(r.launch.last().kills(), 1);
+    go.send(()).unwrap();
+    outcome(st.done).await.unwrap();
+    let ended = next_where(&mut rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
+    assert!(matches!(
+        ended,
+        AiEvent::SessionEnded {
+            generation: 1,
+            reason: EndReason::Killed,
+            ..
+        }
+    ));
+    next_where(&mut rx, phase_is(Phase::Ended)).await;
+    assert_eq!(r.persist.count(), 1);
+    assert!(r.rooms.get("r").is_some());
+    eventually(|| counts_clear(&r)).await;
+}
+
+/// Review (11): the PTY's channel closes without `Exited`: the end is still seen.
+#[tokio::test]
+async fn a_pty_channel_closed_without_exited_still_ends_the_room() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    l.term.close_without_exit();
+    let ended = next_where(&mut l.rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
+    assert!(matches!(
+        ended,
+        AiEvent::SessionEnded {
+            exit_code: Some(u32::MAX),
+            reason: EndReason::Exited,
+            ..
+        }
+    ));
+    eventually(|| counts_clear(&r)).await;
+}
+
+/// Review (11): the screen's last change before the end goes out before `session.ended`, even
+/// inside the snapshot throttle.
+#[tokio::test]
+async fn the_last_screen_goes_out_before_session_ended() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    l.term.output(b"first\r\n");
+    next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await;
+    l.term.output(b"last words\r\n");
+    l.term.exit(0);
+    let seen = until(&mut l.rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
+    assert!(
+        seen.iter().any(|e| matches!(e, AiEvent::ScreenSnapshot { rows, .. } if rows.iter().any(|r| r.text.contains("last words")))),
+        "{seen:?}"
+    );
+}
+
+/// Review (11): an actor that stops unexpectedly (a panic) still ends its process, leaves the
+/// room `ended` (it was stored) and gives its slot back.
+#[tokio::test]
+async fn an_actor_that_panics_ends_its_process_and_gives_its_slot_back() {
+    let r = rig(Readiness::UserConfirm);
+    let l = live(&r, "r", "a").await;
+    l.h.set_after_pop(Box::new(|| panic!("injected")));
+    l.h.text("a", "m1", "one").unwrap();
+    eventually(|| counts_clear(&r)).await;
+    assert_eq!(l.term.kills(), 1);
+    assert_eq!(l.h.phase(), Phase::Ended);
+    assert!(l.h.input_locked());
+    assert!(r.rooms.get("r").is_some());
+    assert!(l.term.written().is_empty());
 }

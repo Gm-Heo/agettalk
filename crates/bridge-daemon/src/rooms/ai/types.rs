@@ -51,6 +51,9 @@ pub enum FailReason {
     EmergencyLocked,
     /// An earlier write timed out or failed: the queue was closed.
     InputBlocked,
+    /// The device that queued it lost the lease before it was written (takeover, release,
+    /// revocation, expiry, offline grace). Never written for another holder.
+    LeaseLost,
 }
 
 impl FailReason {
@@ -59,6 +62,7 @@ impl FailReason {
             FailReason::Exited => "exited",
             FailReason::EmergencyLocked => "emergency",
             FailReason::InputBlocked => "input_blocked",
+            FailReason::LeaseLost => "lease_lost",
         }
     }
 }
@@ -94,6 +98,9 @@ pub enum EndReason {
     Killed,
     /// The Bridge is shutting down.
     BridgeRestart,
+    /// Nobody took the room's events for [`super::CONSUMER_STALL`]: the process was ended
+    /// rather than block the room (and its persistent events) forever.
+    ConsumerStalled,
 }
 
 impl EndReason {
@@ -102,6 +109,7 @@ impl EndReason {
             EndReason::Exited => "exited",
             EndReason::Killed => "killed",
             EndReason::BridgeRestart => "bridge_restart",
+            EndReason::ConsumerStalled => "consumer_stalled",
         }
     }
 }
@@ -125,12 +133,17 @@ pub struct LeaseView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenRow {
     pub i: u16,
+    /// Empty when `masked`.
     pub text: String,
+    /// The row may show what a `secret` message made the child echo (minimal until S8).
+    pub masked: bool,
 }
 
 /// What a room reports, in order, on its bounded channel ([`super::EVENT_CAPACITY`]). Every
-/// event comes from the room's actor thread. `RawOutput`, `ScreenSnapshot` and `RoomActivity`
-/// are dropped when the channel is full; the others wait for room in it.
+/// event comes from the room's actor thread. `RawOutput`, `ScreenSnapshot`, `RoomActivity` and
+/// `OutputGap` are dropped when the channel is full (a dropped snapshot makes the next one
+/// full, a dropped `RawOutput` is reported by `OutputGap`); the others wait for room in it, at
+/// most [`super::CONSUMER_STALL`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AiEvent {
     RoomState {
@@ -176,8 +189,13 @@ pub enum AiEvent {
     RawOutput {
         room_id: String,
         generation: u32,
+        /// Masked lines are empty.
         text: String,
+        /// Some or all of it was masked after a `secret` message.
+        masked: bool,
     },
+    /// One or more `RawOutput` were dropped (full channel) before this point.
+    OutputGap { room_id: String, generation: u32 },
     /// The lease was taken over (`lease.lost` to the previous holder; audit by the caller).
     LeaseLost {
         room_id: String,
@@ -210,12 +228,16 @@ pub enum AiError {
     /// The command does not fit the room's phase (start while running, ready when not waiting).
     #[error("illegal state")]
     IllegalState,
+    /// The device was revoked (a command that passed the connection's check just before).
+    #[error("device revoked")]
+    Revoked,
 }
 
 impl AiError {
     /// Wire error code (PROTOCOL §7, §11.6).
     pub fn code(&self) -> &'static str {
         match self {
+            AiError::Revoked => "perm.denied",
             AiError::Busy => "room.busy",
             AiError::LeaseNotHeld { .. } => "lease.not_held",
             AiError::InputLocked => "room.input_locked",

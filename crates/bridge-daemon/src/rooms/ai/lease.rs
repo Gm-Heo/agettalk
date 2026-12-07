@@ -27,17 +27,26 @@ pub struct Lease {
 }
 
 impl Lease {
-    /// Drop a lease that lapsed or whose holder has been gone too long. True if one was dropped.
-    pub fn expire(&mut self, now: Instant) -> bool {
+    /// Drop a lease that lapsed or whose holder has been gone too long. The device that lost it,
+    /// if one was dropped.
+    pub fn expire(&mut self, now: Instant) -> Option<String> {
         let lapsed = self.held.as_ref().is_some_and(|h| {
             now >= h.expires_at
                 || h.offline_since
                     .is_some_and(|t| now.saturating_duration_since(t) >= LEASE_OFFLINE_GRACE)
         });
         if lapsed {
-            self.held = None;
+            return self.held.take().map(|h| h.device);
         }
-        lapsed
+        None
+    }
+
+    /// When the lease lapses by itself (TTL or offline grace), if it is held.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.held.as_ref().map(|h| match h.offline_since {
+            Some(t) => h.expires_at.min(t + LEASE_OFFLINE_GRACE),
+            None => h.expires_at,
+        })
     }
 
     /// The current holder and its expiry, after dropping a lapsed lease.
@@ -162,12 +171,25 @@ mod tests {
         l.touch("a", t);
         l.device_offline("b", t);
         l.device_offline("a", t);
-        assert!(!l.expire(t + LEASE_OFFLINE_GRACE - Duration::from_millis(1)));
+        assert_eq!(
+            l.next_deadline(),
+            Some(t + LEASE_OFFLINE_GRACE),
+            "the grace ends before the TTL"
+        );
+        assert_eq!(
+            l.expire(t + LEASE_OFFLINE_GRACE - Duration::from_millis(1)),
+            None
+        );
         // Back online in time: kept.
         l.device_online("a");
-        assert!(!l.expire(t + LEASE_OFFLINE_GRACE * 2));
+        assert_eq!(l.next_deadline(), Some(t + LEASE_TTL));
+        assert_eq!(l.expire(t + LEASE_OFFLINE_GRACE * 2), None);
         l.device_offline("a", t + Duration::from_secs(60));
-        assert!(l.expire(t + Duration::from_secs(60) + LEASE_OFFLINE_GRACE));
+        assert_eq!(
+            l.expire(t + Duration::from_secs(60) + LEASE_OFFLINE_GRACE),
+            Some("a".into())
+        );
+        assert_eq!(l.next_deadline(), None);
         assert_eq!(l.holder(t + Duration::from_secs(91)), None);
     }
 

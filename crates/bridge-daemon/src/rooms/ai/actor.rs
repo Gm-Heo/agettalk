@@ -4,25 +4,42 @@
 //! - **Actor** (`ai-room`, std): starts the process (identity check included), owns the
 //!   [`TerminalConverter`], waits for readiness, takes items off the input queue and turns them
 //!   into bytes with the terminal modes of that moment, enforces the write time limit and emits
-//!   every [`AiEvent`] of the room, in order. It wakes on a message or every [`POLL`].
+//!   every [`AiEvent`] of the room, in order. It sleeps until a message comes or the next of its
+//!   deadlines (write limit, lease, quiet, snapshot, ready, mask), at most [`IDLE_WAKE`].
 //! - **Forwarder** (`ai-room-pty`): moves PTY events into the actor's inbox. Output is always
-//!   drained, whatever the phones do.
+//!   drained, whatever the phones do. If the PTY's channel closes without `Exited`, it reports
+//!   `Exited{u32::MAX}` itself, so the actor always learns of the end.
 //! - **Writer** (`ai-room-write`): the only caller of [`Terminal::write_input`], which can block
 //!   for as long as the child does not read. One item at a time.
 //!
+//! A restart's actor first waits for the previous generation's actor to be gone (its last event
+//! emitted, its process slot given back), so two generations never interleave their events.
+//!
 //! Nothing here runs on, or blocks, the Tokio runtime: the handle's methods take one short
-//! `std` mutex ([`Shared`]) and nudge the actor with a `try_send`; the actor sends events with
-//! `blocking_send` from its own thread (only the droppable ones with `try_send`).
+//! `std` mutex ([`Shared`]) and nudge the actor with a `try_send`. The actor sends events from
+//! its own thread: the droppable ones with `try_send`, the others ([`RoomCore::emit`]) by
+//! retrying every [`POLL`] for at most [`CONSUMER_STALL`] without a free place, after which the
+//! consumer counts as stalled and the room's process is ended (`consumer_stalled`).
+//!
+//! # Input and the lease
+//! Every queued item names the device that queued it (the lease holder then). Whenever the lease
+//! leaves a device (takeover, release, revocation, TTL, offline grace) that device's waiting items
+//! fail (`lease_lost`). An item is popped under the room lock and handed to the writer under the
+//! room lock again, after a check of the emergency lock, the input lock and its device's lease:
+//! nothing that the emergency lock or a lease change invalidated is ever written. An item already
+//! handed to the writer ends `sent` or `delivery_unknown` as before.
 //!
 //! # Locks
 //! The room table ([`Hub::rooms`]) is never held while a room's [`Shared`] is taken. `Shared` is
-//! never held while the limits, the profile source or the store is called. Kills
+//! never held while the limits, the profile source or the store is called; the revoked set
+//! ([`Hub::revoked`]) may be taken while `Shared` is held, never the other way. Kills
 //! ([`Terminal::kill`]) never block and are made after `Shared` is released.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self as smpsc, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bridge_pty::input::{InputError, InputMode, MAX_TEXT_BYTES, text_to_input};
@@ -31,9 +48,12 @@ use bridge_pty::{PtyEvent, TerminalConverter};
 use bridge_rooms::RoomError;
 use bridge_rooms::clock::Clock;
 use bridge_rooms::exec_profile::{ExecProfileRegistry, ExecProfileSpec, Readiness};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
-use super::launch::{EnvLookup, LaunchPlan, Launched, Launcher, Terminal, checked_size};
+use super::launch::{
+    EnvLookup, LaunchPlan, Launched, Launcher, Terminal, checked_size, redacted_spec,
+};
 use super::lease::Lease;
 use super::limits::{AiLimits, PendingRoom, ProcessSlot};
 use super::queue::{InputItem, InputQueue};
@@ -50,18 +70,36 @@ pub const READY_TIMEOUT: Duration = Duration::from_secs(60);
 pub const QUIET_AFTER: Duration = Duration::from_millis(1500);
 /// At most this often a `screen.snapshot` (≤ 4 Hz).
 pub const SNAPSHOT_EVERY: Duration = Duration::from_millis(250);
-/// The actor looks at the clock at least this often (real time).
+/// While the event channel is full, a persistent event is offered again this often (real time).
 pub const POLL: Duration = Duration::from_millis(20);
+/// The actor sleeps at most this long (real time) when none of its deadlines is nearer.
+pub const IDLE_WAKE: Duration = Duration::from_secs(1);
+/// How long a persistent event may wait without a free place in the channel (room clock): then
+/// the consumer counts as stalled and the room's process is ended (`consumer_stalled`).
+pub const CONSUMER_STALL: Duration = Duration::from_secs(30);
+/// After a `secret` message is written: how long the screen rows that change are masked, unless
+/// another Enter is written first (minimal until S8).
+pub const SECRET_MASK_FOR: Duration = Duration::from_secs(10);
+/// At most this many masked row texts are remembered per generation.
+const MASKED_TEXTS_MAX: usize = 256;
 /// After a kill, how long (real time) the actor waits for the process to be gone.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 /// The actor's inbox (PTY events, write results, nudges).
 const INBOX: usize = 128;
 
-/// An approved profile, as the start sees it.
-#[derive(Debug, Clone)]
+/// An approved profile, as the start sees it. `Debug` shows environment names only.
+#[derive(Clone)]
 pub struct StartProfile {
     pub spec: ExecProfileSpec,
     pub digest: [u8; 32],
+}
+
+impl std::fmt::Debug for StartProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartProfile")
+            .field("spec", &redacted_spec(&self.spec))
+            .finish_non_exhaustive()
+    }
 }
 
 /// Where the rooms read execution profiles. Called without any room lock held.
@@ -117,6 +155,9 @@ pub(super) struct Hub {
     pub(super) emergency: AtomicBool,
     pub(super) shutting_down: AtomicBool,
     pub(super) rooms: Mutex<BTreeMap<String, AiRoomHandle>>,
+    /// Devices revoked while the Bridge runs: they never take a lease, queue input or start a
+    /// process again, even with a command that passed the connection's check just before.
+    pub(super) revoked: Mutex<BTreeSet<String>>,
 }
 
 impl Hub {
@@ -125,11 +166,25 @@ impl Hub {
             emergency: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             rooms: Mutex::new(BTreeMap::new()),
+            revoked: Mutex::new(BTreeSet::new()),
         }
     }
 
     pub(super) fn table(&self) -> MutexGuard<'_, BTreeMap<String, AiRoomHandle>> {
         self.rooms.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn revoked(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.revoked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Remove `room_id` from the table only if it is still `core`'s entry (a room deleted and
+    /// registered again under the same ID keeps its new entry).
+    pub(super) fn remove_if(&self, room_id: &str, core: &Arc<RoomCore>) {
+        let mut table = self.table();
+        if table.get(room_id).is_some_and(|h| Arc::ptr_eq(&h.0, core)) {
+            table.remove(room_id);
+        }
     }
 }
 
@@ -140,13 +195,17 @@ pub(super) enum Cancel {
     Stopped,
     Revoked,
     Shutdown,
+    /// Nobody read the room's events ([`CONSUMER_STALL`]).
+    Stalled,
 }
 
 impl Cancel {
     fn code(self) -> FailCode {
         match self {
             Cancel::ProfileChanged => FailCode::ProfileChanged,
-            Cancel::Stopped | Cancel::Revoked | Cancel::Shutdown => FailCode::Cancelled,
+            Cancel::Stopped | Cancel::Revoked | Cancel::Shutdown | Cancel::Stalled => {
+                FailCode::Cancelled
+            }
         }
     }
 }
@@ -169,7 +228,8 @@ pub(super) struct Shared {
     pub(super) emergency: bool,
     pub(super) queue: InputQueue,
     pub(super) lease: Lease,
-    /// Events made by the handle (queued, lease.lost), emitted by the actor in order.
+    /// Events made by the handle (queued, lease.lost, lease_lost failures), emitted by the actor
+    /// in order.
     pub(super) pending: Vec<AiEvent>,
     pub(super) state_dirty: bool,
     pub(super) ready: Option<u32>,
@@ -180,6 +240,11 @@ pub(super) struct Shared {
     pub(super) size: (u16, u16),
     pub(super) full_snapshot: bool,
     pub(super) inbox: Option<SyncSender<Msg>>,
+    /// The thread of the latest generation's actor; the next generation waits for it.
+    pub(super) actor: Option<JoinHandle<()>>,
+    /// Runs on the actor between taking an item off the queue and handing it to the writer.
+    #[cfg(test)]
+    pub(super) after_pop: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Shared {
@@ -203,6 +268,9 @@ impl Shared {
             size: (0, 0),
             full_snapshot: false,
             inbox: None,
+            actor: None,
+            #[cfg(test)]
+            after_pop: None,
         }
     }
 
@@ -227,6 +295,34 @@ impl Shared {
                 DeliveryState::Failed(reason),
             ));
         }
+    }
+
+    /// The lease left `device`: what it queued fails (`lease_lost`) and is never written for
+    /// another holder.
+    fn lease_left(&mut self, room_id: &str, device: &str) {
+        for item in self.queue.drain_device(device) {
+            self.pending.extend(delivery_event(
+                room_id,
+                &item,
+                DeliveryState::Failed(FailReason::LeaseLost),
+            ));
+        }
+    }
+
+    /// Drop a lapsed lease (TTL, offline grace) and fail its holder's items. Every use of the
+    /// lease goes through here first, so no lapse goes unnoticed.
+    fn expire_lease(&mut self, room_id: &str, now: Instant) {
+        if let Some(device) = self.lease.expire(now) {
+            self.lease_left(room_id, &device);
+            self.state_dirty = true;
+            self.wake();
+        }
+    }
+
+    /// The current holder, after [`Shared::expire_lease`].
+    fn lease_holder(&mut self, room_id: &str, now: Instant) -> Option<String> {
+        self.expire_lease(room_id, now);
+        self.lease.holder(now).map(|(d, _)| d.to_owned())
     }
 }
 
@@ -256,6 +352,9 @@ pub(super) struct RoomCore {
     pub(super) events: mpsc::Sender<AiEvent>,
     pub(super) deps: Arc<AiDeps>,
     pub(super) hub: Weak<Hub>,
+    /// The consumer stalled or the Bridge stops: persistent events no longer wait (best effort).
+    /// Cleared by a restart.
+    pub(super) lossy: AtomicBool,
 }
 
 impl RoomCore {
@@ -271,9 +370,14 @@ impl RoomCore {
         self.hub.upgrade().is_some_and(|h| f(&h))
     }
 
+    pub(super) fn is_revoked(&self, device: &str) -> bool {
+        self.hub_flag(|h| h.revoked().contains(device))
+    }
+
     fn state_event(&self, s: &mut Shared) -> AiEvent {
         let now = self.now();
         let wall = self.deps.clock.unix_ms();
+        s.expire_lease(&self.room_id, now);
         let lease = s.lease.holder(now).map(|(device, expires)| LeaseView {
             holder_device_id: device.to_owned(),
             expires_at_ms: wall.saturating_add(
@@ -290,14 +394,67 @@ impl RoomCore {
         }
     }
 
+    /// A persistent event, from the actor's own thread (never the runtime). It waits for a free
+    /// place, offering it again every [`POLL`], but never longer than [`CONSUMER_STALL`] (room
+    /// clock) without one: then the consumer is stalled, the room's process is ended
+    /// (`consumer_stalled`, which takes the room to `ended` and gives its slot back) and the rest
+    /// of the generation's events are best effort. While the Bridge stops it does not wait at
+    /// all. A receiver that is gone loses nothing that matters any more.
+    ///
+    /// A stop or another cancel does not cut the wait short: the kill was made by the handle
+    /// already, and the events of the end (`failed`, `session.ended`) are the ones that matter.
     fn emit(&self, ev: AiEvent) {
-        // The actor's own thread, never the runtime. A receiver that is gone loses nothing that
-        // matters any more.
-        let _ = self.events.blocking_send(ev);
+        if self.lossy.load(Ordering::SeqCst) {
+            let _ = self.events.try_send(ev);
+            return;
+        }
+        let since = self.now();
+        let mut ev = ev;
+        loop {
+            match self.events.try_send(ev) {
+                Ok(()) | Err(TrySendError::Closed(_)) => return,
+                Err(TrySendError::Full(back)) => ev = back,
+            }
+            if self.hub_flag(|h| h.shutting_down.load(Ordering::SeqCst)) {
+                self.lossy.store(true, Ordering::SeqCst);
+                tracing::warn!(room = %self.room_id, "the Bridge is stopping and the AI room's events are not read; the rest are dropped");
+                return;
+            }
+            if self.now().saturating_duration_since(since) >= CONSUMER_STALL {
+                self.lossy.store(true, Ordering::SeqCst);
+                tracing::error!(room = %self.room_id, "nobody took the AI room's events for 30 s; its process is ended");
+                self.end(Cancel::Stalled, EndReason::ConsumerStalled);
+                return;
+            }
+            std::thread::sleep(POLL);
+        }
     }
 
-    fn emit_droppable(&self, ev: AiEvent) {
-        let _ = self.events.try_send(ev);
+    /// A droppable event. False if it was dropped (the channel is full).
+    fn emit_droppable(&self, ev: AiEvent) -> bool {
+        !matches!(self.events.try_send(ev), Err(TrySendError::Full(_)))
+    }
+
+    /// End a running generation: `reason` for an active one, `cancel` for a start in progress.
+    /// False if nothing runs.
+    pub(super) fn end(&self, cancel: Cancel, reason: EndReason) -> bool {
+        let terminal = {
+            let mut s = self.lock();
+            if !s.phase.is_running() {
+                return false;
+            }
+            if s.phase == Phase::Active {
+                s.end_reason.get_or_insert(reason);
+            } else {
+                s.cancel.get_or_insert(cancel);
+            }
+            s.wake();
+            s.terminal.clone()
+        };
+        if let Some(t) = terminal {
+            t.kill();
+        }
+        true
     }
 }
 
@@ -350,31 +507,37 @@ impl AiRoomHandle {
     pub fn emergency(&self) -> bool {
         self.0.lock().emergency
     }
-    /// The current lease holder (after dropping a lapsed lease).
+    /// The current lease holder (after dropping a lapsed lease, whose items fail).
     pub fn lease_holder(&self) -> Option<String> {
         let now = self.0.now();
-        self.0.lock().lease.holder(now).map(|(d, _)| d.to_owned())
+        self.0.lock().lease_holder(&self.0.room_id, now)
     }
 
     /// The checks of every write command, in this order: emergency lock, phase and input lock,
-    /// then the lease. Returns whether `device` held the lease already.
-    fn check_write(s: &mut Shared, device: &str, now: Instant) -> Result<bool, AiError> {
+    /// a revoked device, then the lease. Returns whether `device` held the lease already.
+    fn check_write(&self, s: &mut Shared, device: &str, now: Instant) -> Result<bool, AiError> {
         if s.emergency {
             return Err(AiError::EmergencyLocked);
         }
         if s.input_locked() {
             return Err(AiError::InputLocked);
         }
-        s.lease
-            .check_write(device, now)
-            .map_err(|holder| AiError::LeaseNotHeld { holder })?;
-        Ok(s.lease.holder(now).is_some_and(|(h, _)| h == device))
+        if self.0.is_revoked(device) {
+            return Err(AiError::Revoked);
+        }
+        let holder = s.lease_holder(&self.0.room_id, now);
+        match holder {
+            Some(h) if h != device => Err(AiError::LeaseNotHeld { holder: h }),
+            Some(_) => Ok(true),
+            None => Ok(false),
+        }
     }
 
     fn enqueue(&self, device: &str, item: InputItem) -> Result<(), AiError> {
+        debug_assert_eq!(item.device_id(), device);
         let now = self.0.now();
         let mut s = self.0.lock();
-        let held = Self::check_write(&mut s, device, now)?;
+        let held = self.check_write(&mut s, device, now)?;
         let queued = delivery_event(&self.0.room_id, &item, DeliveryState::Queued);
         s.queue.push(item)?;
         // Taken or renewed only by an accepted command.
@@ -387,8 +550,15 @@ impl AiRoomHandle {
 
     /// `message.send`: the text is checked now (size, one line in a shell room) and turned into
     /// bytes when it is written (controls removed, bracketed paste if the child asked for it).
-    /// `message_id` is the caller's.
-    pub fn send_text(&self, device: &str, message_id: &str, text: &str) -> Result<(), AiError> {
+    /// `message_id` is the caller's. A `secret` is never shown in `Debug`, and the screen rows
+    /// that change after it is written are masked for a while (minimal until S8).
+    pub fn send_text(
+        &self,
+        device: &str,
+        message_id: &str,
+        text: &str,
+        secret: bool,
+    ) -> Result<(), AiError> {
         let shell = self.0.lock().shell;
         let mode = InputMode {
             bracketed_paste: false,
@@ -401,8 +571,10 @@ impl AiRoomHandle {
         self.enqueue(
             device,
             InputItem::UserText {
+                device_id: device.to_owned(),
                 message_id: message_id.to_owned(),
                 text: text.to_owned(),
+                secret,
             },
         )
     }
@@ -410,7 +582,13 @@ impl AiRoomHandle {
     /// `message.key`: a name of the fixed table only.
     pub fn send_key(&self, device: &str, name: &str) -> Result<(), AiError> {
         key_bytes(name, false).map_err(|_| AiError::Invalid)?;
-        self.enqueue(device, InputItem::Key { name: name.into() })
+        self.enqueue(
+            device,
+            InputItem::Key {
+                device_id: device.to_owned(),
+                name: name.into(),
+            },
+        )
     }
 
     /// `interaction.input` / an approval answer (S9): bytes the server mapped, never the phone's.
@@ -429,6 +607,7 @@ impl AiRoomHandle {
         self.enqueue(
             device,
             InputItem::InteractionReply {
+                device_id: device.to_owned(),
                 request_id: request_id.to_owned(),
                 bytes,
             },
@@ -446,12 +625,17 @@ impl AiRoomHandle {
         if s.phase != Phase::Active {
             return Err(AiError::InputLocked);
         }
-        s.lease
-            .check_write(device, now)
-            .map_err(|holder| AiError::LeaseNotHeld { holder })?;
-        let held = s.lease.holder(now).is_some_and(|(h, _)| h == device);
+        if self.0.is_revoked(device) {
+            return Err(AiError::Revoked);
+        }
+        let holder = s.lease_holder(&self.0.room_id, now);
+        if let Some(h) = &holder
+            && h != device
+        {
+            return Err(AiError::LeaseNotHeld { holder: h.clone() });
+        }
         s.lease.touch(device, now);
-        s.state_dirty |= !held;
+        s.state_dirty |= holder.is_none();
         s.resize = Some(size);
         s.size = size;
         s.wake();
@@ -460,7 +644,7 @@ impl AiRoomHandle {
 
     /// `lease.acquire`. With `takeover` (the caller checked room ACL `exec`) another device's
     /// lease is taken: `Ok(Some(previous holder))`, for the caller's audit `leaseTakeover`; the
-    /// room emits `lease.lost`.
+    /// room emits `lease.lost`, and what the previous holder queued fails (`lease_lost`).
     pub fn acquire_lease(&self, device: &str, takeover: bool) -> Result<Option<String>, AiError> {
         let now = self.0.now();
         let mut s = self.0.lock();
@@ -470,6 +654,10 @@ impl AiRoomHandle {
         if s.phase != Phase::Active {
             return Err(AiError::InputLocked);
         }
+        if self.0.is_revoked(device) {
+            return Err(AiError::Revoked);
+        }
+        s.expire_lease(&self.0.room_id, now);
         let previous = s
             .lease
             .acquire(device, takeover, now)
@@ -480,17 +668,21 @@ impl AiRoomHandle {
                 previous_holder: p.clone(),
                 by_device_id: device.to_owned(),
             });
+            s.lease_left(&self.0.room_id, p);
         }
         s.state_dirty = true;
         s.wake();
         Ok(previous)
     }
 
-    /// `lease.release`: only the holder's own.
+    /// `lease.release`: only the holder's own. What it queued fails (`lease_lost`).
     pub fn release_lease(&self, device: &str) -> bool {
+        let now = self.0.now();
         let mut s = self.0.lock();
+        s.expire_lease(&self.0.room_id, now);
         let released = s.lease.release_by(device);
         if released {
+            s.lease_left(&self.0.room_id, device);
             s.state_dirty = true;
             s.wake();
         }
@@ -530,26 +722,9 @@ impl AiRoomHandle {
         self.0.lock().wake();
     }
 
-    /// End a running generation: `reason` for an active one, `cancel` for a start in progress.
-    /// False if nothing runs.
+    /// See [`RoomCore::end`].
     pub(super) fn end(&self, cancel: Cancel, reason: EndReason) -> bool {
-        let terminal = {
-            let mut s = self.0.lock();
-            if !s.phase.is_running() {
-                return false;
-            }
-            if s.phase == Phase::Active {
-                s.end_reason.get_or_insert(reason);
-            } else {
-                s.cancel.get_or_insert(cancel);
-            }
-            s.wake();
-            s.terminal.clone()
-        };
-        if let Some(t) = terminal {
-            t.kill();
-        }
-        true
+        self.0.end(cancel, reason)
     }
 
     /// The emergency lock: input refused, queue invalidated, lease released, pending
@@ -572,14 +747,15 @@ impl AiRoomHandle {
         s.wake();
     }
 
-    /// A revoked device: its lease (and, S9, its right to answer) goes; the process stays. A
-    /// start the device made that is not active yet is cancelled.
+    /// A revoked device: its lease and what it queued (`lease_lost`) go (and, S9, its right to
+    /// answer); the process stays. A start the device made that is not active yet is cancelled.
     pub(super) fn device_revoked(&self, device: &str) {
         let cancel = {
             let mut s = self.0.lock();
             if s.lease.release_by(device) {
                 s.state_dirty = true;
             }
+            s.lease_left(&self.0.room_id, device);
             s.wake();
             s.phase.is_running() && s.phase != Phase::Active && s.started_by == device
         };
@@ -598,6 +774,18 @@ impl AiRoomHandle {
         s.lease.device_offline(device, now);
         s.wake();
     }
+
+    /// Test hook: runs on the actor after an item left the queue, before it is handed over.
+    #[cfg(test)]
+    pub(super) fn set_after_pop(&self, f: Box<dyn FnOnce() + Send>) {
+        self.0.lock().after_pop = Some(f);
+    }
+
+    /// The actor of the latest generation has ended (its slot is given back).
+    pub(super) fn actor_finished(&self) -> bool {
+        let s = self.0.lock();
+        !s.phase.is_running() && s.actor.as_ref().is_none_or(JoinHandle::is_finished)
+    }
 }
 
 /// One start of a room (first creation or restart).
@@ -609,13 +797,14 @@ pub(super) struct StartJob {
     /// `Some` on the first start: the room is stored when it becomes active.
     pub(super) pending_room: Option<PendingRoom>,
     pub(super) done: oneshot::Sender<Result<(), CreateFailed>>,
+    /// The previous generation's actor: waited for before anything else.
+    pub(super) after: Option<JoinHandle<()>>,
 }
 
-pub(super) fn spawn_actor(core: Arc<RoomCore>, job: StartJob) -> std::io::Result<()> {
+pub(super) fn spawn_actor(core: Arc<RoomCore>, job: StartJob) -> std::io::Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("ai-room".into())
         .spawn(move || run(core, job))
-        .map(|_| ())
 }
 
 enum Target {
@@ -642,13 +831,23 @@ struct Actor {
     next_seq: u64,
     saw_output: bool,
     raw_rows: Vec<String>,
+    /// A `RawOutput` was dropped: `OutputGap` goes out before the next one.
+    raw_gap: bool,
+    /// The rows of the last snapshot that was **delivered** (the base of the next diff).
     snap_rows: Vec<String>,
     snapshot_dirty: bool,
+    /// A snapshot was dropped: the next one carries every row.
+    need_full: bool,
     last_snapshot: Option<Instant>,
+    /// `rev` of the last delivered snapshot.
     rev: u64,
     last_output: Option<Instant>,
     quiet_sent: bool,
     exited: Option<u32>,
+    /// Rows that change before this are masked (a `secret` was written).
+    mask_until: Option<Instant>,
+    /// Row texts seen while masking: shown empty for as long as a row shows exactly that.
+    masked_texts: VecDeque<String>,
 }
 
 fn set_phase(core: &RoomCore, phase: Phase) {
@@ -660,12 +859,84 @@ fn set_phase(core: &RoomCore, phase: Phase) {
     core.emit(ev);
 }
 
+/// The end of an actor, whatever way it ends (a panic included). On a normal end the paths have
+/// emitted everything already; then the process slot is given back, and a first start that
+/// failed leaves the table (only its own entry). Otherwise the process is killed, the room is
+/// marked ended (or failed) and its waiting items are dropped, with a log.
+struct Finish {
+    core: Arc<RoomCore>,
+    generation: u32,
+    first: bool,
+    slot: Option<ProcessSlot>,
+    terminal: Option<Arc<dyn Terminal>>,
+    normal: bool,
+}
+
+impl Finish {
+    fn done(mut self) {
+        self.normal = true;
+    }
+}
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        let core = &self.core;
+        if !self.normal {
+            tracing::error!(room = %core.room_id, generation = self.generation, "an AI room's actor stopped unexpectedly; its process is ended");
+            if let Some(t) = &self.terminal {
+                t.kill();
+            }
+        }
+        let failed = {
+            let mut s = core.lock();
+            if s.generation != self.generation {
+                false
+            } else {
+                if !self.normal && s.phase.is_running() {
+                    // A first start that never became active was never stored: it goes.
+                    s.phase = if self.first && s.phase != Phase::Active {
+                        Phase::Failed
+                    } else {
+                        Phase::Ended
+                    };
+                    s.terminal = None;
+                    s.inbox = None;
+                    s.cancel = None;
+                    s.ready = None;
+                    s.end_reason = None;
+                    s.lease.release();
+                    let dropped = s.queue.drain().len();
+                    if dropped > 0 {
+                        tracing::warn!(room = %core.room_id, dropped, "waiting input dropped");
+                    }
+                    let ev = core.state_event(&mut s);
+                    let _ = core.events.try_send(ev);
+                }
+                s.phase == Phase::Failed
+            }
+        };
+        // Given back only after the last event of the generation.
+        drop(self.slot.take());
+        if self.first
+            && failed
+            && let Some(hub) = core.hub.upgrade()
+        {
+            hub.remove_if(&core.room_id, core);
+        }
+    }
+}
+
 /// A start that ends before `active`. The process is gone (or never existed). The first start
 /// leaves no room behind; a restart leaves the room `ended`.
-fn fail_start(core: &RoomCore, first: bool, failure: CreateFailed, done: StartDone) {
+fn fail_start(fin: Finish, failure: CreateFailed, done: StartDone) {
+    let core = fin.core.clone();
     let ev = {
         let mut s = core.lock();
-        s.phase = if first { Phase::Failed } else { Phase::Ended };
+        s.phase = if fin.first {
+            Phase::Failed
+        } else {
+            Phase::Ended
+        };
         s.terminal = None;
         s.inbox = None;
         s.cancel = None;
@@ -674,10 +945,9 @@ fn fail_start(core: &RoomCore, first: bool, failure: CreateFailed, done: StartDo
         s.pending.clear();
         core.state_event(&mut s)
     };
-    if first && let Some(hub) = core.hub.upgrade() {
-        hub.table().remove(&core.room_id);
-    }
     core.emit(ev);
+    // The slot goes back and the table entry leaves before the caller learns of the failure.
+    fin.done();
     let _ = done.send(Err(failure));
 }
 
@@ -714,23 +984,37 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
         slot,
         pending_room,
         done,
+        after,
     } = job;
+    if let Some(previous) = after {
+        // Its events end before this generation's begin, and its slot is back.
+        let _ = previous.join();
+    }
     let first = pending_room.is_some();
+    let mut fin = Finish {
+        core: core.clone(),
+        generation,
+        first,
+        slot: Some(slot),
+        terminal: None,
+        normal: false,
+    };
     set_phase(&core, Phase::Validating);
     // §3.5 steps 1-3, on every start (S6 required (b)).
     let prepared = match core.deps.launcher.prepare(&plan) {
         Ok(p) => p,
-        Err(f) => return fail_start(&core, first, f, done),
+        Err(f) => return fail_start(fin, f, done),
     };
     if let Err(f) = still_wanted(&core, &plan, Stage::Validating) {
-        return fail_start(&core, first, f, done);
+        return fail_start(fin, f, done);
     }
     set_phase(&core, Phase::Starting);
     // §3.5 steps 4-5: nothing is written before the running process was checked.
     let Launched { terminal, events } = match prepared.spawn() {
         Ok(l) => l,
-        Err(f) => return fail_start(&core, first, f, done),
+        Err(f) => return fail_start(fin, f, done),
     };
+    fin.terminal = Some(terminal.clone());
     let (inbox_tx, inbox) = smpsc::sync_channel::<Msg>(INBOX);
     let (jobs_tx, jobs_rx) = smpsc::sync_channel::<(u64, Vec<u8>)>(1);
     let threads = start_threads(&terminal, events, &inbox_tx, jobs_rx);
@@ -746,18 +1030,22 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
         next_seq: 0,
         saw_output: false,
         raw_rows: Vec::new(),
+        raw_gap: false,
         snap_rows: Vec::new(),
         snapshot_dirty: false,
+        need_full: false,
         last_snapshot: None,
         rev: 0,
         last_output: None,
         quiet_sent: false,
         exited: None,
+        mask_until: None,
+        masked_texts: VecDeque::new(),
     };
     if threads.is_err() {
         actor.kill_and_wait();
         let f = CreateFailed::new(Stage::Starting, FailCode::SpawnFailed);
-        return fail_start(&core, first, f, done);
+        return fail_start(fin, f, done);
     }
     {
         let mut s = core.lock();
@@ -768,7 +1056,7 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
     // A stop that came during the spawn found no terminal to kill.
     if let Err(f) = still_wanted(&core, &plan, Stage::Starting) {
         actor.kill_and_wait();
-        return fail_start(&core, first, f, done);
+        return fail_start(fin, f, done);
     }
     set_phase(&core, Phase::AwaitingReady);
     match actor.await_ready(&plan, readiness, pending_room) {
@@ -777,11 +1065,11 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
         }
         Err(f) => {
             actor.kill_and_wait();
-            return fail_start(&core, first, f, done);
+            return fail_start(fin, f, done);
         }
     }
     actor.run_active();
-    drop(slot);
+    fin.done();
 }
 
 fn start_threads(
@@ -794,10 +1082,20 @@ fn start_threads(
     std::thread::Builder::new()
         .name("ai-room-pty".into())
         .spawn(move || {
+            let mut exited = false;
             while let Some(ev) = events.blocking_recv() {
+                exited |= matches!(ev, PtyEvent::Exited { .. });
                 if forward.send(Msg::Pty(ev)).is_err() {
-                    break;
+                    return;
                 }
+            }
+            if !exited {
+                // The PTY's channel closed without its last event: the end is reported anyway,
+                // or the actor (which holds senders of its own inbox) would never see it.
+                let _ = forward.send(Msg::Pty(PtyEvent::Exited {
+                    code: u32::MAX,
+                    success: false,
+                }));
             }
         })?;
     let results = inbox.clone();
@@ -820,9 +1118,34 @@ impl Actor {
         self.core.now()
     }
 
-    /// Wait for one message or [`POLL`], and handle it.
-    fn receive(&mut self) {
-        match self.inbox.recv_timeout(POLL) {
+    /// How long to sleep: until the nearest deadline (room clock), at least 1 ms, at most
+    /// [`IDLE_WAKE`]. A message wakes the actor at once.
+    fn wait_for(&self, extra: Option<Instant>) -> Duration {
+        let now = self.now();
+        let lease = self.core.lock().lease.next_deadline();
+        let quiet = self
+            .last_output
+            .filter(|_| !self.quiet_sent)
+            .map(|t| t + QUIET_AFTER);
+        let snapshot = (self.snapshot_dirty || self.raw_gap)
+            .then(|| self.last_snapshot.map_or(now, |t| t + SNAPSHOT_EVERY));
+        let write = self.in_flight.as_ref().map(|f| f.started + WRITE_TIMEOUT);
+        [extra, lease, quiet, snapshot, write, self.mask_until]
+            .into_iter()
+            .flatten()
+            .min()
+            .map_or(IDLE_WAKE, |t| t.saturating_duration_since(now))
+            .clamp(Duration::from_millis(1), IDLE_WAKE)
+    }
+
+    /// Wait for one message or the next deadline, and handle it.
+    fn receive(&mut self, extra: Option<Instant>) {
+        let wait = self.wait_for(extra);
+        self.receive_for(wait);
+    }
+
+    fn receive_for(&mut self, wait: Duration) {
+        match self.inbox.recv_timeout(wait) {
             Ok(m) => self.handle(m),
             Err(RecvTimeoutError::Timeout) => {}
             // Every sender is gone: the forwarder ended without `Exited`.
@@ -844,8 +1167,13 @@ impl Actor {
     fn kill_and_wait(&mut self) {
         self.terminal.kill();
         let deadline = Instant::now() + KILL_WAIT;
-        while self.exited.is_none() && Instant::now() < deadline {
-            self.receive();
+        while self.exited.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                tracing::warn!(room = %self.core.room_id, generation = self.generation, "an AI room's process was not seen to end within 5 s of its kill; its process slot is given back anyway");
+                return;
+            }
+            self.receive_for(left.min(POLL));
         }
     }
 
@@ -857,7 +1185,7 @@ impl Actor {
     ) -> Result<(), CreateFailed> {
         let deadline = self.now() + READY_TIMEOUT;
         loop {
-            self.receive();
+            self.receive(Some(deadline));
             self.output_step();
             let (cancel, confirmed) = {
                 let s = self.core.lock();
@@ -919,14 +1247,17 @@ impl Actor {
 
     fn run_active(&mut self) {
         loop {
-            self.receive();
+            self.receive(None);
             if let Some(code) = self.exited {
-                // Write results that were already sent still count.
+                // What was already sent still counts: write results, and the screen's last
+                // change (before `session.ended`).
                 while let Ok(m) = self.inbox.try_recv() {
-                    if let Msg::Written { seq, ok } = m {
-                        self.on_written(seq, ok);
+                    match m {
+                        Msg::Written { .. } | Msg::Pty(PtyEvent::Output(_)) => self.handle(m),
+                        _ => {}
                     }
                 }
+                self.flush_output();
                 return self.on_exit(code);
             }
             self.step();
@@ -939,8 +1270,11 @@ impl Actor {
         let now = self.now();
         let core = self.core.clone();
         let mut out = Vec::new();
+        #[cfg(test)]
+        let mut hook = None;
         let (next, resize) = {
             let mut s = core.lock();
+            s.expire_lease(&core.room_id, now);
             // In one step with the pop below: an item's `queued` goes out before its `sent`.
             out.append(&mut s.pending);
             if let Some(f) = &self.in_flight
@@ -948,20 +1282,25 @@ impl Actor {
             {
                 self.block(&mut s, &mut out);
             }
-            if s.lease.expire(now) {
-                s.state_dirty = true;
-            }
             let next = if self.in_flight.is_none() && !s.input_locked() {
                 s.queue.pop()
             } else {
                 None
             };
+            #[cfg(test)]
+            if next.is_some() {
+                hook = s.after_pop.take();
+            }
             if s.state_dirty {
                 s.state_dirty = false;
                 out.push(core.state_event(&mut s));
             }
             (next, s.resize.take())
         };
+        #[cfg(test)]
+        if let Some(h) = hook {
+            h();
+        }
         for ev in out {
             core.emit(ev);
         }
@@ -970,14 +1309,58 @@ impl Actor {
             let _ = self.terminal.resize(rows, cols);
         }
         if let Some(item) = next {
-            self.dispatch(&core.room_id, item, now);
+            self.hand_over(item);
         }
     }
 
-    /// Hand one item to the writer, as bytes made with the terminal modes of now.
-    fn dispatch(&mut self, room_id: &str, item: InputItem, now: Instant) {
+    /// Hand one popped item to the writer, under the room lock, after checking again what may
+    /// have changed since it was popped (the emergency lock, the lease of its device): what was
+    /// invalidated in between fails and is never written.
+    fn hand_over(&mut self, item: InputItem) {
+        let now = self.now();
+        let core = self.core.clone();
+        let mut out = Vec::new();
+        {
+            let mut s = core.lock();
+            let holder = s.lease_holder(&core.room_id, now);
+            let refused = if s.emergency {
+                Some(FailReason::EmergencyLocked)
+            } else if s.blocked {
+                Some(FailReason::InputBlocked)
+            } else if s.phase != Phase::Active {
+                Some(FailReason::Exited)
+            } else if holder.as_deref() != Some(item.device_id()) {
+                Some(FailReason::LeaseLost)
+            } else {
+                None
+            };
+            // What the handle did in between (the emergency lock's failures) goes first.
+            out.append(&mut s.pending);
+            match refused {
+                Some(r) => out.extend(delivery_event(
+                    &core.room_id,
+                    &item,
+                    DeliveryState::Failed(r),
+                )),
+                None => self.dispatch(&mut s, item, now, &mut out),
+            }
+            if s.state_dirty {
+                s.state_dirty = false;
+                out.push(core.state_event(&mut s));
+            }
+        }
+        for ev in out {
+            core.emit(ev);
+        }
+    }
+
+    /// Hand one item to the writer, as bytes made with the terminal modes of now. Called with
+    /// the room lock held; the hand-over itself never blocks.
+    fn dispatch(&mut self, s: &mut Shared, item: InputItem, now: Instant, out: &mut Vec<AiEvent>) {
         let (target, bytes) = match &item {
-            InputItem::UserText { message_id, text } => {
+            InputItem::UserText {
+                message_id, text, ..
+            } => {
                 let mode = InputMode {
                     bracketed_paste: self.conv.bracketed_paste(),
                     shell: self.shell,
@@ -987,24 +1370,31 @@ impl Actor {
                     text_to_input(text, mode).ok(),
                 )
             }
-            InputItem::Key { name } => (
+            InputItem::Key { name, .. } => (
                 Target::Key,
                 key_bytes(name, self.conv.application_cursor())
                     .ok()
                     .map(<[u8]>::to_vec),
             ),
-            InputItem::InteractionReply { request_id, bytes } => {
-                (Target::Interaction(request_id.clone()), Some(bytes.clone()))
-            }
+            InputItem::InteractionReply {
+                request_id, bytes, ..
+            } => (Target::Interaction(request_id.clone()), Some(bytes.clone())),
         };
         let Some(bytes) = bytes else {
             // Checked when queued; cannot happen. Nothing was written.
             let failed = DeliveryState::Failed(FailReason::InputBlocked);
-            if let Some(ev) = delivery_event(room_id, &item, failed) {
-                self.core.emit(ev);
-            }
+            out.extend(delivery_event(&self.core.room_id, &item, failed));
             return;
         };
+        match &item {
+            InputItem::UserText { secret: true, .. } => {
+                self.mask_until = Some(now + SECRET_MASK_FOR);
+            }
+            // The next Enter ends the masking.
+            InputItem::UserText { .. } => self.mask_until = None,
+            InputItem::Key { name, .. } if name == "enter" => self.mask_until = None,
+            _ => {}
+        }
         self.next_seq += 1;
         let seq = self.next_seq;
         self.in_flight = Some(InFlight {
@@ -1018,7 +1408,7 @@ impl Actor {
             .is_some_and(|j| j.try_send((seq, bytes)).is_ok());
         if !handed {
             // The writer is gone: nothing more can be written.
-            self.block_now();
+            self.block(s, out);
         }
     }
 
@@ -1119,6 +1509,7 @@ impl Actor {
                 .take()
                 .or(s.cancel.take().map(|c| match c {
                     Cancel::Shutdown => EndReason::BridgeRestart,
+                    Cancel::Stalled => EndReason::ConsumerStalled,
                     _ => EndReason::Killed,
                 }))
                 .unwrap_or(EndReason::Exited);
@@ -1132,15 +1523,28 @@ impl Actor {
             out.push(core.state_event(&mut s));
         }
         self.jobs = None;
+        // A restart may be accepted from here on; its actor waits until this one is gone.
         for ev in out {
             core.emit(ev);
         }
+    }
+
+    fn expire_mask(&mut self, now: Instant) {
+        if self.mask_until.is_some_and(|t| now >= t) {
+            self.mask_until = None;
+        }
+    }
+
+    /// A row shows text seen while masking.
+    fn is_masked(&self, text: &str) -> bool {
+        !text.trim().is_empty() && self.masked_texts.iter().any(|t| t == text)
     }
 
     fn on_output(&mut self, bytes: &[u8]) {
         self.conv.feed(bytes);
         self.saw_output = true;
         let now = self.now();
+        self.expire_mask(now);
         if self.last_output.is_none() || self.quiet_sent {
             self.core.emit_droppable(AiEvent::RoomActivity {
                 room_id: self.core.room_id.clone(),
@@ -1151,26 +1555,64 @@ impl Actor {
         self.last_output = Some(now);
         self.quiet_sent = false;
         let rows = self.conv.row_texts();
-        let changed: Vec<&str> = rows
+        let changed: Vec<&String> = rows
             .iter()
             .enumerate()
             .filter(|(i, r)| self.raw_rows.get(*i) != Some(*r))
-            .map(|(_, r)| r.as_str())
+            .map(|(_, r)| r)
             .collect();
-        if !changed.is_empty() {
-            self.core.emit_droppable(AiEvent::RawOutput {
+        if self.mask_until.is_some() {
+            for r in &changed {
+                if !r.trim().is_empty() && !self.masked_texts.iter().any(|t| t == *r) {
+                    if self.masked_texts.len() >= MASKED_TEXTS_MAX {
+                        self.masked_texts.pop_front();
+                    }
+                    self.masked_texts.push_back((*r).clone());
+                }
+            }
+        }
+        if !changed.is_empty() && self.send_gap() {
+            let mut masked = false;
+            let text = changed
+                .iter()
+                .map(|r| {
+                    if self.is_masked(r) {
+                        masked = true;
+                        ""
+                    } else {
+                        r.as_str()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let sent = self.core.emit_droppable(AiEvent::RawOutput {
                 room_id: self.core.room_id.clone(),
                 generation: self.generation,
-                text: changed.join("\n"),
+                text,
+                masked,
             });
+            self.raw_gap = !sent;
         }
         self.raw_rows = rows;
         self.snapshot_dirty = true;
     }
 
-    /// `room.activity{quiet}` and throttled `screen.snapshot`.
+    /// `OutputGap` if a `RawOutput` was dropped. False while it cannot go out either (then the
+    /// next `RawOutput` is dropped too, and the gap stays).
+    fn send_gap(&mut self) -> bool {
+        if self.raw_gap {
+            self.raw_gap = !self.core.emit_droppable(AiEvent::OutputGap {
+                room_id: self.core.room_id.clone(),
+                generation: self.generation,
+            });
+        }
+        !self.raw_gap
+    }
+
+    /// `room.activity{quiet}`, a pending `OutputGap` and throttled `screen.snapshot`.
     fn output_step(&mut self) {
         let now = self.now();
+        self.expire_mask(now);
         if let Some(t) = self.last_output
             && !self.quiet_sent
             && now.saturating_duration_since(t) >= QUIET_AFTER
@@ -1183,35 +1625,62 @@ impl Actor {
                     .unwrap_or(u64::MAX),
             });
         }
-        let full = std::mem::take(&mut self.core.lock().full_snapshot);
+        self.send_gap();
+        self.snapshot(now, false);
+    }
+
+    /// The screen's last change and a pending gap, right before the end (no throttle).
+    fn flush_output(&mut self) {
+        let now = self.now();
+        self.send_gap();
+        self.snapshot(now, true);
+    }
+
+    /// A `screen.snapshot` when asked for (all rows), or when the screen changed and the
+    /// throttle allows (`force`: now). The base of the next diff, `rev` and the dirty flag move
+    /// only when it was delivered; a dropped one makes the next one full.
+    fn snapshot(&mut self, now: Instant, force: bool) {
+        let asked = std::mem::take(&mut self.core.lock().full_snapshot);
         let due = self.snapshot_dirty
-            && self
-                .last_snapshot
-                .is_none_or(|t| now.saturating_duration_since(t) >= SNAPSHOT_EVERY);
-        if !(full || due) {
+            && (force
+                || self
+                    .last_snapshot
+                    .is_none_or(|t| now.saturating_duration_since(t) >= SNAPSHOT_EVERY));
+        if !(asked || due) {
             return;
         }
+        let full = asked || self.need_full;
         let rows = self.conv.row_texts();
         let changed: Vec<ScreenRow> = rows
             .iter()
             .enumerate()
             .filter(|(i, r)| full || self.snap_rows.get(*i) != Some(*r))
-            .map(|(i, r)| ScreenRow {
-                i: u16::try_from(i).unwrap_or(u16::MAX),
-                text: r.clone(),
+            .map(|(i, r)| {
+                let masked = self.is_masked(r);
+                ScreenRow {
+                    i: u16::try_from(i).unwrap_or(u16::MAX),
+                    text: if masked { String::new() } else { r.clone() },
+                    masked,
+                }
             })
             .collect();
-        self.snap_rows = rows;
-        self.snapshot_dirty = false;
         self.last_snapshot = Some(now);
-        self.rev += 1;
-        self.core.emit_droppable(AiEvent::ScreenSnapshot {
+        let sent = self.core.emit_droppable(AiEvent::ScreenSnapshot {
             room_id: self.core.room_id.clone(),
             generation: self.generation,
-            rev: self.rev,
+            rev: self.rev + 1,
             rows: changed,
             cursor: self.conv.cursor_position(),
             alt: self.conv.alternate_screen(),
         });
+        if sent {
+            self.snap_rows = rows;
+            self.snapshot_dirty = false;
+            self.need_full = false;
+            self.rev += 1;
+        } else {
+            self.need_full = true;
+            self.snapshot_dirty = true;
+        }
     }
 }

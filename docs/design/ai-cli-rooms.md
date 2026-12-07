@@ -162,6 +162,7 @@ draft에서 awaiting_ready까지는 메모리에만 있다. Bridge가 이 사이
 - 상태는 방당 `{holderDeviceId, expiresAt}` 하나다. 120초이며 `message.send`·`message.key`·`interaction.input`·`room.resize`가 있을 때 갱신한다. 출력이나 ping으로는 갱신하지 않는다.
 - `message.send`를 받았을 때 lease가 비었거나 만료됐으면 자동으로 얻는다. 다른 기기가 갖고 있으면 `lease.not_held{holder:"다른 기기 이름"}`을 돌려준다. `lease.acquire{takeover:true}`는 room ACL `exec`가 필요하고, 이전 보유 기기에 `lease.lost` 이벤트와 감사를 남긴다.
 - 보유 기기의 WS가 모두 끊기면 30초 뒤 해제한다. 폐기·긴급 차단·방 삭제·프로세스 종료 때는 즉시 해제한다.
+- 큐 항목은 넣은 기기를 기억한다. lease가 그 기기를 떠나면(takeover, `lease.release`, 폐기, 120초 만료, 오프라인 30초) 그 기기의 대기 항목은 `message.delivery{failed, reason:"lease_lost"}`가 되고 새 보유 기기를 위해 쓰이지 않는다. 이미 쓰기 작업자에 넘어간 항목은 그대로 `sent` 또는 `delivery_unknown`이다. 항목은 방 잠금 안에서 큐에서 꺼내고, 쓰기 작업자에 넘기기 직전 방 잠금을 다시 잡아 긴급 차단·입력 잠금·그 기기의 lease를 다시 확인한다(그 사이 긴급 차단이면 `failed{emergency}`). 폐기된 기기는 Bridge가 도는 동안 기억해, 연결 검사를 막 통과한 명령이라도 lease·입력·시작을 거부한다(`perm.denied`).
 - 읽기(`view`)에는 lease가 필요 없다.
 
 ### 4.4 종료와 입력 잠금 (E6, SEC-PROC-02)
@@ -214,6 +215,7 @@ draft에서 awaiting_ready까지는 메모리에만 있다. Bridge가 이 사이
   - L4: 읽기(`page`/`range`/`recent`)가 쓰기와 같은 worker 스레드를 쓰므로 긴 읽기가 `append`를 막는다. S7은 읽기 부하(페이지 크기, 동시 replay 수)를 보며 필요하면 읽기 전용 연결을 따로 둔다.
   - L5: 시작 비용(`read_facts`의 전체 `GROUP BY`, 큰 파일에서의 열기 시간)을 측정해야 한다. 512 MiB 상한 근처에서 측정하고, 느리면 방별 통계를 `meta`에 캐시한다.
   - L8: 개발 빌드가 만든 `history.db`를 더 낮은 스키마(`user_version`) 빌드가 열 수 없고(`Newer`), 되돌리는 방법이 없다. 개발 중 다운그레이드는 지원하지 않는다(파일을 지우고 새로 만든다).
+- **S7 메모 (S6a 리뷰: 방 이벤트 채널과 sequencer backpressure)**: 지금(S6a) 방 액터는 영속 이벤트(`room.state`, `message.delivery`, `session.ended` 등)를 bounded 채널(64)에 `try_send`로 넣고, 자리가 없으면 `POLL`(20 ms)마다 다시 시도한다. 자리가 나지 않은 채 `CONSUMER_STALL`(방 시계 30초)이 지나면 소비자가 멈춘 것으로 보고 그 방의 프로세스를 끝낸다(`session.ended{reason:"consumer_stalled"}`는 최선 노력, phase `ended`, 슬롯 반납). Bridge 종료 중에는 기다리지 않고 버린다. 버릴 수 있는 이벤트는 이와 별개로: 놓친 snapshot은 다음 snapshot을 전체 행으로 보내고(`rev`와 diff 기준은 전달된 것만 따라감), 놓친 `RawOutput`은 `OutputGap`으로 알린다. S7이 sequencer를 넣으면: (1) 영속 이벤트의 기다림은 "S6b 펌프가 채널을 비우는가"가 아니라 "sequencer가 받았는가"가 기준이 되므로, sequencer 입력 큐도 bounded로 두고 방별 기다림 한도(지금의 30초)를 그 큐에 대해 적용한다. (2) history 커밋 실패(`history.unavailable`)는 consumer_stalled와 달리 입력만 잠그고 프로세스는 두며(§5.2 fail closed), 두 경로의 이유 코드를 섞지 않는다. (3) WebSocket이 느린 기기 하나 때문에 sequencer가 막히지 않도록, 커밋 뒤 전송은 연결별 outbox(`try_send`)와 `sync.request` 재동기화로 처리하고 방 액터까지 backpressure를 전파하지 않는다. (4) 펌프(`ai_rooms.rs::pump`)의 `outbox.send(..).await`가 한 연결 때문에 오래 걸리면 지금은 그 방 전체의 소비가 느려진다. S7에서 영속 이벤트를 sequencer로 옮길 때 이 await도 함께 없앤다.
 
 ## 6. 출력 변환, 표준 이벤트, 승인 왕복
 
@@ -231,6 +233,7 @@ draft에서 awaiting_ready까지는 메모리에만 있다. Bridge가 이 사이
 - 조용함은 완료가 아니다. `room.activity{state:"quiet", sinceMs}`만 보내고 모바일은 "출력 멈춤 (완료 여부 확인 불가)"로 표시한다.
 - 출력 형식은 universal에서 언제나 `plain`이다. Markdown 렌더링은 어댑터가 `format:"markdown"`을 줄 때와, 사용자가 메시지별로 "Markdown으로 보기"를 켤 때만 한다.
 - 파일·이미지: 출력에 경로가 보여도 자동으로 읽거나 전송하지 않는다(CC G(100)).
+- **S8 메모 (S6a 리뷰, 비밀 입력 가림은 최소 구현만)**: 지금(S6a)은 `message.send{secret}` 항목이 쓰기 작업자에 넘어간 뒤 다음 Enter(`enter` 키나 비밀 아닌 메시지)까지, 아니면 `SECRET_MASK_FOR`(10초) 동안 바뀐 행의 텍스트를 기억해 두고, 같은 텍스트를 보이는 행을 `RawOutput`·`screen.snapshot`(전체 snapshot 포함)에서 빈 문자열과 `masked`로 보낸다. 큐 항목의 `Debug`는 본문을 숨긴다. 한계: 가림이 끝난 뒤 같은 행에 글자가 덧붙으면(텍스트가 달라지면) 원문이 다시 보이고, 행 단위라 한 행의 일부만 가리지 못하며, 쓰기 전 큐와 vt100 화면·scrollback 메모리에는 원문이 남고, S6b의 `screen.snapshot` JSON에는 아직 `masked` 필드가 없다. S8은 조립기 단계에서 비밀 입력 뒤의 echo 구간을 셀 단위로 추적해 `message.delta`·`message.output`·snapshot·영속 기록 모두에서 가리고, scrollback으로 밀려난 줄도 같은 규칙을 적용하며, 클라이언트 표시(`masked`)를 프로토콜에 넣는다.
 
 ### 6.2 서버 → 클라이언트 이벤트 (모두 `"v":1`)
 | 이벤트 | 영속 | payload 요지 |
