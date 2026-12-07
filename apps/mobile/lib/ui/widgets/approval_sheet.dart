@@ -180,6 +180,8 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
       ChallengeKind.dbConnect => 'DB 연결 승인',
       ChallengeKind.sshExec => '명령 실행 승인',
       ChallengeKind.dbQuery => 'SQL 실행 승인',
+      // AI 방 승인 화면은 S11(interaction_card). 이 시트로 오지 않지만 종류는 빠짐없이 둔다.
+      ChallengeKind.aiApprove => 'AI CLI 응답 승인',
     };
     final left = _left;
     final urgent = left.inSeconds <= 10;

@@ -60,8 +60,26 @@ abstract final class ErrorCodes {
     'internal',
   };
 
+  /// AI 방 오류 (PROTOCOL.md §11.6). Rust `AiError::code`, `FailCode::code`,
+  /// `RoomError::code`(프로필), daemon 의 history 응답.
+  static const Set<String> ai = {
+    'history.unavailable',
+    'history.damaged',
+    'room.limit',
+    'room.ready_timeout',
+    'exec.identity',
+    'exec.cwd',
+    'exec.spawn_failed',
+    'exec.exited_early',
+    'profile.reapproval_required',
+    'profile.confirmation_required',
+    'profile.invalid',
+    'profile.changed',
+    'store.failed',
+  };
+
   /// `error` payload 로 받을 수 있는 모든 코드.
-  static const Set<String> known = {...all, ...rooms};
+  static const Set<String> known = {...all, ...rooms, ...ai};
 }
 
 /// WS close codes (PROTOCOL.md §7).
@@ -80,16 +98,25 @@ abstract final class CloseCodes {
 /// code 는 §7·§10.6 목록([ErrorCodes.known])에 있는 값만 허용한다. message 는 사람용 진단 문자열이며
 /// 로직 분기에 쓰지 않는다.
 class ErrorPayload {
-  const ErrorPayload({required this.code, required this.message});
+  const ErrorPayload({required this.code, required this.message, this.holder});
 
   final String code;
   final String message;
 
+  /// AI 방 `lease.not_held` 에만: 지금 lease 를 가진 기기의 이름(§11.3). 표시용 원격 텍스트다.
+  final String? holder;
+
   static ErrorPayload fromPayload(Map<String, Object?> payload) {
-    final r = StrictJsonReader(payload, 'error', {'code', 'message'});
+    final r = StrictJsonReader(payload, 'error', {'code', 'message', 'holder'});
+    final code = r.oneOf('code', ErrorCodes.known);
+    final holder = r.optionalString('holder', maxBytes: 256);
+    if (holder != null && code != 'lease.not_held') {
+      throw const ProtocolException.invalid('error.holder: only for lease.not_held');
+    }
     return ErrorPayload(
-      code: r.oneOf('code', ErrorCodes.known),
+      code: code,
       message: r.string('message', maxBytes: 4096, allowEmpty: true),
+      holder: holder,
     );
   }
 

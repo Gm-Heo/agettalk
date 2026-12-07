@@ -138,6 +138,69 @@ final class ApprovalSigningInputTests: XCTestCase {
     XCTAssertTrue(reason.contains("SHA256:AQEB"))
     XCTAssertTrue(reason.contains("rm -rf /tmp/x"))
   }
+
+  // MARK: - Cross-language vectors (docs/security/approve-v1-vectors.json, S10)
+
+  private func loadVectors() throws -> [[String: Any]] {
+    // RunnerTests/ → ios/ → mobile/ → apps/ → repository root.
+    var url = URL(fileURLWithPath: #filePath)
+    for _ in 0..<5 { url.deleteLastPathComponent() }
+    url.appendPathComponent("docs/security/approve-v1-vectors.json")
+    let data = try Data(contentsOf: url)
+    let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    XCTAssertEqual(doc["format"] as? String, "approve-v1")
+    return try XCTUnwrap(doc["vectors"] as? [[String: Any]])
+  }
+
+  private func fields(_ v: [String: Any]) throws -> ApprovalSigningFields {
+    func s(_ k: String) throws -> String { try XCTUnwrap(v[k] as? String, k) }
+    let e = try XCTUnwrap(v["expect"] as? [String: Any])
+    let digest = try XCTUnwrap(e["textDigest"] as? String)
+    return ApprovalSigningFields(
+      bridgeId: try s("bridgeId"),
+      deviceId: try s("deviceId"),
+      challengeId: try s("challengeId"),
+      requestId: try s("requestId"),
+      kind: try s("kind"),
+      roomId: try s("roomId"),
+      sessionId: try s("sessionId"),
+      generation: UInt64(try XCTUnwrap(v["generation"] as? Int)),
+      target: try s("target"),
+      profileId: try s("profileId"),
+      profileDigest: bytes(hex: try s("profileDigestHex")),
+      cwd: try s("cwd"),
+      keyId: try s("keyId"),
+      hostKey: try s("hostKey"),
+      text: try s("text"),
+      textDigest: bytes(hex: String(digest.dropFirst("sha256:".count))),
+      nonce: bytes(hex: try s("nonceHex")),
+      expiresAt: try s("expiresAt"))
+  }
+
+  func testEveryVectorMatchesByteForByte() throws {
+    let vectors = try loadVectors()
+    XCTAssertEqual(
+      vectors.compactMap { $0["kind"] as? String },
+      ["ssh.exec", "ssh.connect", "db.connect", "db.query", "ai.approve"])
+    for v in vectors {
+      let name = v["name"] as? String ?? "?"
+      let e = try XCTUnwrap(v["expect"] as? [String: Any])
+      let input = try ApprovalSigningInput.build(try fields(v))
+      XCTAssertEqual(input.count, e["length"] as? Int, name)
+      XCTAssertEqual(hex(Bytes.sha256(input)), e["sha256"] as? String, name)
+      XCTAssertEqual(hex(input), e["hex"] as? String, name)
+    }
+  }
+
+  func testAiApprovePromptShowsProfileFolderAndExcerpt() throws {
+    let v = try XCTUnwrap(try loadVectors().first { $0["kind"] as? String == "ai.approve" })
+    let reason = ApprovalPrompt.reason(try fields(v))
+    XCTAssertTrue(reason.hasPrefix("AGETTALK AI CLI 응답 승인\n"))
+    XCTAssertTrue(reason.contains("프로필: Claude Code"))
+    XCTAssertTrue(reason.contains("작업 폴더: D:work프로젝트"))
+    XCTAssertTrue(reason.contains("감지된 질문: Working...↵\nOverwrite 한글.txt? [y/N]"))
+    XCTAssertFalse(reason.contains("호스트 키"))
+  }
 }
 
 final class SecurityParsingTests: XCTestCase {

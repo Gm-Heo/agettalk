@@ -214,7 +214,11 @@ enum ChallengeKind {
   sshConnect('ssh.connect'),
   sshExec('ssh.exec'),
   dbConnect('db.connect'),
-  dbQuery('db.query');
+  dbQuery('db.query'),
+
+  /// AI 방 CLI 질문에 대한 허용 답 (PROTOCOL §11.5). 서명 입력 형식은 같고 필드만 채운다:
+  /// `target`=실행 프로필 이름, `cwd`=방의 작업 폴더, `text`=`rawExcerpt`, `keyId`·`hostKey`=없음.
+  aiApprove('ai.approve');
 
   const ChallengeKind(this.wire);
   final String wire;
@@ -224,6 +228,16 @@ enum ChallengeKind {
 
   bool get isConnect => this == sshConnect || this == dbConnect;
   bool get isDb => this == dbConnect || this == dbQuery;
+  bool get isAi => this == aiApprove;
+}
+
+/// `ai.approve` challenge 의 상한: `text`(=`rawExcerpt`, ≤ 1 KiB, Rust `detect::MAX_EXCERPT`),
+/// `cwd`(실행 프로필의 작업 폴더, ≤ 4 KiB, Rust `MAX_EXEC_PATH_BYTES`), `target`(프로필 이름,
+/// 방 이름 규칙 ≤ 256 B).
+abstract final class AiChallengeLimits {
+  static const int maxTextBytes = 1024;
+  static const int maxCwdBytes = 4096;
+  static const int maxTargetBytes = 256;
 }
 
 enum OutputStream {
@@ -797,10 +811,33 @@ class ApprovalChallenge extends RoomPayload {
         'approval.challenge.text: empty command',
       );
     }
-    final cwd = _text(r, 'cwd', RoomLimits.maxCwdBytes);
+    if (kind.isAi &&
+        utf8ByteLength(text) > AiChallengeLimits.maxTextBytes) {
+      throw const ProtocolException.tooLarge(
+        'approval.challenge.text: rawExcerpt over 1 KiB',
+      );
+    }
+    final cwd = _text(
+      r,
+      'cwd',
+      kind.isAi ? AiChallengeLimits.maxCwdBytes : RoomLimits.maxCwdBytes,
+    );
     if (kind.isDb && cwd.isNotEmpty) {
       throw const ProtocolException.invalid(
         'approval.challenge.cwd: must be empty for a DB room',
+      );
+    }
+    if (kind.isAi && (r.has('keyId') || r.has('hostKey'))) {
+      // §11.5: AI 방의 keyId·hostKey 는 와이어에 없다(서명 입력에서는 빈 값).
+      throw const ProtocolException.invalid(
+        'approval.challenge: keyId/hostKey must be absent for ai.approve',
+      );
+    }
+    if (kind.isAi &&
+        utf8ByteLength(r.string('target', maxBytes: RoomLimits.maxTargetBytes)) >
+            AiChallengeLimits.maxTargetBytes) {
+      throw const ProtocolException.tooLarge(
+        'approval.challenge.target: profile name over 256 B',
       );
     }
     final nonce = r.string('nonce', maxBytes: 64);
@@ -825,7 +862,7 @@ class ApprovalChallenge extends RoomPayload {
         'approval.challenge.hostKey: must be an OpenSSH SHA256 fingerprint',
       );
     }
-    if (hostKey == null && kind.isDb == false) {
+    if (hostKey == null && !kind.isDb && !kind.isAi) {
       // SSH 방은 항상 확인된 호스트 키가 있다 (§10.3).
       throw const ProtocolException.invalid(
         'approval.challenge.hostKey: missing for an SSH room',
@@ -1633,9 +1670,20 @@ class ProfileListResultPayload extends RoomPayload {
   }
 }
 
-/// §10.5 type → payload 디코더. 목록에 없는 type 이면 null.
+/// AI 방(§11)의 같은 이름 이벤트인가. `room.state` 는 `kind:"ai"`, `session.ended`·`stream.gap`
+/// 은 `generation` 이 있을 때 AI 방 형식이다(SSH·DB 형식에는 그 필드가 없다). 형식 검사는 각
+/// 디코더가 엄격하게 한다.
+bool isAiRoomFrame(Envelope e) => switch (e.type) {
+  MessageTypes.roomState => e.payload['kind'] == 'ai',
+  MessageTypes.sessionEnded ||
+  MessageTypes.streamGap => e.payload.containsKey('generation'),
+  _ => false,
+};
+
+/// §10.5 type → payload 디코더. 목록에 없는 type 이거나 AI 방 형식([isAiRoomFrame])이면 null.
 RoomPayload? decodeRoomPayload(Envelope e) {
   final p = e.payload;
+  if (isAiRoomFrame(e)) return null;
   final RoomPayload? decoded = switch (e.type) {
     MessageTypes.roomState => RoomStateInfo.fromPayload(p),
     MessageTypes.connectionState => ConnectionStatePayload.fromPayload(p),

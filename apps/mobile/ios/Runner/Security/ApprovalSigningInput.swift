@@ -54,7 +54,8 @@ struct LpWriter {
 enum ApprovalSigningInput {
   static let domain = "agettalk-approve-v1"
   static let enrollDomain = "agettalk-approve-enroll-v1"
-  static let kinds: Set<String> = ["ssh.connect", "ssh.exec", "db.connect", "db.query"]
+  /// `ai.approve`: AI room answer (PROTOCOL.md §11.5); keyId and hostKey are always `""`.
+  static let kinds: Set<String> = ["ssh.connect", "ssh.exec", "db.connect", "db.query", "ai.approve"]
   /// Far above any wire limit (§10.2 `input.submit` text ≤ 16 KiB); stops absurd channel input.
   static let maxFieldBytes = 64 * 1024
 
@@ -156,9 +157,16 @@ enum ApprovalPrompt {
       if r.truncated { truncated = true }
       return r.text
     }
-    var lines = ["AGETTALK \(kindLabel(f.kind)) 승인", "대상: \(shown(f.target, 120))"]
+    let ai = f.kind == "ai.approve"
+    var lines = [
+      "AGETTALK \(kindLabel(f.kind)) 승인",
+      "\(ai ? "프로필" : "대상"): \(shown(f.target, 120))",
+    ]
+    if ai && !f.cwd.isEmpty { lines.append("작업 폴더: \(shown(f.cwd, 80))") }
     if !f.hostKey.isEmpty { lines.append("호스트 키: \(shown(f.hostKey, 80))") }
-    if !f.text.isEmpty { lines.append("명령: \(shown(f.text, maxCommandCharacters))") }
+    if !f.text.isEmpty {
+      lines.append("\(ai ? "감지된 질문" : "명령"): \(shown(f.text, maxCommandCharacters))")
+    }
     if truncated { lines.append(fullTextNote) }
     return lines.joined(separator: "\n")
   }
@@ -171,6 +179,7 @@ enum ApprovalPrompt {
     case "ssh.exec": return "SSH 명령"
     case "db.connect": return "DB 연결"
     case "db.query": return "DB 쿼리"
+    case "ai.approve": return "AI CLI 응답"
     default: return "작업"
     }
   }

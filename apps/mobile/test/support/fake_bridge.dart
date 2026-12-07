@@ -30,7 +30,16 @@ class FakeConnection implements PinnedConnection {
     Map<String, Object?> payload, {
     String? roomId,
     String? crid,
-  }) => push(serverFrame(type, payload, roomId: roomId, clientRequestId: crid));
+    int? sequence,
+  }) => push(
+    serverFrame(
+      type,
+      payload,
+      roomId: roomId,
+      clientRequestId: crid,
+      sequence: sequence,
+    ),
+  );
 
   @override
   void sendFrame(String frame) {
@@ -68,10 +77,17 @@ class FakeConnection implements PinnedConnection {
 }
 
 class FakeConnector implements BridgeConnector {
-  FakeConnector({this.bridgeId = fbBridgeId, this.deviceId = fbDeviceId});
+  FakeConnector({
+    this.bridgeId = fbBridgeId,
+    this.deviceId = fbDeviceId,
+    this.historyEpoch,
+  });
 
   final String bridgeId;
   final String deviceId;
+
+  /// 값이 있으면 hello 가 `ai.v1` 과 이 epoch 를 알린다. 시험이 바꿀 수 있다(기록 재생성).
+  String? historyEpoch;
   final List<FakeConnection> opened = [];
 
   FakeConnection get current => opened.last;
@@ -79,7 +95,13 @@ class FakeConnector implements BridgeConnector {
   @override
   Future<PinnedConnection> open() async {
     final c = FakeConnection()
-      ..push(helloFrame(bridgeId: bridgeId, deviceId: deviceId));
+      ..push(
+        helloFrame(
+          bridgeId: bridgeId,
+          deviceId: deviceId,
+          historyEpoch: historyEpoch,
+        ),
+      );
     opened.add(c);
     return c;
   }

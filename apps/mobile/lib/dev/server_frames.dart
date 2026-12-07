@@ -15,6 +15,7 @@ String serverFrame(
   String? roomId,
   String? sessionId,
   String? clientRequestId,
+  int? sequence,
   DateTime? now,
 }) => jsonEncode({
   'protocolVersion': 1,
@@ -23,20 +24,32 @@ String serverFrame(
   'roomId': ?roomId,
   'sessionId': ?sessionId,
   'clientRequestId': ?clientRequestId,
-  'sequence': null,
+  'sequence': sequence,
   'timestamp': formatRfc3339(now ?? DateTime.now()),
   'payload': payload,
 });
 
-String helloFrame({required String bridgeId, required String deviceId}) =>
-    serverFrame('hello', {
-      'deviceId': deviceId,
-      'bridgeId': bridgeId,
-      'protocolVersion': 1,
-      'sequence': 0,
-      'permissions': ['room.read', 'room.write', 'room.approve', 'room.create'],
-      'capabilities': ['rooms.v1', 'ssh.v1', 'db.v1', 'approve.v1'],
-    });
+/// [historyEpoch] 를 주면 AI 방 기능(`ai.v1`)도 알린다(§11.1).
+String helloFrame({
+  required String bridgeId,
+  required String deviceId,
+  String? historyEpoch,
+  int sequence = 0,
+}) => serverFrame('hello', {
+  'deviceId': deviceId,
+  'bridgeId': bridgeId,
+  'protocolVersion': 1,
+  'sequence': sequence,
+  'historyEpoch': ?historyEpoch,
+  'permissions': ['room.read', 'room.write', 'room.approve', 'room.create'],
+  'capabilities': [
+    'rooms.v1',
+    'ssh.v1',
+    'db.v1',
+    'approve.v1',
+    if (historyEpoch != null) 'ai.v1',
+  ],
+});
 
 String randomB64Url32() => base64Url
     .encode(List<int>.generate(32, (_) => _rng.nextInt(256)))

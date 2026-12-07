@@ -65,7 +65,8 @@ internal class LpWriter {
 object ApprovalSigningInput {
     const val DOMAIN = "agettalk-approve-v1"
     const val ENROLL_DOMAIN = "agettalk-approve-enroll-v1"
-    val KINDS = setOf("ssh.connect", "ssh.exec", "db.connect", "db.query")
+    /** `ai.approve`: AI room answer (PROTOCOL.md §11.5); keyId and hostKey are always `""`. */
+    val KINDS = setOf("ssh.connect", "ssh.exec", "db.connect", "db.query", "ai.approve")
 
     /** Far above any wire limit (§10.2 `input.submit` text ≤ 16 KiB); stops absurd channel input. */
     const val MAX_FIELD_BYTES = 64 * 1024
@@ -211,12 +212,19 @@ object ApprovalPrompt {
             if (r.truncated) truncated = true
             return r.text
         }
-        val lines = mutableListOf("대상: ${shown(f.target, MAX_TARGET_CHARACTERS, MAX_TARGET_SHOWN)}")
+        val ai = f.kind == "ai.approve"
+        val target = shown(f.target, MAX_TARGET_CHARACTERS, MAX_TARGET_SHOWN)
+        val lines = mutableListOf(if (ai) "프로필: $target" else "대상: $target")
+        if (ai && f.cwd.isNotEmpty()) {
+            // Same total budget as the host key line, which AI rooms never have.
+            lines += "작업 폴더: ${shown(f.cwd, MAX_HOST_KEY_CHARACTERS, MAX_HOST_KEY_SHOWN)}"
+        }
         if (f.hostKey.isNotEmpty()) {
             lines += "호스트 키: ${shown(f.hostKey, MAX_HOST_KEY_CHARACTERS, MAX_HOST_KEY_SHOWN)}"
         }
         if (f.text.isNotEmpty()) {
-            lines += "명령: ${shown(f.text, MAX_COMMAND_CHARACTERS, MAX_COMMAND_SHOWN)}"
+            val label = if (ai) "감지된 질문" else "명령"
+            lines += "$label: ${shown(f.text, MAX_COMMAND_CHARACTERS, MAX_COMMAND_SHOWN)}"
         }
         if (truncated) lines += FULL_TEXT_NOTE
         return Text("AGETTALK ${kindLabel(f.kind)} 승인", lines.joinToString("\n"))
@@ -227,6 +235,7 @@ object ApprovalPrompt {
         "ssh.exec" -> "SSH 명령"
         "db.connect" -> "DB 연결"
         "db.query" -> "DB 쿼리"
+        "ai.approve" -> "AI CLI 응답"
         else -> "작업"
     }
 

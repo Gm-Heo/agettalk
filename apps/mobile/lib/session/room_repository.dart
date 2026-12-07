@@ -36,6 +36,7 @@ import '../protocol/protocol_exception.dart';
 import '../protocol/rooms.dart';
 import '../security/approval_key.dart';
 import '../security/security_exception.dart';
+import 'ai_rooms_controller.dart';
 import 'bridge_session.dart';
 import 'room_models.dart';
 import 'secret_input.dart';
@@ -120,6 +121,14 @@ class RoomRepository extends ChangeNotifier {
   final Map<String, _Pending> _pending = {};
   final EnrollmentView enrollment = EnrollmentView();
 
+  /// AI CLI 방 (PROTOCOL.md §11). 연결·이벤트·잠금은 이 저장소가 넘겨 준다.
+  late final AiRoomsController ai = AiRoomsController(
+    approvalKeys: _keys,
+    clock: _monotonic,
+    now: _wallClock,
+    onChanged: _notify,
+  );
+
   /// 마지막 `room.create` 결과.
   String? createdRoomId;
   String? createError;
@@ -200,6 +209,14 @@ class RoomRepository extends ChangeNotifier {
       Envelope.command(type: MessageTypes.roomList, payload: const {}),
       const _Pending(MessageTypes.roomList),
     );
+    // AI 방: 재개 지점부터 sync.request (hwm 은 sync.complete 에서만 바뀐다).
+    ai.onConnected(
+      link: _RepoAiLink(this),
+      bridgeId: s.hello.bridgeId,
+      deviceId: s.hello.deviceId,
+      historyEpoch: s.hello.historyEpoch,
+      supportsAi: s.hello.supportsAi,
+    );
     _notify();
   }
 
@@ -221,6 +238,7 @@ class RoomRepository extends ChangeNotifier {
     link = reason.code == 'local' ? LinkState.offline : LinkState.failed;
     linkError = reason.code == 'local' ? null : reason.code;
     _markLinkLost();
+    ai.onDisconnected();
     _notify();
     if (reason.code != 'local') _scheduleReconnect(reason.isAuthFailure);
   }
@@ -704,6 +722,7 @@ class RoomRepository extends ChangeNotifier {
         }
       }
     }
+    ai.lock();
     clearSensitive();
   }
 
@@ -711,6 +730,7 @@ class RoomRepository extends ChangeNotifier {
   void unlock() {
     if (!_locked) return;
     _locked = false;
+    ai.unlock();
     _notify();
   }
 
@@ -762,17 +782,20 @@ class RoomRepository extends ChangeNotifier {
     final crid = ev.envelope.clientRequestId;
     switch (ev) {
       case ErrorEvent(:final error):
-        _onError(crid, error.code);
+        if (!ai.handleError(crid, error.code)) _onError(crid, error.code);
       case RoomListResultEvent(:final result):
         _pending.remove(crid);
         _onRoomList(result.rooms);
+        ai.onRoomList(result.aiRooms);
+      case RoomServerEvent(payload: final ApprovalChallenge c)
+          when c.kind.isAi:
+        ai.handleChallenge(c, crid);
       case RoomServerEvent(:final payload):
+        if (payload is RoomDeletedPayload) ai.onRoomDeleted(payload.roomId);
         _onRoomPayload(payload, crid);
-      case HelloEvent() ||
-          MessageOutputEvent() ||
-          ApprovalRequestEvent() ||
-          UnmodeledServerEvent():
-        // AI 방 이벤트는 이 저장소가 다루지 않는다.
+      case AiServerEvent():
+        ai.handle(ev);
+      case HelloEvent() || ApprovalRequestEvent() || UnmodeledServerEvent():
         break;
     }
     _notify();
@@ -1540,6 +1563,28 @@ class RoomRepository extends ChangeNotifier {
 
   @override
   String toString() => 'RoomRepository($bridgeId, ${link.name})';
+}
+
+class _RepoAiLink implements AiLink {
+  _RepoAiLink(this._r);
+  final RoomRepository _r;
+
+  @override
+  bool get online => _r.link == LinkState.online && _r._session != null;
+
+  @override
+  void send(Envelope e) {
+    final s = _r._session;
+    if (s == null || !online) throw StateError('not connected');
+    s.send(e);
+  }
+
+  @override
+  void sendFrame(String frame) {
+    final s = _r._session;
+    if (s == null || !online) throw StateError('not connected');
+    s.sendFrame(frame);
+  }
 }
 
 /// hello 에서 이 저장소가 쓰는 값.

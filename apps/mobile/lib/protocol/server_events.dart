@@ -3,7 +3,8 @@ import 'json_guard.dart';
 import 'limits.dart';
 import 'message_types.dart';
 import 'protocol_exception.dart';
-import 'rooms.dart' show RoomStateInfo;
+import 'ai_rooms.dart' show AiRoomState;
+import 'rooms.dart' show RoomKind, RoomStateInfo;
 
 Envelope _expectType(Envelope e, String type) {
   if (e.type != type) {
@@ -27,6 +28,7 @@ class HelloPayload {
     required this.sequence,
     required this.permissions,
     this.capabilities = const [],
+    this.historyEpoch,
   });
 
   static const Set<String> _fields = {
@@ -34,9 +36,19 @@ class HelloPayload {
     'bridgeId',
     'protocolVersion',
     'sequence',
+    'historyEpoch',
     'permissions',
     'capabilities',
   };
+
+  /// AI 방 기능 (PROTOCOL.md §11.1).
+  static const String capAi = 'ai.v1';
+
+  /// `history.db` 의 epoch (소문자 hex 32자, §11.4 S7). 기록을 열 수 없거나 AI 방이 없는 Bridge
+  /// 면 null. **재개 지점(hwm)이 아니다**: 그 순간의 마지막 커밋 seq([sequence])도 마찬가지다.
+  final String? historyEpoch;
+
+  bool get supportsAi => capabilities.contains(capAi);
 
   static const int maxPermissions = 64;
 
@@ -87,6 +99,12 @@ class HelloPayload {
         'hello: unsupported protocolVersion $version',
       );
     }
+    final epoch = r.optionalString('historyEpoch', maxBytes: 64);
+    if (epoch != null && !historyEpochPattern.hasMatch(epoch)) {
+      throw const ProtocolException.invalid(
+        'hello.historyEpoch: must be 32 lowercase hex digits',
+      );
+    }
     return HelloPayload(
       deviceId: r.uuid('deviceId'),
       bridgeId: r.uuid('bridgeId'),
@@ -94,6 +112,7 @@ class HelloPayload {
       sequence: r.integer('sequence'),
       permissions: _idList(r, 'permissions', false),
       capabilities: _idList(r, 'capabilities', true),
+      historyEpoch: epoch,
     );
   }
 
@@ -105,17 +124,29 @@ class HelloPayload {
 ///
 /// 항목은 `room.state` payload 그대로다 (PROTOCOL.md §10.8, `"v": 1` 포함). 방은
 /// Bridge 당 최대 256개(§10.5)이므로 그보다 많으면 거부한다.
+///
+/// 종류(`kind`)로 나눈다: `ssh`·`db` 는 [rooms], `ai` 는 [aiRooms](§11.2 형식, 엄격). 그 밖의
+/// 종류(이 앱이 모르는 방)는 목록에서 숨기고 [hiddenUnknown] 으로 센다(설계 ai-cli-rooms §7).
+/// `kind` 가 문자열이 아니면 거부한다.
 class RoomListResult {
-  const RoomListResult({required this.rooms});
+  const RoomListResult({
+    required this.rooms,
+    this.aiRooms = const [],
+    this.hiddenUnknown = 0,
+  });
 
   static const int maxRooms = 256;
 
   final List<RoomStateInfo> rooms;
+  final List<AiRoomState> aiRooms;
+  final int hiddenUnknown;
 
   static RoomListResult fromPayload(Map<String, Object?> payload) {
     final r = StrictJsonReader(payload, 'room.list.result', {'rooms'});
     final raw = r.list('rooms', maxLength: maxRooms);
     final rooms = <RoomStateInfo>[];
+    final ai = <AiRoomState>[];
+    var hidden = 0;
     final seen = <String>{};
     for (var i = 0; i < raw.length; i++) {
       final item = raw[i];
@@ -124,15 +155,36 @@ class RoomListResult {
           'room.list.result.rooms[$i] must be an object',
         );
       }
-      final room = RoomStateInfo.fromPayload(item);
-      if (!seen.add(room.roomId)) {
+      final kind = item['kind'];
+      if (kind is! String) {
+        throw ProtocolException.invalid(
+          'room.list.result.rooms[$i].kind must be a string',
+        );
+      }
+      final String id;
+      if (kind == 'ai') {
+        final a = AiRoomState.fromPayload(item);
+        ai.add(a);
+        id = a.roomId;
+      } else if (RoomKind.byWire.containsKey(kind)) {
+        final room = RoomStateInfo.fromPayload(item);
+        rooms.add(room);
+        id = room.roomId;
+      } else {
+        hidden++;
+        continue;
+      }
+      if (!seen.add(id)) {
         throw const ProtocolException.invalid(
           'room.list.result.rooms: duplicate roomId',
         );
       }
-      rooms.add(room);
     }
-    return RoomListResult(rooms: List.unmodifiable(rooms));
+    return RoomListResult(
+      rooms: List.unmodifiable(rooms),
+      aiRooms: List.unmodifiable(ai),
+      hiddenUnknown: hidden,
+    );
   }
 
   static RoomListResult fromEnvelope(Envelope e) =>

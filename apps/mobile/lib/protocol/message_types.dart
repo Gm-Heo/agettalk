@@ -63,6 +63,30 @@ abstract final class MessageTypes {
   static const String roomDeleted = 'room.deleted';
   static const String profileListResult = 'profile.list.result';
 
+  // 클라이언트 → 서버, AI 방 (§11.3). `room.create`·`message.send`·`lease.*`·
+  // `approval.response`·`approval.sign`·`interaction.input`·`sync.request` 는 위에 있다.
+  static const String roomReady = 'room.ready';
+  static const String roomStart = 'room.start';
+  static const String roomStop = 'room.stop';
+  static const String messageKey = 'message.key';
+  static const String roomResize = 'room.resize';
+  static const String historyPage = 'history.page';
+
+  // 서버 → 클라이언트, AI 방 (§11.2, §11.4).
+  static const String messageAccepted = 'message.accepted';
+  static const String roomCreateFailed = 'room.create.failed';
+  static const String messageUser = 'message.user';
+  static const String messageDelivery = 'message.delivery';
+  static const String messageDelta = 'message.delta';
+  static const String screenSnapshot = 'screen.snapshot';
+  static const String roomActivity = 'room.activity';
+  static const String interactionResolved = 'interaction.resolved';
+  static const String leaseLost = 'lease.lost';
+  static const String roomHistoryCleared = 'room.history_cleared';
+  static const String historyUnavailable = 'history.unavailable';
+  static const String historyPageResult = 'history.page.result';
+  static const String syncGap = 'sync.gap';
+
   /// §10.2 의 13개 type (Rust `bridge_protocol::ROOM_COMMAND_TYPES` 와 같다).
   static const Set<String> roomCommands = {
     roomCreate,
@@ -91,6 +115,12 @@ abstract final class MessageTypes {
     controlChallengeRequest,
     controlSigned,
     ...roomCommands,
+    roomReady,
+    roomStart,
+    roomStop,
+    messageKey,
+    roomResize,
+    historyPage,
   };
 
   static const Set<String> serverToClient = {
@@ -126,5 +156,18 @@ abstract final class MessageTypes {
     approvalKeyPending,
     roomDeleted,
     profileListResult,
+    messageAccepted,
+    roomCreateFailed,
+    messageUser,
+    messageDelivery,
+    messageDelta,
+    screenSnapshot,
+    roomActivity,
+    interactionResolved,
+    leaseLost,
+    roomHistoryCleared,
+    historyUnavailable,
+    historyPageResult,
+    syncGap,
   };
 }

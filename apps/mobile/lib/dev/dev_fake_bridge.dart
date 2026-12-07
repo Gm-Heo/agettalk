@@ -12,6 +12,7 @@ import '../protocol/ids.dart';
 import '../protocol/rooms.dart';
 import '../security/pinned_tls_connector.dart';
 import '../session/bridge_session.dart';
+import 'dev_fake_ai.dart';
 import 'server_frames.dart';
 
 const String devFakeBridgeId = '0f0f0f0f-0000-4000-8000-00000000d0d0';
@@ -53,8 +54,30 @@ class _FakeRoom {
 
 class DevFakeBridge implements PinnedConnection {
   DevFakeBridge() {
-    _emit(helloFrame(bridgeId: devFakeBridgeId, deviceId: devFakeDeviceId));
+    _ai = DevFakeAi(
+      (type, payload, {room, crid, sequence}) => _emit(
+        serverFrame(
+          type,
+          payload,
+          roomId: room,
+          clientRequestId: crid,
+          sequence: sequence,
+        ),
+      ),
+      bridgeId: devFakeBridgeId,
+      deviceId: devFakeDeviceId,
+    );
+    _emit(
+      helloFrame(
+        bridgeId: devFakeBridgeId,
+        deviceId: devFakeDeviceId,
+        historyEpoch: _ai.epoch,
+      ),
+    );
   }
+
+  /// AI CLI 방 시나리오(S10). 기록은 연결이 바뀌어도 남아 재접속 replay 를 보여 준다.
+  late final DevFakeAi _ai;
 
   final StreamController<String> _out = StreamController<String>();
   bool _closed = false;
@@ -103,14 +126,19 @@ class DevFakeBridge implements PinnedConnection {
     final type = m['type']! as String;
     final crid = m['clientRequestId'] as String?;
     final p = m['payload']! as Map<String, Object?>;
+    if (_ai.handle(type, p, crid)) return;
     switch (type) {
       case 'room.list':
         _event('room.list.result', {
-          'rooms': [for (final r in _rooms.values) r.statePayload()],
+          'rooms': [
+            for (final r in _rooms.values) r.statePayload(),
+            ..._ai.listPayloads(),
+          ],
         }, crid: crid);
       case 'room.connect':
         _connect(_rooms[p['roomId']]!, crid);
       case 'approval.sign':
+        if (_ai.signed(p['challengeId']! as String, crid)) return;
         _signed(p['challengeId']! as String, crid);
       case 'secret.submit':
         // 값은 읽지 않고 버린다.
