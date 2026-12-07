@@ -165,7 +165,28 @@ pub(crate) trait Backend: Send + Sync {
     /// Registered and not revoked, as the registry says now.
     fn device_active(&self, device_id: &str) -> bool;
     fn emergency_locked(&self) -> bool;
+    /// The name the owner gave a paired device (AI rooms show the lease holder by name).
+    fn device_name(&self, _device_id: &str) -> Option<String> {
+        None
+    }
+    /// An AI room's identity check found `reasons` (S6b): mark the execution profile
+    /// `needs_reapproval` (in memory at once), save it with an `execIdentityMismatch` entry, and end
+    /// the profile's other sessions.
+    fn exec_mismatch(
+        &self,
+        _profile_id: String,
+        _room_id: String,
+        _reasons: Vec<bridge_rooms::exec_profile::ReapprovalReason>,
+    ) -> BoxFut<()> {
+        Box::pin(async {})
+    }
 }
+
+/// AI rooms on the service WebSocket (slice S6b). A child module: it uses the outbox, the limits
+/// and the backend of [`Live`].
+pub(crate) mod ai_rooms;
+#[cfg(test)]
+mod ai_tests;
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -468,6 +489,11 @@ impl Drop for OutboxGuard {
                 // What it missed and could not be told goes to the device's next WebSocket.
                 for gap in g.socket_gaps.remove(&self.id).unwrap_or_default() {
                     g.lost(&self.device, None, gap);
+                }
+                // In the same step as the count, so a quick reconnect can't be overtaken.
+                // Order: outbox, then the AI rooms (never the other way).
+                if empty && let Some(ai) = live.ai.get() {
+                    ai.device_disconnected(&self.device);
                 }
                 empty
             };
@@ -1129,6 +1155,8 @@ pub struct Live {
     clock: Mutex<Arc<dyn Clock>>,
     /// Best-effort audit writes in flight ([`MAX_AUDIT_TASKS`]).
     audit_tasks: Arc<std::sync::atomic::AtomicUsize>,
+    /// The AI rooms (S6b), once the bridge enabled them ([`Live::enable_ai`]).
+    pub(crate) ai: OnceLock<Arc<ai_rooms::AiLive>>,
     /// Test hook: every audit write fails.
     #[cfg(feature = "test-hooks")]
     pub(crate) fail_audits: std::sync::atomic::AtomicBool,
@@ -1154,6 +1182,7 @@ impl Live {
             limiter: Mutex::new(Limiter::default()),
             clock: Mutex::new(Arc::new(SystemClock)),
             audit_tasks: Default::default(),
+            ai: OnceLock::new(),
             #[cfg(feature = "test-hooks")]
             fail_audits: Default::default(),
             #[cfg(feature = "test-hooks")]
@@ -1195,10 +1224,13 @@ impl Live {
         let id = self.outbox.next.fetch_add(1, Ordering::Relaxed);
         {
             let mut g = self.outbox.lock();
-            g.sockets
-                .entry(device.to_owned())
-                .or_default()
-                .push((id, tx));
+            let list = g.sockets.entry(device.to_owned()).or_default();
+            let first = list.is_empty();
+            list.push((id, tx));
+            // The AI rooms count connections per device (lease, design §4.3).
+            if first && let Some(ai) = self.ai.get() {
+                ai.device_connected(device);
+            }
             // What the device missed with no WebSocket is reported on this one first.
             if let Some(missed) = g.device_gaps.remove(device) {
                 g.socket_gaps.insert(id, missed);
@@ -1331,6 +1363,10 @@ impl Live {
         }
         // Gaps owed to a WebSocket that nothing else was sent to since.
         self.outbox.flush_pending();
+        // AI rooms deleted since (also on the PC): their process ends, they leave the table.
+        if let Some(ai) = self.ai.get() {
+            ai.reconcile(self);
+        }
     }
 
     /// The device's last WebSocket is gone: its connected sessions wait for `room.attach`.
@@ -1355,12 +1391,17 @@ impl Live {
         let Some(g) = self.rooms.lock() else {
             return error(RoomError::Internal.code(), Some(crid));
         };
-        let rooms: Vec<Value> = g
+        let mut rooms: Vec<Value> = g
             .rooms
             .iter()
             .filter(|(_, (_, acl))| acl.allows(&rec.device_id, RoomPermission::View))
             .filter_map(|(id, _)| room_state(&g, id).and_then(|s| s.to_payload().ok()))
             .collect();
+        drop(g);
+        // AI rooms (S6b), after the rooms mutex is released.
+        if let Some(ai) = self.ai.get() {
+            rooms.extend(ai.list(self, &rec.device_id));
+        }
         raw_event("room.list.result", Some(crid), json!({"rooms": rooms}))
     }
 
@@ -1384,6 +1425,14 @@ impl Live {
             return Some(error(RoomError::RateLimited.code(), c));
         }
         let payload = frame.take_payload();
+        // `room.create` naming an execution profile is an AI room (PROTOCOL §11.1): its own
+        // strict payload `{profileId, name, cwdIndex?}` (no `strict`).
+        if frame.kind == "room.create"
+            && let Some(ai) = self.ai.get()
+            && self.is_exec_profile(&payload)
+        {
+            return Some(ai.create(self, rec, raw, payload, envelope_room, crid));
+        }
         let cmd = match wire::parse_room_command(raw, &frame.kind, payload) {
             Ok(Some(cmd)) => cmd,
             Ok(None) => return Some(error("proto.unknown_type", c)),
@@ -1430,6 +1479,16 @@ impl Live {
             RoomCommand::ApprovalKeyEnroll(e) => self.enroll(device, e, crid),
             RoomCommand::ProfileList => Some(self.profile_list(rec, crid)),
         }
+    }
+
+    /// The payload's `profileId` is an execution profile (any state: its own errors follow).
+    fn is_exec_profile(&self, payload: &Value) -> bool {
+        let Some(id) = payload.get("profileId").and_then(Value::as_str) else {
+            return false;
+        };
+        self.rooms
+            .lock()
+            .is_some_and(|g| g.exec.registry().get(id).is_some())
     }
 
     // ------------------------------------------------------------ rooms
@@ -1498,17 +1557,24 @@ impl Live {
     /// audit entry in the same commit, and the answer `room.deleted` once it is on disk.
     fn room_delete(self: &Arc<Self>, device: &str, room: &str, crid: &str) -> Option<ServerEvent> {
         let c = Some(crid);
-        {
+        let ai_room = {
             let mut g = self.rooms.lock()?;
             // Unknown room and someone else's room look the same.
             let mine = g
                 .rooms
                 .get(room)
                 .is_some_and(|(r, _)| r.creator_device_id() == device);
-            if !mine {
+            let mine_ai = g.ai_rooms.get(room).is_some_and(|e| e.creator() == device);
+            if !mine && !mine_ai {
                 return Some(room_error(RoomError::PermDenied, c));
             }
             g.stop_sessions(super::SessionScope::Room(room));
+            mine_ai
+        };
+        // An AI room's process ends now (closing is always safe); the room leaves the table once
+        // its record is gone (`AiLive::reconcile`).
+        if ai_room && let Some(ai) = self.ai.get() {
+            ai.stop_for_delete(room);
         }
         let (live, device, room, crid) = (
             self.clone(),
@@ -1525,11 +1591,16 @@ impl Live {
                 Ok(ChangeDone {
                     outcome: ChangeOutcome::RoomDeleted(id),
                     ..
-                }) => raw_event(
-                    "room.deleted",
-                    Some(&crid),
-                    json!({"v": wire::EVENT_VERSION, "roomId": id}),
-                ),
+                }) => {
+                    if let Some(ai) = live.ai.get() {
+                        ai.reconcile(&live);
+                    }
+                    raw_event(
+                        "room.deleted",
+                        Some(&crid),
+                        json!({"v": wire::EVENT_VERSION, "roomId": id}),
+                    )
+                }
                 Ok(_) => error(RoomError::Internal.code(), Some(&crid)),
                 // Gone meanwhile, or no longer this device's.
                 Err(ChangeError::NotFound) => error(RoomError::PermDenied.code(), Some(&crid)),

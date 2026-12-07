@@ -338,6 +338,18 @@ impl AiRoomHandle {
     pub fn input_locked(&self) -> bool {
         self.0.lock().input_locked()
     }
+    /// The running (or last) generation is of a shell profile (S6b: the `room.state` badge).
+    pub fn shell(&self) -> bool {
+        self.0.lock().shell
+    }
+    /// The terminal's `(rows, cols)` now; `(0, 0)` before the first start (S6b: `room.state`).
+    pub fn pty_size(&self) -> (u16, u16) {
+        self.0.lock().size
+    }
+    /// The emergency lock is on for the room (S6b: `room.state`).
+    pub fn emergency(&self) -> bool {
+        self.0.lock().emergency
+    }
     /// The current lease holder (after dropping a lapsed lease).
     pub fn lease_holder(&self) -> Option<String> {
         let now = self.0.now();

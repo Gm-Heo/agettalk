@@ -394,9 +394,11 @@ Oracle(2026-12-03): `db.tls_required`는 `tcps`가 아닌 연결(평문 `tcp`)�
 - **출발지 거르기:** 두 listener 모두 TLS 전에 출발지를 거르고 출발지별 한도를 둔다(NETWORK.md). 페어링 HTTP는 출발지마다 2번 실패(401) 뒤 `429 rate.limited`로 답한다. 요청마다 세션에 닿기 전에 자리를 잡아(실패 + 처리 중 < 2), 동시에 보낸 요청도 그 이상 세지 않는다.
 - CLI 대응 명령은 아직 없다. GUI와 admin 프로토콜만 쓴다.
 
-## 11. AI CLI 방 (설계 확정, 미구현 — S0)
+## 11. AI CLI 방 (설계 확정, 일부 구현 — S6b)
 
-Status: **설계 확정(2026-12-07), 구현 전.** 기준 문서는 [design/ai-cli-rooms.md](design/ai-cli-rooms.md)이며 아래 번호 §5.4·§6.1~§6.4는 그 문서의 절을 뜻한다. 구조(PC 전용 프로필, profile digest, 방 ACL, approve-v1 challenge, 감사 선기록, `unknown` 결과, 자동 재실행 금지)는 §10(SSH·DB 방)을 그대로 재사용한다. 지금 데몬은 AI 방 명령을 `proto.not_implemented`로 거부한다.
+Status: **설계 확정(2026-12-07), S6b까지 구현.** 기준 문서는 [design/ai-cli-rooms.md](design/ai-cli-rooms.md)이며 아래 번호 §5.4·§6.1~§6.4는 그 문서의 절을 뜻한다. 구조(PC 전용 프로필, profile digest, 방 ACL, approve-v1 challenge, 감사 선기록, `unknown` 결과, 자동 재실행 금지)는 §10(SSH·DB 방)을 그대로 재사용한다.
+
+S6b 현재(`crates/bridge-daemon/src/rooms/live/ai_rooms.rs`): §11.3의 `room.create`(실행 프로필)·`room.ready`·`room.start`·`room.stop`·`message.send`·`message.key`·`room.resize`·`lease.acquire`·`lease.release`·`interaction.input`(`text`만; `optionId`는 S9까지 `proto.not_implemented`)를 받는다. 이벤트는 `seq` 없이 지금 연결된 `view` 기기에만 간다(seq·replay·`history.*`는 S7). `message.output`·`message.delta`는 S8, `interaction.detected`·`approval.*`·`ai.approve`는 S9다. 그때까지의 차이: `message.send` 중복은 §10.1처럼 `proto.duplicate`이고, `room.state`에 `sessionId`가 없으며(대신 `emergency`), `room.create.failed`에는 `roomId`와 `exitCode?`가 더 있고, Bridge 재시작 뒤 복원된 방의 `generation`은 0부터 다시 센다.
 
 ### 11.1 공통
 

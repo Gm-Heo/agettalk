@@ -121,7 +121,8 @@ impl AiRooms {
         self.hub.table().get(room_id).cloned()
     }
 
-    fn handles(&self) -> Vec<AiRoomHandle> {
+    /// Every room in the table (S6b: `room.list`).
+    pub fn handles(&self) -> Vec<AiRoomHandle> {
         self.hub.table().values().cloned().collect()
     }
 

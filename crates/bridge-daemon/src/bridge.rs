@@ -993,6 +993,10 @@ impl Ops {
         // the sessions to `RoomsState::stop_sessions`). The registry already refuses it, so a
         // change that lands later can't bring its keys back.
         self.rooms.device_cut(device_id);
+        // Its AI leases and starts in progress end; the processes keep running (design §4.4).
+        if let Some(ai) = self.ai() {
+            ai.rooms.on_device_revoked(device_id);
+        }
         #[cfg(test)]
         {
             // Released before the hook runs, because the hook may come back here.
@@ -1234,6 +1238,69 @@ impl Ops {
         }
     }
 
+    /// The AI rooms, once the network (and the phone-facing rooms) started.
+    fn ai(&self) -> Option<&Arc<crate::rooms::live::ai_rooms::AiLive>> {
+        self.state.live.get()?.ai.get()
+    }
+
+    /// An execution-profile change in memory, then (S6 required (a)) every AI session of that
+    /// profile ends: a disable, an update, a reapproval or a mark. After the rooms mutex is
+    /// released: the AI rooms read the profiles under it.
+    fn exec_apply(&self, write: crate::rooms::exec::ExecWrite) {
+        let id = write.profile_id().to_owned();
+        self.rooms.exec_apply(write);
+        self.exec_changed(&id);
+    }
+
+    fn exec_changed(&self, id: &str) {
+        if let Some(ai) = self.ai() {
+            ai.rooms.on_profile_changed(id);
+        }
+    }
+
+    /// An AI room's identity check found `reasons` (S6b): the profile needs the PC again, in
+    /// memory at once, then saved with an `execIdentityMismatch` entry; its sessions end.
+    async fn exec_room_mismatch(
+        self: Arc<Self>,
+        id: String,
+        room: String,
+        reasons: Vec<bridge_rooms::exec_profile::ReapprovalReason>,
+    ) {
+        use bridge_storage::exec_profiles::ExecStateRecord;
+        let _order = self.rooms.changes.lock().await;
+        let marked = self.rooms.exec_mark(&id, &reasons);
+        self.exec_changed(&id);
+        let Some((expected, state, saved)) = marked else {
+            // Gone or disabled meanwhile: nothing to mark.
+            return;
+        };
+        debug_assert_eq!(state, ExecStateRecord::NeedsReapproval);
+        let mut detail = format!("profile={id} room={room}");
+        for r in &reasons {
+            detail.push_str(" reason=");
+            detail.push_str(r.as_str());
+        }
+        let note = bridge_storage::AuditNote {
+            at: OffsetDateTime::now_utc(),
+            event: bridge_storage::AuditEvent::ExecIdentityMismatch,
+            device_id: None,
+            detail: Some(detail),
+        };
+        let Ok(_permit) = self.saves.admit(Work::Remote) else {
+            tracing::error!(profile = %id, "an execution profile that needs the PC again was not saved (not admitted); it needs the PC until the next start, which checks again");
+            return;
+        };
+        let call = self
+            .store
+            .set_exec_profile_state(&id, expected, state, saved, note);
+        match self.write(call).await {
+            Ok(()) | Err(StoreError::AnchorBehind(_)) => {}
+            Err(e) => {
+                tracing::error!(profile = %id, error = %e, "an execution profile that needs the PC again was not saved");
+            }
+        }
+    }
+
     /// **Fail closed during the emergency lock:** only a disable or an update that only narrows.
     fn exec_lock_allows(&self, tightening: bool) -> Result<(), crate::rooms::ChangeError> {
         if !tightening && self.state.is_emergency_locked() {
@@ -1305,11 +1372,11 @@ impl Ops {
             Ok(()) if locked_out => Err(unknown_after_lock()),
             Err(StoreError::AnchorBehind(_)) if locked_out => Err(unknown_after_lock()),
             Ok(()) => {
-                self.rooms.exec_apply(write);
+                self.exec_apply(write);
                 done(false)
             }
             Err(StoreError::AnchorBehind(_)) => {
-                self.rooms.exec_apply(write);
+                self.exec_apply(write);
                 done(true)
             }
             Err(e) if e.nothing_written() => Err(ChangeError::NotSaved(e.to_string())),
@@ -1317,7 +1384,7 @@ impl Ops {
                 // A disable or a narrowing may be on disk: keep it in effect. A new or loosened
                 // profile stays out until a restart shows what was saved.
                 if write.tightening {
-                    self.rooms.exec_apply(write);
+                    self.exec_apply(write);
                 }
                 tracing::error!(error = %e, "it is unknown whether an execution profile change was saved");
                 Err(ChangeError::SaveUnknown(e.to_string()))
@@ -1355,7 +1422,10 @@ impl Ops {
         if self.rooms.exec_digest(&id) != Some(checked) {
             return Err(ChangeError::Busy);
         }
-        let Some((expected, state, saved)) = self.rooms.exec_mark(&id, &reasons) else {
+        let marked = self.rooms.exec_mark(&id, &reasons);
+        // S6 required (a): its AI sessions end.
+        self.exec_changed(&id);
+        let Some((expected, state, saved)) = marked else {
             return Err(ChangeError::NotFound);
         };
         debug_assert_eq!(state, ExecStateRecord::NeedsReapproval);
@@ -1560,6 +1630,10 @@ impl Ops {
         let connections_cut = cut.cut();
         // Every approval challenge is void, and every remote session ends (S5-2).
         self.rooms.emergency_locked();
+        // AI rooms: input refused, queues and leases gone; the CLIs keep running (T54).
+        if let Some(ai) = self.ai() {
+            ai.rooms.on_emergency_lock();
+        }
         if let Some(save) = save {
             self.spawn_lock_save(save);
         }
@@ -1625,6 +1699,9 @@ impl Ops {
         let (mut on_disk, result) = self.write_emergency(false).await;
         // Compares and clears in one step: a newer lock may have arrived during the write.
         if result.is_ok() && self.saves.lift_lock(expected) {
+            if let Some(ai) = self.ai() {
+                ai.rooms.on_emergency_cleared();
+            }
             return UnlockOutcome::Unlocked;
         }
         let mut error = result.clone().err();
@@ -1910,13 +1987,19 @@ impl Ops {
                     (false, true)
                 }
             };
-        let steps: [&dyn Fn(); 5] = [
+        let steps: [&dyn Fn(); 6] = [
             &|| self.hooks.sync(HookPoint::AfterDrain),
             &|| self.network.cancel(),
             &|| self.saves.stop_connections(),
             &|| self.stop_pairing_now(),
             // Remote SSH/DB sessions end with the bridge (`session.ended` `shutdown`).
             &|| self.rooms.shutdown_sessions(),
+            // So do the AI rooms' processes (`session.ended` `bridge_restart`); nothing starts.
+            &|| {
+                if let Some(ai) = self.ai() {
+                    ai.rooms.on_bridge_shutdown();
+                }
+            },
         ];
         for step in steps {
             if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
@@ -2190,6 +2273,25 @@ impl crate::rooms::live::Backend for LiveBackend {
             .upgrade()
             .is_none_or(|ops| ops.state.is_emergency_locked())
     }
+
+    fn device_name(&self, device_id: &str) -> Option<String> {
+        let ops = self.0.upgrade()?;
+        ops.state.registry.get(device_id).map(|d| d.name)
+    }
+
+    fn exec_mismatch(
+        &self,
+        profile_id: String,
+        room_id: String,
+        reasons: Vec<bridge_rooms::exec_profile::ReapprovalReason>,
+    ) -> crate::rooms::live::BoxFut<()> {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            if let Some(ops) = ops {
+                ops.exec_room_mismatch(profile_id, room_id, reasons).await;
+            }
+        })
+    }
 }
 
 /// Start `fut` now, and run it to completion even if the returned future is dropped. A panic
@@ -2327,7 +2429,8 @@ impl Bridge {
         };
         let identity: Arc<BridgeIdentity> = Arc::new(loaded.identity);
         // The persisted lock is in place before any connection can be accepted. Device ids are
-        // unique: they are the key of the verified store.
+        // unique: they are the key of the verified store. Stored AI rooms are only loaded here;
+        // `start_network` brings them back `interrupted` (nothing runs).
         let rooms =
             crate::rooms::RoomsState::load(loaded.rooms, &loaded.devices, &identity.bridge_id)
                 .with_exec_profiles(loaded.exec_profiles);
@@ -2505,7 +2608,15 @@ impl PreparedBridge {
             Arc::new(LiveBackend(Arc::downgrade(&ops))),
             host_keys,
         );
-        let _ = ops.state.live.set(live);
+        let _ = ops.state.live.set(live.clone());
+        // AI rooms (S6b): stored ones come back `interrupted`, none starts by itself. After the
+        // line above, so that a lock or revocation from now on reaches them through the hooks;
+        // a lock from before is read by `enable_ai` itself.
+        live.enable_ai(
+            Arc::new(crate::rooms::ai::PtyLauncher),
+            Arc::new(bridge_rooms::clock::SystemClock),
+            crate::rooms::ai::bridge_environment(),
+        );
         Ok(BridgeHandle { ops, owner: true })
     }
 }
@@ -3358,6 +3469,9 @@ impl Drop for BridgeHandle {
         self.ops.network.cancel();
         self.ops.saves.stop_connections();
         self.ops.rooms.shutdown_sessions();
+        if let Some(ai) = self.ops.ai() {
+            ai.rooms.on_bridge_shutdown();
+        }
     }
 }
 

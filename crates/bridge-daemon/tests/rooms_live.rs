@@ -201,6 +201,13 @@ async fn ws(h: &BridgeHandle, p: &Phone) -> Ws {
             .unwrap()
             .contains(&json!("rooms.v1"))
     );
+    // S6b: AI rooms are served by every bridge.
+    assert!(
+        hello["payload"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("ai.v1"))
+    );
     ws
 }
 
@@ -1395,4 +1402,55 @@ async fn room_delete_is_for_its_creator_only_and_ends_its_session() {
     }));
     drop((wa, wb));
     h.shutdown().await;
+}
+
+/// S6b over the real WebSocket (`hello` announcing `ai.v1` is checked in [`ws`]): an AI command is checked like every
+/// other (a repeated `clientRequestId` is a duplicate before anything runs); envelope and payload
+/// `roomId` must agree; an unknown room looks like a room without the right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_commands_are_checked_on_the_websocket() {
+    let h = start().await;
+    let p = phone(&h).await;
+    let mut ws = ws(&h, &p).await;
+    let raw = |kind: &str, crid: &str, room: Option<&str>, payload: Value| {
+        let mut f = json!({"protocolVersion":1,"eventId":uuid::Uuid::new_v4().to_string(),
+            "type":kind,"clientRequestId":crid,"payload":payload});
+        if let Some(r) = room {
+            f["roomId"] = json!(r);
+        }
+        Message::Text(f.to_string().into())
+    };
+    let room = "room-0123456789abcdef0123456789abcdef";
+    ws.send(raw(
+        "message.send",
+        "c-1",
+        None,
+        json!({"roomId": room, "text": "x"}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(error_for(&mut ws, "c-1").await, "perm.denied");
+    ws.send(raw(
+        "message.send",
+        "c-1",
+        None,
+        json!({"roomId": room, "text": "x"}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(error_for(&mut ws, "c-1").await, "proto.duplicate");
+    ws.send(raw(
+        "room.stop",
+        "c-2",
+        Some("room-ffffffffffffffffffffffffffffffff"),
+        json!({"roomId": room}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(error_for(&mut ws, "c-2").await, "proto.invalid");
+    within_shutdown(&h).await;
+}
+
+async fn within_shutdown(h: &BridgeHandle) {
+    tokio::time::timeout(LIMIT, h.shutdown()).await.unwrap();
 }

@@ -120,10 +120,101 @@ impl std::fmt::Debug for RoomFrame {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// `message.send` (PROTOCOL §11.3). `roomId` may be in the envelope, the payload or both (then
+/// they must be equal). `secret`: the text is neither logged nor echoed (`message.user` is
+/// `redacted`). `Debug` shows only the text's length.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MessageSend {
+    #[serde(default)]
+    pub room_id: Option<String>,
     pub text: String,
+    #[serde(default)]
+    pub secret: bool,
+}
+
+impl std::fmt::Debug for MessageSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MessageSend")
+            .field("room_id", &self.room_id)
+            .field("text_len", &self.text.len())
+            .field("secret", &self.secret)
+            .finish()
+    }
+}
+
+/// `lease.acquire {roomId?, takeover?}` (PROTOCOL §11.3).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct LeaseAcquire {
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub takeover: bool,
+}
+
+/// `lease.release {roomId?}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct LeaseRelease {
+    #[serde(default)]
+    pub room_id: Option<String>,
+}
+
+/// `room.ready {roomId, generation}` (AI rooms, `readiness: user_confirm`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RoomReady {
+    pub room_id: String,
+    pub generation: u32,
+}
+
+/// `room.start {roomId, resume}` (AI rooms): an explicit restart, never automatic.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RoomStart {
+    pub room_id: String,
+    pub resume: bool,
+}
+
+/// `room.stop {roomId}` (AI rooms).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RoomStop {
+    pub room_id: String,
+}
+
+/// Longest key name of `message.key` (the server's table has short names only).
+pub const MAX_KEY_NAME_BYTES: usize = 16;
+
+/// `message.key {roomId, key}` (AI rooms). Only a name of the server's fixed table is accepted
+/// later; here only its form is checked.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MessageKey {
+    pub room_id: String,
+    pub key: String,
+}
+
+/// `room.resize {roomId, rows, cols}` (AI rooms; the range is checked by the room).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RoomResize {
+    pub room_id: String,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+/// `room.create` of an AI room (PROTOCOL §11.1): a profile, a name, a folder **by index**. No
+/// `strict`, and no path, argument, environment or folder field: any other field is refused.
+/// Decoded by the daemon from a `room.create` [`RoomFrame`] whose profile is an execution profile.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AiRoomCreate {
+    pub profile_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub cwd_index: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -140,6 +231,9 @@ pub struct ApprovalResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct InteractionInput {
+    /// Optional; must equal the envelope's `roomId` when both are given.
+    #[serde(default)]
+    pub room_id: Option<String>,
     pub interaction_id: String,
     #[serde(default)]
     pub option_id: Option<String>,
@@ -169,15 +263,38 @@ pub enum ClientCommand {
     /// An SSH/DB room command (PROTOCOL §10.2), decoded later by `bridge-rooms`.
     Room(RoomFrame),
     MessageSend(MessageSend),
-    LeaseAcquire,
-    LeaseRelease,
+    LeaseAcquire(LeaseAcquire),
+    LeaseRelease(LeaseRelease),
     ApprovalResponse(ApprovalResponse),
     InteractionInput(InteractionInput),
     ControlChallengeRequest(ControlChallengeRequest),
     ControlSigned(ControlSigned),
+    // AI rooms (PROTOCOL §11.3).
+    RoomReady(RoomReady),
+    RoomStart(RoomStart),
+    RoomStop(RoomStop),
+    MessageKey(MessageKey),
+    RoomResize(RoomResize),
 }
 
 impl ClientCommand {
+    /// The `roomId` named in the payload of an AI room command, if the type carries one. The
+    /// daemon compares it with the envelope's (PROTOCOL §11.1).
+    pub fn payload_room_id(&self) -> Option<&str> {
+        match self {
+            ClientCommand::MessageSend(m) => m.room_id.as_deref(),
+            ClientCommand::LeaseAcquire(l) => l.room_id.as_deref(),
+            ClientCommand::LeaseRelease(l) => l.room_id.as_deref(),
+            ClientCommand::InteractionInput(i) => i.room_id.as_deref(),
+            ClientCommand::RoomReady(r) => Some(&r.room_id),
+            ClientCommand::RoomStart(r) => Some(&r.room_id),
+            ClientCommand::RoomStop(r) => Some(&r.room_id),
+            ClientCommand::MessageKey(k) => Some(&k.room_id),
+            ClientCommand::RoomResize(r) => Some(&r.room_id),
+            _ => None,
+        }
+    }
+
     /// Device id claimed inside the payload, if the command type carries one.
     pub fn payload_device_claim(&self) -> Option<&str> {
         match self {

@@ -9,7 +9,9 @@ use crate::limits::{
 };
 use crate::messages::{
     ApprovalResponse, ClientCommand, ClientEnvelope, ControlChallengeRequest, ControlSigned, Empty,
-    InteractionInput, MessageSend, ParsedCommand, ROOM_COMMAND_TYPES, RoomFrame, SyncRequest,
+    InteractionInput, LeaseAcquire, LeaseRelease, MAX_KEY_NAME_BYTES, MessageKey, MessageSend,
+    ParsedCommand, ROOM_COMMAND_TYPES, RoomFrame, RoomReady, RoomResize, RoomStart, RoomStop,
+    SyncRequest,
 };
 
 const fn invalid(detail: &'static str) -> ProtocolError {
@@ -139,16 +141,50 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
         },
         "message.send" => {
             let p: MessageSend = payload(env.payload)?;
+            check_opt_id(&p.room_id)?;
             check_text(&p.text)?;
             ClientCommand::MessageSend(p)
         }
         "lease.acquire" => {
-            payload::<Empty>(env.payload)?;
-            ClientCommand::LeaseAcquire
+            let p: LeaseAcquire = payload(env.payload)?;
+            check_opt_id(&p.room_id)?;
+            ClientCommand::LeaseAcquire(p)
         }
         "lease.release" => {
-            payload::<Empty>(env.payload)?;
-            ClientCommand::LeaseRelease
+            let p: LeaseRelease = payload(env.payload)?;
+            check_opt_id(&p.room_id)?;
+            ClientCommand::LeaseRelease(p)
+        }
+        "room.ready" => {
+            let p: RoomReady = payload(env.payload)?;
+            check_id(&p.room_id)?;
+            ClientCommand::RoomReady(p)
+        }
+        "room.start" => {
+            let p: RoomStart = payload(env.payload)?;
+            check_id(&p.room_id)?;
+            ClientCommand::RoomStart(p)
+        }
+        "room.stop" => {
+            let p: RoomStop = payload(env.payload)?;
+            check_id(&p.room_id)?;
+            ClientCommand::RoomStop(p)
+        }
+        "message.key" => {
+            let p: MessageKey = payload(env.payload)?;
+            check_id(&p.room_id)?;
+            if p.key.is_empty()
+                || p.key.len() > MAX_KEY_NAME_BYTES
+                || !p.key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            {
+                return Err(invalid("key name"));
+            }
+            ClientCommand::MessageKey(p)
+        }
+        "room.resize" => {
+            let p: RoomResize = payload(env.payload)?;
+            check_id(&p.room_id)?;
+            ClientCommand::RoomResize(p)
         }
         "approval.response" => {
             let p: ApprovalResponse = payload(env.payload)?;
@@ -160,6 +196,7 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
         }
         "interaction.input" => {
             let p: InteractionInput = payload(env.payload)?;
+            check_opt_id(&p.room_id)?;
             check_id(&p.interaction_id)?;
             match (&p.option_id, &p.text) {
                 (Some(o), None) => check_id(o)?,
@@ -382,6 +419,74 @@ mod tests {
         assert!(parse_client_frame(&frame(both)).is_err());
         let none = base("interaction.input", json!({"interactionId":"i"}));
         assert!(parse_client_frame(&frame(none)).is_err());
+    }
+
+    /// AI room commands (PROTOCOL §11.3): strict payloads, the payload `roomId` is surfaced for
+    /// the daemon's envelope check, and unknown fields (a smuggled path) are refused.
+    #[test]
+    fn ai_room_commands_are_strict() {
+        let ok = |kind: &str, p: Value| parse_client_frame(&frame(base(kind, p))).unwrap();
+        let bad = |kind: &str, p: Value| parse_client_frame(&frame(base(kind, p))).unwrap_err();
+
+        let p = ok(
+            "message.send",
+            json!({"roomId":"r-1","text":"hi","secret":true}),
+        );
+        let ClientCommand::MessageSend(m) = &p.command else {
+            panic!()
+        };
+        assert!(m.secret);
+        assert_eq!(p.command.payload_room_id(), Some("r-1"));
+        // The text never shows in `Debug`.
+        assert!(!format!("{:?}", p.command).contains("hi\""));
+        let p = ok("message.send", json!({"text":"hi"}));
+        assert_eq!(p.command.payload_room_id(), None);
+        assert_eq!(
+            bad("message.send", json!({"text":"hi","cwd":"C:\\"})).code,
+            ErrorCode::ProtoInvalid
+        );
+        assert_eq!(
+            bad("message.send", json!({"text":"hi","roomId":"r\u{1b}"})).code,
+            ErrorCode::ProtoInvalid
+        );
+
+        let p = ok("lease.acquire", json!({"roomId":"r-1","takeover":true}));
+        assert!(matches!(
+            p.command,
+            ClientCommand::LeaseAcquire(LeaseAcquire { takeover: true, .. })
+        ));
+        ok("lease.acquire", json!({}));
+        ok("lease.release", json!({"roomId":"r-1"}));
+        assert!(
+            parse_client_frame(&frame(base("lease.release", json!({"takeover":true})))).is_err()
+        );
+
+        let p = ok("room.ready", json!({"roomId":"r-1","generation":3}));
+        assert_eq!(p.command.payload_room_id(), Some("r-1"));
+        bad("room.ready", json!({"roomId":"r-1"}));
+        ok("room.start", json!({"roomId":"r-1","resume":false}));
+        bad("room.start", json!({"roomId":"r-1"}));
+        bad(
+            "room.start",
+            json!({"roomId":"r-1","resume":false,"args":["--x"]}),
+        );
+        ok("room.stop", json!({"roomId":"r-1"}));
+        bad("room.stop", json!({}));
+        ok("message.key", json!({"roomId":"r-1","key":"ctrl_c"}));
+        for key in ["", "ESC", "\u{1b}", "a-b", "abcdefghijklmnopq"] {
+            bad("message.key", json!({"roomId":"r-1","key":key}));
+        }
+        ok("room.resize", json!({"roomId":"r-1","rows":40,"cols":100}));
+        bad("room.resize", json!({"roomId":"r-1","rows":-1,"cols":100}));
+        bad(
+            "room.resize",
+            json!({"roomId":"r-1","rows":70000,"cols":100}),
+        );
+        let p = ok(
+            "interaction.input",
+            json!({"roomId":"r-1","interactionId":"i","text":"y"}),
+        );
+        assert_eq!(p.command.payload_room_id(), Some("r-1"));
     }
 
     #[test]

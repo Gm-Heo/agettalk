@@ -356,8 +356,8 @@ async fn ws_session(
             "protocolVersion": PROTOCOL_VERSION,
             "sequence": state.sequence.load(std::sync::atomic::Ordering::SeqCst),
             "permissions": rec.permissions,
-            // PROTOCOL §10.1: the SSH/DB room protocol is served.
-            "capabilities": bridge_rooms::wire::CAPABILITIES,
+            // PROTOCOL §10.1: the SSH/DB room protocol is served; §11.1: `ai.v1` with AI rooms.
+            "capabilities": capabilities(state),
         }),
     );
     // Room events for this device (outputs, results, challenges, session ends). Registered
@@ -534,7 +534,37 @@ fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -
             Some(live) => Outcome::Reply(live.room_list(&rec, &crid_val)),
             None => Outcome::Reply(event("room.list.result", crid, json!({"rooms": []}))),
         },
+        // AI rooms (PROTOCOL §11.3): the room ACL and the envelope/payload `roomId` are checked
+        // there (`rooms/live/ai_rooms.rs`).
+        command @ (ClientCommand::MessageSend(_)
+        | ClientCommand::MessageKey(_)
+        | ClientCommand::RoomResize(_)
+        | ClientCommand::RoomReady(_)
+        | ClientCommand::RoomStart(_)
+        | ClientCommand::RoomStop(_)
+        | ClientCommand::LeaseAcquire(_)
+        | ClientCommand::LeaseRelease(_)
+        | ClientCommand::InteractionInput(_)) => {
+            let reply = state.live.get().and_then(|live| {
+                live.ai_command(&rec, bytes, command, cmd.room_id.as_deref(), &crid_val)
+            });
+            Outcome::Reply(reply.unwrap_or_else(|| {
+                error_event(
+                    ErrorCode::ProtoNotImplemented,
+                    "not enabled in this build",
+                    crid,
+                )
+            }))
+        }
         _ => Outcome::Reply(dispatch(state, &rec, cmd, now)),
+    }
+}
+
+/// `hello.capabilities` (PROTOCOL §10.1, §11.1).
+fn capabilities(state: &BridgeState) -> Vec<&'static str> {
+    match state.live.get() {
+        Some(live) => live.capabilities(),
+        None => bridge_rooms::wire::CAPABILITIES.to_vec(),
     }
 }
 
@@ -590,12 +620,17 @@ fn dispatch(
                 Err(e) => error_event(e.code(), "approval rejected", crid),
             }
         }
-        // Remote execution / room control stays disabled until G2 (authorization) and G3
-        // (input/approval) gates pass.
+        // Handled in `handle_text` (AI rooms).
         ClientCommand::MessageSend(_)
-        | ClientCommand::LeaseAcquire
-        | ClientCommand::LeaseRelease
+        | ClientCommand::LeaseAcquire(_)
+        | ClientCommand::LeaseRelease(_)
         | ClientCommand::InteractionInput(_)
+        | ClientCommand::RoomReady(_)
+        | ClientCommand::RoomStart(_)
+        | ClientCommand::RoomStop(_)
+        | ClientCommand::MessageKey(_)
+        | ClientCommand::RoomResize(_)
+        // Remote control stays disabled.
         | ClientCommand::ControlChallengeRequest(_)
         | ClientCommand::ControlSigned(_) => error_event(
             ErrorCode::ProtoNotImplemented,
