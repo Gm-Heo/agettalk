@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use bridge_pty::{PtyError, PtyEvent, PtySession, SpawnSpec, TerminalConverter};
+use bridge_pty::{PtyError, PtyEvent, PtySession, SpawnOptions, SpawnSpec, TerminalConverter};
 use tokio::sync::mpsc::Receiver;
 
 fn fixture() -> PathBuf {
@@ -16,7 +16,7 @@ fn spec(exe: PathBuf, args: &[&str]) -> SpawnSpec {
         executable: exe,
         args: args.iter().map(|s| s.into()).collect(),
         cwd: None,
-        env: vec![],
+        env: bridge_pty::base_environment(),
         rows: 30,
         cols: 120,
     }
@@ -197,4 +197,181 @@ async fn drop_kills_child() {
     // `echo-stdin` would wait for input forever; it only exits if the drop killed it.
     let (_, ok) = pump(&mut rx, &mut conv, None).await.unwrap();
     assert!(!ok);
+}
+
+/// What the converter shows for `args`, until the child exits.
+async fn run_fixture(spec: SpawnSpec) -> String {
+    let (_s, mut rx) = PtySession::spawn(spec, 16).unwrap();
+    let mut conv = TerminalConverter::new(30, 400);
+    pump(&mut rx, &mut conv, None).await.unwrap();
+    conv.snapshot_text()
+}
+
+fn spec400(args: &[&str]) -> SpawnSpec {
+    SpawnSpec {
+        cols: 400,
+        ..spec(fixture(), args)
+    }
+}
+
+/// SEC-PROF-09 (N3): the child sees the declared environment and nothing of the Bridge's own.
+#[tokio::test]
+async fn sec_prof_09_child_environment_is_only_what_is_declared() {
+    // Set in this process by cargo, so it is surely "in the Bridge's environment".
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+    let mut s = spec400(&["env-names"]);
+    s.env = vec![
+        ("FOO".into(), "bar".into()),
+        ("TERM".into(), "xterm-256color".into()),
+    ];
+    if cfg!(windows) {
+        // Without it a Windows process may not start at all.
+        s.env.push((
+            "SystemRoot".into(),
+            std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
+        ));
+    }
+    let text = run_fixture(s).await;
+    let mut names: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("E:"))
+        .map(|l| l.split('=').next().unwrap())
+        .collect();
+    assert!(text.contains("env-done"), "{text:?}");
+    assert!(text.contains("E:FOO=bar"), "{text:?}");
+    assert!(text.contains("E:TERM=xterm-256color"), "{text:?}");
+    names.retain(|n| !["FOO", "TERM"].contains(n));
+    // Unix: portable-pty always sets SHELL. Windows: SystemRoot is the one declared above.
+    let allowed: &[&str] = if cfg!(windows) {
+        &["SystemRoot"]
+    } else {
+        &["SHELL"]
+    };
+    assert!(names.iter().all(|n| allowed.contains(n)), "{names:?}");
+    assert!(
+        !text.contains("CARGO_MANIFEST_DIR") && !text.contains("AGETTALK_"),
+        "{text:?}"
+    );
+}
+
+/// SEC-PROF-09: an empty declaration means an empty environment, not the Bridge's.
+#[tokio::test]
+async fn sec_prof_09_empty_declaration_inherits_nothing() {
+    if cfg!(windows) {
+        // The fixture still needs to start; see the test above for the Windows case.
+        return;
+    }
+    let mut s = spec400(&["env-names"]);
+    s.env = vec![];
+    let text = run_fixture(s).await;
+    assert!(
+        !text.contains("CARGO_MANIFEST_DIR") && !text.contains("PATH="),
+        "{text:?}"
+    );
+}
+
+/// The Bridge's internal names are never passed on, even when a caller asks for them.
+#[test]
+fn bridge_internal_names_are_refused() {
+    for name in ["AGETTALK_TOKEN", "agettalk_x", "BAD=NAME", ""] {
+        let mut s = spec(fixture(), &["env-names"]);
+        s.env.push((name.into(), "x".into()));
+        assert!(
+            matches!(PtySession::spawn(s, 4), Err(PtyError::Env(_))),
+            "{name:?}"
+        );
+    }
+}
+
+/// SEC-PROF-10 (N1): a missing directory, or a file, is a failure and never the home directory.
+#[test]
+fn sec_prof_10_missing_cwd_is_refused() {
+    let missing = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-such-dir-for-pty");
+    let mut s = spec(fixture(), &["cwd"]);
+    s.cwd = Some(missing);
+    assert!(matches!(PtySession::spawn(s, 4), Err(PtyError::Cwd(_))));
+    let mut s = spec(fixture(), &["cwd"]);
+    s.cwd = Some(fixture());
+    assert!(matches!(PtySession::spawn(s, 4), Err(PtyError::Cwd(_))));
+}
+
+#[tokio::test]
+async fn an_existing_cwd_is_used() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut s = spec400(&["cwd"]);
+    s.cwd = Some(dir.clone());
+    let text = run_fixture(s).await;
+    assert!(text.contains("cwd-done"), "{text:?}");
+    let line = text
+        .lines()
+        .find_map(|l| l.strip_prefix("CWD:"))
+        .unwrap_or_default();
+    assert!(
+        std::fs::canonicalize(line).ok() == std::fs::canonicalize(&dir).ok(),
+        "{line:?} vs {dir:?}"
+    );
+}
+
+// On Windows `identity` is the only field, so the struct update has no effect there.
+#[allow(clippy::needless_update)]
+fn options_with(check: bridge_pty::IdentityCheck) -> SpawnOptions {
+    SpawnOptions {
+        identity: Some(check),
+        ..SpawnOptions::default()
+    }
+}
+
+/// SEC-PROF-04: a failed identity check ends the child at once and no session (so no input) is
+/// handed out. The child would write a marker file after 1.5 s; the kill means it never does.
+#[test]
+fn sec_prof_04_failed_identity_kills_the_child() {
+    let marker = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pty-identity-marker");
+    let _ = std::fs::remove_file(&marker);
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let (c, p) = (calls.clone(), seen_pid.clone());
+    let marker_arg = marker.to_string_lossy().into_owned();
+    let r = PtySession::spawn_with(
+        spec(fixture(), &["mark-later", &marker_arg]),
+        4,
+        options_with(Box::new(move |pid| {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            p.store(pid, std::sync::atomic::Ordering::SeqCst);
+            Err("image path differs".into())
+        })),
+    );
+    match r {
+        Err(PtyError::Identity(why)) => assert!(why.contains("image path differs"), "{why}"),
+        Err(e) => panic!("wrong error: {e}"),
+        Ok(_) => panic!("a session was handed out"),
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(seen_pid.load(std::sync::atomic::Ordering::SeqCst) > 1);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!marker.exists(), "the child was not killed");
+}
+
+/// The same child, when the check passes, runs and gets the process id the session reports.
+#[tokio::test]
+async fn passing_identity_check_runs_the_child() {
+    let seen_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let p = seen_pid.clone();
+    let (s, mut rx) = PtySession::spawn_with(
+        spec(fixture(), &["echo-stdin"]),
+        16,
+        options_with(Box::new(move |pid| {
+            p.store(pid, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })),
+    )
+    .unwrap();
+    assert_eq!(
+        Some(seen_pid.load(std::sync::atomic::Ordering::SeqCst)),
+        s.pid()
+    );
+    let mut conv = TerminalConverter::new(30, 120);
+    assert!(pump(&mut rx, &mut conv, Some("ready")).await.is_none());
+    s.write_input(b"quit\r").unwrap();
+    let (_, ok) = pump(&mut rx, &mut conv, None).await.unwrap();
+    assert!(ok);
 }

@@ -4,6 +4,9 @@
 //! `echo-stdin`       print `ready`, then echo each stdin line as `got:<line>`; exit on `quit`.
 //! `dsr-flood`        print 2000 cursor position requests (ESC[6n), then act like `echo-stdin`.
 //! `osc52`            print an OSC 52 clipboard write and a fake protocol JSON line, exit 0.
+//! `env-names`        print `E:<NAME>=<value, 40 chars at most>` for every environment variable, sorted.
+//! `cwd`              print `CWD:<current directory>`.
+//! `mark-later <path>` write the file `<path>` after 1.5 s (a killed child never does), exit 0.
 
 use std::io::{BufRead, Write};
 
@@ -84,6 +87,33 @@ fn main() {
                 out,
                 r#"{{"type":"approval.request","verificationLevel":"verified"}}"#
             );
+        }
+        Some("env-names") => {
+            let mut vars: Vec<(String, String)> = std::env::vars_os()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect();
+            vars.sort();
+            for (k, v) in vars {
+                let v: String = v.chars().take(40).collect();
+                let _ = writeln!(out, "E:{k}={v}");
+            }
+            let _ = writeln!(out, "env-done");
+        }
+        Some("cwd") => {
+            let dir = std::env::current_dir().map(|d| d.display().to_string());
+            let _ = writeln!(out, "CWD:{}", dir.unwrap_or_else(|e| format!("error {e}")));
+            let _ = writeln!(out, "cwd-done");
+        }
+        Some("mark-later") => {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            if let Some(path) = args.get(1) {
+                let _ = std::fs::write(path, b"x");
+            }
         }
         _ => std::process::exit(2),
     }

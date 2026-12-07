@@ -27,7 +27,9 @@
 
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -56,6 +58,52 @@ const LIMIT_AFTER_EXIT: Duration = Duration::from_secs(10);
 /// ... or after this many bytes since then. A terminal buffers far less than this, so only a
 /// process left behind that keeps writing reaches it.
 const BYTES_AFTER_EXIT: usize = 1 << 20;
+
+/// The working directory for a child that is to start in the open directory `dir`, and the
+/// descriptor that must stay open until the spawn is over (a duplicate of `dir`, numbered 3 or
+/// higher so that the child's stdio setup cannot overwrite it).
+///
+/// Neither OS lets portable-pty run `fchdir` in the child, so the path that is handed over names
+/// the descriptor and not a place in the tree:
+///
+/// - Linux: `/proc/self/fd/<n>`. std changes directory in the child before `exec`, so `self` is
+///   the child and `<n>` is the descriptor it inherited. Without `/proc` the spawn fails.
+/// - macOS: there is no such name. `path` is required and must be the same directory as `dir`
+///   (device and inode), and the child changes to it by that path; a swap between this check and
+///   the `chdir` is caught only by the caller's check of the child's cwd after the spawn
+///   (docs/design/ai-cli-rooms.md 3.5 step 5).
+pub(super) fn cwd_for_dir(
+    dir: &OwnedFd,
+    path: Option<&Path>,
+) -> Result<(PathBuf, OwnedFd), PtyError> {
+    let keep = dir
+        .try_clone()
+        .map_err(|e| PtyError::Cwd(format!("cannot duplicate the directory handle: {e}")))?;
+    let file = File::from(keep);
+    let meta = file
+        .metadata()
+        .map_err(|e| PtyError::Cwd(format!("cannot examine the directory handle: {e}")))?;
+    if !meta.is_dir() {
+        return Err(PtyError::Cwd("the handle is not a directory".into()));
+    }
+    let keep = OwnedFd::from(file);
+    if cfg!(target_os = "linux") {
+        // `path` is not used: the descriptor is the directory.
+        let _ = path;
+        return Ok((
+            PathBuf::from(format!("/proc/self/fd/{}", keep.as_raw_fd())),
+            keep,
+        ));
+    }
+    let path = path.ok_or_else(|| PtyError::Cwd("a path is needed with the handle".into()))?;
+    let by_path = std::fs::metadata(path).map_err(|e| PtyError::Cwd(e.to_string()))?;
+    if by_path.dev() != meta.dev() || by_path.ino() != meta.ino() {
+        return Err(PtyError::Cwd(
+            "the path is not the directory that is open".into(),
+        ));
+    }
+    Ok((path.to_path_buf(), keep))
+}
 
 /// Waits for the child and sends the signals of [`super::PtySession::kill`] (module text).
 pub(super) fn wait(

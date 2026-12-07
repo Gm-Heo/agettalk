@@ -84,16 +84,28 @@ fn utf8_locale() -> &'static str {
 }
 
 fn spec(sh: &Shell, args: &[&str]) -> SpawnSpec {
+    // The whole environment of the child: the base list (PATH, HOME, ...) with the test's own
+    // values on top of it.
+    let extra: [(&str, &str); 4] = [
+        ("TERM", "xterm-256color"),
+        ("LC_ALL", utf8_locale()),
+        ("PS1", "$ "),
+        ("HISTFILE", "/dev/null"),
+    ];
+    let mut env: Vec<(OsString, OsString)> = bridge_pty::base_environment()
+        .into_iter()
+        .filter(|(k, _)| !extra.iter().any(|(n, _)| k.to_str() == Some(*n)))
+        .collect();
+    env.extend(
+        extra
+            .iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+    );
     SpawnSpec {
         executable: sh.path.clone(),
         args: args.iter().map(OsString::from).collect(),
         cwd: None,
-        env: vec![
-            ("TERM".into(), "xterm-256color".into()),
-            ("LC_ALL".into(), utf8_locale().into()),
-            ("PS1".into(), "$ ".into()),
-            ("HISTFILE".into(), "/dev/null".into()),
-        ],
+        env,
         rows: ROWS,
         cols: COLS,
     }

@@ -1,8 +1,8 @@
 //! PTY session: direct spawn, dedicated reader thread, bounded channel, input lock on exit.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,6 +19,12 @@ mod unix;
 pub enum PtyError {
     #[error("executable must be an absolute path")]
     NotAbsolute,
+    #[error("working directory is not usable: {0}")]
+    Cwd(String),
+    #[error("environment is not usable: {0}")]
+    Env(String),
+    #[error("the process was not the expected one: {0}")]
+    Identity(String),
     #[error("failed to open pty: {0}")]
     Open(String),
     #[error("failed to spawn: {0}")]
@@ -35,10 +41,40 @@ pub enum PtyError {
 pub struct SpawnSpec {
     pub executable: PathBuf,
     pub args: Vec<OsString>,
+    /// The working directory. It must exist and be a directory, or the spawn is refused: there is
+    /// no fallback to the home directory (N1). `None` leaves the choice to portable-pty (the home
+    /// directory), for callers that do not care.
     pub cwd: Option<PathBuf>,
+    /// The **whole** environment of the child, as `(name, value)`. Nothing is inherited from the
+    /// Bridge (N3): start from [`crate::env::base_environment`] and add what a profile declares.
+    /// Names that start with `AGETTALK_`, are empty, or contain `=` or NUL are refused. Unix only:
+    /// portable-pty always sets `SHELL` (the given one if executable, else the account's).
     pub env: Vec<(OsString, OsString)>,
     pub rows: u16,
     pub cols: u16,
+}
+
+/// Why the identity check refused the process.
+pub type IdentityError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Called once with the process id right after the spawn, before a single byte is written to the
+/// child (S3, docs/design/ai-cli-rooms.md 3.5 step 5). An `Err` kills the child at once. The
+/// check itself (image path, file id, cwd) lives in the caller; this crate does not depend on it.
+pub type IdentityCheck = Box<dyn FnOnce(u32) -> Result<(), IdentityError> + Send>;
+
+/// What a spawn needs besides [`SpawnSpec`].
+#[derive(Default)]
+pub struct SpawnOptions {
+    /// Linux and macOS: an open directory to start in (`O_DIRECTORY`), instead of a path that
+    /// would be looked up again. On Linux the child reaches it through `/proc/self/fd/<n>`, so
+    /// the directory is the one that is open, not whatever the path names by then (the `chdir`
+    /// happens in the child before `exec`). On macOS there is no such name: `SpawnSpec::cwd` must
+    /// also be given and must be the same directory (device and inode), and the caller's check
+    /// after the spawn is what catches a swap in between. See `unix::cwd_for_dir`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub cwd_dir: Option<std::os::fd::OwnedFd>,
+    /// The identity check (see [`IdentityCheck`]).
+    pub identity: Option<IdentityCheck>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +189,45 @@ impl StartupDsrGate {
     }
 }
 
+/// The directory must exist and be one. No fallback: portable-pty would start in the home
+/// directory instead (N1).
+fn check_cwd(cwd: Option<&Path>) -> Result<Option<PathBuf>, PtyError> {
+    match cwd {
+        None => Ok(None),
+        Some(p) => match std::fs::metadata(p) {
+            Ok(m) if m.is_dir() => Ok(Some(p.to_path_buf())),
+            Ok(_) => Err(PtyError::Cwd("not a directory".into())),
+            Err(e) => Err(PtyError::Cwd(e.to_string())),
+        },
+    }
+}
+
+fn check_env(env: &[(OsString, OsString)]) -> Result<(), PtyError> {
+    for (k, v) in env {
+        let bad = |s: &OsStr| s.to_string_lossy().contains('\0');
+        if k.is_empty() || k.to_string_lossy().contains('=') || bad(k) || bad(v) {
+            return Err(PtyError::Env("bad name or value".into()));
+        }
+        if crate::env::is_internal(k) {
+            return Err(PtyError::Env("Bridge-internal name".into()));
+        }
+    }
+    Ok(())
+}
+
+/// End a child that was never handed out and reap it. Unix: its whole process group (it leads
+/// its own), while it is not reaped. Elsewhere: portable-pty's kill.
+fn end_unreaped(child: &mut (dyn portable_pty::Child + Send + Sync), pid: Option<u32>) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(pid) = pid {
+        let _ = bridge_os::child::kill_group(pid);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = pid;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl PtySession {
     /// Spawn the process. `channel_capacity` bounds buffered output chunks; when the consumer
     /// is slow the reader thread blocks (back-pressure) instead of buffering without limit.
@@ -160,9 +235,31 @@ impl PtySession {
         spec: SpawnSpec,
         channel_capacity: usize,
     ) -> Result<(Self, mpsc::Receiver<PtyEvent>), PtyError> {
+        Self::spawn_with(spec, channel_capacity, SpawnOptions::default())
+    }
+
+    /// [`PtySession::spawn`] with an open directory to start in and an identity check.
+    pub fn spawn_with(
+        spec: SpawnSpec,
+        channel_capacity: usize,
+        options: SpawnOptions,
+    ) -> Result<(Self, mpsc::Receiver<PtyEvent>), PtyError> {
         if !spec.executable.is_absolute() {
             return Err(PtyError::NotAbsolute);
         }
+        check_env(&spec.env)?;
+        // The directory is settled before anything is opened or started. `_cwd_keep` holds the
+        // descriptor that the child's path names until the spawn is over.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (cwd, _cwd_keep) = match options.cwd_dir {
+            Some(dir) => {
+                let (path, keep) = unix::cwd_for_dir(&dir, spec.cwd.as_deref())?;
+                (Some(path), Some(keep))
+            }
+            None => (check_cwd(spec.cwd.as_deref())?, None),
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let cwd = check_cwd(spec.cwd.as_deref())?;
         let pty = native_pty_system();
         let pair = pty
             .openpty(PtySize {
@@ -174,9 +271,12 @@ impl PtySession {
             .map_err(|e| PtyError::Open(e.to_string()))?;
         let mut cmd = CommandBuilder::new(&spec.executable);
         cmd.args(&spec.args);
-        if let Some(cwd) = &spec.cwd {
+        if let Some(cwd) = &cwd {
             cmd.cwd(cwd);
         }
+        // `CommandBuilder::new` starts from the Bridge's whole environment (on Windows with the
+        // registry's variables); only what the caller gave may remain (N3).
+        cmd.env_clear();
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
@@ -187,6 +287,21 @@ impl PtySession {
         // Drop our copy of the slave so EOF is observable once the child is gone.
         drop(pair.slave);
         let pid = child.process_id();
+        // Identity check: before any thread exists that could write to the child (the ConPTY
+        // startup reply included) and before the session is handed out. `child` is still ours and
+        // not reaped, so the id cannot name another process: on Windows the child's process
+        // handle lives in `child` for the whole call (a handle keeps the pid from being reused),
+        // on Unix an unreaped child keeps its pid and group.
+        if let Some(check) = options.identity {
+            let verdict = match pid {
+                Some(pid) => check(pid).map_err(|e| e.to_string()),
+                None => Err("the process has no id".to_string()),
+            };
+            if let Err(why) = verdict {
+                end_unreaped(&mut *child, pid);
+                return Err(PtyError::Identity(why));
+            }
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (killer, kill_requests) = std::sync::mpsc::sync_channel::<()>(1);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]

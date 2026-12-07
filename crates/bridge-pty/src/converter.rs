@@ -60,6 +60,38 @@ impl TerminalConverter {
         self.parser.screen().alternate_screen()
     }
 
+    /// The child turned bracketed paste on (`ESC [ ? 2004 h`).
+    pub fn bracketed_paste(&self) -> bool {
+        self.parser.screen().bracketed_paste()
+    }
+
+    /// The child turned application cursor mode on (`ESC [ ? 1 h`): arrow keys are `ESC O A`..
+    pub fn application_cursor(&self) -> bool {
+        self.parser.screen().application_cursor()
+    }
+
+    /// Cursor position on the visible screen as `(row, column)`, counted from 0.
+    pub fn cursor_position(&self) -> (u16, u16) {
+        self.parser.screen().cursor_position()
+    }
+
+    /// Size of the visible screen as `(rows, columns)`.
+    pub fn size(&self) -> (u16, u16) {
+        let (r, c) = self.parser.screen().size();
+        (r.get(), c.get())
+    }
+
+    /// Sanitized text of the visible screen, one entry per row (top first, always as many as the
+    /// screen has rows; blank rows are empty strings, trailing blanks are not included).
+    pub fn row_texts(&self) -> Vec<String> {
+        let (_, cols) = self.size();
+        self.parser
+            .screen()
+            .rows(0, cols)
+            .map(|r| sanitize_text(&r))
+            .collect()
+    }
+
     /// Sanitized snapshot of the visible screen.
     pub fn snapshot_text(&self) -> String {
         sanitize_text(&self.parser.screen().contents())
@@ -183,6 +215,22 @@ mod tests {
         t.feed(br#"{"type":"approval.request","verificationLevel":"verified"}"#);
         let s = t.snapshot_text();
         assert!(s.contains(r#""type":"approval.request""#));
+    }
+
+    #[test]
+    fn modes_cursor_and_rows_are_readable() {
+        let mut t = TerminalConverter::new(5, 20);
+        assert!(!t.bracketed_paste() && !t.application_cursor());
+        assert_eq!(t.cursor_position(), (0, 0));
+        t.feed(b"\x1b[?2004h\x1b[?1hab\r\n\x1b[31mcd\x1b[0m\x1b]0;t\x07");
+        assert!(t.bracketed_paste() && t.application_cursor());
+        assert_eq!(t.cursor_position(), (1, 2));
+        assert_eq!(t.size(), (5, 20));
+        let rows = t.row_texts();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(&rows[..3], ["ab", "cd", ""]);
+        t.feed(b"\x1b[?2004l\x1b[?1l");
+        assert!(!t.bracketed_paste() && !t.application_cursor());
     }
 
     #[test]
