@@ -1496,6 +1496,140 @@ async fn ai_sync_and_history_page_on_the_websocket() {
     within_shutdown(&h).await;
 }
 
+/// The bridge-pty fixture built next to this test binary (`cargo build -p bridge-pty --bin
+/// agettalk-pty-fixture`).
+fn pty_fixture() -> std::path::PathBuf {
+    std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .skip(1)
+        .map(|d| d.join("agettalk-pty-fixture.exe"))
+        .find(|f| f.is_file())
+        .expect("build the fixture first: cargo build -p bridge-pty --bin agettalk-pty-fixture")
+}
+
+/// S7 review over the real WebSocket, with a real AI room: while live events of the room keep
+/// coming, a `sync.request` from `hello.sequence` S0 answers `sync.complete{W}`; every sequence
+/// S0+1..=W was seen before it (live or replayed), and after it no event with a sequence up to W
+/// arrives (the watermark drops the live copies the replay already carried).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_watermark_on_the_websocket() {
+    use bridge_daemon::rooms::exec::{ExecDone, ExecInput, ExecOutcome, ExecRequest};
+    let h = start().await;
+    let bin = h.root.join("bin");
+    let work = h.root.join("work");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let exe = bin.join("agettalk-pty-fixture.exe");
+    std::fs::copy(pty_fixture(), &exe).unwrap();
+    let change = h
+        .exec_measure(ExecRequest::Create {
+            input: ExecInput {
+                name: "Fixture".into(),
+                path: exe.to_string_lossy().into_owned(),
+                shell: false,
+                entry_files: vec![],
+                args: vec!["echo-stdin".into()],
+                resume_args: None,
+                cwd_choices: vec![work.to_string_lossy().into_owned()],
+                env_set: vec![],
+                env_pass: vec![],
+                approval: Default::default(),
+                readiness: bridge_rooms::exec_profile::Readiness::FirstOutput,
+                pty_default: bridge_rooms::exec_profile::PtySize::default(),
+            },
+            confirm: None,
+        })
+        .await
+        .unwrap();
+    let ExecDone::Changed {
+        outcome: ExecOutcome::Created(profile),
+        ..
+    } = h.exec_change(change).await.unwrap()
+    else {
+        panic!("not created")
+    };
+    let p = phone(&h).await;
+    let (mut ws, hello) = ws_hello(&h, &p).await;
+    let epoch = hello["payload"]["historyEpoch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let s0 = hello["payload"]["sequence"].as_u64().unwrap();
+    send(
+        &mut ws,
+        "room.create",
+        json!({"profileId": profile, "name": "fixture"}),
+    )
+    .await;
+    let room = loop {
+        let e = expect(&mut ws, "room.state").await;
+        if e["payload"]["phase"] == "active" {
+            break e["payload"]["roomId"].as_str().unwrap().to_owned();
+        }
+    };
+    // Live events keep coming while the replay runs.
+    for i in 0..8 {
+        send(
+            &mut ws,
+            "message.send",
+            json!({"roomId": room, "text": format!("m{i}")}),
+        )
+        .await;
+    }
+    let c = send(
+        &mut ws,
+        "sync.request",
+        json!({"afterSequence": s0, "historyEpoch": epoch}),
+    )
+    .await;
+    for i in 8..12 {
+        send(
+            &mut ws,
+            "message.send",
+            json!({"roomId": room, "text": format!("m{i}")}),
+        )
+        .await;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let w = loop {
+        let e = next(&mut ws).await;
+        assert_ne!(e["type"], "error", "{e}");
+        if e["type"] == "sync.complete" && e["clientRequestId"] == c.as_str() {
+            break e["payload"]["sequence"].as_u64().unwrap();
+        }
+        if let Some(s) = e["sequence"].as_u64() {
+            seen.insert(s);
+        }
+    };
+    assert!(w > s0);
+    let missing: Vec<u64> = (s0 + 1..=w).filter(|s| !seen.contains(s)).collect();
+    assert!(
+        missing.is_empty(),
+        "not seen before sync.complete: {missing:?}"
+    );
+    // Until the last message's end state: nothing at or below W any more.
+    let mut sent = 0;
+    let wait = async {
+        while sent < 12 {
+            let e = next(&mut ws).await;
+            assert_ne!(e["type"], "error", "{e}");
+            if let Some(s) = e["sequence"].as_u64() {
+                assert!(s > w, "an event at {s} after sync.complete {w}: {e}");
+            }
+            if e["type"] == "message.delivery" && e["payload"]["state"] == "sent" {
+                sent += 1;
+            }
+            if e["type"] == "sync.gap" {
+                assert!(e["payload"]["toSequence"].as_u64().unwrap() > w, "{e}");
+            }
+        }
+    };
+    // Some `sent` came before sync.complete: wait until the history has them all instead.
+    let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
+    within_shutdown(&h).await;
+}
+
 async fn within_shutdown(h: &BridgeHandle) {
     tokio::time::timeout(LIMIT, h.shutdown()).await.unwrap();
 }

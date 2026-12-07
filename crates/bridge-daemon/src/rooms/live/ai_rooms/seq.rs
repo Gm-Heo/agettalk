@@ -9,17 +9,46 @@
 //!    `interaction.resolved`, `session.ended`, and its `room.state` when the phase or the
 //!    generation changed. A room being created (not stored) has nothing persistent, nor has
 //!    `lease.lost`.
-//! 2. `append_many` (one commit for the batch, at most [`COMMIT_WAIT`]).
+//! 2. `append_many` (one commit for the batch) in a task of its own, whose answer is always
+//!    taken: a commit is never given up half way (S7 review: no event committed and never sent).
 //! 3. In order: an event that was **not** committed is never sent: the room's input is locked
 //!    (`AiRoomHandle::history_failed`, queue failed `history_unavailable`, the process keeps
 //!    running: S6a note 2) and its viewers get `history.unavailable` once. Everything else goes
-//!    with its `sequence` (`null` if not persistent) to every WebSocket of each viewer, without
-//!    waiting ([`super::super::Outbox::try_send_ai`]): one that does not take it is told
-//!    `sync.gap` and catches up with `sync.request` (S6a notes 3, 4).
+//!    with its `sequence` (`null` if not persistent) to every WebSocket of each viewer (devices
+//!    with ACL `view` and device permission `room.read`), without waiting
+//!    ([`super::super::Outbox::try_send_ai`]): one that does not take it is told `sync.gap` and
+//!    catches up with `sync.request` (S6a notes 3, 4).
 //!
 //! `message.user` comes right before its `message.delivery{queued}` (one actor step), so they
 //! are ordered by one sequence. The room writes a message to the child only after both were
 //! committed (`AiRoomHandle::input_recorded`): what was written is always in the history.
+//!
+//! ## A commit that takes long (S7 review)
+//! While a commit is out, no other batch starts (sequence order), but the sequencer keeps taking
+//! events in (up to [`HELD_MAX`]), so the rooms' actors do not stall behind it.
+//! * After [`Times::commit_wait`] (20 s) its outcome is **unknown**: the rooms of its persistent
+//!   events are locked as for a failure (what waits fails, nothing more is written to them), and
+//!   the batch keeps waiting.
+//! * It ends with success: its events are sent in order (only what was committed is sent, and
+//!   nothing was written to a child: the rooms were locked). It ends with a failure: as any
+//!   failure.
+//! * After [`Times::hard_wait`] (120 s) the sequencer is **unavailable**: every AI room is locked,
+//!   later batches are not appended (their persistent events count as not recorded), and the
+//!   late batch is still awaited; when it ends, its committed events are sent and the sequencer
+//!   appends again.
+//!
+//! ## Unlocking
+//! A room the sequencer locked (a failed write, a commit not answered in time, unavailable) is
+//! unlocked, without a restart, by the next write that works: a batch with a committed event
+//! (except for the rooms that failed in it), or a probe (`EventLog::probe`, a commit that
+//! stores nothing) every [`Times::probe_every`] while such a room exists and nothing else is
+//! out. The room's viewers get its `room.state`. A room locked because its history could not be
+//! read at a restart stays locked until it is started.
+//!
+//! ## Supervision
+//! If the sequencer panics, every AI room is locked, it is logged, and the sequencer starts again
+//! (the queue survives). A commit it was waiting for is still taken by its task: if it was
+//! committed, every WebSocket is told `sync.gap` for it.
 //!
 //! # Replay (`sync.request`)
 //! W = the last committed sequence when the request is handled (the WebSocket's live queue was
@@ -28,16 +57,21 @@
 //! rooms whose own floor is above `afterSequence + 1` get a snapshot, the others are replayed
 //! (`afterSequence+1..=W`, frames of at most 200 KiB, `view` checked again for every frame: a
 //! room whose `view` was taken back is dropped at once). A room with a damaged row is dropped
-//! from the replay and gets a snapshot (S4b L3). Then `sync.complete{sequence: W}`; the WebSocket
-//! drops live events with a sequence up to W (they were in the replay).
+//! from the replay and gets a snapshot (S4b L3), so does a room whose floor rose during the
+//! replay (checked again after the last frame) and one whose history could not be read at the
+//! restart (`history:"damaged"`). Then `sync.complete{sequence: W, historyUnavailable}`; the
+//! WebSocket drops live events with a sequence up to W (they were in the replay).
 //!
 //! # Reads (S4b L4)
 //! The history has one worker for reads and writes, and exclusive locking (no second connection
 //! can be opened). Reads are bounded instead: replays and `history.page` share [`READ_SLOTS`]
-//! (a request that waits longer than [`READ_WAIT`] is `rate.limited`), a page is at most 100
-//! events and 200 KiB, a replay frame 200 KiB / 4096 rows.
+//! (a request that waits longer than [`Times::read_wait`] is `rate.limited`), a page is at most
+//! 100 events and 200 KiB, a replay frame 200 KiB / 4096 rows; every read is given
+//! [`Times::read_each`], a whole replay [`Times::stream_max`]; past that it ends with
+//! `history.unavailable` and its slot is free again.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -54,6 +88,7 @@ use bridge_storage::history::{
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use super::{AiLive, Live, audit_ok, delivery_payload, lease_view_json};
 use crate::rooms::ai::{
@@ -65,12 +100,10 @@ use crate::rooms::live::{error, now_text, raw_event};
 pub(super) const SEQ_QUEUE: usize = 256;
 /// Events per commit.
 const BATCH: usize = GROUP_COMMIT_MAX;
-/// How long a commit may take before its events count as not stored (input locked). Below the
-/// rooms' `CONSUMER_STALL`, so a stuck history locks input rather than ending processes.
-const COMMIT_WAIT: Duration = Duration::from_secs(20);
+/// Events the sequencer takes in while a commit is out (handled once it ends).
+const HELD_MAX: usize = 1024;
 /// Replays and pages at once.
 pub(super) const READ_SLOTS: usize = 4;
-const READ_WAIT: Duration = Duration::from_secs(2);
 /// The newest events of a room in its `sync.snapshot`.
 const SNAPSHOT_EVENTS: usize = 50;
 /// The most of a snapshot's events (older ones are left out, `more`).
@@ -83,15 +116,55 @@ const RESTORE_TAIL: usize = 64;
 const STREAM_QUEUE: usize = 8;
 /// How long a shutdown waits for the sequencer.
 const FLUSH_WAIT: Duration = Duration::from_secs(5);
+/// After a panic of the sequencer, before it starts again.
+const RESTART_AFTER: Duration = Duration::from_secs(1);
+/// How long the end of a stream that ran out of time waits for the WebSocket's queue.
+const END_SEND_WAIT: Duration = Duration::from_secs(1);
+/// The largest generation given to a room whose history could not be read (a start adds one).
+const GENERATION_CAP: u32 = u32::MAX / 2;
 
 const STATE_KINDS: &[&str] = &["room.state", "session.ended"];
 const INPUT_KINDS: &[&str] = &["message.user", "message.delivery"];
+
+/// The sequencer's and the reads' time limits (fixed in the Bridge; shorter in tests).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Times {
+    /// A commit not answered by then has an unknown outcome: its rooms are locked. Below the
+    /// rooms' `CONSUMER_STALL`.
+    pub(crate) commit_wait: Duration,
+    /// A commit not answered by then makes the sequencer unavailable (every room locked).
+    pub(crate) hard_wait: Duration,
+    /// A probe while a room is locked by the sequencer.
+    pub(crate) probe_every: Duration,
+    /// One read of a replay or a page.
+    pub(crate) read_each: Duration,
+    /// A whole replay.
+    pub(crate) stream_max: Duration,
+    /// For a read slot (else `rate.limited`).
+    pub(crate) read_wait: Duration,
+}
+
+impl Default for Times {
+    fn default() -> Self {
+        Self {
+            commit_wait: Duration::from_secs(20),
+            hard_wait: Duration::from_secs(120),
+            probe_every: Duration::from_secs(10),
+            read_each: Duration::from_secs(15),
+            stream_max: Duration::from_secs(60),
+            read_wait: Duration::from_secs(2),
+        }
+    }
+}
 
 pub(in crate::rooms::live) enum SeqIn {
     Event {
         creator: String,
         ev: AiEvent,
     },
+    /// Events made ready elsewhere, in order (a restored room's `delivery_unknown` and
+    /// `interrupted`): committed and sent like the others.
+    Items(Vec<Item>),
     /// Answered once everything before it was handled.
     Flush(oneshot::Sender<()>),
 }
@@ -103,16 +176,27 @@ pub(in crate::rooms::live) struct SeqState {
     last: HashMap<String, (Phase, u32)>,
     /// `message.user`s recorded whose `queued` is not handled yet.
     users: HashSet<String>,
+    /// Rooms whose input the sequencer locked (a write failed, its outcome was not known in
+    /// time, or the sequencer was unavailable): the next write that works unlocks them.
+    write_blocked: BTreeSet<String>,
 }
 
 impl SeqState {
-    /// Whether this state is a change to store (and remember it).
+    /// Whether this state is a change to store (and remember it; [`Self::forget`] if it is
+    /// not committed after all).
     fn changed(&mut self, room: &str, phase: Phase, generation: u32) -> bool {
         self.last.insert(room.to_owned(), (phase, generation)) != Some((phase, generation))
     }
 
-    pub(super) fn forget(&mut self, room: &str) {
+    /// The room's next state is stored again (its last one was not committed).
+    fn forget(&mut self, room: &str) {
         self.last.remove(room);
+    }
+
+    /// The room is gone.
+    pub(super) fn drop_room(&mut self, room: &str) {
+        self.last.remove(room);
+        self.write_blocked.remove(room);
     }
 }
 
@@ -234,7 +318,7 @@ enum After {
 }
 
 /// One event of a batch.
-struct Item {
+pub(in crate::rooms::live) struct Item {
     creator: String,
     room: String,
     kind: &'static str,
@@ -242,6 +326,8 @@ struct Item {
     /// `room.state`: made per device when sent.
     lease: Option<LeaseView>,
     is_state: bool,
+    /// A `room.state`'s (phase, generation): the room's last stored state once committed.
+    state: Option<(Phase, u32)>,
     persist: bool,
     redacted: bool,
     at: String,
@@ -258,22 +344,245 @@ impl Item {
     }
 }
 
-/// The sequencer task (see the module docs). Ends with the Bridge.
-pub(super) async fn sequencer(live: Weak<Live>, mut rx: mpsc::Receiver<SeqIn>) {
-    while let Some(first) = rx.recv().await {
-        let mut batch = vec![first];
-        while batch.len() < BATCH
-            && let Ok(x) = rx.try_recv()
-        {
-            batch.push(x);
+type Results = Vec<Result<u64, HistoryError>>;
+
+/// What the sequencer waits for.
+enum Work {
+    Batch {
+        items: Vec<Item>,
+        flushes: Vec<oneshot::Sender<()>>,
+        rx: oneshot::Receiver<Results>,
+    },
+    Probe(oneshot::Receiver<Result<(), HistoryError>>),
+}
+
+/// A commit (or a probe) that is out.
+struct Pending {
+    work: Work,
+    started: Instant,
+    /// Past `commit_wait`: its rooms are locked.
+    late: bool,
+    /// Past `hard_wait`: the sequencer is unavailable; this is still awaited.
+    abandoned: bool,
+}
+
+enum Got {
+    Batch(Results),
+    Probe(Result<(), HistoryError>),
+}
+
+enum Waited {
+    Done(Got),
+    Late,
+    Hard,
+}
+
+async fn wait(p: &mut Pending, t: Times) -> Waited {
+    let deadline = if p.abandoned {
+        None
+    } else if p.late {
+        Some(p.started + t.hard_wait)
+    } else {
+        Some(p.started + t.commit_wait)
+    };
+    let late = p.late;
+    let got =
+        async {
+            match &mut p.work {
+                // A task that ended without an answer: every event counts as not recorded.
+                Work::Batch { rx, .. } => Got::Batch(rx.await.unwrap_or_default()),
+                Work::Probe(rx) => Got::Probe(rx.await.unwrap_or_else(|_| {
+                    Err(HistoryError::Unknown("the probe did not answer".into()))
+                })),
+            }
+        };
+    match deadline {
+        None => Waited::Done(got.await),
+        Some(d) => match tokio::time::timeout_at(d, got).await {
+            Ok(g) => Waited::Done(g),
+            Err(_) if late => Waited::Hard,
+            Err(_) => Waited::Late,
+        },
+    }
+}
+
+async fn wait_opt(p: Option<&mut Pending>, t: Times) -> Waited {
+    match p {
+        Some(p) => wait(p, t).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn sleep_opt(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+enum Step {
+    Waited(Waited),
+    Got(Option<SeqIn>),
+    Tick,
+}
+
+fn upgrade(live: &Weak<Live>) -> Option<(Arc<Live>, Arc<AiLive>)> {
+    let l = live.upgrade()?;
+    let ai = l.ai.get()?.clone();
+    Some((l, ai))
+}
+
+/// Runs [`sequencer`] and starts it again after a panic (see the module docs). Ends with the
+/// Bridge.
+pub(super) async fn supervise(live: Weak<Live>, rx: mpsc::Receiver<SeqIn>) {
+    let rx = Arc::new(tokio::sync::Mutex::new(rx));
+    loop {
+        let task = tokio::spawn(sequencer(live.clone(), rx.clone()));
+        match task.await {
+            Ok(()) => return,
+            Err(e) if e.is_panic() => {
+                tracing::error!(
+                    "the AI rooms' sequencer stopped with a panic; every AI room's input is locked and it starts again"
+                );
+                let Some((l, ai)) = upgrade(&live) else {
+                    return;
+                };
+                ai.lock_all(&l);
+                drop((l, ai));
+                tokio::time::sleep(RESTART_AFTER).await;
+            }
+            Err(_) => return,
         }
-        let Some(live) = live.upgrade() else {
+    }
+}
+
+/// The sequencer task (see the module docs). Ends with the Bridge. Holds no `Live` (nor the AI
+/// rooms) while it waits, so the Bridge's end closes its queue.
+async fn sequencer(live: Weak<Live>, rx: Arc<tokio::sync::Mutex<mpsc::Receiver<SeqIn>>>) {
+    let mut rx = rx.lock_owned().await;
+    let mut held: VecDeque<SeqIn> = VecDeque::new();
+    let mut pending: Option<Pending> = None;
+    let mut open = true;
+    let mut next_probe: Option<Instant> = None;
+    loop {
+        let Some((l, ai)) = upgrade(&live) else {
             return;
         };
-        let Some(ai) = live.ai.get().cloned() else {
+        let times = ai.times();
+        // Unavailable (an abandoned commit): batches go on, without appending.
+        let free = pending.as_ref().is_none_or(|p| p.abandoned);
+        if free && !held.is_empty() {
+            let n = held.len().min(BATCH);
+            let batch: Vec<SeqIn> = held.drain(..n).collect();
+            if let Some(p) = ai.begin_batch(&l, batch, pending.is_some()) {
+                pending = Some(p);
+            }
+            continue;
+        }
+        if !open && held.is_empty() && pending.is_none() {
             return;
+        }
+        if pending.is_none() && ai.write_blocked() {
+            let now = Instant::now();
+            match next_probe {
+                Some(t) if now >= t => {
+                    pending = Some(ai.begin_probe());
+                    next_probe = None;
+                    continue;
+                }
+                Some(_) => {}
+                None => next_probe = Some(now + times.probe_every),
+            }
+        } else if pending.is_none() {
+            next_probe = None;
+        }
+        drop((l, ai));
+        let probe_at = if pending.is_none() { next_probe } else { None };
+        let step = tokio::select! {
+            biased;
+            w = wait_opt(pending.as_mut(), times) => Step::Waited(w),
+            x = rx.recv(), if open && held.len() < HELD_MAX => Step::Got(x),
+            _ = sleep_opt(probe_at) => Step::Tick,
         };
-        ai.commit_batch(&live, batch).await;
+        match step {
+            Step::Got(Some(x)) => {
+                held.push_back(x);
+                while held.len() < HELD_MAX
+                    && let Ok(x) = rx.try_recv()
+                {
+                    held.push_back(x);
+                }
+            }
+            Step::Got(None) => open = false,
+            Step::Tick => {}
+            Step::Waited(w) => {
+                let Some((l, ai)) = upgrade(&live) else {
+                    return;
+                };
+                let Some(p) = pending.as_mut() else {
+                    continue;
+                };
+                match w {
+                    Waited::Late => {
+                        if matches!(p.work, Work::Probe(_)) {
+                            // A probe that takes this long did not work.
+                            pending = None;
+                        } else {
+                            p.late = true;
+                            if let Work::Batch { items, .. } = &p.work {
+                                ai.commit_late(&l, items);
+                            }
+                        }
+                    }
+                    Waited::Hard => {
+                        p.abandoned = true;
+                        if let Work::Batch { flushes, .. } = &mut p.work {
+                            for f in flushes.drain(..) {
+                                let _ = f.send(());
+                            }
+                        }
+                        ai.enter_unavailable(&l);
+                    }
+                    Waited::Done(got) => {
+                        let Some(p) = pending.take() else {
+                            continue;
+                        };
+                        match (p.work, got) {
+                            (Work::Batch { items, flushes, .. }, Got::Batch(results)) => {
+                                ai.finish_batch(&l, items, results, p.late);
+                                for f in flushes {
+                                    let _ = f.send(());
+                                }
+                                if p.abandoned {
+                                    tracing::warn!(
+                                        "the history answered the late commit; the AI rooms' sequencer appends again"
+                                    );
+                                }
+                            }
+                            (Work::Probe(_), Got::Probe(r)) => ai.probed(&l, r),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A commit whose sequencer was gone when it ended (a panic): what it committed reached
+/// nobody live, so every WebSocket is told the gap.
+fn orphaned(live: &Weak<Live>, results: &[Result<u64, HistoryError>]) {
+    let seqs = results.iter().filter_map(|r| r.as_ref().ok().copied());
+    let (Some(from), Some(to)) = (seqs.clone().min(), seqs.max()) else {
+        return;
+    };
+    tracing::error!(
+        from,
+        to,
+        "AI room events were committed after their sequencer was gone; every WebSocket is told the gap"
+    );
+    if let Some(l) = live.upgrade() {
+        l.outbox.ai_gap_all(from, to);
     }
 }
 
@@ -306,45 +615,91 @@ fn unfinished(events: &[HistoryEvent]) -> Vec<String> {
     open
 }
 
+/// A generation above every one the history can hold for a room whose history could not be
+/// read: every generation that is in the history was recorded at a sequence at least as large
+/// as itself (a room's first state is generation 1 at sequence 1 or later, and each start
+/// adds one to both at least), and the sequence never goes back, so the last sequence + 1 is
+/// above all of them. No history: nothing is recorded in this run, any value is new.
+fn unknown_generation(last_seq: Option<u64>) -> u32 {
+    last_seq.map_or(0, |s| {
+        u32::try_from(s.saturating_add(1))
+            .unwrap_or(GENERATION_CAP)
+            .min(GENERATION_CAP)
+    })
+}
+
+/// A read that took longer than [`Times::read_each`] (or a stream longer than
+/// [`Times::stream_max`]).
+struct Slow;
+
 impl AiLive {
     // ------------------------------------------------------------------ restart
 
     /// Bring a stored room back `interrupted` (design §4.4): its generation from the history
     /// (the next start counts on from it, S7), its inputs without an end state recorded
-    /// `delivery_unknown` (§11.5), and an `interrupted` `room.state` recorded if that is new.
+    /// `delivery_unknown` (§11.5), and an `interrupted` `room.state` recorded if that is new;
+    /// both through the sequencer (in order, sent once committed).
+    ///
+    /// If the room's history can't be read (damaged, failing, or too slow): its input is locked
+    /// until it is started (a successful write does not unlock it), its generation is one the
+    /// history cannot hold yet ([`unknown_generation`]), and its replay is a snapshot marked
+    /// `damaged` (what it waited for is not known).
     pub(super) async fn restore(self: &Arc<Self>, live: &Arc<Live>, r: AiRoomRecord) {
         let id = r.room_id.clone();
         let creator = r.created_by.clone();
-        let last = match self.log.room_tail(id.clone(), STATE_KINDS, 1).await {
-            Ok(v) => v.last().and_then(stored_generation),
-            Err(e) => {
-                tracing::error!(room = %id, error = %e, "the history of an AI room could not be read; its generation starts again");
-                None
+        let each = self.times().read_each;
+        let tail = |kinds: &'static [&'static str], n: usize| {
+            tokio::time::timeout(each, self.log.room_tail(id.clone(), kinds, n))
+        };
+        let (last, unreadable) = match tail(STATE_KINDS, 1).await {
+            Ok(Ok(v)) => (v.last().and_then(stored_generation), false),
+            Ok(Err(e)) => {
+                tracing::error!(room = %id, error = %e, "the history of an AI room could not be read at its restart");
+                (None, true)
+            }
+            Err(_) => {
+                tracing::error!(room = %id, "the history of an AI room did not answer at its restart");
+                (None, true)
             }
         };
-        let open = match self
-            .log
-            .room_tail(id.clone(), INPUT_KINDS, RESTORE_TAIL)
-            .await
-        {
-            Ok(v) => unfinished(&v),
-            Err(_) => Vec::new(),
+        let (open, unsettled) = match tail(INPUT_KINDS, RESTORE_TAIL).await {
+            Ok(Ok(v)) => (unfinished(&v), false),
+            Ok(Err(e)) => {
+                tracing::error!(room = %id, error = %e, "the inputs of an AI room could not be read at its restart");
+                (Vec::new(), true)
+            }
+            Err(_) => {
+                tracing::error!(room = %id, "the inputs of an AI room could not be read in time at its restart");
+                (Vec::new(), true)
+            }
         };
-        let generation = last.as_ref().map_or(0, |(g, _)| *g);
+        let generation = if unreadable {
+            unknown_generation(self.log.progress().map(|p| p.seq))
+        } else {
+            last.as_ref().map_or(0, |(g, _)| *g)
+        };
         match self.rooms.register_interrupted(r, generation) {
             Ok((h, events)) => {
                 let at = now_text();
-                let mut news: Vec<NewEvent> = open
+                let item = |kind: &'static str, payload: Value, state: Option<(Phase, u32)>| Item {
+                    creator: creator.clone(),
+                    room: id.clone(),
+                    kind,
+                    payload,
+                    lease: None,
+                    is_state: state.is_some(),
+                    state,
+                    persist: true,
+                    redacted: false,
+                    at: at.clone(),
+                    after: After::None,
+                };
+                let mut items: Vec<Item> = open
                     .iter()
                     .map(|m| {
                         let p =
                             delivery_payload(&id, "messageId", m, DeliveryState::DeliveryUnknown);
-                        let body = json!({"t": at, "p": p, "l": null});
-                        NewEvent::new(
-                            id.clone(),
-                            "message.delivery",
-                            serde_json::to_vec(&body).unwrap_or_default(),
-                        )
+                        item("message.delivery", p, None)
                     })
                     .collect();
                 let new_state = last.as_ref().is_none_or(|(_, p)| p != "interrupted");
@@ -359,26 +714,21 @@ impl AiLive {
                         true,
                         Value::Null,
                     );
-                    let body = json!({"t": at, "p": p, "l": null});
-                    news.push(NewEvent::new(
-                        id.clone(),
+                    items.push(item(
                         "room.state",
-                        serde_json::to_vec(&body).unwrap_or_default(),
+                        p,
+                        Some((Phase::Interrupted, generation)),
                     ));
                 }
-                let ok = news.is_empty() || {
-                    let res = tokio::time::timeout(COMMIT_WAIT, self.log.append_many(news)).await;
-                    matches!(res, Ok(v) if v.iter().all(Result::is_ok))
-                };
-                if ok {
-                    self.seq_state()
-                        .last
-                        .insert(id.clone(), (Phase::Interrupted, generation));
-                } else {
-                    tracing::error!(room = %id, "the restart of an AI room could not be recorded; its input stays locked");
+                if unreadable || unsettled {
+                    tracing::error!(room = %id, generation, "the AI room's input stays locked until it is started; its replay is marked damaged");
+                    self.unsettled().insert(id.clone());
                     h.history_failed();
                 }
                 self.stored().insert(id.clone());
+                if !items.is_empty() && self.seq_tx.send(SeqIn::Items(items)).await.is_err() {
+                    tracing::error!(room = %id, "the restart of an AI room could not be recorded");
+                }
                 self.pump(live, events, creator);
             }
             Err(_) => tracing::error!(room = %id, "a stored AI room could not be restored"),
@@ -453,6 +803,7 @@ impl AiLive {
             payload,
             lease: None,
             is_state: false,
+            state: None,
             persist,
             redacted: false,
             at: at.clone(),
@@ -483,6 +834,7 @@ impl AiLive {
                 let mut it = item(room_id, "room.state", p, persist, After::None);
                 it.lease = lease;
                 it.is_state = true;
+                it.state = Some((phase, generation));
                 it
             }
             AiEvent::MessageUser {
@@ -587,14 +939,21 @@ impl AiLive {
         })
     }
 
-    /// Commit a batch, then send what was committed (see the module docs).
-    async fn commit_batch(&self, live: &Arc<Live>, batch: Vec<SeqIn>) {
+    /// Prepare a batch and start its commit. `None`: handled already (nothing persistent, or
+    /// the sequencer is `unavailable`: its persistent events count as not recorded).
+    fn begin_batch(
+        &self,
+        live: &Arc<Live>,
+        batch: Vec<SeqIn>,
+        unavailable: bool,
+    ) -> Option<Pending> {
         let mut flushes = Vec::new();
         let mut items = Vec::new();
         for x in batch {
             match x {
                 SeqIn::Flush(tx) => flushes.push(tx),
                 SeqIn::Event { creator, ev } => items.extend(self.prepare(live, creator, ev)),
+                SeqIn::Items(v) => items.extend(v),
             }
         }
         let news: Vec<NewEvent> = items
@@ -608,39 +967,186 @@ impl AiLive {
                 }
             })
             .collect();
-        let n = news.len();
-        let mut results = if n == 0 {
-            Vec::new()
-        } else {
-            match tokio::time::timeout(COMMIT_WAIT, self.log.append_many(news)).await {
-                Ok(r) => r,
-                Err(_) => (0..n)
-                    .map(|_| Err(HistoryError::Unknown("the commit took too long".into())))
-                    .collect(),
+        if news.is_empty() || unavailable {
+            let results = news
+                .iter()
+                .map(|_| {
+                    Err(HistoryError::Stopped(
+                        "the history did not answer a commit in time".into(),
+                    ))
+                })
+                .collect();
+            self.finish_batch(live, items, results, false);
+            for f in flushes {
+                let _ = f.send(());
+            }
+            return None;
+        }
+        // In a task of its own, whose answer is always taken (see the module docs).
+        let (tx, rx) = oneshot::channel();
+        let commit = self.log.append_many(news);
+        let weak = Arc::downgrade(live);
+        self.runtime.spawn(async move {
+            let results = commit.await;
+            if let Err(results) = tx.send(results) {
+                orphaned(&weak, &results);
+            }
+        });
+        Some(Pending {
+            work: Work::Batch { items, flushes, rx },
+            started: Instant::now(),
+            late: false,
+            abandoned: false,
+        })
+    }
+
+    fn begin_probe(&self) -> Pending {
+        let (tx, rx) = oneshot::channel();
+        let probe = self.log.probe();
+        self.runtime.spawn(async move {
+            let _ = tx.send(probe.await);
+        });
+        Pending {
+            work: Work::Probe(rx),
+            started: Instant::now(),
+            late: false,
+            abandoned: false,
+        }
+    }
+
+    fn probed(&self, live: &Arc<Live>, r: Result<(), HistoryError>) {
+        match r {
+            Ok(()) => self.history_works(live, &HashSet::new()),
+            Err(e) => tracing::debug!(error = %e, "the history still does not take writes"),
+        }
+    }
+
+    /// Whether a room is locked by the sequencer (a probe is due now and then).
+    fn write_blocked(&self) -> bool {
+        !self.seq_state().write_blocked.is_empty()
+    }
+
+    /// The commit's outcome is unknown after `commit_wait`: its rooms are locked now, as for a
+    /// failure (what waits fails, nothing more is written to the child), and it is still
+    /// awaited.
+    fn commit_late(&self, live: &Arc<Live>, items: &[Item]) {
+        let mut seen = HashSet::new();
+        for it in items.iter().filter(|i| i.persist) {
+            if seen.insert(it.room.as_str()) {
+                tracing::error!(room = %it.room, "the history did not answer a commit in time; the AI room's input is locked until it records again");
+                self.lock_room(live, &it.room, &it.creator);
             }
         }
-        .into_iter();
+    }
+
+    /// A commit is not answered after `hard_wait`: every AI room is locked, and later batches
+    /// are not appended until it ends.
+    fn enter_unavailable(&self, live: &Arc<Live>) {
+        tracing::error!(
+            "the history has not answered a commit for too long; every AI room's input is locked and nothing more is recorded until it answers"
+        );
+        self.lock_all(live);
+    }
+
+    /// Lock every AI room's input (as the sequencer does after a failed write).
+    pub(super) fn lock_all(&self, live: &Arc<Live>) {
+        for h in self.rooms.handles() {
+            self.lock_room(live, h.room_id(), h.created_by());
+        }
+    }
+
+    /// Fail closed: the room's input locks; its viewers learn it once (`history.unavailable`).
+    /// The next write that works unlocks it ([`Self::history_works`]).
+    fn lock_room(&self, live: &Arc<Live>, room: &str, creator: &str) {
+        self.seq_state().write_blocked.insert(room.to_owned());
+        let Some(h) = self.rooms.get(room) else {
+            return;
+        };
+        if h.history_failed() {
+            let p = json!({
+                "v": wire::EVENT_VERSION,
+                "roomId": room,
+                "code": "history.unavailable",
+            });
+            let ev = super::ai_event("history.unavailable", room, None, p);
+            for d in self.viewers(live, room, creator) {
+                live.outbox.try_send_ai(&d, &ev);
+            }
+        }
+    }
+
+    /// A write worked: the rooms the sequencer locked (but those in `except`, which failed in
+    /// that very batch) are unlocked, and their viewers get their `room.state`.
+    fn history_works(&self, live: &Arc<Live>, except: &HashSet<String>) {
+        let rooms: Vec<String> = {
+            let mut st = self.seq_state();
+            let v: Vec<String> = st
+                .write_blocked
+                .iter()
+                .filter(|r| !except.contains(*r))
+                .cloned()
+                .collect();
+            for r in &v {
+                st.write_blocked.remove(r);
+            }
+            v
+        };
+        for room in rooms {
+            let Some(h) = self.rooms.get(&room) else {
+                continue;
+            };
+            if !h.history_ok() {
+                continue;
+            }
+            tracing::info!(room = %room, "the history records again; the AI room's input is unlocked");
+            live.outbox.ai_unavailable_clear(&room);
+            for d in self.viewers(live, &room, h.created_by()) {
+                let p = self.state_now(live, &h, &d);
+                live.outbox
+                    .try_send_ai(&d, &super::ai_event("room.state", &room, None, p));
+            }
+        }
+    }
+
+    /// The end of a commit: what was committed is sent, in order, the rest is not (see the
+    /// module docs). `late`: the rooms were locked when it was not answered in time, so its
+    /// inputs were failed already (their book and recorded state are left as they are now).
+    fn finish_batch(&self, live: &Arc<Live>, items: Vec<Item>, results: Results, late: bool) {
+        let mut results = results.into_iter();
+        let mut failed: HashSet<String> = HashSet::new();
+        let mut wrote = false;
         for it in items {
             let seq = if it.persist {
                 match results.next() {
-                    Some(Ok(s)) => Some(s),
+                    Some(Ok(s)) => {
+                        wrote = true;
+                        Some(s)
+                    }
                     other => {
                         let why = other.map_or("no answer".to_owned(), |e| {
                             e.err().map(|e| e.to_string()).unwrap_or_default()
                         });
                         tracing::error!(room = %it.room, kind = it.kind, error = %why, "an AI room event was not recorded; it is not sent and the room's input is locked");
-                        self.not_recorded(live, &it);
+                        failed.insert(it.room.clone());
+                        self.not_recorded(live, &it, late);
                         continue;
                     }
                 }
             } else {
                 None
             };
-            self.recorded(&it);
+            if seq.is_some()
+                && let Some(k) = it.state
+            {
+                self.seq_state().last.insert(it.room.clone(), k);
+            }
+            if !(late && it.persist) {
+                self.recorded(&it);
+            }
             self.send(live, &it, seq);
         }
-        for f in flushes {
-            let _ = f.send(());
+        if wrote {
+            self.history_works(live, &failed);
         }
     }
 
@@ -663,33 +1169,25 @@ impl AiLive {
         }
     }
 
-    /// Fail closed: the room's input locks; its viewers learn it once (`history.unavailable`).
-    fn not_recorded(&self, live: &Arc<Live>, it: &Item) {
-        match &it.after {
-            After::User(message) => {
-                self.seq_state().users.remove(message);
-            }
-            // The state is real even if not recorded: a duplicate `message.send` shows it.
-            After::Delivery { message, state } => {
-                self.seq_state().users.remove(message);
-                self.book().set_state(message, *state);
-            }
-            After::None | After::LeaseLost(_) => {}
+    /// Not committed: never sent; the room locks ([`Self::lock_room`]).
+    fn not_recorded(&self, live: &Arc<Live>, it: &Item, late: bool) {
+        if it.is_state {
+            self.seq_state().forget(&it.room);
         }
-        let Some(h) = self.rooms.get(&it.room) else {
-            return;
-        };
-        if h.history_failed() {
-            let p = json!({
-                "v": wire::EVENT_VERSION,
-                "roomId": it.room,
-                "code": "history.unavailable",
-            });
-            let ev = super::ai_event("history.unavailable", &it.room, None, p);
-            for d in self.viewers(live, &it.room, &it.creator) {
-                live.outbox.try_send_ai(&d, &ev);
+        if !late {
+            match &it.after {
+                After::User(message) => {
+                    self.seq_state().users.remove(message);
+                }
+                // The state is real even if not recorded: a duplicate `message.send` shows it.
+                After::Delivery { message, state } => {
+                    self.seq_state().users.remove(message);
+                    self.book().set_state(message, *state);
+                }
+                After::None | After::LeaseLost(_) => {}
             }
         }
+        self.lock_room(live, &it.room, &it.creator);
     }
 
     fn send(&self, live: &Arc<Live>, it: &Item, seq: Option<u64>) {
@@ -708,9 +1206,14 @@ impl AiLive {
             return;
         }
         if it.is_state {
+            let blocked = self
+                .rooms
+                .get(&it.room)
+                .is_some_and(|h| h.history_blocked());
             for d in &viewers {
                 let mut p = it.payload.clone();
                 p["lease"] = lease_view_json(live, it.lease.as_ref(), d);
+                p["historyUnavailable"] = json!(blocked);
                 live.outbox.try_send_ai(d, &make(p));
             }
             return;
@@ -723,9 +1226,12 @@ impl AiLive {
 
     /// Every event the rooms emitted so far has been handled by the sequencer (a shutdown,
     /// after the rooms' processes ended and before the history closes): the rooms' channels and
-    /// the pumps were seen empty, and a flush sent after that came back. At most [`FLUSH_WAIT`].
+    /// the pumps were seen empty twice in a row, each time before a flush that came back (an
+    /// event between a channel and its pump's count is seen the second time). At most
+    /// [`FLUSH_WAIT`].
     pub(crate) async fn flush(&self) {
         let wait = async {
+            let mut idle_before = false;
             loop {
                 let idle = self.pumping.load(Ordering::SeqCst) == 0
                     && self.rooms.handles().iter().all(|h| h.queued_events() == 0);
@@ -733,10 +1239,11 @@ impl AiLive {
                 if self.seq_tx.send(SeqIn::Flush(tx)).await.is_err() || rx.await.is_err() {
                     return;
                 }
-                // Idle before the flush was sent: everything before it is handled.
-                if idle {
+                // Idle twice, each before its flush was sent: everything before it is handled.
+                if idle && idle_before {
                     return;
                 }
+                idle_before = idle;
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
@@ -746,6 +1253,13 @@ impl AiLive {
     }
 
     // ------------------------------------------------------------------ reads
+
+    /// One read, at most [`Times::read_each`].
+    async fn bounded<T>(&self, read: impl Future<Output = T>) -> Result<T, Slow> {
+        tokio::time::timeout(self.times().read_each, read)
+            .await
+            .map_err(|_| Slow)
+    }
 
     /// Stored rooms `device` may `view` now.
     fn view_rooms(&self, live: &Live, device: &str) -> HashSet<String> {
@@ -758,6 +1272,18 @@ impl AiLive {
             .filter(|(id, e)| stored.contains(*id) && e.acl.allows(device, RoomPermission::View))
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// Rooms `device` may `view` whose input is locked because the history does not record
+    /// (`sync.complete.historyUnavailable`).
+    fn blocked_views(&self, live: &Live, device: &str) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .view_rooms(live, device)
+            .into_iter()
+            .filter(|r| self.rooms.get(r).is_some_and(|h| h.history_blocked()))
+            .collect();
+        v.sort();
+        v
     }
 
     /// A stored event as `device` sees it: (timestamp, payload).
@@ -799,7 +1325,9 @@ impl AiLive {
         (out.into_iter().map(|(_, v)| v).collect(), cut)
     }
 
-    /// `sync.snapshot` of one room: its state now and its newest events up to `w`.
+    /// `sync.snapshot` of one room: its state now and its newest events up to `w`. `damaged`:
+    /// its history could not be read at the restart (marked so even if this read works).
+    #[allow(clippy::too_many_arguments)]
     async fn snapshot(
         &self,
         live: &Live,
@@ -808,25 +1336,30 @@ impl AiLive {
         w: u64,
         epoch: Option<&str>,
         crid: &str,
-    ) -> Option<ServerEvent> {
-        let h = self.rooms.get(room)?;
+        damaged: bool,
+    ) -> Result<Option<ServerEvent>, Slow> {
+        let Some(h) = self.rooms.get(room) else {
+            return Ok(None);
+        };
         let state = self.state_now(live, &h, device);
         let mut entry = json!({"roomId": room, "state": state});
-        match self
-            .log
-            .page(room.to_owned(), Some(w.saturating_add(1)), SNAPSHOT_EVENTS)
-            .await
-        {
+        let read = self
+            .bounded(
+                self.log
+                    .page(room.to_owned(), Some(w.saturating_add(1)), SNAPSHOT_EVENTS),
+            )
+            .await?;
+        match read {
             Ok(page) => {
                 let (events, cut) = Self::entries(live, &page.events, device, SNAPSHOT_BYTES);
                 entry["events"] = json!(events);
                 entry["more"] = json!(page.more || cut);
-                entry["history"] = json!("ok");
+                entry["history"] = json!(if damaged { "damaged" } else { "ok" });
             }
             Err(e) => {
                 entry["events"] = json!([]);
                 entry["more"] = json!(false);
-                let what = if matches!(e, HistoryError::Corrupt(_)) {
+                let what = if damaged || matches!(e, HistoryError::Corrupt(_)) {
                     "damaged"
                 } else {
                     "unavailable"
@@ -836,7 +1369,7 @@ impl AiLive {
         }
         // `view` again after the read.
         if !self.allowed(live, &h, device, RoomPermission::View) {
-            return None;
+            return Ok(None);
         }
         let p = json!({
             "v": wire::EVENT_VERSION,
@@ -845,10 +1378,11 @@ impl AiLive {
             "gap": true,
             "rooms": [entry],
         });
-        Some(raw_event("sync.snapshot", Some(crid), p))
+        Ok(Some(raw_event("sync.snapshot", Some(crid), p)))
     }
 
-    /// The replay of one `sync.request` (see the module docs), into `tx`.
+    /// The replay of one `sync.request` (see the module docs), into `tx`. `Ok(false)`: the
+    /// WebSocket is gone.
     #[allow(clippy::too_many_arguments)]
     async fn sync_run(
         &self,
@@ -859,18 +1393,26 @@ impl AiLive {
         epoch: Option<&str>,
         crid: &str,
         tx: &mpsc::Sender<ServerEvent>,
-    ) -> bool {
+    ) -> Result<bool, Slow> {
         let after = req.after_sequence;
         let views = self.view_rooms(live, device);
+        let unsettled = self.unsettled().clone();
         let mut snap: BTreeSet<String> = BTreeSet::new();
         let mut replay: HashSet<String> = HashSet::new();
         let same_epoch = epoch.is_some() && req.history_epoch.as_deref() == epoch;
-        if !same_epoch || after > w || !self.log.replay_complete(after, HashSet::new()).await {
+        if !same_epoch
+            || after > w
+            || !self
+                .bounded(self.log.replay_complete(after, HashSet::new()))
+                .await?
+        {
             snap.extend(views);
         } else {
             for r in views {
                 let one = HashSet::from([r.clone()]);
-                if self.log.replay_complete(after, one).await {
+                if !unsettled.contains(&r)
+                    && self.bounded(self.log.replay_complete(after, one)).await?
+                {
                     replay.insert(r);
                 } else {
                     snap.insert(r);
@@ -878,15 +1420,21 @@ impl AiLive {
             }
         }
         for r in std::mem::take(&mut snap) {
-            if let Some(ev) = self.snapshot(live, &r, device, w, epoch, crid).await
+            let damaged = unsettled.contains(&r);
+            if let Some(ev) = self
+                .snapshot(live, &r, device, w, epoch, crid, damaged)
+                .await?
                 && tx.send(ev).await.is_err()
             {
-                return false;
+                return Ok(false);
             }
         }
         let mut cursor = after;
         while !replay.is_empty() && cursor < w {
-            let frame = match self.log.range(cursor, w, replay.clone()).await {
+            let frame = match self
+                .bounded(self.log.range(cursor, w, replay.clone()))
+                .await?
+            {
                 Ok(f) if !f.ahead => f,
                 _ => {
                     snap.extend(replay.drain());
@@ -907,7 +1455,7 @@ impl AiLive {
                 ev.sequence = Some(e.seq);
                 ev.timestamp = at;
                 if tx.send(ev).await.is_err() {
-                    return false;
+                    return Ok(false);
                 }
             }
             for d in frame.damaged {
@@ -920,15 +1468,39 @@ impl AiLive {
             }
             cursor = frame.scanned_to;
         }
-        for r in snap {
-            if let Some(ev) = self.snapshot(live, &r, device, w, epoch, crid).await
-                && tx.send(ev).await.is_err()
-            {
-                return false;
+        // The floors again: a room trimmed or cleared while it was replayed lost events in
+        // between (a range does not tell). Such a room gets a snapshot after its events.
+        if !replay.is_empty()
+            && !self
+                .bounded(self.log.replay_complete(after, replay.clone()))
+                .await?
+        {
+            for r in replay.clone() {
+                let one = HashSet::from([r.clone()]);
+                if !self.bounded(self.log.replay_complete(after, one)).await? {
+                    snap.insert(r);
+                }
             }
         }
-        true
+        for r in snap {
+            let damaged = unsettled.contains(&r);
+            if let Some(ev) = self
+                .snapshot(live, &r, device, w, epoch, crid, damaged)
+                .await?
+                && tx.send(ev).await.is_err()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
+}
+
+/// The end of a stream that ran out of time (`history.unavailable`), if its WebSocket takes it
+/// soon.
+async fn end_slow(tx: &mpsc::Sender<ServerEvent>, crid: &str) {
+    let ev = error("history.unavailable", Some(crid));
+    let _ = tokio::time::timeout(END_SEND_WAIT, tx.send(ev)).await;
 }
 
 impl Live {
@@ -942,14 +1514,30 @@ impl Live {
         })
     }
 
-    /// `sync.request` with AI rooms on (PROTOCOL §11.4). `None`: AI rooms are off.
+    /// `sync.request` with AI rooms on (PROTOCOL §11.4): the per-device frame limit, no
+    /// repeated key, device permission `room.read`, then a replay slot. `None`: AI rooms are
+    /// off. `Some(Err)`: the answer now (a refusal).
     pub(crate) fn ai_sync(
         self: &Arc<Self>,
         rec: &DeviceRecord,
+        raw: &[u8],
         req: SyncRequest,
         crid: &str,
-    ) -> Option<AiStream> {
+    ) -> Option<Result<AiStream, Box<ServerEvent>>> {
         let ai = self.ai.get()?.clone();
+        let refuse = |code: &str| Some(Err(Box::new(error(code, Some(crid)))));
+        if !self
+            .limiter()
+            .may_send_frame(&rec.device_id, std::time::Instant::now())
+        {
+            return refuse(RoomError::RateLimited.code());
+        }
+        if wire::check_unique_keys(raw).is_err() {
+            return refuse(RoomError::Invalid.code());
+        }
+        if !rec.has(perm::ROOM_READ) {
+            return refuse(RoomError::PermDenied.code());
+        }
         let (tx, rx) = mpsc::channel(STREAM_QUEUE);
         // W is fixed now: this WebSocket's live queue (registered at `hello`) has everything after.
         let mark = ai.log.progress();
@@ -957,23 +1545,30 @@ impl Live {
         let epoch = mark.map(|p| p.epoch.to_hex());
         let (live, device, crid) = (self.clone(), rec.device_id.clone(), crid.to_owned());
         ai.runtime.clone().spawn(async move {
-            let permit = tokio::time::timeout(READ_WAIT, ai.reads.clone().acquire_owned()).await;
+            let t = ai.times();
+            let permit = tokio::time::timeout(t.read_wait, ai.reads.clone().acquire_owned()).await;
+            // Given back however this task ends.
             let Ok(Ok(_permit)) = permit else {
                 let _ = tx
                     .send(error(RoomError::RateLimited.code(), Some(&crid)))
                     .await;
                 return;
             };
-            if !ai
-                .sync_run(&live, &device, &req, w, epoch.as_deref(), &crid, &tx)
-                .await
-            {
-                return;
+            let run = ai.sync_run(&live, &device, &req, w, epoch.as_deref(), &crid, &tx);
+            match tokio::time::timeout(t.stream_max, run).await {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => return,
+                Ok(Err(Slow)) | Err(_) => {
+                    tracing::warn!(device = %device, "a replay of the AI rooms' history ran out of time");
+                    end_slow(&tx, &crid).await;
+                    return;
+                }
             }
-            let p = json!({"sequence": w, "historyEpoch": epoch});
+            let blocked = ai.blocked_views(&live, &device);
+            let p = json!({"sequence": w, "historyEpoch": epoch, "historyUnavailable": blocked});
             let _ = tx.send(raw_event("sync.complete", Some(&crid), p)).await;
         });
-        Some(AiStream { events: rx })
+        Some(Ok(AiStream { events: rx }))
     }
 
     /// `history.page` (PROTOCOL §11.3): device permission `room.read`, room ACL `view`.
@@ -1015,22 +1610,22 @@ impl Live {
         let (live, crid) = (self.clone(), crid.to_owned());
         ai.runtime.clone().spawn(async move {
             let c = Some(crid.as_str());
-            let permit = tokio::time::timeout(READ_WAIT, ai.reads.clone().acquire_owned()).await;
+            let t = ai.times();
+            let permit = tokio::time::timeout(t.read_wait, ai.reads.clone().acquire_owned()).await;
             let Ok(Ok(_permit)) = permit else {
                 let _ = tx.send(error(RoomError::RateLimited.code(), c)).await;
                 return;
             };
             let limit = usize::try_from(req.limit).unwrap_or(1);
             let read = ai
-                .log
-                .page(req.room_id.clone(), req.before_seq, limit)
+                .bounded(ai.log.page(req.room_id.clone(), req.before_seq, limit))
                 .await;
             // `view` again after the read: one taken back meanwhile gets nothing.
             let ev = if !ai.allowed(&live, &h, &device, RoomPermission::View) {
                 error(RoomError::PermDenied.code(), c)
             } else {
                 match read {
-                    Ok(page) => {
+                    Ok(Ok(page)) => {
                         let (events, cut) =
                             AiLive::entries(&live, &page.events, &device, MAX_FRAME_BYTES);
                         let p = json!({
@@ -1041,8 +1636,8 @@ impl Live {
                         });
                         super::ai_event("history.page.result", &req.room_id, c, p)
                     }
-                    Err(HistoryError::Corrupt(_)) => error("history.damaged", c),
-                    Err(_) => error("history.unavailable", c),
+                    Ok(Err(HistoryError::Corrupt(_))) => error("history.damaged", c),
+                    Ok(Err(_)) | Err(Slow) => error("history.unavailable", c),
                 }
             };
             let _ = tx.send(ev).await;
@@ -1127,5 +1722,33 @@ mod tests {
         assert_eq!(b.states.len(), BOOK_MAX);
         b.remove("d", "x5");
         assert_eq!(b.lookup("d", "x5"), None);
+    }
+
+    /// S7 review: a state that was not committed is forgotten, so the next one is stored again
+    /// even with the same phase and generation.
+    #[test]
+    fn a_state_not_committed_is_stored_again() {
+        let mut s = SeqState::default();
+        assert!(s.changed("r", Phase::Active, 1));
+        assert!(!s.changed("r", Phase::Active, 1));
+        s.forget("r");
+        assert!(s.changed("r", Phase::Active, 1));
+        s.write_blocked.insert("r".into());
+        s.drop_room("r");
+        assert!(s.write_blocked.is_empty() && s.last.is_empty());
+    }
+
+    /// S7 review: a room whose history can't be read gets a generation above any the history
+    /// can hold (its last sequence + 1), capped so that starts can still count on.
+    #[test]
+    fn an_unknown_generation_is_above_every_recorded_one() {
+        assert_eq!(unknown_generation(None), 0);
+        assert_eq!(unknown_generation(Some(0)), 1);
+        assert_eq!(unknown_generation(Some(41)), 42);
+        assert_eq!(unknown_generation(Some(u64::MAX)), GENERATION_CAP);
+        assert_eq!(
+            unknown_generation(Some(u64::from(u32::MAX))),
+            GENERATION_CAP
+        );
     }
 }

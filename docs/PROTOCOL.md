@@ -499,6 +499,16 @@ S7 구현 확정 사항(2026-12-07):
 - `history.page.result{v, roomId, events:[{seq, type, timestamp, payload}], more}`: 오래된 것부터, ≤ 200 KiB(넘치면 오래된 것부터 빼고 `more:true`). 읽은 뒤 `view`를 다시 본다. 오류: `perm.denied`(권한·없는 방), `proto.invalid`(envelope `roomId` 불일치·limit 범위 밖), `history.damaged`, `history.unavailable`, `rate.limited`.
 - **읽기 부하(S4b L4):** 읽기 전용 연결은 두지 않는다(history는 exclusive locking이라 두 번째 연결을 열 수 없다). 대신 replay와 `history.page`가 Bridge 전체 4개 슬롯을 나눠 쓰고, 2초 안에 슬롯을 못 얻으면 `rate.limited`다. 한 페이지 100개·200 KiB, replay 프레임 200 KiB·4096행이 한 번의 읽기 상한이다.
 
+S7 리뷰 반영(2026-12-07):
+- **권한:** `sync.request`는 기기 권한 `room.read`가 필요하다(없으면 `perm.denied`). 기기별 프레임 한도(`rate.limited`)와 중복 키 검사(`proto.invalid`)를 거친다. AI 방 live 이벤트도 ACL `view`와 기기 `room.read`가 모두 있는 기기에만 보낸다(`room.list`와 같은 기준).
+- **읽기 시간 상한:** replay·page의 읽기 한 번은 15초, replay 전체는 60초다. 넘으면 `error{code:"history.unavailable"}`로 끝나고 슬롯을 돌려준다(`sync.complete`는 오지 않으며 클라이언트는 나중에 다시 요청한다).
+- **커밋 지연:** 커밋이 20초 안에 끝나지 않으면 결과를 모르는 것으로 보고 그 배치의 방 입력을 잠그며(대기 입력은 `failed{history_unavailable}`, CLI에는 쓰지 않음) 커밋은 계속 기다린다. 그동안 다음 배치는 시작하지 않는다(seq 순서). 늦게 성공하면 커밋된 이벤트를 순서대로 보내고, 늦게 실패하면 아무것도 보내지 않는다. 120초가 지나도 끝나지 않으면 sequencer는 **unavailable**: 모든 AI 방 입력이 잠기고 그 뒤 영속 이벤트는 기록·전송되지 않는다(늦은 커밋이 끝나면 다시 기록한다).
+- **잠금 해제:** sequencer가 잠근 방(쓰기 실패·지연·unavailable)은 그 뒤 쓰기가 성공하면(일반 커밋, 또는 잠긴 방이 있을 때 10초마다 하는 저장 없는 probe 커밋) 재시작 없이 풀리고, 그 방 viewer는 `room.state`(`sequence:null`)를 받는다. 재시작 때 방 기록을 읽지 못한 방은 그 방을 다시 시작할 때까지 잠긴다.
+- **`historyUnavailable`:** `room.state`·`room.list`·snapshot의 `state`에 `historyUnavailable: bool`(지금 기록 문제로 입력이 잠겼는가)을 단다. `sync.complete`에는 `historyUnavailable: [roomId]`가 붙는다. seq 없는 `history.unavailable`을 큐가 가득 차 못 받은 연결에는 `sync.gap` 뒤에 그것을 다시 보낸다.
+- **재시작 때 기록을 못 읽은 방:** `interrupted`로 복원하되 generation은 기록에 있을 수 없는 값(마지막 seq + 1)으로 정하고, 그 방 snapshot은 `history:"damaged"`다(그 방의 끝나지 않은 입력을 알 수 없음).
+- **클라이언트 규칙:** hwm(재개 지점, 중복 판단)은 `sync.complete.sequence`로만 갱신한다. live 이벤트의 seq는 연결마다 연속이 아니다(다른 방·`view` 없는 방의 seq가 빠진다). 그래서 빈 구간은 seq 차이로 추정하지 말고 `sync.gap`으로만 판단하며, `sync.gap`을 받으면 `min(hwm, fromSequence-1)`부터 `sync.request`를 보낸다. `hello.sequence`는 그 순간의 마지막 커밋 seq일 뿐 그 연결이 그것까지 받았다는 뜻이 아니다.
+- **삭제된 방:** `room.deleted`는 영속 이벤트가 아니다(S7 범위 밖). 오프라인이던 기기는 `room.list`에서 방이 사라진 것으로 삭제를 안다. 삭제된 방의 기록 삭제가 실패하면 30초마다, 그리고 다음 시작 때 다시 지운다.
+
 ### 11.5 승인 왕복과 `ai.approve` (설계 §6.3)
 
 - 흐름: CLI 화면 → 감지기/어댑터 → `ApprovalEngine.create`(source `pty_detected`|`cli_adapter`|`bridge`) → `interaction.detected`/`approval.request`(영속, `view` 기기 모두) → `approval.response{requestId, selectedOptionId, actionDigest}`(허용이고 프로필이 `signAllow`면 `approval.sign` 선행) → 서버 검사 → 입력 큐에 서버 매핑 바이트(optionId→bytes).

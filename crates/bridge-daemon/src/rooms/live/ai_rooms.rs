@@ -47,7 +47,7 @@
 //! reads the profiles under that mutex from its own threads). The outbox mutex may be held while
 //! the connection hooks run: outbox first, then the AI rooms, never the other way.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,7 @@ use crate::rooms::ai::{
 mod seq;
 
 pub(crate) use seq::AiStream;
+pub(crate) use seq::Times;
 use seq::{Book, SeqIn, SeqState};
 
 /// The capability that `hello` announces once AI rooms are enabled (PROTOCOL §11.1).
@@ -107,7 +108,18 @@ pub(crate) struct AiLive {
     restoring: Mutex<BTreeSet<String>>,
     /// Events a pump took off a room's channel and has not handed on yet (a shutdown's flush).
     pumping: Arc<std::sync::atomic::AtomicUsize>,
+    /// The sequencer's and the reads' time limits.
+    times: Mutex<Times>,
+    /// Restored rooms whose history could not be read (their replay is a snapshot marked
+    /// `damaged`; what they waited for is not known).
+    unsettled: Mutex<BTreeSet<String>>,
+    /// Deleted rooms whose history is still to be cleared: when the last try failed (`None`:
+    /// one is under way). Tried again by [`AiLive::reconcile`] every [`ORPHAN_RETRY`].
+    orphans: Mutex<BTreeMap<String, Option<Instant>>>,
 }
+
+/// How often the history of a deleted room is cleared again after a failure.
+const ORPHAN_RETRY: Duration = Duration::from_secs(30);
 
 /// A room that is being created has no record and no ACL (its creator only).
 fn is_creating(phase: Option<Phase>) -> bool {
@@ -247,17 +259,21 @@ impl Live {
             reads: Arc::new(Semaphore::new(seq::READ_SLOTS)),
             restoring: Mutex::new(BTreeSet::new()),
             pumping: Arc::default(),
+            times: Mutex::new(Times::default()),
+            unsettled: Mutex::new(BTreeSet::new()),
+            orphans: Mutex::new(BTreeMap::new()),
         });
         if self.ai.set(ai.clone()).is_err() {
             return false;
         }
-        runtime.spawn(seq::sequencer(Arc::downgrade(self), seq_rx));
+        runtime.spawn(seq::supervise(Arc::downgrade(self), seq_rx));
         // A lock from before the start (or one that came while this ran) holds for every room.
         ai.rooms.sync_emergency(|| self.backend.emergency_locked());
         for r in ai.missing(self) {
             ai.restore(self, r).await;
         }
         ai.rooms.sync_emergency(|| self.backend.emergency_locked());
+        ai.clear_orphans(self).await;
         true
     }
 
@@ -297,6 +313,24 @@ impl AiLive {
         self.book.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn unsettled(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.unsettled.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn orphans(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Option<Instant>>> {
+        self.orphans.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn times(&self) -> Times {
+        *self.times.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// **Tests only**: shorter time limits for the sequencer and the reads.
+    #[cfg(test)]
+    pub(crate) fn set_times(&self, t: Times) {
+        *self.times.lock().unwrap_or_else(|p| p.into_inner()) = t;
+    }
+
     // ------------------------------------------------------------------ hooks
 
     pub(crate) fn device_connected(&self, device: &str) {
@@ -323,10 +357,67 @@ impl AiLive {
             self.runtime
                 .spawn(async move { ai.restore(&live, r).await });
         }
+        // The history of deleted rooms whose clearing failed: again, now and then.
+        let due: Vec<String> = self
+            .orphans()
+            .iter()
+            .filter(|(_, t)| t.is_some_and(|t| t.elapsed() >= ORPHAN_RETRY))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            self.clear_history(id);
+        }
+    }
+
+    /// Delete the history of a deleted room (bridge-storage `clear_room`), in a task; if that
+    /// fails, it is tried again later ([`Self::reconcile`]) and at the next start.
+    fn clear_history(self: &Arc<Self>, id: String) {
+        self.orphans().insert(id.clone(), None);
+        let clearing = self.log.clear_room(id.clone());
+        let ai = Arc::downgrade(self);
+        self.runtime.spawn(async move {
+            let r = clearing.await;
+            let Some(ai) = ai.upgrade() else {
+                return;
+            };
+            match r {
+                Ok(_) => {
+                    ai.orphans().remove(&id);
+                }
+                Err(e) => {
+                    tracing::error!(room = %id, error = %e, "the history of a deleted AI room was not deleted; it is tried again");
+                    ai.orphans().insert(id, Some(Instant::now()));
+                }
+            }
+        });
+    }
+
+    /// At the start: the history of rooms that are not in the store any more (deleted while a
+    /// clearing failed, or before the Bridge stopped) is deleted. Only AI rooms have a history,
+    /// and only a stored one has events in it.
+    async fn clear_orphans(self: &Arc<Self>, live: &Arc<Live>) {
+        let each = self.times().read_each;
+        let ids = match tokio::time::timeout(each, self.log.room_ids()).await {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(_)) | Err(_) => return,
+        };
+        let Some(known) = live
+            .rooms
+            .lock()
+            .map(|g| g.ai_rooms.keys().cloned().collect::<BTreeSet<String>>())
+        else {
+            return;
+        };
+        for id in ids {
+            if !known.contains(&id) {
+                tracing::warn!(room = %id, "the history of an AI room that is not stored any more is deleted");
+                self.clear_history(id);
+            }
+        }
     }
 
     /// Drops what was deleted; returns the stored rooms to bring back (marked as restoring).
-    fn missing(&self, live: &Arc<Live>) -> Vec<AiRoomRecord> {
+    fn missing(self: &Arc<Self>, live: &Arc<Live>) -> Vec<AiRoomRecord> {
         let entries: Vec<AiRoomRecord> = {
             let Some(g) = live.rooms.lock() else {
                 return Vec::new();
@@ -351,17 +442,13 @@ impl AiLive {
             .collect();
         for id in gone {
             self.stored().remove(&id);
-            self.seq_state().forget(&id);
+            self.seq_state().drop_room(&id);
+            self.unsettled().remove(&id);
             if self.rooms.remove_room(&id).is_some() {
                 tracing::info!(room = %id, "an AI room was deleted; its process is ended");
             }
             // The history does not follow the room records (bridge-storage `clear_room`).
-            let clearing = self.log.clear_room(id.clone());
-            self.runtime.spawn(async move {
-                if let Err(e) = clearing.await {
-                    tracing::error!(room = %id, error = %e, "the history of a deleted AI room was not deleted");
-                }
-            });
+            self.clear_history(id);
         }
         let mut restoring = self.restoring.lock().unwrap_or_else(|p| p.into_inner());
         entries
@@ -429,22 +516,30 @@ impl AiLive {
     /// The phase is read before the rooms mutex, the table of stored ids inside it: a record is
     /// added to the rooms (under that mutex) before the room's phase leaves `awaiting_ready` and
     /// before its id is added to the table, so "not in the rooms, but in the table" is a deletion.
+    ///
+    /// Of those, only devices with device permission `room.read` (as `room.list`, `sync.request`
+    /// and `history.page` need it; S7 review), read from the registry after the rooms mutex.
     fn viewers(&self, live: &Live, room: &str, creator: &str) -> Vec<String> {
         let phase = self.rooms.get(room).map(|h| h.phase());
-        let Some(g) = live.rooms.lock() else {
-            return Vec::new();
+        let list: Vec<String> = {
+            let Some(g) = live.rooms.lock() else {
+                return Vec::new();
+            };
+            match g.ai_rooms.get(room) {
+                Some(e) => e
+                    .acl
+                    .grants()
+                    .filter(|(_, p)| p.contains(&RoomPermission::View))
+                    .map(|(d, _)| d.to_owned())
+                    .collect(),
+                None if self.stored().contains(room) => Vec::new(),
+                None if is_creating(phase) => vec![creator.to_owned()],
+                None => Vec::new(),
+            }
         };
-        match g.ai_rooms.get(room) {
-            Some(e) => e
-                .acl
-                .grants()
-                .filter(|(_, p)| p.contains(&RoomPermission::View))
-                .map(|(d, _)| d.to_owned())
-                .collect(),
-            None if self.stored().contains(room) => Vec::new(),
-            None if is_creating(phase) => vec![creator.to_owned()],
-            None => Vec::new(),
-        }
+        list.into_iter()
+            .filter(|d| live.backend.device_has(d, perm::ROOM_READ))
+            .collect()
     }
 
     /// May `device` do what needs `perm` in `room`? Stored: its ACL. Being created: its creator.
@@ -516,7 +611,7 @@ impl AiLive {
     fn state_now(&self, live: &Live, h: &AiRoomHandle, device: &str) -> Value {
         let info = self.info(live, h);
         let lease = lease_view_json(live, h.lease_view().as_ref(), device);
-        Self::state_payload(
+        let mut p = Self::state_payload(
             h.room_id(),
             &info,
             h.phase(),
@@ -524,7 +619,10 @@ impl AiLive {
             h.session_id().as_deref(),
             h.input_locked(),
             lease,
-        )
+        );
+        // Not stored: as it is now (S7 review: a `history.unavailable` that was not taken).
+        p["historyUnavailable"] = json!(h.history_blocked());
+        p
     }
 
     fn state_reply(&self, live: &Live, h: &AiRoomHandle, device: &str, crid: &str) -> ServerEvent {

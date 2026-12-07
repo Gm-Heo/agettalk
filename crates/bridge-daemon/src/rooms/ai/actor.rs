@@ -228,7 +228,8 @@ pub(super) struct Shared {
     /// New, random, for every start (`room.state.sessionId`, `room.ready`); `None` before the
     /// first start after a Bridge restart.
     pub(super) session_id: Option<String>,
-    /// The history could not record the room's events (S7): no input until the next start.
+    /// The history could not record the room's events (S7): no input until the next start or
+    /// until it records again ([`AiRoomHandle::history_ok`]).
     pub(super) history_blocked: bool,
     /// Messages whose `message.user` and `queued` are recorded: they may be written
     /// ([`AiDeps::recorded_input`]). Only ids still in the queue are kept.
@@ -534,7 +535,8 @@ impl AiRoomHandle {
     pub fn queued_events(&self) -> usize {
         self.0.events.max_capacity() - self.0.events.capacity()
     }
-    /// The history could not record the room's events: input is locked until the next start.
+    /// The history could not record the room's events: input is locked until the next start
+    /// or [`Self::history_ok`].
     pub fn history_blocked(&self) -> bool {
         self.0.lock().history_blocked
     }
@@ -822,8 +824,9 @@ impl AiRoomHandle {
     }
 
     /// The history could not record one of the room's events (S7, design §5.2 fail closed):
-    /// input is locked until the next start and what waits fails (`history_unavailable`); the
-    /// process keeps running (unlike `consumer_stalled`). True the first time (until a start).
+    /// input is locked (until the next start or [`Self::history_ok`]) and what waits fails
+    /// (`history_unavailable`); the process keeps running (unlike `consumer_stalled`). True the
+    /// first time (until the lock is lifted).
     pub fn history_failed(&self) -> bool {
         let mut s = self.0.lock();
         if s.history_blocked {
@@ -834,6 +837,20 @@ impl AiRoomHandle {
         s.fail_queue(&room_id, FailReason::HistoryUnavailable);
         s.recorded.clear();
         s.state_dirty = true;
+        s.wake();
+        true
+    }
+
+    /// The history records again (S7 review: a later commit or a probe succeeded): the lock of
+    /// [`Self::history_failed`] is lifted without a restart. What failed then stays failed;
+    /// nothing is written again. True if the room was locked by it. The caller tells the
+    /// viewers (`room.state`); the actor is not asked for one.
+    pub fn history_ok(&self) -> bool {
+        let mut s = self.0.lock();
+        if !s.history_blocked {
+            return false;
+        }
+        s.history_blocked = false;
         s.wake();
         true
     }

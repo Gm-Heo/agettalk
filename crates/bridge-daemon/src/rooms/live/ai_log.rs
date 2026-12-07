@@ -37,6 +37,10 @@ pub(crate) trait EventLog: Send + Sync {
         n: usize,
     ) -> BoxFut<Result<Vec<HistoryEvent>, HistoryError>>;
     fn clear_room(&self, room: String) -> BoxFut<Result<u64, HistoryError>>;
+    /// A commit that stores nothing: whether appends work now ([`History::probe`]).
+    fn probe(&self) -> BoxFut<Result<(), HistoryError>>;
+    /// Rooms that have events ([`History::room_ids`]).
+    fn room_ids(&self) -> BoxFut<Result<Vec<String>, HistoryError>>;
 }
 
 impl EventLog for History {
@@ -88,6 +92,16 @@ impl EventLog for History {
         let h = self.clone();
         Box::pin(async move { h.clear_room(&room).await })
     }
+
+    fn probe(&self) -> BoxFut<Result<(), HistoryError>> {
+        let h = self.clone();
+        Box::pin(async move { h.probe().await })
+    }
+
+    fn room_ids(&self) -> BoxFut<Result<Vec<String>, HistoryError>> {
+        let h = self.clone();
+        Box::pin(async move { h.room_ids().await })
+    }
 }
 
 /// `history.db` could not be opened: every append fails (the rooms' input locks, fail closed,
@@ -137,6 +151,14 @@ impl EventLog for Unavailable {
     fn clear_room(&self, _: String) -> BoxFut<Result<u64, HistoryError>> {
         Box::pin(async { Err(stopped()) })
     }
+
+    fn probe(&self) -> BoxFut<Result<(), HistoryError>> {
+        Box::pin(async { Err(stopped()) })
+    }
+
+    fn room_ids(&self) -> BoxFut<Result<Vec<String>, HistoryError>> {
+        Box::pin(async { Err(stopped()) })
+    }
 }
 
 /// An in-memory history for tests, with the semantics of [`History`] that the AI rooms rely on
@@ -171,11 +193,24 @@ pub(crate) mod mem {
         pub state: Mutex<State>,
         /// Appends fail (`NotSaved`) while set.
         pub fail: AtomicBool,
-        /// Appends wait for this (a commit that takes its time) while `hold` is set.
+        /// Appends (and probes) wait for this (a commit that takes its time) while `hold` is set.
         pub hold: AtomicBool,
         pub release: Notify,
         /// Concurrent reads seen (the most at once).
         pub reads: Mutex<(usize, usize)>,
+        /// Appends of these rooms fail (`NotSaved`), the others of the same call go through.
+        pub fail_rooms: Mutex<HashSet<String>>,
+        /// `page`, `range` and `replay_complete` wait for `read_release` while this is set (a
+        /// slow history).
+        pub hold_reads: AtomicBool,
+        pub read_release: Notify,
+        /// `clear_room` fails while set.
+        pub fail_clear: AtomicBool,
+        /// Probes asked for.
+        pub probes: std::sync::atomic::AtomicUsize,
+        /// Runs once, on the state, when the next `range` is read (a trim during a replay).
+        #[allow(clippy::type_complexity)]
+        pub on_range: Mutex<Option<Box<dyn FnOnce(&mut State) + Send>>>,
     }
 
     impl MemLog {
@@ -210,6 +245,54 @@ pub(crate) mod mem {
         fn read_end(&self) {
             self.reads.lock().unwrap().0 -= 1;
         }
+
+        /// Let held appends (and probes) go on.
+        pub(crate) fn release_hold(&self) {
+            self.hold.store(false, Ordering::SeqCst);
+            self.release.notify_waiters();
+        }
+
+        /// Let held reads go on.
+        pub(crate) fn release_reads(&self) {
+            self.hold_reads.store(false, Ordering::SeqCst);
+            self.read_release.notify_waiters();
+        }
+
+        async fn wait_writes(&self) {
+            while self.hold.load(Ordering::SeqCst) {
+                let notified = self.release.notified();
+                if !self.hold.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+        }
+
+        async fn wait_reads(&self) {
+            while self.hold_reads.load(Ordering::SeqCst) {
+                let notified = self.read_release.notified();
+                if !self.hold_reads.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+        }
+    }
+
+    /// Ends a read (counted in `reads`) also when its future is dropped while it waits.
+    struct Reading<'a>(&'a MemLog);
+
+    impl<'a> Reading<'a> {
+        fn new(log: &'a MemLog) -> Self {
+            log.read_start();
+            Self(log)
+        }
+    }
+
+    impl Drop for Reading<'_> {
+        fn drop(&mut self) {
+            self.0.read_end();
+        }
     }
 
     fn floor(s: &State, room: &str) -> u64 {
@@ -228,13 +311,8 @@ pub(crate) mod mem {
         fn append_many(&self, events: Vec<NewEvent>) -> BoxFut<Vec<Result<u64, HistoryError>>> {
             let me = self.clone();
             Box::pin(async move {
-                while me.hold.load(Ordering::SeqCst) {
-                    let notified = me.release.notified();
-                    if !me.hold.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    notified.await;
-                }
+                me.wait_writes().await;
+                let failing = me.fail_rooms.lock().unwrap().clone();
                 let mut s = me.state.lock().unwrap();
                 events
                     .into_iter()
@@ -242,7 +320,7 @@ pub(crate) mod mem {
                         if !is_persistent_kind(&e.kind) {
                             return Err(HistoryError::Refused("kind is not persistent"));
                         }
-                        if me.fail.load(Ordering::SeqCst) {
+                        if me.fail.load(Ordering::SeqCst) || failing.contains(&e.room_id) {
                             return Err(HistoryError::NotSaved("injected".into()));
                         }
                         s.last += 1;
@@ -268,9 +346,14 @@ pub(crate) mod mem {
         ) -> BoxFut<Result<RangeFrame, HistoryError>> {
             let me = self.clone();
             Box::pin(async move {
-                me.read_start();
+                let reading = Reading::new(&me);
+                me.wait_reads().await;
                 tokio::task::yield_now().await;
-                let s = me.state.lock().unwrap();
+                let hook = me.on_range.lock().unwrap().take();
+                let mut s = me.state.lock().unwrap();
+                if let Some(f) = hook {
+                    f(&mut s);
+                }
                 let mut frame = RangeFrame {
                     events: Vec::new(),
                     scanned_to: up_to_seq.min(s.last),
@@ -303,7 +386,7 @@ pub(crate) mod mem {
                     }
                 }
                 drop(s);
-                me.read_end();
+                drop(reading);
                 Ok(frame)
             })
         }
@@ -316,7 +399,8 @@ pub(crate) mod mem {
         ) -> BoxFut<Result<Page, HistoryError>> {
             let me = self.clone();
             Box::pin(async move {
-                me.read_start();
+                let reading = Reading::new(&me);
+                me.wait_reads().await;
                 tokio::task::yield_now().await;
                 let s = me.state.lock().unwrap();
                 let mut all: Vec<&HistoryEvent> = s
@@ -336,7 +420,7 @@ pub(crate) mod mem {
                     })
                 };
                 drop(s);
-                me.read_end();
+                drop(reading);
                 out
             })
         }
@@ -344,6 +428,7 @@ pub(crate) mod mem {
         fn replay_complete(&self, after_seq: u64, rooms: HashSet<String>) -> BoxFut<bool> {
             let me = self.clone();
             Box::pin(async move {
+                me.wait_reads().await;
                 let s = me.state.lock().unwrap();
                 after_seq <= s.last
                     && after_seq + 1 >= s.oldest
@@ -379,11 +464,35 @@ pub(crate) mod mem {
         fn clear_room(&self, room: String) -> BoxFut<Result<u64, HistoryError>> {
             let me = self.clone();
             Box::pin(async move {
+                if me.fail_clear.load(Ordering::SeqCst) {
+                    return Err(HistoryError::NotSaved("injected".into()));
+                }
                 let mut s = me.state.lock().unwrap();
                 s.events.retain(|e| e.room_id != room);
                 let first = s.last + 1;
                 s.floors.insert(room, first);
                 Ok(first)
+            })
+        }
+
+        fn probe(&self) -> BoxFut<Result<(), HistoryError>> {
+            let me = self.clone();
+            Box::pin(async move {
+                me.probes.fetch_add(1, Ordering::SeqCst);
+                me.wait_writes().await;
+                if me.fail.load(Ordering::SeqCst) {
+                    return Err(HistoryError::NotSaved("injected".into()));
+                }
+                Ok(())
+            })
+        }
+
+        fn room_ids(&self) -> BoxFut<Result<Vec<String>, HistoryError>> {
+            let me = self.clone();
+            Box::pin(async move {
+                let s = me.state.lock().unwrap();
+                let ids: BTreeSet<String> = s.events.iter().map(|e| e.room_id.clone()).collect();
+                Ok(ids.into_iter().collect())
             })
         }
     }

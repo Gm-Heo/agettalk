@@ -1,8 +1,10 @@
 //! AI rooms on the service WebSocket (slice S6b): commands, authorization, events, store and
 //! hooks, over the real `Live` and `RoomsState` with a fake terminal and launcher, and (at the
 //! end) one real bridge with the bridge-pty fixture.
-
-#![cfg(windows)]
+//!
+//! Everything here but [`real`] runs on every platform (no terminal, no process, no Windows
+//! path is opened: the profile's paths are only checked as strings); `real` needs the Windows
+//! fixture binary.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,6 +26,7 @@ use time::OffsetDateTime;
 use tokio::sync::mpsc;
 
 use super::ai_log::mem::MemLog;
+use super::ai_rooms::AiStream;
 use super::*;
 use crate::rooms::ai::{
     CreateFailed, FailCode, LaunchPlan, Launched, Launcher, PTY_CHANNEL, Phase, Prepared, Stage,
@@ -122,6 +125,8 @@ struct Fake {
     /// The Bridge's emergency lock as the backend reports it.
     emergency: AtomicBool,
     revoked: Mutex<BTreeSet<String>>,
+    /// Devices without device permission `room.read` (the others have it).
+    no_read: Mutex<BTreeSet<String>>,
     /// `request.audit()` of every change that reached the "disk".
     commits: Mutex<Vec<(bridge_storage::AuditEvent, Option<String>, String)>>,
     audits: Mutex<Vec<AuditNote>>,
@@ -184,6 +189,10 @@ impl Backend for FakeBackend {
     }
     fn device_name(&self, id: &str) -> Option<String> {
         Some(format!("name-{id}"))
+    }
+    fn device_has(&self, id: &str, permission: &str) -> bool {
+        self.device_active(id)
+            && !(permission == perm::ROOM_READ && self.fake.no_read.lock().unwrap().contains(id))
     }
     fn exec_mismatch(
         &self,
@@ -273,6 +282,11 @@ impl Drop for Rig {
 }
 
 async fn rig_with(class: ExecClass) -> Rig {
+    rig_on(class, None).await
+}
+
+/// A rig whose AI rooms use `history` (`None`: [`Rig::log`]).
+async fn rig_on(class: ExecClass, history: Option<Arc<dyn ai_log::EventLog>>) -> Rig {
     let mut registry = ExecProfileRegistry::new();
     let profile = registry.create(spec(class), |_| false).unwrap();
     let records =
@@ -296,12 +310,13 @@ async fn rig_with(class: ExecClass) -> Rig {
     let launch = Arc::new(Launch::default());
     let clock = Arc::new(ManualClock::new(1_000_000));
     let log = MemLog::new();
+    let history = history.unwrap_or_else(|| Arc::new(log.clone()));
     assert!(
         live.enable_ai(
             Arc::new(FakeLauncher(launch.clone())),
             clock.clone(),
             Arc::new(|_: &str| None),
-            Arc::new(log.clone()),
+            history,
         )
         .await
     );
@@ -1496,7 +1511,12 @@ async fn sync(r: &Rig, who: &str, after: u64, epoch: Option<String>) -> Vec<Serv
         after_sequence: after,
         history_epoch: epoch,
     };
-    let mut s = r.live.ai_sync(&owner(who), req, "c-sync").unwrap();
+    let raw = serde_json::to_vec(&json!({"type": "sync.request"})).unwrap();
+    let mut s = r
+        .live
+        .ai_sync(&owner(who), &raw, req, "c-sync")
+        .unwrap()
+        .unwrap();
     let mut out = Vec::new();
     while let Some(ev) = tokio::time::timeout(T, s.events.recv()).await.unwrap() {
         out.push(ev);
@@ -1918,6 +1938,11 @@ async fn a_duplicate_send_gets_the_existing_message() {
 
 /// The same rooms and history behind a new `Live` (a Bridge restart).
 async fn reopen(r: &Rig) -> Rig {
+    reopen_with(r, || {}).await
+}
+
+/// [`reopen`], with `between` run once the old rooms are gone and before the new ones start.
+async fn reopen_with(r: &Rig, between: impl FnOnce()) -> Rig {
     // As the Bridge shuts down: processes ended, their last events recorded.
     r.ai().rooms.on_bridge_shutdown();
     let ai = r.ai().clone();
@@ -1926,6 +1951,7 @@ async fn reopen(r: &Rig) -> Rig {
         .unwrap();
     assert!(ended);
     r.ai().flush().await;
+    between();
     let rooms = r.live.rooms.clone();
     let live = Live::start(
         rooms.clone(),
@@ -1946,14 +1972,17 @@ async fn reopen(r: &Rig) -> Rig {
         )
         .await
     );
-    Rig {
+    let r2 = Rig {
         live,
         log: r.log.clone(),
         fake: r.fake.clone(),
         launch,
         clock,
         profile: r.profile.clone(),
-    }
+    };
+    // What the restart records goes through the sequencer: it is handled before this returns.
+    r2.ai().flush().await;
+    r2
 }
 
 /// S7: after a restart the room is `interrupted` with the generation its history recorded, its
@@ -2045,8 +2074,679 @@ async fn a_restart_keeps_the_generation_and_binds_ready_to_the_session() {
     assert!(active.sequence.is_some());
 }
 
+// ------------------------------------------------------------------ S7 review: slow and failing history
+
+/// Short time limits for the sequencer (probes every 100 ms) and the reads, changed by `f`.
+fn quick(r: &Rig, f: impl FnOnce(&mut ai_rooms::Times)) {
+    let mut t = ai_rooms::Times {
+        probe_every: Duration::from_millis(100),
+        ..Default::default()
+    };
+    f(&mut t);
+    r.ai().set_times(t);
+}
+
+fn mid(ev: &ServerEvent) -> String {
+    assert_eq!(ev.kind, "message.accepted", "{:?}", ev.payload);
+    ev.payload["messageId"].as_str().unwrap().to_owned()
+}
+
+fn failed_delivery<'a>(id: &'a str) -> impl Fn(&ServerEvent) -> bool + 'a {
+    move |e| {
+        e.kind == "message.delivery"
+            && e.payload["messageId"] == id
+            && e.payload["state"] == "failed"
+    }
+}
+
+/// Everything a stream answers, until it ends.
+async fn collect(mut s: AiStream) -> Vec<ServerEvent> {
+    let mut out = Vec::new();
+    while let Some(ev) = tokio::time::timeout(T, s.events.recv()).await.unwrap() {
+        out.push(ev);
+    }
+    out
+}
+
+fn sync_req(
+    after: u64,
+    epoch: Option<String>,
+) -> (Vec<u8>, bridge_protocol::messages::SyncRequest) {
+    let raw = serde_json::to_vec(&json!({"type": "sync.request"})).unwrap();
+    let req = bridge_protocol::messages::SyncRequest {
+        after_sequence: after,
+        history_epoch: epoch,
+    };
+    (raw, req)
+}
+
+fn terminal(r: &Rig, i: usize) -> Arc<FakeTerminal> {
+    r.launch.terminals.lock().unwrap()[i].clone()
+}
+
+/// S7 review (1): a commit not answered within `commit_wait` locks its room at once (what waits
+/// fails, nothing is written to the child) and is still awaited, not given up: when it then
+/// succeeds, its events are sent in order with their sequences, and that write unlocks the room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_answered_late_is_sent_in_order_and_writes_nothing() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    quick(&r, |t| t.commit_wait = Duration::from_millis(300));
+    drain(&mut rx);
+    let h = r.ai().rooms.get(&room).unwrap();
+    r.log.hold.store(true, Ordering::SeqCst);
+    let id = mid(&send(&r, A, &room, "one", "c-1"));
+    let un = next(&mut rx, |e| e.kind == "history.unavailable").await;
+    assert_eq!(un.payload["roomId"], room.as_str());
+    assert!(h.history_blocked() && h.input_locked());
+    let early = drain(&mut rx);
+    assert!(early.iter().all(|e| e.sequence.is_none()), "{early:?}");
+    let before = r.log.last();
+    r.log.release_hold();
+    let user = next(&mut rx, |e| e.kind == "message.user").await;
+    let queued = next(&mut rx, delivered(&id, "queued")).await;
+    let failed = next(&mut rx, failed_delivery(&id)).await;
+    assert_eq!(failed.payload["reason"], "history_unavailable");
+    let (u, q, f) = (
+        user.sequence.unwrap(),
+        queued.sequence.unwrap(),
+        failed.sequence.unwrap(),
+    );
+    assert!(before < u && u < q && q < f, "{before} {u} {q} {f}");
+    // The late commit worked: the room is unlocked, and nothing was written for "one".
+    until(|| !h.history_blocked()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        r.launch.last().written().is_empty(),
+        "written although its commit's outcome was unknown"
+    );
+    assert_eq!(r.launch.last().kills(), 0);
+    assert_eq!(send(&r, A, &room, "two", "c-2").kind, "message.accepted");
+    until(|| r.launch.last().written() == [b"two\r".to_vec()]).await;
+}
+
+/// S7 review (1), (2): a late commit that fails sends nothing and keeps the room locked; while
+/// the history refuses, probes fail too; once it records again, a probe unlocks the room and its
+/// viewers get `room.state` (input open, `historyUnavailable: false`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_that_fails_late_sends_nothing_and_a_probe_unlocks() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    quick(&r, |t| t.commit_wait = Duration::from_millis(300));
+    drain(&mut rx);
+    let h = r.ai().rooms.get(&room).unwrap();
+    r.log.hold.store(true, Ordering::SeqCst);
+    let id = mid(&send(&r, A, &room, "one", "c-1"));
+    next(&mut rx, |e| e.kind == "history.unavailable").await;
+    r.log.fail.store(true, Ordering::SeqCst);
+    r.log.release_hold();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let out = drain(&mut rx);
+    assert!(
+        out.iter().all(|e| e.payload["messageId"] != id.as_str()),
+        "{out:?}"
+    );
+    assert!(h.history_blocked());
+    assert!(
+        r.log.probes.load(Ordering::SeqCst) >= 1,
+        "probes while locked"
+    );
+    assert_eq!(code(&send(&r, A, &room, "x", "c-x")), "room.input_locked");
+    let dup = r.live.ai_duplicate(&owner(A), "c-1").unwrap();
+    assert_eq!(dup.payload["state"], "failed");
+    assert_eq!(dup.payload["reason"], "history_unavailable");
+    r.log.fail.store(false, Ordering::SeqCst);
+    let st = next(&mut rx, |e| {
+        e.kind == "room.state"
+            && e.payload["historyUnavailable"] == false
+            && e.payload["inputLocked"] == false
+    })
+    .await;
+    assert_eq!(st.sequence, None);
+    assert!(!h.history_blocked());
+    assert!(
+        r.log
+            .events()
+            .iter()
+            .all(|e| !String::from_utf8_lossy(&e.body).contains(&id)),
+        "the message was recorded after all"
+    );
+    assert!(r.launch.last().written().is_empty());
+    assert_eq!(send(&r, A, &room, "two", "c-2").kind, "message.accepted");
+    until(|| r.launch.last().written() == [b"two\r".to_vec()]).await;
+}
+
+/// S7 review (1): a commit not answered within `hard_wait` makes the sequencer unavailable: every
+/// AI room locks, and later persistent events are neither appended nor sent. When the commit
+/// ends after all, its events are sent and the sequencer appends again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_never_answered_makes_the_sequencer_unavailable() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let one = active(&r, &mut rx).await;
+    let two = active(&r, &mut rx).await;
+    quick(&r, |t| {
+        t.commit_wait = Duration::from_millis(200);
+        t.hard_wait = Duration::from_millis(600);
+    });
+    drain(&mut rx);
+    let (h1, h2) = (
+        r.ai().rooms.get(&one).unwrap(),
+        r.ai().rooms.get(&two).unwrap(),
+    );
+    r.log.hold.store(true, Ordering::SeqCst);
+    let id = mid(&send(&r, A, &one, "a", "c-1"));
+    until(|| h1.history_blocked()).await;
+    assert!(!h2.history_blocked(), "only the late commit's room, first");
+    until(|| h2.history_blocked()).await;
+    // Unavailable: the stop's events are not appended (the history still holds the commit).
+    let ev = cmd(
+        &r,
+        &owner(A),
+        "room.stop",
+        json!({"roomId": two}),
+        None,
+        "c-s",
+    );
+    assert_eq!(ev.kind, "room.state", "{:?}", ev.payload);
+    until(|| h2.phase() == Phase::Ended).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(drain(&mut rx).iter().all(|e| e.sequence.is_none()));
+    r.log.release_hold();
+    let user = next(&mut rx, |e| e.kind == "message.user").await;
+    assert_eq!(user.payload["messageId"], id.as_str());
+    assert!(user.sequence.is_some());
+    until(|| !h1.history_blocked() && !h2.history_blocked()).await;
+    assert!(
+        !r.log
+            .events()
+            .iter()
+            .any(|e| e.room_id == two && e.kind == "session.ended"),
+        "recorded while unavailable"
+    );
+    let b = mid(&send(&r, A, &one, "b", "c-2"));
+    next(&mut rx, delivered(&b, "sent")).await;
+    assert_eq!(terminal(&r, 0).written(), [b"b\r".to_vec()]);
+}
+
+/// S7 review (7): one batch with events of two rooms, one of which the history refuses: the
+/// other room's events are committed, sent and written; the refused room's are neither, it is
+/// locked (and not unlocked by that batch), and a probe unlocks it later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_that_fails_in_part_sends_only_what_was_committed() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let one = active(&r, &mut rx).await;
+    let two = active(&r, &mut rx).await;
+    // No probe here: the next commit that works unlocks.
+    quick(&r, |t| t.probe_every = Duration::from_secs(600));
+    drain(&mut rx);
+    r.log.hold.store(true, Ordering::SeqCst);
+    let a = mid(&send(&r, A, &one, "a", "c-1"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.log.fail_rooms.lock().unwrap().insert(two.clone());
+    // Both wait behind the held commit, and go in the next batch together.
+    let b = mid(&send(&r, A, &two, "b", "c-2"));
+    let c = mid(&send(&r, A, &one, "c", "c-3"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    r.log.release_hold();
+    let (mut sent_a, mut sent_c, mut unavailable) = (false, false, None);
+    tokio::time::timeout(T, async {
+        while !(sent_a && sent_c && unavailable.is_some()) {
+            let e = rx.recv().await.unwrap();
+            sent_a |= delivered(&a, "sent")(&e);
+            sent_c |= delivered(&c, "sent")(&e);
+            if e.kind == "history.unavailable" {
+                unavailable = Some(e.payload["roomId"].clone());
+            }
+        }
+    })
+    .await
+    .expect("in time");
+    assert_eq!(unavailable.unwrap(), two.as_str());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        drain(&mut rx)
+            .iter()
+            .all(|e| e.payload["messageId"] != b.as_str() || e.sequence.is_none()),
+    );
+    let (h1, h2) = (
+        r.ai().rooms.get(&one).unwrap(),
+        r.ai().rooms.get(&two).unwrap(),
+    );
+    assert!(h2.history_blocked() && !h1.history_blocked());
+    assert_eq!(
+        terminal(&r, 0).written(),
+        [b"a\r".to_vec(), b"c\r".to_vec()]
+    );
+    assert!(terminal(&r, 1).written().is_empty());
+    assert!(
+        !r.log
+            .events()
+            .iter()
+            .any(|e| e.room_id == two && String::from_utf8_lossy(&e.body).contains(&b))
+    );
+    // A commit of another room that works unlocks it.
+    r.log.fail_rooms.lock().unwrap().clear();
+    let d = mid(&send(&r, A, &one, "d", "c-4"));
+    next(&mut rx, delivered(&d, "sent")).await;
+    until(|| !h2.history_blocked()).await;
+    assert_eq!(r.log.probes.load(Ordering::SeqCst), 0);
+}
+
+/// S7 review (7): with no history at all (`history.db` could not be opened) everything fails
+/// closed: a room reaches `active` but its input is locked and stays so (probes fail), nothing is
+/// sent with a sequence, a sync is a snapshot marked `unavailable`, a page is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_history_everything_fails_closed() {
+    let r = rig_on(ExecClass::Cli, Some(Arc::new(ai_log::Unavailable))).await;
+    quick(&r, |_| {});
+    let (_ga, mut rx) = r.live.register(A);
+    let ev = create(
+        &r,
+        &owner(A),
+        json!({"profileId": r.profile, "name": "ai"}),
+        "c-1",
+    );
+    let room = ev.payload["roomId"].as_str().unwrap().to_owned();
+    next(&mut rx, phase_is("awaiting_ready")).await;
+    let ok = cmd(
+        &r,
+        &owner(A),
+        "room.ready",
+        ready_p(&r, &room, 1),
+        None,
+        "c-2",
+    );
+    assert_eq!(ok.kind, "room.state", "{:?}", ok.payload);
+    let un = next(&mut rx, |e| e.kind == "history.unavailable").await;
+    assert_eq!(un.payload["roomId"], room.as_str());
+    let h = r.ai().rooms.get(&room).unwrap();
+    until(|| h.phase() == Phase::Active && h.history_blocked()).await;
+    assert_eq!(code(&send(&r, A, &room, "x", "c-3")), "room.input_locked");
+    assert_eq!(r.live.ai_history_mark(), Some((0, None)));
+    let out = sync(&r, A, 0, None).await;
+    let snaps = snapshots(&out);
+    assert_eq!(snaps.len(), 1, "{out:?}");
+    assert_eq!(snaps[0]["history"], "unavailable");
+    assert_eq!(snaps[0]["state"]["historyUnavailable"], true);
+    assert_eq!(complete(&out), 0);
+    let done = out.last().unwrap();
+    assert_eq!(done.payload["historyEpoch"], Value::Null);
+    assert_eq!(done.payload["historyUnavailable"], json!([room]));
+    let ev = page(&r, &owner(A), json!({"roomId": room, "limit": 10}), None).await;
+    assert_eq!(code(&ev), "history.unavailable");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(h.history_blocked(), "a probe that fails unlocks nothing");
+    assert!(drain(&mut rx).iter().all(|e| e.sequence.is_none()));
+    let list = r.live.room_list(&owner(A), "c-4");
+    assert_eq!(list.payload["rooms"][0]["historyUnavailable"], true);
+    assert_eq!(list.payload["rooms"][0]["inputLocked"], true);
+}
+
+/// S7 review (3): `sync.request` needs device permission `room.read`, a frame without repeated
+/// keys and room in the device's frame limit; live AI events go only to devices with
+/// `room.read` (and ACL `view`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_and_live_events_need_room_read() {
+    let r = rig().await;
+    let (_ga, mut rx_a) = r.live.register(A);
+    let room = active(&r, &mut rx_a).await;
+    acl_edit(&r, &room, |a| a.grant(B, RoomPermission::View).unwrap());
+    r.fake.no_read.lock().unwrap().insert(B.to_owned());
+    let (_gb, mut rx_b) = r.live.register(B);
+    let x = mid(&send(&r, A, &room, "x", "c-1"));
+    next(&mut rx_a, delivered(&x, "sent")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(drain(&mut rx_b).is_empty(), "an event without room.read");
+
+    let refused = |rec: &DeviceRecord, raw: &[u8]| {
+        let (_, req) = sync_req(0, None);
+        match r.live.ai_sync(rec, raw, req, "c-s").unwrap() {
+            Err(ev) => code(&ev),
+            Ok(_) => "streamed".to_owned(),
+        }
+    };
+    let (raw, _) = sync_req(0, None);
+    assert_eq!(
+        refused(&device(B, &[perm::ROOM_WRITE]), &raw),
+        "perm.denied"
+    );
+    let twice = br#"{"type":"sync.request","type":"sync.request"}"#;
+    assert_eq!(refused(&owner(A), twice), "proto.invalid");
+    let c = owner("dev-c");
+    let limited = (0..=100).any(|_| refused(&c, &raw) == "rate.limited");
+    assert!(limited, "sync.request is not frame limited");
+
+    r.fake.no_read.lock().unwrap().clear();
+    let y = mid(&send(&r, A, &room, "y", "c-2"));
+    next(&mut rx_b, delivered(&y, "sent")).await;
+}
+
+/// S7 review (4): every read has a time limit; a replay or page that runs out of it ends with
+/// `history.unavailable` and gives its slot back; while all slots are taken, more are
+/// `rate.limited`; a whole replay is bounded too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_reads_end_and_give_their_slot_back() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let x = mid(&send(&r, A, &room, "x", "c-1"));
+    next(&mut rx, delivered(&x, "sent")).await;
+    let epoch = r.log.epoch_hex();
+    quick(&r, |t| {
+        t.read_wait = Duration::from_millis(200);
+        t.read_each = Duration::from_secs(1);
+    });
+    r.log.hold_reads.store(true, Ordering::SeqCst);
+    let stream = || {
+        let (raw, req) = sync_req(0, Some(epoch.clone()));
+        r.live
+            .ai_sync(&owner(A), &raw, req, "c-s")
+            .unwrap()
+            .unwrap()
+    };
+    let held: Vec<AiStream> = (0..4).map(|_| stream()).collect();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let out = collect(stream()).await;
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(code(&out[0]), "rate.limited");
+    for s in held {
+        let out = collect(s).await;
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(code(&out[0]), "history.unavailable");
+    }
+    // The slots are free again.
+    r.log.release_reads();
+    let out = collect(stream()).await;
+    assert_eq!(complete(&out), r.log.last());
+
+    // A whole replay is bounded, also when each read is not.
+    quick(&r, |t| {
+        t.read_each = Duration::from_secs(30);
+        t.stream_max = Duration::from_millis(300);
+    });
+    r.log.hold_reads.store(true, Ordering::SeqCst);
+    let at = std::time::Instant::now();
+    let out = collect(stream()).await;
+    assert_eq!(code(&out[0]), "history.unavailable");
+    assert!(at.elapsed() < Duration::from_secs(5));
+    // And a page.
+    quick(&r, |t| t.read_each = Duration::from_millis(300));
+    let ev = page(&r, &owner(A), json!({"roomId": room, "limit": 10}), None).await;
+    assert_eq!(code(&ev), "history.unavailable");
+    r.log.release_reads();
+    let ev = page(&r, &owner(A), json!({"roomId": room, "limit": 10}), None).await;
+    assert_eq!(ev.kind, "history.page.result");
+}
+
+/// S7 review (5): a restart whose room history fails its seal: the room is `interrupted` with a
+/// generation the history cannot hold yet (its last sequence + 1), its input stays locked (a
+/// write that works does not unlock it), its replay is a snapshot marked `damaged`; a start
+/// unlocks it and counts on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_whose_history_cannot_be_read_stays_locked() {
+    let r = rig().await;
+    let (ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let x = mid(&send(&r, A, &room, "x", "c-1"));
+    next(&mut rx, delivered(&x, "sent")).await;
+    drop((ga, rx));
+    let mut last = 0;
+    let r2 = reopen_with(&r, || {
+        let mut s = r.log.state.lock().unwrap();
+        let bad = s
+            .events
+            .iter()
+            .rev()
+            .find(|e| e.room_id == room && (e.kind == "room.state" || e.kind == "session.ended"))
+            .unwrap()
+            .seq;
+        s.corrupt.insert(bad);
+        last = s.last;
+    })
+    .await;
+    let h = r2.ai().rooms.get(&room).expect("restored");
+    let generation = u32::try_from(last + 1).unwrap();
+    assert_eq!(
+        (h.phase(), h.generation()),
+        (Phase::Interrupted, generation)
+    );
+    assert!(h.history_blocked());
+    // Its `interrupted` state is recorded with that generation; that write unlocks nothing.
+    until(|| {
+        r.log.events().iter().any(|e| {
+            e.room_id == room
+                && e.kind == "room.state"
+                && serde_json::from_slice::<Value>(&e.body).unwrap()["p"]["generation"]
+                    == generation
+        })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(h.history_blocked());
+    let out = sync(&r2, A, 0, Some(r.log.epoch_hex())).await;
+    let snaps = snapshots(&out);
+    assert_eq!(snaps.len(), 1, "{out:?}");
+    assert_eq!(snaps[0]["history"], "damaged");
+    assert!(out.iter().all(|e| e.sequence.is_none()));
+    let (_g2, mut rx2) = r2.live.register(A);
+    let st = cmd(
+        &r2,
+        &owner(A),
+        "room.start",
+        json!({"roomId": room, "resume": false}),
+        None,
+        "c-s",
+    );
+    assert_eq!(st.kind, "room.state", "{:?}", st.payload);
+    let waiting = next(&mut rx2, phase_is("awaiting_ready")).await;
+    assert_eq!(waiting.payload["generation"], generation + 1);
+    assert!(!h.history_blocked());
+}
+
+/// S7 review (7): a device whose `view` is taken back while its replay waits for the history
+/// gets nothing of that room (neither events nor a snapshot).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_taken_back_during_a_replay_ends_it_for_that_room() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let x = mid(&send(&r, A, &room, "x", "c-1"));
+    next(&mut rx, delivered(&x, "sent")).await;
+    acl_edit(&r, &room, |a| a.grant(B, RoomPermission::View).unwrap());
+    r.log.hold_reads.store(true, Ordering::SeqCst);
+    let (raw, req) = sync_req(0, Some(r.log.epoch_hex()));
+    let s = r
+        .live
+        .ai_sync(&owner(B), &raw, req, "c-s")
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    acl_edit(&r, &room, |a| a.revoke(B, RoomPermission::View));
+    r.log.release_reads();
+    let out = collect(s).await;
+    assert_eq!(out.len(), 1, "{out:?}");
+    complete(&out);
+}
+
+/// S7 review (6): a room trimmed while it is replayed (its floor rose past the client's point)
+/// gets a snapshot after its replayed events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_room_trimmed_during_its_replay_gets_a_snapshot_after_it() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let x = mid(&send(&r, A, &room, "x", "c-1"));
+    next(&mut rx, delivered(&x, "sent")).await;
+    let last = r.log.last();
+    let trimmed = room.clone();
+    *r.log.on_range.lock().unwrap() = Some(Box::new(move |s| {
+        s.floors.insert(trimmed, last);
+    }));
+    let out = sync(&r, A, 0, Some(r.log.epoch_hex())).await;
+    let at = out
+        .iter()
+        .position(|e| e.kind == "sync.snapshot")
+        .expect("a snapshot");
+    assert!(out[..at].iter().any(|e| e.sequence.is_some()), "{out:?}");
+    assert_eq!(out[at].payload["rooms"][0]["roomId"], room.as_str());
+    assert_eq!(complete(&out), last);
+}
+
+/// S7 review (6): the history of a deleted room whose clearing failed is cleared at the next
+/// start (or by a later reconcile).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_history_of_a_deleted_room_is_cleared_later() {
+    let r = rig().await;
+    let (ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let x = mid(&send(&r, A, &room, "x", "c-1"));
+    next(&mut rx, delivered(&x, "sent")).await;
+    drop((ga, rx));
+    r.log.fail_clear.store(true, Ordering::SeqCst);
+    r.live.rooms.lock().unwrap().ai_rooms.remove(&room);
+    r.live.tick();
+    until(|| r.ai().rooms.get(&room).is_none()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(r.log.events().iter().any(|e| e.room_id == room));
+    r.log.fail_clear.store(false, Ordering::SeqCst);
+    let _r2 = reopen(&r).await;
+    until(|| !r.log.events().iter().any(|e| e.room_id == room)).await;
+}
+
+/// S7 review (6): a `history.unavailable` that a WebSocket did not take (its queue was full) is
+/// sent again (it has no sequence, so no `sync.gap` covers it), and `room.list` shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_history_unavailable_not_taken_is_sent_again() {
+    let r = rig().await;
+    let (_ga, mut rx_a) = r.live.register(A);
+    let room = active(&r, &mut rx_a).await;
+    acl_edit(&r, &room, |a| a.grant(B, RoomPermission::View).unwrap());
+    let (_gb, mut rx_b) = r.live.register(B);
+    for _ in 0..EVENT_QUEUE {
+        r.live.outbox.try_send(
+            B,
+            ai_event_for_test(&room, "room.activity", json!({"v": 1})),
+        );
+    }
+    r.log.fail.store(true, Ordering::SeqCst);
+    send(&r, A, &room, "x", "c-1");
+    next(&mut rx_a, |e| e.kind == "history.unavailable").await;
+    // Sent to A, then (not taken) to B: kept for B.
+    until(|| {
+        r.live
+            .outbox
+            .lock()
+            .ai_unavailable
+            .values()
+            .any(|s| s.contains(&room))
+    })
+    .await;
+    // Room again: the next AI event to B (or the ticker's flush) sends it first.
+    let drained = drain(&mut rx_b);
+    let ev = match drained
+        .into_iter()
+        .find(|e| e.kind == "history.unavailable")
+    {
+        Some(ev) => ev,
+        None => {
+            r.live.outbox.flush_ai_gaps();
+            next(&mut rx_b, |e| e.kind == "history.unavailable").await
+        }
+    };
+    assert_eq!(ev.payload["roomId"], room.as_str());
+    let list = r.live.room_list(&owner(B), "c-2");
+    assert_eq!(list.payload["rooms"][0]["historyUnavailable"], true);
+}
+
+/// S7 review (7): the sequencer over a real `history.db`: what is sent is what was committed
+/// (same sequence, same order); a commit that fails locks the room, and once the history
+/// records again a probe unlocks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sequencer_over_a_real_history() {
+    use bridge_storage::history::{
+        History, HistoryFault, HistoryFaultHook, HistoryKey, HistoryOptions,
+    };
+    let root = bridge_storage::test_support::TestRoot::new();
+    let failing = Arc::new(AtomicBool::new(false));
+    let f = failing.clone();
+    let hook: HistoryFaultHook = Arc::new(move |p| {
+        if p == HistoryFault::BeforeCommit && f.load(Ordering::SeqCst) {
+            Err(std::io::Error::other("injected"))
+        } else {
+            Ok(())
+        }
+    });
+    let mut o = HistoryOptions::new(root.data(), HistoryKey::for_tests(5), None);
+    o.fault_hook = Some(hook);
+    let (history, _) = History::open_with(o).await.unwrap();
+    let r = rig_on(ExecClass::Cli, Some(Arc::new(history.clone()))).await;
+    quick(&r, |_| {});
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let x = mid(&send(&r, A, &room, "x", "c-1"));
+    let user = next(&mut rx, |e| e.kind == "message.user").await;
+    let queued = next(&mut rx, delivered(&x, "queued")).await;
+    let sent = next(&mut rx, delivered(&x, "sent")).await;
+    let page = history.page(&room, None, 100).await.unwrap();
+    let stored: Vec<(u64, String)> = page
+        .events
+        .iter()
+        .map(|e| (e.seq, e.kind.clone()))
+        .collect();
+    for (ev, kind) in [
+        (&user, "message.user"),
+        (&queued, "message.delivery"),
+        (&sent, "message.delivery"),
+    ] {
+        assert!(
+            stored.contains(&(ev.sequence.unwrap(), kind.to_owned())),
+            "{stored:?}"
+        );
+    }
+    assert_eq!(
+        r.live.ai_history_mark().unwrap().0,
+        history.progress().unwrap().seq
+    );
+    let h = r.ai().rooms.get(&room).unwrap();
+    failing.store(true, Ordering::SeqCst);
+    let y = mid(&send(&r, A, &room, "y", "c-2"));
+    next(&mut rx, |e| e.kind == "history.unavailable").await;
+    until(|| h.history_blocked()).await;
+    failing.store(false, Ordering::SeqCst);
+    next(&mut rx, |e| {
+        e.kind == "room.state" && e.payload["historyUnavailable"] == false
+    })
+    .await;
+    assert!(!h.history_blocked());
+    let z = mid(&send(&r, A, &room, "z", "c-3"));
+    next(&mut rx, delivered(&z, "sent")).await;
+    assert_eq!(
+        r.launch.last().written(),
+        [b"x\r".to_vec(), b"z\r".to_vec()]
+    );
+    // Of "y" at most its end state (`failed`, recorded once the history worked again).
+    let page = history.page(&room, None, 100).await.unwrap();
+    let with_y: Vec<String> = page
+        .events
+        .iter()
+        .map(|e| String::from_utf8_lossy(&e.body).into_owned())
+        .filter(|b| b.contains(&y))
+        .collect();
+    assert!(
+        with_y.iter().all(|b| b.contains("\"state\":\"failed\"")),
+        "{with_y:?}"
+    );
+    drop(r);
+    history.close().await.unwrap();
+}
+
 // ---------------------------------------------------------------- one real bridge, real child
 
+#[cfg(windows)]
 mod real {
     use super::*;
     use crate::rooms::exec::{ExecConfirm, ExecDone, ExecInput, ExecOutcome, ExecRequest};

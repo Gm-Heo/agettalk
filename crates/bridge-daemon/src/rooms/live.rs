@@ -29,7 +29,7 @@
 //! (detached, `nohup`, ignored signals). A command whose result is lost is `unknown` and is
 //! never retried.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -168,6 +168,12 @@ pub(crate) trait Backend: Send + Sync {
     /// The name the owner gave a paired device (AI rooms show the lease holder by name).
     fn device_name(&self, _device_id: &str) -> Option<String> {
         None
+    }
+    /// Registered, not revoked, and holding device permission `permission` now (the registry,
+    /// read for each event: AI room events need `room.read`, S7 review). Default: no (fail
+    /// closed).
+    fn device_has(&self, _device_id: &str, _permission: &str) -> bool {
+        false
     }
     /// An AI room's identity check found `reasons` (S6b): mark the execution profile
     /// `needs_reapproval` (in memory at once), save it with an `execIdentityMismatch` entry, and end
@@ -356,6 +362,10 @@ struct OutboxState {
     /// told `sync.gap` before its next AI event, or by the ticker, and catches up with
     /// `sync.request`.
     ai_gaps: HashMap<u64, (u64, u64)>,
+    /// Per WebSocket: rooms whose `history.unavailable` (no `sequence`, so no `sync.gap`) it did
+    /// not take. Sent again like a gap (S7 review); `room.state.historyUnavailable` and
+    /// `sync.complete.historyUnavailable` carry the same state.
+    ai_unavailable: HashMap<u64, BTreeSet<String>>,
 }
 
 impl OutboxState {
@@ -496,6 +506,7 @@ impl Drop for OutboxGuard {
                     g.lost(&self.device, None, gap);
                 }
                 g.ai_gaps.remove(&self.id);
+                g.ai_unavailable.remove(&self.id);
                 // In the same step as the count, so a quick reconnect can't be overtaken.
                 // Order: outbox, then the AI rooms (never the other way).
                 if empty && let Some(ai) = live.ai.get() {
@@ -695,32 +706,88 @@ impl Outbox {
             if self.flush_ai_gap(id, &s) && s.try_send(ev.clone()).is_ok() {
                 continue;
             }
+            let mut g = self.lock();
             if let Some(seq) = ev.sequence {
-                let mut g = self.lock();
                 let e = g.ai_gaps.entry(id).or_insert((seq, seq));
                 e.0 = e.0.min(seq);
                 e.1 = e.1.max(seq);
+            } else if ev.kind == "history.unavailable"
+                && let Some(room) = ev.room_id.clone()
+            {
+                // Not covered by a `sync.gap`: kept to be sent again (one per room).
+                g.ai_unavailable.entry(id).or_default().insert(room);
             }
+            drop(g);
             tracing::warn!(device = %device, kind = %ev.kind, "AI room event dropped: websocket queue full");
         }
     }
 
-    /// Send `id`'s AI gap, if it has one. `false`: it still has one.
-    fn flush_ai_gap(&self, id: u64, s: &mpsc::Sender<ServerEvent>) -> bool {
-        let Some(gap) = self.lock().ai_gaps.get(&id).copied() else {
-            return true;
-        };
-        let p = json!({"v": wire::EVENT_VERSION, "fromSequence": gap.0, "toSequence": gap.1});
-        if s.try_send(raw_event("sync.gap", None, p)).is_err() {
-            return false;
+    /// Every WebSocket is told `sync.gap{from, to}` (events committed that were sent to nobody:
+    /// a commit whose sequencer is gone, S7 review). Then the gaps go out where they fit.
+    fn ai_gap_all(&self, from: u64, to: u64) {
+        {
+            let mut g = self.lock();
+            let ids: Vec<u64> = g.sockets.values().flatten().map(|(id, _)| *id).collect();
+            for id in ids {
+                let e = g.ai_gaps.entry(id).or_insert((from, to));
+                e.0 = e.0.min(from);
+                e.1 = e.1.max(to);
+            }
         }
+        self.flush_ai_gaps();
+    }
+
+    /// `room`'s input is unlocked again: a `history.unavailable` still owed for it is stale.
+    fn ai_unavailable_clear(&self, room: &str) {
         let mut g = self.lock();
-        // Grown meanwhile: the larger one is told again (twice is harmless, never less).
-        if g.ai_gaps.get(&id) == Some(&gap) {
+        g.ai_unavailable.retain(|_, set| {
+            set.remove(room);
+            !set.is_empty()
+        });
+    }
+
+    /// Send `id`'s AI gap and its `history.unavailable`s not taken, if it has any. `false`:
+    /// something is still owed.
+    fn flush_ai_gap(&self, id: u64, s: &mpsc::Sender<ServerEvent>) -> bool {
+        let (gap, rooms) = {
+            let g = self.lock();
+            (
+                g.ai_gaps.get(&id).copied(),
+                g.ai_unavailable.get(&id).cloned().unwrap_or_default(),
+            )
+        };
+        if let Some(gap) = gap {
+            let p = json!({"v": wire::EVENT_VERSION, "fromSequence": gap.0, "toSequence": gap.1});
+            if s.try_send(raw_event("sync.gap", None, p)).is_err() {
+                return false;
+            }
+            let mut g = self.lock();
+            // Grown meanwhile: the larger one is told again (twice is harmless, never less).
+            if g.ai_gaps.get(&id) != Some(&gap) {
+                return false;
+            }
             g.ai_gaps.remove(&id);
-            return true;
         }
-        false
+        for room in rooms {
+            let p = json!({
+                "v": wire::EVENT_VERSION,
+                "roomId": room,
+                "code": "history.unavailable",
+            });
+            let mut ev = raw_event("history.unavailable", None, p);
+            ev.room_id = Some(room.clone());
+            if s.try_send(ev).is_err() {
+                return false;
+            }
+            let mut g = self.lock();
+            if let Some(set) = g.ai_unavailable.get_mut(&id) {
+                set.remove(&room);
+                if set.is_empty() {
+                    g.ai_unavailable.remove(&id);
+                }
+            }
+        }
+        true
     }
 
     /// AI gaps owed to a WebSocket that nothing else was sent to since.
@@ -730,7 +797,7 @@ impl Outbox {
             g.sockets
                 .values()
                 .flatten()
-                .filter(|(id, _)| g.ai_gaps.contains_key(id))
+                .filter(|(id, _)| g.ai_gaps.contains_key(id) || g.ai_unavailable.contains_key(id))
                 .map(|(id, s)| (*id, s.clone()))
                 .collect()
         };

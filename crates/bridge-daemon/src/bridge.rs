@@ -1287,13 +1287,23 @@ impl Ops {
             self.save_history_checkpoint().await;
         }
         let weak = Arc::downgrade(self);
+        // A shutdown cancels the network first: from then on the shutdown saves the last
+        // checkpoint itself (`finish_shutdown`), and this one does not race the store's close.
+        let stop = self.network.clone();
         self.runtime.spawn(async move {
             let mut every = tokio::time::interval(HISTORY_CHECKPOINT_EVERY);
             loop {
-                every.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return,
+                    _ = every.tick() => {}
+                }
                 let Some(ops) = weak.upgrade() else {
                     return;
                 };
+                if ops.network.is_cancelled() {
+                    return;
+                }
                 ops.save_history_checkpoint().await;
             }
         });
@@ -2380,6 +2390,15 @@ impl crate::rooms::live::Backend for LiveBackend {
     fn device_name(&self, device_id: &str) -> Option<String> {
         let ops = self.0.upgrade()?;
         ops.state.registry.get(device_id).map(|d| d.name)
+    }
+
+    fn device_has(&self, device_id: &str, permission: &str) -> bool {
+        self.0.upgrade().is_some_and(|ops| {
+            ops.state
+                .registry
+                .get(device_id)
+                .is_some_and(|d| d.revoked_at.is_none() && d.has(permission))
+        })
     }
 
     fn exec_mismatch(

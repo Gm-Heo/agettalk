@@ -570,9 +570,10 @@ fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -
             match state
                 .live
                 .get()
-                .and_then(|live| live.ai_sync(&rec, req, &crid_val))
+                .and_then(|live| live.ai_sync(&rec, bytes, req, &crid_val))
             {
-                Some(stream) => Outcome::Stream(stream),
+                Some(Ok(stream)) => Outcome::Stream(stream),
+                Some(Err(ev)) => Outcome::Reply(*ev),
                 None => Outcome::Reply(error_event(
                     ErrorCode::ProtoNotImplemented,
                     "not enabled",

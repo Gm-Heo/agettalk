@@ -205,6 +205,13 @@ impl HistoryKey {
     fn sealer(&self) -> Result<Sealer, SealError> {
         Sealer::new(self.seal.as_slice(), self.store_id)
     }
+
+    /// **Tests only** (`test-hooks`): a key made from `seed`, for a history in a test directory
+    /// of another crate (no store needed).
+    #[cfg(feature = "test-hooks")]
+    pub fn for_tests(seed: u8) -> Self {
+        Self::derive(&[seed; KEY_LEN], [seed; STORE_ID_LEN]).expect("HKDF of a fixed length")
+    }
 }
 
 /// Random 128 bits, new for every new file and every detected rollback.
@@ -1234,6 +1241,31 @@ impl Db {
         }
     }
 
+    /// A write that stores nothing new: `lastSeq` sealed again with its own value, in a commit
+    /// of its own. Tells whether the history takes writes now (see [`History::probe`]).
+    fn probe(&mut self) -> Result<(), HistoryError> {
+        if let Some(why) = &self.stopped {
+            return Err(HistoryError::Stopped(why.clone()));
+        }
+        let last = self.facts.last_seq;
+        let fault = self.fault.clone();
+        let written = (|| -> Result<(), WriteFailure> {
+            let s = |e: DbError| WriteFailure::Before(e.to_string());
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| s(e.into()))?;
+            put_meta(&tx, &self.sealer, META_LAST, &last.to_be_bytes()).map_err(s)?;
+            commit(tx, &fault)
+        })();
+        match written {
+            Ok(()) => Ok(()),
+            // As for an append: after a failed `commit` nothing is certain.
+            Err(WriteFailure::Commit(why)) => Err(self.stop(why)),
+            Err(WriteFailure::Before(why) | WriteFailure::After(why)) => Err(self.settle(why)),
+        }
+    }
+
     /// Remove every event of a room. Returns its new first sequence: the next one.
     fn clear_room(&mut self, room_id: &str) -> Result<u64, HistoryError> {
         if let Some(why) = &self.stopped {
@@ -1847,6 +1879,25 @@ impl History {
         }
         let room = room_id.to_string();
         self.run(move |db| db.clear_room(&room)).await
+    }
+
+    /// Whether the history takes writes now: one commit that stores nothing new (no event, no
+    /// sequence used). For a caller that locked something after a failed append and wants to
+    /// know when appends would work again. A failure means what it means for an append (a
+    /// failed `commit` stops the history, [`HistoryError::Stopped`] stays).
+    pub async fn probe(&self) -> Result<(), HistoryError> {
+        self.run(|db| db.probe()).await
+    }
+
+    /// The rooms that have events now (a deleted room's history that is still here can be
+    /// found and cleared with [`Self::clear_room`]).
+    pub async fn room_ids(&self) -> Result<Vec<String>, HistoryError> {
+        self.run(|db| {
+            let mut v: Vec<String> = db.facts.rooms.keys().cloned().collect();
+            v.sort();
+            Ok(v)
+        })
+        .await
     }
 
     /// Up to `limit` (1 to [`MAX_PAGE`]) events of a room before `before_seq` (`None`: the

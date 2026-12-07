@@ -1371,6 +1371,70 @@ async fn a_deleted_room_keeps_its_events_until_clear_room() {
     h.close().await.unwrap();
 }
 
+/// S7 review: `room_ids` names the rooms that still have events (a deleted room's leftovers can
+/// be found and cleared), before and after a restart.
+#[tokio::test]
+async fn room_ids_lists_the_rooms_with_events() {
+    let d = Dir::new();
+    let (h, _) = d.open(None).await;
+    assert!(h.room_ids().await.unwrap().is_empty());
+    append_all(&h, "room-b", 1, 2).await;
+    append_all(&h, "room-a", 3, 1).await;
+    assert_eq!(h.room_ids().await.unwrap(), ["room-a", "room-b"]);
+    h.clear_room("room-b").await.unwrap();
+    assert_eq!(h.room_ids().await.unwrap(), ["room-a"]);
+    let cp = h.checkpoint().await.unwrap();
+    h.close().await.unwrap();
+    let (h, _) = d.open(Some(cp)).await;
+    assert_eq!(h.room_ids().await.unwrap(), ["room-a"]);
+    h.close().await.unwrap();
+}
+
+/// S7 review: `probe` commits without storing anything (no event, no sequence used), fails
+/// closed like an append (`NotSaved` before the commit; `Stopped` once a commit of unknown
+/// outcome stopped the history).
+#[tokio::test]
+async fn a_probe_writes_nothing_and_fails_like_an_append() {
+    let d = Dir::new();
+    let (on, hook) = switch(HistoryFault::BeforeCommit);
+    let mut o = d.opts(None);
+    o.fault_hook = Some(hook);
+    let (h, _) = History::open_with(o).await.unwrap();
+    assert_eq!(h.append(ev("room-a", 1)).await.unwrap(), 1);
+    h.probe().await.unwrap();
+    assert_eq!(h.progress().unwrap().seq, 1);
+    on.store(true, Ordering::SeqCst);
+    let e = h.probe().await.unwrap_err();
+    assert!(matches!(e, HistoryError::NotSaved(_)), "{e:?}");
+    on.store(false, Ordering::SeqCst);
+    h.probe().await.unwrap();
+    assert_eq!(
+        h.append(ev("room-a", 2)).await.unwrap(),
+        2,
+        "no sequence used"
+    );
+    let cp = h.checkpoint().await.unwrap();
+    h.close().await.unwrap();
+    // The file is as before: same epoch, same last sequence, no new rows.
+    let (h, rep) = d.open(Some(cp)).await;
+    assert_eq!((rep.reason, rep.last_seq), (None, 2));
+    assert_eq!(seqs(&h.recent("room-a", 10).await.unwrap()), [1, 2]);
+    h.close().await.unwrap();
+
+    let (on, hook) = switch(HistoryFault::AfterCommit);
+    let mut o = d.opts(Some(cp));
+    o.fault_hook = Some(hook);
+    let (h, _) = History::open_with(o).await.unwrap();
+    on.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        h.append(ev("room-a", 3)).await,
+        Err(HistoryError::Unknown(_))
+    ));
+    on.store(false, Ordering::SeqCst);
+    assert!(matches!(h.probe().await, Err(HistoryError::Stopped(_))));
+    h.close().await.unwrap();
+}
+
 /// L7: the store refuses an older checkpoint, which the caller counts as "already saved".
 #[tokio::test]
 async fn an_older_checkpoint_is_refused_by_the_store_and_counted_as_saved() {
