@@ -29,6 +29,7 @@ use time::format_description::well_known::Rfc3339;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::exec_profiles::{ExecProfileRecord, ExecProfiles};
+use crate::history::{HistoryCheckpoint, HistoryCheckpointRow};
 use crate::network::NetworkSettings;
 use crate::rooms::{
     ApprovalKeyRecord, HostKeyRecord, ProfileRecord, RoomRecord, RoomRowV3, RoomsRecords,
@@ -130,6 +131,8 @@ const ROOMS_SINCE: u32 = 3;
 const NETWORK_SINCE: u32 = 4;
 /// The first schema version with execution profiles and AI rooms.
 pub(crate) const AI_ROOMS_SINCE: u32 = 5;
+/// The optional state row of the `history.db` checkpoint (schema 5).
+const HISTORY_ROW: &str = "history";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DbError {
@@ -201,6 +204,9 @@ pub(crate) struct State {
     pub network: NetworkSettings,
     /// Empty before schema 5.
     pub exec_profiles: ExecProfiles,
+    /// The last saved `history.db` checkpoint (`ai-cli-rooms.md` §5.3). `None` before schema 5
+    /// and until the first one is saved. An optional state row of schema 5.
+    pub history: Option<HistoryCheckpoint>,
 }
 
 /// A device record of schema 1, which has no key fingerprint.
@@ -655,6 +661,12 @@ impl State {
         } else if self.network != NetworkSettings::default() {
             return Err(DbError::Encode("network settings need schema 4"));
         }
+        if let Some(cp) = &self.history {
+            if version < AI_ROOMS_SINCE {
+                return Err(DbError::Encode("a history checkpoint needs schema 5"));
+            }
+            state(HISTORY_ROW, to_json(&HistoryCheckpointRow::of(cp))?);
+        }
         let r = &self.rooms;
         for (id, p) in &r.profiles {
             out.insert((Table::Profile, id.clone()), room_row(version, p)?);
@@ -709,6 +721,19 @@ impl State {
             n
         } else {
             NetworkSettings::default()
+        };
+        // Optional, and only from schema 5 on: in an older store this row is an unexpected state
+        // record below.
+        let history = if version >= AI_ROOMS_SINCE {
+            rows.remove(&(Table::State, HISTORY_ROW.to_string()))
+                .map(|body| {
+                    let row: HistoryCheckpointRow = from_json(&body, "history checkpoint")?;
+                    row.checkpoint()
+                        .ok_or_else(|| corrupt("the history checkpoint record is malformed"))
+                })
+                .transpose()?
+        } else {
+            None
         };
         let mut devices = BTreeMap::new();
         let mut rooms = RoomsRecords::default();
@@ -807,6 +832,7 @@ impl State {
             rooms,
             network,
             exec_profiles,
+            history,
         })
     }
 }
@@ -1258,7 +1284,7 @@ pub(crate) fn migrate_one(
 }
 
 /// The schema must be exactly ours: an added trigger or view could change what writes do.
-fn check_objects(conn: &Connection, steps: &[Step]) -> Result<(), DbError> {
+pub(crate) fn check_objects(conn: &Connection, steps: &[Step]) -> Result<(), DbError> {
     let mut want: Vec<(String, String)> = steps
         .iter()
         .copied()
@@ -1746,6 +1772,7 @@ mod tests {
             rooms: RoomsRecords::default(),
             network: NetworkSettings::default(),
             exec_profiles: ExecProfiles::new(),
+            history: None,
         };
         for v in [2, 3, 4, 5] {
             let rows = state(Some(fp)).rows(v).unwrap();
@@ -1799,6 +1826,7 @@ mod tests {
             rooms: RoomsRecords::default(),
             network: NetworkSettings::default(),
             exec_profiles: ExecProfiles::new(),
+            history: None,
         }
     }
 

@@ -331,6 +331,7 @@ fn chain() -> &'static [Index] {
             rooms: Default::default(),
             network: Default::default(),
             exec_profiles: Default::default(),
+            history: None,
         };
         let mut snap = db::initialize(&mut conn, &sealer, db::SCHEMA, state).unwrap();
         let mut all = vec![snap.index.clone()];

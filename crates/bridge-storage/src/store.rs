@@ -594,6 +594,7 @@ pub(crate) struct Checked {
     current: Snapshot,
     anchor_current: bool,
     identity: BridgeIdentity,
+    history_key: crate::history::HistoryKey,
 }
 
 /// Every check of an existing store, in one place: its parts, keys, database, anchor, and that the
@@ -625,6 +626,8 @@ fn check_existing(opts: &StoreOptions, schema: &[Step]) -> Result<Checked, OpenE
     // All key files belong together. Only now does SQLCipher get to read the database.
     let conn = db::connect(&dir.join(DB_FILE), &cipher_key, false)?;
     let sealer = Sealer::new(seal_key, store_id).map_err(|_| OpenError::KeyMismatch(KEYS[0].1))?;
+    let history_key = crate::history::HistoryKey::derive(seal_key, store_id)
+        .map_err(|_| OpenError::KeyMismatch(KEYS[0].1))?;
     let (version, current) = db::load(&conn, &sealer, schema)?;
     let anchor_current = check_anchor(&current, read_anchor(&sealer, &dir)?)?;
 
@@ -653,6 +656,7 @@ fn check_existing(opts: &StoreOptions, schema: &[Step]) -> Result<Checked, OpenE
         current,
         anchor_current,
         identity,
+        history_key,
     })
 }
 
@@ -848,6 +852,12 @@ pub struct Loaded {
     /// The execution profiles of AI rooms (schema 5), by profile id. Empty for a new or
     /// upgraded store.
     pub exec_profiles: crate::exec_profiles::ExecProfiles,
+    /// The key of `history.db`, derived from this store's record sealing key. Only a store that
+    /// passed every check of its data directory gives one out: see [`crate::history`].
+    pub history_key: crate::history::HistoryKey,
+    /// The last saved `history.db` checkpoint (schema 5), for
+    /// [`crate::history::History::open`]. `None` until the first one is saved.
+    pub history_checkpoint: Option<crate::history::HistoryCheckpoint>,
 }
 
 pub(crate) struct Store {
@@ -1059,6 +1069,7 @@ impl Store {
             current,
             anchor_current,
             identity,
+            history_key,
         } = checked;
         let mut store = Self {
             dir: root.join(STORE_DIR),
@@ -1083,6 +1094,8 @@ impl Store {
             rooms: store.current.state.rooms.clone(),
             network: store.current.state.network.clone(),
             exec_profiles: store.current.state.exec_profiles.clone(),
+            history_key,
+            history_checkpoint: store.current.state.history,
         };
         Ok((store, loaded))
     }
@@ -1540,6 +1553,32 @@ impl Store {
         self.current.state.exec_profiles.clone()
     }
 
+    /// Save the `history.db` checkpoint (`ai-cli-rooms.md` §5.3), in one ordinary commit without
+    /// an audit entry. Its sequence never goes down, also not with a new epoch (`History` goes on
+    /// from the checkpoint): `Refused` then, and for a store before schema 5. Saving the same
+    /// checkpoint again writes nothing.
+    pub fn save_history_checkpoint(
+        &mut self,
+        checkpoint: crate::history::HistoryCheckpoint,
+    ) -> Result<(), StoreError> {
+        self.ready()?;
+        if (self.schema.len() as u32) < db::AI_ROOMS_SINCE {
+            return Err(StoreError::Refused("a history checkpoint needs schema 5"));
+        }
+        let old = self.current.state.history;
+        if old.is_some_and(|old| checkpoint.seq < old.seq) {
+            return Err(StoreError::Refused(
+                "the history checkpoint must not go backwards",
+            ));
+        }
+        if old == Some(checkpoint) {
+            return Ok(());
+        }
+        let mut next = self.current.state.clone();
+        next.history = Some(checkpoint);
+        self.commit(next, &[])
+    }
+
     /// One audit entry with a `detail` and no other change (S5-2: a remote connect, a command
     /// about to run, a refusal). `Ok` only once it is on disk.
     pub fn record_audit(&mut self, note: AuditNote) -> Result<(), StoreError> {
@@ -1766,6 +1805,7 @@ pub(crate) fn create_store(opts: &StoreOptions, schema: &[Step]) -> Result<(), O
             rooms: Default::default(),
             network: Default::default(),
             exec_profiles: Default::default(),
+            history: None,
         },
     )?;
     conn.close().map_err(|(_, e)| DbError::from(e))?;

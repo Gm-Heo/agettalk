@@ -11,6 +11,8 @@
 //! * [`rooms`]   the SSH/DB room configuration records (schema 3)
 //! * [`network`] the network settings record (schema 4)
 //! * [`exec_profiles`] the execution profiles of AI CLI rooms (schema 5)
+//! * [`history`] the conversation history of AI rooms: a separate `history.db` (SQLCipher, key
+//!   derived from the store's), group commits, epoch and checkpoint against rollback, retention
 //! * `seal`      per-record encryption bound to store, schema, table and row (inside SQLCipher)
 //! * `db`        schema, migrations, and the root hash that detects edited or replayed rows
 //! * `store`     data directory, crash-safe first run, start-up checks, rollback anchor
@@ -40,6 +42,7 @@ mod db;
 pub mod exec_profiles;
 mod fsutil;
 mod handle;
+pub mod history;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod layout;
 pub mod network;

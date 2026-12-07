@@ -217,6 +217,16 @@ impl StoreHandle {
         self.run(|s| Ok(s.exec_profiles())).await
     }
 
+    /// Save the `history.db` checkpoint. `Ok` only once it is on disk. See
+    /// [`crate::history::History::checkpoint`] for when to call this.
+    pub async fn save_history_checkpoint(
+        &self,
+        checkpoint: crate::history::HistoryCheckpoint,
+    ) -> Result<(), StoreError> {
+        self.run(move |s| s.save_history_checkpoint(checkpoint))
+            .await
+    }
+
     /// One audit entry. `Ok` only once it is on disk.
     pub async fn record_audit(&self, note: crate::db::AuditNote) -> Result<(), StoreError> {
         self.run(move |s| s.record_audit(note)).await

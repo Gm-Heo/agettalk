@@ -1,0 +1,1620 @@
+//! The conversation history of AI rooms: `history.db` (`docs/design/ai-cli-rooms.md` §5.2 to
+//! §5.4, AI-D5 to AI-D7, threat T53).
+//!
+//! A SQLCipher database of its own, next to `store/` in the data directory, so that a busy room
+//! never rewrites the authenticated store (root, anchor, rollback record). It holds only the
+//! **persistent** events of [`PERSISTENT_KINDS`]: the caller never passes the others, nor raw PTY
+//! bytes (a body is a JSON object or empty, and only converted event kinds are accepted).
+//!
+//! * **Key**: [`HistoryKey`], HKDF-SHA256 over the store's record sealing key (salt: the store id,
+//!   info: `agettalk-history-v1`), 64 bytes: the SQLCipher key, then the body sealing key. Only a
+//!   store that opened (and so checked its data directory, `acl`/`acl_unix`) gives one out, in
+//!   [`crate::Loaded::history_key`].
+//! * **File**: `<data dir>/history.db`, WAL, exclusive locking (so no `-shm`), `synchronous=FULL`,
+//!   `secure_delete=ON`, incremental auto-vacuum, and the SQLCipher format pinned and checked by
+//!   [`db::unlock`]. The store's start-up check judges it (and its `-wal`) like every other entry
+//!   of the data directory (owner, permissions, no link). [`History::open`] checks the directory
+//!   path again (`CheckedDir::prepare`) and refuses a link or a folder in its place.
+//! * **Rows**: `event(seq, room_id, kind, body)`; `body` is `flags || payload`, sealed with
+//!   AES-256-GCM ([`Sealer`]) and bound by its associated data to the store, `seq`, `room_id` and
+//!   `kind`. A body put in another row, swapped with another, or copied to another room or kind
+//!   fails to open: the read returns [`HistoryError::Corrupt`], it never skips the row. `meta`
+//!   holds the sealed `historyEpoch` (random 128 bits), `oldestSeq` and `lastSeq`; `room_trim`
+//!   the first sequence still kept per room. Deleting rows is **not** detected (there is no root
+//!   over them): the history is never used for a permission decision.
+//! * **Writer**: one dedicated thread owns the connection. [`History::append`] returns the
+//!   sequence number **only once its commit is on disk**: send nothing to a client before. Appends
+//!   that are queued together go into one commit, at most [`GROUP_COMMIT_MAX`]; the worker never
+//!   waits for more (so no event waits longer than one commit, well within 50 ms). A failed
+//!   commit returns the error to every caller of the batch and uses up no sequence number (fail
+//!   closed). If it is not certain that nothing was written, the history stops for good:
+//!   [`HistoryError::Unknown`], then [`HistoryError::Stopped`].
+//! * **Sequence**: one counter for all rooms. It starts after the largest of `max(seq)`,
+//!   `lastSeq` and the checkpoint, and never goes back, also not across a new file or epoch.
+//! * **Rollback (T53, §5.3)**: the caller keeps a [`HistoryCheckpoint`] in the store
+//!   ([`crate::StoreHandle::save_history_checkpoint`]) and passes it to [`History::open`]. A file
+//!   with another epoch, or one that ends before the checkpoint, gets a new epoch
+//!   ([`OpenReport::rolled_back`]): clients then take a snapshot. A missing or damaged file is
+//!   created anew, also with a new epoch, and the reason is reported. The store is not affected.
+//! * **Retention (AI-D7)**: per room [`MAX_ROOM_EVENTS`] events and [`MAX_ROOM_BYTES`], in all
+//!   [`MAX_TOTAL_BYTES`] (sealed body bytes, not the file size). The oldest go first, in the
+//!   commit that went over; `room_trim` or `oldestSeq` say what is gone.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use bridge_security::rng::random_bytes;
+use ring::hkdf;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot, watch};
+use zeroize::Zeroizing;
+
+use crate::db::{self, DbError};
+use crate::seal::{KEY_LEN, STORE_ID_LEN, SealError, Sealer};
+
+/// The file name in the data directory.
+pub const HISTORY_FILE: &str = "history.db";
+/// What SQLite may keep next to it.
+const SIDE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// Events kept per room; the oldest go first.
+pub const MAX_ROOM_EVENTS: u64 = 20_000;
+/// Sealed body bytes kept per room.
+pub const MAX_ROOM_BYTES: u64 = 32 << 20;
+/// Sealed body bytes kept in all.
+pub const MAX_TOTAL_BYTES: u64 = 512 << 20;
+/// The largest [`History::page`].
+pub const MAX_PAGE: usize = 100;
+/// The largest [`History::recent`].
+pub const MAX_RECENT: usize = 100;
+/// What one [`History::range`] frame may hold (see [`HistoryEvent::frame_size`]). A single
+/// event is always sent, and [`MAX_EVENT_BODY`] keeps it below this.
+pub const MAX_FRAME_BYTES: usize = 200 << 10;
+/// The largest body: a 32 KiB `message.output` with room for JSON escapes.
+pub const MAX_EVENT_BODY: usize = 192 << 10;
+/// The most appends in one commit.
+pub const GROUP_COMMIT_MAX: usize = 64;
+/// Events of a persistent kind (§5.2, §6.2). Everything else (`message.delta`,
+/// `screen.snapshot`, `room.activity`, errors, raw PTY output) is never stored.
+pub const PERSISTENT_KINDS: [&str; 11] = [
+    "room.state",
+    "room.deleted",
+    "room.history_cleared",
+    "message.user",
+    "message.delivery",
+    "message.output",
+    "interaction.detected",
+    "interaction.resolved",
+    "approval.request",
+    "approval.resolved",
+    "session.ended",
+];
+
+const MAX_ROOM_ID: usize = 128;
+/// Queued requests; when it is full, callers wait without blocking a thread.
+const QUEUE: usize = 256;
+/// Rows one [`History::range`] call looks at, matching or not.
+const RANGE_SCAN_ROWS: usize = 4096;
+/// `PRAGMA user_version`.
+const VERSION: u32 = 1;
+/// The schema number in each seal's associated data.
+const SEAL_SCHEMA: u32 = 1;
+const EVENT_TABLE: &str = "history.event";
+const META_TABLE: &str = "history.meta";
+const META_EPOCH: &str = "historyEpoch";
+const META_OLDEST: &str = "oldestSeq";
+const META_LAST: &str = "lastSeq";
+const HKDF_INFO: &[u8] = b"agettalk-history-v1";
+const FLAG_REDACTED: u8 = 1;
+
+/// The exact schema. `db::check_objects` refuses anything else (a trigger, a view).
+const V1: db::Step = &[
+    (
+        "event",
+        "CREATE TABLE event (seq INTEGER PRIMARY KEY NOT NULL, room_id TEXT NOT NULL, \
+         kind TEXT NOT NULL, body BLOB NOT NULL)",
+    ),
+    (
+        "event_room",
+        "CREATE INDEX event_room ON event (room_id, seq)",
+    ),
+    (
+        "meta",
+        "CREATE TABLE meta (k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL)",
+    ),
+    (
+        "room_trim",
+        "CREATE TABLE room_trim (room_id TEXT PRIMARY KEY NOT NULL, first_seq INTEGER NOT NULL)",
+    ),
+];
+
+// ------------------------------------------------------------------ key, epoch, checkpoint
+
+/// The key of `history.db`. See the module docs. Never printed.
+#[derive(Clone)]
+pub struct HistoryKey {
+    cipher: Zeroizing<[u8; KEY_LEN]>,
+    seal: Zeroizing<[u8; KEY_LEN]>,
+    store_id: [u8; STORE_ID_LEN],
+}
+
+impl fmt::Debug for HistoryKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HistoryKey(..)")
+    }
+}
+
+struct OkmLen(usize);
+
+impl hkdf::KeyType for OkmLen {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+impl HistoryKey {
+    /// HKDF-SHA256(ikm = the store's record sealing key, salt = store id,
+    /// info = `agettalk-history-v1`), 64 bytes.
+    pub(crate) fn derive(
+        seal_key: &[u8; KEY_LEN],
+        store_id: [u8; STORE_ID_LEN],
+    ) -> Result<Self, SealError> {
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &store_id).extract(seal_key);
+        let mut okm = Zeroizing::new([0u8; 2 * KEY_LEN]);
+        prk.expand(&[HKDF_INFO], OkmLen(2 * KEY_LEN))
+            .and_then(|o| o.fill(okm.as_mut_slice()))
+            .map_err(|_| SealError)?;
+        let (cipher, seal) = okm.split_at(KEY_LEN);
+        let mut key = Self {
+            cipher: Zeroizing::new([0; KEY_LEN]),
+            seal: Zeroizing::new([0; KEY_LEN]),
+            store_id,
+        };
+        key.cipher.copy_from_slice(cipher);
+        key.seal.copy_from_slice(seal);
+        Ok(key)
+    }
+
+    fn sealer(&self) -> Result<Sealer, SealError> {
+        Sealer::new(self.seal.as_slice(), self.store_id)
+    }
+}
+
+/// Random 128 bits, new for every new file and every detected rollback.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HistoryEpoch([u8; 16]);
+
+impl HistoryEpoch {
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    /// 32 lowercase hex digits, as in the protocol.
+    pub fn to_hex(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Exactly 32 lowercase hex digits.
+    pub fn from_hex(text: &str) -> Option<Self> {
+        let digit = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        };
+        let bytes = text.as_bytes();
+        if bytes.len() != 32 {
+            return None;
+        }
+        let mut out = [0u8; 16];
+        let (pairs, _) = bytes.as_chunks::<2>();
+        for (o, [hi, lo]) in out.iter_mut().zip(pairs) {
+            *o = (digit(*hi)? << 4) | digit(*lo)?;
+        }
+        Some(Self(out))
+    }
+
+    fn random() -> Result<Self, DbError> {
+        random_bytes::<16>()
+            .map(Self)
+            .map_err(|_| DbError::Encode("the random number generator failed"))
+    }
+}
+
+impl fmt::Debug for HistoryEpoch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HistoryEpoch({})", self.to_hex())
+    }
+}
+
+/// What the store keeps about the history (§5.3): its epoch and the last committed sequence.
+/// Save it right after [`History::open`], every 4,096 events and at a normal stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryCheckpoint {
+    pub epoch: HistoryEpoch,
+    pub seq: u64,
+}
+
+/// The checkpoint as a state record of the store (schema 5).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HistoryCheckpointRow {
+    epoch: String,
+    seq: u64,
+}
+
+impl HistoryCheckpointRow {
+    pub(crate) fn of(cp: &HistoryCheckpoint) -> Self {
+        Self {
+            epoch: cp.epoch.to_hex(),
+            seq: cp.seq,
+        }
+    }
+
+    /// `None` if malformed.
+    pub(crate) fn checkpoint(&self) -> Option<HistoryCheckpoint> {
+        let seq = (i64::try_from(self.seq).is_ok()).then_some(self.seq)?;
+        Some(HistoryCheckpoint {
+            epoch: HistoryEpoch::from_hex(&self.epoch)?,
+            seq,
+        })
+    }
+}
+
+// ------------------------------------------------------------------ public types
+
+/// Why [`History::open`] made a new epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewEpochReason {
+    /// No file and no checkpoint: the first start with a history. Not a rollback.
+    Created,
+    /// No file, but a checkpoint: it was removed.
+    Missing,
+    /// The file could not be read as a history of this store (damaged, truncated, another key,
+    /// a modified `meta` row). It was removed and created anew.
+    Damaged(String),
+    /// The file has another epoch than the checkpoint.
+    EpochMismatch,
+    /// The file ends before the checkpoint: an older copy was put back.
+    Behind { found: u64, checkpoint: u64 },
+}
+
+impl NewEpochReason {
+    /// A fixed word, for an audit `detail`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Missing => "missing",
+            Self::Damaged(_) => "damaged",
+            Self::EpochMismatch => "epoch_mismatch",
+            Self::Behind { .. } => "behind",
+        }
+    }
+}
+
+/// What [`History::open`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenReport {
+    pub epoch: HistoryEpoch,
+    /// The history known to clients may be gone: a new epoch for any [`NewEpochReason`] except
+    /// [`NewEpochReason::Created`]. Tell the PC, write an audit entry, save the new checkpoint.
+    pub rolled_back: bool,
+    /// `None` if the file was accepted as it is.
+    pub reason: Option<NewEpochReason>,
+    /// The last committed sequence; the next append gets one more.
+    pub last_seq: u64,
+    /// See [`History::oldest_seq`].
+    pub oldest_seq: u64,
+}
+
+/// Why [`History::open`] failed. Nothing was removed, except after [`NewEpochReason::Damaged`]
+/// for [`Self::Database`] and [`Self::Remove`].
+#[derive(Debug, thiserror::Error)]
+pub enum HistoryOpenError {
+    #[error("the data directory must be an absolute path: {0}")]
+    NotAbsolute(PathBuf),
+    #[error("the data directory is not safe to use: {0}")]
+    UnsafeDirectory(String),
+    /// A link, a folder or something else has the name of the history file. Left as it is.
+    #[error("'{0}' is not a regular file; it was left as it is")]
+    UnsafeFile(PathBuf),
+    /// Written by a newer build. Left as it is.
+    #[error(
+        "the conversation history uses version {found}, but this build supports up to \
+         {supported}"
+    )]
+    Newer { found: u32, supported: u32 },
+    /// It could not be opened or read now (for example a disk error). Left as it is.
+    #[error("the conversation history cannot be opened: {0}")]
+    Database(String),
+    #[error("cannot remove the damaged conversation history '{path}': {source}")]
+    Remove { path: PathBuf, source: io::Error },
+    #[error("the conversation history is not supported on this platform")]
+    Unsupported,
+    #[error("the history worker could not start")]
+    Worker,
+}
+
+/// Why a history request failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HistoryError {
+    /// The request itself is invalid. Nothing was written.
+    #[error("refused: {0}")]
+    Refused(&'static str),
+    /// Nothing was written, and no sequence number was used.
+    #[error("not saved: {0}")]
+    NotSaved(String),
+    /// It may have been written. The history stopped: nothing more is written until it is
+    /// opened again. Do not send the event.
+    #[error("it is unknown whether this was saved, so the history stopped: {0}")]
+    Unknown(String),
+    /// An earlier failure stopped the history. Nothing was written.
+    #[error("the history stopped after an earlier failure: {0}")]
+    Stopped(String),
+    /// A row failed its seal or the database is damaged.
+    #[error("the history is damaged or was modified: {0}")]
+    Corrupt(String),
+    /// A read failed.
+    #[error("the history could not be read: {0}")]
+    Read(String),
+    #[error("the history is closed")]
+    Closed,
+}
+
+impl HistoryError {
+    /// True only if this request certainly left nothing on disk.
+    pub fn nothing_written(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused(_) | Self::NotSaved(_) | Self::Stopped(_) | Self::Closed
+        )
+    }
+}
+
+/// One event to append. `redacted` marks a secret input whose content the caller left out
+/// (AI-D6): the body then holds only what may be kept, for example the message id, or nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEvent {
+    pub room_id: String,
+    /// One of [`PERSISTENT_KINDS`].
+    pub kind: String,
+    /// A JSON object, or empty. At most [`MAX_EVENT_BODY`].
+    pub body: Vec<u8>,
+    pub redacted: bool,
+}
+
+impl NewEvent {
+    pub fn new(room_id: impl Into<String>, kind: impl Into<String>, body: Vec<u8>) -> Self {
+        Self {
+            room_id: room_id.into(),
+            kind: kind.into(),
+            body,
+            redacted: false,
+        }
+    }
+
+    /// A secret input: only the marker and what the caller put in `body` are kept.
+    pub fn redacted(room_id: impl Into<String>, kind: impl Into<String>, body: Vec<u8>) -> Self {
+        Self {
+            redacted: true,
+            ..Self::new(room_id, kind, body)
+        }
+    }
+}
+
+/// One stored event, checked against its seal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEvent {
+    pub seq: u64,
+    pub room_id: String,
+    pub kind: String,
+    pub redacted: bool,
+    pub body: Vec<u8>,
+}
+
+impl HistoryEvent {
+    /// What this counts against [`MAX_FRAME_BYTES`]: its fields and 64 bytes of framing.
+    pub fn frame_size(&self) -> usize {
+        self.body.len() + self.room_id.len() + self.kind.len() + 64
+    }
+}
+
+/// One page of a room, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    pub events: Vec<HistoryEvent>,
+    /// Whether the room has older events than these.
+    pub more: bool,
+}
+
+/// One frame of a replay, in sequence order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeFrame {
+    pub events: Vec<HistoryEvent>,
+    /// Every event up to here was looked at. Ask again with this as `after_seq` unless `done`.
+    pub scanned_to: u64,
+    pub done: bool,
+}
+
+/// Points at which tests can make a history write fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryFault {
+    /// Every row of the commit was written, the transaction was not committed.
+    BeforeCommit,
+    /// Committed, but reported as failed.
+    AfterCommit,
+}
+
+#[cfg(feature = "test-hooks")]
+pub type HistoryFaultHook = Arc<dyn Fn(HistoryFault) -> io::Result<()> + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    pub(crate) room_events: u64,
+    pub(crate) room_bytes: u64,
+    pub(crate) total_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            room_events: MAX_ROOM_EVENTS,
+            room_bytes: MAX_ROOM_BYTES,
+            total_bytes: MAX_TOTAL_BYTES,
+        }
+    }
+}
+
+pub struct HistoryOptions {
+    /// The data directory of the store that gave out `key`.
+    pub data_dir: PathBuf,
+    pub key: HistoryKey,
+    /// The last one saved in the store, `None` if there is none yet.
+    pub checkpoint: Option<HistoryCheckpoint>,
+    #[cfg(feature = "test-hooks")]
+    pub fault_hook: Option<HistoryFaultHook>,
+    pub(crate) limits: Limits,
+}
+
+impl HistoryOptions {
+    pub fn new(data_dir: PathBuf, key: HistoryKey, checkpoint: Option<HistoryCheckpoint>) -> Self {
+        Self {
+            data_dir,
+            key,
+            checkpoint,
+            #[cfg(feature = "test-hooks")]
+            fault_hook: None,
+            limits: Limits::default(),
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn fault(&self) -> Fault {
+        Fault(self.fault_hook.clone())
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    fn fault(&self) -> Fault {
+        Fault
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[derive(Clone)]
+struct Fault(Option<HistoryFaultHook>);
+
+#[cfg(not(feature = "test-hooks"))]
+#[derive(Clone)]
+struct Fault;
+
+impl Fault {
+    #[cfg(feature = "test-hooks")]
+    fn at(&self, p: HistoryFault) -> io::Result<()> {
+        self.0.as_ref().map_or(Ok(()), |h| h(p))
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    fn at(&self, _p: HistoryFault) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ checks of input
+
+fn room_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ROOM_ID
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// Whether events of `kind` are stored.
+pub fn is_persistent_kind(kind: &str) -> bool {
+    PERSISTENT_KINDS.contains(&kind)
+}
+
+fn check_event(e: &NewEvent) -> Result<(), &'static str> {
+    if !room_id_ok(&e.room_id) {
+        return Err("malformed room id");
+    }
+    if !is_persistent_kind(&e.kind) {
+        return Err("this kind of event is never stored");
+    }
+    if e.body.len() > MAX_EVENT_BODY {
+        return Err("the event body is too large");
+    }
+    // A JSON object or nothing: raw terminal bytes are not valid JSON.
+    let object = e.body.trim_ascii_start().first() == Some(&b'{');
+    if !e.body.is_empty()
+        && (!object || serde_json::from_slice::<serde::de::IgnoredAny>(&e.body).is_err())
+    {
+        return Err("the event body is not a JSON object");
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ database
+
+fn corrupt(what: impl Into<String>) -> DbError {
+    DbError::Corrupt(what.into())
+}
+
+fn to_i64(seq: u64) -> Result<i64, DbError> {
+    i64::try_from(seq).map_err(|_| DbError::Exhausted("history sequence overflow"))
+}
+
+fn to_u64(v: i64, what: &str) -> Result<u64, DbError> {
+    u64::try_from(v).map_err(|_| corrupt(format!("negative {what}")))
+}
+
+/// Open and unlock. Never creates the file unless `create` is set. A database that is not ours
+/// (wrong key, garbage, another format) is [`DbError::Corrupt`].
+fn connect(path: &Path, key: &[u8; KEY_LEN], create: bool) -> Result<Connection, DbError> {
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if create {
+        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let conn = Connection::open_with_flags(path, flags)?;
+    db::unlock(&conn, key)?;
+    // Exclusive locking before the first access in WAL mode: the WAL index stays in memory, so
+    // there is no `-shm` file. RUSTSEC-2026-0459 (a crafted `-wal`) is fixed in the SQLite this
+    // links (3.54.1, ADR-0004), and a `-wal` is SQLCipher-encrypted and authenticated too.
+    conn.execute_batch(
+        "PRAGMA locking_mode = EXCLUSIVE;
+         PRAGMA trusted_schema = OFF;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = 0;
+         PRAGMA secure_delete = ON;",
+    )?;
+    if create {
+        // Only possible before the first table. Lets trims give pages back to the file system.
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+    }
+    let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+    if mode != "wal" {
+        return Err(DbError::Encode("write-ahead logging is not available"));
+    }
+    // FULL: a commit is on disk before `append` returns its sequence number.
+    conn.execute_batch(
+        "PRAGMA synchronous = FULL;
+         PRAGMA journal_size_limit = 4194304;",
+    )?;
+    let secure: i64 = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
+    if secure != 1 {
+        return Err(DbError::Encode("secure_delete is not available"));
+    }
+    Ok(conn)
+}
+
+fn put_meta(c: &Connection, sealer: &Sealer, key: &str, value: &[u8]) -> Result<(), DbError> {
+    let sealed = sealer.seal(SEAL_SCHEMA, META_TABLE, key, value)?;
+    c.execute(
+        "INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = excluded.v",
+        params![key, sealed],
+    )?;
+    Ok(())
+}
+
+/// Length-prefixed, so no two (seq, room, kind) share an encoding.
+fn event_row(seq: u64, room_id: &str, kind: &str) -> String {
+    format!("{seq}:{}:{room_id}{kind}", room_id.len())
+}
+
+fn seal_event(sealer: &Sealer, seq: u64, e: &NewEvent) -> Result<Vec<u8>, SealError> {
+    let mut plain = Zeroizing::new(Vec::with_capacity(1 + e.body.len()));
+    plain.push(if e.redacted { FLAG_REDACTED } else { 0 });
+    plain.extend_from_slice(&e.body);
+    sealer.seal(
+        SEAL_SCHEMA,
+        EVENT_TABLE,
+        &event_row(seq, &e.room_id, &e.kind),
+        &plain,
+    )
+}
+
+fn open_event(
+    sealer: &Sealer,
+    seq: u64,
+    room_id: String,
+    kind: String,
+    sealed: &[u8],
+) -> Result<HistoryEvent, HistoryError> {
+    let bad = || HistoryError::Corrupt(format!("event {seq} fails its seal"));
+    let plain = sealer
+        .open(
+            SEAL_SCHEMA,
+            EVENT_TABLE,
+            &event_row(seq, &room_id, &kind),
+            sealed,
+        )
+        .map_err(|_| bad())?;
+    let (flags, body) = plain.split_first().ok_or_else(bad)?;
+    if *flags & !FLAG_REDACTED != 0 {
+        return Err(bad());
+    }
+    Ok(HistoryEvent {
+        seq,
+        room_id,
+        kind,
+        redacted: *flags & FLAG_REDACTED != 0,
+        body: body.to_vec(),
+    })
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RoomStats {
+    events: u64,
+    bytes: u64,
+}
+
+/// Everything the worker keeps in memory, as read from (or about to be written to) the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Facts {
+    epoch: HistoryEpoch,
+    last_seq: u64,
+    oldest_seq: u64,
+    rooms: HashMap<String, RoomStats>,
+    floors: HashMap<String, u64>,
+    total_bytes: u64,
+}
+
+impl Facts {
+    fn room_oldest(&self, room_id: &str) -> u64 {
+        self.floors
+            .get(room_id)
+            .copied()
+            .unwrap_or(0)
+            .max(self.oldest_seq)
+    }
+}
+
+/// Read and check everything except the event bodies (those are checked when read).
+fn read_facts(conn: &Connection, sealer: &Sealer) -> Result<Facts, DbError> {
+    let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version > VERSION {
+        return Err(DbError::Newer {
+            found: version,
+            supported: VERSION,
+        });
+    }
+    if version != VERSION {
+        return Err(corrupt("the history has no schema"));
+    }
+    db::check_objects(conn, &[V1])?;
+
+    let mut q = conn.prepare("SELECT k, v FROM meta")?;
+    let meta: Vec<(String, Vec<u8>)> = q
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut values = HashMap::new();
+    for (k, v) in meta {
+        if ![META_EPOCH, META_OLDEST, META_LAST].contains(&k.as_str()) {
+            return Err(corrupt("unexpected history meta record"));
+        }
+        let plain = sealer
+            .open(SEAL_SCHEMA, META_TABLE, &k, &v)
+            .map_err(|_| corrupt("a history meta record fails its seal"))?;
+        values.insert(k, plain);
+    }
+    let get = |k: &str| {
+        values
+            .get(k)
+            .ok_or_else(|| corrupt(format!("{k} is missing")))
+    };
+    let epoch = <[u8; 16]>::try_from(get(META_EPOCH)?.as_slice())
+        .map(HistoryEpoch)
+        .map_err(|_| corrupt("malformed history epoch"))?;
+    let number = |k: &str| -> Result<u64, DbError> {
+        <[u8; 8]>::try_from(get(k)?.as_slice())
+            .map(u64::from_be_bytes)
+            .map_err(|_| corrupt(format!("malformed {k}")))
+    };
+    let (meta_oldest, meta_last) = (number(META_OLDEST)?, number(META_LAST)?);
+
+    let max_seq: Option<i64> = conn.query_row("SELECT MAX(seq) FROM event", [], |r| r.get(0))?;
+    let max_seq = max_seq.map(|s| to_u64(s, "sequence")).transpose()?;
+    let last_seq = meta_last.max(max_seq.unwrap_or(0));
+    to_i64(last_seq)?;
+    if max_seq == Some(0) || meta_oldest == 0 || meta_oldest > last_seq + 1 {
+        return Err(corrupt("history sequence numbers are out of range"));
+    }
+
+    let mut rooms = HashMap::new();
+    let mut total_bytes = 0u64;
+    let mut q =
+        conn.prepare("SELECT room_id, COUNT(*), SUM(length(body)) FROM event GROUP BY room_id")?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let room: String = r.get(0)?;
+        let stats = RoomStats {
+            events: to_u64(r.get(1)?, "count")?,
+            bytes: to_u64(r.get(2)?, "size")?,
+        };
+        total_bytes = total_bytes.saturating_add(stats.bytes);
+        rooms.insert(room, stats);
+    }
+    let mut floors = HashMap::new();
+    let mut q = conn.prepare("SELECT room_id, first_seq FROM room_trim")?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let floor = to_u64(r.get(1)?, "room floor")?;
+        if floor == 0 || floor > last_seq + 1 {
+            return Err(corrupt("a room floor is out of range"));
+        }
+        floors.insert(r.get::<_, String>(0)?, floor);
+    }
+    Ok(Facts {
+        epoch,
+        last_seq,
+        oldest_seq: meta_oldest,
+        rooms,
+        floors,
+        total_bytes,
+    })
+}
+
+/// A new, empty history whose sequence goes on after `floor`.
+fn create(
+    path: &Path,
+    key: &HistoryKey,
+    sealer: &Sealer,
+    floor: u64,
+) -> Result<Connection, DbError> {
+    let mut conn = connect(path, &key.cipher, true)?;
+    let epoch = HistoryEpoch::random()?;
+    let next = floor
+        .checked_add(1)
+        .ok_or(DbError::Exhausted("history sequence overflow"))?;
+    to_i64(next)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (_, sql) in V1 {
+        tx.execute_batch(sql)?;
+    }
+    tx.pragma_update(None, "user_version", VERSION)?;
+    put_meta(&tx, sealer, META_EPOCH, &epoch.0)?;
+    put_meta(&tx, sealer, META_OLDEST, &next.to_be_bytes())?;
+    put_meta(&tx, sealer, META_LAST, &floor.to_be_bytes())?;
+    tx.commit()?;
+    Ok(conn)
+}
+
+/// What the file is. Never follows a link.
+fn is_regular_file(path: &Path) -> Result<bool, HistoryOpenError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => Ok(true),
+        Ok(_) => Err(HistoryOpenError::UnsafeFile(path.to_path_buf())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(HistoryOpenError::Database(e.to_string())),
+    }
+}
+
+fn side_file(path: &Path, suffix: &str) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(suffix);
+    PathBuf::from(p)
+}
+
+/// Remove the files of a history that is not used any more. Regular files only: a link or a
+/// folder in their place is left and refused.
+fn remove_files(path: &Path, with_main: bool) -> Result<(), HistoryOpenError> {
+    let main = with_main.then(|| path.to_path_buf());
+    let sides = SIDE_FILES.iter().map(|s| side_file(path, s));
+    for p in main.into_iter().chain(sides) {
+        if is_regular_file(&p)? {
+            std::fs::remove_file(&p).map_err(|source| HistoryOpenError::Remove {
+                path: p.clone(),
+                source,
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_dir(dir: &Path) -> Result<(), HistoryOpenError> {
+    crate::acl::CheckedDir::prepare(dir)
+        .map(drop)
+        .map_err(|e| HistoryOpenError::UnsafeDirectory(e.to_string()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_dir(dir: &Path) -> Result<(), HistoryOpenError> {
+    crate::acl_unix::CheckedDir::prepare(dir)
+        .map(drop)
+        .map_err(|e| HistoryOpenError::UnsafeDirectory(e.to_string()))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn check_dir(_dir: &Path) -> Result<(), HistoryOpenError> {
+    Err(HistoryOpenError::Unsupported)
+}
+
+fn open_error(e: DbError) -> HistoryOpenError {
+    match e {
+        DbError::Newer { found, supported } => HistoryOpenError::Newer { found, supported },
+        e => HistoryOpenError::Database(e.to_string()),
+    }
+}
+
+// ------------------------------------------------------------------ the worker's state
+
+struct Db {
+    conn: Connection,
+    sealer: Sealer,
+    facts: Facts,
+    limits: Limits,
+    fault: Fault,
+    /// Set when it is not certain what is on disk. Nothing is written after it.
+    stopped: Option<String>,
+}
+
+/// One queued append.
+struct Pending {
+    event: NewEvent,
+    reply: oneshot::Sender<Result<u64, HistoryError>>,
+}
+
+impl Db {
+    fn open(opts: &HistoryOptions) -> Result<(Self, OpenReport), HistoryOpenError> {
+        let dir = &opts.data_dir;
+        if !dir.is_absolute() {
+            return Err(HistoryOpenError::NotAbsolute(dir.clone()));
+        }
+        check_dir(dir)?;
+        let path = dir.join(HISTORY_FILE);
+        let sealer = opts
+            .key
+            .sealer()
+            .map_err(|_| HistoryOpenError::Database("the history key is not usable".into()))?;
+        let cp = opts.checkpoint;
+        let mut reason = None;
+        let mut existing = None;
+        if is_regular_file(&path)? {
+            let opened = connect(&path, &opts.key.cipher, false).and_then(|conn| {
+                let facts = read_facts(&conn, &sealer)?;
+                Ok((conn, facts))
+            });
+            match opened {
+                Ok(found) => existing = Some(found),
+                // Only a certain fault of the file's content. The connection is closed by now.
+                Err(DbError::Corrupt(why)) => {
+                    remove_files(&path, true)?;
+                    reason = Some(NewEpochReason::Damaged(why));
+                }
+                Err(e) => return Err(open_error(e)),
+            }
+        }
+        let (conn, facts, accepted) = match existing {
+            Some((conn, facts)) => (conn, facts, true),
+            None => {
+                // What is left of a file that is gone belongs to no database.
+                remove_files(&path, false)?;
+                reason.get_or_insert(if cp.is_some() {
+                    NewEpochReason::Missing
+                } else {
+                    NewEpochReason::Created
+                });
+                let floor = cp.map_or(0, |c| c.seq);
+                let conn = create(&path, &opts.key, &sealer, floor).map_err(open_error)?;
+                let facts = read_facts(&conn, &sealer).map_err(open_error)?;
+                (conn, facts, false)
+            }
+        };
+        let mut db = Self {
+            conn,
+            sealer,
+            facts,
+            limits: opts.limits,
+            fault: opts.fault(),
+            stopped: None,
+        };
+        if accepted && let Some(cp) = cp {
+            if db.facts.epoch != cp.epoch {
+                reason = Some(NewEpochReason::EpochMismatch);
+            } else if db.facts.last_seq < cp.seq {
+                reason = Some(NewEpochReason::Behind {
+                    found: db.facts.last_seq,
+                    checkpoint: cp.seq,
+                });
+            }
+            if reason.is_some() {
+                db.new_epoch(cp.seq).map_err(open_error)?;
+            }
+        }
+        let report = OpenReport {
+            epoch: db.facts.epoch,
+            rolled_back: reason
+                .as_ref()
+                .is_some_and(|r| *r != NewEpochReason::Created),
+            reason,
+            last_seq: db.facts.last_seq,
+            oldest_seq: db.facts.oldest_seq,
+        };
+        Ok((db, report))
+    }
+
+    /// A new epoch. The sequence goes on after the checkpoint, and a replay from before it is
+    /// never complete: what lies between the file and the checkpoint is gone.
+    fn new_epoch(&mut self, checkpoint_seq: u64) -> Result<(), DbError> {
+        let epoch = HistoryEpoch::random()?;
+        let last = self.facts.last_seq.max(checkpoint_seq);
+        let oldest = last
+            .checked_add(1)
+            .ok_or(DbError::Exhausted("history sequence overflow"))?;
+        to_i64(oldest)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        put_meta(&tx, &self.sealer, META_EPOCH, &epoch.0)?;
+        put_meta(&tx, &self.sealer, META_LAST, &last.to_be_bytes())?;
+        put_meta(&tx, &self.sealer, META_OLDEST, &oldest.to_be_bytes())?;
+        tx.commit()?;
+        self.facts.epoch = epoch;
+        self.facts.last_seq = last;
+        self.facts.oldest_seq = oldest;
+        Ok(())
+    }
+
+    fn checkpoint(&self) -> HistoryCheckpoint {
+        HistoryCheckpoint {
+            epoch: self.facts.epoch,
+            seq: self.facts.last_seq,
+        }
+    }
+
+    /// After a failed write: read the file again. If it is exactly as before, nothing was
+    /// written. Otherwise, or if it cannot be read, stop.
+    fn settle(&mut self, why: String) -> HistoryError {
+        match read_facts(&self.conn, &self.sealer) {
+            Ok(found) if found == self.facts => HistoryError::NotSaved(why),
+            Ok(found) => {
+                self.facts = found;
+                self.stopped = Some(why.clone());
+                HistoryError::Unknown(why)
+            }
+            Err(e) => {
+                let why = format!("{why}; {e}");
+                self.stopped = Some(why.clone());
+                HistoryError::Unknown(why)
+            }
+        }
+    }
+
+    fn append_batch(&mut self, batch: Vec<Pending>) {
+        let events: Vec<&NewEvent> = batch.iter().map(|p| &p.event).collect();
+        match self.try_append(&events) {
+            Ok(first) => {
+                for (seq, p) in (first..).zip(batch) {
+                    let _ = p.reply.send(Ok(seq));
+                }
+            }
+            Err(e) => {
+                for p in batch {
+                    let _ = p.reply.send(Err(e.clone()));
+                }
+            }
+        }
+    }
+
+    /// Returns the first sequence number of the batch.
+    fn try_append(&mut self, events: &[&NewEvent]) -> Result<u64, HistoryError> {
+        if let Some(why) = &self.stopped {
+            return Err(HistoryError::Stopped(why.clone()));
+        }
+        let first = self.facts.last_seq + 1;
+        let last = self.facts.last_seq + events.len() as u64;
+        if i64::try_from(last).is_err() {
+            return Err(HistoryError::NotSaved("history sequence overflow".into()));
+        }
+        let mut rows = Vec::with_capacity(events.len());
+        for (seq, e) in (first..).zip(events) {
+            let sealed = seal_event(&self.sealer, seq, e)
+                .map_err(|_| HistoryError::NotSaved("sealing failed".into()))?;
+            rows.push((seq, *e, sealed));
+        }
+        let mut next = self.facts.clone();
+        next.last_seq = last;
+        let written = write_batch(
+            &mut self.conn,
+            &self.sealer,
+            &rows,
+            &mut next,
+            self.limits,
+            &self.fault,
+        )
+        .and_then(|()| {
+            self.fault
+                .at(HistoryFault::AfterCommit)
+                .map_err(|e| e.to_string())
+        });
+        match written {
+            Ok(()) => {
+                self.facts = next;
+                Ok(first)
+            }
+            Err(why) => Err(self.settle(why)),
+        }
+    }
+
+    /// Remove every event of a room. Returns its new first sequence: the next one.
+    fn clear_room(&mut self, room_id: &str) -> Result<u64, HistoryError> {
+        if let Some(why) = &self.stopped {
+            return Err(HistoryError::Stopped(why.clone()));
+        }
+        let floor = self.facts.last_seq + 1;
+        let fault = self.fault.clone();
+        let written = (|| -> Result<(), String> {
+            let s = |e: DbError| e.to_string();
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| s(e.into()))?;
+            tx.execute("DELETE FROM event WHERE room_id = ?1", params![room_id])
+                .map_err(|e| s(e.into()))?;
+            set_floor(&tx, room_id, floor).map_err(s)?;
+            tx.execute_batch("PRAGMA incremental_vacuum;")
+                .map_err(|e| s(e.into()))?;
+            fault
+                .at(HistoryFault::BeforeCommit)
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| s(e.into()))
+        })()
+        .and_then(|()| {
+            fault
+                .at(HistoryFault::AfterCommit)
+                .map_err(|e| e.to_string())
+        });
+        match written {
+            Ok(()) => {
+                if let Some(st) = self.facts.rooms.remove(room_id) {
+                    self.facts.total_bytes = self.facts.total_bytes.saturating_sub(st.bytes);
+                }
+                self.facts.floors.insert(room_id.to_string(), floor);
+                Ok(floor)
+            }
+            Err(why) => match read_facts(&self.conn, &self.sealer) {
+                Ok(found) if found == self.facts => Err(HistoryError::NotSaved(why)),
+                // Removing it twice is the same: say so if that is what the file shows.
+                Ok(found)
+                    if !found.rooms.contains_key(room_id)
+                        && found.floors.get(room_id) == Some(&floor) =>
+                {
+                    self.facts = found;
+                    Ok(floor)
+                }
+                _ => Err(self.settle(why)),
+            },
+        }
+    }
+
+    fn page(
+        &self,
+        room_id: &str,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Page, HistoryError> {
+        let read = |e: rusqlite::Error| HistoryError::Read(DbError::from(e).to_string());
+        let before = before_seq.map_or(i64::MAX, |s| i64::try_from(s).unwrap_or(i64::MAX));
+        let mut q = self
+            .conn
+            .prepare(
+                "SELECT seq, kind, body FROM event WHERE room_id = ?1 AND seq < ?2 \
+                 ORDER BY seq DESC LIMIT ?3",
+            )
+            .map_err(read)?;
+        let rows: Vec<(i64, String, Vec<u8>)> = q
+            .query_map(params![room_id, before, (limit + 1) as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(read)?
+            .collect::<Result<_, _>>()
+            .map_err(read)?;
+        let more = rows.len() > limit;
+        let mut events = Vec::with_capacity(limit);
+        for (seq, kind, body) in rows.into_iter().take(limit) {
+            let seq =
+                u64::try_from(seq).map_err(|_| HistoryError::Corrupt("bad sequence".into()))?;
+            events.push(open_event(&self.sealer, seq, room_id.into(), kind, &body)?);
+        }
+        events.reverse();
+        Ok(Page { events, more })
+    }
+
+    fn range(
+        &self,
+        after_seq: u64,
+        up_to_seq: u64,
+        rooms: &HashSet<String>,
+    ) -> Result<RangeFrame, HistoryError> {
+        let read = |e: rusqlite::Error| HistoryError::Read(DbError::from(e).to_string());
+        let up_to = up_to_seq.min(self.facts.last_seq);
+        if after_seq >= up_to {
+            return Ok(RangeFrame {
+                events: Vec::new(),
+                scanned_to: after_seq.max(up_to),
+                done: true,
+            });
+        }
+        let clamp = |s: u64| i64::try_from(s).unwrap_or(i64::MAX);
+        let mut q = self
+            .conn
+            .prepare(
+                "SELECT seq, room_id, kind, body FROM event WHERE seq > ?1 AND seq <= ?2 \
+                 ORDER BY seq LIMIT ?3",
+            )
+            .map_err(read)?;
+        let mut rows = q
+            .query(params![
+                clamp(after_seq),
+                clamp(up_to),
+                RANGE_SCAN_ROWS as i64
+            ])
+            .map_err(read)?;
+        let (mut events, mut bytes, mut scanned_to, mut seen) = (Vec::new(), 0usize, after_seq, 0);
+        while let Some(r) = rows.next().map_err(read)? {
+            seen += 1;
+            let seq: i64 = r.get(0).map_err(read)?;
+            let seq =
+                u64::try_from(seq).map_err(|_| HistoryError::Corrupt("bad sequence".into()))?;
+            let room: String = r.get(1).map_err(read)?;
+            if rooms.contains(&room) {
+                let kind: String = r.get(2).map_err(read)?;
+                let body: Vec<u8> = r.get(3).map_err(read)?;
+                let e = open_event(&self.sealer, seq, room, kind, &body)?;
+                if !events.is_empty() && bytes + e.frame_size() > MAX_FRAME_BYTES {
+                    return Ok(RangeFrame {
+                        events,
+                        scanned_to,
+                        done: false,
+                    });
+                }
+                bytes += e.frame_size();
+                events.push(e);
+            }
+            scanned_to = seq;
+        }
+        // Fewer rows than asked for: everything up to `up_to` was looked at.
+        if seen < RANGE_SCAN_ROWS {
+            scanned_to = up_to;
+        }
+        Ok(RangeFrame {
+            events,
+            scanned_to,
+            done: scanned_to >= up_to,
+        })
+    }
+}
+
+fn set_floor(c: &Connection, room_id: &str, floor: u64) -> Result<(), DbError> {
+    c.execute(
+        "INSERT INTO room_trim (room_id, first_seq) VALUES (?1, ?2) \
+         ON CONFLICT (room_id) DO UPDATE SET first_seq = max(first_seq, excluded.first_seq)",
+        params![room_id, to_i64(floor)?],
+    )?;
+    Ok(())
+}
+
+/// Write one group commit: the rows, the trims it makes necessary, and `lastSeq`. `next` comes
+/// in with the new `last_seq` and leaves as the facts after the commit.
+fn write_batch(
+    conn: &mut Connection,
+    sealer: &Sealer,
+    rows: &[(u64, &NewEvent, Vec<u8>)],
+    next: &mut Facts,
+    limits: Limits,
+    fault: &Fault,
+) -> Result<(), String> {
+    let s = |e: DbError| e.to_string();
+    let sq = |e: rusqlite::Error| DbError::from(e).to_string();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sq)?;
+    let mut touched = BTreeSet::new();
+    {
+        let mut insert = tx
+            .prepare("INSERT INTO event (seq, room_id, kind, body) VALUES (?1, ?2, ?3, ?4)")
+            .map_err(sq)?;
+        for (seq, e, sealed) in rows {
+            insert
+                .execute(params![to_i64(*seq).map_err(s)?, e.room_id, e.kind, sealed])
+                .map_err(sq)?;
+            let st = next.rooms.entry(e.room_id.clone()).or_default();
+            st.events += 1;
+            st.bytes += sealed.len() as u64;
+            next.total_bytes += sealed.len() as u64;
+            touched.insert(e.room_id.as_str());
+        }
+    }
+    let old_oldest = next.oldest_seq;
+    let trimmed = trim(&tx, next, &touched, limits).map_err(s)?;
+    put_meta(&tx, sealer, META_LAST, &next.last_seq.to_be_bytes()).map_err(s)?;
+    if next.oldest_seq != old_oldest {
+        put_meta(&tx, sealer, META_OLDEST, &next.oldest_seq.to_be_bytes()).map_err(s)?;
+    }
+    if trimmed {
+        tx.execute_batch("PRAGMA incremental_vacuum;").map_err(sq)?;
+    }
+    fault
+        .at(HistoryFault::BeforeCommit)
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(sq)
+}
+
+/// Delete the oldest events of each touched room over its limits, then the oldest of all while
+/// the total is over its limit. Returns whether anything was deleted.
+fn trim(
+    tx: &Connection,
+    next: &mut Facts,
+    touched: &BTreeSet<&str>,
+    limits: Limits,
+) -> Result<bool, DbError> {
+    let mut deleted = false;
+    for &room in touched {
+        let st = next.rooms.get(room).copied().unwrap_or_default();
+        if st.events <= limits.room_events && st.bytes <= limits.room_bytes {
+            continue;
+        }
+        let (mut left, mut cut) = (st, None);
+        {
+            let mut q =
+                tx.prepare("SELECT seq, length(body) FROM event WHERE room_id = ?1 ORDER BY seq")?;
+            let mut rows = q.query(params![room])?;
+            while left.events > limits.room_events || left.bytes > limits.room_bytes {
+                let Some(r) = rows.next()? else { break };
+                cut = Some(to_u64(r.get(0)?, "sequence")?);
+                left.events = left.events.saturating_sub(1);
+                left.bytes = left.bytes.saturating_sub(to_u64(r.get(1)?, "size")?);
+            }
+        }
+        let Some(cut) = cut else { continue };
+        tx.execute(
+            "DELETE FROM event WHERE room_id = ?1 AND seq <= ?2",
+            params![room, to_i64(cut)?],
+        )?;
+        next.total_bytes = next
+            .total_bytes
+            .saturating_sub(st.bytes.saturating_sub(left.bytes));
+        if left.events == 0 {
+            next.rooms.remove(room);
+        } else {
+            next.rooms.insert(room.to_string(), left);
+        }
+        let floor = next.floors.entry(room.to_string()).or_default();
+        *floor = (*floor).max(cut + 1);
+        set_floor(tx, room, cut + 1)?;
+        deleted = true;
+    }
+    if next.total_bytes > limits.total_bytes {
+        let mut cut = None;
+        let mut minus: HashMap<String, RoomStats> = HashMap::new();
+        {
+            let mut q = tx.prepare("SELECT seq, room_id, length(body) FROM event ORDER BY seq")?;
+            let mut rows = q.query([])?;
+            let mut total = next.total_bytes;
+            while total > limits.total_bytes {
+                let Some(r) = rows.next()? else { break };
+                cut = Some(to_u64(r.get(0)?, "sequence")?);
+                let len = to_u64(r.get(2)?, "size")?;
+                let m = minus.entry(r.get(1)?).or_default();
+                m.events += 1;
+                m.bytes += len;
+                total = total.saturating_sub(len);
+            }
+        }
+        if let Some(cut) = cut {
+            tx.execute("DELETE FROM event WHERE seq <= ?1", params![to_i64(cut)?])?;
+            for (room, m) in minus {
+                next.total_bytes = next.total_bytes.saturating_sub(m.bytes);
+                if let Some(st) = next.rooms.get_mut(&room) {
+                    st.events = st.events.saturating_sub(m.events);
+                    st.bytes = st.bytes.saturating_sub(m.bytes);
+                    if st.events == 0 {
+                        next.rooms.remove(&room);
+                    }
+                }
+            }
+            next.oldest_seq = next.oldest_seq.max(cut + 1);
+            deleted = true;
+        }
+    }
+    Ok(deleted)
+}
+
+// ------------------------------------------------------------------ worker and handle
+
+type Job = Box<dyn FnOnce(&mut Db) + Send>;
+
+enum Msg {
+    Append(Pending),
+    Run(Job),
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerEnd {
+    Finished,
+    Died,
+}
+
+/// Like `handle.rs`: a second thread joins the worker, so the end is reported only once no code
+/// of the worker can run any more, even after a panic.
+fn spawn(worker: impl FnOnce() + Send + 'static) -> io::Result<watch::Receiver<Option<WorkerEnd>>> {
+    let (tx, ended) = watch::channel(None);
+    std::thread::Builder::new()
+        .name("agettalk-history-end".into())
+        .spawn(move || {
+            let thread = std::thread::Builder::new().name("agettalk-history".into());
+            let end = match thread.spawn(worker).map(|w| w.join()) {
+                Ok(Ok(())) => WorkerEnd::Finished,
+                Ok(Err(_panic)) => WorkerEnd::Died,
+                Err(_) => WorkerEnd::Finished,
+            };
+            tx.send_replace(Some(end));
+        })?;
+    Ok(ended)
+}
+
+async fn wait_for_end(mut ended: watch::Receiver<Option<WorkerEnd>>) -> WorkerEnd {
+    if let Ok(end) = ended.wait_for(Option::is_some).await
+        && let Some(end) = *end
+    {
+        return end;
+    }
+    std::future::pending().await
+}
+
+/// The worker loop. Appends that are already queued go into one commit; any other request ends
+/// the batch, and runs after its commit, so it sees every append queued before it.
+fn serve(mut db: Db, mut rx: mpsc::Receiver<Msg>) {
+    let mut carry = None;
+    loop {
+        let msg = match carry.take() {
+            Some(m) => m,
+            None => match rx.blocking_recv() {
+                Some(m) => m,
+                None => break,
+            },
+        };
+        match msg {
+            Msg::Append(p) => {
+                let mut batch = vec![p];
+                while batch.len() < GROUP_COMMIT_MAX {
+                    match rx.try_recv() {
+                        Ok(Msg::Append(p)) => batch.push(p),
+                        Ok(other) => {
+                            carry = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                db.append_batch(batch);
+            }
+            Msg::Run(job) => job(&mut db),
+            // Refuse new requests, finish the accepted ones.
+            Msg::Close => rx.close(),
+        }
+    }
+    // Checkpoints the WAL into the file and removes it.
+    let _ = db.conn.close();
+}
+
+/// Handle to the history worker. Cheap to clone. When every clone is gone, the worker finishes
+/// the queued requests and closes the file; [`Self::close`] does the same and waits for it.
+#[derive(Clone)]
+pub struct History {
+    tx: mpsc::Sender<Msg>,
+    closing: Arc<AtomicBool>,
+    ended: watch::Receiver<Option<WorkerEnd>>,
+}
+
+impl fmt::Debug for History {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("History(..)")
+    }
+}
+
+impl History {
+    /// Open `<data_dir>/history.db`, or create it. `data_dir` must be the directory of the store
+    /// that gave out `key`, and that store must be open. See [`OpenReport`] for what to do next.
+    pub async fn open(
+        data_dir: PathBuf,
+        key: HistoryKey,
+        checkpoint: Option<HistoryCheckpoint>,
+    ) -> Result<(Self, OpenReport), HistoryOpenError> {
+        Self::open_with(HistoryOptions::new(data_dir, key, checkpoint)).await
+    }
+
+    pub async fn open_with(opts: HistoryOptions) -> Result<(Self, OpenReport), HistoryOpenError> {
+        let (tx, rx) = mpsc::channel::<Msg>(QUEUE);
+        let (opened_tx, opened_rx) = oneshot::channel();
+        let ended = spawn(move || {
+            let db = match Db::open(&opts) {
+                Ok((db, report)) => {
+                    if opened_tx.send(Ok(report)).is_err() {
+                        return;
+                    }
+                    db
+                }
+                Err(e) => {
+                    let _ = opened_tx.send(Err(e));
+                    return;
+                }
+            };
+            drop(opts);
+            serve(db, rx);
+        })
+        .map_err(|_| HistoryOpenError::Worker)?;
+        match opened_rx.await.unwrap_or(Err(HistoryOpenError::Worker)) {
+            Ok(report) => Ok((
+                Self {
+                    tx,
+                    closing: Arc::default(),
+                    ended,
+                },
+                report,
+            )),
+            Err(e) => {
+                wait_for_end(ended).await;
+                Err(e)
+            }
+        }
+    }
+
+    fn not_accepted(&self) -> HistoryError {
+        if self.closing.load(Ordering::SeqCst) {
+            HistoryError::Closed
+        } else {
+            HistoryError::Stopped("the history worker stopped".into())
+        }
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Db) -> Result<T, HistoryError> + Send + 'static,
+    ) -> Result<T, HistoryError> {
+        let (tx, rx) = oneshot::channel();
+        let job: Job = Box::new(move |db| {
+            let _ = tx.send(f(db));
+        });
+        if self.tx.send(Msg::Run(job)).await.is_err() {
+            return Err(self.not_accepted());
+        }
+        rx.await
+            .map_err(|_| HistoryError::Unknown("the history worker stopped".into()))?
+    }
+
+    /// Store one persistent event. Returns its sequence number **once its commit is on disk**;
+    /// only then may it be sent to anyone. On any error the event must not be sent: lock the
+    /// room's input and report `history.unavailable` (§5.2). Dropping the future does not cancel
+    /// an append that was already queued.
+    pub async fn append(&self, event: NewEvent) -> Result<u64, HistoryError> {
+        check_event(&event).map_err(HistoryError::Refused)?;
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(Msg::Append(Pending { event, reply }))
+            .await
+            .is_err()
+        {
+            return Err(self.not_accepted());
+        }
+        rx.await
+            .map_err(|_| HistoryError::Unknown("the history worker stopped".into()))?
+    }
+
+    /// Delete every event of a room (H3). Returns the room's new first sequence; the caller then
+    /// appends `room.history_cleared`.
+    pub async fn clear_room(&self, room_id: &str) -> Result<u64, HistoryError> {
+        if !room_id_ok(room_id) {
+            return Err(HistoryError::Refused("malformed room id"));
+        }
+        let room = room_id.to_string();
+        self.run(move |db| db.clear_room(&room)).await
+    }
+
+    /// Up to `limit` (1 to [`MAX_PAGE`]) events of a room before `before_seq` (`None`: the
+    /// newest), oldest first.
+    pub async fn page(
+        &self,
+        room_id: &str,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Page, HistoryError> {
+        if !room_id_ok(room_id) {
+            return Err(HistoryError::Refused("malformed room id"));
+        }
+        if !(1..=MAX_PAGE).contains(&limit) {
+            return Err(HistoryError::Refused("page limit out of range"));
+        }
+        let room = room_id.to_string();
+        self.run(move |db| db.page(&room, before_seq, limit)).await
+    }
+
+    /// The newest `n` (1 to [`MAX_RECENT`]) events of a room, oldest first.
+    pub async fn recent(&self, room_id: &str, n: usize) -> Result<Vec<HistoryEvent>, HistoryError> {
+        if !(1..=MAX_RECENT).contains(&n) {
+            return Err(HistoryError::Refused("count out of range"));
+        }
+        if !room_id_ok(room_id) {
+            return Err(HistoryError::Refused("malformed room id"));
+        }
+        let room = room_id.to_string();
+        self.run(move |db| db.page(&room, None, n).map(|p| p.events))
+            .await
+    }
+
+    /// One replay frame: the events with `after_seq < seq <= up_to_seq` of the rooms in `rooms`
+    /// only (those the device may `view` now), in order, at most [`MAX_FRAME_BYTES`]. Call again
+    /// from `scanned_to` until `done`.
+    pub async fn range(
+        &self,
+        after_seq: u64,
+        up_to_seq: u64,
+        rooms: HashSet<String>,
+    ) -> Result<RangeFrame, HistoryError> {
+        self.run(move |db| db.range(after_seq, up_to_seq, &rooms))
+            .await
+    }
+
+    /// The smallest sequence S such that every event with a sequence of S or more is still kept
+    /// (apart from what [`Self::room_oldest_seq`] says about one room). A replay after `A` is
+    /// complete only if `A + 1 >= S`; otherwise send a snapshot.
+    pub async fn oldest_seq(&self) -> Result<u64, HistoryError> {
+        self.run(|db| Ok(db.facts.oldest_seq)).await
+    }
+
+    /// [`Self::oldest_seq`] for one room: also after its own trims and its clearing.
+    pub async fn room_oldest_seq(&self, room_id: &str) -> Result<u64, HistoryError> {
+        let room = room_id.to_string();
+        self.run(move |db| Ok(db.facts.room_oldest(&room))).await
+    }
+
+    /// The epoch and the last committed sequence, to save in the store.
+    pub async fn checkpoint(&self) -> Result<HistoryCheckpoint, HistoryError> {
+        self.run(|db| Ok(db.checkpoint())).await
+    }
+
+    /// Finish accepted requests and close the file. Returns once the worker's thread has ended;
+    /// the error means that it died.
+    pub async fn close(&self) -> Result<(), HistoryError> {
+        self.closing.store(true, Ordering::SeqCst);
+        let _ = self.tx.send(Msg::Close).await;
+        match wait_for_end(self.ended.clone()).await {
+            WorkerEnd::Finished => Ok(()),
+            WorkerEnd::Died => Err(HistoryError::Unknown("the history worker stopped".into())),
+        }
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+mod tests;
