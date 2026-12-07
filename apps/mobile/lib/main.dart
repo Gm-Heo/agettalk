@@ -6,6 +6,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'dev/dev_mode.dart';
 import 'session/app_model.dart';
 import 'ui/screens/bridge_list_screen.dart';
+import 'ui/layout/duo_layout.dart';
 import 'ui/privacy.dart';
 import 'ui/theme.dart';
 
@@ -17,7 +18,8 @@ void main() {
     // 저장된 브릿지를 되살린다.
     unawaited(model.restoreFromNative());
   }
-  runApp(AgettalkApp(model: model));
+  // iOS(iPhone Duo)에서만 접힘 정보를 MediaQuery 로 올린다(duo_kit). 다른 플랫폼은 그대로 통과.
+  runApp(DuoBridgeHost(child: AgettalkApp(model: model)));
 }
 
 class AgettalkApp extends StatelessWidget {
@@ -34,12 +36,18 @@ class AgettalkApp extends StatelessWidget {
         debugShowCheckedModeBanner: false,
         theme: buildTheme(Brightness.light),
         darkTheme: buildTheme(Brightness.dark),
+        // Mono Dusk: 기본은 다크(라이트 테마는 값만 준비).
+        themeMode: ThemeMode.dark,
         locale: const Locale('ko'),
         supportedLocales: const [Locale('ko'), Locale('en')],
         localizationsDelegates: GlobalMaterialLocalizations.delegates,
         // 백그라운드로 가면 결과를 지우고 화면을 잠근다 (S6b).
         builder: (context, child) =>
-            PrivacyGuard(repositories: () => model.bridges, child: child!),
+            PrivacyGuard(
+              repositories: () => model.bridges,
+              // 사이드바·안전영역·두 영역은 여기서 한 번만 처리한다(화면마다 따로 하지 않는다).
+              child: DuoLayout(child: child!),
+            ),
         home: const BridgeListScreen(),
       ),
     );

@@ -1,10 +1,10 @@
-/// 디자인 시스템 (docs/design/ui-style.md "Futuristic Minimalism", 소유자 지정 2026-12-03).
+/// 디자인 시스템 (docs/design/ui-style.md "Futuristic Minimalism" + "Mono Dusk", 소유자 지정 2026-12-07).
 ///
-/// - 색: [AppPalette] (다크가 기본, 라이트도 같은 역할). 강조색은 하나, 초록색 없음, 그라데이션·
-///   글로우·유리 효과 없음.
+/// - 색: [AppPalette] (다크가 기본, 라이트도 같은 역할). 흑백 위주, 강조는 흰색(라이트는 검정),
+///   경고·위험만 색, 초록색 없음, 그라데이션·글로우·유리 효과 없음.
 /// - 형태: 그림자 없이 1px 경계선. 모서리 카드 16, 말풍선 18, 입력창·버튼 12 ([Radii]).
 /// - 간격: 4의 배수 ([Space]). 화면 좌우 여백 16–20.
-/// - 글꼴: 시스템 글꼴. 고정폭은 터미널·코드·지문·코드 숫자에만 ([AppFonts.mono]).
+/// - 글꼴: 제목·상태·숫자·라벨은 고정폭(JetBrains Mono 번들, [AppFonts]), 본문 문장은 시스템 산세리프.
 /// - 움직임: 150–200ms 페이드·이동만, 시스템의 동작 줄이기 설정을 따른다 ([Motion]).
 ///
 /// 화면 코드는 [AppPalette.of] 와 이 파일의 상수만 쓴다(색 값을 직접 쓰지 않는다).
@@ -23,6 +23,8 @@ class AppPalette extends ThemeExtension<AppPalette> {
     required this.border,
     required this.text,
     required this.textMuted,
+    required this.textDim,
+    required this.headlineDim,
     required this.accent,
     required this.onAccent,
     required this.warn,
@@ -30,33 +32,38 @@ class AppPalette extends ThemeExtension<AppPalette> {
     required this.code,
   });
 
-  /// 다크(기본·쇼케이스).
+  /// 다크(기본). Mono Dusk.
   static const AppPalette dark = AppPalette(
-    bg: Color(0xFF0A0C10),
-    surface: Color(0xFF12151C),
-    surfaceAlt: Color(0xFF181C25),
-    border: Color(0xFF232833),
-    text: Color(0xFFE8EBF2),
-    textMuted: Color(0xFF8A93A6),
-    accent: Color(0xFF6EA8FF),
-    onAccent: Color(0xFF0A0C10),
+    bg: Color(0xFF0B0B0C),
+    surface: Color(0xFF121213),
+    surfaceAlt: Color(0xFF1A1A1C),
+    border: Color(0xFF242426),
+    text: Color(0xFFEDEDED),
+    textMuted: Color(0xFF8C8C90),
+    textDim: Color(0xFF5A5A5E),
+    headlineDim: Color(0xFF6E6E73),
+    accent: Color(0xFFFFFFFF),
+    onAccent: Color(0xFF0B0B0C),
     warn: Color(0xFFFFB86B),
     danger: Color(0xFFFF6B7A),
-    code: Color(0xFF0D1015),
+    code: Color(0xFF0E0E0F),
   );
 
+  /// 라이트: 다크의 흑백을 뒤집은 값. 강조는 검정.
   static const AppPalette light = AppPalette(
-    bg: Color(0xFFF6F7F9),
+    bg: Color(0xFFF6F6F6),
     surface: Color(0xFFFFFFFF),
-    surfaceAlt: Color(0xFFF1F3F6),
-    border: Color(0xFFE3E6EC),
-    text: Color(0xFF12151C),
-    textMuted: Color(0xFF5C6577),
-    accent: Color(0xFF2F6BE0),
+    surfaceAlt: Color(0xFFEFEFEF),
+    border: Color(0xFFE0E0E0),
+    text: Color(0xFF121213),
+    textMuted: Color(0xFF5F5F63),
+    textDim: Color(0xFFA0A0A4),
+    headlineDim: Color(0xFF86868B),
+    accent: Color(0xFF0B0B0C),
     onAccent: Color(0xFFFFFFFF),
     warn: Color(0xFF9A4800),
     danger: Color(0xFFC02B3C),
-    code: Color(0xFFF1F3F6),
+    code: Color(0xFFF0F0F0),
   );
 
   /// 바탕.
@@ -73,7 +80,13 @@ class AppPalette extends ThemeExtension<AppPalette> {
   final Color text;
   final Color textMuted;
 
-  /// 유일한 강조색.
+  /// 더 흐린 글자(비활성·장식). 본문 글자에는 쓰지 않는다(대비 AA 미만).
+  final Color textDim;
+
+  /// 큰 제목([DimHeadline])에서 강조하지 않는 단어. 큰 글자 AA(3:1) 이상.
+  final Color headlineDim;
+
+  /// 유일한 강조색(다크는 흰색, 라이트는 검정).
   final Color accent;
   final Color onAccent;
   final Color warn;
@@ -109,6 +122,8 @@ class AppPalette extends ThemeExtension<AppPalette> {
     Color? border,
     Color? text,
     Color? textMuted,
+    Color? textDim,
+    Color? headlineDim,
     Color? accent,
     Color? onAccent,
     Color? warn,
@@ -121,6 +136,8 @@ class AppPalette extends ThemeExtension<AppPalette> {
     border: border ?? this.border,
     text: text ?? this.text,
     textMuted: textMuted ?? this.textMuted,
+    textDim: textDim ?? this.textDim,
+    headlineDim: headlineDim ?? this.headlineDim,
     accent: accent ?? this.accent,
     onAccent: onAccent ?? this.onAccent,
     warn: warn ?? this.warn,
@@ -139,6 +156,8 @@ class AppPalette extends ThemeExtension<AppPalette> {
       border: l(border, other.border),
       text: l(text, other.text),
       textMuted: l(textMuted, other.textMuted),
+      textDim: l(textDim, other.textDim),
+      headlineDim: l(headlineDim, other.headlineDim),
       accent: l(accent, other.accent),
       onAccent: l(onAccent, other.onAccent),
       warn: l(warn, other.warn),
@@ -167,6 +186,9 @@ abstract final class Radii {
   static const double card = 16;
   static const double bubble = 18;
   static const double control = 12;
+
+  /// 하단 둥근 입력창.
+  static const double input = 24;
   static const double chip = 8;
 
   /// 말풍선의 꼬리 쪽 모서리.
@@ -185,13 +207,13 @@ abstract final class Motion {
       reduced(context) ? Duration.zero : d;
 }
 
-/// 글꼴. 글꼴 파일을 넣지 않고 시스템 글꼴만 쓴다.
+/// 글꼴. 고정폭은 번들한 JetBrains Mono(OFL, Regular·Medium), 본문 문장은 시스템 산세리프.
+/// JetBrains Mono 에 한글이 없어 한글은 [monoFallback] 뒤 시스템 글꼴로 그려진다.
 abstract final class AppFonts {
-  /// Android 는 `monospace`, iOS 는 그 이름이 없어 [monoFallback] 의 Menlo 가 쓰인다.
-  static const String mono = 'monospace';
-  static const List<String> monoFallback = ['Menlo', 'Courier New', 'Courier'];
+  static const String mono = 'JetBrainsMono';
+  static const List<String> monoFallback = ['monospace', 'Menlo', 'Courier New', 'Courier'];
 
-  /// 터미널·코드·지문·코드 숫자 전용.
+  /// 제목·상태·숫자·라벨·터미널·코드·지문용 고정폭.
   static TextStyle monoStyle({double? fontSize, Color? color, FontWeight? fontWeight, double? height}) =>
       TextStyle(
         fontFamily: mono,
@@ -260,8 +282,8 @@ ThemeData buildTheme(Brightness brightness) {
     surfaceContainerLow: p.surface,
     surfaceContainer: p.surface,
     surfaceContainerHigh: p.surfaceAlt,
-    surfaceContainerHighest: dark ? const Color(0xFF1E232E) : const Color(0xFFE9ECF1),
-    outline: dark ? const Color(0xFF3A4150) : const Color(0xFFC5CBD6),
+    surfaceContainerHighest: dark ? const Color(0xFF1F1F21) : const Color(0xFFE8E8E8),
+    outline: dark ? const Color(0xFF3A3A3D) : const Color(0xFFC4C4C6),
     outlineVariant: p.border,
     shadow: Colors.black,
     scrim: Colors.black,
@@ -277,25 +299,54 @@ ThemeData buildTheme(Brightness brightness) {
     colorScheme: scheme,
   );
   final t = base.textTheme.apply(bodyColor: p.text, displayColor: p.text);
+  // 제목·라벨은 고정폭(번들 JetBrains Mono는 Regular·Medium만: 굵기는 w500 까지만 쓴다).
+  const mono = AppFonts.mono;
+  const monoFb = AppFonts.monoFallback;
   final textTheme = t.copyWith(
-    headlineSmall: t.headlineSmall?.copyWith(fontWeight: FontWeight.w600, letterSpacing: -0.3),
-    titleLarge: t.titleLarge?.copyWith(fontSize: 20, fontWeight: FontWeight.w600, letterSpacing: -0.2),
-    titleMedium: t.titleMedium?.copyWith(fontSize: 16, fontWeight: FontWeight.w600, letterSpacing: -0.1),
-    titleSmall: t.titleSmall?.copyWith(fontSize: 14, fontWeight: FontWeight.w600),
+    headlineSmall: t.headlineSmall?.copyWith(
+      fontFamily: mono,
+      fontFamilyFallback: monoFb,
+      fontWeight: FontWeight.w500,
+      letterSpacing: -0.4,
+    ),
+    titleLarge: t.titleLarge?.copyWith(
+      fontFamily: mono,
+      fontFamilyFallback: monoFb,
+      fontSize: 20,
+      fontWeight: FontWeight.w500,
+      letterSpacing: -0.3,
+    ),
+    titleMedium: t.titleMedium?.copyWith(
+      fontFamily: mono,
+      fontFamilyFallback: monoFb,
+      fontSize: 15,
+      fontWeight: FontWeight.w500,
+      letterSpacing: -0.2,
+    ),
+    titleSmall: t.titleSmall?.copyWith(
+      fontFamily: mono,
+      fontFamilyFallback: monoFb,
+      fontSize: 13.5,
+      fontWeight: FontWeight.w500,
+    ),
     bodyLarge: t.bodyLarge?.copyWith(fontSize: 16, height: 1.45),
     bodyMedium: t.bodyMedium?.copyWith(fontSize: 14, height: 1.45),
     bodySmall: t.bodySmall?.copyWith(fontSize: 12.5, height: 1.4, color: p.textMuted),
     labelLarge: t.labelLarge?.copyWith(fontSize: 14, fontWeight: FontWeight.w600),
     labelMedium: t.labelMedium?.copyWith(
-      fontSize: 12,
-      fontWeight: FontWeight.w600,
+      fontFamily: mono,
+      fontFamilyFallback: monoFb,
+      fontSize: 11.5,
+      fontWeight: FontWeight.w500,
       letterSpacing: 0.2,
       color: p.textMuted,
     ),
     labelSmall: t.labelSmall?.copyWith(
-      fontSize: 11,
+      fontFamily: mono,
+      fontFamilyFallback: monoFb,
+      fontSize: 10.5,
       fontWeight: FontWeight.w500,
-      letterSpacing: 0.4,
+      letterSpacing: 0.3,
       color: p.textMuted,
     ),
   );
@@ -312,7 +363,7 @@ ThemeData buildTheme(Brightness brightness) {
     borderSide: BorderSide(color: c, width: w),
   );
   final buttonText = textTheme.labelLarge;
-  final disabledBg = dark ? const Color(0xFF1B1F28) : const Color(0xFFE9ECF1);
+  final disabledBg = dark ? const Color(0xFF1A1A1C) : const Color(0xFFE8E8E8);
   final disabledFg = p.textMuted.withValues(alpha: 0.7);
 
   return base.copyWith(
@@ -347,11 +398,12 @@ ThemeData buildTheme(Brightness brightness) {
       scrolledUnderElevation: 0,
       centerTitle: false,
       titleSpacing: Space.x4,
-      toolbarHeight: 56,
+      toolbarHeight: 52,
       iconTheme: IconThemeData(color: p.text, size: 22),
       actionsIconTheme: IconThemeData(color: p.textMuted, size: 22),
-      titleTextStyle: textTheme.titleMedium?.copyWith(fontSize: 17),
-      shape: Border(bottom: BorderSide(color: p.border)),
+      titleTextStyle: textTheme.titleMedium?.copyWith(fontSize: 16),
+      // 얇은 상단 바: 높이 52, 경계선은 거의 보이지 않게.
+      shape: Border(bottom: BorderSide(color: p.border.withValues(alpha: 0.7))),
     ),
     cardTheme: CardThemeData(
       color: p.surface,

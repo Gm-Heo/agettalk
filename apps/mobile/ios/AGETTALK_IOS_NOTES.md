@@ -152,3 +152,10 @@ iOS에는 Android key attestation에 해당하는 공개 API가 없다(App Attes
 | `AVCaptureConnection.videoRotationAngle`(iOS 17+)·`videoOrientation`(15–16) 값과 `UIInterfaceOrientation` 대응 (2026-12-03) | 가로 방향 각도(0/180) | 가로에서 미리보기가 거꾸로 또는 옆으로 보임(인식에는 영향 없음) |
 | `AVCaptureSession.startRunning()` 을 전용 큐에서, 구성은 메인에서 (2026-12-03) | 스레드 경고 | Xcode 런타임 경고, 미리보기 지연 |
 | `NSNotification.Name.AVCaptureSessionRuntimeError`(`QrScanner`), `UIButton.Configuration`·`UIButton(configuration:)` (2026-12-03) | 최신 SDK 의 이름(`AVCaptureSession.runtimeErrorNotification`) | 컴파일 오류 → 새 이름으로 바꿈 |
+
+## iPhone Duo 지원 (2026-12-07, 미검증: Mac·Xcode 27.1 필요)
+
+- 의존성: `duo_rail_kit` 0.2.1(MIT, 사이드바 가장자리·상태 영역 안전영역), `duo_kit` 0.2.0(Apache-2.0, 접힘 정보·두 영역). 둘 다 Swift Package Manager 플러그인이며 Dart 쪽은 `lib/ui/layout/duo_layout.dart` 한 파일에서만 쓴다.
+- 네이티브 설정은 이미 맞다: UIScene 방식(`Info.plist` UIApplicationSceneManifest, `AppDelegate`의 FlutterImplicitEngineDelegate), 배포 대상 iOS 15.0, 세로 고정·`UIRequiresFullScreen` 없음(두 패키지가 요구).
+- Duo 영역·접힘 정보는 iOS 27.1 SDK(Xcode 27.1)로 빌드해야 나온다. 더 낮은 SDK로 빌드하면 두 패키지가 아무것도 보내지 않고, 앱은 좁은/넓은 폭 규칙으로만 동작한다.
+- 실행해 본 적 없음: 시뮬레이터·실기기에서 사이드바 위치(시스템 가장자리), 상태 영역과 겹침, 접힘 양쪽 두 영역을 확인해야 한다.

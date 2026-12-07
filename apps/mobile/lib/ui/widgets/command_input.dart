@@ -61,7 +61,7 @@ class _CommandInputState extends State<CommandInput> {
         // 직접 모드는 경고 색 테두리로 입력창 자체가 달라 보이게 한다.
         final edge = direct ? p.softBorder(p.warn) : p.border;
         OutlineInputBorder border(Color c, [double w = 1]) => OutlineInputBorder(
-          borderRadius: BorderRadius.circular(Radii.control),
+          borderRadius: BorderRadius.circular(Radii.input),
           borderSide: BorderSide(color: c, width: w),
         );
         return Column(
@@ -141,7 +141,7 @@ class _CommandInputState extends State<CommandInput> {
                         hintMaxLines: 1,
                         fillColor: widget.enabled ? p.surface : p.bg,
                         contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 14,
+                          horizontal: 18,
                           vertical: 12,
                         ),
                         enabledBorder: border(edge),
@@ -159,12 +159,10 @@ class _CommandInputState extends State<CommandInput> {
                     tooltip: direct ? '$modeLabel 실행' : '조회 보내기',
                     style: IconButton.styleFrom(
                       backgroundColor: direct ? p.warn : p.accent,
-                      foregroundColor: p.isDark ? p.bg : Colors.white,
+                      foregroundColor: direct ? (p.isDark ? p.bg : Colors.white) : p.onAccent,
                       disabledBackgroundColor: p.surfaceAlt,
                       disabledForegroundColor: p.textMuted,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(Radii.control),
-                      ),
+                      shape: const CircleBorder(),
                     ),
                     icon: Icon(direct ? Icons.play_arrow_rounded : Icons.arrow_upward_rounded),
                     onPressed: canSend ? _run : null,

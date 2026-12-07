@@ -73,8 +73,8 @@ class BridgeListScreen extends StatelessWidget {
           Expanded(
             child: bridges.isEmpty
                 ? EmptyState(
-                    icon: Icons.qr_code_2,
                     title: '등록된 브릿지가 없습니다',
+                    highlight: const ['브릿지'],
                     message: 'PC의 AGETTALK Bridge에서 페어링을 시작한 뒤\n화면의 QR 코드를 스캔하세요.',
                     action: FilledButton.icon(
                       onPressed: () => _openPairing(context, model),
@@ -85,7 +85,17 @@ class BridgeListScreen extends StatelessWidget {
                 : ListView(
                     padding: const EdgeInsets.only(bottom: Space.x8),
                     children: [
-                      SectionLabel('브릿지 ${bridges.length}'),
+                      const GrainHeader(title: '내 PC에 연결하세요', highlight: ['내 PC']),
+                      SectionLabel(
+                        'BRIDGES',
+                        trailing: Text(
+                          '${bridges.length}',
+                          style: AppFonts.monoStyle(
+                            fontSize: 11,
+                            color: AppPalette.of(context).textMuted,
+                          ),
+                        ),
+                      ),
                       for (final b in bridges)
                         _BridgeTile(
                           repo: b,

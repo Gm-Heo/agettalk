@@ -291,8 +291,13 @@ class _PairingScreenState extends State<PairingScreen> {
             ),
             const SizedBox(height: 16),
           ],
-          Text('PC의 QR 코드 스캔', style: sectionStyle),
-          const SizedBox(height: 4),
+          // 안내 단계(QR 읽기 전)에만 옅은 점 입자를 위에 깐다. 보안 문구·확인 코드 화면에는 쓰지 않는다.
+          if (payload == null && flow == null && result == null) ...[
+            const SizedBox(height: 96, child: GrainBackdrop(shape: GrainShape.wave)),
+            const SizedBox(height: Space.x4),
+          ],
+          const DimHeadline('PC의 QR 코드 스캔', highlight: ['QR 코드'], fontSize: 26),
+          const SizedBox(height: Space.x2),
           Text(
             '내 PC의 AGETTALK 페어링 화면에 표시된 QR 코드를 카메라로 읽습니다.',
             style: muted,

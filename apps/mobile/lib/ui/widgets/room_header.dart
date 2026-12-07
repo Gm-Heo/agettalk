@@ -68,7 +68,7 @@ class RoomHeader extends StatelessWidget {
           child: Text(
             stateText.toString(),
             key: const ValueKey('header-state'),
-            style: small?.copyWith(color: connected ? p.text : p.textMuted),
+            style: AppFonts.monoStyle(fontSize: 12, color: connected ? p.text : p.textMuted),
           ),
         ),
       ],
