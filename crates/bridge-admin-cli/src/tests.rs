@@ -873,3 +873,302 @@ fn the_note_is_checked_again_and_marked_around_the_send() {
         assert_eq!(note_step(&unclear), NoteStep::Keep, "{unclear:?}");
     }
 }
+
+/// S5b: `exec-profile` parses what the daemon registers, with its rules, and takes the
+/// confirmation of a review only as a pair (`--confirm` and `--review`).
+#[test]
+fn exec_profile_commands_parse() {
+    use crate::args::ExecProfileCmd;
+    use crate::run::needs_console;
+    let id = format!("exec-{}", "1".repeat(32));
+    let digest = format!("sha256:{}", "e".repeat(64));
+    let ok = |w: &[&str]| parse(&argv(w)).unwrap().cmd;
+    let err = |w: &[&str]| parse(&argv(w)).unwrap_err();
+    let okv = |v: &[String]| parse(v).unwrap().cmd;
+    let base = [
+        "exec-profile",
+        "create",
+        "--name",
+        "도우미",
+        "--path",
+        r"C:\Tools\ai.exe",
+        "--cwd",
+        r"C:\Work",
+    ];
+    let with = |extra: &[&str]| -> Vec<String> {
+        base.iter().chain(extra).map(|w| (*w).to_owned()).collect()
+    };
+    let Cmd::ExecProfile(ExecProfileCmd::Create { spec, confirm }) = ok(&base) else {
+        panic!("create");
+    };
+    assert!(confirm.is_none() && !spec.shell && spec.resume_args.is_none());
+    assert_eq!(spec.approval.interaction_ttl_sec, 300);
+    assert!(spec.approval.sign_allow);
+    assert_eq!(
+        (spec.pty_default.rows, spec.pty_default.cols),
+        (40, 100),
+        "ROWSxCOLS"
+    );
+    // Not a command that needs the console from the start: its word comes when it is asked for.
+    assert!(!needs_console(&ok(&base)));
+    assert!(!needs_console(&ok(&["exec-profile", "list"])));
+    assert!(needs_console(&ok(&["exec-profile", "disable", &id])));
+
+    let full = okv(&with(&[
+        "--shell",
+        "--arg",
+        "-x",
+        "--arg",
+        "--flag",
+        "--resume-arg",
+        "--continue",
+        "--cwd",
+        r"C:\Other",
+        "--env",
+        "MODE=a=b",
+        "--env-pass",
+        "TOKEN",
+        "--sign-allow",
+        "off",
+        "--detectors",
+        "off",
+        "--ttl",
+        "600",
+        "--ready",
+        "first-output",
+        "--pty",
+        "30x120",
+    ]));
+    let Cmd::ExecProfile(ExecProfileCmd::Create { spec, .. }) = full else {
+        panic!("create");
+    };
+    assert!(spec.shell);
+    let args: Vec<&str> = spec.args.as_slice().iter().map(|a| a.as_str()).collect();
+    assert_eq!(
+        args,
+        ["-x", "--flag"],
+        "a value that looks like an option is a value"
+    );
+    assert_eq!(spec.resume_args.unwrap().as_slice().len(), 1);
+    assert_eq!(spec.cwd_choices.as_slice().len(), 2, "in the order given");
+    assert_eq!(spec.env_set.as_slice()[0].value.as_str(), "a=b");
+    assert_eq!(spec.env_pass.as_slice()[0].as_str(), "TOKEN");
+    assert!(!spec.approval.sign_allow);
+    assert_eq!(
+        spec.approval.detectors,
+        bridge_admin::proto::ExecDetectors::Off
+    );
+    assert_eq!(spec.approval.interaction_ttl_sec, 600);
+    assert_eq!(
+        spec.readiness,
+        bridge_admin::proto::ExecReadiness::FirstOutput
+    );
+    assert_eq!((spec.pty_default.rows, spec.pty_default.cols), (30, 120));
+
+    // An interpreter with its entry file as the first argument.
+    let py = ok(&[
+        "exec-profile",
+        "create",
+        "--name",
+        "x",
+        "--path",
+        r"C:\Python\python.exe",
+        "--cwd",
+        r"C:\W",
+        "--entry",
+        r"C:\App\main.py",
+        "--arg",
+        r"C:\App\main.py",
+    ]);
+    let Cmd::ExecProfile(ExecProfileCmd::Create { spec, .. }) = py else {
+        panic!("create");
+    };
+    assert_eq!(spec.entry_files.as_slice().len(), 1);
+
+    // The daemon's rules, before anything is sent.
+    for bad in [
+        &["--ttl", "29"][..],
+        &["--ttl", "x"],
+        &["--pty", "9x100"],
+        &["--pty", "40"],
+        &["--pty", "40x201"],
+        &["--env", "NOEQ"],
+        &["--env", "PATH=x"],
+        &["--env", "NODE_OPTIONS=x"],
+        &["--env-pass", "LD_PRELOAD"],
+        &["--detectors", "full"],
+        &["--ready", "now"],
+        &["--sign-allow", "yes"],
+        &["--entry", r"C:\App\main.py"],
+        &["--unknown", "1"],
+        &["--name", "again"],
+        &["--arg"],
+    ] {
+        assert!(parse(&with(bad)).is_err(), "{bad:?}");
+    }
+    assert!(err(&["exec-profile", "create", "--name", "x", "--cwd", r"C:\W"]).contains("--path"));
+    assert!(
+        err(&[
+            "exec-profile",
+            "create",
+            "--name",
+            "x",
+            "--path",
+            r"C:\T\a.exe"
+        ])
+        .contains("--cwd")
+    );
+    for path in [r"C:\T\a.cmd", r"C:\T\a", "a.exe", r"C:\T\a.exe\..\b.exe"] {
+        let w = [
+            "exec-profile",
+            "create",
+            "--name",
+            "x",
+            "--path",
+            path,
+            "--cwd",
+            r"C:\W",
+        ];
+        assert!(parse(&argv(&w)).is_err(), "{path}");
+    }
+
+    // The confirmation: both or neither; the digest in its form.
+    for half in [
+        &["--confirm", "셸 실행"][..],
+        &["--review", digest.as_str()],
+    ] {
+        assert!(parse(&with(half)).is_err(), "{half:?}");
+    }
+    assert!(parse(&with(&["--confirm", "셸 실행", "--review", "sha256:abc"])).is_err());
+    let Cmd::ExecProfile(ExecProfileCmd::Create { confirm, .. }) = okv(&with(&[
+        "--confirm",
+        "셸 실행",
+        "--review",
+        digest.as_str(),
+    ])) else {
+        panic!("create");
+    };
+    let confirm = confirm.expect("both given");
+    assert_eq!(confirm.word.as_str(), "셸 실행");
+    assert_eq!(confirm.review.as_str(), digest);
+
+    // update, reapprove, disable take the profile ID in full.
+    let mut update: Vec<&str> = vec!["exec-profile", "update", &id];
+    update.extend_from_slice(&base[2..]);
+    let Cmd::ExecProfile(ExecProfileCmd::Update { id: got, .. }) = ok(&update) else {
+        panic!("update");
+    };
+    assert_eq!(got.as_str(), id);
+    assert!(parse(&argv(&["exec-profile", "update", "exec-1", "--name", "x"])).is_err());
+    let Cmd::ExecProfile(ExecProfileCmd::Reapprove { confirm, .. }) = ok(&[
+        "exec-profile",
+        "reapprove",
+        &id,
+        "--confirm",
+        "재승인",
+        "--review",
+        &digest,
+    ]) else {
+        panic!("reapprove");
+    };
+    assert!(confirm.is_some());
+    assert!(matches!(
+        ok(&["exec-profile", "reapprove", &id]),
+        Cmd::ExecProfile(ExecProfileCmd::Reapprove { confirm: None, .. })
+    ));
+    assert!(
+        parse(&argv(&[
+            "exec-profile",
+            "reapprove",
+            &id,
+            "--confirm",
+            "재승인"
+        ]))
+        .is_err()
+    );
+    assert!(parse(&argv(&["exec-profile", "reapprove", &id, "--path", "x"])).is_err());
+    assert!(matches!(
+        ok(&["exec-profile", "disable", &id]),
+        Cmd::ExecProfile(ExecProfileCmd::Disable(_))
+    ));
+    assert!(parse(&argv(&["exec-profile", "disable", "exec-1"])).is_err());
+    assert!(parse(&argv(&["exec-profile", "enable", &id])).is_err());
+    assert!(parse(&argv(&["exec-profile"])).is_err());
+}
+
+/// The review is printed as a table with its digest, and from a script it says how to confirm it.
+#[test]
+fn a_review_is_printed_with_how_to_confirm_it() {
+    use crate::config_run::{rerun_hint, review_report};
+    use bridge_admin::proto::{
+        Bounded, ConfirmText, DisplayName, ExecClass, ExecLooseningCode, ExecPath, ExecProfileId,
+        ExecProfileReview, ExecReviewAction, SafeU64, Sha256Hex,
+    };
+    let sha = |c: char| Sha256Hex::new(format!("sha256:{}", c.to_string().repeat(64))).unwrap();
+    let review = ExecProfileReview {
+        action: ExecReviewAction::Update,
+        profile_id: Some(ExecProfileId::new(format!("exec-{}", "1".repeat(32))).unwrap()),
+        name: DisplayName::new("도우미").unwrap(),
+        class: ExecClass::Cli,
+        partial_check: false,
+        requested_path: ExecPath::new(r"C:\Tools\ai.exe").unwrap(),
+        canonical_path: ExecPath::new(r"C:\Real\ai.exe").unwrap(),
+        file_sha256: sha('b'),
+        file_size: SafeU64::new(77).unwrap(),
+        old_canonical_path: Some(ExecPath::new(r"C:\Old\ai.exe").unwrap()),
+        old_file_sha256: Some(sha('a')),
+        cwd_choices: Bounded::new(vec![ExecPath::new(r"C:\Work").unwrap()]).unwrap(),
+        entry_files: Bounded::new(vec![]).unwrap(),
+        loosenings: Bounded::new(vec![
+            ExecLooseningCode::FileChanged,
+            ExecLooseningCode::PathChanged,
+        ])
+        .unwrap(),
+        reapproval_reasons: Bounded::new(vec![]).unwrap(),
+        word: ConfirmText::new("재승인").unwrap(),
+        review: sha('c'),
+    };
+    let table = review_report(&review, false).join("\n");
+    for needed in [
+        sha('a').as_str(),
+        sha('b').as_str(),
+        sha('c').as_str(),
+        r"C:\Old\ai.exe",
+        r"C:\Real\ai.exe",
+        "77 바이트",
+        "바뀌는 항목 2개",
+        bridge_admin::proto::EXEC_ACCESS_LABEL,
+    ] {
+        assert!(table.contains(needed), "{needed}: {table}");
+    }
+    assert!(!table.contains("내용이 바뀌었습니다. 다시 확인하세요"));
+    assert!(
+        review_report(&review, true)
+            .join("\n")
+            .contains("내용이 바뀌었습니다. 다시 확인하세요")
+    );
+    let hint = rerun_hint(&review).join("\n");
+    assert!(
+        hint.contains(&format!(
+            "--confirm \"재승인\" --review {}",
+            sha('c').as_str()
+        )),
+        "{hint}"
+    );
+    // The help names every sub-command and both ways to confirm.
+    let help = crate::config_args::USAGE;
+    for needed in [
+        "exec-profile list",
+        "exec-profile create",
+        "exec-profile update",
+        "exec-profile reapprove",
+        "exec-profile disable",
+        "--confirm",
+        "--review",
+    ] {
+        assert!(help.contains(needed), "{needed}");
+    }
+    for word in ["restricted", "workspace", "제한 모드", "격리됨", "샌드박스"] {
+        assert!(!help.to_lowercase().contains(word), "{word}");
+    }
+}

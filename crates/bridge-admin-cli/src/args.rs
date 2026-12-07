@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use bridge_admin::proto::{AUDIT_PAGE_MAX, DeviceId};
 
-pub use crate::config_args::{ApprovalKeyCmd, HostKeyCmd, KeyCmd, ProfileCmd, RoomCmd};
+pub use crate::config_args::{
+    ApprovalKeyCmd, ExecProfileCmd, HostKeyCmd, KeyCmd, ProfileCmd, RoomCmd,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairingCmd {
@@ -66,6 +68,8 @@ pub enum Cmd {
     ApprovalKey(ApprovalKeyCmd),
     /// Rooms that phones made (S5-2 review).
     Room(RoomCmd),
+    /// AI CLI execution profiles (S5b).
+    ExecProfile(ExecProfileCmd),
     /// The network settings (S8, the GUI's network screen).
     Network(NetworkCmd),
     /// Give (`granted`) or take `room.create` of a paired device (S8, the GUI's device list).
@@ -189,6 +193,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         ["hostkey", rest @ ..] => Cmd::HostKey(crate::config_args::host_key(rest)?),
         ["approvalkey", rest @ ..] => Cmd::ApprovalKey(crate::config_args::approval_key(rest)?),
         ["room", rest @ ..] => Cmd::Room(crate::config_args::room(rest)?),
+        ["exec-profile", rest @ ..] => Cmd::ExecProfile(crate::config_args::exec_profile(rest)?),
         ["network"] | ["network", "show"] => Cmd::Network(NetworkCmd::Show),
         ["network", "set", opts @ ..] => Cmd::Network(NetworkCmd::Set(network_change(opts)?)),
         [

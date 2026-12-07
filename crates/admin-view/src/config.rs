@@ -26,17 +26,21 @@ use std::time::{Duration, Instant};
 
 use bridge_admin::proto::{
     ApprovalKeyApprove, ApprovalKeyRef, ApprovalKeyStatus, ApprovalKeyView, ApprovalKeysPage,
-    AttemptProblem, Command, DbChannelBinding, Device, DeviceId, DevicePermissionSet, DisplayName,
-    Empty, EndpointRef, GrantablePermission, HostKeyApprove, HostKeyView, HostKeysPage, InstanceId,
-    LanAddress, NetworkRunning, NetworkSpec, NetworkView, OkResult, PROFILES_PAGE_MAX, PageLimit,
-    PcPath, ProfileId, ProfileKind, ProfileRef, ProfileSpec, ProfileUpdate, ProfileView,
-    ProfilesList, ReadResult, Revocation, RoomId, RoomRef, RoomView, RoomsPage, Sas, SshKeyId,
-    SshKeyImport, SshKeyRef, SshKeyView, SshKeysPage, TlsAnchor,
+    AttemptProblem, Command, ConfirmText, DbChannelBinding, Device, DeviceId, DevicePermissionSet,
+    DisplayName, EXEC_PROFILES_PAGE_MAX, Empty, EndpointRef, ExecConfirm, ExecProfileCreate,
+    ExecProfileId, ExecProfileReapprove, ExecProfileRef, ExecProfileReview, ExecProfileSpec,
+    ExecProfileUpdate, ExecProfileView, ExecProfilesList, ExecReviewAction, ExecState,
+    GrantablePermission, HostKeyApprove, HostKeyView, HostKeysPage, InstanceId, LanAddress,
+    NetworkRunning, NetworkSpec, NetworkView, OkResult, PROFILES_PAGE_MAX, PageLimit, PcPath,
+    ProfileId, ProfileKind, ProfileRef, ProfileSpec, ProfileUpdate, ProfileView, ProfilesList,
+    ReadResult, Revocation, RoomId, RoomRef, RoomView, RoomsPage, Sas, SshKeyId, SshKeyImport,
+    SshKeyRef, SshKeyView, SshKeysPage, TlsAnchor,
 };
 use bridge_admin::transport::RequestError;
 pub use zeroize::Zeroizing;
 
 use crate::dialog::DialogClosed;
+use crate::exec_profile::ExecForm;
 use crate::profile_form::{FormProblem, Loosening, ProfileForm, update_loosenings};
 use crate::status::{LastState, StateKind};
 use crate::text;
@@ -53,10 +57,12 @@ pub enum ConfigScreen {
     Network,
     /// A device permission. Has no list of its own: the devices screen shows the devices.
     DevicePermissions,
+    /// The AI CLI profiles (execution profiles, S5b).
+    ExecProfiles,
 }
 
 impl ConfigScreen {
-    pub const ALL: [ConfigScreen; 7] = [
+    pub const ALL: [ConfigScreen; 8] = [
         ConfigScreen::Profiles,
         ConfigScreen::SshKeys,
         ConfigScreen::HostKeys,
@@ -64,6 +70,7 @@ impl ConfigScreen {
         ConfigScreen::Rooms,
         ConfigScreen::Network,
         ConfigScreen::DevicePermissions,
+        ConfigScreen::ExecProfiles,
     ];
 
     /// The lists that the screen shows. The profile form picks keys from the key list.
@@ -76,6 +83,7 @@ impl ConfigScreen {
             ConfigScreen::Rooms => &[ConfigScreen::Rooms],
             ConfigScreen::Network => &[ConfigScreen::Network],
             ConfigScreen::DevicePermissions => &[],
+            ConfigScreen::ExecProfiles => &[ConfigScreen::ExecProfiles],
         }
     }
 }
@@ -92,6 +100,10 @@ pub enum ConfigList {
     ApprovalKeys,
     Rooms,
     Network,
+    /// One page of 8, after this ID or from the start.
+    ExecProfiles {
+        after: Option<ExecProfileId>,
+    },
 }
 
 impl ConfigList {
@@ -103,6 +115,7 @@ impl ConfigList {
             ConfigScreen::HostKeys => ConfigList::HostKeys,
             ConfigScreen::ApprovalKeys => ConfigList::ApprovalKeys,
             ConfigScreen::Rooms => ConfigList::Rooms,
+            ConfigScreen::ExecProfiles => ConfigList::ExecProfiles { after: None },
             // Never asked: the permission screen has no list.
             ConfigScreen::Network | ConfigScreen::DevicePermissions => ConfigList::Network,
         }
@@ -116,6 +129,7 @@ impl ConfigList {
             ConfigList::ApprovalKeys => ConfigScreen::ApprovalKeys,
             ConfigList::Rooms => ConfigScreen::Rooms,
             ConfigList::Network => ConfigScreen::Network,
+            ConfigList::ExecProfiles { .. } => ConfigScreen::ExecProfiles,
         }
     }
 
@@ -131,6 +145,10 @@ impl ConfigList {
             ConfigList::ApprovalKeys => Command::ApprovalKeysList(Empty {}),
             ConfigList::Rooms => Command::RoomsList(Empty {}),
             ConfigList::Network => Command::NetworkGet(Empty {}),
+            ConfigList::ExecProfiles { after } => Command::ExecProfilesList(ExecProfilesList {
+                after: after.clone(),
+                limit: PageLimit::new(EXEC_PROFILES_PAGE_MAX).ok()?,
+            }),
         })
     }
 }
@@ -207,6 +225,15 @@ pub struct ProfilePages {
     pub more: Option<ProfileId>,
 }
 
+/// AI CLI profiles come in pages of 8; they are read one after the other.
+#[derive(Debug, Default)]
+pub struct ExecPages {
+    pub items: Vec<ExecProfileView>,
+    pub omitted: u32,
+    /// The next page is still to be read.
+    pub more: Option<ExecProfileId>,
+}
+
 /// Every list of the configuration screens.
 #[derive(Debug, Default)]
 pub struct ConfigLists {
@@ -216,6 +243,7 @@ pub struct ConfigLists {
     pub approval_keys: Listed<ApprovalKeysPage>,
     pub rooms: Listed<RoomsPage>,
     pub network: Listed<NetworkView>,
+    pub exec_profiles: Listed<ExecPages>,
 }
 
 impl ConfigLists {
@@ -227,6 +255,7 @@ impl ConfigLists {
             ConfigScreen::ApprovalKeys => self.approval_keys.wants(current),
             ConfigScreen::Rooms => self.rooms.wants(current),
             ConfigScreen::Network => self.network.wants(current),
+            ConfigScreen::ExecProfiles => self.exec_profiles.wants(current),
             ConfigScreen::DevicePermissions => false,
         }
     }
@@ -239,6 +268,7 @@ impl ConfigLists {
             ConfigScreen::ApprovalKeys => self.approval_keys.waiting = waiting,
             ConfigScreen::Rooms => self.rooms.waiting = waiting,
             ConfigScreen::Network => self.network.waiting = waiting,
+            ConfigScreen::ExecProfiles => self.exec_profiles.waiting = waiting,
             ConfigScreen::DevicePermissions => {}
         }
     }
@@ -265,6 +295,7 @@ impl ConfigLists {
                 ConfigScreen::ApprovalKeys => self.approval_keys.reload(),
                 ConfigScreen::Rooms => self.rooms.reload(),
                 ConfigScreen::Network => self.network.reload(),
+                ConfigScreen::ExecProfiles => self.exec_profiles.reload(),
                 ConfigScreen::DevicePermissions => {}
             }
         }
@@ -340,6 +371,40 @@ impl ConfigLists {
                 }
                 next
             }
+            (ConfigList::ExecProfiles { after }, OkResult::ExecProfiles(page)) => {
+                let pages = &mut self.exec_profiles;
+                // Like the profile pages: one that doesn't follow starts again.
+                let follows = match after {
+                    None => true,
+                    Some(a) => {
+                        pages.instance == Some(instance)
+                            && pages
+                                .page
+                                .as_ref()
+                                .is_some_and(|p| p.more.as_ref() == Some(a))
+                    }
+                };
+                if !follows {
+                    pages.reload();
+                    return None;
+                }
+                let into = match after {
+                    None => pages.page.insert(ExecPages::default()),
+                    Some(_) => pages.page.get_or_insert_with(ExecPages::default),
+                };
+                into.items.extend(page.items.into_vec());
+                into.omitted = into.omitted.saturating_add(page.omitted);
+                into.more = page.next_after.clone();
+                pages.instance = Some(instance);
+                pages.problem = None;
+                let next = page
+                    .next_after
+                    .map(|after| ConfigList::ExecProfiles { after: Some(after) });
+                if next.is_some() {
+                    pages.waiting = true;
+                }
+                next
+            }
             (ConfigList::SshKeys, OkResult::SshKeys(page)) => {
                 store(&mut self.ssh_keys, instance, page);
                 None
@@ -375,6 +440,7 @@ impl ConfigLists {
             ConfigScreen::ApprovalKeys => self.approval_keys.take_dirty(),
             ConfigScreen::Rooms => self.rooms.take_dirty(),
             ConfigScreen::Network => self.network.take_dirty(),
+            ConfigScreen::ExecProfiles => self.exec_profiles.take_dirty(),
             ConfigScreen::DevicePermissions => false,
         }
     }
@@ -387,6 +453,7 @@ impl ConfigLists {
             ConfigScreen::ApprovalKeys => &mut self.approval_keys.problem,
             ConfigScreen::Rooms => &mut self.rooms.problem,
             ConfigScreen::Network => &mut self.network.problem,
+            ConfigScreen::ExecProfiles => &mut self.exec_profiles.problem,
             ConfigScreen::DevicePermissions => return,
         };
         *slot = Some(problem);
@@ -426,9 +493,52 @@ pub enum ConfigChange {
     RoomRemove(RoomRef),
     NetworkSet(NetworkSpec),
     DevicePermissionSet(DevicePermissionSet),
+    /// AI CLI profiles. Each can be answered with a review first (`confirm` is `None`), and
+    /// is then sent again with the owner's word and the review's digest.
+    ExecProfileCreate(ExecProfileCreate),
+    ExecProfileUpdate(ExecProfileUpdate),
+    ExecProfileReapprove(ExecProfileReapprove),
+    ExecProfileDisable(ExecProfileRef),
 }
 
 impl ConfigChange {
+    /// The same change with the owner's confirmation of a review. `None` for a change that has
+    /// no review (a disable).
+    pub fn with_confirm(&self, confirm: ExecConfirm) -> Option<ConfigChange> {
+        match self {
+            ConfigChange::ExecProfileCreate(c) => {
+                Some(ConfigChange::ExecProfileCreate(ExecProfileCreate {
+                    spec: c.spec.clone(),
+                    confirm: Some(confirm),
+                }))
+            }
+            ConfigChange::ExecProfileUpdate(u) => {
+                Some(ConfigChange::ExecProfileUpdate(ExecProfileUpdate {
+                    profile_id: u.profile_id.clone(),
+                    spec: u.spec.clone(),
+                    confirm: Some(confirm),
+                }))
+            }
+            ConfigChange::ExecProfileReapprove(r) => {
+                Some(ConfigChange::ExecProfileReapprove(ExecProfileReapprove {
+                    profile_id: r.profile_id.clone(),
+                    confirm: Some(confirm),
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether it already carries a confirmation (it is the second send).
+    pub fn confirmed(&self) -> bool {
+        match self {
+            ConfigChange::ExecProfileCreate(c) => c.confirm.is_some(),
+            ConfigChange::ExecProfileUpdate(u) => u.confirm.is_some(),
+            ConfigChange::ExecProfileReapprove(r) => r.confirm.is_some(),
+            _ => false,
+        }
+    }
+
     /// The screen that shows its result.
     pub fn screen(&self) -> ConfigScreen {
         match self {
@@ -445,6 +555,10 @@ impl ConfigChange {
             ConfigChange::RoomRemove(_) => ConfigScreen::Rooms,
             ConfigChange::NetworkSet(_) => ConfigScreen::Network,
             ConfigChange::DevicePermissionSet(_) => ConfigScreen::DevicePermissions,
+            ConfigChange::ExecProfileCreate(_)
+            | ConfigChange::ExecProfileUpdate(_)
+            | ConfigChange::ExecProfileReapprove(_)
+            | ConfigChange::ExecProfileDisable(_) => ConfigScreen::ExecProfiles,
         }
     }
 
@@ -462,6 +576,10 @@ impl ConfigChange {
             ConfigChange::RoomRemove(r) => Command::RoomRemove(r),
             ConfigChange::NetworkSet(s) => Command::NetworkSet(s),
             ConfigChange::DevicePermissionSet(p) => Command::DevicePermissionSet(p),
+            ConfigChange::ExecProfileCreate(c) => Command::ExecProfileCreate(c),
+            ConfigChange::ExecProfileUpdate(u) => Command::ExecProfileUpdate(u),
+            ConfigChange::ExecProfileReapprove(r) => Command::ExecProfileReapprove(r),
+            ConfigChange::ExecProfileDisable(d) => Command::ExecProfileDisable(d),
         }
     }
 }
@@ -523,6 +641,23 @@ enum Target {
         granted: bool,
         name: String,
     },
+    ExecCreate(ExecProfileSpec),
+    ExecUpdate {
+        id: ExecProfileId,
+        spec: ExecProfileSpec,
+        /// The profile as listed, to show what changes.
+        old: Option<Box<ExecProfileView>>,
+    },
+    ExecReapprove(Box<ExecProfileView>),
+    ExecDisable(Box<ExecProfileView>),
+    /// The daemon's answer to one of the four, **with nothing changed**: what it measured and
+    /// the word to type. `change` is what was sent (`again`: with a confirmation, which the
+    /// daemon didn't take because its review is another now).
+    ExecReview {
+        change: Box<ConfigChange>,
+        review: Box<ExecProfileReview>,
+        again: bool,
+    },
 }
 
 impl Target {
@@ -544,6 +679,14 @@ impl Target {
             | Target::KeyImport(_)
             | Target::HostKeyApprove(_)
             | Target::ApprovalApprove(_) => true,
+            // An update may only narrow, which the client can't tell (the daemon's rule needs
+            // the measured file): it counts as loosening, like a profile update of unknown
+            // old values. The daemon decides.
+            Target::ExecCreate(_)
+            | Target::ExecUpdate { .. }
+            | Target::ExecReapprove(_)
+            | Target::ExecReview { .. } => true,
+            Target::ExecDisable(_) => false,
             // Turning same-network access on (or keeping it on), or giving a permission.
             Target::NetworkSet { spec, .. } => spec.lan_access,
             Target::Permission { granted, .. } => *granted,
@@ -570,6 +713,11 @@ impl Target {
             Target::RoomRemove(_) => ConfigScreen::Rooms,
             Target::NetworkSet { .. } => ConfigScreen::Network,
             Target::Permission { .. } => ConfigScreen::DevicePermissions,
+            Target::ExecCreate(_)
+            | Target::ExecUpdate { .. }
+            | Target::ExecReapprove(_)
+            | Target::ExecDisable(_)
+            | Target::ExecReview { .. } => ConfigScreen::ExecProfiles,
         }
     }
 
@@ -784,6 +932,76 @@ impl ConfigTarget {
         ))
     }
 
+    /// Register or update an AI CLI profile, from a form that passes the rules. An update is
+    /// bound to the run whose list the form was filled from.
+    pub fn exec_save(form: &ExecForm) -> Result<Self, Vec<crate::exec_profile::ExecProblem>> {
+        let spec = form.validate()?;
+        Ok(match &form.update {
+            Some(id) => ConfigTarget::listed(
+                Target::ExecUpdate {
+                    id: id.clone(),
+                    spec,
+                    old: form
+                        .original
+                        .as_ref()
+                        .filter(|o| &o.profile_id == id)
+                        .map(|o| Box::new(o.clone())),
+                },
+                form.listed_in,
+            ),
+            None => ConfigTarget {
+                target: Target::ExecCreate(spec),
+                origin: Origin::Form,
+            },
+        })
+    }
+
+    /// Measure the files again and approve them. Not for a disabled profile.
+    pub fn exec_reapprove(view: &ExecProfileView, run: Option<InstanceId>) -> Option<Self> {
+        (view.state != ExecState::Disabled)
+            .then(|| ConfigTarget::listed(Target::ExecReapprove(Box::new(view.clone())), run))
+    }
+
+    /// Disable for good. `None` for one that is already disabled.
+    pub fn exec_disable(view: &ExecProfileView, run: Option<InstanceId>) -> Option<Self> {
+        (view.state != ExecState::Disabled)
+            .then(|| ConfigTarget::listed(Target::ExecDisable(Box::new(view.clone())), run))
+    }
+
+    /// The daemon's review of `change`, sent to run `run`: the dialog that shows it and asks
+    /// for its word. `None` if the review doesn't answer that change (another action or
+    /// profile), so a review can't be confirmed for another command. `again`: `change` already
+    /// carried a confirmation.
+    pub fn exec_review(
+        change: ConfigChange,
+        review: ExecProfileReview,
+        run: InstanceId,
+    ) -> Option<Self> {
+        let fits = match (&change, review.action) {
+            (ConfigChange::ExecProfileCreate(_), ExecReviewAction::Create) => {
+                review.profile_id.is_none()
+            }
+            (ConfigChange::ExecProfileUpdate(u), ExecReviewAction::Update) => {
+                review.profile_id.as_ref() == Some(&u.profile_id)
+            }
+            (ConfigChange::ExecProfileReapprove(r), ExecReviewAction::Reapprove) => {
+                review.profile_id.as_ref() == Some(&r.profile_id)
+            }
+            _ => false,
+        };
+        fits.then(|| {
+            let again = change.confirmed();
+            ConfigTarget::listed(
+                Target::ExecReview {
+                    change: Box::new(change),
+                    review: Box::new(review),
+                    again,
+                },
+                Some(run),
+            )
+        })
+    }
+
     /// The screen that shows its result.
     pub fn screen(&self) -> ConfigScreen {
         self.target.screen()
@@ -932,6 +1150,11 @@ impl ConfigDialog {
             Target::NetworkSet { .. } => "네트워크 설정 저장",
             Target::Permission { granted: true, .. } => "방 만들기 권한 주기",
             Target::Permission { .. } => "방 만들기 권한 빼기",
+            Target::ExecCreate(_) => "AI CLI 프로필 등록",
+            Target::ExecUpdate { .. } => "AI CLI 프로필 수정",
+            Target::ExecReapprove(_) => "AI CLI 프로필 재승인",
+            Target::ExecDisable(_) => "AI CLI 프로필 비활성화",
+            Target::ExecReview { review, .. } => text::exec_review_title(review.action),
         }
     }
 
@@ -949,6 +1172,15 @@ impl ConfigDialog {
             Target::NetworkSet { .. } => "저장",
             Target::Permission { granted: true, .. } => "권한 주기",
             Target::Permission { .. } => "권한 빼기",
+            Target::ExecCreate(_) => "등록",
+            Target::ExecUpdate { .. } => "수정",
+            Target::ExecReapprove(_) => "측정해서 확인 화면 열기",
+            Target::ExecDisable(_) => "비활성화",
+            Target::ExecReview { review, .. } => match review.action {
+                ExecReviewAction::Create => "등록 확정",
+                ExecReviewAction::Update => "수정 확정",
+                ExecReviewAction::Reapprove => "재승인 확정",
+            },
         }
     }
 
@@ -990,6 +1222,13 @@ impl ConfigDialog {
                 granted,
                 name,
             } => text::permission_lines(device_id, name, *granted),
+            Target::ExecCreate(spec) => text::exec_create_lines(spec),
+            Target::ExecUpdate { id, spec, old } => {
+                text::exec_update_lines(id.as_str(), old.as_deref(), spec)
+            }
+            Target::ExecReapprove(view) => text::exec_reapprove_lines(view),
+            Target::ExecDisable(view) => vec![text::exec_disable_line(view)],
+            Target::ExecReview { review, .. } => text::exec_review_lines(review),
         }
     }
 
@@ -1021,6 +1260,15 @@ impl ConfigDialog {
             }
             Target::Permission { granted: true, .. } => {
                 out.extend(text::ROOM_CREATE_WARNING.iter().map(|l| (*l).to_owned()));
+            }
+            Target::ExecCreate(spec) | Target::ExecUpdate { spec, .. }
+                if crate::exec_profile::spec_is_shell(spec) =>
+            {
+                out.push(text::EXEC_SHELL_WARNING.to_owned());
+            }
+            Target::ExecDisable(_) => out.push(text::EXEC_DISABLE_WARNING.to_owned()),
+            Target::ExecReview { review, again, .. } => {
+                out.extend(text::exec_review_warnings(review, *again));
             }
             _ => {}
         }
@@ -1081,6 +1329,18 @@ impl ConfigDialog {
             Target::NetworkSet { .. } => Vec::new(),
             Target::Permission { granted: true, .. } => vec![exact(text::PERMISSION_PROMPT, "yes")],
             Target::Permission { .. } => Vec::new(),
+            Target::ExecCreate(_) | Target::ExecUpdate { .. } => {
+                vec![exact(text::EXEC_YES_PROMPT, "yes")]
+            }
+            // The review follows: its word is asked there. Nothing is changed by this send.
+            Target::ExecReapprove(_) => Vec::new(),
+            Target::ExecDisable(view) => {
+                vec![exact(text::EXEC_ID_PROMPT, view.profile_id.as_str())]
+            }
+            Target::ExecReview { review, .. } => vec![exact(
+                text::exec_word_prompt(review.word.as_str()),
+                review.word.as_str(),
+            )],
         }
     }
 
@@ -1164,6 +1424,32 @@ impl ConfigDialog {
                 permission: GrantablePermission::RoomCreate,
                 granted: *granted,
             }),
+            Target::ExecCreate(spec) => ConfigChange::ExecProfileCreate(ExecProfileCreate {
+                spec: spec.clone(),
+                confirm: None,
+            }),
+            Target::ExecUpdate { id, spec, .. } => {
+                ConfigChange::ExecProfileUpdate(ExecProfileUpdate {
+                    profile_id: id.clone(),
+                    spec: spec.clone(),
+                    confirm: None,
+                })
+            }
+            Target::ExecReapprove(view) => {
+                ConfigChange::ExecProfileReapprove(ExecProfileReapprove {
+                    profile_id: view.profile_id.clone(),
+                    confirm: None,
+                })
+            }
+            Target::ExecDisable(view) => ConfigChange::ExecProfileDisable(ExecProfileRef {
+                profile_id: view.profile_id.clone(),
+            }),
+            // The word as typed (it equals the review's word, which `ready` checked) and the
+            // review it was typed for: the daemon applies it only if it gets this very review.
+            Target::ExecReview { change, review, .. } => change.with_confirm(ExecConfirm {
+                word: ConfirmText::new(self.typed(0)).ok()?,
+                review: review.review.clone(),
+            })?,
         })
     }
 }

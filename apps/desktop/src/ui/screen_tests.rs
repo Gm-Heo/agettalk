@@ -1405,3 +1405,304 @@ fn an_unclear_permission_or_network_save_can_be_tightened_again() {
     assert!(!model.config_blocks(screen, false));
     assert!(model.config_blocks(screen, true));
 }
+
+// ------------------------------------------------------------------ AI CLI profiles (S5b)
+
+fn exec_view(state: bridge_admin::proto::ExecState) -> bridge_admin::proto::ExecProfileView {
+    use bridge_admin::proto::{
+        Bounded, DisplayName, ExecAccess, ExecApproval, ExecClass, ExecDetectors, ExecPath,
+        ExecProfileId, ExecProfileView, ExecPty, ExecReadiness, ExecState, HashPrefix,
+        ReapprovalCode, SafeU64, Sha256Hex,
+    };
+    let reasons = match state {
+        ExecState::NeedsReapproval => vec![ReapprovalCode::FileHash],
+        ExecState::Approved | ExecState::Disabled => vec![],
+    };
+    ExecProfileView {
+        profile_id: ExecProfileId::new(format!("exec-{}", "1".repeat(32))).unwrap(),
+        name: DisplayName::new("코드 도우미").unwrap(),
+        class: ExecClass::Cli,
+        requested_path: ExecPath::new(r"C:\Tools\ai.exe").unwrap(),
+        canonical_path: ExecPath::new(r"C:\Tools\ai.exe").unwrap(),
+        file_sha256_prefix: HashPrefix::new("0123456789ab").unwrap(),
+        file_size: SafeU64::new(4096).unwrap(),
+        state,
+        reapproval_reasons: Bounded::new(reasons).unwrap(),
+        partial_check: false,
+        entry_files: Bounded::new(vec![]).unwrap(),
+        args: Bounded::new(vec![]).unwrap(),
+        resume_args: None,
+        cwd_choices: Bounded::new(vec![ExecPath::new(r"C:\Work").unwrap()]).unwrap(),
+        env_set: Bounded::new(vec![]).unwrap(),
+        env_pass: Bounded::new(vec![]).unwrap(),
+        access: ExecAccess::Workdir,
+        approval: ExecApproval {
+            sign_allow: true,
+            detectors: ExecDetectors::Basic,
+            interaction_ttl_sec: 300,
+        },
+        readiness: ExecReadiness::UserConfirm,
+        pty_default: ExecPty {
+            rows: 40,
+            cols: 100,
+        },
+        digest: Sha256Hex::new(format!("sha256:{}", "d".repeat(64))).unwrap(),
+    }
+}
+
+fn exec_page(items: Vec<bridge_admin::proto::ExecProfileView>) -> admin_view::config::ExecPages {
+    admin_view::config::ExecPages {
+        items,
+        omitted: 0,
+        more: None,
+    }
+}
+
+/// The screen is a menu entry of its own, its rows are drawn disabled for another run, and its
+/// buttons only open dialogs: the click sends nothing.
+#[test]
+fn the_ai_cli_screen_opens_dialogs_and_sends_nothing() {
+    use admin_view::dialog::Dialog;
+    use bridge_admin::proto::ExecState;
+    let t0 = Instant::now();
+    let sent = Sent::default();
+    let mut model = model_with(&Spec::default(), t0);
+    assert_eq!(
+        Screen::ExecProfiles.config_screen(),
+        Some(admin_view::config::ConfigScreen::ExecProfiles)
+    );
+    model.config.exec_profiles.page = Some(exec_page(vec![exec_view(ExecState::NeedsReapproval)]));
+    model.config.exec_profiles.instance = Some(inst(2));
+    let mut w = Window::new(Screen::ExecProfiles);
+    let (_, frame) = w.settle(&mut model, None, t0);
+    let button = frame.probes[&Probe::ConfigRow];
+    assert!(!button.enabled, "a row of another run");
+
+    model.config.exec_profiles.instance = Some(inst(1));
+    let (_, frame) = w.settle(&mut model, None, t0);
+    let button = frame.probes[&Probe::ConfigRow];
+    assert!(button.enabled);
+    let (_, actions) = w.click(&mut model, None, button.rect.center(), t0);
+    act_all(&mut model, actions, t0, &sent);
+    match model.vm.dialog() {
+        Some(Dialog::Config(d)) => {
+            assert_eq!(d.title(), "AI CLI 프로필 재승인");
+            assert!(d.lines().join("\n").contains("실행 파일 내용이 바뀜"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(sent.changes(), 0, "opening a dialog sends nothing");
+}
+
+/// The form closes once a registration is saved; a review that answers the registration opens
+/// its dialog; the word and the review's digest go back with the same command; a review that
+/// comes after that says the content changed.
+#[test]
+fn a_review_opens_its_dialog_and_is_confirmed_with_the_word() {
+    use crate::worker::Event;
+    use crate::worker::control::{ChangeReport, ControlEvent};
+    use admin_view::config::{ConfigChange, ConfigScreen, ConfigTarget};
+    use admin_view::convert::ChangeOutcome;
+    use admin_view::dialog::Dialog;
+    use admin_view::exec_profile::ExecForm;
+    use bridge_admin::proto::{
+        ActionState, Bounded, ConfigDone, ConfigSave, ConfigSaved, ConfirmText, DisplayName,
+        EXEC_SHELL_WORD, ExecClass, ExecPath, ExecProfileRef, ExecProfileReview, ExecReviewAction,
+        OkResult, SafeU64, Sha256Hex,
+    };
+    let t0 = Instant::now();
+    let sent = Sent::default();
+    let mut model = model_with(&Spec::default(), t0);
+    let mut w = Window::new(Screen::ExecProfiles);
+    let mut form = ExecForm::new();
+    form.name = "셸".into();
+    form.path = r"C:\Windows\System32\cmd.exe".into();
+    form.cwd_choices = r"C:\Work".into();
+    w.state.config.exec_form = Some(form.clone());
+    let sha = |c: char| Sha256Hex::new(format!("sha256:{}", c.to_string().repeat(64))).unwrap();
+    let review = || ExecProfileReview {
+        action: ExecReviewAction::Create,
+        profile_id: None,
+        name: DisplayName::new("셸").unwrap(),
+        class: ExecClass::Shell,
+        partial_check: false,
+        requested_path: ExecPath::new(r"C:\Windows\System32\cmd.exe").unwrap(),
+        canonical_path: ExecPath::new(r"C:\Windows\System32\cmd.exe").unwrap(),
+        file_sha256: sha('b'),
+        file_size: SafeU64::new(300_000).unwrap(),
+        old_canonical_path: None,
+        old_file_sha256: None,
+        cwd_choices: Bounded::new(vec![ExecPath::new(r"C:\Work").unwrap()]).unwrap(),
+        entry_files: Bounded::new(vec![]).unwrap(),
+        loosenings: Bounded::new(vec![]).unwrap(),
+        reapproval_reasons: Bounded::new(vec![]).unwrap(),
+        word: ConfirmText::new(EXEC_SHELL_WORD).unwrap(),
+        review: sha('c'),
+    };
+    let answer = |ok| {
+        ChangeReport::Change(
+            ChangeOutcome::Answered {
+                ok,
+                earlier_unknown: false,
+                instance_id: inst(1),
+                seq: 2,
+                force_warning: None,
+            },
+            ActionState::Answered,
+        )
+    };
+
+    // The form's dialog: `yes`, then the first send (no confirmation).
+    let target = ConfigTarget::exec_save(&form).unwrap();
+    model.act(UiAction::OpenConfig(Box::new(target)), t0, &sent);
+    model.act(
+        UiAction::SetConfigTyped(0, "yes".to_owned().into()),
+        t0,
+        &sent,
+    );
+    model.act(UiAction::ConfirmConfig, t0, &sent);
+    assert_eq!(sent.changes(), 1);
+    let first_id = match sent.cmds.borrow().last() {
+        Some(ControlCmd::Change {
+            id,
+            intent:
+                ChangeIntent::Config {
+                    change: ConfigChange::ExecProfileCreate(c),
+                    ..
+                },
+        }) => {
+            assert!(c.confirm.is_none());
+            *id
+        }
+        other => panic!("{other:?}"),
+    };
+    assert!(model.config_busy(ConfigScreen::ExecProfiles), "in flight");
+
+    // The review: nothing was changed; its dialog opens and the form stays.
+    model.apply(
+        Event::Control(ControlEvent::Change {
+            id: first_id,
+            report: answer(OkResult::ExecProfileReview(review())),
+        }),
+        t0,
+    );
+    w.settle(&mut model, None, t0);
+    assert!(
+        w.state.config.exec_form.is_some(),
+        "kept: nothing was saved"
+    );
+    match model.vm.dialog() {
+        Some(Dialog::Config(d)) => {
+            assert_eq!(d.title(), "AI CLI 프로필 등록 확인");
+            assert!(d.warnings().iter().any(|l| l.contains("명령으로 실행")));
+            assert!(
+                !d.warnings()
+                    .iter()
+                    .any(|l| l.contains("내용이 바뀌었습니다"))
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // A wrong word sends nothing; the exact one sends the same command with the confirmation.
+    model.act(
+        UiAction::SetConfigTyped(0, "셸실행".to_owned().into()),
+        t0,
+        &sent,
+    );
+    model.act(UiAction::ConfirmConfig, t0, &sent);
+    assert_eq!(sent.changes(), 1);
+    model.act(
+        UiAction::SetConfigTyped(0, EXEC_SHELL_WORD.to_owned().into()),
+        t0,
+        &sent,
+    );
+    model.act(UiAction::ConfirmConfig, t0, &sent);
+    assert_eq!(sent.changes(), 2);
+    let second_id = match sent.cmds.borrow().last() {
+        Some(ControlCmd::Change {
+            id,
+            intent:
+                ChangeIntent::Config {
+                    change: ConfigChange::ExecProfileCreate(c),
+                    ..
+                },
+        }) => {
+            let confirm = c.confirm.as_ref().expect("the confirmation");
+            assert_eq!(confirm.word.as_str(), EXEC_SHELL_WORD);
+            assert_eq!(confirm.review, sha('c'));
+            assert_eq!(c.spec, form.validate().unwrap());
+            *id
+        }
+        other => panic!("{other:?}"),
+    };
+
+    // Another review after the confirmation: the content changed, nothing is applied.
+    let mut changed = review();
+    changed.review = sha('d');
+    model.apply(
+        Event::Control(ControlEvent::Change {
+            id: second_id,
+            report: answer(OkResult::ExecProfileReview(changed)),
+        }),
+        t0,
+    );
+    match model.vm.dialog() {
+        Some(Dialog::Config(d)) => assert!(
+            d.warnings()
+                .iter()
+                .any(|l| l.contains("내용이 바뀌었습니다. 다시 확인하세요")),
+            "{:?}",
+            d.warnings()
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(sent.changes(), 2, "nothing is sent by itself");
+    model.act(UiAction::CancelDialog, t0, &sent);
+
+    // Saved: the form closes.
+    let third = model
+        .dispatch(
+            Intent::Change(ChangeIntent::Config {
+                instance_id: inst(1),
+                change: ConfigChange::ExecProfileCreate(bridge_admin::proto::ExecProfileCreate {
+                    spec: form.validate().unwrap(),
+                    confirm: None,
+                }),
+            }),
+            &sent,
+        )
+        .expect("an action");
+    let saved = OkResult::ConfigSaved(ConfigSaved {
+        change: ConfigDone::ExecProfileCreated(ExecProfileRef {
+            profile_id: bridge_admin::proto::ExecProfileId::new(format!("exec-{}", "2".repeat(32)))
+                .unwrap(),
+        }),
+        save: ConfigSave::Saved,
+    });
+    model.apply(
+        Event::Control(ControlEvent::Change {
+            id: third,
+            report: answer(saved),
+        }),
+        t0,
+    );
+    w.settle(&mut model, None, t0);
+    assert!(w.state.config.exec_form.is_none(), "closed once saved");
+    assert!(model.vm.dialog().is_none(), "a saved change has no review");
+}
+
+/// SEC-ISO-LABEL on the drawing code too: the screen's own labels never say that a profile is
+/// isolated, restricted, a workspace or a sandbox.
+#[test]
+fn the_ai_cli_screen_code_never_says_isolated() {
+    for source in [
+        include_str!("config.rs"),
+        include_str!("config_dialog.rs"),
+        include_str!("shell.rs"),
+    ] {
+        let lower = source.to_lowercase();
+        for word in ["restricted", "workspace", "제한 모드", "격리됨", "샌드박스"] {
+            assert!(!lower.contains(word), "{word}");
+        }
+    }
+}

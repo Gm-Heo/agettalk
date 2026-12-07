@@ -9,11 +9,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use admin_view::actions::UserAction;
 use admin_view::config::{ConfigScreen, ConfigTarget, Listed, NetworkForm};
+use admin_view::exec_profile::ExecForm;
 use admin_view::profile_form::{ProfileForm, TlsChoice};
 use admin_view::text;
 use bridge_admin::proto::{
-    ApprovalKeyStatus, AuthMethod, DbChannelBinding, DbDialect, EnvLabel, NetworkSpec, ProfileKind,
-    SshKeyId,
+    ApprovalKeyStatus, AuthMethod, DbChannelBinding, DbDialect, EnvLabel, ExecDetectors,
+    ExecReadiness, ExecState, NetworkSpec, ProfileKind, SshKeyId,
 };
 use eframe::egui::{ComboBox, RichText, TextEdit, Ui};
 
@@ -38,6 +39,10 @@ pub struct ConfigUi {
     /// saved settings read differ (after a save, or another run).
     pub network_form: Option<NetworkForm>,
     pub network_seen: Option<NetworkSpec>,
+    /// The AI CLI profile form. Closes once a registration or update is saved
+    /// (`Model::exec_saved`).
+    pub exec_form: Option<ExecForm>,
+    pub exec_saved_seen: u64,
 }
 
 /// Whether the owner may open a change's dialog on `screen` now: not while another dialog is
@@ -397,6 +402,242 @@ fn profile_form(
     let mut close = false;
     ui.horizontal(|ui| {
         // During the lock, only a narrowing update can be sent.
+        let ready = change
+            && !other_run
+            && checked
+                .as_ref()
+                .is_ok_and(|t| !(t.loosens() && model.vm.config_locked()));
+        if ui.add_enabled(ready, theme::primary(ui, "확인…")).clicked()
+            && let Ok(target) = checked
+        {
+            open(frame, target);
+        }
+        if ui.add(theme::button("닫기")).clicked() {
+            close = true;
+        }
+    });
+    close
+}
+
+// ------------------------------------------------------------------ AI CLI profiles
+
+/// A multi-line input with its caption: one element per line.
+fn lines_input(ui: &mut Ui, caption: &str, value: &mut String, rows: usize) {
+    ui.label(caption);
+    ui.add(
+        TextEdit::multiline(value)
+            .desired_rows(rows)
+            .desired_width(f32::INFINITY),
+    );
+}
+
+/// The AI CLI profiles (design `ai-cli-rooms.md` §3): every profile with its state, the files
+/// the daemon measured, and the one access label that is true for all of them. Registering,
+/// editing, approving again and disabling go through the configuration dialog; a review of a
+/// change that needs the owner's word opens as that dialog too.
+pub fn exec_profiles(
+    ui: &mut Ui,
+    state: &mut ConfigUi,
+    model: &Model,
+    now: Instant,
+    frame: &mut Frame,
+) {
+    if model.exec_saved != state.exec_saved_seen {
+        state.exec_saved_seen = model.exec_saved;
+        state.exec_form = None;
+    }
+    let screen = ConfigScreen::ExecProfiles;
+    theme::caption(ui, text::EXEC_NOTE);
+    ui.add_space(4.0);
+    results(ui, model, screen, frame);
+    let list = &model.config.exec_profiles;
+    let omitted = list.page.as_ref().map_or(0, |p| p.omitted);
+    list_head(ui, list, omitted, screen, frame);
+    let change = can_change(model, now, screen);
+    let fresh = same_run(model, list);
+    notes(ui, model, screen, fresh || list.page.is_none(), true);
+    if ui.add(theme::button("새 AI CLI 프로필")).clicked() {
+        state.exec_form = Some(ExecForm::new());
+    }
+    ui.add_space(8.0);
+    if let Some(form) = &mut state.exec_form {
+        let close = theme::card(ui, |ui| exec_form(ui, form, model, change, frame));
+        if close {
+            state.exec_form = None;
+        }
+    }
+    let items = list.page.as_ref().map_or(&[][..], |p| p.items.as_slice());
+    if list.page.is_some() && items.is_empty() {
+        empty(ui, text::EXEC_NO_PROFILES);
+    }
+    if list.page.as_ref().is_some_and(|p| p.more.is_some()) {
+        ui.weak(text::EXEC_MORE);
+    }
+    ui.add_enabled_ui(fresh, |ui| {
+        for (i, view) in items.iter().enumerate() {
+            theme::card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(text::exec_profile_title(view))
+                            .size(16.0)
+                            .strong(),
+                    );
+                    let badge = text::exec_state(view.state);
+                    match view.state {
+                        ExecState::Approved => {
+                            ui.label(RichText::new(badge).strong());
+                        }
+                        ExecState::NeedsReapproval => {
+                            ui.label(theme::attention(ui, badge).strong());
+                        }
+                        ExecState::Disabled => {
+                            ui.weak(badge);
+                        }
+                    }
+                    if view.partial_check {
+                        ui.weak("부분 확인");
+                    }
+                });
+                for line in text::exec_profile_detail(view) {
+                    if view.state == ExecState::NeedsReapproval && line.starts_with('▲') {
+                        ui.label(theme::attention(ui, line).strong());
+                    } else {
+                        ui.weak(line);
+                    }
+                }
+                ui.add_space(8.0);
+                if view.state == ExecState::Disabled {
+                    ui.weak(text::EXEC_DISABLED_NOTE);
+                    return;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(theme::button("수정…")).clicked() {
+                        state.exec_form = Some(ExecForm::edit(view, list.instance));
+                    }
+                    let reapprove = ui.add_enabled(change, theme::primary(ui, "다시 승인…"));
+                    if i == 0 {
+                        frame.probe(Probe::ConfigRow, &reapprove);
+                    }
+                    if reapprove.clicked()
+                        && let Some(target) = ConfigTarget::exec_reapprove(view, list.instance)
+                    {
+                        open(frame, target);
+                    }
+                    if ui
+                        .add_enabled(change, theme::danger(ui, "비활성화…"))
+                        .clicked()
+                        && let Some(target) = ConfigTarget::exec_disable(view, list.instance)
+                    {
+                        open(frame, target);
+                    }
+                });
+            });
+        }
+    });
+}
+
+/// The registration and edit form. Returns whether the owner closed it.
+fn exec_form(
+    ui: &mut Ui,
+    form: &mut ExecForm,
+    model: &Model,
+    change: bool,
+    frame: &mut Frame,
+) -> bool {
+    ui.label(theme::section_title(&match &form.update {
+        Some(id) => format!("AI CLI 프로필 수정: {}", text::safe_name(id.as_str())),
+        None => "새 AI CLI 프로필".to_owned(),
+    }));
+    ui.spacing_mut().item_spacing.y = 6.0;
+    theme::row(ui, "이름", |ui| {
+        ui.add(TextEdit::singleline(&mut form.name).desired_width(240.0));
+    });
+    theme::row(ui, "실행 파일", |ui| {
+        ui.add(
+            TextEdit::singleline(&mut form.path)
+                .hint_text("C:\\Tools\\ai-cli.exe")
+                .desired_width(360.0),
+        );
+    });
+    ui.checkbox(&mut form.shell, "셸로 등록(이름이 셸이 아니어도 셸로 다룸)");
+    if form.runs_as_shell() == Some(true) {
+        ui.label(theme::attention(ui, text::EXEC_SHELL_WARNING).strong());
+    }
+    lines_input(
+        ui,
+        "진입 파일(인터프리터일 때만, 한 줄에 하나)",
+        &mut form.entry_files,
+        2,
+    );
+    lines_input(ui, "인자(한 줄에 하나)", &mut form.args, 3);
+    ui.checkbox(&mut form.resume, "이어서 시작 인자를 따로 쓰기");
+    if form.resume {
+        lines_input(
+            ui,
+            "이어서 시작 인자(한 줄에 하나)",
+            &mut form.resume_args,
+            2,
+        );
+    }
+    lines_input(
+        ui,
+        "작업 폴더(1~16개, 한 줄에 하나, 절대 경로. 휴대폰은 번호로 고름)",
+        &mut form.cwd_choices,
+        3,
+    );
+    lines_input(
+        ui,
+        "환경 변수(이름=값, 한 줄에 하나. 비밀 값은 쓰지 마세요)",
+        &mut form.env_set,
+        2,
+    );
+    lines_input(
+        ui,
+        "Bridge 환경에서 넘겨받을 변수(이름만, 한 줄에 하나. 값은 저장하지 않음)",
+        &mut form.env_pass,
+        2,
+    );
+    ui.checkbox(&mut form.sign_allow, "허용 답에는 휴대폰의 서명을 요구");
+    ui.horizontal_wrapped(|ui| {
+        ui.label("승인 요청 감지기:");
+        ui.radio_value(&mut form.detectors, ExecDetectors::Basic, "기본");
+        ui.radio_value(&mut form.detectors, ExecDetectors::Off, "끔");
+        ui.label("유효 시간(초)");
+        ui.add(TextEdit::singleline(&mut form.ttl).desired_width(60.0));
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("준비 확인:");
+        ui.radio_value(
+            &mut form.readiness,
+            ExecReadiness::UserConfirm,
+            text::exec_readiness(ExecReadiness::UserConfirm),
+        );
+        ui.radio_value(
+            &mut form.readiness,
+            ExecReadiness::FirstOutput,
+            text::exec_readiness(ExecReadiness::FirstOutput),
+        );
+        ui.label("화면 크기 행");
+        ui.add(TextEdit::singleline(&mut form.pty_rows).desired_width(40.0));
+        ui.label("× 열");
+        ui.add(TextEdit::singleline(&mut form.pty_cols).desired_width(40.0));
+    });
+    ui.weak(bridge_admin::proto::EXEC_ACCESS_LABEL);
+    let checked = ConfigTarget::exec_save(form);
+    if let Err(problems) = &checked {
+        for p in problems {
+            ui.label(theme::attention(ui, format!("▲ {}", p.text)));
+        }
+    }
+    // An update filled from a list of another run: never sent (the view-model refuses it too).
+    let other_run =
+        form.update.is_some() && form.listed_in != model.vm.last_state().map(|l| l.instance_id);
+    if other_run {
+        ui.label(theme::attention(ui, text::CONFIG_OTHER_RUN).strong());
+    }
+    let mut close = false;
+    ui.horizontal(|ui| {
         let ready = change
             && !other_run
             && checked

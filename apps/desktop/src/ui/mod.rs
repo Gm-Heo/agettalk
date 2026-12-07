@@ -193,6 +193,7 @@ pub fn draw(
             Screen::Help => help::draw(ui, model),
             Screen::Network => config::network(ui, config_ui, model, now, &mut frame),
             Screen::Profiles => config::profiles(ui, config_ui, model, now, &mut frame),
+            Screen::ExecProfiles => config::exec_profiles(ui, config_ui, model, now, &mut frame),
             Screen::SshKeys => config::ssh_keys(ui, config_ui, model, now, &mut frame),
             Screen::HostKeys => config::host_keys(ui, model, now, &mut frame),
             Screen::ApprovalKeys => config::approval_keys(ui, model, now, &mut frame),

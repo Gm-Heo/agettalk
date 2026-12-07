@@ -110,6 +110,7 @@ pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>) -> Code {
         | Cmd::HostKey(_)
         | Cmd::ApprovalKey(_)
         | Cmd::Room(_)
+        | Cmd::ExecProfile(_)
         | Cmd::Network(_)
         | Cmd::Permission { .. } => {}
         // `program` handles it before any admin target exists.
@@ -130,9 +131,12 @@ pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>) -> Code {
         Cmd::Shutdown { force: false } => shutdown(ctx, s).await,
         Cmd::Shutdown { force: true } => force(ctx, s).await,
         Cmd::Abandon => abandon(ctx, s).await,
-        Cmd::Profile(_) | Cmd::Key(_) | Cmd::HostKey(_) | Cmd::ApprovalKey(_) | Cmd::Room(_) => {
-            crate::config_run::run(cmd, ctx, s).await
-        }
+        Cmd::Profile(_)
+        | Cmd::Key(_)
+        | Cmd::HostKey(_)
+        | Cmd::ApprovalKey(_)
+        | Cmd::Room(_)
+        | Cmd::ExecProfile(_) => crate::config_run::run(cmd, ctx, s).await,
         Cmd::Network(_) | Cmd::Permission { .. } => crate::settings_run::run(cmd, ctx, s).await,
         Cmd::Help | Cmd::Status | Cmd::Lock | Cmd::Stop => Code::Done,
         #[cfg(target_os = "linux")]

@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use admin_view::abandon::{AbandonOffer, abandon_digits};
 use admin_view::app::AppVm;
-use admin_view::config::{ConfigChange, ConfigList, ConfigLists, ConfigScreen};
+use admin_view::config::{ConfigChange, ConfigList, ConfigLists, ConfigScreen, ConfigTarget};
 use admin_view::convert::{AbandonOutcome, ForceOutcome};
 use admin_view::convert::{ChangeOutcome, lock_outcome};
 use admin_view::dialog::Dialog;
@@ -214,6 +214,12 @@ pub struct Model {
     next_action: u64,
     /// The network saves and permission changes sent, by action, with the run they went to.
     tracked: HashMap<ActionId, (Tracked, InstanceId)>,
+    /// The AI CLI profile changes that a review can answer, by action, with the run they went
+    /// to: what the review is a review of.
+    exec_sent: HashMap<ActionId, (InstanceId, ConfigChange)>,
+    /// How many AI CLI profile registrations and updates were answered `configSaved`: the form
+    /// closes when this goes up.
+    pub exec_saved: u64,
     /// Per run, the ones whose newest result is unclear (`configSaveUnknown`, or no answer):
     /// what is on disk may differ from what the run shows, until a later save of the same one
     /// is answered `configSaved`, or the run ends.
@@ -245,6 +251,8 @@ impl Model {
             dropped: 0,
             next_action: 0,
             tracked: HashMap::new(),
+            exec_sent: HashMap::new(),
+            exec_saved: 0,
             unclear: HashSet::new(),
         }
     }
@@ -401,6 +409,7 @@ impl Model {
                 if saved_profile {
                     self.profiles_saved += 1;
                 }
+                self.on_exec_change(id, now);
                 if let Some(screen) = screen {
                     self.config.reload(screen);
                     if screen == ConfigScreen::SshKeys {
@@ -446,6 +455,46 @@ impl Model {
                     self.vm.on_pairing_qr(qr);
                 }
             }
+        }
+    }
+
+    /// The answer to an AI CLI profile change: a registration or update that was saved closes
+    /// the form; a **review** (nothing changed) opens its dialog, which shows what the daemon
+    /// measured and asks for the word. A review that comes after a confirmation says so.
+    fn on_exec_change(&mut self, id: ActionId, now: Instant) {
+        let sent = self.exec_sent.remove(&id);
+        let report = self.record_mut(id).and_then(|r| r.report.as_ref());
+        let (done, review) = match report {
+            Some(ChangeReport::Change(
+                ChangeOutcome::Answered {
+                    ok: OkResult::ConfigSaved(saved),
+                    ..
+                },
+                _,
+            )) => (
+                matches!(
+                    saved.change,
+                    ConfigDone::ExecProfileCreated(_) | ConfigDone::ExecProfileUpdated(_)
+                ),
+                None,
+            ),
+            Some(ChangeReport::Change(
+                ChangeOutcome::Answered {
+                    ok: OkResult::ExecProfileReview(review),
+                    ..
+                },
+                _,
+            )) => (false, Some(review.clone())),
+            _ => (false, None),
+        };
+        if done {
+            self.exec_saved += 1;
+        }
+        if let (Some((run, change)), Some(review)) = (sent, review)
+            && let Some(target) = ConfigTarget::exec_review(change, review, run)
+        {
+            // Not over another dialog: nothing was changed, the owner can send it again.
+            self.vm.open_config(target, now);
         }
     }
 
@@ -517,6 +566,14 @@ impl Model {
                     change,
                 } = &change
                 {
+                    if matches!(
+                        change,
+                        ConfigChange::ExecProfileCreate(_)
+                            | ConfigChange::ExecProfileUpdate(_)
+                            | ConfigChange::ExecProfileReapprove(_)
+                    ) {
+                        self.exec_sent.insert(id, (*instance_id, change.clone()));
+                    }
                     let tracked = match change {
                         ConfigChange::NetworkSet(_) => Some(Tracked::Network),
                         ConfigChange::DevicePermissionSet(p) => {

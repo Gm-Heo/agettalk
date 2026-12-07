@@ -1703,6 +1703,7 @@ pub fn config_list_name(screen: ConfigScreen) -> &'static str {
         ConfigScreen::Rooms => "방 목록",
         ConfigScreen::Network => "네트워크 설정",
         ConfigScreen::DevicePermissions => "기기 권한",
+        ConfigScreen::ExecProfiles => "AI CLI 프로필 목록",
     }
 }
 
@@ -1732,6 +1733,12 @@ pub fn config_outcome(screen: ConfigScreen, o: &ChangeOutcome) -> String {
                 "Bridge가 이 작업을 실행하지 않았습니다: {} {APPROVAL_CODE_LIMIT}",
                 error_code(ErrorCode::CodeMismatch)
             )
+        }
+        (ConfigScreen::ExecProfiles, ChangeOutcome::NotRun(Refusal::Error(code))) => {
+            match exec_error(*code) {
+                Some(why) => format!("Bridge가 이 작업을 실행하지 않았습니다: {why}"),
+                None => change_outcome(o),
+            }
         }
         _ => change_outcome(o),
     }
@@ -2578,3 +2585,641 @@ pub fn room_create_line(granted: bool) -> &'static str {
         "방 만들기 권한: 없음(기본)"
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// AI CLI profiles (S5b, design `ai-cli-rooms.md` §3)
+// ---------------------------------------------------------------------------------------------
+//
+// What a profile's access is is said as it is (`EXEC_ACCESS_LABEL`, AI-D10): the folder is a
+// choice, not a wall. No text here uses the words that would say otherwise (SEC-ISO-LABEL, tested
+// over this whole file).
+
+use bridge_admin::proto::{
+    EXEC_ACCESS_LABEL, EXEC_REAPPROVE_WORD, EXEC_SHELL_LABEL, EXEC_SHELL_WORD, ExecApproval,
+    ExecClass, ExecDetectors, ExecLooseningCode, ExecProfileReview, ExecProfileSpec,
+    ExecProfileView, ExecReadiness, ExecReviewAction, ExecState, ReapprovalCode,
+};
+
+pub const EXEC_NOTE: &str = "AI CLI 실행 파일은 이 PC에서만 등록합니다. 휴대폰은 등록된 프로필을 고르기만 하며 경로·인자·환경 변수를 보내지 못합니다. 파일의 해시·크기·실제 경로는 Bridge가 파일을 직접 읽어 잽니다.";
+pub const EXEC_CWD_NONE: &str = "작업 폴더를 하나 이상 적으세요(한 줄에 하나, 절대 경로).";
+pub const EXEC_PROFILE_INVALID: &str = "이 조합은 받을 수 없습니다(인터프리터가 아닌 프로그램에 진입 파일, 같은 값 중복, 개수 한도 등). Bridge가 한 번 더 검사합니다.";
+pub const EXEC_NO_PROFILES: &str = "등록된 AI CLI 프로필이 없습니다.";
+pub const EXEC_DISABLED_NOTE: &str = "비활성 프로필은 다시 켤 수 없습니다. 새로 등록하세요.";
+pub const EXEC_MORE: &str = "더 읽을 프로필이 있습니다. 목록은 8개씩 이어서 읽습니다.";
+pub const EXEC_PARTIAL: &str = "부분 확인: 진입 파일만 확인합니다. 그 파일이 읽어 들이는 다른 파일(패키지·설정)은 확인하지 않습니다.";
+pub const EXEC_CANONICAL_NOTE: &str =
+    "※ 폴더와 진입 파일은 Bridge가 실제 경로로 바꿔 저장하므로 입력과 다르게 보일 수 있습니다.";
+pub const EXEC_MEASURE_NOTE: &str = "등록하면 Bridge가 이 파일을 열어 해시와 크기를 재고, 실행할 때마다 같은 파일인지 다시 확인합니다. 바뀌면 새 시작을 막고 PC의 재승인을 기다립니다.";
+pub const EXEC_YES_PROMPT: &str = "이 내용으로 등록하려면 yes를 입력하세요:";
+pub const EXEC_ID_PROMPT: &str = "비활성화하려면 프로필 ID 전체를 입력하세요:";
+pub const EXEC_SHELL_PROMPT: &str = "셸을 등록하려면 ‘셸 실행’을 입력하세요:";
+pub const EXEC_REAPPROVE_PROMPT: &str = "위 내용을 모두 확인했으면 ‘재승인’을 입력하세요:";
+pub const EXEC_REVIEW_AGAIN: &str = "▲ 내용이 바뀌었습니다. 다시 확인하세요: 방금 확인한 내용과 Bridge가 지금 잰 내용이 다릅니다. 아직 아무것도 적용하지 않았습니다. 아래의 새 내용을 읽고 다시 입력하세요.";
+pub const EXEC_REVIEW_NOTHING: &str =
+    "아직 아무것도 바뀌지 않았습니다. 아래 내용을 확인하고 확인 단어를 입력하면 적용합니다.";
+pub const EXEC_SHELL_WARNING: &str = "▲ 셸은 휴대폰이 보낸 글을 명령으로 실행합니다. 이 PC 사용자 계정이 할 수 있는 모든 일이 그 대상입니다.";
+pub const EXEC_DISABLE_WARNING: &str = "비활성화는 되돌릴 수 없습니다. 이 프로필로는 새 방을 시작할 수 없고, 다시 쓰려면 새로 등록해야 합니다.";
+pub const EXEC_REAPPROVE_INFO: &str = "다시 승인하려면 Bridge가 파일을 지금 다시 잰 뒤, 이전 값과 비교한 내용을 보여 줍니다. 이 단계에서는 아무것도 바뀌지 않습니다.";
+
+/// A word that a review asks for → the prompt that asks for it.
+pub fn exec_word_prompt(word: &str) -> &'static str {
+    if word == EXEC_SHELL_WORD {
+        EXEC_SHELL_PROMPT
+    } else {
+        EXEC_REAPPROVE_PROMPT
+    }
+}
+
+pub fn exec_state(s: ExecState) -> &'static str {
+    match s {
+        ExecState::Approved => "승인됨",
+        ExecState::NeedsReapproval => "재승인 필요",
+        ExecState::Disabled => "비활성",
+    }
+}
+
+pub fn reapproval_reason(r: ReapprovalCode) -> &'static str {
+    match r {
+        ReapprovalCode::FileHash => "실행 파일 내용이 바뀜",
+        ReapprovalCode::CanonicalPath => "경로가 바뀜(링크가 다른 파일을 가리킴)",
+        ReapprovalCode::SetidBit => "실행 파일에 setuid·setgid 비트가 생김",
+        ReapprovalCode::EntryFileHash => "진입 파일 내용이 바뀜",
+        ReapprovalCode::FileId => "실행 파일이 다른 파일로 바뀜(파일 식별 값이 다름)",
+        ReapprovalCode::StoredRecord => {
+            "저장된 기록이 승인 당시 값과 맞지 않음(Bridge가 시작할 때 발견)"
+        }
+    }
+}
+
+/// One line for each way a change does not only narrow a profile.
+pub fn exec_loosening(l: ExecLooseningCode) -> &'static str {
+    match l {
+        ExecLooseningCode::NameChanged => "이름이 바뀝니다.",
+        ExecLooseningCode::ClassChanged => "종류가 바뀝니다(일반 AI CLI와 셸 사이).",
+        ExecLooseningCode::PathChanged => "실행 파일 경로가 바뀝니다.",
+        ExecLooseningCode::FileChanged => "실행 파일의 내용(해시·크기·파일 식별 값)이 달라집니다.",
+        ExecLooseningCode::EntryFilesChanged => "진입 파일이 추가·삭제되거나 내용이 달라집니다.",
+        ExecLooseningCode::ArgsChanged => "인자가 바뀝니다.",
+        ExecLooseningCode::ResumeArgsChanged => "이어서 시작 인자가 추가·삭제·변경됩니다.",
+        ExecLooseningCode::CwdAdded => "전에 없던 작업 폴더가 추가됩니다.",
+        ExecLooseningCode::CwdReordered => {
+            "작업 폴더 순서가 바뀝니다(휴대폰이 번호로 고르는 폴더가 달라집니다)."
+        }
+        ExecLooseningCode::CwdIndexShifted => {
+            "앞쪽 작업 폴더가 빠져 뒤 폴더의 번호가 당겨집니다(휴대폰이 기억한 번호가 다른 폴더를 가리킵니다)."
+        }
+        ExecLooseningCode::EnvSetChanged => "환경 변수 값이 추가·삭제·변경됩니다.",
+        ExecLooseningCode::EnvPassAdded => "Bridge 환경에서 넘겨받는 변수 이름이 늘어납니다.",
+        ExecLooseningCode::AccessChanged => "접근 방식 표시가 바뀝니다.",
+        ExecLooseningCode::ConverterChanged => "출력 변환 방식이 바뀝니다.",
+        ExecLooseningCode::SignAllowOff => {
+            "허용 답에 서명을 요구하지 않게 됩니다(서명 없이도 허용할 수 있음)."
+        }
+        ExecLooseningCode::DetectorsOn => "승인 요청 감지기가 켜집니다.",
+        ExecLooseningCode::InteractionTtlChanged => "승인 요청이 유효한 시간이 바뀝니다.",
+        ExecLooseningCode::ReadinessChanged => "준비 확인 방식이 바뀝니다.",
+        ExecLooseningCode::PtyDefaultChanged => "기본 화면 크기가 바뀝니다.",
+    }
+}
+
+pub fn exec_detectors(d: ExecDetectors) -> &'static str {
+    match d {
+        ExecDetectors::Off => "끔",
+        ExecDetectors::Basic => "기본",
+    }
+}
+
+pub fn exec_readiness(r: ExecReadiness) -> &'static str {
+    match r {
+        ExecReadiness::UserConfirm => "직접 확인",
+        ExecReadiness::FirstOutput => "첫 출력이 나오면",
+    }
+}
+
+pub fn exec_class(c: ExecClass) -> &'static str {
+    match c {
+        ExecClass::Cli => "AI CLI",
+        ExecClass::Shell => "셸",
+    }
+}
+
+fn exec_args_text<'a>(args: impl Iterator<Item = &'a str>) -> String {
+    let all: Vec<String> = args.map(|a| quoted_name(&safe_name(a))).collect();
+    if all.is_empty() {
+        "없음".to_owned()
+    } else {
+        all.join(" ")
+    }
+}
+
+fn exec_list_text<'a>(items: impl Iterator<Item = &'a str>) -> String {
+    let all: Vec<String> = items
+        .enumerate()
+        .map(|(i, p)| format!("{}) {}", i + 1, safe_name(p)))
+        .collect();
+    if all.is_empty() {
+        "없음".to_owned()
+    } else {
+        all.join(" · ")
+    }
+}
+
+fn exec_approval_text(a: &ExecApproval) -> String {
+    format!(
+        "허용 답 서명 {} · 감지기 {} · 승인 요청 유효 {}초",
+        if a.sign_allow { "필요" } else { "불필요" },
+        exec_detectors(a.detectors),
+        a.interaction_ttl_sec
+    )
+}
+
+/// The title of a profile's card.
+pub fn exec_profile_title(p: &ExecProfileView) -> String {
+    quoted_name(&safe_name(p.name.as_str()))
+}
+
+/// A card's lines under its title: everything that the daemon holds for the profile.
+pub fn exec_profile_detail(p: &ExecProfileView) -> Vec<String> {
+    let mut lines = vec![format!("ID {}", safe_name(p.profile_id.as_str()))];
+    if p.class == ExecClass::Shell {
+        lines.push(EXEC_SHELL_LABEL.to_owned());
+    }
+    lines.push(p.access.label().to_owned());
+    if p.state == ExecState::NeedsReapproval {
+        let why: Vec<&str> = p
+            .reapproval_reasons
+            .as_slice()
+            .iter()
+            .map(|r| reapproval_reason(*r))
+            .collect();
+        lines.push(format!(
+            "▲ 재승인 필요: {}. PC에서 다시 승인하기 전에는 새 시작을 하지 않습니다.",
+            why.join(" · ")
+        ));
+    }
+    lines.push(format!(
+        "실행 파일: {}",
+        safe_name(p.canonical_path.as_str())
+    ));
+    if p.requested_path != p.canonical_path {
+        lines.push(format!(
+            "등록할 때 입력한 경로: {}",
+            safe_name(p.requested_path.as_str())
+        ));
+    }
+    lines.push(format!(
+        "SHA-256 앞 12자리 {} · 크기 {} 바이트",
+        p.file_sha256_prefix.as_str(),
+        p.file_size.get()
+    ));
+    if p.partial_check {
+        lines.push(EXEC_PARTIAL.to_owned());
+    }
+    for e in p.entry_files.as_slice() {
+        lines.push(format!(
+            "진입 파일: {} (SHA-256 앞 12자리 {})",
+            safe_name(e.path.as_str()),
+            e.sha256_prefix.as_str()
+        ));
+    }
+    lines.push(format!(
+        "인자: {}",
+        exec_args_text(p.args.as_slice().iter().map(|a| a.as_str()))
+    ));
+    if let Some(r) = &p.resume_args {
+        lines.push(format!(
+            "이어서 시작 인자: {}",
+            exec_args_text(r.as_slice().iter().map(|a| a.as_str()))
+        ));
+    }
+    lines.push(format!(
+        "작업 폴더: {}",
+        exec_list_text(p.cwd_choices.as_slice().iter().map(|c| c.as_str()))
+    ));
+    for v in p.env_set.as_slice() {
+        lines.push(format!(
+            "환경 변수: {}={}",
+            safe_name(v.name.as_str()),
+            safe_name(v.value.as_str())
+        ));
+    }
+    if !p.env_pass.as_slice().is_empty() {
+        lines.push(format!(
+            "Bridge 환경에서 넘겨받는 변수(값은 저장하지 않음): {}",
+            p.env_pass
+                .as_slice()
+                .iter()
+                .map(|n| safe_name(n.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    lines.push(exec_approval_text(&p.approval));
+    lines.push(format!(
+        "준비 확인: {} · 화면 크기 {}행 × {}열",
+        exec_readiness(p.readiness),
+        p.pty_default.rows,
+        p.pty_default.cols
+    ));
+    lines
+}
+
+/// The whole card, for the command line.
+pub fn exec_profile_lines(p: &ExecProfileView) -> Vec<String> {
+    let mut lines = vec![format!(
+        "{} · {}",
+        exec_profile_title(p),
+        exec_state(p.state)
+    )];
+    lines.extend(exec_profile_detail(p).into_iter().map(|l| format!("  {l}")));
+    lines
+}
+
+pub fn exec_omitted(omitted: u32) -> Option<String> {
+    (omitted > 0).then(|| format!("표시할 수 없는 AI CLI 프로필 {omitted}개는 빼고 보여 줍니다."))
+}
+
+/// What a spec holds, field by field: the text of each, from a spec or a listed profile, so
+/// that an update can show what changes.
+struct ExecFieldsIn<'a> {
+    name: &'a str,
+    path: &'a str,
+    shell: bool,
+    entries: Vec<&'a str>,
+    args: Vec<&'a str>,
+    resume: Option<Vec<&'a str>>,
+    cwd: Vec<&'a str>,
+    env_set: Vec<String>,
+    env_pass: Vec<&'a str>,
+    approval: &'a ExecApproval,
+    readiness: ExecReadiness,
+    pty: (u16, u16),
+}
+
+fn exec_fields(f: ExecFieldsIn<'_>) -> Vec<(&'static str, String)> {
+    let names = |v: Vec<String>| {
+        if v.is_empty() {
+            "없음".to_owned()
+        } else {
+            v.join(", ")
+        }
+    };
+    vec![
+        ("이름", quoted_name(&safe_name(f.name))),
+        ("실행 파일", safe_name(f.path)),
+        (
+            "셸로 등록",
+            if f.shell { "예" } else { "아니오" }.to_owned(),
+        ),
+        ("진입 파일", exec_list_text(f.entries.into_iter())),
+        ("인자", exec_args_text(f.args.into_iter())),
+        (
+            "이어서 시작 인자",
+            f.resume.map_or("쓰지 않음".to_owned(), |r| {
+                exec_args_text(r.into_iter())
+            }),
+        ),
+        ("작업 폴더", exec_list_text(f.cwd.into_iter())),
+        (
+            "환경 변수",
+            names(f.env_set.into_iter().map(|s| safe_name(&s)).collect()),
+        ),
+        (
+            "넘겨받는 변수",
+            names(f.env_pass.into_iter().map(safe_name).collect()),
+        ),
+        ("승인 정책", exec_approval_text(f.approval)),
+        ("준비 확인", exec_readiness(f.readiness).to_owned()),
+        ("화면 크기", format!("{}행 × {}열", f.pty.0, f.pty.1)),
+    ]
+}
+
+fn spec_fields(s: &ExecProfileSpec) -> Vec<(&'static str, String)> {
+    exec_fields(ExecFieldsIn {
+        name: s.name.as_str(),
+        path: s.path.as_str(),
+        shell: s.shell,
+        entries: s
+            .entry_files
+            .as_slice()
+            .iter()
+            .map(|e| e.as_str())
+            .collect(),
+        args: s.args.as_slice().iter().map(|a| a.as_str()).collect(),
+        resume: s
+            .resume_args
+            .as_ref()
+            .map(|r| r.as_slice().iter().map(|a| a.as_str()).collect()),
+        cwd: s
+            .cwd_choices
+            .as_slice()
+            .iter()
+            .map(|c| c.as_str())
+            .collect(),
+        env_set: s
+            .env_set
+            .as_slice()
+            .iter()
+            .map(|v| format!("{}={}", v.name.as_str(), v.value.as_str()))
+            .collect(),
+        env_pass: s.env_pass.as_slice().iter().map(|n| n.as_str()).collect(),
+        approval: &s.approval,
+        readiness: s.readiness,
+        pty: (s.pty_default.rows, s.pty_default.cols),
+    })
+}
+
+fn view_fields(p: &ExecProfileView) -> Vec<(&'static str, String)> {
+    exec_fields(ExecFieldsIn {
+        name: p.name.as_str(),
+        path: p.requested_path.as_str(),
+        shell: p.class == ExecClass::Shell,
+        entries: p
+            .entry_files
+            .as_slice()
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect(),
+        args: p.args.as_slice().iter().map(|a| a.as_str()).collect(),
+        resume: p
+            .resume_args
+            .as_ref()
+            .map(|r| r.as_slice().iter().map(|a| a.as_str()).collect()),
+        cwd: p
+            .cwd_choices
+            .as_slice()
+            .iter()
+            .map(|c| c.as_str())
+            .collect(),
+        env_set: p
+            .env_set
+            .as_slice()
+            .iter()
+            .map(|v| format!("{}={}", v.name.as_str(), v.value.as_str()))
+            .collect(),
+        env_pass: p.env_pass.as_slice().iter().map(|n| n.as_str()).collect(),
+        approval: &p.approval,
+        readiness: p.readiness,
+        pty: (p.pty_default.rows, p.pty_default.cols),
+    })
+}
+
+/// The first dialog of a registration: what will be sent.
+pub fn exec_create_lines(spec: &ExecProfileSpec) -> Vec<String> {
+    let mut lines = vec!["등록할 AI CLI 프로필:".to_owned()];
+    lines.extend(
+        spec_fields(spec)
+            .into_iter()
+            .map(|(label, value)| format!("{label}: {value}")),
+    );
+    lines.push(EXEC_ACCESS_LABEL.to_owned());
+    lines.push(EXEC_MEASURE_NOTE.to_owned());
+    lines
+}
+
+/// The first dialog of an update: each changed field as now and after. `old`: the profile as
+/// listed; without it, every field is shown as it will be sent.
+pub fn exec_update_lines(
+    id: &str,
+    old: Option<&ExecProfileView>,
+    spec: &ExecProfileSpec,
+) -> Vec<String> {
+    let mut lines = vec![format!("고칠 AI CLI 프로필: {}", safe_name(id))];
+    let new = spec_fields(spec);
+    let Some(old) = old else {
+        lines.extend(new.into_iter().map(|(l, v)| format!("{l}: {v}")));
+        return lines;
+    };
+    let before = view_fields(old);
+    let mut same = 0;
+    for ((label, was), (_, now)) in before.into_iter().zip(new) {
+        if was == now {
+            same += 1;
+        } else {
+            lines.push(format!("{label}: {was} → {now}"));
+        }
+    }
+    if same > 0 {
+        lines.push(format!("그대로인 항목 {same}개"));
+    }
+    lines.push(EXEC_CANONICAL_NOTE.to_owned());
+    lines.push(EXEC_MEASURE_NOTE.to_owned());
+    lines
+}
+
+pub fn exec_reapprove_lines(p: &ExecProfileView) -> Vec<String> {
+    let mut lines = vec![format!(
+        "다시 승인할 AI CLI 프로필: {} ({})",
+        exec_profile_title(p),
+        safe_name(p.profile_id.as_str())
+    )];
+    lines.push(format!("지금 상태: {}", exec_state(p.state)));
+    for r in p.reapproval_reasons.as_slice() {
+        lines.push(format!("사유: {}", reapproval_reason(*r)));
+    }
+    lines.push(EXEC_REAPPROVE_INFO.to_owned());
+    lines
+}
+
+pub fn exec_disable_line(p: &ExecProfileView) -> String {
+    format!(
+        "비활성화할 AI CLI 프로필: {} ({})",
+        exec_profile_title(p),
+        safe_name(p.profile_id.as_str())
+    )
+}
+
+pub fn exec_review_title(action: ExecReviewAction) -> &'static str {
+    match action {
+        ExecReviewAction::Create => "AI CLI 프로필 등록 확인",
+        ExecReviewAction::Update => "AI CLI 프로필 수정 확인",
+        ExecReviewAction::Reapprove => "AI CLI 프로필 재승인 확인",
+    }
+}
+
+/// Lines that must stand out above a review.
+pub fn exec_review_warnings(r: &ExecProfileReview, again: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if again {
+        out.push(EXEC_REVIEW_AGAIN.to_owned());
+    }
+    if r.class == ExecClass::Shell {
+        out.push(EXEC_SHELL_WARNING.to_owned());
+    }
+    if r.partial_check {
+        out.push(EXEC_PARTIAL.to_owned());
+    }
+    if !r.loosenings.as_slice().is_empty() {
+        out.push(
+            "▲ 이 수정은 프로필을 넓힙니다. 아래 항목을 모두 읽으세요. 긴급 차단 중에는 Bridge가 거부합니다."
+                .to_owned(),
+        );
+    }
+    out
+}
+
+/// The review as a table: the registered values and the measured ones, then every item that
+/// changes.
+pub fn exec_review_lines(r: &ExecProfileReview) -> Vec<String> {
+    let mut lines = vec![EXEC_REVIEW_NOTHING.to_owned()];
+    lines.push(format!(
+        "이름: {}",
+        quoted_name(&safe_name(r.name.as_str()))
+    ));
+    lines.push(format!(
+        "종류: {}{}",
+        exec_class(r.class),
+        if r.class == ExecClass::Shell {
+            format!(" — {EXEC_SHELL_LABEL}")
+        } else {
+            String::new()
+        }
+    ));
+    lines.push(EXEC_ACCESS_LABEL.to_owned());
+    if let Some(id) = &r.profile_id {
+        lines.push(format!("프로필 ID: {}", safe_name(id.as_str())));
+    }
+    lines.push(format!(
+        "입력한 경로: {}",
+        safe_name(r.requested_path.as_str())
+    ));
+    lines.push("항목              이전                       지금(Bridge가 잰 값)".to_owned());
+    let old_path = r.old_canonical_path.as_ref().map(|p| safe_name(p.as_str()));
+    let old_hash = r.old_file_sha256.as_ref().map(|h| h.as_str().to_owned());
+    let mark = |old: &Option<String>, now: &str| -> &'static str {
+        match old {
+            None => "",
+            Some(o) if o == now => " (같음)",
+            Some(_) => " (바뀜)",
+        }
+    };
+    let now_path = safe_name(r.canonical_path.as_str());
+    lines.push(format!(
+        "실제 경로        이전: {}",
+        old_path.as_deref().unwrap_or("없음(새 등록)")
+    ));
+    lines.push(format!(
+        "                 지금: {now_path}{}",
+        mark(&old_path, &now_path)
+    ));
+    lines.push(format!(
+        "SHA-256 전체     이전: {}",
+        old_hash.as_deref().unwrap_or("없음(새 등록)")
+    ));
+    lines.push(format!(
+        "                 지금: {}{}",
+        r.file_sha256.as_str(),
+        mark(&old_hash, r.file_sha256.as_str())
+    ));
+    lines.push(format!(
+        "크기             지금: {} 바이트",
+        r.file_size.get()
+    ));
+    for e in r.entry_files.as_slice() {
+        lines.push(format!(
+            "진입 파일        {} (SHA-256 앞 12자리 {})",
+            safe_name(e.path.as_str()),
+            e.sha256_prefix.as_str()
+        ));
+    }
+    lines.push(format!(
+        "작업 폴더        {}",
+        exec_list_text(r.cwd_choices.as_slice().iter().map(|c| c.as_str()))
+    ));
+    if !r.reapproval_reasons.as_slice().is_empty() {
+        lines.push("지금 재승인이 필요한 사유:".to_owned());
+        lines.extend(
+            r.reapproval_reasons
+                .as_slice()
+                .iter()
+                .map(|x| format!("  - {}", reapproval_reason(*x))),
+        );
+    }
+    if !r.loosenings.as_slice().is_empty() {
+        lines.push(format!("바뀌는 항목 {}개:", r.loosenings.as_slice().len()));
+        lines.extend(
+            r.loosenings
+                .as_slice()
+                .iter()
+                .map(|x| format!("  - {}", exec_loosening(*x))),
+        );
+    }
+    lines.push(format!("확인 번호: {}", r.review.as_str()));
+    lines
+}
+
+/// What the five errors of this screen mean for an AI CLI profile.
+pub fn exec_error(code: ErrorCode) -> Option<&'static str> {
+    Some(match code {
+        ErrorCode::ConfigLocked => {
+            "긴급 차단 중이라 AI CLI 프로필을 넓히는 변경(등록·재승인·완화하는 수정)은 하지 않았습니다. 비활성화와 좁히기만 하는 수정은 됩니다. 차단을 해제한 뒤 다시 하세요"
+        }
+        ErrorCode::FileUnreadable => {
+            "실행 파일이나 진입 파일, 작업 폴더를 읽을 수 없습니다(없음, 링크·바로가기, 파일이 아님, 너무 큼, 다른 프로그램이 열어 둠). 경로를 확인하세요"
+        }
+        ErrorCode::ForbiddenTarget => {
+            "이 실행 파일은 등록할 수 없습니다(Windows는 .exe만 가능하며 .cmd·.bat·.ps1·.lnk는 안 됨, sudo·runas 같은 권한 상승 도구도 안 됨)"
+        }
+        ErrorCode::InvalidProfile => {
+            "AI CLI 프로필이 규칙에 맞지 않습니다(경로 모양, 인자·폴더·환경 변수 개수와 이름, 승인 시간, 화면 크기, 셸 표시). Bridge가 받지 않았습니다"
+        }
+        ErrorCode::ItemNotFound => "그런 AI CLI 프로필이 없거나 이미 비활성화되었습니다",
+        _ => return None,
+    })
+}
+
+pub fn exec_bad_name(v: &str) -> String {
+    format!("이름을 쓸 수 없습니다: {}", safe_name(v))
+}
+
+pub fn exec_bad_path(v: &str) -> String {
+    format!(
+        "실행 파일은 절대 경로로 적으세요(Windows는 C:\\… 모양, 링크·장치 이름 불가): {}",
+        safe_name(v)
+    )
+}
+
+pub fn exec_path_forbidden(v: &str) -> String {
+    format!(
+        "이 파일은 등록할 수 없습니다(Windows는 .exe만, sudo·runas 같은 권한 상승 도구는 안 됨): {}",
+        safe_name(v)
+    )
+}
+
+pub fn exec_bad_item(label: &str, v: &str) -> String {
+    format!("{label}을(를) 쓸 수 없습니다: {}", safe_name(v))
+}
+
+pub fn exec_duplicate(label: &str, v: &str) -> String {
+    format!("{label}이(가) 두 번 있습니다: {}", safe_name(v))
+}
+
+pub fn exec_bad_env_set(v: &str) -> String {
+    format!("환경 변수는 이름=값 모양으로 적으세요: {}", safe_name(v))
+}
+
+pub fn exec_bad_env_name(v: &str) -> String {
+    format!(
+        "환경 변수 이름을 쓸 수 없습니다(영문자·숫자·_만, AGETTALK_로 시작·PATH·LD_·NODE_OPTIONS 같은 실행에 영향을 주는 이름은 불가): {}",
+        safe_name(v)
+    )
+}
+
+pub fn exec_bad_ttl(v: &str) -> String {
+    format!("승인 요청 유효 시간은 30~3600초입니다: {}", safe_name(v))
+}
+
+pub fn exec_bad_pty(rows: &str, cols: &str) -> String {
+    format!(
+        "화면 크기는 행 10~60, 열 40~200입니다: {}행 × {}열",
+        safe_name(rows),
+        safe_name(cols)
+    )
+}
+
+pub fn exec_too_many(label: &str, n: usize, max: usize) -> String {
+    format!("{label}은(는) {max}개까지입니다(지금 {n}개).")
+}
+
+/// The only two words that a review asks for.
+pub const EXEC_WORDS: [&str; 2] = [EXEC_SHELL_WORD, EXEC_REAPPROVE_WORD];

@@ -43,6 +43,7 @@ pub enum Screen {
     Help,
     Network,
     Profiles,
+    ExecProfiles,
     SshKeys,
     HostKeys,
     ApprovalKeys,
@@ -50,7 +51,7 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub const ALL: [Screen; 13] = [
+    pub const ALL: [Screen; 14] = [
         Screen::Status,
         Screen::Devices,
         Screen::Pairing,
@@ -60,6 +61,7 @@ impl Screen {
         Screen::Help,
         Screen::Network,
         Screen::Profiles,
+        Screen::ExecProfiles,
         Screen::SshKeys,
         Screen::HostKeys,
         Screen::ApprovalKeys,
@@ -88,6 +90,7 @@ impl Screen {
             Screen::Help => ("도움말·복구", "도움말"),
             Screen::Network => ("네트워크", "네트워크"),
             Screen::Profiles => ("접속 프로필", "프로필"),
+            Screen::ExecProfiles => ("AI CLI 프로필", "AI CLI"),
             Screen::SshKeys => ("SSH 키", "SSH"),
             Screen::HostKeys => ("호스트 키", "호스트"),
             Screen::ApprovalKeys => ("승인 키", "승인 키"),
@@ -106,6 +109,7 @@ impl Screen {
             Screen::Help => "Help",
             Screen::Network => "Network",
             Screen::Profiles => "Profiles",
+            Screen::ExecProfiles => "AI CLI profiles",
             Screen::SshKeys => "SSH keys",
             Screen::HostKeys => "Host keys",
             Screen::ApprovalKeys => "Approval keys",
@@ -117,6 +121,7 @@ impl Screen {
     pub fn config_screen(self) -> Option<ConfigScreen> {
         match self {
             Screen::Profiles => Some(ConfigScreen::Profiles),
+            Screen::ExecProfiles => Some(ConfigScreen::ExecProfiles),
             Screen::SshKeys => Some(ConfigScreen::SshKeys),
             Screen::HostKeys => Some(ConfigScreen::HostKeys),
             Screen::ApprovalKeys => Some(ConfigScreen::ApprovalKeys),
@@ -631,8 +636,8 @@ fn menu(ui: &mut Ui, state: &mut ShellState, view: &ShellView<'_>, warning_count
                                 theme::caption(
                                     ui,
                                     match view.lang {
-                                        Lang::Korean => "SSH·DB",
-                                        Lang::English => "SSH/DB",
+                                        Lang::Korean => "SSH·DB·AI CLI",
+                                        Lang::English => "SSH/DB/AI CLI",
                                     },
                                 );
                             });

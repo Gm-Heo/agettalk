@@ -5,6 +5,7 @@
 mod abandon_tests;
 mod actions_tests;
 mod config_tests;
+mod exec_tests;
 mod force_tests;
 mod health_tests;
 mod lock_button_tests;

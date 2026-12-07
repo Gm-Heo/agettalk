@@ -482,6 +482,9 @@ fn nothing_is_written_without_a_confirmed_action() {
                 ) | (
                     ConfigList::Network,
                     Some(bridge_admin::proto::Command::NetworkGet(_))
+                ) | (
+                    ConfigList::ExecProfiles { .. },
+                    Some(bridge_admin::proto::Command::ExecProfilesList(_))
                 )
             );
             assert!(read, "{list:?}");

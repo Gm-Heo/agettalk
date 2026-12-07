@@ -29,6 +29,7 @@
 //! - [`config`]: the SSH/DB configuration screens: their lists, and the one dialog of each
 //!   change with the CLI's typed confirmations.
 //! - [`profile_form`]: the profile form, checked with `bridge-rooms`' own rules.
+//! - [`exec_profile`]: the AI CLI profile form, checked with `bridge-rooms`' own rules.
 //! - [`convert`]: the one thin conversion from bridge-admin's results into this crate's enums.
 //! - [`app`]: [`app::AppVm`], which ties them together.
 //! - [`text`]: every Korean text, with exhaustive matches.
@@ -39,6 +40,7 @@ pub mod app;
 pub mod config;
 pub mod convert;
 pub mod dialog;
+pub mod exec_profile;
 pub mod exit;
 pub mod force;
 pub mod freshness;
