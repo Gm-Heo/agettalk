@@ -33,10 +33,15 @@ fn empty_object() -> Value {
     Value::Object(Default::default())
 }
 
+/// `sync.request {afterSequence, historyEpoch?}` (PROTOCOL §6, §11.4). `historyEpoch` is the
+/// epoch the client's `afterSequence` belongs to (hex, from `hello` or an earlier `sync.*`);
+/// without it, or with another one, the AI rooms answer with a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SyncRequest {
     pub after_sequence: u64,
+    #[serde(default)]
+    pub history_epoch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -161,12 +166,29 @@ pub struct LeaseRelease {
     pub room_id: Option<String>,
 }
 
-/// `room.ready {roomId, generation}` (AI rooms, `readiness: user_confirm`).
+/// `room.ready {roomId, generation, sessionId}` (AI rooms, `readiness: user_confirm`). Both the
+/// generation and the session of the start that is waiting must match (S7): a `ready` meant for
+/// an earlier start, also one from before a Bridge restart, never confirms a new one.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RoomReady {
     pub room_id: String,
     pub generation: u32,
+    pub session_id: String,
+}
+
+/// The most events one `history.page` asks for (PROTOCOL §11.3).
+pub const MAX_HISTORY_PAGE: u32 = 100;
+
+/// `history.page {roomId, beforeSeq?, limit}` (AI rooms): stored events of one room older than
+/// `beforeSeq` (none: the newest), at most `limit` (1 to [`MAX_HISTORY_PAGE`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HistoryPage {
+    pub room_id: String,
+    #[serde(default)]
+    pub before_seq: Option<u64>,
+    pub limit: u32,
 }
 
 /// `room.start {roomId, resume}` (AI rooms): an explicit restart, never automatic.
@@ -275,6 +297,7 @@ pub enum ClientCommand {
     RoomStop(RoomStop),
     MessageKey(MessageKey),
     RoomResize(RoomResize),
+    HistoryPage(HistoryPage),
 }
 
 impl ClientCommand {
@@ -291,6 +314,7 @@ impl ClientCommand {
             ClientCommand::RoomStop(r) => Some(&r.room_id),
             ClientCommand::MessageKey(k) => Some(&k.room_id),
             ClientCommand::RoomResize(r) => Some(&r.room_id),
+            ClientCommand::HistoryPage(h) => Some(&h.room_id),
             _ => None,
         }
     }

@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 
+use super::ai_log::mem::MemLog;
 use super::*;
 use crate::rooms::ai::{
     CreateFailed, FailCode, LaunchPlan, Launched, Launcher, PTY_CHANNEL, Phase, Prepared, Stage,
@@ -250,6 +251,7 @@ fn spec(class: ExecClass) -> ExecProfileSpec {
 
 struct Rig {
     live: Arc<Live>,
+    log: Arc<MemLog>,
     fake: Arc<Fake>,
     launch: Arc<Launch>,
     clock: Arc<ManualClock>,
@@ -270,7 +272,7 @@ impl Drop for Rig {
     }
 }
 
-fn rig_with(class: ExecClass) -> Rig {
+async fn rig_with(class: ExecClass) -> Rig {
     let mut registry = ExecProfileRegistry::new();
     let profile = registry.create(spec(class), |_| false).unwrap();
     let records =
@@ -293,13 +295,19 @@ fn rig_with(class: ExecClass) -> Rig {
     );
     let launch = Arc::new(Launch::default());
     let clock = Arc::new(ManualClock::new(1_000_000));
-    assert!(live.enable_ai(
-        Arc::new(FakeLauncher(launch.clone())),
-        clock.clone(),
-        Arc::new(|_: &str| None),
-    ));
+    let log = MemLog::new();
+    assert!(
+        live.enable_ai(
+            Arc::new(FakeLauncher(launch.clone())),
+            clock.clone(),
+            Arc::new(|_: &str| None),
+            Arc::new(log.clone()),
+        )
+        .await
+    );
     Rig {
         live,
+        log,
         fake,
         launch,
         clock,
@@ -307,8 +315,19 @@ fn rig_with(class: ExecClass) -> Rig {
     }
 }
 
-fn rig() -> Rig {
-    rig_with(ExecClass::Cli)
+async fn rig() -> Rig {
+    rig_with(ExecClass::Cli).await
+}
+
+/// `room.ready` for the start that waits now (its generation and session).
+fn ready_p(r: &Rig, room: &str, generation: u32) -> Value {
+    let session = r
+        .ai()
+        .rooms
+        .get(room)
+        .and_then(|h| h.session_id())
+        .unwrap_or_else(|| "ses-none".into());
+    json!({"roomId": room, "generation": generation, "sessionId": session})
 }
 
 fn device(id: &str, perms: &[&str]) -> DeviceRecord {
@@ -414,7 +433,7 @@ async fn active(r: &Rig, rx: &mut mpsc::Receiver<ServerEvent>) -> String {
         r,
         &owner(A),
         "room.ready",
-        json!({"roomId": room, "generation": 1}),
+        ready_p(r, &room, 1),
         None,
         "c-ready",
     );
@@ -430,7 +449,7 @@ async fn active(r: &Rig, rx: &mut mpsc::Receiver<ServerEvent>) -> String {
 /// `hello` announces `ai.v1`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_room_is_stored_when_it_becomes_active() {
-    let r = rig();
+    let r = rig().await;
     let (_g, mut rx) = r.live.register(A);
     assert!(r.live.capabilities().contains(&"ai.v1"));
     let ev = create(
@@ -448,7 +467,7 @@ async fn a_room_is_stored_when_it_becomes_active() {
         &r,
         &owner(A),
         "room.ready",
-        json!({"roomId": room, "generation": 1}),
+        ready_p(&r, &room, 1),
         None,
         "c-2",
     );
@@ -517,7 +536,7 @@ async fn a_room_is_stored_when_it_becomes_active() {
 /// `exec`, is audited and tells the previous holder.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_authorization_table_is_enforced() {
-    let r = rig();
+    let r = rig().await;
     let (_ga, mut rx_a) = r.live.register(A);
     let room = active(&r, &mut rx_a).await;
     let room_cmds = |room: &str| {
@@ -530,7 +549,7 @@ async fn the_authorization_table_is_enforced() {
             ),
             ("lease.acquire", json!({"roomId": room, "takeover": true})),
             ("lease.release", json!({"roomId": room})),
-            ("room.ready", json!({"roomId": room, "generation": 1})),
+            ("room.ready", ready_p(&r, room, 1)),
             ("room.start", json!({"roomId": room, "resume": false})),
             ("room.stop", json!({"roomId": room})),
             (
@@ -597,7 +616,7 @@ async fn the_authorization_table_is_enforced() {
         None,
         "c-a1",
     );
-    assert_eq!(ev.kind, "message.user", "{:?}", ev.payload);
+    assert_eq!(ev.kind, "message.accepted", "{:?}", ev.payload);
     let ev = cmd(
         &r,
         &owner(B),
@@ -685,7 +704,7 @@ async fn the_authorization_table_is_enforced() {
 /// must name it, no key may repeat, and an AI `room.create` takes no `strict`, path or room.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn room_ids_must_agree_and_frames_must_be_strict() {
-    let r = rig();
+    let r = rig().await;
     let (_g, mut rx) = r.live.register(A);
     let room = active(&r, &mut rx).await;
     let a = owner(A);
@@ -718,7 +737,7 @@ async fn room_ids_must_agree_and_frames_must_be_strict() {
         Some(&room),
         "c-4",
     );
-    assert_eq!(ev.kind, "message.user", "{:?}", ev.payload);
+    assert_eq!(ev.kind, "message.accepted", "{:?}", ev.payload);
     // A repeated key anywhere in the frame.
     let raw = format!(
         r#"{{"protocolVersion":1,"eventId":"e","type":"room.stop","clientRequestId":"c-5","payload":{{"roomId":"{room}","roomId":"{room}"}}}}"#
@@ -763,7 +782,7 @@ async fn room_ids_must_agree_and_frames_must_be_strict() {
 /// the process at `active`, and nothing is stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_creation_stores_nothing() {
-    let r = rig();
+    let r = rig().await;
     let (_g, mut rx) = r.live.register(A);
     let mut f = CreateFailed::new(Stage::Validating, FailCode::ExecIdentity);
     f.reasons = vec![ReapprovalReason::FileHashMismatch];
@@ -811,7 +830,7 @@ async fn a_failed_creation_stores_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_failure_ends_the_process_and_stores_nothing() {
-    let r = rig();
+    let r = rig().await;
     let (_g, mut rx) = r.live.register(A);
     r.fake.fail_store.store(true, Ordering::SeqCst);
     let ev = create(
@@ -826,7 +845,7 @@ async fn a_store_failure_ends_the_process_and_stores_nothing() {
         &r,
         &owner(A),
         "room.ready",
-        json!({"roomId": room, "generation": 1}),
+        ready_p(&r, &room, 1),
         None,
         "c-2",
     );
@@ -847,7 +866,7 @@ async fn a_store_failure_ends_the_process_and_stores_nothing() {
 /// keeps running (and `room.state` says so); after the lock is lifted a restart works again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_emergency_lock_refuses_input_but_keeps_the_process() {
-    let r = rig();
+    let r = rig().await;
     let (_g, mut rx) = r.live.register(A);
     let room = active(&r, &mut rx).await;
     let a = owner(A);
@@ -926,7 +945,7 @@ async fn the_emergency_lock_refuses_input_but_keeps_the_process() {
 /// SEC-AUTHZ-04: a revoked device's lease goes at once; the process stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revoked_device_loses_its_lease_and_the_process_stays() {
-    let r = rig();
+    let r = rig().await;
     let (_g, mut rx) = r.live.register(A);
     let room = active(&r, &mut rx).await;
     cmd(
@@ -949,7 +968,7 @@ async fn a_revoked_device_loses_its_lease_and_the_process_stays() {
 /// `redacted` for the sender and for every other viewer, and no audit entry holds it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn secret_input_is_delivered_but_never_echoed() {
-    let r = rig();
+    let r = rig().await;
     let (_ga, mut rx_a) = r.live.register(A);
     let room = active(&r, &mut rx_a).await;
     {
@@ -967,12 +986,14 @@ async fn secret_input_is_delivered_but_never_echoed() {
         None,
         "c-1",
     );
-    assert_eq!(ev.kind, "message.user", "{:?}", ev.payload);
-    assert_eq!(ev.payload["redacted"], true);
-    assert!(ev.payload.get("text").is_none());
-    let seen = next(&mut rx_b, |e| e.kind == "message.user").await;
-    assert_eq!(seen.payload["redacted"], true);
-    assert!(!seen.payload.to_string().contains(SECRET));
+    assert_eq!(ev.kind, "message.accepted", "{:?}", ev.payload);
+    assert!(!ev.payload.to_string().contains(SECRET));
+    for rx in [&mut rx_a, &mut rx_b] {
+        let seen = next(rx, |e| e.kind == "message.user").await;
+        assert_eq!(seen.payload["redacted"], true);
+        assert!(seen.sequence.is_some());
+        assert!(!seen.payload.to_string().contains(SECRET));
+    }
     next(&mut rx_a, |e| {
         e.kind == "message.delivery" && e.payload["state"] == "sent"
     })
@@ -990,14 +1011,25 @@ async fn secret_input_is_delivered_but_never_echoed() {
         None,
         "c-2",
     );
-    assert_eq!(ev.payload["text"], "plain");
+    assert_eq!(ev.kind, "message.accepted", "{:?}", ev.payload);
+    let seen = next(&mut rx_b, |e| e.kind == "message.user").await;
+    assert_eq!(seen.payload["text"], "plain");
+    // S7: the history holds the secret as `redacted`, without its text; the plain one as typed.
+    let stored = r.log.events();
+    let users: Vec<_> = stored.iter().filter(|e| e.kind == "message.user").collect();
+    assert_eq!(users.len(), 2);
+    assert!(users[0].redacted);
+    assert!(!users[1].redacted);
+    for e in &stored {
+        assert!(!String::from_utf8_lossy(&e.body).contains(SECRET), "{e:?}");
+    }
 }
 
 /// A restart is explicit (`room.start`), needs `connect`, and runs in the folder stored with the
 /// room only if the profile still has it at that index.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_checks_the_stored_folder() {
-    let r = rig();
+    let r = rig().await;
     let (_g, mut rx) = r.live.register(A);
     let room = active(&r, &mut rx).await;
     r.launch.last().exit(0);
@@ -1052,7 +1084,7 @@ async fn a_restart_checks_the_stored_folder() {
 /// A deleted room (by its creator) ends its process and leaves the table and the list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_room_ends_and_leaves() {
-    let r = rig();
+    let r = rig().await;
     let (_g, mut rx) = r.live.register(A);
     let room = active(&r, &mut rx).await;
     let raw =
@@ -1079,7 +1111,7 @@ async fn a_deleted_room_ends_and_leaves() {
 /// A shell profile's room says so, and takes one line at a time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shell_room_is_marked_and_takes_one_line() {
-    let r = rig_with(ExecClass::Shell);
+    let r = rig_with(ExecClass::Shell).await;
     let (_g, mut rx) = r.live.register(A);
     let room = active(&r, &mut rx).await;
     let list = r.live.room_list(&owner(A), "c-1");
@@ -1125,7 +1157,7 @@ fn drain(rx: &mut mpsc::Receiver<ServerEvent>) -> Vec<ServerEvent> {
 /// events of each device go through a task and queue of that device's own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_that_reads_nothing_does_not_hold_up_the_others() {
-    let r = rig();
+    let r = rig().await;
     let (_ga, mut rx_a) = r.live.register(A);
     let room = active(&r, &mut rx_a).await;
     acl_edit(&r, &room, |a| a.grant(B, RoomPermission::View).unwrap());
@@ -1138,7 +1170,7 @@ async fn a_device_that_reads_nothing_does_not_hold_up_the_others() {
     }
     drain(&mut rx_a);
     let sent = send(&r, A, &room, "hi", "c-1");
-    assert_eq!(sent.kind, "message.user", "{:?}", sent.payload);
+    assert_eq!(sent.kind, "message.accepted", "{:?}", sent.payload);
     let id = sent.payload["messageId"].as_str().unwrap().to_owned();
     // Well inside the outbox's own 5 s wait for the stuck device, for `queued` and for `sent`.
     tokio::time::timeout(
@@ -1163,7 +1195,7 @@ fn ai_event_for_test(room: &str, kind: &str, payload: Value) -> ServerEvent {
 /// holder only, and not to one that may no longer see the room.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn events_follow_the_view_right_and_lease_lost_goes_to_the_holder_only() {
-    let r = rig();
+    let r = rig().await;
     let (_ga, mut rx_a) = r.live.register(A);
     let room = active(&r, &mut rx_a).await;
     const C: &str = "dev-c";
@@ -1226,7 +1258,7 @@ async fn events_follow_the_view_right_and_lease_lost_goes_to_the_holder_only() {
 /// `connect` alone gives no input: `exec` is needed for everything but `room.ready/start/stop`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_without_exec_takes_no_input() {
-    let r = rig();
+    let r = rig().await;
     let (_ga, mut rx_a) = r.live.register(A);
     let room = active(&r, &mut rx_a).await;
     acl_edit(&r, &room, |a| {
@@ -1256,7 +1288,7 @@ async fn connect_without_exec_takes_no_input() {
     // `connect` is what start and ready need: past the ACL (the room's own state answers).
     for (kind, p) in [
         ("room.start", json!({"roomId": room, "resume": false})),
-        ("room.ready", json!({"roomId": room, "generation": 1})),
+        ("room.ready", ready_p(&r, &room, 1)),
     ] {
         let ev = cmd(&r, &owner(B), kind, p, None, "c-y");
         assert!(ev.kind != "error" || code(&ev) != "perm.denied", "{kind}");
@@ -1267,7 +1299,7 @@ async fn connect_without_exec_takes_no_input() {
 /// (deleted on the PC, not reconciled yet) answers nobody, and is audited when it ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_room_is_closed_to_everyone_before_it_is_reconciled() {
-    let r = rig();
+    let r = rig().await;
     let (_ga, mut rx_a) = r.live.register(A);
     let ev = create(
         &r,
@@ -1278,7 +1310,7 @@ async fn a_deleted_room_is_closed_to_everyone_before_it_is_reconciled() {
     let room = ev.payload["roomId"].as_str().unwrap().to_owned();
     next(&mut rx_a, phase_is("awaiting_ready")).await;
     // Being created: not stored, so only its creator.
-    let ready = json!({"roomId": room, "generation": 1});
+    let ready = ready_p(&r, &room, 1);
     assert_eq!(
         code(&cmd(
             &r,
@@ -1313,7 +1345,7 @@ async fn a_deleted_room_is_closed_to_everyone_before_it_is_reconciled() {
         ("room.start", json!({"roomId": room, "resume": false})),
         ("message.send", json!({"roomId": room, "text": "x"})),
         ("room.stop", json!({"roomId": room})),
-        ("room.ready", json!({"roomId": room, "generation": 1})),
+        ("room.ready", ready_p(&r, &room, 1)),
     ] {
         assert_eq!(
             code(&cmd(&r, &owner(A), kind, p, None, "c-6")),
@@ -1343,7 +1375,7 @@ async fn a_deleted_room_is_closed_to_everyone_before_it_is_reconciled() {
 /// The Bridge's lock and the rooms' flag are brought together by the ticker, whatever raced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_ticker_brings_the_rooms_to_the_bridges_emergency_state() {
-    let r = rig();
+    let r = rig().await;
     let (_ga, mut rx_a) = r.live.register(A);
     let room = active(&r, &mut rx_a).await;
     assert!(!r.ai().rooms.emergency());
@@ -1355,7 +1387,7 @@ async fn the_ticker_brings_the_rooms_to_the_bridges_emergency_state() {
     r.fake.emergency.store(false, Ordering::SeqCst);
     r.live.tick();
     assert!(!r.ai().rooms.emergency());
-    assert_eq!(send(&r, A, &room, "y", "c-2").kind, "message.user");
+    assert_eq!(send(&r, A, &room, "y", "c-2").kind, "message.accepted");
     // The hooks of the lock and the unlock read the Bridge's state when they apply it.
     assert!(r.ai().rooms.sync_emergency(|| true));
     assert!(r.ai().rooms.emergency());
@@ -1367,10 +1399,10 @@ async fn the_ticker_brings_the_rooms_to_the_bridges_emergency_state() {
 /// the lease goes 30 s after the last one closed, and not if one came back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_lease_follows_the_devices_first_and_last_websocket() {
-    let r = rig();
+    let r = rig().await;
     let (g1, mut rx_a) = r.live.register(A);
     let room = active(&r, &mut rx_a).await;
-    assert_eq!(send(&r, A, &room, "x", "c-1").kind, "message.user");
+    assert_eq!(send(&r, A, &room, "x", "c-1").kind, "message.accepted");
     let h = r.ai().rooms.get(&room).unwrap();
     until(|| r.launch.last().written().len() == 1).await;
     let (g2, _rx2) = r.live.register(A);
@@ -1385,7 +1417,7 @@ async fn the_lease_follows_the_devices_first_and_last_websocket() {
     let (g3, _rx3) = r.live.register(A);
     // (The lease also lapses 120 s after the last write: renew it.)
     let y = send(&r, A, &room, "y", "c-2");
-    assert_eq!(y.kind, "message.user", "{:?}", y.payload);
+    assert_eq!(y.kind, "message.accepted", "{:?}", y.payload);
     until(|| r.launch.last().written().len() == 2).await;
     r.clock.advance(Duration::from_secs(60));
     assert_eq!(h.lease_holder().as_deref(), Some(A));
@@ -1398,7 +1430,7 @@ async fn the_lease_follows_the_devices_first_and_last_websocket() {
 /// did reach memory comes back as `interrupted` through the reconciliation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_store_write_leaves_an_interrupted_room_after_reconcile() {
-    let r = rig();
+    let r = rig().await;
     let (_ga, mut rx_a) = r.live.register(A);
     r.fake.unknown_after_apply.store(true, Ordering::SeqCst);
     let ev = create(
@@ -1413,7 +1445,7 @@ async fn an_unknown_store_write_leaves_an_interrupted_room_after_reconcile() {
         &r,
         &owner(A),
         "room.ready",
-        json!({"roomId": room, "generation": 1}),
+        ready_p(&r, &room, 1),
         None,
         "c-2",
     );
@@ -1429,6 +1461,8 @@ async fn an_unknown_store_write_leaves_an_interrupted_room_after_reconcile() {
     .await;
     assert!(r.live.rooms.lock().unwrap().ai_rooms().contains_key(&room));
     r.live.tick();
+    // S7: brought back by a task of its own (its history is read first).
+    until(|| r.ai().rooms.get(&room).is_some()).await;
     let h = r.ai().rooms.get(&room).expect("restored");
     assert_eq!(h.phase(), Phase::Interrupted);
     let list = r.live.room_list(&owner(A), "c-3");
@@ -1438,7 +1472,7 @@ async fn an_unknown_store_write_leaves_an_interrupted_room_after_reconcile() {
 /// `room.state` shows when the lease runs out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reply_shows_when_the_lease_runs_out() {
-    let r = rig();
+    let r = rig().await;
     let (_ga, mut rx_a) = r.live.register(A);
     let room = active(&r, &mut rx_a).await;
     send(&r, A, &room, "x", "c-1");
@@ -1446,6 +1480,569 @@ async fn a_reply_shows_when_the_lease_runs_out() {
     let lease = &list.payload["rooms"][0]["lease"];
     assert_eq!(lease["mine"], true);
     assert!(lease["expiresAt"].as_str().is_some(), "{lease}");
+}
+
+// ------------------------------------------------------------------ S7: sequence and history
+
+fn delivered<'a>(id: &'a str, state: &'static str) -> impl Fn(&ServerEvent) -> bool + 'a {
+    move |e| {
+        e.kind == "message.delivery" && e.payload["messageId"] == id && e.payload["state"] == state
+    }
+}
+
+/// Everything a `sync.request` answers, until its stream ends.
+async fn sync(r: &Rig, who: &str, after: u64, epoch: Option<String>) -> Vec<ServerEvent> {
+    let req = bridge_protocol::messages::SyncRequest {
+        after_sequence: after,
+        history_epoch: epoch,
+    };
+    let mut s = r.live.ai_sync(&owner(who), req, "c-sync").unwrap();
+    let mut out = Vec::new();
+    while let Some(ev) = tokio::time::timeout(T, s.events.recv()).await.unwrap() {
+        out.push(ev);
+    }
+    out
+}
+
+/// The answer to `history.page`.
+async fn page(r: &Rig, rec: &DeviceRecord, payload: Value, envelope: Option<&str>) -> ServerEvent {
+    let raw = serde_json::to_vec(&json!({"type": "history.page", "payload": payload})).unwrap();
+    let req: bridge_protocol::messages::HistoryPage = serde_json::from_value(payload).unwrap();
+    match r.live.ai_history_page(rec, &raw, req, envelope, "c-page") {
+        Err(ev) => *ev,
+        Ok(mut s) => tokio::time::timeout(T, s.events.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    }
+}
+
+fn snapshots(out: &[ServerEvent]) -> Vec<&Value> {
+    out.iter()
+        .filter(|e| e.kind == "sync.snapshot")
+        .map(|e| &e.payload["rooms"][0])
+        .collect()
+}
+
+fn complete(out: &[ServerEvent]) -> u64 {
+    let last = out.last().unwrap();
+    assert_eq!(last.kind, "sync.complete", "{out:?}");
+    last.payload["sequence"].as_u64().unwrap()
+}
+
+/// S7 (design §5.2): nothing is sent before its commit; `message.user` comes before its `queued`
+/// and the text reaches the child only after both are on disk. A commit that fails sends
+/// nothing, locks the room's input (`history_unavailable`, not `consumer_stalled`) and keeps
+/// the process; the viewers are told `history.unavailable` once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_sent_or_written_before_its_commit() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    drain(&mut rx);
+    r.log.hold.store(true, Ordering::SeqCst);
+    let id = send(&r, A, &room, "one", "c-1").payload["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let early = drain(&mut rx);
+    assert!(
+        early
+            .iter()
+            .all(|e| e.kind != "message.user" && e.kind != "message.delivery"),
+        "{early:?}"
+    );
+    assert!(
+        r.launch.last().written().is_empty(),
+        "written before its commit"
+    );
+    r.log.hold.store(false, Ordering::SeqCst);
+    r.log.release.notify_waiters();
+    let user = next(&mut rx, |e| e.kind == "message.user").await;
+    let queued = next(&mut rx, delivered(&id, "queued")).await;
+    let sent = next(&mut rx, delivered(&id, "sent")).await;
+    let (u, q, s) = (
+        user.sequence.unwrap(),
+        queued.sequence.unwrap(),
+        sent.sequence.unwrap(),
+    );
+    assert!(u < q && q < s, "{u} {q} {s}");
+    assert_eq!(user.payload["text"], "one");
+    assert_eq!(user.payload["clientRequestId"], "c-1");
+    assert_eq!(r.launch.last().written(), [b"one\r".to_vec()]);
+    // Every sent event is in the history, with the same sequence.
+    let stored: BTreeSet<u64> = r.log.events().iter().map(|e| e.seq).collect();
+    assert!([u, q, s].iter().all(|x| stored.contains(x)));
+
+    // The history fails: nothing goes out, nothing is written, input locks, the process stays.
+    r.log.fail.store(true, Ordering::SeqCst);
+    let id2 = send(&r, A, &room, "two", "c-2").payload["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let un = next(&mut rx, |e| e.kind == "history.unavailable").await;
+    assert_eq!(un.payload["roomId"], room.as_str());
+    assert_eq!(un.sequence, None);
+    let h = r.ai().rooms.get(&room).unwrap();
+    until(|| h.input_locked()).await;
+    assert!(h.history_blocked());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let later = drain(&mut rx);
+    assert!(
+        later.iter().all(|e| e.payload["messageId"] != id2.as_str()),
+        "{later:?}"
+    );
+    assert_eq!(
+        later
+            .iter()
+            .filter(|e| e.kind == "history.unavailable")
+            .count(),
+        0
+    );
+    assert_eq!(r.launch.last().written(), [b"one\r".to_vec()]);
+    assert_eq!(h.phase(), Phase::Active);
+    assert_eq!(r.launch.last().kills(), 0);
+    assert_eq!(
+        code(&send(&r, A, &room, "three", "c-3")),
+        "room.input_locked"
+    );
+    // The duplicate of the failed message shows its end.
+    let dup = r.live.ai_duplicate(&owner(A), "c-2").unwrap();
+    assert_eq!(dup.payload["messageId"], id2.as_str());
+    assert_eq!(dup.payload["state"], "failed");
+    assert_eq!(dup.payload["reason"], "history_unavailable");
+}
+
+/// S7: a reconnect replays exactly what was missed, in order, without duplicates; the live
+/// events up to the watermark were in the replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reconnect_replays_what_was_missed_in_order() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    for (i, t) in ["a", "b", "c"].iter().enumerate() {
+        let id = send(&r, A, &room, t, &format!("c-{i}")).payload["messageId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        next(&mut rx, delivered(&id, "sent")).await;
+    }
+    let epoch = r.log.epoch_hex();
+    let all: Vec<u64> = r.log.events().iter().map(|e| e.seq).collect();
+    let k = all[2];
+    let out = sync(&r, A, k, Some(epoch.clone())).await;
+    let seqs: Vec<u64> = out.iter().filter_map(|e| e.sequence).collect();
+    assert_eq!(seqs, all[3..], "{out:?}");
+    assert!(snapshots(&out).is_empty());
+    assert_eq!(complete(&out), r.log.last());
+    assert_eq!(out.last().unwrap().payload["historyEpoch"], epoch.as_str());
+    // Every replayed event is what was sent live (kind, payload), the lease made for A.
+    let replayed: Vec<&str> = out
+        .iter()
+        .filter(|e| e.sequence.is_some())
+        .map(|e| e.kind.as_str())
+        .collect();
+    assert!(replayed.contains(&"message.user") && replayed.contains(&"message.delivery"));
+    for e in out.iter().filter(|e| e.kind == "room.state") {
+        assert_eq!(e.payload["lease"]["mine"], true, "{e:?}");
+    }
+    // Up to date: nothing to replay.
+    let out = sync(&r, A, r.log.last(), Some(epoch)).await;
+    assert_eq!(out.len(), 1);
+    assert_eq!(complete(&out), r.log.last());
+}
+
+/// S7: another epoch, none, a sequence beyond the last one, or one before the room's floor:
+/// a snapshot (state now, newest events, `gap`) instead of a replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_epoch_or_a_lost_range_gets_a_snapshot() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let id = send(&r, A, &room, "a", "c-1").payload["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    next(&mut rx, delivered(&id, "sent")).await;
+    let epoch = r.log.epoch_hex();
+    let last = r.log.last();
+    let cases = [
+        (0, None),
+        (0, Some("ff".repeat(16))),
+        (last + 5, Some(epoch.clone())),
+    ];
+    for (after, ep) in cases {
+        let out = sync(&r, A, after, ep.clone()).await;
+        let snaps = snapshots(&out);
+        assert_eq!(snaps.len(), 1, "{after} {ep:?} {out:?}");
+        assert_eq!(snaps[0]["roomId"], room.as_str());
+        assert_eq!(snaps[0]["state"]["phase"], "active");
+        assert_eq!(snaps[0]["history"], "ok");
+        let n = snaps[0]["events"].as_array().unwrap().len() as u64;
+        assert_eq!(n, last);
+        assert!(out.iter().all(|e| e.sequence.is_none()));
+        let snap = out.iter().find(|e| e.kind == "sync.snapshot").unwrap();
+        assert_eq!(snap.payload["gap"], true);
+        assert_eq!(snap.payload["sequence"], last);
+        assert_eq!(complete(&out), last);
+    }
+    // The room's own floor is above the client's next sequence (trimmed, cleared).
+    r.log.state.lock().unwrap().floors.insert(room.clone(), 3);
+    let out = sync(&r, A, 1, Some(epoch.clone())).await;
+    assert_eq!(snapshots(&out).len(), 1, "{out:?}");
+    assert!(out.iter().all(|e| e.sequence.is_none()));
+    // Right at the floor: a replay.
+    let out = sync(&r, A, 2, Some(epoch)).await;
+    assert!(snapshots(&out).is_empty());
+    assert_eq!(
+        out.iter().filter(|e| e.sequence.is_some()).count() as u64,
+        last - 2
+    );
+}
+
+/// S7: a replay holds only rooms the device may `view` now; one whose `view` was taken back
+/// gets neither its events nor a snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_replay_after_view_is_taken_back() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let id = send(&r, A, &room, "a", "c-1").payload["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    next(&mut rx, delivered(&id, "sent")).await;
+    let epoch = r.log.epoch_hex();
+    acl_edit(&r, &room, |a| a.grant(B, RoomPermission::View).unwrap());
+    let out = sync(&r, B, 0, Some(epoch.clone())).await;
+    assert_eq!(
+        out.iter().filter(|e| e.sequence.is_some()).count() as u64,
+        r.log.last()
+    );
+    acl_edit(&r, &room, |a| a.revoke(B, RoomPermission::View));
+    for (after, ep) in [(0, Some(epoch.clone())), (0, None)] {
+        let out = sync(&r, B, after, ep).await;
+        assert_eq!(out.len(), 1, "{out:?}");
+        complete(&out);
+    }
+    // Nor a page.
+    let ev = page(&r, &owner(B), json!({"roomId": room, "limit": 10}), None).await;
+    assert_eq!(code(&ev), "perm.denied");
+}
+
+/// S7 (S4b L3): a damaged row costs its room only: that room gets a snapshot marked `damaged`,
+/// the other room is replayed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_row_is_replaced_by_its_rooms_snapshot() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let one = active(&r, &mut rx).await;
+    let two = active(&r, &mut rx).await;
+    for (room, crid) in [(&one, "c-1"), (&two, "c-2")] {
+        let id = send(&r, A, room, "x", crid).payload["messageId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        next(&mut rx, delivered(&id, "sent")).await;
+    }
+    let bad = r
+        .log
+        .events()
+        .iter()
+        .find(|e| e.room_id == one && e.kind == "message.user")
+        .unwrap()
+        .seq;
+    r.log.state.lock().unwrap().corrupt.insert(bad);
+    let out = sync(&r, A, 0, Some(r.log.epoch_hex())).await;
+    let snaps = snapshots(&out);
+    assert_eq!(snaps.len(), 1, "{out:?}");
+    assert_eq!(snaps[0]["roomId"], one.as_str());
+    assert_eq!(snaps[0]["history"], "damaged");
+    let replayed: Vec<&ServerEvent> = out.iter().filter(|e| e.sequence.is_some()).collect();
+    assert!(!replayed.is_empty());
+    assert!(
+        replayed
+            .iter()
+            .all(|e| e.room_id.as_deref() == Some(two.as_str()))
+    );
+    let n = r.log.events().iter().filter(|e| e.room_id == two).count();
+    assert_eq!(replayed.len(), n);
+    complete(&out);
+    let ev = page(&r, &owner(A), json!({"roomId": one, "limit": 100}), None).await;
+    assert_eq!(code(&ev), "history.damaged");
+}
+
+/// S7: `history.page` needs `room.read` and `view`, is bounded (1 to 100), pages back with
+/// `beforeSeq`, and checks envelope and payload rooms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_pages_are_bounded_and_need_view() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    for i in 0..3 {
+        let id = send(&r, A, &room, "x", &format!("c-{i}")).payload["messageId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        next(&mut rx, delivered(&id, "sent")).await;
+    }
+    let total = r.log.events().len();
+    let ev = page(&r, &owner(A), json!({"roomId": room, "limit": 4}), None).await;
+    assert_eq!(ev.kind, "history.page.result", "{:?}", ev.payload);
+    assert_eq!(ev.client_request_id.as_deref(), Some("c-page"));
+    let events = ev.payload["events"].as_array().unwrap();
+    assert_eq!(events.len(), 4);
+    assert_eq!(ev.payload["more"], true);
+    let seqs: Vec<u64> = events.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(*seqs.last().unwrap(), r.log.last());
+    assert!(
+        events
+            .iter()
+            .all(|e| e["timestamp"].is_string() && e["type"].is_string())
+    );
+    let ev = page(
+        &r,
+        &owner(A),
+        json!({"roomId": room, "beforeSeq": seqs[0], "limit": 100}),
+        None,
+    )
+    .await;
+    let older = ev.payload["events"].as_array().unwrap();
+    assert_eq!(older.len(), total - 4);
+    assert_eq!(ev.payload["more"], false);
+    // Permissions and room checks.
+    let reader_less = device(A, &[perm::ROOM_WRITE]);
+    let ev = page(&r, &reader_less, json!({"roomId": room, "limit": 1}), None).await;
+    assert_eq!(code(&ev), "perm.denied");
+    let ev = page(&r, &owner(B), json!({"roomId": room, "limit": 1}), None).await;
+    assert_eq!(code(&ev), "perm.denied");
+    let ev = page(
+        &r,
+        &owner(A),
+        json!({"roomId": "room-none", "limit": 1}),
+        None,
+    )
+    .await;
+    assert_eq!(code(&ev), "perm.denied");
+    let ev = page(
+        &r,
+        &owner(A),
+        json!({"roomId": room, "limit": 1}),
+        Some("room-x"),
+    )
+    .await;
+    assert_eq!(code(&ev), "proto.invalid");
+    // Reads share a few slots (the history has one worker).
+    let mut tasks = Vec::new();
+    for _ in 0..12 {
+        let live = r.live.clone();
+        let raw = serde_json::to_vec(&json!({"type": "history.page"})).unwrap();
+        let req = bridge_protocol::messages::HistoryPage {
+            room_id: room.clone(),
+            before_seq: None,
+            limit: 100,
+        };
+        let mut s = live
+            .ai_history_page(&owner(A), &raw, req, None, "c-p")
+            .unwrap();
+        tasks.push(tokio::spawn(async move { s.events.recv().await.unwrap() }));
+    }
+    for t in tasks {
+        let ev = t.await.unwrap();
+        assert!(
+            ev.kind == "history.page.result" || code(&ev) == "rate.limited",
+            "{ev:?}"
+        );
+    }
+    assert!(r.log.reads.lock().unwrap().1 <= 4);
+}
+
+/// S7 (S6a note 3): a WebSocket that takes nothing is told `sync.gap` for the events it lost,
+/// once it takes events again (here: the ticker's flush).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_websocket_that_lost_events_is_told_the_gap() {
+    let r = rig().await;
+    let (_ga, mut rx_a) = r.live.register(A);
+    let room = active(&r, &mut rx_a).await;
+    acl_edit(&r, &room, |a| a.grant(B, RoomPermission::View).unwrap());
+    let (_gb, mut rx_b) = r.live.register(B);
+    for _ in 0..EVENT_QUEUE {
+        r.live.outbox.try_send(
+            B,
+            ai_event_for_test(&room, "room.activity", json!({"v": 1})),
+        );
+    }
+    let first = r.log.last() + 1;
+    let id = send(&r, A, &room, "hi", "c-1").payload["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    next(&mut rx_a, delivered(&id, "sent")).await;
+    let last = r.log.last();
+    drain(&mut rx_b);
+    r.live.outbox.flush_ai_gaps();
+    let gap = next(&mut rx_b, |e| e.kind == "sync.gap").await;
+    assert_eq!(gap.payload["fromSequence"], first);
+    assert_eq!(gap.payload["toSequence"], last);
+    // Told once.
+    r.live.outbox.flush_ai_gaps();
+    assert!(drain(&mut rx_b).iter().all(|e| e.kind != "sync.gap"));
+}
+
+/// S7 (PROTOCOL §11.1): a repeated `message.send` gets the message it made and its state now,
+/// not a second message; a device that can't see the room any more gets nothing from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_duplicate_send_gets_the_existing_message() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let ev = send(&r, A, &room, "once", "c-1");
+    assert_eq!(ev.payload["duplicate"], false);
+    assert_eq!(ev.payload["state"], "accepted");
+    let id = ev.payload["messageId"].as_str().unwrap().to_owned();
+    next(&mut rx, delivered(&id, "sent")).await;
+    let dup = r.live.ai_duplicate(&owner(A), "c-1").unwrap();
+    assert_eq!(dup.kind, "message.accepted");
+    assert_eq!(dup.client_request_id.as_deref(), Some("c-1"));
+    assert_eq!(dup.payload["messageId"], id.as_str());
+    assert_eq!(dup.payload["state"], "sent");
+    assert_eq!(dup.payload["duplicate"], true);
+    assert_eq!(r.launch.last().written(), [b"once\r".to_vec()]);
+    assert!(r.live.ai_duplicate(&owner(A), "c-other").is_none());
+    assert!(r.live.ai_duplicate(&owner(B), "c-1").is_none());
+    acl_edit(&r, &room, |a| a.revoke(A, RoomPermission::View));
+    assert!(r.live.ai_duplicate(&owner(A), "c-1").is_none());
+}
+
+/// The same rooms and history behind a new `Live` (a Bridge restart).
+async fn reopen(r: &Rig) -> Rig {
+    // As the Bridge shuts down: processes ended, their last events recorded.
+    r.ai().rooms.on_bridge_shutdown();
+    let ai = r.ai().clone();
+    let ended = tokio::task::spawn_blocking(move || ai.rooms.shutdown_and_wait(T))
+        .await
+        .unwrap();
+    assert!(ended);
+    r.ai().flush().await;
+    let rooms = r.live.rooms.clone();
+    let live = Live::start(
+        rooms.clone(),
+        Arc::new(FakeBackend {
+            fake: r.fake.clone(),
+            rooms,
+        }),
+        Arc::new(NoKeys),
+    );
+    let launch = Arc::new(Launch::default());
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    assert!(
+        live.enable_ai(
+            Arc::new(FakeLauncher(launch.clone())),
+            clock.clone(),
+            Arc::new(|_: &str| None),
+            Arc::new(r.log.clone()),
+        )
+        .await
+    );
+    Rig {
+        live,
+        log: r.log.clone(),
+        fake: r.fake.clone(),
+        launch,
+        clock,
+        profile: r.profile.clone(),
+    }
+}
+
+/// S7: after a restart the room is `interrupted` with the generation its history recorded, its
+/// inputs without an end are recorded `delivery_unknown`, and a start has a new session: a
+/// `room.ready` of the old session (same generation number or not) never confirms it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_keeps_the_generation_and_binds_ready_to_the_session() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let old = r.ai().rooms.get(&room).unwrap().session_id().unwrap();
+    // A message the child never got (the Bridge stopped first).
+    let body = |p: Value| serde_json::to_vec(&json!({"t": "x", "p": p, "l": null})).unwrap();
+    let open = vec![
+        bridge_storage::history::NewEvent::new(
+            room.clone(),
+            "message.user",
+            body(json!({"roomId": room, "messageId": "msg-open", "text": "t"})),
+        ),
+        bridge_storage::history::NewEvent::new(
+            room.clone(),
+            "message.delivery",
+            body(json!({"roomId": room, "messageId": "msg-open", "state": "queued"})),
+        ),
+    ];
+    use crate::rooms::live::ai_log::EventLog;
+    assert!(
+        Arc::new(r.log.clone())
+            .append_many(open)
+            .await
+            .iter()
+            .all(Result::is_ok)
+    );
+    drop(_ga);
+    drop(rx);
+    let r2 = reopen(&r).await;
+    let h = r2.ai().rooms.get(&room).expect("restored");
+    assert_eq!(
+        (h.phase(), h.generation(), h.session_id()),
+        (Phase::Interrupted, 1, None)
+    );
+    let events = r.log.events();
+    let unknown = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "message.delivery")
+        .unwrap();
+    let p: Value = serde_json::from_slice(&unknown.body).unwrap();
+    assert_eq!(p["p"]["messageId"], "msg-open");
+    assert_eq!(p["p"]["state"], "delivery_unknown");
+    let state: Value = serde_json::from_slice(&events.last().unwrap().body).unwrap();
+    assert_eq!(state["p"]["phase"], "interrupted");
+    assert_eq!(state["p"]["generation"], 1);
+
+    let (_g2, mut rx2) = r2.live.register(A);
+    let st = cmd(
+        &r2,
+        &owner(A),
+        "room.start",
+        json!({"roomId": room, "resume": false}),
+        None,
+        "c-s",
+    );
+    assert_eq!(st.kind, "room.state", "{:?}", st.payload);
+    let waiting = next(&mut rx2, phase_is("awaiting_ready")).await;
+    assert_eq!(waiting.payload["generation"], 2);
+    let new = waiting.payload["sessionId"].as_str().unwrap().to_owned();
+    assert_ne!(new, old);
+    for stale in [
+        json!({"roomId": room, "generation": 2, "sessionId": old}),
+        json!({"roomId": room, "generation": 1, "sessionId": old}),
+        json!({"roomId": room, "generation": 1, "sessionId": new}),
+    ] {
+        let ev = cmd(&r2, &owner(A), "room.ready", stale, None, "c-r");
+        assert_eq!(code(&ev), "proto.invalid");
+    }
+    assert_eq!(h.phase(), Phase::AwaitingReady);
+    let ok = cmd(
+        &r2,
+        &owner(A),
+        "room.ready",
+        ready_p(&r2, &room, 2),
+        None,
+        "c-r2",
+    );
+    assert_eq!(ok.kind, "room.state", "{:?}", ok.payload);
+    let active = next(&mut rx2, phase_is("active")).await;
+    assert_eq!(active.payload["sessionId"], new.as_str());
+    assert!(active.sequence.is_some());
 }
 
 // ---------------------------------------------------------------- one real bridge, real child
@@ -1565,9 +2162,24 @@ mod real {
             l.ai_command(&owner(DA), &raw, p.command, None, crid)
                 .unwrap()
         };
-        assert_eq!(send("hello", "c-2").kind, "message.user");
+        assert_eq!(send("hello", "c-2").kind, "message.accepted");
         next(&mut rx, |e| {
             e.kind == "screen.snapshot" && e.payload["rows"].to_string().contains("got:hello")
+        })
+        .await;
+        // S7: a secret goes to the child, and into the history only as `redacted`.
+        const SECRET: &str = "s3cr3t-pass-phrase";
+        let raw = serde_json::to_vec(&json!({"protocolVersion": 1, "eventId": "e",
+            "type": "message.send", "clientRequestId": "c-s",
+            "payload": {"roomId": room, "text": SECRET, "secret": true}}))
+        .unwrap();
+        let p = parse_client_frame(&raw).unwrap();
+        let ev = l
+            .ai_command(&owner(DA), &raw, p.command, None, "c-s")
+            .unwrap();
+        assert_eq!(ev.kind, "message.accepted", "{:?}", ev.payload);
+        next(&mut rx, |e| {
+            e.kind == "message.delivery" && e.payload["state"] == "sent" && e.sequence.is_some()
         })
         .await;
         let log = h.audit_log(100).await.unwrap();
@@ -1593,8 +2205,26 @@ mod real {
         let (_guard, mut rx) = l.register(DA);
         let ai = l.ai.get().unwrap().clone();
         let r = ai.rooms.get(&room).expect("restored");
-        // The generation is not stored (S7 keeps the event order): it counts again from 0.
-        assert_eq!((r.phase(), r.generation()), (Phase::Interrupted, 0));
+        // S7: the generation comes back from the history; there is no session until a start.
+        assert_eq!((r.phase(), r.generation()), (Phase::Interrupted, 1));
+        assert_eq!(r.session_id(), None);
+        // The history: the secret only `redacted`; neither text in the (encrypted) file.
+        let page = ai.log.page(room.clone(), None, 100).await.unwrap();
+        let users: Vec<_> = page
+            .events
+            .iter()
+            .filter(|e| e.kind == "message.user")
+            .collect();
+        assert_eq!(users.len(), 2, "{:?}", page.events);
+        assert!(!users[0].redacted && users[1].redacted);
+        for e in &page.events {
+            assert!(!String::from_utf8_lossy(&e.body).contains(SECRET));
+        }
+        assert_eq!(page.events.last().unwrap().kind, "room.state");
+        let file = std::fs::read(root.data().join("history.db")).unwrap();
+        for needle in [SECRET.as_bytes(), b"got:hello", b"message.user"] {
+            assert!(!file.windows(needle.len()).any(|w| w == needle));
+        }
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(r.phase(), Phase::Interrupted, "nothing starts by itself");
         let list = l.room_list(&owner(DA), "c-3");
@@ -1613,7 +2243,7 @@ mod real {
         };
         assert_eq!(start_cmd("c-4").kind, "room.state");
         next(&mut rx, |e| {
-            e.kind == "room.state" && e.payload["phase"] == "active" && e.payload["generation"] == 1
+            e.kind == "room.state" && e.payload["phase"] == "active" && e.payload["generation"] == 2
         })
         .await;
         exec(
@@ -1625,7 +2255,7 @@ mod real {
         .await;
         let ended = next(&mut rx, |e| e.kind == "session.ended").await;
         assert_eq!(ended.payload["reason"], "identity");
-        assert_eq!(ended.payload["generation"], 1);
+        assert_eq!(ended.payload["generation"], 2);
         let refused = start_cmd("c-5");
         assert_eq!(refused.kind, "room.create.failed", "{:?}", refused.payload);
         assert!(

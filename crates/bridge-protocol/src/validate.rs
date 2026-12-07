@@ -9,9 +9,9 @@ use crate::limits::{
 };
 use crate::messages::{
     ApprovalResponse, ClientCommand, ClientEnvelope, ControlChallengeRequest, ControlSigned, Empty,
-    InteractionInput, LeaseAcquire, LeaseRelease, MAX_KEY_NAME_BYTES, MessageKey, MessageSend,
-    ParsedCommand, ROOM_COMMAND_TYPES, RoomFrame, RoomReady, RoomResize, RoomStart, RoomStop,
-    SyncRequest,
+    HistoryPage, InteractionInput, LeaseAcquire, LeaseRelease, MAX_HISTORY_PAGE,
+    MAX_KEY_NAME_BYTES, MessageKey, MessageSend, ParsedCommand, ROOM_COMMAND_TYPES, RoomFrame,
+    RoomReady, RoomResize, RoomStart, RoomStop, SyncRequest,
 };
 
 const fn invalid(detail: &'static str) -> ProtocolError {
@@ -129,7 +129,11 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
     }
 
     let command = match env.kind.as_str() {
-        "sync.request" => ClientCommand::SyncRequest(payload::<SyncRequest>(env.payload)?),
+        "sync.request" => {
+            let p: SyncRequest = payload(env.payload)?;
+            check_opt_id(&p.history_epoch)?;
+            ClientCommand::SyncRequest(p)
+        }
         "room.list" => {
             payload::<Empty>(env.payload)?;
             ClientCommand::RoomList
@@ -158,6 +162,7 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
         "room.ready" => {
             let p: RoomReady = payload(env.payload)?;
             check_id(&p.room_id)?;
+            check_id(&p.session_id)?;
             ClientCommand::RoomReady(p)
         }
         "room.start" => {
@@ -185,6 +190,14 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
             let p: RoomResize = payload(env.payload)?;
             check_id(&p.room_id)?;
             ClientCommand::RoomResize(p)
+        }
+        "history.page" => {
+            let p: HistoryPage = payload(env.payload)?;
+            check_id(&p.room_id)?;
+            if !(1..=MAX_HISTORY_PAGE).contains(&p.limit) {
+                return Err(invalid("page limit"));
+            }
+            ClientCommand::HistoryPage(p)
         }
         "approval.response" => {
             let p: ApprovalResponse = payload(env.payload)?;
@@ -461,9 +474,18 @@ mod tests {
             parse_client_frame(&frame(base("lease.release", json!({"takeover":true})))).is_err()
         );
 
-        let p = ok("room.ready", json!({"roomId":"r-1","generation":3}));
+        let p = ok(
+            "room.ready",
+            json!({"roomId":"r-1","generation":3,"sessionId":"ses-1"}),
+        );
         assert_eq!(p.command.payload_room_id(), Some("r-1"));
         bad("room.ready", json!({"roomId":"r-1"}));
+        // S7: the session of the start is required.
+        bad("room.ready", json!({"roomId":"r-1","generation":3}));
+        bad(
+            "room.ready",
+            json!({"roomId":"r-1","generation":3,"sessionId":"s\u{1b}"}),
+        );
         ok("room.start", json!({"roomId":"r-1","resume":false}));
         bad("room.start", json!({"roomId":"r-1"}));
         bad(
@@ -487,6 +509,44 @@ mod tests {
             json!({"roomId":"r-1","interactionId":"i","text":"y"}),
         );
         assert_eq!(p.command.payload_room_id(), Some("r-1"));
+    }
+
+    /// S7: `sync.request` takes the client's epoch; `history.page` a bounded page of one room.
+    #[test]
+    fn sync_and_history_page_are_strict() {
+        let ok = |kind: &str, p: Value| parse_client_frame(&frame(base(kind, p))).unwrap();
+        let bad = |kind: &str, p: Value| parse_client_frame(&frame(base(kind, p))).unwrap_err();
+        let p = ok(
+            "sync.request",
+            json!({"afterSequence":5,"historyEpoch":"ab12"}),
+        );
+        assert_eq!(
+            p.command,
+            ClientCommand::SyncRequest(SyncRequest {
+                after_sequence: 5,
+                history_epoch: Some("ab12".into())
+            })
+        );
+        ok("sync.request", json!({"afterSequence":0}));
+        bad(
+            "sync.request",
+            json!({"afterSequence":0,"historyEpoch":"a b"}),
+        );
+        bad("sync.request", json!({"afterSequence":-1}));
+        let p = ok(
+            "history.page",
+            json!({"roomId":"r-1","beforeSeq":10,"limit":100}),
+        );
+        assert_eq!(p.command.payload_room_id(), Some("r-1"));
+        ok("history.page", json!({"roomId":"r-1","limit":1}));
+        for limit in [0, 101] {
+            bad("history.page", json!({"roomId":"r-1","limit":limit}));
+        }
+        bad("history.page", json!({"limit":5}));
+        bad(
+            "history.page",
+            json!({"roomId":"r-1","limit":5,"rooms":["x"]}),
+        );
     }
 
     #[test]

@@ -173,6 +173,11 @@ async fn phone(h: &BridgeHandle) -> Phone {
 }
 
 async fn ws(h: &BridgeHandle, p: &Phone) -> Ws {
+    ws_hello(h, p).await.0
+}
+
+/// A WebSocket and its `hello`.
+async fn ws_hello(h: &BridgeHandle, p: &Phone) -> (Ws, Value) {
     let cfg: Arc<ClientConfig> = Arc::new(
         pinned_client_config(
             &h.state().identity.server_fingerprint(),
@@ -208,7 +213,7 @@ async fn ws(h: &BridgeHandle, p: &Phone) -> Ws {
             .unwrap()
             .contains(&json!("ai.v1"))
     );
-    ws
+    (ws, hello)
 }
 
 /// The next text event (pings skipped).
@@ -1448,6 +1453,46 @@ async fn ai_commands_are_checked_on_the_websocket() {
     .await
     .unwrap();
     assert_eq!(error_for(&mut ws, "c-2").await, "proto.invalid");
+    within_shutdown(&h).await;
+}
+
+/// S7 over the real WebSocket: `hello` carries the history's sequence and epoch; `sync.request`
+/// with them answers `sync.complete` with the same; `history.page` is checked (bounds, rights).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_sync_and_history_page_on_the_websocket() {
+    let h = start().await;
+    let p = phone(&h).await;
+    let (mut ws, hello) = ws_hello(&h, &p).await;
+    let epoch = hello["payload"]["historyEpoch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(epoch.len(), 32);
+    assert!(epoch.bytes().all(|b| b.is_ascii_hexdigit()));
+    let seq = hello["payload"]["sequence"].as_u64().unwrap();
+    let c = send(
+        &mut ws,
+        "sync.request",
+        json!({"afterSequence": seq, "historyEpoch": epoch}),
+    )
+    .await;
+    let done = expect(&mut ws, "sync.complete").await;
+    assert_eq!(done["clientRequestId"], c.as_str());
+    assert_eq!(done["payload"]["sequence"], seq);
+    assert_eq!(done["payload"]["historyEpoch"], epoch.as_str());
+    let room = "room-0123456789abcdef0123456789abcdef";
+    let c = send(
+        &mut ws,
+        "history.page",
+        json!({"roomId": room, "limit": 10}),
+    )
+    .await;
+    assert_eq!(error_for(&mut ws, &c).await, "perm.denied");
+    // Refused by the parser (no `clientRequestId` in the answer).
+    send(&mut ws, "history.page", json!({"roomId": room, "limit": 0})).await;
+    let e = next(&mut ws).await;
+    assert_eq!(e["type"], "error");
+    assert_eq!(e["payload"]["code"], "proto.invalid");
     within_shutdown(&h).await;
 }
 

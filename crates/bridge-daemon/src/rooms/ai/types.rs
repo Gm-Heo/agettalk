@@ -54,6 +54,9 @@ pub enum FailReason {
     /// The device that queued it lost the lease before it was written (takeover, release,
     /// revocation, expiry, offline grace). Never written for another holder.
     LeaseLost,
+    /// The conversation history could not record the room's events (S7, design §5.2 fail
+    /// closed): input is locked until the next start, and nothing waiting is written.
+    HistoryUnavailable,
 }
 
 impl FailReason {
@@ -63,6 +66,7 @@ impl FailReason {
             FailReason::EmergencyLocked => "emergency",
             FailReason::InputBlocked => "input_blocked",
             FailReason::LeaseLost => "lease_lost",
+            FailReason::HistoryUnavailable => "history_unavailable",
         }
     }
 }
@@ -154,8 +158,21 @@ pub enum AiEvent {
         room_id: String,
         phase: Phase,
         generation: u32,
+        /// The start this state belongs to (new for every start); `None` before the first start
+        /// after a Bridge restart (`interrupted`).
+        session_id: Option<String>,
         input_locked: bool,
         lease: Option<LeaseView>,
+    },
+    /// `message.send` was queued (S7). Only with [`super::AiDeps::recorded_input`]; it comes
+    /// right before the message's `queued`. `text` is `None` for a `secret`: its text never
+    /// leaves the queue item (AI-D6).
+    MessageUser {
+        room_id: String,
+        message_id: String,
+        device_id: String,
+        client_request_id: String,
+        text: Option<String>,
     },
     MessageDelivery {
         room_id: String,
@@ -171,6 +188,7 @@ pub enum AiEvent {
     SessionEnded {
         room_id: String,
         generation: u32,
+        session_id: Option<String>,
         exit_code: Option<u32>,
         reason: EndReason,
     },

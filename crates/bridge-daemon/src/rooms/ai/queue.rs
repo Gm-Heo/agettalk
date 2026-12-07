@@ -113,6 +113,18 @@ impl InputQueue {
         Ok(())
     }
 
+    /// The item [`Self::pop`] would take.
+    pub fn front(&self) -> Option<&InputItem> {
+        self.items.front()
+    }
+
+    /// Whether a message with this id is waiting.
+    pub fn has_message(&self, id: &str) -> bool {
+        self.items
+            .iter()
+            .any(|i| matches!(i, InputItem::UserText { message_id, .. } if message_id == id))
+    }
+
     pub fn pop(&mut self) -> Option<InputItem> {
         let item = self.items.pop_front()?;
         self.bytes -= item.cost();

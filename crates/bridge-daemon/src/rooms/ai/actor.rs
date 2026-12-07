@@ -148,6 +148,11 @@ pub struct AiDeps {
     pub persist: Arc<dyn RoomPersist>,
     pub limits: Arc<Mutex<AiLimits>>,
     pub env: EnvLookup,
+    /// S7 (design §6.3 crash boundary): every `message.send` emits [`AiEvent::MessageUser`]
+    /// before its `queued`, and is written to the child only after the daemon recorded both
+    /// ([`AiRoomHandle::input_recorded`]). If they can't be recorded, nothing is written
+    /// ([`AiRoomHandle::history_failed`]). Off: no `MessageUser`, nothing waits (the core alone).
+    pub recorded_input: bool,
 }
 
 /// The room table and the Bridge-wide flags.
@@ -220,6 +225,14 @@ pub(super) enum Msg {
 pub(super) struct Shared {
     pub(super) phase: Phase,
     pub(super) generation: u32,
+    /// New, random, for every start (`room.state.sessionId`, `room.ready`); `None` before the
+    /// first start after a Bridge restart.
+    pub(super) session_id: Option<String>,
+    /// The history could not record the room's events (S7): no input until the next start.
+    pub(super) history_blocked: bool,
+    /// Messages whose `message.user` and `queued` are recorded: they may be written
+    /// ([`AiDeps::recorded_input`]). Only ids still in the queue are kept.
+    pub(super) recorded: BTreeSet<String>,
     /// The device that started the current generation (its process counts against it).
     pub(super) started_by: String,
     pub(super) shell: bool,
@@ -248,10 +261,18 @@ pub(super) struct Shared {
 }
 
 impl Shared {
-    pub(super) fn new(phase: Phase, generation: u32, started_by: &str) -> Self {
+    pub(super) fn new(
+        phase: Phase,
+        generation: u32,
+        session_id: Option<String>,
+        started_by: &str,
+    ) -> Self {
         Self {
             phase,
             generation,
+            session_id,
+            history_blocked: false,
+            recorded: BTreeSet::new(),
             started_by: started_by.to_owned(),
             shell: false,
             blocked: false,
@@ -275,7 +296,18 @@ impl Shared {
     }
 
     pub(super) fn input_locked(&self) -> bool {
-        self.phase != Phase::Active || self.blocked || self.emergency
+        self.phase != Phase::Active || self.blocked || self.emergency || self.history_blocked
+    }
+
+    /// Whether the next item may be taken off the queue: a message waits until it is recorded
+    /// ([`AiDeps::recorded_input`]), and holds up what came after it (arrival order).
+    fn head_ready(&self, recorded_input: bool) -> bool {
+        match self.queue.front() {
+            Some(InputItem::UserText { message_id, .. }) if recorded_input => {
+                self.recorded.contains(message_id)
+            }
+            _ => true,
+        }
     }
 
     fn wake(&self) {
@@ -389,6 +421,7 @@ impl RoomCore {
             room_id: self.room_id.clone(),
             phase: s.phase,
             generation: s.generation,
+            session_id: s.session_id.clone(),
             input_locked: s.input_locked(),
             lease,
         }
@@ -492,6 +525,19 @@ impl AiRoomHandle {
     pub fn generation(&self) -> u32 {
         self.0.lock().generation
     }
+    /// The current start's session (`room.state.sessionId`); `None` before the first start after
+    /// a Bridge restart.
+    pub fn session_id(&self) -> Option<String> {
+        self.0.lock().session_id.clone()
+    }
+    /// Events emitted and not yet taken off the room's channel (a shutdown's flush, S7).
+    pub fn queued_events(&self) -> usize {
+        self.0.events.max_capacity() - self.0.events.capacity()
+    }
+    /// The history could not record the room's events: input is locked until the next start.
+    pub fn history_blocked(&self) -> bool {
+        self.0.lock().history_blocked
+    }
     pub fn input_locked(&self) -> bool {
         self.0.lock().input_locked()
     }
@@ -548,13 +594,31 @@ impl AiRoomHandle {
         }
     }
 
-    fn enqueue(&self, device: &str, item: InputItem) -> Result<(), AiError> {
+    fn enqueue(&self, device: &str, item: InputItem, crid: Option<&str>) -> Result<(), AiError> {
         debug_assert_eq!(item.device_id(), device);
         let now = self.0.now();
         let mut s = self.0.lock();
         let held = self.check_write(&mut s, device, now)?;
         let queued = delivery_event(&self.0.room_id, &item, DeliveryState::Queued);
+        // `message.user` right before its `queued`, in the same step: one sequence orders both
+        // (S7). A secret's text stays in the item.
+        let user = match &item {
+            InputItem::UserText {
+                message_id,
+                text,
+                secret,
+                ..
+            } if self.0.deps.recorded_input => Some(AiEvent::MessageUser {
+                room_id: self.0.room_id.clone(),
+                message_id: message_id.clone(),
+                device_id: device.to_owned(),
+                client_request_id: crid.unwrap_or_default().to_owned(),
+                text: (!*secret).then(|| text.clone()),
+            }),
+            _ => None,
+        };
         s.queue.push(item)?;
+        s.pending.extend(user);
         // Taken or renewed only by an accepted command.
         s.lease.touch(device, now);
         s.state_dirty |= !held;
@@ -571,6 +635,18 @@ impl AiRoomHandle {
         &self,
         device: &str,
         message_id: &str,
+        text: &str,
+        secret: bool,
+    ) -> Result<(), AiError> {
+        self.send_message(device, message_id, None, text, secret)
+    }
+
+    /// [`Self::send_text`] with the `clientRequestId` that `message.user` echoes (S7).
+    pub fn send_message(
+        &self,
+        device: &str,
+        message_id: &str,
+        crid: Option<&str>,
         text: &str,
         secret: bool,
     ) -> Result<(), AiError> {
@@ -591,6 +667,7 @@ impl AiRoomHandle {
                 text: text.to_owned(),
                 secret,
             },
+            crid,
         )
     }
 
@@ -603,6 +680,7 @@ impl AiRoomHandle {
                 device_id: device.to_owned(),
                 name: name.into(),
             },
+            None,
         )
     }
 
@@ -626,6 +704,7 @@ impl AiRoomHandle {
                 request_id: request_id.to_owned(),
                 bytes,
             },
+            None,
         )
     }
 
@@ -704,18 +783,59 @@ impl AiRoomHandle {
         released
     }
 
-    /// `room.ready{generation}` (`readiness: user_confirm`).
+    /// `room.ready{generation}` (`readiness: user_confirm`) of the core alone. The daemon uses
+    /// [`Self::confirm_ready_session`].
     pub fn confirm_ready(&self, generation: u32) -> Result<(), AiError> {
+        let session = self.session_id();
+        self.confirm_ready_session(generation, session.as_deref().unwrap_or_default())
+    }
+
+    /// `room.ready{generation, sessionId}`: both must be those of the start that is waiting
+    /// (S7). A `ready` for an earlier start (also one from before a Bridge restart, whose
+    /// generation may be the same again) never confirms this one.
+    pub fn confirm_ready_session(&self, generation: u32, session_id: &str) -> Result<(), AiError> {
         let mut s = self.0.lock();
         if s.phase != Phase::AwaitingReady {
             return Err(AiError::IllegalState);
         }
-        if s.generation != generation {
+        if s.generation != generation || s.session_id.as_deref() != Some(session_id) {
             return Err(AiError::Invalid);
         }
         s.ready = Some(generation);
         s.wake();
         Ok(())
+    }
+
+    /// The daemon recorded this message's `message.user` and `queued` (S7): it may be written.
+    /// A message that is no longer waiting is ignored.
+    pub fn input_recorded(&self, message_id: &str) {
+        let mut s = self.0.lock();
+        if s.queue.has_message(message_id) {
+            // Ids of items that failed meanwhile go: the set stays within the queue's bound.
+            let Shared {
+                queue, recorded, ..
+            } = &mut *s;
+            recorded.retain(|id| queue.has_message(id));
+            recorded.insert(message_id.to_owned());
+            s.wake();
+        }
+    }
+
+    /// The history could not record one of the room's events (S7, design §5.2 fail closed):
+    /// input is locked until the next start and what waits fails (`history_unavailable`); the
+    /// process keeps running (unlike `consumer_stalled`). True the first time (until a start).
+    pub fn history_failed(&self) -> bool {
+        let mut s = self.0.lock();
+        if s.history_blocked {
+            return false;
+        }
+        s.history_blocked = true;
+        let room_id = self.0.room_id.clone();
+        s.fail_queue(&room_id, FailReason::HistoryUnavailable);
+        s.recorded.clear();
+        s.state_dirty = true;
+        s.wake();
+        true
     }
 
     /// `room.stop`: end the process (a start in progress fails, `room.closed`).
@@ -1297,8 +1417,15 @@ impl Actor {
             {
                 self.block(&mut s, &mut out);
             }
-            let next = if self.in_flight.is_none() && !s.input_locked() {
-                s.queue.pop()
+            let next = if self.in_flight.is_none()
+                && !s.input_locked()
+                && s.head_ready(core.deps.recorded_input)
+            {
+                let item = s.queue.pop();
+                if let Some(InputItem::UserText { message_id, .. }) = &item {
+                    s.recorded.remove(message_id);
+                }
+                item
             } else {
                 None
             };
@@ -1533,6 +1660,7 @@ impl Actor {
             out.push(AiEvent::SessionEnded {
                 room_id: self.core.room_id.clone(),
                 generation: self.generation,
+                session_id: s.session_id.clone(),
                 exit_code: (reason == EndReason::Exited).then_some(code),
                 reason,
             });

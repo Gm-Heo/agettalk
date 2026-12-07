@@ -274,6 +274,7 @@ fn rig_with(profiles: Arc<dyn ProfileSource>, fake: Arc<FakeProfiles>) -> Rig {
         persist: persist.clone(),
         limits: limits.clone(),
         env: Arc::new(|_: &str| None),
+        recorded_input: false,
     });
     Rig {
         rooms,
@@ -935,6 +936,7 @@ async fn the_end_of_the_child_locks_input_and_fails_what_waits() {
         AiEvent::SessionEnded {
             room_id: "r".into(),
             generation: 1,
+            session_id: l.h.session_id(),
             exit_code: Some(0),
             reason: EndReason::Exited
         }
@@ -1072,6 +1074,7 @@ async fn a_profile_change_ends_its_sessions() {
         AiEvent::SessionEnded {
             room_id: "r".into(),
             generation: 1,
+            session_id: l.h.session_id(),
             exit_code: None,
             reason: EndReason::Identity
         }
@@ -1245,13 +1248,16 @@ async fn an_interrupted_room_starts_only_when_asked() {
     let r = rig(Readiness::FirstOutput);
     let (h, mut rx) = r
         .rooms
-        .register_interrupted(AiRoomRecord {
-            room_id: "r".into(),
-            name: "n".into(),
-            profile_id: PROFILE.into(),
-            cwd_index: 0,
-            created_by: "a".into(),
-        })
+        .register_interrupted(
+            AiRoomRecord {
+                room_id: "r".into(),
+                name: "n".into(),
+                profile_id: PROFILE.into(),
+                cwd_index: 0,
+                created_by: "a".into(),
+            },
+            0,
+        )
         .unwrap();
     assert_eq!(h.phase(), Phase::Interrupted);
     assert!(h.input_locked());
@@ -1489,13 +1495,16 @@ async fn no_restart_during_the_emergency_lock() {
     ));
     let (h, _rx) = r
         .rooms
-        .register_interrupted(AiRoomRecord {
-            room_id: "i".into(),
-            name: "n".into(),
-            profile_id: PROFILE.into(),
-            cwd_index: 0,
-            created_by: "a".into(),
-        })
+        .register_interrupted(
+            AiRoomRecord {
+                room_id: "i".into(),
+                name: "n".into(),
+                profile_id: PROFILE.into(),
+                cwd_index: 0,
+                created_by: "a".into(),
+            },
+            0,
+        )
         .unwrap();
     assert!(h.emergency());
     assert!(matches!(
@@ -1642,6 +1651,7 @@ async fn shutdown_waits_and_dropping_the_rooms_ends_the_processes() {
         persist: r.persist.clone(),
         limits: r.limits.clone(),
         env: Arc::new(|_: &str| None),
+        recorded_input: false,
     });
     let st = other.create_ai_room(req("x", "a")).unwrap();
     let mut rx = st.events;
@@ -1730,13 +1740,16 @@ async fn a_failed_first_start_removes_only_its_own_table_entry() {
     let old = r.rooms.remove_room("r").unwrap();
     let (fresh, _rx) = r
         .rooms
-        .register_interrupted(AiRoomRecord {
-            room_id: "r".into(),
-            name: "n".into(),
-            profile_id: PROFILE.into(),
-            cwd_index: 0,
-            created_by: "a".into(),
-        })
+        .register_interrupted(
+            AiRoomRecord {
+                room_id: "r".into(),
+                name: "n".into(),
+                profile_id: PROFILE.into(),
+                cwd_index: 0,
+                created_by: "a".into(),
+            },
+            0,
+        )
         .unwrap();
     go.send(()).unwrap();
     assert_eq!(outcome(st.done).await.unwrap_err().code, FailCode::ExecCwd);
@@ -1871,4 +1884,117 @@ async fn an_actor_that_panics_ends_its_process_and_gives_its_slot_back() {
     assert!(l.h.input_locked());
     assert!(r.rooms.get("r").is_some());
     assert!(l.term.written().is_empty());
+}
+
+// ------------------------------------------------------------------------- S7 (history gate)
+
+fn rig_recorded(readiness: Readiness) -> Rig {
+    let fake = Arc::new(FakeProfiles(Mutex::new(Ok(profile(readiness)))));
+    let mut r = rig_with(fake.clone(), fake.clone());
+    r.rooms.on_bridge_shutdown();
+    r.rooms = AiRooms::new(AiDeps {
+        clock: r.clock.clone(),
+        launcher: Arc::new(FakeLauncher(r.launch.clone())),
+        profiles: fake,
+        persist: r.persist.clone(),
+        limits: r.limits.clone(),
+        env: Arc::new(|_: &str| None),
+        recorded_input: true,
+    });
+    r
+}
+
+/// S7: `room.ready` must name the session of the start; `message.user` comes right before its
+/// `queued` (a secret's without text); nothing is written (nor what waits behind it) until the
+/// daemon recorded it; `history_failed` fails what waits (`history_unavailable`), locks input
+/// once and keeps the process.
+#[tokio::test]
+async fn a_message_is_written_only_once_recorded() {
+    let r = rig_recorded(Readiness::UserConfirm);
+    let st = r.rooms.create_ai_room(req("r", "a")).unwrap();
+    let mut rx = st.events;
+    let waiting = next_where(&mut rx, phase_is(Phase::AwaitingReady)).await;
+    let AiEvent::RoomState {
+        session_id: Some(ses),
+        ..
+    } = waiting
+    else {
+        panic!("{waiting:?}")
+    };
+    assert_eq!(st.handle.session_id().as_deref(), Some(ses.as_str()));
+    assert_eq!(
+        st.handle.confirm_ready_session(1, "ses-other"),
+        Err(AiError::Invalid)
+    );
+    assert_eq!(
+        st.handle.confirm_ready_session(2, &ses),
+        Err(AiError::Invalid)
+    );
+    st.handle.confirm_ready_session(1, &ses).unwrap();
+    outcome(st.done).await.unwrap();
+    next_where(&mut rx, phase_is(Phase::Active)).await;
+    let (h, term) = (st.handle, r.launch.last());
+
+    h.send_message("a", "m1", Some("c-1"), "one", false)
+        .unwrap();
+    h.send_key("a", "enter").unwrap();
+    let user = next_where(&mut rx, |e| matches!(e, AiEvent::MessageUser { .. })).await;
+    assert_eq!(
+        user,
+        AiEvent::MessageUser {
+            room_id: "r".into(),
+            message_id: "m1".into(),
+            device_id: "a".into(),
+            client_request_id: "c-1".into(),
+            text: Some("one".into()),
+        }
+    );
+    let queued = tokio::time::timeout(T, rx.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        queued,
+        AiEvent::MessageDelivery {
+            room_id: "r".into(),
+            message_id: "m1".into(),
+            state: DeliveryState::Queued,
+        }
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    h.poke();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(term.written().is_empty(), "written before it was recorded");
+    h.input_recorded("m-unknown");
+    h.input_recorded("m1");
+    let sent = next_where(&mut rx, delivery_of("m1")).await;
+    assert!(matches!(
+        sent,
+        AiEvent::MessageDelivery {
+            state: DeliveryState::Sent,
+            ..
+        }
+    ));
+    eventually(|| term.written().len() == 2).await;
+
+    h.send_message("a", "m2", None, "pw", true).unwrap();
+    let user = next_where(&mut rx, |e| matches!(e, AiEvent::MessageUser { .. })).await;
+    assert!(matches!(user, AiEvent::MessageUser { text: None, .. }));
+    assert!(!format!("{user:?}").contains("pw"));
+    assert!(h.history_failed());
+    assert!(!h.history_failed());
+    let m2 = next_where(&mut rx, delivery_of("m2")).await;
+    assert!(matches!(
+        m2,
+        AiEvent::MessageDelivery {
+            state: DeliveryState::Failed(FailReason::HistoryUnavailable),
+            ..
+        }
+    ));
+    assert_eq!(
+        FailReason::HistoryUnavailable.as_str(),
+        "history_unavailable"
+    );
+    assert!(h.input_locked() && h.history_blocked());
+    assert_eq!(h.phase(), Phase::Active);
+    assert_eq!(term.kills(), 0);
+    assert_eq!(h.text("a", "m3", "x"), Err(AiError::InputLocked));
+    assert_eq!(term.written().len(), 2);
 }

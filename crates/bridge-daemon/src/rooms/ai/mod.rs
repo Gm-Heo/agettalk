@@ -28,8 +28,12 @@
 //! [`AiRooms::on_bridge_shutdown`] and [`AiRooms::shutdown_and_wait`] (also run, without the
 //! wait, when the rooms are dropped).
 //!
-//! Not here: the store and audit (S6b), history and sequence numbers (S7), output assembly (S8),
-//! approvals (S9).
+//! Not here: the store and audit (S6b), history and sequence numbers (S7, `rooms/live/ai_rooms/
+//! seq.rs`), output assembly (S8), approvals (S9). What S7 needs of the core: a session ID per
+//! start (`room.ready` must name it), the generation to count on from after a restart
+//! ([`AiRooms::register_interrupted`]), and with [`AiDeps::recorded_input`] a message waits in
+//! the queue until the daemon recorded it ([`AiRoomHandle::input_recorded`]); if it can't,
+//! input locks ([`AiRoomHandle::history_failed`]).
 
 mod actor;
 mod launch;
@@ -76,6 +80,12 @@ use limits::{PendingRoom, ProcessSlot};
 
 /// Events buffered per room between its actor and the daemon.
 pub const EVENT_CAPACITY: usize = 64;
+
+/// A new session ID for one start (`room.state.sessionId`, `room.ready`; S7). Random, so a
+/// `ready` from before a Bridge restart never matches a later start of the same generation.
+fn new_session_id() -> String {
+    format!("ses-{}", uuid::Uuid::new_v4().simple())
+}
 
 /// `room.create` as the caller checked it (device permission `room.create`, protocol fields).
 #[derive(Debug, Clone)]
@@ -194,7 +204,7 @@ impl AiRooms {
             .map_err(|c| CreateFailed::new(Stage::Validating, c))?;
 
         let (tx, events) = mpsc::channel(EVENT_CAPACITY);
-        let mut shared = Shared::new(Phase::Validating, 1, &req.device_id);
+        let mut shared = Shared::new(Phase::Validating, 1, Some(new_session_id()), &req.device_id);
         shared.shell = p.spec.class == ExecClass::Shell;
         let core = Arc::new(RoomCore {
             room_id: req.room_id.clone(),
@@ -292,10 +302,13 @@ impl AiRooms {
                 return Err(StartRefused::Room(AiError::Revoked));
             }
             s.generation += 1;
+            s.session_id = Some(new_session_id());
             s.phase = Phase::Validating;
             s.started_by = device_id.to_owned();
             s.shell = p.spec.class == ExecClass::Shell;
             s.blocked = false;
+            s.history_blocked = false;
+            s.recorded.clear();
             s.ready = None;
             s.cancel = None;
             s.end_reason = None;
@@ -329,9 +342,12 @@ impl AiRooms {
     }
 
     /// A stored AI room loaded after a Bridge restart (S6b): `interrupted`, nothing runs.
+    /// `generation` is the last one the history recorded for the room (S7; 0 when none), so the
+    /// next start counts on from it.
     pub fn register_interrupted(
         &self,
         record: AiRoomRecord,
+        generation: u32,
     ) -> Result<(AiRoomHandle, mpsc::Receiver<AiEvent>), AiError> {
         let (tx, events) = mpsc::channel(EVENT_CAPACITY);
         let core = Arc::new(RoomCore {
@@ -340,7 +356,12 @@ impl AiRooms {
             profile_id: record.profile_id,
             cwd_index: record.cwd_index,
             created_by: record.created_by.clone(),
-            shared: Mutex::new(Shared::new(Phase::Interrupted, 0, &record.created_by)),
+            shared: Mutex::new(Shared::new(
+                Phase::Interrupted,
+                generation,
+                None,
+                &record.created_by,
+            )),
             events: tx,
             deps: self.deps.clone(),
             hub: Arc::downgrade(&self.hub),

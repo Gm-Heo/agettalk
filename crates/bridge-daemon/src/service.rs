@@ -211,6 +211,8 @@ enum Outcome {
     /// Answered later through the room events (or not at all).
     None,
     Reply(ServerEvent),
+    /// AI rooms (S7): a replay or a history page, sent before anything else.
+    Stream(crate::rooms::live::ai_rooms::AiStream),
     Close(u16, &'static str),
 }
 
@@ -347,19 +349,6 @@ async fn ws_session(
                 .await;
         }
     };
-    let hello = event(
-        "hello",
-        None,
-        json!({
-            "deviceId": rec.device_id,
-            "bridgeId": state.identity.bridge_id,
-            "protocolVersion": PROTOCOL_VERSION,
-            "sequence": state.sequence.load(std::sync::atomic::Ordering::SeqCst),
-            "permissions": rec.permissions,
-            // PROTOCOL §10.1: the SSH/DB room protocol is served; §11.1: `ai.v1` with AI rooms.
-            "capabilities": capabilities(state),
-        }),
-    );
     // Room events for this device (outputs, results, challenges, session ends). Registered
     // before the hello, so nothing sent after it is missed; dropped with the session.
     let (_room_guard, mut room_events) = match state.live.get() {
@@ -369,6 +358,23 @@ async fn ws_session(
         }
         None => (None, tokio::sync::mpsc::channel(1).1),
     };
+    // AI rooms (PROTOCOL 11.4): the history's last committed sequence and its epoch, read after
+    // the registration: every event after it reaches this WebSocket live.
+    let (sequence, history_epoch) = mark(state);
+    let hello = event(
+        "hello",
+        None,
+        json!({
+            "deviceId": rec.device_id,
+            "bridgeId": state.identity.bridge_id,
+            "protocolVersion": PROTOCOL_VERSION,
+            "sequence": sequence,
+            "historyEpoch": history_epoch,
+            "permissions": rec.permissions,
+            // PROTOCOL §10.1: the SSH/DB room protocol is served; §11.1: `ai.v1` with AI rooms.
+            "capabilities": capabilities(state),
+        }),
+    );
     if !socket.send_event(&hello).await {
         return;
     }
@@ -378,6 +384,9 @@ async fn ws_session(
     // drops `guard` (per-device WS slot) and the listener permit.
     let idle_limit = state.config.ws_idle_timeout;
     let mut last_seen = tokio::time::Instant::now();
+    // AI rooms (S7): the `sequence` of the last `sync.complete`. Live events up to it were in
+    // that replay (or its snapshots) and are not sent again.
+    let mut watermark: Option<u64> = None;
     loop {
         tokio::select! {
             _ = tick.tick() => {
@@ -398,6 +407,9 @@ async fn ws_session(
                 }
             }
             Some(ev) = room_events.recv() => {
+                if covered(watermark, &ev) {
+                    continue;
+                }
                 // The cut is checked again by `send`.
                 if !socket.send_event(&ev).await {
                     return;
@@ -433,6 +445,18 @@ async fn ws_session(
                                 }
                             }
                             Outcome::Close(code, reason) => return socket.close(code, reason).await,
+                            // Before anything else (live events wait in their queue; one that
+                            // does not fit becomes a `sync.gap`). `ws_loop` still races cuts.
+                            Outcome::Stream(mut stream) => {
+                                while let Some(ev) = stream.events.recv().await {
+                                    if ev.kind == "sync.complete" {
+                                        watermark = ev.payload["sequence"].as_u64().max(watermark);
+                                    }
+                                    if !socket.send_event(&ev).await {
+                                        return;
+                                    }
+                                }
+                            }
                         }
                     }
                     Message::Binary(_) => {
@@ -502,6 +526,15 @@ fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -
     {
         DedupeOutcome::Fresh => {}
         DedupeOutcome::Duplicate => {
+            // PROTOCOL §11.1: a repeated `message.send` gets the message it already made.
+            if matches!(cmd.command, ClientCommand::MessageSend(_))
+                && let Some(ev) = state
+                    .live
+                    .get()
+                    .and_then(|live| live.ai_duplicate(&rec, &crid_val))
+            {
+                return Outcome::Reply(ev);
+            }
             return Outcome::Reply(error_event(
                 ErrorCode::ProtoDuplicate,
                 "duplicate clientRequestId",
@@ -530,6 +563,36 @@ fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -
                 None => Outcome::None,
             }
         }
+        // AI rooms (PROTOCOL §11.4): replay from the history; without them, as before.
+        ClientCommand::SyncRequest(req)
+            if state.live.get().is_some_and(|l| l.ai.get().is_some()) =>
+        {
+            match state
+                .live
+                .get()
+                .and_then(|live| live.ai_sync(&rec, req, &crid_val))
+            {
+                Some(stream) => Outcome::Stream(stream),
+                None => Outcome::Reply(error_event(
+                    ErrorCode::ProtoNotImplemented,
+                    "not enabled",
+                    crid,
+                )),
+            }
+        }
+        ClientCommand::HistoryPage(req) => match state.live.get() {
+            Some(live) => {
+                match live.ai_history_page(&rec, bytes, req, cmd.room_id.as_deref(), &crid_val) {
+                    Ok(stream) => Outcome::Stream(stream),
+                    Err(ev) => Outcome::Reply(*ev),
+                }
+            }
+            None => Outcome::Reply(error_event(
+                ErrorCode::ProtoNotImplemented,
+                "not enabled in this build",
+                crid,
+            )),
+        },
         ClientCommand::RoomList => match state.live.get() {
             Some(live) => Outcome::Reply(live.room_list(&rec, &crid_val)),
             None => Outcome::Reply(event("room.list.result", crid, json!({"rooms": []}))),
@@ -557,6 +620,32 @@ fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -
             }))
         }
         _ => Outcome::Reply(dispatch(state, &rec, cmd, now)),
+    }
+}
+
+/// `hello {sequence, historyEpoch}`: with AI rooms, the history's (PROTOCOL §11.4).
+fn mark(state: &BridgeState) -> (u64, Option<String>) {
+    state
+        .live
+        .get()
+        .and_then(|live| live.ai_history_mark())
+        .unwrap_or_else(|| {
+            (
+                state.sequence.load(std::sync::atomic::Ordering::SeqCst),
+                None,
+            )
+        })
+}
+
+/// Already sent by the last replay (AI rooms, S7): an event, or a `sync.gap`, whose sequence is
+/// not above the watermark.
+fn covered(watermark: Option<u64>, ev: &ServerEvent) -> bool {
+    let Some(w) = watermark else {
+        return false;
+    };
+    match ev.sequence {
+        Some(s) => s <= w,
+        None => ev.kind == "sync.gap" && ev.payload["toSequence"].as_u64().is_some_and(|t| t <= w),
     }
 }
 
@@ -590,6 +679,12 @@ fn dispatch(
             "sync.complete",
             crid,
             json!({"sequence": state.sequence.load(std::sync::atomic::Ordering::SeqCst)}),
+        ),
+        // Handled in `handle_text` (AI rooms).
+        ClientCommand::HistoryPage(_) => error_event(
+            ErrorCode::ProtoNotImplemented,
+            "not enabled in this build",
+            crid,
         ),
         // Handled in `handle_text` (room service).
         ClientCommand::RoomList | ClientCommand::Room(_) => error_event(
@@ -637,5 +732,34 @@ fn dispatch(
             "not enabled in this build",
             crid,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// S7: after `sync.complete{sequence: W}`, live AI events up to W (and gaps that end by W)
+    /// were in the replay; later ones, and events without a sequence, still go out.
+    #[test]
+    fn the_watermark_drops_only_what_the_replay_had() {
+        let at = |seq: Option<u64>| ServerEvent {
+            sequence: seq,
+            ..event("message.delivery", None, json!({}))
+        };
+        let gap = |to: u64| {
+            event(
+                "sync.gap",
+                None,
+                json!({"fromSequence": 1, "toSequence": to}),
+            )
+        };
+        assert!(!covered(None, &at(Some(1))));
+        assert!(covered(Some(5), &at(Some(5))));
+        assert!(covered(Some(5), &at(Some(2))));
+        assert!(!covered(Some(5), &at(Some(6))));
+        assert!(!covered(Some(5), &at(None)));
+        assert!(covered(Some(5), &gap(5)));
+        assert!(!covered(Some(5), &gap(6)));
     }
 }

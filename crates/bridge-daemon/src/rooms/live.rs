@@ -184,6 +184,7 @@ pub(crate) trait Backend: Send + Sync {
 
 /// AI rooms on the service WebSocket (slice S6b). A child module: it uses the outbox, the limits
 /// and the backend of [`Live`].
+pub(crate) mod ai_log;
 pub(crate) mod ai_rooms;
 #[cfg(test)]
 mod ai_tests;
@@ -351,6 +352,10 @@ struct OutboxState {
     /// What a device missed while it had no WebSocket (or one that closed): handed to its next
     /// WebSocket when it registers.
     device_gaps: HashMap<String, Vec<Gap>>,
+    /// Per WebSocket: the AI history events (`sequence` from, to) it did not take (S7). It is
+    /// told `sync.gap` before its next AI event, or by the ticker, and catches up with
+    /// `sync.request`.
+    ai_gaps: HashMap<u64, (u64, u64)>,
 }
 
 impl OutboxState {
@@ -490,6 +495,7 @@ impl Drop for OutboxGuard {
                 for gap in g.socket_gaps.remove(&self.id).unwrap_or_default() {
                     g.lost(&self.device, None, gap);
                 }
+                g.ai_gaps.remove(&self.id);
                 // In the same step as the count, so a quick reconnect can't be overtaken.
                 // Order: outbox, then the AI rooms (never the other way).
                 if empty && let Some(ai) = live.ai.get() {
@@ -679,6 +685,57 @@ impl Outbox {
         };
         for (d, id, s) in todo {
             flush_now(&self.inner, &d, id, &s);
+        }
+    }
+
+    /// An AI room event (S7): never waits. One with a `sequence` that a WebSocket does not take
+    /// (its queue is full, or it still owes a `sync.gap`) is added to that WebSocket's gap.
+    fn try_send_ai(&self, device: &str, ev: &ServerEvent) {
+        for (id, s) in self.senders(device) {
+            if self.flush_ai_gap(id, &s) && s.try_send(ev.clone()).is_ok() {
+                continue;
+            }
+            if let Some(seq) = ev.sequence {
+                let mut g = self.lock();
+                let e = g.ai_gaps.entry(id).or_insert((seq, seq));
+                e.0 = e.0.min(seq);
+                e.1 = e.1.max(seq);
+            }
+            tracing::warn!(device = %device, kind = %ev.kind, "AI room event dropped: websocket queue full");
+        }
+    }
+
+    /// Send `id`'s AI gap, if it has one. `false`: it still has one.
+    fn flush_ai_gap(&self, id: u64, s: &mpsc::Sender<ServerEvent>) -> bool {
+        let Some(gap) = self.lock().ai_gaps.get(&id).copied() else {
+            return true;
+        };
+        let p = json!({"v": wire::EVENT_VERSION, "fromSequence": gap.0, "toSequence": gap.1});
+        if s.try_send(raw_event("sync.gap", None, p)).is_err() {
+            return false;
+        }
+        let mut g = self.lock();
+        // Grown meanwhile: the larger one is told again (twice is harmless, never less).
+        if g.ai_gaps.get(&id) == Some(&gap) {
+            g.ai_gaps.remove(&id);
+            return true;
+        }
+        false
+    }
+
+    /// AI gaps owed to a WebSocket that nothing else was sent to since.
+    fn flush_ai_gaps(&self) {
+        let todo: Vec<(u64, mpsc::Sender<ServerEvent>)> = {
+            let g = self.lock();
+            g.sockets
+                .values()
+                .flatten()
+                .filter(|(id, _)| g.ai_gaps.contains_key(id))
+                .map(|(id, s)| (*id, s.clone()))
+                .collect()
+        };
+        for (id, s) in todo {
+            self.flush_ai_gap(id, &s);
         }
     }
 }
@@ -1363,6 +1420,7 @@ impl Live {
         }
         // Gaps owed to a WebSocket that nothing else was sent to since.
         self.outbox.flush_pending();
+        self.outbox.flush_ai_gaps();
         // AI rooms deleted since (also on the PC): their process ends, they leave the table.
         if let Some(ai) = self.ai.get() {
             ai.reconcile(self);

@@ -18,7 +18,8 @@
 //! * **Rows**: `event(seq, room_id, kind, body)`; `body` is `flags || payload`, sealed with
 //!   AES-256-GCM ([`Sealer`]) and bound by its associated data to the store, `seq`, `room_id` and
 //!   `kind`. A body put in another row, swapped with another, or copied to another room or kind
-//!   fails to open: the read returns [`HistoryError::Corrupt`], it never skips the row. `meta`
+//!   fails to open: the read returns [`HistoryError::Corrupt`] ([`History::range`]: the room is
+//!   named in [`RangeFrame::damaged`] and left out), it never skips the row silently. `meta`
 //!   holds the sealed `historyEpoch` (random 128 bits), `oldestSeq` and `lastSeq`; `room_trim`
 //!   the first sequence still kept per room. Deleting rows is **not** detected (there is no root
 //!   over them): the history is never used for a permission decision.
@@ -479,6 +480,11 @@ pub struct RangeFrame {
     /// history has (it was rolled back or replaced). The frame is empty and `done`, but it is not
     /// "nothing new": the caller must answer with a snapshot instead.
     pub ahead: bool,
+    /// Rooms with a row of this frame that failed its seal ([`HistoryError::Corrupt`]). Their
+    /// events are left out of this frame and of the rest of it; the caller drops them from the
+    /// replay and answers for them with a snapshot (S4b review L3: one bad row costs its room, not
+    /// the whole call). A malformed sequence number still fails the call.
+    pub damaged: BTreeSet<String>,
 }
 
 /// Points at which tests can make a history write fail.
@@ -1312,6 +1318,38 @@ impl Db {
         Ok(Page { events, more })
     }
 
+    /// The newest `n` events of `kinds` of a room, oldest first. Walks the room's index backwards
+    /// and opens only the rows it returns.
+    fn room_tail(
+        &self,
+        room_id: &str,
+        kinds: &[&str],
+        n: usize,
+    ) -> Result<Vec<HistoryEvent>, HistoryError> {
+        let read = |e: rusqlite::Error| HistoryError::Read(DbError::from(e).to_string());
+        let mut q = self
+            .conn
+            .prepare("SELECT seq, kind, body FROM event WHERE room_id = ?1 ORDER BY seq DESC")
+            .map_err(read)?;
+        let mut rows = q.query(params![room_id]).map_err(read)?;
+        let mut events = Vec::new();
+        while events.len() < n
+            && let Some(r) = rows.next().map_err(read)?
+        {
+            let kind: String = r.get(1).map_err(read)?;
+            if !kinds.contains(&kind.as_str()) {
+                continue;
+            }
+            let seq: i64 = r.get(0).map_err(read)?;
+            let seq =
+                u64::try_from(seq).map_err(|_| HistoryError::Corrupt("bad sequence".into()))?;
+            let body: Vec<u8> = r.get(2).map_err(read)?;
+            events.push(open_event(&self.sealer, seq, room_id.into(), kind, &body)?);
+        }
+        events.reverse();
+        Ok(events)
+    }
+
     fn range(
         &self,
         after_seq: u64,
@@ -1327,6 +1365,7 @@ impl Db {
                 done: true,
                 // Not an empty answer: the client is ahead of this history.
                 ahead: after_seq > self.facts.last_seq,
+                damaged: BTreeSet::new(),
             });
         }
         let clamp = |s: u64| i64::try_from(s).unwrap_or(i64::MAX);
@@ -1345,26 +1384,39 @@ impl Db {
             ])
             .map_err(read)?;
         let (mut events, mut bytes, mut scanned_to, mut seen) = (Vec::new(), 0usize, after_seq, 0);
+        let mut damaged = BTreeSet::new();
         while let Some(r) = rows.next().map_err(read)? {
             seen += 1;
             let seq: i64 = r.get(0).map_err(read)?;
             let seq =
                 u64::try_from(seq).map_err(|_| HistoryError::Corrupt("bad sequence".into()))?;
             let room: String = r.get(1).map_err(read)?;
-            if rooms.contains(&room) {
+            if rooms.contains(&room) && !damaged.contains(&room) {
                 let kind: String = r.get(2).map_err(read)?;
                 let body: Vec<u8> = r.get(3).map_err(read)?;
-                let e = open_event(&self.sealer, seq, room, kind, &body)?;
-                if !events.is_empty() && bytes + e.frame_size() > MAX_FRAME_BYTES {
-                    return Ok(RangeFrame {
-                        events,
-                        scanned_to,
-                        done: false,
-                        ahead: false,
-                    });
+                match open_event(&self.sealer, seq, room.clone(), kind, &body) {
+                    Ok(e) => {
+                        if !events.is_empty() && bytes + e.frame_size() > MAX_FRAME_BYTES {
+                            return Ok(RangeFrame {
+                                events,
+                                scanned_to,
+                                done: false,
+                                ahead: false,
+                                damaged,
+                            });
+                        }
+                        bytes += e.frame_size();
+                        events.push(e);
+                    }
+                    // L3: one bad row costs its room, not the whole replay. The room's events
+                    // of this frame go too; the caller answers for it with a snapshot.
+                    Err(HistoryError::Corrupt(_)) => {
+                        events.retain(|e: &HistoryEvent| e.room_id != room);
+                        bytes = events.iter().map(HistoryEvent::frame_size).sum();
+                        damaged.insert(room);
+                    }
+                    Err(e) => return Err(e),
                 }
-                bytes += e.frame_size();
-                events.push(e);
             }
             scanned_to = seq;
         }
@@ -1377,6 +1429,7 @@ impl Db {
             scanned_to,
             done: scanned_to >= up_to,
             ahead: false,
+            damaged,
         })
     }
 }
@@ -1714,6 +1767,72 @@ impl History {
         }
         rx.await
             .map_err(|_| HistoryError::Unknown("the history worker stopped".into()))?
+    }
+
+    /// Store several events, **in this order**: each one is queued before the next, so their
+    /// sequence numbers follow the order of `events` (appends of other callers may fall between
+    /// them). Queued together, they share commits ([`GROUP_COMMIT_MAX`] each). One result per
+    /// event, in order; each means what [`Self::append`]'s does. A refused event (see
+    /// [`Self::append`]) is not queued and does not stop the others.
+    pub async fn append_many(&self, events: Vec<NewEvent>) -> Vec<Result<u64, HistoryError>> {
+        let mut waits = Vec::with_capacity(events.len());
+        for event in events {
+            if let Err(why) = check_event(&event) {
+                waits.push(Err(HistoryError::Refused(why)));
+                continue;
+            }
+            let (reply, rx) = oneshot::channel();
+            if self
+                .tx
+                .send(Msg::Append(Pending { event, reply }))
+                .await
+                .is_err()
+            {
+                waits.push(Err(self.not_accepted()));
+                continue;
+            }
+            waits.push(Ok(rx));
+        }
+        let mut out = Vec::with_capacity(waits.len());
+        for w in waits {
+            out.push(match w {
+                Ok(rx) => rx.await.unwrap_or_else(|_| {
+                    Err(HistoryError::Unknown("the history worker stopped".into()))
+                }),
+                Err(e) => Err(e),
+            });
+        }
+        out
+    }
+
+    /// The newest `n` (1 to [`MAX_RECENT`]) events of a room whose kind is one of `kinds`, oldest
+    /// first. For the state of a room after a restart (its last generation, its unfinished
+    /// inputs) without reading its whole history. A row that fails its seal fails the call.
+    pub async fn room_tail(
+        &self,
+        room_id: &str,
+        kinds: &[&'static str],
+        n: usize,
+    ) -> Result<Vec<HistoryEvent>, HistoryError> {
+        if !(1..=MAX_RECENT).contains(&n) {
+            return Err(HistoryError::Refused("count out of range"));
+        }
+        if !room_id_ok(room_id) {
+            return Err(HistoryError::Refused("malformed room id"));
+        }
+        let (room, kinds) = (room_id.to_string(), kinds.to_vec());
+        self.run(move |db| db.room_tail(&room, &kinds, n)).await
+    }
+
+    /// The epoch and the last committed sequence as the worker last published them (after
+    /// every request, and before the callers of an append are told). Does not wait for the
+    /// worker. `None` before the history is open.
+    pub fn progress(&self) -> Option<HistoryCheckpoint> {
+        let p = lock_progress(&self.progress);
+        Some(HistoryCheckpoint {
+            epoch: p.epoch?,
+            seq: p.last_seq,
+        })
     }
 
     /// Delete every event of a room (H3). Returns the room's new first sequence; the caller then

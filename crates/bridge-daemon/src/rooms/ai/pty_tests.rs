@@ -143,6 +143,7 @@ fn rooms(spec: ExecProfileSpec) -> (Rooms, Arc<Persist>) {
         persist: persist.clone(),
         limits: Arc::new(Mutex::new(AiLimits::new())),
         env: bridge_environment(),
+        recorded_input: false,
     });
     (Rooms(rooms), persist)
 }

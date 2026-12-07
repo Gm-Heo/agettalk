@@ -617,10 +617,92 @@ async fn tampered_rows_are_detected_on_read() {
         let (_d, h) = tampered(tamper).await;
         let e = h.page(room, None, 10).await.unwrap_err();
         assert!(matches!(e, HistoryError::Corrupt(_)), "{what}: {e:?}");
-        let e = h.range(0, 100, rooms(&[room])).await.unwrap_err();
-        assert!(matches!(e, HistoryError::Corrupt(_)), "{what}: {e:?}");
+        // L3: a replay names the room instead of failing, and leaves all of its events out.
+        let f = h.range(0, 100, rooms(&[room])).await.unwrap();
+        assert_eq!(f.damaged, BTreeSet::from([room.to_string()]), "{what}");
+        assert!(f.events.iter().all(|e| e.room_id != room), "{what}");
         h.close().await.unwrap();
     }
+}
+
+/// L3: a bad row of one room leaves the other rooms' replay whole (also in later frames).
+#[tokio::test]
+async fn a_damaged_room_does_not_fail_the_replay_of_the_others() {
+    let (_d, h) = tampered(|c| {
+        let mut b = body_of(c, 2);
+        b[20] ^= 1;
+        c.execute("UPDATE event SET body = ?1 WHERE seq = 2", [b])
+            .unwrap();
+    })
+    .await;
+    let f = h.range(0, 100, rooms(&["room-a", "room-b"])).await.unwrap();
+    assert!(f.done);
+    assert_eq!(f.damaged, BTreeSet::from(["room-a".to_string()]));
+    // Seq 1 (room-a, read before the bad row) is gone from the frame as well.
+    assert_eq!(seqs(&f.events), [4]);
+    // Asking without the damaged room: nothing is missing.
+    let f = h.range(0, 100, rooms(&["room-b"])).await.unwrap();
+    assert!(f.damaged.is_empty());
+    assert_eq!(seqs(&f.events), [4]);
+    // `room_tail` of the damaged room fails like `page`; of the other room it reads.
+    assert!(matches!(
+        h.room_tail("room-a", &["message.output"], 5).await,
+        Err(HistoryError::Corrupt(_))
+    ));
+    assert_eq!(
+        seqs(&h.room_tail("room-b", &["message.output"], 5).await.unwrap()),
+        [4]
+    );
+    h.close().await.unwrap();
+}
+
+/// `append_many` keeps the order it was given, shares commits, refuses a bad event alone, and
+/// `progress` shows the last committed sequence without asking the worker.
+#[tokio::test]
+async fn append_many_keeps_its_order_and_room_tail_filters_kinds() {
+    let d = Dir::new();
+    let (h, rep) = d.open(None).await;
+    assert_eq!(
+        h.progress(),
+        Some(HistoryCheckpoint {
+            epoch: rep.epoch,
+            seq: 0
+        })
+    );
+    let events = vec![
+        NewEvent::new("room-a", "message.user", body(1)),
+        NewEvent::new("room-a", "screen.snapshot", body(2)),
+        NewEvent::new("room-a", "message.delivery", body(3)),
+        NewEvent::new("room-b", "room.state", body(4)),
+        NewEvent::new("room-a", "room.state", body(5)),
+    ];
+    let got = h.append_many(events).await;
+    assert_eq!(got[0], Ok(1));
+    assert!(matches!(got[1], Err(HistoryError::Refused(_))));
+    assert_eq!(got[2..], [Ok(2), Ok(3), Ok(4)]);
+    assert_eq!(h.progress().unwrap().seq, 4);
+    let tail = h
+        .room_tail("room-a", &["room.state", "message.delivery"], 1)
+        .await
+        .unwrap();
+    assert_eq!(seqs(&tail), [4]);
+    assert_eq!(tail[0].body, body(5));
+    let tail = h
+        .room_tail("room-a", &["message.user", "message.delivery"], 10)
+        .await
+        .unwrap();
+    assert_eq!(seqs(&tail), [1, 2]);
+    assert!(
+        h.room_tail("room-c", &["room.state"], 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        h.room_tail("room-a", &["room.state"], 0).await,
+        Err(HistoryError::Refused(_))
+    ));
+    h.close().await.unwrap();
 }
 
 #[tokio::test]

@@ -53,6 +53,9 @@ const MAX_PAIRING_STARTS: usize = 4;
 /// a little more than an actor waits after a kill (5 s), far below the 20 s of a signal.
 const AI_SHUTDOWN_WAIT: Duration = Duration::from_secs(6);
 
+/// How often the AI rooms' history checkpoint is saved in the store when it is due (S7).
+const HISTORY_CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
+
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
     #[error(transparent)]
@@ -585,6 +588,9 @@ type InstallHook = Box<dyn FnOnce(&Arc<Ops>) + Send>;
 pub struct PreparedBridge {
     config: BridgeConfig,
     store: StoreHandle,
+    /// For `history.db` (S7): the key the store gave out and the checkpoint it holds.
+    history_key: bridge_storage::history::HistoryKey,
+    history_checkpoint: Option<bridge_storage::history::HistoryCheckpoint>,
     state: Arc<BridgeState>,
     saves: Arc<Saves>,
     first_run: bool,
@@ -639,6 +645,9 @@ struct Ops {
     state: Arc<BridgeState>,
     pairing: Arc<PairingManager>,
     store: StoreHandle,
+    /// The AI rooms' conversation history (S7), once the network started; `None` if it could not
+    /// be opened (the AI rooms then keep nothing and lock their input, fail closed).
+    history: std::sync::OnceLock<bridge_storage::history::History>,
     saves: Arc<Saves>,
     /// Orders the *disk* writes of the emergency state. An async mutex, held across the write.
     /// The in-memory lock never waits for it.
@@ -1244,6 +1253,66 @@ impl Ops {
     /// The AI rooms, once the network (and the phone-facing rooms) started.
     fn ai(&self) -> Option<&Arc<crate::rooms::live::ai_rooms::AiLive>> {
         self.state.live.get()?.ai.get()
+    }
+
+    /// Open `history.db` for the AI rooms (S7) and keep its checkpoint in the store: right away
+    /// if the open asks for it, then every so often (a task that ends with the Bridge), and at a
+    /// normal stop. If it can't be opened, the AI rooms run without a history: nothing they do
+    /// is sent or written to a child (fail closed, `history.unavailable`).
+    async fn open_history(
+        self: &Arc<Self>,
+        data_dir: Option<std::path::PathBuf>,
+        key: bridge_storage::history::HistoryKey,
+        checkpoint: Option<bridge_storage::history::HistoryCheckpoint>,
+    ) -> Arc<dyn crate::rooms::live::ai_log::EventLog> {
+        use bridge_storage::history::History;
+        let unavailable = || -> Arc<dyn crate::rooms::live::ai_log::EventLog> {
+            Arc::new(crate::rooms::live::ai_log::Unavailable)
+        };
+        let Some(dir) = data_dir else {
+            return unavailable();
+        };
+        let (history, report) = match History::open(dir, key, checkpoint).await {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::error!(error = %e, "the AI rooms' conversation history could not be opened; their input stays locked");
+                return unavailable();
+            }
+        };
+        if report.rolled_back {
+            tracing::warn!(reason = ?report.reason.as_ref().map(|r| r.code()), "the AI rooms' conversation history was older than expected; it starts a new epoch and phones resynchronize");
+        }
+        let _ = self.history.set(history.clone());
+        if report.needs_checkpoint {
+            self.save_history_checkpoint().await;
+        }
+        let weak = Arc::downgrade(self);
+        self.runtime.spawn(async move {
+            let mut every = tokio::time::interval(HISTORY_CHECKPOINT_EVERY);
+            loop {
+                every.tick().await;
+                let Some(ops) = weak.upgrade() else {
+                    return;
+                };
+                ops.save_history_checkpoint().await;
+            }
+        });
+        Arc::new(history)
+    }
+
+    /// Save the history's checkpoint in the store if it is due. "Must not go backwards" means
+    /// the store already holds a newer one: counted as saved.
+    async fn save_history_checkpoint(&self) {
+        let Some(h) = self.history.get() else {
+            return;
+        };
+        let Some(c) = h.checkpoint_due() else {
+            return;
+        };
+        match self.store.save_history_checkpoint(c).await {
+            Ok(()) | Err(StoreError::Refused(_)) => h.checkpoint_saved(c),
+            Err(e) => tracing::warn!(error = %e, "the history checkpoint was not saved"),
+        }
     }
 
     /// An execution-profile change in memory, then (S6 required (a)) every AI session of that
@@ -2083,11 +2152,29 @@ impl Ops {
         // bounded time (`AI_SHUTDOWN_WAIT`, well inside the 20 s of a signal or console close)
         // for them to be gone: last events emitted, processes reaped, slots given back.
         if let Some(ai) = self.ai().cloned() {
-            let waited =
-                tokio::task::spawn_blocking(move || ai.rooms.shutdown_and_wait(AI_SHUTDOWN_WAIT))
-                    .await;
+            let rooms = ai.clone();
+            let waited = tokio::task::spawn_blocking(move || {
+                rooms.rooms.shutdown_and_wait(AI_SHUTDOWN_WAIT)
+            })
+            .await;
             if !matches!(waited, Ok(true)) {
                 tracing::warn!("AI rooms were still ending when the store closed");
+            }
+            // Their last events (`session.ended`) recorded, then the history closed with its
+            // checkpoint in the store (S7).
+            ai.flush().await;
+        }
+        if let Some(h) = self.history.get() {
+            if let Ok(c) = h.checkpoint().await {
+                match self.store.save_history_checkpoint(c).await {
+                    Ok(()) | Err(StoreError::Refused(_)) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "the last history checkpoint was not saved")
+                    }
+                }
+            }
+            if h.close().await.is_err() {
+                tracing::error!("the history worker died before it closed");
             }
         }
         // The only way to an end that was not forced. Do not add a time limit here: this must
@@ -2456,6 +2543,8 @@ impl Bridge {
         Ok(PreparedBridge {
             config,
             store,
+            history_key: loaded.history_key,
+            history_checkpoint: loaded.history_checkpoint,
             state,
             saves,
             first_run: loaded.first_run,
@@ -2498,6 +2587,8 @@ impl PreparedBridge {
         let Self {
             config,
             store,
+            history_key,
+            history_checkpoint,
             mut state,
             saves,
             first_run,
@@ -2582,6 +2673,7 @@ impl PreparedBridge {
             "service listener started (mTLS)"
         );
         let ops = Arc::new(Ops {
+            history: std::sync::OnceLock::new(),
             saves,
             rooms,
             hooks: state.hooks.clone(),
@@ -2628,11 +2720,16 @@ impl PreparedBridge {
         // AI rooms (S6b): stored ones come back `interrupted`, none starts by itself. After the
         // line above, so that a lock or revocation from now on reaches them through the hooks;
         // a lock from before is read by `enable_ai` itself.
+        let log = ops
+            .open_history(config.data_dir.clone(), history_key, history_checkpoint)
+            .await;
         live.enable_ai(
             Arc::new(crate::rooms::ai::PtyLauncher),
             Arc::new(bridge_rooms::clock::SystemClock),
             crate::rooms::ai::bridge_environment(),
-        );
+            log,
+        )
+        .await;
         Ok(BridgeHandle { ops, owner: true })
     }
 }
