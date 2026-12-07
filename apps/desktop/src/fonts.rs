@@ -10,6 +10,13 @@
 //!
 //! If that fails, the safety texts switch to English ([`Lang::English`]) and `main` says so (a
 //! message box on Windows, standard error elsewhere).
+//!
+//! # The fixed-width font (Mono Dusk, `docs/design/ui-style.md`)
+//! Titles, states, numbers and section labels are JetBrains Mono (SIL OFL 1.1, bundled in
+//! `assets/fonts` with its licence, the same files as the phone app's). It has no Hangul: the
+//! Korean font above follows it in each fixed-width family, so Korean words in a title are drawn
+//! with the system font. [`with_mono`] adds it to any definitions, with or without the Korean
+//! font, so the English fallback has it too.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,6 +49,21 @@ const CANDIDATES: [&str; 4] = [
 ];
 
 const FONT_NAME: &str = "agettalk-korean";
+
+const MONO_REGULAR: &str = "jetbrains-mono-regular";
+const MONO_MEDIUM: &str = "jetbrains-mono-medium";
+
+/// JetBrains Mono v2.304 (SIL OFL 1.1, `assets/fonts/JetBrainsMono-OFL.txt`).
+const MONO_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+const MONO_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf");
+
+/// The family of titles, states, numbers and section labels: JetBrains Mono Medium, then the
+/// proportional fonts (the Korean one first, when there is one) for what it has no glyph for.
+pub const TITLE_FAMILY: &str = "agettalk-title";
+
+pub fn title_family() -> FontFamily {
+    FontFamily::Name(TITLE_FAMILY.into())
+}
 
 #[derive(Debug, Clone)]
 pub enum FontProblem {
@@ -97,6 +119,33 @@ pub fn definitions(bytes: Vec<u8>) -> FontDefinitions {
     defs
 }
 
+/// `defs` with JetBrains Mono: Regular first in [`FontFamily::Monospace`] (code, fingerprints),
+/// Medium first in [`TITLE_FAMILY`]. The fonts that were there stay behind it as fallbacks.
+/// Every context that draws the GUI must have these: [`TITLE_FAMILY`] is used by the theme.
+pub fn with_mono(mut defs: FontDefinitions) -> FontDefinitions {
+    defs.font_data.insert(
+        MONO_REGULAR.to_owned(),
+        Arc::new(FontData::from_static(MONO_REGULAR_TTF)),
+    );
+    defs.font_data.insert(
+        MONO_MEDIUM.to_owned(),
+        Arc::new(FontData::from_static(MONO_MEDIUM_TTF)),
+    );
+    let proportional = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    defs.families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, MONO_REGULAR.to_owned());
+    let mut title = vec![MONO_MEDIUM.to_owned()];
+    title.extend(proportional);
+    defs.families.insert(title_family(), title);
+    defs
+}
+
 /// Whether egui has a glyph for every character of [`PROBE`] with these definitions. Lays out
 /// nothing on the real context: uses a scratch one.
 pub fn covers_probe(defs: &FontDefinitions) -> bool {
@@ -129,7 +178,49 @@ pub fn load() -> Result<FontDefinitions, FontProblem> {
 
 #[cfg(test)]
 mod tests {
-    use super::{candidates, load};
+    use eframe::egui::{self, FontDefinitions, FontFamily, FontId};
+
+    use super::{MONO_MEDIUM, MONO_REGULAR, PROBE, candidates, load, title_family, with_mono};
+
+    fn ready(defs: FontDefinitions) -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(defs);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        ctx
+    }
+
+    /// The bundled font comes first for titles and code, and Hangul and the state shapes still
+    /// have glyphs there (from the Korean font behind it) wherever the Korean font is.
+    #[test]
+    fn titles_and_code_use_the_bundled_mono_font_with_a_korean_fallback() {
+        let defs = with_mono(FontDefinitions::default());
+        assert_eq!(
+            defs.families[&FontFamily::Monospace]
+                .first()
+                .map(String::as_str),
+            Some(MONO_REGULAR)
+        );
+        assert_eq!(
+            defs.families[&title_family()].first().map(String::as_str),
+            Some(MONO_MEDIUM)
+        );
+        let ctx = ready(defs);
+        let latin = "AGETTALK STATUS 0123456789 #4";
+        for family in [FontFamily::Monospace, title_family()] {
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&FontId::new(14.0, family.clone()), latin)));
+        }
+        if let Ok(korean) = load() {
+            let ctx = ready(with_mono(korean));
+            for family in [FontFamily::Monospace, title_family()] {
+                assert!(
+                    ctx.fonts_mut(|f| f.has_glyphs(&FontId::new(14.0, family.clone()), PROBE)),
+                    "{family:?} lacks glyphs for the safety texts"
+                );
+            }
+        }
+    }
 
     /// Reads the system font (never copies it). Skipped where Windows has no Korean font. Every
     /// macOS has Apple SD Gothic Neo, so there it always runs.

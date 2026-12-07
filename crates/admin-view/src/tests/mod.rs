@@ -9,6 +9,7 @@ mod exec_tests;
 mod force_tests;
 mod health_tests;
 mod lock_button_tests;
+mod look_tests;
 mod no_auto_change_tests;
 mod pairing_tests;
 mod screen_text_tests;

@@ -24,12 +24,16 @@ use admin_view::status::LockLine;
 use admin_view::text;
 use bridge_admin::transport::NothingThisTime;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Frame, Id, Key, Margin, Modifiers, Panel, Rect, RichText,
-    ScrollArea, Stroke, Ui, Vec2,
+    self, Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Margin, Modifiers, Panel, Rect,
+    RichText, ScrollArea, Shape, Stroke, Ui, Vec2,
 };
 
-use crate::fonts::Lang;
+use crate::fonts::{Lang, title_family};
+use crate::ui::grain::{self, Look};
+use crate::ui::motion::{self, MotionPrefs};
+use crate::ui::theme::Mark;
 use crate::ui::{english, theme};
+use admin_view::grain::GrainShape;
 
 /// The left menu (section 3). The first seven have Ctrl+1 to Ctrl+7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,17 +144,29 @@ impl Screen {
     fn config(self) -> bool {
         self != Screen::Network && self.config_screen().is_some()
     }
+
+    /// Screens with approvals or the buttons that open risky dialogs: they appear at once, with
+    /// no fade (`ui-style.md`: no effect that hides or hurries a confirmation).
+    pub fn calm(self) -> bool {
+        matches!(
+            self,
+            Screen::Pairing | Screen::Shutdown | Screen::HostKeys | Screen::ApprovalKeys
+        )
+    }
 }
 
 #[derive(Debug)]
 pub struct ShellState {
     pub screen: Screen,
+    /// The "움직임" switch and the system's choice (`motion`).
+    pub motion: MotionPrefs,
 }
 
 impl Default for ShellState {
     fn default() -> Self {
         ShellState {
             screen: Screen::Status,
+            motion: MotionPrefs::default(),
         }
     }
 }
@@ -209,7 +225,8 @@ pub struct ShellOutput {
 }
 
 /// Colours that never mean "safe": no green (section 7). Shapes and words carry the meaning.
-/// ■ 차단됨 is the accent (blue), as in section 7.
+/// ■ 차단됨 is the accent: blue in section 7, white (dark) or black (light) since Mono Dusk
+/// (`ui-style.md`), set apart by its ■, its words and its weight.
 fn locked_color(ui: &Ui) -> Color32 {
     theme::palette(ui).accent
 }
@@ -259,6 +276,7 @@ pub fn draw(
     if shortcut {
         on_lock();
     }
+    motion::set(ui.ctx(), state.motion.allowed());
     let before = state.screen;
     for (screen, key) in Screen::ALL.iter().zip(Screen::SHORTCUTS) {
         if ui.ctx().input_mut(|i| i.consume_key(Modifiers::CTRL, key)) {
@@ -284,13 +302,8 @@ pub fn draw(
                     Lang::Korean => text::LOCK_BUTTON,
                     Lang::English => english::LOCK_BUTTON,
                 };
-                let p = theme::palette(ui);
-                // Solid, the one accent: the most visible control of the window.
-                let button = egui::Button::new(RichText::new(label).strong().color(p.on_accent))
-                    .fill(p.accent)
-                    .stroke(Stroke::new(1.0, p.accent))
-                    .corner_radius(CornerRadius::same(theme::CONTROL_RADIUS))
-                    .min_size(Vec2::new(0.0, 40.0));
+                // Solid, the danger colour: the most visible control of the window.
+                let button = theme::lock_button(ui, label);
                 // No `add_enabled`: the lock has no disabled state.
                 let response = ui.add(button);
                 lock_response = Some(response);
@@ -303,7 +316,12 @@ pub fn draw(
                         ui.add_space(10.0);
                     }
                     let (line, color) = lock_line(ui, &status.lock, view.lang);
-                    ui.label(RichText::new(line).color(color).strong());
+                    // A state: fixed-width.
+                    ui.label(
+                        RichText::new(line)
+                            .font(FontId::new(14.0, title_family()))
+                            .color(color),
+                    );
                     if let Some(result) = lock_result(shown, view.lang) {
                         let age = vm.lock_result_age(now);
                         let old = age.is_some_and(|a| a.old);
@@ -331,23 +349,28 @@ pub fn draw(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let age = status.read_at.map(|at| now.saturating_duration_since(at));
-                let (dot, filled) = conn_dot(ui, conn);
-                theme::dot(ui, dot, filled);
+                let (dot, mark) = conn_dot(ui, conn);
+                theme::dot(ui, Id::unique("agettalk-conn-dot"), dot, mark);
                 let muted = theme::palette(ui).muted;
+                // The separators are decoration: the faintest grey.
+                let dim = theme::palette(ui).dim;
+                let sep = || RichText::new("·").small().color(dim);
                 let small = |s: &str| RichText::new(s).small().color(muted);
+                // The connection state: fixed-width.
+                let state_text = |s: &str| RichText::new(s).font(FontId::new(12.0, title_family()));
                 match view.lang {
                     Lang::Korean => {
-                        ui.label(RichText::new(text::conn_state(conn)).small());
-                        ui.label(small("·"));
+                        ui.label(state_text(text::conn_state(conn)));
+                        ui.label(sep());
                         ui.label(small(&text::freshness(status.freshness, age)));
-                        ui.label(small("·"));
+                        ui.label(sep());
                         ui.label(small(&text::channel_line(vm.channel(now).as_ref())));
                     }
                     Lang::English => {
-                        ui.label(RichText::new(english::conn_state(conn)).small());
+                        ui.label(state_text(english::conn_state(conn)));
                     }
                 }
-                ui.label(small("·"));
+                ui.label(sep());
                 let warnings = match view.lang {
                     Lang::Korean => format!("▲ 경고 {warning_count}"),
                     Lang::English => english::warnings(warning_count),
@@ -371,8 +394,9 @@ pub fn draw(
     let lock_rect = lock.as_ref().map_or(Rect::NOTHING, |r| r.rect);
 
     let banner = banner(ui, vm, view, conn, now);
-    foot(ui, view);
+    foot(ui, view, &mut state.motion);
     menu(ui, state, view, warning_count);
+    let dialog_open = vm.dialog().is_some();
 
     let frame = Frame::new()
         .fill(theme::palette(ui).bg)
@@ -394,7 +418,9 @@ pub fn draw(
                         top: 0,
                         bottom: 16,
                     })
-                    .show(ui, |ui| content(ui, state.screen, view, screens));
+                    .show(ui, |ui| {
+                        content(ui, state.screen, view, dialog_open, screens)
+                    });
             });
         ui.max_rect()
     });
@@ -426,17 +452,18 @@ fn lock_line(ui: &Ui, line: &LockLine, lang: Lang) -> (String, Color32) {
     (text, color)
 }
 
-/// The dot before the connection words: filled when connected, hollow when not known, the
-/// warning or danger colour when something is off. The words say it all the same.
-fn conn_dot(ui: &Ui, conn: ConnState) -> (Color32, bool) {
+/// The mark before the connection words: a filled dot when connected, a hollow one when not
+/// known, a warning triangle or a danger diamond when something is off. The words say it all
+/// the same.
+fn conn_dot(ui: &Ui, conn: ConnState) -> (Color32, Mark) {
     let p = theme::palette(ui);
     match conn {
-        ConnState::Connected => (p.accent, true),
-        ConnState::Starting | ConnState::DisconnectedOrStale => (p.muted, false),
+        ConnState::Connected => (p.accent, Mark::Filled),
+        ConnState::Starting | ConnState::DisconnectedOrStale => (p.muted, Mark::Hollow),
         ConnState::ShuttingDown | ConnState::VersionMismatch | ConnState::ModeUnknown => {
-            (p.warning, true)
+            (p.warning, Mark::Triangle)
         }
-        ConnState::UntrustedServer => (p.danger, true),
+        ConnState::UntrustedServer => (p.danger, Mark::Diamond),
     }
 }
 
@@ -626,22 +653,35 @@ fn menu(ui: &mut Ui, state: &mut ShellState, view: &ShellView<'_>, warning_count
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    // The selection's mark goes behind the rows, and moves to the selected one.
+                    let mark = ui.painter().add(Shape::Noop);
+                    let origin = ui.cursor().top();
+                    let mut selected: Option<Rect> = None;
+                    // Narrow: less indent and spacing, so that the label fits the short menu.
+                    let group = |ui: &mut Ui, label: &str| {
+                        ui.horizontal(|ui| {
+                            ui.add_space(if short { 6.0 } else { 14.0 });
+                            let mut text = theme::label_text(ui, label);
+                            if short {
+                                text = text.extra_letter_spacing(0.4);
+                            }
+                            ui.add(egui::Label::new(text).truncate());
+                        });
+                        ui.add_space(4.0);
+                    };
+                    group(ui, "Bridge");
                     let mut config_heading = false;
                     for screen in Screen::ALL {
                         if screen.config() && !config_heading {
                             config_heading = true;
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space(14.0);
-                                theme::caption(
-                                    ui,
-                                    match view.lang {
-                                        Lang::Korean => "SSH·DB·AI CLI",
-                                        Lang::English => "SSH/DB/AI CLI",
-                                    },
-                                );
-                            });
-                            ui.add_space(2.0);
+                            ui.add_space(12.0);
+                            group(
+                                ui,
+                                match view.lang {
+                                    Lang::Korean => "SSH·DB·AI CLI",
+                                    Lang::English => "SSH/DB/AI CLI",
+                                },
+                            );
                         }
                         let (full, abbreviated) = screen.names();
                         let name = if short { abbreviated } else { full };
@@ -654,9 +694,27 @@ fn menu(ui: &mut Ui, state: &mut ShellState, view: &ShellView<'_>, warning_count
                             Lang::Korean => name,
                             Lang::English => screen.english_name().to_owned(),
                         };
-                        if theme::nav_item(ui, state.screen == screen, &name).clicked() {
+                        let r = theme::nav_item(ui, state.screen == screen, &name);
+                        if state.screen == screen {
+                            selected = Some(r.rect);
+                        }
+                        if r.clicked() {
                             state.screen = screen;
                         }
+                    }
+                    if let Some(rect) = selected {
+                        // Measured from the top of the rows, so that scrolling doesn't animate.
+                        let ctx = ui.ctx();
+                        let offset = ctx.animate_value_with_time(
+                            Id::unique("agettalk-menu-mark"),
+                            rect.top() - origin,
+                            motion::time(ctx, motion::NORMAL),
+                        );
+                        let p = theme::palette(ui);
+                        ui.painter().set(
+                            mark,
+                            theme::nav_mark(p, rect.left(), origin + offset, rect.width()),
+                        );
                     }
                 });
         });
@@ -666,7 +724,7 @@ fn menu(ui: &mut Ui, state: &mut ShellState, view: &ShellView<'_>, warning_count
 /// doesn't stop Bridge (and to stop it before logging off). Its own panel across the whole
 /// width, outside every scroll area, so that it is never cut off and is seen at the smallest
 /// window without scrolling.
-fn foot(ui: &mut Ui, view: &ShellView<'_>) {
+fn foot(ui: &mut Ui, view: &ShellView<'_>, motion_prefs: &mut MotionPrefs) {
     let frame = Frame::new()
         .fill(theme::palette(ui).bg)
         .inner_margin(Margin::symmetric(12, 6));
@@ -684,6 +742,15 @@ fn foot(ui: &mut Ui, view: &ShellView<'_>) {
                         Lang::English => ["System", "Dark", "Light"],
                     },
                 );
+                ui.add_space(4.0);
+                theme::motion_choice(
+                    ui,
+                    motion_prefs,
+                    match view.lang {
+                        Lang::Korean => theme::MOTION_KOREAN,
+                        Lang::English => theme::MOTION_ENGLISH,
+                    },
+                );
                 if view.lang == Lang::Korean {
                     ui.add_space(8.0);
                     theme::caption(ui, format!("{} {}", text::CLOSE_WINDOW, text::LOGOFF_NOTE));
@@ -698,6 +765,7 @@ fn content(
     ui: &mut Ui,
     screen: Screen,
     view: &ShellView<'_>,
+    dialog_open: bool,
     screens: &mut dyn FnMut(&mut Ui, Screen),
 ) {
     match view.lang {
@@ -708,11 +776,68 @@ fn content(
             });
         }
         Lang::Korean => {
-            ui.label(RichText::new(screen.names().0).size(22.0).strong());
+            // A new screen fades in, except the calm ones and under a dialog. Only its
+            // opacity: nothing moves, so no click lands elsewhere.
+            let opacity = fade_in(ui, screen, screen.calm() || dialog_open);
+            if opacity < 1.0 {
+                ui.multiply_opacity(opacity);
+            }
+            // The home screen's head has the stippled backdrop; never under a dialog.
+            let backdrop = (screen == Screen::Status && !dialog_open).then(|| grain::reserve(ui));
+            let top = ui.cursor().left_top();
+            let width = ui.available_width();
+            theme::section_label(ui, screen.english_name());
+            theme::dim_headline(ui, screen.names().0, theme::HEADLINE_SIZE);
+            if let Some(slot) = backdrop {
+                let used = ui.cursor().top() - top.y;
+                if used < HOME_HEAD {
+                    ui.add_space(HOME_HEAD - used);
+                }
+                let rect = Rect::from_min_size(top, Vec2::new(width, ui.cursor().top() - top.y));
+                grain::paint_behind(
+                    ui,
+                    slot,
+                    rect,
+                    Id::unique("agettalk-home-grain"),
+                    Look {
+                        shape: GrainShape::Hills,
+                        seed: 7,
+                        // Behind the headline: fainter.
+                        intensity: 0.6,
+                    },
+                );
+            }
             ui.add_space(theme::GAP);
             screens(ui, screen);
         }
     }
+}
+
+/// The height of the home screen's head, over its backdrop.
+const HOME_HEAD: f32 = 112.0;
+
+/// The opacity of a screen's content: from 0 to 1 over [`motion::PAGE`] after the screen was
+/// chosen, 1 at once when `calm` or with motion off. Asks for frames only while it fades.
+fn fade_in(ui: &Ui, screen: Screen, calm: bool) -> f32 {
+    let ctx = ui.ctx();
+    let id = Id::unique("agettalk-screen-fade");
+    let now = ctx.input(|i| i.time);
+    let since = ctx.data_mut(|d| {
+        let shown = d.get_temp_mut_or_insert_with(id, || (screen, now));
+        if shown.0 != screen {
+            *shown = (screen, now);
+        }
+        shown.1
+    });
+    let time = motion::time(ctx, motion::PAGE);
+    if calm || time <= 0.0 {
+        return 1.0;
+    }
+    let t = (((now - since) as f32) / time).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    egui::emath::easing::cubic_out(t)
 }
 
 /// The only way to show a dialog: a window inside `content`, the area below the global bar,
@@ -726,8 +851,11 @@ pub fn dialog<R>(
 ) -> Option<R> {
     // Wide enough for the safety texts to read as paragraphs, never wider than the content.
     let width = (content.width() - 48.0).clamp(240.0, 560.0);
-    egui::Window::new(RichText::new(title).size(17.0).strong())
+    egui::Window::new(RichText::new(title).font(FontId::new(17.0, title_family())))
         .id(Id::unique(("agettalk-dialog", id)))
+        // A confirmation appears and goes at once: no effect hides or hurries it.
+        .fade_in(false)
+        .fade_out(false)
         .collapsible(false)
         .resizable(false)
         .default_width(width)

@@ -32,6 +32,8 @@
 //! - [`exec_profile`]: the AI CLI profile form, checked with `bridge-rooms`' own rules.
 //! - [`convert`]: the one thin conversion from bridge-admin's results into this crate's enums.
 //! - [`app`]: [`app::AppVm`], which ties them together.
+//! - [`look`]: the dim headline's bright words and the section labels (Mono Dusk).
+//! - [`grain`]: the stippled backdrop's dots and how they react to the mouse.
 //! - [`text`]: every Korean text, with exhaustive matches.
 
 pub mod abandon;
@@ -44,8 +46,10 @@ pub mod exec_profile;
 pub mod exit;
 pub mod force;
 pub mod freshness;
+pub mod grain;
 pub mod health;
 pub mod intent;
+pub mod look;
 pub mod pairing;
 pub mod profile_form;
 pub mod status;

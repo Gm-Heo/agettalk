@@ -1730,3 +1730,34 @@ fn the_ai_cli_screen_code_never_says_isolated() {
         }
     }
 }
+
+/// Mono Dusk: the home screen's stippled head is drawn on the home screen, and never under a
+/// dialog (the unlock dialog is a confirmation). With motion off it is drawn, and still.
+#[test]
+fn the_home_backdrop_is_never_under_a_dialog() {
+    use admin_view::grain::Grain;
+
+    let t0 = Instant::now();
+    let now = t0 + ms(100);
+    let home = egui::Id::unique("agettalk-home-grain");
+    let backdrop = |w: &Window| w.ctx.data(|d| d.get_temp::<Grain>(home));
+
+    let mut model = model_with(&locked(), t0);
+    let mut w = Window::new(Screen::Status);
+    w.settle(&mut model, None, now);
+    assert!(backdrop(&w).is_some(), "no backdrop on the home screen");
+
+    let mut w = Window::new(Screen::Status);
+    w.state.shell.motion.enabled = false;
+    w.settle(&mut model, None, now);
+    let still = backdrop(&w).expect("a backdrop with motion off");
+    assert!(still.is_still() && still.max_moved() == 0.0);
+
+    let sent = Sent::default();
+    model.act(UiAction::OpenUnlock, t0, &sent);
+    assert_eq!(model.vm.open_dialog(), Some(DialogKind::Unlock));
+    let mut w = Window::new(Screen::Status);
+    w.settle(&mut model, None, now);
+    assert!(backdrop(&w).is_none(), "a backdrop under the unlock dialog");
+    assert_eq!(sent.changes(), 0);
+}

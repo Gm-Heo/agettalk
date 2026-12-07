@@ -174,9 +174,7 @@ pub fn profiles(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, 
     }
     let items = list.page.as_ref().map_or(&[][..], |p| p.items.as_slice());
     if list.page.is_some() && items.is_empty() {
-        theme::card(ui, |ui| {
-            ui.weak("등록된 접속 프로필이 없습니다.");
-        });
+        empty_with_backdrop(ui, model, "등록된 접속 프로필이 없습니다.");
     }
     ui.add_enabled_ui(fresh, |ui| {
         for view in items {
@@ -468,7 +466,7 @@ pub fn exec_profiles(
     }
     let items = list.page.as_ref().map_or(&[][..], |p| p.items.as_slice());
     if list.page.is_some() && items.is_empty() {
-        empty(ui, text::EXEC_NO_PROFILES);
+        empty_with_backdrop(ui, model, text::EXEC_NO_PROFILES);
     }
     if list.page.as_ref().is_some_and(|p| p.more.is_some()) {
         ui.weak(text::EXEC_MORE);
@@ -659,9 +657,13 @@ fn exec_form(
 
 /// An empty list's line, in a card of its own.
 fn empty(ui: &mut Ui, line: &str) {
-    theme::card(ui, |ui| {
-        ui.weak(line);
-    });
+    theme::empty_state(ui, line, false);
+}
+
+/// An empty list's line with the stippled backdrop (Mono Dusk): only for lists that aren't
+/// about keys or approvals, and never under a dialog.
+fn empty_with_backdrop(ui: &mut Ui, model: &Model, line: &str) {
+    theme::empty_state(ui, line, model.vm.dialog().is_none());
 }
 
 pub fn ssh_keys(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, frame: &mut Frame) {
@@ -888,7 +890,7 @@ pub fn rooms(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
     );
     let items = list.page.as_ref().map_or(&[][..], |p| p.items.as_slice());
     if list.page.is_some() && items.is_empty() {
-        empty(ui, "방이 없습니다.");
+        empty_with_backdrop(ui, model, "방이 없습니다.");
     }
     ui.add_enabled_ui(fresh, |ui| {
         for (i, room) in items.iter().enumerate() {

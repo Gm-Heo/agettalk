@@ -61,7 +61,12 @@ impl DesktopApp {
             start_before: None,
             child_run: None,
             exit_meaning: None,
-            ui: UiState::default(),
+            ui: {
+                let mut ui = UiState::default();
+                // Read once: the system's "show animations" setting.
+                ui.shell.motion.os_reduced = ui::motion::os_reduced();
+                ui
+            },
             lang,
             notes,
             no_target,

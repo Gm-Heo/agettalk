@@ -137,7 +137,8 @@ fn main() -> ExitCode {
     }
     let options = eframe::NativeOptions {
         viewport,
-        // The Korean font is loaded above. No other font is looked for.
+        // The Korean font is loaded above and JetBrains Mono is bundled. No other font is
+        // looked for.
         system_font_fallback: false,
         ..Default::default()
     };
@@ -148,9 +149,9 @@ fn main() -> ExitCode {
         "agettalk-desktop",
         options,
         Box::new(move |cc| {
-            if let Ok(defs) = fonts {
-                cc.egui_ctx.set_fonts(defs);
-            }
+            // The bundled fixed-width font always, with the Korean font when there is one.
+            let defs = fonts.unwrap_or_default();
+            cc.egui_ctx.set_fonts(fonts::with_mono(defs));
             ui::theme::apply(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
             let wake: worker::Wake = Arc::new(move || ctx.request_repaint());
