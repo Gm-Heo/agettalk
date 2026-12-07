@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use bridge_pty::detect::{Candidate, InteractionKind};
+use bridge_pty::detect::{Candidate, InteractionKind, display_width};
 
 /// What one room may store of its output (`message.output`), on average and at once. Past it the
 /// block is not stored: `stream.gap{droppedBytes, messageIds}` and the next stored block is
@@ -27,17 +27,31 @@ pub const GAP_IDS: usize = 64;
 /// After an answer was written: a change of the prompt's region within this time is `handled`,
 /// none `unconfirmed` (S9, display only).
 pub const ANSWER_WATCH: Duration = Duration::from_secs(5);
+/// A yes/no answer is written in two steps (S9 review): its letter, then, only if the screen
+/// shows the letter echoed right after the question (a line read up to Enter), its Enter. The
+/// screen is judged this long after the letter's write at the earliest (room clock) ...
+pub const CONFIRM_WINDOW: Duration = Duration::from_millis(250);
+/// ... and at least this long after the last output since the letter was handed over (a CLI
+/// that reads single keys has time to draw its next question) ...
+pub const CONFIRM_QUIET: Duration = Duration::from_millis(100);
+/// ... and no later than this after the letter's write (no output at all by then: no Enter).
+pub const CONFIRM_MAX: Duration = Duration::from_secs(1);
 
 /// The options of a prompt candidate the server can answer, with the bytes of each (S9). The
 /// bytes are the server's, decided from what the screen shows, conservatively; where it is not
 /// sure, the option is left out (none left: the phone offers typed text only).
 ///
 /// * `yes_no`: only when the cursor stands right after the `(y/n)` question on its own row (a
-///   line read up to Enter): `y` + Enter, `n` + Enter. Elsewhere (a full-screen program, the
-///   cursor on another row) none.
+///   line read up to Enter; cells, a wide character takes two): `y` + Enter, `n` + Enter. The
+///   actor writes them in two steps, the Enter only after [`echo_shown`]. Elsewhere (a
+///   full-screen program, the cursor on another row) none.
 /// * `press_enter`: Enter.
 /// * `menu`: the item's number alone (1-8), no Enter: a menu that does not take numbers ends
-///   `unconfirmed`, and no extra Enter can reach whatever comes next.
+///   `unconfirmed`, and no extra Enter can reach whatever comes next. A menu is a candidate only
+///   as the end of the screen with the cursor at or below its selected row
+///   (`bridge_pty::detect`).
+///
+/// A shell room has no candidates at all (the actor does not look for them there).
 pub fn answer_bytes(
     c: &Candidate,
     rows: &[String],
@@ -58,7 +72,7 @@ pub fn answer_bytes(
                     let asked = c.title.trim_start_matches('…');
                     !asked.is_empty()
                         && t.ends_with(asked)
-                        && usize::from(cursor.1) >= t.chars().count()
+                        && usize::from(cursor.1) >= display_width(t)
                 });
             if !at_cursor {
                 return Vec::new();
@@ -76,6 +90,55 @@ pub fn answer_bytes(
             .map(|o| (o.id.clone(), o.label.clone(), o.id.as_bytes().to_vec()))
             .collect(),
     }
+}
+
+/// The letter of a two-step yes/no answer (`y\r`, `n\r`): written first, its Enter only after
+/// [`echo_shown`]. `None`: the answer is written in one step (Enter alone, a menu number).
+pub(super) fn two_step(bytes: &[u8]) -> Option<u8> {
+    match bytes {
+        [letter, b'\r'] if letter.is_ascii_alphabetic() => Some(*letter),
+        _ => None,
+    }
+}
+
+/// Whether the screen, after the letter of a yes/no answer was written, shows a line read up to
+/// Enter that has the letter: the question's region as it was (`before`, its rows trimmed, from
+/// row `region.0`), except that the cursor's row now ends with the letter right where the cursor
+/// stood, and the cursor stands right after it. Anything else (the question gone, a new question
+/// drawn, the cursor on another row, no echo) is a CLI that took the key alone or moved on: no
+/// Enter (S9 review: a left-over Enter would answer the next question unsigned).
+pub fn echo_shown(
+    before: &[String],
+    region: (u16, u16),
+    cursor_before: (u16, u16),
+    letter: u8,
+    rows_now: &[String],
+    cursor_now: (u16, u16),
+) -> bool {
+    if cursor_now != (cursor_before.0, cursor_before.1.saturating_add(1))
+        || !(region.0..=region.1).contains(&cursor_before.0)
+        || region.1.checked_sub(region.0).map(|d| usize::from(d) + 1) != Some(before.len())
+    {
+        return false;
+    }
+    before.iter().enumerate().all(|(k, was)| {
+        let i = usize::from(region.0) + k;
+        let Some(now) = rows_now.get(i).map(|r| r.trim_end()) else {
+            return false;
+        };
+        if i != usize::from(cursor_before.0) {
+            return now == was.trim_end();
+        }
+        let was = was.trim_end();
+        let Some(pad) = usize::from(cursor_before.1).checked_sub(display_width(was)) else {
+            return false;
+        };
+        let mut want = String::with_capacity(was.len() + pad + 1);
+        want.push_str(was);
+        want.extend(std::iter::repeat_n(' ', pad));
+        want.push(char::from(letter));
+        now == want
+    })
 }
 
 /// A token bucket over bytes and events (room clock).
@@ -451,6 +514,71 @@ mod tests {
                 ("2".to_string(), b"2".to_vec())
             ]
         );
+    }
+
+    /// S9 review [8]: the cursor is compared in cells (a wide character takes two); [4]: a menu
+    /// left in earlier output is no candidate, so it has no options to answer.
+    #[test]
+    fn widths_are_cells_and_an_old_menu_is_no_candidate() {
+        use bridge_pty::detect::detect;
+        let blank = |_: usize| false;
+        let mut r: Vec<String> = vec!["덮어쓸까요? [y/N] ".into()];
+        r.resize(4, String::new());
+        let c = detect(&r, (0, 18), &blank).expect("a candidate");
+        assert_eq!(answer_bytes(&c, &r, (0, 18)).len(), 2, "after it, in cells");
+        // Inside the question in cells, though past it in characters (12 characters).
+        assert!(answer_bytes(&c, &r, (0, 13)).is_empty());
+        let mut r: Vec<String> = ["Pick", "❯ 1. Yes", "  2. No", "picked 1", "$ "]
+            .map(String::from)
+            .to_vec();
+        r.resize(8, String::new());
+        assert_eq!(detect(&r, (4, 2), &blank), None);
+    }
+
+    /// S9 review [1]: the Enter of a yes/no answer only for a line read up to Enter: the
+    /// question as it was, the letter echoed where the cursor stood, the cursor right after it.
+    #[test]
+    fn the_enter_needs_the_echo_on_the_question_row() {
+        let before: Vec<String> = ["work", "Overwrite a.txt? [y/N]"]
+            .map(String::from)
+            .to_vec();
+        let screen = |lines: &[&str]| -> Vec<String> {
+            let mut v: Vec<String> = lines.iter().map(|s| (*s).to_owned()).collect();
+            v.resize(6, String::new());
+            v
+        };
+        let seen =
+            |now: &[String], cur: (u16, u16)| echo_shown(&before, (0, 1), (1, 23), b'y', now, cur);
+        // A line editor: echoed after the space, the cursor right behind.
+        let echoed = screen(&["work", "Overwrite a.txt? [y/N] y"]);
+        assert!(seen(&echoed, (1, 24)));
+        // The cursor moved on (a raw CLI that took the key and printed a newline): no Enter.
+        assert!(!seen(&echoed, (2, 0)));
+        // A new question right away (raw CLI): no Enter.
+        let next = screen(&["work", "Overwrite a.txt? [y/N] y", "Delete b.txt? [Y/n] "]);
+        assert!(!seen(&next, (2, 20)));
+        // No echo, another letter, the question redrawn or gone, a row above changed.
+        assert!(!seen(&screen(&["work", "Overwrite a.txt? [y/N]"]), (1, 23)));
+        assert!(!seen(
+            &screen(&["work", "Overwrite a.txt? [y/N] n"]),
+            (1, 24)
+        ));
+        assert!(!seen(&screen(&["work", "Delete b.txt? [Y/n] y"]), (1, 24)));
+        assert!(!seen(&screen(&["work", ""]), (1, 24)));
+        assert!(!seen(
+            &screen(&["other", "Overwrite a.txt? [y/N] y"]),
+            (1, 24)
+        ));
+        // A wide question: the pad is counted in cells.
+        let before = vec!["덮어쓸까요? [y/N]".to_owned()];
+        let now = screen(&["덮어쓸까요? [y/N] y"]);
+        assert!(echo_shown(&before, (0, 0), (0, 18), b'y', &now, (0, 19)));
+        assert!(!echo_shown(&before, (0, 0), (0, 13), b'y', &now, (0, 14)));
+        // Two-step bytes: a letter and Enter only.
+        assert_eq!(two_step(b"y\r"), Some(b'y'));
+        assert_eq!(two_step(b"\r"), None);
+        assert_eq!(two_step(b"1"), None);
+        assert_eq!(two_step(b"yes\r"), None);
     }
 
     #[test]

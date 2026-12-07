@@ -508,11 +508,13 @@ impl ApprovalEngine {
         out
     }
 
-    /// Forget requests in a final state whose expiry is more than `keep` ago (bounded memory).
-    /// A forgotten id answers `not_found`.
+    /// Forget requests no longer `pending` whose expiry is more than `keep` ago (bounded memory):
+    /// final ones, and also `consumed` / `delivered` ones whose next state never came (an
+    /// outcome or a delivery that was lost). A forgotten id answers `not_found`; a late state
+    /// for it changes nothing. A `pending` one is left to [`Self::expire_due`].
     pub fn prune(&self, now: OffsetDateTime, keep: time::Duration) {
         self.lock()
-            .retain(|_, r| !(r.state.is_final() && now >= r.expires_at + keep));
+            .retain(|_, r| !(r.state != ApprovalState::Pending && now >= r.expires_at + keep));
     }
 
     /// Process exit / generation change: every pending request of that room becomes stale.
@@ -1195,6 +1197,41 @@ mod tests {
         assert!(e.get("int-1").is_some());
         e.prune(later + Duration::seconds(61), Duration::seconds(60));
         assert!(e.get("int-1").is_none() && e.get("int-3").is_none());
+    }
+
+    /// S9 review [5]: `consumed` and `delivered` ones whose next state never came are forgotten
+    /// too (after their expiry and `keep`); `pending` ones never are (they expire first). A late
+    /// state for a forgotten id changes nothing.
+    #[test]
+    fn consumed_and_delivered_requests_are_forgotten_too() {
+        let now = OffsetDateTime::now_utc();
+        let e = ApprovalEngine::new();
+        let d = device(&[perm::ROOM_APPROVE]);
+        let c = cur();
+        for id in ["int-c", "int-d", "int-p"] {
+            e.create_detected(id, detected(now), SCREEN).unwrap();
+        }
+        for id in ["int-c", "int-d"] {
+            let a = Answer {
+                request_id: id,
+                option_id: "no",
+                action_digest: None,
+                current: Some(&c),
+                screen_now: Some(SCREEN),
+            };
+            e.answer(&d, &a, true, now).unwrap();
+        }
+        e.mark_delivery("int-d", true);
+        let keep = Duration::seconds(60);
+        let after = now + Duration::seconds(60) + keep;
+        e.prune(after - Duration::seconds(1), keep);
+        assert!(e.get("int-c").is_some() && e.get("int-d").is_some());
+        e.prune(after, keep);
+        assert!(e.get("int-c").is_none() && e.get("int-d").is_none());
+        assert_eq!(e.get("int-p").unwrap().state, ApprovalState::Pending);
+        e.mark_delivery("int-c", true);
+        assert!(!e.mark_outcome("int-d", true));
+        assert!(e.get("int-c").is_none() && e.get("int-d").is_none());
     }
 
     #[test]

@@ -237,7 +237,8 @@ async fn a_real_cli_round_trip_then_its_end_locks_the_room() {
 
 /// S9: a real CLI's `[y/N]` question is detected with the server's bytes (`y` + Enter, the
 /// cursor stands right after the question); the answer, checked and queued through the handle,
-/// is written once, the CLI reads it as its line, and the change of the region is `handled`.
+/// is written once (S9 review: `y`, then, once the console echoed it on the question's row, the
+/// Enter), the CLI reads it as its line, and the change of the region is `handled`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_real_cli_question_is_answered_with_the_servers_bytes() {
     let s = scratch("confirm");
@@ -308,6 +309,108 @@ async fn a_real_cli_question_is_answered_with_the_servers_bytes() {
         next_where(&mut rx, read_y).await;
     }
     h.text("dev-a", "m-q", "quit").unwrap();
+    let ended = next_where(&mut rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
+    assert!(matches!(
+        ended,
+        AiEvent::SessionEnded {
+            exit_code: Some(0),
+            ..
+        }
+    ));
+}
+
+/// Whether `e` shows `s` (the screen, a block or a delta).
+fn shows(e: &AiEvent, s: &str) -> bool {
+    match e {
+        AiEvent::ScreenSnapshot { rows, .. } => rows.iter().any(|r| r.text.contains(s)),
+        AiEvent::MessageOutput { text, .. } | AiEvent::MessageDelta { text, .. } => {
+            text.contains(s)
+        }
+        _ => false,
+    }
+}
+
+/// The next `interaction.detected`: `(requestId, title, answers)`; `seen` gets every event up to
+/// it. `None` if the screen shows `stop` first.
+async fn detected_or(
+    rx: &mut mpsc::Receiver<AiEvent>,
+    stop: &str,
+    seen: &mut Vec<AiEvent>,
+) -> Option<(String, String, Vec<Vec<u8>>)> {
+    let ev = next_where(rx, |e| {
+        seen.push(e.clone());
+        matches!(e, AiEvent::InteractionDetected { .. }) || shows(e, stop)
+    })
+    .await;
+    match ev {
+        AiEvent::InteractionDetected {
+            request_id,
+            title,
+            answers,
+            ..
+        } => Some((request_id, title, answers)),
+        _ => None,
+    }
+}
+
+/// S9 review [1], real ConPTY: a CLI that reads single keys (raw mode) takes the answer's letter
+/// and asks its next question at once. No Enter is left over for that question: it is detected
+/// as a request of its own and gets its own answer's key (`second:n`), never an Enter
+/// (`second:ENTER`, what `y\r` in one write did).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_raw_cli_gets_no_left_over_enter() {
+    let s = scratch("raw");
+    let (rooms, _) = rooms(measured(&s, &["raw-confirm"]));
+    let st = rooms.create_ai_room(req("r1")).unwrap();
+    let mut rx = st.events;
+    tokio::time::timeout(T, st.done)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let h = st.handle;
+    let mut seen = Vec::new();
+    let (first, title, answers) = detected_or(&mut rx, "second:", &mut seen)
+        .await
+        .expect("the first question");
+    assert_eq!(title, "Overwrite a.txt? [y/N]");
+    assert_eq!(answers[0], b"y\r");
+    let queued = h.answer("dev-a", &first, "yes", |_, _, screen| {
+        assert!(screen.is_some(), "the prompt is the one shown");
+        Ok::<_, ()>(Some(answers[0].clone()))
+    });
+    assert_eq!(queued, Ok(true));
+    let mut seen = Vec::new();
+    let second = detected_or(&mut rx, "second:", &mut seen).await;
+    assert!(
+        !seen.iter().any(|e| shows(e, "second:")),
+        "an Enter was left over for the next question: {seen:?}"
+    );
+    let (second, title, answers) = second.expect("the second question");
+    assert_eq!(title, "Delete b.txt? [Y/n]");
+    assert!(seen.iter().any(|e| matches!(
+        e,
+        AiEvent::InteractionDelivery {
+            state: DeliveryState::Sent,
+            answer: true,
+            request_id,
+            ..
+        } if *request_id == first
+    )));
+    assert!(seen.iter().any(|e| shows(e, "first:y")));
+    let queued = h.answer("dev-a", &second, "no", |_, _, screen| {
+        assert!(screen.is_some(), "the prompt is the one shown");
+        Ok::<_, ()>(Some(answers[1].clone()))
+    });
+    assert_eq!(queued, Ok(true));
+    let mut after = Vec::new();
+    next_where(&mut rx, |e| {
+        after.push(e.clone());
+        shows(e, "second:")
+    })
+    .await;
+    assert!(after.iter().any(|e| shows(e, "second:n")), "{after:?}");
+    assert!(!after.iter().any(|e| shows(e, "second:ENTER")), "{after:?}");
     let ended = next_where(&mut rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
     assert!(matches!(
         ended,

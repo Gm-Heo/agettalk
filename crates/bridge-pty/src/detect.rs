@@ -7,8 +7,11 @@
 //!   (1) a line ending with `[y/N]`, `(y/n)`, `[Y/n]`, `(yes/no)`, at the cursor row or the two
 //!   above it; (2) a fixed `Press Enter` phrase in a short line ([`MAX_PRESS_ENTER`]) on the
 //!   cursor row or the one above it; (3) a numbered menu (up to [`MAX_MENU_ITEMS`] items) with
-//!   exactly one selection cursor (`❯`, `>`). Looked for in the bottom [`REGION_ROWS`] rows up to
-//!   the last non-blank one.
+//!   exactly one selection cursor (`❯`, `>`), only while it is what the screen ends with (after
+//!   its last item at most [`MENU_TAIL_ROWS`] rows, blank or key hints) and the cursor stands on
+//!   the selected item's row or below it, at most one row past the last non-blank one (S9
+//!   review: a menu left in earlier output is not a menu). Looked for in the bottom
+//!   [`REGION_ROWS`] rows up to the last non-blank one.
 //!
 //! What this finds is a **candidate** (`verificationLevel = detected`): it never makes input
 //! bytes, never changes what the output shows (a false positive stays ordinary output), and the
@@ -35,6 +38,11 @@ pub const MAX_TITLE: usize = 160;
 pub const MAX_PRESS_ENTER: usize = 60;
 /// Longest prompt line that [`is_prompt`] accepts (characters).
 const MAX_PROMPT: usize = 80;
+/// Rows a menu may have after its last item (blank, or a short key hint such as
+/// `Enter to confirm · Esc to exit`).
+pub const MENU_TAIL_ROWS: usize = 3;
+/// Longest key hint row after a menu (characters).
+const MAX_HINT: usize = 80;
 /// What a shortened text starts with.
 const ELLIPSIS: &str = "…";
 
@@ -205,6 +213,42 @@ fn menu_item(line: &str) -> Option<(bool, u32, String)> {
     Some((selected, number, label.chars().take(MAX_LABEL).collect()))
 }
 
+/// A short row that names keys of a menu (`Enter to confirm · Esc to exit`, `↑/↓ to navigate`).
+fn key_hint(line: &str) -> bool {
+    let t = line.trim();
+    if t.chars().count() > MAX_HINT {
+        return false;
+    }
+    let t = t.to_lowercase();
+    [
+        "esc", "enter", "↑", "↓", "tab", "ctrl", "select", "confirm", "cancel", "navigate", "선택",
+        "취소", "확인",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+}
+
+/// How many cells `s` takes on a terminal (a wide character, such as Hangul or CJK, takes two),
+/// as the terminal emulator itself counts them (vt100, the converter's own rules). Controls do
+/// not count.
+pub fn display_width(s: &str) -> usize {
+    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+    let n = clean.chars().count();
+    // Wide enough that the text never wraps (every character at most two cells).
+    let Some(cols) = n
+        .checked_mul(2)
+        .and_then(|w| w.checked_add(2))
+        .and_then(|w| u16::try_from(w).ok())
+        .and_then(core::num::NonZeroU16::new)
+    else {
+        // Far longer than any screen row: two cells each (more than it is, never less).
+        return n.saturating_mul(2);
+    };
+    let mut p = vt100::Parser::new(core::num::NonZeroU16::MIN, cols, 0);
+    p.process(clean.as_bytes());
+    usize::from(p.screen().cursor_position().1)
+}
+
 /// Look for a prompt candidate in the bottom of the screen (see the module docs). `rows` are the
 /// sanitized screen rows, `cursor` the cursor `(row, col)`. `masked(i)`: row `i` shows what a
 /// secret made the child echo: then nothing is detected (an excerpt never holds it).
@@ -234,7 +278,8 @@ pub fn detect(
     };
 
     // (3) A menu: two to eight items numbered 1, 2, .. on consecutive rows, exactly one of
-    // them with the selection cursor.
+    // them with the selection cursor; only as the end of the screen, with the cursor on the
+    // selected row or below it (else a list left in earlier output: the rules below apply).
     let items: Vec<(usize, (bool, u32, String))> = region
         .iter()
         .enumerate()
@@ -246,8 +291,18 @@ pub fn detect(
             .iter()
             .enumerate()
             .all(|(k, (_, (_, n, _)))| *n == k as u32 + 1);
-        let selected = items.iter().filter(|(_, (s, _, _))| *s).count();
-        if consecutive && numbered && selected == 1 {
+        let selected: Vec<usize> = items
+            .iter()
+            .filter(|(_, (s, _, _))| *s)
+            .map(|(i, _)| *i)
+            .collect();
+        let last_item = items[items.len() - 1].0;
+        let at_the_end = last - last_item <= MENU_TAIL_ROWS
+            && (last_item + 1..=last).all(|i| rows[i].trim().is_empty() || key_hint(&rows[i]));
+        let cursor_in = selected
+            .first()
+            .is_some_and(|&s| cursor_row >= s && cursor_row <= last + 1);
+        if consecutive && numbered && selected.len() == 1 && at_the_end && cursor_in {
             let top = items[0].0;
             let title_row = (first..top).rev().find(|&i| !rows[i].trim().is_empty());
             let title = title_row.map_or("", |i| rows[i].as_str());
@@ -363,7 +418,8 @@ mod tests {
             ],
             24,
         );
-        let c = detect(&r, (23, 0), &none).unwrap();
+        // The cursor below the menu (where a full-screen CLI leaves it after drawing).
+        let c = detect(&r, (4, 0), &none).unwrap();
         assert_eq!(c.kind, InteractionKind::Menu);
         assert_eq!(c.title, "Do you want to make this edit?");
         let ids: Vec<_> = c.options.iter().map(|o| o.id.as_str()).collect();
@@ -454,7 +510,7 @@ mod tests {
         lines.extend((1..=4).map(item));
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let r = rows(&refs, 10);
-        let c = detect(&r, (9, 0), &none).unwrap();
+        let c = detect(&r, (7, 0), &none).unwrap();
         assert_eq!(c.kind, InteractionKind::Menu);
         assert!(c.excerpt.len() <= MAX_EXCERPT);
         assert!(c.excerpt.starts_with("Pick one:\n"), "{}", c.excerpt);
@@ -471,13 +527,13 @@ mod tests {
         lines.push("Enter to confirm · Esc to exit".to_owned());
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let r = rows(&refs, 24);
-        let c = detect(&r, (23, 0), &none).unwrap();
+        let c = detect(&r, (11, 0), &none).unwrap();
         assert_eq!((c.kind, c.options.len()), (InteractionKind::Menu, 8));
         assert_eq!(c.title, "Select a model");
         let mut nine = lines[..9].to_vec();
         nine.push("  9. model 9".into());
         let refs: Vec<&str> = nine.iter().map(String::as_str).collect();
-        assert_eq!(detect(&rows(&refs, 24), (23, 0), &none), None);
+        assert_eq!(detect(&rows(&refs, 24), (10, 0), &none), None);
         // Press Enter two rows above the cursor, or in a long sentence: not a prompt.
         let r = rows(&["Press Enter to continue", "", "x"], 4);
         assert_eq!(detect(&r, (2, 1), &none), None);
@@ -516,5 +572,61 @@ mod tests {
         let c = detect(&r, (3, 0), &none).unwrap();
         assert_eq!(c.options[0].label.chars().count(), MAX_LABEL);
         assert_eq!(c.options[0].id, "1");
+    }
+
+    /// S9 review: a menu counts only as the end of the screen (key hints after it at most) with
+    /// the cursor on its selected row or below; one left in earlier output is no menu (a
+    /// question below it is found instead).
+    #[test]
+    fn a_menu_left_in_earlier_output_is_not_a_menu() {
+        let menu = ["Allow the edit?", "❯ 1. Yes", "  2. No"];
+        // As it is drawn: the cursor on the selected row, on the last item, or right below.
+        let r = rows(&menu, 8);
+        for cur in [(1, 0), (2, 7), (3, 0)] {
+            assert_eq!(
+                detect(&r, cur, &none).map(|c| c.kind),
+                Some(InteractionKind::Menu),
+                "{cur:?}"
+            );
+        }
+        // The cursor above the selected row, or further down: no menu.
+        assert_eq!(detect(&r, (0, 15), &none), None);
+        assert_eq!(detect(&r, (5, 0), &none), None);
+        // Other output after it (a shell prompt, more lines): no menu.
+        let r = rows(&["Allow the edit?", "❯ 1. Yes", "  2. No", "$ "], 8);
+        assert_eq!(detect(&r, (3, 2), &none), None);
+        let r = rows(&["Allow the edit?", "❯ 1. Yes", "  2. No", "done", "ok"], 8);
+        assert_eq!(detect(&r, (5, 0), &none), None);
+        // A question asked after it is the candidate, not the old menu.
+        let r = rows(&["❯ 1. Yes", "  2. No", "2", "Overwrite b.txt? [y/N] "], 8);
+        let c = detect(&r, (3, 23), &none).unwrap();
+        assert_eq!(c.kind, InteractionKind::YesNo);
+        // Key hints (and blanks) after the items are part of it; more than three rows are not.
+        let r = rows(
+            &[
+                "Pick",
+                "❯ 1. a",
+                "  2. b",
+                "",
+                "↑/↓ to navigate · Esc to cancel",
+            ],
+            8,
+        );
+        assert_eq!(
+            detect(&r, (5, 0), &none).map(|c| c.kind),
+            Some(InteractionKind::Menu)
+        );
+        let r = rows(&["Pick", "❯ 1. a", "  2. b", "", "", "", "Esc"], 8);
+        assert_eq!(detect(&r, (7, 0), &none), None);
+    }
+
+    /// A wide character (Hangul, CJK) takes two cells, as the terminal counts it.
+    #[test]
+    fn widths_are_cells() {
+        assert_eq!(display_width(""), 0);
+        assert_eq!(display_width("Continue? [y/N] "), 16);
+        assert_eq!(display_width("덮어쓸까요? [y/N]"), 17);
+        assert_eq!(display_width("日本"), 4);
+        assert_eq!(display_width("a\u{1b}b"), 2);
     }
 }

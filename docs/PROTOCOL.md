@@ -470,8 +470,8 @@ S7 현재(`rooms/live/ai_rooms/seq.rs`, `rooms/live/ai_log.rs`, 2026-12-07):
 | `message.key` | `{roomId, key}`. 서버 고정 표(`enter, esc, tab, up, down, left, right, ctrl_c, ctrl_d, y, n`)만 | `room.write` / `exec` + lease |
 | `room.resize` | `{roomId, rows, cols}` (40..200 × 10..60) | `room.write` / `exec` + lease |
 | `lease.acquire` / `lease.release` | `{roomId, takeover?:bool}`. `takeover`는 `lease.lost` 이벤트와 감사를 남긴다 | `room.write` / `exec` |
-| `approval.response` | `{requestId, selectedOptionId, actionDigest, deviceId?}` (S9) | `room.approve` / `exec` + lease |
-| `approval.sign` | `{challengeId, signatureDer}` (§10.2) | `room.approve` / `exec` + lease |
+| `approval.response` | `{requestId, selectedOptionId, actionDigest, deviceId?}` (S9). 허용·거절 모두 | `room.write`+`room.approve` / `exec` + lease |
+| `approval.sign` | `{challengeId, signatureDer}` (§10.2) | `room.write`+`room.approve` / `exec` + lease |
 | `interaction.input` | `{interactionId, optionId}` 또는 `{interactionId, text}` (정확히 하나, 아니면 `proto.invalid`) | text: `room.write` / `exec` + lease. optionId: `room.write`+`room.approve` / `exec` + lease |
 | `history.page` | `{roomId, beforeSeq?, limit 1..100}` | `room.read` / `view` |
 | `room.delete` | 기존 | 기존 |
@@ -531,7 +531,10 @@ S8 현재(`bridge-pty/src/{assemble,detect}.rs`, `rooms/ai/output.rs`, 2026-12-0
 **`verificationLevel:"detected"`의 뜻:** Bridge가 PTY 화면에서 질문처럼 보이는 것을 찾았다는 뜻일 뿐이다. **CLI 안에서 실제로 그 질문을 하고 있는지, 답이 무엇을 승인하는지는 확인되지 않았다.** 클라이언트는 이 문구를 화면에 보여야 한다.
 
 - **`interaction.detected`(S9 형식):** `{v, roomId, requestId, sessionId, generation, source:"pty_detected", verificationLevel:"detected", kind, title, rawExcerpt, options:[{id,label}], screenDigest, actionDigest?, expiresAt?, signOptions?}`. `options`는 **서버가 바이트를 정할 수 있는 선택지만** 담는다. 비어 있으면(아래 매핑에서 확신이 없을 때) 답할 수 없는 후보이고 `actionDigest`·`expiresAt`·`signOptions`가 없으며 클라이언트는 텍스트 입력(`interaction.input{text}`)만 제공한다. `actionDigest`는 §4와 같은 정규 JSON(`roomId, sessionId, generation, source, title, rawExcerpt, options`)의 `sha256:`, `expiresAt`은 RFC 3339(프로필 `interactionTtlSec`, 기본 300초), `signOptions`는 서명이 필요한 선택지 ID 목록이다.
-- **선택지 → 바이트(서버만 정한다, 보수적):** `yes_no`: 커서가 질문 행에서 질문 바로 뒤에 있을 때만 `yes`=`y\r`, `no`=`n\r`(그 밖에는 선택지 없음). `press_enter`: `enter`=`\r`. `menu`: 항목 번호 한 자(`1`~`8`)만, Enter 없음(번호를 받지 않는 메뉴는 `unconfirmed`로 끝나며, 남는 Enter가 다음 질문에 들어가지 않는다). 클라이언트는 바이트를 보내지 않는다.
+- **선택지 → 바이트(서버만 정한다, 보수적):** `yes_no`: 커서가 질문 행에서 질문 바로 뒤에 있을 때만(셀 너비로 비교, 한글·전각은 2칸) `yes`=`y`+Enter, `no`=`n`+Enter(그 밖에는 선택지 없음, 쓰는 방법은 아래 "2단계 쓰기"). `press_enter`: `enter`=`\r`. `menu`: 항목 번호 한 자(`1`~`8`)만, Enter 없음(번호를 받지 않는 메뉴는 `unconfirmed`로 끝나며, 남는 Enter가 다음 질문에 들어가지 않는다). 클라이언트는 바이트를 보내지 않는다.
+- **메뉴 조건(S9 리뷰):** 메뉴는 화면의 끝일 때만 후보다. 마지막 항목 뒤에는 최대 3행(빈 행 또는 `Enter`·`Esc`·`↑`/`↓`·`Tab`·`Ctrl`·`select`·`confirm`·`cancel`·`navigate`·`선택`·`취소`·`확인`이 든 80자 이하 키 안내 행)만 올 수 있고, 커서는 선택 항목(`❯` 등) 행부터 마지막 비어 있지 않은 행의 바로 아래 행까지 안에 있어야 한다. 그렇지 않으면(지난 출력에 남은 목록, 그 뒤에 다른 출력·셸 프롬프트) 메뉴가 아니며, 그 아래의 `yes_no`·`press_enter` 규칙만 본다.
+- **2단계 쓰기(`yes_no`, S9 리뷰):** 같은 응답 항목 하나를 두 번에 쓴다. ① 글자(`y`/`n`)만 쓴다. ② 쓰기가 끝난 뒤 방 시계로 250 ms 이상, 그리고 그 사이 마지막 출력에서 100 ms 이상 지나면(출력이 전혀 없으면 1초에) 화면을 본다. 질문 영역이 그때와 같고(다른 행 그대로) 커서 행만 커서가 있던 자리에 그 글자가 더해졌으며(입력 에코) 커서가 바로 그 뒤에 있을 때만(줄을 Enter까지 읽는 CLI) ③ Enter(`\r`)를 쓴다. 그 밖에는(질문이 사라짐·새 질문이 뜸·커서가 다른 행·에코 없음: 키 하나로 받는 raw CLI) Enter를 쓰지 않고 끝낸다. ②~③ 사이에 다른 항목은 쓰지 않으며, Enter를 쓰기 직전 방 잠금 안에서 입력 잠금(긴급 차단·기록 불가·막힌 쓰기·종료)이 없고 답한 기기가 폐기되지 않았으며 lease를 아직 갖고 있을 때만 쓴다(아니면 Enter 없이 끝). 결과: `consumed`는 한 번, `sent`는 ③의 쓰기가 끝났을 때 또는 Enter 없이 끝낼 때(글자는 쓰였음) 한 번이다. ①이나 ③의 쓰기가 5초를 넘거나 실패하면 `delivery_unknown`이며 어느 쪽도 다시 쓰지 않는다. 관찰 중 프로세스가 끝나면 `sent`(Enter 없음) 뒤 `handled`/`unconfirmed`다. `handled`/`unconfirmed`는 글자를 쓰기 전 영역과 비교한다(에코도 변화로 친다, 표시용).
+- **shell 방(S9 리뷰):** 프로필 `class:"shell"`인 방은 프롬프트 후보를 아예 찾지 않는다(`detectors` 값과 무관). 셸에서는 명령이 출력한 `(y/n)`·번호 목록이 무엇이든 될 수 있고, 서명 없는 `no`가 셸에 `n`+Enter를 쓰게 되기 때문이다. 그래서 shell 방에는 `interaction.detected`가 없고, 어떤 `optionId` 답도 `approval.not_found`다. 사용자는 `message.send`/`message.key`로 직접 입력한다. (서버 쪽에서도 shell 방의 감지 결과로는 요청을 만들지 않는다.)
 - **허용/거절:** `no`만 거절이고 나머지(메뉴의 "No, …" 항목 포함)는 허용으로 본다. 허용은 프로필 `signAllow:true`(기본)이면 `ai.approve` 서명이 필요하다. 거절은 서명 없이 받는다. `signAllow:false`는 PC에서만 바꿀 수 있는 예외로, 허용도 `room.approve`·ACL `exec`·lease와 아래 모든 검사만으로 받는다. SSH·DB 방에도 같은 이름의 설정은 없고, 서명 없이 실행되는 것은 PC에서 정한 `auto_readonly` 명령뿐이다. 같은 종류(PC 소유자가 정한 서명 면제)이며 그 밖의 서버 검사는 그대로다.
 - **답:** `approval.response{requestId, selectedOptionId, actionDigest, deviceId?}` 또는 `interaction.input{roomId, interactionId, optionId}`(`actionDigest` 없이, 저장된 정의로 검사; 다른 방의 요청이면 `approval.not_found`). 
 - **검사 순서(앞에서 실패하면 뒤는 보지 않는다):**
@@ -540,7 +543,7 @@ S8 현재(`bridge-pty/src/{assemble,detect}.rs`, `rooms/ai/output.rs`, 2026-12-0
 |---|---|---|---|
 | 0 | 기기 프레임 한도, 중복 키, `deviceId` 주장 = TLS principal | `rate.limited` / `proto.invalid` | `approve.rs` (`interaction.input`은 `ai_rooms.rs` 공통 + `room.write`·ACL `exec`) |
 | 1 | 요청이 있다 | `approval.not_found` | `approve.rs` |
-| 2 | 기기 권한 `room.approve` | `perm.denied` | `approve.rs` (엔진에서 다시) |
+| 2 | 기기 권한 `room.approve`와 `room.write`(허용·거절 모두, `approval.response`·`interaction.input{optionId}`·`approval.sign` 모두 같다. 답은 CLI에 쓰기 때문) | `perm.denied` | `approve.rs` (`interaction.input`은 `room.write`를 0에서 먼저 봄; `room.approve`는 엔진에서 다시) |
 | 3 | 방 ACL `exec` | `perm.denied` | `approve.rs` |
 | 4 | 긴급 차단 / 입력 잠금(active 아님·막힘·기록 불가) / 폐기된 기기 | `emergency.locked` / `room.input_locked` / `perm.denied` | `AiRoomHandle::answer`(방 잠금 안) |
 | 5 | lease: 다른 기기가 가지면 거부, 비었으면 얻는다 | `lease.not_held` | 같음 |
@@ -551,27 +554,31 @@ S8 현재(`bridge-pty/src/{assemble,detect}.rs`, `rooms/ai/output.rs`, 2026-12-0
 | 10 | 선택지가 서버가 낸 것 | `approval.invalid_option` | 같음 |
 | 11 | `actionDigest` 일치 | `approval.digest_mismatch` | 같음 |
 | 12 | 지금 보이는 프롬프트가 이 요청이고 영역 digest가 같다 | `approval.stale` | 같음 |
-| 13 | (허용+`signAllow`) 승인 키 등록 → `approval.challenge{kind:"ai.approve"}` 응답. `approval.sign`에서 자기 기기의 challenge, 서명·키·binding(지금의 방 상태)·1회 사용 확인 뒤 1~12를 다시 | `approval.key_not_enrolled`, `approval.signature_invalid`, `approval.not_found`(남의 challenge), `approval.stale` | `approve.rs` + `ChallengeBook` |
+| 13 | (허용+`signAllow`) 그 기기가 이 요청에 서명 무효 5회로 막히지 않았다 → 승인 키 등록 → `approval.challenge{kind:"ai.approve"}` 응답. `approval.sign`에서 자기 기기의 challenge, 권한(2), 서명·키·binding(지금의 방 상태)·1회 사용 확인 뒤 1~12를 다시 | `rate.limited`(막힌 기기), `approval.key_not_enrolled`, `approval.signature_invalid`, `approval.expired`, `approval.not_found`(남의 challenge·이미 쓴 challenge), `approval.stale` | `approve.rs` + `ChallengeBook` |
 | 14 | CAS `pending→consumed`, 서버 바이트를 큐에 | `approval.already_consumed` | 엔진 + 방 잠금 안 |
 | 15 | `interaction.resolved{consumed}`가 커밋된 뒤, 쓰기 직전 그 프롬프트가 아직 보이는 것인지(그 사이 다른 입력·화면 변화 없음) | 쓰지 않고 `stale` | actor `dispatch` |
+| 16 | (`yes_no`) 글자를 쓴 뒤 Enter 직전: 위 "2단계 쓰기"의 화면 조건과 입력 잠금·폐기·lease | Enter를 쓰지 않고 `sent`(글자만) | actor `confirm_step` |
 
-- 거절된 답은 요청 상태를 바꾸지 않는다. `stale`·`expired`는 actor의 프롬프트 종료와 만료 ticker만 정하며 한 번만 알린다. 같은 요청에 두 번째 답(같은 기기·다른 기기·다른 선택지)은 `approval.already_consumed`이고 두 번 쓰이지 않는다.
-- 서명이 거부되면 요청은 `pending`으로 남지만 한 요청에 5번 거부되면 `interaction.resolved{state:"stale", reason:"signature_refused"}`로 닫힌다. 남의 기기 challenge에 대한 시도는 세지 않고(`approval.not_found`, challenge는 남음) 상대 challenge를 태우지 않는다.
+- 거절된 답은 요청 상태를 바꾸지 않는다. `stale`·`expired`는 actor의 프롬프트 종료와 만료 ticker만 정하며 한 번만 알린다. 같은 요청에 두 번째 답(같은 기기·다른 기기·다른 선택지, 쓰기가 진행 중이거나 Enter를 기다리는 동안 포함)은 `approval.already_consumed`이고 두 번 쓰이지 않는다.
+- **서명 실패 횟수(S9 리뷰):** 서명 자체가 검증되지 않은 경우(`approval.signature_invalid`)만 센다. 만료(`approval.expired`), 키 미등록, 권한 오류, binding 변화(`approval.stale`)는 세지 않는다. **기기별·요청별**로 세며, 한 기기가 한 요청에 5번 무효 서명을 내면 그 기기의 그 요청 challenge가 모두 버려지고 그 기기는 그 요청에 새 challenge를 받지 못한다(허용 답이 `rate.limited`; 거절 `no`는 그대로 받는다). 요청은 닫히지 않고 다른 기기에는 그대로 열려 있다(한 기기가 남의 요청을 닫지 못한다). 남의 기기 challenge에 대한 시도는 세지 않고(`approval.not_found`, challenge는 남음) 상대 challenge를 태우지 않는다. (S9의 `stale{reason:"signature_refused"}`로 요청을 닫는 동작은 없어졌다.)
+- **이미 쓴 challenge:** 성공한(또는 한 번 시도한) `ai.approve` challenge를 다시 보내면 `approval.not_found`다(AI 방은 challenge→선택지 표에서 그 항목을 지우므로 tombstone 없이도 그렇다; SSH·DB 방의 `approval.already_consumed`와 다름).
 - **상태(`interaction.resolved.state`):**
 
 | 상태 | 언제 | 다음 |
 |---|---|---|
 | (`interaction.detected`) `pending` | 감지·알림 | consumed / stale / expired |
 | `consumed` (`deviceId`, `optionId`) | 검사 통과, 바이트가 큐에 | sent / delivery_unknown / stale |
-| `sent` | 쓰기 완료 | handled / unconfirmed |
+| `sent` | 쓰기 완료(`yes_no`는 2단계 쓰기가 끝났을 때: Enter까지 썼거나 Enter 없이 끝냄) | handled / unconfirmed |
 | `handled` | 쓴 뒤 5초 안에 감지 영역이 바뀜(표시용, 보안 판단에 쓰지 않음) | 끝 |
-| `unconfirmed` | 5초 안에 바뀌지 않음, 또는 관찰 중 프로세스 종료·재시작 | 끝 |
-| `delivery_unknown` | 쓰기 5초 초과·실패, 재시작 때 `consumed`가 마지막. 다시 보내지 않는다 | 끝 |
-| `stale` (`reason?`) | 영역 변화·사라짐, 다른 입력, 프로세스 종료·generation 변경, 긴급 차단, 재시작(`bridge_restart`), 서명 5회 거부(`signature_refused`), 소비 뒤 쓰기 전에 무효(`reason`: `stale`·`exited`·`emergency`·`lease_lost`·`input_blocked`·`history_unavailable`) | 끝 |
+| `unconfirmed` | 5초 안에 바뀌지 않음, 관찰 중 프로세스 종료·재시작, 또는 관찰 중 다음 답이 쓰여 관찰이 끝남(S9 리뷰) | 끝 |
+| `delivery_unknown` | 쓰기(2단계면 어느 쪽이든) 5초 초과·실패, 재시작 때 `consumed`가 마지막. 다시 보내지 않는다 | 끝 |
+| `stale` (`reason?`) | 영역 변화·사라짐, 다른 입력, 프로세스 종료·generation 변경, 긴급 차단, 재시작(`bridge_restart`), 소비 뒤 쓰기 전에 무효(`reason`: `stale`·`exited`·`emergency`·`lease_lost`·`input_blocked`·`history_unavailable`) | 끝 |
 | `expired` | `expiresAt` 지남 | 끝 |
 
+- 엔진은 `pending`이 아닌 요청(끝 상태뿐 아니라 다음 상태가 오지 않은 `consumed`·`sent`도)을 `expiresAt` + 10분 뒤 메모리에서 잊는다. 그 뒤 그 ID의 답은 `approval.not_found`이고 늦게 온 상태는 아무것도 바꾸지 않는다.
+
 - **challenge kind `ai.approve`** (§10.3 approve-v1에 추가, 형식 변경 없음): `target`=실행 프로필 이름, `profileId`·`profileDigest`=실행 프로필, `cwd`=방의 작업 폴더(정규화 경로), `text`=`rawExcerpt`, `requestId`=요청 ID, `keyId`·`hostKey`=`""`(와이어에서는 필드 없음), `roomId`·`sessionId`·`generation`=지금 방. 필요한 방 권한은 `exec`. 언어 간 벡터: [security/approve-v1-vectors.json](security/approve-v1-vectors.json)(기존 kind 4개는 비트 단위로 그대로).
-- **서명의 범위(한계):** 서명은 **요청 전체(`target`·`cwd`·`profileDigest`·`rawExcerpt`·`requestId`·세션)**에 대한 것이고 **선택한 옵션은 서명 입력에 없다.** 옵션은 서버 상태(challengeId → 선택지)로 묶는다: `approval.sign`은 그 challenge를 받을 때 고른 선택지만 소비하며, 다른 선택지의 challenge는 앞의 것이 소비된 뒤 `approval.already_consumed`다. 서버가 장악되면 같은 요청의 다른 허용 선택지로 바꿀 수 있다는 뜻이며, 이는 서버를 믿는 범위 안이다.
+- **서명의 범위(한계, 유지):** 서명은 **요청 전체(`target`·`cwd`·`profileDigest`·`rawExcerpt`·`requestId`·세션)**에 대한 것이고 **선택한 옵션은 서명 입력에 없다.** 같은 기기가 두 선택지의 challenge를 받아 하나씩 서명해도 첫 서명은 그 challenge의 선택지만 소비하고 둘째는 `approval.already_consumed`다(시험으로 확인). 옵션은 서버 상태(challengeId → 선택지)로 묶는다: `approval.sign`은 그 challenge를 받을 때 고른 선택지만 소비하며, 다른 선택지의 challenge는 앞의 것이 소비된 뒤 `approval.already_consumed`다. 서버가 장악되면 같은 요청의 다른 허용 선택지로 바꿀 수 있다는 뜻이며, 이는 서버를 믿는 범위 안이다.
 - **재시작:** 엔진은 메모리에만 있다. 재시작 때 끝 상태가 없는 프롬프트는 `detected`만 있으면 `stale`, `consumed`가 마지막이면 `delivery_unknown`, `sent`가 마지막이면 `unconfirmed`(모두 `reason:"bridge_restart"`)로 영속한다.
 - 자동 승인은 없다. CLI가 "이미 승인했다"고 출력해도 출력일 뿐이며 상태를 바꾸는 것은 Bridge 엔진뿐이다. 후보 감지는 입력을 만들지 않고, 검사를 통과한 답만 바이트를 큐에 넣는다. secret 가림 기간 중에는 후보를 감지하지 않는다.
 - **Bridge는 CLI가 승인 없이 하는 일을 막을 수 없다.** 감지·답은 CLI가 묻는 경우의 편의일 뿐 격리가 아니다(THREAT_MODEL T15b).

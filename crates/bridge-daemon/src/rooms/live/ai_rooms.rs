@@ -15,6 +15,7 @@
 //! | `room.ready`, `room.start`, `room.stop` | `room.write` | `connect` |
 //! | `message.send`, `message.key`, `room.resize`, `interaction.input` | `room.write` | `exec` + lease |
 //! | `lease.acquire` (also `takeover`), `lease.release` | `room.write` | `exec` |
+//! | `approval.response`, `approval.sign`, `interaction.input{optionId}` (S9) | `room.write` + `room.approve` | `exec` + lease |
 //!
 //! A room that is being created (no record, phase `validating` to `awaiting_ready`) has no ACL:
 //! only its creator may use it. A room whose id is in the stored table but not in
@@ -132,8 +133,9 @@ pub(crate) struct AiLive {
     approvals: bridge_security::approval::ApprovalEngine,
     /// Outstanding `ai.approve` challenges and the answers they are for.
     signs: Mutex<std::collections::HashMap<String, approve::SignEntry>>,
-    /// Refused signatures per request (closed at `approve::SIGN_FAILURES_MAX`).
-    sign_failures: Mutex<std::collections::HashMap<String, u32>>,
+    /// Invalid signatures per `(request, device)` (that device gets no more challenges for the
+    /// request at `approve::SIGN_FAILURES_MAX`).
+    sign_failures: Mutex<std::collections::HashMap<(String, String), u32>>,
 }
 
 /// A room that is being created has no record and no ACL (its creator only).

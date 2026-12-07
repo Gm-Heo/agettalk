@@ -2407,6 +2407,27 @@ fn answer_of<'a>(id: &'a str) -> impl FnMut(&AiEvent) -> bool + 'a {
     move |ev| matches!(ev, AiEvent::InteractionDelivery { request_id, state, answer: true, .. } if request_id == id && *state != DeliveryState::Queued)
 }
 
+/// The second step of a yes/no answer: the room clock moves on by `step` (and again, a few
+/// times: the actor may take the letter's write result or the echo a moment after the test sees
+/// them) until the answer has its delivery state. Every event up to that one.
+async fn settle_answer(r: &Rig, l: &mut Live, id: &str, step: Duration) -> Vec<AiEvent> {
+    let mut done = answer_of(id);
+    let mut seen = Vec::new();
+    for _ in 0..40 {
+        r.clock.advance(step);
+        l.h.poke();
+        let end = tokio::time::Instant::now() + Duration::from_millis(50);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(end, l.rx.recv()).await {
+            let last = done(&ev);
+            seen.push(ev);
+            if last {
+                return seen;
+            }
+        }
+    }
+    panic!("no delivery state for {id}: {seen:?}");
+}
+
 /// S9: the handle takes an answer only with the room's checks passed and the check's bytes;
 /// the check sees the generation, the session and the digest of the prompt shown. The answer
 /// is announced `consumed` first, written once, and its prompt ends without a `stale`; the
@@ -2452,7 +2473,16 @@ async fn an_answer_is_written_once_with_the_servers_bytes_and_handled() {
         l.h.answer("b", &id, "no", |_, _, _| Ok::<_, ()>(Some(b"n\r".to_vec()))),
         Err(AnswerRefused::Room(AiError::LeaseNotHeld { .. }))
     ));
-    let seen = until(&mut l.rx, answer_of(&id)).await;
+    // S9 review: the letter alone first; nothing is `sent` yet.
+    eventually(|| l.term.written() == [b"y".to_vec()]).await;
+    // A line read up to Enter: the letter is echoed on the question's row.
+    l.term.output(b"y");
+    let mut seen = until(&mut l.rx, snapshot_with("[y/N] y")).await;
+    assert!(
+        !seen.iter().any(answer_of(&id)),
+        "not sent before its Enter: {seen:?}"
+    );
+    seen.extend(settle_answer(&r, &mut l, &id, CONFIRM_WINDOW).await);
     let consumed = seen
         .iter()
         .position(|e| matches!(e, AiEvent::InteractionConsumed { request_id, option_id, device_id, .. } if *request_id == id && option_id == "yes" && device_id == "a"))
@@ -2471,9 +2501,10 @@ async fn an_answer_is_written_once_with_the_servers_bytes_and_handled() {
         ),
         "an answered prompt is not stale: {seen:?}"
     );
-    assert_eq!(l.term.written(), [b"y\r".to_vec()]);
-    // The CLI echoes the answer and goes on: the region changes, `handled`.
-    l.term.output(b"y\r\nwriting a.txt\r\n");
+    // Then its Enter, in a second write.
+    assert_eq!(l.term.written(), [b"y".to_vec(), b"\r".to_vec()]);
+    // The CLI goes on; the region changed (the echo): `handled`.
+    l.term.output(b"\r\nwriting a.txt\r\n");
     let out = next_where(&mut l.rx, |e| {
         matches!(e, AiEvent::InteractionOutcome { .. })
     })
@@ -2493,7 +2524,7 @@ async fn an_answer_is_written_once_with_the_servers_bytes_and_handled() {
         )),
         "{after:?}"
     );
-    assert_eq!(l.term.written().len(), 1);
+    assert_eq!(l.term.written().len(), 2);
 }
 
 /// S9: an answer waits for its `consumed` to be recorded; if its prompt left the screen
@@ -2547,8 +2578,17 @@ async fn an_answer_is_written_only_while_its_prompt_is_shown_else_stale() {
     })
     .await;
     l.h.answer_recorded(&id);
-    next_where(&mut l.rx, answer_of(&id)).await;
-    assert_eq!(l.term.written(), [b"n\r".to_vec()]);
+    // S9 review: the letter, and no echo at all: no Enter; `sent` once `CONFIRM_MAX` passed.
+    eventually(|| l.term.written() == [b"n".to_vec()]).await;
+    let seen = settle_answer(&r, &mut l, &id, CONFIRM_MAX).await;
+    assert!(matches!(
+        seen.last(),
+        Some(AiEvent::InteractionDelivery {
+            state: DeliveryState::Sent,
+            ..
+        })
+    ));
+    assert_eq!(l.term.written(), [b"n".to_vec()]);
     r.clock.advance(ANSWER_WATCH);
     l.h.poke();
     let out = next_where(&mut l.rx, |e| {
@@ -2595,7 +2635,8 @@ async fn a_slow_answer_write_is_delivery_unknown_and_never_resent() {
             .all(|e| !matches!(e, AiEvent::InteractionOutcome { .. })),
         "{later:?}"
     );
-    assert_eq!(l.term.written(), [b"y\r".to_vec()], "written once");
+    // Its letter, once; never its Enter.
+    assert_eq!(l.term.written(), [b"y".to_vec()], "written once");
     assert_eq!(l.term.started.load(Ordering::SeqCst), 1);
 }
 
@@ -2665,4 +2706,228 @@ async fn no_answerable_prompt_during_a_secret_over_the_limit_or_under_the_lock()
         Err(AnswerRefused::Room(AiError::EmergencyLocked))
     ));
     assert!(l.term.written().iter().all(|w| w != b"y\r"));
+}
+
+// ------------------------------------------------------------------------- S9 review fixes
+
+/// S9 review [1]: a CLI that reads single keys takes the letter alone and asks its next question
+/// at once: no Enter is written (it would answer that question, unsigned). The answer is `sent`
+/// (its letter was written) and `handled`; the next question is a new request.
+#[tokio::test]
+async fn a_raw_cli_gets_the_letter_and_no_enter() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    let (id, _, answers, _) = shown_prompt(&r, &mut l, "Overwrite a.txt? [y/N] ").await;
+    l.h.answer("a", &id, "yes", |_, _, _| {
+        Ok::<_, ()>(Some(answers[0].clone()))
+    })
+    .unwrap();
+    eventually(|| l.term.written() == [b"y".to_vec()]).await;
+    // It echoes the key itself, moves on and asks again right away.
+    l.term.output(b"y\r\nfirst:y\r\nDelete b.txt? [Y/n] ");
+    let seen = settle_answer(&r, &mut l, &id, CONFIRM_WINDOW).await;
+    assert!(
+        matches!(
+            seen.last(),
+            Some(AiEvent::InteractionDelivery {
+                state: DeliveryState::Sent,
+                ..
+            })
+        ),
+        "{seen:?}"
+    );
+    let out = next_where(&mut l.rx, |e| {
+        matches!(e, AiEvent::InteractionOutcome { .. })
+    })
+    .await;
+    assert!(
+        matches!(out, AiEvent::InteractionOutcome { handled: true, request_id, .. } if request_id == id)
+    );
+    assert_eq!(l.term.written(), [b"y".to_vec()], "no Enter");
+    // The next question is a request of its own, after the quiet.
+    r.clock.advance(DETECT_SETTLE);
+    l.h.poke();
+    let det = next_where(&mut l.rx, |e| {
+        matches!(e, AiEvent::InteractionDetected { .. })
+    })
+    .await;
+    let AiEvent::InteractionDetected {
+        request_id, title, ..
+    } = det
+    else {
+        unreachable!()
+    };
+    assert_ne!(request_id, id);
+    assert_eq!(title, "Delete b.txt? [Y/n]");
+    assert_eq!(l.term.written().len(), 1);
+}
+
+/// S9 review [1]: between the letter and its Enter the lease is taken over, or the emergency lock
+/// comes: no Enter (the answer is `sent`: its letter was written).
+#[tokio::test]
+async fn no_enter_after_a_takeover_or_under_the_emergency_lock() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    let (id, _, answers, _) = shown_prompt(&r, &mut l, "Overwrite a.txt? [y/N] ").await;
+    l.h.answer("a", &id, "yes", |_, _, _| {
+        Ok::<_, ()>(Some(answers[0].clone()))
+    })
+    .unwrap();
+    eventually(|| l.term.written() == [b"y".to_vec()]).await;
+    l.term.output(b"y");
+    next_where(&mut l.rx, snapshot_with("[y/N] y")).await;
+    assert_eq!(l.h.acquire_lease("b", true), Ok(Some("a".into())));
+    let seen = settle_answer(&r, &mut l, &id, CONFIRM_WINDOW).await;
+    assert!(matches!(
+        seen.last(),
+        Some(AiEvent::InteractionDelivery {
+            state: DeliveryState::Sent,
+            ..
+        })
+    ));
+    assert_eq!(
+        l.term.written(),
+        [b"y".to_vec()],
+        "no Enter for another holder"
+    );
+    // The next question, answered by the new holder; the emergency lock before its Enter.
+    let (id, _, answers, _) = shown_prompt(&r, &mut l, "\r\nDelete b.txt? [y/N] ").await;
+    l.h.answer("b", &id, "yes", |_, _, _| {
+        Ok::<_, ()>(Some(answers[0].clone()))
+    })
+    .unwrap();
+    eventually(|| l.term.written().len() == 2).await;
+    l.term.output(b"y");
+    next_where(&mut l.rx, snapshot_with("b.txt? [y/N] y")).await;
+    l.h.emergency_lock();
+    let seen = settle_answer(&r, &mut l, &id, CONFIRM_WINDOW).await;
+    assert!(matches!(
+        seen.last(),
+        Some(AiEvent::InteractionDelivery {
+            state: DeliveryState::Sent,
+            ..
+        })
+    ));
+    assert_eq!(
+        l.term.written(),
+        [b"y".to_vec(), b"y".to_vec()],
+        "no Enter under the emergency lock"
+    );
+}
+
+/// S9 review [5]: an answer still watched (written, its region unchanged so far) when the next
+/// answer is written ends `unconfirmed` then, with its event, never silently.
+#[tokio::test]
+async fn a_watched_answer_overtaken_by_the_next_ends_unconfirmed() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    let (first, options, answers, _) = shown_prompt(&r, &mut l, "Press Enter to continue").await;
+    assert_eq!(
+        (options, &answers),
+        (vec!["enter".to_owned()], &vec![b"\r".to_vec()])
+    );
+    l.h.answer("a", &first, "enter", |_, _, _| {
+        Ok::<_, ()>(Some(answers[0].clone()))
+    })
+    .unwrap();
+    next_where(&mut l.rx, answer_of(&first)).await;
+    // The CLI asks the next question below; the first one's row stays as it was.
+    let (second, _, answers, _) = shown_prompt(&r, &mut l, "\r\nContinue? (y/n) ").await;
+    l.h.answer("a", &second, "no", |_, _, _| {
+        Ok::<_, ()>(Some(answers[1].clone()))
+    })
+    .unwrap();
+    let out = next_where(&mut l.rx, |e| {
+        matches!(e, AiEvent::InteractionOutcome { .. })
+    })
+    .await;
+    assert!(
+        matches!(&out, AiEvent::InteractionOutcome { handled: false, request_id, .. } if *request_id == first),
+        "{out:?}"
+    );
+}
+
+/// S9 review [3]: a shell room (high risk) looks for no prompt: a `(y/n)` a command prints is
+/// no request, nothing is answerable, and nothing is written for it.
+#[tokio::test]
+async fn a_shell_room_offers_no_answer() {
+    let mut p = profile(Readiness::UserConfirm);
+    p.spec.class = ExecClass::Shell;
+    let fake = Arc::new(FakeProfiles(Mutex::new(Ok(p))));
+    let r = rig_with(fake.clone(), fake);
+    let mut l = live(&r, "r", "a").await;
+    assert!(l.h.shell());
+    for text in [
+        "rm: remove a.txt? (y/n) ",
+        "\r\nPick\r\n\u{276f} 1. Yes\r\n  2. No\r\n",
+    ] {
+        r.clock.advance(SNAPSHOT_EVERY);
+        l.term.output(text.as_bytes());
+        next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await;
+        r.clock.advance(DETECT_SETTLE);
+        l.h.poke();
+        let seen = drain_for(&mut l.rx, Duration::from_millis(150)).await;
+        assert!(
+            seen.iter()
+                .all(|e| !matches!(e, AiEvent::InteractionDetected { .. })),
+            "{seen:?}"
+        );
+        l.h.answer("a", "int-any", "no", |_, _, screen| {
+            assert_eq!(screen, None, "nothing answerable is shown");
+            Ok::<_, ()>(None)
+        })
+        .unwrap();
+    }
+    assert!(l.term.written().is_empty());
+}
+
+/// S9 review [6]: while the history cannot record, an answer is refused before it is checked
+/// (nothing consumed); one consumed right before the history fails is never written
+/// (`history_unavailable`), also if its record comes late.
+#[tokio::test]
+async fn an_answer_and_a_history_that_fails() {
+    let r = rig_recorded(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    let (id, _, answers, _) = shown_prompt(&r, &mut l, "Overwrite? [y/N] ").await;
+    assert!(l.h.history_failed());
+    let mut checked = false;
+    let refused = l.h.answer("a", &id, "no", |_, _, _| {
+        checked = true;
+        Ok::<_, ()>(Some(answers[1].clone()))
+    });
+    assert_eq!(refused, Err(AnswerRefused::Room(AiError::InputLocked)));
+    assert!(!checked, "refused before the check");
+    assert!(l.h.history_ok());
+    assert_eq!(
+        l.h.answer("a", &id, "no", |_, _, _| Ok::<_, ()>(Some(
+            answers[1].clone()
+        ))),
+        Ok(true)
+    );
+    next_where(&mut l.rx, |e| {
+        matches!(e, AiEvent::InteractionConsumed { .. })
+    })
+    .await;
+    assert!(l.h.history_failed());
+    let ev = next_where(&mut l.rx, answer_of(&id)).await;
+    assert!(
+        matches!(
+            ev,
+            AiEvent::InteractionDelivery {
+                state: DeliveryState::Failed(FailReason::HistoryUnavailable),
+                ..
+            }
+        ),
+        "{ev:?}"
+    );
+    l.h.answer_recorded(&id);
+    l.h.poke();
+    let later = drain_for(&mut l.rx, Duration::from_millis(100)).await;
+    assert!(
+        later
+            .iter()
+            .all(|e| !matches!(e, AiEvent::InteractionDelivery { .. })),
+        "{later:?}"
+    );
+    assert!(l.term.written().is_empty());
 }

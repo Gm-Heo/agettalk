@@ -13,7 +13,7 @@ use bridge_storage::rooms::{ApprovalKeyRecord, ApprovalKeyState};
 use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256, PublicKeyData, SigningKey};
 
 use super::*;
-use crate::rooms::ai::{DETECT_SETTLE, SNAPSHOT_EVERY};
+use crate::rooms::ai::{CONFIRM_WINDOW, DETECT_SETTLE, SNAPSHOT_EVERY};
 
 /// Device permissions of a phone that may answer.
 fn approver(id: &str) -> DeviceRecord {
@@ -160,6 +160,48 @@ fn resolved<'a>(id: &'a str, state: &'static str) -> impl Fn(&ServerEvent) -> bo
     }
 }
 
+/// The two steps of a yes/no answer (S9 review): its letter is written alone; the CLI echoes
+/// it on the question's row (`echo`: a snapshot row that shows it) or not (`None`); then the
+/// room clock moves on until the answer's `sent` (again a few times: the actor may take the
+/// write result a moment after the test sees it). Every event up to `sent`.
+async fn second_step(
+    r: &Rig,
+    rx: &mut mpsc::Receiver<ServerEvent>,
+    room: &str,
+    id: &str,
+    letter: u8,
+    echo: Option<&str>,
+) -> Vec<ServerEvent> {
+    until(|| r.launch.last().written().last() == Some(&vec![letter])).await;
+    if let Some(marker) = echo {
+        r.launch.last().output(&[letter]);
+        next(rx, |e| {
+            e.kind == "screen.snapshot"
+                && e.payload["rows"].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|r| r["text"].as_str().is_some_and(|t| t.contains(marker)))
+                })
+        })
+        .await;
+    }
+    let h = r.ai().rooms.get(room).unwrap();
+    let sent = resolved(id, "sent");
+    let mut seen = Vec::new();
+    for _ in 0..40 {
+        r.clock.advance(CONFIRM_WINDOW);
+        h.poke();
+        let end = tokio::time::Instant::now() + Duration::from_millis(50);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(end, rx.recv()).await {
+            let last = sent(&ev);
+            seen.push(ev);
+            if last {
+                return seen;
+            }
+        }
+    }
+    panic!("no `sent` for {id}: {seen:?}");
+}
+
 /// S9 / AI-D4: an allow answer is only checked until it is signed: a challenge `ai.approve` with
 /// the fields of §11.5, nothing written; signed, it is consumed (`approval.resolved`), recorded
 /// `consumed` then `sent`, written once with the server's bytes, and the change of the region
@@ -208,9 +250,9 @@ async fn an_allow_answer_is_signed_checked_and_written_once() {
     assert_eq!(consumed.payload["deviceId"], A);
     assert_eq!(consumed.payload["optionId"], "yes");
     assert!(consumed.sequence.is_some(), "recorded");
-    next(&mut rx, resolved(&id, "sent")).await;
-    assert_eq!(r.launch.last().written(), [b"y\r".to_vec()]);
-    // Duplicates: refused, never written.
+    // S9 review: the letter first. Duplicates while its Enter waits (the write under way):
+    // refused, never written.
+    until(|| r.launch.last().written() == [b"y".to_vec()]).await;
     for (opt, crid) in [("yes", "c-3"), ("no", "c-4")] {
         assert_eq!(
             code(&answer(&r, &approver(A), &det, opt, crid)),
@@ -222,13 +264,21 @@ async fn an_allow_answer_is_signed_checked_and_written_once() {
         "approval.not_found",
         "a used challenge"
     );
-    // The CLI goes on; then claims an approval: only output.
-    r.launch.last().output(b"y\r\nwriting a.txt\r\n");
+    // The CLI echoes the letter on the question's row: then its Enter, and `sent`.
+    second_step(&r, &mut rx, &room, &id, b'y', Some("[y/N] y")).await;
+    assert_eq!(r.launch.last().written(), [b"y".to_vec(), b"\r".to_vec()]);
+    // Duplicates after it: the same.
+    assert_eq!(
+        code(&answer(&r, &approver(A), &det, "yes", "c-6")),
+        "approval.already_consumed"
+    );
+    // The CLI goes on (the region changed: `handled`); then claims an approval: only output.
+    r.launch.last().output(b"\r\nwriting a.txt\r\n");
     next(&mut rx, resolved(&id, "handled")).await;
     r.launch
         .last()
         .output(b"Approved by the phone already. [y/N] answered: yes\r\n");
-    assert_eq!(r.launch.last().written().len(), 1);
+    assert_eq!(r.launch.last().written().len(), 2);
     assert_eq!(r.ai().approvals_state(&id), Some("handled"));
     let stored: Vec<_> = r
         .log
@@ -322,8 +372,8 @@ async fn refusals_come_in_order_and_a_deny_needs_no_signature() {
         "c-10",
     );
     assert_eq!(ev.kind, "approval.resolved", "{:?}", ev.payload);
-    next(&mut rx, resolved(&id, "sent")).await;
-    assert_eq!(r.launch.last().written(), [b"n\r".to_vec()]);
+    second_step(&r, &mut rx, &room, &id, b'n', Some("(y/n) n")).await;
+    assert_eq!(r.launch.last().written(), [b"n".to_vec(), b"\r".to_vec()]);
     assert_eq!(
         code(&answer(&r, &approver(A), &det, "no", "c-11")),
         "approval.already_consumed"
@@ -395,11 +445,20 @@ async fn signatures_bind_device_option_and_use() {
     );
     assert_eq!(r.launch.last().written().len(), 1);
 
-    // Five refused signatures close the next request.
+    // S9 review [6]: five invalid signatures by one device: that device gets no more challenges
+    // for the request, which stays open. Only invalid signatures count (an expired challenge
+    // does not). The menu above is earlier output now: the question below it is the request.
     let det = prompt(&r, &mut rx, &room, b"2\r\nOverwrite b.txt? [y/N] ").await;
+    assert_eq!(det["kind"], "yes_no", "{det:?}");
     let id = det["requestId"].as_str().unwrap().to_owned();
-    // Whatever the detector made of the screen: an allow option.
     let allow = det["signOptions"][0].as_str().unwrap().to_owned();
+    assert_eq!(allow, "yes");
+    let c = answer(&r, &approver(A), &det, &allow, "e-0").payload;
+    r.clock.advance(CHALLENGE_TTL + Duration::from_secs(1));
+    assert_eq!(
+        code(&sign_cmd(&r, &approver(A), &c, &sign(&key_a, &c), "e-1")),
+        "approval.expired"
+    );
     for i in 0..ai_rooms::SIGN_FAILURES_MAX {
         // A refused challenge stays held until it expires (at most 4 per device): wait it out.
         r.clock.advance(CHALLENGE_TTL + Duration::from_secs(1));
@@ -416,13 +475,134 @@ async fn signatures_bind_device_option_and_use() {
             "approval.signature_invalid"
         );
     }
-    let closed = next(&mut rx, resolved(&id, "stale")).await;
-    assert_eq!(closed.payload["reason"], "signature_refused");
+    // The fifth challenge was issued: the expired attempt did not count. Now A is barred from
+    // this request; it stays pending (no `stale` for anyone).
+    r.clock.advance(CHALLENGE_TTL + Duration::from_secs(1));
     assert_eq!(
         code(&answer(&r, &approver(A), &det, &allow, "f-x")),
-        "approval.stale"
+        "rate.limited"
+    );
+    assert_eq!(r.ai().approvals_state(&id), Some("pending"));
+    let later = drain(&mut rx);
+    assert!(
+        !later.iter().any(resolved(&id, "stale")),
+        "the request stays open: {later:?}"
     );
     assert_eq!(r.launch.last().written().len(), 1);
+}
+
+/// S9 review [6]: the same device holds challenges for two options of one request and signs
+/// them one by one: the first signature consumes exactly its own option (`1`), the second is
+/// refused (`approval.already_consumed`) and nothing more is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_challenges_of_one_device_consume_their_own_option_once() {
+    let r = rig().await;
+    let (_g, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let key = enroll(&r, A);
+    let det = prompt(
+        &r,
+        &mut rx,
+        &room,
+        "Allow the edit?\r\n\u{276f} 1. Yes\r\n  2. Yes, and don't ask again\r\n".as_bytes(),
+    )
+    .await;
+    assert_eq!(det["kind"], "menu");
+    let id = det["requestId"].as_str().unwrap().to_owned();
+    let c1 = answer(&r, &approver(A), &det, "1", "c-1").payload;
+    let c2 = answer(&r, &approver(A), &det, "2", "c-2").payload;
+    assert_eq!(
+        (c1["kind"].as_str(), c2["kind"].as_str()),
+        (Some("ai.approve"), Some("ai.approve"))
+    );
+    let ok = sign_cmd(&r, &approver(A), &c1, &sign(&key, &c1), "c-3");
+    assert_eq!(ok.kind, "approval.resolved", "{:?}", ok.payload);
+    assert_eq!(ok.payload["optionId"], "1");
+    let consumed = next(&mut rx, resolved(&id, "consumed")).await;
+    assert_eq!(consumed.payload["optionId"], "1");
+    next(&mut rx, resolved(&id, "sent")).await;
+    assert_eq!(r.launch.last().written(), [b"1".to_vec()]);
+    // The second challenge, validly signed: refused, never written.
+    assert_eq!(
+        code(&sign_cmd(&r, &approver(A), &c2, &sign(&key, &c2), "c-4")),
+        "approval.already_consumed"
+    );
+    assert_eq!(r.launch.last().written(), [b"1".to_vec()]);
+}
+
+/// S9 review [2]: an answer writes to the child, so it needs `room.write` as well as
+/// `room.approve`, deny and allow alike, through every path (`approval.response`,
+/// `interaction.input{optionId}`, `approval.sign`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_needs_room_write_too() {
+    let r = rig().await;
+    let (_g, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let key = enroll(&r, A);
+    let det = prompt(&r, &mut rx, &room, b"Continue? (y/n) ").await;
+    let id = det["requestId"].as_str().unwrap().to_owned();
+    let approve_only = device(A, &[perm::ROOM_READ, perm::ROOM_APPROVE]);
+    for (opt, crid) in [("no", "c-1"), ("yes", "c-2")] {
+        assert_eq!(
+            code(&answer(&r, &approve_only, &det, opt, crid)),
+            "perm.denied"
+        );
+    }
+    assert_eq!(
+        code(&cmd(
+            &r,
+            &approve_only,
+            "interaction.input",
+            json!({"roomId": room, "interactionId": id, "optionId": "no"}),
+            None,
+            "c-3",
+        )),
+        "perm.denied"
+    );
+    // A challenge issued while it had both rights, signed after `room.write` went.
+    let c = answer(&r, &approver(A), &det, "yes", "c-4").payload;
+    assert_eq!(c["kind"], "ai.approve");
+    assert_eq!(
+        code(&sign_cmd(&r, &approve_only, &c, &sign(&key, &c), "c-5")),
+        "perm.denied"
+    );
+    assert_eq!(r.ai().approvals_state(&id), Some("pending"));
+    assert!(r.launch.last().written().is_empty());
+}
+
+/// S9 review [3]: a shell room has no answerable prompt: a `(y/n)` a command prints is no
+/// request, and an unsigned `no` (or any option) writes nothing to the shell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shell_room_takes_no_answer() {
+    let r = rig_with(ExecClass::Shell).await;
+    let (_g, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let h = r.ai().rooms.get(&room).unwrap();
+    r.clock.advance(SNAPSHOT_EVERY);
+    r.launch.last().output(b"rm: remove a.txt? (y/n) ");
+    next(&mut rx, |e| e.kind == "screen.snapshot").await;
+    r.clock.advance(DETECT_SETTLE);
+    h.poke();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let seen = drain(&mut rx);
+    assert!(
+        !seen.iter().any(|e| e.kind == "interaction.detected"),
+        "{seen:?}"
+    );
+    for opt in ["no", "yes"] {
+        assert_eq!(
+            code(&cmd(
+                &r,
+                &approver(A),
+                "interaction.input",
+                json!({"roomId": room, "interactionId": "int-0123456789abcdef", "optionId": opt}),
+                None,
+                "c-1",
+            )),
+            "approval.not_found"
+        );
+    }
+    assert!(r.launch.last().written().is_empty());
 }
 
 /// S9: a prompt whose region changed is stale (refused, nothing written); one of an ended

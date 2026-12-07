@@ -59,8 +59,8 @@ use super::launch::{
 use super::lease::Lease;
 use super::limits::{AiLimits, PendingRoom, ProcessSlot};
 use super::output::{
-    ANSWER_WATCH, Budget, DETECT_SETTLE, GAP_IDS, PromptBudget, Prompts, answer_bytes,
-    region_digest,
+    ANSWER_WATCH, Budget, CONFIRM_MAX, CONFIRM_QUIET, CONFIRM_WINDOW, DETECT_SETTLE, GAP_IDS,
+    PromptBudget, Prompts, answer_bytes, echo_shown, region_digest, two_step,
 };
 use super::queue::{InputItem, InputQueue};
 use super::types::{
@@ -1093,6 +1093,46 @@ struct Watch {
     changed: bool,
 }
 
+/// A yes/no answer written in two steps (S9 review): its letter went (or goes) to the child
+/// first; its Enter follows only if, once the screen settled ([`Confirm::due`]), the question is
+/// still shown with the letter echoed right after it and the cursor behind
+/// ([`super::output::echo_shown`]: a line read up to Enter). Otherwise the answer ends without an
+/// Enter (a CLI that takes single keys has it already, and a left-over Enter would answer
+/// whatever it asks next, unsigned). Both writes are one answer: one `sent` (after the second
+/// step), or `delivery_unknown` if either write fails; nothing else is written in between, and
+/// nothing is written again.
+struct Confirm {
+    request_id: String,
+    /// The device whose answer it is: the Enter is written only while it holds the lease.
+    device: String,
+    /// The letter's write.
+    seq: u64,
+    letter: u8,
+    /// The question's region, its rows (trimmed) and the cursor when the letter was handed over.
+    region: (u16, u16),
+    before: Vec<String>,
+    cursor: (u16, u16),
+    /// When the letter's write ended well (`None` while it runs).
+    written: Option<Instant>,
+    /// The last output since the letter was handed over.
+    output: Option<Instant>,
+}
+
+impl Confirm {
+    /// When the screen is judged: [`CONFIRM_WINDOW`] after the letter's write and
+    /// [`CONFIRM_QUIET`] after the last output, at most [`CONFIRM_MAX`] after the write (no
+    /// output at all: at [`CONFIRM_MAX`]). `None` while the letter's write runs.
+    fn due(&self) -> Option<Instant> {
+        let w = self.written?;
+        let cap = w + CONFIRM_MAX;
+        let t = match self.output {
+            Some(o) => (w + CONFIRM_WINDOW).max(o + CONFIRM_QUIET),
+            None => cap,
+        };
+        Some(t.min(cap))
+    }
+}
+
 fn region_texts(rows: &[String], r: (u16, u16)) -> Vec<String> {
     let (a, b) = (usize::from(r.0), usize::from(r.1));
     rows.iter()
@@ -1143,6 +1183,8 @@ struct Actor {
     prompt_checked: bool,
     /// The answer written last, until its outcome is known (S9).
     watch: Option<Watch>,
+    /// A yes/no answer between its letter and its Enter (no other item goes meanwhile).
+    confirm: Option<Confirm>,
     /// The room is `active` (prompts are looked for only then).
     active: bool,
     /// Pieces made under the room lock, handled once it is released.
@@ -1378,9 +1420,13 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
         prompts: Prompts::default(),
         prompt_budget: PromptBudget::new(now),
         inputs: 0,
-        detectors: plan.spec.approval.detectors == Detectors::Basic,
+        // S9 review: never in a shell room (high risk: whatever a command prints there would
+        // be offered as a question, and a `no` needs no signature).
+        detectors: plan.spec.approval.detectors == Detectors::Basic
+            && plan.spec.class != bridge_rooms::exec_profile::ExecClass::Shell,
         prompt_checked: true,
         watch: None,
+        confirm: None,
         active: false,
         held: Vec::new(),
         snap_rows: Vec::new(),
@@ -1483,9 +1529,14 @@ impl Actor {
             .then(|| self.last_snapshot.map_or(now, |t| t + SNAPSHOT_EVERY));
         let write = self.in_flight.as_ref().map(|f| f.started + WRITE_TIMEOUT);
         // No new prompt is looked for while a secret is answered (its end wakes the actor).
-        let detect = (self.active && self.detectors && !self.prompt_checked && !self.asm.masking())
-            .then(|| self.last_output.map(|t| t + DETECT_SETTLE))
-            .flatten();
+        let detect = (self.active
+            && self.detectors
+            && !self.prompt_checked
+            && !self.asm.masking()
+            && self.confirm.is_none())
+        .then(|| self.last_output.map(|t| t + DETECT_SETTLE))
+        .flatten();
+        let confirm = self.confirm.as_ref().and_then(Confirm::due);
         let assembly = self.asm.next_deadline();
         let mask = self.secret.as_ref().and_then(SecretHold::end);
         let watch = self
@@ -1497,7 +1548,7 @@ impl Actor {
         let gap =
             (self.gap_bytes > 0 || self.gap_prompts > 0).then(|| self.gap_retry.unwrap_or(now));
         [
-            extra, lease, quiet, snapshot, write, mask, detect, assembly, gap, watch,
+            extra, lease, quiet, snapshot, write, mask, detect, assembly, gap, watch, confirm,
         ]
         .into_iter()
         .flatten()
@@ -1637,6 +1688,7 @@ impl Actor {
     /// Time limits, events made by the handle, the next item.
     fn step(&mut self) {
         let now = self.now();
+        self.confirm_step(now);
         let core = self.core.clone();
         let mut out = Vec::new();
         #[cfg(test)]
@@ -1662,6 +1714,7 @@ impl Actor {
                 self.block(&mut s, &mut out);
             }
             let next = if self.in_flight.is_none()
+                && self.confirm.is_none()
                 && !s.input_locked()
                 && s.head_ready(core.deps.recorded_input)
             {
@@ -1767,6 +1820,104 @@ impl Actor {
         self.handle_pieces(held, now);
     }
 
+    /// The second step of a yes/no answer, once due ([`Confirm::due`]): its Enter goes to the
+    /// writer only if the screen shows the letter echoed on the question's row with the cursor
+    /// right after it, and, under the room lock, input is not locked (emergency, history, a
+    /// blocked write, the end), the answering device is not revoked and still holds the lease.
+    /// Otherwise the answer ends without an Enter: `sent` (its letter was written) and its region
+    /// watched from now on.
+    fn confirm_step(&mut self, now: Instant) {
+        if self
+            .confirm
+            .as_ref()
+            .and_then(Confirm::due)
+            .is_none_or(|t| now < t)
+        {
+            return;
+        }
+        let Some(c) = self.confirm.take() else {
+            return;
+        };
+        let echoed = echo_shown(
+            &c.before,
+            c.region,
+            c.cursor,
+            c.letter,
+            &self.conv.row_texts(),
+            self.conv.cursor_position(),
+        );
+        let core = self.core.clone();
+        let target = Target::Interaction(c.request_id.clone(), true);
+        let mut out = Vec::new();
+        {
+            let mut s = core.lock();
+            let holder = s.lease_holder(&core.room_id, now);
+            let allowed = !s.input_locked()
+                && holder.as_deref() == Some(c.device.as_str())
+                && !core.is_revoked(&c.device);
+            // What the handle did meanwhile goes first.
+            out.append(&mut s.pending);
+            let handed = if echoed && allowed {
+                self.inputs += 1;
+                if let Some(id) = self.prompts.consume() {
+                    s.prompt = None;
+                    out.push(AiEvent::InteractionStale {
+                        room_id: core.room_id.clone(),
+                        request_id: id,
+                    });
+                }
+                if let Some(h) = &mut self.secret {
+                    h.enter = true;
+                }
+                self.next_seq += 1;
+                let seq = self.next_seq;
+                if let Some(w) = &mut self.watch
+                    && w.request_id == c.request_id
+                {
+                    w.seq = seq;
+                }
+                self.in_flight = Some(InFlight {
+                    seq,
+                    started: now,
+                    target,
+                });
+                let ok = self
+                    .jobs
+                    .as_ref()
+                    .is_some_and(|j| j.try_send((seq, b"\r".to_vec())).is_ok());
+                if !ok {
+                    // The writer is gone: the answer is `delivery_unknown`.
+                    self.block(&mut s, &mut out);
+                }
+                true
+            } else {
+                if !echoed {
+                    tracing::info!(room = %core.room_id, "a yes/no answer's letter was taken without a line (or the screen moved on): no Enter");
+                }
+                false
+            };
+            if !handed {
+                out.extend(self.target_event(
+                    &Target::Interaction(c.request_id.clone(), true),
+                    DeliveryState::Sent,
+                ));
+                if let Some(w) = &mut self.watch
+                    && w.request_id == c.request_id
+                {
+                    w.written = Some(now);
+                }
+            }
+            if s.state_dirty {
+                s.state_dirty = false;
+                out.push(core.state_event(&mut s));
+            }
+        }
+        for ev in out {
+            core.emit(ev);
+        }
+        self.settle_watch(now);
+    }
+
     /// Hand one item to the writer, as bytes made with the terminal modes of now. Called with
     /// the room lock held; the hand-over itself never blocks.
     fn dispatch(&mut self, s: &mut Shared, item: InputItem, now: Instant, out: &mut Vec<AiEvent>) {
@@ -1784,11 +1935,38 @@ impl Actor {
                 return;
             };
             s.prompt = None;
+            // The answer before it, still watched (written, its region unchanged so far), ends
+            // now: `unconfirmed` (S9 review [5]).
+            if let Some(old) = self.watch.take()
+                && old.written.is_some()
+            {
+                out.push(AiEvent::InteractionOutcome {
+                    room_id: self.core.room_id.clone(),
+                    request_id: old.request_id,
+                    handled: old.changed,
+                });
+            }
+            let texts = region_texts(&self.conv.row_texts(), rows);
+            if let InputItem::InteractionReply { bytes, .. } = &item
+                && let Some(letter) = two_step(bytes)
+            {
+                self.confirm = Some(Confirm {
+                    request_id: request_id.clone(),
+                    device: item.device_id().to_owned(),
+                    seq: self.next_seq + 1,
+                    letter,
+                    region: rows,
+                    before: texts.clone(),
+                    cursor: self.conv.cursor_position(),
+                    written: None,
+                    output: None,
+                });
+            }
             self.watch = Some(Watch {
                 request_id: request_id.clone(),
                 seq: self.next_seq + 1,
                 rows,
-                texts: region_texts(&self.conv.row_texts(), rows),
+                texts,
                 written: None,
                 changed: false,
             });
@@ -1817,10 +1995,17 @@ impl Actor {
                 bytes,
                 answer,
                 ..
-            } => (
-                Target::Interaction(request_id.clone(), *answer),
-                Some(bytes.clone()),
-            ),
+            } => {
+                // A two-step yes/no answer: its letter alone now (see `Confirm`).
+                let first = match &self.confirm {
+                    Some(c) if c.seq == self.next_seq + 1 => vec![c.letter],
+                    _ => bytes.clone(),
+                };
+                (
+                    Target::Interaction(request_id.clone(), *answer),
+                    Some(first),
+                )
+            }
         };
         let Some(bytes) = bytes else {
             // Checked when queued; cannot happen. Nothing was written.
@@ -1860,7 +2045,8 @@ impl Actor {
         let enter = match &item {
             InputItem::UserText { .. } => true,
             InputItem::Key { name, .. } => name == "enter",
-            InputItem::InteractionReply { bytes, .. } => bytes.contains(&b'\r'),
+            // What is written now (a two-step answer's Enter counts when it is written).
+            InputItem::InteractionReply { .. } => bytes.contains(&b'\r'),
         };
         match &item {
             InputItem::UserText { secret: true, .. } => {
@@ -1924,6 +2110,10 @@ impl Actor {
             if self.watch.as_ref().is_some_and(|w| w.seq == f.seq) {
                 self.watch = None;
             }
+            // Nor an Enter after a letter whose write did not end well.
+            if self.confirm.as_ref().is_some_and(|c| c.seq == f.seq) {
+                self.confirm = None;
+            }
             // A secret's write that never ended may have reached the child: its hold starts now.
             let now = self.now();
             if let Some(h) = &mut self.secret
@@ -1955,6 +2145,17 @@ impl Actor {
             && h.seq == seq
         {
             h.written.get_or_insert(now);
+        }
+        if ok
+            && let Some(c) = &mut self.confirm
+            && c.seq == seq
+            && c.written.is_none()
+        {
+            // The letter of a two-step answer is written: `sent` once its second step is
+            // decided ([`Self::confirm_step`]).
+            c.written = Some(now);
+            self.in_flight = None;
+            return;
         }
         if ok {
             if let Some(f) = self.in_flight.take()
@@ -2030,6 +2231,21 @@ impl Actor {
                 out.extend(self.target_event(&f.target, DeliveryState::DeliveryUnknown));
                 if self.watch.as_ref().is_some_and(|w| w.seq == f.seq) {
                     self.watch = None;
+                }
+            }
+            // A two-step answer whose letter was written: `sent` without its Enter.
+            if let Some(c) = self.confirm.take()
+                && c.written.is_some()
+            {
+                out.extend(self.target_event(
+                    &Target::Interaction(c.request_id.clone(), true),
+                    DeliveryState::Sent,
+                ));
+                let now = self.now();
+                if let Some(w) = &mut self.watch
+                    && w.request_id == c.request_id
+                {
+                    w.written = Some(now);
                 }
             }
             for item in s.queue.drain() {
@@ -2109,6 +2325,9 @@ impl Actor {
         self.quiet_sent = false;
         self.snapshot_dirty = true;
         self.prompt_checked = false;
+        if let Some(c) = &mut self.confirm {
+            c.output = Some(now);
+        }
         // The assembler marks the rows a secret made change before it takes any of them.
         let pieces = self.asm.on_output(&mut self.conv, now);
         self.handle_pieces(pieces, now);
@@ -2226,7 +2445,9 @@ impl Actor {
         let quiet = self
             .last_output
             .is_some_and(|t| now.saturating_duration_since(t) >= DETECT_SETTLE);
-        let looking = self.active && self.detectors && !self.asm.masking();
+        // Not between a yes/no answer's letter and its Enter: the screen is judged first.
+        let looking =
+            self.active && self.detectors && !self.asm.masking() && self.confirm.is_none();
         if !(looking && !self.prompt_checked && quiet) {
             return;
         }

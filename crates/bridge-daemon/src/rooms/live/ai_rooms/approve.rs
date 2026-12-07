@@ -8,8 +8,9 @@
 //! `interaction.input{interactionId, optionId}`; it never sends bytes.
 //!
 //! # Checks, in this order
-//! 1. the request exists (`approval.not_found`); 2. device permission `room.approve`
-//!    (`perm.denied`); 3. the room's ACL `exec` of the TLS principal (`perm.denied`); then, under
+//! 1. the request exists (`approval.not_found`); 2. device permissions `room.approve` and
+//!    `room.write` (`perm.denied`; an answer writes to the child, as `interaction.input` does);
+//!    3. the room's ACL `exec` of the TLS principal (`perm.denied`); then, under
 //!    the room's lock ([`AiRoomHandle::answer`]): 4. the emergency lock, the input lock, a revoked
 //!    device; 5. the lease (another holder: `lease.not_held`; a free one is taken); 6. room in
 //!    the queue; then, in the engine: 7. still `pending`; 8. the room's session and generation are
@@ -23,7 +24,12 @@
 //! kind `ai.approve` goes to the device (it needs an approved approval key:
 //! `approval.key_not_enrolled`). `approval.sign` verifies it (its own device only, once, the
 //! binding as it is now) and only then runs checks 1-13 again and consumes. A `deny` answer
-//! (`no`) needs no signature. A refused signature leaves the request pending.
+//! (`no`) needs no signature. A refused signature leaves the request pending; a device whose
+//! signatures for one request were invalid [`SIGN_FAILURES_MAX`] times gets no more challenges
+//! for it (`rate.limited`), and the request stays open for the others. Only an invalid signature
+//! counts (not an expired challenge, a missing key or a permission).
+//!
+//! A shell room has no detected prompts (its actor does not look for them), so nothing here.
 //!
 //! Only after every check are the server's bytes queued; they are written once
 //! `interaction.resolved{consumed}` is recorded and only while the prompt is still the one shown
@@ -51,8 +57,9 @@ use crate::rooms::live::{Live, error, event};
 
 /// Outstanding `ai.approve` challenges (each lives 30 s in the challenge book).
 const SIGNS_MAX: usize = 256;
-/// Refused signatures for one request before it is closed (`stale`, reason
-/// `signature_refused`): a request is not a free target for guessing.
+/// Invalid signatures by one device for one request after which that device gets no more
+/// challenges for it (`rate.limited`): a request is not a free target for guessing. Counted per
+/// device, so no device closes a request for another.
 pub(crate) const SIGN_FAILURES_MAX: u32 = 5;
 /// Requests in an end state are forgotten this long after their expiry.
 const KEEP_ENDED: time::Duration = time::Duration::minutes(10);
@@ -120,6 +127,11 @@ impl AiLive {
     ) -> Option<Detected> {
         let session = session?;
         if options.is_empty() || options.len() != answers.len() {
+            return None;
+        }
+        // S9 review: never answerable in a shell room (its actor does not detect there; this is
+        // the second line).
+        if self.rooms.get(room).is_none_or(|h| h.shell()) {
             return None;
         }
         let (sign_allow, ttl, _, _) = self.policy(live, room)?;
@@ -192,36 +204,42 @@ impl AiLive {
             self.signs().retain(|id, _| g.challenges.is_known(id));
         }
         let approvals = &self.approvals;
-        self.sign_failures()
-            .retain(|id, _| approvals.get(id).is_some_and(|r| !r.state.is_final()));
+        self.sign_failures().retain(|(id, _), _| {
+            approvals
+                .get(id)
+                .is_some_and(|r| r.state == ApprovalState::Pending)
+        });
     }
 
-    fn sign_failures(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
+    fn sign_failures(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), u32>> {
         self.sign_failures.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// A refused signature: the request stays pending, up to [`SIGN_FAILURES_MAX`]; then it
-    /// is closed (`stale`, `signature_refused`) and its other challenges are dropped.
-    fn sign_failed(&self, room: &str, request_id: &str) {
+    /// `device` had [`SIGN_FAILURES_MAX`] invalid signatures for `request_id`.
+    fn sign_barred(&self, request_id: &str, device: &str) -> bool {
+        self.sign_failures()
+            .get(&(request_id.to_owned(), device.to_owned()))
+            .is_some_and(|n| *n >= SIGN_FAILURES_MAX)
+    }
+
+    /// An invalid signature (`approval.signature_invalid`; nothing else counts): the request
+    /// stays pending. At [`SIGN_FAILURES_MAX`] for one device, that device's other challenges
+    /// for it are dropped and it gets no new ones; the request stays open for the others.
+    fn sign_failed(&self, room: &str, request_id: &str, device: &str) {
         let n = {
             let mut f = self.sign_failures();
-            let n = f.entry(request_id.to_owned()).or_insert(0);
-            *n += 1;
+            let n = f
+                .entry((request_id.to_owned(), device.to_owned()))
+                .or_insert(0);
+            *n = n.saturating_add(1);
             *n
         };
         if n < SIGN_FAILURES_MAX {
             return;
         }
-        self.sign_failures().remove(request_id);
-        self.signs().retain(|_, e| e.request_id != request_id);
-        if self.approvals.mark_stale(request_id) == Some(ApprovalState::Pending) {
-            tracing::warn!(room = %room, "too many refused signatures for one prompt; it is closed");
-            self.send_resolved(
-                vec![(room.to_owned(), request_id.to_owned())],
-                "stale",
-                Some("signature_refused"),
-            );
-        }
+        self.signs()
+            .retain(|_, e| !(e.request_id == request_id && e.device == device));
+        tracing::warn!(room = %room, "too many invalid signatures from one device for one prompt; it gets no more challenges for it");
     }
 
     /// `approval.response` for a prompt of an AI room.
@@ -290,7 +308,8 @@ impl AiLive {
         let Some(req) = self.approvals.get(request_id) else {
             return error(RoomError::ApprovalNotFound.code(), c);
         };
-        if !rec.has(perm::ROOM_APPROVE) {
+        // Both rights, for allow and deny alike: an answer writes to the child.
+        if !rec.has(perm::ROOM_APPROVE) || !rec.has(perm::ROOM_WRITE) {
             live.denied(device, "approval.response", RoomError::PermDenied.code());
             return error(RoomError::PermDenied.code(), c);
         }
@@ -306,14 +325,18 @@ impl AiLive {
             .policy(live, &req.room_id)
             .is_none_or(|(sign_allow, ..)| sign_allow);
         if sign && is_allow(option_id) {
+            if self.sign_barred(request_id, device) {
+                live.denied(device, "approval.response", RoomError::RateLimited.code());
+                return error(RoomError::RateLimited.code(), c);
+            }
             return match self.consume(rec, &h, request_id, option_id, digest, false) {
                 Ok(()) => self.challenge(live, rec, &h, request_id, option_id, crid),
-                Err(e) => self.refused(live, device, e, crid),
+                Err(e) => self.refused(live, device, "approval.response", e, crid),
             };
         }
         match self.consume(rec, &h, request_id, option_id, digest, true) {
             Ok(()) => resolved(h.room_id(), request_id, option_id, crid),
-            Err(e) => self.refused(live, device, e, crid),
+            Err(e) => self.refused(live, device, "approval.response", e, crid),
         }
     }
 
@@ -363,17 +386,19 @@ impl AiLive {
         }
     }
 
+    /// A refusal of checks 4-14; `op` is the audit label (`approval.response`, `approval.sign`).
     fn refused(
         &self,
         live: &Arc<Live>,
         device: &str,
+        op: &'static str,
         r: Refusal,
         crid: &str,
     ) -> bridge_protocol::ServerEvent {
         match r {
             Refusal::Room(e) => Self::ai_error(live, &e, crid),
             Refusal::Code(code) => {
-                live.denied(device, "approval.response", code);
+                live.denied(device, op, code);
                 error(code, Some(crid))
             }
         }
@@ -505,7 +530,7 @@ impl AiLive {
             live.denied(device, "approval.sign", code);
             error(code, c)
         };
-        if !rec.has(perm::ROOM_APPROVE) {
+        if !rec.has(perm::ROOM_APPROVE) || !rec.has(perm::ROOM_WRITE) {
             return refuse(RoomError::PermDenied.code());
         }
         let Some(req) = self.approvals.get(&entry.request_id) else {
@@ -544,12 +569,16 @@ impl AiLive {
             )
         };
         if let Err(e) = verified {
-            self.sign_failed(&req.room_id, &entry.request_id);
+            // Only a signature that does not verify counts (not an expired challenge, a key
+            // that is not enrolled, a permission, a stale binding).
+            if e == RoomError::ApprovalSignatureInvalid {
+                self.sign_failed(&req.room_id, &entry.request_id, device);
+            }
             return refuse(e.code());
         }
         match self.consume(rec, &h, &entry.request_id, &entry.option_id, None, true) {
             Ok(()) => resolved(h.room_id(), &entry.request_id, &entry.option_id, crid),
-            Err(e) => self.refused(live, device, e, crid),
+            Err(e) => self.refused(live, device, "approval.sign", e, crid),
         }
     }
 }

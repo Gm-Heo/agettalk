@@ -9,8 +9,65 @@
 //! `mark-later <path>` write the file `<path>` after 1.5 s (a killed child never does), exit 0.
 //! `confirm`          print `ready`, ask `Overwrite a.txt? [y/N] ` (no newline), read one line,
 //!                    print `answer:<line>`, then wait for `quit` (S9's y/Enter round trip).
+//! `raw-confirm`      a CLI that reads single keys (raw mode, no echo by the terminal): print
+//!                    `ready`, ask `Overwrite a.txt? [y/N] `, read one key, echo it and print
+//!                    `first:<key>`, then **at once** ask `Delete b.txt? [Y/n] `, read one key,
+//!                    print `second:<key>` (`second:ENTER` for Enter) and exit 0 (S9 review: an
+//!                    Enter left over from the first answer must not answer the second question).
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
+
+/// Single keys without echo (the console's line input and echo off). Test fixture only.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn raw_mode() {
+    mod ffi {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            pub fn GetStdHandle(n: u32) -> isize;
+            pub fn GetConsoleMode(h: isize, mode: *mut u32) -> i32;
+            pub fn SetConsoleMode(h: isize, mode: u32) -> i32;
+        }
+    }
+    // `STD_INPUT_HANDLE` is `(DWORD)-10`.
+    const STD_INPUT_HANDLE: u32 = u32::MAX - 9;
+    const ENABLE_LINE_INPUT: u32 = 0x0002;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    // SAFETY: plain Win32 console calls on this process's own standard input handle; `mode` is a
+    // live local the call writes into.
+    unsafe {
+        let h = ffi::GetStdHandle(STD_INPUT_HANDLE);
+        let mut mode = 0u32;
+        if ffi::GetConsoleMode(h, &mut mode) != 0 {
+            ffi::SetConsoleMode(h, mode & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn raw_mode() {
+    let _ = std::process::Command::new("stty")
+        .args(["-icanon", "-echo", "min", "1"])
+        .stdin(std::process::Stdio::inherit())
+        .status();
+}
+
+/// One key from standard input (`None` at its end).
+fn read_key() -> Option<u8> {
+    let mut b = [0u8; 1];
+    match std::io::stdin().lock().read(&mut b) {
+        Ok(1) => Some(b[0]),
+        _ => None,
+    }
+}
+
+fn key_name(k: u8) -> String {
+    match k {
+        b'\r' | b'\n' => "ENTER".to_owned(),
+        k if k.is_ascii_graphic() => char::from(k).to_string(),
+        k => format!("0x{k:02x}"),
+    }
+}
 
 /// Remove `ESC [ <digits> ; <digits> R` sequences; returns the remainder and how many were
 /// exactly `ESC[1;1R`.
@@ -133,6 +190,26 @@ fn main() {
                     break;
                 }
             }
+        }
+        Some("raw-confirm") => {
+            raw_mode();
+            let _ = writeln!(out, "ready");
+            let _ = write!(out, "Overwrite a.txt? [y/N] ");
+            let _ = out.flush();
+            let Some(first) = read_key() else { return };
+            // Echoed by the CLI itself, then the next question right away.
+            let _ = write!(
+                out,
+                "{}\r\nfirst:{}\r\nDelete b.txt? [Y/n] ",
+                key_name(first),
+                key_name(first)
+            );
+            let _ = out.flush();
+            let Some(second) = read_key() else { return };
+            let _ = write!(out, "\r\nsecond:{}\r\n", key_name(second));
+            let _ = out.flush();
+            // Time for the screen to be seen before the end.
+            std::thread::sleep(std::time::Duration::from_millis(300));
         }
         _ => std::process::exit(2),
     }
