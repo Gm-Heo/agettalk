@@ -246,7 +246,7 @@ const EXEC_ID: &str = "exec-0123456789abcdef0123456789abcdef";
 const EXEC_SPEC: &str = r#"{"name":"Claude","path":"D:\\tools\\claude.exe","shell":false,"entryFiles":[],"args":["--verbose",""],"resumeArgs":["--continue"],"cwdChoices":["D:\\work\\app","D:\\work\\lib"],"envSet":[{"name":"LANG","value":"ko_KR.UTF-8"}],"envPass":["ANTHROPIC_API_KEY"],"approval":{"signAllow":true,"detectors":"basic","interactionTtlSec":300},"readiness":"userConfirm","ptyDefault":{"rows":40,"cols":100}}"#;
 const EXEC_CONFIRM: &str = r#"{"word":"재승인","review":"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}"#;
 const EXEC_VIEW: &str = r#"{"profileId":"exec-0123456789abcdef0123456789abcdef","name":"Claude","class":"cli","requestedPath":"D:\\tools\\claude.exe","canonicalPath":"\\\\?\\D:\\tools\\claude.exe","fileSha256Prefix":"0123456789ab","fileSize":1234,"state":"needsReapproval","reapprovalReasons":["fileHash","storedRecord"],"partialCheck":false,"entryFiles":[],"args":["--verbose"],"resumeArgs":null,"cwdChoices":["\\\\?\\D:\\work\\app"],"envSet":[{"name":"LANG","value":"ko_KR.UTF-8"}],"envPass":["ANTHROPIC_API_KEY"],"access":"workdir","approval":{"signAllow":true,"detectors":"basic","interactionTtlSec":300},"readiness":"userConfirm","ptyDefault":{"rows":40,"cols":100},"digest":"sha256:abababababababababababababababababababababababababababababababab"}"#;
-const EXEC_REVIEW: &str = r#"{"action":"update","profileId":"exec-0123456789abcdef0123456789abcdef","name":"Claude","class":"shell","partialCheck":false,"requestedPath":"D:\\tools\\claude.exe","canonicalPath":"\\\\?\\D:\\tools\\claude.exe","fileSha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000","fileSize":1234,"oldCanonicalPath":"\\\\?\\D:\\tools\\claude.exe","oldFileSha256":"sha256:abababababababababababababababababababababababababababababababab","cwdChoices":["\\\\?\\D:\\work\\app"],"entryFiles":[{"path":"\\\\?\\D:\\tools\\cli.js","sha256Prefix":"abcdef012345"}],"loosenings":["classChanged","fileChanged"],"reapprovalReasons":[],"word":"셸 실행","review":"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}"#;
+const EXEC_REVIEW: &str = r#"{"action":"update","profileId":"exec-0123456789abcdef0123456789abcdef","name":"Claude","class":"shell","partialCheck":false,"requestedPath":"D:\\tools\\claude.exe","canonicalPath":"\\\\?\\D:\\tools\\claude.exe","fileSha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000","fileSize":1234,"oldCanonicalPath":"\\\\?\\D:\\tools\\claude.exe","oldFileSha256":"sha256:abababababababababababababababababababababababababababababababab","cwdChoices":["\\\\?\\D:\\work\\app"],"entryFiles":[{"path":"\\\\?\\D:\\tools\\cli.js","sha256Prefix":"abcdef012345"}],"args":["--verbose"],"resumeArgs":null,"envSet":[{"name":"LANG","value":"ko_KR.UTF-8"}],"envPass":["ANTHROPIC_API_KEY"],"approval":{"signAllow":true,"detectors":"basic","interactionTtlSec":300},"readiness":"userConfirm","ptyDefault":{"rows":40,"cols":100},"truncated":false,"loosenings":["classChanged","fileChanged"],"reapprovalReasons":[],"word":"셸 실행","review":"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}"#;
 
 /// A `shutdownAbandon` of a closing state whose store doesn't close.
 const ABANDON: &str = r#"{"shutdownAbandon":{"shown":{"lifecycle":"closing","exitBlockers":["shutdownFailed","storeUnsettled"],"unsavedRevision":6,"uncertain":true,"protectionBehind":false,"missedRejections":{"missing":0,"maybeMissing":1},"shutdownFailed":true}}}"#;
@@ -8020,4 +8020,26 @@ fn room_ids_are_checked_and_room_remove_is_a_change() {
         assert!(decode_request(doc.as_bytes()).is_err(), "{bad}");
     }
     assert!(decode_request(req_doc(r#"{"roomsList":{"x":1}}"#).as_bytes()).is_err());
+}
+
+/// A review answers an update or a reapproval only if it is the review of the profile that the
+/// command names: the review of another profile (same action) is a wrong answer.
+#[test]
+fn a_review_of_another_profile_does_not_answer_an_update() {
+    let other = EXEC_REVIEW.replace(
+        r#""profileId":"exec-0123456789abcdef0123456789abcdef""#,
+        r#""profileId":"exec-fedcba9876543210fedcba9876543210""#,
+    );
+    assert_ne!(other, EXEC_REVIEW);
+    let (_, update) = one_of_each_command()
+        .into_iter()
+        .find(|(name, _)| *name == "execProfileUpdate")
+        .unwrap();
+    let doc = ok_doc(&format!(r#"{{"execProfileReview":{other}}}"#));
+    let reply = decode_response(doc.as_bytes()).unwrap();
+    let sent = SentRequest::of(&update);
+    assert!(!sent.may_answer(reply.instance_id, &reply.result));
+    let own = ok_doc(&format!(r#"{{"execProfileReview":{EXEC_REVIEW}}}"#));
+    let reply = decode_response(own.as_bytes()).unwrap();
+    assert!(sent.may_answer(reply.instance_id, &reply.result));
 }

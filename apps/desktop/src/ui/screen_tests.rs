@@ -1507,8 +1507,9 @@ fn a_review_opens_its_dialog_and_is_confirmed_with_the_word() {
     use admin_view::exec_profile::ExecForm;
     use bridge_admin::proto::{
         ActionState, Bounded, ConfigDone, ConfigSave, ConfigSaved, ConfirmText, DisplayName,
-        EXEC_SHELL_WORD, ExecClass, ExecPath, ExecProfileRef, ExecProfileReview, ExecReviewAction,
-        OkResult, SafeU64, Sha256Hex,
+        EXEC_SHELL_WORD, EnvName, EnvValue, ExecApproval, ExecArg, ExecClass, ExecDetectors,
+        ExecEnvVar, ExecPath, ExecProfileRef, ExecProfileReview, ExecPty, ExecReadiness,
+        ExecReviewAction, OkResult, SafeU64, Sha256Hex,
     };
     let t0 = Instant::now();
     let sent = Sent::default();
@@ -1535,6 +1536,29 @@ fn a_review_opens_its_dialog_and_is_confirmed_with_the_word() {
         cwd_choices: Bounded::new(vec![ExecPath::new(r"C:\Work").unwrap()]).unwrap(),
         entry_files: Bounded::new(vec![]).unwrap(),
         loosenings: Bounded::new(vec![]).unwrap(),
+        args: Bounded::new(vec![
+            ExecArg::new("--model").unwrap(),
+            ExecArg::new("fast mode").unwrap(),
+        ])
+        .unwrap(),
+        resume_args: Some(Bounded::new(vec![ExecArg::new("--resume").unwrap()]).unwrap()),
+        env_set: Bounded::new(vec![ExecEnvVar {
+            name: EnvName::new("LANG_MODE").unwrap(),
+            value: EnvValue::new("ko").unwrap(),
+        }])
+        .unwrap(),
+        env_pass: Bounded::new(vec![EnvName::new("API_KEY").unwrap()]).unwrap(),
+        approval: ExecApproval {
+            sign_allow: false,
+            detectors: ExecDetectors::Off,
+            interaction_ttl_sec: 123,
+        },
+        readiness: ExecReadiness::FirstOutput,
+        pty_default: ExecPty {
+            rows: 33,
+            cols: 111,
+        },
+        truncated: false,
         reapproval_reasons: Bounded::new(vec![]).unwrap(),
         word: ConfirmText::new(EXEC_SHELL_WORD).unwrap(),
         review: sha('c'),

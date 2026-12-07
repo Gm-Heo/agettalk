@@ -5652,6 +5652,18 @@ strict_struct! {
         /// Canonical, as they would be stored.
         pub cwd_choices: Bounded<ExecPath, EXEC_CWD_MAX> = "cwdChoices",
         pub entry_files: Bounded<ExecEntryFileView, EXEC_ENTRY_FILES_MAX> = "entryFiles",
+        /// The values below are what would be stored (the review digest binds all of them): the
+        /// owner confirms what is shown. `envSet` values are shown, `envPass` has names only.
+        pub args: Bounded<ExecArg, EXEC_ARGS_MAX> = "args",
+        pub resume_args: Option<Bounded<ExecArg, EXEC_ARGS_MAX>> = "resumeArgs",
+        pub env_set: Bounded<ExecEnvVar, EXEC_ENV_MAX> = "envSet",
+        pub env_pass: Bounded<EnvName, EXEC_ENV_MAX> = "envPass",
+        pub approval: ExecApproval = "approval",
+        pub readiness: ExecReadiness = "readiness",
+        pub pty_default: ExecPty = "ptyDefault",
+        /// Some of the values above did not fit this answer and are left out (empty). The owner
+        /// can't see everything then and should not confirm.
+        pub truncated: bool = "truncated",
         /// Every item to show (empty for a new profile).
         pub loosenings: Bounded<ExecLooseningCode, EXEC_LOOSENINGS_MAX> = "loosenings",
         /// Why the profile needs the PC now (empty unless it does).
@@ -5992,7 +6004,7 @@ enum ConfigRead {
 /// Tells two transmissions' arguments apart **inside this process**, without keeping them:
 /// a hash of their JSON, never of a secret (an approval's code is left out). Never sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ArgsTag(u64);
+struct ArgsTag(u64, u64);
 
 impl ArgsTag {
     fn of<T: Serialize>(args: &T) -> Self {
@@ -6001,7 +6013,20 @@ impl ArgsTag {
         // A value of these types always serializes; an empty one would only make two actions
         // the same, never a reply fit another command.
         serde_json::to_vec(args).unwrap_or_default().hash(&mut h);
-        ArgsTag(h.finish())
+        ArgsTag(h.finish(), 0)
+    }
+
+    /// The arguments of a command that names a profile. The ID is also kept apart, so that the
+    /// review of another profile is told from the answer to this command.
+    fn of_profile<T: Serialize>(args: &T, profile_id: &ExecProfileId) -> Self {
+        ArgsTag(Self::of(args).0, Self::id_tag(profile_id.as_str()))
+    }
+
+    fn id_tag(id: &str) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        id.hash(&mut h);
+        h.finish()
     }
 }
 
@@ -6029,11 +6054,24 @@ enum ConfigCmd {
 impl ConfigCmd {
     /// Whether `review` answers this command: nothing changed, the owner must confirm. No
     /// wildcard.
+    ///
+    /// An update or a reapproval is only answered by the review of the profile it names (a
+    /// create has no ID yet, and its review has none).
     fn is_reviewed_by(self, review: &ExecProfileReview) -> bool {
-        match review.action {
-            ExecReviewAction::Create => matches!(self, Self::ExecProfileCreate(_)),
-            ExecReviewAction::Update => matches!(self, Self::ExecProfileUpdate(_)),
-            ExecReviewAction::Reapprove => matches!(self, Self::ExecProfileReapprove(_)),
+        let names = |tag: ArgsTag| {
+            review
+                .profile_id
+                .as_ref()
+                .is_some_and(|id| ArgsTag::id_tag(id.as_str()) == tag.1)
+        };
+        match (review.action, self) {
+            (ExecReviewAction::Create, Self::ExecProfileCreate(_)) => review.profile_id.is_none(),
+            (ExecReviewAction::Update, Self::ExecProfileUpdate(tag)) => names(tag),
+            (ExecReviewAction::Reapprove, Self::ExecProfileReapprove(tag)) => names(tag),
+            (
+                ExecReviewAction::Create | ExecReviewAction::Update | ExecReviewAction::Reapprove,
+                _,
+            ) => false,
         }
     }
 
@@ -6141,12 +6179,12 @@ impl Asked {
             Command::ExecProfileCreate(c) => {
                 Asked::ConfigChange(ConfigCmd::ExecProfileCreate(ArgsTag::of(c)))
             }
-            Command::ExecProfileUpdate(u) => {
-                Asked::ConfigChange(ConfigCmd::ExecProfileUpdate(ArgsTag::of(u)))
-            }
-            Command::ExecProfileReapprove(r) => {
-                Asked::ConfigChange(ConfigCmd::ExecProfileReapprove(ArgsTag::of(r)))
-            }
+            Command::ExecProfileUpdate(u) => Asked::ConfigChange(ConfigCmd::ExecProfileUpdate(
+                ArgsTag::of_profile(u, &u.profile_id),
+            )),
+            Command::ExecProfileReapprove(r) => Asked::ConfigChange(
+                ConfigCmd::ExecProfileReapprove(ArgsTag::of_profile(r, &r.profile_id)),
+            ),
             Command::ExecProfileDisable(d) => {
                 Asked::ConfigChange(ConfigCmd::ExecProfileDisable(ArgsTag::of(d)))
             }
@@ -9502,7 +9540,7 @@ mod tests {
     #[test]
     fn exec_replies_only_hold_what_belongs_together() {
         assert_eq!(ExecAccess::Workdir.label(), EXEC_ACCESS_LABEL);
-        let cmd = ConfigCmd::ExecProfileCreate(ArgsTag(0));
+        let cmd = ConfigCmd::ExecProfileCreate(ArgsTag(0, 0));
         let review = |action, id: bool, word: &str| ExecProfileReview {
             action,
             profile_id: id
@@ -9519,6 +9557,18 @@ mod tests {
                 .then(|| Sha256Hex::new(format!("sha256:{}", "ab".repeat(32))).unwrap()),
             cwd_choices: Bounded::new(vec![ExecPath::new("D:\\w").unwrap()]).unwrap(),
             entry_files: Bounded::new(vec![]).unwrap(),
+            args: Bounded::new(vec![]).unwrap(),
+            resume_args: None,
+            env_set: Bounded::new(vec![]).unwrap(),
+            env_pass: Bounded::new(vec![]).unwrap(),
+            approval: ExecApproval {
+                sign_allow: true,
+                detectors: ExecDetectors::Basic,
+                interaction_ttl_sec: 300,
+            },
+            readiness: ExecReadiness::UserConfirm,
+            pty_default: ExecPty { rows: 24, cols: 80 },
+            truncated: false,
             loosenings: Bounded::new(vec![]).unwrap(),
             reapproval_reasons: Bounded::new(vec![]).unwrap(),
             word: ConfirmText::new(word).unwrap(),
@@ -9548,6 +9598,44 @@ mod tests {
         assert!(cmd.is_reviewed_by(&review(ExecReviewAction::Create, false, EXEC_SHELL_WORD)));
         let update = review(ExecReviewAction::Update, true, EXEC_REAPPROVE_WORD);
         assert!(!cmd.is_reviewed_by(&update));
+        // An update or a reapproval is answered by the review of its own profile only.
+        let id = |s: &str| ExecProfileId::new(s.to_owned()).unwrap();
+        let mine = id("exec-0123456789abcdef0123456789abcdef");
+        let other = id("exec-fedcba9876543210fedcba9876543210");
+        let edit = ConfigCmd::ExecProfileUpdate(ArgsTag(7, ArgsTag::id_tag(mine.as_str())));
+        let again = ConfigCmd::ExecProfileReapprove(ArgsTag(7, ArgsTag::id_tag(mine.as_str())));
+        assert!(edit.is_reviewed_by(&update));
+        assert!(!again.is_reviewed_by(&update));
+        let mut elsewhere = update.clone();
+        elsewhere.profile_id = Some(other.clone());
+        assert!(!edit.is_reviewed_by(&elsewhere));
+        let mut reapprove = review(ExecReviewAction::Reapprove, true, EXEC_REAPPROVE_WORD);
+        assert!(again.is_reviewed_by(&reapprove));
+        reapprove.profile_id = Some(other.clone());
+        assert!(!again.is_reviewed_by(&reapprove));
+        // A create is only answered by a review without an ID.
+        let mut create = review(ExecReviewAction::Create, false, EXEC_SHELL_WORD);
+        create.profile_id = Some(mine.clone());
+        assert!(!cmd.is_reviewed_by(&create));
+        // The real commands carry the ID of the profile they name.
+        assert_ne!(
+            ArgsTag::of_profile(&0u8, &mine),
+            ArgsTag::of_profile(&0u8, &other)
+        );
+    }
+
+    /// Connection profiles (`prof-`) and execution profiles (`exec-`) share one ID space, and
+    /// their prefixes never overlap: no ID is both, so a stored or typed ID names one kind only.
+    #[test]
+    fn exec_and_connection_profile_ids_never_overlap() {
+        let hex = "0123456789abcdef0123456789abcdef";
+        let (prof, exec) = (format!("prof-{hex}"), format!("exec-{hex}"));
+        assert!(ProfileId::new(prof.clone()).is_ok());
+        assert!(ExecProfileId::new(exec.clone()).is_ok());
+        assert!(ProfileId::new(exec.clone()).is_err());
+        assert!(ExecProfileId::new(prof).is_err());
+        // Neither prefix starts with the other.
+        assert!(!"prof-".starts_with("exec-") && !"exec-".starts_with("prof-"));
     }
 
     /// The wire carries Oracle service names; quotes, parentheses, `=` and spaces never pass

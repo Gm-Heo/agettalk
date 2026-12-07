@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bridge_admin::proto::{EXEC_REAPPROVE_WORD, EXEC_SHELL_WORD};
 use bridge_os::exe_identity::{self, ExeSnapshot, HeldDir, IdentityError};
@@ -46,6 +47,16 @@ use super::ChangeError;
 /// How long the measurement of one change may take (hashing a large executable on a slow disk).
 /// It runs before admission: when it is over, nothing has started (`fileUnreadable`).
 pub const MEASURE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How many measurements may run at the same time (each one hashes files on a blocking thread
+/// that a timeout can't stop). More are refused at once, before anything is read.
+pub const MEASURE_SLOTS: usize = 2;
+
+/// The largest file that is measured. The hash loop of `bridge_os` can't be interrupted, so a
+/// bigger file (checked by its size before it is opened) is `fileUnreadable`: with it, a
+/// measurement that outlives its timeout still ends soon, and a cancelled measurement stops
+/// before the next file.
+pub const MEASURE_FILE_MAX: u64 = 512 * 1024 * 1024;
 
 /// What the owner typed for an execution profile. No hash, size or file ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,21 +284,50 @@ fn snapshot_of(spec: &ExecProfileSpec) -> ExeSnapshot {
     }
 }
 
+/// Stops a measurement that was given up (timeout, caller gone) before it reads the next file.
+fn check_cancel(cancel: &AtomicBool) -> Result<(), ChangeError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ChangeError::FileUnreadable);
+    }
+    Ok(())
+}
+
+/// A file over [`MEASURE_FILE_MAX`] is not measured. A file that can't be looked at is left to
+/// the measurement, which reports why.
+fn check_file_size(path: &Path) -> Result<(), ChangeError> {
+    check_file_size_max(path, MEASURE_FILE_MAX)
+}
+
+fn check_file_size_max(path: &Path, max: u64) -> Result<(), ChangeError> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() > max => Err(ChangeError::FileUnreadable),
+        _ => Ok(()),
+    }
+}
+
 /// Open and measure what `input` names, and make the spec that would be stored. The handles are
 /// closed again before this returns. `shell`: at least `shell` whatever the name says.
-fn measure_input(input: &ExecInput, shell: bool) -> Result<ExecProfileSpec, ChangeError> {
+fn measure_input(
+    input: &ExecInput,
+    shell: bool,
+    cancel: &AtomicBool,
+) -> Result<ExecProfileSpec, ChangeError> {
     // The path rules first (`.exe` only on Windows, no device names, ...): nothing is opened for
     // a path that can never be registered.
     check_executable_path(&input.path).map_err(room_error)?;
     for c in &input.cwd_choices {
         check_dir_path(c).map_err(room_error)?;
     }
+    check_cancel(cancel)?;
+    check_file_size(Path::new(&input.path))?;
     let exe = exe_identity::measure(Path::new(&input.path)).map_err(|e| identity_error(&e))?;
     let snap = exe.snapshot().clone();
     drop(exe);
     let mut entry_files = Vec::with_capacity(input.entry_files.len());
     let mut canonical_of = BTreeMap::new();
     for typed in &input.entry_files {
+        check_cancel(cancel)?;
+        check_file_size(Path::new(typed))?;
         let held = exe_identity::measure(Path::new(typed)).map_err(|e| identity_error(&e))?;
         let path = text(held.canonical_path())?;
         canonical_of.insert(typed.clone(), path.clone());
@@ -303,6 +343,7 @@ fn measure_input(input: &ExecInput, shell: bool) -> Result<ExecProfileSpec, Chan
     };
     let mut cwd_choices = Vec::with_capacity(input.cwd_choices.len());
     for c in &input.cwd_choices {
+        check_cancel(cancel)?;
         let held = HeldDir::open(Path::new(c)).map_err(|e| identity_error(&e))?;
         cwd_choices.push(text(held.canonical_path())?);
     }
@@ -353,21 +394,23 @@ fn input_of(spec: &ExecProfileSpec) -> ExecInput {
 }
 
 /// Step 1 of a change, on a blocking thread. `stored`: for a reapproval, the profile's spec as
-/// it is in memory now (`None`: no such profile, or disabled).
+/// it is in memory now (`None`: no such profile, or disabled). `cancel` is set when nobody waits
+/// for the result any more.
 pub(crate) fn measure(
     request: ExecRequest,
     stored: Option<ExecProfileSpec>,
+    cancel: &AtomicBool,
 ) -> Result<ExecChange, ChangeError> {
     Ok(match request {
         ExecRequest::Create { input, confirm } => ExecChange {
             kind: Kind::Create,
             confirm,
-            spec: Some(measure_input(&input, false)?),
+            spec: Some(measure_input(&input, false, cancel)?),
         },
         ExecRequest::Update { id, input, confirm } => ExecChange {
             kind: Kind::Update(id),
             confirm,
-            spec: Some(measure_input(&input, false)?),
+            spec: Some(measure_input(&input, false, cancel)?),
         },
         ExecRequest::Reapprove { id, confirm } => {
             let old = stored.ok_or(ChangeError::NotFound)?;
@@ -375,7 +418,7 @@ pub(crate) fn measure(
             ExecChange {
                 kind: Kind::Reapprove(id),
                 confirm,
-                spec: Some(measure_input(&input_of(&old), shell)?),
+                spec: Some(measure_input(&input_of(&old), shell, cancel)?),
             }
         }
         ExecRequest::Disable { id } => ExecChange {
@@ -646,8 +689,13 @@ pub struct ExecBook {
 }
 
 impl ExecBook {
-    /// From the store at start. `id_in_use`: a connection profile has that ID. Never fails; see
-    /// the module docs.
+    /// From the store at start. `id_in_use`: a connection profile or a room has that ID. Never
+    /// fails; see the module docs.
+    ///
+    /// **S6 required:** (a) `exec_apply` must end running AI sessions on disable, update,
+    /// reapprove and mark; (b) a restored `Approved` profile must still be checked right before
+    /// the start (`open_and_hash`, `open_entry_file`, `snapshot_of`: size and file ID); passing
+    /// `startable` alone is never enough to run it.
     pub(crate) fn load(records: ExecProfiles, id_in_use: &dyn Fn(&str) -> bool) -> Self {
         let mut book = Self::default();
         for (id, r) in records {
@@ -978,6 +1026,36 @@ mod tests {
         let r2 = book2.records[&id2].clone();
         let book = ExecBook::load(ExecProfiles::from([(id2.clone(), r2)]), &|x| x == id2);
         assert_eq!(book.omitted(), 1);
+    }
+
+    /// A measurement that was given up stops before it reads anything, and a file over the size
+    /// limit is not measured. Execution IDs never start like connection profile IDs.
+    #[test]
+    fn a_given_up_measurement_stops_and_a_big_file_is_refused() {
+        let cancel = AtomicBool::new(true);
+        let request = ExecRequest::Create {
+            input: input_of(&spec()),
+            confirm: None,
+        };
+        assert_eq!(
+            measure(request.clone(), None, &cancel).unwrap_err(),
+            ChangeError::FileUnreadable
+        );
+        // Not given up: the next step is the files, which do not exist here.
+        let live = AtomicBool::new(false);
+        assert!(measure(request, None, &live).is_err());
+        // The size limit: this very file is far over 10 bytes and far under the limit.
+        let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert_eq!(
+            check_file_size_max(&here, 10).unwrap_err(),
+            ChangeError::FileUnreadable
+        );
+        assert!(check_file_size_max(&here, MEASURE_FILE_MAX).is_ok());
+        // What can't be looked at is left to the measurement, which says why.
+        assert!(check_file_size_max(&here.join("nowhere"), 10).is_ok());
+        assert_eq!(MEASURE_SLOTS, 2);
+        let (_, id) = book_with(spec());
+        assert!(id.starts_with("exec-") && !id.starts_with("prof-"));
     }
 
     /// A shell is reviewed with its word, and only that review with that word registers it.

@@ -116,6 +116,30 @@ fn review(
         }])
         .unwrap(),
         loosenings: Bounded::new(loosenings.to_vec()).unwrap(),
+        args: Bounded::new(vec![
+            ExecArg::new("--model").unwrap(),
+            ExecArg::new("fast mode").unwrap(),
+        ])
+        .unwrap(),
+        resume_args: Some(Bounded::new(vec![ExecArg::new("--resume").unwrap()]).unwrap()),
+        env_set: Bounded::new(vec![ExecEnvVar {
+            name: EnvName::new("LANG_MODE").unwrap(),
+            value: EnvValue::new("ko").unwrap(),
+        }])
+        .unwrap(),
+        env_pass: Bounded::new(vec![EnvName::new("API_KEY").unwrap()]).unwrap(),
+        approval: ExecApproval {
+            sign_allow: false,
+            detectors: ExecDetectors::Off,
+            interaction_ttl_sec: 123,
+        },
+        readiness: ExecReadiness::FirstOutput,
+        pty_default: ExecPty {
+            rows: 33,
+            cols: 111,
+        },
+        truncated: false,
+
         reapproval_reasons: Bounded::new(vec![]).unwrap(),
         word: ConfirmText::new(word).unwrap(),
         review: sha('e'),
@@ -179,6 +203,39 @@ fn no_text_calls_an_ai_cli_profile_isolated() {
             assert!(!lower.contains(word), "{line}");
         }
     }
+}
+
+// ------------------------------------------------------------------ the review shows all
+
+/// The word asks the owner to have read everything: every value that is stored is in the table,
+/// and a review that left some out says so.
+#[test]
+fn the_review_shows_every_stored_value() {
+    let mut r = review(ExecReviewAction::Reapprove, EXEC_REAPPROVE_WORD, &[]);
+    let table = text::exec_review_lines(&r).join(
+        "
+",
+    );
+    for needed in [
+        "\"--model\" \"fast mode\"",
+        "이어서 시작 인자 \"--resume\"",
+        "LANG_MODE=ko",
+        "넘겨받는 변수    API_KEY",
+        "허용 답 서명 불필요 · 감지기 끔 · 승인 요청 유효 123초",
+        "첫 출력이 나오면",
+        "33행 × 111열",
+    ] {
+        assert!(table.contains(needed), "{needed}: {table}");
+    }
+    assert!(!table.contains(text::EXEC_REVIEW_TRUNCATED));
+    r.truncated = true;
+    r.resume_args = None;
+    let table = text::exec_review_lines(&r).join(
+        "
+",
+    );
+    assert!(table.contains(text::EXEC_REVIEW_TRUNCATED));
+    assert!(table.contains("이어서 시작 인자 쓰지 않음"));
 }
 
 // ------------------------------------------------------------------ the list

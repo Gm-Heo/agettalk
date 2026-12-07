@@ -645,6 +645,9 @@ struct Ops {
     pairing_starts: tokio::sync::Mutex<()>,
     /// Limits how many starts wait for `pairing_starts`.
     pairing_start_slots: Arc<Semaphore>,
+    /// How many execution-profile measurements run at once (`rooms::exec::MEASURE_SLOTS`). A
+    /// slot is held until the blocking thread is done, whatever the timeout did.
+    exec_measure_slots: Arc<Semaphore>,
     pairing_listener: Mutex<Option<PairingListener>>,
     /// The QR of the newest session, for `BridgeHandle::pairing_qr`, until the session leaves
     /// `open` or its listener is stopped. `None` inside if it could not be kept. Wiped on drop.
@@ -1287,7 +1290,20 @@ impl Ops {
                 protection_behind,
             })
         };
+        // The lock may have come on while the write ran. What is on disk can't be taken back,
+        // but a change that loosens (create, reapprove, widening) must not reach memory then:
+        // it shows at the next start, and the owner is told that it is unknown. A disable or a
+        // narrowing stays in effect.
+        let locked_out = !write.tightening && self.state.is_emergency_locked();
+        let unknown_after_lock = || {
+            tracing::error!(
+                "an execution profile change was saved while the emergency lock came on; it is not in effect until a restart"
+            );
+            ChangeError::SaveUnknown("the emergency lock came on during the write".to_owned())
+        };
         match result {
+            Ok(()) if locked_out => Err(unknown_after_lock()),
+            Err(StoreError::AnchorBehind(_)) if locked_out => Err(unknown_after_lock()),
             Ok(()) => {
                 self.rooms.exec_apply(write);
                 done(false)
@@ -1312,7 +1328,9 @@ impl Ops {
     /// The identity check of one profile against its files now (design §3.3). A difference
     /// makes it need the PC again: in memory at once, whatever the write does, then saved with an
     /// `execIdentityMismatch` entry in the same commit. Returns the reasons found (empty: as
-    /// approved). `Err(FileUnreadable)`: a file can't be opened now, nothing changes.
+    /// approved). `Err(FileUnreadable)`: a file can't be opened now, nothing changes. `Err(Busy)`: the
+    /// profile changed while the files were read; that result is dropped and nothing changes
+    /// (check again).
     async fn exec_identity_check(
         self: Arc<Self>,
         id: String,
@@ -1320,14 +1338,23 @@ impl Ops {
         use crate::rooms::ChangeError;
         use bridge_storage::exec_profiles::ExecStateRecord;
         let spec = self.rooms.exec_spec(&id).ok_or(ChangeError::NotFound)?;
+        // The profile this check looks at. If an update, a reapproval or another check changed
+        // it while the files were read, the result is about something else: it is dropped.
+        let checked = self.rooms.exec_digest(&id).ok_or(ChangeError::NotFound)?;
         let reasons =
             tokio::task::spawn_blocking(move || crate::rooms::exec::identity_reasons(&spec))
                 .await
                 .map_err(|_| ChangeError::Internal)??;
         if reasons.is_empty() {
-            return Ok(reasons);
+            return match self.rooms.exec_digest(&id) {
+                Some(now) if now == checked => Ok(reasons),
+                _ => Err(ChangeError::Busy),
+            };
         }
         let _order = self.rooms.changes.lock().await;
+        if self.rooms.exec_digest(&id) != Some(checked) {
+            return Err(ChangeError::Busy);
+        }
         let Some((expected, state, saved)) = self.rooms.exec_mark(&id, &reasons) else {
             return Err(ChangeError::NotFound);
         };
@@ -2445,6 +2472,7 @@ impl PreparedBridge {
             emergency_writes: tokio::sync::Mutex::new(()),
             pairing_starts: tokio::sync::Mutex::new(()),
             pairing_start_slots: Arc::new(Semaphore::new(MAX_PAIRING_STARTS)),
+            exec_measure_slots: Arc::new(Semaphore::new(crate::rooms::exec::MEASURE_SLOTS)),
             pairing_listener: Mutex::new(None),
             pairing_qr: Mutex::new(None),
             network_info: Mutex::new(network_info),
@@ -3007,7 +3035,10 @@ impl BridgeHandle {
 
     /// **PC only.** Step 1 of an execution-profile change (S5a, `rooms/exec.rs`): open and measure
     /// the files and folders that the request names, on a blocking thread, with no mutex held and
-    /// nothing admitted. Over [`crate::rooms::exec::MEASURE_LIMIT`] it is `FileUnreadable`.
+    /// nothing admitted. Over [`crate::rooms::exec::MEASURE_LIMIT`], or for a file over
+    /// [`crate::rooms::exec::MEASURE_FILE_MAX`], it is `FileUnreadable`; at most
+    /// [`crate::rooms::exec::MEASURE_SLOTS`] run at once, and one more is `Busy` (the slot is
+    /// held until the blocking thread ended, so a timeout can't pile up work).
     pub fn exec_measure(
         &self,
         request: crate::rooms::exec::ExecRequest,
@@ -3016,13 +3047,31 @@ impl BridgeHandle {
     + use<> {
         use crate::rooms::ChangeError;
         use crate::rooms::exec::{ExecRequest, MEASURE_LIMIT, measure};
+        use std::sync::atomic::{AtomicBool, Ordering};
         // A reapproval measures what is stored now.
         let stored = match &request {
             ExecRequest::Reapprove { id, .. } => self.ops.rooms.exec_spec(id),
             _ => None,
         };
+        let slots = self.ops.exec_measure_slots.clone();
+        // Set when nobody waits any more (timeout, or the caller went away): the blocking
+        // thread then stops before it reads the next file.
+        struct GiveUp(Arc<AtomicBool>);
+        impl Drop for GiveUp {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         async move {
-            let task = tokio::task::spawn_blocking(move || measure(request, stored));
+            // Full: refused before anything is read (`NotStarted`: too many operations).
+            let slot = slots.try_acquire_owned().map_err(|_| ChangeError::Busy)?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let _give_up = GiveUp(cancel.clone());
+            let task = tokio::task::spawn_blocking(move || {
+                // Free when the work really ended, not when the timeout did.
+                let _slot = slot;
+                measure(request, stored, &cancel)
+            });
             match tokio::time::timeout(MEASURE_LIMIT, task).await {
                 Ok(Ok(measured)) => measured,
                 Ok(Err(_)) => Err(ChangeError::Internal),

@@ -2600,7 +2600,7 @@ use bridge_admin::proto::{
     ExecProfileView, ExecReadiness, ExecReviewAction, ExecState, ReapprovalCode,
 };
 
-pub const EXEC_NOTE: &str = "AI CLI 실행 파일은 이 PC에서만 등록합니다. 휴대폰은 등록된 프로필을 고르기만 하며 경로·인자·환경 변수를 보내지 못합니다. 파일의 해시·크기·실제 경로는 Bridge가 파일을 직접 읽어 잽니다.";
+pub const EXEC_NOTE: &str = "AI CLI 실행 파일은 이 PC에서만 등록합니다. 휴대폰은 등록된 프로필을 고르기만 하고 경로·인자·환경 변수를 보내지 않도록 되어 있습니다(AI 방 시작은 아직 연결 전). 파일의 해시·크기·실제 경로는 Bridge가 파일을 직접 읽어 잽니다.";
 pub const EXEC_CWD_NONE: &str = "작업 폴더를 하나 이상 적으세요(한 줄에 하나, 절대 경로).";
 pub const EXEC_PROFILE_INVALID: &str = "이 조합은 받을 수 없습니다(인터프리터가 아닌 프로그램에 진입 파일, 같은 값 중복, 개수 한도 등). Bridge가 한 번 더 검사합니다.";
 pub const EXEC_NO_PROFILES: &str = "등록된 AI CLI 프로필이 없습니다.";
@@ -2609,12 +2609,13 @@ pub const EXEC_MORE: &str = "더 읽을 프로필이 있습니다. 목록은 8�
 pub const EXEC_PARTIAL: &str = "부분 확인: 진입 파일만 확인합니다. 그 파일이 읽어 들이는 다른 파일(패키지·설정)은 확인하지 않습니다.";
 pub const EXEC_CANONICAL_NOTE: &str =
     "※ 폴더와 진입 파일은 Bridge가 실제 경로로 바꿔 저장하므로 입력과 다르게 보일 수 있습니다.";
-pub const EXEC_MEASURE_NOTE: &str = "등록하면 Bridge가 이 파일을 열어 해시와 크기를 재고, 실행할 때마다 같은 파일인지 다시 확인합니다. 바뀌면 새 시작을 막고 PC의 재승인을 기다립니다.";
+pub const EXEC_MEASURE_NOTE: &str = "등록하면 Bridge가 이 파일을 열어 해시와 크기를 잽니다. 시작할 때마다 같은 파일인지 다시 확인하고, 바뀌었으면 새 시작을 막고 PC의 재승인을 기다리도록 되어 있습니다(AI 방 시작은 아직 연결 전).";
 pub const EXEC_YES_PROMPT: &str = "이 내용으로 등록하려면 yes를 입력하세요:";
 pub const EXEC_ID_PROMPT: &str = "비활성화하려면 프로필 ID 전체를 입력하세요:";
 pub const EXEC_SHELL_PROMPT: &str = "셸을 등록하려면 ‘셸 실행’을 입력하세요:";
 pub const EXEC_REAPPROVE_PROMPT: &str = "위 내용을 모두 확인했으면 ‘재승인’을 입력하세요:";
 pub const EXEC_REVIEW_AGAIN: &str = "▲ 내용이 바뀌었습니다. 다시 확인하세요: 방금 확인한 내용과 Bridge가 지금 잰 내용이 다릅니다. 아직 아무것도 적용하지 않았습니다. 아래의 새 내용을 읽고 다시 입력하세요.";
+pub const EXEC_REVIEW_TRUNCATED: &str = "▲ 일부 값(인자·환경 변수)이 한도 때문에 위 표에서 빠졌습니다. 모두 확인할 수 없으니 확인 단어를 입력하지 마세요.";
 pub const EXEC_REVIEW_NOTHING: &str =
     "아직 아무것도 바뀌지 않았습니다. 아래 내용을 확인하고 확인 단어를 입력하면 적용합니다.";
 pub const EXEC_SHELL_WARNING: &str = "▲ 셸은 휴대폰이 보낸 글을 명령으로 실행합니다. 이 PC 사용자 계정이 할 수 있는 모든 일이 그 대상입니다.";
@@ -3126,6 +3127,58 @@ pub fn exec_review_lines(r: &ExecProfileReview) -> Vec<String> {
         "작업 폴더        {}",
         exec_list_text(r.cwd_choices.as_slice().iter().map(|c| c.as_str()))
     ));
+    // What would be stored besides the files: the confirmation word below says that all of it
+    // was read, so all of it is here.
+    lines.push(format!(
+        "인자             {}",
+        exec_args_text(r.args.as_slice().iter().map(|a| a.as_str()))
+    ));
+    lines.push(format!(
+        "이어서 시작 인자 {}",
+        r.resume_args.as_ref().map_or("쓰지 않음".to_owned(), |a| {
+            exec_args_text(a.as_slice().iter().map(|x| x.as_str()))
+        })
+    ));
+    let env_set: Vec<String> = r
+        .env_set
+        .as_slice()
+        .iter()
+        .map(|v| safe_name(&format!("{}={}", v.name.as_str(), v.value.as_str())))
+        .collect();
+    lines.push(format!(
+        "환경 변수        {}",
+        if env_set.is_empty() {
+            "없음".to_owned()
+        } else {
+            env_set.join(", ")
+        }
+    ));
+    let env_pass: Vec<String> = r
+        .env_pass
+        .as_slice()
+        .iter()
+        .map(|n| safe_name(n.as_str()))
+        .collect();
+    lines.push(format!(
+        "넘겨받는 변수    {}",
+        if env_pass.is_empty() {
+            "없음".to_owned()
+        } else {
+            env_pass.join(", ")
+        }
+    ));
+    lines.push(format!(
+        "승인 정책        {}",
+        exec_approval_text(&r.approval)
+    ));
+    lines.push(format!("준비 확인        {}", exec_readiness(r.readiness)));
+    lines.push(format!(
+        "화면 크기        {}행 × {}열",
+        r.pty_default.rows, r.pty_default.cols
+    ));
+    if r.truncated {
+        lines.push(EXEC_REVIEW_TRUNCATED.to_owned());
+    }
     if !r.reapproval_reasons.as_slice().is_empty() {
         lines.push("지금 재승인이 필요한 사유:".to_owned());
         lines.extend(
@@ -3155,10 +3208,10 @@ pub fn exec_error(code: ErrorCode) -> Option<&'static str> {
             "긴급 차단 중이라 AI CLI 프로필을 넓히는 변경(등록·재승인·완화하는 수정)은 하지 않았습니다. 비활성화와 좁히기만 하는 수정은 됩니다. 차단을 해제한 뒤 다시 하세요"
         }
         ErrorCode::FileUnreadable => {
-            "실행 파일이나 진입 파일, 작업 폴더를 읽을 수 없습니다(없음, 링크·바로가기, 파일이 아님, 너무 큼, 다른 프로그램이 열어 둠). 경로를 확인하세요"
+            "실행 파일이나 진입 파일, 작업 폴더를 읽을 수 없습니다(없음, 파일이 아님, 512 MiB를 넘는 큰 파일, 다른 프로그램이 열어 둠, 재는 데 너무 오래 걸림, Linux·macOS에서 경로를 따라가는 도중 링크가 나타남). 링크는 실제 경로로 따라가며 그 자체로는 원인이 아닙니다. 경로를 확인하세요"
         }
         ErrorCode::ForbiddenTarget => {
-            "이 실행 파일은 등록할 수 없습니다(Windows는 .exe만 가능하며 .cmd·.bat·.ps1·.lnk는 안 됨, sudo·runas 같은 권한 상승 도구도 안 됨)"
+            "이 실행 파일은 등록할 수 없습니다(Windows는 .exe만 가능하며 .cmd·.bat·.ps1·.lnk는 안 됨, sudo·runas 같은 권한 상승 도구도 안 됨). Linux·macOS에서는 setuid·setgid 파일, 그룹이나 다른 사용자가 쓸 수 있는 파일, 소유자가 맞지 않는 파일도 등록할 수 없습니다"
         }
         ErrorCode::InvalidProfile => {
             "AI CLI 프로필이 규칙에 맞지 않습니다(경로 모양, 인자·폴더·환경 변수 개수와 이름, 승인 시간, 화면 크기, 셸 표시). Bridge가 받지 않았습니다"

@@ -1101,8 +1101,9 @@ fn exec_profile_commands_parse() {
 fn a_review_is_printed_with_how_to_confirm_it() {
     use crate::config_run::{rerun_hint, review_report};
     use bridge_admin::proto::{
-        Bounded, ConfirmText, DisplayName, ExecClass, ExecLooseningCode, ExecPath, ExecProfileId,
-        ExecProfileReview, ExecReviewAction, SafeU64, Sha256Hex,
+        Bounded, ConfirmText, DisplayName, EnvName, EnvValue, ExecApproval, ExecArg, ExecClass,
+        ExecDetectors, ExecEnvVar, ExecLooseningCode, ExecPath, ExecProfileId, ExecProfileReview,
+        ExecPty, ExecReadiness, ExecReviewAction, SafeU64, Sha256Hex,
     };
     let sha = |c: char| Sha256Hex::new(format!("sha256:{}", c.to_string().repeat(64))).unwrap();
     let review = ExecProfileReview {
@@ -1124,6 +1125,29 @@ fn a_review_is_printed_with_how_to_confirm_it() {
             ExecLooseningCode::PathChanged,
         ])
         .unwrap(),
+        args: Bounded::new(vec![
+            ExecArg::new("--model").unwrap(),
+            ExecArg::new("fast mode").unwrap(),
+        ])
+        .unwrap(),
+        resume_args: Some(Bounded::new(vec![ExecArg::new("--resume").unwrap()]).unwrap()),
+        env_set: Bounded::new(vec![ExecEnvVar {
+            name: EnvName::new("LANG_MODE").unwrap(),
+            value: EnvValue::new("ko").unwrap(),
+        }])
+        .unwrap(),
+        env_pass: Bounded::new(vec![EnvName::new("API_KEY").unwrap()]).unwrap(),
+        approval: ExecApproval {
+            sign_allow: false,
+            detectors: ExecDetectors::Off,
+            interaction_ttl_sec: 123,
+        },
+        readiness: ExecReadiness::FirstOutput,
+        pty_default: ExecPty {
+            rows: 33,
+            cols: 111,
+        },
+        truncated: false,
         reapproval_reasons: Bounded::new(vec![]).unwrap(),
         word: ConfirmText::new("재승인").unwrap(),
         review: sha('c'),
@@ -1137,6 +1161,14 @@ fn a_review_is_printed_with_how_to_confirm_it() {
         r"C:\Real\ai.exe",
         "77 바이트",
         "바뀌는 항목 2개",
+        // Everything that the confirmation word says was read is in the table.
+        "\"--model\" \"fast mode\"",
+        "\"--resume\"",
+        "LANG_MODE=ko",
+        "API_KEY",
+        "허용 답 서명 불필요 · 감지기 끔 · 승인 요청 유효 123초",
+        "첫 출력이 나오면",
+        "33행 × 111열",
         bridge_admin::proto::EXEC_ACCESS_LABEL,
     ] {
         assert!(table.contains(needed), "{needed}: {table}");
@@ -1165,6 +1197,7 @@ fn a_review_is_printed_with_how_to_confirm_it() {
         "exec-profile disable",
         "--confirm",
         "--review",
+        "4 KiB",
     ] {
         assert!(help.contains(needed), "{needed}");
     }

@@ -1207,6 +1207,11 @@ impl ExecProfileRegistry {
 
     /// A profile that may start a process: `approved`. `needs_reapproval` is
     /// `profile.reapproval_required`; missing or disabled is `profile.not_found`.
+    ///
+    /// **S6 required:** (a) `exec_apply` must end running AI sessions on disable, update,
+    /// reapprove and mark; (b) an `Approved` profile that was restored at start must still be
+    /// checked right before the start (`open_and_hash`, `open_entry_file`, `snapshot_of`: size and
+    /// file ID); passing `startable` alone is never enough to run it.
     pub fn startable(&self, id: &str) -> Result<&ExecProfile, RoomError> {
         let p = self.profiles.get(id).ok_or(RoomError::ProfileNotFound)?;
         match p.state {

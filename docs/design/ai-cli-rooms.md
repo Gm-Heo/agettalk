@@ -95,6 +95,8 @@
 | `ptyDefault` | rows, cols |
 | `state` | `approved` / `needs_reapproval{reasons}` / `disabled` |
 
+관리 명령 한 번의 요청은 합계 4 KiB를 넘을 수 없다(프레임 한도). 그래서 위 필드별 상한을 모두 채울 수는 없고, 합계가 먼저 걸린다. 확인 화면(`ExecProfileReview`)은 저장될 값(인자·이어서 인자·환경 값·환경 이름·승인 요약·준비 신호·PTY)을 모두 보여 준다.
+
 기본 환경(N3): `env_clear()` 뒤 Windows는 `SystemRoot, SystemDrive, windir, ComSpec, PATHEXT, PATH, TEMP, TMP, USERPROFILE, HOMEDRIVE, HOMEPATH, APPDATA, LOCALAPPDATA, USERNAME, PROCESSOR_ARCHITECTURE, NUMBER_OF_PROCESSORS`, Unix는 `PATH, HOME, USER, LOGNAME, LANG, LC_ALL(있으면), TMPDIR, SHELL`만 넣는다. 공통으로 `TERM=xterm-256color`, `COLORTERM` 없음. `AGETTALK_*` 같은 Bridge 내부 변수는 절대 넘기지 않는다.
 
 ### 3.2 digest
@@ -331,6 +333,8 @@ CLI 화면 → 감지기/어댑터 → ApprovalEngine.create (source=pty_detecte
 | S10 | 모바일 프로토콜·세션: `RoomKind.ai`, 파서, sync 클라이언트, AI 방 모델, 초안, Kotlin·Swift approve kind | Dart/Kotlin/Swift | 중~높음 | senior-coder |
 | S11 | 모바일 화면: AI 방, 키 줄, 터미널 보기, 상호작용 카드, 전달 상태, 생성 화면, safe Markdown | Dart UI | 중 | implementer |
 | S12 | 보안 시험 마무리, SECURITY_TEST_RESULTS 기록, **전체 시험 1회** | 전체 | — | reviewer + implementer |
+
+**S6 필수:** (a) `exec_apply`가 disable/update/reapprove/mark 때 실행 중 AI 세션을 끝낼 것, (b) 복원된 Approved 프로필도 시작 직전 `open_and_hash`·`open_entry_file`·`snapshot_of`(크기·fileId) 재확인 필수, `startable` 통과만으로 실행 금지.
 
 순서: S0 → S1∥S2 → S3 → S4a → S4b → S5 → S6 → S7 → S8(S6과 병렬 가능) → S9 → S10 → S11 → S12. bridge-storage는 한 번에 한 슬라이스만 고친다.
 

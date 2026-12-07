@@ -1865,6 +1865,21 @@ mod config {
                 (first.class, first.word.as_str()),
                 (ExecClass::Shell, EXEC_SHELL_WORD)
             );
+            // The review shows what would be stored besides the files.
+            assert!(first.args.as_slice().is_empty() && first.resume_args.is_none());
+            assert_eq!(first.env_set.as_slice()[0].name.as_str(), "LANG");
+            assert_eq!(first.env_set.as_slice()[0].value.as_str(), "ko_KR.UTF-8");
+            assert_eq!(first.env_pass.as_slice()[0].as_str(), "OPENAI_API_KEY");
+            assert_eq!(
+                (
+                    first.approval.sign_allow,
+                    first.approval.interaction_ttl_sec
+                ),
+                (true, 300)
+            );
+            assert_eq!(first.readiness, ExecReadiness::UserConfirm);
+            assert_eq!((first.pty_default.rows, first.pty_default.cols), (40, 100));
+            assert!(!first.truncated);
             let wrong = review(
                 &mut s,
                 create(spec(&shell, &[&w1]), confirm(EXEC_REAPPROVE_WORD, &first)),

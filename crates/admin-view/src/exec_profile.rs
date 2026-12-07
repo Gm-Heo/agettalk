@@ -10,6 +10,15 @@
 //!
 //! A line-based input (arguments, folders, environment) holds one element per line. Empty lines
 //! are skipped, so an empty argument can't be typed here (the command line can pass one).
+//!
+//! **The form does not round-trip every profile.** Filling the form from a listed profile
+//! (`ExecForm::edit`) joins its arguments with line breaks, so an empty argument is lost, and an
+//! argument that contains a line break turns into two. Saving such a profile through the form
+//! changes it; the review then shows the changed argument list, and the owner sees it before
+//! anything is applied. The command line can pass both.
+//!
+//! One request is at most 4 KiB in all (the frame limit), however the limits of the single fields
+//! read; a longer request is refused before the daemon measures anything.
 
 use std::collections::BTreeSet;
 

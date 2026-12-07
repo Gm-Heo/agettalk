@@ -961,9 +961,47 @@ pub(super) fn exec_request(
     })
 }
 
+/// What of a review is left when the whole of it would not fit one answer (256 KiB, with room
+/// to spare). The request limit is 4 KiB, so this does not happen with a profile that was
+/// registered here; it only keeps the answer sendable.
+const EXEC_REVIEW_BUDGET: usize = 200 * 1024;
+
+/// The first `N` items converted; `truncated` is set if there were more. A value that can't be
+/// sent at all is `None`.
+fn capped<T, U, const N: usize>(
+    items: &[T],
+    truncated: &mut bool,
+    convert: impl Fn(&T) -> Option<U>,
+) -> Option<Bounded<U, N>> {
+    if items.len() > N {
+        *truncated = true;
+    }
+    let v = items
+        .iter()
+        .take(N)
+        .map(convert)
+        .collect::<Option<Vec<_>>>()?;
+    Bounded::new(v).ok()
+}
+
 fn exec_review(r: &ExecReview) -> Option<ExecProfileReview> {
     let s = &r.spec;
-    Some(ExecProfileReview {
+    let mut truncated = false;
+    let args = capped(&s.args, &mut truncated, |a| ExecArg::new(a.clone()).ok())?;
+    let resume_args = match &s.resume_args {
+        None => None,
+        Some(r) => Some(capped(r, &mut truncated, |a| ExecArg::new(a.clone()).ok())?),
+    };
+    let env_set = capped(&s.env_set, &mut truncated, |v| {
+        Some(ExecEnvVar {
+            name: EnvName::new(v.name.clone()).ok()?,
+            value: EnvValue::new(v.value.clone()).ok()?,
+        })
+    })?;
+    let env_pass = capped(&s.env_pass, &mut truncated, |n| {
+        EnvName::new(n.clone()).ok()
+    })?;
+    let mut review = ExecProfileReview {
         action: match r.action {
             ReviewAction::Create => ExecReviewAction::Create,
             ReviewAction::Update => ExecReviewAction::Update,
@@ -990,12 +1028,56 @@ fn exec_review(r: &ExecReview) -> Option<ExecProfileReview> {
         },
         cwd_choices: exec_paths(&s.cwd_choices)?,
         entry_files: entry_views(s)?,
+        args,
+        resume_args,
+        env_set,
+        env_pass,
+        approval: wire_approval(&s.approval),
+        readiness: wire_readiness(s.readiness),
+        pty_default: wire_pty(s.pty_default),
+        truncated,
         loosenings: Bounded::new(r.loosenings.iter().map(|l| loosening_code(*l)).collect()).ok()?,
         reapproval_reasons: Bounded::new(r.reasons.iter().map(|x| reason_code(*x)).collect())
             .ok()?,
         word: ConfirmText::new(r.word).ok()?,
         review: sha_text(&r.review)?,
-    })
+    };
+    // Too big for one answer: the lists go first, and the answer says so.
+    if serde_json::to_vec(&review).map_or(usize::MAX, |v| v.len()) > EXEC_REVIEW_BUDGET {
+        review.args = Bounded::new(vec![]).ok()?;
+        if review.resume_args.is_some() {
+            review.resume_args = Some(Bounded::new(vec![]).ok()?);
+        }
+        review.env_set = Bounded::new(vec![]).ok()?;
+        review.env_pass = Bounded::new(vec![]).ok()?;
+        review.truncated = true;
+    }
+    Some(review)
+}
+
+fn wire_approval(a: &ApprovalPolicy) -> WireExecApproval {
+    WireExecApproval {
+        sign_allow: a.sign_allow,
+        detectors: match a.detectors {
+            Detectors::Off => ExecDetectors::Off,
+            Detectors::Basic => ExecDetectors::Basic,
+        },
+        interaction_ttl_sec: a.interaction_ttl_sec,
+    }
+}
+
+fn wire_readiness(r: Readiness) -> ExecReadiness {
+    match r {
+        Readiness::UserConfirm => ExecReadiness::UserConfirm,
+        Readiness::FirstOutput => ExecReadiness::FirstOutput,
+    }
+}
+
+fn wire_pty(p: PtySize) -> ExecPty {
+    ExecPty {
+        rows: p.rows,
+        cols: p.cols,
+    }
 }
 
 /// An execution-profile change as its wire result: the review (nothing changed), or the change

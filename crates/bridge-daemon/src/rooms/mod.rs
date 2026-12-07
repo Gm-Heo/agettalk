@@ -711,9 +711,18 @@ impl RoomsState {
         mut self,
         records: bridge_storage::exec_profiles::ExecProfiles,
     ) -> Self {
+        // The same question as `RoomsState::id_in_use`, which can't be asked here: the book is
+        // not in place yet.
         let profiles = &self.profiles;
         let stored = &self.records.profiles;
-        let in_use = |id: &str| profiles.get(id).is_some() || stored.contains_key(id);
+        let rooms = &self.rooms;
+        let stored_rooms = &self.records.rooms;
+        let in_use = |id: &str| {
+            profiles.get(id).is_some()
+                || stored.contains_key(id)
+                || rooms.values().any(|(r, _)| r.profile_id() == id)
+                || stored_rooms.values().any(|r| r.profile_id == id)
+        };
         self.exec = exec::ExecBook::load(records, &in_use);
         self
     }
@@ -1575,6 +1584,14 @@ impl Rooms {
         id: &str,
     ) -> Option<bridge_rooms::exec_profile::ExecProfileSpec> {
         self.lock()?.exec.active_spec(id)
+    }
+
+    /// The digest of the content of an execution profile that is not disabled: what an identity
+    /// check compares to know that the profile is still the one it looked at.
+    pub(crate) fn exec_digest(&self, id: &str) -> Option<[u8; 32]> {
+        let g = self.lock()?;
+        let p = g.exec.registry().get(id)?;
+        (*p.state() != bridge_rooms::exec_profile::ExecProfileState::Disabled).then(|| p.digest())
     }
 
     /// The identity check found `reasons`: the profile needs the PC again, in memory now, and its
