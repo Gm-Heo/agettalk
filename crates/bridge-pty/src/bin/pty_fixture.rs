@@ -7,6 +7,8 @@
 //! `env-names`        print `E:<NAME>=<value, 40 chars at most>` for every environment variable, sorted.
 //! `cwd`              print `CWD:<current directory>`.
 //! `mark-later <path>` write the file `<path>` after 1.5 s (a killed child never does), exit 0.
+//! `confirm`          print `ready`, ask `Overwrite a.txt? [y/N] ` (no newline), read one line,
+//!                    print `answer:<line>`, then wait for `quit` (S9's y/Enter round trip).
 
 use std::io::{BufRead, Write};
 
@@ -113,6 +115,23 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(1500));
             if let Some(path) = args.get(1) {
                 let _ = std::fs::write(path, b"x");
+            }
+        }
+        Some("confirm") => {
+            let _ = writeln!(out, "ready");
+            let _ = write!(out, "Overwrite a.txt? [y/N] ");
+            let _ = out.flush();
+            let mut lines = std::io::stdin().lock().lines();
+            if let Some(Ok(line)) = lines.next() {
+                let _ = writeln!(out);
+                let _ = writeln!(out, "answer:{}", line.trim_end_matches('\r'));
+                let _ = out.flush();
+            }
+            for line in lines {
+                let Ok(line) = line else { break };
+                if line.trim_end_matches('\r') == "quit" {
+                    break;
+                }
             }
         }
         _ => std::process::exit(2),

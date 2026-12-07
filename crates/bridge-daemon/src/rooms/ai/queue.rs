@@ -28,11 +28,14 @@ pub enum InputItem {
         device_id: String,
         name: String,
     },
-    /// Server-mapped bytes of an interaction or approval answer (S9). Never from the phone.
+    /// Bytes of an interaction reply. Never the phone's own bytes: typed text made safe by
+    /// the server, or (`answer`) the server-owned bytes of a verified answer to a detected prompt
+    /// (S9), written only while that prompt is still the one shown.
     InteractionReply {
         device_id: String,
         request_id: String,
         bytes: Vec<u8>,
+        answer: bool,
     },
 }
 
@@ -65,11 +68,13 @@ impl std::fmt::Debug for InputItem {
                 device_id,
                 request_id,
                 bytes,
+                answer,
             } => f
                 .debug_struct("InteractionReply")
                 .field("device_id", device_id)
                 .field("request_id", request_id)
                 .field("bytes", &format_args!("<{} bytes>", bytes.len()))
+                .field("answer", answer)
                 .finish(),
         }
     }
@@ -123,6 +128,18 @@ impl InputQueue {
         self.items
             .iter()
             .any(|i| matches!(i, InputItem::UserText { message_id, .. } if message_id == id))
+    }
+
+    /// Whether an item of `cost` would be taken now ([`Self::push`]).
+    pub fn has_room(&self, cost: usize) -> bool {
+        self.items.len() < QUEUE_MAX_ITEMS && self.bytes + cost.max(1) <= QUEUE_MAX_BYTES
+    }
+
+    /// Whether the answer to this request is waiting.
+    pub fn has_answer(&self, id: &str) -> bool {
+        self.items.iter().any(|i| {
+            matches!(i, InputItem::InteractionReply { request_id, answer: true, .. } if request_id == id)
+        })
     }
 
     pub fn pop(&mut self) -> Option<InputItem> {
@@ -206,6 +223,7 @@ mod tests {
             device_id: "d".into(),
             request_id: "r".into(),
             bytes: vec![b'x'; QUEUE_MAX_BYTES - 10],
+            answer: false,
         })
         .unwrap();
         assert_eq!(q.push(text(11)), Err(AiError::Busy));
@@ -257,6 +275,7 @@ mod tests {
             device_id: "d".into(),
             request_id: "r".into(),
             bytes: b"pw".to_vec(),
+            answer: false,
         };
         let shown = format!("{reply:?}");
         assert!(!shown.contains("112") && !shown.contains("pw"), "{shown}");

@@ -1233,13 +1233,13 @@ impl ExecProfileRegistry {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const H1: [u8; 32] = [0x11; 32];
     const H2: [u8; 32] = [0x22; 32];
 
-    fn win_spec() -> ExecProfileSpec {
+    pub(crate) fn win_spec() -> ExecProfileSpec {
         ExecProfileSpec {
             name: "Claude".into(),
             class: ExecClass::Cli,

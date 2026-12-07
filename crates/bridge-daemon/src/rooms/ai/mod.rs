@@ -63,9 +63,9 @@ use bridge_rooms::exec_profile::ExecClass;
 use tokio::sync::{mpsc, oneshot};
 
 pub use actor::{
-    AiDeps, AiRoomHandle, AiRoomRecord, CONSUMER_STALL, IDLE_WAKE, POLL, PersistError,
-    ProfileSource, QUIET_AFTER, READY_TIMEOUT, RoomPersist, SECRET_MASK_FOR, SECRET_MASK_MIN,
-    SNAPSHOT_EVERY, StartProfile, WRITE_TIMEOUT,
+    AiDeps, AiRoomHandle, AiRoomRecord, AnswerRefused, CONSUMER_STALL, IDLE_WAKE, POLL,
+    PersistError, ProfileSource, QUIET_AFTER, READY_TIMEOUT, RoomPersist, SECRET_MASK_FOR,
+    SECRET_MASK_MIN, SNAPSHOT_EVERY, StartProfile, WRITE_TIMEOUT,
 };
 pub use launch::{
     EnvLookup, LaunchPlan, Launched, Launcher, PTY_CHANNEL, Prepared, PtyLauncher, Terminal,
@@ -78,8 +78,8 @@ pub use limits::{
     RoomCounts, STARTS_PER_MINUTE,
 };
 pub use output::{
-    DETECT_SETTLE, GAP_IDS, INTERACTIONS_PER_MIN, OUTPUT_BYTES_BURST, OUTPUT_BYTES_PER_SEC,
-    OUTPUTS_BURST, OUTPUTS_PER_SEC, region_digest,
+    ANSWER_WATCH, DETECT_SETTLE, GAP_IDS, INTERACTIONS_PER_MIN, OUTPUT_BYTES_BURST,
+    OUTPUT_BYTES_PER_SEC, OUTPUTS_BURST, OUTPUTS_PER_SEC, region_digest,
 };
 pub use queue::{InputItem, QUEUE_MAX_BYTES, QUEUE_MAX_ITEMS};
 pub use types::{

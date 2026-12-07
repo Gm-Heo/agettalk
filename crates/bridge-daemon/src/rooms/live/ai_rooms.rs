@@ -74,7 +74,11 @@ use crate::rooms::ai::{
     RoomPersist, StartRefused,
 };
 
+mod approve;
 mod seq;
+
+#[cfg(test)]
+pub(crate) use approve::SIGN_FAILURES_MAX;
 
 pub(crate) use seq::AiStream;
 pub(crate) use seq::Times;
@@ -124,6 +128,12 @@ pub(crate) struct AiLive {
     /// **Tests only**: orphan audit entries whose follow-up (delete or keep) has decided.
     #[cfg(test)]
     orphan_followups: std::sync::atomic::AtomicUsize,
+    /// The prompt candidates of every room as approval requests (S9, `approve.rs`).
+    approvals: bridge_security::approval::ApprovalEngine,
+    /// Outstanding `ai.approve` challenges and the answers they are for.
+    signs: Mutex<std::collections::HashMap<String, approve::SignEntry>>,
+    /// Refused signatures per request (closed at `approve::SIGN_FAILURES_MAX`).
+    sign_failures: Mutex<std::collections::HashMap<String, u32>>,
 }
 
 /// A room that is being created has no record and no ACL (its creator only).
@@ -270,6 +280,9 @@ impl Live {
             suspects: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             orphan_followups: Default::default(),
+            approvals: bridge_security::approval::ApprovalEngine::new(),
+            signs: Mutex::new(std::collections::HashMap::new()),
+            sign_failures: Mutex::new(std::collections::HashMap::new()),
         });
         if self.ai.set(ai.clone()).is_err() {
             return false;
@@ -286,6 +299,27 @@ impl Live {
     }
 
     /// An AI room command (PROTOCOL §11.3). `None`: AI rooms are not enabled.
+    /// Whether `request_id` is a prompt of an AI room (S9).
+    pub(crate) fn ai_knows_request(&self, request_id: &str) -> bool {
+        self.ai.get().is_some_and(|ai| ai.knows_request(request_id))
+    }
+
+    /// `approval.response` for a prompt of an AI room (S9). `None`: not one (the bridge's own
+    /// approvals answer it).
+    pub(crate) fn ai_approval_response(
+        self: &Arc<Self>,
+        rec: &DeviceRecord,
+        raw: &[u8],
+        p: &bridge_protocol::messages::ApprovalResponse,
+        crid: &str,
+    ) -> Option<ServerEvent> {
+        let ai = self.ai.get()?.clone();
+        if !ai.knows_request(&p.request_id) {
+            return None;
+        }
+        Some(ai.approval_response(self, rec, raw, p.clone(), crid))
+    }
+
     pub(crate) fn ai_command(
         self: &Arc<Self>,
         rec: &DeviceRecord,
@@ -400,6 +434,7 @@ impl AiLive {
             self.clear_history(id);
         }
         self.sweep_suspects(live);
+        self.tick_answers(live);
     }
 
     /// Whether `room` is known to have no room record at all: `Some(true)` only if the store's
@@ -617,7 +652,7 @@ impl AiLive {
                 }
                 let item = SeqIn::Event {
                     creator: creator.clone(),
-                    ev,
+                    ev: Box::new(ev),
                 };
                 if tx.send(item).await.is_err() {
                     return;
@@ -959,7 +994,7 @@ impl AiLive {
         let result = match cmd {
             ClientCommand::MessageSend(m) => return self.message_send(live, &h, device, m, crid),
             ClientCommand::InteractionInput(i) => {
-                return self.interaction(live, &h, device, i, crid);
+                return self.interaction(live, rec, &h, i, crid);
             }
             ClientCommand::RoomStart(s) => return self.start(live, &h, device, s.resume, crid),
             ClientCommand::MessageKey(k) => h.send_key(device, &k.key),
@@ -1028,19 +1063,25 @@ impl AiLive {
         seq::accepted_event(h.room_id(), &message_id, "accepted", None, false, crid)
     }
 
-    /// `interaction.input`: typed text only until S9 maps options (`optionId` is refused). The
-    /// bytes are made here, controls removed like a message's.
+    /// `interaction.input`: an `optionId` is an answer to a detected prompt (S9, `approve.rs`:
+    /// `room.approve`, the server's bytes, a signature for an allow answer); `text` is typed text,
+    /// its bytes made here, controls removed like a message's. Exactly one of the two.
     fn interaction(
         &self,
-        live: &Live,
+        live: &Arc<Live>,
+        rec: &DeviceRecord,
         h: &AiRoomHandle,
-        device: &str,
         i: InteractionInput,
         crid: &str,
     ) -> ServerEvent {
         let c = Some(crid);
-        let Some(text) = i.text else {
-            return error(RoomError::NotImplemented.code(), c);
+        let device = rec.device_id.as_str();
+        let text = match (i.option_id, i.text) {
+            (Some(option), None) => {
+                return self.interaction_option(live, rec, h, &i.interaction_id, &option, crid);
+            }
+            (None, Some(text)) => text,
+            _ => return error(RoomError::Invalid.code(), c),
         };
         let mode = InputMode {
             bracketed_paste: false,

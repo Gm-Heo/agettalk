@@ -394,11 +394,11 @@ Oracle(2026-12-03): `db.tls_required`는 `tcps`가 아닌 연결(평문 `tcp`)�
 - **출발지 거르기:** 두 listener 모두 TLS 전에 출발지를 거르고 출발지별 한도를 둔다(NETWORK.md). 페어링 HTTP는 출발지마다 2번 실패(401) 뒤 `429 rate.limited`로 답한다. 요청마다 세션에 닿기 전에 자리를 잡아(실패 + 처리 중 < 2), 동시에 보낸 요청도 그 이상 세지 않는다.
 - CLI 대응 명령은 아직 없다. GUI와 admin 프로토콜만 쓴다.
 
-## 11. AI CLI 방 (설계 확정, 일부 구현 — S8)
+## 11. AI CLI 방 (설계 확정, 일부 구현 — S9)
 
-Status: **설계 확정(2026-12-07), S8까지 구현.** 기준 문서는 [design/ai-cli-rooms.md](design/ai-cli-rooms.md)이며 아래 번호 §5.4·§6.1~§6.4는 그 문서의 절을 뜻한다. 구조(PC 전용 프로필, profile digest, 방 ACL, approve-v1 challenge, 감사 선기록, `unknown` 결과, 자동 재실행 금지)는 §10(SSH·DB 방)을 그대로 재사용한다.
+Status: **설계 확정(2026-12-07), S9까지 구현.** 기준 문서는 [design/ai-cli-rooms.md](design/ai-cli-rooms.md)이며 아래 번호 §5.4·§6.1~§6.4는 그 문서의 절을 뜻한다. 구조(PC 전용 프로필, profile digest, 방 ACL, approve-v1 challenge, 감사 선기록, `unknown` 결과, 자동 재실행 금지)는 §10(SSH·DB 방)을 그대로 재사용한다.
 
-S6b 현재(`crates/bridge-daemon/src/rooms/live/ai_rooms.rs`): §11.3의 `room.create`(실행 프로필)·`room.ready`·`room.start`·`room.stop`·`message.send`·`message.key`·`room.resize`·`lease.acquire`·`lease.release`·`interaction.input`(`text`만; `optionId`는 S9까지 `proto.not_implemented`)를 받는다. 이벤트는 `seq` 없이 지금 연결된 `view` 기기에만 간다(seq·replay·`history.*`는 S7). `message.output`·`message.delta`는 S8, `interaction.detected`·`approval.*`·`ai.approve`는 S9다. 그때까지의 차이: `message.send` 중복은 §10.1처럼 `proto.duplicate`이고, `room.state`에 `sessionId`가 없으며(대신 `emergency`), `room.create.failed`에는 `roomId`와 `exitCode?`가 더 있고, Bridge 재시작 뒤 복원된 방의 `generation`은 0부터 다시 센다.
+S6b 현재(`crates/bridge-daemon/src/rooms/live/ai_rooms.rs`): §11.3의 `room.create`(실행 프로필)·`room.ready`·`room.start`·`room.stop`·`message.send`·`message.key`·`room.resize`·`lease.acquire`·`lease.release`·`interaction.input`(S9부터 `optionId`도, §11.5)를 받는다. 이벤트는 `seq` 없이 지금 연결된 `view` 기기에만 간다(seq·replay·`history.*`는 S7). `message.output`·`message.delta`는 S8, `interaction.detected`·`approval.*`·`ai.approve`는 S9다. 그때까지의 차이: `message.send` 중복은 §10.1처럼 `proto.duplicate`이고, `room.state`에 `sessionId`가 없으며(대신 `emergency`), `room.create.failed`에는 `roomId`와 `exitCode?`가 더 있고, Bridge 재시작 뒤 복원된 방의 `generation`은 0부터 다시 센다.
 
 S6b 리뷰 수정 뒤의 동작과 알려진 한계:
 - **전달:** 기기마다 전달 태스크와 작은 bounded 큐(256)가 따로 있다. 읽지 않는 소켓 하나는 그 기기의 이벤트만 막고(큐가 차면 그 기기의 이벤트만 버리고 로그), 같은 방의 다른 viewer나 방 actor를 지연시키지 않는다. 같은 기기의 이벤트는 방이 달라도 한 큐를 지나므로 순서가 유지된다. `screen.snapshot`·`room.activity`는 큐가 절반 넘게 찼으면 버린다.
@@ -442,8 +442,10 @@ S7 현재(`rooms/live/ai_rooms/seq.rs`, `rooms/live/ai_log.rs`, 2026-12-07):
 | `message.output` | 예 | `{generation, messageId, origin:"cli", format:"plain", text(≤ 32 KiB), confidence:"normal"/"low", truncated, masked, screen}` |
 | `screen.snapshot` | 아니오 | `{generation, rev, rows:[{i, text, masked?}], cursor, alt}` (≤ 4 Hz, 바뀐 행만) |
 | `room.activity` | 아니오 | `{state:"output"/"quiet", sinceMs}`. `quiet`는 완료가 아니다 |
-| `interaction.detected` / `approval.request` | 예 | §4 형식 + `screenDigest`(감지 영역). `detected`는 `verificationLevel=detected`만 |
-| `interaction.resolved` / `approval.resolved` | 예 | `{requestId, state, deviceId?}`. `deviceId`는 기기가 답해 끝났을 때만 있다(`stale`·만료·세션 종료에는 없음) |
+| `interaction.detected` | 예 | §11.5 형식(S9). `verificationLevel`은 언제나 `"detected"` |
+| `interaction.resolved` | 예 | `{requestId, state, reason?, deviceId?, optionId?}`. `state`는 §11.5 표. `deviceId`·`optionId`는 `consumed`에만 있다 |
+| `approval.resolved` | 아니오(답한 기기) | `{roomId, requestId, optionId, state:"consumed"}` — 답(또는 서명)이 받아들여져 큐에 들어갔다는 응답(S9) |
+| `approval.challenge` | 아니오(답한 기기) | §10.3 형식, `kind:"ai.approve"`(S9) |
 | `lease.lost` | 아니오 | `{roomId, byDeviceName}` |
 | `session.ended` | 예 | `{generation, sessionId, exitCode?, reason: exited/killed/bridge_restart/consumer_stalled/identity}` |
 | `room.history_cleared` | 예 | `{roomId}` (기록 삭제 뒤) |
@@ -468,8 +470,9 @@ S7 현재(`rooms/live/ai_rooms/seq.rs`, `rooms/live/ai_log.rs`, 2026-12-07):
 | `message.key` | `{roomId, key}`. 서버 고정 표(`enter, esc, tab, up, down, left, right, ctrl_c, ctrl_d, y, n`)만 | `room.write` / `exec` + lease |
 | `room.resize` | `{roomId, rows, cols}` (40..200 × 10..60) | `room.write` / `exec` + lease |
 | `lease.acquire` / `lease.release` | `{roomId, takeover?:bool}`. `takeover`는 `lease.lost` 이벤트와 감사를 남긴다 | `room.write` / `exec` |
-| `approval.response`, `approval.sign` | 기존(§4, §10.2) | `room.approve` / `exec` |
-| `interaction.input` | `{interactionId, optionId}` 또는 `{interactionId, text}` | `room.write` / `exec` + lease |
+| `approval.response` | `{requestId, selectedOptionId, actionDigest, deviceId?}` (S9) | `room.approve` / `exec` + lease |
+| `approval.sign` | `{challengeId, signatureDer}` (§10.2) | `room.approve` / `exec` + lease |
+| `interaction.input` | `{interactionId, optionId}` 또는 `{interactionId, text}` (정확히 하나, 아니면 `proto.invalid`) | text: `room.write` / `exec` + lease. optionId: `room.write`+`room.approve` / `exec` + lease |
 | `history.page` | `{roomId, beforeSeq?, limit 1..100}` | `room.read` / `view` |
 | `room.delete` | 기존 | 기존 |
 
@@ -517,18 +520,62 @@ S8 현재(`bridge-pty/src/{assemble,detect}.rs`, `rooms/ai/output.rs`, 2026-12-0
 - **방별 출력 상한:** 방마다 `message.output`을 초당 64 KiB(한 번에 512 KiB)·초당 8개(한 번에 32개)까지 저장한다. 넘는 블록은 저장·전송하지 않고 `stream.gap{roomId, generation, reason:"output_limit", droppedBytes}`(비영속)로 알리며, 다음에 저장되는 블록은 `truncated:true`다. `messageIds`(최대 64개)는 버려진 블록의 ID다(그 블록의 delta를 받았을 수 있음). 클라이언트는 그 ID의 delta 텍스트를 버린다. 방 채널이 가득 차 보내지 못한 gap은 250 ms 뒤 다시 보낸다. 한 번에 scrollback보다 많이 밀려 읽지 못한 행이 있을 때도 그 블록은 `truncated:true`다.
 - **`message.delta`:** 비영속(`sequence:null`), 버려질 수 있다. `{v, roomId, generation, messageId, text, replaceFrom}`: 클라이언트는 그 `messageId`의 텍스트를 `replaceFrom`(문자 수, UTF-16이 아닌 Unicode scalar 개수) 위치부터 `text`로 바꾼다. 방 채널이 가득 차 버려진 delta는 다음 delta가 그 위치부터 다시 보낸다. 같은 `messageId`의 `message.output`이 최종본이다. 클라이언트는 방마다 열린 delta 블록을 하나만 두고, 다른 `messageId`의 delta나 `message.output`, 그 ID가 든 `stream.gap`, `session.ended`를 받으면 최종본이 없는 delta 텍스트를 버린다. delta는 replay되지 않으므로 다시 연결하면 `message.output`만 보인다.
 - **`message.output`:** 영속. `{v, roomId, generation, messageId, origin:"cli", format:"plain", text(≤ 32 KiB), confidence:"normal"|"low", truncated, masked, screen}`.
-- **프롬프트 후보(감지만):** 프로필 `detectors:"basic"`이고 방이 `active`일 때 출력이 500 ms 조용하면 화면의 마지막 12줄(마지막 비어 있지 않은 행까지)을 본다. `[y/N]`·`(y/n)`류가 커서 행이나 그 위 2행 안의 줄 끝에 있으면 `yes_no`, `Press Enter`류 고정 문구가 커서 행이나 바로 위 행의 60자 이하 줄에 있으면 `press_enter`, 1부터 연속 번호 2~8개 목록에 선택 커서(`❯`·`>`·`›`·`▸`·`→`)가 정확히 하나면 `menu`다. 가려진 행이 있으면 감지하지 않는다. `rawExcerpt`는 질문 행(메뉴면 제목 행과 항목)을 항상 담고, 1 KiB를 넘으면 위쪽의 다른 행부터 빼고 그래도 넘으면 행마다 같은 몫으로 앞을 줄여 끝(`…`로 시작)을 남긴다. `title`은 질문 행에서 160자 이하로 만든다. 출력 텍스트·excerpt·title·라벨에서는 보이지 않는 형식 문자(zero-width·bidi·BOM·tag 문자 등, 방 이름 규칙과 같은 집합)를 지운다. 방마다 1분에 12개까지 알리고, 넘는 후보는 알리지 않고(stale도 없음) `stream.gap{reason:"interaction_limit", droppedCount}`(비영속)로 센다. `interaction.detected`(영속) `{v, roomId, requestId, sessionId(모르면 null), generation, source:"pty_detected", verificationLevel:"detected", kind:"yes_no"|"press_enter"|"menu", title, rawExcerpt(≤ 1 KiB), options:[{id,label}], screenDigest:"sha256:<hex>"}`. `screenDigest`는 영역의 행과 그때까지 쓴 입력 수로 만든다. 같은 영역(같은 digest)은 다시 알리지 않는다. 영역이 화면에서 사라지거나 바뀌면 조용해지기를 기다리지 않고 바로(스피너가 계속 돌아도), 그 방에 입력이 쓰이면 그 입력으로, 프로세스가 끝나면 `interaction.resolved{v, roomId, requestId, state:"stale"}`(영속, `deviceId` 없음)다. 입력 뒤 같은 질문이 다시 보이면 새 `requestId`다. **S8은 아무 입력도 만들지 않는다**(답·`actionDigest`·`expiresAt`·`interaction.input{optionId}`는 S9).
+- **프롬프트 후보(감지만):** 프로필 `detectors:"basic"`이고 방이 `active`일 때 출력이 500 ms 조용하면 화면의 마지막 12줄(마지막 비어 있지 않은 행까지)을 본다. `[y/N]`·`(y/n)`류가 커서 행이나 그 위 2행 안의 줄 끝에 있으면 `yes_no`, `Press Enter`류 고정 문구가 커서 행이나 바로 위 행의 60자 이하 줄에 있으면 `press_enter`, 1부터 연속 번호 2~8개 목록에 선택 커서(`❯`·`>`·`›`·`▸`·`→`)가 정확히 하나면 `menu`다. 가려진 행이 있으면 감지하지 않는다. `rawExcerpt`는 질문 행(메뉴면 제목 행과 항목)을 항상 담고, 1 KiB를 넘으면 위쪽의 다른 행부터 빼고 그래도 넘으면 행마다 같은 몫으로 앞을 줄여 끝(`…`로 시작)을 남긴다. `title`은 질문 행에서 160자 이하로 만든다. 출력 텍스트·excerpt·title·라벨에서는 보이지 않는 형식 문자(zero-width·bidi·BOM·tag 문자 등, 방 이름 규칙과 같은 집합)를 지운다. 방마다 1분에 12개까지 알리고, 넘는 후보는 알리지 않고(stale도 없음) `stream.gap{reason:"interaction_limit", droppedCount}`(비영속)로 센다. `interaction.detected`(영속) `{v, roomId, requestId, sessionId(모르면 null), generation, source:"pty_detected", verificationLevel:"detected", kind:"yes_no"|"press_enter"|"menu", title, rawExcerpt(≤ 1 KiB), options:[{id,label}], screenDigest:"sha256:<hex>"}`. `screenDigest`는 영역의 행과 그때까지 쓴 입력 수로 만든다. 같은 영역(같은 digest)은 다시 알리지 않는다. 영역이 화면에서 사라지거나 바뀌면 조용해지기를 기다리지 않고 바로(스피너가 계속 돌아도), 그 방에 입력이 쓰이면 그 입력으로, 프로세스가 끝나면 `interaction.resolved{v, roomId, requestId, state:"stale"}`(영속, `deviceId` 없음)다. 입력 뒤 같은 질문이 다시 보이면 새 `requestId`다. 감지 자체는 아무 입력도 만들지 않는다. 답은 §11.5(S9).
 - **크기 변경:** `room.resize`는 열린 블록을 닫고 PTY 크기를 바꾼 뒤, 성공하면 변환기도 같은 크기로 바꾼다(bracketed paste·application cursor 모드와 화면 내용 유지). 다음 snapshot은 전체 행이다.
 - **고아 기록(안전 우선):** 시작할 때 store의 방 목록을 **모두** 읽었고(읽지 못한 레코드가 하나도 없음) 어떤 레코드(종류 무관, 읽지 못한 것 포함)도 그 방을 가리키지 않으며 지금 쓰이지 않는 방의 기록만 "의심"으로 표시한다. 24시간이 지난 뒤에도 같은 조건이면 감사 `historyOrphanCleared room=<id>`(경로·내용 없음)를 먼저 쓰고, 그것이 저장된 경우에만 기록을 지운다. 표시는 메모리에만 있으므로 재시작하면 다시 24시간을 기다린다. 레코드 하나라도 읽지 못했으면 그 실행에서는 아무 기록도 고아로 보지 않는다.
 
-### 11.5 승인 왕복과 `ai.approve` (설계 §6.3)
+### 11.5 승인 왕복과 `ai.approve` (설계 §6.3, S9 구현)
 
-- 흐름: CLI 화면 → 감지기/어댑터 → `ApprovalEngine.create`(source `pty_detected`|`cli_adapter`|`bridge`) → `interaction.detected`/`approval.request`(영속, `view` 기기 모두) → `approval.response{requestId, selectedOptionId, actionDigest}`(허용이고 프로필이 `signAllow`면 `approval.sign` 선행) → 서버 검사 → 입력 큐에 서버 매핑 바이트(optionId→bytes).
-- 서버 검사: principal, 방 ACL `exec` + 기기 `room.approve`, lease, 현재 `generation`/`sessionId`, 미만료, 선택지 ∈ 실제 선택지, 감지 영역 `screenDigest`가 지금 화면과 같음(아니면 `stale`), CAS `pending→consumed`.
-- 상태: `pending → consumed → sent → handled|unconfirmed`, 실패하면 `delivery_unknown`(재전송 없음), 그 밖에 `stale`(프로세스 종료·generation 변경·화면 변경)·`expired`(기본 300초). Bridge가 재시작되면 대기 중 요청은 모두 `stale`이고, 끝 상태가 없는 입력은 모두 `delivery_unknown`으로 영속한다. `handled`는 5초 안에 감지 영역이 바뀐 것을 본 경우만이다.
-- **challenge kind `ai.approve`** (§10.3의 approve-v1에 추가): 서명 입력 형식은 그대로 두고 `target`=프로필 이름, `profileId/profileDigest`=실행 프로필, `cwd`=선택한 작업 폴더, `text`=`rawExcerpt`, `requestId`=승인 requestId, `keyId`·`hostKey`=`""`로 채운다. **허용 선택지만** 서명하고 거절·취소는 `optionId`만 보낸다. 서명은 `profileDigest`·`generation`·text digest에 묶이며 서명 없는 허용은 거부된다.
-- 기본 자동 승인은 없다. CLI가 "이미 승인했다"고 출력해도 출력일 뿐이며 승인 상태를 바꾸는 것은 Bridge 엔진뿐이다.
+구현: `bridge-security/src/approval.rs`(엔진), `rooms/ai/{actor,output}.rs`(바이트 매핑·쓰기 직전 확인·결과 관찰), `rooms/live/ai_rooms/{approve,seq}.rs`(검사·서명·영속).
+
+**`verificationLevel:"detected"`의 뜻:** Bridge가 PTY 화면에서 질문처럼 보이는 것을 찾았다는 뜻일 뿐이다. **CLI 안에서 실제로 그 질문을 하고 있는지, 답이 무엇을 승인하는지는 확인되지 않았다.** 클라이언트는 이 문구를 화면에 보여야 한다.
+
+- **`interaction.detected`(S9 형식):** `{v, roomId, requestId, sessionId, generation, source:"pty_detected", verificationLevel:"detected", kind, title, rawExcerpt, options:[{id,label}], screenDigest, actionDigest?, expiresAt?, signOptions?}`. `options`는 **서버가 바이트를 정할 수 있는 선택지만** 담는다. 비어 있으면(아래 매핑에서 확신이 없을 때) 답할 수 없는 후보이고 `actionDigest`·`expiresAt`·`signOptions`가 없으며 클라이언트는 텍스트 입력(`interaction.input{text}`)만 제공한다. `actionDigest`는 §4와 같은 정규 JSON(`roomId, sessionId, generation, source, title, rawExcerpt, options`)의 `sha256:`, `expiresAt`은 RFC 3339(프로필 `interactionTtlSec`, 기본 300초), `signOptions`는 서명이 필요한 선택지 ID 목록이다.
+- **선택지 → 바이트(서버만 정한다, 보수적):** `yes_no`: 커서가 질문 행에서 질문 바로 뒤에 있을 때만 `yes`=`y\r`, `no`=`n\r`(그 밖에는 선택지 없음). `press_enter`: `enter`=`\r`. `menu`: 항목 번호 한 자(`1`~`8`)만, Enter 없음(번호를 받지 않는 메뉴는 `unconfirmed`로 끝나며, 남는 Enter가 다음 질문에 들어가지 않는다). 클라이언트는 바이트를 보내지 않는다.
+- **허용/거절:** `no`만 거절이고 나머지(메뉴의 "No, …" 항목 포함)는 허용으로 본다. 허용은 프로필 `signAllow:true`(기본)이면 `ai.approve` 서명이 필요하다. 거절은 서명 없이 받는다. `signAllow:false`는 PC에서만 바꿀 수 있는 예외로, 허용도 `room.approve`·ACL `exec`·lease와 아래 모든 검사만으로 받는다. SSH·DB 방에도 같은 이름의 설정은 없고, 서명 없이 실행되는 것은 PC에서 정한 `auto_readonly` 명령뿐이다. 같은 종류(PC 소유자가 정한 서명 면제)이며 그 밖의 서버 검사는 그대로다.
+- **답:** `approval.response{requestId, selectedOptionId, actionDigest, deviceId?}` 또는 `interaction.input{roomId, interactionId, optionId}`(`actionDigest` 없이, 저장된 정의로 검사; 다른 방의 요청이면 `approval.not_found`). 
+- **검사 순서(앞에서 실패하면 뒤는 보지 않는다):**
+
+| # | 검사 | 실패 | 위치 |
+|---|---|---|---|
+| 0 | 기기 프레임 한도, 중복 키, `deviceId` 주장 = TLS principal | `rate.limited` / `proto.invalid` | `approve.rs` (`interaction.input`은 `ai_rooms.rs` 공통 + `room.write`·ACL `exec`) |
+| 1 | 요청이 있다 | `approval.not_found` | `approve.rs` |
+| 2 | 기기 권한 `room.approve` | `perm.denied` | `approve.rs` (엔진에서 다시) |
+| 3 | 방 ACL `exec` | `perm.denied` | `approve.rs` |
+| 4 | 긴급 차단 / 입력 잠금(active 아님·막힘·기록 불가) / 폐기된 기기 | `emergency.locked` / `room.input_locked` / `perm.denied` | `AiRoomHandle::answer`(방 잠금 안) |
+| 5 | lease: 다른 기기가 가지면 거부, 비었으면 얻는다 | `lease.not_held` | 같음 |
+| 6 | 큐에 자리 | `room.busy` | 같음 |
+| 7 | 상태가 `pending` | `approval.already_consumed` / `approval.stale` / `approval.expired` | `ApprovalEngine::answer` |
+| 8 | 지금 `sessionId`·`generation`이 요청의 것 | `approval.stale` | 같음 |
+| 9 | 만료 전 | `approval.expired` | 같음 |
+| 10 | 선택지가 서버가 낸 것 | `approval.invalid_option` | 같음 |
+| 11 | `actionDigest` 일치 | `approval.digest_mismatch` | 같음 |
+| 12 | 지금 보이는 프롬프트가 이 요청이고 영역 digest가 같다 | `approval.stale` | 같음 |
+| 13 | (허용+`signAllow`) 승인 키 등록 → `approval.challenge{kind:"ai.approve"}` 응답. `approval.sign`에서 자기 기기의 challenge, 서명·키·binding(지금의 방 상태)·1회 사용 확인 뒤 1~12를 다시 | `approval.key_not_enrolled`, `approval.signature_invalid`, `approval.not_found`(남의 challenge), `approval.stale` | `approve.rs` + `ChallengeBook` |
+| 14 | CAS `pending→consumed`, 서버 바이트를 큐에 | `approval.already_consumed` | 엔진 + 방 잠금 안 |
+| 15 | `interaction.resolved{consumed}`가 커밋된 뒤, 쓰기 직전 그 프롬프트가 아직 보이는 것인지(그 사이 다른 입력·화면 변화 없음) | 쓰지 않고 `stale` | actor `dispatch` |
+
+- 거절된 답은 요청 상태를 바꾸지 않는다. `stale`·`expired`는 actor의 프롬프트 종료와 만료 ticker만 정하며 한 번만 알린다. 같은 요청에 두 번째 답(같은 기기·다른 기기·다른 선택지)은 `approval.already_consumed`이고 두 번 쓰이지 않는다.
+- 서명이 거부되면 요청은 `pending`으로 남지만 한 요청에 5번 거부되면 `interaction.resolved{state:"stale", reason:"signature_refused"}`로 닫힌다. 남의 기기 challenge에 대한 시도는 세지 않고(`approval.not_found`, challenge는 남음) 상대 challenge를 태우지 않는다.
+- **상태(`interaction.resolved.state`):**
+
+| 상태 | 언제 | 다음 |
+|---|---|---|
+| (`interaction.detected`) `pending` | 감지·알림 | consumed / stale / expired |
+| `consumed` (`deviceId`, `optionId`) | 검사 통과, 바이트가 큐에 | sent / delivery_unknown / stale |
+| `sent` | 쓰기 완료 | handled / unconfirmed |
+| `handled` | 쓴 뒤 5초 안에 감지 영역이 바뀜(표시용, 보안 판단에 쓰지 않음) | 끝 |
+| `unconfirmed` | 5초 안에 바뀌지 않음, 또는 관찰 중 프로세스 종료·재시작 | 끝 |
+| `delivery_unknown` | 쓰기 5초 초과·실패, 재시작 때 `consumed`가 마지막. 다시 보내지 않는다 | 끝 |
+| `stale` (`reason?`) | 영역 변화·사라짐, 다른 입력, 프로세스 종료·generation 변경, 긴급 차단, 재시작(`bridge_restart`), 서명 5회 거부(`signature_refused`), 소비 뒤 쓰기 전에 무효(`reason`: `stale`·`exited`·`emergency`·`lease_lost`·`input_blocked`·`history_unavailable`) | 끝 |
+| `expired` | `expiresAt` 지남 | 끝 |
+
+- **challenge kind `ai.approve`** (§10.3 approve-v1에 추가, 형식 변경 없음): `target`=실행 프로필 이름, `profileId`·`profileDigest`=실행 프로필, `cwd`=방의 작업 폴더(정규화 경로), `text`=`rawExcerpt`, `requestId`=요청 ID, `keyId`·`hostKey`=`""`(와이어에서는 필드 없음), `roomId`·`sessionId`·`generation`=지금 방. 필요한 방 권한은 `exec`. 언어 간 벡터: [security/approve-v1-vectors.json](security/approve-v1-vectors.json)(기존 kind 4개는 비트 단위로 그대로).
+- **서명의 범위(한계):** 서명은 **요청 전체(`target`·`cwd`·`profileDigest`·`rawExcerpt`·`requestId`·세션)**에 대한 것이고 **선택한 옵션은 서명 입력에 없다.** 옵션은 서버 상태(challengeId → 선택지)로 묶는다: `approval.sign`은 그 challenge를 받을 때 고른 선택지만 소비하며, 다른 선택지의 challenge는 앞의 것이 소비된 뒤 `approval.already_consumed`다. 서버가 장악되면 같은 요청의 다른 허용 선택지로 바꿀 수 있다는 뜻이며, 이는 서버를 믿는 범위 안이다.
+- **재시작:** 엔진은 메모리에만 있다. 재시작 때 끝 상태가 없는 프롬프트는 `detected`만 있으면 `stale`, `consumed`가 마지막이면 `delivery_unknown`, `sent`가 마지막이면 `unconfirmed`(모두 `reason:"bridge_restart"`)로 영속한다.
+- 자동 승인은 없다. CLI가 "이미 승인했다"고 출력해도 출력일 뿐이며 상태를 바꾸는 것은 Bridge 엔진뿐이다. 후보 감지는 입력을 만들지 않고, 검사를 통과한 답만 바이트를 큐에 넣는다. secret 가림 기간 중에는 후보를 감지하지 않는다.
+- **Bridge는 CLI가 승인 없이 하는 일을 막을 수 없다.** 감지·답은 CLI가 묻는 경우의 편의일 뿐 격리가 아니다(THREAT_MODEL T15b).
 
 ### 11.6 오류 코드 (추가)
 
-`profile.reapproval_required`(프로필이 `needs_reapproval`), `profile.*`(`not_found`, `disabled` 등 §10.6과 같은 계열), `exec.identity`(실행 파일·이미지 불일치), `exec.cwd`(작업 폴더 확인 실패), `exec.spawn_failed{osCode}`, `exec.exited_early{exitCode}`, `room.ready_timeout`(60초), `room.limit`, `room.busy`(입력 큐 가득), `lease.not_held{holder}`, `history.unavailable`, `history.damaged`(`history.page`가 봉인 검증에 실패한 행을 만남), `rate.limited`, `emergency.locked`, `perm.denied`, `proto.invalid`, `store.*`. `room.create.failed`의 `stage`는 `draft`·`validating`·`starting`·`identity`·`awaiting_ready`·`active` 중 하나다.
+S9: `approval.not_found`, `approval.expired`, `approval.stale`, `approval.already_consumed`, `approval.invalid_option`, `approval.digest_mismatch`, `approval.signature_invalid`, `approval.key_not_enrolled`(§11.5 검사 순서 표). `profile.reapproval_required`(프로필이 `needs_reapproval`), `profile.*`(`not_found`, `disabled` 등 §10.6과 같은 계열), `exec.identity`(실행 파일·이미지 불일치), `exec.cwd`(작업 폴더 확인 실패), `exec.spawn_failed{osCode}`, `exec.exited_early{exitCode}`, `room.ready_timeout`(60초), `room.limit`, `room.busy`(입력 큐 가득), `lease.not_held{holder}`, `history.unavailable`, `history.damaged`(`history.page`가 봉인 검증에 실패한 행을 만남), `rate.limited`, `emergency.locked`, `perm.denied`, `proto.invalid`, `store.*`. `room.create.failed`의 `stage`는 `draft`·`validating`·`starting`·`identity`·`awaiting_ready`·`active` 중 하나다.

@@ -95,6 +95,7 @@ use crate::rooms::ai::{
     ActivityState, AiEvent, AiRoomHandle, AiRoomRecord, DeliveryState, LeaseView, Phase,
 };
 use crate::rooms::live::{error, now_text, raw_event};
+use bridge_security::approval::ApprovalState;
 
 /// The sequencer's input queue.
 pub(super) const SEQ_QUEUE: usize = 256;
@@ -125,6 +126,7 @@ const GENERATION_CAP: u32 = u32::MAX / 2;
 
 const STATE_KINDS: &[&str] = &["room.state", "session.ended"];
 const INPUT_KINDS: &[&str] = &["message.user", "message.delivery"];
+const INTERACTION_KINDS: &[&str] = &["interaction.detected", "interaction.resolved"];
 
 /// The sequencer's and the reads' time limits (fixed in the Bridge; shorter in tests).
 #[derive(Debug, Clone, Copy)]
@@ -167,7 +169,8 @@ impl Default for Times {
 pub(in crate::rooms::live) enum SeqIn {
     Event {
         creator: String,
-        ev: AiEvent,
+        /// Boxed: an event is much larger than the other variants.
+        ev: Box<AiEvent>,
     },
     /// Events made ready elsewhere, in order (a restored room's `delivery_unknown` and
     /// `interrupted`): committed and sent like the others.
@@ -323,6 +326,8 @@ enum After {
         state: DeliveryState,
     },
     LeaseLost(String),
+    /// An answer's `interaction.resolved{consumed}` (S9): recorded, it may be written.
+    Answer(String),
 }
 
 /// One event of a batch.
@@ -623,6 +628,32 @@ fn unfinished(events: &[HistoryEvent]) -> Vec<String> {
     open
 }
 
+/// Prompts whose last recorded state is not an end state (oldest first), with the state they
+/// end in at a restart (S9): `interaction.detected` → `stale`, `consumed` →
+/// `delivery_unknown`, `sent` → `unconfirmed`.
+fn unended_prompts(events: &[HistoryEvent]) -> Vec<(String, &'static str)> {
+    let mut open: Vec<(String, &'static str)> = Vec::new();
+    for e in events {
+        let Ok(body) = serde_json::from_slice::<Value>(&e.body) else {
+            continue;
+        };
+        let Some(id) = body["p"]["requestId"].as_str() else {
+            continue;
+        };
+        open.retain(|(x, _)| x != id);
+        let next = match (e.kind.as_str(), body["p"]["state"].as_str()) {
+            ("interaction.detected", _) => Some("stale"),
+            (_, Some("consumed")) => Some("delivery_unknown"),
+            (_, Some("sent")) => Some("unconfirmed"),
+            _ => None,
+        };
+        if let Some(n) = next {
+            open.push((id.to_owned(), n));
+        }
+    }
+    open
+}
+
 /// A generation above every one the history can hold for a room whose history could not be
 /// read: every generation that is in the history was recorded at a sequence at least as large
 /// as itself (a room's first state is generation 1 at sequence 1 or later, and each start
@@ -681,6 +712,20 @@ impl AiLive {
                 (Vec::new(), true)
             }
         };
+        // S9: prompts without an end state: a detected one is stale (the Bridge that showed it
+        // is gone), a consumed answer `delivery_unknown`, a sent one `unconfirmed`.
+        let (prompts, prompts_unsettled) = match tail(INTERACTION_KINDS, RESTORE_TAIL).await {
+            Ok(Ok(v)) => (unended_prompts(&v), false),
+            Ok(Err(e)) => {
+                tracing::error!(room = %id, error = %e, "the prompts of an AI room could not be read at its restart");
+                (Vec::new(), true)
+            }
+            Err(_) => {
+                tracing::error!(room = %id, "the prompts of an AI room could not be read in time at its restart");
+                (Vec::new(), true)
+            }
+        };
+        let unsettled = unsettled || prompts_unsettled;
         let generation = if unreadable {
             unknown_generation(self.log.progress().map(|p| p.seq))
         } else {
@@ -710,6 +755,16 @@ impl AiLive {
                         item("message.delivery", p, None)
                     })
                     .collect();
+                items.extend(prompts.iter().map(|(request, state)| {
+                    let p = json!({
+                        "v": wire::EVENT_VERSION,
+                        "roomId": id,
+                        "requestId": request,
+                        "state": state,
+                        "reason": "bridge_restart",
+                    });
+                    item("interaction.resolved", p, None)
+                }));
                 let new_state = last.as_ref().is_none_or(|(_, p)| p != "interrupted");
                 if new_state {
                     let info = self.info(live, &h);
@@ -745,6 +800,64 @@ impl AiLive {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&id);
+    }
+
+    /// Pending prompts past their `expiresAt` are `expired` (S9), recorded and sent like the
+    /// others. From the ticker.
+    pub(super) fn expire_answers(&self) {
+        let due = self.approvals.expire_due(time::OffsetDateTime::now_utc());
+        self.send_resolved(due, "expired", None);
+    }
+
+    /// `interaction.resolved{state, reason}` of prompts the engine ended outside the rooms'
+    /// actors (expiry, too many refused signatures), recorded and sent like the others.
+    pub(super) fn send_resolved(
+        &self,
+        ended: Vec<(String, String)>,
+        state: &'static str,
+        reason: Option<&'static str>,
+    ) {
+        if ended.is_empty() {
+            return;
+        }
+        let at = now_text();
+        let items: Vec<Item> = ended
+            .into_iter()
+            .map(|(room, request)| Item {
+                creator: self
+                    .rooms
+                    .get(&room)
+                    .map(|h| h.created_by().to_owned())
+                    .unwrap_or_default(),
+                payload: {
+                    let mut p = json!({
+                        "v": wire::EVENT_VERSION,
+                        "roomId": room,
+                        "requestId": request,
+                        "state": state,
+                    });
+                    if let Some(r) = reason {
+                        p["reason"] = json!(r);
+                    }
+                    p
+                },
+                persist: self.stored().contains(&room),
+                room,
+                kind: "interaction.resolved",
+                lease: None,
+                is_state: false,
+                state: None,
+                redacted: false,
+                at: at.clone(),
+                after: After::None,
+            })
+            .collect();
+        let tx = self.seq_tx.clone();
+        self.runtime.spawn(async move {
+            if tx.send(SeqIn::Items(items)).await.is_err() {
+                tracing::error!("the end of AI room prompts could not be recorded");
+            }
+        });
     }
 
     // ------------------------------------------------------------------ sequencer
@@ -934,13 +1047,89 @@ impl AiLive {
                 };
                 item(room_id, "message.delivery", p, persist, after)
             }
-            // Until S9 maps interaction states: the delivery of a typed answer.
+            // Typed text: its delivery as a message's.
             AiEvent::InteractionDelivery {
                 room_id,
                 request_id,
                 state,
+                answer: false,
             } => {
                 let p = delivery_payload(&room_id, "requestId", &request_id, state);
+                let persist = stored(&room_id);
+                item(room_id, "interaction.resolved", p, persist, After::None)
+            }
+            // A verified answer (S9): `sent`, `delivery_unknown` (never sent again), or `stale`
+            // when it was never written.
+            AiEvent::InteractionDelivery {
+                room_id,
+                request_id,
+                state,
+                answer: true,
+            } => {
+                let (name, reason) = match state {
+                    DeliveryState::Queued => return None,
+                    DeliveryState::Sent => {
+                        self.approvals.mark_delivery(&request_id, true);
+                        ("sent", None)
+                    }
+                    DeliveryState::DeliveryUnknown => {
+                        self.approvals.mark_delivery(&request_id, false);
+                        ("delivery_unknown", None)
+                    }
+                    DeliveryState::Failed(r) => {
+                        self.approvals.abandon(&request_id);
+                        ("stale", Some(r.as_str()))
+                    }
+                };
+                let mut p = json!({
+                    "v": wire::EVENT_VERSION,
+                    "roomId": room_id,
+                    "requestId": request_id,
+                    "state": name,
+                });
+                if let Some(r) = reason {
+                    p["reason"] = json!(r);
+                }
+                let persist = stored(&room_id);
+                item(room_id, "interaction.resolved", p, persist, After::None)
+            }
+            AiEvent::InteractionConsumed {
+                room_id,
+                request_id,
+                device_id,
+                option_id,
+            } => {
+                let p = json!({
+                    "v": wire::EVENT_VERSION,
+                    "roomId": room_id,
+                    "requestId": request_id,
+                    "state": "consumed",
+                    "deviceId": device_id,
+                    "optionId": option_id,
+                });
+                let persist = stored(&room_id);
+                item(
+                    room_id,
+                    "interaction.resolved",
+                    p,
+                    persist,
+                    After::Answer(request_id),
+                )
+            }
+            AiEvent::InteractionOutcome {
+                room_id,
+                request_id,
+                handled,
+            } => {
+                if !self.approvals.mark_outcome(&request_id, handled) {
+                    return None;
+                }
+                let p = json!({
+                    "v": wire::EVENT_VERSION,
+                    "roomId": room_id,
+                    "requestId": request_id,
+                    "state": if handled { "handled" } else { "unconfirmed" },
+                });
                 let persist = stored(&room_id);
                 item(room_id, "interaction.resolved", p, persist, After::None)
             }
@@ -1026,13 +1215,32 @@ impl AiLive {
                 title,
                 excerpt,
                 options,
+                answers,
                 screen_digest,
             } => {
-                let options: Vec<Value> = options
-                    .into_iter()
-                    .map(|(id, label)| json!({"id": id, "label": label}))
-                    .collect();
-                let p = json!({
+                // S9: the engine's request; without one (nothing the server can answer, or it
+                // could not be made) the phone offers typed text only.
+                let made = self.detected(
+                    live,
+                    &room_id,
+                    generation,
+                    session_id.as_deref(),
+                    &request_id,
+                    &title,
+                    &excerpt,
+                    &options,
+                    answers,
+                    &screen_digest,
+                );
+                let options: Vec<Value> = if made.is_some() {
+                    options
+                        .into_iter()
+                        .map(|(id, label)| json!({"id": id, "label": label}))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut p = json!({
                     "v": wire::EVENT_VERSION,
                     "roomId": room_id,
                     "requestId": request_id,
@@ -1046,6 +1254,11 @@ impl AiLive {
                     "options": options,
                     "screenDigest": screen_digest,
                 });
+                if let Some(d) = made {
+                    p["actionDigest"] = json!(d.action_digest);
+                    p["expiresAt"] = json!(d.expires_at);
+                    p["signOptions"] = json!(d.sign_options);
+                }
                 let persist = stored(&room_id);
                 item(room_id, "interaction.detected", p, persist, After::None)
             }
@@ -1053,6 +1266,12 @@ impl AiLive {
                 room_id,
                 request_id,
             } => {
+                // Announced once: not for an answer already under way or ended (its own
+                // states say what became of it), nor for one that expired.
+                match self.approvals.mark_stale(&request_id) {
+                    None | Some(ApprovalState::Pending) => {}
+                    Some(_) => return None,
+                }
                 let p = json!({
                     "v": wire::EVENT_VERSION,
                     "roomId": room_id,
@@ -1083,7 +1302,7 @@ impl AiLive {
         for x in batch {
             match x {
                 SeqIn::Flush(tx) => flushes.push(tx),
-                SeqIn::Event { creator, ev } => items.extend(self.prepare(live, creator, ev)),
+                SeqIn::Event { creator, ev } => items.extend(self.prepare(live, creator, *ev)),
                 SeqIn::Items(v) => items.extend(v),
             }
         }
@@ -1296,6 +1515,11 @@ impl AiLive {
                     h.input_recorded(message);
                 }
             }
+            After::Answer(request) => {
+                if let Some(h) = self.rooms.get(&it.room) {
+                    h.answer_recorded(request);
+                }
+            }
             After::None | After::LeaseLost(_) => {}
         }
     }
@@ -1315,7 +1539,8 @@ impl AiLive {
                     self.seq_state().users.remove(message);
                     self.book().set_state(message, *state);
                 }
-                After::None | After::LeaseLost(_) => {}
+                // Its room locks below: the answer fails there (`stale`), never written.
+                After::None | After::LeaseLost(_) | After::Answer(_) => {}
             }
         }
         self.lock_room(live, &it.room, &it.creator);
@@ -1813,6 +2038,47 @@ mod tests {
             redacted: false,
             body: serde_json::to_vec(&json!({"t": "x", "p": p})).unwrap(),
         }
+    }
+
+    /// S9: at a restart, a prompt without an end state ends: detected → stale, consumed →
+    /// delivery_unknown, sent → unconfirmed; ended ones are left.
+    #[test]
+    fn unended_prompts_end_at_a_restart() {
+        let ev = |seq: u64, kind: &str, id: &str, state: Option<&str>| {
+            let mut p = json!({"requestId": id});
+            if let Some(s) = state {
+                p["state"] = json!(s);
+            }
+            HistoryEvent {
+                seq,
+                room_id: "r".into(),
+                kind: kind.into(),
+                body: serde_json::to_vec(&json!({"p": p})).unwrap(),
+                redacted: false,
+            }
+        };
+        let v = [
+            ev(1, "interaction.detected", "a", None),
+            ev(2, "interaction.detected", "b", None),
+            ev(3, "interaction.resolved", "b", Some("consumed")),
+            ev(4, "interaction.detected", "c", None),
+            ev(5, "interaction.resolved", "c", Some("consumed")),
+            ev(6, "interaction.resolved", "c", Some("sent")),
+            ev(7, "interaction.detected", "d", None),
+            ev(8, "interaction.resolved", "d", Some("stale")),
+            ev(9, "interaction.detected", "e", None),
+            ev(10, "interaction.resolved", "e", Some("consumed")),
+            ev(11, "interaction.resolved", "e", Some("sent")),
+            ev(12, "interaction.resolved", "e", Some("handled")),
+        ];
+        assert_eq!(
+            unended_prompts(&v),
+            [
+                ("a".to_string(), "stale"),
+                ("b".to_string(), "delivery_unknown"),
+                ("c".to_string(), "unconfirmed"),
+            ]
+        );
     }
 
     #[test]

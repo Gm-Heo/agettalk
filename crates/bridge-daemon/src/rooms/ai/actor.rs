@@ -58,7 +58,10 @@ use super::launch::{
 };
 use super::lease::Lease;
 use super::limits::{AiLimits, PendingRoom, ProcessSlot};
-use super::output::{Budget, DETECT_SETTLE, GAP_IDS, PromptBudget, Prompts, region_digest};
+use super::output::{
+    ANSWER_WATCH, Budget, DETECT_SETTLE, GAP_IDS, PromptBudget, Prompts, answer_bytes,
+    region_digest,
+};
 use super::queue::{InputItem, InputQueue};
 use super::types::{
     ActivityState, AiError, AiEvent, CreateFailed, DeliveryState, EndReason, FailCode, FailReason,
@@ -240,6 +243,11 @@ pub(super) struct Shared {
     /// Messages whose `message.user` and `queued` are recorded: they may be written
     /// ([`AiDeps::recorded_input`]). Only ids still in the queue are kept.
     pub(super) recorded: BTreeSet<String>,
+    /// Answers (S9) whose `interaction.resolved{consumed}` is recorded: they may be written.
+    pub(super) answers_recorded: BTreeSet<String>,
+    /// The announced prompt candidate shown now: `(requestId, region digest)` (S9: an answer is
+    /// taken only for it). Published by the actor.
+    pub(super) prompt: Option<(String, String)>,
     /// The device that started the current generation (its process counts against it).
     pub(super) started_by: String,
     pub(super) shell: bool,
@@ -280,6 +288,8 @@ impl Shared {
             session_id,
             history_blocked: false,
             recorded: BTreeSet::new(),
+            answers_recorded: BTreeSet::new(),
+            prompt: None,
             started_by: started_by.to_owned(),
             shell: false,
             blocked: false,
@@ -313,6 +323,11 @@ impl Shared {
             Some(InputItem::UserText { message_id, .. }) if recorded_input => {
                 self.recorded.contains(message_id)
             }
+            Some(InputItem::InteractionReply {
+                request_id,
+                answer: true,
+                ..
+            }) if recorded_input => self.answers_recorded.contains(request_id),
             _ => true,
         }
     }
@@ -372,10 +387,13 @@ fn delivery_event(room_id: &str, item: &InputItem, state: DeliveryState) -> Opti
             message_id: message_id.clone(),
             state,
         }),
-        InputItem::InteractionReply { request_id, .. } => Some(AiEvent::InteractionDelivery {
+        InputItem::InteractionReply {
+            request_id, answer, ..
+        } => Some(AiEvent::InteractionDelivery {
             room_id: room_id.to_owned(),
             request_id: request_id.clone(),
             state,
+            answer: *answer,
         }),
         InputItem::Key { .. } => None,
     }
@@ -711,9 +729,83 @@ impl AiRoomHandle {
                 device_id: device.to_owned(),
                 request_id: request_id.to_owned(),
                 bytes,
+                answer: false,
             },
             None,
         )
+    }
+
+    /// An answer to the prompt candidate `request_id` (S9). Under the room's lock, in this
+    /// order: the emergency lock, the input lock (not active, blocked, history), a revoked
+    /// device, the lease (another holder: `lease.not_held`; a free lease is taken, as by any
+    /// write), room in the queue; then `check` gets the room's generation and session now and
+    /// the digest of the prompt shown now if it is `request_id` (else `None`), and returns the
+    /// server's bytes when the answer is consumed (`Ok(None)`: only checked, nothing changes
+    /// here). Bytes are queued with `interaction.resolved{consumed}` before them, and are
+    /// written only once that is recorded and only if the prompt is still the one shown then
+    /// (else `stale`, nothing written). `Ok(true)`: queued.
+    pub fn answer<E>(
+        &self,
+        device: &str,
+        request_id: &str,
+        option_id: &str,
+        check: impl FnOnce(u32, Option<&str>, Option<&str>) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<bool, AnswerRefused<E>> {
+        let now = self.0.now();
+        let mut s = self.0.lock();
+        let held = self
+            .check_write(&mut s, device, now)
+            .map_err(AnswerRefused::Room)?;
+        if !s.queue.has_room(MAX_ANSWER_BYTES) {
+            return Err(AnswerRefused::Room(AiError::Busy));
+        }
+        let screen = s
+            .prompt
+            .as_ref()
+            .filter(|(id, _)| id == request_id)
+            .map(|(_, d)| d.clone());
+        let bytes = check(s.generation, s.session_id.as_deref(), screen.as_deref())
+            .map_err(AnswerRefused::Check)?;
+        let Some(bytes) = bytes else {
+            return Ok(false);
+        };
+        if bytes.is_empty() || bytes.len() > MAX_ANSWER_BYTES {
+            return Err(AnswerRefused::Unqueued(AiError::Invalid));
+        }
+        s.queue
+            .push(InputItem::InteractionReply {
+                device_id: device.to_owned(),
+                request_id: request_id.to_owned(),
+                bytes,
+                answer: true,
+            })
+            .map_err(AnswerRefused::Unqueued)?;
+        s.pending.push(AiEvent::InteractionConsumed {
+            room_id: self.0.room_id.clone(),
+            request_id: request_id.to_owned(),
+            device_id: device.to_owned(),
+            option_id: option_id.to_owned(),
+        });
+        s.lease.touch(device, now);
+        s.state_dirty |= !held;
+        s.wake();
+        Ok(true)
+    }
+
+    /// The daemon recorded this answer's `interaction.resolved{consumed}` (S9): it may be
+    /// written. One that is no longer waiting is ignored.
+    pub fn answer_recorded(&self, request_id: &str) {
+        let mut s = self.0.lock();
+        if s.queue.has_answer(request_id) {
+            let Shared {
+                queue,
+                answers_recorded,
+                ..
+            } = &mut *s;
+            answers_recorded.retain(|id| queue.has_answer(id));
+            answers_recorded.insert(request_id.to_owned());
+            s.wake();
+        }
     }
 
     /// `room.resize` (40..=200 × 10..=60). Renews the lease. Allowed while input is blocked.
@@ -842,6 +934,7 @@ impl AiRoomHandle {
         let room_id = self.0.room_id.clone();
         s.fail_queue(&room_id, FailReason::HistoryUnavailable);
         s.recorded.clear();
+        s.answers_recorded.clear();
         s.state_dirty = true;
         s.wake();
         true
@@ -893,7 +986,8 @@ impl AiRoomHandle {
         let room_id = self.0.room_id.clone();
         s.fail_queue(&room_id, FailReason::EmergencyLocked);
         s.lease.release();
-        // S9: the room's pending interactions and approvals become `stale` here.
+        // S9: the prompt shown is no longer answerable at once; the actor ends it (`stale`).
+        s.prompt = None;
         s.state_dirty = true;
         s.wake();
     }
@@ -967,8 +1061,45 @@ pub(super) fn spawn_actor(core: Arc<RoomCore>, job: StartJob) -> std::io::Result
 
 enum Target {
     Message(String),
-    Interaction(String),
+    /// `(requestId, answer)`.
+    Interaction(String, bool),
     Key,
+}
+
+/// The most bytes an answer maps to (S9: `y\r`, a menu number, Enter).
+const MAX_ANSWER_BYTES: usize = 16;
+
+/// Why [`AiRoomHandle::answer`] did not queue an answer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AnswerRefused<E> {
+    /// The room refused before the answer was checked: nothing changed.
+    Room(AiError),
+    /// The check refused.
+    Check(E),
+    /// Consumed by the check but not queued (cannot happen: room was checked first): the caller
+    /// ends the request (`stale`), it is never written.
+    Unqueued(AiError),
+}
+
+/// An answer written (or being written) to the child, and its prompt's region (S9).
+struct Watch {
+    request_id: String,
+    seq: u64,
+    rows: (u16, u16),
+    texts: Vec<String>,
+    /// When its write ended well.
+    written: Option<Instant>,
+    /// The region showed something else since it was handed over.
+    changed: bool,
+}
+
+fn region_texts(rows: &[String], r: (u16, u16)) -> Vec<String> {
+    let (a, b) = (usize::from(r.0), usize::from(r.1));
+    rows.iter()
+        .enumerate()
+        .filter(|(i, _)| (a..=b).contains(i))
+        .map(|(_, t)| t.trim_end().to_owned())
+        .collect()
 }
 
 struct InFlight {
@@ -1010,6 +1141,8 @@ struct Actor {
     detectors: bool,
     /// The screen was looked at for a prompt since the last output.
     prompt_checked: bool,
+    /// The answer written last, until its outcome is known (S9).
+    watch: Option<Watch>,
     /// The room is `active` (prompts are looked for only then).
     active: bool,
     /// Pieces made under the room lock, handled once it is released.
@@ -1247,6 +1380,7 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
         inputs: 0,
         detectors: plan.spec.approval.detectors == Detectors::Basic,
         prompt_checked: true,
+        watch: None,
         active: false,
         held: Vec::new(),
         snap_rows: Vec::new(),
@@ -1354,11 +1488,16 @@ impl Actor {
             .flatten();
         let assembly = self.asm.next_deadline();
         let mask = self.secret.as_ref().and_then(SecretHold::end);
+        let watch = self
+            .watch
+            .as_ref()
+            .and_then(|w| w.written)
+            .map(|t| t + ANSWER_WATCH);
         // A gap that did not go out has its own retry time (no 1 ms wake-ups meanwhile).
         let gap =
             (self.gap_bytes > 0 || self.gap_prompts > 0).then(|| self.gap_retry.unwrap_or(now));
         [
-            extra, lease, quiet, snapshot, write, mask, detect, assembly, gap,
+            extra, lease, quiet, snapshot, write, mask, detect, assembly, gap, watch,
         ]
         .into_iter()
         .flatten()
@@ -1507,6 +1646,16 @@ impl Actor {
             s.expire_lease(&core.room_id, now);
             // In one step with the pop below: an item's `queued` goes out before its `sent`.
             out.append(&mut s.pending);
+            // The emergency lock: the prompt shown is stale (after what the lock failed).
+            if s.emergency
+                && let Some(id) = self.prompts.end()
+            {
+                s.prompt = None;
+                out.push(AiEvent::InteractionStale {
+                    room_id: core.room_id.clone(),
+                    request_id: id,
+                });
+            }
             if let Some(f) = &self.in_flight
                 && now.saturating_duration_since(f.started) >= WRITE_TIMEOUT
             {
@@ -1517,8 +1666,14 @@ impl Actor {
                 && s.head_ready(core.deps.recorded_input)
             {
                 let item = s.queue.pop();
-                if let Some(InputItem::UserText { message_id, .. }) = &item {
-                    s.recorded.remove(message_id);
+                match &item {
+                    Some(InputItem::UserText { message_id, .. }) => {
+                        s.recorded.remove(message_id);
+                    }
+                    Some(InputItem::InteractionReply { request_id, .. }) => {
+                        s.answers_recorded.remove(request_id);
+                    }
+                    _ => {}
                 }
                 item
             } else {
@@ -1615,6 +1770,29 @@ impl Actor {
     /// Hand one item to the writer, as bytes made with the terminal modes of now. Called with
     /// the room lock held; the hand-over itself never blocks.
     fn dispatch(&mut self, s: &mut Shared, item: InputItem, now: Instant, out: &mut Vec<AiEvent>) {
+        // An answer (S9) is written only while its prompt is still the one shown (no input
+        // since, the region unchanged): it ends without a stale and its region is watched.
+        if let InputItem::InteractionReply {
+            request_id,
+            answer: true,
+            ..
+        } = &item
+        {
+            let Some(rows) = self.prompts.answered(request_id) else {
+                let failed = DeliveryState::Failed(FailReason::Stale);
+                out.extend(delivery_event(&self.core.room_id, &item, failed));
+                return;
+            };
+            s.prompt = None;
+            self.watch = Some(Watch {
+                request_id: request_id.clone(),
+                seq: self.next_seq + 1,
+                rows,
+                texts: region_texts(&self.conv.row_texts(), rows),
+                written: None,
+                changed: false,
+            });
+        }
         let (target, bytes) = match &item {
             InputItem::UserText {
                 message_id, text, ..
@@ -1635,8 +1813,14 @@ impl Actor {
                     .map(<[u8]>::to_vec),
             ),
             InputItem::InteractionReply {
-                request_id, bytes, ..
-            } => (Target::Interaction(request_id.clone()), Some(bytes.clone())),
+                request_id,
+                bytes,
+                answer,
+                ..
+            } => (
+                Target::Interaction(request_id.clone(), *answer),
+                Some(bytes.clone()),
+            ),
         };
         let Some(bytes) = bytes else {
             // Checked when queued; cannot happen. Nothing was written.
@@ -1665,6 +1849,7 @@ impl Actor {
         // same text asked again is a new request).
         self.inputs += 1;
         if let Some(id) = self.prompts.consume() {
+            s.prompt = None;
             out.push(AiEvent::InteractionStale {
                 room_id: self.core.room_id.clone(),
                 request_id: id,
@@ -1718,10 +1903,11 @@ impl Actor {
                 message_id: id.clone(),
                 state,
             }),
-            Target::Interaction(id) => Some(AiEvent::InteractionDelivery {
+            Target::Interaction(id, answer) => Some(AiEvent::InteractionDelivery {
                 room_id,
                 request_id: id.clone(),
                 state,
+                answer: *answer,
             }),
             Target::Key => None,
         }
@@ -1734,6 +1920,10 @@ impl Actor {
         out.append(&mut s.pending);
         if let Some(f) = self.in_flight.take() {
             out.extend(self.target_event(&f.target, DeliveryState::DeliveryUnknown));
+            // An answer whose write did not end well has no outcome but `delivery_unknown`.
+            if self.watch.as_ref().is_some_and(|w| w.seq == f.seq) {
+                self.watch = None;
+            }
             // A secret's write that never ended may have reached the child: its hold starts now.
             let now = self.now();
             if let Some(h) = &mut self.secret
@@ -1772,9 +1962,42 @@ impl Actor {
             {
                 self.core.emit(ev);
             }
+            if let Some(w) = &mut self.watch
+                && w.seq == seq
+            {
+                w.written = Some(now);
+            }
+            self.settle_watch(now);
         } else {
             self.block_now();
         }
+    }
+
+    /// The outcome of the answer written last, once known: its region changed (`handled`), or
+    /// [`ANSWER_WATCH`] passed after its write without a change (`unconfirmed`).
+    fn settle_watch(&mut self, now: Instant) {
+        let Some(w) = &self.watch else {
+            return;
+        };
+        let Some(t) = w.written else {
+            return;
+        };
+        if !(w.changed || now.saturating_duration_since(t) >= ANSWER_WATCH) {
+            return;
+        }
+        if let Some(w) = self.watch.take() {
+            self.core.emit(AiEvent::InteractionOutcome {
+                room_id: self.core.room_id.clone(),
+                request_id: w.request_id,
+                handled: w.changed,
+            });
+        }
+    }
+
+    /// The prompt the handle may take an answer for: the one shown now, if announced.
+    fn publish_prompt(&self) {
+        let p = self.prompts.current();
+        self.core.lock().prompt = p;
     }
 
     /// [`Actor::block`] and its events, at once.
@@ -1805,6 +2028,9 @@ impl Actor {
             out.append(&mut s.pending);
             if let Some(f) = self.in_flight.take() {
                 out.extend(self.target_event(&f.target, DeliveryState::DeliveryUnknown));
+                if self.watch.as_ref().is_some_and(|w| w.seq == f.seq) {
+                    self.watch = None;
+                }
             }
             for item in s.queue.drain() {
                 out.extend(delivery_event(
@@ -1813,7 +2039,18 @@ impl Actor {
                     DeliveryState::Failed(FailReason::Exited),
                 ));
             }
-            // S9: the room's pending interactions and approvals become `stale` here.
+            // S9: an answer written before the end has its outcome now; the prompt shown went
+            // stale in `flush_output`, and what waited failed above.
+            if let Some(w) = self.watch.take()
+                && w.written.is_some()
+            {
+                out.push(AiEvent::InteractionOutcome {
+                    room_id: self.core.room_id.clone(),
+                    request_id: w.request_id,
+                    handled: w.changed,
+                });
+            }
+            s.prompt = None;
             // A stop that came while the room was becoming active was left as a cancel.
             let reason = s
                 .end_reason
@@ -1876,6 +2113,13 @@ impl Actor {
         let pieces = self.asm.on_output(&mut self.conv, now);
         self.handle_pieces(pieces, now);
         self.recheck_prompt();
+        if let Some(w) = &mut self.watch
+            && !w.changed
+            && region_texts(&self.conv.row_texts(), w.rows) != w.texts
+        {
+            w.changed = true;
+        }
+        self.settle_watch(now);
     }
 
     /// The prompt shown is stale as soon as its region shows something else (no quiet needed).
@@ -1889,6 +2133,7 @@ impl Actor {
             .prompts
             .recheck(|a, b| region_digest(&rows, a, b, epoch))
         {
+            self.publish_prompt();
             self.core.emit(AiEvent::InteractionStale {
                 room_id: self.core.room_id.clone(),
                 request_id: id,
@@ -1986,9 +2231,14 @@ impl Actor {
             return;
         }
         self.prompt_checked = true;
+        if self.core.lock().emergency {
+            // Nothing is answerable under the emergency lock (S9).
+            return;
+        }
         let rows = self.conv.row_texts();
         let masked = self.asm.masked_rows(now);
-        let found = detect::detect(&rows, self.conv.cursor_position(), &|i| {
+        let cursor = self.conv.cursor_position();
+        let found = detect::detect(&rows, cursor, &|i| {
             masked
                 .get(i)
                 .copied()
@@ -2002,6 +2252,23 @@ impl Actor {
         let change = self
             .prompts
             .seen(found, || format!("int-{}", uuid::Uuid::new_v4().simple()));
+        if change.stale.is_some() || change.new.is_some() {
+            if change.new.is_some() && !self.prompt_budget.take(now) {
+                self.prompts.unannounced();
+                self.publish_prompt();
+                if let Some(id) = change.stale {
+                    self.core.emit(AiEvent::InteractionStale {
+                        room_id: self.core.room_id.clone(),
+                        request_id: id,
+                    });
+                }
+                tracing::warn!(room = %self.core.room_id, "an AI room shows prompts faster than its limit; one is not reported");
+                self.gap_prompts = self.gap_prompts.saturating_add(1);
+                self.send_gap(now);
+                return;
+            }
+            self.publish_prompt();
+        }
         if let Some(id) = change.stale {
             self.core.emit(AiEvent::InteractionStale {
                 room_id: self.core.room_id.clone(),
@@ -2009,13 +2276,7 @@ impl Actor {
             });
         }
         if let Some((request_id, c, screen_digest)) = change.new {
-            if !self.prompt_budget.take(now) {
-                tracing::warn!(room = %self.core.room_id, "an AI room shows prompts faster than its limit; one is not reported");
-                self.prompts.unannounced();
-                self.gap_prompts = self.gap_prompts.saturating_add(1);
-                self.send_gap(now);
-                return;
-            }
+            let mapped = answer_bytes(&c, &rows, cursor);
             let session_id = self.core.lock().session_id.clone();
             self.core.emit(AiEvent::InteractionDetected {
                 room_id: self.core.room_id.clone(),
@@ -2025,7 +2286,11 @@ impl Actor {
                 kind: c.kind.as_str(),
                 title: c.title,
                 excerpt: c.excerpt,
-                options: c.options.into_iter().map(|o| (o.id, o.label)).collect(),
+                options: mapped
+                    .iter()
+                    .map(|(id, label, _)| (id.clone(), label.clone()))
+                    .collect(),
+                answers: mapped.into_iter().map(|(_, _, b)| b).collect(),
                 screen_digest,
             });
         }
@@ -2055,6 +2320,7 @@ impl Actor {
         let pieces = self.asm.tick(now);
         self.handle_pieces(pieces, now);
         self.look_for_prompt(now);
+        self.settle_watch(now);
         self.snapshot(now, false);
     }
 
@@ -2065,6 +2331,7 @@ impl Actor {
         let pieces = self.asm.finish(now);
         self.handle_pieces(pieces, now);
         if let Some(id) = self.prompts.end() {
+            self.publish_prompt();
             self.core.emit(AiEvent::InteractionStale {
                 room_id: self.core.room_id.clone(),
                 request_id: id,

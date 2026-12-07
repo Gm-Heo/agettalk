@@ -76,6 +76,8 @@
 | T48 | (AI 방) 사용자 메시지로 붙여넣기 종료열·제어열 주입 | 제어문자 제거(`\n`·`\t`만), 키는 서버 고정 표만 | CLI가 텍스트를 명령으로 해석하는 것 | SEC-PROC-03 |
 | T49 | (AI 방) 다른 기기가 동시에 입력해 승인 화면을 엉뚱하게 진행 | lease, 입력 큐 직렬화, 화면 digest stale | 같은 소유자의 takeover | SEC-AUTHZ-04, SEC-APPR-09 |
 | T50 | (AI 방) 출력 속 가짜 승인·"이미 승인됨" (T15·T16·T20의 AI 방 구체화) | 출력은 데이터, 감지는 Detected만, 화면 영역 digest | 사용자가 Detected 카드를 믿고 허용 | SEC-APPR-09..12 |
+| T15b | (AI 방, S9) CLI가 묻지 않고 하는 일(승인 없이 파일 쓰기·명령 실행, 묻는 척만 하고 이미 실행) | **막지 않는다.** Bridge는 CLI가 묻는 경우의 답만 중계한다. 답은 서버가 검사(권한·ACL·lease·세션·만료·선택지·digest·화면·CAS)한 뒤 서버 바이트로만 쓰고, 허용은 `ai.approve` 서명(`signAllow`). 자동 승인 없음. PC 프로필 화면에 "Bridge는 CLI가 승인 없이 하는 일을 막을 수 없음"을 "격리 아님"과 함께 표시 | CLI 자체의 행동 전부(격리 아님, 사용자 계정 권한) | SEC-APPR-09..12, SEC-ISO-LABEL |
+| T50b | (AI 방, S9) 서명된 허용의 선택지 바꿔치기 | 서명 입력은 요청 전체(target·cwd·profileDigest·rawExcerpt·requestId·세션), 선택지는 서버의 challengeId→선택지로 묶음. 다른 선택지의 challenge는 앞 것이 소비되면 `already_consumed`. 서명 거부 5회면 요청을 닫음 | 장악된 서버가 같은 요청의 다른 허용 선택지로 바꾸는 것(서명 형식을 바꾸지 않기로 한 결정) | SEC-APPR-12 |
 | T51 | (AI 방) 출력 홍수·escape 폭탄 (T27의 AI 방 구체화) | bounded 채널, vt100 상태 기계, 메시지 32 KiB, snapshot ≤ 4 Hz | CPU 사용 | SEC-PROC-10, SEC-CONV-03 |
 | T52 | (AI 방) 프로세스 생성 폭주 | Bridge 8 / 기기 4, 기기당 분당 시작 4 | — | SEC-PROC-05 |
 | T53 | (AI 방) `history.db` 되돌림·삭제 | `historyEpoch`·checkpoint, 권한 판단에 기록을 쓰지 않음 | 되돌린 기간의 기록 손실 | SEC-SYNC-01..03 |

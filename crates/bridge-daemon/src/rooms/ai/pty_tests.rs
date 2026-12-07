@@ -235,6 +235,89 @@ async fn a_real_cli_round_trip_then_its_end_locks_the_room() {
     assert_eq!(h.text("dev-a", "m3", "x"), Err(AiError::InputLocked));
 }
 
+/// S9: a real CLI's `[y/N]` question is detected with the server's bytes (`y` + Enter, the
+/// cursor stands right after the question); the answer, checked and queued through the handle,
+/// is written once, the CLI reads it as its line, and the change of the region is `handled`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_real_cli_question_is_answered_with_the_servers_bytes() {
+    let s = scratch("confirm");
+    let (rooms, _) = rooms(measured(&s, &["confirm"]));
+    let st = rooms.create_ai_room(req("r1")).unwrap();
+    let mut rx = st.events;
+    tokio::time::timeout(T, st.done)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let h = st.handle;
+    let det = next_where(&mut rx, |e| {
+        matches!(e, AiEvent::InteractionDetected { .. })
+    })
+    .await;
+    let AiEvent::InteractionDetected {
+        request_id,
+        options,
+        answers,
+        kind,
+        ..
+    } = det
+    else {
+        unreachable!()
+    };
+    assert_eq!(kind, "yes_no");
+    assert_eq!(
+        options.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(),
+        ["yes", "no"]
+    );
+    assert_eq!(answers[0], b"y\r");
+    let queued = h.answer("dev-a", &request_id, "yes", |_, _, screen| {
+        assert!(screen.is_some(), "the prompt is the one shown");
+        Ok::<_, ()>(Some(answers[0].clone()))
+    });
+    assert_eq!(queued, Ok(true));
+    let mut seen = Vec::new();
+    next_where(&mut rx, |e| {
+        seen.push(e.clone());
+        matches!(e, AiEvent::InteractionOutcome { .. })
+    })
+    .await;
+    assert!(seen.iter().any(|e| matches!(
+        e,
+        AiEvent::InteractionDelivery {
+            state: DeliveryState::Sent,
+            answer: true,
+            ..
+        }
+    )));
+    assert!(
+        matches!(
+            seen.last(),
+            Some(AiEvent::InteractionOutcome { handled: true, .. })
+        ),
+        "{seen:?}"
+    );
+    // The CLI read `y` as its line.
+    let read_y = |e: &AiEvent| match e {
+        AiEvent::ScreenSnapshot { rows, .. } => rows.iter().any(|r| r.text.contains("answer:y")),
+        AiEvent::MessageOutput { text, .. } | AiEvent::MessageDelta { text, .. } => {
+            text.contains("answer:y")
+        }
+        _ => false,
+    };
+    if !seen.iter().any(read_y) {
+        next_where(&mut rx, read_y).await;
+    }
+    h.text("dev-a", "m-q", "quit").unwrap();
+    let ended = next_where(&mut rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
+    assert!(matches!(
+        ended,
+        AiEvent::SessionEnded {
+            exit_code: Some(0),
+            ..
+        }
+    ));
+}
+
 /// `room.stop` ends a real child (ConPTY closed) and the room is `ended`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_real_cli_is_stopped() {

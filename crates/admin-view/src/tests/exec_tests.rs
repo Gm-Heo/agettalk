@@ -293,6 +293,10 @@ fn a_card_shows_state_hash_prefix_access_and_environment() {
     let card = text::exec_profile_lines(&shell).join("\n");
     assert!(card.contains(EXEC_SHELL_LABEL), "{card}");
     assert!(card.contains(EXEC_ACCESS_LABEL), "every profile has it");
+    assert!(
+        card.contains(bridge_admin::proto::EXEC_APPROVAL_LIMIT_LABEL),
+        "S9: the limit of answering prompts is said with it"
+    );
     assert!(card.contains("재승인 필요"));
     assert!(card.contains("실행 파일 내용이 바뀜") && card.contains("setuid"));
     assert!(card.contains("부분 확인"));

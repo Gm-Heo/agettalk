@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use bridge_pty::detect::Candidate;
+use bridge_pty::detect::{Candidate, InteractionKind};
 
 /// What one room may store of its output (`message.output`), on average and at once. Past it the
 /// block is not stored: `stream.gap{droppedBytes, messageIds}` and the next stored block is
@@ -24,6 +24,59 @@ pub const INTERACTIONS_PER_MIN: u64 = 12;
 pub const DETECT_SETTLE: Duration = Duration::from_millis(500);
 /// At most this many ids of blocks that were not stored ride on one `stream.gap`.
 pub const GAP_IDS: usize = 64;
+/// After an answer was written: a change of the prompt's region within this time is `handled`,
+/// none `unconfirmed` (S9, display only).
+pub const ANSWER_WATCH: Duration = Duration::from_secs(5);
+
+/// The options of a prompt candidate the server can answer, with the bytes of each (S9). The
+/// bytes are the server's, decided from what the screen shows, conservatively; where it is not
+/// sure, the option is left out (none left: the phone offers typed text only).
+///
+/// * `yes_no`: only when the cursor stands right after the `(y/n)` question on its own row (a
+///   line read up to Enter): `y` + Enter, `n` + Enter. Elsewhere (a full-screen program, the
+///   cursor on another row) none.
+/// * `press_enter`: Enter.
+/// * `menu`: the item's number alone (1-8), no Enter: a menu that does not take numbers ends
+///   `unconfirmed`, and no extra Enter can reach whatever comes next.
+pub fn answer_bytes(
+    c: &Candidate,
+    rows: &[String],
+    cursor: (u16, u16),
+) -> Vec<(String, String, Vec<u8>)> {
+    let opt = |id: &str, bytes: &[u8]| {
+        c.options
+            .iter()
+            .find(|o| o.id == id)
+            .map(|o| (o.id.clone(), o.label.clone(), bytes.to_vec()))
+    };
+    match c.kind {
+        InteractionKind::YesNo => {
+            let at_cursor = cursor.0 >= c.rows.0
+                && cursor.0 <= c.rows.1
+                && rows.get(usize::from(cursor.0)).is_some_and(|row| {
+                    let t = row.trim_end();
+                    let asked = c.title.trim_start_matches('…');
+                    !asked.is_empty()
+                        && t.ends_with(asked)
+                        && usize::from(cursor.1) >= t.chars().count()
+                });
+            if !at_cursor {
+                return Vec::new();
+            }
+            [opt("yes", b"y\r"), opt("no", b"n\r")]
+                .into_iter()
+                .flatten()
+                .collect()
+        }
+        InteractionKind::PressEnter => opt("enter", b"\r").into_iter().collect(),
+        InteractionKind::Menu => c
+            .options
+            .iter()
+            .filter(|o| o.id.len() == 1 && matches!(o.id.as_bytes()[0], b'1'..=b'8'))
+            .map(|o| (o.id.clone(), o.label.clone(), o.id.as_bytes().to_vec()))
+            .collect(),
+    }
+}
 
 /// A token bucket over bytes and events (room clock).
 pub(super) struct Budget {
@@ -176,6 +229,27 @@ impl Prompts {
         }
     }
 
+    /// The announced prompt shown now: its id and digest (what an answer is checked against).
+    pub(super) fn current(&self) -> Option<(String, String)> {
+        self.current
+            .as_ref()
+            .filter(|s| s.announced)
+            .map(|s| (s.id.clone(), s.digest.clone()))
+    }
+
+    /// An answer to the prompt shown now is written (S9): it ends without going stale, and its
+    /// region is returned (to watch it). `None`: `id` is not the prompt shown now (nothing ends).
+    pub(super) fn answered(&mut self, id: &str) -> Option<(u16, u16)> {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|s| s.announced && s.id == id)
+        {
+            return self.current.take().map(|s| s.rows);
+        }
+        None
+    }
+
     /// Whether a prompt is shown.
     pub(super) fn shown(&self) -> bool {
         self.current.is_some()
@@ -317,6 +391,66 @@ mod tests {
         );
         assert_eq!(p.recheck(|_, _| "gone".into()), None);
         assert!(!p.shown());
+    }
+
+    /// S9: an answer ends the prompt without a stale; only the prompt shown now.
+    #[test]
+    fn an_answer_ends_only_the_prompt_shown() {
+        let mut p = Prompts::default();
+        let mut n = 0;
+        let mut id = || {
+            n += 1;
+            format!("int-{n}")
+        };
+        p.seen(Some((cand("a"), "d1".into())), &mut id);
+        assert_eq!(p.current(), Some(("int-1".into(), "d1".into())));
+        assert_eq!(p.answered("int-0"), None);
+        assert!(p.shown());
+        assert_eq!(p.answered("int-1"), Some((0, 0)));
+        assert_eq!((p.current(), p.end()), (None, None));
+        p.seen(Some((cand("b"), "d2".into())), &mut id);
+        p.unannounced();
+        assert_eq!((p.current(), p.answered("int-2")), (None, None));
+    }
+
+    /// S9: the server's bytes per kind; a yes/no away from the cursor has none.
+    #[test]
+    fn answers_are_mapped_conservatively() {
+        use bridge_pty::detect::detect;
+        let rows = |lines: &[&str]| -> Vec<String> {
+            let mut v: Vec<String> = lines.iter().map(|s| (*s).to_owned()).collect();
+            v.resize(6, String::new());
+            v
+        };
+        let blank = |_: usize| false;
+        let map = |r: &[String], cur: (u16, u16)| {
+            let c = detect(r, cur, &blank).expect("a candidate");
+            answer_bytes(&c, r, cur)
+                .into_iter()
+                .map(|(id, _, b)| (id, b))
+                .collect::<Vec<_>>()
+        };
+        let r = rows(&["work", "Overwrite a.txt? [y/N] "]);
+        assert_eq!(
+            map(&r, (1, 23)),
+            [
+                ("yes".to_string(), b"y\r".to_vec()),
+                ("no".to_string(), b"n\r".to_vec())
+            ]
+        );
+        // The cursor not after the question (on the row below, or before its end): none.
+        assert!(map(&r, (2, 0)).is_empty());
+        assert!(map(&r, (1, 3)).is_empty());
+        let r = rows(&["Press Enter to continue"]);
+        assert_eq!(map(&r, (0, 23)), [("enter".to_string(), b"\r".to_vec())]);
+        let r = rows(&["Pick one", "❯ 1. Yes", "  2. No, and tell me"]);
+        assert_eq!(
+            map(&r, (1, 0)),
+            [
+                ("1".to_string(), b"1".to_vec()),
+                ("2".to_string(), b"2".to_vec())
+            ]
+        );
     }
 
     #[test]

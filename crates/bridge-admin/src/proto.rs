@@ -2869,6 +2869,10 @@ pub const EXEC_REASONS_MAX: usize = 8;
 /// What every execution profile's access is, to show as it is (AI-D10, `ai-cli-rooms.md` §8).
 /// Never "Restricted", "Workspace", "제한 모드", "격리됨" or "샌드박스".
 pub const EXEC_ACCESS_LABEL: &str = "작업 폴더 지정: 격리 아님, 이 PC 사용자 계정 권한";
+/// Shown with [`EXEC_ACCESS_LABEL`] (S9, THREAT_MODEL T15b): a prompt the Bridge detects and
+/// the phone answers is a convenience for when the CLI asks; it is no control over the CLI.
+pub const EXEC_APPROVAL_LIMIT_LABEL: &str =
+    "승인 감지는 편의 기능: Bridge는 CLI가 승인 없이 하는 일을 막을 수 없음";
 /// The risk shown with a `shell` profile (§3.4).
 pub const EXEC_SHELL_LABEL: &str = "셸: 보낸 글이 명령으로 실행됨";
 /// The word for registering a shell, or turning a profile into one (§3.4).

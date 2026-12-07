@@ -71,6 +71,12 @@ pub enum ChallengeKind {
     SshExec,
     DbConnect,
     DbQuery,
+    /// An allow answer to a CLI prompt of an AI room (AI-D4, PROTOCOL §11.5). The signing input
+    /// is the same; its fields are filled as: `target` = the execution profile's name,
+    /// `profileId`/`profileDigest` = the execution profile, `cwd` = the room's chosen folder,
+    /// `text` = the prompt's `rawExcerpt`, `requestId` = the prompt's request id, `keyId` and
+    /// `hostKey` empty.
+    AiApprove,
 }
 
 impl ChallengeKind {
@@ -80,6 +86,7 @@ impl ChallengeKind {
             ChallengeKind::SshExec => "ssh.exec",
             ChallengeKind::DbConnect => "db.connect",
             ChallengeKind::DbQuery => "db.query",
+            ChallengeKind::AiApprove => "ai.approve",
         }
     }
 
@@ -87,8 +94,29 @@ impl ChallengeKind {
     pub fn required_permission(self) -> RoomPermission {
         match self {
             ChallengeKind::SshConnect | ChallengeKind::DbConnect => RoomPermission::Connect,
-            ChallengeKind::SshExec | ChallengeKind::DbQuery => RoomPermission::Exec,
+            ChallengeKind::SshExec | ChallengeKind::DbQuery | ChallengeKind::AiApprove => {
+                RoomPermission::Exec
+            }
         }
+    }
+}
+
+/// Where a challenge's profile digest is checked: the connection profiles (SSH/DB rooms) or the
+/// execution profiles (AI rooms). `None`: missing, disabled or (execution profiles) not
+/// approved, so every challenge bound to it is stale.
+pub trait ProfileDigests {
+    fn current_digest(&self, profile_id: &str) -> Option<[u8; 32]>;
+}
+
+impl ProfileDigests for ProfileRegistry {
+    fn current_digest(&self, profile_id: &str) -> Option<[u8; 32]> {
+        ProfileRegistry::current_digest(self, profile_id)
+    }
+}
+
+impl ProfileDigests for crate::exec_profile::ExecProfileRegistry {
+    fn current_digest(&self, profile_id: &str) -> Option<[u8; 32]> {
+        crate::exec_profile::ExecProfileRegistry::current_digest(self, profile_id)
     }
 }
 
@@ -498,7 +526,7 @@ impl ChallengeBook {
         &mut self,
         binding: ChallengeBinding,
         text: &str,
-        profiles: &ProfileRegistry,
+        profiles: &dyn ProfileDigests,
     ) -> Result<IssuedChallenge, RoomError> {
         for id in [
             &binding.bridge_id,
@@ -589,7 +617,7 @@ impl ChallengeBook {
         key: Option<&ApprovalKeyRecord>,
         current: &ChallengeBinding,
         acl: &RoomAcl,
-        profiles: &ProfileRegistry,
+        profiles: &dyn ProfileDigests,
     ) -> Result<ApprovedChallenge, RoomError> {
         let now = self.clock.now();
         self.check_suspend(now);
@@ -660,7 +688,7 @@ impl ChallengeBook {
         key: Option<&ApprovalKeyRecord>,
         current: &ChallengeBinding,
         acl: &RoomAcl,
-        profiles: &ProfileRegistry,
+        profiles: &dyn ProfileDigests,
     ) -> Result<ApprovedChallenge, RoomError> {
         if now >= entry.deadline {
             return Err(RoomError::ApprovalExpired);
@@ -1369,6 +1397,159 @@ pub(crate) mod tests {
         assert_eq!(
             text_digest_hex(&b.text_digest),
             "sha256:".to_owned() + VECTOR_TEXT_DIGEST
+        );
+    }
+
+    /// The shared vector file (`docs/security/approve-v1-vectors.json`, S9): every kind, the
+    /// existing ones pinned bit for bit, `ai.approve` with its field mapping (PROTOCOL §11.5).
+    /// The values were made by a separate implementation; Kotlin, Swift and Dart read the same
+    /// file (S10).
+    #[test]
+    fn signing_input_vectors_of_every_kind() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/security/approve-v1-vectors.json"
+        ))
+        .unwrap();
+        assert_eq!(doc["format"], "approve-v1");
+        let kinds = [
+            ChallengeKind::SshConnect,
+            ChallengeKind::SshExec,
+            ChallengeKind::DbConnect,
+            ChallengeKind::DbQuery,
+            ChallengeKind::AiApprove,
+        ];
+        let hex32 = |s: &serde_json::Value| -> [u8; 32] {
+            let s = s.as_str().unwrap();
+            let mut out = [0u8; 32];
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+            }
+            out
+        };
+        let text = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap().to_owned();
+        let opt = |v: &serde_json::Value, k: &str| Some(text(v, k)).filter(|s| !s.is_empty());
+        let mut seen = Vec::new();
+        for v in doc["vectors"].as_array().unwrap() {
+            let kind = *kinds
+                .iter()
+                .find(|k| k.as_str() == v["kind"])
+                .expect("a known kind");
+            seen.push(kind);
+            let b = ChallengeBinding {
+                bridge_id: text(v, "bridgeId"),
+                device_id: text(v, "deviceId"),
+                request_id: text(v, "requestId"),
+                kind,
+                room_id: text(v, "roomId"),
+                session_id: text(v, "sessionId"),
+                generation: v["generation"].as_u64().unwrap(),
+                target: text(v, "target"),
+                profile_id: text(v, "profileId"),
+                profile_digest: hex32(&v["profileDigestHex"]),
+                cwd: text(v, "cwd"),
+                key_id: opt(v, "keyId"),
+                host_key: opt(v, "hostKey"),
+                text_digest: sha256(text(v, "text").as_bytes()),
+            };
+            let input = signing_input(
+                &b,
+                &text(v, "challengeId"),
+                &hex32(&v["nonceHex"]),
+                &text(v, "expiresAt"),
+            )
+            .unwrap();
+            let e = &v["expect"];
+            let name = &v["name"];
+            assert_eq!(text_digest_hex(&b.text_digest), e["textDigest"], "{name}");
+            let hex: String = input.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, e["hex"], "{name}");
+            assert_eq!(input.len() as u64, e["length"].as_u64().unwrap(), "{name}");
+            let digest: String = sha256(&input).iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(digest, e["sha256"], "{name}");
+        }
+        for k in kinds {
+            assert!(seen.contains(&k), "a vector for {}", k.as_str());
+        }
+        // The §10.3 vector is the file's first, unchanged.
+        assert_eq!(doc["vectors"][0]["expect"]["sha256"], VECTOR_SHA256);
+        assert_eq!(doc["vectors"][0]["expect"]["length"], VECTOR_LEN);
+    }
+
+    /// `ai.approve` binds like `ssh.exec`: `exec` in the room is needed when it is consumed, and
+    /// its digest is checked against the execution profiles.
+    #[test]
+    fn ai_approve_needs_exec_and_an_approved_execution_profile() {
+        use crate::exec_profile::{ExecProfileRegistry, tests::win_spec};
+        assert_eq!(ChallengeKind::AiApprove.as_str(), "ai.approve");
+        assert_eq!(
+            ChallengeKind::AiApprove.required_permission(),
+            RoomPermission::Exec
+        );
+        let mut reg = ExecProfileRegistry::new();
+        let id = reg.create(win_spec(), |_| false).unwrap();
+        let digest = reg.current_digest(&id).unwrap();
+        let clock = Arc::new(ManualClock::new(1_796_169_600_000));
+        let mut book = ChallengeBook::new(clock);
+        let key = TestKey::new();
+        let text = "Overwrite? [y/N]";
+        let b = ChallengeBinding {
+            bridge_id: "00000000-0000-4000-8000-000000000001".into(),
+            device_id: "dev-a".into(),
+            request_id: "int-1".into(),
+            kind: ChallengeKind::AiApprove,
+            room_id: "room-1".into(),
+            session_id: "ses-1".into(),
+            generation: 1,
+            target: "Tool".into(),
+            profile_id: id.clone(),
+            profile_digest: digest,
+            cwd: r"D:\work".into(),
+            key_id: None,
+            host_key: None,
+            text_digest: sha256(text.as_bytes()),
+        };
+        let issued = book.issue(b.clone(), text, &reg).unwrap();
+        let sig = key.sign(
+            &signing_input(&b, &issued.challenge_id, &issued.nonce, &issued.expires_at).unwrap(),
+        );
+        // A connection-profile registry does not know the execution profile: stale.
+        let mut other = ChallengeBinding {
+            profile_id: "prof-1".into(),
+            ..b.clone()
+        };
+        other.profile_digest = registry().current_digest("prof-1").unwrap();
+        assert!(book.issue(other, text, &reg).is_err());
+        let acl = RoomAcl::for_creator("room-1", "dev-a").unwrap();
+        // Only `view`: refused at consumption.
+        let mut viewer = RoomAcl::for_creator("room-1", "dev-b").unwrap();
+        viewer.grant("dev-a", RoomPermission::View).unwrap();
+        let ok = book
+            .verify_and_consume(
+                &issued.challenge_id,
+                "dev-a",
+                &sig,
+                Some(&key.record("dev-a")),
+                &b,
+                &acl,
+                &reg,
+            )
+            .unwrap();
+        assert_eq!(ok.kind(), ChallengeKind::AiApprove);
+        let issued = book.issue(b.clone(), text, &reg).unwrap();
+        let sig = key.sign(
+            &signing_input(&b, &issued.challenge_id, &issued.nonce, &issued.expires_at).unwrap(),
+        );
+        assert_eq!(
+            book.verify_and_consume(
+                &issued.challenge_id,
+                "dev-a",
+                &sig,
+                Some(&key.record("dev-a")),
+                &b,
+                &viewer,
+                &reg,
+            ),
+            Err(RoomError::PermDenied)
         );
     }
 

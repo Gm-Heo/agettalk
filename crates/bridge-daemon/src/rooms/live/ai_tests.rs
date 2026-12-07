@@ -722,7 +722,8 @@ async fn the_authorization_table_is_enforced() {
         "c-b4",
     );
     assert_eq!(ev.kind, "room.state");
-    // Option answers wait for S9.
+    // S9: an option answers a detected prompt; one that is not one is not found, and both an
+    // option and text (or neither) is invalid.
     let ev = cmd(
         &r,
         &owner(A),
@@ -731,7 +732,13 @@ async fn the_authorization_table_is_enforced() {
         None,
         "c-a4",
     );
-    assert_eq!(code(&ev), "proto.not_implemented");
+    assert_eq!(code(&ev), "approval.not_found");
+    // Both: refused while parsing (proto.invalid), before any room.
+    let both = json!({"protocolVersion": 1, "eventId": "e-1", "type": "interaction.input",
+        "clientRequestId": "c-a5", "payload": {"roomId": room, "interactionId": "i",
+        "optionId": "y", "text": "y"}});
+    let err = parse_client_frame(&serde_json::to_vec(&both).unwrap()).unwrap_err();
+    assert_eq!(err.code.as_str(), "proto.invalid");
 }
 
 /// SEC-AUTHZ-07 and PROTOCOL §11.1: envelope and payload must name the same room, one of them
@@ -3035,6 +3042,8 @@ async fn a_secret_is_in_no_byte_of_a_real_history() {
 }
 
 // ---------------------------------------------------------------- one real bridge, real child
+
+mod approve;
 
 #[cfg(windows)]
 mod real {

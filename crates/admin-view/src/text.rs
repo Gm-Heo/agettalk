@@ -1361,6 +1361,8 @@ pub const DEVICES_LOADING: &str = "기기 목록을 읽는 중…";
 pub const DEVICES_MORE: &str = "다음 50개";
 pub const DEVICES_RELOAD: &str = "처음부터 다시 읽기";
 pub const DEVICES_END: &str = "목록의 끝입니다.";
+/// The whole list was read and has no device.
+pub const DEVICES_EMPTY: &str = "등록된 기기가 없습니다. 휴대폰은 ‘페어링’ 화면에서 추가합니다.";
 pub const DEVICES_OUT_OF_ORDER: &str =
     "기기 목록의 순서가 맞지 않아 읽기를 멈췄습니다. 처음부터 다시 읽으세요.";
 pub const REVOKE_BUTTON: &str = "폐기…";
@@ -2595,9 +2597,9 @@ pub fn room_create_line(granted: bool) -> &'static str {
 // over this whole file).
 
 use bridge_admin::proto::{
-    EXEC_ACCESS_LABEL, EXEC_REAPPROVE_WORD, EXEC_SHELL_LABEL, EXEC_SHELL_WORD, ExecApproval,
-    ExecClass, ExecDetectors, ExecLooseningCode, ExecProfileReview, ExecProfileSpec,
-    ExecProfileView, ExecReadiness, ExecReviewAction, ExecState, ReapprovalCode,
+    EXEC_ACCESS_LABEL, EXEC_APPROVAL_LIMIT_LABEL, EXEC_REAPPROVE_WORD, EXEC_SHELL_LABEL,
+    EXEC_SHELL_WORD, ExecApproval, ExecClass, ExecDetectors, ExecLooseningCode, ExecProfileReview,
+    ExecProfileSpec, ExecProfileView, ExecReadiness, ExecReviewAction, ExecState, ReapprovalCode,
 };
 
 pub const EXEC_NOTE: &str = "AI CLI 실행 파일은 이 PC에서만 등록합니다. 휴대폰은 등록된 프로필을 고르기만 하고 경로·인자·환경 변수를 보내지 않도록 되어 있습니다(AI 방 시작은 아직 연결 전). 파일의 해시·크기·실제 경로는 Bridge가 파일을 직접 읽어 잽니다.";
@@ -2746,6 +2748,7 @@ pub fn exec_profile_detail(p: &ExecProfileView) -> Vec<String> {
         lines.push(EXEC_SHELL_LABEL.to_owned());
     }
     lines.push(p.access.label().to_owned());
+    lines.push(EXEC_APPROVAL_LIMIT_LABEL.to_owned());
     if p.state == ExecState::NeedsReapproval {
         let why: Vec<&str> = p
             .reapproval_reasons
@@ -2974,6 +2977,7 @@ pub fn exec_create_lines(spec: &ExecProfileSpec) -> Vec<String> {
             .map(|(label, value)| format!("{label}: {value}")),
     );
     lines.push(EXEC_ACCESS_LABEL.to_owned());
+    lines.push(EXEC_APPROVAL_LIMIT_LABEL.to_owned());
     lines.push(EXEC_MEASURE_NOTE.to_owned());
     lines
 }
@@ -3077,6 +3081,7 @@ pub fn exec_review_lines(r: &ExecProfileReview) -> Vec<String> {
         }
     ));
     lines.push(EXEC_ACCESS_LABEL.to_owned());
+    lines.push(EXEC_APPROVAL_LIMIT_LABEL.to_owned());
     if let Some(id) = &r.profile_id {
         lines.push(format!("프로필 ID: {}", safe_name(id.as_str())));
     }

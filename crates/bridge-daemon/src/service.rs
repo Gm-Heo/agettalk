@@ -620,6 +620,21 @@ fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -
                 )
             }))
         }
+        // A prompt of an AI room (S9, PROTOCOL §11.5); any other request is the bridge's own.
+        ClientCommand::ApprovalResponse(ref p)
+            if state
+                .live
+                .get()
+                .is_some_and(|live| live.ai_knows_request(&p.request_id)) =>
+        {
+            let reply = state
+                .live
+                .get()
+                .and_then(|live| live.ai_approval_response(&rec, bytes, p, &crid_val));
+            Outcome::Reply(reply.unwrap_or_else(|| {
+                error_event(ErrorCode::ApprovalNotFound, "unknown requestId", crid)
+            }))
+        }
         _ => Outcome::Reply(dispatch(state, &rec, cmd, now)),
     }
 }

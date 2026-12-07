@@ -1599,7 +1599,13 @@ impl Live {
             RoomCommand::SessionKeepalive(r) => self.keepalive(device, &r.room_id, crid),
             RoomCommand::SecretSubmit(s) => self.secret_submit(device, s, crid),
             RoomCommand::InputSubmit(i) => self.input(device, i, crid),
-            RoomCommand::ApprovalSign(a) => self.approval_sign(device, a, crid),
+            // An `ai.approve` challenge (S9) is the AI rooms'; the others are SSH/DB rooms'.
+            RoomCommand::ApprovalSign(a) => match self.ai.get() {
+                Some(ai) if ai.owns_challenge(&a.challenge_id) => {
+                    Some(ai.approval_sign(self, rec, a, crid))
+                }
+                _ => self.approval_sign(device, a, crid),
+            },
             RoomCommand::CommandCancel(r) => {
                 self.cancel(device, &r.room_id, r.request_id.as_deref(), crid)
             }

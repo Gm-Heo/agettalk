@@ -71,6 +71,11 @@ impl FakeTerminal {
         self.cv.notify_all();
     }
 
+    /// Hold the next writes (a child that stops reading).
+    fn set_held(&self, held: bool) {
+        *self.held.lock().unwrap() = held;
+    }
+
     fn written(&self) -> Vec<Vec<u8>> {
         self.written.lock().unwrap().clone()
     }
@@ -2359,4 +2364,305 @@ async fn a_message_is_written_only_once_recorded() {
     assert_eq!(term.kills(), 0);
     assert_eq!(h.text("a", "m3", "x"), Err(AiError::InputLocked));
     assert_eq!(term.written().len(), 2);
+}
+
+// ------------------------------------------------------------------------------------- S9
+
+/// A yes/no prompt on the screen and its announcement: `(requestId, options, answers, digest)`.
+async fn shown_prompt(
+    r: &Rig,
+    l: &mut Live,
+    text: &'static str,
+) -> (String, Vec<String>, Vec<Vec<u8>>, String) {
+    r.clock.advance(SNAPSHOT_EVERY);
+    l.term.output(text.as_bytes());
+    // The actor has the text (its snapshot) before the clock moves.
+    let marker = text.trim();
+    next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { rows, .. } if rows.iter().any(|r| r.text.contains(marker)))).await;
+    r.clock.advance(DETECT_SETTLE);
+    l.h.poke();
+    let det = next_where(&mut l.rx, |e| {
+        matches!(e, AiEvent::InteractionDetected { .. })
+    })
+    .await;
+    let AiEvent::InteractionDetected {
+        request_id,
+        options,
+        answers,
+        screen_digest,
+        ..
+    } = det
+    else {
+        unreachable!()
+    };
+    (
+        request_id,
+        options.into_iter().map(|o| o.0).collect(),
+        answers,
+        screen_digest,
+    )
+}
+
+fn answer_of<'a>(id: &'a str) -> impl FnMut(&AiEvent) -> bool + 'a {
+    move |ev| matches!(ev, AiEvent::InteractionDelivery { request_id, state, answer: true, .. } if request_id == id && *state != DeliveryState::Queued)
+}
+
+/// S9: the handle takes an answer only with the room's checks passed and the check's bytes;
+/// the check sees the generation, the session and the digest of the prompt shown. The answer
+/// is announced `consumed` first, written once, and its prompt ends without a `stale`; the
+/// region changing after it is `handled`.
+#[tokio::test]
+async fn an_answer_is_written_once_with_the_servers_bytes_and_handled() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    let (id, options, answers, digest) = shown_prompt(&r, &mut l, "Overwrite? [y/N] ").await;
+    assert_eq!(options, ["yes", "no"]);
+    assert_eq!(answers, [b"y\r".to_vec(), b"n\r".to_vec()]);
+    // Only checked: nothing is queued.
+    let seen = std::sync::Mutex::new(None);
+    let checked = l.h.answer("a", &id, "yes", |g, s, screen| {
+        *seen.lock().unwrap() = Some((g, s.map(str::to_owned), screen.map(str::to_owned)));
+        Ok::<_, ()>(None)
+    });
+    assert_eq!(checked, Ok(false));
+    let (g, s, screen) = seen.into_inner().unwrap().unwrap();
+    assert_eq!(
+        (g, s, screen.as_deref()),
+        (1, l.h.session_id(), Some(digest.as_str()))
+    );
+    // The check refuses: nothing is queued.
+    assert_eq!(
+        l.h.answer("a", &id, "yes", |_, _, _| Err("no")),
+        Err(AnswerRefused::Check("no"))
+    );
+    // Another prompt's id: the check sees no screen.
+    l.h.answer("a", "int-other", "yes", |_, _, screen| {
+        assert_eq!(screen, None);
+        Ok::<_, ()>(None)
+    })
+    .unwrap();
+    // Another device holds no lease yet; once "a" answers it holds it.
+    assert_eq!(
+        l.h.answer("a", &id, "yes", |_, _, _| Ok::<_, ()>(Some(
+            answers[0].clone()
+        ))),
+        Ok(true)
+    );
+    assert!(matches!(
+        l.h.answer("b", &id, "no", |_, _, _| Ok::<_, ()>(Some(b"n\r".to_vec()))),
+        Err(AnswerRefused::Room(AiError::LeaseNotHeld { .. }))
+    ));
+    let seen = until(&mut l.rx, answer_of(&id)).await;
+    let consumed = seen
+        .iter()
+        .position(|e| matches!(e, AiEvent::InteractionConsumed { request_id, option_id, device_id, .. } if *request_id == id && option_id == "yes" && device_id == "a"))
+        .expect("consumed first");
+    assert!(matches!(
+        seen.last(),
+        Some(AiEvent::InteractionDelivery {
+            state: DeliveryState::Sent,
+            ..
+        })
+    ));
+    assert!(consumed < seen.len() - 1);
+    assert!(
+        !seen.iter().any(
+            |e| matches!(e, AiEvent::InteractionStale { request_id, .. } if *request_id == id)
+        ),
+        "an answered prompt is not stale: {seen:?}"
+    );
+    assert_eq!(l.term.written(), [b"y\r".to_vec()]);
+    // The CLI echoes the answer and goes on: the region changes, `handled`.
+    l.term.output(b"y\r\nwriting a.txt\r\n");
+    let out = next_where(&mut l.rx, |e| {
+        matches!(e, AiEvent::InteractionOutcome { .. })
+    })
+    .await;
+    assert!(
+        matches!(out, AiEvent::InteractionOutcome { handled: true, request_id, .. } if request_id == id)
+    );
+    // "Already approved" in the output is output: nothing more about it, nothing written.
+    l.term.output(b"approved: yes (already approved)\r\n");
+    let after = drain_for(&mut l.rx, Duration::from_millis(100)).await;
+    assert!(
+        after.iter().all(|e| !matches!(
+            e,
+            AiEvent::InteractionConsumed { .. }
+                | AiEvent::InteractionDelivery { .. }
+                | AiEvent::InteractionOutcome { .. }
+        )),
+        "{after:?}"
+    );
+    assert_eq!(l.term.written().len(), 1);
+}
+
+/// S9: an answer waits for its `consumed` to be recorded; if its prompt left the screen
+/// meanwhile it is never written (`stale`). Without a change after a write it is `unconfirmed`.
+#[tokio::test]
+async fn an_answer_is_written_only_while_its_prompt_is_shown_else_stale() {
+    let r = rig_recorded(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    let (id, _, answers, _) = shown_prompt(&r, &mut l, "Overwrite? [y/N] ").await;
+    assert_eq!(
+        l.h.answer("a", &id, "yes", |_, _, _| Ok::<_, ()>(Some(
+            answers[0].clone()
+        ))),
+        Ok(true)
+    );
+    next_where(&mut l.rx, |e| {
+        matches!(e, AiEvent::InteractionConsumed { .. })
+    })
+    .await;
+    // Not recorded yet: not written. The screen changes: the prompt is stale.
+    l.term.output(b"\r\x1b[2Kgone\r\n");
+    next_where(
+        &mut l.rx,
+        |e| matches!(e, AiEvent::InteractionStale { request_id, .. } if *request_id == id),
+    )
+    .await;
+    l.h.answer_recorded(&id);
+    let ev = next_where(&mut l.rx, answer_of(&id)).await;
+    assert!(
+        matches!(
+            ev,
+            AiEvent::InteractionDelivery {
+                state: DeliveryState::Failed(FailReason::Stale),
+                ..
+            }
+        ),
+        "{ev:?}"
+    );
+    assert!(
+        l.term.written().is_empty(),
+        "nothing written for a stale answer"
+    );
+    // The next prompt, recorded at once: written; no change within 5 s: `unconfirmed`.
+    let (id, _, answers, _) = shown_prompt(&r, &mut l, "Continue? (y/n) ").await;
+    l.h.answer("a", &id, "no", |_, _, _| {
+        Ok::<_, ()>(Some(answers[1].clone()))
+    })
+    .unwrap();
+    next_where(&mut l.rx, |e| {
+        matches!(e, AiEvent::InteractionConsumed { .. })
+    })
+    .await;
+    l.h.answer_recorded(&id);
+    next_where(&mut l.rx, answer_of(&id)).await;
+    assert_eq!(l.term.written(), [b"n\r".to_vec()]);
+    r.clock.advance(ANSWER_WATCH);
+    l.h.poke();
+    let out = next_where(&mut l.rx, |e| {
+        matches!(e, AiEvent::InteractionOutcome { .. })
+    })
+    .await;
+    assert!(matches!(
+        out,
+        AiEvent::InteractionOutcome { handled: false, .. }
+    ));
+}
+
+/// S9, SEC-APPR-10: an answer whose write takes over 5 s is `delivery_unknown`, has no outcome
+/// and is never written again.
+#[tokio::test]
+async fn a_slow_answer_write_is_delivery_unknown_and_never_resent() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    let (id, _, answers, _) = shown_prompt(&r, &mut l, "Overwrite? [y/N] ").await;
+    l.term.set_held(true);
+    l.h.answer("a", &id, "yes", |_, _, _| {
+        Ok::<_, ()>(Some(answers[0].clone()))
+    })
+    .unwrap();
+    eventually(|| l.term.started.load(Ordering::SeqCst) == 1).await;
+    r.clock.advance(WRITE_TIMEOUT);
+    l.h.poke();
+    let ev = next_where(&mut l.rx, answer_of(&id)).await;
+    assert!(matches!(
+        ev,
+        AiEvent::InteractionDelivery {
+            state: DeliveryState::DeliveryUnknown,
+            ..
+        }
+    ));
+    l.term.release();
+    eventually(|| l.term.written().len() == 1).await;
+    r.clock.advance(ANSWER_WATCH);
+    l.h.poke();
+    let later = drain_for(&mut l.rx, Duration::from_millis(150)).await;
+    assert!(
+        later
+            .iter()
+            .all(|e| !matches!(e, AiEvent::InteractionOutcome { .. })),
+        "{later:?}"
+    );
+    assert_eq!(l.term.written(), [b"y\r".to_vec()], "written once");
+    assert_eq!(l.term.started.load(Ordering::SeqCst), 1);
+}
+
+/// S9: no candidate while a secret is answered; one over the room's limit is never answerable
+/// (the check sees no screen); the emergency lock makes the prompt shown stale.
+#[tokio::test]
+async fn no_answerable_prompt_during_a_secret_over_the_limit_or_under_the_lock() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    l.h.send_text("a", "s1", "hunter2", true).unwrap();
+    next_where(&mut l.rx, delivery_of("s1")).await;
+    r.clock.advance(SNAPSHOT_EVERY);
+    l.term.output(b"Password ok. Continue? (y/n) ");
+    r.clock.advance(DETECT_SETTLE);
+    l.h.poke();
+    let seen = drain_for(&mut l.rx, Duration::from_millis(150)).await;
+    assert!(
+        seen.iter()
+            .all(|e| !matches!(e, AiEvent::InteractionDetected { .. })),
+        "{seen:?}"
+    );
+    drop(l);
+    drop(r);
+    // A room without a secret: prompts up to the limit, then one over it: never announced,
+    // never answerable.
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    let mut over = false;
+    for i in 0..(INTERACTIONS_PER_MIN + 2) {
+        r.clock.advance(SNAPSHOT_EVERY);
+        l.term
+            .output(format!("\r\nQuestion {i}? (y/n) ").as_bytes());
+        next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { .. })).await;
+        r.clock.advance(DETECT_SETTLE);
+        l.h.poke();
+        let ev = next_where(&mut l.rx, |e| {
+            matches!(
+                e,
+                AiEvent::InteractionDetected { .. } | AiEvent::InteractionGap { .. }
+            )
+        })
+        .await;
+        if matches!(ev, AiEvent::InteractionGap { .. }) {
+            over = true;
+            break;
+        }
+    }
+    assert!(over, "the limit was reached");
+    l.h.answer("a", "int-any", "yes", |_, _, screen| {
+        assert_eq!(screen, None, "nothing answerable is shown");
+        Ok::<_, ()>(None)
+    })
+    .unwrap();
+    // A new minute: one is announced, then the emergency lock makes it stale at once.
+    r.clock.advance(Duration::from_secs(60));
+    let (id, ..) = shown_prompt(&r, &mut l, "\r\nLast one? (y/n) ").await;
+    l.h.emergency_lock();
+    next_where(
+        &mut l.rx,
+        |e| matches!(e, AiEvent::InteractionStale { request_id, .. } if *request_id == id),
+    )
+    .await;
+    assert!(matches!(
+        l.h.answer("a", &id, "yes", |_, _, _| Ok::<_, ()>(Some(
+            b"y\r".to_vec()
+        ))),
+        Err(AnswerRefused::Room(AiError::EmergencyLocked))
+    ));
+    assert!(l.term.written().iter().all(|w| w != b"y\r"));
 }

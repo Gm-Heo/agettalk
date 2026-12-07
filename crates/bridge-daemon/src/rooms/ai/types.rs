@@ -58,6 +58,9 @@ pub enum FailReason {
     /// The conversation history could not record the room's events (S7, design §5.2 fail
     /// closed): input is locked until the next start, and nothing waiting is written.
     HistoryUnavailable,
+    /// An answer to a prompt (S9): the prompt was no longer the one shown when its turn came
+    /// (other input used it up, the screen changed). Nothing was written.
+    Stale,
 }
 
 impl FailReason {
@@ -68,6 +71,7 @@ impl FailReason {
             FailReason::InputBlocked => "input_blocked",
             FailReason::LeaseLost => "lease_lost",
             FailReason::HistoryUnavailable => "history_unavailable",
+            FailReason::Stale => "stale",
         }
     }
 }
@@ -181,11 +185,28 @@ pub enum AiEvent {
         message_id: String,
         state: DeliveryState,
     },
-    /// Delivery of an interaction or approval reply (S9 maps it onto its own states).
+    /// Delivery of an interaction reply. `answer`: a verified answer to a detected prompt
+    /// (S9: `sent`, `delivery_unknown`, or `stale` when it was never written); else typed text.
     InteractionDelivery {
         room_id: String,
         request_id: String,
         state: DeliveryState,
+        answer: bool,
+    },
+    /// A verified answer was consumed and queued (S9, `interaction.resolved{consumed}`, stored).
+    /// The answer is written only after this is recorded (the commit gate, as for messages).
+    InteractionConsumed {
+        room_id: String,
+        request_id: String,
+        device_id: String,
+        option_id: String,
+    },
+    /// After an answer was written: whether the prompt's region changed within
+    /// [`super::ANSWER_WATCH`] (`handled`) or not (`unconfirmed`). Display only.
+    InteractionOutcome {
+        room_id: String,
+        request_id: String,
+        handled: bool,
     },
     SessionEnded {
         room_id: String,
@@ -253,7 +274,8 @@ pub enum AiEvent {
         dropped: u64,
     },
     /// A prompt candidate on the screen (`interaction.detected`, stored; S8). Detected only:
-    /// nothing is ever written to the child because of it here (answers are S9).
+    /// nothing is ever written to the child because of it; an answer is written only after the
+    /// server checked it (S9, `AiRoomHandle::answer`).
     InteractionDetected {
         room_id: String,
         generation: u32,
@@ -263,8 +285,11 @@ pub enum AiEvent {
         kind: &'static str,
         title: String,
         excerpt: String,
-        /// `(id, label)` as shown.
+        /// `(id, label)` as shown, only those the server can answer (S9: none when it is not
+        /// sure which bytes the prompt takes; then the phone offers typed text only).
         options: Vec<(String, String)>,
+        /// The bytes of each option (same order), decided by the server, never by the phone.
+        answers: Vec<Vec<u8>>,
         /// `sha256:<hex>` of the screen region it was found in.
         screen_digest: String,
     },
