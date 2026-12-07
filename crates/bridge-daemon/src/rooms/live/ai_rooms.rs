@@ -16,12 +16,18 @@
 //! | `message.send`, `message.key`, `room.resize`, `interaction.input` | `room.write` | `exec` + lease |
 //! | `lease.acquire` (also `takeover`), `lease.release` | `room.write` | `exec` |
 //!
-//! A room that is being created is not stored yet and has no ACL: only its creator may use it.
+//! A room that is being created (no record, phase `validating` to `awaiting_ready`) has no ACL:
+//! only its creator may use it. A room whose id is in the stored table but not in
+//! `RoomsState::ai_rooms` (deleted on the PC, not reconciled yet) is closed to everyone
+//! (fail-closed), and so is any room that is neither stored nor being created.
 //!
 //! # Events (no `seq` until S7)
-//! Each room's events go, in order, to the WebSockets of the devices whose ACL has `view` (a room
-//! being created: its creator). `room.state` is made per device (`lease.mine`). `lease.lost` goes
-//! to the previous holder only, `room.create.failed` to the requesting device only. The raw text
+//! Each room's events go, in order, to the devices whose ACL has `view` (a room being created:
+//! its creator). Every device has a delivery task and a bounded queue of its own: one that reads
+//! nothing holds up only itself (its queue fills and its events are dropped, logged), never the
+//! other viewers or the room's actor. `room.state` is made per device (`lease.mine`,
+//! `expiresAt`). `lease.lost` goes to the previous holder only, and only while it still has
+//! `view`; `room.create.failed` to the requesting device only. The raw text
 //! of an output chunk (`AiEvent::RawOutput`) is not sent: `screen.snapshot` carries the screen
 //! until S8 assembles messages.
 //!
@@ -38,7 +44,7 @@
 //! reads the profiles under that mutex from its own threads). The outbox mutex may be held while
 //! the connection hooks run: outbox first, then the AI rooms, never the other way.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -69,13 +75,41 @@ pub(crate) const AI_CAPABILITY: &str = "ai.v1";
 /// How long a room's actor waits for the store write of its record.
 const PERSIST_WAIT: Duration = Duration::from_secs(120);
 
+/// What one device's delivery task still has to send.
+const DEVICE_QUEUE: usize = 256;
+
+/// A delivery task that had nothing to send for this long ends (a new one starts when needed).
+const DEVICE_IDLE: Duration = Duration::from_secs(60);
+
+/// One event for one device.
+enum Out {
+    /// Lifecycle: waits for the device's WebSockets (up to the outbox's own limit), but only in
+    /// the device's own task, so a slow device never holds up another device or the room.
+    Wait(ServerEvent),
+    /// Screen and activity: never waits; the newest state replaces what was missed.
+    Drop(ServerEvent),
+}
+
+type DeviceQueues = Arc<Mutex<HashMap<String, mpsc::Sender<Out>>>>;
+
 /// The AI rooms of the bridge, as the WebSockets see them.
 pub(crate) struct AiLive {
     pub(crate) rooms: AiRooms,
     /// Rooms whose record is on disk (stored when they became active, or restored at start). One
     /// that leaves `RoomsState::ai_rooms` (deleted, also on the PC) leaves the table.
     stored: Mutex<BTreeSet<String>>,
+    /// One delivery task and small bounded queue per device (all rooms of a device share it, so
+    /// its events stay in order). A full queue drops the event for that device only (logged).
+    devices: DeviceQueues,
     runtime: tokio::runtime::Handle,
+}
+
+/// A room that is being created has no record and no ACL (its creator only).
+fn is_creating(phase: Option<Phase>) -> bool {
+    matches!(
+        phase,
+        Some(Phase::Validating | Phase::Starting | Phase::AwaitingReady)
+    )
 }
 
 /// What `room.state` shows besides the room's own state.
@@ -196,15 +230,14 @@ impl Live {
         let ai = Arc::new(AiLive {
             rooms,
             stored: Mutex::new(BTreeSet::new()),
+            devices: Arc::new(Mutex::new(HashMap::new())),
             runtime,
         });
         if self.ai.set(ai.clone()).is_err() {
             return false;
         }
         // A lock from before the start (or one that came while this ran) holds for every room.
-        if self.backend.emergency_locked() {
-            ai.rooms.on_emergency_lock();
-        }
+        ai.rooms.sync_emergency(|| self.backend.emergency_locked());
         ai.reconcile(self);
         true
     }
@@ -290,10 +323,11 @@ impl AiLive {
                 continue;
             }
             let id = r.room_id.clone();
+            let creator = r.created_by.clone();
             match self.rooms.register_interrupted(r) {
                 Ok((_, events)) => {
                     self.stored().insert(id.clone());
-                    self.pump(live, events);
+                    self.pump(live, events, creator);
                 }
                 Err(_) => {
                     tracing::error!(room = %id, "a stored AI room could not be restored");
@@ -305,7 +339,9 @@ impl AiLive {
     // ------------------------------------------------------------------ events
 
     /// The room's events, in order, to the devices that may see them (until the room is gone).
-    fn pump(&self, live: &Arc<Live>, mut events: mpsc::Receiver<AiEvent>) {
+    /// `creator` is taken now: the room may be gone from the table when its last events come (a
+    /// deleted room's `aiRoomEnded` still names it).
+    fn pump(&self, live: &Arc<Live>, mut events: mpsc::Receiver<AiEvent>, creator: String) {
         let weak = Arc::downgrade(live);
         self.runtime.spawn(async move {
             while let Some(ev) = events.recv().await {
@@ -315,9 +351,52 @@ impl AiLive {
                 let Some(ai) = live.ai.get().cloned() else {
                     return;
                 };
-                ai.forward(&live, ev).await;
+                ai.forward(&live, &creator, ev);
             }
         });
+    }
+
+    /// Hand `out` to the device's delivery task. Never waits: a full queue drops the event of
+    /// this device only (logged). A droppable event is also refused while the queue is half full,
+    /// so screens can't crowd out lifecycle events.
+    fn deliver(&self, live: &Arc<Live>, device: &str, out: Out) {
+        let mut out = out;
+        for _ in 0..2 {
+            let tx = self.device_queue(live, device);
+            if matches!(out, Out::Drop(_)) && tx.capacity() < DEVICE_QUEUE / 2 {
+                return;
+            }
+            match tx.try_send(out) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Full(o)) => {
+                    let (Out::Wait(ev) | Out::Drop(ev)) = &o;
+                    tracing::warn!(device = %device, kind = %ev.kind, "AI room event dropped: the device's queue is full");
+                    return;
+                }
+                // The task ended (idle) just now: a new one on the second round.
+                Err(mpsc::error::TrySendError::Closed(o)) => out = o,
+            }
+        }
+    }
+
+    fn device_queue(&self, live: &Arc<Live>, device: &str) -> mpsc::Sender<Out> {
+        let mut map = self.devices.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(tx) = map.get(device)
+            && !tx.is_closed()
+        {
+            return tx.clone();
+        }
+        let (tx, rx) = mpsc::channel(DEVICE_QUEUE);
+        map.insert(device.to_owned(), tx.clone());
+        let (weak, devices, device, own) = (
+            Arc::downgrade(live),
+            self.devices.clone(),
+            device.to_owned(),
+            tx.clone(),
+        );
+        self.runtime
+            .spawn(device_task(weak, devices, device, own, rx));
+        tx
     }
 
     fn info(&self, live: &Live, h: &AiRoomHandle) -> Info {
@@ -337,8 +416,15 @@ impl AiLive {
         }
     }
 
-    /// Devices with ACL `view` on a stored room; a room being created: its creator.
+    /// Devices with ACL `view` on a stored room; a room being created (no record yet, phase
+    /// `validating` to `awaiting_ready`): its creator. A room that was stored and is gone from
+    /// the rooms (deleted on the PC, not reconciled yet) and any other room: nobody.
+    ///
+    /// The phase is read before the rooms mutex, the table of stored ids inside it: a record is
+    /// added to the rooms (under that mutex) before the room's phase leaves `awaiting_ready` and
+    /// before its id is added to the table, so "not in the rooms, but in the table" is a deletion.
     fn viewers(&self, live: &Live, room: &str, creator: &str) -> Vec<String> {
+        let phase = self.rooms.get(room).map(|h| h.phase());
         let Some(g) = live.rooms.lock() else {
             return Vec::new();
         };
@@ -349,21 +435,24 @@ impl AiLive {
                 .filter(|(_, p)| p.contains(&RoomPermission::View))
                 .map(|(d, _)| d.to_owned())
                 .collect(),
-            None => vec![creator.to_owned()],
+            None if self.stored().contains(room) => Vec::new(),
+            None if is_creating(phase) => vec![creator.to_owned()],
+            None => Vec::new(),
         }
     }
 
     /// May `device` do what needs `perm` in `room`? Stored: its ACL. Being created: its creator.
+    /// Stored but gone from the rooms, or not stored and not being created: nobody (fail-closed).
     fn allowed(&self, live: &Live, h: &AiRoomHandle, device: &str, perm: RoomPermission) -> bool {
-        let stored = {
-            let Some(g) = live.rooms.lock() else {
-                return false;
-            };
-            g.ai_rooms
-                .get(h.room_id())
-                .map(|e| e.acl.allows(device, perm))
+        let phase = Some(h.phase());
+        let Some(g) = live.rooms.lock() else {
+            return false;
         };
-        stored.unwrap_or_else(|| h.created_by() == device)
+        match g.ai_rooms.get(h.room_id()) {
+            Some(e) => e.acl.allows(device, perm),
+            None if self.stored().contains(h.room_id()) => false,
+            None => is_creating(phase) && h.created_by() == device,
+        }
     }
 
     fn lease_json(
@@ -417,8 +506,7 @@ impl AiLive {
     /// `room.state` from the handle as it is now (a reply, `room.list`).
     fn state_now(&self, live: &Live, h: &AiRoomHandle, device: &str) -> Value {
         let info = self.info(live, h);
-        let holder = h.lease_holder();
-        let lease = Self::lease_json(live, holder.as_deref(), None, device);
+        let lease = lease_view_json(live, h.lease_view().as_ref(), device);
         Self::state_payload(
             h.room_id(),
             &info,
@@ -438,7 +526,7 @@ impl AiLive {
         )
     }
 
-    async fn forward(&self, live: &Arc<Live>, ev: AiEvent) {
+    fn forward(&self, live: &Arc<Live>, creator: &str, ev: AiEvent) {
         match ev {
             AiEvent::RoomState {
                 room_id,
@@ -451,7 +539,7 @@ impl AiLive {
                     return;
                 };
                 let info = self.info(live, &h);
-                for d in self.viewers(live, &room_id, h.created_by()) {
+                for d in self.viewers(live, &room_id, creator) {
                     let lease = lease_view_json(live, lease.as_ref(), &d);
                     let p = Self::state_payload(
                         &room_id,
@@ -461,9 +549,11 @@ impl AiLive {
                         input_locked,
                         lease,
                     );
-                    live.outbox
-                        .send(&d, ai_event("room.state", &room_id, None, p))
-                        .await;
+                    self.deliver(
+                        live,
+                        &d,
+                        Out::Wait(ai_event("room.state", &room_id, None, p)),
+                    );
                 }
             }
             AiEvent::MessageDelivery {
@@ -472,7 +562,7 @@ impl AiLive {
                 state,
             } => {
                 let p = delivery_payload(&room_id, "messageId", &message_id, state);
-                self.to_viewers(live, &room_id, "message.delivery", p).await;
+                self.to_viewers(live, creator, &room_id, "message.delivery", p);
             }
             // Until S9 maps interaction states: the delivery of a typed answer.
             AiEvent::InteractionDelivery {
@@ -481,8 +571,7 @@ impl AiLive {
                 state,
             } => {
                 let p = delivery_payload(&room_id, "requestId", &request_id, state);
-                self.to_viewers(live, &room_id, "interaction.resolved", p)
-                    .await;
+                self.to_viewers(live, creator, &room_id, "interaction.resolved", p);
             }
             AiEvent::SessionEnded {
                 room_id,
@@ -490,18 +579,16 @@ impl AiLive {
                 exit_code,
                 reason,
             } => {
-                let creator = self.rooms.get(&room_id).map(|h| h.created_by().to_owned());
-                if let Some(creator) = &creator {
-                    let mut detail = format!(
-                        "room={room_id} generation={generation} reason={}",
-                        reason.as_str()
-                    );
-                    if let Some(c) = exit_code {
-                        detail.push_str(&format!(" exit={c}"));
-                    }
-                    if audit_ok(&room_id) {
-                        live.audit(AuditEvent::AiRoomEnded, creator, detail);
-                    }
+                // Also for a room that is already gone from the table (a deleted one).
+                let mut detail = format!(
+                    "room={room_id} generation={generation} reason={}",
+                    reason.as_str()
+                );
+                if let Some(c) = exit_code {
+                    detail.push_str(&format!(" exit={c}"));
+                }
+                if audit_ok(&room_id) {
+                    live.audit(AuditEvent::AiRoomEnded, creator, detail);
                 }
                 let mut p = json!({
                     "v": wire::EVENT_VERSION,
@@ -512,7 +599,7 @@ impl AiLive {
                 if let Some(c) = exit_code {
                     p["exitCode"] = json!(c);
                 }
-                self.to_viewers(live, &room_id, "session.ended", p).await;
+                self.to_viewers(live, creator, &room_id, "session.ended", p);
             }
             AiEvent::RoomActivity {
                 room_id,
@@ -528,7 +615,7 @@ impl AiLive {
                     },
                     "sinceMs": since_ms,
                 });
-                self.to_viewers_now(live, &room_id, "room.activity", p);
+                self.to_viewers_now(live, creator, &room_id, "room.activity", p);
             }
             AiEvent::ScreenSnapshot {
                 room_id,
@@ -551,7 +638,7 @@ impl AiLive {
                     "cursor": {"row": cursor.0, "col": cursor.1},
                     "alt": alt,
                 });
-                self.to_viewers_now(live, &room_id, "screen.snapshot", p);
+                self.to_viewers_now(live, creator, &room_id, "screen.snapshot", p);
             }
             // S8 turns output into messages (and reports their gaps as `stream.gap`); the screen
             // goes out as `screen.snapshot`.
@@ -565,36 +652,33 @@ impl AiLive {
                 if let Some(name) = live.backend.device_name(&by_device_id) {
                     p["byDeviceName"] = json!(name);
                 }
-                live.outbox
-                    .send(&previous_holder, ai_event("lease.lost", &room_id, None, p))
-                    .await;
+                // Only to a device that may still see the room (its view was taken back, or it
+                // never had it).
+                if self
+                    .viewers(live, &room_id, creator)
+                    .contains(&previous_holder)
+                {
+                    self.deliver(
+                        live,
+                        &previous_holder,
+                        Out::Wait(ai_event("lease.lost", &room_id, None, p)),
+                    );
+                }
             }
         }
     }
 
-    async fn to_viewers(&self, live: &Live, room: &str, kind: &str, p: Value) {
-        let creator = self
-            .rooms
-            .get(room)
-            .map(|h| h.created_by().to_owned())
-            .unwrap_or_default();
-        for d in self.viewers(live, room, &creator) {
-            live.outbox
-                .send(&d, ai_event(kind, room, None, p.clone()))
-                .await;
+    /// Lifecycle events to every viewer: each waits in its own device's queue.
+    fn to_viewers(&self, live: &Arc<Live>, creator: &str, room: &str, kind: &str, p: Value) {
+        for d in self.viewers(live, room, creator) {
+            self.deliver(live, &d, Out::Wait(ai_event(kind, room, None, p.clone())));
         }
     }
 
     /// Droppable events (screen, activity): never wait for a slow WebSocket.
-    fn to_viewers_now(&self, live: &Live, room: &str, kind: &str, p: Value) {
-        let creator = self
-            .rooms
-            .get(room)
-            .map(|h| h.created_by().to_owned())
-            .unwrap_or_default();
-        for d in self.viewers(live, room, &creator) {
-            live.outbox
-                .try_send(&d, ai_event(kind, room, None, p.clone()));
+    fn to_viewers_now(&self, live: &Arc<Live>, creator: &str, room: &str, kind: &str, p: Value) {
+        for d in self.viewers(live, room, creator) {
+            self.deliver(live, &d, Out::Drop(ai_event(kind, room, None, p.clone())));
         }
     }
 
@@ -732,7 +816,7 @@ impl AiLive {
                 failed_event(&room_id, &f, c)
             }
             Ok(st) => {
-                self.pump(live, st.events);
+                self.pump(live, st.events, device.to_owned());
                 self.watch_start(
                     live,
                     &room_id,
@@ -829,7 +913,7 @@ impl AiLive {
     /// lease if it is free. `message.user` goes to the room's viewers; a secret's text never does.
     fn message_send(
         &self,
-        live: &Live,
+        live: &Arc<Live>,
         h: &AiRoomHandle,
         device: &str,
         m: MessageSend,
@@ -862,8 +946,11 @@ impl AiLive {
         let room = h.room_id();
         for d in self.viewers(live, room, h.created_by()) {
             if d != device {
-                live.outbox
-                    .try_send(&d, ai_event("message.user", room, None, p.clone()));
+                self.deliver(
+                    live,
+                    &d,
+                    Out::Wait(ai_event("message.user", room, None, p.clone())),
+                );
             }
         }
         ai_event("message.user", room, Some(crid), p)
@@ -910,8 +997,9 @@ impl AiLive {
     ) -> ServerEvent {
         let c = Some(crid);
         let folder_moved = live.rooms.lock().is_none_or(|g| {
+            // No record (deleted on the PC, not reconciled yet): never start from what is left.
             let Some(e) = g.ai_rooms.get(h.room_id()) else {
-                return false;
+                return true;
             };
             match g.exec.active_spec(h.profile_id()) {
                 // The profile's own refusal follows from the start.
@@ -949,29 +1037,74 @@ impl AiLive {
 
     /// `room.list` entries: stored rooms with ACL `view`, and rooms `device` is creating.
     pub(crate) fn list(&self, live: &Live, device: &str) -> Vec<Value> {
-        let stored: BTreeSet<String> = match live.rooms.lock() {
-            Some(g) => g
-                .ai_rooms
-                .iter()
-                .filter(|(_, e)| e.acl.allows(device, RoomPermission::View))
-                .map(|(id, _)| id.clone())
-                .collect(),
-            None => return Vec::new(),
-        };
-        let stored_all: BTreeSet<String> = live
+        // Phases first (see `viewers`), then one look at the rooms and the table of stored ids.
+        let handles: Vec<(AiRoomHandle, Phase)> = self
             .rooms
-            .lock()
-            .map(|g| g.ai_rooms.keys().cloned().collect())
-            .unwrap_or_default();
-        self.rooms
             .handles()
             .into_iter()
-            .filter(|h| {
-                stored.contains(h.room_id())
-                    || (!stored_all.contains(h.room_id()) && h.created_by() == device)
+            .map(|h| {
+                let phase = h.phase();
+                (h, phase)
             })
-            .map(|h| self.state_now(live, &h, device))
+            .collect();
+        let shown: Vec<AiRoomHandle> = {
+            let Some(g) = live.rooms.lock() else {
+                return Vec::new();
+            };
+            handles
+                .into_iter()
+                .filter(|(h, phase)| match g.ai_rooms.get(h.room_id()) {
+                    Some(e) => e.acl.allows(device, RoomPermission::View),
+                    None if self.stored().contains(h.room_id()) => false,
+                    None => is_creating(Some(*phase)) && h.created_by() == device,
+                })
+                .map(|(h, _)| h)
+                .collect()
+        };
+        shown
+            .iter()
+            .map(|h| self.state_now(live, h, device))
             .collect()
+    }
+}
+
+/// One device's deliveries, in order. Only this task waits for the device's WebSockets.
+async fn device_task(
+    live: Weak<Live>,
+    devices: DeviceQueues,
+    device: String,
+    own: mpsc::Sender<Out>,
+    mut rx: mpsc::Receiver<Out>,
+) {
+    async fn send(live: &Weak<Live>, device: &str, out: Out) -> bool {
+        let Some(live) = live.upgrade() else {
+            return false;
+        };
+        match out {
+            Out::Wait(ev) => {
+                let sending = live.outbox.send(device, ev);
+                drop(live);
+                sending.await;
+            }
+            Out::Drop(ev) => live.outbox.try_send(device, ev),
+        }
+        true
+    }
+    let mut alive = true;
+    while alive {
+        match tokio::time::timeout(DEVICE_IDLE, rx.recv()).await {
+            Ok(Some(out)) => alive = send(&live, &device, out).await,
+            _ => break,
+        }
+    }
+    // Close first: a producer that still holds the sender gets `Closed` and starts a new task.
+    rx.close();
+    while alive && let Ok(out) = rx.try_recv() {
+        alive = send(&live, &device, out).await;
+    }
+    let mut map = devices.lock().unwrap_or_else(|p| p.into_inner());
+    if map.get(&device).is_some_and(|t| t.same_channel(&own)) {
+        map.remove(&device);
     }
 }
 

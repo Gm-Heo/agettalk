@@ -512,6 +512,21 @@ impl AiRoomHandle {
         let now = self.0.now();
         self.0.lock().lease_holder(&self.0.room_id, now)
     }
+    /// The lease as `room.state` shows it: holder and the wall-clock time it runs out.
+    pub fn lease_view(&self) -> Option<LeaseView> {
+        let now = self.0.now();
+        let wall = self.0.deps.clock.unix_ms();
+        let mut s = self.0.lock();
+        s.lease_holder(&self.0.room_id, now)?;
+        let (device, expires) = s.lease.holder(now)?;
+        Some(LeaseView {
+            holder_device_id: device.to_owned(),
+            expires_at_ms: wall.saturating_add(
+                u64::try_from(expires.saturating_duration_since(now).as_millis())
+                    .unwrap_or(u64::MAX),
+            ),
+        })
+    }
 
     /// The checks of every write command, in this order: emergency lock, phase and input lock,
     /// a revoked device, then the lease. Returns whether `device` held the lease already.
@@ -1510,6 +1525,7 @@ impl Actor {
                 .or(s.cancel.take().map(|c| match c {
                     Cancel::Shutdown => EndReason::BridgeRestart,
                     Cancel::Stalled => EndReason::ConsumerStalled,
+                    Cancel::ProfileChanged => EndReason::Identity,
                     _ => EndReason::Killed,
                 }))
                 .unwrap_or(EndReason::Exited);

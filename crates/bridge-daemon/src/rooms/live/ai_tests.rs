@@ -116,6 +116,10 @@ impl Prepared for FakePrepared {
 #[derive(Default)]
 struct Fake {
     fail_store: AtomicBool,
+    /// The store write reaches memory but is reported as unknown (`SaveUnknown`).
+    unknown_after_apply: AtomicBool,
+    /// The Bridge's emergency lock as the backend reports it.
+    emergency: AtomicBool,
     revoked: Mutex<BTreeSet<String>>,
     /// `request.audit()` of every change that reached the "disk".
     commits: Mutex<Vec<(bridge_storage::AuditEvent, Option<String>, String)>>,
@@ -155,6 +159,9 @@ impl Backend for FakeBackend {
             let outcome = plan.outcome.clone();
             rooms.apply(plan, &active);
             fake.commits.lock().unwrap().push(audit);
+            if fake.unknown_after_apply.load(Ordering::SeqCst) {
+                return Err(ChangeError::SaveUnknown("test".into()));
+            }
             Ok(ChangeDone {
                 outcome,
                 protection_behind: false,
@@ -172,7 +179,7 @@ impl Backend for FakeBackend {
         !self.fake.revoked.lock().unwrap().contains(id)
     }
     fn emergency_locked(&self) -> bool {
-        false
+        self.fake.emergency.load(Ordering::SeqCst)
     }
     fn device_name(&self, id: &str) -> Option<String> {
         Some(format!("name-{id}"))
@@ -245,6 +252,7 @@ struct Rig {
     live: Arc<Live>,
     fake: Arc<Fake>,
     launch: Arc<Launch>,
+    clock: Arc<ManualClock>,
     profile: String,
 }
 
@@ -284,15 +292,17 @@ fn rig_with(class: ExecClass) -> Rig {
         Arc::new(NoKeys),
     );
     let launch = Arc::new(Launch::default());
+    let clock = Arc::new(ManualClock::new(1_000_000));
     assert!(live.enable_ai(
         Arc::new(FakeLauncher(launch.clone())),
-        Arc::new(ManualClock::new(1_000_000)),
+        clock.clone(),
         Arc::new(|_: &str| None),
     ));
     Rig {
         live,
         fake,
         launch,
+        clock,
         profile,
     }
 }
@@ -849,6 +859,8 @@ async fn the_emergency_lock_refuses_input_but_keeps_the_process() {
         None,
         "c-1",
     );
+    // The Bridge is locked (the ticker brings the rooms to the backend's state).
+    r.fake.emergency.store(true, Ordering::SeqCst);
     r.ai().rooms.on_emergency_lock();
     // `emergency` is read when an event goes out, `inputLocked` is the event's own: wait for
     // the state that the lock itself made.
@@ -894,6 +906,7 @@ async fn the_emergency_lock_refuses_input_but_keeps_the_process() {
     // And no new room either.
     let ev = create(&r, &a, json!({"profileId": r.profile, "name": "ai"}), "c-4");
     assert_eq!(ev.payload["code"], "emergency.locked");
+    r.fake.emergency.store(false, Ordering::SeqCst);
     r.ai().rooms.on_emergency_cleared();
     let ev = cmd(
         &r,
@@ -1082,11 +1095,364 @@ async fn a_shell_room_is_marked_and_takes_one_line() {
     assert_eq!(code(&ev), "proto.invalid");
 }
 
+// ------------------------------------------------------------- delivery, ACL, hooks (S6b review)
+
+fn acl_edit(r: &Rig, room: &str, f: impl FnOnce(&mut bridge_rooms::acl::RoomAcl)) {
+    let mut g = r.live.rooms.lock().unwrap();
+    f(&mut g.ai_rooms.get_mut(room).unwrap().acl);
+}
+
+fn send(r: &Rig, who: &str, room: &str, text: &str, crid: &str) -> ServerEvent {
+    cmd(
+        r,
+        &owner(who),
+        "message.send",
+        json!({"roomId": room, "text": text}),
+        None,
+        crid,
+    )
+}
+
+fn drain(rx: &mut mpsc::Receiver<ServerEvent>) -> Vec<ServerEvent> {
+    let mut v = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        v.push(ev);
+    }
+    v
+}
+
+/// One WebSocket that nobody reads (its queue full) must not delay the room's other viewers: the
+/// events of each device go through a task and queue of that device's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_that_reads_nothing_does_not_hold_up_the_others() {
+    let r = rig();
+    let (_ga, mut rx_a) = r.live.register(A);
+    let room = active(&r, &mut rx_a).await;
+    acl_edit(&r, &room, |a| a.grant(B, RoomPermission::View).unwrap());
+    let (_gb, _rx_b_never_read) = r.live.register(B);
+    for _ in 0..EVENT_QUEUE {
+        r.live.outbox.try_send(
+            B,
+            ai_event_for_test(&room, "room.activity", json!({"v": 1})),
+        );
+    }
+    drain(&mut rx_a);
+    let sent = send(&r, A, &room, "hi", "c-1");
+    assert_eq!(sent.kind, "message.user", "{:?}", sent.payload);
+    let id = sent.payload["messageId"].as_str().unwrap().to_owned();
+    // Well inside the outbox's own 5 s wait for the stuck device, for `queued` and for `sent`.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        next(&mut rx_a, |e| {
+            e.kind == "message.delivery"
+                && e.payload["messageId"] == id.as_str()
+                && e.payload["state"] == "sent"
+        }),
+    )
+    .await
+    .expect("another device's slow socket held the room's events up");
+}
+
+fn ai_event_for_test(room: &str, kind: &str, payload: Value) -> ServerEvent {
+    let mut ev = raw_event(kind, None, payload);
+    ev.room_id = Some(room.to_owned());
+    ev
+}
+
+/// A viewer whose `view` was taken back gets nothing more; `lease.lost` goes to the previous
+/// holder only, and not to one that may no longer see the room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_follow_the_view_right_and_lease_lost_goes_to_the_holder_only() {
+    let r = rig();
+    let (_ga, mut rx_a) = r.live.register(A);
+    let room = active(&r, &mut rx_a).await;
+    const C: &str = "dev-c";
+    acl_edit(&r, &room, |a| {
+        a.grant(B, RoomPermission::View).unwrap();
+        a.grant(B, RoomPermission::Exec).unwrap();
+        a.grant(C, RoomPermission::View).unwrap();
+    });
+    let (_gb, mut rx_b) = r.live.register(B);
+    let (_gc, mut rx_c) = r.live.register(C);
+    // A has the lease; B takes it over: A (and only A) is told.
+    send(&r, A, &room, "one", "c-1");
+    next(&mut rx_b, |e| e.kind == "message.user").await;
+    next(&mut rx_c, |e| e.kind == "message.user").await;
+    let ev = cmd(
+        &r,
+        &owner(B),
+        "lease.acquire",
+        json!({"roomId": room, "takeover": true}),
+        None,
+        "c-2",
+    );
+    assert_eq!(ev.kind, "room.state", "{:?}", ev.payload);
+    next(&mut rx_a, |e| e.kind == "lease.lost").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(drain(&mut rx_b).iter().all(|e| e.kind != "lease.lost"));
+    assert!(drain(&mut rx_c).iter().all(|e| e.kind != "lease.lost"));
+    assert!(drain(&mut rx_a).iter().all(|e| e.kind != "lease.lost"));
+
+    // B loses `view` (it still holds the lease and has `exec`): no more events for it, and no
+    // `lease.lost` when A takes the lease back.
+    acl_edit(&r, &room, |a| a.revoke(B, RoomPermission::View));
+    drain(&mut rx_b);
+    let ev = cmd(
+        &r,
+        &owner(A),
+        "lease.acquire",
+        json!({"roomId": room, "takeover": true}),
+        None,
+        "c-3",
+    );
+    assert_eq!(ev.kind, "room.state", "{:?}", ev.payload);
+    let sent = send(&r, A, &room, "two", "c-4");
+    let id = sent.payload["messageId"].as_str().unwrap().to_owned();
+    for rx in [&mut rx_a, &mut rx_c] {
+        next(rx, |e| {
+            e.kind == "message.delivery"
+                && e.payload["messageId"] == id.as_str()
+                && e.payload["state"] == "sent"
+        })
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        drain(&mut rx_b).is_empty(),
+        "B saw an event after its view was taken back"
+    );
+}
+
+/// `connect` alone gives no input: `exec` is needed for everything but `room.ready/start/stop`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_without_exec_takes_no_input() {
+    let r = rig();
+    let (_ga, mut rx_a) = r.live.register(A);
+    let room = active(&r, &mut rx_a).await;
+    acl_edit(&r, &room, |a| {
+        a.grant(B, RoomPermission::View).unwrap();
+        a.grant(B, RoomPermission::Connect).unwrap();
+    });
+    for (kind, p) in [
+        ("message.send", json!({"roomId": room, "text": "x"})),
+        ("message.key", json!({"roomId": room, "key": "enter"})),
+        (
+            "room.resize",
+            json!({"roomId": room, "rows": 40, "cols": 100}),
+        ),
+        ("lease.acquire", json!({"roomId": room, "takeover": true})),
+        ("lease.release", json!({"roomId": room})),
+        (
+            "interaction.input",
+            json!({"roomId": room, "interactionId": "i", "text": "y"}),
+        ),
+    ] {
+        assert_eq!(
+            code(&cmd(&r, &owner(B), kind, p, None, "c-x")),
+            "perm.denied",
+            "{kind}"
+        );
+    }
+    // `connect` is what start and ready need: past the ACL (the room's own state answers).
+    for (kind, p) in [
+        ("room.start", json!({"roomId": room, "resume": false})),
+        ("room.ready", json!({"roomId": room, "generation": 1})),
+    ] {
+        let ev = cmd(&r, &owner(B), kind, p, None, "c-y");
+        assert!(ev.kind != "error" || code(&ev) != "perm.denied", "{kind}");
+    }
+}
+
+/// A room being created answers its creator only; a stored room that is gone from the rooms
+/// (deleted on the PC, not reconciled yet) answers nobody, and is audited when it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_room_is_closed_to_everyone_before_it_is_reconciled() {
+    let r = rig();
+    let (_ga, mut rx_a) = r.live.register(A);
+    let ev = create(
+        &r,
+        &owner(A),
+        json!({"profileId": r.profile, "name": "ai"}),
+        "c-1",
+    );
+    let room = ev.payload["roomId"].as_str().unwrap().to_owned();
+    next(&mut rx_a, phase_is("awaiting_ready")).await;
+    // Being created: not stored, so only its creator.
+    let ready = json!({"roomId": room, "generation": 1});
+    assert_eq!(
+        code(&cmd(
+            &r,
+            &owner(B),
+            "room.ready",
+            ready.clone(),
+            None,
+            "c-2"
+        )),
+        "perm.denied"
+    );
+    assert!(
+        r.live.room_list(&owner(B), "c-3").payload["rooms"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        r.live.room_list(&owner(A), "c-4").payload["rooms"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    cmd(&r, &owner(A), "room.ready", ready, None, "c-5");
+    next(&mut rx_a, phase_is("active")).await;
+
+    // Deleted on the PC: the record is gone, the room is still in the table.
+    r.live.rooms.lock().unwrap().ai_rooms.remove(&room);
+    assert!(r.ai().rooms.get(&room).is_some());
+    for (kind, p) in [
+        ("room.start", json!({"roomId": room, "resume": false})),
+        ("message.send", json!({"roomId": room, "text": "x"})),
+        ("room.stop", json!({"roomId": room})),
+        ("room.ready", json!({"roomId": room, "generation": 1})),
+    ] {
+        assert_eq!(
+            code(&cmd(&r, &owner(A), kind, p, None, "c-6")),
+            "perm.denied",
+            "{kind}"
+        );
+    }
+    assert!(
+        r.live.room_list(&owner(A), "c-7").payload["rooms"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // The ticker reconciles: the process ends, and `aiRoomEnded` still names the creator.
+    r.live.tick();
+    assert!(r.ai().rooms.get(&room).is_none());
+    until(|| {
+        r.fake
+            .audits_of(bridge_storage::AuditEvent::AiRoomEnded)
+            .iter()
+            .any(|d| d.contains(&room) && d.contains("reason=killed"))
+    })
+    .await;
+    assert!(r.launch.last().kills() >= 1);
+}
+
+/// The Bridge's lock and the rooms' flag are brought together by the ticker, whatever raced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ticker_brings_the_rooms_to_the_bridges_emergency_state() {
+    let r = rig();
+    let (_ga, mut rx_a) = r.live.register(A);
+    let room = active(&r, &mut rx_a).await;
+    assert!(!r.ai().rooms.emergency());
+    r.fake.emergency.store(true, Ordering::SeqCst);
+    r.live.tick();
+    assert!(r.ai().rooms.emergency());
+    assert_eq!(code(&send(&r, A, &room, "x", "c-1")), "emergency.locked");
+    // The rooms were left locked by a lock that overtook its unlock: the ticker clears it.
+    r.fake.emergency.store(false, Ordering::SeqCst);
+    r.live.tick();
+    assert!(!r.ai().rooms.emergency());
+    assert_eq!(send(&r, A, &room, "y", "c-2").kind, "message.user");
+    // The hooks of the lock and the unlock read the Bridge's state when they apply it.
+    assert!(r.ai().rooms.sync_emergency(|| true));
+    assert!(r.ai().rooms.emergency());
+    assert!(!r.ai().rooms.sync_emergency(|| false));
+    assert!(!r.ai().rooms.emergency());
+}
+
+/// The first WebSocket of a device and its last one are what the lease counts (design §4.3):
+/// the lease goes 30 s after the last one closed, and not if one came back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_lease_follows_the_devices_first_and_last_websocket() {
+    let r = rig();
+    let (g1, mut rx_a) = r.live.register(A);
+    let room = active(&r, &mut rx_a).await;
+    assert_eq!(send(&r, A, &room, "x", "c-1").kind, "message.user");
+    let h = r.ai().rooms.get(&room).unwrap();
+    until(|| r.launch.last().written().len() == 1).await;
+    let (g2, _rx2) = r.live.register(A);
+    // One of two closing is not a disconnection.
+    drop(g1);
+    r.clock.advance(Duration::from_secs(60));
+    assert_eq!(h.lease_holder().as_deref(), Some(A));
+    // The last one closing starts the 30 s; a new first WebSocket cancels it.
+    drop(g2);
+    r.clock.advance(Duration::from_secs(29));
+    assert_eq!(h.lease_holder().as_deref(), Some(A));
+    let (g3, _rx3) = r.live.register(A);
+    // (The lease also lapses 120 s after the last write: renew it.)
+    let y = send(&r, A, &room, "y", "c-2");
+    assert_eq!(y.kind, "message.user", "{:?}", y.payload);
+    until(|| r.launch.last().written().len() == 2).await;
+    r.clock.advance(Duration::from_secs(60));
+    assert_eq!(h.lease_holder().as_deref(), Some(A));
+    drop(g3);
+    r.clock.advance(Duration::from_secs(31));
+    assert_eq!(h.lease_holder(), None);
+}
+
+/// A store write that is reported unknown ends the process and the room fails; the record that
+/// did reach memory comes back as `interrupted` through the reconciliation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_store_write_leaves_an_interrupted_room_after_reconcile() {
+    let r = rig();
+    let (_ga, mut rx_a) = r.live.register(A);
+    r.fake.unknown_after_apply.store(true, Ordering::SeqCst);
+    let ev = create(
+        &r,
+        &owner(A),
+        json!({"profileId": r.profile, "name": "ai"}),
+        "c-1",
+    );
+    let room = ev.payload["roomId"].as_str().unwrap().to_owned();
+    next(&mut rx_a, phase_is("awaiting_ready")).await;
+    cmd(
+        &r,
+        &owner(A),
+        "room.ready",
+        json!({"roomId": room, "generation": 1}),
+        None,
+        "c-2",
+    );
+    let failed = next(&mut rx_a, |e| e.kind == "room.create.failed").await;
+    assert_eq!(failed.payload["code"], "store.failed");
+    // (The real ticker may reconcile first: the room is gone, or already `interrupted`.)
+    until(|| {
+        r.ai()
+            .rooms
+            .get(&room)
+            .is_none_or(|h| h.phase() == Phase::Interrupted)
+    })
+    .await;
+    assert!(r.live.rooms.lock().unwrap().ai_rooms().contains_key(&room));
+    r.live.tick();
+    let h = r.ai().rooms.get(&room).expect("restored");
+    assert_eq!(h.phase(), Phase::Interrupted);
+    let list = r.live.room_list(&owner(A), "c-3");
+    assert_eq!(list.payload["rooms"][0]["phase"], "interrupted");
+}
+
+/// `room.state` shows when the lease runs out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_shows_when_the_lease_runs_out() {
+    let r = rig();
+    let (_ga, mut rx_a) = r.live.register(A);
+    let room = active(&r, &mut rx_a).await;
+    send(&r, A, &room, "x", "c-1");
+    let list = r.live.room_list(&owner(A), "c-2");
+    let lease = &list.payload["rooms"][0]["lease"];
+    assert_eq!(lease["mine"], true);
+    assert!(lease["expiresAt"].as_str().is_some(), "{lease}");
+}
+
 // ---------------------------------------------------------------- one real bridge, real child
 
 mod real {
     use super::*;
-    use crate::rooms::exec::{ExecDone, ExecInput, ExecOutcome, ExecRequest};
+    use crate::rooms::exec::{ExecConfirm, ExecDone, ExecInput, ExecOutcome, ExecRequest};
     use crate::{Bridge, BridgeConfig, BridgeHandle};
     use bridge_rooms::exec_profile::PtySize;
     use bridge_storage::test_support::TestRoot;
@@ -1258,7 +1624,7 @@ mod real {
         )
         .await;
         let ended = next(&mut rx, |e| e.kind == "session.ended").await;
-        assert_eq!(ended.payload["reason"], "killed");
+        assert_eq!(ended.payload["reason"], "identity");
         assert_eq!(ended.payload["generation"], 1);
         let refused = start_cmd("c-5");
         assert_eq!(refused.kind, "room.create.failed", "{:?}", refused.payload);
@@ -1268,6 +1634,150 @@ mod real {
                 .unwrap()
                 .starts_with("profile.")
         );
+        tokio::time::timeout(T * 6, h.shutdown()).await.unwrap();
+    }
+
+    /// A change that the owner confirms when it asks for it.
+    async fn exec_confirmed(h: &BridgeHandle, request: ExecRequest) -> ExecOutcome {
+        let change = h.exec_measure(request.clone()).await.unwrap();
+        match h.exec_change(change).await.unwrap() {
+            ExecDone::Changed { outcome, .. } => outcome,
+            ExecDone::Review(r) => {
+                let confirm = Some(ExecConfirm {
+                    word: r.word.to_owned(),
+                    review: r.review,
+                });
+                let request = match request {
+                    ExecRequest::Update { id, input, .. } => {
+                        ExecRequest::Update { id, input, confirm }
+                    }
+                    ExecRequest::Reapprove { id, .. } => ExecRequest::Reapprove { id, confirm },
+                    other => other,
+                };
+                exec(h, request).await
+            }
+        }
+    }
+
+    fn input(root: &TestRoot, exe: &std::path::Path, name: &str) -> ExecInput {
+        ExecInput {
+            name: name.into(),
+            path: exe.to_string_lossy().into_owned(),
+            shell: false,
+            entry_files: vec![],
+            args: vec!["echo-stdin".into()],
+            resume_args: None,
+            cwd_choices: vec![root.join("work").to_string_lossy().into_owned()],
+            env_set: vec![],
+            env_pass: vec![],
+            approval: Default::default(),
+            readiness: bridge_rooms::exec_profile::Readiness::FirstOutput,
+            pty_default: PtySize::default(),
+        }
+    }
+
+    /// S6 required (a), through the real bridge: an update, a reapproval and a mark (identity
+    /// check) each end the running session of the profile with `session.ended{identity}`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_a_reapproval_and_a_mark_each_end_the_session() {
+        let root = TestRoot::new();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        let exe = root.join("bin").join("agettalk-pty-fixture.exe");
+        std::fs::copy(fixture(), &exe).unwrap();
+        let h = start(&root).await;
+        h.seed_device(owner(DA)).await.unwrap();
+        let ExecOutcome::Created(profile) = exec(
+            &h,
+            ExecRequest::Create {
+                input: input(&root, &exe, "Fixture"),
+                confirm: None,
+            },
+        )
+        .await
+        else {
+            panic!("not created")
+        };
+        let l = live(&h);
+        let (_guard, mut rx) = l.register(DA);
+        let ev = l
+            .handle(
+                &owner(DA),
+                br#"{"type":"room.create"}"#,
+                RoomFrame {
+                    kind: "room.create".into(),
+                    payload: json!({"profileId": profile, "name": "fixture"}),
+                },
+                None,
+                "c-1",
+            )
+            .unwrap();
+        assert_eq!(ev.kind, "room.state", "{:?}", ev.payload);
+        let room = ev.payload["roomId"].as_str().unwrap().to_owned();
+        next(&mut rx, phase_is("active")).await;
+        let ai_cmd = |kind: &str, payload: Value, crid: &str| {
+            let raw = serde_json::to_vec(&json!({"protocolVersion": 1, "eventId": "e",
+                "type": kind, "clientRequestId": crid, "payload": payload}))
+            .unwrap();
+            let p = parse_client_frame(&raw).unwrap();
+            l.ai_command(&owner(DA), &raw, p.command, None, crid)
+                .unwrap()
+        };
+        // 1. Update (another name).
+        let ExecOutcome::Updated(_) = exec_confirmed(
+            &h,
+            ExecRequest::Update {
+                id: profile.clone(),
+                input: input(&root, &exe, "Fixture 2"),
+                confirm: None,
+            },
+        )
+        .await
+        else {
+            panic!("not updated")
+        };
+        let e = next(&mut rx, |e| e.kind == "session.ended").await;
+        assert_eq!(e.payload["reason"], "identity");
+        assert_eq!(e.payload["generation"], 1);
+        next(&mut rx, phase_is("ended")).await;
+
+        // 2. Reapproval.
+        let start_it =
+            |crid: &str| ai_cmd("room.start", json!({"roomId": room, "resume": false}), crid);
+        let st = start_it("c-2");
+        assert_eq!(st.kind, "room.state", "{:?}", st.payload);
+        next(&mut rx, |e| {
+            e.kind == "room.state" && e.payload["phase"] == "active" && e.payload["generation"] == 2
+        })
+        .await;
+        exec_confirmed(
+            &h,
+            ExecRequest::Reapprove {
+                id: profile.clone(),
+                confirm: None,
+            },
+        )
+        .await;
+        let e = next(&mut rx, |e| e.kind == "session.ended").await;
+        assert_eq!(e.payload["reason"], "identity");
+        assert_eq!(e.payload["generation"], 2);
+        next(&mut rx, phase_is("ended")).await;
+
+        // 3. A mark: the executable was replaced by another file (a running one can be renamed).
+        let moved = root.join("bin").join("moved.exe");
+        let st = start_it("c-3");
+        assert_eq!(st.kind, "room.state", "{:?}", st.payload);
+        next(&mut rx, |e| {
+            e.kind == "room.state" && e.payload["phase"] == "active" && e.payload["generation"] == 3
+        })
+        .await;
+        std::fs::rename(&exe, &moved).unwrap();
+        std::fs::copy(fixture(), &exe).unwrap();
+        let reasons = h.exec_identity_check(&profile).await.unwrap();
+        assert!(!reasons.is_empty());
+        let e = next(&mut rx, |e| e.kind == "session.ended").await;
+        assert_eq!(e.payload["reason"], "identity");
+        assert_eq!(e.payload["generation"], 3);
         tokio::time::timeout(T * 6, h.shutdown()).await.unwrap();
     }
 

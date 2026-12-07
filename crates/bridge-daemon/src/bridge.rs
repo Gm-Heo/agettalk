@@ -1634,8 +1634,10 @@ impl Ops {
         // Every approval challenge is void, and every remote session ends (S5-2).
         self.rooms.emergency_locked();
         // AI rooms: input refused, queues and leases gone; the CLIs keep running (T54).
+        // Read again under the rooms' own mutex: an unlock that overtook this must not leave the
+        // rooms locked (and the same the other way round in `unlock`).
         if let Some(ai) = self.ai() {
-            ai.rooms.on_emergency_lock();
+            ai.rooms.sync_emergency(|| self.state.is_emergency_locked());
         }
         if let Some(save) = save {
             self.spawn_lock_save(save);
@@ -1703,7 +1705,7 @@ impl Ops {
         // Compares and clears in one step: a newer lock may have arrived during the write.
         if result.is_ok() && self.saves.lift_lock(expected) {
             if let Some(ai) = self.ai() {
-                ai.rooms.on_emergency_cleared();
+                ai.rooms.sync_emergency(|| self.state.is_emergency_locked());
             }
             return UnlockOutcome::Unlocked;
         }

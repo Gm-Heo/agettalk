@@ -400,6 +400,13 @@ Status: **설계 확정(2026-12-07), S6b까지 구현.** 기준 문서는 [desig
 
 S6b 현재(`crates/bridge-daemon/src/rooms/live/ai_rooms.rs`): §11.3의 `room.create`(실행 프로필)·`room.ready`·`room.start`·`room.stop`·`message.send`·`message.key`·`room.resize`·`lease.acquire`·`lease.release`·`interaction.input`(`text`만; `optionId`는 S9까지 `proto.not_implemented`)를 받는다. 이벤트는 `seq` 없이 지금 연결된 `view` 기기에만 간다(seq·replay·`history.*`는 S7). `message.output`·`message.delta`는 S8, `interaction.detected`·`approval.*`·`ai.approve`는 S9다. 그때까지의 차이: `message.send` 중복은 §10.1처럼 `proto.duplicate`이고, `room.state`에 `sessionId`가 없으며(대신 `emergency`), `room.create.failed`에는 `roomId`와 `exitCode?`가 더 있고, Bridge 재시작 뒤 복원된 방의 `generation`은 0부터 다시 센다.
 
+S6b 리뷰 수정 뒤의 동작과 알려진 한계:
+- **전달:** 기기마다 전달 태스크와 작은 bounded 큐(256)가 따로 있다. 읽지 않는 소켓 하나는 그 기기의 이벤트만 막고(큐가 차면 그 기기의 이벤트만 버리고 로그), 같은 방의 다른 viewer나 방 actor를 지연시키지 않는다. 같은 기기의 이벤트는 방이 달라도 한 큐를 지나므로 순서가 유지된다. `screen.snapshot`·`room.activity`는 큐가 절반 넘게 찼으면 버린다.
+- **접근 판단:** 저장된 방(`room.list`의 기준)은 방 ACL만 본다. PC에서 지워져 저장 목록에는 있으나 메모리에서 사라진 방은 reconcile 전에도 모두 `perm.denied`(fail-closed)다. 만드는 중인 방(저장 전, `validating`~`awaiting_ready`)만 만든 기기가 쓴다. `view`를 회수당한 기기는 그 뒤 이벤트를 받지 않고, `lease.lost`도 `view`가 있는 이전 보유자에게만 간다. `exec` 없이 `connect`만 있는 기기는 입력·lease 명령이 `perm.denied`다.
+- **`session.ended.reason`:** `exited`, `killed`(`room.stop`·방 삭제), `bridge_restart`, `consumer_stalled`(이벤트를 받는 쪽이 멈춤), `identity`(프로필 비활성화·수정·재승인·`needs_reapproval` 표시로 세션이 끝남). `room.state.lease.expiresAt`은 `room.list`·답에도 들어간다.
+- **긴급 차단:** Bridge의 잠금 상태와 AI 방의 `emergency`는 잠금·해제 경쟁 뒤에도 같아지도록 훅이 상태를 다시 읽어 맞추고, 1초 ticker도 주기적으로 맞춘다.
+- **알려진 한계(S7):** `generation`은 영속하지 않아 Bridge 재시작 뒤 0부터 다시 센다. `message.user`와 그 `message.delivery{queued}`는 서로 다른 경로로 만들어져 다른 viewer에게 순서가 뒤바뀌어 갈 수 있다(seq가 생기면 순서가 고정된다). `message.send` 중복은 `proto.duplicate`이며 이미 만든 `messageId`를 돌려주지 않는다.
+
 ### 11.1 공통
 
 - envelope은 §3 그대로, 모든 새 이벤트 payload에 `"v":1`, payload는 `deny_unknown_fields`, 중복 키 거부는 §10.1과 같다. `hello.capabilities`에 `ai.v1`을 추가한다(S6).
@@ -426,7 +433,7 @@ S6b 현재(`crates/bridge-daemon/src/rooms/live/ai_rooms.rs`): §11.3의 `room.c
 | `interaction.detected` / `approval.request` | 예 | §4 형식 + `screenDigest`(감지 영역). `detected`는 `verificationLevel=detected`만 |
 | `interaction.resolved` / `approval.resolved` | 예 | `{requestId, state, deviceId}` |
 | `lease.lost` | 아니오 | `{roomId, byDeviceName}` |
-| `session.ended` | 예 | `{generation, exitCode?, reason: exited/killed/bridge_restart/identity}` |
+| `session.ended` | 예 | `{generation, exitCode?, reason: exited/killed/bridge_restart/consumer_stalled/identity}` |
 | `room.history_cleared` | 예 | `{roomId}` (기록 삭제 뒤) |
 | `history.unavailable` | 아니오 | `{roomId}` — 기록 저장 실패. 방 입력을 잠근다(fail closed) |
 | `stream.gap` | 아니오 | §10.10 재사용 |

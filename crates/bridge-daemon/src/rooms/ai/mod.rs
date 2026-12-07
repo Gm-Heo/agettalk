@@ -111,6 +111,8 @@ pub enum StartRefused {
 pub struct AiRooms {
     deps: Arc<AiDeps>,
     hub: Arc<Hub>,
+    /// Serializes [`Self::sync_emergency`].
+    emergency_sync: Mutex<()>,
 }
 
 impl AiRooms {
@@ -118,6 +120,7 @@ impl AiRooms {
         Self {
             deps: Arc::new(deps),
             hub: Arc::new(Hub::new()),
+            emergency_sync: Mutex::new(()),
         }
     }
 
@@ -369,7 +372,7 @@ impl AiRooms {
     pub fn on_profile_changed(&self, profile_id: &str) {
         for h in self.handles() {
             if h.profile_id() == profile_id {
-                h.end(Cancel::ProfileChanged, EndReason::Killed);
+                h.end(Cancel::ProfileChanged, EndReason::Identity);
             }
         }
     }
@@ -382,6 +385,30 @@ impl AiRooms {
         for h in self.handles() {
             h.emergency_lock();
         }
+    }
+
+    /// The emergency lock as the rooms know it.
+    pub fn emergency(&self) -> bool {
+        self.hub.emergency.load(Ordering::SeqCst)
+    }
+
+    /// Make the rooms agree with the Bridge's lock: `read` is called under a mutex of its own, so
+    /// of two racing callers the later one applies what it reads last (a lock and an unlock that
+    /// overtake each other can't leave the rooms with the stale one). Returns the state applied.
+    pub fn sync_emergency(&self, read: impl Fn() -> bool) -> bool {
+        let _one = self
+            .emergency_sync
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let locked = read();
+        if locked != self.emergency() {
+            if locked {
+                self.on_emergency_lock();
+            } else {
+                self.on_emergency_cleared();
+            }
+        }
+        locked
     }
 
     /// The emergency lock was lifted on the PC.

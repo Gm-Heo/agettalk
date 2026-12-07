@@ -94,13 +94,16 @@ impl DeliveryState {
 pub enum EndReason {
     /// The child ended by itself.
     Exited,
-    /// Ended by the Bridge: `room.stop`, or its profile changed (S6 required (a)).
+    /// Ended by the Bridge: `room.stop`, a revoked starter.
     Killed,
     /// The Bridge is shutting down.
     BridgeRestart,
     /// Nobody took the room's events for [`super::CONSUMER_STALL`]: the process was ended
     /// rather than block the room (and its persistent events) forever.
     ConsumerStalled,
+    /// The profile changed or no longer matches (disabled, updated, reapproved, marked
+    /// `needs_reapproval`): design §6.2 `identity`.
+    Identity,
 }
 
 impl EndReason {
@@ -110,6 +113,7 @@ impl EndReason {
             EndReason::Killed => "killed",
             EndReason::BridgeRestart => "bridge_restart",
             EndReason::ConsumerStalled => "consumer_stalled",
+            EndReason::Identity => "identity",
         }
     }
 }

@@ -1366,6 +1366,8 @@ impl Live {
         // AI rooms deleted since (also on the PC): their process ends, they leave the table.
         if let Some(ai) = self.ai.get() {
             ai.reconcile(self);
+            // The Bridge's lock and the rooms' flag agree again, whatever raced (bridge.rs).
+            ai.rooms.sync_emergency(|| self.backend.emergency_locked());
         }
     }
 

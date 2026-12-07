@@ -760,9 +760,12 @@ async fn sec_authz_04_lease_expiry_and_disconnect_grace() {
     let r = rig(Readiness::UserConfirm);
     let l = live(&r, "r", "a").await;
     l.h.send_key("a", "y").unwrap();
+    // The write is done before the clock jumps (a jump over a write in flight locks input).
+    eventually(|| l.term.written.lock().unwrap().len() == 1).await;
     r.clock.advance(Duration::from_secs(100));
     // Renewed by a resize.
     l.h.resize("a", 50, 120).unwrap();
+    eventually(|| r.launch.last().resizes.lock().unwrap().as_slice() == [(50, 120)]).await;
     r.clock.advance(Duration::from_secs(119));
     assert_eq!(l.h.lease_holder().as_deref(), Some("a"));
     r.clock.advance(Duration::from_secs(1));
@@ -1070,7 +1073,7 @@ async fn a_profile_change_ends_its_sessions() {
             room_id: "r".into(),
             generation: 1,
             exit_code: None,
-            reason: EndReason::Killed
+            reason: EndReason::Identity
         }
     );
     assert_eq!(l.term.kills(), 1);
