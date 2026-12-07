@@ -202,3 +202,68 @@ macOS·Linux 개발(S0–S11)과 검토 수정을 모두 커밋한 뒤 한 번 �
 - Linux는 Docker 컨테이너에서만 시험했다. systemd로 실제 실행, 재부팅, 실제 PC, 휴대폰 페어링, ARM Linux는 미검증이다(`docs/LINUX-ko.md` 확인 목록).
 - 전원 차단 시험, 실제 SSH·DB 서버, iOS 컴파일, 실기기, 서명·배포는 하지 않았다.
 - `SKIPPED`와 `ignored`는 통과가 아니다.
+
+## AI CLI 방 (S6–S12), 실행일 2026-12-08, HEAD 9cf3959
+
+Windows 11에서 별도 target(`target-s12`)으로 전체 시험을 **정확히 1회**(`--no-fail-fast`) 실행한 확정 결과다. 실제 Bridge와 GUI는 직접 실행하지 않았고, 시험 하니스가 띄우는 것만 있었다. **Linux 결과는 아래 표에 추가 예정**이다(별도 에이전트가 같은 HEAD로 실행 중이며 이 절에서는 비워 둔다).
+
+### 이전 실행(2026-12-07, HEAD 1efadbf)의 이력
+
+이전 실행에서는 4건이 실패했고, 그 뒤 제품 코드는 바꾸지 않고 시험 쪽만 고쳤다(커밋 9cf3959). 당시 실패와 원인은 다음과 같다.
+
+1. `bridge::tests::a_newer_record_while_running_stops_all_saving` — 정리 단계에서 시험용 폴더가 "다른 프로세스가 사용 중"(os error 32)으로 남아 `unwrap_err()`가 `Ok`를 받음.
+2. `exit_tests::nothing_else_ends_the_process` — 소스 검사 시험의 허용 목록이 새 AI 방 시험 코드의 `exit` 메서드 정의를 몰랐음.
+3. `sec_proto_ws_validation_and_dedupe` — AI 방 기능 이후 `message.send`의 오류 코드가 바뀌었는데 시험 기대가 갱신되지 않음.
+4. `no_fixture_uses_the_temp_directory_or_the_old_default` — 소스 검사 시험이 `launch.rs`의 `temp_dir()` 사용에 걸림.
+
+같은 커밋에서 폴더 라벨 검토 지적(expectedDigest, 중복, 롤백 기록 설명)도 반영했고, 롤백 기록 칸은 선택 사항임을 설명에 적었다. 이번 확정 실행에서는 위 4건이 모두 통과했다.
+
+### 명령과 결과
+
+| 항목 | 명령 | 결과 |
+|---|---|---|
+| 픽스처 빌드 | `cargo build -p bridge-pty --bin agettalk-pty-fixture` | 성공 |
+| Windows Rust 전체 시험 | `cargo test --workspace --locked --offline --no-fail-fast -j 4` (1회, 로그 `.work/tmp/s12-final-win.log`) | **2010 passed / 0 failed / 13 ignored** (doc 시험 포함) |
+| clippy | `cargo clippy --workspace --all-targets --locked --offline -j 4 -- -D warnings` | 통과 |
+| 형식 | `cargo fmt --check` | 통과 |
+| 의존성 취약점 | `cargo audit --no-fetch` | 취약점 0건, 허용된 경고 5건(unmaintained 4: chrono, zbus_names, zvariant, zvariant_derive / yanked 1: pin-project-lite). PC에 받아 둔 정보(1596건) 기준 |
+| 릴리스 확인 | `cargo check --release -p bridge-daemon` | 통과 |
+| 출시 의존성 | `cargo tree -p bridge-daemon -e normal,build,features` | `test-hooks`가 한 건도 나타나지 않음(0건) |
+| Flutter | `flutter analyze` / `flutter test` (전체 1회) | No issues / **586 passed**, 실패 0 |
+| Android 단위 시험 | `./gradlew --offline --no-daemon :app:testDebugUnitTest` | BUILD SUCCESSFUL. 단, 이번 호출에서 `:app:testDebugUnitTest`는 **UP-TO-DATE**(입력이 같아 다시 실행하지 않음)였고, 보고된 결과는 직전 실행(2026-12-07 23:44)의 XML이다: 13개 묶음 161 tests / 0 failures / 0 errors / 12 skipped(`BridgeInteropTest`) |
+| Linux | 아래 표에 추가 예정 | |
+
+### 크레이트별 집계 (passed / failed / ignored, doc 시험 포함)
+
+| 크레이트 | passed | failed | ignored |
+|---|---|---|---|
+| admin-view | 88 | 0 | 0 |
+| agettalk-desktop | 62 | 0 | 0 |
+| bridge-admin (lib 227, alloc 16, frames 31, locked_versions 3, protocol 136, doc 96) | 509 | 0 | 6 |
+| bridge-admin-cli (lib 19, pipe 1) | 20 | 0 | 0 |
+| bridge-daemon (lib 400, bin 50, log_filter 2, recover_cli 2, rooms_live 10, security 61, doc 11) | 536 | 0 | 1 |
+| bridge-os (lib 5, exe_identity 12) | 17 | 0 | 0 |
+| bridge-protocol | 29 | 0 | 0 |
+| bridge-pty (lib 61, pty_session 16) | 77 | 0 | 0 |
+| bridge-remote | 118 | 0 | 1 |
+| bridge-rooms | 154 | 0 | 0 |
+| bridge-security (lib 99, doc 5) | 104 | 0 | 1 |
+| bridge-storage | 296 | 0 | 4 |
+| **합계** | **2010** | **0** | **13** |
+
+`ignored` 13개는 통과로 세지 않는다. 이전 기록과 같은 시험들이다.
+
+### 실패한 시험
+
+없음. 이번 실행에서 실패한 시험은 없었고, 실패 시험의 단독 재실행도 하지 않았다.
+
+### 이번에 검증하지 않은 것
+
+- **Linux는 이 절에서 비워 둔다.** 같은 HEAD의 Linux 결과는 아래 표에 추가 예정이다.
+- **macOS와 Swift는 실행하지 않았다.**
+- iPhone, Duo 등 실기기는 시험하지 않았다.
+- 실제 외부망(인터넷)을 통한 접속(C6/G4)은 실행하지 않았다.
+- Windows 설치 파일은 다시 만들지 않았다.
+- Android `BridgeInteropTest` 12개는 실제 Bridge 실행 파일 경로를 주어야 켜지는 선택 시험이라 **건너뛰었다**(통과 아님).
+- Android 단위 시험은 이번 호출에서 다시 실행되지 않고 직전 결과가 재사용되었다(위 표 참고). Android 소스는 직전 실행 이후 바뀌지 않았으나 이번에 새로 실행한 것은 아니다.
+- `SKIPPED`와 `ignored`는 통과가 아니다.
