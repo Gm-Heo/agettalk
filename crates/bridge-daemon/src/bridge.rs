@@ -42,6 +42,15 @@ use crate::saves::{
 use crate::server::{ListenerKind, ListenerLimits, ListenerStop, serve};
 use crate::state::BridgeState;
 
+/// Device certificate renewal (PROTOCOL.md §1.3) on these operations.
+pub(crate) mod ai_admin;
+pub(crate) mod key_ops;
+pub(crate) mod pc_admin;
+
+/// The MCP registration commands' store and static tokens (P3e2).
+mod mcp_reg_env;
+mod renew_ops;
+
 /// How long pairing requests in progress get to finish after a session ends normally.
 const PAIRING_DRAIN: Duration = Duration::from_secs(2);
 /// How long a new pairing start waits for the previous listener to free its port. Longer than
@@ -591,6 +600,12 @@ pub struct PreparedBridge {
     /// For `history.db` (S7): the key the store gave out and the checkpoint it holds.
     history_key: bridge_storage::history::HistoryKey,
     history_checkpoint: Option<bridge_storage::history::HistoryCheckpoint>,
+    /// When each device was last seen (J1), as the store holds it.
+    last_seen: bridge_storage::retention::LastSeen,
+    /// The announced next server key (SEC-KEY-04), as the store holds it.
+    pending_server_key: Option<bridge_storage::PendingServerKey>,
+    /// The retention periods (H4), as the store holds them.
+    retention: bridge_storage::retention::Retention,
     state: Arc<BridgeState>,
     saves: Arc<Saves>,
     first_run: bool,
@@ -681,6 +696,12 @@ struct Ops {
     pairing_port: u16,
     /// Orders the writes of network settings and device permissions. Held across the write.
     settings_writes: tokio::sync::Mutex<()>,
+    /// What the PC's admin screens read besides devices and rooms (J1): see `pc_admin.rs`.
+    pc: pc_admin::PcAdmin,
+    /// The server key and the Device CA (SEC-KEY-*): see `key_ops.rs`.
+    keys: key_ops::KeyBook,
+    /// The AI talk group's root folder and icons (G5): see `ai_admin.rs`.
+    ai: ai_admin::AiAdmin,
     /// Ends once every service connection, WebSockets included, has given back its slot.
     #[cfg(feature = "test-hooks")]
     service_task: tokio::task::JoinHandle<()>,
@@ -1344,6 +1365,25 @@ impl Ops {
         }
     }
 
+    /// The internal `AiRootChanged` notification (G5: the PC owner saved another root folder,
+    /// `AiSettingsChange::root_changed`). Every running lane of the AI talk group ends with
+    /// `ai.root_changed`; nothing starts again by itself (G7).
+    /// Returns how many lanes were running and ended.
+    pub(crate) fn ai_root_changed(&self) -> usize {
+        self.state
+            .live
+            .get()
+            .map_or(0, |live| live.ai_root_changed())
+    }
+
+    /// How many AI talk group lanes run now (the root review's `runningLanes`).
+    pub(crate) fn ai_running_lanes(&self) -> usize {
+        self.state
+            .live
+            .get()
+            .map_or(0, |live| live.ai_running_lanes())
+    }
+
     /// An AI room's identity check found `reasons` (S6b): the profile needs the PC again, in
     /// memory at once, then saved with an `execIdentityMismatch` entry; its sessions end.
     async fn exec_room_mismatch(
@@ -1435,7 +1475,30 @@ impl Ops {
                 );
                 self.write(call).await
             }
+            // AI group agent metadata (G5): digest and state stay.
+            StoreOp::Agent {
+                id,
+                expected,
+                agent,
+            } => {
+                let call = self
+                    .store
+                    .set_exec_profile_agent(&id, expected, agent, note);
+                self.write(call).await
+            }
         };
+        // The store's cross-record checks (G5): another profile has the handle, or a `custom:`
+        // icon is not stored. Nothing was written; said as what it is.
+        match &result {
+            Err(StoreError::Refused("the agent handle is already in use")) => {
+                return Err(ChangeError::AlreadyExists);
+            }
+            Err(StoreError::Refused("no such agent icon")) => return Err(ChangeError::NotFound),
+            Err(StoreError::Refused("the agent metadata is malformed")) => {
+                return Err(ChangeError::InvalidProfile);
+            }
+            _ => {}
+        }
         let outcome = write.outcome.clone();
         let done = |protection_behind| {
             Ok(ExecDone::Changed {
@@ -1567,7 +1630,8 @@ impl Ops {
                     return Err(ChangeError::InvalidSetting);
                 }
             }
-            if settings.lan_access && self.state.is_emergency_locked() {
+            if (settings.lan_access || settings.external_access) && self.state.is_emergency_locked()
+            {
                 return Err(ChangeError::Locked);
             }
             match self.saves.admit(Work::Config) {
@@ -1584,16 +1648,20 @@ impl Ops {
                 let _permit = permit;
                 let _order = ops.settings_writes.lock().await;
                 // Again, right before the write: a lock that came after admission refuses it too.
-                if settings.lan_access && ops.state.is_emergency_locked() {
+                if (settings.lan_access || settings.external_access)
+                    && ops.state.is_emergency_locked()
+                {
                     return Err(ChangeError::Locked);
                 }
                 let detail = format!(
-                    "network lanAccess={} lanAddress={} servicePort={} pairingPort={} serverName={}",
+                    "network lanAccess={} lanAddress={} servicePort={} pairingPort={} serverName={} externalAccess={} externalHost={}",
                     if settings.lan_access { "on" } else { "off" },
                     settings.lan_address.as_deref().unwrap_or("-"),
                     settings.service_port,
                     settings.pairing_port,
                     if settings.server_name.is_some() { "custom" } else { "default" },
+                    if settings.external_access { "on" } else { "off" },
+                    settings.external_host.as_deref().unwrap_or("-"),
                 );
                 let note = bridge_storage::AuditNote {
                     at: OffsetDateTime::now_utc(),
@@ -1617,6 +1685,7 @@ impl Ops {
                 };
                 tracing::warn!(
                     lan_access = settings.lan_access,
+                    external_access = settings.external_access,
                     "network settings saved: they take effect when the Bridge starts the next time"
                 );
                 ops.network_info
@@ -1939,6 +2008,7 @@ impl Ops {
                 handshake_timeout: cfg.handshake_timeout,
                 request_timeout: Some(cfg.pairing_request_timeout),
                 sources: cfg.pairing_sources,
+                accept: cfg.accepted_sources(),
             },
             stop.clone(),
         );
@@ -2075,8 +2145,14 @@ impl Ops {
                     (false, true)
                 }
             };
-        let steps: [&dyn Fn(); 6] = [
+        let steps: [&dyn Fn(); 7] = [
             &|| self.hooks.sync(HookPoint::AfterDrain),
+            // The scheduler fires nothing more (P4b); before the AI rooms end below.
+            &|| {
+                if let Some(live) = self.state.live.get() {
+                    live.stop_scheduler();
+                }
+            },
             &|| self.network.cancel(),
             &|| self.saves.stop_connections(),
             &|| self.stop_pairing_now(),
@@ -2191,6 +2267,8 @@ impl Ops {
                 tracing::error!("the history worker died before it closed");
             }
         }
+        // Last-seen times and refusal audits still waiting (review B6).
+        self.flush_pc_admin().await;
         // The only way to an end that was not forced. Do not add a time limit here: this must
         // wait for the worker's thread, because whoever exits before that could still interrupt
         // SQLCipher, or a write by a read.
@@ -2418,6 +2496,146 @@ impl crate::rooms::live::Backend for LiveBackend {
             }
         })
     }
+
+    /// The AI talk group is wired over the store (`ai.group.v1`).
+    fn talk_store(&self) -> Option<Arc<dyn crate::rooms::talk::TalkStore>> {
+        Some(Arc::new(TalkBackend(self.0.clone())))
+    }
+}
+
+/// The AI talk group's store and root folder (G7, `rooms::talk::TalkStore`).
+struct TalkBackend(Weak<Ops>);
+
+impl TalkBackend {
+    fn fail(e: &StoreError) -> crate::rooms::talk::StoreFail {
+        match e {
+            StoreError::Refused(_) => crate::rooms::talk::StoreFail::Limit,
+            _ => crate::rooms::talk::StoreFail::Internal,
+        }
+    }
+}
+
+impl crate::rooms::talk::TalkStore for TalkBackend {
+    fn participants(
+        &self,
+    ) -> crate::rooms::live::BoxFut<
+        Result<Vec<bridge_storage::ai_group::ParticipantRecord>, crate::rooms::talk::StoreFail>,
+    > {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            let ops = ops.ok_or(crate::rooms::talk::StoreFail::Internal)?;
+            ops.store
+                .ai_participants()
+                .await
+                .map(|m| m.into_values().collect())
+                .map_err(|e| Self::fail(&e))
+        })
+    }
+
+    fn put_participant(
+        &self,
+        record: bridge_storage::ai_group::ParticipantRecord,
+        note: bridge_storage::AuditNote,
+    ) -> crate::rooms::live::BoxFut<Result<(), crate::rooms::talk::StoreFail>> {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            let ops = ops.ok_or(crate::rooms::talk::StoreFail::Internal)?;
+            let _permit = ops
+                .saves
+                .admit(Work::Remote)
+                .map_err(|_| crate::rooms::talk::StoreFail::Internal)?;
+            match ops.write(ops.store.put_ai_participant(record, note)).await {
+                Ok(()) | Err(StoreError::AnchorBehind(_)) => Ok(()),
+                Err(e) => Err(Self::fail(&e)),
+            }
+        })
+    }
+
+    fn remove_participant(
+        &self,
+        row_id: String,
+        note: bridge_storage::AuditNote,
+    ) -> crate::rooms::live::BoxFut<Result<(), crate::rooms::talk::StoreFail>> {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            let ops = ops.ok_or(crate::rooms::talk::StoreFail::Internal)?;
+            let _permit = ops
+                .saves
+                .admit(Work::Remote)
+                .map_err(|_| crate::rooms::talk::StoreFail::Internal)?;
+            match ops
+                .write(ops.store.remove_ai_participant(&row_id, note))
+                .await
+            {
+                Ok(()) | Err(StoreError::AnchorBehind(_)) => Ok(()),
+                Err(StoreError::Refused(_)) => Err(crate::rooms::talk::StoreFail::NotFound),
+                Err(e) => Err(Self::fail(&e)),
+            }
+        })
+    }
+
+    fn settings(
+        &self,
+    ) -> crate::rooms::live::BoxFut<
+        Result<Option<bridge_storage::ai_group::AiSettings>, crate::rooms::talk::StoreFail>,
+    > {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            let ops = ops.ok_or(crate::rooms::talk::StoreFail::Internal)?;
+            ops.store.ai_settings().await.map_err(|e| Self::fail(&e))
+        })
+    }
+
+    fn icon(
+        &self,
+        id: String,
+    ) -> crate::rooms::live::BoxFut<Result<Option<Vec<u8>>, crate::rooms::talk::StoreFail>> {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            let ops = ops.ok_or(crate::rooms::talk::StoreFail::Internal)?;
+            ops.store.agent_icon(&id).await.map_err(|e| Self::fail(&e))
+        })
+    }
+
+    fn list_projects(
+        &self,
+        root: &bridge_storage::ai_group::AiSettings,
+    ) -> Result<crate::rooms::talk::Projects, String> {
+        let ctx = self.root_context()?;
+        crate::rooms::talk::chat_root_projects(root, &ctx)
+    }
+
+    fn resolve_cwd(
+        &self,
+        root: &bridge_storage::ai_group::AiSettings,
+        project: Option<&str>,
+    ) -> Result<String, String> {
+        let ctx = self.root_context()?;
+        crate::rooms::talk::chat_root_cwd(root, &ctx, project)
+    }
+
+    fn resolve_lane_cwd(
+        &self,
+        root: &bridge_storage::ai_group::AiSettings,
+        project: Option<&str>,
+    ) -> Result<crate::rooms::talk::ResolvedCwd, String> {
+        let ctx = self.root_context()?;
+        crate::rooms::talk::chat_root_resolve(root, &ctx, project)
+    }
+}
+
+impl TalkBackend {
+    /// The same forbidden places the PC's root check uses (G5 `ai_admin::root_context`). Read
+    /// for each call (blocking: called off the runtime's workers). Unknown: `root_forbidden`
+    /// (fail closed).
+    fn root_context(&self) -> Result<bridge_os::chat_root::RootContext, String> {
+        let ops = self
+            .0
+            .upgrade()
+            .ok_or_else(|| "root_forbidden".to_owned())?;
+        ai_admin::root_context(ops.state.config.data_dir.clone())
+            .map_err(|_| "root_forbidden".to_owned())
+    }
 }
 
 /// Start `fut` now, and run it to completion even if the returned future is dropped. A panic
@@ -2527,7 +2745,13 @@ impl Bridge {
         match running {
             crate::config::NetworkStatus::Lan(ip) => tracing::warn!(
                 %ip,
-                "SAME-NETWORK ACCESS IS ON: phones on this PC's network can connect (internet access stays refused)"
+                "SAME-NETWORK ACCESS IS ON: phones on this PC's network can connect (internet access is off)"
+            ),
+            crate::config::NetworkStatus::External => tracing::warn!(
+                host = %config.advertised_host,
+                service = %config.service_addr,
+                pairing = %config.pairing_addr,
+                "INTERNET ACCESS IS ON (owner's switch): listening on every address of this PC and accepting public source addresses. Pairing still needs the owner's approval on this PC and every connection needs mTLS; port forwarding on the router is the owner's own action"
             ),
             crate::config::NetworkStatus::AddressMissing(ip) => tracing::warn!(
                 %ip,
@@ -2562,12 +2786,16 @@ impl Bridge {
                 .with_exec_profiles(loaded.exec_profiles);
         let rooms = Arc::new(crate::rooms::Rooms::new(rooms));
         let (saves, registry, conns) = Saves::new(loaded.devices, loaded.emergency_locked, start);
+        saves.restore_cert_grace(loaded.cert_grace);
         let state = Arc::new(BridgeState::new(config.clone(), identity, registry, conns));
         Ok(PreparedBridge {
             config,
             store,
             history_key: loaded.history_key,
             history_checkpoint: loaded.history_checkpoint,
+            last_seen: loaded.last_seen,
+            retention: loaded.retention,
+            pending_server_key: loaded.pending_server_key,
             state,
             saves,
             first_run: loaded.first_run,
@@ -2612,6 +2840,9 @@ impl PreparedBridge {
             store,
             history_key,
             history_checkpoint,
+            last_seen,
+            retention,
+            pending_server_key,
             mut state,
             saves,
             first_run,
@@ -2685,6 +2916,7 @@ impl PreparedBridge {
                 handshake_timeout: config.handshake_timeout,
                 request_timeout: None,
                 sources: config.service_sources,
+                accept: config.accepted_sources(),
             },
             ListenerStop::new(network.clone()),
         ));
@@ -2712,6 +2944,9 @@ impl PreparedBridge {
             network_info: Mutex::new(network_info),
             pairing_port: config.pairing_addr.port(),
             settings_writes: tokio::sync::Mutex::new(()),
+            pc: pc_admin::PcAdmin::new(last_seen, retention),
+            keys: key_ops::KeyBook::new(pending_server_key),
+            ai: ai_admin::AiAdmin::new(),
             service_addr,
             first_run,
             network,
@@ -2740,6 +2975,10 @@ impl PreparedBridge {
             host_keys,
         );
         let _ = ops.state.live.set(live.clone());
+        let _ = ops.state.renew.set(renew_ops::OpsRenewer::new(&ops));
+        let _ = ops.state.key_acks.set(key_ops::OpsKeyAcks::new(&ops));
+        ops.publish_key_notice();
+        ops.spawn_pc_admin();
         // AI rooms (S6b): stored ones come back `interrupted`, none starts by itself. After the
         // line above, so that a lock or revocation from now on reaches them through the hooks;
         // a lock from before is read by `enable_ai` itself.
@@ -2753,9 +2992,79 @@ impl PreparedBridge {
             log,
         )
         .await;
-        Ok(BridgeHandle { ops, owner: true })
+        let handle = BridgeHandle { ops, owner: true };
+        // G5's root-change hook (G7): the AI talk group's lanes. After `enable_ai`, so that a
+        // root change from now on ends them; before it nothing could run a lane.
+        let hook = Arc::new(LaneRootHook(Arc::downgrade(&handle.ops)));
+        if !handle.set_ai_root_hook(hook) {
+            tracing::error!("the AI root hook was already registered");
+        }
+        // The orchestrator and MCP wiring (P3e2). Inert while every build gate is off (this
+        // build): the switches and the port are not even read, no listener is bound, no token is
+        // issued, and the task store below is never used (`enable_orchestration` builds no
+        // orchestrator unless `delegation_read` or `scheduler` is in effect).
+        // The profiles' stored `mcp` permission (approved profiles only). Read only when a lane
+        // starts with MCP in effect or by the orchestrator, so inert while the gates are off.
+        let mut startup = crate::rooms::live::ai_rooms::OrchStartup {
+            profiles: Some(Arc::new(
+                crate::rooms::ai::mcp_profiles::ExecMcpProfiles::new(&handle.ops.rooms),
+            )),
+            ..Default::default()
+        };
+        // The orchestrator's tasks in `history.db` plus the store's standing approvals and
+        // schedules (P3b adapter). No history (it could not be opened): no task store, so no
+        // orchestrator (fail closed). Building it reads nothing.
+        if let Some(history) = handle.ops.history.get().cloned() {
+            // The scheduler's records (store, rollback-protected cursor) and the occurrence
+            // claim (history). Used only when `scheduler` is in effect (never in this build).
+            startup.sched_store = Some(Arc::new(crate::sched::ports::StorageSched {
+                store: handle.ops.store.clone(),
+                history: history.clone(),
+            }));
+            startup.task_store = Some(Arc::new(crate::orch::store_impl::StorageTaskStore::new(
+                history,
+                Arc::new(handle.ops.store.clone()),
+                Arc::new(bridge_rooms::clock::SystemClock),
+            )));
+        }
+        if crate::mcp::gate::any_build_gate_on() {
+            if let Ok(Some(f)) = handle.ops.store.ai_features().await {
+                startup.toggles = crate::mcp::gate::toggles_from(&f.owner_toggles);
+            }
+            if let Ok(Some(m)) = handle.ops.store.mcp_settings().await {
+                startup.mcp_port = Some(m.port);
+            }
+        }
+        live.enable_orchestration(startup).await;
+        Ok(handle)
     }
 }
+
+/// G5's [`ai_admin::AiRootHook`] over the AI talk group's lanes (G7): counts the running lanes
+/// for the owner's review, ends them all when the root changed (`session.ended{root_changed}`).
+struct LaneRootHook(Weak<Ops>);
+
+impl ai_admin::AiRootHook for LaneRootHook {
+    fn running_lanes(&self) -> usize {
+        self.0.upgrade().map_or(0, |ops| ops.ai_running_lanes())
+    }
+
+    fn root_changed(&self, change: ai_admin::AiRootChanged) -> usize {
+        let n = self.0.upgrade().map_or(0, |ops| ops.ai_root_changed());
+        tracing::info!(
+            revision = change.revision,
+            lanes = n,
+            "AI root changed; lanes ended"
+        );
+        n
+    }
+}
+
+/// What [`BridgeHandle::schedule_env`] returns: the schedule store and the scheduler, if built.
+type ScheduleEnv = (
+    Arc<dyn crate::sched::ports::SchedStore>,
+    Option<Arc<crate::sched::Scheduler>>,
+);
 
 impl BridgeHandle {
     /// Internal state, for tests only. Even this cannot change devices or the lock.
@@ -2846,6 +3155,99 @@ impl BridgeHandle {
         self.ops.state.conns.connections_by_device()
     }
 
+    /// When `device` was last seen connected (J1), unix seconds: noted every 30 s while it has a
+    /// connection, kept across restarts. `None`: not recorded.
+    pub fn last_seen(&self, device: &str) -> Option<i64> {
+        self.ops.pc.last_seen(device)
+    }
+
+    /// The newest refused connections, newest first, and the count per reason (J2).
+    pub(crate) fn connection_refusals(&self) -> (Vec<crate::refusals::RefusedEntry>, [u64; 5]) {
+        self.ops.state.refusals.recent()
+    }
+
+    /// Every AI room for the PC (J3, B5). `None`: this Bridge runs no AI rooms.
+    pub(crate) fn ai_activity(&self) -> Option<Vec<crate::rooms::live::ai_rooms::AiActivity>> {
+        let live = self.ops.state.live.get()?;
+        Some(live.ai.get()?.activity(live))
+    }
+
+    /// End every AI CLI process (J4): see `Ops::cli_end_all`.
+    pub(crate) fn cli_end_all(
+        &self,
+    ) -> impl Future<Output = Result<pc_admin::CliEnded, crate::rooms::ChangeError>> + Send + use<>
+    {
+        self.ops.cli_end_all()
+    }
+
+    /// The retention periods in effect (H4).
+    pub fn retention(&self) -> bridge_storage::retention::Retention {
+        self.ops.pc.retention()
+    }
+
+    /// Save the retention periods (H4): see `Ops::retention_set`.
+    pub fn retention_set(
+        &self,
+        r: bridge_storage::retention::Retention,
+    ) -> impl Future<Output = Result<bool, crate::rooms::ChangeError>> + Send + use<> {
+        self.ops.retention_set(r)
+    }
+
+    /// Delete one AI room's history on the PC (H4): see `Ops::pc_history_clear`.
+    pub(crate) fn pc_history_clear(
+        &self,
+        room_id: String,
+    ) -> impl Future<Output = Result<bool, pc_admin::PcHistoryError>> + Send + use<> {
+        self.ops.pc_history_clear(room_id)
+    }
+
+    /// The server key, its certificate and an announced next key (SEC-KEY-*), from memory.
+    pub(crate) fn keys_info(&self) -> key_ops::KeysInfo {
+        self.ops.keys_info()
+    }
+
+    /// A new server certificate for the same key (SEC-KEY-02): see `Ops::server_cert_renew`.
+    pub(crate) fn server_cert_renew(
+        &self,
+    ) -> impl Future<Output = Result<(OffsetDateTime, bool), crate::rooms::ChangeError>> + Send + use<>
+    {
+        self.ops.server_cert_renew()
+    }
+
+    /// Announce a next server key (SEC-KEY-04): see `Ops::server_key_prepare`.
+    pub(crate) fn server_key_prepare(
+        &self,
+    ) -> impl Future<Output = Result<(key_ops::NextInfo, bool), crate::rooms::ChangeError>> + Send + use<>
+    {
+        self.ops.server_key_prepare()
+    }
+
+    /// Drop the announced next server key: see `Ops::server_key_cancel`.
+    pub(crate) fn server_key_cancel(
+        &self,
+    ) -> impl Future<Output = Result<(String, bool), crate::rooms::ChangeError>> + Send + use<>
+    {
+        self.ops.server_key_cancel()
+    }
+
+    /// Switch to the announced server key (SEC-KEY-05): see `Ops::server_key_activate`.
+    pub(crate) fn server_key_activate(
+        &self,
+        fingerprint: String,
+    ) -> impl Future<Output = Result<key_ops::KeysReplaced, crate::rooms::ChangeError>> + Send + use<>
+    {
+        self.ops.server_key_activate(fingerprint)
+    }
+
+    /// The CA-lost procedure (SEC-KEY-07): see `Ops::device_ca_reset`. Destructive: every device
+    /// is revoked.
+    pub(crate) fn device_ca_reset(
+        &self,
+    ) -> impl Future<Output = Result<key_ops::KeysReplaced, crate::rooms::ChangeError>> + Send + use<>
+    {
+        self.ops.device_ca_reset()
+    }
+
     pub fn bridge_id(&self) -> &str {
         &self.ops.state.identity.bridge_id
     }
@@ -2867,6 +3269,12 @@ impl BridgeHandle {
 
     pub fn is_emergency_locked(&self) -> bool {
         self.ops.state.is_emergency_locked()
+    }
+
+    /// A `Work::Config` admission for a change run on its own task outside this module (the
+    /// admin pipe's CLI registration writes, `admin/mcp_reg.rs`): held until it ends.
+    pub(crate) fn admit_config_change(&self) -> Result<Permit, crate::rooms::ChangeError> {
+        pc_admin::admitted(&self.ops, Work::Config)
     }
 
     /// What to show the owner. `epoch` goes back into [`Self::emergency_unlock`].
@@ -3355,6 +3763,47 @@ impl BridgeHandle {
         &self.ops.rooms
     }
 
+    /// What the PC's MCP registration commands use (P3g2): the store's orchestration records,
+    /// the static tokens of the MCP endpoint's shared registry, the data directory, the owner's
+    /// home folder and the build gates. `None` before the orchestration wiring exists (no AI
+    /// group store) or without a data directory: every such command is then `internal`.
+    pub(crate) fn mcp_reg_env(&self) -> Option<crate::admin::mcp_reg::McpRegEnv> {
+        let wire = self.ops.state.live.get()?.orch_wire()?;
+        let data_dir = self.ops.state.config.data_dir.clone()?;
+        Some(crate::admin::mcp_reg::McpRegEnv {
+            store: Arc::new(mcp_reg_env::OpsMcpRegStore {
+                ops: Arc::downgrade(&self.ops),
+            }),
+            tokens: Arc::new(mcp_reg_env::RegistryStaticTokens {
+                registry: wire.registry.clone(),
+            }),
+            data_dir,
+            home: crate::admin::mcp_reg::default_home(),
+            build: bridge_rooms::features::build_enabled,
+        })
+    }
+
+    /// What the PC's schedule commands use (P4e, `admin/schedule.rs`): the schedule records
+    /// (store and history, as the scheduler has them) and the scheduler if one was built (the
+    /// `scheduler` feature was in effect at the start; never in this build). `None`: no history
+    /// (it could not be opened), so no schedule store.
+    pub(crate) fn schedule_env(&self) -> Option<ScheduleEnv> {
+        let history = self.ops.history.get()?.clone();
+        let store: Arc<dyn crate::sched::ports::SchedStore> =
+            Arc::new(crate::sched::ports::StorageSched {
+                store: self.ops.store.clone(),
+                history,
+            });
+        let scheduler = self
+            .ops
+            .state
+            .live
+            .get()
+            .and_then(|l| l.orch_wire())
+            .and_then(|w| w.scheduler());
+        Some((store, scheduler))
+    }
+
     /// The persistent host-key trust store for the SSH adapter (S5-2). An unknown key is kept as
     /// pending, in memory at once and on disk in a save of its own; only the PC owner trusts it.
     pub fn host_key_store(&self) -> Arc<dyn bridge_remote::hostkey::HostKeyStore> {
@@ -3605,6 +4054,9 @@ impl Drop for BridgeHandle {
         self.ops.network.cancel();
         self.ops.saves.stop_connections();
         self.ops.rooms.shutdown_sessions();
+        if let Some(live) = self.ops.state.live.get() {
+            live.stop_scheduler();
+        }
         if let Some(ai) = self.ops.ai() {
             ai.rooms.on_bridge_shutdown();
         }
@@ -5757,10 +6209,21 @@ pub(crate) mod tests {
                 let session = h.active_pairing().unwrap();
                 h.cancel_pairing(session).unwrap();
             } else {
-                // Until the session is locked out.
+                // Wrong tokens are only refused (SEC-DOS-04); replays of the token lock the
+                // session out.
                 for _ in 0..10 {
                     let wrong = h.ops.pairing.status(&phone.id, "wrong-token", now);
                     assert!(wrong.is_err());
+                }
+                let replay = bridge_protocol::pairing::CsrRequest {
+                    pairing_token: phone.token.clone(),
+                    csr_der: "AA".into(),
+                    device_name: "phone".into(),
+                    platform: "android".into(),
+                    client_commitment: "A".repeat(43),
+                };
+                for _ in 0..10 {
+                    assert!(h.ops.pairing.submit_csr(&replay, now).is_err());
                 }
             }
         }
@@ -7638,6 +8101,8 @@ pub(crate) mod tests {
             lan_address: None,
             service_port: port,
             pairing_port: other(28444),
+            external_access: false,
+            external_host: None,
         };
         let h = Bridge::start(dir.config()).await.unwrap();
         within(h.network_set(saved.clone())).await.unwrap();

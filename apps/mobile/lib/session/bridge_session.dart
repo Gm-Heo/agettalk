@@ -18,26 +18,109 @@ import '../protocol/server_events.dart';
 import '../security/bridge_credential_store.dart';
 import '../security/pinned_tls_connector.dart';
 import '../security/security_exception.dart';
+import '../security/server_key_pins.dart';
 
 /// 연결 하나를 연다. 실기기에서는 [CredentialConnector], 시험·개발 모드에서는 가짜.
 abstract interface class BridgeConnector {
   Future<PinnedConnection> open();
 }
 
+/// 연결이 서버 키 인계(PROTOCOL.md §1.4)를 다룰 수 있으면 구현한다.
+abstract interface class ServerKeyHandover {
+  /// hello 를 받은 뒤 한 번. 알린 다음 키를 보관했으면 그 fingerprint(→ `server.keyAck`),
+  /// 아니면 null. 실패해도 연결은 그대로다(다음 pin 만 보관하지 않는다).
+  Future<String?> onHello(HelloPayload hello);
+}
+
 /// 저장된 등록으로 하드웨어 키 mTLS 연결을 연다 (Android, ADR-0005).
-class CredentialConnector implements BridgeConnector {
-  CredentialConnector(this.credential, {PinnedTlsConnector? tls})
-    : _tls = tls ?? HardwareKeyMtlsConnector.instance;
+///
+/// 서버 키 인계(PROTOCOL.md §1.4): 지금 pin 이 맞지 않고(`pin.mismatch`) Bridge 가 전에 알린 다음
+/// pin 이 기한 전이면, 그 pin 으로 한 번 더 연결한다. 그 연결이 되면 다음 pin 이 기록의 pin 이
+/// 된다. 알리지 않은 키는 어떤 경우에도 받지 않는다(fail closed).
+class CredentialConnector implements BridgeConnector, ServerKeyHandover {
+  CredentialConnector(
+    this.credential, {
+    PinnedTlsConnector? tls,
+    ServerKeyPins? pins,
+    DateTime Function()? clock,
+  }) : _tls = tls ?? HardwareKeyMtlsConnector.instance,
+       _pins = pins ?? const NativeServerKeyPins(),
+       _clock = clock ?? DateTime.now,
+       _pin = credential.serverKeyFingerprint,
+       _next = credential.nextPin,
+       _nextUntil = credential.nextPinUntil;
 
   final BridgeCredential credential;
   final PinnedTlsConnector _tls;
+  final ServerKeyPins _pins;
+  final DateTime Function() _clock;
+  String _pin;
+  String? _next;
+  DateTime? _nextUntil;
 
-  @override
-  Future<PinnedConnection> open() => _tls.connectService(
+  /// 지금 쓰는 pin (인계 뒤에는 새 pin).
+  String get pin => _pin;
+
+  /// 보관한 다음 pin (없으면 null).
+  String? get nextPin => _next;
+
+  Future<PinnedConnection> _connect(String pin) => _tls.connectService(
     endpoint: credential.serviceEndpoint,
-    serverKeyFingerprint: credential.serverKeyFingerprint,
+    serverKeyFingerprint: pin,
     deviceKeyAlias: credential.keyAlias,
   );
+
+  @override
+  Future<PinnedConnection> open() async {
+    try {
+      return await _connect(_pin);
+    } on BridgeSecurityException catch (e) {
+      final next = _next;
+      final until = _nextUntil;
+      if (e.code != SecurityErrorCodes.pinMismatch ||
+          next == null ||
+          until == null ||
+          !_clock().toUtc().isBefore(until)) {
+        rethrow;
+      }
+      final conn = await _connect(next);
+      try {
+        await _pins.promote(credential.bridgeId, next);
+      } on BridgeSecurityException {
+        // 연결은 새 키로 됐다. 다음 시작에서도 기한 전이면 같은 길로 다시 된다.
+      }
+      _pin = next;
+      _next = null;
+      _nextUntil = null;
+      return conn;
+    }
+  }
+
+  @override
+  Future<String?> onHello(HelloPayload hello) async {
+    final announced = hello.serverKeyNext;
+    if (announced == null) {
+      // 알림이 없어졌다(취소 또는 기한 지남): 보관한 다음 pin 을 버린다.
+      if (_next != null) {
+        _next = null;
+        _nextUntil = null;
+        try {
+          await _pins.clearNext(credential.bridgeId);
+        } on BridgeSecurityException {
+          // 다음 시작의 hello 에서 다시 지운다.
+        }
+      }
+      return null;
+    }
+    try {
+      final pinned = await _pins.pinNext(credential.bridgeId, announced);
+      _next = pinned.pin;
+      _nextUntil = pinned.until;
+      return pinned.pin;
+    } on BridgeSecurityException {
+      return null;
+    }
+  }
 }
 
 /// 세션이 끝난 이유. [code] 는 고정 문자열이다.

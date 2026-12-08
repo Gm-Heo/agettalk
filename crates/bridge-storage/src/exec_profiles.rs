@@ -47,7 +47,7 @@ const MAX_ENV_VALUE: usize = 4096;
 const MAX_REASONS: usize = 16;
 
 /// Fixed-size bytes as lowercase hex (one form only, so one record has one encoding).
-mod hex_bytes {
+pub(crate) mod hex_bytes {
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
     pub fn serialize<S: Serializer, const N: usize>(v: &[u8; N], s: S) -> Result<S::Ok, S::Error> {
@@ -62,7 +62,7 @@ mod hex_bytes {
     }
 }
 
-fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+pub(crate) fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     let b = s.as_bytes();
     if b.len() != 2 * N {
         return None;
@@ -101,6 +101,151 @@ fn non_empty_labels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String
         ));
     }
     Ok(v)
+}
+
+/// An optional text field that, when present, holds a value: `null` is not a second form of
+/// "none" (the field is left out instead).
+fn some_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+/// An optional list that, when present, is a list (never `null`).
+fn some_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(d).map(Some)
+}
+
+fn generic() -> String {
+    crate::ai_group::ADAPTER_GENERIC.to_owned()
+}
+
+fn is_generic(s: &str) -> bool {
+    s == crate::ai_group::ADAPTER_GENERIC
+}
+
+fn choices() -> String {
+    crate::ai_group::CWD_POLICY_CHOICES.to_owned()
+}
+
+fn is_choices(s: &str) -> bool {
+    s == crate::ai_group::CWD_POLICY_CHOICES
+}
+
+/// `adapter_kind` is left out when it is `generic`: written, it is another kind.
+fn not_generic<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    if is_generic(&s) {
+        return Err(serde::de::Error::custom(
+            "adapter_kind is left out when generic",
+        ));
+    }
+    Ok(s)
+}
+
+/// `cwd_policy` is left out when it is `choices`: written, it is `root`.
+fn not_choices<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    if is_choices(&s) {
+        return Err(serde::de::Error::custom(
+            "cwd_policy is left out when choices",
+        ));
+    }
+    Ok(s)
+}
+
+/// An agent's MCP permission (`bridge_rooms::exec_profile::McpAccess`). **Content:** inside the
+/// digest. Stored only when on: off is the field left out, so `on` is always `true` in a
+/// well-formed record (one form), and `rw` is read-write on top of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpAccessRecord {
+    pub on: bool,
+    pub rw: bool,
+}
+
+/// `mcp` is left out when off: written, it is an object (never `null`).
+fn some_mcp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<McpAccessRecord>, D::Error> {
+    McpAccessRecord::deserialize(d).map(Some)
+}
+
+/// Longest model name (as `bridge_rooms::exec_profile::MAX_MODEL_BYTES`).
+pub const MAX_MODEL_BYTES: usize = 64;
+/// Most elements of a `model_args` template (as `bridge_rooms::exec_profile::MAX_MODEL_ARGS`).
+pub const MAX_MODEL_ARGS: usize = 4;
+/// Longest element of a `model_args` template.
+pub const MAX_MODEL_ARG_BYTES: usize = 64;
+/// The placeholder in a `model_args` element.
+pub const MODEL_PLACEHOLDER: &str = "{model}";
+
+/// The rule shared with `bridge_rooms::exec_profile::validate_model` (keep them equal): 1 to 64
+/// bytes, the first an ASCII letter or digit (never `-`, so a model can't become an option), the
+/// rest `[A-Za-z0-9._:/@-]`, and no `..`.
+pub fn model_ok(m: &str) -> bool {
+    (1..=MAX_MODEL_BYTES).contains(&m.len())
+        && m.as_bytes()[0].is_ascii_alphanumeric()
+        && m.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
+        })
+        && !m.contains("..")
+}
+
+/// The rule shared with `bridge_rooms::exec_profile::check_model_args` (keep them equal):
+///
+/// * 1 to 4 non-empty elements of at most 64 bytes, no control character, none is `--`;
+/// * `{model}` exactly once in all of them together;
+/// * the first element is a literal (no placeholder) that starts with `-`;
+/// * the placeholder is either (a) the tail of one element that starts with `-` and has `=`
+///   before it (`--model={model}`), or (b) a whole element right after a literal that starts
+///   with `-` and has no `=` (`--model`, `{model}`).
+pub fn model_args_ok(t: &[String]) -> bool {
+    let shape = (1..=MAX_MODEL_ARGS).contains(&t.len())
+        && t.iter().all(|a| {
+            !a.is_empty()
+                && a.len() <= MAX_MODEL_ARG_BYTES
+                && !a.chars().any(char::is_control)
+                && a != "--"
+        })
+        && t.iter()
+            .map(|a| a.matches(MODEL_PLACEHOLDER).count())
+            .sum::<usize>()
+            == 1
+        && t[0].starts_with('-')
+        && !t[0].contains(MODEL_PLACEHOLDER);
+    if !shape {
+        return false;
+    }
+    let Some(i) = t.iter().position(|a| a.contains(MODEL_PLACEHOLDER)) else {
+        return false;
+    };
+    if t[i] == MODEL_PLACEHOLDER {
+        // `i >= 1`: the first element has no placeholder.
+        let flag = &t[i - 1];
+        flag.starts_with('-') && !flag.contains('=')
+    } else {
+        t[i].strip_suffix(MODEL_PLACEHOLDER)
+            .is_some_and(|head| head.starts_with('-') && head.contains('='))
+    }
+}
+
+/// The agent metadata of a profile (design `ai-talk-group.md` §1.2): **outside** the digest, set
+/// by `Store::set_exec_profile_agent` under the digest the caller saw, which it does not change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecAgentRecord {
+    /// [`crate::ai_group::handle_ok`]; unique among the profiles that are not disabled.
+    pub handle: Option<String>,
+    /// One of [`crate::ai_group::ADAPTER_KINDS`].
+    pub adapter_kind: String,
+    /// [`crate::ai_group::icon_ref_ok`]; a `custom:` icon must be stored.
+    pub icon: Option<String>,
+}
+
+impl Default for ExecAgentRecord {
+    fn default() -> Self {
+        Self {
+            handle: None,
+            adapter_kind: generic(),
+            icon: None,
+        }
+    }
 }
 
 /// An environment variable name as stored (`bridge-rooms` checks the exact rule).
@@ -177,6 +322,28 @@ pub enum ExecStateRecord {
 pub struct ExecProfileRecord {
     pub profile_id: String,
     pub name: String,
+    /// AI group agent metadata (`ai-talk-group.md` §1.2, [`ExecAgentRecord`]): outside the
+    /// digest, changed only by [`set_agent`] ([`update`] keeps the stored values). Each is left
+    /// out when it has its default (none, `generic`, none), so a profile without them is the same
+    /// bytes as before they existed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_text"
+    )]
+    pub handle: Option<String>,
+    #[serde(
+        default = "generic",
+        skip_serializing_if = "is_generic",
+        deserialize_with = "not_generic"
+    )]
+    pub adapter_kind: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_text"
+    )]
+    pub icon: Option<String>,
     /// `cli` or `shell`.
     pub class: String,
     pub requested_path: String,
@@ -201,6 +368,42 @@ pub struct ExecProfileRecord {
         deserialize_with = "non_empty_labels"
     )]
     pub cwd_labels: Vec<String>,
+    /// `choices` (the default, left out) or `root`. **Content:** inside the digest
+    /// (`bridge_rooms::exec_profile::exec_profile_digest_ext`), so only [`update`] changes it,
+    /// with a new digest.
+    #[serde(
+        default = "choices",
+        skip_serializing_if = "is_choices",
+        deserialize_with = "not_choices"
+    )]
+    pub cwd_policy: String,
+    /// The agent's default model ([`model_ok`]); `None`: the CLI's own default. **Content:**
+    /// inside the digest (it changes the argv). Left out when `None`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_text"
+    )]
+    pub model: Option<String>,
+    /// The argv template that passes `model` ([`model_args_ok`]); `None`: the adapter kind's
+    /// built-in one (`bridge_rooms::exec_profile::MODEL_ARGS_DEFAULTS`). Inside the digest. Left
+    /// out when `None`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_list"
+    )]
+    pub model_args: Option<Vec<String>>,
+    /// The agent's MCP permission ([`McpAccessRecord`]); `None`: off. **Content:** inside the
+    /// digest, changed only by [`update`] with a new digest. Left out when `None` (every record
+    /// written before it existed reads as off and is written back byte for byte the same); when
+    /// present, `on` is `true` (off has one form).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_mcp"
+    )]
+    pub mcp: Option<McpAccessRecord>,
     pub env_set: Vec<EnvVarRecord>,
     pub env_pass: Vec<String>,
     /// `workdir`.
@@ -289,6 +492,38 @@ impl ExecProfileRecord {
             && self.env_pass.len() <= MAX_ENV_PASS
             && self.env_pass.iter().all(|n| env_name_ok(n))
             && reasons_ok
+            && self.agent_ok()
+            && crate::ai_group::cwd_policy_ok(&self.cwd_policy)
+            && self.model.as_deref().is_none_or(model_ok)
+            && self.model_args.as_deref().is_none_or(model_args_ok)
+            // As `bridge_rooms::exec_profile::check_agent_content`: the digest binds the concrete
+            // template of a model, never the adapter kind's default.
+            && (self.model.is_none() || self.model_args.is_some())
+            // As `check_agent_content`: off is the field left out, so a stored one is on (and
+            // `rw` never without `on`).
+            && self.mcp.is_none_or(|m| m.on)
+    }
+
+    fn agent_ok(&self) -> bool {
+        use crate::ai_group::{adapter_kind_ok, handle_ok, icon_ref_ok};
+        self.handle.as_deref().is_none_or(handle_ok)
+            && adapter_kind_ok(&self.adapter_kind)
+            && self.icon.as_deref().is_none_or(icon_ref_ok)
+    }
+
+    /// Its agent metadata.
+    pub fn agent(&self) -> ExecAgentRecord {
+        ExecAgentRecord {
+            handle: self.handle.clone(),
+            adapter_kind: self.adapter_kind.clone(),
+            icon: self.icon.clone(),
+        }
+    }
+
+    fn set_agent_fields(&mut self, agent: ExecAgentRecord) {
+        self.handle = agent.handle;
+        self.adapter_kind = agent.adapter_kind;
+        self.icon = agent.icon;
     }
 }
 
@@ -338,11 +573,18 @@ fn current<'a>(
 
 /// Replace the content (spec, state and digest) of a profile that is not disabled, if its digest
 /// is still `expected_digest`. Refused (nothing changed) otherwise, or for a malformed record.
+///
+/// The agent metadata ([`ExecAgentRecord`]: handle, adapter kind, icon) of `record` is ignored and
+/// the stored values are kept: only [`set_agent`] changes them, so a caller that does not know
+/// them (the `bridge-rooms` registry does not hold them) can never wipe them.
 pub(crate) fn update(
     profiles: &mut ExecProfiles,
     expected_digest: &[u8; 32],
-    record: ExecProfileRecord,
+    mut record: ExecProfileRecord,
 ) -> Result<(), &'static str> {
+    if let Some(stored) = profiles.get(&record.profile_id) {
+        record.set_agent_fields(stored.agent());
+    }
     if !record.well_formed_strict() || !record.labels_distinct() {
         return Err("an execution profile record is malformed");
     }
@@ -351,6 +593,30 @@ pub(crate) fn update(
         return Err("the execution profile is disabled");
     }
     *p = record;
+    Ok(())
+}
+
+/// Set the agent metadata of a profile that is not disabled, if its digest is still
+/// `expected_digest` (`execProfileAgentSet`). The digest, the content and the state stay as they
+/// are: no new approval. Refused (nothing changed) for a malformed value. The uniqueness of the
+/// handle and the existence of a `custom:` icon span records: the store checks them in the same
+/// commit (`ai_group::check`).
+pub(crate) fn set_agent(
+    profiles: &mut ExecProfiles,
+    id: &str,
+    expected_digest: &[u8; 32],
+    agent: ExecAgentRecord,
+) -> Result<(), &'static str> {
+    let p = current(profiles, id, expected_digest)?;
+    if p.state == ExecStateRecord::Disabled {
+        return Err("the execution profile is disabled");
+    }
+    let mut next = p.clone();
+    next.set_agent_fields(agent);
+    if !next.agent_ok() {
+        return Err("the agent metadata is malformed");
+    }
+    *p = next;
     Ok(())
 }
 
@@ -393,6 +659,9 @@ pub(crate) mod tests {
         ExecProfileRecord {
             profile_id: id.into(),
             name: "codex".into(),
+            handle: None,
+            adapter_kind: "generic".into(),
+            icon: None,
             class: "cli".into(),
             requested_path: r"C:\Tools\codex.exe".into(),
             canonical_path: r"C:\Tools\codex\bin\codex.exe".into(),
@@ -407,6 +676,10 @@ pub(crate) mod tests {
             resume_args: Some(vec!["resume".into()]),
             cwd_choices: vec![r"D:\work\app".into(), r"D:\work\lib".into()],
             cwd_labels: vec![],
+            cwd_policy: "choices".into(),
+            model: None,
+            model_args: None,
+            mcp: None,
             env_set: vec![EnvVarRecord {
                 name: "LANG".into(),
                 value: "ko_KR.UTF-8".into(),
@@ -701,6 +974,275 @@ pub(crate) mod tests {
         assert_eq!(
             set_state(&mut all, "exec-x", &new, approved, vec![]),
             Err("no such execution profile")
+        );
+    }
+
+    /// The agent fields, `cwd_policy` and the model are optional in the record: left out with
+    /// their default, so a profile without them is written exactly as before; written, they have
+    /// one form (no `null`, no explicit default) and their own rule.
+    #[test]
+    fn agent_fields_policy_and_model_are_optional_and_checked() {
+        let plain = exec_profile("exec-1");
+        let json = serde_json::to_string(&plain).unwrap();
+        for key in ["handle", "adapter_kind", "icon", "cwd_policy", "model"] {
+            assert!(!json.contains(&format!("\"{key}")), "{key} left out");
+        }
+        let full = ExecProfileRecord {
+            handle: Some("codex".into()),
+            adapter_kind: "codex".into(),
+            icon: Some(format!("custom:{}", "ab".repeat(32))),
+            cwd_policy: "root".into(),
+            model: Some("vendor/model-1.5@latest".into()),
+            model_args: Some(vec!["-q".into(), "--model={model}".into()]),
+            ..plain.clone()
+        };
+        assert!(full.well_formed_strict());
+        let json = serde_json::to_string(&full).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ExecProfileRecord>(&json).unwrap(),
+            full
+        );
+        for bad in [
+            json.replace(r#""handle":"codex""#, r#""handle":null"#),
+            json.replace(r#""adapter_kind":"codex""#, r#""adapter_kind":"generic""#),
+            json.replace(r#""cwd_policy":"root""#, r#""cwd_policy":"choices""#),
+            json.replace(r#""model":"vendor/model-1.5@latest""#, r#""model":null"#),
+            json.replace(
+                r#""model_args":["-q","--model={model}"]"#,
+                r#""model_args":null"#,
+            ),
+        ] {
+            assert_ne!(bad, json);
+            assert!(
+                serde_json::from_str::<ExecProfileRecord>(&bad).is_err(),
+                "{bad}"
+            );
+        }
+        let with = |f: fn(&mut ExecProfileRecord)| {
+            let mut p = full.clone();
+            f(&mut p);
+            p
+        };
+        for p in [
+            with(|p| p.handle = Some("all".into())),
+            with(|p| p.handle = Some("Codex".into())),
+            with(|p| p.adapter_kind = "gpt".into()),
+            with(|p| p.icon = Some(r"C:\Users\me\a.png".into())),
+            with(|p| p.cwd_policy = "anywhere".into()),
+            with(|p| p.model = Some(String::new())),
+            with(|p| p.model = Some("a b".into())),
+            with(|p| p.model = Some("m;rm".into())),
+            with(|p| p.model = Some("m".repeat(MAX_MODEL_BYTES + 1))),
+            with(|p| p.model_args = None),
+            with(|p| p.model_args = Some(vec![])),
+            with(|p| p.model_args = Some(vec!["--model".into()])),
+            with(|p| p.model_args = Some(vec!["{model}".into(), "{model}".into()])),
+            with(|p| p.model_args = Some(vec!["{model}{model}".into()])),
+            with(|p| p.model_args = Some(vec!["a".into(); MAX_MODEL_ARGS + 1])),
+            with(|p| p.model_args = Some(vec![format!("{{model}}{}", "x".repeat(58))])),
+            with(|p| p.model_args = Some(vec!["--m\n".into(), "{model}".into()])),
+        ] {
+            assert!(!p.well_formed_strict(), "{p:?}");
+        }
+        assert!(model_ok(&"m".repeat(MAX_MODEL_BYTES)));
+        assert!(model_args_ok(&["-m".into(), "{model}".into()]));
+    }
+
+    /// The MCP permission: added without a migration. A record without it (every record written
+    /// before) reads as off and is written back byte for byte the same; ro and rw round-trip;
+    /// `null`, an unknown key inside, or `on: false` (off has one form: left out) is refused.
+    #[test]
+    fn mcp_is_optional_one_form_and_round_trips() {
+        let plain = exec_profile("exec-1");
+        let old_form = serde_json::to_string(&plain).unwrap();
+        assert!(!old_form.contains("\"mcp\""), "left out when off");
+        let read: ExecProfileRecord = serde_json::from_str(&old_form).unwrap();
+        assert_eq!(read.mcp, None);
+        assert_eq!(serde_json::to_string(&read).unwrap(), old_form);
+
+        for rw in [false, true] {
+            let on = ExecProfileRecord {
+                mcp: Some(McpAccessRecord { on: true, rw }),
+                ..plain.clone()
+            };
+            assert!(on.well_formed_strict());
+            let json = serde_json::to_string(&on).unwrap();
+            assert!(
+                json.contains(&format!(r#""mcp":{{"on":true,"rw":{rw}}}"#)),
+                "{json}"
+            );
+            assert_eq!(
+                serde_json::from_str::<ExecProfileRecord>(&json).unwrap(),
+                on
+            );
+        }
+        let json = serde_json::to_string(&ExecProfileRecord {
+            mcp: Some(McpAccessRecord { on: true, rw: true }),
+            ..plain.clone()
+        })
+        .unwrap();
+        for bad in [
+            json.replace(r#""mcp":{"on":true,"rw":true}"#, r#""mcp":null"#),
+            json.replace(
+                r#""mcp":{"on":true,"rw":true}"#,
+                r#""mcp":{"on":true,"rw":true,"x":1}"#,
+            ),
+            json.replace(r#""mcp":{"on":true,"rw":true}"#, r#""mcp":{"on":true}"#),
+            json.replace(r#""mcp":{"on":true,"rw":true}"#, r#""mcp":true"#),
+        ] {
+            assert_ne!(bad, json);
+            assert!(
+                serde_json::from_str::<ExecProfileRecord>(&bad).is_err(),
+                "{bad}"
+            );
+        }
+        // Parses, but is not a stored form: off is left out, and rw needs on.
+        for m in [
+            McpAccessRecord {
+                on: false,
+                rw: false,
+            },
+            McpAccessRecord {
+                on: false,
+                rw: true,
+            },
+        ] {
+            let p = ExecProfileRecord {
+                mcp: Some(m),
+                ..plain.clone()
+            };
+            assert!(!p.well_formed_strict(), "{m:?}");
+            assert!(!p.well_formed(), "{m:?}");
+        }
+        // An update carries it with the new digest; the agent metadata stays as stored.
+        let mut all = ExecProfiles::new();
+        create(&mut all, plain.clone(), false).unwrap();
+        let rw = ExecProfileRecord {
+            mcp: Some(McpAccessRecord { on: true, rw: true }),
+            digest: [0x44; 32],
+            ..plain.clone()
+        };
+        update(&mut all, &plain.digest, rw.clone()).unwrap();
+        assert_eq!(all["exec-1"], rw);
+    }
+
+    /// The model rule shared with `bridge-rooms`: a model is never an option or a path walk,
+    /// and the placeholder only ever fills the value of a flag.
+    #[test]
+    fn model_and_model_args_follow_the_shared_rule() {
+        for ok in [
+            "gpt-5",
+            "o3",
+            "claude-opus-4.1",
+            "vendor/model-1.5@latest",
+            "7b:q4",
+        ] {
+            assert!(model_ok(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-m",
+            "--model=x",
+            ".hidden",
+            "_x",
+            "/abs",
+            "a/../b",
+            "a..b",
+            "a b",
+            "m;rm",
+            "모델",
+        ] {
+            assert!(!model_ok(bad), "{bad}");
+        }
+        assert!(!model_ok(&"m".repeat(MAX_MODEL_BYTES + 1)));
+
+        fn v(t: &[&str]) -> Vec<String> {
+            t.iter().map(|s| s.to_string()).collect()
+        }
+        for ok in [
+            v(&["-q", "--model={model}"]),
+            v(&["-m", "{model}"]),
+            v(&["--model", "{model}"]),
+            v(&["--quiet", "--model={model}"]),
+            v(&["--quiet", "-c", "--model", "{model}"]),
+            v(&["--model", "{model}", "--quiet"]),
+        ] {
+            assert!(model_args_ok(&ok), "{ok:?}");
+        }
+        for bad in [
+            // The placeholder alone, or first: no flag in front of it.
+            v(&["{model}"]),
+            v(&["{model}", "--model"]),
+            // The first element must be a literal flag.
+            v(&["run", "--model", "{model}"]),
+            v(&["--model{model}"]),
+            // `--` ends the options: the model would become a positional argument.
+            v(&["--", "{model}"]),
+            v(&["--model", "--", "{model}"]),
+            // The flag in front has `=`, or is not a flag.
+            v(&["--a=b", "{model}"]),
+            v(&["-c", "x", "{model}"]),
+            // The first element holds the placeholder (it must be a literal).
+            v(&["--model={model}"]),
+            // The placeholder inside an element but not its tail, or without `=`.
+            v(&["-q", "--model={model}x"]),
+            v(&["-c", "model={model}"]),
+            v(&["-c", "x{model}"]),
+            // Twice, or not at all.
+            v(&["-q", "--model={model}", "--alt={model}"]),
+            v(&["--model"]),
+            // Too many, too long, empty, control characters.
+            v(&["-a", "-b", "-c", "-d", "{model}"]),
+            vec!["--model=".to_string() + &"x".repeat(MAX_MODEL_ARG_BYTES) + "{model}"],
+            v(&["-m", ""]),
+            v(&["--m\n", "{model}"]),
+            v(&[]),
+        ] {
+            assert!(!model_args_ok(&bad), "{bad:?}");
+        }
+    }
+
+    /// `execProfileAgentSet`: under the digest the caller saw, which stays; never on a disabled
+    /// profile; a whole-record update keeps the stored agent fields.
+    #[test]
+    fn agent_fields_are_set_apart_and_kept_by_updates() {
+        let mut all = ExecProfiles::new();
+        create(&mut all, exec_profile("exec-1"), false).unwrap();
+        let digest = all["exec-1"].digest;
+        let agent = ExecAgentRecord {
+            handle: Some("codex".into()),
+            adapter_kind: "codex".into(),
+            icon: Some("preset:robot".into()),
+        };
+        assert_eq!(
+            set_agent(&mut all, "exec-1", &[0x99; 32], agent.clone()),
+            Err("the execution profile has changed")
+        );
+        let bad = ExecAgentRecord {
+            handle: Some("all".into()),
+            ..agent.clone()
+        };
+        assert_eq!(
+            set_agent(&mut all, "exec-1", &digest, bad),
+            Err("the agent metadata is malformed")
+        );
+        set_agent(&mut all, "exec-1", &digest, agent.clone()).unwrap();
+        assert_eq!(all["exec-1"].agent(), agent);
+        assert_eq!(all["exec-1"].digest, digest, "outside the digest");
+        // An update that does not know them keeps them; the policy goes with the new digest.
+        let changed = ExecProfileRecord {
+            cwd_policy: "root".into(),
+            digest: [0x33; 32],
+            ..exec_profile("exec-1")
+        };
+        update(&mut all, &digest, changed).unwrap();
+        assert_eq!(all["exec-1"].agent(), agent);
+        assert_eq!(all["exec-1"].cwd_policy, "root");
+        let d = all["exec-1"].digest;
+        set_state(&mut all, "exec-1", &d, ExecStateRecord::Disabled, vec![]).unwrap();
+        assert_eq!(
+            set_agent(&mut all, "exec-1", &d, ExecAgentRecord::default()),
+            Err("the execution profile is disabled")
         );
     }
 }

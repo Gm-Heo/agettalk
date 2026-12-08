@@ -1,5 +1,6 @@
 import 'envelope.dart';
 import 'json_guard.dart';
+import 'limits.dart';
 import 'message_types.dart';
 import 'protocol_exception.dart';
 
@@ -56,6 +57,8 @@ abstract final class ErrorCodes {
     'db.channel_binding_required',
     'db.session_policy',
     'db.auth_unsupported',
+    // 실행 시간 제한에 걸린 DB 질의 (L10).
+    'db.timeout',
     // Rust `RoomError::Internal` (상세 없음).
     'internal',
   };
@@ -78,9 +81,57 @@ abstract final class ErrorCodes {
     'store.failed',
   };
 
+  /// AI 단체방 오류 (PROTOCOL.md §12.4, `ai.group.v1`). `room.limit`·`rate.limited`·`perm.denied`·
+  /// `proto.invalid` 는 위에 있다.
+  static const Set<String> aiGroup = {
+    'group.exists',
+    'group.limit',
+    'agent.unknown',
+    'agent.not_invited',
+    'agent.handle_invalid',
+    'agent.icon_unknown',
+    'ai.root_not_set',
+    'ai.root_changed',
+    'ai.project_unknown',
+    'ai.route_error',
+    'ai.cwd_policy',
+    'participant.disabled',
+    // `profile.reapproval_required` 는 §11 집합에 이미 있다(const set 중복을 피함).
+    'store.unavailable',
+  };
+
+  /// 작업·위임·스케줄 오류 (PROTOCOL.md §13.1·§13.3·§13.6; daemon `OrchError::code`,
+  /// `SchedError::code`, `TransitionError::code`). `approval.stale`·`approval.expired`·
+  /// `emergency.locked`·`history.unavailable`·`store.unavailable` 은 위에 있다.
+  static const Set<String> orch = {
+    'feature.disabled',
+    'delegation.denied',
+    'delegation.cycle',
+    'delegation.limit',
+    'lock.ancestor_holds',
+    'lock.timeout',
+    'task.unknown',
+    'task.already_terminal',
+    'task.conflict',
+    'task.not_own',
+    'task.illegal_transition',
+    'schedule.limit',
+    'schedule.invalid',
+    'schedule.needs_confirmation',
+    'schedule.draft_expired',
+    'schedule.needs_reapproval',
+    'schedule.unsigned',
+    'schedule.unknown',
+    'schedule.conflict',
+  };
+
   /// `error` payload 로 받을 수 있는 모든 코드.
-  static const Set<String> known = {...all, ...rooms, ...ai};
+  static const Set<String> known = {...all, ...rooms, ...ai, ...aiGroup, ...orch};
 }
+
+/// 오류 코드의 형식: 점으로 나뉜 소문자 낱말 둘 이상(`perm.denied`, `db.tls_required`) 또는 낱말
+/// 하나(`internal`), 128자 이하. 목록 밖의 코드는 이 형식일 때만 받는다.
+final RegExp errorCodePattern = RegExp(r'^[a-z][a-z0-9_]{0,31}(\.[a-z0-9_]{1,31}){0,3}$');
 
 /// WS close codes (PROTOCOL.md §7).
 abstract final class CloseCodes {
@@ -95,28 +146,52 @@ abstract final class CloseCodes {
 ///
 /// Rust `service::error_event` 는 항상 `{"code": ..., "message": detail}` 을 보내며
 /// envelope 에 요청의 `clientRequestId` 를 echo 한다 (프레임 파싱 실패 시에는 생략).
-/// code 는 §7·§10.6 목록([ErrorCodes.known])에 있는 값만 허용한다. message 는 사람용 진단 문자열이며
-/// 로직 분기에 쓰지 않는다.
+/// code 는 §7·§10.6 목록([ErrorCodes.known])의 값이거나, 형식([errorCodePattern])만 맞는 모르는 값
+/// (새 daemon)이다. message 는 사람용 진단 문자열이며 로직 분기에 쓰지 않는다.
 class ErrorPayload {
-  const ErrorPayload({required this.code, required this.message, this.holder});
+  const ErrorPayload({
+    required this.code,
+    required this.message,
+    this.holder,
+    this.detail,
+  });
 
   final String code;
   final String message;
 
+  /// [code] 가 이 앱이 아는 목록([ErrorCodes.known])에 있다. 아니면 화면은 일반 문구로 보인다.
+  bool get isKnown => ErrorCodes.known.contains(code);
+
   /// AI 방 `lease.not_held` 에만: 지금 lease 를 가진 기기의 이름(§11.3). 표시용 원격 텍스트다.
   final String? holder;
 
+  /// DB 오류에만: 서버 오류 번호의 거친 코드([dbErrorDetailPattern], §10.6 L10).
+  final String? detail;
+
   static ErrorPayload fromPayload(Map<String, Object?> payload) {
-    final r = StrictJsonReader(payload, 'error', {'code', 'message', 'holder'});
-    final code = r.oneOf('code', ErrorCodes.known);
+    final r = StrictJsonReader(payload, 'error', {
+      'code',
+      'message',
+      'holder',
+      'detail',
+    });
+    // 모르는(새 daemon) 코드도 형식이 맞으면 받는다: 비영속 답 하나로 연결을 닫지 않는다. 코드는
+    // 알려진 값과 정확히 같을 때만 분기에 쓰이므로 모르는 코드는 일반 오류로 끝난다([isKnown]).
+    final code = r.matching('code', errorCodePattern, 'an error code');
     final holder = r.optionalString('holder', maxBytes: 256);
     if (holder != null && code != 'lease.not_held') {
       throw const ProtocolException.invalid('error.holder: only for lease.not_held');
+    }
+    final detail = r.optionalString('detail', maxBytes: 32);
+    if (detail != null &&
+        (!code.startsWith('db.') || !dbErrorDetailPattern.hasMatch(detail))) {
+      throw const ProtocolException.invalid('error.detail');
     }
     return ErrorPayload(
       code: code,
       message: r.string('message', maxBytes: 4096, allowEmpty: true),
       holder: holder,
+      detail: detail,
     );
   }
 

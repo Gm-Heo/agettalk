@@ -1,6 +1,8 @@
 import 'ai_exec_profiles.dart';
 import 'ai_rooms.dart';
+import 'ai_talk.dart';
 import 'approval.dart';
+import 'cert_renewal.dart';
 import 'envelope.dart';
 import 'error_payload.dart';
 import 'json_guard.dart';
@@ -44,7 +46,10 @@ sealed class IncomingEvent {
   }
 
   static bool _isAiPersisted(Envelope e) {
-    if (e.sequence == null || !aiPersistedTypes.contains(e.type)) return false;
+    if (e.sequence == null) return false;
+    // 작업·스케줄 단체방 이벤트(§13)도 기록의 한 줄이다(새 형식 하나로 연결을 닫지 않는다).
+    if (talkOrchPersistedTypes.contains(e.type)) return true;
+    if (!aiPersistedTypes.contains(e.type)) return false;
     return switch (e.type) {
       // SSH·DB 방과 같은 이름: AI 형식으로 보이는 것만.
       MessageTypes.roomState || MessageTypes.sessionEnded => isAiRoomFrame(e),
@@ -53,6 +58,10 @@ sealed class IncomingEvent {
   }
 
   static IncomingEvent _classify(Envelope e) {
+    // AI 단체방(§12)·그 lane 의 이벤트를 먼저 본다(lane 이벤트는 §11 형식 + `groupId` 등이라 §11
+    // 디코더가 알 수 없는 필드로 거부하기 때문).
+    final talk = decodeTalkPayload(e);
+    if (talk != null) return TalkServerEvent(e, talk);
     // 이 앱이 모르는 종류의 방 `room.state` 는 `room.list.result` 처럼 숨긴다(연결을 닫지 않는다).
     if (e.type == MessageTypes.roomState) {
       final kind = e.payload['kind'];
@@ -81,6 +90,10 @@ sealed class IncomingEvent {
         e,
         AiExecProfileList.fromPayload(e.payload),
       ),
+      MessageTypes.certRenewed => CertRenewedEvent(
+        e,
+        CertRenewedPayload.fromEnvelope(e),
+      ),
       _ => UnmodeledServerEvent(e),
     };
   }
@@ -108,6 +121,12 @@ class ErrorEvent extends IncomingEvent {
   final ErrorPayload error;
 }
 
+/// `cert.renewed` (PROTOCOL.md §1.3): 이 기기의 `cert.renew` 에 대한 답, seq 없음.
+class CertRenewedEvent extends IncomingEvent {
+  const CertRenewedEvent(super.envelope, this.renewed);
+  final CertRenewedPayload renewed;
+}
+
 class HelloEvent extends IncomingEvent {
   const HelloEvent(super.envelope, this.hello);
   final HelloPayload hello;
@@ -123,6 +142,13 @@ class RoomListResultEvent extends IncomingEvent {
 class RoomServerEvent extends IncomingEvent {
   const RoomServerEvent(super.envelope, this.payload);
   final RoomPayload payload;
+}
+
+/// AI 단체방·lane 이벤트 (PROTOCOL.md §12.3). [sequence] 는 영속 이벤트에만 있다.
+class TalkServerEvent extends IncomingEvent {
+  const TalkServerEvent(super.envelope, this.payload);
+  final TalkPayload payload;
+  int? get sequence => envelope.sequence;
 }
 
 /// AI 방 이벤트 (PROTOCOL.md §11.2·§11.4). [sequence] 는 영속 이벤트에만 있다.

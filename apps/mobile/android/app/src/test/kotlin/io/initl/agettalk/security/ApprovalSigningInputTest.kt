@@ -17,9 +17,9 @@ class ApprovalSigningInputTest {
     @Test
     fun vectorMatchesProtocol() {
         val input = ApprovalSigningInput.build(vectorFields())
-        assertEquals(409, input.size)
+        assertEquals(413, input.size)
         assertEquals(
-            "b007008d769d5a7b7fdb504e42fa8127452917d4a11563c75ef44c3cf440b315",
+            "5e66dd522a463b408459cb1ca647c5d25c94bc22a61eb6d09120d099f68f12d5",
             hex(ApprovalSigningInput.sha256(input)),
         )
     }
@@ -80,8 +80,33 @@ class ApprovalSigningInputTest {
         )) {
             assertEquals(ErrorCodes.INVALID_ARGUMENT, codeOf { ApprovalSigningInput.build(f) })
         }
-        // Other kinds keep their host key and key id.
-        ApprovalSigningInput.build(vectorFields(keyId = "key-1"))
+        // Other kinds keep their host key and key id (with the key's fingerprint, L3).
+        ApprovalSigningInput.build(vectorFields(keyId = "key-1", keyFingerprint = KEY_FP))
+    }
+
+    /** L3: the SSH key's fingerprint is signed, comes exactly with keyId, and is shown. */
+    @Test
+    fun keyFingerprintIsBoundAndShown() {
+        val a = hex(ApprovalSigningInput.build(vectorFields(keyId = "key-1", keyFingerprint = KEY_FP)))
+        val b = hex(
+            ApprovalSigningInput.build(
+                vectorFields(keyId = "key-1", keyFingerprint = "SHA256:" + "B".repeat(43)),
+            ),
+        )
+        assertFalse(a == b)
+        for (f in listOf(
+            vectorFields(keyId = "key-1"),
+            vectorFields(keyFingerprint = KEY_FP),
+            vectorFields(keyId = "key-1", keyFingerprint = "sha256:x"),
+            vectorFields(kind = "ai.approve", hostKey = "", keyFingerprint = KEY_FP),
+        )) {
+            assertEquals(ErrorCodes.INVALID_ARGUMENT, codeOf { ApprovalSigningInput.build(f) })
+        }
+        val d = ApprovalPrompt.text(
+            vectorFields(kind = "ssh.connect", keyId = "key-1", keyFingerprint = KEY_FP, text = "",
+                textDigest = ApprovalSigningInput.sha256(ByteArray(0))),
+        ).description
+        assertTrue(d, d.contains("SSH 키 지문: $KEY_FP"))
     }
 
     /** A long AI working folder keeps its end (the folder itself), with `…` in front. */
@@ -218,6 +243,7 @@ class ApprovalSigningInputTest {
 
     companion object {
         const val BRIDGE = "00000000-0000-4000-8000-000000000001"
+        const val KEY_FP = "SHA256:AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"
         val SPKI_PREFIX = unhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
 
         /** PROTOCOL.md §10.3 cross-language vector (same fields as Dart and Swift). */
@@ -230,6 +256,7 @@ class ApprovalSigningInputTest {
             cwd: String = "/home/test",
             hostKey: String = "SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
             keyId: String = "",
+            keyFingerprint: String = "",
             target: String = "support@host.example:22",
             text: String = "rm -rf /tmp/x",
             textDigest: ByteArray =
@@ -250,6 +277,7 @@ class ApprovalSigningInputTest {
             profileDigest = profileDigest,
             cwd = cwd,
             keyId = keyId,
+            keyFingerprint = keyFingerprint,
             hostKey = hostKey,
             text = text,
             textDigest = textDigest,

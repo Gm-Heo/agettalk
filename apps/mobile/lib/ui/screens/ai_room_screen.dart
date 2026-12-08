@@ -76,6 +76,25 @@ bool aiCanRetrySame(AiUserItem item, {required bool online, required bool appLoc
     item.messageId == null &&
     item.seq == null;
 
+/// 보내지 못한 내 메시지에 "초안으로 다시 쓰기"를 보일지 (H3 재시도 규칙). 결과가 `failed`(쓰이지
+/// 않음이 확실) 또는 `delivery_unknown`(쓰였을 수 있음)인, 값이 화면에 있는 내 메시지일 때만. 누르면
+/// 글을 입력창에 **초안으로** 옮길 뿐이며 보내지 않는다(자동 재전송 없음). `delivery_unknown` 은
+/// 이미 CLI 에 들어갔을 수 있으므로 화면이 먼저 확인을 받는다.
+bool aiCanRedraft(AiUserItem item) =>
+    item.mine &&
+    !item.secret &&
+    item.text != null &&
+    (item.shownState == AiDelivery.failed ||
+        item.shownState == AiDelivery.deliveryUnknown);
+
+/// "Bridge 기록 지우기"를 고를 수 있는지: 연결됨, 잠기지 않음, CLI 가 실행 중이 아님(서버도 거절한다),
+/// 진행 중인 지우기 없음.
+bool aiCanClearHistory(AiRoom r, {required bool online, required bool appLocked}) =>
+    online &&
+    !appLocked &&
+    r.clearRequestId == null &&
+    const {AiPhase.ended, AiPhase.interrupted, AiPhase.failed}.contains(r.state.phase);
+
 /// 다른 기기가 지금 입력 권한을 가졌다(만료 시각이 지났으면 아니다).
 bool aiLeaseHeldByOther(AiLease l, DateTime now) {
   if (l.mine) return false;
@@ -120,6 +139,84 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
   void initState() {
     super.initState();
     PrivacyChannel.retainSecure();
+    // H6: 이 방의 초안을 이어서 쓴다. 바뀔 때마다 모델에 둔다(보내지는 않는다).
+    final draft = ai.room(widget.roomId)?.draft ?? '';
+    if (draft.isNotEmpty) _input.text = draft;
+    _input.addListener(_keepDraft);
+  }
+
+  void _keepDraft() {
+    ai.room(widget.roomId)?.draft = _input.text;
+  }
+
+  /// 보내지 못한 글을 입력창에 초안으로 옮긴다. 보내지 않는다. `delivery_unknown` 은 이미 CLI 에
+  /// 들어갔을 수 있으므로 먼저 확인을 받는다.
+  Future<void> _redraft(AiUserItem item) async {
+    final text = item.text;
+    if (text == null) return;
+    if (item.shownState == AiDelivery.deliveryUnknown) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('초안으로 다시 쓰기'),
+          content: const Text(
+            '이 메시지는 전달 여부를 모릅니다. 이미 CLI에 들어가 실행됐을 수 있습니다. '
+            '글을 입력창에 초안으로 옮기며, 보내기를 누르기 전에는 보내지 않습니다.',
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('취소')),
+            FilledButton(
+              key: const ValueKey('ai-redraft-confirm'),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('초안으로 옮기기'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+    }
+    setState(() {
+      _secretMode = false;
+      _input.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+    });
+    _snack('초안으로 옮겼습니다. 보내기를 눌러야 보냅니다.');
+  }
+
+  /// H5: 이 기기 메모리의 대화 내용만 지운다(Bridge 기록은 남음).
+  Future<void> _clearLocal(AiRoom r) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('이 기기에서 대화 지우기'),
+        content: const Text(
+          '이 휴대폰 메모리에 있는 이 방의 대화 내용을 지웁니다. Bridge의 기록은 남으며 '
+          '"이전 기록 불러오기"로 다시 볼 수 있습니다. 입력창의 초안은 남습니다.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('취소')),
+          FilledButton(
+            key: const ValueKey('ai-clear-local-confirm'),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('지우기'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    _guard(() => ai.clearLocal(roomId: r.roomId));
+  }
+
+  /// H3: Bridge 에 저장된 이 방의 기록을 지운다. 되돌릴 수 없으므로 확인 단어를 입력받는다.
+  Future<void> _clearHistory(AiRoom r) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => const _ClearHistoryDialog(),
+    );
+    if (ok != true) return;
+    _guard(() => ai.clearHistory(r.roomId), '지금은 기록을 지울 수 없습니다');
   }
 
   @override
@@ -143,6 +240,7 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
   @override
   void dispose() {
     _lock?.removeListener(_onLock);
+    _input.removeListener(_keepDraft);
     _input.dispose();
     _secrets.dispose();
     PrivacyChannel.releaseSecure();
@@ -337,6 +435,30 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                   icon: const Icon(Icons.stop_circle_outlined),
                   onPressed: online ? () => _stop(r) : null,
                 ),
+              PopupMenuButton<String>(
+                key: const ValueKey('ai-room-menu'),
+                tooltip: '대화 기록',
+                icon: const Icon(Icons.more_vert),
+                onSelected: (v) {
+                  if (v == 'local') unawaited(_clearLocal(r));
+                  if (v == 'history') unawaited(_clearHistory(r));
+                },
+                itemBuilder: (ctx) => [
+                  const PopupMenuItem(
+                    key: ValueKey('ai-clear-local'),
+                    value: 'local',
+                    child: Text('이 기기에서 대화 지우기'),
+                  ),
+                  PopupMenuItem(
+                    key: const ValueKey('ai-clear-history'),
+                    value: 'history',
+                    enabled: aiCanClearHistory(r, online: online, appLocked: _appLocked),
+                    child: Text(
+                      running ? 'Bridge 기록 지우기 (CLI 종료 후)' : 'Bridge 기록 지우기',
+                    ),
+                  ),
+                ],
+              ),
               const SizedBox(width: Space.x1),
             ],
           ),
@@ -439,6 +561,8 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                               item: u,
                               retry: aiCanRetrySame(u, online: online, appLocked: _appLocked),
                               onRetry: () => _guard(() => ai.retrySame(u)),
+                              redraft: !_appLocked && aiCanRedraft(u),
+                              onRedraft: () => unawaited(_redraft(u)),
                             ),
                             AiOutputItem o => _OutputBubble(
                               item: o,
@@ -871,13 +995,23 @@ class _InputRow extends StatelessWidget {
 
 /// 내 메시지(오른쪽, 흰 말풍선·검은 글자)와 전달 상태.
 class _UserBubble extends StatelessWidget {
-  const _UserBubble({required this.item, required this.retry, required this.onRetry});
+  const _UserBubble({
+    required this.item,
+    required this.retry,
+    required this.onRetry,
+    required this.redraft,
+    required this.onRedraft,
+  });
 
   final AiUserItem item;
 
   /// [aiCanRetrySame].
   final bool retry;
   final VoidCallback onRetry;
+
+  /// [aiCanRedraft].
+  final bool redraft;
+  final VoidCallback onRedraft;
 
   @override
   Widget build(BuildContext context) {
@@ -950,6 +1084,12 @@ class _UserBubble extends StatelessWidget {
                       ),
                     ],
                   ),
+                ),
+              if (redraft)
+                TextButton(
+                  key: const ValueKey('ai-redraft'),
+                  onPressed: onRedraft,
+                  child: const Text('초안으로 다시 쓰기'),
                 ),
             ],
           ),
@@ -1177,6 +1317,71 @@ class _OlderRow extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: Space.x2),
       child: Center(child: child),
+    );
+  }
+}
+
+/// "Bridge 기록 지우기" 확인 (H3, 설계 §5.2). 되돌릴 수 없으므로 확인 단어 "지우기"를 그대로
+/// 입력해야 버튼이 켜진다. 지우는 것은 Bridge 의 이 방 기록뿐이며 방·CLI·다른 방은 그대로다.
+class _ClearHistoryDialog extends StatefulWidget {
+  const _ClearHistoryDialog();
+
+  @override
+  State<_ClearHistoryDialog> createState() => _ClearHistoryDialogState();
+}
+
+/// [_ClearHistoryDialog] 의 확인 단어.
+const String aiClearHistoryWord = '지우기';
+
+class _ClearHistoryDialogState extends State<_ClearHistoryDialog> {
+  final _word = TextEditingController();
+
+  @override
+  void dispose() {
+    _word.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final ok = _word.text.trim() == aiClearHistoryWord;
+    return AlertDialog(
+      title: const Text('Bridge 기록 지우기'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Bridge에 저장된 이 방의 대화 기록을 모두 지웁니다. 되돌릴 수 없고, 이 방을 보는 '
+            '모든 기기에서 사라집니다. 방과 CLI 설정은 남습니다. 저장 장치 특성상 디스크에서 '
+            '완전히 지워짐은 보장하지 않습니다.',
+          ),
+          const SizedBox(height: Space.x3),
+          TextField(
+            key: const ValueKey('ai-clear-history-word'),
+            controller: _word,
+            autocorrect: false,
+            enableSuggestions: false,
+            decoration: const InputDecoration(
+              labelText: '확인하려면 "$aiClearHistoryWord" 입력',
+            ),
+            onChanged: (_) => setState(() {}),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('취소')),
+        FilledButton(
+          key: const ValueKey('ai-clear-history-confirm'),
+          style: FilledButton.styleFrom(
+            backgroundColor: p.danger,
+            foregroundColor: p.isDark ? p.bg : Colors.white,
+          ),
+          onPressed: ok ? () => Navigator.pop(context, true) : null,
+          child: const Text('기록 지우기'),
+        ),
+      ],
     );
   }
 }

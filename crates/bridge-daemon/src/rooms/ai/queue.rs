@@ -6,33 +6,63 @@
 //! application cursor).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use super::types::AiError;
+use crate::orch::locks::FenceCheck;
+use crate::orch::principal::Principal;
 
 pub const QUEUE_MAX_ITEMS: usize = 16;
 pub const QUEUE_MAX_BYTES: usize = 256 * 1024;
 
-/// One waiting input. Every item carries the device that queued it (the lease holder of that
-/// moment): when the lease leaves that device, its waiting items fail (`lease_lost`).
+/// The task a system input belongs to (`ai-talk-orchestration.md` §5): its guard is asked again
+/// under the room lock right before the write, and a stale fence (or a cancelled run) fails the
+/// item (`stale`) instead of writing it.
+#[derive(Clone)]
+pub struct TaskWrite {
+    pub task_id: String,
+    pub guard: Arc<dyn FenceCheck>,
+}
+
+impl PartialEq for TaskWrite {
+    fn eq(&self, other: &Self) -> bool {
+        self.task_id == other.task_id && Arc::ptr_eq(&self.guard, &other.guard)
+    }
+}
+
+impl Eq for TaskWrite {}
+
+impl std::fmt::Debug for TaskWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskWrite")
+            .field("task_id", &self.task_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One waiting input. Every item carries the principal that queued it (the lease holder of that
+/// moment): when the lease leaves that principal, its waiting items fail (`lease_lost`).
 #[derive(Clone, PartialEq, Eq)]
 pub enum InputItem {
     UserText {
-        device_id: String,
+        principal: Principal,
         message_id: String,
         text: String,
         /// `message.send{secret}`: never shown in `Debug`, and the screen rows that change after
         /// it is written are masked for a while (`actor.rs`, minimal until S8).
         secret: bool,
+        /// A task run's input (a system principal's); `None` for a device's message.
+        task: Option<TaskWrite>,
     },
     Key {
-        device_id: String,
+        principal: Principal,
         name: String,
     },
     /// Bytes of an interaction reply. Never the phone's own bytes: typed text made safe by
     /// the server, or (`answer`) the server-owned bytes of a verified answer to a detected prompt
     /// (S9), written only while that prompt is still the one shown.
     InteractionReply {
-        device_id: String,
+        principal: Principal,
         request_id: String,
         bytes: Vec<u8>,
         answer: bool,
@@ -44,34 +74,35 @@ impl std::fmt::Debug for InputItem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             InputItem::UserText {
-                device_id,
+                principal,
                 message_id,
                 text,
                 secret,
+                task,
             } => {
                 let mut d = f.debug_struct("UserText");
-                d.field("device_id", device_id)
+                d.field("principal", principal)
                     .field("message_id", message_id);
                 if *secret {
                     d.field("text", &format_args!("<secret, {} bytes>", text.len()));
                 } else {
                     d.field("text", text);
                 }
-                d.field("secret", secret).finish()
+                d.field("secret", secret).field("task", task).finish()
             }
-            InputItem::Key { device_id, name } => f
+            InputItem::Key { principal, name } => f
                 .debug_struct("Key")
-                .field("device_id", device_id)
+                .field("principal", principal)
                 .field("name", name)
                 .finish(),
             InputItem::InteractionReply {
-                device_id,
+                principal,
                 request_id,
                 bytes,
                 answer,
             } => f
                 .debug_struct("InteractionReply")
-                .field("device_id", device_id)
+                .field("principal", principal)
                 .field("request_id", request_id)
                 .field("bytes", &format_args!("<{} bytes>", bytes.len()))
                 .field("answer", answer)
@@ -91,13 +122,19 @@ impl InputItem {
         n.max(1)
     }
 
-    /// The device that queued the item.
-    pub fn device_id(&self) -> &str {
+    /// The principal that queued the item.
+    pub fn principal(&self) -> &Principal {
         match self {
-            InputItem::UserText { device_id, .. }
-            | InputItem::Key { device_id, .. }
-            | InputItem::InteractionReply { device_id, .. } => device_id,
+            InputItem::UserText { principal, .. }
+            | InputItem::Key { principal, .. }
+            | InputItem::InteractionReply { principal, .. } => principal,
         }
+    }
+
+    /// [`Principal::key`] of [`Self::principal`]: what the lease compares (a device id, or a
+    /// system key no device id can equal).
+    pub fn holder_key(&self) -> &str {
+        self.principal().key()
     }
 }
 
@@ -154,12 +191,13 @@ impl InputQueue {
         self.items.drain(..).collect()
     }
 
-    /// The items `device` queued, in order; the others keep their place.
-    pub fn drain_device(&mut self, device: &str) -> Vec<InputItem> {
+    /// The items of the principal with this key ([`Principal::key`]: a device id or a system
+    /// key), in order; the others keep their place.
+    pub fn drain_device(&mut self, key: &str) -> Vec<InputItem> {
         let mut out = Vec::new();
         let mut keep = VecDeque::with_capacity(self.items.len());
         for item in self.items.drain(..) {
-            if item.device_id() == device {
+            if item.holder_key() == key {
                 out.push(item);
             } else {
                 keep.push_back(item);
@@ -189,19 +227,21 @@ impl InputQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orch::principal::SystemReason;
 
     fn text(n: usize) -> InputItem {
         InputItem::UserText {
-            device_id: "d".into(),
+            principal: Principal::device("d"),
             message_id: "m".into(),
             text: "a".repeat(n),
             secret: false,
+            task: None,
         }
     }
 
     fn key(device: &str, name: &str) -> InputItem {
         InputItem::Key {
-            device_id: device.into(),
+            principal: Principal::device(device),
             name: name.into(),
         }
     }
@@ -220,7 +260,7 @@ mod tests {
 
         let mut q = InputQueue::default();
         q.push(InputItem::InteractionReply {
-            device_id: "d".into(),
+            principal: Principal::device("d"),
             request_id: "r".into(),
             bytes: vec![b'x'; QUEUE_MAX_BYTES - 10],
             answer: false,
@@ -259,20 +299,37 @@ mod tests {
         assert!(q.drain_device("a").is_empty());
     }
 
+    /// A system principal's items leave by its own key only, never by a device's.
+    #[test]
+    fn system_items_drain_by_their_own_key() {
+        let sys = InputItem::Key {
+            principal: Principal::System(SystemReason::Delegation),
+            name: "enter".into(),
+        };
+        let mut q = InputQueue::default();
+        q.push(key("a", "y")).unwrap();
+        q.push(sys.clone()).unwrap();
+        assert!(q.drain_device("delegation").is_empty());
+        assert!(q.drain_device("a").len() == 1);
+        assert_eq!(q.drain_device(SystemReason::Delegation.key()), [sys]);
+        assert!(q.is_empty());
+    }
+
     /// A secret's text never shows in `Debug`, nor do reply bytes.
     #[test]
     fn debug_hides_a_secret() {
         let item = InputItem::UserText {
-            device_id: "d".into(),
+            principal: Principal::device("d"),
             message_id: "m".into(),
             text: "hunter2".into(),
             secret: true,
+            task: None,
         };
         let shown = format!("{item:?}");
         assert!(!shown.contains("hunter2"), "{shown}");
         assert!(shown.contains("7 bytes"), "{shown}");
         let reply = InputItem::InteractionReply {
-            device_id: "d".into(),
+            principal: Principal::device("d"),
             request_id: "r".into(),
             bytes: b"pw".to_vec(),
             answer: false,

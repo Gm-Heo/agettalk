@@ -18,8 +18,8 @@ use bridge_admin::proto::{
     ApprovalKeyView, ApprovalStop, AttemptProblem, AuditDevice, AuditEvent, AuthMethod, ConfigDone,
     ConfigSave, ConfigSaved, DbChannelBinding, DbDialect, Device, DeviceId, EndpointRef, EnvLabel,
     ErrorCode, ExitBlocker, ForceRisk, FrozenPersistence, HelloMismatch, HiddenRecords,
-    HostKeyApprove, HostKeyView, Label, Lifecycle, LockPersistence, LockSaveResult, LogPath,
-    NetworkRunning, NetworkSpec, NoDetails, NotStartedReason, NotWithdrawnSave, OkResult,
+    HostKeyApprove, HostKeyView, Label, LastSeen, Lifecycle, LockPersistence, LockSaveResult,
+    LogPath, NetworkRunning, NetworkSpec, NoDetails, NotStartedReason, NotWithdrawnSave, OkResult,
     OperationKind, OperationStatus, Outcome, PairingPhase, PairingStartFailure, Permission,
     Platform, ProfileId, ProfileKind, ProfileSpec, ProfileView, Refusal, RemoteHost, RemoteUser,
     RetryHint, Revocation, RoomId, RoomView, SaveResult, SaveState, SavingFailure, SavingStopped,
@@ -100,7 +100,36 @@ pub const LOGOFF_NOTE: &str =
 #[cfg(not(windows))]
 pub const LOGOFF_NOTE: &str =
     "로그아웃하거나 시스템을 끄기 전에 ‘Bridge 종료’로 끝내고 저장을 확인하세요.";
+/// Instead of [`CLOSE_WINDOW`] while the notification-area icon is there (B2, Windows).
+pub const CLOSE_TO_TRAY: &str = "이 창을 닫으면 알림 영역(트레이)으로 숨기고, Bridge는 계속 실행됩니다. 관리 창을 끝내려면 트레이 메뉴의 ‘관리 창 끝내기’를, Bridge를 끝내려면 ‘Bridge 종료’를 선택하세요.";
 pub const NOT_YET_AVAILABLE: &str = "아직 제공되지 않음";
+
+// ---------------------------------------------------------------------------------------------
+// Notification area (B2, Windows). The tray never sends anything: its lock item only opens the
+// window, where the lock button is.
+// ---------------------------------------------------------------------------------------------
+
+pub const TRAY_NAME: &str = "AGETTALK 관리";
+pub const TRAY_OPEN: &str = "관리 창 열기";
+pub const TRAY_LOCK: &str = "■ 원격 접속 긴급 차단… (창을 엽니다)";
+pub const TRAY_QUIT: &str = "관리 창 끝내기 (Bridge는 계속 실행됩니다)";
+/// Only for a lock read within the last 5 s (`LockLine::Locked { current: true, .. }`).
+pub const TRAY_LOCKED: &str = "■ 원격 접속 차단됨";
+/// A phone's pairing request waits for the owner (`awaitingReveal` or `pending`).
+pub const TRAY_PAIRING: &str = "▲ 페어링 요청이 기다립니다. 창을 여세요.";
+
+/// The tooltip's state line. Short: the whole tooltip must fit in 127 UTF-16 units.
+pub fn tray_state(c: ConnState) -> &'static str {
+    match c {
+        ConnState::Connected => "Bridge 실행 중",
+        ConnState::Starting => "Bridge 시작 중…",
+        ConnState::DisconnectedOrStale => "연결 끊김 또는 상태가 오래됨",
+        ConnState::ShuttingDown => "Bridge 종료 단계",
+        ConnState::VersionMismatch => "버전이 다릅니다 · 창에서 확인하세요",
+        ConnState::UntrustedServer => "확인되지 않은 Bridge · 창에서 확인하세요",
+        ConnState::ModeUnknown => "알 수 없는 상태 · 창에서 확인하세요",
+    }
+}
 pub const UNKNOWN: &str = "알 수 없음";
 
 pub fn freshness(f: Freshness, age: Option<Duration>) -> String {
@@ -463,22 +492,30 @@ pub fn error_code(c: ErrorCode) -> &'static str {
             "지원하지 않는 키입니다(암호화된 OpenSSH ed25519·ecdsa p256/p384만, RSA 미지원)"
         }
         ErrorCode::KeyInUse => "사용 중인 키입니다. 이 키를 쓰는 프로필을 먼저 비활성화하세요",
-        ErrorCode::AlreadyExists => "같은 키가 이미 등록되어 있습니다",
+        ErrorCode::AlreadyExists => {
+            "같은 항목이 이미 있습니다(같은 SSH 키, 이미 있는 백업 파일, 또는 내용이 다른 같은 ID의 프로필·키)"
+        }
         ErrorCode::TooMany => "더 등록할 수 없습니다(개수 한도)",
         ErrorCode::NotPending => "그 주소에 승인 대기 중인 호스트 키가 없습니다",
         ErrorCode::FingerprintMismatch => {
-            "대기 중인 호스트 키의 지문이 다릅니다. 신뢰하지 않았습니다"
+            "확인한 지문·해시와 다릅니다(대기 중인 호스트 키가 다르거나, 백업 파일이 확인한 뒤 바뀌었습니다). 아무것도 신뢰·복원하지 않았습니다"
         }
         ErrorCode::CodeMismatch => "6자리 코드가 다릅니다. 승인하지 않았습니다",
         ErrorCode::InvalidSetting => {
             "이 설정은 받을 수 없습니다(이 PC의 사설 주소가 아님, 1024 미만이거나 같은 포트, 쓸 수 없는 이름). 저장하지 않았습니다"
         }
         ErrorCode::ConfigLocked => {
-            "긴급 차단 중이라 설정을 넓히는 변경(등록·완화하는 수정·신뢰·승인·키 가져오기)은 하지 않았습니다. 비활성화·지우기·잊기·폐기와 좁히기만 하는 수정은 됩니다. 차단을 해제한 뒤 다시 하세요"
+            "긴급 차단 중이라 설정을 넓히는 변경(등록·완화하는 수정·신뢰·승인·키 가져오기)은 하지 않았습니다. 비활성화·지우기·잊기·폐기와 좁히기만 하는 수정(민감한 열 이름을 더하는 것 포함)은 됩니다. 백업 만들기·복원과 민감한 열 이름을 빼는 변경은 차단 중에는 하지 않습니다. 차단을 해제한 뒤 다시 하세요"
         }
         ErrorCode::ConfigNotSaved => "저장하지 못해 적용하지 않았습니다",
         ErrorCode::ConfigSaveUnknown => {
             "저장되었는지 알 수 없습니다(끄기·삭제·잊기·폐기는 지금 적용됨). 목록으로 다시 확인하세요"
+        }
+        ErrorCode::RoomRunning => {
+            "그 방의 CLI가 실행 중이라 기록을 지우지 않았습니다. 먼저 종료하세요"
+        }
+        ErrorCode::WrongPassphrase => {
+            "백업 암호가 다르거나 파일이 바뀌었거나 손상되었습니다(둘은 구별되지 않습니다). 아무것도 바꾸지 않았습니다"
         }
         ErrorCode::ReplyUnavailable => "Bridge가 응답을 만들지 못했습니다",
         ErrorCode::Internal => "알 수 없는 내부 오류",
@@ -534,10 +571,47 @@ pub fn ok_result(ok: &OkResult) -> String {
         OkResult::Network(_) => "네트워크 설정을 읽었습니다.".to_owned(),
         OkResult::ConfigSaved(s) => config_saved(s),
         OkResult::ExecProfiles(_) => "실행 프로필 목록을 읽었습니다.".to_owned(),
+        OkResult::PcActivity(_) => "활동 현황을 읽었습니다.".to_owned(),
+        OkResult::Retention(_) => "보관 기간을 읽었습니다.".to_owned(),
+        OkResult::ServerKeys(_) => "서버 키 정보를 읽었습니다.".to_owned(),
+        OkResult::AiSettings(_) => "AI 루트 폴더 설정을 읽었습니다.".to_owned(),
+        OkResult::AiRootReview(r) => format!(
+            "아직 저장되지 않았습니다. 이 폴더로 바꾸면 실행 중인 레인 {}개가 모두 끝납니다. 확인 문구로 \"{}\" 입력이 필요합니다.",
+            r.running_lanes,
+            r.word.as_str()
+        ),
+        OkResult::AiRootRefused(r) => ai_root_refusal(r.reason, r.forbidden),
+        OkResult::ExecModelReview(r) => format!(
+            "아직 바뀐 것은 없습니다. 모델·작업 폴더 방식이 바뀌면 이 프로필의 승인 대기와 AI 세션이 끝납니다. 확인 문구로 \"{}\" 입력이 필요합니다.",
+            r.word.as_str()
+        ),
+        OkResult::AiModelCatalog(_) => {
+            "모델 정보를 읽었습니다(확인되지 않은 값입니다. 모델 이름은 직접 입력하세요)."
+                .to_owned()
+        }
+        OkResult::AiParticipants(_) => "AI 에이전트 목록을 읽었습니다.".to_owned(),
+        OkResult::AiProjects(_) => "프로젝트 폴더 목록을 읽었습니다.".to_owned(),
         // S5b shows the review itself (items, measured file, the word to type).
         OkResult::ExecProfileReview(r) => format!(
             "아직 바뀐 것은 없습니다. 내용을 확인한 뒤 확인 문구로 \"{}\" 입력이 필요합니다.",
             r.word.as_str()
+        ),
+        OkResult::McpStatus(_) => "MCP 연결 상태를 읽었습니다.".to_owned(),
+        OkResult::McpDetected(d) => mcp_detected_summary(d),
+        // Also the answer to an `mcpApply` without a matching confirmation.
+        OkResult::McpPreview(_) => MCP_PREVIEW_AGAIN.to_owned(),
+        OkResult::McpManual(m) => mcp_manual_line(m),
+        OkResult::McpRefused(r) => mcp_refused_line(r.reason),
+        OkResult::McpReview(r) => format!(
+            "아직 바뀐 것은 없습니다. 내용을 확인한 뒤 확인 문구로 \"{}\" 입력이 필요합니다.",
+            safe_name(r.word.as_str())
+        ),
+        // P4e: the AI talk group's schedules.
+        OkResult::ScheduleList(_) => "AI 예약 목록을 읽었습니다.".to_owned(),
+        OkResult::ScheduleRefused(r) => format!(
+            "Bridge가 이 작업을 실행하지 않았습니다(바뀐 것 없음): {} ({})",
+            schedule_refusal(r.reason),
+            safe_name(r.schedule_id.as_str())
         ),
     }
 }
@@ -586,8 +660,9 @@ pub fn config_saved(s: &ConfigSaved) -> String {
             )
         }
         ConfigDone::NetworkSaved(n) => format!(
-            "네트워크 설정을 저장했습니다(같은 네트워크 접속: {}). Bridge를 다시 시작해야 적용됩니다",
-            if n.lan_access { "켬" } else { "끔" }
+            "네트워크 설정을 저장했습니다(같은 네트워크 접속: {}, 인터넷 접속: {}). Bridge를 다시 시작해야 적용됩니다",
+            if n.lan_access { "켬" } else { "끔" },
+            if n.external_access { "켬" } else { "끔" }
         ),
         ConfigDone::ExecProfileCreated(p) => {
             format!("실행 프로필을 등록했습니다: {}", p.profile_id.as_str())
@@ -605,6 +680,142 @@ pub fn config_saved(s: &ConfigSaved) -> String {
             "작업 폴더 이름을 저장했습니다: {}. 재승인은 필요 없고, 휴대폰은 프로필 목록을 다시 읽을 때 새 이름을 봅니다",
             p.profile_id.as_str()
         ),
+        ConfigDone::SshKeyReplaced(k) => format!(
+            "SSH 키를 바꿨습니다: {} ({}, {}). 이 키를 쓰던 원격 세션은 끝났고, 원격 서버의 authorized_keys에 새 공개키를 넣어야 합니다",
+            k.key_id.as_str(),
+            k.algorithm.as_str(),
+            k.fingerprint.as_str()
+        ),
+        ConfigDone::CliSessionsEnded(c) => format!(
+            "AI CLI {}개를 종료했습니다. 방은 그대로이며 다시 시작할 수 있습니다",
+            c.count
+        ),
+        ConfigDone::RetentionSaved(r) => format!(
+            "보관 기간을 저장했습니다({}). 다음 정리(1시간 이내)부터 적용됩니다",
+            retention_summary(r)
+        ),
+        ConfigDone::HistoryCleared(r) => format!(
+            "방 {}의 대화 기록을 지웠습니다. 감사 기록에 남았습니다",
+            r.room_id.as_str()
+        ),
+        ConfigDone::ServerCertRenewed(c) => format!(
+            "서버 인증서를 갱신했습니다(만료일 {}). 같은 키라서 휴대폰은 그대로 연결됩니다",
+            unix_day(c.not_after)
+        ),
+        ConfigDone::ServerKeyPrepared(n) => format!(
+            "다음 서버 키를 준비했습니다: {}. 휴대폰이 다음에 연결할 때 알립니다. {}까지 교체하세요",
+            n.fingerprint.as_str(),
+            unix_day(n.activate_by)
+        ),
+        ConfigDone::ServerKeyCancelled(k) => {
+            format!("준비한 서버 키를 취소했습니다: {}", k.fingerprint.as_str())
+        }
+        ConfigDone::ServerKeyActivated(k) => format!(
+            "서버 키를 교체했습니다. 새 서버 키: {}. 모든 연결이 끊겼고, 새 키를 확인하지 않은 휴대폰은 다시 페어링해야 합니다",
+            k.fingerprint.as_str()
+        ),
+        ConfigDone::DeviceCaReplaced(c) => format!(
+            "기기 CA를 새로 만들었습니다. 기기 {}대를 폐기했고 모든 연결이 끊겼습니다. 새 서버 키: {}. 모든 휴대폰을 다시 페어링하세요",
+            c.revoked,
+            c.fingerprint.as_str()
+        ),
+        ConfigDone::ProfileSensitiveSaved(p) => format!(
+            "민감한 열 이름을 저장했습니다: 프로필 {}. 이 프로필의 열린 세션과 대기 중인 승인은 끝났습니다",
+            p.profile_id.as_str()
+        ),
+        ConfigDone::BackupCreated(b) => format!(
+            "백업 파일을 만들었습니다(프로필 {}개, SSH 키 {}개). 파일의 SHA-256: {}. 암호는 저장하지 않았습니다. 암호가 맞게 걸렸는지 `backup verify`로 확인하세요",
+            b.profiles.as_slice().len(),
+            b.ssh_keys.as_slice().len(),
+            b.sha256.as_str()
+        ),
+        ConfigDone::BackupInspected(b) => backup_summary_lines(b).join("\n"),
+        ConfigDone::AiSettingsSaved(a) => {
+            if a.root_changed {
+                format!(
+                    "AI 루트 폴더를 저장했습니다(버전 {}). 실행 중이던 레인 {}개를 끝냈습니다",
+                    a.revision.get(),
+                    a.lanes_ended
+                )
+            } else {
+                format!("AI 루트 폴더는 그대로입니다(버전 {})", a.revision.get())
+            }
+        }
+        ConfigDone::ExecProfileAgentSaved(p) => format!(
+            "에이전트 정보(핸들, 종류, 아이콘)를 바꿨습니다: {}. 승인과 세션은 그대로입니다",
+            p.profile_id.as_str()
+        ),
+        ConfigDone::ExecProfileModelSaved(p) => format!(
+            "에이전트의 모델·작업 폴더 방식을 바꿨습니다: {}. 이 프로필의 승인 대기와 AI 세션은 끝났습니다",
+            p.profile_id.as_str()
+        ),
+        ConfigDone::AiAgentIconSaved(i) => format!(
+            "에이전트 아이콘을 바꿨습니다: {} ({})",
+            i.profile_id.as_str(),
+            i.icon.as_str()
+        ),
+        ConfigDone::AiAgentIconCleared(p) => {
+            format!("에이전트 아이콘을 지웠습니다: {}", p.profile_id.as_str())
+        }
+        ConfigDone::McpFeatureSaved(f) => format!(
+            "기능 스위치를 저장했습니다: {} {} (버전 {})",
+            mcp_feature_name(f.feature),
+            if f.on { "켬" } else { "끔" },
+            f.revision.get()
+        ),
+        ConfigDone::McpPortSaved(p) => format!(
+            "MCP 포트를 저장했습니다: {} (버전 {}). 다른 포트로 바꿔 열지는 않습니다",
+            p.port,
+            p.revision.get()
+        ),
+        ConfigDone::CliVerifiedSaved(v) => format!(
+            "직접 확인한 버전에 더했습니다: {} {} (버전 {})",
+            mcp_adapter_name(v.adapter),
+            safe_name(v.version.as_str()),
+            v.revision.get()
+        ),
+        ConfigDone::CliVerifiedRemoved(v) => format!(
+            "직접 확인한 버전에서 뺐습니다: {} {} (버전 {}). 이 버전에는 Bridge가 설정 파일을 고치지 않습니다",
+            mcp_adapter_name(v.adapter),
+            safe_name(v.version.as_str()),
+            v.revision.get()
+        ),
+        ConfigDone::McpApplied(w) => {
+            mcp_written_line("CLI 설정 파일에 Bridge 항목을 넣었습니다", w)
+        }
+        ConfigDone::McpRemoved(w) => {
+            mcp_written_line("CLI 설정 파일에서 Bridge가 쓴 항목을 지웠습니다", w)
+        }
+        ConfigDone::McpRestored(w) => mcp_written_line(
+            "CLI 설정 파일을 Bridge가 마지막으로 쓰기 전으로 되돌렸습니다(되돌리기 전 파일도 백업함)",
+            w,
+        ),
+        // Never the value: the desktop shows it once in its own window.
+        ConfigDone::McpStaticTokenIssued(i) => format!(
+            "읽기 전용 토큰을 발급했습니다: {}. 값은 따로 열린 창에서 한 번만 보여 주며, Bridge와 이 PC 화면은 값을 보관하지 않습니다",
+            safe_name(i.profile_id.as_str())
+        ),
+        ConfigDone::McpStaticTokenRevoked(p) => format!(
+            "읽기 전용 토큰을 폐기했습니다: {}. 그 토큰으로는 더 이상 접속할 수 없습니다",
+            safe_name(p.profile_id.as_str())
+        ),
+        // P4e: the AI talk group's schedules (audited as `scheduleChanged`).
+        ConfigDone::SchedulePaused(c) => format!(
+            "예약을 일시정지했습니다: {}. 다시 시작할 때까지 실행되지 않습니다",
+            safe_name(c.schedule_id.as_str())
+        ),
+        ConfigDone::ScheduleResumed(c) => format!(
+            "예약을 다시 시작했습니다: {}. 다음 실행 시각부터 실행됩니다",
+            safe_name(c.schedule_id.as_str())
+        ),
+        ConfigDone::ScheduleDeleted(c) => format!(
+            "예약을 삭제했습니다: {}. 더 이상 실행되지 않습니다",
+            safe_name(c.schedule_id.as_str())
+        ),
+        ConfigDone::BackupRestored(r) => format!(
+            "백업을 복원했습니다: 프로필 {}개와 SSH 키 {}개를 더했고, 이미 같은 내용이 있던 {}개는 그대로 두었습니다. 복원한 프로필의 SSH 호스트 키는 처음 접속할 때 PC에서 다시 승인해야 합니다",
+            r.profiles, r.ssh_keys, r.skipped
+        ),
         ConfigDone::DevicePermissionSet(p) => format!(
             "기기 {}의 방 만들기 권한을 {}. 연결 중인 휴대폰에도 다음 요청부터 적용됩니다",
             p.device_id,
@@ -615,6 +826,10 @@ pub fn config_saved(s: &ConfigSaved) -> String {
             }
         ),
     };
+    // Opening a backup file writes nothing: no save to report.
+    if matches!(s.change, ConfigDone::BackupInspected(_)) {
+        return what;
+    }
     let save = match s.save {
         ConfigSave::Saved => "저장됨",
         ConfigSave::SavedRollbackProtectionBehind => "저장됨, 되돌림 보호는 한 세대 뒤",
@@ -1322,7 +1537,8 @@ pub fn read_error(what: &str, e: &RequestError) -> String {
 
 // Status (section 3.2).
 
-pub const EXTERNAL_ACCESS: &str = "차단됨 — 보안 검증(G4)이 끝나지 않아 켤 수 없습니다.";
+pub const EXTERNAL_ACCESS: &str =
+    "네트워크 화면에서 켜고 끕니다(기본 꺼짐). 지금 상태와 접속 주소는 네트워크 화면에 나옵니다.";
 pub const DEV_BUILD_NOTE: &str =
     "ⓘ 현재 개발 빌드는 이 PC 안에서만 연결됩니다. 일반 휴대폰 페어링은 아직 사용할 수 없습니다.";
 
@@ -1532,6 +1748,14 @@ pub fn times(d: &Device) -> String {
     )
 }
 
+/// When the device was last seen connected (J1).
+pub fn last_seen(d: &Device) -> String {
+    match &d.last_seen {
+        LastSeen::NotRecorded(_) => "마지막 접속 기록 없음".to_owned(),
+        LastSeen::At(a) => format!("마지막 접속 {}", unix_time(a.at)),
+    }
+}
+
 pub fn connections(d: &Device) -> String {
     if d.connection_count_is_minimum {
         format!("연결 최소 {}", d.connection_count)
@@ -1582,7 +1806,30 @@ pub fn audit_event(e: &Label<AuditEvent>) -> &'static str {
         Some(AuditEvent::DeviceRevoked) => "기기 폐기",
         Some(AuditEvent::EmergencyLocked) => "긴급 차단",
         Some(AuditEvent::EmergencyUnlocked) => "긴급 차단 해제",
-        None => "알 수 없는 사건",
+        // Stored names without a wire name of their own (PC admin additions).
+        None => match e.wire() {
+            "connectionRefused" => "연결 거부(인증 실패)",
+            "historyCleared" => "대화 기록 지움(PC)",
+            "cliSessionsEnded" => "CLI 세션 모두 종료(PC)",
+            "serverCertRenewed" => "서버 인증서 갱신",
+            "serverKeyPrepared" => "다음 서버 키 준비",
+            "serverKeyCancelled" => "다음 서버 키 취소",
+            "serverKeyReplaced" => "서버 키 교체",
+            "deviceCaReplaced" => "기기 CA 교체(모든 기기 폐기)",
+            "retentionPruned" => "오래된 감사 기록 정리(보존 기간)",
+            // AI talk group (G5). The detail never has the folder path.
+            "aiSettingsChanged" => "AI 루트 폴더 변경",
+            "aiGroupParticipantChanged" => "AI 그룹 참여 변경",
+            // MCP connection on the PC (P3g2). The detail never has a path or a token.
+            "mcpFeatureChanged" => "MCP 기능 스위치 변경",
+            "mcpSettingsChanged" => "MCP 포트 변경",
+            "cliVerifiedChanged" => "직접 확인한 CLI 버전 변경",
+            "mcpRegistrationChanged" => "CLI 설정 파일의 MCP 항목 변경(적용·제거·복원)",
+            "mcpStaticTokenChanged" => "MCP 읽기 토큰 발급·폐기",
+            // AI talk group schedules on the PC (P4e). The detail never has the instruction.
+            "scheduleChanged" => "예약 작업 변경(일시정지·재개·삭제)",
+            _ => "알 수 없는 사건",
+        },
     }
 }
 
@@ -1710,6 +1957,18 @@ pub fn config_list_name(screen: ConfigScreen) -> &'static str {
         ConfigScreen::Network => "네트워크 설정",
         ConfigScreen::DevicePermissions => "기기 권한",
         ConfigScreen::ExecProfiles => "AI CLI 프로필 목록",
+        ConfigScreen::Activity => "활동 현황",
+        ConfigScreen::Retention => "보관 기간",
+        ConfigScreen::ServerKeys => "서버 키",
+        ConfigScreen::AiChat => "AI 채팅 설정",
+        ConfigScreen::AiSettings => "AI 루트 폴더 설정",
+        ConfigScreen::AiProjects => "프로젝트 폴더 목록",
+        ConfigScreen::AiParticipants => "AI 에이전트 목록",
+        ConfigScreen::AiModels => "모델 정보",
+        ConfigScreen::Mcp => "MCP 연결 상태",
+        ConfigScreen::McpDetect => "버전 감지 결과",
+        ConfigScreen::McpPreview => "설정 미리보기",
+        ConfigScreen::Schedules => "AI 예약 목록",
     }
 }
 
@@ -1742,6 +2001,18 @@ pub fn config_outcome(screen: ConfigScreen, o: &ChangeOutcome) -> String {
         }
         (ConfigScreen::ExecProfiles, ChangeOutcome::NotRun(Refusal::Error(code))) => {
             match exec_error(*code) {
+                Some(why) => format!("Bridge가 이 작업을 실행하지 않았습니다: {why}"),
+                None => change_outcome(o),
+            }
+        }
+        (ConfigScreen::AiChat, ChangeOutcome::NotRun(Refusal::Error(code))) => {
+            match ai_root_error(*code) {
+                Some(why) => format!("Bridge가 이 작업을 실행하지 않았습니다: {why}"),
+                None => change_outcome(o),
+            }
+        }
+        (ConfigScreen::Mcp, ChangeOutcome::NotRun(Refusal::Error(code))) => {
+            match mcp_error(*code) {
                 Some(why) => format!("Bridge가 이 작업을 실행하지 않았습니다: {why}"),
                 None => change_outcome(o),
             }
@@ -1820,6 +2091,7 @@ pub const CHANNEL_BINDING_PROMPT: &str = "채널 바인딩을 완화하려면 if
 pub const PROFILE_YES_PROMPT: &str = "이 대상을 등록하려면 yes를 입력하세요:";
 pub const PROFILE_ID_PROMPT: &str = "비활성화하려면 프로필 ID 전체를 입력하세요:";
 pub const KEY_ID_PROMPT: &str = "지우려면 키 ID 전체를 입력하세요:";
+pub const KEY_REPLACE_PROMPT: &str = "바꾸려면 키 ID 전체를 입력하세요:";
 pub const HOST_KEY_TAIL_PROMPT: &str = "같으면 위 지문의 마지막 8자를 입력하세요:";
 pub const ENDPOINT_PROMPT: &str = "잊으려면 호스트:포트를 입력하세요:";
 pub const APPROVAL_CODE_PROMPT: &str = "휴대폰에 표시된 6자리 코드를 입력하세요:";
@@ -2197,7 +2469,14 @@ pub fn ssh_key_line(k: &SshKeyView) -> String {
         safe_name(k.cipher.as_str()),
         safe_name(k.fingerprint.as_str()),
         unix_time(k.imported_at),
-        if k.in_use { " · 사용 중" } else { "" }
+        if k.in_use {
+            format!(
+                " · 사용 중(프로필 {}개)",
+                k.profiles.as_slice().len() as u64 + u64::from(k.profiles_omitted)
+            )
+        } else {
+            String::new()
+        }
     )
 }
 
@@ -2209,12 +2488,360 @@ pub fn key_import_lines(k: &SshKeyImport) -> Vec<String> {
     ]
 }
 
-pub fn key_remove_lines(id: &SshKeyId) -> Vec<String> {
+pub fn key_remove_lines(k: &SshKeyView) -> Vec<String> {
+    let mut lines = vec![format!("지울 키: {}", safe_name(k.key_id.as_str()))];
+    lines.extend(key_impact_lines(k));
+    lines.push(KEY_REMOVE_NOTE.to_owned());
+    lines
+}
+
+/// What a key's removal or replacement touches (L4): the profiles that name it and the remote
+/// sessions that end.
+pub fn key_impact_lines(k: &SshKeyView) -> Vec<String> {
+    let mut lines = Vec::new();
+    if k.profiles.as_slice().is_empty() {
+        lines.push("이 키를 쓰는 활성 프로필: 없음".to_owned());
+    } else {
+        let ids: Vec<String> = k
+            .profiles
+            .as_slice()
+            .iter()
+            .map(|p| safe_name(p.as_str()))
+            .collect();
+        let more = if k.profiles_omitted > 0 {
+            format!(" 외 {}개", k.profiles_omitted)
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "이 키를 쓰는 활성 프로필: {}{more}",
+            ids.join(", ")
+        ));
+    }
+    lines.push(format!("끝나는 원격 세션: {}개", k.active_sessions));
+    lines
+}
+
+pub fn key_replace_lines(k: &SshKeyView, path: &bridge_admin::proto::PcPath) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "바꿀 키: {} · {}",
+            safe_name(k.key_id.as_str()),
+            quoted_name(&safe_name(k.name.as_str()))
+        ),
+        format!("지금 지문: {}", safe_name(k.fingerprint.as_str())),
+        format!("PC의 새 키 파일: {}", safe_name(path.as_str())),
+    ];
+    lines.extend(key_impact_lines(k));
+    lines.push(KEY_IMPORT_NOTE.to_owned());
+    lines
+}
+
+pub fn key_sessions_end(n: u32) -> String {
+    format!("이 키를 쓰는 원격 세션 {n}개가 바로 끝납니다.")
+}
+
+pub fn key_replace_warnings(k: &SshKeyView) -> Vec<String> {
+    let mut out = vec![
+        "키를 바꾸면 지문이 바뀝니다. 원격 서버의 authorized_keys에 새 공개키를 넣어야 접속됩니다."
+            .to_owned(),
+        "옛 키로 받은 승인은 새 키에 쓰이지 않습니다.".to_owned(),
+    ];
+    if k.active_sessions > 0 {
+        out.push(key_sessions_end(k.active_sessions));
+    }
+    out
+}
+
+// ------------------------------------------------------------------ activity (J2, J3, J4, B5, H4)
+
+pub const CLI_END_ALL_PROMPT: &str = "모든 AI CLI를 종료하려면 \"모두 종료\"를 입력하세요:";
+pub const CLI_END_ALL_WARNING: &str = "실행 중인 모든 AI CLI 프로세스를 바로 끝냅니다. 저장 안 된 CLI 작업은 잃을 수 있습니다. 긴급 차단과는 다르며 기기 접속은 그대로입니다.";
+pub const HISTORY_CLEAR_PROMPT: &str = "기록을 지우려면 \"기록 삭제\"를 입력하세요:";
+pub const HISTORY_CLEAR_WARNING: &str =
+    "이 PC와 휴대폰에서 이 방의 대화 기록이 모두 사라지며 되돌릴 수 없습니다.";
+pub const HISTORY_CLEAR_RUNNING: &str =
+    "CLI가 실행 중인 방의 기록은 지울 수 없습니다. 먼저 CLI를 종료하세요.";
+pub const RETENTION_PROMPT: &str = "보관 기간을 줄이려면 yes를 입력하세요:";
+pub const RETENTION_SHORTER_WARNING: &str =
+    "보관 기간보다 오래된 기록은 다음 정리(1시간 이내) 때 지워지며 되돌릴 수 없습니다.";
+pub const RETENTION_NOTE: &str =
+    "비워 두면 기본값입니다(크기·개수 한도만, 기간으로는 지우지 않음).";
+
+pub fn cli_end_all_lines(running: usize) -> Vec<String> {
     vec![
-        format!("지울 키: {}", safe_name(id.as_str())),
-        KEY_REMOVE_NOTE.to_owned(),
+        format!("실행 중인 AI CLI: {running}개 (목록을 읽은 때 기준)"),
+        "방과 기록은 남고, 휴대폰에서 다시 시작할 수 있습니다.".to_owned(),
+        "감사 기록에 먼저 남긴 뒤 종료합니다.".to_owned(),
     ]
 }
+
+pub fn history_clear_lines(room: &RoomId, name: &str) -> Vec<String> {
+    vec![
+        format!(
+            "방: {} · {}",
+            quoted_name(&safe_name(name)),
+            safe_name(room.as_str())
+        ),
+        "감사 기록에 '대화 기록 지움(PC)'으로 남습니다.".to_owned(),
+    ]
+}
+
+// ------------------------------------------------------------------ sensitive columns and backup (L8, L5)
+
+pub const SENSITIVE_YES_PROMPT: &str = "민감한 열 이름을 저장하려면 yes를 입력하세요:";
+pub const SENSITIVE_WARNING: [&str; 3] = [
+    "이름이 맞는 열의 값은 Bridge가 휴대폰으로 보내기 전에 가립니다. SQL 문장에 그 이름이 나오면 결과의 모든 열을 가립니다.",
+    "보안 경계가 아닙니다: 뷰·별칭처럼 이름을 바꾸는 SQL은 가리지 못합니다. 읽을 수 없게 하려면 DB 계정의 권한으로 막으세요.",
+    "저장하면 이 프로필의 열린 세션과 대기 중인 승인이 끝납니다. 이름을 더하는 것은 긴급 차단 중에도 되고, 빼는 것은 되지 않습니다.",
+];
+pub const BACKUP_PASSPHRASE_PROMPT: &str = "백업 암호(12자 이상, 화면에 표시되지 않음):";
+pub const BACKUP_PASSPHRASE_AGAIN_PROMPT: &str = "백업 암호를 한 번 더 입력하세요:";
+pub const BACKUP_PASSPHRASE_DIFFERENT: &str =
+    "두 번 입력한 암호가 다릅니다. 아무것도 만들지 않았습니다.";
+pub const BACKUP_RESTORE_PROMPT: &str = "복원하려면 \"백업 복원\"을 입력하세요:";
+/// What is and is not in a backup (shown with every backup dialog).
+pub const BACKUP_CONTENT_NOTE: [&str; 3] = [
+    "백업에 들어가는 것: 사용 중인 접속 프로필과 암호화된 SSH 키 파일뿐입니다(키 파일은 암호화된 그대로).",
+    "들어가지 않는 것: 비밀번호, 등록된 휴대폰(기기), 승인 키, 감사 기록, 신뢰한 호스트 키, 방.",
+    "암호는 이 PC에 저장하지 않습니다. 잃어버리면 백업을 열 수 없고 되살릴 방법이 없습니다.",
+];
+pub const BACKUP_RESTORE_WARNING: [&str; 3] = [
+    "복원은 없는 프로필과 키를 더하기만 합니다. 같은 ID에 내용이 다른 항목이 있으면 아무것도 복원하지 않습니다.",
+    "복원한 프로필의 SSH 호스트 키는 신뢰한 적이 없는 상태입니다. 처음 접속할 때 PC에서 호스트 키를 다시 승인해야 합니다.",
+    "비밀번호, 휴대폰(기기), 승인 키, 감사 기록은 백업에 없으므로 복원되지 않습니다. 휴대폰은 다시 페어링하고 승인 키는 다시 승인해야 합니다.",
+];
+
+// The backup screen (L5): the file's path, the three buttons, what was last looked at.
+pub const BACKUP_TITLE: &str = "암호화된 백업";
+pub const BACKUP_PATH_LABEL: &str = "백업 파일(이 PC의 절대 경로)";
+pub const BACKUP_PASSPHRASE_NOTE: &str = "암호는 버튼을 누르면 나오는 확인 창에서 입력합니다. 화면에 표시되지 않고, 쓴 뒤에 바로 지우며, 어디에도 기록하거나 저장하지 않습니다.";
+pub const BACKUP_CREATE_BUTTON: &str = "백업 만들기…";
+pub const BACKUP_INSPECT_BUTTON: &str = "파일 검사…";
+pub const BACKUP_RESTORE_BUTTON: &str = "복원…";
+pub const BACKUP_LOCKED_NOTE: &str = "긴급 차단 중에는 백업 만들기와 복원을 할 수 없습니다. 파일 검사는 됩니다. 차단을 해제한 뒤 다시 하세요.";
+pub const BACKUP_RESTORE_NEEDS_INSPECT: &str = "복원하려면 먼저 같은 파일을 ‘파일 검사’로 열어 내용과 SHA-256을 확인하세요. 복원은 검사한 그 파일에만 합니다.";
+pub const BACKUP_RESTORE_OTHER_FILE: &str =
+    "마지막으로 검사한 파일과 경로가 다릅니다. 이 파일을 먼저 ‘파일 검사’로 확인하세요.";
+pub const BACKUP_INSPECTED_TITLE: &str = "마지막으로 검사한 백업(복원은 이 내용에만 합니다)";
+
+pub fn sensitive_too_many() -> String {
+    format!(
+        "민감한 열 이름은 {}개까지입니다.",
+        bridge_admin::proto::SENSITIVE_PATTERNS_MAX
+    )
+}
+
+pub fn sensitive_unusable(w: &str) -> String {
+    format!(
+        "민감한 열 이름으로 쓸 수 없습니다: {} (영문 소문자·숫자·_ $ #와 *만, 64자까지, *만으로 된 것과 **는 안 됨)",
+        safe_name(w)
+    )
+}
+
+pub fn sensitive_lines(
+    profile: &ProfileId,
+    patterns: &[bridge_admin::proto::SensitivePattern],
+) -> Vec<String> {
+    let shown = if patterns.is_empty() {
+        "(없음: 가리는 열이 없어집니다)".to_owned()
+    } else {
+        patterns
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    vec![
+        format!("프로필: {}", safe_name(profile.as_str())),
+        format!("민감한 열 이름: {shown}"),
+    ]
+}
+
+pub fn backup_create_lines(path: &bridge_admin::proto::PcPath) -> Vec<String> {
+    vec![
+        format!("새 백업 파일: {}", safe_name(path.as_str())),
+        "이미 있는 파일이면 만들지 않습니다. 파일은 이 PC 사용자만 읽을 수 있게 만듭니다."
+            .to_owned(),
+        "감사 기록에 '백업 만들기'가 먼저 남습니다.".to_owned(),
+    ]
+}
+
+pub fn backup_inspect_lines(path: &bridge_admin::proto::PcPath) -> Vec<String> {
+    vec![
+        format!("백업 파일: {}", safe_name(path.as_str())),
+        "열어서 내용만 보여 줍니다. 아무것도 바꾸지 않습니다.".to_owned(),
+    ]
+}
+
+/// What a backup file holds and its SHA-256 (the restore is for exactly this file).
+pub fn backup_summary_lines(b: &bridge_admin::proto::BackupSummaryView) -> Vec<String> {
+    let mut lines = vec![
+        format!("만든 때: {}", safe_name(b.created_at.as_str())),
+        format!("파일의 SHA-256: {}", b.sha256.as_str()),
+        format!("접속 프로필 {}개", b.profiles.as_slice().len()),
+    ];
+    for p in b.profiles.as_slice() {
+        lines.push(format!(
+            "  {} · {} · {}",
+            safe_name(p.profile_id.as_str()),
+            match p.kind {
+                bridge_admin::proto::ProfileKind::Ssh => "SSH",
+                bridge_admin::proto::ProfileKind::Db => "DB",
+            },
+            match p.env_label {
+                bridge_admin::proto::EnvLabel::Prod => "운영",
+                bridge_admin::proto::EnvLabel::Dev => "개발",
+            }
+        ));
+    }
+    lines.push(format!(
+        "SSH 키 {}개(암호화된 채로)",
+        b.ssh_keys.as_slice().len()
+    ));
+    for k in b.ssh_keys.as_slice() {
+        lines.push(format!(
+            "  {} · {} · {}",
+            safe_name(k.key_id.as_str()),
+            quoted_name(&safe_name(k.name.as_str())),
+            safe_name(k.fingerprint.as_str())
+        ));
+    }
+    lines
+}
+
+pub fn backup_restore_lines(
+    path: &bridge_admin::proto::PcPath,
+    b: &bridge_admin::proto::BackupSummaryView,
+) -> Vec<String> {
+    let mut lines = vec![format!("복원할 파일: {}", safe_name(path.as_str()))];
+    lines.extend(backup_summary_lines(b));
+    lines.push(
+        "이 SHA-256의 파일만 복원합니다. 그사이 파일이 바뀌었으면 아무것도 복원하지 않습니다."
+            .to_owned(),
+    );
+    lines
+}
+
+fn days_text(d: Option<u32>) -> String {
+    d.map_or_else(|| "기본값".to_owned(), |d| format!("{d}일"))
+}
+
+/// One line: the history and the audit retention.
+pub fn retention_summary(r: &bridge_admin::proto::RetentionSpec) -> String {
+    format!(
+        "대화 기록 {} · 감사 기록 {}",
+        days_text(r.history_days),
+        days_text(r.audit_days)
+    )
+}
+
+pub fn retention_lines(
+    old: Option<&bridge_admin::proto::RetentionSpec>,
+    new: &bridge_admin::proto::RetentionSpec,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(old) = old {
+        lines.push(format!("지금: {}", retention_summary(old)));
+    }
+    lines.push(format!("저장할 값: {}", retention_summary(new)));
+    lines.push(RETENTION_NOTE.to_owned());
+    lines
+}
+
+pub fn retention_days_unusable(t: &str) -> String {
+    format!(
+        "보관 기간은 {}~{}일 사이 숫자로 입력하세요(비우면 기본값): {}",
+        bridge_admin::proto::RETENTION_DAYS_MIN,
+        bridge_admin::proto::RETENTION_DAYS_MAX,
+        safe_name(t)
+    )
+}
+
+pub fn failure_reason(r: bridge_admin::proto::ConnectionFailureReason) -> &'static str {
+    use bridge_admin::proto::ConnectionFailureReason as F;
+    match r {
+        F::Tls => "TLS 실패(인증서 없음·다른 인증서)",
+        F::TlsTimeout => "TLS 시간 초과",
+        F::Revoked => "폐기된 기기",
+        F::Expired => "만료된 인증서",
+        F::UnknownDevice => "등록되지 않은 기기",
+    }
+}
+
+/// One refused connection: when, why, from where, how many in a row.
+pub fn failure_line(f: &bridge_admin::proto::ConnectionFailureView) -> String {
+    let count = f.count.get();
+    format!(
+        "{} · {} · {}{}",
+        unix_time(f.at),
+        failure_reason(f.reason),
+        safe_name(f.source.as_str()),
+        if count > 1 {
+            format!(" · {count}회")
+        } else {
+            String::new()
+        }
+    )
+}
+
+pub fn failure_totals_line(t: &bridge_admin::proto::ConnectionFailureTotals) -> String {
+    format!(
+        "시작 후 거부: TLS {} · 시간 초과 {} · 폐기 {} · 만료 {} · 미등록 {}",
+        t.tls.get(),
+        t.tls_timeout.get(),
+        t.revoked.get(),
+        t.expired.get(),
+        t.unknown_device.get()
+    )
+}
+
+pub fn ai_phase(p: bridge_admin::proto::AiRoomPhase) -> &'static str {
+    use bridge_admin::proto::AiRoomPhase as A;
+    match p {
+        A::Validating => "확인 중",
+        A::Starting => "시작 중",
+        A::AwaitingReady => "준비 대기",
+        A::Active => "실행 중",
+        A::Ended => "종료됨",
+        A::Interrupted => "중단됨(재시작 후)",
+        A::Failed => "시작 실패",
+    }
+}
+
+/// One AI room: name, profile, phase and since when, waiting approvals, control. No output.
+pub fn ai_room_line(r: &bridge_admin::proto::AiRoomActivity) -> String {
+    let profile = r.profile_name.as_ref().map_or_else(
+        || format!("프로필 {} (없음)", short_id(r.profile_id.as_str())),
+        |n| quoted_name(&safe_name(n.as_str())),
+    );
+    let since = if r.since.seconds().is_some() {
+        format!(" · {}부터", unix_time(r.since))
+    } else {
+        String::new()
+    };
+    let lease = r.lease_holder.map_or_else(String::new, |d| {
+        format!(" · 조작 기기 {}", short_id(&d.to_string()))
+    });
+    format!(
+        "{} · {} · {}{} · 승인 대기 {}{}",
+        quoted_name(&safe_name(r.name.as_str())),
+        profile,
+        ai_phase(r.phase),
+        since,
+        r.pending_approvals,
+        lease
+    )
+}
+
+pub fn ai_omitted_line(n: u32) -> String {
+    format!("표시하지 못한 방 {n}개")
+}
+
+pub const AI_OFF: &str = "이 Bridge에서는 AI 방이 꺼져 있습니다.";
+pub const NO_FAILURES: &str = "시작 후 거부된 연결이 없습니다.";
+pub const ACTIVITY_NOTE: &str =
+    "메모리에서 읽은 현황입니다. 출력·메시지·프로세스 번호는 보이지 않습니다.";
 
 pub fn host_key_line(k: &HostKeyView) -> String {
     format!(
@@ -2416,12 +3043,12 @@ pub fn start_exited(code: Option<u32>, last: Option<ShutdownMeaning>) -> String 
 /// Shown in the dialog that turns same-network access on, and on the network screen.
 pub const LAN_WARNING: [&str; 4] = [
     "같은 네트워크 접속을 켜면 Bridge가 이 PC의 사설 주소에서 기다립니다. 같은 공유기에 연결된 다른 기기도 이 포트에 연결을 시도할 수 있습니다.",
-    "사설·링크 로컬·루프백 주소에서 온 연결만 받고, 그 밖의 연결은 TLS 전에 끊습니다. 주소마다 연결 수와 빈도를 제한합니다.",
-    "외부(인터넷) 접속은 여전히 막혀 있습니다. 공유기에서 포트 포워딩을 열지 마세요.",
+    "사설·링크 로컬·루프백·사설 VPN(100.64.0.0/10, Tailscale 등) 주소에서 온 연결만 받고, 그 밖의 연결은 TLS 전에 끊습니다. 주소마다 연결 수와 빈도를 제한합니다.",
+    "인터넷 접속은 따로 켜야 합니다(아래 '인터넷 접속'). 켜지 않았으면 공유기에서 포트 포워딩을 열지 마세요.",
     LAN_FIREWALL,
 ];
 #[cfg(windows)]
-const LAN_FIREWALL: &str = "다음 시작 때 Windows 방화벽이 agettalk-bridge의 '개인 네트워크' 허용을 물을 수 있습니다. 개인 네트워크만 허용하고 공용 네트워크는 허용하지 마세요.";
+const LAN_FIREWALL: &str = "저장할 때 Windows가 관리자 권한을 한 번 물으면, 이 프로그램이 Windows 방화벽에 좁은 허용 규칙 하나(agettalk-bridge만, TCP, 서비스·페어링 포트만, 개인·도메인 네트워크만)를 만듭니다. 접속을 끄거나 포트를 바꾸면 규칙을 지우거나 고칩니다.";
 #[cfg(target_os = "macos")]
 const LAN_FIREWALL: &str = "macOS 방화벽이 켜져 있으면 다음 시작 때 agettalk-bridge가 들어오는 연결을 받을지 물을 수 있습니다(서명 없는 개발 빌드는 다시 빌드할 때마다). 허용해도 Bridge는 사설 주소에서 온 연결만 받습니다. 공유기의 포트 포워딩은 열지 마세요.";
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -2432,9 +3059,97 @@ pub const LAN_DIALOG_WARNING: [&str; 2] = [
     LAN_DIALOG_FIREWALL,
 ];
 #[cfg(windows)]
-const LAN_DIALOG_FIREWALL: &str = "외부 접속은 여전히 막혀 있습니다. 포트 포워딩을 열지 말고, 방화벽은 개인 네트워크만 허용하세요.";
+const LAN_DIALOG_FIREWALL: &str = "저장 뒤 관리자 권한을 한 번 물으면 방화벽 허용 규칙(agettalk-bridge, 이 포트만)을 만듭니다. 거절해도 설정은 저장됩니다.";
 #[cfg(not(windows))]
-const LAN_DIALOG_FIREWALL: &str = "외부 접속은 여전히 막혀 있습니다. 포트 포워딩을 열지 말고, 방화벽은 같은 네트워크만 허용하세요.";
+const LAN_DIALOG_FIREWALL: &str =
+    "인터넷 접속을 켜지 않았으면 포트 포워딩을 열지 말고, 방화벽은 같은 네트워크만 허용하세요.";
+
+/// Shown on the network screen while internet access is ticked (owner decision 2026-12-08).
+/// Windows adds the network-profile line: the firewall rule is private and domain only.
+#[cfg(windows)]
+pub const EXTERNAL_WARNING: [&str; 5] = [
+    EXTERNAL_LINES[0],
+    EXTERNAL_LINES[1],
+    EXTERNAL_LINES[2],
+    EXTERNAL_LINES[3],
+    PUBLIC_NETWORK,
+];
+#[cfg(not(windows))]
+pub const EXTERNAL_WARNING: [&str; 4] = EXTERNAL_LINES;
+/// The firewall rule (`bridge_admin::firewall`) is for private and domain networks only.
+#[cfg(windows)]
+pub const PUBLIC_NETWORK: &str = "Windows가 이 네트워크를 '공용'으로 표시하면 방화벽 규칙이 적용되지 않아 휴대폰이 연결할 수 없습니다. 네트워크를 '개인'으로 바꾸세요('공용'은 허용하지 마세요).";
+const EXTERNAL_LINES: [&str; 4] = [
+    "인터넷 접속을 켜면 Bridge가 이 PC의 모든 주소에서 기다리고, 공인 주소에서 온 연결도 받습니다. 인터넷에 노출하는 책임은 이 PC의 주인에게 있습니다.",
+    "페어링은 계속 이 PC에서 주인이 승인해야 하고, 모든 연결은 상호 TLS(기기 인증서)로 확인합니다. 주소마다 연결 수·빈도·페어링 실패 한도도 그대로입니다.",
+    "공유기의 포트 포워딩(서비스·페어링 포트를 이 PC로)은 이 프로그램이 하지 않습니다. 주인이 직접 하고, 필요 없으면 닫으세요.",
+    "휴대폰은 아래 '외부 주소'(공인 IP나 DDNS 이름)로 접속합니다. 집 안에서도 그 주소를 쓰므로, 공유기가 NAT 루프백을 지원해야 할 수 있습니다.",
+];
+/// The same, short, for the dialog (Windows: with the network-profile line).
+#[cfg(windows)]
+pub const EXTERNAL_DIALOG_WARNING: [&str; 3] = [
+    EXTERNAL_DIALOG_LINES[0],
+    EXTERNAL_DIALOG_LINES[1],
+    PUBLIC_NETWORK,
+];
+#[cfg(not(windows))]
+pub const EXTERNAL_DIALOG_WARNING: [&str; 2] = EXTERNAL_DIALOG_LINES;
+const EXTERNAL_DIALOG_LINES: [&str; 2] = [
+    "인터넷의 누구나 이 PC의 포트에 연결을 시도할 수 있게 됩니다. 노출의 책임은 주인에게 있습니다(페어링 승인·상호 TLS·연결 한도는 그대로).",
+    "포트 포워딩은 주인이 공유기에서 직접 합니다. 이 프로그램은 공유기를 바꾸지 않습니다.",
+];
+/// Shown when the change turns internet access off while the running Bridge still has it on.
+pub const EXTERNAL_OFF_WARNING: [&str; 2] = [
+    "인터넷 접속을 끄는 설정은 Bridge를 다시 시작해야 적용됩니다. 그때까지 인터넷에서 지금처럼 연결할 수 있습니다.",
+    "지금 바로 막으려면 긴급 차단을 누르고, 공유기의 포트 포워딩도 닫으세요.",
+];
+/// Typed to open the PC to the internet.
+pub const EXTERNAL_PROMPT: &str = "인터넷에서 접속을 받으려면 다음 낱말을 그대로 입력하세요";
+pub const EXTERNAL_WORD: &str = "인터넷 접속";
+pub const NETWORK_EXTERNAL_HOST_NEEDED: &str =
+    "인터넷 접속을 켜려면 휴대폰이 쓸 외부 주소(공인 IP나 DDNS 이름)를 쓰세요";
+
+pub fn network_external_host_bad(typed: &str) -> String {
+    format!(
+        "외부 주소는 호스트 이름(예: home.example.net)이나 IP 주소여야 합니다(127.0.0.1, 0.0.0.0, 대괄호, 포트 없이): {}",
+        safe_name(typed)
+    )
+}
+
+/// What the firewall step did (Windows), after a confirmed network save.
+pub fn firewall_result(
+    step: bridge_admin::firewall::FirewallStep,
+    result: &Result<(), bridge_admin::firewall::FirewallError>,
+) -> String {
+    use bridge_admin::firewall::{FirewallError, FirewallStep};
+    let what = match step {
+        FirewallStep::Allow {
+            service_port,
+            pairing_port,
+        } => format!(
+            "방화벽 허용 규칙(agettalk-bridge, TCP {service_port}·{pairing_port})을 만들었습니다"
+        ),
+        FirewallStep::Remove => "방화벽 허용 규칙을 지웠습니다".to_owned(),
+    };
+    match result {
+        Ok(()) => what,
+        Err(FirewallError::Cancelled) => "관리자 권한을 거절해 방화벽 규칙을 바꾸지 않았습니다. 설정은 저장되었습니다. 나중에 '방화벽 규칙 다시 맞추기'를 누르세요".to_owned(),
+        Err(FirewallError::Unsupported) => "이 운영체제에서는 방화벽 규칙을 만들지 않습니다".to_owned(),
+        Err(e) => format!("방화벽 규칙을 바꾸지 못했습니다({e}). 설정은 저장되었습니다"),
+    }
+}
+/// The connection address the Bridge listens on now and its TLS status: phones check the
+/// Bridge by this server key fingerprint (pinned at pairing), and the Bridge checks each phone's
+/// certificate (mutual TLS).
+pub fn network_tls_line(addr: Option<&str>, fingerprint: Option<&str>) -> String {
+    format!(
+        "듣는 주소 {} · TLS: 상호 TLS(기기 인증서), 서버 키 지문 {}",
+        addr.map_or_else(|| UNKNOWN.to_owned(), safe_name),
+        fingerprint.map_or_else(|| UNKNOWN.to_owned(), safe_name),
+    )
+}
+pub const FIREWALL_RUNNING: &str = "관리자 권한을 묻는 창에서 허용하면 방화벽 규칙을 맞춥니다…";
+pub const FIREWALL_RETRY: &str = "방화벽 규칙 다시 맞추기…";
 /// Typed to open the PC to the home network.
 pub const LAN_PROMPT: &str = "같은 네트워크에서 접속을 받으려면 다음 낱말을 그대로 입력하세요";
 pub const LAN_WORD: &str = "같은 네트워크";
@@ -2465,6 +3180,12 @@ fn spec_address(s: &NetworkSpec) -> String {
         .map_or_else(|| "(없음)".to_owned(), |a| safe_name(a.as_str()))
 }
 
+pub fn spec_external(s: &NetworkSpec) -> String {
+    s.external_host
+        .as_ref()
+        .map_or_else(|| "(없음)".to_owned(), |h| safe_name(h.as_str()))
+}
+
 /// The network dialog: each value as saved and as it will be. Applied at the next start.
 pub fn network_set_lines(old: &NetworkSpec, new: &NetworkSpec) -> Vec<String> {
     let mut out = Vec::new();
@@ -2482,6 +3203,12 @@ pub fn network_set_lines(old: &NetworkSpec, new: &NetworkSpec) -> Vec<String> {
         onoff(new.lan_access).to_owned(),
     );
     row("사설 주소", spec_address(old), spec_address(new));
+    row(
+        "인터넷 접속",
+        onoff(old.external_access).to_owned(),
+        onoff(new.external_access).to_owned(),
+    );
+    row("외부 주소", spec_external(old), spec_external(new));
     row(
         "서비스 포트",
         old.service_port.to_string(),
@@ -2520,7 +3247,7 @@ pub fn permission_lines(id: &DeviceId, name: &str, granted: bool) -> Vec<String>
 
 pub const NETWORK_INTRO: &str = "Bridge가 어디에서 휴대폰의 연결을 기다릴지 정합니다. 이 PC에서만 바꿀 수 있고, 바꿀 때마다 감사 기록에 남습니다. 기본은 이 PC 안(127.0.0.1)에서만 받는 것입니다.";
 #[cfg(windows)]
-pub const NETWORK_FIREWALL_NOTE: &str = "같은 네트워크 접속을 켠 뒤 처음 시작하면 Windows 방화벽이 agettalk-bridge를 허용할지 물을 수 있습니다. '개인 네트워크'만 허용하세요. 방화벽이나 공유기 설정은 이 프로그램이 바꾸지 않습니다.";
+pub const NETWORK_FIREWALL_NOTE: &str = "같은 네트워크나 인터넷 접속을 켜고 낱말을 입력해 저장하면, Windows가 관리자 권한을 한 번 묻고 방화벽에 좁은 허용 규칙(이름 AGETTALK-Bridge: agettalk-bridge만, TCP, 서비스·페어링 포트만, 개인·도메인 네트워크만)을 만듭니다. 접속을 끄거나 포트를 바꾸면 규칙을 지우거나 고치고, 제거할 때도 지웁니다. 설치나 Bridge 시작 때는 아무것도 만들지 않습니다. 관리자 권한은 Windows의 netsh.exe만 받습니다. Windows가 이 네트워크를 '공용'으로 표시하면 규칙이 적용되지 않아 휴대폰이 연결할 수 없습니다. 네트워크를 '개인'으로 바꾸세요('공용'은 허용하지 마세요). 공유기 설정(포트 포워딩)은 이 프로그램이 바꾸지 않습니다.";
 #[cfg(target_os = "macos")]
 pub const NETWORK_FIREWALL_NOTE: &str = "같은 네트워크 접속을 켠 뒤 처음 시작하면 macOS 방화벽(시스템 설정 → 네트워크 → 방화벽, 켜져 있을 때)이 agettalk-bridge의 들어오는 연결을 허용할지 물을 수 있습니다. 서명 없는 개발 빌드는 다시 빌드할 때마다 다시 물을 수 있습니다. 방화벽이나 공유기 설정은 이 프로그램이 바꾸지 않습니다.";
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -2552,6 +3279,10 @@ pub fn network_running_line(running: &NetworkRunning, service: u16, pairing: u16
         NetworkRunning::AddressMissing(a) => format!(
             "지금: 저장된 주소 {}가 이 PC에 없어(공유기가 주소를 바꿨을 수 있음) 이 PC 안(127.0.0.1)에서만 받습니다. 아래에서 지금 주소를 골라 저장하고 다시 시작하세요",
             safe_name(a.as_str())
+        ),
+        NetworkRunning::External(h) => format!(
+            "지금: 인터넷 접속 켬, 이 PC의 모든 주소에서 받습니다(공인 주소 포함). 휴대폰 접속 주소 {}. 서비스 포트 {service}, {pairing}",
+            safe_name(h.as_str())
         ),
         NetworkRunning::Refused(_) => {
             "지금: 저장된 네트워크 설정이 규칙에 맞지 않아 쓰지 않고, 기본값(127.0.0.1, 기본 포트)으로 받습니다. 설정을 다시 저장하세요"
@@ -3281,23 +4012,29 @@ pub fn exec_review_lines(r: &ExecProfileReview) -> Vec<String> {
     lines
 }
 
-/// What the five errors of this screen mean for an AI CLI profile.
+/// What the errors of this screen mean for an AI CLI profile.
 pub fn exec_error(code: ErrorCode) -> Option<&'static str> {
     Some(match code {
         ErrorCode::ConfigLocked => {
-            "긴급 차단 중이라 AI CLI 프로필을 넓히는 변경(등록·재승인·완화하는 수정)과 작업 폴더 이름 저장은 하지 않았습니다. 비활성화와 좁히기만 하는 수정은 됩니다. 차단을 해제한 뒤 다시 하세요"
+            "긴급 차단 중이라 AI CLI 프로필을 넓히는 변경(등록·재승인·완화하는 수정)과 작업 폴더 이름 저장, 에이전트의 핸들·종류·아이콘·모델 변경은 하지 않았습니다. 비활성화와 좁히기만 하는 수정은 됩니다. 차단을 해제한 뒤 다시 하세요"
         }
         ErrorCode::FileUnreadable => {
-            "실행 파일이나 진입 파일, 작업 폴더를 읽을 수 없습니다(없음, 파일이 아님, 512 MiB를 넘는 큰 파일, 다른 프로그램이 열어 둠, 재는 데 너무 오래 걸림, Linux·macOS에서 경로를 따라가는 도중 링크가 나타남). 링크는 실제 경로로 따라가며 그 자체로는 원인이 아닙니다. 경로를 확인하세요"
+            "실행 파일이나 진입 파일, 작업 폴더를 읽을 수 없습니다(없음, 파일이 아님, 512 MiB를 넘는 큰 파일, 다른 프로그램이 열어 둠, 재는 데 너무 오래 걸림, Linux·macOS에서 경로를 따라가는 도중 링크가 나타남). 링크는 실제 경로로 따라가며 그 자체로는 원인이 아닙니다. 경로를 확인하세요. 에이전트 아이콘 파일이라면: 읽을 수 없음, 바로가기·링크나 장치, 32 KiB 초과"
         }
         ErrorCode::ForbiddenTarget => {
             "이 실행 파일은 등록할 수 없습니다(Windows는 .exe만 가능하며 .cmd·.bat·.ps1·.lnk는 안 됨, sudo·runas 같은 권한 상승 도구도 안 됨). Linux·macOS에서는 setuid·setgid 파일, 그룹이나 다른 사용자가 쓸 수 있는 파일, 소유자가 맞지 않는 파일도 등록할 수 없습니다"
         }
         ErrorCode::InvalidProfile => {
-            "AI CLI 프로필이 규칙에 맞지 않습니다(경로 모양, 인자·폴더·환경 변수 개수와 이름, 승인 시간, 화면 크기, 셸 표시, 폴더 이름). Bridge가 받지 않았습니다"
+            "AI CLI 프로필이 규칙에 맞지 않습니다(경로 모양, 인자·폴더·환경 변수 개수와 이름, 승인 시간, 화면 크기, 셸 표시, 폴더 이름, 핸들·모델 이름·인자 틀, 아이콘 파일은 32~256 픽셀 정사각형 PNG). Bridge가 받지 않았습니다"
         }
         ErrorCode::ItemNotFound => {
             "그런 AI CLI 프로필이 없거나 이미 비활성화되었습니다. 작업 폴더 이름 저장이라면 목록을 읽은 뒤 프로필이 바뀌었을 수 있습니다: 목록을 다시 읽고 다시 적으세요"
+        }
+        ErrorCode::AlreadyExists => {
+            "이 핸들은 다른 에이전트가 이미 쓰고 있습니다(핸들은 프로필마다 달라야 합니다). 다른 핸들을 고르세요"
+        }
+        ErrorCode::TooMany => {
+            "저장할 수 있는 에이전트 아이콘 개수 한도에 닿았습니다. 다른 아이콘을 쓰거나 기본 아이콘을 고르세요"
         }
         _ => return None,
     })
@@ -3358,3 +4095,1486 @@ pub fn exec_too_many(label: &str, n: usize, max: usize) -> String {
 
 /// The only two words that a review asks for.
 pub const EXEC_WORDS: [&str; 2] = [EXEC_SHELL_WORD, EXEC_REAPPROVE_WORD];
+
+// ---------------------------------------------------------------------------------------------
+// The server key and the Device CA (SEC-KEY-*)
+// ---------------------------------------------------------------------------------------------
+
+pub const SERVER_KEYS_TITLE: &str = "서버 키와 인증서";
+pub const SERVER_CERT_RENEW_BUTTON: &str = "인증서 갱신";
+pub const SERVER_KEY_PREPARE_BUTTON: &str = "다음 서버 키 준비";
+pub const SERVER_KEY_CANCEL_BUTTON: &str = "준비한 키 취소";
+pub const SERVER_KEY_ACTIVATE_BUTTON: &str = "서버 키 교체";
+pub const DEVICE_CA_RESET_BUTTON: &str = "CA 분실 처리(모든 기기 다시 페어링)";
+pub const SERVER_KEY_NONE_PENDING: &str = "준비된 다음 서버 키가 없습니다.";
+pub const SERVER_KEY_ALREADY_PENDING: &str =
+    "이미 준비된 다음 서버 키가 있습니다. 먼저 교체하거나 취소하세요.";
+pub const SERVER_KEY_PREPARE_PROMPT: &str = "다음 서버 키를 준비하려면 yes를 입력하세요:";
+pub const SERVER_KEY_ACTIVATE_PROMPT: &str = "서버 키를 교체하려면 \"서버 키 교체\"를 입력하세요:";
+pub const DEVICE_CA_RESET_PROMPT: &str =
+    "CA를 새로 만들고 모든 기기를 폐기하려면 \"모든 기기 다시 페어링\"을 입력하세요:";
+pub const SERVER_KEY_ACTIVATE_WARNING: &str = "모든 연결과 진행 중인 페어링이 끊깁니다. 새 키를 확인하지 않은 휴대폰은 다시 페어링해야 합니다(되돌릴 수 없음).";
+pub const DEVICE_CA_RESET_WARNING: &str = "모든 기기가 즉시 폐기되고 모든 연결이 끊깁니다. 새 기기 CA와 새 서버 키가 만들어지며, 모든 휴대폰을 다시 페어링해야 합니다. 되돌릴 수 없습니다.";
+
+/// The certificate's validity, e.g. for the status line.
+pub fn server_cert_line(cert: &bridge_admin::proto::ServerCertStatus) -> String {
+    let mut line = format!("서버 인증서: {}일 남음", cert.days_left);
+    if cert.renew_due {
+        line.push_str(" (곧 만료: 갱신하세요)");
+    }
+    if cert.key_change_pending {
+        line.push_str(" · 다음 서버 키 준비됨");
+    }
+    line
+}
+
+/// `YYYY-MM-DD` (UTC) of a unix time, without a date library (civil-from-days).
+fn unix_day(t: bridge_admin::proto::UnixTime) -> String {
+    let Some(secs) = t.seconds() else {
+        return UNKNOWN.to_owned();
+    };
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// What `serverKeysGet` said.
+pub fn server_keys_lines(view: &bridge_admin::proto::ServerKeysView) -> Vec<String> {
+    let mut lines = vec![
+        format!("현재 서버 키: {}", view.fingerprint.as_str()),
+        format!(
+            "{} (만료일 {})",
+            server_cert_line(&view.cert),
+            unix_day(view.cert.not_after)
+        ),
+    ];
+    match &view.next {
+        None => lines.push(SERVER_KEY_NONE_PENDING.to_owned()),
+        Some(n) => lines.extend(next_server_key_lines(n)),
+    }
+    lines
+}
+
+pub fn next_server_key_lines(n: &bridge_admin::proto::NextServerKeyView) -> Vec<String> {
+    vec![
+        format!("다음 서버 키: {}", n.fingerprint.as_str()),
+        format!(
+            "  준비 {} · 교체 기한 {} · 휴대폰 보관 기한 {}",
+            unix_day(n.prepared_at),
+            unix_day(n.activate_by),
+            unix_day(n.until)
+        ),
+        format!(
+            "  새 키를 확인한 기기: {} / {}",
+            n.acked_devices, n.active_devices
+        ),
+    ]
+}
+
+pub fn server_cert_renew_lines(
+    cert: Option<&bridge_admin::proto::ServerCertStatus>,
+) -> Vec<String> {
+    let mut lines = vec![
+        "같은 서버 키로 새 인증서를 만듭니다. 휴대폰은 다시 페어링할 필요가 없습니다.".to_owned(),
+        "감사 기록에 먼저 남긴 뒤 다음 연결부터 새 인증서를 씁니다.".to_owned(),
+    ];
+    if let Some(c) = cert {
+        lines.insert(0, server_cert_line(c));
+    }
+    lines
+}
+
+pub fn server_key_prepare_lines() -> Vec<String> {
+    vec![
+        "새 서버 키를 만들어 저장하고, 휴대폰이 다음에 연결할 때 현재 키로 서명해 알립니다."
+            .to_owned(),
+        "지금 연결에는 영향이 없습니다. 알림을 받은 휴대폰은 새 키를 미리 보관합니다.".to_owned(),
+        "60일 안에 \"서버 키 교체\"로 바꾸거나 취소하세요.".to_owned(),
+    ]
+}
+
+pub fn server_key_cancel_lines(n: &bridge_admin::proto::NextServerKeyView) -> Vec<String> {
+    let mut lines = next_server_key_lines(n);
+    lines.push("휴대폰은 다음 연결 때 보관한 새 키를 지웁니다.".to_owned());
+    lines
+}
+
+pub fn server_key_activate_lines(n: &bridge_admin::proto::NextServerKeyView) -> Vec<String> {
+    let mut lines = next_server_key_lines(n);
+    let missing = n.active_devices.saturating_sub(n.acked_devices);
+    if missing > 0 {
+        lines.push(format!(
+            "새 키를 확인하지 않은 기기 {missing}대는 교체 뒤 다시 페어링해야 합니다."
+        ));
+    }
+    lines
+}
+
+pub fn device_ca_reset_lines(active: Option<u64>) -> Vec<String> {
+    vec![
+        "기기 CA 키를 잃었거나 유출이 의심될 때만 쓰세요.".to_owned(),
+        match active {
+            Some(n) => format!("폐기될 기기: {n}대 (상태를 읽은 때 기준)"),
+            None => "폐기될 기기: 모든 기기".to_owned(),
+        },
+        "새 기기 CA와 새 서버 키를 만들고, Bridge ID는 그대로 둡니다.".to_owned(),
+        "감사 기록에 남깁니다.".to_owned(),
+    ]
+}
+
+// ---------------------------------------------------------------------------------------------
+// AI talk group settings (G6; `PROTOCOL.md` §12.5, design `ai-talk-group.md` §1): the AI root
+// folder, the agents' handle, kind, icon and model, and the participants overview. Every value
+// from the daemon or typed by the owner goes through `safe_name`.
+// ---------------------------------------------------------------------------------------------
+
+use crate::ai_group::{IconShown, MODEL_ARGS_MAX, icon_shown};
+use bridge_admin::proto::{
+    AI_PROJECTS_MAX, AI_ROOT_WORD, AgentHandle, AiAdapterKind, AiCwdPolicy, AiModelCatalog,
+    AiParticipantState, AiParticipantView, AiProjectsPage, AiRootForbidden, AiRootRefusal,
+    AiRootReview, AiRootWarning, ExecModelReview, ExecPath, ExecProfileAgentSet,
+    ExecProfileModelSet, ModelArg, ModelName,
+};
+
+/// The label that stays on every screen that starts an agent (`EXEC_ACCESS_LABEL`).
+pub const AI_ACCESS_LABEL: &str = bridge_admin::proto::EXEC_ACCESS_LABEL;
+
+pub const AI_CHAT_NOTE: &str = "AI 채팅 그룹의 설정입니다. 에이전트(AI CLI 프로필)를 휴대폰의 AI 채팅에서 쓰려면 여기서 루트 폴더를 정하고 에이전트에 핸들을 붙입니다. 채팅방을 만들고 에이전트를 초대하는 일은 휴대폰에서 합니다.";
+
+// The root folder.
+pub const AI_ROOT_TITLE: &str = "AI 루트 폴더";
+pub const AI_ROOT_NOTES: [&str; 3] = [
+    "에이전트가 일하는 프로젝트 폴더들의 맨 위 폴더입니다. 휴대폰에는 그 바로 아래 폴더의 이름만 보이고, 경로는 보내지 않습니다.",
+    "에이전트는 이 PC 사용자와 같은 권한으로 일합니다. 루트 폴더는 작업을 시작할 위치를 정할 뿐, 다른 폴더에 대한 접근을 막지 않습니다.",
+    AI_ROOT_ENDS_NOTE,
+];
+pub const AI_ROOT_ENDS_NOTE: &str = "루트 폴더를 바꾸면 실행 중인 에이전트 세션이 모두 끝납니다.";
+pub const AI_ROOT_NONE: &str = "AI 루트 폴더가 아직 정해지지 않았습니다.";
+pub const AI_ROOT_PATH_LABEL: &str = "새 루트 폴더(이 PC의 절대 경로)";
+pub const AI_ROOT_CHANGE_BUTTON: &str = "변경…";
+pub const AI_ROOT_LOCKED_NOTE: &str =
+    "긴급 차단 중에는 AI 루트 폴더를 바꿀 수 없습니다. 차단을 해제한 뒤 다시 하세요.";
+pub const AI_ROOT_CHECK_TITLE: &str = "AI 루트 폴더 검사";
+pub const AI_ROOT_CHECK_BUTTON: &str = "검사 요청";
+pub const AI_ROOT_REVIEW_TITLE: &str = "AI 루트 폴더 변경 확인";
+pub const AI_ROOT_REVIEW_BUTTON: &str = "루트 변경 확정";
+pub const AI_ROOT_REVIEW_AGAIN: &str = "▲ 내용이 바뀌었습니다. 다시 확인하세요: 방금 확인한 내용과 Bridge가 지금 확인한 내용이 다릅니다. 아직 아무것도 저장하지 않았습니다. 아래의 새 내용을 읽고 다시 입력하세요.";
+pub const AI_ROOT_WORD_PROMPT: &str = "위 내용을 확인했으면 ‘루트 변경’을 입력하세요:";
+pub const AI_ROOT_WORD_PROMPT_OTHER: &str = "Bridge가 요구한 확인 문구를 그대로 입력하세요:";
+
+pub fn ai_root_current(path: &str, revision: u64) -> String {
+    format!("지금: {} (버전 {revision})", safe_name(path))
+}
+
+pub fn ai_root_word_prompt(word: &str) -> &'static str {
+    if word == AI_ROOT_WORD {
+        AI_ROOT_WORD_PROMPT
+    } else {
+        AI_ROOT_WORD_PROMPT_OTHER
+    }
+}
+
+pub fn ai_root_not_absolute(v: &str) -> String {
+    format!(
+        "AI 루트 폴더는 이 PC의 절대 경로로 적으세요: {}",
+        safe_name(v)
+    )
+}
+
+pub fn ai_root_unusable(v: &str) -> String {
+    format!("AI 루트 폴더 경로를 쓸 수 없습니다: {}", safe_name(v))
+}
+
+/// The first dialog of a root change: nothing is saved by it.
+pub fn ai_root_set_lines(path: &ExecPath, current: Option<&ExecPath>) -> Vec<String> {
+    vec![
+        format!("AI 루트 폴더로 검사할 폴더: {}", safe_name(path.as_str())),
+        format!(
+            "지금의 루트 폴더: {}",
+            current.map_or("없음".to_owned(), |p| safe_name(p.as_str()))
+        ),
+        "이 단계에서는 아무것도 저장하지 않습니다. Bridge가 폴더를 검사해 실제 경로와 경고, 끝나게 될 세션 수를 보여 줍니다.".to_owned(),
+    ]
+}
+
+pub fn ai_root_warning(w: AiRootWarning) -> &'static str {
+    match w {
+        AiRootWarning::OwnerNotCurrentUser => "이 폴더의 소유자가 지금 사용자가 아닙니다.",
+        AiRootWarning::CanonicalDiffers => {
+            "실제 경로가 입력한 경로와 다릅니다(링크 등). 아래의 실제 경로를 확인하세요."
+        }
+        AiRootWarning::SensitiveFolder => {
+            "키·인증 정보나 도구 설정이 있는 폴더(.ssh, .aws, .gnupg, .config, .kube, .docker, .npmrc, AppData\\Roaming, AppData\\Local, Library) 안입니다. AI가 그 안의 파일을 읽을 수 있습니다."
+        }
+    }
+}
+
+pub fn ai_root_review_lines(r: &AiRootReview) -> Vec<String> {
+    vec![
+        "아직 저장되지 않았습니다. 아래 내용을 확인하고 확인 문구를 입력하면 저장합니다."
+            .to_owned(),
+        format!("저장될 실제 경로: {}", safe_name(r.root_path.as_str())),
+        format!("지금 실행 중인 에이전트 세션: {}개", r.running_lanes),
+        format!("확인 번호: {}", r.review.as_str()),
+    ]
+}
+
+/// Lines that stand out above a root review.
+pub fn ai_root_review_warnings(r: &AiRootReview, again: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if again {
+        out.push(AI_ROOT_REVIEW_AGAIN.to_owned());
+    }
+    out.extend(
+        r.warnings
+            .as_slice()
+            .iter()
+            .map(|w| format!("▲ {}", ai_root_warning(*w))),
+    );
+    if r.lanes_end {
+        out.push(format!(
+            "▲ 저장하면 실행 중인 에이전트 세션 {}개가 모두 끝납니다.",
+            r.running_lanes
+        ));
+    }
+    out
+}
+
+fn ai_root_forbidden(f: AiRootForbidden) -> &'static str {
+    match f {
+        AiRootForbidden::Device => "장치 경로",
+        AiRootForbidden::Network => "네트워크 경로",
+        AiRootForbidden::FilesystemRoot => "드라이브·파일 시스템의 맨 위 폴더",
+        AiRootForbidden::Home => "사용자 홈 폴더 자체",
+        AiRootForbidden::ContainsHome => "사용자 홈 폴더를 품고 있는 폴더",
+        AiRootForbidden::DataDir => "Bridge 데이터 폴더",
+        AiRootForbidden::InstallDir => "Bridge 설치 폴더",
+        AiRootForbidden::SystemDir => "시스템 폴더",
+        AiRootForbidden::Link => "바로가기·링크가 끼어 있는 경로",
+        AiRootForbidden::AiCliConfig => {
+            "AI CLI 자체의 설정 폴더(.claude, .codex, .gemini) 또는 그 안의 폴더"
+        }
+    }
+}
+
+/// Why a folder can't be the AI root, in plain words.
+pub fn ai_root_reason(r: AiRootRefusal) -> &'static str {
+    match r {
+        AiRootRefusal::RootNotAbsolute => "절대 경로가 아닙니다",
+        AiRootRefusal::RootNotDirectory => "폴더가 아니거나 없습니다",
+        AiRootRefusal::RootForbidden => "루트로 쓸 수 없는 위치입니다",
+        AiRootRefusal::RootUnsafeOwner => "소유자가 지금 사용자가 아니라 안전하지 않습니다",
+        AiRootRefusal::RootUnsafeMode => "다른 사용자가 쓸 수 있는 권한이라 안전하지 않습니다",
+        AiRootRefusal::RootChanged => "검사한 뒤 폴더가 다른 것으로 바뀌었습니다. 다시 시도하세요",
+        AiRootRefusal::RootUnavailable => "지금은 폴더를 열 수 없습니다",
+    }
+}
+
+/// `aiRootRefused`: the reason (and, for a forbidden place, which one), and that nothing was
+/// saved.
+pub fn ai_root_refusal(reason: AiRootRefusal, forbidden: Option<AiRootForbidden>) -> String {
+    match forbidden {
+        Some(f) => format!(
+            "이 폴더는 AI 루트로 쓸 수 없습니다: {}: {}. 저장된 것은 없습니다.",
+            ai_root_reason(reason),
+            ai_root_forbidden(f)
+        ),
+        None => format!(
+            "이 폴더는 AI 루트로 쓸 수 없습니다: {}. 저장된 것은 없습니다.",
+            ai_root_reason(reason)
+        ),
+    }
+}
+
+/// What a refused or stale root change means on the AI chat screen.
+pub fn ai_root_error(code: ErrorCode) -> Option<&'static str> {
+    Some(match code {
+        ErrorCode::ItemNotFound => {
+            "AI 루트 폴더 설정이 그사이 바뀌었습니다. 아무것도 저장하지 않았습니다. 다시 읽은 뒤 다시 하세요"
+        }
+        ErrorCode::ConfigLocked => {
+            "긴급 차단 중이라 AI 루트 폴더를 바꾸지 않았습니다. 차단을 해제한 뒤 다시 하세요"
+        }
+        ErrorCode::InvalidProfile => "AI 루트 폴더 경로가 규칙에 맞지 않아 받지 않았습니다",
+        ErrorCode::FileUnreadable => "폴더를 읽을 수 없습니다. 경로를 확인하세요",
+        _ => return None,
+    })
+}
+
+// The projects under the root.
+pub const AI_PROJECTS_TITLE: &str = "프로젝트 폴더";
+pub const AI_PROJECTS_NOTE: &str = "루트 폴더 바로 아래의 폴더입니다. 이름만 보여 줍니다.";
+pub const AI_PROJECTS_NO_ROOT: &str = "AI 루트 폴더가 없어서 프로젝트 폴더를 찾지 않았습니다.";
+pub const AI_PROJECTS_EMPTY: &str = "루트 폴더 아래에 프로젝트 폴더가 없습니다.";
+
+pub fn ai_projects_refused(r: AiRootRefusal) -> String {
+    format!("AI 루트 폴더를 지금 열 수 없습니다: {}", ai_root_reason(r))
+}
+
+pub fn ai_projects_truncated() -> String {
+    format!("일부만 보여 줍니다(이름 {AI_PROJECTS_MAX}개까지).")
+}
+
+/// The lines under the projects heading, one per name (each made safe), or why there is none.
+pub fn ai_projects_lines(p: &AiProjectsPage) -> Vec<String> {
+    if !p.root_set {
+        return vec![AI_PROJECTS_NO_ROOT.to_owned()];
+    }
+    if let Some(r) = p.refused {
+        return vec![ai_projects_refused(r)];
+    }
+    let mut lines: Vec<String> = p
+        .names
+        .as_slice()
+        .iter()
+        .map(|n| safe_name(n.as_str()))
+        .collect();
+    if lines.is_empty() {
+        lines.push(AI_PROJECTS_EMPTY.to_owned());
+    }
+    if p.truncated {
+        lines.push(ai_projects_truncated());
+    }
+    lines
+}
+
+// The participants overview (read only).
+pub const AI_PARTICIPANTS_TITLE: &str = "에이전트 현황";
+pub const AI_PARTICIPANTS_NOTE: &str =
+    "채팅방을 만들고 에이전트를 초대하는 일은 휴대폰에서 합니다. 여기서는 읽기만 합니다.";
+pub const AI_PARTICIPANTS_EMPTY: &str =
+    "사용 중인 AI CLI 프로필이 없습니다. ‘AI CLI 프로필’ 화면에서 먼저 등록하세요.";
+
+pub fn ai_participants_omitted(n: u32) -> Option<String> {
+    (n > 0).then(|| format!("보여 주지 못한 프로필이 {n}개 있습니다."))
+}
+
+pub fn ai_participant_state(s: AiParticipantState) -> &'static str {
+    match s {
+        AiParticipantState::Unknown => "알 수 없음",
+    }
+}
+
+pub fn ai_kind(k: AiAdapterKind) -> &'static str {
+    match k {
+        AiAdapterKind::Generic => "generic",
+        AiAdapterKind::Claude => "claude",
+        AiAdapterKind::Codex => "codex",
+        AiAdapterKind::Gemini => "gemini",
+    }
+}
+
+pub fn ai_cwd_policy(p: AiCwdPolicy) -> &'static str {
+    match p {
+        AiCwdPolicy::Choices => "등록한 작업 폴더 목록에서 고름",
+        AiCwdPolicy::Root => "AI 루트 폴더 또는 그 바로 아래 프로젝트 폴더",
+    }
+}
+
+fn ai_handle_text(h: Option<&AgentHandle>) -> String {
+    h.map_or("핸들 없음".to_owned(), |h| format!("@{}", h.as_str()))
+}
+
+pub fn ai_icon_text(i: &IconShown) -> String {
+    match i {
+        IconShown::None => "기본(종류에 따름)".to_owned(),
+        IconShown::Preset(id) => format!("기본 아이콘 {}", safe_name(id)),
+        IconShown::Custom { hash_prefix } => {
+            format!(
+                "내 아이콘(PNG) 적용됨 · 해시 앞 8자리 {}",
+                safe_name(hash_prefix)
+            )
+        }
+        IconShown::Unknown => "알 수 없는 아이콘".to_owned(),
+    }
+}
+
+pub fn ai_model_text(m: Option<&ModelName>) -> String {
+    m.map_or("CLI 기본값".to_owned(), |m| safe_name(m.as_str()))
+}
+
+pub fn ai_model_args_text(a: Option<&[ModelArg]>) -> String {
+    match a {
+        None => "없음".to_owned(),
+        Some(a) => a
+            .iter()
+            .map(|x| safe_name(x.as_str()))
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+/// An agent's heading: `@handle · "name"`, or the name with "핸들 없음".
+pub fn ai_participant_title(p: &AiParticipantView) -> String {
+    format!(
+        "{} · {}",
+        ai_handle_text(p.handle.as_ref()),
+        quoted_name(&safe_name(p.name.as_str()))
+    )
+}
+
+pub fn ai_participant_lines(p: &AiParticipantView) -> Vec<String> {
+    vec![
+        format!(
+            "종류 {} · 상태 {} · {}",
+            ai_kind(p.adapter_kind),
+            ai_participant_state(p.state),
+            if p.participant {
+                "그룹에 초대됨"
+            } else {
+                "그룹에 초대 안 됨"
+            }
+        ),
+        format!("아이콘: {}", ai_icon_text(&icon_shown(p.icon.as_ref()))),
+        format!("작업 폴더 방식: {}", ai_cwd_policy(p.cwd_policy)),
+        format!(
+            "모델: {} · 인자 틀: {}",
+            ai_model_text(p.model.as_ref()),
+            ai_model_args_text(p.model_args.as_ref().map(|a| a.as_slice()))
+        ),
+        format!("MCP: {}", ai_mcp_text(p.mcp)),
+        format!("프로필 ID {}", safe_name(p.profile_id.as_str())),
+    ]
+}
+
+/// An agent's MCP permission: off, read-only or read-write.
+pub fn ai_mcp_text(m: bridge_admin::proto::AiMcpAccess) -> &'static str {
+    match (m.on, m.rw) {
+        (false, _) => "꺼짐",
+        (true, false) => "읽기 전용",
+        (true, true) => "쓰기 허용",
+    }
+}
+
+pub const AI_MCP_ON_LABEL: &str = "MCP 사용";
+pub const AI_MCP_RW_LABEL: &str = "MCP 쓰기 허용";
+pub const AI_MCP_NOTE: &str = "MCP를 켜거나 쓰기를 허용하면 승인 범위가 넓어지므로 확인 화면에서 ‘재승인’ 입력이 필요합니다. 끄거나 쓰기를 빼는 것은 확인 문구 없이 바로 적용됩니다. 쓰기 허용은 MCP 사용이 켜져 있을 때만 고를 수 있습니다.";
+
+// The agent area of the AI CLI profile screen.
+pub const AI_AGENTS_TITLE: &str = "AI 채팅 에이전트";
+pub const AI_AGENTS_NOTE: &str = "핸들·종류·아이콘은 재승인 없이 바꿉니다. 모델, 작업 폴더 방식, MCP 사용·쓰기 허용은 승인 범위에 들어가므로, 넓히면 이 프로필의 승인 대기와 AI 세션이 끝나고 확인 문구가 필요합니다(MCP를 끄거나 쓰기를 빼는 것은 바로 적용).";
+pub const AI_AGENTS_EMPTY: &str = "에이전트로 쓸 수 있는 승인된 프로필이 없습니다.";
+pub const AI_HANDLE_LABEL: &str = "핸들";
+pub const AI_HANDLE_HINT: &str = "영문 소문자로 시작, 소문자·숫자·_·- (32자까지)";
+pub const AI_KIND_LABEL: &str = "종류";
+pub const AI_ICON_LABEL: &str = "아이콘";
+pub const AI_ICON_NONE_BUTTON: &str = "기본(종류에 따름)";
+pub const AI_AGENT_EDIT_BUTTON: &str = "정보 수정…";
+pub const AI_AGENT_SAVE_BUTTON: &str = "저장…";
+pub const AI_AGENT_SAVE_TITLE: &str = "에이전트 정보 저장";
+pub const AI_AGENT_SAVE_CONFIRM: &str = "저장";
+pub const AI_AGENT_UNCHANGED: &str = "바뀐 것이 없습니다.";
+pub const AI_AGENT_NO_REAPPROVAL: &str = "승인과 AI 세션은 그대로입니다(재승인이 필요 없습니다).";
+
+pub fn ai_handle_bad(v: &str) -> String {
+    format!(
+        "핸들은 영문 소문자로 시작하는 32자 이하의 소문자·숫자·_·-입니다(all은 쓸 수 없음): {}",
+        safe_name(v)
+    )
+}
+
+pub fn ai_handle_taken(h: &str) -> String {
+    format!(
+        "핸들 @{}은(는) 다른 에이전트가 이미 쓰고 있습니다.",
+        safe_name(h)
+    )
+}
+
+pub fn ai_agent_set_lines(view: &AiParticipantView, set: &ExecProfileAgentSet) -> Vec<String> {
+    vec![
+        format!("에이전트: {}", ai_participant_title(view)),
+        format!(
+            "핸들: {} → {}",
+            ai_handle_text(view.handle.as_ref()),
+            ai_handle_text(set.handle.as_ref())
+        ),
+        format!(
+            "종류: {} → {}",
+            ai_kind(view.adapter_kind),
+            ai_kind(set.adapter_kind)
+        ),
+        format!(
+            "아이콘: {} → {}",
+            ai_icon_text(&icon_shown(view.icon.as_ref())),
+            ai_icon_text(&icon_shown(set.icon.as_ref()))
+        ),
+        AI_AGENT_NO_REAPPROVAL.to_owned(),
+    ]
+}
+
+// The PNG icon.
+pub const AI_ICON_PATH_LABEL: &str = "내 아이콘(PNG 파일, 이 PC의 절대 경로)";
+pub const AI_ICON_APPLY_BUTTON: &str = "적용…";
+pub const AI_ICON_FILE_TITLE: &str = "에이전트 아이콘 파일 적용";
+pub const AI_ICON_FILE_CONFIRM: &str = "적용";
+pub const AI_ICON_PATH_NOT_ABSOLUTE: &str = "아이콘 파일은 이 PC의 절대 경로로 적으세요.";
+pub const AI_ICON_PATH_UNUSABLE: &str = "아이콘 파일 경로를 쓸 수 없습니다.";
+pub const AI_ICON_FILE_RULES: &str = "Bridge가 파일을 한 번 읽습니다(32 KiB 이하, 32~256 픽셀의 정사각형 PNG, 링크·장치 불가). 그림 데이터만 보관하고 경로는 저장·기록하지 않으며 휴대폰에도 보내지 않습니다. PC는 이 그림을 그리지 않습니다.";
+
+pub fn ai_icon_file_lines(view: &AiParticipantView, path: &ExecPath) -> Vec<String> {
+    vec![
+        format!("에이전트: {}", ai_participant_title(view)),
+        format!("아이콘 파일: {}", safe_name(path.as_str())),
+        AI_ICON_FILE_RULES.to_owned(),
+        AI_AGENT_NO_REAPPROVAL.to_owned(),
+    ]
+}
+
+// The model, the folder policy and the model catalog.
+pub const AI_MODEL_TITLE: &str = "모델·실행 위치";
+pub const AI_MODEL_BUTTON: &str = "모델·실행 위치 변경…";
+pub const AI_MODEL_LABEL: &str = "모델 이름";
+pub const AI_MODEL_HINT: &str = "비우면 CLI 기본값";
+pub const AI_MODEL_NOTE: &str =
+    "모델 이름은 직접 입력합니다. 이 PC는 CLI가 그 이름과 인자를 받는지 확인하지 못합니다.";
+pub const AI_MODEL_UNVERIFIED: &str =
+    "▲ 확인되지 않은 값입니다. 실제 CLI가 이 모델 이름과 인자 틀을 받는지 직접 확인하세요.";
+pub const AI_MODEL_SUGGEST_NONE: &str = "추천 모델 이름이 없습니다.";
+pub const AI_CWD_LABEL: &str = "작업 폴더 방식";
+pub const AI_CATALOG_REFRESH_BUTTON: &str = "목록 새로 고침";
+pub const AI_CATALOG_REFRESH_WHY: &str =
+    "CLI 확인 대기 중: 실제 CLI로 모델 목록을 확인하는 기능은 아직 연결되지 않았습니다.";
+pub const AI_ARGS_DEFAULT_LABEL: &str = "기본 인자 틀(읽기 전용)";
+pub const AI_ARGS_GENERIC_LABEL: &str = "인자 틀(한 줄에 하나, {model}이 정확히 한 번, 4줄까지)";
+pub const AI_ARGS_GENERIC_NEEDED: &str = "generic 종류에는 기본 인자 틀이 없습니다. 모델 이름을 쓰면 인자 틀을 직접 적어야 합니다(예: 한 줄에 --model, 다음 줄에 {model}).";
+pub const AI_ARGS_MODEL_ONCE: &str = "인자 틀에 {model}이 정확히 한 번 들어 있어야 합니다.";
+pub const AI_ARGS_MODEL_SHAPE: &str = "첫 줄은 -로 시작하는 옵션이어야 하고, -- 줄은 쓸 수 없으며, {model}은 옵션의 값으로만 쓸 수 있습니다(예: --model 다음 줄에 {model}, 또는 다른 옵션 뒤에 --model={model}).";
+pub const AI_ARGS_KEPT_NOTE: &str = "모델 이름을 바꾸면 이 종류의 기본 인자 틀을 씁니다. 모델 이름이 그대로면 지금 인자 틀을 그대로 둡니다.";
+pub const AI_MODEL_UNCHANGED: &str = "바뀐 것이 없습니다.";
+pub const AI_MODEL_SET_TITLE: &str = "에이전트 모델·실행 위치 변경";
+pub const AI_MODEL_SET_CONFIRM: &str = "확인 화면 열기";
+pub const AI_MODEL_REVIEW_TITLE: &str = "에이전트 모델·실행 위치 변경 확인";
+pub const AI_MODEL_REVIEW_CONFIRM: &str = "변경 확정";
+pub const AI_MODEL_REAPPROVAL_WARNING: &str = "▲ 모델과 작업 폴더 방식은 승인 범위에 들어갑니다. 바꾸면 이 프로필의 승인 대기와 AI 세션이 끝납니다.";
+pub const AI_MODEL_REVIEW_AGAIN: &str = "▲ 내용이 바뀌었습니다. 다시 확인하세요: 방금 확인한 내용과 Bridge가 지금 확인한 내용이 다릅니다. 아직 아무것도 바뀌지 않았습니다. 아래의 새 내용을 읽고 다시 입력하세요.";
+
+pub fn ai_args_too_many(n: usize) -> String {
+    format!("인자 틀은 {MODEL_ARGS_MAX}줄까지입니다(지금 {n}줄).")
+}
+
+pub fn ai_arg_bad(v: &str) -> String {
+    format!(
+        "인자 틀의 줄을 쓸 수 없습니다(1~64바이트, 제어 문자 없음): {}",
+        safe_name(v)
+    )
+}
+
+pub fn ai_model_bad(v: &str) -> String {
+    format!(
+        "모델 이름은 1~64자의 영문·숫자와 . _ : / @ - 만 쓸 수 있고, 영문이나 숫자로 시작하며 ..은 쓸 수 없습니다: {}",
+        safe_name(v)
+    )
+}
+
+/// The catalog for one kind, as the screen shows it under the model fields.
+pub fn ai_catalog_lines(c: &AiModelCatalog) -> Vec<String> {
+    let mut lines = vec![format!(
+        "{}의 기본 인자 틀: {}",
+        ai_kind(c.adapter_kind),
+        match &c.default_model_args {
+            None => "없음(직접 입력)".to_owned(),
+            Some(a) => ai_model_args_text(Some(a.as_slice())),
+        }
+    )];
+    if c.suggested_models.as_slice().is_empty() {
+        lines.push(AI_MODEL_SUGGEST_NONE.to_owned());
+    } else {
+        lines.push(format!(
+            "추천 모델 이름: {}",
+            c.suggested_models
+                .as_slice()
+                .iter()
+                .map(|m| safe_name(m.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !c.verified {
+        lines.push(AI_MODEL_UNVERIFIED.to_owned());
+    }
+    lines
+}
+
+pub fn ai_model_set_lines(view: &AiParticipantView, set: &ExecProfileModelSet) -> Vec<String> {
+    vec![
+        format!("에이전트: {}", ai_participant_title(view)),
+        format!(
+            "작업 폴더 방식: {} → {}",
+            ai_cwd_policy(view.cwd_policy),
+            ai_cwd_policy(set.cwd_policy)
+        ),
+        format!(
+            "모델: {} → {}",
+            ai_model_text(view.model.as_ref()),
+            ai_model_text(set.model.as_ref())
+        ),
+        format!("MCP: {} → {}", ai_mcp_text(view.mcp), ai_mcp_text(set.mcp)),
+        "이 단계에서는 아무것도 바뀌지 않습니다. Bridge가 바뀌는 내용을 확인 화면으로 보여 줍니다."
+            .to_owned(),
+    ]
+}
+
+pub fn ai_model_review_lines(r: &ExecModelReview) -> Vec<String> {
+    let args = |a: &Option<bridge_admin::proto::Bounded<ModelArg, 4>>| {
+        ai_model_args_text(a.as_ref().map(|a| a.as_slice()))
+    };
+    vec![
+        EXEC_REVIEW_NOTHING.to_owned(),
+        format!("이름: {}", quoted_name(&safe_name(r.name.as_str()))),
+        format!("프로필 ID: {}", safe_name(r.profile_id.as_str())),
+        format!(
+            "작업 폴더 방식: {} → {}",
+            ai_cwd_policy(r.old_cwd_policy),
+            ai_cwd_policy(r.cwd_policy)
+        ),
+        format!(
+            "모델: {} → {}",
+            ai_model_text(r.old_model.as_ref()),
+            ai_model_text(r.model.as_ref())
+        ),
+        format!(
+            "인자 틀: {} → {}",
+            args(&r.old_model_args),
+            args(&r.model_args)
+        ),
+        format!("MCP: {} → {}", ai_mcp_text(r.old_mcp), ai_mcp_text(r.mcp)),
+        format!("확인 번호: {}", r.review.as_str()),
+    ]
+}
+
+pub fn ai_model_review_warnings(r: &ExecModelReview, again: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if again {
+        out.push(AI_MODEL_REVIEW_AGAIN.to_owned());
+    }
+    out.push(AI_MODEL_UNVERIFIED.to_owned());
+    if r.sessions_end {
+        out.push(AI_MODEL_REAPPROVAL_WARNING.to_owned());
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// MCP connection (P3g2; `PROTOCOL.md` §13.5, design `admin-gui.md` §3.15): the feature switches,
+// the MCP port, the CLI versions that the owner checked, and each agent's CLI config file. Every
+// value from the daemon goes through `safe_name` (`safe_lines` for text of several lines). No
+// text here ever holds a token value.
+// ---------------------------------------------------------------------------------------------
+
+use crate::mcp::FeatureState;
+use bridge_admin::proto::{
+    MCP_APPLY_WORD, MCP_FEATURE_WORD, MCP_RESTORE_WORD, MCP_STATIC_TOKEN_WORD, McpAdapter,
+    McpAgentView, McpChange, McpConnection, McpDetectSource, McpDetectedView, McpFeature,
+    McpFeatureView, McpGuide, McpManualView, McpPreviewView, McpReason, McpReviewAction,
+    McpReviewView, McpWritten,
+};
+
+/// The notes at the top of the screen (Korean, as the owner asked): what it does, that an
+/// unverified version is never changed by itself, that the real connection is not checked in
+/// this build, and that the manual way is always there.
+pub const MCP_NOTES: [&str; 4] = [
+    "AI CLI(claude·codex·gemini)가 Bridge의 MCP 끝점에 연결되도록 각 CLI의 설정 파일을 관리합니다. 감지와 미리보기는 파일을 읽기만 하고 아무것도 실행하지 않습니다.",
+    "직접 확인한 버전이 아니면 Bridge는 CLI 설정 파일을 절대 자동으로 고치지 않습니다. 그때는 수동 안내를 따라 직접 넣으세요.",
+    "이 빌드에서는 실제 CLI와의 연결을 확인하지 않았습니다. 수동 안내와 호환 표는 문서를 바탕으로 한 것이며 확인되지 않은 값입니다.",
+    MCP_GUIDE_ALWAYS,
+];
+pub const MCP_GUIDE_ALWAYS: &str = "수동 안내는 언제나 쓸 수 있습니다(미리보기에서 열림). Bridge는 안내의 단계를 대신 실행하지 않습니다.";
+pub const MCP_SERVER_OFF_NOTE: &str = "▲ MCP 서버 기능이 지금 꺼져 있습니다(이 빌드에 없거나 스위치가 꺼짐). CLI 설정 파일에 항목을 넣어도 지금은 Bridge의 MCP 끝점에 연결되지 않습니다.";
+
+// The agents.
+pub const MCP_AGENTS_TITLE: &str = "에이전트 연결";
+pub const MCP_AGENTS_EMPTY: &str =
+    "MCP 연결을 관리할 에이전트가 없습니다(claude·codex·gemini 종류의 에이전트만 해당).";
+pub const MCP_COLUMNS: [&str; 7] = [
+    "에이전트",
+    "CLI",
+    "연결",
+    "기록된 버전",
+    "직접 확인",
+    "레인",
+    "읽기 토큰",
+];
+pub const MCP_DETECT_BUTTON: &str = "감지";
+pub const MCP_PREVIEW_BUTTON: &str = "미리보기";
+pub const MCP_APPLY_BUTTON: &str = "적용…";
+pub const MCP_REMOVE_BUTTON: &str = "제거…";
+pub const MCP_RESTORE_BUTTON: &str = "복원…";
+pub const MCP_TOKEN_ISSUE_BUTTON: &str = "읽기 토큰 발급…";
+pub const MCP_TOKEN_REVOKE_BUTTON: &str = "토큰 폐기…";
+pub const MCP_COPY_BUTTON: &str = "복사";
+pub const MCP_COPY_NOTE: &str =
+    "복사한 값은 클립보드에 남습니다. 붙여 넣은 뒤 다른 내용을 복사해 덮어 두세요.";
+
+// Detection and preview.
+pub const MCP_DETECT_TITLE: &str = "버전 감지";
+pub const MCP_DETECT_STATIC: &str =
+    "승인된 파일과 그 옆의 정보만 읽었습니다. 아무것도 실행하지 않았습니다.";
+pub const MCP_CAPABILITIES_UNVERIFIED: &str =
+    "▲ CLI의 기능은 확인되지 않았습니다(호환 표는 문서를 바탕으로 한 것입니다).";
+pub const MCP_PREVIEW_TITLE: &str = "설정 미리보기와 수동 안내";
+pub const MCP_PREVIEW_NONE: &str = "에이전트의 ‘미리보기’를 누르면 바뀔 내용과 수동 안내가 나옵니다. 미리보기는 파일을 읽기만 하고 아무것도 쓰지 않습니다.";
+pub const MCP_PREVIEW_AGAIN: &str = "설정 파일을 쓰지 않았습니다. 확인 문구가 맞지 않았거나 미리보기 뒤에 파일이 바뀌어, Bridge가 새 미리보기를 보냈습니다. 새 미리보기를 확인하고 다시 하세요.";
+pub const MCP_DIFF_LABEL: &str = "넣을 항목(Bridge 항목만, 파일의 다른 부분은 보이지 않음):";
+pub const MCP_NO_PLAN: &str = "바꿀 내용을 만들 수 없습니다. 아래 수동 안내를 따르세요.";
+pub const MCP_APPLY_OFF_WHY: &str =
+    "Bridge가 지금 자동 적용을 허락하지 않아 ‘적용’은 꺼져 있습니다. 아래 수동 안내를 따르세요.";
+pub const MCP_MANUAL_TITLE: &str = "수동 안내";
+
+// The feature switches.
+pub const MCP_FEATURES_TITLE: &str = "기능 스위치";
+pub const MCP_FEATURES_NOTE: &str = "켜려면 확인 문구 ‘기능 켜기’가 필요합니다. 끄기는 바로 저장됩니다. 실제로 쓰이려면 이 빌드에 들어 있고, 스위치가 켜져 있고, 필요한 다른 기능도 켜져 있어야 합니다.";
+pub const MCP_FEATURE_ON_BUTTON: &str = "켜기…";
+pub const MCP_FEATURE_OFF_BUTTON: &str = "끄기…";
+pub const MCP_FEATURE_NOT_BUILT: &str = "이 빌드에는 이 기능이 들어 있지 않습니다(켤 수 없음).";
+pub const MCP_FEATURE_NOT_LISTED: &str = "목록에 없는 기능입니다. 다시 읽으세요.";
+pub const MCP_FEATURE_SAME: &str = "이미 그 상태입니다.";
+
+// The port.
+pub const MCP_PORT_SECTION: &str = "MCP 포트";
+pub const MCP_PORT_NOTE: &str = "MCP 끝점은 이 PC 안(127.0.0.1)에서만 열립니다. 이 포트를 열 수 없으면 다른 포트를 시도하지 않고 MCP를 끕니다.";
+pub const MCP_PORT_LABEL: &str = "새 포트(1024 이상)";
+pub const MCP_PORT_BUTTON: &str = "포트 저장…";
+pub const MCP_PORT_SAME: &str = "지금 저장된 포트와 같습니다.";
+
+// The verified versions.
+pub const MCP_VERIFIED_TITLE: &str = "직접 확인한 CLI 버전";
+pub const MCP_VERIFIED_EMPTY: &str = "아직 직접 확인한 버전이 없습니다. 그래서 Bridge는 어떤 CLI 설정 파일도 자동으로 고치지 않습니다.";
+pub const MCP_VERIFIED_ONLY_TRIED: &str = "▲ 실제 CLI로 직접 써 보고 확인한 버전만 표시하세요. 표시한 버전에만 Bridge가 설정 파일을 자동으로 고칠 수 있게 됩니다(다른 조건도 모두 맞을 때). 확인하지 않은 버전은 표시하지 마세요.";
+pub const MCP_ADAPTER_LABEL: &str = "CLI";
+pub const MCP_VERSION_LABEL: &str = "버전(예: 1.0.50)";
+pub const MCP_VERIFIED_ADD_BUTTON: &str = "검증 버전 추가…";
+pub const MCP_VERIFIED_REMOVE_BUTTON: &str = "삭제…";
+
+// Dialogs.
+pub const MCP_FEATURE_ON_TITLE: &str = "기능 켜기";
+pub const MCP_FEATURE_OFF_TITLE: &str = "기능 끄기";
+pub const MCP_PORT_TITLE: &str = "MCP 포트 저장";
+pub const MCP_VERIFIED_ADD_TITLE: &str = "검증 버전 추가";
+pub const MCP_VERIFIED_REMOVE_TITLE: &str = "검증 버전 삭제";
+pub const MCP_APPLY_TITLE: &str = "CLI 설정 파일 수정";
+pub const MCP_REMOVE_TITLE: &str = "Bridge 항목 제거";
+pub const MCP_RESTORE_TITLE: &str = "CLI 설정 파일 복원";
+pub const MCP_TOKEN_ISSUE_TITLE: &str = "읽기 토큰 발급";
+pub const MCP_TOKEN_REVOKE_TITLE: &str = "읽기 토큰 폐기";
+pub const MCP_REVIEW_OPEN: &str = "확인 화면 열기";
+pub const MCP_FEATURE_OFF_CONFIRM: &str = "끄기";
+pub const MCP_PORT_CONFIRM: &str = "저장";
+pub const MCP_VERIFIED_REMOVE_CONFIRM: &str = "삭제";
+pub const MCP_APPLY_CONFIRM: &str = "설정 파일 수정";
+pub const MCP_REMOVE_CONFIRM: &str = "제거";
+pub const MCP_RESTORE_CONFIRM: &str = "복원";
+pub const MCP_TOKEN_REVOKE_CONFIRM: &str = "폐기";
+pub const MCP_FIRST_SEND_NOTE: &str =
+    "이 단계에서는 아무것도 바뀌지 않습니다. Bridge가 확인할 내용과 확인 문구를 보여 줍니다.";
+pub const MCP_APPLY_WARNINGS: [&str; 3] = [
+    "▲ Bridge가 이 CLI의 설정 파일을 고칩니다. 고치기 전에 지금 파일을 백업하고, 쓴 뒤 다시 읽어 확인합니다.",
+    "▲ 미리보기 뒤에 파일이 바뀌었으면 쓰지 않고 새 미리보기를 보냅니다.",
+    "▲ 설정 파일에는 토큰 값이 아니라 환경 변수 참조만 씁니다. 되돌리려면 ‘복원’을 쓰세요.",
+];
+pub const MCP_TOKEN_ONCE_WARNING: &str = "▲ 토큰 값은 발급할 때 한 번만 보여 줍니다. Bridge는 값을 보관하지 않고(해시만 남김) 이 PC 화면도 창을 닫으면 지웁니다. 읽기 도구만 쓸 수 있습니다.";
+pub const MCP_TOKEN_REVOKE_WARNING: &str =
+    "▲ 폐기하면 그 토큰을 넣어 둔 CLI는 더 이상 MCP에 접속할 수 없습니다.";
+pub const MCP_REVIEW_AGAIN: &str = "▲ 내용이 바뀌었습니다. 다시 확인하세요: 방금 확인한 내용과 Bridge가 지금 확인한 내용이 다릅니다. 아직 아무것도 바뀌지 않았습니다. 아래의 새 내용을 읽고 다시 입력하세요.";
+pub const MCP_WORD_PROMPT_FEATURE: &str = "위 내용을 확인했으면 ‘기능 켜기’를 입력하세요:";
+pub const MCP_WORD_PROMPT_VERIFIED: &str =
+    "실제 CLI로 직접 확인했으면 ‘실제 확인 완료’를 입력하세요:";
+pub const MCP_WORD_PROMPT_APPLY: &str = "위 내용을 확인했으면 ‘설정 파일 수정’을 입력하세요:";
+pub const MCP_WORD_PROMPT_RESTORE: &str = "위 내용을 확인했으면 ‘설정 복원’을 입력하세요:";
+pub const MCP_WORD_PROMPT_TOKEN: &str = "위 내용을 확인했으면 ‘읽기 토큰 발급’을 입력하세요:";
+pub const MCP_WORD_PROMPT_OTHER: &str = "Bridge가 요구한 확인 문구를 그대로 입력하세요:";
+
+// Why a dialog is not offered.
+pub const MCP_PREVIEW_OTHER_AGENT: &str = "이 미리보기는 다른 에이전트의 것입니다.";
+pub const MCP_APPLY_NO_PLAN: &str = "바꿀 내용이 없는 미리보기입니다. 수동 안내를 따르세요.";
+pub const MCP_APPLY_NOT_AUTO: &str =
+    "Bridge가 지금 자동 적용을 허락하지 않습니다. 수동 안내를 따르세요.";
+pub const MCP_APPLY_UNCHANGED: &str = "설정 파일에 이미 같은 항목이 있습니다. 바꿀 것이 없습니다.";
+pub const MCP_REMOVE_NOT_AUTO: &str =
+    "Bridge가 쓴 항목(연결: 자동)만 제거할 수 있습니다. 직접 넣은 항목은 직접 지우세요.";
+pub const MCP_TOKEN_ALREADY: &str = "이 에이전트에는 이미 읽기 토큰이 있습니다. 먼저 폐기하세요.";
+pub const MCP_TOKEN_NONE: &str = "이 에이전트에는 읽기 토큰이 없습니다.";
+
+// The one-time token window.
+pub const MCP_TOKEN_WINDOW_TITLE: &str = "읽기 토큰 (한 번만 보여 줌)";
+pub const MCP_TOKEN_WINDOW_LINES: [&str; 3] = [
+    "이 값은 지금 한 번만 보여 줍니다. 창을 닫으면 다시 볼 수 없고, Bridge도 이 PC 화면도 값을 보관하지 않습니다.",
+    "CLI 설정에 직접 넣으세요. 이 토큰은 이 에이전트의 읽기 도구만 쓸 수 있습니다.",
+    "잃어버렸으면 폐기한 뒤 새로 발급하세요.",
+];
+pub const MCP_TOKEN_COPY: &str = "토큰 복사";
+pub const MCP_TOKEN_CLOSE: &str = "확인했습니다. 닫기";
+
+// The model list step of the agent area (AI CLI profile screen).
+pub const AI_MODEL_LIST_BUTTON: &str = "MCP 연결과 모델 목록…";
+pub const AI_MODEL_LIST_TITLE: &str = "MCP 연결과 모델 목록";
+pub const AI_MODEL_LIST_NOTES: [&str; 2] = [
+    "모델 목록은 Bridge에 들어 있는 정적인 제안 목록이며, CLI에서 읽어 온 것이 아닙니다. 확인되지 않은 값입니다.",
+    "CLI 설정 파일 연결(적용·수동 안내)은 ‘MCP 연결’ 화면에서 합니다.",
+];
+pub const AI_MODEL_LIST_NO_ADAPTER: &str =
+    "generic 종류는 MCP 연결 대상이 아니어서 버전을 감지하지 않습니다.";
+pub const AI_MODEL_LIST_DETECT_AGAIN: &str = "다시 감지";
+pub const AI_MODEL_LIST_PICK: &str = "제안 목록에서 고르기";
+pub const AI_MODEL_LIST_FREE: &str = "기본 모델(직접 입력, 비우면 CLI 기본값)";
+pub const AI_MODEL_LIST_SAVE: &str = "기본 모델로 저장…";
+
+/// Text of several lines from the daemon, each line made safe.
+pub fn safe_lines(s: &str) -> String {
+    s.split('\n').map(safe_name).collect::<Vec<_>>().join("\n")
+}
+
+pub fn mcp_feature_name(f: McpFeature) -> &'static str {
+    match f {
+        McpFeature::McpServer => "MCP 서버(이 PC 안의 끝점)",
+        McpFeature::McpRead => "MCP 읽기 도구",
+        McpFeature::McpPost => "MCP 메시지 보내기",
+        McpFeature::DelegationRead => "위임 상태 읽기",
+        McpFeature::DelegationWrite => "작업 위임",
+        McpFeature::McpScheduleDraft => "스케줄 초안",
+        McpFeature::Scheduler => "스케줄 실행",
+        McpFeature::SchedulerMonitor => "스케줄 감시",
+        McpFeature::McpApprovalRequest => "MCP 승인 요청",
+        McpFeature::StandingApprovals => "상시 승인",
+        McpFeature::CliRegAutoApply => "CLI 설정 파일 자동 적용",
+    }
+}
+
+pub fn mcp_feature_state(s: FeatureState) -> &'static str {
+    match s {
+        FeatureState::NotBuilt => "이 빌드에 포함되지 않음",
+        FeatureState::Off => "꺼짐",
+        FeatureState::OnWaiting => "스위치는 켜짐, 필요한 다른 기능이 꺼져 있어 아직 쓰이지 않음",
+        FeatureState::On => "켜짐(쓰이는 중)",
+    }
+}
+
+/// One feature's line: its name, its wire name and how it stands.
+pub fn mcp_feature_line(v: &McpFeatureView) -> String {
+    format!(
+        "{} ({}) — {}",
+        mcp_feature_name(v.feature),
+        v.feature.as_str(),
+        mcp_feature_state(crate::mcp::feature_state(v))
+    )
+}
+
+pub fn mcp_adapter_name(a: McpAdapter) -> &'static str {
+    match a {
+        McpAdapter::Claude => "claude",
+        McpAdapter::Codex => "codex",
+        McpAdapter::Gemini => "gemini",
+    }
+}
+
+pub fn mcp_connection(c: McpConnection) -> &'static str {
+    match c {
+        McpConnection::None => "연결 없음",
+        McpConnection::Manual => "수동(직접 넣은 항목)",
+        McpConnection::Auto => "자동(Bridge가 쓴 항목)",
+        McpConnection::StaticRo => "읽기 전용 토큰",
+        McpConnection::StaticExpired => {
+            "읽기 전용 토큰 만료됨(Bridge 재시작이나 긴급 차단으로 끝남, 다시 발급하세요)"
+        }
+        McpConnection::Unknown => "알 수 없음(파일을 읽거나 해석할 수 없음)",
+    }
+}
+
+pub fn mcp_detect_source(s: McpDetectSource) -> &'static str {
+    match s {
+        McpDetectSource::PackageJson => "package.json",
+        McpDetectSource::VersionInfo => "실행 파일의 버전 정보",
+        McpDetectSource::FolderName => "폴더 이름",
+    }
+}
+
+pub fn mcp_change(c: McpChange) -> &'static str {
+    match c {
+        McpChange::Added => "새로 넣음",
+        McpChange::Replaced => "Bridge 항목을 바꿈",
+        McpChange::Unchanged => "이미 같음(바꿀 것 없음)",
+    }
+}
+
+/// Why the Bridge does not (or did not) write the file. The manual guide stays the way.
+pub fn mcp_reason(r: McpReason) -> &'static str {
+    match r {
+        McpReason::FeatureNotBuilt => "이 빌드에 포함되지 않은 기능입니다",
+        McpReason::FeatureOff => "필요한 기능 스위치가 꺼져 있습니다",
+        McpReason::ProfileNotApproved => {
+            "프로필이 지금 승인된 상태가 아닙니다(재승인 필요 또는 비활성)"
+        }
+        McpReason::ProfileChanged => {
+            "승인한 뒤 프로필의 파일이 바뀌어 아무것도 읽지 않았습니다. 다시 승인하세요"
+        }
+        McpReason::VersionUnknown => {
+            "승인된 파일에서 버전을 알 수 없습니다(읽을 곳이 없거나 출처마다 다름)"
+        }
+        McpReason::NotVerified => "이 CLI 버전은 직접 확인한 버전 목록에 없습니다",
+        McpReason::LaneRunning => {
+            "이 CLI의 레인이 실행 중입니다. CLI가 파일을 직접 고칠 수 있어 건드리지 않습니다"
+        }
+        McpReason::ChangedSinceReview => "미리보기 뒤에 파일이 바뀌었습니다. 다시 미리보기 하세요",
+        McpReason::BackupFailed => "백업을 쓸 수 없어 아무것도 하지 않았습니다",
+        McpReason::FileRefused => "바로가기·링크이거나, 파일이 아니거나, 4 MiB를 넘습니다",
+        McpReason::FileCorrupt => "파일 내용을 해석할 수 없습니다",
+        McpReason::Unsupported => "Bridge가 고치지 않는 형식입니다(주석, 중복 키, 다른 구조)",
+        McpReason::Collision => "Bridge가 관리하지 않는 agettalk 항목이 이미 있습니다",
+        McpReason::ManualOnly => {
+            "이 CLI는 환경 변수를 참조할 수 없습니다. 읽기 토큰을 발급해 직접 넣으세요"
+        }
+        McpReason::NotOwned => "agettalk 항목이 Bridge가 쓴 것이 아닙니다",
+        McpReason::NothingRecorded => "Bridge가 이 CLI의 파일에 쓴 기록이 없습니다",
+        McpReason::VerifyFailed => "다시 읽은 내용이 쓴 내용과 다릅니다",
+    }
+}
+
+pub fn mcp_review_title(a: McpReviewAction) -> &'static str {
+    match a {
+        McpReviewAction::FeatureOn => "기능 켜기 확인",
+        McpReviewAction::CliVerified => "검증 버전 추가 확인",
+        McpReviewAction::Restore => "CLI 설정 파일 복원 확인",
+        McpReviewAction::StaticToken => "읽기 토큰 발급 확인",
+    }
+}
+
+pub fn mcp_review_confirm(a: McpReviewAction) -> &'static str {
+    match a {
+        McpReviewAction::FeatureOn => "켜기 확정",
+        McpReviewAction::CliVerified => "추가 확정",
+        McpReviewAction::Restore => "복원 확정",
+        McpReviewAction::StaticToken => "발급 확정",
+    }
+}
+
+/// A word that an MCP review or preview asks for → the prompt that asks for it.
+pub fn mcp_word_prompt(word: &str) -> &'static str {
+    if word == MCP_FEATURE_WORD {
+        MCP_WORD_PROMPT_FEATURE
+    } else if word == bridge_admin::proto::CLI_VERIFIED_WORD {
+        MCP_WORD_PROMPT_VERIFIED
+    } else if word == MCP_APPLY_WORD {
+        MCP_WORD_PROMPT_APPLY
+    } else if word == MCP_RESTORE_WORD {
+        MCP_WORD_PROMPT_RESTORE
+    } else if word == MCP_STATIC_TOKEN_WORD {
+        MCP_WORD_PROMPT_TOKEN
+    } else {
+        MCP_WORD_PROMPT_OTHER
+    }
+}
+
+pub fn mcp_port_bad(v: &str) -> String {
+    format!("포트는 1024~65535의 숫자입니다: {}", safe_name(v))
+}
+
+pub fn mcp_version_bad(v: &str) -> String {
+    format!(
+        "버전은 1~64자의 영문·숫자와 . + - 만 씁니다(예: 1.0.50): {}",
+        safe_name(v)
+    )
+}
+
+pub fn mcp_version_listed(a: McpAdapter, v: &str) -> String {
+    format!(
+        "이미 직접 확인한 버전입니다: {} {}",
+        mcp_adapter_name(a),
+        safe_name(v)
+    )
+}
+
+pub fn mcp_omitted(n: u32) -> Option<String> {
+    (n > 0).then(|| format!("보여 주지 못한 에이전트가 {n}개 있습니다."))
+}
+
+/// A refused MCP change on its screen.
+pub fn mcp_error(code: ErrorCode) -> Option<&'static str> {
+    Some(match code {
+        ErrorCode::ConfigLocked => {
+            "긴급 차단 중이라 넓히는 MCP 변경(기능 켜기, 포트, 검증 버전 추가, 설정 파일 수정, 읽기 토큰 발급)은 하지 않았습니다. 기능 끄기·버전 삭제·항목 제거·복원·토큰 폐기는 됩니다. 차단을 해제한 뒤 다시 하세요"
+        }
+        ErrorCode::ItemNotFound => {
+            "목록을 읽은 뒤 설정이 바뀌었거나 그런 항목·에이전트가 없습니다. 아무것도 바꾸지 않았습니다. 다시 읽은 뒤 다시 하세요"
+        }
+        ErrorCode::InvalidSetting => {
+            "받을 수 없는 값입니다(1024 미만 포트, 버전 형식). 저장하지 않았습니다"
+        }
+        ErrorCode::AlreadyExists => {
+            "이미 있습니다(같은 검증 버전, 이 에이전트의 읽기 토큰, 또는 Bridge가 쓴 항목). 토큰은 먼저 폐기하세요"
+        }
+        ErrorCode::TooMany => "검증 버전은 32개까지입니다. 쓰지 않는 버전을 먼저 삭제하세요",
+        ErrorCode::FileUnreadable => "설정 파일을 읽을 수 없습니다",
+        _ => return None,
+    })
+}
+
+/// An agent's heading: its name and CLI.
+pub fn mcp_agent_title(a: &McpAgentView) -> String {
+    format!(
+        "{} · {}",
+        quoted_name(&safe_name(a.name.as_str())),
+        mcp_adapter_name(a.adapter)
+    )
+}
+
+/// An agent's cells, in the order of [`MCP_COLUMNS`].
+pub fn mcp_agent_cells(a: &McpAgentView) -> [String; 7] {
+    let yes_no = |b: bool| if b { "예" } else { "아니요" };
+    [
+        safe_name(a.name.as_str()),
+        mcp_adapter_name(a.adapter).to_owned(),
+        mcp_connection(a.connection).to_owned(),
+        a.detected_version
+            .as_ref()
+            .map_or("없음".to_owned(), |v| safe_name(v.as_str())),
+        yes_no(a.verified).to_owned(),
+        if a.lane_running {
+            "실행 중"
+        } else {
+            "없음"
+        }
+        .to_owned(),
+        if a.static_token { "있음" } else { "없음" }.to_owned(),
+    ]
+}
+
+pub fn mcp_port_current(port: u16, saved: bool) -> String {
+    if saved {
+        format!("지금 포트: {port}")
+    } else {
+        format!("지금 포트: {port} (저장된 값 없음, 기본값)")
+    }
+}
+
+pub fn mcp_detected_summary(d: &McpDetectedView) -> String {
+    format!(
+        "버전 감지(실행 없음): {} · 직접 확인 {} · 자동 적용 {}",
+        d.version
+            .as_ref()
+            .map_or("알 수 없음".to_owned(), |v| safe_name(v.as_str())),
+        if d.verified { "예" } else { "아니요" },
+        if d.auto_apply {
+            "가능"
+        } else {
+            "하지 않음"
+        }
+    )
+}
+
+pub fn mcp_detected_lines(d: &McpDetectedView) -> Vec<String> {
+    let sources: Vec<&str> = d
+        .sources
+        .as_slice()
+        .iter()
+        .map(|s| mcp_detect_source(*s))
+        .collect();
+    let mut out = vec![
+        MCP_DETECT_STATIC.to_owned(),
+        format!(
+            "감지한 버전: {}",
+            d.version
+                .as_ref()
+                .map_or("알 수 없음".to_owned(), |v| safe_name(v.as_str()))
+        ),
+        format!(
+            "읽은 곳: {}",
+            if sources.is_empty() {
+                "없음".to_owned()
+            } else {
+                sources.join(", ")
+            }
+        ),
+        format!(
+            "호환 표: {}",
+            if d.compat_known {
+                "이 버전을 다루는 줄이 있음(문서 기준)"
+            } else {
+                "이 버전을 다루는 줄이 없음"
+            }
+        ),
+        format!(
+            "직접 확인한 버전: {}",
+            if d.verified { "예" } else { "아니요" }
+        ),
+        match (d.auto_apply, d.reason) {
+            (true, _) => "자동 적용: 가능(미리보기와 확인 문구가 필요함)".to_owned(),
+            (false, Some(r)) => format!("자동 적용: 하지 않음 — {}", mcp_reason(r)),
+            (false, None) => "자동 적용: 하지 않음".to_owned(),
+        },
+    ];
+    if !d.capabilities_verified {
+        out.push(MCP_CAPABILITIES_UNVERIFIED.to_owned());
+    }
+    out
+}
+
+/// The preview's summary lines (the diff and the guide are drawn on their own).
+pub fn mcp_preview_lines(p: &McpPreviewView) -> Vec<String> {
+    let mut out = vec![
+        format!("대상 파일: {}", safe_name(p.target_file.as_str())),
+        format!("지금 연결: {}", mcp_connection(p.connection)),
+    ];
+    match &p.plan {
+        Some(plan) => {
+            out.push(format!("바뀌는 것: {}", mcp_change(plan.change)));
+            out.push(format!("지금 파일 해시: {}", plan.before_hash.as_str()));
+            out.push(format!("바뀐 뒤 해시: {}", plan.after_hash.as_str()));
+        }
+        None => out.push(MCP_NO_PLAN.to_owned()),
+    }
+    out.push(match (p.auto_apply, p.reason) {
+        (true, _) => "자동 적용: 가능(확인 문구가 필요함)".to_owned(),
+        (false, Some(r)) => format!("자동 적용: 하지 않음 — {}", mcp_reason(r)),
+        (false, None) => "자동 적용: 하지 않음".to_owned(),
+    });
+    out
+}
+
+/// The guide's own label (the daemon says that it is unverified and not run by the Bridge).
+pub fn mcp_guide_label(g: &McpGuide) -> String {
+    format!(
+        "{} 수동 안내: {}",
+        mcp_adapter_name(g.adapter),
+        safe_name(g.label.as_str())
+    )
+}
+
+/// `mcpManual`: the Bridge did not do it (or, with `written`, wrote but read back something
+/// else). Never "실패": the file and the guide say what to do.
+pub fn mcp_manual_line(m: &McpManualView) -> String {
+    if m.written {
+        format!(
+            "Bridge가 파일을 썼지만 다시 읽은 내용이 쓴 내용과 다릅니다({}). 파일을 확인하고, 필요하면 ‘복원’으로 되돌리세요. 수동 안내도 아래에 있습니다.",
+            mcp_reason(m.reason)
+        )
+    } else {
+        format!(
+            "Bridge가 설정 파일을 고치지 않았습니다(파일은 그대로): {}. 아래 수동 안내를 따르세요.",
+            mcp_reason(m.reason)
+        )
+    }
+}
+
+pub fn mcp_refused_line(r: McpReason) -> String {
+    format!(
+        "Bridge가 이 작업을 하지 않았습니다: {}. 바뀐 것은 없습니다.",
+        mcp_reason(r)
+    )
+}
+
+fn mcp_written_line(what: &str, w: &McpWritten) -> String {
+    if !w.changed {
+        return format!(
+            "파일이 이미 그 상태라 쓰지 않았습니다: {} ({})",
+            safe_name(w.profile_id.as_str()),
+            mcp_adapter_name(w.adapter)
+        );
+    }
+    format!(
+        "{what}: {} ({}). 새 해시 {}{}",
+        safe_name(w.profile_id.as_str()),
+        mcp_adapter_name(w.adapter),
+        w.after_hash.as_str(),
+        match &w.backup {
+            Some(b) => format!(", 백업 {}", safe_name(b.as_str())),
+            None => String::new(),
+        }
+    )
+}
+
+pub fn mcp_feature_set_lines(v: &McpFeatureView, on: bool) -> Vec<String> {
+    vec![
+        format!(
+            "기능: {} ({})",
+            mcp_feature_name(v.feature),
+            v.feature.as_str()
+        ),
+        format!("지금: {}", mcp_feature_state(crate::mcp::feature_state(v))),
+        if on {
+            MCP_FIRST_SEND_NOTE.to_owned()
+        } else {
+            "끄면 바로 저장됩니다. 확인 문구는 필요 없습니다.".to_owned()
+        },
+    ]
+}
+
+pub fn mcp_port_lines(old: u16, saved: bool, new: u16) -> Vec<String> {
+    vec![
+        format!("{} → {new}", mcp_port_current(old, saved)),
+        MCP_PORT_NOTE.to_owned(),
+    ]
+}
+
+pub fn mcp_verified_add_lines(a: McpAdapter, version: &str) -> Vec<String> {
+    vec![
+        format!(
+            "직접 확인한 버전으로 표시: {} {}",
+            mcp_adapter_name(a),
+            safe_name(version)
+        ),
+        MCP_FIRST_SEND_NOTE.to_owned(),
+    ]
+}
+
+pub fn mcp_verified_remove_lines(a: McpAdapter, version: &str) -> Vec<String> {
+    vec![
+        format!(
+            "직접 확인한 버전에서 뺌: {} {}",
+            mcp_adapter_name(a),
+            safe_name(version)
+        ),
+        "빼면 이 버전에는 Bridge가 설정 파일을 자동으로 고치지 않습니다. 확인 문구는 필요 없습니다."
+            .to_owned(),
+    ]
+}
+
+pub fn mcp_apply_lines(agent: &McpAgentView, p: &McpPreviewView) -> Vec<String> {
+    let mut out = vec![format!("에이전트: {}", mcp_agent_title(agent))];
+    out.extend(mcp_preview_lines(p));
+    if let Some(plan) = &p.plan {
+        out.push(MCP_DIFF_LABEL.to_owned());
+        out.push(safe_lines(plan.diff_text.as_str()));
+        out.push(format!("확인 번호: {}", plan.review.as_str()));
+    }
+    out
+}
+
+pub fn mcp_remove_lines(agent: &McpAgentView) -> Vec<String> {
+    vec![
+        format!("에이전트: {}", mcp_agent_title(agent)),
+        format!("대상 파일: {}", safe_name(agent.target_file.as_str())),
+        "Bridge가 쓴 agettalk 항목만 지웁니다. 파일의 다른 부분은 건드리지 않고, 지우기 전에 백업합니다. 확인 문구는 필요 없습니다.".to_owned(),
+    ]
+}
+
+pub fn mcp_restore_lines(agent: &McpAgentView) -> Vec<String> {
+    vec![
+        format!("에이전트: {}", mcp_agent_title(agent)),
+        format!("대상 파일: {}", safe_name(agent.target_file.as_str())),
+        "Bridge가 마지막으로 쓰기 전의 파일로 되돌립니다. 되돌리기 전에 지금 파일도 백업합니다.".to_owned(),
+        "파일이 Bridge가 쓴 그대로면 바로 되돌립니다. 그 뒤에 바뀌었으면 Bridge가 무엇이 다른지 보여 주고 ‘설정 복원’ 입력을 받습니다.".to_owned(),
+    ]
+}
+
+pub fn mcp_token_issue_lines(agent: &McpAgentView) -> Vec<String> {
+    vec![
+        format!("에이전트: {}", mcp_agent_title(agent)),
+        "환경 변수를 참조할 수 없는 CLI를 위해, 이 에이전트에 묶인 읽기 전용 토큰을 만듭니다."
+            .to_owned(),
+        MCP_FIRST_SEND_NOTE.to_owned(),
+    ]
+}
+
+pub fn mcp_token_revoke_lines(agent: &McpAgentView) -> Vec<String> {
+    vec![
+        format!("에이전트: {}", mcp_agent_title(agent)),
+        "이 에이전트의 읽기 전용 토큰을 폐기합니다. 확인 문구는 필요 없습니다.".to_owned(),
+    ]
+}
+
+pub fn mcp_review_lines(r: &McpReviewView) -> Vec<String> {
+    let mut out = vec![EXEC_REVIEW_NOTHING.to_owned()];
+    if let Some(id) = &r.profile_id {
+        out.push(format!("프로필 ID: {}", safe_name(id.as_str())));
+    }
+    out.push(safe_lines(r.detail.as_str()));
+    out.push(format!("확인 번호: {}", r.review.as_str()));
+    out
+}
+
+pub fn mcp_review_warnings(r: &McpReviewView, again: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if again {
+        out.push(MCP_REVIEW_AGAIN.to_owned());
+    }
+    match r.action {
+        McpReviewAction::CliVerified => out.push(MCP_VERIFIED_ONLY_TRIED.to_owned()),
+        McpReviewAction::StaticToken => out.push(MCP_TOKEN_ONCE_WARNING.to_owned()),
+        McpReviewAction::FeatureOn | McpReviewAction::Restore => {}
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// AI 예약 (P4e; design `admin-gui.md` §3.16). The PC lists, pauses, resumes and deletes; it never
+// approves (the approval is signed on the phone).
+// ---------------------------------------------------------------------------------------------
+
+use crate::schedule::ScheduleAction;
+use bridge_admin::proto::{
+    ScheduleAdminView, ScheduleMode, ScheduleRefusal, ScheduleRunState, ScheduleState,
+};
+
+pub const SCHEDULE_TITLE: &str = "AI 예약";
+pub const SCHEDULE_NOTES: [&str; 3] = [
+    "AI 에이전트의 예약 작업 목록입니다. 이 PC에서는 일시정지·다시 시작·삭제만 할 수 있습니다.",
+    "예약의 승인(만들기, 다시 승인)은 휴대폰에서만 합니다. 승인은 휴대폰의 승인 키로 서명하므로 PC는 승인할 수 없습니다.",
+    "예약은 이 PC와 Bridge가 켜져 있을 때만 실행됩니다. 꺼져 있던 동안 놓친 실행은 나중에 하지 않습니다.",
+];
+pub const SCHEDULE_NOT_WIRED: &str = "이 Bridge에는 아직 PC용 예약 관리 명령이 없습니다. 목록을 읽거나 바꿀 수 없으며, 예약은 휴대폰의 단체방에서 관리합니다.";
+pub const SCHEDULE_SCHEDULER_OFF: &str =
+    "▲ 예약 실행 기능(scheduler)이 지금 꺼져 있습니다. 어떤 예약도 실행되지 않습니다.";
+pub const SCHEDULE_EMPTY: &str = "예약이 없습니다.";
+pub const SCHEDULE_COLUMNS: [&str; 7] = [
+    "에이전트",
+    "프로젝트",
+    "규칙",
+    "시간대",
+    "다음 실행",
+    "상태",
+    "마지막 결과",
+];
+pub const SCHEDULE_PAUSE_BUTTON: &str = "일시정지…";
+pub const SCHEDULE_RESUME_BUTTON: &str = "다시 시작…";
+pub const SCHEDULE_DELETE_BUTTON: &str = "삭제…";
+pub const SCHEDULE_PAUSE_ONLY_ACTIVE: &str = "실행 중(활성)인 예약만 일시정지할 수 있습니다.";
+pub const SCHEDULE_RESUME_ONLY_PAUSED: &str = "일시정지한 예약만 다시 시작할 수 있습니다.";
+pub const SCHEDULE_REAPPROVE_ON_PHONE: &str =
+    "프로필·폴더·시간대 정보가 바뀌어 다시 승인해야 합니다. 승인은 휴대폰에서만 할 수 있습니다.";
+pub const SCHEDULE_DELETE_NOT_LISTED: &str =
+    "끝났거나 아직 승인되지 않은 예약은 삭제할 것이 없습니다.";
+pub const SCHEDULE_WORD_PROMPT: &str = "삭제하려면 ‘예약 삭제’를 그대로 입력하세요:";
+pub const SCHEDULE_RESUME_WARNING: &str = "▲ 다시 시작하면 다음 실행 시각부터 실행됩니다. 일시정지한 동안 놓친 실행은 하지 않습니다. 긴급 차단 중에는 다시 시작할 수 없습니다.";
+pub const SCHEDULE_DELETE_WARNING: &str =
+    "▲ 삭제한 예약은 되돌릴 수 없습니다. 다시 쓰려면 휴대폰에서 새로 만들고 승인하세요.";
+
+pub fn schedule_state(s: ScheduleState) -> &'static str {
+    match s {
+        ScheduleState::Draft => "승인 전 초안",
+        ScheduleState::Active => "활성",
+        ScheduleState::Paused => "일시정지",
+        ScheduleState::NeedsReapproval => "다시 승인 필요(휴대폰)",
+        ScheduleState::Ended => "끝남",
+    }
+}
+
+pub fn schedule_mode(m: ScheduleMode) -> &'static str {
+    match m {
+        ScheduleMode::Ro => "읽기 전용",
+        ScheduleMode::Rw => "읽기·쓰기",
+    }
+}
+
+pub fn schedule_run_state(s: ScheduleRunState) -> &'static str {
+    match s {
+        ScheduleRunState::Fired => "실행 시작",
+        ScheduleRunState::Skipped => "건너뜀",
+        ScheduleRunState::Missed => "놓침",
+        ScheduleRunState::Retry => "다시 시도 예정",
+        ScheduleRunState::Failed => "실행되지 않음(오류)",
+        ScheduleRunState::Done => "끝남",
+        ScheduleRunState::NeedsConfirmation => "확인 필요(실행하지 않음)",
+    }
+}
+
+pub fn schedule_refusal(r: ScheduleRefusal) -> &'static str {
+    match r {
+        ScheduleRefusal::FeatureOff => "예약 실행 기능이 꺼져 있어 다시 시작하지 않았습니다",
+        ScheduleRefusal::NeedsReapproval => SCHEDULE_REAPPROVE_ON_PHONE,
+        ScheduleRefusal::WrongState => {
+            "지금 상태에서는 할 수 없거나 다른 변경이 먼저 처리되었습니다. 다시 읽으세요"
+        }
+        ScheduleRefusal::StoreUnavailable => "예약 저장소를 지금 읽거나 쓸 수 없습니다",
+    }
+}
+
+pub fn schedule_action_title(a: ScheduleAction) -> &'static str {
+    match a {
+        ScheduleAction::Pause => "예약 일시정지",
+        ScheduleAction::Resume => "예약 다시 시작",
+        ScheduleAction::Delete => "예약 삭제",
+    }
+}
+
+pub fn schedule_action_confirm(a: ScheduleAction) -> &'static str {
+    match a {
+        ScheduleAction::Pause => "일시정지",
+        ScheduleAction::Resume => "다시 시작",
+        ScheduleAction::Delete => "삭제",
+    }
+}
+
+pub fn schedule_last_run(v: &ScheduleAdminView) -> String {
+    match &v.last_run {
+        None => "없음".to_owned(),
+        Some(r) => {
+            let mut s = format!("{} · {}", schedule_run_state(r.state), unix_time(r.due_at));
+            if let Some(reason) = &r.reason {
+                s.push_str(&format!(" ({})", safe_name(reason.as_str())));
+            }
+            s
+        }
+    }
+}
+
+/// One schedule's cells, in the order of [`SCHEDULE_COLUMNS`].
+pub fn schedule_cells(v: &ScheduleAdminView) -> [String; 7] {
+    let agent = match &v.handle {
+        Some(h) => format!(
+            "@{} {}",
+            safe_name(h.as_str()),
+            quoted_name(&safe_name(v.agent_name.as_str()))
+        ),
+        None => quoted_name(&safe_name(v.agent_name.as_str())),
+    };
+    [
+        agent,
+        format!(
+            "{} ({})",
+            safe_name(v.project.as_str()),
+            schedule_mode(v.mode)
+        ),
+        safe_name(v.rule_text.as_str()),
+        safe_name(v.tz.as_str()),
+        v.next_run
+            .as_ref()
+            .map_or("없음".to_owned(), |n| safe_name(n.as_str())),
+        match &v.reason {
+            Some(r) => format!("{} ({})", schedule_state(v.state), safe_name(r.as_str())),
+            None => schedule_state(v.state).to_owned(),
+        },
+        schedule_last_run(v),
+    ]
+}
+
+pub fn schedule_dialog_lines(v: &ScheduleAdminView, a: ScheduleAction) -> Vec<String> {
+    let [agent, project, rule, tz, next, state, last] = schedule_cells(v);
+    let mut out = vec![
+        format!("예약 ID: {}", safe_name(v.schedule_id.as_str())),
+        format!("에이전트: {agent}"),
+        format!("프로젝트: {project}"),
+        format!("규칙: {rule} · 시간대 {tz}"),
+        format!("다음 실행: {next}"),
+        format!(
+            "상태: {state} · 실행 {}회 · 마지막 결과: {last}",
+            v.fired_count
+        ),
+    ];
+    out.push(
+        match a {
+            ScheduleAction::Pause => "일시정지하면 다시 시작할 때까지 실행하지 않습니다. 확인 문구는 필요 없습니다.",
+            ScheduleAction::Resume => "다시 시작은 승인한 내용이 그대로일 때만 됩니다(서명 없음). 바뀌었으면 휴대폰에서 다시 승인해야 합니다.",
+            ScheduleAction::Delete => "예약을 끝내고 지웁니다. 실행 중인 작업은 그대로 끝까지 갑니다.",
+        }
+        .to_owned(),
+    );
+    out
+}
+
+pub fn schedule_dialog_warnings(a: ScheduleAction) -> Vec<String> {
+    match a {
+        ScheduleAction::Pause => Vec::new(),
+        ScheduleAction::Resume => vec![SCHEDULE_RESUME_WARNING.to_owned()],
+        ScheduleAction::Delete => vec![SCHEDULE_DELETE_WARNING.to_owned()],
+    }
+}
+
+pub fn schedule_omitted(n: u32) -> Option<String> {
+    (n > 0).then(|| format!("보여 주지 못한 예약이 {n}개 있습니다."))
+}

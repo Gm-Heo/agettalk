@@ -9,7 +9,7 @@ use crate::limits::{
 };
 use crate::messages::{
     ApprovalResponse, ClientCommand, ClientEnvelope, ControlChallengeRequest, ControlSigned, Empty,
-    HistoryPage, InteractionInput, LeaseAcquire, LeaseRelease, MAX_HISTORY_PAGE,
+    HistoryClear, HistoryPage, InteractionInput, LeaseAcquire, LeaseRelease, MAX_HISTORY_PAGE,
     MAX_KEY_NAME_BYTES, MessageKey, MessageSend, ParsedCommand, ROOM_COMMAND_TYPES, RoomFrame,
     RoomReady, RoomResize, RoomStart, RoomStop, SyncRequest,
 };
@@ -178,6 +178,15 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
         "message.key" => {
             let p: MessageKey = payload(env.payload)?;
             check_id(&p.room_id)?;
+            if let Some(a) = &p.agent_id {
+                check_id(a)?;
+            }
+            if p.project
+                .as_ref()
+                .is_some_and(|x| x.is_empty() || x.len() > 128)
+            {
+                return Err(invalid("project"));
+            }
             if p.key.is_empty()
                 || p.key.len() > MAX_KEY_NAME_BYTES
                 || !p.key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
@@ -199,9 +208,50 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
             }
             ClientCommand::HistoryPage(p)
         }
+        "history.clear" => {
+            let p: HistoryClear = payload(env.payload)?;
+            check_id(&p.room_id)?;
+            ClientCommand::HistoryClear(p)
+        }
         "exec.profile.list" => {
             payload::<Empty>(env.payload)?;
             ClientCommand::ExecProfileList
+        }
+        // AI talk group (PROTOCOL §12.2): decoded strictly by the daemon. A `roomId` in the
+        // payload must be a valid id when present.
+        k if crate::messages::GROUP_COMMAND_TYPES.contains(&k)
+            || crate::messages::TASK_COMMAND_TYPES.contains(&k)
+            || crate::schedule_frames::SCHEDULE_COMMAND_TYPES.contains(&k) =>
+        {
+            if let Some(r) = env.payload.get("roomId") {
+                match r.as_str() {
+                    Some(r) => check_id(r)?,
+                    None => return Err(invalid("roomId")),
+                }
+            }
+            ClientCommand::Group(crate::messages::GroupFrame {
+                kind: env.kind.clone(),
+                payload: env.payload,
+            })
+        }
+        "cert.renew" => {
+            let p: crate::messages::CertRenew = payload(env.payload)?;
+            if p.csr_der.is_empty() || p.csr_der.len() > crate::messages::MAX_CERT_RENEW_CSR_TEXT {
+                return Err(invalid("csrDer length"));
+            }
+            ClientCommand::CertRenew(p)
+        }
+        "server.keyAck" => {
+            let p: crate::messages::ServerKeyAck = payload(env.payload)?;
+            let ok = p.fingerprint.len() == 50
+                && p.fingerprint.starts_with("sha256:")
+                && p.fingerprint[7..]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if !ok {
+                return Err(invalid("fingerprint"));
+            }
+            ClientCommand::ServerKeyAck(p)
         }
         "approval.response" => {
             let p: ApprovalResponse = payload(env.payload)?;
@@ -551,6 +601,18 @@ mod tests {
             "history.page",
             json!({"roomId":"r-1","limit":5,"rooms":["x"]}),
         );
+        // H3: `history.clear` names one room and nothing else.
+        let p = ok("history.clear", json!({"roomId":"r-1"}));
+        assert_eq!(
+            p.command,
+            ClientCommand::HistoryClear(HistoryClear {
+                room_id: "r-1".into()
+            })
+        );
+        assert_eq!(p.command.payload_room_id(), Some("r-1"));
+        bad("history.clear", json!({}));
+        bad("history.clear", json!({"roomId":"r-1","all":true}));
+        bad("history.clear", json!({"roomId":"a b"}));
     }
 
     /// `exec.profile.list {}`: no field at all (no profile, path or folder can be named).
@@ -584,5 +646,47 @@ mod tests {
         let p = parse_client_frame(&frame(v)).unwrap();
         assert_eq!(p.device_claim.as_deref(), Some("dev-a"));
         assert_eq!(p.command.payload_device_claim(), Some("dev-b"));
+    }
+
+    /// PROTOCOL §13.6: the schedule commands are group frames too (decoded by the daemon with
+    /// `schedule_frames::parse`); a bad `roomId` is refused here.
+    #[test]
+    fn schedule_commands_are_group_frames() {
+        for k in crate::schedule_frames::SCHEDULE_COMMAND_TYPES {
+            let f = frame(base(k, json!({"roomId": "grp-1", "scheduleId": "sch-1"})));
+            match parse_client_frame(&f).unwrap().command {
+                ClientCommand::Group(g) => assert_eq!(g.kind, k),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(parse_client_frame(&frame(base("schedule.list", json!({"roomId": 7})))).is_err());
+        assert!(
+            parse_client_frame(&frame(base("schedule.list", json!({"roomId": "a b"})))).is_err()
+        );
+    }
+
+    /// PROTOCOL §13.1: the task commands are group frames (decoded by the daemon); a bad
+    /// `roomId` is refused here; the typed payloads refuse unknown fields.
+    #[test]
+    fn task_commands_are_group_frames() {
+        for k in crate::messages::TASK_COMMAND_TYPES {
+            let f = frame(base(k, json!({"roomId": "grp-1", "taskId": "t-1"})));
+            match parse_client_frame(&f).unwrap().command {
+                ClientCommand::Group(g) => assert_eq!(g.kind, k),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(parse_client_frame(&frame(base("task.get", json!({"roomId": 7})))).is_err());
+        let held: crate::messages::TaskResumeHeld = serde_json::from_value(
+            json!({"roomId": "grp-1", "taskId": "t-1", "decision": "mark_failed"}),
+        )
+        .unwrap();
+        assert_eq!(held.decision, crate::messages::HeldChoice::MarkFailed);
+        assert!(
+            serde_json::from_value::<crate::messages::TaskRef>(
+                json!({"roomId": "grp-1", "taskId": "t-1", "agentId": "x"})
+            )
+            .is_err()
+        );
     }
 }

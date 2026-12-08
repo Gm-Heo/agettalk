@@ -172,7 +172,50 @@ fn rate_limited(cmd: &Command) -> bool {
         | Command::ExecProfileUpdate(_)
         | Command::ExecProfileReapprove(_)
         | Command::ExecProfileDisable(_)
-        | Command::ExecProfileCwdLabelsSet(_) => true,
+        | Command::ExecProfileCwdLabelsSet(_)
+        | Command::SshKeyReplace(_)
+        | Command::PcActivity(_)
+        | Command::RetentionGet(_)
+        | Command::RetentionSet(_)
+        | Command::HistoryClear(_)
+        | Command::CliSessionsEndAll(_)
+        | Command::ServerKeysGet(_)
+        | Command::ServerCertRenew(_)
+        | Command::ServerKeyPrepare(_)
+        | Command::ServerKeyCancel(_)
+        | Command::ServerKeyActivate(_)
+        | Command::DeviceCaReset(_)
+        | Command::ProfileSensitiveSet(_)
+        | Command::BackupCreate(_)
+        | Command::BackupInspect(_)
+        | Command::BackupRestore(_)
+        | Command::AiSettingsGet(_)
+        | Command::AiSettingsSet(_)
+        | Command::ExecProfileAgentSet(_)
+        | Command::ExecProfileModelSet(_)
+        | Command::AiModelCatalogGet(_)
+        | Command::AiAgentIconSet(_)
+        | Command::AiAgentIconClear(_)
+        | Command::AiParticipantsList(_)
+        | Command::AiProjectsList(_)
+        // P3g2: CLI MCP registration (PC only).
+        | Command::McpStatus(_)
+        | Command::McpFeatureSet(_)
+        | Command::McpPortSet(_)
+        | Command::CliVerifiedSet(_)
+        | Command::CliVerifiedRemove(_)
+        | Command::McpDetect(_)
+        | Command::McpPreview(_)
+        | Command::McpApply(_)
+        | Command::McpRemove(_)
+        | Command::McpRestore(_)
+        | Command::McpStaticTokenIssue(_)
+        | Command::McpStaticTokenRevoke(_)
+        // P4e: AI talk group schedules (PC only).
+        | Command::ScheduleList(_)
+        | Command::SchedulePause(_)
+        | Command::ScheduleResume(_)
+        | Command::ScheduleDelete(_) => true,
         Command::DeviceRevoke(_)
         | Command::EmergencyLock(_)
         | Command::Shutdown(_)
@@ -341,6 +384,11 @@ fn dispatch(shared: &Arc<Shared>, request: &Request, now: Instant) -> Step {
         Command::RoomsList(_) => config_read(shared, config::rooms),
         Command::NetworkGet(_) => config_read(shared, config::network),
         Command::ExecProfilesList(list) => config_read(shared, |b| config::exec_profiles(b, list)),
+        Command::PcActivity(_) => config_read(shared, config::pc_activity),
+        Command::RetentionGet(_) => config_read(shared, config::retention),
+        Command::ServerKeysGet(_) => config_read(shared, config::server_keys),
+        // AI talk group (G5): the built-in model table.
+        Command::AiModelCatalogGet(c) => config_read(shared, |_| super::ai::model_catalog(c)),
         // S5-1: changes, answered once they are on disk.
         Command::ProfileCreate(_)
         | Command::ProfileUpdate(_)
@@ -358,7 +406,48 @@ fn dispatch(shared: &Arc<Shared>, request: &Request, now: Instant) -> Step {
         | Command::ExecProfileUpdate(_)
         | Command::ExecProfileReapprove(_)
         | Command::ExecProfileDisable(_)
-        | Command::ExecProfileCwdLabelsSet(_) => return Step::Config,
+        | Command::ExecProfileCwdLabelsSet(_)
+        | Command::SshKeyReplace(_)
+        | Command::CliSessionsEndAll(_)
+        | Command::RetentionSet(_)
+        | Command::HistoryClear(_)
+        | Command::ServerCertRenew(_)
+        | Command::ServerKeyPrepare(_)
+        | Command::ServerKeyCancel(_)
+        | Command::ServerKeyActivate(_)
+        | Command::DeviceCaReset(_)
+        | Command::ProfileSensitiveSet(_)
+        | Command::BackupCreate(_)
+        | Command::BackupInspect(_)
+        | Command::BackupRestore(_)
+        // AI talk group (G5). The three reads go to the store or the disk: answered there too.
+        | Command::AiSettingsGet(_)
+        | Command::AiProjectsList(_)
+        | Command::AiParticipantsList(_)
+        | Command::AiSettingsSet(_)
+        | Command::ExecProfileAgentSet(_)
+        | Command::ExecProfileModelSet(_)
+        | Command::AiAgentIconSet(_)
+        | Command::AiAgentIconClear(_)
+        // CLI MCP registration (P3g2): the store and the CLIs' config files, so answered there
+        // too (the three reads included).
+        | Command::McpStatus(_)
+        | Command::McpDetect(_)
+        | Command::McpPreview(_)
+        | Command::McpFeatureSet(_)
+        | Command::McpPortSet(_)
+        | Command::CliVerifiedSet(_)
+        | Command::CliVerifiedRemove(_)
+        | Command::McpApply(_)
+        | Command::McpRemove(_)
+        | Command::McpRestore(_)
+        | Command::McpStaticTokenIssue(_)
+        | Command::McpStaticTokenRevoke(_)
+        // AI talk group schedules (P4e): the store, so answered there too (the read included).
+        | Command::ScheduleList(_)
+        | Command::SchedulePause(_)
+        | Command::ScheduleResume(_)
+        | Command::ScheduleDelete(_) => return Step::Config,
     };
     Step::Answer(answer)
 }
@@ -375,6 +464,94 @@ fn config_read(shared: &Shared, read: impl FnOnce(&BridgeHandle) -> CommandResul
 /// A configuration change (S5-1). Admission is decided in one synchronous call; the change
 /// then runs to its end, also if this stops waiting ([`config::CHANGE_LIMIT`]).
 async fn config_change(shared: &Shared, request: &Request) -> Answer {
+    // CLI MCP registration (P3g2): admitted here, then waited for like any other change.
+    let mcp_read = matches!(
+        request.cmd,
+        Command::McpStatus(_) | Command::McpDetect(_) | Command::McpPreview(_)
+    );
+    let is_mcp = mcp_read
+        || matches!(
+            request.cmd,
+            Command::McpFeatureSet(_)
+                | Command::McpPortSet(_)
+                | Command::CliVerifiedSet(_)
+                | Command::CliVerifiedRemove(_)
+                | Command::McpApply(_)
+                | Command::McpRemove(_)
+                | Command::McpRestore(_)
+                | Command::McpStaticTokenIssue(_)
+                | Command::McpStaticTokenRevoke(_)
+        );
+    if is_mcp {
+        let task = match shared.admitted() {
+            None => None,
+            Some(_admitted) => super::mcp_reg::change(&shared.bridge, &request.cmd),
+        };
+        let Some(task) = task else {
+            return reply(shared, internal());
+        };
+        let result = match tokio::time::timeout(config::CHANGE_LIMIT, task).await {
+            Ok(result) => result,
+            Err(_) if mcp_read => internal(),
+            Err(_) => error(ErrorCode::ConfigSaveUnknown),
+        };
+        return reply(shared, result);
+    }
+    // AI talk group schedules (P4e): admitted here, then waited for like any other change.
+    let schedule_read = matches!(request.cmd, Command::ScheduleList(_));
+    let is_schedule = schedule_read
+        || matches!(
+            request.cmd,
+            Command::SchedulePause(_) | Command::ScheduleResume(_) | Command::ScheduleDelete(_)
+        );
+    if is_schedule {
+        let task = match shared.admitted() {
+            None => None,
+            Some(_admitted) => super::schedule::change(&shared.bridge, &request.cmd),
+        };
+        let Some(task) = task else {
+            return reply(shared, internal());
+        };
+        let result = match tokio::time::timeout(config::CHANGE_LIMIT, task).await {
+            Ok(result) => result,
+            Err(_) if schedule_read => internal(),
+            Err(_) => error(ErrorCode::ConfigSaveUnknown),
+        };
+        return reply(shared, result);
+    }
+    // The AI talk group (G5): admitted inside, then waited for like any other change.
+    let is_ai = matches!(
+        request.cmd,
+        Command::AiSettingsGet(_)
+            | Command::AiProjectsList(_)
+            | Command::AiParticipantsList(_)
+            | Command::AiSettingsSet(_)
+            | Command::ExecProfileAgentSet(_)
+            | Command::ExecProfileModelSet(_)
+            | Command::AiAgentIconSet(_)
+            | Command::AiAgentIconClear(_)
+    );
+    if is_ai {
+        let task = match shared.admitted() {
+            // Admission closed: like the other changes before admission (`internal`).
+            None => None,
+            Some(_admitted) => super::ai::change(&shared.bridge, &request.cmd),
+        };
+        let Some(task) = task else {
+            return reply(shared, internal());
+        };
+        let read = matches!(
+            request.cmd,
+            Command::AiSettingsGet(_) | Command::AiProjectsList(_) | Command::AiParticipantsList(_)
+        );
+        let result = match tokio::time::timeout(config::CHANGE_LIMIT, task).await {
+            Ok(result) => result,
+            // A read changed nothing: it is only `internal` (no save code fits it).
+            Err(_) if read => internal(),
+            Err(_) => error(ErrorCode::ConfigSaveUnknown),
+        };
+        return reply(shared, result);
+    }
     // Execution profiles (S5a): the files are measured first, before admission and outside the
     // change limit (`MEASURE_LIMIT`); then admitted and waited for like any other change.
     if let Some(exec) = config::exec_request(&request.cmd) {
@@ -414,18 +591,36 @@ async fn config_change(shared: &Shared, request: &Request) -> Answer {
         };
         return reply(shared, result);
     }
-    let request = match config::change_request(&request.cmd) {
-        Some(Ok(request)) => request,
+    // The encrypted backup (L5): admitted here, then run to its end like any change.
+    if matches!(
+        request.cmd,
+        bridge_admin::proto::Command::BackupCreate(_)
+            | bridge_admin::proto::Command::BackupInspect(_)
+            | bridge_admin::proto::Command::BackupRestore(_)
+    ) {
+        if shared.admitted().is_none() {
+            return reply(shared, internal());
+        }
+        let task = config::backup_change(&shared.bridge, &request.cmd);
+        let result = match tokio::time::timeout(config::CHANGE_LIMIT, task).await {
+            Ok(Some(result)) => result,
+            Ok(None) => internal(),
+            Err(_) => error(ErrorCode::ConfigSaveUnknown),
+        };
+        return reply(shared, result);
+    }
+    let change = match config::change_request(&request.cmd) {
+        Some(Ok(change)) => change,
         Some(Err(e)) => return reply(shared, config::change_error(&e)),
         // Only configuration changes get here.
         None => return reply(shared, internal()),
     };
     let task = match shared.admitted() {
         None => return reply(shared, internal()),
-        Some(_admitted) => shared.bridge.config_change(request),
+        Some(_admitted) => shared.bridge.config_change(change),
     };
     let result = match tokio::time::timeout(config::CHANGE_LIMIT, task).await {
-        Ok(Ok(done)) => config::change_done(&done),
+        Ok(Ok(done)) => config::change_done(&done, &request.cmd),
         Ok(Err(e)) => config::change_error(&e),
         Err(_) => error(ErrorCode::ConfigSaveUnknown),
     };
@@ -482,6 +677,7 @@ fn snapshot(shared: &Shared) -> Answer {
         server_name: bridge.server_name(),
         service_addr: Some(bridge.service_addr()),
         server_key_fingerprint: &fingerprint,
+        server_cert: Some(config::server_cert_status(&bridge.keys_info())),
         first_run: bridge.is_first_run(),
         pairing,
         device_count,
@@ -507,6 +703,7 @@ fn devices(shared: &Shared, list: &DevicesList) -> Answer {
     };
     let records = bridge.devices();
     let connections = bridge.connections_by_device();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let inputs = records.iter().map(|r| DeviceInput {
         device_id: &r.device_id,
         name: &r.name,
@@ -523,6 +720,12 @@ fn devices(shared: &Shared, list: &DevicesList) -> Answer {
         }),
         permissions: r.permissions.iter().map(String::as_str).collect(),
         connection_count: connections.get(&r.device_id).copied().unwrap_or(0),
+        // A device connected now is seen now; otherwise the last time the ticker noted it.
+        last_seen: if connections.get(&r.device_id).is_some_and(|n| *n > 0) {
+            Some(now)
+        } else {
+            bridge.last_seen(&r.device_id)
+        },
     });
     let revision = av.devices_revision.unwrap_or(0);
     let page = DevicesPage::build(revision, inputs, list.after, list.limit);

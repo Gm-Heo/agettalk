@@ -1,0 +1,462 @@
+/// AI Talk 단체방의 화면 모델 (설계 ai-talk-group §3~§7, PROTOCOL.md §12). 메모리에만 있다.
+///
+/// - [TalkParticipant]: 참가 에이전트 하나(`participant.state` 의 마지막 값 + 휴대폰이 그리는
+///   typing 상태). `laneId` 는 이벤트를 묶는 데만 쓰며 화면에 보이지 않는다.
+/// - [TalkItem]: 타임라인 항목. [TalkMessage](사용자·에이전트·시스템), [TalkRouteErrorItem]
+///   (비영속, 아무것도 보내지 않은 메시지), [TalkGapItem](끊김).
+///
+/// 원격 텍스트는 데이터다: 이 모델은 그 내용으로 명령·라우팅을 만들지 않으며 어떤 `toString` 도
+/// 본문을 보여 주지 않는다.
+library;
+
+import '../protocol/ai_talk.dart';
+import '../protocol/json_guard.dart';
+import '../protocol/rooms.dart' show ApprovalChallenge;
+import 'ai_room_model.dart' show AiDelivery, AiOutputItem;
+
+abstract final class TalkModelLimits {
+  /// 타임라인 항목 수. 넘으면 오래된 것부터 버린다.
+  static const int maxItems = 500;
+
+  /// 아이콘 캐시 항목 수(sha256 으로 찾는다).
+  static const int maxIcons = 32;
+
+  /// 참가자 줄(lane) 수. daemon 은 저장 lane 63개까지 둔다(§12.2 한도).
+  static const int maxLanes = 64;
+}
+
+/// `adapterKind` 의 기본 preset ID ([talkPresetIconIds] 중 하나, 화면의 `presetIcons` 와 같은 ID).
+String talkDefaultPresetId(TalkAdapterKind k) => switch (k) {
+  TalkAdapterKind.claude => 'preset:claude',
+  TalkAdapterKind.codex => 'preset:codex',
+  TalkAdapterKind.gemini => 'preset:gemini',
+  TalkAdapterKind.generic || TalkAdapterKind.unknown => 'preset:generic',
+};
+
+/// 참가자 한 줄의 주소: agentId + 프로젝트(null = root 폴더). daemon 은 `participant.state` 를
+/// lane 마다 하나 보낸다(lane 이 없는 에이전트는 project 없는 한 줄). 명령도 이 둘로 lane 을 고른다.
+typedef TalkLaneKey = (String agentId, String? project);
+
+/// 에이전트 대표 상태를 고르는 순위(작을수록 앞). 칩 하나가 에이전트의 여러 lane 을 대표할 때 쓴다:
+/// 가장 활발한 lane, 같으면 가장 최근에 바뀐 lane([TalkParticipant.touched]).
+int talkStateRank(TalkAgentState s) => switch (s) {
+  TalkAgentState.running => 0,
+  TalkAgentState.starting => 1,
+  TalkAgentState.loginNeeded || TalkAgentState.limited => 2,
+  TalkAgentState.limitedManual => 3,
+  TalkAgentState.idle => 4,
+  TalkAgentState.error => 5,
+  TalkAgentState.needsReapproval => 6,
+  TalkAgentState.offline => 7,
+  TalkAgentState.installed => 8,
+  TalkAgentState.unknown => 9,
+};
+
+/// lane 이 실행 중(메시지를 받을 수 있음)인 상태. daemon 은 active lane 에만 이 상태를 보낸다.
+bool talkLaneRunning(TalkAgentState s) => const {
+  TalkAgentState.idle,
+  TalkAgentState.running,
+  TalkAgentState.loginNeeded,
+  TalkAgentState.limited,
+  TalkAgentState.limitedManual,
+}.contains(s);
+
+/// 참가자 한 줄: 에이전트의 lane 하나(또는 lane 이 없는 에이전트). [key] 로 찾는다.
+class TalkParticipant {
+  TalkParticipant(TalkParticipantState s) : agentId = s.agentId, _s = s;
+
+  final String agentId;
+  TalkParticipantState _s;
+  TalkParticipantState get last => _s;
+
+  /// 이 줄의 주소(agentId, project).
+  TalkLaneKey get key => (agentId, _s.project);
+
+  /// lane 이 있는 줄(`laneId` 가 있음). 없으면 에이전트 전체를 나타내는 한 줄.
+  bool get hasLane => _s.laneId != null;
+
+  /// 마지막으로 바뀐 순번(대표 lane 고르기용, 컨트롤러가 매긴다).
+  int touched = 0;
+
+  /// `@` 이름. 없으면 ''(라우팅·자동완성에서 빠진다, [hasHandle]).
+  String get handle => _s.handle ?? '';
+  bool get hasHandle => _s.handle != null;
+
+  /// 표시 이름. 없으면 `@handle`, 그것도 없으면 고정 문구.
+  String get name => _s.name ?? (_s.handle == null ? '에이전트' : '@${_s.handle}');
+  TalkAdapterKind get adapterKind => _s.adapterKind;
+  TalkAgentState get state => _s.state;
+  DateTime get since => _s.since;
+  String? get iconId => _s.iconId;
+  int? get iconRev => _s.iconRev;
+
+  /// 서버가 알린 preset(알려진 ID 만). 없으면 null.
+  String? get iconPreset => _s.iconPreset;
+
+  /// 사용자 PNG 를 못 그릴 때 쓸 preset: 서버의 preset, 없으면 `adapterKind` 기본값.
+  String get presetId => _s.iconPreset ?? talkDefaultPresetId(_s.adapterKind);
+  String? get project => _s.project;
+  String? get reason => _s.reason;
+  String? get waitingFor => _s.waitingFor;
+
+  /// 추정 근거 한 줄(데이터, 잠금 때 지운다).
+  String? excerpt;
+
+  /// 내부용 lane ID. **화면·명령에 쓰지 않는다.**
+  String? get laneId => _s.laneId;
+
+  /// 추정 상태(`login_needed?`, `limited?`): 화면에 "추정"을 붙인다.
+  bool get estimated => _s.state.estimated;
+
+  /// 사용자가 켠 한도 표시(무멘션·`@all` 에서 빠짐, `@직접` 은 전달).
+  bool get manualLimited => _s.state == TalkAgentState.limitedManual;
+
+  /// 순서 대기 중(설계 §6). typing 점 대신 이유를 보인다.
+  /// `waitingFor` 가 없는 `waiting_for` 는 대기로 보지 않는다(실행 중·대기열로 그림, 대기 문구 없음).
+  bool get waiting => _s.reason == 'waiting_for' && _s.waitingFor != null;
+
+  /// 이 기기가 보낸 manual limited 의 `until`(서버는 돌려주지 않는다, 표시용).
+  DateTime? manualUntil;
+
+  // ---- typing (설계 §5.4, 클라이언트 렌더링, 영속 안 함)
+
+  /// 메시지가 이 에이전트에 `queued`/`sent` 된 뒤 아직 출력이 없다.
+  bool awaitingOutput = false;
+
+  /// 마지막 전달 상태가 `queued` 였다.
+  bool deliveryQueued = false;
+
+  /// 점 세 개를 그린다: 전달 뒤 출력 전이고, lane 이 `running` 이거나 전달이 `queued` 이며,
+  /// 끝 상태(`idle`·`no_reply`·`limited*`·`error`·`offline`)가 오지 않았고, 순서 대기가 아님.
+  /// 끝 상태가 "온 것"은 [apply] 가 [awaitingOutput] 을 지워 반영한다. 전달 전부터 쉬던(`idle`) lane 에
+  /// `queued` 로 넣은 경우는 그 lane 이 곧 시작하므로 점을 그린다(나머지 끝 상태에서는 그리지 않는다).
+  bool get typing =>
+      awaitingOutput &&
+      !waiting &&
+      (state == TalkAgentState.running ||
+          (deliveryQueued && (state == TalkAgentState.idle || !state.endsTyping))) &&
+      _s.reason != 'no_reply';
+
+  void apply(TalkParticipantState s) {
+    _s = s;
+    excerpt = s.excerpt;
+    if (s.state != TalkAgentState.limitedManual) manualUntil = null;
+    if (s.state.endsTyping || s.reason == 'no_reply') {
+      awaitingOutput = false;
+      deliveryQueued = false;
+    }
+  }
+
+  @override
+  String toString() => 'TalkParticipant($agentId, ${state.wire})';
+}
+
+sealed class TalkItem {
+  TalkItem();
+
+  /// 기록의 seq(영속 이벤트에서 온 항목). 로컬·비영속 항목은 null.
+  int? seq;
+
+  /// 받은(또는 만든) 시각. 표시용.
+  DateTime? at;
+}
+
+enum TalkSender { user, agent, system }
+
+/// 타임라인 메시지. [sender] 에 따라 쓰는 필드가 다르다.
+class TalkMessage extends TalkItem {
+  /// 사용자 메시지(이 기기 또는 다른 기기).
+  TalkMessage.user({
+    required String this.clientRequestId,
+    required this.mine,
+    required this._text,
+    required this.secret,
+    this.messageId,
+    this.state = AiDelivery.sending,
+  }) : sender = TalkSender.user,
+       agentId = null,
+       project = null,
+       output = null,
+       laneId = null,
+       code = null,
+       detail = null;
+
+  /// 에이전트 출력(말풍선 하나 = lane 의 출력 블록 하나).
+  TalkMessage.agent({
+    required String this.agentId,
+    required String this.laneId,
+    required AiOutputItem this.output,
+    this.project,
+    this.turnMessageId,
+  }) : sender = TalkSender.agent,
+       clientRequestId = null,
+       mine = false,
+       secret = false,
+       _text = null,
+       state = AiDelivery.sent,
+       code = null,
+       detail = null;
+
+  /// 시스템 안내. [code] 는 고정 문자열이며 화면이 문구로 바꾼다.
+  TalkMessage.system(String this.code, {this.agentId, this.detail})
+    : sender = TalkSender.system,
+      clientRequestId = null,
+      mine = false,
+      secret = false,
+      _text = null,
+      state = AiDelivery.sent,
+      project = null,
+      output = null,
+      laneId = null;
+
+  final TalkSender sender;
+
+  // ---- user
+  final String? clientRequestId;
+  final bool mine;
+  final bool secret;
+  String? _text;
+  String? get text => _text;
+  String? messageId;
+  AiDelivery state;
+  String? reason;
+  bool linkLost = false;
+  bool duplicate = false;
+
+  /// 서버가 정한 대상(agentId)과 기록한 토큰.
+  List<String> targets = const [];
+  List<String> tokens = const [];
+
+  /// 이 메시지가 간 프로젝트(`#이름` 토큰, 하나뿐). 없으면 root 폴더. daemon 은 이 토큰 말고는
+  /// 프로젝트를 알리지 않는다(§12.3 `message.user`). 대상마다 그 (agentId, 이 프로젝트) lane 이 받는다.
+  String? get routedProject {
+    for (final t in tokens) {
+      if (t.startsWith('#') && t.length > 1) return t.substring(1);
+    }
+    return null;
+  }
+
+  /// 에이전트별 전달 상태(`message.delivery`).
+  final Map<String, AiDelivery> perAgent = {};
+
+  AiDelivery get shownState =>
+      linkLost && !state.isTerminal ? AiDelivery.deliveryUnknown : state;
+
+  // ---- agent
+  final String? agentId;
+
+  /// 내부용(화면 모드 보기·카드 묶기). 보이지 않는다.
+  final String? laneId;
+  final String? project;
+  final AiOutputItem? output;
+
+  /// 이 출력 앞에 전달된 단체방 메시지(순서 표시일 뿐, "답"이라는 주장이 아니다).
+  String? turnMessageId;
+
+  /// 스케줄 실행의 출력(작은 배지). 그 실행의 `task.state{from:"schedule"}`·`schedule.occurrence` 로
+  /// 휴대폰이 붙인 표시이며 서버가 출력마다 알리는 것이 아니다.
+  TalkScheduleTag? scheduled;
+
+  /// MCP `send_message` 로 올린 글(`message.agent`). 데이터일 뿐이다.
+  bool viaMcp = false;
+
+  /// `message.agent.taskId`(있을 때).
+  String? taskId;
+
+  // ---- system
+  final String? code;
+  final String? detail;
+
+  void redact() => _text = null;
+
+  int get approxBytes =>
+      96 +
+      (_text == null ? 0 : utf8ByteLength(_text!)) +
+      (output == null ? 0 : output!.approxBytes);
+
+  @override
+  String toString() => 'TalkMessage(${sender.name}, seq $seq)';
+}
+
+/// `message.route_error`: 서버가 라우팅하지 못해 **아무것도 보내지 않았다**. 비영속이며 사용자가
+/// 고친 뒤 다시 보낸다(자동 재전송 없음).
+class TalkRouteErrorItem extends TalkItem {
+  TalkRouteErrorItem({
+    required this.kind,
+    required this.token,
+    required this.choices,
+    required this.text,
+  });
+
+  final TalkRouteErrorKind kind;
+
+  /// 문제가 된 토큰(원격 텍스트).
+  final String token;
+  final List<String> choices;
+
+  /// 보낸 원문(이 기기의 일반 메시지일 때만, 비밀이면 null). 고쳐 쓰기용.
+  String? text;
+
+  @override
+  String toString() => 'TalkRouteErrorItem(${kind.wire})';
+}
+
+/// 스케줄 실행 출력 배지의 내용.
+class TalkScheduleTag {
+  const TalkScheduleTag({this.scheduleId, this.occurrence});
+  final String? scheduleId;
+
+  /// 명목 현지 시각 또는 occurrenceKey(원격 문자열, 표시용).
+  final String? occurrence;
+}
+
+// ---------------------------------------------------------------- 작업·스케줄 (§13)
+
+/// 작업·스케줄 서명 흐름 (approve-v1 `delegation.approve`·`schedule.approve`).
+enum TalkSignStage {
+  /// `task.approve`·`schedule.approve` 를 보냈다(challenge 대기).
+  requesting,
+
+  /// challenge 를 받고 카드와 대조했다. 화면이 보여 주고([TalkSignFlow.markShown]) 확인하면 서명한다.
+  challenged,
+
+  /// 키 저장소가 서명 중이다(생체·기기 인증).
+  signing,
+
+  /// `approval.sign` 을 보냈다.
+  signSent,
+
+  /// Bridge 가 받아들였다(`approval.resolved`·`schedule.card.update{approved}`).
+  done,
+
+  /// 서버가 거절했거나, challenge 가 카드와 맞지 않거나, 이 빌드가 이 종류에 서명하지 않는다.
+  refused,
+
+  /// 이 기기에서 서명하지 못했다(취소·실패·만료).
+  signFailed,
+
+  /// 연결 끊김·잠금으로 버렸다.
+  voided;
+
+  bool get inProgress =>
+      this == requesting || this == challenged || this == signing || this == signSent;
+}
+
+class TalkSignFlow {
+  TalkSignFlow({required this.requestCrid, this.clock});
+
+  final Duration Function()? clock;
+  String requestCrid;
+  TalkSignStage stage = TalkSignStage.requesting;
+  ApprovalChallenge? challenge;
+  Duration? challengeReceivedAt;
+  String? signRequestId;
+  String? error;
+  bool _shown = false;
+  Duration? _shownAt;
+
+  bool get shown => _shown;
+  Duration? get shownAt => _shownAt;
+
+  /// 서명 시트가 묶이는 값을 모두 보여 준 뒤 부른다(처음 한 번만 기록).
+  void markShown() {
+    if (challenge == null || _shown) return;
+    _shown = true;
+    _shownAt = clock?.call();
+  }
+
+  @override
+  String toString() => 'TalkSignFlow(${stage.name})';
+}
+
+/// 서명 흐름·명령 대기를 가진 타임라인 항목(스케줄 카드·작업 카드).
+mixin TalkSignable {
+  TalkSignFlow? flow;
+
+  /// 보낸 명령의 type(답 대기, 버튼을 막는다).
+  String? pendingAction;
+
+  /// 마지막 명령의 오류 코드(표시용).
+  String? actionError;
+
+  /// 이 항목을 마지막으로 바꾼 영속 이벤트의 seq(기록 페이지가 더 오래된 상태로 덮지 않게).
+  int? lastSeq;
+}
+
+/// 스케줄 확인 카드(`schedule.card`) 하나와 그 뒤의 상태. 한 초안(draftId)마다 하나.
+class TalkScheduleCardItem extends TalkItem with TalkSignable {
+  TalkScheduleCardItem(this.card);
+
+  /// 마지막 카드(다시 승인이면 새 카드로 바뀐다).
+  TalkScheduleCard card;
+
+  /// `approved` / `rejected` / `expired` (`schedule.card.update`). null 이면 아직 결정 전.
+  String? outcome;
+  String? scheduleId;
+  String? decidedBy;
+
+  /// 등록 뒤의 스케줄 상태(`schedule.state`).
+  TalkScheduleState? schedule;
+
+  String get draftId => card.draftId;
+
+  /// 등록·거부 버튼을 보일 때: 결정 전 카드.
+  bool get awaitingDecision => outcome == null;
+
+  /// 이 카드가 가리키는 스케줄 ID(등록 뒤, 또는 다시 승인 카드면 draftId 자체).
+  String? get effectiveScheduleId => scheduleId ?? (card.reapproval ? card.draftId : null);
+
+  @override
+  String toString() => 'TalkScheduleCardItem($draftId, ${outcome ?? card.state})';
+}
+
+/// 작업 한 줄(`task.state`). 지시문은 없다(이벤트가 싣지 않음).
+class TalkTaskItem extends TalkItem with TalkSignable {
+  TalkTaskItem(TalkTaskState s) : last = s {
+    apply(s);
+  }
+
+  TalkTaskState last;
+
+  /// 지나온 상태(오래된 것부터, 최대 [maxHistory]).
+  final List<(TalkTaskStateKind, String raw, String? reason, DateTime since)> history = [];
+  static const int maxHistory = 16;
+
+  /// 스케줄 실행 작업이면 그 배지 내용.
+  TalkScheduleTag? scheduled;
+
+  String get taskId => last.taskId;
+
+  void apply(TalkTaskState s) {
+    last = s;
+    if (history.isEmpty || history.last.$2 != s.rawState || history.last.$3 != s.reason) {
+      history.add((s.state, s.rawState, s.reason, s.since));
+      while (history.length > maxHistory) {
+        history.removeAt(0);
+      }
+    }
+  }
+
+  @override
+  String toString() => 'TalkTaskItem($taskId, ${last.rawState})';
+}
+
+enum TalkGapKind {
+  /// 기록 일부를 받지 못했다(snapshot·epoch 변경·해석 못 한 기록).
+  history,
+
+  /// 출력 일부가 버려졌다(`stream.gap{output_limit}`).
+  output,
+
+  /// 앱 잠금으로 이 기기의 대화를 지웠다.
+  locked,
+}
+
+class TalkGapItem extends TalkItem {
+  TalkGapItem(this.kind, {this.agentId});
+  final TalkGapKind kind;
+  final String? agentId;
+
+  @override
+  String toString() => 'TalkGapItem(${kind.name})';
+}

@@ -551,3 +551,19 @@ PC 쪽 등록부와 저장만 했다. 휴대폰 쪽 연결(`room.create`, `secre
 - **검사:** `bridge-rooms`에 `profile::validate_spec`(기존 `validate_profile`을 부르기만 하는 공개 함수)을 더했고, `admin-view`가 `bridge-rooms`에 의존한다. 규칙을 복사하지 않았다. daemon의 모양 규칙 두 개(`profile_input`, `plan_profile`의 TLS 입력)만 같은 내용으로 `admin-view/src/profile_form.rs`에 있다(daemon 쪽을 바꾸면 함께 바꿀 것).
 - **승인 코드 5번 제한:** daemon의 `code_blocked`가 `tooMany`로 거부한다. GUI는 세지 않고, 승인 키 화면에서 이 거부를 "5번 틀림, 휴대폰에서 다시 등록"으로 보인다.
 - **`safe_name`:** 모든 `Cf`, U+034F를 더해 저장소의 `is_invisible_char`와 같은 범위를 `U+XXXX`로 보인다.
+
+## SSH·DB 남은 항목 L2–L4·L9–L14 (2026-12-08, 구현 에이전트 보고, 독립 리뷰 전)
+
+gap audit 2026-12-04 §L. 와이어는 PROTOCOL.md §10.3·§10.5·§10.6·§10.8·§10.12.
+
+구현 에이전트가 정한 세부 (메인 지시 "세부는 스스로 정하고 보고"):
+
+- **L2 keyboard-interactive:** 연결 승인 뒤 서버의 질문을 라운드마다 `secret.request`로 보낸다(필드 `kbd-<라운드>-<번호>`, 라운드 4번·질문 4개 상한, 질문 문구 256 B). 터널 경유지가 KI이고 DB 비밀번호를 먼저 묻는 경우도 같은 시도 상한(4번)에 센다. 질문이 없는 안내 라운드는 빈 답으로 넘긴다. 휴대폰은 `authenticating`에서도 첫 `secret.request`를 받는다(모든 필드가 `kbd-`일 때만). 답은 다른 비밀과 같다.
+- **L3:** `keyFingerprint`를 `keyId` 바로 뒤에 LP로 넣는다(빈 값 = 키 없음). 기존 벡터는 모두 바뀌었다(ssh.exec 413 B). 독립 생성기(node crypto)로 다시 만들었다.
+- **L4 (daemon만):** 별도의 "키 비활성화" 상태는 만들지 않았다. 키를 쓰는 프로필을 비활성화하면(기존 `profileDisable`, 세션 종료) 키는 지울 수 있다. 교체는 같은 `keyId`로 새 파일(`SshKeyReplace`): 프로필 digest는 그대로지만 승인은 L3의 지문으로 묶이므로 이전 승인은 쓸 수 없다. 저장 형식(`SshKeyRecord`)은 바꾸지 않았다. admin 프로토콜·GUI·CLI는 다른 작업이 같은 파일을 바꾸고 있어 손대지 않았다(다음 slice).
+- **L10:** 거친 코드는 서버 오류 번호에서만 만든다(`mysql:`·`sqlstate:`·`ora:`). 새 코드 `db.timeout`. 일반 DB 조회가 서버에서 실패하면 이전에는 아무 답이 없었고, 이제 `error{db.error, detail}`이 간다(폰은 `failed`로 보인다).
+- **L11:** 결과 감사는 최선 노력(시작 전 감사가 필수 조건이고, 결과 감사 실패는 결과를 바꾸지 않음).
+- **L12:** 폰 쪽만. 타이머 + 복귀 때 단조·벽시계 확인. 끊을 수 없으면(오프라인) 재부착하지 않게 표시하고 Bridge의 2분 재부착 규칙에 맡긴다.
+- **L13:** 디스크 저장에는 네이티브 저장소나 새 의존성이 필요해 메모리 즐겨찾기로 했다(앱 종료 시 사라짐, 사용자가 저장할 때만).
+- **L14:** 미리보기 20행, SQL 들여쓰기. 주요 필드 사용자 설정은 안 함.
+- **안 함:** L5(백업 도구), L6(crash dump·메모리 보호), L7·L8(민감 조회·내보내기·민감 컬럼).

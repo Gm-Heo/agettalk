@@ -18,6 +18,11 @@ pub trait Console {
     fn print(&mut self, line: &str);
     /// One line as typed, without its line end. `None`: end of input or an error.
     fn read_line(&mut self, prompt: &str) -> Option<Zeroizing<String>>;
+    /// One line **without echo** (a passphrase). `None`: no way to hide it, end of input or an
+    /// error. The default refuses: a console that can't hide what is typed never reads a secret.
+    fn read_secret(&mut self, _prompt: &str) -> Option<Zeroizing<String>> {
+        None
+    }
 }
 
 /// The process's own stdin and stdout.
@@ -54,6 +59,20 @@ impl Console for StdConsole {
                 Some(line)
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn read_secret(&mut self, prompt: &str) -> Option<Zeroizing<String>> {
+        // The terminal itself (/dev/tty), at most 1024 bytes: the longest backup passphrase.
+        let secret = bridge_os::tty::read_secret(&format!("{prompt} "), 1024).ok()?;
+        std::str::from_utf8(secret.as_bytes())
+            .ok()
+            .map(|t| Zeroizing::new(t.to_owned()))
+    }
+
+    #[cfg(windows)]
+    fn read_secret(&mut self, prompt: &str) -> Option<Zeroizing<String>> {
+        bridge_admin::console_secret::read_hidden_line(prompt)
     }
 }
 
@@ -104,6 +123,23 @@ pub fn read_code(c: &mut dyn Console) -> Result<Zeroizing<String>, Code> {
     match c.read_line("휴대폰에 표시된 6자리 코드를 입력하세요:") {
         Some(code) if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) => Ok(code),
         Some(_) | None => {
+            c.print(CANCELLED);
+            Err(Code::NotRun)
+        }
+    }
+}
+
+/// A backup passphrase, typed without echo: at least 12 characters. Typed here only, never on
+/// the command line or in the environment; wiped when dropped; never printed.
+pub fn read_passphrase(c: &mut dyn Console, prompt: &str) -> Result<Zeroizing<String>, Code> {
+    require_interactive(c).inspect_err(|_| c.print(NOT_INTERACTIVE))?;
+    match c.read_secret(prompt) {
+        Some(p) if admin_view::config::Expect::Passphrase.met(&p) => Ok(p),
+        Some(_) => {
+            c.print("백업 암호는 12자 이상(제어 문자 없이, 1024바이트까지)이어야 합니다. 아무것도 보내지 않았습니다.");
+            Err(Code::NotRun)
+        }
+        None => {
             c.print(CANCELLED);
             Err(Code::NotRun)
         }

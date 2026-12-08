@@ -48,14 +48,24 @@ pub enum Screen {
     Network,
     Profiles,
     ExecProfiles,
+    /// The AI chat settings: root folder, projects and agents (G6).
+    AiChat,
+    /// The MCP connection of the AI CLIs: feature switches, port, verified versions (P3g2).
+    Mcp,
+    /// The AI agents' schedules: list, pause, resume, delete; never approve (P4e).
+    Schedules,
     SshKeys,
     HostKeys,
     ApprovalKeys,
     Rooms,
+    /// What runs and what was refused, ending every CLI, history and retention (J2-J4, B5, H4).
+    Activity,
+    /// The encrypted backup of the profiles and SSH key files (L5).
+    Backup,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 14] = [
+    pub const ALL: [Screen; 19] = [
         Screen::Status,
         Screen::Devices,
         Screen::Pairing,
@@ -66,10 +76,15 @@ impl Screen {
         Screen::Network,
         Screen::Profiles,
         Screen::ExecProfiles,
+        Screen::AiChat,
+        Screen::Mcp,
+        Screen::Schedules,
         Screen::SshKeys,
         Screen::HostKeys,
         Screen::ApprovalKeys,
         Screen::Rooms,
+        Screen::Activity,
+        Screen::Backup,
     ];
 
     const SHORTCUTS: [Key; 7] = [
@@ -95,10 +110,15 @@ impl Screen {
             Screen::Network => ("네트워크", "네트워크"),
             Screen::Profiles => ("접속 프로필", "프로필"),
             Screen::ExecProfiles => ("AI CLI 프로필", "AI CLI"),
+            Screen::AiChat => ("AI 채팅 설정", "AI 채팅"),
+            Screen::Mcp => ("MCP 연결", "MCP"),
+            Screen::Schedules => ("AI 예약", "예약"),
             Screen::SshKeys => ("SSH 키", "SSH"),
             Screen::HostKeys => ("호스트 키", "호스트"),
             Screen::ApprovalKeys => ("승인 키", "승인 키"),
             Screen::Rooms => ("SSH·DB 방", "방"),
+            Screen::Activity => ("활동·보관", "활동"),
+            Screen::Backup => ("백업", "백업"),
         }
     }
 
@@ -114,10 +134,15 @@ impl Screen {
             Screen::Network => "Network",
             Screen::Profiles => "Profiles",
             Screen::ExecProfiles => "AI CLI profiles",
+            Screen::AiChat => "AI chat settings",
+            Screen::Mcp => "MCP connection",
+            Screen::Schedules => "AI schedules",
             Screen::SshKeys => "SSH keys",
             Screen::HostKeys => "Host keys",
             Screen::ApprovalKeys => "Approval keys",
             Screen::Rooms => "Rooms",
+            Screen::Activity => "Activity",
+            Screen::Backup => "Backup",
         }
     }
 
@@ -126,10 +151,18 @@ impl Screen {
         match self {
             Screen::Profiles => Some(ConfigScreen::Profiles),
             Screen::ExecProfiles => Some(ConfigScreen::ExecProfiles),
+            Screen::AiChat => Some(ConfigScreen::AiChat),
+            Screen::Mcp => Some(ConfigScreen::Mcp),
+            // P4e: `scheduleList`, read when the screen opens (PROTOCOL §13.6 appendix).
+            Screen::Schedules => Some(ConfigScreen::Schedules),
             Screen::SshKeys => Some(ConfigScreen::SshKeys),
             Screen::HostKeys => Some(ConfigScreen::HostKeys),
             Screen::ApprovalKeys => Some(ConfigScreen::ApprovalKeys),
             Screen::Rooms => Some(ConfigScreen::Rooms),
+            Screen::Activity => Some(ConfigScreen::Activity),
+            // Its changes are profile and key changes: the profile and key lists are read for
+            // it, and its results are those of the profile screen.
+            Screen::Backup => Some(ConfigScreen::Profiles),
             Screen::Network => Some(ConfigScreen::Network),
             Screen::Status
             | Screen::Devices
@@ -150,7 +183,12 @@ impl Screen {
     pub fn calm(self) -> bool {
         matches!(
             self,
-            Screen::Pairing | Screen::Shutdown | Screen::HostKeys | Screen::ApprovalKeys
+            Screen::Pairing
+                | Screen::Shutdown
+                | Screen::HostKeys
+                | Screen::ApprovalKeys
+                | Screen::Mcp
+                | Screen::Schedules
         )
     }
 }
@@ -182,6 +220,8 @@ pub struct ShellView<'a> {
     pub no_target: Option<&'a str>,
     /// Starting the Bridge from here (section 5, option B).
     pub start: StartView,
+    /// The notification-area icon exists: closing the window hides it there (B2).
+    pub tray: bool,
 }
 
 /// What the banner shows about starting the Bridge.
@@ -753,7 +793,12 @@ fn foot(ui: &mut Ui, view: &ShellView<'_>, motion_prefs: &mut MotionPrefs) {
                 );
                 if view.lang == Lang::Korean {
                     ui.add_space(8.0);
-                    theme::caption(ui, format!("{} {}", text::CLOSE_WINDOW, text::LOGOFF_NOTE));
+                    let close = if view.tray {
+                        text::CLOSE_TO_TRAY
+                    } else {
+                        text::CLOSE_WINDOW
+                    };
+                    theme::caption(ui, format!("{close} {}", text::LOGOFF_NOTE));
                 }
             });
         });

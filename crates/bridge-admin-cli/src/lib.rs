@@ -5,11 +5,15 @@
 //! confirmations ([`console`]), and every result as text and code ([`render`]). [`run`] has the
 //! commands. `main.rs` only calls [`main_with`] and ends the process with its code.
 
+pub mod activity_run;
+pub mod ai_run;
 pub mod args;
+pub mod backup_run;
 pub mod codes;
 pub mod config_args;
 pub mod config_run;
 pub mod console;
+pub mod mcp_run;
 pub mod note;
 pub mod render;
 pub mod run;
@@ -39,6 +43,10 @@ fn help(console: &mut dyn Console) {
     console.print(args::UNLOCK_USAGE);
     console.print("");
     console.print(config_args::USAGE);
+    console.print("");
+    console.print(ai_run::USAGE);
+    console.print("");
+    console.print(mcp_run::USAGE);
     console.print("");
     for line in codes::TABLE {
         console.print(line);

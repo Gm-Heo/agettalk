@@ -36,6 +36,12 @@ pub(super) struct DirHandle {
     _dir: Dir,
 }
 
+impl DirHandle {
+    pub(crate) fn dir(&self) -> &Dir {
+        &self._dir
+    }
+}
+
 /// Why a file or its parent folder fails the rules of design §3.5 step 2. Pure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rule {

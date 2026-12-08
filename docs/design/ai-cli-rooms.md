@@ -4,6 +4,11 @@
 
 소유자 결정(2026-12-07): "설계 끝나면 바로 구현 진행해". 아래 AI-D1~D15는 **모두 권장안으로 진행**한다. 소유자가 바꾸고 싶으면 알려 주면 된다. 권장안으로 정한 것은 완료 보고에 적는다.
 
+**AI 단체방(`ai_group`)과 에이전트 lane(2026-12-08):** 한 방에서 여러 AI CLI와 대화하는 확장은 [ai-talk-group.md](ai-talk-group.md)에서 설계한다. lane은 이 문서의 AI 방(actor·큐·lease·승인·assembler·감지기)을 그대로 재사용하며 DB·SSH 방은 건드리지 않는다. 프로토콜은 `PROTOCOL.md` §12, 위협은 T66~T73, 시험은 SEC-TALK-01~14.
+
+**현황(2026-12-09):** AI Talk 단체방은 구현되어 있다(자동 시험은 가짜 환경만, 실제 CLI·휴대폰 검증은 하지 않음). 예약 handle(`all`·`owner`·`schedule`·`system`·`bridge`)은 에이전트 이름으로 쓸 수 없다. root 폴더는 PC 관리 명령으로만 정하고, CLI 설정 폴더(`ai_cli_config`)는 root로 거부한다. MCP 서버·위임·스케줄러·상시 승인·CLI 설정 자동 쓰기는 구현되어 있으나 `bridge-rooms/src/features.rs`의 빌드 게이트가 모두 꺼져 있어 이 빌드에서는 동작하지 않는다([ai-talk-orchestration.md](ai-talk-orchestration.md)). 게이트를 켜기 전에 SEC-OPEN-01~05(`docs/security/SECURITY_REQUIREMENTS.md`)의 결정이 필요하다.
+
+
 ## 0. 결정 요약
 
 | # | 결정 | 채택(권장) |
@@ -178,16 +183,20 @@ draft에서 awaiting_ready까지는 메모리에만 있다. Bridge가 이 사이
 
 ### 5.1 store 변경 (schema 5)
 - `bridge-storage/src/db.rs`에 `V5`로 `exec_profile(id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)`을 추가하고 `SCHEMA = [V1..V5]`로 바꾼다. 기존 방식대로 한 트랜잭션에서 모든 레코드를 다시 봉인하고 anchor를 갱신한다.
+- `V5` 직접 수정(AI 단체방, [ai-talk-group.md](ai-talk-group.md), 2026-12-08, 마이그레이션 없음): `ai_participant(id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)` — 참가자, 행 id `<groupId>:<profileId>`.
+- `V5` 직접 수정: `agent_icon(id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)` — 사용자 아이콘 PNG, 행 id = sha256 hex.
+- `V5` 직접 수정: 선택 state 행 `ai_settings` — root 폴더 `{rootCanonical, rootFileId, revision}`.
+- `V5` 직접 수정(AI 대화 오케스트레이션, [ai-talk-orchestration.md](ai-talk-orchestration.md) §2.1, 마이그레이션 없음, `orchestration.rs`): `schedule`(행 id = scheduleId, 발화 커서 CAS 포함), `standing_approval`(행 id = id, 사용 횟수 CAS), `mcp_registration`(행 id = agentProfileId, 대상 파일은 라벨만), `cli_verified_version`(행 id `<adapter>@<version>`) — 모두 `(id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)`, 봉인·root 포함. 선택 state 행 `ai_features`(`{ownerToggles, revision}`, 켜진 이름만)와 `mcp_settings`(`{port, revision}`). store 테이블은 모두 16개.
 - `RoomRecord.kind`에 `"ai"`를 허용하고 `cwd_index: Option<u8>`을 추가한다(`deny_unknown_fields`라서 V5 재봉인 때 모든 방 레코드에 `null`을 쓴다).
 - **영향**: schema 4 빌드는 schema 5 store를 `Newer`로 거부한다(되돌림 불가 → 출시 노트). 마이그레이션은 한 번만 돈다. macOS·Linux store도 같은 경로이므로 세 OS에서 마이그레이션 시험이 필요하다.
 - 감사 종류 추가: `execProfileCreated/Updated/Approved/Disabled`, `execIdentityMismatch`, `aiRoomCreated/Started/Ended`, `leaseTakeover`, `aiApproval{requestId, option, result}`. 원문 메시지와 출력은 감사에 남기지 않는다. store가 문법을 강제한다: `aiApproval`의 detail은 정확히 `request=<id> option=<id> result=<id>`, 그 밖의 AI 이벤트는 `key=value` 쌍 목록(키 `[a-z][a-zA-Z0-9]{0,31}`, 값 `[A-Za-z0-9._:-]{1,128}`, 공백 하나로 구분, 같은 키 반복 가능)만 허용하며 공백·따옴표·경로 구분자가 든 값은 거부한다.
 
 ### 5.2 `history.db` (AI-D5)
 - 위치: 데이터 폴더의 `history.db`. 같은 ACL, SQLCipher, `secure_delete=ON`, WAL.
-- 테이블: `event(seq INTEGER PRIMARY KEY, room_id TEXT, kind TEXT, body BLOB)`(body는 행 키(roomId, seq)에 묶인 AES-GCM 봉인, `seal.rs` 재사용), `meta(k, v)`(`historyEpoch` 생성 시 랜덤 128비트, `oldestSeq`), `room_trim(room_id, first_seq)`.
+- 테이블: `event(seq INTEGER PRIMARY KEY, room_id TEXT, kind TEXT, body BLOB)`(body는 행 키(roomId, seq)에 묶인 AES-GCM 봉인, `seal.rs` 재사용), `meta(k, v)`(`historyEpoch` 생성 시 랜덤 128비트, `oldestSeq`), `room_trim(room_id, first_seq)`. VERSION 1 직접 수정(오케스트레이션 §2.2, `history/tasks.rs`): `task(task_id, root_task_id, origin_ref, idem_key, state, finished, updated_at, body, UNIQUE(origin_ref, idem_key))`·`task_dep(task_id, depends_on, body)`·`run(run_id, task_id, ended, body)`·`occurrence(schedule_id, occurrence_key, claimed_at, body, PK(schedule_id, occurrence_key))`·`outbox(id, acked, body)` — body는 테이블·행 id에 묶인 봉인 JSON, 평문 열은 색인용이며 읽을 때 body와 대조한다. 이 테이블이 없는 파일은 손상으로 보고 새로 만든다.
 - **sequencer**(데몬, 하나): 영속 이벤트를 받아 seq를 매기고 worker에 보낸다. worker는 ≤ 50 ms 또는 64개 단위로 커밋하고, **커밋이 끝난 뒤에** 연결들에 보낸다. 커밋이 실패하면 방 입력을 잠그고 `history.unavailable`을 보낸다(기록 없이 대화를 계속하지 않는다. fail closed).
 - 시작할 때 `next = max(seq)+1`. `state.sequence`는 이 값으로 초기화하고 sequencer만 올린다.
-- 영속 대상: `room.state`(단계 변화), `message.user`, `message.delivery`, `message.output`, `interaction.detected`, `approval.request`, `*.resolved`, `session.ended`, `room.deleted`. **비영속**(seq=null): `message.delta`, `screen.snapshot`, `room.activity`, 오류, 생성 진행.
+- 영속 대상: `room.state`(단계 변화), `message.user`, `message.delivery`, `message.output`, `interaction.detected`, `approval.request`, `*.resolved`, `session.ended`, `room.deleted`. AI Talk 단체방은 작업·스케줄 이벤트 `task.state`, `message.agent`, `schedule.card`, `schedule.card.update`, `schedule.state`, `schedule.occurrence`, `schedule.clock`(`needsCheck`가 바뀔 때만)도 단체방 id 아래 영속한다(2026-12-08 소유자 결정, PROTOCOL §13.1 "영속"; 출력 종류가 아니므로 출력 홍수에 먼저 밀리지 않음). **비영속**(seq=null): `message.delta`, `screen.snapshot`, `room.activity`, 오류, 생성 진행, `schedule.list.result`.
 - 원시 PTY 바이트는 저장하지 않는다(CC G(100)).
 - 보존(AI-D7): 방당 20,000 이벤트/32 MiB, 전체 512 MiB. 넘으면 오래된 것부터 지우고 `room_trim`을 갱신한다. 방 기록 삭제(H3)는 room ACL `connect` 또는 PC가 하고 `room.history_cleared`를 영속 이벤트로 남긴다.
 

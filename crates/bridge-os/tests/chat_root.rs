@@ -1,0 +1,743 @@
+//! `chat_root` on a real file system (docs/design/ai-talk-group.md §1.4, T67, SEC-TALK-05,
+//! SEC-TALK-06).
+//!
+//! Folders are made below `AGETTALK_TEST_ROOT` (on D: on Windows; `.work/env.sh` sets it, the
+//! Linux check image sets its own) and removed at the end of each test. The context (home, data,
+//! install and system folders) is made of folders inside the test folder, so nothing outside it
+//! is judged.
+
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use bridge_os::chat_root::{
+    ForbiddenReason, MAX_PROJECTS, RootContext, RootError, RootWarning, UserId, ValidatedRoot,
+    list_projects, open_root_checked, resolve_project, validate_root,
+};
+use bridge_os::exe_identity::HeldDir;
+
+/// A fresh, private folder below the test root (canonical), removed on drop.
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(tag: &str) -> Temp {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let root = std::env::var_os("AGETTALK_TEST_ROOT")
+            .filter(|r| !r.is_empty())
+            .map(PathBuf::from)
+            .expect("AGETTALK_TEST_ROOT is not set (source .work/env.sh)");
+        #[cfg(windows)]
+        assert!(
+            !root
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("C:"),
+            "AGETTALK_TEST_ROOT must not be on C: ({})",
+            root.display()
+        );
+        fs::create_dir_all(&root).unwrap();
+        let p = root.join(format!(
+            "bridge-os-root-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        mkdir(&p);
+        Temp(fs::canonicalize(&p).unwrap())
+    }
+
+    /// `rel` with `/` between names. Joined name by name: the base is a `\\?\` path on Windows,
+    /// where `/` is not a separator.
+    fn p(&self, rel: &str) -> PathBuf {
+        rel.split('/').fold(self.0.clone(), |p, name| p.join(name))
+    }
+
+    fn dir(&self, rel: &str) -> PathBuf {
+        let p = self.p(rel);
+        mkdir(&p);
+        p
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        // Junctions and links are removed, not followed (std).
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A folder only the owner may write (the Unix root rule).
+fn mkdir(p: &Path) {
+    fs::create_dir(p).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().expect("test paths are Unicode")
+}
+
+/// The character part of the ProjectName rule of design §1.4 (first a Unicode letter or digit,
+/// then letters, digits or `._-`, 1 to 64 characters, no trailing dot), as the daemon passes it
+/// from bridge-rooms.
+fn accept(n: &str) -> bool {
+    let mut chars = n.chars();
+    n.chars().count() <= 64
+        && chars.next().is_some_and(char::is_alphanumeric)
+        && chars.all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !n.ends_with('.')
+}
+
+/// A permissive rule: only the module's own floor applies.
+fn any(_: &str) -> bool {
+    true
+}
+
+/// home (with the data folder inside), install, a system folder and `work`, the root to use.
+struct Fixture {
+    t: Temp,
+    ctx: RootContext,
+    work: PathBuf,
+}
+
+fn fixture(tag: &str) -> Fixture {
+    let t = Temp::new(tag);
+    let home = t.dir("home");
+    let data = t.dir("home/data");
+    let install = t.dir("install");
+    let sys = t.dir("sys");
+    let work = t.dir("work");
+    let ctx = RootContext {
+        data_dir: data,
+        install_dir: install,
+        home_dir: home,
+        current_user: UserId::current().unwrap(),
+        system_dirs: vec![sys],
+    };
+    Fixture { t, ctx, work }
+}
+
+fn refused(r: Result<ValidatedRoot, RootError>) -> RootError {
+    match r {
+        Err(e) => e,
+        Ok(v) => panic!("accepted: {v:?}"),
+    }
+}
+
+fn forbidden(r: Result<ValidatedRoot, RootError>) -> ForbiddenReason {
+    match refused(r) {
+        RootError::Forbidden(reason) => reason,
+        e => panic!("{e:?}"),
+    }
+}
+
+// ---- Both platforms ----
+
+#[test]
+fn sec_talk_05_root_rejections() {
+    let f = fixture("reject");
+    let ctx = &f.ctx;
+    let t = &f.t;
+
+    for p in ["", "relative", "relative/x"] {
+        let e = refused(validate_root(p, ctx));
+        assert!(matches!(e, RootError::NotAbsolute), "{p}: {e:?}");
+        assert_eq!(e.code(), "root_not_absolute");
+    }
+
+    fs::write(t.0.join("file.txt"), b"x").unwrap();
+    for p in [t.0.join("missing"), t.0.join("file.txt")] {
+        let e = refused(validate_root(s(&p), ctx));
+        assert!(
+            matches!(e, RootError::NotDirectory),
+            "{}: {e:?}",
+            p.display()
+        );
+        assert_eq!(e.code(), "root_not_directory");
+    }
+
+    let sub_data = t.dir("home/data/db");
+    let sub_install = t.dir("install/bin");
+    let sub_sys = t.dir("sys/config");
+    for (p, want) in [
+        (t.p("home"), ForbiddenReason::Home),
+        (t.0.clone(), ForbiddenReason::ContainsHome),
+        (t.p("home/data"), ForbiddenReason::DataDir),
+        (sub_data, ForbiddenReason::DataDir),
+        (t.0.join("install"), ForbiddenReason::InstallDir),
+        (sub_install, ForbiddenReason::InstallDir),
+        (t.0.join("sys"), ForbiddenReason::SystemDir),
+        (sub_sys, ForbiddenReason::SystemDir),
+    ] {
+        let r = validate_root(s(&p), ctx);
+        assert_eq!(forbidden(r), want, "{}", p.display());
+    }
+    assert_eq!(
+        refused(validate_root(s(&t.0.join("home")), ctx)).code(),
+        "root_forbidden"
+    );
+
+    // A folder below home that is none of the above is fine (home is not a system folder).
+    let code = t.dir("home/code");
+    validate_root(s(&code), ctx).unwrap();
+
+    // The file system root.
+    #[cfg(unix)]
+    assert_eq!(
+        forbidden(validate_root("/", ctx)),
+        ForbiddenReason::FilesystemRoot
+    );
+    #[cfg(windows)]
+    {
+        let drive = PathBuf::from(&s(&t.0)[..r"\\?\D:\".len()]);
+        assert_eq!(
+            forbidden(validate_root(s(&drive), ctx)),
+            ForbiddenReason::FilesystemRoot,
+            "{}",
+            drive.display()
+        );
+        let plain = &s(&t.0)[r"\\?\".len()..r"\\?\D:\".len()];
+        assert_eq!(
+            forbidden(validate_root(plain, ctx)),
+            ForbiddenReason::FilesystemRoot,
+            "{plain}"
+        );
+    }
+
+    // The root that is allowed.
+    let ok = validate_root(s(&f.work), ctx).unwrap();
+    assert_eq!(ok.canonical, f.work);
+    assert_eq!(ok.file_id, HeldDir::open(&f.work).unwrap().file_id());
+    assert!(!ok.warnings.contains(&RootWarning::CanonicalDiffers));
+    assert_eq!(ok.saved().canonical, f.work);
+}
+
+/// The given path itself is a link (Unix symlink; Windows junction or symbolic link where they
+/// can be made without administrator rights).
+#[test]
+fn sec_talk_05_link_as_root_is_refused() {
+    let f = fixture("rootlink");
+    let link = f.t.0.join("link");
+    if !make_dir_link(&f.work, &link) {
+        eprintln!("SKIP: no directory link could be made without administrator rights");
+        return;
+    }
+    assert_eq!(
+        forbidden(validate_root(s(&link), &f.ctx)),
+        ForbiddenReason::Link
+    );
+    // With a trailing separator too (Unix would follow `link/`).
+    let trailing = format!("{}{}", s(&link), std::path::MAIN_SEPARATOR);
+    assert_eq!(
+        forbidden(validate_root(&trailing, &f.ctx)),
+        ForbiddenReason::Link
+    );
+}
+
+/// SEC-TALK-06 / T67: the saved file ID is checked at every lane start.
+#[test]
+fn sec_talk_06_fileid_recheck_on_start() {
+    let f = fixture("swap");
+    let saved = validate_root(s(&f.work), &f.ctx).unwrap().saved();
+    let first = open_root_checked(&saved).unwrap();
+    assert_eq!(first.canonical_path(), f.work.as_path());
+    assert_eq!(first.file_id(), saved.file_id);
+    drop(first);
+
+    // Renamed away and a new folder made under the old name: another object.
+    let old = f.t.0.join("work-old");
+    fs::rename(&f.work, &old).unwrap();
+    mkdir(&f.work);
+    let e = open_root_checked(&saved).unwrap_err();
+    assert!(matches!(e, RootError::Changed), "{e:?}");
+    assert_eq!(e.code(), "root_changed");
+
+    // Gone.
+    fs::remove_dir(&f.work).unwrap();
+    assert!(matches!(open_root_checked(&saved), Err(RootError::Changed)));
+
+    // A file in its place.
+    fs::write(&f.work, b"x").unwrap();
+    assert!(matches!(open_root_checked(&saved), Err(RootError::Changed)));
+    fs::remove_file(&f.work).unwrap();
+
+    // The original back under its name: accepted again.
+    fs::rename(&old, &f.work).unwrap();
+    open_root_checked(&saved).unwrap();
+}
+
+/// Swapping the root after it was opened for a lane: Windows refuses the rename while the root
+/// is held; on Unix the next project lookup sees that the path leads elsewhere.
+#[test]
+fn sec_talk_06_swap_after_open_is_seen() {
+    let f = fixture("swapheld");
+    fs::create_dir(f.work.join("proj")).unwrap();
+    let saved = validate_root(s(&f.work), &f.ctx).unwrap().saved();
+    let root = open_root_checked(&saved).unwrap();
+    resolve_project(&root, &f.ctx, "proj", accept).unwrap();
+    let old = f.t.0.join("work-old");
+
+    #[cfg(windows)]
+    {
+        assert!(
+            fs::rename(&f.work, &old).is_err(),
+            "a held root must not be renamable"
+        );
+        drop(root);
+        fs::rename(&f.work, &old).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        fs::rename(&f.work, &old).unwrap();
+        mkdir(&f.work);
+        fs::create_dir(f.work.join("proj")).unwrap();
+        let e = resolve_project(&root, &f.ctx, "proj", accept).unwrap_err();
+        assert!(matches!(e, RootError::Changed), "{e:?}");
+        drop(root);
+    }
+    assert!(matches!(open_root_checked(&saved), Err(RootError::Changed)));
+}
+
+#[test]
+fn projects_are_direct_folders_with_valid_names_in_byte_order() {
+    let f = fixture("list");
+    for d in [
+        "alpha",
+        "Beta",
+        "gamma-1",
+        ".hidden",
+        "-dash",
+        "bad name",
+        "dot.",
+        "왔다감",
+        "a$b",
+    ] {
+        // `dot.` cannot be made on Windows (the trailing dot is dropped): skip it there.
+        if cfg!(windows) && d.ends_with('.') {
+            continue;
+        }
+        fs::create_dir(f.work.join(d)).unwrap();
+    }
+    fs::create_dir(f.work.join("alpha").join("nested")).unwrap();
+    fs::write(f.work.join("file.txt"), b"x").unwrap();
+    let linked = make_dir_link(&f.work.join("alpha"), &f.work.join("linked"));
+    let outside = make_dir_link(&f.t.0.join("home"), &f.work.join("outside"));
+    if !linked || !outside {
+        eprintln!(
+            "SKIP (links part): no directory link could be made without administrator rights"
+        );
+    }
+
+    let root = open_root_checked(&validate_root(s(&f.work), &f.ctx).unwrap().saved()).unwrap();
+    let names = |l: bridge_os::chat_root::ProjectList| -> Vec<String> {
+        assert!(!l.truncated);
+        l.entries.into_iter().map(|e| e.name).collect()
+    };
+    assert_eq!(
+        names(list_projects(&root, &f.ctx, accept).unwrap()),
+        ["Beta", "alpha", "gamma-1", "왔다감"]
+    );
+    // The floor alone has the same character rule (B8): a leading `.` or `-`, a space or `$`
+    // never pass, whatever the caller's rule; links, files and `dot.` stay out too.
+    assert_eq!(
+        names(list_projects(&root, &f.ctx, any).unwrap()),
+        ["Beta", "alpha", "gamma-1", "왔다감"]
+    );
+}
+
+/// B2: a root that contains the install folder is refused, as one that contains the data folder.
+#[test]
+fn sec_talk_05_root_containing_install_is_refused() {
+    let mut f = fixture("instout");
+    let outer = f.t.dir("outer");
+    f.ctx.install_dir = f.t.dir("outer/bin");
+    assert_eq!(
+        forbidden(validate_root(s(&outer), &f.ctx)),
+        ForbiddenReason::InstallDir
+    );
+    validate_root(s(&f.work), &f.ctx).unwrap();
+}
+
+/// B2: a home at the file system root would switch the system-folder check off; such a context
+/// refuses everything (`root_unavailable`).
+#[test]
+fn a_context_home_at_the_filesystem_root_is_refused() {
+    let mut f = fixture("homeroot");
+    f.ctx.home_dir = f.work.ancestors().last().unwrap().to_path_buf();
+    let e = refused(validate_root(s(&f.work), &f.ctx));
+    assert_eq!(e.code(), "root_unavailable", "{e:?}");
+}
+
+/// B2: a root in a home subfolder that holds keys is allowed with a warning.
+#[test]
+fn a_root_in_a_sensitive_home_folder_is_warned_about() {
+    let f = fixture("sensitive");
+    let ssh = f.t.dir("home/.ssh");
+    let v = validate_root(s(&ssh), &f.ctx).unwrap();
+    assert!(v.warnings.contains(&RootWarning::SensitiveFolder), "{v:?}");
+    f.t.dir("home/AppData");
+    f.t.dir("home/AppData/Roaming");
+    let roaming = f.t.dir("home/AppData/Roaming/tool");
+    let v = validate_root(s(&roaming), &f.ctx).unwrap();
+    assert!(v.warnings.contains(&RootWarning::SensitiveFolder), "{v:?}");
+    let code = f.t.dir("home/code");
+    let v = validate_root(s(&code), &f.ctx).unwrap();
+    assert!(!v.warnings.contains(&RootWarning::SensitiveFolder), "{v:?}");
+}
+
+/// B3: context folders given through a link (junction on Windows, no administrator rights) are
+/// still recognised (canonical keys and file IDs).
+#[test]
+fn sec_talk_05_context_reached_through_a_link() {
+    let mut f = fixture("ctxlink");
+    let link = f.t.0.join("homelink");
+    if !make_dir_link(&f.t.p("home"), &link) {
+        eprintln!("SKIP: no directory link could be made without administrator rights");
+        return;
+    }
+    f.ctx.home_dir = link.clone();
+    f.ctx.data_dir = link.join("data");
+    assert_eq!(
+        forbidden(validate_root(s(&f.t.p("home")), &f.ctx)),
+        ForbiddenReason::Home
+    );
+    assert_eq!(
+        forbidden(validate_root(s(&f.t.p("home/data")), &f.ctx)),
+        ForbiddenReason::DataDir
+    );
+    validate_root(s(&f.work), &f.ctx).unwrap();
+}
+
+/// B2: `list_projects` and `resolve_project` check the root and the project against the context
+/// again: a context that changed since the root was saved refuses.
+#[test]
+fn projects_are_checked_against_the_context_again() {
+    let f = fixture("recheck");
+    fs::create_dir(f.work.join("proj")).unwrap();
+    let root = open_root_checked(&validate_root(s(&f.work), &f.ctx).unwrap().saved()).unwrap();
+    resolve_project(&root, &f.ctx, "proj", accept).unwrap();
+    // The install folder is now the project folder.
+    let mut ctx = f.ctx.clone();
+    ctx.install_dir = f.work.join("proj");
+    let e = resolve_project(&root, &ctx, "proj", accept).unwrap_err();
+    assert!(
+        matches!(e, RootError::Forbidden(ForbiddenReason::InstallDir)),
+        "{e:?}"
+    );
+    assert!(matches!(
+        list_projects(&root, &ctx, accept),
+        Err(RootError::Forbidden(ForbiddenReason::InstallDir))
+    ));
+    // The project hands the CLI a plain path.
+    let r = resolve_project(&root, &f.ctx, "proj", accept).unwrap();
+    let cli = r.cli_path().unwrap();
+    assert!(
+        !cli.to_string_lossy().starts_with(r"\\?\"),
+        "{}",
+        cli.display()
+    );
+    assert_eq!(fs::canonicalize(&cli).unwrap(), r.path);
+}
+
+#[test]
+fn project_lists_stop_at_64() {
+    let f = fixture("many");
+    for i in 0..70 {
+        fs::create_dir(f.work.join(format!("p{i:02}"))).unwrap();
+    }
+    let root = open_root_checked(&validate_root(s(&f.work), &f.ctx).unwrap().saved()).unwrap();
+    let l = list_projects(&root, &f.ctx, accept).unwrap();
+    assert!(l.truncated);
+    assert_eq!(l.entries.len(), MAX_PROJECTS);
+    assert_eq!(l.entries[0].name, "p00");
+    assert_eq!(l.entries[63].name, "p63");
+}
+
+#[test]
+fn projects_resolve_by_exact_name_only() {
+    let f = fixture("resolve");
+    fs::create_dir(f.work.join("alpha")).unwrap();
+    fs::write(f.work.join("file.txt"), b"x").unwrap();
+    let root = open_root_checked(&validate_root(s(&f.work), &f.ctx).unwrap().saved()).unwrap();
+
+    let r = resolve_project(&root, &f.ctx, "alpha", accept).unwrap();
+    assert_eq!(r.path, f.work.join("alpha"));
+    assert_eq!(r.held().canonical_path(), r.path.as_path());
+    assert_eq!(r.file_id, HeldDir::open(&r.path).unwrap().file_id());
+    drop(r);
+
+    for name in [
+        "",
+        ".",
+        "..",
+        "../work",
+        "alpha/..",
+        "alpha/nested",
+        r"alpha\..",
+        "x:y",
+        // Another letter case (a case-insensitive file system would open it).
+        "ALPHA",
+        "Alpha",
+        "missing",
+        "file.txt",
+        "alpha.",
+        "alpha ",
+    ] {
+        let e = resolve_project(&root, &f.ctx, name, any).unwrap_err();
+        assert!(matches!(e, RootError::UnknownProject), "{name:?}: {e:?}");
+        assert_eq!(e.code(), "project_unknown");
+    }
+    #[cfg(windows)]
+    for name in ["CON", "nul", "com1"] {
+        assert!(matches!(
+            resolve_project(&root, &f.ctx, name, any),
+            Err(RootError::UnknownProject)
+        ));
+    }
+    // The caller's rule is applied too.
+    assert!(matches!(
+        resolve_project(&root, &f.ctx, "alpha", |_| false),
+        Err(RootError::UnknownProject)
+    ));
+}
+
+/// SEC-TALK-06: a project that is a link (to a folder inside or outside the root) is refused.
+#[test]
+fn sec_talk_06_symlink_project_rejected() {
+    let f = fixture("projlink");
+    fs::create_dir(f.work.join("alpha")).unwrap();
+    let inside = make_dir_link(&f.work.join("alpha"), &f.work.join("inside"));
+    let outside = make_dir_link(&f.t.0.join("home"), &f.work.join("outside"));
+    if !inside || !outside {
+        eprintln!("SKIP: no directory link could be made without administrator rights");
+        return;
+    }
+    let root = open_root_checked(&validate_root(s(&f.work), &f.ctx).unwrap().saved()).unwrap();
+    for name in ["inside", "outside"] {
+        let e = resolve_project(&root, &f.ctx, name, accept).unwrap_err();
+        assert!(matches!(e, RootError::ProjectEscapes), "{name}: {e:?}");
+        assert_eq!(e.code(), "project_escapes");
+    }
+    resolve_project(&root, &f.ctx, "alpha", accept).unwrap();
+}
+
+// ---- Platform helpers ----
+
+/// A directory link at `link` to `target`. Unix: a symbolic link. Windows: a junction
+/// (`mklink /J`, no administrator rights needed), else a directory symbolic link (needs developer
+/// mode). `false` when neither could be made.
+fn make_dir_link(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).unwrap();
+        true
+    }
+    #[cfg(windows)]
+    {
+        use std::process::{Command, Stdio};
+        let plain = |p: &Path| s(p).trim_start_matches(r"\\?\").to_owned();
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+            .join("System32")
+            .join("cmd.exe");
+        let junction = Command::new(cmd)
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(plain(link))
+            .arg(plain(target))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|st| st.success());
+        junction || std::os::windows::fs::symlink_dir(target, link).is_ok()
+    }
+}
+
+// ---- Linux and macOS ----
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn chmod(p: &Path, mode: u32) {
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn sec_talk_05_root_writable_by_others_is_refused() {
+        let f = fixture("mode");
+        for mode in [0o770, 0o707, 0o777, 0o1777] {
+            chmod(&f.work, mode);
+            let e = refused(validate_root(s(&f.work), &f.ctx));
+            assert!(
+                matches!(e, RootError::UnsafeMode { mode: m } if m == mode),
+                "{mode:o}: {e:?}"
+            );
+            assert_eq!(e.code(), "root_unsafe_mode");
+        }
+        chmod(&f.work, 0o755);
+        let saved = validate_root(s(&f.work), &f.ctx).unwrap().saved();
+        // Loosened after it was saved: refused at the next lane start.
+        chmod(&f.work, 0o777);
+        assert!(matches!(
+            open_root_checked(&saved),
+            Err(RootError::UnsafeMode { .. })
+        ));
+        chmod(&f.work, 0o700);
+    }
+
+    #[test]
+    fn sec_talk_05_root_of_another_owner_is_refused() {
+        let mut f = fixture("owner");
+        let me = f.ctx.current_user.uid();
+        f.ctx.current_user = UserId::from_uid(me.wrapping_add(1));
+        let e = refused(validate_root(s(&f.work), &f.ctx));
+        assert!(
+            matches!(e, RootError::UnsafeOwner { uid } if uid == me),
+            "{e:?}"
+        );
+        assert_eq!(e.code(), "root_unsafe_owner");
+    }
+
+    /// A link above the root is resolved; the canonical path is reported for confirmation.
+    #[test]
+    fn a_link_above_the_root_is_resolved_and_reported() {
+        let f = fixture("above");
+        let up = f.t.0.join("up");
+        symlink(&f.t.0, &up).unwrap();
+        let v = validate_root(s(&up.join("work")), &f.ctx).unwrap();
+        assert_eq!(v.canonical, f.work);
+        assert!(v.warnings.contains(&RootWarning::CanonicalDiffers));
+    }
+}
+
+// ---- Windows ----
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+
+    #[test]
+    fn sec_talk_05_device_and_network_paths_are_refused_unopened() {
+        let f = fixture("device");
+        for (p, want) in [
+            (r"\\.\D:\x", ForbiddenReason::Device),
+            (
+                r"\\?\GLOBALROOT\Device\HarddiskVolume1\x",
+                ForbiddenReason::Device,
+            ),
+            (r"D:\x\CON", ForbiddenReason::Device),
+            (r"D:\x:stream", ForbiddenReason::Device),
+            // Never contacted: refused by the string.
+            (
+                r"\\agettalk-no-such-host.invalid\share\x",
+                ForbiddenReason::Network,
+            ),
+            (
+                r"\\?\UNC\agettalk-no-such-host.invalid\share\x",
+                ForbiddenReason::Network,
+            ),
+        ] {
+            assert_eq!(forbidden(validate_root(p, &f.ctx)), want, "{p}");
+        }
+    }
+
+    /// Another owner is a warning, not a refusal.
+    #[test]
+    fn sec_talk_05_other_owner_is_a_warning() {
+        let mut f = fixture("sid");
+        // S-1-5-18 (LocalSystem): never the owner of a folder this test made.
+        f.ctx.current_user = UserId::from_sid_bytes(vec![1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]);
+        let v = validate_root(s(&f.work), &f.ctx).unwrap();
+        assert!(
+            v.warnings.contains(&RootWarning::OwnerNotCurrentUser),
+            "{v:?}"
+        );
+    }
+
+    /// A `subst` drive, removed again on drop.
+    struct Subst(String);
+
+    impl Drop for Subst {
+        fn drop(&mut self) {
+            let _ = subst_cmd().args([self.0.as_str(), "/D"]).status();
+        }
+    }
+
+    fn subst_cmd() -> std::process::Command {
+        let exe = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+            .join("System32")
+            .join("subst.exe");
+        let mut c = std::process::Command::new(exe);
+        c.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        c
+    }
+
+    /// `subst X: <folder>` on a free letter, or `None` (no `subst`, no free letter).
+    fn subst(target: &Path) -> Option<Subst> {
+        let plain = s(target).trim_start_matches(r"\\?\").to_owned();
+        for letter in ('M'..='Y').rev() {
+            let drive = format!("{letter}:");
+            if Path::new(&format!(r"{drive}\")).exists() {
+                continue;
+            }
+            let ok = subst_cmd()
+                .args([drive.as_str(), plain.as_str()])
+                .status()
+                .is_ok_and(|st| st.success());
+            return ok.then(|| Subst(drive));
+        }
+        None
+    }
+
+    /// B3: the context named through a `subst` drive (no administrator rights needed) is still
+    /// the same place: refused by its canonical key and its file ID, under either name.
+    #[test]
+    fn sec_talk_05_subst_drive_context_is_recognised() {
+        let mut f = fixture("subst");
+        let Some(drive) = subst(&f.t.0) else {
+            eprintln!("SKIP: subst is not available or no drive letter is free");
+            return;
+        };
+        let d = |rel: &str| PathBuf::from(format!(r"{}\{rel}", drive.0));
+        f.ctx.home_dir = d("home");
+        f.ctx.data_dir = d(r"home\data");
+        f.ctx.install_dir = d("install");
+        for (p, want) in [
+            (f.t.p("home"), ForbiddenReason::Home),
+            (d("home"), ForbiddenReason::Home),
+            (f.t.p("home/data"), ForbiddenReason::DataDir),
+            (d("install"), ForbiddenReason::InstallDir),
+            (f.t.p("install"), ForbiddenReason::InstallDir),
+        ] {
+            assert_eq!(
+                forbidden(validate_root(s(&p), &f.ctx)),
+                want,
+                "{}",
+                p.display()
+            );
+        }
+        // The subst drive root is the test folder, which contains home.
+        let e = refused(validate_root(&format!(r"{}\", drive.0), &f.ctx));
+        assert!(matches!(e, RootError::Forbidden(_)), "{e:?}");
+        // The work folder through the subst drive: allowed, stored by its real path.
+        let v = validate_root(s(&d("work")), &f.ctx).unwrap();
+        assert_eq!(v.canonical, f.work);
+        drop(drive);
+    }
+
+    /// Letter case: the canonical spelling is stored and the difference reported; names of
+    /// projects must match exactly.
+    #[test]
+    fn other_letter_case_is_canonicalized_and_reported() {
+        let f = fixture("case");
+        let upper = s(&f.work).to_uppercase().replacen(r"\\?\", "", 1);
+        let v = validate_root(&upper, &f.ctx).unwrap();
+        assert_eq!(v.canonical, f.work);
+        assert!(v.warnings.contains(&RootWarning::CanonicalDiffers), "{v:?}");
+    }
+}

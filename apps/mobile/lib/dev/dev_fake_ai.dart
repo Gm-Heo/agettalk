@@ -105,6 +105,9 @@ class DevFakeAi {
   final DevFakeAiStore _s;
   int _n = 0;
 
+  /// snapshot 에 더할 방 항목(AI Talk 단체방, dev_fake_talk.dart). 따로 한 프레임으로 보낸다.
+  List<Map<String, Object?>> Function()? extraSnapshotRooms;
+
   String get epoch => _s.epoch;
 
   List<Map<String, Object?>> listPayloads() => [
@@ -142,6 +145,9 @@ class DevFakeAi {
             {
               'profileId': devAiProfileId,
               'name': devAiProfileName,
+              // AI Talk 초대용(@helper, dev_fake_talk.dart).
+              'handle': 'helper',
+              'adapterKind': 'claude',
               'state': 'approved',
               'shell': false,
               'access': 'workdir',
@@ -210,6 +216,20 @@ class DevFakeAi {
         }, crid: crid);
       case 'history.page':
         _page(p, crid);
+      // H3: 실행 중이 아닌 방만. 기록을 지우고 영속 `room.history_cleared` 를 남긴다.
+      case 'history.clear':
+        final r = _room(p);
+        if (r == null) return true;
+        if (r.phase == 'active') {
+          _live('error', {
+            'code': 'command.illegal_state',
+            'message': 'command.illegal_state',
+          }, crid: crid);
+          return true;
+        }
+        _s.log.removeWhere((e) => e.payload['roomId'] == r.id);
+        _live('history.clear.result', {'v': 1, 'roomId': r.id}, crid: crid);
+        _persist('room.history_cleared', {'v': 1, 'roomId': r.id});
       default:
         return false;
     }
@@ -250,6 +270,16 @@ class DevFakeAi {
               'history': 'ok',
             },
           ],
+        }, crid: crid);
+      }
+      final extra = extraSnapshotRooms?.call() ?? const [];
+      if (extra.isNotEmpty) {
+        _emit('sync.snapshot', {
+          'v': 1,
+          'sequence': _s.seq,
+          'historyEpoch': _s.epoch,
+          'gap': true,
+          'rooms': extra,
         }, crid: crid);
       }
     } else {

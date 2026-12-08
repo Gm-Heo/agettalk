@@ -100,9 +100,10 @@ pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
             ui.weak(text::times(device));
             ui.weak(text::revocation(&device.revocation));
             ui.weak(format!(
-                "{} · {}",
+                "{} · {} · {}",
                 text::permissions(device),
-                text::connections(device)
+                text::connections(device),
+                text::last_seen(device)
             ));
             if let Some(hidden) = text::hidden(&device.hidden) {
                 ui.label(theme::attention(ui, hidden));

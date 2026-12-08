@@ -313,7 +313,8 @@ fn pages_are_read_one_after_the_other_and_a_reload_starts_again() {
     let run = inst(1);
     let mut lists = ConfigLists::default();
     let first = lists.due(ConfigScreen::ExecProfiles, Some(run));
-    assert_eq!(first, vec![ConfigList::ExecProfiles { after: None }]);
+    // The agent list and the model catalogs of the same screen come after it.
+    assert_eq!(first[0], ConfigList::ExecProfiles { after: None });
     let page = |next: Option<ExecProfileId>, omitted| {
         Ok((
             run,

@@ -23,6 +23,13 @@ pub enum ErrorCode {
     RoomInputLocked,
     LeaseNotHeld,
     EmergencyLocked,
+    /// `cert.renew` outside the renewal window (PROTOCOL.md §1.3).
+    CertNotDue,
+    /// `cert.renew` with a CSR for another key than the connection's certificate.
+    CertKeyMismatch,
+    /// `cert.renew` could not be completed (not saved, or the device changed meanwhile). The
+    /// current certificate stays valid.
+    CertRenewFailed,
 }
 
 impl ErrorCode {
@@ -48,6 +55,9 @@ impl ErrorCode {
             ErrorCode::RoomInputLocked => "room.input_locked",
             ErrorCode::LeaseNotHeld => "lease.not_held",
             ErrorCode::EmergencyLocked => "emergency.locked",
+            ErrorCode::CertNotDue => "cert.not_due",
+            ErrorCode::CertKeyMismatch => "cert.key_mismatch",
+            ErrorCode::CertRenewFailed => "cert.renew_failed",
         }
     }
 }

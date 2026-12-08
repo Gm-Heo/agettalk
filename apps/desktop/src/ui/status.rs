@@ -60,6 +60,15 @@ pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
             } else {
                 ui.weak(RichText::new(key).monospace().small());
             }
+            // SEC-KEY-02: days left on the server certificate; a warning once it is due.
+            if let Some(cert) = &server.cert {
+                let line = text::server_cert_line(cert);
+                if cert.renew_due && current {
+                    ui.label(theme::attention(ui, format!("▲ {line}")));
+                } else {
+                    ui.weak(RichText::new(line).small());
+                }
+            }
         });
 
         theme::row(ui, "긴급 차단", |ui| {

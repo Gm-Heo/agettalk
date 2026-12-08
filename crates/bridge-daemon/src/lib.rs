@@ -8,9 +8,11 @@
 //! * **pairing** (`/pair/v1/*` only): opened on demand from the PC, closes after 120 s or when
 //!   the pairing session ends; no client auth, token-based.
 //!
-//! Non-loopback binds are refused (G4 gate not passed), except a private address of this PC when
-//! the owner has switched same-network access on at the PC (`config::apply_saved`); then only
-//! sources on the PC's own networks are accepted, with per-source limits ([`netpolicy`]). The PC-side controls (start pairing,
+//! Non-loopback binds are refused, except a private address of this PC when the owner has
+//! switched same-network access on at the PC, or every address when the owner has switched
+//! internet access on (owner decision 2026-12-08; both through `config::apply_saved`, off by
+//! default). Sources on the PC's own networks (and public ones only with internet access) are
+//! accepted, with per-source limits ([`netpolicy`]). The PC-side controls (start pairing,
 //! approve, revoke, emergency lock) are in-process APIs on [`BridgeHandle`], used by the console
 //! in `main.rs`, by tests, and by the local admin server ([`admin`], the named pipe).
 
@@ -30,15 +32,21 @@ pub mod config;
 pub mod conns;
 pub mod ending;
 pub mod logging;
+pub mod mcp;
 pub mod netif;
 pub mod netpolicy;
+pub mod orch;
 pub mod pairing_http;
+pub mod sched;
 pub mod server;
 pub mod service;
 pub mod state;
 
 mod bridge;
 mod hooks;
+mod keys;
+mod refusals;
+mod renew;
 pub mod rooms;
 mod saves;
 

@@ -20,6 +20,7 @@ pub mod env;
 pub mod input;
 pub mod keys;
 pub mod session;
+pub mod signals;
 
 pub use converter::TerminalConverter;
 pub use env::base_environment;

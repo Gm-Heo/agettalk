@@ -285,6 +285,9 @@ fn outcomes() -> Vec<Outcome> {
 /// Every text of every value that can be listed.
 fn all_texts() -> Vec<String> {
     let mut out = unconfirmed_texts();
+    out.extend(super::ai_group_tests::ai_texts());
+    out.extend(super::mcp_tests::mcp_texts());
+    out.extend(super::schedule_tests::schedule_texts());
     for s in [
         ActionState::NotSent,
         ActionState::NotRun,
@@ -422,6 +425,7 @@ fn all_texts() -> Vec<String> {
     }
     for c in ConnState::ALL {
         out.push(text::conn_state(c).to_owned());
+        out.push(text::tray_state(c).to_owned());
     }
     for f in Freshness::ALL {
         out.push(text::freshness(f, Some(super::secs(3))));
@@ -463,6 +467,13 @@ fn all_texts() -> Vec<String> {
             text::LOCK_REQUESTING,
             text::RESTARTED_BANNER,
             text::CLOSE_WINDOW,
+            text::CLOSE_TO_TRAY,
+            text::TRAY_NAME,
+            text::TRAY_OPEN,
+            text::TRAY_LOCK,
+            text::TRAY_QUIT,
+            text::TRAY_LOCKED,
+            text::TRAY_PAIRING,
             text::LOGOFF_NOTE,
             text::FORCE_TITLE,
             text::FORCE_COMMITTED,
@@ -473,9 +484,23 @@ fn all_texts() -> Vec<String> {
             text::PAIRING_WARNING,
             text::PAIRING_CHANGED,
             text::PAIRING_APPROVED,
+            text::BACKUP_TITLE,
+            text::BACKUP_PATH_LABEL,
+            text::BACKUP_PASSPHRASE_NOTE,
+            text::BACKUP_CREATE_BUTTON,
+            text::BACKUP_INSPECT_BUTTON,
+            text::BACKUP_RESTORE_BUTTON,
+            text::BACKUP_LOCKED_NOTE,
+            text::BACKUP_RESTORE_NEEDS_INSPECT,
+            text::BACKUP_RESTORE_OTHER_FILE,
+            text::BACKUP_INSPECTED_TITLE,
+            text::BACKUP_PASSPHRASE_PROMPT,
+            text::BACKUP_RESTORE_PROMPT,
         ]
         .map(str::to_owned),
     );
+    out.extend(text::BACKUP_CONTENT_NOTE.map(str::to_owned));
+    out.extend(text::BACKUP_RESTORE_WARNING.map(str::to_owned));
     out.extend(text::PAIRING_STEPS.map(str::to_owned));
     out.extend(text::RESTART_STEPS.map(str::to_owned));
     out.extend(text::SAVING_STOPPED_STEPS.map(str::to_owned));
@@ -694,4 +719,21 @@ fn unknown_values_are_shown() {
     // `notLocked` as a refusal doesn't say that an earlier unlock didn't run.
     assert!(text::error_code(ErrorCode::NotLocked).contains("뜻은 아님"));
     let _ = Instant::now();
+}
+
+/// Windows (A5): the firewall rule is private and domain only, so the internet-mode status and
+/// dialog, and the firewall note, say what a 'Public' network means and never suggest allowing it.
+#[cfg(windows)]
+#[test]
+fn internet_mode_names_the_public_network_profile() {
+    assert!(text::EXTERNAL_WARNING.contains(&text::PUBLIC_NETWORK));
+    assert!(text::EXTERNAL_DIALOG_WARNING.contains(&text::PUBLIC_NETWORK));
+    for t in [text::PUBLIC_NETWORK, text::NETWORK_FIREWALL_NOTE] {
+        assert!(
+            t.contains("'공용'") && t.contains("'개인'으로 바꾸세요"),
+            "{t}"
+        );
+        assert!(t.contains("'공용'은 허용하지 마세요"), "{t}");
+    }
+    assert!(text::NETWORK_FIREWALL_NOTE.contains("netsh.exe만"));
 }

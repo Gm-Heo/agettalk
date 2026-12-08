@@ -50,7 +50,9 @@ cargo test -p bridge-storage -p bridge-daemon   # 또는 cargo test --workspace 
 
 ### 같은 네트워크의 휴대폰 (선택)
 
-기본 Bridge는 이 PC 안(127.0.0.1)에서만 받는다. 집 Wi-Fi의 휴대폰을 쓰려면 관리 GUI의 [네트워크] 화면에서 켜고 이 PC의 사설 주소를 골라 저장한 뒤 Bridge를 다시 시작한다. 설치 프로그램과 Bridge는 Windows 방화벽·공유기 설정을 바꾸지 않는다. 처음 시작할 때 방화벽 창이 뜨면 **"개인 네트워크"만** 허용한다. 자세한 조건과 한계: [NETWORK.md](NETWORK.md).
+기본 Bridge는 이 PC 안(127.0.0.1)에서만 받는다. 집 Wi-Fi의 휴대폰을 쓰려면 관리 GUI의 [네트워크] 화면에서 켜고 이 PC의 사설 주소를 골라 저장한 뒤 Bridge를 다시 시작한다. 공유기 밖(인터넷)의 휴대폰은 같은 화면의 "인터넷 접속"과 "외부 주소"(공인 IP나 DDNS 이름)로 켠다(2026-12-08 소유자 결정, 기본 꺼짐). 공유기의 포트 포워딩은 소유자가 직접 하고, 실제 외부 접속 시험도 소유자가 한다.
+
+**Windows 방화벽:** 설치 프로그램과 Bridge 시작은 방화벽을 바꾸지 않는다. [네트워크] 화면(또는 `agettalk-admin network set`)에서 접속을 켜고 확인 낱말을 입력해 저장하면, Windows가 Windows의 `netsh.exe`(시스템 폴더)에만 관리자 권한을 **한 번** 묻고 좁은 허용 규칙 `AGETTALK-Bridge`(agettalk-bridge.exe만, TCP, 서비스·페어링 포트만, 개인·도메인 네트워크만)를 만든다. 이 설치 폴더의 프로그램은 관리자로 실행하지 않는다. 접속을 끄거나 포트를 바꾸면 지우거나 고치고, **제거 프로그램**도 규칙이 있으면 관리자 권한을 물어 지운다. Windows가 집 네트워크를 "공용"으로 표시하면 규칙이 적용되지 않아 휴대폰이 연결할 수 없다 — 그 네트워크를 "개인"으로 바꾼다("공용"은 허용하지 않는다). 거절했으면 [방화벽 규칙 다시 맞추기…]를 누르거나, 관리자 명령 프롬프트에서 [NETWORK.md](NETWORK.md) "Windows 방화벽"의 `netsh` 명령을 직접 실행한다. 직접 지우려면 `netsh advfirewall firewall delete rule name=AGETTALK-Bridge dir=in`. 제거 프로그램은 Bridge가 시작할 때 이 사용자의 Windows 오류 보고 제외 목록(`HKCU\Software\Microsoft\Windows\Windows Error Reporting\ExcludedApplications`)에 쓴 값 `agettalk-bridge.exe` 하나도 지운다. 공유기 설정은 바꾸지 않는다. 자세한 조건과 한계: [NETWORK.md](NETWORK.md).
 
 ## 모바일
 ```sh
@@ -58,6 +60,6 @@ cd apps/mobile && flutter pub get && flutter test && flutter run
 ```
 
 ## 플랫폼별 실행 형태 (계획)
-- Windows: 로그인 시 자동 실행 + 트레이. 관리자 권한 불필요.
+- Windows: 로그인 때 시작은 **선택**(2026-12-08 구현, B1): 관리 GUI [활동·보관] 화면의 [로그인하면 Bridge 시작] 확인란이 현재 사용자의 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`에 값 `AGETTALK Bridge`(설치 폴더의 `agettalk-bridge.exe`)를 쓰고, 끄면 지운다. 서비스가 아니고 관리자 권한이 필요 없으며 암호를 저장하지 않는다. 로그인 전에는 시작하지 않고, 절전·최대 절전·노트북 덮개를 닫으면 Bridge도 멈춘다(휴대폰에서 쓰려면 전원 설정에서 절전을 끈다). **제거 프로그램이 이 값을 지운다.** 관리 GUI는 알림 영역(트레이)에 아이콘을 둔다(2026-12-08, B2): 창을 닫으면 트레이로 숨고, 아이콘 왼쪽 클릭이나 메뉴 [관리 창 열기]로 다시 연다. 관리 창을 끝내는 것은 트레이 메뉴 [관리 창 끝내기]뿐이며 Bridge는 계속 실행된다. 아이콘과 툴팁은 Bridge 상태(실행 중 / 연결 안 됨·종료 단계(회색) / 긴급 차단됨(흰 ■))와 기다리는 페어링 요청(주황 ▲)을 보인다. 메뉴 [원격 접속 긴급 차단…]은 창을 열 뿐 차단을 보내지 않는다(차단은 창의 버튼이나 Ctrl+Shift+L). 아이콘을 만들지 못하면 창을 닫을 때 예전처럼 프로그램이 끝난다. 알림 창(토스트)은 띄우지 않는다.
 - macOS(구현, S10, 미검증): `AGETTALK.app`의 관리 GUI에서 "Bridge 시작", 로그인 자동 시작은 LaunchAgent(`launch-agent.sh install`). 메뉴 막대 아이콘은 미룸(D4). [MACOS-ko.md](MACOS-ko.md).
 - Linux(구현, S9): `systemctl --user enable --now agettalk-bridge` 뒤 SSH에서 `agettalk-admin unlock-keys`, 관리는 `agettalk-admin ...`. 부팅 시작은 `loginctl enable-linger`. GUI·트레이 없음. [LINUX-ko.md](LINUX-ko.md).

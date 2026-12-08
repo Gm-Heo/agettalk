@@ -83,7 +83,7 @@ pub fn draw(
             let mut typed = Zeroizing::new(before.to_owned());
             let width = match prompt.expect {
                 Expect::SixDigits => 80.0,
-                Expect::Exact(_) => 360.0,
+                Expect::Exact(_) | Expect::Passphrase => 360.0,
             };
             let r = ui.add(
                 TextEdit::singleline(&mut *typed)

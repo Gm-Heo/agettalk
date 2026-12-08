@@ -164,6 +164,11 @@ void main() {
         expect(lock.locked, isTrue);
         expect(find.byKey(const ValueKey('app-unlock-without-auth')), findsNothing);
         expect(find.byKey(const ValueKey('app-unlock')), findsOneWidget);
+        // 잠긴 채로 백그라운드 유예(2분)가 지나도 풀리지 않는다. 이 유예 타이머가 시험 끝에 남지
+        // 않게 여기서 다 흘려 보낸다.
+        await t.pump(RoomRepository.backgroundGrace);
+        expect(lock.locked, isTrue);
+        expect(find.byKey(const ValueKey('app-unlock-without-auth')), findsNothing);
         debugDefaultTargetPlatformOverride = null;
       });
     }

@@ -376,6 +376,7 @@ fn secret_buffers_never_grow() {
                 .unwrap(),
         ),
         server_key_fingerprint: FP,
+        server_cert: None,
         first_run: false,
         pairing: Some(PairingInput {
             session_id,

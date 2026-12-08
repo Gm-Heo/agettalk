@@ -4,7 +4,8 @@
 //! - [`fingerprint`]  server identity pin = `sha256:` + base64url(SHA-256(SPKI DER))
 //! - [`identity`]     server TLS key and Device CA key (separate keys)
 //! - [`device_cert`]  CSR proof-of-possession check, device cert issuance, principal extraction
-//! - [`registry`]     registered devices, revocation, expiry, serial binding
+//! - [`registry`]     registered devices, revocation, expiry, serial binding, grace certificate
+//! - [`renewal`]      device certificate renewal checks (same key, window, rate limit)
 //! - [`pairing`]      one-time pairing tokens, SAS, PC-side approval
 //! - [`tls`]          rustls configs (TLS 1.3 only, no resumption), client-cert verifier
 //!   that re-checks the registry, SPKI-pinning server verifier for clients
@@ -31,6 +32,7 @@ pub mod fingerprint;
 pub mod identity;
 pub mod pairing;
 pub mod registry;
+pub mod renewal;
 pub mod rng;
 pub mod safe_path;
 pub mod sas;
@@ -43,11 +45,17 @@ pub mod policy {
 
     /// Device certificate lifetime (PROTOCOL.md §1.2).
     pub const DEVICE_CERT_LIFETIME: Duration = Duration::from_secs(90 * 24 * 3600);
-    /// Renewal window before expiry (renewal itself is not implemented yet).
+    /// Renewal window before expiry (PROTOCOL.md §1.3): a device may renew only this close to
+    /// the notAfter of the certificate it connects with.
     pub const DEVICE_CERT_RENEW_WINDOW: Duration = Duration::from_secs(14 * 24 * 3600);
+    /// Renewal attempts per device within [`RENEW_RATE_WINDOW`] (SEC-RENEW-06). Enough for a
+    /// lost answer and a retry or two; each attempt makes the Device CA sign.
+    pub const RENEW_MAX_ATTEMPTS: usize = 4;
+    pub const RENEW_RATE_WINDOW: Duration = Duration::from_secs(24 * 3600);
     /// Pairing token / pairing listener lifetime.
     pub const PAIRING_TTL: Duration = Duration::from_secs(120);
-    /// Failed pairing attempts before the pairing session is terminated.
+    /// Replays of the pairing token before the pairing session is terminated. Wrong tokens never
+    /// count (SEC-DOS-04, `pairing.rs`).
     pub const PAIRING_MAX_FAILURES: u32 = 5;
     /// How long the response with the certificate can be fetched again after it was first built,
     /// within the session's own limit. Covers the phone's 20 s call limit, its 2 s poll interval

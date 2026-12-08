@@ -205,6 +205,11 @@ pub struct ProfileRecord {
     /// seals, are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_channel_binding: Option<String>,
+    /// DB only: the sensitive column patterns (gap L8, `bridge_rooms::sensitive`). Absent (and
+    /// never written) when there are none, so records written before it existed, and their
+    /// seals, are unchanged. Never an empty list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitive_columns: Option<Vec<String>>,
     /// DB only: `mysql`, `mariadb`, `postgres` or `oracle`.
     #[serde(deserialize_with = "present")]
     pub dialect: Option<String>,
@@ -260,8 +265,19 @@ impl ProfileRecord {
             && tls_ok
             && self.registered_logs.len() <= MAX_LOGS
             && self.registered_logs.iter().all(|l| text_ok(l))
+            && self.sensitive_columns.as_ref().is_none_or(|c| {
+                !c.is_empty()
+                    && c.len() <= MAX_SENSITIVE_COLUMNS
+                    && c.iter()
+                        .all(|p| text_ok(p) && p.len() <= MAX_SENSITIVE_PATTERN)
+            })
     }
 }
+
+/// Sensitive column patterns of one profile (as `bridge_rooms::sensitive::MAX_PATTERNS`).
+const MAX_SENSITIVE_COLUMNS: usize = 64;
+/// One pattern (as `bridge_rooms::sensitive::MAX_PATTERN_BYTES`).
+const MAX_SENSITIVE_PATTERN: usize = 64;
 
 /// A host key of one SSH endpoint (`host` as registered in a profile, lowercase, and `port`):
 /// trusted by the PC owner, or pending, waiting for the owner's approval.
@@ -428,8 +444,18 @@ impl ApprovalKeyRecord {
     }
 }
 
-/// The room kind of an AI CLI room (schema 5, design `ai-cli-rooms.md` §5.1).
+/// The room kind of an AI CLI room (schema 5, design `ai-cli-rooms.md` §5.1). With a `group_id`
+/// it is a hidden lane of the AI group.
 pub const ROOM_KIND_AI: &str = "ai";
+/// The room kind of the AI talk group (design `ai-talk-group.md` §1.1): at most one per store,
+/// no profile (`profile_id` is `""`), no folder, never strict. Its ACL is the ACL of all of its
+/// lanes.
+pub const ROOM_KIND_AI_GROUP: &str = "ai_group";
+
+/// `group_id` is written only for a lane, and never as `null`: one record, one form.
+fn some_group<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
 
 /// A room: its profile, the device that made it, and its ACL (device id → permission names).
 ///
@@ -460,6 +486,17 @@ pub struct RoomRecord {
     /// a start; it never runs in a folder taken only from here.
     #[serde(deserialize_with = "present")]
     pub cwd_canonical: Option<String>,
+    /// Lanes only (`kind="ai"`): the room id of the [`ROOM_KIND_AI_GROUP`] room. Left out for
+    /// every other room (added to schema 5 in place, without a migration). A lane carries no ACL
+    /// of its own (`acl` is empty, "inherit"): [`RoomsRecords::group_acl_for`] reads the group's.
+    /// A lane has `cwd_canonical`; `cwd_index` is set when its profile's policy is `choices` and
+    /// `null` for `root` (the root folder or one of its direct subfolders).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_group"
+    )]
+    pub group_id: Option<String>,
 }
 
 /// A room record of schema 3 and 4: the same without the AI room fields.
@@ -487,11 +524,22 @@ impl RoomRowV3 {
             acl: self.acl,
             cwd_index: None,
             cwd_canonical: None,
+            group_id: None,
         }
     }
 }
 
 impl RoomRecord {
+    /// The AI talk group room.
+    pub fn is_ai_group(&self) -> bool {
+        self.kind == ROOM_KIND_AI_GROUP
+    }
+
+    /// A hidden lane of the AI group.
+    pub fn is_lane(&self) -> bool {
+        self.kind == ROOM_KIND_AI && self.group_id.is_some()
+    }
+
     pub fn row_id(&self) -> String {
         self.room_id.clone()
     }
@@ -499,7 +547,12 @@ impl RoomRecord {
     /// Its form in a schema 3 or 4 store. `None` for an AI room, or for anything else that has
     /// a value only schema 5 can hold: it would be lost without a word.
     pub(crate) fn before_ai(&self) -> Option<RoomRowV3> {
-        if self.kind == ROOM_KIND_AI || self.cwd_index.is_some() || self.cwd_canonical.is_some() {
+        if self.kind == ROOM_KIND_AI
+            || self.is_ai_group()
+            || self.group_id.is_some()
+            || self.cwd_index.is_some()
+            || self.cwd_canonical.is_some()
+        {
             return None;
         }
         Some(RoomRowV3 {
@@ -524,8 +577,12 @@ impl RoomRecord {
     }
 
     fn checked(&self, text_ok: fn(&str) -> bool) -> bool {
-        // An AI room has both folder fields and is never strict; any other room has neither.
+        // An AI room has both folder fields and is never strict; any other room has neither. A
+        // lane (an AI room with a group) may leave `cwd_index` out (`cwdPolicy=root`), and has
+        // no ACL of its own. The group has no profile, no folder, no group, and is not strict.
         let ai = self.kind == ROOM_KIND_AI;
+        let lane = self.is_lane();
+        let group = self.is_ai_group();
         let cwd_ok = match (self.cwd_index, &self.cwd_canonical) {
             (None, None) => !ai,
             (Some(i), Some(folder)) => {
@@ -533,17 +590,29 @@ impl RoomRecord {
                     && usize::from(i) < crate::exec_profiles::MAX_CWD_CHOICES
                     && crate::exec_profiles::path_ok(folder)
             }
-            _ => false,
+            (None, Some(folder)) => lane && !self.strict && crate::exec_profiles::path_ok(folder),
+            (Some(_), None) => false,
+        };
+        let group_ok = match &self.group_id {
+            None => true,
+            Some(g) => ai && text_ok(g) && !g.contains(':') && self.acl.is_empty(),
+        };
+        let profile_ok = if group {
+            // No `:` in its id: participants are stored under `<groupId>:<profileId>`.
+            self.profile_id.is_empty() && !self.strict && !self.room_id.contains(':')
+        } else {
+            text_ok(&self.profile_id)
         };
         [
             &self.room_id,
-            &self.profile_id,
             &self.kind,
             &self.creator_device_id,
             &self.name,
         ]
         .into_iter()
         .all(|s| text_ok(s))
+            && profile_ok
+            && group_ok
             && cwd_ok
             && self.acl.len() <= MAX_GRANTS
             && self
@@ -618,9 +687,79 @@ impl RoomsRecords {
         }
     }
 
+    /// The AI group room, if there is one (there is never more than one).
+    pub fn ai_group(&self) -> Option<&RoomRecord> {
+        self.rooms.values().find(|r| r.is_ai_group())
+    }
+
+    /// The lanes of the group `group_id`.
+    pub fn lanes_of<'a>(&'a self, group_id: &'a str) -> impl Iterator<Item = &'a RoomRecord> + 'a {
+        self.rooms
+            .values()
+            .filter(move |r| r.group_id.as_deref() == Some(group_id))
+    }
+
+    /// The ACL that applies to `room` (design `ai-talk-group.md` TG-D2, SEC-TALK-04): a lane's is
+    /// its group's, read now, never a copy; any other room's is its own. `None` for a lane whose
+    /// group is not stored: no access (fail closed).
+    pub fn group_acl_for<'a>(
+        &'a self,
+        room: &'a RoomRecord,
+    ) -> Option<&'a BTreeMap<String, Vec<String>>> {
+        match &room.group_id {
+            None => Some(&room.acl),
+            Some(g) => self
+                .rooms
+                .get(g)
+                .filter(|r| r.is_ai_group())
+                .map(|r| &r.acl),
+        }
+    }
+
     /// Apply `ops` in order. `Err` (nothing applied to `self`) for a malformed record or a
     /// removal ([`RoomsOp::Remove`]) of a record that does not exist.
+    ///
+    /// Then the AI group rules hold for the result (design `ai-talk-group.md` §1.1): the lanes of
+    /// a group that these ops removed are removed with it, in the same commit (a caller that
+    /// mirrors the ops in memory must do the same, or remove the lanes itself first); a second
+    /// group (`"an AI group already exists"`) and a lane whose group is not there (`"an AI lane
+    /// names no AI group"`) are refused.
     pub(crate) fn apply(&mut self, ops: Vec<RoomsOp>) -> Result<(), &'static str> {
+        let groups_before: Vec<String> = self
+            .rooms
+            .values()
+            .filter(|r| r.is_ai_group())
+            .map(|r| r.room_id.clone())
+            .collect();
+        let mut next = self.apply_ops(ops)?;
+        let groups: Vec<String> = next
+            .rooms
+            .values()
+            .filter(|r| r.is_ai_group())
+            .map(|r| r.room_id.clone())
+            .collect();
+        if groups.len() > 1 {
+            return Err("an AI group already exists");
+        }
+        let removed: Vec<&String> = groups_before
+            .iter()
+            .filter(|g| !groups.contains(g))
+            .collect();
+        next.rooms
+            .retain(|_, r| r.group_id.as_ref().is_none_or(|g| !removed.contains(&g)));
+        if next
+            .rooms
+            .values()
+            .filter_map(|r| r.group_id.as_ref())
+            .any(|g| !groups.contains(g))
+        {
+            return Err("an AI lane names no AI group");
+        }
+        *self = next;
+        Ok(())
+    }
+
+    fn apply_ops(&self, ops: Vec<RoomsOp>) -> Result<Self, &'static str> {
         let mut next = self.clone();
         for op in ops {
             match op {
@@ -648,8 +787,7 @@ impl RoomsRecords {
                 }
             }
         }
-        *self = next;
-        Ok(())
+        Ok(next)
     }
 }
 
@@ -681,7 +819,150 @@ mod tests {
             acl: BTreeMap::new(),
             cwd_index: None,
             cwd_canonical: None,
+            group_id: None,
         }
+    }
+
+    fn group(id: &str) -> RoomRecord {
+        RoomRecord {
+            room_id: id.into(),
+            profile_id: String::new(),
+            kind: ROOM_KIND_AI_GROUP.into(),
+            acl: [("dev-a".to_string(), vec!["view".into(), "manage".into()])].into(),
+            ..room("AI")
+        }
+    }
+
+    fn lane(id: &str, group: &str) -> RoomRecord {
+        RoomRecord {
+            room_id: id.into(),
+            profile_id: "exec-1".into(),
+            kind: ROOM_KIND_AI.into(),
+            cwd_index: Some(0),
+            cwd_canonical: Some(r"D:\work\app".into()),
+            group_id: Some(group.into()),
+            ..room("lane")
+        }
+    }
+
+    /// The shape of the group and of a lane: the group has no profile, folder or group; a lane
+    /// has a folder (an index only under `choices`) and no ACL of its own. `group_id` is left out
+    /// for every other room, and is never `null`.
+    #[test]
+    fn the_group_and_its_lanes_have_their_own_shape() {
+        let g = group("room-g");
+        assert!(g.well_formed_strict());
+        assert!(g.before_ai().is_none());
+        let l = lane("lane-1", "room-g");
+        assert!(l.well_formed_strict());
+        assert!(l.before_ai().is_none());
+        let root_lane = RoomRecord {
+            cwd_index: None,
+            ..l.clone()
+        };
+        assert!(root_lane.well_formed_strict());
+        for bad in [
+            RoomRecord {
+                profile_id: "exec-1".into(),
+                ..g.clone()
+            },
+            RoomRecord {
+                cwd_index: Some(0),
+                cwd_canonical: Some(r"D:\a".into()),
+                ..g.clone()
+            },
+            RoomRecord {
+                strict: true,
+                ..g.clone()
+            },
+            RoomRecord {
+                group_id: Some("room-x".into()),
+                ..g.clone()
+            },
+            RoomRecord {
+                room_id: "a:b".into(),
+                ..g.clone()
+            },
+            RoomRecord {
+                acl: [("dev-a".to_string(), vec!["view".into()])].into(),
+                ..l.clone()
+            },
+            RoomRecord {
+                cwd_canonical: None,
+                ..root_lane.clone()
+            },
+            RoomRecord {
+                group_id: Some(String::new()),
+                ..l.clone()
+            },
+            RoomRecord {
+                kind: "ssh".into(),
+                cwd_index: None,
+                cwd_canonical: None,
+                ..l.clone()
+            },
+            // Without a group, an AI room still needs both folder fields.
+            RoomRecord {
+                group_id: None,
+                ..root_lane.clone()
+            },
+        ] {
+            assert!(!bad.well_formed(), "{bad:?}");
+        }
+        let ssh = serde_json::to_string(&room("x")).unwrap();
+        assert!(!ssh.contains("group_id"));
+        let json = serde_json::to_string(&l).unwrap();
+        assert!(json.contains(r#""group_id":"room-g""#));
+        assert_eq!(serde_json::from_str::<RoomRecord>(&json).unwrap(), l);
+        let null = json.replace(r#""group_id":"room-g""#, r#""group_id":null"#);
+        assert!(serde_json::from_str::<RoomRecord>(&null).is_err());
+    }
+
+    /// SEC-TALK-11, T70: one group per store, no lane without its group, a removed group takes its
+    /// lanes along, and a lane's ACL is the group's, read each time.
+    #[test]
+    fn sec_talk_11_one_group_and_lanes_follow_it() {
+        let mut r = RoomsRecords::default();
+        let put = |x: RoomRecord| RoomsOp::Put(RoomsRecord::Room(x));
+        assert_eq!(
+            r.apply(vec![put(lane("lane-1", "room-g"))]),
+            Err("an AI lane names no AI group")
+        );
+        assert!(r.is_empty());
+        r.apply(vec![put(group("room-g")), put(lane("lane-1", "room-g"))])
+            .unwrap();
+        r.apply(vec![put(lane("lane-2", "room-g")), put(room("ssh"))])
+            .unwrap();
+        assert_eq!(
+            r.apply(vec![put(group("room-h"))]),
+            Err("an AI group already exists")
+        );
+        assert_eq!(r.lanes_of("room-g").count(), 2);
+        assert_eq!(r.ai_group().unwrap().room_id, "room-g");
+        let lane1 = r.rooms["lane-1"].clone();
+        assert_eq!(r.group_acl_for(&lane1), Some(&group("room-g").acl));
+        let ssh = r.rooms["room-1"].clone();
+        assert_eq!(r.group_acl_for(&ssh), Some(&ssh.acl));
+        // A change of the group's ACL applies to every lane at once.
+        let mut narrowed = group("room-g");
+        narrowed.acl.clear();
+        r.apply(vec![put(narrowed)]).unwrap();
+        assert_eq!(r.group_acl_for(&lane1).map(BTreeMap::len), Some(0));
+        // Removing the group removes its lanes in the same apply; other rooms stay.
+        r.apply(vec![RoomsOp::Remove(RoomsKind::Room, "room-g".into())])
+            .unwrap();
+        assert_eq!(r.rooms.keys().collect::<Vec<_>>(), ["room-1"]);
+        // Without its group, a lane has no ACL at all.
+        assert_eq!(r.group_acl_for(&lane1), None);
+        // A group may be replaced by another in one apply; the old one's lanes go.
+        r.apply(vec![put(group("room-g")), put(lane("lane-1", "room-g"))])
+            .unwrap();
+        r.apply(vec![
+            RoomsOp::Remove(RoomsKind::Room, "room-g".into()),
+            put(group("room-h")),
+        ])
+        .unwrap();
+        assert!(r.rooms.contains_key("room-h") && !r.rooms.contains_key("lane-1"));
     }
 
     /// An AI room has both folder fields and is not strict; no other room has either field.
@@ -774,5 +1055,62 @@ mod tests {
                 .apply(vec![RoomsOp::Remove(RoomsKind::Room, "room-1".into())])
                 .is_err()
         );
+    }
+
+    fn db_profile() -> ProfileRecord {
+        ProfileRecord {
+            profile_id: "prof-1".into(),
+            kind: "db".into(),
+            env_label: "dev".into(),
+            user: "ro".into(),
+            host: "db.lan".into(),
+            port: 3306,
+            database: Some("shop".into()),
+            tunnel: None,
+            auth_method: "password".into(),
+            key_id: None,
+            read_only: true,
+            registered_logs: vec![],
+            db_tls: None,
+            db_channel_binding: None,
+            sensitive_columns: None,
+            dialect: Some("mysql".into()),
+            enabled: true,
+            digest: [1; 32],
+        }
+    }
+
+    /// L8: without patterns the record has no `sensitive_columns` key at all (records and seals
+    /// written before it existed stay the same); with them it round-trips; an empty list or an
+    /// oversized one is malformed.
+    #[test]
+    fn sensitive_columns_are_optional_and_bounded() {
+        let plain = db_profile();
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("sensitive"), "{json}");
+        assert_eq!(serde_json::from_str::<ProfileRecord>(&json).unwrap(), plain);
+        let with = ProfileRecord {
+            sensitive_columns: Some(vec!["*token*".into(), "password".into()]),
+            ..db_profile()
+        };
+        assert!(with.well_formed_strict());
+        let json = serde_json::to_string(&with).unwrap();
+        assert_eq!(serde_json::from_str::<ProfileRecord>(&json).unwrap(), with);
+        for bad in [
+            Some(vec![]),
+            Some(vec!["x".repeat(MAX_SENSITIVE_PATTERN + 1)]),
+            Some(vec!["a\u{202E}b".into()]),
+            Some(
+                (0..=MAX_SENSITIVE_COLUMNS)
+                    .map(|i| format!("c{i}"))
+                    .collect(),
+            ),
+        ] {
+            let r = ProfileRecord {
+                sensitive_columns: bad,
+                ..db_profile()
+            };
+            assert!(!r.well_formed_strict(), "{:?}", r.sensitive_columns);
+        }
     }
 }

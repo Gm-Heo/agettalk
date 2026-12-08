@@ -19,6 +19,9 @@ struct ApprovalSigningFields {
   let cwd: String
   /// `""` when absent.
   let keyId: String
+  /// OpenSSH `SHA256:...` fingerprint of the SSH key `keyId` names (L3); `""` exactly when
+  /// `keyId` is.
+  let keyFingerprint: String
   /// `""` when absent.
   let hostKey: String
   let text: String
@@ -54,8 +57,11 @@ struct LpWriter {
 enum ApprovalSigningInput {
   static let domain = "agettalk-approve-v1"
   static let enrollDomain = "agettalk-approve-enroll-v1"
+  /// `db.export` (L7): the same fields as `db.query`, its own kind (an unmasked result).
   /// `ai.approve`: AI room answer (PROTOCOL.md §11.5); keyId and hostKey are always `""`.
-  static let kinds: Set<String> = ["ssh.connect", "ssh.exec", "db.connect", "db.query", "ai.approve"]
+  static let kinds: Set<String> = [
+    "ssh.connect", "ssh.exec", "db.connect", "db.query", "db.export", "ai.approve",
+  ]
   /// Far above any wire limit (§10.2 `input.submit` text ≤ 16 KiB); stops absurd channel input.
   static let maxFieldBytes = 64 * 1024
 
@@ -63,14 +69,27 @@ enum ApprovalSigningInput {
   static func validate(_ f: ApprovalSigningFields) throws {
     let strings = [
       f.bridgeId, f.deviceId, f.challengeId, f.requestId, f.kind, f.roomId, f.sessionId,
-      f.target, f.profileId, f.cwd, f.keyId, f.hostKey, f.text, f.expiresAt,
+      f.target, f.profileId, f.cwd, f.keyId, f.keyFingerprint, f.hostKey, f.text, f.expiresAt,
     ]
     guard KeyAliases.isUuid(f.bridgeId), kinds.contains(f.kind),
       f.profileDigest.count == 32, f.textDigest.count == 32, f.nonce.count == 32,
       strings.allSatisfy({ $0.utf8.count <= maxFieldBytes }),
       // PROTOCOL.md §11.5: an AI answer never binds an SSH key or host key.
-      f.kind != "ai.approve" || (f.keyId.isEmpty && f.hostKey.isEmpty)
+      f.kind != "ai.approve" || (f.keyId.isEmpty && f.hostKey.isEmpty),
+      // L3: the key's fingerprint comes exactly with its id.
+      f.keyId.isEmpty == f.keyFingerprint.isEmpty,
+      f.keyFingerprint.isEmpty || isOpenSshFingerprint(f.keyFingerprint)
     else { throw SecurityError(ErrorCodes.invalidArgument) }
+  }
+
+  /// `SHA256:` + 43 base64 characters (no padding), as `ssh-keygen -l` prints it.
+  static func isOpenSshFingerprint(_ s: String) -> Bool {
+    let b = Array(s.utf8)
+    guard b.count == 50, s.hasPrefix("SHA256:") else { return false }
+    return b[7...].allSatisfy { c in
+      (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39)
+        || c == 0x2B || c == 0x2F
+    }
   }
 
   /// Step 2: `SHA-256(text) == textDigest`, in constant time. Throws `approval.digest_mismatch`.
@@ -107,7 +126,7 @@ enum ApprovalSigningInput {
   /// `LP("agettalk-approve-v1") ‖ LP(bridgeId) ‖ LP(deviceId) ‖ LP(challengeId) ‖
   /// LP(requestId) ‖ LP(kind) ‖ LP(roomId) ‖ LP(sessionId) ‖ LP(u64be(generation)) ‖
   /// LP(target) ‖ LP(profileId) ‖ LP(profileDigest) ‖ LP(cwd) ‖ LP(keyId|"") ‖
-  /// LP(hostKey|"") ‖ LP(SHA-256(text)) ‖ LP(nonce) ‖ LP(expiresAt)`.
+  /// LP(keyFingerprint|"") ‖ LP(hostKey|"") ‖ LP(SHA-256(text)) ‖ LP(nonce) ‖ LP(expiresAt)`.
   static func build(_ f: ApprovalSigningFields) throws -> [UInt8] {
     try validate(f)
     try checkDigest(f)
@@ -126,6 +145,7 @@ enum ApprovalSigningInput {
     w.data(f.profileDigest)
     w.text(f.cwd)
     w.text(f.keyId)
+    w.text(f.keyFingerprint)
     w.text(f.hostKey)
     w.data(Bytes.sha256(Array(f.text.utf8)))
     w.data(f.nonce)
@@ -171,6 +191,8 @@ enum ApprovalPrompt {
       lines.append("작업 폴더: \(r.text)")
     }
     if !f.hostKey.isEmpty { lines.append("호스트 키: \(shown(f.hostKey, 80))") }
+    // L3: the user's SSH key by its public fingerprint (validated: 50 ASCII characters).
+    if !f.keyFingerprint.isEmpty { lines.append("SSH 키 지문: \(f.keyFingerprint)") }
     if !f.text.isEmpty {
       lines.append("\(ai ? "감지된 질문" : "명령"): \(shown(f.text, maxCommandCharacters))")
     }
@@ -186,6 +208,7 @@ enum ApprovalPrompt {
     case "ssh.exec": return "SSH 명령"
     case "db.connect": return "DB 연결"
     case "db.query": return "DB 쿼리"
+    case "db.export": return "DB 내보내기(가리지 않은 결과)"
     case "ai.approve": return "AI CLI 응답"
     default: return "작업"
     }

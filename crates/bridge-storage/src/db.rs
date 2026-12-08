@@ -16,10 +16,10 @@
 //! The next root is always computed from the verified in-memory index, never from rows read
 //! back, so a file modified while the daemon runs is not blessed by the next commit.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
-use bridge_security::registry::DeviceRecord;
+use bridge_security::registry::{CertGrace, DeviceRecord};
 use bridge_security::rng::{b64std, b64std_decode, sha256};
 use bridge_security::update::{UpdateState, Version};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -28,9 +28,15 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::ai_group::{AgentIconRecord, AiGroupRecords, AiSettings, ParticipantRecord};
 use crate::exec_profiles::{ExecProfileRecord, ExecProfiles};
 use crate::history::{HistoryCheckpoint, HistoryCheckpointRow};
 use crate::network::NetworkSettings;
+use crate::orchestration::{
+    AiFeatures, CliVerifiedVersionRecord, McpRegistrationRecord, McpSettings, OrchRecords,
+    ScheduleRecord, StandingApprovalRecord,
+};
+use crate::retention::{LastSeen, Retention, last_seen_well_formed};
 use crate::rooms::{
     ApprovalKeyRecord, HostKeyRecord, ProfileRecord, RoomRecord, RoomRowV3, RoomsRecords,
     SshKeyRecord,
@@ -41,6 +47,15 @@ pub(crate) type Hash = [u8; 32];
 
 /// Audit entries kept; the oldest are pruned (inside the same authenticated commit).
 pub(crate) const AUDIT_MAX_ROWS: usize = if cfg!(test) { 8 } else { 10_000 };
+
+/// The newest audit entries a retention pass never deletes (H4, review B5), whatever the period:
+/// a very short one cannot empty the log.
+pub(crate) const AUDIT_KEEP_NEWEST: usize = if cfg!(test) { 3 } else { 200 };
+
+/// When the [`AUDIT_KEEP_NEWEST`] floor, not the age, limits a retention pass, it deletes only
+/// once it can delete this many: each pass that deletes writes a `retention_pruned` entry, which
+/// must not replace the kept entries one by one, pass after pass.
+pub(crate) const AUDIT_FLOOR_BATCH: usize = if cfg!(test) { 2 } else { 50 };
 
 /// Tables added by one schema version, as `(name, exact SQL)`. Schema version = number of steps.
 /// Upgrading runs the new step and re-seals every record under the new version, in one
@@ -116,10 +131,46 @@ pub(crate) const V4: Step = &[];
 /// AI room, `null` for any other). The migration creates the table and re-seals every record, so
 /// it writes both fields as `null` for every room made before. A schema 4 build refuses a
 /// schema 5 store (`Newer`); this can't be undone, so a downgrade needs the release note.
-pub(crate) const V5: Step = &[(
-    "exec_profile",
-    "CREATE TABLE exec_profile (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
-)];
+///
+/// Edited in place for the AI talk group (`ai-talk-group.md` §1, owner decision 2026-12-08: no
+/// new version, no migration; a schema 5 store made before has neither table and is refused as
+/// an unexpected schema): `ai_participant` (the invited agents) and `agent_icon` (custom agent
+/// icons), sealed and covered by the root like every other table.
+///
+/// Edited in place again for the AI talk orchestration (`ai-talk-orchestration.md` §2.1, same
+/// rule: no migration, a schema 5 store made before is refused): `schedule`,
+/// `standing_approval`, `mcp_registration` and `cli_verified_version`
+/// (`orchestration.rs`), plus the optional state rows `ai_features` and `mcp_settings`.
+pub(crate) const V5: Step = &[
+    (
+        "agent_icon",
+        "CREATE TABLE agent_icon (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+    (
+        "ai_participant",
+        "CREATE TABLE ai_participant (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+    (
+        "cli_verified_version",
+        "CREATE TABLE cli_verified_version (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+    (
+        "exec_profile",
+        "CREATE TABLE exec_profile (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+    (
+        "mcp_registration",
+        "CREATE TABLE mcp_registration (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+    (
+        "schedule",
+        "CREATE TABLE schedule (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+    (
+        "standing_approval",
+        "CREATE TABLE standing_approval (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+];
 
 pub(crate) const SCHEMA: &[Step] = &[V1, V2, V3, V4, V5];
 
@@ -133,6 +184,19 @@ const NETWORK_SINCE: u32 = 4;
 pub(crate) const AI_ROOMS_SINCE: u32 = 5;
 /// The optional state row of the `history.db` checkpoint (schema 5).
 const HISTORY_ROW: &str = "history";
+/// Optional state rows of schema 5 (J1, H4): absent until first set, so older stores encode
+/// exactly as before.
+const LAST_SEEN_ROW: &str = "last_seen";
+const RETENTION_ROW: &str = "retention";
+/// Optional state row of schema 5: a server key or Device CA change in progress.
+const KEY_CHANGE_ROW: &str = "key_change";
+/// Optional state row of schema 5: the AI group's root folder (`ai_group::AiSettings`). Never
+/// removed once set.
+const AI_SETTINGS_ROW: &str = "ai_settings";
+/// Optional state rows of schema 5: the owner's feature switches and the MCP port
+/// (`orchestration::{AiFeatures, McpSettings}`). Never removed once set.
+const AI_FEATURES_ROW: &str = "ai_features";
+const MCP_SETTINGS_ROW: &str = "mcp_settings";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DbError {
@@ -191,6 +255,70 @@ pub(crate) struct IdentityRow {
     pub device_ca_cert: String,
 }
 
+/// A server key or Device CA change in progress (SEC-KEY-*, PROTOCOL.md §1.4). An optional state
+/// row of schema 5: absent while nothing is in progress, so other stores encode as before. A
+/// store that has it can't be opened by a build that does not know it (it is an unexpected
+/// state record there): **a downgrade during a key change is refused, not guessed**.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KeyChange {
+    /// The announced next server key, until the switch or a cancel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<NextKeyRow>,
+    /// Key files that a committed change still has to write. The identity row already names the
+    /// new keys; the files are replaced from these, and then this is cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged: Option<StagedKeys>,
+}
+
+impl KeyChange {
+    pub fn is_empty(&self) -> bool {
+        self.next.is_none() && self.staged.is_none()
+    }
+
+    fn well_formed(&self) -> bool {
+        let key_ok = |k: &str| !k.is_empty() && k.len() <= 8192;
+        self.next.as_ref().is_none_or(|n| {
+            n.spki.starts_with("sha256:")
+                && n.spki.len() <= 64
+                && key_ok(&n.key)
+                && n.until > n.prepared_at
+                && n.acked.len() <= 4096
+        }) && self.staged.as_ref().is_none_or(|s| {
+            (s.server.is_some() || s.device_ca.is_some())
+                && s.server.as_deref().is_none_or(key_ok)
+                && s.device_ca.as_deref().is_none_or(key_ok)
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NextKeyRow {
+    /// Its fingerprint (`sha256:` + base64url of the SHA-256 of its SPKI).
+    pub spki: String,
+    /// The key file's bytes (protected by the OS key store like `server-tls.key`), base64.
+    pub key: String,
+    /// Unix seconds.
+    pub prepared_at: i64,
+    /// Unix seconds: phones keep the next pin until then.
+    pub until: i64,
+    /// Devices that confirmed that they keep the next pin.
+    #[serde(default)]
+    pub acked: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StagedKeys {
+    /// The new `server-tls.key` file, base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// The new `device-ca.key` file, base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_ca: Option<String>,
+}
+
 /// Everything persisted except the audit log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct State {
@@ -207,6 +335,22 @@ pub(crate) struct State {
     /// The last saved `history.db` checkpoint (`ai-cli-rooms.md` §5.3). `None` before schema 5
     /// and until the first one is saved. An optional state row of schema 5.
     pub history: Option<HistoryCheckpoint>,
+    /// The certificate from before a device's last renewal, while it is not confirmed
+    /// (PROTOCOL.md §1.3). Stored inside that device's record. Only for devices in `devices`.
+    pub cert_grace: BTreeMap<String, CertGrace>,
+    /// When each device was last seen connected (J1). Empty before schema 5 and until the first
+    /// save. An optional state row of schema 5.
+    pub last_seen: LastSeen,
+    /// The owner's retention periods (H4). The default before schema 5 and until first set. An
+    /// optional state row of schema 5.
+    pub retention: Retention,
+    /// A server key or Device CA change in progress (SEC-KEY-*). Empty when none.
+    pub key_change: KeyChange,
+    /// The AI group's participants, root folder and custom icons (schema 5). Empty until set.
+    pub ai: AiGroupRecords,
+    /// Schedules, standing approvals, MCP registrations, verified CLI versions, feature switches
+    /// and MCP settings (schema 5). Empty until set.
+    pub orch: OrchRecords,
 }
 
 /// A device record of schema 1, which has no key fingerprint.
@@ -238,6 +382,29 @@ struct DeviceRow {
     permissions: Vec<String>,
     #[serde(deserialize_with = "present")]
     device_spki_fingerprint: Option<String>,
+    /// The certificate from before the last renewal, while it is not confirmed (PROTOCOL.md
+    /// §1.3, device certificate renewal, 2026-12-08). Written only when there is one, so every
+    /// other record is the same bytes as before the field existed. A build without the field
+    /// refuses a record that has it (fail closed: it can't tell which serials are valid).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cert_grace: Option<GraceRow>,
+}
+
+/// [`CertGrace`] in a device record.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraceRow {
+    serial_hex: String,
+    not_after: String,
+}
+
+/// A serial as the device CA writes it: 1 to 64 lowercase hex digits, an even number.
+fn serial_is_well_formed(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.len().is_multiple_of(2)
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A nullable field that must be present: with `deserialize_with`, serde refuses a missing one
@@ -256,7 +423,24 @@ fn fingerprint_is_well_formed(f: &str) -> bool {
 }
 
 impl DeviceRow {
+    #[cfg(test)]
     fn of(d: &DeviceRecord) -> Result<Self, DbError> {
+        Self::with_grace(d, None)
+    }
+
+    fn with_grace(d: &DeviceRecord, grace: Option<&CertGrace>) -> Result<Self, DbError> {
+        let cert_grace = match grace {
+            Some(g)
+                if serial_is_well_formed(&g.serial_hex) && g.serial_hex != d.cert_serial_hex =>
+            {
+                Some(GraceRow {
+                    serial_hex: g.serial_hex.clone(),
+                    not_after: fmt_time(g.not_after)?,
+                })
+            }
+            Some(_) => return Err(DbError::Encode("a malformed grace certificate")),
+            None => None,
+        };
         Ok(DeviceRow {
             device_id: d.device_id.clone(),
             name: d.name.clone(),
@@ -267,6 +451,7 @@ impl DeviceRow {
             revoked_at: d.revoked_at.map(fmt_time).transpose()?,
             permissions: d.permissions.iter().cloned().collect(),
             device_spki_fingerprint: d.device_spki_fingerprint.clone(),
+            cert_grace,
         })
     }
 
@@ -285,6 +470,9 @@ impl DeviceRow {
         }
         if self.device_spki_fingerprint.is_some() {
             return Err(DbError::Encode("a device key fingerprint needs schema 2"));
+        }
+        if self.cert_grace.is_some() {
+            return Err(DbError::Encode("a grace certificate needs schema 2"));
         }
         to_json(&DeviceRowV1 {
             device_id: self.device_id,
@@ -308,6 +496,11 @@ impl DeviceRow {
             {
                 return Err(corrupt("a device record has a malformed key fingerprint"));
             }
+            if r.cert_grace.as_ref().is_some_and(|g| {
+                !serial_is_well_formed(&g.serial_hex) || g.serial_hex == r.cert_serial_hex
+            }) {
+                return Err(corrupt("a device record has a malformed grace certificate"));
+            }
             return Ok(r);
         }
         let r: DeviceRowV1 = from_json(body, "device")?;
@@ -321,6 +514,7 @@ impl DeviceRow {
             revoked_at: r.revoked_at,
             permissions: r.permissions,
             device_spki_fingerprint: None,
+            cert_grace: None,
         })
     }
 }
@@ -407,6 +601,69 @@ pub enum AuditEvent {
     /// deleted (S8: only after the store was read in full, and after a grace period). `detail`:
     /// `room=<id>` only, never a path or any content.
     HistoryOrphanCleared,
+    /// A device renewed its certificate over its authenticated connection (PROTOCOL.md §1.3).
+    /// `detail`: `serial=<new serial hex> previous=<serial it connected with>`. Written in the
+    /// commit that makes the new certificate valid.
+    DeviceCertRenewed,
+    /// A connection to the service port was refused before it was a paired device's (J2): a TLS
+    /// handshake that failed, no or an unknown client certificate, a revoked device. `detail`:
+    /// `reason=<code> source=<address> more=<N>`; at most one entry per reason and source every
+    /// 10 minutes, `more` counting the ones left out. Never a token, a certificate or a name.
+    ConnectionRefused,
+    /// The PC owner cleared the conversation history of one AI room (H4). `detail`:
+    /// `room=<id> by=pc`.
+    HistoryCleared,
+    /// The PC owner ended every AI CLI process at once (J4), apart from the emergency lock.
+    /// `detail`: `count=<N> by=pc`.
+    CliSessionsEnded,
+    // Server key and Device CA changes (SEC-KEY-*, PROTOCOL.md §1.4). Fingerprints only, never
+    // a key or a certificate.
+    /// The server certificate was renewed with the same key. `detail`:
+    /// `notAfter=<unix seconds> by=pc|auto`.
+    ServerCertRenewed,
+    /// The PC owner made a next server key, announced to phones from now on. `detail`:
+    /// `next=<fingerprint> until=<unix seconds>`.
+    ServerKeyPrepared,
+    /// The announced next server key was dropped before the switch. `detail`:
+    /// `next=<fingerprint>`.
+    ServerKeyCancelled,
+    /// The server switched to the announced key. `detail`:
+    /// `previous=<fingerprint> new=<fingerprint> acked=<N>`.
+    ServerKeyReplaced,
+    /// The CA-lost procedure: a new Device CA and server key, every device revoked in the same
+    /// commit (each with its own `device_revoked` entry). `detail`:
+    /// `revoked=<N> server=<new fingerprint>`.
+    DeviceCaReplaced,
+    /// A retention pass deleted audit entries older than the owner's period (H4, review B5).
+    /// Written in the same commit as the deletion. `detail`: `count=<N> cutoff=<unix seconds>`.
+    RetentionPruned,
+    // AI talk group (`ai-talk-group.md`). Ids, handles and fixed words only, never a path.
+    /// An agent was invited to, removed from, enabled, disabled or manually limited in the AI
+    /// group (design §1.3, `aiGroupParticipantChanged`). `detail`: e.g. `group=<id> profile=<id>
+    /// change=invited|removed|enabled|disabled|limited|unlimited`.
+    AiGroupParticipantChanged,
+    /// The PC owner set the AI group's root folder (design §1.4). `detail`: `revision=<N>
+    /// changed=0|1 by=pc`. Never the path.
+    AiSettingsChanged,
+    // MCP registration on the PC (P3g2, `admin/mcp_reg`). `key=value` details only (see
+    // [`check_event_detail`]): ids, adapters, versions, revisions; never a path or a token.
+    /// The owner's feature switches were set. `detail`: e.g. `revision=<N> on=<names>`.
+    McpFeatureChanged,
+    /// The MCP port was set. `detail`: e.g. `revision=<N> port=<N>`.
+    McpSettingsChanged,
+    /// A CLI version was marked verified or the mark was taken away. `detail`: e.g.
+    /// `adapter=<id> version=<v> change=added|removed`.
+    CliVerifiedChanged,
+    /// An agent's MCP registration was written, replaced or removed. `detail`: e.g.
+    /// `profile=<id> adapter=<id> change=...`.
+    McpRegistrationChanged,
+    /// An agent's static read-only token was issued or revoked (only its hash is stored).
+    /// `detail`: e.g. `profile=<id> change=issued|revoked`.
+    McpStaticTokenChanged,
+    /// The PC owner paused, resumed or deleted an AI talk group schedule (P4e, PROTOCOL §13.6
+    /// "admin side"). `detail`: `schedule=<id> change=paused|resumed|deleted by=pc`. Never the
+    /// instruction.
+    ScheduleChanged,
 }
 
 /// Longest audit `detail` (printable ASCII only, see [`check_audit_detail`]).
@@ -461,9 +718,13 @@ pub fn ai_approval_detail(request_id: &str, option: &str, result: &str) -> Optio
 ///   is allowed.
 pub fn check_event_detail(event: AuditEvent, detail: Option<&str>) -> bool {
     use AuditEvent::{
-        AiApproval, AiRoomCreated, AiRoomEnded, AiRoomStarted, ExecIdentityMismatch,
-        ExecProfileApproved, ExecProfileCreated, ExecProfileDisabled, ExecProfileUpdated,
-        HistoryOrphanCleared, LeaseTakeover,
+        AiApproval, AiGroupParticipantChanged, AiRoomCreated, AiRoomEnded, AiRoomStarted,
+        AiSettingsChanged, CliSessionsEnded, CliVerifiedChanged, ConnectionRefused,
+        DeviceCaReplaced, ExecIdentityMismatch, ExecProfileApproved, ExecProfileCreated,
+        ExecProfileDisabled, ExecProfileUpdated, HistoryCleared, HistoryOrphanCleared,
+        LeaseTakeover, McpFeatureChanged, McpRegistrationChanged, McpSettingsChanged,
+        McpStaticTokenChanged, RetentionPruned, ScheduleChanged, ServerCertRenewed,
+        ServerKeyCancelled, ServerKeyPrepared, ServerKeyReplaced,
     };
     match event {
         AiApproval => detail.is_some_and(|d| {
@@ -481,9 +742,33 @@ pub fn check_event_detail(event: AuditEvent, detail: Option<&str>) -> bool {
             };
             parts.next().is_none()
         }),
-        ExecProfileCreated | ExecProfileUpdated | ExecProfileApproved | ExecProfileDisabled
-        | ExecIdentityMismatch | AiRoomCreated | AiRoomStarted | AiRoomEnded | LeaseTakeover
-        | HistoryOrphanCleared => detail.is_none_or(|d| {
+        ExecProfileCreated
+        | ExecProfileUpdated
+        | ExecProfileApproved
+        | ExecProfileDisabled
+        | ExecIdentityMismatch
+        | AiRoomCreated
+        | AiRoomStarted
+        | AiRoomEnded
+        | LeaseTakeover
+        | HistoryOrphanCleared
+        | ConnectionRefused
+        | HistoryCleared
+        | CliSessionsEnded
+        | ServerCertRenewed
+        | ServerKeyPrepared
+        | ServerKeyCancelled
+        | ServerKeyReplaced
+        | DeviceCaReplaced
+        | RetentionPruned
+        | AiGroupParticipantChanged
+        | AiSettingsChanged
+        | McpFeatureChanged
+        | McpSettingsChanged
+        | CliVerifiedChanged
+        | McpRegistrationChanged
+        | McpStaticTokenChanged
+        | ScheduleChanged => detail.is_none_or(|d| {
             !d.is_empty()
                 && d.split(' ').all(|pair| {
                     pair.split_once('=')
@@ -580,10 +865,16 @@ pub(crate) enum Table {
     ApprovalKey,
     Room,
     ExecProfile,
+    AiParticipant,
+    AgentIcon,
+    Schedule,
+    StandingApproval,
+    McpRegistration,
+    CliVerifiedVersion,
 }
 
 impl Table {
-    const ALL: [Table; 8] = [
+    const ALL: [Table; 14] = [
         Table::Device,
         Table::State,
         Table::Profile,
@@ -592,6 +883,12 @@ impl Table {
         Table::ApprovalKey,
         Table::Room,
         Table::ExecProfile,
+        Table::AiParticipant,
+        Table::AgentIcon,
+        Table::Schedule,
+        Table::StandingApproval,
+        Table::McpRegistration,
+        Table::CliVerifiedVersion,
     ];
 
     fn name(self) -> &'static str {
@@ -604,6 +901,12 @@ impl Table {
             Self::ApprovalKey => "approval_key",
             Self::Room => "room",
             Self::ExecProfile => "exec_profile",
+            Self::AiParticipant => "ai_participant",
+            Self::AgentIcon => "agent_icon",
+            Self::Schedule => "schedule",
+            Self::StandingApproval => "standing_approval",
+            Self::McpRegistration => "mcp_registration",
+            Self::CliVerifiedVersion => "cli_verified_version",
         }
     }
 
@@ -614,7 +917,13 @@ impl Table {
             Self::Profile | Self::HostKey | Self::SshKey | Self::ApprovalKey | Self::Room => {
                 ROOMS_SINCE
             }
-            Self::ExecProfile => AI_ROOMS_SINCE,
+            Self::ExecProfile
+            | Self::AiParticipant
+            | Self::AgentIcon
+            | Self::Schedule
+            | Self::StandingApproval
+            | Self::McpRegistration
+            | Self::CliVerifiedVersion => AI_ROOMS_SINCE,
         }
     }
 
@@ -629,16 +938,34 @@ impl Table {
             Self::ApprovalKey => 6,
             Self::Room => 7,
             Self::ExecProfile => 8,
+            Self::AiParticipant => 9,
+            Self::AgentIcon => 10,
+            Self::Schedule => 11,
+            Self::StandingApproval => 12,
+            Self::McpRegistration => 13,
+            Self::CliVerifiedVersion => 14,
         }
     }
 
     /// Records of these may be removed in a commit. Devices are revoked, never deleted, and every
     /// state row is required. Execution profiles are disabled, never deleted, so an id is never
-    /// used again.
+    /// used again. Participants and icons go when they are removed or no longer used; drafts and
+    /// ended schedules, used-up or revoked standing approvals, registrations and verified
+    /// versions when they are removed.
     fn removable(self) -> bool {
         match self {
             Self::Device | Self::State | Self::ExecProfile => false,
-            Self::Profile | Self::HostKey | Self::SshKey | Self::ApprovalKey | Self::Room => true,
+            Self::Profile
+            | Self::HostKey
+            | Self::SshKey
+            | Self::ApprovalKey
+            | Self::Room
+            | Self::AiParticipant
+            | Self::AgentIcon
+            | Self::Schedule
+            | Self::StandingApproval
+            | Self::McpRegistration
+            | Self::CliVerifiedVersion => true,
         }
     }
 
@@ -694,7 +1021,7 @@ impl State {
     fn rows(&self, version: u32) -> Result<PlainRows, DbError> {
         let mut out = PlainRows::new();
         for (id, d) in &self.devices {
-            let row = DeviceRow::of(d)?.encode(version)?;
+            let row = DeviceRow::with_grace(d, self.cert_grace.get(id))?.encode(version)?;
             out.insert((Table::Device, id.clone()), row);
         }
         let v = |v: Version| [v.0, v.1, v.2];
@@ -728,6 +1055,33 @@ impl State {
             }
             state(HISTORY_ROW, to_json(&HistoryCheckpointRow::of(cp))?);
         }
+        if !self.last_seen.is_empty() {
+            if version < AI_ROOMS_SINCE {
+                return Err(DbError::Encode("last-seen times need schema 5"));
+            }
+            if !last_seen_well_formed(&self.last_seen) {
+                return Err(DbError::Encode("malformed last-seen times"));
+            }
+            state(LAST_SEEN_ROW, to_json(&self.last_seen)?);
+        }
+        if !self.retention.is_default() {
+            if version < AI_ROOMS_SINCE {
+                return Err(DbError::Encode("retention settings need schema 5"));
+            }
+            if !self.retention.well_formed() {
+                return Err(DbError::Encode("malformed retention settings"));
+            }
+            state(RETENTION_ROW, to_json(&self.retention)?);
+        }
+        if !self.key_change.is_empty() {
+            if version < AI_ROOMS_SINCE {
+                return Err(DbError::Encode("a key change needs schema 5"));
+            }
+            if !self.key_change.well_formed() {
+                return Err(DbError::Encode("malformed key change"));
+            }
+            state(KEY_CHANGE_ROW, to_json(&self.key_change)?);
+        }
         let r = &self.rooms;
         for (id, p) in &r.profiles {
             out.insert((Table::Profile, id.clone()), room_row(version, p)?);
@@ -759,6 +1113,51 @@ impl State {
             }
         } else if !self.exec_profiles.is_empty() {
             return Err(DbError::Encode("execution profiles need schema 5"));
+        }
+        if version >= AI_ROOMS_SINCE {
+            if let Some(s) = &self.ai.settings {
+                if !s.well_formed() {
+                    return Err(DbError::Encode("malformed AI settings"));
+                }
+                out.insert((Table::State, AI_SETTINGS_ROW.to_string()), to_json(s)?);
+            }
+            for (id, p) in &self.ai.participants {
+                out.insert((Table::AiParticipant, id.clone()), to_json(p)?);
+            }
+            for (id, i) in &self.ai.icons {
+                out.insert((Table::AgentIcon, id.clone()), to_json(i)?);
+            }
+        } else if !self.ai.is_empty() {
+            return Err(DbError::Encode("AI group records need schema 5"));
+        }
+        let o = &self.orch;
+        if version >= AI_ROOMS_SINCE {
+            if let Some(f) = &o.features {
+                if !f.well_formed() {
+                    return Err(DbError::Encode("malformed AI feature switches"));
+                }
+                out.insert((Table::State, AI_FEATURES_ROW.to_string()), to_json(f)?);
+            }
+            if let Some(m) = &o.mcp {
+                if !m.well_formed() {
+                    return Err(DbError::Encode("malformed MCP settings"));
+                }
+                out.insert((Table::State, MCP_SETTINGS_ROW.to_string()), to_json(m)?);
+            }
+            for (id, r) in &o.schedules {
+                out.insert((Table::Schedule, id.clone()), to_json(r)?);
+            }
+            for (id, r) in &o.standing {
+                out.insert((Table::StandingApproval, id.clone()), to_json(r)?);
+            }
+            for (id, r) in &o.registrations {
+                out.insert((Table::McpRegistration, id.clone()), to_json(r)?);
+            }
+            for (id, r) in &o.verified {
+                out.insert((Table::CliVerifiedVersion, id.clone()), to_json(r)?);
+            }
+        } else if !o.is_empty() {
+            return Err(DbError::Encode("orchestration records need schema 5"));
         }
         Ok(out)
     }
@@ -796,7 +1195,103 @@ impl State {
         } else {
             None
         };
+        // Optional rows of schema 5, like the history checkpoint (J1, H4). Present means set:
+        // an empty or default one is damage, never read as "nothing".
+        let (last_seen, retention) = if version >= AI_ROOMS_SINCE {
+            let last_seen = rows
+                .remove(&(Table::State, LAST_SEEN_ROW.to_string()))
+                .map(|body| {
+                    let seen: LastSeen = from_json(&body, "last-seen")?;
+                    if seen.is_empty() || !last_seen_well_formed(&seen) {
+                        return Err(corrupt("the last-seen record is malformed"));
+                    }
+                    Ok(seen)
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let retention = rows
+                .remove(&(Table::State, RETENTION_ROW.to_string()))
+                .map(|body| {
+                    let r: Retention = from_json(&body, "retention")?;
+                    if r.is_default() || !r.well_formed() {
+                        return Err(corrupt("the retention record is malformed"));
+                    }
+                    Ok(r)
+                })
+                .transpose()?
+                .unwrap_or_default();
+            (last_seen, retention)
+        } else {
+            (LastSeen::new(), Retention::default())
+        };
+        // Optional row of schema 5 (SEC-KEY-*). Present means a change is in progress: an empty
+        // one is damage.
+        let key_change = if version >= AI_ROOMS_SINCE {
+            rows.remove(&(Table::State, KEY_CHANGE_ROW.to_string()))
+                .map(|body| {
+                    let k: KeyChange = from_json(&body, "key change")?;
+                    if k.is_empty() || !k.well_formed() {
+                        return Err(corrupt("the key change record is malformed"));
+                    }
+                    Ok(k)
+                })
+                .transpose()?
+                .unwrap_or_default()
+        } else {
+            KeyChange::default()
+        };
+        // Optional row of schema 5 (the AI group's root folder). Present means set.
+        let ai_settings = if version >= AI_ROOMS_SINCE {
+            rows.remove(&(Table::State, AI_SETTINGS_ROW.to_string()))
+                .map(|body| {
+                    let s: AiSettings = from_json(&body, "AI settings")?;
+                    if !s.well_formed() {
+                        return Err(corrupt("the AI settings record is malformed"));
+                    }
+                    Ok(s)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let mut ai = AiGroupRecords {
+            settings: ai_settings,
+            ..AiGroupRecords::default()
+        };
+        // Optional rows of schema 5 (the owner's feature switches, the MCP port). Present means
+        // set.
+        let (features, mcp) = if version >= AI_ROOMS_SINCE {
+            let features = rows
+                .remove(&(Table::State, AI_FEATURES_ROW.to_string()))
+                .map(|body| {
+                    let f: AiFeatures = from_json(&body, "AI feature switches")?;
+                    if !f.well_formed() {
+                        return Err(corrupt("the AI feature switch record is malformed"));
+                    }
+                    Ok(f)
+                })
+                .transpose()?;
+            let mcp = rows
+                .remove(&(Table::State, MCP_SETTINGS_ROW.to_string()))
+                .map(|body| {
+                    let m: McpSettings = from_json(&body, "MCP settings")?;
+                    if !m.well_formed() {
+                        return Err(corrupt("the MCP settings record is malformed"));
+                    }
+                    Ok(m)
+                })
+                .transpose()?;
+            (features, mcp)
+        } else {
+            (None, None)
+        };
+        let mut orch = OrchRecords {
+            features,
+            mcp,
+            ..OrchRecords::default()
+        };
         let mut devices = BTreeMap::new();
+        let mut cert_grace = BTreeMap::new();
         let mut rooms = RoomsRecords::default();
         let mut exec_profiles = ExecProfiles::new();
         for ((table, id), body) in rows {
@@ -860,10 +1355,79 @@ impl State {
                     exec_profiles.insert(id, r);
                     continue;
                 }
+                // `load` reads these tables only from schema 5 on.
+                Table::AiParticipant => {
+                    let r = room_record(
+                        &body,
+                        &id,
+                        "AI participant",
+                        ParticipantRecord::row_id,
+                        |r| r.well_formed(),
+                    )?;
+                    ai.participants.insert(id, r);
+                    continue;
+                }
+                Table::AgentIcon => {
+                    let r = room_record(&body, &id, "agent icon", AgentIconRecord::row_id, |r| {
+                        r.well_formed()
+                    })?;
+                    ai.icons.insert(id, r);
+                    continue;
+                }
+                // `load` reads these tables only from schema 5 on.
+                Table::Schedule => {
+                    let r = room_record(&body, &id, "schedule", ScheduleRecord::row_id, |r| {
+                        r.well_formed()
+                    })?;
+                    orch.schedules.insert(id, r);
+                    continue;
+                }
+                Table::StandingApproval => {
+                    let r = room_record(
+                        &body,
+                        &id,
+                        "standing approval",
+                        StandingApprovalRecord::row_id,
+                        |r| r.well_formed(),
+                    )?;
+                    orch.standing.insert(id, r);
+                    continue;
+                }
+                Table::McpRegistration => {
+                    let r = room_record(
+                        &body,
+                        &id,
+                        "MCP registration",
+                        McpRegistrationRecord::row_id,
+                        |r| r.well_formed(),
+                    )?;
+                    orch.registrations.insert(id, r);
+                    continue;
+                }
+                Table::CliVerifiedVersion => {
+                    let r = room_record(
+                        &body,
+                        &id,
+                        "verified CLI version",
+                        CliVerifiedVersionRecord::row_id,
+                        |r| r.well_formed(),
+                    )?;
+                    orch.verified.insert(id, r);
+                    continue;
+                }
             }
             let r = DeviceRow::decode(&body, version)?;
             if r.device_id != id {
                 return Err(corrupt("device record stored under another id"));
+            }
+            if let Some(g) = &r.cert_grace {
+                cert_grace.insert(
+                    id.clone(),
+                    CertGrace {
+                        serial_hex: g.serial_hex.clone(),
+                        not_after: parse_time(&g.not_after)?,
+                    },
+                );
             }
             devices.insert(
                 id,
@@ -890,7 +1454,7 @@ impl State {
             ));
         }
         let v = |v: [u64; 3]| Version(v[0], v[1], v[2]);
-        Ok(Self {
+        let state = Self {
             identity,
             devices,
             emergency_locked: emergency.locked,
@@ -903,7 +1467,20 @@ impl State {
             network,
             exec_profiles,
             history,
-        })
+            cert_grace,
+            last_seen,
+            retention,
+            key_change,
+            ai,
+            orch,
+        };
+        // The rules across the AI group's records hold in every commit (`ai_group::settle`), so a
+        // store where they don't was changed by something else.
+        crate::ai_group::check(&state).map_err(|e| corrupt(format!("AI group records: {e}")))?;
+        // The same for the orchestration records (`orchestration::check`).
+        crate::orchestration::check(&state)
+            .map_err(|e| corrupt(format!("orchestration records: {e}")))?;
+        Ok(state)
     }
 }
 
@@ -995,6 +1572,7 @@ pub(crate) struct Change {
 
 /// Seal the difference between `old` and `next` (plus new audit entries) as one new generation on
 /// top of `base`. Nothing is written yet.
+#[allow(clippy::too_many_arguments)] // one commit's inputs; split, they could disagree
 fn prepare(
     sealer: &Sealer,
     version: u32,
@@ -1003,6 +1581,7 @@ fn prepare(
     old: &PlainRows,
     next: State,
     audit: &[Zeroizing<Vec<u8>>],
+    prune: usize,
 ) -> Result<(Snapshot, Change), DbError> {
     let mut index = base;
     index.generation = index
@@ -1016,8 +1595,13 @@ fn prepare(
         if new_rows.contains_key(&(*table, key.clone())) {
             continue;
         }
-        // Devices are revoked, never deleted, and every state row is required.
-        if !table.removable() {
+        // Devices are revoked, never deleted, and every state row is required, except exactly
+        // two optional ones: the key change row, which goes away once the change is over
+        // (cancelled, switched, finished), and the retention row, which goes away when the
+        // owner sets the periods back to the default (no age limit). No other row.
+        let optional_over =
+            *table == Table::State && (key == KEY_CHANGE_ROW || key == RETENTION_ROW);
+        if !table.removable() && !optional_over {
             return Err(DbError::Encode("records must not be removed"));
         }
         index.rows.remove(&(*table, key.clone()));
@@ -1038,6 +1622,16 @@ fn prepare(
         let body = sealer.seal(version, "audit", &seq.to_string(), plain)?;
         index.push_audit(&body);
         audit_rows.push((seq, body));
+    }
+    // The owner's retention period (H4) first: the oldest `prune` entries that were there
+    // before this commit (never one that it adds, nor one of the newest `AUDIT_KEEP_NEWEST`),
+    // then the row limit.
+    let before = index.audit_chain.len() - audit_rows.len();
+    for _ in 0..prune.min(before.saturating_sub(AUDIT_KEEP_NEWEST)) {
+        if let Some(v) = index.audit_chain.pop_front() {
+            index.audit_base = v;
+            index.audit_first += 1;
+        }
     }
     while index.audit_chain.len() > AUDIT_MAX_ROWS
         && let Some(v) = index.audit_chain.pop_front()
@@ -1063,12 +1657,25 @@ fn prepare(
     Ok((Snapshot { state: next, index }, change))
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_next(
     sealer: &Sealer,
     version: u32,
     current: &Snapshot,
     next: State,
     audit: &[Zeroizing<Vec<u8>>],
+) -> Result<(Snapshot, Change), DbError> {
+    prepare_pruned(sealer, version, current, next, audit, 0)
+}
+
+/// [`prepare_next`], and the oldest `prune` audit entries of `current` go too (H4).
+pub(crate) fn prepare_pruned(
+    sealer: &Sealer,
+    version: u32,
+    current: &Snapshot,
+    next: State,
+    audit: &[Zeroizing<Vec<u8>>],
+    prune: usize,
 ) -> Result<(Snapshot, Change), DbError> {
     prepare(
         sealer,
@@ -1078,6 +1685,7 @@ pub(crate) fn prepare_next(
         &current.state.rows(version)?,
         next,
         audit,
+        prune,
     )
 }
 
@@ -1304,7 +1912,16 @@ pub(crate) fn initialize(
     let version = schema.len() as u32;
     let base = Index::empty();
     let root = base.root();
-    let (snap, change) = prepare(sealer, version, base, root, &PlainRows::new(), state, &[])?;
+    let (snap, change) = prepare(
+        sealer,
+        version,
+        base,
+        root,
+        &PlainRows::new(),
+        state,
+        &[],
+        0,
+    )?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for (_, sql) in schema.iter().copied().flatten() {
         tx.execute_batch(sql)?;
@@ -1341,6 +1958,7 @@ pub(crate) fn migrate_one(
         &PlainRows::new(),
         current.state.clone(),
         &audit,
+        0,
     )?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for (_, sql) in schema[from as usize] {
@@ -1491,6 +2109,51 @@ pub(crate) fn read_audit(
             })
         })
         .collect()
+}
+
+/// How many of the oldest audit entries a retention pass deletes (H4): those older than `cutoff`,
+/// counted from the oldest and stopping at the first one that is not, so a clock that went
+/// backwards keeps entries rather than dropping newer ones. At most `max`, and never one of the
+/// newest [`AUDIT_KEEP_NEWEST`]; when that floor is what limits it, 0 unless at least
+/// [`AUDIT_FLOOR_BATCH`] can go. The log is checked against `index` like a read.
+pub(crate) fn audit_older_than(
+    conn: &Connection,
+    sealer: &Sealer,
+    version: u32,
+    index: &Index,
+    cutoff: OffsetDateTime,
+    max: usize,
+) -> Result<usize, DbError> {
+    let mut check = Index {
+        audit_first: index.audit_first,
+        audit_base: index.audit_base,
+        ..Index::empty()
+    };
+    let bodies = audit_bodies(conn)?;
+    for (n, (seq, body)) in bodies.iter().enumerate() {
+        if *seq != index.audit_first + n as u64 {
+            return Err(corrupt("the audit log has a gap"));
+        }
+        check.push_audit(body);
+    }
+    if check.audit_chain != index.audit_chain {
+        return Err(corrupt("the audit log was modified"));
+    }
+    let room = bodies.len().saturating_sub(AUDIT_KEEP_NEWEST);
+    let mut n = 0;
+    // One more than may go: whether the floor (not the age) is the limit.
+    for (seq, body) in bodies.iter().take(max.min(room.saturating_add(1))) {
+        let row: AuditRow = from_json(&open_audit(sealer, version, *seq, body)?, "audit")?;
+        if parse_time(&row.at)? >= cutoff {
+            break;
+        }
+        n += 1;
+    }
+    if n > room {
+        // Held back by the floor: only a batch at a time.
+        return Ok(if room >= AUDIT_FLOOR_BATCH { room } else { 0 });
+    }
+    Ok(n)
 }
 
 #[cfg(test)]
@@ -1770,6 +2433,56 @@ mod tests {
     /// refuses one; schema 2 always has the field, as a string or `null`, and refuses a
     /// record without it. A known fingerprint is never written where it would be lost.
     #[test]
+    fn grace_certificates_are_written_only_when_present_and_checked_when_read() {
+        let at = OffsetDateTime::UNIX_EPOCH;
+        let record = DeviceRecord {
+            device_id: "dev-a".into(),
+            name: "phone".into(),
+            platform: "android".into(),
+            cert_serial_hex: "0b".into(),
+            not_after: at,
+            registered_at: at,
+            revoked_at: None,
+            permissions: Default::default(),
+            device_spki_fingerprint: None,
+        };
+        let grace = |s: &str| CertGrace {
+            serial_hex: s.into(),
+            not_after: at,
+        };
+        // Without one: exactly the earlier form.
+        let plain = DeviceRow::of(&record).unwrap().encode(5).unwrap();
+        assert!(!String::from_utf8_lossy(&plain).contains("cert_grace"));
+        let with = DeviceRow::with_grace(&record, Some(&grace("0a")))
+            .unwrap()
+            .encode(5)
+            .unwrap();
+        let row = DeviceRow::decode(&with, 5).unwrap();
+        assert_eq!(row.cert_grace.unwrap().serial_hex, "0a");
+        // Malformed, or the same serial as the current one: refused both ways.
+        for bad in ["", "0B", "abc", "0b", "zz"] {
+            assert!(
+                matches!(
+                    DeviceRow::with_grace(&record, Some(&grace(bad))),
+                    Err(DbError::Encode(_))
+                ),
+                "{bad}"
+            );
+            let body = String::from_utf8(with.to_vec())
+                .unwrap()
+                .replace(r#""serial_hex":"0a""#, &format!(r#""serial_hex":"{bad}""#));
+            assert!(DeviceRow::decode(body.as_bytes(), 5).is_err(), "{bad}");
+        }
+        // Not in the schema 1 form.
+        assert!(matches!(
+            DeviceRow::with_grace(&record, Some(&grace("0a")))
+                .unwrap()
+                .encode(1),
+            Err(DbError::Encode(_))
+        ));
+    }
+
+    #[test]
     fn device_records_have_the_form_of_their_schema() {
         let at = OffsetDateTime::UNIX_EPOCH;
         let record = |fingerprint: Option<&str>| DeviceRecord {
@@ -1843,6 +2556,12 @@ mod tests {
             network: NetworkSettings::default(),
             exec_profiles: ExecProfiles::new(),
             history: None,
+            cert_grace: Default::default(),
+            last_seen: Default::default(),
+            retention: Default::default(),
+            key_change: Default::default(),
+            ai: Default::default(),
+            orch: Default::default(),
         };
         for v in [2, 3, 4, 5] {
             let rows = state(Some(fp)).rows(v).unwrap();
@@ -1897,6 +2616,12 @@ mod tests {
             network: NetworkSettings::default(),
             exec_profiles: ExecProfiles::new(),
             history: None,
+            cert_grace: Default::default(),
+            last_seen: Default::default(),
+            retention: Default::default(),
+            key_change: Default::default(),
+            ai: Default::default(),
+            orch: Default::default(),
         }
     }
 
@@ -1911,6 +2636,7 @@ mod tests {
             acl: BTreeMap::new(),
             cwd_index: None,
             cwd_canonical: None,
+            group_id: None,
         }
     }
 
@@ -2020,6 +2746,7 @@ mod tests {
             registered_logs: vec![],
             db_tls: None,
             db_channel_binding: None,
+            sensitive_columns: None,
             dialect: None,
             enabled: true,
             digest: [0; 32],
@@ -2035,6 +2762,385 @@ mod tests {
         let rows = state.rows(5).unwrap();
         assert!(matches!(
             State::from_rows(rows, 5),
+            Err(DbError::Corrupt(_))
+        ));
+    }
+
+    /// A state with the AI group, a lane, an agent profile with a custom icon, one participant
+    /// and the root folder.
+    fn ai_group_state() -> State {
+        use crate::ai_group::{AiSettings, ParticipantRecord};
+        let mut s = base_state();
+        let icon = AgentIconRecord::new(crate::ai_group::tests::png(64, 64, 100)).unwrap();
+        let profile = ExecProfileRecord {
+            handle: Some("codex".into()),
+            icon: Some(format!("custom:{}", icon.sha256)),
+            ..crate::exec_profiles::tests::exec_profile("exec-1")
+        };
+        s.exec_profiles.insert("exec-1".into(), profile);
+        s.ai.icons.insert(icon.row_id(), icon);
+        s.rooms.rooms.insert(
+            "room-g".into(),
+            RoomRecord {
+                profile_id: String::new(),
+                kind: crate::rooms::ROOM_KIND_AI_GROUP.into(),
+                strict: false,
+                ..ssh_room("room-g")
+            },
+        );
+        s.rooms.rooms.insert(
+            "lane-1".into(),
+            RoomRecord {
+                group_id: Some("room-g".into()),
+                ..ai_room("lane-1")
+            },
+        );
+        let p = ParticipantRecord {
+            group_id: "room-g".into(),
+            profile_id: "exec-1".into(),
+            invited_by: "dev-a".into(),
+            invited_at: 1,
+            enabled: true,
+            manual_limited: None,
+        };
+        s.ai.participants.insert(p.row_id(), p);
+        s.ai.settings = Some(AiSettings {
+            root_canonical: r"D:\agents".into(),
+            root_file_id: crate::exec_profiles::FileIdRecord::Unix { dev: 1, ino: 2 },
+            revision: 3,
+        });
+        s
+    }
+
+    /// The AI group records exist only from schema 5 on, round-trip there, and a store that
+    /// breaks a rule across them (a lane or participant without its group, a second group, a
+    /// missing icon, a malformed row) is damage, never a guess. Absent, they are simply empty.
+    #[test]
+    fn ai_group_records_round_trip_and_their_rules_hold_at_load() {
+        let empty = base_state();
+        let rows = empty.rows(5).unwrap();
+        assert!(!rows.keys().any(
+            |(t, k)| matches!(t, Table::AiParticipant | Table::AgentIcon)
+                || (*t == Table::State && k == AI_SETTINGS_ROW)
+        ));
+        assert_eq!(State::from_rows(rows, 5).unwrap(), empty, "absent: empty");
+
+        let s = ai_group_state();
+        assert!(matches!(s.rows(4), Err(DbError::Encode(_))));
+        let rows = s.rows(5).unwrap();
+        assert_eq!(State::from_rows(rows, 5).unwrap(), s);
+
+        let damaged = |f: &dyn Fn(&mut PlainRows)| {
+            let mut rows = s.rows(5).unwrap();
+            f(&mut rows);
+            State::from_rows(rows, 5)
+        };
+        #[allow(clippy::type_complexity)]
+        let corrupt_cases: [(&str, Box<dyn Fn(&mut PlainRows)>); 8] = [
+            (
+                "participant removed, its lane left",
+                Box::new(|r: &mut PlainRows| {
+                    drop(r.remove(&(Table::AiParticipant, "room-g:exec-1".into())))
+                }),
+            ),
+            (
+                "lane names no execution profile",
+                Box::new(|r: &mut PlainRows| {
+                    let k = (Table::Room, "lane-1".to_string());
+                    let b = String::from_utf8(r[&k].to_vec())
+                        .unwrap()
+                        .replace(r#""exec-1""#, r#""exec-9""#);
+                    r.insert(k, Zeroizing::new(b.into_bytes()));
+                }),
+            ),
+            (
+                "group removed, lane left",
+                Box::new(|r: &mut PlainRows| drop(r.remove(&(Table::Room, "room-g".into())))),
+            ),
+            (
+                "second group",
+                Box::new(|r: &mut PlainRows| {
+                    let g = r[&(Table::Room, "room-g".into())].clone();
+                    let g = String::from_utf8(g.to_vec())
+                        .unwrap()
+                        .replace("room-g", "room-h");
+                    r.insert(
+                        (Table::Room, "room-h".into()),
+                        Zeroizing::new(g.into_bytes()),
+                    );
+                }),
+            ),
+            (
+                "icon removed",
+                Box::new(|r: &mut PlainRows| {
+                    let k = r
+                        .keys()
+                        .find(|(t, _)| *t == Table::AgentIcon)
+                        .unwrap()
+                        .clone();
+                    r.remove(&k);
+                }),
+            ),
+            (
+                "participant under another id",
+                Box::new(|r: &mut PlainRows| {
+                    let b = r
+                        .remove(&(Table::AiParticipant, "room-g:exec-1".into()))
+                        .unwrap();
+                    r.insert((Table::AiParticipant, "room-g:exec-2".into()), b);
+                }),
+            ),
+            (
+                "settings revision 0",
+                Box::new(|r: &mut PlainRows| {
+                    let k = (Table::State, AI_SETTINGS_ROW.to_string());
+                    let b = String::from_utf8(r[&k].to_vec())
+                        .unwrap()
+                        .replace(r#""revision":3"#, r#""revision":0"#);
+                    r.insert(k, Zeroizing::new(b.into_bytes()));
+                }),
+            ),
+            (
+                "profile of a participant without handle",
+                Box::new(|r: &mut PlainRows| {
+                    let k = (Table::ExecProfile, "exec-1".to_string());
+                    let b = String::from_utf8(r[&k].to_vec())
+                        .unwrap()
+                        .replace(r#""handle":"codex","#, "");
+                    r.insert(k, Zeroizing::new(b.into_bytes()));
+                }),
+            ),
+        ];
+        for (what, f) in corrupt_cases {
+            assert!(matches!(damaged(&*f), Err(DbError::Corrupt(_))), "{what}");
+        }
+        // Without the participant and its lane (removed with their rows) it is still a valid
+        // store.
+        let mut alone = s.clone();
+        alone.ai.participants.clear();
+        alone.rooms.rooms.remove("lane-1");
+        let rows = damaged(&|r: &mut PlainRows| {
+            drop(r.remove(&(Table::AiParticipant, "room-g:exec-1".into())));
+            drop(r.remove(&(Table::Room, "lane-1".into())));
+        });
+        assert_eq!(rows.unwrap(), alone);
+    }
+
+    /// A state with one of every orchestration record: a draft and an active (fired) schedule,
+    /// a standing approval, an MCP registration, a verified version, feature switches and the
+    /// MCP port.
+    fn orch_state() -> State {
+        use crate::orchestration::{self as o, tests as t};
+        let mut s = base_state();
+        s.exec_profiles.insert(
+            "exec-1".into(),
+            crate::exec_profiles::tests::exec_profile("exec-1"),
+        );
+        let mut schedules = o::Schedules::new();
+        o::create_schedule(&mut schedules, t::draft("sch-d"), t::T0).unwrap();
+        let other = o::ScheduleRecord {
+            draft_owner: Some("run-2".into()),
+            ..t::draft("sch-a")
+        };
+        o::create_schedule(&mut schedules, other, t::T0).unwrap();
+        o::apply_schedule(
+            &mut schedules,
+            "sch-a",
+            o::ScheduleState::Draft,
+            t::approve(t::T0 + 10),
+            t::T0,
+        )
+        .unwrap();
+        o::advance_cursor(
+            &mut schedules,
+            "sch-a",
+            None,
+            "k1",
+            t::T0 + 10,
+            Some(t::T0 + 20),
+        )
+        .unwrap();
+        s.orch.schedules = schedules;
+        s.orch.standing.insert("sa-1".into(), t::standing("sa-1"));
+        s.orch
+            .registrations
+            .insert("exec-1".into(), t::registration("exec-1"));
+        let v = o::CliVerifiedVersionRecord {
+            adapter: "codex".into(),
+            version: "0.46.0".into(),
+            marked_at_ms: t::T0,
+        };
+        s.orch.verified.insert(v.row_id(), v);
+        s.orch.features = Some(o::AiFeatures {
+            owner_toggles: [("scheduler".to_string(), true)].into(),
+            revision: 2,
+        });
+        s.orch.mcp = Some(o::McpSettings {
+            port: 47_831,
+            revision: 1,
+        });
+        s
+    }
+
+    /// The orchestration records are absent in a new store, round-trip in schema 5, and a store
+    /// with a malformed one, one under another id, or one that breaks a rule across records is
+    /// damage, never a guess. Tampering with a sealed row is covered by the store tests.
+    #[test]
+    fn orchestration_records_round_trip_and_their_rules_hold_at_load() {
+        use crate::orchestration::tests::T0;
+        let empty = base_state();
+        let rows = empty.rows(5).unwrap();
+        assert!(!rows.keys().any(|(t, k)| {
+            matches!(
+                t,
+                Table::Schedule
+                    | Table::StandingApproval
+                    | Table::McpRegistration
+                    | Table::CliVerifiedVersion
+            ) || (*t == Table::State && (k == AI_FEATURES_ROW || k == MCP_SETTINGS_ROW))
+        }));
+
+        let s = orch_state();
+        assert!(matches!(s.rows(4), Err(DbError::Encode(_))));
+        let rows = s.rows(5).unwrap();
+        assert_eq!(
+            rows.keys().filter(|(t, _)| *t == Table::Schedule).count(),
+            2
+        );
+        assert_eq!(State::from_rows(rows, 5).unwrap(), s);
+
+        let damaged = |f: &dyn Fn(&mut PlainRows)| {
+            let mut rows = s.rows(5).unwrap();
+            f(&mut rows);
+            State::from_rows(rows, 5)
+        };
+        fn edit(r: &mut PlainRows, k: (Table, &str), from: &str, to: &str) {
+            let k = (k.0, k.1.to_string());
+            let b = String::from_utf8(r[&k].to_vec()).unwrap();
+            assert!(b.contains(from), "{from} in {b}");
+            r.insert(k, Zeroizing::new(b.replacen(from, to, 1).into_bytes()));
+        }
+        let too_late = format!(r#""expiresAtMs":{}"#, T0 + 31 * 86_400_000);
+        let expires = format!(r#""expiresAtMs":{}"#, T0 + 86_400_000);
+        #[allow(clippy::type_complexity)]
+        let corrupt_cases: Vec<(&str, Box<dyn Fn(&mut PlainRows)>)> = vec![
+            (
+                "schedule under another id",
+                Box::new(|r: &mut PlainRows| {
+                    let b = r.remove(&(Table::Schedule, "sch-a".into())).unwrap();
+                    r.insert((Table::Schedule, "sch-b".into()), b);
+                }),
+            ),
+            (
+                "schedule with an unknown field",
+                Box::new(|r: &mut PlainRows| {
+                    edit(r, (Table::Schedule, "sch-a"), "{", r#"{"x":1,"#)
+                }),
+            ),
+            (
+                "schedule of an unknown profile",
+                Box::new(|r: &mut PlainRows| {
+                    edit(
+                        r,
+                        (Table::Schedule, "sch-a"),
+                        r#""agentProfileId":"exec-1""#,
+                        r#""agentProfileId":"exec-9""#,
+                    )
+                }),
+            ),
+            (
+                "schedule with a 60 s interval",
+                Box::new(|r: &mut PlainRows| {
+                    edit(
+                        r,
+                        (Table::Schedule, "sch-a"),
+                        r#""intentJson":"{\"kind\":\"daily\",\"localTime\":\"03:00\"}""#,
+                        r#""intentJson":"{\"kind\":\"interval\",\"everySec\":60}""#,
+                    )
+                }),
+            ),
+            (
+                "active schedule without a next fire time",
+                Box::new(|r: &mut PlainRows| {
+                    edit(
+                        r,
+                        (Table::Schedule, "sch-a"),
+                        &format!(r#""nextDueUtcMs":{}"#, T0 + 20),
+                        r#""nextDueUtcMs":null"#,
+                    )
+                }),
+            ),
+            (
+                "standing approval for more than 30 days",
+                Box::new(move |r: &mut PlainRows| {
+                    edit(r, (Table::StandingApproval, "sa-1"), &expires, &too_late)
+                }),
+            ),
+            (
+                "registration with a full path",
+                Box::new(|r: &mut PlainRows| {
+                    edit(
+                        r,
+                        (Table::McpRegistration, "exec-1"),
+                        "~/.codex/config.toml",
+                        "/home/me/.codex/config.toml",
+                    )
+                }),
+            ),
+            (
+                "verified version under another id",
+                Box::new(|r: &mut PlainRows| {
+                    let b = r
+                        .remove(&(Table::CliVerifiedVersion, "codex@0.46.0".into()))
+                        .unwrap();
+                    r.insert((Table::CliVerifiedVersion, "codex@0.47.0".into()), b);
+                }),
+            ),
+            (
+                "unknown feature name",
+                Box::new(|r: &mut PlainRows| {
+                    edit(
+                        r,
+                        (Table::State, AI_FEATURES_ROW),
+                        r#""scheduler""#,
+                        r#""rm_rf""#,
+                    )
+                }),
+            ),
+            (
+                "feature stored as off",
+                Box::new(|r: &mut PlainRows| {
+                    edit(
+                        r,
+                        (Table::State, AI_FEATURES_ROW),
+                        r#""scheduler":true"#,
+                        r#""scheduler":false"#,
+                    )
+                }),
+            ),
+            (
+                "MCP port 0",
+                Box::new(|r: &mut PlainRows| {
+                    edit(
+                        r,
+                        (Table::State, MCP_SETTINGS_ROW),
+                        r#""port":47831"#,
+                        r#""port":0"#,
+                    )
+                }),
+            ),
+        ];
+        for (what, f) in corrupt_cases {
+            assert!(matches!(damaged(&*f), Err(DbError::Corrupt(_))), "{what}");
+        }
+        // A rule across records: four open drafts of one run.
+        let mut many = orch_state();
+        for i in 0..3 {
+            let d = crate::orchestration::tests::draft(&format!("sch-m{i}"));
+            many.orch.schedules.insert(d.row_id(), d);
+        }
+        assert!(matches!(
+            State::from_rows(many.rows(5).unwrap(), 5),
             Err(DbError::Corrupt(_))
         ));
     }
@@ -2147,6 +3253,33 @@ mod tests {
             (AuditEvent::LeaseTakeover, "lease_takeover"),
             (AuditEvent::AiApproval, "ai_approval"),
             (AuditEvent::HistoryOrphanCleared, "history_orphan_cleared"),
+            (AuditEvent::DeviceCertRenewed, "device_cert_renewed"),
+            (AuditEvent::ConnectionRefused, "connection_refused"),
+            (AuditEvent::HistoryCleared, "history_cleared"),
+            (AuditEvent::CliSessionsEnded, "cli_sessions_ended"),
+            (AuditEvent::ServerCertRenewed, "server_cert_renewed"),
+            (AuditEvent::ServerKeyPrepared, "server_key_prepared"),
+            (AuditEvent::ServerKeyCancelled, "server_key_cancelled"),
+            (AuditEvent::ServerKeyReplaced, "server_key_replaced"),
+            (AuditEvent::DeviceCaReplaced, "device_ca_replaced"),
+            (AuditEvent::RetentionPruned, "retention_pruned"),
+            (
+                AuditEvent::AiGroupParticipantChanged,
+                "ai_group_participant_changed",
+            ),
+            (AuditEvent::AiSettingsChanged, "ai_settings_changed"),
+            (AuditEvent::McpFeatureChanged, "mcp_feature_changed"),
+            (AuditEvent::McpSettingsChanged, "mcp_settings_changed"),
+            (AuditEvent::CliVerifiedChanged, "cli_verified_changed"),
+            (
+                AuditEvent::McpRegistrationChanged,
+                "mcp_registration_changed",
+            ),
+            (
+                AuditEvent::McpStaticTokenChanged,
+                "mcp_static_token_changed",
+            ),
+            (AuditEvent::ScheduleChanged, "schedule_changed"),
         ];
         for (event, name) in names {
             assert_eq!(

@@ -76,14 +76,26 @@ use crate::rooms::ai::{
 };
 
 mod approve;
+mod group;
 mod seq;
 
 #[cfg(test)]
 pub(crate) use approve::SIGN_FAILURES_MAX;
 
+pub(crate) use group::OrchStartup;
 pub(crate) use seq::AiStream;
+pub(crate) use seq::ClearOutcome;
 pub(crate) use seq::Times;
 use seq::{Book, SeqIn, SeqState};
+
+/// Why the PC's `historyClear` did not start (see `Live::pc_history_clear`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PcClearRefused {
+    /// No such stored AI room (or AI rooms are off).
+    NotFound,
+    /// Its process runs: stop it first.
+    Running,
+}
 
 /// The capability that `hello` announces once AI rooms are enabled (PROTOCOL §11.1).
 pub(crate) const AI_CAPABILITY: &str = "ai.v1";
@@ -136,6 +148,8 @@ pub(crate) struct AiLive {
     /// Invalid signatures per `(request, device)` (that device gets no more challenges for the
     /// request at `approve::SIGN_FAILURES_MAX`).
     sign_failures: Mutex<std::collections::HashMap<(String, String), u32>>,
+    /// The AI talk group (PROTOCOL §12, `group.rs`); not wired without the backend's store.
+    group: group::GroupLive,
 }
 
 /// A room that is being created has no record and no ACL (its creator only).
@@ -144,6 +158,22 @@ fn is_creating(phase: Option<Phase>) -> bool {
         phase,
         Some(Phase::Validating | Phase::Starting | Phase::AwaitingReady)
     )
+}
+
+/// One AI room as the PC's activity view shows it (J3, B5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AiActivity {
+    pub(crate) room_id: String,
+    pub(crate) name: String,
+    pub(crate) profile_id: String,
+    /// `None`: the profile is gone.
+    pub(crate) profile_name: Option<String>,
+    pub(crate) creator: String,
+    pub(crate) phase: Phase,
+    /// Unix ms; `None`: not known yet.
+    pub(crate) since_ms: Option<u64>,
+    pub(crate) pending_approvals: usize,
+    pub(crate) lease_holder: Option<String>,
 }
 
 /// What `room.state` shows besides the room's own state.
@@ -285,6 +315,7 @@ impl Live {
             approvals: bridge_security::approval::ApprovalEngine::new(),
             signs: Mutex::new(std::collections::HashMap::new()),
             sign_failures: Mutex::new(std::collections::HashMap::new()),
+            group: group::GroupLive::default(),
         });
         if self.ai.set(ai.clone()).is_err() {
             return false;
@@ -297,6 +328,8 @@ impl Live {
         }
         ai.rooms.sync_emergency(|| self.backend.emergency_locked());
         ai.find_orphans(self).await;
+        // The AI talk group, when the backend gives its store (`ai.group.v1`).
+        ai.wire_group(self).await;
         true
     }
 
@@ -361,10 +394,8 @@ impl Live {
         let Some(g) = self.rooms.lock() else {
             return Some(error(RoomError::Internal.code(), c));
         };
-        let ev = wire::ExecProfileListResult::from_registry(
-            g.exec.registry(),
-            rec.has(perm::ROOM_APPROVE),
-        );
+        // The extended digests (G5): the ones the challenges bind.
+        let ev = g.exec.phone_list(rec.has(perm::ROOM_APPROVE));
         drop(g);
         Some(super::event(&ev, None, c).unwrap_or_else(|| error(RoomError::Internal.code(), c)))
     }
@@ -372,8 +403,15 @@ impl Live {
     /// `hello.capabilities`: the room protocol's, and `ai.v1` once AI rooms are on.
     pub(crate) fn capabilities(&self) -> Vec<&'static str> {
         let mut caps = wire::CAPABILITIES.to_vec();
-        if self.ai.get().is_some() {
+        if let Some(ai) = self.ai.get() {
             caps.push(AI_CAPABILITY);
+            // Only when the group is wired: the backend gives its store (PROTOCOL §12.1).
+            if ai.group_wired() {
+                caps.push(group::GROUP_CAPABILITY);
+                // `ai.orch.v1` / `ai.sched.v1` only while the orchestrator / scheduler exists and
+                // its gates are in effect (PROTOCOL §13; none in this build).
+                caps.extend(ai.orch_capabilities());
+            }
         }
         caps
     }
@@ -624,10 +662,12 @@ impl AiLive {
 
     /// Drops what was deleted; returns the stored rooms to bring back (marked as restoring).
     fn missing(self: &Arc<Self>, live: &Arc<Live>) -> Vec<AiRoomRecord> {
+        let group: Option<String>;
         let entries: Vec<AiRoomRecord> = {
             let Some(g) = live.rooms.lock() else {
                 return Vec::new();
             };
+            group = g.ai_group().map(|e| e.record.room_id.clone());
             g.ai_rooms
                 .values()
                 .map(|e| AiRoomRecord {
@@ -639,7 +679,13 @@ impl AiLive {
                 })
                 .collect()
         };
-        let now: BTreeSet<&str> = entries.iter().map(|r| r.room_id.as_str()).collect();
+        let mut now: BTreeSet<&str> = entries.iter().map(|r| r.room_id.as_str()).collect();
+        // The AI talk group has no process, but its history is the group's conversation: it is
+        // "stored" while its record is (and cleared once it is gone, below).
+        if let Some(gid) = &group {
+            now.insert(gid);
+            self.stored().insert(gid.clone());
+        }
         let gone: Vec<String> = self
             .stored()
             .iter()
@@ -677,6 +723,12 @@ impl AiLive {
         self.runtime.spawn(async move {
             while let Some(ev) = events.recv().await {
                 let _busy = seq::Busy::new(&pumping);
+                // An AI talk group lane's activity estimate sees every event, in order.
+                if let Some(live) = weak.upgrade()
+                    && let Some(ai) = live.ai.get().cloned()
+                {
+                    ai.group_observe(&live, &ev);
+                }
                 if seq::is_droppable(&ev) {
                     let Some(live) = weak.upgrade() else {
                         return;
@@ -731,13 +783,20 @@ impl AiLive {
             let Some(g) = live.rooms.lock() else {
                 return Vec::new();
             };
-            match g.ai_rooms.get(room) {
-                Some(e) => e
-                    .acl
-                    .grants()
-                    .filter(|(_, p)| p.contains(&RoomPermission::View))
-                    .map(|(d, _)| d.to_owned())
-                    .collect(),
+            // A lane's viewers are its group's, read now (SEC-TALK-04); a lane without its
+            // group: nobody.
+            let known = g.ai_rooms.contains_key(room)
+                || g.ai_group().is_some_and(|e| e.record.room_id == room);
+            match known.then_some(()) {
+                Some(()) => g
+                    .ai_acl(room)
+                    .map(|acl| {
+                        acl.grants()
+                            .filter(|(_, p)| p.contains(&RoomPermission::View))
+                            .map(|(d, _)| d.to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 None if self.stored().contains(room) => Vec::new(),
                 None if is_creating(phase) => vec![creator.to_owned()],
                 None => Vec::new(),
@@ -756,7 +815,10 @@ impl AiLive {
             return false;
         };
         match g.ai_rooms.get(h.room_id()) {
-            Some(e) => e.acl.allows(device, perm),
+            // A lane: the group's ACL, read now (never a copy; SEC-TALK-04).
+            Some(_) => g
+                .ai_acl(h.room_id())
+                .is_some_and(|acl| acl.allows(device, perm)),
             None if self.stored().contains(h.room_id()) => false,
             None => is_creating(phase) && h.created_by() == device,
         }
@@ -990,7 +1052,28 @@ impl AiLive {
         }
     }
 
+    /// One room command's answer. An answer about an AI talk group lane (`room.ready`,
+    /// `message.key`, `interaction.input`, lease, … on the lane id) names its group and agent,
+    /// like every lane frame (PROTOCOL §12.3).
     fn command(
+        &self,
+        live: &Arc<Live>,
+        rec: &DeviceRecord,
+        raw: &[u8],
+        cmd: ClientCommand,
+        envelope_room: Option<&str>,
+        crid: &str,
+    ) -> ServerEvent {
+        let mut ev = self.command_inner(live, rec, raw, cmd, envelope_room, crid);
+        if let Some(room) = ev.room_id.clone()
+            && ev.payload.get("roomId").and_then(Value::as_str) == Some(room.as_str())
+        {
+            self.tag_lane_payload(live, &room, &mut ev.payload);
+        }
+        ev
+    }
+
+    fn command_inner(
         &self,
         live: &Arc<Live>,
         rec: &DeviceRecord,
@@ -1016,6 +1099,37 @@ impl AiLive {
         if !rec.has(perm::ROOM_WRITE) {
             return error(RoomError::PermDenied.code(), c);
         }
+        // The AI talk group's room: only `message.send` (routed by the server, PROTOCOL §12).
+        if self.is_group_room(live, &room) {
+            return match cmd {
+                ClientCommand::MessageSend(m) => self.group_message_send(live, rec, &room, m, crid),
+                ClientCommand::MessageKey(k) => {
+                    if !self.group_allows(live, device, RoomPermission::Exec) {
+                        return error(RoomError::PermDenied.code(), c);
+                    }
+                    self.group_key(live, device, &k, crid)
+                }
+                _ => error(RoomError::Invalid.code(), c),
+            };
+        }
+        // `agentId`/`project` name a group agent: only with the group's id.
+        if let ClientCommand::MessageKey(k) = &cmd
+            && (k.agent_id.is_some() || k.project.is_some())
+        {
+            return error(RoomError::Invalid.code(), c);
+        }
+        // A lane is driven through the group: no direct message, start, stop on its id (the
+        // agent's own prompts, keys, size and lease work, with the group's ACL).
+        if self.is_lane_room(live, &room)
+            && matches!(
+                cmd,
+                ClientCommand::MessageSend(_)
+                    | ClientCommand::RoomStart(_)
+                    | ClientCommand::RoomStop(_)
+            )
+        {
+            return error(RoomError::PermDenied.code(), c);
+        }
         let need = match &cmd {
             ClientCommand::RoomReady(_)
             | ClientCommand::RoomStart(_)
@@ -1038,7 +1152,14 @@ impl AiLive {
             ClientCommand::RoomResize(r) => h.resize(device, r.rows, r.cols),
             ClientCommand::RoomReady(r) => h.confirm_ready_session(r.generation, &r.session_id),
             ClientCommand::RoomStop(_) => h.stop(),
-            ClientCommand::LeaseAcquire(l) => h.acquire_lease(device, l.takeover).map(|previous| {
+            // A group lane: an orchestrator run's (system) lease is never taken through the
+            // lane's id; the run is ended through the group.
+            ClientCommand::LeaseAcquire(l) => (if self.is_lane_room(live, &room) {
+                h.acquire_lease_keep_system(device, l.takeover)
+            } else {
+                h.acquire_lease(device, l.takeover)
+            })
+            .map(|previous| {
                 if let Some(p) = previous
                     && audit_ok(&room)
                     && audit_ok(&p)
@@ -1185,6 +1306,47 @@ impl AiLive {
         }
     }
 
+    /// Every AI room for the PC's activity view (J3, B5): ids, names, the phase and since when,
+    /// how many approval requests wait. Never a message, an output or a prompt's text.
+    pub(crate) fn activity(&self, live: &Live) -> Vec<AiActivity> {
+        let pending = self.approvals.pending_by_room(OffsetDateTime::now_utc());
+        let handles = self.rooms.handles();
+        let names: BTreeMap<String, String> = match live.rooms.lock() {
+            Some(g) => handles
+                .iter()
+                .filter_map(|h| {
+                    g.exec
+                        .registry()
+                        .get(h.profile_id())
+                        .map(|p| (h.profile_id().to_owned(), p.spec().name.clone()))
+                })
+                .collect(),
+            None => BTreeMap::new(),
+        };
+        handles
+            .iter()
+            .map(|h| {
+                let (phase, since_ms) = h.phase_since();
+                AiActivity {
+                    room_id: h.room_id().to_owned(),
+                    name: h.name().to_owned(),
+                    profile_id: h.profile_id().to_owned(),
+                    profile_name: names.get(h.profile_id()).cloned(),
+                    creator: h.created_by().to_owned(),
+                    phase,
+                    since_ms,
+                    pending_approvals: pending.get(h.room_id()).copied().unwrap_or(0),
+                    lease_holder: h.lease_holder(),
+                }
+            })
+            .collect()
+    }
+
+    /// The PC owner ends every AI CLI process (J4). See `AiRooms::end_all`.
+    pub(crate) fn end_all(&self) -> usize {
+        self.rooms.end_all()
+    }
+
     /// `room.list` entries: stored rooms with ACL `view`, and rooms `device` is creating.
     pub(crate) fn list(&self, live: &Live, device: &str) -> Vec<Value> {
         // Phases first (see `viewers`), then one look at the rooms and the table of stored ids.
@@ -1204,6 +1366,9 @@ impl AiLive {
             handles
                 .into_iter()
                 .filter(|(h, phase)| match g.ai_rooms.get(h.room_id()) {
+                    // Lanes are never listed: the phone sees them only through the group
+                    // (`participant.state.laneId`, lane events; T70).
+                    Some(e) if e.record.group_id.is_some() => false,
                     Some(e) => e.acl.allows(device, RoomPermission::View),
                     None if self.stored().contains(h.room_id()) => false,
                     None => is_creating(Some(*phase)) && h.created_by() == device,
@@ -1211,10 +1376,13 @@ impl AiLive {
                 .map(|(h, _)| h)
                 .collect()
         };
-        shown
+        let mut out: Vec<Value> = shown
             .iter()
             .map(|h| self.state_now(live, h, device))
-            .collect()
+            .collect();
+        // The AI talk group (kind `ai_group`), with its participants, for a device with `view`.
+        out.extend(self.group_list_entry(live, device));
+        out
     }
 }
 

@@ -110,6 +110,14 @@ class RoomHeader extends StatelessWidget {
                   tone: prod ? Tone.danger : Tone.neutral,
                   solid: prod,
                 ),
+                // DB 방: 프로필이 읽기 전용인가 (L9). 쓰기 가능이면 눈에 띄게.
+                if (!isSsh && r.info.readOnly != null)
+                  Tag(
+                    r.info.readOnly! ? '읽기 전용' : '쓰기 가능',
+                    key: const ValueKey('header-readonly'),
+                    icon: r.info.readOnly! ? Icons.lock_outline : Icons.edit_outlined,
+                    tone: r.info.readOnly! ? Tone.neutral : Tone.warn,
+                  ),
                 Semantics(
                   label: '계정과 호스트',
                   child: PlainRemoteText(

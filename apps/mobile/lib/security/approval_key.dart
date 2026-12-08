@@ -90,6 +90,7 @@ class NativeApprovalKeyStore implements ApprovalKeyStore {
     'profileDigest': f.profileDigest,
     'cwd': f.cwd,
     'keyId': f.keyId,
+    'keyFingerprint': f.keyFingerprint,
     'hostKey': f.hostKey,
     'text': f.text,
     'textDigest': f.textDigest,

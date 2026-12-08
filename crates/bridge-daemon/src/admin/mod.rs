@@ -23,10 +23,15 @@
 //! here locks, unlocks or restarts anything because of the channel's health (A21).
 
 mod accept;
+mod ai;
 mod config;
 mod health;
 mod limit;
 mod map;
+// P3g2: CLI MCP registration; `pub(crate)` so `bridge.rs` can build its `McpRegEnv`.
+pub(crate) mod mcp_reg;
+// P4e: the AI talk group's schedules on the PC (PROTOCOL §13.6 "admin side").
+mod schedule;
 mod session;
 mod table;
 

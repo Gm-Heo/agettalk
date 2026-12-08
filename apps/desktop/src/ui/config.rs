@@ -8,19 +8,24 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use admin_view::actions::UserAction;
-use admin_view::config::{ConfigScreen, ConfigTarget, Listed, NetworkForm};
+use admin_view::ai_group::{AgentForm, IconShown, ModelForm, PathInput, icon_shown};
+use admin_view::config::{ConfigList, ConfigScreen, ConfigTarget, Listed, NetworkForm};
+use admin_view::convert::ChangeOutcome;
 use admin_view::exec_profile::{ExecForm, ExecLabelsForm};
+use admin_view::mcp::ModelListForm;
 use admin_view::profile_form::{ProfileForm, TlsChoice};
 use admin_view::text;
 use bridge_admin::proto::{
-    ApprovalKeyStatus, AuthMethod, DbChannelBinding, DbDialect, EnvLabel, ExecDetectors,
-    ExecReadiness, ExecState, NetworkSpec, ProfileKind, SshKeyId,
+    AgentIconRef, AiAdapterKind, AiCwdPolicy, AiModelCatalog, AiParticipantView, ApprovalKeyStatus,
+    AuthMethod, BackupSummaryView, ConfigDone, DbChannelBinding, DbDialect, EnvLabel,
+    ExecDetectors, ExecReadiness, ExecState, McpAdapter, NetworkSpec, OkResult, ProfileKind,
+    RetentionSpec, SshKeyId,
 };
 use eframe::egui::{ComboBox, RichText, TextEdit, Ui};
 
-use super::{Frame, Probe, UiAction, earlier_results, result_lines, theme};
+use super::{Frame, Probe, UiAction, agent_icon, earlier_results, result_lines, theme};
 use crate::model::{ActionKind, Model};
-use crate::worker::control::ChangeReport;
+use crate::worker::control::{ActionId, ChangeReport};
 
 /// The profile form and the key import fields, kept across frames. No secret is ever in here:
 /// there is no field for a password or a passphrase.
@@ -47,11 +52,49 @@ pub struct ConfigUi {
     /// (`Model::exec_labels_saved`).
     pub exec_labels: Option<ExecLabelsForm>,
     pub exec_labels_saved_seen: u64,
+    /// The key whose replacement file is being typed (L4), and the path.
+    pub replace_key: Option<SshKeyId>,
+    pub replace_path: String,
+    /// The retention fields (days, empty for the built-in limit) and the saved periods they
+    /// were filled from (filled again when those differ).
+    pub retention_history: String,
+    pub retention_audit: String,
+    pub retention_seen: Option<RetentionSpec>,
+    /// The start at sign-in (B1) as last read from the Run key; `None`: not read yet.
+    pub autostart: Option<Result<crate::autostart::AutoStart, String>>,
+    /// The backup screen's file path (L5). The passphrase is never here: it is typed in the
+    /// dialog's masked field and wiped with it.
+    pub backup_path: String,
+    /// The path that the newest "파일 검사" was sent for, until its answer is seen.
+    pub backup_asked: Option<String>,
+    /// The newest change record of the profile screen's kind that was looked at for a backup
+    /// answer (so that one answer is taken once).
+    pub backup_seen: Option<ActionId>,
+    /// What the last inspected file held (its counts and SHA-256) and the path it was read
+    /// from: the restore is for exactly this.
+    pub backup_inspected: Option<(String, BackupSummaryView)>,
+    /// The AI chat screen's new root folder, as typed. Emptied once a root change is saved
+    /// (`Model::ai_root_saved`).
+    pub ai_root_path: String,
+    pub ai_root_saved_seen: u64,
+    /// The agent forms of the AI CLI profile screen (one of each at a time). They close once an
+    /// agent change is saved (`Model::ai_agent_saved`).
+    pub ai_agent: Option<AgentForm>,
+    pub ai_model: Option<ModelForm>,
+    /// A PNG icon's path as typed. Never printed (`PathInput`), emptied when the form goes.
+    pub ai_icon_path: PathInput,
+    pub ai_agent_saved_seen: u64,
+    /// The "MCP 연결과 모델 목록" step of one agent. Closes with the other agent forms.
+    pub ai_model_list: Option<ModelListForm>,
+    /// The MCP screen's port field, and the verified-version fields (`None`: the first CLI).
+    pub mcp_port: String,
+    pub mcp_adapter: Option<McpAdapter>,
+    pub mcp_version: String,
 }
 
 /// Whether the owner may open a change's dialog on `screen` now: not while another dialog is
 /// open, and not while the screen's last change is in flight or unconfirmed.
-fn can_change(model: &Model, now: Instant, screen: ConfigScreen) -> bool {
+pub(super) fn can_change(model: &Model, now: Instant, screen: ConfigScreen) -> bool {
     model.vm.allowed(UserAction::ConfigChange, now)
         && model.vm.dialog().is_none()
         && !model.config_busy(screen)
@@ -59,12 +102,18 @@ fn can_change(model: &Model, now: Instant, screen: ConfigScreen) -> bool {
 
 /// Whether the rows of `list` were read from the run of the newest state. Rows of another run
 /// are drawn greyed out, and no dialog opens for them (the view-model refuses it too).
-fn same_run<T>(model: &Model, list: &Listed<T>) -> bool {
+pub(super) fn same_run<T>(model: &Model, list: &Listed<T>) -> bool {
     list.instance.is_some() && list.instance == model.vm.last_state().map(|l| l.instance_id)
 }
 
 /// The notes above a list's rows: another run, the last change unsettled, the lock.
-fn notes(ui: &mut Ui, model: &Model, screen: ConfigScreen, fresh: bool, loosening: bool) {
+pub(super) fn notes(
+    ui: &mut Ui,
+    model: &Model,
+    screen: ConfigScreen,
+    fresh: bool,
+    loosening: bool,
+) {
     if !fresh {
         ui.label(theme::attention(ui, text::CONFIG_OTHER_RUN).strong());
     }
@@ -83,7 +132,7 @@ fn unix_now() -> Option<i64> {
 }
 
 /// The newest change of this screen and the earlier ones still kept.
-fn results(ui: &mut Ui, model: &Model, screen: ConfigScreen, frame: &mut Frame) {
+pub(super) fn results(ui: &mut Ui, model: &Model, screen: ConfigScreen, frame: &mut Frame) {
     let kind = ActionKind::Config(screen);
     let Some(record) = model.action(kind) else {
         return;
@@ -107,7 +156,7 @@ fn results(ui: &mut Ui, model: &Model, screen: ConfigScreen, frame: &mut Frame) 
 }
 
 /// The common head of a list: its problem, "읽는 중", the omitted count and "다시 읽기".
-fn list_head<T>(
+pub(super) fn list_head<T>(
     ui: &mut Ui,
     list: &Listed<T>,
     omitted: u32,
@@ -134,7 +183,7 @@ fn list_head<T>(
     ui.add_space(4.0);
 }
 
-fn open(frame: &mut Frame, target: ConfigTarget) {
+pub(super) fn open(frame: &mut Frame, target: ConfigTarget) {
     frame.act(UiAction::OpenConfig(Box::new(target)));
 }
 
@@ -452,6 +501,7 @@ pub fn exec_profiles(
         state.exec_labels_saved_seen = model.exec_labels_saved;
         state.exec_labels = None;
     }
+    // The agent area (handle, kind, icon, model) closes its forms in `ai_agents`.
     let screen = ConfigScreen::ExecProfiles;
     theme::caption(ui, text::EXEC_NOTE);
     ui.add_space(4.0);
@@ -554,6 +604,7 @@ pub fn exec_profiles(
             });
         }
     });
+    ai_agents(ui, state, model, now, frame);
 }
 
 /// The registration and edit form. Returns whether the owner closed it.
@@ -814,7 +865,48 @@ pub fn ssh_keys(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, 
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ui.label(RichText::new(text::ssh_key_line(key)).strong());
                 ui.weak(RichText::new(format!("ID {}", key.key_id.as_str())).monospace());
+                for line in text::key_impact_lines(key) {
+                    ui.weak(line);
+                }
                 ui.add_space(8.0);
+                // L4: a new file under the same ID. The dialog shows what it touches.
+                if state.replace_key.as_ref() == Some(&key.key_id) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("새 키 파일");
+                        ui.add(
+                            TextEdit::singleline(&mut state.replace_path)
+                                .hint_text("D:\\keys\\id_ed25519_new")
+                                .desired_width(320.0),
+                        );
+                    });
+                    let checked =
+                        ConfigTarget::key_replace(key, &state.replace_path, list.instance);
+                    if let (Err(problem), false) = (&checked, state.replace_path.is_empty()) {
+                        ui.label(theme::attention(ui, format!("▲ {problem}")));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                change && !locked && checked.is_ok(),
+                                theme::primary(ui, "바꾸기…"),
+                            )
+                            .clicked()
+                            && let Ok(target) = checked
+                        {
+                            open(frame, target);
+                        }
+                        if ui.add(theme::button("취소")).clicked() {
+                            state.replace_key = None;
+                            state.replace_path.clear();
+                        }
+                    });
+                } else if ui
+                    .add_enabled(change && !locked, theme::button("키 파일 바꾸기…"))
+                    .clicked()
+                {
+                    state.replace_key = Some(key.key_id.clone());
+                    state.replace_path.clear();
+                }
                 match ConfigTarget::key_remove(key, list.instance) {
                     Ok(target) => {
                         if ui
@@ -1000,6 +1092,200 @@ pub fn rooms(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
     });
 }
 
+// ------------------------------------------------------------------ activity, retention
+
+/// What runs and what was refused (J2, J3, B5), from the Bridge's memory: every AI room with its
+/// phase, since when and waiting approvals, and the refused connections. Ending every CLI (J4),
+/// clearing a room's history and the retention periods (H4) go through their dialogs.
+pub fn activity(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, frame: &mut Frame) {
+    theme::caption(ui, text::ACTIVITY_NOTE);
+    ui.add_space(4.0);
+    results(ui, model, ConfigScreen::Activity, frame);
+    let change = can_change(model, now, ConfigScreen::Activity);
+    let list = &model.config.activity;
+    list_head(
+        ui,
+        list,
+        list.page.as_ref().map_or(0, |a| a.ai_omitted),
+        ConfigScreen::Activity,
+        frame,
+    );
+    let fresh = same_run(model, list);
+    notes(
+        ui,
+        model,
+        ConfigScreen::Activity,
+        fresh || list.page.is_none(),
+        false,
+    );
+    if let Some(a) = &list.page {
+        ui.add_enabled_ui(fresh, |ui| {
+            theme::section(ui, "AI 방", |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if !a.ai_enabled {
+                    ui.weak(text::AI_OFF);
+                } else if a.ai_rooms.as_slice().is_empty() {
+                    ui.weak("AI 방이 없습니다.");
+                }
+                for room in a.ai_rooms.as_slice().iter() {
+                    theme::card(ui, |ui| {
+                        ui.label(RichText::new(text::ai_room_line(room)).strong());
+                        ui.weak(
+                            RichText::new(format!("방 ID {}", room.room_id.as_str())).monospace(),
+                        );
+                        match ConfigTarget::history_clear(room, list.instance) {
+                            Ok(target) => {
+                                if ui
+                                    .add_enabled(change, theme::danger(ui, "대화 기록 지우기…"))
+                                    .clicked()
+                                {
+                                    open(frame, target);
+                                }
+                            }
+                            Err(why) => {
+                                ui.add_enabled(false, theme::danger(ui, "대화 기록 지우기…"))
+                                    .on_disabled_hover_text(why);
+                            }
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                let running = a.ai_rooms.as_slice().iter().any(|r| r.phase.is_running());
+                if ui
+                    .add_enabled(
+                        change && running,
+                        theme::danger(ui, "실행 중인 AI CLI 모두 종료…"),
+                    )
+                    .clicked()
+                {
+                    open(frame, ConfigTarget::cli_end_all(a, list.instance));
+                }
+                ui.weak(
+                    "긴급 차단과는 다릅니다: 기기 접속은 그대로이고 방은 다시 시작할 수 있습니다.",
+                );
+            });
+            theme::section(ui, "거부된 연결", |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.weak(text::failure_totals_line(&a.failure_totals));
+                if a.failures.as_slice().is_empty() {
+                    ui.weak(text::NO_FAILURES);
+                }
+                for f in a.failures.as_slice().iter() {
+                    ui.label(text::failure_line(f));
+                }
+            });
+        });
+    }
+    retention(ui, state, model, now, frame);
+    autostart(ui, state);
+}
+
+/// The opt-in start at sign-in (B1): Windows only, this user only. The Run key is read when the
+/// screen is first drawn and after each change; nothing else writes it.
+#[cfg(windows)]
+fn autostart(ui: &mut Ui, state: &mut ConfigUi) {
+    use crate::autostart::{self, AUTOSTART_NOTES, AutoStart, RegistryRunKey};
+    let exe = crate::launch::bridge_exe();
+    theme::section(ui, "Windows 로그인 때 Bridge 시작", |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let Some(exe) = exe else {
+            ui.weak("이 GUI 옆에 agettalk-bridge.exe가 없어 설정할 수 없습니다.");
+            return;
+        };
+        let read = state.autostart.get_or_insert_with(|| {
+            autostart::state(&RegistryRunKey, &exe).map_err(|e| e.to_string())
+        });
+        let now = match read {
+            Ok(s) => s.clone(),
+            Err(e) => {
+                ui.label(theme::attention(
+                    ui,
+                    format!("▲ 자동 시작 설정을 읽지 못했습니다: {e}"),
+                ));
+                AutoStart::Off
+            }
+        };
+        if now == AutoStart::Other {
+            ui.label(theme::attention(
+                ui,
+                "▲ 다른 위치의 Bridge를 시작하는 자동 시작 값이 있습니다. 켜면 이 설치로 바꿉니다.",
+            ));
+        }
+        let mut on = now == AutoStart::On;
+        if ui
+            .checkbox(&mut on, "로그인하면 Bridge 시작(이 사용자만)")
+            .changed()
+        {
+            let result = autostart::set(&RegistryRunKey, &exe, on);
+            state.autostart = Some(match result {
+                Ok(()) => autostart::state(&RegistryRunKey, &exe).map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            });
+        }
+        for note in AUTOSTART_NOTES {
+            ui.weak(note);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn autostart(_ui: &mut Ui, _state: &mut ConfigUi) {}
+
+/// The retention periods (H4): days for the AI rooms' history and the audit log.
+fn retention(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, frame: &mut Frame) {
+    results(ui, model, ConfigScreen::Retention, frame);
+    let change = can_change(model, now, ConfigScreen::Retention);
+    let list = &model.config.retention;
+    if let Some(saved) = &list.page
+        && state.retention_seen.as_ref() != Some(saved)
+    {
+        state.retention_seen = Some(*saved);
+        state.retention_history = saved
+            .history_days
+            .map(|d| d.to_string())
+            .unwrap_or_default();
+        state.retention_audit = saved.audit_days.map(|d| d.to_string()).unwrap_or_default();
+    }
+    theme::section(ui, "보관 기간", |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        if let Some(problem) = &list.problem {
+            ui.label(theme::attention(ui, problem));
+        }
+        let Some(saved) = list.page else {
+            ui.weak(text::CONFIG_LOADING);
+            return;
+        };
+        ui.weak(format!("지금: {}", text::retention_summary(&saved)));
+        ui.weak(text::RETENTION_NOTE);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("대화 기록(일)");
+            ui.add(TextEdit::singleline(&mut state.retention_history).desired_width(60.0));
+            ui.label("감사 기록(일)");
+            ui.add(TextEdit::singleline(&mut state.retention_audit).desired_width(60.0));
+        });
+        let checked = ConfigTarget::retention_set(
+            &state.retention_history,
+            &state.retention_audit,
+            Some(&saved),
+            list.instance,
+        );
+        if let Err(problem) = &checked {
+            ui.label(theme::attention(ui, format!("▲ {problem}")));
+        }
+        let fresh = same_run(model, list);
+        if ui
+            .add_enabled(
+                change && fresh && checked.is_ok(),
+                theme::primary(ui, "저장…"),
+            )
+            .clicked()
+            && let Ok(target) = checked
+        {
+            open(frame, target);
+        }
+    });
+}
+
 // ------------------------------------------------------------------ network
 
 /// The network settings (gap audit P0 #1): server name, same-network access on one private
@@ -1023,11 +1309,21 @@ pub fn network(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, f
     let fresh = same_run(model, list);
     let unclear = model.network_unclear(list.instance);
     let lan_now = matches!(view.running, bridge_admin::proto::NetworkRunning::Lan(_));
+    let external_now = matches!(
+        view.running,
+        bridge_admin::proto::NetworkRunning::External(_)
+    );
     notes(ui, model, ConfigScreen::Network, fresh, true);
     theme::card(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         let running =
             text::network_running_line(&view.running, view.service_port, view.pairing_port);
+        // The connection address and TLS status (what phones pin), from the newest state.
+        let server = model.vm.status(now).server;
+        ui.weak(text::network_tls_line(
+            server.addr.as_deref(),
+            server.fingerprint.as_deref(),
+        ));
         if matches!(
             view.running,
             bridge_admin::proto::NetworkRunning::AddressMissing(_)
@@ -1107,7 +1403,45 @@ pub fn network(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, f
                     ui.label(theme::attention(ui, line).strong());
                 }
             }
+            ui.add_space(4.0);
+            // Internet access (owner decision 2026-12-08): off by default, its own words.
+            ui.checkbox(
+                &mut form.external_access,
+                "인터넷(공유기 밖)의 휴대폰 접속 받기",
+            );
+            theme::row(ui, "외부 주소", |ui| {
+                ui.add(
+                    TextEdit::singleline(&mut form.external_host)
+                        .hint_text("공인 IP나 DDNS 이름 (예: home.example.net)")
+                        .desired_width(240.0),
+                );
+            });
+            if form.external_access {
+                for line in text::EXTERNAL_WARNING {
+                    ui.label(theme::attention(ui, line));
+                }
+            } else if external_now {
+                for line in text::EXTERNAL_OFF_WARNING {
+                    ui.label(theme::attention(ui, line).strong());
+                }
+            }
             theme::caption(ui, text::NETWORK_FIREWALL_NOTE);
+            if cfg!(windows) {
+                if let Some(line) = &model.firewall_line {
+                    ui.label(line.as_str());
+                }
+                if model.firewall_busy {
+                    ui.weak(text::FIREWALL_RUNNING);
+                } else if ui
+                    .add_enabled(
+                        fresh && !unclear && change(false),
+                        theme::button(text::FIREWALL_RETRY),
+                    )
+                    .clicked()
+                {
+                    frame.act(UiAction::FirewallRetry);
+                }
+            }
             theme::caption(ui, text::NETWORK_NAT_NOTE);
             theme::caption(ui, text::NETWORK_RESTART_NOTE);
             ui.add_space(4.0);
@@ -1115,8 +1449,9 @@ pub fn network(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, f
                 .map(|t| if unclear { t.saved_unclear() } else { t });
             // After an unclear save, the listed values may not be on disk: saving with access
             // off is offered again even if they look the same.
-            let unchanged = form.validate(view).ok().as_ref() == Some(&view.saved)
-                && !(unclear && !form.lan_access);
+            let opens = form.lan_access || form.external_access;
+            let unchanged =
+                form.validate(view).ok().as_ref() == Some(&view.saved) && !(unclear && !opens);
             match &checked {
                 Err(problem) => {
                     ui.label(theme::attention(ui, format!("▲ {problem}")));
@@ -1126,15 +1461,12 @@ pub fn network(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, f
                 }
                 Ok(_) => {}
             }
-            // During the emergency lock, same-network access can't be turned on (or kept on).
-            let refused_by_lock = locked && form.lan_access;
+            // During the emergency lock, same-network or internet access can't be turned on (or
+            // kept on).
+            let refused_by_lock = locked && opens;
             if ui
                 .add_enabled(
-                    change(form.lan_access)
-                        && fresh
-                        && !refused_by_lock
-                        && !unchanged
-                        && checked.is_ok(),
+                    change(opens) && fresh && !refused_by_lock && !unchanged && checked.is_ok(),
                     theme::primary(ui, "저장…"),
                 )
                 .clicked()
@@ -1144,4 +1476,864 @@ pub fn network(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, f
             }
         });
     });
+}
+
+// ------------------------------------------------------------------ server key and Device CA
+
+/// The server key, its certificate and the Device CA (SEC-KEY-*), under the network settings.
+/// Every change goes through its dialog with its typed word.
+pub fn server_keys(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
+    let screen = ConfigScreen::ServerKeys;
+    results(ui, model, screen, frame);
+    let change = can_change(model, now, screen);
+    let list = &model.config.server_keys;
+    theme::section(ui, text::SERVER_KEYS_TITLE, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        if let Some(problem) = &list.problem {
+            ui.label(theme::attention(ui, problem));
+        }
+        let Some(view) = &list.page else {
+            ui.weak(text::CONFIG_LOADING);
+            return;
+        };
+        for (i, line) in text::server_keys_lines(view).into_iter().enumerate() {
+            if i == 1 && view.cert.renew_due {
+                ui.label(theme::attention(ui, format!("▲ {line}")).strong());
+            } else {
+                ui.label(RichText::new(line).small());
+            }
+        }
+        let fresh = same_run(model, list);
+        let run = list.instance;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    change && fresh,
+                    theme::button(text::SERVER_CERT_RENEW_BUTTON),
+                )
+                .clicked()
+            {
+                open(frame, ConfigTarget::server_cert_renew(Some(view), run));
+            }
+            match ConfigTarget::server_key_prepare(view, run) {
+                Ok(target) => {
+                    if ui
+                        .add_enabled(
+                            change && fresh,
+                            theme::button(text::SERVER_KEY_PREPARE_BUTTON),
+                        )
+                        .clicked()
+                    {
+                        open(frame, target);
+                    }
+                }
+                Err(_) => {
+                    if let Ok(target) = ConfigTarget::server_key_activate(view, run)
+                        && ui
+                            .add_enabled(
+                                change && fresh,
+                                theme::danger(ui, text::SERVER_KEY_ACTIVATE_BUTTON),
+                            )
+                            .clicked()
+                    {
+                        open(frame, target);
+                    }
+                    if let Ok(target) = ConfigTarget::server_key_cancel(view, run)
+                        && ui
+                            .add_enabled(
+                                change && fresh,
+                                theme::button(text::SERVER_KEY_CANCEL_BUTTON),
+                            )
+                            .clicked()
+                    {
+                        open(frame, target);
+                    }
+                }
+            }
+        });
+        ui.add_space(4.0);
+        if ui
+            .add_enabled(
+                change && fresh,
+                theme::danger(ui, text::DEVICE_CA_RESET_BUTTON),
+            )
+            .clicked()
+        {
+            open(frame, ConfigTarget::device_ca_reset(None, run));
+        }
+    });
+}
+
+// ------------------------------------------------------------------ backup (L5)
+
+/// Takes the answer of the newest change of the profile screen's kind once: the summary of an
+/// inspected backup file is kept with the path it was asked for (the restore is for exactly
+/// that file); a finished restore drops it (the owner inspects again before another one).
+fn take_backup_answer(state: &mut ConfigUi, model: &Model) {
+    let Some(record) = model.action(ActionKind::Config(ConfigScreen::Profiles)) else {
+        return;
+    };
+    if state.backup_seen == Some(record.id) {
+        return;
+    }
+    let Some(ChangeReport::Change(
+        ChangeOutcome::Answered {
+            ok: OkResult::ConfigSaved(saved),
+            ..
+        },
+        _,
+    )) = &record.report
+    else {
+        return;
+    };
+    match &saved.change {
+        ConfigDone::BackupInspected(summary) => {
+            state.backup_seen = Some(record.id);
+            state.backup_inspected = state
+                .backup_asked
+                .take()
+                .map(|path| (path, BackupSummaryView::clone(summary)));
+        }
+        ConfigDone::BackupRestored(_) => {
+            state.backup_seen = Some(record.id);
+            state.backup_inspected = None;
+        }
+        _ => {}
+    }
+}
+
+/// The encrypted backup of the profiles and the SSH key files. Only the path is typed here;
+/// every button opens its dialog, which asks for the passphrase (masked, wiped with the
+/// dialog, never logged) and, for a restore, the typed word. The restore is offered only for
+/// the file that "파일 검사" has just shown, and carries the SHA-256 that was shown.
+pub fn backup(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, frame: &mut Frame) {
+    take_backup_answer(state, model);
+    theme::caption(ui, text::CONFIG_PC_ONLY);
+    ui.add_space(4.0);
+    results(ui, model, ConfigScreen::Profiles, frame);
+    let screen = ConfigScreen::Profiles;
+    let change = can_change(model, now, screen);
+    let locked = model.vm.config_locked();
+    let list = &model.config.profiles;
+    let fresh = same_run(model, list);
+    let run = list.instance;
+    notes(ui, model, screen, fresh || list.page.is_none(), false);
+    if locked {
+        ui.label(theme::attention(ui, text::BACKUP_LOCKED_NOTE).strong());
+    }
+    theme::section(ui, text::BACKUP_TITLE, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for line in text::BACKUP_CONTENT_NOTE {
+            ui.weak(line);
+        }
+        ui.add_space(4.0);
+        ui.label(text::BACKUP_PATH_LABEL);
+        ui.add(
+            TextEdit::singleline(&mut state.backup_path)
+                .hint_text(r"D:\backups\agettalk.agtbak")
+                .desired_width(420.0),
+        );
+        ui.weak(text::BACKUP_PASSPHRASE_NOTE);
+        let create = ConfigTarget::backup_create(&state.backup_path, run);
+        let inspect = ConfigTarget::backup_inspect(&state.backup_path, run);
+        if let (Err(problem), false) = (&inspect, state.backup_path.is_empty()) {
+            ui.label(theme::attention(ui, format!("▲ {problem}")));
+        }
+        // The restore only for the file that was inspected, as it was shown.
+        let same_file = state
+            .backup_inspected
+            .as_ref()
+            .filter(|(path, _)| *path == state.backup_path);
+        let restore = same_file
+            .map(|(_, summary)| ConfigTarget::backup_restore(&state.backup_path, summary, run));
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    change && fresh && !locked && create.is_ok(),
+                    theme::primary(ui, text::BACKUP_CREATE_BUTTON),
+                )
+                .clicked()
+                && let Ok(target) = create
+            {
+                open(frame, target);
+            }
+            if ui
+                .add_enabled(
+                    change && fresh && inspect.is_ok(),
+                    theme::button(text::BACKUP_INSPECT_BUTTON),
+                )
+                .clicked()
+                && let Ok(target) = inspect
+            {
+                state.backup_asked = Some(state.backup_path.clone());
+                open(frame, target);
+            }
+            let restorable = matches!(restore, Some(Ok(_)));
+            if ui
+                .add_enabled(
+                    change && fresh && !locked && restorable,
+                    theme::danger(ui, text::BACKUP_RESTORE_BUTTON),
+                )
+                .clicked()
+                && let Some(Ok(target)) = restore
+            {
+                open(frame, target);
+            }
+        });
+        if same_file.is_none() {
+            ui.weak(if state.backup_inspected.is_some() {
+                text::BACKUP_RESTORE_OTHER_FILE
+            } else {
+                text::BACKUP_RESTORE_NEEDS_INSPECT
+            });
+        }
+    });
+    if let Some((path, summary)) = &state.backup_inspected {
+        theme::section(ui, text::BACKUP_INSPECTED_TITLE, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(format!("백업 파일: {}", text::safe_name(path)));
+            for line in text::backup_summary_lines(summary) {
+                ui.label(line);
+            }
+            for line in text::BACKUP_RESTORE_WARNING {
+                ui.weak(line);
+            }
+        });
+    }
+}
+
+// ------------------------------------------------------------------ AI chat settings (G6)
+
+/// An agent's icon as a small preview: the preset's shape (the one for its kind if it has no
+/// icon), or a grey ring with the words for a custom PNG (the PC does not draw that one).
+fn agent_preview(ui: &mut Ui, icon: Option<&AgentIconRef>, kind: AiAdapterKind, size: f32) {
+    match icon_shown(icon) {
+        IconShown::Preset(id) => {
+            agent_icon::draw(ui, &id, size);
+        }
+        IconShown::None => {
+            agent_icon::draw(ui, agent_icon::default_for(kind), size);
+        }
+        shown @ (IconShown::Custom { .. } | IconShown::Unknown) => {
+            agent_icon::placeholder(ui, size, &text::ai_icon_text(&shown));
+        }
+    }
+}
+
+/// The AI chat settings: the root folder (checked by Bridge before it is saved), the project
+/// folders under it by name, and the agents' overview. Choosing the agents' handles, kinds,
+/// icons and models is on the AI CLI profile screen; inviting them to a chat is done on the
+/// phone.
+pub fn ai_chat(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, frame: &mut Frame) {
+    // A root change was saved: the typed path has done its job.
+    if model.ai_root_saved != state.ai_root_saved_seen {
+        state.ai_root_saved_seen = model.ai_root_saved;
+        state.ai_root_path.clear();
+    }
+    let screen = ConfigScreen::AiChat;
+    theme::caption(ui, text::AI_CHAT_NOTE);
+    ui.add_space(4.0);
+    results(ui, model, screen, frame);
+    let change = can_change(model, now, screen);
+    let locked = model.vm.config_locked();
+    let settings = &model.config.ai_settings;
+    list_head(ui, settings, 0, screen, frame);
+    let fresh = same_run(model, settings);
+    notes(ui, model, screen, fresh || settings.page.is_none(), true);
+    theme::section(ui, text::AI_ROOT_TITLE, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for note in text::AI_ROOT_NOTES {
+            ui.weak(note);
+        }
+        // The one label that every screen that starts an agent keeps.
+        ui.label(RichText::new(text::AI_ACCESS_LABEL).strong());
+        if locked {
+            ui.label(theme::attention(ui, text::AI_ROOT_LOCKED_NOTE).strong());
+        }
+        let Some(view) = &settings.page else {
+            ui.weak(text::CONFIG_LOADING);
+            return;
+        };
+        match &view.root_path {
+            Some(path) => {
+                ui.label(
+                    RichText::new(text::ai_root_current(path.as_str(), view.revision.get()))
+                        .monospace(),
+                );
+            }
+            None => {
+                ui.label(text::AI_ROOT_NONE);
+            }
+        }
+        ui.add_enabled_ui(fresh, |ui| {
+            ui.add_space(4.0);
+            ui.label(text::AI_ROOT_PATH_LABEL);
+            ui.add(
+                TextEdit::singleline(&mut state.ai_root_path)
+                    .hint_text(if cfg!(windows) {
+                        r"D:\ai"
+                    } else {
+                        "/home/me/ai"
+                    })
+                    .desired_width(420.0),
+            );
+            let checked = ConfigTarget::ai_root_set(&state.ai_root_path, view, settings.instance);
+            if let (Err(problem), false) = (&checked, state.ai_root_path.trim().is_empty()) {
+                ui.label(theme::attention(ui, format!("▲ {problem}")));
+            }
+            let button = ui.add_enabled(
+                change && !locked && checked.is_ok(),
+                theme::primary(ui, text::AI_ROOT_CHANGE_BUTTON),
+            );
+            frame.probe(Probe::AiRootChange, &button);
+            if button.clicked()
+                && let Ok(target) = checked
+            {
+                open(frame, target);
+            }
+        });
+    });
+    ai_projects(ui, model);
+    ai_participants(ui, model);
+}
+
+/// The project folders directly under the root: names only.
+fn ai_projects(ui: &mut Ui, model: &Model) {
+    let list = &model.config.ai_projects;
+    theme::section(ui, text::AI_PROJECTS_TITLE, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.weak(text::AI_PROJECTS_NOTE);
+        if let Some(problem) = &list.problem {
+            ui.label(theme::attention(ui, problem));
+        }
+        let Some(page) = &list.page else {
+            ui.weak(text::CONFIG_LOADING);
+            return;
+        };
+        let names_shown = page.root_set && page.refused.is_none();
+        for line in text::ai_projects_lines(page) {
+            if names_shown {
+                ui.label(RichText::new(line).monospace());
+            } else {
+                ui.label(theme::attention(ui, line));
+            }
+        }
+    });
+}
+
+/// The agents, read only: handle, name, kind, state ("알 수 없음" while Bridge doesn't track it),
+/// and whether the agent is in the chat group.
+fn ai_participants(ui: &mut Ui, model: &Model) {
+    let list = &model.config.ai_participants;
+    theme::section(ui, text::AI_PARTICIPANTS_TITLE, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.weak(text::AI_PARTICIPANTS_NOTE);
+        if let Some(problem) = &list.problem {
+            ui.label(theme::attention(ui, problem));
+        }
+        let Some(page) = &list.page else {
+            ui.weak(text::CONFIG_LOADING);
+            return;
+        };
+        if let Some(line) = text::ai_participants_omitted(page.omitted) {
+            ui.label(theme::attention(ui, line).strong());
+        }
+        if page.items.as_slice().is_empty() {
+            ui.weak(text::AI_PARTICIPANTS_EMPTY);
+        }
+        for view in page.items.as_slice() {
+            theme::card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| {
+                    agent_preview(ui, view.icon.as_ref(), view.adapter_kind, 24.0);
+                    ui.label(
+                        RichText::new(text::ai_participant_title(view))
+                            .size(16.0)
+                            .strong(),
+                    );
+                });
+                for line in text::ai_participant_lines(view) {
+                    ui.weak(line);
+                }
+            });
+        }
+    });
+}
+
+/// The agent area of the AI CLI profile screen: for each listed agent its handle, kind, icon,
+/// folder policy, model and template, with the two forms. The handle, kind and icon are saved
+/// without a new approval; the model and folder policy are reviewed first. Every save goes
+/// through its dialog.
+fn ai_agents(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, frame: &mut Frame) {
+    if model.ai_agent_saved != state.ai_agent_saved_seen {
+        state.ai_agent_saved_seen = model.ai_agent_saved;
+        state.ai_agent = None;
+        state.ai_model = None;
+        state.ai_model_list = None;
+        state.ai_icon_path.0.clear();
+    }
+    let change = can_change(model, now, ConfigScreen::ExecProfiles);
+    let locked = model.vm.config_locked();
+    let list = &model.config.ai_participants;
+    let fresh = same_run(model, list);
+    let catalogs = model.config.ai_models.page.as_ref();
+    theme::section(ui, text::AI_AGENTS_TITLE, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.weak(text::AI_AGENTS_NOTE);
+        ui.weak(text::AI_ACCESS_LABEL);
+        if let Some(problem) = &list.problem {
+            ui.label(theme::attention(ui, problem));
+        }
+        if locked {
+            ui.label(theme::attention(ui, text::CONFIG_LOCKED_NOTE).strong());
+        }
+        let Some(page) = &list.page else {
+            ui.weak(text::CONFIG_LOADING);
+            return;
+        };
+        if let Some(line) = text::ai_participants_omitted(page.omitted) {
+            ui.label(theme::attention(ui, line).strong());
+        }
+        let items = page.items.as_slice();
+        if items.is_empty() {
+            ui.weak(text::AI_AGENTS_EMPTY);
+            return;
+        }
+        if let Some(form) = &mut state.ai_agent {
+            let close = theme::card(ui, |ui| {
+                ai_agent_form(
+                    ui,
+                    form,
+                    &mut state.ai_icon_path,
+                    items,
+                    model,
+                    change,
+                    frame,
+                )
+            });
+            if close {
+                state.ai_agent = None;
+                state.ai_icon_path.0.clear();
+            }
+        }
+        if let Some(form) = &mut state.ai_model {
+            let catalog = catalogs.and_then(|c| c.of(form.view.adapter_kind));
+            let close = theme::card(ui, |ui| {
+                ai_model_form(ui, form, catalog, model, change, frame)
+            });
+            if close {
+                state.ai_model = None;
+            }
+        }
+        if let Some(form) = &mut state.ai_model_list {
+            let catalog = catalogs.and_then(|c| c.of(form.view.adapter_kind));
+            let close = theme::card(ui, |ui| {
+                ai_model_list(ui, form, catalog, model, change, frame)
+            });
+            if close {
+                state.ai_model_list = None;
+            }
+        }
+        ui.add_enabled_ui(fresh, |ui| {
+            for (i, view) in items.iter().enumerate() {
+                theme::card(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
+                        agent_preview(ui, view.icon.as_ref(), view.adapter_kind, 24.0);
+                        ui.label(
+                            RichText::new(text::ai_participant_title(view))
+                                .size(16.0)
+                                .strong(),
+                        );
+                    });
+                    for line in text::ai_participant_lines(view) {
+                        ui.weak(line);
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let edit = ui.add(theme::button(text::AI_AGENT_EDIT_BUTTON));
+                        let set_model = ui.add(theme::button(text::AI_MODEL_BUTTON));
+                        // Optional: detection (a read) and the static model list.
+                        let list_step = ui.add(theme::button(text::AI_MODEL_LIST_BUTTON));
+                        if i == 0 {
+                            frame.probe(Probe::AiAgentEdit, &edit);
+                            frame.probe(Probe::AiModelEdit, &set_model);
+                            frame.probe(Probe::AiModelList, &list_step);
+                        }
+                        if list_step.clicked() {
+                            let form = ModelListForm::new(view, list.instance);
+                            if form.adapter().is_some() {
+                                frame.act(UiAction::ConfigRead(ConfigList::McpDetect {
+                                    profile_id: view.profile_id.clone(),
+                                }));
+                            }
+                            state.ai_model_list = Some(form);
+                        }
+                        if edit.clicked() {
+                            state.ai_agent = Some(AgentForm::new(view, list.instance));
+                            state.ai_icon_path.0.clear();
+                        }
+                        if set_model.clicked() {
+                            state.ai_model = Some(ModelForm::new(view, list.instance));
+                        }
+                    });
+                });
+            }
+        });
+    });
+}
+
+/// The handle, kind and icon of one agent. Returns whether the owner closed it.
+fn ai_agent_form(
+    ui: &mut Ui,
+    form: &mut AgentForm,
+    icon_path: &mut PathInput,
+    all: &[AiParticipantView],
+    model: &Model,
+    change: bool,
+    frame: &mut Frame,
+) -> bool {
+    ui.label(theme::section_title(&format!(
+        "에이전트 정보: {}",
+        text::ai_participant_title(&form.view)
+    )));
+    ui.spacing_mut().item_spacing.y = 6.0;
+    let locked = model.vm.config_locked();
+    theme::row(ui, text::AI_HANDLE_LABEL, |ui| {
+        ui.add(
+            TextEdit::singleline(&mut form.handle)
+                .hint_text(text::AI_HANDLE_HINT)
+                .desired_width(260.0),
+        );
+    });
+    theme::row(ui, text::AI_KIND_LABEL, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for kind in AiAdapterKind::ALL {
+                ui.radio_value(&mut form.kind, *kind, text::ai_kind(*kind));
+            }
+        });
+    });
+    theme::row(ui, text::AI_ICON_LABEL, |ui| {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                agent_preview(ui, form.icon.as_ref(), form.kind, 28.0);
+                ui.label(text::ai_icon_text(&icon_shown(form.icon.as_ref())));
+            });
+            ui.horizontal_wrapped(|ui| {
+                for look in agent_icon::PRESET_LOOKS.iter() {
+                    let selected = form.icon.as_ref().is_some_and(|i| i.as_str() == look.id);
+                    if agent_icon::pick(ui, look.id, 26.0, selected).clicked() {
+                        form.set_preset(look.id);
+                    }
+                }
+            });
+            if ui.add(theme::button(text::AI_ICON_NONE_BUTTON)).clicked() {
+                form.icon = None;
+            }
+        });
+    });
+    let other_run = form.listed_in != model.vm.last_state().map(|l| l.instance_id);
+    if other_run {
+        ui.label(theme::attention(ui, text::CONFIG_OTHER_RUN).strong());
+    }
+    let checked = ConfigTarget::ai_agent_set(form, all);
+    if !form.changed() {
+        ui.weak(text::AI_AGENT_UNCHANGED);
+    } else if let Err(problems) = &checked {
+        for p in problems {
+            ui.label(theme::attention(ui, format!("▲ {p}")));
+        }
+    }
+    let mut close = false;
+    ui.horizontal(|ui| {
+        let ready = change && !locked && !other_run && checked.is_ok();
+        if ui
+            .add_enabled(ready, theme::primary(ui, text::AI_AGENT_SAVE_BUTTON))
+            .clicked()
+            && let Ok(target) = checked
+        {
+            open(frame, target);
+        }
+        if ui.add(theme::button("닫기")).clicked() {
+            close = true;
+        }
+    });
+    // A PNG file: its own dialog. The path is only in this field, never printed.
+    ui.add_space(4.0);
+    theme::row(ui, text::AI_ICON_PATH_LABEL, |ui| {
+        ui.add(
+            TextEdit::singleline(&mut icon_path.0)
+                .hint_text(if cfg!(windows) {
+                    r"D:\icons\agent.png"
+                } else {
+                    "/home/me/agent.png"
+                })
+                .desired_width(360.0),
+        );
+    });
+    ui.weak(text::AI_ICON_FILE_RULES);
+    let file = ConfigTarget::ai_icon_file(&form.view, &icon_path.0, form.listed_in);
+    if let (Err(problem), false) = (&file, icon_path.0.trim().is_empty()) {
+        ui.label(theme::attention(ui, format!("▲ {problem}")));
+    }
+    if ui
+        .add_enabled(
+            change && !locked && !other_run && file.is_ok(),
+            theme::button(text::AI_ICON_APPLY_BUTTON),
+        )
+        .clicked()
+        && let Ok(target) = file
+    {
+        open(frame, target);
+    }
+    close
+}
+
+/// The "MCP 연결과 모델 목록" step of one agent: the version detection (a read, nothing run),
+/// the static suggestion list of its kind (not from the CLI, unverified) and a free field, and
+/// the chosen default model saved like the model form (reviewed). Returns whether it was closed.
+fn ai_model_list(
+    ui: &mut Ui,
+    form: &mut ModelListForm,
+    catalog: Option<&AiModelCatalog>,
+    model: &Model,
+    change: bool,
+    frame: &mut Frame,
+) -> bool {
+    ui.label(theme::section_title(&format!(
+        "{}: {}",
+        text::AI_MODEL_LIST_TITLE,
+        text::ai_participant_title(&form.view)
+    )));
+    ui.spacing_mut().item_spacing.y = 6.0;
+    for note in text::AI_MODEL_LIST_NOTES {
+        ui.weak(note);
+    }
+    let locked = model.vm.config_locked();
+    // The detection: only the answer about this agent.
+    let detect = &model.config.mcp_detect;
+    match form.adapter() {
+        None => {
+            ui.weak(text::AI_MODEL_LIST_NO_ADAPTER);
+        }
+        Some(_) => {
+            if let Some(problem) = &detect.problem {
+                ui.label(theme::attention(ui, problem));
+            }
+            match detect
+                .page
+                .as_ref()
+                .filter(|d| d.profile_id == form.view.profile_id)
+            {
+                Some(d) => {
+                    for line in text::mcp_detected_lines(d) {
+                        if line.starts_with('▲') {
+                            ui.label(theme::attention(ui, line));
+                        } else {
+                            ui.weak(line);
+                        }
+                    }
+                }
+                None if detect.waiting => {
+                    ui.weak(text::CONFIG_LOADING);
+                }
+                None => {}
+            }
+            if ui
+                .add_enabled(
+                    !detect.waiting,
+                    theme::button(text::AI_MODEL_LIST_DETECT_AGAIN),
+                )
+                .clicked()
+            {
+                frame.act(UiAction::ConfigRead(ConfigList::McpDetect {
+                    profile_id: form.view.profile_id.clone(),
+                }));
+            }
+        }
+    }
+    // The static list of this kind, if Bridge has one; the free field always.
+    let names = form.suggestions(catalog);
+    if !names.is_empty() {
+        theme::row(ui, text::AI_MODEL_LIST_PICK, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for name in names {
+                    let selected = form.typed == name.as_str();
+                    if ui
+                        .selectable_label(selected, text::safe_name(name.as_str()))
+                        .clicked()
+                    {
+                        form.pick(name);
+                    }
+                }
+            });
+        });
+    }
+    theme::row(ui, text::AI_MODEL_LIST_FREE, |ui| {
+        ui.add(
+            TextEdit::singleline(&mut form.typed)
+                .hint_text(text::AI_MODEL_HINT)
+                .desired_width(260.0),
+        );
+    });
+    if let Some(c) = catalog {
+        for line in text::ai_catalog_lines(c) {
+            if line.starts_with('▲') {
+                ui.label(theme::attention(ui, line));
+            } else {
+                ui.weak(line);
+            }
+        }
+    }
+    let checked = ConfigTarget::ai_model_default(form);
+    if let Err(problems) = &checked {
+        for p in problems {
+            if p == text::AI_MODEL_UNCHANGED {
+                ui.weak(p.as_str());
+            } else {
+                ui.label(theme::attention(ui, format!("▲ {p}")));
+            }
+        }
+    }
+    let other_run = form.listed_in != model.vm.last_state().map(|l| l.instance_id);
+    if other_run {
+        ui.label(theme::attention(ui, text::CONFIG_OTHER_RUN).strong());
+    }
+    let mut close = false;
+    ui.horizontal(|ui| {
+        let ready = change && !locked && !other_run && checked.is_ok();
+        let save = ui.add_enabled(ready, theme::primary(ui, text::AI_MODEL_LIST_SAVE));
+        frame.probe(Probe::AiModelListSave, &save);
+        if save.clicked()
+            && let Ok(target) = checked
+        {
+            open(frame, target);
+        }
+        if ui.add(theme::button("닫기")).clicked() {
+            close = true;
+        }
+    });
+    close
+}
+
+/// The folder policy, model and template of one agent. Returns whether the owner closed it.
+fn ai_model_form(
+    ui: &mut Ui,
+    form: &mut ModelForm,
+    catalog: Option<&AiModelCatalog>,
+    model: &Model,
+    change: bool,
+    frame: &mut Frame,
+) -> bool {
+    ui.label(theme::section_title(&format!(
+        "{}: {}",
+        text::AI_MODEL_TITLE,
+        text::ai_participant_title(&form.view)
+    )));
+    ui.spacing_mut().item_spacing.y = 6.0;
+    let locked = model.vm.config_locked();
+    theme::row(ui, text::AI_CWD_LABEL, |ui| {
+        ui.vertical(|ui| {
+            for policy in [AiCwdPolicy::Choices, AiCwdPolicy::Root] {
+                ui.radio_value(&mut form.cwd_policy, policy, text::ai_cwd_policy(policy));
+            }
+        });
+    });
+    theme::row(ui, text::AI_MODEL_LABEL, |ui| {
+        ui.add(
+            TextEdit::singleline(&mut form.model)
+                .hint_text(text::AI_MODEL_HINT)
+                .desired_width(260.0),
+        );
+    });
+    // Suggestions, if Bridge has any (it has none that were checked against a real CLI).
+    if let Some(c) = catalog
+        && !c.suggested_models.as_slice().is_empty()
+    {
+        ui.horizontal_wrapped(|ui| {
+            for name in c.suggested_models.as_slice() {
+                if ui
+                    .add(theme::button(text::safe_name(name.as_str())))
+                    .clicked()
+                {
+                    form.model = name.as_str().to_owned();
+                }
+            }
+        });
+    }
+    ui.weak(text::AI_MODEL_NOTE);
+    // MCP: writing only with MCP on (unchecking "MCP 사용" also clears and disables writing).
+    ui.horizontal_wrapped(|ui| {
+        let on = ui.checkbox(&mut form.mcp_on, text::AI_MCP_ON_LABEL);
+        frame.probe(Probe::AiMcpOn, &on);
+        if !form.mcp_on {
+            form.mcp_rw = false;
+        }
+        let rw = ui.add_enabled(
+            form.mcp_on,
+            eframe::egui::Checkbox::new(&mut form.mcp_rw, text::AI_MCP_RW_LABEL),
+        );
+        frame.probe(Probe::AiMcpRw, &rw);
+    });
+    ui.weak(text::AI_MCP_NOTE);
+    if form.args_editable() {
+        lines_input(ui, text::AI_ARGS_GENERIC_LABEL, &mut form.args, 4);
+    } else {
+        ui.label(text::AI_ARGS_DEFAULT_LABEL);
+        let shown = text::ai_model_args_text(
+            catalog
+                .and_then(|c| c.default_model_args.as_ref())
+                .map(|a| a.as_slice()),
+        );
+        ui.label(RichText::new(shown).monospace());
+        ui.weak(text::AI_ARGS_KEPT_NOTE);
+    }
+    match catalog {
+        Some(c) => {
+            for line in text::ai_catalog_lines(c) {
+                if line.starts_with('▲') {
+                    ui.label(theme::attention(ui, line));
+                } else {
+                    ui.weak(line);
+                }
+            }
+        }
+        None => {
+            ui.weak(text::CONFIG_LOADING);
+        }
+    }
+    // Asking the CLI itself for its models is not connected yet: never run automatically.
+    ui.add_enabled(false, theme::button(text::AI_CATALOG_REFRESH_BUTTON))
+        .on_disabled_hover_text(text::AI_CATALOG_REFRESH_WHY);
+    ui.weak(text::AI_CATALOG_REFRESH_WHY);
+    let checked = ConfigTarget::ai_model_set(form);
+    if let Err(problems) = &checked {
+        for p in problems {
+            if p == text::AI_MODEL_UNCHANGED {
+                ui.weak(p.as_str());
+            } else {
+                ui.label(theme::attention(ui, format!("▲ {p}")));
+            }
+        }
+    }
+    let other_run = form.listed_in != model.vm.last_state().map(|l| l.instance_id);
+    if other_run {
+        ui.label(theme::attention(ui, text::CONFIG_OTHER_RUN).strong());
+    }
+    let mut close = false;
+    ui.horizontal(|ui| {
+        let ready = change && !locked && !other_run && checked.is_ok();
+        if ui
+            .add_enabled(ready, theme::primary(ui, text::AI_MODEL_BUTTON))
+            .clicked()
+            && let Ok(target) = checked
+        {
+            open(frame, target);
+        }
+        if ui.add(theme::button("닫기")).clicked() {
+            close = true;
+        }
+    });
+    close
 }

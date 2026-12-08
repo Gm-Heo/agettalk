@@ -164,11 +164,19 @@ pub struct ConnectionProfile {
     spec: ProfileSpec,
     /// `Some` exactly for DB profiles.
     dialect: Option<DbDialect>,
+    /// DB only: the sensitive column patterns (L8, [`crate::sensitive`]), canonical. Kept
+    /// beside [`ProfileSpec`] like the dialect, so existing `ProfileSpec` literals keep
+    /// compiling; a profile update keeps them ([`ProfileRegistry::update_with_dialect`]).
+    sensitive: Vec<String>,
     digest: [u8; 32],
     enabled: bool,
 }
 
 impl ConnectionProfile {
+    /// DB only: the sensitive column patterns the Bridge masks results with (L8).
+    pub fn sensitive_columns(&self) -> &[String] {
+        &self.sensitive
+    }
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -517,6 +525,18 @@ pub fn profile_digest_with(
     spec: &ProfileSpec,
     dialect: Option<DbDialect>,
 ) -> Result<[u8; 32], RoomError> {
+    profile_digest_full(id, spec, dialect, &[])
+}
+
+/// [`profile_digest_with`] with the sensitive column patterns (L8). When there are any,
+/// `‖ LP("sensitive") ‖ LP(u32be(count)) ‖ LP(pattern)…` (canonical order) follows the rest;
+/// without any, nothing follows, so every earlier digest is unchanged.
+pub fn profile_digest_full(
+    id: &str,
+    spec: &ProfileSpec,
+    dialect: Option<DbDialect>,
+    sensitive: &[String],
+) -> Result<[u8; 32], RoomError> {
     let mut out = Vec::with_capacity(256);
     push_lp(&mut out, PROFILE_DIGEST_DOMAIN)?;
     push_lp(&mut out, id.as_bytes())?;
@@ -574,7 +594,24 @@ pub fn profile_digest_with(
         push_lp(&mut out, b"channelBinding")?;
         push_lp(&mut out, spec.db_channel_binding.as_str().as_bytes())?;
     }
+    if !sensitive.is_empty() {
+        push_lp(&mut out, b"sensitive")?;
+        let n = u32::try_from(sensitive.len()).map_err(|_| RoomError::Invalid)?;
+        push_lp(&mut out, &n.to_be_bytes())?;
+        for p in sensitive {
+            push_lp(&mut out, p.as_bytes())?;
+        }
+    }
     Ok(sha256(&out))
+}
+
+/// The sensitive column rule of a profile: DB profiles only, and a canonical list
+/// ([`crate::sensitive::check_patterns`]).
+fn check_sensitive(kind: RoomKind, sensitive: &[String]) -> Result<(), RoomError> {
+    if !sensitive.is_empty() && kind != RoomKind::Db {
+        return Err(RoomError::Invalid);
+    }
+    crate::sensitive::check_patterns(sensitive)
 }
 
 /// Registered connection profiles of one Bridge. PC-side mutation only (see module docs).
@@ -594,14 +631,17 @@ impl ProfileRegistry {
         spec: ProfileSpec,
         dialect: Option<DbDialect>,
         enabled: bool,
+        sensitive: Vec<String>,
     ) -> Result<ConnectionProfile, RoomError> {
         check_id(id).map_err(|_| RoomError::Invalid)?;
         validate_profile(&spec, dialect)?;
-        let digest = profile_digest_with(id, &spec, dialect)?;
+        check_sensitive(spec.kind, &sensitive)?;
+        let digest = profile_digest_full(id, &spec, dialect, &sensitive)?;
         Ok(ConnectionProfile {
             id: id.to_owned(),
             spec,
             dialect,
+            sensitive,
             digest,
             enabled,
         })
@@ -624,7 +664,7 @@ impl ProfileRegistry {
             return Err(RoomError::RateLimited);
         }
         let id = random::id("prof-")?;
-        let p = Self::build(&id, spec, dialect, true)?;
+        let p = Self::build(&id, spec, dialect, true, Vec::new())?;
         self.profiles.insert(id.clone(), p);
         Ok(id)
     }
@@ -644,13 +684,43 @@ impl ProfileRegistry {
         dialect: Option<DbDialect>,
         enabled: bool,
     ) -> Result<(), RoomError> {
+        self.restore_full(id, spec, dialect, enabled, Vec::new())
+    }
+
+    /// PC only. [`ProfileRegistry::restore_with_dialect`] with the stored sensitive column
+    /// patterns (L8). Also the restore of an encrypted backup (L5) registers through this.
+    pub fn restore_full(
+        &mut self,
+        id: &str,
+        spec: ProfileSpec,
+        dialect: Option<DbDialect>,
+        enabled: bool,
+        sensitive: Vec<String>,
+    ) -> Result<(), RoomError> {
         if self.profiles.contains_key(id) {
             return Err(RoomError::Invalid);
         }
         if self.profiles.len() >= MAX_PROFILES {
             return Err(RoomError::RateLimited);
         }
-        let p = Self::build(id, spec, dialect, enabled)?;
+        let p = Self::build(id, spec, dialect, enabled, sensitive)?;
+        self.profiles.insert(id.to_owned(), p);
+        Ok(())
+    }
+
+    /// PC only. Replace the sensitive column patterns of an enabled DB profile (L8). The
+    /// digest changes (unless the list is the same), so outstanding challenges become stale.
+    /// `sensitive` must be canonical ([`crate::sensitive::check_patterns`]).
+    pub fn set_sensitive_columns(
+        &mut self,
+        id: &str,
+        sensitive: Vec<String>,
+    ) -> Result<(), RoomError> {
+        let old = self.active(id)?;
+        if old.kind() != RoomKind::Db {
+            return Err(RoomError::Invalid);
+        }
+        let p = Self::build(id, old.spec.clone(), old.dialect, true, sensitive)?;
         self.profiles.insert(id.to_owned(), p);
         Ok(())
     }
@@ -676,7 +746,9 @@ impl ProfileRegistry {
         if old.kind() != spec.kind {
             return Err(RoomError::Invalid);
         }
-        let p = Self::build(id, spec, dialect, true)?;
+        // The sensitive column patterns are not part of the spec: an update keeps them.
+        let sensitive = old.sensitive.clone();
+        let p = Self::build(id, spec, dialect, true, sensitive)?;
         self.profiles.insert(id.to_owned(), p);
         Ok(())
     }
@@ -1057,6 +1129,66 @@ pub(crate) mod tests {
             assert_eq!(DbChannelBinding::parse(c.as_str()), Some(c));
         }
         assert_eq!(DbChannelBinding::parse("ifoffered"), None);
+    }
+
+    #[test]
+    fn sensitive_columns_rules_digest_and_update_keeps_them() {
+        let my = Some(DbDialect::MySql);
+        let none: Vec<String> = Vec::new();
+        let cols = vec!["*token*".to_owned(), "password".to_owned()];
+        // No patterns: the digest is the one from before patterns existed.
+        assert_eq!(
+            profile_digest_full("p", &db_profile(), my, &none).unwrap(),
+            profile_digest_with("p", &db_profile(), my).unwrap()
+        );
+        let with = profile_digest_full("p", &db_profile(), my, &cols).unwrap();
+        assert_ne!(with, profile_digest_with("p", &db_profile(), my).unwrap());
+
+        let (mut reg, ids) = registry_with(vec![db_profile(), ssh_profile()]);
+        let (db, ssh) = (&ids[0], &ids[1]);
+        let before = reg.current_digest(db).unwrap();
+        reg.set_sensitive_columns(db, cols.clone()).unwrap();
+        assert_eq!(reg.get(db).unwrap().sensitive_columns(), cols.as_slice());
+        assert_eq!(reg.current_digest(db).unwrap(), {
+            let p = reg.get(db).unwrap();
+            profile_digest_full(db, p.spec(), p.db_dialect(), &cols).unwrap()
+        });
+        assert_ne!(reg.current_digest(db).unwrap(), before);
+        // An update of the spec keeps them.
+        let mut spec = reg.get(db).unwrap().spec().clone();
+        spec.read_only = !spec.read_only;
+        reg.update(db, spec).unwrap();
+        assert_eq!(reg.get(db).unwrap().sensitive_columns(), cols.as_slice());
+        // Not canonical, not DB, disabled: refused, nothing changes.
+        let digest = reg.current_digest(db);
+        for bad in [
+            vec!["password".to_owned(), "*token*".to_owned()],
+            vec!["Password".to_owned()],
+            vec!["*".to_owned()],
+        ] {
+            assert_eq!(reg.set_sensitive_columns(db, bad), Err(RoomError::Invalid));
+        }
+        assert_eq!(reg.current_digest(db), digest);
+        assert_eq!(
+            reg.set_sensitive_columns(ssh, cols.clone()),
+            Err(RoomError::Invalid)
+        );
+        let mut reg2 = ProfileRegistry::new();
+        assert_eq!(
+            reg2.restore_full("p1", ssh_profile(), None, true, cols.clone()),
+            Err(RoomError::Invalid)
+        );
+        reg2.restore_full("p2", db_profile(), my, true, cols.clone())
+            .unwrap();
+        assert_eq!(
+            reg2.current_digest("p2").unwrap(),
+            profile_digest_full("p2", &db_profile(), my, &cols).unwrap()
+        );
+        reg.disable(db).unwrap();
+        assert_eq!(
+            reg.set_sensitive_columns(db, Vec::new()),
+            Err(RoomError::ProfileNotFound)
+        );
     }
 
     #[test]

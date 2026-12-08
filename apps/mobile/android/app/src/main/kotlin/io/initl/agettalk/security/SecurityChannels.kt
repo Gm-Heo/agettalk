@@ -185,6 +185,45 @@ class SecurityChannels(
                 }
             }
             "credential.commit" -> commit(call, result)
+            "credential.renew" -> {
+                val bridgeId = call.string("bridgeId")
+                val alias = call.string("alias")
+                val deviceId = call.string("deviceId")
+                val certificate = call.bytes("certificateDer")
+                val caCertificate = call.bytes("caCertDer")
+                // Same key and alias: open connections keep working and are not retired.
+                run(keyExecutor, result) {
+                    credentials.renew(bridgeId, alias, deviceId, certificate, caCertificate)
+                    null
+                }
+            }
+            // PROTOCOL.md §1.4: the announced next server key, checked against the stored pin.
+            "credential.pinNext" -> {
+                val bridgeId = call.string("bridgeId")
+                val next = call.bytes("spkiDer")
+                val current = call.bytes("currentSpkiDer")
+                val until = call.string("until")
+                val signature = call.bytes("signature")
+                run(keyExecutor, result) {
+                    val pinned = credentials.pinNext(bridgeId, next, current, until, signature)
+                    mapOf("pin" to pinned.pin.text, "untilMillis" to pinned.untilMillis)
+                }
+            }
+            "credential.pinNextClear" -> {
+                val bridgeId = call.string("bridgeId")
+                run(keyExecutor, result) {
+                    credentials.clearNext(bridgeId)
+                    null
+                }
+            }
+            "credential.pinPromote" -> {
+                val bridgeId = call.string("bridgeId")
+                val pin = call.pin()
+                run(keyExecutor, result) {
+                    credentials.promote(bridgeId, pin)
+                    null
+                }
+            }
             "credential.get" -> {
                 val bridgeId = call.string("bridgeId")
                 run(keyExecutor, result) {
@@ -198,6 +237,11 @@ class SecurityChannels(
                         )
                         // Only records written with a name have one (v1 records do not).
                         it.displayName?.let { name -> reply["displayName"] = name }
+                        // Only while an announced next pin is accepted (PROTOCOL.md §1.4).
+                        credentials.nextPin(bridgeId)?.let { next ->
+                            reply["nextPin"] = next.pin.text
+                            reply["nextPinUntil"] = next.untilMillis
+                        }
                         reply
                     }
                 }
@@ -561,6 +605,7 @@ class SecurityChannels(
         profileDigest = bytes("profileDigest"),
         cwd = string("cwd"),
         keyId = string("keyId"),
+        keyFingerprint = string("keyFingerprint"),
         hostKey = string("hostKey"),
         text = string("text"),
         textDigest = bytes("textDigest"),

@@ -37,10 +37,37 @@ pub(crate) trait EventLog: Send + Sync {
         n: usize,
     ) -> BoxFut<Result<Vec<HistoryEvent>, HistoryError>>;
     fn clear_room(&self, room: String) -> BoxFut<Result<u64, HistoryError>>;
+    /// The room's events deleted and `events` appended in one transaction
+    /// ([`History::clear_room_with`]): both or neither. The first event's sequence.
+    fn clear_room_with(
+        &self,
+        room: String,
+        events: Vec<NewEvent>,
+    ) -> BoxFut<Result<u64, HistoryError>>;
     /// A commit that stores nothing: whether appends work now ([`History::probe`]).
     fn probe(&self) -> BoxFut<Result<(), HistoryError>>;
     /// Rooms that have events ([`History::room_ids`]).
     fn room_ids(&self) -> BoxFut<Result<Vec<String>, HistoryError>>;
+    /// The AI talk group's page over several rooms (the group and its lanes, G8a
+    /// `History::page_rooms`): **newest first**, `limit` 1..=100, and whether older ones exist.
+    /// Room floors are not applied. Default: unavailable (fail closed).
+    fn page_rooms(
+        &self,
+        _rooms: Vec<String>,
+        _before_seq: Option<u64>,
+        _limit: usize,
+    ) -> BoxFut<Result<(Vec<HistoryEvent>, bool), HistoryError>> {
+        Box::pin(async { Err(stopped()) })
+    }
+    /// The newest `limit` (1..=50) events of several rooms, oldest first (G8a
+    /// `History::recent_rooms`): the AI talk group's snapshot. Default: unavailable.
+    fn recent_rooms(
+        &self,
+        _rooms: Vec<String>,
+        _limit: usize,
+    ) -> BoxFut<Result<Vec<HistoryEvent>, HistoryError>> {
+        Box::pin(async { Err(stopped()) })
+    }
 }
 
 impl EventLog for History {
@@ -93,6 +120,15 @@ impl EventLog for History {
         Box::pin(async move { h.clear_room(&room).await })
     }
 
+    fn clear_room_with(
+        &self,
+        room: String,
+        events: Vec<NewEvent>,
+    ) -> BoxFut<Result<u64, HistoryError>> {
+        let h = self.clone();
+        Box::pin(async move { h.clear_room_with(&room, events).await })
+    }
+
     fn probe(&self) -> BoxFut<Result<(), HistoryError>> {
         let h = self.clone();
         Box::pin(async move { h.probe().await })
@@ -101,6 +137,31 @@ impl EventLog for History {
     fn room_ids(&self) -> BoxFut<Result<Vec<String>, HistoryError>> {
         let h = self.clone();
         Box::pin(async move { h.room_ids().await })
+    }
+
+    fn page_rooms(
+        &self,
+        rooms: Vec<String>,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> BoxFut<Result<(Vec<HistoryEvent>, bool), HistoryError>> {
+        let h = self.clone();
+        Box::pin(async move {
+            let refs: Vec<&str> = rooms.iter().map(String::as_str).collect();
+            h.page_rooms(&refs, before_seq, limit).await
+        })
+    }
+
+    fn recent_rooms(
+        &self,
+        rooms: Vec<String>,
+        limit: usize,
+    ) -> BoxFut<Result<Vec<HistoryEvent>, HistoryError>> {
+        let h = self.clone();
+        Box::pin(async move {
+            let refs: Vec<&str> = rooms.iter().map(String::as_str).collect();
+            h.recent_rooms(&refs, limit).await
+        })
     }
 }
 
@@ -149,6 +210,10 @@ impl EventLog for Unavailable {
     }
 
     fn clear_room(&self, _: String) -> BoxFut<Result<u64, HistoryError>> {
+        Box::pin(async { Err(stopped()) })
+    }
+
+    fn clear_room_with(&self, _: String, _: Vec<NewEvent>) -> BoxFut<Result<u64, HistoryError>> {
         Box::pin(async { Err(stopped()) })
     }
 
@@ -211,6 +276,10 @@ pub(crate) mod mem {
         pub fail_clear: AtomicBool,
         /// Probes asked for.
         pub probes: std::sync::atomic::AtomicUsize,
+        /// `append_many` calls begun (before they wait for `hold`).
+        pub appends_started: std::sync::atomic::AtomicUsize,
+        /// `clear_room_with` calls begun (before they wait for `hold`).
+        pub clears_started: std::sync::atomic::AtomicUsize,
         /// Runs once, on the state, when the next `range` is read (a trim during a replay).
         #[allow(clippy::type_complexity)]
         pub on_range: Mutex<Option<Box<dyn FnOnce(&mut State) + Send>>>,
@@ -314,6 +383,7 @@ pub(crate) mod mem {
         fn append_many(&self, events: Vec<NewEvent>) -> BoxFut<Vec<Result<u64, HistoryError>>> {
             let me = self.clone();
             Box::pin(async move {
+                me.appends_started.fetch_add(1, Ordering::SeqCst);
                 me.wait_writes().await;
                 let failing = me.fail_rooms.lock().unwrap().clone();
                 let mut s = me.state.lock().unwrap();
@@ -484,6 +554,39 @@ pub(crate) mod mem {
             })
         }
 
+        /// As the real one: one step, both or neither. Waits while `hold` is set (a commit that
+        /// takes its time); `fail_clear` fails it with nothing changed.
+        fn clear_room_with(
+            &self,
+            room: String,
+            events: Vec<NewEvent>,
+        ) -> BoxFut<Result<u64, HistoryError>> {
+            let me = self.clone();
+            Box::pin(async move {
+                me.clears_started.fetch_add(1, Ordering::SeqCst);
+                me.wait_writes().await;
+                if me.fail_clear.load(Ordering::SeqCst) || me.fail.load(Ordering::SeqCst) {
+                    return Err(HistoryError::NotSaved("injected".into()));
+                }
+                let mut s = me.state.lock().unwrap();
+                s.events.retain(|e| e.room_id != room);
+                let first = s.last + 1;
+                s.floors.insert(room, first);
+                for e in events {
+                    s.last += 1;
+                    let seq = s.last;
+                    s.events.push(HistoryEvent {
+                        seq,
+                        room_id: e.room_id,
+                        kind: e.kind,
+                        redacted: e.redacted,
+                        body: e.body,
+                    });
+                }
+                Ok(first)
+            })
+        }
+
         fn probe(&self) -> BoxFut<Result<(), HistoryError>> {
             let me = self.clone();
             Box::pin(async move {
@@ -502,6 +605,71 @@ pub(crate) mod mem {
                 let s = me.state.lock().unwrap();
                 let ids: BTreeSet<String> = s.events.iter().map(|e| e.room_id.clone()).collect();
                 Ok(ids.into_iter().collect())
+            })
+        }
+
+        /// As the real one (G8a): the set's events before `before_seq`, newest first, at most
+        /// `limit`, and whether older ones exist. A damaged row in the page fails it.
+        fn page_rooms(
+            &self,
+            rooms: Vec<String>,
+            before_seq: Option<u64>,
+            limit: usize,
+        ) -> BoxFut<Result<(Vec<HistoryEvent>, bool), HistoryError>> {
+            let me = self.clone();
+            Box::pin(async move {
+                let reading = Reading::new(&me);
+                me.wait_reads().await;
+                tokio::task::yield_now().await;
+                let s = me.state.lock().unwrap();
+                let all: Vec<&HistoryEvent> = s
+                    .events
+                    .iter()
+                    .rev()
+                    .filter(|e| rooms.contains(&e.room_id) && before_seq.is_none_or(|b| e.seq < b))
+                    .collect();
+                let more = all.len() > limit;
+                let page: Vec<HistoryEvent> = all.into_iter().take(limit).cloned().collect();
+                let out = if page.iter().any(|e| s.corrupt.contains(&e.seq)) {
+                    Err(HistoryError::Corrupt("injected".into()))
+                } else {
+                    Ok((page, more))
+                };
+                drop(s);
+                drop(reading);
+                out
+            })
+        }
+
+        /// As the real one (G8a): the set's newest `limit` events, oldest first. A damaged row
+        /// among them fails it.
+        fn recent_rooms(
+            &self,
+            rooms: Vec<String>,
+            limit: usize,
+        ) -> BoxFut<Result<Vec<HistoryEvent>, HistoryError>> {
+            let me = self.clone();
+            Box::pin(async move {
+                let reading = Reading::new(&me);
+                me.wait_reads().await;
+                tokio::task::yield_now().await;
+                let s = me.state.lock().unwrap();
+                let mut out: Vec<HistoryEvent> = s
+                    .events
+                    .iter()
+                    .rev()
+                    .filter(|e| rooms.contains(&e.room_id))
+                    .take(limit)
+                    .cloned()
+                    .collect();
+                let corrupt = out.iter().any(|e| s.corrupt.contains(&e.seq));
+                drop(s);
+                drop(reading);
+                if corrupt {
+                    return Err(HistoryError::Corrupt("injected".into()));
+                }
+                out.reverse();
+                Ok(out)
             })
         }
     }

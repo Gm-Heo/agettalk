@@ -17,6 +17,27 @@ bool isForbiddenDisplayRune(int c) =>
     c == 0xfeff ||
     (c >= 0xfff9 && c <= 0xfffb);
 
+/// [isForbiddenDisplayRune] 밖이지만 화면에서 보이지 않는 서식 문자(Cf 등): combining grapheme joiner,
+/// 아랍 숫자 기호·끝 표시, 시리아 약어 표시, 이집트 상형·두플로얀·음악 서식 제어, 짝 없는 surrogate.
+/// 화면의 [isHiddenRemoteChar](`safe_cli_text.dart`)는 이것과 [isForbiddenDisplayRune]·tag 문자를 합친
+/// **한 목록**이다. 이름 규칙([isValidName])은 Rust 와 같아야 하므로 이것을 거부하지 않는다: 대신
+/// 이름을 그릴 때 이 문자를 `⟨U+XXXX⟩` 로 보인다(보이지 않는 글자 하나만 다른 두 이름이 같게 보이지
+/// 않게, `displayRemoteName`).
+bool isInvisibleFormatRune(int c) =>
+    c == 0x034f ||
+    (c >= 0x0600 && c <= 0x0605) ||
+    c == 0x06dd ||
+    c == 0x070f ||
+    (c >= 0x0890 && c <= 0x0891) ||
+    c == 0x08e2 ||
+    c == 0x110bd ||
+    c == 0x110cd ||
+    (c >= 0x13430 && c <= 0x1343f) ||
+    (c >= 0x1bca0 && c <= 0x1bca3) ||
+    (c >= 0x1d173 && c <= 0x1d17a) ||
+    (c >= 0xe0000 && c <= 0xe007f) ||
+    (c >= 0xd800 && c <= 0xdfff);
+
 /// 이모지 및 관련 문자 (Rust `is_emoji_char`).
 bool isEmojiRune(int c) =>
     c == 0x20e3 ||

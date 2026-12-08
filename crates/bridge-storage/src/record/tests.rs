@@ -332,6 +332,12 @@ fn chain() -> &'static [Index] {
             network: Default::default(),
             exec_profiles: Default::default(),
             history: None,
+            cert_grace: Default::default(),
+            last_seen: Default::default(),
+            retention: Default::default(),
+            key_change: Default::default(),
+            ai: Default::default(),
+            orch: Default::default(),
         };
         let mut snap = db::initialize(&mut conn, &sealer, db::SCHEMA, state).unwrap();
         let mut all = vec![snap.index.clone()];

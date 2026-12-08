@@ -219,6 +219,9 @@ struct InputSubmitWire {
     room_id: String,
     mode: String,
     text: String,
+    /// L7: ask for the unmasked result of `@c` SQL. Absent = `false`.
+    #[serde(default)]
+    export: bool,
 }
 
 /// `input.submit`. `mode` is the client's claim; S2 re-derives it from `text` and refuses a
@@ -229,6 +232,10 @@ pub struct InputSubmit {
     pub room_id: String,
     pub mode: InputMode,
     pub text: String,
+    /// `true`: an export (L7): `@c` SQL in a DB room whose result is sent **unmasked**. Only
+    /// with `mode: direct`. The daemon requires the device permission
+    /// [`crate::sensitive::DB_EXPORT_PERMISSION`] and a signed `db.export` approval every time.
+    pub export: bool,
 }
 
 impl std::fmt::Debug for InputSubmit {
@@ -236,6 +243,7 @@ impl std::fmt::Debug for InputSubmit {
         f.debug_struct("InputSubmit")
             .field("room_id", &self.room_id)
             .field("mode", &self.mode)
+            .field("export", &self.export)
             .field("text_len", &self.text.len())
             .finish_non_exhaustive()
     }
@@ -294,6 +302,9 @@ pub struct SecretSubmit {
     pub attempt_id: String,
     pub field: String,
     pub value: Zeroizing<String>,
+    /// The pages of `value`'s buffer, kept out of the page file while this lives (L6, best
+    /// effort: [`crate::secret_mem`]). Declared after `value`, so the value is wiped first.
+    _lock: crate::secret_mem::PageLock,
 }
 
 impl std::fmt::Debug for SecretSubmit {
@@ -360,10 +371,12 @@ fn parse_secret_submit(
     let meta: SecretSubmitMeta = payload(Value::Object(map))?;
     id(&meta.attempt_id)?;
     id(&meta.field)?;
+    let lock = crate::secret_mem::PageLock::of_string(&value);
     Ok(SecretSubmit {
         attempt_id: meta.attempt_id,
         field: meta.field,
         value,
+        _lock: lock,
     })
 }
 
@@ -422,10 +435,15 @@ pub fn parse_room_command(
             if p.text.is_empty() {
                 return Err(invalid("text empty"));
             }
+            // An export is always a direct (`@c`) statement: a plain query has no export.
+            if p.export && mode != InputMode::Direct {
+                return Err(invalid("export needs mode direct"));
+            }
             RoomCommand::InputSubmit(InputSubmit {
                 room_id: p.room_id,
                 mode,
                 text: p.text,
+                export: p.export,
             })
         }
         "approval.sign" => {
@@ -501,6 +519,11 @@ event!("room.state", RoomState {
     /// The PC-registered profile this room uses, and its display target.
     profile_id: String,
     target: String,
+    /// DB rooms only: the PC-registered profile's read-only flag (`true` = the session is opened
+    /// read-only and `@c` SQL outside the read-only allowlist needs approval; `false` = changes
+    /// are possible). Absent for SSH rooms. Display only: the server enforces it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_only: Option<bool>,
     /// `lifecycle::SessionState::as_str`, or `"none"` with no session.
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -799,6 +822,10 @@ event!("approval.challenge", ApprovalChallenge {
     cwd: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     key_id: Option<String>,
+    /// The public fingerprint (`SHA256:...`) of the SSH key `keyId` names, shown with the
+    /// approval and signed (PROTOCOL §10.3). Present exactly with `keyId`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_fingerprint: Option<String>,
     /// The verified SSH host key's fingerprint (`SHA256:...`), shown with the approval and
     /// signed (PROTOCOL §10.3). Absent for a DB room without a tunnel.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -827,6 +854,7 @@ impl ApprovalChallenge {
             profile_digest: text_digest_hex(&binding.profile_digest),
             cwd: binding.cwd.clone(),
             key_id: binding.key_id.clone(),
+            key_fingerprint: binding.key_fingerprint.clone(),
             host_key: binding.host_key.clone(),
             text: text.to_owned(),
             text_digest: text_digest_hex(&binding.text_digest),
@@ -845,6 +873,10 @@ event!("command.state", CommandStateEvent {
     exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'static str>,
+    /// A failed `@c` SQL: the database's own error number (`mysql:<n>`, `sqlstate:<5>`,
+    /// `ora:<n>`; PROTOCOL §10.6). Never the server's message text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_detail: Option<String>,
 });
 
 event!("output.chunk", OutputChunk {
@@ -962,19 +994,33 @@ pub struct DbColumn {
     pub name: String,
     #[serde(rename = "type")]
     pub column_type: String,
+    /// L8: the Bridge masked every value of this column (the profile's sensitive column
+    /// policy); its cells are all [`DbCell::masked`]. Absent when `false`.
+    #[serde(skip_serializing_if = "is_false")]
+    pub masked: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 event!("db.result.schema", DbResultSchema {
     room_id: String,
     request_id: String,
     columns: Vec<DbColumn>,
+    /// L7: this is the result of an approved export (`db.export`): nothing was masked. Absent
+    /// when `false`. Only such a result may ever be exported from the phone.
+    #[serde(skip_serializing_if = "is_false")]
+    export: bool,
 });
 
 /// Tagged DB cell. Numbers are strings (precision), times are the server's text, BLOBs carry
 /// only length and type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DbCell {
-    /// `null` | `int` | `dec` | `str` | `bytes` | `dt` | `json`.
+    /// `null` | `int` | `dec` | `str` | `bytes` | `dt` | `json` | `bool` | `other` | `masked`.
+    /// A `masked` cell (L8) has no other field: not the value, its length, or whether it was
+    /// `NULL`.
     pub t: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub v: Option<String>,
@@ -982,6 +1028,37 @@ pub struct DbCell {
     pub len: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trunc: Option<bool>,
+}
+
+impl DbCell {
+    /// A value the Bridge masked (L8): only the tag.
+    pub fn masked() -> Self {
+        Self {
+            t: "masked",
+            v: None,
+            len: None,
+            trunc: None,
+        }
+    }
+}
+
+/// Mask one result in place (L8): every cell of a column whose `plan` entry is `true` becomes
+/// [`DbCell::masked`] and the column is marked. `plan` comes from
+/// [`crate::sensitive::mask_plan`]; a length that differs from `columns` masks everything
+/// (fail closed). Rows shorter or longer than the columns are masked in full too.
+pub fn mask_result(columns: &mut [DbColumn], rows: &mut [Vec<DbCell>], plan: &[bool]) {
+    let all = plan.len() != columns.len();
+    for (i, c) in columns.iter_mut().enumerate() {
+        c.masked = all || plan[i];
+    }
+    for row in rows.iter_mut() {
+        let row_all = all || row.len() != columns.len();
+        for (i, cell) in row.iter_mut().enumerate() {
+            if row_all || plan[i] {
+                *cell = DbCell::masked();
+            }
+        }
+    }
 }
 
 event!("db.result.rows", DbResultRows {
@@ -1587,8 +1664,82 @@ mod tests {
         );
         ok(
             "input.submit",
-            with(v, "text", json!("a".repeat(limits::MAX_INPUT_TEXT_BYTES))),
+            with(
+                v.clone(),
+                "text",
+                json!("a".repeat(limits::MAX_INPUT_TEXT_BYTES)),
+            ),
         );
+        // L7: `export` is optional, a boolean, and only with `mode: direct`.
+        match ok("input.submit", v.clone()) {
+            RoomCommand::InputSubmit(i) => assert!(!i.export),
+            other => panic!("{other:?}"),
+        }
+        match ok("input.submit", with(v.clone(), "export", json!(true))) {
+            RoomCommand::InputSubmit(i) => assert!(i.export),
+            other => panic!("{other:?}"),
+        }
+        assert!(parse("input.submit", with(v.clone(), "export", json!("yes"))).is_err());
+        let query = with(v, "mode", json!("query"));
+        assert!(parse("input.submit", with(query.clone(), "export", json!(true))).is_err());
+        ok("input.submit", with(query, "export", json!(false)));
+    }
+
+    /// L8: a masked column has only the tag in every cell (no value, length or NULL), the
+    /// column says so, and anything that doesn't line up is masked in full.
+    #[test]
+    fn mask_result_hides_value_length_and_null() {
+        let col = |n: &str| DbColumn {
+            name: n.into(),
+            column_type: "VARCHAR".into(),
+            masked: false,
+        };
+        let cell = |v: Option<&str>| match v {
+            None => DbCell {
+                t: "null",
+                v: None,
+                len: None,
+                trunc: None,
+            },
+            Some(s) => DbCell {
+                t: "str",
+                v: Some(s.into()),
+                len: Some(s.len() as u64),
+                trunc: Some(false),
+            },
+        };
+        let mut columns = vec![col("id"), col("password")];
+        let mut rows = vec![
+            vec![cell(Some("1")), cell(Some("hunter2"))],
+            vec![cell(Some("2")), cell(None)],
+            vec![cell(Some("3"))],
+        ];
+        mask_result(&mut columns, &mut rows, &[false, true]);
+        assert!(!columns[0].masked && columns[1].masked);
+        assert_eq!(rows[0][0], cell(Some("1")));
+        assert_eq!(rows[0][1], DbCell::masked());
+        assert_eq!(rows[1][1], DbCell::masked(), "NULL is not told apart");
+        assert_eq!(
+            rows[2],
+            vec![DbCell::masked()],
+            "a short row is masked in full"
+        );
+        let json = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(
+            json,
+            json!([{"t":"str","v":"1","len":1,"trunc":false},{"t":"masked"}])
+        );
+        let json = serde_json::to_value(&columns).unwrap();
+        assert_eq!(
+            json,
+            json!([{"name":"id","type":"VARCHAR"},{"name":"password","type":"VARCHAR","masked":true}])
+        );
+        // A plan of the wrong length masks everything.
+        let mut columns = vec![col("id")];
+        let mut rows = vec![vec![cell(Some("1"))]];
+        mask_result(&mut columns, &mut rows, &[]);
+        assert!(columns[0].masked);
+        assert_eq!(rows[0][0], DbCell::masked());
     }
 
     #[test]
@@ -1678,6 +1829,7 @@ mod tests {
             profile_digest: reg.current_digest("prof-1").unwrap(),
             cwd: String::new(),
             key_id: None,
+            key_fingerprint: None,
             host_key: Some("SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into()),
             text_digest: sha256(b"DELETE FROM t"),
         };
@@ -1690,6 +1842,7 @@ mod tests {
         assert_eq!(p["expiresAt"], "2026-12-02T00:00:30.000Z");
         assert_eq!(p["nonce"].as_str().unwrap().len(), 43);
         assert!(p.get("keyId").is_none());
+        assert!(p.get("keyFingerprint").is_none());
         assert_eq!(
             p["hostKey"],
             "SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"

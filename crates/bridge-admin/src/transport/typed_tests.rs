@@ -3888,6 +3888,7 @@ async fn a_server_answers_snapshot_and_operation_get_while_shutting_down() {
                 server_name: "PC",
                 service_addr: None,
                 server_key_fingerprint: "",
+                server_cert: None,
                 first_run: false,
                 pairing: None,
                 device_count: 1,

@@ -77,7 +77,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bridge_protocol::ServerEvent;
-use bridge_protocol::messages::{HistoryPage, SyncRequest};
+use bridge_protocol::messages::{HistoryClear, HistoryPage, SyncRequest};
 use bridge_rooms::RoomError;
 use bridge_rooms::acl::RoomPermission;
 use bridge_rooms::wire;
@@ -90,7 +90,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::{AiLive, Live, audit_ok, delivery_payload, lease_view_json};
+use super::{AiLive, Live, PcClearRefused, audit_ok, delivery_payload, lease_view_json};
 use crate::rooms::ai::{
     ActivityState, AiEvent, AiRoomHandle, AiRoomRecord, DeliveryState, LeaseView, Phase,
 };
@@ -177,6 +177,39 @@ pub(in crate::rooms::live) enum SeqIn {
     Items(Vec<Item>),
     /// Answered once everything before it was handled.
     Flush(oneshot::Sender<()>),
+    /// `history.clear` / the PC's `historyClear` (H3, H4): handled alone, in queue order, by
+    /// [`AiLive::begin_clear`]. The room's phase is checked there, so a start that came after
+    /// the request's own check either is seen (refused) or has its events queued after this
+    /// (kept); the deletion, `room.history_cleared` and the room's state are one transaction.
+    Clear {
+        room: String,
+        done: oneshot::Sender<ClearOutcome>,
+    },
+}
+
+/// How a [`SeqIn::Clear`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClearOutcome {
+    /// Deleted; `room.history_cleared` and the room's state are committed (and sent).
+    Cleared,
+    /// No such stored room any more.
+    NotFound,
+    /// Its process runs (started after the request was checked): nothing deleted.
+    Running,
+    /// Not done. `unknown`: it is not known whether it was (the history stopped).
+    Failed { unknown: bool },
+}
+
+/// What a [`SeqIn::Clear`]'s commit means for its requester.
+fn clear_outcome(results: &[Result<u64, HistoryError>], expected: usize) -> ClearOutcome {
+    if results.len() == expected && results.iter().all(Result::is_ok) {
+        return ClearOutcome::Cleared;
+    }
+    let unknown = results.len() != expected
+        || results
+            .iter()
+            .any(|r| r.as_ref().is_err_and(|e| !e.nothing_written()));
+    ClearOutcome::Failed { unknown }
 }
 
 /// What the sequencer keeps between batches.
@@ -328,6 +361,34 @@ enum After {
     LeaseLost(String),
     /// An answer's `interaction.resolved{consumed}` (S9): recorded, it may be written.
     Answer(String),
+    /// The AI talk group's `message.user` (its `messageId`): only once it is committed are the
+    /// per-agent deliveries made (SEC-TALK-03); not committed, nothing is delivered.
+    GroupUser(String),
+}
+
+/// An event of the AI talk group's own room (`message.user`, a per-agent `message.delivery`
+/// that failed before any lane had it), stored under the group's id like any AI room event.
+pub(super) fn group_item(
+    creator: &str,
+    room: &str,
+    kind: &'static str,
+    payload: Value,
+    persist: bool,
+    group_user: Option<String>,
+) -> Item {
+    Item {
+        creator: creator.to_owned(),
+        room: room.to_owned(),
+        kind,
+        payload,
+        lease: None,
+        is_state: false,
+        state: None,
+        persist,
+        redacted: false,
+        at: now_text(),
+        after: group_user.map_or(After::None, After::GroupUser),
+    }
 }
 
 /// One event of a batch.
@@ -365,6 +426,8 @@ enum Work {
         items: Vec<Item>,
         flushes: Vec<oneshot::Sender<()>>,
         rx: oneshot::Receiver<Results>,
+        /// A [`SeqIn::Clear`]'s commit: told how it ended.
+        cleared: Option<oneshot::Sender<ClearOutcome>>,
     },
     Probe(oneshot::Receiver<Result<(), HistoryError>>),
 }
@@ -485,7 +548,20 @@ async fn sequencer(live: Weak<Live>, rx: Arc<tokio::sync::Mutex<mpsc::Receiver<S
         // Unavailable (an abandoned commit): batches go on, without appending.
         let free = pending.as_ref().is_none_or(|p| p.abandoned);
         if free && !held.is_empty() {
-            let n = held.len().min(BATCH);
+            // A clear goes alone, after everything queued before it and before what came after.
+            if let Some(SeqIn::Clear { .. }) = held.front()
+                && let Some(SeqIn::Clear { room, done }) = held.pop_front()
+            {
+                if let Some(p) = ai.begin_clear(&l, room, done, pending.is_some()) {
+                    pending = Some(p);
+                }
+                continue;
+            }
+            let n = held
+                .iter()
+                .take(BATCH)
+                .take_while(|x| !matches!(x, SeqIn::Clear { .. }))
+                .count();
             let batch: Vec<SeqIn> = held.drain(..n).collect();
             if let Some(p) = ai.begin_batch(&l, batch, pending.is_some()) {
                 pending = Some(p);
@@ -561,10 +637,25 @@ async fn sequencer(live: Weak<Live>, rx: Arc<tokio::sync::Mutex<mpsc::Receiver<S
                             continue;
                         };
                         match (p.work, got) {
-                            (Work::Batch { items, flushes, .. }, Got::Batch(results)) => {
+                            (
+                                Work::Batch {
+                                    items,
+                                    flushes,
+                                    cleared,
+                                    ..
+                                },
+                                Got::Batch(results),
+                            ) => {
+                                let outcome = cleared.map(|tx| {
+                                    let expected = items.iter().filter(|i| i.persist).count();
+                                    (tx, clear_outcome(&results, expected))
+                                });
                                 ai.finish_batch(&l, items, results, p.late);
                                 for f in flushes {
                                     let _ = f.send(());
+                                }
+                                if let Some((tx, o)) = outcome {
+                                    let _ = tx.send(o);
                                 }
                                 if p.abandoned {
                                     tracing::warn!(
@@ -802,6 +893,58 @@ impl AiLive {
             .remove(&id);
     }
 
+    /// What a clear stores in the same transaction as the deletion (H3, [`Self::begin_clear`]):
+    /// `room.history_cleared` and the room's state as it is now (its phase and generation), both
+    /// persistent. The state keeps a restart's generation counting on from the cleared ones.
+    fn clear_items(&self, live: &Arc<Live>, h: &AiRoomHandle) -> Vec<Item> {
+        let room = h.room_id().to_owned();
+        let creator = h.created_by().to_owned();
+        let at = now_text();
+        let (phase, generation) = (h.phase(), h.generation());
+        let info = self.info(live, h);
+        let state = Self::state_payload(
+            &room,
+            &info,
+            phase,
+            generation,
+            h.session_id().as_deref(),
+            h.input_locked(),
+            Value::Null,
+        );
+        let cleared = json!({"v": wire::EVENT_VERSION, "roomId": room});
+        {
+            let mut s = self.seq_state();
+            s.forget(&room);
+            s.changed(&room, phase, generation);
+        }
+        let item = |kind: &'static str, payload: Value, state: Option<(Phase, u32)>| Item {
+            creator: creator.clone(),
+            room: room.clone(),
+            kind,
+            payload,
+            lease: if state.is_some() {
+                h.lease_view()
+            } else {
+                None
+            },
+            is_state: state.is_some(),
+            state,
+            persist: true,
+            redacted: false,
+            at: at.clone(),
+            after: After::None,
+        };
+        let mut v = vec![
+            item("room.history_cleared", cleared, None),
+            item("room.state", state, Some((phase, generation))),
+        ];
+        // A lane's clear (only the PC clears one) names its group and agent.
+        for it in &mut v {
+            self.tag_lane_payload(live, &it.room, &mut it.payload);
+        }
+        v
+    }
+
     /// Pending prompts past their `expiresAt` are `expired` (S9), recorded and sent like the
     /// others. From the ticker.
     pub(super) fn expire_answers(&self) {
@@ -959,14 +1102,58 @@ impl AiLive {
             }
             _ => return,
         };
+        let mut p = p;
+        // A lane's stream (deltas, gaps, screen, activity) names its group and agent too.
+        self.tag_lane_payload(live, &room, &mut p);
         let ev = super::ai_event(kind, &room, None, p);
         for d in self.viewers(live, &room, creator) {
             live.outbox.try_send_ai(&d, &ev);
         }
     }
 
-    /// One lifecycle event, made ready for the commit. `None`: nothing to send.
+    /// One lifecycle event, made ready for the commit. `None`: nothing to send. An AI talk group
+    /// lane's events also name their group, agent and turn (design §4.3, PROTOCOL §12.3):
+    /// `groupId`, `agentId`, `turn{groupMessageId}` (the last message written to the lane), and
+    /// a lane `message.delivery` its `groupMessageId`.
     fn prepare(&self, live: &Arc<Live>, creator: String, ev: AiEvent) -> Option<Item> {
+        let mut it = self.prepare_event(live, creator, ev)?;
+        let Some(tag) = self.lane_tag(live, &it.room) else {
+            return Some(it);
+        };
+        // A group delivery's state is the group's (PROTOCOL §12.3): `{v, roomId:<group>,
+        // groupMessageId, agentId, state, reason?}`, stored under the group.
+        if it.kind == "message.delivery"
+            && let Some(m) = it.payload.get("messageId").and_then(Value::as_str)
+            && let Some(g) = self.group_message_of(m)
+        {
+            let mut p = json!({
+                "v": wire::EVENT_VERSION,
+                "roomId": tag.group_id,
+                "groupMessageId": g,
+                "agentId": tag.agent_id,
+                "state": it.payload["state"],
+            });
+            if let Some(r) = it.payload.get("reason") {
+                p["reason"] = r.clone();
+            }
+            it.payload = p;
+            it.persist = self.stored().contains(&tag.group_id);
+            it.room = tag.group_id;
+            return Some(it);
+        }
+        // Every other lane event: its §11 payload, with `groupId`, `agentId`, `project?` and
+        // `turn{groupMessageId, laneId}` (the last group message handed to the lane: an order
+        // mark, not a claim that this answers it). Approval cards stay the lane's (TG-D9; the
+        // approve-v1 binding is unchanged).
+        let _ = tag;
+        self.tag_lane_payload(live, &it.room, &mut it.payload);
+        if INTERACTION_KINDS.contains(&it.kind) {
+            self.note_card(&it.room, it.kind, &it.payload);
+        }
+        Some(it)
+    }
+
+    fn prepare_event(&self, live: &Arc<Live>, creator: String, ev: AiEvent) -> Option<Item> {
         let at = now_text();
         let stored = |room: &str| self.stored().contains(room);
         let item = |room: String, kind, payload, persist, after| Item {
@@ -1304,7 +1491,16 @@ impl AiLive {
                 SeqIn::Flush(tx) => flushes.push(tx),
                 SeqIn::Event { creator, ev } => items.extend(self.prepare(live, creator, *ev)),
                 SeqIn::Items(v) => items.extend(v),
+                // Never batched (the sequencer takes a clear alone); fail closed if it were.
+                SeqIn::Clear { done, .. } => {
+                    let _ = done.send(ClearOutcome::Failed { unknown: false });
+                }
             }
+        }
+        // Every lane-scoped item (whatever made it: restart, expiry, answers, …) names its
+        // group and agent, stored and sent alike (PROTOCOL §12.3).
+        for it in &mut items {
+            self.tag_lane_payload(live, &it.room, &mut it.payload);
         }
         let news: Vec<NewEvent> = items
             .iter()
@@ -1343,7 +1539,69 @@ impl AiLive {
             }
         });
         Some(Pending {
-            work: Work::Batch { items, flushes, rx },
+            work: Work::Batch {
+                items,
+                flushes,
+                rx,
+                cleared: None,
+            },
+            started: Instant::now(),
+            late: false,
+            abandoned: false,
+        })
+    }
+
+    /// A [`SeqIn::Clear`] (H3, H4, review B2/B3). Checked here, in queue order: the room must
+    /// still be stored and its process must not run (a start that came after this check queues
+    /// its events after the clear, so they are kept). Then one transaction deletes the room's
+    /// events and stores `room.history_cleared` and the room's state as it is now (its phase and
+    /// generation, so a restart counts on from it); that commit is handled like a batch's (sent
+    /// once committed, a failure locks the room's input like any failed write). `None`: answered
+    /// already.
+    fn begin_clear(
+        &self,
+        live: &Arc<Live>,
+        room: String,
+        done: oneshot::Sender<ClearOutcome>,
+        unavailable: bool,
+    ) -> Option<Pending> {
+        let h = self.rooms.get(&room);
+        let refused = match &h {
+            None => Some(ClearOutcome::NotFound),
+            Some(_) if !self.stored().contains(&room) => Some(ClearOutcome::NotFound),
+            Some(h) if h.phase().is_running() => Some(ClearOutcome::Running),
+            Some(_) if unavailable => Some(ClearOutcome::Failed { unknown: false }),
+            Some(_) => None,
+        };
+        let (Some(h), None) = (h, refused) else {
+            let _ = done.send(refused.unwrap_or(ClearOutcome::NotFound));
+            return None;
+        };
+        let items = self.clear_items(live, &h);
+        let news: Vec<NewEvent> = items
+            .iter()
+            .map(|i| NewEvent::new(i.room.clone(), i.kind, i.body()))
+            .collect();
+        let n = news.len();
+        let (tx, rx) = oneshot::channel();
+        let commit = self.log.clear_room_with(room, news);
+        let weak = Arc::downgrade(live);
+        self.runtime.spawn(async move {
+            let results: Results = match commit.await {
+                Ok(first) => (first..).take(n).map(Ok).collect(),
+                Err(e) => (0..n).map(|_| Err(e.clone())).collect(),
+            };
+            if let Err(results) = tx.send(results) {
+                orphaned(&weak, &results);
+            }
+        });
+        Some(Pending {
+            work: Work::Batch {
+                items,
+                flushes: Vec::new(),
+                rx,
+                cleared: Some(done),
+            },
             started: Instant::now(),
             late: false,
             abandoned: false,
@@ -1408,16 +1666,44 @@ impl AiLive {
     /// Fail closed: the room's input locks; its viewers learn it once (`history.unavailable`).
     /// The next write that works unlocks it ([`Self::history_works`]).
     fn lock_room(&self, live: &Arc<Live>, room: &str, creator: &str) {
-        self.seq_state().write_blocked.insert(room.to_owned());
+        let fresh = self.seq_state().write_blocked.insert(room.to_owned());
+        // The AI talk group (no process of its own): a group event not recorded locks every
+        // lane's input too (nothing more reaches an agent), and the group's viewers learn it
+        // once; `group_message_send` and `deliver` refuse while the group is locked.
+        if self.is_group_room(live, room) {
+            for lane in self.group_rooms(live, room).into_iter().skip(1) {
+                let lane_creator = self
+                    .rooms
+                    .get(&lane)
+                    .map(|h| h.created_by().to_owned())
+                    .unwrap_or_default();
+                self.lock_room(live, &lane, &lane_creator);
+            }
+            // What the group keeps of delivered texts goes; what waits for a folder fails.
+            self.group_history_locked(live);
+            if fresh {
+                let p = json!({
+                    "v": wire::EVENT_VERSION,
+                    "roomId": room,
+                    "code": "history.unavailable",
+                });
+                let ev = super::ai_event("history.unavailable", room, None, p);
+                for d in self.viewers(live, room, creator) {
+                    live.outbox.try_send_ai(&d, &ev);
+                }
+            }
+            return;
+        }
         let Some(h) = self.rooms.get(room) else {
             return;
         };
         if h.history_failed() {
-            let p = json!({
+            let mut p = json!({
                 "v": wire::EVENT_VERSION,
                 "roomId": room,
                 "code": "history.unavailable",
             });
+            self.tag_lane_payload(live, room, &mut p);
             let ev = super::ai_event("history.unavailable", room, None, p);
             for d in self.viewers(live, room, creator) {
                 live.outbox.try_send_ai(&d, &ev);
@@ -1442,6 +1728,23 @@ impl AiLive {
             v
         };
         for room in rooms {
+            // The AI talk group: its viewers get its `room.state` (historyUnavailable false).
+            if self.is_group_room(live, &room) {
+                tracing::info!(room = %room, "the history records again; the AI group takes messages again");
+                live.outbox.ai_unavailable_clear(&room);
+                let creator = live
+                    .rooms
+                    .lock()
+                    .and_then(|g| g.ai_group().map(|e| e.creator().to_owned()))
+                    .unwrap_or_default();
+                for d in self.viewers(live, &room, &creator) {
+                    if let Some(p) = self.group_state(live, &d) {
+                        live.outbox
+                            .try_send_ai(&d, &super::ai_event("room.state", &room, None, p));
+                    }
+                }
+                continue;
+            }
             let Some(h) = self.rooms.get(&room) else {
                 continue;
             };
@@ -1451,7 +1754,8 @@ impl AiLive {
             tracing::info!(room = %room, "the history records again; the AI room's input is unlocked");
             live.outbox.ai_unavailable_clear(&room);
             for d in self.viewers(live, &room, h.created_by()) {
-                let p = self.state_now(live, &h, &d);
+                let mut p = self.state_now(live, &h, &d);
+                self.tag_lane_payload(live, &room, &mut p);
                 live.outbox
                     .try_send_ai(&d, &super::ai_event("room.state", &room, None, p));
             }
@@ -1492,6 +1796,12 @@ impl AiLive {
             }
             if !(late && it.persist) {
                 self.recorded(&it);
+                if let After::GroupUser(gmid) = &it.after {
+                    // Committed: now (and only now) the agents get it (SEC-TALK-03).
+                    self.group_user_committed(live, gmid);
+                }
+            } else if let After::GroupUser(gmid) = &it.after {
+                self.group_user_failed(live, gmid);
             }
             self.send(live, &it, seq);
         }
@@ -1520,7 +1830,7 @@ impl AiLive {
                     h.answer_recorded(request);
                 }
             }
-            After::None | After::LeaseLost(_) => {}
+            After::None | After::LeaseLost(_) | After::GroupUser(_) => {}
         }
     }
 
@@ -1541,7 +1851,11 @@ impl AiLive {
                 }
                 // Its room locks below: the answer fails there (`stale`), never written.
                 After::None | After::LeaseLost(_) | After::Answer(_) => {}
+                // Not committed: no agent gets it.
+                After::GroupUser(gmid) => self.group_user_failed(live, gmid),
             }
+        } else if let After::GroupUser(gmid) = &it.after {
+            self.group_user_failed(live, gmid);
         }
         self.lock_room(live, &it.room, &it.creator);
     }
@@ -1578,6 +1892,17 @@ impl AiLive {
         for d in &viewers {
             live.outbox.try_send_ai(d, &ev);
         }
+    }
+
+    /// Hand a clear to the sequencer ([`SeqIn::Clear`]), from a task of its own (its queue may
+    /// be full). The receiver is told how it ended; it fails if the sequencer is gone.
+    fn queue_clear(&self, room: String) -> oneshot::Receiver<ClearOutcome> {
+        let (done, rx) = oneshot::channel();
+        let seq_tx = self.seq_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = seq_tx.send(SeqIn::Clear { room, done }).await;
+        });
+        rx
     }
 
     /// Every event the rooms emitted so far has been handled by the sequencer (a shutdown,
@@ -1623,11 +1948,19 @@ impl AiLive {
             return HashSet::new();
         };
         let stored = self.stored();
-        g.ai_rooms
-            .iter()
-            .filter(|(id, e)| stored.contains(*id) && e.acl.allows(device, RoomPermission::View))
-            .map(|(id, _)| id.clone())
-            .collect()
+        // A lane's `view` is its group's, read now (SEC-TALK-04); the group's own room too.
+        let may = |id: &str| {
+            stored.contains(id)
+                && g.ai_acl(id)
+                    .is_some_and(|acl| acl.allows(device, RoomPermission::View))
+        };
+        let mut out: HashSet<String> = g.ai_rooms.keys().filter(|id| may(id)).cloned().collect();
+        if let Some(group) = g.ai_group()
+            && may(&group.record.room_id)
+        {
+            out.insert(group.record.room_id.clone());
+        }
+        out
     }
 
     /// Rooms `device` may `view` whose input is locked because the history does not record
@@ -1694,22 +2027,42 @@ impl AiLive {
         crid: &str,
         damaged: bool,
     ) -> Result<Option<ServerEvent>, Slow> {
-        let Some(h) = self.rooms.get(room) else {
-            return Ok(None);
+        // The AI talk group has no process: its state is the group entry with its participants
+        // (`participant.state` is not stored; the snapshot carries it, PROTOCOL §12.3).
+        let group = self.is_group_room(live, room);
+        let h = self.rooms.get(room);
+        let state = match (&h, group) {
+            (_, true) => match self.group_state(live, device) {
+                Some(s) => s,
+                None => return Ok(None),
+            },
+            (Some(h), false) => self.state_now(live, h, device),
+            (None, false) => return Ok(None),
         };
-        let state = self.state_now(live, &h, device);
         let mut entry = json!({"roomId": room, "state": state});
-        let read = self
-            .bounded(
+        let read: Result<(Vec<HistoryEvent>, bool), HistoryError> = if group {
+            // The group: its own and its lanes' newest events together, oldest first
+            // (G8a `recent_rooms`, up to `w`: later ones come live).
+            let rooms = self.group_rooms(live, room);
+            self.bounded(self.log.recent_rooms(rooms, GROUP_SNAPSHOT_EVENTS))
+                .await?
+                .map(|v| {
+                    let full = v.len() >= GROUP_SNAPSHOT_EVENTS;
+                    (v.into_iter().filter(|e| e.seq <= w).collect(), full)
+                })
+        } else {
+            self.bounded(
                 self.log
                     .page(room.to_owned(), Some(w.saturating_add(1)), SNAPSHOT_EVENTS),
             )
-            .await?;
+            .await?
+            .map(|p| (p.events, p.more))
+        };
         match read {
-            Ok(page) => {
-                let (events, cut) = Self::entries(live, &page.events, device, SNAPSHOT_BYTES);
+            Ok((page_events, more)) => {
+                let (events, cut) = Self::entries(live, &page_events, device, SNAPSHOT_BYTES);
                 entry["events"] = json!(events);
-                entry["more"] = json!(page.more || cut);
+                entry["more"] = json!(more || cut);
                 entry["history"] = json!(if damaged { "damaged" } else { "ok" });
             }
             Err(e) => {
@@ -1724,7 +2077,12 @@ impl AiLive {
             }
         }
         // `view` again after the read.
-        if !self.allowed(live, &h, device, RoomPermission::View) {
+        let may = match &h {
+            _ if group => self.group_allows(live, device, RoomPermission::View),
+            Some(h) => self.allowed(live, h, device, RoomPermission::View),
+            None => false,
+        };
+        if !may {
             return Ok(None);
         }
         let p = json!({
@@ -1775,7 +2133,10 @@ impl AiLive {
                 }
             }
         }
-        for r in std::mem::take(&mut snap) {
+        for r in self.fold_lanes(live, std::mem::take(&mut snap)) {
+            if !self.lane_states_first(live, &r, device, tx).await {
+                return Ok(false);
+            }
             let damaged = unsettled.contains(&r);
             if let Some(ev) = self
                 .snapshot(live, &r, device, w, epoch, crid, damaged)
@@ -1838,7 +2199,10 @@ impl AiLive {
                 }
             }
         }
-        for r in snap {
+        for r in self.fold_lanes(live, snap) {
+            if !self.lane_states_first(live, &r, device, tx).await {
+                return Ok(false);
+            }
             let damaged = unsettled.contains(&r);
             if let Some(ev) = self
                 .snapshot(live, &r, device, w, epoch, crid, damaged)
@@ -1849,6 +2213,148 @@ impl AiLive {
             }
         }
         Ok(true)
+    }
+}
+
+/// Events in the AI talk group's snapshot (G8a `MAX_ROOMS_RECENT`).
+const GROUP_SNAPSHOT_EVENTS: usize = 50;
+/// Events in one group `history.page` (PROTOCOL §12.1).
+const GROUP_PAGE_MAX: usize = 50;
+
+impl AiLive {
+    /// The group's room and its stored lanes (at most the history's room set: `MAX_LANES` + 1).
+    pub(super) fn group_rooms(&self, live: &Live, group: &str) -> Vec<String> {
+        let Some(g) = live.rooms.lock() else {
+            return vec![group.to_owned()];
+        };
+        std::iter::once(group.to_owned())
+            .chain(
+                g.lanes()
+                    .filter(|e| e.record.group_id.as_deref() == Some(group))
+                    .map(|e| e.record.room_id.clone()),
+            )
+            .collect()
+    }
+
+    /// Rooms to snapshot: a lane is never one of its own (PROTOCOL §12.1); its group's
+    /// snapshot (group and lanes together) stands for it.
+    fn fold_lanes(&self, live: &Live, rooms: BTreeSet<String>) -> BTreeSet<String> {
+        let Some(g) = live.rooms.lock() else {
+            return rooms;
+        };
+        rooms
+            .into_iter()
+            .map(|r| {
+                g.ai_rooms
+                    .get(&r)
+                    .and_then(|e| e.record.group_id.clone())
+                    .unwrap_or(r)
+            })
+            .collect()
+    }
+
+    /// Before the group's snapshot: each lane's `room.state` now (with `groupId`, `agentId`,
+    /// `project?`), so a lane's state is known before its events (an `interaction.detected`
+    /// in the snapshot). False: the WebSocket is gone.
+    async fn lane_states_first(
+        &self,
+        live: &Live,
+        room: &str,
+        device: &str,
+        tx: &mpsc::Sender<ServerEvent>,
+    ) -> bool {
+        if !self.is_group_room(live, room) || !self.group_allows(live, device, RoomPermission::View)
+        {
+            return true;
+        }
+        for lane in self.group_rooms(live, room).into_iter().skip(1) {
+            let Some(h) = self.rooms.get(&lane) else {
+                continue;
+            };
+            let mut p = self.state_now(live, &h, device);
+            self.tag_lane_payload(live, &lane, &mut p);
+            if tx
+                .send(super::ai_event("room.state", &lane, None, p))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether the sequencer could not record `room`'s last write (the group's
+    /// `historyUnavailable`).
+    pub(super) fn seq_state_blocked(&self, room: &str) -> bool {
+        self.seq_state().write_blocked.contains(room)
+    }
+
+    /// `history.page` of the AI talk group (PROTOCOL §12.1): the group's own events and its
+    /// lanes', oldest first in the answer, with the group's `view` (read again after the read;
+    /// SEC-TALK-04). Uses G8a's `page_rooms` (newest first, room floors not applied: a cleared
+    /// lane's older events are gone from the store anyway).
+    pub(super) fn group_history_page(
+        self: &Arc<Self>,
+        live: &Arc<Live>,
+        device: &str,
+        req: HistoryPage,
+        crid: &str,
+    ) -> Result<AiStream, Box<ServerEvent>> {
+        let c = Some(crid);
+        if !self.group_allows(live, device, RoomPermission::View) {
+            return Err(Box::new(error(RoomError::PermDenied.code(), c)));
+        }
+        let rooms = self.group_rooms(live, &req.room_id);
+        let (tx, rx) = mpsc::channel(1);
+        let (ai, live, device, crid) = (
+            self.clone(),
+            live.clone(),
+            device.to_owned(),
+            crid.to_owned(),
+        );
+        self.runtime.clone().spawn(async move {
+            let c = Some(crid.as_str());
+            let t = ai.times();
+            let permit = tokio::time::timeout(t.read_wait, ai.reads.clone().acquire_owned()).await;
+            let Ok(Ok(_permit)) = permit else {
+                let _ = tx.send(error(RoomError::RateLimited.code(), c)).await;
+                return;
+            };
+            // PROTOCOL §12.1: 1..=50 per page.
+            let limit = usize::try_from(req.limit)
+                .unwrap_or(1)
+                .clamp(1, GROUP_PAGE_MAX);
+            let read = ai
+                .bounded(ai.log.page_rooms(rooms, req.before_seq, limit))
+                .await;
+            let ev = if !ai.group_allows(&live, &device, RoomPermission::View) {
+                error(RoomError::PermDenied.code(), c)
+            } else {
+                match read {
+                    Ok(Ok((mut events, more))) => {
+                        // Newest first from the store. The frame limit drops the oldest of
+                        // the page (ascending for the cut), then the answer is newest first
+                        // again: `{v, roomId, events (descending seq), hasMore}`.
+                        events.reverse();
+                        let (mut events, cut) =
+                            AiLive::entries(&live, &events, &device, MAX_FRAME_BYTES);
+                        events.reverse();
+                        let p = json!({
+                            "v": wire::EVENT_VERSION,
+                            "roomId": req.room_id,
+                            "events": events,
+                            "hasMore": more || cut,
+                        });
+                        super::ai_event("history.page.result", &req.room_id, c, p)
+                    }
+                    Ok(Err(HistoryError::Corrupt(_))) => error("history.damaged", c),
+                    Ok(Err(_)) | Err(Slow) => error("history.unavailable", c),
+                }
+            };
+            let _ = tx.send(ev).await;
+        });
+        Ok(AiStream { events: rx })
     }
 }
 
@@ -1922,7 +2428,24 @@ impl Live {
             }
             let blocked = ai.blocked_views(&live, &device);
             let p = json!({"sequence": w, "historyEpoch": epoch, "historyUnavailable": blocked});
-            let _ = tx.send(raw_event("sync.complete", Some(&crid), p)).await;
+            if tx
+                .send(raw_event("sync.complete", Some(&crid), p))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            // `participant.state` is not stored: after the replay, as it is now (§12.3); and
+            // the open lane cards, which the phone does not take from history.
+            let again = ai
+                .states_for(&live, &device)
+                .into_iter()
+                .chain(ai.cards_for(&live, &device));
+            for ev in again {
+                if tx.send(ev).await.is_err() {
+                    return;
+                }
+            }
         });
         Some(Ok(AiStream { events: rx }))
     }
@@ -1955,6 +2478,10 @@ impl Live {
         }
         if !rec.has(perm::ROOM_READ) {
             return refuse(RoomError::PermDenied.code());
+        }
+        // The AI talk group's page: the group and its lanes together (G8a `page_rooms`).
+        if ai.is_group_room(self, &req.room_id) {
+            return ai.group_history_page(self, &device, req, crid);
         }
         let Some(h) = ai.rooms.get(&req.room_id) else {
             return refuse(RoomError::PermDenied.code());
@@ -2001,14 +2528,138 @@ impl Live {
         Ok(AiStream { events: rx })
     }
 
+    /// `history.clear` (H3, PROTOCOL §11.3): the user deletes every stored event of one room.
+    /// Device permission `room.write`, room ACL `connect` (design §5.2), a stored room whose
+    /// process does not run (`ended`, `interrupted`, `failed`: no prompt or input can be waiting,
+    /// so nothing pending loses its card). Then, through the sequencer (committed, then sent to
+    /// every viewer with its `sequence`): `room.history_cleared{roomId}` and the room's
+    /// `room.state` as it is then, so a restart still continues its generation. The answer to
+    /// the device is `history.clear.result{roomId}` once the events are deleted. Nothing is
+    /// sent again or re-run. `Err`: the answer now.
+    pub(crate) fn ai_history_clear(
+        self: &Arc<Self>,
+        rec: &DeviceRecord,
+        raw: &[u8],
+        req: HistoryClear,
+        envelope_room: Option<&str>,
+        crid: &str,
+    ) -> Result<AiStream, Box<ServerEvent>> {
+        let c = Some(crid);
+        let refuse = |code: &str| Err(Box::new(error(code, c)));
+        let Some(ai) = self.ai.get().cloned() else {
+            return refuse(RoomError::NotImplemented.code());
+        };
+        let device = rec.device_id.clone();
+        if !self
+            .limiter()
+            .may_send_frame(&device, std::time::Instant::now())
+        {
+            return refuse(RoomError::RateLimited.code());
+        }
+        if wire::check_unique_keys(raw).is_err() || envelope_room.is_some_and(|e| e != req.room_id)
+        {
+            return refuse(RoomError::Invalid.code());
+        }
+        if !rec.has(perm::ROOM_WRITE) {
+            return refuse(RoomError::PermDenied.code());
+        }
+        // An AI talk group's lane is never cleared from a phone (PROTOCOL §12.1: the phone
+        // never names a lane for history); the group itself has no clear in this version.
+        if ai.is_lane_room(self, &req.room_id) {
+            return refuse(RoomError::PermDenied.code());
+        }
+        let Some(h) = ai.rooms.get(&req.room_id) else {
+            return refuse(RoomError::PermDenied.code());
+        };
+        if !ai.stored().contains(&req.room_id)
+            || !ai.allowed(self, &h, &device, RoomPermission::Connect)
+        {
+            return refuse(RoomError::PermDenied.code());
+        }
+        // A first check; the sequencer checks again, in queue order (review B3).
+        if h.phase().is_running() {
+            return refuse(crate::rooms::ai::AiError::IllegalState.code());
+        }
+        // The deletion and its record are one step of the sequencer, which runs it to its end
+        // (a deletion that ends late is still sent: `room.history_cleared` follows it whenever
+        // it succeeds); the answer waits for it at most `read_each` (the WebSocket sends nothing
+        // else meanwhile).
+        let done_rx = ai.queue_clear(req.room_id.clone());
+        let (tx, rx) = mpsc::channel(1);
+        let crid = crid.to_owned();
+        let room = req.room_id;
+        ai.runtime.clone().spawn(async move {
+            let c = Some(crid.as_str());
+            let ev = match ai.bounded(done_rx).await {
+                Ok(Ok(ClearOutcome::Cleared)) => {
+                    tracing::info!(room = %room, "an AI room's history was cleared by its user");
+                    let p = json!({"v": wire::EVENT_VERSION, "roomId": room});
+                    super::ai_event("history.clear.result", &room, c, p)
+                }
+                Ok(Ok(ClearOutcome::Running)) => {
+                    error(crate::rooms::ai::AiError::IllegalState.code(), c)
+                }
+                Ok(Ok(ClearOutcome::NotFound)) => error(RoomError::PermDenied.code(), c),
+                // Not deleted, or not known in time (then `room.history_cleared` still comes if
+                // the deletion ends well).
+                Ok(Ok(ClearOutcome::Failed { .. }) | Err(_)) | Err(Slow) => {
+                    error("history.unavailable", c)
+                }
+            };
+            let _ = tx.send(ev).await;
+        });
+        Ok(AiStream { events: rx })
+    }
+
+    /// Whether the PC owner may delete one AI room's history now (H4, admin `historyClear`):
+    /// a stored AI room whose process does not run. Changes nothing (the PC writes its audit
+    /// entry before [`Self::pc_history_clear`]).
+    pub(crate) fn pc_history_clear_check(&self, room_id: &str) -> Result<(), PcClearRefused> {
+        let Some(ai) = self.ai.get() else {
+            return Err(PcClearRefused::NotFound);
+        };
+        let Some(h) = ai.rooms.get(room_id) else {
+            return Err(PcClearRefused::NotFound);
+        };
+        if !ai.stored().contains(room_id) {
+            return Err(PcClearRefused::NotFound);
+        }
+        if h.phase().is_running() {
+            return Err(PcClearRefused::Running);
+        }
+        Ok(())
+    }
+
+    /// The PC owner deletes one AI room's history (H4, admin `historyClear`): what a phone's
+    /// `history.clear` does, without the device checks, and refused the same way while the
+    /// room's process runs (checked again by the sequencer). The deletion runs to its end in the
+    /// sequencer; the receiver says how it ended (`room.history_cleared` was committed and sent
+    /// with [`ClearOutcome::Cleared`]).
+    pub(crate) fn pc_history_clear(
+        self: &Arc<Self>,
+        room_id: &str,
+    ) -> Result<oneshot::Receiver<ClearOutcome>, PcClearRefused> {
+        self.pc_history_clear_check(room_id)?;
+        let Some(ai) = self.ai.get() else {
+            return Err(PcClearRefused::NotFound);
+        };
+        Ok(ai.queue_clear(room_id.to_owned()))
+    }
+
     /// A `message.send` whose `(deviceId, clientRequestId)` was seen: the message it made and
     /// its state now (PROTOCOL §11.1). `None`: not remembered (any more), or the device may no
     /// longer see the room: the caller answers `proto.duplicate`.
     pub(crate) fn ai_duplicate(&self, rec: &DeviceRecord, crid: &str) -> Option<ServerEvent> {
         let ai = self.ai.get()?;
         let (room, message, state, reason) = ai.book().lookup(&rec.device_id, crid)?;
-        let h: AiRoomHandle = ai.rooms.get(&room)?;
-        if !ai.allowed(self, &h, &rec.device_id, RoomPermission::View) {
+        // A group message (its `messageId` is the group's): the group's `view`.
+        let may = if ai.is_group_room(self, &room) {
+            ai.group_allows(self, &rec.device_id, RoomPermission::View)
+        } else {
+            let h: AiRoomHandle = ai.rooms.get(&room)?;
+            ai.allowed(self, &h, &rec.device_id, RoomPermission::View)
+        };
+        if !may {
             return None;
         }
         Some(accepted_event(

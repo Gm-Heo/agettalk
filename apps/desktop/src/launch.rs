@@ -3,7 +3,10 @@
 //! # Rules
 //! - Only `agettalk-bridge.exe` from **this GUI exe's own canonical folder** is started: no
 //!   PATH search, no shell, the arguments passed one by one. It gets `--data-dir` with the
-//!   folder that this GUI uses, so both always meet at the same admin pipe.
+//!   folder that this GUI uses, so both always meet at the same admin pipe, and `--log-dir` with
+//!   [`log_dir`] (B3): its standard streams go nowhere, so it logs to `bridge.log` there, with
+//!   size rotation, in a folder only this user can open. Never inside the data folder, which the
+//!   store's checks keep to its own files.
 //! - Detached (`DETACHED_PROCESS`, a process group of its own), stdin, stdout and stderr null,
 //!   and out of the GUI's job (`CREATE_BREAKAWAY_FROM_JOB`). If the job refuses the breakaway,
 //!   it is tried once more without it, and the owner is warned. Error 740 (elevation required)
@@ -26,7 +29,8 @@
 //!   null stdio. There are no jobs to break away from, so `breakaway` means nothing and no start
 //!   is ever retried. Quitting the GUI leaves the Bridge running, as on Windows.
 //! - The daemon reads its key from the login Keychain itself (design 2.1); the GUI passes nothing
-//!   but `--data-dir`. macOS may ask the owner to allow `agettalk-bridge` to use the Keychain.
+//!   but `--data-dir` and `--log-dir`. macOS may ask the owner to allow `agettalk-bridge` to use
+//!   the Keychain.
 //! - A daemon ended by a signal reports `128 + signal`, as shells do (`admin_view::exit`).
 
 use std::ffi::OsString;
@@ -61,6 +65,16 @@ pub fn bridge_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let exe = std::fs::canonicalize(exe).ok()?;
     Some(plain(&exe.parent()?.join(BRIDGE_EXE)))
+}
+
+/// Where a Bridge started here writes its log: next to the data folder, with `-logs` added to its
+/// name (`%LOCALAPPDATA%\AGETTALK-logs` for the default one). `None` for a folder without a name
+/// (a drive root): then the Bridge is started without `--log-dir`, as before.
+pub fn log_dir(data_dir: &Path) -> Option<PathBuf> {
+    let name = data_dir.file_name()?;
+    let mut logs = name.to_os_string();
+    logs.push("-logs");
+    Some(data_dir.with_file_name(logs))
 }
 
 /// `\\?\D:\…` as `D:\…`, so that the child's own path (and what it prints) reads normally.
@@ -223,7 +237,10 @@ impl<S: Spawner> Supervisor<S> {
                 return out;
             }
         };
-        let args = [OsString::from("--data-dir"), self.data_dir.clone().into()];
+        let mut args = vec![OsString::from("--data-dir"), self.data_dir.clone().into()];
+        if let Some(logs) = log_dir(&self.data_dir) {
+            args.extend([OsString::from("--log-dir"), logs.into()]);
+        }
         // Windows error numbers. On Unix 5 is EIO and nothing is 740: neither means a job or
         // elevation there, so neither is looked at.
         let failure = |e: &io::Error| match e.raw_os_error() {
@@ -524,9 +541,36 @@ mod tests {
         assert_eq!(call.exe, exe());
         assert_eq!(
             call.args,
-            vec![OsString::from("--data-dir"), data().into_os_string()]
+            vec![
+                OsString::from("--data-dir"),
+                data().into_os_string(),
+                OsString::from("--log-dir"),
+                PathBuf::from(r"D:\agettalk-data-logs").into_os_string(),
+            ]
         );
         assert!(call.breakaway);
+    }
+
+    /// B3: the log folder sits next to the data folder, never inside it; a drive root has no
+    /// name to go by, and then there is no `--log-dir`.
+    #[cfg(windows)]
+    #[test]
+    fn the_log_folder_is_next_to_the_data_folder() {
+        assert_eq!(
+            log_dir(Path::new(r"C:\Users\me\AppData\Local\AGETTALK")),
+            Some(PathBuf::from(r"C:\Users\me\AppData\Local\AGETTALK-logs"))
+        );
+        assert_eq!(log_dir(Path::new(r"D:\")), None);
+        let fake = Fake {
+            exists: true,
+            ..Fake::default()
+        };
+        let mut s = Supervisor::new(fake.clone(), Some(exe()), PathBuf::from(r"D:\"));
+        s.start();
+        assert_eq!(
+            calls(&fake)[0].args,
+            vec![OsString::from("--data-dir"), OsString::from(r"D:\")]
+        );
     }
 
     #[test]

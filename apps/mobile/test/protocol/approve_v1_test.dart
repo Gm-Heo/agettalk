@@ -11,8 +11,8 @@ String hex(List<int> b) =>
 
 /// PROTOCOL.md §10.3 교차 언어 벡터 (Rust `challenge::tests::signing_input_vector`).
 const vectorSha256 =
-    'b007008d769d5a7b7fdb504e42fa8127452917d4a11563c75ef44c3cf440b315';
-const vectorLength = 409;
+    '5e66dd522a463b408459cb1ca647c5d25c94bc22a61eb6d09120d099f68f12d5';
+const vectorLength = 413;
 const vectorTextDigest =
     'sha256:56e9568a063f756214288981d1d1a7eaa6bf8feb375c6e4c64a6843deadabc6e';
 const vectorHostKey = 'SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE';
@@ -57,6 +57,7 @@ void main() {
           profileDigest: Uint8List.fromList(List.filled(32, 2)),
           cwd: '/home/test',
           keyId: '',
+          keyFingerprint: '',
           hostKey: vectorHostKey,
           text: 'rm -rf /tmp/x',
           textDigest: decodeHexDigest(vectorTextDigest)!,
@@ -97,6 +98,7 @@ void main() {
             profileDigest: f.profileDigest,
             cwd: f.cwd,
             keyId: f.keyId,
+            keyFingerprint: f.keyFingerprint,
             hostKey: f.hostKey,
             text: 'rm -rf /',
             textDigest: f.textDigest,

@@ -13,6 +13,7 @@ import '../protocol/rooms.dart';
 import '../security/pinned_tls_connector.dart';
 import '../session/bridge_session.dart';
 import 'dev_fake_ai.dart';
+import 'dev_fake_talk.dart';
 import 'server_frames.dart';
 
 const String devFakeBridgeId = '0f0f0f0f-0000-4000-8000-00000000d0d0';
@@ -24,14 +25,18 @@ class DevFakeConnector implements BridgeConnector {
   DevFakeConnector({
     this.latency = const Duration(milliseconds: 30),
     this.aiStore,
+    this.talkStep = const Duration(milliseconds: 700),
   });
 
   final Duration latency;
   final DevFakeAiStore? aiStore;
 
+  /// AI Talk 가짜 출력 간격([Duration.zero] 면 바로).
+  final Duration talkStep;
+
   @override
   Future<PinnedConnection> open() async =>
-      DevFakeBridge(latency: latency, aiStore: aiStore);
+      DevFakeBridge(latency: latency, aiStore: aiStore, talkStep: talkStep);
 }
 
 class _FakeRoom {
@@ -67,6 +72,7 @@ class DevFakeBridge implements PinnedConnection {
   DevFakeBridge({
     this.latency = const Duration(milliseconds: 30),
     DevFakeAiStore? aiStore,
+    Duration talkStep = const Duration(milliseconds: 700),
   }) {
     _ai = DevFakeAi(
       store: aiStore,
@@ -82,14 +88,36 @@ class DevFakeBridge implements PinnedConnection {
       bridgeId: devFakeBridgeId,
       deviceId: devFakeDeviceId,
     );
+    _talk = DevFakeTalk(
+      store: aiStore,
+      (type, payload, {room, crid, sequence}) => _emit(
+        serverFrame(
+          type,
+          payload,
+          roomId: room,
+          clientRequestId: crid,
+          sequence: sequence,
+        ),
+      ),
+      deviceId: devFakeDeviceId,
+      bridgeId: devFakeBridgeId,
+      step: talkStep,
+    );
+    _ai.extraSnapshotRooms = () => [_talk.snapshotRoom()];
     _emit(
       helloFrame(
         bridgeId: devFakeBridgeId,
         deviceId: devFakeDeviceId,
         historyEpoch: _ai.epoch,
+        aiGroup: true,
+        aiOrch: true,
+        aiSched: true,
       ),
     );
   }
+
+  /// AI Talk 단체방 시나리오. seq·기록은 [_ai] 와 같은 저장소를 쓴다.
+  late final DevFakeTalk _talk;
 
   /// AI CLI 방 시나리오(S10). 기록은 연결이 바뀌어도 남아 재접속 replay 를 보여 준다.
   late final DevFakeAi _ai;
@@ -150,6 +178,8 @@ class DevFakeBridge implements PinnedConnection {
     final type = m['type']! as String;
     final crid = m['clientRequestId'] as String?;
     final p = m['payload']! as Map<String, Object?>;
+    // 단체방 명령을 먼저 본다(`message.send` 등은 roomId 로 단체방·AI 방을 나눈다).
+    if (_talk.handle(type, p, crid)) return;
     if (_ai.handle(type, p, crid)) return;
     switch (type) {
       case 'room.list':
@@ -157,12 +187,15 @@ class DevFakeBridge implements PinnedConnection {
           'rooms': [
             for (final r in _rooms.values) r.statePayload(),
             ..._ai.listPayloads(),
+            ..._talk.listPayloads(),
           ],
         }, crid: crid);
+        _talk.afterList();
       case 'room.connect':
         _connect(_rooms[p['roomId']]!, crid);
       case 'approval.sign':
         if (_ai.signed(p['challengeId']! as String, crid)) return;
+        if (_talk.signed(p['challengeId']! as String, crid)) return;
         _signed(p['challengeId']! as String, crid);
       case 'secret.submit':
         // 값은 읽지 않고 버린다.
@@ -392,6 +425,7 @@ class DevFakeBridge implements PinnedConnection {
   Future<void> close([int? closeCode]) async {
     if (_closed) return;
     _closed = true;
+    _talk.close();
     await _out.close();
   }
 }

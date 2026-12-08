@@ -62,6 +62,7 @@ String aiErrorLabel(String code) => switch (code) {
   'lease.not_held' => '다른 기기가 입력 권한을 갖고 있습니다',
   'history.unavailable' => '기록 저장 문제로 입력이 잠겼습니다',
   'history.damaged' => '기록 일부가 손상되어 불러오지 못했습니다',
+  'command.illegal_state' => '지금 상태에서는 할 수 없습니다 (CLI가 실행 중이면 먼저 종료)',
   'perm.denied' => '권한이 없습니다',
   'proto.invalid' => 'Bridge가 요청을 받아들이지 않았습니다',
   'approval.not_found' => '이 질문은 더 이상 답할 수 없습니다',

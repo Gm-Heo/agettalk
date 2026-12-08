@@ -126,6 +126,7 @@ fn sign(key: &KeyPair, c: &Value) -> String {
         profile_digest: hex32("profileDigest"),
         cwd: s("cwd"),
         key_id: None,
+        key_fingerprint: None,
         host_key: None,
         text_digest: sha256(s("text").as_bytes()),
     };

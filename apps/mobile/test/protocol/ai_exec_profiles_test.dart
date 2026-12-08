@@ -1,9 +1,13 @@
 // `exec.profile.list.result` 엄격 파서 (PROTOCOL.md §11.2) 와 화면 선택지 변환.
 import 'dart:convert';
 
+import 'package:agettalk/dev/server_frames.dart';
 import 'package:agettalk/protocol/ai_exec_profiles.dart';
+import 'package:agettalk/protocol/ai_talk.dart' show TalkAdapterKind;
+import 'package:agettalk/protocol/incoming_event.dart';
 import 'package:agettalk/protocol/json_guard.dart';
 import 'package:agettalk/protocol/protocol_exception.dart';
+import 'package:agettalk/session/ai_talk_model.dart' show talkDefaultPresetId;
 import 'package:agettalk/ui/screens/ai_exec_profile_loader.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -280,6 +284,63 @@ void main() {
       ).items.single.cwdLabels.first,
       hasLength(64),
     );
+  });
+
+  test('group metadata: unknown adapterKind is "unknown", a reserved handle is shown but not invitable', () {
+    final l = parse(
+      result([
+        {...item(), 'handle': 'claude', 'adapterKind': 'claude'},
+        {...item(id: 'exec-2'), 'handle': 'llama', 'adapterKind': 'llama_cli'},
+        {...item(id: 'exec-3'), 'handle': 'owner', 'adapterKind': 'codex'},
+        item(id: 'exec-4'),
+      ]),
+    );
+    final [a, b, c, d] = l.items;
+    expect(a.adapterKind, TalkAdapterKind.claude);
+    expect(a.handle, 'claude');
+    expect(a.invitable, isTrue);
+    expect(b.adapterKind, TalkAdapterKind.unknown, reason: 'well-formed but new: generic icon');
+    expect(talkDefaultPresetId(b.adapterKind), 'preset:generic');
+    expect(b.invitable, isTrue);
+    expect(c.handle, isNull, reason: 'reserved: not routable');
+    expect(c.reservedHandle, 'owner');
+    expect(c.invitable, isFalse);
+    expect(c.name, 'Claude', reason: 'still listed');
+    expect(d.adapterKind, TalkAdapterKind.generic, reason: 'absent → generic');
+    expect(d.handle, isNull);
+    expect(d.reservedHandle, isNull);
+    for (final h in ['all', 'schedule', 'system', 'bridge']) {
+      expect(parse(result([{...item(), 'handle': h}])).items.single.reservedHandle, h);
+    }
+    // 형식이 틀린 값은 여전히 거부한다.
+    for (final (k, v) in const [
+      ('adapterKind', 'Claude!'),
+      ('adapterKind', ''),
+      ('handle', 'Claude'),
+      ('handle', 'a b'),
+    ]) {
+      expect(
+        () => parse(result([withField(item(), k, v)])),
+        throwsProto(ProtocolErrorCodes.invalid),
+        reason: '$k=$v',
+      );
+    }
+  });
+
+  test('the session decodes such a list as a list (no close, no malformed-list failure)', () {
+    final ev = IncomingEvent.parseForSession(
+      serverFrame(
+        AiExecProfileTypes.result,
+        result([
+          {...item(), 'handle': 'system', 'adapterKind': 'grok'},
+        ]),
+        clientRequestId: '6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b',
+      ),
+    );
+    expect(ev, isA<ExecProfileListEvent>());
+    final p = (ev as ExecProfileListEvent).list.items.single;
+    expect(p.adapterKind, TalkAdapterKind.unknown);
+    expect(p.reservedHandle, 'system');
   });
 
   test('choices carry cwdCount and sanitized folder titles', () {

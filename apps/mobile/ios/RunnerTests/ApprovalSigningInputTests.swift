@@ -21,7 +21,7 @@ final class ApprovalSigningInputTests: XCTestCase {
   /// PROTOCOL.md §10.3 cross-language vector (same fields as Dart `approve_v1_test.dart`).
   private func vectorFields(
     text: String = "rm -rf /tmp/x", textDigest: [UInt8]? = nil, kind: String = "ssh.exec",
-    cwd: String = "/home/test", keyId: String = "",
+    cwd: String = "/home/test", keyId: String = "", keyFingerprint: String = "",
     hostKey: String = "SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
   )
     -> ApprovalSigningFields
@@ -40,6 +40,7 @@ final class ApprovalSigningInputTests: XCTestCase {
       profileDigest: [UInt8](repeating: 0x02, count: 32),
       cwd: cwd,
       keyId: keyId,
+      keyFingerprint: keyFingerprint,
       hostKey: hostKey,
       text: text,
       textDigest: textDigest
@@ -50,9 +51,9 @@ final class ApprovalSigningInputTests: XCTestCase {
 
   func testVectorMatchesProtocol() throws {
     let input = try ApprovalSigningInput.build(vectorFields())
-    XCTAssertEqual(input.count, 409)
+    XCTAssertEqual(input.count, 413)
     XCTAssertEqual(
-      hex(Bytes.sha256(input)), "b007008d769d5a7b7fdb504e42fa8127452917d4a11563c75ef44c3cf440b315")
+      hex(Bytes.sha256(input)), "5e66dd522a463b408459cb1ca647c5d25c94bc22a61eb6d09120d099f68f12d5")
   }
 
   func testVectorStartsWithDomainAndEndsWithExpiry() throws {
@@ -93,7 +94,23 @@ final class ApprovalSigningInputTests: XCTestCase {
         XCTAssertEqual((error as? SecurityError)?.code, ErrorCodes.invalidArgument)
       }
     }
-    XCTAssertNoThrow(try ApprovalSigningInput.build(vectorFields(keyId: "key-1")))
+    XCTAssertNoThrow(
+      try ApprovalSigningInput.build(vectorFields(keyId: "key-1", keyFingerprint: keyFp)))
+  }
+
+  private let keyFp = "SHA256:AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"
+
+  /// L3: the SSH key's fingerprint comes exactly with keyId and has the OpenSSH form.
+  func testKeyFingerprintComesWithKeyId() {
+    for f in [
+      vectorFields(keyId: "key-1"),
+      vectorFields(keyFingerprint: keyFp),
+      vectorFields(keyId: "key-1", keyFingerprint: "sha256:x"),
+    ] {
+      XCTAssertThrowsError(try ApprovalSigningInput.build(f)) { error in
+        XCTAssertEqual((error as? SecurityError)?.code, ErrorCodes.invalidArgument)
+      }
+    }
   }
 
   /// A long AI working folder keeps its end (the folder itself), with `…` in front.
@@ -172,7 +189,7 @@ final class ApprovalSigningInputTests: XCTestCase {
 
   // MARK: - Cross-language vectors (docs/security/approve-v1-vectors.json, S10)
 
-  private func loadVectors() throws -> [[String: Any]] {
+  private func loadVectors(_ key: String = "vectors") throws -> [[String: Any]] {
     // 한계: 벡터 파일을 이 소스 파일의 빌드 시 경로(#filePath)에서 찾는다. 저장소를 그대로 둔 Mac에서
     // 빌드·실행할 때만 동작하며, 기기에서 돌리거나 소스 경로가 다른 곳(CI 캐시·복사본)에서는 파일을
     // 찾지 못해 실패한다(번들 리소스로 넣지 않은 이유: 문서 파일을 앱 번들에 넣지 않기 위해).
@@ -183,7 +200,7 @@ final class ApprovalSigningInputTests: XCTestCase {
     let data = try Data(contentsOf: url)
     let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     XCTAssertEqual(doc["format"] as? String, "approve-v1")
-    return try XCTUnwrap(doc["vectors"] as? [[String: Any]])
+    return try XCTUnwrap(doc[key] as? [[String: Any]])
   }
 
   private func fields(_ v: [String: Any]) throws -> ApprovalSigningFields {
@@ -204,6 +221,7 @@ final class ApprovalSigningInputTests: XCTestCase {
       profileDigest: bytes(hex: try s("profileDigestHex")),
       cwd: try s("cwd"),
       keyId: try s("keyId"),
+      keyFingerprint: try s("keyFingerprint"),
       hostKey: try s("hostKey"),
       text: try s("text"),
       textDigest: bytes(hex: String(digest.dropFirst("sha256:".count))),
@@ -215,7 +233,9 @@ final class ApprovalSigningInputTests: XCTestCase {
     let vectors = try loadVectors()
     XCTAssertEqual(
       vectors.compactMap { $0["kind"] as? String },
-      ["ssh.exec", "ssh.connect", "db.connect", "db.query", "ai.approve"])
+      ["ssh.exec", "ssh.connect", "db.connect", "db.query", "db.export", "ai.approve"])
+    XCTAssertEqual(
+      Set(vectors.compactMap { $0["kind"] as? String }), ApprovalSigningInput.kinds)
     for v in vectors {
       let name = v["name"] as? String ?? "?"
       let e = try XCTUnwrap(v["expect"] as? [String: Any])
@@ -234,6 +254,45 @@ final class ApprovalSigningInputTests: XCTestCase {
     XCTAssertTrue(reason.contains("작업 폴더: D:work프로젝트"))
     XCTAssertTrue(reason.contains("감지된 질문: Working...↵\nOverwrite 한글.txt? [y/N]"))
     XCTAssertFalse(reason.contains("호스트 키"))
+  }
+
+  /// `gatedVectors` (delegation.approve, schedule.approve, agent.confirm): the kinds stay gated,
+  /// so the native signer must still refuse every one of them (`invalid_argument`, kind not in
+  /// `ApprovalSigningInput.kinds`) even though its fields and digest are valid.
+  func testGatedVectorsAreRefusedWhileGated() throws {
+    let gated = try loadVectors("gatedVectors")
+    XCTAssertEqual(
+      Set(gated.compactMap { $0["kind"] as? String }),
+      ["delegation.approve", "schedule.approve", "agent.confirm"])
+    for v in gated {
+      let name = v["name"] as? String ?? "?"
+      XCTAssertFalse(ApprovalSigningInput.kinds.contains(v["kind"] as? String ?? ""), name)
+      XCTAssertThrowsError(try ApprovalSigningInput.build(try fields(v)), name) { error in
+        XCTAssertEqual((error as? SecurityError)?.code, ErrorCodes.invalidArgument, name)
+      }
+    }
+  }
+
+  /// TODO(approve-v1 gated kinds): not runnable yet. Missing natively:
+  /// - `delegation.approve`, `schedule.approve`, `agent.confirm` in `ApprovalSigningInput.kinds`
+  ///   (deliberately absent while the gates are off; add together with Dart
+  ///   `ApproveV1Gates.enabled` and Kotlin `ApprovalSigningInput.KINDS`);
+  /// - their field rules in `ApprovalSigningInput.validate` (cwd `project:<name>`, no
+  ///   keyId/keyFingerprint/hostKey, as Rust `approval_request` and Dart `fromPayload`);
+  /// - prompt labels for them in `ApprovalPrompt`.
+  /// The phone has no native text builder for these kinds (and needs none: the native signer
+  /// gets `text` and checks its digest), so only the signing input is compared. When the kinds
+  /// are enabled, remove the skip and `testGatedVectorsAreRefusedWhileGated`.
+  func testGatedVectorsMatchByteForByteOnceEnabled() throws {
+    try XCTSkipIf(true, "TODO: gated kinds are not in ApprovalSigningInput.kinds yet (gate off)")
+    for v in try loadVectors("gatedVectors") {
+      let name = v["name"] as? String ?? "?"
+      let e = try XCTUnwrap(v["expect"] as? [String: Any])
+      let input = try ApprovalSigningInput.build(try fields(v))
+      XCTAssertEqual(input.count, e["length"] as? Int, name)
+      XCTAssertEqual(hex(Bytes.sha256(input)), e["sha256"] as? String, name)
+      XCTAssertEqual(hex(input), e["hex"] as? String, name)
+    }
   }
 }
 

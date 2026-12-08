@@ -35,6 +35,9 @@ String helloFrame({
   required String deviceId,
   String? historyEpoch,
   int sequence = 0,
+  bool aiGroup = false,
+  bool aiOrch = false,
+  bool aiSched = false,
 }) => serverFrame('hello', {
   'deviceId': deviceId,
   'bridgeId': bridgeId,
@@ -48,6 +51,11 @@ String helloFrame({
     'db.v1',
     'approve.v1',
     if (historyEpoch != null) 'ai.v1',
+    // AI Talk 단체방(§12). ai.v1 위에서만 의미가 있다.
+    if (historyEpoch != null && aiGroup) 'ai.group.v1',
+    // 작업·위임(§13.1)과 스케줄(§13.6). ai.group.v1 위에서만 의미가 있다.
+    if (historyEpoch != null && aiGroup && aiOrch) 'ai.orch.v1',
+    if (historyEpoch != null && aiGroup && aiSched) 'ai.sched.v1',
   ],
 });
 
@@ -70,6 +78,7 @@ Map<String, Object?> challengePayload({
   required String profileDigest,
   required String cwd,
   String? keyId,
+  String? keyFingerprint,
   String? hostKey,
   required String text,
   String? nonce,
@@ -89,6 +98,7 @@ Map<String, Object?> challengePayload({
   'profileDigest': profileDigest,
   'cwd': cwd,
   'keyId': ?keyId,
+  'keyFingerprint': ?keyFingerprint,
   'hostKey': ?hostKey,
   'text': text,
   'textDigest': hexDigestOf(utf8.encode(text)),

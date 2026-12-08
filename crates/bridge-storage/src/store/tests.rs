@@ -1728,8 +1728,10 @@ fn database_is_sqlcipher_and_needs_its_own_key() {
     drop(wrong);
     let right = d.unlocked(&d.db());
     // 4 base tables (audit, device, manifest, state) + 5 room tables from schema 3
-    // (approval_key, host_key, profile, room, ssh_key) + exec_profile from schema 5.
-    assert_eq!(count(&right).unwrap(), 10);
+    // (approval_key, host_key, profile, room, ssh_key) + exec_profile, ai_participant,
+    // agent_icon, schedule, standing_approval, mcp_registration and cli_verified_version from
+    // schema 5.
+    assert_eq!(count(&right).unwrap(), 16);
     let version: String = right
         .query_row("PRAGMA cipher_version", [], |r| r.get(0))
         .unwrap();
@@ -1954,6 +1956,7 @@ fn profile_record() -> ProfileRecord {
         }),
         dialect: Some("postgres".into()),
         db_channel_binding: None,
+        sensitive_columns: None,
         enabled: true,
         digest: [7; 32],
     }
@@ -2002,6 +2005,7 @@ fn room_record() -> RoomRecord {
         acl: [("dev-a".to_string(), vec!["view".into(), "exec".into()])].into(),
         cwd_index: None,
         cwd_canonical: None,
+        group_id: None,
     }
 }
 
@@ -2195,14 +2199,14 @@ use crate::exec_profiles::{ExecProfileRecord, ExecStateRecord};
 /// In the canonical path of the profiles, so a plain copy of one would be found.
 const PATH_MARKER: &str = "zqxmarker-exec-path-5521";
 
-fn exec_record(id: &str) -> ExecProfileRecord {
+pub(super) fn exec_record(id: &str) -> ExecProfileRecord {
     ExecProfileRecord {
         canonical_path: format!(r"C:\Tools\{PATH_MARKER}\codex.exe"),
         ..exec_profile(id)
     }
 }
 
-fn note(event: AuditEvent, detail: &str) -> AuditNote {
+pub(super) fn note(event: AuditEvent, detail: &str) -> AuditNote {
     AuditNote {
         at: now(),
         event,
@@ -2226,6 +2230,7 @@ fn ai_room_record(id: &str, profile: &str, cwd: u8) -> RoomRecord {
         .into(),
         cwd_index: Some(cwd),
         cwd_canonical: Some(exec_record(profile).cwd_choices[usize::from(cwd)].clone()),
+        group_id: None,
     }
 }
 
@@ -2692,6 +2697,672 @@ fn an_exec_profile_id_a_room_already_uses_is_refused() {
     drop(s);
     let (_, l) = open(&d.0);
     assert_eq!(l.exec_profiles.len(), 1);
+}
+
+// ------------------------------------------------------------------ AI talk group (schema 5)
+
+use crate::ai_group::{ManualLimit, ParticipantRecord};
+use crate::exec_profiles::ExecAgentRecord;
+
+fn group_record(id: &str) -> RoomRecord {
+    RoomRecord {
+        room_id: id.into(),
+        profile_id: String::new(),
+        kind: crate::rooms::ROOM_KIND_AI_GROUP.into(),
+        creator_device_id: "dev-a".into(),
+        name: "AI".into(),
+        strict: false,
+        acl: [(
+            "dev-a".to_string(),
+            vec!["view".into(), "exec".into(), "manage".into()],
+        )]
+        .into(),
+        cwd_index: None,
+        cwd_canonical: None,
+        group_id: None,
+    }
+}
+
+fn lane_record(id: &str, group: &str, profile: &str) -> RoomRecord {
+    RoomRecord {
+        acl: Default::default(),
+        group_id: Some(group.into()),
+        ..ai_room_record(id, profile, 0)
+    }
+}
+
+fn put_room(r: RoomRecord) -> RoomsOp {
+    RoomsOp::Put(RoomsRecord::Room(r))
+}
+
+fn agent(handle: &str) -> ExecAgentRecord {
+    ExecAgentRecord {
+        handle: Some(handle.into()),
+        ..ExecAgentRecord::default()
+    }
+}
+
+fn participant(profile: &str) -> ParticipantRecord {
+    ParticipantRecord {
+        group_id: "room-g".into(),
+        profile_id: profile.into(),
+        invited_by: "dev-a".into(),
+        invited_at: 1_765_000_000,
+        enabled: true,
+        manual_limited: None,
+    }
+}
+
+fn changed(profile: &str, change: &str) -> AuditNote {
+    note(
+        AuditEvent::AiGroupParticipantChanged,
+        &format!("group=room-g profile={profile} change={change}"),
+    )
+}
+
+fn agent_note(profile: &str) -> AuditNote {
+    note(
+        AuditEvent::ExecProfileUpdated,
+        &format!("profile={profile} agent=1"),
+    )
+}
+
+/// Execution profiles `exec-0..n`, each with the handle `h<i>`, and the AI group `room-g`.
+fn save_group_with_agents(s: &mut Store, n: usize) {
+    if !s.current.state.devices.contains_key("dev-a") {
+        s.register_device(device("dev-a")).unwrap();
+    }
+    for i in 0..n {
+        let id = format!("exec-{i}");
+        let created = note(
+            AuditEvent::ExecProfileCreated,
+            &format!("profile={id} class=cli"),
+        );
+        s.create_exec_profile(exec_record(&id), created).unwrap();
+        let digest = exec_record(&id).digest;
+        s.set_exec_profile_agent(&id, digest, agent(&format!("h{i}")), agent_note(&id))
+            .unwrap();
+    }
+    s.save_rooms(vec![put_room(group_record("room-g"))])
+        .unwrap();
+}
+
+/// A new store has no AI group records, and opens again without them: they are optional.
+#[test]
+fn a_store_without_ai_group_records_opens() {
+    let d = TestDir::new();
+    let (mut s, l) = open(&d.0);
+    assert!(l.ai_group.is_empty());
+    assert!(s.ai_settings().is_none() && s.ai_participants().is_empty());
+    s.register_device(device("dev-a")).unwrap();
+    save_ai_records(&mut s);
+    drop(s);
+    let (mut s, l) = open(&d.0);
+    assert!(l.ai_group.is_empty());
+    assert_eq!(s.gc_agent_icons(), Ok(0));
+}
+
+/// SEC-TALK-11, T70: the store keeps one group, refuses a lane without its group or with an
+/// ACL of its own, resolves a lane's ACL from its group, and removes the lanes and participants
+/// of a removed group in the same commit.
+#[test]
+fn sec_talk_11_one_group_enforced_by_store() {
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    save_group_with_agents(&mut s, 1);
+    let generation = s.current.index.generation;
+    assert_eq!(
+        s.save_rooms(vec![put_room(group_record("room-h"))]),
+        Err(StoreError::Refused("an AI group already exists"))
+    );
+    assert_eq!(
+        s.save_rooms(vec![put_room(lane_record("lane-x", "room-x", "exec-0"))]),
+        Err(StoreError::Refused("an AI lane names no AI group"))
+    );
+    let own_acl = RoomRecord {
+        acl: [("dev-b".to_string(), vec!["view".into()])].into(),
+        ..lane_record("lane-1", "room-g", "exec-0")
+    };
+    assert_eq!(
+        s.save_rooms(vec![put_room(own_acl)]),
+        Err(StoreError::Refused("a room record is malformed"))
+    );
+    // A lane names an execution profile that is a participant of its group.
+    assert_eq!(
+        s.save_rooms(vec![put_room(lane_record("lane-1", "room-g", "exec-0"))]),
+        Err(StoreError::Refused(
+            "an AI lane's agent is not a participant"
+        ))
+    );
+    assert_eq!(s.current.index.generation, generation, "nothing written");
+
+    s.put_ai_participant(participant("exec-0"), changed("exec-0", "invited"))
+        .unwrap();
+    s.save_rooms(vec![put_room(lane_record("lane-1", "room-g", "exec-0"))])
+        .unwrap();
+    let rooms = &s.current.state.rooms;
+    let lane = rooms.rooms["lane-1"].clone();
+    assert_eq!(
+        rooms.group_acl_for(&lane),
+        Some(&group_record("room-g").acl)
+    );
+    drop(s);
+
+    let (mut s, l) = open(&d.0);
+    assert_eq!(l.rooms.ai_group().unwrap().room_id, "room-g");
+    assert_eq!(l.rooms.lanes_of("room-g").count(), 1);
+    assert_eq!(l.ai_group.participants.len(), 1);
+    // Taking `view` from the group takes it from the lane, with no lane record written.
+    let mut narrowed = group_record("room-g");
+    narrowed.acl.clear();
+    s.save_rooms(vec![put_room(narrowed)]).unwrap();
+    let lane = s.current.state.rooms.rooms["lane-1"].clone();
+    assert!(
+        s.current
+            .state
+            .rooms
+            .group_acl_for(&lane)
+            .unwrap()
+            .is_empty()
+    );
+    // Removing the group: its lane and participant go in the same commit.
+    let generation = s.current.index.generation;
+    s.save_rooms(vec![RoomsOp::Remove(RoomsKind::Room, "room-g".into())])
+        .unwrap();
+    assert_eq!(s.current.index.generation, generation + 1, "one commit");
+    drop(s);
+    let (_, l) = open(&d.0);
+    assert!(l.rooms.rooms.is_empty(), "the group and its lane");
+    assert!(l.ai_group.participants.is_empty());
+}
+
+/// A lane belongs to a participant: removing the participant, or disabling its profile, takes
+/// its lanes along in the same commit; the other lanes stay.
+#[test]
+fn a_participants_lanes_go_with_it() {
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    save_group_with_agents(&mut s, 2);
+    for id in ["exec-0", "exec-1"] {
+        s.put_ai_participant(participant(id), changed(id, "invited"))
+            .unwrap();
+    }
+    s.save_rooms(vec![
+        put_room(lane_record("lane-0", "room-g", "exec-0")),
+        put_room(lane_record("lane-1", "room-g", "exec-1")),
+    ])
+    .unwrap();
+    let generation = s.current.index.generation;
+    s.remove_ai_participant("room-g:exec-0", changed("exec-0", "removed"))
+        .unwrap();
+    assert_eq!(s.current.index.generation, generation + 1, "one commit");
+    assert!(!s.current.state.rooms.rooms.contains_key("lane-0"));
+    assert!(s.current.state.rooms.rooms.contains_key("lane-1"));
+    let digest = exec_record("exec-1").digest;
+    let off = note(AuditEvent::ExecProfileDisabled, "profile=exec-1");
+    s.set_exec_profile_state("exec-1", digest, ExecStateRecord::Disabled, vec![], off)
+        .unwrap();
+    assert_eq!(s.current.state.rooms.lanes_of("room-g").count(), 0);
+    drop(s);
+    let (_, l) = open(&d.0);
+    assert_eq!(l.rooms.lanes_of("room-g").count(), 0);
+    assert!(l.ai_group.participants.is_empty());
+}
+
+/// SEC-TALK-11, T73: at most six participants; a profile is in the group once; an unknown,
+/// disabled or handle-less profile is refused; disabling a profile removes it from the group in
+/// the same commit, and a participant's handle can't be taken away.
+#[test]
+fn sec_talk_11_participant_cap() {
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    save_group_with_agents(&mut s, 7);
+    for i in 0..6 {
+        let id = format!("exec-{i}");
+        s.put_ai_participant(participant(&id), changed(&id, "invited"))
+            .unwrap();
+    }
+    let generation = s.current.index.generation;
+    assert_eq!(
+        s.put_ai_participant(participant("exec-6"), changed("exec-6", "invited")),
+        Err(StoreError::Refused("too many AI participants"))
+    );
+    assert_eq!(
+        s.put_ai_participant(participant("exec-9"), changed("exec-9", "invited")),
+        Err(StoreError::Refused(
+            "an AI participant names no execution profile"
+        ))
+    );
+    let elsewhere = ParticipantRecord {
+        group_id: "room-x".into(),
+        ..participant("exec-6")
+    };
+    assert_eq!(
+        s.put_ai_participant(elsewhere, changed("exec-6", "invited")),
+        Err(StoreError::Refused("an AI participant names no AI group"))
+    );
+    // Its handle can't be taken away while it is a participant.
+    let digest = exec_record("exec-1").digest;
+    assert_eq!(
+        s.set_exec_profile_agent(
+            "exec-1",
+            digest,
+            ExecAgentRecord::default(),
+            agent_note("exec-1")
+        ),
+        Err(StoreError::Refused(
+            "an AI participant's profile has no handle"
+        ))
+    );
+    assert_eq!(s.current.index.generation, generation, "nothing written");
+
+    // The same profile again changes its record, it is not a second participant.
+    let limited = ParticipantRecord {
+        enabled: false,
+        manual_limited: Some(ManualLimit {
+            until: Some(1_765_100_000),
+        }),
+        ..participant("exec-1")
+    };
+    s.put_ai_participant(limited.clone(), changed("exec-1", "limited"))
+        .unwrap();
+    assert_eq!(s.ai_participants().len(), 6);
+    // Disabling a profile removes it from the group in one commit; then there is room.
+    let generation = s.current.index.generation;
+    let off = note(AuditEvent::ExecProfileDisabled, "profile=exec-0");
+    s.set_exec_profile_state("exec-0", digest, ExecStateRecord::Disabled, vec![], off)
+        .unwrap();
+    assert_eq!(s.current.index.generation, generation + 1);
+    assert!(!s.ai_participants().contains_key("room-g:exec-0"));
+    assert_eq!(
+        s.put_ai_participant(participant("exec-0"), changed("exec-0", "invited")),
+        Err(StoreError::Refused(
+            "an AI participant's profile is disabled"
+        ))
+    );
+    s.put_ai_participant(participant("exec-6"), changed("exec-6", "invited"))
+        .unwrap();
+    s.remove_ai_participant("room-g:exec-2", changed("exec-2", "removed"))
+        .unwrap();
+    assert_eq!(
+        s.remove_ai_participant("room-g:exec-2", changed("exec-2", "removed")),
+        Err(StoreError::Refused("no such AI participant"))
+    );
+    let want = s.ai_participants();
+    drop(s);
+    let (mut s, l) = open(&d.0);
+    assert_eq!(l.ai_group.participants, want);
+    assert_eq!(l.ai_group.participants["room-g:exec-1"], limited);
+    assert_eq!(want.len(), 5);
+    let last = s.audit_log(1).unwrap().pop().unwrap();
+    assert_eq!(last.event, AuditEvent::AiGroupParticipantChanged);
+    assert_eq!(
+        last.detail.as_deref(),
+        Some("group=room-g profile=exec-2 change=removed")
+    );
+}
+
+/// SEC-TALK-12: handles are unique among the profiles that are not disabled and never `all`;
+/// handle, adapter kind and icon are set under the digest the caller saw and leave it as it is
+/// (the same digest is expected again); `cwd_policy` changes only with an update (new digest),
+/// which keeps the agent fields.
+#[test]
+fn sec_talk_12_digest_membership() {
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    s.register_device(device("dev-a")).unwrap();
+    save_ai_records(&mut s);
+    let digest = exec_record("exec-1").digest;
+    let codex = ExecAgentRecord {
+        handle: Some("codex".into()),
+        adapter_kind: "codex".into(),
+        icon: Some("preset:codex".into()),
+    };
+    s.set_exec_profile_agent("exec-1", digest, codex.clone(), agent_note("exec-1"))
+        .unwrap();
+    assert_eq!(
+        s.exec_profiles()["exec-1"].digest,
+        digest,
+        "outside the digest"
+    );
+    let renamed = ExecAgentRecord {
+        handle: Some("codex2".into()),
+        adapter_kind: "generic".into(),
+        icon: None,
+    };
+    s.set_exec_profile_agent("exec-1", digest, renamed.clone(), agent_note("exec-1"))
+        .unwrap();
+    assert_eq!(s.exec_profiles()["exec-1"].digest, digest);
+    let generation = s.current.index.generation;
+    assert_eq!(
+        s.set_exec_profile_agent("exec-2", digest, agent("codex2"), agent_note("exec-2")),
+        Err(StoreError::Refused("the agent handle is already in use"))
+    );
+    assert_eq!(
+        s.set_exec_profile_agent("exec-2", digest, agent("all"), agent_note("exec-2")),
+        Err(StoreError::Refused("the agent metadata is malformed"))
+    );
+    assert_eq!(
+        s.set_exec_profile_agent("exec-2", [0x99; 32], agent("x"), agent_note("exec-2")),
+        Err(StoreError::Refused("the execution profile has changed"))
+    );
+    let dup = ExecProfileRecord {
+        handle: Some("codex2".into()),
+        ..exec_record("exec-3")
+    };
+    let created = note(AuditEvent::ExecProfileCreated, "profile=exec-3 class=cli");
+    assert_eq!(
+        s.create_exec_profile(dup, created),
+        Err(StoreError::Refused("the agent handle is already in use"))
+    );
+    assert_eq!(s.current.index.generation, generation, "nothing written");
+
+    // The policy is content: an update with the new digest, which keeps the agent fields.
+    let root = ExecProfileRecord {
+        cwd_policy: "root".into(),
+        model: Some("model-x".into()),
+        model_args: Some(vec!["--model".into(), "{model}".into()]),
+        digest: [0x44; 32],
+        ..exec_record("exec-1")
+    };
+    s.update_exec_profile(
+        digest,
+        root,
+        note(AuditEvent::ExecProfileApproved, "profile=exec-1"),
+    )
+    .unwrap();
+    let all = s.exec_profiles();
+    let stored = &all["exec-1"];
+    assert_eq!(
+        (stored.cwd_policy.as_str(), stored.digest),
+        ("root", [0x44; 32])
+    );
+    assert_eq!(stored.agent(), renamed);
+    // Disabled, its handle is free again.
+    let off = note(AuditEvent::ExecProfileDisabled, "profile=exec-1");
+    s.set_exec_profile_state("exec-1", [0x44; 32], ExecStateRecord::Disabled, vec![], off)
+        .unwrap();
+    s.set_exec_profile_agent("exec-2", digest, agent("codex2"), agent_note("exec-2"))
+        .unwrap();
+    drop(s);
+    let (_, l) = open(&d.0);
+    assert_eq!(l.exec_profiles["exec-2"].handle.as_deref(), Some("codex2"));
+    assert_eq!(l.exec_profiles["exec-1"].model.as_deref(), Some("model-x"));
+}
+
+/// The root folder: compare and set on the revision, which goes up only for a new root; the
+/// same root again writes only the audit entry. It is a sealed state row covered by the root:
+/// putting back the older row or the older database is refused at the next start.
+#[test]
+fn ai_settings_compare_and_set_and_rollback() {
+    use crate::exec_profiles::FileIdRecord;
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    let id = |n| FileIdRecord::Windows {
+        volume_serial: 7,
+        file_id: [n; 16],
+    };
+    let set_note = |rev: u64, ch: u8| {
+        note(
+            AuditEvent::AiSettingsChanged,
+            &format!("revision={rev} changed={ch} by=pc"),
+        )
+    };
+    let generation = s.current.index.generation;
+    assert_eq!(
+        s.set_ai_settings(1, r"D:\agents".into(), id(1), set_note(1, 1)),
+        Err(StoreError::Refused("the AI settings have changed"))
+    );
+    assert_eq!(
+        s.set_ai_settings(0, String::new(), id(1), set_note(1, 1)),
+        Err(StoreError::Refused("malformed AI settings"))
+    );
+    assert_eq!(s.current.index.generation, generation, "nothing written");
+    let first = s
+        .set_ai_settings(0, r"D:\agents".into(), id(1), set_note(1, 1))
+        .unwrap();
+    assert!(first.root_changed && first.previous.is_none());
+    assert_eq!(first.current.revision, 1);
+    let again = s
+        .set_ai_settings(1, r"D:\agents".into(), id(1), set_note(1, 0))
+        .unwrap();
+    assert!(!again.root_changed);
+    assert_eq!(again.current, first.current);
+    drop(s);
+    let old_row: Vec<u8> = d.raw(|c| {
+        c.query_row("SELECT body FROM state WHERE id = 'ai_settings'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    });
+    let old_db = fs::read(d.db()).unwrap();
+
+    let (mut s, l) = open(&d.0);
+    assert_eq!(l.ai_group.settings, Some(first.current.clone()));
+    // Same folder, another identity (it was replaced): a new root.
+    let moved = s
+        .set_ai_settings(1, r"D:\agents".into(), id(2), set_note(2, 1))
+        .unwrap();
+    assert!(moved.root_changed);
+    assert_eq!(moved.current.revision, 2);
+    assert_eq!(moved.previous, Some(first.current.clone()));
+    assert_eq!(
+        s.set_ai_settings(1, r"D:\other".into(), id(3), set_note(3, 1)),
+        Err(StoreError::Refused("the AI settings have changed"))
+    );
+    let entry = s.audit_log(1).unwrap().pop().unwrap();
+    assert_eq!(entry.event, AuditEvent::AiSettingsChanged);
+    assert_eq!(entry.detail.as_deref(), Some("revision=2 changed=1 by=pc"));
+    drop(s);
+    let (_, l) = open(&d.0);
+    assert_eq!(l.ai_group.settings.as_ref().map(|s| s.revision), Some(2));
+
+    let copy = d.0.with_extension("copy");
+    copy_dir(&d.0, &copy);
+    d.raw(|c| {
+        c.execute(
+            "UPDATE state SET body = ?1 WHERE id = 'ai_settings'",
+            params![old_row],
+        )
+        .unwrap()
+    });
+    assert!(
+        matches!(open_err(&d.0), OpenError::Corrupt(_)),
+        "replayed row"
+    );
+    fs::remove_dir_all(&d.0).unwrap();
+    copy_dir(&copy, &d.0);
+    d.raw(|c| {
+        c.execute("DELETE FROM state WHERE id = 'ai_settings'", [])
+            .unwrap()
+    });
+    assert!(
+        matches!(open_err(&d.0), OpenError::Corrupt(_)),
+        "removed row"
+    );
+    fs::remove_dir_all(&d.0).unwrap();
+    copy_dir(&copy, &d.0);
+    fs::write(d.db(), old_db).unwrap();
+    assert!(matches!(open_err(&d.0), OpenError::RolledBack { .. }));
+}
+
+/// In the bytes of the test icons, so a plain copy of one would be found.
+const ICON_MARKER: &[u8] = b"zqxmarker-agent-icon-7731";
+
+fn icon_png(extra: usize) -> Vec<u8> {
+    // A valid PNG whose IDAT holds the marker (the check never decompresses it).
+    let mut idat = ICON_MARKER.to_vec();
+    idat.resize(ICON_MARKER.len() + 20 + extra, 0);
+    crate::ai_group::tests::png_data(64, 64, &idat)
+}
+
+/// SEC-TALK-13: an icon is checked without decoding, stored once under its SHA-256, used by a
+/// profile as `custom:<id>`, dropped in the commit where its last user moves away, never stored
+/// in plain text, and at most 24 are kept; unused ones go with `gc_agent_icons`.
+#[test]
+fn sec_talk_13_agent_icons_are_checked_kept_and_collected() {
+    use crate::ai_group::tests::png;
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    s.register_device(device("dev-a")).unwrap();
+    save_ai_records(&mut s);
+    let generation = s.current.index.generation;
+    let mut bad_magic = icon_png(0);
+    bad_magic[0] = 0;
+    for (bytes, why) in [
+        (bad_magic, "the icon is not a PNG file"),
+        (png(64, 32, 100), "the icon is not square"),
+        (png(16, 16, 100), "the icon must be 32 to 256 pixels wide"),
+        (png(300, 300, 100), "the icon must be 32 to 256 pixels wide"),
+        (png(64, 64, 32 * 1024 + 1), "the icon is larger than 32 KiB"),
+    ] {
+        assert_eq!(s.put_agent_icon(bytes), Err(StoreError::Refused(why)));
+    }
+    assert_eq!(s.current.index.generation, generation, "nothing written");
+    let id = s.put_agent_icon(icon_png(0)).unwrap();
+    assert_eq!(id, crate::ai_group::icon_id(&icon_png(0)));
+    let generation = s.current.index.generation;
+    assert_eq!(s.put_agent_icon(icon_png(0)).unwrap(), id);
+    assert_eq!(
+        s.current.index.generation, generation,
+        "the same bytes: nothing"
+    );
+
+    let digest = exec_record("exec-1").digest;
+    let unknown = ExecAgentRecord {
+        icon: Some(format!("custom:{}", "ab".repeat(32))),
+        ..agent("codex")
+    };
+    assert_eq!(
+        s.set_exec_profile_agent("exec-1", digest, unknown, agent_note("exec-1")),
+        Err(StoreError::Refused("no such agent icon"))
+    );
+    let with_icon = ExecAgentRecord {
+        icon: Some(format!("custom:{id}")),
+        ..agent("codex")
+    };
+    s.set_exec_profile_agent("exec-1", digest, with_icon, agent_note("exec-1"))
+        .unwrap();
+    drop(s);
+    let whole = fs::read(d.db()).unwrap();
+    assert!(
+        !whole.windows(ICON_MARKER.len()).any(|w| w == ICON_MARKER),
+        "the icon is stored in plain text"
+    );
+    let (mut s, l) = open(&d.0);
+    assert_eq!(l.ai_group.icons[&id].png, icon_png(0));
+    assert_eq!(s.agent_icon(&id), Some(icon_png(0)));
+    // A preset instead: the custom icon goes in the same commit.
+    let preset = ExecAgentRecord {
+        icon: Some("preset:robot".into()),
+        ..agent("codex")
+    };
+    s.set_exec_profile_agent("exec-1", digest, preset, agent_note("exec-1"))
+        .unwrap();
+    assert_eq!(s.agent_icon(&id), None);
+
+    // At most 24, used or not; unused ones are collected.
+    for i in 0..crate::ai_group::MAX_CUSTOM_ICONS {
+        s.put_agent_icon(icon_png(i + 1)).unwrap();
+    }
+    assert_eq!(
+        s.put_agent_icon(icon_png(99)),
+        Err(StoreError::Refused("too many agent icons"))
+    );
+    let keep = crate::ai_group::icon_id(&icon_png(1));
+    let uses = ExecAgentRecord {
+        icon: Some(format!("custom:{keep}")),
+        ..agent("other")
+    };
+    s.set_exec_profile_agent("exec-2", digest, uses, agent_note("exec-2"))
+        .unwrap();
+    assert_eq!(
+        s.gc_agent_icons().unwrap(),
+        crate::ai_group::MAX_CUSTOM_ICONS - 1
+    );
+    assert_eq!(s.gc_agent_icons().unwrap(), 0);
+    drop(s);
+    let (_, l) = open(&d.0);
+    assert_eq!(l.ai_group.icons.keys().collect::<Vec<_>>(), [&keep]);
+}
+
+/// T43-like for the new tables: participants and icons are sealed rows covered by the root.
+/// Removing one, copying one under another id or swapping in another's body is refused at the
+/// next start.
+#[test]
+fn ai_group_records_are_sealed_and_covered_by_the_root() {
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    save_group_with_agents(&mut s, 2);
+    for id in ["exec-0", "exec-1"] {
+        s.put_ai_participant(participant(id), changed(id, "invited"))
+            .unwrap();
+    }
+    let a = s.put_agent_icon(icon_png(0)).unwrap();
+    let b = s.put_agent_icon(icon_png(1)).unwrap();
+    drop(s);
+    let copy = d.0.with_extension("copy");
+    copy_dir(&d.0, &copy);
+    let body = |table: &str, id: &str| -> Vec<u8> {
+        d.raw(|c| {
+            c.query_row(
+                &format!("SELECT body FROM {table} WHERE id = ?1"),
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        })
+    };
+    let p1 = body("ai_participant", "room-g:exec-1");
+    let icon_b = body("agent_icon", &b);
+    type Change<'a> = Box<dyn Fn(&Connection) + 'a>;
+    let tamper: [(&str, Change); 4] = [
+        (
+            "removed participant",
+            Box::new(|c| {
+                c.execute("DELETE FROM ai_participant WHERE id = 'room-g:exec-0'", [])
+                    .unwrap();
+            }),
+        ),
+        (
+            "participant copied under another id",
+            Box::new(|c| {
+                c.execute(
+                    "INSERT INTO ai_participant (id, body) VALUES ('room-g:exec-9', ?1)",
+                    params![p1],
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "icon body swapped",
+            Box::new(|c| {
+                c.execute(
+                    "UPDATE agent_icon SET body = ?1 WHERE id = ?2",
+                    params![icon_b, a],
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "removed icon",
+            Box::new(|c| {
+                c.execute("DELETE FROM agent_icon WHERE id = ?1", params![b])
+                    .unwrap();
+            }),
+        ),
+    ];
+    for (what, change) in tamper {
+        fs::remove_dir_all(&d.0).unwrap();
+        copy_dir(&copy, &d.0);
+        d.raw(|c| change(c));
+        assert!(matches!(open_err(&d.0), OpenError::Corrupt(_)), "{what}");
+    }
+    fs::remove_dir_all(&d.0).unwrap();
+    copy_dir(&copy, &d.0);
+    let (_, l) = open(&d.0);
+    assert_eq!(l.ai_group.participants.len(), 2);
+    assert_eq!(l.ai_group.icons.len(), 2);
 }
 
 // ------------------------------------------------------------------ audit log
@@ -3538,6 +4209,9 @@ fn network_settings_and_permissions_are_saved_with_an_audit_entry() {
         lan_address: Some("192.168.0.10".into()),
         service_port: 18443,
         pairing_port: 18444,
+        // Internet access survives a reopen too.
+        external_access: true,
+        external_host: Some("home.example.net".into()),
     };
     let before = s.audit_log(100).unwrap().len();
     s.save_network(lan.clone(), config_note("network lan=on"))
@@ -3578,4 +4252,162 @@ fn network_settings_and_permissions_are_saved_with_an_audit_entry() {
         .find(|d| d.device_id == "dev-a")
         .unwrap();
     assert!(!a.permissions.contains("room.create"));
+}
+
+/// J1, H4: last-seen times and the retention periods are optional state rows. A new store has
+/// neither; saved ones come back after a restart; unknown devices are left out; a time never
+/// goes back; a period out of range writes nothing.
+#[test]
+fn last_seen_and_retention_are_saved_and_come_back() {
+    use crate::retention::{LastSeen, MAX_DAYS, Retention};
+    let d = TestDir::new();
+    let (mut s, first) = open(&d.0);
+    assert!(first.last_seen.is_empty());
+    assert_eq!(first.retention, Retention::default());
+    s.register_device(device("dev-a")).unwrap();
+    let seen: LastSeen = [("dev-a".to_string(), 2_000), ("dev-x".to_string(), 5)].into();
+    s.save_last_seen(seen).unwrap();
+    // Older than the stored one: kept as it was, and nothing is written.
+    s.save_last_seen([("dev-a".to_string(), 1_000)].into())
+        .unwrap();
+    let before = s.audit_log(100).unwrap().len();
+    let r = Retention {
+        history_days: Some(30),
+        audit_days: Some(365),
+    };
+    s.save_retention(r, config_note("retention historyDays=30 auditDays=365"))
+        .unwrap();
+    let bad = Retention {
+        history_days: Some(MAX_DAYS + 1),
+        audit_days: None,
+    };
+    assert!(matches!(
+        s.save_retention(bad, config_note("x")),
+        Err(StoreError::Refused(_))
+    ));
+    assert_eq!(s.audit_log(100).unwrap().len(), before + 1);
+    drop(s);
+    let (_, loaded) = open(&d.0);
+    assert_eq!(
+        loaded.last_seen,
+        LastSeen::from([("dev-a".to_string(), 2_000)])
+    );
+    assert_eq!(loaded.retention, r);
+}
+
+/// H4: setting the retention periods back to the default removes the optional `retention` row.
+/// That must work (the owner clears both periods), and it comes back as the default after a
+/// restart. Nothing else may be removed by it.
+#[test]
+fn retention_back_to_the_default_removes_its_row() {
+    use crate::retention::Retention;
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    let r = Retention {
+        history_days: Some(30),
+        audit_days: None,
+    };
+    s.save_retention(r, config_note("retention set")).unwrap();
+    let before = s.audit_log(100).unwrap().len();
+    s.save_retention(Retention::default(), config_note("retention cleared"))
+        .unwrap();
+    assert_eq!(s.audit_log(100).unwrap().len(), before + 1);
+    drop(s);
+    let (mut s, loaded) = open(&d.0);
+    assert_eq!(loaded.retention, Retention::default());
+    // And it can be set again.
+    s.save_retention(r, config_note("retention set again"))
+        .unwrap();
+    drop(s);
+    let (_, loaded) = open(&d.0);
+    assert_eq!(loaded.retention, r);
+}
+
+/// The audit entries of the whole log, oldest first, without the row limit of `audit_log`.
+fn all_audit(s: &mut Store) -> Vec<AuditEntry> {
+    let mut v = s.audit_log(100).unwrap();
+    v.sort_by_key(|e| e.seq);
+    v
+}
+
+/// H4: audit entries older than the cutoff go, oldest first, the log still verifies, and every
+/// pass that deletes something writes one `retention_pruned` entry (review B5).
+#[test]
+fn old_audit_entries_are_pruned_by_age() {
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    let old = now() - time::Duration::days(40);
+    let cutoff = now() - time::Duration::days(30);
+    // Within the test row limit (8): three old and four new.
+    for at in [old, old, old, now(), now(), now(), now()] {
+        s.record_audit(AuditNote {
+            at,
+            ..config_note("x")
+        })
+        .unwrap();
+    }
+    let before = all_audit(&mut s);
+    let older = before.iter().take_while(|e| e.at < cutoff).count();
+    assert!(older >= 3);
+    assert_eq!(s.prune_audit_before(cutoff, 1).unwrap(), 1);
+    let log = all_audit(&mut s);
+    let last = log.last().unwrap();
+    assert_eq!(last.event, AuditEvent::RetentionPruned);
+    assert_eq!(
+        last.detail.as_deref(),
+        Some(format!("count=1 cutoff={}", cutoff.unix_timestamp()).as_str())
+    );
+    assert_eq!(s.prune_audit_before(cutoff, 100).unwrap(), older - 1);
+    // Nothing left to delete: nothing written, no entry.
+    let len = all_audit(&mut s).len();
+    assert_eq!(s.prune_audit_before(cutoff, 100).unwrap(), 0);
+    let after = all_audit(&mut s);
+    assert_eq!(after.len(), len);
+    assert_eq!(after.len(), before.len() - older + 2);
+    assert!(after.iter().all(|e| e.at >= cutoff));
+    assert_eq!(
+        after
+            .iter()
+            .filter(|e| e.event == AuditEvent::RetentionPruned)
+            .count(),
+        2
+    );
+    drop(s);
+    let (mut s, _) = open(&d.0);
+    assert_eq!(all_audit(&mut s).len(), after.len());
+}
+
+/// Review B5: a period shorter than the newest entries' age never empties the log: the newest
+/// `AUDIT_KEEP_NEWEST` (3 in tests, 200 in the Bridge) stay, and once only that floor holds the
+/// pass back, it deletes only a batch (`AUDIT_FLOOR_BATCH`) at a time, so its own entries never
+/// replace the kept ones pass after pass.
+#[test]
+fn the_newest_audit_entries_are_kept_whatever_the_period() {
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    let old = now() - time::Duration::days(40);
+    // Within the test row limit (8).
+    for _ in 0..7 {
+        s.record_audit(AuditNote {
+            at: old,
+            ..config_note("x")
+        })
+        .unwrap();
+    }
+    // Everything is older than this cutoff.
+    let cutoff = now() + time::Duration::days(1);
+    let total = all_audit(&mut s).len();
+    assert!(
+        total > db::AUDIT_KEEP_NEWEST + db::AUDIT_FLOOR_BATCH,
+        "{total}"
+    );
+    let n = s.prune_audit_before(cutoff, 100).unwrap();
+    assert_eq!(n, total - db::AUDIT_KEEP_NEWEST);
+    let log = all_audit(&mut s);
+    // The kept ones and the pass's own entry.
+    assert_eq!(log.len(), db::AUDIT_KEEP_NEWEST + 1);
+    assert_eq!(log.last().unwrap().event, AuditEvent::RetentionPruned);
+    // Held back by the floor, fewer than a batch could go: nothing, no new entry.
+    assert_eq!(s.prune_audit_before(cutoff, 100).unwrap(), 0);
+    assert_eq!(all_audit(&mut s).len(), db::AUDIT_KEEP_NEWEST + 1);
 }

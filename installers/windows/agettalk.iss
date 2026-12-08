@@ -105,7 +105,10 @@ Name: "{autodesktop}\agettalk 관리"; Filename: "{app}\agettalk-desktop.exe"; W
 
 ; No [Run], no [Registry], no [UninstallDelete]: nothing is started, nothing is written to HKCU
 ; beyond Inno's own uninstall entry, and the uninstaller removes only what was installed. The data
-; folder (%LOCALAPPDATA%\AGETTALK) and HKCU\Software\AGETTALK are never touched.
+; folder (%LOCALAPPDATA%\AGETTALK) and HKCU\Software\AGETTALK are never touched. The one value the
+; GUI may write when the owner opts in (start at sign-in, B1) is deleted at uninstall: see
+; RemoveAutoStart below. So is the one Windows Error Reporting exclusion value that the Bridge
+; writes for this user at start (RemoveWerExclusion).
 
 [Code]
 const
@@ -199,4 +202,67 @@ end;
 function InitializeUninstall(): Boolean;
 begin
   Result := WaitUntilClosed();
+end;
+
+{ Windows Firewall rule (owner decision 2026-12-07): the app makes one rule named AGETTALK-Bridge
+  only when the owner turns network access on (docs/NETWORK.md). The uninstaller removes it: it
+  looks for the rule without rights first, and asks for administrator rights (UAC) only when the
+  rule is there, and only for the system's own netsh.exe ({sys}), never for a program of this
+  user-writable install. A refused prompt leaves the rule; the uninstall goes on. Never at
+  install. }
+const
+  FirewallRule = 'AGETTALK-Bridge';
+
+procedure RemoveFirewallRule();
+var
+  Netsh: String;
+  Code: Integer;
+begin
+  Netsh := ExpandConstant('{sys}\netsh.exe');
+  if not Exec(Netsh, 'advfirewall firewall show rule name=' + FirewallRule + ' dir=in', '',
+    SW_HIDE, ewWaitUntilTerminated, Code) then
+    Exit;
+  if Code <> 0 then
+    Exit;
+  if not ShellExec('runas', Netsh, 'advfirewall firewall delete rule name=' + FirewallRule + ' dir=in',
+    '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    SuppressibleMsgBox('Windows 방화벽 규칙 ' + FirewallRule + '을(를) 지우지 못했습니다.' + #13#10 +
+      'Windows 보안 → 방화벽 및 네트워크 보호 → 고급 설정 → 인바운드 규칙에서 직접 지우세요.',
+      mbInformation, MB_OK, IDOK);
+end;
+
+{ Start at sign-in (B1): the GUI writes this one value under the user's Run key only when the
+  owner checks the box (apps/desktop/src/autostart.rs, same name). Deleted here so nothing starts
+  a removed Bridge. Per-user install: HKCU is the owner's. Nothing else under Run is touched. }
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  AutoStartValue = 'AGETTALK Bridge';
+
+procedure RemoveAutoStart();
+begin
+  if RegValueExists(HKCU, RunKey, AutoStartValue) then
+    RegDeleteValue(HKCU, RunKey, AutoStartValue);
+end;
+
+{ Windows Error Reporting exclusion: at every start the Bridge calls
+  WerAddExcludedApplication('agettalk-bridge.exe', FALSE) (crates/bridge-daemon/src/rooms/harden.rs),
+  which writes this one value for this user. Deleted here; nothing else under the key is touched. }
+const
+  WerExcludedKey = 'Software\Microsoft\Windows\Windows Error Reporting\ExcludedApplications';
+  WerExcludedValue = 'agettalk-bridge.exe';
+
+procedure RemoveWerExclusion();
+begin
+  if RegValueExists(HKCU, WerExcludedKey, WerExcludedValue) then
+    RegDeleteValue(HKCU, WerExcludedKey, WerExcludedValue);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    RemoveAutoStart();
+    RemoveWerExclusion();
+    RemoveFirewallRule();
+  end;
 end;

@@ -10,6 +10,9 @@
 //!   folder held open and hashed right before a start, and the started process checked against
 //!   them (design ai-cli-rooms.md §3.5)
 //!
+//! - [`chat_root`] Linux, macOS **and Windows**: the root folder of AI talk groups and the project
+//!   folders below it (docs/design/ai-talk-group.md §1.4, T67, SEC-TALK-05/06)
+//!
 //! Linux and macOS only:
 //! - `meta`     `fstat` results and the permission judgements of design section 2.2 (pure)
 //! - `dir`      directory handles: the `/`-down walk without links, `*at` calls on a held
@@ -28,7 +31,8 @@
 //!   tested on Linux too; the Keychain calls are macOS only)
 //! - `errno`    the few error numbers that callers keep as plain codes
 //!
-//! On Windows only [`exe_identity`] is built. On every other platform the crate is empty.
+//! On Windows only [`exe_identity`] and [`chat_root`] are built. On every other platform the
+//! crate is empty.
 
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
@@ -39,6 +43,7 @@ compile_error!(
      is off). Run tests without --release"
 );
 
+pub mod chat_root;
 pub mod exe_identity;
 
 #[cfg(unix)]

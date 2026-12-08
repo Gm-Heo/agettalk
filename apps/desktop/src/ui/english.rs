@@ -122,3 +122,24 @@ pub fn lock_result(view: LockResultView) -> Option<String> {
 pub fn warnings(n: usize) -> String {
     format!("/!\\ Warnings {n}")
 }
+
+// The notification area (B2, Windows). The OS draws these with its own font, but a PC without
+// the Korean font may have no Korean glyphs at all.
+pub const TRAY_NAME: &str = "AGETTALK admin";
+pub const TRAY_OPEN: &str = "Open the admin window";
+pub const TRAY_LOCK: &str = "[#] Emergency remote lock… (opens the window)";
+pub const TRAY_QUIT: &str = "Quit the admin window (the Bridge keeps running)";
+pub const TRAY_LOCKED: &str = "[#] Remote access locked";
+pub const TRAY_PAIRING: &str = "/!\\ A pairing request is waiting. Open the window.";
+
+pub fn tray_state(c: ConnState) -> &'static str {
+    match c {
+        ConnState::Connected => "Bridge running",
+        ConnState::Starting => "Bridge starting…",
+        ConnState::DisconnectedOrStale => "Not connected, or the state is old",
+        ConnState::ShuttingDown => "Bridge shutting down",
+        ConnState::VersionMismatch => "Different versions · check the window",
+        ConnState::UntrustedServer => "Bridge not trusted · check the window",
+        ConnState::ModeUnknown => "Unknown state · check the window",
+    }
+}

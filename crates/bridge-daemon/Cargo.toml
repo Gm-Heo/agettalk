@@ -56,12 +56,16 @@ bridge-os = { path = "../bridge-os" }
 # them (`rooms/exec.rs`, design ai-cli-rooms.md S5a). On Windows the crate holds `exe_identity`
 # only. Already a dependency on Linux and macOS.
 bridge-os = { path = "../bridge-os" }
-# Only to list the PC's own addresses for same-network access (`netif.rs`).
+# To list the PC's own addresses for same-network access (`netif.rs`), and to create the log
+# folder of a GUI-started Bridge with a private DACL (`logging.rs`). Features only; the same crate.
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
 ] }
 
 [dev-dependencies]

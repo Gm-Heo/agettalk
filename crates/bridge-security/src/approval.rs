@@ -517,6 +517,18 @@ impl ApprovalEngine {
             .retain(|_, r| !(r.state != ApprovalState::Pending && now >= r.expires_at + keep));
     }
 
+    /// Pending requests that are not past their time, per room (the PC's activity view: a count
+    /// only, never a prompt's text).
+    pub fn pending_by_room(&self, now: OffsetDateTime) -> HashMap<String, usize> {
+        let mut out = HashMap::new();
+        for r in self.lock().values() {
+            if r.state == ApprovalState::Pending && now < r.expires_at {
+                *out.entry(r.room_id.clone()).or_insert(0) += 1;
+            }
+        }
+        out
+    }
+
     /// Process exit / generation change: every pending request of that room becomes stale.
     pub fn mark_room_stale(&self, room_id: &str) -> usize {
         let mut n = 0;

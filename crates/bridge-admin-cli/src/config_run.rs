@@ -157,7 +157,7 @@ pub fn confirm_profile_update(
 }
 
 /// The registered profile `id` as listed now, or `None` if it isn't in the list.
-async fn listed_profile(
+pub(crate) async fn listed_profile(
     ctx: &mut Ctx<'_>,
     s: &mut Session,
     id: &ProfileId,
@@ -353,7 +353,16 @@ async fn key(ctx: &mut Ctx<'_>, s: &mut Session, k: &KeyCmd) -> Code {
                             k.algorithm.as_str(),
                             k.fingerprint.as_str(),
                             text::unix_time(k.imported_at),
-                            if k.in_use { " · 사용 중" } else { "" }
+                            if k.in_use {
+                                format!(
+                                    " · 사용 중(프로필 {}개, 열린 세션 {}개)",
+                                    k.profiles.as_slice().len() as u64
+                                        + u64::from(k.profiles_omitted),
+                                    k.active_sessions
+                                )
+                            } else {
+                                String::new()
+                            }
                         )
                     })
                     .collect();

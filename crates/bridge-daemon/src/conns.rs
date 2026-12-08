@@ -116,6 +116,11 @@ impl StartValues {
 /// reconnect overlap. Keeps a single (possibly compromised) device from exhausting the
 /// listener's connection budget with long-lived sockets.
 pub const MAX_WS_PER_DEVICE: usize = 4;
+/// Maximum concurrent plain (HTTP, not yet or never upgraded) connections per device, after the
+/// TLS handshake. Before it the device is not known; the per-source limits
+/// (`netpolicy::SourceLimits`) cover that part. Keeps one device that connects from many
+/// addresses from holding every place of the service listener with idle keep-alive connections.
+pub const MAX_CONNS_PER_DEVICE: usize = 8;
 
 /// Why a connection was cut. Read by the WebSocket loop to pick the close code, if it can still
 /// send one.
@@ -124,6 +129,9 @@ pub enum CutReason {
     Revoked,
     Emergency,
     Shutdown,
+    /// The server key or the Device CA changed (SEC-KEY-05, SEC-KEY-07): reconnect, and check
+    /// the new pin.
+    KeyChanged,
 }
 
 /// Why a registration was refused.
@@ -132,6 +140,8 @@ pub enum RegisterError {
     EmergencyLocked,
     ShuttingDown,
     TooManyWebSockets,
+    /// The device already has [`MAX_CONNS_PER_DEVICE`] plain connections.
+    TooManyConnections,
 }
 
 #[derive(Clone)]
@@ -158,6 +168,9 @@ pub struct ConnectionTracker {
     /// Random for each process (52 bits), so an epoch from an earlier process matches a lock in
     /// this one only by chance. Never changes, so it needs no mutex.
     first_epoch: LockEpoch,
+    /// Per-device request and command counts (`netpolicy::DeviceLimits`). A mutex of its own:
+    /// counting never waits for a lock or a cut.
+    limits: Arc<crate::netpolicy::DeviceLimits>,
 }
 
 /// The only way to lock, unlock or cut connections. There is exactly one for each tracker: it
@@ -219,6 +232,7 @@ impl ConnectionTracker {
                 by_device: HashMap::new(),
             })),
             first_epoch,
+            limits: Arc::default(),
         };
         (tracker.clone(), ConnectionControl(tracker))
     }
@@ -232,7 +246,13 @@ impl ConnectionTracker {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Register a plain (HTTP) connection. Refused while the emergency lock is active.
+    /// The per-device limits of WebSocket commands and HTTP requests.
+    pub fn device_limits(&self) -> &crate::netpolicy::DeviceLimits {
+        &self.limits
+    }
+
+    /// Register a plain (HTTP) connection. Refused while the emergency lock is active or when the
+    /// device already has [`MAX_CONNS_PER_DEVICE`] of them.
     pub(crate) fn register(&self, device_id: &str) -> Result<ConnGuard, RegisterError> {
         self.register_inner(device_id, false)
     }
@@ -251,12 +271,16 @@ impl ConnectionTracker {
         if g.stopped {
             return Err(RegisterError::ShuttingDown);
         }
-        if ws
-            && g.by_device
-                .get(device_id)
-                .is_some_and(|m| m.values().filter(|s| s.ws).count() >= MAX_WS_PER_DEVICE)
+        let (cap, refusal) = if ws {
+            (MAX_WS_PER_DEVICE, RegisterError::TooManyWebSockets)
+        } else {
+            (MAX_CONNS_PER_DEVICE, RegisterError::TooManyConnections)
+        };
+        if g.by_device
+            .get(device_id)
+            .is_some_and(|m| m.values().filter(|s| s.ws == ws).count() >= cap)
         {
-            return Err(RegisterError::TooManyWebSockets);
+            return Err(refusal);
         }
         g.next_id += 1;
         let id = g.next_id;
@@ -341,6 +365,13 @@ impl ConnectionControl {
         let mut g = self.0.lock();
         g.stopped = true;
         PendingCut(Self::all(&g), CutReason::Shutdown)
+    }
+
+    /// Snapshot every live connection, to cut them after a server key or Device CA change. New
+    /// connections stay allowed: they already use the new key.
+    pub fn begin_cut_all(&mut self) -> PendingCut {
+        let g = self.0.lock();
+        PendingCut(Self::all(&g), CutReason::KeyChanged)
     }
 
     /// Set the emergency flag, raise the epoch and snapshot every live connection in one step.
@@ -478,6 +509,7 @@ mod tests {
     }
 
     /// M1 (concurrent): every registration that succeeds while a lock races with it ends up cut.
+    /// (One device per registration, so [`MAX_CONNS_PER_DEVICE`] refuses none of them.)
     #[test]
     fn concurrent_register_never_escapes_emergency_lock() {
         for _ in 0..200 {
@@ -490,7 +522,7 @@ mod tests {
                     std::thread::spawn(move || {
                         b.wait();
                         (0..50)
-                            .filter_map(|_| t.register(&format!("d{i}")).ok())
+                            .filter_map(|n| t.register(&format!("d{i}-{n}")).ok())
                             .collect::<Vec<_>>()
                     })
                 })
@@ -536,5 +568,22 @@ mod tests {
         assert!(t.register_ws("d2").is_ok());
         held.pop();
         assert!(t.register_ws("d1").is_ok());
+    }
+
+    /// C5: per-device cap on plain connections; WebSockets and other devices are not affected.
+    #[test]
+    fn plain_connection_cap_per_device() {
+        let (t, _control) = tracker(false);
+        let mut held: Vec<_> = (0..MAX_CONNS_PER_DEVICE)
+            .map(|_| t.register("d1").unwrap())
+            .collect();
+        assert_eq!(
+            t.register("d1").err(),
+            Some(RegisterError::TooManyConnections)
+        );
+        assert!(t.register_ws("d1").is_ok());
+        assert!(t.register("d2").is_ok());
+        held.pop();
+        assert!(t.register("d1").is_ok());
     }
 }

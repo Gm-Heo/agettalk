@@ -4,14 +4,17 @@
 
 mod abandon_tests;
 mod actions_tests;
+mod ai_group_tests;
 mod config_tests;
 mod exec_tests;
 mod force_tests;
 mod health_tests;
 mod lock_button_tests;
 mod look_tests;
+mod mcp_tests;
 mod no_auto_change_tests;
 mod pairing_tests;
+mod schedule_tests;
 mod screen_text_tests;
 mod status_tests;
 mod wording_tests;
@@ -136,6 +139,7 @@ impl Spec {
             server_name: "거실 PC",
             service_addr: Some("127.0.0.1:18443".parse().unwrap()),
             server_key_fingerprint: &fingerprint('Q'),
+            server_cert: None,
             first_run: false,
             pairing,
             device_count: 2,

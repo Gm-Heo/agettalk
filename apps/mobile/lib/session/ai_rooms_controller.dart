@@ -120,8 +120,17 @@ class AiRoomsController {
   /// 잠긴 동안 버린 본문 이벤트 수.
   int droppedWhileLocked = 0;
 
-  List<AiRoom> get rooms => List.unmodifiable(_rooms.values);
+  /// AI 단체방(§12)의 숨은 lane. 목록·`history.page`·`room.list` 정리에서 빠진다(lane ID 는
+  /// 휴대폰이 명령에 넣지 않는다). 승인 카드·화면·세션 상태만 이 컨트롤러가 맡는다([handleLane]).
+  final Set<String> _lanes = {};
+
+  /// 화면 목록의 AI 방(lane 제외).
+  List<AiRoom> get rooms => List.unmodifiable(
+    _rooms.values.where((r) => !_lanes.contains(r.roomId)),
+  );
   AiRoom? room(String roomId) => _rooms[roomId];
+
+  bool isLane(String roomId) => _lanes.contains(roomId);
   bool get online => _link?.online ?? false;
 
   /// 이 clientRequestId 의 답(오류 포함)을 이 컨트롤러가 기다린다.
@@ -164,7 +173,9 @@ class AiRoomsController {
     _pending.clear();
     for (final r in _rooms.values) {
       _dropDelta(r);
-      r.pageRequestId = null;
+      r
+        ..pageRequestId = null
+        ..clearRequestId = null;
       for (final i in r.items) {
         if (i is AiUserItem && i.mine && !i.state.isTerminal) i.linkLost = true;
         if (i is AiApprovalCard) {
@@ -273,9 +284,15 @@ class AiRoomsController {
       _enqueuePage(r.roomId);
     }
     _pumpPages();
+    // AI 단체방 lane 의 결정 전 승인 카드는 기록에서 복원하지 않고 서버가 `sync.complete` 뒤 다시
+    // 보낸다(PROTOCOL §12.1). 잠금이 지운 그 카드들을 되찾도록 sync 를 한 번 요청한다(이미 진행
+    // 중이면 그 완료가 다시 보낸다). 오프라인이면 다음 연결의 sync 가 맡는다.
+    if (_lanes.isNotEmpty) _scheduleSync();
   }
 
   void _enqueuePage(String roomId) {
+    // lane 의 기록은 lane ID 로 묻지 않는다(§12.1).
+    if (_lanes.contains(roomId)) return;
     if (!_pageQueue.contains(roomId)) _pageQueue.add(roomId);
   }
 
@@ -304,7 +321,8 @@ class AiRoomsController {
 
   void onRoomList(List<AiRoomState> list) {
     final ids = {for (final s in list) s.roomId};
-    _rooms.removeWhere((id, _) => !ids.contains(id));
+    // lane 은 목록에 나오지 않는다(§12.1): 지우지 않는다.
+    _rooms.removeWhere((id, _) => !ids.contains(id) && !_lanes.contains(id));
     final floor = _helloFloor;
     for (final s in list) {
       final r = _ensure(s);
@@ -360,6 +378,9 @@ class AiRoomsController {
         if (r != null && r.pageRequestId == crid) r.pageRequestId = null;
         r?.lastError = code;
         _pumpPages();
+      case MessageTypes.historyClear:
+        if (r != null && r.clearRequestId == crid) r.clearRequestId = null;
+        r?.lastError = code;
       case MessageTypes.interactionInput:
         final c = p.ref;
         if (c is AiApprovalCard && c.textRequestId == crid) {
@@ -393,6 +414,19 @@ class AiRoomsController {
         break;
     }
     if (!sync.accept(seq)) return;
+    _dispatch(p, crid, seq);
+  }
+
+  /// AI 단체방의 lane 이벤트(§12.3). seq 는 단체방 컨트롤러가 이미 받아들였다(같은 [sync]).
+  /// lane 의 `room.state`·감지 카드·승인·화면·세션 이벤트를 이 컨트롤러의 검증된 흐름으로 처리한다.
+  void handleLane(AiPayload p, {String? crid, int? seq}) {
+    final id = p.roomId;
+    if (id == null) return;
+    _lanes.add(id);
+    _dispatch(p, crid, seq);
+  }
+
+  void _dispatch(AiPayload p, String? crid, int? seq) {
     final roomId = p.roomId!;
     if (p is AiRoomState) {
       _onRoomState(p, crid, seq);
@@ -410,6 +444,14 @@ class AiRoomsController {
       return;
     }
     if (seq != null && r.knowsSeq(seq)) return;
+    if (p is AiHistoryClearResult) {
+      // 항목은 뒤따르는 영속 `room.history_cleared` 가 지운다.
+      if (_take(crid, const {MessageTypes.historyClear}) != null &&
+          r.clearRequestId == crid) {
+        r.clearRequestId = null;
+      }
+      return;
+    }
     if (_locked) {
       droppedWhileLocked++;
       if (p is AiMessageAccepted) _take(crid, const {MessageTypes.messageSend});
@@ -504,6 +546,7 @@ class AiRoomsController {
         // §11.5: AI 서명 입력의 keyId·hostKey 는 빈 값이다(파서도 막지만 여기서 다시 본다).
         c.kind.isAi &&
         c.keyId == null &&
+        c.keyFingerprint == null &&
         c.hostKey == null &&
         c.bridgeId.toLowerCase() == b.toLowerCase() &&
         c.deviceId.toLowerCase() == d.toLowerCase() &&
@@ -752,6 +795,17 @@ class AiRoomsController {
         c.flow?.stage != AiAnswerStage.consumed;
   }
 
+  /// 카드에 보일 상태 (G5). 서버가 아직 `expired` 를 알리지 않았어도(연결 끊김 등) `expiresAt` 이
+  /// 지난 대기 카드는 `expired` 로 보인다(답할 수 없음, [answerable] 과 같은 판단). 실제 상태는
+  /// 다시 연결한 뒤 기록(replay)으로 온다. 그 밖에는 서버가 알린 상태 그대로다.
+  AiInteractionState shownCardState(AiApprovalCard c) {
+    final exp = c.detected.expiresAt;
+    if (c.isPending && exp != null && !_wallClock().isBefore(exp)) {
+      return AiInteractionState.expired;
+    }
+    return c.state;
+  }
+
   /// 서버가 준 선택지로 답한다. `signOptions` 의 답이면 challenge 를 기다린다.
   void answer(AiApprovalCard card, String optionId) {
     _requireUnlocked();
@@ -892,6 +946,36 @@ class AiRoomsController {
         ..error = 'changed';
     }
     return ok;
+  }
+
+  /// Bridge 에 저장된 이 방의 기록을 지운다(`history.clear`, H3). 화면이 사용자 확인을 받은 뒤에만
+  /// 부른다. 실행 중인 방은 서버가 거절한다(`command.illegal_state`). 지워지면 모든 기기에
+  /// `room.history_cleared` 가 와서 항목이 비워진다. 다시 보내거나 다시 실행하는 것은 없다.
+  void clearHistory(String roomId) {
+    _requireUnlocked();
+    final r = _requireRoom(roomId);
+    if (r.clearRequestId != null) throw StateError('clear is in progress');
+    r.lastError = null;
+    r.clearRequestId = _send(
+      AiCommands.historyClear(roomId),
+      _AiPending(MessageTypes.historyClear, roomId),
+    );
+  }
+
+  /// 이 기기 메모리에 있는 대화 내용을 지운다(H5, AI-D14: 캐시는 메모리에만). [roomId] 가 없으면
+  /// 모든 방. 서버 기록은 남으며 "이전 기록 불러오기"로 다시 받을 수 있다. 진행 중인 답 흐름은
+  /// 카드와 함께 버린다(서명하지 않는다). 잠긴 동안에도 할 수 있다(줄이는 동작).
+  void clearLocal({String? roomId}) {
+    for (final r in _rooms.values) {
+      if (roomId != null && r.roomId != roomId) continue;
+      for (final c in r.cards) {
+        _voidFlow(c, 'cleared');
+      }
+      _pageQueue.remove(r.roomId);
+      r
+        ..clearLocal()
+        ..pageRequestId = null;
+    }
   }
 
   /// 오래된 기록 한 페이지(`beforeSeq` = 가장 오래된 항목). 메모리 상한에 닿으면 부르지 않는다.
@@ -1204,6 +1288,18 @@ class AiRoomsController {
 
   void _onSnapshot(AiSyncSnapshot s, String? crid) {
     if (crid == null || crid != sync.inFlight) return;
+    if (s.groups.isNotEmpty) {
+      // AI 단체방 lane 의 승인 카드는 기록에서 복원하지 않는다: 서버가 `sync.complete` 뒤 아직
+      // 열린 카드를 다시 보낸다(PROTOCOL §12.1). 그 사이 답이 난 카드가 남지 않게, 진행 중인 답이
+      // 없는 대기 카드는 여기서 버린다(다시 오면 `requestId` 로 한 장만 다시 생긴다).
+      for (final id in _lanes) {
+        final r = _rooms[id];
+        if (r == null) continue;
+        for (final c in [...r.cards]) {
+          if (c.isPending && c.flow == null) r.remove(c);
+        }
+      }
+    }
     for (final room in s.rooms) {
       // snapshot 이 최근 기록을 담으므로 따로 페이지를 받을 필요가 없다.
       _unknownRoomDrops.remove(room.roomId);

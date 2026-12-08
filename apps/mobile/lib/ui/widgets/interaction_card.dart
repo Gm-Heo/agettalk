@@ -250,8 +250,9 @@ class _InteractionCardState extends State<InteractionCard> {
               const SizedBox(width: Space.x2),
               Flexible(
                 child: DeliveryChip(
-                  look: DeliveryLook.ofInteraction(card.state),
-                  reason: chipReason,
+                  look: DeliveryLook.ofInteraction(widget.ai.shownCardState(card)),
+                  reason: chipReason ??
+                      (card.isPending && !widget.ai.online ? '연결 끊김 · 다시 연결 뒤 확인' : null),
                 ),
               ),
             ],

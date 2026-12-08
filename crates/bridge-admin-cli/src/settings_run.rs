@@ -53,6 +53,9 @@ pub fn needs_console(cmd: &Cmd) -> bool {
         Cmd::Network(NetworkCmd::Set(NetworkChange {
             lan: Some(true),
             ..
+        })) | Cmd::Network(NetworkCmd::Set(NetworkChange {
+            internet: Some(true),
+            ..
         })) | Cmd::Permission { granted: true, .. }
     )
 }
@@ -127,7 +130,25 @@ fn saved_lines(s: &NetworkSpec) -> Vec<String> {
         format!("  사설 주소: {address}"),
         format!("  서비스 포트: {}", s.service_port),
         format!("  페어링 포트: {}", s.pairing_port),
+        format!(
+            "  인터넷 접속: {}",
+            if s.external_access { "켬" } else { "끔" }
+        ),
+        format!("  외부 주소: {}", text::spec_external(s)),
     ]
+}
+
+/// The connection address and the TLS status, from the newest state: what phones pin.
+fn tls_lines(last: &LastState) -> Vec<String> {
+    let full = last.state.full();
+    let addr = full
+        .and_then(|s| s.service_addr.as_ref())
+        .map(|a| a.get().to_string());
+    let key = full.and_then(|s| s.server_key_fingerprint.as_ref());
+    vec![text::network_tls_line(
+        addr.as_deref(),
+        key.map(|f| f.as_str()),
+    )]
 }
 
 /// This PC's private addresses, to pick with `--address`, and a saved one that it lacks.
@@ -183,8 +204,16 @@ async fn show(ctx: &mut Ctx<'_>, s: &mut Session) -> Code {
     let earlier = note::read(ctx.target, s.hello().instance_id);
     let mut lines = vec![text::NETWORK_INTRO.to_owned()];
     lines.extend(running_lines(&view, &earlier));
+    if let Ok(last) = state(s).await {
+        lines.extend(tls_lines(&last));
+    }
     lines.extend(saved_lines(&view.saved));
     lines.extend(candidate_lines(&view));
+    if view.saved.external_access {
+        lines.extend(text::EXTERNAL_WARNING.iter().map(|l| format!("▲ {l}")));
+    } else if matches!(view.running, NetworkRunning::External(_)) {
+        lines.extend(text::EXTERNAL_OFF_WARNING.iter().map(|l| format!("▲ {l}")));
+    }
     if view.saved.lan_access {
         lines.extend(text::LAN_WARNING.iter().map(|l| format!("▲ {l}")));
     } else if matches!(view.running, NetworkRunning::Lan(_)) {
@@ -193,7 +222,10 @@ async fn show(ctx: &mut Ctx<'_>, s: &mut Session) -> Code {
     lines.push(text::NETWORK_FIREWALL_NOTE.to_owned());
     lines.push(text::NETWORK_NAT_NOTE.to_owned());
     lines.push(text::NETWORK_RESTART_NOTE.to_owned());
-    lines.push("바꾸려면: agettalk-admin network set --lan on|off --address <주소> ...".to_owned());
+    lines.push(
+        "바꾸려면: agettalk-admin network set --lan on|off --address <주소> --internet on|off --external-host <주소> ..."
+            .to_owned(),
+    );
     ctx.show(&Shown::new(Code::Done, lines))
 }
 
@@ -214,6 +246,12 @@ pub fn changed_form(saved: &NetworkSpec, change: &NetworkChange) -> NetworkForm 
     }
     if let Some(name) = &change.name {
         form.server_name = name.clone().unwrap_or_default();
+    }
+    if let Some(on) = change.internet {
+        form.external_access = on;
+    }
+    if let Some(h) = &change.external_host {
+        form.external_host = h.clone();
     }
     form
 }
@@ -245,18 +283,18 @@ async fn set(ctx: &mut Ctx<'_>, s: &mut Session, change: &NetworkChange) -> Code
     };
     // After an unclear save, the listed values may not be on disk: saving with access off is
     // sent again even if they look the same.
-    let unchanged =
-        form.validate(&view).ok().as_ref() == Some(&view.saved) && !(unclear && !form.lan_access);
+    let opens = form.lan_access || form.external_access;
+    let unchanged = form.validate(&view).ok().as_ref() == Some(&view.saved) && !(unclear && !opens);
     if unchanged {
         return ctx.show(&not_run(vec![text::NETWORK_FORM_UNCHANGED.to_owned()]));
     }
-    if form.lan_access && locked(&last) {
+    if opens && locked(&last) {
         return ctx.show(&not_run(vec![
-            "긴급 차단 중에는 같은 네트워크 접속을 켜거나 켜 둔 채 저장할 수 없습니다. 끄는 저장은 할 수 있습니다."
+            "긴급 차단 중에는 같은 네트워크·인터넷 접속을 켜거나 켜 둔 채 저장할 수 없습니다. 끄는 저장은 할 수 있습니다."
                 .to_owned(),
         ]));
     }
-    if form.lan_access && earlier.blocks(true) {
+    if opens && earlier.blocks(true) {
         return ctx.show(&not_run(vec![NETWORK_BLOCKED.to_owned()]));
     }
     let target = if unclear {
@@ -264,7 +302,29 @@ async fn set(ctx: &mut Ctx<'_>, s: &mut Session, change: &NetworkChange) -> Code
     } else {
         target
     };
-    confirm_and_send(ctx, s, &last, target, (run, Tracked::Network, unclear)).await
+    let firewall = target.firewall_step();
+    let code = confirm_and_send(ctx, s, &last, target, (run, Tracked::Network, unclear)).await;
+    // Only after a confirmed save: the one administrator prompt for the firewall rule (Windows).
+    if matches!(code, Code::Done | Code::AppliedUnsaved)
+        && let Some(step) = firewall
+    {
+        firewall_after_save(ctx, step);
+    }
+    code
+}
+
+/// The firewall step of a confirmed network save: one administrator prompt for Windows' own
+/// `netsh.exe`, with the command line computed here, unelevated
+/// (`bridge_admin::firewall::apply_with_prompt`); never this program as administrator. Its
+/// result is printed; the saved settings stay whatever it does.
+fn firewall_after_save(ctx: &mut Ctx<'_>, step: bridge_admin::firewall::FirewallStep) {
+    // Unit tests never ask for administrator rights or touch the firewall.
+    if !cfg!(windows) || cfg!(test) {
+        return;
+    }
+    ctx.print(text::FIREWALL_RUNNING);
+    let result = bridge_admin::firewall::apply_with_prompt(step);
+    ctx.print(&text::firewall_result(step, &result));
 }
 
 // ------------------------------------------------------------------ room.create

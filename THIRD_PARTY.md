@@ -57,6 +57,38 @@ Rust 의존성은 루트 `Cargo.toml`에서 정확한 버전(`=`)으로 고정�
 libsqlite3-sys가 컴파일하는 SQLCipher, SQLite, libtomcrypt C 코드는 crates.io의 `sqlcipher-src` 패키지에서 오며, 각자의
 라이선스(SQLCipher는 BSD 계열 등)를 따릅니다. 배포물에 라이선스 목록을 넣을 때 이 항목도 포함하세요.
 
+## 스케줄 시간 계산·Codex 설정 편집 (bridge-rooms, P4)
+
+루트 `Cargo.toml`의 `[workspace.dependencies]`에서 정확한 버전으로 고정하고 `crates/bridge-rooms`만 씁니다(소유자 승인
+2026-12-08). 두 crate 모두 다른 의존성의 전이 의존성으로 이미 `Cargo.lock`에 있던 버전입니다.
+
+| crate | 버전 | 라이선스 | 용도 |
+|---|---|---|---|
+| `jiff` | 1.1.0 | Unlicense OR MIT | 스케줄 시간 계산(`schedule.rs`): IANA 시간대, DST 건너뜀·반복 처리. `default-features = false`, `std` + `tzdb-bundle-always`만 |
+| `jiff-tzdb` | =1.0.0(**직접 의존성**, `[workspace.dependencies]`에서 `default-features = false`로 고정; jiff가 쓰는 것과 같은 crate·버전) | Unlicense OR MIT(시간대 데이터는 IANA tzdb, 공개 도메인) | 실행 파일에 들어가는 시간대 데이터. 시스템 zoneinfo를 읽지 않으므로 결과가 OS에 따라 달라지지 않음. `schedule.rs`가 `jiff_tzdb::VERSION`을 읽고 데이터를 해시해 tzdb 표지를 만들기 때문에 직접 이름을 씀. jiff를 올릴 때 이 고정 버전도 jiff가 요구하는 버전과 맞춰야 함(두 버전이 갈라지면 표지가 실제 데이터와 달라짐) |
+| `toml_edit` | 0.25.21 | MIT OR Apache-2.0 | Codex `config.toml`을 주석·배치를 지키며 편집(`mcp_reg`). `default-features = false`, `parse` + `display`만 |
+| `toml_writer` | 1.x(전이, `display`) | MIT OR Apache-2.0 | toml_edit의 출력 |
+
+`jiff-tzdb`의 데이터는 jiff-tzdb 버전이 바뀔 때 함께 바뀝니다. 갱신할 때 DST 시험(SEC-SCHED-02)을 다시 돌리고, 저장된
+스케줄은 `schedule.rs`의 tzdb 표지가 바뀌면 다음 실행 시각을 원래 의도에서 다시 계산합니다. 첫 빌드 전 라이선스는
+crates.io에서 다시 확인하세요(`jiff-tzdb` 1.0.0 원본의 `Cargo.toml`에서 라이선스 `Unlicense OR MIT` 확인함).
+
+## 관리 GUI 알림 영역 아이콘 (Windows, B2)
+
+`apps/desktop/Cargo.toml`의 `[target.'cfg(windows)'.dependencies]`에서 정확한 버전으로 고정합니다(소유자 승인
+2026-12-08). Windows 빌드에만 들어가며, Linux·macOS의 관리 GUI는 이 crate 없이 빌드됩니다.
+
+| crate | 버전 | 라이선스 | 용도 |
+|---|---|---|---|
+| `tray-icon` | 0.28.0 | MIT OR Apache-2.0 | 알림 영역 아이콘, 툴팁, 오른쪽 클릭 메뉴. `default-features = false` |
+| `muda` | 0.22.2 | Apache-2.0 OR MIT | tray-icon의 메뉴(전이) |
+| `keyboard-types` | 0.8.3 | MIT OR Apache-2.0 | muda의 단축키 형식(전이, 쓰지 않음) |
+| `crossbeam-channel` | 0.5.17 | MIT OR Apache-2.0 | tray-icon·muda의 이벤트 채널(전이) |
+
+`Cargo.lock`에는 macOS 대상의 전이 의존성 `objc2-core-graphics` 0.3.2도 추가되지만, 이 crate는 Windows 전용으로
+선언했으므로 빌드하지도 내려받지도 않습니다. 아이콘 그림은 eframe에 이미 들어 있는 PNG 읽기로 풀며, 이미지·알림(토스트)
+crate는 추가하지 않았습니다. 추가 당시 `cargo audit`에서 새 권고는 없었습니다.
+
 ## 모바일 앱(Android) 의존성
 
 `apps/mobile/android/app/build.gradle.kts`에서 정확한 버전으로 고정합니다(테스트 전용 의존성은 생략).

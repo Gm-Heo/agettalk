@@ -495,4 +495,140 @@ class CredentialManagerTest {
             engines.forEach(RetiredIdentities::unregister)
         }
     }
+
+    /** SEC-RENEW-08: a renewal replaces only the certificate, for the same key, CA and device. */
+    @Test
+    fun renewReplacesOnlyTheCertificateOfTheSameKey() {
+        val alias = pair()
+        val before = manager.get(bridge)!!
+        val deviceId = before.deviceId
+        val key = keys.pairs.getValue(alias).public
+        val day = 24L * 60 * 60_000
+        fun cert(
+            publicKey: java.security.PublicKey = key,
+            authority: TestPki.Authority = ca,
+            id: String = deviceId,
+            days: Long = 180,
+        ) = TestPki.deviceCertificate(
+            authority, publicKey, id,
+            notAfter = java.util.Date(System.currentTimeMillis() + days * day),
+        ).encoded
+
+        // Refused, record unchanged: another key, another CA, another device, not later, wrong
+        // alias, no record.
+        val otherCa = TestPki.authority()
+        val refusals = listOf(
+            { manager.renew(bridge, alias, deviceId, cert(publicKey = TestPki.ecKey().public), ca.certificate.encoded) },
+            { manager.renew(bridge, alias, deviceId, cert(authority = otherCa), otherCa.certificate.encoded) },
+            { manager.renew(bridge, alias, deviceId, cert(id = UUID.randomUUID().toString()), ca.certificate.encoded) },
+            { manager.renew(bridge, alias, deviceId, cert(days = 30), ca.certificate.encoded) },
+            { manager.renew(bridge, newAlias(), deviceId, cert(), ca.certificate.encoded) },
+            { manager.renew(UUID.randomUUID().toString(), alias, deviceId, cert(), ca.certificate.encoded) },
+        )
+        for (attempt in refusals) {
+            codeOf { attempt() }
+            assertArrayEquals(before.certificateDer, manager.get(bridge)!!.certificateDer)
+        }
+
+        val renewed = cert()
+        manager.renew(bridge, alias, deviceId, renewed, ca.certificate.encoded)
+        val after = newManager().get(bridge)!!
+        assertArrayEquals(renewed, after.certificateDer)
+        assertEquals(alias, after.keyAlias)
+        assertEquals(before.serviceEndpoint, after.serviceEndpoint)
+        assertTrue(before.pin.sameAs(after.pin))
+        // The key is kept and usable with the new certificate.
+        assertNotNull(keys.pairs[alias])
+        assertNotNull(manager.identityFor(alias, pin))
+    }
+
+    // ---- server key handover (PROTOCOL.md §1.4, SEC-KEY-04/04) ----
+
+    private fun handoverSignature(
+        signer: KeyPair,
+        current: KeyPair,
+        next: KeyPair,
+        until: String,
+        bridgeId: String = bridge,
+    ): ByteArray = Signature.getInstance("SHA256withECDSA").run {
+        initSign(signer.private)
+        update(
+            ServerKeyHandover.signingInput(
+                bridgeId, current.public.encoded, next.public.encoded, until,
+            ),
+        )
+        sign()
+    }
+
+    private fun untilIn(days: Long): String =
+        java.time.Instant.now().plusSeconds(days * 86_400)
+            .truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString()
+
+    @Test
+    fun secKey04TheNextPinIsKeptOnlyWhenThePinnedKeySignedIt() {
+        val server = TestPki.ecKey()
+        val serverPin = SpkiPin.parse(SpkiPin.fingerprintOf(server.public.encoded))
+        val alias = newAlias()
+        manager.ensureKey(alias)
+        commit(alias, usePin = serverPin)
+        val next = TestPki.ecKey()
+        val other = TestPki.ecKey()
+        val until = untilIn(90)
+        val good = handoverSignature(server, server, next, until)
+        // Signed by another key, for another bridge, over other bytes, or by a key nobody pinned.
+        val refused = listOf(
+            { manager.pinNext(bridge, next.public.encoded, server.public.encoded, until, handoverSignature(other, server, next, until)) },
+            { manager.pinNext(bridge, next.public.encoded, server.public.encoded, until, handoverSignature(server, server, next, until, UUID.randomUUID().toString())) },
+            { manager.pinNext(bridge, other.public.encoded, server.public.encoded, until, good) },
+            { manager.pinNext(bridge, next.public.encoded, other.public.encoded, until, handoverSignature(other, other, next, until)) },
+        )
+        for (attempt in refused) assertEquals(ErrorCodes.PIN_MISMATCH, codeOf { attempt() })
+        // Past, or far too late, or not a time.
+        for (bad in listOf(untilIn(-1), untilIn(200), "soon")) {
+            assertEquals(
+                ErrorCodes.INVALID_ARGUMENT,
+                codeOf { manager.pinNext(bridge, next.public.encoded, server.public.encoded, bad, handoverSignature(server, server, next, bad)) },
+            )
+        }
+        assertNull(manager.nextPin(bridge))
+        val kept = manager.pinNext(bridge, next.public.encoded, server.public.encoded, until, good)
+        assertTrue(kept.pin.matches(next.public.encoded))
+        assertTrue(newManager().nextPin(bridge)!!.pin.sameAs(kept.pin))
+        // The record and its pin are unchanged until a connection with the next key works.
+        assertTrue(manager.get(bridge)!!.pin.sameAs(serverPin))
+        manager.clearNext(bridge)
+        assertNull(manager.nextPin(bridge))
+    }
+
+    @Test
+    fun secKey05TheNextPinConnectsAndBecomesThePin() {
+        val server = TestPki.ecKey()
+        val serverPin = SpkiPin.parse(SpkiPin.fingerprintOf(server.public.encoded))
+        val alias = newAlias()
+        manager.ensureKey(alias)
+        commit(alias, usePin = serverPin)
+        val next = TestPki.ecKey()
+        val nextPin = SpkiPin.parse(SpkiPin.fingerprintOf(next.public.encoded))
+        // Not announced: neither a connection nor a promotion.
+        assertEquals(ErrorCodes.CREDENTIAL_PIN_CONFLICT, codeOf { manager.identityFor(alias, nextPin) })
+        assertEquals(ErrorCodes.PIN_MISMATCH, codeOf { manager.promote(bridge, nextPin) })
+        val until = untilIn(90)
+        manager.pinNext(
+            bridge, next.public.encoded, server.public.encoded, until,
+            handoverSignature(server, server, next, until),
+        )
+        assertNotNull(manager.identityFor(alias, nextPin))
+        assertEquals(ErrorCodes.PIN_MISMATCH, codeOf { manager.promote(bridge, newPin()) })
+        manager.promote(bridge, nextPin)
+        val record = newManager().get(bridge)!!
+        assertTrue(record.pin.sameAs(nextPin))
+        assertNull(manager.nextPin(bridge))
+        assertEquals(ErrorCodes.CREDENTIAL_PIN_CONFLICT, codeOf { manager.identityFor(alias, serverPin) })
+        // Removing the bridge removes a next pin too.
+        val again = TestPki.ecKey()
+        val until2 = untilIn(90)
+        manager.pinNext(bridge, again.public.encoded, next.public.encoded, until2, handoverSignature(next, next, again, until2))
+        manager.remove(bridge)
+        assertFalse(File(dir, "$bridge.next").exists())
+    }
 }

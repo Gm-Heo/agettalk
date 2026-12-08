@@ -4,7 +4,9 @@ import 'limits.dart';
 import 'message_types.dart';
 import 'protocol_exception.dart';
 import 'ai_rooms.dart' show AiRoomState;
+import 'ai_talk.dart' show TalkGroupState;
 import 'rooms.dart' show RoomKind, RoomStateInfo;
+import 'server_key.dart';
 
 Envelope _expectType(Envelope e, String type) {
   if (e.type != type) {
@@ -29,6 +31,8 @@ class HelloPayload {
     required this.permissions,
     this.capabilities = const [],
     this.historyEpoch,
+    this.certRenewDue = false,
+    this.serverKeyNext,
   });
 
   static const Set<String> _fields = {
@@ -39,6 +43,8 @@ class HelloPayload {
     'historyEpoch',
     'permissions',
     'capabilities',
+    'certRenewDue',
+    'serverKeyNext',
   };
 
   /// AI 방 기능 (PROTOCOL.md §11.1).
@@ -48,7 +54,28 @@ class HelloPayload {
   /// 면 null. **재개 지점(hwm)이 아니다**: 그 순간의 마지막 커밋 seq([sequence])도 마찬가지다.
   final String? historyEpoch;
 
+  /// 이 연결의 기기 인증서가 갱신 창(만료 14일 전부터) 안이다 (PROTOCOL.md §1.3). Bridge 는 그때만
+  /// `true` 로 보내고 그 밖에는 필드를 빼므로, 없으면 false 다.
+  final bool certRenewDue;
+
+  /// Bridge 가 알린 다음 서버 키(PROTOCOL.md §1.4). 준비된 키가 없으면 필드가 없어 null 이다.
+  final ServerKeyNext? serverKeyNext;
+
   bool get supportsAi => capabilities.contains(capAi);
+
+  /// AI 단체방 기능 (PROTOCOL.md §12.1). `ai.v1` 이 함께 있어야 한다.
+  static const String capAiGroup = 'ai.group.v1';
+
+  bool get supportsAiGroup => supportsAi && capabilities.contains(capAiGroup);
+
+  /// 작업·위임 (PROTOCOL.md §13, `ai.group.v1` 필요). 기능이 꺼진 Bridge 는 알리지 않는다.
+  static const String capAiOrch = 'ai.orch.v1';
+
+  /// 스케줄 (PROTOCOL.md §13.3·§13.6, `ai.group.v1` 필요).
+  static const String capAiSched = 'ai.sched.v1';
+
+  bool get supportsAiOrch => supportsAiGroup && capabilities.contains(capAiOrch);
+  bool get supportsAiSched => supportsAiGroup && capabilities.contains(capAiSched);
 
   static const int maxPermissions = 64;
 
@@ -113,6 +140,10 @@ class HelloPayload {
       permissions: _idList(r, 'permissions', false),
       capabilities: _idList(r, 'capabilities', true),
       historyEpoch: epoch,
+      certRenewDue: r.optionalBoolean('certRenewDue') ?? false,
+      serverKeyNext: r.has('serverKeyNext')
+          ? ServerKeyNext.fromPayload(r.object('serverKeyNext'))
+          : null,
     );
   }
 
@@ -132,6 +163,7 @@ class RoomListResult {
   const RoomListResult({
     required this.rooms,
     this.aiRooms = const [],
+    this.aiGroups = const [],
     this.hiddenUnknown = 0,
   });
 
@@ -139,6 +171,9 @@ class RoomListResult {
 
   final List<RoomStateInfo> rooms;
   final List<AiRoomState> aiRooms;
+
+  /// AI 단체방(`kind:"ai_group"`, §12.1). Bridge 당 최대 하나지만 목록은 그대로 받는다.
+  final List<TalkGroupState> aiGroups;
   final int hiddenUnknown;
 
   static RoomListResult fromPayload(Map<String, Object?> payload) {
@@ -146,6 +181,7 @@ class RoomListResult {
     final raw = r.list('rooms', maxLength: maxRooms);
     final rooms = <RoomStateInfo>[];
     final ai = <AiRoomState>[];
+    final groups = <TalkGroupState>[];
     var hidden = 0;
     final seen = <String>{};
     for (var i = 0; i < raw.length; i++) {
@@ -166,6 +202,10 @@ class RoomListResult {
         final a = AiRoomState.fromPayload(item);
         ai.add(a);
         id = a.roomId;
+      } else if (kind == 'ai_group') {
+        final g = TalkGroupState.fromPayload(item);
+        groups.add(g);
+        id = g.roomId;
       } else if (RoomKind.byWire.containsKey(kind)) {
         final room = RoomStateInfo.fromPayload(item);
         rooms.add(room);
@@ -183,6 +223,7 @@ class RoomListResult {
     return RoomListResult(
       rooms: List.unmodifiable(rooms),
       aiRooms: List.unmodifiable(ai),
+      aiGroups: List.unmodifiable(groups),
       hiddenUnknown: hidden,
     );
   }

@@ -664,6 +664,11 @@ impl KbdInteractive {
         }
     }
 
+    /// Give up without answering: the connection is closed.
+    pub async fn give_up(self) {
+        let _ = self.conn.fail(RemoteError::Closed).await;
+    }
+
     /// Answer the current prompts, in order. Every answer buffer is wiped before the
     /// response is sent. russh drops its copies **without** zeroizing them (crate docs).
     pub async fn respond(

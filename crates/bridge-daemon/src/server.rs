@@ -21,8 +21,12 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
+use crate::conns::RegisterError;
 use crate::hooks::{HookPoint, Hooks};
-use crate::netpolicy::{Refusal, SourceGate, SourceLimits, SourceTicket, canonical};
+use crate::netpolicy::{
+    Rate, Refusal, SERVICE_REQUEST_TIMEOUT, SourceGate, SourceLimits, SourceTicket, Sources,
+    Windowed, canonical, source_key,
+};
 use crate::state::BridgeState;
 
 /// Pause after a failed `accept()` (e.g. EMFILE) so the loop does not spin at 100% CPU.
@@ -106,11 +110,69 @@ pub struct ListenerLimits {
     pub max_connections: usize,
     pub handshake_timeout: Duration,
     /// Total time allowed to produce a response, body read included (slow-body clients).
-    /// `None` = unbounded (the handler decides). Only the pairing listener sets it, so the 408
-    /// answer uses the pairing error format.
+    /// The pairing listener answers `408` in the pairing error format after it; `None` there
+    /// means unbounded. The service listener never takes longer than
+    /// [`SERVICE_REQUEST_TIMEOUT`], whatever is set here, and answers a bare `408`.
     pub request_timeout: Option<Duration>,
-    /// Which sources may connect, and how much each ([`crate::netpolicy`]).
+    /// How much each source may connect ([`crate::netpolicy`]).
     pub sources: SourceLimits,
+    /// Which sources may connect at all: [`Sources::Internet`] only while internet access is on.
+    pub accept: Sources,
+}
+
+/// What the answer to a request that ran out of time looks like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimeoutAnswer {
+    /// `408 {"error":"pairing.timeout"}`.
+    Pairing,
+    /// A bare `408`.
+    Service,
+}
+
+/// The per-request limits of one listener, shared by all its connections: the time a request
+/// may take, and the requests of one source ([`source_key`]) in a window
+/// ([`SourceLimits::per_source_requests`]).
+#[derive(Clone)]
+struct RequestLimits {
+    timeout: Option<(Duration, TimeoutAnswer)>,
+    per_source: Arc<Windowed<IpAddr>>,
+    exempt_loopback: bool,
+}
+
+impl RequestLimits {
+    fn new(kind: &ListenerKind, limits: &ListenerLimits) -> Self {
+        let timeout = match kind {
+            ListenerKind::Service(_) => {
+                let t = limits
+                    .request_timeout
+                    .map_or(SERVICE_REQUEST_TIMEOUT, |t| t.min(SERVICE_REQUEST_TIMEOUT));
+                Some((t, TimeoutAnswer::Service))
+            }
+            ListenerKind::Pairing => limits.request_timeout.map(|t| (t, TimeoutAnswer::Pairing)),
+        };
+        Self::with(limits.sources, timeout)
+    }
+
+    fn with(sources: SourceLimits, timeout: Option<(Duration, TimeoutAnswer)>) -> Self {
+        Self {
+            timeout,
+            per_source: Arc::new(Windowed::new(Rate {
+                max: sources.per_source_requests,
+                window: sources.window,
+            })),
+            exempt_loopback: sources.exempt_loopback,
+        }
+    }
+
+    /// Counts one request of `peer`. `false`: answer `429 rate.limited`, nothing else.
+    fn allows(&self, peer: IpAddr, now: Instant) -> bool {
+        (self.exempt_loopback && peer.is_loopback()) || self.per_source.take(source_key(peer), now)
+    }
+}
+
+fn error_response(status: StatusCode, code: &str) -> axum::response::Response {
+    let body = Json(PairingErrorBody { error: code.into() });
+    (status, body).into_response()
 }
 
 /// Wait for the next accepted item. Accept errors (EMFILE, ENFILE, ...) are logged and followed
@@ -159,7 +221,8 @@ pub async fn serve(
         ListenerKind::Service(_) => "service",
         ListenerKind::Pairing => "pairing",
     };
-    let gate = SourceGate::new(limits.sources);
+    let gate = SourceGate::new(limits.sources, limits.accept);
+    let requests = RequestLimits::new(&kind, &limits);
     // Refusals are logged at most once per period and reason, with the number left out.
     let refused = |why: Refusal, peer: IpAddr| {
         if let Some(skipped) = gate.should_log(why, Instant::now()) {
@@ -168,7 +231,8 @@ pub async fn serve(
     };
     while let Some((tcp, peer)) = accept_next(|| listener.accept(), &stop.drain, label).await {
         let peer_ip = canonical(peer.ip());
-        // Before anything else, TLS included: only sources on this PC's own networks.
+        // Before anything else, TLS included: only sources on this PC's own networks (and
+        // public ones while the owner has internet access on).
         let source = match gate.admit(peer_ip, Instant::now()) {
             Ok(t) => t,
             Err(why) => {
@@ -192,7 +256,7 @@ pub async fn serve(
         let kind = kind.clone();
         let stop = stop.clone();
         let hs_timeout = limits.handshake_timeout;
-        let request_timeout = limits.request_timeout;
+        let requests = requests.clone();
         tokio::spawn(async move {
             let mut source = source;
             let handshake = tokio::select! {
@@ -210,10 +274,18 @@ pub async fn serve(
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
                     tracing::info!(listener = label, %peer, error = %e, "tls handshake rejected");
+                    if let ListenerKind::Service(st) = &kind {
+                        st.refusals
+                            .note(crate::refusals::RefusedReason::Tls, peer_ip);
+                    }
                     return;
                 }
                 Err(_) => {
                     tracing::info!(listener = label, %peer, "tls handshake timeout");
+                    if let ListenerKind::Service(st) = &kind {
+                        st.refusals
+                            .note(crate::refusals::RefusedReason::TlsTimeout, peer_ip);
+                    }
                     return;
                 }
             };
@@ -232,13 +304,18 @@ pub async fn serve(
                     // Register first, then check: an emergency lock that lands after the
                     // registration cuts this connection; one that landed before is seen by
                     // `register` (refused) or `authorize`.
-                    let Ok(guard) = state.conns.register(&principal.device_id) else {
-                        return;
+                    let guard = match state.conns.register(&principal.device_id) {
+                        Ok(g) => g,
+                        Err(RegisterError::TooManyConnections) => {
+                            tracing::info!(%peer, device = %principal.device_id, "connection refused: per-device limit");
+                            return;
+                        }
+                        Err(_) => return,
                     };
-                    if state
-                        .authorize(&principal, OffsetDateTime::now_utc())
-                        .is_err()
-                    {
+                    if let Err(e) = state.authorize(&principal, OffsetDateTime::now_utc()) {
+                        if let Some(reason) = crate::refusals::RefusedReason::of_access(e) {
+                            state.refusals.note(reason, peer_ip);
+                        }
                         return;
                     }
                     tracing::info!(%peer, device = %principal.device_id, "device connected");
@@ -252,7 +329,7 @@ pub async fn serve(
                         Some(authed),
                         permit,
                         peer_ip,
-                        request_timeout,
+                        requests,
                         cancel,
                         stop,
                         state.hooks.clone(),
@@ -277,7 +354,7 @@ pub async fn serve(
                         None,
                         permit,
                         peer_ip,
-                        request_timeout,
+                        requests,
                         CancellationToken::new(),
                         stop,
                         Hooks::default(),
@@ -308,7 +385,7 @@ async fn serve_http<IO>(
     authed: Option<AuthedConn>,
     permit: ConnPermit,
     peer: IpAddr,
-    request_timeout: Option<Duration>,
+    requests: RequestLimits,
     cancel: CancellationToken,
     stop: ListenerStop,
     hooks: Hooks,
@@ -323,6 +400,10 @@ async fn serve_http<IO>(
     let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
         let cut = cut.clone();
         let hooks = hooks.clone();
+        // Counted when hyper hands the request over, before any handler sees it. A refused one
+        // is answered without being routed (its body is never read).
+        let allowed = requests.allows(peer, Instant::now());
+        let timeout = requests.timeout;
         if let Some(a) = &authed {
             req.extensions_mut().insert(a.clone());
         }
@@ -334,15 +415,21 @@ async fn serve_http<IO>(
                 // Never answered: the connection is dropped right after this poll.
                 return std::future::pending().await;
             }
-            let response = match request_timeout {
+            let response = match timeout {
+                _ if !allowed => {
+                    drop(fut);
+                    let code = bridge_protocol::ErrorCode::RateLimited.as_str();
+                    Ok(error_response(StatusCode::TOO_MANY_REQUESTS, code))
+                }
                 None => fut.await,
-                Some(t) => match tokio::time::timeout(t, fut).await {
+                Some((t, answer)) => match tokio::time::timeout(t, fut).await {
                     Ok(r) => r,
-                    Err(_) => {
-                        let error = "pairing.timeout".into();
-                        let body = Json(PairingErrorBody { error });
-                        Ok((StatusCode::REQUEST_TIMEOUT, body).into_response())
-                    }
+                    Err(_) => Ok(match answer {
+                        TimeoutAnswer::Pairing => {
+                            error_response(StatusCode::REQUEST_TIMEOUT, "pairing.timeout")
+                        }
+                        TimeoutAnswer::Service => StatusCode::REQUEST_TIMEOUT.into_response(),
+                    }),
                 },
             };
             hooks.sync(HookPoint::HttpHandled);
@@ -441,7 +528,7 @@ mod tests {
                     Some(authed),
                     permit,
                     peer,
-                    None,
+                    RequestLimits::with(SourceLimits::SERVICE, None),
                     cancel,
                     stop,
                     hooks,
@@ -484,6 +571,154 @@ mod tests {
                 "{how}: sent after the cut: {response}"
             );
         }
+    }
+
+    /// Serves one connection from `peer` with `requests`, sends `input`, and returns everything
+    /// that comes back until the bridge closes the connection.
+    async fn exchange(router: Router, requests: RequestLimits, peer: &str, input: &str) -> String {
+        let (mut client, io) = tokio::io::duplex(64 * 1024);
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let serving = tokio::spawn(serve_http(
+            io,
+            router,
+            None,
+            ConnPermit::new(permit),
+            peer.parse().unwrap(),
+            requests,
+            CancellationToken::new(),
+            ListenerStop::new(CancellationToken::new()),
+            Hooks::default(),
+        ));
+        client.write_all(input.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        let read = client.read_to_string(&mut out);
+        tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("the connection never ended")
+            .unwrap();
+        serving.await.unwrap();
+        out
+    }
+
+    fn test_router() -> Router {
+        Router::new()
+            .route("/fast", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/slow",
+                axum::routing::get(|| async {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    "late"
+                }),
+            )
+    }
+
+    const KEEP: &str = "GET /fast HTTP/1.1\r\nHost: x\r\n\r\n";
+    const LAST: &str = "GET /fast HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+
+    /// C5: requests of one source count over all its connections (keep-alive included) and are
+    /// answered `429 rate.limited` past the share, without reaching a handler. Other sources and
+    /// (when exempt) loopback are not affected; a public IPv6 host counts as its /64.
+    #[tokio::test]
+    async fn requests_are_limited_per_source_over_all_connections() {
+        let sources = SourceLimits {
+            per_source_requests: 2,
+            exempt_loopback: false,
+            ..SourceLimits::SERVICE
+        };
+        let limits = RequestLimits::with(sources, None);
+        let out = exchange(
+            test_router(),
+            limits.clone(),
+            "192.168.0.5",
+            &[KEEP, KEEP, LAST].concat(),
+        )
+        .await;
+        assert_eq!(out.matches("HTTP/1.1 200").count(), 2, "{out}");
+        assert_eq!(out.matches("HTTP/1.1 429").count(), 1, "{out}");
+        assert!(out.contains(r#"{"error":"rate.limited"}"#), "{out}");
+        // A new connection of the same source has no share left.
+        let again = exchange(test_router(), limits.clone(), "192.168.0.5", LAST).await;
+        assert!(again.starts_with("HTTP/1.1 429"), "{again}");
+        // Another source has its own; one /64 is one source.
+        let other = exchange(test_router(), limits.clone(), "192.168.0.6", LAST).await;
+        assert!(other.starts_with("HTTP/1.1 200"), "{other}");
+        for peer in ["2001:db8:1:2::1", "2001:db8:1:2::2"] {
+            let out = exchange(test_router(), limits.clone(), peer, LAST).await;
+            assert!(out.starts_with("HTTP/1.1 200"), "{peer}: {out}");
+        }
+        let third = exchange(test_router(), limits.clone(), "2001:db8:1:2::3", LAST).await;
+        assert!(third.starts_with("HTTP/1.1 429"), "{third}");
+        // Loopback counts only when it is not exempt.
+        let exempt = RequestLimits::with(
+            SourceLimits {
+                per_source_requests: 1,
+                ..SourceLimits::SERVICE
+            },
+            None,
+        );
+        let out = exchange(
+            test_router(),
+            exempt,
+            "127.0.0.1",
+            &[KEEP, KEEP, LAST].concat(),
+        )
+        .await;
+        assert_eq!(out.matches("HTTP/1.1 200").count(), 3, "{out}");
+    }
+
+    /// C5: the service listener bounds the time of every request (a bare `408`); the pairing
+    /// listener keeps its own answer. The service bound is never looser than
+    /// `SERVICE_REQUEST_TIMEOUT`, whatever the listener's limits say.
+    #[tokio::test]
+    async fn a_slow_request_ends_with_408() {
+        let slow = "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let t = Some((Duration::from_millis(200), TimeoutAnswer::Service));
+        let out = exchange(
+            test_router(),
+            RequestLimits::with(SourceLimits::SERVICE, t),
+            "192.168.0.5",
+            slow,
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+        assert!(!out.contains("late"), "{out}");
+        let t = Some((Duration::from_millis(200), TimeoutAnswer::Pairing));
+        let out = exchange(
+            test_router(),
+            RequestLimits::with(SourceLimits::PAIRING, t),
+            "192.168.0.5",
+            slow,
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+        assert!(out.contains(r#"{"error":"pairing.timeout"}"#), "{out}");
+
+        let limits = |request_timeout| ListenerLimits {
+            drain_timeout: Duration::ZERO,
+            max_connections: 1,
+            handshake_timeout: Duration::from_secs(1),
+            request_timeout,
+            sources: SourceLimits::SERVICE,
+            accept: Sources::Local,
+        };
+        let (state, _saves) = {
+            let now = OffsetDateTime::now_utc();
+            let identity = Arc::new(BridgeIdentity::generate(&[], now).unwrap());
+            let (saves, registry, conns) = Saves::new(vec![], false, StartValues::fixed(1, 1));
+            let state = BridgeState::new(Default::default(), identity, registry, conns);
+            (Arc::new(state), saves)
+        };
+        let service = ListenerKind::Service(state);
+        for (set, expected) in [
+            (None, SERVICE_REQUEST_TIMEOUT),
+            (Some(Duration::from_secs(3600)), SERVICE_REQUEST_TIMEOUT),
+            (Some(Duration::from_secs(1)), Duration::from_secs(1)),
+        ] {
+            let got = RequestLimits::new(&service, &limits(set)).timeout;
+            assert_eq!(got, Some((expected, TimeoutAnswer::Service)));
+        }
+        let got = RequestLimits::new(&ListenerKind::Pairing, &limits(None)).timeout;
+        assert_eq!(got, None);
     }
 
     /// L3: a listener whose `accept()` keeps failing (EMFILE) must back off, not spin.

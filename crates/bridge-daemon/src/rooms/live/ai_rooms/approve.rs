@@ -69,6 +69,30 @@ pub(super) struct SignEntry {
     request_id: String,
     option_id: String,
     device: String,
+    /// When it was issued: past [`SIGN_KEEP`] it is forgotten, and a full map loses its oldest
+    /// entry first (never an arbitrary one).
+    issued: std::time::Instant,
+}
+
+/// How long an issued `ai.approve` challenge is remembered here: its own lifetime and some
+/// grace (the book refuses it as expired after `CHALLENGE_TTL` anyway).
+const SIGN_KEEP: std::time::Duration =
+    std::time::Duration::from_secs(bridge_rooms::challenge::CHALLENGE_TTL.as_secs() + 30);
+
+/// Make room for one more challenge: entries past [`SIGN_KEEP`] go first; while the map is
+/// still full, the oldest goes.
+fn make_room(signs: &mut HashMap<String, SignEntry>, now: std::time::Instant) {
+    signs.retain(|_, e| now.saturating_duration_since(e.issued) < SIGN_KEEP);
+    while signs.len() >= SIGNS_MAX {
+        let Some(oldest) = signs
+            .iter()
+            .min_by_key(|(_, e)| e.issued)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        signs.remove(&oldest);
+    }
 }
 
 /// What `interaction.detected` adds for an answerable prompt.
@@ -420,6 +444,8 @@ impl AiLive {
         let generation = u64::from(h.generation());
         let g = live.rooms.lock().ok_or(RoomError::Internal)?;
         let entry = g.ai_rooms.get(h.room_id()).ok_or(RoomError::PermDenied)?;
+        // A lane without its group has no ACL: no binding (fail closed).
+        g.ai_acl(h.room_id()).ok_or(RoomError::PermDenied)?;
         let profile = g
             .exec
             .registry()
@@ -443,6 +469,7 @@ impl AiLive {
             profile_digest: digest,
             cwd: entry.record.cwd_canonical.clone().unwrap_or_default(),
             key_id: None,
+            key_fingerprint: None,
             host_key: None,
             text_digest: sha256(req.raw_excerpt.as_bytes()),
         };
@@ -481,17 +508,15 @@ impl AiLive {
         };
         {
             let mut signs = self.signs();
-            if signs.len() >= SIGNS_MAX
-                && let Some(k) = signs.keys().next().cloned()
-            {
-                signs.remove(&k);
-            }
+            let now = std::time::Instant::now();
+            make_room(&mut signs, now);
             signs.insert(
                 issued.challenge_id.clone(),
                 SignEntry {
                     request_id: request_id.to_owned(),
                     option_id: option_id.to_owned(),
                     device: device.to_owned(),
+                    issued: now,
                 },
             );
         }
@@ -555,7 +580,8 @@ impl AiLive {
             } else {
                 None
             };
-            let Some(acl) = st.ai_rooms.get(h.room_id()).map(|e| e.acl.clone()) else {
+            // A lane's ACL is its group's, read now (SEC-TALK-04).
+            let Some(acl) = st.ai_acl(h.room_id()).cloned() else {
                 return refuse(RoomError::PermDenied.code());
             };
             st.challenges.verify_and_consume(
@@ -604,4 +630,44 @@ fn resolved(
         "state": "consumed",
     });
     ai_event("approval.resolved", room, Some(crid), p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(issued: std::time::Instant) -> SignEntry {
+        SignEntry {
+            request_id: "r".into(),
+            option_id: "yes".into(),
+            device: "d".into(),
+            issued,
+        }
+    }
+
+    /// A full map loses its oldest challenge (never an arbitrary one); entries past their
+    /// time go first.
+    #[test]
+    fn a_full_challenge_map_drops_the_oldest() {
+        let t = std::time::Instant::now();
+        let mut signs = HashMap::new();
+        for i in 0..SIGNS_MAX {
+            signs.insert(
+                format!("c{i:04}"),
+                entry(t + std::time::Duration::from_millis(i as u64)),
+            );
+        }
+        let now = t + std::time::Duration::from_secs(1);
+        make_room(&mut signs, now);
+        assert_eq!(signs.len(), SIGNS_MAX - 1);
+        assert!(!signs.contains_key("c0000"), "the oldest went");
+        assert!(signs.contains_key("c0001"));
+        assert!(signs.contains_key(&format!("c{:04}", SIGNS_MAX - 1)));
+        // Past their time: all of them go, nothing else is needed.
+        make_room(
+            &mut signs,
+            t + SIGN_KEEP + std::time::Duration::from_secs(1),
+        );
+        assert!(signs.is_empty());
+    }
 }

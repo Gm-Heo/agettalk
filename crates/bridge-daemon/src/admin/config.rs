@@ -8,6 +8,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use bridge_admin::proto::{
+    AI_ACTIVITY_MAX, AiRoomActivity, AiRoomPhase, CONNECTION_FAILURES_MAX, CliSessionsEnded,
+    ConnectionFailureReason, ConnectionFailureTotals, ConnectionFailureView, KEY_PROFILES_MAX,
+    PcActivity, RetentionSpec,
+};
+use bridge_admin::proto::{
     AlgorithmName, ApprovalKeyRef, ApprovalKeyStatus, ApprovalKeyView, ApprovalKeysPage,
     AuthMethod as WireAuth, Bounded, CommandResult, ConfigDone, ConfigSave, ConfigSaved,
     DbChannelBinding as WireBinding, DbDialect as WireDialect, DbName, DeviceId, DisplayName,
@@ -19,6 +24,9 @@ use bridge_admin::proto::{
     SshKeyRef, SshKeyView, SshKeysPage, TlsAnchor, TunnelSpec, UnixTime,
 };
 use bridge_admin::proto::{
+    BackupKeyView, BackupProfileView, BackupRestoredView, BackupStamp, BackupSummaryView,
+};
+use bridge_admin::proto::{
     ConfirmText, EXEC_ARGS_MAX, EXEC_ENTRY_FILES_MAX, EXEC_PROFILES_PAGE_MAX, EnvName, EnvValue,
     ExecAccess as WireExecAccess, ExecApproval as WireExecApproval, ExecArg,
     ExecClass as WireExecClass, ExecConfirm as WireExecConfirm, ExecCwdLabel, ExecDetectors,
@@ -28,8 +36,8 @@ use bridge_admin::proto::{
     ReapprovalCode, SafeU64,
 };
 use bridge_rooms::exec_profile::{
-    ApprovalPolicy, Detectors, EnvVar, ExecAccess, ExecClass, ExecLoosening, ExecProfile,
-    ExecProfileSpec, ExecProfileState, PtySize, Readiness, ReapprovalReason,
+    ApprovalPolicy, Detectors, EnvVar, ExecAccess, ExecClass, ExecLoosening, ExecProfileSpec,
+    ExecProfileState, PtySize, Readiness, ReapprovalReason,
 };
 use bridge_rooms::profile::{DbChannelBinding, DbDialect, ProfileSpec};
 use bridge_rooms::room::{AuthMethod, Endpoint, EnvLabel, RoomKind, RoomTarget, Tunnel};
@@ -304,6 +312,17 @@ fn ssh_key_view(m: &SshKeyMeta) -> Option<SshKeyView> {
             UnixTime::from_seconds(t.unix_timestamp())
         }),
         in_use: m.in_use,
+        profiles: Bounded::new(
+            m.profiles
+                .iter()
+                .take(KEY_PROFILES_MAX)
+                .map(|p| ProfileId::new(p.clone()).ok())
+                .collect::<Option<Vec<_>>>()?,
+        )
+        .ok()?,
+        profiles_omitted: u32::try_from(m.profiles.len().saturating_sub(KEY_PROFILES_MAX))
+            .unwrap_or(u32::MAX),
+        active_sessions: u32::try_from(m.active_sessions).unwrap_or(u32::MAX),
     })
 }
 
@@ -427,7 +446,12 @@ pub(super) fn change_error(e: &ChangeError) -> CommandResult {
 
 /// A change that is on disk, as its wire result. `internal` if a value can't be sent (it is in
 /// effect anyway, and `internal` says nothing about that).
-pub(super) fn change_done(done: &ChangeDone) -> CommandResult {
+/// `cmd` is the request: an `sshKeyReplace` has the outcome of an import (the key's new
+/// metadata), and a `profileSensitiveSet` the one of a profile update.
+pub(super) fn change_done(done: &ChangeDone, cmd: &bridge_admin::proto::Command) -> CommandResult {
+    use bridge_admin::proto::Command;
+    let replaced = matches!(cmd, Command::SshKeyReplace(_));
+    let sensitive = matches!(cmd, Command::ProfileSensitiveSet(_));
     let profile = |id: &str| {
         ProfileId::new(id.to_owned())
             .ok()
@@ -441,8 +465,14 @@ pub(super) fn change_done(done: &ChangeDone) -> CommandResult {
     };
     let change = match &done.outcome {
         ChangeOutcome::ProfileCreated(id) => profile(id).map(ConfigDone::ProfileCreated),
+        ChangeOutcome::ProfileUpdated(id) if sensitive => {
+            profile(id).map(ConfigDone::ProfileSensitiveSaved)
+        }
         ChangeOutcome::ProfileUpdated(id) => profile(id).map(ConfigDone::ProfileUpdated),
         ChangeOutcome::ProfileDisabled(id) => profile(id).map(ConfigDone::ProfileDisabled),
+        ChangeOutcome::SshKeyImported(meta) if replaced => {
+            ssh_key_view(meta).map(ConfigDone::SshKeyReplaced)
+        }
         ChangeOutcome::SshKeyImported(meta) => ssh_key_view(meta).map(ConfigDone::SshKeyImported),
         ChangeOutcome::SshKeyRemoved(id) => SshKeyId::new(id.clone())
             .ok()
@@ -462,8 +492,11 @@ pub(super) fn change_done(done: &ChangeDone) -> CommandResult {
         ChangeOutcome::RoomDeleted(id) => RoomId::new(id.clone())
             .ok()
             .map(|room_id| ConfigDone::RoomRemoved(RoomRef { room_id })),
-        // Never from the admin channel.
-        ChangeOutcome::ApprovalKeyEnrolled { .. } | ChangeOutcome::RoomCreated(_) => None,
+        // Never from the admin channel. A backup (L5) is answered by `rooms::backup`.
+        ChangeOutcome::ApprovalKeyEnrolled { .. }
+        | ChangeOutcome::RoomCreated(_)
+        | ChangeOutcome::BackupSnapshot(_)
+        | ChangeOutcome::BackupRestored { .. } => None,
     };
     let Some(change) = change else {
         return internal();
@@ -485,6 +518,8 @@ fn network_settings(s: &NetworkSpec) -> bridge_storage::network::NetworkSettings
         server_name: s.server_name.as_ref().map(|n| n.as_str().to_owned()),
         lan_access: s.lan_access,
         lan_address: s.lan_address.as_ref().map(|a| a.as_str().to_owned()),
+        external_access: s.external_access,
+        external_host: s.external_host.as_ref().map(|h| h.as_str().to_owned()),
         service_port: s.service_port,
         pairing_port: s.pairing_port,
     }
@@ -496,6 +531,8 @@ fn network_spec(s: &bridge_storage::network::NetworkSettings) -> Option<NetworkS
         server_name: opt(s.server_name.as_deref(), |n| DisplayName::new(n).ok())?,
         lan_access: s.lan_access,
         lan_address: opt(s.lan_address.as_deref(), |a| LanAddress::new(a).ok())?,
+        external_access: s.external_access,
+        external_host: opt(s.external_host.as_deref(), |h| RemoteHost::new(h).ok())?,
         service_port: s.service_port,
         pairing_port: s.pairing_port,
     })
@@ -510,10 +547,172 @@ fn restart_needed(info: &crate::bridge::NetworkInfo) -> bool {
     match info.running {
         NetworkStatus::NotUsed => false,
         NetworkStatus::Refused | NetworkStatus::BindFailed => true,
-        NetworkStatus::LoopbackOnly | NetworkStatus::Lan(_) | NetworkStatus::AddressMissing(_) => {
-            info.saved != info.started
-        }
+        NetworkStatus::LoopbackOnly
+        | NetworkStatus::Lan(_)
+        | NetworkStatus::AddressMissing(_)
+        | NetworkStatus::External => info.saved != info.started,
     }
+}
+
+// ------------------------------------------------------------------ activity, retention
+
+fn retention_of(s: &RetentionSpec) -> bridge_storage::retention::Retention {
+    bridge_storage::retention::Retention {
+        history_days: s.history_days,
+        audit_days: s.audit_days,
+    }
+}
+
+/// `retentionGet` (H4), from memory.
+pub(super) fn retention(bridge: &BridgeHandle) -> CommandResult {
+    let r = bridge.retention();
+    CommandResult::Ok(OkResult::Retention(RetentionSpec {
+        history_days: r.history_days,
+        audit_days: r.audit_days,
+    }))
+}
+
+// ------------------------------------------------------------------ server key and Device CA
+
+/// The certificate's part of the status (SEC-KEY-02).
+pub(super) fn server_cert_status(
+    info: &crate::bridge::key_ops::KeysInfo,
+) -> bridge_admin::proto::ServerCertStatus {
+    let left = info.not_after - time::OffsetDateTime::now_utc();
+    let days_left = u32::try_from(left.whole_days().max(0)).unwrap_or(u32::MAX);
+    bridge_admin::proto::ServerCertStatus {
+        not_after: UnixTime::from_seconds(info.not_after.unix_timestamp()),
+        days_left,
+        renew_due: days_left < bridge_admin::proto::SERVER_CERT_WARN_DAYS,
+        key_change_pending: info.next.is_some(),
+    }
+}
+
+fn next_key_view(
+    n: &crate::bridge::key_ops::NextInfo,
+) -> Option<bridge_admin::proto::NextServerKeyView> {
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    Some(bridge_admin::proto::NextServerKeyView {
+        fingerprint: Fingerprint::new(&n.fingerprint).ok()?,
+        prepared_at: UnixTime::from_seconds(n.prepared_at.unix_timestamp()),
+        until: UnixTime::from_seconds(n.until.unix_timestamp()),
+        activate_by: UnixTime::from_seconds(n.activate_by.unix_timestamp()),
+        acked_devices: count(n.acked),
+        active_devices: count(n.active),
+    })
+}
+
+/// `serverKeysGet` (SEC-KEY-*), from memory.
+pub(super) fn server_keys(bridge: &BridgeHandle) -> CommandResult {
+    let info = bridge.keys_info();
+    let Ok(fingerprint) = Fingerprint::new(&info.fingerprint) else {
+        return internal();
+    };
+    let next = match &info.next {
+        None => None,
+        Some(n) => match next_key_view(n) {
+            Some(v) => Some(v),
+            None => return internal(),
+        },
+    };
+    CommandResult::Ok(OkResult::ServerKeys(bridge_admin::proto::ServerKeysView {
+        fingerprint,
+        cert: server_cert_status(&info),
+        next,
+    }))
+}
+
+fn failure_reason(r: crate::refusals::RefusedReason) -> ConnectionFailureReason {
+    use crate::refusals::RefusedReason as R;
+    match r {
+        R::Tls => ConnectionFailureReason::Tls,
+        R::TlsTimeout => ConnectionFailureReason::TlsTimeout,
+        R::Revoked => ConnectionFailureReason::Revoked,
+        R::Expired => ConnectionFailureReason::Expired,
+        R::UnknownDevice => ConnectionFailureReason::UnknownDevice,
+    }
+}
+
+fn ai_phase(p: crate::rooms::ai::Phase) -> AiRoomPhase {
+    use crate::rooms::ai::Phase;
+    match p {
+        Phase::Validating => AiRoomPhase::Validating,
+        Phase::Starting => AiRoomPhase::Starting,
+        Phase::AwaitingReady => AiRoomPhase::AwaitingReady,
+        Phase::Active => AiRoomPhase::Active,
+        Phase::Ended => AiRoomPhase::Ended,
+        Phase::Interrupted => AiRoomPhase::Interrupted,
+        Phase::Failed => AiRoomPhase::Failed,
+    }
+}
+
+fn ai_activity_view(a: &crate::rooms::live::ai_rooms::AiActivity) -> Option<AiRoomActivity> {
+    Some(AiRoomActivity {
+        room_id: RoomId::new(a.room_id.clone()).ok()?,
+        name: DisplayName::new(a.name.clone()).ok()?,
+        profile_id: ExecProfileId::new(a.profile_id.clone()).ok()?,
+        // A name that can't be shown is shown as missing, not as a reason to drop the room.
+        profile_name: a
+            .profile_name
+            .as_ref()
+            .and_then(|n| DisplayName::new(n.clone()).ok()),
+        creator_device_id: DeviceId::parse(&a.creator).ok()?,
+        phase: ai_phase(a.phase),
+        since: a.since_ms.map_or(UnixTime::from_seconds(-1), |ms| {
+            UnixTime::from_seconds(i64::try_from(ms / 1000).unwrap_or(-1))
+        }),
+        pending_approvals: u32::try_from(a.pending_approvals).unwrap_or(u32::MAX),
+        lease_holder: match &a.lease_holder {
+            None => None,
+            Some(d) => Some(DeviceId::parse(d).ok()?),
+        },
+    })
+}
+
+/// `pcActivity` (J2, J3, B5), from memory: refused connections and the AI rooms.
+pub(super) fn pc_activity(bridge: &BridgeHandle) -> CommandResult {
+    let (refused, totals) = bridge.connection_refusals();
+    let failures: Vec<ConnectionFailureView> = refused
+        .iter()
+        .take(CONNECTION_FAILURES_MAX)
+        .filter_map(|e| {
+            Some(ConnectionFailureView {
+                at: UnixTime::from_seconds(e.at),
+                reason: failure_reason(e.reason),
+                source: LanAddress::new(e.source.to_string()).ok()?,
+                count: SafeU64::saturating(e.count),
+            })
+        })
+        .collect();
+    let safe = |n: u64| SafeU64::saturating(n);
+    let failure_totals = ConnectionFailureTotals {
+        tls: safe(totals[0]),
+        tls_timeout: safe(totals[1]),
+        revoked: safe(totals[2]),
+        expired: safe(totals[3]),
+        unknown_device: safe(totals[4]),
+    };
+    let activity = bridge.ai_activity();
+    let ai_enabled = activity.is_some();
+    let mut rooms = activity.unwrap_or_default();
+    rooms.sort_by(|a, b| a.room_id.cmp(&b.room_id));
+    let total = rooms.len();
+    let shown: Vec<AiRoomActivity> = rooms
+        .iter()
+        .filter_map(ai_activity_view)
+        .take(AI_ACTIVITY_MAX)
+        .collect();
+    let ai_omitted = u32::try_from(total - shown.len()).unwrap_or(u32::MAX);
+    let (Ok(failures), Ok(ai_rooms)) = (Bounded::new(failures), Bounded::new(shown)) else {
+        return internal();
+    };
+    CommandResult::Ok(OkResult::PcActivity(PcActivity {
+        failures,
+        failure_totals,
+        ai_enabled,
+        ai_rooms,
+        ai_omitted,
+    }))
 }
 
 /// `networkGet`: the saved settings, this PC's private addresses now, and what runs.
@@ -528,6 +727,12 @@ pub(super) fn network(bridge: &BridgeHandle) -> CommandResult {
         NetworkStatus::BindFailed => Some(NetworkRunning::BindFailed(Empty {})),
         NetworkStatus::Lan(ip) => address(ip).map(NetworkRunning::Lan),
         NetworkStatus::AddressMissing(ip) => address(ip).map(NetworkRunning::AddressMissing),
+        NetworkStatus::External => info
+            .started
+            .external_host
+            .as_deref()
+            .and_then(|h| RemoteHost::new(h).ok())
+            .map(NetworkRunning::External),
     };
     let candidates: Vec<LanAddress> = crate::netif::lan_addresses()
         .into_iter()
@@ -586,8 +791,263 @@ pub(super) fn settings_change(
                 }
             }))
         }
+        // J4: the audit entry first, then every CLI ends.
+        Command::CliSessionsEndAll(_) => {
+            let task = bridge.cli_end_all();
+            Some(Box::pin(async move {
+                match task.await {
+                    Ok(done) => saved(
+                        done.behind,
+                        ConfigDone::CliSessionsEnded(CliSessionsEnded {
+                            count: u32::try_from(done.count).unwrap_or(u32::MAX),
+                        }),
+                    ),
+                    Err(e) => change_error(&e),
+                }
+            }))
+        }
+        // SEC-KEY-*: the server key and the Device CA. The GUI and the CLI asked for the words.
+        Command::ServerCertRenew(_) => {
+            let task = bridge.server_cert_renew();
+            Some(Box::pin(async move {
+                match task.await {
+                    Ok((not_after, behind)) => saved(
+                        behind,
+                        ConfigDone::ServerCertRenewed(bridge_admin::proto::ServerCertRenewed {
+                            not_after: UnixTime::from_seconds(not_after.unix_timestamp()),
+                        }),
+                    ),
+                    Err(e) => change_error(&e),
+                }
+            }))
+        }
+        Command::ServerKeyPrepare(_) => {
+            let task = bridge.server_key_prepare();
+            Some(Box::pin(async move {
+                match task.await {
+                    Ok((next, behind)) => match next_key_view(&next) {
+                        Some(v) => saved(behind, ConfigDone::ServerKeyPrepared(v)),
+                        None => internal(),
+                    },
+                    Err(e) => change_error(&e),
+                }
+            }))
+        }
+        Command::ServerKeyCancel(_) => {
+            let task = bridge.server_key_cancel();
+            Some(Box::pin(async move {
+                match task.await {
+                    Ok((fingerprint, behind)) => match Fingerprint::new(&fingerprint) {
+                        Ok(fingerprint) => saved(
+                            behind,
+                            ConfigDone::ServerKeyCancelled(bridge_admin::proto::ServerKeyRef {
+                                fingerprint,
+                            }),
+                        ),
+                        Err(_) => internal(),
+                    },
+                    Err(e) => change_error(&e),
+                }
+            }))
+        }
+        Command::ServerKeyActivate(k) => {
+            let task = bridge.server_key_activate(k.fingerprint.as_str().to_owned());
+            Some(Box::pin(async move {
+                match task.await {
+                    Ok(done) => match Fingerprint::new(&done.fingerprint) {
+                        Ok(fingerprint) => saved(
+                            done.behind,
+                            ConfigDone::ServerKeyActivated(bridge_admin::proto::ServerKeyRef {
+                                fingerprint,
+                            }),
+                        ),
+                        Err(_) => internal(),
+                    },
+                    Err(e) => change_error(&e),
+                }
+            }))
+        }
+        Command::DeviceCaReset(_) => {
+            let task = bridge.device_ca_reset();
+            Some(Box::pin(async move {
+                match task.await {
+                    Ok(done) => match Fingerprint::new(&done.fingerprint) {
+                        Ok(fingerprint) => saved(
+                            done.behind,
+                            ConfigDone::DeviceCaReplaced(bridge_admin::proto::DeviceCaReplaced {
+                                revoked: u32::try_from(done.revoked).unwrap_or(u32::MAX),
+                                fingerprint,
+                            }),
+                        ),
+                        Err(_) => internal(),
+                    },
+                    Err(e) => change_error(&e),
+                }
+            }))
+        }
+        Command::RetentionSet(spec) => {
+            let task = bridge.retention_set(retention_of(spec));
+            let spec = *spec;
+            Some(Box::pin(async move {
+                match task.await {
+                    Ok(behind) => saved(behind, ConfigDone::RetentionSaved(spec)),
+                    Err(e) => change_error(&e),
+                }
+            }))
+        }
+        Command::HistoryClear(r) => {
+            use crate::bridge::pc_admin::PcHistoryError;
+            let task = bridge.pc_history_clear(r.room_id.as_str().to_owned());
+            let r = r.clone();
+            Some(Box::pin(async move {
+                match task.await {
+                    Ok(behind) => saved(behind, ConfigDone::HistoryCleared(r)),
+                    Err(PcHistoryError::NotFound) => error(ErrorCode::ItemNotFound),
+                    Err(PcHistoryError::Running) => error(ErrorCode::RoomRunning),
+                    Err(PcHistoryError::Change(e)) => change_error(&e),
+                }
+            }))
+        }
         _ => None,
     }
+}
+
+// ------------------------------------------------------------------ encrypted backup (L5)
+
+fn backup_view(s: &crate::rooms::backup::BackupSummary) -> Option<BackupSummaryView> {
+    let profiles = s
+        .profiles
+        .iter()
+        .map(|(id, kind, env)| {
+            Some(BackupProfileView {
+                profile_id: ProfileId::new(id.clone()).ok()?,
+                kind: match kind.as_str() {
+                    "ssh" => ProfileKind::Ssh,
+                    "db" => ProfileKind::Db,
+                    _ => return None,
+                },
+                env_label: match env.as_str() {
+                    "prod" => WireEnv::Prod,
+                    "dev" => WireEnv::Dev,
+                    _ => return None,
+                },
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let ssh_keys = s
+        .ssh_keys
+        .iter()
+        .map(|(id, name, fingerprint)| {
+            Some(BackupKeyView {
+                key_id: SshKeyId::new(id.clone()).ok()?,
+                name: DisplayName::new(name.clone()).ok()?,
+                fingerprint: SshFingerprint::new(fingerprint.clone()).ok()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(BackupSummaryView {
+        created_at: BackupStamp::new(s.created_at.clone()).ok()?,
+        profiles: Bounded::new(profiles).ok()?,
+        ssh_keys: Bounded::new(ssh_keys).ok()?,
+        sha256: sha_text(&s.file_digest)?,
+    })
+}
+
+/// A backup failure as its wire result. Nothing in it says anything about the passphrase.
+fn backup_error(e: &crate::rooms::backup::BackupFailure) -> CommandResult {
+    use crate::rooms::backup::BackupFailure;
+    use bridge_storage::backup::BackupError;
+    let code = match e {
+        BackupFailure::Change(e) => return change_error(e),
+        BackupFailure::DigestMismatch => ErrorCode::FingerprintMismatch,
+        BackupFailure::File(e) => match e {
+            BackupError::Exists => ErrorCode::AlreadyExists,
+            BackupError::Decrypt => ErrorCode::WrongPassphrase,
+            BackupError::Unsupported => ErrorCode::KeyUnsupported,
+            BackupError::WeakPassphrase => ErrorCode::InvalidSetting,
+            BackupError::Io(_)
+            | BackupError::TooLarge
+            | BackupError::NotABackup
+            | BackupError::Malformed
+            | BackupError::NotPrivate => ErrorCode::FileUnreadable,
+            BackupError::Internal => return internal(),
+        },
+    };
+    error(code)
+}
+
+/// `backupCreate`, `backupInspect` and `backupRestore`. `None`: another command. The
+/// passphrase is copied into a wiped buffer, used once and never logged or sent back.
+pub(super) async fn backup_change(
+    bridge: &BridgeHandle,
+    cmd: &bridge_admin::proto::Command,
+) -> Option<CommandResult> {
+    use crate::rooms::backup;
+    use bridge_admin::proto::Command;
+    use bridge_storage::backup::Zeroizing;
+    let saved = |change: ConfigDone, behind: bool| {
+        let save = if behind {
+            ConfigSave::SavedRollbackProtectionBehind
+        } else {
+            ConfigSave::Saved
+        };
+        CommandResult::Ok(OkResult::ConfigSaved(ConfigSaved { change, save }))
+    };
+    Some(match cmd {
+        Command::BackupCreate(b) => {
+            let path = PathBuf::from(b.path.as_str());
+            match backup::create(
+                bridge,
+                path,
+                Zeroizing::new(b.passphrase.expose().to_owned()),
+            )
+            .await
+            {
+                Ok(sum) => match backup_view(&sum) {
+                    Some(v) => saved(ConfigDone::BackupCreated(v), false),
+                    None => internal(),
+                },
+                Err(e) => backup_error(&e),
+            }
+        }
+        Command::BackupInspect(b) => {
+            let path = PathBuf::from(b.path.as_str());
+            match backup::inspect(path, Zeroizing::new(b.passphrase.expose().to_owned())).await {
+                Ok(sum) => match backup_view(&sum) {
+                    Some(v) => saved(ConfigDone::BackupInspected(v), false),
+                    None => internal(),
+                },
+                Err(e) => backup_error(&e),
+            }
+        }
+        Command::BackupRestore(b) => {
+            let path = PathBuf::from(b.path.as_str());
+            let digest = match sha_bytes(&b.sha256_confirm) {
+                Ok(d) => d,
+                Err(e) => return Some(change_error(&e)),
+            };
+            let pass = Zeroizing::new(b.passphrase.expose().to_owned());
+            match backup::restore(bridge, path, pass, digest).await {
+                Ok(done) => match done.outcome {
+                    ChangeOutcome::BackupRestored {
+                        profiles,
+                        ssh_keys,
+                        skipped,
+                    } => saved(
+                        ConfigDone::BackupRestored(BackupRestoredView {
+                            profiles,
+                            ssh_keys,
+                            skipped,
+                        }),
+                        done.protection_behind,
+                    ),
+                    _ => internal(),
+                },
+                Err(e) => backup_error(&e),
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// The daemon's request for a configuration command. `Err`: refused before anything started
@@ -608,6 +1068,17 @@ pub(super) fn change_request(
             path: PathBuf::from(k.path.as_str()),
         }),
         Command::SshKeyRemove(k) => Ok(ChangeRequest::SshKeyRemove(k.key_id.as_str().to_owned())),
+        Command::SshKeyReplace(k) => Ok(ChangeRequest::SshKeyReplace {
+            key_id: k.key_id.as_str().to_owned(),
+            path: PathBuf::from(k.path.as_str()),
+        }),
+        // Canonical (lowercase, sorted, no repeats); the rooms code checks every pattern again.
+        Command::ProfileSensitiveSet(p) => Ok(ChangeRequest::ProfileSensitiveSet(
+            p.profile_id.as_str().to_owned(),
+            bridge_rooms::sensitive::canonical(
+                p.patterns.as_slice().iter().map(|x| x.as_str().to_owned()),
+            ),
+        )),
         Command::HostKeyApprove(h) => Ok(ChangeRequest::HostKeyApprove {
             host: h.host.as_str().to_owned(),
             port: h.port,
@@ -644,7 +1115,7 @@ fn lower_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn sha_text(b: &[u8; 32]) -> Option<Sha256Hex> {
+pub(super) fn sha_text(b: &[u8; 32]) -> Option<Sha256Hex> {
     Sha256Hex::new(format!("sha256:{}", lower_hex(b))).ok()
 }
 
@@ -727,7 +1198,7 @@ fn entry_views(s: &ExecProfileSpec) -> Option<Bounded<ExecEntryFileView, EXEC_EN
 }
 
 /// One profile as its wire view. `None` if a value can't be sent.
-fn exec_view(p: &ExecProfile) -> Option<ExecProfileView> {
+fn exec_view(p: &crate::rooms::exec::ExecProfileView<'_>) -> Option<ExecProfileView> {
     let s = p.spec();
     let (state, reasons) = match p.state() {
         ExecProfileState::Approved => (ExecState::Approved, vec![]),
@@ -919,7 +1390,7 @@ fn exec_input(w: &WireExecSpec) -> ExecInput {
 }
 
 /// A wire `sha256:<hex>` as its 32 bytes.
-fn sha_bytes(s: &Sha256Hex) -> Result<[u8; 32], ChangeError> {
+pub(super) fn sha_bytes(s: &Sha256Hex) -> Result<[u8; 32], ChangeError> {
     let hex = s
         .as_str()
         .strip_prefix("sha256:")
@@ -936,7 +1407,9 @@ fn sha_bytes(s: &Sha256Hex) -> Result<[u8; 32], ChangeError> {
     Ok(out)
 }
 
-fn exec_confirm(c: &Option<WireExecConfirm>) -> Result<Option<ExecConfirm>, ChangeError> {
+pub(super) fn exec_confirm(
+    c: &Option<WireExecConfirm>,
+) -> Result<Option<ExecConfirm>, ChangeError> {
     let Some(c) = c else { return Ok(None) };
     Ok(Some(ExecConfirm {
         word: c.word.as_str().to_owned(),
@@ -1128,6 +1601,8 @@ pub(super) fn exec_done(done: &ExecDone) -> CommandResult {
         ExecOutcome::Reapproved(id) => (id, ConfigDone::ExecProfileReapproved),
         ExecOutcome::Disabled(id) => (id, ConfigDone::ExecProfileDisabled),
         ExecOutcome::CwdLabelsSet(id) => (id, ConfigDone::ExecProfileCwdLabelsSaved),
+        ExecOutcome::ContentSet(id) => (id, ConfigDone::ExecProfileModelSaved),
+        ExecOutcome::AgentSet(id) => (id, ConfigDone::ExecProfileAgentSaved),
     };
     let Ok(profile_id) = ExecProfileId::new(id.to_owned()) else {
         return internal();
@@ -1159,8 +1634,31 @@ mod tests {
             lan_address: Some("192.168.0.10".into()),
             service_port: 28443,
             pairing_port: 28444,
+            external_access: false,
+            external_host: None,
         };
         let ip = "192.168.0.10".parse().unwrap();
+        // Internet access switched on or off counts too.
+        let internet = NetworkSettings {
+            external_access: true,
+            external_host: Some("home.example.net".into()),
+            ..started.clone()
+        };
+        assert!(restart_needed(&NetworkInfo {
+            saved: internet.clone(),
+            started: started.clone(),
+            running: NetworkStatus::Lan(ip),
+        }));
+        assert!(!restart_needed(&NetworkInfo {
+            saved: internet.clone(),
+            started: internet.clone(),
+            running: NetworkStatus::External,
+        }));
+        assert!(restart_needed(&NetworkInfo {
+            saved: started.clone(),
+            started: internet,
+            running: NetworkStatus::External,
+        }));
         let info = |saved: NetworkSettings, running| NetworkInfo {
             saved,
             started: started.clone(),

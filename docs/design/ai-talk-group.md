@@ -1,0 +1,237 @@
+# AI 단체방(ai_group) 설계
+
+2026-12-08 · 설계안(구현 전). 소유자 승인(2026-12-08). 이 문서를 쓰는 동안 코드는 읽지도, 빌드·시험도 하지 않았다. 기준 문서: [ai-cli-rooms.md](ai-cli-rooms.md)(이하 AI 방 설계), `docs/PROTOCOL.md` §12, `docs/security/THREAT_MODEL.md` T66~T73, `docs/security/SECURITY_REQUIREMENTS.md` SEC-TALK-01~. 후속 단계(P2~P4)의 세부는 `docs/design/ai-talk-orchestration.md`(다른 담당이 설계 중)에서 다룬다. 여기서는 이름만 참조한다.
+
+## 0. 전제와 결정 요약
+
+**전제(소유자, 2026-12-08):** 설치된 곳이 없고 옛 데이터·옛 버전은 **무시한다.** store schema 5를 직접 고친다. 마이그레이션, "레거시 장(chapter)", 옛 휴대폰 앱 호환은 만들지 않는다. 새 capability가 없는 Bridge나 앱의 조합은 지원 대상이 아니다.
+
+| # | 결정 | 채택 |
+|---|---|---|
+| TG-D1 | 방 구조 | 눈에 보이는 단체방 하나(`kind="ai_group"`, Bridge당 최대 1개, **저장소가 강제**) + 숨은 lane 방(`kind="ai"`, `groupId`)이 (에이전트, 프로젝트)마다 하나. lane은 오늘의 AI 방 actor·큐·lease·승인·assembler·감지기 코드를 **그대로 재사용** |
+| TG-D2 | ACL | 단체방 기록의 ACL을 매번 읽는다. lane에 **복사하지 않는다** |
+| TG-D3 | DB·SSH 방 | 건드리지 않음 |
+| TG-D4 | 에이전트 | 승인된 실행 프로필 + `handle` + `adapterKind`. 둘 다 digest 밖. generic PTY 경로는 어떤 CLI에도 동작 |
+| TG-D5 | 작업 폴더 | PC에서만 정하는 root 폴더 하나. 프로젝트 = root의 직계 하위 폴더 |
+| TG-D6 | 라우팅 | 메시지 맨 앞 접두 토큰(`@handle`, `@all`, `#project`)만. 에이전트 출력은 라우팅에 쓰지 않음 |
+| TG-D7 | 한도·로그인 감지 | 추정만, 패턴은 **실제 CLI로 검증되지 않음**. 자동 제외 없음 |
+| TG-D8 | 쓰기 순서 | 같은 폴더·여러 에이전트는 입력을 순서대로 전달. 병렬 허용은 소유자 전용 위험 설정 |
+| TG-D9 | 격리 | 실제 OS 격리 없음(소유자 결정 유지). 문구 "작업 폴더 지정 (격리 아님)" |
+| TG-D10 | 에이전트 출력 → 다른 에이전트 | 일반 채팅·텍스트 출력은 **절대** 다른 에이전트를 실행하지 않음. 위임은 P3의 별도 인증 경로 |
+
+### 0.1 선택지와 기각
+
+| 대안 | 기각 이유 |
+|---|---|
+| 단체방 하나가 CLI 프로세스 여러 개를 직접 소유 | AI 방 actor·lease·승인·큐가 모두 방 하나=세션 하나를 전제로 함. 재사용 불가, 새 actor를 또 짜야 함 |
+| lane에 ACL 복사 | 회수·변경 때 드리프트가 생김(T70). 매번 단체방 기록을 읽는 쪽이 단순하고 fail-closed |
+| 에이전트 출력의 `@name`을 읽어 자동 전달 | 출력 속 문자열로 프로세스·쓰기를 일으키게 됨(T50 계열). 금지 |
+| 한도 감지 시 에이전트를 자동 제외 | 출력 위조(T68)로 에이전트를 스스로 빼거나 남을 빼게 만들 수 있음 |
+
+## 1. 방, 에이전트, 설정
+
+### 1.1 방 종류
+
+- `ai_group`: 휴대폰·PC에 보이는 유일한 AI 방. Bridge당 최대 하나. 두 번째 생성은 저장소 트랜잭션이 거부한다(`group.exists`). 삭제하면 모든 lane이 먼저 종료·삭제된다.
+- lane(`kind="ai"`, `groupId`): `room.list`와 모든 목록에 **나오지 않는다**. 이벤트와 history는 lane 단위로 쌓이고, 단체방 화면은 `groupId`로 묶어 보여 준다. lane의 `roomId`는 서버만 안다. 휴대폰은 `participant.state.laneId`로 알게 되지만 명령에는 `agentId`·`project` 이름만 쓴다.
+- 단체방과 lane 모두 store schema 5의 `RoomRecord`(`kind`에 `ai_group` 추가, `groupId: Option<String>`)로 저장한다. schema 5를 직접 고치므로 마이그레이션은 없다.
+
+### 1.2 에이전트 = 프로필 + handle + adapterKind
+
+| 필드 | 설명 | digest |
+|---|---|---|
+| `handle` | `[a-z][a-z0-9_-]{0,31}`, 프로필 사이 유일, `all`은 예약 | 밖(바꿔도 재승인 없음) |
+| `adapterKind` | `generic`, `claude`, `codex`, `gemini`. 한도·로그인 감지 패턴 목록과 표시 이름에만 쓴다. 실행 방식은 모두 generic PTY | 밖 |
+| `icon` | `preset:<id>`(고정 목록 24종, 기본은 `adapterKind`에서 유도) 또는 사용자 PNG(§1.5). 표시용 메타데이터 | 밖 |
+| `cwdPolicy` | `choices`(AI 방 설계 §3.1의 폴더 목록) 또는 `root`(PC가 정한 root 또는 그 직계 하위 폴더에서 실행 가능) | **안**(바꾸면 재승인) |
+| `mcp` | MCP 권한(오케스트레이션 설계 §7). 꺼짐(기본) / `on`(ro: MCP 실행 토큰·위임 가능) / `on`+`rw`(쓰기 허용). `rw`는 `on`이 있어야 한다. 승인된 프로필에서만 효력(`rooms/ai/mcp_profiles.rs`) | **안**(켜기·`rw` 허용은 재승인; 낮추기는 바로 적용) |
+
+- 에이전트 식별자: `agentId = profileId`(+`handle`). 같은 프로필은 단체방에 한 번만 참가한다.
+- `handle`·`adapterKind`는 PC 관리 화면·CLI에서만 정한다. 휴대폰은 바꾸지 못한다.
+- `adapterKind`가 `generic`이 아니어도 Bridge는 그 CLI의 내부 프로토콜(stream-json 등)을 쓰지 않는다. P1은 PTY 출력과 assembler 결과만 쓴다(AI-D12 유지).
+
+### 1.3 참가자 표
+
+`ai_participant{groupId, profileId, invitedBy, invitedAt, enabled, manualLimited{until?}}`
+
+- 최대 **6명**. 초대는 `group.invite`(단체방 `manage` ACL + 기기 `room.create` 권한이 있는 기기, 프로필은 `approved`이고 `handle`이 있어야 함), 제거는 `group.remove`.
+- `enabled=false`는 라우팅에서 빠지지만 참가자 기록은 남는다. `manualLimited`는 §5.3.
+- 초대·제거·enabled·manualLimited 변경은 감사(`aiGroupParticipantChanged`, key=value만)에 남긴다. 메시지 본문은 감사에 남기지 않는다.
+
+### 1.4 root 폴더 설정
+
+`ai_settings{rootCanonical, rootFileId, revision}`은 **PC 관리 채널에서만** 정한다(`aiSettingsGet`/`aiSettingsSet`, `expectedRevision` 필수, 확인 문구, 감사 선기록, 긴급 차단 중 거부). 휴대폰은 읽지도 쓰지도 못한다(경로가 사용자 이름을 포함).
+
+root 검증(저장 전, 그리고 lane을 시작할 때마다 다시):
+
+1. 절대 경로이고 `canonicalize`한 디렉터리여야 함. 심볼릭 링크·reparse point 자체를 root로 쓰지 않는다(canonical이 입력과 다르면 canonical 값을 보여 주고 확인).
+2. 거부: Windows 장치 이름(`CON`, `NUL`, `\\.\`, `\\?\GLOBALROOT` 등), 드라이브·파일시스템 root, 사용자 홈 폴더 자체와 홈을 **포함하는** 폴더, Bridge **데이터 폴더와 그 안, 그것을 포함하는 폴더**, 설치 폴더와 그 안, **설치 폴더를 포함하는 폴더**, 시스템 폴더(`C:\Windows`, `/etc`, `/usr`, `/bin`, `/System` 등). 검사는 두 겹이다: (i) 경로 문자열(입력한 값과 canonical 값, 대소문자 접기), (ii) **파일 ID**: 홈·데이터·설치 폴더와 그 위 폴더들의 fileId를 후보와 그 위 폴더들의 fileId와 비교한다(`subst` 드라이브, bind mount, 같은 폴더의 다른 이름을 잡는다). 홈 폴더가 `/`·드라이브 root인 설정은 시스템 폴더 검사를 끄게 되므로 전체를 거부한다(`root_unavailable`).
+   - **경고(거부 아님)** `sensitive_folder`: 홈 아래 키·인증 정보 폴더(`.ssh`, `.aws`, `.gnupg`, `AppData\Roaming`, `Library`) 안의 root.
+   - 같은 검사를 **프로젝트 목록과 프로젝트 해석 때마다** root와 각 프로젝트의 canonical 경로·fileId에 다시 한다(그 사이 바뀐 설정, bind mount된 프로젝트 등).
+   - CLI에 넘기는 작업 폴더는 Windows에서 `\\?\` 없는 `X:\…` 형태다(비교는 내부에서 `\\?\` 형태로). UNC 형태는 넘기지 않는다.
+3. Unix: 소유자가 현재 사용자이고 group/other 쓰기 권한 없음. Windows: 소유자가 현재 사용자가 아니면 **경고**(거부 아님).
+4. `rootFileId`(Windows 파일 ID / Unix dev+inode)를 저장한다. **lane을 시작할 때마다** canonical 경로를 다시 열어 fileId가 같은지 확인하고, 다르면 `ai.root_changed`로 시작 거부(T67).
+5. PC에서 root를 바꾸면 **실행 중인 모든 lane을 끝낸다**(`session.ended.reason="root_changed"`). 확인 화면에 끝날 lane 수를 보여 준다.
+
+프로젝트 목록: root의 직계 하위 폴더 최대 64개. 링크·reparse point, 이름이 규칙에 안 맞는 항목은 건너뛴다.
+
+**프로젝트 이름 규칙**(`bridge_rooms::talk::ProjectName`, Dart 클라이언트와 공유, 벡터 `docs/security/ai-talk-routing-vectors.json`; 소유자는 `왔다감` 같은 한글 이름을 쓴다):
+- 1~64자(Unicode 문자 수)이고 UTF-8로 128바이트 이하.
+- 첫 글자는 Unicode 문자 또는 숫자(Rust `char::is_alphanumeric` = Alphabetic 또는 Numeric(Nd·Nl·No)).
+- 나머지 글자는 문자·숫자 또는 `.` `_` `-`. 공백과 그 밖의 문장부호·기호(`$`, `#`, `@`, `:`, `/`, `\` …)는 쓸 수 없다. 따라서 `.`·`-`·`_`로 시작할 수 없다.
+- 마지막 글자가 `.`이면 안 된다.
+- 표시 이름 규칙(보이지 않는 문자·bidi·이모지 금지)과 한글 채움 문자(U+115F, U+1160, U+3164, U+FFA0) 금지.
+- Windows 장치 이름 금지(첫 `.` 앞 부분을 소문자로 비교: `con`, `prn`, `aux`, `nul`, `com1`~`com9`, `lpt1`~`lpt9`, `com¹`·`com²`·`com³`·`lpt¹`·`lpt²`·`lpt³`; 확장자가 붙어도 금지).
+- Bridge(`chat_root`)는 호출자의 규칙과 별도로 같은 글자 규칙(128바이트, 장치 이름 포함)을 하한선으로 먼저 적용한다. 휴대폰은 **이름만** 받는다. 서버는 요청마다 이름 → 경로를 매핑하고 (a) 부모의 canonical == root, (b) 대상이 링크가 아님, (c) fileId 일치를 다시 확인한 뒤 그 핸들로 lane을 연다.
+
+### 1.5 에이전트 아이콘
+
+PC 프로그램에서 에이전트를 등록·수정할 때 소유자가 아이콘을 정한다. 휴대폰 채팅은 그 아이콘을 에이전트 말풍선과 참가자 칩 옆에 보인다. `icon`은 프로필 메타데이터이며 **digest 밖**이다(`handle`·`adapterKind`와 같음, 바꿔도 재승인 없음).
+
+- **(a) 내장 preset:** `preset:<id>`, 고정 목록 24종(글리프 + 색, 파일 없음). 지정하지 않으면 `adapterKind`로 기본값(`claude`/`codex`/`gemini`/`generic` 각각 하나)을 쓴다.
+- **(b) 사용자 PNG(선택):** 소유자가 PC 앱에 **절대 경로를 직접 입력**한다(파일 대화상자 의존 없음). Bridge가 검증한다: PNG 매직, 크기 <= 32 KiB, 가로·세로 32..256의 **정사각형**. Bridge는 이미지를 **디코딩하지 않고** 헤더(IHDR)만 파싱한다. 통과하면 바이트를 store에 저장하고 `iconId = sha256(바이트)`를 붙인다. **경로는 저장·전송·로그에 남기지 않는다**(사용자 이름이 들어 있음).
+- 휴대폰은 `participant.state`로 `iconId`와 `iconRev`(아이콘이 바뀔 때 증가)만 받는다. 바이트는 새 요청 `agent.icon{agentId, iconId}`로 받는다(크기 제한, ACL 확인). 휴대폰은 sha256으로 캐시하고, 플랫폼 이미지 디코더로 그린다. **디코드 오류는 어떤 경우에도 preset으로 대체**한다(앱이 죽지 않음).
+- 아이콘 바이트는 **데이터**다: 실행하지 않고, 로그에 남기지 않으며, 감사에는 `iconId`만 남긴다. 변형 PNG의 위험은 휴대폰 OS 디코더 쪽에 있으므로 T71에서 다룬다(Bridge는 디코딩하지 않음).
+
+## 2. 식별자와 이벤트 순서
+
+- Agettalk 세션 id = lane의 `sessionId`. run/turn id = `groupMessageId` + `laneId`. CLI 자체의 대화 id는 generic PTY에서 알 수 없으므로 `null`이다(추측하지 않음).
+- 순서(고정):
+  1. 단체방에 `message.user{messageId, text, routing{targets, tokens}}`가 **먼저 커밋**된다(`secret`이면 내용 없이 `redacted`).
+  2. 그 뒤에야 lane별 `message.delivery{state:"queued", groupMessageId}`.
+  3. 이후 lane 출력은 AI 방 설계 §6의 이벤트에 `turn{groupMessageId, laneId}`가 붙어 나온다.
+- 방은 "이 출력이 저 질문의 답"이라고 **주장하지 않는다.** `turn`은 어떤 메시지의 입력이 전달된 뒤에 나온 출력이라는 순서 표시일 뿐이다. 화면은 에이전트마다 독립된 말풍선을 쓴다.
+- 1이 커밋되기 전에는 어떤 lane에도 입력이 가지 않는다. 1이 실패하면(저장소 오류) 아무것도 보내지 않고 `history.unavailable`.
+
+## 3. 프로토콜 요약(자세한 내용은 PROTOCOL §12)
+
+capability `ai.group.v1`.
+
+- 명령: `group.create`, `group.invite`, `group.remove`, `participant.start`, `participant.stop`, `participant.limited{agentId,on,until?}`, `message.send{roomId:group,text,secret?}`(서버가 라우팅을 해석), `ai.projects.list`, `agent.icon{agentId,iconId}`(아이콘 바이트 요청, §1.5).
+- 이벤트: `participant.state{agentId,handle,name,adapterKind,iconId?,iconRev?,state,project?,laneId?,since,reason?,excerpt?}`, `message.route_error{token,kind,choices}`(영속 안 함, 아무것도 보내지 않음).
+- `state`: `installed`, `needs_reapproval`, `offline`, `starting`, `idle`, `running`, `login_needed?`, `limited?`, `limited_manual`, `error`(`?` = 추정).
+
+## 4. 라우팅
+
+휴대폰은 토큰을 해석하지 않고 원문 텍스트를 보낸다. **서버**가 해석해 `routing{targets, tokens}`를 정하고 `message.user`에 기록한다.
+
+1. **접두 토큰만:** 텍스트 맨 앞에서 공백으로 이어지는 `@handle`, `@all`, `#project` 토큰만 센다. 첫 일반 단어가 나오면 끝이다. 본문 중간의 `@x`·`#y`는 라우팅과 무관하다.
+2. 무시 조건: 코드 펜스(```` ``` ````) 안, 인라인 코드 안, `>`로 시작하는 인용 줄, 앞 글자가 영숫자인 경우(`a@b.com`). 단어 경계에서 시작해야 한다. 붙여넣은 텍스트에 토큰이 있어도 접두가 아니면 무시한다(T72).
+3. **접두 토큰은 CLI로 보내기 전에 제거**한다(`@claude 이거 고쳐줘` → `이거 고쳐줘`).
+4. 토큰이 없거나 `@all`이면 **활성 에이전트 전원**: 초대됨 + `enabled` + `manualLimited` 아님. 한 메시지의 대상은 최대 8(실제 참가자 최대 6이라 한도 방어용).
+5. 오류(전부 `message.route_error`, **아무것도 보내지 않음**, 사용자가 고쳐 다시 보냄): 모르는 `@handle`/`#project`(`kind="unknown"`), 초대되지 않은 `@x`(`not_invited`), 활성 대상 0(`no_targets`), 대상 > 8. `choices`는 고를 수 있는 handle·프로젝트 이름 목록(휴대폰이 탭으로 고치게).
+6. `#project` 없음 = root 폴더 lane(`cwdPolicy=root`인 에이전트) 또는 프로필의 기본 폴더. `cwdPolicy=choices`인 에이전트에 `#project`를 주면 `route_error{kind:"project_not_allowed"}`.
+7. `manualLimited`인 에이전트도 `@agent`로 **직접** 지목하면 보낸다.
+8. **에이전트 출력은 데이터다.** 채팅·텍스트 출력을 `@`·`#` 포함해 어떤 방식으로도 해석하지 않으며 다른 에이전트를 실행·대기열에 넣지 않는다(TG-D10, T66).
+
+## 5. 상태, 한도·로그인 추정, 완료
+
+### 5.1 lane 시작과 상태
+
+`participant.start{agentId, project?}`·첫 메시지의 자동 시작 모두 같은 시작 검증(AI 방 설계 §3.5: 정체 확인, cwd 핸들)과 root 재검증(§1.4)을 거친다. 상태 `installed`(참가했지만 lane 없음), `needs_reapproval`(프로필), `offline`(실행 파일 없음), `starting`, `idle`, `running`, `error`.
+
+### 5.2 완료와 무응답
+
+- `idle` = 프롬프트가 돌아오고 **1.5초 조용함**. 이 값은 추정이며 "완료"라고 표시하지 않는다.
+- 입력을 쓴 뒤 **120초 동안 출력이 없으면** `reason="no_reply"`(원인 불명. 로그인 필요·한도·멈춤을 구분하지 않음). 자동 재전송·probe 없음.
+
+### 5.3 한도·로그인 감지(추정만)
+
+- **추정 입력:** lane의 마지막 쓰기 **이후** 닫힌(줄바꿈으로 끝난) 블록만, 최대 4 KiB 중 **마지막 비어 있지 않은 한 줄**(프롬프트가 돌아오기 직전의 상태 줄)만 본다. 그 줄이 에코(우리가 쓴 입력과 같거나 그 일부), 코드 펜스 안, `+`·`-`·`*`·`>`·`|`로 시작, 240자 초과면 추정 없음(앞 줄로 넘어가지 않음). 끝나지 않은 ANSI escape는 다음 줄바꿈 또는 256자에서 끊는다. 로그인 패턴에 `api key`·`/login`은 쓰지 않는다(답변 본문에 너무 흔함).
+- **추정은 표시용 데이터일 뿐이다.** 라우팅·시작·중지·재시도를 바꾸지 않는다. 라우팅에서 빼는 것은 사용자의 `manualLimited`뿐이다.
+- `adapterKind`별 패턴 목록 + generic 대체 목록. **패턴은 실제 CLI로 검증되지 않았다**(2026-12-08 시점). 구현 슬라이스에서 소유자의 실제 CLI로 확인하기 전에는 UI에 "추정"을 항상 붙인다.
+- 결과는 `limited?`/`login_needed?`와 `excerpt`(고정 길이 잘라낸 원문 한 줄, 제어문자 제거, 휴대폰은 데이터로만 표시·링크 열기 없음, T68)이다.
+- **자동 감지는 에이전트를 대상에서 빼지 않는다**(기본). 빼는 것은 사용자의 `participant.limited{on:true, until?}`(= `limited_manual`)뿐이다. 이 상태는 무멘션·`@all` 라우팅에서만 빠지고 `@agent` 직접 지목은 보낸다.
+- 되돌림: 사용자가 해제, `until` 경과, 또는 그 lane의 **다음 정상 응답**(`limited?` 표시만 해당. `limited_manual`은 사용자 해제·`until`만).
+- 어떤 경우에도 probe 메시지를 **자동으로 보내지 않는다.**
+
+### 5.4 입력 중 표시(typing)
+
+메시지가 에이전트 lane에 `queued`/전달되어 그 lane이 `running`이고 **아직 출력이 없을 때**(`idle`·`no_reply` 전), 휴대폰은 그 에이전트 아이콘과 점 세 개 말풍선을 단체방 타임라인에 보인다. 첫 출력이 오면 실제 말풍선으로 **대체**되고, 상태가 `idle`/`no_reply`/`limited?`/`limited_manual`/`error`/`offline`이 되면 사라진다.
+
+- **순수한 클라이언트 렌더링**이다. 입력은 `participant.state`와 `message.delivery`뿐이며 새 이벤트·저장이 없다(영속 안 함, replay로 되살리지 않음).
+- "생각 중"이라고 **주장하지 않는다.** 점은 "응답 대기" 의미이며 문구에 "생각 중"을 쓰지 않는다.
+- 시스템의 동작 줄이기(reduce-motion) 설정을 따른다: 켜져 있으면 점은 움직이지 않는다(정적 점).
+- 순서 대기 중인 에이전트(§6)는 점 대신 대기 이유를 보인다.
+
+## 6. 쓰기 순서와 병렬
+
+Bridge는 CLI가 백그라운드로 쓰는 것을 막지 못한다. 이 절은 **Bridge가 입력을 넣는 순서**만 정한다.
+
+- **같은 폴더·여러 에이전트·한 메시지:** 입력을 순서대로 전달한다. 다음 에이전트의 입력은 앞 에이전트가 `idle`이 되거나, **10분**이 지나거나, 사용자가 "다음" 버튼을 누를 때 간다. 기다리는 에이전트는 `participant.state`에 이유(`waiting_for{agentId}`)를 표시한다. 순서는 메시지의 토큰 순서, `@all`은 초대 순서.
+- **읽기 전용 프로필 조합:** 병렬로 실행한다. 표시: "CLI 자체의 제한이며 Bridge는 강제할 수 없음"(P2의 읽기 전용 프로필, ADR-0003 문구 준수).
+- **병렬 허용(위험)** 방 설정: 소유자(`manage`)만 켠다. 켜면 같은 폴더도 동시에 전달한다. 경고 문구와 감사.
+- **격리 없음:** 순서 전달은 CLI가 다른 에이전트의 파일을 건드리는 것도, 앞 에이전트가 백그라운드에서 계속 쓰는 것도 막지 못한다. 문구는 "작업 폴더 지정 (격리 아님)"을 유지한다(SEC-ISO-LABEL).
+- 순서 대기를 우회하려는 경로(다른 메시지·다른 기기·`@직접`)도 같은 폴더 대기열을 지난다(T69).
+
+## 7. 승인과 화면 모드
+
+- lane 중 승인 요청은 **기존 `interaction.detected`·`ai.approve` 카드**를 lane 단위로 쓴다. 카드 머리에 에이전트 이름·프로젝트·"감지됨(미확인)"을 붙인다. 여러 에이전트의 카드는 에이전트별로 쌓는다. 서명·digest·generation 묶음은 AI 방 설계 §6.3 그대로다.
+- 화면 모드(TUI) lane: 말풍선에 "화면 모드 · 보기" 버튼. 키 줄은 항상 사용자가 고른 **한 에이전트**에만 간다.
+- **게이트 전 항목(2026-12-09 휴대폰 보안 리뷰 #6): `ai.approve`의 선택지는 서명에 묶이지 않는다.** 앱은 카드에서 고른 선택지(문구)를 보여 주고 `approval.response{selectedOptionId}`로 보낸 뒤 받은 challenge에 서명하지만, approve-v1 서명 입력(PROTOCOL §10.3 `signing_input`, 네이티브·Rust 벡터 `approve-v1-vectors.json`)에는 선택지 필드가 없다. 서명은 그 승인 요청(challenge·request·text digest·target·cwd 등)에 동의했다는 증거일 뿐 **어느 선택지를 골랐는지는 증명하지 않는다**(Bridge는 서명과 따로 받은 `selectedOptionId`를 믿는다). 서명 형식은 네이티브(Kotlin·Swift)·Rust 벡터가 의존하므로 이번에 바꾸지 않았다. 게이트를 넓히기 전(또는 선택지가 위험도를 바꾸는 승인을 받기 전)에 `optionId`를 서명 입력이나 서명 문구에 넣는 형식 변경과 벡터 갱신을 함께 결정해야 한다.
+- 단체방 에이전트 이름은 Rust와 같은 이름 규칙(`is_valid_name`)으로 받는다. 이 규칙이 거부하지 않는 보이지 않는 서식 문자(U+034F, 아랍 숫자 기호, tag 문자 등)가 이름에 있으면 휴대폰은 지우지 않고 `⟨U+XXXX⟩`로 그린다(`displayRemoteName`): 보이지 않는 글자 하나만 다른 두 이름이 같게 보이지 않는다. 숨은 문자 목록은 `name_rules.dart` 한 곳(`isForbiddenDisplayRune` + `isInvisibleFormatRune`)이다.
+- handle 예약어: `all`, `owner`, `schedule`, `system`, `bridge`(작업 `from`·시스템 주체와 겹치지 않게). 접두에서 `@owner`처럼 쓰면 토큰이 아니라 멘션 오타로 보아 거부한다(§4, fail closed).
+- **휴대폰의 관용(2026-12-09):** 예약어 목록은 휴대폰이 daemon보다 새로울 수 있다. `exec.profile.list.result`·`participant.state`에 형식은 맞지만 예약어인 `handle`이 오면 연결을 닫지 않고 "handle 없음"으로 받는다(목록에는 "쓸 수 없는 @이름"으로 보이고 초대·라우팅·자동완성에서 빠진다). 형식이 맞지만 모르는 `adapterKind`는 `unknown`(generic 아이콘)이다. 비영속 답(`error.code`, `room.create.failed.code·stage`, `message.accepted.reason`, `room.activity.state`, snapshot `history`, 스케줄 정책 값)의 모르는 토큰도 형식만 맞으면 받는다(화면은 일반 문구, snapshot `history`는 `damaged`). 형식이 틀린 값과 모르는 필드는 그대로 `proto.invalid`다.
+- **결정 대기 항목 되살리기:** 앱 잠금·snapshot이 지운 결정 전 카드·작업(`schedule.card`, `task.state{pending_approval|held|needs_confirmation}`)은 첫 기록 페이지보다 오래될 수 있다. 휴대폰은 그 seq만 기억했다가 잠금 해제(또는 `sync.complete`) 뒤 그 seq가 들어올 때까지 `history.page`를 이어 받는다(최대 40쪽, 새 프레임 없음). lane 승인 카드는 기록에서 복원하지 않으므로 잠금 해제 때 `sync.request`를 한 번 보내 서버가 열린 카드를 다시 보내게 한다(§12.1 규칙 그대로). "더 보기"는 상한이 버린 항목 위의 빈틈 없는 경계에서 이어 받는다(그 아래 남은 결정 대기 항목을 경계로 삼지 않는다).
+- lane의 `participant.state{offline}`과 저장된 `session.ended`는 어느 순서로 와도 같은 끝 상태다: typing 없음, 열린 delta 버림, 끝 안내 한 줄, 참가자 `offline`.
+
+## 8. 한도
+
+| 항목 | 값 |
+|---|---|
+| 참가자 | 6 |
+| Bridge당 실행 중 lane | 8 |
+| 기기당 실행 중 그룹 lane | 8 |
+| 시작 속도 | 기기당 분당 4 |
+| 한 메시지의 대상 | 8 |
+| lane 입력 큐 | 16개·256 KiB |
+| 메시지 | 16 KiB |
+| 프로젝트 목록 | 64 |
+| lane 기록 | 20,000 이벤트·32 MiB, 전체 512 MiB |
+
+넘으면 `room.limit`/`rate.limited`/`room.busy`. 한도 때문에 일부 lane만 시작되지 못한 팬아웃은 **전체를 거부**하고(`room.limit`) 일부만 보내지 않는다(T73).
+
+## 9. 위임에 관한 원칙과 지침 확인
+
+저장소 지침 확인(2026-12-08): 도구 기반 위임을 **금지한 곳은 없다.** 관련 제한은 (a) Bridge 재시작 → `interrupted`, 자동 실행 없음(`ai-cli-rooms.md:172`, SEC-PROC-07), (b) `AGETTALK_CLAUDE_CODE_REQUEST.md:97`의 `--version` 관련뿐이다.
+
+- "에이전트 출력은 다른 에이전트를 실행하지 않는다"는 **일반 채팅·텍스트 출력**에 대한 원칙이다.
+- P3의 로컬 MCP 요청은 **별도의 인증된 제어 경로**다. 오케스트레이터가 정책·권한(ACL, 한도, 순서, 읽기 전용)을 확인한 **뒤에** 큐에 넣는다. 도구 호출이 실행 권리를 주지 않는다. 기본 비활성이며 게이트 통과 전에는 켜지지 않는다.
+
+## 10. 후속 단계(계획)
+
+세부는 [ai-talk-orchestration.md](ai-talk-orchestration.md)(MCP·위임·CLI 자동 등록·스케줄러, 위협 T74~T86, 요구 SEC-MCP·SEC-DLG·SEC-SCHED·SEC-REG)를 참조한다.
+
+| 단계 | 내용 |
+|---|---|
+| P1 | 이 문서: 단체방, lane, 라우팅, 상태, 순서, 승인 재사용 |
+| P2 | `#project` lane 확장, 읽기 전용 프로필, 사용자 버튼 "이 답을 @x에게 검토 요청" |
+| P3 | 로컬 MCP, CLI 자동 등록, 위임(게이트 통과 전 기본 비활성) |
+| P4 | 스케줄러(PC·Bridge가 켜져 있을 때만 실행, 결과는 소유자가 앱을 열어 확인, 알림은 후속), 선택적 git worktree |
+
+## 11. 슬라이스(제안)
+
+| # | 내용 | 위험 | 담당 |
+|---|---|---|---|
+| G1 | store: `ai_group`·`groupId`·`ai_participant`·`ai_settings`(schema 5 직접 수정), 유일성 강제, 감사 종류 | 높음 | senior-coder |
+| G2 | root 검증·fileId·프로젝트 목록(`bridge-os`), PC `aiSettings*` 관리 명령 | 높음 | senior-coder |
+| G3 | 프로필 `handle`·`adapterKind`·`cwdPolicy`(digest 갱신) | 중 | implementer |
+| G4 | 그룹 actor: 라우팅 해석, 커밋 후 배달, lane 시작·한도·순서 대기 | 높음 | senior-coder |
+| G5 | 한도·로그인 추정, 완료·무응답 | 중 | implementer(패턴은 소유자 검증 필요) |
+| G6 | 프로토콜 `ai.group.v1`·모바일 단체방 화면(아이콘·typing 표시 포함)·PC 화면(아이콘 등록) | 중 | implementer |
+
+## 12. 보안 위협과 테스트
+
+- 위협: `THREAT_MODEL.md` T66~T73(T66 팬아웃 오배달·출력의 다른 에이전트 실행, T67 root 바꿔치기, T68 한도 문구 위조·excerpt 주입, T69 순서 대기 우회, T70 ACL 드리프트, T71 아이콘 PNG, T72 라우팅 토큰 주입, T73 참가자·lane 고갈).
+- 테스트: `SECURITY_REQUIREMENTS.md` SEC-TALK-01~(상태 **미구현**).
+- 후속(P3/P4) 위협·요구: `THREAT_MODEL.md` T74~T86, `SECURITY_REQUIREMENTS.md` SEC-MCP-01~08·SEC-DLG-01~09·SEC-SCHED-01~17·SEC-REG-01~08, 설계는 [ai-talk-orchestration.md](ai-talk-orchestration.md).
+
+## 13. 위험과 완화
+
+| 위험 | 완화 |
+|---|---|
+| 한도·로그인 패턴이 실제 CLI와 안 맞음 | 항상 "추정" 표시, 자동 제외 없음, 소유자 CLI 검증 전 출시 금지 |
+| 완료 판정이 틀림(조용한 1.5초) | "완료" 대신 `idle`, 사용자가 "다음" 버튼으로 진행 |
+| 격리 없음으로 에이전트끼리 파일 충돌 | 순서 전달, 읽기 전용 병렬, 병렬 허용은 소유자 위험 설정. 완전한 방지는 주장하지 않음 |
+| root 설정이 민감 폴더를 가리킴 | §1.4 거부 목록, 소유자 확인, PC 전용 |
+| lane 코드 재사용으로 AI 방 변경이 단체방에 영향 | lane은 `kind="ai"` 그대로라 AI 방 시험이 같이 보호. 그룹 로직은 `rooms/ai_group/` 별도 모듈 |

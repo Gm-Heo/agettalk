@@ -29,15 +29,16 @@ use bridge_admin::proto::{EXEC_REAPPROVE_WORD, EXEC_SHELL_WORD};
 use bridge_os::exe_identity::{self, ExeSnapshot, HeldDir, IdentityError};
 use bridge_rooms::RoomError;
 use bridge_rooms::exec_profile::{
-    ApprovalPolicy, Converter, Detectors, EntryFile, EnvVar, ExecAccess, ExecClass, ExecLoosening,
-    ExecProfile, ExecProfileRegistry, ExecProfileSpec, ExecProfileState, FileId, PtySize,
-    Readiness, ReapprovalReason, check_dir_path, check_executable_path, classify, exec_loosenings,
-    exec_profile_digest, validate_exec_spec,
+    ApprovalPolicy, Converter, CwdPolicy, Detectors, EntryFile, EnvVar, ExecAccess,
+    ExecAgentContent, ExecClass, ExecLoosening, ExecProfile, ExecProfileRegistry, ExecProfileSpec,
+    ExecProfileState, FileId, McpAccess, PtySize, Readiness, ReapprovalReason, check_agent_content,
+    check_dir_path, check_executable_path, classify, effective_argv, exec_loosenings,
+    exec_profile_digest_ext, mcp_level, validate_exec_spec,
 };
 use bridge_security::rng::sha256;
 use bridge_storage::exec_profiles::{
-    ApprovalPolicyRecord, EntryFileRecord, EnvVarRecord, ExecProfileRecord, ExecProfiles,
-    ExecStateRecord, FileIdRecord, PtySizeRecord,
+    ApprovalPolicyRecord, EntryFileRecord, EnvVarRecord, ExecAgentRecord, ExecProfileRecord,
+    ExecProfiles, ExecStateRecord, FileIdRecord, McpAccessRecord, PtySizeRecord,
 };
 use bridge_storage::{AuditEvent, AuditNote};
 use time::OffsetDateTime;
@@ -134,6 +135,72 @@ enum Kind {
     Disable(String),
     /// ID, labels, the expected digest.
     CwdLabels(String, Vec<String>, [u8; 32]),
+    /// ID, the new agent content (`cwdPolicy`, `model`, `modelArgs`), the expected digest.
+    Content(String, ExecAgentContent, [u8; 32]),
+    /// ID, the new agent metadata (handle, adapter kind, icon), the expected digest.
+    Agent(String, ExecAgentRecord, [u8; 32]),
+    /// ID, the new icon (`None`: cleared), the expected digest. Merged into the metadata as it
+    /// is when the change is planned (under the book's lock), so a concurrent handle or kind
+    /// change is never undone by an icon change that read the metadata earlier.
+    Icon(String, Option<String>, [u8; 32]),
+}
+
+impl ExecChange {
+    /// `execProfileModelSet` (ai-talk-group.md §1.2): nothing to measure. `expected_digest`: the
+    /// profile's digest as the owner's list showed it (`NotFound` if it changed since).
+    pub fn content(
+        id: String,
+        content: ExecAgentContent,
+        expected_digest: [u8; 32],
+        confirm: Option<ExecConfirm>,
+    ) -> Self {
+        Self {
+            kind: Kind::Content(id, content, expected_digest),
+            confirm,
+            spec: None,
+        }
+    }
+
+    /// `execProfileAgentSet`, `aiAgentIconSet`, `aiAgentIconClear`: nothing to measure, no
+    /// word. `meta` is checked by the store (handle rule and uniqueness, kind, icon).
+    pub fn agent(id: String, meta: ExecAgentRecord, expected_digest: [u8; 32]) -> Self {
+        Self {
+            kind: Kind::Agent(id, meta, expected_digest),
+            confirm: None,
+            spec: None,
+        }
+    }
+
+    /// `aiAgentIconSet`, `aiAgentIconClear`: only the icon. The rest of the metadata is taken
+    /// as it is when the change runs (not as the caller read it earlier).
+    pub fn icon(id: String, icon: Option<String>, expected_digest: [u8; 32]) -> Self {
+        Self {
+            kind: Kind::Icon(id, icon, expected_digest),
+            confirm: None,
+            spec: None,
+        }
+    }
+}
+
+/// The icon in an audit entry: `none`, the preset ID, or `custom:` with the first 12 hex
+/// digits of the stored icon's SHA-256 (never a path; enough to tell icons apart).
+fn audit_icon(icon: Option<&str>) -> String {
+    let custom = bridge_storage::ai_group::ICON_CUSTOM;
+    match icon {
+        None => "none".to_owned(),
+        Some(i) => match i.strip_prefix(custom) {
+            Some(hash) => format!("{custom}{}", hash.get(..12).unwrap_or(hash)),
+            None if i.starts_with("preset:") => i.to_owned(),
+            None => "other".to_owned(),
+        },
+    }
+}
+
+/// What a change of the agent content would change (shown in its review).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentChange {
+    pub old: ExecAgentContent,
+    pub new: ExecAgentContent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +233,9 @@ pub struct ExecReview {
     pub loosenings: Vec<ExecLoosening>,
     /// Why the profile needs the PC now (empty unless it does).
     pub reasons: Vec<ReapprovalReason>,
+    /// `Some` exactly for a change of the agent content (`execProfileModelSet`): then `spec` is
+    /// the profile's as it is, and this is what changes.
+    pub agent: Option<AgentChange>,
     pub word: &'static str,
     /// What the owner sends back ([`ExecConfirm::review`]).
     pub review: [u8; 32],
@@ -180,6 +250,10 @@ pub enum ExecOutcome {
     Disabled(String),
     /// Only the folder labels changed.
     CwdLabelsSet(String),
+    /// The agent content changed (a new digest).
+    ContentSet(String),
+    /// Only the agent metadata changed (digest and state as before).
+    AgentSet(String),
 }
 
 /// The answer to an execution-profile change.
@@ -213,6 +287,12 @@ pub(crate) enum StoreOp {
         id: String,
         expected: [u8; 32],
     },
+    /// The agent metadata only (`Store::set_exec_profile_agent`): digest and state stay.
+    Agent {
+        id: String,
+        expected: [u8; 32],
+        agent: ExecAgentRecord,
+    },
 }
 
 /// A change ready to write. Nothing has changed yet.
@@ -224,7 +304,7 @@ pub(crate) struct ExecWrite {
     pub(crate) tightening: bool,
     pub(crate) outcome: ExecOutcome,
     /// Replaces the registry once the op is on disk.
-    registry: ExecProfileRegistry,
+    registry: ExecRegistry,
     /// The profile's record as it will be on disk.
     record: ExecProfileRecord,
     /// `false` only for a change of the folder labels: the spec, digest and state stay, so the
@@ -512,7 +592,30 @@ fn state_record(state: &ExecProfileState) -> (ExecStateRecord, Vec<String>) {
     }
 }
 
-/// A registered profile as its store record.
+/// A profile of the daemon's registry as its store record: [`record_of`] with the agent part
+/// (`cwdPolicy`, `model`, `modelArgs` inside the digest; handle, adapter kind and icon outside)
+/// and the digest over all of it ([`exec_profile_digest_ext`]).
+pub(crate) fn record_with(p: &ExecProfileView<'_>) -> ExecProfileRecord {
+    let a = p.agent_entry();
+    ExecProfileRecord {
+        digest: p.digest(),
+        handle: a.meta.handle.clone(),
+        adapter_kind: a.meta.adapter_kind.clone(),
+        icon: a.meta.icon.clone(),
+        cwd_policy: a.content.cwd_policy.as_str().to_owned(),
+        model: a.content.model.clone(),
+        model_args: a.content.model_args.clone(),
+        mcp: a
+            .content
+            .mcp
+            .map(|m| McpAccessRecord { on: m.on, rw: m.rw }),
+        ..record_of(p.profile())
+    }
+}
+
+/// A profile of a bare `bridge-rooms` registry as its store record, with the default agent part
+/// (its digest is then the plain one, which equals [`exec_profile_digest_ext`] of the default
+/// content). The daemon's own book uses [`record_with`]; this one is for fixtures.
 pub(crate) fn record_of(p: &ExecProfile) -> ExecProfileRecord {
     let s = p.spec();
     let (state, reapproval_reasons) = state_record(p.state());
@@ -570,6 +673,15 @@ pub(crate) fn record_of(p: &ExecProfile) -> ExecProfileRecord {
         state,
         reapproval_reasons,
         digest: p.digest(),
+        // AI group fields (ai-talk-group.md §1.2): the defaults. [`record_with`] fills them from
+        // the daemon's registry, with the digest over them.
+        handle: None,
+        adapter_kind: "generic".to_owned(),
+        icon: None,
+        cwd_policy: "choices".to_owned(),
+        model: None,
+        model_args: None,
+        mcp: None,
     }
 }
 
@@ -638,6 +750,26 @@ fn spec_of(r: &ExecProfileRecord) -> Result<(ExecProfileSpec, ExecProfileState),
     Ok((spec, ExecProfileState::parse(state, &reasons)?))
 }
 
+/// The agent part of a stored profile. `Err` for content that breaks a rule (the store checks
+/// it too): the profile then does not load.
+fn agent_of(r: &ExecProfileRecord) -> Result<AgentEntry, RoomError> {
+    let content = ExecAgentContent {
+        cwd_policy: CwdPolicy::parse(&r.cwd_policy)?,
+        model: r.model.clone(),
+        model_args: r.model_args.clone(),
+        mcp: r.mcp.map(|m| McpAccess { on: m.on, rw: m.rw }),
+    };
+    check_agent_content(&content)?;
+    Ok(AgentEntry {
+        content,
+        meta: ExecAgentRecord {
+            handle: r.handle.clone(),
+            adapter_kind: r.adapter_kind.clone(),
+            icon: r.icon.clone(),
+        },
+    })
+}
+
 /// `state` with `reason` added (a disabled profile stays disabled).
 fn with_reason(state: ExecProfileState, reason: ReapprovalReason) -> ExecProfileState {
     match state {
@@ -659,17 +791,21 @@ fn push_lp(out: &mut Vec<u8>, b: &[u8]) {
 }
 
 /// What the owner confirms: every value of the review, bound together. Not stored; the daemon
-/// makes it again for the confirmed request and applies it only if it is the same.
+/// makes it again for the confirmed request and applies it only if it is the same. `agent`: the
+/// agent content the profile will have (inside the content digest, so a change of `cwdPolicy`,
+/// `model` or `modelArgs` is another review).
+#[allow(clippy::too_many_arguments)]
 fn review_digest(
     action: ReviewAction,
     id: Option<&str>,
     old_digest: Option<[u8; 32]>,
     spec: &ExecProfileSpec,
+    agent: &ExecAgentContent,
     loosenings: &[ExecLoosening],
     reasons: &[ReapprovalReason],
     word: &str,
 ) -> Result<[u8; 32], ChangeError> {
-    let content = exec_profile_digest(id.unwrap_or(""), spec).map_err(room_error)?;
+    let content = exec_profile_digest_ext(id.unwrap_or(""), spec, agent).map_err(room_error)?;
     let mut out = Vec::with_capacity(512);
     push_lp(&mut out, b"agettalk-exec-review-v1");
     push_lp(&mut out, action.as_str().as_bytes());
@@ -709,12 +845,186 @@ fn review_digest(
     Ok(sha256(&out))
 }
 
+/// The review of an agent content change: the update review's digest in a domain of its own, so
+/// that it never confirms a spec update (or the other way round).
+fn agent_review_digest(update_review: &[u8; 32]) -> [u8; 32] {
+    let mut out = Vec::with_capacity(64);
+    push_lp(&mut out, b"agettalk-exec-agent-review-v1");
+    push_lp(&mut out, update_review);
+    sha256(&out)
+}
+
+// ------------------------------------------------------------------------------------ registry
+
+/// The agent part of a profile (ai-talk-group.md §1.2) as the daemon keeps it. `content` is
+/// inside the digest ([`exec_profile_digest_ext`]); `meta` (handle, adapter kind, icon) is
+/// display and routing only.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AgentEntry {
+    pub content: ExecAgentContent,
+    pub meta: ExecAgentRecord,
+}
+
+/// The execution profiles with their agent part: the `bridge-rooms` registry (spec, state,
+/// labels) and, by profile ID, what it does not hold. **Every digest the daemon shows, binds or
+/// compares comes from here** ([`ExecProfileView::digest`], [`Self::current_digest`]): the
+/// extended digest over the spec and the agent content. For a profile with the default content
+/// it is exactly the plain digest, so profiles stored before the AI group keep their digest.
+#[derive(Debug, Clone, Default)]
+pub struct ExecRegistry {
+    inner: ExecProfileRegistry,
+    /// One entry for every profile of `inner`.
+    agents: BTreeMap<String, AgentEntry>,
+}
+
+/// One profile of an [`ExecRegistry`], with its agent part and its extended digest. The same
+/// reading methods as `bridge_rooms::exec_profile::ExecProfile`, with references that live as
+/// long as the registry.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecProfileView<'a> {
+    profile: &'a ExecProfile,
+    agent: &'a AgentEntry,
+    digest: [u8; 32],
+}
+
+impl<'a> ExecProfileView<'a> {
+    /// The `bridge-rooms` profile. **Its own `digest()` is the plain one**: use [`Self::digest`].
+    pub fn profile(&self) -> &'a ExecProfile {
+        self.profile
+    }
+    pub fn id(&self) -> &'a str {
+        self.profile.id()
+    }
+    pub fn spec(&self) -> &'a ExecProfileSpec {
+        self.profile.spec()
+    }
+    pub fn class(&self) -> ExecClass {
+        self.profile.class()
+    }
+    pub fn is_shell(&self) -> bool {
+        self.profile.is_shell()
+    }
+    pub fn partial_check(&self) -> bool {
+        self.profile.partial_check()
+    }
+    /// The extended digest: spec and agent content ([`exec_profile_digest_ext`]).
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+    pub fn state(&self) -> &'a ExecProfileState {
+        self.profile.state()
+    }
+    pub fn cwd_labels(&self) -> &'a [String] {
+        self.profile.cwd_labels()
+    }
+    pub fn cwd_label(&self, index: usize) -> Option<&'a str> {
+        self.profile.cwd_label(index)
+    }
+    /// `cwdPolicy`, `model`, `modelArgs`, `mcp`: inside the digest.
+    pub fn content(&self) -> &'a ExecAgentContent {
+        &self.agent.content
+    }
+    /// The MCP permission (inside the digest); `None`: off. Whether it is **in effect** also
+    /// depends on the state: see `rooms::ai::mcp_profiles` (only an approved profile).
+    pub fn mcp(&self) -> Option<McpAccess> {
+        self.agent.content.mcp
+    }
+    /// Handle, adapter kind and icon: outside the digest.
+    pub fn agent(&self) -> &'a ExecAgentRecord {
+        &self.agent.meta
+    }
+    fn agent_entry(&self) -> &'a AgentEntry {
+        self.agent
+    }
+}
+
+/// The argv that a (new) start of `p` passes to its executable, after the executable itself: the
+/// profile's `args`, then the agent's `modelArgs` template with the model put in
+/// ([`effective_argv`]). Pure: reads nothing else.
+///
+/// **For G7:** the AI rooms' launch plan must build the argv with this (or
+/// [`launch_argv_of`]) instead of the spec's `args` alone, so that what runs is what the digest
+/// bound. `None`: no argv may be built (a model is set and the base args contain `--`, or the
+/// content breaks the model rules): the start is refused, never run without the model.
+pub fn launch_argv(p: &ExecProfileView<'_>) -> Option<Vec<String>> {
+    effective_argv(&p.spec().args, p.content()).ok()
+}
+
+/// [`launch_argv`] from a spec and its agent content (what a start copies out of the registry).
+/// `resume`: the `resumeArgs` instead of `args`; `None` for a profile without them, exactly like
+/// `rooms::ai::launch::argv`, and `None` when [`effective_argv`] refuses.
+pub fn launch_argv_of(
+    spec: &ExecProfileSpec,
+    content: &ExecAgentContent,
+    resume: bool,
+) -> Option<Vec<String>> {
+    let base = if resume {
+        spec.resume_args.as_deref()?
+    } else {
+        spec.args.as_slice()
+    };
+    effective_argv(base, content).ok()
+}
+
+impl ExecRegistry {
+    /// `None` for a profile without its agent part, or whose content breaks a rule: then it is
+    /// not shown or used (fail closed). Neither happens for what [`ExecBook`] built.
+    fn view<'a>(&'a self, p: &'a ExecProfile) -> Option<ExecProfileView<'a>> {
+        let agent = self.agents.get(p.id())?;
+        let digest = exec_profile_digest_ext(p.id(), p.spec(), &agent.content).ok()?;
+        Some(ExecProfileView {
+            profile: p,
+            agent,
+            digest,
+        })
+    }
+
+    /// Any profile, in any state (PC listing).
+    pub fn get(&self, id: &str) -> Option<ExecProfileView<'_>> {
+        self.view(self.inner.get(id)?)
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.inner.contains(id)
+    }
+
+    /// A profile that may start a process (`approved`); see
+    /// `bridge_rooms::exec_profile::ExecProfileRegistry::startable`.
+    pub fn startable(&self, id: &str) -> Result<ExecProfileView<'_>, RoomError> {
+        let p = self.inner.startable(id)?;
+        self.view(p).ok_or(RoomError::ProfileNotFound)
+    }
+
+    /// The extended digest of an approved profile; `None` when missing, disabled or needing
+    /// reapproval, so every challenge bound to it is stale.
+    pub fn current_digest(&self, id: &str) -> Option<[u8; 32]> {
+        self.startable(id).ok().map(|p| p.digest())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = ExecProfileView<'_>> {
+        self.inner.iter().filter_map(|p| self.view(p))
+    }
+
+    /// The bare `bridge-rooms` registry. **Its digests are the plain ones**: never show, bind or
+    /// compare them.
+    pub fn inner(&self) -> &ExecProfileRegistry {
+        &self.inner
+    }
+}
+
+/// The approval challenges bind the extended digest.
+impl bridge_rooms::challenge::ProfileDigests for ExecRegistry {
+    fn current_digest(&self, profile_id: &str) -> Option<[u8; 32]> {
+        ExecRegistry::current_digest(self, profile_id)
+    }
+}
+
 // ------------------------------------------------------------------------------------ book
 
 /// The execution profiles in memory. Behind the rooms mutex (`RoomsState::exec`).
 #[derive(Debug, Default)]
 pub struct ExecBook {
-    registry: ExecProfileRegistry,
+    registry: ExecRegistry,
     /// The records as on disk, of the profiles in the registry: a write expects their digest.
     records: ExecProfiles,
     /// Stored profiles that did not load: never used, and their IDs are never given again.
@@ -733,13 +1043,19 @@ impl ExecBook {
         let mut book = Self::default();
         for (id, mut r) in records {
             let restored = spec_of(&r).and_then(|(spec, state)| {
-                let state = if exec_profile_digest(&id, &spec) == Ok(r.digest) {
+                let agent = agent_of(&r)?;
+                // The extended digest: the agent content is inside it (the plain one for the
+                // default content).
+                let state = if exec_profile_digest_ext(&id, &spec, &agent.content) == Ok(r.digest)
+                {
                     state
                 } else {
                     tracing::error!(profile = %id, "a stored execution profile does not match its digest; it needs the PC's approval again");
                     with_reason(state, ReapprovalReason::StoredDigestMismatch)
                 };
-                book.registry.restore(&id, spec, state, id_in_use)
+                book.registry.inner.restore(&id, spec, state, id_in_use)?;
+                book.registry.agents.insert(id.clone(), agent);
+                Ok(())
             });
             // Display only: labels that no longer pass the rule are dropped (logged), never the
             // profile; the record in memory drops them too, so that what is kept, shown and
@@ -750,6 +1066,7 @@ impl ExecBook {
                 && !r.cwd_labels.is_empty()
                 && book
                     .registry
+                    .inner
                     .set_cwd_labels(&id, r.cwd_labels.clone())
                     .is_err()
             {
@@ -769,8 +1086,32 @@ impl ExecBook {
         book
     }
 
-    pub fn registry(&self) -> &ExecProfileRegistry {
+    /// The profiles with their extended digests (see [`ExecRegistry`]).
+    pub fn registry(&self) -> &ExecRegistry {
         &self.registry
+    }
+
+    /// The phone's `exec.profile.list.result` (S6b) with the **extended** digests: built from
+    /// the bare registry by `bridge-rooms`, then each `profileDigest` replaced by the one the
+    /// challenges bind. A profile whose digest can't be made is left out (fail closed).
+    pub(crate) fn phone_list(
+        &self,
+        with_digest: bool,
+    ) -> bridge_rooms::wire::ExecProfileListResult {
+        let mut list = bridge_rooms::wire::ExecProfileListResult::from_registry(
+            &self.registry.inner,
+            with_digest,
+        );
+        list.items.retain_mut(|item| {
+            let Some(p) = self.registry.get(&item.profile_id) else {
+                return false;
+            };
+            if item.profile_digest.is_some() {
+                item.profile_digest = Some(bridge_rooms::challenge::text_digest_hex(&p.digest()));
+            }
+            true
+        });
+        list
     }
 
     /// Stored profiles that did not load at the start.
@@ -790,7 +1131,7 @@ impl ExecBook {
         self.registry.contains(id) || self.records.contains_key(id) || self.omitted.contains(id)
     }
 
-    fn active(&self, id: &str) -> Result<&ExecProfile, ChangeError> {
+    fn active(&self, id: &str) -> Result<ExecProfileView<'_>, ChangeError> {
         self.registry
             .get(id)
             .filter(|p| *p.state() != ExecProfileState::Disabled)
@@ -829,8 +1170,16 @@ impl ExecBook {
                 let spec = spec.ok_or(ChangeError::Internal)?;
                 if spec.class == ExecClass::Shell {
                     let word = EXEC_SHELL_WORD;
-                    let review =
-                        review_digest(ReviewAction::Create, None, None, &spec, &[], &[], word)?;
+                    let review = review_digest(
+                        ReviewAction::Create,
+                        None,
+                        None,
+                        &spec,
+                        &ExecAgentContent::default(),
+                        &[],
+                        &[],
+                        word,
+                    )?;
                     if !confirmed(word, &review) {
                         return Ok(ExecPlan::Review(Box::new(ExecReview {
                             action: ReviewAction::Create,
@@ -839,6 +1188,7 @@ impl ExecBook {
                             old: None,
                             loosenings: vec![],
                             reasons: vec![],
+                            agent: None,
                             word,
                             review,
                         })));
@@ -846,9 +1196,12 @@ impl ExecBook {
                 }
                 let class = spec.class;
                 let id = next
+                    .inner
                     .create(spec, |id| id_in_use(id) || self.known(id))
                     .map_err(room_error)?;
-                let record = record_of(next.get(&id).ok_or(ChangeError::Internal)?);
+                // A new profile has the default agent part (no handle, generic, `choices`).
+                next.agents.insert(id.clone(), AgentEntry::default());
+                let record = record_with(&next.get(&id).ok_or(ChangeError::Internal)?);
                 Ok(ExecPlan::Write(Box::new(ExecWrite {
                     op: StoreOp::Create(record.clone()),
                     note: note(
@@ -889,6 +1242,8 @@ impl ExecBook {
                         Some(id),
                         Some(old.digest()),
                         &spec,
+                        // The agent content stays as it is (`execProfileModelSet` changes it).
+                        old.content(),
                         &loosenings,
                         &reasons,
                         word,
@@ -902,6 +1257,7 @@ impl ExecBook {
                             old: Some((o.canonical_path.clone(), o.file_sha256)),
                             loosenings,
                             reasons,
+                            agent: None,
                             word,
                             review,
                         })));
@@ -909,10 +1265,12 @@ impl ExecBook {
                 }
                 let expected = self.stored_digest(id)?;
                 let (event, detail) = if reapprove {
-                    next.reapprove(id, spec).map_err(room_error)?;
+                    next.inner.reapprove(id, spec).map_err(room_error)?;
                     (AuditEvent::ExecProfileApproved, format!("profile={id}"))
                 } else {
-                    next.update(id, spec, &loosenings).map_err(room_error)?;
+                    next.inner
+                        .update(id, spec, &loosenings)
+                        .map_err(room_error)?;
                     let mut detail = format!("profile={id}");
                     for l in &loosenings {
                         detail.push_str(" loosening=");
@@ -920,7 +1278,7 @@ impl ExecBook {
                     }
                     (AuditEvent::ExecProfileUpdated, detail)
                 };
-                let record = record_of(next.get(id).ok_or(ChangeError::Internal)?);
+                let record = record_with(&next.get(id).ok_or(ChangeError::Internal)?);
                 Ok(ExecPlan::Write(Box::new(ExecWrite {
                     op: StoreOp::Update {
                         expected,
@@ -941,7 +1299,7 @@ impl ExecBook {
             Kind::Disable(id) => {
                 self.active(id)?;
                 let expected = self.stored_digest(id)?;
-                next.disable(id).map_err(room_error)?;
+                next.inner.disable(id).map_err(room_error)?;
                 let record = ExecProfileRecord {
                     state: ExecStateRecord::Disabled,
                     reapproval_reasons: vec![],
@@ -969,7 +1327,8 @@ impl ExecBook {
                     return Err(ChangeError::NotFound);
                 }
                 let expected = self.stored_digest(id)?;
-                next.set_cwd_labels(id, labels.clone())
+                next.inner
+                    .set_cwd_labels(id, labels.clone())
                     .map_err(room_error)?;
                 let p = next.get(id).ok_or(ChangeError::Internal)?;
                 let count = p.cwd_labels().iter().filter(|l| !l.is_empty()).count();
@@ -997,6 +1356,132 @@ impl ExecBook {
                     content: false,
                 })))
             }
+            Kind::Content(id, content, seen) => {
+                // `cwdPolicy`, `model`, `modelArgs`, `mcp` (ai-talk-group.md §1.2): inside the
+                // digest, so the profile gets a new one. Only narrowing needs no word: the same
+                // model and template, the policy kept or back to `choices`, and MCP kept or
+                // lowered (rw → ro → off). Anything else (a model change, `root`, MCP switched
+                // on, rw allowed) needs the word, like a loosening update.
+                let old = self.active(id)?;
+                if old.digest() != *seen {
+                    return Err(ChangeError::NotFound);
+                }
+                check_agent_content(content).map_err(room_error)?;
+                let before = old.content().clone();
+                let tightening = *content == before
+                    || ((content.cwd_policy == CwdPolicy::Choices
+                        || content.cwd_policy == before.cwd_policy)
+                        && content.model == before.model
+                        && content.model_args == before.model_args
+                        && mcp_level(content.mcp) <= mcp_level(before.mcp));
+                if !tightening {
+                    let word = EXEC_REAPPROVE_WORD;
+                    let reasons = match old.state() {
+                        ExecProfileState::NeedsReapproval(r) => r.clone(),
+                        _ => vec![],
+                    };
+                    let review = agent_review_digest(&review_digest(
+                        ReviewAction::Update,
+                        Some(id),
+                        Some(old.digest()),
+                        old.spec(),
+                        content,
+                        &[],
+                        &reasons,
+                        word,
+                    )?);
+                    if !confirmed(word, &review) {
+                        let o = old.spec();
+                        return Ok(ExecPlan::Review(Box::new(ExecReview {
+                            action: ReviewAction::Update,
+                            profile_id: Some(id.clone()),
+                            spec: o.clone(),
+                            old: Some((o.canonical_path.clone(), o.file_sha256)),
+                            loosenings: vec![],
+                            reasons,
+                            agent: Some(AgentChange {
+                                old: before,
+                                new: content.clone(),
+                            }),
+                            word,
+                            review,
+                        })));
+                    }
+                }
+                let expected = self.stored_digest(id)?;
+                let changed = *content != before;
+                next.agents
+                    .get_mut(id)
+                    .ok_or(ChangeError::Internal)?
+                    .content = content.clone();
+                let record = record_with(&next.get(id).ok_or(ChangeError::Internal)?);
+                // Never the model name or the template: whether there is one, the policy, and
+                // the MCP permission.
+                let detail = format!(
+                    "profile={id} cwdPolicy={} model={} mcp={}",
+                    content.cwd_policy.as_str(),
+                    if content.model.is_some() {
+                        "set"
+                    } else {
+                        "none"
+                    },
+                    ["off", "ro", "rw"][usize::from(mcp_level(content.mcp))],
+                );
+                Ok(ExecPlan::Write(Box::new(ExecWrite {
+                    op: StoreOp::Update {
+                        expected,
+                        record: record.clone(),
+                    },
+                    note: note(AuditEvent::ExecProfileUpdated, detail),
+                    tightening,
+                    outcome: ExecOutcome::ContentSet(id.clone()),
+                    registry: next,
+                    record,
+                    // A new digest: the challenges become stale and the AI sessions end.
+                    content: changed,
+                })))
+            }
+            Kind::Agent(id, _, seen) | Kind::Icon(id, _, seen) => {
+                // Handle, adapter kind, icon: outside the digest. No word, no new approval.
+                let old = self.active(id)?;
+                if old.digest() != *seen {
+                    return Err(ChangeError::NotFound);
+                }
+                let meta = match &change.kind {
+                    Kind::Icon(_, icon, _) => ExecAgentRecord {
+                        icon: icon.clone(),
+                        ..old.agent().clone()
+                    },
+                    Kind::Agent(_, meta, _) => meta.clone(),
+                    _ => return Err(ChangeError::Internal),
+                };
+                let meta = &meta;
+                let expected = self.stored_digest(id)?;
+                next.agents.get_mut(id).ok_or(ChangeError::Internal)?.meta = meta.clone();
+                let record = record_with(&next.get(id).ok_or(ChangeError::Internal)?);
+                // Whether the handle is set (never the handle), the kind, and the icon by its
+                // preset ID or hash prefix (never a path).
+                let detail = format!(
+                    "profile={id} agent handle={} kind={} icon={}",
+                    if meta.handle.is_some() { "set" } else { "none" },
+                    meta.adapter_kind,
+                    audit_icon(meta.icon.as_deref()),
+                );
+                Ok(ExecPlan::Write(Box::new(ExecWrite {
+                    op: StoreOp::Agent {
+                        id: id.clone(),
+                        expected,
+                        agent: meta.clone(),
+                    },
+                    note: note(AuditEvent::ExecProfileUpdated, detail),
+                    // Not a tightening: refused during the emergency lock.
+                    tightening: false,
+                    outcome: ExecOutcome::AgentSet(id.clone()),
+                    registry: next,
+                    record,
+                    content: false,
+                })))
+            }
         }
     }
 
@@ -1016,8 +1501,11 @@ impl ExecBook {
         reasons: &[ReapprovalReason],
     ) -> Option<([u8; 32], ExecStateRecord, Vec<String>)> {
         let expected = self.records.get(id)?.digest;
-        self.registry.mark_needs_reapproval(id, reasons).ok()?;
-        let (state, reasons) = state_record(self.registry.get(id)?.state());
+        self.registry
+            .inner
+            .mark_needs_reapproval(id, reasons)
+            .ok()?;
+        let (state, reasons) = state_record(self.registry.inner.get(id)?.state());
         if let Some(r) = self.records.get_mut(id) {
             r.state = state;
             r.reapproval_reasons = reasons.clone();
@@ -1096,7 +1584,9 @@ mod tests {
         let (book, id) = book_with(spec());
         let p = book.registry().get(&id).unwrap();
         assert_eq!(*p.state(), ExecProfileState::Approved);
-        let mut r = record_of(p);
+        let mut r = record_with(&p);
+        // The default agent part: the plain digest, as stored before the AI group.
+        assert_eq!(r, record_of(p.profile()));
         assert_eq!(spec_of(&r).unwrap().0, *p.spec());
         r.digest = [9; 32];
         let book = ExecBook::load(ExecProfiles::from([(id.clone(), r.clone())]), &|_| false);
@@ -1538,5 +2028,414 @@ mod tests {
                 "{ok:?}"
             );
         }
+    }
+
+    fn with_model(model: &str) -> ExecAgentContent {
+        ExecAgentContent {
+            cwd_policy: CwdPolicy::Root,
+            model: Some(model.to_owned()),
+            model_args: Some(vec!["--model".into(), "{model}".into()]),
+            mcp: None,
+        }
+    }
+
+    /// G5: a stored profile with agent content loads with the **extended** digest (not as a
+    /// mismatch), the record round-trips with it, and every digest the daemon shows, binds or
+    /// compares is that one.
+    #[test]
+    fn stored_agent_content_loads_with_the_extended_digest() {
+        let (book, id) = book_with(spec());
+        let mut r = book.records[&id].clone();
+        let content = with_model("m-1");
+        r.cwd_policy = "root".into();
+        r.model = content.model.clone();
+        r.model_args = content.model_args.clone();
+        r.handle = Some("coder".into());
+        r.adapter_kind = "claude".into();
+        r.icon = Some("preset:claude".into());
+        let ext = exec_profile_digest_ext(&id, &spec_of(&r).unwrap().0, &content).unwrap();
+        assert_ne!(ext, r.digest, "the agent content is inside the digest");
+        r.digest = ext;
+        let book = ExecBook::load(ExecProfiles::from([(id.clone(), r.clone())]), &|_| false);
+        let p = book.registry().get(&id).unwrap();
+        assert_eq!(*p.state(), ExecProfileState::Approved);
+        assert_eq!((p.digest(), p.content()), (ext, &content));
+        assert_eq!(p.agent().handle.as_deref(), Some("coder"));
+        assert_eq!(record_with(&p), r);
+        assert_eq!(book.registry().current_digest(&id), Some(ext));
+        assert_eq!(
+            bridge_rooms::challenge::ProfileDigests::current_digest(book.registry(), &id),
+            Some(ext)
+        );
+        // The bare registry's digest is the plain one: never shown.
+        assert_ne!(p.profile().digest(), ext);
+        // The phone's list carries the extended one.
+        let list = book.phone_list(true);
+        assert_eq!(
+            list.items[0].profile_digest.as_deref(),
+            Some(bridge_rooms::challenge::text_digest_hex(&ext).as_str())
+        );
+        assert_eq!(book.phone_list(false).items[0].profile_digest, None);
+        // The plain digest stored for that content is a mismatch: it needs the PC again.
+        r.digest = p.profile().digest();
+        let book = ExecBook::load(ExecProfiles::from([(id.clone(), r.clone())]), &|_| false);
+        assert_eq!(
+            *book.registry().get(&id).unwrap().state(),
+            ExecProfileState::NeedsReapproval(vec![ReapprovalReason::StoredDigestMismatch])
+        );
+        // Content that breaks a rule (a model without a template) does not load at all.
+        r.model_args = None;
+        let book = ExecBook::load(ExecProfiles::from([(id.clone(), r)]), &|_| false);
+        assert_eq!(book.omitted(), 1);
+    }
+
+    /// G5: a change of `model` or `cwdPolicy` is reviewed with the word, gives a new digest and
+    /// ends the sessions; going back from `root` to `choices` narrows (no word); a handle or
+    /// icon change keeps the digest and ends nothing.
+    #[test]
+    fn model_and_cwd_policy_change_the_digest_and_handle_and_icon_do_not() {
+        let (book, id) = book_with(spec());
+        let seen = book.registry().get(&id).unwrap().digest();
+        // A stale digest is refused before anything else.
+        let stale = ExecChange::content(id.clone(), with_model("m-1"), [9; 32], None);
+        assert_eq!(
+            book.plan(&stale, &|_| false).err(),
+            Some(ChangeError::NotFound)
+        );
+        // A model without its template breaks the rule.
+        let broken = ExecAgentContent {
+            model_args: None,
+            ..with_model("m-1")
+        };
+        let c = ExecChange::content(id.clone(), broken, seen, None);
+        assert_eq!(
+            book.plan(&c, &|_| false).err(),
+            Some(ChangeError::InvalidProfile)
+        );
+        // Loosening: reviewed first, with what changes; nothing written.
+        let c = ExecChange::content(id.clone(), with_model("m-1"), seen, None);
+        let r = review(book.plan(&c, &|_| false).unwrap());
+        assert_eq!(r.word, EXEC_REAPPROVE_WORD);
+        let shown = r.agent.clone().unwrap();
+        assert_eq!(
+            (shown.old, shown.new),
+            (ExecAgentContent::default(), with_model("m-1"))
+        );
+        // The update review of the same profile never confirms it (another domain).
+        let wrong = ExecChange::content(
+            id.clone(),
+            with_model("m-1"),
+            seen,
+            Some(ExecConfirm {
+                word: EXEC_REAPPROVE_WORD.into(),
+                review: [0; 32],
+            }),
+        );
+        assert!(matches!(
+            book.plan(&wrong, &|_| false),
+            Ok(ExecPlan::Review(_))
+        ));
+        let confirmed = ExecChange::content(
+            id.clone(),
+            with_model("m-1"),
+            seen,
+            Some(ExecConfirm {
+                word: r.word.into(),
+                review: r.review,
+            }),
+        );
+        let w = write(book.plan(&confirmed, &|_| false).unwrap());
+        assert!(w.changes_content() && !w.tightening);
+        assert_eq!(w.outcome, ExecOutcome::ContentSet(id.clone()));
+        // Never the model name in the audit entry.
+        assert!(!w.note.detail.as_deref().unwrap().contains("m-1"));
+        let mut book = book;
+        book.apply(w);
+        let p = book.registry().get(&id).unwrap();
+        let new = p.digest();
+        assert_ne!(new, seen);
+        assert_eq!(book.records[&id].digest, new);
+        assert_eq!(book.records[&id].model.as_deref(), Some("m-1"));
+        // Another model is another digest and another review.
+        let c = ExecChange::content(id.clone(), with_model("m-2"), new, None);
+        let r2 = review(book.plan(&c, &|_| false).unwrap());
+        assert_ne!(r2.review, r.review);
+        // `choices` with the same model: narrowing, written at once.
+        let back = ExecAgentContent {
+            cwd_policy: CwdPolicy::Choices,
+            ..with_model("m-1")
+        };
+        let w = write(
+            book.plan(&ExecChange::content(id.clone(), back, new, None), &|_| {
+                false
+            })
+            .unwrap(),
+        );
+        assert!(w.tightening && w.changes_content());
+        book.apply(w);
+        let narrowed = book.registry().get(&id).unwrap().digest();
+        assert_ne!(narrowed, new);
+
+        // Handle and icon: same digest, no word, nothing ends.
+        let meta = ExecAgentRecord {
+            handle: Some("coder".into()),
+            adapter_kind: "codex".into(),
+            icon: Some("preset:3".into()),
+        };
+        let w = write(
+            book.plan(
+                &ExecChange::agent(id.clone(), meta.clone(), narrowed),
+                &|_| false,
+            )
+            .unwrap(),
+        );
+        assert!(!w.changes_content() && !w.tightening);
+        assert_eq!(w.outcome, ExecOutcome::AgentSet(id.clone()));
+        assert!(matches!(&w.op, StoreOp::Agent { agent, .. } if *agent == meta));
+        assert!(!w.note.detail.as_deref().unwrap().contains("coder"));
+        book.apply(w);
+        let p = book.registry().get(&id).unwrap();
+        assert_eq!(p.digest(), narrowed);
+        assert_eq!(p.agent(), &meta);
+        assert_eq!(book.records[&id].digest, narrowed);
+        // A stale digest is refused for the metadata too.
+        assert_eq!(
+            book.plan(&ExecChange::agent(id.clone(), meta, new), &|_| false)
+                .err(),
+            Some(ChangeError::NotFound)
+        );
+    }
+
+    /// The MCP permission is agent content: switching it on, or allowing rw (also from ro), is
+    /// reviewed with the word and gives a new digest; lowering it (rw → ro → off) narrows and is
+    /// written at once; `rw` without `on` is refused; the record and a reload carry it.
+    #[test]
+    fn mcp_changes_are_reviewed_unless_they_narrow() {
+        let (book, id) = book_with(spec());
+        let mut book = book;
+        let content = |mcp| ExecAgentContent {
+            mcp,
+            ..ExecAgentContent::default()
+        };
+        let confirm_of = |book: &ExecBook, c: &ExecAgentContent, seen| {
+            let r = review(
+                book.plan(
+                    &ExecChange::content(id.clone(), c.clone(), seen, None),
+                    &|_| false,
+                )
+                .unwrap(),
+            );
+            assert_eq!(r.word, EXEC_REAPPROVE_WORD);
+            let shown = r.agent.clone().unwrap();
+            assert_eq!(shown.new, *c);
+            ExecChange::content(
+                id.clone(),
+                c.clone(),
+                seen,
+                Some(ExecConfirm {
+                    word: r.word.into(),
+                    review: r.review,
+                }),
+            )
+        };
+        let plain = book.registry().get(&id).unwrap().digest();
+        // rw without on: refused, nothing reviewed.
+        let bad = content(Some(McpAccess {
+            on: false,
+            rw: true,
+        }));
+        assert_eq!(
+            book.plan(&ExecChange::content(id.clone(), bad, plain, None), &|_| {
+                false
+            })
+            .err(),
+            Some(ChangeError::InvalidProfile)
+        );
+        // Off → ro: the word.
+        let ro = content(Some(McpAccess::RO));
+        let w = write(
+            book.plan(&confirm_of(&book, &ro, plain), &|_| false)
+                .unwrap(),
+        );
+        assert!(w.changes_content() && !w.tightening);
+        assert_eq!(
+            w.record.mcp,
+            Some(McpAccessRecord {
+                on: true,
+                rw: false
+            })
+        );
+        assert!(w.note.detail.as_deref().unwrap().ends_with("mcp=ro"));
+        book.apply(w);
+        let d_ro = book.registry().get(&id).unwrap().digest();
+        assert_ne!(d_ro, plain);
+        assert_eq!(book.registry().get(&id).unwrap().mcp(), Some(McpAccess::RO));
+        // Ro → rw: the word again (a reapproval, like a model change).
+        let rw = content(Some(McpAccess::RW));
+        let w = write(
+            book.plan(&confirm_of(&book, &rw, d_ro), &|_| false)
+                .unwrap(),
+        );
+        assert!(w.changes_content() && !w.tightening);
+        book.apply(w);
+        let d_rw = book.registry().get(&id).unwrap().digest();
+        assert!(d_rw != d_ro && d_rw != plain);
+        // A reload of the stored record keeps it, approved, with the same digest.
+        let again = ExecBook::load(book.records.clone(), &|_| false);
+        let p = again.registry().get(&id).unwrap();
+        assert_eq!((p.mcp(), p.digest()), (Some(McpAccess::RW), d_rw));
+        assert_eq!(*p.state(), ExecProfileState::Approved);
+        // Rw → ro → off: narrowing, written at once without the word.
+        for (lower, level) in [(ro.clone(), "ro"), (content(None), "off")] {
+            let seen = book.registry().get(&id).unwrap().digest();
+            let w = write(
+                book.plan(&ExecChange::content(id.clone(), lower, seen, None), &|_| {
+                    false
+                })
+                .unwrap(),
+            );
+            assert!(w.tightening && w.changes_content(), "{level}");
+            assert!(
+                w.note
+                    .detail
+                    .as_deref()
+                    .unwrap()
+                    .ends_with(&format!("mcp={level}"))
+            );
+            book.apply(w);
+        }
+        // Off again: the plain digest, and the record has no `mcp`.
+        assert_eq!(book.registry().get(&id).unwrap().digest(), plain);
+        assert_eq!(book.records[&id].mcp, None);
+    }
+
+    /// G5: an update or reapproval of a profile with agent content keeps the content, and its
+    /// review and stored digest are the extended ones.
+    #[test]
+    fn an_update_keeps_the_agent_content() {
+        let (book, id) = book_with(spec());
+        let seen = book.registry().get(&id).unwrap().digest();
+        let c = ExecChange::content(id.clone(), with_model("m-1"), seen, None);
+        let r = review(book.plan(&c, &|_| false).unwrap());
+        let c = ExecChange::content(
+            id.clone(),
+            with_model("m-1"),
+            seen,
+            Some(ExecConfirm {
+                word: r.word.into(),
+                review: r.review,
+            }),
+        );
+        let mut book = book;
+        let w = write(book.plan(&c, &|_| false).unwrap());
+        book.apply(w);
+        // Narrow the spec: drop the second folder.
+        let mut narrow = spec();
+        narrow.cwd_choices.truncate(1);
+        let w = write(
+            book.plan(
+                &change(Kind::Update(id.clone()), Some(narrow), None),
+                &|_| false,
+            )
+            .unwrap(),
+        );
+        assert!(w.tightening);
+        assert_eq!(w.record.model.as_deref(), Some("m-1"));
+        assert_eq!(w.record.cwd_policy, "root");
+        book.apply(w);
+        let p = book.registry().get(&id).unwrap();
+        assert_eq!(p.content(), &with_model("m-1"));
+        assert_eq!(
+            book.records[&id].digest,
+            exec_profile_digest_ext(&id, p.spec(), &with_model("m-1")).unwrap()
+        );
+    }
+
+    /// G5: the launch argv is the base argv, then the model template with the model put in.
+    #[test]
+    fn the_launch_argv_appends_the_model_template() {
+        let mut s = spec();
+        s.args = vec!["--a".into()];
+        assert_eq!(
+            launch_argv_of(&s, &ExecAgentContent::default(), false),
+            Some(vec!["--a".to_owned()])
+        );
+        assert_eq!(
+            launch_argv_of(&s, &with_model("m-1"), false),
+            Some(vec!["--a".to_owned(), "--model".into(), "m-1".into()])
+        );
+        // No resume arguments: no resume, as before.
+        assert_eq!(launch_argv_of(&s, &with_model("m-1"), true), None);
+        s.resume_args = Some(vec!["--resume".into()]);
+        assert_eq!(
+            launch_argv_of(&s, &with_model("m-1"), true),
+            Some(vec!["--resume".to_owned(), "--model".into(), "m-1".into()])
+        );
+        // B4: a `--` in the base args with a model set: refused, never run without the model.
+        s.args = vec!["--a".into(), "--".into(), "x".into()];
+        assert_eq!(launch_argv_of(&s, &with_model("m-1"), false), None);
+        assert_eq!(
+            launch_argv_of(&s, &ExecAgentContent::default(), false),
+            Some(vec!["--a".to_owned(), "--".into(), "x".into()])
+        );
+        s.args = vec!["--a".into()];
+        let (book, id) = book_with(s);
+        let p = book.registry().get(&id).unwrap();
+        assert_eq!(launch_argv(&p), Some(vec!["--a".to_owned()]));
+    }
+
+    /// B9: an icon change merges only the icon into the metadata as it is when planned, so a
+    /// handle or kind set in between is kept; the audit has the icon's hash prefix, no path.
+    #[test]
+    fn an_icon_change_keeps_a_concurrent_agent_change() {
+        let (book, id) = book_with(spec());
+        let seen = book.registry().get(&id).unwrap().digest();
+        let mut book = book;
+        // The icon change was prepared first, the handle change lands first.
+        let hash = "ab".repeat(32);
+        let icon = format!("{}{hash}", bridge_storage::ai_group::ICON_CUSTOM);
+        let icon_change = ExecChange::icon(id.clone(), Some(icon.clone()), seen);
+        let meta = ExecAgentRecord {
+            handle: Some("coder".into()),
+            adapter_kind: "codex".into(),
+            icon: None,
+        };
+        let w = write(
+            book.plan(&ExecChange::agent(id.clone(), meta, seen), &|_| false)
+                .unwrap(),
+        );
+        book.apply(w);
+        let w = write(book.plan(&icon_change, &|_| false).unwrap());
+        let detail = w.note.detail.clone().unwrap();
+        assert!(
+            detail.contains(&format!("icon=custom:{}", &hash[..12])),
+            "{detail}"
+        );
+        assert!(!detail.contains(&hash), "{detail}");
+        assert!(!detail.contains("coder"), "{detail}");
+        book.apply(w);
+        let p = book.registry().get(&id).unwrap();
+        assert_eq!(p.agent().handle.as_deref(), Some("coder"));
+        assert_eq!(p.agent().adapter_kind, "codex");
+        assert_eq!(p.agent().icon.as_deref(), Some(icon.as_str()));
+        assert_eq!(p.digest(), seen);
+        // Clearing keeps them too.
+        let w = write(
+            book.plan(&ExecChange::icon(id.clone(), None, seen), &|_| false)
+                .unwrap(),
+        );
+        assert!(w.note.detail.as_deref().unwrap().ends_with("icon=none"));
+        book.apply(w);
+        let p = book.registry().get(&id).unwrap();
+        assert_eq!(p.agent().handle.as_deref(), Some("coder"));
+        assert_eq!(p.agent().icon, None);
+        // A stale digest is refused.
+        assert_eq!(
+            book.plan(&ExecChange::icon(id.clone(), None, [9; 32]), &|_| false)
+                .err(),
+            Some(ChangeError::NotFound)
+        );
+        assert_eq!(audit_icon(Some("preset:3")), "preset:3");
+        assert_eq!(audit_icon(Some(r"C:\x.png")), "other");
     }
 }

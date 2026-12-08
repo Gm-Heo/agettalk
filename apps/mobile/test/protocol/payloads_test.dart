@@ -100,12 +100,18 @@ void main() {
       );
     });
 
-    test('rejects unknown codes and fields', () {
-      expect(
-        () =>
-            ErrorPayload.fromPayload({'code': 'auth.whatever', 'message': ''}),
-        throwsProto(ProtocolErrorCodes.invalid),
-      );
+    test('an unknown well-formed code is kept (no close); malformed codes and unknown fields are rejected', () {
+      final e = ErrorPayload.fromPayload({'code': 'auth.whatever', 'message': ''});
+      expect(e.code, 'auth.whatever');
+      expect(e.isKnown, isFalse);
+      expect(ErrorPayload.fromPayload({'code': 'perm.denied', 'message': ''}).isKnown, isTrue);
+      for (final bad in ['', 'Perm.Denied', 'perm denied', 'perm.', '.perm', 'a' * 40]) {
+        expect(
+          () => ErrorPayload.fromPayload({'code': bad, 'message': ''}),
+          throwsProto(ProtocolErrorCodes.invalid),
+          reason: bad,
+        );
+      }
       expect(
         () => ErrorPayload.fromPayload({
           'code': 'perm.denied',

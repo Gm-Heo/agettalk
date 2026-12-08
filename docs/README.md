@@ -53,6 +53,8 @@ check the status line at the top of each file, and `security/SECURITY_TEST_RESUL
 | [design/admin-gui.md](design/admin-gui.md) | PC 관리 GUI(`agettalk-desktop`) 설계 |
 | [design/storage-rollback-and-acl.md](design/storage-rollback-and-acl.md) | 백업 복원 롤백 감지와 데이터 폴더 권한 |
 | [design/ssh-db-rooms-and-mobile.md](design/ssh-db-rooms-and-mobile.md) | SSH, DB 방과 모바일 연동 |
+| [design/ai-talk-group.md](design/ai-talk-group.md) | AI 단체방(lane, 라우팅, 순서, 한도) 설계 |
+| [design/ai-talk-orchestration.md](design/ai-talk-orchestration.md) | MCP, 위임, CLI 자동 등록, 스케줄러 설계(미구현, 기본 비활성) |
 | [design/mobile-approval-key-channel.md](design/mobile-approval-key-channel.md) | 모바일 승인 키 MethodChannel 계약 |
 | `design/shutdown-endings.json` | 종료 사유 문구 데이터 |
 

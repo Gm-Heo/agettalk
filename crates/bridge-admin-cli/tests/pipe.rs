@@ -90,6 +90,7 @@ fn snapshot(locked: bool) -> OkResult {
         server_name: "테스트 PC",
         service_addr: None,
         server_key_fingerprint: "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        server_cert: None,
         first_run: false,
         pairing: None,
         device_count: 0,

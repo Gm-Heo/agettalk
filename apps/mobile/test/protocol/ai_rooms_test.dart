@@ -190,6 +190,7 @@ final Map<String, (Map<String, Object?>, Set<String>, Set<String>)> valid = {
     {'sessionId'},
   ),
   'room.history_cleared': ({'v': 1, 'roomId': room}, {}, {}),
+  'history.clear.result': ({'v': 1, 'roomId': room}, {}, {}),
   'history.unavailable': (
     {'v': 1, 'roomId': room, 'code': 'history.unavailable'},
     {},
@@ -606,6 +607,57 @@ void main() {
         'duplicate': true,
       }) as AiMessageAccepted;
       expect(dup.duplicate, isTrue);
+    });
+
+    test('non-persisted frames: unknown well-formed values are kept, never a close', () {
+      // room.create.failed: 모르는 코드·단계.
+      final f = ai('room.create.failed', {
+        ...valid['room.create.failed']!.$1,
+        'stage': 'sandboxing',
+        'code': 'exec.sandbox_denied',
+      }) as AiCreateFailed;
+      expect(f.stage, 'sandboxing');
+      expect(f.code, 'exec.sandbox_denied');
+      // message.accepted{failed}: 모르는 이유.
+      final a = ai('message.accepted', {
+        ...valid['message.accepted']!.$1,
+        'reason': 'not_running',
+      }) as AiMessageAccepted;
+      expect(a.reason, 'not_running');
+      // room.activity: 모르는 값은 조용함이 아니다.
+      final act = ai('room.activity', {
+        ...valid['room.activity']!.$1,
+        'state': 'thinking',
+      }) as AiRoomActivity;
+      expect(act.quiet, isFalse);
+      // sync.snapshot: 모르는 history 값은 damaged(끊김 표시).
+      final snap = valid['sync.snapshot']!.$1;
+      final rooms = (snap['rooms']! as List).cast<Map<String, Object?>>();
+      final s = ai('sync.snapshot', {
+        ...snap,
+        'rooms': [
+          {...rooms.single, 'history': 'partial'},
+        ],
+      }) as AiSyncSnapshot;
+      expect(s.rooms.single.history, 'damaged');
+      // 형식이 틀린 값은 여전히 거부한다.
+      for (final (type, k, v) in const [
+        ('room.create.failed', 'stage', 'Bad Stage'),
+        ('room.create.failed', 'code', 'Not A Code'),
+        ('message.accepted', 'reason', 'Bad Reason'),
+        ('room.activity', 'state', ''),
+      ]) {
+        expect(
+          () => ai(type, {...valid[type]!.$1, k: v}),
+          throwsProto(ProtocolErrorCodes.invalid),
+          reason: '$type.$k',
+        );
+      }
+      // 영속 message.delivery 의 이유는 목록 그대로다.
+      expect(
+        () => ai('message.delivery', {...valid['message.delivery']!.$1, 'reason': 'not_running'}),
+        throwsProto(ProtocolErrorCodes.invalid),
+      );
     });
 
     test('stream.gap: interaction_limit form; SSH form unchanged', () {

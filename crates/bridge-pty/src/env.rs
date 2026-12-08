@@ -2,8 +2,81 @@
 //!
 //! The child gets nothing from the Bridge's own environment except this short list, plus what its
 //! profile declares. `AGETTALK_*` and every other name are never passed on.
+//!
+//! **The one exception** (design `ai-talk-orchestration.md` §7, PROTOCOL §13.4, SEC-MCP-08):
+//! [`McpEnv`], the Bridge-made `AGETTALK_MCP_URL` and `AGETTALK_MCP_TOKEN`. It never travels in
+//! a `(name, value)` list: the names are fixed here, the caller gives only the two values (checked
+//! for their exact shapes), and it reaches the spawn through its own field
+//! (`SpawnOptions::mcp_env`). A profile or anything else that puts an `AGETTALK_*` name in the
+//! environment list is still refused ([`is_internal`]).
 
 use std::ffi::{OsStr, OsString};
+
+/// The variable carrying the Bridge's MCP endpoint (only through [`McpEnv`]).
+pub const MCP_URL_NAME: &str = "AGETTALK_MCP_URL";
+/// The variable carrying a run token (only through [`McpEnv`]).
+pub const MCP_TOKEN_NAME: &str = "AGETTALK_MCP_TOKEN";
+
+/// The two Bridge-made MCP variables of one lane session. Not `Clone`, no `Display`; `Debug`
+/// shows neither value. Its values are set on the child only (never argv, never a file, never a
+/// log).
+pub struct McpEnv {
+    url: OsString,
+    token: OsString,
+}
+
+impl McpEnv {
+    /// `url` must be exactly `http://127.0.0.1:<port 1-65535>/mcp`; `token` exactly 43
+    /// base64url characters (32 bytes, no padding). Anything else is `None`, so this can carry
+    /// nothing but a loopback endpoint and a run token.
+    pub fn new(url: &str, token: &str) -> Option<Self> {
+        (is_mcp_url(url) && is_run_token(token)).then(|| Self {
+            url: OsString::from(url),
+            token: OsString::from(token),
+        })
+    }
+
+    /// The `(name, value)` pairs to set on the child, after its checked environment.
+    pub fn pairs(&self) -> [(&OsStr, &OsStr); 2] {
+        [
+            (OsStr::new(MCP_URL_NAME), self.url.as_os_str()),
+            (OsStr::new(MCP_TOKEN_NAME), self.token.as_os_str()),
+        ]
+    }
+
+    /// The token's bytes, for the session's output mask only (the reader replaces them before
+    /// any output leaves the session). Crate-private: nothing outside the PTY layer reads it.
+    pub(crate) fn token_bytes(&self) -> Option<Vec<u8>> {
+        self.token.to_str().map(|s| s.as_bytes().to_vec())
+    }
+}
+
+impl std::fmt::Debug for McpEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("McpEnv(<redacted>)")
+    }
+}
+
+fn is_mcp_url(url: &str) -> bool {
+    let Some(port) = url
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|r| r.strip_suffix("/mcp"))
+    else {
+        return false;
+    };
+    !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && !port.starts_with('0')
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
+}
+
+fn is_run_token(token: &str) -> bool {
+    token.len() == 43
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 /// Names copied from the Bridge's environment (Windows), when they are set there.
 pub const WINDOWS_NAMES: &[&str] = &[
@@ -96,5 +169,63 @@ mod tests {
         assert!(is_internal(OsStr::new("agettalk_x")));
         assert!(!is_internal(OsStr::new("AGETTALK")));
         assert!(!is_internal(OsStr::new("PATH")));
+    }
+
+    const TOKEN: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ0123-_x";
+
+    /// SEC-MCP-08: the exception carries exactly the two fixed names, only a loopback MCP URL
+    /// and a run-token shape, and shows no value in `Debug`. Both names are still internal, so a
+    /// `(name, value)` list (a profile) can never carry them.
+    #[test]
+    fn sec_mcp_08_env_exception_only() {
+        assert_eq!(TOKEN.len(), 43);
+        let m = McpEnv::new("http://127.0.0.1:47123/mcp", TOKEN).unwrap();
+        let p = m.pairs();
+        assert_eq!(
+            p[0],
+            (
+                OsStr::new(MCP_URL_NAME),
+                OsStr::new("http://127.0.0.1:47123/mcp")
+            )
+        );
+        assert_eq!(p[1], (OsStr::new(MCP_TOKEN_NAME), OsStr::new(TOKEN)));
+        assert!(is_internal(OsStr::new(MCP_URL_NAME)));
+        assert!(is_internal(OsStr::new(MCP_TOKEN_NAME)));
+        let shown = format!("{m:?}");
+        assert!(
+            !shown.contains(TOKEN) && !shown.contains("47123"),
+            "{shown}"
+        );
+
+        for url in [
+            "http://localhost:47123/mcp",
+            "http://127.0.0.1:0/mcp",
+            "http://127.0.0.1:065535/mcp",
+            "http://127.0.0.1:70000/mcp",
+            "http://127.0.0.1:/mcp",
+            "http://127.0.0.1:47123/mcp/x",
+            "https://127.0.0.1:47123/mcp",
+            "http://10.0.0.1:47123/mcp",
+            "http://127.0.0.1:4a/mcp",
+        ] {
+            assert!(McpEnv::new(url, TOKEN).is_none(), "{url}");
+        }
+        let long = format!("{TOKEN}A");
+        for token in [
+            "",
+            &TOKEN[..42],
+            long.as_str(),
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ0123-_=",
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ0123-_\0",
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ0123 _x",
+        ] {
+            assert!(
+                McpEnv::new("http://127.0.0.1:47123/mcp", token).is_none(),
+                "{token:?}"
+            );
+        }
+        // The base list never yields them either, whatever the Bridge's environment holds.
+        let env = base_environment_from(|_| Some(OsString::from("x")));
+        assert!(env.iter().all(|(k, _)| !is_internal(k)));
     }
 }

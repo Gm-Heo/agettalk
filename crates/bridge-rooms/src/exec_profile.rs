@@ -917,6 +917,11 @@ fn push_list<'a>(
 /// `fileId`, `ptyDefault` and the state (display, or checked against the open file at start by
 /// S2). Only the Bridge computes it; the phone signs it as opaque bytes.
 pub fn exec_profile_digest(id: &str, spec: &ExecProfileSpec) -> Result<[u8; 32], RoomError> {
+    Ok(sha256(&digest_input(id, spec)?))
+}
+
+/// The bytes that [`exec_profile_digest`] hashes.
+fn digest_input(id: &str, spec: &ExecProfileSpec) -> Result<Vec<u8>, RoomError> {
     let mut out = Vec::with_capacity(512);
     push_lp(&mut out, EXEC_PROFILE_DIGEST_DOMAIN)?;
     push_lp(&mut out, id.as_bytes())?;
@@ -969,7 +974,317 @@ pub fn exec_profile_digest(id: &str, spec: &ExecProfileSpec) -> Result<[u8; 32],
     push_lp(&mut out, spec.approval.detectors.as_str().as_bytes())?;
     push_lp(&mut out, &spec.approval.interaction_ttl_sec.to_be_bytes())?;
     push_lp(&mut out, spec.readiness.as_str().as_bytes())?;
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// AI talk group agent content (docs/design/ai-talk-group.md §1.2, owner 2026-12-08)
+
+str_enum! {
+    /// Where an agent may run. `choices`: the profile's `cwdChoices` (the default). `root`: the
+    /// PC owner's root folder or one of its direct subfolders. Content: inside the digest.
+    CwdPolicy {
+        Choices => "choices",
+        Root => "root",
+    }
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for CwdPolicy {
+    fn default() -> Self {
+        Self::Choices
+    }
+}
+
+/// Longest model name, in bytes.
+pub const MAX_MODEL_BYTES: usize = 64;
+/// Most elements of a `modelArgs` template.
+pub const MAX_MODEL_ARGS: usize = 4;
+/// Longest element of a `modelArgs` template, in bytes (before substitution).
+pub const MAX_MODEL_ARG_BYTES: usize = 64;
+/// The placeholder that [`effective_argv`] replaces with the model name.
+pub const MODEL_PLACEHOLDER: &str = "{model}";
+const AGENT_CONTENT_DOMAIN: &[u8] = b"agettalk-exec-agent-v1";
+const MCP_CONTENT_DOMAIN: &[u8] = b"agettalk-exec-mcp-v1";
+
+/// A model name (the rule shared with bridge-storage, bridge-admin and admin-view): 1 to
+/// [`MAX_MODEL_BYTES`] bytes, the first an ASCII letter or digit, the rest
+/// `[A-Za-z0-9._:/@-]`, and no `..` anywhere. So it can never look like an option (`-x`), a
+/// path step up, or carry a space, quote, shell or control character (the argv is never given
+/// to a shell anyway).
+pub fn validate_model(model: &str) -> Result<(), RoomError> {
+    let b = model.as_bytes();
+    let ok = (1..=MAX_MODEL_BYTES).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
+        })
+        && !model.contains("..");
+    if ok { Ok(()) } else { Err(RoomError::Invalid) }
+}
+
+/// A `modelArgs` template (the rule shared with bridge-storage, bridge-admin and admin-view):
+/// - 1 to [`MAX_MODEL_ARGS`] elements, each non-empty, at most [`MAX_MODEL_ARG_BYTES`] bytes,
+///   no control character;
+/// - [`MODEL_PLACEHOLDER`] exactly once in all of them together;
+/// - the first element is a literal (no placeholder) that starts with `-`;
+/// - no element is exactly `--` (the end of the options: a model after it would be an
+///   operand, such as a prompt or a file);
+/// - the placeholder is either (a) the tail of an element that starts with `-` and has `=`
+///   before the placeholder (`--model={model}`), or (b) a whole element whose element right
+///   before it is a literal that starts with `-` and has no `=` (`--model`, `{model}`).
+///
+/// So the model always lands as the value of an option, never as an option or operand itself.
+pub fn check_model_args(template: &[String]) -> Result<(), RoomError> {
+    let shape = (1..=MAX_MODEL_ARGS).contains(&template.len())
+        && template.iter().all(|a| {
+            !a.is_empty() && a.len() <= MAX_MODEL_ARG_BYTES && !a.chars().any(char::is_control)
+        });
+    if !shape {
+        return Err(RoomError::Invalid);
+    }
+    let placeholders: usize = template
+        .iter()
+        .map(|a| a.matches(MODEL_PLACEHOLDER).count())
+        .sum();
+    if placeholders != 1 {
+        return Err(RoomError::Invalid);
+    }
+    let first = &template[0];
+    if !first.starts_with('-') || first.contains(MODEL_PLACEHOLDER) {
+        return Err(RoomError::Invalid);
+    }
+    if template.iter().any(|a| a == "--") {
+        return Err(RoomError::Invalid);
+    }
+    let Some(at) = template.iter().position(|a| a.contains(MODEL_PLACEHOLDER)) else {
+        return Err(RoomError::Invalid);
+    };
+    let el = &template[at];
+    let ok = if el == MODEL_PLACEHOLDER {
+        // (b) a whole element after a flag without `=` (`at` is at least 1: element 0 is a
+        // literal).
+        let flag = &template[at - 1];
+        flag.starts_with('-') && !flag.contains('=')
+    } else {
+        // (a) `-…=…{model}`: the tail, after an `=`.
+        el.strip_suffix(MODEL_PLACEHOLDER)
+            .is_some_and(|head| head.starts_with('-') && head.contains('='))
+    };
+    if ok { Ok(()) } else { Err(RoomError::Invalid) }
+}
+
+/// An agent's MCP permission (design `ai-talk-orchestration.md` §7, SEC-MCP-08; owner
+/// 2026-12-08). **Content: inside the digest.** `on`: a lane session of the agent may get an MCP
+/// run token, and the agent may delegate and be delegated to. `rw`: its tokens and tasks may be
+/// read-write (write to its project); otherwise everything of it is read-only.
+///
+/// One form only: "off" is `ExecAgentContent::mcp == None`, never `Some` with `on: false`; `rw`
+/// needs `on` ([`check_agent_content`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpAccess {
+    pub on: bool,
+    pub rw: bool,
+}
+
+impl McpAccess {
+    /// On, read-only.
+    pub const RO: McpAccess = McpAccess {
+        on: true,
+        rw: false,
+    };
+    /// On, read-write.
+    pub const RW: McpAccess = McpAccess { on: true, rw: true };
+}
+
+/// How much an MCP permission allows: off 0, ro 1, rw 2 (a change to a higher level loosens).
+pub fn mcp_level(mcp: Option<McpAccess>) -> u8 {
+    match mcp {
+        None => 0,
+        Some(m) if m.on && m.rw => 2,
+        Some(m) if m.on => 1,
+        // Not a valid form ([`check_agent_content`]); counted as off.
+        Some(_) => 0,
+    }
+}
+
+/// The content an AI group agent adds to its profile. **Inside the digest**
+/// ([`exec_profile_digest_ext`]): `cwdPolicy` decides where it runs, `model` and `modelArgs`
+/// change the executed argv, `mcp` decides whether it gets an MCP token (and rw), so changing any
+/// of them needs the PC owner's approval again. (`handle`, `adapterKind` and `icon` are outside:
+/// display and routing only.)
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExecAgentContent {
+    pub cwd_policy: CwdPolicy,
+    /// `None`: the CLI's own default model.
+    pub model: Option<String>,
+    /// The template that passes `model`. Required when `model` is set: the PC fills it from
+    /// [`default_model_args`] for the adapter kind (or the owner types one), and the digest binds
+    /// the concrete template, so a later change of the adapter kind (outside the digest) can never
+    /// change the argv.
+    pub model_args: Option<Vec<String>>,
+    /// The MCP permission. `None` (the default): off, no token, no delegation.
+    pub mcp: Option<McpAccess>,
+}
+
+impl ExecAgentContent {
+    /// `mcp:on`.
+    pub fn mcp_on(&self) -> bool {
+        mcp_level(self.mcp) >= 1
+    }
+
+    /// `mcp:on` with `rw`.
+    pub fn mcp_rw(&self) -> bool {
+        mcp_level(self.mcp) == 2
+    }
+}
+
+/// [`validate_model`], [`check_model_args`], a template whenever a model is set, and an `mcp`
+/// that is on when it is set (off is `None`; so `rw` needs `on`).
+pub fn check_agent_content(c: &ExecAgentContent) -> Result<(), RoomError> {
+    if let Some(m) = &c.model {
+        validate_model(m)?;
+    }
+    if let Some(t) = &c.model_args {
+        check_model_args(t)?;
+    }
+    if c.model.is_some() && c.model_args.is_none() {
+        return Err(RoomError::Invalid);
+    }
+    if c.mcp.is_some_and(|m| !m.on) {
+        return Err(RoomError::Invalid);
+    }
+    Ok(())
+}
+
+/// [`exec_profile_digest`] with the agent content. With the default content (`choices`, no
+/// model, no template, MCP off) it **is** [`exec_profile_digest`], byte for byte, so every
+/// profile made before keeps its digest. Otherwise the input goes on with
+/// `LP("agettalk-exec-agent-v1") ‖ LP(cwdPolicy) ‖ model: LP(0x00), or LP(0x01) ‖ LP(model) ‖
+/// modelArgs: LP(0x00), or LP(0x01) ‖ LP(u32be(count)) ‖ LP(arg)…`, and, **only when `mcp` is
+/// set**, `‖ LP("agettalk-exec-mcp-v1") ‖ LP(on? 1 : 0) ‖ LP(rw? 1 : 0)`. So content without
+/// `mcp` keeps the digest it had before `mcp` existed.
+pub fn exec_profile_digest_ext(
+    id: &str,
+    spec: &ExecProfileSpec,
+    content: &ExecAgentContent,
+) -> Result<[u8; 32], RoomError> {
+    check_agent_content(content)?;
+    let mut out = digest_input(id, spec)?;
+    if *content == ExecAgentContent::default() {
+        return Ok(sha256(&out));
+    }
+    push_lp(&mut out, AGENT_CONTENT_DOMAIN)?;
+    push_lp(&mut out, content.cwd_policy.as_str().as_bytes())?;
+    match &content.model {
+        None => push_lp(&mut out, &[0])?,
+        Some(m) => {
+            push_lp(&mut out, &[1])?;
+            push_lp(&mut out, m.as_bytes())?;
+        }
+    }
+    match &content.model_args {
+        None => push_lp(&mut out, &[0])?,
+        Some(t) => {
+            push_lp(&mut out, &[1])?;
+            push_list(&mut out, t.iter().map(String::as_str))?;
+        }
+    }
+    // A piece of its own, only when set: content without it keeps its digest.
+    if let Some(m) = content.mcp {
+        push_lp(&mut out, MCP_CONTENT_DOMAIN)?;
+        push_lp(&mut out, &[u8::from(m.on)])?;
+        push_lp(&mut out, &[u8::from(m.rw)])?;
+    }
     Ok(sha256(&out))
+}
+
+/// The argv after the program: `base` (the profile's `args`, or `resumeArgs` for "이어서 시작"),
+/// then, only when a model is set, its template with [`MODEL_PLACEHOLDER`] replaced by the
+/// model, appended at the end. Pure: the caller passes the result as an argv array, **never
+/// through a shell**.
+///
+/// Refused ([`RoomError::Invalid`], fail closed: the start must not run, and never without the
+/// model): `content` breaks [`check_agent_content`] (checked again here, whatever was stored),
+/// or a model is set and `base` contains `--` (the template after it would be operands, not
+/// options). Without a model, `base` is returned as it is, `--` or not.
+pub fn effective_argv(
+    base: &[String],
+    content: &ExecAgentContent,
+) -> Result<Vec<String>, RoomError> {
+    check_agent_content(content)?;
+    let mut argv = base.to_vec();
+    if let (Some(model), Some(template)) = (&content.model, &content.model_args) {
+        if base.iter().any(|a| a == "--") {
+            return Err(RoomError::Invalid);
+        }
+        argv.extend(template.iter().map(|a| a.replace(MODEL_PLACEHOLDER, model)));
+    }
+    Ok(argv)
+}
+
+/// What the PC program knows about choosing a model for one adapter kind.
+///
+/// **UNVERIFIED (2026-12-08):** none of these values was checked against the real CLIs. The
+/// owner edits [`ADAPTER_MODEL_TABLE`] once a CLI's flags are confirmed. Nothing here ever runs a
+/// CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdapterModelInfo {
+    pub adapter: crate::talk::AdapterKind,
+    /// The `modelArgs` template the PC fills in when the owner picks a model. `None`: none is
+    /// known (generic), so the owner must type one or no model can be set.
+    pub default_model_args: Option<&'static [&'static str]>,
+    /// Model names the PC offers as suggestions. **Empty on purpose:** the real model names are
+    /// not known here, and none may be shipped as if verified. The owner types the name.
+    pub suggested_models: &'static [&'static str],
+    /// `modelCatalogRefresh`: whether the PC may ask the CLI itself for its model list. Off for
+    /// every adapter until the owner marks that adapter's command verified; the binary is never
+    /// run automatically.
+    pub catalog_refresh: bool,
+}
+
+/// One row per adapter kind, in [`crate::talk::AdapterKind::ALL`] order. **UNVERIFIED** flags
+/// (see [`AdapterModelInfo`]): the owner edits this one table.
+pub const ADAPTER_MODEL_TABLE: [AdapterModelInfo; 4] = [
+    AdapterModelInfo {
+        adapter: crate::talk::AdapterKind::Generic,
+        default_model_args: None,
+        suggested_models: &[],
+        catalog_refresh: false,
+    },
+    AdapterModelInfo {
+        adapter: crate::talk::AdapterKind::Claude,
+        default_model_args: Some(&["--model", "{model}"]),
+        suggested_models: &[],
+        catalog_refresh: false,
+    },
+    AdapterModelInfo {
+        adapter: crate::talk::AdapterKind::Codex,
+        default_model_args: Some(&["-m", "{model}"]),
+        suggested_models: &[],
+        catalog_refresh: false,
+    },
+    AdapterModelInfo {
+        adapter: crate::talk::AdapterKind::Gemini,
+        default_model_args: Some(&["-m", "{model}"]),
+        suggested_models: &[],
+        catalog_refresh: false,
+    },
+];
+
+/// The row of `adapter` in [`ADAPTER_MODEL_TABLE`].
+pub fn model_info(adapter: crate::talk::AdapterKind) -> &'static AdapterModelInfo {
+    ADAPTER_MODEL_TABLE
+        .iter()
+        .find(|r| r.adapter == adapter)
+        .unwrap_or(&ADAPTER_MODEL_TABLE[0])
+}
+
+/// The built-in `modelArgs` template of `adapter` (**unverified**), if it has one.
+pub fn default_model_args(adapter: crate::talk::AdapterKind) -> Option<Vec<String>> {
+    model_info(adapter)
+        .default_model_args
+        .map(|t| t.iter().map(|s| (*s).to_owned()).collect())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2299,6 +2614,330 @@ pub(crate) mod tests {
         let d = exec_profile_digest("exec-2", &unix_node_spec()).unwrap();
         assert_eq!(d, sha256(&m));
         assert_eq!(hex(&d), FIXED_VECTOR_NODE_HEX);
+    }
+
+    /// SEC-TALK-12: the default agent content leaves the digest exactly as it was (the fixed
+    /// vectors hold); `cwdPolicy`, `model` and `modelArgs` are each inside it; the extension is
+    /// the bytes written out by hand.
+    #[test]
+    fn sec_talk_12_digest_membership() {
+        let spec = win_spec();
+        let plain = exec_profile_digest("exec-1", &spec).unwrap();
+        let ext = |c: &ExecAgentContent| exec_profile_digest_ext("exec-1", &spec, c).unwrap();
+        assert_eq!(ext(&ExecAgentContent::default()), plain);
+        let root = ExecAgentContent {
+            cwd_policy: CwdPolicy::Root,
+            ..ExecAgentContent::default()
+        };
+        let model = |m: &str, t: &[&str]| ExecAgentContent {
+            model: Some(m.into()),
+            model_args: Some(t.iter().map(|s| (*s).to_owned()).collect()),
+            ..ExecAgentContent::default()
+        };
+        let all = [
+            plain,
+            ext(&root),
+            ext(&model("m-1", &["--model", "{model}"])),
+            ext(&model("m-2", &["--model", "{model}"])),
+            ext(&model("m-1", &["--quiet", "--model={model}"])),
+            ext(&ExecAgentContent {
+                model_args: Some(vec!["-m".into(), "{model}".into()]),
+                ..ExecAgentContent::default()
+            }),
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[..i] {
+                assert_ne!(a, b, "{i}");
+            }
+        }
+        let mut m = digest_input("exec-1", &spec).unwrap();
+        lp(&mut m, b"agettalk-exec-agent-v1");
+        lp(&mut m, b"root");
+        lp(&mut m, &[1]);
+        lp(&mut m, b"m-1");
+        lp(&mut m, &[1]);
+        lp(&mut m, &2u32.to_be_bytes());
+        lp(&mut m, b"--model");
+        lp(&mut m, b"{model}");
+        let c = ExecAgentContent {
+            cwd_policy: CwdPolicy::Root,
+            ..model("m-1", &["--model", "{model}"])
+        };
+        assert_eq!(ext(&c), sha256(&m));
+        // A model without a template can't be bound.
+        let bare = ExecAgentContent {
+            model: Some("m-1".into()),
+            ..ExecAgentContent::default()
+        };
+        assert!(exec_profile_digest_ext("exec-1", &spec, &bare).is_err());
+        assert_eq!(CwdPolicy::default(), CwdPolicy::Choices);
+        assert_eq!(CwdPolicy::parse("root"), Ok(CwdPolicy::Root));
+        assert!(CwdPolicy::parse("Root").is_err());
+    }
+
+    /// The MCP permission: off by default (the default content keeps the plain digest and the
+    /// fixed vectors); set, it is inside the digest as a piece of its own after the agent part
+    /// (content without it keeps its digest); ro and rw differ; `rw` without `on` (or `on: false`
+    /// at all: off is `None`) is refused.
+    #[test]
+    fn mcp_access_is_inside_the_digest_only_when_set() {
+        let spec = win_spec();
+        let plain = exec_profile_digest("exec-1", &spec).unwrap();
+        let ext = |c: &ExecAgentContent| exec_profile_digest_ext("exec-1", &spec, c).unwrap();
+        assert_eq!(ExecAgentContent::default().mcp, None);
+        assert_eq!(ext(&ExecAgentContent::default()), plain);
+        let ro = ExecAgentContent {
+            mcp: Some(McpAccess::RO),
+            ..ExecAgentContent::default()
+        };
+        let rw = ExecAgentContent {
+            mcp: Some(McpAccess::RW),
+            ..ExecAgentContent::default()
+        };
+        assert_ne!(ext(&ro), plain);
+        assert_ne!(ext(&rw), plain);
+        assert_ne!(ext(&ro), ext(&rw));
+        assert!(ro.mcp_on() && !ro.mcp_rw());
+        assert!(rw.mcp_on() && rw.mcp_rw());
+        assert!(!ExecAgentContent::default().mcp_on());
+
+        // The bytes by hand: the agent part as before, then the MCP piece.
+        let root_model = ExecAgentContent {
+            cwd_policy: CwdPolicy::Root,
+            model: Some("m-1".into()),
+            model_args: Some(vec!["--model".into(), "{model}".into()]),
+            mcp: None,
+        };
+        let mut m = digest_input("exec-1", &spec).unwrap();
+        lp(&mut m, b"agettalk-exec-agent-v1");
+        lp(&mut m, b"root");
+        lp(&mut m, &[1]);
+        lp(&mut m, b"m-1");
+        lp(&mut m, &[1]);
+        lp(&mut m, &2u32.to_be_bytes());
+        lp(&mut m, b"--model");
+        lp(&mut m, b"{model}");
+        // Without `mcp`: exactly the digest it had before `mcp` existed.
+        assert_eq!(ext(&root_model), sha256(&m));
+        lp(&mut m, b"agettalk-exec-mcp-v1");
+        lp(&mut m, &[1]);
+        lp(&mut m, &[1]);
+        let with_rw = ExecAgentContent {
+            mcp: Some(McpAccess::RW),
+            ..root_model.clone()
+        };
+        assert_eq!(ext(&with_rw), sha256(&m));
+
+        // Only MCP set: the agent part with its defaults, then the piece.
+        let mut m = digest_input("exec-1", &spec).unwrap();
+        lp(&mut m, b"agettalk-exec-agent-v1");
+        lp(&mut m, b"choices");
+        lp(&mut m, &[0]);
+        lp(&mut m, &[0]);
+        lp(&mut m, b"agettalk-exec-mcp-v1");
+        lp(&mut m, &[1]);
+        lp(&mut m, &[0]);
+        assert_eq!(ext(&ro), sha256(&m));
+
+        // One form: off is `None`; rw needs on.
+        for bad in [
+            McpAccess {
+                on: false,
+                rw: true,
+            },
+            McpAccess {
+                on: false,
+                rw: false,
+            },
+        ] {
+            let c = ExecAgentContent {
+                mcp: Some(bad),
+                ..ExecAgentContent::default()
+            };
+            assert_eq!(check_agent_content(&c), Err(RoomError::Invalid), "{bad:?}");
+            assert!(exec_profile_digest_ext("exec-1", &spec, &c).is_err());
+            assert!(effective_argv(&[], &c).is_err());
+        }
+        assert_eq!(mcp_level(None), 0);
+        assert_eq!(mcp_level(Some(McpAccess::RO)), 1);
+        assert_eq!(mcp_level(Some(McpAccess::RW)), 2);
+        assert_eq!(
+            mcp_level(Some(McpAccess {
+                on: false,
+                rw: true
+            })),
+            0
+        );
+    }
+
+    #[test]
+    fn model_names_and_templates_are_checked() {
+        let longest = "m".repeat(64);
+        let too_long = "m".repeat(65);
+        for ok in [
+            "a",
+            "1",
+            "model-1.5",
+            "vendor/model:tag",
+            "x@latest",
+            "gpt-5.1",
+            "a.b.c",
+            longest.as_str(),
+        ] {
+            assert_eq!(validate_model(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "",
+            "a b",
+            "a;b",
+            "a$b",
+            "'a'",
+            "a\nb",
+            "모델",
+            // B4: never an option, a dot or path start, or a step up.
+            "-m",
+            "--model",
+            ".hidden",
+            "/abs",
+            "_x",
+            "@x",
+            ":x",
+            "a..b",
+            "a/../b",
+            "..",
+            too_long.as_str(),
+        ] {
+            assert!(validate_model(bad).is_err(), "{bad:?}");
+        }
+        let t = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        for ok in [
+            t(&["--model", "{model}"]),
+            t(&["-m", "{model}"]),
+            t(&["-m", "{model}", "--x", "y"]),
+            t(&["--quiet", "--model={model}"]),
+            t(&["-q", "-m={model}"]),
+            t(&["--x", "y", "--model", "{model}"]),
+        ] {
+            assert_eq!(check_model_args(&ok), Ok(()), "{ok:?}");
+        }
+        for bad in [
+            t(&[]),
+            t(&["--model"]),
+            t(&["{model}", "{model}"]),
+            t(&["--m={model}{model}"]),
+            t(&["a", "b", "c", "d", "{model}"]),
+            t(&["", "{model}"]),
+            t(&["-m\t", "{model}"]),
+            vec![format!("{{model}}{}", "x".repeat(58))],
+            // B4: the placeholder alone, or first, or as an operand.
+            t(&["{model}"]),
+            t(&["--model={model}"]),
+            t(&["{model}", "--x"]),
+            t(&["run", "{model}"]),
+            t(&["-m", "x", "{model}"]),
+            // After a flag that already has its value.
+            t(&["--model=x", "{model}"]),
+            // Not after `=`, or not the tail.
+            t(&["--x", "--model{model}"]),
+            t(&["--x", "--model={model}x"]),
+            t(&["--x", "m={model}"]),
+            t(&["--x", "{model}=1"]),
+            // The end of the options.
+            t(&["--", "{model}"]),
+            t(&["-m", "{model}", "--"]),
+            t(&["--x", "--", "--model={model}"]),
+        ] {
+            assert!(check_model_args(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The model goes into the argv only when it is set, as array elements (no shell).
+    #[test]
+    fn effective_argv_adds_the_model_only_when_set() {
+        let base = vec!["--verbose".to_string()];
+        let none = ExecAgentContent {
+            model_args: Some(vec!["--model".into(), "{model}".into()]),
+            ..ExecAgentContent::default()
+        };
+        assert_eq!(effective_argv(&base, &none), Ok(base.clone()));
+        assert_eq!(
+            effective_argv(&base, &ExecAgentContent::default()),
+            Ok(base.clone())
+        );
+        let set = ExecAgentContent {
+            model: Some("m-1".into()),
+            ..none.clone()
+        };
+        assert_eq!(
+            effective_argv(&base, &set).unwrap(),
+            ["--verbose", "--model", "m-1"]
+        );
+        let inline = ExecAgentContent {
+            model: Some("m-1".into()),
+            model_args: Some(vec!["-q".into(), "--model={model}".into()]),
+            ..ExecAgentContent::default()
+        };
+        assert_eq!(effective_argv(&[], &inline).unwrap(), ["-q", "--model=m-1"]);
+    }
+
+    /// B4: refused, never built without the model: a name or template the rules refuse (checked
+    /// again here, whatever was stored), and a model after a `--` in the base args.
+    #[test]
+    fn effective_argv_refuses_what_the_rules_refuse() {
+        let base = vec!["--verbose".to_string()];
+        let with = |m: &str, t: &[&str]| ExecAgentContent {
+            model: Some(m.into()),
+            model_args: Some(t.iter().map(|s| (*s).to_owned()).collect()),
+            ..ExecAgentContent::default()
+        };
+        for bad in [
+            with("m-1; rm -rf", &["--model", "{model}"]),
+            with("-x", &["--model", "{model}"]),
+            with("m-1", &["{model}"]),
+            with("m-1", &["--model", "{model}", "--"]),
+        ] {
+            assert_eq!(
+                effective_argv(&base, &bad),
+                Err(RoomError::Invalid),
+                "{bad:?}"
+            );
+        }
+        let dashes = vec!["--verbose".to_string(), "--".into(), "prompt".into()];
+        assert_eq!(
+            effective_argv(&dashes, &with("m-1", &["--model", "{model}"])),
+            Err(RoomError::Invalid)
+        );
+        // Without a model the base stays as it is, `--` included.
+        assert_eq!(
+            effective_argv(&dashes, &ExecAgentContent::default()),
+            Ok(dashes.clone())
+        );
+    }
+
+    /// The table has one row per adapter kind, in order; its values are the owner's unverified
+    /// defaults; no model name is shipped, and no adapter may refresh its list by running a CLI.
+    #[test]
+    fn the_adapter_model_table_defaults() {
+        use crate::talk::AdapterKind;
+        for (row, kind) in ADAPTER_MODEL_TABLE.iter().zip(AdapterKind::ALL) {
+            assert_eq!(row.adapter, kind);
+            assert!(row.suggested_models.is_empty(), "{kind:?}");
+            assert!(!row.catalog_refresh, "{kind:?}");
+            if let Some(t) = default_model_args(kind) {
+                assert_eq!(check_model_args(&t), Ok(()), "{kind:?}");
+            }
+        }
+        assert_eq!(default_model_args(AdapterKind::Generic), None);
+        assert_eq!(
+            default_model_args(AdapterKind::Claude),
+            Some(vec!["--model".to_string(), "{model}".to_string()])
+        );
+        for k in [AdapterKind::Codex, AdapterKind::Gemini] {
+            assert_eq!(
+                default_model_args(k),
+                Some(vec!["-m".to_string(), "{model}".to_string()])
+            );
+        }
     }
 
     const FIXED_VECTOR_HEX: &str =

@@ -5,7 +5,9 @@
 /// - 답에는 **경로가 없다**: 작업 폴더는 번호(`cwdSlots[].index`)만 오고, 실행 파일·인자·환경·
 ///   해시도 오지 않는다. 휴대폰은 그 번호를 `room.create{cwdIndex}` 로 돌려보낼 뿐이다.
 /// - 알 수 없는 필드·빠진 필드·`null`·목록 밖의 값은 `proto.invalid`, 상한을 넘으면
-///   `proto.too_large` 다([StrictJsonReader]).
+///   `proto.too_large` 다([StrictJsonReader]). 예외(표시용 단체방 메타데이터, 새 daemon 과의 차이):
+///   형식이 맞지만 모르는 `adapterKind` 는 `unknown`(generic 아이콘), 예약어 `handle` 은
+///   [AiExecProfile.reservedHandle](초대 불가로 보임)로 받는다.
 /// - `name` 은 원격 텍스트(PC 소유자가 정한 이름)이며 해석하지 않는다.
 ///
 /// 연결: `MessageTypes` 에 두 type 이 있고, `IncomingEvent` 가 [AiExecProfileTypes.result] 를
@@ -13,6 +15,8 @@
 /// clientRequestId 로 답을 기다린다.
 library;
 
+import 'ai_talk.dart' show TalkAdapterKind;
+import 'ai_talk_routing.dart' show isValidHandle, reservedHandles;
 import 'json_guard.dart';
 import 'name_rules.dart';
 import 'protocol_exception.dart';
@@ -79,7 +83,25 @@ class AiExecProfile {
     required this.cwdCount,
     this.cwdLabels = const [],
     this.profileDigest,
+    this.handle,
+    this.reservedHandle,
+    this.adapterKind = TalkAdapterKind.generic,
   });
+
+  /// AI 단체방(§12)의 `@handle` (설계 §1.2). PC 에서만 정한다. 없으면 단체방에 초대할 수 없다.
+  final String? handle;
+
+  /// PC 가 정한 handle 이 이 앱의 예약어(`all`·`owner`·`schedule`·`system`·`bridge`)다. 형식은 맞지만
+  /// 쓸 수 없으므로 [handle] 은 null 이고(초대 불가), 목록에는 "쓸 수 없는 @이름"으로 보인다. 예약어
+  /// 목록은 daemon 보다 새로울 수 있어 연결을 닫지 않는다.
+  final String? reservedHandle;
+
+  /// 표시(아이콘)에만 쓴다. 없으면 `generic`, 형식은 맞지만 모르는 값(새 daemon)은
+  /// [TalkAdapterKind.unknown](generic 아이콘).
+  final TalkAdapterKind adapterKind;
+
+  /// 단체방에 초대할 수 있다: 승인됐고 쓸 수 있는 handle 이 있다.
+  bool get invitable => usable && handle != null;
 
   final String profileId;
 
@@ -128,6 +150,8 @@ class AiExecProfile {
     'resume',
     'cwdSlots',
     'profileDigest',
+    'handle',
+    'adapterKind',
   };
 
   static AiExecProfile fromJson(Map<String, Object?> m, String ctx) {
@@ -172,6 +196,25 @@ class AiExecProfile {
     if (digest != null && state != AiExecProfileState.approved) {
       throw ProtocolException.invalid('$ctx.profileDigest: only when approved');
     }
+    // 단체방 메타데이터(§12, 선택 필드). 규칙은 Rust `talk::AgentHandle`·`AdapterKind` 와 같다.
+    // 예약어 handle 은 형식이 맞으므로 "쓸 수 없는 handle" 로 받는다(연결·목록을 버리지 않는다). 형식이
+    // 틀린 handle 은 그대로 `proto.invalid`.
+    var handle = r.has('handle') ? r.string('handle', maxBytes: 32) : null;
+    String? reserved;
+    if (handle != null && reservedHandles.contains(handle)) {
+      reserved = handle;
+      handle = null;
+    } else if (handle != null && !isValidHandle(handle)) {
+      throw ProtocolException.invalid('$ctx.handle: bad handle');
+    }
+    final adapter = r.has('adapterKind')
+        ? (TalkAdapterKind.byWire[r.matching(
+                'adapterKind',
+                _adapterToken,
+                'an adapter token',
+              )] ??
+              TalkAdapterKind.unknown)
+        : TalkAdapterKind.generic;
     return AiExecProfile(
       profileId: r.protocolId('profileId'),
       name: name,
@@ -186,8 +229,14 @@ class AiExecProfile {
       cwdCount: slots.length,
       cwdLabels: List.unmodifiable(labels),
       profileDigest: digest,
+      handle: handle,
+      reservedHandle: reserved,
+      adapterKind: adapter,
     );
   }
+
+  /// `adapterKind` 의 형식(소문자 낱말). 목록 밖이어도 형식이 맞으면 [TalkAdapterKind.unknown].
+  static final RegExp _adapterToken = RegExp(r'^[a-z][a-z0-9_.-]{0,31}$');
 
   /// 이름(원격 텍스트)을 보여 주지 않는다.
   @override

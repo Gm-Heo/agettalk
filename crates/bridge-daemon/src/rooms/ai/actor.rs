@@ -22,18 +22,21 @@
 //! consumer counts as stalled and the room's process is ended (`consumer_stalled`).
 //!
 //! # Input and the lease
-//! Every queued item names the device that queued it (the lease holder then). Whenever the lease
-//! leaves a device (takeover, release, revocation, TTL, offline grace) that device's waiting items
-//! fail (`lease_lost`). An item is popped under the room lock and handed to the writer under the
-//! room lock again, after a check of the emergency lock, the input lock and its device's lease:
-//! nothing that the emergency lock or a lease change invalidated is ever written. An item already
-//! handed to the writer ends `sent` or `delivery_unknown` as before.
+//! Every queued item names the principal that queued it (the lease holder then): a device, or a
+//! system principal for one orchestrator task run (`crate::orch`). Whenever the lease leaves a
+//! principal (takeover, release, revocation, TTL, offline grace, a run's deadline) its waiting
+//! items fail (`lease_lost`). An item is popped under the room lock and handed to the writer under
+//! the room lock again, after a check of the emergency lock, the input lock, its principal's
+//! lease and (a task run's input) its fence: nothing that the emergency lock, a lease change or a
+//! stale fence invalidated is ever written. An item already handed to the writer ends `sent` or
+//! `delivery_unknown` as before.
 //!
 //! # Locks
 //! The room table ([`Hub::rooms`]) is never held while a room's [`Shared`] is taken. `Shared` is
 //! never held while the limits, the profile source or the store is called; the revoked set
-//! ([`Hub::revoked`]) may be taken while `Shared` is held, never the other way. Kills
-//! ([`Terminal::kill`]) never block and are made after `Shared` is released.
+//! ([`Hub::revoked`]) and the orchestrator's lock table (a task input's fence check) may be taken
+//! while `Shared` is held, never the other way. Kills ([`Terminal::kill`]) never block and are
+//! made after `Shared` is released.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,6 +56,8 @@ use bridge_rooms::exec_profile::{Detectors, ExecProfileRegistry, ExecProfileSpec
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::orch::principal::{Principal, SystemReason};
+
 use super::launch::{
     EnvLookup, LaunchPlan, Launched, Launcher, Terminal, checked_size, redacted_spec,
 };
@@ -62,7 +67,7 @@ use super::output::{
     ANSWER_WATCH, Budget, CONFIRM_MAX, CONFIRM_QUIET, CONFIRM_WINDOW, DETECT_SETTLE, GAP_IDS,
     PromptBudget, Prompts, answer_bytes, echo_shown, region_digest, two_step,
 };
-use super::queue::{InputItem, InputQueue};
+use super::queue::{InputItem, InputQueue, TaskWrite};
 use super::types::{
     ActivityState, AiError, AiEvent, CreateFailed, DeliveryState, EndReason, FailCode, FailReason,
     LeaseView, Phase, ScreenRow, Stage,
@@ -101,6 +106,9 @@ const INBOX: usize = 128;
 pub struct StartProfile {
     pub spec: ExecProfileSpec,
     pub digest: [u8; 32],
+    /// The agent content inside the digest (`cwdPolicy`, `model`, `modelArgs`): the argv is
+    /// `exec::launch_argv_of(spec, content)`, so what runs is what the digest bound.
+    pub content: bridge_rooms::exec_profile::ExecAgentContent,
 }
 
 impl std::fmt::Debug for StartProfile {
@@ -123,6 +131,7 @@ impl ProfileSource for Mutex<ExecProfileRegistry> {
         r.startable(profile_id).map(|p| StartProfile {
             spec: p.spec().clone(),
             digest: p.digest(),
+            content: Default::default(),
         })
     }
 }
@@ -270,6 +279,9 @@ pub(super) struct Shared {
     pub(super) inbox: Option<SyncSender<Msg>>,
     /// The thread of the latest generation's actor; the next generation waits for it.
     pub(super) actor: Option<JoinHandle<()>>,
+    /// The phase that the last `room.state` showed, and since when (unix ms): for the PC's
+    /// activity view (B5). Noted when a state event is made.
+    pub(super) phase_since: Option<(Phase, u64)>,
     /// Runs on the actor between taking an item off the queue and handing it to the writer.
     #[cfg(test)]
     pub(super) after_pop: Option<Box<dyn FnOnce() + Send>>,
@@ -307,6 +319,7 @@ impl Shared {
             full_snapshot: false,
             inbox: None,
             actor: None,
+            phase_since: None,
             #[cfg(test)]
             after_pop: None,
         }
@@ -434,6 +447,9 @@ impl RoomCore {
     fn state_event(&self, s: &mut Shared) -> AiEvent {
         let now = self.now();
         let wall = self.deps.clock.unix_ms();
+        if s.phase_since.map(|(p, _)| p) != Some(s.phase) {
+            s.phase_since = Some((s.phase, wall));
+        }
         s.expire_lease(&self.room_id, now);
         let lease = s.lease.holder(now).map(|(device, expires)| LeaseView {
             holder_device_id: device.to_owned(),
@@ -547,6 +563,15 @@ impl AiRoomHandle {
     pub fn phase(&self) -> Phase {
         self.0.lock().phase
     }
+    /// The phase now and since when (unix ms), if a state event showed this phase already.
+    pub fn phase_since(&self) -> (Phase, Option<u64>) {
+        let s = self.0.lock();
+        let since = s
+            .phase_since
+            .filter(|(p, _)| *p == s.phase)
+            .map(|(_, at)| at);
+        (s.phase, since)
+    }
     pub fn generation(&self) -> u32 {
         self.0.lock().generation
     }
@@ -621,11 +646,28 @@ impl AiRoomHandle {
     }
 
     fn enqueue(&self, device: &str, item: InputItem, crid: Option<&str>) -> Result<(), AiError> {
-        debug_assert_eq!(item.device_id(), device);
+        self.enqueue_as(device, item, crid, false)
+    }
+
+    /// `group`: an AI talk group delivery. Its `message.user` is the group's, committed before
+    /// this call (SEC-TALK-03), so the lane makes none of its own and the item may be written
+    /// once its `queued` is out (it is marked recorded at once).
+    fn enqueue_as(
+        &self,
+        device: &str,
+        item: InputItem,
+        crid: Option<&str>,
+        group: bool,
+    ) -> Result<(), AiError> {
+        debug_assert_eq!(item.holder_key(), device);
         let now = self.0.now();
         let mut s = self.0.lock();
         let held = self.check_write(&mut s, device, now)?;
         let queued = delivery_event(&self.0.room_id, &item, DeliveryState::Queued);
+        let recorded_now = match &item {
+            InputItem::UserText { message_id, .. } if group => Some(message_id.clone()),
+            _ => None,
+        };
         // `message.user` right before its `queued`, in the same step: one sequence orders both
         // (S7). A secret's text stays in the item.
         let user = match &item {
@@ -634,7 +676,7 @@ impl AiRoomHandle {
                 text,
                 secret,
                 ..
-            } if self.0.deps.recorded_input => Some(AiEvent::MessageUser {
+            } if self.0.deps.recorded_input && !group => Some(AiEvent::MessageUser {
                 room_id: self.0.room_id.clone(),
                 message_id: message_id.clone(),
                 device_id: device.to_owned(),
@@ -644,6 +686,7 @@ impl AiRoomHandle {
             _ => None,
         };
         s.queue.push(item)?;
+        s.recorded.extend(recorded_now);
         s.pending.extend(user);
         // Taken or renewed only by an accepted command.
         s.lease.touch(device, now);
@@ -688,13 +731,119 @@ impl AiRoomHandle {
         self.enqueue(
             device,
             InputItem::UserText {
-                device_id: device.to_owned(),
+                principal: Principal::device(device),
                 message_id: message_id.to_owned(),
                 text: text.to_owned(),
                 secret,
+                task: None,
             },
             crid,
         )
+    }
+
+    /// One AI talk group delivery to this lane (design §4.2): the group's `message.user` is
+    /// already committed, so only the lane's `message.delivery` events follow. Same checks as
+    /// [`Self::send_message`] (emergency, input lock, revoked, lease: auto-acquired), so a
+    /// failure here is this agent's only (SEC-TALK-03).
+    pub fn send_group_message(
+        &self,
+        device: &str,
+        message_id: &str,
+        text: &str,
+        secret: bool,
+    ) -> Result<(), AiError> {
+        let shell = self.0.lock().shell;
+        let mode = InputMode {
+            bracketed_paste: false,
+            shell,
+        };
+        text_to_input(text, mode).map_err(|e| match e {
+            InputError::TooLarge => AiError::TooLarge,
+            InputError::MultiLine => AiError::Invalid,
+        })?;
+        self.enqueue_as(
+            device,
+            InputItem::UserText {
+                principal: Principal::device(device),
+                message_id: message_id.to_owned(),
+                text: text.to_owned(),
+                secret,
+                task: None,
+            },
+            None,
+            true,
+        )
+    }
+
+    /// One task run's input (`ai-talk-orchestration.md` §5, §12), queued by the orchestrator for
+    /// a **system** principal. Checks, under the room lock: the emergency lock, the input lock,
+    /// then the lease: free, lapsed or already this system principal's is taken until `until`
+    /// (the run's deadline); a device's lease is never taken (`lease.not_held`). The task's
+    /// record and its `task.state` are committed before this call, so the item may be written
+    /// once its `queued` is out (marked recorded at once, as a group delivery). Right before the
+    /// write, under the room lock again, `task.guard` is asked; a stale fence or a cancelled run
+    /// fails the item (`stale`) and nothing is written.
+    pub fn send_task_input(
+        &self,
+        reason: SystemReason,
+        message_id: &str,
+        text: &str,
+        task: TaskWrite,
+        until: Instant,
+    ) -> Result<(), AiError> {
+        let shell = self.0.lock().shell;
+        let mode = InputMode {
+            bracketed_paste: false,
+            shell,
+        };
+        text_to_input(text, mode).map_err(|e| match e {
+            InputError::TooLarge => AiError::TooLarge,
+            InputError::MultiLine => AiError::Invalid,
+        })?;
+        let now = self.0.now();
+        let mut s = self.0.lock();
+        if s.emergency {
+            return Err(AiError::EmergencyLocked);
+        }
+        if s.input_locked() {
+            return Err(AiError::InputLocked);
+        }
+        let had = s.lease_holder(&self.0.room_id, now).is_some();
+        s.lease
+            .acquire_system(reason, until, now)
+            .map_err(|holder| AiError::LeaseNotHeld { holder })?;
+        let item = InputItem::UserText {
+            principal: Principal::System(reason),
+            message_id: message_id.to_owned(),
+            text: text.to_owned(),
+            secret: false,
+            task: Some(task),
+        };
+        let queued = delivery_event(&self.0.room_id, &item, DeliveryState::Queued);
+        if let Err(e) = s.queue.push(item) {
+            if !had {
+                s.lease.release_system(reason);
+            }
+            return Err(e);
+        }
+        s.recorded.insert(message_id.to_owned());
+        s.state_dirty |= !had;
+        s.pending.extend(queued);
+        s.wake();
+        Ok(())
+    }
+
+    /// The run of a system principal ended: its lease goes (if it still holds it) and what it
+    /// still queued fails (`lease_lost`). True if it held the lease.
+    pub fn release_task_lease(&self, reason: SystemReason) -> bool {
+        let mut s = self.0.lock();
+        let released = s.lease.release_system(reason);
+        s.lease_left(&self.0.room_id, reason.key());
+        if released {
+            s.state_dirty = true;
+        }
+        s.wake();
+        released
     }
 
     /// `message.key`: a name of the fixed table only.
@@ -703,7 +852,7 @@ impl AiRoomHandle {
         self.enqueue(
             device,
             InputItem::Key {
-                device_id: device.to_owned(),
+                principal: Principal::device(device),
                 name: name.into(),
             },
             None,
@@ -726,7 +875,7 @@ impl AiRoomHandle {
         self.enqueue(
             device,
             InputItem::InteractionReply {
-                device_id: device.to_owned(),
+                principal: Principal::device(device),
                 request_id: request_id.to_owned(),
                 bytes,
                 answer: false,
@@ -774,7 +923,7 @@ impl AiRoomHandle {
         }
         s.queue
             .push(InputItem::InteractionReply {
-                device_id: device.to_owned(),
+                principal: Principal::device(device),
                 request_id: request_id.to_owned(),
                 bytes,
                 answer: true,
@@ -840,6 +989,26 @@ impl AiRoomHandle {
     /// lease is taken: `Ok(Some(previous holder))`, for the caller's audit `leaseTakeover`; the
     /// room emits `lease.lost`, and what the previous holder queued fails (`lease_lost`).
     pub fn acquire_lease(&self, device: &str, takeover: bool) -> Result<Option<String>, AiError> {
+        self.acquire_lease_as(device, takeover, false)
+    }
+
+    /// [`Self::acquire_lease`] on a lane of the AI talk group: a system (orchestrator) holder
+    /// is never taken over, `takeover` or not (`lease.not_held` with the system key;
+    /// [`super::Lease::acquire_keep_system`]).
+    pub fn acquire_lease_keep_system(
+        &self,
+        device: &str,
+        takeover: bool,
+    ) -> Result<Option<String>, AiError> {
+        self.acquire_lease_as(device, takeover, true)
+    }
+
+    fn acquire_lease_as(
+        &self,
+        device: &str,
+        takeover: bool,
+        keep_system: bool,
+    ) -> Result<Option<String>, AiError> {
         let now = self.0.now();
         let mut s = self.0.lock();
         if s.emergency {
@@ -852,10 +1021,12 @@ impl AiRoomHandle {
             return Err(AiError::Revoked);
         }
         s.expire_lease(&self.0.room_id, now);
-        let previous = s
-            .lease
-            .acquire(device, takeover, now)
-            .map_err(|holder| AiError::LeaseNotHeld { holder })?;
+        let taken = if keep_system {
+            s.lease.acquire_keep_system(device, takeover, now)
+        } else {
+            s.lease.acquire(device, takeover, now)
+        };
+        let previous = taken.map_err(|holder| AiError::LeaseNotHeld { holder })?;
         if let Some(p) = &previous {
             s.pending.push(AiEvent::LeaseLost {
                 room_id: self.0.room_id.clone(),
@@ -1051,6 +1222,9 @@ pub(super) struct StartJob {
     pub(super) done: oneshot::Sender<Result<(), CreateFailed>>,
     /// The previous generation's actor: waited for before anything else.
     pub(super) after: Option<JoinHandle<()>>,
+    /// The lane session's MCP run token (`mcp_cred.rs`); revoked when it is dropped, i.e. when
+    /// this actor ends, whatever way.
+    pub(super) mcp: Option<super::mcp_cred::McpSession>,
 }
 
 pub(super) fn spawn_actor(core: Arc<RoomCore>, job: StartJob) -> std::io::Result<JoinHandle<()>> {
@@ -1362,7 +1536,10 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
         pending_room,
         done,
         after,
+        mcp,
     } = job;
+    // Lives until this function returns (session end, failed start, panic): then revoked.
+    let _mcp = mcp;
     if let Some(previous) = after {
         // Its events end before this generation's begin, and its slot is back.
         let _ = previous.join();
@@ -1793,8 +1970,15 @@ impl Actor {
                 Some(FailReason::InputBlocked)
             } else if s.phase != Phase::Active {
                 Some(FailReason::Exited)
-            } else if holder.as_deref() != Some(item.device_id()) {
+            } else if holder.as_deref() != Some(item.holder_key()) {
                 Some(FailReason::LeaseLost)
+            } else if let InputItem::UserText { task: Some(t), .. } = &item
+                && !t.guard.still_valid()
+            {
+                // A task run's fence went stale (or its run ended) after it was queued:
+                // nothing is written for it (`ai-talk-orchestration.md` §5). Lock order: the
+                // room's `Shared`, then the orchestrator's lock table (never the other way).
+                Some(FailReason::Stale)
             } else {
                 None
             };
@@ -1952,7 +2136,7 @@ impl Actor {
             {
                 self.confirm = Some(Confirm {
                     request_id: request_id.clone(),
-                    device: item.device_id().to_owned(),
+                    device: item.holder_key().to_owned(),
                     seq: self.next_seq + 1,
                     letter,
                     region: rows,

@@ -92,6 +92,10 @@ pub struct DevicePrincipal {
     pub device_id: String,
     pub serial_hex: String,
     pub not_after: OffsetDateTime,
+    /// DER SubjectPublicKeyInfo of the presented certificate: the device key that the TLS
+    /// handshake proved possession of. Renewal requires a CSR for exactly this key
+    /// (SEC-RENEW-03).
+    pub spki_der: Vec<u8>,
 }
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -148,6 +152,7 @@ impl DevicePrincipal {
             device_id: cn,
             serial_hex: hex::encode(cert.tbs_certificate.raw_serial()),
             not_after,
+            spki_der: cert.tbs_certificate.subject_pki.raw.to_vec(),
         })
     }
 }
@@ -262,9 +267,11 @@ pub(crate) mod tests {
             k.subject_public_key_info().as_slice()
         );
         // Issued by the device CA, not the server key.
-        let (_, ca) = X509Certificate::from_der(id.device_ca().cert_der()).unwrap();
+        let id_ca = id.device_ca();
+        let (_, ca) = X509Certificate::from_der(id_ca.cert_der()).unwrap();
         assert!(cert.verify_signature(Some(ca.public_key())).is_ok());
-        let (_, srv) = X509Certificate::from_der(id.server_cert_der()).unwrap();
+        let srv_der = id.server_cert_der();
+        let (_, srv) = X509Certificate::from_der(&srv_der).unwrap();
         assert!(cert.verify_signature(Some(srv.public_key())).is_err());
     }
 

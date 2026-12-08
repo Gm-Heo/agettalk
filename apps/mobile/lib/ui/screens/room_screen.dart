@@ -390,6 +390,7 @@ class _RoomScreenState extends State<RoomScreen> {
                               kind: r.info.kind,
                               enabled: connected,
                               onRun: _send,
+                              favorites: repo.favorites,
                             ),
                           ),
                         ),
@@ -463,6 +464,7 @@ class _NoticeLine extends StatelessWidget {
       'session.expiring' => '세션이 1분 안에 끝납니다',
       'session.reattached' => '세션에 다시 연결했습니다',
       'session.lost' => '이전 세션이 끝났습니다. 다시 연결하세요',
+      'background.disconnected' => '백그라운드 2분이 지나 원격 연결을 끊었습니다. 다시 연결하세요',
       'hostkey.pending' =>
         d == null ? 'PC에서 호스트 키 승인이 필요합니다' : 'PC에서 호스트 키 승인이 필요합니다: $d',
       'secret.sent' =>
@@ -478,6 +480,7 @@ class _NoticeLine extends StatelessWidget {
     final warn = const {
       'session.expiring',
       'session.lost',
+      'background.disconnected',
       'hostkey.pending',
       'secret.error',
       'stream.gap',

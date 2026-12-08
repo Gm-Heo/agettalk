@@ -118,6 +118,7 @@ impl Frames {
                 dismissable: !self.start_lines.is_empty(),
                 lines: self.start_lines.clone(),
             },
+            tray: false,
         };
         let mut out = None;
         let (shell_state, text, sent) = (&mut self.shell, &mut self.text, &mut self.sent);

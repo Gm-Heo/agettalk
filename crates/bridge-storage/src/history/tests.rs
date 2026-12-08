@@ -12,18 +12,18 @@ use crate::test_support::TestRoot;
 const MARKER: &str = "ZQXMARKER-history-body-81f3";
 const ROOM_MARKER: &str = "room-ZQXROOM-5527";
 
-fn key() -> HistoryKey {
+pub(super) fn key() -> HistoryKey {
     HistoryKey::derive(&[7; KEY_LEN], [1; STORE_ID_LEN]).unwrap()
 }
 
 /// A private directory; the data directory below it does not exist yet.
-struct Dir {
-    data: PathBuf,
+pub(super) struct Dir {
+    pub(super) data: PathBuf,
     _root: TestRoot,
 }
 
 impl Dir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = TestRoot::new();
         Self {
             data: root.data(),
@@ -31,20 +31,20 @@ impl Dir {
         }
     }
 
-    fn file(&self) -> PathBuf {
+    pub(super) fn file(&self) -> PathBuf {
         self.data.join(HISTORY_FILE)
     }
 
-    fn opts(&self, cp: Option<HistoryCheckpoint>) -> HistoryOptions {
+    pub(super) fn opts(&self, cp: Option<HistoryCheckpoint>) -> HistoryOptions {
         HistoryOptions::new(self.data.clone(), key(), cp)
     }
 
-    async fn open(&self, cp: Option<HistoryCheckpoint>) -> (History, OpenReport) {
+    pub(super) async fn open(&self, cp: Option<HistoryCheckpoint>) -> (History, OpenReport) {
         History::open_with(self.opts(cp)).await.unwrap()
     }
 
     /// Edit the closed file behind the history's back, as someone with the SQLCipher key could.
-    fn raw<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
+    pub(super) fn raw<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
         assert!(!side_file(&self.file(), "-wal").exists(), "not closed");
         let c = Connection::open(self.file()).unwrap();
         db::unlock(&c, &key().cipher).unwrap();
@@ -87,7 +87,7 @@ async fn append_all(h: &History, room: &str, from: u64, n: u64) -> Vec<u64> {
 }
 
 /// A hook that fails at `point` while the switch is on.
-fn switch(point: HistoryFault) -> (Arc<AtomicBool>, HistoryFaultHook) {
+pub(super) fn switch(point: HistoryFault) -> (Arc<AtomicBool>, HistoryFaultHook) {
     let on = Arc::new(AtomicBool::new(false));
     let o = on.clone();
     let hook: HistoryFaultHook = Arc::new(move |p| {
@@ -548,6 +548,97 @@ async fn clearing_a_room_removes_only_its_events() {
     assert_eq!(left, 1);
 }
 
+/// H3 review B2: `clear_room_with` deletes a room's events and appends the marker and the state
+/// in one transaction. A failure after the deletion and before the commit (the rows were all
+/// written) leaves the room exactly as it was: its events, no marker, no sequence used.
+#[tokio::test]
+async fn clearing_with_events_is_one_transaction() {
+    let d = Dir::new();
+    let (on, hook) = switch(HistoryFault::BeforeCommit);
+    let mut o = d.opts(None);
+    o.fault_hook = Some(hook);
+    let (h, _) = History::open_with(o).await.unwrap();
+    append_all(&h, "room-a", 1, 3).await;
+    h.append(ev("room-b", 4)).await.unwrap();
+    let after = || {
+        vec![
+            NewEvent::new("room-a", "room.history_cleared", br#"{"p":{}}"#.to_vec()),
+            NewEvent::new(
+                "room-a",
+                "room.state",
+                br#"{"p":{"generation":7}}"#.to_vec(),
+            ),
+        ]
+    };
+    // Refused before anything: an event of another room.
+    let mut other = after();
+    other[1].room_id = "room-b".into();
+    assert!(matches!(
+        h.clear_room_with("room-a", other).await,
+        Err(HistoryError::Refused(_))
+    ));
+    on.store(true, Ordering::SeqCst);
+    let e = h.clear_room_with("room-a", after()).await.unwrap_err();
+    assert!(matches!(e, HistoryError::NotSaved(_)), "{e:?}");
+    on.store(false, Ordering::SeqCst);
+    assert_eq!(seqs(&h.recent("room-a", 10).await.unwrap()), [1, 2, 3]);
+    assert_eq!(h.room_oldest_seq("room-a").await.unwrap(), 1);
+    assert_eq!(h.checkpoint().await.unwrap().seq, 4);
+    // Done: the old events are gone, the two new ones follow at the new floor.
+    assert_eq!(h.clear_room_with("room-a", after()).await.unwrap(), 5);
+    let left = h.recent("room-a", 10).await.unwrap();
+    assert_eq!(seqs(&left), [5, 6]);
+    assert_eq!(left[0].kind, "room.history_cleared");
+    assert_eq!(left[1].kind, "room.state");
+    assert_eq!(h.room_oldest_seq("room-a").await.unwrap(), 5);
+    assert_eq!(seqs(&h.recent("room-b", 10).await.unwrap()), [4]);
+    assert_eq!(h.append(ev("room-b", 7)).await.unwrap(), 7);
+    h.close().await.unwrap();
+    let (h, rep) = d.open(None).await;
+    assert_eq!(rep.last_seq, 7);
+    assert_eq!(seqs(&h.recent("room-a", 10).await.unwrap()), [5, 6]);
+    h.close().await.unwrap();
+}
+
+/// H4 (review B5): the retention trim deletes the oldest events older than the cutoff and stops
+/// at an event whose time can't be read, which it reports so the caller can warn.
+#[tokio::test]
+async fn the_retention_trim_stops_at_an_unreadable_time_and_says_so() {
+    let d = Dir::new();
+    let (h, _) = d.open(None).await;
+    let at = |t: &str| format!(r#"{{"t":"{t}","p":{{}}}}"#).into_bytes();
+    let old = at("2020-01-01T00:00:00Z");
+    for body in [
+        old.clone(),
+        old.clone(),
+        br#"{"p":{}}"#.to_vec(),
+        old.clone(),
+    ] {
+        h.append(NewEvent::new("room-a", "message.output", body))
+            .await
+            .unwrap();
+    }
+    let cutoff = time::OffsetDateTime::now_utc();
+    let t = h.trim_before(cutoff, 100).await.unwrap();
+    assert_eq!(
+        t,
+        TrimmedBefore {
+            count: 2,
+            unreadable: true
+        }
+    );
+    assert_eq!(seqs(&h.recent("room-a", 10).await.unwrap()), [3, 4]);
+    let t = h.trim_before(cutoff, 100).await.unwrap();
+    assert_eq!(
+        t,
+        TrimmedBefore {
+            count: 0,
+            unreadable: true
+        }
+    );
+    h.close().await.unwrap();
+}
+
 // ------------------------------------------------------------------ tampering
 
 /// Three events of `room-a` (1 to 3) and one of `room-b` (4), then `tamper` on the closed file.
@@ -762,6 +853,8 @@ async fn only_persistent_json_events_are_accepted() {
         NewEvent::new("room-a", "message.delta", body(1)),
         NewEvent::new("room-a", "screen.snapshot", body(1)),
         NewEvent::new("room-a", "pty.raw", body(1)),
+        // An answer to one device, never a group event.
+        NewEvent::new("room-a", "schedule.list.result", body(1)),
         NewEvent::new(
             "room-a",
             "message.output",
@@ -1569,6 +1662,54 @@ async fn a_flood_of_output_drops_output_before_the_other_kinds() {
     h.close().await.unwrap();
 }
 
+/// The group's orchestration events (`task.state`, `message.agent`, `schedule.*`) are stored,
+/// sealed and read back like the others, a card with a 4 KiB instruction and a 16 KiB original
+/// text fits one body, and a flood of output does not take them (they are not output kinds).
+#[tokio::test]
+async fn orchestration_events_are_stored_and_outlive_an_output_flood() {
+    let d = Dir::new();
+    let limits = Limits {
+        room_output_events: 2,
+        ..Limits::default()
+    };
+    let h = open_limited(&d, limits).await;
+    let card = serde_json::to_vec(&serde_json::json!({
+        "t": "2026-12-08T00:00:00Z",
+        "p": {
+            "draftId": "sch-1",
+            "instruction": "\u{0001}".repeat(4 * 1024),
+            "originalText": "\"".repeat(16 * 1024),
+        },
+        "l": null,
+    }))
+    .unwrap();
+    assert!(card.len() <= MAX_EVENT_BODY, "{}", card.len());
+    let mut kept = Vec::new();
+    for (kind, b) in [
+        ("task.state", body(1)),
+        ("message.agent", body(2)),
+        ("schedule.card", card.clone()),
+        ("schedule.card.update", body(3)),
+        ("schedule.state", body(4)),
+        ("schedule.occurrence", body(5)),
+        ("schedule.clock", body(6)),
+    ] {
+        kept.push(h.append(NewEvent::new("grp-1", kind, b)).await.unwrap());
+    }
+    for i in 0..5 {
+        h.append(ev("grp-1", 100 + i)).await.unwrap();
+    }
+    let got = h.recent("grp-1", 100).await.unwrap();
+    for s in &kept {
+        assert!(seqs(&got).contains(s), "{s} was dropped");
+    }
+    let c = got.iter().find(|e| e.kind == "schedule.card").unwrap();
+    assert_eq!(c.body, card);
+    assert!(!c.redacted);
+    assert_eq!(got.iter().filter(|e| e.kind == "message.output").count(), 2);
+    h.close().await.unwrap();
+}
+
 /// Past the room's total event limit the output goes first too; the others only when no output
 /// is left to drop.
 #[tokio::test]
@@ -1602,4 +1743,306 @@ async fn the_event_limit_takes_output_first_and_the_rest_only_after() {
     assert!(got.iter().all(|e| e.kind != "message.output"));
     assert_eq!(h.room_oldest_seq("room-a").await.unwrap(), out + 1);
     h.close().await.unwrap();
+}
+
+// ------------------------------------------------------------------ set reads (group + lanes)
+
+/// Rooms a, b, c with interleaved events: a=1,4,7,10; b=2,5,8; c=3,6,9; d (not in the set)=11.
+async fn three_rooms(h: &History) {
+    for i in 0..9u64 {
+        let room = ["g-a", "g-b", "g-c"][(i % 3) as usize];
+        h.append(ev(room, i)).await.unwrap();
+    }
+    h.append(ev("g-a", 9)).await.unwrap();
+    h.append(ev("g-d", 10)).await.unwrap();
+}
+
+#[tokio::test]
+async fn set_reads_merge_the_rooms_by_sequence() {
+    let d = Dir::new();
+    let (h, _) = d.open(None).await;
+    three_rooms(&h).await;
+    let set = ["g-a", "g-b", "g-c"];
+
+    let all = h.range_rooms(&set, 0, None, 500).await.unwrap().0;
+    assert_eq!(seqs(&all), (1..=10).collect::<Vec<_>>());
+    assert_eq!(all[1].room_id, "g-b");
+    assert_eq!(all[0].body, body(0));
+    // The order of the ids and a repeated id change nothing.
+    let again = h
+        .range_rooms(&["g-c", "g-a", "g-c", "g-b"], 0, None, 500)
+        .await
+        .unwrap();
+    assert_eq!((all.clone(), false), again);
+    // A room outside the set stays out.
+    let two = h
+        .range_rooms(&["g-a", "g-d"], 0, None, 500)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(seqs(&two), [1, 4, 7, 10, 11]);
+
+    // From is exclusive, to is inclusive, the limit keeps the lowest.
+    let part = h.range_rooms(&set, 3, Some(8), 500).await.unwrap().0;
+    assert_eq!(seqs(&part), [4, 5, 6, 7, 8]);
+    let (part, more) = h.range_rooms(&set, 3, None, 3).await.unwrap();
+    assert_eq!((seqs(&part), more), (vec![4, 5, 6], true));
+    // Exactly what is left, or bounded by `to`: no more.
+    let (part, more) = h.range_rooms(&set, 6, None, 4).await.unwrap();
+    assert_eq!((seqs(&part), more), (vec![7, 8, 9, 10], false));
+    let (part, more) = h.range_rooms(&set, 3, Some(6), 3).await.unwrap();
+    assert_eq!((seqs(&part), more), (vec![4, 5, 6], false));
+    // Walking with the flag sees every event once.
+    let (mut seen, mut from) = (Vec::new(), 0);
+    loop {
+        let (p, more) = h.range_rooms(&set, from, None, 3).await.unwrap();
+        seen.extend(seqs(&p));
+        from = p.last().map_or(from, |e| e.seq);
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(seen, (1..=10).collect::<Vec<_>>());
+    assert!(h.range_rooms(&set, 10, None, 5).await.unwrap().0.is_empty());
+    assert!(
+        h.range_rooms(&set, 4, Some(4), 5)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert!(
+        h.range_rooms(&set, 8, Some(3), 5)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert_eq!(
+        seqs(&h.range_rooms(&set, 0, Some(u64::MAX), 500).await.unwrap().0).len(),
+        10
+    );
+
+    let recent = h.recent_rooms(&set, 4).await.unwrap();
+    assert_eq!(seqs(&recent), [7, 8, 9, 10]);
+    assert_eq!(seqs(&h.recent_rooms(&set, 50).await.unwrap()).len(), 10);
+    assert!(h.recent_rooms(&["g-x"], 5).await.unwrap().is_empty());
+
+    assert_eq!(h.latest_seq_rooms(&set).await, Some(10));
+    assert_eq!(h.latest_seq_rooms(&["g-b", "g-c"]).await, Some(9));
+    assert_eq!(h.latest_seq_rooms(&["g-d", "g-b"]).await, Some(11));
+    assert_eq!(h.latest_seq_rooms(&["g-x"]).await, None);
+    h.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn set_pages_run_newest_first_and_say_whether_there_is_more() {
+    let d = Dir::new();
+    let (h, _) = d.open(None).await;
+    three_rooms(&h).await;
+    let set = ["g-a", "g-b", "g-c"];
+
+    let (p, more) = h.page_rooms(&set, None, 4).await.unwrap();
+    assert_eq!((seqs(&p), more), (vec![10, 9, 8, 7], true));
+    // The boundary is exclusive: the next page starts right below the last one.
+    let (p, more) = h.page_rooms(&set, Some(7), 4).await.unwrap();
+    assert_eq!((seqs(&p), more), (vec![6, 5, 4, 3], true));
+    // Exactly what is left: no more.
+    let (p, more) = h.page_rooms(&set, Some(3), 2).await.unwrap();
+    assert_eq!((seqs(&p), more), (vec![2, 1], false));
+    let (p, more) = h.page_rooms(&set, Some(4), 3).await.unwrap();
+    assert_eq!((seqs(&p), more), (vec![3, 2, 1], false));
+    let (p, more) = h.page_rooms(&set, Some(4), 2).await.unwrap();
+    assert_eq!((seqs(&p), more), (vec![3, 2], true));
+    let (p, more) = h.page_rooms(&set, Some(1), 5).await.unwrap();
+    assert_eq!((seqs(&p), more), (vec![], false));
+    let (p, more) = h.page_rooms(&set, Some(0), 5).await.unwrap();
+    assert_eq!((seqs(&p), more), (vec![], false));
+    let (p, more) = h.page_rooms(&set, Some(u64::MAX), MAX_PAGE).await.unwrap();
+    assert_eq!((p.len(), more), (10, false));
+    // Walking the pages sees every event once.
+    let (mut seen, mut before) = (Vec::new(), None);
+    loop {
+        let (p, more) = h.page_rooms(&set, before, 3).await.unwrap();
+        seen.extend(seqs(&p));
+        before = p.last().map(|e| e.seq);
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(seen, (1..=10).rev().collect::<Vec<_>>());
+    h.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn set_reads_enforce_their_limits_and_check_every_id() {
+    let d = Dir::new();
+    let (h, _) = d.open(None).await;
+    three_rooms(&h).await;
+    let set = ["g-a"];
+    fn refused<T>(r: Result<T, HistoryError>) -> bool {
+        matches!(r, Err(HistoryError::Refused(_)))
+    }
+    let long = "x".repeat(MAX_ROOM_ID + 1);
+
+    for limit in [0, MAX_ROOMS_RANGE + 1] {
+        assert!(
+            refused(h.range_rooms(&set, 0, None, limit).await),
+            "{limit}"
+        );
+    }
+    assert!(h.range_rooms(&set, 0, None, MAX_ROOMS_RANGE).await.is_ok());
+    for limit in [0, MAX_PAGE + 1] {
+        assert!(refused(h.page_rooms(&set, None, limit).await), "{limit}");
+    }
+    for limit in [0, MAX_ROOMS_RECENT + 1] {
+        assert!(refused(h.recent_rooms(&set, limit).await), "{limit}");
+    }
+    assert!(h.recent_rooms(&set, MAX_ROOMS_RECENT).await.is_ok());
+
+    // 64 ids pass, 65 do not (for every read).
+    let names: Vec<String> = (0..65).map(|i| format!("lane-{i}")).collect();
+    let ids: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert!(
+        h.range_rooms(&ids[..64], 0, None, 5)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert!(refused(h.range_rooms(&ids, 0, None, 5).await));
+    assert!(refused(h.page_rooms(&ids, None, 5).await));
+    assert!(refused(h.recent_rooms(&ids, 5).await));
+    assert_eq!(h.latest_seq_rooms(&ids).await, None);
+    // Repeated ids still count against the 65.
+    let repeated = vec!["g-a"; 65];
+    assert!(refused(h.range_rooms(&repeated, 0, None, 5).await));
+
+    // One bad id spoils the set, wherever it stands, even next to good ones.
+    for bad in [
+        "",
+        "bad room",
+        "g-a'--",
+        "g-a' OR '1'='1",
+        "g-a\"; DROP TABLE event; --",
+        "g-a);DELETE FROM event;--",
+        "g-a%",
+        "g-a\0",
+        "g-\u{e9}",
+        long.as_str(),
+    ] {
+        for ids in [vec![bad], vec!["g-a", bad], vec![bad, "g-b"]] {
+            assert!(refused(h.range_rooms(&ids, 0, None, 5).await), "{bad:?}");
+            assert!(refused(h.page_rooms(&ids, None, 5).await), "{bad:?}");
+            assert!(refused(h.recent_rooms(&ids, 5).await), "{bad:?}");
+            assert_eq!(h.latest_seq_rooms(&ids).await, None, "{bad:?}");
+        }
+    }
+    // Nothing was damaged by any of it.
+    assert_eq!(h.room_ids().await.unwrap().len(), 4);
+    assert_eq!(
+        seqs(&h.range_rooms(&set, 0, None, 50).await.unwrap().0),
+        [1, 4, 7, 10]
+    );
+    h.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_empty_set_reads_nothing() {
+    let d = Dir::new();
+    let (h, _) = d.open(None).await;
+    three_rooms(&h).await;
+    assert!(h.range_rooms(&[], 0, None, 5).await.unwrap().0.is_empty());
+    assert_eq!(h.page_rooms(&[], None, 5).await.unwrap(), (vec![], false));
+    assert!(h.recent_rooms(&[], 5).await.unwrap().is_empty());
+    assert_eq!(h.latest_seq_rooms(&[]).await, None);
+    // The limits still apply to an empty set.
+    assert!(matches!(
+        h.range_rooms(&[], 0, None, 0).await,
+        Err(HistoryError::Refused(_))
+    ));
+    h.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn trimming_one_room_leaves_the_others_of_the_set() {
+    let d = Dir::new();
+    let limits = Limits {
+        room_events: 3,
+        ..Limits::default()
+    };
+    let h = open_limited(&d, limits).await;
+    // b and c have 2 events each, a gets 6 and keeps its newest 3.
+    h.append(ev("g-b", 0)).await.unwrap(); // 1
+    for i in 1..=6 {
+        h.append(ev("g-a", i)).await.unwrap(); // 2..=7
+    }
+    h.append(ev("g-c", 7)).await.unwrap(); // 8
+    h.append(ev("g-b", 8)).await.unwrap(); // 9
+    h.append(ev("g-c", 9)).await.unwrap(); // 10
+    let set = ["g-a", "g-b", "g-c"];
+    assert_eq!(h.room_oldest_seq("g-a").await.unwrap(), 5);
+    let all = h.range_rooms(&set, 0, None, 500).await.unwrap().0;
+    assert_eq!(seqs(&all), [1, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(all.iter().filter(|e| e.room_id == "g-b").count(), 2);
+    assert_eq!(all.iter().filter(|e| e.room_id == "g-c").count(), 2);
+    let (p, more) = h.page_rooms(&set, None, 100).await.unwrap();
+    assert_eq!((seqs(&p), more), (vec![10, 9, 8, 7, 6, 5, 1], false));
+    // Clearing one room is the same for a set read.
+    h.clear_room("g-a").await.unwrap();
+    let all = h.range_rooms(&set, 0, None, 500).await.unwrap().0;
+    assert_eq!(seqs(&all), [1, 8, 9, 10]);
+    assert_eq!(h.latest_seq_rooms(&["g-a"]).await, None);
+    assert_eq!(h.latest_seq_rooms(&set).await, Some(10));
+    h.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_set_read_stays_below_the_frame_size_and_keeps_the_newest() {
+    let d = Dir::new();
+    let (h, _) = d.open(None).await;
+    // Each is more than half a frame: two never fit together.
+    let big = sized(MAX_FRAME_BYTES / 2 + 1024);
+    for room in ["g-a", "g-b", "g-a"] {
+        h.append(NewEvent::new(room, "message.output", big.clone()))
+            .await
+            .unwrap();
+    }
+    let set = ["g-a", "g-b"];
+    // The size cap cuts the range: the flag says so, although far fewer than `limit` came.
+    let (got, more) = h.range_rooms(&set, 0, None, 500).await.unwrap();
+    assert_eq!((seqs(&got), more), (vec![1], true));
+    let (got, more) = h.range_rooms(&set, 1, None, 500).await.unwrap();
+    assert_eq!((seqs(&got), more), (vec![2], true));
+    let (got, more) = h.range_rooms(&set, 2, None, 500).await.unwrap();
+    assert_eq!((seqs(&got), more), (vec![3], false));
+    // Bounded by `to`, the cut is still reported.
+    let (got, more) = h.range_rooms(&set, 0, Some(2), 500).await.unwrap();
+    assert_eq!((seqs(&got), more), (vec![1], true));
+    let (p, more) = h.page_rooms(&set, None, 100).await.unwrap();
+    assert_eq!((seqs(&p), more), (vec![3], true));
+    let (p, more) = h.page_rooms(&set, Some(3), 100).await.unwrap();
+    assert_eq!((seqs(&p), more), (vec![2], true));
+    assert_eq!(seqs(&h.recent_rooms(&set, 50).await.unwrap()), [3]);
+    h.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_set_read_fails_on_a_row_that_fails_its_seal() {
+    let (d, h) = tampered(|c| {
+        c.execute("UPDATE event SET room_id = 'room-b' WHERE seq = 2", [])
+            .unwrap();
+    })
+    .await;
+    // Row 2 now says another room: its seal no longer opens.
+    assert!(matches!(
+        h.range_rooms(&["room-a", "room-b"], 0, None, 50).await,
+        Err(HistoryError::Corrupt(_))
+    ));
+    assert!(matches!(
+        h.recent_rooms(&["room-a", "room-b"], 50).await,
+        Err(HistoryError::Corrupt(_))
+    ));
+    h.close().await.unwrap();
+    drop(d);
 }

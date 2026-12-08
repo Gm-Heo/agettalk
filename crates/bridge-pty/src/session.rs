@@ -75,6 +75,10 @@ pub struct SpawnOptions {
     pub cwd_dir: Option<std::os::fd::OwnedFd>,
     /// The identity check (see [`IdentityCheck`]).
     pub identity: Option<IdentityCheck>,
+    /// The one exception to the environment rule: the Bridge-made `AGETTALK_MCP_URL` and
+    /// `AGETTALK_MCP_TOKEN` of a lane session (see [`crate::env::McpEnv`]). Set on the child after
+    /// [`SpawnSpec::env`], which itself may still hold no `AGETTALK_*` name.
+    pub mcp_env: Option<Arc<crate::env::McpEnv>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +133,140 @@ const STARTUP_DSR_WINDOW: Duration = Duration::from_secs(5);
 
 /// The fixed, server-generated reply to the ConPTY startup query.
 const STARTUP_DSR_REPLY: &[u8] = b"\x1b[1;1R";
+
+/// Masks one secret (the lane's run token) in the output stream, across chunk boundaries: every
+/// occurrence becomes the same number of `*` (the terminal layout stays). A chunk that ends with
+/// at least [`OutputMask::HOLD_MIN`] bytes of the secret's beginning keeps them back until the
+/// next chunk (or EOF) shows whether the secret follows; a shorter beginning goes out as is and
+/// the rest of the secret is masked if the next chunk starts with it (at most `HOLD_MIN - 1`
+/// bytes of the secret are ever shown, and an ordinary output end is never held back for a
+/// single matching letter).
+///
+/// An occurrence with ANSI CSI sequences (`ESC [ ... final`), CR or LF inside it (a CLI that
+/// wraps or colors a long line) is masked too when it lies within one read (with what was held
+/// back): only its own bytes become `*`, the sequences stay. Such an occurrence split across
+/// two reads is **not** caught (the first part has gone out by then, and holding back every
+/// chunk end that might start one would delay ordinary output); neither are other escapes
+/// (OSC, two-byte `ESC x`) inside it nor any other spelling (THREAT_MODEL T74).
+struct OutputMask {
+    secret: Vec<u8>,
+    held: Vec<u8>,
+    /// Bytes of the secret's beginning that went out at the end of the last chunk.
+    emitted_prefix: usize,
+}
+
+impl OutputMask {
+    const HOLD_MIN: usize = 8;
+
+    fn new(secret: Vec<u8>) -> Self {
+        Self {
+            secret,
+            held: Vec::new(),
+            emitted_prefix: 0,
+        }
+    }
+
+    fn feed(&mut self, data: &[u8]) -> Vec<u8> {
+        let n = self.secret.len();
+        let mut buf = std::mem::take(&mut self.held);
+        buf.extend_from_slice(data);
+        if n == 0 {
+            return buf;
+        }
+        let mut start = 0;
+        let ep = std::mem::take(&mut self.emitted_prefix);
+        if ep > 0
+            && let Some(rest) = self.secret.get(ep..)
+        {
+            if buf.len() < rest.len() && rest.starts_with(&buf) {
+                // Still inside the secret: all of it is masked, and more may follow.
+                buf.fill(b'*');
+                self.emitted_prefix = ep + buf.len();
+                return buf;
+            }
+            if buf.starts_with(rest) {
+                buf[..rest.len()].fill(b'*');
+                start = rest.len();
+            }
+        }
+        // Whole occurrences.
+        let mut i = start;
+        while i + n <= buf.len() {
+            if buf[i..i + n] == self.secret[..] {
+                buf[i..i + n].fill(b'*');
+                i += n;
+            } else {
+                i += 1;
+            }
+        }
+        self.mask_interleaved(&mut buf);
+        // The longest end of the chunk that is a beginning of the secret.
+        let len = buf.len();
+        let max_k = (n - 1).min(len - start);
+        let k = (1..=max_k)
+            .rev()
+            .find(|&k| buf[len - k..] == self.secret[..k])
+            .unwrap_or(0);
+        if k >= Self::HOLD_MIN {
+            self.held = buf.split_off(len - k);
+        } else {
+            self.emitted_prefix = k;
+        }
+        buf
+    }
+
+    /// Occurrences in `buf` with CSI sequences, CR or LF between their bytes: compared on the
+    /// other bytes only, and those become `*` (see the type's docs). Never changes a byte that
+    /// is not part of a whole match, so ordinary output is untouched.
+    fn mask_interleaved(&self, buf: &mut [u8]) {
+        let n = self.secret.len();
+        if n == 0 || !buf.iter().any(|&b| matches!(b, 0x1b | b'\r' | b'\n')) {
+            return;
+        }
+        // Where the bytes are that are not CR, LF or part of a CSI sequence.
+        let mut pos = Vec::with_capacity(buf.len());
+        let mut i = 0;
+        while i < buf.len() {
+            match buf[i] {
+                b'\r' | b'\n' => i += 1,
+                0x1b if buf.get(i + 1) == Some(&b'[') => {
+                    // Parameters and intermediates up to the final byte (0x40..=0x7E), which
+                    // goes too; an unfinished one runs to the end of `buf`.
+                    i += 2;
+                    while i < buf.len() && !(0x40..=0x7e).contains(&buf[i]) {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                _ => {
+                    pos.push(i);
+                    i += 1;
+                }
+            }
+        }
+        let mut j = 0;
+        while j + n <= pos.len() {
+            if pos[j..j + n]
+                .iter()
+                .zip(&self.secret)
+                .all(|(&p, &s)| buf[p] == s)
+            {
+                for &p in &pos[j..j + n] {
+                    buf[p] = b'*';
+                }
+                j += n;
+            } else {
+                j += 1;
+            }
+        }
+    }
+
+    /// EOF: what was held back goes out (it was not the secret).
+    fn flush(&mut self) -> Vec<u8> {
+        self.emitted_prefix = 0;
+        std::mem::take(&mut self.held)
+    }
+}
 
 /// Counts `ESC [ 6 n` (DSR cursor position request) occurrences across chunk boundaries.
 /// Used on Windows only to detect the ConPTY startup query.
@@ -280,6 +418,18 @@ impl PtySession {
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
+        if let Some(mcp) = &options.mcp_env {
+            for (k, v) in mcp.pairs() {
+                cmd.env(k, v);
+            }
+        }
+        // The lane's own run token never reaches the room's output (a CLI that echoes its
+        // environment, `env`, a debug print): masked in the reader, before any consumer.
+        let mut mask = options
+            .mcp_env
+            .as_ref()
+            .and_then(|m| m.token_bytes())
+            .map(OutputMask::new);
         let mut child = pair
             .slave
             .spawn_command(cmd)
@@ -405,14 +555,20 @@ impl PtySession {
                             // the startup window. Later queries come from the child's output,
                             // which must never make the bridge type into the child's input.
                             gate.on_output(&buf[..n], Instant::now());
-                            if tx
-                                .blocking_send(PtyEvent::Output(buf[..n].to_vec()))
-                                .is_err()
-                            {
+                            let out = match mask.as_mut() {
+                                Some(m) => m.feed(&buf[..n]),
+                                None => buf[..n].to_vec(),
+                            };
+                            if !out.is_empty() && tx.blocking_send(PtyEvent::Output(out)).is_err() {
                                 break;
                             }
                         }
                     }
+                }
+                if let Some(rest) = mask.as_mut().map(OutputMask::flush)
+                    && !rest.is_empty()
+                {
+                    let _ = tx.blocking_send(PtyEvent::Output(rest));
                 }
                 let (code, success) = status_rx.recv().unwrap_or((u32::MAX, false));
                 let _ = tx.blocking_send(PtyEvent::Exited { code, success });
@@ -501,7 +657,7 @@ mod tests {
     use std::sync::mpsc::{RecvTimeoutError, sync_channel};
     use std::time::{Duration, Instant};
 
-    use super::{DsrScanner, StartupDsrGate};
+    use super::{DsrScanner, OutputMask, StartupDsrGate};
 
     /// M4: only the first query in the startup window is answered; a flood of later queries
     /// from child output produces no further replies (and the handoff never blocks).
@@ -553,5 +709,108 @@ mod tests {
         assert_eq!(s.count(b"\x1b\x1b[6n"), 1);
         assert_eq!(s.count(b"\x1b[5n\x1b[6"), 0);
         assert_eq!(s.count(b"x"), 0);
+    }
+
+    const SECRET: &[u8] = b"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_abcde";
+
+    /// Feed `chunks` through a mask, then EOF; the whole output.
+    fn masked(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut m = OutputMask::new(SECRET.to_vec());
+        let mut out = Vec::new();
+        for c in chunks {
+            out.extend(m.feed(c));
+        }
+        out.extend(m.flush());
+        out
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// Item 6: the lane's token never leaves the session, whole or split across reads; the
+    /// layout (byte count) stays; other output is untouched.
+    #[test]
+    fn output_mask_hides_the_token_across_chunks() {
+        assert_eq!(SECRET.len(), 43);
+        let line = [b"TOKEN=".as_slice(), SECRET, b"\r\n"].concat();
+        let out = masked(&[&line]);
+        assert_eq!(out.len(), line.len());
+        assert!(!contains(&out, SECRET));
+        assert!(contains(&out, &[b'*'; 43]));
+        // Every split point, in two and three chunks.
+        for cut in 1..line.len() {
+            let out = masked(&[&line[..cut], &line[cut..]]);
+            assert_eq!(out.len(), line.len(), "cut {cut}");
+            // At most HOLD_MIN - 1 bytes of the token were shown (a short beginning).
+            assert!(
+                !contains(&out, &SECRET[..OutputMask::HOLD_MIN]),
+                "cut {cut}"
+            );
+            assert!(
+                !contains(&out, &SECRET[OutputMask::HOLD_MIN..]),
+                "cut {cut}"
+            );
+            for cut2 in cut + 1..line.len() {
+                let out = masked(&[&line[..cut], &line[cut..cut2], &line[cut2..]]);
+                assert_eq!(out.len(), line.len(), "cut {cut} {cut2}");
+                assert!(
+                    !contains(&out, &SECRET[OutputMask::HOLD_MIN..]),
+                    "{cut} {cut2}"
+                );
+            }
+        }
+        // Plain output is untouched, also when it ends like the token begins.
+        assert_eq!(masked(&[b"hello ", b"world"]), b"hello world".to_vec());
+        let near = [b"x ".as_slice(), &SECRET[..20]].concat();
+        assert_eq!(masked(&[&near, b" y"]), [near.as_slice(), b" y"].concat());
+        // A short matching end goes out at once (never held for one letter).
+        let mut m = OutputMask::new(SECRET.to_vec());
+        assert_eq!(m.feed(b"prompt A"), b"prompt A".to_vec());
+    }
+
+    /// A token wrapped (CR LF) or colored (CSI sequences) inside one read is masked: its own
+    /// bytes become `*`, the sequences and line breaks stay, the length stays.
+    #[test]
+    fn output_mask_hides_a_token_broken_by_escapes_or_line_breaks() {
+        let cases: [Vec<u8>; 3] = [
+            [b"T=", &SECRET[..20], b"\r\n", &SECRET[20..], b" end"].concat(),
+            [
+                b"\x1b[1mT=\x1b[31m",
+                &SECRET[..5],
+                b"\x1b[0m\x1b[32;1m",
+                &SECRET[5..30],
+                b"\n",
+                &SECRET[30..],
+                b"\x1b[0m\r\n",
+            ]
+            .concat(),
+            [&SECRET[..1], b"\x1b[K\r\n", &SECRET[1..]].concat(),
+        ];
+        for line in cases {
+            let out = masked(&[&line]);
+            assert_eq!(out.len(), line.len());
+            let stars = out.iter().filter(|&&b| b == b'*').count();
+            assert_eq!(stars, SECRET.len(), "{}", String::from_utf8_lossy(&out));
+            // Everything that is not the token is as it was.
+            for (a, b) in line.iter().zip(&out) {
+                assert!(a == b || *b == b'*');
+            }
+            // The sequences and line breaks are all still there.
+            let breaks = |v: &[u8]| {
+                v.iter()
+                    .filter(|&&b| matches!(b, 0x1b | b'\r' | b'\n'))
+                    .count()
+            };
+            assert_eq!(breaks(&out), breaks(&line));
+        }
+        // Ordinary colored, wrapped output is untouched, also with part of the token in it.
+        let plain = [
+            b"\x1b[31mred\x1b[0m\r\nx ".as_slice(),
+            &SECRET[..20],
+            b"\r\n",
+        ]
+        .concat();
+        assert_eq!(masked(&[&plain]), plain);
     }
 }

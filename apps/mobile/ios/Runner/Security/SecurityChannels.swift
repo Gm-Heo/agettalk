@@ -130,6 +130,45 @@ final class SecurityChannels: NSObject, FlutterStreamHandler {
       }
     case "credential.commit":
       try commit(a, result)
+    case "credential.renew":
+      let bridgeId = try a.string("bridgeId")
+      let alias = try a.string("alias")
+      let deviceId = try a.string("deviceId")
+      let certificate = try a.bytes("certificateDer")
+      let caCertificate = try a.bytes("caCertDer")
+      // Same key and alias: open connections keep working and are not retired.
+      run(keyQueue, result) {
+        try CredentialManager.renew(
+          bridgeId: bridgeId, alias: alias, deviceId: deviceId, certificateDer: certificate,
+          caCertDer: caCertificate)
+        return nil
+      }
+    // PROTOCOL.md §1.4: the announced next server key. 미검증 (Mac 빌드 필요).
+    case "credential.pinNext":
+      let bridgeId = try a.string("bridgeId")
+      let next = try a.bytes("spkiDer")
+      let current = try a.bytes("currentSpkiDer")
+      let until = try a.string("until")
+      let signature = try a.bytes("signature")
+      run(keyQueue, result) {
+        let pinned = try CredentialManager.pinNext(
+          bridgeId: bridgeId, nextSpki: next, currentSpki: current, until: until,
+          signature: signature)
+        return ["pin": pinned.pin.text, "untilMillis": pinned.untilMillis] as [String: Any]
+      }
+    case "credential.pinNextClear":
+      let bridgeId = try a.string("bridgeId")
+      run(keyQueue, result) {
+        try CredentialManager.clearNext(bridgeId: bridgeId)
+        return nil
+      }
+    case "credential.pinPromote":
+      let bridgeId = try a.string("bridgeId")
+      let pin = try a.pin()
+      run(keyQueue, result) {
+        try CredentialManager.promote(bridgeId: bridgeId, pin: pin)
+        return nil
+      }
     case "credential.get":
       let bridgeId = try a.string("bridgeId")
       run(keyQueue, result) {
@@ -140,6 +179,11 @@ final class SecurityChannels: NSObject, FlutterStreamHandler {
         ]
         // Only records written with a name have one (v1 records do not).
         if let name = c.displayName { reply["displayName"] = name }
+        // Only while an announced next pin is accepted (PROTOCOL.md §1.4).
+        if let next = try CredentialManager.nextPin(bridgeId: bridgeId) {
+          reply["nextPin"] = next.pin.text
+          reply["nextPinUntil"] = next.untilMillis
+        }
         return reply
       }
     case "credential.list":
@@ -537,6 +581,7 @@ struct Arguments {
       profileDigest: try bytes("profileDigest"),
       cwd: try string("cwd"),
       keyId: try string("keyId"),
+      keyFingerprint: try string("keyFingerprint"),
       hostKey: try string("hostKey"),
       text: try string("text"),
       textDigest: try bytes("textDigest"),

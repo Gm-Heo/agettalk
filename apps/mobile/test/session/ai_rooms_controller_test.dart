@@ -619,6 +619,129 @@ void main() {
     });
   });
 
+  group('H3·H5·H6·G5', () {
+    test(
+      'history.clear: one command, items cleared only by room.history_cleared, errors shown',
+      () async {
+        final h = H();
+        await h.online();
+        await h.live('message.output', out('m-1', 'old'), seq: 1);
+        await h.live('room.state', aiState(phase: 'ended'));
+        h.ai.clearHistory(room);
+        final req = h.bridge.last('history.clear');
+        expect(h.bridge.payload(req), {'roomId': room});
+        expect(
+          () => h.ai.clearHistory(room),
+          throwsStateError,
+          reason: 'one at a time',
+        );
+        await h.live('history.clear.result', {
+          'v': 1,
+          'roomId': room,
+        }, crid: h.bridge.crid(req));
+        expect(h.r.clearRequestId, isNull);
+        expect(h.r.items.whereType<AiOutputItem>(), hasLength(1));
+        await h.live('room.history_cleared', {'v': 1, 'roomId': room}, seq: 2);
+        expect(h.r.items.whereType<AiOutputItem>(), isEmpty);
+        expect(
+          h.r.items.whereType<AiNoticeItem>().single.code,
+          'history.cleared',
+        );
+        // A refusal (the CLI runs) is shown; nothing is sent again.
+        h.ai.clearHistory(room);
+        final again = h.bridge.last('history.clear');
+        await h.live('error', {
+          'code': 'command.illegal_state',
+          'message': 'x',
+        }, crid: h.bridge.crid(again));
+        expect(h.r.lastError, 'command.illegal_state');
+        expect(h.r.clearRequestId, isNull);
+        expect(h.bridge.ofType('history.clear'), hasLength(2));
+        // Locked: refused.
+        h.repo.lock();
+        expect(() => h.ai.clearHistory(room), throwsStateError);
+      },
+    );
+
+    test('clearLocal empties memory only; lock also drops the draft', () async {
+      final h = H();
+      await h.online();
+      await h.live('message.output', out('m-1', 'secret-ish'), seq: 1);
+      h.r.draft = 'half typed';
+      final sent = h.bridge.sent.length;
+      h.ai.clearLocal(roomId: room);
+      expect(h.r.items, isEmpty);
+      expect(h.r.hasOlder, isTrue, reason: 'can be loaded again');
+      expect(h.r.draft, 'half typed');
+      expect(h.bridge.sent.length, sent, reason: 'nothing is sent');
+      h.repo.lock();
+      expect(h.r.draft, isEmpty);
+    });
+
+    test(
+      'a history.page answer that arrives after clearLocal is dropped; only the live one counts',
+      () async {
+        final h = H();
+        await h.connect();
+        await h.snapshot([
+          hist(20, 'message.output', out('m-20', 'x')),
+        ], more: true);
+        await h.complete(20);
+        expect(h.ai.loadOlder(room), isTrue);
+        final stale = h.bridge.last('history.page');
+        h.ai.clearLocal(roomId: room);
+        expect(h.r.items, isEmpty);
+        // The answer to the request from before the clear: nothing comes back.
+        await h.live('history.page.result', {
+          'v': 1,
+          'roomId': room,
+          'events': [hist(19, 'message.output', out('m-19', 'old'))],
+          'more': false,
+        }, crid: h.bridge.crid(stale));
+        expect(h.r.items, isEmpty);
+        expect(h.r.hasOlder, isTrue, reason: 'still loadable');
+        // A new request after the clear is the live one, and its answer is applied.
+        expect(h.ai.loadOlder(room), isTrue);
+        final live = h.bridge.last('history.page');
+        expect(h.bridge.crid(live), isNot(h.bridge.crid(stale)));
+        await h.live('history.page.result', {
+          'v': 1,
+          'roomId': room,
+          'events': [hist(20, 'message.output', out('m-20', 'again'))],
+          'more': false,
+        }, crid: h.bridge.crid(live));
+        expect(
+          h.r.items.whereType<AiOutputItem>().map((i) => i.messageId),
+          ['m-20'],
+        );
+      },
+    );
+
+    test('a draft is never sent on reconnect', () async {
+      final h = H();
+      await h.online();
+      h.r.draft = 'later';
+      await h.reconnect();
+      await h.complete(0);
+      expect(h.bridge.ofType('message.send'), isEmpty);
+      expect(h.r.draft, 'later');
+    });
+
+    test('a pending card past expiresAt shows expired while offline', () async {
+      final h = H();
+      await h.online();
+      await h.live('interaction.detected', detected(), seq: 3);
+      final c = h.r.items.whereType<AiApprovalCard>().single;
+      expect(h.ai.shownCardState(c), AiInteractionState.pending);
+      h.bridge.drop();
+      await pumpEventQueue();
+      h.now = DateTime.utc(2026, 12, 7, 0, 5);
+      expect(h.ai.shownCardState(c), AiInteractionState.expired);
+      expect(h.ai.answerable(c), isFalse);
+      expect(c.state, AiInteractionState.pending, reason: 'server state unchanged');
+    });
+  });
+
   group('approval', () {
     Future<(H, AiApprovalCard)> card() async {
       final h = H();

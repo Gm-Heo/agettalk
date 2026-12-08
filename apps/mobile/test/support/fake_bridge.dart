@@ -81,10 +81,20 @@ class FakeConnector implements BridgeConnector {
     this.bridgeId = fbBridgeId,
     this.deviceId = fbDeviceId,
     this.historyEpoch,
+    this.aiGroup = false,
+    this.aiOrch = false,
+    this.aiSched = false,
   });
 
   final String bridgeId;
   final String deviceId;
+
+  /// hello 가 `ai.group.v1`(AI Talk 단체방)도 알린다([historyEpoch] 가 있을 때만 의미가 있다).
+  bool aiGroup;
+
+  /// hello 가 `ai.orch.v1`(작업·위임)·`ai.sched.v1`(스케줄)도 알린다([aiGroup] 일 때만 의미가 있다).
+  bool aiOrch;
+  bool aiSched;
 
   /// 값이 있으면 hello 가 `ai.v1` 과 이 epoch 를 알린다. 시험이 바꿀 수 있다(기록 재생성).
   String? historyEpoch;
@@ -104,6 +114,9 @@ class FakeConnector implements BridgeConnector {
           deviceId: deviceId,
           historyEpoch: historyEpoch,
           sequence: helloSequence,
+          aiGroup: aiGroup,
+          aiOrch: aiOrch,
+          aiSched: aiSched,
         ),
       );
     opened.add(c);

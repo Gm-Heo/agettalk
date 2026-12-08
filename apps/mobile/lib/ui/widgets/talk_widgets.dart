@@ -1,0 +1,732 @@
+/// AI Talk 화면 조각 (설계 ai-talk-group §1·§3·§5).
+///
+/// - 원격 텍스트(이름·출력·excerpt·토큰)는 [PlainRemoteText]/[serverToken] 으로만 그리고, 위젯 key·
+///   명령에 넣지 않는다(key 는 agentId·고정 문자열).
+/// - typing 점은 `MediaQuery.disableAnimations` 이면 움직이지 않는다.
+/// - lane ID 는 여기 어디에도 보이지 않는다.
+library;
+
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+
+import '../../protocol/ai_talk.dart';
+import '../../protocol/ai_talk_routing.dart';
+import '../../session/ai_room_model.dart' show AiDelivery;
+import '../../session/ai_talk_controller.dart';
+import '../../session/ai_talk_model.dart';
+import '../talk_icons.dart';
+import '../talk_text.dart';
+import '../theme.dart';
+import 'delivery_chip.dart';
+import 'safe_cli_text.dart';
+import 'ui_kit.dart';
+
+/// 위젯 키 접미사: 줄(에이전트 + 프로젝트). root 줄은 agentId 그대로.
+String talkLaneTag(TalkParticipant a) =>
+    a.project == null ? a.agentId : '${a.agentId}#${a.project}';
+
+/// 사람에게 보일 줄 이름: `이름` 또는 `이름 · #프로젝트`.
+String talkLaneName(TalkParticipant a) => a.project == null
+    ? displayRemoteName(a.name)
+    : '${displayRemoteName(a.name)} · #${serverToken(a.project!, maxChars: 40)}';
+
+/// 상단 참가자 칩(에이전트마다 하나): 아이콘·이름·대표 상태 점·"추정". lane 이 여럿이면 대표 lane 의
+/// 프로젝트와 나머지 수를 작게 붙인다(대표 = [AiTalkController.participant]).
+class TalkParticipantChip extends StatelessWidget {
+  const TalkParticipantChip({
+    super.key,
+    required this.participant,
+    required this.talk,
+    required this.onTap,
+  });
+
+  final TalkParticipant participant;
+  final AiTalkController talk;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final a = participant;
+    final (tone, filled) = talkStateTone(a.state);
+    final laneCount = talk.lanesOf(a.agentId).length;
+    final where = laneCount > 1
+        ? '${a.project == null ? 'root' : '#${serverToken(a.project!, maxChars: 16)}'}'
+              ' +${laneCount - 1}'
+        : null;
+    final label = '${displayRemoteName(a.name)}, ${talkStateLabel(a.state)}'
+        '${a.estimated ? ', $talkEstimatedMark' : ''}'
+        '${where == null ? '' : ', $where'}';
+    return Semantics(
+      button: true,
+      label: label,
+      excludeSemantics: true,
+      child: InkWell(
+        key: ValueKey('talk-chip-${a.agentId}'),
+        borderRadius: BorderRadius.circular(Radii.input),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(Space.x1, Space.x1, Space.x3, Space.x1),
+          decoration: BoxDecoration(
+            color: p.surface,
+            borderRadius: BorderRadius.circular(Radii.input),
+            border: Border.all(color: p.border),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  TalkAvatar(participant: a, talk: talk, size: 24),
+                  Positioned(
+                    right: -2,
+                    bottom: -2,
+                    child: StatusDot(tone: tone, filled: filled, size: 9),
+                  ),
+                ],
+              ),
+              const SizedBox(width: Space.x2),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 120),
+                child: Text(
+                  displayRemoteName(a.name),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.labelMedium?.copyWith(color: p.text),
+                ),
+              ),
+              if (a.estimated) ...[
+                const SizedBox(width: Space.x1),
+                Text(
+                  talkEstimatedMark,
+                  key: ValueKey('talk-chip-estimated-${a.agentId}'),
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(color: p.warn),
+                ),
+              ],
+              if (where != null) ...[
+                const SizedBox(width: Space.x1),
+                Text(
+                  where,
+                  key: ValueKey('talk-chip-lanes-${a.agentId}'),
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(color: p.textMuted),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 점 세 개. 애니메이션을 끈 기기에서는 고정된 점.
+class TalkTypingDots extends StatefulWidget {
+  const TalkTypingDots({super.key, this.color});
+  final Color? color;
+
+  @override
+  State<TalkTypingDots> createState() => _TalkTypingDotsState();
+}
+
+class _TalkTypingDotsState extends State<TalkTypingDots> with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1200),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final still = MediaQuery.of(context).disableAnimations;
+    if (still) {
+      _c.stop();
+    } else if (!_c.isAnimating) {
+      _c.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final color = widget.color ?? AppPalette.of(context).textMuted;
+    final still = MediaQuery.of(context).disableAnimations;
+    Widget dot(double o) => Container(
+      width: 6,
+      height: 6,
+      margin: const EdgeInsets.symmetric(horizontal: 2),
+      decoration: BoxDecoration(color: color.withValues(alpha: o), shape: BoxShape.circle),
+    );
+    if (still) {
+      return Row(
+        key: const ValueKey('talk-typing-static'),
+        mainAxisSize: MainAxisSize.min,
+        children: [dot(0.9), dot(0.6), dot(0.35)],
+      );
+    }
+    return AnimatedBuilder(
+      animation: _c,
+      builder: (context, _) => Row(
+        key: const ValueKey('talk-typing-animated'),
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var i = 0; i < 3; i++)
+            dot(0.3 + 0.7 * (0.5 + 0.5 * math.sin((_c.value - i * 0.18) * 2 * math.pi))),
+        ],
+      ),
+    );
+  }
+}
+
+/// 에이전트 한 명의 typing 줄(아바타 + 점 말풍선).
+class TalkTypingRow extends StatelessWidget {
+  const TalkTypingRow({super.key, required this.participant, required this.talk});
+  final TalkParticipant participant;
+  final AiTalkController talk;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    return Semantics(
+      label: '${talkLaneName(participant)} $talkTypingSemantics',
+      excludeSemantics: true,
+      child: Padding(
+        key: ValueKey('talk-typing-${talkLaneTag(participant)}'),
+        padding: const EdgeInsets.symmetric(vertical: Space.x1),
+        child: Row(
+          children: [
+            TalkAvatar(participant: participant, talk: talk, size: 24),
+            const SizedBox(width: Space.x2),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x3),
+              decoration: BoxDecoration(
+                color: p.surface,
+                border: Border.all(color: p.border),
+                borderRadius: const BorderRadius.only(
+                  topLeft: Radius.circular(Radii.bubbleTail),
+                  topRight: Radius.circular(Radii.bubble),
+                  bottomLeft: Radius.circular(Radii.bubble),
+                  bottomRight: Radius.circular(Radii.bubble),
+                ),
+              ),
+              child: const TalkTypingDots(),
+            ),
+            if (participant.project != null) ...[
+              const SizedBox(width: Space.x2),
+              Text(
+                '#${serverToken(participant.project!, maxChars: 24)}',
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(color: p.textDim),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 내(또는 다른 기기의) 메시지.
+class TalkUserBubble extends StatelessWidget {
+  const TalkUserBubble({super.key, required this.item, this.nameOf});
+  final TalkMessage item;
+
+  /// agentId → 표시 이름(대상 줄).
+  final String Function(String agentId)? nameOf;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    final text = item.secret ? '비밀 입력 (값은 표시하지 않음)' : (item.text ?? '(지움)');
+    final targets = item.targets;
+    return Align(
+      alignment: Alignment.centerRight,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.8),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: Space.x1),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: Space.x4, vertical: Space.x3),
+                decoration: BoxDecoration(
+                  color: item.mine ? p.accent : p.surfaceAlt,
+                  borderRadius: const BorderRadius.only(
+                    topLeft: Radius.circular(Radii.bubble),
+                    topRight: Radius.circular(Radii.bubbleTail),
+                    bottomLeft: Radius.circular(Radii.bubble),
+                    bottomRight: Radius.circular(Radii.bubble),
+                  ),
+                ),
+                child: PlainRemoteText(
+                  capDisplayLines(text),
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: item.mine ? p.onAccent : p.text,
+                    fontStyle: item.secret ? FontStyle.italic : null,
+                  ),
+                ),
+              ),
+              const SizedBox(height: Space.x1),
+              Wrap(
+                spacing: Space.x2,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (targets.isNotEmpty && nameOf != null)
+                    Text(
+                      '→ ${targets.map((t) => displayRemoteName(nameOf!(t))).join(', ')}',
+                      key: ValueKey('talk-targets-${item.clientRequestId}'),
+                      style: theme.textTheme.labelSmall?.copyWith(color: p.textDim),
+                    ),
+                  if (item.mine) DeliveryChip(look: talkDeliveryLook(item)),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 에이전트 출력(에이전트마다 독립 말풍선). 진행 중이면 커서를 붙인다.
+class TalkAgentBubble extends StatelessWidget {
+  const TalkAgentBubble({
+    super.key,
+    required this.item,
+    required this.participant,
+    required this.talk,
+    this.onScreenView,
+  });
+
+  final TalkMessage item;
+  final TalkParticipant? participant;
+  final AiTalkController talk;
+
+  /// 화면 모드로 만든 출력일 때 "보기" 버튼.
+  final VoidCallback? onScreenView;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    final o = item.output!;
+    final name = participant == null ? '에이전트' : displayRemoteName(participant!.name);
+    final project = item.project;
+    final body = o.text + (o.isFinal ? '' : ' ▍');
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: Space.x1),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TalkAvatar(participant: participant, talk: talk, size: 28),
+          const SizedBox(width: Space.x2),
+          Flexible(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        project == null ? name : '$name · #${serverToken(project, maxChars: 40)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(color: p.textMuted),
+                      ),
+                    ),
+                    // 스케줄 실행의 출력(휴대폰이 붙인 표시, 서버가 출력마다 알리는 것이 아니다).
+                    if (item.scheduled != null) ...[
+                      const SizedBox(width: Space.x1),
+                      const Tag(
+                        talkScheduledBadge,
+                        key: ValueKey('talk-scheduled-badge'),
+                        icon: Icons.schedule,
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: Space.x1),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x2),
+                  decoration: BoxDecoration(
+                    color: p.surface,
+                    border: Border.all(color: p.border),
+                    borderRadius: const BorderRadius.only(
+                      topLeft: Radius.circular(Radii.bubbleTail),
+                      topRight: Radius.circular(Radii.bubble),
+                      bottomLeft: Radius.circular(Radii.bubble),
+                      bottomRight: Radius.circular(Radii.bubble),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      PlainRemoteText(
+                        capDisplayLines(body),
+                        style: AppFonts.monoStyle(fontSize: 13, color: p.text, height: 1.4),
+                      ),
+                      if (o.truncated || o.lowConfidence || o.masked)
+                        Padding(
+                          padding: const EdgeInsets.only(top: Space.x1),
+                          child: Text(
+                            [
+                              if (o.truncated) '잘림',
+                              if (o.lowConfidence) '화면에서 추출 (불확실)',
+                              if (o.masked) '일부 가림',
+                            ].join(' · '),
+                            style: theme.textTheme.labelSmall?.copyWith(color: p.textDim),
+                          ),
+                        ),
+                      if (o.screen && onScreenView != null)
+                        TextButton(
+                          key: ValueKey('talk-screen-view-${item.agentId}'),
+                          onPressed: onScreenView,
+                          child: const Text(talkScreenView),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 시스템 안내·끊김 한 줄.
+class TalkSystemLine extends StatelessWidget {
+  const TalkSystemLine({super.key, required this.text, this.action});
+  final String text;
+
+  /// 줄 끝의 작은 버튼(예: 순서 대기 "지금 보내기", 시작 확인). 없으면 글만.
+  final Widget? action;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final label = Text(
+      text,
+      textAlign: TextAlign.center,
+      style: Theme.of(context).textTheme.labelSmall?.copyWith(color: p.textDim),
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: Space.x2),
+      child: Center(
+        child: action == null
+            ? label
+            : Wrap(
+                alignment: WrapAlignment.center,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: Space.x2,
+                children: [label, action!],
+              ),
+      ),
+    );
+  }
+}
+
+String talkGapLabel(TalkGapItem g) => switch (g.kind) {
+  TalkGapKind.history => '— 이전 대화 일부를 받지 못했습니다 —',
+  TalkGapKind.output => '— 출력 일부가 버려졌습니다 —',
+  TalkGapKind.locked => '— 화면 잠금으로 이 기기의 대화를 지웠습니다 —',
+};
+
+/// `limited?` 안내: 추정이며 에이전트를 빼지 않는다. 근거 한 줄은 일반 텍스트.
+class TalkLimitedNotice extends StatelessWidget {
+  const TalkLimitedNotice({super.key, required this.participant, required this.onMarkLimited});
+  final TalkParticipant participant;
+  final VoidCallback? onMarkLimited;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final excerpt = participant.excerpt;
+    final login = participant.state == TalkAgentState.loginNeeded;
+    return NoticeBanner(
+      key: ValueKey('talk-limited-${participant.agentId}'),
+      tone: Tone.warn,
+      icon: Icons.help_outline,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '${displayRemoteName(participant.name)}: '
+            '${login ? '로그인이 필요해 보입니다' : '사용 한도에 걸린 것 같습니다'} ($talkEstimatedMark)',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(color: p.text),
+          ),
+          if (excerpt != null)
+            Padding(
+              padding: const EdgeInsets.only(top: Space.x1),
+              child: PlainRemoteText(
+                serverToken(excerpt, maxChars: 200),
+                maxLines: 2,
+                style: AppFonts.monoStyle(fontSize: 12, color: p.textMuted),
+              ),
+            ),
+          if (!login && onMarkLimited != null)
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                key: ValueKey('talk-limited-mark-${participant.agentId}'),
+                onPressed: onMarkLimited,
+                child: const Text('한도 표시하기'),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// route_error: 아무것도 보내지 않았다. 고를 수 있는 이름을 보이고, 고르면 초안만 고친다.
+class TalkRouteErrorCard extends StatelessWidget {
+  const TalkRouteErrorCard({
+    super.key,
+    required this.item,
+    required this.onChoice,
+    required this.onDismiss,
+  });
+
+  final TalkRouteErrorItem item;
+  final ValueChanged<String> onChoice;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    final prefix = item.token.startsWith('#') ? '#' : '@';
+    return Container(
+      key: const ValueKey('talk-route-error'),
+      margin: const EdgeInsets.symmetric(vertical: Space.x2),
+      padding: const EdgeInsets.all(Space.x3),
+      decoration: BoxDecoration(
+        color: p.surface,
+        borderRadius: BorderRadius.circular(Radii.control),
+        border: Border.all(color: p.warn.withValues(alpha: 0.6)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.call_split, size: 16, color: p.warn),
+              const SizedBox(width: Space.x2),
+              Expanded(
+                child: Text(
+                  '보내지 않음 · ${talkRouteErrorLabel(item.kind)}',
+                  style: theme.textTheme.bodySmall?.copyWith(color: p.text),
+                ),
+              ),
+              IconButton(
+                key: const ValueKey('talk-route-error-dismiss'),
+                tooltip: '닫기',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.close, size: 16),
+                onPressed: onDismiss,
+              ),
+            ],
+          ),
+          if (item.token.isNotEmpty)
+            Text(
+              serverToken(item.token, maxChars: 40),
+              style: AppFonts.monoStyle(fontSize: 12, color: p.textMuted),
+            ),
+          if (item.choices.isNotEmpty) ...[
+            const SizedBox(height: Space.x2),
+            Wrap(
+              spacing: Space.x2,
+              runSpacing: Space.x2,
+              children: [
+                for (final (i, c) in item.choices.take(12).indexed)
+                  ActionChip(
+                    key: ValueKey('talk-route-choice-$i'),
+                    label: Text('$prefix${serverToken(c, maxChars: 32)}'),
+                    onPressed: () => onChoice(c),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// 접두 토큰(`@이름`·`#프로젝트`)을 칩처럼 그리는 입력 컨트롤러. 보내는 글은 그대로다.
+class TalkComposerController extends TextEditingController {
+  TalkComposerController({super.text});
+
+  @override
+  TextSpan buildTextSpan({
+    required BuildContext context,
+    TextStyle? style,
+    required bool withComposing,
+  }) {
+    final t = text;
+    final end = talkPrefixTokenEnd(t);
+    if (end == 0 || (withComposing && value.composing.isValid)) {
+      return super.buildTextSpan(context: context, style: style, withComposing: withComposing);
+    }
+    final p = AppPalette.of(context);
+    final chip = (style ?? const TextStyle()).copyWith(
+      color: p.accent,
+      fontWeight: FontWeight.w600,
+      backgroundColor: p.accent.withValues(alpha: 0.12),
+    );
+    final spans = <TextSpan>[];
+    var i = 0;
+    for (final m in RegExp(r'[@#]\S+').allMatches(t.substring(0, end))) {
+      if (m.start > i) spans.add(TextSpan(text: t.substring(i, m.start)));
+      spans.add(TextSpan(text: m[0], style: chip));
+      i = m.end;
+    }
+    spans.add(TextSpan(text: t.substring(i)));
+    return TextSpan(style: style, children: spans);
+  }
+}
+
+/// 단체방 메시지의 전달 모양: 에이전트별 상태가 오면 그것을 모아서(모두 `sent` 면 보냄, 하나라도
+/// 실패·모름이면 그쪽), 아니면 단체방 접수 상태.
+DeliveryLook talkDeliveryLook(TalkMessage m) {
+  final s = m.shownState;
+  if (m.perAgent.isEmpty || s == AiDelivery.sending) {
+    return switch (s) {
+      AiDelivery.sending => DeliveryLook.sending,
+      AiDelivery.accepted || AiDelivery.queued => DeliveryLook.waiting,
+      AiDelivery.sent => DeliveryLook.sent,
+      AiDelivery.failed => DeliveryLook.failed,
+      AiDelivery.deliveryUnknown => DeliveryLook.unknown,
+    };
+  }
+  final v = m.perAgent.values;
+  if (v.contains(AiDelivery.failed)) return DeliveryLook.failed;
+  if (v.contains(AiDelivery.deliveryUnknown)) return DeliveryLook.unknown;
+  if (v.every((x) => x == AiDelivery.sent)) return DeliveryLook.sent;
+  return DeliveryLook.waiting;
+}
+
+/// 글 앞쪽의 연속된 `@`/`#` 토큰이 끝나는 위치(최대 [TalkRouteLimits.maxRouteTokens] 개). 표시용.
+int talkPrefixTokenEnd(String text) {
+  var i = 0;
+  var last = 0;
+  var n = 0;
+  final runes = text.runes.toList();
+  // UTF-16 위치로 계산한다.
+  var pos = 0;
+  int adv(int r) => r > 0xFFFF ? 2 : 1;
+  while (i < runes.length && n < TalkRouteLimits.maxRouteTokens) {
+    while (i < runes.length && isRustWhitespace(runes[i])) {
+      pos += adv(runes[i]);
+      i++;
+    }
+    if (i >= runes.length || (runes[i] != 0x40 && runes[i] != 0x23)) break;
+    while (i < runes.length && !isRustWhitespace(runes[i])) {
+      pos += adv(runes[i]);
+      i++;
+    }
+    last = pos;
+    n++;
+  }
+  return last;
+}
+
+/// 커서가 접두 토큰을 쓰는 중이면 (시작, 끝, 접두 글자, 쓴 부분)을 준다.
+(int, int, String, String)? talkActiveToken(TextEditingValue v) {
+  final sel = v.selection;
+  if (!sel.isValid || !sel.isCollapsed) return null;
+  final t = v.text;
+  final cur = sel.baseOffset;
+  if (cur < 1 || cur > t.length) return null;
+  var start = cur;
+  while (start > 0 && !isRustWhitespace(t.codeUnitAt(start - 1))) {
+    start--;
+  }
+  if (start >= t.length) return null;
+  final lead = t[start];
+  if (lead != '@' && lead != '#') return null;
+  // 앞쪽이 모두 토큰이어야 한다(본문 안의 @ 는 라우팅이 아님).
+  final before = t.substring(0, start);
+  if (rustTrim(before).isNotEmpty && talkPrefixTokenEnd(before) < rustTrim(before).length) {
+    return null;
+  }
+  return (start, cur, lead, t.substring(start + 1, cur));
+}
+
+/// 자동완성 후보 줄.
+class TalkSuggestions extends StatelessWidget {
+  const TalkSuggestions({
+    super.key,
+    required this.lead,
+    required this.typed,
+    required this.participants,
+    required this.projects,
+    required this.talk,
+    required this.onPick,
+  });
+
+  final String lead;
+  final String typed;
+  final List<TalkParticipant> participants;
+  final List<String> projects;
+  final AiTalkController talk;
+  final ValueChanged<String> onPick;
+
+  @override
+  Widget build(BuildContext context) {
+    final q = typed.toLowerCase();
+    final items = <(String, Widget?)>[
+      if (lead == '@') ...[
+        if ('all'.startsWith(q)) ('all', null),
+        for (final a in participants)
+          if (a.hasHandle && a.handle.startsWith(q))
+            (a.handle, TalkAvatar(participant: a, talk: talk, size: 18)),
+      ] else
+        for (final pr in projects)
+          if (pr.toLowerCase().startsWith(q)) (pr, null),
+    ];
+    if (items.isEmpty) return const SizedBox.shrink();
+    return SizedBox(
+      height: 40,
+      child: ListView(
+        key: const ValueKey('talk-suggestions'),
+        scrollDirection: Axis.horizontal,
+        children: [
+          for (final (i, (word, avatar)) in items.take(16).indexed)
+            Padding(
+              padding: const EdgeInsets.only(right: Space.x2),
+              child: ActionChip(
+                key: ValueKey('talk-suggest-$i'),
+                avatar: avatar,
+                label: Text('$lead${serverToken(word, maxChars: 32)}'),
+                onPressed: () => onPick(word),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 사용자 메시지의 에이전트별 전달 상태 중 실패만 짧게.
+String? talkPerAgentProblem(TalkMessage m, String Function(String) nameOf) {
+  final bad = [
+    for (final e in m.perAgent.entries)
+      if (e.value == AiDelivery.failed || e.value == AiDelivery.deliveryUnknown)
+        displayRemoteName(nameOf(e.key)),
+  ];
+  if (bad.isEmpty) return null;
+  final r = m.reason;
+  final why = r == null || r == talkDeliveryReasonOther ? '' : ' (${talkDeliveryReasonLabel(r)})';
+  return '전달 안 됨: ${bad.join(', ')}$why';
+}

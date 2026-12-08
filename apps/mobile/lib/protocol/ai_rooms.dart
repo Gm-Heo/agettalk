@@ -14,6 +14,7 @@
 /// - 어떤 `toString` 도 본문(사용자 입력·출력·발췌)을 보여 주지 않는다.
 library;
 
+import 'ai_talk.dart' show TalkSnapshotRoom;
 import 'envelope.dart';
 import 'error_payload.dart';
 import 'json_guard.dart';
@@ -145,7 +146,10 @@ enum AiEndReason {
   killed('killed'),
   bridgeRestart('bridge_restart'),
   consumerStalled('consumer_stalled'),
-  identity('identity');
+  identity('identity'),
+
+  /// AI 단체방 lane: PC 에서 root 폴더가 바뀌어 끝났다(§12.2, 다시 시작은 손으로).
+  rootChanged('root_changed');
 
   const AiEndReason(this.wire);
   final String wire;
@@ -274,7 +278,14 @@ int _u32(StrictJsonReader r, String key) =>
 Map<String, Object?> _object(StrictJsonReader r, String key) => r.object(key);
 
 final RegExp _sha256Hex = RegExp(r'^sha256:[0-9a-f]{64}$');
-final RegExp _errorCodePattern = RegExp(r'^[a-zA-Z_]+(\.[a-z_]+)+$');
+/// `room.create.failed.stage` 의 형식. 목록([aiCreateStages]) 밖의 값도 형식이 맞으면 받는다.
+final RegExp _stageToken = RegExp(r'^[a-z][a-z0-9_]{0,31}$');
+
+/// `sync.snapshot` 방 항목의 `history`. 형식이 맞지만 모르는 값은 `damaged` 로 본다(끊김 표시).
+String aiSnapshotHistory(StrictJsonReader r) {
+  final v = r.matching('history', _stageToken, 'a history token');
+  return const {'ok', 'damaged', 'unavailable'}.contains(v) ? v : 'damaged';
+}
 
 // ---------------------------------------------------------------- payloads
 
@@ -453,10 +464,13 @@ class AiMessageAccepted extends AiPayload {
       'duplicate',
     });
     final state = _enum(r, 'state', AiMessageState.byWire);
+    // 비영속 답: 모르는(새 daemon, 단체방의 에이전트별 이유 등) 실패 이유도 형식이 맞으면 그대로
+    // 받는다(화면은 일반 문구). 영속 `message.delivery` 는 목록 그대로다.
     final reason = _reason(
       r,
       'message.accepted',
       state == AiMessageState.failed,
+      lenient: true,
     );
     return AiMessageAccepted(
       roomId: r.protocolId('roomId'),
@@ -468,11 +482,12 @@ class AiMessageAccepted extends AiPayload {
   }
 }
 
-String? _reason(StrictJsonReader r, String ctx, bool allowed) {
+String? _reason(StrictJsonReader r, String ctx, bool allowed, {bool lenient = false}) {
   if (!r.has('reason')) return null;
   if (!allowed) {
     throw ProtocolException.invalid('$ctx.reason: only when failed');
   }
+  if (lenient) return r.matching('reason', _stageToken, 'a reason token');
   return r.oneOf('reason', AiReasons.delivery);
 }
 
@@ -501,15 +516,12 @@ class AiCreateFailed extends AiPayload {
       'osCode',
       'exitCode',
     });
-    final code = r.matching('code', _errorCodePattern, 'an error code');
-    if (!ErrorCodes.known.contains(code)) {
-      throw ProtocolException.invalid(
-        'room.create.failed.code: unknown "$code"',
-      );
-    }
+    // 비영속 답이다: 모르는(새 daemon) 코드·단계도 형식이 맞으면 받는다(화면은 일반 문구,
+    // `aiErrorLabel`·`aiCreateStageLabel`). 연결을 닫지 않는다.
+    final code = r.matching('code', errorCodePattern, 'an error code');
     return AiCreateFailed(
       roomId: r.protocolId('roomId'),
-      stage: r.oneOf('stage', aiCreateStages),
+      stage: r.matching('stage', _stageToken, 'a stage token'),
       code: code,
       osCode: r.optionalInteger(
         'osCode',
@@ -824,7 +836,8 @@ class AiRoomActivity extends AiPayload {
     final r = _reader(p, 'room.activity', const {'roomId', 'state', 'sinceMs'});
     return AiRoomActivity(
       roomId: r.protocolId('roomId'),
-      quiet: r.oneOf('state', const {'output', 'quiet'}) == 'quiet',
+      // 모르는(새 daemon) 활동 값은 "조용함 아님"으로 본다(표시만 바뀐다, 연결을 닫지 않는다).
+      quiet: r.matching('state', _stageToken, 'an activity token') == 'quiet',
       sinceMs: r.integer('sinceMs'),
     );
   }
@@ -1124,6 +1137,20 @@ class AiHistoryCleared extends AiPayload {
   }
 }
 
+/// `history.clear.result` (비영속, 요청 기기에만): `history.clear` 가 그 방의 기록을 지웠다. 화면의
+/// 항목은 이것이 아니라 뒤따르는 영속 `room.history_cleared` 로 지운다(모든 기기가 같게).
+class AiHistoryClearResult extends AiPayload {
+  const AiHistoryClearResult({required this.roomId});
+
+  @override
+  final String roomId;
+
+  static AiHistoryClearResult fromPayload(Map<String, Object?> p) {
+    final r = _reader(p, 'history.clear.result', const {'roomId'});
+    return AiHistoryClearResult(roomId: r.protocolId('roomId'));
+  }
+}
+
 /// `history.unavailable` (비영속): 기록 저장 실패로 방 입력이 다음 시작까지 잠겼다(프로세스는 유지).
 class AiHistoryUnavailable extends AiPayload {
   const AiHistoryUnavailable({required this.roomId});
@@ -1341,12 +1368,19 @@ class AiSyncSnapshot extends AiPayload {
     required this.sequence,
     required this.historyEpoch,
     required this.rooms,
+    this.groups = const [],
   });
 
   /// 이 sync 의 watermark W. **hwm 은 이 값으로 바꾸지 않는다**(`sync.complete` 에서만).
   final int sequence;
   final String? historyEpoch;
   final List<AiSnapshotRoom> rooms;
+
+  /// AI 단체방(`kind:"ai_group"`, §12) 항목. 형식은 `ai_talk_history.dart` 한 곳에서 푼다.
+  final List<TalkSnapshotRoom> groups;
+
+  /// 단체방 ID 들.
+  List<String> get otherRoomIds => [for (final g in groups) g.roomId];
 
   @override
   String? get roomId => null;
@@ -1363,12 +1397,23 @@ class AiSyncSnapshot extends AiPayload {
     }
     final raw = r.list('rooms', maxLength: AiLimits.maxRooms);
     final rooms = <AiSnapshotRoom>[];
+    final groups = <TalkSnapshotRoom>[];
     for (var i = 0; i < raw.length; i++) {
       final m = raw[i];
       if (m is! Map<String, Object?>) {
         throw ProtocolException.invalid(
           'sync.snapshot.rooms[$i] must be an object',
         );
+      }
+      // AI 단체방(§12, `kind:"ai_group"`): 단체방 형식(병합된 단체방+lane 기록)으로 푼다.
+      final st = m['state'];
+      if (st is Map<String, Object?> && st['kind'] == 'ai_group') {
+        final g = TalkSnapshotRoom.fromEntry(m);
+        if (groups.any((y) => y.roomId == g.roomId) || rooms.any((y) => y.roomId == g.roomId)) {
+          throw const ProtocolException.invalid('sync.snapshot.rooms: bad roomId');
+        }
+        groups.add(g);
+        continue;
       }
       final x = _reader(m, 'sync.snapshot.rooms', const {
         'roomId',
@@ -1378,7 +1423,11 @@ class AiSyncSnapshot extends AiPayload {
         'history',
       }, versioned: false);
       final roomId = x.protocolId('roomId');
-      final state = AiRoomState.fromPayload(_object(x, 'state'));
+      final rawState = _object(x, 'state');
+      if (groups.any((y) => y.roomId == roomId)) {
+        throw const ProtocolException.invalid('sync.snapshot.rooms: bad roomId');
+      }
+      final state = AiRoomState.fromPayload(rawState);
       if (state.roomId != roomId || rooms.any((y) => y.roomId == roomId)) {
         throw const ProtocolException.invalid(
           'sync.snapshot.rooms: bad roomId',
@@ -1397,7 +1446,7 @@ class AiSyncSnapshot extends AiPayload {
           events: h.events,
           skippedAt: h.skippedAt,
           more: x.boolean('more'),
-          history: x.oneOf('history', const {'ok', 'damaged', 'unavailable'}),
+          history: aiSnapshotHistory(x),
         ),
       );
     }
@@ -1405,6 +1454,7 @@ class AiSyncSnapshot extends AiPayload {
       sequence: r.integer('sequence'),
       historyEpoch: _epoch(r),
       rooms: List.unmodifiable(rooms),
+      groups: List.unmodifiable(groups),
     );
   }
 }
@@ -1511,6 +1561,7 @@ AiPayload? _decodeTyped(String type, Map<String, Object?> p) => switch (type) {
   MessageTypes.historyUnavailable => AiHistoryUnavailable.fromPayload(p),
   MessageTypes.streamGap => AiStreamGap.fromPayload(p),
   MessageTypes.historyPageResult => AiHistoryPageResult.fromPayload(p),
+  MessageTypes.historyClearResult => AiHistoryClearResult.fromPayload(p),
   MessageTypes.syncSnapshot => AiSyncSnapshot.fromPayload(p),
   MessageTypes.syncComplete => AiSyncComplete.fromPayload(p),
   MessageTypes.syncGap => AiSyncGap.fromPayload(p),
@@ -1724,6 +1775,12 @@ abstract final class AiCommands {
       'beforeSeq': ?beforeSeq,
       'limit': limit,
     });
+  }
+
+  /// `history.clear{roomId}` (H3): 그 방의 Bridge 기록을 지운다. 사용자가 확인한 뒤에만 보낸다.
+  static Envelope historyClear(String roomId) {
+    _id('roomId', roomId);
+    return _cmd(MessageTypes.historyClear, {'roomId': roomId});
   }
 
   /// `sync.request{afterSequence, historyEpoch?}`. epoch 가 없거나 다르면 서버는 snapshot 으로 답한다.

@@ -46,6 +46,8 @@ mod actor;
 mod launch;
 mod lease;
 mod limits;
+pub mod mcp_cred;
+pub mod mcp_profiles;
 mod output;
 mod queue;
 mod types;
@@ -68,9 +70,9 @@ pub use actor::{
     SECRET_MASK_MIN, SNAPSHOT_EVERY, StartProfile, WRITE_TIMEOUT,
 };
 pub use launch::{
-    EnvLookup, LaunchPlan, Launched, Launcher, PTY_CHANNEL, Prepared, PtyLauncher, Terminal,
-    approved_snapshot, argv, bridge_environment, checked_size, child_environment, pty_size,
-    redacted_spec,
+    CwdIdentity, EnvLookup, LaunchPlan, Launched, Launcher, PTY_CHANNEL, Prepared, PtyLauncher,
+    Terminal, approved_snapshot, argv, bridge_environment, checked_size, child_environment,
+    pty_size, redacted_spec,
 };
 pub use lease::{LEASE_OFFLINE_GRACE, LEASE_TTL, Lease};
 pub use limits::{
@@ -82,7 +84,7 @@ pub use output::{
     INTERACTIONS_PER_MIN, OUTPUT_BYTES_BURST, OUTPUT_BYTES_PER_SEC, OUTPUTS_BURST, OUTPUTS_PER_SEC,
     echo_shown, region_digest,
 };
-pub use queue::{InputItem, QUEUE_MAX_BYTES, QUEUE_MAX_ITEMS};
+pub use queue::{InputItem, QUEUE_MAX_BYTES, QUEUE_MAX_ITEMS, TaskWrite};
 pub use types::{
     ActivityState, AiError, AiEvent, CreateFailed, DeliveryState, EndReason, FailCode, FailReason,
     LeaseView, Phase, ScreenRow, Stage,
@@ -90,6 +92,7 @@ pub use types::{
 
 use actor::{Cancel, Hub, RoomCore, Shared, StartJob, spawn_actor};
 use limits::{PendingRoom, ProcessSlot};
+use mcp_cred::{LaneMcpScope, LaneStart, McpCred};
 
 /// Events buffered per room between its actor and the daemon.
 pub const EVENT_CAPACITY: usize = 64;
@@ -123,6 +126,17 @@ pub struct Starting {
     pub done: oneshot::Receiver<Result<(), CreateFailed>>,
 }
 
+/// What an AI talk group lane runs with, decided by the caller right before the start: the
+/// canonical folder resolved from the PC's root now, and the argv after the program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneLaunch {
+    pub cwd: String,
+    pub args: Vec<String>,
+    /// What was checked when `cwd` was resolved: compared by the launcher when it opens the
+    /// folder right before the spawn ([`CwdIdentity`]). `None`: not known (a fake store).
+    pub cwd_identity: Option<CwdIdentity>,
+}
+
 /// Why [`AiRooms::start`] did not start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartRefused {
@@ -136,6 +150,8 @@ pub struct AiRooms {
     hub: Arc<Hub>,
     /// Serializes [`Self::sync_emergency`].
     emergency_sync: Mutex<()>,
+    /// MCP run tokens of lanes ([`Self::set_mcp_cred`]); unset: no lane gets one.
+    mcp: std::sync::OnceLock<Arc<McpCred>>,
 }
 
 impl AiRooms {
@@ -144,7 +160,23 @@ impl AiRooms {
             deps: Arc::new(deps),
             hub: Arc::new(Hub::new()),
             emergency_sync: Mutex::new(()),
+            mcp: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Connect the MCP run tokens (once; `false` if already set). Lanes started with
+    /// [`Self::start_lane_mcp`] get a token from then on (see `mcp_cred.rs` for when).
+    pub fn set_mcp_cred(&self, cred: Arc<McpCred>) -> bool {
+        if self.emergency() {
+            cred.on_emergency_lock();
+        }
+        self.mcp.set(cred).is_ok()
+    }
+
+    /// The MCP run tokens, for the orchestrator (`bind_task`, `clear_task`) and the group's
+    /// removal hooks.
+    pub fn mcp_cred(&self) -> Option<&Arc<McpCred>> {
+        self.mcp.get()
     }
 
     pub fn get(&self, room_id: &str) -> Option<AiRoomHandle> {
@@ -175,10 +207,10 @@ impl AiRooms {
             .get(usize::from(cwd_index))
             .cloned()
             .ok_or(CreateFailed::new(Stage::Validating, FailCode::ExecCwd))?;
-        let args = argv(&p.spec, resume).ok_or(CreateFailed::new(
-            Stage::Validating,
-            FailCode::ProfileInvalid,
-        ))?;
+        // G5: the profile's args and its model template, as the digest bound them.
+        let args = crate::rooms::exec::launch_argv_of(&p.spec, &p.content, resume).ok_or(
+            CreateFailed::new(Stage::Validating, FailCode::ProfileInvalid),
+        )?;
         let env = child_environment(&p.spec, &*self.deps.env)?;
         let (rows, cols) = pty_size(&p.spec);
         let plan = LaunchPlan {
@@ -188,6 +220,43 @@ impl AiRooms {
             cwd,
             args,
             env,
+            mcp_env: None,
+            cwd_identity: None,
+            rows,
+            cols,
+        };
+        Ok((plan, p))
+    }
+
+    /// The plan of an AI talk group lane: the folder is the one the daemon resolved from the
+    /// PC's root just now (`chat_root::resolve_project`), and the argv the one the exec profile
+    /// gives for this agent (`launch_argv`, model included). Everything else as [`Self::plan`].
+    fn lane_plan(
+        &self,
+        profile_id: &str,
+        lane: &LaneLaunch,
+    ) -> Result<(LaunchPlan, StartProfile), CreateFailed> {
+        let p = self
+            .deps
+            .profiles
+            .startable(profile_id)
+            .map_err(|e| CreateFailed::new(Stage::Validating, FailCode::Profile(e)))?;
+        // Only a `cwdPolicy=root` profile runs in the root or a project below it.
+        if p.content.cwd_policy != bridge_rooms::exec_profile::CwdPolicy::Root {
+            return Err(CreateFailed::new(Stage::Validating, FailCode::ExecCwd));
+        }
+        let env = child_environment(&p.spec, &*self.deps.env)?;
+        let (rows, cols) = pty_size(&p.spec);
+        let plan = LaunchPlan {
+            profile_id: profile_id.to_owned(),
+            spec: p.spec.clone(),
+            digest: p.digest,
+            cwd: lane.cwd.clone(),
+            args: lane.args.clone(),
+            env,
+            // Set by `start_with` once the session ID is known (`mcp_cred.rs`).
+            mcp_env: None,
+            cwd_identity: lane.cwd_identity.clone(),
             rows,
             cols,
         };
@@ -255,6 +324,7 @@ impl AiRooms {
             pending_room: Some(pending),
             done: done_tx,
             after: None,
+            mcp: None,
         };
         match spawn_actor(core.clone(), job) {
             Ok(thread) => core.lock().actor = Some(thread),
@@ -279,6 +349,43 @@ impl AiRooms {
         device_id: &str,
         resume: bool,
     ) -> Result<oneshot::Receiver<Result<(), CreateFailed>>, StartRefused> {
+        self.start_with(room_id, device_id, resume, None, None)
+    }
+
+    /// `participant.start` of an AI talk group lane that is `ended` or `interrupted` (the caller
+    /// checked the group's ACL and the group limits): like [`Self::start`], with the folder and
+    /// argv the caller resolved now. Never automatic (SEC-TALK-03: a message never starts one).
+    pub fn start_lane(
+        &self,
+        room_id: &str,
+        device_id: &str,
+        lane: LaneLaunch,
+    ) -> Result<oneshot::Receiver<Result<(), CreateFailed>>, StartRefused> {
+        self.start_with(room_id, device_id, false, Some(lane), None)
+    }
+
+    /// [`Self::start_lane`] with the lane's MCP scope (agent, project, mode): when MCP is in
+    /// effect, listening and the profile has `mcp:on`, the session gets a run token through the
+    /// Bridge-made `AGETTALK_MCP_URL`/`AGETTALK_MCP_TOKEN` (`mcp_cred.rs`); otherwise exactly
+    /// [`Self::start_lane`].
+    pub fn start_lane_mcp(
+        &self,
+        room_id: &str,
+        device_id: &str,
+        lane: LaneLaunch,
+        scope: LaneMcpScope,
+    ) -> Result<oneshot::Receiver<Result<(), CreateFailed>>, StartRefused> {
+        self.start_with(room_id, device_id, false, Some(lane), Some(scope))
+    }
+
+    fn start_with(
+        &self,
+        room_id: &str,
+        device_id: &str,
+        resume: bool,
+        lane: Option<LaneLaunch>,
+        mcp_scope: Option<LaneMcpScope>,
+    ) -> Result<oneshot::Receiver<Result<(), CreateFailed>>, StartRefused> {
         let handle = self
             .get(room_id)
             .ok_or(StartRefused::Room(AiError::NotFound))?;
@@ -296,12 +403,14 @@ impl AiRooms {
             }
         }
         // No room lock is held while the profile and the limits are read.
-        let (plan, p) = self
-            .plan(&core.profile_id, core.cwd_index, resume)
-            .map_err(StartRefused::Failed)?;
+        let (mut plan, p) = match &lane {
+            Some(lane) => self.lane_plan(&core.profile_id, lane),
+            None => self.plan(&core.profile_id, core.cwd_index, resume),
+        }
+        .map_err(StartRefused::Failed)?;
         let slot = ProcessSlot::take(&self.deps.limits, device_id, self.deps.clock.now())
             .map_err(|c| StartRefused::Failed(CreateFailed::new(Stage::Validating, c)))?;
-        let (generation, after) = {
+        let (generation, after, session_id) = {
             let mut s = core.lock();
             // Another start may have won in between.
             if !matches!(s.phase, Phase::Ended | Phase::Interrupted) {
@@ -328,9 +437,25 @@ impl AiRooms {
             s.pending.clear();
             s.full_snapshot = false;
             s.resize = None;
-            (s.generation, s.actor.take())
+            (s.generation, s.actor.take(), s.session_id.clone())
         };
         core.lossy.store(false, Ordering::SeqCst);
+        // SEC-MCP-08: a lane session's run token, only through `McpEnv` (never `plan.env`). The
+        // guard goes with the job: whatever way the actor ends (or never starts), it revokes.
+        let mcp = match (&mcp_scope, self.mcp.get(), &session_id) {
+            (Some(scope), Some(cred), Some(session_id)) => cred.issue(
+                LaneStart {
+                    lane_room_id: room_id,
+                    session_id,
+                    generation,
+                    profile_id: &core.profile_id,
+                    started_by: device_id,
+                },
+                scope,
+            ),
+            _ => None,
+        };
+        plan.mcp_env = mcp.as_ref().map(mcp_cred::McpSession::env);
         let (done_tx, done) = oneshot::channel();
         let job = StartJob {
             generation,
@@ -340,6 +465,7 @@ impl AiRooms {
             pending_room: None,
             done: done_tx,
             after,
+            mcp,
         };
         match spawn_actor(core.clone(), job) {
             Ok(thread) => core.lock().actor = Some(thread),
@@ -395,6 +521,9 @@ impl AiRooms {
     /// The room was deleted: its process ends, its lease goes, it leaves the table.
     pub fn remove_room(&self, room_id: &str) -> Option<AiRoomHandle> {
         let handle = self.hub.table().remove(room_id)?;
+        if let Some(c) = self.mcp.get() {
+            c.revoke_rooms(&[room_id.to_owned()]);
+        }
         handle.end(Cancel::Stopped, EndReason::Killed);
         handle.0.lock().lease.release();
         Some(handle)
@@ -404,6 +533,9 @@ impl AiRooms {
     /// `needs_reapproval`. Every session of it ends (`session.ended{killed}`); a start in
     /// progress fails (`profile.changed`).
     pub fn on_profile_changed(&self, profile_id: &str) {
+        if let Some(c) = self.mcp.get() {
+            c.revoke_profile(profile_id);
+        }
         for h in self.handles() {
             if h.profile_id() == profile_id {
                 h.end(Cancel::ProfileChanged, EndReason::Identity);
@@ -411,14 +543,73 @@ impl AiRooms {
         }
     }
 
+    /// The PC owner ends every AI CLI process at once (J4), apart from the emergency lock: each
+    /// running room ends as by `room.stop` (`session.ended{killed}`); a start in progress fails.
+    /// Rooms stay, and each can be started again. Returns how many were running.
+    pub fn end_all(&self) -> usize {
+        if let Some(c) = self.mcp.get() {
+            c.revoke_all();
+        }
+        self.handles()
+            .into_iter()
+            .filter(|h| h.end(Cancel::Stopped, EndReason::Killed))
+            .count()
+    }
+
+    /// The AI talk group's root folder changed (G5's `AiRootChanged`): the given lanes end
+    /// (`session.ended{root_changed}`), a start in progress fails. They stay, and start again
+    /// only by hand. Returns how many were running.
+    pub fn end_for_root_change(&self, room_ids: &[String]) -> usize {
+        if let Some(c) = self.mcp.get() {
+            c.revoke_rooms(room_ids);
+        }
+        self.handles()
+            .into_iter()
+            .filter(|h| room_ids.iter().any(|r| r == h.room_id()))
+            .filter(|h| h.end(Cancel::Stopped, EndReason::RootChanged))
+            .count()
+    }
+
     /// The emergency lock: input refused, queues invalidated, leases released. **The CLIs keep
     /// running** (design §4.4, T54); ending them is a separate choice on the PC. Starts in
     /// progress fail before `active`, and no new room or restart begins.
     pub fn on_emergency_lock(&self) {
+        // Every MCP token goes (lane tokens ro and rw, and the static ones); the MCP layer
+        // refuses every tool while locked (`McpCred::on_emergency_lock`).
+        if let Some(c) = self.mcp.get() {
+            c.on_emergency_lock();
+        }
         self.hub.emergency.store(true, Ordering::SeqCst);
         for h in self.handles() {
             h.emergency_lock();
         }
+    }
+
+    /// An orchestrator task run's input to a lane (`crate::orch`, system principal). See
+    /// [`AiRoomHandle::send_task_input`]; `room.not_found` for an unknown room.
+    pub fn send_task_input(
+        &self,
+        room_id: &str,
+        reason: crate::orch::principal::SystemReason,
+        message_id: &str,
+        text: &str,
+        task: TaskWrite,
+        until: Instant,
+    ) -> Result<(), AiError> {
+        self.get(room_id)
+            .ok_or(AiError::NotFound)?
+            .send_task_input(reason, message_id, text, task, until)
+    }
+
+    /// A task run ended: its system lease on the lane goes. False if the room is unknown or the
+    /// lease was not that principal's.
+    pub fn release_task_lease(
+        &self,
+        room_id: &str,
+        reason: crate::orch::principal::SystemReason,
+    ) -> bool {
+        self.get(room_id)
+            .is_some_and(|h| h.release_task_lease(reason))
     }
 
     /// The emergency lock as the rooms know it.
@@ -447,6 +638,9 @@ impl AiRooms {
 
     /// The emergency lock was lifted on the PC.
     pub fn on_emergency_cleared(&self) {
+        if let Some(c) = self.mcp.get() {
+            c.on_emergency_cleared();
+        }
         self.hub.emergency.store(false, Ordering::SeqCst);
         for h in self.handles() {
             h.emergency_cleared();
@@ -459,6 +653,9 @@ impl AiRooms {
     /// check just before (the set is written before the rooms are visited).
     pub fn on_device_revoked(&self, device_id: &str) {
         self.hub.revoked().insert(device_id.to_owned());
+        if let Some(c) = self.mcp.get() {
+            c.revoke_device(device_id);
+        }
         for h in self.handles() {
             h.device_revoked(device_id);
         }
@@ -482,6 +679,9 @@ impl AiRooms {
     /// progress fail, nothing new starts.
     pub fn on_bridge_shutdown(&self) {
         self.hub.shutting_down.store(true, Ordering::SeqCst);
+        if let Some(c) = self.mcp.get() {
+            c.revoke_all();
+        }
         for h in self.handles() {
             h.end(Cancel::Shutdown, EndReason::BridgeRestart);
         }

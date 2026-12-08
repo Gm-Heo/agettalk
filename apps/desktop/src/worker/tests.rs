@@ -848,6 +848,7 @@ fn a_devices_reply_from_another_run_is_dropped() {
             revoked: None,
             permissions: vec!["room.read"],
             connection_count: 0,
+            last_seen: None,
         }];
         let limit = PageLimit::<DEVICES_PAGE_MAX>::new(50).unwrap();
         Event::Control(ControlEvent::Read {

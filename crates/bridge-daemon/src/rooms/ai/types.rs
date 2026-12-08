@@ -113,6 +113,9 @@ pub enum EndReason {
     /// The profile changed or no longer matches (disabled, updated, reapproved, marked
     /// `needs_reapproval`): design §6.2 `identity`.
     Identity,
+    /// AI talk group: the PC owner changed the root folder (`ai.root_changed`, design §3); the
+    /// lane must be started again by hand.
+    RootChanged,
 }
 
 impl EndReason {
@@ -123,6 +126,7 @@ impl EndReason {
             EndReason::BridgeRestart => "bridge_restart",
             EndReason::ConsumerStalled => "consumer_stalled",
             EndReason::Identity => "identity",
+            EndReason::RootChanged => "root_changed",
         }
     }
 }

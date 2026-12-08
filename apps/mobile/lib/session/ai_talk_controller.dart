@@ -1,0 +1,1515 @@
+/// AI Talk 단체방 상태 기계 (설계 ai-talk-group, PROTOCOL.md §12, capability `ai.group.v1`).
+/// [RoomRepository] 가 연결·이벤트·잠금을 넘겨 준다. 화면은 이 클래스의 값과 동작 메서드만 쓴다.
+///
+/// 규칙 요약:
+/// - **동기화**: 단체방·lane 의 영속 이벤트는 AI 방과 같은 Bridge seq 공간에 있다. 재개 지점과
+///   중복 제거는 [AiRoomsController.sync] 하나를 함께 쓴다([SyncCursor.accept] 는 이벤트마다 한 번).
+///   타임라인은 seq 순서로 끼워 넣는다(seq 없는 로컬·비영속 항목은 끝에).
+/// - **lane 이벤트**: 출력(`message.output`/`delta`)은 이 컨트롤러가 에이전트마다 독립된 말풍선으로
+///   그린다(lane 마다 열린 delta 하나). 승인·화면·세션 이벤트는 AI 방 컨트롤러로 넘긴다
+///   ([AiRoomsController.handleLane]): 감지 카드·서명 흐름은 검증된 그 코드를 그대로 쓴다.
+/// - **typing**: 순수 클라이언트 표시(영속 안 함, replay 로 되살리지 않음). live 의
+///   `message.delivery{queued|sent}` 로 켜고 첫 출력·`idle`·`no_reply`·`limited*`·`error`·`offline`
+///   에서 끈다([TalkParticipant.typing]).
+/// - **route_error**: 아무것도 보내지 않았다. 이 기기의 그 메시지를 타임라인에서 빼고 고칠 수 있는
+///   카드(비영속)로 바꾼다. 자동으로 다시 보내지 않는다.
+/// - **아이콘**: `iconId`·`iconRev` 가 바뀔 때만 `agent.icon` 을 요청하고 sha256 으로 캐시한다.
+///   받은 바이트는 크기·PNG 시그니처·sha256 만 확인한다(디코딩은 화면이, 실패하면 preset).
+/// - **기록**: `sync.snapshot` 의 단체방 항목(최근 병합 기록)으로 타임라인을 바꾸고, 더 오래된 것은
+///   [loadOlder](`history.page`, 형식은 `protocol/ai_talk_history.dart` 한 곳)로 받아 seq 순서로 합친다
+///   (중복 제거, typing·카드에 영향 없음). 끊김 표시는 기록이 손상·해석 불가를 알릴 때만.
+/// - lane ID 는 내부에서만 쓴다: 화면에 보이지 않고 명령에 넣지 않는다(명령은 `agentId`·프로젝트).
+/// - 로그를 남기지 않는다. 원격 텍스트(출력·excerpt·이름)로 명령·라우팅을 만들지 않는다(T66·T68).
+library;
+
+import 'dart:collection';
+import 'dart:typed_data';
+
+import '../protocol/ai_rooms.dart';
+import '../protocol/ai_talk.dart';
+import '../protocol/ai_talk_routing.dart';
+import '../protocol/approve_v1.dart';
+import '../protocol/envelope.dart';
+import '../protocol/incoming_event.dart';
+import '../protocol/message_types.dart';
+import '../protocol/rooms.dart'
+    show ApprovalChallenge, ChallengeKind, OrchChallengeLimits, RoomCommands;
+import '../security/approval_key.dart';
+import '../security/security_exception.dart';
+import 'ai_room_model.dart';
+import 'ai_rooms_controller.dart' show AiLink;
+import 'ai_talk_model.dart';
+import 'secret_input.dart';
+import 'sync_client.dart';
+
+part 'ai_talk_orch.dart';
+
+class _TalkPending {
+  const _TalkPending(this.type, [this.ref]);
+  final String type;
+  final Object? ref;
+}
+
+/// lane 이벤트를 AI 방 컨트롤러로 넘기는 통로 (seq 는 이미 받아들였다).
+typedef TalkLaneForward = void Function(AiPayload p, {String? crid, int? seq});
+
+class AiTalkController {
+  AiTalkController({
+    required this._sync,
+    required this._now,
+    TalkLaneForward? forwardLane,
+    ApprovalKeyStore? approvalKeys,
+    Duration Function()? clock,
+    void Function()? onChanged,
+    bool allowGatedSigning = false,
+  }) : _forward = forwardLane,
+       _keys = approvalKeys,
+       _clock = clock ?? _stopwatchClock(),
+       _changed = onChanged,
+       _allowGated = allowGatedSigning;
+
+  static Duration Function() _stopwatchClock() {
+    final s = Stopwatch()..start();
+    return () => s.elapsed;
+  }
+
+  final SyncCursor _sync;
+  final DateTime Function() _now;
+  final TalkLaneForward? _forward;
+
+  /// 작업·스케줄 서명(approve-v1)에 쓰는 승인 키. 없으면 서명하지 못한다.
+  final ApprovalKeyStore? _keys;
+
+  /// 단조 시계(challenge 30초·최소 표시 시간).
+  final Duration Function() _clock;
+  final void Function()? _changed;
+
+  /// 개발용 가짜 Bridge(가짜 키)에서만 true: 게이트된 종류도 서명 흐름을 끝까지 보인다.
+  /// 실제 Bridge 연결에서는 언제나 false([ApproveV1Gates]).
+  final bool _allowGated;
+
+  AiLink? _link;
+  String? _deviceId;
+  String? _bridgeId;
+  bool _locked = false;
+
+  /// 연결된 Bridge 가 `ai.group.v1`(과 `ai.v1`)을 알린다.
+  bool supported = false;
+
+  /// 연결된 Bridge 가 `ai.orch.v1`(작업·위임)을 알린다.
+  bool supportsOrch = false;
+
+  /// 연결된 Bridge 가 `ai.sched.v1`(스케줄)을 알린다.
+  bool supportsSched = false;
+
+  /// 이 연결에서 작업·스케줄 명령이 `feature.disabled` 를 받았다(그 부분을 숨긴다).
+  bool orchDisabled = false;
+  bool schedDisabled = false;
+
+  // ---- 작업·스케줄 (§13, ai_talk_orch.dart)
+
+  /// 알게 된 스케줄 상태(scheduleId → 마지막 `schedule.state`).
+  final LinkedHashMap<String, TalkScheduleState> _schedules = LinkedHashMap();
+
+  /// `schedule.list.result` 의 마지막 목록. 받기 전이면 null.
+  List<TalkScheduleState>? scheduleList;
+  bool? schedulerOn;
+  bool scheduleListLoading = false;
+  String? scheduleListError;
+
+  /// 스케줄 실행 작업(taskId → 배지 내용).
+  final LinkedHashMap<String, TalkScheduleTag> _scheduledTasks = LinkedHashMap();
+
+  /// 실행 중인 스케줄 작업: (대상 handle, 프로젝트) → taskId. 그 lane 의 출력에 배지를 붙인다.
+  final Map<(String, String), String> _runningScheduled = {};
+
+  /// 시계 어긋남(`schedule.clock`)을 받았다. 화면이 안내한다.
+  bool clockNeedsCheck = false;
+
+  /// [clockNeedsCheck] 를 정한 마지막 영속 `schedule.clock` 의 seq(기록이 더 새 값을 덮지 않게).
+  int? _clockSeq;
+
+  /// 목록 시트의 마지막 일시정지·재개·삭제 오류.
+  String? scheduleActionError;
+
+  /// 스케줄 상태의 마지막 seq(기록이 더 새 상태를 덮지 않게).
+  final Map<String, int> _scheduleSeq = {};
+
+  /// 확인 카드의 결정(draftId → (update, seq)). 기록 페이지에서 카드보다 먼저 올 수 있다.
+  final LinkedHashMap<String, (TalkScheduleCardUpdate, int?)> _cardOutcomes = LinkedHashMap();
+
+  /// Bridge 의 단체방(없으면 null: 만들기를 보인다).
+  TalkGroupState? group;
+
+  /// 마지막 `group.create` 결과.
+  String? createError;
+  bool creating = false;
+
+  /// 마지막 사용자 동작 오류 코드(표시용).
+  String? lastError;
+
+  /// 프로젝트 목록(`ai.projects.list.result`, 이름만).
+  List<String> projects = const [];
+  bool projectsTruncated = false;
+  String? projectsError;
+  String? _projectsRequest;
+
+  /// 입력창 초안(H6 규칙: 저절로 보내지 않음, 잠금 때 지움).
+  String draft = '';
+
+  /// 참가자 줄(lane 마다 하나, (agentId, project) 로 찾음).
+  final LinkedHashMap<TalkLaneKey, TalkParticipant> _participants = LinkedHashMap();
+
+  /// 에이전트를 처음 알게 된 순서(칩 순서).
+  final LinkedHashSet<String> _agentOrder = LinkedHashSet();
+  int _touch = 0;
+  final Map<String, String> _laneAgent = {};
+  final List<TalkItem> _items = [];
+  final Map<String, TalkMessage> _openDelta = {};
+  final Map<String, _TalkPending> _pending = {};
+
+  /// 단체방 기록이 잠겨 보내기를 멈췄다(`history.unavailable`). 단체방
+  /// `room.state{historyUnavailable:false}` 로 풀린다.
+  bool historyLocked = false;
+
+  /// 단체방 id 로 왔지만 이 컨트롤러가 모르는 AI 이벤트 수(버림, 진단용. 내용은 남기지 않는다).
+  int unknownGroupEvents = 0;
+
+  /// 이번 sync 에서 단체방 snapshot 을 적용했다(epoch 변경 정리를 다시 하지 않는다).
+  bool _groupSnapshotted = false;
+
+  // ---- 기록(형식은 protocol/ai_talk_history.dart 한 곳)
+
+  /// 이보다 오래된 기록을 Bridge 에서 더 받을 수 있다(또는 아직 모른다). 처음에는 true.
+  bool hasOlder = true;
+
+  /// `history.page` 를 기다리는 중.
+  bool loadingOlder = false;
+
+  /// 마지막 기록 요청의 오류 코드.
+  String? historyError;
+  String? _pageRequest;
+
+  /// 타임라인이 빈틈 없이 가진 가장 오래된 seq(다음 `history.page.beforeSeq`). 상한이 오래된 항목을
+  /// 버리면 그 위로 올라간다: 결정 대기 항목(버리지 않음)이 그보다 오래돼도 그 사이를 건너뛰지 않는다.
+  /// 타임라인을 비우면 null(그때는 가장 오래된 항목의 seq).
+  int? _contiguousFrom;
+
+  /// 기다리는 `history.page` 의 `beforeSeq`.
+  int? _pageAsked;
+
+  /// 잠금 해제 뒤 이 seq 까지 기록을 거슬러 받아 결정 대기 카드·작업을 되살린다(없으면 null).
+  /// 잠글 때의 결정 대기 항목과 잠긴 동안 온 결정 대기 이벤트 중 가장 오래된 seq 다.
+  int? _restoreFloor;
+  int _restorePages = 0;
+
+  /// 되살리기로 이어 받는 페이지 상한(페이지당 50개).
+  static const int maxRestorePages = 40;
+
+  // 아이콘 캐시(sha256 → PNG 바이트, 오래된 것부터 버림).
+  final LinkedHashMap<String, Uint8List> _icons = LinkedHashMap();
+  final Set<String> _brokenIcons = {};
+  final Set<String> _iconFailed = {};
+  final Set<String> _iconInFlight = {};
+
+  bool get online => _link?.online ?? false;
+  bool get locked => _locked;
+  String? get groupId => group?.roomId;
+
+  List<TalkItem> get items => List.unmodifiable(_items);
+  /// 에이전트마다 한 줄: 대표 lane([participant]), 처음 알게 된 순서. 칩·참가자 수·자동완성용.
+  List<TalkParticipant> get participants => List.unmodifiable([
+    for (final a in _agentOrder)
+      ?participant(a),
+  ]);
+
+  /// 모든 참가자 줄(에이전트 × lane).
+  List<TalkParticipant> get entries => List.unmodifiable(_participants.values);
+
+  /// 에이전트의 대표 줄(집계 상태): [talkStateRank] 가 가장 앞선 lane, 같으면 가장 최근에 바뀐 것.
+  /// 이름·아이콘·handle 은 lane 마다 같으므로 어느 줄이든 같다.
+  TalkParticipant? participant(String agentId) {
+    TalkParticipant? best;
+    for (final p in _participants.values) {
+      if (p.agentId != agentId) continue;
+      if (best == null) {
+        best = p;
+        continue;
+      }
+      final a = talkStateRank(p.state), b = talkStateRank(best.state);
+      if (a < b || (a == b && p.touched > best.touched)) best = p;
+    }
+    return best;
+  }
+
+  /// 에이전트의 줄들: root 먼저, 그다음 프로젝트 이름 순.
+  List<TalkParticipant> lanesOf(String agentId) {
+    final l = [
+      for (final p in _participants.values)
+        if (p.agentId == agentId) p,
+    ];
+    l.sort((x, y) {
+      final a = x.project, b = y.project;
+      if (a == b) return 0;
+      if (a == null) return -1;
+      if (b == null) return 1;
+      return a.compareTo(b);
+    });
+    return l;
+  }
+
+  /// (agentId, project) 줄. project 는 정확히 같거나, 대소문자만 다른 것이 하나뿐일 때.
+  TalkParticipant? entry(String agentId, String? project) {
+    final exact = _participants[(agentId, project)];
+    if (exact != null || project == null) return exact;
+    final lower = project.toLowerCase();
+    TalkParticipant? hit;
+    for (final p in _participants.values) {
+      if (p.agentId == agentId && p.project?.toLowerCase() == lower) {
+        if (hit != null) return null;
+        hit = p;
+      }
+    }
+    return hit;
+  }
+
+  /// lane ID 의 줄(내부용).
+  TalkParticipant? entryOfLane(String laneId) {
+    for (final p in _participants.values) {
+      if (p.laneId == laneId) return p;
+    }
+    return null;
+  }
+
+  /// lane 의 에이전트(내부용).
+  String? agentOfLane(String laneId) => _laneAgent[laneId];
+
+  /// 이 컨트롤러가 알게 된 lane(승인 카드·화면 보기를 묶는 데만).
+  Iterable<String> get lanes => _laneAgent.keys;
+
+  /// 라우팅 미리보기에 쓸 참가자. 서버가 아는 enabled·invited 값은 오지 않으므로 참가자는 모두
+  /// 초대됨·사용으로 본다(미리보기일 뿐, 서버가 정한다).
+  List<TalkRouteParticipant> get routeParticipants => [
+    for (final p in participants)
+      if (p.hasHandle)
+        TalkRouteParticipant(
+          agentId: p.agentId,
+          handle: p.handle,
+          manualLimited: p.manualLimited,
+        ),
+  ];
+
+  /// 미리보기에 쓸 프로젝트 이름: 받은 목록 + 참가자 줄이 알린 프로젝트(중복 없음).
+  List<String> get knownProjects => [
+    ...{
+      ...projects,
+      for (final p in _participants.values)
+        if (p.project != null) p.project!,
+    },
+  ];
+
+  /// 메시지 [routedProject] 로 [targets] 각각의 어느 줄이 받을지(입력창 미리보기). 줄이 없거나
+  /// 실행 중이 아니면 `running` 이 false(그 에이전트에게는 `failed(not_running)` 이 된다).
+  List<({String agentId, String? project, TalkParticipant? lane, bool running})> laneTargets(
+    List<String> targets,
+    String? routedProject,
+  ) {
+    final out = <({String agentId, String? project, TalkParticipant? lane, bool running})>[];
+    for (final t in targets) {
+      final e = entry(t, routedProject);
+      out.add((
+        agentId: t,
+        project: e?.project ?? routedProject,
+        lane: e,
+        running: e != null && e.hasLane && talkLaneRunning(e.state),
+      ));
+    }
+    return out;
+  }
+
+  /// 지금 점 세 개를 그릴 줄(에이전트 × lane, 참가 순서).
+  List<TalkParticipant> get typingAgents => [
+    for (final p in _participants.values)
+      if (p.typing) p,
+  ];
+
+  /// 순서 대기 중인 에이전트(점 대신 이유). daemon 은 보낼 것이 있을 때만 `waiting_for` 를 알리므로
+  /// 이 기기가 전달을 보지 못했어도(다른 기기가 보냄, 다시 연결) 보인다.
+  List<TalkParticipant> get waitingAgents => [
+    for (final p in _participants.values)
+      if (p.waiting) p,
+  ];
+
+  /// 이 clientRequestId 의 답을 이 컨트롤러가 기다린다.
+  bool owns(String? crid) => crid != null && _pending.containsKey(crid);
+
+  bool get _replaying => _sync.phase == SyncPhase.requested;
+
+  // ------------------------------------------------------------ link
+
+  void onConnected({
+    required AiLink link,
+    required String deviceId,
+    required bool supportsGroup,
+    bool supportsOrch = false,
+    bool supportsSched = false,
+    String? bridgeId,
+  }) {
+    _link = link;
+    _deviceId = deviceId;
+    _bridgeId = bridgeId;
+    supported = supportsGroup;
+    this.supportsOrch = supportsGroup && supportsOrch;
+    this.supportsSched = supportsGroup && supportsSched;
+    // `feature.disabled` 는 그 연결의 것이다(PC 에서 다시 켰을 수 있다).
+    orchDisabled = false;
+    schedDisabled = false;
+    _groupSnapshotted = false;
+    _iconInFlight.clear();
+  }
+
+  /// 연결이 끊겼다. 답을 못 받은 메시지는 `delivery_unknown` 으로 보이고 다시 보내지 않는다.
+  /// typing 은 끈다(영속 안 함).
+  void onDisconnected() {
+    _link = null;
+    _orchDisconnected();
+    _pending.clear();
+    _projectsRequest = null;
+    _pageRequest = null;
+    loadingOlder = false;
+    creating = false;
+    _iconInFlight.clear();
+    for (final id in _openDelta.keys.toList()) {
+      _dropDelta(id);
+    }
+    for (final i in _items) {
+      if (i is TalkMessage && i.sender == TalkSender.user && i.mine && !i.state.isTerminal) {
+        i.linkLost = true;
+      }
+    }
+    for (final p in _participants.values) {
+      p
+        ..awaitingOutput = false
+        ..deliveryQueued = false;
+    }
+  }
+
+  void dispose() {
+    _link = null;
+  }
+
+  // ------------------------------------------------------------ lock
+
+  /// 앱 잠금: 대화 본문·초안·excerpt·고쳐 쓰기 글을 지운다. 참가자 목록과 아이콘은 남긴다.
+  void lock() {
+    if (_locked) return;
+    // 결정 대기 항목(서명 흐름을 끝내기 전에 본다)은 첫 기록 페이지보다 오래될 수 있다: 잠금 해제 뒤
+    // 그 seq 까지 거슬러 받는다(내용이 아니라 seq 만 기억한다).
+    for (final i in _items) {
+      final s = i.seq;
+      if (s != null && _awaitsDecision(i)) _noteRestore(s);
+    }
+    _locked = true;
+    _orchLock();
+    _items.clear();
+    _openDelta.clear();
+    _contiguousFrom = null;
+    draft = '';
+    // 답을 기다리는 보내기 요청이 원문을 담은 메시지를 붙들고 있다: 참조를 버린다(답은 무시됨, 잠금
+    // 해제 뒤 기록에서 다시 받는다). 다른 요청은 본문이 없으므로 그대로 둔다.
+    _pending.removeWhere((_, p) => p.ref is TalkMessage);
+    projects = const [];
+    projectsTruncated = false;
+    lastError = null;
+    for (final p in _participants.values) {
+      p
+        ..excerpt = null
+        ..awaitingOutput = false;
+    }
+  }
+
+  /// 잠금 해제: 지운 대화를 Bridge 기록에서 다시 받는다(최근 페이지부터, 연결돼 있을 때). 결정 대기
+  /// 항목이 있었으면 그 seq 까지 페이지를 이어 받는다([_continueRestore]). 오프라인이면 다음
+  /// `sync.complete` 뒤에 이어 간다.
+  void unlock() {
+    if (!_locked) return;
+    _locked = false;
+    hasOlder = true;
+    _restorePages = 0;
+    loadOlder();
+    _orchUnlocked();
+  }
+
+  void _noteRestore(int seq) {
+    final f = _restoreFloor;
+    if (f == null || seq < f) _restoreFloor = seq;
+  }
+
+  /// 되살리기: 가장 오래된 결정 대기 seq 가 타임라인에 들어올 때까지 한 페이지씩 더 받는다. 더 받을
+  /// 기록이 없거나, 상한([maxRestorePages], 타임라인 2배)에 닿으면 멈춘다.
+  void _continueRestore() {
+    final floor = _restoreFloor;
+    if (floor == null || _locked || loadingOlder) return;
+    final before = _pageBefore;
+    if (!hasOlder ||
+        (before != null && before <= floor) ||
+        _restorePages >= maxRestorePages ||
+        _items.length >= TalkModelLimits.maxItems * 2) {
+      _restoreFloor = null;
+      return;
+    }
+    if (!canLoadOlder) return; // 오프라인 등: 다음 sync.complete·페이지 답에서 다시 본다.
+    _restorePages++;
+    loadOlder();
+  }
+
+  // ------------------------------------------------------------ incoming
+
+  /// `room.list.result` 의 단체방. 없으면 null(만들기 버튼).
+  void onRoomList(List<TalkGroupState> groups) {
+    final g = groups.isEmpty ? null : groups.first;
+    _setGroup(g);
+  }
+
+  /// 이 단체방의 이벤트인가. 목록을 받기 전(group == null)에 온 replay·상태도 받아 둔다(목록과
+  /// replay 의 도착 순서는 정해져 있지 않다).
+  bool _ours(String roomId) => group == null || group!.roomId == roomId;
+
+  void _setGroup(TalkGroupState? g) {
+    // 처음 알게 된 경우(null → g)는 먼저 받아 둔 것을 지우지 않는다.
+    if (group != null && g?.roomId != group!.roomId) {
+      _items.clear();
+      _openDelta.clear();
+      _participants.clear();
+      _agentOrder.clear();
+      _laneAgent.clear();
+      projects = const [];
+      hasOlder = true;
+      loadingOlder = false;
+      _pageRequest = null;
+      _contiguousFrom = null;
+      _restoreFloor = null;
+      _orchReset();
+    }
+    if (g == null) historyLocked = false;
+    group = g;
+    if (g?.historyUnavailable case final hu?) historyLocked = hu;
+  }
+
+  void onRoomDeleted(String roomId) {
+    if (roomId == group?.roomId) _setGroup(null);
+  }
+
+  /// AI 방 이벤트 중 단체방의 것(`message.accepted`·`history.unavailable` 등)을 맡는다. 맡았으면
+  /// true(AI 방 컨트롤러로 보내지 않는다). sync 이벤트는 살펴보기만 하고 false.
+  bool handleAi(AiServerEvent ev) {
+    final p = ev.payload;
+    final crid = ev.envelope.clientRequestId;
+    switch (p) {
+      case AiSyncSnapshot():
+        if (crid != null && crid == _sync.inFlight) {
+          for (final s in p.groups) {
+            if (_ours(s.roomId)) {
+              _groupSnapshotted = true;
+              // 기록 epoch 가 바뀌었으면 지난 seq 는 뜻이 없다: 되살리기를 하지 않는다.
+              final sameEpoch = p.historyEpoch == null || p.historyEpoch == _sync.epoch;
+              if (!sameEpoch) _restoreFloor = null;
+              _applySnapshot(s, keepPending: sameEpoch);
+              break;
+            }
+          }
+        }
+        return false;
+      case AiSyncComplete():
+        // AI 컨트롤러가 적용하기 전에 본다(같은 조건: 완료한 적이 있고 epoch 가 바뀜).
+        if (crid != null &&
+            crid == _sync.inFlight &&
+            _sync.hasCompleted &&
+            p.historyEpoch != _sync.epoch &&
+            !_groupSnapshotted &&
+            group != null) {
+          _resetTimeline();
+        }
+        _groupSnapshotted = false;
+        // 잠금 해제 때 오프라인이었거나 연결이 끊겨 멈춘 되살리기를 이어 간다.
+        if (crid != null && crid == _sync.inFlight) _continueRestore();
+        return false;
+      case AiSyncGap() || AiHistoryPageResult():
+        return false;
+      default:
+        break;
+    }
+    // lane 의 프레임은 언제나 `groupId`·`agentId` 를 가진다(§12.3). 그것 없이 아는 lane id 로 온
+    // AI 이벤트는 해석하지 않는다: 세어 두고, 영속이면 끊김을 남긴다(AI 방으로 그리지 않음).
+    final rid = p.roomId;
+    if (rid != null && _laneAgent.containsKey(rid)) {
+      if (!_sync.accept(ev.sequence)) return true;
+      unknownGroupEvents++;
+      if (ev.sequence != null && !_locked) _markGap(TalkGapKind.history);
+      return true;
+    }
+    final g = group?.roomId;
+    if (g == null || p.roomId != g) return false;
+    if (!_sync.accept(ev.sequence)) return true;
+    // 단체방 id 로 오는 AI 이벤트 중 아는 것만 처리한다. 모르는 종류는 AI 방 컨트롤러로 보내지 않고
+    // (단체방은 AI 방이 아니다: 그쪽은 모르는 방의 기록을 받으러 간다) 세어 두며, 영속이면 끊김을 남긴다.
+    switch (p) {
+      case AiMessageAccepted() || AiHistoryUnavailable() || AiHistoryCleared():
+        break;
+      default:
+        unknownGroupEvents++;
+        if (ev.sequence != null && !_locked) _markGap(TalkGapKind.history);
+        return true;
+    }
+    switch (p) {
+      case AiHistoryCleared():
+        _items.clear();
+        _openDelta.clear();
+        _contiguousFrom = null;
+        _restoreFloor = null;
+        hasOlder = false;
+        if (!_locked) {
+          _insert(
+            TalkMessage.system('history.cleared')
+              ..seq = ev.sequence
+              ..at = _now(),
+          );
+        }
+      case AiMessageAccepted():
+        final pend = _take(crid, const {MessageTypes.messageSend});
+        final ref = pend?.ref;
+        final item = ref is TalkMessage ? ref : (crid == null ? null : _userByRequest(crid));
+        if (item != null && !_locked) {
+          item
+            ..messageId = p.messageId
+            ..state = AiDelivery.of(p.state)
+            ..reason = p.reason
+            ..duplicate = p.duplicate
+            ..linkLost = false;
+        }
+      case AiHistoryUnavailable():
+        // 단체방 기록이 잠겼다: 보내기를 멈춘다(배너). 단체방 `room.state{historyUnavailable:false}`
+        // 가 오면 푼다.
+        historyLocked = true;
+      default:
+        break;
+    }
+    return true;
+  }
+
+  /// 해석하지 못한 영속 이벤트(replay 의 한 줄)가 단체방의 것이면 끊김을 남긴다.
+  void noteMalformed(String? roomId) {
+    if (_locked || roomId == null) return;
+    if (roomId == group?.roomId || _laneAgent.containsKey(roomId)) {
+      _markGap(TalkGapKind.history);
+    }
+  }
+
+  /// 오류 답. 이 컨트롤러의 요청이 아니면 false.
+  bool handleError(String? crid, String code) {
+    final p = crid == null ? null : _pending.remove(crid);
+    if (p == null) return false;
+    // 단체방 기록이 잠긴 동안의 보내기·키: 배너를 켠다(§12.4 `history.unavailable`).
+    if (code == 'history.unavailable' &&
+        (p.type == MessageTypes.messageSend || p.type == MessageTypes.messageKey)) {
+      historyLocked = true;
+    }
+    if (_orchError(p, code)) return true;
+    switch (p.type) {
+      case MessageTypes.groupCreate:
+        creating = false;
+        createError = code;
+      case MessageTypes.messageSend:
+        final i = p.ref;
+        if (i is TalkMessage && !i.state.isTerminal) {
+          i
+            ..state = AiDelivery.failed
+            ..reason = code;
+        }
+      case MessageTypes.aiProjectsList:
+        if (_projectsRequest == crid) _projectsRequest = null;
+        projectsError = code;
+      case MessageTypes.historyPage:
+        if (_pageRequest == crid) {
+          _pageRequest = null;
+          loadingOlder = false;
+        }
+        historyError = code;
+      case MessageTypes.agentIcon:
+        final id = p.ref;
+        if (id is String) {
+          _iconInFlight.remove(id);
+          // `agent.icon_unknown` 등: 같은 iconId 는 iconRev 가 바뀌기 전에 다시 묻지 않는다.
+          _iconFailed.add(id);
+          while (_iconFailed.length > _maxRemembered) {
+            _iconFailed.remove(_iconFailed.first);
+          }
+        }
+      default:
+        lastError = code;
+    }
+    return true;
+  }
+
+  void handle(TalkServerEvent ev) {
+    final p = ev.payload;
+    final crid = ev.envelope.clientRequestId;
+    final seq = ev.sequence;
+    if (!_sync.accept(seq)) return;
+    switch (p) {
+      case TalkOrchPayload():
+        _onOrch(p, crid, seq, ev.envelope.timestamp);
+      case TalkGroupState():
+        _onGroupState(p, crid);
+      case TalkParticipantState():
+        _onParticipant(p);
+      case TalkRouteErrorEvent():
+        _onRouteError(p);
+      case TalkUserMessage():
+        _onUser(p, seq, ev.envelope.timestamp);
+      case TalkDelivery():
+        _onDelivery(p);
+      case TalkLaneEvent():
+        _onLane(p, crid, seq, ev.envelope.timestamp);
+      case TalkProjectList():
+        if (_take(crid, const {MessageTypes.aiProjectsList}) == null) return;
+        _projectsRequest = null;
+        projectsError = null;
+        projects = p.projects;
+        projectsTruncated = p.truncated;
+      case TalkHistoryPage():
+        if (_take(crid, const {MessageTypes.historyPage}) == null) return;
+        if (_pageRequest == crid) _pageRequest = null;
+        loadingOlder = false;
+        historyError = null;
+        if (!_ours(p.roomId) || _locked) return;
+        hasOlder = p.hasMore;
+        if (p.skipped > 0) {
+          // 이 페이지 안에 해석하지 못한 기록이 있다: 그 페이지의 가장 오래된 자리 위에 끊김.
+          final gap = TalkGapItem(TalkGapKind.history)..at = _now();
+          if (p.events.isEmpty) {
+            _items.insert(0, gap);
+          } else {
+            _insert(gap..seq = p.events.last.seq, older: true);
+          }
+        }
+        // 새것부터 왔다: 오래된 것부터 적용해야 전달 상태가 그 메시지에 붙는다.
+        for (final e in p.events.reversed) {
+          _applyHistory(e);
+        }
+        // 이 페이지는 요청한 경계 바로 아래까지 빈틈이 없다(항목을 만들지 않는 이벤트도 센다:
+        // 같은 페이지를 다시 묻지 않게).
+        // 기다리는 동안 상한이 경계를 올렸으면(f > asked) 그 사이가 비므로 경계를 내리지 않는다.
+        final asked = _pageAsked;
+        _pageAsked = null;
+        if (p.events.isNotEmpty) {
+          final low = p.events.last.seq;
+          final f = _contiguousFrom;
+          if (f == null || (low < f && (asked == null || f <= asked))) _contiguousFrom = low;
+        }
+        _continueRestore();
+      case TalkIconResult():
+        final pend = _take(crid, const {MessageTypes.agentIcon});
+        if (pend == null || pend.ref != p.iconId) return;
+        _iconInFlight.remove(p.iconId);
+        _icons.remove(p.iconId);
+        _icons[p.iconId] = p.bytes;
+        while (_icons.length > TalkModelLimits.maxIcons) {
+          _icons.remove(_icons.keys.first);
+        }
+    }
+  }
+
+  void _onGroupState(TalkGroupState s, String? crid) {
+    final pend = _take(crid, const {
+      MessageTypes.groupCreate,
+      MessageTypes.groupInvite,
+      MessageTypes.groupRemove,
+      MessageTypes.participantStart,
+      MessageTypes.participantStop,
+      MessageTypes.participantLimited,
+      MessageTypes.participantNext,
+      MessageTypes.messageKey,
+    });
+    if (pend?.type == MessageTypes.groupCreate) creating = false;
+    if (group == null || group!.roomId == s.roomId) {
+      _setGroup(s);
+    }
+    // 가정: `group.remove` 의 성공 답은 이 `room.state` 다(그 에이전트의 상태는 더 오지 않는다).
+    final removed = pend?.type == MessageTypes.groupRemove ? pend!.ref : null;
+    if (removed is String) {
+      _participants.removeWhere((k, _) => k.$1 == removed);
+      _agentOrder.remove(removed);
+    }
+  }
+
+  /// `participant.state` 하나 = 에이전트의 lane 하나(`laneId`·`project`). lane 이 없는 한 줄(`laneId`
+  /// 없음: 꺼짐·프로필 없음·재승인 필요)은 그 에이전트 전체를 나타내므로 다른 줄을 대신하고, lane 줄이
+  /// 오면 lane 없는 줄은 지운다.
+  void _onParticipant(TalkParticipantState s) {
+    if (!_ours(s.roomId)) return;
+    if (!_agentOrder.contains(s.agentId) && _agentOrder.length >= TalkLimits.maxKnownAgents) {
+      return;
+    }
+    final key = (s.agentId, s.project);
+    final before = participant(s.agentId);
+    final iconChanged =
+        before == null || before.iconId != s.iconId || before.iconRev != s.iconRev;
+    if (s.laneId == null) {
+      _participants.removeWhere((k, _) => k.$1 == s.agentId && k != key);
+    } else {
+      // lane 없는 줄, 그리고 같은 lane 의 옛 주소(root 가 바뀌어 프로젝트가 달라진 경우)를 지운다.
+      _participants.removeWhere(
+        (k, p) => k.$1 == s.agentId && k != key && (!p.hasLane || p.laneId == s.laneId),
+      );
+    }
+    var p = _participants[key];
+    if (p == null) {
+      if (_participants.length >= TalkModelLimits.maxLanes) return;
+      p = TalkParticipant(s);
+      _participants[key] = p;
+    }
+    _agentOrder.add(s.agentId);
+    p.touched = ++_touch;
+    p.apply(s);
+    if (_locked) p.excerpt = null;
+    final lane = s.laneId;
+    if (lane != null) _noteLane(lane, s.agentId);
+    if (iconChanged) {
+      final id = s.iconId;
+      if (id != null) _iconFailed.remove(id);
+      _maybeFetchIcon(p);
+    }
+  }
+
+  void _onRouteError(TalkRouteErrorEvent e) {
+    if (!_ours(e.roomId)) return;
+    _pending.remove(e.clientRequestId);
+    final local = _userByRequest(e.clientRequestId);
+    String? text;
+    if (local != null) {
+      text = local.secret ? null : local.text;
+      _items.remove(local);
+    }
+    if (_locked) return;
+    _items.add(
+      TalkRouteErrorItem(
+          kind: e.kind,
+          token: e.token,
+          choices: e.choices,
+          text: text,
+        )
+        ..at = _now(),
+    );
+  }
+
+  void _onUser(TalkUserMessage u, int? seq, DateTime at, {bool older = false}) {
+    if (!_ours(u.roomId) || _locked) return;
+    final local = u.deviceId == _deviceId ? _userByRequest(u.clientRequestId) : null;
+    if (local != null && local.seq == null) {
+      _items.remove(local);
+      local
+        ..messageId = u.messageId
+        ..seq = seq
+        ..at = at
+        ..targets = u.targets
+        ..tokens = u.tokens;
+      if (local.state == AiDelivery.sending) local.state = AiDelivery.accepted;
+      _insert(local, older: older);
+      return;
+    }
+    if (local != null || _userByMessage(u.messageId) != null) return;
+    _insert(
+      TalkMessage.user(
+          clientRequestId: u.clientRequestId,
+          mine: u.deviceId == _deviceId,
+          text: u.text,
+          secret: u.redacted,
+          messageId: u.messageId,
+          state: AiDelivery.accepted,
+        )
+        ..seq = seq
+        ..at = at
+        ..targets = u.targets
+        ..tokens = u.tokens,
+      older: older,
+    );
+  }
+
+  void _onDelivery(TalkDelivery d, {bool historical = false}) {
+    if (!_ours(d.roomId)) return;
+    final state = AiDelivery.of(d.state);
+    final m = _userByMessage(d.groupMessageId);
+    if (m != null && !_locked) {
+      m.perAgent[d.agentId] = state;
+      if (d.reason != null) m.reason = d.reason;
+    }
+    // 기록에서 온 전달 상태는 지금의 typing 과 상관없다.
+    if (historical) return;
+    // 이 메시지의 프로젝트(`#` 토큰)로 그 에이전트의 어느 lane 이 받는지 정한다. 메시지를 모르면
+    // 줄이 하나뿐일 때만.
+    final TalkParticipant? p;
+    if (m != null) {
+      p = entry(d.agentId, m.routedProject);
+    } else {
+      final l = lanesOf(d.agentId);
+      p = l.length == 1 ? l.single : null;
+    }
+    if (p == null) return;
+    if (state == AiDelivery.queued || state == AiDelivery.sent) {
+      // typing 은 live 에서만 켠다(replay 로 되살리지 않는다).
+      if (!_replaying && !_locked) {
+        p
+          ..awaitingOutput = true
+          ..deliveryQueued = state == AiDelivery.queued;
+      }
+    } else {
+      p
+        ..awaitingOutput = false
+        ..deliveryQueued = false;
+    }
+  }
+
+  void _onLane(TalkLaneEvent e, String? crid, int? seq, DateTime at) {
+    if (!_ours(e.groupId)) return;
+    _noteLane(e.laneId, e.agentId);
+    final inner = e.inner;
+    switch (inner) {
+      case AiMessageDelta():
+        if (!_locked) _onDelta(e, inner, at);
+      case AiMessageOutput():
+        if (!_locked) _onOutput(e, inner, seq, at);
+      case AiStreamGap() when inner.outputLimit:
+        if (_locked) return;
+        final open = _openDelta[e.laneId];
+        if (open != null && inner.messageIds.contains(open.output!.messageId)) {
+          _dropDelta(e.laneId);
+        }
+        _markGap(TalkGapKind.output, agentId: e.agentId);
+      case AiSessionEnded():
+        _dropDelta(e.laneId);
+        _stopTyping(e);
+        if (!_locked) {
+          _insert(
+            TalkMessage.system('session.ended.${inner.reason.wire}', agentId: e.agentId)
+              ..seq = seq
+              ..at = at,
+          );
+        }
+        _forward?.call(inner, crid: crid, seq: seq);
+      case AiHistoryCleared():
+        // PC 가 이 lane 의 기록을 지웠다(§12.3): 이 lane 의 지난 출력을 시간줄에서 뺀다. 단체방
+        // 메시지(사용자 글)는 단체방 기록이라 남는다.
+        _dropDelta(e.laneId);
+        _items.removeWhere(
+          (i) =>
+              i is TalkMessage &&
+              i.sender == TalkSender.agent &&
+              (i.laneId == e.laneId || (i.agentId == e.agentId && i.project == e.project)),
+        );
+        if (!_locked) {
+          _insert(
+            TalkMessage.system('lane.history_cleared', agentId: e.agentId, detail: e.project)
+              ..seq = seq
+              ..at = at,
+          );
+        }
+        _forward?.call(inner, crid: crid, seq: seq);
+      case AiMessageUser() || AiMessageDelivery():
+        // lane 안의 입력 기록: 단체방의 `message.user`·`message.delivery` 로 이미 그린다.
+        break;
+      default:
+        // 승인 카드·화면·lane 상태는 AI 방 컨트롤러의 검증된 흐름으로(그쪽이 잠금을 지킨다).
+        _forward?.call(inner, crid: crid, seq: seq);
+    }
+  }
+
+  /// 이 lane 이벤트의 줄: lane ID 로, 모르면 (agentId, project) 로.
+  TalkParticipant? _entryOf(TalkLaneEvent e) =>
+      entryOfLane(e.laneId) ?? entry(e.agentId, e.project);
+
+  void _stopTyping(TalkLaneEvent e) {
+    final p = _entryOf(e);
+    if (p == null) return;
+    p
+      ..awaitingOutput = false
+      ..deliveryQueued = false;
+  }
+
+  void _dropDelta(String laneId) {
+    final d = _openDelta.remove(laneId);
+    if (d != null) _items.remove(d);
+  }
+
+  TalkMessage? _outputByMessage(String laneId, String messageId) {
+    for (final i in _items) {
+      if (i is TalkMessage &&
+          i.sender == TalkSender.agent &&
+          i.laneId == laneId &&
+          i.output!.messageId == messageId) {
+        return i;
+      }
+    }
+    return null;
+  }
+
+  void _onDelta(TalkLaneEvent e, AiMessageDelta d, DateTime at) {
+    _stopTyping(e);
+    var open = _openDelta[e.laneId];
+    if (open != null && open.output!.messageId != d.messageId) {
+      _dropDelta(e.laneId);
+      open = null;
+    }
+    if (open == null) {
+      if (_outputByMessage(e.laneId, d.messageId) != null) return; // 최종본이 이미 왔다
+      open = TalkMessage.agent(
+        agentId: e.agentId,
+        laneId: e.laneId,
+        project: e.project,
+        turnMessageId: e.turn?.groupMessageId,
+        output: AiOutputItem(messageId: d.messageId, generation: d.generation, text: ''),
+      )..at = at;
+      _tagScheduledOutput(open, e.agentId, e.project);
+      _openDelta[e.laneId] = open;
+      _insert(open);
+    }
+    open.output!.applyDelta(d);
+  }
+
+  void _onOutput(TalkLaneEvent e, AiMessageOutput o, int? seq, DateTime at) {
+    _stopTyping(e);
+    final open = _openDelta[e.laneId];
+    if (open != null && open.output!.messageId == o.messageId) {
+      _openDelta.remove(e.laneId);
+      _items.remove(open);
+      open.output!.applyFinal(o);
+      // delta 에는 `turn` 이 없을 수 있다: 최종본이 알려 주면 그 차례에 묶는다.
+      open.turnMessageId ??= e.turn?.groupMessageId;
+      _insert(
+        open
+          ..seq = seq
+          ..at = at,
+      );
+      return;
+    }
+    if (open != null) _dropDelta(e.laneId);
+    final existing = _outputByMessage(e.laneId, o.messageId);
+    if (existing != null) {
+      existing.output!.applyFinal(o);
+      existing.turnMessageId ??= e.turn?.groupMessageId;
+      return;
+    }
+    final m = TalkMessage.agent(
+        agentId: e.agentId,
+        laneId: e.laneId,
+        project: e.project,
+        turnMessageId: e.turn?.groupMessageId,
+        output: AiOutputItem(messageId: o.messageId, generation: o.generation, text: '')
+          ..applyFinal(o),
+      )
+      ..seq = seq
+      ..at = at;
+    _tagScheduledOutput(m, e.agentId, e.project);
+    _insert(m);
+  }
+
+  // ------------------------------------------------------------ history
+
+  /// `sync.snapshot` 의 단체방 항목을 적용한다: 타임라인을 snapshot 의 최근 기록으로 바꾸고(아직 서버에
+  /// 없는 내 보내는 중 메시지는 남김), 더 오래된 기록이 있으면 [hasOlder]. 끊김 표시는 snapshot 이
+  /// 기록 손상(`history != ok`)이나 해석 못 한 이벤트를 알릴 때만.
+  void _applySnapshot(TalkSnapshotRoom s, {bool keepPending = true}) {
+    if (group == null || group!.roomId != s.roomId) {
+      _setGroup(s.state);
+    } else {
+      group = s.state;
+      if (s.state.historyUnavailable case final hu?) historyLocked = hu;
+    }
+    final keep = [
+      for (final i in _items)
+        if (i is TalkMessage &&
+            i.sender == TalkSender.user &&
+            i.mine &&
+            i.seq == null &&
+            !i.state.isTerminal)
+          i,
+    ];
+    // snapshot 은 최근 기록만 담는다: 버려지는 결정 대기 항목은 `sync.complete` 뒤 그 seq 까지 다시
+    // 받는다([_continueRestore]).
+    for (final i in keepPending ? _items : const <TalkItem>[]) {
+      final q = i.seq;
+      if (q != null && _awaitsDecision(i)) {
+        _noteRestore(q);
+        _restorePages = 0;
+      }
+    }
+    _items.clear();
+    _openDelta.clear();
+    _pageRequest = null;
+    loadingOlder = false;
+    hasOlder = s.more || _locked;
+    _contiguousFrom = null;
+    if (_locked) return;
+    if (s.events.isNotEmpty) _contiguousFrom = s.events.first.seq;
+    if (s.history != 'ok' || s.skipped > 0) {
+      _items.add(
+        TalkGapItem(TalkGapKind.history)
+          ..at = _now()
+          ..seq = s.events.isEmpty ? null : s.events.first.seq,
+      );
+    }
+    for (final e in s.events) {
+      _applyHistory(e);
+    }
+    _items.addAll(keep);
+  }
+
+  /// 기록(snapshot·페이지)의 이벤트 하나. live 와 같은 병합 규칙이지만 seq 수락([SyncCursor])을 거치지
+  /// 않고(이미 hwm 아래), typing·감지 카드·화면에 영향을 주지 않는다. 이미 있는 seq·메시지는 건너뛴다.
+  void _applyHistory(TalkHistoryEvent e) {
+    if (_locked) return;
+    for (final i in _items) {
+      if (i.seq == e.seq && i is! TalkGapItem) return;
+    }
+    final p = e.payload;
+    switch (p) {
+      case TalkUserMessage():
+        _onUser(p, e.seq, e.timestamp, older: true);
+      case TalkDelivery():
+        _onDelivery(p, historical: true);
+      case TalkLaneEvent():
+        if (!_ours(p.groupId)) return;
+        _noteLane(p.laneId, p.agentId);
+        final inner = p.inner;
+        switch (inner) {
+          case AiMessageOutput():
+            if (_outputByMessage(p.laneId, inner.messageId) != null) return;
+            _insert(
+              TalkMessage.agent(
+                  agentId: p.agentId,
+                  laneId: p.laneId,
+                  project: p.project,
+                  turnMessageId: p.turn?.groupMessageId,
+                  output: AiOutputItem(
+                    messageId: inner.messageId,
+                    generation: inner.generation,
+                    text: '',
+                  )..applyFinal(inner),
+                )
+                ..seq = e.seq
+                ..at = e.timestamp,
+              older: true,
+            );
+          case AiSessionEnded():
+            _insert(
+              TalkMessage.system('session.ended.${inner.reason.wire}', agentId: p.agentId)
+                ..seq = e.seq
+                ..at = e.timestamp,
+              older: true,
+            );
+          default:
+            // 지난 감지 카드·lane 상태는 다시 띄우지 않는다(이미 끝났거나 live 가 알린다).
+            break;
+        }
+      case TalkOrchPayload():
+        _applyOrchHistory(p, e.seq, e.timestamp);
+      default:
+        break;
+    }
+  }
+
+  /// 지금 더 오래된 기록을 요청할 수 있다.
+  bool get canLoadOlder =>
+      hasOlder &&
+      !loadingOlder &&
+      !_locked &&
+      online &&
+      supported &&
+      group != null &&
+      _items.length < TalkModelLimits.maxItems * 2;
+
+  /// 다음 페이지의 `beforeSeq`: 빈틈 없는 구간의 아래 끝([_contiguousFrom]). 그 아래에 남은 결정 대기
+  /// 항목(상한이 버리지 않음)은 경계로 쓰지 않는다: 그 사이에서 버려진 항목을 건너뛰지 않게.
+  /// 경계를 모르면 가장 오래된 항목의 seq, 그것도 없으면 null(최근 페이지).
+  int? get _pageBefore {
+    final f = _contiguousFrom;
+    if (f != null) return f;
+    int? oldest;
+    for (final i in _items) {
+      final s = i.seq;
+      if (s != null && (oldest == null || s < oldest)) oldest = s;
+    }
+    return oldest;
+  }
+
+  /// 더 오래된 기록 한 페이지를 요청한다([_pageBefore] 앞). 할 수 없으면 아무것도 안 한다.
+  void loadOlder() {
+    if (!canLoadOlder) return;
+    final before = _pageBefore;
+    try {
+      _pageRequest = _send(
+        TalkCommands.historyPage(group!.roomId, beforeSeq: before),
+        const _TalkPending(MessageTypes.historyPage),
+      );
+      _pageAsked = before;
+      loadingOlder = true;
+    } on Object {
+      // 보내지 못했다: 다음 스크롤 때 다시 시도한다.
+    }
+  }
+
+  // ------------------------------------------------------------ timeline
+
+  /// seq 순서로 끼워 넣는다. seq 가 없으면 끝에 둔다. seq 가 있으면 그보다 큰 seq 를 가진 첫 항목
+  /// 앞에(seq 없는 항목은 건너뛰어 비교하지 않는다). [older](기록 페이지)면 상한을 넘어도 오래된 것을
+  /// 버리지 않는다(불러온 것을 바로 잃지 않게, [canLoadOlder] 가 2배에서 멈춘다).
+  void _insert(TalkItem item, {bool older = false}) {
+    final s = item.seq;
+    var at = _items.length;
+    if (s != null) {
+      for (var i = 0; i < _items.length; i++) {
+        final x = _items[i].seq;
+        if (x != null && x > s) {
+          at = i;
+          break;
+        }
+      }
+    }
+    _items.insert(at, item);
+    if (older) return;
+    // 첫 live 항목: 그 위로는 빈틈이 없다(그 아래는 기록 페이지로 받는다).
+    if (s != null && _contiguousFrom == null) _contiguousFrom = s;
+    // 상한을 넘으면 오래된 것부터 버리되 결정을 기다리는 항목(결정 전 카드·승인 대기 작업·진행 중인
+    // 서명)은 건너뛴다. 그런 항목만으로 2배를 넘으면(비정상 서버) 그때는 가장 오래된 것을 버린다.
+    while (_items.length > TalkModelLimits.maxItems) {
+      var i = _items.indexWhere((x) => !_awaitsDecision(x));
+      if (i < 0) {
+        if (_items.length <= TalkModelLimits.maxItems * 2) break;
+        i = 0;
+      }
+      final old = _items.removeAt(i);
+      _openDelta.removeWhere((_, v) => identical(v, old));
+      // 버린 것은 Bridge 기록에서 다시 받을 수 있다. 빈틈 없는 구간은 이제 그 위부터다(아래에 남은
+      // 결정 대기 항목을 경계로 삼지 않는다).
+      final q = old.seq;
+      final f = _contiguousFrom;
+      if (q != null && (f == null || f <= q)) _contiguousFrom = q + 1;
+      hasOlder = true;
+    }
+  }
+
+  void _markGap(TalkGapKind kind, {String? agentId}) {
+    final last = _items.isEmpty ? null : _items.last;
+    if (last is TalkGapItem && last.kind == kind && last.agentId == agentId) return;
+    _items.add(TalkGapItem(kind, agentId: agentId)..at = _now());
+  }
+
+  /// 기록을 다시 받을 수 없게 됐다(snapshot·epoch 변경). 아직 서버에 없는 내 보내는 중 메시지만
+  /// 남기고 끊김을 표시한다.
+  void _resetTimeline() {
+    final keep = [
+      for (final i in _items)
+        if (i is TalkMessage &&
+            i.sender == TalkSender.user &&
+            i.mine &&
+            i.seq == null &&
+            !i.state.isTerminal)
+          i,
+    ];
+    _items.clear();
+    _openDelta.clear();
+    _contiguousFrom = null;
+    _restoreFloor = null;
+    _items.add(TalkGapItem(TalkGapKind.history)..at = _now());
+    _items.addAll(keep);
+    hasOlder = true;
+  }
+
+  TalkMessage? _userByRequest(String crid) {
+    for (final i in _items) {
+      if (i is TalkMessage && i.sender == TalkSender.user && i.clientRequestId == crid) {
+        return i;
+      }
+    }
+    return null;
+  }
+
+  TalkMessage? _userByMessage(String messageId) {
+    for (final i in _items) {
+      if (i is TalkMessage && i.sender == TalkSender.user && i.messageId == messageId) {
+        return i;
+      }
+    }
+    return null;
+  }
+
+  // ------------------------------------------------------------ icons
+
+  /// 캐시된 사용자 PNG. 없거나 디코딩에 실패한 적이 있으면 null(화면은 preset).
+  Uint8List? iconBytes(TalkParticipant p) {
+    final id = p.iconId;
+    if (id == null || _brokenIcons.contains(id)) return null;
+    return _icons[id];
+  }
+
+  /// 화면의 디코더가 실패했다: 이 iconId 는 앞으로 preset 으로 그린다(앱이 죽지 않음, 설계 §1.5).
+  void markIconBroken(String iconId) {
+    _brokenIcons.add(iconId);
+    while (_brokenIcons.length > _maxRemembered) {
+      _brokenIcons.remove(_brokenIcons.first);
+    }
+    _icons.remove(iconId);
+  }
+
+  void _maybeFetchIcon(TalkParticipant p) {
+    final id = p.iconId;
+    final g = group?.roomId;
+    if (id == null ||
+        g == null ||
+        !online ||
+        !supported ||
+        _icons.containsKey(id) ||
+        _brokenIcons.contains(id) ||
+        _iconFailed.contains(id) ||
+        _iconInFlight.contains(id)) {
+      return;
+    }
+    try {
+      _send(TalkCommands.agentIcon(g, p.agentId, id), _TalkPending(MessageTypes.agentIcon, id));
+      _iconInFlight.add(id);
+    } on Object {
+      // 보내지 못하면 preset 으로 둔다. 다음 상태 변경 때 다시 묻는다.
+    }
+  }
+
+  // ------------------------------------------------------------ user actions
+
+  AiLink _requireOnline() {
+    final l = _link;
+    if (l == null || !l.online) throw StateError('not connected');
+    if (!supported) throw StateError('ai talk is not supported');
+    return l;
+  }
+
+  void _requireUnlocked() {
+    if (_locked) throw StateError('app is locked');
+  }
+
+  String _requireGroup() {
+    final g = group?.roomId;
+    if (g == null) throw StateError('no talk group');
+    return g;
+  }
+
+  _TalkPending? _take(String? crid, Set<String> types) {
+    if (crid == null) return null;
+    final p = _pending[crid];
+    if (p == null || !types.contains(p.type)) return null;
+    return _pending.remove(crid);
+  }
+
+  String _send(Envelope e, _TalkPending p) {
+    final l = _requireOnline();
+    final crid = e.clientRequestId!;
+    _pending[crid] = p;
+    try {
+      l.send(e);
+    } on Object {
+      _pending.remove(crid);
+      rethrow;
+    }
+    return crid;
+  }
+
+  void createGroup(String name) {
+    _requireUnlocked();
+    createError = null;
+    _send(TalkCommands.groupCreate(name), const _TalkPending(MessageTypes.groupCreate));
+    creating = true;
+  }
+
+  /// PC 에 등록·승인되고 handle 이 있는 실행 프로필을 초대한다.
+  void invite(String profileId) {
+    _requireUnlocked();
+    lastError = null;
+    _send(
+      TalkCommands.invite(_requireGroup(), profileId),
+      const _TalkPending(MessageTypes.groupInvite),
+    );
+  }
+
+  void remove(String agentId) {
+    _requireUnlocked();
+    lastError = null;
+    _send(
+      TalkCommands.remove(_requireGroup(), agentId),
+      _TalkPending(MessageTypes.groupRemove, agentId),
+    );
+  }
+
+  void start(String agentId, {String? project}) {
+    _requireUnlocked();
+    lastError = null;
+    _send(
+      TalkCommands.start(_requireGroup(), agentId, project: project),
+      _TalkPending(MessageTypes.participantStart, agentId),
+    );
+  }
+
+  /// 멈춤은 잠긴 동안에도 보낸다(줄이는 동작).
+  void stop(String agentId, {String? project}) {
+    lastError = null;
+    _send(
+      TalkCommands.stop(_requireGroup(), agentId, project: project),
+      _TalkPending(MessageTypes.participantStop, agentId),
+    );
+  }
+
+  /// 같은 폴더 순서 대기(`reason:"waiting_for"`)를 풀고 이 에이전트에게 지금 보낸다
+  /// (§12.2 `participant.next`, 답은 단체방 `room.state`).
+  void next(String agentId, {String? project}) {
+    _requireUnlocked();
+    lastError = null;
+    final p = entry(agentId, project);
+    if (p == null || !p.waiting) throw StateError('agent is not waiting');
+    _send(
+      TalkCommands.next(_requireGroup(), agentId, project: p.project),
+      _TalkPending(MessageTypes.participantNext, agentId),
+    );
+  }
+
+  /// (agentId, project) lane 이 기다리는 앞 에이전트의 `@` 이름(§12.3 `waitingFor` 는 agentId,
+  /// 같은 폴더이므로 같은 프로젝트). 모르면 null.
+  String? waitingForHandle(String agentId, {String? project}) {
+    final w = entry(agentId, project)?.waitingFor;
+    if (w == null) return null;
+    final h = participant(w);
+    return h != null && h.hasHandle ? h.handle : null;
+  }
+
+  /// 수동 한도 표시. 자동 감지(`limited?`)는 에이전트를 빼지 않으며, 빼는 것은 이것뿐이다(설계 §5.3).
+  void setLimited(String agentId, {required bool on, DateTime? until}) {
+    _requireUnlocked();
+    lastError = null;
+    final now = _now();
+    _send(
+      TalkCommands.limited(_requireGroup(), agentId, on: on, until: until, now: now),
+      _TalkPending(MessageTypes.participantLimited, agentId),
+    );
+    // 한도 표시는 에이전트 단위(§12.2 `participant.limited` 에 project 없음): 모든 줄에.
+    for (final p in lanesOf(agentId)) {
+      p.manualUntil = on ? until : null;
+    }
+  }
+
+  /// 원문을 한 번 보낸다. 토큰 해석·대상은 서버가 정한다.
+  TalkMessage sendMessage(String text) {
+    _requireUnlocked();
+    final env = TalkCommands.send(_requireGroup(), text);
+    final item = TalkMessage.user(
+      clientRequestId: env.clientRequestId!,
+      mine: true,
+      text: text,
+      secret: false,
+    )..at = _now();
+    _send(env, _TalkPending(MessageTypes.messageSend, item));
+    _items.add(item);
+    return item;
+  }
+
+  /// 비밀 입력. [input] 은 성공·실패와 상관없이 비운다. 값은 모델에 남지 않는다.
+  TalkMessage sendSecret(SecretInput input) {
+    if (_locked) {
+      input.clear();
+      throw StateError('app is locked');
+    }
+    final AiLink l;
+    final String g;
+    try {
+      g = _requireGroup();
+      l = _requireOnline();
+    } on Object {
+      input.clear();
+      rethrow;
+    }
+    final value = input.take();
+    if (value.isEmpty) throw StateError('empty secret');
+    final enc = TalkSecretSendFrame.encode(roomId: g, value: value);
+    final item = TalkMessage.user(
+      clientRequestId: enc.clientRequestId,
+      mine: true,
+      text: null,
+      secret: true,
+    )..at = _now();
+    _pending[enc.clientRequestId] = _TalkPending(MessageTypes.messageSend, item);
+    try {
+      l.sendFrame(enc.frame);
+    } on Object {
+      _pending.remove(enc.clientRequestId);
+      rethrow;
+    }
+    _items.add(item);
+    return item;
+  }
+
+  void requestProjects() {
+    _requireUnlocked();
+    if (_projectsRequest != null) return;
+    projectsError = null;
+    _projectsRequest = _send(
+      TalkCommands.projectsList(_requireGroup()),
+      const _TalkPending(MessageTypes.aiProjectsList),
+    );
+  }
+
+  /// 화면 모드 키를 고른 **한** lane(에이전트 + 프로젝트)에게.
+  void sendKey(String agentId, AiKey key, {String? project}) {
+    _requireUnlocked();
+    final p = entry(agentId, project);
+    if (p == null) throw StateError('unknown agent');
+    _send(
+      TalkCommands.key(_requireGroup(), agentId, key, project: p.project),
+      _TalkPending(MessageTypes.messageKey, agentId),
+    );
+  }
+
+  /// route_error 카드에서 고른 [choice] 로 문제 토큰을 바꾼 글(초안용). 보내지 않는다.
+  String? correctedText(TalkRouteErrorItem item, String choice) {
+    final text = item.text;
+    if (text == null || !item.choices.contains(choice)) return null;
+    final prefix = item.token.startsWith('#') ? '#' : '@';
+    final bad = item.token.endsWith(',') || item.token.endsWith(':')
+        ? item.token.substring(0, item.token.length - 1)
+        : item.token;
+    final fixed = '$prefix$choice';
+    if (bad.isEmpty) return '$fixed $text';
+    // 접두 안의 같은 토큰(대소문자 무시)만 바꾼다. 본문은 건드리지 않는다.
+    final parsed = _prefixEnd(text);
+    final head = text.substring(0, parsed);
+    final tail = text.substring(parsed);
+    final re = RegExp(
+      '(^|\\s)${RegExp.escape(bad)}(?=[,:]?(\\s|\$))',
+      caseSensitive: false,
+    );
+    if (!re.hasMatch(head)) return '$fixed $text';
+    return head.replaceFirstMapped(re, (m) => '${m[1]}$fixed') + tail;
+  }
+
+  int _prefixEnd(String text) {
+    try {
+      return parseTalkRouting(text).prefixEnd;
+    } on TalkRouteError {
+      return text.length;
+    }
+  }
+
+  void dismiss(TalkRouteErrorItem item) => _items.remove(item);
+
+  /// 이 기기 메모리의 대화만 지운다(Bridge 기록은 남는다).
+  void clearLocal() {
+    _orchLock();
+    _items.clear();
+    _openDelta.clear();
+    _contiguousFrom = null;
+  }
+}

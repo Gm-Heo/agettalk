@@ -1,0 +1,423 @@
+//! Windows side of [`super`]: path string rules, reparse points, the owner SID of the root.
+
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::ptr::null_mut;
+
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE, LocalFree};
+use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+use windows_sys::Win32::Security::{
+    GetLengthSid, GetTokenInformation, IsValidSid, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+use super::{ForbiddenReason, OwnerFileError, RootError, RootWarning, UserId};
+use crate::exe_identity::windows::{check_not_device_path, file_id};
+use crate::exe_identity::{FileId, HeldDir};
+
+/// The binary SID.
+pub(super) type RawUser = Vec<u8>;
+
+/// Longest token information accepted, in `u64` words.
+const MAX_TOKEN_WORDS: usize = 4096;
+
+pub(super) fn current_user() -> io::Result<RawUser> {
+    current_user_sid()
+}
+
+pub(super) fn default_system_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = [
+        r"C:\Windows",
+        r"C:\Program Files",
+        r"C:\Program Files (x86)",
+        r"C:\ProgramData",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    for var in [
+        "SystemRoot",
+        "windir",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "ProgramData",
+    ] {
+        if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(v);
+            if p.is_absolute() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+/// Before anything is opened: a UNC path is a network folder; `\\.\`, `\\?\` other than
+/// `\\?\X:\`, a device name as a component (the `exe_identity` rule) or a `:` after the drive (an
+/// alternate data stream) is a device path.
+pub(super) fn check_path_string(p: &Path) -> Result<(), RootError> {
+    let device = RootError::Forbidden(ForbiddenReason::Device);
+    let network = RootError::Forbidden(ForbiddenReason::Network);
+    let s = p.as_os_str().to_string_lossy();
+    let b = s.as_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    let mut after_prefix = &s[..];
+    match p.components().next() {
+        Some(Component::Prefix(pre)) => {
+            match pre.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) => return Err(network),
+                Prefix::DeviceNS(_) | Prefix::Verbatim(_) => return Err(device),
+            }
+            after_prefix = s.get(pre.as_os_str().len()..).unwrap_or("");
+        }
+        _ if b.len() >= 2 && sep(b[0]) && sep(b[1]) => {
+            // `//./x`, `//?/x` (device) or `//server/share` (network), if the prefix parser
+            // did not take them.
+            return Err(if check_not_device_path(p).is_err() {
+                device
+            } else {
+                network
+            });
+        }
+        _ => {}
+    }
+    if after_prefix.contains(':') {
+        return Err(device);
+    }
+    check_not_device_path(p).map_err(|_| device)
+}
+
+/// The path's own last name is a link or any reparse point (junction, mount point, cloud
+/// placeholder, …), not followed.
+pub(super) fn is_link(p: &Path) -> io::Result<bool> {
+    let m = std::fs::symlink_metadata(p)?;
+    Ok(m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+/// The canonical path must be on a local drive: `\\?\UNC\…` (also what a mapped network drive
+/// resolves to) is a network folder, anything else but `\\?\X:\` a device.
+pub(super) fn check_location(held: &HeldDir) -> Result<(), RootError> {
+    match held.canonical_path().components().next() {
+        Some(Component::Prefix(pre)) => match pre.kind() {
+            Prefix::VerbatimDisk(_) | Prefix::Disk(_) => Ok(()),
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => {
+                Err(RootError::Forbidden(ForbiddenReason::Network))
+            }
+            _ => Err(RootError::Forbidden(ForbiddenReason::Device)),
+        },
+        _ => Err(RootError::Forbidden(ForbiddenReason::Device)),
+    }
+}
+
+/// Owner SID against `user`: a warning, never a refusal (design §1.4 step 3). An owner that
+/// cannot be read is warned about too. The owner is read on a second handle (the held one has no
+/// `READ_CONTROL`), which must be the same folder.
+pub(super) fn check_owner(held: &HeldDir, user: &UserId) -> Result<Vec<RootWarning>, RootError> {
+    let Ok(file) = OpenOptions::new()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(held.canonical_path())
+    else {
+        return Ok(vec![RootWarning::OwnerNotCurrentUser]);
+    };
+    let id = file_id(&file).map_err(super::identity_io)?;
+    if id != held.file_id() {
+        return Err(RootError::Changed);
+    }
+    Ok(match owner_sid(&file) {
+        Ok(owner) if owner == user.sid_bytes() => Vec::new(),
+        _ => vec![RootWarning::OwnerNotCurrentUser],
+    })
+}
+
+/// Nothing to check again at a lane start: the owner is a warning, shown when the root was set.
+pub(super) fn recheck_owner(_held: &HeldDir) -> Result<(), RootError> {
+    Ok(())
+}
+
+/// Folder names among the first `max` entries below the root, links and reparse points left
+/// out, and whether it has more entries (not read). `DirEntry::metadata` comes from the directory
+/// listing and does not follow links. Names that are not Unicode are left out.
+pub(super) fn subdir_names(root: &HeldDir, max: usize) -> Result<(Vec<String>, bool), RootError> {
+    let mut names = Vec::new();
+    let mut more = false;
+    for (seen, entry) in std::fs::read_dir(root.canonical_path())
+        .map_err(RootError::Io)?
+        .enumerate()
+    {
+        if seen == max {
+            more = true;
+            break;
+        }
+        let entry = entry.map_err(RootError::Io)?;
+        let Ok(m) = entry.metadata() else { continue };
+        if !m.is_dir()
+            || m.file_type().is_symlink()
+            || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            continue;
+        }
+        if let Ok(name) = entry.file_name().into_string() {
+            names.push(name);
+        }
+    }
+    Ok((names, more))
+}
+
+/// `name` is among the first `max` entries below the root, as listed.
+pub(super) fn has_exact_entry(root: &HeldDir, name: &str, max: usize) -> Result<bool, RootError> {
+    for entry in std::fs::read_dir(root.canonical_path())
+        .map_err(RootError::Io)?
+        .take(max)
+    {
+        if entry.map_err(RootError::Io)?.file_name() == OsStr::new(name) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// No handle-relative open in `std` on Windows: the entry is looked at without following it, and
+/// the open by path after this must find exactly `root\name` (a link swapped in meanwhile
+/// resolves elsewhere and is refused there).
+pub(super) fn project_by_handle(root: &HeldDir, name: &str) -> Result<Option<FileId>, RootError> {
+    let p = root.canonical_path().join(name);
+    match std::fs::symlink_metadata(&p) {
+        Ok(m)
+            if m.file_type().is_symlink()
+                || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 =>
+        {
+            Err(RootError::ProjectEscapes)
+        }
+        Ok(m) if m.is_dir() => Ok(None),
+        Ok(_) => Err(RootError::UnknownProject),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(RootError::UnknownProject),
+        Err(e) => Err(RootError::Io(e)),
+    }
+}
+
+/// [`super::read_owner_file`]: the path's own entry is looked at without following it (a link
+/// or any reparse point is refused) and its file ID read on an attributes-only handle that
+/// opens the reparse point itself; then the file is opened for reading (read sharing only, so
+/// it can't be written meanwhile, `FILE_FLAG_OPEN_REPARSE_POINT`) and must have the same file
+/// ID, no reparse attribute, be a regular file and within `max`.
+pub(super) fn open_owner_file(p: &Path, max: u64) -> Result<File, OwnerFileError> {
+    let is_reparse = |m: &std::fs::Metadata| {
+        m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    let id_of = |f: &File| file_id(f).map_err(|_| OwnerFileError::Unreadable);
+    let before = std::fs::symlink_metadata(p).map_err(|_| OwnerFileError::Unreadable)?;
+    if is_reparse(&before) {
+        return Err(OwnerFileError::Link);
+    }
+    if !before.file_type().is_file() {
+        return Err(OwnerFileError::NotFile);
+    }
+    if before.len() > max {
+        return Err(OwnerFileError::TooLarge);
+    }
+    let look = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(p)
+        .map_err(|_| OwnerFileError::Unreadable)?;
+    let id_before = id_of(&look)?;
+    drop(look);
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(p)
+        .map_err(|_| OwnerFileError::Unreadable)?;
+    let after = file.metadata().map_err(|_| OwnerFileError::Unreadable)?;
+    if is_reparse(&after) {
+        return Err(OwnerFileError::Link);
+    }
+    if !after.file_type().is_file() {
+        return Err(OwnerFileError::NotFile);
+    }
+    if id_of(&file)? != id_before {
+        return Err(OwnerFileError::Changed);
+    }
+    if after.len() > max {
+        return Err(OwnerFileError::TooLarge);
+    }
+    Ok(file)
+}
+
+/// The file ID of the folder (or drive root) at `p`, links followed. Opened for attributes only
+/// with every share mode, so nothing else is disturbed.
+pub(super) fn dir_id(p: &Path) -> io::Result<FileId> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(p)?;
+    file_id(&file).map_err(|e| match e {
+        crate::exe_identity::IdentityError::Io(e) => e,
+        other => io::Error::other(other.to_string()),
+    })
+}
+
+pub(super) fn name_is_not_device(name: &str) -> bool {
+    check_not_device_path(Path::new(name)).is_ok()
+}
+
+/// Memory that Windows allocated with `LocalAlloc`.
+struct LocalMem(PSECURITY_DESCRIPTOR);
+
+impl Drop for LocalMem {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from `GetSecurityInfo`, which tells the caller to free it with
+        // `LocalFree`; it is freed only here.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// The owner SID of an open file or folder (the handle needs `READ_CONTROL`).
+#[allow(unsafe_code)]
+fn owner_sid(file: &File) -> io::Result<Vec<u8>> {
+    let mut owner: PSID = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `file` keeps the handle open during the call; `owner` and `sd` are writable, the
+    // other optional outputs are null.
+    let code = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code.cast_signed()));
+    }
+    if sd.is_null() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let sd = LocalMem(sd);
+    if owner.is_null() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // SAFETY: `owner` points into the descriptor `sd`, which lives until the end of this function.
+    let bytes = unsafe { sid_bytes(owner) };
+    drop(sd);
+    bytes
+}
+
+/// The user of the process token.
+#[allow(unsafe_code)]
+fn current_user_sid() -> io::Result<Vec<u8>> {
+    let mut token: HANDLE = null_mut();
+    // SAFETY: the process pseudo-handle is always valid, and `token` is writable.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so `token` is a new handle that nothing else owns.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    // `u64` keeps the buffer aligned for `TOKEN_USER`; it only grows, up to a limit.
+    let mut buf = vec![0u64; 16];
+    loop {
+        let mut needed = 0u32;
+        // SAFETY: the token is open, `buf` is writable for the given number of bytes, and
+        // `needed` is writable.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER.cast_signed())
+                || buf.len() >= MAX_TOKEN_WORDS
+            {
+                return Err(e);
+            }
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        // SAFETY: on success the buffer starts with a `TOKEN_USER` whose SID points into the same
+        // buffer, which is alive and unchanged while the SID is copied.
+        return unsafe { sid_bytes((*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid) };
+    }
+}
+
+/// A copy of the SID at `sid`.
+///
+/// # Safety
+/// `sid` must be null or point to memory that stays valid during the call.
+#[allow(unsafe_code)]
+unsafe fn sid_bytes(sid: PSID) -> io::Result<Vec<u8>> {
+    // SAFETY: by the caller; `IsValidSid` reads the header and checks the sub-authority count.
+    if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // SAFETY: a valid SID is `GetLengthSid` bytes long, all readable.
+    let len = unsafe { GetLengthSid(sid) } as usize;
+    // SAFETY: as above; the bytes are copied before the caller frees the memory.
+    Ok(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), len) }.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_strings_refused_before_opening() {
+        let dev = Some(ForbiddenReason::Device);
+        let net = Some(ForbiddenReason::Network);
+        for (p, want) in [
+            (r"\\.\C:\x", dev),
+            (r"\\.\PIPE\x", dev),
+            (r"\\?\GLOBALROOT\Device\HarddiskVolume1\x", dev),
+            (r"\\?\Volume{12345678-0000-0000-0000-000000000000}\x", dev),
+            (r"//./C:/x", dev),
+            (r"D:\work\CON", dev),
+            (r"D:\work\nul.txt\x", dev),
+            (r"D:\work:stream", dev),
+            (r"D:\work\x::$INDEX_ALLOCATION", dev),
+            (r"\\server\share\x", net),
+            (r"\\?\UNC\server\share\x", net),
+            (r"//server/share/x", net),
+            (r"D:\work\ai", None),
+            (r"\\?\D:\work\ai", None),
+            (r"D:\", None),
+        ] {
+            let got = match check_path_string(Path::new(p)) {
+                Ok(()) => None,
+                Err(RootError::Forbidden(r)) => Some(r),
+                Err(e) => panic!("{p}: {e:?}"),
+            };
+            assert_eq!(got, want, "{p}");
+        }
+    }
+
+    #[test]
+    fn the_current_user_has_a_valid_sid() {
+        let sid = current_user_sid().unwrap();
+        // Revision 1, at least the 8-byte header.
+        assert!(sid.len() >= 8 && sid[0] == 1, "{sid:?}");
+    }
+}

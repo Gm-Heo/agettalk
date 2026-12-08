@@ -27,6 +27,17 @@
 //!
 //! Nothing waits for the client. The socket is dropped first, then the device's WebSocket slot
 //! and the listener slot are free again.
+//!
+//! # Limits (C5, `netpolicy.rs`)
+//!
+//! * HTTP: every request of a device counts against `DEVICE_HTTP_REQUESTS`, after the access
+//!   check; more get `429 rate.limited`. (Per source and the time per request: `server.rs`.)
+//! * WebSocket: one command at a time per WebSocket (the loop reads the next frame only once the
+//!   last command, a replay or a renewal included, has its answer), at most `MAX_WS_PER_DEVICE`
+//!   WebSockets per device, and every command that is not a room command
+//!   ([`is_room_command`]), a frame that does not parse or a binary frame included, counts
+//!   against `DEVICE_COMMANDS`. One over it gets an `error rate.limited` with its request id,
+//!   before its id is recorded or anything else is looked at.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -125,11 +136,26 @@ async fn auth_layer(
     };
     match state.authorize(&conn.principal, OffsetDateTime::now_utc()) {
         Ok(rec) => {
+            // Per device over all its connections (`netpolicy::DEVICE_HTTP_REQUESTS`); after the
+            // access check, so a refused device counts nothing.
+            let limits = state.conns.device_limits();
+            if !limits.http_request(&rec.device_id, std::time::Instant::now()) {
+                return rate_limited_response();
+            }
             req.extensions_mut().insert(rec);
             next.run(req).await
         }
         Err(e) => access_response(e),
     }
+}
+
+/// `429 {"error":"rate.limited"}`.
+fn rate_limited_response() -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({"error": ErrorCode::RateLimited.as_str()})),
+    )
+        .into_response()
 }
 
 async fn whoami(Extension(rec): Extension<DeviceRecord>) -> Json<Value> {
@@ -151,13 +177,9 @@ async fn ws_upgrade(
             return access_response(AccessError::EmergencyLocked);
         }
         Err(RegisterError::ShuttingDown) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Err(RegisterError::TooManyWebSockets) => {
+        Err(RegisterError::TooManyWebSockets | RegisterError::TooManyConnections) => {
             tracing::warn!(device = %conn.principal.device_id, "websocket refused: per-device limit");
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({"error": ErrorCode::RateLimited.as_str()})),
-            )
-                .into_response();
+            return rate_limited_response();
         }
     };
     // The listener slot must outlive the upgrade (hyper ends the HTTP connection task on
@@ -213,6 +235,9 @@ enum Outcome {
     Reply(ServerEvent),
     /// AI rooms (S7): a replay or a history page, sent before anything else.
     Stream(crate::rooms::live::ai_rooms::AiStream),
+    /// `cert.renew` (PROTOCOL §1.3): its answer, once the renewal has ended. Cuts still win
+    /// (`ws_loop`); the renewal itself runs to its end either way.
+    Renew(crate::renew::RenewFuture, String),
     Close(u16, &'static str),
 }
 
@@ -324,6 +349,8 @@ async fn ws_loop(
             (close_code::EMERGENCY, ErrorCode::EmergencyLocked.as_str())
         }
         (None, Some(CutReason::Shutdown)) => (CLOSE_GOING_AWAY, "shutting down"),
+        // PROTOCOL §1.4: not a revocation. The phone reconnects and checks the new pin.
+        (None, Some(CutReason::KeyChanged)) => (CLOSE_GOING_AWAY, "server key changed"),
         (None, _) => (close_code::AUTH, ErrorCode::AuthRevoked.as_str()),
     };
     tracing::info!(device = %principal.device_id, code, unsent = socket.unsent, "closing websocket (cut)");
@@ -361,7 +388,7 @@ async fn ws_session(
     // AI rooms (PROTOCOL 11.4): the history's last committed sequence and its epoch, read after
     // the registration: every event after it reaches this WebSocket live.
     let (sequence, history_epoch) = mark(state);
-    let hello = event(
+    let mut hello = event(
         "hello",
         None,
         json!({
@@ -375,6 +402,20 @@ async fn ws_session(
             "capabilities": capabilities(state),
         }),
     );
+    if let Some(due) = renew_due(state, principal) {
+        hello.payload["certRenewDue"] = json!(due);
+    }
+    // PROTOCOL §1.4: the announced next server key, signed by the current one.
+    if let Some(notice) = crate::keys::current_notice(&state.server_key_next)
+        && let Some(field) = notice.hello_field(OffsetDateTime::now_utc())
+    {
+        hello.payload["serverKeyNext"] = field.clone();
+    }
+    // PROTOCOL §1.3: a WebSocket with the current certificate confirms a renewal; the one
+    // before it is no longer accepted from now on.
+    if let Some(r) = state.renew.get() {
+        r.confirm(principal);
+    }
     if !socket.send_event(&hello).await {
         return;
     }
@@ -445,6 +486,12 @@ async fn ws_session(
                                 }
                             }
                             Outcome::Close(code, reason) => return socket.close(code, reason).await,
+                            Outcome::Renew(renewal, crid) => {
+                                let ev = renewed_event(renewal.await, crid);
+                                if !socket.send_event(&ev).await {
+                                    return;
+                                }
+                            }
                             // Before anything else (live events wait in their queue; one that
                             // does not fit becomes a `sync.gap`). `ws_loop` still races cuts.
                             Outcome::Stream(mut stream) => {
@@ -460,7 +507,12 @@ async fn ws_session(
                         }
                     }
                     Message::Binary(_) => {
-                        let ev = error_event(ErrorCode::ProtoInvalid, "binary frames not accepted", None);
+                        // Not a room command: counted like one that does not parse.
+                        let ev = if command_allowed(state, principal) {
+                            error_event(ErrorCode::ProtoInvalid, "binary frames not accepted", None)
+                        } else {
+                            rate_limited_event(None)
+                        };
                         if !socket.send_event(&ev).await {
                             return;
                         }
@@ -485,6 +537,40 @@ async fn ws_session(
     }
 }
 
+/// Room commands: the SSH/DB room frames, `room.list` and the AI room commands. The room services
+/// limit them themselves; every other command counts against [`crate::netpolicy::DEVICE_COMMANDS`].
+fn is_room_command(c: &ClientCommand) -> bool {
+    matches!(
+        c,
+        ClientCommand::Room(_)
+            | ClientCommand::RoomList
+            | ClientCommand::MessageSend(_)
+            | ClientCommand::MessageKey(_)
+            | ClientCommand::RoomResize(_)
+            | ClientCommand::RoomReady(_)
+            | ClientCommand::RoomStart(_)
+            | ClientCommand::RoomStop(_)
+            | ClientCommand::LeaseAcquire(_)
+            | ClientCommand::LeaseRelease(_)
+            | ClientCommand::InteractionInput(_)
+            | ClientCommand::Group(_)
+    )
+}
+
+/// Counts one command of this device that is not a room command. `false`: over the limit.
+fn command_allowed(state: &BridgeState, principal: &DevicePrincipal) -> bool {
+    let limits = state.conns.device_limits();
+    limits.command(&principal.device_id, std::time::Instant::now())
+}
+
+fn rate_limited_event(client_request_id: Option<String>) -> ServerEvent {
+    error_event(
+        ErrorCode::RateLimited,
+        "too many requests; try again later",
+        client_request_id,
+    )
+}
+
 fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -> Outcome {
     let now = OffsetDateTime::now_utc();
     // Every command re-checks emergency lock / revocation / expiry / serial binding.
@@ -497,9 +583,17 @@ fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -
         Err(e) if e.code == ErrorCode::ProtoTooLarge && bytes.len() > MAX_FRAME_BYTES => {
             return Outcome::Close(close_code::TOO_LARGE, ErrorCode::ProtoTooLarge.as_str());
         }
-        Err(e) => return Outcome::Reply(error_event(e.code, e.detail, None)),
+        Err(e) if command_allowed(state, principal) => {
+            return Outcome::Reply(error_event(e.code, e.detail, None));
+        }
+        Err(_) => return Outcome::Reply(rate_limited_event(None)),
     };
     let crid = cmd.client_request_id.clone();
+    // Before anything else is looked at or recorded (the request id included): a refused
+    // command changes nothing.
+    if !is_room_command(&cmd.command) && !command_allowed(state, principal) {
+        return Outcome::Reply(rate_limited_event(crid));
+    }
     // The TLS principal is the only identity. Any claimed deviceId must match it.
     let claims = [
         cmd.device_claim.as_deref(),
@@ -594,6 +688,20 @@ fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -
                 crid,
             )),
         },
+        // AI rooms (H3, PROTOCOL §11.3): the user deletes one room's history.
+        ClientCommand::HistoryClear(req) => match state.live.get() {
+            Some(live) => {
+                match live.ai_history_clear(&rec, bytes, req, cmd.room_id.as_deref(), &crid_val) {
+                    Ok(stream) => Outcome::Stream(stream),
+                    Err(ev) => Outcome::Reply(*ev),
+                }
+            }
+            None => Outcome::Reply(error_event(
+                ErrorCode::ProtoNotImplemented,
+                "not enabled in this build",
+                crid,
+            )),
+        },
         // AI rooms (PROTOCOL §11.3): only once `ai.v1` is announced.
         ClientCommand::ExecProfileList => {
             let reply = state.live.get().and_then(|live| {
@@ -603,6 +711,18 @@ fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -
                 error_event(ErrorCode::ProtoNotImplemented, "not enabled", crid)
             }))
         }
+        // AI talk group (PROTOCOL §12.2): only once `ai.group.v1` is announced.
+        ClientCommand::Group(frame) => match state.live.get().and_then(|live| {
+            live.ai_group_command(&rec, bytes, frame, cmd.room_id.as_deref(), &crid_val)
+        }) {
+            Some(Ok(stream)) => Outcome::Stream(stream),
+            Some(Err(ev)) => Outcome::Reply(*ev),
+            None => Outcome::Reply(error_event(
+                ErrorCode::ProtoNotImplemented,
+                "not enabled",
+                crid,
+            )),
+        },
         ClientCommand::RoomList => match state.live.get() {
             Some(live) => Outcome::Reply(live.room_list(&rec, &crid_val)),
             None => Outcome::Reply(event("room.list.result", crid, json!({"rooms": []}))),
@@ -644,8 +764,76 @@ fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -
                 error_event(ErrorCode::ApprovalNotFound, "unknown requestId", crid)
             }))
         }
+        // PROTOCOL §1.4: the phone keeps the announced next server key's pin.
+        ClientCommand::ServerKeyAck(ref p) => {
+            let notice = crate::keys::current_notice(&state.server_key_next);
+            let announced = notice.as_ref().is_some_and(|n| {
+                n.fingerprint == p.fingerprint && n.hello_field(OffsetDateTime::now_utc()).is_some()
+            });
+            if !announced {
+                return Outcome::Reply(error_event(
+                    ErrorCode::ProtoInvalid,
+                    "not the announced key",
+                    crid,
+                ));
+            }
+            if let Some(acks) = state.key_acks.get() {
+                acks.ack(&principal.device_id, &p.fingerprint);
+            }
+            Outcome::Reply(event(
+                "server.keyAcked",
+                crid,
+                json!({"fingerprint": p.fingerprint}),
+            ))
+        }
+        // PROTOCOL §1.3: the device's own certificate, for the key of this connection only.
+        ClientCommand::CertRenew(ref p) if state.renew.get().is_some() => {
+            use base64::Engine as _;
+            let Ok(csr) = base64::engine::general_purpose::STANDARD.decode(&p.csr_der) else {
+                return Outcome::Reply(error_event(ErrorCode::ProtoInvalid, "csrDer", crid));
+            };
+            match state.renew.get() {
+                Some(r) => Outcome::Renew(r.renew(principal.clone(), csr), crid_val),
+                None => Outcome::Reply(error_event(
+                    ErrorCode::ProtoNotImplemented,
+                    "not enabled",
+                    crid,
+                )),
+            }
+        }
         _ => Outcome::Reply(dispatch(state, &rec, cmd, now)),
     }
+}
+
+/// `cert.renewed {certificateDer, caCertDer, notAfter}` (DER in standard base64, notAfter
+/// RFC 3339), or the `error` that says why not. Either way the current certificate keeps working.
+fn renewed_event(
+    result: Result<crate::renew::Renewed, crate::renew::RenewRefusal>,
+    crid: String,
+) -> ServerEvent {
+    use base64::Engine as _;
+    let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
+    match result {
+        Ok(r) => event(
+            "cert.renewed",
+            Some(crid),
+            json!({
+                "certificateDer": b64(&r.cert_der),
+                "caCertDer": b64(&r.ca_cert_der),
+                "notAfter": r.not_after.format(&Rfc3339).unwrap_or_default(),
+            }),
+        ),
+        Err(e) => error_event(e.code(), "certificate not renewed", Some(crid)),
+    }
+}
+
+/// `hello.certRenewDue` (PROTOCOL §1.3): present, and `true`, only while the certificate of this
+/// connection is inside its renewal window and renewal is available. Absent otherwise, so a
+/// phone app that does not know the field still reads every other `hello`.
+fn renew_due(state: &BridgeState, principal: &DevicePrincipal) -> Option<bool> {
+    (state.renew.get().is_some()
+        && bridge_security::renewal::renewal_due(principal.not_after, OffsetDateTime::now_utc()))
+    .then_some(true)
 }
 
 /// `hello {sequence, historyEpoch}`: with AI rooms, the history's (PROTOCOL §11.4).
@@ -706,7 +894,9 @@ fn dispatch(
             json!({"sequence": state.sequence.load(std::sync::atomic::Ordering::SeqCst)}),
         ),
         // Handled in `handle_text` (AI rooms).
-        ClientCommand::HistoryPage(_) | ClientCommand::ExecProfileList => error_event(
+        ClientCommand::HistoryPage(_)
+        | ClientCommand::HistoryClear(_)
+        | ClientCommand::ExecProfileList => error_event(
             ErrorCode::ProtoNotImplemented,
             "not enabled in this build",
             crid,
@@ -752,7 +942,12 @@ fn dispatch(
         | ClientCommand::RoomResize(_)
         // Remote control stays disabled.
         | ClientCommand::ControlChallengeRequest(_)
-        | ClientCommand::ControlSigned(_) => error_event(
+        | ClientCommand::ControlSigned(_)
+        // Handled in `handle_text` (it needs the principal); here only if renewal is off.
+        | ClientCommand::CertRenew(_)
+        | ClientCommand::ServerKeyAck(_)
+        // Handled in `handle_text` (AI talk group); here only without `ai.group.v1`.
+        | ClientCommand::Group(_) => error_event(
             ErrorCode::ProtoNotImplemented,
             "not enabled in this build",
             crid,
@@ -876,6 +1071,60 @@ mod tests {
             ev.payload
         );
         assert_eq!(ev.client_request_id.as_deref(), Some(crid));
+    }
+
+    fn reply(outcome: Outcome) -> ServerEvent {
+        match outcome {
+            Outcome::Reply(ev) => ev,
+            _ => panic!("not a reply"),
+        }
+    }
+
+    /// C5: commands that are not room commands count per device. Past the limit each one gets
+    /// `rate.limited` with its request id, and nothing is recorded: the same id works once the
+    /// window has room again. Room commands (`room.list`) and other devices are not affected,
+    /// and frames that do not parse count too.
+    #[tokio::test]
+    async fn non_room_commands_are_rate_limited_per_device_without_a_state_change() {
+        use crate::netpolicy::DEVICE_COMMANDS;
+        let sync = |crid: &str| {
+            format!(
+                r#"{{"protocolVersion":1,"eventId":"e-1","type":"sync.request","clientRequestId":"{crid}","payload":{{"afterSequence":0}}}}"#
+            )
+        };
+        let (state, principal, _saves) = one_device();
+        for n in 0..DEVICE_COMMANDS.max - 1 {
+            let ev = reply(handle_text(
+                &state,
+                &principal,
+                sync(&format!("c-{n}")).as_bytes(),
+            ));
+            assert_eq!(ev.kind, "sync.complete", "{:?}", ev.payload);
+        }
+        // One that does not parse uses the last place.
+        let ev = reply(handle_text(&state, &principal, b"{"));
+        assert_ne!(ev.payload["code"], "rate.limited");
+        for frame in [sync("over"), "{".to_owned()] {
+            let ev = reply(handle_text(&state, &principal, frame.as_bytes()));
+            assert_eq!(ev.payload["code"], "rate.limited", "{:?}", ev.payload);
+        }
+        let ev = reply(handle_text(&state, &principal, sync("over").as_bytes()));
+        assert_eq!(ev.client_request_id.as_deref(), Some("over"));
+        // Nothing was recorded for the refused id.
+        let now = OffsetDateTime::now_utc();
+        assert_eq!(
+            state
+                .dedupe
+                .check_and_record(&principal.device_id, "over", now),
+            DedupeOutcome::Fresh
+        );
+        // Room commands go on.
+        let list = r#"{"protocolVersion":1,"eventId":"e-1","type":"room.list","clientRequestId":"r-1","payload":{}}"#;
+        let ev = reply(handle_text(&state, &principal, list.as_bytes()));
+        assert_eq!(ev.kind, "room.list.result");
+        // Another device has its own count.
+        let limits = state.conns.device_limits();
+        assert!(limits.command("another-device", std::time::Instant::now()));
     }
 
     /// `exec.profile.list` without AI rooms is `proto.not_implemented` (PROTOCOL §11.3): with no

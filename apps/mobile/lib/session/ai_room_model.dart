@@ -394,6 +394,14 @@ class AiRoom {
   /// 마지막 사용자 동작 오류 코드(표시용).
   String? lastError;
 
+  /// 입력창의 초안(H6). 연결이 끊겼거나 입력이 잠겨 보내지 않은 글, 화면을 닫았다 다시 연 글이
+  /// 여기 남는다. **어떤 경우에도 저절로 보내지 않는다**: 사용자가 보내기를 눌러야만 보낸다.
+  /// 메모리에만 있고 앱 잠금([clearSensitive])에 지운다(글에 비밀이 들어갈 수 있다).
+  String draft = '';
+
+  /// 진행 중인 `history.clear` 요청.
+  String? clearRequestId;
+
   final Set<int> _seqs = {};
   int _bytes = 0;
 
@@ -515,6 +523,13 @@ class AiRoom {
 
   /// 잠금: 본문(입력·출력·발췌)을 지운다. 항목은 다시 연결/해제 뒤 `history.page` 로 다시 받는다.
   void clearSensitive() {
+    clearLocal();
+    draft = '';
+  }
+
+  /// 이 기기 메모리의 대화 내용(항목·화면)만 지운다(H5, AI-D14). 초안과 Bridge 기록은 그대로이며
+  /// 필요하면 `history.page` 로 다시 받는다.
+  void clearLocal() {
     clearItems();
     screen.clear();
     hasOlder = true;

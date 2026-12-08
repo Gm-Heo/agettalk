@@ -48,7 +48,7 @@ const DEVICE_NAMES: [&str; 24] = [
 /// crate must not depend on bridge-rooms and `measure` also gets paths that never went through
 /// S1 (a `cwdChoices` candidate, an entry file). `\\?\X:\` itself stays valid: it is what
 /// [`final_path`] reports.
-pub(super) fn check_not_device_path(path: &Path) -> Result<(), IdentityError> {
+pub(crate) fn check_not_device_path(path: &Path) -> Result<(), IdentityError> {
     let s = path.to_string_lossy();
     let local = if let Some(rest) = s.strip_prefix(r"\\?\") {
         rest
@@ -240,7 +240,7 @@ fn final_path(file: &File) -> io::Result<PathBuf> {
 
 /// Volume serial number and 128-bit file ID of an open handle.
 #[allow(unsafe_code)]
-fn file_id(file: &File) -> Result<FileId, IdentityError> {
+pub(crate) fn file_id(file: &File) -> Result<FileId, IdentityError> {
     let mut info = FILE_ID_INFO::default();
     // SAFETY: `file` is open for the call. `info` is a writable, aligned `FILE_ID_INFO` of the
     // given size, which is what `FileIdInfo` fills.

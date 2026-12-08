@@ -121,8 +121,11 @@ pub fn say(text: impl AsRef<str>) {
 }
 
 /// Like [`say`], for errors.
+/// Also into the log file of a GUI-started Bridge, whose standard error goes nowhere, if the file
+/// is free right now (`logging::note_error` never waits).
 pub fn say_error(text: impl AsRef<str>) {
     let _ = writeln!(io::stderr(), "agettalk-bridge: {}", text.as_ref());
+    bridge_daemon::logging::note_error(text.as_ref());
 }
 
 /// End the process at once with this code. Writes and cleans up nothing. Safe anywhere, even

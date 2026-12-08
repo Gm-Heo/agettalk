@@ -15,6 +15,7 @@ import '../dev/fake_approval_key_store.dart';
 import '../security/approval_key.dart';
 import '../security/bridge_credential_store.dart';
 import 'bridge_session.dart';
+import 'cert_renewal.dart';
 import 'room_repository.dart';
 
 /// 이 휴대폰에서 브릿지의 키·인증서·기록을 지운다. 기본은 네이티브 `credential.delete`.
@@ -104,6 +105,7 @@ class AppModel extends ChangeNotifier {
         connector: CredentialConnector(c),
         approvalKeys: const NativeApprovalKeyStore(),
         autoReconnect: true,
+        certRenewer: NativeCertRenewer(c),
       ),
     );
     notifyListeners();

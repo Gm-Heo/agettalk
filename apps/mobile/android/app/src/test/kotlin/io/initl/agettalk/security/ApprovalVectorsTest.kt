@@ -2,7 +2,9 @@ package io.initl.agettalk.security
 
 import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Ignore
 import org.junit.Test
 
 /**
@@ -14,9 +16,10 @@ class ApprovalVectorsTest {
     fun everyVectorMatchesByteForByte() {
         val vectors = loadVectors()
         assertEquals(
-            listOf("ssh.exec", "ssh.connect", "db.connect", "db.query", "ai.approve"),
+            listOf("ssh.exec", "ssh.connect", "db.connect", "db.query", "db.export", "ai.approve"),
             vectors.map { it["kind"] },
         )
+        assertEquals(ApprovalSigningInput.KINDS, vectors.map { it["kind"] }.toSet())
         for (v in vectors) {
             @Suppress("UNCHECKED_CAST")
             val e = v["expect"] as Map<String, Any?>
@@ -54,7 +57,7 @@ class ApprovalVectorsTest {
             requestId = base.requestId, kind = base.kind, roomId = base.roomId,
             sessionId = base.sessionId, generation = base.generation, target = worst,
             profileId = base.profileId, profileDigest = base.profileDigest, cwd = worst,
-            keyId = "", hostKey = "", text = worst,
+            keyId = "", keyFingerprint = "", hostKey = "", text = worst,
             textDigest = ApprovalSigningInput.sha256(worst.toByteArray()), nonce = base.nonce,
             expiresAt = base.expiresAt,
         )
@@ -77,6 +80,7 @@ class ApprovalVectorsTest {
         profileDigest = unhex(v["profileDigestHex"] as String),
         cwd = v["cwd"] as String,
         keyId = v["keyId"] as String,
+        keyFingerprint = v["keyFingerprint"] as String,
         hostKey = v["hostKey"] as String,
         text = v["text"] as String,
         textDigest = unhex((e["textDigest"] as String).removePrefix("sha256:")),
@@ -84,7 +88,61 @@ class ApprovalVectorsTest {
         expiresAt = v["expiresAt"] as String,
     )
 
-    private fun loadVectors(): List<Map<String, Any?>> {
+    /**
+     * `gatedVectors` (delegation.approve, schedule.approve, agent.confirm): the kinds stay gated,
+     * so the native signer must still refuse every one of them (`invalid_argument`, kind not in
+     * [ApprovalSigningInput.KINDS]) even though its fields and digest are valid.
+     */
+    @Test
+    fun gatedVectorsAreRefusedWhileGated() {
+        val gated = loadGatedVectors()
+        assertEquals(
+            setOf("delegation.approve", "schedule.approve", "agent.confirm"),
+            gated.map { it["kind"] }.toSet(),
+        )
+        for (v in gated) {
+            @Suppress("UNCHECKED_CAST")
+            val e = v["expect"] as Map<String, Any?>
+            val name = v["name"] as String
+            assertTrue(name, v["kind"] !in ApprovalSigningInput.KINDS)
+            val err = assertThrows(name, BridgeSecurityException::class.java) {
+                ApprovalSigningInput.build(fields(v, e))
+            }
+            assertEquals(name, ErrorCodes.INVALID_ARGUMENT, err.code)
+        }
+    }
+
+    /**
+     * TODO(approve-v1 gated kinds): not runnable yet. Missing natively:
+     * - `delegation.approve`, `schedule.approve`, `agent.confirm` in [ApprovalSigningInput.KINDS]
+     *   (deliberately absent while the gates are off; add together with Dart
+     *   `ApproveV1Gates.enabled` and Swift `ApprovalSigningInput.kinds`);
+     * - their field rules in [ApprovalSigningInput.validate] (cwd `project:<name>`, no
+     *   keyId/keyFingerprint/hostKey, as Rust `approval_request` and Dart `fromPayload`);
+     * - prompt labels for them in [ApprovalPrompt] (`kindLabel` falls back to "작업").
+     * The phone has no native text builder for these kinds (and needs none: the native signer
+     * gets `text` and checks its digest), so only the signing input is compared. When the kinds
+     * are enabled, drop the @Ignore and [gatedVectorsAreRefusedWhileGated].
+     */
+    @Ignore("TODO: gated kinds are not in ApprovalSigningInput.KINDS yet (gate off)")
+    @Test
+    fun gatedVectorsMatchByteForByteOnceEnabled() {
+        for (v in loadGatedVectors()) {
+            @Suppress("UNCHECKED_CAST")
+            val e = v["expect"] as Map<String, Any?>
+            val name = v["name"] as String
+            val input = ApprovalSigningInput.build(fields(v, e))
+            assertEquals(name, (e["length"] as Long).toInt(), input.size)
+            assertEquals(name, e["sha256"], hex(ApprovalSigningInput.sha256(input)))
+            assertEquals(name, e["hex"], hex(input))
+        }
+    }
+
+    private fun loadVectors(): List<Map<String, Any?>> = loadList("vectors")
+
+    private fun loadGatedVectors(): List<Map<String, Any?>> = loadList("gatedVectors")
+
+    private fun loadList(key: String): List<Map<String, Any?>> {
         var dir: File? = File("").absoluteFile
         while (dir != null) {
             val f = File(dir, "docs/security/approve-v1-vectors.json")
@@ -93,7 +151,7 @@ class ApprovalVectorsTest {
                 val doc = MiniJson(f.readText(Charsets.UTF_8)).parse() as Map<String, Any?>
                 assertEquals("approve-v1", doc["format"])
                 @Suppress("UNCHECKED_CAST")
-                return doc["vectors"] as List<Map<String, Any?>>
+                return doc[key] as List<Map<String, Any?>>
             }
             dir = dir.parentFile
         }

@@ -631,6 +631,35 @@ fn check_existing(opts: &StoreOptions, schema: &[Step]) -> Result<Checked, OpenE
     let (version, current) = db::load(&conn, &sealer, schema)?;
     let anchor_current = check_anchor(&current, read_anchor(&sealer, &dir)?)?;
 
+    // A committed key change whose key files were not all replaced yet (SEC-KEY-06): the staged
+    // keys are the ones that the identity row names, so they win over the files. Checked like a
+    // file: same purpose, same store.
+    let staged = current.state.key_change.staged.clone();
+    let from_staged = |blob: Option<&String>,
+                       (purpose, part): (KeyPurpose, &'static str),
+                       file_key: Zeroizing<Vec<u8>>|
+     -> Result<Zeroizing<Vec<u8>>, OpenError> {
+        let Some(b64) = blob else {
+            return Ok(file_key);
+        };
+        let file = bridge_security::rng::b64std_decode(b64).ok_or(OpenError::KeyMismatch(part))?;
+        let (id, key) = unwrap_key(&*opts.protector, purpose, part, &file)?;
+        if id != store_id {
+            return Err(OpenError::KeyMismatch(part));
+        }
+        Ok(key)
+    };
+    let server_key_der = from_staged(
+        staged.as_ref().and_then(|s| s.server.as_ref()),
+        KEYS[1],
+        server_key_der,
+    )?;
+    let device_ca_key_der = from_staged(
+        staged.as_ref().and_then(|s| s.device_ca.as_ref()),
+        KEYS[2],
+        device_ca_key_der,
+    )?;
+
     let row = &current.state.identity;
     let identity = BridgeIdentity::restore(
         &IdentityParts {
@@ -858,6 +887,21 @@ pub struct Loaded {
     /// The last saved `history.db` checkpoint (schema 5), for
     /// [`crate::history::History::open`]. `None` until the first one is saved.
     pub history_checkpoint: Option<crate::history::HistoryCheckpoint>,
+    /// The certificates from before a device's last renewal that are still accepted, by device
+    /// id (PROTOCOL.md §1.3), for `RegistryWriter::restore_grace`.
+    pub cert_grace: std::collections::BTreeMap<String, bridge_security::registry::CertGrace>,
+    /// When each device was last seen connected (J1). Empty until the first save.
+    pub last_seen: crate::retention::LastSeen,
+    /// The owner's retention periods (H4). The defaults until first set.
+    pub retention: crate::retention::Retention,
+    /// The announced next server key (SEC-KEY-04), if a key change is in progress.
+    pub pending_server_key: Option<PendingServerKey>,
+    /// The AI group's participants, root folder and custom icons (schema 5). Empty until set.
+    /// The group and its lanes are in `rooms`, the agents' metadata in `exec_profiles`.
+    pub ai_group: crate::ai_group::AiGroupRecords,
+    /// Schedules (with their fire cursors), standing approvals, MCP registrations, verified CLI
+    /// versions, the owner's feature switches and the MCP port (schema 5). Empty until set.
+    pub orchestration: crate::orchestration::OrchRecords,
 }
 
 pub(crate) struct Store {
@@ -1086,6 +1130,11 @@ impl Store {
             record,
         };
         store.finish_start(next, version, marker)?;
+        // Finish a key change whose files were not all written (SEC-KEY-06). A failure is not
+        // fatal: the staged keys stay in the database, win over the files, and this is tried again
+        // at the next start and before the next key change.
+        let _ = store.finish_staged_keys();
+        let pending_server_key = store.pending_server_key()?;
         let loaded = Loaded {
             first_run,
             identity,
@@ -1096,6 +1145,12 @@ impl Store {
             exec_profiles: store.current.state.exec_profiles.clone(),
             history_key,
             history_checkpoint: store.current.state.history,
+            cert_grace: store.current.state.cert_grace.clone(),
+            last_seen: store.current.state.last_seen.clone(),
+            retention: store.current.state.retention,
+            pending_server_key,
+            ai_group: store.current.state.ai.clone(),
+            orchestration: store.current.state.orch.clone(),
         };
         Ok((store, loaded))
     }
@@ -1376,13 +1431,24 @@ impl Store {
         next: State,
         entries: Vec<Zeroizing<Vec<u8>>>,
     ) -> Result<(), StoreError> {
+        self.try_commit_pruned(next, entries, 0)
+    }
+
+    /// [`Self::try_commit_encoded`], and the oldest `prune` audit entries go in the same commit.
+    fn try_commit_pruned(
+        &mut self,
+        next: State,
+        entries: Vec<Zeroizing<Vec<u8>>>,
+        prune: usize,
+    ) -> Result<(), StoreError> {
         let not_saved = |e: DbError| StoreError::NotSaved(StoreCause::db(e));
-        let (snap, change) = db::prepare_next(
+        let (snap, change) = db::prepare_pruned(
             &self.sealer,
             self.schema.len() as u32,
             &self.current,
             next,
             &entries,
+            prune,
         )
         .map_err(not_saved)?;
         let Some(conn) = self.conn.as_mut() else {
@@ -1441,22 +1507,30 @@ impl Store {
             Some(d) if d.revoked_at.is_some() => return Ok(RevokeResult::AlreadyRevoked),
             Some(d) => d.revoked_at = Some(at),
         }
+        // A revoked device has no valid certificate, the grace one included.
+        next.cert_grace.remove(device_id);
         // Its approval keys go in the same commit: a revoked device can never approve again,
         // also not after a restart that missed the daemon's own clean-up.
         next.rooms
             .approval_keys
             .retain(|_, k| k.device_id != device_id);
+        // So do the standing approvals it signed (`ai-talk-orchestration.md` §10).
+        next.orch.standing.retain(|_, a| a.signed_by != device_id);
         self.commit(next, &[(at, AuditEvent::DeviceRevoked, Some(device_id))])?;
         Ok(RevokeResult::Revoked)
     }
 
     /// Apply `ops` to the room records in one commit (schema 3). `Refused` for a malformed record
     /// or the removal of one that does not exist: nothing is written then. No audit entry.
+    ///
+    /// The AI group rules hold in the same commit (`ai_group::settle`): a removed group takes its
+    /// lanes and participants along; a second group or a lane without its group is `Refused`.
     pub fn save_rooms(&mut self, ops: Vec<crate::rooms::RoomsOp>) -> Result<(), StoreError> {
         self.ready()?;
         let mut next = self.current.state.clone();
         rooms_ops_allowed(&next, &ops)?;
         next.rooms.apply(ops).map_err(StoreError::Refused)?;
+        self.settle(&mut next)?;
         if next == self.current.state {
             return Ok(());
         }
@@ -1475,7 +1549,13 @@ impl Store {
         let mut next = self.current.state.clone();
         rooms_ops_allowed(&next, &ops)?;
         next.rooms.apply(ops).map_err(StoreError::Refused)?;
+        self.settle(&mut next)?;
         self.commit_note(next, note)
+    }
+
+    /// The AI group rules on `next`, derived from the current state (see `ai_group::settle`).
+    fn settle(&self, next: &mut State) -> Result<(), StoreError> {
+        crate::ai_group::settle(&self.current.state, next).map_err(StoreError::Refused)
     }
 
     // -------------------------------------------------------------- execution profiles (schema 5)
@@ -1510,6 +1590,8 @@ impl Store {
                 .any(|r| r.profile_id == record.profile_id);
         crate::exec_profiles::create(&mut next.exec_profiles, record, in_use)
             .map_err(StoreError::Refused)?;
+        // A handle another profile has, or a `custom:` icon that is not stored, is refused.
+        self.settle(&mut next)?;
         self.commit_note(next, note)
     }
 
@@ -1527,6 +1609,8 @@ impl Store {
         let mut next = self.current.state.clone();
         crate::exec_profiles::update(&mut next.exec_profiles, &expected_digest, record)
             .map_err(StoreError::Refused)?;
+        // A record that is disabled now takes its participants (and an icon only it showed) along.
+        self.settle(&mut next)?;
         self.commit_note(next, note)
     }
 
@@ -1553,12 +1637,199 @@ impl Store {
             reasons,
         )
         .map_err(StoreError::Refused)?;
+        // Disabling a profile removes it from the AI group in the same commit (it is never
+        // deleted; disabled is final), and drops a custom icon that only it showed.
+        self.settle(&mut next)?;
         self.commit_note(next, note)
     }
 
     /// Every execution profile, as last committed.
     pub fn exec_profiles(&self) -> crate::exec_profiles::ExecProfiles {
         self.current.state.exec_profiles.clone()
+    }
+
+    // -------------------------------------------------------------- AI talk group (schema 5)
+
+    /// Set the agent metadata of a profile (`execProfileAgentSet`: handle, adapter kind, icon;
+    /// `ai-talk-group.md` §1.2) under the digest the caller saw, with one audit entry
+    /// (`execProfileUpdated`, ids and the `iconId` only, never a path) in the same commit. The
+    /// digest and the state stay: no new approval. `Refused` (nothing written) for a malformed
+    /// value, a changed or disabled profile, a handle another profile that is not disabled has,
+    /// no handle on a profile that is in the group, or a `custom:` icon that is not stored. A
+    /// custom icon that only this profile showed goes in the same commit.
+    pub fn set_exec_profile_agent(
+        &mut self,
+        id: &str,
+        expected_digest: [u8; 32],
+        agent: crate::exec_profiles::ExecAgentRecord,
+        note: AuditNote,
+    ) -> Result<(), StoreError> {
+        self.ready()?;
+        self.exec_profiles_supported()?;
+        let mut next = self.current.state.clone();
+        crate::exec_profiles::set_agent(&mut next.exec_profiles, id, &expected_digest, agent)
+            .map_err(StoreError::Refused)?;
+        self.settle(&mut next)?;
+        self.commit_note(next, note)
+    }
+
+    /// Invite an agent to the AI group, or change its participant record (`enabled`,
+    /// `manualLimited`), with one audit entry (`aiGroupParticipantChanged`) in the same commit.
+    /// `Refused` (nothing written) for a malformed record, a group that is not the stored one, a
+    /// profile that is unknown, disabled or without a handle, or one participant more than
+    /// [`crate::ai_group::MAX_PARTICIPANTS`]. The row id makes a profile a participant once.
+    pub fn put_ai_participant(
+        &mut self,
+        record: crate::ai_group::ParticipantRecord,
+        note: AuditNote,
+    ) -> Result<(), StoreError> {
+        self.ready()?;
+        self.exec_profiles_supported()?;
+        if !record.well_formed_strict() {
+            return Err(StoreError::Refused("an AI participant record is malformed"));
+        }
+        // Only an approved profile, or one waiting for reapproval, can be invited (or changed).
+        if let Some(p) = self.current.state.exec_profiles.get(&record.profile_id)
+            && !matches!(
+                p.state,
+                crate::exec_profiles::ExecStateRecord::Approved
+                    | crate::exec_profiles::ExecStateRecord::NeedsReapproval
+            )
+        {
+            return Err(StoreError::Refused(
+                "an AI participant's profile is disabled",
+            ));
+        }
+        let mut next = self.current.state.clone();
+        next.ai.participants.insert(record.row_id(), record);
+        // Not `settle`: a participant whose group or profile is not there must be refused, not
+        // dropped. `check` names the rule.
+        crate::ai_group::check(&next).map_err(StoreError::Refused)?;
+        self.commit_note(next, note)
+    }
+
+    /// Remove an agent from the AI group, with one audit entry in the same commit. `Refused`
+    /// (nothing written) if it is not a participant.
+    pub fn remove_ai_participant(&mut self, id: &str, note: AuditNote) -> Result<(), StoreError> {
+        self.ready()?;
+        self.exec_profiles_supported()?;
+        let mut next = self.current.state.clone();
+        if next.ai.participants.remove(id).is_none() {
+            return Err(StoreError::Refused("no such AI participant"));
+        }
+        self.settle(&mut next)?;
+        self.commit_note(next, note)
+    }
+
+    /// Every participant of the AI group, as last committed.
+    pub fn ai_participants(&self) -> crate::ai_group::Participants {
+        self.current.state.ai.participants.clone()
+    }
+
+    /// The AI group's root folder, as last committed. `None` until the PC owner sets one.
+    pub fn ai_settings(&self) -> Option<crate::ai_group::AiSettings> {
+        self.current.state.ai.settings.clone()
+    }
+
+    /// Set the AI group's root folder (`aiSettingsSet`, PC only, design §1.4), if its revision is
+    /// still `expected_revision` (0 when none was set): compare and set. One audit entry in the
+    /// same commit (`aiSettingsChanged`; the caller writes the path nowhere). A new folder or a
+    /// new identity of it raises the revision by one and says `root_changed`: the caller must end
+    /// every running lane. The same root again changes nothing but the audit entry. `Refused`
+    /// (nothing written) for another revision (`"the AI settings have changed"`), a malformed
+    /// path, or a revision that can't go up any more.
+    pub fn set_ai_settings(
+        &mut self,
+        expected_revision: u64,
+        root_canonical: String,
+        root_file_id: crate::exec_profiles::FileIdRecord,
+        note: AuditNote,
+    ) -> Result<crate::ai_group::AiSettingsChange, StoreError> {
+        use crate::ai_group::{AiSettings, AiSettingsChange};
+        self.ready()?;
+        self.exec_profiles_supported()?;
+        let previous = self.current.state.ai.settings.clone();
+        let revision = previous.as_ref().map_or(0, |s| s.revision);
+        if revision != expected_revision {
+            return Err(StoreError::Refused("the AI settings have changed"));
+        }
+        let same = previous
+            .as_ref()
+            .is_some_and(|s| s.root_canonical == root_canonical && s.root_file_id == root_file_id);
+        let current = if same {
+            previous
+                .clone()
+                .ok_or(StoreError::Refused("no AI settings"))?
+        } else {
+            AiSettings {
+                root_canonical,
+                root_file_id,
+                revision: revision
+                    .checked_add(1)
+                    .ok_or(StoreError::Refused("the AI settings revision is exhausted"))?,
+            }
+        };
+        if !current.well_formed() {
+            return Err(StoreError::Refused("malformed AI settings"));
+        }
+        let mut next = self.current.state.clone();
+        next.ai.settings = Some(current.clone());
+        self.commit_note(next, note)?;
+        Ok(AiSettingsChange {
+            previous,
+            current,
+            root_changed: !same,
+        })
+    }
+
+    /// Store a custom agent icon (design §1.5): checked without decoding
+    /// ([`crate::ai_group::check_icon_png`]) and kept under its SHA-256, which is returned as the
+    /// icon id (`custom:<id>` in a profile). The same bytes again write nothing. No audit entry
+    /// (the profile change that uses it has one). `Refused` (nothing written) for bytes that are
+    /// not a valid icon, or a new icon when [`crate::ai_group::MAX_CUSTOM_ICONS`] are stored. An
+    /// icon that no profile uses yet stays until [`Self::gc_agent_icons`].
+    pub fn put_agent_icon(&mut self, png: Vec<u8>) -> Result<String, StoreError> {
+        use crate::ai_group::{AgentIconRecord, IconError, MAX_CUSTOM_ICONS};
+        self.ready()?;
+        self.exec_profiles_supported()?;
+        let record = AgentIconRecord::new(png).map_err(|e| {
+            StoreError::Refused(match e {
+                IconError::TooLarge => "the icon is larger than 32 KiB",
+                IconError::NotPng => "the icon is not a PNG file",
+                IconError::NoHeader => "the icon has no valid PNG header",
+                IconError::NotSquare => "the icon is not square",
+                IconError::BadSize => "the icon must be 32 to 256 pixels wide",
+            })
+        })?;
+        let id = record.row_id();
+        if self.current.state.ai.icons.contains_key(&id) {
+            return Ok(id);
+        }
+        if self.current.state.ai.icons.len() >= MAX_CUSTOM_ICONS {
+            return Err(StoreError::Refused("too many agent icons"));
+        }
+        let mut next = self.current.state.clone();
+        next.ai.icons.insert(id.clone(), record);
+        self.commit(next, &[])?;
+        Ok(id)
+    }
+
+    /// The bytes of a stored custom icon, by its id.
+    pub fn agent_icon(&self, id: &str) -> Option<Vec<u8>> {
+        self.current.state.ai.icons.get(id).map(|i| i.png.clone())
+    }
+
+    /// Remove every stored custom icon that no profile which is not disabled uses, in one commit
+    /// without an audit entry. Returns how many went (0: nothing was written).
+    pub fn gc_agent_icons(&mut self) -> Result<usize, StoreError> {
+        self.ready()?;
+        let mut next = self.current.state.clone();
+        let n = crate::ai_group::collect_icons(&mut next);
+        if n == 0 {
+            return Ok(0);
+        }
+        self.commit(next, &[])?;
+        Ok(n)
     }
 
     /// Save the `history.db` checkpoint (`ai-cli-rooms.md` §5.3), in one ordinary commit without
@@ -1641,6 +1912,91 @@ impl Store {
         self.commit_note(next, note)
     }
 
+    /// Save when devices were last seen connected (J1), in one ordinary commit without an audit
+    /// entry. Only devices that are registered are kept; a time never goes backwards (the newer
+    /// of the stored and the given one is kept). Saving the same times again writes nothing.
+    /// `Refused` for a store before schema 5.
+    pub fn save_last_seen(&mut self, seen: crate::retention::LastSeen) -> Result<(), StoreError> {
+        self.ready()?;
+        if (self.schema.len() as u32) < db::AI_ROOMS_SINCE {
+            return Err(StoreError::Refused("last-seen times need schema 5"));
+        }
+        let mut next = self.current.state.clone();
+        for (id, at) in seen {
+            if at < 0 || !next.devices.contains_key(&id) {
+                continue;
+            }
+            let slot = next.last_seen.entry(id).or_insert(at);
+            *slot = (*slot).max(at);
+        }
+        if !crate::retention::last_seen_well_formed(&next.last_seen) {
+            return Err(StoreError::Refused("malformed last-seen times"));
+        }
+        if next.last_seen == self.current.state.last_seen {
+            return Ok(());
+        }
+        self.commit(next, &[])
+    }
+
+    /// Replace the owner's retention periods (H4), with one audit entry in the same commit.
+    /// `Refused` (nothing written) for a period out of range or a store before schema 5.
+    pub fn save_retention(
+        &mut self,
+        retention: crate::retention::Retention,
+        note: AuditNote,
+    ) -> Result<(), StoreError> {
+        self.ready()?;
+        if (self.schema.len() as u32) < db::AI_ROOMS_SINCE {
+            return Err(StoreError::Refused("retention settings need schema 5"));
+        }
+        if !retention.well_formed() {
+            return Err(StoreError::Refused("malformed retention settings"));
+        }
+        let mut next = self.current.state.clone();
+        next.retention = retention;
+        self.commit_note(next, note)
+    }
+
+    /// Prune audit entries older than `cutoff` (H4), at most `max` of the oldest, in one commit
+    /// with one `retention_pruned` entry (`count=<N> cutoff=<unix seconds>`) and nothing else.
+    /// Returns how many went (0: nothing was written). Entries are counted from the oldest and
+    /// the count stops at the first one that is not older, so a clock that went backwards keeps
+    /// entries; the newest `AUDIT_KEEP_NEWEST` (200) are never pruned (see
+    /// `db::audit_older_than`).
+    pub fn prune_audit_before(
+        &mut self,
+        cutoff: OffsetDateTime,
+        max: usize,
+    ) -> Result<usize, StoreError> {
+        self.ready()?;
+        let Some(conn) = self.conn.as_ref() else {
+            return Err(StoreError::NotSaved(not_open()));
+        };
+        let n = db::audit_older_than(
+            conn,
+            &self.sealer,
+            self.schema.len() as u32,
+            &self.current.index,
+            cutoff,
+            max,
+        )
+        .map_err(|e| StoreError::NotSaved(StoreCause::db(e)))?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let detail = format!("count={n} cutoff={}", cutoff.unix_timestamp());
+        let entry = db::encode_audit_detail(
+            OffsetDateTime::now_utc(),
+            AuditEvent::RetentionPruned,
+            None,
+            Some(&detail),
+        )
+        .map_err(|e| StoreError::NotSaved(StoreCause::db(e)))?;
+        let next = self.current.state.clone();
+        let result = self.try_commit_pruned(next, vec![entry], n);
+        self.note(result).map(|()| n)
+    }
+
     /// Give or take one permission of a registered device that is not revoked, with one audit
     /// entry in the same commit. `Refused` (nothing written) for an unknown or revoked device.
     pub fn set_device_permission(
@@ -1669,6 +2025,11 @@ impl Store {
         self.ready()?;
         let mut next = self.current.state.clone();
         next.emergency_locked = locked;
+        // An emergency lock revokes every standing approval in the same commit (design
+        // `ai-talk-orchestration.md` §10): unlocking never brings one back.
+        if locked {
+            next.orch.standing.clear();
+        }
         let event = if locked {
             AuditEvent::EmergencyLocked
         } else {
@@ -1681,6 +2042,70 @@ impl Store {
         self.ready()?;
         let next = self.current.state.clone();
         self.commit(next, &[(at, AuditEvent::PairRejected, None)])
+    }
+
+    /// A device certificate renewal (PROTOCOL.md §1.3), with its audit entry
+    /// ([`AuditEvent::DeviceCertRenewed`]) in the same commit: the new certificate becomes the
+    /// device's, and the one the request was authenticated with stays valid as its grace
+    /// certificate (`bridge_security::registry::renewal_transition`). `Refused`, and nothing
+    /// written, for an unknown or revoked device or a serial that is neither of its valid ones.
+    pub fn renew_device_cert(
+        &mut self,
+        device_id: &str,
+        presented_serial: &str,
+        new_serial_hex: &str,
+        new_not_after: OffsetDateTime,
+        at: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.ready()?;
+        let mut next = self.current.state.clone();
+        let Some(rec) = next.devices.get(device_id) else {
+            return Err(StoreError::Refused("no such active device"));
+        };
+        let Some((rec, grace)) = bridge_security::registry::renewal_transition(
+            rec,
+            next.cert_grace.get(device_id),
+            presented_serial,
+            new_serial_hex,
+            new_not_after,
+        ) else {
+            return Err(StoreError::Refused("renewal not allowed for this device"));
+        };
+        next.devices.insert(device_id.to_owned(), rec);
+        match grace {
+            Some(g) => next.cert_grace.insert(device_id.to_owned(), g),
+            None => next.cert_grace.remove(device_id),
+        };
+        let note = AuditNote {
+            at,
+            event: AuditEvent::DeviceCertRenewed,
+            device_id: Some(device_id.to_owned()),
+            detail: Some(format!(
+                "serial={new_serial_hex} previous={presented_serial}"
+            )),
+        };
+        self.commit_note(next, note)
+    }
+
+    /// The device used its current certificate `serial_hex`: its grace certificate is no longer
+    /// accepted. `Ok(false)`, and nothing written, if there is none or `serial_hex` is not the
+    /// current one. No audit entry (the renewal has one).
+    pub fn confirm_device_cert(
+        &mut self,
+        device_id: &str,
+        serial_hex: &str,
+    ) -> Result<bool, StoreError> {
+        self.ready()?;
+        let mut next = self.current.state.clone();
+        let current = next
+            .devices
+            .get(device_id)
+            .is_some_and(|d| d.cert_serial_hex == serial_hex);
+        if !current || next.cert_grace.remove(device_id).is_none() {
+            return Ok(false);
+        }
+        self.commit(next, &[])?;
+        Ok(true)
     }
 
     pub fn update_state(&self) -> UpdateState {
@@ -1823,6 +2248,12 @@ pub(crate) fn create_store(opts: &StoreOptions, schema: &[Step]) -> Result<(), O
             network: Default::default(),
             exec_profiles: Default::default(),
             history: None,
+            cert_grace: Default::default(),
+            last_seen: Default::default(),
+            retention: Default::default(),
+            key_change: Default::default(),
+            ai: Default::default(),
+            orch: Default::default(),
         },
     )?;
     conn.close().map_err(|(_, e)| DbError::from(e))?;
@@ -1873,6 +2304,26 @@ impl Opened {
 
 #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
 mod tests;
+
+/// Device certificate renewal (PROTOCOL.md §1.3): its own file, using the helpers of `tests`.
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+mod renew_tests;
+
+/// Server key and Device CA changes (SEC-KEY-*, PROTOCOL.md §1.4).
+mod keys;
+pub use keys::{KeyChanged, PendingServerKey};
+
+/// Tests of `keys`, using the helpers of `tests`.
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+mod keys_tests;
+
+/// Schedules, standing approvals, MCP registrations, verified versions, feature switches and
+/// the MCP port (`ai-talk-orchestration.md` §2.1).
+mod orch;
+
+/// Tests of `orch`, using the helpers of `tests`.
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+mod orch_tests;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod unix_tests {

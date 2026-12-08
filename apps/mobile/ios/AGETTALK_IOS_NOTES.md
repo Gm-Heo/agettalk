@@ -44,7 +44,7 @@ xcodebuild test -workspace Runner.xcworkspace -scheme Runner \
 Runner 스킴에 Test 동작이 없으면 Xcode에서 Product → Scheme → Edit Scheme → Test에 RunnerTests를 넣는다.
 
 **기대 결과:** 16개 통과. `ApprovalSigningInputTests` 11개(2026-12-03: 보이게 하기 규칙 벡터·지우지 않음·프롬프트 잘림 표시·만료 확인 추가, 옛 `testPromptMakesControlCharactersVisible` 은 대체), `SecurityParsingTests` 4개, 템플릿 `RunnerTests.testExample` 1개.
-- `testVectorMatchesProtocol`: 서명 입력 **409 B**, SHA-256 `b007008d769d5a7b7fdb504e42fa8127452917d4a11563c75ef44c3cf440b315`. 이 PC에서 같은 필드 배치를 Node.js로 따로 조립해 409 B와 같은 해시를 확인했다(Swift 코드 자체는 실행하지 않음).
+- `testVectorMatchesProtocol`: 서명 입력 **413 B**, SHA-256 `5e66dd522a463b408459cb1ca647c5d25c94bc22a61eb6d09120d099f68f12d5` (L3, 2026-12-08: `LP(keyId)` 뒤에 `LP(keyFingerprint)` 추가. 이전 값 409 B `b007008d…`). 이 PC에서 같은 필드 배치를 Node.js로 따로 조립해 같은 해시를 확인했다(Swift 코드 자체는 실행하지 않음, **미검증 (Mac 빌드 필요)**).
 - 실패하면 먼저 `LpWriter`, `ApprovalSigningInput.build`의 필드 순서를 Dart `lib/protocol/approve_v1.dart`와 비교한다.
 
 시뮬레이터에는 Secure Enclave가 없으므로 앱에서 키를 만들면 `key.not_hardware_backed`가 정상이다.
@@ -159,3 +159,10 @@ iOS에는 Android key attestation에 해당하는 공개 API가 없다(App Attes
 - 네이티브 설정은 이미 맞다: UIScene 방식(`Info.plist` UIApplicationSceneManifest, `AppDelegate`의 FlutterImplicitEngineDelegate), 배포 대상 iOS 15.0, 세로 고정·`UIRequiresFullScreen` 없음(두 패키지가 요구).
 - Duo 영역·접힘 정보는 iOS 27.1 SDK(Xcode 27.1)로 빌드해야 나온다. 더 낮은 SDK로 빌드하면 두 패키지가 아무것도 보내지 않고, 앱은 좁은/넓은 폭 규칙으로만 동작한다.
 - 실행해 본 적 없음: 시뮬레이터·실기기에서 사이드바 위치(시스템 가장자리), 상태 영역과 겹침, 접힘 양쪽 두 영역을 확인해야 한다.
+
+## 서버 키 인계 (2026-12-08, SEC-KEY-04·05, 미검증: Mac 빌드 필요)
+
+- 새 파일 `Runner/Security/ServerKeyHandover.swift`(서명 입력·확인, `NextPinStore`: Keychain 서비스 `io.initl.agettalk.next-pin`, 계정 = bridgeId, `AfterFirstUnlockThisDeviceOnly`). `project.pbxproj`에 Runner 타깃으로 등록(ID `…117`/`…217`).
+- `CredentialManager.swift`: `pinNext`·`clearNext`·`nextPin`·`promote`, `identityFor`가 기한 전 다음 pin도 받음, `remove`가 다음 pin도 지움. `SecurityChannels.swift`: `credential.pinNext`·`credential.pinNextClear`·`credential.pinPromote`, `credential.get`에 `nextPin`·`nextPinUntil`.
+- Kotlin `ServerKeyHandover`·`CredentialManager`와 같은 규칙(같은 LP 서명 입력, 기한 100일 이내, 다른 P-256 키, 현재 SPKI = 저장된 pin). Android는 JVM 시험이 있고 iOS 시험은 없다.
+- 확신이 없는 API: `SecKeyCreateWithData`에 65바이트 비압축 점을 넣는 P-256 공개 키 만들기, `SecKeyVerifySignature(.ecdsaSignatureMessageX962SHA256)`가 DER 서명을 받는지, `ISO8601DateFormatter`가 `Z`·오프셋을 모두 읽는지. Mac에서 Rust `bridge_security::identity::sign_handover`로 만든 값을 넣어 확인한다.

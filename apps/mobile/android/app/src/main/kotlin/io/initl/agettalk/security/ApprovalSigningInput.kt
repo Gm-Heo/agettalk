@@ -27,6 +27,11 @@ class ApprovalSigningFields(
     val cwd: String,
     /** `""` when absent. */
     val keyId: String,
+    /**
+     * OpenSSH `SHA256:...` fingerprint of the SSH key [keyId] names (L3); `""` exactly when
+     * [keyId] is.
+     */
+    val keyFingerprint: String,
     /** `""` when absent. */
     val hostKey: String,
     val text: String,
@@ -65,8 +70,11 @@ internal class LpWriter {
 object ApprovalSigningInput {
     const val DOMAIN = "agettalk-approve-v1"
     const val ENROLL_DOMAIN = "agettalk-approve-enroll-v1"
-    /** `ai.approve`: AI room answer (PROTOCOL.md §11.5); keyId and hostKey are always `""`. */
-    val KINDS = setOf("ssh.connect", "ssh.exec", "db.connect", "db.query", "ai.approve")
+    /**
+     * `db.export` (L7): the same fields as `db.query`, its own kind (an unmasked result).
+     * `ai.approve`: AI room answer (PROTOCOL.md §11.5); keyId and hostKey are always `""`.
+     */
+    val KINDS = setOf("ssh.connect", "ssh.exec", "db.connect", "db.query", "db.export", "ai.approve")
 
     /** Far above any wire limit (§10.2 `input.submit` text ≤ 16 KiB); stops absurd channel input. */
     const val MAX_FIELD_BYTES = 64 * 1024
@@ -78,13 +86,16 @@ object ApprovalSigningInput {
      */
     const val CLOCK_SKEW_ALLOWANCE_MS = 30_000L
 
+    private val OPENSSH_FINGERPRINT = Regex("SHA256:[A-Za-z0-9+/]{43}")
+
     private val EXPIRES_AT = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z")
 
     /** Step 1 of the contract: types and lengths. Throws `invalid_argument`. */
     fun validate(f: ApprovalSigningFields) {
         val strings = listOf(
             f.bridgeId, f.deviceId, f.challengeId, f.requestId, f.kind, f.roomId, f.sessionId,
-            f.target, f.profileId, f.cwd, f.keyId, f.hostKey, f.text, f.expiresAt,
+            f.target, f.profileId, f.cwd, f.keyId, f.keyFingerprint, f.hostKey, f.text,
+            f.expiresAt,
         )
         if (!KeyAliases.isUuid(f.bridgeId) ||
             f.kind !in KINDS ||
@@ -94,7 +105,10 @@ object ApprovalSigningInput {
             f.nonce.size != 32 ||
             strings.any { it.toByteArray(Charsets.UTF_8).size > MAX_FIELD_BYTES } ||
             // PROTOCOL.md §11.5: an AI answer never binds an SSH key or host key.
-            (f.kind == "ai.approve" && (f.keyId.isNotEmpty() || f.hostKey.isNotEmpty()))
+            (f.kind == "ai.approve" && (f.keyId.isNotEmpty() || f.hostKey.isNotEmpty())) ||
+            // L3: the key's fingerprint comes exactly with its id.
+            f.keyId.isEmpty() != f.keyFingerprint.isEmpty() ||
+            (f.keyFingerprint.isNotEmpty() && !OPENSSH_FINGERPRINT.matches(f.keyFingerprint))
         ) {
             fail(ErrorCodes.INVALID_ARGUMENT)
         }
@@ -133,7 +147,7 @@ object ApprovalSigningInput {
      * `LP("agettalk-approve-v1") ‖ LP(bridgeId) ‖ LP(deviceId) ‖ LP(challengeId) ‖
      * LP(requestId) ‖ LP(kind) ‖ LP(roomId) ‖ LP(sessionId) ‖ LP(u64be(generation)) ‖
      * LP(target) ‖ LP(profileId) ‖ LP(profileDigest) ‖ LP(cwd) ‖ LP(keyId|"") ‖
-     * LP(hostKey|"") ‖ LP(SHA-256(text)) ‖ LP(nonce) ‖ LP(expiresAt)`. Validates and checks the
+     * LP(keyFingerprint|"") ‖ LP(hostKey|"") ‖ LP(SHA-256(text)) ‖ LP(nonce) ‖ LP(expiresAt)`. Validates and checks the
      * digest first.
      */
     fun build(f: ApprovalSigningFields): ByteArray {
@@ -154,6 +168,7 @@ object ApprovalSigningInput {
         w.data(f.profileDigest)
         w.text(f.cwd)
         w.text(f.keyId)
+        w.text(f.keyFingerprint)
         w.text(f.hostKey)
         w.data(sha256(f.text.toByteArray(Charsets.UTF_8)))
         w.data(f.nonce)
@@ -227,6 +242,10 @@ object ApprovalPrompt {
         if (f.hostKey.isNotEmpty()) {
             lines += "호스트 키: ${shown(f.hostKey, MAX_HOST_KEY_CHARACTERS, MAX_HOST_KEY_SHOWN)}"
         }
+        if (f.keyFingerprint.isNotEmpty()) {
+            // L3: the user's SSH key, by its public fingerprint (validated: ASCII, 50 chars).
+            lines += "SSH 키 지문: ${f.keyFingerprint}"
+        }
         if (f.text.isNotEmpty()) {
             val label = if (ai) "감지된 질문" else "명령"
             lines += "$label: ${shown(f.text, MAX_COMMAND_CHARACTERS, MAX_COMMAND_SHOWN)}"
@@ -240,6 +259,7 @@ object ApprovalPrompt {
         "ssh.exec" -> "SSH 명령"
         "db.connect" -> "DB 연결"
         "db.query" -> "DB 쿼리"
+        "db.export" -> "DB 내보내기(가리지 않은 결과)"
         "ai.approve" -> "AI CLI 응답"
         else -> "작업"
     }

@@ -386,6 +386,101 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  testWidgets('H6: the draft survives closing and reopening the room screen and is never sent', (t) async {
+    phone(t);
+    final h = AiUi();
+    await h.online(t, aiState(inputLocked: true));
+    await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room)));
+    await flush(t);
+    await t.enterText(find.byKey(const ValueKey('ai-input')), '나중에 보낼 글');
+    await t.pump();
+    await t.pumpWidget(const SizedBox());
+    await flush(t);
+    await h.live(t, 'room.state', aiState());
+    await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room)));
+    await flush(t);
+    expect(find.text('나중에 보낼 글'), findsOneWidget);
+    expect(h.repo.ai.room(room)!.draft, '나중에 보낼 글');
+    expect(h.bridge.ofType('message.send'), isEmpty);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('H3: a failed message goes back to the input as a draft only when tapped, never sent', (t) async {
+    phone(t);
+    final h = AiUi();
+    await h.online(t);
+    await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room)));
+    await flush(t);
+    await t.enterText(find.byKey(const ValueKey('ai-input')), 'ls -la');
+    await t.pump();
+    await t.tap(find.byKey(const ValueKey('ai-send')));
+    await flush(t);
+    await h.live(t, 'error', {'code': 'room.busy', 'message': 'x'}, crid: h.bridge.crid(h.bridge.last('message.send')));
+    String input() => t
+        .widget<EditableText>(
+          find.descendant(of: find.byKey(const ValueKey('ai-input')), matching: find.byType(EditableText)),
+        )
+        .controller
+        .text;
+    expect(find.byKey(const ValueKey('delivery-failed')), findsOneWidget);
+    expect(input(), isEmpty);
+    await t.ensureVisible(find.byKey(const ValueKey('ai-redraft')));
+    await t.tap(find.byKey(const ValueKey('ai-redraft')));
+    await flush(t);
+    expect(input(), 'ls -la');
+    expect(h.bridge.ofType('message.send'), hasLength(1), reason: 'not sent again');
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('H3/H5: the room menu clears this phone only, or the Bridge history after the typed word', (t) async {
+    phone(t);
+    final h = AiUi();
+    await h.online(t, aiState(phase: 'ended'));
+    await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room)));
+    await flush(t);
+    await h.live(t, 'message.output', out('m-1', 'old output'), seq: 1);
+    expect(h.repo.ai.room(room)!.items.whereType<AiOutputItem>(), hasLength(1));
+
+    await t.tap(find.byKey(const ValueKey('ai-room-menu')));
+    await flush(t, 20);
+    await t.tap(find.byKey(const ValueKey('ai-clear-local')));
+    await flush(t, 20);
+    await t.tap(find.byKey(const ValueKey('ai-clear-local-confirm')));
+    await flush(t, 20);
+    expect(h.repo.ai.room(room)!.items.whereType<AiOutputItem>(), isEmpty);
+    expect(h.bridge.ofType('history.clear'), isEmpty);
+
+    await t.tap(find.byKey(const ValueKey('ai-room-menu')));
+    await flush(t, 20);
+    await t.tap(find.byKey(const ValueKey('ai-clear-history')));
+    await flush(t, 20);
+    FilledButton confirm() => t.widget<FilledButton>(find.byKey(const ValueKey('ai-clear-history-confirm')));
+    expect(confirm().onPressed, isNull, reason: 'the word is needed');
+    await t.enterText(find.byKey(const ValueKey('ai-clear-history-word')), aiClearHistoryWord);
+    await t.pump();
+    await t.tap(find.byKey(const ValueKey('ai-clear-history-confirm')));
+    await flush(t, 20);
+    expect(h.bridge.ofType('history.clear'), hasLength(1));
+    expect(h.bridge.payload(h.bridge.last('history.clear')), {'roomId': room});
+    // The ended room asked for the exec profiles (resume button); let that unanswered ask time out.
+    await t.pump(const Duration(seconds: 11));
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('H3: Bridge history clearing is not offered while the CLI runs', (t) async {
+    phone(t);
+    final h = AiUi();
+    await h.online(t);
+    await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room)));
+    await flush(t);
+    await t.tap(find.byKey(const ValueKey('ai-room-menu')));
+    await flush(t, 20);
+    final item = t.widget<PopupMenuItem<String>>(find.byKey(const ValueKey('ai-clear-history')));
+    expect(item.enabled, isFalse);
+    expect(find.textContaining('CLI 종료 후'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('key bar works only for the lease holder; takeover is offered when another device holds it', (t) async {
     phone(t);
     final h = AiUi();
@@ -663,7 +758,9 @@ void main() {
     expect(find.byKey(const ValueKey('ai-screen-text')), findsNothing, reason: 'line mode starts folded');
   });
 
-  testWidgets('room list shows AI rooms with the AI tag and phase; wide screens open them in the second pane', (t) async {
+  // G9: 목록은 에이전트별 AI 방을 보이지 않는다(대신 "AI Talk" 한 줄, ai_talk_ui_test.dart).
+  // 이 Bridge 는 ai.group.v1 을 알리지 않으므로 AI 줄이 없다.
+  testWidgets('room list no longer lists per-agent AI rooms; no AI Talk tile without ai.group.v1', (t) async {
     t.view.physicalSize = const Size(1000, 700);
     t.view.devicePixelRatio = 1;
     addTearDown(t.view.reset);
@@ -677,16 +774,9 @@ void main() {
     ));
     await t.pump(const Duration(milliseconds: 50));
     await t.pump(const Duration(milliseconds: 300));
-    final tile = find.byKey(const ValueKey('ai-room-tile-$room'));
-    expect(tile, findsOneWidget);
-    expect(find.descendant(of: tile, matching: find.text('AI')), findsOneWidget);
-    expect(find.descendant(of: tile, matching: find.text('실행 중')), findsOneWidget);
-    expect(find.byKey(const ValueKey('detail-empty')), findsOneWidget);
-    await t.tap(tile);
-    await t.pump(const Duration(milliseconds: 50));
-    await t.pump(const Duration(milliseconds: 300));
-    expect(find.byType(AiRoomScreen), findsOneWidget);
-    expect(find.byKey(const ValueKey('detail-empty')), findsNothing);
+    expect(h.repo.ai.room(room), isNotNull, reason: 'the AI controller still knows the room');
+    expect(find.byKey(const ValueKey('ai-room-tile-$room')), findsNothing);
+    expect(find.byKey(const ValueKey('ai-talk-tile')), findsNothing);
     await t.pumpWidget(const SizedBox());
   });
 
@@ -768,21 +858,22 @@ void main() {
     });
   });
 
-  testWidgets('room list: creating offers the AI room kind when the Bridge supports it', (t) async {
+  // G9: "방 만들기"는 SSH·DB 방만 만든다(AI 종류 선택 없음; AI 는 AI Talk 로 들어간다).
+  testWidgets('room list: creating no longer offers an AI room kind', (t) async {
     phone(t);
     final h = AiUi();
     await h.online(t);
-    await t.pumpWidget(h.app(RoomListScreen(repo: h.repo, loadAiProfiles: (_) async => const [])));
+    await t.pumpWidget(h.app(RoomListScreen(repo: h.repo)));
     await t.pump(const Duration(milliseconds: 300));
     await t.tap(find.byKey(const ValueKey('room-create')));
     await t.pump();
     await t.pump(const Duration(milliseconds: 500));
-    expect(find.byKey(const ValueKey('create-kind-remote')), findsOneWidget);
-    await t.tap(find.byKey(const ValueKey('create-kind-ai')));
-    await t.pump(const Duration(milliseconds: 50));
-    await t.pump(const Duration(milliseconds: 300));
-    expect(find.byType(AiRoomCreateScreen), findsOneWidget);
+    expect(find.byKey(const ValueKey('create-kind-ai')), findsNothing);
+    expect(find.byKey(const ValueKey('create-kind-remote')), findsNothing);
+    expect(find.byType(AiRoomCreateScreen), findsNothing);
     await t.pumpWidget(const SizedBox());
+    // 만들기 시트가 보낸 `profile.list` 에 답하지 않았다: 저장소의 시간 제한 타이머를 흘려 보낸다.
+    await t.pump(h.repo.profileListTimeout);
   });
 
   group('exec profile list wiring', () {
@@ -886,23 +977,8 @@ void main() {
       await t.pumpWidget(const SizedBox());
     });
 
-    testWidgets('room list: the AI create flow asks the Bridge for the exec profiles', (t) async {
-      phone(t);
-      final h = AiUi();
-      await h.online(t);
-      await t.pumpWidget(h.app(RoomListScreen(repo: h.repo)));
-      await t.pump(const Duration(milliseconds: 300));
-      await t.tap(find.byKey(const ValueKey('room-create')));
-      await t.pump();
-      await t.pump(const Duration(milliseconds: 500));
-      await t.tap(find.byKey(const ValueKey('create-kind-ai')));
-      await t.pump(const Duration(milliseconds: 50));
-      await t.pump(const Duration(milliseconds: 300));
-      expect(h.bridge.ofType('exec.profile.list'), hasLength(1));
-      await answer(t, h, [profile('exec-1')]);
-      expect(find.byKey(const ValueKey('ai-profile-0')), findsOneWidget);
-      await t.pumpWidget(const SizedBox());
-    });
+    // G9: 목록에서 AI 방 만들기로 가는 길이 없어져 'room list: the AI create flow asks the Bridge for
+    // the exec profiles' 시험을 지웠다. 생성 화면 자체의 프로필 요청은 위 시험들이 직접 연다.
 
     test('aiCanResume: only an ended or interrupted room whose profile is known to resume', () {
       for (final phase in AiPhase.values) {
@@ -1021,6 +1097,11 @@ void main() {
       expect(PrivacyChannel.secureRequested, isTrue);
       await t.pumpWidget(const SizedBox());
       expect(PrivacyChannel.secureRequested, isFalse);
+      // 잠금이 건 백그라운드 유예 타이머(2분)를 끝까지 흘려 보낸다(시험 끝에 남지 않게). 그동안에도
+      // 서명은 나가지 않는다.
+      await t.pump(RoomRepository.backgroundGrace);
+      expect(h.keys.signCalls, isEmpty);
+      expect(h.bridge.ofType('approval.sign'), isEmpty);
     });
 
     testWidgets('L1: with a dialog above the sheet, closing removes only the sheet', (t) async {

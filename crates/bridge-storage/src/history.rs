@@ -102,6 +102,13 @@ pub const MAX_TOTAL_BYTES: u64 = 512 << 20;
 pub const MAX_PAGE: usize = 100;
 /// The largest [`History::recent`].
 pub const MAX_RECENT: usize = 100;
+/// The most room ids of one set read ([`History::range_rooms`] and its siblings): a group room
+/// and its lanes.
+pub const MAX_ROOM_SET: usize = 64;
+/// The largest [`History::range_rooms`] limit (the global cap of a set read).
+pub const MAX_ROOMS_RANGE: usize = 500;
+/// The largest [`History::recent_rooms`]: a group snapshot.
+pub const MAX_ROOMS_RECENT: usize = 50;
 /// What one [`History::range`] frame may hold (see [`HistoryEvent::frame_size`]). A single
 /// event is always sent, and [`MAX_EVENT_BODY`] keeps it below this.
 pub const MAX_FRAME_BYTES: usize = 200 << 10;
@@ -111,7 +118,14 @@ pub const MAX_EVENT_BODY: usize = 192 << 10;
 pub const GROUP_COMMIT_MAX: usize = 64;
 /// Events of a persistent kind (§5.2, §6.2). Everything else (`message.delta`,
 /// `screen.snapshot`, `room.activity`, errors, raw PTY output) is never stored.
-pub const PERSISTENT_KINDS: [&str; 11] = [
+///
+/// The AI talk group's orchestration events (PROTOCOL §13.1, §13.6) are stored under the
+/// group's room id like its `message.user`: `task.state` (never any instruction text),
+/// `message.agent`, and `schedule.card` (its instruction by design, sealed like every body),
+/// `schedule.card.update`, `schedule.state`, `schedule.occurrence`, `schedule.clock` (the daemon
+/// stores only a change of its `needsCheck`). `schedule.list.result` is an answer to one
+/// device and is never stored. None of them is an [`OUTPUT_KINDS`] kind (retention).
+pub const PERSISTENT_KINDS: [&str; 18] = [
     "room.state",
     "room.deleted",
     "room.history_cleared",
@@ -123,6 +137,13 @@ pub const PERSISTENT_KINDS: [&str; 11] = [
     "approval.request",
     "approval.resolved",
     "session.ended",
+    "task.state",
+    "message.agent",
+    "schedule.card",
+    "schedule.card.update",
+    "schedule.state",
+    "schedule.occurrence",
+    "schedule.clock",
 ];
 
 /// The kinds a flood of output makes: dropped before any other kind (retention, AI-D7).
@@ -180,6 +201,44 @@ const V1: db::Step = &[
     (
         "room_trim",
         "CREATE TABLE room_trim (room_id TEXT PRIMARY KEY NOT NULL, first_seq INTEGER NOT NULL)",
+    ),
+    // The orchestration's tasks (`ai-talk-orchestration.md` §2.2, edited into version 1 in
+    // place: a file without them is refused as damaged and made anew). `body` is a sealed JSON
+    // record bound to its table and row id (`tasks.rs`); the plain columns are for the indexes
+    // and the uniqueness only, and are checked against the body whenever a row is read.
+    (
+        "task",
+        "CREATE TABLE task (task_id TEXT PRIMARY KEY NOT NULL, root_task_id TEXT NOT NULL, \
+         origin_ref TEXT NOT NULL, idem_key TEXT NOT NULL, state TEXT NOT NULL, \
+         finished INTEGER NOT NULL, updated_at INTEGER NOT NULL, body BLOB NOT NULL, \
+         UNIQUE (origin_ref, idem_key))",
+    ),
+    ("task_root", "CREATE INDEX task_root ON task (root_task_id)"),
+    (
+        "task_finished",
+        "CREATE INDEX task_finished ON task (finished, updated_at)",
+    ),
+    (
+        "task_dep",
+        "CREATE TABLE task_dep (task_id TEXT NOT NULL, depends_on TEXT NOT NULL, \
+         body BLOB NOT NULL, PRIMARY KEY (task_id, depends_on))",
+    ),
+    (
+        "run",
+        "CREATE TABLE run (run_id TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL, \
+         ended INTEGER NOT NULL, body BLOB NOT NULL)",
+    ),
+    ("run_task", "CREATE INDEX run_task ON run (task_id)"),
+    (
+        "occurrence",
+        "CREATE TABLE occurrence (schedule_id TEXT NOT NULL, occurrence_key TEXT NOT NULL, \
+         claimed_at INTEGER NOT NULL, body BLOB NOT NULL, \
+         PRIMARY KEY (schedule_id, occurrence_key))",
+    ),
+    (
+        "outbox",
+        "CREATE TABLE outbox (id INTEGER PRIMARY KEY NOT NULL, acked INTEGER NOT NULL, \
+         body BLOB NOT NULL)",
     ),
 ];
 
@@ -496,6 +555,16 @@ impl HistoryEvent {
     }
 }
 
+/// What [`History::trim_before`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrimmedBefore {
+    /// Events deleted.
+    pub count: u64,
+    /// The count stopped at an event whose time can't be read: it and everything after it were
+    /// kept, whatever their age, until that event goes some other way (a room clear, a limit).
+    pub unreadable: bool,
+}
+
 /// One page of a room, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
@@ -617,6 +686,24 @@ fn room_id_ok(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// A set of room ids for a set read: at most [`MAX_ROOM_SET`] given, each a valid room id,
+/// duplicates removed (order kept). Ids only ever reach SQL as bound parameters.
+fn check_room_set(rooms: &[&str]) -> Result<Vec<String>, HistoryError> {
+    if rooms.len() > MAX_ROOM_SET {
+        return Err(HistoryError::Refused("too many rooms"));
+    }
+    let mut out: Vec<String> = Vec::with_capacity(rooms.len());
+    for r in rooms {
+        if !room_id_ok(r) {
+            return Err(HistoryError::Refused("malformed room id"));
+        }
+        if !out.iter().any(|o| o.as_str() == *r) {
+            out.push((*r).to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// Whether events of `kind` are stored.
@@ -750,6 +837,18 @@ fn open_event(
         redacted: *flags & FLAG_REDACTED != 0,
         body: body.to_vec(),
     })
+}
+
+/// When an event was made: the `t` of its body, as the daemon's sequencer writes it
+/// (`{"t":"<RFC 3339>","p":...}`). `None` for a body without one: such an event is never
+/// deleted by age.
+fn event_time(body: &[u8]) -> Option<time::OffsetDateTime> {
+    #[derive(Deserialize)]
+    struct Stamp {
+        t: String,
+    }
+    let stamp: Stamp = serde_json::from_slice(body).ok()?;
+    time::OffsetDateTime::parse(&stamp.t, &time::format_description::well_known::Rfc3339).ok()
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1302,13 +1401,27 @@ impl Db {
         }
     }
 
-    /// Remove every event of a room. Returns its new first sequence: the next one.
-    fn clear_room(&mut self, room_id: &str) -> Result<u64, HistoryError> {
+    /// Remove every event of a room, and append `events` (all of this room, checked by the
+    /// caller) after it **in the same transaction**: either the deletion and the events are both
+    /// on disk, or neither is. Returns the room's new first sequence: the next one, which is the
+    /// first appended event's.
+    fn clear_room(&mut self, room_id: &str, events: &[NewEvent]) -> Result<u64, HistoryError> {
         if let Some(why) = &self.stopped {
             return Err(HistoryError::Stopped(why.clone()));
         }
         let floor = self.facts.last_seq + 1;
+        let last = self.facts.last_seq + events.len() as u64;
+        if i64::try_from(last).is_err() {
+            return Err(HistoryError::NotSaved("history sequence overflow".into()));
+        }
+        let mut rows = Vec::with_capacity(events.len());
+        for (seq, e) in (floor..).zip(events) {
+            let sealed = seal_event(&self.sealer, seq, e)
+                .map_err(|_| HistoryError::NotSaved("sealing failed".into()))?;
+            rows.push((seq, e, sealed));
+        }
         let fault = self.fault.clone();
+        let sealer = &self.sealer;
         let written = (|| -> Result<(), WriteFailure> {
             let s = |e: DbError| WriteFailure::Before(e.to_string());
             let tx = self
@@ -1318,6 +1431,130 @@ impl Db {
             tx.execute("DELETE FROM event WHERE room_id = ?1", params![room_id])
                 .map_err(|e| s(e.into()))?;
             set_floor(&tx, room_id, floor).map_err(s)?;
+            if !rows.is_empty() {
+                let mut insert = tx
+                    .prepare("INSERT INTO event (seq, room_id, kind, body) VALUES (?1, ?2, ?3, ?4)")
+                    .map_err(|e| s(e.into()))?;
+                for (seq, e, sealed) in &rows {
+                    insert
+                        .execute(params![to_i64(*seq).map_err(s)?, e.room_id, e.kind, sealed])
+                        .map_err(|e| s(e.into()))?;
+                }
+                drop(insert);
+                put_meta(&tx, sealer, META_LAST, &last.to_be_bytes()).map_err(s)?;
+            }
+            tx.execute_batch("PRAGMA incremental_vacuum;")
+                .map_err(|e| s(e.into()))?;
+            commit(tx, &fault)
+        })()
+        .and_then(|()| {
+            fault
+                .at(HistoryFault::AfterCommit)
+                .map_err(|e| WriteFailure::After(e.to_string()))
+        });
+        // What the file shows once both are done.
+        let done = |f: &Facts| {
+            f.floors.get(room_id) == Some(&floor)
+                && f.last_seq == last
+                && f.rooms.get(room_id).map_or(0, |s| s.events) == events.len() as u64
+        };
+        match written {
+            Ok(()) => {
+                if let Some(st) = self.facts.rooms.remove(room_id) {
+                    self.facts.total_bytes = self.facts.total_bytes.saturating_sub(st.bytes);
+                }
+                self.facts.floors.insert(room_id.to_string(), floor);
+                for (_, e, sealed) in &rows {
+                    let st = self.facts.rooms.entry(room_id.to_string()).or_default();
+                    st.events += 1;
+                    st.output_events += u64::from(is_output_kind(&e.kind));
+                    st.bytes += sealed.len() as u64;
+                    self.facts.total_bytes += sealed.len() as u64;
+                }
+                self.facts.last_seq = last;
+                Ok(floor)
+            }
+            Err(WriteFailure::Commit(why)) => Err(self.stop(why)),
+            Err(WriteFailure::Before(why) | WriteFailure::After(why)) => {
+                match read_facts(&self.conn, &self.sealer) {
+                    Ok(found) if found == self.facts => Err(HistoryError::NotSaved(why)),
+                    // Removing it twice is the same: say so if that is what the file shows.
+                    Ok(found) if done(&found) => {
+                        self.facts = found;
+                        Ok(floor)
+                    }
+                    _ => Err(self.settle(why)),
+                }
+            }
+        }
+    }
+
+    /// Delete the oldest events, of every room, that are older than `cutoff` (H4: the owner's
+    /// retention period), at most `max` of them. Counted from the oldest and stopping at the
+    /// first event that is not older, or whose time can't be read (see [`event_time`]): a clock
+    /// that went backwards keeps events rather than dropping newer ones. Says how many went, and
+    /// whether an unreadable time stopped it.
+    fn trim_before(
+        &mut self,
+        cutoff: time::OffsetDateTime,
+        max: usize,
+    ) -> Result<TrimmedBefore, HistoryError> {
+        if let Some(why) = &self.stopped {
+            return Err(HistoryError::Stopped(why.clone()));
+        }
+        let read = |e: rusqlite::Error| HistoryError::Read(DbError::from(e).to_string());
+        let mut cut = None;
+        let mut count = 0u64;
+        let mut unreadable = false;
+        {
+            let mut q = self
+                .conn
+                .prepare("SELECT seq, room_id, kind, body FROM event ORDER BY seq LIMIT ?1")
+                .map_err(read)?;
+            let limit = i64::try_from(max).unwrap_or(i64::MAX);
+            let mut rows = q.query(params![limit]).map_err(read)?;
+            while let Some(r) = rows.next().map_err(read)? {
+                let seq = to_u64(r.get(0).map_err(read)?, "sequence")
+                    .map_err(|e| HistoryError::Read(e.to_string()))?;
+                let ev = open_event(
+                    &self.sealer,
+                    seq,
+                    r.get(1).map_err(read)?,
+                    r.get(2).map_err(read)?,
+                    &r.get::<_, Vec<u8>>(3).map_err(read)?,
+                )?;
+                match event_time(&ev.body) {
+                    Some(at) if at < cutoff => {
+                        cut = Some(seq);
+                        count += 1;
+                    }
+                    Some(_) => break,
+                    None => {
+                        unreadable = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(cut) = cut else {
+            return Ok(TrimmedBefore {
+                count: 0,
+                unreadable,
+            });
+        };
+        let oldest = self.facts.oldest_seq.max(cut + 1);
+        let fault = self.fault.clone();
+        let sealer = &self.sealer;
+        let written = (|| -> Result<(), WriteFailure> {
+            let s = |e: DbError| WriteFailure::Before(e.to_string());
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| s(e.into()))?;
+            let cut = to_i64(cut).map_err(s)?;
+            tx.execute("DELETE FROM event WHERE seq <= ?1", params![cut])
+                .map_err(|e| s(e.into()))?;
+            put_meta(&tx, sealer, META_OLDEST, &oldest.to_be_bytes()).map_err(s)?;
             tx.execute_batch("PRAGMA incremental_vacuum;")
                 .map_err(|e| s(e.into()))?;
             commit(tx, &fault)
@@ -1328,28 +1565,15 @@ impl Db {
                 .map_err(|e| WriteFailure::After(e.to_string()))
         });
         match written {
-            Ok(()) => {
-                if let Some(st) = self.facts.rooms.remove(room_id) {
-                    self.facts.total_bytes = self.facts.total_bytes.saturating_sub(st.bytes);
+            Ok(()) => match read_facts(&self.conn, &self.sealer) {
+                Ok(found) => {
+                    self.facts = found;
+                    Ok(TrimmedBefore { count, unreadable })
                 }
-                self.facts.floors.insert(room_id.to_string(), floor);
-                Ok(floor)
-            }
+                Err(e) => Err(self.settle(e.to_string())),
+            },
             Err(WriteFailure::Commit(why)) => Err(self.stop(why)),
-            Err(WriteFailure::Before(why) | WriteFailure::After(why)) => {
-                match read_facts(&self.conn, &self.sealer) {
-                    Ok(found) if found == self.facts => Err(HistoryError::NotSaved(why)),
-                    // Removing it twice is the same: say so if that is what the file shows.
-                    Ok(found)
-                        if !found.rooms.contains_key(room_id)
-                            && found.floors.get(room_id) == Some(&floor) =>
-                    {
-                        self.facts = found;
-                        Ok(floor)
-                    }
-                    _ => Err(self.settle(why)),
-                }
-            }
+            Err(WriteFailure::Before(why) | WriteFailure::After(why)) => Err(self.settle(why)),
         }
     }
 
@@ -1499,6 +1723,150 @@ impl Db {
             ahead: false,
             damaged,
         })
+    }
+
+    /// The sequence numbers (and rooms) of the first `n` events of the set with
+    /// `lo < seq <= hi`, in ascending (`desc` false) or descending order. One bounded query per
+    /// room on the `(room_id, seq)` index (`LIMIT n`, nothing but the index is read), merged
+    /// here: no scan beyond `rooms.len() * n` index entries, and no bodies are loaded yet.
+    fn pick_rooms(
+        &self,
+        rooms: &[String],
+        lo: i64,
+        hi: i64,
+        n: usize,
+        desc: bool,
+    ) -> Result<Vec<(u64, usize)>, HistoryError> {
+        let read = |e: rusqlite::Error| HistoryError::Read(DbError::from(e).to_string());
+        let mut q = self
+            .conn
+            .prepare(if desc {
+                "SELECT seq FROM event WHERE room_id = ?1 AND seq > ?2 AND seq <= ?3 \
+                 ORDER BY seq DESC LIMIT ?4"
+            } else {
+                "SELECT seq FROM event WHERE room_id = ?1 AND seq > ?2 AND seq <= ?3 \
+                 ORDER BY seq LIMIT ?4"
+            })
+            .map_err(read)?;
+        let mut picked: Vec<(u64, usize)> = Vec::new();
+        for (i, room) in rooms.iter().enumerate() {
+            let seqs: Vec<i64> = q
+                .query_map(params![room, lo, hi, n as i64], |r| r.get(0))
+                .map_err(read)?
+                .collect::<Result<_, _>>()
+                .map_err(read)?;
+            for s in seqs {
+                let s =
+                    u64::try_from(s).map_err(|_| HistoryError::Corrupt("bad sequence".into()))?;
+                picked.push((s, i));
+            }
+        }
+        // Sequence numbers are unique over all rooms.
+        if desc {
+            picked.sort_unstable_by_key(|p| std::cmp::Reverse(p.0));
+        } else {
+            picked.sort_unstable_by_key(|p| p.0);
+        }
+        picked.truncate(n);
+        Ok(picked)
+    }
+
+    /// Open the picked events in order, until [`MAX_FRAME_BYTES`] would be passed (the first one
+    /// is always taken). `true` if the size cap cut the list short.
+    fn load_picked(
+        &self,
+        rooms: &[String],
+        picked: &[(u64, usize)],
+    ) -> Result<(Vec<HistoryEvent>, bool), HistoryError> {
+        let read = |e: rusqlite::Error| HistoryError::Read(DbError::from(e).to_string());
+        let mut q = self
+            .conn
+            .prepare("SELECT kind, body FROM event WHERE seq = ?1 AND room_id = ?2")
+            .map_err(read)?;
+        let (mut events, mut bytes) = (Vec::with_capacity(picked.len()), 0usize);
+        for &(seq, i) in picked {
+            let room = &rooms[i];
+            let key = to_i64(seq).map_err(|e| HistoryError::Read(e.to_string()))?;
+            let (kind, sealed): (String, Vec<u8>) = q
+                .query_row(params![key, room], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(read)?;
+            let e = open_event(&self.sealer, seq, room.clone(), kind, &sealed)?;
+            if !events.is_empty() && bytes + e.frame_size() > MAX_FRAME_BYTES {
+                return Ok((events, true));
+            }
+            bytes += e.frame_size();
+            events.push(e);
+        }
+        Ok((events, false))
+    }
+
+    /// See [`History::range_rooms`].
+    fn range_rooms(
+        &self,
+        rooms: &[String],
+        from_seq: u64,
+        to_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<(Vec<HistoryEvent>, bool), HistoryError> {
+        let clamp = |s: u64| i64::try_from(s).unwrap_or(i64::MAX);
+        let hi = to_seq.map_or(i64::MAX, clamp);
+        // One more than asked for tells whether there is more.
+        let picked = self.pick_rooms(rooms, clamp(from_seq), hi, limit + 1, false)?;
+        let more_rows = picked.len() > limit;
+        let picked = &picked[..picked.len().min(limit)];
+        let (events, cut) = self.load_picked(rooms, picked)?;
+        Ok((events, more_rows || cut))
+    }
+
+    /// See [`History::page_rooms`]. Newest first.
+    fn page_rooms(
+        &self,
+        rooms: &[String],
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<(Vec<HistoryEvent>, bool), HistoryError> {
+        let hi = match before_seq {
+            None => i64::MAX,
+            Some(0) => return Ok((Vec::new(), false)),
+            Some(s) => i64::try_from(s - 1).unwrap_or(i64::MAX),
+        };
+        // One more than asked for tells whether there is more.
+        let picked = self.pick_rooms(rooms, 0, hi, limit + 1, true)?;
+        let more_rows = picked.len() > limit;
+        let picked = &picked[..picked.len().min(limit)];
+        let (events, cut) = self.load_picked(rooms, picked)?;
+        Ok((events, more_rows || cut))
+    }
+
+    /// See [`History::recent_rooms`]. Oldest first.
+    fn recent_rooms(
+        &self,
+        rooms: &[String],
+        limit: usize,
+    ) -> Result<Vec<HistoryEvent>, HistoryError> {
+        // The size cap drops the oldest of the newest `limit`, never the newest.
+        let (mut events, _) = self.page_rooms(rooms, None, limit)?;
+        events.reverse();
+        Ok(events)
+    }
+
+    /// See [`History::latest_seq_rooms`].
+    fn latest_seq_rooms(&self, rooms: &[String]) -> Result<Option<u64>, HistoryError> {
+        let read = |e: rusqlite::Error| HistoryError::Read(DbError::from(e).to_string());
+        let mut q = self
+            .conn
+            .prepare("SELECT MAX(seq) FROM event WHERE room_id = ?1")
+            .map_err(read)?;
+        let mut latest = None;
+        for room in rooms {
+            let s: Option<i64> = q.query_row(params![room], |r| r.get(0)).map_err(read)?;
+            if let Some(s) = s {
+                let s =
+                    u64::try_from(s).map_err(|_| HistoryError::Corrupt("bad sequence".into()))?;
+                latest = latest.max(Some(s));
+            }
+        }
+        Ok(latest)
     }
 }
 
@@ -1960,7 +2328,46 @@ impl History {
             return Err(HistoryError::Refused("malformed room id"));
         }
         let room = room_id.to_string();
-        self.run(move |db| db.clear_room(&room)).await
+        self.run(move |db| db.clear_room(&room, &[])).await
+    }
+
+    /// [`Self::clear_room`] and `events` appended after it, **in one transaction** (H3): either
+    /// the room's old events are gone and `events` are stored, or nothing changed. For the
+    /// marker (`room.history_cleared`) and the room's state, so that a failure or a crash never
+    /// leaves a room without events whose generation would start again. Every event must be of
+    /// `room_id` and pass the checks of [`Self::append`]. Returns the room's new first sequence,
+    /// which is the first event's (the others follow it in order).
+    pub async fn clear_room_with(
+        &self,
+        room_id: &str,
+        events: Vec<NewEvent>,
+    ) -> Result<u64, HistoryError> {
+        if !room_id_ok(room_id) {
+            return Err(HistoryError::Refused("malformed room id"));
+        }
+        for e in &events {
+            check_event(e).map_err(HistoryError::Refused)?;
+            if e.room_id != room_id {
+                return Err(HistoryError::Refused("an event of another room"));
+            }
+        }
+        if events.len() > GROUP_COMMIT_MAX {
+            return Err(HistoryError::Refused("too many events"));
+        }
+        let room = room_id.to_string();
+        self.run(move |db| db.clear_room(&room, &events)).await
+    }
+
+    /// Delete events older than `cutoff`, at most `max` of the oldest (H4, the owner's
+    /// retention period). Says how many went. An event whose time can't be read stops the
+    /// count, so nothing newer is ever deleted for it ([`TrimmedBefore::unreadable`]: the
+    /// caller should say so, once). Call it again while it deletes `max`.
+    pub async fn trim_before(
+        &self,
+        cutoff: time::OffsetDateTime,
+        max: usize,
+    ) -> Result<TrimmedBefore, HistoryError> {
+        self.run(move |db| db.trim_before(cutoff, max)).await
     }
 
     /// Whether the history takes writes now: one commit that stores nothing new (no event, no
@@ -2029,6 +2436,85 @@ impl History {
     ) -> Result<RangeFrame, HistoryError> {
         self.run(move |db| db.range(after_seq, up_to_seq, &rooms))
             .await
+    }
+
+    /// The events with `from_seq < seq <= to_seq` (`None`: no upper bound) of all `rooms` read as
+    /// **one timeline** (a group room and its lanes), ascending by sequence, at most `limit`
+    /// (1 to [`MAX_ROOMS_RANGE`]). Cut short as well when the events would pass
+    /// [`MAX_FRAME_BYTES`] (the first is always returned). The flag (`more`) says whether the
+    /// range has events after these: more than `limit` of them, or the size cap cut the list.
+    /// While it is `true`, ask again with the last sequence as `from_seq`. Room ids are checked
+    /// (at most [`MAX_ROOM_SET`], duplicates count once), bound as parameters, and read with one
+    /// index-bounded query per room. No room floors are applied: use [`Self::replay_complete`]
+    /// for completeness. A row that fails its seal fails the call.
+    pub async fn range_rooms(
+        &self,
+        rooms: &[&str],
+        from_seq: u64,
+        to_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<(Vec<HistoryEvent>, bool), HistoryError> {
+        if !(1..=MAX_ROOMS_RANGE).contains(&limit) {
+            return Err(HistoryError::Refused("range limit out of range"));
+        }
+        let rooms = check_room_set(rooms)?;
+        if rooms.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        self.run(move |db| db.range_rooms(&rooms, from_seq, to_seq, limit))
+            .await
+    }
+
+    /// Up to `limit` (1 to [`MAX_PAGE`]) events of all `rooms` as one timeline before
+    /// `before_seq` (`None`: the newest), **newest first**. The flag says whether there are older
+    /// events of the set than these (also set when the size cap [`MAX_FRAME_BYTES`] cut the page
+    /// short: ask again with the last sequence as `before_seq`).
+    pub async fn page_rooms(
+        &self,
+        rooms: &[&str],
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<(Vec<HistoryEvent>, bool), HistoryError> {
+        if !(1..=MAX_PAGE).contains(&limit) {
+            return Err(HistoryError::Refused("page limit out of range"));
+        }
+        let rooms = check_room_set(rooms)?;
+        if rooms.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        self.run(move |db| db.page_rooms(&rooms, before_seq, limit))
+            .await
+    }
+
+    /// The newest `limit` (1 to [`MAX_ROOMS_RECENT`]) events of all `rooms` as one timeline, oldest
+    /// first: the snapshot of a group. If the size cap [`MAX_FRAME_BYTES`] applies, the oldest of
+    /// them are left out (the newest is always kept).
+    pub async fn recent_rooms(
+        &self,
+        rooms: &[&str],
+        limit: usize,
+    ) -> Result<Vec<HistoryEvent>, HistoryError> {
+        if !(1..=MAX_ROOMS_RECENT).contains(&limit) {
+            return Err(HistoryError::Refused("count out of range"));
+        }
+        let rooms = check_room_set(rooms)?;
+        if rooms.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.run(move |db| db.recent_rooms(&rooms, limit)).await
+    }
+
+    /// The newest sequence of any of `rooms`, `None` if they have no events (or the set is
+    /// invalid, too large, or the history cannot be read).
+    pub async fn latest_seq_rooms(&self, rooms: &[&str]) -> Option<u64> {
+        let rooms = check_room_set(rooms).ok()?;
+        if rooms.is_empty() {
+            return None;
+        }
+        self.run(move |db| db.latest_seq_rooms(&rooms))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// The smallest sequence S such that every event with a sequence of S or more is still kept
@@ -2113,3 +2599,18 @@ impl History {
 
 #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
 mod tests;
+
+/// The orchestration's tasks, dependencies, runs, schedule occurrences and outbox.
+mod tasks;
+pub use tasks::{
+    DEP_KINDS, FINISHED_STATES, MAX_CODE_BYTES, MAX_DEP_WALK, MAX_FINISHED_TASKS, MAX_OPEN_TASKS,
+    MAX_OUTBOX_LIST, MAX_OUTBOX_PAYLOAD_BYTES, MAX_REF_BYTES, MAX_TASK_DEPTH,
+    MAX_TASK_INSTRUCTION_BYTES, MAX_TASK_LABEL_BYTES, MAX_TASK_LIST, MAX_TASK_RESULT_BYTES,
+    MAX_TREE_TASKS, NewOutbox, OccurrenceClaim, OccurrenceOutcome, OutboxEntry, PurgedTasks,
+    RunRecord, SubmitOutcome, TASK_KEEP_MS, TASK_ORIGINS, TASK_STATES, TaskRecord, TaskTransition,
+    TransitionOutcome, is_finished,
+};
+
+/// Tests of `tasks`, using the helpers of `tests`.
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+mod task_tests;

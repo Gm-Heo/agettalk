@@ -11,8 +11,9 @@
 //! Approved, result returned --(repeat window over | repeats used up | next start())--> closed
 //! Rejected --response built--> closed
 //! any state --(expiry | close())--> closed
-//! any state except Approved --(5 failures | conflicting reveal)--> closed
+//! any state except Approved --(5 replays of the token | conflicting reveal)--> closed
 //! ```
+//! Wrong tokens are refused in every state and never close anything (see below).
 //! "Closed" is a flag next to the state and is never cleared. A closed session shows nothing to
 //! the PC owner, cannot be approved, and cannot complete an approval already in progress. All
 //! transitions happen under one mutex.
@@ -31,10 +32,16 @@
 //! private key. Everything else treats such a session as closed. An emergency lock or a
 //! revocation of the device ends it.
 //!
-//! **Failures after approval.** Wrong tokens are always refused, but they count towards the
-//! lockout only until the approval is complete. From then on the device is fixed, so guessing the
-//! 256-bit token cannot register anything. A lockout, however, would let anyone who can reach the
-//! listener get the approved device withdrawn. Before that, the limit is unchanged.
+//! **Wrong tokens (SEC-DOS-04).** A wrong, missing or malformed token is always refused and
+//! never counts towards the lockout. Anyone who can reach the pairing listener can send one, so
+//! counting them let outsiders end the owner's pairing with five requests; and nobody can guess
+//! the 256-bit token, so the lockout protected nothing against them. The daemon limits wrong
+//! tokens per source before they get here (`bridge-daemon` `netpolicy::PairingFailures`).
+//!
+//! **The lockout** counts misuse of the right token only: a replay of a used token. Only someone
+//! who has the token (the phone, or whoever saw the QR code) can do that. The fifth ends the
+//! session, but only until the approval is complete. From then on the device is fixed, and a
+//! lockout would only get the approved device withdrawn.
 //!
 //! **Time.** A session ends at its wall-clock expiry or its monotonic deadline, whichever comes
 //! first, so moving the PC clock back cannot extend it.
@@ -93,6 +100,17 @@ use crate::rng::{
     RngError, b64std, b64std_decode, b64url, b64url_decode, b64url_decode_32, random_bytes, sha256,
 };
 use crate::sas::{compute_commitment, compute_sas};
+
+impl PairingError {
+    /// The right token was presented again for a request that already used it (a replay, e.g.
+    /// the phone resending a CSR whose reply it lost). The session's own lockout counts it
+    /// (`count_failure`); a daemon's per-source share of *wrong* tokens must not, or the owner's
+    /// phone would lose its status polls to its own retries. Every other `401` answer, a wrong
+    /// token above all, still counts there.
+    pub fn is_token_replay(&self) -> bool {
+        matches!(self, PairingError::AlreadyUsed)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PairingError {
@@ -336,6 +354,8 @@ struct Session {
     token: Zeroizing<[u8; 32]>,
     expires_at: OffsetDateTime,
     deadline: Instant,
+    /// Misuses of the right token (replays). The session ends at `PAIRING_MAX_FAILURES` of
+    /// them. Wrong tokens are not counted here (SEC-DOS-04).
     failures: u32,
     closed: bool,
     request: Option<DeviceRequest>,
@@ -693,24 +713,20 @@ impl PairingManager {
         }
     }
 
-    /// Checks the token and counts failures. The caller holds the lock and has checked that the
-    /// session is still open.
-    fn authenticate(s: &mut Session, token_b64: &str) -> Result<(), PairingError> {
+    /// Checks the token. The caller holds the lock and has checked that the session is still
+    /// open. A wrong (or missing, or malformed) token is refused but never ends the session
+    /// (SEC-DOS-04, see the module docs).
+    fn authenticate(s: &Session, token_b64: &str) -> Result<(), PairingError> {
         let presented = b64url_decode(token_b64).unwrap_or_default();
         let ok = presented.len() == 32 && bool::from(presented.as_slice().ct_eq(s.token.as_ref()));
         if ok {
             return Ok(());
         }
-        Self::count_failure(s);
-        Err(if s.closed {
-            PairingError::LockedOut
-        } else {
-            PairingError::Unauthorized
-        })
+        Err(PairingError::Unauthorized)
     }
 
-    /// Closes the session at the limit. Does nothing once the approval is complete: see the
-    /// module docs.
+    /// One misuse of the right token (a replay). Closes the session at the limit. Does nothing
+    /// once the approval is complete: see the module docs.
     fn count_failure(s: &mut Session) {
         if matches!(s.state, State::Approved { .. }) {
             return;
@@ -1665,17 +1681,21 @@ mod tests {
         assert!(m.take_undelivered().is_empty(), "the caller withdraws it");
     }
 
-    /// Before the approval is complete, the limit is the same as ever, also while the
-    /// registration is being written. After it, wrong tokens and replays are refused but cannot
-    /// get the approved device withdrawn.
+    /// Before the approval is complete, replays end the session at the limit as ever, also while
+    /// the registration is being written; wrong tokens never do (SEC-DOS-04). After it, wrong
+    /// tokens and replays are refused but cannot get the approved device withdrawn.
     #[test]
     fn wrong_tokens_cannot_remove_an_approved_device() {
         let wrong = b64url(&[0; 32]);
         let (m, now) = setup();
         let p = Phone::pending(&m, now);
         let prepared = m.begin_approval(&p.id, now).unwrap();
+        for _ in 0..crate::policy::PAIRING_MAX_FAILURES * 4 {
+            let unauthorized = Some(PairingError::Unauthorized);
+            assert_eq!(m.status(&p.id, &wrong, now).err(), unauthorized);
+        }
         for _ in 0..crate::policy::PAIRING_MAX_FAILURES {
-            assert!(m.status(&p.id, &wrong, now).is_err());
+            assert!(m.submit_csr(&req(&p.token), now).is_err());
         }
         assert_eq!(
             m.complete_approval(prepared, now).err(),
@@ -1685,7 +1705,7 @@ mod tests {
         let p = Phone::pending(&m, now);
         // One short of the limit.
         for _ in 1..crate::policy::PAIRING_MAX_FAILURES {
-            assert!(m.status(&p.id, &wrong, now).is_err());
+            assert!(m.submit_csr(&req(&p.token), now).is_err());
         }
         let prepared = m.begin_approval(&p.id, now).unwrap();
         m.complete_approval(prepared, now).unwrap();
@@ -1800,37 +1820,38 @@ mod tests {
         );
     }
 
-    /// SEC-PAIR-03: 5 failures terminate the session, even the correct token then fails.
+    /// SEC-PAIR-03: 5 replays of the token terminate the session; even the correct token then
+    /// fails. SEC-DOS-04: wrong and malformed tokens, however many, are refused and end nothing.
     #[test]
     fn sec_pair_03_lockout_after_5_failures() {
         let (m, now) = setup();
         let t = fresh(&m, now);
         let wrong = b64url(&[0u8; 32]);
-        for i in 0..4 {
+        for token in [wrong.as_str(), "short", ""] {
+            for i in 0..crate::policy::PAIRING_MAX_FAILURES * 4 {
+                assert_eq!(
+                    m.submit_csr(&req(token), now).unwrap_err(),
+                    PairingError::Unauthorized,
+                    "{token:?}, attempt {i}"
+                );
+            }
+        }
+        assert_eq!(m.active_session(now), Some(t.session_id));
+        m.submit_csr(&req(&t.token), now).unwrap();
+        for i in 0..crate::policy::PAIRING_MAX_FAILURES {
             assert_eq!(
-                m.submit_csr(&req(&wrong), now).unwrap_err(),
-                PairingError::Unauthorized,
-                "attempt {i}"
+                m.submit_csr(&req(&t.token), now).unwrap_err(),
+                PairingError::AlreadyUsed,
+                "replay {i}"
             );
         }
-        assert_eq!(
-            m.submit_csr(&req(&wrong), now).unwrap_err(),
-            PairingError::LockedOut
-        );
-        assert_eq!(
-            m.submit_csr(&req(&t.token), now).unwrap_err(),
-            PairingError::LockedOut
-        );
-        assert_eq!(m.active_session(now), None);
-        // malformed tokens also count
-        let t2 = fresh(&m, now);
-        for _ in 0..5 {
-            let _ = m.submit_csr(&req("short"), now);
+        for token in [t.token.as_str(), wrong.as_str()] {
+            assert_eq!(
+                m.submit_csr(&req(token), now).unwrap_err(),
+                PairingError::LockedOut
+            );
         }
-        assert_eq!(
-            m.submit_csr(&req(&t2.token), now).unwrap_err(),
-            PairingError::LockedOut
-        );
+        assert_eq!(m.active_session(now), None);
     }
 
     /// SEC-PAIR-04: concurrent submissions with the valid token -> exactly one wins.
@@ -1957,7 +1978,7 @@ mod tests {
                         ),
                         "lockout" => {
                             for _ in 0..crate::policy::PAIRING_MAX_FAILURES {
-                                m.status(&p2.id, "wrong", now).unwrap_err();
+                                m.submit_csr(&req(&p2.token), now).unwrap_err();
                             }
                         }
                         // Nothing has noticed the expiry before the check after signing does.
@@ -2236,8 +2257,8 @@ mod tests {
         assert!(m.begin_approval(&p.id, now).is_ok());
     }
 
-    /// Malformed reveals, wrong pairing ids and wrong tokens neither reveal nor close. Only wrong
-    /// tokens count as failures, and the fifth ends the session.
+    /// Malformed reveals, wrong pairing ids and wrong tokens neither reveal nor close, however
+    /// many there are (SEC-DOS-04); the right reveal still works after them.
     #[test]
     fn reveal_input_errors_and_lockout() {
         let (m, now) = setup();
@@ -2271,24 +2292,19 @@ mod tests {
 
         // Wrong tokens, with the right nonce.
         let wrong = b64url(&[0; 32]);
-        for token in ["", "short", &wrong, &wrong] {
-            assert_eq!(
-                m.reveal(&reveal_req(&p.id, &nonce), token, now),
-                Err(PairingError::Unauthorized)
-            );
+        for _ in 0..crate::policy::PAIRING_MAX_FAILURES + 1 {
+            for token in ["", "short", &wrong] {
+                assert_eq!(
+                    m.reveal(&reveal_req(&p.id, &nonce), token, now),
+                    Err(PairingError::Unauthorized)
+                );
+            }
         }
         assert_eq!(m.pending(now).unwrap().sas, None);
-        for token in [&wrong, &p.token] {
-            assert_eq!(
-                m.reveal(&reveal_req(&p.id, &nonce), token, now),
-                Err(PairingError::LockedOut)
-            );
-        }
-        assert_eq!(m.pending(now), None);
-        assert_eq!(
-            m.begin_approval(&p.id, now).err(),
-            Some(PairingError::LockedOut)
-        );
+        assert_eq!(p.status(&m, now).unwrap(), "awaiting_reveal");
+        assert_eq!(p.reveal(&m, now), ACK);
+        assert!(m.pending(now).unwrap().sas.is_some());
+        assert!(m.begin_approval(&p.id, now).is_ok());
     }
 
     /// The token stays single-use in every state, and replays count towards the lockout.
@@ -2909,7 +2925,7 @@ mod tests {
                 }
                 "locked out" => {
                     for _ in 0..crate::policy::PAIRING_MAX_FAILURES {
-                        m.status(&p.id, "wrong", now).unwrap_err();
+                        m.submit_csr(&req(&p.token), now).unwrap_err();
                     }
                 }
                 "conflicting reveal" => drop(p.reveal_other(&m, now).unwrap_err()),

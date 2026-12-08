@@ -23,7 +23,7 @@ MIT OR Apache-2.0. Documentation is Korean first, with a short English summary a
 |---|---|---|---|
 | Bridge 데몬 (`agettalk-bridge`) | `crates/bridge-*` | Rust, Tokio, Axum, rustls | 실제 서버. 페어링, mTLS, PTY 방, SSH/DB 방, 암호화 저장소 |
 | 관리 CLI (`agettalk-admin`) | `crates/bridge-admin-cli` | Rust | 로컬 관리 IPC로 Bridge를 제어(기기 등록·폐기, 긴급 차단 등) |
-| 관리 GUI (`agettalk-desktop`) | `apps/desktop` | Rust, egui | 관리 화면. GUI를 닫아도 Bridge는 계속 실행 |
+| 관리 GUI (`agettalk-desktop`) | `apps/desktop` | Rust, egui | 관리 화면. GUI를 닫아도 Bridge는 계속 실행(Windows는 창을 닫으면 알림 영역 아이콘으로 숨음) |
 | 모바일 앱 | `apps/mobile` | Flutter, Kotlin, Swift | Android, iOS. Keystore / Secure Enclave 키 |
 | 벤더링한 라이브러리 | `third_party/` | Rust | 보안 패치를 적용한 외부 crate. [THIRD_PARTY.md](THIRD_PARTY.md) |
 
@@ -46,6 +46,8 @@ MIT OR Apache-2.0. Documentation is Korean first, with a short English summary a
 ## 기능
 
 - 모바일 메신저 화면에서 AI 에이전트 CLI를 채팅방 단위의 독립 세션으로 실행(방마다 PTY, 입력 큐)
+- AI Talk 단체방: 한 방에서 여러 AI CLI 에이전트와 대화(`@handle`·`@all`·`#project` 접두 토큰만 라우팅, 에이전트별 lane). `all`·`owner`·`schedule`·`system`·`bridge`는 예약 handle이라 에이전트 이름으로 쓸 수 없고, 에이전트가 쓰는 폴더(root)는 PC에서만 정하며 CLI 설정 폴더(`ai_cli_config`)는 root로 거부
+- MCP 서버·에이전트 간 위임·스케줄러·상시 승인은 코드와 자동 시험(가짜 환경)까지 구현되어 있지만 **빌드 게이트(`bridge-rooms/src/features.rs`)가 모두 꺼져 있어 이 빌드에서는 동작하지 않음**. 실제 CLI·휴대폰으로는 검증하지 않음(`docs/security/SECURITY_REQUIREMENTS.md`)
 - 승인 요청 처리: Bridge가 만든 선택지(optionId)만 모바일이 전송, 서버가 1회 소비
 - 이벤트 동기화(순서 커서, 재연결 후 replay)
 - 파일 전송(청크, SHA-256, 덮어쓰기 승인, 자동 실행 없음)

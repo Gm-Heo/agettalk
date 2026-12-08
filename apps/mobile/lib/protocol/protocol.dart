@@ -8,6 +8,8 @@ export 'error_payload.dart';
 export 'incoming_event.dart';
 export 'limits.dart';
 export 'ai_rooms.dart';
+export 'ai_talk.dart';
+export 'ai_talk_routing.dart';
 export 'message_types.dart';
 export 'pairing_http.dart';
 export 'protocol_exception.dart';

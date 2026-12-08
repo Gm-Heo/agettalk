@@ -69,8 +69,9 @@ use std::time::{Duration, Instant};
 mod unix;
 #[cfg(unix)]
 use unix as platform;
+// `pub(crate)`: `chat_root` reuses the device-path rule and the file ID of a handle.
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 #[cfg(windows)]
 use windows as platform;
 
@@ -213,6 +214,12 @@ impl HeldDir {
 
     pub fn file_id(&self) -> FileId {
         self.file_id
+    }
+
+    /// The held folder's descriptor, for `*at` calls below it (`chat_root`).
+    #[cfg(unix)]
+    pub(crate) fn unix_dir(&self) -> &crate::dir::Dir {
+        self._handle.dir()
     }
 }
 

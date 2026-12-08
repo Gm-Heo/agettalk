@@ -9,6 +9,8 @@
 //!   both sides.
 //! - `frame` (private): `u32 LE length || UTF-8 JSON` framing with size limits and end times.
 //! - [`paths`]: where the Bridge keeps its data directory, rollback records and key, per OS.
+//! - [`firewall`]: the one narrow Windows Firewall rule for the Bridge, made or removed by an
+//!   elevated helper at the owner's confirmation (owner decision 2026-12-07).
 //! - `unlock` (Linux): the socket that carries the key file's passphrase to a Bridge that waits
 //!   for it (design unix-bridge.md 2.1), separate from the admin protocol.
 //!
@@ -139,6 +141,9 @@ compile_error!(
      (debug_assertions is off). Run tests without --release"
 );
 
+#[cfg(windows)]
+pub mod console_secret;
+pub mod firewall;
 mod frame;
 pub mod paths;
 pub mod process_token;

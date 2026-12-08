@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../protocol/name_rules.dart' show isForbiddenDisplayRune, isInvisibleFormatRune;
 import '../theme.dart';
 
 /// Bridge 가 폰에 보내기 전에 원격 텍스트에서 빼는 문자인지 (PROTOCOL §10.9, Rust
@@ -8,31 +9,37 @@ import '../theme.dart';
 /// C0/C1 제어 문자와 DEL, 모든 `Cf`(양방향 표시·embedding·override·isolate, zero-width
 /// space·joiner, word joiner, 보이지 않는 연산자, BOM, soft hyphen, interlinear annotation,
 /// tag 문자 등), U+034F(combining grapheme joiner), U+2028/2029. 짝 없는 surrogate 도 뺀다.
+///
+/// 이름 규칙의 금지 문자([isForbiddenDisplayRune])와 그 밖의 보이지 않는 서식 문자
+/// ([isInvisibleFormatRune])를 합친 것이다(목록은 `name_rules.dart` 한 곳).
 bool isHiddenRemoteChar(int r) {
   if (r == 0x0A || r == 0x09) return false;
-  if (r < 0x20 || (r >= 0x7F && r <= 0x9F)) return true;
-  return r == 0x00AD ||
-      r == 0x034F ||
-      (r >= 0x0600 && r <= 0x0605) ||
-      r == 0x061C ||
-      r == 0x06DD ||
-      r == 0x070F ||
-      (r >= 0x0890 && r <= 0x0891) ||
-      r == 0x08E2 ||
-      r == 0x180E ||
-      (r >= 0x200B && r <= 0x200F) ||
-      (r >= 0x2028 && r <= 0x202E) ||
-      (r >= 0x2060 && r <= 0x2064) ||
-      (r >= 0x2066 && r <= 0x206F) ||
-      r == 0xFEFF ||
-      (r >= 0xFFF9 && r <= 0xFFFB) ||
-      r == 0x110BD ||
-      r == 0x110CD ||
-      (r >= 0x13430 && r <= 0x1343F) ||
-      (r >= 0x1BCA0 && r <= 0x1BCA3) ||
-      (r >= 0x1D173 && r <= 0x1D17A) ||
-      (r >= 0xE0000 && r <= 0xE007F) ||
-      (r >= 0xD800 && r <= 0xDFFF);
+  return isForbiddenDisplayRune(r) || isInvisibleFormatRune(r);
+}
+
+/// [text] 안의 숨은 문자([isHiddenRemoteChar]) 수. 카드가 "숨은 문자 N개" 경고에 쓴다.
+int countHiddenChars(String text) {
+  var n = 0;
+  for (final r in text.runes) {
+    if (isHiddenRemoteChar(r)) n++;
+  }
+  return n;
+}
+
+/// 원격 표시 이름(에이전트 이름 등)을 한 줄로 그릴 글. 숨은 문자·줄바꿈·탭을 **지우지 않고**
+/// `⟨U+XXXX⟩` 로 보인다: 보이지 않는 글자 하나만 다른 두 이름이 화면에서 같게 보이지 않는다.
+/// 숨은 문자가 없으면 그대로다.
+String displayRemoteName(String name) {
+  if (!name.runes.any((r) => r == 0x0A || r == 0x09 || isHiddenRemoteChar(r))) return name;
+  final out = StringBuffer();
+  for (final r in name.runes) {
+    if (r == 0x0A || r == 0x09 || isHiddenRemoteChar(r)) {
+      out.write('⟨U+${r.toRadixString(16).toUpperCase().padLeft(4, '0')}⟩');
+    } else {
+      out.writeCharCode(r);
+    }
+  }
+  return out.toString();
 }
 
 /// CLI·원격 텍스트를 화면용으로 정리한다 (서버 정제에 대한 심층 방어). Bridge 와 같은 규칙으로

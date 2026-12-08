@@ -105,6 +105,7 @@ impl Spec {
             server_name: "거실 PC",
             service_addr: Some("127.0.0.1:18443".parse().expect("addr")),
             server_key_fingerprint: &fingerprint,
+            server_cert: None,
             first_run: false,
             pairing,
             device_count: 2,

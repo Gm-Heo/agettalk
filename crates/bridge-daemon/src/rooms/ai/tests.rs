@@ -245,6 +245,7 @@ fn profile(readiness: Readiness) -> StartProfile {
     StartProfile {
         spec: spec(readiness),
         digest: [7; 32],
+        content: Default::default(),
     }
 }
 
@@ -759,6 +760,48 @@ async fn sec_authz_04_non_holder_is_refused_and_takeover_emits_lease_lost() {
     l.h.text("b", "m2", "x").unwrap();
 }
 
+/// A lane of the AI talk group: an orchestrator run's (system) lease is never taken through a
+/// lane-addressed `lease.acquire`, with `takeover` or without; a standalone room keeps the
+/// owner's takeover.
+#[tokio::test]
+async fn a_group_lane_keeps_its_system_lease() {
+    struct Valid;
+    impl crate::orch::locks::FenceCheck for Valid {
+        fn still_valid(&self) -> bool {
+            true
+        }
+    }
+    let r = rig(Readiness::UserConfirm);
+    let l = live(&r, "r", "a").await;
+    let sys = crate::orch::principal::SystemReason::Delegation;
+    let task = TaskWrite {
+        task_id: "task-1".into(),
+        guard: Arc::new(Valid),
+    };
+    l.h.send_task_input(
+        sys,
+        "m-task",
+        "run the tests",
+        task,
+        r.clock.now() + Duration::from_secs(600),
+    )
+    .unwrap();
+    assert_eq!(l.h.lease_holder().as_deref(), Some(sys.key()));
+    let kept: Result<Option<String>, AiError> = Err(AiError::LeaseNotHeld {
+        holder: sys.key().into(),
+    });
+    assert_eq!(l.h.acquire_lease_keep_system("b", true), kept);
+    assert_eq!(l.h.acquire_lease_keep_system("b", false), kept);
+    assert_eq!(l.h.lease_holder().as_deref(), Some(sys.key()));
+    // A standalone room (not a lane): the owner's takeover as before.
+    assert_eq!(l.h.acquire_lease("b", true), Ok(Some(sys.key().into())));
+    // A device's lease on a lane is still taken over.
+    assert_eq!(
+        l.h.acquire_lease_keep_system("c", true),
+        Ok(Some("b".into()))
+    );
+}
+
 /// SEC-AUTHZ-04: the lease lasts 120 s after the last write command, and goes 30 s after its
 /// holder's last connection closed (not before, and not if it came back).
 #[tokio::test]
@@ -1006,6 +1049,33 @@ async fn a_shell_room_takes_one_line_at_a_time() {
     let l = live(&r, "r", "a").await;
     assert_eq!(l.h.text("a", "m", "ls\nrm x"), Err(AiError::Invalid));
     l.h.text("a", "m", "ls").unwrap();
+}
+
+/// E6 / SEC-PROC-02 (design §4.4): when the process of a room ends, also a shell room's shell,
+/// nothing typed afterwards reaches a terminal: every input path is refused, the lease can't be
+/// taken, and only an explicit `room.start` makes a new process. No write happens after the end.
+#[tokio::test]
+async fn e6_after_the_end_no_input_reaches_any_shell() {
+    let r = rig(Readiness::UserConfirm);
+    let mut p = profile(Readiness::UserConfirm);
+    p.spec.class = ExecClass::Shell;
+    r.profiles.set(Ok(p));
+    let mut l = live(&r, "r", "a").await;
+    assert!(l.h.shell());
+    l.h.text("a", "m1", "exit").unwrap();
+    eventually(|| l.term.written().len() == 1).await;
+    l.term.child_exits(0);
+    next_where(&mut l.rx, phase_is(Phase::Ended)).await;
+    assert!(l.h.input_locked());
+    assert_eq!(l.h.text("a", "m2", "rm x"), Err(AiError::InputLocked));
+    assert_eq!(l.h.send_key("a", "enter"), Err(AiError::InputLocked));
+    assert_eq!(
+        l.h.send_interaction_reply("a", "i-1", b"y\r".to_vec()),
+        Err(AiError::InputLocked)
+    );
+    assert_eq!(l.h.resize("a", 40, 100), Err(AiError::InputLocked));
+    assert_eq!(l.h.acquire_lease("a", false), Err(AiError::InputLocked));
+    assert_eq!(l.term.written(), [b"exit\r".to_vec()]);
 }
 
 // ---------------------------------------------------------------------------------- the hooks

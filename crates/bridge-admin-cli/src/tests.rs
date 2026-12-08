@@ -737,6 +737,8 @@ fn network_and_permission_commands_parse() {
         lan_address: Some(LanAddress::new("192.168.0.10").unwrap()),
         service_port: 18443,
         pairing_port: 18444,
+        external_access: false,
+        external_host: None,
     };
     let form = changed_form(&saved, change);
     assert!(form.lan_access);
@@ -746,6 +748,53 @@ fn network_and_permission_commands_parse() {
         ("18443", "20444")
     );
     assert_eq!(form.server_name, "");
+    assert!(!form.external_access);
+
+    // Internet access (owner decision 2026-12-08): its own switch and host, always the words.
+    let internet = ok(&[
+        "network",
+        "set",
+        "--internet",
+        "on",
+        "--external-host",
+        "home.example.net",
+    ]);
+    let Cmd::Network(NetworkCmd::Set(change)) = &internet else {
+        panic!("{internet:?}");
+    };
+    assert_eq!(
+        change,
+        &NetworkChange {
+            internet: Some(true),
+            external_host: Some("home.example.net".to_owned()),
+            ..NetworkChange::default()
+        }
+    );
+    assert!(needs_console(&internet));
+    assert!(!needs_console(&ok(&[
+        "network",
+        "set",
+        "--internet",
+        "off"
+    ])));
+    let form = changed_form(&saved, change);
+    assert!(form.external_access && form.lan_access);
+    assert_eq!(form.external_host, "home.example.net");
+
+    // No elevated helper subcommands any more: only Windows' netsh.exe is ever elevated
+    // (`bridge_admin::firewall::apply_with_prompt`), so this program never runs as one.
+    for bad in [
+        &["firewall-apply"][..],
+        &["firewall-apply", "18443", "18444"],
+        &["firewall-remove"],
+        &["firewall-apply", "18443", "18443"],
+        &["firewall-apply", "80", "18444"],
+        &["firewall-apply", "18443", "18444", "C:\\x.exe"],
+        &["firewall-remove", "now"],
+    ] {
+        let argv: Vec<String> = bad.iter().map(|s| (*s).to_owned()).collect();
+        assert!(crate::args::parse(&argv).is_err(), "{bad:?}");
+    }
 
     let id = "0b7f1c2a-3d4e-4f50-8a6b-7c8d9e0f1a2b";
     let grant = ok(&["device", "permission", id, "room.create", "on"]);
@@ -765,6 +814,16 @@ fn network_and_permission_commands_parse() {
         &["network", "set", "--lan"],
         &["network", "set", "--lan", "yes"],
         &["network", "set", "--lan", "on", "--lan", "off"],
+        &["network", "set", "--internet", "yes"],
+        &["network", "set", "--internet", "on", "--internet", "on"],
+        &[
+            "network",
+            "set",
+            "--external-host",
+            "a",
+            "--external-host",
+            "b",
+        ],
         &["network", "set", "--address", "a", "--address", "b"],
         &["network", "set", "--name", "x", "--default-name"],
         &["network", "set", "--default-name", "--name", "x"],
@@ -1272,4 +1331,226 @@ fn exec_profile_labels_parse() {
     assert!(parse(&argv(&["exec-profile", "labels", &id, "--name", "x"])).is_err());
     assert!(parse(&argv(&["exec-profile", "labels", &id, "--label"])).is_err());
     assert!(parse(&argv(&["exec-profile", "labels", "exec-1"])).is_err());
+}
+
+/// J2-J4, B5, H4, L4: the activity, ending the CLIs, a history clear, the retention periods
+/// and a key replacement parse; every change but `retention set` needs the console from the
+/// start (a shorter period asks for it once the saved periods are read).
+#[test]
+fn activity_and_housekeeping_commands_parse() {
+    use crate::args::RetentionChange;
+    use crate::run::needs_console;
+    let ok = |w: &[&str]| parse(&argv(w)).unwrap().cmd;
+    let bad = |w: &[&str]| parse(&argv(w)).is_err();
+    assert_eq!(ok(&["activity"]), Cmd::Activity);
+    assert!(!needs_console(&ok(&["activity"])));
+    assert_eq!(ok(&["cli", "end-all"]), Cmd::CliEndAll);
+    assert!(needs_console(&Cmd::CliEndAll));
+    let room = format!("room-{}", "1".repeat(32));
+    assert!(matches!(
+        ok(&["room", "history-clear", &room]),
+        Cmd::HistoryClear(id) if id.as_str() == room
+    ));
+    assert!(needs_console(&ok(&["room", "history-clear", &room])));
+    assert_eq!(ok(&["retention"]), Cmd::Retention(None));
+    assert_eq!(
+        ok(&["retention", "set", "--history", "30", "--audit", "default"]),
+        Cmd::Retention(Some(RetentionChange {
+            history: Some(Some(30)),
+            audit: Some(None),
+        }))
+    );
+    assert!(!needs_console(&ok(&["retention", "set", "--audit", "90"])));
+    let key = format!("key-{}", "f".repeat(32));
+    assert!(matches!(
+        ok(&["key", "replace", &key, "D:/keys/new"]),
+        Cmd::KeyReplace { ref id, ref path } if id.as_str() == key && path == "D:/keys/new"
+    ));
+    assert!(needs_console(&ok(&["key", "replace", &key, "D:/keys/new"])));
+    for words in [
+        &["cli"][..],
+        &["cli", "stop"],
+        &["room", "history-clear"],
+        &["room", "history-clear", "nope"],
+        &["retention", "set"],
+        &["retention", "set", "--history"],
+        &["retention", "set", "--history", "x"],
+        &["retention", "set", "--history", "1", "--history", "2"],
+        &["retention", "set", "--other", "1"],
+        &["key", "replace", "nope", "D:/k"],
+    ] {
+        assert!(bad(words), "{words:?}");
+    }
+}
+
+/// SEC-KEY-03: the server key commands parse; preparing, the switch and the CA reset ask on the
+/// console, showing and renewing don't.
+#[test]
+fn server_key_commands_parse() {
+    use crate::args::ServerKeyCmd;
+    use crate::run::needs_console;
+    let ok = |w: &[&str]| parse(&argv(w)).unwrap().cmd;
+    for (words, cmd, console) in [
+        (&["server-key"][..], ServerKeyCmd::Show, false),
+        (&["server-key", "show"][..], ServerKeyCmd::Show, false),
+        (
+            &["server-key", "cert-renew"][..],
+            ServerKeyCmd::CertRenew,
+            false,
+        ),
+        (&["server-key", "prepare"][..], ServerKeyCmd::Prepare, true),
+        (&["server-key", "cancel"][..], ServerKeyCmd::Cancel, false),
+        (
+            &["server-key", "activate"][..],
+            ServerKeyCmd::Activate,
+            true,
+        ),
+        (&["ca-reset"][..], ServerKeyCmd::CaReset, true),
+    ] {
+        let parsed = ok(words);
+        assert_eq!(parsed, Cmd::ServerKey(cmd), "{words:?}");
+        assert_eq!(needs_console(&parsed), console, "{words:?}");
+    }
+    for words in [
+        &["server-key", "rotate"][..],
+        &["server-key", "activate", "sha256:x"][..],
+        &["ca-reset", "now"][..],
+    ] {
+        assert!(parse(&argv(words)).is_err(), "{words:?}");
+    }
+}
+
+/// L8, L5: the pattern and backup commands parse, ask for the console from the start, and never
+/// take the passphrase from the command line.
+#[test]
+fn sensitive_and_backup_commands_parse() {
+    use crate::args::BackupCmd;
+    use crate::run::needs_console;
+    let ok = |w: &[&str]| parse(&argv(w)).unwrap().cmd;
+    let bad = |w: &[&str]| parse(&argv(w)).is_err();
+    let prof = format!("prof-{}", "a".repeat(32));
+    match ok(&["profile", "sensitive", "set", &prof, "password", "Token*"]) {
+        Cmd::ProfileSensitive { id, patterns } => {
+            assert_eq!(id.as_str(), prof);
+            assert_eq!(patterns, ["password", "Token*"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        ok(&["profile", "sensitive", "set", &prof, "--none"]),
+        Cmd::ProfileSensitive { patterns, .. } if patterns.is_empty()
+    ));
+    assert!(needs_console(&ok(&[
+        "profile",
+        "sensitive",
+        "set",
+        &prof,
+        "x"
+    ])));
+    for (word, cmd) in [
+        ("create", BackupCmd::Create),
+        ("verify", BackupCmd::Verify),
+        ("restore", BackupCmd::Restore),
+    ] {
+        let parsed = ok(&["backup", word, "--file", ABS_KEY]);
+        assert_eq!(
+            parsed,
+            Cmd::Backup {
+                cmd,
+                file: ABS_KEY.to_owned()
+            }
+        );
+        assert!(needs_console(&parsed), "{word}");
+    }
+    for words in [
+        &["profile", "sensitive"][..],
+        &["profile", "sensitive", "set", "nope", "x"],
+        &["profile", "sensitive", "set", &prof],
+        &["profile", "sensitive", "set", &prof, "x", "--none"],
+        &["backup"],
+        &["backup", "create"],
+        &["backup", "create", ABS_KEY],
+        &["backup", "export", "--file", ABS_KEY],
+        // The passphrase is never an argument, a flag or an environment variable.
+        &[
+            "backup",
+            "create",
+            "--file",
+            ABS_KEY,
+            "--passphrase",
+            "correct horse battery",
+        ],
+        &["backup", "restore", "--file", ABS_KEY, "--yes"],
+    ] {
+        assert!(bad(words), "{words:?}");
+    }
+}
+
+/// A console that can hide what is typed.
+struct Secret {
+    terminal: bool,
+    secrets: VecDeque<&'static str>,
+    out: Vec<String>,
+    echoed_reads: usize,
+}
+
+impl Console for Secret {
+    fn stdin_is_terminal(&self) -> bool {
+        self.terminal
+    }
+    fn stdout_is_terminal(&self) -> bool {
+        self.terminal
+    }
+    fn print(&mut self, line: &str) {
+        self.out.push(line.to_owned());
+    }
+    fn read_line(&mut self, _prompt: &str) -> Option<Zeroizing<String>> {
+        self.echoed_reads += 1;
+        None
+    }
+    fn read_secret(&mut self, _prompt: &str) -> Option<Zeroizing<String>> {
+        self.secrets
+            .pop_front()
+            .map(|s| Zeroizing::new(s.to_owned()))
+    }
+}
+
+#[test]
+fn the_passphrase_is_read_masked_checked_and_never_printed() {
+    use crate::console::read_passphrase;
+    let mut c = Secret {
+        terminal: true,
+        secrets: ["correct horse battery", "short", ""].into(),
+        out: Vec::new(),
+        echoed_reads: 0,
+    };
+    let p = read_passphrase(&mut c, "암호:").unwrap();
+    assert_eq!(p.as_str(), "correct horse battery");
+    // Too short: refused, and the refusal doesn't print it.
+    assert_eq!(read_passphrase(&mut c, "암호:").unwrap_err(), Code::NotRun);
+    // End of input.
+    assert_eq!(read_passphrase(&mut c, "암호:").unwrap_err(), Code::NotRun);
+    assert_eq!(read_passphrase(&mut c, "암호:").unwrap_err(), Code::NotRun);
+    assert_eq!(c.echoed_reads, 0, "never read with an echo");
+    assert!(!c.out.join("\n").contains("correct horse") && !c.out.join("\n").contains("short"));
+    // Not at a terminal: nothing is read.
+    let mut piped = Secret {
+        terminal: false,
+        secrets: ["correct horse battery"].into(),
+        out: Vec::new(),
+        echoed_reads: 0,
+    };
+    assert_eq!(
+        read_passphrase(&mut piped, "암호:").unwrap_err(),
+        Code::Usage
+    );
+    assert_eq!(piped.secrets.len(), 1);
+    // A console that can't hide input reads no secret (the default), and never falls back to
+    // an echoed line.
+    let mut plain = Fake::new(true, &["correct horse battery"]);
+    assert_eq!(
+        read_passphrase(&mut plain, "암호:").unwrap_err(),
+        Code::NotRun
+    );
+    assert_eq!(plain.reads, 0);
 }

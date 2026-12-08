@@ -12,10 +12,12 @@ use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256, PublicKeyData, SigningKey};
 use time::OffsetDateTime;
 
 use super::test_keys::{
-    ENCRYPTED_ED25519, ENCRYPTED_ED25519_FINGERPRINT, ENCRYPTED_RSA, PLAIN_ED25519,
+    ENCRYPTED_ED25519, ENCRYPTED_ED25519_2, ENCRYPTED_ED25519_2_FINGERPRINT,
+    ENCRYPTED_ED25519_FINGERPRINT, ENCRYPTED_RSA, PLAIN_ED25519,
 };
 use super::*;
 use crate::{Bridge, BridgeConfig, BridgeHandle};
+use bridge_rooms::profile::profile_digest_with;
 
 /// A private folder below `AGETTALK_TEST_ROOT`, deleted at the end.
 pub(crate) fn scratch_dir() -> TestRoot {
@@ -668,8 +670,9 @@ async fn a_narrowing_update_stays_in_effect_after_an_unknown_write() {
     within(h.shutdown()).await;
 }
 
-/// A profile whose SSH key is not loaded is not used, enabled or not; and a key that a disabled
-/// profile names can't be removed.
+/// An enabled profile whose SSH key is not loaded is not used. A key that an enabled profile
+/// names can't be removed; once the profile is disabled it can (L4), and the disabled profile
+/// still loads after a restart without it.
 #[tokio::test]
 async fn dangling_key_ids_are_refused() {
     // At load.
@@ -713,10 +716,140 @@ async fn dangling_key_ids_are_refused() {
     };
     let create = ChangeRequest::ProfileCreate(ssh_input(Some(meta.key_id.clone())));
     let id = created(change(&h, create).await.unwrap());
-    change(&h, ChangeRequest::ProfileDisable(id)).await.unwrap();
+    {
+        let keys = h.rooms().lock().unwrap().ssh_keys();
+        assert!(keys[0].in_use);
+        assert_eq!(keys[0].profiles, vec![id.clone()], "the impact is shown");
+        assert_eq!(keys[0].active_sessions, 0);
+    }
     assert_eq!(
         change(&h, ChangeRequest::SshKeyRemove(meta.key_id.clone())).await,
         Err(ChangeError::KeyInUse)
+    );
+    change(&h, ChangeRequest::ProfileDisable(id.clone()))
+        .await
+        .unwrap();
+    change(&h, ChangeRequest::SshKeyRemove(meta.key_id.clone()))
+        .await
+        .unwrap();
+    let h = restart(&root, h).await;
+    assert!(h.rooms().lock().unwrap().records().ssh_keys.is_empty());
+    let enabled = h
+        .rooms()
+        .lock()
+        .unwrap()
+        .profiles()
+        .get(&id)
+        .expect("the disabled profile still loads")
+        .is_enabled();
+    assert!(!enabled);
+    within(h.shutdown()).await;
+}
+
+/// L4: a key is replaced under the same id (new file, new fingerprint): profiles keep naming it,
+/// the PC sees the new fingerprint, a key that another id already holds is refused, and a
+/// missing id is `NotFound`. After a restart the new file is what is stored.
+#[tokio::test]
+async fn a_key_is_replaced_under_the_same_id() {
+    let root = TestRoot::new();
+    let files = TestRoot::new();
+    let h = start(&root).await;
+    let write = |name: &str, text: &str| {
+        let path = files.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let done = change(
+        &h,
+        ChangeRequest::SshKeyImport {
+            name: "ops".into(),
+            path: write("ops", ENCRYPTED_ED25519),
+        },
+    )
+    .await
+    .unwrap();
+    let ChangeOutcome::SshKeyImported(meta) = done.outcome else {
+        panic!("{done:?}");
+    };
+    let create = ChangeRequest::ProfileCreate(ssh_input(Some(meta.key_id.clone())));
+    let id = created(change(&h, create).await.unwrap());
+    assert_eq!(
+        change(
+            &h,
+            ChangeRequest::SshKeyReplace {
+                key_id: "key-none".into(),
+                path: write("new", ENCRYPTED_ED25519_2),
+            },
+        )
+        .await,
+        Err(ChangeError::NotFound)
+    );
+    assert_eq!(
+        change(
+            &h,
+            ChangeRequest::SshKeyReplace {
+                key_id: meta.key_id.clone(),
+                path: write("plain", PLAIN_ED25519),
+            },
+        )
+        .await,
+        Err(ChangeError::KeyNotEncrypted)
+    );
+    let done = change(
+        &h,
+        ChangeRequest::SshKeyReplace {
+            key_id: meta.key_id.clone(),
+            path: write("new", ENCRYPTED_ED25519_2),
+        },
+    )
+    .await
+    .unwrap();
+    let ChangeOutcome::SshKeyImported(new) = done.outcome else {
+        panic!("{done:?}");
+    };
+    assert_eq!(new.key_id, meta.key_id);
+    assert_eq!(new.name, "ops");
+    assert_eq!(new.fingerprint, ENCRYPTED_ED25519_2_FINGERPRINT);
+    assert_eq!(new.profiles, vec![id.clone()]);
+    // The first key again, now as a second id: refused (one key, one id).
+    let done = change(
+        &h,
+        ChangeRequest::SshKeyImport {
+            name: "old".into(),
+            path: write("old", ENCRYPTED_ED25519),
+        },
+    )
+    .await
+    .unwrap();
+    let ChangeOutcome::SshKeyImported(other) = done.outcome else {
+        panic!("{done:?}");
+    };
+    assert_eq!(
+        change(
+            &h,
+            ChangeRequest::SshKeyReplace {
+                key_id: other.key_id.clone(),
+                path: write("dup", ENCRYPTED_ED25519_2),
+            },
+        )
+        .await,
+        Err(ChangeError::AlreadyExists)
+    );
+    let h = restart(&root, h).await;
+    let keys = records(&h).ssh_keys;
+    assert_eq!(
+        keys[&meta.key_id].fingerprint,
+        ENCRYPTED_ED25519_2_FINGERPRINT
+    );
+    assert_eq!(keys[&meta.key_id].blob, ENCRYPTED_ED25519_2.as_bytes());
+    assert!(
+        h.rooms()
+            .lock()
+            .unwrap()
+            .profiles()
+            .get(&id)
+            .unwrap()
+            .is_enabled()
     );
     within(h.shutdown()).await;
 }
@@ -973,4 +1106,233 @@ async fn the_lock_refuses_every_loosening_change() {
         .await
         .expect("disable");
     within(h.shutdown()).await;
+}
+
+/// L8: sensitive column patterns are stored with the profile (digest included), survive a
+/// restart, survive a profile update, and only DB profiles take them. Adding is a tightening
+/// (allowed during the lock); removing is not.
+#[tokio::test]
+async fn sensitive_columns_are_stored_and_only_adding_them_runs_during_the_lock() {
+    let root = TestRoot::new();
+    let h = start(&root).await;
+    let db = created(
+        change(
+            &h,
+            ChangeRequest::ProfileCreate(pg_input(DbChannelBinding::Required, true)),
+        )
+        .await
+        .unwrap(),
+    );
+    let ssh = created(
+        change(&h, ChangeRequest::ProfileCreate(ssh_input(None)))
+            .await
+            .unwrap(),
+    );
+    let set = |id: &str, p: &[&str]| {
+        ChangeRequest::ProfileSensitiveSet(id.into(), p.iter().map(|s| (*s).to_owned()).collect())
+    };
+    assert_eq!(
+        change(&h, set(&ssh, &["password"])).await,
+        Err(ChangeError::InvalidProfile)
+    );
+    assert_eq!(
+        change(&h, set(&db, &["Password"])).await,
+        Err(ChangeError::InvalidProfile),
+        "not canonical"
+    );
+    let digest_before = records(&h).profiles[&db].digest;
+    change(&h, set(&db, &["*token*", "password"]))
+        .await
+        .unwrap();
+    let r = records(&h).profiles[&db].clone();
+    assert_eq!(
+        r.sensitive_columns,
+        Some(vec!["*token*".to_owned(), "password".to_owned()])
+    );
+    assert_ne!(r.digest, digest_before);
+    let h = restart(&root, h).await;
+    assert_eq!(records(&h).profiles[&db], r, "loaded with the same digest");
+    // An update keeps them.
+    change(
+        &h,
+        ChangeRequest::ProfileUpdate(db.clone(), pg_input(DbChannelBinding::Required, true)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        records(&h).profiles[&db].sensitive_columns,
+        r.sensitive_columns
+    );
+    within(h.emergency_lock()).await.unwrap();
+    change(&h, set(&db, &["*token*", "password", "ssn"]))
+        .await
+        .expect("adding narrows");
+    assert_eq!(
+        change(&h, set(&db, &["ssn"])).await,
+        Err(ChangeError::Locked)
+    );
+    within(h.shutdown()).await;
+}
+
+/// L5: a backup made on one Bridge restores on a new one (a forward commit that survives a
+/// restart), only adds, refuses a changed file, other content under the same ID and the
+/// emergency lock, and never holds anything in clear.
+#[tokio::test]
+async fn a_backup_restores_on_a_new_bridge_and_only_adds() {
+    use super::backup::{self, BackupFailure};
+    use bridge_storage::backup::Zeroizing;
+    let pass = || Zeroizing::new("correct horse battery staple".to_owned());
+    let files = TestRoot::new();
+    let a_root = TestRoot::new();
+    let a = start(&a_root).await;
+    let key_file = files.path().join("ops");
+    std::fs::write(&key_file, ENCRYPTED_ED25519).unwrap();
+    let ChangeOutcome::SshKeyImported(meta) = change(
+        &a,
+        ChangeRequest::SshKeyImport {
+            name: "ops".into(),
+            path: key_file,
+        },
+    )
+    .await
+    .unwrap()
+    .outcome
+    else {
+        panic!()
+    };
+    let ssh = created(
+        change(
+            &a,
+            ChangeRequest::ProfileCreate(ssh_input(Some(meta.key_id.clone()))),
+        )
+        .await
+        .unwrap(),
+    );
+    let db = created(
+        change(
+            &a,
+            ChangeRequest::ProfileCreate(pg_input(DbChannelBinding::Required, true)),
+        )
+        .await
+        .unwrap(),
+    );
+    change(
+        &a,
+        ChangeRequest::ProfileSensitiveSet(db.clone(), vec!["password".into()]),
+    )
+    .await
+    .unwrap();
+    let off = created(
+        change(&a, ChangeRequest::ProfileCreate(ssh_input(None)))
+            .await
+            .unwrap(),
+    );
+    change(&a, ChangeRequest::ProfileDisable(off.clone()))
+        .await
+        .unwrap();
+    let path = files.path().join("config.agtbak");
+    assert_eq!(
+        within(backup::create(
+            &a,
+            path.clone(),
+            Zeroizing::new("short".into())
+        ))
+        .await,
+        Err(BackupFailure::File(
+            bridge_storage::backup::BackupError::WeakPassphrase
+        ))
+    );
+    let made = within(backup::create(&a, path.clone(), pass()))
+        .await
+        .unwrap();
+    assert_eq!(made.ssh_keys.len(), 1);
+    let mut ids: Vec<&str> = made.profiles.iter().map(|p| p.0.as_str()).collect();
+    ids.sort_unstable();
+    let mut want = vec![ssh.as_str(), db.as_str()];
+    want.sort_unstable();
+    assert_eq!(ids, want, "enabled profiles only");
+    let bytes = std::fs::read(&path).unwrap();
+    for marker in [&b"db.example"[..], b"pc.example", b"OPENSSH", b"password"] {
+        assert!(!bytes.windows(marker.len()).any(|w| w == marker));
+    }
+    assert!(
+        within(backup::create(&a, path.clone(), pass()))
+            .await
+            .is_err(),
+        "never over an existing file"
+    );
+    let shown = within(backup::inspect(path.clone(), pass())).await.unwrap();
+    assert_eq!(shown, made);
+    assert!(matches!(
+        within(backup::inspect(
+            path.clone(),
+            Zeroizing::new("wrong passphrase!!".into())
+        ))
+        .await,
+        Err(BackupFailure::File(
+            bridge_storage::backup::BackupError::Decrypt
+        ))
+    ));
+    let a_records = records(&a);
+    within(a.shutdown()).await;
+
+    let b_root = TestRoot::new();
+    let b = start(&b_root).await;
+    assert_eq!(
+        within(backup::restore(&b, path.clone(), pass(), [0; 32])).await,
+        Err(BackupFailure::DigestMismatch)
+    );
+    {
+        let c_root = TestRoot::new();
+        let c = start(&c_root).await;
+        within(c.emergency_lock()).await.unwrap();
+        assert_eq!(
+            within(backup::restore(&c, path.clone(), pass(), shown.file_digest)).await,
+            Err(BackupFailure::Change(ChangeError::Locked))
+        );
+        assert!(records(&c).profiles.is_empty());
+        within(c.shutdown()).await;
+    }
+    let done = within(backup::restore(&b, path.clone(), pass(), shown.file_digest))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.outcome,
+        ChangeOutcome::BackupRestored {
+            profiles: 2,
+            ssh_keys: 1,
+            skipped: 0
+        }
+    );
+    let b = restart(&b_root, b).await;
+    let got = records(&b);
+    for id in [&ssh, &db] {
+        assert_eq!(got.profiles[id], a_records.profiles[id], "{id}");
+    }
+    assert!(!got.profiles.contains_key(&off));
+    assert_eq!(got.ssh_keys[&meta.key_id], a_records.ssh_keys[&meta.key_id]);
+    assert!(got.host_keys.is_empty(), "host keys are approved again");
+    // Again: everything is here already.
+    let done = within(backup::restore(&b, path.clone(), pass(), shown.file_digest))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.outcome,
+        ChangeOutcome::BackupRestored {
+            profiles: 0,
+            ssh_keys: 0,
+            skipped: 3
+        }
+    );
+    // Other content under a restored ID refuses the whole restore.
+    change(&b, ChangeRequest::ProfileSensitiveSet(db.clone(), vec![]))
+        .await
+        .unwrap();
+    let before = records(&b);
+    assert_eq!(
+        within(backup::restore(&b, path.clone(), pass(), shown.file_digest)).await,
+        Err(BackupFailure::Change(ChangeError::AlreadyExists))
+    );
+    assert_eq!(records(&b), before);
+    within(b.shutdown()).await;
 }

@@ -100,6 +100,18 @@ tokio-postgres = { version = "=0.7.18", default-features = false }
 # [patch.crates-io] below): caller-supplied stream only (no dialling, no redirects, no tnsnames),
 # TLS 1.3 with our rustls config (ring), 12C verifier only, password dropped after authentication.
 oracledb = { version = "=26.0.0-beta.6", default-features = false }
+# Schedule time math (bridge-rooms schedule.rs only, owner approval 2026-12-08, design
+# ai-talk-orchestration.md section 11.2). Bundled tz database only (`tzdb-bundle-always`): no
+# system zoneinfo lookup, no system time zone detection, so results do not depend on the host's
+# tz files. The bundled data changes with jiff-tzdb updates; schedule.rs records a version marker.
+jiff = { version = "=1.1.0", default-features = false, features = ["std", "tzdb-bundle-always"] }
+# Already in the tree through jiff (same crate, pinned to the locked version): named directly only
+# so schedule.rs can read `jiff_tzdb::VERSION` and hash the bundled data for its tzdb marker
+# (a database change then needs a re-approval). No new code is downloaded.
+jiff-tzdb = { version = "=1.0.0", default-features = false }
+# Codex config.toml edits that keep comments and layout (bridge-rooms mcp_reg only, owner approval
+# 2026-12-08). Parse and display only: no serde, no debug output.
+toml_edit = { version = "=0.25.21", default-features = false, features = ["parse", "display"] }
 
 # Same code as the published crate; only build.rs differs: on Windows, SQLCipher is compiled with
 # its own libtomcrypt provider instead of OpenSSL. NOTE: `cargo audit` does not check path crates

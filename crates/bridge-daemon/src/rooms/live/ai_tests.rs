@@ -143,6 +143,8 @@ struct Fake {
     #[allow(clippy::type_complexity)]
     on_audit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     mismatches: Mutex<Vec<(String, String, Vec<ReapprovalReason>)>>,
+    /// The AI talk group's store (`group` tests); `None`: the group is not wired.
+    talk: Mutex<Option<Arc<group::FakeTalk>>>,
 }
 
 impl Fake {
@@ -227,6 +229,14 @@ impl Backend for FakeBackend {
                 .unwrap()
                 .push((profile_id, room_id, reasons));
         })
+    }
+    fn talk_store(&self) -> Option<Arc<dyn crate::rooms::talk::TalkStore>> {
+        self.fake
+            .talk
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|t| t as Arc<dyn crate::rooms::talk::TalkStore>)
     }
 }
 
@@ -1905,6 +1915,349 @@ async fn history_pages_are_bounded_and_need_view() {
     assert!(r.log.reads.lock().unwrap().1 <= 4);
 }
 
+/// The answer to `history.clear` (H3).
+async fn clear(r: &Rig, rec: &DeviceRecord, room: &str, envelope: Option<&str>) -> ServerEvent {
+    let payload = json!({"roomId": room});
+    let raw = serde_json::to_vec(&json!({"type": "history.clear", "payload": payload})).unwrap();
+    let req: bridge_protocol::messages::HistoryClear = serde_json::from_value(payload).unwrap();
+    match r.live.ai_history_clear(rec, &raw, req, envelope, "c-clear") {
+        Err(ev) => *ev,
+        Ok(mut s) => tokio::time::timeout(T, s.events.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    }
+}
+
+/// H3: `history.clear` needs `room.write` and ACL `connect`, is refused while the process runs,
+/// deletes the room's events (a failure keeps them: `history.unavailable`), and records
+/// `room.history_cleared` and the room's state (its generation kept for a restart), sent to the
+/// viewers with a sequence. Nothing is written to the CLI again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_clears_a_rooms_history_only_when_it_does_not_run() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let id = send(&r, A, &room, "hello", "c-1").payload["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    next(&mut rx, delivered(&id, "sent")).await;
+    // Running: refused, nothing deleted.
+    let before = r.log.events().len();
+    let ev = clear(&r, &owner(A), &room, None).await;
+    assert_eq!(code(&ev), "command.illegal_state");
+    assert_eq!(r.log.events().len(), before);
+    cmd(
+        &r,
+        &owner(A),
+        "room.stop",
+        json!({"roomId": room}),
+        None,
+        "c-2",
+    );
+    next(&mut rx, phase_is("ended")).await;
+    until(|| {
+        r.log
+            .events()
+            .iter()
+            .any(|e| e.room_id == room && e.kind == "session.ended")
+    })
+    .await;
+    // Permissions and room checks.
+    let ev = clear(&r, &device(A, &[perm::ROOM_READ]), &room, None).await;
+    assert_eq!(code(&ev), "perm.denied");
+    let ev = clear(&r, &owner(B), &room, None).await;
+    assert_eq!(code(&ev), "perm.denied");
+    let ev = clear(&r, &owner(A), "room-none", None).await;
+    assert_eq!(code(&ev), "perm.denied");
+    let ev = clear(&r, &owner(A), &room, Some("room-x")).await;
+    assert_eq!(code(&ev), "proto.invalid");
+    // A failed deletion keeps everything.
+    r.log.fail_clear.store(true, Ordering::SeqCst);
+    let kept = r.log.events().len();
+    let ev = clear(&r, &owner(A), &room, None).await;
+    assert_eq!(code(&ev), "history.unavailable");
+    assert_eq!(r.log.events().len(), kept);
+    r.log.fail_clear.store(false, Ordering::SeqCst);
+    // Cleared: only the marker and the state are left, in that order.
+    let ev = clear(&r, &owner(A), &room, None).await;
+    assert_eq!(ev.kind, "history.clear.result", "{:?}", ev.payload);
+    assert_eq!(ev.payload["roomId"], room.as_str());
+    let marker = next(&mut rx, |e| e.kind == "room.history_cleared").await;
+    assert!(marker.sequence.is_some());
+    let state = next(&mut rx, phase_is("ended")).await;
+    assert!(state.sequence > marker.sequence);
+    until(|| r.log.events().iter().filter(|e| e.room_id == room).count() == 2).await;
+    let left: Vec<_> = r
+        .log
+        .events()
+        .into_iter()
+        .filter(|e| e.room_id == room)
+        .collect();
+    assert_eq!(left[0].kind, "room.history_cleared");
+    assert_eq!(left[1].kind, "room.state");
+    let body: Value = serde_json::from_slice(&left[1].body).unwrap();
+    assert_eq!(body["p"]["generation"], 1);
+    assert_eq!(body["p"]["phase"], "ended");
+    // The message is gone from the history and was written once only.
+    assert!(!left.iter().any(|e| e.kind == "message.user"));
+    assert_eq!(r.launch.last().written().len(), 1);
+    // Review B2: a restart counts the generation on from the stored state.
+    drop((_ga, rx));
+    let r2 = reopen(&r).await;
+    assert_eq!(r2.ai().rooms.get(&room).unwrap().generation(), 1);
+}
+
+/// Like [`active`], for another room of A (its own request ids).
+async fn active_again(r: &Rig, rx: &mut mpsc::Receiver<ServerEvent>, tag: &str) -> String {
+    let ev = create(
+        r,
+        &owner(A),
+        json!({"profileId": r.profile, "name": "ai"}),
+        &format!("c-create-{tag}"),
+    );
+    assert_eq!(ev.kind, "room.state", "{:?}", ev.payload);
+    let room = ev.payload["roomId"].as_str().unwrap().to_owned();
+    next(rx, |e| {
+        phase_is("awaiting_ready")(e) && e.payload["roomId"] == room.as_str()
+    })
+    .await;
+    let ok = cmd(
+        r,
+        &owner(A),
+        "room.ready",
+        ready_p(r, &room, 1),
+        None,
+        &format!("c-ready-{tag}"),
+    );
+    assert_eq!(ok.kind, "room.state", "{:?}", ok.payload);
+    next(rx, |e| {
+        phase_is("active")(e) && e.payload["roomId"] == room.as_str()
+    })
+    .await;
+    room
+}
+
+/// Stop `room` and wait until its end is stored.
+async fn stopped(r: &Rig, rx: &mut mpsc::Receiver<ServerEvent>, room: &str, crid: &str) {
+    let ends = || {
+        r.log
+            .events()
+            .iter()
+            .filter(|e| e.room_id == room && e.kind == "session.ended")
+            .count()
+    };
+    let before = ends();
+    cmd(
+        r,
+        &owner(A),
+        "room.stop",
+        json!({"roomId": room}),
+        None,
+        crid,
+    );
+    next(rx, |e| phase_is("ended")(e) && e.payload["roomId"] == room).await;
+    until(|| ends() > before).await;
+}
+
+fn start(r: &Rig, room: &str, crid: &str) {
+    let ev = cmd(
+        r,
+        &owner(A),
+        "room.start",
+        json!({"roomId": room, "resume": false}),
+        None,
+        crid,
+    );
+    assert_eq!(ev.kind, "room.state", "{:?}", ev.payload);
+}
+
+/// Review B3: the process may start between the request's check and the deletion. The sequencer
+/// checks again in queue order: a room that runs by then is refused (`command.illegal_state`)
+/// and loses nothing; a start after that check queues its events after the clear, so they are
+/// kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_room_started_after_the_clear_was_checked_is_not_cleared() {
+    let r = rig().await;
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let x = mid(&send(&r, A, &room, "x", "c-1"));
+    next(&mut rx, delivered(&x, "sent")).await;
+    stopped(&r, &mut rx, &room, "c-2").await;
+    let other = active_again(&r, &mut rx, "2").await;
+    let of_room = |r: &Rig| -> Vec<u64> {
+        r.log
+            .events()
+            .iter()
+            .filter(|e| e.room_id == room)
+            .map(|e| e.seq)
+            .collect()
+    };
+    let kept = of_room(&r);
+    // (1) The sequencer is busy with another room's commit; the clear is checked (the room has
+    // ended) and queued behind it; then the room starts.
+    r.log.hold.store(true, Ordering::SeqCst);
+    let busy = r.log.appends_started.load(Ordering::SeqCst);
+    mid(&send(&r, A, &other, "y", "c-3"));
+    until(|| r.log.appends_started.load(Ordering::SeqCst) > busy).await;
+    let payload = json!({"roomId": room});
+    let raw = serde_json::to_vec(&json!({"type": "history.clear", "payload": payload})).unwrap();
+    let req: bridge_protocol::messages::HistoryClear =
+        serde_json::from_value(payload.clone()).unwrap();
+    let mut answer = r
+        .live
+        .ai_history_clear(&owner(A), &raw, req, None, "c-clear-1")
+        .expect("checked: the room has ended");
+    start(&r, &room, "c-4");
+    let h = r.ai().rooms.get(&room).unwrap();
+    assert!(h.phase().is_running());
+    r.log.release_hold();
+    let ev = tokio::time::timeout(T, answer.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(code(&ev), "command.illegal_state");
+    let now = of_room(&r);
+    assert!(now.starts_with(&kept), "nothing deleted: {kept:?} {now:?}");
+    assert_eq!(r.log.clears_started.load(Ordering::SeqCst), 0);
+    // (2) Ended again; the clear is under way (checked, its commit held) when the room starts:
+    // what the start records comes after the clear and stays.
+    let ready = cmd(
+        &r,
+        &owner(A),
+        "room.ready",
+        ready_p(&r, &room, 2),
+        None,
+        "c-5",
+    );
+    assert_eq!(ready.kind, "room.state", "{:?}", ready.payload);
+    stopped(&r, &mut rx, &room, "c-6").await;
+    r.log.hold.store(true, Ordering::SeqCst);
+    let req: bridge_protocol::messages::HistoryClear = serde_json::from_value(payload).unwrap();
+    let mut answer = r
+        .live
+        .ai_history_clear(&owner(A), &raw, req, None, "c-clear-2")
+        .expect("checked: the room has ended");
+    until(|| r.log.clears_started.load(Ordering::SeqCst) == 1).await;
+    start(&r, &room, "c-7");
+    r.log.release_hold();
+    let ev = tokio::time::timeout(T, answer.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev.kind, "history.clear.result", "{:?}", ev.payload);
+    next(&mut rx, |e| {
+        e.kind == "room.state"
+            && e.payload["roomId"] == room.as_str()
+            && e.payload["generation"] == 3
+    })
+    .await;
+    until(|| {
+        r.log.events().iter().any(|e| {
+            e.room_id == room
+                && e.kind == "room.state"
+                && serde_json::from_slice::<Value>(&e.body).unwrap()["p"]["generation"] == 3
+        })
+    })
+    .await;
+    let left: Vec<_> = r
+        .log
+        .events()
+        .into_iter()
+        .filter(|e| e.room_id == room)
+        .collect();
+    assert_eq!(left[0].kind, "room.history_cleared", "{left:?}");
+    assert_eq!(left[1].kind, "room.state");
+    let gen_of = |e: &bridge_storage::history::HistoryEvent| {
+        serde_json::from_slice::<Value>(&e.body).unwrap()["p"]["generation"].clone()
+    };
+    assert_eq!(gen_of(&left[1]), 2, "the state at the clear");
+    assert!(
+        left[2..].iter().any(|e| gen_of(e) == 3),
+        "the start's events are kept"
+    );
+    assert!(!left.iter().any(|e| e.kind == "message.user"));
+}
+
+/// Review B2: over a real `history.db`, a clear that fails after its deletion was written but
+/// before its commit leaves every event (and so the generation) as it was and uses no sequence;
+/// one that works leaves exactly the marker and the room's state (its generation), in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_clear_over_a_real_history_keeps_events_and_generation() {
+    use bridge_storage::history::{
+        History, HistoryFault, HistoryFaultHook, HistoryKey, HistoryOptions,
+    };
+    let root = bridge_storage::test_support::TestRoot::new();
+    let failing = Arc::new(AtomicBool::new(false));
+    let f = failing.clone();
+    let hook: HistoryFaultHook = Arc::new(move |p| {
+        if p == HistoryFault::BeforeCommit && f.load(Ordering::SeqCst) {
+            Err(std::io::Error::other("injected"))
+        } else {
+            Ok(())
+        }
+    });
+    let mut o = HistoryOptions::new(root.data(), HistoryKey::for_tests(6), None);
+    o.fault_hook = Some(hook);
+    let (history, _) = History::open_with(o).await.unwrap();
+    let r = rig_on(ExecClass::Cli, Some(Arc::new(history.clone()))).await;
+    quick(&r, |_| {});
+    let (_ga, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let x = mid(&send(&r, A, &room, "x", "c-1"));
+    next(&mut rx, delivered(&x, "sent")).await;
+    cmd(
+        &r,
+        &owner(A),
+        "room.stop",
+        json!({"roomId": room}),
+        None,
+        "c-2",
+    );
+    next(&mut rx, phase_is("ended")).await;
+    async fn stored(h: &History, room: &str) -> Vec<(u64, String)> {
+        h.page(room, None, 100)
+            .await
+            .unwrap()
+            .events
+            .into_iter()
+            .map(|e| (e.seq, e.kind))
+            .collect()
+    }
+    tokio::time::timeout(T, async {
+        while !stored(&history, &room)
+            .await
+            .iter()
+            .any(|(_, k)| k == "session.ended")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let before = stored(&history, &room).await;
+    let last = history.progress().unwrap().seq;
+    failing.store(true, Ordering::SeqCst);
+    let ev = clear(&r, &owner(A), &room, None).await;
+    assert_eq!(code(&ev), "history.unavailable");
+    assert_eq!(stored(&history, &room).await, before, "nothing deleted");
+    assert_eq!(history.progress().unwrap().seq, last, "no sequence used");
+    failing.store(false, Ordering::SeqCst);
+    // A probe finds the history writable again and unlocks the room.
+    let h = r.ai().rooms.get(&room).unwrap();
+    until(|| !h.history_blocked()).await;
+    let ev = clear(&r, &owner(A), &room, None).await;
+    assert_eq!(ev.kind, "history.clear.result", "{:?}", ev.payload);
+    let left = history.page(&room, None, 100).await.unwrap().events;
+    let kinds: Vec<&str> = left.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, ["room.history_cleared", "room.state"]);
+    assert_eq!(left[1].seq, left[0].seq + 1, "one commit, in order");
+    let state: Value = serde_json::from_slice(&left[1].body).unwrap();
+    assert_eq!(state["p"]["generation"], 1);
+    assert_eq!(state["p"]["phase"], "ended");
+}
+
 /// S7 (S6a note 3): a WebSocket that takes nothing is told `sync.gap` for the events it lost,
 /// once it takes events again (here: the ticker's flush).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3058,6 +3411,7 @@ async fn a_secret_is_in_no_byte_of_a_real_history() {
 // ---------------------------------------------------------------- one real bridge, real child
 
 mod approve;
+mod group;
 mod profiles;
 
 #[cfg(windows)]

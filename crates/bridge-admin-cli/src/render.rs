@@ -446,6 +446,10 @@ pub fn status(last: Option<&LastState>, now: Instant) -> Vec<String> {
         or_unknown(&vm.server.addr),
         or_unknown(&vm.server.fingerprint)
     ));
+    // SEC-KEY-02: the certificate's days left; it says when to renew.
+    if let Some(cert) = &vm.server.cert {
+        lines.push(text::server_cert_line(cert));
+    }
     lines
 }
 
@@ -490,10 +494,11 @@ pub fn device(d: &Device) -> Vec<String> {
             text::device_name(d.name.as_ref().map(|n| n.as_str()))
         ),
         format!(
-            "  {} · {} · {}",
+            "  {} · {} · {} · {}",
             text::platform_label(&d.platform),
             text::times(d),
-            text::connections(d)
+            text::connections(d),
+            text::last_seen(d)
         ),
         format!(
             "  {}",
