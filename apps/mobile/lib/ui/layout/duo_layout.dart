@@ -1,0 +1,432 @@
+/// 앱 루트 레이아웃: iPhone Duo·폴더블·컷아웃을 한 곳에서 처리한다 (화면마다 따로 처리하지 않는다).
+///
+/// 외부 패키지는 이 파일에서만 쓴다(교체·제거가 쉽게):
+/// - `duo_rail_kit` 0.2.1 (MIT): 사이드바를 iOS 가 정한 가장자리에 두고([RailLayout]), 상태 표시줄
+///   영역을 피하는 안전영역([SideStatusBarInsets]). iOS 외 플랫폼에서는 네이티브 호출 없이 폭 규칙만
+///   쓴다.
+/// - `duo_kit` 0.2.0 (Apache-2.0): iOS 에서 접힘(힌지)을 MediaQuery 로 알려 주고([FoldBridge]),
+///   접힘 양쪽에 두 영역을 놓는다([FoldSplitView]). Android 폴더블은 Flutter 가 이미 알려 준다.
+///
+/// 구성(바깥→안):
+/// 1. 컷아웃 inset(iOS 외): 가장자리에 붙은 컷아웃·시스템 padding 만큼 좌우를 들인다. iOS 는
+///    duo_rail_kit 이 상태 영역을 처리하므로 여기서 또 들이지 않는다(이중 inset 방지).
+/// 2. 사이드바 + 본문: 사이드바가 필요하면(iOS 시스템 가장자리, 또는 폭 600dp 이상) 한쪽에 사이드바,
+///    나머지가 본문. 본문에서는 그 가장자리 padding 을 뺀다.
+/// 3. 본문: 접힘이 있거나 넓으면 첫 영역(Navigator: 방 목록)과 둘째 영역(고른 방), 아니면 첫 영역만.
+library;
+
+import 'dart:math' as math;
+import 'dart:ui' show DisplayFeature, DisplayFeatureType;
+
+import 'package:duo_kit/duo_kit.dart';
+import 'package:duo_rail_kit/duo_rail_kit.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+
+import '../../session/room_repository.dart';
+import '../screens/ai_room_screen.dart';
+import '../screens/room_screen.dart';
+import '../theme.dart';
+import '../widgets/app_rail.dart';
+import '../widgets/ui_kit.dart';
+
+/// 이 폭(dp) 이상이면 사이드바와 두 영역을 쓴다.
+const double kWideBreakpoint = 600;
+
+/// 사이드바 폭(시스템 가장자리가 아닐 때).
+const double kRailWidth = 76;
+
+/// 앱 전체를 감싼다(MaterialApp 바깥). iOS 에서만 접힘 정보를 MediaQuery 로 올린다.
+class DuoBridgeHost extends StatelessWidget {
+  const DuoBridgeHost({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) =>
+      defaultTargetPlatform == TargetPlatform.iOS ? FoldBridge(child: child) : child;
+}
+
+/// 가장자리에 붙은 컷아웃이 차지하는 inset (위 우선, 아래, 왼쪽, 오른쪽 순으로 한 변만 정한다).
+EdgeInsets cutoutInsets(Size size, List<DisplayFeature> features) {
+  var l = 0.0, t = 0.0, r = 0.0, b = 0.0;
+  const eps = 0.5;
+  for (final f in features) {
+    if (f.type != DisplayFeatureType.cutout) continue;
+    final rect = f.bounds;
+    if (rect.top <= eps) {
+      t = math.max(t, rect.bottom);
+    } else if (rect.bottom >= size.height - eps) {
+      b = math.max(b, size.height - rect.top);
+    } else if (rect.left <= eps) {
+      l = math.max(l, rect.right);
+    } else if (rect.right >= size.width - eps) {
+      r = math.max(r, size.width - rect.left);
+    }
+  }
+  return EdgeInsets.fromLTRB(l, t, r, b);
+}
+
+/// 사이드바에 놓일 동작들. 지금 맨 위 화면이 [RailRegistration] 으로 채운다.
+class RailController extends ChangeNotifier {
+  bool _disposed = false;
+  List<RailAction> _actions = const [];
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+  List<RailAction> get actions => _actions;
+
+  /// 같은 동작이면(식별자·활성 여부) 다시 그리지 않는다.
+  void set(List<RailAction> next) {
+    if (_disposed) return;
+    bool same() {
+      if (next.length != _actions.length) return false;
+      for (var i = 0; i < next.length; i++) {
+        final a = next[i], b = _actions[i];
+        if (a.id != b.id || (a.onPressed == null) != (b.onPressed == null) || a.label != b.label) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    if (same()) {
+      _actions = next; // 콜백만 최신으로.
+      return;
+    }
+    _actions = next;
+    notifyListeners();
+  }
+
+  void clear(List<RailAction> mine) {
+    if (_disposed) return;
+    // 다른 화면이 이미 덮어썼으면 건드리지 않는다.
+    if (!identical(_actions, mine)) return;
+    _actions = const [];
+    notifyListeners();
+  }
+}
+
+/// 둘째 영역에 열린 방. [ai] 면 AI CLI 방 화면, 아니면 SSH·DB 방 화면.
+class PaneSelection {
+  const PaneSelection(this.repo, this.roomId, {this.ai = false});
+  final RoomRepository repo;
+  final String roomId;
+  final bool ai;
+}
+
+class PaneController extends ChangeNotifier {
+  bool _disposed = false;
+  PaneSelection? _selected;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+
+  PaneSelection? get selected => _selected;
+
+  void select(RoomRepository repo, String roomId, {bool ai = false}) {
+    if (_disposed) return;
+    final cur = _selected;
+    if (cur != null && identical(cur.repo, repo) && cur.roomId == roomId && cur.ai == ai) return;
+    _selected = PaneSelection(repo, roomId, ai: ai);
+    notifyListeners();
+  }
+
+  void clear() {
+    if (_disposed || _selected == null) return;
+    _selected = null;
+    notifyListeners();
+  }
+}
+
+/// 화면이 알아야 할 배치 정보.
+class AppLayoutScope extends InheritedWidget {
+  const AppLayoutScope({
+    super.key,
+    required this.hasRail,
+    required this.twoPane,
+    required this.panes,
+    required this.rail,
+    required super.child,
+  });
+
+  /// 사이드바 자리가 있다(주 동작은 사이드바에 둔다, 플로팅 버튼 없음).
+  final bool hasRail;
+
+  /// 둘째 영역이 있다(방을 둘째 영역에 연다).
+  final bool twoPane;
+  final PaneController panes;
+  final RailController rail;
+
+  static AppLayoutScope? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<AppLayoutScope>();
+
+  @override
+  bool updateShouldNotify(AppLayoutScope old) =>
+      hasRail != old.hasRail || twoPane != old.twoPane || panes != old.panes || rail != old.rail;
+}
+
+/// MaterialApp.builder 안에서 쓴다: `PrivacyGuard(child: DuoLayout(child: child))`.
+class DuoLayout extends StatelessWidget {
+  const DuoLayout({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    // duo_rail_kit 문서대로: VerticalBarEdge 바깥, SideStatusBarInsets 안쪽. 항상 마운트해 둔다.
+    return VerticalBarEdge(
+      child: SideStatusBarInsets(child: _CutoutInset(child: _Shell(child: child))),
+    );
+  }
+}
+
+/// iOS 외: 컷아웃·시스템 padding 을 좌우 Padding 으로 한 번만 반영하고 MediaQuery 에서는 뺀다.
+class _CutoutInset extends StatelessWidget {
+  const _CutoutInset({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    // iOS 는 duo_rail_kit 이 처리한다(이중 inset 방지).
+    final cut = defaultTargetPlatform == TargetPlatform.iOS
+        ? EdgeInsets.zero
+        : cutoutInsets(mq.size, mq.displayFeatures);
+    final left = math.max(mq.padding.left, cut.left);
+    final right = math.max(mq.padding.right, cut.right);
+    final top = math.max(mq.padding.top, cut.top);
+    final bottom = math.max(mq.padding.bottom, cut.bottom);
+    final iOS = defaultTargetPlatform == TargetPlatform.iOS;
+    // 구조를 바꾸지 않는다(상태 보존): 항상 Padding + MediaQuery.
+    final data = iOS
+        ? mq
+        : mq.copyWith(
+            size: Size(math.max(0, mq.size.width - left - right), mq.size.height),
+            padding: EdgeInsets.fromLTRB(0, top, 0, bottom),
+            viewPadding: EdgeInsets.fromLTRB(
+              0,
+              math.max(mq.viewPadding.top, top),
+              0,
+              math.max(mq.viewPadding.bottom, bottom),
+            ),
+          );
+    return Padding(
+      key: const ValueKey('cutout-inset'),
+      padding: iOS ? EdgeInsets.zero : EdgeInsets.fromLTRB(left, 0, right, 0),
+      child: MediaQuery(data: data, child: child),
+    );
+  }
+}
+
+class _Shell extends StatefulWidget {
+  const _Shell({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_Shell> createState() => _ShellState();
+}
+
+class _ShellState extends State<_Shell> {
+  final _panes = PaneController();
+  final _rail = RailController();
+  // 사이드바·두 영역이 생기고 사라져도 Navigator 상태를 보존한다.
+  final _navKey = GlobalKey(debugLabel: 'app-navigator');
+
+  @override
+  void dispose() {
+    _panes.dispose();
+    _rail.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final data = MediaQuery.of(context);
+    final layout = RailLayout.of(
+      context,
+      showsRailByWidth: (w) => w >= kWideBreakpoint,
+      railWidth: kRailWidth,
+    );
+    final division = FoldGeometry.of(context).division;
+    final twoPane = division != null || data.size.width >= kWideBreakpoint;
+    final hasRail = layout.placement != null;
+
+    final nav = KeyedSubtree(key: _navKey, child: widget.child);
+    final body = FoldSplitView(
+      first: _PaneSize(child: nav),
+      second: _PaneSize(child: _DetailPane(panes: _panes, vertical: division?.axis == Axis.horizontal)),
+      unfoldedBuilder: (context, first, second) {
+        if (!twoPane) return first;
+        final w = math.max(0.0, MediaQuery.sizeOf(context).width);
+        final left = w >= kWideBreakpoint * 1.4 ? (w * 0.38).clamp(340.0, 440.0) : (w * 0.5);
+        return Row(
+          children: [
+            SizedBox(width: left, child: first),
+            VerticalDivider(width: 1, thickness: 1, color: AppPalette.of(context).border),
+            Expanded(child: second),
+          ],
+        );
+      },
+    );
+
+    // 사이드바 칸은 동작이 있거나 시스템이 가장자리를 정했을 때만 차지한다(구조는 그대로).
+    final inner = AppLayoutScope(
+      hasRail: hasRail,
+      twoPane: twoPane,
+      panes: _panes,
+      rail: _rail,
+      child: ListenableBuilder(
+        listenable: _rail,
+        builder: (context, _) {
+          final showRail = hasRail && (layout.followsSystemBar || _rail.actions.isNotEmpty);
+          final edge = showRail ? layout.edge : null;
+          final content = MediaQuery(
+            data: edge == null ? data : layout.removeRailEdge(data),
+            child: body,
+          );
+          return RailSideRow(
+            railEdge: edge,
+            rail: SizedBox(
+              width: showRail ? layout.occupiedWidth : 0,
+              child: MediaQuery(
+                data: data.copyWith(padding: layout.centredSafeArea),
+                child: showRail
+                    ? AppRail(
+                        actions: _rail.actions,
+                        borderOnRight: layout.edge == HorizontalEdge.left,
+                        alignBottom: layout.followsSystemBar,
+                      )
+                    : const SizedBox.shrink(),
+              ),
+            ),
+            // Navigator 옆의 왼쪽 레일이 접근성 트리에서 빠지지 않게 한다(duo_rail_kit 안내).
+            content: Semantics(container: true, child: content),
+          );
+        },
+      ),
+    );
+    return inner;
+  }
+}
+
+/// README(duo_kit): 영역은 창 크기를 MediaQuery 에 그대로 가지므로 제약 크기로 맞춘다.
+class _PaneSize extends StatelessWidget {
+  const _PaneSize({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, c) => MediaQuery(
+      data: MediaQuery.of(context).copyWith(size: c.biggest),
+      child: child,
+    ),
+  );
+}
+
+/// 둘째 영역: 고른 방(자체 Navigator: 시트·대화상자가 이 영역 안에 뜬다) 또는 빈 상태.
+class _DetailPane extends StatelessWidget {
+  const _DetailPane({required this.panes, required this.vertical});
+
+  final PaneController panes;
+  final bool vertical;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: panes,
+      builder: (context, _) {
+        final sel = panes.selected;
+        if (sel == null) {
+          return ColoredBox(
+            key: const ValueKey('detail-empty'),
+            color: AppPalette.of(context).bg,
+            child: EmptyState(
+              title: '방을 선택하세요',
+              highlight: const ['방'],
+              message: vertical
+                  ? '위쪽 목록에서 방을 고르면 대화가 여기에 열립니다.'
+                  : '왼쪽 목록에서 방을 고르면 대화가 여기에 열립니다.',
+            ),
+          );
+        }
+        // Hero 컨트롤러는 Navigator 하나만 쓸 수 있다(앱의 Navigator 가 이미 쓴다).
+        return HeroControllerScope.none(
+          child: Navigator(
+            key: ValueKey('detail-${sel.ai ? 'ai' : 'room'}-${sel.repo.bridgeId}-${sel.roomId}'),
+            onGenerateRoute: (_) => MaterialPageRoute<void>(
+              builder: (_) => sel.ai
+                  ? AiRoomScreen(repo: sel.repo, roomId: sel.roomId)
+                  : RoomScreen(repo: sel.repo, roomId: sel.roomId),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// 화면이 사이드바에 놓을 동작을 등록한다. 이 화면이 맨 위일 때만 보인다.
+class RailRegistration extends StatefulWidget {
+  const RailRegistration({super.key, required this.actions, required this.child});
+
+  final List<RailAction> actions;
+  final Widget child;
+
+  @override
+  State<RailRegistration> createState() => _RailRegistrationState();
+}
+
+class _RailRegistrationState extends State<RailRegistration> {
+  RailController? _ctl;
+  List<RailAction>? _mine;
+  bool _current = true;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _ctl = AppLayoutScope.maybeOf(context)?.rail;
+    _current = ModalRoute.of(context)?.isCurrent ?? true;
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(RailRegistration old) {
+    super.didUpdateWidget(old);
+    _sync();
+  }
+
+  void _sync() {
+    final ctl = _ctl;
+    if (ctl == null) return;
+    final mine = _current ? widget.actions : const <RailAction>[];
+    _mine = mine;
+    // 빌드 중 알림을 피한다.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !identical(_mine, mine)) return;
+      ctl.set(mine);
+    });
+  }
+
+  @override
+  void dispose() {
+    final ctl = _ctl;
+    final mine = _mine;
+    if (ctl != null && mine != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => ctl.clear(mine));
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}

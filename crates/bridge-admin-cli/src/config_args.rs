@@ -5,10 +5,12 @@
 use std::path::Path;
 
 use bridge_admin::proto::{
-    ApprovalKeyRef, AuthMethod, Bounded, DbChannelBinding, DbDialect, DbName, DeviceId,
-    DisplayName, Empty, EndpointRef, EnvLabel, Fingerprint, HostKeyApprove, LogPath,
+    ApprovalKeyRef, AuthMethod, Bounded, ConfirmText, DbChannelBinding, DbDialect, DbName,
+    DeviceId, DisplayName, EXEC_CWD_MAX, Empty, EndpointRef, EnvLabel, EnvName, EnvValue,
+    ExecApproval, ExecArg, ExecConfirm, ExecCwdLabel, ExecDetectors, ExecEnvVar, ExecPath,
+    ExecProfileId, ExecProfileSpec, ExecPty, ExecReadiness, Fingerprint, HostKeyApprove, LogPath,
     PROFILE_LOGS_MAX, PathRef, PcPath, ProfileId, ProfileKind, ProfileSpec, RemoteHost, RemoteUser,
-    RoomId, SshFingerprint, SshKeyId, TlsAnchor, TunnelSpec,
+    RoomId, Sha256Hex, SshFingerprint, SshKeyId, TlsAnchor, TunnelSpec,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +51,34 @@ pub enum RoomCmd {
     Remove(RoomId),
 }
 
+/// AI CLI profiles (S5b). A change that needs the owner's word is first answered with a review
+/// (nothing is changed); the word and the review's digest then come back as `confirm`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecProfileCmd {
+    List,
+    Create {
+        spec: ExecProfileSpec,
+        confirm: Option<ExecConfirm>,
+    },
+    Update {
+        id: ExecProfileId,
+        spec: ExecProfileSpec,
+        confirm: Option<ExecConfirm>,
+    },
+    Reapprove {
+        id: ExecProfileId,
+        confirm: Option<ExecConfirm>,
+    },
+    /// Confirmed by typing the whole profile ID at the console.
+    Disable(ExecProfileId),
+    /// The folder labels shown on the phone, by folder position. No approval. The profile's
+    /// digest (`expectedDigest`) is read from Bridge's list in the same session before sending.
+    Labels {
+        id: ExecProfileId,
+        labels: Bounded<ExecCwdLabel, EXEC_CWD_MAX>,
+    },
+}
+
 pub const USAGE: &str = "\
 SSH·DB 설정 (PC에서만. 휴대폰은 등록된 프로필을 고르기만 합니다):
   profile list                         접속 프로필 목록
@@ -76,7 +106,32 @@ SSH·DB 설정 (PC에서만. 휴대폰은 등록된 프로필을 고르기만 �
   approvalkey revoke <기기 ID> <키 지문>
                                        승인 키 폐기. 기기 ID 전체 입력 필요
   room list                            휴대폰이 만든 방(만든 기기, 세션 여부)
-  room remove <방 ID>                  방 지우기. 열린 세션은 끝남. 방 ID 전체 입력 필요";
+  room remove <방 ID>                  방 지우기. 열린 세션은 끝남. 방 ID 전체 입력 필요
+
+AI CLI 실행 프로필 (PC에서만. 휴대폰은 등록된 프로필을 고르기만 합니다):
+  exec-profile list                    프로필 목록(상태, 해시 앞 12자리, 작업 폴더, 환경 변수)
+  exec-profile create <옵션>           등록. Bridge가 파일을 직접 읽어 해시·크기를 잼
+  exec-profile update <프로필 ID> <옵션>
+                                       고치기(모든 값을 다시 지정). 넓어지는 항목은 표로 보여 줌
+  exec-profile reapprove <프로필 ID>   파일을 다시 재서 승인(재승인 단어 필요)
+  exec-profile disable <프로필 ID>     비활성화(되돌릴 수 없음). ID 전체 입력 필요
+  exec-profile labels <프로필 ID> [--label <이름> (작업 폴더 순서대로, 여러 번)]
+                                       휴대폰에 보이는 작업 폴더 이름. 재승인 없음. 빈 이름(\"\")은
+                                       '폴더 N'으로 보임. --label 없이 실행하면 모두 지움.
+                                       64바이트까지, 줄바꿈·제어 문자·/ \\ : 는 안 됨. 같은 이름 두 번 불가.
+                                       비밀을 적지 마세요. 먼저 목록을 읽어 보내며, 그 사이 프로필이
+                                       바뀌면 Bridge가 거부합니다(다시 실행)
+    옵션: --name 이름  --path <실행 파일 절대경로>  [--shell](셸로 등록)
+          [--entry <진입 파일> (여러 번)]  [--arg <인자> (여러 번)]  [--resume-arg <인자> (여러 번)]
+          --cwd <작업 폴더> (1~16번)  [--env 이름=값 (여러 번)]  [--env-pass 이름 (여러 번)]
+          [--sign-allow on|off (기본 on)]  [--detectors off|basic (기본 basic)]  [--ttl 30~3600 (기본 300)]
+          [--ready user-confirm|first-output (기본 user-confirm)]  [--pty 행x열 (기본 40x100)]
+    한 번의 요청은 모든 값을 합쳐 4 KiB까지입니다(인자·환경 변수·경로가 길면 거부됩니다).
+    확인이 필요한 변경(셸 등록, 재승인, 넓히는 수정)은 먼저 표로 보여 주고 아무것도 바꾸지 않습니다.
+    대화형 콘솔에서는 확인 단어(셸 실행 / 재승인)를 입력하면 같은 명령을 다시 보내 적용합니다.
+    대화형이 아니면 표의 확인 번호를 붙여 같은 명령을 다시 실행하세요:
+      --confirm <확인 단어> --review sha256:<표의 확인 번호>
+    그 사이 파일이나 값이 바뀌면 Bridge가 새 표를 보내고 적용하지 않습니다.";
 
 fn kind(word: &str) -> Result<ProfileKind, String> {
     match word {
@@ -265,6 +320,283 @@ fn approval_ref(device: &str, fingerprint: &str) -> Result<ApprovalKeyRef, Strin
         key_fingerprint: Fingerprint::new(fingerprint)
             .map_err(|_| "키 지문은 sha256:으로 시작하는 전체 지문이어야 합니다")?,
     })
+}
+
+fn exec_profile_id(text: &str) -> Result<ExecProfileId, String> {
+    ExecProfileId::new(text).map_err(|_| format!("프로필 ID는 exec-와 32자리 16진수입니다: {text}"))
+}
+
+/// `--confirm <단어>` and `--review sha256:…`, both or neither.
+fn exec_confirm(word: Option<&str>, review: Option<&str>) -> Result<Option<ExecConfirm>, String> {
+    match (word, review) {
+        (None, None) => Ok(None),
+        (Some(word), Some(review)) => Ok(Some(ExecConfirm {
+            word: ConfirmText::new(word)
+                .map_err(|_| format!("--confirm 단어를 쓸 수 없습니다: {word}"))?,
+            review: Sha256Hex::new(review).map_err(|_| {
+                format!("--review는 sha256:과 64자리 소문자 16진수입니다: {review}")
+            })?,
+        })),
+        (Some(_), None) => Err("--confirm에는 --review도 필요합니다(표의 확인 번호)".into()),
+        (None, Some(_)) => Err("--review에는 --confirm도 필요합니다(확인 단어)".into()),
+    }
+}
+
+/// `행x열`.
+fn exec_pty(text: &str) -> Result<ExecPty, String> {
+    let bad = || format!("--pty는 행x열입니다(예: 40x100): {text}");
+    let (rows, cols) = text.split_once('x').ok_or_else(bad)?;
+    let num = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u16>().ok())
+            .flatten()
+    };
+    Ok(ExecPty {
+        rows: num(rows).ok_or_else(bad)?,
+        cols: num(cols).ok_or_else(bad)?,
+    })
+}
+
+/// The options of `exec-profile create` and `update`: what the owner registers as typed. The
+/// file is measured by Bridge, so there is no option for a hash. Checked with the rules that
+/// `bridge-rooms` applies (through `admin_view::exec_profile::check_spec`); Bridge checks again.
+fn exec_spec(opts: &[&str]) -> Result<(ExecProfileSpec, Option<ExecConfirm>), String> {
+    let (mut name, mut path, mut shell) = (None, None, false);
+    let (mut entries, mut args, mut resume) = (Vec::new(), Vec::new(), None::<Vec<ExecArg>>);
+    let (mut cwd, mut env_set, mut env_pass) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut sign_allow, mut detectors, mut ttl) = (true, ExecDetectors::Basic, None);
+    let (mut readiness, mut pty) = (ExecReadiness::UserConfirm, None);
+    let (mut confirm_word, mut review) = (None::<&str>, None::<&str>);
+    let mut rest = opts;
+    while let Some((flag, tail)) = rest.split_first() {
+        let mut value = || -> Result<&str, String> {
+            let (v, t) = tail
+                .split_first()
+                .ok_or_else(|| format!("{flag} 뒤에 값이 없습니다"))?;
+            rest = t;
+            Ok(v)
+        };
+        let twice = || format!("{flag}가 두 번 있습니다");
+        match *flag {
+            "--name" => {
+                let v = value()?;
+                let n = DisplayName::new(v).map_err(|_| format!("이름을 쓸 수 없습니다: {v}"))?;
+                if name.replace(n).is_some() {
+                    return Err(twice());
+                }
+            }
+            "--path" => {
+                let v = value()?;
+                let p = ExecPath::new(v)
+                    .map_err(|_| format!("실행 파일 경로를 쓸 수 없습니다: {v}"))?;
+                if path.replace(p).is_some() {
+                    return Err(twice());
+                }
+            }
+            "--shell" => {
+                shell = true;
+                rest = tail;
+            }
+            "--entry" => {
+                let v = value()?;
+                entries.push(
+                    ExecPath::new(v)
+                        .map_err(|_| format!("진입 파일 경로를 쓸 수 없습니다: {v}"))?,
+                );
+            }
+            "--arg" => {
+                let v = value()?;
+                args.push(ExecArg::new(v).map_err(|_| format!("인자를 쓸 수 없습니다: {v}"))?);
+            }
+            "--resume-arg" => {
+                let v = value()?;
+                resume
+                    .get_or_insert_with(Vec::new)
+                    .push(ExecArg::new(v).map_err(|_| format!("인자를 쓸 수 없습니다: {v}"))?);
+            }
+            "--cwd" => {
+                let v = value()?;
+                cwd.push(
+                    ExecPath::new(v)
+                        .map_err(|_| format!("작업 폴더 경로를 쓸 수 없습니다: {v}"))?,
+                );
+            }
+            "--env" => {
+                let v = value()?;
+                let (n, val) = v
+                    .split_once('=')
+                    .ok_or_else(|| format!("--env는 이름=값입니다: {v}"))?;
+                env_set.push(ExecEnvVar {
+                    name: EnvName::new(n)
+                        .map_err(|_| format!("환경 변수 이름을 쓸 수 없습니다: {n}"))?,
+                    value: EnvValue::new(val)
+                        .map_err(|_| format!("환경 변수 값을 쓸 수 없습니다: {n}"))?,
+                });
+            }
+            "--env-pass" => {
+                let v = value()?;
+                env_pass.push(
+                    EnvName::new(v).map_err(|_| format!("환경 변수 이름을 쓸 수 없습니다: {v}"))?,
+                );
+            }
+            "--sign-allow" => {
+                sign_allow = match value()? {
+                    "on" => true,
+                    "off" => false,
+                    other => return Err(format!("--sign-allow는 on 또는 off입니다: {other}")),
+                };
+            }
+            "--detectors" => {
+                detectors = match value()? {
+                    "off" => ExecDetectors::Off,
+                    "basic" => ExecDetectors::Basic,
+                    other => return Err(format!("--detectors는 off 또는 basic입니다: {other}")),
+                };
+            }
+            "--ttl" => {
+                let v = value()?;
+                let t = (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| v.parse::<u32>().ok())
+                    .flatten()
+                    .ok_or_else(|| format!("--ttl은 초 단위 숫자입니다: {v}"))?;
+                if ttl.replace(t).is_some() {
+                    return Err(twice());
+                }
+            }
+            "--ready" => {
+                readiness = match value()? {
+                    "user-confirm" => ExecReadiness::UserConfirm,
+                    "first-output" => ExecReadiness::FirstOutput,
+                    other => {
+                        return Err(format!(
+                            "--ready는 user-confirm 또는 first-output입니다: {other}"
+                        ));
+                    }
+                };
+            }
+            "--pty" => {
+                let p = exec_pty(value()?)?;
+                if pty.replace(p).is_some() {
+                    return Err(twice());
+                }
+            }
+            "--confirm" => {
+                if confirm_word.replace(value()?).is_some() {
+                    return Err(twice());
+                }
+            }
+            "--review" => {
+                if review.replace(value()?).is_some() {
+                    return Err(twice());
+                }
+            }
+            other => return Err(format!("모르는 옵션: {other}")),
+        }
+    }
+    let list = |what: &str| format!("{what}이(가) 너무 많습니다");
+    let spec = ExecProfileSpec {
+        name: name.ok_or("--name 이름이 필요합니다")?,
+        path: path.ok_or("--path 실행 파일 경로가 필요합니다")?,
+        shell,
+        entry_files: Bounded::new(entries).map_err(|_| list("--entry"))?,
+        args: Bounded::new(args).map_err(|_| list("--arg"))?,
+        resume_args: match resume {
+            None => None,
+            Some(r) => Some(Bounded::new(r).map_err(|_| list("--resume-arg"))?),
+        },
+        cwd_choices: Bounded::new(cwd).map_err(|_| list("--cwd"))?,
+        env_set: Bounded::new(env_set).map_err(|_| list("--env"))?,
+        env_pass: Bounded::new(env_pass).map_err(|_| list("--env-pass"))?,
+        approval: ExecApproval {
+            sign_allow,
+            detectors,
+            interaction_ttl_sec: ttl.unwrap_or(admin_view::exec_profile::DEFAULT_TTL_SEC),
+        },
+        readiness,
+        pty_default: pty.unwrap_or(admin_view::exec_profile::DEFAULT_PTY),
+    };
+    if spec.cwd_choices.as_slice().is_empty() {
+        return Err("--cwd 작업 폴더가 하나 이상 필요합니다".into());
+    }
+    admin_view::exec_profile::check_spec(&spec)?;
+    Ok((spec, exec_confirm(confirm_word, review)?))
+}
+
+pub fn exec_profile(words: &[&str]) -> Result<ExecProfileCmd, String> {
+    match words {
+        ["list"] => Ok(ExecProfileCmd::List),
+        ["create", opts @ ..] => {
+            let (spec, confirm) = exec_spec(opts)?;
+            Ok(ExecProfileCmd::Create { spec, confirm })
+        }
+        ["update", id, opts @ ..] => {
+            let (spec, confirm) = exec_spec(opts)?;
+            Ok(ExecProfileCmd::Update {
+                id: exec_profile_id(id)?,
+                spec,
+                confirm,
+            })
+        }
+        ["reapprove", id, opts @ ..] => {
+            let (mut word, mut review) = (None, None);
+            let mut rest = opts;
+            while let Some((flag, tail)) = rest.split_first() {
+                let Some((value, tail)) = tail.split_first() else {
+                    return Err(format!("{flag} 뒤에 값이 없습니다"));
+                };
+                let slot = match *flag {
+                    "--confirm" => &mut word,
+                    "--review" => &mut review,
+                    other => return Err(format!("모르는 옵션: {other}")),
+                };
+                if slot.replace(*value).is_some() {
+                    return Err(format!("{flag}가 두 번 있습니다"));
+                }
+                rest = tail;
+            }
+            Ok(ExecProfileCmd::Reapprove {
+                id: exec_profile_id(id)?,
+                confirm: exec_confirm(word, review)?,
+            })
+        }
+        ["disable", id] => Ok(ExecProfileCmd::Disable(exec_profile_id(id)?)),
+        ["labels", id, opts @ ..] => {
+            let mut labels = Vec::new();
+            let mut rest = opts;
+            while let Some((flag, tail)) = rest.split_first() {
+                let Some((value, tail)) = tail.split_first() else {
+                    return Err(format!("{flag} 뒤에 값이 없습니다"));
+                };
+                if *flag != "--label" {
+                    return Err(format!("모르는 옵션: {flag}"));
+                }
+                let n = labels.len() + 1;
+                let label = ExecCwdLabel::new(*value).map_err(|_| {
+                    format!(
+                        "폴더 {n} 이름을 쓸 수 없습니다(64바이트까지, 줄바꿈·제어 문자·보이지 않는 문자·/ \\ : 는 안 됨): {}",
+                        admin_view::text::safe_name(value)
+                    )
+                })?;
+                if !label.as_str().is_empty()
+                    && let Some(first) = labels.iter().position(|l| *l == label)
+                {
+                    return Err(admin_view::text::exec_same_cwd_label(first, n - 1));
+                }
+                labels.push(label);
+                rest = tail;
+            }
+            while labels.last().is_some_and(|l| l.as_str().is_empty()) {
+                labels.pop();
+            }
+            let cwd_labels = Bounded::new(labels)
+                .map_err(|_| "작업 폴더는 16개까지라 --label도 16번까지입니다".to_owned())?;
+            Ok(ExecProfileCmd::Labels {
+                id: exec_profile_id(id)?,
+                labels: cwd_labels,
+            })
+        }
+        _ => Err("exec-profile list|create|update|reapprove|disable|labels".into()),
+    }
 }
 
 pub fn profile(words: &[&str]) -> Result<ProfileCmd, String> {

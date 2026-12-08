@@ -27,6 +27,11 @@ class ApprovalSigningFields(
     val cwd: String,
     /** `""` when absent. */
     val keyId: String,
+    /**
+     * OpenSSH `SHA256:...` fingerprint of the SSH key [keyId] names (L3); `""` exactly when
+     * [keyId] is.
+     */
+    val keyFingerprint: String,
     /** `""` when absent. */
     val hostKey: String,
     val text: String,
@@ -65,7 +70,11 @@ internal class LpWriter {
 object ApprovalSigningInput {
     const val DOMAIN = "agettalk-approve-v1"
     const val ENROLL_DOMAIN = "agettalk-approve-enroll-v1"
-    val KINDS = setOf("ssh.connect", "ssh.exec", "db.connect", "db.query")
+    /**
+     * `db.export` (L7): the same fields as `db.query`, its own kind (an unmasked result).
+     * `ai.approve`: AI room answer (PROTOCOL.md §11.5); keyId and hostKey are always `""`.
+     */
+    val KINDS = setOf("ssh.connect", "ssh.exec", "db.connect", "db.query", "db.export", "ai.approve")
 
     /** Far above any wire limit (§10.2 `input.submit` text ≤ 16 KiB); stops absurd channel input. */
     const val MAX_FIELD_BYTES = 64 * 1024
@@ -77,13 +86,16 @@ object ApprovalSigningInput {
      */
     const val CLOCK_SKEW_ALLOWANCE_MS = 30_000L
 
+    private val OPENSSH_FINGERPRINT = Regex("SHA256:[A-Za-z0-9+/]{43}")
+
     private val EXPIRES_AT = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z")
 
     /** Step 1 of the contract: types and lengths. Throws `invalid_argument`. */
     fun validate(f: ApprovalSigningFields) {
         val strings = listOf(
             f.bridgeId, f.deviceId, f.challengeId, f.requestId, f.kind, f.roomId, f.sessionId,
-            f.target, f.profileId, f.cwd, f.keyId, f.hostKey, f.text, f.expiresAt,
+            f.target, f.profileId, f.cwd, f.keyId, f.keyFingerprint, f.hostKey, f.text,
+            f.expiresAt,
         )
         if (!KeyAliases.isUuid(f.bridgeId) ||
             f.kind !in KINDS ||
@@ -91,7 +103,12 @@ object ApprovalSigningInput {
             f.profileDigest.size != 32 ||
             f.textDigest.size != 32 ||
             f.nonce.size != 32 ||
-            strings.any { it.toByteArray(Charsets.UTF_8).size > MAX_FIELD_BYTES }
+            strings.any { it.toByteArray(Charsets.UTF_8).size > MAX_FIELD_BYTES } ||
+            // PROTOCOL.md §11.5: an AI answer never binds an SSH key or host key.
+            (f.kind == "ai.approve" && (f.keyId.isNotEmpty() || f.hostKey.isNotEmpty())) ||
+            // L3: the key's fingerprint comes exactly with its id.
+            f.keyId.isEmpty() != f.keyFingerprint.isEmpty() ||
+            (f.keyFingerprint.isNotEmpty() && !OPENSSH_FINGERPRINT.matches(f.keyFingerprint))
         ) {
             fail(ErrorCodes.INVALID_ARGUMENT)
         }
@@ -130,7 +147,7 @@ object ApprovalSigningInput {
      * `LP("agettalk-approve-v1") ‖ LP(bridgeId) ‖ LP(deviceId) ‖ LP(challengeId) ‖
      * LP(requestId) ‖ LP(kind) ‖ LP(roomId) ‖ LP(sessionId) ‖ LP(u64be(generation)) ‖
      * LP(target) ‖ LP(profileId) ‖ LP(profileDigest) ‖ LP(cwd) ‖ LP(keyId|"") ‖
-     * LP(hostKey|"") ‖ LP(SHA-256(text)) ‖ LP(nonce) ‖ LP(expiresAt)`. Validates and checks the
+     * LP(keyFingerprint|"") ‖ LP(hostKey|"") ‖ LP(SHA-256(text)) ‖ LP(nonce) ‖ LP(expiresAt)`. Validates and checks the
      * digest first.
      */
     fun build(f: ApprovalSigningFields): ByteArray {
@@ -151,6 +168,7 @@ object ApprovalSigningInput {
         w.data(f.profileDigest)
         w.text(f.cwd)
         w.text(f.keyId)
+        w.text(f.keyFingerprint)
         w.text(f.hostKey)
         w.data(sha256(f.text.toByteArray(Charsets.UTF_8)))
         w.data(f.nonce)
@@ -211,12 +229,26 @@ object ApprovalPrompt {
             if (r.truncated) truncated = true
             return r.text
         }
-        val lines = mutableListOf("대상: ${shown(f.target, MAX_TARGET_CHARACTERS, MAX_TARGET_SHOWN)}")
+        val ai = f.kind == "ai.approve"
+        val target = shown(f.target, MAX_TARGET_CHARACTERS, MAX_TARGET_SHOWN)
+        val lines = mutableListOf(if (ai) "프로필: $target" else "대상: $target")
+        if (ai && f.cwd.isNotEmpty()) {
+            // Same total budget as the host key line, which AI rooms never have. A long folder
+            // keeps its end (the folder itself), not its drive or home prefix.
+            val r = revealTail(f.cwd, MAX_HOST_KEY_CHARACTERS, MAX_HOST_KEY_SHOWN)
+            if (r.truncated) truncated = true
+            lines += "작업 폴더: ${r.text}"
+        }
         if (f.hostKey.isNotEmpty()) {
             lines += "호스트 키: ${shown(f.hostKey, MAX_HOST_KEY_CHARACTERS, MAX_HOST_KEY_SHOWN)}"
         }
+        if (f.keyFingerprint.isNotEmpty()) {
+            // L3: the user's SSH key, by its public fingerprint (validated: ASCII, 50 chars).
+            lines += "SSH 키 지문: ${f.keyFingerprint}"
+        }
         if (f.text.isNotEmpty()) {
-            lines += "명령: ${shown(f.text, MAX_COMMAND_CHARACTERS, MAX_COMMAND_SHOWN)}"
+            val label = if (ai) "감지된 질문" else "명령"
+            lines += "$label: ${shown(f.text, MAX_COMMAND_CHARACTERS, MAX_COMMAND_SHOWN)}"
         }
         if (truncated) lines += FULL_TEXT_NOTE
         return Text("AGETTALK ${kindLabel(f.kind)} 승인", lines.joinToString("\n"))
@@ -227,6 +259,8 @@ object ApprovalPrompt {
         "ssh.exec" -> "SSH 명령"
         "db.connect" -> "DB 연결"
         "db.query" -> "DB 쿼리"
+        "db.export" -> "DB 내보내기(가리지 않은 결과)"
+        "ai.approve" -> "AI CLI 응답"
         else -> "작업"
     }
 
@@ -276,6 +310,35 @@ object ApprovalPrompt {
             i += Character.charCount(v)
         }
         return Revealed(out.toString(), false)
+    }
+
+    /**
+     * [reveal] that keeps the **end**: at most [limit] source code points and [maxShown] UTF-16
+     * units counted from the end, then `…` in front (a revealed character is never split). Used
+     * for paths, where the last folder is the part that matters.
+     */
+    fun revealTail(s: String, limit: Int = Int.MAX_VALUE, maxShown: Int = Int.MAX_VALUE): Revealed {
+        val pieces = ArrayList<String>()
+        var length = 0
+        var i = s.length
+        while (i > 0) {
+            if (pieces.size == limit) return Revealed("…" + pieces.asReversed().joinToString(""), true)
+            val v = s.codePointBefore(i)
+            val piece = revealOne(v)
+            if (length + piece.length > maxShown) {
+                return Revealed("…" + pieces.asReversed().joinToString(""), true)
+            }
+            pieces += piece
+            length += piece.length
+            i -= Character.charCount(v)
+        }
+        return Revealed(pieces.asReversed().joinToString(""), false)
+    }
+
+    private fun revealOne(v: Int): String = when {
+        v == 0x0A -> "↵\n"
+        v == 0x09 || isHidden(v) -> "⟨U+${hex4(v)}⟩"
+        else -> String(Character.toChars(v))
     }
 
     private fun hex4(v: Int): String =

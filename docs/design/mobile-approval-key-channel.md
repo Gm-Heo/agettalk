@@ -50,19 +50,20 @@
 | `profileDigest` | bytes(32) | `LP(profileDigest)` (wire의 `sha256:` hex를 Dart가 디코드) |
 | `cwd` | String (빈 값 가능) | `LP(cwd)` |
 | `keyId` | String (없으면 `""`) | `LP(keyId)` |
+| `keyFingerprint` | String (없으면 `""`) | `LP(keyFingerprint)` (L3, 2026-12-08): `keyId`가 가리키는 SSH 키의 공개키 OpenSSH 지문(`SHA256:` + base64 43자). `keyId`와 함께만 있고 형식이 다르면 `invalid_argument` |
 | `hostKey` | String (없으면 `""`) | `LP(hostKey)` |
 | `text` | String (연결 승인은 `""`) | 서명에는 `LP(SHA-256(text))` |
 | `textDigest` | bytes(32) | 네이티브가 `SHA-256(UTF-8(text))`와 상수 시간으로 비교. 다르면 `approval.digest_mismatch`, 프롬프트도 띄우지 않음 |
 | `nonce` | bytes(32) | `LP(nonce)` |
 | `expiresAt` | String | `LP(expiresAt)` (wire 문자열 그대로, `YYYY-MM-DDTHH:MM:SS.mmmZ`) |
 
-순서(정확히): `LP("agettalk-approve-v1") ‖ bridgeId ‖ deviceId ‖ challengeId ‖ requestId ‖ kind ‖ roomId ‖ sessionId ‖ u64be(generation) ‖ target ‖ profileId ‖ profileDigest ‖ cwd ‖ keyId ‖ hostKey ‖ SHA-256(text) ‖ nonce ‖ expiresAt`. 모든 문자열은 UTF-8, `LP(x)` = u32 big-endian 길이 ‖ x.
+순서(정확히): `LP("agettalk-approve-v1") ‖ bridgeId ‖ deviceId ‖ challengeId ‖ requestId ‖ kind ‖ roomId ‖ sessionId ‖ u64be(generation) ‖ target ‖ profileId ‖ profileDigest ‖ cwd ‖ keyId ‖ keyFingerprint ‖ hostKey ‖ SHA-256(text) ‖ nonce ‖ expiresAt`. 모든 문자열은 UTF-8, `LP(x)` = u32 big-endian 길이 ‖ x.
 
 네이티브가 할 일:
 1. 인자 타입·길이 확인(바이트 필드 32 B, `kind` 목록, `generation` ≥ 0). 아니면 `invalid_argument`.
 2. `SHA-256(text) == textDigest` 확인.
 3. (2026-12-03 추가) `expiresAt` 확인: 형식이 틀리면 `invalid_argument`, 지금이 `expiresAt` + 30초(폰·PC 시계 차 허용)보다 늦으면 `approval.expired`이며 프롬프트를 띄우지 않는다. 프롬프트에서 돌아온 뒤 서명 직전에 한 번 더 확인한다. 기준 시계는 Bridge(단조 30초)이며 이 확인은 오래된 challenge 를 막는 심층 방어다.
-4. OS 프롬프트에 종류, `target`, (SSH면) `hostKey`, (명령이면) `text` 앞부분(약 200자)을 보여 준다. 보이지 않는 문자는 아래 **"보이게 하기" 규칙**으로 바꾼다. 어느 값이든 잘렸으면 마지막 줄에 `(전체 내용은 앱 화면에서 확인)`을 붙인다. Android `BiometricPrompt` + `CryptoObject(Signature)`, iOS `LAContext`(재사용 시간 0)를 키 연산에 넘김.
+4. OS 프롬프트에 종류, `target`, (SSH면) `hostKey`, (키 연결이면) `keyFingerprint`(`SSH 키 지문: …`), (명령이면) `text` 앞부분(약 200자)을 보여 준다. 보이지 않는 문자는 아래 **"보이게 하기" 규칙**으로 바꾼다. 어느 값이든 잘렸으면 마지막 줄에 `(전체 내용은 앱 화면에서 확인)`을 붙인다. Android `BiometricPrompt` + `CryptoObject(Signature)`, iOS `LAContext`(재사용 시간 0)를 키 연산에 넘김.
 5. 필드로 입력을 조립해 서명. 조립한 바이트는 서명 뒤 버린다.
 
 **"보이게 하기" 규칙 (Dart 승인 시트 `revealHidden` = iOS `ApprovalPrompt.reveal` = S7 Kotlin):** LF 는 `↵` 다음 실제 줄바꿈, TAB 과 다음 문자는 `⟨U+XXXX⟩`(대문자 hex, 최소 4자리), 나머지는 그대로. 아무것도 지우지 않으므로 보이는 글자가 서명 바이트와 1:1 이다. 대상 문자는 Bridge 가 원격 텍스트에서 빼는 목록(PROTOCOL §10.9, Rust `keep`)과 같다: C0/C1 제어 문자와 DEL, U+00AD, U+034F, U+0600–0605, U+061C, U+06DD, U+070F, U+0890–0891, U+08E2, U+180E, U+200B–200F, U+2028–202E, U+2060–2064, U+2066–206F, U+FEFF, U+FFF9–FFFB, U+110BD, U+110CD, U+13430–1343F, U+1BCA0–1BCA3, U+1D173–1D17A, U+E0000–E007F(tag). 일반 카테고리 표가 아니라 이 목록을 쓴다(언어마다 Unicode 버전이 달라 어긋나지 않게). 시험 벡터: `ls` LF `rm` U+202E `x` TAB U+200B U+E0041 CR U+2028 `é` → `ls↵`(줄바꿈)`rm⟨U+202E⟩x⟨U+0009⟩⟨U+200B⟩⟨U+E0041⟩⟨U+000D⟩⟨U+2028⟩é` (Dart `test/ui/security_review_ui_test.dart`, Swift `testRevealRuleMatchesDart`).
@@ -124,7 +125,9 @@ Dart가 지키는 것(네이티브가 믿지 말 것, 심층 방어): 화면이 
 
 ## 6. 시험 벡터
 
-§10.3 벡터(409 B, SHA-256 `b007008d…b315`)를 Kotlin JVM 시험(S7)과 Swift 시험(S8)에서도 같은 필드로 재현한다. Dart: `apps/mobile/test/protocol/approve_v1_test.dart`.
+§10.3 벡터(413 B, SHA-256 `5e66dd52…12d5`, L3 2026-12-08 이전에는 409 B `b007008d…b315`)를 Kotlin JVM 시험(S7)과 Swift 시험(S8)에서도 같은 필드로 재현한다. Dart: `apps/mobile/test/protocol/approve_v1_test.dart`.
+
+게이트된 kind(`delegation.approve`·`schedule.approve`·`agent.confirm`, PROTOCOL §13.2)의 벡터는 `docs/security/approve-v1-vectors.json`의 `gatedVectors`에 있다(2026-12-09). 네이티브는 이 kind를 `KINDS`에 넣지 않았으므로 Kotlin `ApprovalVectorsTest`·Swift `ApprovalSigningInputTests`는 이 벡터를 **거부하는지**만 확인하고, 바이트 비교 시험은 꺼 둔 채(@Ignore / XCTSkip, TODO) 있다. 네이티브에는 이 kind의 문구 빌더가 없다(필요도 없다: 네이티브는 `text`를 받아 digest만 확인한다).
 
 ## 8. Android 구현 (S7, 2026-12-03, 보안 리뷰 반영)
 
@@ -150,7 +153,7 @@ Dart가 지키는 것(네이티브가 믿지 말 것, 심층 방어): 화면이 
   - **표식 유실(#9):** 설명 extras 가 사라졌어도 라벨이 우리 것(`AGETTALK`)이고 저장된 만료 시각이 지나지 않았으면 우리 것으로 본다. 클립 내용은 읽지 않는다. **남은 위험:** 그 사이 다른 출처가 정확히 같은 라벨로 extras 없이 복사한 클립도 지워질 수 있고, 만료 뒤에 돌아오면 표식을 잃은 우리 클립은 남는다.
   - **남은 틈:** 사용자가 복사한 뒤 다른 앱으로 가서 돌아오지 않으면 우리 항목은 만료가 지나도 남는다(민감 표시로 미리보기·키보드 기록에서는 가려진다. Android 13+ 는 1시간 뒤 OS 가 지운다). 다음에 앱을 열어 포커스를 얻으면 정리된다.
 - **로그:** Kotlin 보안 코드에 `Log`·`println`·`printStackTrace` 가 없고 OkHttp 로깅 인터셉터도 없다(`ws.send` 프레임·`secret.submit` 포함).
-- **시험(JVM, 실기기 아님):** `ApprovalSigningInputTest`(§10.3 벡터 409 B·`b007008d…b315`, 필드 변경, 보이게 하기 벡터, 잘림 표시, 숨은 글자 확장 뒤 길이 상한과 잘림 줄, 만료), `ApprovalKeysTest`(소프트웨어 키·가짜 프롬프트: PoP·서명 검증, 재등록은 성공 뒤에만 이전 키 삭제, 취소·검증 실패·정책 실패면 새 키 없음·이전 키 유지, 72 B 초과·DER 아님 거부, digest 불일치·만료는 키 사용·프롬프트 전에 거부, 프롬프트 뒤 만료, `status` 는 signer 를 쓰지 않음, 취소·무효·없음 코드), `ApprovalKeyPolicyTest`(`KeyInfo` 판단, 색인 파일), `PromptGateTest`(`busy`·한 번만 답·시작 예외 뒤 해제·`dispose`, BiometricPrompt 코드 대응, `onAuthenticationFailed` 뒤 재시도), `OwnClipTest`(저장된 비우기 정리·표식 유실·파일), `CredentialManagerTest`(`listReturnsReadableRecordsInBridgeOrder`, `removeAlsoDeletesTheBridgesApprovalKeys`). Keystore·`KeyInfo` 실제 값·BiometricPrompt·클립보드·`FLAG_SECURE` 는 실기기에서 확인해야 한다.
+- **시험(JVM, 실기기 아님):** `ApprovalSigningInputTest`(§10.3 벡터 413 B·`5e66dd52…12d5`, 필드 변경, 보이게 하기 벡터, 잘림 표시, 숨은 글자 확장 뒤 길이 상한과 잘림 줄, 만료), `ApprovalKeysTest`(소프트웨어 키·가짜 프롬프트: PoP·서명 검증, 재등록은 성공 뒤에만 이전 키 삭제, 취소·검증 실패·정책 실패면 새 키 없음·이전 키 유지, 72 B 초과·DER 아님 거부, digest 불일치·만료는 키 사용·프롬프트 전에 거부, 프롬프트 뒤 만료, `status` 는 signer 를 쓰지 않음, 취소·무효·없음 코드), `ApprovalKeyPolicyTest`(`KeyInfo` 판단, 색인 파일), `PromptGateTest`(`busy`·한 번만 답·시작 예외 뒤 해제·`dispose`, BiometricPrompt 코드 대응, `onAuthenticationFailed` 뒤 재시도), `OwnClipTest`(저장된 비우기 정리·표식 유실·파일), `CredentialManagerTest`(`listReturnsReadableRecordsInBridgeOrder`, `removeAlsoDeletesTheBridgesApprovalKeys`). Keystore·`KeyInfo` 실제 값·BiometricPrompt·클립보드·`FLAG_SECURE` 는 실기기에서 확인해야 한다.
 
 ## 9. QR 카메라 스캔 (`qr.*`, 2026-12-03)
 

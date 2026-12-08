@@ -872,6 +872,80 @@ fn private_sddl(user: &Sid) -> String {
     format!("D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
 }
 
+/// One file of the user only (encrypted backups, gap L5): owner the user, a protected DACL with
+/// one ACE, full access for the user. Not SYSTEM, not Administrators (backup programs that run
+/// with the backup privilege read past any DACL anyway).
+fn owner_only_file_sddl(user: &Sid) -> String {
+    format!("O:{user}D:P(A;;FA;;;{user})")
+}
+
+/// Create the new file `path` with [`owner_only_file_sddl`] from the start, for writing. Fails
+/// if the name exists in any form (a link included: `CREATE_NEW` with
+/// `FILE_FLAG_OPEN_REPARSE_POINT`). No sharing while it is open.
+#[allow(unsafe_code)]
+pub(crate) fn create_owner_only_file(path: &Path) -> io::Result<File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
+    let user = current_user()?;
+    let sd = LocalSd::from_sddl(&owner_only_file_sddl(&user))?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.as_ptr(),
+        bInheritHandle: 0,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated; `attributes` and its descriptor outlive the call, which
+    // only reads them; no template handle.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE | READ_CONTROL,
+            0,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new handle that nothing else owns.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// Whether an open file (opened with `READ_CONTROL`) is owned by the current user and has a
+/// DACL with only allow entries for that user, at least one.
+pub(crate) fn is_owner_only(file: &File) -> io::Result<bool> {
+    let user = current_user()?;
+    let sd = file_security(file)?;
+    let Ok(d) = parse_sd(&sd) else {
+        return Ok(false);
+    };
+    let Dacl::Aces(aces) = d.dacl else {
+        return Ok(false);
+    };
+    Ok(d.owner.as_ref() == Some(&user)
+        && !aces.is_empty()
+        && aces
+            .iter()
+            .all(|a| matches!(a, Ace::Allow { sid, .. } if *sid == user)))
+}
+
+/// Why an existing folder is not private to this user, by the rule of the data directory
+/// ([`Object::Data`]: owned by this user, SYSTEM or Administrators, and no other account has any
+/// access, inherit-only entries included). `Ok(None)`: it is private. The folder is opened
+/// without following a link. For the daemon's log folder (review B7), which may exist already.
+pub fn private_dir_problem(path: &Path) -> io::Result<Option<String>> {
+    let user = current_user()?;
+    let dir = open_nofollow(path)?;
+    let sd = file_security(&dir)?;
+    Ok(check_sd(Object::Data, &sd, &user)
+        .err()
+        .map(|v| v.to_string()))
+}
+
 /// Create a directory that has the private DACL from the start. Returns false if the name is
 /// already taken; whatever is there stays untouched.
 #[allow(unsafe_code)]

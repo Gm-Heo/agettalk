@@ -64,6 +64,16 @@ pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
             }
         });
     }
+    // The whole list was read and has nothing: say so, over the stippled backdrop (never
+    // under a dialog).
+    if list.items.is_empty()
+        && list.waiting.is_none()
+        && list.error.is_none()
+        && list.revision.is_some()
+        && list.next_after.is_none()
+    {
+        theme::empty_state(ui, text::DEVICES_EMPTY, vm.dialog().is_none());
+    }
     for (i, device) in list.items.iter().enumerate() {
         theme::card(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
@@ -90,9 +100,10 @@ pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
             ui.weak(text::times(device));
             ui.weak(text::revocation(&device.revocation));
             ui.weak(format!(
-                "{} · {}",
+                "{} · {} · {}",
                 text::permissions(device),
-                text::connections(device)
+                text::connections(device),
+                text::last_seen(device)
             ));
             if let Some(hidden) = text::hidden(&device.hidden) {
                 ui.label(theme::attention(ui, hidden));

@@ -103,9 +103,13 @@ cargo와 ISCC는 호출한 환경의 `TMP`/`TEMP`를 임시 폴더로 씁니다.
   `docs\INSTALL.md`·`RECOVERY.md`·`NETWORK.md`, 한국어 안내 `AFTER-INSTALL-ko.txt`. 아이콘(`.ico`)은 아직 없어
   기본 아이콘을 씁니다(GUI 설계의 G8 단계).
 - 시작 메뉴 `agettalk` 폴더: 관리 GUI, Bridge(콘솔), 설치 안내, 제거. 바탕 화면 바로 가기는 선택이며 기본은 꺼짐.
-- **방화벽, 포트, 공유기, Windows 보안 설정은 바꾸지 않습니다.** 외부 접속 설정은 [NETWORK.md](NETWORK.md)를 보고 직접 합니다.
-- **로그인 시 자동 실행은 넣지 않았습니다.** 현재 Bridge는 콘솔에서 관리하는 프로세스이고 트레이와 자동 실행은
-  계획 단계([INSTALL.md](INSTALL.md)의 "플랫폼별 실행 형태")이기 때문입니다.
+- **설치 프로그램은 방화벽, 포트, 공유기, Windows 보안 설정을 바꾸지 않습니다.** 방화벽 규칙은 설치할 때가 아니라, PC
+  관리 앱에서 같은 네트워크 또는 인터넷 접속을 켜고 확인 단어를 입력한 뒤 UAC를 한 번 받았을 때만 만들어지며(관리자 권한으로
+  올라가는 것은 Windows의 `netsh.exe`뿐), 제거할 때 그 규칙이 있으면 지웁니다. 공유기 포트 포워딩은 직접 합니다.
+  자세한 내용은 [NETWORK.md](NETWORK.md)를 보세요.
+- **로그인 시 자동 실행은 설치 프로그램이 켜지 않습니다.** PC 관리 앱의 체크박스(선택)로 사용자별 `HKCU\...\Run` 값을
+  만들며, 제거할 때 그 값(과 WER 제외 값)을 지웁니다. 트레이 아이콘은 관리 앱에 들어 있습니다
+  ([INSTALL.md](INSTALL.md)의 "플랫폼별 실행 형태").
 - 설치와 제거 전에 `agettalk-bridge`, `agettalk-desktop`, `agettalk-admin`이 실행 중이면 진행하지 않고 종료를
   요청합니다(WMI로 확인). Bridge에는 이름 있는 mutex가 없어(단일 실행 잠금은 데이터 폴더의 `bridge.lock`) `AppMutex`를
   쓰지 않으며, 콘솔 창을 닫는 것은 안전한 종료가 아니므로 설치 프로그램이 대신 종료하지도 않습니다(`CloseApplications=no`).

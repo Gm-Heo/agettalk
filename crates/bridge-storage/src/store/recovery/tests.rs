@@ -90,6 +90,27 @@ fn check_report(r: &Recovery) {
     assert!(report.record_key.contains(&report.path_id));
 }
 
+/// How long [`inspect_when_free`] waits for the directory lock to be free again.
+const LOCK_FREE_LIMIT: Duration = Duration::from_secs(10);
+
+/// [`Recovery::inspect`], tried again while the directory lock is still held, for at most
+/// [`LOCK_FREE_LIMIT`]. Only for a directory that nothing of this test holds any more. On Linux the
+/// lock is a `flock`: a process that another test of this binary spawns at the same moment holds
+/// a copy of the descriptor from its fork until its exec, so the lock can outlive our own close
+/// (or the end of a killed child) for a short while. Any other error is returned at once.
+#[track_caller]
+fn inspect_when_free(dir: &Path) -> Recovery {
+    let until = std::time::Instant::now() + LOCK_FREE_LIMIT;
+    loop {
+        match Recovery::inspect(opts(dir)) {
+            Err(OpenError::InUse(_)) if std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result.unwrap(),
+        }
+    }
+}
+
 /// Inspect for `recover`, twice. Neither may change the directory or the record. (The lock file can
 /// only be compared once the lock is released.)
 #[track_caller]
@@ -97,7 +118,7 @@ fn inspected(d: &TestDir) -> Got {
     let before = (tree(&d.0), d.record());
     let mut last = None;
     for _ in 0..2 {
-        let r = Recovery::inspect(opts(&d.0)).unwrap();
+        let r = inspect_when_free(&d.0);
         check_report(&r);
         let got = summary(r.offer());
         drop(r);
@@ -797,7 +818,7 @@ fn make_empty(d: &TestDir) {
     if d.0.exists() {
         fs::remove_dir_all(&d.0).unwrap();
     }
-    drop(Recovery::inspect(opts(&d.0)).unwrap());
+    drop(inspect_when_free(&d.0));
     let names: Vec<_> = fs::read_dir(&d.0)
         .unwrap()
         .map(|e| e.unwrap().file_name())
@@ -889,10 +910,7 @@ fn forget_stopped_at_every_step(pair: Pair) {
         make_empty(&d);
         if !left.is_empty() {
             let code = forget_code(&d);
-            Recovery::inspect(opts(&d.0))
-                .unwrap()
-                .forget(&code)
-                .unwrap();
+            inspect_when_free(&d.0).forget(&code).unwrap();
         }
         assert!(d.record().is_empty());
     }

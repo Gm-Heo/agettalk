@@ -2,9 +2,47 @@
 
 use std::path::PathBuf;
 
-use bridge_admin::proto::{AUDIT_PAGE_MAX, DeviceId};
+use bridge_admin::proto::{AUDIT_PAGE_MAX, DeviceId, ProfileId, RoomId, SshKeyId};
 
-pub use crate::config_args::{ApprovalKeyCmd, HostKeyCmd, KeyCmd, ProfileCmd, RoomCmd};
+pub use crate::config_args::{
+    ApprovalKeyCmd, ExecProfileCmd, HostKeyCmd, KeyCmd, ProfileCmd, RoomCmd,
+};
+
+/// The server key commands (SEC-KEY-*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerKeyCmd {
+    /// `server-key`: the key, the certificate's days left, an announced next key.
+    Show,
+    /// `server-key cert-renew` (SEC-KEY-02).
+    CertRenew,
+    /// `server-key prepare` (SEC-KEY-04): `yes` typed.
+    Prepare,
+    /// `server-key cancel`.
+    Cancel,
+    /// `server-key activate` (SEC-KEY-05): `서버 키 교체` typed.
+    Activate,
+    /// `ca-reset` (SEC-KEY-07): `모든 기기 다시 페어링` typed.
+    CaReset,
+}
+
+/// `backup create|verify|restore --file <absolute path>` (L5). The passphrase is typed at the
+/// console, masked: never an argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupCmd {
+    /// A new file (must not exist). Passphrase twice.
+    Create,
+    /// Open the file and show what it holds and its SHA-256. Changes nothing.
+    Verify,
+    /// Show what the file holds, then add it: `백업 복원` typed.
+    Restore,
+}
+
+/// What `retention set` changes (H4). `None`: as saved; `Some(None)`: the built-in limit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetentionChange {
+    pub history: Option<Option<u32>>,
+    pub audit: Option<Option<u32>>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairingCmd {
@@ -34,6 +72,10 @@ pub struct NetworkChange {
     pub pairing_port: Option<String>,
     /// `Some(None)`: the built-in name.
     pub name: Option<Option<String>>,
+    /// Internet access (owner decision 2026-12-08).
+    pub internet: Option<bool>,
+    /// The host name or public address that phones use from the internet.
+    pub external_host: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +108,8 @@ pub enum Cmd {
     ApprovalKey(ApprovalKeyCmd),
     /// Rooms that phones made (S5-2 review).
     Room(RoomCmd),
+    /// AI CLI execution profiles (S5b).
+    ExecProfile(ExecProfileCmd),
     /// The network settings (S8, the GUI's network screen).
     Network(NetworkCmd),
     /// Give (`granted`) or take `room.create` of a paired device (S8, the GUI's device list).
@@ -73,10 +117,40 @@ pub enum Cmd {
         device: DeviceId,
         granted: bool,
     },
+    /// Refused connections and the AI rooms with their phase (J2, J3, B5). A read.
+    Activity,
+    /// End every AI CLI process (J4). `모두 종료` typed.
+    CliEndAll,
+    /// Delete one AI room's history on the PC (H4). `기록 삭제` typed.
+    HistoryClear(RoomId),
+    /// Show (`None`) or save the retention periods (H4).
+    Retention(Option<RetentionChange>),
+    /// The server key, its certificate and the Device CA (SEC-KEY-*).
+    ServerKey(ServerKeyCmd),
+    /// A new file for an imported key (L4). The key ID typed.
+    KeyReplace {
+        id: SshKeyId,
+        path: String,
+    },
+    /// Replace the sensitive column patterns of a DB profile (L8). `yes` typed. No patterns
+    /// (`--none`) drops them all.
+    ProfileSensitive {
+        id: ProfileId,
+        patterns: Vec<String>,
+    },
+    /// The encrypted backup (L5). `file`: an absolute path on this PC.
+    Backup {
+        cmd: BackupCmd,
+        file: String,
+    },
     /// Linux: send the key file's passphrase to a Bridge that waits for it (unix-bridge.md D1).
     /// Not the admin channel: the unlock socket (`bridge_admin::unlock`).
     #[cfg(target_os = "linux")]
     UnlockKeys,
+    /// The AI talk group's PC settings (G5): root folder, agents, models, projects.
+    Ai(crate::ai_run::AiCmd),
+    /// Connecting the AI CLIs to the Bridge's MCP endpoint (P3g2).
+    Mcp(crate::mcp_run::McpCmd),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,10 +185,47 @@ pub const USAGE: &str = "\
   network set <옵션>         네트워크 설정 저장. 다음 시작부터 적용. 바꿀 것만 지정:
                              --lan on|off  --address <이 PC의 사설 주소>
                              --service-port N  --pairing-port N  --name <서버 이름> | --default-name
+                             --internet on|off  --external-host <공인 IP나 DDNS 이름>
                              같은 네트워크 접속을 켜거나, 켠 채 주소·포트를 바꾸면
-                             ‘같은 네트워크’를 직접 입력해야 함(대화형 확인)
+                             ‘같은 네트워크’를, 인터넷 접속을 켜거나 켠 채 외부 주소·포트를
+                             바꾸면 ‘인터넷 접속’을 직접 입력해야 함(대화형 확인).
+                             (Windows) 저장 뒤 Windows의 netsh.exe에만 관리자 권한을 한 번
+                             물어 방화벽 규칙을 맞춤
   device permission <기기 ID> room.create on|off
                              방 만들기 권한 주기(yes 입력 필요, 대화형 확인)·빼기
+  activity                   AI 방(상태·시작 시각·승인 대기)과 거부된 연결(시각·이유·주소).
+                             출력·메시지·프로세스 번호는 보이지 않음
+  cli end-all                실행 중인 AI CLI를 모두 종료(긴급 차단과 별개). ‘모두 종료’ 입력 필요
+  room history-clear <방 ID> AI 방의 대화 기록 지우기(CLI가 멈춘 방만). ‘기록 삭제’ 입력 필요
+  retention                  보관 기간 보기(대화 기록·감사 기록)
+  retention set --history <일>|default --audit <일>|default
+                             보관 기간 저장(1~3650일, default는 기간 없이 크기·개수 한도만).
+                             줄이면 yes 입력 필요. 1시간 이내에 적용
+  server-key                 서버 키·인증서 남은 일수·준비된 다음 키 보기
+  server-key cert-renew      서버 인증서 갱신(같은 키, 휴대폰 재페어링 없음)
+  server-key prepare         다음 서버 키 준비. 휴대폰에 현재 키로 서명해 알림. yes 입력 필요
+  server-key cancel          준비한 다음 서버 키 취소
+  server-key activate        준비한 키로 교체(60일 안). 모든 연결이 끊기고, 새 키를 확인하지
+                             않은 휴대폰은 다시 페어링. ‘서버 키 교체’ 입력 필요
+  ca-reset                   CA 분실·유출 처리: 모든 기기 폐기, 새 기기 CA·서버 키. 모든
+                             휴대폰을 다시 페어링. ‘모든 기기 다시 페어링’ 입력 필요
+  key replace <키 ID> <PC의 새 키 파일>
+                             SSH 키 파일 바꾸기(같은 ID). 쓰는 프로필·끝나는 세션을 보여 주고
+                             키 ID 전체 입력 필요
+
+  profile sensitive set <프로필 ID> <열 이름 패턴>... | --none
+                             DB 프로필의 민감한 열(예: password token *secret*)을 지정. 그 열의
+                             값은 휴대폰으로 가기 전에 Bridge가 가림. 모두 해제는 --none.
+                             이름을 더하는 것은 긴급 차단 중에도 되고 빼는 것은 안 됨. yes 입력 필요
+  backup create --file <절대 경로>
+                             암호화된 백업 파일 만들기(없는 경로만). 내용: 접속 프로필과 암호화된
+                             SSH 키 파일뿐. 비밀번호·기기·승인 키·감사 기록은 없음. 암호(12자
+                             이상)는 화면에 보이지 않게 두 번 입력. 긴급 차단 중에는 안 됨
+  backup verify --file <절대 경로>
+                             백업 파일을 열어 내용과 SHA-256을 보여 줌(아무것도 바꾸지 않음)
+  backup restore --file <절대 경로>
+                             내용과 SHA-256을 보여 준 뒤 ‘백업 복원’ 입력 시 없는 프로필·키를 더함.
+                             복원한 프로필의 호스트 키는 처음 접속할 때 다시 승인해야 함
 
 한 번 실행에 요청은 하나입니다. 자동으로 다시 보내지 않습니다.
 확인 입력은 대화형 콘솔에서만 받습니다. 파이프·파일·환경 변수·--yes로는 확인할 수 없습니다.";
@@ -124,6 +235,9 @@ pub const USAGE: &str = "\
 pub const UNLOCK_USAGE: &str = "\
   unlock-keys                (Linux) 키 파일 비밀번호를 기다리는 Bridge에 비밀번호를 보냄.
                              터미널에서 화면에 보이지 않게 입력. 같은 계정으로만 동작";
+
+const PROFILE_SENSITIVE_USAGE: &str = "profile sensitive set <프로필 ID> <열 이름 패턴>... | profile sensitive set <프로필 ID> --none";
+const BACKUP_USAGE: &str = "backup create|verify|restore --file <절대 경로>";
 
 pub fn parse(args: &[String]) -> Result<Args, String> {
     let mut data_dir = None;
@@ -184,11 +298,69 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         // `stop --force` in the design's first list is `shutdown --force` here.
         ["stop", "--force"] => Cmd::Shutdown { force: true },
         ["stop" | "shutdown", "--abandon"] => Cmd::Abandon,
+        ["profile", "sensitive", "set", id, patterns @ ..] => Cmd::ProfileSensitive {
+            id: ProfileId::new(*id).map_err(|_| format!("프로필 ID가 맞지 않습니다: {id}"))?,
+            patterns: match patterns {
+                [] => return Err(PROFILE_SENSITIVE_USAGE.to_owned()),
+                ["--none"] => Vec::new(),
+                list if list.iter().any(|p| p.starts_with("--")) => {
+                    return Err(PROFILE_SENSITIVE_USAGE.to_owned());
+                }
+                list => list.iter().map(|p| (*p).to_owned()).collect(),
+            },
+        },
+        ["profile", "sensitive", ..] => return Err(PROFILE_SENSITIVE_USAGE.to_owned()),
+        [
+            "backup",
+            sub @ ("create" | "verify" | "restore"),
+            "--file",
+            file,
+        ] => Cmd::Backup {
+            cmd: match *sub {
+                "create" => BackupCmd::Create,
+                "verify" => BackupCmd::Verify,
+                _ => BackupCmd::Restore,
+            },
+            file: (*file).to_owned(),
+        },
+        ["backup", ..] => return Err(BACKUP_USAGE.to_owned()),
         ["profile", rest @ ..] => Cmd::Profile(crate::config_args::profile(rest)?),
+        ["key", "replace", id, path] => Cmd::KeyReplace {
+            id: SshKeyId::new(*id)
+                .map_err(|_| format!("키 ID는 key-와 32자리 16진수입니다: {id}"))?,
+            path: (*path).to_owned(),
+        },
         ["key", rest @ ..] => Cmd::Key(crate::config_args::key(rest)?),
         ["hostkey", rest @ ..] => Cmd::HostKey(crate::config_args::host_key(rest)?),
         ["approvalkey", rest @ ..] => Cmd::ApprovalKey(crate::config_args::approval_key(rest)?),
+        ["room", "history-clear", id] => Cmd::HistoryClear(
+            RoomId::new(id.to_string())
+                .map_err(|_| format!("방 ID는 room-으로 시작하는 전체 ID여야 합니다: {id}"))?,
+        ),
         ["room", rest @ ..] => Cmd::Room(crate::config_args::room(rest)?),
+        ["activity"] => Cmd::Activity,
+        ["server-key"] | ["server-key", "show"] => Cmd::ServerKey(ServerKeyCmd::Show),
+        ["server-key", "cert-renew"] => Cmd::ServerKey(ServerKeyCmd::CertRenew),
+        ["server-key", "prepare"] => Cmd::ServerKey(ServerKeyCmd::Prepare),
+        ["server-key", "cancel"] => Cmd::ServerKey(ServerKeyCmd::Cancel),
+        ["server-key", "activate"] => Cmd::ServerKey(ServerKeyCmd::Activate),
+        ["server-key", ..] => {
+            return Err("server-key [show|cert-renew|prepare|cancel|activate]".to_owned());
+        }
+        ["ca-reset"] => Cmd::ServerKey(ServerKeyCmd::CaReset),
+        ["cli", "end-all"] => Cmd::CliEndAll,
+        ["cli", ..] => return Err("cli end-all".to_owned()),
+        ["retention"] | ["retention", "show"] => Cmd::Retention(None),
+        ["retention", "set", opts @ ..] => Cmd::Retention(Some(retention_change(opts)?)),
+        ["retention", ..] => {
+            return Err(
+                "retention [show] | retention set --history <일>|default --audit <일>|default"
+                    .to_owned(),
+            );
+        }
+        ["ai", rest @ ..] => Cmd::Ai(crate::ai_run::parse(rest)?),
+        ["mcp", rest @ ..] => Cmd::Mcp(crate::mcp_run::parse(rest)?),
+        ["exec-profile", rest @ ..] => Cmd::ExecProfile(crate::config_args::exec_profile(rest)?),
         ["network"] | ["network", "show"] => Cmd::Network(NetworkCmd::Show),
         ["network", "set", opts @ ..] => Cmd::Network(NetworkCmd::Set(network_change(opts)?)),
         [
@@ -209,6 +381,41 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         _ => return Err(format!("알 수 없는 명령: {}", words.join(" "))),
     };
     Ok(Args { data_dir, cmd })
+}
+
+/// The options of `retention set`. Each at most once, and at least one. The range is checked
+/// with the dialog (`admin_view::config::retention_days`).
+fn retention_change(opts: &[&str]) -> Result<RetentionChange, String> {
+    let mut change = RetentionChange::default();
+    let mut rest = opts;
+    while let [flag, value, tail @ ..] = rest {
+        let days = if *value == "default" {
+            None
+        } else {
+            Some(
+                value
+                    .parse::<u32>()
+                    .map_err(|_| format!("{flag} 뒤에는 일 수나 default가 와야 합니다"))?,
+            )
+        };
+        let slot = match *flag {
+            "--history" => &mut change.history,
+            "--audit" => &mut change.audit,
+            other => return Err(format!("모르는 옵션: {other}")),
+        };
+        if slot.is_some() {
+            return Err(format!("{flag}가 두 번 있습니다"));
+        }
+        *slot = Some(days);
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        return Err(format!("{} 뒤에 값이 없습니다", rest[0]));
+    }
+    if change == RetentionChange::default() {
+        return Err("retention set --history <일>|default --audit <일>|default".to_owned());
+    }
+    Ok(change)
 }
 
 /// The options of `network set`. Each at most once, and at least one.
@@ -240,6 +447,20 @@ fn network_change(opts: &[&str]) -> Result<NetworkChange, String> {
                     return Err(twice());
                 }
             }
+            "--internet" => {
+                let on = match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("--internet은 on 또는 off입니다: {value}")),
+                };
+                if change.internet.replace(on).is_some() {
+                    return Err(twice());
+                }
+            }
+            "--external-host" if change.external_host.is_none() => {
+                change.external_host = Some(value);
+            }
+            "--external-host" => return Err(twice()),
             "--address" if change.address.is_none() => change.address = Some(value),
             "--service-port" if change.service_port.is_none() => {
                 change.service_port = Some(value);

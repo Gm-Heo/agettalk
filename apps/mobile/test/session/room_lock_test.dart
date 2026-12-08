@@ -3,6 +3,7 @@ import 'package:agettalk/dev/fake_approval_key_store.dart';
 import 'package:agettalk/protocol/approve_v1.dart';
 import 'package:agettalk/protocol/rooms.dart';
 import 'package:agettalk/session/room_models.dart';
+import 'package:agettalk/session/room_repository.dart';
 import 'package:agettalk/session/secret_input.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -175,5 +176,77 @@ void main() {
     for (final o in [running, r, ...r.timeline, h.repo.enrollment]) {
       expect(o.toString(), isNot(contains('OUT-')));
     }
+  });
+  // L12: 백그라운드(잠금) 2분 유예. 넘으면 이 폰이 연 세션을 끊는다(복귀 때 다시 연결).
+  test('remote sessions end after 2 minutes in the background', () async {
+    final h = Harness();
+    await h.online();
+    await h.connectRoom();
+    h.repo.lock();
+    h.clock += const Duration(seconds: 119);
+    h.repo.unlock();
+    expect(h.bridge.ofType('room.disconnect'), isEmpty, reason: 'within the grace');
+
+    h.repo.lock();
+    h.clock += RoomRepository.backgroundGrace;
+    h.repo.unlock();
+    expect(h.bridge.ofType('room.disconnect'), hasLength(1));
+    expect(
+      h.repo.room('room-1')!.timeline.whereType<NoticeEntry>().map((n) => n.code),
+      contains('background.disconnected'),
+    );
+    h.repo.lock();
+    h.repo.unlock();
+    expect(h.bridge.ofType('room.disconnect'), hasLength(1), reason: 'once');
+  });
+
+  // L10: 일반 DB 질의가 서버에서 실패: 실행은 되었으므로 failed, 거친 코드만 남는다.
+  test('a failed plain DB query is failed with its bare code', () async {
+    final h = Harness();
+    await h.online();
+    await h.connectRoom();
+    final e = h.repo.submitInput('room-1', '테이블 목록 보여줘');
+    h.bridge.event('error', {
+      'code': 'db.error', 'message': 'db.error', 'detail': 'mysql:1146',
+    }, crid: e.clientRequestId);
+    await pumpEventQueue();
+    expect(e.state, CommandState.failed);
+    expect(e.error, 'db.error');
+    expect(e.errorDetail, 'mysql:1146');
+  });
+  // L2: keyboard-interactive. 승인 뒤 미리 묻는 것이 없어 authenticating 에서 서버 질문이 처음 온다.
+  test('a keyboard-interactive question is taken in authenticating', () async {
+    final h = Harness();
+    await h.online();
+    h.startConnect();
+    h.bridge.event('approval.challenge', h.challenge(), roomId: 'room-1');
+    await pumpEventQueue();
+    final prompt = h.repo.approvalsFor('room-1').single..markShown();
+    await h.repo.approve(prompt);
+    h.bridge.event('connection.state', {
+      'v': 1, 'roomId': 'room-1', 'sessionId': 'sess-1', 'generation': 1,
+      'state': 'authenticating',
+    }, roomId: 'room-1');
+    // 키보드 대화형이 아닌 필드는 authenticating 에서 첫 요청으로 받지 않는다.
+    h.bridge.event('secret.request', {
+      'v': 1, 'roomId': 'room-1', 'attemptId': 'att-x',
+      'fields': [{'field': 'sshPassword', 'prompt': 'sshPassword', 'echo': false}],
+    }, roomId: 'room-1');
+    await pumpEventQueue();
+    expect(h.repo.secretPromptFor('room-1'), isNull);
+    h.bridge.event('secret.request', {
+      'v': 1, 'roomId': 'room-1', 'attemptId': 'att-1',
+      'fields': [{'field': 'kbd-1-1', 'prompt': 'Verification code:', 'echo': false}],
+    }, roomId: 'room-1');
+    await pumpEventQueue();
+    final p = h.repo.secretPromptFor('room-1')!;
+    expect(p.request.fields.single.prompt, 'Verification code:');
+    final input = SecretInput();
+    input.controllerForTest.text = '123456';
+    h.repo.submitSecret(p, 'kbd-1-1', input);
+    input.dispose();
+    expect(h.bridge.payload(h.bridge.last('secret.submit')), {
+      'attemptId': 'att-1', 'field': 'kbd-1-1', 'value': '123456',
+    });
   });
 }

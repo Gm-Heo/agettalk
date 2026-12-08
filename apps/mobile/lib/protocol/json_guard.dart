@@ -139,6 +139,9 @@ final RegExp sha256Base64UrlPattern = RegExp(r'^sha256:[A-Za-z0-9_-]{43}$');
 /// 모바일은 이 값을 계산하지 않고 받은 값을 그대로 echo 한다.
 final RegExp actionDigestPattern = RegExp(r'^sha256:[0-9a-f]{64}$');
 
+/// `historyEpoch` (PROTOCOL.md §11.4 S7): 소문자 hex 32자 (128비트).
+final RegExp historyEpochPattern = RegExp(r'^[0-9a-f]{32}$');
+
 /// ID류 필드 문자 집합 (PROTOCOL.md §3, Rust `validate::check_id`):
 /// `[A-Za-z0-9-_.:+/=]`, 1..256 바이트.
 final RegExp _protocolIdPattern = RegExp(r'^[A-Za-z0-9\-_.:+/=]{1,256}$');

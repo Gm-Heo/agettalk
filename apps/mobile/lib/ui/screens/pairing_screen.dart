@@ -291,19 +291,28 @@ class _PairingScreenState extends State<PairingScreen> {
             ),
             const SizedBox(height: 16),
           ],
-          Text('PC의 QR 코드 스캔', style: sectionStyle),
-          const SizedBox(height: 4),
+          // 안내 단계(QR 읽기 전)에만 옅은 점 입자를 위에 깐다. 보안 문구·확인 코드 화면에는 쓰지 않는다.
+          if (payload == null && flow == null && result == null) ...[
+            const SizedBox(height: 96, child: GrainBackdrop(shape: GrainShape.wave)),
+            const SizedBox(height: Space.x4),
+          ],
+          // 보안 절차 화면: 제목 밝아짐 효과도 쓰지 않는다.
+          const DimHeadline('PC의 QR 코드 스캔', highlight: ['QR 코드'], fontSize: 26, animate: false),
+          const SizedBox(height: Space.x2),
           Text(
             '내 PC의 AGETTALK 페어링 화면에 표시된 QR 코드를 카메라로 읽습니다.',
             style: muted,
           ),
           const SizedBox(height: 12),
-          FilledButton.icon(
-            key: const ValueKey('qr-scan'),
-            onPressed: supported && !busy ? _scan : null,
-            icon: const Icon(Icons.qr_code_scanner),
-            label: Text(scanning ? '스캔 중…' : 'QR 스캔'),
-            style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+          PressScale(
+            enabled: supported && !busy,
+            child: FilledButton.icon(
+              key: const ValueKey('qr-scan'),
+              onPressed: supported && !busy ? _scan : null,
+              icon: const Icon(Icons.qr_code_scanner),
+              label: Text(scanning ? '스캔 중…' : 'QR 스캔'),
+              style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+            ),
           ),
           const SizedBox(height: 32),
           Text('카메라를 쓸 수 없을 때', style: sectionStyle),

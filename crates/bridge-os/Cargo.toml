@@ -1,6 +1,6 @@
 [package]
 name = "bridge-os"
-description = "AGETTALK Unix system calls (Linux, macOS): checked directory walk, locks, durable renames, TTY input"
+description = "AGETTALK system calls: Unix (Linux, macOS) checked directory walk, locks, durable renames, TTY input; executable identity before and after a start (all three OSes)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,16 +10,24 @@ rust-version.workspace = true
 
 # No C build dependency on purpose (docs/design/unix-bridge.md "새 crate crates/bridge-os"): the
 # crate can be checked for aarch64-apple-darwin in the Linux container without an Apple SDK.
-# On Windows the crate is empty and has no dependencies.
+# On Windows the crate holds only `exe_identity` (docs/design/ai-cli-rooms.md S2).
 
 [features]
 # Fault injection for the tests of the crates that use this one (bridge-storage turns it on with
 # its own `test-hooks`). Never in a build that ships: a release build with it fails to compile
 # (guard in src/lib.rs).
 test-hooks = []
+
+# Every platform the crate builds on.
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+thiserror.workspace = true
+# SHA-256 of an executable on its open handle (exe_identity, design ai-cli-rooms.md §3.5). Already
+# a workspace dependency (bridge-security) and in Cargo.lock; pure Rust, no C build (ring would
+# need a C compiler for the target and break the macOS check without an Apple SDK).
+sha2.workspace = true
+
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "=0.2.191"
-thiserror.workspace = true
 zeroize.workspace = true
 # SIGTERM and SIGHUP for the daemon (design W18, owner approval D3 2026-12-04). Already in
 # Cargo.lock through Tokio; pure Rust over libc, no C build.
@@ -29,6 +37,19 @@ signal-hook-registry = "=1.4.8"
 # build, only a link to the system framework, so the crate still checks without an Apple SDK.
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { version = "=3.7.0", default-features = false }
+
+# exe_identity on Windows: file and folder handles without delete sharing, file IDs, the image of
+# a started process. The workspace's windows-sys, no other crate. Win32_Security(_Authorization):
+# the owner SID of an AI talk root folder against the process user (chat_root, warning only);
+# both features are already on in the workspace build through bridge-storage.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
 
 [lints]
 workspace = true

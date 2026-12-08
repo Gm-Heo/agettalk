@@ -16,7 +16,7 @@ import '../theme.dart';
 import 'safe_cli_text.dart';
 
 /// 카드에 미리 보여 줄 행 수와 행마다 필드 수.
-const int dbPreviewRows = 5;
+const int dbPreviewRows = 20;
 const int dbKeyFields = 4;
 
 /// 접지 않고 보여 줄 셀 글자 수.
@@ -324,6 +324,16 @@ class _DbCellViewState extends State<DbCellView> {
               'NULL',
               style: marker.copyWith(fontWeight: FontWeight.bold),
             ),
+          ),
+        );
+      case DbCellTag.masked:
+        // L8: Bridge 가 가린 값. 값·길이·NULL 여부가 오지 않으므로 보여 줄 것도 없다.
+        return Semantics(
+          label: '가려진 값',
+          child: Text(
+            '••••  (가려짐)',
+            key: const ValueKey('cell-masked'),
+            style: marker,
           ),
         );
       case DbCellTag.bytes:

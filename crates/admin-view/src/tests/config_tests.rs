@@ -430,6 +430,12 @@ fn key_rules_are_the_clis() {
         cipher: AlgorithmName::new("aes256-ctr").unwrap(),
         imported_at: UnixTime::from_seconds(0),
         in_use: true,
+        profiles: Bounded::new(vec![
+            ProfileId::new(format!("prof-{}", "a".repeat(32))).unwrap(),
+        ])
+        .unwrap(),
+        profiles_omitted: 0,
+        active_sessions: 2,
     };
     assert_eq!(ConfigTarget::key_remove(&key, r1()), Err(text::KEY_IN_USE));
     key.in_use = false;
@@ -450,6 +456,119 @@ fn key_rules_are_the_clis() {
     let d = dialog(import, Instant::now());
     assert!(d.prompts().is_empty());
     assert!(matches!(d.confirm(), Some(ConfigChange::SshKeyImport(_))));
+    // L4: a replacement shows what it touches, needs the key ID typed, and loosens (a new key:
+    // refused during the lock).
+    key.in_use = true;
+    assert!(ConfigTarget::key_replace(&key, "keys\\new", r1()).is_err());
+    let mut d = dialog(
+        ConfigTarget::key_replace(&key, &abs("keys\\new"), r1()).unwrap(),
+        Instant::now(),
+    );
+    assert!(d.loosens());
+    let shown = d.lines().join("\n");
+    assert!(
+        shown.contains(&format!("prof-{}", "a".repeat(32))),
+        "{shown}"
+    );
+    assert!(shown.contains("끝나는 원격 세션: 2개"), "{shown}");
+    assert!(d.warnings().iter().any(|w| w.contains("authorized_keys")));
+    assert!(d.confirm().is_none());
+    d.set_typed(0, key.key_id.as_str());
+    match d.confirm() {
+        Some(ConfigChange::SshKeyReplace(r)) => assert_eq!(r.key_id, key.key_id),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// J4, H4: ending every CLI and clearing a room's history need their own words; a running
+/// room's history can't be cleared; shorter retention periods need `yes`. None of them
+/// loosens (they work during the lock).
+#[test]
+fn ending_the_clis_and_deleting_history_need_their_words() {
+    use bridge_admin::proto::{
+        AiRoomActivity, AiRoomPhase, CLI_END_ALL_WORD, ConnectionFailureTotals, ExecProfileId,
+        HISTORY_CLEAR_WORD, PcActivity, RetentionSpec, SafeU64,
+    };
+    let mut room = AiRoomActivity {
+        room_id: RoomId::new(format!("room-{}", "1".repeat(32))).unwrap(),
+        name: DisplayName::new("앱").unwrap(),
+        profile_id: ExecProfileId::new(format!("exec-{}", "2".repeat(32))).unwrap(),
+        profile_name: Some(DisplayName::new("Claude").unwrap()),
+        creator_device_id: DeviceId::parse(&uuid(7)).unwrap(),
+        phase: AiRoomPhase::Active,
+        since: UnixTime::from_seconds(1_700_000_000),
+        pending_approvals: 1,
+        lease_holder: None,
+    };
+    let zero = SafeU64::new(0).unwrap();
+    let activity = PcActivity {
+        failures: Bounded::new(Vec::new()).unwrap(),
+        failure_totals: ConnectionFailureTotals {
+            tls: zero,
+            tls_timeout: zero,
+            revoked: zero,
+            expired: zero,
+            unknown_device: zero,
+        },
+        ai_enabled: true,
+        ai_rooms: Bounded::new(vec![room.clone()]).unwrap(),
+        ai_omitted: 0,
+    };
+    let line = text::ai_room_line(&room);
+    assert!(
+        line.contains("실행 중") && line.contains("승인 대기 1"),
+        "{line}"
+    );
+
+    let mut d = dialog(ConfigTarget::cli_end_all(&activity, r1()), Instant::now());
+    assert!(!d.loosens());
+    assert!(d.lines().join(" ").contains("1개"));
+    d.set_typed(0, "모두");
+    assert!(d.confirm().is_none());
+    d.set_typed(0, CLI_END_ALL_WORD);
+    assert_eq!(d.confirm(), Some(ConfigChange::CliSessionsEndAll));
+
+    assert_eq!(
+        ConfigTarget::history_clear(&room, r1()),
+        Err(text::HISTORY_CLEAR_RUNNING)
+    );
+    room.phase = AiRoomPhase::Ended;
+    let mut d = dialog(
+        ConfigTarget::history_clear(&room, r1()).unwrap(),
+        Instant::now(),
+    );
+    assert!(!d.loosens());
+    assert!(d.confirm().is_none());
+    d.set_typed(0, HISTORY_CLEAR_WORD);
+    assert!(matches!(d.confirm(), Some(ConfigChange::HistoryClear(_))));
+
+    let old = RetentionSpec {
+        history_days: Some(90),
+        audit_days: None,
+    };
+    // Longer: the button only.
+    let d = dialog(
+        ConfigTarget::retention_set("180", "", Some(&old), r1()).unwrap(),
+        Instant::now(),
+    );
+    assert!(d.prompts().is_empty() && !d.loosens());
+    // Shorter, or a period where there was none: `yes`.
+    for (h, a) in [("30", ""), ("90", "365")] {
+        let mut d = dialog(
+            ConfigTarget::retention_set(h, a, Some(&old), r1()).unwrap(),
+            Instant::now(),
+        );
+        assert_eq!(d.prompts().len(), 1, "{h} {a}");
+        assert!(!d.warnings().is_empty());
+        d.set_typed(0, "yes");
+        assert!(matches!(d.confirm(), Some(ConfigChange::RetentionSet(_))));
+    }
+    for bad in ["0", "3651", "x", "-1"] {
+        assert!(
+            ConfigTarget::retention_set(bad, "", None, r1()).is_err(),
+            "{bad}"
+        );
+    }
 }
 
 // ------------------------------------------------------------------ no change without a click
@@ -482,9 +601,47 @@ fn nothing_is_written_without_a_confirmed_action() {
                 ) | (
                     ConfigList::Network,
                     Some(bridge_admin::proto::Command::NetworkGet(_))
+                ) | (
+                    ConfigList::ExecProfiles { .. },
+                    Some(bridge_admin::proto::Command::ExecProfilesList(_))
+                ) | (
+                    ConfigList::Activity,
+                    Some(bridge_admin::proto::Command::PcActivity(_))
+                ) | (
+                    ConfigList::Retention,
+                    Some(bridge_admin::proto::Command::RetentionGet(_))
+                ) | (
+                    ConfigList::ServerKeys,
+                    Some(bridge_admin::proto::Command::ServerKeysGet(_))
+                ) | (
+                    ConfigList::AiSettings,
+                    Some(bridge_admin::proto::Command::AiSettingsGet(_))
+                ) | (
+                    ConfigList::AiProjects,
+                    Some(bridge_admin::proto::Command::AiProjectsList(_))
+                ) | (
+                    ConfigList::AiParticipants,
+                    Some(bridge_admin::proto::Command::AiParticipantsList(_))
+                ) | (
+                    ConfigList::AiModels { .. },
+                    Some(bridge_admin::proto::Command::AiModelCatalogGet(_))
+                ) | (
+                    ConfigList::McpStatus,
+                    Some(bridge_admin::proto::Command::McpStatus(_))
+                ) | (
+                    ConfigList::Schedules,
+                    Some(bridge_admin::proto::Command::ScheduleList(_))
                 )
             );
             assert!(read, "{list:?}");
+            // A detection or a preview is only ever the owner's click.
+            assert!(
+                !matches!(
+                    list,
+                    ConfigList::McpDetect { .. } | ConfigList::McpPreview { .. }
+                ),
+                "{list:?}"
+            );
         }
     }
     // Opening and typing give nothing; ticks give reads only.
@@ -594,6 +751,9 @@ fn every_shown_text_reveals_bidi_and_format_characters() {
                     cipher: AlgorithmName::new("aes256-ctr").unwrap(),
                     imported_at: UnixTime::from_seconds(0),
                     in_use: false,
+                    profiles: Bounded::new(Vec::new()).unwrap(),
+                    profiles_omitted: 0,
+                    active_sessions: 0,
                 };
                 shown("ssh_key_line", &[text::ssh_key_line(&key)]);
             }
@@ -1030,13 +1190,16 @@ fn network_view(
     saved: crate::config::NetworkForm,
     candidates: &[&str],
 ) -> bridge_admin::proto::NetworkView {
-    use bridge_admin::proto::{LanAddress, NetworkRunning, NetworkSpec};
+    use bridge_admin::proto::{LanAddress, NetworkRunning, NetworkSpec, RemoteHost};
     let saved = NetworkSpec {
         server_name: None,
         lan_access: saved.lan_access,
         lan_address: saved.lan_address.map(|a| LanAddress::new(a).unwrap()),
         service_port: saved.service_port.parse().unwrap(),
         pairing_port: saved.pairing_port.parse().unwrap(),
+        external_access: saved.external_access,
+        external_host: (!saved.external_host.trim().is_empty())
+            .then(|| RemoteHost::new(saved.external_host.trim()).unwrap()),
     };
     bridge_admin::proto::NetworkView {
         saved,
@@ -1061,7 +1224,87 @@ fn off() -> crate::config::NetworkForm {
         lan_address: None,
         service_port: "18443".into(),
         pairing_port: "18444".into(),
+        external_access: false,
+        external_host: String::new(),
     }
+}
+
+/// Internet access (owner decision 2026-12-08): needs an external host the phones accept, its
+/// own typed words and its warning; refused during the lock like any loosening; turning it off
+/// is the button only, with the warning that it stays reachable until the restart. The firewall
+/// step follows the switches.
+#[test]
+fn opening_the_pc_to_the_internet_needs_its_own_typed_words() {
+    use bridge_admin::firewall::FirewallStep;
+    use bridge_admin::proto::{NetworkRunning, RemoteHost};
+    let t0 = Instant::now();
+    let view = network_view(off(), &["192.168.0.10"]);
+    let mut on = off();
+    on.external_access = true;
+    assert_eq!(
+        on.validate(&view),
+        Err(text::NETWORK_EXTERNAL_HOST_NEEDED.to_owned())
+    );
+    for bad in ["127.0.0.1", "0.0.0.0", "[::1]", "home.1x", "my_pc", "a b"] {
+        on.external_host = bad.into();
+        assert!(on.validate(&view).is_err(), "{bad}");
+    }
+    on.external_host = " home.example.net ".into();
+    let spec = on.validate(&view).unwrap();
+    assert_eq!(
+        spec.external_host.as_ref().map(RemoteHost::as_str),
+        Some("home.example.net")
+    );
+    let target = ConfigTarget::network_set(&on, &view, r1()).unwrap();
+    assert!(target.loosens());
+    assert_eq!(
+        target.firewall_step(),
+        Some(FirewallStep::Allow {
+            service_port: 18443,
+            pairing_port: 18444
+        })
+    );
+    let mut d = dialog(target, t0);
+    assert_eq!(d.prompts().len(), 1);
+    assert_eq!(d.prompts()[0].label, text::EXTERNAL_PROMPT);
+    for line in text::EXTERNAL_DIALOG_WARNING {
+        assert!(d.warnings().iter().any(|w| w == line), "{line}");
+    }
+    assert!(d.lines().iter().any(|l| l.contains("인터넷 접속: 끔 → 켬")));
+    assert!(d.confirm().is_none());
+    d.set_typed(0, text::EXTERNAL_WORD);
+    match d.confirm() {
+        Some(ConfigChange::NetworkSet(spec)) => assert!(spec.external_access),
+        other => panic!("{other:?}"),
+    }
+    // Both on at once: both words, internet first.
+    let mut both = on.clone();
+    both.lan_access = true;
+    both.lan_address = Some("192.168.0.10".into());
+    let d = dialog(ConfigTarget::network_set(&both, &view, r1()).unwrap(), t0);
+    let labels: Vec<_> = d.prompts().iter().map(|p| p.label).collect();
+    assert_eq!(labels, vec![text::EXTERNAL_PROMPT, text::LAN_PROMPT]);
+    // Saved and running on: off is the button only, with the warning; the rule goes.
+    let mut view = network_view(on.clone(), &["192.168.0.10"]);
+    view.running = NetworkRunning::External(RemoteHost::new("home.example.net").unwrap());
+    let mut off_again = on.clone();
+    off_again.external_access = false;
+    let target = ConfigTarget::network_set(&off_again, &view, r1()).unwrap();
+    assert!(!target.loosens());
+    assert_eq!(target.firewall_step(), Some(FirewallStep::Remove));
+    let d = dialog(target, t0);
+    assert!(d.prompts().is_empty());
+    for line in text::EXTERNAL_OFF_WARNING {
+        assert!(d.warnings().iter().any(|w| w == line), "{line}");
+    }
+    // Kept on with a new host: the words again (phones get another address).
+    let mut moved = on.clone();
+    moved.external_host = "other.example.net".into();
+    let target = ConfigTarget::network_set(&moved, &view, r1()).unwrap();
+    assert_eq!(target.firewall_step(), None, "same ports: the rule stays");
+    assert_eq!(dialog(target, t0).prompts().len(), 1);
+    let line = text::network_running_line(&view.running, 18443, 18444);
+    assert!(line.contains("home.example.net"), "{line}");
 }
 
 /// The network form is checked as the daemon checks it: ports from 1024 that differ, a name
@@ -1223,6 +1466,7 @@ fn room_create_is_given_with_a_typed_yes_and_taken_with_the_button() {
         revoked,
         permissions: vec!["room.read"],
         connection_count: 0,
+        last_seen: None,
     };
     let (a, b): (&'static str, &'static str) = (a.leak(), b.leak());
     let page = DevicesPage::build(
@@ -1271,4 +1515,317 @@ fn room_create_is_given_with_a_typed_yes_and_taken_with_the_button() {
         d.confirm(),
         Some(ConfigChange::DevicePermissionSet(p)) if !p.granted
     ));
+}
+
+/// SEC-KEY-03: the server key and Device CA dialogs. Renewing and cancelling are the button
+/// only; preparing needs `yes`; the switch and the CA reset need their own words and carry the
+/// shown key. None of them loosens (they work during the lock). A dialog that doesn't fit what
+/// is pending doesn't open.
+#[test]
+fn server_key_dialogs_need_their_words() {
+    use bridge_admin::proto::{
+        DEVICE_CA_RESET_WORD, NextServerKeyView, SERVER_KEY_ACTIVATE_WORD, ServerCertStatus,
+        ServerKeyRef, ServerKeysView,
+    };
+    let cert = ServerCertStatus {
+        not_after: UnixTime::from_seconds(1_800_000_000),
+        days_left: 40,
+        renew_due: true,
+        key_change_pending: false,
+    };
+    let mut view = ServerKeysView {
+        fingerprint: Fingerprint::new(fingerprint('S')).unwrap(),
+        cert,
+        next: None,
+    };
+    assert_eq!(
+        ConfigTarget::server_key_activate(&view, r1()).err(),
+        Some(text::SERVER_KEY_NONE_PENDING)
+    );
+    assert!(ConfigTarget::server_key_cancel(&view, r1()).is_err());
+
+    let d = dialog(
+        ConfigTarget::server_cert_renew(Some(&view), r1()),
+        Instant::now(),
+    );
+    assert!(d.prompts().is_empty() && !d.loosens());
+    assert_eq!(d.confirm(), Some(ConfigChange::ServerCertRenew));
+
+    let mut d = dialog(
+        ConfigTarget::server_key_prepare(&view, r1()).unwrap(),
+        Instant::now(),
+    );
+    assert!(!d.loosens());
+    assert!(d.confirm().is_none());
+    d.set_typed(0, "yes");
+    assert_eq!(d.confirm(), Some(ConfigChange::ServerKeyPrepare));
+
+    let next = Fingerprint::new(fingerprint('N')).unwrap();
+    view.next = Some(NextServerKeyView {
+        fingerprint: next.clone(),
+        prepared_at: UnixTime::from_seconds(1_700_000_000),
+        until: UnixTime::from_seconds(1_707_776_000),
+        activate_by: UnixTime::from_seconds(1_705_184_000),
+        acked_devices: 1,
+        active_devices: 2,
+    });
+    assert_eq!(
+        ConfigTarget::server_key_prepare(&view, r1()).err(),
+        Some(text::SERVER_KEY_ALREADY_PENDING)
+    );
+    let d = dialog(
+        ConfigTarget::server_key_cancel(&view, r1()).unwrap(),
+        Instant::now(),
+    );
+    assert!(d.prompts().is_empty());
+    assert_eq!(d.confirm(), Some(ConfigChange::ServerKeyCancel));
+
+    let mut d = dialog(
+        ConfigTarget::server_key_activate(&view, r1()).unwrap(),
+        Instant::now(),
+    );
+    assert!(!d.loosens());
+    // The devices that haven't confirmed are named before the switch.
+    assert!(
+        d.lines().join(" ").contains("확인하지 않은 기기 1대"),
+        "{:?}",
+        d.lines()
+    );
+    d.set_typed(0, "yes");
+    assert!(d.confirm().is_none());
+    d.set_typed(0, SERVER_KEY_ACTIVATE_WORD);
+    assert_eq!(
+        d.confirm(),
+        Some(ConfigChange::ServerKeyActivate(ServerKeyRef {
+            fingerprint: next
+        }))
+    );
+
+    let mut d = dialog(ConfigTarget::device_ca_reset(Some(3), r1()), Instant::now());
+    assert!(!d.loosens());
+    d.set_typed(0, SERVER_KEY_ACTIVATE_WORD);
+    assert!(d.confirm().is_none());
+    d.set_typed(0, DEVICE_CA_RESET_WORD);
+    assert_eq!(d.confirm(), Some(ConfigChange::DeviceCaReset));
+
+    // The days left, and the warning under 60 days.
+    let line = text::server_cert_line(&cert);
+    assert!(line.contains("40"), "{line}");
+}
+
+// ------------------------------------------------------------------ sensitive columns, backup
+
+fn backup_summary() -> bridge_admin::proto::BackupSummaryView {
+    use bridge_admin::proto::{
+        BackupKeyView, BackupProfileView, BackupStamp, BackupSummaryView, EnvLabel, Sha256Hex,
+    };
+    BackupSummaryView {
+        created_at: BackupStamp::new("2026-12-08T10:00:00Z").unwrap(),
+        profiles: Bounded::new(vec![BackupProfileView {
+            profile_id: ProfileId::new(format!("prof-{}", "cd".repeat(16))).unwrap(),
+            kind: ProfileKind::Db,
+            env_label: EnvLabel::Dev,
+        }])
+        .unwrap(),
+        ssh_keys: Bounded::new(vec![BackupKeyView {
+            key_id: SshKeyId::new(format!("key-{}", "ab".repeat(16))).unwrap(),
+            name: DisplayName::new("ops key").unwrap(),
+            fingerprint: SshFingerprint::new(ssh_fp('K')).unwrap(),
+        }])
+        .unwrap(),
+        sha256: Sha256Hex::new(format!("sha256:{}", "ab".repeat(32))).unwrap(),
+    }
+}
+
+const GOOD_PASSPHRASE: &str = "correct horse battery";
+
+#[test]
+fn sensitive_patterns_are_canonical_and_need_yes() {
+    let id = ProfileId::new(format!("prof-{}", "cd".repeat(16))).unwrap();
+    let words: Vec<String> = ["Token*", "password", "password"]
+        .map(str::to_owned)
+        .to_vec();
+    let mut d = dialog(
+        ConfigTarget::profile_sensitive_set(&id, &words, r1()).unwrap(),
+        Instant::now(),
+    );
+    // The daemon refuses a drop during the lock, not the client: the dialog stays open.
+    assert!(!d.loosens());
+    assert!(d.lines().join("\n").contains("password, token*"));
+    assert!(d.warnings().join("\n").contains("보안 경계가 아닙니다"));
+    assert!(d.confirm().is_none());
+    d.set_typed(0, "yes");
+    let Some(ConfigChange::ProfileSensitiveSet(set)) = d.confirm() else {
+        panic!("not confirmed");
+    };
+    let sent: Vec<&str> = set.patterns.as_slice().iter().map(|p| p.as_str()).collect();
+    assert_eq!(sent, ["password", "token*"]);
+    // None at all is allowed (it drops them), and is said so.
+    let d = dialog(
+        ConfigTarget::profile_sensitive_set(&id, &[], r1()).unwrap(),
+        Instant::now(),
+    );
+    assert!(d.lines().join("\n").contains("없음"));
+    // A pattern that breaks the rule, and too many.
+    for bad in ["*", "a**b", "pass word", "pass-word", ""] {
+        assert!(
+            ConfigTarget::profile_sensitive_set(&id, &[bad.to_owned()], r1()).is_err(),
+            "{bad:?}"
+        );
+    }
+    let many: Vec<String> = (0..65).map(|i| format!("c{i}")).collect();
+    assert!(ConfigTarget::profile_sensitive_set(&id, &many, r1()).is_err());
+}
+
+#[test]
+fn a_backup_passphrase_is_masked_checked_and_never_shown() {
+    let t = Instant::now();
+    let path = abs("backups\\a.agtbak");
+    for target in [
+        ConfigTarget::backup_create(&path, r1()).unwrap(),
+        ConfigTarget::backup_inspect(&path, r1()).unwrap(),
+    ] {
+        let create = matches!(dialog(target.clone(), t).title(), "백업 만들기");
+        let mut d = dialog(target, t);
+        let prompts = d.prompts();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].expect.secret());
+        // The content note is always there: what is in, what is not, and the lost passphrase.
+        let warnings = d.warnings().join("\n");
+        for part in [
+            "프로필",
+            "암호화된 SSH 키",
+            "비밀번호",
+            "승인 키",
+            "감사 기록",
+        ] {
+            assert!(warnings.contains(part), "{part}: {warnings}");
+        }
+        assert!(d.confirm().is_none());
+        d.set_typed(0, "elevenchars");
+        assert!(!d.ready() && d.confirm().is_none());
+        d.set_typed(0, GOOD_PASSPHRASE);
+        let change = d.confirm().expect("ready");
+        // Nowhere in what is printed or logged.
+        let shown = format!("{change:?} {d:?}");
+        assert!(!shown.contains(GOOD_PASSPHRASE), "{shown}");
+        let all = format!("{} {}", d.lines().join(" "), d.warnings().join(" "));
+        assert!(!all.contains(GOOD_PASSPHRASE));
+        match change {
+            ConfigChange::BackupCreate(b) => {
+                assert!(create);
+                assert_eq!(b.passphrase.expose(), GOOD_PASSPHRASE);
+                assert_eq!(b.path.as_str(), path);
+                assert!(
+                    d.loosens(),
+                    "a backup takes keys out: refused during the lock"
+                );
+            }
+            ConfigChange::BackupInspect(b) => {
+                assert!(!create);
+                assert_eq!(b.passphrase.expose(), GOOD_PASSPHRASE);
+                assert!(!d.loosens(), "opening a file changes nothing");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // Only an absolute path.
+    assert!(ConfigTarget::backup_create("backups/a.bak", r1()).is_err());
+}
+
+#[test]
+fn a_restore_carries_the_shown_hash_and_needs_the_word() {
+    use bridge_admin::proto::BACKUP_RESTORE_WORD;
+    let summary = backup_summary();
+    let path = abs("backups\\a.agtbak");
+    let mut d = dialog(
+        ConfigTarget::backup_restore(&path, &summary, r1()).unwrap(),
+        Instant::now(),
+    );
+    assert!(
+        d.loosens(),
+        "it adds profiles and keys: refused during the lock"
+    );
+    let lines = d.lines().join("\n");
+    assert!(lines.contains(summary.sha256.as_str()), "{lines}");
+    assert!(lines.contains("ops key"));
+    let warnings = d.warnings().join("\n");
+    assert!(warnings.contains("호스트 키") && warnings.contains("다시 승인"));
+    assert!(warnings.contains("비밀번호"));
+    assert_eq!(d.prompts().len(), 2);
+    d.set_typed(0, GOOD_PASSPHRASE);
+    assert!(d.confirm().is_none(), "the word is missing");
+    d.set_typed(1, "백업 복원 ");
+    assert!(d.confirm().is_none(), "padded");
+    d.set_typed(1, BACKUP_RESTORE_WORD);
+    let Some(ConfigChange::BackupRestore(r)) = d.confirm() else {
+        panic!("not confirmed");
+    };
+    assert_eq!(r.sha256_confirm, summary.sha256);
+    assert_eq!(r.passphrase.expose(), GOOD_PASSPHRASE);
+    assert!(!format!("{r:?}").contains(GOOD_PASSPHRASE));
+}
+
+#[test]
+fn the_backup_results_are_worded_without_a_save_for_a_look() {
+    use bridge_admin::proto::{
+        BackupRestoredView, ConfigDone, ConfigSave, ConfigSaved, OkResult, ProfileRef,
+    };
+    let say = |change| {
+        text::ok_result(&OkResult::ConfigSaved(ConfigSaved {
+            change,
+            save: ConfigSave::Saved,
+        }))
+    };
+    let looked = say(ConfigDone::BackupInspected(backup_summary()));
+    assert!(looked.contains(&format!("sha256:{}", "ab".repeat(32))));
+    assert!(!looked.contains("저장됨"), "{looked}");
+    let made = say(ConfigDone::BackupCreated(backup_summary()));
+    assert!(made.contains("저장됨") && made.contains("backup verify"));
+    let restored = say(ConfigDone::BackupRestored(BackupRestoredView {
+        profiles: 2,
+        ssh_keys: 1,
+        skipped: 3,
+    }));
+    assert!(restored.contains("호스트 키") && restored.contains("다시 승인"));
+    let set = say(ConfigDone::ProfileSensitiveSaved(ProfileRef {
+        profile_id: ProfileId::new(format!("prof-{}", "cd".repeat(16))).unwrap(),
+    }));
+    assert!(set.contains("민감한 열"));
+    // The new refusal is worded, and says nothing was changed.
+    let wrong = text::error_code(ErrorCode::WrongPassphrase);
+    assert!(wrong.contains("암호") && wrong.contains("바꾸지 않았습니다"));
+    // The wording rules of the other texts: no "failed", no "normal", no isolation words.
+    let mut all = vec![looked, made, restored, set, wrong.to_owned()];
+    for list in [
+        &text::SENSITIVE_WARNING[..],
+        &text::BACKUP_CONTENT_NOTE[..],
+        &text::BACKUP_RESTORE_WARNING[..],
+    ] {
+        all.extend(list.iter().map(|l| (*l).to_owned()));
+    }
+    all.extend([
+        text::BACKUP_PASSPHRASE_PROMPT.to_owned(),
+        text::BACKUP_PASSPHRASE_AGAIN_PROMPT.to_owned(),
+        text::BACKUP_PASSPHRASE_DIFFERENT.to_owned(),
+        text::BACKUP_RESTORE_PROMPT.to_owned(),
+        text::SENSITIVE_YES_PROMPT.to_owned(),
+        text::BACKUP_TITLE.to_owned(),
+        text::BACKUP_PATH_LABEL.to_owned(),
+        text::BACKUP_PASSPHRASE_NOTE.to_owned(),
+        text::BACKUP_LOCKED_NOTE.to_owned(),
+        text::BACKUP_RESTORE_NEEDS_INSPECT.to_owned(),
+        text::BACKUP_RESTORE_OTHER_FILE.to_owned(),
+        text::BACKUP_INSPECTED_TITLE.to_owned(),
+        text::error_code(ErrorCode::AlreadyExists).to_owned(),
+        text::error_code(ErrorCode::FingerprintMismatch).to_owned(),
+        text::error_code(ErrorCode::ConfigLocked).to_owned(),
+    ]);
+    all.extend(text::backup_summary_lines(&backup_summary()));
+    for t in &all {
+        assert!(!t.contains("실패") && !t.contains("정상"), "{t:?}");
+        for word in ["restricted", "workspace", "제한 모드", "격리됨", "샌드박스"] {
+            assert!(!t.contains(word), "{word}: {t:?}");
+        }
+    }
 }

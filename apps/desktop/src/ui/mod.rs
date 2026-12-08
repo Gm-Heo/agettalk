@@ -1,16 +1,21 @@
 //! egui drawing. It only draws what `admin_view` decides, and reports the owner's input as
 //! [`UiAction`]s, which [`crate::model::Model::act`] turns into view-model calls.
 
+pub mod agent_icon;
 pub mod audit;
 pub mod config;
 pub mod config_dialog;
 pub mod devices;
 pub mod english;
+pub mod grain;
 pub mod help;
+pub mod mcp;
+pub mod motion;
 pub mod pairing;
 pub mod qr;
 pub mod revoke;
 mod risky;
+pub mod schedule;
 #[cfg(test)]
 mod screen_tests;
 pub mod shell;
@@ -25,7 +30,7 @@ pub mod warnings;
 use std::collections::HashMap;
 use std::time::Instant;
 
-use admin_view::config::{ConfigScreen, ConfigTarget, Zeroizing};
+use admin_view::config::{ConfigList, ConfigScreen, ConfigTarget, Zeroizing};
 use admin_view::dialog::Dialog;
 use admin_view::text;
 use bridge_admin::proto::{DeviceId, SessionId};
@@ -78,6 +83,14 @@ pub enum UiAction {
     SetConfigTyped(usize, Zeroizing<String>),
     /// The configuration dialog's button.
     ConfirmConfig,
+    /// "방화벽 규칙 다시 맞추기…" on the network screen (Windows): the rule as the saved settings
+    /// want it, through the one administrator prompt.
+    FirewallRetry,
+    /// "감지" or "미리보기" of one agent (`mcpDetect`, `mcpPreview`). **A read**: the daemon runs
+    /// and writes nothing.
+    ConfigRead(ConfigList),
+    /// The one-time token window's close button: the token is dropped (and wiped).
+    McpTokenClose,
 }
 
 /// Widgets that the frame tests look for.
@@ -108,6 +121,34 @@ pub enum Probe {
     ConfigCancel,
     /// The first row's change button on a configuration screen (rooms: "지우기…").
     ConfigRow,
+    /// The first AI CLI profile's "폴더 이름…" button.
+    ExecLabels,
+    /// The AI chat screen's root folder "변경…" button.
+    AiRootChange,
+    /// The first agent's "정보 수정…" and "모델·실행 위치 변경…" buttons.
+    AiAgentEdit,
+    AiModelEdit,
+    /// The model form's "MCP 사용" and "MCP 쓰기 허용" boxes.
+    AiMcpOn,
+    AiMcpRw,
+    /// The first agent's "MCP 연결과 모델 목록…" button, and that step's save button.
+    AiModelList,
+    AiModelListSave,
+    /// The MCP screen's first agent: "감지", "미리보기", "적용…", "읽기 토큰 발급…".
+    McpDetect,
+    McpPreview,
+    McpApply,
+    McpTokenIssue,
+    /// The first feature's switch button, and "검증 버전 추가…".
+    McpFeature,
+    McpVerifiedAdd,
+    /// The one-time token window's copy and close buttons.
+    McpTokenCopy,
+    McpTokenClose,
+    /// The "AI 예약" screen's first schedule: "일시정지…", "다시 시작…", "삭제…".
+    SchedulePause,
+    ScheduleResume,
+    ScheduleDelete,
     AuditLoad,
     Shutdown,
 }
@@ -191,12 +232,21 @@ pub fn draw(
             Screen::Shutdown => shutdown::draw(ui, model, now, &mut frame),
             Screen::Warnings => warnings::draw(ui, model, now),
             Screen::Help => help::draw(ui, model),
-            Screen::Network => config::network(ui, config_ui, model, now, &mut frame),
+            Screen::Network => {
+                config::network(ui, config_ui, model, now, &mut frame);
+                config::server_keys(ui, model, now, &mut frame);
+            }
             Screen::Profiles => config::profiles(ui, config_ui, model, now, &mut frame),
+            Screen::ExecProfiles => config::exec_profiles(ui, config_ui, model, now, &mut frame),
+            Screen::AiChat => config::ai_chat(ui, config_ui, model, now, &mut frame),
+            Screen::Mcp => mcp::draw(ui, config_ui, model, now, &mut frame),
+            Screen::Schedules => schedule::draw(ui, model, now, &mut frame),
             Screen::SshKeys => config::ssh_keys(ui, config_ui, model, now, &mut frame),
             Screen::HostKeys => config::host_keys(ui, model, now, &mut frame),
             Screen::ApprovalKeys => config::approval_keys(ui, model, now, &mut frame),
             Screen::Rooms => config::rooms(ui, model, now, &mut frame),
+            Screen::Activity => config::activity(ui, config_ui, model, now, &mut frame),
+            Screen::Backup => config::backup(ui, config_ui, model, now, &mut frame),
         },
     );
     if shell.screen != Screen::Pairing {
@@ -228,6 +278,11 @@ pub fn draw(
             }
             None => {}
         }
+    }
+    // The one-time token window: drawn whatever the language and over any screen, so that the
+    // only display of the value is not missed.
+    if let Some(reveal) = &model.mcp_token {
+        mcp::token_window(ui.ctx(), out.content_rect, reveal, &mut frame);
     }
     // The fields of a configuration dialog that is gone: egui forgets them (undo included).
     let open = match model.vm.dialog() {

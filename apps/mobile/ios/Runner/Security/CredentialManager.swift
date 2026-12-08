@@ -114,8 +114,103 @@ enum CredentialManager {
     }
   }
 
+  /// Device certificate renewal (PROTOCOL.md §1.3), the same rules as Kotlin
+  /// `CredentialManager.renew`: only the certificate of the active record changes, for the
+  /// **same** key and device; [caCertDer] must also have signed the certificate stored now; the
+  /// new one must end later. Any failure leaves the record unchanged. The old certificate stays
+  /// in the Keychain under the same label (removed with the bridge): if the record write did not
+  /// survive a power loss, the old record still finds its identity. **미검증 (Mac 빌드 필요).**
+  static func renew(
+    bridgeId: String, alias: String, deviceId: String, certificateDer: [UInt8],
+    caCertDer: [UInt8]
+  ) throws {
+    try locked {
+      guard try bridgeIdOf(alias) == bridgeId, KeyAliases.isUuid(deviceId) else {
+        throw SecurityError(ErrorCodes.invalidArgument)
+      }
+      guard let record = try CredentialStore.read(bridgeId) else {
+        throw SecurityError(ErrorCodes.credentialMissing)
+      }
+      guard record.keyAlias == alias, record.deviceId == deviceId else {
+        throw SecurityError(ErrorCodes.invalidArgument)
+      }
+      let spki = try requireKey(alias)
+      try DeviceCertificate.verifyIssued(
+        certificateDer: certificateDer, caDer: caCertDer, keySpki: spki, deviceId: deviceId,
+        now: Date())
+      let current = try DeviceCertificate.parse(record.certificateDer)
+      let renewed = try DeviceCertificate.parse(certificateDer)
+      guard DeviceCertificate.isSigned(current, byCa: caCertDer),
+        renewed.notAfter > current.notAfter
+      else { throw SecurityError(ErrorCodes.certInvalid) }
+      try CredentialStore.addCertificate(certificateDer, label: alias)
+      guard (try? CredentialStore.identity(certificateDer: certificateDer, keySpki: spki)) != nil
+      else {
+        throw SecurityError(ErrorCodes.keyFailure)
+      }
+      try CredentialStore.write(
+        BridgeCredential(
+          bridgeId: record.bridgeId, pin: record.pin, keyAlias: alias, deviceId: deviceId,
+          serviceEndpoint: record.serviceEndpoint, certificateDer: certificateDer,
+          displayName: record.displayName))
+    }
+  }
+
   static func get(bridgeId: String) throws -> BridgeCredential? {
     try locked { try CredentialStore.read(bridgeId) }
+  }
+
+  /// The announced next server key (PROTOCOL.md §1.4), checked against the **stored** pin by
+  /// [ServerKeyHandover.verify] and kept beside the record. **미검증 (Mac 빌드 필요).**
+  static func pinNext(
+    bridgeId: String, nextSpki: [UInt8], currentSpki: [UInt8], until: String,
+    signature: [UInt8]
+  ) throws -> NextPin {
+    try locked {
+      guard let record = try CredentialStore.read(bridgeId) else {
+        throw SecurityError(ErrorCodes.credentialMissing)
+      }
+      let untilMs = try ServerKeyHandover.untilMillis(until, now: Date())
+      let next = try ServerKeyHandover.verify(
+        bridgeId: bridgeId, currentPin: record.pin, currentSpki: currentSpki,
+        nextSpki: nextSpki, until: until, signature: signature)
+      let pinned = NextPin(pin: next, untilMillis: untilMs)
+      try NextPinStore.write(bridgeId, pinned)
+      return pinned
+    }
+  }
+
+  static func clearNext(bridgeId: String) throws {
+    try locked { try NextPinStore.delete(bridgeId) }
+  }
+
+  /// The next pin while it is still accepted.
+  static func nextPin(bridgeId: String) throws -> NextPin? {
+    try locked { try liveNext(bridgeId) }
+  }
+
+  /// A connection with the announced next pin worked: it becomes the pin. Only the stored,
+  /// unexpired next pin. **미검증 (Mac 빌드 필요).**
+  static func promote(bridgeId: String, pin: SpkiPin) throws {
+    try locked {
+      guard let record = try CredentialStore.read(bridgeId) else {
+        throw SecurityError(ErrorCodes.credentialMissing)
+      }
+      guard let next = try liveNext(bridgeId), next.pin.sameAs(pin) else {
+        throw SecurityError(ErrorCodes.pinMismatch)
+      }
+      try CredentialStore.write(
+        BridgeCredential(
+          bridgeId: record.bridgeId, pin: next.pin, keyAlias: record.keyAlias,
+          deviceId: record.deviceId, serviceEndpoint: record.serviceEndpoint,
+          certificateDer: record.certificateDer, displayName: record.displayName))
+      try NextPinStore.delete(bridgeId)
+    }
+  }
+
+  private static func liveNext(_ bridgeId: String) throws -> NextPin? {
+    guard let next = try NextPinStore.read(bridgeId) else { return nil }
+    return Int64(Date().timeIntervalSince1970 * 1000) < next.untilMillis ? next : nil
   }
 
   /// Every readable record (damaged ones are left out; `credential.get` reports them), sorted by
@@ -133,6 +228,7 @@ enum CredentialManager {
         try SecureEnclaveKeys.delete(tag: tag)
       }
       try CredentialStore.deleteCertificates { $0.hasPrefix(prefix) }
+      try NextPinStore.delete(bridgeId)
       try CredentialStore.delete(bridgeId)
     }
   }
@@ -144,7 +240,11 @@ enum CredentialManager {
       guard let record = try CredentialStore.read(bridgeId), record.keyAlias == alias else {
         throw SecurityError(ErrorCodes.credentialMissing)
       }
-      guard record.pin.sameAs(pin) else { throw SecurityError(ErrorCodes.credentialPinConflict) }
+      // The announced next pin too (SEC-KEY-05), only while it is accepted.
+      let next = try liveNext(bridgeId)
+      guard record.pin.sameAs(pin) || next?.pin.sameAs(pin) == true else {
+        throw SecurityError(ErrorCodes.credentialPinConflict)
+      }
       let spki = try requireKey(alias)
       let cert = try DeviceCertificate.parse(record.certificateDer)
       try DeviceCertificate.requireUsable(cert, keySpki: spki, now: Date())

@@ -25,6 +25,7 @@ import 'package:flutter_test/flutter_test.dart';
 import '../support/fake_bridge.dart';
 
 const hostKey = 'SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE';
+const sshKeyFp = 'SHA256:AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM';
 const digest = 'sha256:abababababababababababababababababababababababababababababababab';
 
 Future<void> _flush(WidgetTester t, [int n = 4]) async {
@@ -65,6 +66,8 @@ class UiHarness {
     String requestId = 'conn-1',
     String cwd = '',
     String id = 'ch-1',
+    String? keyId,
+    String? keyFingerprint,
   }) => challengePayload(
     challengeId: id,
     kind: ChallengeKind.byWire[kind]!,
@@ -79,6 +82,8 @@ class UiHarness {
     profileDigest: digest,
     cwd: cwd,
     hostKey: hostKey,
+    keyId: keyId,
+    keyFingerprint: keyFingerprint,
     text: text,
     nonce: base64Url.encode(List.filled(32, 5)).replaceAll('=', ''),
     expiresAt: '2026-12-03T00:00:30.000Z',
@@ -244,7 +249,15 @@ void main() {
     }, roomId: 'room-1', crid: entry.clientRequestId);
     h.bridge.event(
       'approval.challenge',
-      h.challenge(id: 'ch-9', kind: 'ssh.exec', text: text, requestId: 'req-7', cwd: '/home/test'),
+      h.challenge(
+        id: 'ch-9',
+        kind: 'ssh.exec',
+        text: text,
+        requestId: 'req-7',
+        cwd: '/home/test',
+        keyId: 'key-1',
+        keyFingerprint: sshKeyFp,
+      ),
       roomId: 'room-1',
     );
     await _flush(t, 10);
@@ -259,6 +272,9 @@ void main() {
     expect(inField('approval-target', find.text('support@host.example:22')), findsOneWidget);
     expect(inField('approval-cwd', find.text('/home/test')), findsOneWidget);
     expect(inField('approval-hostkey', find.text(hostKey)), findsOneWidget);
+    // L3: the SSH key's id and public-key fingerprint, both signed.
+    expect(inField('approval-keyid', find.text('key-1')), findsOneWidget);
+    expect(inField('approval-keyid', find.text(sshKeyFp)), findsOneWidget);
     expect(inField('approval-profile', find.textContaining('prof-1')), findsOneWidget);
     expect(inField('approval-profile', find.textContaining(digest)), findsOneWidget);
     expect(inField('approval-room', find.textContaining('room-1')), findsOneWidget);
@@ -346,6 +362,7 @@ void main() {
       DbCell(tag: DbCellTag.int_, v: '0'),
       DbCell(tag: DbCellTag.bool_, v: 'false'),
       DbCell(tag: DbCellTag.bytes, len: 2048),
+      DbCell(tag: DbCellTag.masked),
     ];
     await t.pumpWidget(
       _wrap(Column(children: [for (final c in cells) DbCellView(cell: c)])),
@@ -364,6 +381,8 @@ void main() {
     expect(find.text('bool'), findsOneWidget);
     expect(find.textContaining('2.0 KiB'), findsOneWidget);
     expect(find.textContaining('내용 표시 안 함'), findsOneWidget);
+    expect(find.byKey(const ValueKey('cell-masked')), findsOneWidget);
+    expect(find.textContaining('가려짐'), findsOneWidget);
   });
 
   testWidgets('truncation is shown (terminal, DB, SFTP) and long output folds', (t) async {
@@ -538,6 +557,8 @@ void main() {
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await t.pump();
+    // 2분 백그라운드 유예 타이머(L12)를 끝낸다: 화면 잠금은 기기 인증 없이 풀리지 않는다.
+    h.repo.unlock();
   });
 
   testWidgets('large text and landscape render without overflow', (t) async {
@@ -592,5 +613,7 @@ void main() {
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await t.pump();
+    // 2분 백그라운드 유예 타이머(L12)를 끝낸다: 화면 잠금은 기기 인증 없이 풀리지 않는다.
+    h.repo.unlock();
   });
 }

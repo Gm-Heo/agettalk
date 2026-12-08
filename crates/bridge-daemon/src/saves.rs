@@ -1419,6 +1419,49 @@ impl Saves {
         changed
     }
 
+    // ------------------------------------------------------------- certificate renewal
+
+    /// At start, before any connection: the grace certificates that were on disk.
+    pub(crate) fn restore_cert_grace(
+        &self,
+        grace: impl IntoIterator<Item = (String, bridge_security::registry::CertGrace)>,
+    ) {
+        self.lock().registry.restore_grace(grace);
+    }
+
+    /// A device certificate renewal, in memory (PROTOCOL.md §1.3). Only after it is on disk: it
+    /// makes a new certificate valid. **Refused with a poisoned mutex** (A31), like a grant.
+    /// False: revoked meanwhile, or the presented serial is no longer valid; nothing changed.
+    pub(crate) fn apply_renewal(
+        &self,
+        device_id: &str,
+        presented_serial: &str,
+        new_serial_hex: &str,
+        new_not_after: OffsetDateTime,
+    ) -> bool {
+        let Some(mut g) = self.sound() else {
+            return false;
+        };
+        let changed = g
+            .registry
+            .renew(device_id, presented_serial, new_serial_hex, new_not_after);
+        if changed {
+            g.devices_changed();
+        }
+        changed
+    }
+
+    /// The device used its current certificate: its grace certificate is no longer accepted,
+    /// from now on (memory first, then disk, like any removal). True if one was removed.
+    pub(crate) fn confirm_renewal(&self, device_id: &str, serial_hex: &str) -> bool {
+        let mut g = self.lock();
+        let changed = g.registry.confirm(device_id, serial_hex);
+        if changed {
+            g.devices_changed();
+        }
+        changed
+    }
+
     // ------------------------------------------------------------- rejections
 
     /// Call this for each rejection, after it took effect. If there is no room for its audit
@@ -1723,6 +1766,13 @@ impl Saves {
     }
 
     // ------------------------------------------------------------- shutdown
+
+    /// Cut every connection after a server key or Device CA change (SEC-KEY-05, SEC-KEY-07).
+    /// Returns how many were cut.
+    pub(crate) fn cut_all_for_key_change(&self) -> usize {
+        let cut = self.lock().control.begin_cut_all();
+        cut.cut()
+    }
 
     /// Refuse every new connection for good, and cut the existing ones.
     pub(crate) fn stop_connections(&self) {

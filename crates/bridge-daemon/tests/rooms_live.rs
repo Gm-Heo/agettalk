@@ -31,7 +31,7 @@ use rcgen::{
 };
 use russh::keys::PrivateKey;
 use russh::keys::ssh_key::private::Ed25519Keypair;
-use russh::server::{self, Auth, Msg as SMsg};
+use russh::server::{self, Auth, Msg as SMsg, Response};
 use russh::{Channel, ChannelId, ChannelMsg};
 use russh_sftp::protocol::{
     File, FileAttributes, FileMode, Handle, Name, SftpHandle, Status, StatusCode, Version,
@@ -54,6 +54,8 @@ const DB_USER: &str = "reader";
 const DB_NAME: &str = "shop";
 const TLS_NAME: &str = "db.test";
 const HOME: &str = "/home/test";
+/// The one-time code that the fake SSH server asks for over keyboard-interactive (L2).
+const KBD_CODE: &str = "otp-482913-never-logged";
 
 // ---------------------------------------------------------------- log capture
 
@@ -133,6 +135,11 @@ struct Phone {
 }
 
 async fn phone(h: &BridgeHandle) -> Phone {
+    phone_with(h, &[]).await
+}
+
+/// [`phone`] with more device permissions (as the PC would grant them).
+async fn phone_with(h: &BridgeHandle, extra: &[&str]) -> Phone {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let spki = rcgen::SubjectPublicKeyInfo::from_der(&key.subject_public_key_info()).unwrap();
     let id = uuid::Uuid::new_v4().to_string();
@@ -151,6 +158,7 @@ async fn phone(h: &BridgeHandle) -> Phone {
     let mut permissions: std::collections::BTreeSet<String> =
         perm::default_grant().into_iter().collect();
     permissions.insert(perm::ROOM_CREATE.into());
+    permissions.extend(extra.iter().map(|p| (*p).to_owned()));
     h.seed_device(DeviceRecord {
         device_id: id.clone(),
         name: "test-phone".into(),
@@ -173,6 +181,11 @@ async fn phone(h: &BridgeHandle) -> Phone {
 }
 
 async fn ws(h: &BridgeHandle, p: &Phone) -> Ws {
+    ws_hello(h, p).await.0
+}
+
+/// A WebSocket and its `hello`.
+async fn ws_hello(h: &BridgeHandle, p: &Phone) -> (Ws, Value) {
     let cfg: Arc<ClientConfig> = Arc::new(
         pinned_client_config(
             &h.state().identity.server_fingerprint(),
@@ -201,7 +214,14 @@ async fn ws(h: &BridgeHandle, p: &Phone) -> Ws {
             .unwrap()
             .contains(&json!("rooms.v1"))
     );
-    ws
+    // S6b: AI rooms are served by every bridge.
+    assert!(
+        hello["payload"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("ai.v1"))
+    );
+    (ws, hello)
 }
 
 /// The next text event (pings skipped).
@@ -308,6 +328,7 @@ fn sign(key: &KeyPair, c: &Value) -> String {
         "ssh.connect" => ChallengeKind::SshConnect,
         "ssh.exec" => ChallengeKind::SshExec,
         "db.connect" => ChallengeKind::DbConnect,
+        "db.export" => ChallengeKind::DbExport,
         _ => ChallengeKind::DbQuery,
     };
     let binding = ChallengeBinding {
@@ -323,6 +344,7 @@ fn sign(key: &KeyPair, c: &Value) -> String {
         profile_digest: hex32("profileDigest"),
         cwd: s("cwd"),
         key_id: c["keyId"].as_str().map(str::to_owned),
+        key_fingerprint: c["keyFingerprint"].as_str().map(str::to_owned),
         host_key: c["hostKey"].as_str().map(str::to_owned),
         text_digest: sha256(s("text").as_bytes()),
     };
@@ -351,11 +373,15 @@ async fn approve(ws: &mut Ws, key: &KeyPair, challenge: &Value) -> String {
 }
 
 async fn ssh_profile(h: &BridgeHandle, port: u16) -> String {
+    ssh_profile_with(h, port, AuthMethod::Password).await
+}
+
+async fn ssh_profile_with(h: &BridgeHandle, port: u16, auth_method: AuthMethod) -> String {
     let spec = ProfileSpec {
         kind: RoomKind::Ssh,
         env_label: EnvLabel::Development,
         target: RoomTarget::Ssh(Endpoint::new(SSH_USER, "127.0.0.1", port).unwrap()),
-        auth_method: AuthMethod::Password,
+        auth_method,
         key_id: None,
         read_only: false,
         registered_logs: vec!["/var/log/app.log".into()],
@@ -447,6 +473,8 @@ async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
 #[derive(Default)]
 struct ServerLog {
     passwords: Mutex<Vec<String>>,
+    /// keyboard-interactive answers (the one-time code of the KI test).
+    kbd_answers: Mutex<Vec<String>>,
     execs: Mutex<Vec<String>>,
     /// SSH connections whose session task has ended.
     ended: AtomicUsize,
@@ -478,6 +506,34 @@ impl server::Handler for FakeSsh {
         } else {
             Auth::reject()
         })
+    }
+
+    /// keyboard-interactive (L2): one round, one hidden prompt; the answer is `KBD_CODE`.
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _submethods: &str,
+        response: Option<Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        match response {
+            None => Ok(Auth::Partial {
+                name: "".into(),
+                instructions: "".into(),
+                prompts: vec![("Verification code: ".into(), false)].into(),
+            }),
+            Some(mut r) => {
+                let answer = r
+                    .next()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                self.log.kbd_answers.lock().unwrap().push(answer.clone());
+                Ok(if user == SSH_USER && answer == KBD_CODE {
+                    Auth::Accept
+                } else {
+                    Auth::reject()
+                })
+            }
+        }
     }
 
     async fn channel_open_session(
@@ -910,6 +966,10 @@ async fn serve_mysql(
                 } else if sql == "SELECT a FROM rows250" {
                     let rows: Vec<Vec<&str>> = (0..250).map(|_| vec!["7"]).collect();
                     result_set(&mut *s, &["a"], &rows).await?;
+                } else if sql == "SELECT * FROM users" {
+                    result_set(&mut *s, &["name", "password"], &[vec!["7", "424242"]]).await?;
+                } else if sql == "SELECT name AS n, password AS p FROM users" {
+                    result_set(&mut *s, &["n", "p"], &[vec!["7", "424242"]]).await?;
                 } else {
                     write_pk(&mut *s, &mut seq, &err_packet(1064)).await?;
                 }
@@ -1069,6 +1129,56 @@ async fn ssh_room_plain_query_auto_ls_and_signed_rm() {
     h.shutdown().await;
 }
 
+/// L2: an SSH profile with keyboard-interactive auth. After the signed connect approval the
+/// server's own question is shown in `secret.request` (a `kbd-1-1` field, hidden); the code
+/// typed on the phone reaches the server and is never logged. A wrong code ends the attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyboard_interactive_asks_the_servers_question() {
+    let h = start().await;
+    let (port, server) = ssh_server("unused-password").await;
+    let a = phone(&h).await;
+    let mut wa = ws(&h, &a).await;
+    enroll(&h, &mut wa, &a).await;
+    let profile = ssh_profile_with(&h, port, AuthMethod::KeyboardInteractive).await;
+    let room = create_room(&mut wa, &profile).await;
+    trust_host(&h, &mut wa, &room, port).await;
+
+    // A wrong code: refused by the server, the attempt ends.
+    send(&mut wa, "room.connect", json!({"roomId": room})).await;
+    let ch = expect(&mut wa, "approval.challenge").await["payload"].clone();
+    assert!(ch.get("keyFingerprint").is_none(), "no key: {ch}");
+    approve(&mut wa, &a.approval, &ch).await;
+    let req = expect(&mut wa, "secret.request").await["payload"].clone();
+    assert_eq!(req["fields"][0]["field"], "kbd-1-1", "{req}");
+    assert_eq!(req["fields"][0]["prompt"], "Verification code:", "{req}");
+    send(
+        &mut wa,
+        "secret.submit",
+        json!({"attemptId": req["attemptId"], "field": "kbd-1-1", "value": "000000"}),
+    )
+    .await;
+    while next(&mut wa).await["type"] != "session.ended" {}
+    // A wrong secret delays the next attempt of this room by 1 s (§10.8 attempt limits).
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    // The right code: connected (one KI authentication counts once, whatever its rounds).
+    connect(&mut wa, &a, &room, &[("kbd-1-1", KBD_CODE)]).await;
+    assert_eq!(
+        *server.kbd_answers.lock().unwrap(),
+        vec!["000000".to_owned(), KBD_CODE.to_owned()]
+    );
+    let logs = String::from_utf8_lossy(&captured().lock().unwrap()).into_owned();
+    assert!(!logs.contains(KBD_CODE), "the one-time code was logged");
+    let audit = h.audit_log(200).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .all(|e| !e.detail.as_deref().unwrap_or("").contains(KBD_CODE))
+    );
+    drop(wa);
+    h.shutdown().await;
+}
+
 /// A DB room through the SSH tunnel: SSH password and DB password are asked separately, the
 /// SELECT is auto-allowed (read-only MySQL profile) and the result is cut at 200 rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1162,6 +1272,153 @@ async fn db_select_through_the_tunnel_with_limits() {
             .any(|q| q == "SET SESSION TRANSACTION READ ONLY")
     );
     drop(wa);
+    h.shutdown().await;
+}
+
+/// The first `db.result.schema` and `db.result.rows` after a submit, up to `db.result.done`.
+async fn db_result(ws: &mut Ws) -> (Value, Vec<Value>) {
+    let schema = expect(ws, "db.result.schema").await["payload"].clone();
+    let mut rows = Vec::new();
+    loop {
+        let e = next(ws).await;
+        match e["type"].as_str().unwrap() {
+            "db.result.rows" => rows.extend(e["payload"]["rows"].as_array().unwrap().clone()),
+            "db.result.done" => return (schema, rows),
+            "error" => panic!("{e}"),
+            _ => {}
+        }
+    }
+}
+
+/// L8 and L7 with a fake MySQL server: the profile's sensitive columns are masked before the
+/// result leaves the Bridge (by label; every column once the statement names one), the value,
+/// its length and NULL-ness are gone; an export needs the `db.export` device permission and a
+/// signed `db.export` approval every time (even for an allow-listed SELECT), and only then is
+/// the result unmasked and marked as an export.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sensitive_columns_are_masked_and_export_needs_its_own_approval() {
+    let h = start().await;
+    let (ssh_port, _server) = ssh_server("ssh-pw").await;
+    let pki = pki();
+    let (db_port, _queries) = mysql_server(&pki, "db-pw").await;
+    let anchor = h.root.join("db-ca.der");
+    std::fs::write(&anchor, &pki.ca_der).unwrap();
+    let spec = ProfileSpec {
+        kind: RoomKind::Db,
+        env_label: EnvLabel::Development,
+        target: RoomTarget::Db {
+            endpoint: Endpoint::new(DB_USER, "127.0.0.1", db_port).unwrap(),
+            database: DB_NAME.into(),
+            tunnel: Some(Tunnel {
+                endpoint: Endpoint::new(SSH_USER, "127.0.0.1", ssh_port).unwrap(),
+                auth_method: AuthMethod::Password,
+                key_id: None,
+            }),
+        },
+        auth_method: AuthMethod::Password,
+        key_id: None,
+        read_only: true,
+        registered_logs: Vec::new(),
+        db_channel_binding: Default::default(),
+        db_tls: None,
+    };
+    let done = h
+        .config_change(ChangeRequest::ProfileCreate(ProfileInput {
+            spec,
+            dialect: Some(DbDialect::MySql),
+            tls: TlsInput::File(anchor),
+            tls_server_name: Some(TLS_NAME.into()),
+        }))
+        .await
+        .unwrap();
+    let bridge_daemon::rooms::ChangeOutcome::ProfileCreated(profile) = done.outcome else {
+        panic!()
+    };
+    h.config_change(ChangeRequest::ProfileSensitiveSet(
+        profile.clone(),
+        vec!["*token*".into(), "password".into()],
+    ))
+    .await
+    .unwrap();
+    let a = phone_with(&h, &[bridge_rooms::sensitive::DB_EXPORT_PERMISSION]).await;
+    let mut wa = ws(&h, &a).await;
+    enroll(&h, &mut wa, &a).await;
+    let room = create_room(&mut wa, &profile).await;
+    trust_host(&h, &mut wa, &room, ssh_port).await;
+    connect(
+        &mut wa,
+        &a,
+        &room,
+        &[("sshPassword", "ssh-pw"), ("dbPassword", "db-pw")],
+    )
+    .await;
+
+    // By label.
+    send(
+        &mut wa,
+        "input.submit",
+        json!({"roomId": room, "mode": "direct", "text": "@c SELECT * FROM users"}),
+    )
+    .await;
+    // (The fake server's columns are all BIGINT.)
+    let (schema, rows) = db_result(&mut wa).await;
+    assert_eq!(schema["columns"][0].get("masked"), None);
+    assert_eq!(schema["columns"][1]["masked"], true);
+    assert_eq!(schema.get("export"), None);
+    assert_eq!(rows[0][0]["v"], "7");
+    assert_eq!(rows[0][1], json!({"t": "masked"}));
+    // An alias doesn't hide the column: the statement names it, so everything is masked.
+    send(
+        &mut wa,
+        "input.submit",
+        json!({"roomId": room, "mode": "direct",
+               "text": "@c SELECT name AS n, password AS p FROM users"}),
+    )
+    .await;
+    let (schema, rows) = db_result(&mut wa).await;
+    assert_eq!(schema["columns"][0]["masked"], true);
+    assert_eq!(rows[0], json!([{"t": "masked"}, {"t": "masked"}]));
+    assert!(!serde_json::to_string(&rows).unwrap().contains("424242"));
+
+    // Without the device permission: refused before anything else.
+    let b = phone(&h).await;
+    let mut wb = ws(&h, &b).await;
+    let c = send(
+        &mut wb,
+        "input.submit",
+        json!({"roomId": room, "mode": "direct", "text": "@c SELECT * FROM users", "export": true}),
+    )
+    .await;
+    assert_eq!(error_for(&mut wb, &c).await, "perm.denied");
+    // Only in direct mode.
+    let c = send(
+        &mut wa,
+        "input.submit",
+        json!({"roomId": room, "mode": "query", "text": "tables", "export": true}),
+    )
+    .await;
+    assert!(!error_for(&mut wa, &c).await.is_empty());
+
+    // With it: always a signed `db.export`, even though the SELECT is allow-listed.
+    send(
+        &mut wa,
+        "input.submit",
+        json!({"roomId": room, "mode": "direct", "text": "@c SELECT * FROM users", "export": true}),
+    )
+    .await;
+    assert_eq!(
+        expect(&mut wa, "command.prepared").await["payload"]["policy"],
+        "approval_required"
+    );
+    let ch = expect(&mut wa, "approval.challenge").await["payload"].clone();
+    assert_eq!(ch["kind"], "db.export");
+    approve(&mut wa, &a.approval, &ch).await;
+    let (schema, rows) = db_result(&mut wa).await;
+    assert_eq!(schema["export"], true);
+    assert_eq!(schema["columns"][1].get("masked"), None);
+    assert_eq!(rows[0][1]["v"], "424242");
+    drop(wa);
+    drop(wb);
     h.shutdown().await;
 }
 
@@ -1395,4 +1652,229 @@ async fn room_delete_is_for_its_creator_only_and_ends_its_session() {
     }));
     drop((wa, wb));
     h.shutdown().await;
+}
+
+/// S6b over the real WebSocket (`hello` announcing `ai.v1` is checked in [`ws`]): an AI command is checked like every
+/// other (a repeated `clientRequestId` is a duplicate before anything runs); envelope and payload
+/// `roomId` must agree; an unknown room looks like a room without the right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_commands_are_checked_on_the_websocket() {
+    let h = start().await;
+    let p = phone(&h).await;
+    let mut ws = ws(&h, &p).await;
+    let raw = |kind: &str, crid: &str, room: Option<&str>, payload: Value| {
+        let mut f = json!({"protocolVersion":1,"eventId":uuid::Uuid::new_v4().to_string(),
+            "type":kind,"clientRequestId":crid,"payload":payload});
+        if let Some(r) = room {
+            f["roomId"] = json!(r);
+        }
+        Message::Text(f.to_string().into())
+    };
+    let room = "room-0123456789abcdef0123456789abcdef";
+    ws.send(raw(
+        "message.send",
+        "c-1",
+        None,
+        json!({"roomId": room, "text": "x"}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(error_for(&mut ws, "c-1").await, "perm.denied");
+    ws.send(raw(
+        "message.send",
+        "c-1",
+        None,
+        json!({"roomId": room, "text": "x"}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(error_for(&mut ws, "c-1").await, "proto.duplicate");
+    ws.send(raw(
+        "room.stop",
+        "c-2",
+        Some("room-ffffffffffffffffffffffffffffffff"),
+        json!({"roomId": room}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(error_for(&mut ws, "c-2").await, "proto.invalid");
+    within_shutdown(&h).await;
+}
+
+/// S7 over the real WebSocket: `hello` carries the history's sequence and epoch; `sync.request`
+/// with them answers `sync.complete` with the same; `history.page` is checked (bounds, rights).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_sync_and_history_page_on_the_websocket() {
+    let h = start().await;
+    let p = phone(&h).await;
+    let (mut ws, hello) = ws_hello(&h, &p).await;
+    let epoch = hello["payload"]["historyEpoch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(epoch.len(), 32);
+    assert!(epoch.bytes().all(|b| b.is_ascii_hexdigit()));
+    let seq = hello["payload"]["sequence"].as_u64().unwrap();
+    let c = send(
+        &mut ws,
+        "sync.request",
+        json!({"afterSequence": seq, "historyEpoch": epoch}),
+    )
+    .await;
+    let done = expect(&mut ws, "sync.complete").await;
+    assert_eq!(done["clientRequestId"], c.as_str());
+    assert_eq!(done["payload"]["sequence"], seq);
+    assert_eq!(done["payload"]["historyEpoch"], epoch.as_str());
+    let room = "room-0123456789abcdef0123456789abcdef";
+    let c = send(
+        &mut ws,
+        "history.page",
+        json!({"roomId": room, "limit": 10}),
+    )
+    .await;
+    assert_eq!(error_for(&mut ws, &c).await, "perm.denied");
+    // Refused by the parser (no `clientRequestId` in the answer).
+    send(&mut ws, "history.page", json!({"roomId": room, "limit": 0})).await;
+    let e = next(&mut ws).await;
+    assert_eq!(e["type"], "error");
+    assert_eq!(e["payload"]["code"], "proto.invalid");
+    within_shutdown(&h).await;
+}
+
+/// The bridge-pty fixture built next to this test binary (`cargo build -p bridge-pty --bin
+/// agettalk-pty-fixture`).
+fn pty_fixture() -> std::path::PathBuf {
+    std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .skip(1)
+        .map(|d| d.join("agettalk-pty-fixture.exe"))
+        .find(|f| f.is_file())
+        .expect("build the fixture first: cargo build -p bridge-pty --bin agettalk-pty-fixture")
+}
+
+/// S7 review over the real WebSocket, with a real AI room: while live events of the room keep
+/// coming, a `sync.request` from `hello.sequence` S0 answers `sync.complete{W}`; every sequence
+/// S0+1..=W was seen before it (live or replayed), and after it no event with a sequence up to W
+/// arrives (the watermark drops the live copies the replay already carried).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_watermark_on_the_websocket() {
+    use bridge_daemon::rooms::exec::{ExecDone, ExecInput, ExecOutcome, ExecRequest};
+    let h = start().await;
+    let bin = h.root.join("bin");
+    let work = h.root.join("work");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let exe = bin.join("agettalk-pty-fixture.exe");
+    std::fs::copy(pty_fixture(), &exe).unwrap();
+    let change = h
+        .exec_measure(ExecRequest::Create {
+            input: ExecInput {
+                name: "Fixture".into(),
+                path: exe.to_string_lossy().into_owned(),
+                shell: false,
+                entry_files: vec![],
+                args: vec!["echo-stdin".into()],
+                resume_args: None,
+                cwd_choices: vec![work.to_string_lossy().into_owned()],
+                env_set: vec![],
+                env_pass: vec![],
+                approval: Default::default(),
+                readiness: bridge_rooms::exec_profile::Readiness::FirstOutput,
+                pty_default: bridge_rooms::exec_profile::PtySize::default(),
+            },
+            confirm: None,
+        })
+        .await
+        .unwrap();
+    let ExecDone::Changed {
+        outcome: ExecOutcome::Created(profile),
+        ..
+    } = h.exec_change(change).await.unwrap()
+    else {
+        panic!("not created")
+    };
+    let p = phone(&h).await;
+    let (mut ws, hello) = ws_hello(&h, &p).await;
+    let epoch = hello["payload"]["historyEpoch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let s0 = hello["payload"]["sequence"].as_u64().unwrap();
+    send(
+        &mut ws,
+        "room.create",
+        json!({"profileId": profile, "name": "fixture"}),
+    )
+    .await;
+    let room = loop {
+        let e = expect(&mut ws, "room.state").await;
+        if e["payload"]["phase"] == "active" {
+            break e["payload"]["roomId"].as_str().unwrap().to_owned();
+        }
+    };
+    // Live events keep coming while the replay runs.
+    for i in 0..8 {
+        send(
+            &mut ws,
+            "message.send",
+            json!({"roomId": room, "text": format!("m{i}")}),
+        )
+        .await;
+    }
+    let c = send(
+        &mut ws,
+        "sync.request",
+        json!({"afterSequence": s0, "historyEpoch": epoch}),
+    )
+    .await;
+    for i in 8..12 {
+        send(
+            &mut ws,
+            "message.send",
+            json!({"roomId": room, "text": format!("m{i}")}),
+        )
+        .await;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let w = loop {
+        let e = next(&mut ws).await;
+        assert_ne!(e["type"], "error", "{e}");
+        if e["type"] == "sync.complete" && e["clientRequestId"] == c.as_str() {
+            break e["payload"]["sequence"].as_u64().unwrap();
+        }
+        if let Some(s) = e["sequence"].as_u64() {
+            seen.insert(s);
+        }
+    };
+    assert!(w > s0);
+    let missing: Vec<u64> = (s0 + 1..=w).filter(|s| !seen.contains(s)).collect();
+    assert!(
+        missing.is_empty(),
+        "not seen before sync.complete: {missing:?}"
+    );
+    // Until the last message's end state: nothing at or below W any more.
+    let mut sent = 0;
+    let wait = async {
+        while sent < 12 {
+            let e = next(&mut ws).await;
+            assert_ne!(e["type"], "error", "{e}");
+            if let Some(s) = e["sequence"].as_u64() {
+                assert!(s > w, "an event at {s} after sync.complete {w}: {e}");
+            }
+            if e["type"] == "message.delivery" && e["payload"]["state"] == "sent" {
+                sent += 1;
+            }
+            if e["type"] == "sync.gap" {
+                assert!(e["payload"]["toSequence"].as_u64().unwrap() > w, "{e}");
+            }
+        }
+    };
+    // Some `sent` came before sync.complete: wait until the history has them all instead.
+    let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
+    within_shutdown(&h).await;
+}
+
+async fn within_shutdown(h: &BridgeHandle) {
+    tokio::time::timeout(LIMIT, h.shutdown()).await.unwrap();
 }

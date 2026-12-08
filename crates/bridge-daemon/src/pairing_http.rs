@@ -54,10 +54,14 @@ pub fn router(
         .with_state(mgr)
 }
 
-/// Every `401` (a wrong, used or mismatched token) counts against the request's source. A source
-/// with [`crate::netpolicy::PAIRING_FAILURES_PER_SOURCE`] of them gets `429` from then on, and
-/// the pairing manager never sees its requests, so another host on the network can't end the
-/// owner's pairing session with wrong tokens alone. Each request takes its place before it goes
+/// Every `401` (a wrong or mismatched token) but a replay of the right token
+/// ([`PairingError::is_token_replay`], counted by the session's own lockout) counts against the
+/// request's source
+/// ([`crate::netpolicy::source_key`]). A source with
+/// [`crate::netpolicy::PAIRING_FAILURES_PER_SOURCE`] of them gets `429` from then on, and the
+/// pairing manager never sees its requests. Wrong tokens never end the session anyway
+/// (SEC-DOS-04); this keeps a guessing host from flooding the manager and the log, and the
+/// session's total is only counted for a warning. Each request takes its place before it goes
 /// on (failures plus requests in flight stay below the share), so requests sent at the same time
 /// can't count more failures together; the place is given back unless the answer is `401`, also
 /// when the request is cancelled. A request without a known source (never on a real listener) is
@@ -81,12 +85,18 @@ async fn source_layer(
     };
     let response = next.run(req).await;
     if response.status() == StatusCode::UNAUTHORIZED
+        && response.extensions().get::<TokenReplay>().is_none()
         && let Some(a) = attempt
     {
         a.failed();
     }
     response
 }
+
+/// Marks a `401` that answered a replay of the right token ([`PairingError::is_token_replay`]):
+/// [`source_layer`] gives its place back instead of counting a wrong token. Never sent.
+#[derive(Debug, Clone, Copy)]
+struct TokenReplay;
 
 async fn lock_layer(State(locked): State<LockProbe>, req: Request, next: Next) -> Response {
     if locked() {
@@ -106,7 +116,7 @@ fn err(status: StatusCode, code: &str) -> Response {
 fn map_err(e: &PairingError) -> Response {
     // Logged without any token material.
     tracing::info!(error = %e, "pairing request rejected");
-    match e {
+    let mut response = match e {
         PairingError::Unauthorized => err(StatusCode::UNAUTHORIZED, "pairing.unauthorized"),
         PairingError::AlreadyUsed => err(StatusCode::UNAUTHORIZED, "pairing.already_used"),
         PairingError::CommitmentMismatch => {
@@ -124,7 +134,11 @@ fn map_err(e: &PairingError) -> Response {
         PairingError::Internal | PairingError::Active | PairingError::NotDeliverable => {
             err(StatusCode::INTERNAL_SERVER_ERROR, "internal")
         }
+    };
+    if e.is_token_replay() {
+        response.extensions_mut().insert(TokenReplay);
     }
+    response
 }
 
 /// Strict parse. The error is dropped on purpose: it could quote the body.
@@ -255,6 +269,95 @@ mod tests {
         assert_eq!(after.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
         // Three failures in all: the session is still open.
         assert_eq!(mgr.active_session(now), Some(ticket.session_id));
+    }
+
+    /// SEC-DOS-04: wrong tokens from many sources, far more than the old limit of five, never end
+    /// the owner's session; each source gets `429` after its share, and the right token still
+    /// gets through afterwards.
+    #[tokio::test]
+    async fn wrong_tokens_from_many_sources_never_end_the_session() {
+        let now = OffsetDateTime::now_utc();
+        let identity = Arc::new(BridgeIdentity::generate(&[], now).unwrap());
+        let mgr = Arc::new(PairingManager::new(
+            identity,
+            "wss://127.0.0.1:1/v1/ws".into(),
+            Box::new(|_| true),
+        ));
+        let ticket = mgr.start(now).unwrap();
+        let app = router(mgr.clone(), Arc::new(|| false), Hooks::default(), true);
+        for n in 0..20 {
+            let source = format!("192.168.1.{}", n + 10);
+            for expected in [401, 401, 429] {
+                let r = app.clone().oneshot(status_request(&source)).await.unwrap();
+                assert_eq!(r.status().as_u16(), expected, "{source}");
+            }
+        }
+        assert_eq!(mgr.active_session(now), Some(ticket.session_id));
+        // The phone's own token still works: the status of an unknown id is `404`, not `401`.
+        let mut req = Request::builder()
+            .uri("/pair/v1/status/x")
+            .header(TOKEN_HEADER, ticket.token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(PeerIp("192.168.1.200".parse().unwrap()));
+        let r = app.oneshot(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A4: the phone resending its CSR with the right token (a replay, `pairing.already_used`)
+    /// never uses up its source's share of wrong tokens: its status polls go on. The session's
+    /// own lockout still counts replays. Wrong tokens from the same source still use the share.
+    #[tokio::test]
+    async fn a_replay_of_the_right_token_is_not_a_wrong_token() {
+        let now = OffsetDateTime::now_utc();
+        let identity = Arc::new(BridgeIdentity::generate(&[], now).unwrap());
+        let mgr = Arc::new(PairingManager::new(
+            identity,
+            "wss://127.0.0.1:1/v1/ws".into(),
+            Box::new(|_| true),
+        ));
+        let ticket = mgr.start(now).unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let csr = rcgen::CertificateParams::new(vec![])
+            .unwrap()
+            .serialize_request(&key)
+            .unwrap();
+        let body = serde_json::to_vec(&CsrRequest {
+            pairing_token: ticket.token.as_str().to_owned(),
+            csr_der: bridge_security::rng::b64std(csr.der()),
+            device_name: "phone".into(),
+            platform: "android".into(),
+            client_commitment: "A".repeat(43),
+        })
+        .unwrap();
+        let app = router(mgr.clone(), Arc::new(|| false), Hooks::default(), true);
+        let source = "203.0.113.20";
+        let csr_request = || {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/pair/v1/csr")
+                .header("content-type", "application/json")
+                .body(Body::from(body.clone()))
+                .unwrap();
+            req.extensions_mut().insert(PeerIp(source.parse().unwrap()));
+            req
+        };
+        let first = app.clone().oneshot(csr_request()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        // More replays than the share of wrong tokens: each one `401`, never `429`.
+        let replays = crate::netpolicy::PAIRING_FAILURES_PER_SOURCE + 1;
+        for _ in 0..replays {
+            let r = app.clone().oneshot(csr_request()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+            assert!(r.extensions().get::<TokenReplay>().is_some());
+        }
+        assert!(mgr.active_session(now).is_some());
+        // Wrong tokens from that source still count: its share, then `429`.
+        for expected in [401, 401, 429] {
+            let r = app.clone().oneshot(status_request(source)).await.unwrap();
+            assert_eq!(r.status().as_u16(), expected);
+        }
     }
 
     /// A request that is cancelled (dropped) inside the handler gives its place back.

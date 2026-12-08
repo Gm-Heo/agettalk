@@ -20,3 +20,9 @@ abstract final class ProtocolLimits {
   /// QR 용량(바이너리 최대 ~2.9 KB)을 근거로 모바일 측에서 보수적으로 둔다.
   static const int maxQrPayloadBytes = 4 * 1024;
 }
+
+/// DB 오류의 거친 코드(PROTOCOL.md §10.6, L10): `mysql:<번호>`, `sqlstate:<5자>`,
+/// `ora:<번호>`. 서버의 메시지·값은 들어오지 않는다. Rust `RemoteError::db_detail` 과 같은 형태.
+final RegExp dbErrorDetailPattern = RegExp(
+  r'^(mysql:[0-9]{1,5}|sqlstate:[0-9A-Z]{5}|ora:[0-9]{1,10})$',
+);

@@ -27,6 +27,7 @@ import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 
+import '../protocol/ai_exec_profiles.dart';
 import '../protocol/approve_v1.dart';
 import '../protocol/envelope.dart';
 import '../protocol/incoming_event.dart';
@@ -34,9 +35,14 @@ import '../protocol/json_guard.dart';
 import '../protocol/message_types.dart';
 import '../protocol/protocol_exception.dart';
 import '../protocol/rooms.dart';
+import '../protocol/server_key.dart';
 import '../security/approval_key.dart';
 import '../security/security_exception.dart';
+import 'ai_rooms_controller.dart';
+import 'ai_talk_controller.dart';
 import 'bridge_session.dart';
+import 'cert_renewal.dart';
+import 'query_favorites.dart';
 import 'room_models.dart';
 import 'secret_input.dart';
 
@@ -69,9 +75,21 @@ class RoomRepository extends ChangeNotifier {
     this.autoReconnect = false,
     this.isDevFake = false,
     this.profileListTimeout = const Duration(seconds: 10),
+    this._aiTimer,
+    CertRenewer? certRenewer,
   }) : _keys = approvalKeys,
        _monotonic = monotonic ?? _defaultMonotonic(),
-       _wallClock = wallClock ?? DateTime.now;
+       _wallClock = wallClock ?? DateTime.now,
+       certRenewal = certRenewer == null
+           ? null
+           : CertRenewalCoordinator(certRenewer);
+
+  /// 기기 인증서 갱신 (PROTOCOL.md §1.3). 실제 등록에만 있다(가짜 Bridge·시험에는 없음).
+  final CertRenewalCoordinator? certRenewal;
+
+  /// 이만큼 열려 있던 연결이 끊기면 재접속 간격을 처음(1초)부터 다시 센다. 그보다 짧으면
+  /// `sync.complete` 를 받았을 때만 되돌린다(hello 직후 끊기는 연결로 1초 재접속이 이어지지 않게).
+  static const Duration stableConnection = Duration(seconds: 30);
 
   static Duration Function() _defaultMonotonic() {
     final sw = Stopwatch()..start();
@@ -93,6 +111,11 @@ class RoomRepository extends ChangeNotifier {
 
   /// `profile.list` 의 답을 기다리는 시간.
   final Duration profileListTimeout;
+
+  /// 앱이 백그라운드(잠금)에 있는 동안 원격 SSH·DB 연결을 남겨 두는 최대 시간 (요청서 §5 "연결
+  /// 최대 2분 유예", L12). 넘으면 이 폰이 연 세션마다 `room.disconnect` 를 보낸다. 복귀하면
+  /// 다시 연결해야 한다(비밀번호를 다시 넣는다).
+  static const Duration backgroundGrace = Duration(minutes: 2);
 
   final String bridgeId;
   final String deviceId;
@@ -120,12 +143,52 @@ class RoomRepository extends ChangeNotifier {
   final Map<String, _Pending> _pending = {};
   final EnrollmentView enrollment = EnrollmentView();
 
+  /// 질의·명령 템플릿 즐겨찾기 (L13). 메모리에만 있고 사용자가 저장할 때만 넣는다.
+  final QueryFavorites favorites = QueryFavorites();
+
+  /// AI CLI 방 (PROTOCOL.md §11). 연결·이벤트·잠금은 이 저장소가 넘겨 준다.
+  late final AiRoomsController ai = AiRoomsController(
+    approvalKeys: _keys,
+    clock: _monotonic,
+    now: _wallClock,
+    onChanged: _notify,
+    timer: _aiTimer,
+    // 기록 동기화까지 끝난 연결은 건강하다: 재접속 간격을 처음부터 센다.
+    onSyncComplete: () => _reconnectAttempt = 0,
+  );
+  final AiTimerFactory? _aiTimer;
+
+  /// AI Talk 단체방 (PROTOCOL.md §12, `ai.group.v1`). seq·재개 지점은 [ai] 의 것을 함께 쓰고, lane 의
+  /// 승인·화면·세션 이벤트는 [ai] 로 넘긴다.
+  late final AiTalkController talk = AiTalkController(
+    sync: ai.sync,
+    now: _wallClock,
+    forwardLane: (p, {crid, seq}) => ai.handleLane(p, crid: crid, seq: seq),
+    // 작업·스케줄 서명(§13.2). 게이트된 종류는 개발용 가짜 Bridge 에서만 끝까지 서명한다.
+    approvalKeys: _keys,
+    clock: _monotonic,
+    onChanged: _notify,
+    allowGatedSigning: isDevFake,
+  );
+
   /// 마지막 `room.create` 결과.
   String? createdRoomId;
   String? createError;
 
   Timer? _reconnectTimer;
   int _reconnectAttempt = 0;
+
+  /// 잠금(백그라운드) 시각: 단조 시계와 벽시계 둘 다. OS 가 앱을 멈춰 타이머가 늦어도 복귀 때
+  /// 둘 중 하나라도 [backgroundGrace] 를 넘었으면 정리한다(벽시계가 틀려도 일찍 끊을 뿐이다).
+  (Duration, DateTime)? _lockedAt;
+  Timer? _graceTimer;
+
+  /// 지금 연결이 열린(hello 를 받은) 단조 시각.
+  Duration? _connectedAt;
+
+  /// 다음 재접속 간격을 정하는 연속 실패 수(시험용).
+  @visibleForTesting
+  int get reconnectAttempt => _reconnectAttempt;
   bool _disposed = false;
   bool _locked = false;
 
@@ -187,19 +250,64 @@ class RoomRepository extends ChangeNotifier {
       return;
     }
     _session = s;
-    _reconnectAttempt = 0;
+    // 재접속 간격은 hello 가 아니라 sync.complete 또는 [stableConnection] 뒤에 되돌린다.
+    _connectedAt = _monotonic();
     hello = HelloPayloadView(
       s.hello.bridgeId,
       s.hello.deviceId,
       s.hello.supportsRooms,
     );
     link = LinkState.online;
-    s.events.listen(_onEvent);
+    s.events.listen((ev) {
+      // 닫기로 한 세션에 이미 쌓여 있던 이벤트는 적용하지 않는다(fail closed).
+      if (identical(s, _session) && s.isOpen) _onEvent(ev);
+    });
     unawaited(s.done.then((r) => _onClosed(s, r)));
     _sendTracked(
       Envelope.command(type: MessageTypes.roomList, payload: const {}),
       const _Pending(MessageTypes.roomList),
     );
+    // AI 방: 재개 지점부터 sync.request (hwm 은 sync.complete 에서만 바뀐다).
+    ai.onConnected(
+      link: _RepoAiLink(this),
+      bridgeId: s.hello.bridgeId,
+      deviceId: s.hello.deviceId,
+      historyEpoch: s.hello.historyEpoch,
+      supportsAi: s.hello.supportsAi,
+      helloSequence: s.hello.sequence,
+    );
+    talk.onConnected(
+      link: _RepoAiLink(this),
+      deviceId: s.hello.deviceId,
+      supportsGroup: s.hello.supportsAiGroup,
+      supportsOrch: s.hello.supportsAiOrch,
+      supportsSched: s.hello.supportsAiSched,
+      bridgeId: s.hello.bridgeId,
+    );
+    // 서버 키 인계(PROTOCOL.md §1.4): 알린 다음 키를 네이티브가 확인해 보관하면 확인을 보낸다.
+    // 실패해도 연결은 그대로다.
+    if (connector case final ServerKeyHandover handover) {
+      unawaited(
+        handover.onHello(s.hello).then((fingerprint) {
+          if (fingerprint == null || !identical(s, _session) || !s.isOpen) return;
+          s.send(serverKeyAckCommand(fingerprint));
+        }),
+      );
+    }
+    // 기기 인증서가 갱신 창 안이면 이 연결에서 한 번 갱신한다(§1.3). 실패해도 연결은 그대로다.
+    final renewal = certRenewal;
+    if (renewal != null && s.hello.certRenewDue) {
+      unawaited(
+        renewal
+            .start((e) {
+              if (!identical(s, _session) || !s.isOpen) {
+                throw StateError('not connected');
+              }
+              s.send(e);
+            })
+            .then((_) => _notify()),
+      );
+    }
     _notify();
   }
 
@@ -218,11 +326,27 @@ class RoomRepository extends ChangeNotifier {
   void _onClosed(BridgeSession s, SessionClosed reason) {
     if (!identical(s, _session)) return;
     _session = null;
+    final at = _connectedAt;
+    _connectedAt = null;
+    if (at != null && _monotonic() - at >= stableConnection) {
+      _reconnectAttempt = 0;
+    }
     link = reason.code == 'local' ? LinkState.offline : LinkState.failed;
     linkError = reason.code == 'local' ? null : reason.code;
     _markLinkLost();
+    ai.onDisconnected();
+    talk.onDisconnected();
+    certRenewal?.onDisconnected();
     _notify();
-    if (reason.code != 'local') _scheduleReconnect(reason.isAuthFailure);
+    if (reason.code == 'local') return;
+    // 방금 갱신했다: 끊긴 연결은 이전 인증서였다(유예가 끝나 `4401` 일 수 있다). 새 인증서로 한 번
+    // 다시 연결한다(§1.3). 그래도 거부되면 그때부터는 평소 규칙을 따른다.
+    if (certRenewal?.takeReconnect() ?? false) {
+      _reconnectAttempt = 0;
+      _scheduleReconnect(false);
+      return;
+    }
+    _scheduleReconnect(reason.isAuthFailure);
   }
 
   void _scheduleReconnect(bool authFailure) {
@@ -237,12 +361,10 @@ class RoomRepository extends ChangeNotifier {
   /// 연결이 끊겼다. 끝나지 않은 명령은 `unknown` 이며 **다시 보내지 않는다**.
   void _markLinkLost() {
     for (final p in _pending.values) {
-      final pc = p.ref;
-      if (pc is Completer<List<ProfileSummary>> && !pc.isCompleted) {
-        pc.completeError(const ProfileListException('link.lost'));
-      }
+      _failList(p.ref, 'link.lost');
     }
     _pending.clear();
+    _execResume = null;
     for (final r in _rooms.values) {
       final f = r.follow;
       if (f != null && f.active) f.linkLost = true;
@@ -372,16 +494,72 @@ class RoomRepository extends ChangeNotifier {
 
   final Set<Timer> _timers = {};
 
-  /// 아직 답이 없는 `profile.list` 를 모두 [code] 로 끝낸다.
+  /// 마지막으로 받은 `exec.profile.list` 의 프로필별 "이어서 시작" 가능 여부(`resume` 이고 사용
+  /// 가능). 아직 받지 못했으면 null. 연결이 끊기면 비운다.
+  Map<String, bool>? _execResume;
+
+  /// [profileId] 프로필이 "이어서 시작"을 지원하는지. 목록을 받지 못했거나 목록에 없으면 null.
+  bool? execProfileResume(String profileId) => _execResume?[profileId];
+
+  /// 목록 요청(`profile.list`·`exec.profile.list`)의 대기를 [code] 로 끝낸다.
+  void _failList(Object? ref, String code) {
+    if (ref is Completer<List<ProfileSummary>> && !ref.isCompleted) {
+      ref.completeError(ProfileListException(code));
+    } else if (ref is Completer<AiExecProfileList?> && !ref.isCompleted) {
+      ref.completeError(ProfileListException(code));
+    }
+  }
+
+  /// 아직 답이 없는 목록 요청을 모두 [code] 로 끝낸다.
   void _failProfileLists(String code) {
     _pending.removeWhere((_, p) {
-      final pc = p.ref;
-      if (p.type != MessageTypes.profileList) return false;
-      if (pc is Completer<List<ProfileSummary>> && !pc.isCompleted) {
-        pc.completeError(ProfileListException(code));
+      if (p.type != MessageTypes.profileList &&
+          p.type != MessageTypes.execProfileList) {
+        return false;
       }
+      _failList(p.ref, code);
       return true;
     });
+  }
+
+  /// PC 에 등록된 AI 실행 프로필 목록(`exec.profile.list`, §11.3). `hello` 에 `ai.v1` 이 없거나
+  /// 답이 `proto.not_implemented` 이면 `null`(이 Bridge 는 목록을 주지 않는다). 권한 오류 등은
+  /// [ProfileListException], 연결이 끊기면 `link.lost`, [profileListTimeout] 안에 답이 없으면
+  /// `timeout`.
+  Future<AiExecProfileList?> listExecProfiles() {
+    final s = _session;
+    if (s != null && link == LinkState.online && !s.hello.supportsAi) {
+      return Future.value(null);
+    }
+    final done = Completer<AiExecProfileList?>();
+    final String crid;
+    try {
+      crid = _sendTracked(
+        Envelope.command(
+          type: MessageTypes.execProfileList,
+          payload: AiExecProfileList.requestPayload,
+        ),
+        _Pending(MessageTypes.execProfileList, null, done),
+      );
+    } on StateError catch (e) {
+      done.completeError(e);
+      return done.future;
+    }
+    late final Timer timer;
+    timer = Timer(profileListTimeout, () {
+      _timers.remove(timer);
+      if (done.isCompleted) return;
+      if (identical(_pending[crid]?.ref, done)) _pending.remove(crid);
+      done.completeError(const ProfileListException('timeout'));
+    });
+    _timers.add(timer);
+    void stop([Object? _, Object? _]) {
+      timer.cancel();
+      _timers.remove(timer);
+    }
+
+    unawaited(done.future.then<void>(stop, onError: stop));
+    return done.future;
   }
 
   /// 원격 세션 연결을 시작한다.
@@ -704,13 +882,62 @@ class RoomRepository extends ChangeNotifier {
         }
       }
     }
+    ai.lock();
+    talk.lock();
     clearSensitive();
+    _lockedAt = (_monotonic(), _wallClock());
+    _graceTimer?.cancel();
+    _graceTimer = Timer(backgroundGrace, _endRemoteSessionsAfterGrace);
   }
+
+  /// [backgroundGrace] 가 지났다: 이 폰이 연(또는 여는 중인) SSH·DB 세션을 끝낸다. 줄이는 동작이라
+  /// 잠긴 동안에도 보낸다. Bridge 에 닿지 않으면 재부착하지 않도록 표시만 한다(Bridge 쪽은 끊긴
+  /// 세션을 2분 뒤 스스로 끝낸다). 한 번만 한다.
+  void _endRemoteSessionsAfterGrace() {
+    _graceTimer?.cancel();
+    _graceTimer = null;
+    if (_lockedAt == null || _disposed) return;
+    _lockedAt = null;
+    for (final r in _rooms.values) {
+      if (!r.ownsSession || !_liveStages.contains(r.stage)) continue;
+      try {
+        disconnectRoom(r.info.roomId);
+      } on Object catch (_) {
+        r
+          ..ownsSession = false
+          ..stage = ConnectStage.idle;
+      }
+      _addEntry(r, const NoticeEntry('background.disconnected'));
+    }
+    _notify();
+  }
+
+  static const Set<ConnectStage> _liveStages = {
+    ConnectStage.requested,
+    ConnectStage.hostkeyCheck,
+    ConnectStage.awaitingApproval,
+    ConnectStage.awaitingSecret,
+    ConnectStage.authenticating,
+    ConnectStage.connected,
+    ConnectStage.detached,
+  };
 
   /// OS 기기 인증을 통과한 뒤에만 부른다([AppLock] 참고).
   void unlock() {
     if (!_locked) return;
+    final at = _lockedAt;
+    if (at != null &&
+        (_monotonic() - at.$1 >= backgroundGrace ||
+            _wallClock().difference(at.$2) >= backgroundGrace)) {
+      // 앱이 멈춰 있어 타이머가 아직 돌지 않았다.
+      _endRemoteSessionsAfterGrace();
+    }
+    _graceTimer?.cancel();
+    _graceTimer = null;
+    _lockedAt = null;
     _locked = false;
+    ai.unlock();
+    talk.unlock();
     _notify();
   }
 
@@ -762,23 +989,73 @@ class RoomRepository extends ChangeNotifier {
     final crid = ev.envelope.clientRequestId;
     switch (ev) {
       case ErrorEvent(:final error):
-        _onError(crid, error.code);
+        final renewal = certRenewal?.handleError(crid, error.code) ?? false;
+        if (!renewal &&
+            !ai.handleError(crid, error.code) &&
+            !talk.handleError(crid, error.code)) {
+          _onError(crid, error.code, detail: error.detail);
+        }
+      case CertRenewedEvent(:final renewed):
+        certRenewal?.handleRenewed(crid, renewed);
       case RoomListResultEvent(:final result):
         _pending.remove(crid);
         _onRoomList(result.rooms);
+        ai.onRoomList(result.aiRooms);
+        talk.onRoomList(result.aiGroups);
+      case RoomServerEvent(payload: final ApprovalChallenge c)
+          when c.kind.isAi:
+        ai.handleChallenge(c, crid);
+      case RoomServerEvent(payload: final ApprovalChallenge c)
+          when c.kind.isOrch:
+        // 작업·스케줄 서명(§13.2): SSH·DB 승인 시트로 보내지 않는다.
+        talk.handleOrchChallenge(c, crid);
       case RoomServerEvent(:final payload):
+        if (payload is RoomDeletedPayload) {
+          ai.onRoomDeleted(payload.roomId);
+          talk.onRoomDeleted(payload.roomId);
+        }
         _onRoomPayload(payload, crid);
-      case HelloEvent() ||
-          MessageOutputEvent() ||
-          ApprovalRequestEvent() ||
-          UnmodeledServerEvent():
-        // AI 방 이벤트는 이 저장소가 다루지 않는다.
+      case AiServerEvent():
+        // 단체방의 AI 형식 이벤트(`message.accepted` 등)는 단체방 컨트롤러가 맡는다. sync 이벤트는
+        // 단체방 컨트롤러가 먼저 살펴본 뒤(적용 전 상태가 필요) AI 컨트롤러가 적용한다.
+        if (!talk.handleAi(ev)) ai.handle(ev);
+      case TalkServerEvent():
+        talk.handle(ev);
+      case ExecProfileListEvent(:final list):
+        final pending = crid == null ? null : _pending[crid];
+        final pc = pending?.ref;
+        if (pending?.type == MessageTypes.execProfileList &&
+            pc is Completer<AiExecProfileList?>) {
+          _pending.remove(crid);
+          if (!pc.isCompleted) {
+            _execResume = {
+              for (final x in list.items) x.profileId: x.resume && x.usable,
+            };
+            pc.complete(list);
+          }
+        }
+      case MalformedExecProfileListEvent():
+        // 그 요청의 대기만 `invalid` 로 끝낸다(연결은 그대로). 모르는 요청이면 무시한다.
+        final pending = crid == null ? null : _pending[crid];
+        if (pending?.type == MessageTypes.execProfileList) {
+          _pending.remove(crid);
+          _failList(pending!.ref, 'invalid');
+        }
+      case MalformedAiPersistedEvent():
+        // replay 의 한 줄이면 건너뛴다. live 면 해석할 수 없는 프레임이므로 연결을 닫는다.
+        if (!ai.handleMalformed(ev)) {
+          final s = _session;
+          if (s != null) unawaited(s.closeProtocol());
+        } else {
+          talk.noteMalformed(ev.roomIdHint);
+        }
+      case HelloEvent() || ApprovalRequestEvent() || UnmodeledServerEvent():
         break;
     }
     _notify();
   }
 
-  void _onError(String? crid, String code) {
+  void _onError(String? crid, String code, {String? detail}) {
     final p = crid == null ? null : _pending.remove(crid);
     if (p == null) {
       linkError = code;
@@ -790,9 +1067,15 @@ class RoomRepository extends ChangeNotifier {
     final r = p.roomId == null ? null : _rooms[p.roomId];
     switch (p.type) {
       case MessageTypes.profileList:
+        _failList(p.ref, code);
+      case MessageTypes.execProfileList:
         final pc = p.ref;
-        if (pc is Completer<List<ProfileSummary>> && !pc.isCompleted) {
-          pc.completeError(ProfileListException(code));
+        if (code == 'proto.not_implemented' &&
+            pc is Completer<AiExecProfileList?> &&
+            !pc.isCompleted) {
+          pc.complete(null);
+        } else {
+          _failList(pc, code);
         }
       case MessageTypes.roomCreate:
         createError = code;
@@ -805,12 +1088,15 @@ class RoomRepository extends ChangeNotifier {
             ..lastError = code;
         }
       case MessageTypes.inputSubmit:
-        // 디코드·ACL·정책 단계의 거부: 아무것도 실행되지 않았다.
+        // 디코드·ACL·정책 단계의 거부: 아무것도 실행되지 않았다. 예외: 일반 DB 질의가
+        // 서버에서 실패했다(`db.error`·`db.timeout`, L10) — 실행은 되었고 실패했다.
         final e = p.ref! as CommandEntry;
         if (!e.isFinished) {
+          final ran = code == 'db.error' || code == 'db.timeout';
           e
-            ..state = CommandState.rejected
-            ..error = code;
+            ..state = ran ? CommandState.failed : CommandState.rejected
+            ..error = code
+            ..errorDetail = detail;
         }
       case MessageTypes.approvalSign:
         (p.ref! as ApprovalPrompt)
@@ -1023,7 +1309,8 @@ class RoomRepository extends ChangeNotifier {
         e
           ..state = p.state
           ..exitCode = p.exitCode ?? e.exitCode
-          ..error = p.error ?? e.error;
+          ..error = p.error ?? e.error
+          ..errorDetail = p.errorDetail ?? e.errorDetail;
         if (p.state.isTerminal) _pending.remove(e.clientRequestId);
       case OutputChunkPayload():
         final e = _entryFor(p.roomId, p.requestId, crid);
@@ -1345,8 +1632,11 @@ class RoomRepository extends ChangeNotifier {
           ConnectStage.awaitingSecret,
           ConnectStage.authenticating,
         }.contains(r.stage) &&
-        // 첫 요청 전에는 `authenticating` 일 수 없다.
-        (r.stage != ConnectStage.authenticating || count > 0) &&
+        // 첫 요청 전에는 `authenticating` 일 수 없다. keyboard-interactive(L2)만 예외: 승인
+        // 뒤 미리 물을 것이 없어 `authenticating` 에서 서버 질문이 처음 온다.
+        (r.stage != ConnectStage.authenticating ||
+            count > 0 ||
+            p.fields.every((f) => SecretFieldNames.isKbd(f.field))) &&
         count < maxSecretRequestsPerAttempt &&
         !_secrets.values.any(
           (x) => x.roomId == p.roomId && x.state == SecretPromptState.waiting,
@@ -1530,6 +1820,10 @@ class RoomRepository extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _reconnectTimer?.cancel();
+    _graceTimer?.cancel();
+    favorites.dispose();
+    ai.dispose();
+    talk.dispose();
     for (final t in _timers) {
       t.cancel();
     }
@@ -1540,6 +1834,28 @@ class RoomRepository extends ChangeNotifier {
 
   @override
   String toString() => 'RoomRepository($bridgeId, ${link.name})';
+}
+
+class _RepoAiLink implements AiLink {
+  _RepoAiLink(this._r);
+  final RoomRepository _r;
+
+  @override
+  bool get online => _r.link == LinkState.online && _r._session != null;
+
+  @override
+  void send(Envelope e) {
+    final s = _r._session;
+    if (s == null || !online) throw StateError('not connected');
+    s.send(e);
+  }
+
+  @override
+  void sendFrame(String frame) {
+    final s = _r._session;
+    if (s == null || !online) throw StateError('not connected');
+    s.sendFrame(frame);
+  }
 }
 
 /// hello 에서 이 저장소가 쓰는 값.

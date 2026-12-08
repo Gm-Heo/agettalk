@@ -10,16 +10,20 @@ use std::time::Instant;
 
 use admin_view::abandon::{AbandonOffer, abandon_digits};
 use admin_view::app::AppVm;
-use admin_view::config::{ConfigChange, ConfigList, ConfigLists, ConfigScreen};
+use admin_view::config::{ConfigChange, ConfigList, ConfigLists, ConfigScreen, ConfigTarget};
 use admin_view::convert::{AbandonOutcome, ForceOutcome};
 use admin_view::convert::{ChangeOutcome, lock_outcome};
 use admin_view::dialog::Dialog;
 use admin_view::exit::{DaemonExit, daemon_exit};
 use admin_view::intent::{ChangeIntent, Intent};
+use admin_view::mcp::{self, TokenReveal};
+use admin_view::text;
+use bridge_admin::firewall::FirewallStep;
 use bridge_admin::proto::{
-    AbandonWarning, ActionState, ConfigDone, ConfigSaved, Device, DeviceId, ErrorCode,
-    ForceWarning, InstanceId, OkResult, OperationStatus, PairingPhase, ReadResult, Refusal,
-    SessionId, ShutdownMeaning, StateLog,
+    AbandonWarning, ActionState, AiRootReview, ConfigDone, ConfigSaved, Device, DeviceId,
+    ErrorCode, ExecModelReview, ExecProfileReview, ForceWarning, InstanceId, McpReviewView,
+    OkResult, OperationStatus, PairingPhase, ReadResult, Refusal, SessionId, ShutdownMeaning,
+    StateLog,
 };
 use bridge_admin::transport::{RequestError, StopResult};
 
@@ -214,10 +218,48 @@ pub struct Model {
     next_action: u64,
     /// The network saves and permission changes sent, by action, with the run they went to.
     tracked: HashMap<ActionId, (Tracked, InstanceId)>,
+    /// The AI CLI profile changes that a review can answer, by action, with the run they went
+    /// to: what the review is a review of.
+    exec_sent: HashMap<ActionId, (InstanceId, ConfigChange)>,
+    /// How many AI CLI profile registrations and updates were answered `configSaved`: the form
+    /// closes when this goes up.
+    pub exec_saved: u64,
+    /// How many folder-label saves were answered `configSaved`: the label form closes when this
+    /// goes up.
+    pub exec_labels_saved: u64,
+    /// How many agent changes (handle, kind, icon, model) were answered `configSaved`: the
+    /// agent forms close when this goes up.
+    pub ai_agent_saved: u64,
+    /// How many AI root changes were answered `configSaved`: the root field is emptied when this
+    /// goes up.
+    pub ai_root_saved: u64,
     /// Per run, the ones whose newest result is unclear (`configSaveUnknown`, or no answer):
     /// what is on disk may differ from what the run shows, until a later save of the same one
     /// is answered `configSaved`, or the run ends.
     unclear: HashSet<(Tracked, InstanceId)>,
+    /// Network saves sent from a dialog whose confirmation also needs the firewall rule changed
+    /// (`ConfigDialog::firewall_step`), by action.
+    firewall_planned: HashMap<ActionId, FirewallStep>,
+    /// A firewall step that a confirmed save (or the owner's retry) asks for. The app takes it
+    /// and runs the elevated helper off the UI thread; the model itself does no I/O.
+    pub firewall_due: Option<FirewallStep>,
+    /// The newest firewall step's result line, set by the app. `None`: none yet.
+    pub firewall_line: Option<String>,
+    /// The app waits for the administrator prompt or the helper.
+    pub firewall_busy: bool,
+    /// A static read-only token just issued (`mcpStaticTokenIssued`), shown once in its own
+    /// window until the owner closes it, then dropped (and wiped). The answer kept in the action
+    /// list holds `mcp::TOKEN_PLACEHOLDER` instead: the value is nowhere else.
+    pub mcp_token: Option<TokenReveal>,
+}
+
+/// The daemon's review of a change, **with nothing changed**.
+#[allow(clippy::large_enum_variant)]
+enum Review {
+    Exec(ExecProfileReview),
+    AiRoot(AiRootReview),
+    Model(ExecModelReview),
+    Mcp(McpReviewView),
 }
 
 /// A setting whose disk state the owner may have to make sure of again: the network settings,
@@ -245,7 +287,17 @@ impl Model {
             dropped: 0,
             next_action: 0,
             tracked: HashMap::new(),
+            exec_sent: HashMap::new(),
+            exec_saved: 0,
+            exec_labels_saved: 0,
+            ai_agent_saved: 0,
+            ai_root_saved: 0,
             unclear: HashSet::new(),
+            firewall_planned: HashMap::new(),
+            firewall_due: None,
+            firewall_line: None,
+            firewall_busy: false,
+            mcp_token: None,
         }
     }
 
@@ -343,7 +395,10 @@ impl Model {
                     self.abandon_warning = Some(abandon_warning);
                 }
             }
-            Event::Control(ControlEvent::Change { id, report }) => {
+            Event::Control(ControlEvent::Change { id, mut report }) => {
+                // A static read-only token: out of the answer before it is kept anywhere, into
+                // its one-time window.
+                self.take_mcp_token(&mut report);
                 // `pairingChanged`: clear the values and ask again from the beginning.
                 if let ChangeReport::Change(
                     ChangeOutcome::NotRun(Refusal::Error(ErrorCode::PairingChanged)),
@@ -378,6 +433,12 @@ impl Model {
                         self.unclear.insert(key);
                     }
                 }
+                // The firewall rule follows only a save confirmed on disk.
+                if let Some(step) = self.firewall_planned.remove(&id)
+                    && saved
+                {
+                    self.firewall_due = Some(step);
+                }
                 // A configuration change, whatever its answer: its screen's lists are read
                 // again (reads only), so that they show what is in effect now.
                 let screen = self.actions.iter().find_map(|(kind, list)| match kind {
@@ -401,6 +462,7 @@ impl Model {
                 if saved_profile {
                     self.profiles_saved += 1;
                 }
+                self.on_exec_change(id, now);
                 if let Some(screen) = screen {
                     self.config.reload(screen);
                     if screen == ConfigScreen::SshKeys {
@@ -408,6 +470,9 @@ impl Model {
                         self.config.reload(ConfigScreen::Profiles);
                     }
                 }
+                // After the reload, which dropped the old preview: an `mcpApply` answered with
+                // a new preview (nothing written) shows that one.
+                self.on_mcp_preview(id);
             }
             Event::Control(ControlEvent::Config { list, result }) => {
                 let current = self.vm.last_state().map(|l| l.instance_id);
@@ -447,6 +512,146 @@ impl Model {
                 }
             }
         }
+    }
+
+    /// The answer to an AI CLI profile change (or an AI group change): a registration or update
+    /// that was saved closes the form; a **review** (nothing changed or saved) opens its dialog,
+    /// which shows what the daemon measured and asks for the word. A review that comes after a
+    /// confirmation says so.
+    fn on_exec_change(&mut self, id: ActionId, now: Instant) {
+        let sent = self.exec_sent.remove(&id);
+        let report = self.record_mut(id).and_then(|r| r.report.as_ref());
+        let mut done = false;
+        let mut labels = false;
+        let mut agent = false;
+        let mut root = false;
+        let mut review = None;
+        match report {
+            Some(ChangeReport::Change(
+                ChangeOutcome::Answered {
+                    ok: OkResult::ConfigSaved(saved),
+                    ..
+                },
+                _,
+            )) => {
+                done = matches!(
+                    saved.change,
+                    ConfigDone::ExecProfileCreated(_) | ConfigDone::ExecProfileUpdated(_)
+                );
+                labels = matches!(saved.change, ConfigDone::ExecProfileCwdLabelsSaved(_));
+                agent = matches!(
+                    saved.change,
+                    ConfigDone::ExecProfileAgentSaved(_)
+                        | ConfigDone::ExecProfileModelSaved(_)
+                        | ConfigDone::AiAgentIconSaved(_)
+                );
+                root = matches!(saved.change, ConfigDone::AiSettingsSaved(_));
+            }
+            Some(ChangeReport::Change(
+                ChangeOutcome::Answered {
+                    ok: OkResult::ExecProfileReview(r),
+                    ..
+                },
+                _,
+            )) => review = Some(Review::Exec(r.clone())),
+            Some(ChangeReport::Change(
+                ChangeOutcome::Answered {
+                    ok: OkResult::AiRootReview(r),
+                    ..
+                },
+                _,
+            )) => review = Some(Review::AiRoot(r.clone())),
+            Some(ChangeReport::Change(
+                ChangeOutcome::Answered {
+                    ok: OkResult::ExecModelReview(r),
+                    ..
+                },
+                _,
+            )) => review = Some(Review::Model(r.clone())),
+            Some(ChangeReport::Change(
+                ChangeOutcome::Answered {
+                    ok: OkResult::McpReview(r),
+                    ..
+                },
+                _,
+            )) => review = Some(Review::Mcp(r.clone())),
+            _ => {}
+        }
+        if done {
+            self.exec_saved += 1;
+        }
+        // The folder-label form closes once its labels are saved.
+        if labels {
+            self.exec_labels_saved += 1;
+        }
+        if agent {
+            self.ai_agent_saved += 1;
+        }
+        if root {
+            self.ai_root_saved += 1;
+        }
+        if let (Some((run, change)), Some(review)) = (sent, review) {
+            let target = match review {
+                Review::Exec(r) => ConfigTarget::exec_review(change, r, run),
+                Review::AiRoot(r) => ConfigTarget::ai_root_review(change, r, run),
+                Review::Model(r) => ConfigTarget::ai_model_review(change, r, run),
+                Review::Mcp(r) => ConfigTarget::mcp_review(change, r, run),
+            };
+            // Not over another dialog: nothing was changed, the owner can send it again.
+            if let Some(target) = target {
+                self.vm.open_config(target, now);
+            }
+        }
+    }
+
+    /// `mcpStaticTokenIssued`: the token goes into [`Self::mcp_token`] (its one-time window)
+    /// and the answer keeps a placeholder. A newer one replaces an older window that is still
+    /// open (the older value is wiped; it can be revoked).
+    fn take_mcp_token(&mut self, report: &mut ChangeReport) {
+        let ChangeReport::Change(
+            ChangeOutcome::Answered {
+                ok, instance_id, ..
+            },
+            _,
+        ) = report
+        else {
+            return;
+        };
+        let instance_id = *instance_id;
+        let Some((profile_id, token)) = mcp::take_token(ok) else {
+            return;
+        };
+        let name = self.config.mcp.page.as_ref().and_then(|s| {
+            s.agents
+                .as_slice()
+                .iter()
+                .find(|a| a.profile_id == profile_id)
+                .map(|a| text::safe_name(a.name.as_str()))
+        });
+        self.mcp_token = Some(TokenReveal::new(profile_id, name, instance_id, token));
+    }
+
+    /// An `mcpApply` answered with a new preview (the word did not match, or the file changed
+    /// since the preview): that preview is shown, so the next apply is for the file as it is.
+    fn on_mcp_preview(&mut self, id: ActionId) {
+        let Some(Some(ChangeReport::Change(
+            ChangeOutcome::Answered {
+                ok: OkResult::McpPreview(view),
+                instance_id,
+                ..
+            },
+            _,
+        ))) = self
+            .actions
+            .values()
+            .flatten()
+            .find(|r| r.id == id)
+            .map(|r| &r.report)
+        else {
+            return;
+        };
+        let (instance_id, view) = (*instance_id, view.clone());
+        self.config.set_mcp_preview(instance_id, view);
     }
 
     fn on_devices(&mut self, result: Result<crate::worker::port::ReadReply, RequestError>) {
@@ -517,6 +722,20 @@ impl Model {
                     change,
                 } = &change
                 {
+                    if matches!(
+                        change,
+                        ConfigChange::ExecProfileCreate(_)
+                            | ConfigChange::ExecProfileUpdate(_)
+                            | ConfigChange::ExecProfileReapprove(_)
+                            | ConfigChange::AiSettingsSet(_)
+                            | ConfigChange::ExecProfileModelSet(_)
+                            | ConfigChange::McpFeatureSet(_)
+                            | ConfigChange::CliVerifiedSet(_)
+                            | ConfigChange::McpRestore(_)
+                            | ConfigChange::McpStaticTokenIssue(_)
+                    ) {
+                        self.exec_sent.insert(id, (*instance_id, change.clone()));
+                    }
                     let tracked = match change {
                         ConfigChange::NetworkSet(_) => Some(Tracked::Network),
                         ConfigChange::DevicePermissionSet(p) => {
@@ -786,6 +1005,17 @@ impl Model {
                 self.config.reload(screen);
                 None
             }
+            UiAction::ConfigRead(list) => {
+                // A read, sent with the next frame's `config_reads` (only while connected).
+                if let Some(list) = self.config.ask(list) {
+                    self.pending_config.push(list);
+                }
+                None
+            }
+            UiAction::McpTokenClose => {
+                self.mcp_token = None;
+                None
+            }
             UiAction::OpenConfig(target) => {
                 // Not while the screen's last change is in flight or unconfirmed (except a
                 // tightening sent again: `config_blocks`).
@@ -799,15 +1029,44 @@ impl Model {
                 None
             }
             UiAction::ConfirmConfig => {
-                let busy = match self.vm.dialog() {
-                    Some(Dialog::Config(d)) => self.config_blocks(d.screen(), d.loosens()),
-                    _ => false,
+                let (busy, firewall) = match self.vm.dialog() {
+                    Some(Dialog::Config(d)) => (
+                        self.config_blocks(d.screen(), d.loosens()),
+                        d.firewall_step(),
+                    ),
+                    _ => (false, None),
                 };
                 if busy {
                     None
                 } else {
-                    self.vm.confirm_config(now)
+                    let intent = self.vm.confirm_config(now);
+                    match (intent, firewall) {
+                        (Some(intent), Some(step)) => {
+                            if let Some(id) = self.dispatch(intent, to) {
+                                self.firewall_planned.insert(id, step);
+                            }
+                            return;
+                        }
+                        (intent, _) => intent,
+                    }
                 }
+            }
+            // The owner's retry on the network screen: the rule as the saved settings want it.
+            UiAction::FirewallRetry => {
+                if !self.firewall_busy
+                    && let Some(view) = &self.config.network.page
+                {
+                    let s = &view.saved;
+                    self.firewall_due = Some(if s.lan_access || s.external_access {
+                        FirewallStep::Allow {
+                            service_port: s.service_port,
+                            pairing_port: s.pairing_port,
+                        }
+                    } else {
+                        FirewallStep::Remove
+                    });
+                }
+                None
             }
         };
         if let Some(intent) = intent {

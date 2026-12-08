@@ -1,0 +1,1401 @@
+//! The root folder of AI talk groups and the project folders below it (docs/design/
+//! ai-talk-group.md §1.4; PROTOCOL §12.5 `aiSettingsSet`; threat T67; SEC-TALK-05, SEC-TALK-06).
+//!
+//! Pure I/O and rules, no policy about who may call: setting the root is a PC admin command
+//! (`expectedRevision`, confirmation, audit first), which is the caller's job. Every error fails
+//! closed.
+//!
+//! The order a caller follows:
+//! 1. PC sets the root: [`validate_root`] with the path the owner typed. Store
+//!    [`ValidatedRoot::saved`] (`rootCanonical`, `rootFileId`). Show
+//!    [`RootWarning::CanonicalDiffers`] (the canonical path to confirm) and
+//!    [`RootWarning::OwnerNotCurrentUser`] (Windows) before saving.
+//! 2. **Every lane start**: [`open_root_checked`] with the saved values. A different object at the
+//!    path is [`RootError::Changed`] (`ai.root_changed`).
+//! 3. [`list_projects`] for the phone (names only), [`resolve_project`] for the one name a request
+//!    carries. Both take the [`RootContext`] again and re-run the forbidden-place check on the
+//!    root and on each project's canonical path (a context that changed since the root was saved,
+//!    a project that is a bind mount of the home folder, ...). Keep [`ResolvedProject::held`]
+//!    until the CLI has been started in it ([`crate::exe_identity`] order: it is the working
+//!    folder handle). Hand the CLI [`ResolvedProject::cli_path`] (Windows: without `\\?\`), keep
+//!    [`ResolvedProject::path`] for comparisons.
+//!
+//! Forbidden places are found in two layers: the path strings first (folded keys of the
+//! given and canonical context folders), then the file IDs: the context folders (home, data,
+//! install) and every folder above them are opened and their [`FileId`]s compared with the
+//! candidate and every folder above it. The second layer catches what strings cannot: a `subst`
+//! drive, a bind mount, a second name for the same folder.
+//!
+//! What is reused, not repeated: [`HeldDir`] (open a folder, its canonical path and [`FileId`],
+//! held without delete sharing on Windows, walked from `/` without links on Unix), the Windows
+//! device-path rule of `exe_identity`, [`crate::dir::Dir`] for `*at` calls below the held root on
+//! Unix (`O_NOFOLLOW`, entries, `lstat`, file system locality).
+//!
+//! Names: this crate must not depend on bridge-rooms (bridge-rooms' dependencies reach this
+//! crate), so [`list_projects`] and [`resolve_project`] take the project name rule as a closure;
+//! pass `|n| bridge_rooms::talk::ProjectName::new(n).is_some()`. A floor is applied first
+//! whatever the closure says — the same character rule as `ProjectName` (first character a
+//! Unicode letter or digit, the rest letters, digits or `._-`, no trailing dot, at most 128
+//! bytes, no Windows device name including `COM¹`-style ones) — so a permissive closure can never
+//! leave the root or name something odd.
+//!
+//! Paths are compared in a folded form: `\\?\` dropped, drive letter and (Windows, macOS, whose
+//! usual file systems ignore case) names lower-cased. Folding can only make two paths match that
+//! should not, which here only refuses more.
+//!
+//! Residual (T67): between the last check and the start of the CLI a short window stays on Unix,
+//! where nothing stops a rename of the folder; [`crate::exe_identity::verify_running`] compares the
+//! started process's working folder with the held one there. On Windows the held handles keep
+//! root and project from being renamed or deleted.
+
+use std::io;
+use std::path::{Component, Path, PathBuf, Prefix};
+
+use crate::exe_identity::{FileId, HeldDir, IdentityError};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as platform;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as platform;
+
+/// Most project names [`list_projects`] returns.
+pub const MAX_PROJECTS: usize = 64;
+
+/// Most entries of the root (folders, files and links alike, in the order the file system lists
+/// them) that [`list_projects`] and [`resolve_project`] read: a root with more is listed as
+/// `truncated`, and a name past them is not found ([`RootError::UnknownProject`]). Bounds the
+/// work a crowded root can cause.
+pub const MAX_ROOT_ENTRIES: usize = 256;
+
+/// The account the Bridge runs as. Unix: the uid. Windows: the binary SID of the process token
+/// user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserId(platform::RawUser);
+
+impl UserId {
+    /// The user of this process.
+    pub fn current() -> io::Result<UserId> {
+        platform::current_user().map(UserId)
+    }
+
+    #[cfg(unix)]
+    pub fn from_uid(uid: u32) -> UserId {
+        UserId(uid)
+    }
+
+    #[cfg(unix)]
+    pub fn uid(&self) -> u32 {
+        self.0
+    }
+
+    /// A SID in its binary form (`GetLengthSid` bytes), e.g. for a test.
+    #[cfg(windows)]
+    pub fn from_sid_bytes(sid: Vec<u8>) -> UserId {
+        UserId(sid)
+    }
+
+    #[cfg(windows)]
+    pub fn sid_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// The places a root must keep away from, given by the caller so tests can choose them.
+#[derive(Clone, Debug)]
+pub struct RootContext {
+    /// The Bridge data folder: refused itself, inside it and as any folder that contains it.
+    pub data_dir: PathBuf,
+    /// The folder of the Bridge executable: refused itself, inside it and as any folder that
+    /// contains it.
+    pub install_dir: PathBuf,
+    /// The user's home folder: refused itself and as any folder that contains it. Must be below
+    /// a file system root (a home of `/` or `C:\` would switch the system-folder check off, so
+    /// such a context is refused as a whole, [`RootError::Io`]).
+    pub home_dir: PathBuf,
+    pub current_user: UserId,
+    /// System folders: refused themselves and inside them, except below the home folder (Fedora
+    /// Silverblue keeps homes in `/var/home`). See [`default_system_dirs`].
+    pub system_dirs: Vec<PathBuf>,
+}
+
+impl RootContext {
+    /// The context of this process: current user, [`default_system_dirs`].
+    pub fn new(data_dir: PathBuf, install_dir: PathBuf, home_dir: PathBuf) -> io::Result<Self> {
+        Ok(RootContext {
+            data_dir,
+            install_dir,
+            home_dir,
+            current_user: UserId::current()?,
+            system_dirs: default_system_dirs(),
+        })
+    }
+
+    /// The context of this process with its data folder: the install folder is the folder of
+    /// the running executable, the home folder `USERPROFILE` (Windows) or `HOME` (elsewhere).
+    /// Either missing or not absolute is an error.
+    pub fn of_process(data_dir: PathBuf) -> io::Result<Self> {
+        let install_dir = std::env::current_exe()?
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| io::Error::other("the executable has no folder"))?;
+        let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let home = std::env::var_os(var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| io::Error::other("no absolute home folder"))?;
+        RootContext::new(data_dir, install_dir, home)
+    }
+}
+
+/// System folders of this platform. Windows: `C:\Windows`, both Program Files, `C:\ProgramData`
+/// and the same folders from `SystemRoot`, `windir`, `ProgramFiles`, `ProgramFiles(x86)`,
+/// `ProgramW6432`, `ProgramData`. Unix: `/bin`, `/boot`, `/dev`, `/etc`, `/lib*`, `/proc`,
+/// `/run`, `/sbin`, `/snap`, `/sys`, `/usr`, `/var`, and on macOS `/System`, `/Library`,
+/// `/private` (where `/etc`, `/var` and `/tmp` really are).
+pub fn default_system_dirs() -> Vec<PathBuf> {
+    platform::default_system_dirs()
+}
+
+/// Why a folder may not be the root (`root_forbidden`). [`ForbiddenReason::as_str`] is stable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForbiddenReason {
+    /// Windows `\\.\`, `\\?\GLOBALROOT`, `\\?\Volume{…}`, a device name (`CON`, `NUL`, …) or a
+    /// stream (`:`) in the path.
+    Device,
+    /// UNC path, mapped network drive, or (Unix) a network or user-space file system.
+    Network,
+    /// A drive root, `/`, or (Unix) the top of a mounted file system.
+    FilesystemRoot,
+    Home,
+    ContainsHome,
+    DataDir,
+    InstallDir,
+    SystemDir,
+    /// The given path itself is a symbolic link or reparse point (junction, mount point, …).
+    Link,
+    /// An AI CLI's own configuration folder below the home folder (`.claude`, `.codex`,
+    /// `.gemini`) or a folder inside one: a lane started there could rewrite its own CLI's
+    /// settings, MCP servers or credentials ([`AI_CLI_HOME_DIRS`]).
+    AiCliConfig,
+}
+
+impl ForbiddenReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ForbiddenReason::Device => "device",
+            ForbiddenReason::Network => "network",
+            ForbiddenReason::FilesystemRoot => "filesystem_root",
+            ForbiddenReason::Home => "home",
+            ForbiddenReason::ContainsHome => "contains_home",
+            ForbiddenReason::DataDir => "data_dir",
+            ForbiddenReason::InstallDir => "install_dir",
+            ForbiddenReason::SystemDir => "system_dir",
+            ForbiddenReason::Link => "link",
+            ForbiddenReason::AiCliConfig => "ai_cli_config",
+        }
+    }
+}
+
+/// Something the PC must show before the root is saved; not a refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootWarning {
+    /// Windows: the folder's owner is not the current user (or could not be read).
+    OwnerNotCurrentUser,
+    /// The canonical path is spelled differently from what was typed (a link above it, other
+    /// letter case, `.` parts): confirm the canonical one.
+    CanonicalDiffers,
+    /// The root is inside a home subfolder that holds keys, credentials or tool settings
+    /// ([`SENSITIVE_HOME_DIRS`]: `.ssh`, `.aws`, `.gnupg`, `.config`, `.kube`, `.docker`, `.npmrc`,
+    /// `AppData\Roaming`, `AppData\Local`, `Library`): allowed, but the owner must see it.
+    SensitiveFolder,
+}
+
+impl RootWarning {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RootWarning::OwnerNotCurrentUser => "owner_not_current_user",
+            RootWarning::CanonicalDiffers => "canonical_differs",
+            RootWarning::SensitiveFolder => "sensitive_folder",
+        }
+    }
+}
+
+/// Home subfolders a root may be in only with [`RootWarning::SensitiveFolder`]. (`.npmrc` is
+/// normally a file; listed so a folder of that name is flagged too.)
+const SENSITIVE_HOME_DIRS: [&[&str]; 10] = [
+    &[".ssh"],
+    &[".aws"],
+    &[".gnupg"],
+    &[".config"],
+    &[".kube"],
+    &[".docker"],
+    &[".npmrc"],
+    &["AppData", "Roaming"],
+    &["AppData", "Local"],
+    &["Library"],
+];
+
+/// The AI CLIs' own configuration folders below the home folder: never a root or inside one
+/// ([`ForbiddenReason::AiCliConfig`]), checked by path and by file ID.
+pub const AI_CLI_HOME_DIRS: [&str; 3] = [".claude", ".codex", ".gemini"];
+
+/// Why a root or project was refused. [`RootError::code`] is the stable string for the protocol
+/// and the audit; the paths are not in the errors (they contain the user name).
+#[derive(Debug, thiserror::Error)]
+pub enum RootError {
+    #[error("not an absolute path")]
+    NotAbsolute,
+    /// Missing, or not a folder.
+    #[error("not an existing folder")]
+    NotDirectory,
+    #[error("this folder cannot be the root ({})", .0.as_str())]
+    Forbidden(ForbiddenReason),
+    /// Unix: owned by another account.
+    #[error("owned by uid {uid}, not by the current user")]
+    UnsafeOwner { uid: u32 },
+    /// Unix: writable by group or others.
+    #[error("writable by group or others (mode {mode:o})")]
+    UnsafeMode { mode: u32 },
+    /// The saved root path now leads to another folder, or to none (T67).
+    #[error("the root folder changed since it was saved")]
+    Changed,
+    /// No such project folder (bad name, missing, not a folder, other letter case).
+    #[error("no such project")]
+    UnknownProject,
+    /// The project name leads to a link, or outside the root.
+    #[error("the project folder is a link or leads outside the root")]
+    ProjectEscapes,
+    /// Any other failure (access denied, file system without file IDs, …).
+    #[error("{0}")]
+    Io(#[source] io::Error),
+}
+
+impl RootError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            RootError::NotAbsolute => "root_not_absolute",
+            RootError::NotDirectory => "root_not_directory",
+            RootError::Forbidden(_) => "root_forbidden",
+            RootError::UnsafeOwner { .. } => "root_unsafe_owner",
+            RootError::UnsafeMode { .. } => "root_unsafe_mode",
+            RootError::Changed => "root_changed",
+            RootError::UnknownProject => "project_unknown",
+            RootError::ProjectEscapes => "project_escapes",
+            RootError::Io(_) => "root_unavailable",
+        }
+    }
+}
+
+/// The values stored as `ai_settings{rootCanonical, rootFileId}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedRoot {
+    pub canonical: PathBuf,
+    pub file_id: FileId,
+}
+
+/// A root that passed [`validate_root`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedRoot {
+    pub canonical: PathBuf,
+    pub file_id: FileId,
+    pub warnings: Vec<RootWarning>,
+}
+
+impl ValidatedRoot {
+    pub fn saved(&self) -> SavedRoot {
+        SavedRoot {
+            canonical: self.canonical.clone(),
+            file_id: self.file_id,
+        }
+    }
+}
+
+/// The root folder held open after [`open_root_checked`]. Windows: it cannot be renamed or
+/// deleted while this lives.
+#[derive(Debug)]
+pub struct RootHandle {
+    held: HeldDir,
+}
+
+impl RootHandle {
+    pub fn canonical_path(&self) -> &Path {
+        self.held.canonical_path()
+    }
+
+    pub fn file_id(&self) -> FileId {
+        self.held.file_id()
+    }
+
+    /// The root's path in the form to hand a CLI as its working folder ([`cli_path`]).
+    pub fn cli_path(&self) -> Option<PathBuf> {
+        cli_path(self.held.canonical_path())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectEntry {
+    pub name: String,
+}
+
+/// At most [`MAX_PROJECTS`] names in byte order; `truncated` when more were valid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectList {
+    pub entries: Vec<ProjectEntry>,
+    pub truncated: bool,
+}
+
+/// A project folder checked for one request and held open.
+#[derive(Debug)]
+pub struct ResolvedProject {
+    /// `root canonical` + name, which is the project's canonical path. On Windows this is the
+    /// verbatim `\\?\X:\…` form: use it for comparisons (and `HeldDir::open_cwd`), and
+    /// [`ResolvedProject::cli_path`] as the CLI's working folder.
+    pub path: PathBuf,
+    pub file_id: FileId,
+    held: HeldDir,
+}
+
+impl ResolvedProject {
+    /// The path to give the CLI as its working folder ([`cli_path`]): on Windows without the
+    /// `\\?\` prefix, which many programs cannot handle. `None`: it has no such form.
+    pub fn cli_path(&self) -> Option<PathBuf> {
+        cli_path(&self.path)
+    }
+
+    /// The held folder: the working folder handle for the start (`exe_identity`).
+    pub fn held(&self) -> &HeldDir {
+        &self.held
+    }
+
+    pub fn into_held(self) -> HeldDir {
+        self.held
+    }
+}
+
+/// Check the folder the PC owner typed and measure it (design §1.4 steps 1-4).
+pub fn validate_root(path: &str, ctx: &RootContext) -> Result<ValidatedRoot, RootError> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(RootError::NotAbsolute);
+    }
+    let input = Path::new(path);
+    // String rules first: a UNC or device path must not be touched at all.
+    platform::check_path_string(input)?;
+    if !input.is_absolute() {
+        return Err(RootError::NotAbsolute);
+    }
+    let places = Places::of(ctx)?;
+    // Without trailing separators, so the last name is looked at itself (Unix `link/` would
+    // follow the link).
+    let trimmed: PathBuf = input.components().collect();
+    match platform::is_link(&trimmed) {
+        Ok(true) => return Err(RootError::Forbidden(ForbiddenReason::Link)),
+        Ok(false) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(RootError::NotDirectory),
+        Err(e) => return Err(RootError::Io(e)),
+    }
+    let held = HeldDir::open(&trimmed).map_err(|e| match e {
+        IdentityError::NotAbsolute => RootError::NotAbsolute,
+        IdentityError::NotADirectory => RootError::NotDirectory,
+        // Unix: a link appeared on the canonical path while it was walked.
+        IdentityError::Link { .. } => RootError::Forbidden(ForbiddenReason::Link),
+        other => identity_io(other),
+    })?;
+    platform::check_location(&held)?;
+    places.check(held.canonical_path(), &IdChain::of_held(&held)?)?;
+    let mut warnings = platform::check_owner(&held, &ctx.current_user)?;
+    if Key::of(&trimmed, false) != Key::of(held.canonical_path(), false) {
+        warnings.push(RootWarning::CanonicalDiffers);
+    }
+    if places.is_sensitive(&Key::of(held.canonical_path(), FOLD)) {
+        warnings.push(RootWarning::SensitiveFolder);
+    }
+    Ok(ValidatedRoot {
+        canonical: held.canonical_path().to_path_buf(),
+        file_id: held.file_id(),
+        warnings,
+    })
+}
+
+/// At every lane start: open the saved canonical path again; it must still be canonical, a
+/// folder, and the same object ([`RootError::Changed`] otherwise). Unix: owner and mode are
+/// checked again (current process uid).
+pub fn open_root_checked(saved: &SavedRoot) -> Result<RootHandle, RootError> {
+    let held = reopen_root(&saved.canonical, saved.file_id)?;
+    platform::recheck_owner(&held)?;
+    Ok(RootHandle { held })
+}
+
+/// The direct subfolders of the root whose names pass the floor and `accept`, without links,
+/// reparse points and anything that is not a folder. Names only: for the phone.
+///
+/// The listing reads the held folder on Unix and the canonical path on Windows (where the held
+/// handle keeps the folder in place), after checking that the path still leads to the held root
+/// ([`RootError::Changed`]). It is a display list: [`resolve_project`] checks again.
+///
+/// `ctx`: the root itself must still pass the forbidden-place check
+/// ([`RootError::Forbidden`]); a project whose canonical path or file ID is a forbidden place
+/// (or whose ID can't be read) is left out of the list.
+pub fn list_projects(
+    root: &RootHandle,
+    ctx: &RootContext,
+    accept: impl Fn(&str) -> bool,
+) -> Result<ProjectList, RootError> {
+    drop(reopen_root(root.canonical_path(), root.file_id())?);
+    let places = Places::of(ctx)?;
+    let root_chain = IdChain::of_held(&root.held)?;
+    places.check(root.canonical_path(), &root_chain)?;
+    let (subdirs, more) = platform::subdir_names(&root.held, MAX_ROOT_ENTRIES)?;
+    let mut names: Vec<String> = subdirs
+        .into_iter()
+        .filter(|n| name_floor(n) && accept(n))
+        .filter(|n| {
+            let path = root.canonical_path().join(n);
+            platform::dir_id(&path)
+                .is_ok_and(|id| places.check(&path, &root_chain.child(id)).is_ok())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    let truncated = more || names.len() > MAX_PROJECTS;
+    names.truncate(MAX_PROJECTS);
+    Ok(ProjectList {
+        entries: names
+            .into_iter()
+            .map(|name| ProjectEntry { name })
+            .collect(),
+        truncated,
+    })
+}
+
+/// Map one project name from a request to its folder (design §1.4 (a)-(c)):
+/// 1. the name passes the floor and `accept`, else [`RootError::UnknownProject`];
+/// 2. the root's canonical path still leads to the held root ([`RootError::Changed`]);
+/// 3. the root lists exactly this name, byte for byte (a case-insensitive file system would open
+///    `PROJ` for `proj`; that is [`RootError::UnknownProject`]);
+/// 4. the entry is a folder and not a link or reparse point (Unix: opened with `O_NOFOLLOW`
+///    below the held root) — [`RootError::ProjectEscapes`] for a link;
+/// 5. `root/name` opened by path has exactly that canonical path, so its parent is the root
+///    ([`RootError::ProjectEscapes`]), and (Unix) is the same object as step 4
+///    ([`RootError::Changed`]);
+/// 6. the root and the project's canonical path and file ID pass the forbidden-place check of
+///    `ctx` again, both layers ([`RootError::Forbidden`]).
+pub fn resolve_project(
+    root: &RootHandle,
+    ctx: &RootContext,
+    name: &str,
+    accept: impl Fn(&str) -> bool,
+) -> Result<ResolvedProject, RootError> {
+    if !name_floor(name) || !accept(name) {
+        return Err(RootError::UnknownProject);
+    }
+    drop(reopen_root(root.canonical_path(), root.file_id())?);
+    let places = Places::of(ctx)?;
+    let root_chain = IdChain::of_held(&root.held)?;
+    places.check(root.canonical_path(), &root_chain)?;
+    if !platform::has_exact_entry(&root.held, name, MAX_ROOT_ENTRIES)? {
+        return Err(RootError::UnknownProject);
+    }
+    let by_handle = platform::project_by_handle(&root.held, name)?;
+    let expected = root.canonical_path().join(name);
+    let held = HeldDir::open_cwd(&expected).map_err(|e| match e {
+        IdentityError::CwdMismatch { .. } | IdentityError::Link { .. } => RootError::ProjectEscapes,
+        IdentityError::NotADirectory => RootError::UnknownProject,
+        IdentityError::Io(e) if e.kind() == io::ErrorKind::NotFound => RootError::UnknownProject,
+        other => identity_io(other),
+    })?;
+    if held.canonical_path().parent() != Some(root.canonical_path()) {
+        return Err(RootError::ProjectEscapes);
+    }
+    if let Some(id) = by_handle
+        && id != held.file_id()
+    {
+        return Err(RootError::Changed);
+    }
+    places.check(held.canonical_path(), &root_chain.child(held.file_id()))?;
+    Ok(ResolvedProject {
+        path: expected,
+        file_id: held.file_id(),
+        held,
+    })
+}
+
+fn reopen_root(canonical: &Path, file_id: FileId) -> Result<HeldDir, RootError> {
+    let held = HeldDir::open_cwd(canonical).map_err(|e| match e {
+        IdentityError::NotAbsolute
+        | IdentityError::NotADirectory
+        | IdentityError::CwdMismatch { .. }
+        | IdentityError::Link { .. } => RootError::Changed,
+        IdentityError::Io(e) if e.kind() == io::ErrorKind::NotFound => RootError::Changed,
+        other => identity_io(other),
+    })?;
+    if held.file_id() != file_id {
+        return Err(RootError::Changed);
+    }
+    Ok(held)
+}
+
+fn identity_io(e: IdentityError) -> RootError {
+    match e {
+        IdentityError::Io(e) => RootError::Io(e),
+        other => RootError::Io(io::Error::other(other.to_string())),
+    }
+}
+
+/// Why [`read_owner_file`] refused. The path is never in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerFileError {
+    NotAbsolute,
+    /// The path string itself: UNC or network, a device namespace or name, a `:` after the
+    /// drive (a stream) — the [`validate_root`] string rules.
+    Refused(ForbiddenReason),
+    /// Can't be opened or read.
+    Unreadable,
+    /// The path's own last name is a symbolic link or reparse point.
+    Link,
+    /// Not a regular file (a folder, a device, a pipe).
+    NotFile,
+    /// Over the limit.
+    TooLarge,
+    /// Another file was at the path when it was opened than when it was looked at.
+    Changed,
+}
+
+/// Read a small file the PC owner named (an agent icon): an absolute path that passes the
+/// [`validate_root`] string rules (no UNC, no device namespace, no `:` after the drive), whose
+/// last name is not a link or reparse point, a regular file of at most `max` bytes (one more is
+/// read to tell). Unix: opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (a FIFO can't block
+/// the open). Both: the file ID looked at before the open must be the opened handle's.
+pub fn read_owner_file(path: &str, max: usize) -> Result<Vec<u8>, OwnerFileError> {
+    use std::io::Read;
+    if path.is_empty() || path.contains('\0') {
+        return Err(OwnerFileError::NotAbsolute);
+    }
+    let p = Path::new(path);
+    match platform::check_path_string(p) {
+        Ok(()) => {}
+        Err(RootError::Forbidden(r)) => return Err(OwnerFileError::Refused(r)),
+        Err(_) => return Err(OwnerFileError::Unreadable),
+    }
+    if !p.is_absolute() {
+        return Err(OwnerFileError::NotAbsolute);
+    }
+    let file = platform::open_owner_file(p, max as u64)?;
+    let mut out = Vec::with_capacity(max.saturating_add(1).min(1 << 20));
+    file.take(max as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|_| OwnerFileError::Unreadable)?;
+    if out.len() > max {
+        return Err(OwnerFileError::TooLarge);
+    }
+    Ok(out)
+}
+
+/// Longest project name the floor lets through, in bytes (`bridge_rooms::talk`).
+const NAME_FLOOR_MAX_BYTES: usize = 128;
+
+/// The name floor applied before the caller's rule, the character rule of
+/// `bridge_rooms::talk::ProjectName`: the first character a Unicode letter or digit, the rest
+/// letters, digits or `._-`, no trailing dot, at most [`NAME_FLOOR_MAX_BYTES`], no Windows device
+/// name (on every platform for the superscript forms `COM¹`…`LPT³`). So no separator, `:`,
+/// space, control character, `.` or `..` can pass.
+fn name_floor(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= NAME_FLOOR_MAX_BYTES
+        && chars.next().is_some_and(char::is_alphanumeric)
+        && chars.all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !name.ends_with('.')
+        && !is_superscript_device(name)
+        && platform::name_is_not_device(name)
+}
+
+/// `COM¹`, `lpt³.txt`, …: Windows opens a device for these too.
+fn is_superscript_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_lowercase();
+    ["com¹", "com²", "com³", "lpt¹", "lpt²", "lpt³"].contains(&stem.as_str())
+}
+
+/// The form of a canonical path to hand a CLI as its working folder. Windows: `\\?\X:\…`
+/// becomes `X:\…` (many programs cannot work in a verbatim path); any other verbatim or UNC form
+/// (`\\?\UNC\…`, `\\?\Volume{…}`, `\\server\share`) and a path with a name that Win32 would
+/// change once the prefix is gone (trailing dot or space) or a device name is `None`. Unix: the
+/// path as it is.
+pub fn cli_path(p: &Path) -> Option<PathBuf> {
+    if cfg!(windows) {
+        cli_path_windows(&p.to_string_lossy()).map(PathBuf::from)
+    } else {
+        Some(p.to_path_buf())
+    }
+}
+
+/// [`cli_path`] on the string, pure (tested on every platform).
+fn cli_path_windows(s: &str) -> Option<String> {
+    let plain = s.strip_prefix(r"\\?\").unwrap_or(s);
+    let b = plain.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return None;
+    }
+    let rest = &plain[3..];
+    if rest.contains(['/', ':']) {
+        return None;
+    }
+    for name in rest.split('\\').filter(|n| !n.is_empty()) {
+        if name.ends_with(['.', ' ']) || is_win_device_name(name) {
+            return None;
+        }
+    }
+    Some(plain.to_owned())
+}
+
+fn is_win_device_name(name: &str) -> bool {
+    const NAMES: [&str; 28] = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "com¹",
+        "com²", "com³", "lpt¹", "lpt²", "lpt³",
+    ];
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end()
+        .to_lowercase();
+    NAMES.contains(&stem.as_str())
+}
+
+const FOLD: bool = cfg!(any(windows, target_os = "macos"));
+
+/// A path as plain parts for comparing: `x:` for a drive, then names; `\\?\` dropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Key(Vec<String>);
+
+impl Key {
+    fn of(p: &Path, fold: bool) -> Key {
+        let f = |s: &str| if fold { s.to_lowercase() } else { s.to_owned() };
+        let mut parts: Vec<String> = Vec::new();
+        let mut base = 0;
+        for c in p.components() {
+            match c {
+                Component::Prefix(pre) => {
+                    parts.push(match pre.kind() {
+                        Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                            format!("{}:", char::from(d).to_ascii_lowercase())
+                        }
+                        _ => f(&pre.as_os_str().to_string_lossy()),
+                    });
+                    base = parts.len();
+                }
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => {
+                    if parts.len() > base {
+                        parts.pop();
+                    }
+                }
+                Component::Normal(n) => parts.push(f(&n.to_string_lossy())),
+            }
+        }
+        Key(parts)
+    }
+
+    /// `self` is `other` or below it.
+    fn within(&self, other: &Key) -> bool {
+        self.0.len() >= other.0.len() && self.0[..other.0.len()] == other.0[..]
+    }
+
+    /// `/` or a drive root.
+    fn is_fs_root(&self) -> bool {
+        self.0.len() <= usize::from(cfg!(windows))
+    }
+}
+
+/// The context's folders as keys, each as given and as canonicalized (when it exists), and the
+/// file IDs of home, data and install with the folders above them.
+#[derive(Debug, Default)]
+struct Places {
+    home: Vec<Key>,
+    data: Vec<Key>,
+    install: Vec<Key>,
+    system: Vec<Key>,
+    /// [`SENSITIVE_HOME_DIRS`] below each home key.
+    sensitive: Vec<Key>,
+    /// [`AI_CLI_HOME_DIRS`] below each home key.
+    ai_cli: Vec<Key>,
+    ids: PlaceIds,
+}
+
+impl Places {
+    fn of(ctx: &RootContext) -> Result<Places, RootError> {
+        let mut places = Places::default();
+        for (p, into) in [
+            (&ctx.home_dir, &mut places.home),
+            (&ctx.data_dir, &mut places.data),
+            (&ctx.install_dir, &mut places.install),
+        ] {
+            // A context folder that is not absolute would turn into `/` and refuse everything,
+            // or be skipped and refuse nothing: a caller bug, reported as such.
+            if !p.is_absolute() {
+                return Err(context_error("root context folder is not absolute"));
+            }
+            push_keys(p, into);
+        }
+        // A home of `/` or `C:\` would put every root "in the home folder", which switches the
+        // system-folder check off: refused as a caller bug.
+        if places.home.iter().any(Key::is_fs_root) {
+            return Err(context_error(
+                "root context home folder is a file system root",
+            ));
+        }
+        for p in &ctx.system_dirs {
+            if p.is_absolute() {
+                push_keys(p, &mut places.system);
+            }
+        }
+        let fold = |s: &str| if FOLD { s.to_lowercase() } else { s.to_owned() };
+        for h in &places.home {
+            for parts in SENSITIVE_HOME_DIRS {
+                let mut k = h.clone();
+                k.0.extend(parts.iter().map(|s| fold(s)));
+                places.sensitive.push(k);
+            }
+            for name in AI_CLI_HOME_DIRS {
+                let mut k = h.clone();
+                k.0.push(fold(name));
+                places.ai_cli.push(k);
+            }
+        }
+        places.ids = PlaceIds {
+            home: IdChain::of_place(&ctx.home_dir),
+            data: IdChain::of_place(&ctx.data_dir),
+            install: IdChain::of_place(&ctx.install_dir),
+            // Only the ones that exist (a missing one has no ID; the path layer still applies).
+            ai_cli: AI_CLI_HOME_DIRS
+                .iter()
+                .filter_map(|name| IdChain::of_place(&ctx.home_dir.join(name)))
+                .collect(),
+        };
+        Ok(places)
+    }
+
+    /// Both layers on a canonical folder `path` whose IDs are `chain`: the path keys first,
+    /// then the file IDs.
+    fn check(&self, path: &Path, chain: &IdChain) -> Result<(), RootError> {
+        let reason = self
+            .forbidden(&Key::of(path, FOLD))
+            .or_else(|| self.ids.forbidden(chain));
+        match reason {
+            Some(r) => Err(RootError::Forbidden(r)),
+            None => Ok(()),
+        }
+    }
+
+    /// Pure: the rule of design §1.4 step 2 on the canonical root `c`.
+    fn forbidden(&self, c: &Key) -> Option<ForbiddenReason> {
+        if c.is_fs_root() {
+            return Some(ForbiddenReason::FilesystemRoot);
+        }
+        if self.home.iter().any(|h| c == h) {
+            return Some(ForbiddenReason::Home);
+        }
+        if self.home.iter().any(|h| h.within(c)) {
+            return Some(ForbiddenReason::ContainsHome);
+        }
+        if self.ai_cli.iter().any(|a| c.within(a)) {
+            return Some(ForbiddenReason::AiCliConfig);
+        }
+        if self.data.iter().any(|d| c.within(d) || d.within(c)) {
+            return Some(ForbiddenReason::DataDir);
+        }
+        if self.install.iter().any(|i| c.within(i) || i.within(c)) {
+            return Some(ForbiddenReason::InstallDir);
+        }
+        let in_home = self.home.iter().any(|h| c.within(h));
+        if !in_home && self.system.iter().any(|s| c.within(s)) {
+            return Some(ForbiddenReason::SystemDir);
+        }
+        None
+    }
+
+    /// Pure: `c` is in one of the sensitive home subfolders.
+    fn is_sensitive(&self, c: &Key) -> bool {
+        self.sensitive.iter().any(|s| c.within(s))
+    }
+}
+
+fn context_error(msg: &'static str) -> RootError {
+    RootError::Io(io::Error::new(io::ErrorKind::InvalidInput, msg))
+}
+
+/// A folder's file ID and the IDs of every folder above it (nearest first, up to the file
+/// system root).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IdChain {
+    id: FileId,
+    above: Vec<FileId>,
+}
+
+impl IdChain {
+    /// The held candidate: every folder above it must be readable (fail closed).
+    fn of_held(held: &HeldDir) -> Result<IdChain, RootError> {
+        let mut above = Vec::new();
+        for a in held.canonical_path().ancestors().skip(1) {
+            above.push(platform::dir_id(a).map_err(RootError::Io)?);
+        }
+        Ok(IdChain {
+            id: held.file_id(),
+            above,
+        })
+    }
+
+    /// A folder directly below `self` with the ID `id`.
+    fn child(&self, id: FileId) -> IdChain {
+        let mut above = Vec::with_capacity(self.above.len() + 1);
+        above.push(self.id);
+        above.extend_from_slice(&self.above);
+        IdChain { id, above }
+    }
+
+    /// A context folder, best effort: `None` when it can't be opened (it may not exist yet;
+    /// the path layer still applies), and folders above it that can't be read are left out.
+    fn of_place(p: &Path) -> Option<IdChain> {
+        let canonical = std::fs::canonicalize(p).ok()?;
+        let id = platform::dir_id(&canonical).ok()?;
+        let above = canonical
+            .ancestors()
+            .skip(1)
+            .filter_map(|a| platform::dir_id(a).ok())
+            .collect();
+        Some(IdChain { id, above })
+    }
+}
+
+/// The file-ID layer of the context (home, data, install, the AI CLIs' folders that exist).
+#[derive(Debug, Default)]
+struct PlaceIds {
+    home: Option<IdChain>,
+    data: Option<IdChain>,
+    install: Option<IdChain>,
+    ai_cli: Vec<IdChain>,
+}
+
+impl PlaceIds {
+    /// Pure: the same rule as [`Places::forbidden`] on file IDs. `c` is the place itself or
+    /// below it when its ID or one above it is the place's; it contains the place when its ID is
+    /// above the place.
+    fn forbidden(&self, c: &IdChain) -> Option<ForbiddenReason> {
+        let within = |p: &IdChain| c.id == p.id || c.above.contains(&p.id);
+        let contains = |p: &IdChain| p.above.contains(&c.id);
+        if let Some(h) = &self.home {
+            if c.id == h.id {
+                return Some(ForbiddenReason::Home);
+            }
+            if contains(h) {
+                return Some(ForbiddenReason::ContainsHome);
+            }
+        }
+        if self.ai_cli.iter().any(within) {
+            return Some(ForbiddenReason::AiCliConfig);
+        }
+        if self.data.as_ref().is_some_and(|d| within(d) || contains(d)) {
+            return Some(ForbiddenReason::DataDir);
+        }
+        if self
+            .install
+            .as_ref()
+            .is_some_and(|i| within(i) || contains(i))
+        {
+            return Some(ForbiddenReason::InstallDir);
+        }
+        None
+    }
+}
+
+fn push_keys(p: &Path, into: &mut Vec<Key>) {
+    into.push(Key::of(p, FOLD));
+    if let Ok(c) = std::fs::canonicalize(p) {
+        let k = Key::of(&c, FOLD);
+        if !into.contains(&k) {
+            into.push(k);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn k(p: &str) -> Key {
+        Key::of(Path::new(p), FOLD)
+    }
+
+    #[cfg(windows)]
+    fn places() -> Places {
+        Places {
+            home: vec![k(r"C:\Users\me")],
+            data: vec![k(r"C:\Users\me\AppData\Local\AGETTALK")],
+            install: vec![k(r"D:\Tools\agettalk")],
+            system: vec![k(r"C:\Windows"), k(r"C:\Program Files")],
+            sensitive: vec![k(r"C:\Users\me\.ssh"), k(r"C:\Users\me\appdata\roaming")],
+            ..Places::default()
+        }
+    }
+
+    #[cfg(unix)]
+    fn places() -> Places {
+        Places {
+            home: vec![k("/home/me")],
+            data: vec![k("/home/me/.local/share/agettalk")],
+            install: vec![k("/opt/agettalk")],
+            system: vec![k("/etc"), k("/usr"), k("/var")],
+            sensitive: vec![k("/home/me/.ssh"), k("/home/me/Library")],
+            ..Places::default()
+        }
+    }
+
+    fn fid(n: u64) -> FileId {
+        FileId::Unix { dev: 1, ino: n }
+    }
+
+    fn chain(id: u64, above: &[u64]) -> IdChain {
+        IdChain {
+            id: fid(id),
+            above: above.iter().map(|n| fid(*n)).collect(),
+        }
+    }
+
+    /// B3: the file-ID layer alone. Tree: 1 = fs root, 2 = /users, 3 = home, 4 = home/data,
+    /// 5 = /tools, 6 = /tools/install, 7 = /work, 8 = home/code.
+    #[test]
+    fn forbidden_by_file_ids() {
+        let ids = PlaceIds {
+            home: Some(chain(3, &[2, 1])),
+            data: Some(chain(4, &[3, 2, 1])),
+            install: Some(chain(6, &[5, 1])),
+            ..PlaceIds::default()
+        };
+        // The same folders reached by other names (subst drive, bind mount): same IDs.
+        for (c, want) in [
+            (chain(3, &[2, 1]), Some(ForbiddenReason::Home)),
+            (chain(3, &[99]), Some(ForbiddenReason::Home)),
+            (chain(2, &[1]), Some(ForbiddenReason::ContainsHome)),
+            (chain(4, &[3, 2, 1]), Some(ForbiddenReason::DataDir)),
+            (chain(40, &[4, 3, 2, 1]), Some(ForbiddenReason::DataDir)),
+            (chain(40, &[4, 77]), Some(ForbiddenReason::DataDir)),
+            (chain(6, &[5, 1]), Some(ForbiddenReason::InstallDir)),
+            (chain(60, &[6, 5, 1]), Some(ForbiddenReason::InstallDir)),
+            (chain(5, &[1]), Some(ForbiddenReason::InstallDir)),
+            (chain(5, &[88]), Some(ForbiddenReason::InstallDir)),
+            (chain(7, &[1]), None),
+            (chain(8, &[3, 2, 1]), None),
+        ] {
+            assert_eq!(ids.forbidden(&c), want, "{c:?}");
+        }
+        // Places that could not be opened refuse nothing by ID.
+        assert_eq!(PlaceIds::default().forbidden(&chain(3, &[2, 1])), None);
+        // A child folder carries its parent's chain.
+        assert_eq!(chain(7, &[1]).child(fid(9)), chain(9, &[7, 1]));
+        // An AI CLI's folder (10 = home/.claude) and anything below it, by any name.
+        let ids = PlaceIds {
+            home: Some(chain(3, &[2, 1])),
+            ai_cli: vec![chain(10, &[3, 2, 1])],
+            ..PlaceIds::default()
+        };
+        for c in [
+            chain(10, &[3, 2, 1]),
+            chain(10, &[99]),
+            chain(11, &[10, 3, 2, 1]),
+        ] {
+            assert_eq!(
+                ids.forbidden(&c),
+                Some(ForbiddenReason::AiCliConfig),
+                "{c:?}"
+            );
+        }
+        assert_eq!(ids.forbidden(&chain(8, &[3, 2, 1])), None);
+    }
+
+    /// `.claude`, `.codex`, `.gemini` below the home folder are never a root, nor anything inside
+    /// them; a folder of a similar name is fine.
+    #[test]
+    fn ai_cli_config_folders_are_forbidden() {
+        let fold = |s: &str| if FOLD { s.to_lowercase() } else { s.to_owned() };
+        let mut p = places();
+        let home = p.home[0].clone();
+        for name in AI_CLI_HOME_DIRS {
+            let mut a = home.clone();
+            a.0.push(fold(name));
+            p.ai_cli.push(a);
+        }
+        let under = |rest: &[&str]| {
+            let mut c = home.clone();
+            c.0.extend(rest.iter().map(|s| fold(s)));
+            c
+        };
+        for rest in [
+            &[".claude"][..],
+            &[".claude", "projects"],
+            &[".codex"],
+            &[".codex", "sessions", "x"],
+            &[".gemini"],
+            &[".gemini", "tmp"],
+        ] {
+            assert_eq!(
+                p.forbidden(&under(rest)),
+                Some(ForbiddenReason::AiCliConfig),
+                "{rest:?}"
+            );
+        }
+        for rest in [&["claude"][..], &[".claudex"], &["code", ".claude"]] {
+            assert_eq!(p.forbidden(&under(rest)), None, "{rest:?}");
+        }
+        // The home itself and what contains it keep their own reasons.
+        assert_eq!(p.forbidden(&home), Some(ForbiddenReason::Home));
+        assert_eq!(ForbiddenReason::AiCliConfig.as_str(), "ai_cli_config");
+    }
+
+    /// A root with more entries than [`MAX_ROOT_ENTRIES`]: the listing reads no more than that
+    /// and says `truncated`, and only names among the entries read resolve (the rest are
+    /// unknown). Below `AGETTALK_TEST_ROOT`, removed at the end.
+    #[test]
+    fn a_crowded_root_is_read_only_up_to_the_limit() {
+        struct Gone(PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        fn mkdir(p: &Path) {
+            std::fs::create_dir(p).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let base = std::env::var_os("AGETTALK_TEST_ROOT")
+            .filter(|r| !r.is_empty())
+            .map(PathBuf::from)
+            .expect("AGETTALK_TEST_ROOT is not set (source .work/env.sh)");
+        std::fs::create_dir_all(&base).unwrap();
+        let t = base.join(format!("bridge-os-crowded-{}", std::process::id()));
+        mkdir(&t);
+        let _gone = Gone(t.clone());
+        let t = std::fs::canonicalize(&t).unwrap();
+        for d in ["home", "install", "work"] {
+            mkdir(&t.join(d));
+        }
+        mkdir(&t.join("home").join("data"));
+        let ctx = RootContext {
+            data_dir: t.join("home").join("data"),
+            install_dir: t.join("install"),
+            home_dir: t.join("home"),
+            current_user: UserId::current().unwrap(),
+            system_dirs: Vec::new(),
+        };
+        let work = t.join("work");
+        let total = MAX_ROOT_ENTRIES + 44;
+        for i in 0..total {
+            mkdir(&work.join(format!("p{i:03}")));
+        }
+        let v = validate_root(work.to_str().unwrap(), &ctx).unwrap();
+        let root = open_root_checked(&v.saved()).unwrap();
+        let list = list_projects(&root, &ctx, |_| true).unwrap();
+        assert!(list.truncated);
+        assert_eq!(list.entries.len(), MAX_PROJECTS);
+        let (mut found, mut unknown) = (0, 0);
+        for i in 0..total {
+            match resolve_project(&root, &ctx, &format!("p{i:03}"), |_| true) {
+                Ok(_) => found += 1,
+                Err(RootError::UnknownProject) => unknown += 1,
+                Err(e) => panic!("p{i:03}: {e:?}"),
+            }
+        }
+        assert_eq!(
+            (found, unknown),
+            (MAX_ROOT_ENTRIES, total - MAX_ROOT_ENTRIES)
+        );
+    }
+
+    /// `Places::of` puts the AI CLIs' folders and the sensitive folders below the home folder.
+    #[test]
+    fn places_of_lists_ai_cli_and_sensitive_folders() {
+        let home = if cfg!(windows) {
+            r"C:\agettalk-nonexistent\home"
+        } else {
+            "/agettalk-nonexistent/home"
+        };
+        let ctx = RootContext {
+            data_dir: PathBuf::from(home).join("data"),
+            install_dir: PathBuf::from(home).join("..").join("install"),
+            home_dir: PathBuf::from(home),
+            current_user: UserId::current().unwrap(),
+            system_dirs: Vec::new(),
+        };
+        let p = Places::of(&ctx).unwrap();
+        let key = |rest: &str| Key::of(&Path::new(home).join(rest), FOLD);
+        assert!(p.ai_cli.contains(&key(".claude")));
+        assert!(p.ai_cli.contains(&key(".codex")));
+        assert!(p.ai_cli.contains(&key(".gemini")));
+        assert_eq!(
+            p.forbidden(&key(".codex")),
+            Some(ForbiddenReason::AiCliConfig)
+        );
+        for s in [
+            ".config", ".kube", ".docker", ".npmrc", ".gnupg", ".ssh", ".aws",
+        ] {
+            assert!(p.is_sensitive(&key(s)), "{s}");
+        }
+        let local = Key::of(
+            &Path::new(home).join("AppData").join("Local").join("x"),
+            FOLD,
+        );
+        assert!(p.is_sensitive(&local));
+        assert!(!p.is_sensitive(&key("code")));
+    }
+
+    #[test]
+    fn sensitive_home_subfolders_are_flagged() {
+        let p = places();
+        #[cfg(windows)]
+        {
+            assert!(p.is_sensitive(&k(r"\\?\C:\Users\me\.ssh")));
+            assert!(p.is_sensitive(&k(r"\\?\C:\Users\me\AppData\Roaming\x")));
+            assert!(!p.is_sensitive(&k(r"\\?\C:\Users\me\AppData\Local\x")));
+            assert!(!p.is_sensitive(&k(r"\\?\C:\Users\me\code")));
+        }
+        #[cfg(unix)]
+        {
+            assert!(p.is_sensitive(&k("/home/me/.ssh/keys")));
+            assert!(p.is_sensitive(&k("/home/me/Library")));
+            assert!(!p.is_sensitive(&k("/home/me/code")));
+            assert!(!p.is_sensitive(&k("/home/me/.sshx")));
+        }
+    }
+
+    /// A home at the file system root would switch the system check off: the context is refused.
+    #[test]
+    fn a_home_at_the_filesystem_root_is_refused() {
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        let elsewhere = if cfg!(windows) {
+            r"C:\x\data"
+        } else {
+            "/x/data"
+        };
+        let ctx = RootContext {
+            data_dir: PathBuf::from(elsewhere),
+            install_dir: PathBuf::from(elsewhere),
+            home_dir: PathBuf::from(root),
+            current_user: UserId::current().unwrap(),
+            system_dirs: Vec::new(),
+        };
+        let e = Places::of(&ctx).unwrap_err();
+        assert!(
+            matches!(&e, RootError::Io(err) if err.kind() == io::ErrorKind::InvalidInput),
+            "{e:?}"
+        );
+    }
+
+    /// The CLI gets `X:\…`, never the verbatim form; other forms have none.
+    #[test]
+    fn cli_paths_drop_the_verbatim_prefix() {
+        for (p, want) in [
+            (r"\\?\D:\ai\proj", Some(r"D:\ai\proj")),
+            (r"\\?\D:\", Some(r"D:\")),
+            (r"D:\ai\왔다감", Some(r"D:\ai\왔다감")),
+            (r"\\?\d:\a b\c", Some(r"d:\a b\c")),
+            (r"\\?\UNC\server\share\x", None),
+            (r"\\server\share\x", None),
+            (r"\\?\Volume{12345678-0000-0000-0000-000000000000}\x", None),
+            (r"\\?\GLOBALROOT\Device\x", None),
+            (r"\\.\D:\x", None),
+            (r"\\?\D:\ai\dot.", None),
+            (r"\\?\D:\ai\space ", None),
+            (r"\\?\D:\ai\CON", None),
+            (r"\\?\D:\ai\com¹.txt", None),
+            (r"\\?\D:\ai\x:stream", None),
+            (r"\\?\D:\ai/x", None),
+            (r"D:", None),
+            (r"ai\x", None),
+        ] {
+            assert_eq!(cli_path_windows(p).as_deref(), want, "{p}");
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            cli_path(Path::new("/srv/ai/p")),
+            Some(PathBuf::from("/srv/ai/p"))
+        );
+    }
+
+    #[test]
+    fn error_codes_are_stable() {
+        let all = [
+            (RootError::NotAbsolute, "root_not_absolute"),
+            (RootError::NotDirectory, "root_not_directory"),
+            (
+                RootError::Forbidden(ForbiddenReason::Home),
+                "root_forbidden",
+            ),
+            (RootError::UnsafeOwner { uid: 1 }, "root_unsafe_owner"),
+            (RootError::UnsafeMode { mode: 0o777 }, "root_unsafe_mode"),
+            (RootError::Changed, "root_changed"),
+            (RootError::UnknownProject, "project_unknown"),
+            (RootError::ProjectEscapes, "project_escapes"),
+            (RootError::Io(io::Error::other("x")), "root_unavailable"),
+        ];
+        for (e, code) in all {
+            assert_eq!(e.code(), code);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn forbidden_places_windows() {
+        let p = places();
+        for (path, want) in [
+            (r"\\?\C:\", Some(ForbiddenReason::FilesystemRoot)),
+            (r"D:\", Some(ForbiddenReason::FilesystemRoot)),
+            (r"\\?\C:\Users\me", Some(ForbiddenReason::Home)),
+            (r"\\?\c:\USERS\ME", Some(ForbiddenReason::Home)),
+            (r"\\?\C:\Users", Some(ForbiddenReason::ContainsHome)),
+            (
+                r"\\?\C:\Users\me\AppData\Local\AGETTALK",
+                Some(ForbiddenReason::DataDir),
+            ),
+            (
+                r"\\?\C:\Users\me\AppData\Local\agettalk\db",
+                Some(ForbiddenReason::DataDir),
+            ),
+            (r"\\?\C:\Users\me\AppData", Some(ForbiddenReason::DataDir)),
+            (r"\\?\D:\Tools\agettalk", Some(ForbiddenReason::InstallDir)),
+            (
+                r"\\?\D:\Tools\agettalk\x",
+                Some(ForbiddenReason::InstallDir),
+            ),
+            (r"\\?\C:\Windows", Some(ForbiddenReason::SystemDir)),
+            (r"\\?\C:\Windows\System32", Some(ForbiddenReason::SystemDir)),
+            (r"\\?\C:\Program Files\x", Some(ForbiddenReason::SystemDir)),
+            (r"\\?\C:\Users\me\code", None),
+            // A folder that contains the install folder is refused too (B2).
+            (r"\\?\D:\Tools", Some(ForbiddenReason::InstallDir)),
+            (r"\\?\D:\TOOLS", Some(ForbiddenReason::InstallDir)),
+            (r"\\?\D:\Toolsx", None),
+            (r"\\?\D:\work\ai", None),
+            (r"\\?\C:\Windowsx", None),
+        ] {
+            assert_eq!(p.forbidden(&k(path)), want, "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forbidden_places_unix() {
+        let p = places();
+        for (path, want) in [
+            ("/", Some(ForbiddenReason::FilesystemRoot)),
+            ("/home/me", Some(ForbiddenReason::Home)),
+            ("/home", Some(ForbiddenReason::ContainsHome)),
+            (
+                "/home/me/.local/share/agettalk",
+                Some(ForbiddenReason::DataDir),
+            ),
+            (
+                "/home/me/.local/share/agettalk/db",
+                Some(ForbiddenReason::DataDir),
+            ),
+            ("/home/me/.local", Some(ForbiddenReason::DataDir)),
+            ("/opt/agettalk", Some(ForbiddenReason::InstallDir)),
+            ("/opt/agettalk/bin", Some(ForbiddenReason::InstallDir)),
+            ("/etc", Some(ForbiddenReason::SystemDir)),
+            ("/usr/local/src", Some(ForbiddenReason::SystemDir)),
+            ("/var/tmp/x", Some(ForbiddenReason::SystemDir)),
+            ("/home/me/code", None),
+            // A folder that contains the install folder is refused too (B2).
+            ("/opt", Some(ForbiddenReason::InstallDir)),
+            ("/opt/other", None),
+            ("/srv/work", None),
+            ("/etcetera", None),
+        ] {
+            assert_eq!(p.forbidden(&k(path)), want, "{path}");
+        }
+        // A home below a system folder (Silverblue `/var/home`): folders below it are allowed.
+        let mut p = places();
+        p.home = vec![k("/var/home/me")];
+        p.data = vec![k("/var/home/me/.local/share/agettalk")];
+        assert_eq!(p.forbidden(&k("/var/home/me/code")), None);
+        assert_eq!(
+            p.forbidden(&k("/var/home")),
+            Some(ForbiddenReason::ContainsHome)
+        );
+        assert_eq!(
+            p.forbidden(&k("/var/lib")),
+            Some(ForbiddenReason::SystemDir)
+        );
+    }
+
+    #[test]
+    fn keys_drop_verbatim_prefixes_and_dots() {
+        #[cfg(windows)]
+        {
+            assert_eq!(k(r"\\?\D:\a\b"), k(r"D:\a\b"));
+            assert_eq!(k(r"D:\a\.\b\..\b"), k(r"D:\a\b"));
+            assert_eq!(k(r"D:\.."), k(r"D:\"));
+            assert_ne!(Key::of(Path::new(r"D:\A"), false), k(r"D:\a"));
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(k("/a/./b/"), k("/a/b"));
+            assert_eq!(k("/.."), k("/"));
+        }
+        assert!(k("/").is_fs_root() || cfg!(windows));
+    }
+
+    #[test]
+    fn the_name_floor() {
+        let max = "가".repeat(42);
+        for ok in [
+            "proj",
+            "a.b",
+            "my-app_2",
+            "Beta",
+            "왔다감",
+            "1st",
+            "x-",
+            max.as_str(),
+        ] {
+            assert!(name_floor(ok), "{ok}");
+        }
+        let over = "가".repeat(43);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "../x",
+            "x:y",
+            "a\0b",
+            "a\nb",
+            "dot.",
+            "space ",
+            "with space",
+            "-dash",
+            ".hidden",
+            "_x",
+            "a$b",
+            "a@b",
+            "a#b",
+            "COM¹",
+            "lpt².txt",
+            "a\u{200b}",
+            over.as_str(),
+        ] {
+            assert!(!name_floor(bad), "{bad:?}");
+        }
+        #[cfg(windows)]
+        for bad in ["CON", "nul", "com1.txt", "LPT9"] {
+            assert!(!name_floor(bad), "{bad}");
+        }
+    }
+}

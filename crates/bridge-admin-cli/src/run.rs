@@ -80,6 +80,8 @@ pub fn needs_console(cmd: &Cmd) -> bool {
             | Cmd::Abandon
     ) || crate::config_run::needs_console(cmd)
         || crate::settings_run::needs_console(cmd)
+        || crate::activity_run::needs_console(cmd)
+        || crate::backup_run::needs_console(cmd)
 }
 
 /// Runs one command. `Help` is handled by the caller.
@@ -110,8 +112,19 @@ pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>) -> Code {
         | Cmd::HostKey(_)
         | Cmd::ApprovalKey(_)
         | Cmd::Room(_)
+        | Cmd::ExecProfile(_)
         | Cmd::Network(_)
-        | Cmd::Permission { .. } => {}
+        | Cmd::Permission { .. }
+        | Cmd::Activity
+        | Cmd::CliEndAll
+        | Cmd::HistoryClear(_)
+        | Cmd::Retention(_)
+        | Cmd::ServerKey(_)
+        | Cmd::KeyReplace { .. }
+        | Cmd::ProfileSensitive { .. }
+        | Cmd::Backup { .. }
+        | Cmd::Ai(_)
+        | Cmd::Mcp(_) => {}
         // `program` handles it before any admin target exists.
         #[cfg(target_os = "linux")]
         Cmd::UnlockKeys => return Code::Usage,
@@ -130,10 +143,24 @@ pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>) -> Code {
         Cmd::Shutdown { force: false } => shutdown(ctx, s).await,
         Cmd::Shutdown { force: true } => force(ctx, s).await,
         Cmd::Abandon => abandon(ctx, s).await,
-        Cmd::Profile(_) | Cmd::Key(_) | Cmd::HostKey(_) | Cmd::ApprovalKey(_) | Cmd::Room(_) => {
-            crate::config_run::run(cmd, ctx, s).await
-        }
+        Cmd::Profile(_)
+        | Cmd::Key(_)
+        | Cmd::HostKey(_)
+        | Cmd::ApprovalKey(_)
+        | Cmd::Room(_)
+        | Cmd::ExecProfile(_) => crate::config_run::run(cmd, ctx, s).await,
         Cmd::Network(_) | Cmd::Permission { .. } => crate::settings_run::run(cmd, ctx, s).await,
+        Cmd::Activity
+        | Cmd::CliEndAll
+        | Cmd::HistoryClear(_)
+        | Cmd::Retention(_)
+        | Cmd::ServerKey(_)
+        | Cmd::KeyReplace { .. } => crate::activity_run::run(cmd, ctx, s).await,
+        Cmd::ProfileSensitive { .. } | Cmd::Backup { .. } => {
+            crate::backup_run::run(cmd, ctx, s).await
+        }
+        Cmd::Ai(a) => crate::ai_run::run(a, ctx, s).await,
+        Cmd::Mcp(m) => crate::mcp_run::run(m, ctx, s).await,
         Cmd::Help | Cmd::Status | Cmd::Lock | Cmd::Stop => Code::Done,
         #[cfg(target_os = "linux")]
         Cmd::UnlockKeys => Code::Usage,

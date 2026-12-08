@@ -2,17 +2,21 @@
 //! sent once, never again automatically. Risky ones are confirmed at an interactive console
 //! first (see [`needs_console`]); the console was checked before connecting.
 
+use admin_view::config::ConfigScreen;
 use admin_view::convert::ChangeOutcome;
 use admin_view::profile_form::update_loosenings;
 use admin_view::text;
 use bridge_admin::proto::{
-    ApprovalKeyApprove, ApprovalKeyStatus, Command, ConfigSave, DbChannelBinding, Empty, OkResult,
-    PROFILES_PAGE_MAX, PageLimit, ProfileId, ProfileKind, ProfileRef, ProfileSpec, ProfileUpdate,
-    ProfileView, ProfilesList, ReadResult, RoomRef, Sas, SshKeyImport, SshKeyRef, TlsAnchor,
+    ApprovalKeyApprove, ApprovalKeyStatus, Command, ConfigSave, ConfirmText, DbChannelBinding,
+    EXEC_PROFILES_PAGE_MAX, Empty, ErrorCode, ExecConfirm, ExecCwdLabelsSet, ExecProfileCreate,
+    ExecProfileId, ExecProfileReapprove, ExecProfileRef, ExecProfileReview, ExecProfileUpdate,
+    ExecProfileView, ExecProfilesList, OkResult, PROFILES_PAGE_MAX, PageLimit, ProfileId,
+    ProfileKind, ProfileRef, ProfileSpec, ProfileUpdate, ProfileView, ProfilesList, ReadResult,
+    Refusal, RoomRef, Sas, SshKeyImport, SshKeyRef, TlsAnchor,
 };
 use bridge_admin::transport::{RequestError, Session};
 
-use crate::args::{ApprovalKeyCmd, Cmd, HostKeyCmd, KeyCmd, ProfileCmd, RoomCmd};
+use crate::args::{ApprovalKeyCmd, Cmd, ExecProfileCmd, HostKeyCmd, KeyCmd, ProfileCmd, RoomCmd};
 use crate::codes::Code;
 use crate::console::{self, Console};
 use crate::render::{self, Shown};
@@ -26,6 +30,9 @@ pub fn needs_console(cmd: &Cmd) -> bool {
         Cmd::HostKey(h) => !matches!(h, HostKeyCmd::List),
         Cmd::ApprovalKey(a) => !matches!(a, ApprovalKeyCmd::List),
         Cmd::Room(r) => matches!(r, RoomCmd::Remove(_)),
+        // Only the disable needs the console from the start. The others ask for their word
+        // when Bridge asks for it, or take it from `--confirm` and `--review`.
+        Cmd::ExecProfile(e) => matches!(e, ExecProfileCmd::Disable(_)),
         _ => false,
     }
 }
@@ -78,6 +85,7 @@ pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>, s: &mut Session) -> Code {
         Cmd::HostKey(h) => host_key(ctx, s, h).await,
         Cmd::ApprovalKey(a) => approval_key(ctx, s, a).await,
         Cmd::Room(r) => room(ctx, s, r).await,
+        Cmd::ExecProfile(e) => exec_profile(ctx, s, e).await,
         _ => ctx.show(&internal()),
     }
 }
@@ -149,7 +157,7 @@ pub fn confirm_profile_update(
 }
 
 /// The registered profile `id` as listed now, or `None` if it isn't in the list.
-async fn listed_profile(
+pub(crate) async fn listed_profile(
     ctx: &mut Ctx<'_>,
     s: &mut Session,
     id: &ProfileId,
@@ -345,7 +353,16 @@ async fn key(ctx: &mut Ctx<'_>, s: &mut Session, k: &KeyCmd) -> Code {
                             k.algorithm.as_str(),
                             k.fingerprint.as_str(),
                             text::unix_time(k.imported_at),
-                            if k.in_use { " · 사용 중" } else { "" }
+                            if k.in_use {
+                                format!(
+                                    " · 사용 중(프로필 {}개, 열린 세션 {}개)",
+                                    k.profiles.as_slice().len() as u64
+                                        + u64::from(k.profiles_omitted),
+                                    k.active_sessions
+                                )
+                            } else {
+                                String::new()
+                            }
                         )
                     })
                     .collect();
@@ -576,6 +593,316 @@ async fn room(ctx: &mut Ctx<'_>, s: &mut Session, r: &RoomCmd) -> Code {
                 }),
             )
             .await
+        }
+    }
+}
+
+// ------------------------------------------------------------------ AI CLI profiles
+
+/// The command of an AI CLI profile change, with the owner's confirmation if there is one.
+fn exec_command(cmd: &ExecProfileCmd, confirm: Option<ExecConfirm>) -> Option<Command> {
+    Some(match cmd {
+        ExecProfileCmd::Create { spec, .. } => Command::ExecProfileCreate(ExecProfileCreate {
+            spec: spec.clone(),
+            confirm,
+        }),
+        ExecProfileCmd::Update { id, spec, .. } => Command::ExecProfileUpdate(ExecProfileUpdate {
+            profile_id: id.clone(),
+            spec: spec.clone(),
+            confirm,
+        }),
+        ExecProfileCmd::Reapprove { id, .. } => {
+            Command::ExecProfileReapprove(ExecProfileReapprove {
+                profile_id: id.clone(),
+                confirm,
+            })
+        }
+        ExecProfileCmd::List | ExecProfileCmd::Disable(_) | ExecProfileCmd::Labels { .. } => {
+            return None;
+        }
+    })
+}
+
+/// What one send of an AI CLI profile change came to.
+enum ExecSent {
+    /// Its result is shown; this is the exit code.
+    Done(Code),
+    /// **Nothing was changed**: the review that the owner must confirm.
+    Review(Box<ExecProfileReview>),
+}
+
+/// Sends once and shows what is final. `saved` is the only success; a refusal is "not run"; an
+/// unclear result is the same `unclear-result` as everywhere else (code 4).
+async fn send_exec(ctx: &mut Ctx<'_>, s: &mut Session, cmd: Command) -> ExecSent {
+    if !s.is_open() {
+        match ctx.open().await {
+            Ok(new) => *s = new,
+            Err(shown) => return ExecSent::Done(ctx.show(&shown)),
+        }
+    }
+    let shown = match send_once(s, cmd).await {
+        (ChangeOutcome::Answered { ok, .. }, _) => match &ok {
+            OkResult::ExecProfileReview(r) => return ExecSent::Review(Box::new(r.clone())),
+            OkResult::ConfigSaved(c) if c.save == ConfigSave::Saved => {
+                Shown::one(Code::Done, text::ok_result(&ok))
+            }
+            OkResult::ConfigSaved(_) => Shown::one(Code::AppliedUnsaved, text::ok_result(&ok)),
+            _ => render::unexpected(&ok),
+        },
+        (o @ ChangeOutcome::NotRun(Refusal::Error(_)), _) => Shown::one(
+            Code::NotRun,
+            text::config_outcome(ConfigScreen::ExecProfiles, &o),
+        ),
+        (other, _) => render::change_not_answered(&other),
+    };
+    ExecSent::Done(ctx.show(&shown))
+}
+
+/// The review as the GUI shows it: the title, the warnings, then the table. `again`: it came
+/// after a confirmation, so the content is not what the owner confirmed.
+pub fn review_report(r: &ExecProfileReview, again: bool) -> Vec<String> {
+    let mut lines = vec![text::exec_review_title(r.action).to_owned()];
+    lines.extend(text::exec_review_warnings(r, again));
+    lines.extend(text::exec_review_lines(r));
+    lines
+}
+
+/// Once the owner has not confirmed: how to do it later, from a script.
+pub fn rerun_hint(r: &ExecProfileReview) -> Vec<String> {
+    vec![
+        format!(
+            "적용하려면 같은 명령 끝에 붙여 다시 실행하세요: --confirm \"{}\" --review {}",
+            r.word.as_str(),
+            r.review.as_str()
+        ),
+        "그 사이 파일이나 값이 바뀌면 Bridge가 새 표를 보내고 적용하지 않습니다.".to_owned(),
+    ]
+}
+
+fn print_review(ctx: &mut Ctx<'_>, r: &ExecProfileReview, again: bool) {
+    for line in review_report(r, again) {
+        ctx.print(&line);
+    }
+}
+
+fn print_rerun_hint(ctx: &mut Ctx<'_>, r: &ExecProfileReview) {
+    for line in rerun_hint(r) {
+        ctx.print(&line);
+    }
+}
+
+/// `create`, `update` and `reapprove`: send; if Bridge answers with a review, show it and take
+/// the word (at the console) or stop with how to confirm it. A confirmed send that is answered
+/// with a review again means the content changed in between: said so, and nothing is applied.
+async fn exec_change(ctx: &mut Ctx<'_>, s: &mut Session, cmd: &ExecProfileCmd) -> Code {
+    let given = match cmd {
+        ExecProfileCmd::Create { confirm, .. }
+        | ExecProfileCmd::Update { confirm, .. }
+        | ExecProfileCmd::Reapprove { confirm, .. } => confirm.clone(),
+        ExecProfileCmd::List | ExecProfileCmd::Disable(_) | ExecProfileCmd::Labels { .. } => {
+            return ctx.show(&internal());
+        }
+    };
+    let interactive = console::require_interactive(ctx.console).is_ok();
+    // At the console, a registration or update is shown and confirmed with `yes` first, like a
+    // connection profile. A script has given its values on the command line.
+    if given.is_none() && interactive {
+        match cmd {
+            ExecProfileCmd::Create { spec, .. } => {
+                for line in text::exec_create_lines(spec) {
+                    ctx.print(&line);
+                }
+                if let Err(code) = console::confirm_yes(ctx.console, text::EXEC_YES_PROMPT) {
+                    return code;
+                }
+            }
+            ExecProfileCmd::Update { id, spec, .. } => {
+                let old = match listed_exec_profile(ctx, s, id).await {
+                    Ok(old) => old,
+                    Err(code) => return code,
+                };
+                for line in text::exec_update_lines(id.as_str(), old.as_ref(), spec) {
+                    ctx.print(&line);
+                }
+                if let Err(code) = console::confirm_yes(ctx.console, text::EXEC_YES_PROMPT) {
+                    return code;
+                }
+            }
+            ExecProfileCmd::Reapprove { id, .. } => {
+                ctx.print(&format!("다시 승인할 AI CLI 프로필: {}", id.as_str()));
+                ctx.print(text::EXEC_REAPPROVE_INFO);
+            }
+            ExecProfileCmd::List | ExecProfileCmd::Disable(_) | ExecProfileCmd::Labels { .. } => {}
+        }
+    }
+    let Some(first) = exec_command(cmd, given.clone()) else {
+        return ctx.show(&internal());
+    };
+    let review = match send_exec(ctx, s, first).await {
+        ExecSent::Done(code) => return code,
+        ExecSent::Review(r) => r,
+    };
+    print_review(ctx, &review, given.is_some());
+    if given.is_some() {
+        // The confirmation didn't match what Bridge measures now: nothing was applied.
+        print_rerun_hint(ctx, &review);
+        return Code::NotRun;
+    }
+    if !interactive {
+        print_rerun_hint(ctx, &review);
+        return Code::NotRun;
+    }
+    if let Err(code) = console::confirm_text(
+        ctx.console,
+        text::exec_word_prompt(review.word.as_str()),
+        review.word.as_str(),
+    ) {
+        print_rerun_hint(ctx, &review);
+        return code;
+    }
+    let Ok(word) = ConfirmText::new(review.word.as_str()) else {
+        return ctx.show(&internal());
+    };
+    let confirm = ExecConfirm {
+        word,
+        review: review.review.clone(),
+    };
+    let Some(second) = exec_command(cmd, Some(confirm)) else {
+        return ctx.show(&internal());
+    };
+    match send_exec(ctx, s, second).await {
+        ExecSent::Done(code) => code,
+        ExecSent::Review(again) => {
+            print_review(ctx, &again, true);
+            print_rerun_hint(ctx, &again);
+            Code::NotRun
+        }
+    }
+}
+
+/// The registered AI CLI profile `id` as listed now, or `None` if it isn't in the list.
+async fn listed_exec_profile(
+    ctx: &mut Ctx<'_>,
+    s: &mut Session,
+    id: &ExecProfileId,
+) -> Result<Option<ExecProfileView>, Code> {
+    let mut after = None;
+    loop {
+        let Ok(limit) = PageLimit::<EXEC_PROFILES_PAGE_MAX>::new(EXEC_PROFILES_PAGE_MAX) else {
+            return Err(ctx.show(&internal()));
+        };
+        let cmd = Command::ExecProfilesList(ExecProfilesList { after, limit });
+        let page = match read(ctx, s, cmd, "AI CLI 프로필 목록").await {
+            Ok(OkResult::ExecProfiles(page)) => page,
+            Ok(other) => return Err(ctx.show(&render::unexpected(&other))),
+            Err(code) => return Err(code),
+        };
+        if let Some(v) = page.items.as_slice().iter().find(|v| &v.profile_id == id) {
+            return Ok(Some(v.clone()));
+        }
+        match page.next_after {
+            Some(next) => after = Some(next),
+            None => return Ok(None),
+        }
+    }
+}
+
+async fn exec_profile(ctx: &mut Ctx<'_>, s: &mut Session, e: &ExecProfileCmd) -> Code {
+    match e {
+        ExecProfileCmd::List => {
+            let mut lines = Vec::new();
+            let mut after = None;
+            loop {
+                let Ok(limit) = PageLimit::<EXEC_PROFILES_PAGE_MAX>::new(EXEC_PROFILES_PAGE_MAX)
+                else {
+                    return ctx.show(&internal());
+                };
+                let cmd = Command::ExecProfilesList(ExecProfilesList { after, limit });
+                let page = match read(ctx, s, cmd, "AI CLI 프로필 목록").await {
+                    Ok(OkResult::ExecProfiles(page)) => page,
+                    Ok(other) => return ctx.show(&render::unexpected(&other)),
+                    Err(code) => return code,
+                };
+                for v in page.items.as_slice() {
+                    lines.extend(text::exec_profile_lines(v));
+                }
+                if let Some(o) = text::exec_omitted(page.omitted) {
+                    lines.push(o);
+                }
+                match page.next_after {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+            }
+            if lines.is_empty() {
+                lines.push(text::EXEC_NO_PROFILES.into());
+            }
+            ctx.show(&Shown::new(Code::Done, lines))
+        }
+        ExecProfileCmd::Create { .. }
+        | ExecProfileCmd::Update { .. }
+        | ExecProfileCmd::Reapprove { .. } => exec_change(ctx, s, e).await,
+        ExecProfileCmd::Disable(id) => {
+            ctx.print(&format!("비활성화: {}", id.as_str()));
+            ctx.print(text::EXEC_DISABLE_WARNING);
+            if let Err(code) = console::confirm_text(ctx.console, text::EXEC_ID_PROMPT, id.as_str())
+            {
+                return code;
+            }
+            let cmd = Command::ExecProfileDisable(ExecProfileRef {
+                profile_id: id.clone(),
+            });
+            match send_exec(ctx, s, cmd).await {
+                ExecSent::Done(code) => code,
+                // A disable has no review.
+                ExecSent::Review(_) => ctx.show(&internal()),
+            }
+        }
+        ExecProfileCmd::Labels { id, labels } => {
+            // Display only, no approval. The labels go by folder position, so the profile is
+            // read from Bridge's list first, and its digest goes with them: Bridge refuses them
+            // if the profile changed in between. At the console the change is shown and
+            // confirmed with `yes`; a script has given its labels on the command line.
+            let view = match listed_exec_profile(ctx, s, id).await {
+                Ok(Some(view)) => view,
+                Ok(None) => {
+                    let line =
+                        text::exec_error(ErrorCode::ItemNotFound).unwrap_or(text::EXEC_NO_PROFILES);
+                    return ctx.show(&Shown::new(
+                        Code::NotRun,
+                        vec![
+                            format!(
+                                "작업 폴더 이름을 바꿀 AI CLI 프로필: {} (목록에 없음)",
+                                id.as_str()
+                            ),
+                            line.to_owned(),
+                        ],
+                    ));
+                }
+                Err(code) => return code,
+            };
+            let set = ExecCwdLabelsSet {
+                profile_id: id.clone(),
+                cwd_labels: labels.clone(),
+                expected_digest: view.digest.clone(),
+            };
+            if console::require_interactive(ctx.console).is_ok() {
+                for line in text::exec_labels_lines(&view, &set) {
+                    ctx.print(&line);
+                }
+                ctx.print(text::EXEC_LABELS_WARNING);
+                if let Err(code) = console::confirm_yes(ctx.console, text::EXEC_YES_PROMPT) {
+                    return code;
+                }
+            } else {
+                ctx.print(text::EXEC_LABELS_WARNING);
+            }
+            let cmd = Command::ExecProfileCwdLabelsSet(set);
+            match send_exec(ctx, s, cmd).await {
+                ExecSent::Done(code) => code,
+                // A label change has no review.
+                ExecSent::Review(_) => ctx.show(&internal()),
+            }
         }
     }
 }

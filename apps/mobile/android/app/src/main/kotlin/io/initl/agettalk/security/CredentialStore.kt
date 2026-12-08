@@ -10,6 +10,9 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Base64
 
+/** An announced next server pin (PROTOCOL.md §1.4) and when it stops being accepted. */
+class NextPin(val pin: SpkiPin, val untilMillis: Long)
+
 /** Everything needed to reconnect to one bridge. It holds no secrets: [keyAlias] is a name. */
 class BridgeCredential(
     val bridgeId: String,
@@ -118,10 +121,79 @@ class CredentialStore(private val dir: File, private val syncDirectory: (File) -
 
     fun delete(bridgeId: String) {
         try {
+            // The announced next pin first: it is never used without its record.
+            Files.deleteIfExists(nextFile(bridgeId).toPath())
             Files.deleteIfExists(file(bridgeId).toPath())
         } catch (e: IOException) {
             fail(ErrorCodes.CREDENTIAL_STORAGE, e)
         }
+    }
+
+    /**
+     * The bridge's announced next server pin (PROTOCOL.md §1.4), kept beside the record until
+     * [untilMillis]. Null if there is none. A damaged file is an error.
+     */
+    fun readNext(bridgeId: String): NextPin? {
+        val file = nextFile(bridgeId)
+        if (!file.exists()) return null
+        val lines = try {
+            if (file.length() > 1024) fail(ErrorCodes.CREDENTIAL_CORRUPT)
+            file.readText(Charsets.UTF_8).split('\n')
+        } catch (e: IOException) {
+            fail(ErrorCodes.CREDENTIAL_STORAGE, e)
+        }
+        if (lines.size != 5 || lines[0] != NEXT_MAGIC || lines[1] != bridgeId || lines[4] != "") {
+            fail(ErrorCodes.CREDENTIAL_CORRUPT)
+        }
+        return try {
+            NextPin(SpkiPin.parse(lines[2]), lines[3].toLong())
+        } catch (e: NumberFormatException) {
+            fail(ErrorCodes.CREDENTIAL_CORRUPT, e)
+        } catch (e: BridgeSecurityException) {
+            fail(ErrorCodes.CREDENTIAL_CORRUPT, e)
+        }
+    }
+
+    /** Replaces the next pin atomically. Throws if it was not written. */
+    fun writeNext(bridgeId: String, next: NextPin) {
+        val text = listOf(NEXT_MAGIC, bridgeId, next.pin.text, next.untilMillis.toString(), "")
+            .joinToString("\n")
+        val target = nextFile(bridgeId)
+        val temp = File(dir, "$bridgeId.next.tmp")
+        try {
+            Files.createDirectories(dir.toPath())
+            FileOutputStream(temp).use {
+                it.write(text.toByteArray(Charsets.UTF_8))
+                it.fd.sync()
+            }
+            Files.move(
+                temp.toPath(),
+                target.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        } catch (e: IOException) {
+            temp.delete()
+            fail(ErrorCodes.CREDENTIAL_STORAGE, e)
+        }
+        try {
+            syncDirectory(dir)
+        } catch (_: IOException) {
+            // The pin is only a convenience: without it the phone pairs again.
+        }
+    }
+
+    fun deleteNext(bridgeId: String) {
+        try {
+            Files.deleteIfExists(nextFile(bridgeId).toPath())
+        } catch (e: IOException) {
+            fail(ErrorCodes.CREDENTIAL_STORAGE, e)
+        }
+    }
+
+    private fun nextFile(bridgeId: String): File {
+        if (!KeyAliases.isUuid(bridgeId)) fail(ErrorCodes.INVALID_ARGUMENT)
+        return File(dir, "$bridgeId$NEXT_SUFFIX")
     }
 
     private fun file(bridgeId: String): File {
@@ -135,6 +207,8 @@ class CredentialStore(private val dir: File, private val syncDirectory: (File) -
         private const val MAGIC_V1 = "agettalk-credential-v1"
         private const val MAGIC = "agettalk-credential-v2"
         private const val SUFFIX = ".cred"
+        private const val NEXT_SUFFIX = ".next"
+        private const val NEXT_MAGIC = "agettalk-next-pin-v1"
         private const val MAX_FILE_BYTES = 64 * 1024L
 
         /** Same limit as Dart `BridgeCredential.maxDisplayNameBytes`. */

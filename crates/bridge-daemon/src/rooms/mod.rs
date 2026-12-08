@@ -30,8 +30,15 @@
 //! Nothing here holds a password, passphrase or decrypted key. The SSH key blobs are the
 //! encrypted files as imported.
 
+pub mod ai;
+pub mod backup;
+pub mod exec;
 pub(crate) mod files;
+pub mod harden;
 pub(crate) mod live;
+/// AI talk group (PROTOCOL §12, design `ai-talk-group.md`): the pure parts (wire decoding,
+/// participant states, same-folder order). The glue is `live::ai_rooms::group`.
+pub(crate) mod talk;
 #[cfg(all(test, windows))]
 pub(crate) mod test_keys;
 #[cfg(all(test, windows))]
@@ -53,7 +60,7 @@ use bridge_rooms::challenge::{
 use bridge_rooms::clock::SystemClock;
 use bridge_rooms::profile::{
     ConnectionProfile, DbChannelBinding, DbDialect, DbTlsTrust, MAX_TLS_ANCHOR_BYTES,
-    ProfileRegistry, ProfileSpec, profile_digest_with,
+    ProfileRegistry, ProfileSpec, profile_digest_full,
 };
 use bridge_rooms::room::{AuthMethod, Endpoint, EnvLabel, Room, RoomKind, RoomTarget, Tunnel};
 use bridge_security::registry::DeviceRecord;
@@ -78,6 +85,10 @@ pub const MAX_ROOMS: usize = 256;
 /// Rooms that one device may have made (and not deleted). With [`MAX_ROOMS`] for all of them,
 /// one phone can't take every room slot.
 pub const MAX_ROOMS_PER_DEVICE: usize = 16;
+/// Stored lanes of the AI talk group (one per agent and folder; 6 agents × root and a few
+/// projects). Past it a new (agent, project) start is `room.limit`. With the group's own room
+/// that is the history's `MAX_ROOM_SET` (64), so one group page reads every lane.
+pub const MAX_LANES: usize = 63;
 /// Wrong six-digit approval-key codes accepted per pending key before it must be enrolled again.
 pub const MAX_CODE_FAILURES: u32 = 5;
 /// A pending host key of an endpoint is replaced at most this often (rotation throttle).
@@ -97,7 +108,19 @@ pub enum ChangeRequest {
         name: String,
         path: PathBuf,
     },
+    /// Refused while an **enabled** profile names the key. A disabled profile may keep naming
+    /// a removed key (it can never be enabled again). Any session of a profile naming the key
+    /// ends (L4).
     SshKeyRemove(String),
+    /// Replace the encrypted file of a key under the same `key_id` (L4: a new key, or the same
+    /// key with a new passphrase). Same checks as an import. Every session and tunnel of a
+    /// profile naming the key ends, and its pending approvals are void; the public fingerprint
+    /// that approvals bind (L3) changes with the key, so no approval of the old key is ever
+    /// taken for the new one. Outcome: [`ChangeOutcome::SshKeyImported`] with the new metadata.
+    SshKeyReplace {
+        key_id: String,
+        path: PathBuf,
+    },
     HostKeyApprove {
         host: String,
         port: u16,
@@ -138,6 +161,46 @@ pub enum ChangeRequest {
         device_id: Option<String>,
         room_id: String,
     },
+    /// An AI room that became `active` for the first time (S6b, design §4.1): stored only now,
+    /// usable only by its creator, with an `aiRoomCreated` audit entry in the same commit. The
+    /// folder is taken from the execution profile by index, never from the request.
+    AiRoomCreate {
+        device_id: String,
+        room_id: String,
+        name: String,
+        profile_id: String,
+        cwd_index: u8,
+    },
+    /// `group.create` (AI talk group, PROTOCOL §12.2): the one `ai_group` room, its creator gets
+    /// every right. The store refuses a second one (`group.exists`). Audit `aiRoomCreated` with
+    /// `kind=ai_group` in the same commit.
+    AiGroupCreate {
+        device_id: String,
+        room_id: String,
+        name: String,
+    },
+    /// A hidden lane of the group (`kind="ai"`, `groupId`, **no ACL of its own**: the group's is
+    /// read every time, TG-D2), stored before its first start. `cwd` is the canonical folder the
+    /// daemon resolved from the PC's root (never from the phone); it is resolved again before
+    /// every start.
+    AiLaneCreate {
+        device_id: String,
+        room_id: String,
+        group_id: String,
+        profile_id: String,
+        cwd: String,
+    },
+    /// Replace the sensitive column patterns of an enabled DB profile (L8). Canonical patterns
+    /// (`bridge_rooms::sensitive::check_patterns`); empty removes them. Only adding patterns is
+    /// a tightening. Outcome: [`ChangeOutcome::ProfileUpdated`].
+    ProfileSensitiveSet(String, Vec<String>),
+    /// Take what an encrypted backup holds (L5, `backup`): the enabled profiles and every SSH
+    /// key, as stored. Writes nothing but its audit entry. Refused during the emergency lock.
+    BackupCreate,
+    /// Add what a decrypted backup holds (L5, `backup`). Only adds: a profile or key that is
+    /// already here with the same content is skipped, one with other content refuses the whole
+    /// restore (`AlreadyExists`). Never touches devices, rooms, host keys or approval keys.
+    BackupRestore(Box<bridge_storage::backup::BackupContents>),
 }
 
 impl ChangeRequest {
@@ -151,6 +214,9 @@ impl ChangeRequest {
             Self::ProfileDisable(id) => (ConfigChanged, None, format!("profileDisable {id}")),
             Self::SshKeyImport { .. } => (ConfigChanged, None, "sshKeyImport".into()),
             Self::SshKeyRemove(id) => (ConfigChanged, None, format!("sshKeyRemove {id}")),
+            Self::SshKeyReplace { key_id, .. } => {
+                (ConfigChanged, None, format!("sshKeyReplace {key_id}"))
+            }
             Self::HostKeyApprove { port, .. } => {
                 (ConfigChanged, None, format!("hostKeyApprove port={port}"))
             }
@@ -189,8 +255,129 @@ impl ChangeRequest {
                     None => format!("room={room_id} by=pc"),
                 },
             ),
+            // `key=value` with ids and a number only (store grammar of the AI events).
+            Self::AiRoomCreate {
+                device_id,
+                room_id,
+                profile_id,
+                cwd_index,
+                ..
+            } => (
+                bridge_storage::AuditEvent::AiRoomCreated,
+                Some(device_id.clone()),
+                format!("room={room_id} profile={profile_id} cwd={cwd_index}"),
+            ),
+            Self::AiGroupCreate {
+                device_id, room_id, ..
+            } => (
+                bridge_storage::AuditEvent::AiRoomCreated,
+                Some(device_id.clone()),
+                format!("room={room_id} kind=ai_group"),
+            ),
+            // Never the folder (it holds the user name).
+            Self::AiLaneCreate {
+                device_id,
+                room_id,
+                group_id,
+                profile_id,
+                ..
+            } => (
+                bridge_storage::AuditEvent::AiRoomCreated,
+                Some(device_id.clone()),
+                format!("room={room_id} profile={profile_id} group={group_id}"),
+            ),
+            Self::ProfileSensitiveSet(id, patterns) => (
+                ConfigChanged,
+                None,
+                format!("profileSensitiveSet {id} n={}", patterns.len()),
+            ),
+            Self::BackupCreate => (ConfigChanged, None, "backupCreate".into()),
+            Self::BackupRestore(c) => (
+                ConfigChanged,
+                None,
+                format!(
+                    "backupRestore profiles={} keys={}",
+                    c.profiles.len(),
+                    c.ssh_keys.len()
+                ),
+            ),
         }
     }
+}
+
+/// A stored AI room (S6b): its record as on disk and its ACL. What runs is in `live::ai_rooms`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiRoomEntry {
+    pub record: RoomRecord,
+    pub acl: RoomAcl,
+}
+
+impl AiRoomEntry {
+    pub fn creator(&self) -> &str {
+        &self.record.creator_device_id
+    }
+}
+
+/// A stored AI room rebuilt at start or after its commit: ids, name, folder fields and ACL are
+/// checked like any room's. The execution profile is **not** required: a room whose profile is
+/// gone or needs the PC loads anyway (as `interrupted`) and only its start is refused.
+///
+/// A lane (`group_id` set, AI talk group) has no ACL of its own (empty: the group's applies,
+/// [`RoomsState::ai_acl`]) and may have no `cwd_index` (`cwdPolicy=root`). The group itself
+/// (`kind="ai_group"`, [`restore_ai_group`]) has no profile and no folder.
+fn restore_ai_room(r: &RoomRecord) -> Result<AiRoomEntry, RoomError> {
+    use bridge_protocol::validate::check_id;
+    let lane = r.group_id.is_some();
+    let ok = r.kind == bridge_storage::rooms::ROOM_KIND_AI
+        && check_id(&r.room_id).is_ok()
+        && check_id(&r.creator_device_id).is_ok()
+        && check_id(&r.profile_id).is_ok()
+        && r.name.len() <= bridge_rooms::room::MAX_NAME_BYTES
+        && bridge_protocol::text::is_valid_name(&r.name)
+        && !r.strict
+        && (r.cwd_index.is_some() || lane)
+        && r.cwd_canonical.is_some()
+        && r.group_id.as_deref().is_none_or(|g| check_id(g).is_ok())
+        && (!lane || r.acl.is_empty());
+    if !ok {
+        return Err(RoomError::Invalid);
+    }
+    restore_entry(r)
+}
+
+/// The AI talk group's room (`kind="ai_group"`): ids, name and ACL checked like any room's.
+fn restore_ai_group(r: &RoomRecord) -> Result<AiRoomEntry, RoomError> {
+    use bridge_protocol::validate::check_id;
+    let ok = r.kind == bridge_storage::rooms::ROOM_KIND_AI_GROUP
+        && check_id(&r.room_id).is_ok()
+        && check_id(&r.creator_device_id).is_ok()
+        && r.profile_id.is_empty()
+        && r.name.len() <= bridge_rooms::room::MAX_NAME_BYTES
+        && bridge_protocol::text::is_valid_name(&r.name)
+        && !r.strict
+        && r.cwd_index.is_none()
+        && r.cwd_canonical.is_none()
+        && r.group_id.is_none();
+    if !ok {
+        return Err(RoomError::Invalid);
+    }
+    restore_entry(r)
+}
+
+fn restore_entry(r: &RoomRecord) -> Result<AiRoomEntry, RoomError> {
+    let mut grants = Vec::new();
+    for (device, perms) in &r.acl {
+        let perms = perms
+            .iter()
+            .map(|p| RoomPermission::parse(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        grants.push((device.as_str(), perms));
+    }
+    let acl = RoomAcl::restore(&r.room_id, grants.iter().map(|(d, p)| (*d, p.as_slice())))?;
+    Ok(AiRoomEntry {
+        record: r.clone(),
+        acl,
+    })
 }
 
 /// A profile as the owner registers it. `spec.db_tls` is ignored: the trust comes from `tls`.
@@ -219,6 +406,7 @@ pub enum ChangeOutcome {
     ProfileCreated(String),
     ProfileUpdated(String),
     ProfileDisabled(String),
+    /// Also after [`ChangeRequest::SshKeyReplace`] (the same key id, the new file's metadata).
     SshKeyImported(SshKeyMeta),
     SshKeyRemoved(String),
     HostKeyApproved(HostKeyRecord),
@@ -243,6 +431,14 @@ pub enum ChangeOutcome {
     RoomCreated(String),
     /// A room was deleted (by its creator or on the PC); its session has ended.
     RoomDeleted(String),
+    /// What a new backup holds ([`ChangeRequest::BackupCreate`]); the caller encrypts it.
+    BackupSnapshot(Box<bridge_storage::backup::BackupContents>),
+    /// What a restore added and skipped (the same content was already here).
+    BackupRestored {
+        profiles: u32,
+        ssh_keys: u32,
+        skipped: u32,
+    },
 }
 
 /// A change that is in effect and on disk.
@@ -317,6 +513,10 @@ pub struct SshKeyMeta {
     pub imported_at: Option<OffsetDateTime>,
     /// An enabled profile uses it.
     pub in_use: bool,
+    /// What removing or replacing it touches (L4): the enabled profiles that name it...
+    pub profiles: Vec<String>,
+    /// ...and the remote sessions (open or opening) of profiles that name it, which end.
+    pub active_sessions: usize,
 }
 
 /// Which remote sessions to end (see [`RoomsState::stop_sessions`]).
@@ -354,6 +554,23 @@ pub struct RoomsState {
     /// The bridge is shutting down ([`Rooms::shutdown_sessions`]): no session starts any more.
     /// Checked by `room.connect` in the same critical section as its insert.
     pub(crate) closed: bool,
+    /// The execution profiles of AI rooms (S5a). Loaded by [`RoomsState::with_exec_profiles`].
+    pub(crate) exec: exec::ExecBook,
+    /// The stored AI rooms (S6b), by room id. Their records are also in `records.rooms`.
+    pub(crate) ai_rooms: BTreeMap<String, AiRoomEntry>,
+    /// The AI talk group's room (`kind="ai_group"`, at most one, design `ai-talk-group.md`
+    /// §1.1). Its lanes are in `ai_rooms` (with `record.group_id`) and have no ACL of their own:
+    /// [`RoomsState::ai_acl`] reads this one's every time (TG-D2, SEC-TALK-04).
+    pub(crate) ai_group: Option<AiRoomEntry>,
+    /// Room ids (and row ids) of records that are on disk but did not load at start (S8 item 0:
+    /// their history is never taken for an orphan's).
+    pub(crate) unloaded_rooms: std::collections::BTreeSet<String>,
+    /// The AI talk group's participants (profile ids) as the group last read them from the
+    /// store (`live::ai_rooms::group`); `None` before that. A lane is made only for one of them
+    /// (the store's rule, `ai_group::settle`); fail closed while unknown.
+    ai_participants: Option<std::collections::BTreeSet<String>>,
+    /// Built by [`RoomsState::load`] from the store's complete record set.
+    loaded_from_store: bool,
 }
 
 impl std::fmt::Debug for RoomsState {
@@ -480,6 +697,8 @@ pub(crate) fn record_of(p: &ConnectionProfile) -> ProfileRecord {
             server_name: t.server_name.clone(),
         }),
         dialect: p.db_dialect().map(|d| d.as_str().to_owned()),
+        sensitive_columns: (!p.sensitive_columns().is_empty())
+            .then(|| p.sensitive_columns().to_vec()),
         db_channel_binding: (spec.db_channel_binding != DbChannelBinding::Required)
             .then(|| spec.db_channel_binding.as_str().to_owned()),
         enabled: p.is_enabled(),
@@ -585,7 +804,7 @@ pub(crate) fn read_input(request: &ChangeRequest) -> Result<FileInput, ChangeErr
         files::read_owner_file(path, max).map_err(|_| ChangeError::FileUnreadable)
     };
     match request {
-        ChangeRequest::SshKeyImport { path, .. } => {
+        ChangeRequest::SshKeyImport { path, .. } | ChangeRequest::SshKeyReplace { path, .. } => {
             Ok(FileInput::Key(read(path, MAX_KEY_FILE_BYTES)?))
         }
         ChangeRequest::ProfileCreate(input) | ChangeRequest::ProfileUpdate(_, input) => {
@@ -619,6 +838,8 @@ pub(crate) struct Plan {
 enum Invalidate {
     Nothing,
     Profile(String),
+    /// Every profile that names this SSH key (L4).
+    Key(String),
     Device(String),
     /// The room is gone: drop it from memory and end its session.
     Room(String),
@@ -641,13 +862,15 @@ impl RoomsState {
         let ssh_keys = &records.ssh_keys;
         records.profiles.retain(|id, r| {
             // The digest that was stored must be the one of the content: approval challenges
-            // bind it, so a profile that reads back differently is not used. Every SSH key it
-            // names must be loaded too (enabled or not, no profile keeps a dangling key id).
+            // bind it, so a profile that reads back differently is not used. Every SSH key an
+            // enabled profile names must be loaded too. A disabled one may name a key that was
+            // removed after it was disabled (L4): it is never enabled again.
+            let sensitive = r.sensitive_columns.clone().unwrap_or_default();
             let ok = spec_of(r).is_ok_and(|(spec, dialect)| {
-                profile_digest_with(id, &spec, dialect) == Ok(r.digest)
-                    && key_ids(&spec).iter().all(|k| ssh_keys.contains_key(*k))
+                profile_digest_full(id, &spec, dialect, &sensitive) == Ok(r.digest)
+                    && (!r.enabled || key_ids(&spec).iter().all(|k| ssh_keys.contains_key(*k)))
                     && profiles
-                        .restore_with_dialect(id, spec, dialect, r.enabled)
+                        .restore_full(id, spec, dialect, r.enabled, sensitive)
                         .is_ok()
             });
             if !ok {
@@ -672,15 +895,32 @@ impl RoomsState {
             ApprovalPublicKey::from_spki_der(&k.spki).is_ok()
         });
         let mut rooms = BTreeMap::new();
-        records.rooms.retain(|id, r| match restore_room(r) {
-            Ok(room) => {
-                rooms.insert(id.clone(), room);
-                true
-            }
-            Err(_) => {
+        let mut ai_rooms = BTreeMap::new();
+        let mut ai_group = None;
+        let mut unloaded_rooms = std::collections::BTreeSet::new();
+        records.rooms.retain(|id, r| {
+            // AI rooms (S6b) have their own map; the daemon restores them as `interrupted`.
+            // Lanes too (never started at load, design §4.4); the group has its own slot.
+            let loaded = if r.kind == bridge_storage::rooms::ROOM_KIND_AI {
+                restore_ai_room(r).map(|e| {
+                    ai_rooms.insert(r.room_id.clone(), e);
+                })
+            } else if r.kind == bridge_storage::rooms::ROOM_KIND_AI_GROUP {
+                restore_ai_group(r).map(|e| {
+                    ai_group = Some(e);
+                })
+            } else {
+                restore_room(r).map(|room| {
+                    rooms.insert(id.clone(), room);
+                })
+            };
+            if loaded.is_err() {
                 tracing::error!(room = %id, "a stored room does not load; it is not used");
-                false
+                // Still on disk: nothing of it (its history included) may be taken for gone.
+                unloaded_rooms.insert(id.clone());
+                unloaded_rooms.insert(r.room_id.clone());
             }
+            loaded.is_ok()
         });
         Self {
             bridge_id: bridge_id.to_owned(),
@@ -694,11 +934,173 @@ impl RoomsState {
             needs_save: Default::default(),
             stale_approval_rows,
             closed: false,
+            exec: exec::ExecBook::default(),
+            ai_rooms,
+            ai_group,
+            unloaded_rooms,
+            ai_participants: None,
+            loaded_from_store: true,
         }
+    }
+
+    /// The ACL that applies to a stored AI room now: a lane's is its group's, read now and
+    /// never copied (TG-D2, SEC-TALK-04, T70); `None` (no access, fail closed) for a lane whose
+    /// group is not here and for an unknown room. The group's own id gives the group's ACL.
+    pub(crate) fn ai_acl(&self, room: &str) -> Option<&RoomAcl> {
+        if let Some(g) = &self.ai_group
+            && g.record.room_id == room
+        {
+            return Some(&g.acl);
+        }
+        let e = self.ai_rooms.get(room)?;
+        match &e.record.group_id {
+            None => Some(&e.acl),
+            Some(gid) => self
+                .ai_group
+                .as_ref()
+                .filter(|g| &g.record.room_id == gid)
+                .map(|g| &g.acl),
+        }
+    }
+
+    /// The AI talk group's room, if there is one.
+    pub(crate) fn ai_group(&self) -> Option<&AiRoomEntry> {
+        self.ai_group.as_ref()
+    }
+
+    /// Whether `room` is a hidden lane of the AI talk group.
+    pub(crate) fn is_lane(&self, room: &str) -> bool {
+        self.ai_rooms
+            .get(room)
+            .is_some_and(|e| e.record.group_id.is_some())
+    }
+
+    /// The stored lanes of the group.
+    pub(crate) fn lanes(&self) -> impl Iterator<Item = &AiRoomEntry> {
+        self.ai_rooms
+            .values()
+            .filter(|e| e.record.group_id.is_some())
+    }
+
+    /// Lanes the store already removed with their participant (storage `ai_group::settle`: a
+    /// participant removed, or its exec profile disabled, takes its lanes in the same commit):
+    /// the mirror drops them too and their sessions stop. Only lanes are touched. The AI
+    /// process itself is ended by `live::ai_rooms` (`stop_for_delete`, then `reconcile`).
+    pub(crate) fn forget_lanes(&mut self, ids: &[String]) {
+        for id in ids {
+            let Some(row) = self
+                .ai_rooms
+                .get(id)
+                .filter(|e| e.record.group_id.is_some())
+                .map(|e| e.record.row_id())
+            else {
+                continue;
+            };
+            self.records.rooms.remove(&row);
+            self.ai_rooms.remove(id);
+            self.stop_sessions(SessionScope::Room(id));
+        }
+    }
+
+    /// The group's current participants, as just read from the store.
+    pub(crate) fn set_ai_participants(&mut self, ids: std::collections::BTreeSet<String>) {
+        self.ai_participants = Some(ids);
+    }
+
+    /// **Tests only**: change the group's ACL the way a PC grant would (SEC-TALK-04).
+    #[cfg(test)]
+    pub(crate) fn group_acl_for_test(&mut self) -> Option<&mut RoomAcl> {
+        self.ai_group.as_mut().map(|g| &mut g.acl)
+    }
+
+    /// Whether `room` may have a room record on disk: one in memory (any kind), one that did not
+    /// load at start, or one whose row id it is. The history of such a room is never deleted as
+    /// an orphan (S8 item 0).
+    pub(crate) fn may_be_stored(&self, room: &str) -> bool {
+        self.ai_rooms.contains_key(room)
+            || self
+                .ai_group
+                .as_ref()
+                .is_some_and(|g| g.record.room_id == room)
+            || self.unloaded_rooms.contains(room)
+            || self.records.rooms.contains_key(room)
+            || self.records.rooms.values().any(|r| r.room_id == room)
+    }
+
+    /// The room records were read from the store in full and every one of them loaded: only
+    /// then can a room be known to be gone (S8 item 0).
+    pub(crate) fn rooms_known_in_full(&self) -> bool {
+        self.loaded_from_store && self.unloaded_rooms.is_empty() && !self.closed
     }
 
     pub fn profiles(&self) -> &ProfileRegistry {
         &self.profiles
+    }
+
+    /// The execution profiles from the store at start (S5a), after [`RoomsState::load`]: their IDs
+    /// share one space with the connection profiles. See `exec.rs`; nothing here stops a start.
+    pub fn with_exec_profiles(
+        mut self,
+        records: bridge_storage::exec_profiles::ExecProfiles,
+    ) -> Self {
+        // The same question as `RoomsState::id_in_use`, which can't be asked here: the book is
+        // not in place yet.
+        let profiles = &self.profiles;
+        let stored = &self.records.profiles;
+        let rooms = &self.rooms;
+        let stored_rooms = &self.records.rooms;
+        // An AI room names an execution profile: that is not a clash (S6b).
+        let in_use = |id: &str| {
+            profiles.get(id).is_some()
+                || stored.contains_key(id)
+                || rooms.values().any(|(r, _)| r.profile_id() == id)
+                || stored_rooms
+                    .values()
+                    .any(|r| r.profile_id == id && r.kind != bridge_storage::rooms::ROOM_KIND_AI)
+        };
+        self.exec = exec::ExecBook::load(records, &in_use);
+        self
+    }
+
+    /// The execution profiles in memory.
+    pub fn exec(&self) -> &exec::ExecBook {
+        &self.exec
+    }
+
+    /// Whether `id` is taken outside the execution profiles: a connection profile (loaded or
+    /// not), or the profile a room names.
+    fn id_in_use(&self, id: &str) -> bool {
+        self.profiles.get(id).is_some()
+            || self.records.profiles.contains_key(id)
+            || self.rooms.values().any(|(r, _)| r.profile_id() == id)
+            || self
+                .records
+                .rooms
+                .values()
+                .any(|r| r.profile_id == id && r.kind != bridge_storage::rooms::ROOM_KIND_AI)
+    }
+
+    /// The stored AI rooms (S6b).
+    pub fn ai_rooms(&self) -> &BTreeMap<String, AiRoomEntry> {
+        &self.ai_rooms
+    }
+
+    /// Stored rooms of every kind, all and of `device` (the room limits of AI rooms). The AI
+    /// talk group and its lanes are not counted (their own limits: one group, the lane cap of
+    /// [`MAX_LANES`]), so a group never takes a phone's room places.
+    pub(crate) fn room_counts(&self, device: &str) -> (usize, usize) {
+        let ai = || {
+            self.ai_rooms
+                .values()
+                .filter(|e| e.record.group_id.is_none())
+        };
+        let mine = self
+            .rooms
+            .values()
+            .filter(|(r, _)| r.creator_device_id() == device)
+            .count()
+            + ai().filter(|e| e.creator() == device).count();
+        (self.rooms.len() + ai().count(), mine)
     }
 
     /// **Test only** (`test-hooks`): run the approval challenges on another clock (expiry).
@@ -749,21 +1151,43 @@ impl RoomsState {
                 cipher: k.cipher.clone(),
                 imported_at: OffsetDateTime::parse(&k.imported_at, &Rfc3339).ok(),
                 in_use: self.key_in_use(&k.key_id),
+                profiles: self.key_profiles(&k.key_id),
+                active_sessions: self.key_sessions(&k.key_id),
             })
             .collect()
+    }
+
+    /// The enabled profiles that name the key.
+    fn key_profiles(&self, key_id: &str) -> Vec<String> {
+        self.profiles
+            .iter()
+            .filter(|p| p.is_enabled() && key_ids(p.spec()).contains(&key_id))
+            .map(|p| p.id().to_owned())
+            .collect()
+    }
+
+    /// Every profile (enabled or not) that names the key.
+    fn key_profiles_all(&self, key_id: &str) -> Vec<String> {
+        self.profiles
+            .iter()
+            .filter(|p| key_ids(p.spec()).contains(&key_id))
+            .map(|p| p.id().to_owned())
+            .collect()
+    }
+
+    /// Remote sessions, open or opening, of a profile that names the key.
+    fn key_sessions(&self, key_id: &str) -> usize {
+        let profiles = self.key_profiles_all(key_id);
+        self.sessions
+            .values()
+            .filter(|s| profiles.contains(&s.profile_id))
+            .count()
     }
 
     fn key_in_use(&self, key_id: &str) -> bool {
         self.profiles
             .iter()
             .filter(|p| p.is_enabled())
-            .any(|p| key_ids(p.spec()).contains(&key_id))
-    }
-
-    /// Any profile names the key, enabled or disabled (a removal would leave its id dangling).
-    fn key_referenced(&self, key_id: &str) -> bool {
-        self.profiles
-            .iter()
             .any(|p| key_ids(p.spec()).contains(&key_id))
     }
 
@@ -901,6 +1325,8 @@ impl RoomsState {
                     cipher: record.cipher.clone(),
                     imported_at: OffsetDateTime::parse(&record.imported_at, &Rfc3339).ok(),
                     in_use: false,
+                    profiles: Vec::new(),
+                    active_sessions: 0,
                 });
                 Ok(Plan {
                     ops: vec![RoomsOp::Put(RoomsRecord::SshKey(record))],
@@ -915,17 +1341,69 @@ impl RoomsState {
                 if !self.records.ssh_keys.contains_key(&key_id) {
                     return Err(ChangeError::NotFound);
                 }
-                // Also a disabled profile: it can't be deleted, and a profile never keeps a key
-                // id that names nothing (`load` refuses those).
-                if self.key_referenced(&key_id) {
+                // Not while an enabled profile names it: disable that profile first (which
+                // ends its sessions). A disabled profile may keep naming it (`load` allows that).
+                if self.key_in_use(&key_id) {
                     return Err(ChangeError::KeyInUse);
                 }
                 Ok(Plan {
                     ops: vec![RoomsOp::Remove(RoomsKind::SshKey, key_id.clone())],
                     profiles: None,
-                    outcome: ChangeOutcome::SshKeyRemoved(key_id),
+                    outcome: ChangeOutcome::SshKeyRemoved(key_id.clone()),
                     tightening: true,
-                    invalidate: Invalidate::Nothing,
+                    // No session should use it any more; end any that does.
+                    invalidate: Invalidate::Key(key_id),
+                    forget: Vec::new(),
+                })
+            }
+            ChangeRequest::SshKeyReplace { key_id, .. } => {
+                let FileInput::Key(blob) = file else {
+                    return Err(ChangeError::FileUnreadable);
+                };
+                let old = self
+                    .records
+                    .ssh_keys
+                    .get(&key_id)
+                    .ok_or(ChangeError::NotFound)?;
+                let key = check_key(&key_id, blob)?;
+                let meta = key.metadata();
+                // The same public key as another imported key would be two ids for one key.
+                if self
+                    .records
+                    .ssh_keys
+                    .values()
+                    .any(|k| k.key_id != key_id && k.fingerprint == meta.fingerprint)
+                {
+                    return Err(ChangeError::AlreadyExists);
+                }
+                let record = SshKeyRecord {
+                    key_id: key_id.clone(),
+                    name: old.name.clone(),
+                    algorithm: meta.algorithm.clone(),
+                    fingerprint: meta.fingerprint.clone(),
+                    cipher: meta.cipher.clone(),
+                    imported_at: now_text(),
+                    blob: blob.clone(),
+                };
+                let outcome = ChangeOutcome::SshKeyImported(SshKeyMeta {
+                    key_id: key_id.clone(),
+                    name: record.name.clone(),
+                    algorithm: record.algorithm.clone(),
+                    fingerprint: record.fingerprint.clone(),
+                    cipher: record.cipher.clone(),
+                    imported_at: OffsetDateTime::parse(&record.imported_at, &Rfc3339).ok(),
+                    in_use: self.key_in_use(&key_id),
+                    profiles: self.key_profiles(&key_id),
+                    // They end with this change.
+                    active_sessions: 0,
+                });
+                Ok(Plan {
+                    ops: vec![RoomsOp::Put(RoomsRecord::SshKey(record))],
+                    profiles: None,
+                    outcome,
+                    // A new key is never only a tightening (refused during the emergency lock).
+                    tightening: false,
+                    invalidate: Invalidate::Key(key_id),
                     forget: Vec::new(),
                 })
             }
@@ -1137,15 +1615,12 @@ impl RoomsState {
                 if !is_active_device(&device_id) {
                     return Err(ChangeError::NotFound);
                 }
-                let mine = self
-                    .rooms
-                    .values()
-                    .filter(|(r, _)| r.creator_device_id() == device_id)
-                    .count();
-                if self.rooms.len() >= MAX_ROOMS || mine >= MAX_ROOMS_PER_DEVICE {
+                // AI rooms count too: one cap for every kind.
+                let (all, mine) = self.room_counts(&device_id);
+                if all >= MAX_ROOMS || mine >= MAX_ROOMS_PER_DEVICE {
                     return Err(ChangeError::TooMany);
                 }
-                if self.rooms.contains_key(&room_id) {
+                if self.rooms.contains_key(&room_id) || self.ai_rooms.contains_key(&room_id) {
                     return Err(ChangeError::AlreadyExists);
                 }
                 // The profile must exist and be enabled; only the creator gets rights.
@@ -1160,12 +1635,218 @@ impl RoomsState {
                     forget: Vec::new(),
                 })
             }
+            ChangeRequest::AiRoomCreate {
+                device_id,
+                room_id,
+                name,
+                profile_id,
+                cwd_index,
+            } => {
+                if !is_active_device(&device_id) {
+                    return Err(ChangeError::NotFound);
+                }
+                let (all, mine) = self.room_counts(&device_id);
+                if all >= MAX_ROOMS || mine >= MAX_ROOMS_PER_DEVICE {
+                    return Err(ChangeError::TooMany);
+                }
+                if self.rooms.contains_key(&room_id) || self.ai_rooms.contains_key(&room_id) {
+                    return Err(ChangeError::AlreadyExists);
+                }
+                // The profile as it is now (the room checked it right before), and the folder by
+                // index from it: the request never names a path.
+                let profile = self
+                    .exec
+                    .registry()
+                    .startable(&profile_id)
+                    .map_err(|_| ChangeError::NotFound)?;
+                let cwd = profile
+                    .spec()
+                    .cwd_choices
+                    .get(usize::from(cwd_index))
+                    .cloned()
+                    .ok_or(ChangeError::InvalidProfile)?;
+                let acl = RoomAcl::for_creator(&room_id, &device_id).map_err(room_error)?;
+                let record = RoomRecord {
+                    room_id: room_id.clone(),
+                    profile_id,
+                    kind: bridge_storage::rooms::ROOM_KIND_AI.to_owned(),
+                    creator_device_id: device_id,
+                    name,
+                    strict: false,
+                    acl: acl
+                        .grants()
+                        .map(|(d, p)| {
+                            (
+                                d.to_owned(),
+                                p.iter().map(|x| x.as_str().to_owned()).collect(),
+                            )
+                        })
+                        .collect(),
+                    cwd_index: Some(cwd_index),
+                    cwd_canonical: Some(cwd),
+                    group_id: None,
+                };
+                restore_ai_room(&record).map_err(room_error)?;
+                Ok(Plan {
+                    ops: vec![RoomsOp::Put(RoomsRecord::Room(record))],
+                    profiles: None,
+                    outcome: ChangeOutcome::RoomCreated(room_id),
+                    tightening: false,
+                    invalidate: Invalidate::Nothing,
+                    forget: Vec::new(),
+                })
+            }
+            ChangeRequest::AiGroupCreate {
+                device_id,
+                room_id,
+                name,
+            } => {
+                if !is_active_device(&device_id) {
+                    return Err(ChangeError::NotFound);
+                }
+                // One group per Bridge (the store refuses a second one as well).
+                if self.ai_group.is_some() {
+                    return Err(ChangeError::AlreadyExists);
+                }
+                if self.rooms.contains_key(&room_id) || self.ai_rooms.contains_key(&room_id) {
+                    return Err(ChangeError::AlreadyExists);
+                }
+                let acl = RoomAcl::for_creator(&room_id, &device_id).map_err(room_error)?;
+                let record = RoomRecord {
+                    room_id: room_id.clone(),
+                    profile_id: String::new(),
+                    kind: bridge_storage::rooms::ROOM_KIND_AI_GROUP.to_owned(),
+                    creator_device_id: device_id,
+                    name,
+                    strict: false,
+                    acl: acl
+                        .grants()
+                        .map(|(d, p)| {
+                            (
+                                d.to_owned(),
+                                p.iter().map(|x| x.as_str().to_owned()).collect(),
+                            )
+                        })
+                        .collect(),
+                    cwd_index: None,
+                    cwd_canonical: None,
+                    group_id: None,
+                };
+                restore_ai_group(&record).map_err(room_error)?;
+                Ok(Plan {
+                    ops: vec![RoomsOp::Put(RoomsRecord::Room(record))],
+                    profiles: None,
+                    outcome: ChangeOutcome::RoomCreated(room_id),
+                    tightening: false,
+                    invalidate: Invalidate::Nothing,
+                    forget: Vec::new(),
+                })
+            }
+            ChangeRequest::AiLaneCreate {
+                device_id,
+                room_id,
+                group_id,
+                profile_id,
+                cwd,
+            } => {
+                if !is_active_device(&device_id) {
+                    return Err(ChangeError::NotFound);
+                }
+                if self
+                    .ai_group
+                    .as_ref()
+                    .is_none_or(|g| g.record.room_id != group_id)
+                {
+                    return Err(ChangeError::NotFound);
+                }
+                if self.lanes().count() >= MAX_LANES {
+                    return Err(ChangeError::TooMany);
+                }
+                if self.rooms.contains_key(&room_id) || self.ai_rooms.contains_key(&room_id) {
+                    return Err(ChangeError::AlreadyExists);
+                }
+                // The profile as it is now: approved (the start checks it again).
+                self.exec
+                    .registry()
+                    .startable(&profile_id)
+                    .map_err(|_| ChangeError::NotFound)?;
+                // A current participant only (the store's rule: every lane names one).
+                if !self
+                    .ai_participants
+                    .as_ref()
+                    .is_some_and(|p| p.contains(&profile_id))
+                {
+                    return Err(ChangeError::NotFound);
+                }
+                let record = RoomRecord {
+                    room_id: room_id.clone(),
+                    profile_id,
+                    kind: bridge_storage::rooms::ROOM_KIND_AI.to_owned(),
+                    creator_device_id: device_id,
+                    // A fixed word: the lane is shown by its agent and project, never by name.
+                    name: "lane".to_owned(),
+                    strict: false,
+                    // Empty: the group's ACL applies (never a copy).
+                    acl: BTreeMap::new(),
+                    cwd_index: None,
+                    cwd_canonical: Some(cwd),
+                    group_id: Some(group_id),
+                };
+                restore_ai_room(&record).map_err(room_error)?;
+                Ok(Plan {
+                    ops: vec![RoomsOp::Put(RoomsRecord::Room(record))],
+                    profiles: None,
+                    outcome: ChangeOutcome::RoomCreated(room_id),
+                    tightening: false,
+                    invalidate: Invalidate::Nothing,
+                    forget: Vec::new(),
+                })
+            }
             ChangeRequest::RoomDelete { device_id, room_id } => {
-                let (room, _) = self.rooms.get(&room_id).ok_or(ChangeError::NotFound)?;
+                // The group: its lanes go first, by explicit removals in the same commit (the
+                // in-memory mirror follows the ops; design §1.1 "lanes end and go first").
+                if let Some(g) = self
+                    .ai_group
+                    .as_ref()
+                    .filter(|g| g.record.room_id == room_id)
+                {
+                    if let Some(d) = &device_id
+                        && (g.creator() != d || !is_active_device(d))
+                    {
+                        return Err(ChangeError::NotFound);
+                    }
+                    let mut ops: Vec<RoomsOp> = self
+                        .lanes()
+                        .filter(|e| e.record.group_id.as_deref() == Some(room_id.as_str()))
+                        .map(|e| RoomsOp::Remove(RoomsKind::Room, e.record.row_id()))
+                        .collect();
+                    ops.push(RoomsOp::Remove(RoomsKind::Room, g.record.row_id()));
+                    return Ok(Plan {
+                        ops,
+                        profiles: None,
+                        outcome: ChangeOutcome::RoomDeleted(room_id.clone()),
+                        tightening: true,
+                        invalidate: Invalidate::Room(room_id),
+                        forget: Vec::new(),
+                    });
+                }
+                // A lane is never deleted from a phone (it is not a room the phone knows,
+                // T70); the PC may.
+                if device_id.is_some() && self.is_lane(&room_id) {
+                    return Err(ChangeError::NotFound);
+                }
+                let creator = match self.rooms.get(&room_id) {
+                    Some((room, _)) => room.creator_device_id(),
+                    None => self
+                        .ai_rooms
+                        .get(&room_id)
+                        .map(AiRoomEntry::creator)
+                        .ok_or(ChangeError::NotFound)?,
+                };
                 // A phone deletes only a room it made (and is still active); the PC any room.
                 // Someone else's room looks like no room at all.
                 if let Some(d) = &device_id
-                    && (room.creator_device_id() != d || !is_active_device(d))
+                    && (creator != d || !is_active_device(d))
                 {
                     return Err(ChangeError::NotFound);
                 }
@@ -1186,7 +1867,157 @@ impl RoomsState {
                     forget: Vec::new(),
                 })
             }
+            ChangeRequest::ProfileSensitiveSet(id, patterns) => {
+                let old = self.profiles.active(&id).map_err(room_error)?;
+                // Only adding patterns narrows what a phone sees.
+                let tightening = old.sensitive_columns().iter().all(|p| patterns.contains(p));
+                let mut next = self.profiles.clone();
+                next.set_sensitive_columns(&id, patterns)
+                    .map_err(|_| ChangeError::InvalidProfile)?;
+                let record = record_of(next.get(&id).ok_or(ChangeError::Internal)?);
+                Ok(Plan {
+                    ops: vec![RoomsOp::Put(RoomsRecord::Profile(record))],
+                    profiles: Some(next),
+                    outcome: ChangeOutcome::ProfileUpdated(id.clone()),
+                    tightening,
+                    // Its digest changed: pending approvals are void, sessions end (as for any
+                    // profile update).
+                    invalidate: Invalidate::Profile(id),
+                    forget: Vec::new(),
+                })
+            }
+            ChangeRequest::BackupCreate => Ok(Plan {
+                ops: Vec::new(),
+                profiles: None,
+                outcome: ChangeOutcome::BackupSnapshot(Box::new(self.backup_contents())),
+                // It takes keys out of the Bridge (encrypted): not during the emergency lock.
+                tightening: false,
+                invalidate: Invalidate::Nothing,
+                forget: Vec::new(),
+            }),
+            ChangeRequest::BackupRestore(contents) => self.plan_restore(*contents),
         }
+    }
+
+    /// The enabled profiles and every imported SSH key, as stored (L5).
+    fn backup_contents(&self) -> bridge_storage::backup::BackupContents {
+        bridge_storage::backup::BackupContents {
+            format: u32::from(bridge_storage::backup::FORMAT),
+            created_at: now_text(),
+            bridge_id: self.bridge_id.clone(),
+            profiles: self
+                .records
+                .profiles
+                .values()
+                .filter(|p| p.enabled)
+                .cloned()
+                .collect(),
+            ssh_keys: self.records.ssh_keys.values().cloned().collect(),
+        }
+    }
+
+    /// Add what a backup holds (L5). Every record is checked as at start (`load`) and as a new
+    /// one would be: a key must be an encrypted OpenSSH key with the fingerprint it says, a
+    /// profile's digest must be the one of its content, every key it names must be here or in
+    /// the backup, its target and TLS anchor must pass today's rules. All or nothing.
+    fn plan_restore(
+        &self,
+        contents: bridge_storage::backup::BackupContents,
+    ) -> Result<Plan, ChangeError> {
+        contents.check().map_err(|_| ChangeError::InvalidProfile)?;
+        let mut ops = Vec::new();
+        let mut skipped = 0u32;
+        let mut added_keys = 0u32;
+        let mut keys: BTreeMap<String, String> = self
+            .records
+            .ssh_keys
+            .iter()
+            .map(|(id, k)| (id.clone(), k.fingerprint.clone()))
+            .collect();
+        for k in contents.ssh_keys {
+            if let Some(have) = self.records.ssh_keys.get(&k.row_id()) {
+                if *have == k {
+                    skipped += 1;
+                    continue;
+                }
+                return Err(ChangeError::AlreadyExists);
+            }
+            let key = check_key(&k.key_id, &k.blob)?;
+            let meta = key.metadata();
+            if meta.fingerprint != k.fingerprint
+                || meta.algorithm != k.algorithm
+                || meta.cipher != k.cipher
+            {
+                return Err(ChangeError::InvalidProfile);
+            }
+            // One public key under two ids would be two names for one key.
+            if keys.values().any(|f| *f == k.fingerprint) {
+                return Err(ChangeError::AlreadyExists);
+            }
+            if keys.len() >= MAX_SSH_KEYS {
+                return Err(ChangeError::TooMany);
+            }
+            keys.insert(k.key_id.clone(), k.fingerprint.clone());
+            added_keys += 1;
+            ops.push(RoomsOp::Put(RoomsRecord::SshKey(k)));
+        }
+        let mut next = self.profiles.clone();
+        let mut added_profiles = 0u32;
+        for r in contents.profiles {
+            if !r.enabled {
+                return Err(ChangeError::InvalidProfile);
+            }
+            if let Some(have) = self.records.profiles.get(&r.row_id()) {
+                if *have == r {
+                    skipped += 1;
+                    continue;
+                }
+                return Err(ChangeError::AlreadyExists);
+            }
+            let (spec, dialect) = spec_of(&r).map_err(|_| ChangeError::InvalidProfile)?;
+            let sensitive = r.sensitive_columns.clone().unwrap_or_default();
+            if profile_digest_full(&r.profile_id, &spec, dialect, &sensitive) != Ok(r.digest) {
+                return Err(ChangeError::InvalidProfile);
+            }
+            if key_ids(&spec).iter().any(|k| !keys.contains_key(*k)) {
+                return Err(ChangeError::NotFound);
+            }
+            if let Some(t) = &spec.db_tls {
+                if t.anchor_der.len() > MAX_TLS_ANCHOR_BYTES {
+                    return Err(ChangeError::InvalidProfile);
+                }
+                bridge_remote::db::check_trust_anchor(&t.anchor_der)
+                    .map_err(|_| ChangeError::InvalidProfile)?;
+            }
+            next.restore_full(&r.profile_id, spec, dialect, true, sensitive)
+                .map_err(|e| match e {
+                    // An id that is here already (disabled) is someone else's profile.
+                    RoomError::Invalid if self.profiles.get(&r.profile_id).is_some() => {
+                        ChangeError::AlreadyExists
+                    }
+                    e => room_error(e),
+                })?;
+            // What the registry built must be what the backup says, byte for byte.
+            let built = record_of(next.get(&r.profile_id).ok_or(ChangeError::Internal)?);
+            if built != r {
+                return Err(ChangeError::InvalidProfile);
+            }
+            added_profiles += 1;
+            ops.push(RoomsOp::Put(RoomsRecord::Profile(r)));
+        }
+        Ok(Plan {
+            ops,
+            profiles: Some(next),
+            outcome: ChangeOutcome::BackupRestored {
+                profiles: added_profiles,
+                ssh_keys: added_keys,
+                skipped,
+            },
+            // It adds targets and keys: never during the emergency lock.
+            tightening: false,
+            invalidate: Invalidate::Nothing,
+            forget: Vec::new(),
+        })
     }
 
     fn find_approval_key(
@@ -1317,7 +2148,15 @@ impl RoomsState {
                     }
                 }
                 RoomsOp::Put(RoomsRecord::Room(room)) => {
-                    if let Ok(live) = restore_room(&room) {
+                    if room.kind == bridge_storage::rooms::ROOM_KIND_AI {
+                        if let Ok(entry) = restore_ai_room(&room) {
+                            self.ai_rooms.insert(room.room_id.clone(), entry);
+                        }
+                    } else if room.kind == bridge_storage::rooms::ROOM_KIND_AI_GROUP {
+                        if let Ok(entry) = restore_ai_group(&room) {
+                            self.ai_group = Some(entry);
+                        }
+                    } else if let Ok(live) = restore_room(&room) {
                         self.rooms.insert(room.room_id.clone(), live);
                     }
                     r.rooms.insert(room.row_id(), room);
@@ -1334,7 +2173,24 @@ impl RoomsState {
                         RoomsKind::HostKey => r.host_keys.remove(&id).is_some(),
                         RoomsKind::SshKey => r.ssh_keys.remove(&id).is_some(),
                         RoomsKind::ApprovalKey => r.approval_keys.remove(&id).is_some(),
-                        RoomsKind::Room => r.rooms.remove(&id).is_some(),
+                        // The mirror follows every removal: the lanes of a removed group are
+                        // removed by their own ops (design §1.1), never left behind.
+                        RoomsKind::Room => match r.rooms.remove(&id) {
+                            Some(gone) => {
+                                if gone.group_id.is_some() {
+                                    self.ai_rooms.remove(&gone.room_id);
+                                }
+                                if self
+                                    .ai_group
+                                    .as_ref()
+                                    .is_some_and(|g| g.record.room_id == gone.room_id)
+                                {
+                                    self.ai_group = None;
+                                }
+                                true
+                            }
+                            None => false,
+                        },
                     };
                     if kind == RoomsKind::HostKey {
                         self.unsaved_pending.remove(&id);
@@ -1349,9 +2205,27 @@ impl RoomsState {
         match invalidate {
             Invalidate::Nothing => {}
             Invalidate::Profile(id) => self.stop_sessions(SessionScope::Profile(&id)),
+            Invalidate::Key(id) => {
+                for p in self.key_profiles_all(&id) {
+                    self.stop_sessions(SessionScope::Profile(&p));
+                }
+            }
             Invalidate::Device(id) => self.stop_sessions(SessionScope::Device(&id)),
             Invalidate::Room(id) => {
                 self.rooms.remove(&id);
+                // An AI room's process is ended by `live::ai_rooms` when it sees the room gone.
+                self.ai_rooms.remove(&id);
+                if self
+                    .ai_group
+                    .as_ref()
+                    .is_some_and(|g| g.record.room_id == id)
+                {
+                    self.ai_group = None;
+                    // Lanes left without their group (a partial write) have no ACL any more
+                    // (`ai_acl` fails closed); drop them from the mirror too.
+                    self.ai_rooms
+                        .retain(|_, e| e.record.group_id.as_deref() != Some(id.as_str()));
+                }
                 self.stop_sessions(SessionScope::Room(&id));
             }
         }
@@ -1397,6 +2271,10 @@ pub fn room_record(room: &Room, acl: &RoomAcl) -> RoomRecord {
                 )
             })
             .collect(),
+        // SSH/DB rooms have no working folder; AI rooms (S6) set both.
+        cwd_index: None,
+        cwd_canonical: None,
+        group_id: None,
     }
 }
 
@@ -1514,6 +2392,65 @@ impl Rooms {
         g.apply(plan, is_active_device);
     }
 
+    /// Plan an execution-profile change against the current state (S5a). Nothing changes.
+    pub(crate) fn exec_plan(
+        &self,
+        change: &exec::ExecChange,
+    ) -> Result<exec::ExecPlan, ChangeError> {
+        let g = self.lock().ok_or(ChangeError::Internal)?;
+        let in_use = |id: &str| g.id_in_use(id);
+        g.exec.plan(change, &in_use)
+    }
+
+    /// Put a planned execution-profile change in effect. Call with [`Rooms::changes`] held,
+    /// after its write. Its approval challenges are void, unless only the folder labels changed
+    /// (they are outside the digest).
+    pub(crate) fn exec_apply(&self, write: exec::ExecWrite) {
+        let mut g = match self.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if write.changes_content() {
+            g.challenges.invalidate_profile(write.profile_id());
+        }
+        g.exec.apply(write);
+    }
+
+    /// The spec of an execution profile that is not disabled.
+    pub(crate) fn exec_spec(
+        &self,
+        id: &str,
+    ) -> Option<bridge_rooms::exec_profile::ExecProfileSpec> {
+        self.lock()?.exec.active_spec(id)
+    }
+
+    /// The digest of the content of an execution profile that is not disabled: what an identity
+    /// check compares to know that the profile is still the one it looked at.
+    pub(crate) fn exec_digest(&self, id: &str) -> Option<[u8; 32]> {
+        let g = self.lock()?;
+        let p = g.exec.registry().get(id)?;
+        (*p.state() != bridge_rooms::exec_profile::ExecProfileState::Disabled).then(|| p.digest())
+    }
+
+    /// The identity check found `reasons`: the profile needs the PC again, in memory now, and its
+    /// challenges are void. Returns what to save (see [`exec::ExecBook::mark_needs_reapproval`]).
+    pub(crate) fn exec_mark(
+        &self,
+        id: &str,
+        reasons: &[bridge_rooms::exec_profile::ReapprovalReason],
+    ) -> Option<(
+        [u8; 32],
+        bridge_storage::exec_profiles::ExecStateRecord,
+        Vec<String>,
+    )> {
+        let mut g = match self.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.challenges.invalidate_profile(id);
+        g.exec.mark_needs_reapproval(id, reasons)
+    }
+
     /// Remember a host key that a connection saw, for the owner's approval. Memory first; the
     /// caller saves it. `false`: the queue is full and it wasn't kept. `Ok(None)`: nothing to
     /// save (the endpoint has trusted keys, so a different key is a mismatch, never pending).
@@ -1598,6 +2535,22 @@ impl Rooms {
         }
         g.needs_save
             .retain(|id| g.records.host_keys.get(id).is_some_and(|k| !k.trusted));
+    }
+}
+
+/// The execution profiles as the AI rooms read them (S6b): one short read under the rooms mutex.
+/// The AI rooms never call it with a lock of their own held, and nothing here calls them back.
+impl ai::ProfileSource for Rooms {
+    fn startable(&self, profile_id: &str) -> Result<ai::StartProfile, RoomError> {
+        let g = self.lock().ok_or(RoomError::Internal)?;
+        g.exec
+            .registry()
+            .startable(profile_id)
+            .map(|p| ai::StartProfile {
+                spec: p.spec().clone(),
+                digest: p.digest(),
+                content: p.content().clone(),
+            })
     }
 }
 

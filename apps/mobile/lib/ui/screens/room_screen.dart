@@ -46,6 +46,9 @@ class _RoomScreenState extends State<RoomScreen> {
   bool _sheetOpen = false;
   AppLock? _lock;
 
+  /// 이미 한 번 보인 항목(등장 효과는 처음 한 번만).
+  final _appeared = Expando<bool>('appeared');
+
   RoomRepository get repo => widget.repo;
 
   @override
@@ -320,19 +323,29 @@ class _RoomScreenState extends State<RoomScreen> {
                           Space.x2,
                         ),
                         itemCount: entries.length,
-                        itemBuilder: (context, i) => switch (entries[i]) {
-                          NoticeEntry n => _NoticeLine(notice: n),
-                          CommandEntry e => CommandCard(
-                            entry: e,
-                            kind: r.info.kind,
-                            target: r.info.target,
-                            now: now,
-                            onCancel: () => _guard(() => repo.cancelCommand(e)),
-                            onOpenDir: connected
-                                ? (path) => _query('$path 파일목록 보여줘')
-                                : null,
-                            onSuggestion: (s) => _input.text = s,
-                          ),
+                        itemBuilder: (context, i) {
+                          final entry = entries[i];
+                          // 처음 나타나는 항목만(긴 목록에서는 가장 새로운 몇 개만) 등장 효과.
+                          final fresh = _appeared[entry] != true && i < Motion.appearMaxItems;
+                          _appeared[entry] = true;
+                          return Appear(
+                            key: ObjectKey(entry),
+                            animate: fresh,
+                            child: switch (entry) {
+                              NoticeEntry n => _NoticeLine(notice: n),
+                              CommandEntry e => CommandCard(
+                                entry: e,
+                                kind: r.info.kind,
+                                target: r.info.target,
+                                now: now,
+                                onCancel: () => _guard(() => repo.cancelCommand(e)),
+                                onOpenDir: connected
+                                    ? (path) => _query('$path 파일목록 보여줘')
+                                    : null,
+                                onSuggestion: (s) => _input.text = s,
+                              ),
+                            },
+                          );
                         },
                       ),
               ),
@@ -377,6 +390,7 @@ class _RoomScreenState extends State<RoomScreen> {
                               kind: r.info.kind,
                               enabled: connected,
                               onRun: _send,
+                              favorites: repo.favorites,
                             ),
                           ),
                         ),
@@ -450,6 +464,7 @@ class _NoticeLine extends StatelessWidget {
       'session.expiring' => '세션이 1분 안에 끝납니다',
       'session.reattached' => '세션에 다시 연결했습니다',
       'session.lost' => '이전 세션이 끝났습니다. 다시 연결하세요',
+      'background.disconnected' => '백그라운드 2분이 지나 원격 연결을 끊었습니다. 다시 연결하세요',
       'hostkey.pending' =>
         d == null ? 'PC에서 호스트 키 승인이 필요합니다' : 'PC에서 호스트 키 승인이 필요합니다: $d',
       'secret.sent' =>
@@ -465,6 +480,7 @@ class _NoticeLine extends StatelessWidget {
     final warn = const {
       'session.expiring',
       'session.lost',
+      'background.disconnected',
       'hostkey.pending',
       'secret.error',
       'stream.gap',

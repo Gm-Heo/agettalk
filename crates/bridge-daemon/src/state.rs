@@ -86,6 +86,15 @@ pub struct BridgeState {
     pub(crate) hooks: Hooks,
     /// The phone-facing SSH/DB rooms (S5-2). Set once when the network starts.
     pub(crate) live: std::sync::OnceLock<Arc<crate::rooms::live::Live>>,
+    /// Device certificate renewal (PROTOCOL.md §1.3). Set once when the network starts; until
+    /// then `cert.renew` is refused and `hello` never says that a renewal is due.
+    pub(crate) renew: std::sync::OnceLock<Arc<dyn crate::renew::CertRenewal>>,
+    /// The announced next server key (SEC-KEY-04), for `hello`. `None`: none announced.
+    pub(crate) server_key_next: RwLock<Option<Arc<crate::keys::ServerKeyNotice>>>,
+    /// `server.keyAck` (SEC-KEY-04). Set once when the network starts.
+    pub(crate) key_acks: std::sync::OnceLock<Arc<dyn crate::keys::ServerKeyAcks>>,
+    /// Connections to the service port refused before they were a device's (J2), for the PC.
+    pub(crate) refusals: crate::refusals::Refusals,
 }
 
 impl BridgeState {
@@ -107,6 +116,10 @@ impl BridgeState {
             rooms: RwLock::new(HashMap::new()),
             hooks: Hooks::default(),
             live: std::sync::OnceLock::new(),
+            renew: std::sync::OnceLock::new(),
+            server_key_next: RwLock::new(None),
+            key_acks: std::sync::OnceLock::new(),
+            refusals: Default::default(),
         }
     }
 

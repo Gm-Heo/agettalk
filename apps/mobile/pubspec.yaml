@@ -35,6 +35,9 @@ dependencies:
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
   crypto: ^3.0.8
+  # iPhone Duo(사이드바·안전영역·접힘). 공급망 점검 후 정확한 버전으로 고정: lib/ui/layout/duo_layout.dart 뒤에서만 쓴다.
+  duo_rail_kit: 0.2.1 # MIT
+  duo_kit: 0.2.0 # Apache-2.0
   flutter_localizations:
     sdk: flutter
 
@@ -60,6 +63,16 @@ flutter:
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+
+  # 고정폭 글꼴(제목·상태·숫자·라벨): JetBrains Mono v2.304 (SIL OFL 1.1, assets/fonts/JetBrainsMono-OFL.txt).
+  # 한글 글리프가 없어 한글은 시스템 글꼴로 대체된다.
+  fonts:
+    - family: JetBrainsMono
+      fonts:
+        - asset: assets/fonts/JetBrainsMono-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/JetBrainsMono-Medium.ttf
+          weight: 500
 
   # To add assets to your application, add an assets section, like this:
   # assets:

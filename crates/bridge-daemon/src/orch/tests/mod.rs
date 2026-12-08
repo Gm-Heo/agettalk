@@ -1,0 +1,1865 @@
+//! Orchestrator tests (SEC-DLG-01..09) with the in-memory fakes of `fakes.rs`. The build gates
+//! are all off in this build, so these use [`fakes::TestGates`] (owner toggle only); the last
+//! test runs with the real gates and shows every entry refused.
+
+/// Shared with the MCP backend tests (`mcp/backend_tests.rs`).
+pub(crate) mod fakes;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bridge_rooms::challenge::{ChallengeKind, sha256};
+use bridge_rooms::clock::ManualClock;
+use bridge_rooms::features::Feature;
+use bridge_rooms::tasks::{DelegationError, LockError, Mode, TaskState};
+
+use super::lanes::{Delivery, LaneSignal};
+use super::principal::{Caller, Principal, SystemReason};
+use super::queue::TaskSpec;
+use super::store::{ApprovedSchedule, DeliveryMark, Origin, StandingScope};
+use super::{
+    ApprovalProof, Canceller, DELIVERY_WATCH_MS, HeldDecision, OrchError, Orchestrator,
+    TASK_IDLE_MS,
+};
+use fakes::{
+    FakeLanes, FakeSink, FakeStore, GROUP, H, WALL0, env_default, harness, harness_raw, stored,
+};
+
+fn mins(n: u64) -> Duration {
+    Duration::from_secs(60 * n)
+}
+
+// ----------------------------------------------------------------------------- SEC-DLG-01, 02
+
+/// SEC-DLG-01: an agent never delegates to itself.
+#[tokio::test]
+async fn sec_dlg_01_self_delegation_refused() {
+    let h = harness().await;
+    let t = h.running_owner("alpha", "p", Mode::ReadWrite).await;
+    let run = h.run_of(&t);
+    let e = h
+        .delegate(&run, "alpha", "q", Mode::Read, false, "k1")
+        .await
+        .unwrap_err();
+    assert_eq!(e, OrchError::Delegation(DelegationError::SelfTarget));
+    assert_eq!(e.code(), "delegation.cycle");
+    // A lane the owner talks to directly cannot either.
+    let e = h
+        .delegate(
+            &H::lane_run("ag-b", "p"),
+            "beta",
+            "q",
+            Mode::Read,
+            false,
+            "k2",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), "delegation.cycle");
+    assert_eq!(h.store.d().tasks.len(), 1, "nothing stored");
+}
+
+/// SEC-DLG-02: A → B → A is refused (ancestor agents, the lane a tree came from included).
+#[tokio::test]
+async fn sec_dlg_02_ancestor_cycle_refused() {
+    let h = harness().await;
+    let t = h.running_owner("alpha", "p", Mode::ReadWrite).await;
+    let b = h
+        .running_child(&h.run_of(&t), "beta", "q", Mode::Read, "k1")
+        .await;
+    let e = h
+        .delegate(&h.run_of(&b), "alpha", "r", Mode::Read, false, "k2")
+        .await
+        .unwrap_err();
+    assert_eq!(e, OrchError::Delegation(DelegationError::Cycle));
+    // B → C is fine.
+    h.delegate(&h.run_of(&b), "gamma", "r", Mode::Read, false, "k3")
+        .await
+        .unwrap();
+}
+
+/// SEC-DLG-02: a tree delegated from a lane without a task keeps that lane's agent as an
+/// ancestor (gamma's lane → delta → gamma is a cycle).
+#[tokio::test]
+async fn sec_dlg_02_running_ancestor_lane_refused() {
+    let h = harness().await;
+    let root = h
+        .running_child(&H::lane_run("ag-c", "p"), "delta", "q", Mode::Read, "k1")
+        .await;
+    let e = h
+        .delegate(&h.run_of(&root), "gamma", "r", Mode::Read, false, "k2")
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), "delegation.cycle");
+}
+
+// ---------------------------------------------------------------------------------- SEC-DLG-03
+
+/// SEC-DLG-03: depth ≤ 2 and children ≤ 4.
+#[tokio::test]
+async fn sec_dlg_03_depth_children_tree() {
+    let h = harness().await;
+    let t0 = h.running_owner("alpha", "p", Mode::Read).await;
+    let t1 = h
+        .running_child(&h.run_of(&t0), "beta", "q", Mode::Read, "d1")
+        .await;
+    let t2 = h
+        .running_child(&h.run_of(&t1), "gamma", "r", Mode::Read, "d2")
+        .await;
+    assert_eq!(h.store.rec(&t2).depth, 2);
+    let e = h
+        .delegate(&h.run_of(&t2), "delta", "p", Mode::Read, false, "d3")
+        .await
+        .unwrap_err();
+    assert_eq!(e, OrchError::Delegation(DelegationError::Depth));
+    assert_eq!(e.code(), "delegation.limit");
+
+    // Children: t1 and three more make four, then refused.
+    let run = h.run_of(&t0);
+    let targets = ["gamma", "delta", "gamma"];
+    for (i, target) in targets.iter().enumerate() {
+        h.delegate(&run, target, "q", Mode::Read, false, &format!("c{i}"))
+            .await
+            .unwrap();
+    }
+    let e = h
+        .delegate(&run, "gamma", "r", Mode::Read, false, "c9")
+        .await
+        .unwrap_err();
+    assert_eq!(e, OrchError::Delegation(DelegationError::Children));
+}
+
+/// SEC-DLG-03: at most 6 delegation calls per run per minute; at most 2 delegated runs at once.
+#[tokio::test]
+async fn sec_dlg_03_concurrency_and_rate() {
+    let h = harness().await;
+    let run = H::lane_run("ag-a", "p");
+    let targets = ["beta", "gamma", "delta", "beta", "gamma", "delta"];
+    for (i, t) in targets.iter().enumerate() {
+        h.delegate(&run, t, "q", Mode::Read, false, &format!("r{i}"))
+            .await
+            .unwrap();
+    }
+    let e = h
+        .delegate(&run, "beta", "r", Mode::Read, false, "r9")
+        .await
+        .unwrap_err();
+    assert_eq!(e, OrchError::Delegation(DelegationError::Rate));
+    h.advance(mins(1));
+    h.delegate(&run, "beta", "r", Mode::Read, false, "r10")
+        .await
+        .unwrap();
+
+    // Concurrency: three ro delegations covered by standing approvals, on three lanes.
+    let h = harness().await;
+    for (agent, digest, project) in [("ag-b", 2u8, "p"), ("ag-c", 3, "p"), ("ag-d", 4, "p")] {
+        h.store.d().standing.push((
+            format!("sa-{agent}"),
+            StandingScope {
+                target_agent: agent.into(),
+                project: project.into(),
+                profile_digest: [digest; 32],
+                from_agent: None,
+            },
+            1,
+        ));
+    }
+    let run = H::lane_run("ag-a", "q");
+    let mut ids = Vec::new();
+    for (i, t) in ["beta", "gamma", "delta"].iter().enumerate() {
+        let th = h
+            .delegate(&run, t, "p", Mode::Read, false, &format!("s{i}"))
+            .await
+            .unwrap();
+        assert_eq!(th.state, TaskState::Queued, "standing approval used");
+        ids.push(th.task_id);
+    }
+    h.o.tick().await;
+    let written: usize = ids.iter().map(|t| h.lanes.writes_of(t)).sum();
+    assert_eq!(written, 2, "at most two delegated runs at once");
+    let waiting = ids
+        .iter()
+        .filter(|t| h.state(t) == TaskState::Queued)
+        .count();
+    assert_eq!(waiting, 1);
+}
+
+// ---------------------------------------------------------------------------------- SEC-DLG-04
+
+/// SEC-DLG-04: both the caller and the target must be allowed in the project.
+#[tokio::test]
+async fn sec_dlg_04_project_permission_both_sides() {
+    let h = harness().await;
+    let run = H::lane_run("ag-a", "p");
+    h.env.d().denied.insert(("ag-a".to_owned(), "q".to_owned()));
+    let e = h
+        .delegate(&run, "beta", "q", Mode::Read, false, "k1")
+        .await
+        .unwrap_err();
+    assert_eq!(e, OrchError::Denied("project"));
+    assert_eq!(e.code(), "delegation.denied");
+    h.env.d().denied.insert(("ag-b".to_owned(), "r".to_owned()));
+    let e = h
+        .delegate(&run, "beta", "r", Mode::Read, false, "k2")
+        .await
+        .unwrap_err();
+    assert_eq!(e, OrchError::Denied("project"));
+    // Unknown project, unknown or inactive target.
+    assert_eq!(
+        h.delegate(&run, "beta", "nope", Mode::Read, false, "k3")
+            .await
+            .unwrap_err(),
+        OrchError::Denied("project")
+    );
+    h.env.agent_mut("ag-c", |a| a.active = false);
+    assert_eq!(
+        h.delegate(&run, "gamma", "p", Mode::Read, false, "k4")
+            .await
+            .unwrap_err(),
+        OrchError::Denied("target")
+    );
+    assert!(h.store.d().tasks.is_empty());
+}
+
+/// SEC-DLG-04: rw needs an rw target profile.
+#[tokio::test]
+async fn sec_dlg_04_rw_needs_target_rw() {
+    let h = harness().await;
+    let run = H::lane_run("ag-a", "p");
+    let e = h
+        .delegate(&run, "reader", "q", Mode::ReadWrite, false, "k1")
+        .await
+        .unwrap_err();
+    assert_eq!(e, OrchError::Denied("target_ro"));
+    h.delegate(&run, "reader", "q", Mode::Read, false, "k2")
+        .await
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------------- SEC-DLG-05
+
+/// SEC-DLG-05: two rw tasks in one project are never dispatched together.
+#[tokio::test]
+async fn sec_dlg_05_two_rw_never_together() {
+    let h = harness().await;
+    let t1 = h
+        .submit_owner("alpha", "p", Mode::ReadWrite, "g1")
+        .await
+        .unwrap()
+        .task_id;
+    let t2 = h
+        .submit_owner("beta", "p", Mode::ReadWrite, "g2")
+        .await
+        .unwrap()
+        .task_id;
+    h.o.tick().await;
+    h.o.tick().await;
+    assert_eq!(h.lanes.writes_of(&t1), 1);
+    assert_eq!(h.lanes.writes_of(&t2), 0);
+    assert_eq!(h.state(&t2), TaskState::WaitingLock);
+    h.sent(&t1).await;
+    h.o.mark_succeeded_by_owner(&t1).await.unwrap();
+    h.o.tick().await;
+    assert_eq!(
+        h.lanes.writes_of(&t2),
+        1,
+        "the next writer goes after the first"
+    );
+    // The first one's input can never be written any more.
+    let (_, first) = h.lanes.last(&t1).unwrap();
+    assert!(!first.guard.still_valid());
+    let (_, second) = h.lanes.last(&t2).unwrap();
+    assert!(second.guard.still_valid());
+}
+
+/// SEC-DLG-05: a fence that is no longer current is refused right before the write.
+#[tokio::test]
+async fn sec_dlg_05_stale_fence_refused() {
+    let h = harness().await;
+    let t = h
+        .submit_owner("alpha", "p", Mode::ReadWrite, "g1")
+        .await
+        .unwrap()
+        .task_id;
+    h.o.tick().await;
+    let (_, input) = h.lanes.last(&t).unwrap();
+    assert!(input.guard.still_valid(), "queued, not yet written");
+    // The task is cancelled before the lane's turn: its lock goes, the fence is stale.
+    h.o.cancel(&t, Canceller::Pc).await.unwrap();
+    assert!(!input.guard.still_valid());
+    // A new boot's lock table: no earlier fence is ever valid there.
+    let h2 = harness().await;
+    let t2 = h2
+        .submit_owner("alpha", "p", Mode::ReadWrite, "g1")
+        .await
+        .unwrap()
+        .task_id;
+    h2.o.tick().await;
+    let (_, fresh) = h2.lanes.last(&t2).unwrap();
+    assert!(fresh.guard.still_valid());
+    assert!(!input.guard.still_valid());
+}
+
+/// SEC-DLG-05: handoff round trip: parent `waiting_child` with an invalid fence, child with a
+/// new one; the child ends, the parent runs again with another new fence.
+#[tokio::test]
+async fn sec_dlg_05_handoff_round_trip() {
+    let h = harness().await;
+    let parent = h.running_owner("alpha", "p", Mode::ReadWrite).await;
+    let (_, p_input) = h.lanes.last(&parent).unwrap();
+    let run = h.run_of(&parent);
+    let child = h
+        .delegate(&run, "beta", "p", Mode::ReadWrite, true, "h1")
+        .await
+        .unwrap()
+        .task_id;
+    assert_eq!(
+        h.state(&child),
+        TaskState::PendingApproval,
+        "rw is always signed"
+    );
+    h.approve(&child).await.unwrap();
+    h.o.tick().await;
+    assert_eq!(h.state(&parent), TaskState::WaitingChild);
+    assert!(
+        !p_input.guard.still_valid(),
+        "the parent's fence is invalid"
+    );
+    let (_, c_input) = h.lanes.last(&child).unwrap();
+    assert!(c_input.guard.still_valid());
+    h.sent(&child).await;
+    h.o.complete_by_run(&h.run_of(&child), &child, &h.code_of(&child))
+        .await
+        .unwrap();
+    assert_eq!(h.state(&child), TaskState::Succeeded);
+    assert_eq!(h.state(&parent), TaskState::Running);
+    assert!(p_input.guard.still_valid(), "the parent got a new fence");
+    assert!(!c_input.guard.still_valid());
+}
+
+/// SEC-DLG-05: without handoff, an ancestor's lock is refused at once (no wait, no deadlock).
+#[tokio::test]
+async fn sec_dlg_05_ancestor_holds_immediate() {
+    let h = harness().await;
+    let parent = h.running_owner("alpha", "p", Mode::ReadWrite).await;
+    let e = h
+        .delegate(
+            &h.run_of(&parent),
+            "beta",
+            "p",
+            Mode::ReadWrite,
+            false,
+            "h1",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), "lock.ancestor_holds");
+    // A handoff of a lock the caller does not hold is refused too.
+    let other = h.running_owner("gamma", "q", Mode::Read).await;
+    let e = h
+        .delegate(&h.run_of(&other), "beta", "r", Mode::ReadWrite, true, "h2")
+        .await
+        .unwrap_err();
+    assert_eq!(e, OrchError::Lock(LockError::NotHolder));
+}
+
+/// SEC-DLG-05: a non-ancestor holder makes the next writer wait at most 10 minutes, then
+/// `failed{lock_timeout}`; nothing waits forever.
+#[tokio::test]
+async fn sec_dlg_05_no_deadlock_in_bound() {
+    let h = harness().await;
+    let t1 = h.running_owner("alpha", "p", Mode::ReadWrite).await;
+    let t2 = h
+        .submit_owner("beta", "p", Mode::ReadWrite, "g2")
+        .await
+        .unwrap()
+        .task_id;
+    h.o.tick().await;
+    assert_eq!(h.state(&t2), TaskState::WaitingLock);
+    // The holder keeps printing (so it is neither idle nor past its runtime).
+    for _ in 0..9 {
+        h.advance(mins(1));
+        h.signal(&t1, LaneSignal::Output).await;
+        h.o.tick().await;
+    }
+    assert_eq!(h.state(&t1), TaskState::Running);
+    assert_eq!(h.state(&t2), TaskState::WaitingLock);
+    h.advance(mins(1));
+    h.signal(&t1, LaneSignal::Output).await;
+    h.o.tick().await;
+    assert_eq!(h.state(&t2), TaskState::Failed);
+    assert_eq!(h.reason(&t2).as_deref(), Some("lock_timeout"));
+    assert_eq!(h.lanes.writes_of(&t2), 0);
+}
+
+// ---------------------------------------------------------------------------------- SEC-DLG-06
+
+/// SEC-DLG-06: an approved action whose live data changed before dispatch runs zero times.
+#[tokio::test]
+async fn sec_dlg_06_digest_mismatch_zero_execution() {
+    let h = harness().await;
+    let run = H::lane_run("ag-a", "p");
+    let t = h
+        .delegate(&run, "beta", "q", Mode::ReadWrite, false, "k1")
+        .await
+        .unwrap()
+        .task_id;
+    h.approve(&t).await.unwrap();
+    assert_eq!(h.state(&t), TaskState::Queued);
+    h.env.agent_mut("ag-b", |a| a.profile_digest = [9; 32]);
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::Failed);
+    assert_eq!(h.reason(&t).as_deref(), Some("approval_stale"));
+    assert_eq!(h.lanes.writes_of(&t), 0);
+
+    // Changed before the signature arrives: the approval is stale, the task stays pending.
+    let t2 = h
+        .delegate(&run, "gamma", "q", Mode::ReadWrite, false, "k2")
+        .await
+        .unwrap()
+        .task_id;
+    let req = h.o.approval_challenge(&t2, "brg-1", "dev-1").await.unwrap();
+    h.env.d().projects[1].file_id = "fid-moved".into();
+    let proof = ApprovalProof::for_test(
+        ChallengeKind::DelegationApprove,
+        &t2,
+        "dev-1",
+        GROUP,
+        sha256(req.text.as_bytes()),
+    );
+    assert_eq!(
+        h.o.approve(&proof).await.unwrap_err(),
+        OrchError::ApprovalStale
+    );
+    assert_eq!(h.state(&t2), TaskState::PendingApproval);
+}
+
+/// SEC-DLG-06: without a valid signature nothing runs.
+#[tokio::test]
+async fn sec_dlg_06_no_signature_zero_execution() {
+    let h = harness().await;
+    let run = H::lane_run("ag-a", "p");
+    let t = h
+        .delegate(&run, "beta", "q", Mode::ReadWrite, false, "k1")
+        .await
+        .unwrap()
+        .task_id;
+    for _ in 0..5 {
+        h.o.tick().await;
+    }
+    assert_eq!(h.state(&t), TaskState::PendingApproval);
+    // A signature over other text, of another kind, for another task, another group.
+    let wrong = [
+        ApprovalProof::for_test(
+            ChallengeKind::DelegationApprove,
+            &t,
+            "dev-1",
+            GROUP,
+            [0; 32],
+        ),
+        ApprovalProof::for_test(ChallengeKind::AiApprove, &t, "dev-1", GROUP, [0; 32]),
+        ApprovalProof::for_test(
+            ChallengeKind::DelegationApprove,
+            &t,
+            "dev-1",
+            "grp-x",
+            [0; 32],
+        ),
+    ];
+    for p in &wrong {
+        assert!(h.o.approve(p).await.is_err());
+    }
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::PendingApproval);
+    assert_eq!(h.lanes.writes_of(&t), 0);
+    assert!(h.lanes.d().ensured.is_empty());
+}
+
+/// SEC-DLG-06: 30 minutes without an answer: `rejected{approval_expired}`, zero runs.
+#[tokio::test]
+async fn sec_dlg_06_expired_zero_execution() {
+    let h = harness().await;
+    let run = H::lane_run("ag-a", "p");
+    let t = h
+        .delegate(&run, "beta", "q", Mode::Read, false, "k1")
+        .await
+        .unwrap()
+        .task_id;
+    let req = h.o.approval_challenge(&t, "brg-1", "dev-1").await.unwrap();
+    h.advance(mins(30));
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::Rejected);
+    assert_eq!(h.reason(&t).as_deref(), Some("approval_expired"));
+    let proof = ApprovalProof::for_test(
+        ChallengeKind::DelegationApprove,
+        &t,
+        "dev-1",
+        GROUP,
+        sha256(req.text.as_bytes()),
+    );
+    assert_eq!(
+        h.o.approve(&proof).await.unwrap_err(),
+        OrchError::AlreadyTerminal
+    );
+    h.o.tick().await;
+    assert_eq!(h.lanes.writes_of(&t), 0);
+}
+
+/// SEC-DLG-06: a prompt the PTY detected is never pre-approved: a standing approval covers the
+/// delegation, not the CLI's prompt; only the owner's answer moves the task on. Standing
+/// approvals never cover rw.
+#[tokio::test]
+async fn sec_dlg_06_pty_prompt_never_preapproved() {
+    let h = harness().await;
+    h.store.d().standing.push((
+        "sa-1".into(),
+        StandingScope {
+            target_agent: "ag-b".into(),
+            project: "q".into(),
+            profile_digest: [2; 32],
+            from_agent: None,
+        },
+        5,
+    ));
+    let run = H::lane_run("ag-a", "p");
+    let rw = h
+        .delegate(&run, "beta", "q", Mode::ReadWrite, false, "k0")
+        .await
+        .unwrap();
+    assert_eq!(rw.state, TaskState::PendingApproval, "rw is always signed");
+    let t = h
+        .delegate(&run, "beta", "q", Mode::Read, false, "k1")
+        .await
+        .unwrap();
+    assert_eq!(t.state, TaskState::Queued);
+    let t = t.task_id;
+    h.o.tick().await;
+    h.sent(&t).await;
+    h.signal(&t, LaneSignal::PromptDetected).await;
+    assert_eq!(h.state(&t), TaskState::AwaitingApproval);
+    for _ in 0..3 {
+        h.o.tick().await;
+    }
+    assert_eq!(h.state(&t), TaskState::AwaitingApproval);
+    assert_eq!(h.lanes.writes_of(&t), 1, "nothing written for the prompt");
+    h.signal(&t, LaneSignal::PromptAnswered).await;
+    assert_eq!(h.state(&t), TaskState::Running);
+}
+
+/// SEC-DLG-06: a standing approval counts only in its scope and while it has uses left.
+#[tokio::test]
+async fn sec_dlg_06_standing_scope_expiry_uses() {
+    let h = harness().await;
+    h.store.d().standing.push((
+        "sa-1".into(),
+        StandingScope {
+            target_agent: "ag-b".into(),
+            project: "q".into(),
+            profile_digest: [2; 32],
+            from_agent: Some("ag-a".into()),
+        },
+        1,
+    ));
+    let run = H::lane_run("ag-a", "p");
+    let other_project = h
+        .delegate(&run, "beta", "r", Mode::Read, false, "k1")
+        .await
+        .unwrap();
+    assert_eq!(other_project.state, TaskState::PendingApproval);
+    let first = h
+        .delegate(&run, "beta", "q", Mode::Read, false, "k2")
+        .await
+        .unwrap();
+    assert_eq!(first.state, TaskState::Queued);
+    let used_up = h
+        .delegate(&run, "beta", "q", Mode::Read, false, "k3")
+        .await
+        .unwrap();
+    assert_eq!(used_up.state, TaskState::PendingApproval);
+    // The feature off: never used.
+    h.store.d().standing[0].2 = 5;
+    h.env.d().toggles.set(Feature::StandingApprovals, false);
+    let off = h
+        .delegate(&run, "beta", "q", Mode::Read, false, "k4")
+        .await
+        .unwrap();
+    assert_eq!(off.state, TaskState::PendingApproval);
+}
+
+// ---------------------------------------------------------------------------------- SEC-DLG-07
+
+/// SEC-DLG-07 (T66): what an agent prints or posts never creates or routes a task.
+#[tokio::test]
+async fn sec_dlg_07_agent_text_creates_no_task() {
+    let h = harness().await;
+    let t = h.running_owner("alpha", "p", Mode::Read).await;
+    let before = h.store.d().tasks.len();
+    // Output (its text is never even handed over), from the lane and from unknown lanes.
+    for _ in 0..10 {
+        h.signal(&t, LaneSignal::Output).await;
+        h.o.on_lane_signal("lane-ag-b-q", LaneSignal::Output).await;
+        h.o.on_lane_signal("lane-ag-b-q", LaneSignal::PromptDetected)
+            .await;
+    }
+    h.o.tick().await;
+    assert_eq!(h.store.d().tasks.len(), before);
+    // The only entry needs a caller principal that fits the origin.
+    let e =
+        h.o.submit(TaskSpec {
+            origin: Origin::Delegation,
+            caller: Caller::Owner {
+                device_id: "dev-1".into(),
+            },
+            target: "beta".into(),
+            project: "q".into(),
+            mode: Mode::Read,
+            instruction: "@beta do it".into(),
+            handoff: false,
+            idempotency_key: "x".into(),
+            max_runtime_ms: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e, OrchError::Denied("caller"));
+    assert_eq!(h.store.d().tasks.len(), before);
+}
+
+// ---------------------------------------------------------------------------------- SEC-DLG-08
+
+fn restart_store() -> FakeStore {
+    let s = FakeStore::default();
+    let cases = [
+        ("running", TaskState::Running, Origin::OwnerMsg),
+        ("dispatching", TaskState::Dispatching, Origin::Delegation),
+        ("awaiting", TaskState::AwaitingApproval, Origin::Schedule),
+        ("waiting_child", TaskState::WaitingChild, Origin::Delegation),
+        ("queued_owner", TaskState::Queued, Origin::OwnerMsg),
+        ("queued_deleg", TaskState::Queued, Origin::Delegation),
+        ("waiting_lock", TaskState::WaitingLock, Origin::Review),
+        (
+            "pending_deleg",
+            TaskState::PendingApproval,
+            Origin::Delegation,
+        ),
+        (
+            "pending_owner",
+            TaskState::PendingApproval,
+            Origin::OwnerMsg,
+        ),
+        ("held", TaskState::Held, Origin::Delegation),
+        ("done", TaskState::Succeeded, Origin::Delegation),
+    ];
+    for (id, state, origin) in cases {
+        s.seed(stored(id, state, origin));
+    }
+    s
+}
+
+/// SEC-DLG-08: in-flight tasks become `needs_confirmation{bridge_restart}`; nothing re-runs.
+#[tokio::test]
+async fn sec_dlg_08_restart_running_needs_confirmation() {
+    let h = harness_raw(restart_store(), true);
+    let report = h.o.recover().await.unwrap();
+    for id in ["running", "dispatching", "awaiting", "waiting_child"] {
+        assert_eq!(h.state(id), TaskState::NeedsConfirmation, "{id}");
+        assert_eq!(h.reason(id).as_deref(), Some("bridge_restart"));
+    }
+    assert_eq!(report.needs_confirmation.len(), 4);
+    assert_eq!(h.state("pending_owner"), TaskState::PendingApproval);
+    assert_eq!(h.state("held"), TaskState::Held);
+    assert_eq!(h.state("done"), TaskState::Succeeded);
+}
+
+/// SEC-DLG-08: waiting tasks become `held`; the dispatcher starts nothing after a restart.
+#[tokio::test]
+async fn sec_dlg_08_restart_queued_held_zero_dispatch() {
+    let h = harness_raw(restart_store(), true);
+    // Before recovery: no submit, no dispatch.
+    assert_eq!(
+        h.submit_owner("alpha", "p", Mode::Read, "g1")
+            .await
+            .unwrap_err(),
+        OrchError::Unavailable
+    );
+    h.o.tick().await;
+    assert!(h.lanes.d().ensured.is_empty());
+    h.o.recover().await.unwrap();
+    for id in [
+        "queued_owner",
+        "queued_deleg",
+        "waiting_lock",
+        "pending_deleg",
+    ] {
+        assert_eq!(h.state(id), TaskState::Held, "{id}");
+    }
+    for _ in 0..5 {
+        h.o.tick().await;
+        h.advance(mins(1));
+    }
+    assert!(h.lanes.d().ensured.is_empty(), "no lane touched");
+    assert!(h.lanes.d().writes.is_empty(), "zero dispatch");
+    // Only the owner's explicit decision queues one again.
+    assert_eq!(
+        h.o.resume_held("queued_owner", HeldDecision::Rerun, None)
+            .await
+            .unwrap_err(),
+        OrchError::ApprovalStale,
+        "the stored action digest is not the live one (seeded with zeros)"
+    );
+    assert_eq!(
+        h.o.resume_held("queued_deleg", HeldDecision::Rerun, None)
+            .await
+            .unwrap_err(),
+        OrchError::Denied("signature_required")
+    );
+}
+
+/// SEC-DLG-08: every state change commits its `task.state` row in the same transaction; a
+/// failed store changes neither (and recovery stays closed).
+#[tokio::test]
+async fn sec_dlg_08_outbox_same_transaction() {
+    let h = harness_raw(restart_store(), true);
+    h.store.d().fail = true;
+    assert_eq!(h.o.recover().await.unwrap_err(), OrchError::Unavailable);
+    assert!(h.store.d().outbox.is_empty());
+    assert_eq!(h.state("running"), TaskState::Running);
+    h.o.tick().await;
+    assert!(h.lanes.d().ensured.is_empty());
+    h.store.d().fail = false;
+    h.o.recover().await.unwrap();
+    let d = h.store.d();
+    assert_eq!(d.changes.len(), d.outbox.len(), "one row per change");
+    for ((task, _, to, _), (row, _)) in d.changes.iter().zip(d.outbox.iter()) {
+        assert_eq!(row.payload["taskId"], task.as_str());
+        assert_eq!(row.payload["state"], to.as_str());
+    }
+    drop(d);
+    // Sent after the commit, in order, then acknowledged.
+    let sent = h.sink.rows.lock().unwrap().len();
+    assert_eq!(sent, h.store.d().outbox.len());
+    assert!(h.store.d().outbox.iter().all(|(_, acked)| *acked));
+}
+
+// ---------------------------------------------------------------------------------- SEC-DLG-09
+
+/// SEC-DLG-09: the same (run, idempotencyKey) is the same task.
+#[tokio::test]
+async fn sec_dlg_09_idempotency_key_same_task() {
+    let h = harness().await;
+    let run = H::lane_run("ag-a", "p");
+    let a = h
+        .delegate(&run, "beta", "q", Mode::Read, false, "same")
+        .await
+        .unwrap();
+    let b = h
+        .delegate(&run, "beta", "q", Mode::Read, false, "same")
+        .await
+        .unwrap();
+    assert_eq!(a.task_id, b.task_id);
+    assert!(!a.existing && b.existing);
+    assert_eq!(h.store.d().tasks.len(), 1);
+    // Another run's same key is another task.
+    let other = H::lane_run("ag-c", "p");
+    let c = h
+        .delegate(&other, "beta", "q", Mode::Read, false, "same")
+        .await
+        .unwrap();
+    assert_ne!(c.task_id, a.task_id);
+}
+
+// ------------------------------------------------------------------------------ cancel, runs
+
+/// A cancel and a completion racing: the first commit wins, the other is refused.
+#[tokio::test]
+async fn cancel_race_first_commit_wins() {
+    let h = harness().await;
+    let t = h.running_owner("alpha", "p", Mode::Read).await;
+    let run = h.run_of(&t);
+    let code = h.code_of(&t);
+    let (c, f) = tokio::join!(
+        h.o.cancel(
+            &t,
+            Canceller::Owner {
+                device_id: "dev-1".into()
+            }
+        ),
+        h.o.complete_by_run(&run, &t, &code)
+    );
+    assert!(c.is_ok() != f.is_ok(), "exactly one wins: {c:?} {f:?}");
+    let end = h.state(&t);
+    assert!(matches!(end, TaskState::Cancelled | TaskState::Succeeded));
+
+    let t2 = h.running_owner("beta", "q", Mode::Read).await;
+    let run2 = h.run_of(&t2);
+    let code2 = h.code_of(&t2);
+    let (f, c) = tokio::join!(
+        h.o.complete_by_run(&run2, &t2, &code2),
+        h.o.cancel(&t2, Canceller::Pc)
+    );
+    assert!(c.is_ok() != f.is_ok(), "exactly one wins: {c:?} {f:?}");
+    // Nothing changes a terminal task.
+    assert!(h.o.cancel(&t2, Canceller::Pc).await.is_err());
+}
+
+/// A parent run cancels its own children only; the owner's cancel cascades.
+#[tokio::test]
+async fn cancel_propagation() {
+    let h = harness().await;
+    let p = h.running_owner("alpha", "p", Mode::Read).await;
+    let c1 = h
+        .running_child(&h.run_of(&p), "beta", "q", Mode::Read, "c1")
+        .await;
+    let g = h
+        .running_child(&h.run_of(&c1), "gamma", "r", Mode::Read, "g1")
+        .await;
+    // alpha's run may not cancel its grandchild.
+    let e =
+        h.o.cancel(&g, Canceller::ParentRun(h.run_of(&p)))
+            .await
+            .unwrap_err();
+    assert_eq!(e, OrchError::Denied("not_parent"));
+    // The owner's cancel of the root cascades, deepest first.
+    let done = h.o.cancel(&p, Canceller::Pc).await.unwrap();
+    assert_eq!(done, vec![g.clone(), c1.clone(), p.clone()]);
+    for t in [&p, &c1, &g] {
+        assert_eq!(h.state(t), TaskState::Cancelled);
+    }
+    let stops = h.lanes.d().stops.len();
+    assert_eq!(stops, 3, "running lanes are stopped");
+}
+
+/// `delivery_unknown` (from the lane or the watchdog): `needs_confirmation`, never written again.
+#[tokio::test]
+async fn unknown_delivery_never_rewritten() {
+    let h = harness().await;
+    let t = h
+        .submit_owner("alpha", "p", Mode::Read, "g1")
+        .await
+        .unwrap()
+        .task_id;
+    h.o.tick().await;
+    let (lane, input) = h.lanes.last(&t).unwrap();
+    h.o.on_lane_signal(
+        &lane.room_id,
+        LaneSignal::Delivery {
+            message_id: input.message_id.clone(),
+            state: Delivery::Unknown,
+        },
+    )
+    .await;
+    assert_eq!(h.state(&t), TaskState::NeedsConfirmation);
+    assert_eq!(h.reason(&t).as_deref(), Some("write_unknown"));
+    assert!(!input.guard.still_valid());
+    for _ in 0..5 {
+        h.o.tick().await;
+        h.advance(mins(1));
+    }
+    assert_eq!(h.lanes.writes_of(&t), 1);
+
+    // The watchdog: no answer from the lane at all.
+    let t2 = h
+        .submit_owner("beta", "q", Mode::Read, "g2")
+        .await
+        .unwrap()
+        .task_id;
+    h.o.tick().await;
+    h.advance(Duration::from_millis(DELIVERY_WATCH_MS));
+    h.o.tick().await;
+    assert_eq!(h.state(&t2), TaskState::NeedsConfirmation);
+    let (lane2, input2) = h.lanes.last(&t2).unwrap();
+    assert!(
+        !input2.guard.still_valid(),
+        "a copy still queued is never written"
+    );
+    h.o.tick().await;
+    assert_eq!(h.lanes.writes_of(&t2), 1);
+    // Item 2: the input may be in the CLI, so the lane is stopped before the lock goes.
+    let stops = h.lanes.d().stops.clone();
+    assert!(stops.iter().any(|l| l == &lane2), "watchdog stops the lane");
+    assert!(
+        stops.iter().any(|l| l == &lane),
+        "unknown delivery stops the lane"
+    );
+}
+
+/// Item 2: an rw task whose delivery is unknown (watchdog) keeps nobody writing in its project
+/// without its lock: the lane is stopped first, the task stays `needs_confirmation` and is never
+/// written again; a cancel while `dispatching` (input handed to the lane) stops the lane too.
+#[tokio::test]
+async fn unknown_or_cancelled_dispatch_stops_the_lane_before_the_lock_goes() {
+    let h = harness().await;
+    let t = h
+        .submit_owner("alpha", "p", Mode::ReadWrite, "w1")
+        .await
+        .unwrap()
+        .task_id;
+    h.o.tick().await;
+    let (lane, _) = h.lanes.last(&t).unwrap();
+    h.advance(Duration::from_millis(DELIVERY_WATCH_MS));
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::NeedsConfirmation);
+    {
+        let d = h.lanes.d();
+        assert!(d.stops.iter().any(|l| l == &lane));
+    }
+    for _ in 0..3 {
+        h.o.tick().await;
+    }
+    assert_eq!(h.lanes.writes_of(&t), 1, "never written again");
+    assert_eq!(h.state(&t), TaskState::NeedsConfirmation);
+
+    // Cancel while `dispatching` (handed to the lane, no `sent` yet).
+    let t2 = h
+        .submit_owner("beta", "q", Mode::ReadWrite, "w2")
+        .await
+        .unwrap()
+        .task_id;
+    h.o.tick().await;
+    assert_eq!(h.state(&t2), TaskState::Dispatching);
+    let (lane2, _) = h.lanes.last(&t2).unwrap();
+    h.o.cancel(&t2, Canceller::Pc).await.unwrap();
+    assert_eq!(h.state(&t2), TaskState::Cancelled);
+    assert!(h.lanes.d().stops.iter().any(|l| l == &lane2));
+}
+
+/// Item 8: `awaiting_approval` and `waiting_child` are bounded: `timed_out{wait_timeout}` by the
+/// system, the lane stopped, the lock given back. A process gone while it waits ends the task
+/// `failed`.
+#[tokio::test]
+async fn bounded_waits_time_out_and_release() {
+    let h = harness().await;
+    let t = h.running_owner("alpha", "p", Mode::ReadWrite).await;
+    let (lane, _) = h.lanes.last(&t).unwrap();
+    h.signal(&t, LaneSignal::PromptDetected).await;
+    assert_eq!(h.state(&t), TaskState::AwaitingApproval);
+    h.advance(Duration::from_millis(super::PROMPT_WAIT_MS - 1000));
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::AwaitingApproval);
+    h.advance(Duration::from_millis(1000));
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::TimedOut);
+    assert_eq!(h.reason(&t).as_deref(), Some("wait_timeout"));
+    assert!(h.lanes.d().stops.iter().any(|l| l == &lane));
+    assert!(!h.o.st().held.contains_key(&t));
+    // The lock is free again.
+    let next = h
+        .submit_owner("beta", "p", Mode::ReadWrite, "after-wait")
+        .await
+        .unwrap()
+        .task_id;
+    h.o.tick().await;
+    assert_eq!(h.lanes.writes_of(&next), 1);
+
+    // `waiting_child`: the parent's own `maxRuntime` (5 minutes here) bounds it, while its
+    // child (30 minutes) is still busy.
+    let h = harness().await;
+    let parent =
+        h.o.submit(TaskSpec {
+            origin: Origin::OwnerMsg,
+            caller: Caller::Owner {
+                device_id: "dev-1".into(),
+            },
+            target: "alpha".into(),
+            project: "p".into(),
+            mode: Mode::ReadWrite,
+            instruction: "run the tests".into(),
+            handoff: false,
+            idempotency_key: "short-parent".into(),
+            max_runtime_ms: Some(5 * 60 * 1000),
+        })
+        .await
+        .unwrap()
+        .task_id;
+    h.o.tick().await;
+    h.sent(&parent).await;
+    let child = h
+        .delegate(&h.run_of(&parent), "beta", "p", Mode::ReadWrite, true, "h1")
+        .await
+        .unwrap()
+        .task_id;
+    h.approve(&child).await.unwrap();
+    h.o.tick().await;
+    h.sent(&child).await;
+    assert_eq!(h.state(&parent), TaskState::WaitingChild);
+    assert_eq!(h.state(&child), TaskState::Running);
+    for _ in 0..5 {
+        h.advance(mins(1));
+        h.signal(&child, LaneSignal::Output).await;
+    }
+    h.o.tick().await;
+    assert_eq!(h.state(&parent), TaskState::TimedOut);
+    assert_eq!(h.reason(&parent).as_deref(), Some("wait_timeout"));
+    assert!(!h.o.st().runs.contains_key(&parent));
+
+    // A process gone while it waits for a prompt's answer.
+    let h = harness().await;
+    let t = h.running_owner("gamma", "r", Mode::Read).await;
+    h.signal(&t, LaneSignal::PromptDetected).await;
+    h.signal(&t, LaneSignal::Exited).await;
+    assert_eq!(h.state(&t), TaskState::Failed);
+    assert_eq!(h.reason(&t).as_deref(), Some("process_exit"));
+}
+
+/// A `waiting_child` parent that times out or whose process exits: its handed-off child is
+/// `cancelled{parent_ended}` by the system, the child's lane (CLI) is stopped, and the lent lock
+/// is free afterwards (a new rw task on the project runs; the ended parent never gets it back).
+#[tokio::test]
+async fn waiting_child_parent_end_cancels_the_handed_off_child() {
+    async fn setup(h: &H, key: &str) -> (String, String) {
+        let parent =
+            h.o.submit(TaskSpec {
+                origin: Origin::OwnerMsg,
+                caller: Caller::Owner {
+                    device_id: "dev-1".into(),
+                },
+                target: "alpha".into(),
+                project: "p".into(),
+                mode: Mode::ReadWrite,
+                instruction: "run the tests".into(),
+                handoff: false,
+                idempotency_key: key.into(),
+                max_runtime_ms: Some(5 * 60 * 1000),
+            })
+            .await
+            .unwrap()
+            .task_id;
+        h.o.tick().await;
+        h.sent(&parent).await;
+        let child = h
+            .delegate(&h.run_of(&parent), "beta", "p", Mode::ReadWrite, true, "h1")
+            .await
+            .unwrap()
+            .task_id;
+        h.approve(&child).await.unwrap();
+        h.o.tick().await;
+        h.sent(&child).await;
+        assert_eq!(h.state(&parent), TaskState::WaitingChild);
+        assert_eq!(h.state(&child), TaskState::Running);
+        (parent, child)
+    }
+    async fn lock_is_free(h: &H, key: &str) {
+        let next = h
+            .submit_owner("gamma", "p", Mode::ReadWrite, key)
+            .await
+            .unwrap()
+            .task_id;
+        h.o.tick().await;
+        assert_eq!(h.lanes.writes_of(&next), 1, "the project lock is free");
+    }
+
+    // Timeout of the parent's own maxRuntime.
+    let h = harness().await;
+    let (parent, child) = setup(&h, "t-parent").await;
+    let (child_lane, c_input) = h.lanes.last(&child).unwrap();
+    h.advance(mins(5));
+    h.signal(&child, LaneSignal::Output).await;
+    h.o.tick().await;
+    assert_eq!(h.state(&parent), TaskState::TimedOut);
+    assert_eq!(h.state(&child), TaskState::Cancelled);
+    assert_eq!(h.reason(&child).as_deref(), Some("parent_ended"));
+    assert!(h.lanes.d().stops.iter().any(|l| l == &child_lane));
+    assert!(!c_input.guard.still_valid(), "the child's fence ended");
+    assert!(!h.o.st().runs.contains_key(&child));
+    assert!(!h.o.st().held.contains_key(&parent));
+    assert!(!h.o.st().held.contains_key(&child));
+    lock_is_free(&h, "after-timeout").await;
+
+    // The parent's process exits while it waits.
+    let h = harness().await;
+    let (parent, child) = setup(&h, "x-parent").await;
+    let (child_lane, _) = h.lanes.last(&child).unwrap();
+    h.signal(&parent, LaneSignal::Exited).await;
+    assert_eq!(h.state(&parent), TaskState::Failed);
+    assert_eq!(h.reason(&parent).as_deref(), Some("process_exit"));
+    assert_eq!(h.state(&child), TaskState::Cancelled);
+    assert_eq!(h.reason(&child).as_deref(), Some("parent_ended"));
+    assert!(h.lanes.d().stops.iter().any(|l| l == &child_lane));
+    lock_is_free(&h, "after-exit").await;
+}
+
+/// Item 9: a child whose parent has ended is never dispatched (`task.parent_ended`).
+#[tokio::test]
+async fn child_of_an_ended_parent_is_refused_at_the_recheck() {
+    let h = harness().await;
+    let parent = h.running_owner("alpha", "p", Mode::Read).await;
+    let child = h
+        .delegate(&h.run_of(&parent), "beta", "q", Mode::Read, false, "c1")
+        .await
+        .unwrap()
+        .task_id;
+    h.approve(&child).await.unwrap();
+    // The parent completes before the child's turn.
+    h.o.complete_by_run(&h.run_of(&parent), &parent, &h.code_of(&parent))
+        .await
+        .unwrap();
+    h.o.tick().await;
+    assert_eq!(h.lanes.writes_of(&child), 0);
+    assert_eq!(h.state(&child), TaskState::Failed);
+    assert_eq!(h.reason(&child).as_deref(), Some("task_parent_ended"));
+}
+
+/// Item 9: the owner's cancel and a delegation racing: whichever goes first, no open
+/// descendant of the cancelled task is left behind.
+#[tokio::test]
+async fn cancel_leaves_no_open_descendant_under_a_racing_delegation() {
+    let h = harness().await;
+    h.store.d().yield_reads = true;
+    let p = h.running_owner("alpha", "p", Mode::Read).await;
+    let run = h.run_of(&p);
+    let (c, d) = tokio::join!(
+        h.o.cancel(&p, Canceller::Pc),
+        h.delegate(&run, "beta", "q", Mode::Read, false, "race")
+    );
+    c.unwrap();
+    let tree: Vec<_> = h
+        .store
+        .d()
+        .tasks
+        .values()
+        .filter(|t| t.root_task_id == p)
+        .cloned()
+        .collect();
+    for t in &tree {
+        assert!(t.state.is_terminal(), "{} is {:?}", t.task_id, t.state);
+    }
+    // Either it was made first (and cancelled) or refused (its caller task ended).
+    match d {
+        Ok(hd) => assert_eq!(h.state(&hd.task_id), TaskState::Cancelled),
+        Err(e) => assert_eq!(e, OrchError::Denied("caller_task")),
+    }
+}
+
+/// Item 4: concurrent `delegate_task` calls never pass the children limit together.
+#[tokio::test]
+async fn concurrent_delegations_respect_the_children_limit() {
+    let h = harness().await;
+    let t0 = h.running_owner("alpha", "p", Mode::Read).await;
+    h.store.d().yield_reads = true;
+    let run = h.run_of(&t0);
+    let (a, b, c, d, e) = tokio::join!(
+        h.delegate(&run, "beta", "q", Mode::Read, false, "x1"),
+        h.delegate(&run, "gamma", "q", Mode::Read, false, "x2"),
+        h.delegate(&run, "delta", "q", Mode::Read, false, "x3"),
+        h.delegate(&run, "beta", "r", Mode::Read, false, "x4"),
+        h.delegate(&run, "gamma", "r", Mode::Read, false, "x5"),
+    );
+    let all = [a, b, c, d, e];
+    let made = all.iter().filter(|r| r.is_ok()).count();
+    assert_eq!(made, 4, "{all:?}");
+    assert!(all.contains(&Err(OrchError::Delegation(DelegationError::Children))));
+    let children = h
+        .store
+        .d()
+        .tasks
+        .values()
+        .filter(|t| t.parent_task_id.as_deref() == Some(t0.as_str()))
+        .count();
+    assert_eq!(children, 4);
+}
+
+/// `maxRuntime` → `timed_out` (lane stopped); quiet → `output_ready`; exit → `failed`. Never
+/// `succeeded` by itself.
+#[tokio::test]
+async fn run_watch_outcomes() {
+    let h = harness().await;
+    let t = h.running_owner("alpha", "p", Mode::Read).await;
+    h.advance(Duration::from_millis(TASK_IDLE_MS - 1000));
+    h.signal(&t, LaneSignal::Output).await;
+    h.advance(Duration::from_millis(TASK_IDLE_MS - 1000));
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::Running, "output keeps it running");
+    h.advance(Duration::from_millis(1000));
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::OutputReady);
+
+    let t2 = h.running_owner("beta", "q", Mode::Read).await;
+    h.signal(&t2, LaneSignal::Exited).await;
+    assert_eq!(h.state(&t2), TaskState::Failed);
+    assert_eq!(h.reason(&t2).as_deref(), Some("process_exit"));
+
+    let t3 = h.running_owner("gamma", "r", Mode::Read).await;
+    for _ in 0..30 {
+        h.advance(mins(1));
+        h.signal(&t3, LaneSignal::Output).await;
+    }
+    h.o.tick().await;
+    assert_eq!(h.state(&t3), TaskState::TimedOut);
+    assert!(h.lanes.d().stops.iter().any(|l| l.room_id == "lane-ag-c-r"));
+}
+
+/// Only the run's own token completes its task (T76).
+#[tokio::test]
+async fn final_only_from_own_run() {
+    let h = harness().await;
+    let t1 = h.running_owner("alpha", "p", Mode::Read).await;
+    let t2 = h.running_owner("beta", "q", Mode::Read).await;
+    let run2 = h.run_of(&t2);
+    let c1 = h.code_of(&t1);
+    let c2 = h.code_of(&t2);
+    assert_ne!(c1, c2, "one code per dispatch");
+    assert_eq!(
+        h.o.complete_by_run(&run2, &t1, &c1).await.unwrap_err(),
+        OrchError::Denied("not_own_task")
+    );
+    let mut forged = h.run_of(&t1);
+    forged.lane_room_id = run2.lane_room_id.clone();
+    assert_eq!(
+        h.o.complete_by_run(&forged, &t1, &c1).await.unwrap_err(),
+        OrchError::Denied("not_own_run")
+    );
+    // The run's own token alone is not enough (T76): the code of this dispatch is required.
+    for wrong in ["", "done-0", c2.as_str()] {
+        assert_eq!(
+            h.o.complete_by_run(&h.run_of(&t1), &t1, wrong)
+                .await
+                .unwrap_err(),
+            OrchError::CompletionCode
+        );
+    }
+    assert_eq!(h.state(&t1), TaskState::Running);
+    h.o.complete_by_run(&h.run_of(&t1), &t1, &c1).await.unwrap();
+    assert_eq!(h.state(&t1), TaskState::Succeeded);
+    // Single use: the code died with the run.
+    assert!(!h.o.holds_live_completion_code(&c1));
+    assert!(h.o.complete_by_run(&h.run_of(&t1), &t1, &c1).await.is_err());
+}
+
+/// T76 (item 1): the code is fresh per dispatch, only in the input text (after the
+/// instruction), single line for a single-line instruction (a shell lane takes it), and the
+/// note fits the budget of `COMPLETION_NOTE_MAX_BYTES`.
+#[tokio::test]
+async fn completion_code_is_per_dispatch_and_in_the_text_only() {
+    let h = harness().await;
+    let t = h.running_owner("alpha", "p", Mode::Read).await;
+    let code = h.code_of(&t);
+    let (_, input) = h.lanes.last(&t).unwrap();
+    assert!(input.text.starts_with("run the tests "));
+    assert!(input.text.contains(&code));
+    assert!(!input.text.contains('\n'));
+    assert!(input.text.len() - "run the tests".len() <= super::COMPLETION_NOTE_MAX_BYTES);
+    // Nowhere in the group's events.
+    for (row, _) in h.store.d().outbox.iter() {
+        assert!(!row.payload.to_string().contains(&code));
+    }
+    // A multi-line instruction keeps its lines; the note follows a blank line.
+    let text = super::dispatch::task_text("line one\nline two", "task-x", "done-ab", false);
+    assert!(text.starts_with("line one\nline two\n\n[agettalk: "));
+    // Only a schedule fire's note speaks of `conditionMet` (item 8); one line either way.
+    assert!(!text.contains("conditionMet"));
+    let sched = super::dispatch::task_text("check it", "task-x", "done-ab", true);
+    assert!(sched.contains("conditionMet:true"));
+    assert!(sched.contains("final:true"));
+    assert!(!sched.contains('\n'));
+    // The longest task id and code still fit the note budget, the schedule note too.
+    for schedule in [false, true] {
+        let long = super::dispatch::task_text("x", &"t".repeat(128), &"c".repeat(64), schedule);
+        assert!(long.len() - 2 <= super::COMPLETION_NOTE_MAX_BYTES);
+    }
+}
+
+/// A schedule fire: only from an active approved schedule, always a new generation, idempotent
+/// per occurrence.
+#[tokio::test]
+async fn schedule_fire_uses_its_approved_schedule() {
+    let h = harness().await;
+    h.store.d().schedules.insert(
+        "sch-1".into(),
+        ApprovedSchedule {
+            schedule_id: "sch-1".into(),
+            agent_id: "ag-b".into(),
+            project: "q".into(),
+            mode: Mode::Read,
+            active: true,
+            fail_on_prompt: false,
+        },
+    );
+    let fire = |key: &str| TaskSpec {
+        origin: Origin::Schedule,
+        caller: Caller::Scheduler {
+            schedule_id: "sch-1".into(),
+            occurrence_key: key.into(),
+        },
+        target: "beta".into(),
+        project: "q".into(),
+        mode: Mode::Read,
+        instruction: "nightly tests".into(),
+        handoff: false,
+        idempotency_key: key.into(),
+        max_runtime_ms: None,
+    };
+    let a = h.o.submit(fire("2026-12-09T03:00@UTC")).await.unwrap();
+    assert_eq!(a.state, TaskState::Queued);
+    let again = h.o.submit(fire("2026-12-09T03:00@UTC")).await.unwrap();
+    assert_eq!(again.task_id, a.task_id);
+    h.o.tick().await;
+    let ensured = h.lanes.d().ensured.clone();
+    assert_eq!(ensured.len(), 1);
+    assert_eq!(
+        ensured[0].2,
+        Principal::System(SystemReason::Schedule),
+        "a system principal"
+    );
+    assert!(ensured[0].3, "a new generation");
+    // A paused schedule fires nothing.
+    h.store.d().schedules.get_mut("sch-1").unwrap().active = false;
+    assert_eq!(
+        h.o.submit(fire("2026-12-10T03:00@UTC")).await.unwrap_err(),
+        OrchError::Denied("schedule")
+    );
+}
+
+/// A fire of `sch-1` (agent beta, project q, ro) with `onPrompt` as given, dispatched and sent.
+async fn scheduled_running(h: &H, fail_on_prompt: bool) -> String {
+    h.store.d().schedules.insert(
+        "sch-1".into(),
+        ApprovedSchedule {
+            schedule_id: "sch-1".into(),
+            agent_id: "ag-b".into(),
+            project: "q".into(),
+            mode: Mode::Read,
+            active: true,
+            fail_on_prompt,
+        },
+    );
+    let t =
+        h.o.submit(TaskSpec {
+            origin: Origin::Schedule,
+            caller: Caller::Scheduler {
+                schedule_id: "sch-1".into(),
+                occurrence_key: "2026-12-09T03:00@UTC".into(),
+            },
+            target: "beta".into(),
+            project: "q".into(),
+            mode: Mode::Read,
+            instruction: "nightly tests".into(),
+            handoff: false,
+            idempotency_key: "2026-12-09T03:00@UTC".into(),
+            max_runtime_ms: None,
+        })
+        .await
+        .unwrap()
+        .task_id;
+    h.o.tick().await;
+    h.sent(&t).await;
+    assert_eq!(h.state(&t), TaskState::Running);
+    t
+}
+
+/// `onPrompt: fail`: a prompt in a scheduled run ends it `failed{on_prompt_fail}` at once (the
+/// lane stops, nothing is answered or written); `wait` keeps the old `awaiting_approval`.
+#[tokio::test]
+async fn schedule_on_prompt_fail_ends_the_run_and_never_answers() {
+    let h = harness().await;
+    let t = scheduled_running(&h, true).await;
+    let (lane, input) = h.lanes.last(&t).unwrap();
+    h.signal(&t, LaneSignal::PromptDetected).await;
+    assert_eq!(h.state(&t), TaskState::Failed);
+    assert_eq!(h.reason(&t).as_deref(), Some("on_prompt_fail"));
+    assert!(h.lanes.d().stops.iter().any(|l| l == &lane));
+    assert!(!input.guard.still_valid());
+    assert_eq!(h.lanes.writes_of(&t), 1, "nothing written for the prompt");
+    assert!(!h.o.st().runs.contains_key(&t));
+    // `wait`: unchanged.
+    let h = harness().await;
+    let t = scheduled_running(&h, false).await;
+    h.signal(&t, LaneSignal::PromptDetected).await;
+    assert_eq!(h.state(&t), TaskState::AwaitingApproval);
+}
+
+/// `send_message{conditionMet:true}`: only the run's own token with this dispatch's code, only
+/// for a scheduled task; the scheduler takes the mark once.
+#[tokio::test]
+async fn condition_met_needs_the_own_run_and_a_schedule_task() {
+    let h = harness().await;
+    let t = scheduled_running(&h, false).await;
+    let code = h.code_of(&t);
+    assert_eq!(
+        h.o.note_condition_met(&h.run_of(&t), &t, "done-0")
+            .await
+            .unwrap_err(),
+        OrchError::CompletionCode
+    );
+    assert!(!h.o.take_condition_met(&t));
+    h.o.note_condition_met(&h.run_of(&t), &t, &code)
+        .await
+        .unwrap();
+    assert!(h.o.take_condition_met(&t));
+    assert!(!h.o.take_condition_met(&t), "taken once");
+    assert_eq!(
+        h.state(&t),
+        TaskState::Running,
+        "the task itself is unchanged"
+    );
+    // An owner's task is not a monitor run.
+    let o = h.running_owner("alpha", "p", Mode::Read).await;
+    assert_eq!(
+        h.o.note_condition_met(&h.run_of(&o), &o, &h.code_of(&o))
+            .await
+            .unwrap_err(),
+        OrchError::Denied("not_schedule_task")
+    );
+}
+
+/// `task.state` rows carry no instruction, no path, no token.
+#[tokio::test]
+async fn task_state_rows_hold_no_secret() {
+    let h = harness().await;
+    let t = h.running_owner("alpha", "p", Mode::Read).await;
+    h.o.flush_outbox().await;
+    let rows = h.sink.rows.lock().unwrap().clone();
+    assert!(!rows.is_empty());
+    for r in rows.iter().filter(|r| r.payload["taskId"] == t.as_str()) {
+        assert_eq!(r.kind, "task.state");
+        assert_eq!(r.room_id, GROUP);
+        assert_eq!(r.payload["project"], "p");
+        let text = r.payload.to_string();
+        assert!(!text.contains("run the tests"), "{text}");
+        assert!(r.payload.get("instruction").is_none());
+    }
+}
+
+// ------------------------------------------------------------------ re-review fixes (2026-12-09)
+
+/// A second rw task (gamma) on `project`: not dispatched while `room`'s stopped lane may still
+/// run; dispatched once its process is gone.
+async fn lock_held_until_exit(h: &H, rooms: &[&str], project: &str, key: &str) {
+    let t2 = h
+        .submit_owner("gamma", project, Mode::ReadWrite, key)
+        .await
+        .unwrap()
+        .task_id;
+    for _ in 0..3 {
+        h.o.tick().await;
+        h.advance(Duration::from_secs(1));
+    }
+    assert_eq!(
+        h.lanes.writes_of(&t2),
+        0,
+        "not while the CLI may still write"
+    );
+    assert_eq!(h.state(&t2), TaskState::WaitingLock);
+    for (i, room) in rooms.iter().enumerate() {
+        h.lane_exits(room).await;
+        h.o.tick().await;
+        let last = i + 1 == rooms.len();
+        assert_eq!(
+            h.lanes.writes_of(&t2),
+            usize::from(last),
+            "after {room} exited"
+        );
+    }
+    assert!(h.o.stopping_lanes().is_empty());
+}
+
+/// Item 1: on every stop path (cancel, `maxRuntime`, `wait_timeout`, `write_unknown`,
+/// `on_prompt_fail`) the project lock, the lane's slot and its system lease stay held until the
+/// lane's process is gone; a second rw task on the project is dispatched only then.
+#[tokio::test]
+async fn stopped_lane_keeps_its_lock_until_its_process_is_gone() {
+    // Cancel.
+    let h = harness().await;
+    h.lanes.d().slow_exit = true;
+    let t = h.running_owner("alpha", "p", Mode::ReadWrite).await;
+    let (lane, _) = h.lanes.last(&t).unwrap();
+    h.o.cancel(&t, Canceller::Pc).await.unwrap();
+    assert_eq!(h.state(&t), TaskState::Cancelled);
+    assert!(h.lanes.d().stops.contains(&lane));
+    assert!(
+        !h.lanes.d().releases.iter().any(|(l, _)| l == &lane),
+        "the lease stays the run's"
+    );
+    assert_eq!(
+        h.o.st().lane_runs.get(&lane.room_id),
+        Some(&t),
+        "the slot stays taken"
+    );
+    // A queued task for the same lane waits too.
+    let same = h
+        .submit_owner("alpha", "p", Mode::Read, "same-lane")
+        .await
+        .unwrap()
+        .task_id;
+    h.o.tick().await;
+    assert_eq!(h.state(&same), TaskState::Queued);
+    lock_held_until_exit(&h, &[&lane.room_id], "p", "after-cancel").await;
+    assert!(h.lanes.d().releases.iter().any(|(l, _)| l == &lane));
+
+    // `maxRuntime`.
+    let h = harness().await;
+    h.lanes.d().slow_exit = true;
+    let t = h.running_owner("alpha", "p", Mode::ReadWrite).await;
+    let (lane, _) = h.lanes.last(&t).unwrap();
+    h.advance(mins(31));
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::TimedOut);
+    lock_held_until_exit(&h, &[&lane.room_id], "p", "after-max").await;
+
+    // `wait_timeout` of an unanswered prompt.
+    let h = harness().await;
+    h.lanes.d().slow_exit = true;
+    let t = h.running_owner("alpha", "p", Mode::ReadWrite).await;
+    let (lane, _) = h.lanes.last(&t).unwrap();
+    h.signal(&t, LaneSignal::PromptDetected).await;
+    h.advance(Duration::from_millis(super::PROMPT_WAIT_MS));
+    h.o.tick().await;
+    assert_eq!(h.reason(&t).as_deref(), Some("wait_timeout"));
+    lock_held_until_exit(&h, &[&lane.room_id], "p", "after-wait").await;
+
+    // `write_unknown` (watchdog).
+    let h = harness().await;
+    h.lanes.d().slow_exit = true;
+    let t = h
+        .submit_owner("alpha", "p", Mode::ReadWrite, "w1")
+        .await
+        .unwrap()
+        .task_id;
+    h.o.tick().await;
+    let (lane, _) = h.lanes.last(&t).unwrap();
+    h.advance(Duration::from_millis(DELIVERY_WATCH_MS));
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::NeedsConfirmation);
+    // The owner's later decision does not free the lock while the lane may still run.
+    h.o.resume_held(&t, HeldDecision::MarkFailed, None)
+        .await
+        .unwrap();
+    lock_held_until_exit(&h, &[&lane.room_id], "p", "after-unknown").await;
+}
+
+/// Item 1: a `waiting_child` parent that times out: its lane and its handed-off child's lane are
+/// both stopped; the project lock is free only once **both** processes are gone (the child's
+/// release hands it back to the ended parent's claim while the parent's CLI may still run).
+#[tokio::test]
+async fn parent_ended_orphans_keep_the_lock_until_both_lanes_are_gone() {
+    let h = harness().await;
+    h.lanes.d().slow_exit = true;
+    let parent =
+        h.o.submit(TaskSpec {
+            origin: Origin::OwnerMsg,
+            caller: Caller::Owner {
+                device_id: "dev-1".into(),
+            },
+            target: "alpha".into(),
+            project: "p".into(),
+            mode: Mode::ReadWrite,
+            instruction: "run the tests".into(),
+            handoff: false,
+            idempotency_key: "orph".into(),
+            max_runtime_ms: Some(5 * 60 * 1000),
+        })
+        .await
+        .unwrap()
+        .task_id;
+    h.o.tick().await;
+    h.sent(&parent).await;
+    let child = h
+        .delegate(&h.run_of(&parent), "beta", "p", Mode::ReadWrite, true, "h1")
+        .await
+        .unwrap()
+        .task_id;
+    h.approve(&child).await.unwrap();
+    h.o.tick().await;
+    h.sent(&child).await;
+    let (p_lane, _) = h.lanes.last(&parent).unwrap();
+    let (c_lane, _) = h.lanes.last(&child).unwrap();
+    h.advance(mins(5));
+    h.signal(&child, LaneSignal::Output).await;
+    h.o.tick().await;
+    assert_eq!(h.state(&parent), TaskState::TimedOut);
+    assert_eq!(h.reason(&child).as_deref(), Some("parent_ended"));
+    assert_eq!(h.o.stopping_lanes().len(), 2);
+    lock_held_until_exit(
+        &h,
+        &[&c_lane.room_id, &p_lane.room_id],
+        "p",
+        "after-orphans",
+    )
+    .await;
+}
+
+/// Item 1: a stopped lane still running past `STOP_WAIT_MS` is reported stuck and keeps the
+/// lock (fail closed); it is freed only when the process does end.
+#[tokio::test]
+async fn stuck_lane_keeps_the_lock() {
+    let h = harness().await;
+    h.lanes.d().slow_exit = true;
+    let t = h.running_owner("alpha", "p", Mode::ReadWrite).await;
+    let (lane, _) = h.lanes.last(&t).unwrap();
+    h.o.cancel(&t, Canceller::Pc).await.unwrap();
+    h.o.tick().await;
+    assert_eq!(
+        h.o.stopping_lanes(),
+        vec![(lane.room_id.clone(), t.clone(), false)]
+    );
+    h.advance(Duration::from_millis(super::STOP_WAIT_MS));
+    h.o.tick().await;
+    assert_eq!(
+        h.o.stopping_lanes(),
+        vec![(lane.room_id.clone(), t.clone(), true)]
+    );
+    // Still held minutes later.
+    let t2 = h
+        .submit_owner("gamma", "p", Mode::ReadWrite, "stuck")
+        .await
+        .unwrap()
+        .task_id;
+    h.advance(mins(5));
+    h.o.tick().await;
+    assert_eq!(h.lanes.writes_of(&t2), 0);
+    // The process ends after all (seen by the poll, without a `session.ended`).
+    h.lanes.d().lingering.clear();
+    h.o.tick().await;
+    h.o.tick().await;
+    assert_eq!(h.lanes.writes_of(&t2), 1);
+}
+
+/// Item 2: a run whose `sent` was marked (its `running` not committed yet) is never turned
+/// `unknown` by the watchdog's or the lane's late `delivery_unknown`; the watchdog then commits
+/// the `running` that was missing.
+#[tokio::test]
+async fn a_written_delivery_is_never_turned_unknown() {
+    let h = harness().await;
+    let t = h
+        .submit_owner("alpha", "p", Mode::Read, "w1")
+        .await
+        .unwrap()
+        .task_id;
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::Dispatching);
+    h.o.st().runs.get_mut(&t).unwrap().delivery = DeliveryMark::Written;
+    let rec = h.o.open_rec(&t).unwrap();
+    h.o.delivery_unknown(rec).await;
+    let (_, input) = h.lanes.last(&t).unwrap();
+    assert_eq!(h.state(&t), TaskState::Dispatching);
+    assert!(input.guard.still_valid());
+    assert!(h.lanes.d().stops.is_empty());
+    assert_eq!(h.o.st().runs[&t].delivery, DeliveryMark::Written);
+    h.advance(Duration::from_millis(DELIVERY_WATCH_MS));
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::Running);
+}
+
+/// Item 2: the watchdog's `needs_confirmation` refused by the history: the run stays `unknown`
+/// (its guard ended, a late `sent` changes nothing) and the commit is tried again next tick.
+#[tokio::test]
+async fn unknown_delivery_commit_is_retried() {
+    let h = harness().await;
+    let t = h
+        .submit_owner("alpha", "p", Mode::ReadWrite, "w1")
+        .await
+        .unwrap()
+        .task_id;
+    h.o.tick().await;
+    let (lane, input) = h.lanes.last(&t).unwrap();
+    h.advance(Duration::from_millis(DELIVERY_WATCH_MS));
+    h.store.d().fail = true;
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::Dispatching);
+    assert!(!input.guard.still_valid());
+    assert_eq!(h.o.st().runs[&t].delivery, DeliveryMark::Unknown);
+    assert!(h.lanes.d().stops.is_empty());
+    h.sent(&t).await;
+    assert_eq!(h.o.st().runs[&t].delivery, DeliveryMark::Unknown);
+    h.store.d().fail = false;
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::NeedsConfirmation);
+    assert_eq!(h.reason(&t).as_deref(), Some("write_unknown"));
+    assert!(h.lanes.d().stops.contains(&lane));
+    assert_eq!(h.lanes.writes_of(&t), 1);
+}
+
+/// Item 3: a descendant that cannot be cancelled is an error for the owner (the task itself is
+/// cancelled; the descendant is not hidden); the system's `parent_ended` cascade is tried again
+/// every tick until none is left open.
+#[tokio::test]
+async fn cancel_reports_descendants_left_open() {
+    let h = harness().await;
+    let p = h.running_owner("alpha", "p", Mode::Read).await;
+    let c1 = h
+        .running_child(&h.run_of(&p), "beta", "q", Mode::Read, "c1")
+        .await;
+    h.store.d().fail_transitions.insert(c1.clone());
+    let e = h.o.cancel(&p, Canceller::Pc).await.unwrap_err();
+    assert_eq!(e, OrchError::Unavailable);
+    assert_eq!(h.state(&p), TaskState::Cancelled);
+    assert_eq!(h.state(&c1), TaskState::Running);
+    // The owner cancels it directly once the history takes it.
+    h.store.d().fail_transitions.clear();
+    h.o.cancel(&c1, Canceller::Pc).await.unwrap();
+
+    // The system cascade of an ended `waiting_child` parent.
+    let h = harness().await;
+    let parent = h.running_owner("alpha", "p", Mode::ReadWrite).await;
+    let child = h
+        .delegate(&h.run_of(&parent), "beta", "p", Mode::ReadWrite, true, "h1")
+        .await
+        .unwrap()
+        .task_id;
+    h.approve(&child).await.unwrap();
+    h.o.tick().await;
+    h.sent(&child).await;
+    assert_eq!(h.state(&parent), TaskState::WaitingChild);
+    h.store.d().fail_transitions.insert(child.clone());
+    h.signal(&parent, LaneSignal::Exited).await;
+    assert_eq!(h.state(&parent), TaskState::Failed);
+    assert_eq!(h.state(&child), TaskState::Running);
+    assert!(h.o.st().orphans.contains(&parent));
+    h.o.tick().await;
+    assert_eq!(h.state(&child), TaskState::Running, "still refused");
+    h.store.d().fail_transitions.clear();
+    h.o.tick().await;
+    assert_eq!(h.state(&child), TaskState::Cancelled);
+    assert_eq!(h.reason(&child).as_deref(), Some("parent_ended"));
+    assert!(h.o.st().orphans.is_empty());
+}
+
+/// Item 3: a parent run cancelling its own child takes the child's subtree with it, as the
+/// system's `parent_ended` (deepest first); it still may not name a grandchild itself.
+#[tokio::test]
+async fn parent_run_cancel_takes_the_childs_subtree() {
+    let h = harness().await;
+    let p = h.running_owner("alpha", "p", Mode::Read).await;
+    let c1 = h
+        .running_child(&h.run_of(&p), "beta", "q", Mode::Read, "c1")
+        .await;
+    let g = h
+        .running_child(&h.run_of(&c1), "gamma", "r", Mode::Read, "g1")
+        .await;
+    let done =
+        h.o.cancel(&c1, Canceller::ParentRun(h.run_of(&p)))
+            .await
+            .unwrap();
+    assert_eq!(done, vec![g.clone(), c1.clone()]);
+    assert_eq!(h.state(&c1), TaskState::Cancelled);
+    assert_eq!(h.reason(&c1).as_deref(), Some("cancelled"));
+    assert_eq!(h.state(&g), TaskState::Cancelled);
+    assert_eq!(h.reason(&g).as_deref(), Some("parent_ended"));
+    assert_eq!(h.state(&p), TaskState::Running, "the parent itself goes on");
+    let lanes = h.lanes.d().stops.len();
+    assert_eq!(lanes, 2, "both running lanes are stopped");
+}
+
+/// Item 6: a submit the history refused gives the standing approval's use back, so the next
+/// delegation it covers is still queued without a signature.
+#[tokio::test]
+async fn failed_submit_leaves_the_standing_approval_usable() {
+    let h = harness().await;
+    h.store.d().standing.push((
+        "sa-1".into(),
+        StandingScope {
+            target_agent: "ag-b".into(),
+            project: "q".into(),
+            profile_digest: [2; 32],
+            from_agent: None,
+        },
+        1,
+    ));
+    let run = H::lane_run("ag-a", "p");
+    h.store.d().fail_submit = true;
+    let e = h
+        .delegate(&run, "beta", "q", Mode::Read, false, "s1")
+        .await
+        .unwrap_err();
+    assert_eq!(e, OrchError::Unavailable);
+    assert_eq!(h.store.d().standing[0].2, 1, "the use was given back");
+    assert_eq!(h.store.d().restored, vec!["sa-1".to_owned()]);
+    h.store.d().fail_submit = false;
+    let ok = h
+        .delegate(&run, "beta", "q", Mode::Read, false, "s2")
+        .await
+        .unwrap();
+    assert_eq!(ok.state, TaskState::Queued, "still covered");
+    assert_eq!(h.store.d().standing[0].2, 0);
+}
+
+// --------------------------------------------------------------------------------- gates off
+
+/// With this build's gates (all off), every submit and every approval entry is
+/// `feature.disabled`, whatever the owner toggles say.
+#[tokio::test]
+async fn disabled_flags_every_submit_feature_disabled() {
+    let store = Arc::new(FakeStore::default());
+    let env = Arc::new(env_default());
+    let lanes = Arc::new(FakeLanes::default());
+    let o = Orchestrator::new(
+        env.clone(),
+        store.clone(),
+        lanes.clone(),
+        Arc::new(FakeSink::default()),
+        Arc::new(ManualClock::new(WALL0)),
+    );
+    o.recover().await.unwrap();
+    let run = H::lane_run("ag-a", "p");
+    let callers = [
+        (
+            Origin::OwnerMsg,
+            Caller::Owner {
+                device_id: "dev-1".into(),
+            },
+        ),
+        (Origin::Delegation, Caller::Run(run.clone())),
+        (Origin::Review, Caller::Run(run.clone())),
+        (
+            Origin::Schedule,
+            Caller::Scheduler {
+                schedule_id: "sch-1".into(),
+                occurrence_key: "k".into(),
+            },
+        ),
+    ];
+    for (origin, caller) in callers {
+        for mode in [Mode::Read, Mode::ReadWrite] {
+            let e = o
+                .submit(TaskSpec {
+                    origin,
+                    caller: caller.clone(),
+                    target: "beta".into(),
+                    project: "q".into(),
+                    mode,
+                    instruction: "x".into(),
+                    handoff: false,
+                    idempotency_key: "k".into(),
+                    max_runtime_ms: None,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(e, OrchError::FeatureDisabled, "{origin:?} {mode:?}");
+            assert_eq!(e.code(), "feature.disabled");
+        }
+    }
+    assert_eq!(
+        o.approval_challenge("tsk-x", "brg-1", "dev-1")
+            .await
+            .unwrap_err(),
+        OrchError::FeatureDisabled
+    );
+    assert_eq!(
+        o.task_for_run(&run, "tsk-x").await.unwrap_err(),
+        OrchError::FeatureDisabled
+    );
+    o.tick().await;
+    assert!(store.d().tasks.is_empty());
+    assert!(lanes.d().ensured.is_empty());
+
+    // The challenge kind itself is not issuable in this build: `feature.disabled` as well.
+    assert!(!ChallengeKind::DelegationApprove.issuable());
+    assert_eq!(
+        super::issue_error(bridge_rooms::RoomError::NotImplemented),
+        OrchError::FeatureDisabled
+    );
+    // Gates that let the feature through but cannot issue the challenge: a signed delegation
+    // is refused at submit, so no task waits for an approval that can never come.
+    let h = harness_raw(FakeStore::default(), false);
+    h.o.recover().await.unwrap();
+    let e = h
+        .delegate(
+            &H::lane_run("ag-a", "p"),
+            "beta",
+            "q",
+            Mode::ReadWrite,
+            false,
+            "k",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e, OrchError::FeatureDisabled);
+}

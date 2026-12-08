@@ -11,6 +11,7 @@ use bridge_admin::proto::{InstanceId, ShutdownMeaning};
 
 use crate::launch::{self, LaunchEvent, LaunchState, Launcher};
 use crate::model::{ChildExit, Model};
+use crate::tray::{self, Tray, TrayState};
 use crate::ui::shell::{Screen, ShellView, StartView};
 use crate::ui::{self, UiState};
 use crate::worker::Workers;
@@ -38,8 +39,35 @@ pub struct DesktopApp {
     notes: Vec<String>,
     /// Why nothing at all can be sent, for the lock result.
     no_target: Option<&'static str>,
+    /// Minimised, or hidden in the tray: both slow the polls and drop the pairing values.
     minimized: Option<bool>,
     last_screen: Option<Screen>,
+    /// The notification-area icon (B2, Windows). `None`: closing the window ends the program.
+    tray: Option<Tray>,
+    /// The window was closed into the tray.
+    hidden: bool,
+    /// The owner chose "Quit" in the tray's menu: the next close request isn't cancelled.
+    quitting: bool,
+    /// The firewall step running off the UI thread (the administrator prompt waits there).
+    firewall: Option<FirewallTask>,
+}
+
+type FirewallTask = std::sync::mpsc::Receiver<(
+    bridge_admin::firewall::FirewallStep,
+    Result<(), bridge_admin::firewall::FirewallError>,
+)>;
+
+/// The firewall step through the one administrator prompt, for Windows' own `netsh.exe` only:
+/// the command line is computed here, unelevated (`bridge_admin::firewall::apply_with_prompt`).
+/// No program of this (user-writable) install is ever started as administrator, and this window
+/// itself never runs as administrator.
+fn start_firewall(step: bridge_admin::firewall::FirewallStep) -> FirewallTask {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = bridge_admin::firewall::apply_with_prompt(step);
+        let _ = tx.send((step, result));
+    });
+    rx
 }
 
 impl DesktopApp {
@@ -61,12 +89,67 @@ impl DesktopApp {
             start_before: None,
             child_run: None,
             exit_meaning: None,
-            ui: UiState::default(),
+            ui: {
+                let mut ui = UiState::default();
+                // Read once: the system's "show animations" setting.
+                ui.shell.motion.os_reduced = ui::motion::os_reduced();
+                ui
+            },
             lang,
             notes,
             no_target,
             minimized: None,
             last_screen: None,
+            firewall: None,
+            tray: None,
+            hidden: false,
+            quitting: false,
+        }
+    }
+
+    /// With the notification-area icon (B2): closing the window then hides it there.
+    pub fn with_tray(mut self, tray: Option<Tray>) -> Self {
+        self.tray = tray;
+        self
+    }
+
+    /// The tray's clicks and menu choices, then what a close request does. Its events wake
+    /// egui, so this runs while the window is hidden too.
+    fn tray_logic(&mut self, ctx: &egui::Context, now: Instant) {
+        use egui::ViewportCommand;
+        let inputs = self.tray.as_ref().map(Tray::drain).unwrap_or_default();
+        for input in inputs {
+            match tray::action(input, TrayState::of(&self.model.vm, now)) {
+                tray::Action::Show { pairing } => {
+                    // The request's own prompt. Only ever entering the pairing screen, never
+                    // leaving it: leaving is the shell's to report.
+                    if pairing {
+                        self.ui.shell.screen = Screen::Pairing;
+                    }
+                    self.hidden = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    // Only when minimised: a restore would also undo a maximised window.
+                    if ctx.input(|i| i.viewport().minimized) == Some(true) {
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    }
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                tray::Action::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+            ctx.request_repaint();
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            match tray::on_close(self.tray.is_some(), self.quitting) {
+                tray::OnClose::Hide => {
+                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    self.hidden = true;
+                }
+                tray::OnClose::Exit => {}
+            }
         }
     }
 }
@@ -78,6 +161,7 @@ impl eframe::App for DesktopApp {
         for event in self.workers.drain() {
             self.model.apply(event, now);
         }
+        self.tray_logic(ctx, now);
         // While the child started here runs, any run other than the one shown at the press is
         // its own: remember the newest meaning read from it, for its exit code (7).
         if matches!(
@@ -108,7 +192,28 @@ impl eframe::App for DesktopApp {
         if self.model.vm.conn_state(now) == ConnState::Connected {
             self.launch.on_connected();
         }
-        if let Some(minimized) = ctx.input(|i| i.viewport().minimized)
+        // The firewall rule after a confirmed network save or the owner's retry (Windows): one
+        // at a time, off the UI thread. Elsewhere the step is dropped (nothing to do).
+        if let Some(rx) = &self.firewall
+            && let Ok((step, result)) = rx.try_recv()
+        {
+            self.model.firewall_line = Some(admin_view::text::firewall_result(step, &result));
+            self.model.firewall_busy = false;
+            self.firewall = None;
+        }
+        if self.firewall.is_none()
+            && let Some(step) = self.model.firewall_due.take()
+            && cfg!(windows)
+        {
+            self.model.firewall_busy = true;
+            self.firewall = Some(start_firewall(step));
+        }
+        // Hidden in the tray counts as minimised.
+        let away = match ctx.input(|i| i.viewport().minimized) {
+            Some(minimized) => Some(minimized || self.hidden),
+            None => self.hidden.then_some(true),
+        };
+        if let Some(minimized) = away
             && self.minimized != Some(minimized)
         {
             self.minimized = Some(minimized);
@@ -139,6 +244,10 @@ impl eframe::App for DesktopApp {
         // The open configuration screen's lists. Reads only.
         let config = screen.config_screen().filter(|_| shown);
         self.model.config_reads(config, &self.workers);
+        // The newest state that the window has: no reads of its own.
+        if let Some(tray) = &mut self.tray {
+            tray.show(TrayState::of(&self.model.vm, now));
+        }
         ctx.request_repaint_after(REFRESH);
     }
 
@@ -163,6 +272,7 @@ impl eframe::App for DesktopApp {
                 dismissable: self.launch.dismissable() && !start_lines.is_empty(),
                 lines: start_lines,
             },
+            tray: self.tray.is_some(),
         };
         // The lock goes to the safety worker from inside the shell, as soon as the press is
         // known: before the screens are drawn, so that a slow frame can't hold it up.

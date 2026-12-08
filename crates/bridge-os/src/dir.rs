@@ -438,8 +438,14 @@ impl Dir {
 
     /// The names in this directory, without `.` and `..`, in no particular order. Several
     /// threads may list the same handle at once: each listing has its own read position.
-    #[allow(unsafe_code)]
     pub fn entries(&self) -> Result<Vec<OsString>, Error> {
+        Ok(self.entries_max(usize::MAX)?.0)
+    }
+
+    /// Like [`Self::entries`], but at most `max` names: the listing stops there, and `true` says
+    /// that there were more (not read). For a directory someone else may fill.
+    #[allow(unsafe_code)]
+    pub fn entries_max(&self, max: usize) -> Result<(Vec<OsString>, bool), Error> {
         // A new open file description, not a duplicate of `self.fd`: a duplicate would share the
         // read position, so two listings at once would each miss names (and macOS `fdopendir`
         // may start from where the last listing stopped). Also needed because `closedir` closes
@@ -482,10 +488,13 @@ impl Dir {
             let name = unsafe { CStr::from_ptr((&raw const (*ent).d_name).cast::<libc::c_char>()) }
                 .to_bytes();
             if name != b"." && name != b".." {
+                if names.len() == max {
+                    return Ok((names, true));
+                }
                 names.push(OsStr::from_bytes(name).to_os_string());
             }
         }
-        Ok(names)
+        Ok((names, false))
     }
 
     /// Flush this directory's entries to disk (after a create or rename in it). On macOS with
@@ -862,6 +871,23 @@ mod tests {
         d.remove_dir(name).unwrap();
         assert!(!t.0.join("sub").exists());
         assert!(d.remove_dir(name).unwrap_err().is_not_found());
+    }
+    /// `entries_max` stops at `max` names and says that there were more; `entries` reads them
+    /// all.
+    #[test]
+    fn listings_can_be_bounded() {
+        let t = temp("entries-max");
+        for i in 0..10 {
+            std::fs::write(t.0.join(format!("f{i}")), b"").unwrap();
+        }
+        let d = Dir::open_checked(&t.0, crate::ids::current_uid()).unwrap();
+        assert_eq!(d.entries().unwrap().len(), 10);
+        let (some, more) = d.entries_max(4).unwrap();
+        assert_eq!((some.len(), more), (4, true));
+        let (all, more) = d.entries_max(10).unwrap();
+        assert_eq!((all.len(), more), (10, false));
+        let (none, more) = d.entries_max(0).unwrap();
+        assert_eq!((none.len(), more), (0, true));
     }
     use std::ffi::OsStr;
     use std::path::PathBuf;

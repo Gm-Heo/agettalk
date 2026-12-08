@@ -21,6 +21,22 @@ abstract final class ChannelMethods {
   static const String credentialGet = 'credential.get';
   static const String credentialDelete = 'credential.delete';
 
+  /// `{bridgeId, alias, deviceId, certificateDer, caCertDer}` → null. 기기 인증서 갱신
+  /// (PROTOCOL.md §1.3): 같은 키·같은 기기 ID·같은 Device CA 일 때만 기록의 인증서를 원자적으로 바꾼다.
+  static const String credentialRenew = 'credential.renew';
+
+  /// `{bridgeId, spkiDer, currentSpkiDer, until, signature}` → `{pin, untilMillis}`. 서버 키
+  /// 인계(PROTOCOL.md §1.4): `currentSpkiDer` 가 저장된 pin 이고 그 키의 서명이 맞을 때만 다음 pin 을
+  /// 기록 옆에 저장한다.
+  static const String credentialPinNext = 'credential.pinNext';
+
+  /// `{bridgeId}` → null. 저장된 다음 pin 을 지운다(Bridge 가 더는 알리지 않음).
+  static const String credentialPinNextClear = 'credential.pinNextClear';
+
+  /// `{bridgeId, pin}` → null. 다음 pin 으로 연결이 됐을 때 그 pin 을 기록의 pin 으로 바꾼다.
+  /// 저장된·만료 전의 다음 pin 과 같을 때만.
+  static const String credentialPinPromote = 'credential.pinPromote';
+
   /// `[{bridgeId, deviceId}]` 만 돌려준다.
   static const String credentialList = 'credential.list';
 
@@ -72,6 +88,10 @@ abstract final class ChannelMethods {
     credentialCommit,
     credentialGet,
     credentialDelete,
+    credentialRenew,
+    credentialPinNext,
+    credentialPinNextClear,
+    credentialPinPromote,
     credentialList,
     wsConnect,
     wsSend,
@@ -91,9 +111,7 @@ abstract final class ChannelMethods {
   };
 
   /// iOS(`SecurityChannels.swift`)가 처리해야 하는 이름.
-  static const Set<String> ios = {
-    ...all,
-  };
+  static const Set<String> ios = {...all};
 
   /// Android(`SecurityChannels.kt`)가 아직 처리하지 않는 이름. S7(2026-12-03)에서 모두 넣어
   /// 비었다. 시험은 Kotlin `case` 가 [all] 에서 이것과 [iosOnly] 를 뺀 것과 같은지 본다.

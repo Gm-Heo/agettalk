@@ -55,6 +55,7 @@ class ApprovalSigningFields {
     required this.profileDigest,
     required this.cwd,
     required this.keyId,
+    required this.keyFingerprint,
     required this.hostKey,
     required this.text,
     required this.textDigest,
@@ -77,6 +78,7 @@ class ApprovalSigningFields {
         profileDigest: c.profileDigestBytes,
         cwd: c.cwd,
         keyId: c.keyId ?? '',
+        keyFingerprint: c.keyFingerprint ?? '',
         hostKey: c.hostKey ?? '',
         text: c.text,
         textDigest: c.textDigestBytes,
@@ -102,6 +104,10 @@ class ApprovalSigningFields {
   /// 없으면 빈 문자열.
   final String keyId;
 
+  /// [keyId] 가 가리키는 SSH 키의 공개키 지문(`SHA256:...`, L3). [keyId] 와 함께만 있다.
+  /// 없으면 빈 문자열.
+  final String keyFingerprint;
+
   /// 없으면 빈 문자열.
   final String hostKey;
 
@@ -126,7 +132,7 @@ class ApprovalSigningFields {
 /// `LP("agettalk-approve-v1") ‖ LP(bridgeId) ‖ LP(deviceId) ‖ LP(challengeId) ‖
 /// LP(requestId) ‖ LP(kind) ‖ LP(roomId) ‖ LP(sessionId) ‖ LP(u64be(generation)) ‖
 /// LP(target) ‖ LP(profileId) ‖ LP(profileDigest) ‖ LP(cwd) ‖ LP(keyId|"") ‖
-/// LP(hostKey|"") ‖ LP(SHA-256(text)) ‖ LP(nonce) ‖ LP(expiresAt)`.
+/// LP(keyFingerprint|"") ‖ LP(hostKey|"") ‖ LP(SHA-256(text)) ‖ LP(nonce) ‖ LP(expiresAt)`.
 ///
 /// `textDigest` 는 [ApprovalSigningFields.text] 에서 **다시 계산**한 값이어야 하며, 받은
 /// 값과 다르면 [ArgumentError] 다(네이티브와 같은 규칙).
@@ -157,6 +163,7 @@ Uint8List approvalSigningInput(ApprovalSigningFields f) {
     ..bytes(f.profileDigest)
     ..text(f.cwd)
     ..text(f.keyId)
+    ..text(f.keyFingerprint)
     ..text(f.hostKey)
     ..bytes(digest)
     ..bytes(f.nonce)
@@ -200,6 +207,303 @@ String enrollmentCode({
     r = (r * 256 + h[i]) % 1000000;
   }
   return r.toString().padLeft(6, '0');
+}
+
+// ---------------------------------------------------------------- 게이트된 종류 (§13.2)
+
+/// 새 challenge 종류(`delegation.approve`·`schedule.approve`·`agent.confirm`)의 서명 게이트.
+///
+/// Rust `ChallengeKind::build_gate` 와 같은 뜻. 교차 언어 벡터는
+/// `docs/security/approve-v1-vectors.json` 의 `gatedVectors` 에 있고 Rust·Dart 빌더와 서명 입력은
+/// 그 값과 같지만, 네이티브 서명기(Kotlin·Swift `KINDS`)는 아직 이 종류를 모른다. 그래서 휴대폰은
+/// 디코드·표시·대조는 하지만 **서명하지 않는다**(컨트롤러가 `approval.kind_gated` 로 멈춘다).
+/// 켜려면: 네이티브 `KINDS`·필드 규칙 추가 → Kotlin·Swift 의 꺼 둔 벡터 시험 켜기 → 벡터를
+/// `vectors` 로 옮기기 → 여기 [enabled] 에 넣기(Rust 게이트와 함께, 한 번에).
+abstract final class ApproveV1Gates {
+  static const Set<ChallengeKind> gated = {
+    ChallengeKind.delegationApprove,
+    ChallengeKind.scheduleApprove,
+    ChallengeKind.agentConfirm,
+  };
+
+  /// 벡터와 네이티브 지원이 갖춰져 켠 게이트 종류. 지금은 없다.
+  static const Set<ChallengeKind> enabled = {};
+
+  static bool signable(ChallengeKind k) => !gated.contains(k) || enabled.contains(k);
+}
+
+/// Rust `bridge_rooms::tasks` 상수(서명 문구).
+abstract final class OrchTextLimits {
+  static const int delegationInstructionBytes = 2048;
+  static const int scheduleInlineInstructionBytes = 1024;
+  static const int scheduleInstructionPrefixBytes = 512;
+  static const int maxScheduleRuleBytes = 256;
+  static const int confirmQuestionBytes = 4096;
+  static const int maxConfirmAnswers = 4;
+  static const int maxConfirmAnswerBytes = 32;
+}
+
+/// 바이트 [max] 이하이면서 문자 경계에서 끝나는 가장 긴 앞부분 (Rust `utf8_prefix`).
+String utf8Prefix(String s, int max) {
+  final out = StringBuffer();
+  var n = 0;
+  for (final r in s.runes) {
+    final w = r < 0x80 ? 1 : r < 0x800 ? 2 : r < 0x10000 ? 3 : 4;
+    if (n + w > max) break;
+    n += w;
+    out.writeCharCode(r);
+  }
+  return out.toString();
+}
+
+int _utf8Len(String s) => utf8.encode(s).length;
+
+/// Rust `char::is_control` (일반 범주 Cc).
+bool _isControl(int r) => r <= 0x1f || (r >= 0x7f && r <= 0x9f);
+
+/// `sha256:` + 소문자 hex (Rust `text_digest_hex`).
+String sha256Hex(List<int> bytes) =>
+    'sha256:${sha256.convert(bytes).bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join()}';
+
+/// Rust `tasks::write_json_str`: `"`·`\`·U+0000..001F 만 이스케이프(`\u00xx` 소문자), 나머지는 그대로.
+void _jsonStr(String s, StringBuffer out) {
+  out.write('"');
+  for (final r in s.runes) {
+    if (r == 0x22) {
+      out.write(r'\"');
+    } else if (r == 0x5c) {
+      out.write(r'\\');
+    } else if (r < 0x20) {
+      out.write('\\u${r.toRadixString(16).padLeft(4, '0')}');
+    } else {
+      out.writeCharCode(r);
+    }
+  }
+  out.write('"');
+}
+
+/// Rust `tasks::canonical`: 키를 바이트 순서로 정렬, 공백 없음. 값은 `String`·`int`(≥0)·`null`·
+/// 중첩 맵만.
+String canonicalOrchJson(Map<String, Object?> fields) {
+  final out = StringBuffer();
+  void write(Object? v) {
+    switch (v) {
+      case null:
+        out.write('null');
+      case final String s:
+        _jsonStr(s, out);
+      case final int n when n >= 0:
+        out.write(n);
+      case final Map<String, Object?> m:
+        final keys = m.keys.toList()..sort(_byteCompare);
+        out.write('{');
+        for (final (i, k) in keys.indexed) {
+          if (i > 0) out.write(',');
+          _jsonStr(k, out);
+          out.write(':');
+          write(m[k]);
+        }
+        out.write('}');
+      default:
+        throw ArgumentError.value(v, 'value', 'not a canonical JSON value');
+    }
+  }
+
+  write(fields);
+  return out.toString();
+}
+
+int _byteCompare(String a, String b) {
+  final x = utf8.encode(a), y = utf8.encode(b);
+  for (var i = 0; i < x.length && i < y.length; i++) {
+    if (x[i] != y[i]) return x[i] - y[i];
+  }
+  return x.length - y.length;
+}
+
+/// Rust `tasks::delegation_text` (v2: `[instruction N bytes]` 줄, 지시문 줄마다 `> ` 접두). [actionDigest] 는 서버가 계산한 32 B(휴대폰은 계산하지 않는다:
+/// 위임 지시문 전체가 휴대폰에 오지 않는다).
+String delegationApproveText({
+  required String fromHandle,
+  required int depth,
+  required String mode,
+  required String instruction,
+  required List<int> actionDigest,
+}) {
+  if (actionDigest.length != 32) throw ArgumentError('actionDigest must be 32 bytes');
+  final total = _utf8Len(instruction);
+  final out = StringBuffer('[from @$fromHandle · depth $depth · mode $mode]\n[instruction $total bytes]\n');
+  final prefix = utf8Prefix(instruction, OrchTextLimits.delegationInstructionBytes);
+  for (final line in _instructionLines(prefix)) {
+    out
+      ..write('> ')
+      ..write(line)
+      ..write('\n');
+  }
+  if (_utf8Len(prefix) < total) {
+    out.write('[… $total bytes · ${sha256Hex(utf8.encode(instruction))}]\n');
+  }
+  final hex = actionDigest.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  out.write('[action sha256:$hex]');
+  return out.toString();
+}
+
+/// Rust `is_line_break` 로 나눈 줄(`\n` `\r` U+000B U+000C U+0085 U+2028 U+2029, `\r\n` 은 한 번).
+/// 빈 줄은 남기고, 끝의 줄바꿈 뒤 빈 줄도 남긴다.
+List<String> _instructionLines(String s) {
+  final lines = <String>[];
+  var start = 0;
+  for (var i = 0; i < s.length; i++) {
+    final c = s.codeUnitAt(i);
+    if (c == 0x0a || c == 0x0b || c == 0x0c || c == 0x0d || c == 0x85 || c == 0x2028 || c == 0x2029) {
+      lines.add(s.substring(start, i));
+      if (c == 0x0d && i + 1 < s.length && s.codeUnitAt(i + 1) == 0x0a) i++;
+      start = i + 1;
+    }
+  }
+  lines.add(s.substring(start));
+  return lines;
+}
+
+/// `delegation.approve` 문구의 첫 줄(휴대폰이 `task.state` 로 대조할 수 있는 부분). 둘째 줄
+/// (`[instruction N bytes]`)은 지시문 전체를 모르는 휴대폰이 다시 만들 수 없어 대조하지 않는다.
+String delegationApproveHeader({
+  required String fromHandle,
+  required int depth,
+  required String mode,
+}) => '[from @$fromHandle · depth $depth · mode $mode]\n';
+
+/// Rust `tasks::ScheduleSpec`.
+class ScheduleSigningSpec {
+  const ScheduleSigningSpec({
+    required this.scheduleId,
+    required this.agent,
+    required this.project,
+    required this.mode,
+    required this.rule,
+    required this.maxRuntimeMs,
+    required this.instruction,
+  });
+
+  final String scheduleId;
+
+  /// 에이전트 handle.
+  final String agent;
+  final String project;
+
+  /// `ro` / `rw`.
+  final String mode;
+
+  /// `<intentJson> tz=<tz> def=<64hex>` (서버가 만든 문자열 그대로).
+  final String rule;
+  final int maxRuntimeMs;
+  final String instruction;
+}
+
+/// Rust `tasks::schedule_text`. 규칙이 비었거나 256 B 초과·제어 문자면 null.
+String? scheduleApproveText(ScheduleSigningSpec s) {
+  if (s.rule.isEmpty ||
+      _utf8Len(s.rule) > OrchTextLimits.maxScheduleRuleBytes ||
+      s.rule.runes.any(_isControl)) {
+    return null;
+  }
+  final bytes = _utf8Len(s.instruction);
+  return canonicalOrchJson({
+    'scheduleId': s.scheduleId,
+    'agent': s.agent,
+    'project': s.project,
+    'mode': s.mode,
+    'rule': s.rule,
+    'maxRuntimeMs': s.maxRuntimeMs,
+    if (bytes <= OrchTextLimits.scheduleInlineInstructionBytes)
+      'instruction': s.instruction
+    else ...{
+      'instructionPrefix': utf8Prefix(s.instruction, OrchTextLimits.scheduleInstructionPrefixBytes),
+      'instructionSha256': sha256Hex(utf8.encode(s.instruction)),
+      'instructionBytes': bytes,
+    },
+  });
+}
+
+/// `rule` 의 끝(`" tz=<tz> def=<digest>"`). 카드의 tz·digest 와 묶였는지 보는 데 쓴다.
+String scheduleRuleSuffix({required String tz, required String digestHex}) =>
+    ' tz=$tz def=$digestHex';
+
+final RegExp _intentLocalTime = RegExp(r'^([01][0-9]|2[0-3]):[0-5][0-9]$');
+final RegExp _intentLocalDateTime = RegExp(
+  r'^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]$',
+);
+
+/// 카드 `intent` 를 Rust `bridge_storage::orchestration::ScheduleIntent::to_json` 과 **같은 바이트**로
+/// 쓴다. daemon 은 이 글을 그대로 서명 `rule` 의 앞에 둔다(`sched/model.rs` `rule_line`).
+///
+/// serde derive 형식이다: `kind` 태그가 먼저, 그다음 필드가 **선언 순서**(정렬 아님, 그래서
+/// [canonicalOrchJson] 이 아니다: `interval` 은 `{"kind":"interval","everySec":N}`), 공백 없음.
+/// 네 모양(`once`·`interval`·`daily`·`weekly`) 중 하나와 정확히 같을 때만 글을 돌려주고, 그 밖(모르는
+/// 키·빠진 키·다른 타입·`1.0` 같은 실수·모르는 `kind`)은 null 이다. 문자열 값은 시각 형식만 받으므로
+/// 이스케이프할 글자가 없다.
+String? scheduleIntentJson(Map<String, Object?> intent) {
+  bool exactly(Set<String> keys) =>
+      intent.length == keys.length && keys.every(intent.containsKey);
+  String? time(String key, RegExp re) {
+    final v = intent[key];
+    return v is String && re.hasMatch(v) ? v : null;
+  }
+
+  switch (intent['kind']) {
+    case 'once':
+      final t = time('localDateTime', _intentLocalDateTime);
+      if (!exactly(const {'kind', 'localDateTime'}) || t == null) return null;
+      return '{"kind":"once","localDateTime":"$t"}';
+    case 'interval':
+      final n = intent['everySec'];
+      if (!exactly(const {'kind', 'everySec'}) || n is! int || n < 0) return null;
+      return '{"kind":"interval","everySec":$n}';
+    case 'daily':
+      final t = time('localTime', _intentLocalTime);
+      if (!exactly(const {'kind', 'localTime'}) || t == null) return null;
+      return '{"kind":"daily","localTime":"$t"}';
+    case 'weekly':
+      final t = time('localTime', _intentLocalTime);
+      final days = intent['weekdays'];
+      if (!exactly(const {'kind', 'localTime', 'weekdays'}) ||
+          t == null ||
+          days is! List ||
+          days.isEmpty ||
+          days.any((d) => d is! int || d < 1 || d > 7)) {
+        return null;
+      }
+      return '{"kind":"weekly","localTime":"$t","weekdays":[${days.join(',')}]}';
+    default:
+      return null;
+  }
+}
+
+/// Rust `tasks::valid_confirm_answers`.
+bool validConfirmAnswers(List<String> allowed) {
+  bool ok(String a) =>
+      a.isNotEmpty &&
+      _utf8Len(a) <= OrchTextLimits.maxConfirmAnswerBytes &&
+      !a.runes.any((r) => _isControl(r) || r == 0x7c || r == 0x5b || r == 0x5d);
+  if (allowed.isEmpty || allowed.length > OrchTextLimits.maxConfirmAnswers) return false;
+  for (var i = 0; i < allowed.length; i++) {
+    if (!ok(allowed[i]) || allowed.sublist(0, i).contains(allowed[i])) return false;
+  }
+  return true;
+}
+
+/// Rust `tasks::confirm_text`. 답이 틀리거나 [chosen] 이 목록에 없으면 null.
+String? agentConfirmText({
+  required String askerHandle,
+  required String question,
+  required List<String> allowed,
+  required String chosen,
+}) {
+  if (!validConfirmAnswers(allowed) || !allowed.contains(chosen)) return null;
+  return '[@$askerHandle asks]\n'
+      '${utf8Prefix(question, OrchTextLimits.confirmQuestionBytes)}\n'
+      '[answers: ${allowed.join(' | ')}]\n'
+      '[answer: $chosen]';
 }
 
 /// `sha256:` + base64url(SHA-256(SPKI)) — `approvalKey.pending.fingerprint` 와 같은 형식.

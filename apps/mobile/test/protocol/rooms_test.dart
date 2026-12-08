@@ -290,6 +290,38 @@ void main() {
       }
     });
 
+    test('masked cells carry nothing; masked columns and export flags parse (L7, L8)', () {
+      Map<String, Object?> rows(Map<String, Object?> cell) => {
+        'v': 1, 'roomId': 'r', 'requestId': 'q', 'rows': [[cell]], 'seq': 0,
+      };
+      final r = decode('db.result.rows', rows({'t': 'masked'})) as DbResultRowsPayload;
+      expect(r.rows.single.single.tag, DbCellTag.masked);
+      expect(r.rows.single.single.v, isNull);
+      for (final extra in [
+        {'v': 'x'}, {'len': 3}, {'trunc': false},
+      ]) {
+        expect(
+          () => decode('db.result.rows', rows({'t': 'masked', ...extra})),
+          throwsProto(ProtocolErrorCodes.invalid),
+          reason: '$extra',
+        );
+      }
+      final s = decode('db.result.schema', {
+        'v': 1, 'roomId': 'r', 'requestId': 'q',
+        'columns': [
+          {'name': 'id', 'type': 'BIGINT'},
+          {'name': 'password', 'type': 'VARCHAR', 'masked': true},
+        ],
+      }) as DbResultSchemaPayload;
+      expect([for (final c in s.columns) c.masked], [false, true]);
+      expect(s.export, isFalse);
+      final e = decode('db.result.schema', {
+        'v': 1, 'roomId': 'r', 'requestId': 'q', 'export': true,
+        'columns': [{'name': 'id', 'type': 'BIGINT'}],
+      }) as DbResultSchemaPayload;
+      expect(e.export, isTrue);
+    });
+
     test('envelope sessionId must match the payload sessionId', () {
       final payload = validEvents['connection.state']!.$1;
       IncomingEvent.parse(serverFrame('connection.state', payload, sessionId: 's'));
@@ -372,8 +404,12 @@ void main() {
       for (final code in ['hostkey.unknown', 'auth.remote_failed', 'room.busy', 'internal']) {
         expect(ErrorPayload.fromPayload({'code': code, 'message': code}).code, code);
       }
+      // A well-formed but unknown code is kept (shown generically), never fatal.
+      final unknown = ErrorPayload.fromPayload({'code': 'remote.whatever', 'message': ''});
+      expect(unknown.isKnown, isFalse);
+      // A malformed code is still refused.
       expect(
-        () => ErrorPayload.fromPayload({'code': 'remote.whatever', 'message': ''}),
+        () => ErrorPayload.fromPayload({'code': 'Remote Whatever', 'message': ''}),
         throwsProto(ProtocolErrorCodes.invalid),
       );
     });
@@ -447,6 +483,59 @@ void main() {
       } on ProtocolException catch (e) {
         expect(e.toString(), isNot(contains('SSSS')));
       }
+    });
+  });
+  group('SSH/DB gaps L9/L10/L2', () {
+    test('room.state.readOnly (L9) is an optional boolean', () {
+      final base = validEvents['room.state']!.$1;
+      expect(RoomStateInfo.fromPayload({...base, 'kind': 'db', 'readOnly': true}).readOnly, isTrue);
+      expect(RoomStateInfo.fromPayload(base).readOnly, isNull);
+      expect(
+        () => RoomStateInfo.fromPayload({...base, 'readOnly': 'yes'}),
+        throwsProto(ProtocolErrorCodes.invalid),
+      );
+    });
+
+    test('command.state.errorDetail (L10): a bare code with an error only', () {
+      final base = validEvents['command.state']!.$1;
+      for (final d in ['mysql:1146', 'sqlstate:42P01', 'ora:942']) {
+        expect(CommandStatePayload.fromPayload({...base, 'errorDetail': d}).errorDetail, d);
+      }
+      for (final bad in ['mysql:', 'Table x doesnt exist', 'sqlstate:42p01', 'ora:942 x', 'pg:1']) {
+        expect(
+          () => CommandStatePayload.fromPayload({...base, 'errorDetail': bad}),
+          throwsProto(ProtocolErrorCodes.invalid),
+          reason: bad,
+        );
+      }
+      expect(
+        () => CommandStatePayload.fromPayload({
+          ...({...base}..remove('error')),
+          'errorDetail': 'mysql:1',
+        }),
+        throwsProto(ProtocolErrorCodes.invalid),
+      );
+    });
+
+    test('error.detail (L10) only on db.* codes; db.timeout is known', () {
+      final e = ErrorPayload.fromPayload({'code': 'db.error', 'message': 'db.error', 'detail': 'ora:1017'});
+      expect(e.detail, 'ora:1017');
+      expect(ErrorPayload.fromPayload({'code': 'db.timeout', 'message': ''}).code, 'db.timeout');
+      expect(
+        () => ErrorPayload.fromPayload({'code': 'room.busy', 'message': '', 'detail': 'mysql:1'}),
+        throwsProto(ProtocolErrorCodes.invalid),
+      );
+      expect(
+        () => ErrorPayload.fromPayload({'code': 'db.error', 'message': '', 'detail': 'secret value'}),
+        throwsProto(ProtocolErrorCodes.invalid),
+      );
+    });
+
+    test('keyboard-interactive fields kbd-r-i (L2)', () {
+      expect(SecretFieldNames.isKnown('kbd-1-1'), isTrue);
+      expect(SecretFieldNames.isKnown('kbd-4-4'), isTrue);
+      expect(SecretFieldNames.isKnown('kbd-5-1'), isFalse);
+      expect(SecretFieldNames.isKnown('kbd-1-0'), isFalse);
     });
   });
 }

@@ -36,14 +36,68 @@ pub struct ApprovalOption {
     pub label: String,
 }
 
+/// `pending → consumed → delivered ("sent") → handled | unconfirmed`; `delivery_unknown` when the
+/// write timed out or failed (never sent again); `stale` (session or generation changed, the
+/// prompt left the screen or was used up by other input, or a consumed answer could not be
+/// written at all); `expired`. Only [`ApprovalEngine`] moves a request between them: nothing the
+/// CLI prints changes a state (SEC-APPR-11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalState {
     Pending,
     Consumed,
+    /// Written to the child (`sent` on the wire).
     Delivered,
     DeliveryUnknown,
     Stale,
     Expired,
+    /// Written, and the prompt's region changed within 5 s afterwards (display only: never used
+    /// for a security decision).
+    Handled,
+    /// Written, and the region did not change within 5 s (display only).
+    Unconfirmed,
+}
+
+impl ApprovalState {
+    /// The wire name (`interaction.resolved.state`, PROTOCOL §11.5).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalState::Pending => "pending",
+            ApprovalState::Consumed => "consumed",
+            ApprovalState::Delivered => "sent",
+            ApprovalState::DeliveryUnknown => "delivery_unknown",
+            ApprovalState::Stale => "stale",
+            ApprovalState::Expired => "expired",
+            ApprovalState::Handled => "handled",
+            ApprovalState::Unconfirmed => "unconfirmed",
+        }
+    }
+
+    /// No further state follows.
+    pub fn is_final(self) -> bool {
+        matches!(
+            self,
+            ApprovalState::DeliveryUnknown
+                | ApprovalState::Stale
+                | ApprovalState::Expired
+                | ApprovalState::Handled
+                | ApprovalState::Unconfirmed
+        )
+    }
+}
+
+/// One answer to a request, as the server checks it ([`ApprovalEngine::answer`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Answer<'a> {
+    pub request_id: &'a str,
+    pub option_id: &'a str,
+    /// The `actionDigest` the phone echoed; `None` when the command carries none
+    /// (`interaction.input{optionId}`): then only the stored definition is checked.
+    pub action_digest: Option<&'a str>,
+    /// The room's session now (`None`: nothing runs).
+    pub current: Option<&'a CurrentSession>,
+    /// The digest of the prompt region shown now, if the prompt shown now is this request
+    /// (`None`: another prompt, or none, is shown).
+    pub screen_now: Option<&'a str>,
 }
 
 /// Input to create a request. `inputs` maps option id -> exact bytes to write; only options the
@@ -76,6 +130,9 @@ pub struct ApprovalRequest {
     pub expires_at: OffsetDateTime,
     pub state: ApprovalState,
     inputs: HashMap<String, Vec<u8>>,
+    /// The screen region it was detected in (`sha256:<hex>`): an answer is taken only while the
+    /// same region is shown ([`ApprovalEngine::create_detected`]).
+    screen_digest: Option<String>,
 }
 
 /// What the session layer considers current for a room right now.
@@ -170,6 +227,35 @@ impl ApprovalEngine {
     }
 
     pub fn create(&self, n: NewApproval) -> Result<ApprovalRequest, ApprovalError> {
+        self.insert(uuid::Uuid::new_v4().to_string(), n, None)
+    }
+
+    /// A prompt candidate of an AI room (S9): its id is the detector's `requestId` (the one
+    /// `interaction.detected` carries) and an answer is taken only while `screen_digest` is the
+    /// digest of the region shown ([`Answer::screen_now`]). Only `source=pty_detected` with
+    /// `verificationLevel=detected`. An id already in use is refused.
+    pub fn create_detected(
+        &self,
+        request_id: &str,
+        n: NewApproval,
+        screen_digest: &str,
+    ) -> Result<ApprovalRequest, ApprovalError> {
+        if n.source != ApprovalSource::PtyDetected
+            || n.verification_level != VerificationLevel::Detected
+            || bridge_protocol::validate::check_id(request_id).is_err()
+            || screen_digest.is_empty()
+        {
+            return Err(ApprovalError::InvalidDefinition);
+        }
+        self.insert(request_id.to_owned(), n, Some(screen_digest.to_owned()))
+    }
+
+    fn insert(
+        &self,
+        request_id: String,
+        n: NewApproval,
+        screen_digest: Option<String>,
+    ) -> Result<ApprovalRequest, ApprovalError> {
         // PTY-derived prompts can never be "verified" (THREAT_MODEL T15).
         if n.source == ApprovalSource::PtyDetected
             && n.verification_level == VerificationLevel::Verified
@@ -198,7 +284,7 @@ impl ApprovalEngine {
             &n.options,
         );
         let req = ApprovalRequest {
-            request_id: uuid::Uuid::new_v4().to_string(),
+            request_id,
             room_id: n.room_id,
             session_id: n.session_id,
             generation: n.generation,
@@ -211,8 +297,13 @@ impl ApprovalEngine {
             expires_at: n.expires_at,
             state: ApprovalState::Pending,
             inputs: n.inputs,
+            screen_digest,
         };
-        self.lock().insert(req.request_id.clone(), req.clone());
+        let mut g = self.lock();
+        if g.contains_key(&req.request_id) {
+            return Err(ApprovalError::InvalidDefinition);
+        }
+        g.insert(req.request_id.clone(), req.clone());
         Ok(req)
     }
 
@@ -291,6 +382,151 @@ impl ApprovalEngine {
                 ApprovalState::DeliveryUnknown
             };
         }
+    }
+
+    /// An answer to a prompt candidate (AI rooms, S9). All checks, in this order, under one lock:
+    /// the request exists (`not_found`), the device has `room.approve` (`perm.denied`), it is
+    /// still `pending` (`expired` / `stale` / `already_consumed`), the room's session and
+    /// generation are still the request's (`stale`), it has not expired (`expired`), the option
+    /// is one the server offered (`invalid_option`), the echoed `actionDigest` (if any) and the
+    /// stored definition match (`digest_mismatch`), the prompt region shown now is the one it was
+    /// detected in (`stale`). With `consume`, then the CAS `pending → consumed` and the
+    /// server-owned bytes of the option; without, `Ok(None)`. A refusal changes nothing: a
+    /// request goes `stale` or `expired` only through [`Self::mark_stale`] and
+    /// [`Self::expire_due`], each once, so its end is announced once. The caller checks the room
+    /// ACL and the lease first and queues the bytes under the room's lock.
+    pub fn answer(
+        &self,
+        device: &DeviceRecord,
+        a: &Answer<'_>,
+        consume: bool,
+        now: OffsetDateTime,
+    ) -> Result<Option<Vec<u8>>, ApprovalError> {
+        let mut g = self.lock();
+        let req = g.get_mut(a.request_id).ok_or(ApprovalError::NotFound)?;
+        if !device.has(perm::ROOM_APPROVE) {
+            return Err(ApprovalError::PermissionDenied);
+        }
+        match req.state {
+            ApprovalState::Pending => {}
+            ApprovalState::Expired => return Err(ApprovalError::Expired),
+            ApprovalState::Stale => return Err(ApprovalError::Stale),
+            _ => return Err(ApprovalError::AlreadyConsumed),
+        }
+        match a.current {
+            Some(c)
+                if c.room_id == req.room_id
+                    && c.session_id == req.session_id
+                    && c.generation == req.generation => {}
+            _ => return Err(ApprovalError::Stale),
+        }
+        if now >= req.expires_at {
+            return Err(ApprovalError::Expired);
+        }
+        let Some(bytes) = req.inputs.get(a.option_id).cloned() else {
+            return Err(ApprovalError::InvalidOption);
+        };
+        let expected = action_digest(
+            &req.room_id,
+            &req.session_id,
+            req.generation,
+            req.source,
+            &req.title,
+            &req.raw_excerpt,
+            &req.options,
+        );
+        if !crate::fingerprint::fingerprint_eq(&expected, &req.action_digest)
+            || a.action_digest
+                .is_some_and(|d| !crate::fingerprint::fingerprint_eq(&expected, d))
+        {
+            return Err(ApprovalError::DigestMismatch);
+        }
+        if let Some(shown) = &req.screen_digest
+            && a.screen_now != Some(shown.as_str())
+        {
+            return Err(ApprovalError::Stale);
+        }
+        if !consume {
+            return Ok(None);
+        }
+        req.state = ApprovalState::Consumed;
+        Ok(Some(bytes))
+    }
+
+    /// After the write was seen to work: `handled` if the prompt's region changed within the
+    /// time, else `unconfirmed`. Display only. False unless it was `delivered`.
+    pub fn mark_outcome(&self, request_id: &str, handled: bool) -> bool {
+        match self.lock().get_mut(request_id) {
+            Some(r) if r.state == ApprovalState::Delivered => {
+                r.state = if handled {
+                    ApprovalState::Handled
+                } else {
+                    ApprovalState::Unconfirmed
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A consumed answer that was **never written** (the prompt left the screen before it was
+    /// its turn, the process ended, the emergency lock, the lease moved): `consumed → stale`. It is
+    /// not answerable again. False unless it was `consumed`.
+    pub fn abandon(&self, request_id: &str) -> bool {
+        match self.lock().get_mut(request_id) {
+            Some(r) if r.state == ApprovalState::Consumed => {
+                r.state = ApprovalState::Stale;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The prompt left the screen, was used up by other input, or its process ended: a pending
+    /// request is `stale`. Returns the state it had (`None`: unknown).
+    pub fn mark_stale(&self, request_id: &str) -> Option<ApprovalState> {
+        let mut g = self.lock();
+        let r = g.get_mut(request_id)?;
+        let before = r.state;
+        if before == ApprovalState::Pending {
+            r.state = ApprovalState::Stale;
+        }
+        Some(before)
+    }
+
+    /// Pending requests past their expiry become `expired`: `(room, request)` of each, for the
+    /// caller's `interaction.resolved{expired}`.
+    pub fn expire_due(&self, now: OffsetDateTime) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for r in self.lock().values_mut() {
+            if r.state == ApprovalState::Pending && now >= r.expires_at {
+                r.state = ApprovalState::Expired;
+                out.push((r.room_id.clone(), r.request_id.clone()));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Forget requests no longer `pending` whose expiry is more than `keep` ago (bounded memory):
+    /// final ones, and also `consumed` / `delivered` ones whose next state never came (an
+    /// outcome or a delivery that was lost). A forgotten id answers `not_found`; a late state
+    /// for it changes nothing. A `pending` one is left to [`Self::expire_due`].
+    pub fn prune(&self, now: OffsetDateTime, keep: time::Duration) {
+        self.lock()
+            .retain(|_, r| !(r.state != ApprovalState::Pending && now >= r.expires_at + keep));
+    }
+
+    /// Pending requests that are not past their time, per room (the PC's activity view: a count
+    /// only, never a prompt's text).
+    pub fn pending_by_room(&self, now: OffsetDateTime) -> HashMap<String, usize> {
+        let mut out = HashMap::new();
+        for r in self.lock().values() {
+            if r.state == ApprovalState::Pending && now < r.expires_at {
+                *out.entry(r.room_id.clone()).or_insert(0) += 1;
+            }
+        }
+        out
     }
 
     /// Process exit / generation change: every pending request of that room becomes stale.
@@ -647,6 +883,367 @@ mod tests {
         let mut n = new_req(now);
         n.inputs.remove("deny");
         assert_eq!(e.create(n).unwrap_err(), ApprovalError::InvalidDefinition);
+    }
+
+    fn detected(now: OffsetDateTime) -> NewApproval {
+        let mut n = new_req(now);
+        n.source = ApprovalSource::PtyDetected;
+        n.verification_level = VerificationLevel::Detected;
+        n.options = vec![
+            ApprovalOption {
+                id: "yes".into(),
+                label: "Yes".into(),
+            },
+            ApprovalOption {
+                id: "no".into(),
+                label: "No".into(),
+            },
+        ];
+        n.inputs = HashMap::from([
+            ("yes".to_string(), b"y\r".to_vec()),
+            ("no".to_string(), b"n\r".to_vec()),
+        ]);
+        n
+    }
+
+    const SCREEN: &str = "sha256:aa";
+
+    /// S9: a detected prompt keeps the detector's id; the check alone changes nothing; one
+    /// consumption, then `sent` and `handled`; nothing moves backwards.
+    #[test]
+    fn a_detected_prompt_moves_through_its_states_once() {
+        let now = OffsetDateTime::now_utc();
+        let e = ApprovalEngine::new();
+        let r = e.create_detected("int-1", detected(now), SCREEN).unwrap();
+        assert_eq!(r.request_id, "int-1");
+        let d = device(&[perm::ROOM_APPROVE]);
+        let c = cur();
+        let a = Answer {
+            request_id: "int-1",
+            option_id: "yes",
+            action_digest: Some(&r.action_digest),
+            current: Some(&c),
+            screen_now: Some(SCREEN),
+        };
+        assert_eq!(e.answer(&d, &a, false, now), Ok(None));
+        assert_eq!(e.get("int-1").unwrap().state, ApprovalState::Pending);
+        assert_eq!(e.answer(&d, &a, true, now), Ok(Some(b"y\r".to_vec())));
+        assert_eq!(e.get("int-1").unwrap().state, ApprovalState::Consumed);
+        // A second answer (any option, also the check alone) is refused: never written twice.
+        for (opt, consume) in [("yes", true), ("no", true), ("yes", false)] {
+            let a2 = Answer {
+                option_id: opt,
+                ..a
+            };
+            assert_eq!(
+                e.answer(&d, &a2, consume, now),
+                Err(ApprovalError::AlreadyConsumed)
+            );
+        }
+        assert!(!e.mark_outcome("int-1", true), "not written yet");
+        e.mark_delivery("int-1", true);
+        assert_eq!(e.get("int-1").unwrap().state.as_str(), "sent");
+        assert!(e.mark_outcome("int-1", true));
+        assert_eq!(e.get("int-1").unwrap().state, ApprovalState::Handled);
+        assert!(!e.mark_outcome("int-1", false));
+        assert!(!e.abandon("int-1"));
+        assert_eq!(e.mark_stale("int-1"), Some(ApprovalState::Handled));
+        assert_eq!(e.get("int-1").unwrap().state, ApprovalState::Handled);
+        // Without an echoed digest (`interaction.input{optionId}`) the stored one is checked.
+        let r2 = e.create_detected("int-2", detected(now), SCREEN).unwrap();
+        let a = Answer {
+            request_id: &r2.request_id,
+            action_digest: None,
+            option_id: "no",
+            ..a
+        };
+        assert_eq!(e.answer(&d, &a, true, now), Ok(Some(b"n\r".to_vec())));
+        e.mark_delivery("int-2", true);
+        assert!(e.mark_outcome("int-2", false));
+        assert_eq!(e.get("int-2").unwrap().state.as_str(), "unconfirmed");
+    }
+
+    /// S9: the checks come in their order; each failing one alone gives its own refusal, and a
+    /// refusal changes no state (the end is announced once, by `mark_stale` / `expire_due`).
+    #[test]
+    fn answer_refusals_come_in_order() {
+        let now = OffsetDateTime::now_utc();
+        let good = cur();
+        let mut other_gen = cur();
+        other_gen.generation = 4;
+        let mut other_session = cur();
+        other_session.session_id = "sess-2".into();
+        let approver = device(&[perm::ROOM_APPROVE]);
+        let writer = device(&[perm::ROOM_WRITE]);
+        struct Case<'a> {
+            dev: &'a DeviceRecord,
+            current: Option<&'a CurrentSession>,
+            at: OffsetDateTime,
+            option: &'a str,
+            digest: Option<&'a str>,
+            screen: Option<&'a str>,
+        }
+        let base = Case {
+            dev: &approver,
+            current: Some(&good),
+            at: now,
+            option: "yes",
+            digest: None,
+            screen: Some(SCREEN),
+        };
+        let run = |c: Case<'_>| {
+            let e = ApprovalEngine::new();
+            let r = e.create_detected("int-1", detected(now), SCREEN).unwrap();
+            let digest = c
+                .digest
+                .map_or_else(|| r.action_digest.clone(), str::to_owned);
+            let a = Answer {
+                request_id: "int-1",
+                option_id: c.option,
+                action_digest: Some(&digest),
+                current: c.current,
+                screen_now: c.screen,
+            };
+            let out = e.answer(c.dev, &a, true, c.at);
+            (out, e.get("int-1").unwrap().state)
+        };
+        let late = now + Duration::seconds(61);
+        // Everything wrong: the first check speaks.
+        let all = Case {
+            dev: &writer,
+            current: Some(&other_gen),
+            at: late,
+            option: "always",
+            digest: Some("sha256:00"),
+            screen: Some("sha256:bb"),
+        };
+        assert_eq!(run(all).0, Err(ApprovalError::PermissionDenied));
+        let cases: Vec<(Case<'_>, ApprovalError, ApprovalState)> = vec![
+            (
+                Case {
+                    dev: &writer,
+                    ..base
+                },
+                ApprovalError::PermissionDenied,
+                ApprovalState::Pending,
+            ),
+            (
+                Case {
+                    current: Some(&other_gen),
+                    at: late,
+                    ..base
+                },
+                ApprovalError::Stale,
+                ApprovalState::Pending,
+            ),
+            (
+                Case {
+                    current: Some(&other_session),
+                    ..base
+                },
+                ApprovalError::Stale,
+                ApprovalState::Pending,
+            ),
+            (
+                Case {
+                    current: None,
+                    ..base
+                },
+                ApprovalError::Stale,
+                ApprovalState::Pending,
+            ),
+            (
+                Case {
+                    at: late,
+                    option: "always",
+                    ..base
+                },
+                ApprovalError::Expired,
+                ApprovalState::Pending,
+            ),
+            (
+                Case {
+                    option: "always",
+                    digest: Some("sha256:00"),
+                    ..base
+                },
+                ApprovalError::InvalidOption,
+                ApprovalState::Pending,
+            ),
+            (
+                Case {
+                    digest: Some("sha256:00"),
+                    screen: None,
+                    ..base
+                },
+                ApprovalError::DigestMismatch,
+                ApprovalState::Pending,
+            ),
+            (
+                Case {
+                    screen: Some("sha256:bb"),
+                    ..base
+                },
+                ApprovalError::Stale,
+                ApprovalState::Pending,
+            ),
+            (
+                Case {
+                    screen: None,
+                    ..base
+                },
+                ApprovalError::Stale,
+                ApprovalState::Pending,
+            ),
+        ];
+        for (i, (c, err, state)) in cases.into_iter().enumerate() {
+            assert_eq!(run(c), (Err(err), state), "case {i}");
+        }
+        assert_eq!(
+            run(base),
+            (Ok(Some(b"y\r".to_vec())), ApprovalState::Consumed)
+        );
+        // An unknown request.
+        let e = ApprovalEngine::new();
+        let a = Answer {
+            request_id: "int-x",
+            option_id: "yes",
+            action_digest: None,
+            current: Some(&good),
+            screen_now: Some(SCREEN),
+        };
+        assert_eq!(
+            e.answer(&approver, &a, true, now),
+            Err(ApprovalError::NotFound)
+        );
+    }
+
+    /// SEC-APPR-01 (S9): many answers at once, one consumption.
+    #[test]
+    fn concurrent_answers_consume_once() {
+        let now = OffsetDateTime::now_utc();
+        let e = Arc::new(ApprovalEngine::new());
+        let r = e.create_detected("int-1", detected(now), SCREEN).unwrap();
+        let hs: Vec<_> = (0..16)
+            .map(|i| {
+                let (e, digest) = (e.clone(), r.action_digest.clone());
+                std::thread::spawn(move || {
+                    let c = cur();
+                    let a = Answer {
+                        request_id: "int-1",
+                        option_id: if i % 2 == 0 { "yes" } else { "no" },
+                        action_digest: Some(&digest),
+                        current: Some(&c),
+                        screen_now: Some(SCREEN),
+                    };
+                    e.answer(&device(&[perm::ROOM_APPROVE]), &a, true, now)
+                })
+            })
+            .collect();
+        let ok = hs
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(Result::is_ok)
+            .count();
+        assert_eq!(ok, 1);
+    }
+
+    /// S9: only detected-level PTY prompts, unique ids; stale, abandoned, expired and pruned.
+    #[test]
+    fn detected_requests_go_stale_expire_and_are_forgotten() {
+        let now = OffsetDateTime::now_utc();
+        let e = ApprovalEngine::new();
+        let mut verified = detected(now);
+        verified.verification_level = VerificationLevel::Verified;
+        assert_eq!(
+            e.create_detected("int-1", verified, SCREEN).unwrap_err(),
+            ApprovalError::InvalidDefinition
+        );
+        assert_eq!(
+            e.create_detected("int-1", new_req(now), SCREEN)
+                .unwrap_err(),
+            ApprovalError::InvalidDefinition,
+            "a bridge source is not a detected prompt"
+        );
+        assert_eq!(
+            e.create_detected("bad id", detected(now), SCREEN)
+                .unwrap_err(),
+            ApprovalError::InvalidDefinition
+        );
+        e.create_detected("int-1", detected(now), SCREEN).unwrap();
+        assert_eq!(
+            e.create_detected("int-1", detected(now), SCREEN)
+                .unwrap_err(),
+            ApprovalError::InvalidDefinition,
+            "an id is never reused"
+        );
+        e.create_detected("int-2", detected(now), SCREEN).unwrap();
+        e.create_detected("int-3", detected(now), SCREEN).unwrap();
+        assert_eq!(e.mark_stale("int-1"), Some(ApprovalState::Pending));
+        assert_eq!(e.get("int-1").unwrap().state, ApprovalState::Stale);
+        assert_eq!(e.mark_stale("missing"), None);
+        // A consumed answer that is never written: stale, never answerable again.
+        let d = device(&[perm::ROOM_APPROVE]);
+        let c = cur();
+        let a = Answer {
+            request_id: "int-2",
+            option_id: "yes",
+            action_digest: None,
+            current: Some(&c),
+            screen_now: Some(SCREEN),
+        };
+        e.answer(&d, &a, true, now).unwrap();
+        assert!(e.abandon("int-2"));
+        assert_eq!(e.get("int-2").unwrap().state, ApprovalState::Stale);
+        assert_eq!(e.answer(&d, &a, true, now), Err(ApprovalError::Stale));
+        // Only pending ones expire.
+        assert!(e.expire_due(now).is_empty());
+        let later = now + Duration::seconds(60);
+        assert_eq!(
+            e.expire_due(later),
+            [("room-1".to_string(), "int-3".to_string())]
+        );
+        assert!(e.expire_due(later).is_empty());
+        // Final ones are forgotten once their expiry is long enough ago.
+        e.prune(later, Duration::seconds(60));
+        assert!(e.get("int-1").is_some());
+        e.prune(later + Duration::seconds(61), Duration::seconds(60));
+        assert!(e.get("int-1").is_none() && e.get("int-3").is_none());
+    }
+
+    /// S9 review [5]: `consumed` and `delivered` ones whose next state never came are forgotten
+    /// too (after their expiry and `keep`); `pending` ones never are (they expire first). A late
+    /// state for a forgotten id changes nothing.
+    #[test]
+    fn consumed_and_delivered_requests_are_forgotten_too() {
+        let now = OffsetDateTime::now_utc();
+        let e = ApprovalEngine::new();
+        let d = device(&[perm::ROOM_APPROVE]);
+        let c = cur();
+        for id in ["int-c", "int-d", "int-p"] {
+            e.create_detected(id, detected(now), SCREEN).unwrap();
+        }
+        for id in ["int-c", "int-d"] {
+            let a = Answer {
+                request_id: id,
+                option_id: "no",
+                action_digest: None,
+                current: Some(&c),
+                screen_now: Some(SCREEN),
+            };
+            e.answer(&d, &a, true, now).unwrap();
+        }
+        e.mark_delivery("int-d", true);
+        let keep = Duration::seconds(60);
+        let after = now + Duration::seconds(60) + keep;
+        e.prune(after - Duration::seconds(1), keep);
+        assert!(e.get("int-c").is_some() && e.get("int-d").is_some());
+        e.prune(after, keep);
+        assert!(e.get("int-c").is_none() && e.get("int-d").is_none());
+        assert_eq!(e.get("int-p").unwrap().state, ApprovalState::Pending);
+        e.mark_delivery("int-c", true);
+        assert!(!e.mark_outcome("int-d", true));
+        assert!(e.get("int-c").is_none() && e.get("int-d").is_none());
     }
 
     #[test]

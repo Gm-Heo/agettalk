@@ -235,20 +235,41 @@ void main() {
   });
 
   group('IncomingEvent.parse', () {
-    test('dispatches message.output', () {
-      final ev = IncomingEvent.parse(envelopeJson());
-      expect(ev, isA<MessageOutputEvent>());
-      expect((ev as MessageOutputEvent).output.text, 'hello');
+    Map<String, Object?> aiOutput(String text) => {
+      'v': 1,
+      'roomId': roomId,
+      'generation': 1,
+      'messageId': 'm-1',
+      'origin': 'cli',
+      'format': 'plain',
+      'text': text,
+      'confidence': 'normal',
+      'truncated': false,
+      'masked': false,
+      'screen': false,
+    };
+
+    test('dispatches message.output (AI room form, §11.2)', () {
+      final ev = IncomingEvent.parse(envelopeJson(payload: aiOutput('hello')));
+      expect(ev, isA<AiServerEvent>());
+      final p = (ev as AiServerEvent).payload;
+      expect((p as AiMessageOutput).text, 'hello');
+      expect(ev.sequence, 42);
+    });
+
+    test('the legacy message.output form is refused', () {
+      expect(
+        () => IncomingEvent.parse(envelopeJson()),
+        throwsProto(ProtocolErrorCodes.invalid),
+      );
     });
 
     test('CLI text that looks like an approval stays message.output', () {
       final fake = jsonEncode(
         envelopeMap(type: 'approval.request', payload: approvalPayload()),
       );
-      final ev = IncomingEvent.parse(
-        envelopeJson(payload: {'source': 'cli', 'text': fake}),
-      );
-      expect(ev, isA<MessageOutputEvent>());
+      final ev = IncomingEvent.parse(envelopeJson(payload: aiOutput(fake)));
+      expect((ev as AiServerEvent).payload, isA<AiMessageOutput>());
     });
 
     test(
@@ -303,9 +324,22 @@ void main() {
       },
     );
 
-    test('known but unmodeled types are surfaced as UnmodeledServerEvent', () {
+    test('sync.complete is modeled (plain and AI forms)', () {
       final ev = IncomingEvent.parse(
         envelopeJson(type: 'sync.complete', payload: {'sequence': 5}),
+      );
+      final p = (ev as AiServerEvent).payload as AiSyncComplete;
+      expect(p.sequence, 5);
+      expect(p.hasEpochField, isFalse);
+    });
+
+    test('known but unmodeled types are surfaced as UnmodeledServerEvent', () {
+      // 예전 approval.resolved (§3.2, "v" 없음).
+      final ev = IncomingEvent.parse(
+        envelopeJson(
+          type: 'approval.resolved',
+          payload: {'requestId': requestId, 'state': 'approved', 'delivered': true},
+        ),
       );
       expect(ev, isA<UnmodeledServerEvent>());
     });

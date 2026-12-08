@@ -8,6 +8,7 @@ import '../security_messages.dart';
 import '../theme.dart';
 import '../widgets/dev_fake_banner.dart';
 import '../widgets/safe_cli_text.dart';
+import '../widgets/settings_sheet.dart';
 import '../widgets/ui_kit.dart';
 import 'pairing_screen.dart';
 import 'room_list_screen.dart';
@@ -64,6 +65,12 @@ class BridgeListScreen extends StatelessWidget {
               icon: const Icon(Icons.qr_code_scanner),
               onPressed: () => _openPairing(context, model),
             ),
+          IconButton(
+            key: const ValueKey('settings-open'),
+            tooltip: '설정',
+            icon: const Icon(Icons.tune),
+            onPressed: () => showSettingsSheet(context),
+          ),
           const SizedBox(width: Space.x1),
         ],
       ),
@@ -73,25 +80,41 @@ class BridgeListScreen extends StatelessWidget {
           Expanded(
             child: bridges.isEmpty
                 ? EmptyState(
-                    icon: Icons.qr_code_2,
                     title: '등록된 브릿지가 없습니다',
+                    highlight: const ['브릿지'],
                     message: 'PC의 AGETTALK Bridge에서 페어링을 시작한 뒤\n화면의 QR 코드를 스캔하세요.',
-                    action: FilledButton.icon(
-                      onPressed: () => _openPairing(context, model),
-                      icon: const Icon(Icons.qr_code_scanner),
-                      label: const Text('QR 페어링'),
+                    action: PressScale(
+                      child: FilledButton.icon(
+                        onPressed: () => _openPairing(context, model),
+                        icon: const Icon(Icons.qr_code_scanner),
+                        label: const Text('QR 페어링'),
+                      ),
                     ),
                   )
                 : ListView(
                     padding: const EdgeInsets.only(bottom: Space.x8),
                     children: [
-                      SectionLabel('브릿지 ${bridges.length}'),
-                      for (final b in bridges)
-                        _BridgeTile(
-                          repo: b,
-                          removing: model.isRemoving(b.bridgeId),
-                          onOpen: () => _open(context, b),
-                          onRemove: () => _remove(context, model, b),
+                      const GrainHeader(title: '내 PC에 연결하세요', highlight: ['내 PC']),
+                      SectionLabel(
+                        'BRIDGES',
+                        trailing: Text(
+                          '${bridges.length}',
+                          style: AppFonts.monoStyle(
+                            fontSize: 11,
+                            color: AppPalette.of(context).textMuted,
+                          ),
+                        ),
+                      ),
+                      for (final (i, b) in bridges.indexed)
+                        Appear(
+                          key: ValueKey('bridge-appear-${b.bridgeId}'),
+                          animate: i < Motion.appearMaxItems,
+                          child: _BridgeTile(
+                            repo: b,
+                            removing: model.isRemoving(b.bridgeId),
+                            onOpen: () => _open(context, b),
+                            onRemove: () => _remove(context, model, b),
+                          ),
                         ),
                     ],
                   ),
@@ -187,7 +210,9 @@ class _BridgeTile extends StatelessWidget {
         ? '지우는 중…'
         : '${linkLabel(b.link)} · 방 ${b.rooms.length}개'
               '${b.linkError == null ? '' : ' · ${errorLabel(b.linkError!)}'}';
-    return Padding(
+    return PressScale(
+      enabled: !removing,
+      child: Padding(
       padding: const EdgeInsets.symmetric(horizontal: Space.x2, vertical: 2),
       child: Material(
         type: MaterialType.transparency,
@@ -263,6 +288,7 @@ class _BridgeTile extends StatelessWidget {
             ),
           ),
         ),
+      ),
       ),
     );
   }

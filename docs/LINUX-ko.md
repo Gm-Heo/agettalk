@@ -114,7 +114,7 @@ systemctl --user status agettalk-bridge     # Main PID: ... (code=exited, status
 
 ## 6. 같은 공유기의 휴대폰과 페어링
 
-기본 Bridge는 이 PC 안(127.0.0.1)에서만 받으므로, 화면 없는 PC에서는 **먼저 같은 네트워크 접속을 켜야** 휴대폰이 닿는다. 인터넷(포트 포워딩)으로 받는 것은 아직(G4 전) 막혀 있다. 자세한 규칙: [NETWORK.md](NETWORK.md).
+기본 Bridge는 이 PC 안(127.0.0.1)에서만 받으므로, 화면 없는 PC에서는 **먼저 같은 네트워크 접속을 켜야** 휴대폰이 닿는다. 인터넷 접속은 따로 켠다(`agettalk-admin network set --internet on --external-host <공인 IP나 DDNS 이름>`, 확인 문구 `인터넷 접속`, 2026-12-08 소유자 결정, 기본 꺼짐). 공유기 포트 포워딩과 Linux 방화벽 허용은 소유자가 직접 한다(Linux에서는 방화벽을 자동으로 바꾸지 않는다). 자세한 규칙: [NETWORK.md](NETWORK.md).
 
 ```sh
 agettalk-admin network                                  # 이 PC의 사설 주소 후보가 보인다

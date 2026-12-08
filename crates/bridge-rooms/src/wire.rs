@@ -219,6 +219,9 @@ struct InputSubmitWire {
     room_id: String,
     mode: String,
     text: String,
+    /// L7: ask for the unmasked result of `@c` SQL. Absent = `false`.
+    #[serde(default)]
+    export: bool,
 }
 
 /// `input.submit`. `mode` is the client's claim; S2 re-derives it from `text` and refuses a
@@ -229,6 +232,10 @@ pub struct InputSubmit {
     pub room_id: String,
     pub mode: InputMode,
     pub text: String,
+    /// `true`: an export (L7): `@c` SQL in a DB room whose result is sent **unmasked**. Only
+    /// with `mode: direct`. The daemon requires the device permission
+    /// [`crate::sensitive::DB_EXPORT_PERMISSION`] and a signed `db.export` approval every time.
+    pub export: bool,
 }
 
 impl std::fmt::Debug for InputSubmit {
@@ -236,6 +243,7 @@ impl std::fmt::Debug for InputSubmit {
         f.debug_struct("InputSubmit")
             .field("room_id", &self.room_id)
             .field("mode", &self.mode)
+            .field("export", &self.export)
             .field("text_len", &self.text.len())
             .finish_non_exhaustive()
     }
@@ -294,6 +302,9 @@ pub struct SecretSubmit {
     pub attempt_id: String,
     pub field: String,
     pub value: Zeroizing<String>,
+    /// The pages of `value`'s buffer, kept out of the page file while this lives (L6, best
+    /// effort: [`crate::secret_mem`]). Declared after `value`, so the value is wiped first.
+    _lock: crate::secret_mem::PageLock,
 }
 
 impl std::fmt::Debug for SecretSubmit {
@@ -360,10 +371,12 @@ fn parse_secret_submit(
     let meta: SecretSubmitMeta = payload(Value::Object(map))?;
     id(&meta.attempt_id)?;
     id(&meta.field)?;
+    let lock = crate::secret_mem::PageLock::of_string(&value);
     Ok(SecretSubmit {
         attempt_id: meta.attempt_id,
         field: meta.field,
         value,
+        _lock: lock,
     })
 }
 
@@ -422,10 +435,15 @@ pub fn parse_room_command(
             if p.text.is_empty() {
                 return Err(invalid("text empty"));
             }
+            // An export is always a direct (`@c`) statement: a plain query has no export.
+            if p.export && mode != InputMode::Direct {
+                return Err(invalid("export needs mode direct"));
+            }
             RoomCommand::InputSubmit(InputSubmit {
                 room_id: p.room_id,
                 mode,
                 text: p.text,
+                export: p.export,
             })
         }
         "approval.sign" => {
@@ -501,6 +519,11 @@ event!("room.state", RoomState {
     /// The PC-registered profile this room uses, and its display target.
     profile_id: String,
     target: String,
+    /// DB rooms only: the PC-registered profile's read-only flag (`true` = the session is opened
+    /// read-only and `@c` SQL outside the read-only allowlist needs approval; `false` = changes
+    /// are possible). Absent for SSH rooms. Display only: the server enforces it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_only: Option<bool>,
     /// `lifecycle::SessionState::as_str`, or `"none"` with no session.
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -585,6 +608,141 @@ impl ProfileListResult {
     }
 }
 
+/// Caps of `exec.profile.list.result` (PROTOCOL §11.2): at most this many items, and the items
+/// together at most this many bytes of JSON. What does not fit is left out and `truncated` set.
+pub const MAX_EXEC_PROFILE_LIST_ITEMS: usize = 128;
+pub const MAX_EXEC_PROFILE_LIST_BYTES: usize = 128 * 1024;
+
+/// One work folder of an execution profile as the phone sees it: its index, and the label the PC
+/// owner gave it, if any. The folder's path (which holds the user name and the home folder)
+/// never leaves the PC; the phone sends the index back in `room.create{cwdIndex}`, and shows
+/// "폴더 N" for a folder without a label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecCwdSlot {
+    pub index: u8,
+    /// The owner's label (`exec_profile::check_cwd_label`: name rules, at most 64 bytes, no
+    /// `/`, `\` or `:`). Left out when there is none. Display only: not in the digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// One execution profile as the phone sees it: what is needed to choose one and to show what
+/// it does. Never a path (executable, entry file, work folder), argument, environment name or
+/// value, file hash, file ID or size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecProfileItem {
+    pub profile_id: String,
+    /// The owner's display name (name rules, PROTOCOL §9).
+    pub name: String,
+    /// `approved`, or `needs_reapproval` (a `room.create` is refused until the PC approves).
+    pub state: &'static str,
+    /// High risk: what the user sends runs as a command (design §3.4).
+    pub shell: bool,
+    /// Always `workdir` (ADR-0003: "작업 폴더 지정: 격리 아님").
+    pub access: &'static str,
+    /// AI-D3 "부분 확인": an interpreter whose listed entry files only are checked.
+    pub partial_check: bool,
+    /// Allow-type answers need an approve-v1 signature (`ai.approve`).
+    pub sign_allow: bool,
+    /// `off` | `basic`.
+    pub detectors: &'static str,
+    /// `user_confirm` | `first_output`.
+    pub readiness: &'static str,
+    /// The profile has `resumeArgs`: `room.start{resume:true}` is possible.
+    pub resume: bool,
+    pub cwd_slots: Vec<ExecCwdSlot>,
+    /// `sha256:` + hex of the profile digest, as in an `ai.approve` challenge. Only for an
+    /// approved profile and a device that may answer approvals (`room.approve`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_digest: Option<String>,
+}
+
+event!("exec.profile.list.result", ExecProfileListResult {
+    items: Vec<ExecProfileItem>,
+    /// Some profiles were left out by the caps.
+    truncated: bool,
+});
+
+impl ExecProfileListResult {
+    /// The profiles of `registry` that a device with `room.create` may pick, in profile-id
+    /// order: approved and needing reapproval; a disabled one is hidden. `with_digest`: the
+    /// device has `room.approve`.
+    pub fn from_registry(
+        registry: &crate::exec_profile::ExecProfileRegistry,
+        with_digest: bool,
+    ) -> Self {
+        Self::capped(
+            registry,
+            with_digest,
+            MAX_EXEC_PROFILE_LIST_ITEMS,
+            MAX_EXEC_PROFILE_LIST_BYTES,
+        )
+    }
+
+    fn capped(
+        registry: &crate::exec_profile::ExecProfileRegistry,
+        with_digest: bool,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> Self {
+        use crate::exec_profile::ExecProfileState;
+        let mut items = Vec::new();
+        let mut bytes = 0usize;
+        let mut truncated = false;
+        for p in registry.iter() {
+            let approved = match p.state() {
+                ExecProfileState::Approved => true,
+                ExecProfileState::NeedsReapproval(_) => false,
+                ExecProfileState::Disabled => continue,
+            };
+            let spec = p.spec();
+            // Registered under the same rules; checked again so that nothing else is ever sent.
+            if check_room_name(&spec.name).is_err() {
+                continue;
+            }
+            let item = ExecProfileItem {
+                profile_id: p.id().to_owned(),
+                name: spec.name.clone(),
+                state: p.state().as_str(),
+                shell: p.is_shell(),
+                access: spec.access.as_str(),
+                partial_check: p.partial_check(),
+                sign_allow: spec.approval.sign_allow,
+                detectors: spec.approval.detectors.as_str(),
+                readiness: spec.readiness.as_str(),
+                resume: spec.resume_args.is_some(),
+                cwd_slots: (0..spec.cwd_choices.len())
+                    .filter_map(|i| {
+                        let index = u8::try_from(i).ok()?;
+                        // Registered under the same rule; checked again so that nothing else (a
+                        // path, a control character) is ever sent. A bad one is left out.
+                        let label = p
+                            .cwd_label(i)
+                            .filter(|l| crate::exec_profile::check_cwd_label(l).is_ok())
+                            .map(str::to_owned);
+                        Some(ExecCwdSlot { index, label })
+                    })
+                    .collect(),
+                profile_digest: (with_digest && approved).then(|| text_digest_hex(&p.digest())),
+            };
+            let size = serde_json::to_vec(&item).map_or(usize::MAX, |v| v.len() + 1);
+            if items.len() >= max_items || bytes.saturating_add(size) > max_bytes {
+                truncated = true;
+                break;
+            }
+            bytes += size;
+            items.push(item);
+        }
+        Self {
+            v: EVENT_VERSION,
+            items,
+            truncated,
+        }
+    }
+}
+
 event!("connection.state", ConnectionState {
     room_id: String,
     session_id: String,
@@ -664,6 +822,10 @@ event!("approval.challenge", ApprovalChallenge {
     cwd: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     key_id: Option<String>,
+    /// The public fingerprint (`SHA256:...`) of the SSH key `keyId` names, shown with the
+    /// approval and signed (PROTOCOL §10.3). Present exactly with `keyId`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_fingerprint: Option<String>,
     /// The verified SSH host key's fingerprint (`SHA256:...`), shown with the approval and
     /// signed (PROTOCOL §10.3). Absent for a DB room without a tunnel.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -692,6 +854,7 @@ impl ApprovalChallenge {
             profile_digest: text_digest_hex(&binding.profile_digest),
             cwd: binding.cwd.clone(),
             key_id: binding.key_id.clone(),
+            key_fingerprint: binding.key_fingerprint.clone(),
             host_key: binding.host_key.clone(),
             text: text.to_owned(),
             text_digest: text_digest_hex(&binding.text_digest),
@@ -710,6 +873,10 @@ event!("command.state", CommandStateEvent {
     exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'static str>,
+    /// A failed `@c` SQL: the database's own error number (`mysql:<n>`, `sqlstate:<5>`,
+    /// `ora:<n>`; PROTOCOL §10.6). Never the server's message text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_detail: Option<String>,
 });
 
 event!("output.chunk", OutputChunk {
@@ -827,19 +994,33 @@ pub struct DbColumn {
     pub name: String,
     #[serde(rename = "type")]
     pub column_type: String,
+    /// L8: the Bridge masked every value of this column (the profile's sensitive column
+    /// policy); its cells are all [`DbCell::masked`]. Absent when `false`.
+    #[serde(skip_serializing_if = "is_false")]
+    pub masked: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 event!("db.result.schema", DbResultSchema {
     room_id: String,
     request_id: String,
     columns: Vec<DbColumn>,
+    /// L7: this is the result of an approved export (`db.export`): nothing was masked. Absent
+    /// when `false`. Only such a result may ever be exported from the phone.
+    #[serde(skip_serializing_if = "is_false")]
+    export: bool,
 });
 
 /// Tagged DB cell. Numbers are strings (precision), times are the server's text, BLOBs carry
 /// only length and type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DbCell {
-    /// `null` | `int` | `dec` | `str` | `bytes` | `dt` | `json`.
+    /// `null` | `int` | `dec` | `str` | `bytes` | `dt` | `json` | `bool` | `other` | `masked`.
+    /// A `masked` cell (L8) has no other field: not the value, its length, or whether it was
+    /// `NULL`.
     pub t: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub v: Option<String>,
@@ -847,6 +1028,37 @@ pub struct DbCell {
     pub len: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trunc: Option<bool>,
+}
+
+impl DbCell {
+    /// A value the Bridge masked (L8): only the tag.
+    pub fn masked() -> Self {
+        Self {
+            t: "masked",
+            v: None,
+            len: None,
+            trunc: None,
+        }
+    }
+}
+
+/// Mask one result in place (L8): every cell of a column whose `plan` entry is `true` becomes
+/// [`DbCell::masked`] and the column is marked. `plan` comes from
+/// [`crate::sensitive::mask_plan`]; a length that differs from `columns` masks everything
+/// (fail closed). Rows shorter or longer than the columns are masked in full too.
+pub fn mask_result(columns: &mut [DbColumn], rows: &mut [Vec<DbCell>], plan: &[bool]) {
+    let all = plan.len() != columns.len();
+    for (i, c) in columns.iter_mut().enumerate() {
+        c.masked = all || plan[i];
+    }
+    for row in rows.iter_mut() {
+        let row_all = all || row.len() != columns.len();
+        for (i, cell) in row.iter_mut().enumerate() {
+            if row_all || plan[i] {
+                *cell = DbCell::masked();
+            }
+        }
+    }
 }
 
 event!("db.result.rows", DbResultRows {
@@ -1059,6 +1271,255 @@ mod tests {
         }
     }
 
+    /// `exec.profile.list.result`: approved and reapproval-needing profiles only, the folders by
+    /// index only, the digest only for an approved profile and an approving device, and never a
+    /// path, argument, environment entry or file fact.
+    #[test]
+    fn exec_profile_list_result_shows_no_path_and_hides_disabled() {
+        use crate::exec_profile::{
+            EntryFile, ExecProfileRegistry, ReapprovalReason, tests::win_spec,
+        };
+        let mut reg = ExecProfileRegistry::new();
+        let mut spec = win_spec();
+        spec.requested_path = r"C:\Users\alice\AppData\Local\bin\claude.exe".into();
+        spec.canonical_path = r"C:\Users\alice\AppData\Local\bin\claude.exe".into();
+        spec.cwd_choices = vec![
+            r"C:\Users\alice\proj-secret".into(),
+            r"D:\clients\acme".into(),
+        ];
+        let approved = reg.create(spec.clone(), |_| false).unwrap();
+        let mut stale_spec = spec.clone();
+        stale_spec.name = "Old CLI".into();
+        stale_spec.resume_args = None;
+        let stale = reg.create(stale_spec, |_| false).unwrap();
+        reg.mark_needs_reapproval(&stale, &[ReapprovalReason::FileHashMismatch])
+            .unwrap();
+        let gone = reg.create(spec.clone(), |_| false).unwrap();
+        reg.disable(&gone).unwrap();
+
+        let ev = ExecProfileListResult::from_registry(&reg, true);
+        assert_eq!(ExecProfileListResult::TYPE, "exec.profile.list.result");
+        let p = ev.to_payload().unwrap();
+        assert_eq!(p["v"], 1);
+        assert_eq!(p["truncated"], false);
+        let items = p["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "the disabled profile is hidden");
+        assert!(items.iter().all(|i| i["profileId"] != gone.as_str()));
+        let a = items
+            .iter()
+            .find(|i| i["profileId"] == approved.as_str())
+            .unwrap();
+        assert_eq!(a["name"], "Claude");
+        assert_eq!(a["state"], "approved");
+        assert_eq!(a["shell"], false);
+        assert_eq!(a["access"], "workdir");
+        assert_eq!(a["partialCheck"], false);
+        assert_eq!(a["signAllow"], true);
+        assert_eq!(a["detectors"], "basic");
+        assert_eq!(a["readiness"], "user_confirm");
+        assert_eq!(a["resume"], true);
+        assert_eq!(a["cwdSlots"], json!([{"index":0},{"index":1}]));
+        assert_eq!(
+            a["profileDigest"],
+            text_digest_hex(&reg.current_digest(&approved).unwrap())
+        );
+        let s = items
+            .iter()
+            .find(|i| i["profileId"] == stale.as_str())
+            .unwrap();
+        assert_eq!(s["state"], "needs_reapproval");
+        assert_eq!(s["resume"], false);
+        assert!(
+            s.get("profileDigest").is_none(),
+            "no digest that no challenge can carry"
+        );
+
+        // Only these keys may ever appear, and nothing that names a path or the user.
+        let allowed = [
+            "profileId",
+            "name",
+            "state",
+            "shell",
+            "access",
+            "partialCheck",
+            "signAllow",
+            "detectors",
+            "readiness",
+            "resume",
+            "cwdSlots",
+            "profileDigest",
+        ];
+        for i in items {
+            for k in i.as_object().unwrap().keys() {
+                assert!(allowed.contains(&k.as_str()), "forbidden field {k}");
+            }
+            for slot in i["cwdSlots"].as_array().unwrap() {
+                assert_eq!(
+                    slot.as_object().unwrap().len(),
+                    1,
+                    "a slot is its index only"
+                );
+            }
+        }
+        let text = p.to_string();
+        for bad in [
+            "alice",
+            "Users",
+            "AppData",
+            "claude.exe",
+            "proj-secret",
+            "acme",
+            "clients",
+            "\\\\",
+            "C:",
+            "D:",
+            "--verbose",
+            "--continue",
+            "NO_COLOR",
+            "ANTHROPIC_API_KEY",
+            "HTTPS_PROXY",
+        ] {
+            assert!(!text.contains(bad), "leaked {bad}");
+        }
+
+        // Without `room.approve`: no digest at all.
+        let p = ExecProfileListResult::from_registry(&reg, false)
+            .to_payload()
+            .unwrap();
+        assert!(!p.to_string().contains("profileDigest"));
+
+        // An interpreter with entry files is "부분 확인"; its entry file stays on the PC.
+        let mut reg = ExecProfileRegistry::new();
+        let mut node = win_spec();
+        node.canonical_path = r"C:\Program Files\nodejs\node.exe".into();
+        node.requested_path = node.canonical_path.clone();
+        node.entry_files = vec![EntryFile {
+            path: r"C:\Users\alice\cli\main.js".into(),
+            sha256: [9; 32],
+        }];
+        node.args = vec![r"C:\Users\alice\cli\main.js".into()];
+        node.resume_args = None;
+        reg.create(node, |_| false).unwrap();
+        let p = ExecProfileListResult::from_registry(&reg, true)
+            .to_payload()
+            .unwrap();
+        assert_eq!(p["items"][0]["partialCheck"], true);
+        assert!(!p.to_string().contains("main.js"));
+    }
+
+    /// The owner's folder labels go out with their index (none: no `label` key); setting them
+    /// changes neither the digest nor the state, and the folder path still never goes out.
+    #[test]
+    fn exec_profile_list_result_carries_folder_labels() {
+        use crate::exec_profile::{ExecProfileRegistry, MAX_CWD_CHOICES, tests::win_spec};
+        let mut reg = ExecProfileRegistry::new();
+        let mut spec = win_spec();
+        spec.cwd_choices = vec![
+            r"C:\Users\alice\proj-secret".into(),
+            r"D:\clients\acme".into(),
+            r"D:\w\third".into(),
+        ];
+        let id = reg.create(spec, |_| false).unwrap();
+        let before = ExecProfileListResult::from_registry(&reg, true)
+            .to_payload()
+            .unwrap();
+        assert_eq!(
+            before["items"][0]["cwdSlots"],
+            json!([{"index":0},{"index":1},{"index":2}])
+        );
+        reg.set_cwd_labels(&id, vec!["회사 일".into(), String::new(), "개인".into()])
+            .unwrap();
+        let p = ExecProfileListResult::from_registry(&reg, true)
+            .to_payload()
+            .unwrap();
+        let item = &p["items"][0];
+        assert_eq!(
+            item["cwdSlots"],
+            json!([{"index":0,"label":"회사 일"},{"index":1},{"index":2,"label":"개인"}])
+        );
+        assert_eq!(item["state"], "approved");
+        assert_eq!(item["profileDigest"], before["items"][0]["profileDigest"]);
+        assert_eq!(
+            item["profileDigest"],
+            text_digest_hex(&reg.current_digest(&id).unwrap())
+        );
+        let text = p.to_string();
+        for bad in [
+            "alice",
+            "proj-secret",
+            "acme",
+            "clients",
+            "third",
+            "C:",
+            "D:",
+        ] {
+            assert!(!text.contains(bad), "leaked {bad}");
+        }
+
+        // Sixteen labels of 64 bytes: an item stays far below the caps.
+        let mut reg = ExecProfileRegistry::new();
+        let mut spec = win_spec();
+        spec.cwd_choices = (0..MAX_CWD_CHOICES).map(|i| format!(r"D:\w\{i}")).collect();
+        let id = reg.create(spec, |_| false).unwrap();
+        // Distinct: one label may not be on two folders.
+        let label = |i: usize| format!("{}{i:x}", "a".repeat(63));
+        reg.set_cwd_labels(&id, (0..MAX_CWD_CHOICES).map(label).collect())
+            .unwrap();
+        let full = ExecProfileListResult::from_registry(&reg, true);
+        assert!(!full.truncated);
+        let slots = &full.items[0].cwd_slots;
+        assert_eq!(slots.len(), MAX_CWD_CHOICES);
+        assert!(
+            slots
+                .iter()
+                .enumerate()
+                .all(|(i, s)| s.label.as_deref() == Some(label(i).as_str()))
+        );
+        assert!(serde_json::to_vec(&full.items[0]).unwrap().len() < 4096);
+    }
+
+    /// The caps: at most `max_items` items and `max_bytes` of item JSON; the rest is left out
+    /// and said so.
+    #[test]
+    fn exec_profile_list_result_is_capped() {
+        use crate::exec_profile::{ExecProfileRegistry, MAX_CWD_CHOICES, tests::win_spec};
+        let mut reg = ExecProfileRegistry::new();
+        let mut spec = win_spec();
+        spec.name = "가".repeat(80);
+        spec.cwd_choices = (0..MAX_CWD_CHOICES).map(|i| format!(r"D:\w\{i}")).collect();
+        for _ in 0..(MAX_EXEC_PROFILE_LIST_ITEMS + 5) {
+            reg.create(spec.clone(), |_| false).unwrap();
+        }
+        let full = ExecProfileListResult::from_registry(&reg, true);
+        assert_eq!(full.items.len(), MAX_EXEC_PROFILE_LIST_ITEMS);
+        assert!(full.truncated);
+        let p = full.to_payload().unwrap();
+        assert!(
+            serde_json::to_vec(&p).unwrap().len() <= MAX_EXEC_PROFILE_LIST_BYTES + 64,
+            "the whole payload stays near the byte cap"
+        );
+        assert_eq!(
+            p["items"][0]["cwdSlots"].as_array().unwrap().len(),
+            MAX_CWD_CHOICES
+        );
+        assert_eq!(p["items"][0]["cwdSlots"][15]["index"], 15);
+
+        // The byte cap on its own.
+        let one = serde_json::to_vec(&full.items[0]).unwrap().len() + 1;
+        let few = ExecProfileListResult::capped(&reg, true, usize::MAX, one * 3);
+        assert_eq!(few.items.len(), 3);
+        assert!(few.truncated);
+        let none = ExecProfileListResult::capped(&reg, true, usize::MAX, one - 1);
+        assert!(none.items.is_empty());
+        assert!(none.truncated);
+        let fits = ExecProfileListResult::capped(&reg, true, 3, usize::MAX);
+        assert_eq!(fits.items.len(), 3);
+        assert!(fits.truncated);
+        let empty = ExecProfileListResult::from_registry(&ExecProfileRegistry::new(), true);
+        assert!(empty.items.is_empty());
+        assert!(!empty.truncated);
+    }
+
     #[test]
     fn profile_list_takes_an_empty_payload_only() {
         assert!(matches!(
@@ -1203,8 +1664,82 @@ mod tests {
         );
         ok(
             "input.submit",
-            with(v, "text", json!("a".repeat(limits::MAX_INPUT_TEXT_BYTES))),
+            with(
+                v.clone(),
+                "text",
+                json!("a".repeat(limits::MAX_INPUT_TEXT_BYTES)),
+            ),
         );
+        // L7: `export` is optional, a boolean, and only with `mode: direct`.
+        match ok("input.submit", v.clone()) {
+            RoomCommand::InputSubmit(i) => assert!(!i.export),
+            other => panic!("{other:?}"),
+        }
+        match ok("input.submit", with(v.clone(), "export", json!(true))) {
+            RoomCommand::InputSubmit(i) => assert!(i.export),
+            other => panic!("{other:?}"),
+        }
+        assert!(parse("input.submit", with(v.clone(), "export", json!("yes"))).is_err());
+        let query = with(v, "mode", json!("query"));
+        assert!(parse("input.submit", with(query.clone(), "export", json!(true))).is_err());
+        ok("input.submit", with(query, "export", json!(false)));
+    }
+
+    /// L8: a masked column has only the tag in every cell (no value, length or NULL), the
+    /// column says so, and anything that doesn't line up is masked in full.
+    #[test]
+    fn mask_result_hides_value_length_and_null() {
+        let col = |n: &str| DbColumn {
+            name: n.into(),
+            column_type: "VARCHAR".into(),
+            masked: false,
+        };
+        let cell = |v: Option<&str>| match v {
+            None => DbCell {
+                t: "null",
+                v: None,
+                len: None,
+                trunc: None,
+            },
+            Some(s) => DbCell {
+                t: "str",
+                v: Some(s.into()),
+                len: Some(s.len() as u64),
+                trunc: Some(false),
+            },
+        };
+        let mut columns = vec![col("id"), col("password")];
+        let mut rows = vec![
+            vec![cell(Some("1")), cell(Some("hunter2"))],
+            vec![cell(Some("2")), cell(None)],
+            vec![cell(Some("3"))],
+        ];
+        mask_result(&mut columns, &mut rows, &[false, true]);
+        assert!(!columns[0].masked && columns[1].masked);
+        assert_eq!(rows[0][0], cell(Some("1")));
+        assert_eq!(rows[0][1], DbCell::masked());
+        assert_eq!(rows[1][1], DbCell::masked(), "NULL is not told apart");
+        assert_eq!(
+            rows[2],
+            vec![DbCell::masked()],
+            "a short row is masked in full"
+        );
+        let json = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(
+            json,
+            json!([{"t":"str","v":"1","len":1,"trunc":false},{"t":"masked"}])
+        );
+        let json = serde_json::to_value(&columns).unwrap();
+        assert_eq!(
+            json,
+            json!([{"name":"id","type":"VARCHAR"},{"name":"password","type":"VARCHAR","masked":true}])
+        );
+        // A plan of the wrong length masks everything.
+        let mut columns = vec![col("id")];
+        let mut rows = vec![vec![cell(Some("1"))]];
+        mask_result(&mut columns, &mut rows, &[]);
+        assert!(columns[0].masked);
+        assert_eq!(rows[0][0], DbCell::masked());
     }
 
     #[test]
@@ -1294,6 +1829,7 @@ mod tests {
             profile_digest: reg.current_digest("prof-1").unwrap(),
             cwd: String::new(),
             key_id: None,
+            key_fingerprint: None,
             host_key: Some("SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into()),
             text_digest: sha256(b"DELETE FROM t"),
         };
@@ -1306,6 +1842,7 @@ mod tests {
         assert_eq!(p["expiresAt"], "2026-12-02T00:00:30.000Z");
         assert_eq!(p["nonce"].as_str().unwrap().len(), 43);
         assert!(p.get("keyId").is_none());
+        assert!(p.get("keyFingerprint").is_none());
         assert_eq!(
             p["hostKey"],
             "SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"

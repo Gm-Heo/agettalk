@@ -85,7 +85,7 @@ class _SecretPromptCardState extends State<SecretPromptCard> {
               padding: const EdgeInsets.only(bottom: Space.x2),
               child: _inputs.inputs[f.field]!.buildField(
                 key: ValueKey('secret-field-${f.field}'),
-                label: secretFieldLabel(f.field),
+                label: secretFieldLabel(f.field, prompt: f.prompt),
               ),
             ),
           const SizedBox(height: Space.x1),
@@ -110,9 +110,15 @@ class _SecretPromptCardState extends State<SecretPromptCard> {
   }
 }
 
-String secretFieldLabel(String field) => switch (field) {
+/// 입력 칸 이름. keyboard-interactive(L2) 칸은 서버의 질문 글을 "서버 질문:" 뒤에 붙여 보여 준다
+/// (원격 텍스트이므로 앱 문구와 구분한다).
+String secretFieldLabel(String field, {String? prompt}) => switch (field) {
   SecretFieldNames.sshPassword => 'SSH 비밀번호',
   SecretFieldNames.sshPassphrase => 'SSH 키 암호',
   SecretFieldNames.dbPassword => 'DB 비밀번호',
+  _ when SecretFieldNames.isKbd(field) =>
+    prompt == null || prompt.isEmpty || prompt == field
+        ? 'SSH 추가 인증'
+        : 'SSH 추가 인증 · 서버 질문: $prompt',
   _ => field,
 };

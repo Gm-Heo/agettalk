@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../protocol/name_rules.dart' show isForbiddenDisplayRune, isInvisibleFormatRune;
 import '../theme.dart';
 
 /// Bridge 가 폰에 보내기 전에 원격 텍스트에서 빼는 문자인지 (PROTOCOL §10.9, Rust
@@ -8,31 +9,37 @@ import '../theme.dart';
 /// C0/C1 제어 문자와 DEL, 모든 `Cf`(양방향 표시·embedding·override·isolate, zero-width
 /// space·joiner, word joiner, 보이지 않는 연산자, BOM, soft hyphen, interlinear annotation,
 /// tag 문자 등), U+034F(combining grapheme joiner), U+2028/2029. 짝 없는 surrogate 도 뺀다.
+///
+/// 이름 규칙의 금지 문자([isForbiddenDisplayRune])와 그 밖의 보이지 않는 서식 문자
+/// ([isInvisibleFormatRune])를 합친 것이다(목록은 `name_rules.dart` 한 곳).
 bool isHiddenRemoteChar(int r) {
   if (r == 0x0A || r == 0x09) return false;
-  if (r < 0x20 || (r >= 0x7F && r <= 0x9F)) return true;
-  return r == 0x00AD ||
-      r == 0x034F ||
-      (r >= 0x0600 && r <= 0x0605) ||
-      r == 0x061C ||
-      r == 0x06DD ||
-      r == 0x070F ||
-      (r >= 0x0890 && r <= 0x0891) ||
-      r == 0x08E2 ||
-      r == 0x180E ||
-      (r >= 0x200B && r <= 0x200F) ||
-      (r >= 0x2028 && r <= 0x202E) ||
-      (r >= 0x2060 && r <= 0x2064) ||
-      (r >= 0x2066 && r <= 0x206F) ||
-      r == 0xFEFF ||
-      (r >= 0xFFF9 && r <= 0xFFFB) ||
-      r == 0x110BD ||
-      r == 0x110CD ||
-      (r >= 0x13430 && r <= 0x1343F) ||
-      (r >= 0x1BCA0 && r <= 0x1BCA3) ||
-      (r >= 0x1D173 && r <= 0x1D17A) ||
-      (r >= 0xE0000 && r <= 0xE007F) ||
-      (r >= 0xD800 && r <= 0xDFFF);
+  return isForbiddenDisplayRune(r) || isInvisibleFormatRune(r);
+}
+
+/// [text] 안의 숨은 문자([isHiddenRemoteChar]) 수. 카드가 "숨은 문자 N개" 경고에 쓴다.
+int countHiddenChars(String text) {
+  var n = 0;
+  for (final r in text.runes) {
+    if (isHiddenRemoteChar(r)) n++;
+  }
+  return n;
+}
+
+/// 원격 표시 이름(에이전트 이름 등)을 한 줄로 그릴 글. 숨은 문자·줄바꿈·탭을 **지우지 않고**
+/// `⟨U+XXXX⟩` 로 보인다: 보이지 않는 글자 하나만 다른 두 이름이 화면에서 같게 보이지 않는다.
+/// 숨은 문자가 없으면 그대로다.
+String displayRemoteName(String name) {
+  if (!name.runes.any((r) => r == 0x0A || r == 0x09 || isHiddenRemoteChar(r))) return name;
+  final out = StringBuffer();
+  for (final r in name.runes) {
+    if (r == 0x0A || r == 0x09 || isHiddenRemoteChar(r)) {
+      out.write('⟨U+${r.toRadixString(16).toUpperCase().padLeft(4, '0')}⟩');
+    } else {
+      out.writeCharCode(r);
+    }
+  }
+  return out.toString();
 }
 
 /// CLI·원격 텍스트를 화면용으로 정리한다 (서버 정제에 대한 심층 방어). Bridge 와 같은 규칙으로
@@ -71,6 +78,36 @@ String revealHidden(String input) {
   }
   return out.toString();
 }
+
+/// 오른쪽에서 왼쪽으로 쓰는 강한(strong RTL) 문자인지: 히브리·아랍·시리아·타나·NKo·사마리아·
+/// 만다·아랍 확장·표현형과 SMP 의 RTL 블록. 서명 화면에서 이런 글자는 둘레 글자의 표시 순서를
+/// 바꿔 보이게 할 수 있으므로 ⟨U+XXXX⟩ 로 푼다([revealForSigning]).
+bool isStrongRtlChar(int r) =>
+    (r >= 0x0590 && r <= 0x08FF) ||
+    (r >= 0xFB1D && r <= 0xFDFF) ||
+    (r >= 0xFE70 && r <= 0xFEFF) ||
+    (r >= 0x10800 && r <= 0x10FFF) ||
+    (r >= 0x1E800 && r <= 0x1EFFF);
+
+/// 서명 확인 화면 규칙: [revealHidden] 에 더해 강한 RTL 문자([isStrongRtlChar])도 `⟨U+XXXX⟩` 로
+/// 보인다. 지우지 않으므로 화면 글자는 서명 바이트와 여전히 1:1 로 대응한다(표시 전용).
+String revealForSigning(String input) {
+  final out = StringBuffer();
+  for (final r in input.runes) {
+    if (r == 0x0A) {
+      out.write('↵\n');
+    } else if (r == 0x09 || isHiddenRemoteChar(r) || isStrongRtlChar(r)) {
+      out.write('⟨U+${r.toRadixString(16).toUpperCase().padLeft(4, '0')}⟩');
+    } else {
+      out.writeCharCode(r);
+    }
+  }
+  return out.toString();
+}
+
+/// 서버가 보낸 코드·짧은 원문을 문구에 끼울 때: 숨은 문자·줄바꿈을 빼고 [maxChars] 로 자른다.
+String serverToken(String raw, {int maxChars = 80}) =>
+    capDisplayLine(sanitizeSingleLine(raw), maxChars: maxChars);
 
 /// 화면에 그리는 한 줄의 최대 글자 수(UTF-16 단위). 넘으면 자르고 [lineCutMarker] 를 붙인다.
 const int maxDisplayLineChars = 4096;
@@ -203,14 +240,20 @@ class PlainRemoteText extends StatelessWidget {
 }
 
 /// 승인 화면용: [revealHidden] 규칙으로 숨은 문자를 `⟨U+XXXX⟩` 로 보여 준다. 지우거나 자르지
-/// 않으며 항상 줄바꿈한다.
+/// 않으며 항상 줄바꿈한다. [revealRtl] 이면 강한 RTL 문자도 풀어 보인다([revealForSigning]).
 class RevealedText extends StatelessWidget {
-  const RevealedText(this.text, {super.key, this.style});
+  const RevealedText(this.text, {super.key, this.style, this.revealRtl = false});
 
   final String text;
   final TextStyle? style;
+  final bool revealRtl;
 
   @override
-  Widget build(BuildContext context) =>
-      Text(revealHidden(text), style: style, softWrap: true);
+  Widget build(BuildContext context) => Text(
+    revealRtl ? revealForSigning(text) : revealHidden(text),
+    style: style,
+    softWrap: true,
+    // 풀어 쓴 글자는 모두 왼쪽에서 오른쪽으로 읽는다.
+    textDirection: revealRtl ? TextDirection.ltr : null,
+  );
 }

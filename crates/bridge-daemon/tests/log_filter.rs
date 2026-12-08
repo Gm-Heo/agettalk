@@ -83,10 +83,16 @@ async fn trace_level_never_logs_a_secret_submit_frame() {
 /// The production binary installs exactly this capped subscriber, once, at the daemon's level:
 /// no other subscriber (an uncapped `fmt().init()`, `set_global_default`, an env filter) is
 /// installed anywhere in `main`, so the cap above is what runs in production (S5-2 review #8).
+/// With `--log-dir` (B3), the same subscriber writes to the log file instead.
 #[test]
 fn the_production_binary_installs_the_capped_filter() {
     let main = include_str!("../src/main.rs");
-    assert_eq!(main.matches("bridge_daemon::logging::init()").count(), 1);
+    assert_eq!(main.matches("bridge_daemon::logging::init(").count(), 1);
+    assert_eq!(
+        main.matches("bridge_daemon::logging::init(log_dir.as_deref());")
+            .count(),
+        1
+    );
     for other in [
         "tracing_subscriber",
         "set_global_default",
@@ -100,12 +106,18 @@ fn the_production_binary_installs_the_capped_filter() {
         );
     }
     let src = include_str!("../src/logging.rs");
-    let init = &src[src.find("pub fn init()").expect("logging::init")..];
+    let init = &src[src.find("pub fn init(").expect("logging::init")..];
     let body = &init[..init.find("\n}").expect("end of init")];
-    assert!(
-        body.contains("subscriber(LEVEL, std::io::stdout).init();"),
+    // Standard output, the log file, and standard output again if the file can't be used: each
+    // through `subscriber`, and nothing else is installed.
+    assert_eq!(
+        body.matches("subscriber(LEVEL, std::io::stdout).init();")
+            .count(),
+        2,
         "init must use the capped subscriber: {body}"
     );
+    assert_eq!(body.matches("subscriber(LEVEL, file).init();").count(), 1);
+    assert_eq!(body.matches(".init()").count(), 3, "{body}");
     assert!(logging::LEVEL <= LevelFilter::INFO);
     assert_eq!(
         logging::CAPPED[..2],

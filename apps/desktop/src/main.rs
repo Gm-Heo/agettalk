@@ -1,7 +1,8 @@
 //! `agettalk-desktop`: the PC admin GUI (docs/design/admin-gui.md).
 //!
 //! It only attaches to a Bridge that is already running (section 5, option A). Closing the
-//! window only disconnects: the Bridge keeps running.
+//! window only disconnects: the Bridge keeps running. On Windows, with the notification-area
+//! icon, closing only hides the window; the icon's "Quit" ends this program (`tray`).
 //!
 //! Start-up, in order: the process token check, the data folder (never created), the Korean
 //! font, the one `StateLog` of this process, both workers, then the window.
@@ -9,11 +10,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod fonts;
 mod launch;
 mod model;
 #[cfg(test)]
 mod test_support;
+mod tray;
 mod ui;
 mod worker;
 
@@ -137,7 +140,8 @@ fn main() -> ExitCode {
     }
     let options = eframe::NativeOptions {
         viewport,
-        // The Korean font is loaded above. No other font is looked for.
+        // The Korean font is loaded above and JetBrains Mono is bundled. No other font is
+        // looked for.
         system_font_fallback: false,
         ..Default::default()
     };
@@ -148,9 +152,9 @@ fn main() -> ExitCode {
         "agettalk-desktop",
         options,
         Box::new(move |cc| {
-            if let Ok(defs) = fonts {
-                cc.egui_ctx.set_fonts(defs);
-            }
+            // The bundled fixed-width font always, with the Korean font when there is one.
+            let defs = fonts.unwrap_or_default();
+            cc.egui_ctx.set_fonts(fonts::with_mono(defs));
             ui::theme::apply(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
             let wake: worker::Wake = Arc::new(move || ctx.request_repaint());
@@ -170,15 +174,20 @@ fn main() -> ExitCode {
                 _ => None,
             };
             let workers = Workers::start(Arc::new(port), log.clone(), wake)?;
-            Ok(Box::new(app::DesktopApp::new(
-                Model::new(log),
-                workers,
-                launcher,
-                start_unavailable,
-                lang,
-                notes,
-                no_target,
-            )))
+            // On the UI thread, whose loop pumps the icon's messages (B2, Windows only).
+            let tray = tray::create(&cc.egui_ctx, lang);
+            Ok(Box::new(
+                app::DesktopApp::new(
+                    Model::new(log),
+                    workers,
+                    launcher,
+                    start_unavailable,
+                    lang,
+                    notes,
+                    no_target,
+                )
+                .with_tray(tray),
+            ))
         }),
     );
     match result {

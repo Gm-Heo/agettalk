@@ -737,6 +737,8 @@ fn network_and_permission_commands_parse() {
         lan_address: Some(LanAddress::new("192.168.0.10").unwrap()),
         service_port: 18443,
         pairing_port: 18444,
+        external_access: false,
+        external_host: None,
     };
     let form = changed_form(&saved, change);
     assert!(form.lan_access);
@@ -746,6 +748,53 @@ fn network_and_permission_commands_parse() {
         ("18443", "20444")
     );
     assert_eq!(form.server_name, "");
+    assert!(!form.external_access);
+
+    // Internet access (owner decision 2026-12-08): its own switch and host, always the words.
+    let internet = ok(&[
+        "network",
+        "set",
+        "--internet",
+        "on",
+        "--external-host",
+        "home.example.net",
+    ]);
+    let Cmd::Network(NetworkCmd::Set(change)) = &internet else {
+        panic!("{internet:?}");
+    };
+    assert_eq!(
+        change,
+        &NetworkChange {
+            internet: Some(true),
+            external_host: Some("home.example.net".to_owned()),
+            ..NetworkChange::default()
+        }
+    );
+    assert!(needs_console(&internet));
+    assert!(!needs_console(&ok(&[
+        "network",
+        "set",
+        "--internet",
+        "off"
+    ])));
+    let form = changed_form(&saved, change);
+    assert!(form.external_access && form.lan_access);
+    assert_eq!(form.external_host, "home.example.net");
+
+    // No elevated helper subcommands any more: only Windows' netsh.exe is ever elevated
+    // (`bridge_admin::firewall::apply_with_prompt`), so this program never runs as one.
+    for bad in [
+        &["firewall-apply"][..],
+        &["firewall-apply", "18443", "18444"],
+        &["firewall-remove"],
+        &["firewall-apply", "18443", "18443"],
+        &["firewall-apply", "80", "18444"],
+        &["firewall-apply", "18443", "18444", "C:\\x.exe"],
+        &["firewall-remove", "now"],
+    ] {
+        let argv: Vec<String> = bad.iter().map(|s| (*s).to_owned()).collect();
+        assert!(crate::args::parse(&argv).is_err(), "{bad:?}");
+    }
 
     let id = "0b7f1c2a-3d4e-4f50-8a6b-7c8d9e0f1a2b";
     let grant = ok(&["device", "permission", id, "room.create", "on"]);
@@ -765,6 +814,16 @@ fn network_and_permission_commands_parse() {
         &["network", "set", "--lan"],
         &["network", "set", "--lan", "yes"],
         &["network", "set", "--lan", "on", "--lan", "off"],
+        &["network", "set", "--internet", "yes"],
+        &["network", "set", "--internet", "on", "--internet", "on"],
+        &[
+            "network",
+            "set",
+            "--external-host",
+            "a",
+            "--external-host",
+            "b",
+        ],
         &["network", "set", "--address", "a", "--address", "b"],
         &["network", "set", "--name", "x", "--default-name"],
         &["network", "set", "--default-name", "--name", "x"],
@@ -872,4 +931,626 @@ fn the_note_is_checked_again_and_marked_around_the_send() {
     ] {
         assert_eq!(note_step(&unclear), NoteStep::Keep, "{unclear:?}");
     }
+}
+
+/// S5b: `exec-profile` parses what the daemon registers, with its rules, and takes the
+/// confirmation of a review only as a pair (`--confirm` and `--review`).
+#[test]
+fn exec_profile_commands_parse() {
+    use crate::args::ExecProfileCmd;
+    use crate::run::needs_console;
+    let id = format!("exec-{}", "1".repeat(32));
+    let digest = format!("sha256:{}", "e".repeat(64));
+    let ok = |w: &[&str]| parse(&argv(w)).unwrap().cmd;
+    let err = |w: &[&str]| parse(&argv(w)).unwrap_err();
+    let okv = |v: &[String]| parse(v).unwrap().cmd;
+    let base = [
+        "exec-profile",
+        "create",
+        "--name",
+        "도우미",
+        "--path",
+        r"C:\Tools\ai.exe",
+        "--cwd",
+        r"C:\Work",
+    ];
+    let with = |extra: &[&str]| -> Vec<String> {
+        base.iter().chain(extra).map(|w| (*w).to_owned()).collect()
+    };
+    let Cmd::ExecProfile(ExecProfileCmd::Create { spec, confirm }) = ok(&base) else {
+        panic!("create");
+    };
+    assert!(confirm.is_none() && !spec.shell && spec.resume_args.is_none());
+    assert_eq!(spec.approval.interaction_ttl_sec, 300);
+    assert!(spec.approval.sign_allow);
+    assert_eq!(
+        (spec.pty_default.rows, spec.pty_default.cols),
+        (40, 100),
+        "ROWSxCOLS"
+    );
+    // Not a command that needs the console from the start: its word comes when it is asked for.
+    assert!(!needs_console(&ok(&base)));
+    assert!(!needs_console(&ok(&["exec-profile", "list"])));
+    assert!(needs_console(&ok(&["exec-profile", "disable", &id])));
+
+    let full = okv(&with(&[
+        "--shell",
+        "--arg",
+        "-x",
+        "--arg",
+        "--flag",
+        "--resume-arg",
+        "--continue",
+        "--cwd",
+        r"C:\Other",
+        "--env",
+        "MODE=a=b",
+        "--env-pass",
+        "TOKEN",
+        "--sign-allow",
+        "off",
+        "--detectors",
+        "off",
+        "--ttl",
+        "600",
+        "--ready",
+        "first-output",
+        "--pty",
+        "30x120",
+    ]));
+    let Cmd::ExecProfile(ExecProfileCmd::Create { spec, .. }) = full else {
+        panic!("create");
+    };
+    assert!(spec.shell);
+    let args: Vec<&str> = spec.args.as_slice().iter().map(|a| a.as_str()).collect();
+    assert_eq!(
+        args,
+        ["-x", "--flag"],
+        "a value that looks like an option is a value"
+    );
+    assert_eq!(spec.resume_args.unwrap().as_slice().len(), 1);
+    assert_eq!(spec.cwd_choices.as_slice().len(), 2, "in the order given");
+    assert_eq!(spec.env_set.as_slice()[0].value.as_str(), "a=b");
+    assert_eq!(spec.env_pass.as_slice()[0].as_str(), "TOKEN");
+    assert!(!spec.approval.sign_allow);
+    assert_eq!(
+        spec.approval.detectors,
+        bridge_admin::proto::ExecDetectors::Off
+    );
+    assert_eq!(spec.approval.interaction_ttl_sec, 600);
+    assert_eq!(
+        spec.readiness,
+        bridge_admin::proto::ExecReadiness::FirstOutput
+    );
+    assert_eq!((spec.pty_default.rows, spec.pty_default.cols), (30, 120));
+
+    // An interpreter with its entry file as the first argument.
+    let py = ok(&[
+        "exec-profile",
+        "create",
+        "--name",
+        "x",
+        "--path",
+        r"C:\Python\python.exe",
+        "--cwd",
+        r"C:\W",
+        "--entry",
+        r"C:\App\main.py",
+        "--arg",
+        r"C:\App\main.py",
+    ]);
+    let Cmd::ExecProfile(ExecProfileCmd::Create { spec, .. }) = py else {
+        panic!("create");
+    };
+    assert_eq!(spec.entry_files.as_slice().len(), 1);
+
+    // The daemon's rules, before anything is sent.
+    for bad in [
+        &["--ttl", "29"][..],
+        &["--ttl", "x"],
+        &["--pty", "9x100"],
+        &["--pty", "40"],
+        &["--pty", "40x201"],
+        &["--env", "NOEQ"],
+        &["--env", "PATH=x"],
+        &["--env", "NODE_OPTIONS=x"],
+        &["--env-pass", "LD_PRELOAD"],
+        &["--detectors", "full"],
+        &["--ready", "now"],
+        &["--sign-allow", "yes"],
+        &["--entry", r"C:\App\main.py"],
+        &["--unknown", "1"],
+        &["--name", "again"],
+        &["--arg"],
+    ] {
+        assert!(parse(&with(bad)).is_err(), "{bad:?}");
+    }
+    assert!(err(&["exec-profile", "create", "--name", "x", "--cwd", r"C:\W"]).contains("--path"));
+    assert!(
+        err(&[
+            "exec-profile",
+            "create",
+            "--name",
+            "x",
+            "--path",
+            r"C:\T\a.exe"
+        ])
+        .contains("--cwd")
+    );
+    for path in [r"C:\T\a.cmd", r"C:\T\a", "a.exe", r"C:\T\a.exe\..\b.exe"] {
+        let w = [
+            "exec-profile",
+            "create",
+            "--name",
+            "x",
+            "--path",
+            path,
+            "--cwd",
+            r"C:\W",
+        ];
+        assert!(parse(&argv(&w)).is_err(), "{path}");
+    }
+
+    // The confirmation: both or neither; the digest in its form.
+    for half in [
+        &["--confirm", "셸 실행"][..],
+        &["--review", digest.as_str()],
+    ] {
+        assert!(parse(&with(half)).is_err(), "{half:?}");
+    }
+    assert!(parse(&with(&["--confirm", "셸 실행", "--review", "sha256:abc"])).is_err());
+    let Cmd::ExecProfile(ExecProfileCmd::Create { confirm, .. }) = okv(&with(&[
+        "--confirm",
+        "셸 실행",
+        "--review",
+        digest.as_str(),
+    ])) else {
+        panic!("create");
+    };
+    let confirm = confirm.expect("both given");
+    assert_eq!(confirm.word.as_str(), "셸 실행");
+    assert_eq!(confirm.review.as_str(), digest);
+
+    // update, reapprove, disable take the profile ID in full.
+    let mut update: Vec<&str> = vec!["exec-profile", "update", &id];
+    update.extend_from_slice(&base[2..]);
+    let Cmd::ExecProfile(ExecProfileCmd::Update { id: got, .. }) = ok(&update) else {
+        panic!("update");
+    };
+    assert_eq!(got.as_str(), id);
+    assert!(parse(&argv(&["exec-profile", "update", "exec-1", "--name", "x"])).is_err());
+    let Cmd::ExecProfile(ExecProfileCmd::Reapprove { confirm, .. }) = ok(&[
+        "exec-profile",
+        "reapprove",
+        &id,
+        "--confirm",
+        "재승인",
+        "--review",
+        &digest,
+    ]) else {
+        panic!("reapprove");
+    };
+    assert!(confirm.is_some());
+    assert!(matches!(
+        ok(&["exec-profile", "reapprove", &id]),
+        Cmd::ExecProfile(ExecProfileCmd::Reapprove { confirm: None, .. })
+    ));
+    assert!(
+        parse(&argv(&[
+            "exec-profile",
+            "reapprove",
+            &id,
+            "--confirm",
+            "재승인"
+        ]))
+        .is_err()
+    );
+    assert!(parse(&argv(&["exec-profile", "reapprove", &id, "--path", "x"])).is_err());
+    assert!(matches!(
+        ok(&["exec-profile", "disable", &id]),
+        Cmd::ExecProfile(ExecProfileCmd::Disable(_))
+    ));
+    assert!(parse(&argv(&["exec-profile", "disable", "exec-1"])).is_err());
+    assert!(parse(&argv(&["exec-profile", "enable", &id])).is_err());
+    assert!(parse(&argv(&["exec-profile"])).is_err());
+}
+
+/// The review is printed as a table with its digest, and from a script it says how to confirm it.
+#[test]
+fn a_review_is_printed_with_how_to_confirm_it() {
+    use crate::config_run::{rerun_hint, review_report};
+    use bridge_admin::proto::{
+        Bounded, ConfirmText, DisplayName, EnvName, EnvValue, ExecApproval, ExecArg, ExecClass,
+        ExecDetectors, ExecEnvVar, ExecLooseningCode, ExecPath, ExecProfileId, ExecProfileReview,
+        ExecPty, ExecReadiness, ExecReviewAction, SafeU64, Sha256Hex,
+    };
+    let sha = |c: char| Sha256Hex::new(format!("sha256:{}", c.to_string().repeat(64))).unwrap();
+    let review = ExecProfileReview {
+        action: ExecReviewAction::Update,
+        profile_id: Some(ExecProfileId::new(format!("exec-{}", "1".repeat(32))).unwrap()),
+        name: DisplayName::new("도우미").unwrap(),
+        class: ExecClass::Cli,
+        partial_check: false,
+        requested_path: ExecPath::new(r"C:\Tools\ai.exe").unwrap(),
+        canonical_path: ExecPath::new(r"C:\Real\ai.exe").unwrap(),
+        file_sha256: sha('b'),
+        file_size: SafeU64::new(77).unwrap(),
+        old_canonical_path: Some(ExecPath::new(r"C:\Old\ai.exe").unwrap()),
+        old_file_sha256: Some(sha('a')),
+        cwd_choices: Bounded::new(vec![ExecPath::new(r"C:\Work").unwrap()]).unwrap(),
+        entry_files: Bounded::new(vec![]).unwrap(),
+        loosenings: Bounded::new(vec![
+            ExecLooseningCode::FileChanged,
+            ExecLooseningCode::PathChanged,
+        ])
+        .unwrap(),
+        args: Bounded::new(vec![
+            ExecArg::new("--model").unwrap(),
+            ExecArg::new("fast mode").unwrap(),
+        ])
+        .unwrap(),
+        resume_args: Some(Bounded::new(vec![ExecArg::new("--resume").unwrap()]).unwrap()),
+        env_set: Bounded::new(vec![ExecEnvVar {
+            name: EnvName::new("LANG_MODE").unwrap(),
+            value: EnvValue::new("ko").unwrap(),
+        }])
+        .unwrap(),
+        env_pass: Bounded::new(vec![EnvName::new("API_KEY").unwrap()]).unwrap(),
+        approval: ExecApproval {
+            sign_allow: false,
+            detectors: ExecDetectors::Off,
+            interaction_ttl_sec: 123,
+        },
+        readiness: ExecReadiness::FirstOutput,
+        pty_default: ExecPty {
+            rows: 33,
+            cols: 111,
+        },
+        truncated: false,
+        reapproval_reasons: Bounded::new(vec![]).unwrap(),
+        word: ConfirmText::new("재승인").unwrap(),
+        review: sha('c'),
+    };
+    let table = review_report(&review, false).join("\n");
+    for needed in [
+        sha('a').as_str(),
+        sha('b').as_str(),
+        sha('c').as_str(),
+        r"C:\Old\ai.exe",
+        r"C:\Real\ai.exe",
+        "77 바이트",
+        "바뀌는 항목 2개",
+        // Everything that the confirmation word says was read is in the table.
+        "\"--model\" \"fast mode\"",
+        "\"--resume\"",
+        "LANG_MODE=ko",
+        "API_KEY",
+        "허용 답 서명 불필요 · 감지기 끔 · 승인 요청 유효 123초",
+        "첫 출력이 나오면",
+        "33행 × 111열",
+        bridge_admin::proto::EXEC_ACCESS_LABEL,
+    ] {
+        assert!(table.contains(needed), "{needed}: {table}");
+    }
+    assert!(!table.contains("내용이 바뀌었습니다. 다시 확인하세요"));
+    assert!(
+        review_report(&review, true)
+            .join("\n")
+            .contains("내용이 바뀌었습니다. 다시 확인하세요")
+    );
+    let hint = rerun_hint(&review).join("\n");
+    assert!(
+        hint.contains(&format!(
+            "--confirm \"재승인\" --review {}",
+            sha('c').as_str()
+        )),
+        "{hint}"
+    );
+    // The help names every sub-command and both ways to confirm.
+    let help = crate::config_args::USAGE;
+    for needed in [
+        "exec-profile list",
+        "exec-profile create",
+        "exec-profile update",
+        "exec-profile reapprove",
+        "exec-profile disable",
+        "exec-profile labels",
+        "--confirm",
+        "--review",
+        "4 KiB",
+    ] {
+        assert!(help.contains(needed), "{needed}");
+    }
+    for word in ["restricted", "workspace", "제한 모드", "격리됨", "샌드박스"] {
+        assert!(!help.to_lowercase().contains(word), "{word}");
+    }
+}
+
+/// `exec-profile labels`: one `--label` per folder in order, each checked like the daemon does;
+/// trailing empty ones are not sent; no `--label` clears them all. No console from the start.
+#[test]
+fn exec_profile_labels_parse() {
+    use crate::args::ExecProfileCmd;
+    use crate::run::needs_console;
+    let id = format!("exec-{}", "1".repeat(32));
+    let labels = |w: &[&str]| -> Vec<String> {
+        let mut all = vec!["exec-profile", "labels", &id];
+        all.extend_from_slice(w);
+        match parse(&argv(&all)).unwrap().cmd {
+            Cmd::ExecProfile(ExecProfileCmd::Labels { id: got, labels }) => {
+                assert_eq!(got.as_str(), id);
+                labels
+                    .as_slice()
+                    .iter()
+                    .map(|l| l.as_str().to_owned())
+                    .collect()
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        labels(&["--label", "회사 일", "--label", "", "--label", "개인"]),
+        ["회사 일", "", "개인"]
+    );
+    assert_eq!(labels(&["--label", "회사", "--label", ""]), ["회사"]);
+    assert!(labels(&[]).is_empty(), "clears them all");
+    let all = parse(&argv(&["exec-profile", "labels", &id])).unwrap().cmd;
+    assert!(!needs_console(&all));
+    for bad in ["a/b", r"a\b", "C:", "a\nb", "a\u{202E}b", &"가".repeat(22)] {
+        let e = parse(&argv(&["exec-profile", "labels", &id, "--label", bad])).unwrap_err();
+        assert!(e.contains("폴더 1 이름을 쓸 수 없습니다"), "{bad:?}: {e}");
+    }
+    let mut many = vec!["exec-profile".to_owned(), "labels".to_owned(), id.clone()];
+    for i in 0..17 {
+        many.extend(["--label".to_owned(), format!("x{i}")]);
+    }
+    assert!(parse(&many).unwrap_err().contains("16"));
+    // One label on two folders: refused before anything is sent; empty ones may repeat.
+    let e = parse(&argv(&[
+        "exec-profile",
+        "labels",
+        &id,
+        "--label",
+        "앱",
+        "--label",
+        "",
+        "--label",
+        "앱",
+    ]))
+    .unwrap_err();
+    assert!(e.contains("폴더 3 이름이 폴더 1과 같습니다"), "{e}");
+    assert_eq!(
+        labels(&["--label", "", "--label", "", "--label", "x"]),
+        ["", "", "x"]
+    );
+    // Look-alikes of a path are allowed as typed.
+    assert_eq!(
+        labels(&["--label", "a／b", "--label", ".."]),
+        ["a／b", ".."]
+    );
+    assert!(parse(&argv(&["exec-profile", "labels", &id, "--name", "x"])).is_err());
+    assert!(parse(&argv(&["exec-profile", "labels", &id, "--label"])).is_err());
+    assert!(parse(&argv(&["exec-profile", "labels", "exec-1"])).is_err());
+}
+
+/// J2-J4, B5, H4, L4: the activity, ending the CLIs, a history clear, the retention periods
+/// and a key replacement parse; every change but `retention set` needs the console from the
+/// start (a shorter period asks for it once the saved periods are read).
+#[test]
+fn activity_and_housekeeping_commands_parse() {
+    use crate::args::RetentionChange;
+    use crate::run::needs_console;
+    let ok = |w: &[&str]| parse(&argv(w)).unwrap().cmd;
+    let bad = |w: &[&str]| parse(&argv(w)).is_err();
+    assert_eq!(ok(&["activity"]), Cmd::Activity);
+    assert!(!needs_console(&ok(&["activity"])));
+    assert_eq!(ok(&["cli", "end-all"]), Cmd::CliEndAll);
+    assert!(needs_console(&Cmd::CliEndAll));
+    let room = format!("room-{}", "1".repeat(32));
+    assert!(matches!(
+        ok(&["room", "history-clear", &room]),
+        Cmd::HistoryClear(id) if id.as_str() == room
+    ));
+    assert!(needs_console(&ok(&["room", "history-clear", &room])));
+    assert_eq!(ok(&["retention"]), Cmd::Retention(None));
+    assert_eq!(
+        ok(&["retention", "set", "--history", "30", "--audit", "default"]),
+        Cmd::Retention(Some(RetentionChange {
+            history: Some(Some(30)),
+            audit: Some(None),
+        }))
+    );
+    assert!(!needs_console(&ok(&["retention", "set", "--audit", "90"])));
+    let key = format!("key-{}", "f".repeat(32));
+    assert!(matches!(
+        ok(&["key", "replace", &key, "D:/keys/new"]),
+        Cmd::KeyReplace { ref id, ref path } if id.as_str() == key && path == "D:/keys/new"
+    ));
+    assert!(needs_console(&ok(&["key", "replace", &key, "D:/keys/new"])));
+    for words in [
+        &["cli"][..],
+        &["cli", "stop"],
+        &["room", "history-clear"],
+        &["room", "history-clear", "nope"],
+        &["retention", "set"],
+        &["retention", "set", "--history"],
+        &["retention", "set", "--history", "x"],
+        &["retention", "set", "--history", "1", "--history", "2"],
+        &["retention", "set", "--other", "1"],
+        &["key", "replace", "nope", "D:/k"],
+    ] {
+        assert!(bad(words), "{words:?}");
+    }
+}
+
+/// SEC-KEY-03: the server key commands parse; preparing, the switch and the CA reset ask on the
+/// console, showing and renewing don't.
+#[test]
+fn server_key_commands_parse() {
+    use crate::args::ServerKeyCmd;
+    use crate::run::needs_console;
+    let ok = |w: &[&str]| parse(&argv(w)).unwrap().cmd;
+    for (words, cmd, console) in [
+        (&["server-key"][..], ServerKeyCmd::Show, false),
+        (&["server-key", "show"][..], ServerKeyCmd::Show, false),
+        (
+            &["server-key", "cert-renew"][..],
+            ServerKeyCmd::CertRenew,
+            false,
+        ),
+        (&["server-key", "prepare"][..], ServerKeyCmd::Prepare, true),
+        (&["server-key", "cancel"][..], ServerKeyCmd::Cancel, false),
+        (
+            &["server-key", "activate"][..],
+            ServerKeyCmd::Activate,
+            true,
+        ),
+        (&["ca-reset"][..], ServerKeyCmd::CaReset, true),
+    ] {
+        let parsed = ok(words);
+        assert_eq!(parsed, Cmd::ServerKey(cmd), "{words:?}");
+        assert_eq!(needs_console(&parsed), console, "{words:?}");
+    }
+    for words in [
+        &["server-key", "rotate"][..],
+        &["server-key", "activate", "sha256:x"][..],
+        &["ca-reset", "now"][..],
+    ] {
+        assert!(parse(&argv(words)).is_err(), "{words:?}");
+    }
+}
+
+/// L8, L5: the pattern and backup commands parse, ask for the console from the start, and never
+/// take the passphrase from the command line.
+#[test]
+fn sensitive_and_backup_commands_parse() {
+    use crate::args::BackupCmd;
+    use crate::run::needs_console;
+    let ok = |w: &[&str]| parse(&argv(w)).unwrap().cmd;
+    let bad = |w: &[&str]| parse(&argv(w)).is_err();
+    let prof = format!("prof-{}", "a".repeat(32));
+    match ok(&["profile", "sensitive", "set", &prof, "password", "Token*"]) {
+        Cmd::ProfileSensitive { id, patterns } => {
+            assert_eq!(id.as_str(), prof);
+            assert_eq!(patterns, ["password", "Token*"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        ok(&["profile", "sensitive", "set", &prof, "--none"]),
+        Cmd::ProfileSensitive { patterns, .. } if patterns.is_empty()
+    ));
+    assert!(needs_console(&ok(&[
+        "profile",
+        "sensitive",
+        "set",
+        &prof,
+        "x"
+    ])));
+    for (word, cmd) in [
+        ("create", BackupCmd::Create),
+        ("verify", BackupCmd::Verify),
+        ("restore", BackupCmd::Restore),
+    ] {
+        let parsed = ok(&["backup", word, "--file", ABS_KEY]);
+        assert_eq!(
+            parsed,
+            Cmd::Backup {
+                cmd,
+                file: ABS_KEY.to_owned()
+            }
+        );
+        assert!(needs_console(&parsed), "{word}");
+    }
+    for words in [
+        &["profile", "sensitive"][..],
+        &["profile", "sensitive", "set", "nope", "x"],
+        &["profile", "sensitive", "set", &prof],
+        &["profile", "sensitive", "set", &prof, "x", "--none"],
+        &["backup"],
+        &["backup", "create"],
+        &["backup", "create", ABS_KEY],
+        &["backup", "export", "--file", ABS_KEY],
+        // The passphrase is never an argument, a flag or an environment variable.
+        &[
+            "backup",
+            "create",
+            "--file",
+            ABS_KEY,
+            "--passphrase",
+            "correct horse battery",
+        ],
+        &["backup", "restore", "--file", ABS_KEY, "--yes"],
+    ] {
+        assert!(bad(words), "{words:?}");
+    }
+}
+
+/// A console that can hide what is typed.
+struct Secret {
+    terminal: bool,
+    secrets: VecDeque<&'static str>,
+    out: Vec<String>,
+    echoed_reads: usize,
+}
+
+impl Console for Secret {
+    fn stdin_is_terminal(&self) -> bool {
+        self.terminal
+    }
+    fn stdout_is_terminal(&self) -> bool {
+        self.terminal
+    }
+    fn print(&mut self, line: &str) {
+        self.out.push(line.to_owned());
+    }
+    fn read_line(&mut self, _prompt: &str) -> Option<Zeroizing<String>> {
+        self.echoed_reads += 1;
+        None
+    }
+    fn read_secret(&mut self, _prompt: &str) -> Option<Zeroizing<String>> {
+        self.secrets
+            .pop_front()
+            .map(|s| Zeroizing::new(s.to_owned()))
+    }
+}
+
+#[test]
+fn the_passphrase_is_read_masked_checked_and_never_printed() {
+    use crate::console::read_passphrase;
+    let mut c = Secret {
+        terminal: true,
+        secrets: ["correct horse battery", "short", ""].into(),
+        out: Vec::new(),
+        echoed_reads: 0,
+    };
+    let p = read_passphrase(&mut c, "암호:").unwrap();
+    assert_eq!(p.as_str(), "correct horse battery");
+    // Too short: refused, and the refusal doesn't print it.
+    assert_eq!(read_passphrase(&mut c, "암호:").unwrap_err(), Code::NotRun);
+    // End of input.
+    assert_eq!(read_passphrase(&mut c, "암호:").unwrap_err(), Code::NotRun);
+    assert_eq!(read_passphrase(&mut c, "암호:").unwrap_err(), Code::NotRun);
+    assert_eq!(c.echoed_reads, 0, "never read with an echo");
+    assert!(!c.out.join("\n").contains("correct horse") && !c.out.join("\n").contains("short"));
+    // Not at a terminal: nothing is read.
+    let mut piped = Secret {
+        terminal: false,
+        secrets: ["correct horse battery"].into(),
+        out: Vec::new(),
+        echoed_reads: 0,
+    };
+    assert_eq!(
+        read_passphrase(&mut piped, "암호:").unwrap_err(),
+        Code::Usage
+    );
+    assert_eq!(piped.secrets.len(), 1);
+    // A console that can't hide input reads no secret (the default), and never falls back to
+    // an echoed line.
+    let mut plain = Fake::new(true, &["correct horse battery"]);
+    assert_eq!(
+        read_passphrase(&mut plain, "암호:").unwrap_err(),
+        Code::NotRun
+    );
+    assert_eq!(plain.reads, 0);
 }

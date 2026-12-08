@@ -29,7 +29,7 @@
 //! (detached, `nohup`, ignored signals). A command whose result is lost is `unknown` and is
 //! never retried.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,7 +52,7 @@ use bridge_remote::follow::{
 };
 use bridge_remote::hostkey::HostKeyStore;
 use bridge_remote::secret::EncryptedKey;
-use bridge_remote::ssh::{Connector, SshSession};
+use bridge_remote::ssh::{Connector, KbdStep, SshSession};
 use bridge_remote::target::SshTarget;
 use bridge_rooms::RoomError;
 use bridge_rooms::acl::RoomPermission;
@@ -62,7 +62,7 @@ use bridge_rooms::command::{CancelOutcome, CommandBook, CommandState, Outcome, S
 use bridge_rooms::lifecycle::{
     EndReason, RemoteSession, SessionEvent, SessionLimits, SessionState, Tick, Transition,
 };
-use bridge_rooms::profile::DbDialect;
+use bridge_rooms::profile::{ConnectionProfile, DbDialect};
 use bridge_rooms::query::{self, DbQuery, SshQuery};
 use bridge_rooms::room::{AuthMethod, RoomKind, RoomTarget};
 use bridge_rooms::route::{self, Classification, PlainAction, Routed};
@@ -165,7 +165,40 @@ pub(crate) trait Backend: Send + Sync {
     /// Registered and not revoked, as the registry says now.
     fn device_active(&self, device_id: &str) -> bool;
     fn emergency_locked(&self) -> bool;
+    /// The name the owner gave a paired device (AI rooms show the lease holder by name).
+    fn device_name(&self, _device_id: &str) -> Option<String> {
+        None
+    }
+    /// Registered, not revoked, and holding device permission `permission` now (the registry,
+    /// read for each event: AI room events need `room.read`, S7 review). Default: no (fail
+    /// closed).
+    fn device_has(&self, _device_id: &str, _permission: &str) -> bool {
+        false
+    }
+    /// An AI room's identity check found `reasons` (S6b): mark the execution profile
+    /// `needs_reapproval` (in memory at once), save it with an `execIdentityMismatch` entry, and end
+    /// the profile's other sessions.
+    fn exec_mismatch(
+        &self,
+        _profile_id: String,
+        _room_id: String,
+        _reasons: Vec<bridge_rooms::exec_profile::ReapprovalReason>,
+    ) -> BoxFut<()> {
+        Box::pin(async {})
+    }
+    /// The AI talk group's store (participants, root folder, icons; `bridge.rs` over the store).
+    /// Default `None`: the group is not wired and `ai.group.v1` is not announced (fail closed).
+    fn talk_store(&self) -> Option<Arc<dyn crate::rooms::talk::TalkStore>> {
+        None
+    }
 }
+
+/// AI rooms on the service WebSocket (slice S6b). A child module: it uses the outbox, the limits
+/// and the backend of [`Live`].
+pub(crate) mod ai_log;
+pub(crate) mod ai_rooms;
+#[cfg(test)]
+mod ai_tests;
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -215,6 +248,19 @@ fn raw_event(kind: &str, crid: Option<&str>, payload: Value) -> ServerEvent {
 /// `error {code, message}`. The message is a static description, never remote text.
 pub(crate) fn error(code: &str, crid: Option<&str>) -> ServerEvent {
     raw_event("error", crid, json!({"code": code, "message": code}))
+}
+
+/// `error` with the database's error number (`mysql:<n>`, `sqlstate:<5>`, `ora:<n>`) in
+/// `detail`: a code only, never the server's message (PROTOCOL §10.6).
+fn error_detail(code: &str, detail: Option<&str>, crid: Option<&str>) -> ServerEvent {
+    match detail {
+        Some(d) => raw_event(
+            "error",
+            crid,
+            json!({"code": code, "message": code, "detail": d}),
+        ),
+        None => error(code, crid),
+    }
 }
 
 fn room_error(e: RoomError, crid: Option<&str>) -> ServerEvent {
@@ -330,6 +376,14 @@ struct OutboxState {
     /// What a device missed while it had no WebSocket (or one that closed): handed to its next
     /// WebSocket when it registers.
     device_gaps: HashMap<String, Vec<Gap>>,
+    /// Per WebSocket: the AI history events (`sequence` from, to) it did not take (S7). It is
+    /// told `sync.gap` before its next AI event, or by the ticker, and catches up with
+    /// `sync.request`.
+    ai_gaps: HashMap<u64, (u64, u64)>,
+    /// Per WebSocket: rooms whose `history.unavailable` (no `sequence`, so no `sync.gap`) it did
+    /// not take. Sent again like a gap (S7 review); `room.state.historyUnavailable` and
+    /// `sync.complete.historyUnavailable` carry the same state.
+    ai_unavailable: HashMap<u64, BTreeSet<String>>,
 }
 
 impl OutboxState {
@@ -468,6 +522,13 @@ impl Drop for OutboxGuard {
                 // What it missed and could not be told goes to the device's next WebSocket.
                 for gap in g.socket_gaps.remove(&self.id).unwrap_or_default() {
                     g.lost(&self.device, None, gap);
+                }
+                g.ai_gaps.remove(&self.id);
+                g.ai_unavailable.remove(&self.id);
+                // In the same step as the count, so a quick reconnect can't be overtaken.
+                // Order: outbox, then the AI rooms (never the other way).
+                if empty && let Some(ai) = live.ai.get() {
+                    ai.device_disconnected(&self.device);
                 }
                 empty
             };
@@ -653,6 +714,113 @@ impl Outbox {
         };
         for (d, id, s) in todo {
             flush_now(&self.inner, &d, id, &s);
+        }
+    }
+
+    /// An AI room event (S7): never waits. One with a `sequence` that a WebSocket does not take
+    /// (its queue is full, or it still owes a `sync.gap`) is added to that WebSocket's gap.
+    fn try_send_ai(&self, device: &str, ev: &ServerEvent) {
+        for (id, s) in self.senders(device) {
+            if self.flush_ai_gap(id, &s) && s.try_send(ev.clone()).is_ok() {
+                continue;
+            }
+            let mut g = self.lock();
+            if let Some(seq) = ev.sequence {
+                let e = g.ai_gaps.entry(id).or_insert((seq, seq));
+                e.0 = e.0.min(seq);
+                e.1 = e.1.max(seq);
+            } else if ev.kind == "history.unavailable"
+                && let Some(room) = ev.room_id.clone()
+            {
+                // Not covered by a `sync.gap`: kept to be sent again (one per room).
+                g.ai_unavailable.entry(id).or_default().insert(room);
+            }
+            drop(g);
+            tracing::warn!(device = %device, kind = %ev.kind, "AI room event dropped: websocket queue full");
+        }
+    }
+
+    /// Every WebSocket is told `sync.gap{from, to}` (events committed that were sent to nobody:
+    /// a commit whose sequencer is gone, S7 review). Then the gaps go out where they fit.
+    fn ai_gap_all(&self, from: u64, to: u64) {
+        {
+            let mut g = self.lock();
+            let ids: Vec<u64> = g.sockets.values().flatten().map(|(id, _)| *id).collect();
+            for id in ids {
+                let e = g.ai_gaps.entry(id).or_insert((from, to));
+                e.0 = e.0.min(from);
+                e.1 = e.1.max(to);
+            }
+        }
+        self.flush_ai_gaps();
+    }
+
+    /// `room`'s input is unlocked again: a `history.unavailable` still owed for it is stale.
+    fn ai_unavailable_clear(&self, room: &str) {
+        let mut g = self.lock();
+        g.ai_unavailable.retain(|_, set| {
+            set.remove(room);
+            !set.is_empty()
+        });
+    }
+
+    /// Send `id`'s AI gap and its `history.unavailable`s not taken, if it has any. `false`:
+    /// something is still owed.
+    fn flush_ai_gap(&self, id: u64, s: &mpsc::Sender<ServerEvent>) -> bool {
+        let (gap, rooms) = {
+            let g = self.lock();
+            (
+                g.ai_gaps.get(&id).copied(),
+                g.ai_unavailable.get(&id).cloned().unwrap_or_default(),
+            )
+        };
+        if let Some(gap) = gap {
+            let p = json!({"v": wire::EVENT_VERSION, "fromSequence": gap.0, "toSequence": gap.1});
+            if s.try_send(raw_event("sync.gap", None, p)).is_err() {
+                return false;
+            }
+            let mut g = self.lock();
+            // Grown meanwhile: the larger one is told again (twice is harmless, never less).
+            if g.ai_gaps.get(&id) != Some(&gap) {
+                return false;
+            }
+            g.ai_gaps.remove(&id);
+        }
+        for room in rooms {
+            let p = json!({
+                "v": wire::EVENT_VERSION,
+                "roomId": room,
+                "code": "history.unavailable",
+            });
+            let mut ev = raw_event("history.unavailable", None, p);
+            ev.room_id = Some(room.clone());
+            if s.try_send(ev).is_err() {
+                return false;
+            }
+            let mut g = self.lock();
+            if let Some(set) = g.ai_unavailable.get_mut(&id) {
+                set.remove(&room);
+                if set.is_empty() {
+                    g.ai_unavailable.remove(&id);
+                }
+            }
+        }
+        true
+    }
+
+    /// AI gaps owed to a WebSocket that nothing else was sent to since.
+    fn flush_ai_gaps(&self) {
+        let todo: Vec<(u64, mpsc::Sender<ServerEvent>)> = {
+            let g = self.lock();
+            g.sockets
+                .values()
+                .flatten()
+                .filter(|(id, _)| g.ai_gaps.contains_key(id) || g.ai_unavailable.contains_key(id))
+                .map(|(id, s)| (*id, s.clone()))
+                .collect()
+        };
+        for (id, s) in todo {
+            self.flush_ai_gap(id, &s);
         }
     }
 }
@@ -941,7 +1109,12 @@ enum ChallengeUse {
     /// `ssh.connect` / `db.connect`. `request_id` is the id bound in the challenge.
     Connect { request_id: String },
     /// A direct command. The text is kept in memory only, to run it after the approval.
-    Command { request_id: String, text: String },
+    /// `export`: a `db.export` (L7): its result is not masked.
+    Command {
+        request_id: String,
+        text: String,
+        export: bool,
+    },
 }
 
 /// The secrets of one connection attempt. Values only inside [`SecretSubmit`] (`Zeroizing`).
@@ -1097,6 +1270,41 @@ fn prune_uses(st: &mut RoomsState, room: &str) {
     }
 }
 
+/// Secret fields of keyboard-interactive rounds: round `r` (0-based, counting every
+/// `secret.request` of the attempt) uses `KBD_FIELDS[r]`, one per prompt. Unique across
+/// rounds, because the phone never answers a field twice in one attempt (PROTOCOL §10.8).
+const KBD_FIELDS: [[&str; 4]; MAX_SECRET_REQUESTS] = [
+    ["kbd-1-1", "kbd-1-2", "kbd-1-3", "kbd-1-4"],
+    ["kbd-2-1", "kbd-2-2", "kbd-2-3", "kbd-2-4"],
+    ["kbd-3-1", "kbd-3-2", "kbd-3-3", "kbd-3-4"],
+    ["kbd-4-1", "kbd-4-2", "kbd-4-3", "kbd-4-4"],
+];
+/// `secret.request`s per connection attempt (the phone takes no more).
+const MAX_SECRET_REQUESTS: usize = 4;
+/// Longest prompt text sent (the phone takes 256 bytes).
+const MAX_KBD_PROMPT_TEXT: usize = 256;
+
+/// A keyboard-interactive prompt as the phone shows it: remote text without escapes or
+/// controls, on one line, at most [`MAX_KBD_PROMPT_TEXT`] bytes (cut at a character). An empty
+/// one becomes the field name.
+fn kbd_prompt_text(prompt: &str, field: &str) -> String {
+    let one_line: String = clean_line(prompt)
+        .chars()
+        .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
+        .collect();
+    let t = one_line.trim();
+    let mut end = t.len().min(MAX_KBD_PROMPT_TEXT);
+    while !t.is_char_boundary(end) {
+        end -= 1;
+    }
+    let t = t[..end].trim_end();
+    if t.is_empty() {
+        field.to_owned()
+    } else {
+        t.to_owned()
+    }
+}
+
 /// Built under the mutex at `room.connect`, used by the connect task.
 struct ConnectPlan {
     ssh: Option<(SshTarget, AuthMethod, Option<EncryptedKey>)>,
@@ -1108,6 +1316,76 @@ enum DbPlan {
     My(DbTarget),
     Pg(PgTarget),
     Ora(OraTarget),
+}
+
+/// How a direct command ended: `command.state` and its result audit entry. Counts and codes
+/// only, never text, output or rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunEnd {
+    outcome: Outcome,
+    exit: Option<i32>,
+    /// DB: rows sent to the phone (after the caps).
+    rows: Option<u64>,
+    /// DB: rows the driver reported as changed.
+    affected: Option<u64>,
+    /// A coarse error class: a wire code (`remote.failed`, `db.error`...) or a signal name.
+    error: Option<&'static str>,
+    /// DB: the server's error number ([`RemoteError::db_detail`]).
+    detail: Option<String>,
+}
+
+impl RunEnd {
+    fn of(outcome: Outcome, exit: Option<i32>) -> Self {
+        Self {
+            outcome,
+            exit,
+            rows: None,
+            affected: None,
+            error: None,
+            detail: None,
+        }
+    }
+
+    fn failed(error: &'static str, detail: Option<String>) -> Self {
+        Self {
+            error: Some(error),
+            detail,
+            ..Self::of(Outcome::Failed, None)
+        }
+    }
+
+    /// The result audit entry's tail (design §3.9: exit code, row count, error code).
+    fn audit_detail(&self) -> String {
+        let outcome = match self.outcome {
+            Outcome::Completed => "completed",
+            Outcome::Failed => "failed",
+            Outcome::Cancelled => "cancelled",
+            Outcome::Unknown => "unknown",
+        };
+        let mut s = format!("outcome={outcome}");
+        if let Some(x) = self.exit {
+            s.push_str(&format!(" exit={x}"));
+        }
+        if let Some(n) = self.rows {
+            s.push_str(&format!(" rows={n}"));
+        }
+        if let Some(n) = self.affected {
+            s.push_str(&format!(" affected={n}"));
+        }
+        if let Some(e) = self.error {
+            s.push_str(&format!(" error={e}"));
+        }
+        if let Some(d) = &self.detail {
+            s.push_str(&format!(" detail={d}"));
+        }
+        s
+    }
+}
+
+/// The error of a DB statement the server refused (`Failed{code}`), as the adapter reports it
+/// for plain queries.
+fn db_failure(e: RemoteError) -> RunEnd {
+    RunEnd::failed(e.code(), e.db_detail())
 }
 
 /// Why a connect step stopped: `Some(code)` is reported to the phone; `None` = stopped from
@@ -1129,6 +1407,8 @@ pub struct Live {
     clock: Mutex<Arc<dyn Clock>>,
     /// Best-effort audit writes in flight ([`MAX_AUDIT_TASKS`]).
     audit_tasks: Arc<std::sync::atomic::AtomicUsize>,
+    /// The AI rooms (S6b), once the bridge enabled them ([`Live::enable_ai`]).
+    pub(crate) ai: OnceLock<Arc<ai_rooms::AiLive>>,
     /// Test hook: every audit write fails.
     #[cfg(feature = "test-hooks")]
     pub(crate) fail_audits: std::sync::atomic::AtomicBool,
@@ -1154,6 +1434,7 @@ impl Live {
             limiter: Mutex::new(Limiter::default()),
             clock: Mutex::new(Arc::new(SystemClock)),
             audit_tasks: Default::default(),
+            ai: OnceLock::new(),
             #[cfg(feature = "test-hooks")]
             fail_audits: Default::default(),
             #[cfg(feature = "test-hooks")]
@@ -1195,10 +1476,13 @@ impl Live {
         let id = self.outbox.next.fetch_add(1, Ordering::Relaxed);
         {
             let mut g = self.outbox.lock();
-            g.sockets
-                .entry(device.to_owned())
-                .or_default()
-                .push((id, tx));
+            let list = g.sockets.entry(device.to_owned()).or_default();
+            let first = list.is_empty();
+            list.push((id, tx));
+            // The AI rooms count connections per device (lease, design §4.3).
+            if first && let Some(ai) = self.ai.get() {
+                ai.device_connected(device);
+            }
             // What the device missed with no WebSocket is reported on this one first.
             if let Some(missed) = g.device_gaps.remove(device) {
                 g.socket_gaps.insert(id, missed);
@@ -1282,6 +1566,7 @@ impl Live {
                             state: CommandState::Expired.as_str(),
                             exit_code: None,
                             error: Some(RoomError::ApprovalExpired.code()),
+                            error_detail: None,
                         },
                         Some(room),
                         None,
@@ -1331,6 +1616,13 @@ impl Live {
         }
         // Gaps owed to a WebSocket that nothing else was sent to since.
         self.outbox.flush_pending();
+        self.outbox.flush_ai_gaps();
+        // AI rooms deleted since (also on the PC): their process ends, they leave the table.
+        if let Some(ai) = self.ai.get() {
+            ai.reconcile(self);
+            // The Bridge's lock and the rooms' flag agree again, whatever raced (bridge.rs).
+            ai.rooms.sync_emergency(|| self.backend.emergency_locked());
+        }
     }
 
     /// The device's last WebSocket is gone: its connected sessions wait for `room.attach`.
@@ -1355,12 +1647,17 @@ impl Live {
         let Some(g) = self.rooms.lock() else {
             return error(RoomError::Internal.code(), Some(crid));
         };
-        let rooms: Vec<Value> = g
+        let mut rooms: Vec<Value> = g
             .rooms
             .iter()
             .filter(|(_, (_, acl))| acl.allows(&rec.device_id, RoomPermission::View))
             .filter_map(|(id, _)| room_state(&g, id).and_then(|s| s.to_payload().ok()))
             .collect();
+        drop(g);
+        // AI rooms (S6b), after the rooms mutex is released.
+        if let Some(ai) = self.ai.get() {
+            rooms.extend(ai.list(self, &rec.device_id));
+        }
         raw_event("room.list.result", Some(crid), json!({"rooms": rooms}))
     }
 
@@ -1384,6 +1681,14 @@ impl Live {
             return Some(error(RoomError::RateLimited.code(), c));
         }
         let payload = frame.take_payload();
+        // `room.create` naming an execution profile is an AI room (PROTOCOL §11.1): its own
+        // strict payload `{profileId, name, cwdIndex?}` (no `strict`).
+        if frame.kind == "room.create"
+            && let Some(ai) = self.ai.get()
+            && self.is_exec_profile(&payload)
+        {
+            return Some(ai.create(self, rec, raw, payload, envelope_room, crid));
+        }
         let cmd = match wire::parse_room_command(raw, &frame.kind, payload) {
             Ok(Some(cmd)) => cmd,
             Ok(None) => return Some(error("proto.unknown_type", c)),
@@ -1423,13 +1728,37 @@ impl Live {
             RoomCommand::SessionKeepalive(r) => self.keepalive(device, &r.room_id, crid),
             RoomCommand::SecretSubmit(s) => self.secret_submit(device, s, crid),
             RoomCommand::InputSubmit(i) => self.input(device, i, crid),
-            RoomCommand::ApprovalSign(a) => self.approval_sign(device, a, crid),
+            // An `ai.approve` challenge (S9) is the AI rooms'; the others are SSH/DB rooms'.
+            RoomCommand::ApprovalSign(a) => match self.ai.get() {
+                Some(ai) if ai.owns_challenge(&a.challenge_id) => {
+                    Some(ai.approval_sign(self, rec, a, crid))
+                }
+                // A `delegation.approve` challenge (P3e2) is the orchestrator's.
+                Some(ai) if ai.owns_delegation_challenge(&a.challenge_id) => {
+                    Some(ai.delegation_sign(self, rec, a, crid))
+                }
+                // A `schedule.approve` challenge (P4c) is the scheduler's.
+                Some(ai) if ai.owns_schedule_challenge(&a.challenge_id) => {
+                    Some(ai.schedule_sign(self, rec, a, crid))
+                }
+                _ => self.approval_sign(device, a, crid),
+            },
             RoomCommand::CommandCancel(r) => {
                 self.cancel(device, &r.room_id, r.request_id.as_deref(), crid)
             }
             RoomCommand::ApprovalKeyEnroll(e) => self.enroll(device, e, crid),
             RoomCommand::ProfileList => Some(self.profile_list(rec, crid)),
         }
+    }
+
+    /// The payload's `profileId` is an execution profile (any state: its own errors follow).
+    fn is_exec_profile(&self, payload: &Value) -> bool {
+        let Some(id) = payload.get("profileId").and_then(Value::as_str) else {
+            return false;
+        };
+        self.rooms
+            .lock()
+            .is_some_and(|g| g.exec.registry().get(id).is_some())
     }
 
     // ------------------------------------------------------------ rooms
@@ -1498,17 +1827,44 @@ impl Live {
     /// audit entry in the same commit, and the answer `room.deleted` once it is on disk.
     fn room_delete(self: &Arc<Self>, device: &str, room: &str, crid: &str) -> Option<ServerEvent> {
         let c = Some(crid);
-        {
+        let ai_room = {
             let mut g = self.rooms.lock()?;
             // Unknown room and someone else's room look the same.
             let mine = g
                 .rooms
                 .get(room)
                 .is_some_and(|(r, _)| r.creator_device_id() == device);
-            if !mine {
+            // A lane is not a room the phone knows (T70): never deleted from a phone.
+            let mine_ai = g
+                .ai_rooms
+                .get(room)
+                .is_some_and(|e| e.creator() == device && e.record.group_id.is_none());
+            // The AI talk group: its creator deletes it, its lanes with it (design §1.1).
+            let group_lanes: Option<Vec<String>> = g
+                .ai_group()
+                .filter(|e| e.record.room_id == room && e.creator() == device)
+                .map(|_| {
+                    g.lanes()
+                        .filter(|e| e.record.group_id.as_deref() == Some(room))
+                        .map(|e| e.record.room_id.clone())
+                        .collect()
+                });
+            if !mine && !mine_ai && group_lanes.is_none() {
                 return Some(room_error(RoomError::PermDenied, c));
             }
             g.stop_sessions(super::SessionScope::Room(room));
+            let mut ends: Vec<String> = group_lanes.unwrap_or_default();
+            if mine_ai {
+                ends.push(room.to_owned());
+            }
+            ends
+        };
+        // An AI room's process ends now (closing is always safe); the room leaves the table once
+        // its record is gone (`AiLive::reconcile`). A group's lanes end the same way.
+        if let Some(ai) = self.ai.get() {
+            for r in &ai_room {
+                ai.stop_for_delete(r);
+            }
         }
         let (live, device, room, crid) = (
             self.clone(),
@@ -1525,11 +1881,16 @@ impl Live {
                 Ok(ChangeDone {
                     outcome: ChangeOutcome::RoomDeleted(id),
                     ..
-                }) => raw_event(
-                    "room.deleted",
-                    Some(&crid),
-                    json!({"v": wire::EVENT_VERSION, "roomId": id}),
-                ),
+                }) => {
+                    if let Some(ai) = live.ai.get() {
+                        ai.reconcile(&live);
+                    }
+                    raw_event(
+                        "room.deleted",
+                        Some(&crid),
+                        json!({"v": wire::EVENT_VERSION, "roomId": id}),
+                    )
+                }
                 Ok(_) => error(RoomError::Internal.code(), Some(&crid)),
                 // Gone meanwhile, or no longer this device's.
                 Err(ChangeError::NotFound) => error(RoomError::PermDenied.code(), Some(&crid)),
@@ -1665,12 +2026,15 @@ impl Live {
             Ok(p) => p,
             Err(e) => return Some(room_error(e, c)),
         };
+        // Keyboard-interactive asks nothing up front: its prompts come from the server, after
+        // the connect approval (one `secret.request` per round, [`KBD_FIELDS`]).
         let fields: Vec<&'static str> = plan
             .ssh
             .iter()
-            .map(|(_, m, _)| match m {
-                AuthMethod::Key => "sshPassphrase",
-                _ => "sshPassword",
+            .filter_map(|(_, m, _)| match m {
+                AuthMethod::Key => Some("sshPassphrase"),
+                AuthMethod::Password => Some("sshPassword"),
+                AuthMethod::KeyboardInteractive => None,
             })
             .chain(plan.db.iter().map(|_| "dbPassword"))
             .collect();
@@ -1829,11 +2193,15 @@ impl Live {
         async move {
             let (room, sid, device) = (room.as_str(), sid.as_str(), device.as_str());
             let ConnectPlan { ssh, db, crid } = plan;
-            let (ssh_target, ssh_key) = match ssh {
-                Some((t, AuthMethod::Key, k)) => (Some(t), k),
-                Some((t, _, _)) => (Some(t), None),
-                None => (None, None),
+            let (ssh_target, ssh_key, kbd) = match ssh {
+                Some((t, AuthMethod::Key, k)) => (Some(t), k, false),
+                Some((t, AuthMethod::KeyboardInteractive, _)) => (Some(t), None, true),
+                Some((t, AuthMethod::Password, _)) => (Some(t), None, false),
+                None => (None, None, false),
             };
+            // With keyboard-interactive the only field asked up front is a DB password (a DB room
+            // through a keyboard-interactive tunnel): it took one of the phone's requests.
+            let asked_before = db.is_some();
             // 1. The server's identity, before anything secret exists.
             let mut ssh_conn = None;
             if let Some(target) = &ssh_target {
@@ -1874,7 +2242,7 @@ impl Live {
                 s.life.apply(Transition::HostkeyTrusted)?;
                 s.host_key = host_key.clone();
                 let request_id = new_id("conn-").ok_or(RoomError::Internal)?;
-                let binding = binding(st, room, "", None, Some(&request_id))?;
+                let binding = binding(st, room, "", None, Some(&request_id), false)?;
                 let issued = st.challenges.issue(binding.clone(), "", &st.profiles)?;
                 let s = st.sessions.get_mut(room).ok_or(RoomError::Closed)?;
                 s.uses.insert(
@@ -1901,6 +2269,17 @@ impl Live {
             let mut ssh_session = None;
             if let Some(c) = ssh_conn {
                 let r = match ssh_key {
+                    _ if kbd => {
+                        self.clone()
+                            .keyboard_interactive(
+                                room.to_owned(),
+                                sid.to_owned(),
+                                device.to_owned(),
+                                c,
+                                asked_before,
+                            )
+                            .await?
+                    }
                     Some(key) => {
                         let Some(mut s) = take_secret(&mut secrets, "sshPassphrase") else {
                             return Err(Some(RoomError::Invalid.code()));
@@ -2016,6 +2395,120 @@ impl Live {
         }
     }
 
+    /// SSH keyboard-interactive (OTP and the like, request §2 item 4): every prompt round of the
+    /// server goes to the owner device as one `secret.request` whose fields are [`KBD_FIELDS`]
+    /// and whose `prompt`s are the server's text (cleaned, at most [`MAX_KBD_PROMPT_TEXT`]
+    /// bytes). The answers come back as `secret.submit` like any secret: never logged, never
+    /// stored, wiped by the adapter before it answers. `Err(None)`: the session was stopped
+    /// meanwhile. A round with more prompts than the phone takes, or more rounds than
+    /// [`MAX_SECRET_REQUESTS`], is refused (`proto.not_implemented` / `auth.remote_failed`).
+    /// `asked_before`: a `secret.request` (a DB password) already went out for this attempt.
+    #[allow(clippy::manual_async_fn)]
+    fn keyboard_interactive(
+        self: Arc<Self>,
+        room: String,
+        sid: String,
+        device: String,
+        c: bridge_remote::ssh::SshConnection,
+        asked_before: bool,
+    ) -> impl Future<Output = StepResult<Result<SshSession, RemoteError>>> + Send {
+        async move {
+            let mut asked = usize::from(asked_before);
+            let mut step = c.start_keyboard_interactive().await;
+            loop {
+                let (pending, prompts) = match step {
+                    Ok(KbdStep::Authenticated(s)) => return Ok(Ok(*s)),
+                    Err(e) => return Ok(Err(e)),
+                    Ok(KbdStep::Prompts { pending, prompts }) => (pending, prompts),
+                };
+                // An information round without prompts is answered at once (RFC 4256 §3.4).
+                if prompts.is_empty() {
+                    step = pending.respond(&mut []).await;
+                    continue;
+                }
+                if prompts.len() > KBD_FIELDS[0].len() {
+                    pending.give_up().await;
+                    return Err(Some(RoomError::NotImplemented.code()));
+                }
+                if asked >= MAX_SECRET_REQUESTS {
+                    pending.give_up().await;
+                    return Ok(Err(RemoteError::AuthFailed));
+                }
+                let fields = &KBD_FIELDS[asked][..prompts.len()];
+                asked += 1;
+                let Some((rx, ev)) = self.ask_secrets(&room, &sid, &device, fields, &prompts)
+                else {
+                    pending.give_up().await;
+                    return Err(None);
+                };
+                self.outbox.send(&device, ev).await;
+                let mut got = match rx.await {
+                    Ok(v) => v,
+                    Err(_) => {
+                        pending.give_up().await;
+                        return Err(None);
+                    }
+                };
+                let mut answers = Vec::with_capacity(fields.len());
+                for f in fields {
+                    match take_secret(&mut got, f) {
+                        Some(s) => answers.push(s.value),
+                        None => {
+                            pending.give_up().await;
+                            return Err(Some(RoomError::Invalid.code()));
+                        }
+                    }
+                }
+                drop(got);
+                step = pending.respond(&mut answers).await;
+            }
+        }
+    }
+
+    /// Open a new secret attempt for the server's prompts of one keyboard-interactive round and
+    /// send its `secret.request` to the owner device. `None`: the session is gone.
+    fn ask_secrets(
+        &self,
+        room: &str,
+        sid: &str,
+        device: &str,
+        fields: &[&'static str],
+        prompts: &[bridge_remote::ssh::KbdPrompt],
+    ) -> Option<(oneshot::Receiver<Vec<SecretSubmit>>, ServerEvent)> {
+        let (tx, rx) = oneshot::channel();
+        let ev = with_session!(self, room, sid, |st| -> Option<ServerEvent> {
+            let s = st.sessions.get_mut(room)?;
+            let id = new_id("att-")?;
+            s.attempt = Some(Attempt {
+                id: id.clone(),
+                device: device.to_owned(),
+                fields: fields.to_vec(),
+                got: Vec::new(),
+                done: false,
+            });
+            s.secrets_tx = Some(tx);
+            event(
+                &SecretRequest {
+                    v: wire::EVENT_VERSION,
+                    room_id: room.to_owned(),
+                    attempt_id: id,
+                    fields: fields
+                        .iter()
+                        .zip(prompts)
+                        .map(|(f, p)| SecretField {
+                            field: (*f).to_owned(),
+                            prompt: kbd_prompt_text(&p.prompt, f),
+                            echo: p.echo,
+                        })
+                        .collect(),
+                },
+                Some(room),
+                None,
+            )
+        })??;
+        Some((rx, ev))
+    }
+
     /// An authentication error: wrong credentials count against the secret-attempt limit.
     fn auth_error(&self, device: &str, room: &str, e: RemoteError) -> Option<&'static str> {
         if e == RemoteError::AuthFailed {
@@ -2080,8 +2573,15 @@ impl Live {
         if a.got.len() == a.fields.len() {
             a.done = true;
             let secrets = std::mem::take(&mut a.got);
-            if let Err(e) = sess.life.apply(Transition::SecretReceived) {
-                return Some(room_error(e, c));
+            // A later keyboard-interactive round comes while already `authenticating`.
+            match sess.life.state() {
+                SessionState::AwaitingSecret => {
+                    if let Err(e) = sess.life.apply(Transition::SecretReceived) {
+                        return Some(room_error(e, c));
+                    }
+                }
+                SessionState::Authenticating => {}
+                _ => return Some(room_error(RoomError::Closed, c)),
             }
             match sess.secrets_tx.take() {
                 Some(tx) => {
@@ -2113,7 +2613,7 @@ impl Live {
     ) -> Option<ServerEvent> {
         let c = Some(crid);
         let mut out: Vec<ServerEvent> = Vec::new();
-        let mut run: Option<(String, String, String, String)> = None;
+        let mut run: Option<(String, String, String, String, bool)> = None;
         // What this challenge is for, to end it if the signature is refused.
         let target: Option<(String, Option<String>)> = {
             let g = self.rooms.lock()?;
@@ -2129,6 +2629,11 @@ impl Live {
         };
         // Revocation is re-checked here too, not only at enrollment (read before the mutex).
         let active = self.backend.device_active(device);
+        // L7: the export permission too (the PC may have taken it back since the challenge).
+        let may_export = self
+            .backend
+            .device_has(device, bridge_rooms::sensitive::DB_EXPORT_PERMISSION);
+        let mut export_use = false;
         let result = {
             let mut g = self.rooms.lock()?;
             let st = &mut *g;
@@ -2147,18 +2652,28 @@ impl Live {
                 Some(room) => {
                     let (text, request_id) = match &st.sessions[&room].uses[&a.challenge_id] {
                         ChallengeUse::Connect { request_id } => (None, request_id.clone()),
-                        ChallengeUse::Command { request_id, text } => {
+                        ChallengeUse::Command {
+                            request_id,
+                            text,
+                            export,
+                        } => {
+                            export_use = *export;
                             (Some(text.clone()), request_id.clone())
                         }
                     };
                     let command_request = text.as_deref().map(|_| request_id.as_str());
-                    let current = binding(
-                        st,
-                        &room,
-                        text.as_deref().unwrap_or(""),
-                        command_request,
-                        Some(&request_id),
-                    );
+                    let current = if export_use && !may_export {
+                        Err(RoomError::PermDenied)
+                    } else {
+                        binding(
+                            st,
+                            &room,
+                            text.as_deref().unwrap_or(""),
+                            command_request,
+                            Some(&request_id),
+                            export_use,
+                        )
+                    };
                     match current {
                         Err(e) => Err(e),
                         Ok(current) => {
@@ -2182,6 +2697,28 @@ impl Live {
                                         match text {
                                             None => {
                                                 s.life.apply(Transition::ConnectApproved)?;
+                                                // Keyboard-interactive only: nothing to ask
+                                                // before the server's own prompts.
+                                                if s.connect_fields.is_empty() {
+                                                    s.life.apply(Transition::SecretReceived)?;
+                                                    let tx = s
+                                                        .secrets_tx
+                                                        .take()
+                                                        .ok_or(RoomError::Closed)?;
+                                                    let _ = tx.send(Vec::new());
+                                                    out.extend(event(
+                                                        &ConnectionState {
+                                                            v: wire::EVENT_VERSION,
+                                                            room_id: room.clone(),
+                                                            session_id: s.session_id().to_owned(),
+                                                            generation: s.life.generation(),
+                                                            state: s.life.state().as_str(),
+                                                        },
+                                                        Some(&room),
+                                                        c,
+                                                    ));
+                                                    return Ok(());
+                                                }
                                                 let id =
                                                     new_id("att-").ok_or(RoomError::Internal)?;
                                                 let fields = s.connect_fields.clone();
@@ -2221,6 +2758,7 @@ impl Live {
                                                     s.session_id().to_owned(),
                                                     request_id.clone(),
                                                     text,
+                                                    export_use,
                                                 ));
                                             }
                                         }
@@ -2234,7 +2772,7 @@ impl Live {
         };
         match result {
             Ok(()) => {
-                if let Some((room, sid, rid, text)) = run {
+                if let Some((room, sid, rid, text, export)) = run {
                     tokio::spawn(self.clone().run_command(
                         room,
                         sid,
@@ -2242,6 +2780,7 @@ impl Live {
                         device.to_owned(),
                         text,
                         true,
+                        export,
                         crid.to_owned(),
                     ));
                     return None;
@@ -2286,6 +2825,7 @@ impl Live {
                             state: CommandState::Rejected.as_str(),
                             exit_code: None,
                             error: None,
+                            error_detail: None,
                         },
                         Some(room),
                         Some(crid),
@@ -2383,6 +2923,17 @@ impl Live {
             InputMode::Query => RoomPermission::Query,
             InputMode::Direct => RoomPermission::Exec,
         };
+        // L7: an export (unmasked result) needs the device permission `db.export`, which no
+        // device has by default, a DB room, and a signed `db.export` approval every time (even
+        // for an allow-listed statement). Read before the mutex, checked again at approval.
+        let export = i.export;
+        if export
+            && !self
+                .backend
+                .device_has(device, bridge_rooms::sensitive::DB_EXPORT_PERMISSION)
+        {
+            return Some(room_error(RoomError::PermDenied, c));
+        }
         let mut out: Vec<ServerEvent> = Vec::new();
         let mut spawn_cmd: Option<(String, String, String)> = None;
         let mut spawn_query: Option<(String, PlainAction)> = None;
@@ -2410,6 +2961,9 @@ impl Live {
             if let Err(e) = s.life.observe(device, SessionEvent::InputSubmit) {
                 return Some(room_error(e, c));
             }
+            if export && s.kind != RoomKind::Db {
+                return Some(room_error(RoomError::Invalid, c));
+            }
             let policy = policy.with_posix_verified(s.posix);
             let routed = route::route_in(s.kind, policy, s.cwd.as_deref(), i.mode, &i.text);
             match routed {
@@ -2426,6 +2980,10 @@ impl Live {
                     );
                 }
                 Ok(Routed::Query(action)) => {
+                    // Only a direct statement is exported.
+                    if export {
+                        return Some(room_error(RoomError::Invalid, c));
+                    }
                     spawn_query = Some((s.session_id().to_owned(), action));
                 }
                 Ok(Routed::Direct { command, class }) => {
@@ -2441,6 +2999,7 @@ impl Live {
                                     state: state.as_str(),
                                     exit_code: None,
                                     error: None,
+                                    error_detail: None,
                                 },
                                 Some(&room),
                                 c,
@@ -2450,19 +3009,19 @@ impl Live {
                     };
                     let sid = s.session_id().to_owned();
                     match class {
-                        Classification::AutoReadOnly => {
+                        Classification::AutoReadOnly if !export => {
                             if let Err(e) = s.book.auto_authorize(&rid) {
                                 return Some(room_error(e, c));
                             }
                             spawn_cmd = Some((sid, rid.clone(), command));
                         }
-                        Classification::NeedsApproval { .. } => {
+                        Classification::AutoReadOnly | Classification::NeedsApproval { .. } => {
                             if s.uses.len() >= MAX_USES {
                                 let _ = s.book.reject(&rid);
                                 return Some(room_error(RoomError::RateLimited, c));
                             }
-                            let issued =
-                                binding(st, &room, &command, Some(&rid), None).and_then(|b| {
+                            let issued = binding(st, &room, &command, Some(&rid), None, export)
+                                .and_then(|b| {
                                     st.challenges
                                         .issue(b.clone(), &command, &st.profiles)
                                         .map(|i| (b, i))
@@ -2493,6 +3052,7 @@ impl Live {
                                 ChallengeUse::Command {
                                     request_id: rid.clone(),
                                     text: command,
+                                    export,
                                 },
                             );
                         }
@@ -2502,7 +3062,11 @@ impl Live {
                             v: wire::EVENT_VERSION,
                             room_id: room.clone(),
                             request_id: rid,
-                            policy: class.exec_policy().as_str(),
+                            policy: if export {
+                                bridge_rooms::command::ExecPolicy::ApprovalRequired.as_str()
+                            } else {
+                                class.exec_policy().as_str()
+                            },
                         },
                         Some(&room),
                         c,
@@ -2518,6 +3082,7 @@ impl Live {
                 rid,
                 device.to_owned(),
                 text,
+                false,
                 false,
                 crid.to_owned(),
             ));
@@ -2594,6 +3159,7 @@ impl Live {
                 request_id: rid,
                 exit_code: None,
                 error: None,
+                error_detail: None,
             },
             Some(room),
             c,
@@ -2611,6 +3177,7 @@ impl Live {
         state: &'static str,
         exit_code: Option<i32>,
         err: Option<&'static str>,
+        detail: Option<String>,
         crid: &str,
     ) {
         let ev = event(
@@ -2621,6 +3188,7 @@ impl Live {
                 state,
                 exit_code,
                 error: err,
+                error_detail: detail,
             },
             Some(room),
             Some(crid),
@@ -2641,11 +3209,13 @@ impl Live {
         device: String,
         text: String,
         approved: bool,
+        export: bool,
         crid: String,
     ) {
         let kind =
             with_session!(self, &room, &sid, |st| st.sessions[&room].kind).unwrap_or(RoomKind::Ssh);
         let challenge_kind = match kind {
+            RoomKind::Db if export => ChallengeKind::DbExport,
             RoomKind::Db => ChallengeKind::DbQuery,
             _ => ChallengeKind::SshExec,
         };
@@ -2685,16 +3255,17 @@ impl Live {
         };
         let audit_written = self.backend.audit(note).await.is_ok();
         let locked = self.backend.emergency_locked();
-        let started = with_session!(self, &room, &sid, |st| -> Result<Arc<Conn>, RoomError> {
+        let started = with_session!(self, &room, &sid, |st| -> Result<
+            (Arc<Conn>, Mask),
+            RoomError,
+        > {
             if locked {
                 return Err(RoomError::Closed);
             }
-            let policy = st
-                .rooms
-                .get(&room)
-                .ok_or(RoomError::NotFound)?
-                .0
-                .policy(&st.profiles)?;
+            let r = &st.rooms.get(&room).ok_or(RoomError::NotFound)?.0;
+            let policy = r.policy(&st.profiles)?;
+            // L8: the profile as it is now (its patterns may have changed since the approval).
+            let mask = Mask::command(r.profile(&st.profiles)?, &text, export);
             let s = st.sessions.get_mut(&room).ok_or(RoomError::Closed)?;
             let policy = policy.with_posix_verified(s.posix);
             if approved {
@@ -2710,20 +3281,47 @@ impl Live {
                     audit_written,
                 )?;
             }
-            s.conn.clone().ok_or(RoomError::Closed)
+            Ok((s.conn.clone().ok_or(RoomError::Closed)?, mask))
         });
-        let conn = match started {
+        let (conn, mask) = match started {
             Some(Ok(c)) => c,
             Some(Err(e)) => {
                 let state =
                     with_session!(self, &room, &sid, |st| st.sessions[&room].book.state(&rid))
                         .flatten()
                         .map_or("rejected", CommandState::as_str);
-                self.send_state(&device, &room, &rid, state, None, Some(e.code()), &crid)
-                    .await;
+                self.audit(
+                    AuditEvent::RemoteCommand,
+                    &device,
+                    format!(
+                        "room={room} session={sid} request={rid} kind={} phase=result outcome=not_run state={state} error={}",
+                        challenge_kind.as_str(),
+                        e.code()
+                    ),
+                );
+                self.send_state(
+                    &device,
+                    &room,
+                    &rid,
+                    state,
+                    None,
+                    Some(e.code()),
+                    None,
+                    &crid,
+                )
+                .await;
                 return;
             }
             None => {
+                self.audit(
+                    AuditEvent::RemoteCommand,
+                    &device,
+                    format!(
+                        "room={room} session={sid} request={rid} kind={} phase=result outcome=not_run state=cancelled error={}",
+                        challenge_kind.as_str(),
+                        RoomError::Closed.code()
+                    ),
+                );
                 self.send_state(
                     &device,
                     &room,
@@ -2731,6 +3329,7 @@ impl Live {
                     "cancelled",
                     None,
                     Some(RoomError::Closed.code()),
+                    None,
                     &crid,
                 )
                 .await;
@@ -2744,10 +3343,11 @@ impl Live {
             CommandState::Executing.as_str(),
             None,
             None,
+            None,
             &crid,
         )
         .await;
-        let (outcome, exit) = match &*conn {
+        let end = match &*conn {
             Conn::Ssh(_) => {
                 self.clone()
                     .exec_ssh(
@@ -2764,7 +3364,7 @@ impl Live {
             Conn::My { db, .. } => {
                 let g = db.lock().await;
                 match g.as_ref() {
-                    None => (Outcome::Unknown, None),
+                    None => RunEnd::of(Outcome::Unknown, None),
                     // Stopped before the statement could start: it is never sent.
                     Some(d)
                         if !self.set_running(
@@ -2774,19 +3374,19 @@ impl Live {
                             RunCancel::Db(d.cancel_handle()),
                         ) =>
                     {
-                        (Outcome::Cancelled, None)
+                        RunEnd::of(Outcome::Cancelled, None)
                     }
                     Some(d) => {
                         let r = boxed::my_exec(d, DbRequest::Direct(&text)).await;
                         drop(g);
-                        self.send_my(&device, &room, &rid, r, &crid).await
+                        self.send_my(&device, &room, &rid, r, &mask, &crid).await
                     }
                 }
             }
             Conn::Pg { db, .. } => {
                 let g = db.lock().await;
                 match g.as_ref() {
-                    None => (Outcome::Unknown, None),
+                    None => RunEnd::of(Outcome::Unknown, None),
                     Some(d)
                         if !self.set_running(
                             &room,
@@ -2795,19 +3395,19 @@ impl Live {
                             RunCancel::Db(d.cancel_handle()),
                         ) =>
                     {
-                        (Outcome::Cancelled, None)
+                        RunEnd::of(Outcome::Cancelled, None)
                     }
                     Some(d) => {
                         let r = d.execute(DbRequest::Direct(&text)).await;
                         drop(g);
-                        self.send_pg(&device, &room, &rid, r, &crid).await
+                        self.send_pg(&device, &room, &rid, r, &mask, &crid).await
                     }
                 }
             }
             Conn::Ora { db, .. } => {
                 let g = db.lock().await;
                 match g.as_ref() {
-                    None => (Outcome::Unknown, None),
+                    None => RunEnd::of(Outcome::Unknown, None),
                     Some(d)
                         if !self.set_running(
                             &room,
@@ -2816,12 +3416,12 @@ impl Live {
                             RunCancel::Db(d.cancel_handle()),
                         ) =>
                     {
-                        (Outcome::Cancelled, None)
+                        RunEnd::of(Outcome::Cancelled, None)
                     }
                     Some(d) => {
                         let r = d.execute(DbRequest::Direct(&text)).await;
                         drop(g);
-                        self.send_ora(&device, &room, &rid, r, &crid).await
+                        self.send_ora(&device, &room, &rid, r, &mask, &crid).await
                     }
                 }
             }
@@ -2829,14 +3429,44 @@ impl Live {
         let state = with_session!(self, &room, &sid, |st| {
             let s = st.sessions.get_mut(&room)?;
             disarm_running(s, &rid);
-            let _ = s.book.finish(&rid, outcome);
+            let _ = s.book.finish(&rid, end.outcome);
             s.book.state(&rid)
         })
         .flatten()
         // The session ended meanwhile: whatever ran may or may not have finished.
         .map_or("unknown", CommandState::as_str);
-        self.send_state(&device, &room, &rid, state, exit, None, &crid)
-            .await;
+        // The result entry (design §3.9, L11): after the run, best effort (the command already
+        // ran; its entry before the run is the one that gates execution). Codes and counts only.
+        let mut detail = end.audit_detail();
+        if state
+            != CommandState::as_str(match end.outcome {
+                Outcome::Completed => CommandState::Completed,
+                Outcome::Failed => CommandState::Failed,
+                Outcome::Cancelled => CommandState::Cancelled,
+                Outcome::Unknown => CommandState::Unknown,
+            })
+        {
+            detail.push_str(&format!(" state={state}"));
+        }
+        self.audit(
+            AuditEvent::RemoteCommand,
+            &device,
+            format!(
+                "room={room} session={sid} request={rid} kind={} phase=result {detail}",
+                challenge_kind.as_str()
+            ),
+        );
+        self.send_state(
+            &device,
+            &room,
+            &rid,
+            state,
+            end.exit,
+            end.error.filter(|_| end.outcome == Outcome::Failed),
+            end.detail.clone(),
+            &crid,
+        )
+        .await;
     }
 
     /// Register the running request's cancel handle. `false`: the session was stopped (or
@@ -2868,10 +3498,10 @@ impl Live {
         conn: Arc<Conn>,
         text: String,
         crid: String,
-    ) -> impl Future<Output = (Outcome, Option<i32>)> + Send {
+    ) -> impl Future<Output = RunEnd> + Send {
         async move {
             let Conn::Ssh(m) = &*conn else {
-                return (Outcome::Unknown, None);
+                return RunEnd::of(Outcome::Unknown, None);
             };
             let (room, sid, rid, device, text, crid) = (
                 room.as_str(),
@@ -2893,27 +3523,27 @@ impl Live {
                     )
                     .await
                 {
-                    Ok(()) => (Outcome::Completed, Some(0)),
-                    Err(_) => (Outcome::Failed, None),
+                    Ok(()) => RunEnd::of(Outcome::Completed, Some(0)),
+                    Err(code) => RunEnd::failed(code, None),
                 };
             }
             let rc = {
                 let g = m.lock().await;
                 match g.as_ref() {
-                    None => return (Outcome::Unknown, None),
+                    None => return RunEnd::of(Outcome::Unknown, None),
                     Some(ss) => ss.exec(text, ExecLimits::default()).await,
                 }
             };
             let mut rc = match rc {
                 Ok(rc) => rc,
-                Err(_) => return (Outcome::Failed, None),
+                Err(e) => return RunEnd::failed(e.code(), None),
             };
             let handle = rc.cancel_handle();
             if !self.set_running(room, sid, rid, RunCancel::Ssh(handle.clone())) {
                 handle.cancel();
             }
             let mut clean = [Clean::default(), Clean::default()];
-            let mut result = (Outcome::Unknown, None);
+            let mut result = RunEnd::of(Outcome::Unknown, None);
             while let Some(ev) = rc.next_event().await {
                 match ev {
                     ExecEvent::Output { stream, seq, data } => {
@@ -2950,13 +3580,13 @@ impl Live {
                     ExecEvent::Finished(r) => {
                         result = match r.status {
                             ExecStatus::Exited(code) => {
-                                (Outcome::Completed, i32::try_from(code).ok())
+                                RunEnd::of(Outcome::Completed, i32::try_from(code).ok())
                             }
-                            ExecStatus::Cancelled => (Outcome::Cancelled, None),
+                            ExecStatus::Cancelled => RunEnd::of(Outcome::Cancelled, None),
                             ExecStatus::Signalled(_) | ExecStatus::Refused => {
-                                (Outcome::Failed, None)
+                                RunEnd::failed("remote.failed", None)
                             }
-                            ExecStatus::Unknown => (Outcome::Unknown, None),
+                            ExecStatus::Unknown => RunEnd::of(Outcome::Unknown, None),
                         };
                     }
                 }
@@ -3024,14 +3654,16 @@ impl Live {
         device: &str,
         room: &str,
         rid: &str,
-        columns: Vec<DbColumn>,
-        rows: Vec<Vec<DbCell>>,
+        mut columns: Vec<DbColumn>,
+        mut rows: Vec<Vec<DbCell>>,
         truncated: Option<Truncation>,
         affected: Option<u64>,
         elapsed: Duration,
+        mask: &Mask,
         crid: &str,
     ) {
         let row_count = rows.len() as u64;
+        mask.apply(&mut columns, &mut rows);
         if !columns.is_empty() {
             let e = event(
                 &DbResultSchema {
@@ -3039,6 +3671,7 @@ impl Live {
                     room_id: room.to_owned(),
                     request_id: rid.to_owned(),
                     columns,
+                    export: mask.export,
                 },
                 Some(room),
                 Some(crid),
@@ -3096,25 +3729,32 @@ impl Live {
         room: &str,
         rid: &str,
         r: Result<DbResult, RemoteError>,
+        mask: &Mask,
         crid: &str,
-    ) -> (Outcome, Option<i32>) {
+    ) -> RunEnd {
         let r = match r {
             Ok(r) => r,
-            Err(_) => return (Outcome::Failed, None),
+            Err(e) => return db_failure(e),
         };
-        let outcome = match r.status {
-            DbStatus::Completed => Outcome::Completed,
-            DbStatus::Cancelled => Outcome::Cancelled,
-            DbStatus::TimedOut | DbStatus::Failed { .. } => Outcome::Failed,
-            DbStatus::Unknown => Outcome::Unknown,
+        let mut end = match r.status {
+            DbStatus::Completed => RunEnd::of(Outcome::Completed, None),
+            DbStatus::Cancelled => RunEnd::of(Outcome::Cancelled, None),
+            DbStatus::TimedOut => RunEnd::failed("db.timeout", None),
+            // `0`: refused by the adapter before anything was sent.
+            DbStatus::Failed { code: 0 } => RunEnd::failed(RemoteError::DbUnsupported.code(), None),
+            DbStatus::Failed { code } => db_failure(RemoteError::DbServer(code)),
+            DbStatus::Unknown => RunEnd::of(Outcome::Unknown, None),
         };
-        if outcome == Outcome::Completed {
+        if end.outcome == Outcome::Completed {
+            end.rows = Some(r.rows.len() as u64);
+            end.affected = r.affected_rows;
             let columns = r
                 .columns
                 .iter()
                 .map(|c| DbColumn {
                     name: c.name.clone(),
                     column_type: c.type_name.to_owned(),
+                    masked: false,
                 })
                 .collect();
             let rows = r
@@ -3131,11 +3771,12 @@ impl Live {
                 r.truncated,
                 r.affected_rows,
                 r.elapsed,
+                mask,
                 crid,
             )
             .await;
         }
-        (outcome, None)
+        end
     }
 
     /// Oracle results use the PostgreSQL cell shapes.
@@ -3145,25 +3786,30 @@ impl Live {
         room: &str,
         rid: &str,
         r: Result<OraResult, RemoteError>,
+        mask: &Mask,
         crid: &str,
-    ) -> (Outcome, Option<i32>) {
+    ) -> RunEnd {
         let r = match r {
             Ok(r) => r,
-            Err(_) => return (Outcome::Failed, None),
+            Err(e) => return db_failure(e),
         };
-        let outcome = match r.status {
-            OraStatus::Completed => Outcome::Completed,
-            OraStatus::Cancelled => Outcome::Cancelled,
-            OraStatus::TimedOut | OraStatus::Failed { .. } => Outcome::Failed,
-            OraStatus::Unknown => Outcome::Unknown,
+        let mut end = match r.status {
+            OraStatus::Completed => RunEnd::of(Outcome::Completed, None),
+            OraStatus::Cancelled => RunEnd::of(Outcome::Cancelled, None),
+            OraStatus::TimedOut => RunEnd::failed("db.timeout", None),
+            OraStatus::Failed { code } => db_failure(RemoteError::DbOracle(code)),
+            OraStatus::Unknown => RunEnd::of(Outcome::Unknown, None),
         };
-        if outcome == Outcome::Completed {
+        if end.outcome == Outcome::Completed {
+            end.rows = Some(r.rows.len() as u64);
+            end.affected = r.affected_rows;
             let columns = r
                 .columns
                 .iter()
                 .map(|c| DbColumn {
                     name: c.name.clone(),
                     column_type: c.type_name.clone(),
+                    masked: false,
                 })
                 .collect();
             let rows = r
@@ -3180,11 +3826,12 @@ impl Live {
                 r.truncated,
                 r.affected_rows,
                 r.elapsed,
+                mask,
                 crid,
             )
             .await;
         }
-        (outcome, None)
+        end
     }
 
     async fn send_pg(
@@ -3193,25 +3840,30 @@ impl Live {
         room: &str,
         rid: &str,
         r: Result<PgResult, RemoteError>,
+        mask: &Mask,
         crid: &str,
-    ) -> (Outcome, Option<i32>) {
+    ) -> RunEnd {
         let r = match r {
             Ok(r) => r,
-            Err(_) => return (Outcome::Failed, None),
+            Err(e) => return db_failure(e),
         };
-        let outcome = match r.status {
-            PgStatus::Completed => Outcome::Completed,
-            PgStatus::Cancelled => Outcome::Cancelled,
-            PgStatus::TimedOut | PgStatus::Failed { .. } => Outcome::Failed,
-            PgStatus::Unknown => Outcome::Unknown,
+        let mut end = match r.status {
+            PgStatus::Completed => RunEnd::of(Outcome::Completed, None),
+            PgStatus::Cancelled => RunEnd::of(Outcome::Cancelled, None),
+            PgStatus::TimedOut => RunEnd::failed("db.timeout", None),
+            PgStatus::Failed { sqlstate } => db_failure(RemoteError::DbSqlState(sqlstate)),
+            PgStatus::Unknown => RunEnd::of(Outcome::Unknown, None),
         };
-        if outcome == Outcome::Completed {
+        if end.outcome == Outcome::Completed {
+            end.rows = Some(r.rows.len() as u64);
+            end.affected = r.affected_rows;
             let columns = r
                 .columns
                 .iter()
                 .map(|c| DbColumn {
                     name: c.name.clone(),
                     column_type: c.type_name.clone(),
+                    masked: false,
                 })
                 .collect();
             let rows = r
@@ -3228,11 +3880,27 @@ impl Live {
                 r.truncated,
                 r.affected_rows,
                 r.elapsed,
+                mask,
                 crid,
             )
             .await;
         }
-        (outcome, None)
+        end
+    }
+
+    /// A plain DB query that did not complete: the phone gets an `error` with the safe code
+    /// (and the database's error number, PROTOCOL §10.6), never silence.
+    async fn plain_failed(&self, device: &str, end: &RunEnd, crid: &str) {
+        if end.outcome == Outcome::Completed {
+            return;
+        }
+        let code = end.error.unwrap_or("remote.failed");
+        self.outbox
+            .send(
+                device,
+                error_detail(code, end.detail.as_deref(), Some(crid)),
+            )
+            .await;
     }
 
     /// A plain query: SFTP or fixed metadata SQL. Not a direct command: no approval, no audit.
@@ -3259,6 +3927,10 @@ impl Live {
             return;
         };
         let rid = new_id("q-").unwrap_or_default();
+        let mask = match &action {
+            PlainAction::Db(q) => Mask::plain(&profile, q),
+            PlainAction::Ssh(_) => Mask::default(),
+        };
         let r: Result<(), &'static str> = match (action, &*conn) {
             (PlainAction::Ssh(q), Conn::Ssh(_)) => {
                 self.clone()
@@ -3290,7 +3962,8 @@ impl Live {
                         };
                         let r = boxed::my_exec(d, DbRequest::Plain(&st)).await;
                         drop(g);
-                        self.send_my(&device, &room, &rid, r, &crid).await;
+                        let end = self.send_my(&device, &room, &rid, r, &mask, &crid).await;
+                        self.plain_failed(&device, &end, &crid).await;
                         Ok(())
                     }
                 }
@@ -3308,7 +3981,8 @@ impl Live {
                             Ok(st) => {
                                 let r = d.execute(DbRequest::Plain(&st)).await;
                                 drop(g);
-                                self.send_pg(&device, &room, &rid, r, &crid).await;
+                                let end = self.send_pg(&device, &room, &rid, r, &mask, &crid).await;
+                                self.plain_failed(&device, &end, &crid).await;
                                 Ok(())
                             }
                             Err(e) => Err(e),
@@ -3329,7 +4003,9 @@ impl Live {
                             Ok(st) => {
                                 let r = d.execute(DbRequest::Plain(&st)).await;
                                 drop(g);
-                                self.send_ora(&device, &room, &rid, r, &crid).await;
+                                let end =
+                                    self.send_ora(&device, &room, &rid, r, &mask, &crid).await;
+                                self.plain_failed(&device, &end, &crid).await;
                                 Ok(())
                             }
                             Err(e) => Err(e),
@@ -4000,6 +4676,9 @@ fn room_state(st: &RoomsState, room_id: &str) -> Option<RoomState> {
         env_label: profile.map_or("", |p| p.env_label().as_str()),
         profile_id: room.profile_id().to_owned(),
         target: profile.map(|p| p.target().display()).unwrap_or_default(),
+        read_only: profile
+            .filter(|p| p.kind() == RoomKind::Db)
+            .map(|p| p.read_only()),
         state: session.map_or("none", |s| s.life.state().as_str()),
         remaining_ms: session
             .and_then(|s| s.life.remaining())
@@ -4017,6 +4696,52 @@ fn room_state(st: &RoomsState, room_id: &str) -> Option<RoomState> {
     })
 }
 
+/// L8/L7: how one DB result is masked before it leaves the Bridge
+/// (`bridge_rooms::sensitive`). Values never reach the phone (or any log) unmasked unless
+/// `export` is set, which only an approved `db.export` command does.
+#[derive(Debug, Clone, Default)]
+struct Mask {
+    /// The profile's sensitive column patterns. Empty: nothing is masked.
+    patterns: Vec<String>,
+    /// The `@c` statement: a pattern it mentions masks every column.
+    statement: Option<String>,
+    /// An approved export: nothing masked, and the result says so.
+    export: bool,
+}
+
+impl Mask {
+    /// A direct command (`statement`) of a room on `profile`.
+    fn command(profile: &ConnectionProfile, statement: &str, export: bool) -> Self {
+        Self {
+            patterns: profile.sensitive_columns().to_vec(),
+            statement: Some(statement.to_owned()),
+            export,
+        }
+    }
+
+    /// A plain query: rows by their labels only; table lists and column descriptions hold no
+    /// values and are never masked.
+    fn plain(profile: &ConnectionProfile, q: &DbQuery) -> Self {
+        match q {
+            DbQuery::FirstRows { .. } => Self {
+                patterns: profile.sensitive_columns().to_vec(),
+                ..Self::default()
+            },
+            DbQuery::ListTables | DbQuery::DescribeTable { .. } => Self::default(),
+        }
+    }
+
+    fn apply(&self, columns: &mut [DbColumn], rows: &mut [Vec<DbCell>]) {
+        if self.export || self.patterns.is_empty() {
+            return;
+        }
+        let labels: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+        let plan =
+            bridge_rooms::sensitive::mask_plan(&self.patterns, &labels, self.statement.as_deref());
+        wire::mask_result(columns, rows, &plan);
+    }
+}
+
 /// The binding of a challenge, rebuilt from the live room, session and profile. `text` is the
 /// command (empty for connect). `request` is the command's request id; `connect_request` the
 /// connect challenge's.
@@ -4026,6 +4751,7 @@ fn binding(
     text: &str,
     request: Option<&str>,
     connect_request: Option<&str>,
+    export: bool,
 ) -> Result<ChallengeBinding, RoomError> {
     let (room, _) = st.rooms.get(room_id).ok_or(RoomError::NotFound)?;
     let profile = room.profile(&st.profiles)?;
@@ -4033,10 +4759,12 @@ fn binding(
     let db = room.kind() == RoomKind::Db;
     let (kind, request_id, cwd, key_id) = match request {
         Some(r) => (
-            if db {
-                ChallengeKind::DbQuery
-            } else {
-                ChallengeKind::SshExec
+            match (db, export) {
+                (true, true) => ChallengeKind::DbExport,
+                (true, false) => ChallengeKind::DbQuery,
+                // Only a DB room exports (`input` refuses it before).
+                (false, true) => return Err(RoomError::Invalid),
+                (false, false) => ChallengeKind::SshExec,
             },
             r.to_owned(),
             if db {
@@ -4078,6 +4806,18 @@ fn binding(
         profile_id: profile.id().to_owned(),
         profile_digest: profile.digest(),
         cwd,
+        // The registered key's public fingerprint (L3). A key id that names no loaded key gets
+        // no challenge: the connection would fail anyway.
+        key_fingerprint: match &key_id {
+            Some(id) => Some(
+                st.records
+                    .ssh_keys
+                    .get(id)
+                    .map(|k| k.fingerprint.clone())
+                    .ok_or(RoomError::ProfileNotFound)?,
+            ),
+            None => None,
+        },
         key_id,
         host_key: s.host_key.clone(),
         text_digest: sha256(text.as_bytes()),
@@ -4104,8 +4844,8 @@ fn connect_plan(st: &RoomsState, room_id: &str, crid: &str) -> Result<ConnectPla
         }
     };
     let ssh_auth = |method: AuthMethod, key: Option<&str>| match method {
-        // The secret sheet asks for one value per field; OTP rounds are not wired yet.
-        AuthMethod::KeyboardInteractive => Err(RoomError::NotImplemented),
+        // The server's prompts go to the phone round by round (`Live::kbd_answers`).
+        AuthMethod::KeyboardInteractive => Ok((AuthMethod::KeyboardInteractive, None)),
         AuthMethod::Key => Ok((AuthMethod::Key, key_of(key)?)),
         AuthMethod::Password => Ok((AuthMethod::Password, None)),
     };
@@ -4324,6 +5064,37 @@ impl Clean {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// L2: the server's keyboard-interactive question is shown as one clean, bounded line.
+    #[test]
+    fn kbd_prompts_are_one_clean_bounded_line() {
+        assert_eq!(
+            kbd_prompt_text("Verification code: ", "kbd-1-1"),
+            "Verification code:"
+        );
+        assert_eq!(
+            kbd_prompt_text("\x1b[31mOTP\x1b[0m\r\n\tfor\x07 you", "kbd-1-1"),
+            "OTP  for you"
+        );
+        assert_eq!(kbd_prompt_text(" \x1b]0;x\x07 ", "kbd-2-3"), "kbd-2-3");
+        let long = "가".repeat(200);
+        let t = kbd_prompt_text(&long, "kbd-1-1");
+        assert!(t.len() <= MAX_KBD_PROMPT_TEXT && t.chars().all(|c| c == '가'));
+        assert_eq!(KBD_FIELDS[3][3], "kbd-4-4");
+    }
+
+    /// L11: the result audit carries numbers and fixed codes only.
+    #[test]
+    fn the_result_audit_is_numbers_and_codes() {
+        let mut end = RunEnd::of(Outcome::Completed, Some(0));
+        end.rows = Some(3);
+        assert_eq!(end.audit_detail(), "outcome=completed exit=0 rows=3");
+        let end = db_failure(RemoteError::DbOracle(942));
+        assert_eq!(
+            end.audit_detail(),
+            "outcome=failed error=db.error detail=ora:942"
+        );
+    }
 
     #[test]
     fn escapes_and_controls_are_removed_across_chunks() {
@@ -4863,6 +5634,7 @@ mod tests {
                     room_id: ROOM.into(),
                     mode: InputMode::Query,
                     text: text.into(),
+                    export: false,
                 },
                 crid,
             )

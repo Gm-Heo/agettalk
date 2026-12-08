@@ -214,7 +214,27 @@ enum ChallengeKind {
   sshConnect('ssh.connect'),
   sshExec('ssh.exec'),
   dbConnect('db.connect'),
-  dbQuery('db.query');
+  dbQuery('db.query'),
+
+  /// 가리지 않은 DB 결과(내보내기, L7). 필드는 `db.query`와 같고 kind 만 다르다. 폰 내보내기는
+  /// 아직 꺼져 있다(요청하는 화면이 없다): 이 값은 서명 입력·검증이 모든 kind 를 알게 할 뿐이다.
+  dbExport('db.export'),
+
+  /// AI 방 CLI 질문에 대한 허용 답 (PROTOCOL §11.5). 서명 입력 형식은 같고 필드만 채운다:
+  /// `target`=실행 프로필 이름, `cwd`=방의 작업 폴더, `text`=`rawExcerpt`, `keyId`·`hostKey`=없음.
+  aiApprove('ai.approve'),
+
+  /// 위임 작업 승인 (PROTOCOL §13.2, Rust `ChallengeKind::DelegationApprove`). 서명 입력 형식은
+  /// 같고: `target`=대상 에이전트 이름, `cwd`=`project:<이름>`, `text`=`delegation_text`,
+  /// `requestId`=taskId, keyId·hostKey 없음. **게이트**([ApproveV1Gates], 교차 언어 벡터 없음).
+  delegationApprove('delegation.approve'),
+
+  /// 스케줄 승인 (PROTOCOL §13.6). `text`=`schedule_text`(정규 JSON). **게이트**.
+  scheduleApprove('schedule.approve'),
+
+  /// 에이전트 확인 요청의 답 (PROTOCOL §13.2). `text`=`confirm_text`. **게이트**. 휴대폰에는
+  /// 아직 이 요청을 만드는 화면이 없다(디코드·서명 입력만 안다).
+  agentConfirm('agent.confirm');
 
   const ChallengeKind(this.wire);
   final String wire;
@@ -223,7 +243,29 @@ enum ChallengeKind {
   };
 
   bool get isConnect => this == sshConnect || this == dbConnect;
-  bool get isDb => this == dbConnect || this == dbQuery;
+  bool get isDb => this == dbConnect || this == dbQuery || this == dbExport;
+  bool get isAi => this == aiApprove;
+
+  /// AI 단체방 오케스트레이션의 종류(§13.2). `cwd` 는 `project:<이름>`, keyId·hostKey 없음.
+  bool get isOrch =>
+      this == delegationApprove || this == scheduleApprove || this == agentConfirm;
+}
+
+/// 오케스트레이션 challenge 의 상한(Rust `challenge::MAX_COMMAND_TEXT_BYTES`, 프로젝트 이름 128 B).
+abstract final class OrchChallengeLimits {
+  static const int maxTextBytes = 16 * 1024;
+  static const int maxCwdBytes = 8 + 128;
+  static const int maxTargetBytes = 256;
+  static const String cwdPrefix = 'project:';
+}
+
+/// `ai.approve` challenge 의 상한: `text`(=`rawExcerpt`, ≤ 1 KiB, Rust `detect::MAX_EXCERPT`),
+/// `cwd`(실행 프로필의 작업 폴더, ≤ 4 KiB, Rust `MAX_EXEC_PATH_BYTES`), `target`(프로필 이름,
+/// 방 이름 규칙 ≤ 256 B).
+abstract final class AiChallengeLimits {
+  static const int maxTextBytes = 1024;
+  static const int maxCwdBytes = 4096;
+  static const int maxTargetBytes = 256;
 }
 
 enum OutputStream {
@@ -263,7 +305,7 @@ enum SftpEntryKind {
   };
 }
 
-/// DB 셀 태그 (§10.5, §10.8: `bool`·`other` 추가).
+/// DB 셀 태그 (§10.5, §10.8: `bool`·`other` 추가; §10.13: `masked`).
 enum DbCellTag {
   nullValue('null'),
   int_('int'),
@@ -273,7 +315,10 @@ enum DbCellTag {
   dt('dt'),
   json('json'),
   bool_('bool'),
-  other('other');
+  other('other'),
+
+  /// Bridge 가 민감 열 정책으로 가린 값 (L8). 값·길이·NULL 여부가 모두 없다. 폰에서 풀 수 없다.
+  masked('masked');
 
   const DbCellTag(this.wire);
   final String wire;
@@ -288,6 +333,14 @@ abstract final class SecretFieldNames {
   static const String sshPassphrase = 'sshPassphrase';
   static const String dbPassword = 'dbPassword';
   static const Set<String> all = {sshPassword, sshPassphrase, dbPassword};
+
+  /// SSH keyboard-interactive(OTP 등)의 서버 질문 한 칸 (L2): `kbd-<요청 순번>-<칸>`, 둘 다 1..4.
+  /// 질문 글(`prompt`)은 서버가 보낸 원격 텍스트다.
+  static final RegExp _kbd = RegExp(r'^kbd-[1-4]-[1-4]$');
+  static bool isKbd(String field) => _kbd.hasMatch(field);
+
+  /// 받을 수 있는 필드 이름.
+  static bool isKnown(String field) => all.contains(field) || isKbd(field);
 }
 
 // ---------------------------------------------------------------- server -> client payloads
@@ -365,6 +418,7 @@ class RoomStateInfo extends RoomPayload {
     this.remainingMs,
     this.cwd,
     this.follow,
+    this.readOnly,
   });
 
   @override
@@ -383,6 +437,9 @@ class RoomStateInfo extends RoomPayload {
   /// 세션의 실시간 로그: 진행 중인 것, 없으면 이 세션에서 마지막으로 끝난 것 (§10.10).
   final RoomFollowInfo? follow;
 
+  /// DB 방에만: 프로필이 읽기 전용인가 (L9). SSH 방에는 오지 않는다.
+  final bool? readOnly;
+
   static RoomStateInfo fromPayload(Map<String, Object?> p) {
     final r = _reader(p, 'room.state', const {
       'roomId',
@@ -395,6 +452,7 @@ class RoomStateInfo extends RoomPayload {
       'remainingMs',
       'cwd',
       'follow',
+      'readOnly',
     });
     final name = r.string('name', maxBytes: 256);
     if (!isValidName(name)) {
@@ -413,6 +471,7 @@ class RoomStateInfo extends RoomPayload {
       follow: r.has('follow')
           ? RoomFollowInfo.fromPayload(r.object('follow'))
           : null,
+      readOnly: r.optionalBoolean('readOnly'),
     );
   }
 }
@@ -542,6 +601,14 @@ class SecretFieldSpec {
   String toString() => 'SecretFieldSpec($field)';
 }
 
+String _secretFieldName(StrictJsonReader f) {
+  final name = f.string('field', maxBytes: 32);
+  if (!SecretFieldNames.isKnown(name)) {
+    throw const ProtocolException.invalid('secret.request.fields.field: unknown');
+  }
+  return name;
+}
+
 class SecretRequestPayload extends RoomPayload {
   const SecretRequestPayload({
     required this.roomId,
@@ -577,7 +644,7 @@ class SecretRequestPayload extends RoomPayload {
         'echo',
       });
       final spec = SecretFieldSpec(
-        field: f.oneOf('field', SecretFieldNames.all),
+        field: _secretFieldName(f),
         prompt: f.string('prompt', maxBytes: 256),
         echo: f.boolean('echo'),
       );
@@ -714,6 +781,7 @@ class ApprovalChallenge extends RoomPayload {
     required this.profileDigest,
     required this.cwd,
     required this.keyId,
+    this.keyFingerprint,
     required this.hostKey,
     required this.text,
     required this.textDigest,
@@ -737,6 +805,10 @@ class ApprovalChallenge extends RoomPayload {
   final String profileDigest;
   final String cwd;
   final String? keyId;
+
+  /// [keyId] 가 가리키는 SSH 키의 공개키 지문(OpenSSH `SHA256:...`, L3). [keyId] 와 함께만
+  /// 있다. 승인 화면에 보여 주고 서명에 묶는다.
+  final String? keyFingerprint;
 
   /// OpenSSH 지문. 터널 없는 DB 방이면 null.
   final String? hostKey;
@@ -773,6 +845,7 @@ class ApprovalChallenge extends RoomPayload {
       'profileDigest',
       'cwd',
       'keyId',
+      'keyFingerprint',
       'hostKey',
       'text',
       'textDigest',
@@ -797,10 +870,54 @@ class ApprovalChallenge extends RoomPayload {
         'approval.challenge.text: empty command',
       );
     }
-    final cwd = _text(r, 'cwd', RoomLimits.maxCwdBytes);
+    if (kind.isAi &&
+        utf8ByteLength(text) > AiChallengeLimits.maxTextBytes) {
+      throw const ProtocolException.tooLarge(
+        'approval.challenge.text: rawExcerpt over 1 KiB',
+      );
+    }
+    final cwd = _text(
+      r,
+      'cwd',
+      kind.isAi ? AiChallengeLimits.maxCwdBytes : RoomLimits.maxCwdBytes,
+    );
+    if (kind.isOrch) {
+      // §13.2: 경로가 아니라 `project:<이름>`. keyId·hostKey 는 와이어에 없다.
+      if (!cwd.startsWith(OrchChallengeLimits.cwdPrefix) ||
+          utf8ByteLength(cwd) > OrchChallengeLimits.maxCwdBytes) {
+        throw ProtocolException.invalid(
+          'approval.challenge.cwd: must be project:<name> for ${kind.wire}',
+        );
+      }
+      if (r.has('keyId') || r.has('keyFingerprint') || r.has('hostKey')) {
+        throw ProtocolException.invalid(
+          'approval.challenge: keyId/hostKey must be absent for ${kind.wire}',
+        );
+      }
+      if (utf8ByteLength(r.string('target', maxBytes: RoomLimits.maxTargetBytes)) >
+          OrchChallengeLimits.maxTargetBytes) {
+        throw const ProtocolException.tooLarge(
+          'approval.challenge.target: agent name over 256 B',
+        );
+      }
+    }
     if (kind.isDb && cwd.isNotEmpty) {
       throw const ProtocolException.invalid(
         'approval.challenge.cwd: must be empty for a DB room',
+      );
+    }
+    if (kind.isAi &&
+        (r.has('keyId') || r.has('keyFingerprint') || r.has('hostKey'))) {
+      // §11.5: AI 방의 keyId·hostKey 는 와이어에 없다(서명 입력에서는 빈 값).
+      throw const ProtocolException.invalid(
+        'approval.challenge: keyId/hostKey must be absent for ai.approve',
+      );
+    }
+    if (kind.isAi &&
+        utf8ByteLength(r.string('target', maxBytes: RoomLimits.maxTargetBytes)) >
+            AiChallengeLimits.maxTargetBytes) {
+      throw const ProtocolException.tooLarge(
+        'approval.challenge.target: profile name over 256 B',
       );
     }
     final nonce = r.string('nonce', maxBytes: 64);
@@ -825,7 +942,21 @@ class ApprovalChallenge extends RoomPayload {
         'approval.challenge.hostKey: must be an OpenSSH SHA256 fingerprint',
       );
     }
-    if (hostKey == null && kind.isDb == false) {
+    final keyFingerprint = r.optionalString('keyFingerprint', maxBytes: 64);
+    if (keyFingerprint != null &&
+        !openSshFingerprintPattern.hasMatch(keyFingerprint)) {
+      throw const ProtocolException.invalid(
+        'approval.challenge.keyFingerprint: must be an OpenSSH SHA256 fingerprint',
+      );
+    }
+    final keyId = r.optionalProtocolId('keyId');
+    if ((keyId == null) != (keyFingerprint == null)) {
+      // L3: 키 연결이면 둘 다 있고, 아니면 둘 다 없다.
+      throw const ProtocolException.invalid(
+        'approval.challenge.keyFingerprint: must come exactly with keyId',
+      );
+    }
+    if (hostKey == null && !kind.isDb && !kind.isAi && !kind.isOrch) {
       // SSH 방은 항상 확인된 호스트 키가 있다 (§10.3).
       throw const ProtocolException.invalid(
         'approval.challenge.hostKey: missing for an SSH room',
@@ -848,7 +979,8 @@ class ApprovalChallenge extends RoomPayload {
         'sha256 hex',
       ),
       cwd: cwd,
-      keyId: r.optionalProtocolId('keyId'),
+      keyId: keyId,
+      keyFingerprint: keyFingerprint,
       hostKey: hostKey,
       text: text,
       textDigest: textDigest,
@@ -871,6 +1003,7 @@ class CommandStatePayload extends RoomPayload {
     required this.state,
     this.exitCode,
     this.error,
+    this.errorDetail,
   });
 
   @override
@@ -880,6 +1013,9 @@ class CommandStatePayload extends RoomPayload {
   final int? exitCode;
   final String? error;
 
+  /// DB 오류의 거친 코드 (L10, [dbErrorDetailPattern]). `error` 가 있을 때만.
+  final String? errorDetail;
+
   static CommandStatePayload fromPayload(Map<String, Object?> p) {
     final r = _reader(p, 'command.state', const {
       'roomId',
@@ -887,7 +1023,14 @@ class CommandStatePayload extends RoomPayload {
       'state',
       'exitCode',
       'error',
+      'errorDetail',
     });
+    final error = r.optionalProtocolId('error');
+    final detail = r.optionalString('errorDetail', maxBytes: 32);
+    if (detail != null &&
+        (error == null || !dbErrorDetailPattern.hasMatch(detail))) {
+      throw const ProtocolException.invalid('command.state.errorDetail');
+    }
     return CommandStatePayload(
       roomId: r.protocolId('roomId'),
       requestId: r.protocolId('requestId'),
@@ -897,7 +1040,8 @@ class CommandStatePayload extends RoomPayload {
         min: -0x80000000,
         max: 0x7fffffff,
       ),
-      error: r.optionalProtocolId('error'),
+      error: error,
+      errorDetail: detail,
     );
   }
 }
@@ -1259,10 +1403,13 @@ class SftpListPayload extends RoomPayload {
 }
 
 class DbColumn {
-  const DbColumn({required this.name, required this.type});
+  const DbColumn({required this.name, required this.type, this.masked = false});
 
   final String name;
   final String type;
+
+  /// Bridge 가 이 열의 값을 모두 가렸다 (L8, §10.13). 칸은 모두 [DbCellTag.masked] 다.
+  final bool masked;
 }
 
 class DbResultSchemaPayload extends RoomPayload {
@@ -1270,6 +1417,7 @@ class DbResultSchemaPayload extends RoomPayload {
     required this.roomId,
     required this.requestId,
     required this.columns,
+    this.export = false,
   });
 
   @override
@@ -1277,11 +1425,15 @@ class DbResultSchemaPayload extends RoomPayload {
   final String requestId;
   final List<DbColumn> columns;
 
+  /// 승인된 `db.export` 결과 (L7, §10.13): 가린 것이 없다. 폰 내보내기는 아직 꺼져 있다.
+  final bool export;
+
   static DbResultSchemaPayload fromPayload(Map<String, Object?> p) {
     final r = _reader(p, 'db.result.schema', const {
       'roomId',
       'requestId',
       'columns',
+      'export',
     });
     final columns = [
       for (final m in _objects(
@@ -1294,10 +1446,12 @@ class DbResultSchemaPayload extends RoomPayload {
           final c = _strict(m, 'db.result.schema.columns', const {
             'name',
             'type',
+            'masked',
           });
           return DbColumn(
             name: _text(c, 'name', 1024),
             type: c.string('type', maxBytes: 256),
+            masked: c.optionalBoolean('masked') ?? false,
           );
         }(),
     ];
@@ -1305,6 +1459,7 @@ class DbResultSchemaPayload extends RoomPayload {
       roomId: r.protocolId('roomId'),
       requestId: r.protocolId('requestId'),
       columns: List.unmodifiable(columns),
+      export: r.optionalBoolean('export') ?? false,
     );
   }
 }
@@ -1373,6 +1528,8 @@ class DbCell {
       DbCellTag.dec =>
         _isDbDec(cell.v) && cell.len == null && cell.trunc == null,
       DbCellTag.dt => cell.v != null && cell.len == null && cell.trunc == null,
+      DbCellTag.masked =>
+        cell.v == null && cell.len == null && cell.trunc == null,
     };
     if (!ok) {
       throw ProtocolException.invalid(
@@ -1633,9 +1790,20 @@ class ProfileListResultPayload extends RoomPayload {
   }
 }
 
-/// §10.5 type → payload 디코더. 목록에 없는 type 이면 null.
+/// AI 방(§11)의 같은 이름 이벤트인가. `room.state` 는 `kind:"ai"`, `session.ended`·`stream.gap`
+/// 은 `generation` 이 있을 때 AI 방 형식이다(SSH·DB 형식에는 그 필드가 없다). 형식 검사는 각
+/// 디코더가 엄격하게 한다.
+bool isAiRoomFrame(Envelope e) => switch (e.type) {
+  MessageTypes.roomState => e.payload['kind'] == 'ai',
+  MessageTypes.sessionEnded ||
+  MessageTypes.streamGap => e.payload.containsKey('generation'),
+  _ => false,
+};
+
+/// §10.5 type → payload 디코더. 목록에 없는 type 이거나 AI 방 형식([isAiRoomFrame])이면 null.
 RoomPayload? decodeRoomPayload(Envelope e) {
   final p = e.payload;
+  if (isAiRoomFrame(e)) return null;
   final RoomPayload? decoded = switch (e.type) {
     MessageTypes.roomState => RoomStateInfo.fromPayload(p),
     MessageTypes.connectionState => ConnectionStatePayload.fromPayload(p),
@@ -1844,7 +2012,7 @@ abstract final class SecretSubmitFrame {
     required String field,
     required String value,
   }) {
-    if (!isProtocolId(attemptId) || !SecretFieldNames.all.contains(field)) {
+    if (!isProtocolId(attemptId) || !SecretFieldNames.isKnown(field)) {
       throw const ProtocolException.invalid(
         'secret.submit: bad attempt or field',
       );

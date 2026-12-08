@@ -30,7 +30,16 @@ class FakeConnection implements PinnedConnection {
     Map<String, Object?> payload, {
     String? roomId,
     String? crid,
-  }) => push(serverFrame(type, payload, roomId: roomId, clientRequestId: crid));
+    int? sequence,
+  }) => push(
+    serverFrame(
+      type,
+      payload,
+      roomId: roomId,
+      clientRequestId: crid,
+      sequence: sequence,
+    ),
+  );
 
   @override
   void sendFrame(String frame) {
@@ -68,10 +77,30 @@ class FakeConnection implements PinnedConnection {
 }
 
 class FakeConnector implements BridgeConnector {
-  FakeConnector({this.bridgeId = fbBridgeId, this.deviceId = fbDeviceId});
+  FakeConnector({
+    this.bridgeId = fbBridgeId,
+    this.deviceId = fbDeviceId,
+    this.historyEpoch,
+    this.aiGroup = false,
+    this.aiOrch = false,
+    this.aiSched = false,
+  });
 
   final String bridgeId;
   final String deviceId;
+
+  /// hello 가 `ai.group.v1`(AI Talk 단체방)도 알린다([historyEpoch] 가 있을 때만 의미가 있다).
+  bool aiGroup;
+
+  /// hello 가 `ai.orch.v1`(작업·위임)·`ai.sched.v1`(스케줄)도 알린다([aiGroup] 일 때만 의미가 있다).
+  bool aiOrch;
+  bool aiSched;
+
+  /// 값이 있으면 hello 가 `ai.v1` 과 이 epoch 를 알린다. 시험이 바꿀 수 있다(기록 재생성).
+  String? historyEpoch;
+
+  /// hello 의 `sequence`(그 순간의 마지막 커밋 seq).
+  int helloSequence = 0;
   final List<FakeConnection> opened = [];
 
   FakeConnection get current => opened.last;
@@ -79,7 +108,17 @@ class FakeConnector implements BridgeConnector {
   @override
   Future<PinnedConnection> open() async {
     final c = FakeConnection()
-      ..push(helloFrame(bridgeId: bridgeId, deviceId: deviceId));
+      ..push(
+        helloFrame(
+          bridgeId: bridgeId,
+          deviceId: deviceId,
+          historyEpoch: historyEpoch,
+          sequence: helloSequence,
+          aiGroup: aiGroup,
+          aiOrch: aiOrch,
+          aiSched: aiSched,
+        ),
+      );
     opened.add(c);
     return c;
   }

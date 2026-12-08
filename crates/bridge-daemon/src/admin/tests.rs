@@ -1358,6 +1358,240 @@ mod config {
         within(h.shutdown()).await;
     }
 
+    /// L8, L5 over the admin channel: sensitive column patterns (adding is allowed during the
+    /// emergency lock, dropping is not), and the encrypted backup (create, look, restore only
+    /// with the file hash that was shown; a wrong passphrase changes nothing; the lock refuses
+    /// a new backup and a restore but not the look). The passphrase is never in a reply.
+    #[tokio::test]
+    async fn sensitive_patterns_and_the_backup_work_on_the_pc() {
+        use bridge_admin::proto::{
+            BackupFileRef, BackupPassphrase, BackupRestore, ProfileSensitiveSet, SensitivePattern,
+        };
+
+        const PASS: &str = "correct horse battery staple";
+        let (root, pipe, files) = (TestRoot::new(), PipeDir::new(), TestRoot::new());
+        let h = within(Bridge::start(config(&root))).await.unwrap();
+        let _server = serve(&h, &pipe).await;
+        let log = StateLog::new();
+        let mut s = open(&pipe, &log).await;
+
+        let mut db = ssh_spec("db.example");
+        db.kind = ProfileKind::Db;
+        db.port = 3306;
+        db.user = RemoteUser::new("reader").unwrap();
+        db.database = Some(bridge_admin::proto::DbName::new("shop").unwrap());
+        db.dialect = Some(bridge_admin::proto::DbDialect::Mysql);
+        db.read_only = true;
+        let id = match saved(answered(&mut s, Command::ProfileCreate(db)).await.0) {
+            ConfigDone::ProfileCreated(p) => p.profile_id,
+            other => panic!("{other:?}"),
+        };
+        let ssh_id = match saved(
+            answered(&mut s, Command::ProfileCreate(ssh_spec("ssh.example")))
+                .await
+                .0,
+        ) {
+            ConfigDone::ProfileCreated(p) => p.profile_id,
+            other => panic!("{other:?}"),
+        };
+        let set = |id: &bridge_admin::proto::ProfileId, patterns: &[&str]| {
+            Command::ProfileSensitiveSet(ProfileSensitiveSet {
+                profile_id: id.clone(),
+                patterns: Bounded::new(
+                    patterns
+                        .iter()
+                        .map(|p| SensitivePattern::new(*p).unwrap())
+                        .collect(),
+                )
+                .unwrap(),
+            })
+        };
+        match saved(answered(&mut s, set(&id, &["token*", "password"])).await.0) {
+            ConfigDone::ProfileSensitiveSaved(p) => assert_eq!(p.profile_id, id),
+            other => panic!("{other:?}"),
+        }
+        // Only an enabled DB profile: an SSH profile is not one, an unknown one is not there.
+        assert_eq!(
+            not_run(&mut s, set(&ssh_id, &["password"])).await,
+            Refusal::Error(ErrorCode::InvalidProfile)
+        );
+        let other =
+            bridge_admin::proto::ProfileId::new(format!("prof-{}", "0".repeat(32))).unwrap();
+        assert_eq!(
+            not_run(&mut s, set(&other, &["password"])).await,
+            Refusal::Error(ErrorCode::ItemNotFound)
+        );
+
+        let path = files.path().join("backup.agtbak");
+        let file = |pass: &str| BackupFileRef {
+            path: PcPath::new(path.to_str().unwrap()).unwrap(),
+            passphrase: BackupPassphrase::new(pass).unwrap(),
+        };
+        let view = match saved(answered(&mut s, Command::BackupCreate(file(PASS))).await.0) {
+            ConfigDone::BackupCreated(v) => v,
+            other => panic!("{other:?}"),
+        };
+        // The one enabled DB profile and the SSH one; no key was imported.
+        assert_eq!(view.profiles.as_slice().len(), 2);
+        assert!(view.ssh_keys.as_slice().is_empty());
+        assert!(path.exists());
+        // The file exists now.
+        assert_eq!(
+            not_run(&mut s, Command::BackupCreate(file(PASS))).await,
+            Refusal::Error(ErrorCode::AlreadyExists)
+        );
+        // The look: the same summary and hash; a wrong passphrase changes nothing and says so.
+        match saved(answered(&mut s, Command::BackupInspect(file(PASS))).await.0) {
+            ConfigDone::BackupInspected(v) => assert_eq!(v, view),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            not_run(&mut s, Command::BackupInspect(file("another passphrase"))).await,
+            Refusal::Error(ErrorCode::WrongPassphrase)
+        );
+        assert_eq!(
+            not_run(
+                &mut s,
+                Command::BackupInspect(BackupFileRef {
+                    path: PcPath::new(files.path().join("missing").to_str().unwrap()).unwrap(),
+                    passphrase: BackupPassphrase::new(PASS).unwrap(),
+                })
+            )
+            .await,
+            Refusal::Error(ErrorCode::FileUnreadable)
+        );
+        let restore = |pass: &str, sha: &bridge_admin::proto::Sha256Hex| {
+            Command::BackupRestore(BackupRestore {
+                path: PcPath::new(path.to_str().unwrap()).unwrap(),
+                passphrase: BackupPassphrase::new(pass).unwrap(),
+                sha256_confirm: sha.clone(),
+            })
+        };
+        let wrong_hash =
+            bridge_admin::proto::Sha256Hex::new(format!("sha256:{}", "00".repeat(32))).unwrap();
+        let before = records(&h);
+        assert_eq!(
+            not_run(&mut s, restore(PASS, &wrong_hash)).await,
+            Refusal::Error(ErrorCode::FingerprintMismatch)
+        );
+        assert_eq!(
+            not_run(&mut s, restore("another passphrase", &view.sha256)).await,
+            Refusal::Error(ErrorCode::WrongPassphrase)
+        );
+        assert_eq!(records(&h), before);
+        // Everything in it is here already with the same content: nothing is added.
+        match saved(answered(&mut s, restore(PASS, &view.sha256)).await.0) {
+            ConfigDone::BackupRestored(r) => {
+                assert_eq!((r.profiles, r.ssh_keys, r.skipped), (0, 0, 2));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(records(&h), before);
+
+        // The emergency lock: adding a pattern is allowed, dropping one is not; a new backup and
+        // a restore are refused; looking at a file is not.
+        within(h.emergency_lock()).await.unwrap();
+        let second = BackupFileRef {
+            path: PcPath::new(files.path().join("second.agtbak").to_str().unwrap()).unwrap(),
+            passphrase: BackupPassphrase::new(PASS).unwrap(),
+        };
+        assert_eq!(
+            not_run(&mut s, Command::BackupCreate(second)).await,
+            Refusal::Error(ErrorCode::ConfigLocked)
+        );
+        assert!(!files.path().join("second.agtbak").exists());
+        assert_eq!(
+            not_run(&mut s, restore(PASS, &view.sha256)).await,
+            Refusal::Error(ErrorCode::ConfigLocked)
+        );
+        match saved(answered(&mut s, Command::BackupInspect(file(PASS))).await.0) {
+            ConfigDone::BackupInspected(v) => assert_eq!(v.sha256, view.sha256),
+            other => panic!("{other:?}"),
+        }
+        match saved(
+            answered(&mut s, set(&id, &["password", "secret", "token*"]))
+                .await
+                .0,
+        ) {
+            ConfigDone::ProfileSensitiveSaved(_) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            not_run(&mut s, set(&id, &["password", "secret"])).await,
+            Refusal::Error(ErrorCode::ConfigLocked)
+        );
+        within(h.shutdown()).await;
+    }
+
+    /// J2, J3, J4, B5, H4: the activity view is read from memory; the retention periods are
+    /// saved and read back; ending every CLI writes its entry and answers with a count; a
+    /// history clear of a room that is not an AI room is `itemNotFound`.
+    #[tokio::test]
+    async fn activity_retention_and_ending_the_clis_on_the_pc() {
+        use bridge_admin::proto::{RetentionSpec, RoomId, RoomRef};
+
+        let (root, pipe) = (TestRoot::new(), PipeDir::new());
+        let h = within(Bridge::start(config(&root))).await.unwrap();
+        let _server = serve(&h, &pipe).await;
+        let log = StateLog::new();
+        let mut s = open(&pipe, &log).await;
+
+        match read(&mut s, Command::PcActivity(Empty {})).await {
+            ReadResult::Answered(OkResult::PcActivity(a)) => {
+                assert!(a.ai_rooms.as_slice().is_empty());
+                assert_eq!(a.ai_omitted, 0);
+                assert_eq!(a.failure_totals.tls.get(), 0);
+            }
+            other => panic!("{other:?}"),
+        }
+        let none = RetentionSpec {
+            history_days: None,
+            audit_days: None,
+        };
+        match read(&mut s, Command::RetentionGet(Empty {})).await {
+            ReadResult::Answered(OkResult::Retention(r)) => assert_eq!(r, none),
+            other => panic!("{other:?}"),
+        }
+        let set = RetentionSpec {
+            history_days: Some(30),
+            audit_days: Some(365),
+        };
+        match saved(answered(&mut s, Command::RetentionSet(set)).await.0) {
+            ConfigDone::RetentionSaved(r) => assert_eq!(r, set),
+            other => panic!("{other:?}"),
+        }
+        match read(&mut s, Command::RetentionGet(Empty {})).await {
+            ReadResult::Answered(OkResult::Retention(r)) => assert_eq!(r, set),
+            other => panic!("{other:?}"),
+        }
+        match saved(
+            answered(&mut s, Command::CliSessionsEndAll(Empty {}))
+                .await
+                .0,
+        ) {
+            ConfigDone::CliSessionsEnded(c) => assert_eq!(c.count, 0),
+            other => panic!("{other:?}"),
+        }
+        let clear = Command::HistoryClear(RoomRef {
+            room_id: RoomId::new("room-0123456789abcdef0123456789abcdef").unwrap(),
+        });
+        assert_eq!(
+            not_run(&mut s, clear).await,
+            Refusal::Error(ErrorCode::ItemNotFound)
+        );
+        // Ending the CLIs is allowed during the lock (it only stops things).
+        within(h.emergency_lock()).await.unwrap();
+        match saved(
+            answered(&mut s, Command::CliSessionsEndAll(Empty {}))
+                .await
+                .0,
+        ) {
+            ConfigDone::CliSessionsEnded(c) => assert_eq!(c.count, 0),
+            other => panic!("{other:?}"),
+        }
+        within(h.shutdown()).await;
+    }
+
     /// Gap audit P0 #1 and #2: the network settings are read and saved only through the admin
     /// channel (checked as at the start, applied at the next start), and `room.create` is given
     /// and taken per device, at once for the running Bridge; giving is refused during the lock.
@@ -1405,7 +1639,32 @@ mod config {
             lan_address: address.map(|a| bridge_admin::proto::LanAddress::new(a).unwrap()),
             service_port,
             pairing_port: 28444,
+            external_access: false,
+            external_host: None,
         };
+        let internet = |host: Option<&str>| NetworkSpec {
+            external_access: true,
+            external_host: host.map(|h| RemoteHost::new(h).unwrap()),
+            ..spec(false, None, 28443)
+        };
+        // Internet access (owner decision 2026-12-08): saved like the rest; needs a host the
+        // phones accept.
+        let on = internet(Some("home.example.net"));
+        match saved(answered(&mut s, Command::NetworkSet(on.clone())).await.0) {
+            ConfigDone::NetworkSaved(n) => assert_eq!(n, on),
+            other => panic!("{other:?}"),
+        }
+        match read(&mut s, Command::NetworkGet(Empty {})).await {
+            ReadResult::Answered(OkResult::Network(v)) => assert_eq!(v.saved, on),
+            other => panic!("{other:?}"),
+        }
+        for bad in [None, Some("127.0.0.1"), Some("0.0.0.0"), Some("home.1x")] {
+            assert_eq!(
+                not_run(&mut s, Command::NetworkSet(internet(bad))).await,
+                Refusal::Error(ErrorCode::InvalidSetting),
+                "{bad:?}"
+            );
+        }
         let off = spec(false, None, 28443);
         match saved(answered(&mut s, Command::NetworkSet(off.clone())).await.0) {
             ConfigDone::NetworkSaved(n) => assert_eq!(n, off),
@@ -1467,6 +1726,15 @@ mod config {
         within(h.lock_now().saved()).await.unwrap();
         assert_eq!(
             not_run(&mut s, set(true)).await,
+            Refusal::Error(ErrorCode::ConfigLocked)
+        );
+        // Internet access is not switched on during the lock either.
+        assert_eq!(
+            not_run(
+                &mut s,
+                Command::NetworkSet(internet(Some("home.example.net")))
+            )
+            .await,
             Refusal::Error(ErrorCode::ConfigLocked)
         );
         assert!(!has(&h));
@@ -1664,6 +1932,673 @@ mod config {
             }
             other => panic!("{other:?}"),
         }
+        within(h.shutdown()).await;
+    }
+
+    // ------------------------------------------------------------ execution profiles (S5a)
+
+    mod exec {
+        use bridge_admin::proto::{
+            ConfirmText, EXEC_ACCESS_LABEL, EXEC_REAPPROVE_WORD, EXEC_SHELL_WORD, EnvName,
+            EnvValue, ExecAccess, ExecApproval, ExecClass, ExecConfirm, ExecDetectors, ExecEnvVar,
+            ExecLooseningCode, ExecPath, ExecProfileCreate, ExecProfileId, ExecProfileReapprove,
+            ExecProfileRef, ExecProfileReview, ExecProfileSpec, ExecProfileUpdate, ExecProfileView,
+            ExecProfilesList, ExecPty, ExecReadiness, ExecReviewAction, ExecState, ReapprovalCode,
+        };
+        use bridge_rooms::exec_profile::ReapprovalReason;
+        use bridge_storage::AuditEvent;
+
+        use super::*;
+
+        /// A small real executable on D: a copy of this PC's `cmd.exe` (read only from C).
+        fn copy_exe(dir: &Path, name: &str) -> PathBuf {
+            let system = std::env::var_os("SystemRoot").expect("SystemRoot");
+            let source = Path::new(&system).join("System32").join("cmd.exe");
+            let to = dir.join(name);
+            std::fs::copy(source, &to).unwrap();
+            to
+        }
+
+        fn path(p: &Path) -> ExecPath {
+            ExecPath::new(p.to_str().unwrap()).unwrap()
+        }
+
+        fn spec(exe: &Path, cwd: &[&Path]) -> ExecProfileSpec {
+            ExecProfileSpec {
+                name: DisplayName::new("Claude").unwrap(),
+                path: path(exe),
+                shell: false,
+                entry_files: Bounded::new(vec![]).unwrap(),
+                args: Bounded::new(vec![]).unwrap(),
+                resume_args: None,
+                cwd_choices: Bounded::new(cwd.iter().map(|c| path(c)).collect()).unwrap(),
+                env_set: Bounded::new(vec![ExecEnvVar {
+                    name: EnvName::new("LANG").unwrap(),
+                    value: EnvValue::new("ko_KR.UTF-8").unwrap(),
+                }])
+                .unwrap(),
+                env_pass: Bounded::new(vec![EnvName::new("OPENAI_API_KEY").unwrap()]).unwrap(),
+                approval: ExecApproval {
+                    sign_allow: true,
+                    detectors: ExecDetectors::Basic,
+                    interaction_ttl_sec: 300,
+                },
+                readiness: ExecReadiness::UserConfirm,
+                pty_default: ExecPty {
+                    rows: 40,
+                    cols: 100,
+                },
+            }
+        }
+
+        fn confirm(word: &str, review: &ExecProfileReview) -> Option<ExecConfirm> {
+            Some(ExecConfirm {
+                word: ConfirmText::new(word).unwrap(),
+                review: review.review.clone(),
+            })
+        }
+
+        fn create(spec: ExecProfileSpec, confirm: Option<ExecConfirm>) -> Command {
+            Command::ExecProfileCreate(ExecProfileCreate { spec, confirm })
+        }
+
+        fn update(id: &ExecProfileId, spec: ExecProfileSpec, c: Option<ExecConfirm>) -> Command {
+            Command::ExecProfileUpdate(ExecProfileUpdate {
+                profile_id: id.clone(),
+                spec,
+                confirm: c,
+            })
+        }
+
+        fn reapprove(id: &ExecProfileId, c: Option<ExecConfirm>) -> Command {
+            Command::ExecProfileReapprove(ExecProfileReapprove {
+                profile_id: id.clone(),
+                confirm: c,
+            })
+        }
+
+        fn disable(id: &ExecProfileId) -> Command {
+            Command::ExecProfileDisable(ExecProfileRef {
+                profile_id: id.clone(),
+            })
+        }
+
+        async fn review(s: &mut Session, cmd: Command) -> ExecProfileReview {
+            match answered(s, cmd).await.0 {
+                OkResult::ExecProfileReview(r) => r,
+                other => panic!("not a review: {other:?}"),
+            }
+        }
+
+        async fn listed(s: &mut Session) -> Vec<ExecProfileView> {
+            let list = ExecProfilesList {
+                after: None,
+                limit: PageLimit::new(8).unwrap(),
+            };
+            match read(s, Command::ExecProfilesList(list)).await {
+                ReadResult::Answered(OkResult::ExecProfiles(page)) => {
+                    assert_eq!(page.omitted, 0);
+                    page.items.into_vec()
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn one(list: &[ExecProfileView], id: &ExecProfileId) -> ExecProfileView {
+            list.iter().find(|v| v.profile_id == *id).unwrap().clone()
+        }
+
+        fn prefix(file: &Path) -> String {
+            let hash = bridge_security::rng::sha256(&std::fs::read(file).unwrap());
+            hash[..6].iter().map(|b| format!("{b:02x}")).collect()
+        }
+
+        fn created(ok: OkResult) -> ExecProfileId {
+            match saved(ok) {
+                ConfigDone::ExecProfileCreated(r) => r.profile_id,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// S5a: the daemon measures what the owner typed; a shell is registered only with its
+        /// word and the review it answers; a narrowing update needs nothing, a loosening one the
+        /// word; a changed file needs the PC again and is approved only with the word; a
+        /// disabled profile can't come back; the lock refuses everything that loosens. The
+        /// profiles come back after a restart, and the audit holds IDs and codes only.
+        #[tokio::test]
+        async fn exec_profiles_are_measured_reviewed_and_reapproved() {
+            let (root, pipe, files) = (TestRoot::new(), PipeDir::new(), TestRoot::new());
+            let tool = copy_exe(&files.path(), "tool.exe");
+            let shell = copy_exe(&files.path(), "cmd.exe");
+            let (w1, w2) = (files.path().join("w1"), files.path().join("w2"));
+            std::fs::create_dir(&w1).unwrap();
+            std::fs::create_dir(&w2).unwrap();
+            let h = within(Bridge::start(config(&root))).await.unwrap();
+            let server = serve(&h, &pipe).await;
+            let log = StateLog::new();
+            let mut s = open(&pipe, &log).await;
+            assert!(listed(&mut s).await.is_empty());
+
+            // Refusals before anything is measured or written.
+            let before = unchanged(&h);
+            let missing = files.path().join("missing.exe");
+            let script = files.path().join("tool.cmd");
+            std::fs::write(&script, "@echo off").unwrap();
+            for (cmd, code) in [
+                (
+                    create(spec(&missing, &[&w1]), None),
+                    ErrorCode::FileUnreadable,
+                ),
+                // N2: only `.exe` on Windows.
+                (
+                    create(spec(&script, &[&w1]), None),
+                    ErrorCode::ForbiddenTarget,
+                ),
+                (
+                    create(spec(&tool, &[&files.path().join("nowhere")]), None),
+                    ErrorCode::FileUnreadable,
+                ),
+                (
+                    create(spec(&tool, &[&w1, &w1]), None),
+                    ErrorCode::InvalidProfile,
+                ),
+            ] {
+                assert_eq!(not_run(&mut s, cmd).await, Refusal::Error(code));
+            }
+            assert!(listed(&mut s).await.is_empty());
+            assert_eq!(unchanged(&h), before);
+
+            // A CLI: no word. The daemon measured the file and canonicalised the folders.
+            let cli = created(
+                answered(&mut s, create(spec(&tool, &[&w1, &w2]), None))
+                    .await
+                    .0,
+            );
+            let v = one(&listed(&mut s).await, &cli);
+            assert_eq!((v.class, v.state), (ExecClass::Cli, ExecState::Approved));
+            assert!(v.canonical_path.as_str().starts_with(r"\\?\"), "{v:?}");
+            assert_eq!(v.file_sha256_prefix.as_str(), prefix(&tool));
+            assert_eq!(v.cwd_choices.as_slice().len(), 2);
+            assert!(v.cwd_choices.as_slice()[0].as_str().starts_with(r"\\?\"));
+            assert_eq!(v.env_set.as_slice()[0].value.as_str(), "ko_KR.UTF-8");
+            assert_eq!(v.env_pass.as_slice()[0].as_str(), "OPENAI_API_KEY");
+            assert_eq!(v.access, ExecAccess::Workdir);
+            assert_eq!(v.access.label(), EXEC_ACCESS_LABEL);
+            assert!(!v.partial_check);
+
+            // A shell: reviewed first; another word, or no word, changes nothing.
+            let first = review(&mut s, create(spec(&shell, &[&w1]), None)).await;
+            assert_eq!(first.action, ExecReviewAction::Create);
+            assert_eq!(
+                (first.class, first.word.as_str()),
+                (ExecClass::Shell, EXEC_SHELL_WORD)
+            );
+            // The review shows what would be stored besides the files.
+            assert!(first.args.as_slice().is_empty() && first.resume_args.is_none());
+            assert_eq!(first.env_set.as_slice()[0].name.as_str(), "LANG");
+            assert_eq!(first.env_set.as_slice()[0].value.as_str(), "ko_KR.UTF-8");
+            assert_eq!(first.env_pass.as_slice()[0].as_str(), "OPENAI_API_KEY");
+            assert_eq!(
+                (
+                    first.approval.sign_allow,
+                    first.approval.interaction_ttl_sec
+                ),
+                (true, 300)
+            );
+            assert_eq!(first.readiness, ExecReadiness::UserConfirm);
+            assert_eq!((first.pty_default.rows, first.pty_default.cols), (40, 100));
+            assert!(!first.truncated);
+            let wrong = review(
+                &mut s,
+                create(spec(&shell, &[&w1]), confirm(EXEC_REAPPROVE_WORD, &first)),
+            )
+            .await;
+            assert_eq!(wrong, first);
+            assert_eq!(listed(&mut s).await.len(), 1);
+            let sh = created(
+                answered(
+                    &mut s,
+                    create(spec(&shell, &[&w1]), confirm(EXEC_SHELL_WORD, &first)),
+                )
+                .await
+                .0,
+            );
+            assert_eq!(one(&listed(&mut s).await, &sh).class, ExecClass::Shell);
+
+            // Narrowing (the last folder and a passed name removed): applied at once.
+            let mut narrow = spec(&tool, &[&w1]);
+            narrow.env_pass = Bounded::new(vec![]).unwrap();
+            assert!(matches!(
+                saved(answered(&mut s, update(&cli, narrow.clone(), None)).await.0),
+                ConfigDone::ExecProfileUpdated(_)
+            ));
+            assert_eq!(
+                one(&listed(&mut s).await, &cli)
+                    .cwd_choices
+                    .as_slice()
+                    .len(),
+                1
+            );
+            // Loosening: every item is shown, nothing changes without the word.
+            let mut loose = narrow.clone();
+            loose.args = Bounded::new(vec![
+                bridge_admin::proto::ExecArg::new("--verbose").unwrap(),
+            ])
+            .unwrap();
+            let r = review(&mut s, update(&cli, loose.clone(), None)).await;
+            assert_eq!(r.word.as_str(), EXEC_REAPPROVE_WORD);
+            assert_eq!(r.loosenings.as_slice(), &[ExecLooseningCode::ArgsChanged]);
+            assert!(one(&listed(&mut s).await, &cli).args.as_slice().is_empty());
+            assert!(matches!(
+                saved(
+                    answered(
+                        &mut s,
+                        update(&cli, loose, confirm(EXEC_REAPPROVE_WORD, &r))
+                    )
+                    .await
+                    .0
+                ),
+                ConfigDone::ExecProfileUpdated(_)
+            ));
+            assert_eq!(one(&listed(&mut s).await, &cli).args.as_slice().len(), 1);
+
+            // The file changed: the identity check marks it, the list shows why.
+            let old_prefix = prefix(&tool);
+            {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&tool)
+                    .unwrap();
+                f.write_all(&[0]).unwrap();
+            }
+            assert_eq!(
+                within(h.exec_identity_check(cli.as_str())).await.unwrap(),
+                vec![ReapprovalReason::FileHashMismatch]
+            );
+            let v = one(&listed(&mut s).await, &cli);
+            assert_eq!(v.state, ExecState::NeedsReapproval);
+            assert_eq!(v.reapproval_reasons.as_slice(), &[ReapprovalCode::FileHash]);
+            assert_eq!(v.file_sha256_prefix.as_str(), old_prefix);
+            // Reapproval: reviewed, refused without the word or with another one.
+            let r = review(&mut s, reapprove(&cli, None)).await;
+            assert_eq!(r.action, ExecReviewAction::Reapprove);
+            assert_eq!(r.word.as_str(), EXEC_REAPPROVE_WORD);
+            assert_eq!(r.reapproval_reasons.as_slice(), &[ReapprovalCode::FileHash]);
+            assert!(
+                r.loosenings
+                    .as_slice()
+                    .contains(&ExecLooseningCode::FileChanged)
+            );
+            assert!(
+                r.file_sha256
+                    .as_str()
+                    .starts_with(&format!("sha256:{}", prefix(&tool)))
+            );
+            assert_ne!(r.old_file_sha256, Some(r.file_sha256.clone()));
+            let again = review(&mut s, reapprove(&cli, confirm(EXEC_SHELL_WORD, &r))).await;
+            assert_eq!(again, r);
+            assert_eq!(
+                one(&listed(&mut s).await, &cli).state,
+                ExecState::NeedsReapproval
+            );
+            assert!(matches!(
+                saved(
+                    answered(&mut s, reapprove(&cli, confirm(EXEC_REAPPROVE_WORD, &r)))
+                        .await
+                        .0
+                ),
+                ConfigDone::ExecProfileReapproved(_)
+            ));
+            let v = one(&listed(&mut s).await, &cli);
+            assert_eq!(v.state, ExecState::Approved);
+            assert!(v.reapproval_reasons.as_slice().is_empty());
+            assert_eq!(v.file_sha256_prefix.as_str(), prefix(&tool));
+            assert!(
+                within(h.exec_identity_check(cli.as_str()))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // During the emergency lock: nothing that loosens, not even a review.
+            within(h.lock_now().saved()).await.unwrap();
+            let mut looser = narrow.clone();
+            looser.approval.sign_allow = false;
+            for cmd in [
+                create(spec(&tool, &[&w1]), None),
+                create(spec(&shell, &[&w2]), None),
+                update(&cli, looser, None),
+                reapprove(&sh, None),
+            ] {
+                let name = cmd.wire_name();
+                assert_eq!(
+                    not_run(&mut s, cmd).await,
+                    Refusal::Error(ErrorCode::ConfigLocked),
+                    "{name}"
+                );
+            }
+            // Narrowing and disabling still work.
+            let mut narrower = narrow.clone();
+            narrower.approval.detectors = ExecDetectors::Off;
+            narrower.args = one(&listed(&mut s).await, &cli).args;
+            assert!(matches!(
+                saved(answered(&mut s, update(&cli, narrower, None)).await.0),
+                ConfigDone::ExecProfileUpdated(_)
+            ));
+            assert!(matches!(
+                saved(answered(&mut s, disable(&sh)).await.0),
+                ConfigDone::ExecProfileDisabled(_)
+            ));
+            // Disabled is final.
+            for cmd in [
+                disable(&sh),
+                reapprove(&sh, None),
+                update(&sh, spec(&shell, &[&w1]), None),
+            ] {
+                let name = cmd.wire_name();
+                assert_eq!(
+                    not_run(&mut s, cmd).await,
+                    Refusal::Error(ErrorCode::ItemNotFound),
+                    "{name}"
+                );
+            }
+
+            // The audit: IDs and codes, never a path, an argument or an environment value.
+            let entries = within(h.audit_log(100)).await.unwrap();
+            let exec: Vec<_> = entries
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.event,
+                        AuditEvent::ExecProfileCreated
+                            | AuditEvent::ExecProfileUpdated
+                            | AuditEvent::ExecProfileApproved
+                            | AuditEvent::ExecProfileDisabled
+                            | AuditEvent::ExecIdentityMismatch
+                    )
+                })
+                .map(|e| (e.event, e.detail.clone().unwrap_or_default()))
+                .collect();
+            let events: Vec<_> = exec.iter().map(|e| e.0).collect();
+            assert_eq!(
+                events,
+                [
+                    AuditEvent::ExecProfileCreated,
+                    AuditEvent::ExecProfileCreated,
+                    AuditEvent::ExecProfileUpdated,
+                    AuditEvent::ExecProfileUpdated,
+                    AuditEvent::ExecIdentityMismatch,
+                    AuditEvent::ExecProfileApproved,
+                    AuditEvent::ExecProfileUpdated,
+                    AuditEvent::ExecProfileDisabled,
+                ]
+            );
+            assert_eq!(exec[1].1, format!("profile={} class=shell", sh.as_str()));
+            assert_eq!(
+                exec[3].1,
+                format!("profile={} loosening=args_changed", cli.as_str())
+            );
+            assert_eq!(
+                exec[4].1,
+                format!("profile={} reason=file_hash", cli.as_str())
+            );
+            for (_, detail) in &exec {
+                assert!(
+                    !detail.contains('\\') && !detail.contains("verbose"),
+                    "{detail}"
+                );
+            }
+
+            // A restart restores both, in their states.
+            server.stop();
+            drop(s);
+            within(h.shutdown()).await;
+            let h = within(Bridge::start(config(&root))).await.unwrap();
+            let pipe2 = PipeDir::new();
+            let _server = serve(&h, &pipe2).await;
+            let mut s = open(&pipe2, &StateLog::new()).await;
+            let list = listed(&mut s).await;
+            assert_eq!(list.len(), 2);
+            assert_eq!(one(&list, &cli).state, ExecState::Approved);
+            assert_eq!(one(&list, &cli).approval.detectors, ExecDetectors::Off);
+            assert_eq!(one(&list, &sh).state, ExecState::Disabled);
+            within(h.shutdown()).await;
+        }
+    }
+
+    // ------------------------------------------------------------- server keys (SEC-KEY-*)
+
+    fn keys_view(r: ReadResult) -> bridge_admin::proto::ServerKeysView {
+        match r {
+            ReadResult::Answered(OkResult::ServerKeys(v)) => v,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn seed_active(h: &BridgeHandle) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = OffsetDateTime::now_utc();
+        within(h.seed_device(DeviceRecord {
+            device_id: id.clone(),
+            name: "phone".into(),
+            platform: "android".into(),
+            cert_serial_hex: "01".into(),
+            not_after: now + time::Duration::days(30),
+            registered_at: now,
+            revoked_at: None,
+            permissions: BTreeSet::new(),
+            device_spki_fingerprint: None,
+        }))
+        .await
+        .unwrap();
+        id
+    }
+
+    /// SEC-KEY-02..08 through the owner's channel, on a temporary store: renewing keeps the pin;
+    /// a prepared key is announced signed by the current one, an ack is counted, a switch needs
+    /// the shown key and survives a restart; the CA reset revokes every device, replaces the CA
+    /// and the server key (also during the lock) and survives a restart. Audit entries for each.
+    #[tokio::test]
+    async fn server_keys_are_renewed_switched_and_reset_on_the_pc() {
+        use base64::Engine as _;
+        use bridge_admin::proto::{Fingerprint, ServerKeyRef};
+        use bridge_security::fingerprint::spki_fingerprint;
+        use bridge_security::identity::{server_key_handover_input, verify_p256_signature};
+        use bridge_storage::AuditEvent;
+
+        let unb64 = |v: &serde_json::Value| {
+            base64::engine::general_purpose::STANDARD
+                .decode(v.as_str().unwrap())
+                .unwrap()
+        };
+        let (root, pipe) = (TestRoot::new(), PipeDir::new());
+        let h = within(Bridge::start(config(&root))).await.unwrap();
+        let first = seed_active(&h).await;
+        let _second = seed_active(&h).await;
+        let server = serve(&h, &pipe).await;
+        let log = StateLog::new();
+        let mut s = open(&pipe, &log).await;
+        let old_fp = h.state().identity.server_fingerprint();
+        let old_spki = h.state().identity.server_spki_der();
+
+        let v = keys_view(read(&mut s, Command::ServerKeysGet(Empty {})).await);
+        assert_eq!(v.fingerprint.as_str(), old_fp);
+        assert!(v.next.is_none());
+        assert!(v.cert.days_left > 800 && !v.cert.renew_due, "{:?}", v.cert);
+        let cert = snapshot(&mut s).await.server_cert.expect("network started");
+        assert!(!cert.renew_due && !cert.key_change_pending);
+
+        // Renewal: same key, same pin.
+        match saved(answered(&mut s, Command::ServerCertRenew(Empty {})).await.0) {
+            ConfigDone::ServerCertRenewed(_) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(h.state().identity.server_fingerprint(), old_fp);
+        assert!(crate::keys::current_notice(&h.state().server_key_next).is_none());
+
+        // Prepare: announced, signed by the current key over exactly the sent bytes.
+        let next = match saved(
+            answered(&mut s, Command::ServerKeyPrepare(Empty {}))
+                .await
+                .0,
+        ) {
+            ConfigDone::ServerKeyPrepared(n) => n,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((next.acked_devices, next.active_devices), (0, 2));
+        assert_eq!(
+            not_run(&mut s, Command::ServerKeyPrepare(Empty {})).await,
+            Refusal::Error(ErrorCode::AlreadyExists)
+        );
+        let notice = crate::keys::current_notice(&h.state().server_key_next).expect("announced");
+        assert_eq!(notice.fingerprint, next.fingerprint.as_str());
+        let field = notice
+            .hello_field(OffsetDateTime::now_utc())
+            .expect("inside the window")
+            .clone();
+        let (next_spki, current_spki) = (unb64(&field["spkiDer"]), unb64(&field["currentSpkiDer"]));
+        assert_eq!(current_spki, old_spki);
+        assert_eq!(spki_fingerprint(&next_spki), next.fingerprint.as_str());
+        let input = server_key_handover_input(
+            h.bridge_id(),
+            &current_spki,
+            &next_spki,
+            field["until"].as_str().unwrap(),
+        );
+        assert!(verify_p256_signature(
+            &old_spki,
+            &input,
+            &unb64(&field["signature"])
+        ));
+        // Another bridge id or another until does not verify.
+        let other = server_key_handover_input(
+            &uuid::Uuid::new_v4().to_string(),
+            &current_spki,
+            &next_spki,
+            field["until"].as_str().unwrap(),
+        );
+        assert!(!verify_p256_signature(
+            &old_spki,
+            &other,
+            &unb64(&field["signature"])
+        ));
+        assert!(
+            snapshot(&mut s)
+                .await
+                .server_cert
+                .unwrap()
+                .key_change_pending
+        );
+
+        // An ack for the announced key is counted once; another key is ignored.
+        let acks = h.state().key_acks.get().expect("set at the start").clone();
+        acks.ack(&first, &old_fp);
+        acks.ack(&first, next.fingerprint.as_str());
+        acks.ack(&first, next.fingerprint.as_str());
+        let mut counted = 0;
+        for _ in 0..250 {
+            let v = keys_view(read(&mut s, Command::ServerKeysGet(Empty {})).await);
+            counted = v.next.unwrap().acked_devices;
+            if counted == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(counted, 1);
+
+        // The switch needs the shown key.
+        let wrong = ServerKeyRef {
+            fingerprint: Fingerprint::new(old_fp.clone()).unwrap(),
+        };
+        assert_eq!(
+            not_run(&mut s, Command::ServerKeyActivate(wrong)).await,
+            Refusal::Error(ErrorCode::FingerprintMismatch)
+        );
+        assert_eq!(h.state().identity.server_fingerprint(), old_fp);
+        let right = ServerKeyRef {
+            fingerprint: next.fingerprint.clone(),
+        };
+        match saved(
+            answered(&mut s, Command::ServerKeyActivate(right.clone()))
+                .await
+                .0,
+        ) {
+            ConfigDone::ServerKeyActivated(r) => assert_eq!(r, right),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            h.state().identity.server_fingerprint(),
+            next.fingerprint.as_str()
+        );
+        assert!(crate::keys::current_notice(&h.state().server_key_next).is_none());
+        assert!(
+            keys_view(read(&mut s, Command::ServerKeysGet(Empty {})).await)
+                .next
+                .is_none()
+        );
+        assert_eq!(
+            not_run(&mut s, Command::ServerKeyActivate(right)).await,
+            Refusal::Error(ErrorCode::NotPending)
+        );
+        // Devices are untouched by a key switch.
+        assert!(h.devices().iter().all(|d| d.revoked_at.is_none()));
+        drop(s);
+        server.stop();
+        within(h.shutdown()).await;
+        drop(h);
+
+        // After a restart: the new key.
+        let h = within(Bridge::start(config(&root))).await.unwrap();
+        assert_eq!(
+            h.state().identity.server_fingerprint(),
+            next.fingerprint.as_str()
+        );
+        let pipe2 = PipeDir::new();
+        let server = serve(&h, &pipe2).await;
+        let mut s = open(&pipe2, &StateLog::new()).await;
+        let old_ca = h.state().identity.device_ca().cert_der().to_vec();
+        // The CA reset works during the lock.
+        within(h.emergency_lock()).await.unwrap();
+        let replaced = match saved(answered(&mut s, Command::DeviceCaReset(Empty {})).await.0) {
+            ConfigDone::DeviceCaReplaced(r) => r,
+            other => panic!("{other:?}"),
+        };
+        let reset_fp = h.state().identity.server_fingerprint();
+        assert_eq!(replaced.fingerprint.as_str(), reset_fp);
+        assert_ne!(reset_fp, next.fingerprint.as_str());
+        assert_ne!(h.state().identity.device_ca().cert_der().to_vec(), old_ca);
+        assert!(h.devices().iter().all(|d| d.revoked_at.is_some()));
+        drop(s);
+        server.stop();
+        within(h.shutdown()).await;
+        drop(h);
+
+        let h = within(Bridge::start(config(&root))).await.unwrap();
+        assert_eq!(h.state().identity.server_fingerprint(), reset_fp);
+        assert_ne!(h.state().identity.device_ca().cert_der().to_vec(), old_ca);
+        assert!(h.devices().iter().all(|d| d.revoked_at.is_some()));
+        let events: Vec<AuditEvent> = within(h.audit_log(500))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event)
+            .collect();
+        for kind in [
+            AuditEvent::ServerCertRenewed,
+            AuditEvent::ServerKeyPrepared,
+            AuditEvent::ServerKeyReplaced,
+            AuditEvent::DeviceCaReplaced,
+        ] {
+            assert_eq!(events.iter().filter(|e| **e == kind).count(), 1, "{kind:?}");
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| **e == AuditEvent::DeviceRevoked)
+                .count(),
+            2
+        );
         within(h.shutdown()).await;
     }
 }

@@ -1398,22 +1398,19 @@ async fn reveal_errors_over_http() {
     assert_eq!(phone.status().await.status, "awaiting_reveal");
     assert_eq!(h.pending_pairing().unwrap().sas, None);
 
-    // Wrong or missing tokens count; the fifth ends the session, even for the right token.
+    // Wrong or missing tokens are refused; however many there are, they end nothing
+    // (SEC-DOS-04), and the right reveal still works.
     let (good, wrong) = (good.to_string(), b64url(&[0; 32]));
-    for (header, status, code) in [
-        (None, 401, "pairing.unauthorized"),
-        (Some("short"), 401, "pairing.unauthorized"),
-        (Some(wrong.as_str()), 401, "pairing.unauthorized"),
-        (Some(wrong.as_str()), 401, "pairing.unauthorized"),
-        (Some(wrong.as_str()), 410, "pairing.locked_out"),
-    ] {
-        let (s, body) = phone.post_reveal(header, &good).await;
-        assert_eq!((s, body), (status, json!({"error": code}).to_string()));
+    for header in [None, Some("short"), Some(wrong.as_str())] {
+        for _ in 0..3 {
+            let (s, body) = phone.post_reveal(header, &good).await;
+            let unauthorized = json!({"error": "pairing.unauthorized"}).to_string();
+            assert_eq!((s, body), (401, unauthorized));
+        }
     }
-    assert_eq!(h.pending_pairing(), None);
-    assert!(phone.approve(&h).await.is_err());
-    assert!(h.devices().is_empty());
-    assert_listener_closes(&phone).await;
+    assert_eq!(phone.status().await.status, "awaiting_reveal");
+    assert_eq!(phone.reveal(&phone.nonce).await.0, 200);
+    assert_eq!(h.pending_pairing().unwrap().sas, Some(phone.code().into()));
 }
 
 /// A request in the v1 format is refused and does not use up the token.
@@ -1497,7 +1494,8 @@ async fn sec_pair_09_listener_route_separation() {
     assert_eq!(s, 404);
 }
 
-/// SEC-PAIR-03 (network): 5 failed attempts terminate the session and close the listener.
+/// SEC-PAIR-03 (network): 5 replays of the token terminate the session and close the listener.
+/// SEC-DOS-04: wrong tokens before them, more than five, end nothing.
 #[tokio::test]
 async fn sec_pair_03_lockout_closes_listener() {
     let h = start().await;
@@ -1505,34 +1503,29 @@ async fn sec_pair_03_lockout_closes_listener() {
     let pc = pairing_client(&p.qr);
     let wrong =
         base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [1u8; 32]);
+    let addr = p.addr;
+    let csr = |token: &str| {
+        let body = csr_body(token);
+        let pc = pc.clone();
+        async move {
+            let r = http(addr, pc, "POST", "/pair/v1/csr", &[], Some(&body)).await;
+            r.map(|(status, _)| status)
+        }
+    };
+    // Loopback is exempt from the per-source share, so all of them reach the session.
+    for _ in 0..10 {
+        assert_eq!(csr(&wrong).await, Ok(401));
+    }
+    assert_eq!(h.active_pairing(), Some(p.session_id));
+    assert_eq!(csr(&p.qr.pairing_token).await, Ok(200));
     let mut statuses = vec![];
     for _ in 0..5 {
-        statuses.push(
-            http(
-                p.addr,
-                pc.clone(),
-                "POST",
-                "/pair/v1/csr",
-                &[],
-                Some(&csr_body(&wrong)),
-            )
-            .await
-            .unwrap()
-            .0,
-        );
+        statuses.push(csr(&p.qr.pairing_token).await.unwrap());
     }
-    assert_eq!(statuses, vec![401, 401, 401, 401, 410]);
-    // Real token no longer works.
-    let r = http(
-        p.addr,
-        pc.clone(),
-        "POST",
-        "/pair/v1/csr",
-        &[],
-        Some(&csr_body(&p.qr.pairing_token)),
-    )
-    .await;
-    assert!(matches!(r, Ok((410, _))) || r.is_err(), "{r:?}");
+    assert_eq!(statuses, vec![401, 401, 401, 401, 401]);
+    // The token no longer works at all.
+    let r = csr(&p.qr.pairing_token).await;
+    assert!(matches!(r, Ok(410)) || r.is_err(), "{r:?}");
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(
         http(p.addr, pc, "GET", "/pair/v1/status/x", &[], None)
@@ -1619,14 +1612,22 @@ async fn sec_proto_ws_validation_and_dedupe() {
     ws.send(cmd("room.list", "", json!({}))).await.unwrap();
     assert_eq!(ws_next(&mut ws).await["payload"]["code"], "proto.invalid");
 
-    // Remote execution is not enabled in this build.
+    // `message.send` belongs to the AI rooms (PROTOCOL §11.3) and must name its room: without a
+    // `roomId` it is malformed (§11.1).
     ws.send(cmd("message.send", "c4", json!({"text":"dir\r"})))
         .await
         .unwrap();
-    assert_eq!(
-        ws_next(&mut ws).await["payload"]["code"],
-        "proto.not_implemented"
-    );
+    assert_eq!(ws_next(&mut ws).await["payload"]["code"], "proto.invalid");
+    // A room that is not an AI room this device may use, including one that does not exist, is
+    // refused without saying which (§10.1, §11): nothing reaches any process.
+    ws.send(cmd(
+        "message.send",
+        "c4b",
+        json!({"roomId":"room-00000000000000000000000000000000","text":"dir\r"}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(ws_next(&mut ws).await["payload"]["code"], "perm.denied");
 
     // Oversized frame: connection is terminated, nothing processed.
     let big = "a".repeat(300 * 1024);
@@ -1769,7 +1770,9 @@ async fn sec_emerg_01_emergency_lock() {
     assert_eq!(s, 200);
 }
 
-/// SEC-NET-01 (daemon level): the daemon refuses to start on a non-loopback address.
+/// SEC-NET-01 (daemon level): the daemon refuses to start on a non-loopback address unless
+/// internet access is on (owner decision 2026-12-08). The "on" case is only validated, never
+/// started: a test must not listen on every address of this PC.
 #[tokio::test]
 async fn sec_net_01_daemon_refuses_external_bind() {
     let mut c = test_config();
@@ -1778,11 +1781,15 @@ async fn sec_net_01_daemon_refuses_external_bind() {
         Bridge::start(c.clone()).await,
         Err(StartError::Config(ConfigError::ExternalNotEnabled(_)))
     ));
+    c.pairing_addr = "203.0.113.5:0".parse().unwrap();
     c.allow_external = true;
-    assert!(matches!(
-        Bridge::start(c).await,
-        Err(StartError::Config(ConfigError::G4GateNotPassed(_)))
-    ));
+    // Internet access with the home-network limits (no /24 group share) is refused: only the
+    // internet limits (what `apply_saved` sets) are accepted.
+    assert_eq!(c.validate(), Err(ConfigError::LooseSourceLimits));
+    use bridge_daemon::netpolicy::SourceLimits;
+    c.service_sources = SourceLimits::SERVICE_INTERNET;
+    c.pairing_sources = SourceLimits::PAIRING_INTERNET;
+    assert_eq!(c.validate(), Ok(()));
 }
 
 /// SEC-EMERG-02 (M1): the emergency lock is part of every re-check (`authorize`), so the WS
@@ -1982,8 +1989,93 @@ async fn sec_pair_wrong_tokens_from_one_source_get_429_and_leave_the_session_ope
         statuses.push(status);
     }
     assert_eq!(statuses, vec![401, 401, 429, 429, 429]);
-    // Three more would have ended it; with two counted, it is still open.
+    // Wrong tokens never end it (SEC-DOS-04); the share only keeps this host away.
     assert_eq!(h.active_pairing(), Some(p.session_id));
+}
+
+/// C5 (SEC-DOS-06): WebSocket commands that are not room commands count per device, over all
+/// its WebSockets. Past the limit each gets `error rate.limited` with its request id; room
+/// commands still work, and so does another device.
+#[tokio::test]
+async fn sec_dos_06_websocket_commands_are_limited_per_device() {
+    use bridge_daemon::netpolicy::DEVICE_COMMANDS;
+    let h = start().await;
+    let d = mint_ok(&h).await;
+    let other = mint_ok(&h).await;
+    let mut first = ws_ready(&h, &d).await;
+    let mut second = ws_ready(&h, &d).await;
+    let half = DEVICE_COMMANDS.max / 2;
+    for (w, (ws, n)) in [
+        (&mut first, half),
+        (&mut second, DEVICE_COMMANDS.max - half),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for i in 0..n {
+            ws.send(cmd("exec.profile.list", &format!("c-{w}-{i}"), json!({})))
+                .await
+                .unwrap();
+            let r = ws_next(ws).await;
+            assert_ne!(r["payload"]["code"], "rate.limited", "{r}");
+        }
+    }
+    for (w, ws) in [&mut first, &mut second].into_iter().enumerate() {
+        ws.send(cmd("exec.profile.list", "over", json!({})))
+            .await
+            .unwrap();
+        let r = ws_next(ws).await;
+        assert_eq!(r["type"], "error");
+        assert_eq!(r["payload"]["code"], "rate.limited", "{r}");
+        assert_eq!(r["clientRequestId"], "over");
+        // Room commands are not counted here (request ids are per device: one each).
+        let rooms = format!("rooms-{w}");
+        ws.send(cmd("room.list", &rooms, json!({}))).await.unwrap();
+        let r = ws_next(ws).await;
+        assert_eq!(r["type"], "room.list.result", "{r}");
+    }
+    let mut third = ws_ready(&h, &other).await;
+    third
+        .send(cmd("exec.profile.list", "fine", json!({})))
+        .await
+        .unwrap();
+    assert_ne!(ws_next(&mut third).await["payload"]["code"], "rate.limited");
+}
+
+/// C5 (SEC-DOS-07): HTTP requests count per device over all its connections, and per source
+/// (here loopback, with its exemption off). Past either share: `429 rate.limited`.
+#[tokio::test]
+async fn sec_dos_07_http_requests_are_limited_per_device_and_per_source() {
+    use bridge_daemon::netpolicy::{DEVICE_HTTP_REQUESTS, SourceLimits};
+    let h = start().await;
+    let d = mint_ok(&h).await;
+    for _ in 0..DEVICE_HTTP_REQUESTS.max {
+        assert_eq!(whoami(&h, client(&h, Some(&d))).await.unwrap().0, 200);
+    }
+    let (status, body) = whoami(&h, client(&h, Some(&d))).await.unwrap();
+    assert_eq!(
+        (status, body.as_str()),
+        (429, r#"{"error":"rate.limited"}"#)
+    );
+    let other = mint_ok(&h).await;
+    assert_eq!(whoami(&h, client(&h, Some(&other))).await.unwrap().0, 200);
+
+    let h = start_with(BridgeConfig {
+        service_sources: SourceLimits {
+            per_source_requests: 3,
+            exempt_loopback: false,
+            ..SourceLimits::SERVICE
+        },
+        ..test_config()
+    })
+    .await;
+    let devices = [mint_ok(&h).await, mint_ok(&h).await];
+    let mut statuses = vec![];
+    for n in 0..5 {
+        let dev = &devices[n % 2];
+        statuses.push(whoami(&h, client(&h, Some(dev))).await.unwrap().0);
+    }
+    assert_eq!(statuses, [200, 200, 200, 429, 429]);
 }
 
 /// SEC-PAIR-DOS-01 (L2): a slow-body client on the pairing listener is answered 408 (with the

@@ -29,23 +29,36 @@
 //! - [`config`]: the SSH/DB configuration screens: their lists, and the one dialog of each
 //!   change with the CLI's typed confirmations.
 //! - [`profile_form`]: the profile form, checked with `bridge-rooms`' own rules.
+//! - [`exec_profile`]: the AI CLI profile form, checked with `bridge-rooms`' own rules.
+//! - [`ai_group`]: the AI talk group screens (root folder, agents, participants): forms and rules.
+//! - [`mcp`]: the MCP connection screen (feature switches, port, verified CLI versions, each
+//!   agent's CLI config): rules, the one-time token window and the model list step.
+//! - [`schedule`]: the "AI 예약" screen's rules and dialogs (its admin commands are not wired yet).
 //! - [`convert`]: the one thin conversion from bridge-admin's results into this crate's enums.
 //! - [`app`]: [`app::AppVm`], which ties them together.
+//! - [`look`]: the dim headline's bright words and the section labels (Mono Dusk).
+//! - [`grain`]: the stippled backdrop's dots and how they react to the mouse.
 //! - [`text`]: every Korean text, with exhaustive matches.
 
 pub mod abandon;
 pub mod actions;
+pub mod ai_group;
 pub mod app;
 pub mod config;
 pub mod convert;
 pub mod dialog;
+pub mod exec_profile;
 pub mod exit;
 pub mod force;
 pub mod freshness;
+pub mod grain;
 pub mod health;
 pub mod intent;
+pub mod look;
+pub mod mcp;
 pub mod pairing;
 pub mod profile_form;
+pub mod schedule;
 pub mod status;
 pub mod text;
 

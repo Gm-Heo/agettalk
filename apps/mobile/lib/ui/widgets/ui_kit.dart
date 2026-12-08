@@ -7,6 +7,13 @@ library;
 import 'package:flutter/material.dart';
 
 import '../theme.dart';
+import 'dim_headline.dart';
+import 'grain_backdrop.dart';
+
+export 'dim_headline.dart';
+export 'grain_backdrop.dart';
+export 'motion_kit.dart';
+export 'section_label.dart';
 
 /// 상태의 색 계열.
 enum Tone { neutral, accent, warn, danger }
@@ -35,14 +42,18 @@ class StatusDot extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = toneColor(AppPalette.of(context), tone);
+    // 채움↔고리와 색이 함께 부드럽게 바뀐다(모양이 달라 색을 못 봐도 구분된다). 테두리는 늘 같은 색이라
+    // 채운 점의 크기·모양은 그대로다. 움직임이 꺼져 있으면 즉시 바뀐다.
     return ExcludeSemantics(
-      child: Container(
+      child: AnimatedContainer(
+        duration: Motion.of(context, Motion.status),
+        curve: Motion.standard,
         width: size,
         height: size,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
-          color: filled ? c : null,
-          border: filled ? null : Border.all(color: c, width: 1.5),
+          color: filled ? c : Colors.transparent,
+          border: Border.all(color: c, width: 1.5),
         ),
       ),
     );
@@ -71,7 +82,7 @@ class StatusLabel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = AppPalette.of(context);
-    final s = style ?? Theme.of(context).textTheme.bodySmall;
+    final s = style ?? Theme.of(context).textTheme.labelMedium;
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -235,29 +246,6 @@ class NoticeBanner extends StatelessWidget {
   }
 }
 
-/// 목록 위의 작은 구역 이름.
-class SectionLabel extends StatelessWidget {
-  const SectionLabel(this.text, {super.key, this.trailing, this.padding});
-
-  final String text;
-  final Widget? trailing;
-  final EdgeInsetsGeometry? padding;
-
-  @override
-  Widget build(BuildContext context) {
-    final style = Theme.of(context).textTheme.labelMedium;
-    return Padding(
-      padding: padding ?? const EdgeInsets.fromLTRB(Space.x5, Space.x5, Space.x5, Space.x2),
-      child: Row(
-        children: [
-          Expanded(child: Text(text, style: style)),
-          ?trailing,
-        ],
-      ),
-    );
-  }
-}
-
 /// 1px 경계선 카드 (그림자 없음).
 class SurfaceCard extends StatelessWidget {
   const SurfaceCard({
@@ -344,9 +332,9 @@ class Wordmark extends StatelessWidget {
         Text(
           'AGETTALK',
           style: Theme.of(context).textTheme.titleMedium?.copyWith(
-            fontSize: 16,
-            fontWeight: FontWeight.w700,
-            letterSpacing: 2.4,
+            fontSize: 14,
+            fontWeight: FontWeight.w500,
+            letterSpacing: 2.8,
           ),
         ),
       ],
@@ -354,50 +342,62 @@ class Wordmark extends StatelessWidget {
   }
 }
 
-/// 가운데 빈 상태 (아이콘 타일, 제목, 설명, 동작).
+/// 빈 상태 (Mono Dusk): 큰 [DimHeadline] + 한 줄 설명 + 주 버튼 하나. [grain] 이면 뒤에 점 입자를
+/// 깐다(빈 목록·연결 안내 화면 전용).
 class EmptyState extends StatelessWidget {
   const EmptyState({
     super.key,
-    required this.icon,
     required this.title,
+    this.highlight = const [],
     this.message,
     this.action,
+    this.grain = true,
   });
 
-  final IconData icon;
   final String title;
+
+  /// [title] 에서 밝게 보일 단어.
+  final List<String> highlight;
   final String? message;
   final Widget? action;
+  final bool grain;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Center(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.symmetric(horizontal: Space.x8, vertical: Space.x6),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              AppAvatar(icon: icon, size: 64),
-              const SizedBox(height: Space.x5),
-              Text(title, style: theme.textTheme.titleMedium, textAlign: TextAlign.center),
-              if (message != null) ...[
-                const SizedBox(height: Space.x2),
-                Text(
-                  message!,
-                  textAlign: TextAlign.center,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: AppPalette.of(context).textMuted,
-                  ),
+    final p = AppPalette.of(context);
+    // 위쪽은 점 입자(장식), 아래쪽에 제목·설명·주 버튼. 글자 뒤에는 입자를 깔지 않는다.
+    return Column(
+      children: [
+        Expanded(
+          flex: 5,
+          child: grain ? const GrainBackdrop(shape: GrainShape.hills) : const SizedBox.shrink(),
+        ),
+        Expanded(
+          flex: 6,
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(Space.x6, Space.x2, Space.x6, Space.x8),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 440),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    DimHeadline(title, highlight: highlight),
+                    if (message != null) ...[
+                      const SizedBox(height: Space.x3),
+                      Text(message!, style: theme.textTheme.bodyMedium?.copyWith(color: p.textMuted)),
+                    ],
+                    if (action != null) ...[const SizedBox(height: Space.x6), action!],
+                  ],
                 ),
-              ],
-              if (action != null) ...[const SizedBox(height: Space.x6), action!],
-            ],
+              ),
+            ),
           ),
         ),
-      ),
+      ],
     );
   }
 }

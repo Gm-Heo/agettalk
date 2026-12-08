@@ -15,6 +15,7 @@ String serverFrame(
   String? roomId,
   String? sessionId,
   String? clientRequestId,
+  int? sequence,
   DateTime? now,
 }) => jsonEncode({
   'protocolVersion': 1,
@@ -23,20 +24,40 @@ String serverFrame(
   'roomId': ?roomId,
   'sessionId': ?sessionId,
   'clientRequestId': ?clientRequestId,
-  'sequence': null,
+  'sequence': sequence,
   'timestamp': formatRfc3339(now ?? DateTime.now()),
   'payload': payload,
 });
 
-String helloFrame({required String bridgeId, required String deviceId}) =>
-    serverFrame('hello', {
-      'deviceId': deviceId,
-      'bridgeId': bridgeId,
-      'protocolVersion': 1,
-      'sequence': 0,
-      'permissions': ['room.read', 'room.write', 'room.approve', 'room.create'],
-      'capabilities': ['rooms.v1', 'ssh.v1', 'db.v1', 'approve.v1'],
-    });
+/// [historyEpoch] 를 주면 AI 방 기능(`ai.v1`)도 알린다(§11.1).
+String helloFrame({
+  required String bridgeId,
+  required String deviceId,
+  String? historyEpoch,
+  int sequence = 0,
+  bool aiGroup = false,
+  bool aiOrch = false,
+  bool aiSched = false,
+}) => serverFrame('hello', {
+  'deviceId': deviceId,
+  'bridgeId': bridgeId,
+  'protocolVersion': 1,
+  'sequence': sequence,
+  'historyEpoch': ?historyEpoch,
+  'permissions': ['room.read', 'room.write', 'room.approve', 'room.create'],
+  'capabilities': [
+    'rooms.v1',
+    'ssh.v1',
+    'db.v1',
+    'approve.v1',
+    if (historyEpoch != null) 'ai.v1',
+    // AI Talk 단체방(§12). ai.v1 위에서만 의미가 있다.
+    if (historyEpoch != null && aiGroup) 'ai.group.v1',
+    // 작업·위임(§13.1)과 스케줄(§13.6). ai.group.v1 위에서만 의미가 있다.
+    if (historyEpoch != null && aiGroup && aiOrch) 'ai.orch.v1',
+    if (historyEpoch != null && aiGroup && aiSched) 'ai.sched.v1',
+  ],
+});
 
 String randomB64Url32() => base64Url
     .encode(List<int>.generate(32, (_) => _rng.nextInt(256)))
@@ -57,6 +78,7 @@ Map<String, Object?> challengePayload({
   required String profileDigest,
   required String cwd,
   String? keyId,
+  String? keyFingerprint,
   String? hostKey,
   required String text,
   String? nonce,
@@ -76,6 +98,7 @@ Map<String, Object?> challengePayload({
   'profileDigest': profileDigest,
   'cwd': cwd,
   'keyId': ?keyId,
+  'keyFingerprint': ?keyFingerprint,
   'hostKey': ?hostKey,
   'text': text,
   'textDigest': hexDigestOf(utf8.encode(text)),

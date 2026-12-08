@@ -9,7 +9,9 @@ use crate::limits::{
 };
 use crate::messages::{
     ApprovalResponse, ClientCommand, ClientEnvelope, ControlChallengeRequest, ControlSigned, Empty,
-    InteractionInput, MessageSend, ParsedCommand, ROOM_COMMAND_TYPES, RoomFrame, SyncRequest,
+    HistoryClear, HistoryPage, InteractionInput, LeaseAcquire, LeaseRelease, MAX_HISTORY_PAGE,
+    MAX_KEY_NAME_BYTES, MessageKey, MessageSend, ParsedCommand, ROOM_COMMAND_TYPES, RoomFrame,
+    RoomReady, RoomResize, RoomStart, RoomStop, SyncRequest,
 };
 
 const fn invalid(detail: &'static str) -> ProtocolError {
@@ -127,7 +129,11 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
     }
 
     let command = match env.kind.as_str() {
-        "sync.request" => ClientCommand::SyncRequest(payload::<SyncRequest>(env.payload)?),
+        "sync.request" => {
+            let p: SyncRequest = payload(env.payload)?;
+            check_opt_id(&p.history_epoch)?;
+            ClientCommand::SyncRequest(p)
+        }
         "room.list" => {
             payload::<Empty>(env.payload)?;
             ClientCommand::RoomList
@@ -139,16 +145,113 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
         },
         "message.send" => {
             let p: MessageSend = payload(env.payload)?;
+            check_opt_id(&p.room_id)?;
             check_text(&p.text)?;
             ClientCommand::MessageSend(p)
         }
         "lease.acquire" => {
-            payload::<Empty>(env.payload)?;
-            ClientCommand::LeaseAcquire
+            let p: LeaseAcquire = payload(env.payload)?;
+            check_opt_id(&p.room_id)?;
+            ClientCommand::LeaseAcquire(p)
         }
         "lease.release" => {
+            let p: LeaseRelease = payload(env.payload)?;
+            check_opt_id(&p.room_id)?;
+            ClientCommand::LeaseRelease(p)
+        }
+        "room.ready" => {
+            let p: RoomReady = payload(env.payload)?;
+            check_id(&p.room_id)?;
+            check_id(&p.session_id)?;
+            ClientCommand::RoomReady(p)
+        }
+        "room.start" => {
+            let p: RoomStart = payload(env.payload)?;
+            check_id(&p.room_id)?;
+            ClientCommand::RoomStart(p)
+        }
+        "room.stop" => {
+            let p: RoomStop = payload(env.payload)?;
+            check_id(&p.room_id)?;
+            ClientCommand::RoomStop(p)
+        }
+        "message.key" => {
+            let p: MessageKey = payload(env.payload)?;
+            check_id(&p.room_id)?;
+            if let Some(a) = &p.agent_id {
+                check_id(a)?;
+            }
+            if p.project
+                .as_ref()
+                .is_some_and(|x| x.is_empty() || x.len() > 128)
+            {
+                return Err(invalid("project"));
+            }
+            if p.key.is_empty()
+                || p.key.len() > MAX_KEY_NAME_BYTES
+                || !p.key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            {
+                return Err(invalid("key name"));
+            }
+            ClientCommand::MessageKey(p)
+        }
+        "room.resize" => {
+            let p: RoomResize = payload(env.payload)?;
+            check_id(&p.room_id)?;
+            ClientCommand::RoomResize(p)
+        }
+        "history.page" => {
+            let p: HistoryPage = payload(env.payload)?;
+            check_id(&p.room_id)?;
+            if !(1..=MAX_HISTORY_PAGE).contains(&p.limit) {
+                return Err(invalid("page limit"));
+            }
+            ClientCommand::HistoryPage(p)
+        }
+        "history.clear" => {
+            let p: HistoryClear = payload(env.payload)?;
+            check_id(&p.room_id)?;
+            ClientCommand::HistoryClear(p)
+        }
+        "exec.profile.list" => {
             payload::<Empty>(env.payload)?;
-            ClientCommand::LeaseRelease
+            ClientCommand::ExecProfileList
+        }
+        // AI talk group (PROTOCOL §12.2): decoded strictly by the daemon. A `roomId` in the
+        // payload must be a valid id when present.
+        k if crate::messages::GROUP_COMMAND_TYPES.contains(&k)
+            || crate::messages::TASK_COMMAND_TYPES.contains(&k)
+            || crate::schedule_frames::SCHEDULE_COMMAND_TYPES.contains(&k) =>
+        {
+            if let Some(r) = env.payload.get("roomId") {
+                match r.as_str() {
+                    Some(r) => check_id(r)?,
+                    None => return Err(invalid("roomId")),
+                }
+            }
+            ClientCommand::Group(crate::messages::GroupFrame {
+                kind: env.kind.clone(),
+                payload: env.payload,
+            })
+        }
+        "cert.renew" => {
+            let p: crate::messages::CertRenew = payload(env.payload)?;
+            if p.csr_der.is_empty() || p.csr_der.len() > crate::messages::MAX_CERT_RENEW_CSR_TEXT {
+                return Err(invalid("csrDer length"));
+            }
+            ClientCommand::CertRenew(p)
+        }
+        "server.keyAck" => {
+            let p: crate::messages::ServerKeyAck = payload(env.payload)?;
+            let ok = p.fingerprint.len() == 50
+                && p.fingerprint.starts_with("sha256:")
+                && p.fingerprint[7..]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if !ok {
+                return Err(invalid("fingerprint"));
+            }
+            ClientCommand::ServerKeyAck(p)
         }
         "approval.response" => {
             let p: ApprovalResponse = payload(env.payload)?;
@@ -160,6 +263,7 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
         }
         "interaction.input" => {
             let p: InteractionInput = payload(env.payload)?;
+            check_opt_id(&p.room_id)?;
             check_id(&p.interaction_id)?;
             match (&p.option_id, &p.text) {
                 (Some(o), None) => check_id(o)?,
@@ -384,6 +488,154 @@ mod tests {
         assert!(parse_client_frame(&frame(none)).is_err());
     }
 
+    /// AI room commands (PROTOCOL §11.3): strict payloads, the payload `roomId` is surfaced for
+    /// the daemon's envelope check, and unknown fields (a smuggled path) are refused.
+    #[test]
+    fn ai_room_commands_are_strict() {
+        let ok = |kind: &str, p: Value| parse_client_frame(&frame(base(kind, p))).unwrap();
+        let bad = |kind: &str, p: Value| parse_client_frame(&frame(base(kind, p))).unwrap_err();
+
+        let p = ok(
+            "message.send",
+            json!({"roomId":"r-1","text":"hi","secret":true}),
+        );
+        let ClientCommand::MessageSend(m) = &p.command else {
+            panic!()
+        };
+        assert!(m.secret);
+        assert_eq!(p.command.payload_room_id(), Some("r-1"));
+        // The text never shows in `Debug`.
+        assert!(!format!("{:?}", p.command).contains("hi\""));
+        let p = ok("message.send", json!({"text":"hi"}));
+        assert_eq!(p.command.payload_room_id(), None);
+        assert_eq!(
+            bad("message.send", json!({"text":"hi","cwd":"C:\\"})).code,
+            ErrorCode::ProtoInvalid
+        );
+        assert_eq!(
+            bad("message.send", json!({"text":"hi","roomId":"r\u{1b}"})).code,
+            ErrorCode::ProtoInvalid
+        );
+
+        let p = ok("lease.acquire", json!({"roomId":"r-1","takeover":true}));
+        assert!(matches!(
+            p.command,
+            ClientCommand::LeaseAcquire(LeaseAcquire { takeover: true, .. })
+        ));
+        ok("lease.acquire", json!({}));
+        ok("lease.release", json!({"roomId":"r-1"}));
+        assert!(
+            parse_client_frame(&frame(base("lease.release", json!({"takeover":true})))).is_err()
+        );
+
+        let p = ok(
+            "room.ready",
+            json!({"roomId":"r-1","generation":3,"sessionId":"ses-1"}),
+        );
+        assert_eq!(p.command.payload_room_id(), Some("r-1"));
+        bad("room.ready", json!({"roomId":"r-1"}));
+        // S7: the session of the start is required.
+        bad("room.ready", json!({"roomId":"r-1","generation":3}));
+        bad(
+            "room.ready",
+            json!({"roomId":"r-1","generation":3,"sessionId":"s\u{1b}"}),
+        );
+        ok("room.start", json!({"roomId":"r-1","resume":false}));
+        bad("room.start", json!({"roomId":"r-1"}));
+        bad(
+            "room.start",
+            json!({"roomId":"r-1","resume":false,"args":["--x"]}),
+        );
+        ok("room.stop", json!({"roomId":"r-1"}));
+        bad("room.stop", json!({}));
+        ok("message.key", json!({"roomId":"r-1","key":"ctrl_c"}));
+        for key in ["", "ESC", "\u{1b}", "a-b", "abcdefghijklmnopq"] {
+            bad("message.key", json!({"roomId":"r-1","key":key}));
+        }
+        ok("room.resize", json!({"roomId":"r-1","rows":40,"cols":100}));
+        bad("room.resize", json!({"roomId":"r-1","rows":-1,"cols":100}));
+        bad(
+            "room.resize",
+            json!({"roomId":"r-1","rows":70000,"cols":100}),
+        );
+        let p = ok(
+            "interaction.input",
+            json!({"roomId":"r-1","interactionId":"i","text":"y"}),
+        );
+        assert_eq!(p.command.payload_room_id(), Some("r-1"));
+    }
+
+    /// S7: `sync.request` takes the client's epoch; `history.page` a bounded page of one room.
+    #[test]
+    fn sync_and_history_page_are_strict() {
+        let ok = |kind: &str, p: Value| parse_client_frame(&frame(base(kind, p))).unwrap();
+        let bad = |kind: &str, p: Value| parse_client_frame(&frame(base(kind, p))).unwrap_err();
+        let p = ok(
+            "sync.request",
+            json!({"afterSequence":5,"historyEpoch":"ab12"}),
+        );
+        assert_eq!(
+            p.command,
+            ClientCommand::SyncRequest(SyncRequest {
+                after_sequence: 5,
+                history_epoch: Some("ab12".into())
+            })
+        );
+        ok("sync.request", json!({"afterSequence":0}));
+        bad(
+            "sync.request",
+            json!({"afterSequence":0,"historyEpoch":"a b"}),
+        );
+        bad("sync.request", json!({"afterSequence":-1}));
+        let p = ok(
+            "history.page",
+            json!({"roomId":"r-1","beforeSeq":10,"limit":100}),
+        );
+        assert_eq!(p.command.payload_room_id(), Some("r-1"));
+        ok("history.page", json!({"roomId":"r-1","limit":1}));
+        for limit in [0, 101] {
+            bad("history.page", json!({"roomId":"r-1","limit":limit}));
+        }
+        bad("history.page", json!({"limit":5}));
+        bad(
+            "history.page",
+            json!({"roomId":"r-1","limit":5,"rooms":["x"]}),
+        );
+        // H3: `history.clear` names one room and nothing else.
+        let p = ok("history.clear", json!({"roomId":"r-1"}));
+        assert_eq!(
+            p.command,
+            ClientCommand::HistoryClear(HistoryClear {
+                room_id: "r-1".into()
+            })
+        );
+        assert_eq!(p.command.payload_room_id(), Some("r-1"));
+        bad("history.clear", json!({}));
+        bad("history.clear", json!({"roomId":"r-1","all":true}));
+        bad("history.clear", json!({"roomId":"a b"}));
+    }
+
+    /// `exec.profile.list {}`: no field at all (no profile, path or folder can be named).
+    #[test]
+    fn exec_profile_list_takes_an_empty_payload_only() {
+        let p = parse_client_frame(&frame(base("exec.profile.list", json!({})))).unwrap();
+        assert_eq!(p.command, ClientCommand::ExecProfileList);
+        assert_eq!(p.command.payload_room_id(), None);
+        for extra in [
+            json!({"profileId":"p-1"}),
+            json!({"all":true}),
+            json!({"cwd":"D:\\w"}),
+        ] {
+            assert_eq!(
+                parse_client_frame(&frame(base("exec.profile.list", extra)))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ProtoInvalid
+            );
+        }
+        assert!(parse_client_frame(&frame(base("exec.profile.list", json!([])))).is_err());
+    }
+
     #[test]
     fn device_claims_are_surfaced_for_principal_check() {
         let mut v = base(
@@ -394,5 +646,47 @@ mod tests {
         let p = parse_client_frame(&frame(v)).unwrap();
         assert_eq!(p.device_claim.as_deref(), Some("dev-a"));
         assert_eq!(p.command.payload_device_claim(), Some("dev-b"));
+    }
+
+    /// PROTOCOL §13.6: the schedule commands are group frames too (decoded by the daemon with
+    /// `schedule_frames::parse`); a bad `roomId` is refused here.
+    #[test]
+    fn schedule_commands_are_group_frames() {
+        for k in crate::schedule_frames::SCHEDULE_COMMAND_TYPES {
+            let f = frame(base(k, json!({"roomId": "grp-1", "scheduleId": "sch-1"})));
+            match parse_client_frame(&f).unwrap().command {
+                ClientCommand::Group(g) => assert_eq!(g.kind, k),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(parse_client_frame(&frame(base("schedule.list", json!({"roomId": 7})))).is_err());
+        assert!(
+            parse_client_frame(&frame(base("schedule.list", json!({"roomId": "a b"})))).is_err()
+        );
+    }
+
+    /// PROTOCOL §13.1: the task commands are group frames (decoded by the daemon); a bad
+    /// `roomId` is refused here; the typed payloads refuse unknown fields.
+    #[test]
+    fn task_commands_are_group_frames() {
+        for k in crate::messages::TASK_COMMAND_TYPES {
+            let f = frame(base(k, json!({"roomId": "grp-1", "taskId": "t-1"})));
+            match parse_client_frame(&f).unwrap().command {
+                ClientCommand::Group(g) => assert_eq!(g.kind, k),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(parse_client_frame(&frame(base("task.get", json!({"roomId": 7})))).is_err());
+        let held: crate::messages::TaskResumeHeld = serde_json::from_value(
+            json!({"roomId": "grp-1", "taskId": "t-1", "decision": "mark_failed"}),
+        )
+        .unwrap();
+        assert_eq!(held.decision, crate::messages::HeldChoice::MarkFailed);
+        assert!(
+            serde_json::from_value::<crate::messages::TaskRef>(
+                json!({"roomId": "grp-1", "taskId": "t-1", "agentId": "x"})
+            )
+            .is_err()
+        );
     }
 }

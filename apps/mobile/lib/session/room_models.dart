@@ -181,6 +181,9 @@ class CommandEntry extends RoomEntry {
   int? exitCode;
   String? error;
 
+  /// DB 오류의 거친 코드 (`mysql:1146` 등, L10). 메시지·값은 없다.
+  String? errorDetail;
+
   final StringBuffer _output = StringBuffer();
   int outputBytes = 0;
   bool outputCapped = false;

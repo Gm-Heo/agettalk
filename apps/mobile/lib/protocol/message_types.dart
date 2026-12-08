@@ -63,6 +63,82 @@ abstract final class MessageTypes {
   static const String roomDeleted = 'room.deleted';
   static const String profileListResult = 'profile.list.result';
 
+  // 클라이언트 → 서버, AI 방 (§11.3). `room.create`·`message.send`·`lease.*`·
+  // `approval.response`·`approval.sign`·`interaction.input`·`sync.request` 는 위에 있다.
+  static const String roomReady = 'room.ready';
+  static const String roomStart = 'room.start';
+  static const String roomStop = 'room.stop';
+  static const String messageKey = 'message.key';
+  static const String roomResize = 'room.resize';
+  static const String historyPage = 'history.page';
+  static const String historyClear = 'history.clear';
+  static const String execProfileList = 'exec.profile.list';
+
+  // 서버 → 클라이언트, AI 방 (§11.2, §11.4).
+  static const String messageAccepted = 'message.accepted';
+  static const String roomCreateFailed = 'room.create.failed';
+  static const String messageUser = 'message.user';
+  static const String messageDelivery = 'message.delivery';
+  static const String messageDelta = 'message.delta';
+  static const String screenSnapshot = 'screen.snapshot';
+  static const String roomActivity = 'room.activity';
+  static const String interactionResolved = 'interaction.resolved';
+  static const String leaseLost = 'lease.lost';
+  static const String roomHistoryCleared = 'room.history_cleared';
+  static const String historyUnavailable = 'history.unavailable';
+  static const String historyPageResult = 'history.page.result';
+  static const String historyClearResult = 'history.clear.result';
+  static const String syncGap = 'sync.gap';
+  static const String execProfileListResult = 'exec.profile.list.result';
+
+  // 클라이언트 → 서버, AI 단체방 (§12.2, `ai.group.v1`). `message.send`·`message.key` 는 위에 있다.
+  static const String groupCreate = 'group.create';
+  static const String groupInvite = 'group.invite';
+  static const String groupRemove = 'group.remove';
+  static const String participantStart = 'participant.start';
+  static const String participantStop = 'participant.stop';
+  static const String participantLimited = 'participant.limited';
+  static const String participantNext = 'participant.next';
+  static const String aiProjectsList = 'ai.projects.list';
+  static const String agentIcon = 'agent.icon';
+
+  // 서버 → 클라이언트, AI 단체방 (§12.3).
+  static const String participantState = 'participant.state';
+  static const String messageRouteError = 'message.route_error';
+  static const String aiProjectsListResult = 'ai.projects.list.result';
+  static const String agentIconResult = 'agent.icon.result';
+
+  // 클라이언트 → 서버, 작업·스케줄 (§13.1·§13.6, `ai.orch.v1`·`ai.sched.v1`).
+  static const String taskGet = 'task.get';
+  static const String taskCancel = 'task.cancel';
+  static const String taskResumeHeld = 'task.resume_held';
+  static const String taskApprove = 'task.approve';
+  static const String taskReject = 'task.reject';
+  static const String scheduleApprove = 'schedule.approve';
+  static const String scheduleReject = 'schedule.reject';
+  static const String schedulePause = 'schedule.pause';
+  static const String scheduleResume = 'schedule.resume';
+  static const String scheduleDelete = 'schedule.delete';
+  static const String scheduleList = 'schedule.list';
+
+  // 서버 → 클라이언트, 작업·스케줄 (§13.1·§13.6).
+  static const String taskState = 'task.state';
+  static const String messageAgent = 'message.agent';
+  static const String scheduleCard = 'schedule.card';
+  static const String scheduleCardUpdate = 'schedule.card.update';
+  static const String scheduleState = 'schedule.state';
+  static const String scheduleOccurrence = 'schedule.occurrence';
+  static const String scheduleClock = 'schedule.clock';
+  static const String scheduleListResult = 'schedule.list.result';
+
+  // 기기 인증서 갱신 (PROTOCOL.md §1.3).
+  static const String certRenew = 'cert.renew';
+  static const String certRenewed = 'cert.renewed';
+
+  // 서버 키 인계 (PROTOCOL.md §1.4): 다음 서버 키를 보관했다는 확인과 그 답.
+  static const String serverKeyAck = 'server.keyAck';
+  static const String serverKeyAcked = 'server.keyAcked';
+
   /// §10.2 의 13개 type (Rust `bridge_protocol::ROOM_COMMAND_TYPES` 와 같다).
   static const Set<String> roomCommands = {
     roomCreate,
@@ -91,6 +167,36 @@ abstract final class MessageTypes {
     controlChallengeRequest,
     controlSigned,
     ...roomCommands,
+    roomReady,
+    roomStart,
+    roomStop,
+    messageKey,
+    roomResize,
+    historyPage,
+    historyClear,
+    execProfileList,
+    groupCreate,
+    groupInvite,
+    groupRemove,
+    participantStart,
+    participantStop,
+    participantLimited,
+    participantNext,
+    aiProjectsList,
+    agentIcon,
+    taskGet,
+    taskCancel,
+    taskResumeHeld,
+    taskApprove,
+    taskReject,
+    scheduleApprove,
+    scheduleReject,
+    schedulePause,
+    scheduleResume,
+    scheduleDelete,
+    scheduleList,
+    certRenew,
+    serverKeyAck,
   };
 
   static const Set<String> serverToClient = {
@@ -126,5 +232,34 @@ abstract final class MessageTypes {
     approvalKeyPending,
     roomDeleted,
     profileListResult,
+    messageAccepted,
+    roomCreateFailed,
+    messageUser,
+    messageDelivery,
+    messageDelta,
+    screenSnapshot,
+    roomActivity,
+    interactionResolved,
+    leaseLost,
+    roomHistoryCleared,
+    historyUnavailable,
+    historyPageResult,
+    historyClearResult,
+    syncGap,
+    execProfileListResult,
+    participantState,
+    messageRouteError,
+    aiProjectsListResult,
+    agentIconResult,
+    taskState,
+    messageAgent,
+    scheduleCard,
+    scheduleCardUpdate,
+    scheduleState,
+    scheduleOccurrence,
+    scheduleClock,
+    scheduleListResult,
+    certRenewed,
+    serverKeyAcked,
   };
 }

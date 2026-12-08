@@ -330,6 +330,14 @@ fn chain() -> &'static [Index] {
             },
             rooms: Default::default(),
             network: Default::default(),
+            exec_profiles: Default::default(),
+            history: None,
+            cert_grace: Default::default(),
+            last_seen: Default::default(),
+            retention: Default::default(),
+            key_change: Default::default(),
+            ai: Default::default(),
+            orch: Default::default(),
         };
         let mut snap = db::initialize(&mut conn, &sealer, db::SCHEMA, state).unwrap();
         let mut all = vec![snap.index.clone()];
@@ -2850,7 +2858,7 @@ const V2_0: Version = Version(0, 2, 0);
 const STEP_2: Step = &[("extra", "CREATE TABLE extra (id INTEGER PRIMARY KEY)")];
 const STEP_3: Step = &[("more", "CREATE TABLE more (id INTEGER PRIMARY KEY)")];
 /// Two migrations more than the real schema. (The name is older than the real schema 2.)
-const SCHEMA_3: &[Step] = &[db::V1, db::V2, db::V3, db::V4, STEP_2, STEP_3];
+const SCHEMA_3: &[Step] = &[db::V1, db::V2, db::V3, db::V4, db::V5, STEP_2, STEP_3];
 
 /// Options with a record root of their own, next to the one of [`TestKey`]. So a store made with
 /// them has no record as far as the rest of these tests is concerned, like one from before there
@@ -2942,7 +2950,7 @@ fn f1_facts_from_real_stores_are_accepted() {
     expect_update(db::SCHEMA, 2, true);
     let old_db = std::fs::read(data.join(STORE_DIR).join("bridge.db")).unwrap();
     // After a migration.
-    const SCHEMA_2: &[Step] = &[db::V1, db::V2, db::V3, db::V4, STEP_2];
+    const SCHEMA_2: &[Step] = &[db::V1, db::V2, db::V3, db::V4, db::V5, STEP_2];
     drop(Store::open_with_schema(options(&place, V2_0), SCHEMA_2).unwrap());
     expect_update(SCHEMA_2, 3, true);
     // The anchor is one generation behind.
@@ -3356,13 +3364,13 @@ fn a_process_killed_while_migrating_to_schema_3_never_needs_a_review() {
 /// the defaults: same-network access off.
 #[test]
 fn a_stop_at_any_boundary_of_the_migration_to_schema_4_never_needs_a_review() {
-    assert_eq!(db::SCHEMA.len(), 4, "the real schema is 4");
     stop_at_every_boundary_of_one_migration(4);
     let t = TestKey::empty();
     let place = Place::of(&t);
     old_store(&place, 3);
-    start_up(&place, db::SCHEMA, V1_0, &Stops::none()).unwrap();
-    let opened = Opened::new(&t.data(), db::SCHEMA);
+    let schema = &db::SCHEMA[..4];
+    start_up(&place, schema, V1_0, &Stops::none()).unwrap();
+    let opened = Opened::new(&t.data(), schema);
     assert_eq!(
         opened.current.state.network,
         crate::network::NetworkSettings::default()
@@ -3372,6 +3380,26 @@ fn a_stop_at_any_boundary_of_the_migration_to_schema_4_never_needs_a_review() {
 #[test]
 fn a_process_killed_while_migrating_to_schema_4_never_needs_a_review() {
     kill_at_every_boundary_of_one_migration(4);
+}
+
+/// S4a: the same for the migration from schema 4 to 5 (execution profiles, AI room fields). A
+/// migrated store has no execution profile.
+#[test]
+fn a_stop_at_any_boundary_of_the_migration_to_schema_5_never_needs_a_review() {
+    assert_eq!(db::SCHEMA.len(), 5, "the real schema is 5");
+    stop_at_every_boundary_of_one_migration(5);
+    let t = TestKey::empty();
+    let place = Place::of(&t);
+    old_store(&place, 4);
+    start_up(&place, db::SCHEMA, V1_0, &Stops::none()).unwrap();
+    let opened = Opened::new(&t.data(), db::SCHEMA);
+    assert_eq!(opened.version, 5);
+    assert!(opened.current.state.exec_profiles.is_empty());
+}
+
+#[test]
+fn a_process_killed_while_migrating_to_schema_5_never_needs_a_review() {
+    kill_at_every_boundary_of_one_migration(5);
 }
 
 // ------------------------------------------------------------------ process kill

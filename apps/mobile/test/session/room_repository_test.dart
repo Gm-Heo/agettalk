@@ -287,6 +287,7 @@ void main() {
       'profileDigest': List.filled(32, 0xab),
       'cwd': wire['cwd'],
       'keyId': '',
+      'keyFingerprint': '',
       'hostKey': wire['hostKey'],
       'text': wire['text'],
       'textDigest': decodeHexDigest(wire['textDigest']! as String),

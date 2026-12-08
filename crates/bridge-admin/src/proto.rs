@@ -1825,7 +1825,8 @@ wire_enum! {
         /// A link-local or cloud metadata target. Never registered.
         ForbiddenTarget = "forbiddenTarget",
         /// The named profile, SSH key, host key, approval key or device isn't there (or a
-        /// profile isn't enabled any more).
+        /// profile isn't enabled any more). For `execProfileCwdLabelsSet` also: the profile is
+        /// no longer the one that was read (`expectedDigest`); read the list again.
         ItemNotFound = "itemNotFound",
         /// The file on this PC can't be read: missing, a link, not a file or too large.
         FileUnreadable = "fileUnreadable",
@@ -1859,6 +1860,11 @@ wire_enum! {
         ConfigSaveUnknown = "configSaveUnknown",
         /// `networkSet` with values that this build doesn't accept. Nothing was saved.
         InvalidSetting = "invalidSetting",
+        /// `historyClear` (H4): the room's process runs; stop it first. Nothing was deleted.
+        RoomRunning = "roomRunning",
+        /// `backupInspect` or `backupRestore`: wrong passphrase, or the file was changed or
+        /// damaged (the two can't be told apart). Nothing was changed.
+        WrongPassphrase = "wrongPassphrase",
         /// The daemon couldn't build its real reply. This says nothing about the request, which
         /// may have taken effect.
         ReplyUnavailable = "replyUnavailable",
@@ -1970,7 +1976,9 @@ impl<K: LabelName> Label<K> {
         }
     }
 
-    fn wire(&self) -> &str {
+    /// The text on the wire: a known name, or the unrecognized one as received (for display
+    /// only, never to decide anything).
+    pub fn wire(&self) -> &str {
         match &self.0 {
             LabelRepr::Known(known) => known.name(),
             LabelRepr::Unrecognized(text) => text,
@@ -2833,9 +2841,1477 @@ strict_struct! {
 
 opaque_debug!(ApprovalKeyApprove);
 
+// ------------------------------------------------------------------------------------------
+// Execution profiles of AI CLI rooms (S5a, design `ai-cli-rooms.md` §0 AI-D1, §3)
+// ------------------------------------------------------------------------------------------
+//
+// PC only, like the SSH/DB profiles: a phone never names a path, an argument or an environment
+// value. The owner sends what was typed (the path, the arguments, the folder candidates, the
+// environment and the policy); **the daemon measures** the file itself (canonical path, size,
+// file ID and SHA-256, `bridge_os::exe_identity`) and canonicalises the folders. Nothing here can
+// carry a hash for the daemon to take over.
+//
+// A change that needs the owner's typed word (a shell, a reapproval, an update that loosens) is
+// first answered with [`ExecProfileReview`]: **nothing is changed then**. It lists what the change
+// does (the loosenings, the measured file) and the word to type. The same command sent again with
+// [`ExecConfirm`] (the word and the review's `review` digest) is applied only if the daemon gets
+// the very same review again; otherwise it answers with the new review. A change that only
+// narrows needs no word. The text checks here are about form only; the daemon checks every value
+// again with `bridge_rooms::exec_profile`.
+
+/// Execution profiles in one `execProfiles` reply. The daemon also ends a page early so that it
+/// fits the reply limit (long canonical paths).
+pub const EXEC_PROFILES_PAGE_MAX: usize = 8;
+/// Arguments of one argv (as `bridge_rooms::exec_profile::MAX_ARGS`).
+pub const EXEC_ARGS_MAX: usize = 64;
+/// Working folder choices (as `MAX_CWD_CHOICES`).
+pub const EXEC_CWD_MAX: usize = 16;
+/// Interpreter entry files (as `MAX_ENTRY_FILES`).
+pub const EXEC_ENTRY_FILES_MAX: usize = 8;
+/// `envSet` entries, and `envPass` names (as `MAX_ENV_SET`, `MAX_ENV_PASS`).
+pub const EXEC_ENV_MAX: usize = 64;
+/// Longest working-folder label, in UTF-8 bytes (as `MAX_CWD_LABEL_BYTES`).
+pub const EXEC_CWD_LABEL_MAX_BYTES: usize = 64;
+/// Distinct loosening kinds (`bridge_rooms::exec_profile::ExecLoosening` has 19).
+pub const EXEC_LOOSENINGS_MAX: usize = 32;
+/// Distinct reapproval reasons.
+pub const EXEC_REASONS_MAX: usize = 8;
+/// What every execution profile's access is, to show as it is (AI-D10, `ai-cli-rooms.md` §8).
+/// Never "Restricted", "Workspace", "제한 모드", "격리됨" or "샌드박스".
+pub const EXEC_ACCESS_LABEL: &str = "작업 폴더 지정: 격리 아님, 이 PC 사용자 계정 권한";
+/// Shown with [`EXEC_ACCESS_LABEL`] (S9, THREAT_MODEL T15b): a prompt the Bridge detects and
+/// the phone answers is a convenience for when the CLI asks; it is no control over the CLI.
+pub const EXEC_APPROVAL_LIMIT_LABEL: &str =
+    "승인 감지는 편의 기능: Bridge는 CLI가 승인 없이 하는 일을 막을 수 없음";
+/// The risk shown with a `shell` profile (§3.4).
+pub const EXEC_SHELL_LABEL: &str = "셸: 보낸 글이 명령으로 실행됨";
+/// The word for registering a shell, or turning a profile into one (§3.4).
+pub const EXEC_SHELL_WORD: &str = "셸 실행";
+/// The word for a reapproval, and for an update that loosens (§3.3).
+pub const EXEC_REAPPROVE_WORD: &str = "재승인";
+
+/// `exec-` and 32 lowercase hex digits (`bridge_rooms` makes them).
+fn is_exec_profile_id(s: &str) -> bool {
+    s.strip_prefix("exec-")
+        .is_some_and(|h| h.len() == 32 && is_lower_hex(h))
+}
+
+/// An absolute path on this PC: 1 to 4096 bytes, no control characters. The daemon applies the
+/// path rules (absolute, `.exe` only on Windows, no device names, ...).
+fn is_exec_path(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)
+}
+
+/// One argv element: at most 4096 bytes, no NUL. It may be empty.
+fn is_exec_arg(s: &str) -> bool {
+    s.len() <= 4096 && !s.contains('\0')
+}
+
+/// `[A-Za-z_][A-Za-z0-9_]*`, at most 256 bytes.
+fn is_env_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 256
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+/// A non-secret environment value: at most 4096 bytes, no NUL.
+fn is_env_value(s: &str) -> bool {
+    s.len() <= 4096 && !s.contains('\0')
+}
+
+/// A working folder's label, or `""` for none: the name rules, at most 64 bytes, and none of
+/// `/`, `\` and `:` (a label must not look like a path; `bridge_rooms::exec_profile::
+/// check_cwd_label` is the same rule).
+fn is_exec_cwd_label(s: &str) -> bool {
+    s.is_empty()
+        || (s.len() <= EXEC_CWD_LABEL_MAX_BYTES
+            && is_valid_name(s)
+            && !s.contains(['/', '\\', ':']))
+}
+
+/// The first 12 lowercase hex digits of a SHA-256.
+fn is_hash_prefix(s: &str) -> bool {
+    s.len() == 12 && is_lower_hex(s)
+}
+
+/// What the owner typed as the confirmation word: 1 to 64 bytes, no control characters. The
+/// daemon compares it with the word that the review asked for.
+fn is_confirm_text(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control)
+}
+
+validated_string!(
+    /// ID of an execution profile.
+    ExecProfileId,
+    is_exec_profile_id
+);
+validated_string!(
+    /// An absolute path on this PC (executable, entry file or folder).
+    ExecPath,
+    is_exec_path
+);
+validated_string!(
+    /// One argv element of an execution profile.
+    ExecArg,
+    is_exec_arg
+);
+validated_string!(
+    /// An environment variable name.
+    EnvName,
+    is_env_name
+);
+validated_string!(
+    /// A non-secret environment value (`envSet`).
+    EnvValue,
+    is_env_value
+);
+validated_string!(
+    /// The owner's label of one working folder, `""` for none. **Shown on the phone.**
+    ExecCwdLabel,
+    is_exec_cwd_label
+);
+validated_string!(
+    /// The first 12 hex digits of a SHA-256, for display.
+    HashPrefix,
+    is_hash_prefix
+);
+validated_string!(
+    /// The confirmation word as typed.
+    ConfirmText,
+    is_confirm_text
+);
+
+wire_enum! {
+    /// `shell` is high risk: what the user sends runs as a command (§3.4).
+    pub enum ExecClass { Cli = "cli", Shell = "shell" }
+}
+
+wire_enum! {
+    /// AI-D10. Shown as [`EXEC_ACCESS_LABEL`].
+    pub enum ExecAccess { Workdir = "workdir" }
+}
+
+impl ExecAccess {
+    /// The one text to show for it.
+    pub fn label(self) -> &'static str {
+        match self {
+            ExecAccess::Workdir => EXEC_ACCESS_LABEL,
+        }
+    }
+}
+
+wire_enum! {
+    pub enum ExecDetectors { Off = "off", Basic = "basic" }
+}
+
+wire_enum! {
+    pub enum ExecReadiness { UserConfirm = "userConfirm", FirstOutput = "firstOutput" }
+}
+
+wire_enum! {
+    pub enum ExecState {
+        Approved = "approved",
+        /// No new start until the PC approves it again (`execProfileReapprove`).
+        NeedsReapproval = "needsReapproval",
+        /// Final.
+        Disabled = "disabled",
+    }
+}
+
+wire_enum! {
+    /// Why a profile needs the PC again (`bridge_rooms::exec_profile::ReapprovalReason`).
+    pub enum ReapprovalCode {
+        FileHash = "fileHash",
+        CanonicalPath = "canonicalPath",
+        SetidBit = "setidBit",
+        EntryFileHash = "entryFileHash",
+        FileId = "fileId",
+        /// The stored profile did not match its digest when the Bridge started.
+        StoredRecord = "storedRecord",
+    }
+}
+
+wire_enum! {
+    /// One way a change does not only narrow a profile
+    /// (`bridge_rooms::exec_profile::ExecLoosening`, the one rule).
+    pub enum ExecLooseningCode {
+        NameChanged = "nameChanged",
+        ClassChanged = "classChanged",
+        PathChanged = "pathChanged",
+        FileChanged = "fileChanged",
+        EntryFilesChanged = "entryFilesChanged",
+        ArgsChanged = "argsChanged",
+        ResumeArgsChanged = "resumeArgsChanged",
+        CwdAdded = "cwdAdded",
+        CwdReordered = "cwdReordered",
+        CwdIndexShifted = "cwdIndexShifted",
+        EnvSetChanged = "envSetChanged",
+        EnvPassAdded = "envPassAdded",
+        AccessChanged = "accessChanged",
+        ConverterChanged = "converterChanged",
+        SignAllowOff = "signAllowOff",
+        DetectorsOn = "detectorsOn",
+        InteractionTtlChanged = "interactionTtlChanged",
+        ReadinessChanged = "readinessChanged",
+        PtyDefaultChanged = "ptyDefaultChanged",
+    }
+}
+
+wire_enum! {
+    /// Which command an [`ExecProfileReview`] answers.
+    pub enum ExecReviewAction { Create = "create", Update = "update", Reapprove = "reapprove" }
+}
+
+strict_struct! {
+    /// One non-secret `envSet` entry.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecEnvVar {
+        pub name: EnvName = "name",
+        pub value: EnvValue = "value",
+    }
+}
+
+strict_struct! {
+    /// AI-D4 and AI-D9.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecApproval {
+        pub sign_allow: bool = "signAllow",
+        pub detectors: ExecDetectors = "detectors",
+        /// 30 to 3600 (the daemon checks).
+        pub interaction_ttl_sec: u32 = "interactionTtlSec",
+    }
+}
+
+strict_struct! {
+    /// Rows 10 to 60, columns 40 to 200 (the daemon checks).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ExecPty {
+        pub rows: u16 = "rows",
+        pub cols: u16 = "cols",
+    }
+}
+
+strict_struct! {
+    /// What the owner registers for an AI CLI, as typed. No hash, size or file ID: the daemon
+    /// measures them. The paths are canonicalised by the daemon too (an argument that is exactly
+    /// one of `entryFiles` as typed becomes its canonical path).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileSpec {
+        pub name: DisplayName = "name",
+        /// The executable. Windows: an absolute path ending in `.exe`.
+        pub path: ExecPath = "path",
+        /// Register it as a shell even if its name doesn't say so. A shell by name always is one.
+        pub shell: bool = "shell",
+        /// Interpreter profiles only (AI-D3).
+        pub entry_files: Bounded<ExecPath, EXEC_ENTRY_FILES_MAX> = "entryFiles",
+        pub args: Bounded<ExecArg, EXEC_ARGS_MAX> = "args",
+        pub resume_args: Option<Bounded<ExecArg, EXEC_ARGS_MAX>> = "resumeArgs",
+        /// 1 to 16 existing folders. A phone picks one by its index.
+        pub cwd_choices: Bounded<ExecPath, EXEC_CWD_MAX> = "cwdChoices",
+        pub env_set: Bounded<ExecEnvVar, EXEC_ENV_MAX> = "envSet",
+        /// Names only: their values are read from the Bridge's environment at start.
+        pub env_pass: Bounded<EnvName, EXEC_ENV_MAX> = "envPass",
+        pub approval: ExecApproval = "approval",
+        pub readiness: ExecReadiness = "readiness",
+        pub pty_default: ExecPty = "ptyDefault",
+    }
+    check = ExecProfileSpec::check;
+}
+
+impl ExecProfileSpec {
+    fn check(&self) -> Result<(), &'static str> {
+        if self.cwd_choices.as_slice().is_empty() {
+            return Err("no working folder");
+        }
+        Ok(())
+    }
+}
+
+strict_struct! {
+    /// The owner's confirmation of an [`ExecProfileReview`]: the word as typed, and the review's
+    /// digest, so that only what was shown is applied.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecConfirm {
+        pub word: ConfirmText = "word",
+        pub review: Sha256Hex = "review",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileCreate {
+        pub spec: ExecProfileSpec = "spec",
+        /// `null` the first time. Needed for a shell.
+        pub confirm: Option<ExecConfirm> = "confirm",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileUpdate {
+        pub profile_id: ExecProfileId = "profileId",
+        pub spec: ExecProfileSpec = "spec",
+        /// `null` the first time. Needed unless the change only narrows.
+        pub confirm: Option<ExecConfirm> = "confirm",
+    }
+}
+
+strict_struct! {
+    /// Measure the profile's files again and approve them. Always needs the word.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileReapprove {
+        pub profile_id: ExecProfileId = "profileId",
+        pub confirm: Option<ExecConfirm> = "confirm",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileRef {
+        pub profile_id: ExecProfileId = "profileId",
+    }
+}
+
+strict_struct! {
+    /// The working folders' labels of a profile that is not disabled, by index (`""`: none; at
+    /// most one per folder, the daemon checks against the profile). Display only: no file is
+    /// measured, no word is needed, the digest and the state stay, and the phone sees them in
+    /// `exec.profile.list.result`. No two folders have the same label (`""` aside).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecCwdLabelsSet {
+        pub profile_id: ExecProfileId = "profileId",
+        pub cwd_labels: Bounded<ExecCwdLabel, EXEC_CWD_MAX> = "cwdLabels",
+        /// The profile's `digest` as the list showed it ([`ExecProfileView::digest`]). The
+        /// labels go by folder position, and the digest covers the folders and their order: if
+        /// the profile changed since it was read, the daemon refuses with `itemNotFound` and
+        /// writes nothing (read the list again).
+        pub expected_digest: Sha256Hex = "expectedDigest",
+    }
+    check = ExecCwdLabelsSet::check;
+}
+
+impl ExecCwdLabelsSet {
+    fn check(&self) -> Result<(), &'static str> {
+        let labels = self.cwd_labels.as_slice();
+        for (i, l) in labels.iter().enumerate() {
+            if !l.as_str().is_empty() && labels[..i].iter().any(|o| o.as_str() == l.as_str()) {
+                return Err("the same folder label twice");
+            }
+        }
+        Ok(())
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfilesList {
+        /// Continue after this profile ID, or `null` for the first page.
+        pub after: Option<ExecProfileId> = "after",
+        pub limit: PageLimit<EXEC_PROFILES_PAGE_MAX> = "limit",
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// AI talk group, PC side (docs/design/ai-talk-group.md §1.2-§1.5, PROTOCOL §12.5)
+// ------------------------------------------------------------------------------------------
+
+/// The preset agent icons: neutral IDs that the PC program and the apps both know (the apps
+/// draw them). `aiAgentIconSet{source:{preset:{id}}}` takes only these.
+pub const PRESET_ICON_IDS: [&str; 24] = [
+    "preset:claude",
+    "preset:codex",
+    "preset:gemini",
+    "preset:generic",
+    "preset:1",
+    "preset:2",
+    "preset:3",
+    "preset:4",
+    "preset:5",
+    "preset:6",
+    "preset:7",
+    "preset:8",
+    "preset:9",
+    "preset:10",
+    "preset:11",
+    "preset:12",
+    "preset:13",
+    "preset:14",
+    "preset:15",
+    "preset:16",
+    "preset:17",
+    "preset:18",
+    "preset:19",
+    "preset:20",
+];
+
+/// The word the owner types to set (or change) the AI root folder. Every running lane ends.
+pub const AI_ROOT_WORD: &str = "루트 변경";
+/// Most warnings in an [`AiRootReview`].
+pub const AI_ROOT_WARNINGS_MAX: usize = 4;
+/// Most elements of a `modelArgs` template (`bridge_rooms::exec_profile::MAX_MODEL_ARGS`).
+pub const AI_MODEL_ARGS_MAX: usize = 4;
+/// Most suggested model names in an [`AiModelCatalog`].
+pub const AI_SUGGESTED_MODELS_MAX: usize = 16;
+/// Most agents in an [`AiParticipantsPage`] (`bridge_storage::exec_profiles::MAX_EXEC_PROFILES`
+/// is lower).
+pub const AI_PARTICIPANTS_MAX: usize = 64;
+/// Most project names in an [`AiProjectsPage`] (`bridge_os::chat_root::MAX_PROJECTS`).
+pub const AI_PROJECTS_MAX: usize = 64;
+
+/// Handles no agent may take: `all` addresses every agent, the rest are labels the Bridge shows
+/// as a sender or actor (`bridge_rooms::talk::RESERVED_HANDLES`,
+/// `bridge_storage::ai_group::RESERVED_HANDLES`).
+const RESERVED_AGENT_HANDLES: [&str; 5] = ["all", "owner", "schedule", "system", "bridge"];
+
+/// `[a-z][a-z0-9_-]{0,31}`, not one of [`RESERVED_AGENT_HANDLES`]
+/// (`bridge_rooms::talk::AgentHandle`).
+fn is_agent_handle(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 32
+        && b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+        && !RESERVED_AGENT_HANDLES.contains(&s)
+}
+
+/// `preset:<id>` (`[a-z0-9][a-z0-9_-]{0,31}`) or `custom:<64 lowercase hex>`
+/// (`bridge_storage::ai_group::icon_ref_ok`).
+fn is_agent_icon_ref(s: &str) -> bool {
+    if let Some(id) = s.strip_prefix("preset:") {
+        let b = id.as_bytes();
+        return !b.is_empty()
+            && b.len() <= 32
+            && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+            && b.iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-');
+    }
+    s.strip_prefix("custom:")
+        .is_some_and(|h| h.len() == 64 && is_lower_hex(h))
+}
+
+/// One of [`PRESET_ICON_IDS`].
+fn is_preset_icon_id(s: &str) -> bool {
+    PRESET_ICON_IDS.contains(&s)
+}
+
+/// The shared model-name rule (`bridge_rooms::exec_profile::validate_model`): 1 to 64 bytes,
+/// the first an ASCII letter or digit, the rest `[A-Za-z0-9._:/@-]`, no `..`.
+fn is_model_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=64).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
+        })
+        && !s.contains("..")
+}
+
+/// One `modelArgs` element: 1 to 64 bytes, no control character. The whole template is checked
+/// by [`is_model_template`].
+fn is_model_arg(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control)
+}
+
+/// The placeholder of a `modelArgs` template.
+const MODEL_PLACEHOLDER: &str = "{model}";
+
+/// The shared template rule (`bridge_rooms::exec_profile::check_model_args`) on elements that
+/// already passed [`is_model_arg`]: `{model}` exactly once; the first element a literal that
+/// starts with `-`; no element `--`; `{model}` is either the tail of an element that starts with
+/// `-` and has `=` before it (`--model={model}`), or a whole element right after a literal that
+/// starts with `-` and has no `=` (`--model`, `{model}`).
+pub fn is_model_template(t: &[ModelArg]) -> bool {
+    let t: Vec<&str> = t.iter().map(ModelArg::as_str).collect();
+    if t.is_empty() || t.len() > AI_MODEL_ARGS_MAX {
+        return false;
+    }
+    let count: usize = t.iter().map(|a| a.matches(MODEL_PLACEHOLDER).count()).sum();
+    if count != 1 || !t[0].starts_with('-') || t[0].contains(MODEL_PLACEHOLDER) {
+        return false;
+    }
+    if t.contains(&"--") {
+        return false;
+    }
+    let Some(at) = t.iter().position(|a| a.contains(MODEL_PLACEHOLDER)) else {
+        return false;
+    };
+    if t[at] == MODEL_PLACEHOLDER {
+        t[at - 1].starts_with('-') && !t[at - 1].contains('=')
+    } else {
+        t[at]
+            .strip_suffix(MODEL_PLACEHOLDER)
+            .is_some_and(|head| head.starts_with('-') && head.contains('='))
+    }
+}
+
+/// A project folder name as the daemon lists it (`bridge_rooms::talk::ProjectName`): 1 to 64
+/// characters and at most 128 bytes, the first a Unicode letter or digit, the rest letters,
+/// digits or `._-`, no trailing dot, no Windows device name (`con`, `nul.txt`, `COM¹`), no
+/// Hangul filler. (The daemon also applies the display-name rule; nothing it lists breaks it.)
+fn is_ai_project_name(s: &str) -> bool {
+    const DEVICES: [&str; 28] = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "com¹",
+        "com²", "com³", "lpt¹", "lpt²", "lpt³",
+    ];
+    let mut chars = s.chars();
+    let stem = s.split('.').next().unwrap_or(s).to_lowercase();
+    s.len() <= 128
+        && s.chars().count() <= 64
+        && chars.next().is_some_and(char::is_alphanumeric)
+        && chars.all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !s.ends_with('.')
+        && !s
+            .chars()
+            .any(|c| matches!(c, '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}'))
+        && !DEVICES.contains(&stem.as_str())
+}
+
+validated_string!(
+    /// An agent's handle in the AI group (`@handle`).
+    AgentHandle,
+    is_agent_handle
+);
+validated_string!(
+    /// An agent icon: `preset:<id>` or `custom:<sha256 hex>` (a stored PNG). Never a path.
+    AgentIconRef,
+    is_agent_icon_ref
+);
+validated_string!(
+    /// One of [`PRESET_ICON_IDS`].
+    PresetIconId,
+    is_preset_icon_id
+);
+validated_string!(
+    /// A model name as the owner typed it. **Unverified**: the CLI decides what it means.
+    ModelName,
+    is_model_name
+);
+validated_string!(
+    /// One element of a `modelArgs` template, such as `--model` or `{model}`.
+    ModelArg,
+    is_model_arg
+);
+validated_string!(
+    /// A project folder directly under the AI root: its name only, never a path.
+    AiProjectName,
+    is_ai_project_name
+);
+
+wire_enum! {
+    /// The agent's CLI family (`bridge_rooms::talk::AdapterKind`). Routing and display only.
+    pub enum AiAdapterKind {
+        Generic = "generic",
+        Claude = "claude",
+        Codex = "codex",
+        Gemini = "gemini",
+    }
+}
+
+wire_enum! {
+    /// Where an agent may run (`bridge_rooms::exec_profile::CwdPolicy`). Inside the digest.
+    pub enum AiCwdPolicy { Choices = "choices", Root = "root" }
+}
+
+wire_enum! {
+    /// Why a folder can't be the AI root: `bridge_os::chat_root::RootError::code`, verbatim.
+    pub enum AiRootRefusal {
+        RootNotAbsolute = "root_not_absolute",
+        RootNotDirectory = "root_not_directory",
+        RootForbidden = "root_forbidden",
+        RootUnsafeOwner = "root_unsafe_owner",
+        RootUnsafeMode = "root_unsafe_mode",
+        RootChanged = "root_changed",
+        RootUnavailable = "root_unavailable",
+    }
+}
+
+wire_enum! {
+    /// With `root_forbidden`: `bridge_os::chat_root::ForbiddenReason::as_str`, verbatim.
+    pub enum AiRootForbidden {
+        Device = "device",
+        Network = "network",
+        FilesystemRoot = "filesystem_root",
+        Home = "home",
+        ContainsHome = "contains_home",
+        DataDir = "data_dir",
+        InstallDir = "install_dir",
+        SystemDir = "system_dir",
+        Link = "link",
+        /// An AI CLI's own configuration folder (`.claude`, `.codex`, `.gemini` below the home
+        /// folder) or a folder inside one.
+        AiCliConfig = "ai_cli_config",
+    }
+}
+
+wire_enum! {
+    /// What the owner must see before the root is saved (`bridge_os::chat_root::RootWarning`).
+    pub enum AiRootWarning {
+        OwnerNotCurrentUser = "owner_not_current_user",
+        CanonicalDiffers = "canonical_differs",
+        /// In a home subfolder that holds keys, credentials or tool settings (`.ssh`, `.aws`,
+        /// `.gnupg`, `.config`, `.kube`, `.docker`, `.npmrc`, `AppData\Roaming`,
+        /// `AppData\Local`, `Library`): allowed, shown.
+        SensitiveFolder = "sensitive_folder",
+    }
+}
+
+strict_struct! {
+    /// `aiSettingsGet`: the AI root folder (`null`: none set) and its revision (0: none set).
+    /// The PC only; the phone never sees the path.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AiSettingsView {
+        pub root_path: Option<ExecPath> = "rootPath",
+        pub revision: SafeU64 = "revision",
+    }
+}
+
+strict_struct! {
+    /// Set the AI root folder. The first send (`confirm: null`) is checked and answered with an
+    /// [`AiRootReview`] (or an [`AiRootRefused`]): **nothing is saved**. The owner sends it again
+    /// with the review's word ([`AI_ROOT_WORD`]) and digest. `expectedRevision`: the revision
+    /// `aiSettingsGet` showed (0: none set); another one is `itemNotFound`, nothing written.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AiSettingsSet {
+        pub root_path: ExecPath = "rootPath",
+        pub expected_revision: SafeU64 = "expectedRevision",
+        pub confirm: Option<ExecConfirm> = "confirm",
+    }
+}
+
+strict_struct! {
+    /// The answer to a first `aiSettingsSet`: **nothing was saved**. `rootPath` is the canonical
+    /// folder that would be saved; `runningLanes` lanes run now and all end when it is saved.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AiRootReview {
+        pub root_path: ExecPath = "rootPath",
+        pub warnings: Bounded<AiRootWarning, AI_ROOT_WARNINGS_MAX> = "warnings",
+        pub running_lanes: u32 = "runningLanes",
+        /// Always `true`: a new root ends every running lane (design §1.4 step 5).
+        pub lanes_end: bool = "lanesEnd",
+        pub word: ConfirmText = "word",
+        pub review: Sha256Hex = "review",
+    }
+}
+
+strict_struct! {
+    /// The folder can't be the AI root: **nothing was saved**. An `ok` answer, because the
+    /// reason is more than an error code ([`ErrorBody`] has no other field).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AiRootRefused {
+        pub reason: AiRootRefusal = "reason",
+        /// Only with `root_forbidden`.
+        pub forbidden: Option<AiRootForbidden> = "forbidden",
+    }
+}
+
+strict_struct! {
+    /// The AI root is saved. `rootChanged`: it is another folder (or the same one with another
+    /// identity) and `lanesEnded` lanes were ended.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AiSettingsSaved {
+        pub revision: SafeU64 = "revision",
+        pub root_changed: bool = "rootChanged",
+        pub lanes_ended: u32 = "lanesEnded",
+    }
+}
+
+strict_struct! {
+    /// Set an agent's handle, adapter kind and icon (outside the digest: no new approval, the
+    /// AI sessions go on). Refused during the emergency lock. `expectedDigest`: as the list
+    /// showed it (`itemNotFound` if the profile changed). A handle another profile has is
+    /// `alreadyExists`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileAgentSet {
+        pub profile_id: ExecProfileId = "profileId",
+        pub handle: Option<AgentHandle> = "handle",
+        pub adapter_kind: AiAdapterKind = "adapterKind",
+        pub icon: Option<AgentIconRef> = "icon",
+        pub expected_digest: Sha256Hex = "expectedDigest",
+    }
+}
+
+strict_struct! {
+    /// An agent's MCP permission (`bridge_rooms::exec_profile::McpAccess`; inside the digest).
+    /// `{on:false, rw:false}`: off (no MCP token, no delegation; the default). `on`: its lane
+    /// sessions may get an MCP token and it may delegate and be delegated to, read-only.
+    /// `rw`: read-write too; **needs `on`** (`{on:false, rw:true}` is a decoding error).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct AiMcpAccess {
+        pub on: bool = "on",
+        pub rw: bool = "rw",
+    }
+    check = AiMcpAccess::check;
+}
+
+impl AiMcpAccess {
+    pub const OFF: AiMcpAccess = AiMcpAccess {
+        on: false,
+        rw: false,
+    };
+    pub const RO: AiMcpAccess = AiMcpAccess {
+        on: true,
+        rw: false,
+    };
+    pub const RW: AiMcpAccess = AiMcpAccess { on: true, rw: true };
+
+    /// `rw` needs `on`.
+    fn check(&self) -> Result<(), &'static str> {
+        if self.rw && !self.on {
+            Err("mcp: rw needs on")
+        } else {
+            Ok(())
+        }
+    }
+}
+
+strict_struct! {
+    /// Set where an agent runs, which model it asks for and its MCP permission. **Inside the
+    /// digest**: anything but narrowing (back to `choices` or the same policy, the same model and
+    /// template, MCP kept or lowered rw → ro → off) is answered with an [`ExecModelReview`]
+    /// first (word [`EXEC_REAPPROVE_WORD`]): switching MCP on or allowing rw is reviewed like a
+    /// model change. Once saved the profile has a new digest, its pending approvals are void and
+    /// its AI sessions end (their MCP tokens are revoked). `modelArgs: null` with a model: the
+    /// adapter kind's default template (`aiModelCatalogGet`); a `generic` agent has none, so it
+    /// must send one (`invalidProfile` otherwise). `mcp` is always sent: a form that only
+    /// changes the model sends the `mcp` the list showed, so it is not switched off by accident.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileModelSet {
+        pub profile_id: ExecProfileId = "profileId",
+        pub cwd_policy: AiCwdPolicy = "cwdPolicy",
+        pub model: Option<ModelName> = "model",
+        pub model_args: Option<Bounded<ModelArg, AI_MODEL_ARGS_MAX>> = "modelArgs",
+        pub mcp: AiMcpAccess = "mcp",
+        pub expected_digest: Sha256Hex = "expectedDigest",
+        pub confirm: Option<ExecConfirm> = "confirm",
+    }
+    check = ExecProfileModelSet::check;
+}
+
+impl ExecProfileModelSet {
+    /// A sent template follows the shared template rule ([`is_model_template`]).
+    fn check(&self) -> Result<(), &'static str> {
+        match &self.model_args {
+            Some(t) if !is_model_template(t.as_slice()) => {
+                Err("modelArgs: {model} must be the value of an option")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+strict_struct! {
+    /// The answer to an `execProfileModelSet` that needs the word: **nothing was changed**.
+    /// The old and the new values, as they would be bound by the digest.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecModelReview {
+        pub profile_id: ExecProfileId = "profileId",
+        pub name: DisplayName = "name",
+        pub old_cwd_policy: AiCwdPolicy = "oldCwdPolicy",
+        pub old_model: Option<ModelName> = "oldModel",
+        pub old_model_args: Option<Bounded<ModelArg, AI_MODEL_ARGS_MAX>> = "oldModelArgs",
+        pub cwd_policy: AiCwdPolicy = "cwdPolicy",
+        pub model: Option<ModelName> = "model",
+        pub model_args: Option<Bounded<ModelArg, AI_MODEL_ARGS_MAX>> = "modelArgs",
+        pub old_mcp: AiMcpAccess = "oldMcp",
+        pub mcp: AiMcpAccess = "mcp",
+        /// Always `true`: the profile's AI sessions end and its approvals are void.
+        pub sessions_end: bool = "sessionsEnd",
+        pub word: ConfirmText = "word",
+        pub review: Sha256Hex = "review",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AiModelCatalogGet {
+        pub adapter_kind: AiAdapterKind = "adapterKind",
+    }
+}
+
+strict_struct! {
+    /// What the PC knows about choosing a model for one adapter kind. **`verified` is `false`**:
+    /// no value here was checked against the real CLI; the owner types the model name.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AiModelCatalog {
+        pub adapter_kind: AiAdapterKind = "adapterKind",
+        /// Empty on purpose (no name is shipped as if verified).
+        pub suggested_models: Bounded<ModelName, AI_SUGGESTED_MODELS_MAX> = "suggestedModels",
+        /// The template filled in when `modelArgs` is `null`; `null` for `generic`.
+        pub default_model_args: Option<Bounded<ModelArg, AI_MODEL_ARGS_MAX>> = "defaultModelArgs",
+        /// Whether the PC may ask the CLI for its model list (off: never run automatically).
+        pub catalog_refresh: bool = "catalogRefresh",
+        pub verified: bool = "verified",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AgentIconPreset {
+        pub id: PresetIconId = "id",
+    }
+}
+
+strict_struct! {
+    /// A PNG file on this PC. The daemon reads it once (at most 32 KiB, square, 32 to 256
+    /// pixels, not a link or device) and keeps the bytes; **the path is never stored, logged or
+    /// sent back**.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AgentIconFile {
+        pub absolute_path: ExecPath = "absolutePath",
+    }
+}
+
 strict_enum! {
-    /// Commands after Hello. There is deliberately no command for external access, processes,
-    /// updates or quarantine. The SSH/DB configuration commands (S5-1) register what a phone may
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum AgentIconSource {
+        Preset(AgentIconPreset) = "preset",
+        File(AgentIconFile) = "file",
+    }
+}
+
+strict_struct! {
+    /// Set an agent's icon (outside the digest). A bad file is `fileUnreadable` (can't be read,
+    /// a link, a device, over 32 KiB) or `invalidProfile` (not a square PNG of 32 to 256
+    /// pixels); too many stored icons is `tooMany`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AiAgentIconSet {
+        pub profile_id: ExecProfileId = "profileId",
+        pub source: AgentIconSource = "source",
+        pub expected_digest: Sha256Hex = "expectedDigest",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AiAgentIconClear {
+        pub profile_id: ExecProfileId = "profileId",
+        pub expected_digest: Sha256Hex = "expectedDigest",
+    }
+}
+
+strict_struct! {
+    /// The icon in effect: `preset:<id>` or `custom:<sha256>`, never a path.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AiAgentIconSaved {
+        pub profile_id: ExecProfileId = "profileId",
+        pub icon: AgentIconRef = "icon",
+    }
+}
+
+wire_enum! {
+    /// Whether an agent can take part now. The daemon does not track it yet: always `unknown`.
+    pub enum AiParticipantState { Unknown = "unknown" }
+}
+
+strict_struct! {
+    /// One execution profile that is not disabled, as an AI group agent.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AiParticipantView {
+        pub profile_id: ExecProfileId = "profileId",
+        pub name: DisplayName = "name",
+        pub handle: Option<AgentHandle> = "handle",
+        pub adapter_kind: AiAdapterKind = "adapterKind",
+        pub icon: Option<AgentIconRef> = "icon",
+        pub cwd_policy: AiCwdPolicy = "cwdPolicy",
+        pub model: Option<ModelName> = "model",
+        pub model_args: Option<Bounded<ModelArg, AI_MODEL_ARGS_MAX>> = "modelArgs",
+        /// The stored MCP permission (inside the digest). In effect only while the profile is
+        /// approved.
+        pub mcp: AiMcpAccess = "mcp",
+        /// The extended digest (`expectedDigest` of the changes above).
+        pub digest: Sha256Hex = "digest",
+        /// Invited to the AI group.
+        pub participant: bool = "participant",
+        pub state: AiParticipantState = "state",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AiParticipantsPage {
+        pub items: Bounded<AiParticipantView, AI_PARTICIPANTS_MAX> = "items",
+        /// Profiles that could not be shown.
+        pub omitted: u32 = "omitted",
+    }
+}
+
+strict_struct! {
+    /// The project folders directly under the AI root, by name only. `rootSet: false`: no root
+    /// is set (and `names` is empty). A root that can't be opened now is `refused`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AiProjectsPage {
+        pub root_set: bool = "rootSet",
+        pub refused: Option<AiRootRefusal> = "refused",
+        pub names: Bounded<AiProjectName, AI_PROJECTS_MAX> = "names",
+        pub truncated: bool = "truncated",
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// CLI MCP registration, PC side (P3g2; design ai-talk-orchestration.md §9, §13, SEC-REG-01..08,
+// PROTOCOL §13.5)
+// ------------------------------------------------------------------------------------------
+//
+// Every command here is PC-only (the admin channel); a phone never reaches it. Detection reads
+// only the approved profile's hash-checked files and **never runs a binary**. Writing a CLI's
+// own config file needs every gate at once (feature `cli_reg_auto_apply` in effect, which is
+// off in this build; the adapter and version marked verified by the owner; no lane of that
+// CLI running; the file unchanged since the preview; a backup; the typed word). Otherwise the
+// answer is the manual guide with the exact reason. No answer here ever holds a token value,
+// except `mcpStaticTokenIssued`, once, whose value is redacted from `Debug`.
+
+/// Typed to turn an orchestration feature on (`mcpFeatureSet`, `on: true`).
+pub const MCP_FEATURE_WORD: &str = "기능 켜기";
+/// Typed to mark a CLI version verified after the owner's real checklist (`cliVerifiedSet`).
+pub const CLI_VERIFIED_WORD: &str = "실제 확인 완료";
+/// Typed to let the Bridge edit a CLI's config file (`mcpApply`).
+pub const MCP_APPLY_WORD: &str = "설정 파일 수정";
+/// Typed to restore a config file that changed since the Bridge wrote it (`mcpRestore`).
+pub const MCP_RESTORE_WORD: &str = "설정 복원";
+/// Typed to issue an agent's static read-only token (`mcpStaticTokenIssue`).
+pub const MCP_STATIC_TOKEN_WORD: &str = "읽기 토큰 발급";
+/// The MCP port used while none is saved (`mcpStatus.portSaved: false`).
+pub const MCP_DEFAULT_PORT: u16 = 47123;
+/// Features in an [`McpStatusView`] (`bridge_rooms::features::Feature::ALL` has 11).
+pub const MCP_FEATURES_MAX: usize = 16;
+/// Owner-verified versions (as the store's limit).
+pub const MCP_VERIFIED_MAX: usize = 32;
+/// Agents in an [`McpStatusView`].
+pub const MCP_AGENTS_MAX: usize = 64;
+/// Steps of a manual guide.
+pub const MCP_GUIDE_STEPS_MAX: usize = 4;
+/// Longest preview diff, guide snippet or review detail (`bridge_rooms::mcp_reg::MAX_PREVIEW_BYTES`).
+pub const MCP_TEXT_MAX: usize = 4096;
+
+/// 1 to 64 of `[0-9A-Za-z.+-]`: a version as text. The daemon parses it as semver.
+fn is_mcp_version(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+}
+
+/// One line for display: 1 to 256 bytes, no control character.
+fn is_mcp_line(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
+}
+
+/// Text of several lines: at most [`MCP_TEXT_MAX`] bytes, no control character but `\n`.
+fn is_mcp_text(s: &str) -> bool {
+    s.len() <= MCP_TEXT_MAX && !s.chars().any(|c| c.is_control() && c != '\n')
+}
+
+/// `<adapter>-<unix ms>-<12 hex>`: the name of a backup, without any secret or path.
+fn is_mcp_backup_id(s: &str) -> bool {
+    let mut parts = s.split('-');
+    let (Some(a), Some(ms), Some(r), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    matches!(a, "claude" | "codex" | "gemini")
+        && (1..=20).contains(&ms.len())
+        && ms.bytes().all(|b| b.is_ascii_digit())
+        && r.len() == 12
+        && is_lower_hex(r)
+}
+
+validated_string!(
+    /// A CLI version as text (`1.0.50`, `0.46.0-rc.1`).
+    McpVersionText,
+    is_mcp_version
+);
+validated_string!(
+    /// One display line (a guide title, a target file shown as `~/.claude.json`).
+    McpLine,
+    is_mcp_line
+);
+validated_string!(
+    /// Display text of several lines (a preview diff, a guide snippet). Never a token value.
+    McpText,
+    is_mcp_text
+);
+validated_string!(
+    /// The name of one backup in `<data dir>/mcp-backups/`.
+    McpBackupId,
+    is_mcp_backup_id
+);
+
+wire_enum! {
+    /// An orchestration feature (`bridge_rooms::features::Feature::as_str`, verbatim).
+    pub enum McpFeature {
+        McpServer = "mcp_server",
+        McpRead = "mcp_read",
+        McpPost = "mcp_post",
+        DelegationRead = "delegation_read",
+        DelegationWrite = "delegation_write",
+        McpScheduleDraft = "mcp_schedule_draft",
+        Scheduler = "scheduler",
+        SchedulerMonitor = "scheduler_monitor",
+        McpApprovalRequest = "mcp_approval_request",
+        StandingApprovals = "standing_approvals",
+        CliRegAutoApply = "cli_reg_auto_apply",
+    }
+}
+
+wire_enum! {
+    /// A CLI with a registration adapter (`bridge_rooms::mcp_reg::AdapterId`).
+    pub enum McpAdapter { Claude = "claude", Codex = "codex", Gemini = "gemini" }
+}
+
+wire_enum! {
+    /// How an agent's CLI reaches the Bridge's MCP endpoint, as its config file shows it now.
+    /// `auto`: the entry the Bridge wrote (its fingerprint); `manual`: an `agettalk` entry the
+    /// Bridge did not write (pasted from the guide, or changed since); `static_ro`: the agent
+    /// has a live static read-only token; `static_expired`: a token's hash is stored but the
+    /// token no longer works (the Bridge restarted or the emergency lock ended every token:
+    /// tokens live in memory only), so it must be issued again; `unknown`: the file can't be read or parsed.
+    pub enum McpConnection {
+        None = "none",
+        Manual = "manual",
+        Auto = "auto",
+        StaticRo = "static_ro",
+        StaticExpired = "static_expired",
+        Unknown = "unknown",
+    }
+}
+
+wire_enum! {
+    /// Where a detected version came from (static text only, `bridge_rooms::mcp_reg::DetectSource`).
+    pub enum McpDetectSource {
+        PackageJson = "packageJson",
+        VersionInfo = "versionInfo",
+        FolderName = "folderName",
+    }
+}
+
+wire_enum! {
+    /// Why the Bridge does not (or did not) write a CLI's config file itself. Every value leaves
+    /// the manual guide as the way.
+    pub enum McpReason {
+        /// The build constant of the feature is off (a source change, after its gate tests).
+        FeatureNotBuilt = "featureNotBuilt",
+        /// The owner's toggle (or one the feature needs) is off.
+        FeatureOff = "featureOff",
+        /// The profile is not approved now (needs reapproval or disabled).
+        ProfileNotApproved = "profileNotApproved",
+        /// An approved file of the profile no longer has its approved hash: nothing was read.
+        ProfileChanged = "profileChanged",
+        /// No version could be read from the approved files (or the sources disagree).
+        VersionUnknown = "versionUnknown",
+        /// The adapter and version are not in the owner's verified list (SEC-REG-01).
+        NotVerified = "notVerified",
+        /// A lane of this CLI runs: it may rewrite the file itself.
+        LaneRunning = "laneRunning",
+        /// The file is not the one the preview was made from (SEC-REG-02).
+        ChangedSinceReview = "changedSinceReview",
+        /// The backup could not be written: nothing else was done.
+        BackupFailed = "backupFailed",
+        /// A link, a reparse point, not a file, or over 4 MiB (SEC-REG-07).
+        FileRefused = "fileRefused",
+        /// The file does not parse.
+        FileCorrupt = "fileCorrupt",
+        /// A form the Bridge does not edit (comments, duplicate keys, another layout).
+        Unsupported = "unsupported",
+        /// An `agettalk` entry the Bridge does not manage is there.
+        Collision = "collision",
+        /// The CLI can't refer to an environment variable: static read-only token, by hand.
+        ManualOnly = "manualOnly",
+        /// `mcpRemove`: the `agettalk` entry is not the one the Bridge wrote (SEC-REG-05).
+        NotOwned = "notOwned",
+        /// `mcpRemove`/`mcpRestore`: the Bridge has written nothing for this CLI.
+        NothingRecorded = "nothingRecorded",
+        /// The file read back is not what was written, or the semantic check failed.
+        VerifyFailed = "verifyFailed",
+    }
+}
+
+wire_enum! {
+    /// What an [`McpReviewView`] asks the owner to confirm.
+    pub enum McpReviewAction {
+        FeatureOn = "featureOn",
+        CliVerified = "cliVerified",
+        Restore = "restore",
+        StaticToken = "staticToken",
+    }
+}
+
+wire_enum! {
+    /// What applying changes in the config file (`bridge_rooms::mcp_reg::scan::Change`).
+    pub enum McpChange { Added = "added", Replaced = "replaced", Unchanged = "unchanged" }
+}
+
+/// A static read-only MCP token, shown **once** in `mcpStaticTokenIssued`. Wiped on drop,
+/// redacted in `Debug`, never stored by the daemon (only its SHA-256), never logged or audited.
+/// 16 to 128 of `[A-Za-z0-9_-]`.
+#[derive(Clone)]
+pub struct McpStaticToken(Zeroizing<String>);
+
+fn is_mcp_static_token(s: &str) -> bool {
+    (16..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+impl McpStaticToken {
+    pub fn new(text: &str) -> Result<Self, ProtoError> {
+        if is_mcp_static_token(text) {
+            Ok(Self(Zeroizing::new(text.to_owned())))
+        } else {
+            Err(ProtoError::Invalid("McpStaticToken"))
+        }
+    }
+
+    /// The value. Show it once to the owner; never log it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq for McpStaticToken {
+    fn eq(&self, other: &Self) -> bool {
+        let (a, b) = (self.0.as_bytes(), other.0.as_bytes());
+        a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    }
+}
+
+impl Eq for McpStaticToken {}
+
+impl fmt::Debug for McpStaticToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("McpStaticToken(<redacted>)")
+    }
+}
+
+impl<'de> Deserialize<'de> for McpStaticToken {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = McpStaticToken;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a token")
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<McpStaticToken, E> {
+                McpStaticToken::new(s).map_err(|_| E::custom("invalid token"))
+            }
+        }
+        d.deserialize_str(V)
+    }
+}
+
+impl Serialize for McpStaticToken {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+strict_struct! {
+    /// One feature: its build constant, the owner's toggle, and whether it is in effect (both,
+    /// and every feature it needs).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct McpFeatureView {
+        pub feature: McpFeature = "feature",
+        pub built: bool = "built",
+        pub owner_on: bool = "ownerOn",
+        pub effective: bool = "effective",
+    }
+}
+
+strict_struct! {
+    /// A version the owner marked verified after the real checklist (PC only).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpVerifiedView {
+        pub adapter: McpAdapter = "adapter",
+        pub version: McpVersionText = "version",
+    }
+}
+
+strict_struct! {
+    /// One agent whose adapter kind has a registration adapter.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpAgentView {
+        pub profile_id: ExecProfileId = "profileId",
+        pub name: DisplayName = "name",
+        pub adapter: McpAdapter = "adapter",
+        pub connection: McpConnection = "connection",
+        /// The version recorded when the Bridge last wrote this CLI's file (`null`: never).
+        /// Detection itself runs only on `mcpDetect`.
+        pub detected_version: Option<McpVersionText> = "detectedVersion",
+        /// `detectedVersion` is in the owner's verified list.
+        pub verified: bool = "verified",
+        /// A static read-only token works now (`connection` `static_ro`). An expired one
+        /// (`static_expired`) is `false`: it may be issued again.
+        pub static_token: bool = "staticToken",
+        /// A lane of this CLI (any agent of the same adapter) runs now.
+        pub lane_running: bool = "laneRunning",
+        /// The config file, relative to the home folder (`~/.claude.json`).
+        pub target_file: McpLine = "targetFile",
+    }
+}
+
+strict_struct! {
+    /// The answer to `mcpStatus`. Three revisions, one per stored record.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpStatusView {
+        pub features: Bounded<McpFeatureView, MCP_FEATURES_MAX> = "features",
+        pub features_revision: SafeU64 = "featuresRevision",
+        pub port: u16 = "port",
+        /// `false`: no port saved, [`MCP_DEFAULT_PORT`] is shown.
+        pub port_saved: bool = "portSaved",
+        pub settings_revision: SafeU64 = "settingsRevision",
+        pub verified: Bounded<McpVerifiedView, MCP_VERIFIED_MAX> = "verified",
+        pub verified_revision: SafeU64 = "verifiedRevision",
+        pub agents: Bounded<McpAgentView, MCP_AGENTS_MAX> = "agents",
+        /// Agents that could not be shown (a value breaks a rule here) or did not fit.
+        pub omitted: u32 = "omitted",
+    }
+}
+
+strict_struct! {
+    /// Turn an orchestration feature on or off (the owner's toggle). Turning one on: the first
+    /// send (`confirm: null`) is answered with an [`McpReviewView`] ([`MCP_FEATURE_WORD`]),
+    /// nothing saved; a feature whose build constant is off is `mcpRefused{featureNotBuilt}`;
+    /// refused during the emergency lock (`configLocked`). Turning one off needs no word.
+    /// `expectedRevision`: `featuresRevision` as `mcpStatus` showed it (else `itemNotFound`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpFeatureSet {
+        pub feature: McpFeature = "feature",
+        pub on: bool = "on",
+        pub expected_revision: SafeU64 = "expectedRevision",
+        pub confirm: Option<ExecConfirm> = "confirm",
+    }
+}
+
+strict_struct! {
+    /// The loopback port of the MCP endpoint (1024 or above, else `invalidSetting`). No other
+    /// port is ever tried. `expectedRevision`: `settingsRevision`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct McpPortSet {
+        pub port: u16 = "port",
+        pub expected_revision: SafeU64 = "expectedRevision",
+    }
+}
+
+strict_struct! {
+    /// Mark an exact version verified after the owner's real checklist (PC only). Reviewed
+    /// first ([`CLI_VERIFIED_WORD`]); refused during the emergency lock; a version that does not
+    /// parse is `invalidSetting`; one already listed is `alreadyExists`; more than
+    /// [`MCP_VERIFIED_MAX`] is `tooMany`. `expectedRevision`: `verifiedRevision`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CliVerifiedSet {
+        pub adapter: McpAdapter = "adapter",
+        pub version: McpVersionText = "version",
+        pub expected_revision: SafeU64 = "expectedRevision",
+        pub confirm: Option<ExecConfirm> = "confirm",
+    }
+}
+
+strict_struct! {
+    /// Take a version off the verified list (no word: it only narrows). Not listed:
+    /// `itemNotFound`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CliVerifiedRemove {
+        pub adapter: McpAdapter = "adapter",
+        pub version: McpVersionText = "version",
+        pub expected_revision: SafeU64 = "expectedRevision",
+    }
+}
+
+strict_struct! {
+    /// Write the Bridge's entry into the agent's CLI config. `expectedBeforeHash` and `confirm`
+    /// come from the [`McpPreviewView`] the owner saw. Without a matching confirmation the
+    /// answer is that preview again (nothing written); without every gate it is `mcpManual`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpApply {
+        pub profile_id: ExecProfileId = "profileId",
+        pub expected_before_hash: Sha256Hex = "expectedBeforeHash",
+        pub confirm: Option<ExecConfirm> = "confirm",
+    }
+}
+
+strict_struct! {
+    /// Put back the file as it was before the Bridge last wrote it. When the file is still
+    /// exactly what the Bridge wrote, no word is needed; otherwise the first answer is an
+    /// [`McpReviewView`] ([`MCP_RESTORE_WORD`]) that says what differs.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpRestore {
+        pub profile_id: ExecProfileId = "profileId",
+        pub confirm: Option<ExecConfirm> = "confirm",
+    }
+}
+
+strict_struct! {
+    /// Issue the agent's static read-only token, for a CLI that can't refer to an environment
+    /// variable (reviewed first, [`MCP_STATIC_TOKEN_WORD`]). One per agent (`alreadyExists`:
+    /// revoke first). The value is shown once and never kept; read tools only.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpStaticTokenIssue {
+        pub profile_id: ExecProfileId = "profileId",
+        pub confirm: Option<ExecConfirm> = "confirm",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpGuideStep {
+        pub title: McpLine = "title",
+        pub snippet: McpText = "snippet",
+    }
+}
+
+strict_struct! {
+    /// Copy-paste steps. `label` says that they are unverified for the CLI version and that the
+    /// Bridge does not run them. Never a token value (a placeholder at most).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpGuide {
+        pub adapter: McpAdapter = "adapter",
+        pub label: McpLine = "label",
+        pub steps: Bounded<McpGuideStep, MCP_GUIDE_STEPS_MAX> = "steps",
+    }
+}
+
+strict_struct! {
+    /// The answer to `mcpDetect`: static, read-only detection (nothing was run).
+    /// `capabilitiesVerified` is always `false` (the table is from documentation).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpDetectedView {
+        pub profile_id: ExecProfileId = "profileId",
+        pub adapter: McpAdapter = "adapter",
+        pub version: Option<McpVersionText> = "version",
+        pub sources: Bounded<McpDetectSource, 3> = "sources",
+        /// A row of the built-in compatibility table covers the version.
+        pub compat_known: bool = "compatKnown",
+        pub capabilities_verified: bool = "capabilitiesVerified",
+        /// The owner marked this adapter and version verified.
+        pub verified: bool = "verified",
+        /// The Bridge could write the file itself now (ignoring the file's own state).
+        pub auto_apply: bool = "autoApply",
+        pub reason: Option<McpReason> = "reason",
+    }
+}
+
+strict_struct! {
+    /// What applying would change. Nothing was written.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpPlan {
+        pub before_hash: Sha256Hex = "beforeHash",
+        pub after_hash: Sha256Hex = "afterHash",
+        pub change: McpChange = "change",
+        /// Only the new entry; never another part of the file (it may hold someone's secret).
+        pub diff_text: McpText = "diffText",
+        pub word: ConfirmText = "word",
+        pub review: Sha256Hex = "review",
+    }
+}
+
+strict_struct! {
+    /// The answer to `mcpPreview` (and to an `mcpApply` without a matching confirmation).
+    /// `plan: null` when no change can be planned (see `reason`); the guide is always there.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpPreviewView {
+        pub profile_id: ExecProfileId = "profileId",
+        pub adapter: McpAdapter = "adapter",
+        pub target_file: McpLine = "targetFile",
+        pub connection: McpConnection = "connection",
+        pub plan: Option<McpPlan> = "plan",
+        pub guide: McpGuide = "guide",
+        /// Every gate but the typed word holds now.
+        pub auto_apply: bool = "autoApply",
+        pub reason: Option<McpReason> = "reason",
+    }
+}
+
+strict_struct! {
+    /// `mcpApply`, `mcpRemove`, `mcpRestore` not done by the Bridge: the reason and the manual
+    /// guide. `written: false`: the file was not touched. `written: true` only with
+    /// `verifyFailed`: the Bridge wrote, but what it read back is not what it wrote (check the
+    /// file; `mcpRestore` puts back the backup).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpManualView {
+        pub profile_id: ExecProfileId = "profileId",
+        pub adapter: McpAdapter = "adapter",
+        pub reason: McpReason = "reason",
+        pub written: bool = "written",
+        pub guide: McpGuide = "guide",
+    }
+}
+
+strict_struct! {
+    /// A refusal that is more than an error code, with nothing changed (like [`AiRootRefused`]).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct McpRefusedView {
+        pub reason: McpReason = "reason",
+    }
+}
+
+strict_struct! {
+    /// **Nothing was changed**: the owner must type `word`; send the command again with
+    /// `confirm: {word, review}`. `detail`: plain lines of what is confirmed.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpReviewView {
+        pub action: McpReviewAction = "action",
+        pub profile_id: Option<ExecProfileId> = "profileId",
+        pub detail: McpText = "detail",
+        pub word: ConfirmText = "word",
+        pub review: Sha256Hex = "review",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct McpFeatureSaved {
+        pub feature: McpFeature = "feature",
+        pub on: bool = "on",
+        pub revision: SafeU64 = "revision",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct McpPortSaved {
+        pub port: u16 = "port",
+        pub revision: SafeU64 = "revision",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CliVerifiedSaved {
+        pub adapter: McpAdapter = "adapter",
+        pub version: McpVersionText = "version",
+        pub revision: SafeU64 = "revision",
+    }
+}
+
+strict_struct! {
+    /// A config file the Bridge wrote (or found already as wanted: `changed: false`, nothing
+    /// written and no backup).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpWritten {
+        pub profile_id: ExecProfileId = "profileId",
+        pub adapter: McpAdapter = "adapter",
+        pub changed: bool = "changed",
+        pub after_hash: Sha256Hex = "afterHash",
+        /// The backup taken before this write.
+        pub backup: Option<McpBackupId> = "backup",
+    }
+}
+
+strict_struct! {
+    /// The token value, **once**. Enter it in the CLI by hand; it is not kept by the Bridge.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct McpStaticTokenIssued {
+        pub profile_id: ExecProfileId = "profileId",
+        pub token: McpStaticToken = "token",
+    }
+}
+
+strict_enum! {
+    /// Commands after Hello. There is deliberately no command for external access, starting
+    /// processes, updates or quarantine (`cliSessionsEndAll` only ends the AI CLIs). The SSH/DB configuration commands (S5-1) register what a phone may
     /// later pick by ID: profiles, SSH keys, host keys and approval keys. A path in them is only
     /// ever read by the daemon, never written. `shutdownForce` is the only one that can force
     /// anything, and it has no other form: see the module docs.
@@ -2886,6 +4362,124 @@ strict_enum! {
         /// commit. Takes effect for the device's next request, also on live connections.
         /// Giving one is refused during the emergency lock (`configLocked`).
         DevicePermissionSet(DevicePermissionSet) = "devicePermissionSet",
+        /// The execution profiles of AI rooms (S5a), from memory.
+        ExecProfilesList(ExecProfilesList) = "execProfilesList",
+        /// Register an AI CLI. The daemon measures the file. A shell needs the word: the first
+        /// answer is then an [`ExecProfileReview`] and nothing is registered.
+        ExecProfileCreate(ExecProfileCreate) = "execProfileCreate",
+        /// Change a profile that is not disabled. One that loosens needs the word (as above);
+        /// one that only narrows is applied at once. The state stays as it is.
+        ExecProfileUpdate(ExecProfileUpdate) = "execProfileUpdate",
+        /// Measure the files again and approve the profile (`approved`). Always reviewed first.
+        ExecProfileReapprove(ExecProfileReapprove) = "execProfileReapprove",
+        /// Final. Allowed during the emergency lock.
+        ExecProfileDisable(ExecProfileRef) = "execProfileDisable",
+        /// Replace the folder labels. No review and no approval (display only); refused during
+        /// the emergency lock; written with an `execProfileUpdated` audit entry.
+        ExecProfileCwdLabelsSet(ExecCwdLabelsSet) = "execProfileCwdLabelsSet",
+        /// Replace an imported key's file under the same ID (L4). Refused during the lock.
+        SshKeyReplace(SshKeyReplace) = "sshKeyReplace",
+        /// What runs and what was refused, from memory (J2, J3, B5): refused connections, and
+        /// every AI room with its phase and waiting approvals.
+        PcActivity(Empty) = "pcActivity",
+        /// End every AI CLI process now (J4), with a `cliSessionsEnded` audit entry written
+        /// first. Not the emergency lock: nothing else changes, and every room can be started
+        /// again. Allowed during the lock.
+        CliSessionsEndAll(Empty) = "cliSessionsEndAll",
+        /// The retention periods (H4), from memory.
+        RetentionGet(Empty) = "retentionGet",
+        /// Save the retention periods, with an audit entry in the same commit (H4).
+        RetentionSet(RetentionSpec) = "retentionSet",
+        /// Delete the conversation history of one AI room on the PC (H4), like a phone's
+        /// `history.clear`; refused while its process runs (`roomRunning`). A
+        /// `historyCleared` audit entry follows.
+        HistoryClear(RoomRef) = "historyClear",
+        /// The server key and certificate, and an announced next key (SEC-KEY-*), from memory.
+        ServerKeysGet(Empty) = "serverKeysGet",
+        /// A new server certificate for the same key (SEC-KEY-02): the pin stays, no phone
+        /// notices. A `serverCertRenewed` audit entry is written first.
+        ServerCertRenew(Empty) = "serverCertRenew",
+        /// Make a next server key and announce it to phones (SEC-KEY-04). Nothing changes for
+        /// the connections; `alreadyExists` while one is announced.
+        ServerKeyPrepare(Empty) = "serverKeyPrepare",
+        /// Drop the announced next key (`notPending` if none).
+        ServerKeyCancel(Empty) = "serverKeyCancel",
+        /// Switch to the announced key `fingerprint` (SEC-KEY-05). The GUI and the CLI ask for
+        /// [`SERVER_KEY_ACTIVATE_WORD`]. Every connection and the pairing end; phones that did
+        /// not confirm the announcement must be paired again.
+        ServerKeyActivate(ServerKeyRef) = "serverKeyActivate",
+        /// The CA-lost procedure (SEC-KEY-07): a new Device CA and server key, every device
+        /// revoked, every connection and the pairing ended. The GUI and the CLI ask for
+        /// [`DEVICE_CA_RESET_WORD`]. Allowed during the emergency lock (it only takes access).
+        DeviceCaReset(Empty) = "deviceCaReset",
+        /// Replace the sensitive column patterns of a DB profile (L8). Adding is allowed during
+        /// the emergency lock, dropping one is not.
+        ProfileSensitiveSet(ProfileSensitiveSet) = "profileSensitiveSet",
+        /// Write an encrypted backup of the profiles and SSH key files (L5) to a new file, with
+        /// an audit entry first. Refused during the emergency lock.
+        BackupCreate(BackupFileRef) = "backupCreate",
+        /// Decrypt and check a backup file, and show what it holds and its SHA-256. Changes
+        /// nothing.
+        BackupInspect(BackupFileRef) = "backupInspect",
+        /// Add what a backup holds (never replaces). The GUI and the CLI ask for
+        /// [`BACKUP_RESTORE_WORD`]. Refused during the emergency lock.
+        BackupRestore(BackupRestore) = "backupRestore",
+        /// The AI root folder and its revision (ai-talk-group.md §1.4), from the store.
+        AiSettingsGet(Empty) = "aiSettingsGet",
+        /// Set the AI root folder: reviewed first ([`AiRootReview`], word [`AI_ROOT_WORD`]),
+        /// then saved with an `aiSettingsChanged` audit entry (never the path), and every
+        /// running lane ends. Refused during the emergency lock.
+        AiSettingsSet(AiSettingsSet) = "aiSettingsSet",
+        /// An agent's handle, adapter kind and icon (outside the digest).
+        ExecProfileAgentSet(ExecProfileAgentSet) = "execProfileAgentSet",
+        /// An agent's `cwdPolicy`, `model` and `modelArgs` (inside the digest; reviewed).
+        ExecProfileModelSet(ExecProfileModelSet) = "execProfileModelSet",
+        /// What the PC knows about models for one adapter kind (unverified). Reads nothing.
+        AiModelCatalogGet(AiModelCatalogGet) = "aiModelCatalogGet",
+        /// Set an agent's icon from a preset or a PNG file (read once, never kept as a path).
+        AiAgentIconSet(AiAgentIconSet) = "aiAgentIconSet",
+        /// Remove an agent's icon (the apps then draw their default).
+        AiAgentIconClear(AiAgentIconClear) = "aiAgentIconClear",
+        /// Every profile that is not disabled, as an AI group agent.
+        AiParticipantsList(Empty) = "aiParticipantsList",
+        /// The project folders under the AI root, names only.
+        AiProjectsList(Empty) = "aiProjectsList",
+        /// The orchestration features, the MCP port, the verified CLI versions and every
+        /// agent's connection (P3g2). Reads the store and the CLIs' config files; runs nothing.
+        McpStatus(Empty) = "mcpStatus",
+        /// The owner's toggle of one feature (reviewed when turned on; audited).
+        McpFeatureSet(McpFeatureSet) = "mcpFeatureSet",
+        /// The MCP endpoint's loopback port (audited).
+        McpPortSet(McpPortSet) = "mcpPortSet",
+        /// Mark a CLI version verified after the owner's real checklist (reviewed; audited).
+        CliVerifiedSet(CliVerifiedSet) = "cliVerifiedSet",
+        CliVerifiedRemove(CliVerifiedRemove) = "cliVerifiedRemove",
+        /// Static detection of the agent's CLI version from its approved, hash-checked files.
+        /// **Never runs a binary.**
+        McpDetect(ExecProfileRef) = "mcpDetect",
+        /// What applying would change, and the manual guide. Writes nothing.
+        McpPreview(ExecProfileRef) = "mcpPreview",
+        /// Write the Bridge's entry into the CLI's config (every gate, the typed word).
+        McpApply(McpApply) = "mcpApply",
+        /// Remove the entry the Bridge wrote, and only that one.
+        McpRemove(ExecProfileRef) = "mcpRemove",
+        /// Put back the file from before the Bridge's last write.
+        McpRestore(McpRestore) = "mcpRestore",
+        /// Issue the agent's static read-only token (shown once).
+        McpStaticTokenIssue(McpStaticTokenIssue) = "mcpStaticTokenIssue",
+        McpStaticTokenRevoke(ExecProfileRef) = "mcpStaticTokenRevoke",
+        /// The AI talk group's schedules (P4e, PROTOCOL §13.6 "admin side"): no instruction,
+        /// no path, no digest. Reads the store; changes nothing.
+        ScheduleList(Empty) = "scheduleList",
+        /// `active` → `paused` (narrows; allowed during the emergency lock; audited).
+        SchedulePause(ScheduleRef) = "schedulePause",
+        /// `paused` → `active` under the approved digest only (widens: refused during the
+        /// emergency lock and while `scheduler` is off; a changed profile, folder or tzdb is
+        /// `needsReapproval`, approved on the phone only; audited).
+        ScheduleResume(ScheduleRef) = "scheduleResume",
+        /// End and remove a schedule (narrows; the GUI and the CLI ask for
+        /// [`SCHEDULE_DELETE_WORD`]; audited).
+        ScheduleDelete(ScheduleRef) = "scheduleDelete",
     }
 }
 
@@ -4242,6 +5836,8 @@ strict_struct! {
         /// `null` while the network hasn't started.
         pub service_addr: Option<ServiceAddr> = "serviceAddr",
         pub server_key_fingerprint: Option<Fingerprint> = "serverKeyFingerprint",
+        /// The server certificate (SEC-KEY-02). `null` while the network hasn't started.
+        pub server_cert: Option<ServerCertStatus> = "serverCert",
         pub first_run: bool = "firstRun",
         emergency: Emergency = "emergency",
         pub pairing: Option<PairingView> = "pairing",
@@ -4292,6 +5888,7 @@ pub struct SnapshotInput<'a> {
     pub server_name: &'a str,
     pub service_addr: Option<SocketAddr>,
     pub server_key_fingerprint: &'a str,
+    pub server_cert: Option<ServerCertStatus>,
     pub first_run: bool,
     pub pairing: Option<PairingInput<'a>>,
     pub device_count: usize,
@@ -4362,6 +5959,7 @@ impl OkResult {
             server_name: DisplayName::new(input.server_name).ok(),
             service_addr: input.service_addr.map(ServiceAddr::new),
             server_key_fingerprint: Fingerprint::new(input.server_key_fingerprint).ok(),
+            server_cert: input.server_cert,
             first_run: input.first_run,
             emergency,
             pairing,
@@ -4418,7 +6016,27 @@ impl OkResult {
             | OkResult::ApprovalKeys(_)
             | OkResult::Rooms(_)
             | OkResult::Network(_)
-            | OkResult::ConfigSaved(_) => None,
+            | OkResult::ConfigSaved(_)
+            | OkResult::ExecProfiles(_)
+            | OkResult::ExecProfileReview(_)
+            | OkResult::PcActivity(_)
+            | OkResult::Retention(_)
+            | OkResult::ServerKeys(_)
+            | OkResult::AiSettings(_)
+            | OkResult::AiRootReview(_)
+            | OkResult::AiRootRefused(_)
+            | OkResult::ExecModelReview(_)
+            | OkResult::AiModelCatalog(_)
+            | OkResult::AiParticipants(_)
+            | OkResult::AiProjects(_)
+            | OkResult::McpStatus(_)
+            | OkResult::McpDetected(_)
+            | OkResult::McpPreview(_)
+            | OkResult::McpManual(_)
+            | OkResult::McpRefused(_)
+            | OkResult::McpReview(_)
+            | OkResult::ScheduleList(_)
+            | OkResult::ScheduleRefused(_) => None,
         }
     }
 }
@@ -4461,6 +6079,27 @@ strict_struct! {
 }
 
 strict_struct! {
+    /// When a device was last seen connected.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct LastSeenAt {
+        /// Like every time here: only for display, `null` if it can't be sent.
+        pub at: UnixTime = "at",
+    }
+}
+
+strict_enum! {
+    /// When a device was last seen connected (J1): the daemon notes every device with a live
+    /// connection at most every 30 s, and saves the times at most every 5 minutes, so the time
+    /// can be up to that much older after a restart. `notRecorded` is not "never connected": the
+    /// time is only kept since this was added.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum LastSeen {
+        NotRecorded(Empty) = "notRecorded",
+        At(LastSeenAt) = "at",
+    }
+}
+
+strict_struct! {
     /// Times aren't compared with each other: after a clock change, a device can have expired
     /// or been revoked before it was registered. Nothing is changed to fit.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4492,6 +6131,8 @@ strict_struct! {
         /// ones, or the number is too large to send. Show "at least".
         pub connection_count_is_minimum: bool = "connectionCountIsMinimum",
         pub hidden: HiddenRecords = "hidden",
+        /// Of the shown record.
+        pub last_seen: LastSeen = "lastSeen",
     }
     check = Device::check;
 }
@@ -4512,6 +6153,8 @@ pub struct DeviceInput<'a> {
     /// In any order.
     pub permissions: Vec<&'a str>,
     pub connection_count: usize,
+    /// When it was last seen connected, unix seconds; `None`: not recorded.
+    pub last_seen: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4575,6 +6218,12 @@ impl Device {
             connection_count_is_minimum: u32::try_from(*connections).is_err()
                 || (hidden.count.get() > 0 && *connections > 0),
             hidden: *hidden,
+            last_seen: match input.last_seen {
+                None => LastSeen::NotRecorded(Empty {}),
+                Some(at) => LastSeen::At(LastSeenAt {
+                    at: UnixTime::from_seconds(at),
+                }),
+            },
         }
     }
 }
@@ -4643,6 +6292,7 @@ type RecordRest<'a> = (
     Option<&'a str>,
     Vec<&'a str>,
     usize,
+    Option<i64>,
 );
 
 fn record_rest<'a>(r: &DeviceInput<'a>) -> RecordRest<'a> {
@@ -4655,6 +6305,7 @@ fn record_rest<'a>(r: &DeviceInput<'a>) -> RecordRest<'a> {
         r.device_spki_fingerprint,
         sorted_permissions(r),
         r.connection_count,
+        r.last_seen,
     )
 }
 
@@ -5145,6 +6796,442 @@ strict_struct! {
         pub imported_at: UnixTime = "importedAt",
         /// An enabled profile uses it (directly or for its tunnel).
         pub in_use: bool = "inUse",
+        /// What replacing it touches (L4): the enabled profiles that name it (the first
+        /// [`KEY_PROFILES_MAX`] by ID)...
+        pub profiles: Bounded<ProfileId, KEY_PROFILES_MAX> = "profiles",
+        /// ...and how many more there are...
+        pub profiles_omitted: u32 = "profilesOmitted",
+        /// ...and the remote sessions (open or opening) of profiles that name it, which end.
+        pub active_sessions: u32 = "activeSessions",
+    }
+}
+
+/// Profile IDs listed with one SSH key.
+pub const KEY_PROFILES_MAX: usize = 16;
+
+strict_struct! {
+    /// Replace the encrypted file of an imported key under the same ID (L4: a new key, or the
+    /// same key with a new passphrase). The same checks as an import. Every session of a profile
+    /// that names the key ends, and approvals of the old key are never taken for the new one.
+    /// Refused during the emergency lock (a new key loosens).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SshKeyReplace {
+        pub key_id: SshKeyId = "keyId",
+        pub path: PcPath = "path",
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// The PC's activity view, ending the CLIs, retention (J2, J3, J4, B5, H4)
+// ------------------------------------------------------------------------------------------
+
+/// Refused connections in one `pcActivity` reply (the daemon keeps as many).
+pub const CONNECTION_FAILURES_MAX: usize = 64;
+/// AI rooms in one `pcActivity` reply.
+pub const AI_ACTIVITY_MAX: usize = 256;
+/// What the owner types to end every AI CLI process (`cliSessionsEndAll`). The GUI and the CLI
+/// check it; the daemon does not need it.
+pub const CLI_END_ALL_WORD: &str = "모두 종료";
+/// What the owner types to clear an AI room's history on the PC (`historyClear`), checked by
+/// the GUI and the CLI.
+pub const HISTORY_CLEAR_WORD: &str = "기록 삭제";
+/// The shortest and longest retention period, in days (as `bridge_storage::retention`).
+pub const RETENTION_DAYS_MIN: u32 = 1;
+pub const RETENTION_DAYS_MAX: u32 = 3650;
+
+wire_enum! {
+    /// Why a connection to the service port was refused before it was a device's (J2).
+    pub enum ConnectionFailureReason {
+        /// The TLS handshake failed: no client certificate, one the Device CA did not issue.
+        Tls = "tls",
+        TlsTimeout = "tlsTimeout",
+        Revoked = "revoked",
+        Expired = "expired",
+        /// The certificate names no registered device (or not its registered serial).
+        UnknownDevice = "unknownDevice",
+    }
+}
+
+strict_struct! {
+    /// The newest refusal of a reason and source, and how many came in a row (merged within a
+    /// minute). Never a certificate, a name or anything the peer sent.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ConnectionFailureView {
+        pub at: UnixTime = "at",
+        pub reason: ConnectionFailureReason = "reason",
+        /// The source address (any IP address, in its canonical form).
+        pub source: LanAddress = "source",
+        pub count: SafeU64 = "count",
+    }
+}
+
+strict_struct! {
+    /// Refusals per reason since the Bridge started.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ConnectionFailureTotals {
+        pub tls: SafeU64 = "tls",
+        pub tls_timeout: SafeU64 = "tlsTimeout",
+        pub revoked: SafeU64 = "revoked",
+        pub expired: SafeU64 = "expired",
+        pub unknown_device: SafeU64 = "unknownDevice",
+    }
+}
+
+wire_enum! {
+    /// The phase of an AI room (design `ai-cli-rooms.md` §4.1).
+    pub enum AiRoomPhase {
+        Validating = "validating",
+        Starting = "starting",
+        AwaitingReady = "awaitingReady",
+        Active = "active",
+        Ended = "ended",
+        Interrupted = "interrupted",
+        Failed = "failed",
+    }
+}
+
+impl AiRoomPhase {
+    /// A process exists or is being started.
+    pub fn is_running(self) -> bool {
+        matches!(
+            self,
+            AiRoomPhase::Validating
+                | AiRoomPhase::Starting
+                | AiRoomPhase::AwaitingReady
+                | AiRoomPhase::Active
+        )
+    }
+}
+
+strict_struct! {
+    /// One AI room as the PC sees it (J3, B5): no process ID, no message, no output, no prompt.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AiRoomActivity {
+        pub room_id: RoomId = "roomId",
+        pub name: DisplayName = "name",
+        pub profile_id: ExecProfileId = "profileId",
+        /// `null`: the profile is gone, or its name can't be shown.
+        pub profile_name: Option<DisplayName> = "profileName",
+        pub creator_device_id: DeviceId = "creatorDeviceId",
+        pub phase: AiRoomPhase = "phase",
+        /// When the room entered `phase` (display only). `null` if not known.
+        pub since: UnixTime = "since",
+        /// Approval requests of the CLI that wait for an answer.
+        pub pending_approvals: u32 = "pendingApprovals",
+        /// The device that holds the room's control now, if any.
+        pub lease_holder: Option<DeviceId> = "leaseHolder",
+    }
+}
+
+strict_struct! {
+    /// The answer to `pcActivity` (J2, J3, B5). From memory; nothing is written.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PcActivity {
+        /// Newest first.
+        pub failures: Bounded<ConnectionFailureView, CONNECTION_FAILURES_MAX> = "failures",
+        pub failure_totals: ConnectionFailureTotals = "failureTotals",
+        /// `false`: this Bridge runs no AI rooms (`aiRooms` is empty).
+        pub ai_enabled: bool = "aiEnabled",
+        /// Sorted by room ID.
+        pub ai_rooms: Bounded<AiRoomActivity, AI_ACTIVITY_MAX> = "aiRooms",
+        /// Rooms that can't be shown (a value breaks the rules here), or that did not fit.
+        pub ai_omitted: u32 = "aiOmitted",
+    }
+}
+
+strict_struct! {
+    /// `cliSessionsEnded`: every AI CLI process that ran was ended (J4).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CliSessionsEnded {
+        pub count: u32 = "count",
+    }
+}
+
+strict_struct! {
+    /// How long the PC keeps things (H4). `null`: the built-in limit (the history's size budget,
+    /// the audit log's row limit); nothing is deleted by age then.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct RetentionSpec {
+        /// AI room conversation history, in days.
+        pub history_days: Option<u32> = "historyDays",
+        /// Audit entries, in days.
+        pub audit_days: Option<u32> = "auditDays",
+    }
+    check = RetentionSpec::check;
+}
+
+impl RetentionSpec {
+    fn check(&self) -> Result<(), &'static str> {
+        let ok = |d: Option<u32>| {
+            d.is_none_or(|d| (RETENTION_DAYS_MIN..=RETENTION_DAYS_MAX).contains(&d))
+        };
+        if !ok(self.history_days) || !ok(self.audit_days) {
+            return Err("retention period out of range");
+        }
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// Sensitive columns and the encrypted backup (L8, L5)
+// ------------------------------------------------------------------------------------------
+
+/// What the owner types to restore a backup (`backupRestore`), after seeing what the file
+/// holds and its SHA-256. Checked by the GUI and the CLI.
+pub const BACKUP_RESTORE_WORD: &str = "백업 복원";
+/// Most sensitive column patterns of one profile (as `bridge_rooms::sensitive::MAX_PATTERNS`).
+pub const SENSITIVE_PATTERNS_MAX: usize = 64;
+/// Profiles and keys in one backup summary (as `bridge_storage::backup::MAX_PROFILES` and
+/// `MAX_SSH_KEYS`).
+pub const BACKUP_PROFILES_MAX: usize = 256;
+pub const BACKUP_KEYS_MAX: usize = 64;
+/// Shortest and longest passphrase of a backup (as `bridge_storage::backup`).
+pub const BACKUP_PASSPHRASE_MIN_CHARS: usize = 12;
+pub const BACKUP_PASSPHRASE_MAX_BYTES: usize = 1024;
+
+/// One sensitive column pattern: 1 to 64 bytes of lowercase ASCII letters, digits, `_`, `$`,
+/// `#` and `*`, not only `*` and no `**` (as `bridge_rooms::sensitive::check_pattern`). The
+/// daemon makes the list canonical (sorted, no repeats) and checks it again.
+fn is_sensitive_pattern(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && b.iter().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'$' | b'#' | b'*')
+        })
+        && b.iter().any(|c| *c != b'*')
+        && !s.contains("**")
+}
+
+validated_string!(
+    /// A sensitive column name pattern (see [`ProfileSensitiveSet`]).
+    SensitivePattern,
+    is_sensitive_pattern
+);
+validated_string!(
+    /// When a backup was made (RFC 3339 text), for display.
+    BackupStamp,
+    is_timestamp_text
+);
+
+/// The passphrase of a backup. Wiped on drop, hidden from `Debug`, never echoed back, never
+/// stored by the daemon. At least [`BACKUP_PASSPHRASE_MIN_CHARS`] characters, at most
+/// [`BACKUP_PASSPHRASE_MAX_BYTES`] bytes, no control character.
+#[derive(Clone)]
+pub struct BackupPassphrase(Zeroizing<String>);
+
+impl BackupPassphrase {
+    pub fn new(text: &str) -> Result<Self, ProtoError> {
+        if is_backup_passphrase(text) {
+            Ok(Self(Zeroizing::new(text.to_owned())))
+        } else {
+            Err(ProtoError::Invalid("BackupPassphrase"))
+        }
+    }
+
+    /// The text. Do not log it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+fn is_backup_passphrase(s: &str) -> bool {
+    s.chars().count() >= BACKUP_PASSPHRASE_MIN_CHARS
+        && s.len() <= BACKUP_PASSPHRASE_MAX_BYTES
+        && !s.chars().any(char::is_control)
+}
+
+impl PartialEq for BackupPassphrase {
+    fn eq(&self, other: &Self) -> bool {
+        let (a, b) = (self.0.as_bytes(), other.0.as_bytes());
+        a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    }
+}
+
+impl Eq for BackupPassphrase {}
+
+impl fmt::Debug for BackupPassphrase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BackupPassphrase(<redacted>)")
+    }
+}
+
+impl<'de> Deserialize<'de> for BackupPassphrase {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = BackupPassphrase;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a passphrase")
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<BackupPassphrase, E> {
+                BackupPassphrase::new(s).map_err(|_| E::custom("invalid passphrase"))
+            }
+        }
+        d.deserialize_str(V)
+    }
+}
+
+impl Serialize for BackupPassphrase {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+strict_struct! {
+    /// Replace the sensitive column patterns of an enabled DB profile (L8): the Bridge masks
+    /// the values of matching columns before a result leaves it. An empty list removes them.
+    /// Adding patterns is allowed during the emergency lock (`configLocked` only if one that
+    /// was there is dropped). Changes the profile's digest: pending approvals are void and its
+    /// sessions end.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ProfileSensitiveSet {
+        pub profile_id: ProfileId = "profileId",
+        pub patterns: Bounded<SensitivePattern, SENSITIVE_PATTERNS_MAX> = "patterns",
+    }
+}
+
+strict_struct! {
+    /// `backupCreate` and `backupInspect`: a file on this PC and its passphrase. A new backup's
+    /// file must not exist yet (`alreadyExists`) and gets owner-only permissions. The
+    /// passphrase is never sent back, logged or kept.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BackupFileRef {
+        pub path: PcPath = "path",
+        pub passphrase: BackupPassphrase = "passphrase",
+    }
+}
+
+strict_struct! {
+    /// Restore from a backup file. `sha256Confirm` is the SHA-256 of the file as `backupInspect`
+    /// showed it: the daemon restores only if the file still has it (`fingerprintMismatch`).
+    /// The GUI and the CLI ask for [`BACKUP_RESTORE_WORD`] first. Refused during the emergency
+    /// lock (it adds profiles and keys).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BackupRestore {
+        pub path: PcPath = "path",
+        pub passphrase: BackupPassphrase = "passphrase",
+        pub sha256_confirm: Sha256Hex = "sha256Confirm",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BackupProfileView {
+        pub profile_id: ProfileId = "profileId",
+        pub kind: ProfileKind = "kind",
+        pub env_label: EnvLabel = "envLabel",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BackupKeyView {
+        pub key_id: SshKeyId = "keyId",
+        pub name: DisplayName = "name",
+        pub fingerprint: SshFingerprint = "fingerprint",
+    }
+}
+
+strict_struct! {
+    /// What a backup file holds, without any secret (the keys stay encrypted), and the file's
+    /// SHA-256. The answer to `backupInspect` and `backupCreate`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BackupSummaryView {
+        pub created_at: BackupStamp = "createdAt",
+        pub profiles: Bounded<BackupProfileView, BACKUP_PROFILES_MAX> = "profiles",
+        pub ssh_keys: Bounded<BackupKeyView, BACKUP_KEYS_MAX> = "sshKeys",
+        pub sha256: Sha256Hex = "sha256",
+    }
+}
+
+strict_struct! {
+    /// What a restore did: profiles and keys added, and how many were already here unchanged.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct BackupRestoredView {
+        pub profiles: u32 = "profiles",
+        pub ssh_keys: u32 = "sshKeys",
+        pub skipped: u32 = "skipped",
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// The server key and the Device CA (SEC-KEY-*, PROTOCOL.md §1.4)
+// ------------------------------------------------------------------------------------------
+
+/// What the owner types to switch to the announced server key (`serverKeyActivate`). Phones
+/// that did not confirm the announcement must be paired again. Checked by the GUI and the CLI.
+pub const SERVER_KEY_ACTIVATE_WORD: &str = "서버 키 교체";
+/// What the owner types for the CA-lost procedure (`deviceCaReset`): every phone is revoked
+/// and must be paired again. Checked by the GUI and the CLI.
+pub const DEVICE_CA_RESET_WORD: &str = "모든 기기 다시 페어링";
+/// The admin status warns this close to the server certificate's notAfter (as
+/// `bridge_security::identity::SERVER_CERT_WARN_DAYS`).
+pub const SERVER_CERT_WARN_DAYS: u32 = 60;
+
+strict_struct! {
+    /// The server certificate in the status (`snapshot`). The daemon decides `renewDue`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ServerCertStatus {
+        pub not_after: UnixTime = "notAfter",
+        /// Whole days left, 0 once it has expired.
+        pub days_left: u32 = "daysLeft",
+        /// Fewer than [`SERVER_CERT_WARN_DAYS`] days left: renew it (`serverCertRenew`).
+        pub renew_due: bool = "renewDue",
+        /// A next server key is announced and waits for `serverKeyActivate`.
+        pub key_change_pending: bool = "keyChangePending",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ServerKeyRef {
+        pub fingerprint: Fingerprint = "fingerprint",
+    }
+}
+
+strict_struct! {
+    /// The announced next server key (SEC-KEY-04).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct NextServerKeyView {
+        pub fingerprint: Fingerprint = "fingerprint",
+        pub prepared_at: UnixTime = "preparedAt",
+        /// Phones keep the next pin until then.
+        pub until: UnixTime = "until",
+        /// `serverKeyActivate` is refused after this (`notPending`): announce a new one.
+        pub activate_by: UnixTime = "activateBy",
+        /// Active devices that confirmed the announcement. Only they keep working after the
+        /// switch; the others must be paired again.
+        pub acked_devices: u32 = "ackedDevices",
+        pub active_devices: u32 = "activeDevices",
+    }
+}
+
+strict_struct! {
+    /// The answer to `serverKeysGet`, from memory.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ServerKeysView {
+        pub fingerprint: Fingerprint = "fingerprint",
+        pub cert: ServerCertStatus = "cert",
+        pub next: Option<NextServerKeyView> = "next",
+    }
+}
+
+strict_struct! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ServerCertRenewed {
+        pub not_after: UnixTime = "notAfter",
+    }
+}
+
+strict_struct! {
+    /// `deviceCaReplaced`: a new Device CA and server key are in use; every device was revoked
+    /// and every connection ended.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DeviceCaReplaced {
+        pub revoked: u32 = "revoked",
+        /// The new pin (a new QR is needed for every phone).
+        pub fingerprint: Fingerprint = "fingerprint",
     }
 }
 
@@ -5220,6 +7307,149 @@ strict_struct! {
 }
 
 // ------------------------------------------------------------------------------------------
+// Execution profiles: replies (S5a)
+// ------------------------------------------------------------------------------------------
+
+strict_struct! {
+    /// An interpreter entry file: canonical path and the start of its SHA-256.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecEntryFileView {
+        pub path: ExecPath = "path",
+        pub sha256_prefix: HashPrefix = "sha256Prefix",
+    }
+}
+
+strict_struct! {
+    /// One execution profile as it is now. `envSet` values are not secret and are shown;
+    /// `envPass` has names only. Show [`ExecAccess::label`] for `access`, and [`EXEC_SHELL_LABEL`]
+    /// with a `shell` profile.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileView {
+        pub profile_id: ExecProfileId = "profileId",
+        pub name: DisplayName = "name",
+        pub class: ExecClass = "class",
+        pub requested_path: ExecPath = "requestedPath",
+        /// The file that is run.
+        pub canonical_path: ExecPath = "canonicalPath",
+        pub file_sha256_prefix: HashPrefix = "fileSha256Prefix",
+        pub file_size: SafeU64 = "fileSize",
+        pub state: ExecState = "state",
+        /// Not empty exactly when `state` is `needsReapproval`.
+        pub reapproval_reasons: Bounded<ReapprovalCode, EXEC_REASONS_MAX> = "reapprovalReasons",
+        /// AI-D3 "부분 확인": an interpreter with entry files. What they load is not checked.
+        pub partial_check: bool = "partialCheck",
+        pub entry_files: Bounded<ExecEntryFileView, EXEC_ENTRY_FILES_MAX> = "entryFiles",
+        pub args: Bounded<ExecArg, EXEC_ARGS_MAX> = "args",
+        pub resume_args: Option<Bounded<ExecArg, EXEC_ARGS_MAX>> = "resumeArgs",
+        /// Canonical, in the order a phone names them by index.
+        pub cwd_choices: Bounded<ExecPath, EXEC_CWD_MAX> = "cwdChoices",
+        /// The labels of `cwdChoices` by index (`""`: none), never more than folders. What the
+        /// phone shows instead of "폴더 N".
+        pub cwd_labels: Bounded<ExecCwdLabel, EXEC_CWD_MAX> = "cwdLabels",
+        pub env_set: Bounded<ExecEnvVar, EXEC_ENV_MAX> = "envSet",
+        pub env_pass: Bounded<EnvName, EXEC_ENV_MAX> = "envPass",
+        pub access: ExecAccess = "access",
+        pub approval: ExecApproval = "approval",
+        pub readiness: ExecReadiness = "readiness",
+        pub pty_default: ExecPty = "ptyDefault",
+        /// What approval challenges bind.
+        pub digest: Sha256Hex = "digest",
+    }
+    check = ExecProfileView::check;
+}
+
+impl ExecProfileView {
+    fn check(&self) -> Result<(), &'static str> {
+        let needs = self.state == ExecState::NeedsReapproval;
+        if needs == self.reapproval_reasons.as_slice().is_empty() {
+            return Err("reasons only with needsReapproval");
+        }
+        if self.cwd_choices.as_slice().is_empty() {
+            return Err("no working folder");
+        }
+        if self.cwd_labels.as_slice().len() > self.cwd_choices.as_slice().len() {
+            return Err("more folder labels than folders");
+        }
+        Ok(())
+    }
+}
+
+strict_struct! {
+    /// Sorted by profile ID.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfilesPage {
+        pub items: Bounded<ExecProfileView, EXEC_PROFILES_PAGE_MAX> = "items",
+        /// Profiles of this page that can't be shown, or that did not load at the start.
+        pub omitted: u32 = "omitted",
+        /// `null` on the last page.
+        pub next_after: Option<ExecProfileId> = "nextAfter",
+    }
+}
+
+strict_struct! {
+    /// **Nothing was changed.** What the change would do, as the daemon measured it now, and the
+    /// word that the owner must type. Send the same command again with
+    /// `confirm: {"word": <typed>, "review": <this review>}`; the daemon applies it only if it
+    /// gets this same review again.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecProfileReview {
+        pub action: ExecReviewAction = "action",
+        /// `null` exactly for `create`.
+        pub profile_id: Option<ExecProfileId> = "profileId",
+        pub name: DisplayName = "name",
+        pub class: ExecClass = "class",
+        pub partial_check: bool = "partialCheck",
+        pub requested_path: ExecPath = "requestedPath",
+        pub canonical_path: ExecPath = "canonicalPath",
+        /// Measured now, in full.
+        pub file_sha256: Sha256Hex = "fileSha256",
+        pub file_size: SafeU64 = "fileSize",
+        /// The approved values before the change; `null` exactly for `create`.
+        pub old_canonical_path: Option<ExecPath> = "oldCanonicalPath",
+        pub old_file_sha256: Option<Sha256Hex> = "oldFileSha256",
+        /// Canonical, as they would be stored.
+        pub cwd_choices: Bounded<ExecPath, EXEC_CWD_MAX> = "cwdChoices",
+        pub entry_files: Bounded<ExecEntryFileView, EXEC_ENTRY_FILES_MAX> = "entryFiles",
+        /// The values below are what would be stored (the review digest binds all of them): the
+        /// owner confirms what is shown. `envSet` values are shown, `envPass` has names only.
+        pub args: Bounded<ExecArg, EXEC_ARGS_MAX> = "args",
+        pub resume_args: Option<Bounded<ExecArg, EXEC_ARGS_MAX>> = "resumeArgs",
+        pub env_set: Bounded<ExecEnvVar, EXEC_ENV_MAX> = "envSet",
+        pub env_pass: Bounded<EnvName, EXEC_ENV_MAX> = "envPass",
+        pub approval: ExecApproval = "approval",
+        pub readiness: ExecReadiness = "readiness",
+        pub pty_default: ExecPty = "ptyDefault",
+        /// Some of the values above did not fit this answer and are left out (empty). The owner
+        /// can't see everything then and should not confirm.
+        pub truncated: bool = "truncated",
+        /// Every item to show (empty for a new profile).
+        pub loosenings: Bounded<ExecLooseningCode, EXEC_LOOSENINGS_MAX> = "loosenings",
+        /// Why the profile needs the PC now (empty unless it does).
+        pub reapproval_reasons: Bounded<ReapprovalCode, EXEC_REASONS_MAX> = "reapprovalReasons",
+        /// [`EXEC_SHELL_WORD`] or [`EXEC_REAPPROVE_WORD`].
+        pub word: ConfirmText = "word",
+        pub review: Sha256Hex = "review",
+    }
+    check = ExecProfileReview::check;
+}
+
+impl ExecProfileReview {
+    fn check(&self) -> Result<(), &'static str> {
+        let create = self.action == ExecReviewAction::Create;
+        if create != self.profile_id.is_none()
+            || create != self.old_canonical_path.is_none()
+            || create != self.old_file_sha256.is_none()
+        {
+            return Err("old values exactly when not create");
+        }
+        if ![EXEC_SHELL_WORD, EXEC_REAPPROVE_WORD].contains(&self.word.as_str()) {
+            return Err("unknown word");
+        }
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------------------------------
 // Network settings and device permissions (owner decision 2026-12-03)
 // ------------------------------------------------------------------------------------------
 
@@ -5246,13 +7476,21 @@ strict_struct! {
     pub struct NetworkSpec {
         /// `null`: the built-in name. Goes into the pairing QR code.
         pub server_name: Option<DisplayName> = "serverName",
-        /// Phones on the same home network may connect. Off by default. Never internet access.
+        /// Phones on the same home network may connect. Off by default.
         pub lan_access: bool = "lanAccess",
         /// The address of this PC that is bound and goes into the QR code. Required when
         /// `lanAccess` is on; kept when it is off.
         pub lan_address: Option<LanAddress> = "lanAddress",
         pub service_port: u16 = "servicePort",
         pub pairing_port: u16 = "pairingPort",
+        /// Internet access (owner decision 2026-12-08). Off by default. On: the Bridge listens on
+        /// every address of this PC and accepts public source addresses; pairing still needs
+        /// the owner's approval on the PC and every connection still needs mTLS. Port
+        /// forwarding on the router is the owner's own action.
+        pub external_access: bool = "externalAccess",
+        /// The host name or public address that phones use from the internet; it goes into the
+        /// QR code while `externalAccess` is on. Required then; kept when it is off.
+        pub external_host: Option<RemoteHost> = "externalHost",
     }
 }
 
@@ -5269,6 +7507,9 @@ strict_enum! {
         /// Same-network access is on, but this address isn't the PC's any more (for example
         /// the router gave it another one): this PC only, until another is picked.
         AddressMissing(LanAddress) = "addressMissing",
+        /// Internet access is on: the Bridge listens on every address of this PC, and phones
+        /// reach it with this host (in the QR code).
+        External(RemoteHost) = "external",
         /// The saved settings break a rule of this build: this PC only, with the defaults.
         Refused(Empty) = "refused",
         /// The service port could not be opened with the saved settings (held by another
@@ -5326,6 +7567,64 @@ strict_enum! {
         NetworkSaved(NetworkSpec) = "networkSaved",
         /// The permission as it is now.
         DevicePermissionSet(DevicePermissionSet) = "devicePermissionSet",
+        ExecProfileCreated(ExecProfileRef) = "execProfileCreated",
+        ExecProfileUpdated(ExecProfileRef) = "execProfileUpdated",
+        /// Approved again, with the files as measured for the review.
+        ExecProfileReapproved(ExecProfileRef) = "execProfileReapproved",
+        ExecProfileDisabled(ExecProfileRef) = "execProfileDisabled",
+        /// The folder labels as sent are in effect (digest and state as before).
+        ExecProfileCwdLabelsSaved(ExecProfileRef) = "execProfileCwdLabelsSaved",
+        /// The key's new file is in effect, with its new metadata.
+        SshKeyReplaced(SshKeyView) = "sshKeyReplaced",
+        /// The processes that ran are ended (their audit entry is on disk).
+        CliSessionsEnded(CliSessionsEnded) = "cliSessionsEnded",
+        /// The retention periods as saved. They apply from the next hourly pass.
+        RetentionSaved(RetentionSpec) = "retentionSaved",
+        /// The room's history is deleted.
+        HistoryCleared(RoomRef) = "historyCleared",
+        /// The renewed certificate is in use (its audit entry is on disk).
+        ServerCertRenewed(ServerCertRenewed) = "serverCertRenewed",
+        /// The next key is on disk and announced to phones from their next connection.
+        ServerKeyPrepared(NextServerKeyView) = "serverKeyPrepared",
+        ServerKeyCancelled(ServerKeyRef) = "serverKeyCancelled",
+        /// The new key is in use and on disk (the new pin).
+        ServerKeyActivated(ServerKeyRef) = "serverKeyActivated",
+        DeviceCaReplaced(DeviceCaReplaced) = "deviceCaReplaced",
+        /// The sensitive column patterns are in effect.
+        ProfileSensitiveSaved(ProfileRef) = "profileSensitiveSaved",
+        /// The new backup file is written (its audit entry is on disk).
+        BackupCreated(BackupSummaryView) = "backupCreated",
+        /// What the backup file holds. Nothing was changed.
+        BackupInspected(BackupSummaryView) = "backupInspected",
+        /// The restore is in effect and on disk.
+        BackupRestored(BackupRestoredView) = "backupRestored",
+        /// The AI root is saved (its audit entry is on disk, without the path).
+        AiSettingsSaved(AiSettingsSaved) = "aiSettingsSaved",
+        /// The agent's handle, adapter kind and icon are in effect (digest as before).
+        ExecProfileAgentSaved(ExecProfileRef) = "execProfileAgentSaved",
+        /// The agent's `cwdPolicy`, `model` and `modelArgs` are in effect (a new digest).
+        ExecProfileModelSaved(ExecProfileRef) = "execProfileModelSaved",
+        AiAgentIconSaved(AiAgentIconSaved) = "aiAgentIconSaved",
+        AiAgentIconCleared(ExecProfileRef) = "aiAgentIconCleared",
+        /// The owner's feature toggle is saved (its audit entry in the same commit).
+        McpFeatureSaved(McpFeatureSaved) = "mcpFeatureSaved",
+        McpPortSaved(McpPortSaved) = "mcpPortSaved",
+        CliVerifiedSaved(CliVerifiedSaved) = "cliVerifiedSaved",
+        CliVerifiedRemoved(CliVerifiedSaved) = "cliVerifiedRemoved",
+        /// The entry is in the CLI's config file, read back and verified.
+        McpApplied(McpWritten) = "mcpApplied",
+        /// The Bridge's entry is gone from the file (or was not there: `changed: false`).
+        McpRemoved(McpWritten) = "mcpRemoved",
+        McpRestored(McpWritten) = "mcpRestored",
+        /// The token, shown once. Not kept by the Bridge.
+        McpStaticTokenIssued(McpStaticTokenIssued) = "mcpStaticTokenIssued",
+        McpStaticTokenRevoked(ExecProfileRef) = "mcpStaticTokenRevoked",
+        /// The schedule is `paused` in the store (its audit entry is on disk).
+        SchedulePaused(ScheduleChanged) = "schedulePaused",
+        /// The schedule is `active` again under its approved digest.
+        ScheduleResumed(ScheduleChanged) = "scheduleResumed",
+        /// The schedule is ended and removed (`state` = `ended`).
+        ScheduleDeleted(ScheduleChanged) = "scheduleDeleted",
     }
 }
 
@@ -5381,6 +7680,49 @@ strict_enum! {
         Network(NetworkView) = "network",
         /// A configuration change, in effect and on disk.
         ConfigSaved(ConfigSaved) = "configSaved",
+        /// Only in the answer to `execProfilesList`.
+        ExecProfiles(ExecProfilesPage) = "execProfiles",
+        /// Only in the answer to `execProfileCreate`, `execProfileUpdate` or
+        /// `execProfileReapprove`: **nothing was changed**, the owner must confirm.
+        ExecProfileReview(ExecProfileReview) = "execProfileReview",
+        /// Only in the answer to `pcActivity`.
+        PcActivity(PcActivity) = "pcActivity",
+        /// Only in the answer to `retentionGet`.
+        Retention(RetentionSpec) = "retention",
+        /// Only in the answer to `serverKeysGet`.
+        ServerKeys(ServerKeysView) = "serverKeys",
+        /// Only in the answer to `aiSettingsGet`.
+        AiSettings(AiSettingsView) = "aiSettings",
+        /// Only in the answer to a first `aiSettingsSet`: **nothing was saved**.
+        AiRootReview(AiRootReview) = "aiRootReview",
+        /// Only in the answer to `aiSettingsSet`: the folder can't be the root, nothing saved.
+        AiRootRefused(AiRootRefused) = "aiRootRefused",
+        /// Only in the answer to `execProfileModelSet`: **nothing was changed**.
+        ExecModelReview(ExecModelReview) = "execModelReview",
+        /// Only in the answer to `aiModelCatalogGet`.
+        AiModelCatalog(AiModelCatalog) = "aiModelCatalog",
+        /// Only in the answer to `aiParticipantsList`.
+        AiParticipants(AiParticipantsPage) = "aiParticipants",
+        /// Only in the answer to `aiProjectsList`.
+        AiProjects(AiProjectsPage) = "aiProjects",
+        /// Only in the answer to `mcpStatus`.
+        McpStatus(McpStatusView) = "mcpStatus",
+        /// Only in the answer to `mcpDetect`.
+        McpDetected(McpDetectedView) = "mcpDetected",
+        /// The answer to `mcpPreview`, and to an `mcpApply` without a matching confirmation:
+        /// **nothing was written**.
+        McpPreview(McpPreviewView) = "mcpPreview",
+        /// `mcpApply`, `mcpRemove`, `mcpRestore`: the Bridge did not do it; the reason and the
+        /// manual guide.
+        McpManual(McpManualView) = "mcpManual",
+        /// A refusal with its own reason: nothing changed.
+        McpRefused(McpRefusedView) = "mcpRefused",
+        /// **Nothing was changed**: the owner must confirm.
+        McpReview(McpReviewView) = "mcpReview",
+        /// Only in the answer to `scheduleList`.
+        ScheduleList(ScheduleListView) = "scheduleList",
+        /// `schedulePause`, `scheduleResume`, `scheduleDelete`: nothing changed, and why.
+        ScheduleRefused(ScheduleRefusedView) = "scheduleRefused",
     }
 }
 
@@ -5516,12 +7858,25 @@ enum ConfigRead {
     ApprovalKeys,
     Rooms,
     Network,
+    ExecProfiles,
+    PcActivity,
+    Retention,
+    ServerKeys,
+    AiSettings,
+    AiModelCatalog(AiAdapterKind),
+    AiParticipants,
+    AiProjects,
+    McpStatus,
+    /// The profile's ID as [`ArgsTag::id_tag`].
+    McpDetect(u64),
+    McpPreview(u64),
+    ScheduleList,
 }
 
 /// Tells two transmissions' arguments apart **inside this process**, without keeping them:
 /// a hash of their JSON, never of a secret (an approval's code is left out). Never sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ArgsTag(u64);
+struct ArgsTag(u64, u64);
 
 impl ArgsTag {
     fn of<T: Serialize>(args: &T) -> Self {
@@ -5530,7 +7885,26 @@ impl ArgsTag {
         // A value of these types always serializes; an empty one would only make two actions
         // the same, never a reply fit another command.
         serde_json::to_vec(args).unwrap_or_default().hash(&mut h);
-        ArgsTag(h.finish())
+        ArgsTag(h.finish(), 0)
+    }
+
+    /// The arguments of a command that names a profile. The ID is also kept apart, so that the
+    /// review of another profile is told from the answer to this command.
+    fn of_profile<T: Serialize>(args: &T, profile_id: &ExecProfileId) -> Self {
+        ArgsTag(Self::of(args).0, Self::id_tag(profile_id.as_str()))
+    }
+
+    /// The arguments of a schedule command; the schedule's ID is kept apart (a refusal or a
+    /// change about another schedule is told from the answer to this command).
+    fn of_schedule(r: &ScheduleRef) -> Self {
+        ArgsTag(Self::of(r).0, Self::id_tag(r.schedule_id.as_str()))
+    }
+
+    fn id_tag(id: &str) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        id.hash(&mut h);
+        h.finish()
     }
 }
 
@@ -5549,12 +7923,78 @@ enum ConfigCmd {
     RoomRemove(ArgsTag),
     NetworkSet(ArgsTag),
     DevicePermissionSet(ArgsTag),
+    ExecProfileCreate(ArgsTag),
+    ExecProfileUpdate(ArgsTag),
+    ExecProfileReapprove(ArgsTag),
+    ExecProfileDisable(ArgsTag),
+    ExecProfileCwdLabelsSet(ArgsTag),
+    SshKeyReplace(ArgsTag),
+    CliSessionsEndAll(ArgsTag),
+    RetentionSet(ArgsTag),
+    HistoryClear(ArgsTag),
+    ServerCertRenew(ArgsTag),
+    ServerKeyPrepare(ArgsTag),
+    ServerKeyCancel(ArgsTag),
+    ServerKeyActivate(ArgsTag),
+    DeviceCaReset(ArgsTag),
+    ProfileSensitiveSet(ArgsTag),
+    BackupCreate(ArgsTag),
+    BackupInspect(ArgsTag),
+    BackupRestore(ArgsTag),
+    AiSettingsSet(ArgsTag),
+    ExecProfileAgentSet(ArgsTag),
+    ExecProfileModelSet(ArgsTag),
+    AiAgentIconSet(ArgsTag),
+    AiAgentIconClear(ArgsTag),
+    McpFeatureSet(ArgsTag),
+    McpPortSet(ArgsTag),
+    CliVerifiedSet(ArgsTag),
+    CliVerifiedRemove(ArgsTag),
+    McpApply(ArgsTag),
+    McpRemove(ArgsTag),
+    McpRestore(ArgsTag),
+    McpStaticTokenIssue(ArgsTag),
+    McpStaticTokenRevoke(ArgsTag),
+    /// The schedule's ID is the tag's second part ([`ArgsTag::id_tag`]).
+    SchedulePause(ArgsTag),
+    ScheduleResume(ArgsTag),
+    ScheduleDelete(ArgsTag),
 }
 
 impl ConfigCmd {
+    /// Whether `review` answers this command: nothing changed, the owner must confirm. No
+    /// wildcard.
+    ///
+    /// An update or a reapproval is only answered by the review of the profile it names (a
+    /// create has no ID yet, and its review has none).
+    fn is_reviewed_by(self, review: &ExecProfileReview) -> bool {
+        let names = |tag: ArgsTag| {
+            review
+                .profile_id
+                .as_ref()
+                .is_some_and(|id| ArgsTag::id_tag(id.as_str()) == tag.1)
+        };
+        match (review.action, self) {
+            (ExecReviewAction::Create, Self::ExecProfileCreate(_)) => review.profile_id.is_none(),
+            (ExecReviewAction::Update, Self::ExecProfileUpdate(tag)) => names(tag),
+            (ExecReviewAction::Reapprove, Self::ExecProfileReapprove(tag)) => names(tag),
+            (
+                ExecReviewAction::Create | ExecReviewAction::Update | ExecReviewAction::Reapprove,
+                _,
+            ) => false,
+        }
+    }
+
     /// Whether `done` is what this command does. No wildcard.
     fn is_done_by(self, done: &ConfigDone) -> bool {
         match done {
+            ConfigDone::ExecProfileCreated(_) => matches!(self, Self::ExecProfileCreate(_)),
+            ConfigDone::ExecProfileUpdated(_) => matches!(self, Self::ExecProfileUpdate(_)),
+            ConfigDone::ExecProfileReapproved(_) => matches!(self, Self::ExecProfileReapprove(_)),
+            ConfigDone::ExecProfileDisabled(_) => matches!(self, Self::ExecProfileDisable(_)),
+            ConfigDone::ExecProfileCwdLabelsSaved(_) => {
+                matches!(self, Self::ExecProfileCwdLabelsSet(_))
+            }
             ConfigDone::ProfileCreated(_) => matches!(self, Self::ProfileCreate(_)),
             ConfigDone::ProfileUpdated(_) => matches!(self, Self::ProfileUpdate(_)),
             ConfigDone::ProfileDisabled(_) => matches!(self, Self::ProfileDisable(_)),
@@ -5567,6 +8007,115 @@ impl ConfigCmd {
             ConfigDone::RoomRemoved(_) => matches!(self, Self::RoomRemove(_)),
             ConfigDone::NetworkSaved(_) => matches!(self, Self::NetworkSet(_)),
             ConfigDone::DevicePermissionSet(_) => matches!(self, Self::DevicePermissionSet(_)),
+            ConfigDone::SshKeyReplaced(_) => matches!(self, Self::SshKeyReplace(_)),
+            ConfigDone::CliSessionsEnded(_) => matches!(self, Self::CliSessionsEndAll(_)),
+            ConfigDone::RetentionSaved(_) => matches!(self, Self::RetentionSet(_)),
+            ConfigDone::HistoryCleared(_) => matches!(self, Self::HistoryClear(_)),
+            ConfigDone::ServerCertRenewed(_) => matches!(self, Self::ServerCertRenew(_)),
+            ConfigDone::ServerKeyPrepared(_) => matches!(self, Self::ServerKeyPrepare(_)),
+            ConfigDone::ServerKeyCancelled(_) => matches!(self, Self::ServerKeyCancel(_)),
+            ConfigDone::ServerKeyActivated(_) => matches!(self, Self::ServerKeyActivate(_)),
+            ConfigDone::DeviceCaReplaced(_) => matches!(self, Self::DeviceCaReset(_)),
+            ConfigDone::ProfileSensitiveSaved(_) => matches!(self, Self::ProfileSensitiveSet(_)),
+            ConfigDone::BackupCreated(_) => matches!(self, Self::BackupCreate(_)),
+            ConfigDone::BackupInspected(_) => matches!(self, Self::BackupInspect(_)),
+            ConfigDone::BackupRestored(_) => matches!(self, Self::BackupRestore(_)),
+            ConfigDone::AiSettingsSaved(_) => matches!(self, Self::AiSettingsSet(_)),
+            ConfigDone::ExecProfileAgentSaved(_) => matches!(self, Self::ExecProfileAgentSet(_)),
+            ConfigDone::ExecProfileModelSaved(_) => matches!(self, Self::ExecProfileModelSet(_)),
+            ConfigDone::AiAgentIconSaved(_) => matches!(self, Self::AiAgentIconSet(_)),
+            ConfigDone::AiAgentIconCleared(_) => matches!(self, Self::AiAgentIconClear(_)),
+            ConfigDone::McpFeatureSaved(_) => matches!(self, Self::McpFeatureSet(_)),
+            ConfigDone::McpPortSaved(_) => matches!(self, Self::McpPortSet(_)),
+            ConfigDone::CliVerifiedSaved(_) => matches!(self, Self::CliVerifiedSet(_)),
+            ConfigDone::CliVerifiedRemoved(_) => matches!(self, Self::CliVerifiedRemove(_)),
+            // The per-profile ones: only the answer about the profile this command names.
+            ConfigDone::McpApplied(w) => {
+                matches!(self, Self::McpApply(t) if t.1 == ArgsTag::id_tag(w.profile_id.as_str()))
+            }
+            ConfigDone::McpRemoved(w) => {
+                matches!(self, Self::McpRemove(t) if t.1 == ArgsTag::id_tag(w.profile_id.as_str()))
+            }
+            ConfigDone::McpRestored(w) => {
+                matches!(self, Self::McpRestore(t) if t.1 == ArgsTag::id_tag(w.profile_id.as_str()))
+            }
+            ConfigDone::McpStaticTokenIssued(i) => matches!(
+                self,
+                Self::McpStaticTokenIssue(t) if t.1 == ArgsTag::id_tag(i.profile_id.as_str())
+            ),
+            ConfigDone::McpStaticTokenRevoked(r) => matches!(
+                self,
+                Self::McpStaticTokenRevoke(t) if t.1 == ArgsTag::id_tag(r.profile_id.as_str())
+            ),
+            // Only the answer about the schedule this command names.
+            ConfigDone::SchedulePaused(c) => matches!(
+                self,
+                Self::SchedulePause(t) if t.1 == ArgsTag::id_tag(c.schedule_id.as_str())
+            ),
+            ConfigDone::ScheduleResumed(c) => matches!(
+                self,
+                Self::ScheduleResume(t) if t.1 == ArgsTag::id_tag(c.schedule_id.as_str())
+            ),
+            ConfigDone::ScheduleDeleted(c) => matches!(
+                self,
+                Self::ScheduleDelete(t) if t.1 == ArgsTag::id_tag(c.schedule_id.as_str())
+            ),
+        }
+    }
+
+    /// The schedule a schedule command names, as [`ArgsTag::id_tag`]; `None` for any other.
+    fn schedule_named(self) -> Option<u64> {
+        match self {
+            Self::SchedulePause(t) | Self::ScheduleResume(t) | Self::ScheduleDelete(t) => Some(t.1),
+            _ => None,
+        }
+    }
+
+    /// The profile an MCP registration command names, as [`ArgsTag::id_tag`]; `None` for any
+    /// other command.
+    fn mcp_profile(self) -> Option<u64> {
+        match self {
+            Self::McpApply(t)
+            | Self::McpRemove(t)
+            | Self::McpRestore(t)
+            | Self::McpStaticTokenIssue(t)
+            | Self::McpStaticTokenRevoke(t) => Some(t.1),
+            _ => None,
+        }
+    }
+
+    /// Whether `manual` answers this command: an `mcpApply`, `mcpRemove` or `mcpRestore` of
+    /// the profile it names.
+    fn is_mcp_manual_for(self, manual: &McpManualView) -> bool {
+        let id = ArgsTag::id_tag(manual.profile_id.as_str());
+        matches!(self, Self::McpApply(t) | Self::McpRemove(t) | Self::McpRestore(t) if t.1 == id)
+    }
+
+    /// Whether `review` answers this command. No wildcard over the actions.
+    fn is_mcp_reviewed_by(self, review: &McpReviewView) -> bool {
+        let id = review
+            .profile_id
+            .as_ref()
+            .map(|p| ArgsTag::id_tag(p.as_str()));
+        match review.action {
+            McpReviewAction::FeatureOn => id.is_none() && matches!(self, Self::McpFeatureSet(_)),
+            McpReviewAction::CliVerified => id.is_none() && matches!(self, Self::CliVerifiedSet(_)),
+            McpReviewAction::Restore => {
+                matches!(self, Self::McpRestore(_)) && id.is_some() && id == self.mcp_profile()
+            }
+            McpReviewAction::StaticToken => {
+                matches!(self, Self::McpStaticTokenIssue(_))
+                    && id.is_some()
+                    && id == self.mcp_profile()
+            }
+        }
+    }
+
+    /// Whether `review` answers this command: only the `execProfileModelSet` of that profile.
+    fn is_model_reviewed_by(self, review: &ExecModelReview) -> bool {
+        match self {
+            Self::ExecProfileModelSet(tag) => ArgsTag::id_tag(review.profile_id.as_str()) == tag.1,
+            _ => false,
         }
     }
 }
@@ -5646,6 +8195,133 @@ impl Asked {
             )),
             Command::ApprovalKeyRevoke(a) => {
                 Asked::ConfigChange(ConfigCmd::ApprovalKeyRevoke(ArgsTag::of(a)))
+            }
+            Command::ExecProfilesList(_) => Asked::ConfigRead(ConfigRead::ExecProfiles),
+            // The typed word is in the tag: another word is another action.
+            Command::ExecProfileCreate(c) => {
+                Asked::ConfigChange(ConfigCmd::ExecProfileCreate(ArgsTag::of(c)))
+            }
+            Command::ExecProfileUpdate(u) => Asked::ConfigChange(ConfigCmd::ExecProfileUpdate(
+                ArgsTag::of_profile(u, &u.profile_id),
+            )),
+            Command::ExecProfileReapprove(r) => Asked::ConfigChange(
+                ConfigCmd::ExecProfileReapprove(ArgsTag::of_profile(r, &r.profile_id)),
+            ),
+            Command::ExecProfileDisable(d) => {
+                Asked::ConfigChange(ConfigCmd::ExecProfileDisable(ArgsTag::of(d)))
+            }
+            Command::ExecProfileCwdLabelsSet(l) => {
+                Asked::ConfigChange(ConfigCmd::ExecProfileCwdLabelsSet(ArgsTag::of(l)))
+            }
+            Command::SshKeyReplace(k) => {
+                Asked::ConfigChange(ConfigCmd::SshKeyReplace(ArgsTag::of(k)))
+            }
+            Command::PcActivity(_) => Asked::ConfigRead(ConfigRead::PcActivity),
+            Command::CliSessionsEndAll(e) => {
+                Asked::ConfigChange(ConfigCmd::CliSessionsEndAll(ArgsTag::of(e)))
+            }
+            Command::RetentionGet(_) => Asked::ConfigRead(ConfigRead::Retention),
+            Command::RetentionSet(r) => {
+                Asked::ConfigChange(ConfigCmd::RetentionSet(ArgsTag::of(r)))
+            }
+            Command::HistoryClear(r) => {
+                Asked::ConfigChange(ConfigCmd::HistoryClear(ArgsTag::of(r)))
+            }
+            Command::ServerKeysGet(_) => Asked::ConfigRead(ConfigRead::ServerKeys),
+            Command::ServerCertRenew(e) => {
+                Asked::ConfigChange(ConfigCmd::ServerCertRenew(ArgsTag::of(e)))
+            }
+            Command::ServerKeyPrepare(e) => {
+                Asked::ConfigChange(ConfigCmd::ServerKeyPrepare(ArgsTag::of(e)))
+            }
+            Command::ServerKeyCancel(e) => {
+                Asked::ConfigChange(ConfigCmd::ServerKeyCancel(ArgsTag::of(e)))
+            }
+            Command::ServerKeyActivate(k) => {
+                Asked::ConfigChange(ConfigCmd::ServerKeyActivate(ArgsTag::of(k)))
+            }
+            Command::DeviceCaReset(e) => {
+                Asked::ConfigChange(ConfigCmd::DeviceCaReset(ArgsTag::of(e)))
+            }
+            Command::ProfileSensitiveSet(p) => {
+                Asked::ConfigChange(ConfigCmd::ProfileSensitiveSet(ArgsTag::of(p)))
+            }
+            // The passphrase is left out of the tags: it is a secret, and another one is the
+            // same action.
+            Command::BackupCreate(b) => {
+                Asked::ConfigChange(ConfigCmd::BackupCreate(ArgsTag::of(&b.path)))
+            }
+            Command::BackupInspect(b) => {
+                Asked::ConfigChange(ConfigCmd::BackupInspect(ArgsTag::of(&b.path)))
+            }
+            Command::BackupRestore(b) => Asked::ConfigChange(ConfigCmd::BackupRestore(
+                ArgsTag::of(&(&b.path, &b.sha256_confirm)),
+            )),
+            Command::AiSettingsGet(_) => Asked::ConfigRead(ConfigRead::AiSettings),
+            // The typed word is in the tag: another word is another action.
+            Command::AiSettingsSet(s) => {
+                Asked::ConfigChange(ConfigCmd::AiSettingsSet(ArgsTag::of(s)))
+            }
+            Command::ExecProfileAgentSet(a) => Asked::ConfigChange(ConfigCmd::ExecProfileAgentSet(
+                ArgsTag::of_profile(a, &a.profile_id),
+            )),
+            Command::ExecProfileModelSet(m) => Asked::ConfigChange(ConfigCmd::ExecProfileModelSet(
+                ArgsTag::of_profile(m, &m.profile_id),
+            )),
+            Command::AiModelCatalogGet(c) => {
+                Asked::ConfigRead(ConfigRead::AiModelCatalog(c.adapter_kind))
+            }
+            // The path of a file source is in the tag (never kept, only hashed in memory).
+            Command::AiAgentIconSet(i) => Asked::ConfigChange(ConfigCmd::AiAgentIconSet(
+                ArgsTag::of_profile(i, &i.profile_id),
+            )),
+            Command::AiAgentIconClear(i) => Asked::ConfigChange(ConfigCmd::AiAgentIconClear(
+                ArgsTag::of_profile(i, &i.profile_id),
+            )),
+            Command::AiParticipantsList(_) => Asked::ConfigRead(ConfigRead::AiParticipants),
+            Command::AiProjectsList(_) => Asked::ConfigRead(ConfigRead::AiProjects),
+            Command::McpStatus(_) => Asked::ConfigRead(ConfigRead::McpStatus),
+            Command::McpDetect(r) => Asked::ConfigRead(ConfigRead::McpDetect(ArgsTag::id_tag(
+                r.profile_id.as_str(),
+            ))),
+            Command::McpPreview(r) => Asked::ConfigRead(ConfigRead::McpPreview(ArgsTag::id_tag(
+                r.profile_id.as_str(),
+            ))),
+            // The typed word is in the tags: another word is another action.
+            Command::McpFeatureSet(s) => {
+                Asked::ConfigChange(ConfigCmd::McpFeatureSet(ArgsTag::of(s)))
+            }
+            Command::McpPortSet(s) => Asked::ConfigChange(ConfigCmd::McpPortSet(ArgsTag::of(s))),
+            Command::CliVerifiedSet(s) => {
+                Asked::ConfigChange(ConfigCmd::CliVerifiedSet(ArgsTag::of(s)))
+            }
+            Command::CliVerifiedRemove(s) => {
+                Asked::ConfigChange(ConfigCmd::CliVerifiedRemove(ArgsTag::of(s)))
+            }
+            Command::McpApply(a) => {
+                Asked::ConfigChange(ConfigCmd::McpApply(ArgsTag::of_profile(a, &a.profile_id)))
+            }
+            Command::McpRemove(r) => {
+                Asked::ConfigChange(ConfigCmd::McpRemove(ArgsTag::of_profile(r, &r.profile_id)))
+            }
+            Command::McpRestore(r) => {
+                Asked::ConfigChange(ConfigCmd::McpRestore(ArgsTag::of_profile(r, &r.profile_id)))
+            }
+            Command::McpStaticTokenIssue(i) => Asked::ConfigChange(ConfigCmd::McpStaticTokenIssue(
+                ArgsTag::of_profile(i, &i.profile_id),
+            )),
+            Command::McpStaticTokenRevoke(r) => Asked::ConfigChange(
+                ConfigCmd::McpStaticTokenRevoke(ArgsTag::of_profile(r, &r.profile_id)),
+            ),
+            Command::ScheduleList(_) => Asked::ConfigRead(ConfigRead::ScheduleList),
+            Command::SchedulePause(r) => {
+                Asked::ConfigChange(ConfigCmd::SchedulePause(ArgsTag::of_schedule(r)))
+            }
+            Command::ScheduleResume(r) => {
+                Asked::ConfigChange(ConfigCmd::ScheduleResume(ArgsTag::of_schedule(r)))
+            }
+            Command::ScheduleDelete(r) => {
+                Asked::ConfigChange(ConfigCmd::ScheduleDelete(ArgsTag::of_schedule(r)))
             }
         }
     }
@@ -5905,6 +8581,56 @@ impl SentRequest {
             OkResult::ConfigSaved(s) => {
                 matches!(asked, Asked::ConfigChange(c) if c.is_done_by(&s.change))
             }
+            OkResult::ExecProfiles(_) => asked == Asked::ConfigRead(ConfigRead::ExecProfiles),
+            OkResult::ExecProfileReview(r) => {
+                matches!(asked, Asked::ConfigChange(c) if c.is_reviewed_by(r))
+            }
+            OkResult::PcActivity(_) => asked == Asked::ConfigRead(ConfigRead::PcActivity),
+            OkResult::Retention(_) => asked == Asked::ConfigRead(ConfigRead::Retention),
+            OkResult::ServerKeys(_) => asked == Asked::ConfigRead(ConfigRead::ServerKeys),
+            OkResult::AiSettings(_) => asked == Asked::ConfigRead(ConfigRead::AiSettings),
+            OkResult::AiRootReview(_) | OkResult::AiRootRefused(_) => {
+                matches!(asked, Asked::ConfigChange(ConfigCmd::AiSettingsSet(_)))
+            }
+            OkResult::ExecModelReview(r) => {
+                matches!(asked, Asked::ConfigChange(c) if c.is_model_reviewed_by(r))
+            }
+            OkResult::AiModelCatalog(c) => {
+                asked == Asked::ConfigRead(ConfigRead::AiModelCatalog(c.adapter_kind))
+            }
+            OkResult::AiParticipants(_) => asked == Asked::ConfigRead(ConfigRead::AiParticipants),
+            OkResult::AiProjects(_) => asked == Asked::ConfigRead(ConfigRead::AiProjects),
+            OkResult::McpStatus(_) => asked == Asked::ConfigRead(ConfigRead::McpStatus),
+            OkResult::McpDetected(d) => {
+                let id = ArgsTag::id_tag(d.profile_id.as_str());
+                asked == Asked::ConfigRead(ConfigRead::McpDetect(id))
+            }
+            // Also the answer to an `mcpApply` of the same profile without a matching
+            // confirmation: nothing was written.
+            OkResult::McpPreview(p) => {
+                let id = ArgsTag::id_tag(p.profile_id.as_str());
+                asked == Asked::ConfigRead(ConfigRead::McpPreview(id))
+                    || matches!(asked, Asked::ConfigChange(ConfigCmd::McpApply(t)) if t.1 == id)
+            }
+            OkResult::McpManual(m) => {
+                matches!(asked, Asked::ConfigChange(c) if c.is_mcp_manual_for(m))
+            }
+            OkResult::McpRefused(_) => matches!(
+                asked,
+                Asked::ConfigChange(
+                    ConfigCmd::McpFeatureSet(_) | ConfigCmd::McpStaticTokenIssue(_)
+                )
+            ),
+            OkResult::McpReview(r) => {
+                matches!(asked, Asked::ConfigChange(c) if c.is_mcp_reviewed_by(r))
+            }
+            OkResult::ScheduleList(_) => asked == Asked::ConfigRead(ConfigRead::ScheduleList),
+            // Only about the schedule this command names.
+            OkResult::ScheduleRefused(r) => matches!(
+                asked,
+                Asked::ConfigChange(c)
+                    if c.schedule_named() == Some(ArgsTag::id_tag(r.schedule_id.as_str()))
+            ),
         }
     }
 
@@ -6113,7 +8839,9 @@ fn error_rule(asked: Asked, code: ErrorCode) -> Rule {
         | ErrorCode::ConfigLocked
         | ErrorCode::ConfigNotSaved
         | ErrorCode::ConfigSaveUnknown
-        | ErrorCode::InvalidSetting => match asked {
+        | ErrorCode::InvalidSetting
+        | ErrorCode::RoomRunning
+        | ErrorCode::WrongPassphrase => match asked {
             ConfigChange(change) => config_error_rule(change, code),
             Snapshot | DevicesList | AuditList | OperationGet(_) | PairingStart | PairingQr(_)
             | PairingCancel(_) | PairingApprove(..) | PairingReject(..) | DeviceRevoke(_)
@@ -6129,77 +8857,273 @@ fn error_rule(asked: Asked, code: ErrorCode) -> Rule {
 fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
     use ConfigCmd::*;
     match code {
-        ErrorCode::InvalidProfile | ErrorCode::ForbiddenTarget => decide!(change,
-            NotRun: ProfileCreate(_) | ProfileUpdate(_),
+        // An execution profile that breaks a rule, or a measured file that isn't allowed (an
+        // elevation tool, a setuid or group-writable file on Unix).
+        // Folder labels: one breaks the rule, or there are more than folders (`invalidProfile`).
+        ErrorCode::InvalidProfile => decide!(change,
+            NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+            NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
+                | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
+                | McpStaticTokenRevoke(_),
+            NotRun: ProfileCreate(_) | ProfileUpdate(_) | ExecProfileCreate(_)
+                | ExecProfileUpdate(_) | ExecProfileReapprove(_) | ExecProfileCwdLabelsSet(_) | ProfileSensitiveSet(_) | BackupRestore(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_),
             NotAllowed: ProfileDisable(_) | SshKeyImport(_) | SshKeyRemove(_)
                 | HostKeyApprove(_) | HostKeyForget(_) | ApprovalKeyApprove(_)
-                | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+                | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)
+                | ExecProfileDisable(_) | CliSessionsEndAll(_) | SshKeyReplace(_)
+                | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
+                | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | BackupCreate(_) | BackupInspect(_) | AiSettingsSet(_) | AiAgentIconClear(_)),
+        ErrorCode::ForbiddenTarget => decide!(change,
+            NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+            NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
+                | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
+                | McpStaticTokenRevoke(_),
+            NotRun: ProfileCreate(_) | ProfileUpdate(_) | ExecProfileCreate(_)
+                | ExecProfileUpdate(_) | ExecProfileReapprove(_) | BackupRestore(_),
+            NotAllowed: ProfileDisable(_) | SshKeyImport(_) | SshKeyRemove(_)
+                | HostKeyApprove(_) | HostKeyForget(_) | ApprovalKeyApprove(_)
+                | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)
+                | ExecProfileDisable(_) | ExecProfileCwdLabelsSet(_) | CliSessionsEndAll(_)
+                | SshKeyReplace(_) | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
+                | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         // Network settings that this build doesn't accept (an address that may not be bound,
-        // a port below 1024 or both ports the same, a name that breaks the rule).
+        // a port below 1024 or both ports the same, a name that breaks the rule). Retention
+        // periods out of range (H4).
         ErrorCode::InvalidSetting => decide!(change,
-            NotRun: NetworkSet(_),
+            NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+            // P3g2: a port below 1024, a version that is not semver.
+            NotRun: McpPortSet(_) | CliVerifiedSet(_),
+            NotAllowed: McpFeatureSet(_) | CliVerifiedRemove(_) | McpApply(_) | McpRemove(_)
+                | McpRestore(_) | McpStaticTokenIssue(_) | McpStaticTokenRevoke(_),
+            NotRun: NetworkSet(_) | RetentionSet(_) | BackupCreate(_) | AiSettingsSet(_),
             NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
                 | SshKeyImport(_) | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
                 | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)
-                | DevicePermissionSet(_)),
+                | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_) | CliSessionsEndAll(_) | SshKeyReplace(_)
+                | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
+                | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupInspect(_) | BackupRestore(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         // A profile's key, the profile itself, a host key, an approval key or its device.
         // A repeat of a lost removal, forget or revoke gets this too: it says only that this
-        // request started nothing. For a permission: no such device, or it is revoked.
+        // request started nothing. For a permission: no such device, or it is revoked. For an
+        // execution profile: none with that ID, or it is disabled (also a repeated disable);
+        // for folder labels also a profile whose digest is not `expectedDigest` any more. For a
+        // key replacement: no such key; for a history clear: no such AI room.
         ErrorCode::ItemNotFound => decide!(change,
+            // P4e: no such schedule (also a repeat of a lost delete).
+            NotRun: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+            // P3g2: no such profile (or disabled), a stale revision, a version not listed.
+            NotRun: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
+                | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
+                | McpStaticTokenRevoke(_),
             NotRun: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_) | SshKeyRemove(_)
                 | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)
-                | DevicePermissionSet(_),
-            NotAllowed: SshKeyImport(_) | HostKeyApprove(_) | NetworkSet(_)),
-        // A TLS anchor file of a profile, or a key file.
+                | DevicePermissionSet(_) | ExecProfileUpdate(_) | ExecProfileReapprove(_)
+                | ExecProfileDisable(_) | ExecProfileCwdLabelsSet(_) | SshKeyReplace(_)
+                | HistoryClear(_) | ProfileSensitiveSet(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_),
+            NotAllowed: SshKeyImport(_) | HostKeyApprove(_) | NetworkSet(_)
+                | ExecProfileCreate(_) | CliSessionsEndAll(_) | RetentionSet(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
+                | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | BackupCreate(_) | BackupInspect(_)),
+        // A TLS anchor file of a profile, or a key file. For an execution profile: the
+        // executable, an entry file or a folder can't be opened and measured.
         ErrorCode::FileUnreadable => decide!(change,
-            NotRun: ProfileCreate(_) | ProfileUpdate(_) | SshKeyImport(_),
+            NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+            // P3g2: a config file that can't be used is an `mcpManual` answer, not this code.
+            NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
+                | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
+                | McpStaticTokenRevoke(_),
+            NotRun: ProfileCreate(_) | ProfileUpdate(_) | SshKeyImport(_) | ExecProfileCreate(_)
+                | ExecProfileUpdate(_) | ExecProfileReapprove(_) | SshKeyReplace(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiAgentIconSet(_),
             NotAllowed: ProfileDisable(_) | SshKeyRemove(_) | HostKeyApprove(_)
-                | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
-        ErrorCode::KeyNotEncrypted | ErrorCode::KeyUnsupported | ErrorCode::AlreadyExists => {
+                | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)
+                | NetworkSet(_) | DevicePermissionSet(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_) | CliSessionsEndAll(_) | RetentionSet(_)
+                | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
+                | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconClear(_)),
+        ErrorCode::KeyNotEncrypted | ErrorCode::KeyUnsupported => {
             decide!(change,
-                NotRun: SshKeyImport(_),
+            NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+                NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_)
+                    | CliVerifiedRemove(_) | McpApply(_) | McpRemove(_) | McpRestore(_)
+                    | McpStaticTokenIssue(_) | McpStaticTokenRevoke(_),
+                NotRun: SshKeyImport(_) | SshKeyReplace(_) | BackupInspect(_) | BackupRestore(_),
                 NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
                     | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
-                    | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_))
+                    | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
+                    | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
+                    | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                    | ExecProfileCwdLabelsSet(_) | CliSessionsEndAll(_) | RetentionSet(_)
+                    | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
+                | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_)
+                    | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_))
+        }
+        // For `serverKeyPrepare`: a next key is already announced (cancel or switch first).
+        ErrorCode::AlreadyExists => {
+            decide!(change,
+            NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+                // P3g2: a version already verified; a static token already issued.
+                NotRun: CliVerifiedSet(_) | McpStaticTokenIssue(_),
+                NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedRemove(_) | McpApply(_)
+                    | McpRemove(_) | McpRestore(_) | McpStaticTokenRevoke(_),
+                NotRun: SshKeyImport(_) | SshKeyReplace(_) | ServerKeyPrepare(_) | BackupCreate(_) | BackupRestore(_) | ExecProfileAgentSet(_),
+                NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
+                    | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
+                    | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
+                    | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
+                    | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                    | ExecProfileCwdLabelsSet(_) | CliSessionsEndAll(_) | RetentionSet(_)
+                    | HistoryClear(_) | ServerCertRenew(_) | ServerKeyCancel(_)
+                    | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupInspect(_)
+                    | AiSettingsSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_))
         }
         ErrorCode::KeyInUse => decide!(change,
+            NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+            NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
+                | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
+                | McpStaticTokenRevoke(_),
             NotRun: SshKeyRemove(_),
             NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
                 | SshKeyImport(_) | HostKeyApprove(_) | HostKeyForget(_)
-                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
+                | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_) | CliSessionsEndAll(_) | SshKeyReplace(_)
+                | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
+                | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         ErrorCode::TooMany => decide!(change,
-            NotRun: ProfileCreate(_) | SshKeyImport(_) | HostKeyApprove(_),
+            NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+            NotRun: CliVerifiedSet(_),
+            NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedRemove(_) | McpApply(_)
+                | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_) | McpStaticTokenRevoke(_),
+            NotRun: ProfileCreate(_) | SshKeyImport(_) | HostKeyApprove(_) | ExecProfileCreate(_) | BackupRestore(_) | AiAgentIconSet(_),
             NotAllowed: ProfileUpdate(_) | ProfileDisable(_) | SshKeyRemove(_)
-                | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+                | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_)
+                | NetworkSet(_) | DevicePermissionSet(_) | ExecProfileUpdate(_)
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_) | CliSessionsEndAll(_) | SshKeyReplace(_)
+                | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
+                | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconClear(_)),
         // Also the repeat of a lost approval: that one may have run.
-        ErrorCode::NotPending | ErrorCode::FingerprintMismatch => decide!(change,
-            NotRun: HostKeyApprove(_),
+        // For the server key: no next key is announced, or it was announced too long ago
+        // (`serverKeyActivate`), or none to cancel.
+        ErrorCode::NotPending => decide!(change,
+            NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+            NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
+                | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
+                | McpStaticTokenRevoke(_),
+            NotRun: HostKeyApprove(_) | ServerKeyCancel(_) | ServerKeyActivate(_),
             NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
                 | SshKeyImport(_) | SshKeyRemove(_) | HostKeyForget(_)
-                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
+                | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_) | CliSessionsEndAll(_) | SshKeyReplace(_)
+                | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
+                | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
+        // For `serverKeyActivate`: another next key is announced than the one shown.
+        ErrorCode::FingerprintMismatch => decide!(change,
+            NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+            NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
+                | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
+                | McpStaticTokenRevoke(_),
+            NotRun: HostKeyApprove(_) | ServerKeyActivate(_) | BackupRestore(_),
+            NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
+                | SshKeyImport(_) | SshKeyRemove(_) | HostKeyForget(_)
+                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
+                | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_) | CliSessionsEndAll(_) | SshKeyReplace(_)
+                | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
+                | ServerKeyCancel(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         ErrorCode::CodeMismatch => decide!(change,
+            NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+            NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
+                | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
+                | McpStaticTokenRevoke(_),
             NotRun: ApprovalKeyApprove(_),
             NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_)
                 | SshKeyImport(_) | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
-                | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+                | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)
+                | ExecProfileCreate(_) | ExecProfileUpdate(_) | ExecProfileReapprove(_)
+                | ExecProfileDisable(_) | ExecProfileCwdLabelsSet(_) | CliSessionsEndAll(_)
+                | SshKeyReplace(_) | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
+                | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         // Checked before admission and again right before the write: nothing was written.
-        // Never for a change that only tightens.
+        // Never for a change that only tightens (a disable, an update that only narrows).
+        // Folder labels are not a tightening: refused during the lock. A replaced SSH key is a
+        // new key: refused too. Ending the CLIs, the retention periods and a history clear are
+        // allowed during the lock.
         ErrorCode::ConfigLocked => decide!(change,
+            // P4e: resuming widens (refused during the lock); pausing and deleting narrow.
+            NotRun: ScheduleResume(_),
+            NotAllowed: SchedulePause(_) | ScheduleDelete(_),
+            // P3g2: what widens (a feature, the port, a verified version, a write, a token) is
+            // refused; what narrows or undoes (removing an entry, restoring, revoking) is not.
+            NotRun: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | McpApply(_)
+                | McpStaticTokenIssue(_),
+            NotAllowed: CliVerifiedRemove(_) | McpRemove(_) | McpRestore(_)
+                | McpStaticTokenRevoke(_),
             NotRun: ProfileCreate(_) | ProfileUpdate(_) | SshKeyImport(_) | HostKeyApprove(_)
                 | ApprovalKeyApprove(_)
                 // Only turning same-network access on, or giving a permission, gets it.
-                | NetworkSet(_) | DevicePermissionSet(_),
+                | NetworkSet(_) | DevicePermissionSet(_)
+                | ExecProfileCreate(_) | ExecProfileUpdate(_) | ExecProfileReapprove(_)
+                | ExecProfileCwdLabelsSet(_) | SshKeyReplace(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_),
             NotAllowed: ProfileDisable(_) | SshKeyRemove(_) | HostKeyForget(_)
-                | ApprovalKeyRevoke(_) | RoomRemove(_)),
+                | ApprovalKeyRevoke(_) | RoomRemove(_) | ExecProfileDisable(_)
+                | CliSessionsEndAll(_) | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
+                | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | BackupInspect(_)),
         // The write said that nothing was written, and nothing was put in effect.
         ErrorCode::ConfigNotSaved => decide!(change,
+            NotRun: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+            NotRun: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
+                | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
+                | McpStaticTokenRevoke(_),
             NotRun: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_) | SshKeyImport(_)
                 | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
-                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
+                | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_) | CliSessionsEndAll(_) | SshKeyReplace(_)
+                | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
+                | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         ErrorCode::ConfigSaveUnknown => decide!(change,
+            Unclear: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+            Unclear: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
+                | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
+                | McpStaticTokenRevoke(_),
             Unclear: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_) | SshKeyImport(_)
                 | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
-                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_)),
+                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
+                | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_) | CliSessionsEndAll(_) | SshKeyReplace(_)
+                | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
+                | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
+        // A PC history clear (H4) while the room's process runs: stop it first.
+        ErrorCode::RoomRunning => decide!(change,
+            NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+            NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
+                | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
+                | McpStaticTokenRevoke(_),
+            NotRun: HistoryClear(_),
+            NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_) | SshKeyImport(_)
+                | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_)
+                | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_)
+                | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_)
+                | ExecProfileReapprove(_) | ExecProfileDisable(_)
+                | ExecProfileCwdLabelsSet(_) | CliSessionsEndAll(_) | SshKeyReplace(_)
+                | RetentionSet(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
+                | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
+        // A backup file that doesn't open with this passphrase (or was changed).
+        ErrorCode::WrongPassphrase => decide!(change,
+            NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
+            NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
+                | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
+                | McpStaticTokenRevoke(_),
+            NotRun: BackupInspect(_) | BackupRestore(_),
+            NotAllowed: ProfileCreate(_) | ProfileUpdate(_) | ProfileDisable(_) | SshKeyImport(_) | SshKeyRemove(_) | HostKeyApprove(_) | HostKeyForget(_) | ApprovalKeyApprove(_) | ApprovalKeyRevoke(_) | RoomRemove(_) | NetworkSet(_) | DevicePermissionSet(_) | ExecProfileCreate(_) | ExecProfileUpdate(_) | ExecProfileReapprove(_) | ExecProfileDisable(_) | ExecProfileCwdLabelsSet(_) | SshKeyReplace(_) | CliSessionsEndAll(_) | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_) | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         // Decided in `error_rule`: these never reach here.
         ErrorCode::InvalidRequest
         | ErrorCode::PairingChanged
@@ -8892,6 +11816,181 @@ pub(crate) fn encode_response_or_fallback(response: &Response) -> Result<Frame, 
 mod tests {
     use super::*;
 
+    const EXEC_SPEC: &str = r#"{"name":"AI","path":"D:\\t\\a.exe","shell":false,"entryFiles":[],"args":[],"resumeArgs":null,"cwdChoices":["D:\\w"],"envSet":[],"envPass":[],"approval":{"signAllow":true,"detectors":"off","interactionTtlSec":300},"readiness":"userConfirm","ptyDefault":{"rows":40,"cols":100}}"#;
+
+    fn exec_request(cmd: &str) -> Result<Request, ProtoError> {
+        let doc = format!(
+            r#"{{"id":"11111111-1111-4111-8111-111111111111","instanceId":"22222222-2222-4222-8222-222222222222","cmd":{cmd}}}"#
+        );
+        decode_request(doc.as_bytes())
+    }
+
+    fn create(spec: &str) -> Result<Request, ProtoError> {
+        exec_request(&format!(
+            r#"{{"execProfileCreate":{{"spec":{spec},"confirm":null}}}}"#
+        ))
+    }
+
+    /// S5a: the typed profile is strict. No hash, no unknown or repeated key, and the limits.
+    #[test]
+    fn an_exec_profile_request_is_strict_and_bounded() {
+        assert!(create(EXEC_SPEC).is_ok());
+        // A hash or a file ID from the client is an unknown field.
+        let with = |extra: &str| EXEC_SPEC.replacen(r#""shell":false"#, extra, 1);
+        let hash = with(r#""shell":false,"sha256":"sha256:00""#);
+        assert!(create(&hash).is_err());
+        assert!(create(&with(r#""shell":false,"fileId":"1""#)).is_err());
+        // A key twice.
+        assert!(create(&with(r#""shell":false,"shell":true"#)).is_err());
+        // A missing key.
+        assert!(create(&EXEC_SPEC.replacen(r#""shell":false,"#, "", 1)).is_err());
+        // No working folder; more than 16; more than 64 arguments.
+        let cwd = |n: usize| {
+            let list = vec![r#""D:\\w""#; n].join(",");
+            EXEC_SPEC.replacen(r#"["D:\\w"]"#, &format!("[{list}]"), 1)
+        };
+        assert!(create(&cwd(0)).is_err());
+        assert!(create(&cwd(16)).is_ok());
+        assert!(create(&cwd(17)).is_err());
+        let args = |n: usize| {
+            let list = vec![r#""a""#; n].join(",");
+            EXEC_SPEC.replacen(r#""args":[]"#, &format!(r#""args":[{list}]"#), 1)
+        };
+        assert!(create(&args(64)).is_ok());
+        assert!(create(&args(65)).is_err());
+        // A NUL in an argument, a bad environment name, an empty path.
+        assert!(create(&EXEC_SPEC.replacen(r#""args":[]"#, r#""args":["a\u0000"]"#, 1)).is_err());
+        let env = EXEC_SPEC.replacen(r#""envPass":[]"#, r#""envPass":["1X"]"#, 1);
+        assert!(create(&env).is_err());
+        assert!(create(&EXEC_SPEC.replacen(r#""D:\\t\\a.exe""#, r#""""#, 1)).is_err());
+        // The request limit (4 KiB) holds for a long profile too.
+        let long = "x".repeat(2100);
+        let big = EXEC_SPEC.replacen(r#""args":[]"#, &format!(r#""args":["{long}","{long}"]"#), 1);
+        assert!(create(&big).is_err());
+        // The word as typed: not empty, no control characters, at most 64 bytes.
+        let confirm = |word: &str| {
+            exec_request(&format!(
+                r#"{{"execProfileReapprove":{{"profileId":"exec-0123456789abcdef0123456789abcdef","confirm":{{"word":"{word}","review":"sha256:{}"}}}}}}"#,
+                "ab".repeat(32)
+            ))
+        };
+        assert!(confirm("재승인").is_ok());
+        assert!(confirm("").is_err());
+        assert!(confirm("a\\n").is_err());
+        assert!(confirm(&"a".repeat(65)).is_err());
+        // Only the daemon's own ID form.
+        for bad in [
+            "exec-0123",
+            "exec-0123456789ABCDEF0123456789abcdef",
+            "prof-0123456789abcdef0123456789abcdef",
+        ] {
+            let disable = format!(r#"{{"execProfileDisable":{{"profileId":"{bad}"}}}}"#);
+            assert!(exec_request(&disable).is_err(), "{bad}");
+        }
+    }
+
+    /// The reply types check what belongs together.
+    #[test]
+    fn exec_replies_only_hold_what_belongs_together() {
+        assert_eq!(ExecAccess::Workdir.label(), EXEC_ACCESS_LABEL);
+        let cmd = ConfigCmd::ExecProfileCreate(ArgsTag(0, 0));
+        let review = |action, id: bool, word: &str| ExecProfileReview {
+            action,
+            profile_id: id
+                .then(|| ExecProfileId::new("exec-0123456789abcdef0123456789abcdef").unwrap()),
+            name: DisplayName::new("AI").unwrap(),
+            class: ExecClass::Shell,
+            partial_check: false,
+            requested_path: ExecPath::new("D:\\a.exe").unwrap(),
+            canonical_path: ExecPath::new("D:\\a.exe").unwrap(),
+            file_sha256: Sha256Hex::new(format!("sha256:{}", "ab".repeat(32))).unwrap(),
+            file_size: SafeU64::new(1).unwrap(),
+            old_canonical_path: id.then(|| ExecPath::new("D:\\a.exe").unwrap()),
+            old_file_sha256: id
+                .then(|| Sha256Hex::new(format!("sha256:{}", "ab".repeat(32))).unwrap()),
+            cwd_choices: Bounded::new(vec![ExecPath::new("D:\\w").unwrap()]).unwrap(),
+            entry_files: Bounded::new(vec![]).unwrap(),
+            args: Bounded::new(vec![]).unwrap(),
+            resume_args: None,
+            env_set: Bounded::new(vec![]).unwrap(),
+            env_pass: Bounded::new(vec![]).unwrap(),
+            approval: ExecApproval {
+                sign_allow: true,
+                detectors: ExecDetectors::Basic,
+                interaction_ttl_sec: 300,
+            },
+            readiness: ExecReadiness::UserConfirm,
+            pty_default: ExecPty { rows: 24, cols: 80 },
+            truncated: false,
+            loosenings: Bounded::new(vec![]).unwrap(),
+            reapproval_reasons: Bounded::new(vec![]).unwrap(),
+            word: ConfirmText::new(word).unwrap(),
+            review: Sha256Hex::new(format!("sha256:{}", "cd".repeat(32))).unwrap(),
+        };
+        assert!(
+            review(ExecReviewAction::Create, false, EXEC_SHELL_WORD)
+                .check()
+                .is_ok()
+        );
+        assert!(
+            review(ExecReviewAction::Create, true, EXEC_SHELL_WORD)
+                .check()
+                .is_err()
+        );
+        assert!(
+            review(ExecReviewAction::Update, false, EXEC_SHELL_WORD)
+                .check()
+                .is_err()
+        );
+        assert!(
+            review(ExecReviewAction::Update, true, "ok")
+                .check()
+                .is_err()
+        );
+        // A review answers only its own command.
+        assert!(cmd.is_reviewed_by(&review(ExecReviewAction::Create, false, EXEC_SHELL_WORD)));
+        let update = review(ExecReviewAction::Update, true, EXEC_REAPPROVE_WORD);
+        assert!(!cmd.is_reviewed_by(&update));
+        // An update or a reapproval is answered by the review of its own profile only.
+        let id = |s: &str| ExecProfileId::new(s.to_owned()).unwrap();
+        let mine = id("exec-0123456789abcdef0123456789abcdef");
+        let other = id("exec-fedcba9876543210fedcba9876543210");
+        let edit = ConfigCmd::ExecProfileUpdate(ArgsTag(7, ArgsTag::id_tag(mine.as_str())));
+        let again = ConfigCmd::ExecProfileReapprove(ArgsTag(7, ArgsTag::id_tag(mine.as_str())));
+        assert!(edit.is_reviewed_by(&update));
+        assert!(!again.is_reviewed_by(&update));
+        let mut elsewhere = update.clone();
+        elsewhere.profile_id = Some(other.clone());
+        assert!(!edit.is_reviewed_by(&elsewhere));
+        let mut reapprove = review(ExecReviewAction::Reapprove, true, EXEC_REAPPROVE_WORD);
+        assert!(again.is_reviewed_by(&reapprove));
+        reapprove.profile_id = Some(other.clone());
+        assert!(!again.is_reviewed_by(&reapprove));
+        // A create is only answered by a review without an ID.
+        let mut create = review(ExecReviewAction::Create, false, EXEC_SHELL_WORD);
+        create.profile_id = Some(mine.clone());
+        assert!(!cmd.is_reviewed_by(&create));
+        // The real commands carry the ID of the profile they name.
+        assert_ne!(
+            ArgsTag::of_profile(&0u8, &mine),
+            ArgsTag::of_profile(&0u8, &other)
+        );
+    }
+
+    /// Connection profiles (`prof-`) and execution profiles (`exec-`) share one ID space, and
+    /// their prefixes never overlap: no ID is both, so a stored or typed ID names one kind only.
+    #[test]
+    fn exec_and_connection_profile_ids_never_overlap() {
+        let hex = "0123456789abcdef0123456789abcdef";
+        let (prof, exec) = (format!("prof-{hex}"), format!("exec-{hex}"));
+        assert!(ProfileId::new(prof.clone()).is_ok());
+        assert!(ExecProfileId::new(exec.clone()).is_ok());
+        assert!(ProfileId::new(exec.clone()).is_err());
+        assert!(ExecProfileId::new(prof).is_err());
+        // Neither prefix starts with the other.
+        assert!(!"prof-".starts_with("exec-") && !"exec-".starts_with("prof-"));
+    }
+
     /// The wire carries Oracle service names; quotes, parentheses, `=` and spaces never pass
     /// (the per-dialect rule is the daemon's).
     #[test]
@@ -9720,5 +12819,169 @@ mod tests {
         fn observed(&mut self, _: Option<&UnsavedObserved>, _: Instant) -> Result<(), Self::Error> {
             Ok(())
         }
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// PC schedule management (P4e), admin side (PROTOCOL §13.6, appendix "admin side").
+//
+// Variants of `Command`, `OkResult` and `ConfigDone`; the daemon answers them in
+// `admin/schedule.rs` (code written, not compiled). Read `scheduleList{}` →
+// `scheduleList{ScheduleListView}`; changes
+// `schedulePause`/`scheduleResume`/`scheduleDelete{scheduleId}` → `configSaved{change:
+// schedulePaused|scheduleResumed|scheduleDeleted{ScheduleChanged}}` or
+// `scheduleRefused{ScheduleRefusedView}`. The PC never approves a schedule: the approval is
+// signed on the phone (approve-v1 `schedule.approve`), and nothing here carries a signature.
+// ------------------------------------------------------------------------------------------
+
+/// Schedules in one [`ScheduleListView`] (more are counted in `omitted`).
+pub const SCHEDULES_MAX: usize = 64;
+
+/// The typed confirmation of `scheduleDelete` on the PC (the GUI's and the CLI's; the wire
+/// command has no confirmation field: deleting only narrows).
+pub const SCHEDULE_DELETE_WORD: &str = "예약 삭제";
+
+/// `sch-` and 1 to 60 of `[0-9a-z-]` (`sch-<32hex>`, and `<id>-t<8hex>` after a tzdb change).
+fn is_schedule_id(s: &str) -> bool {
+    s.len() <= 64
+        && s.strip_prefix("sch-").is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'-')
+        })
+}
+
+/// One display line from the daemon (rule text, time zone, next run, reason): 1 to 256 bytes,
+/// no control character. Display only: the PC never parses it.
+fn is_schedule_line(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
+}
+
+validated_string!(
+    /// A schedule's ID.
+    ScheduleId,
+    is_schedule_id
+);
+validated_string!(
+    /// A display line of a schedule.
+    ScheduleLine,
+    is_schedule_line
+);
+
+wire_enum! {
+    /// A schedule's state (`schedule.state.state`, §13.6).
+    pub enum ScheduleState {
+        Draft = "draft",
+        Active = "active",
+        Paused = "paused",
+        NeedsReapproval = "needs_reapproval",
+        Ended = "ended",
+    }
+}
+
+wire_enum! {
+    /// Read-only (`ro`) or read-write (`rw`) runs.
+    pub enum ScheduleMode { Ro = "ro", Rw = "rw" }
+}
+
+wire_enum! {
+    /// The newest occurrence's state (`schedule.occurrence.state`, §13.6).
+    pub enum ScheduleRunState {
+        Fired = "fired",
+        Skipped = "skipped",
+        Missed = "missed",
+        Retry = "retry",
+        Failed = "failed",
+        Done = "done",
+        NeedsConfirmation = "needs_confirmation",
+    }
+}
+
+wire_enum! {
+    /// Why a schedule change was not made (nothing changed).
+    pub enum ScheduleRefusal {
+        /// `scheduler` is not in effect (resume only; pause and delete are always allowed).
+        FeatureOff = "featureOff",
+        /// The profile, folder or tzdb changed: resume needs a new approval on the phone.
+        NeedsReapproval = "needsReapproval",
+        /// Not possible in its state (resume of an active one, anything on an ended one), or
+        /// another change came first.
+        WrongState = "wrongState",
+        /// The schedule store can't be read or written now.
+        StoreUnavailable = "storeUnavailable",
+    }
+}
+
+strict_struct! {
+    /// The newest occurrence of a schedule.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ScheduleLastRun {
+        pub state: ScheduleRunState = "state",
+        /// When it was due.
+        pub due_at: UnixTime = "dueAt",
+        pub reason: Option<ScheduleLine> = "reason",
+    }
+}
+
+strict_struct! {
+    /// One schedule as the PC lists it. No instruction text, no path, no digest.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ScheduleAdminView {
+        pub schedule_id: ScheduleId = "scheduleId",
+        /// The agent's profile and name as the store has them now.
+        pub profile_id: ExecProfileId = "profileId",
+        pub agent_name: DisplayName = "agentName",
+        pub handle: Option<AgentHandle> = "handle",
+        pub project: AiProjectName = "project",
+        pub mode: ScheduleMode = "mode",
+        /// `매일 03:00 (Asia/Seoul)`: the daemon's text.
+        pub rule_text: ScheduleLine = "ruleText",
+        pub tz: ScheduleLine = "tz",
+        /// The next run as the daemon shows it (`nextRuns[0]`); `null` when none is due.
+        pub next_run: Option<ScheduleLine> = "nextRun",
+        pub state: ScheduleState = "state",
+        /// `schedule.state.reason`, as sent.
+        pub reason: Option<ScheduleLine> = "reason",
+        pub fired_count: u32 = "firedCount",
+        pub last_run: Option<ScheduleLastRun> = "lastRun",
+    }
+}
+
+strict_struct! {
+    /// `scheduleList{}`'s answer.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ScheduleListView {
+        pub schedules: Bounded<ScheduleAdminView, SCHEDULES_MAX> = "schedules",
+        /// The `scheduler` feature is in effect (off: nothing fires).
+        pub scheduler_on: bool = "schedulerOn",
+        pub omitted: u32 = "omitted",
+    }
+}
+
+strict_struct! {
+    /// `schedulePause`, `scheduleResume` and `scheduleDelete`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ScheduleRef {
+        pub schedule_id: ScheduleId = "scheduleId",
+    }
+}
+
+strict_struct! {
+    /// A schedule change that was made (`configSaved` change `schedulePaused`,
+    /// `scheduleResumed` or `scheduleDeleted`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ScheduleChanged {
+        pub schedule_id: ScheduleId = "scheduleId",
+        pub state: ScheduleState = "state",
+    }
+}
+
+strict_struct! {
+    /// `scheduleRefused`: nothing changed.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ScheduleRefusedView {
+        pub schedule_id: ScheduleId = "scheduleId",
+        pub reason: ScheduleRefusal = "reason",
     }
 }

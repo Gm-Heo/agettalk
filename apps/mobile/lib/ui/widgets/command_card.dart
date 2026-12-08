@@ -209,7 +209,10 @@ class CommandCard extends StatelessWidget {
                       Padding(
                         padding: const EdgeInsets.only(top: Space.x2),
                         child: Text(
-                          '오류: ${errorLabel(e.error!)}',
+                          e.errorDetail == null
+                              ? '오류: ${errorLabel(e.error!)}'
+                              : '오류: ${errorLabel(e.error!)} · ${e.errorDetail}',
+                          key: const ValueKey('command-error'),
                           style: theme.textTheme.bodySmall?.copyWith(color: p.danger),
                         ),
                       ),

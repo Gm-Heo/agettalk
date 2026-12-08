@@ -18,6 +18,8 @@ class BridgeCredential {
     required this.deviceId,
     required this.serviceEndpoint,
     this.displayName,
+    this.nextPin,
+    this.nextPinUntil,
   });
 
   final String bridgeId;
@@ -28,6 +30,11 @@ class BridgeCredential {
 
   /// 브릿지 표시 이름(QR 의 `serverName`). 이름 없이 저장된 이전 기록은 null.
   final String? displayName;
+
+  /// Bridge 가 알린 다음 서버 pin 과 그 기한 (PROTOCOL.md §1.4). 네이티브가 서명을 확인해 보관한
+  /// 것만 있다. 지금 pin 이 맞지 않을 때 기한 전이면 이것으로 한 번 더 연결한다.
+  final String? nextPin;
+  final DateTime? nextPinUntil;
 
   /// 저장할 수 있는 표시 이름의 최대 UTF-8 바이트 (QR 문자열 상한과 같다).
   static const int maxDisplayNameBytes = 256;
@@ -105,6 +112,8 @@ class NativeBridgeCredentialStore implements BridgeCredentialStore {
     if (raw == null) return null;
     // `displayName` 은 이름을 함께 저장한 기록에만 있다(이전 기록에는 없다).
     final hasName = raw is Map && raw.containsKey('displayName');
+    // `nextPin`·`nextPinUntil` 은 알린 다음 서버 키가 있을 때만 함께 온다(PROTOCOL.md §1.4).
+    final hasNext = raw is Map && raw.containsKey('nextPin');
     final r = NativeReply(raw, {
       'bridgeId',
       'pin',
@@ -112,6 +121,8 @@ class NativeBridgeCredentialStore implements BridgeCredentialStore {
       'deviceId',
       'serviceEndpoint',
       if (hasName) 'displayName',
+      if (hasNext) 'nextPin',
+      if (hasNext) 'nextPinUntil',
     });
     String? name;
     if (hasName) {
@@ -140,6 +151,16 @@ class NativeBridgeCredentialStore implements BridgeCredentialStore {
         !isUuid(deviceId)) {
       NativeSecurityChannel.malformed();
     }
+    String? nextPin;
+    DateTime? nextUntil;
+    if (hasNext) {
+      nextPin = r.string('nextPin');
+      final ms = r.integer('nextPinUntil', min: 0, max: 1 << 52);
+      if (SpkiPin.decodeFingerprint(nextPin) == null) {
+        NativeSecurityChannel.malformed();
+      }
+      nextUntil = DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true);
+    }
     return BridgeCredential(
       bridgeId: id,
       serverKeyFingerprint: pin,
@@ -147,6 +168,8 @@ class NativeBridgeCredentialStore implements BridgeCredentialStore {
       deviceId: deviceId,
       serviceEndpoint: endpoint,
       displayName: name,
+      nextPin: nextPin,
+      nextPinUntil: nextUntil,
     );
   }
 

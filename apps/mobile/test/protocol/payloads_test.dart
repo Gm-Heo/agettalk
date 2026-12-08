@@ -5,44 +5,42 @@ import 'package:flutter_test/flutter_test.dart';
 import 'fixtures.dart' show throwsProto;
 
 void main() {
-  group('MessageOutput', () {
-    test('parses cli output', () {
-      final m = MessageOutput.fromPayload({
-        'source': 'cli',
-        'text': '<b>x</b>',
-      });
-      expect(m.text, '<b>x</b>');
+  // `message.output` 은 이제 §11.2 AI 방 형식만 받는다(예전 `{source, text}` 는 Rust 가 만들지
+  // 않는다). 엄격성 시험은 test/protocol/ai_rooms_test.dart.
+  group('AiMessageOutput', () {
+    Map<String, Object?> out(String text) => {
+      'v': 1,
+      'roomId': 'room-1',
+      'generation': 1,
+      'messageId': 'm-1',
+      'origin': 'cli',
+      'format': 'plain',
+      'text': text,
+      'confidence': 'normal',
+      'truncated': false,
+      'masked': false,
+      'screen': false,
+    };
+
+    test('keeps markup as plain text', () {
+      expect(AiMessageOutput.fromPayload(out('<b>x</b>')).text, '<b>x</b>');
     });
 
-    test('rejects other sources and unknown fields', () {
+    test('rejects the legacy form', () {
       expect(
-        () => MessageOutput.fromPayload({'source': 'bridge', 'text': 'x'}),
-        throwsProto(ProtocolErrorCodes.invalid),
-      );
-      expect(
-        () => MessageOutput.fromPayload({
-          'source': 'cli',
-          'text': 'x',
-          'html': '<script>',
-        }),
+        () => AiMessageOutput.fromPayload({'source': 'cli', 'text': 'x'}),
         throwsProto(ProtocolErrorCodes.invalid),
       );
     });
 
-    test('enforces 64 KiB text limit', () {
+    test('enforces the 32 KiB block limit', () {
       expect(
-        () => MessageOutput.fromPayload({
-          'source': 'cli',
-          'text': 'a' * (ProtocolLimits.maxTextBytes + 1),
-        }),
+        () => AiMessageOutput.fromPayload(out('a' * (AiLimits.maxOutputTextBytes + 1))),
         throwsProto(ProtocolErrorCodes.tooLarge),
       );
       expect(
-        MessageOutput.fromPayload({
-          'source': 'cli',
-          'text': 'a' * ProtocolLimits.maxTextBytes,
-        }).text.length,
-        ProtocolLimits.maxTextBytes,
+        AiMessageOutput.fromPayload(out('a' * AiLimits.maxOutputTextBytes)).text.length,
+        AiLimits.maxOutputTextBytes,
       );
     });
   });
@@ -102,12 +100,18 @@ void main() {
       );
     });
 
-    test('rejects unknown codes and fields', () {
-      expect(
-        () =>
-            ErrorPayload.fromPayload({'code': 'auth.whatever', 'message': ''}),
-        throwsProto(ProtocolErrorCodes.invalid),
-      );
+    test('an unknown well-formed code is kept (no close); malformed codes and unknown fields are rejected', () {
+      final e = ErrorPayload.fromPayload({'code': 'auth.whatever', 'message': ''});
+      expect(e.code, 'auth.whatever');
+      expect(e.isKnown, isFalse);
+      expect(ErrorPayload.fromPayload({'code': 'perm.denied', 'message': ''}).isKnown, isTrue);
+      for (final bad in ['', 'Perm.Denied', 'perm denied', 'perm.', '.perm', 'a' * 40]) {
+        expect(
+          () => ErrorPayload.fromPayload({'code': bad, 'message': ''}),
+          throwsProto(ProtocolErrorCodes.invalid),
+          reason: bad,
+        );
+      }
       expect(
         () => ErrorPayload.fromPayload({
           'code': 'perm.denied',

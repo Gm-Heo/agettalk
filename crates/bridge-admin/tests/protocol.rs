@@ -205,7 +205,7 @@ fn commands() -> Vec<(&'static str, String)> {
         (
             "networkSet",
             t(
-                r#"{"networkSet":{"serverName":"Home PC","lanAccess":true,"lanAddress":"192.168.0.10","servicePort":18443,"pairingPort":18444}}"#,
+                r#"{"networkSet":{"serverName":"Home PC","lanAccess":true,"lanAddress":"192.168.0.10","servicePort":18443,"pairingPort":18444,"externalAccess":true,"externalHost":"home.example.net"}}"#,
             ),
         ),
         (
@@ -214,8 +214,47 @@ fn commands() -> Vec<(&'static str, String)> {
                 r#"{"devicePermissionSet":{"deviceId":"<DEV>","permission":"room.create","granted":true}}"#,
             ),
         ),
+        (
+            "execProfilesList",
+            t(r#"{"execProfilesList":{"after":null,"limit":8}}"#),
+        ),
+        (
+            "execProfileCreate",
+            format!(r#"{{"execProfileCreate":{{"spec":{EXEC_SPEC},"confirm":null}}}}"#),
+        ),
+        (
+            "execProfileUpdate",
+            format!(
+                r#"{{"execProfileUpdate":{{"profileId":"{EXEC_ID}","spec":{EXEC_SPEC},"confirm":{EXEC_CONFIRM}}}}}"#
+            ),
+        ),
+        (
+            "execProfileReapprove",
+            format!(
+                r#"{{"execProfileReapprove":{{"profileId":"{EXEC_ID}","confirm":{EXEC_CONFIRM}}}}}"#
+            ),
+        ),
+        (
+            "execProfileDisable",
+            format!(r#"{{"execProfileDisable":{{"profileId":"{EXEC_ID}"}}}}"#),
+        ),
+        (
+            "execProfileCwdLabelsSet",
+            format!(
+                r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":["앱",""],"expectedDigest":"{EXEC_DIGEST}"}}}}"#
+            ),
+        ),
     ]
 }
+
+const EXEC_ID: &str = "exec-0123456789abcdef0123456789abcdef";
+/// The `digest` of [`EXEC_VIEW`]: what a label change expects.
+const EXEC_DIGEST: &str = "sha256:abababababababababababababababababababababababababababababababab";
+/// What the owner types for an execution profile: no hash, size or file ID.
+const EXEC_SPEC: &str = r#"{"name":"Claude","path":"D:\\tools\\claude.exe","shell":false,"entryFiles":[],"args":["--verbose",""],"resumeArgs":["--continue"],"cwdChoices":["D:\\work\\app","D:\\work\\lib"],"envSet":[{"name":"LANG","value":"ko_KR.UTF-8"}],"envPass":["ANTHROPIC_API_KEY"],"approval":{"signAllow":true,"detectors":"basic","interactionTtlSec":300},"readiness":"userConfirm","ptyDefault":{"rows":40,"cols":100}}"#;
+const EXEC_CONFIRM: &str = r#"{"word":"재승인","review":"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}"#;
+const EXEC_VIEW: &str = r#"{"profileId":"exec-0123456789abcdef0123456789abcdef","name":"Claude","class":"cli","requestedPath":"D:\\tools\\claude.exe","canonicalPath":"\\\\?\\D:\\tools\\claude.exe","fileSha256Prefix":"0123456789ab","fileSize":1234,"state":"needsReapproval","reapprovalReasons":["fileHash","storedRecord"],"partialCheck":false,"entryFiles":[],"args":["--verbose"],"resumeArgs":null,"cwdChoices":["\\\\?\\D:\\work\\app"],"cwdLabels":["앱"],"envSet":[{"name":"LANG","value":"ko_KR.UTF-8"}],"envPass":["ANTHROPIC_API_KEY"],"access":"workdir","approval":{"signAllow":true,"detectors":"basic","interactionTtlSec":300},"readiness":"userConfirm","ptyDefault":{"rows":40,"cols":100},"digest":"sha256:abababababababababababababababababababababababababababababababab"}"#;
+const EXEC_REVIEW: &str = r#"{"action":"update","profileId":"exec-0123456789abcdef0123456789abcdef","name":"Claude","class":"shell","partialCheck":false,"requestedPath":"D:\\tools\\claude.exe","canonicalPath":"\\\\?\\D:\\tools\\claude.exe","fileSha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000","fileSize":1234,"oldCanonicalPath":"\\\\?\\D:\\tools\\claude.exe","oldFileSha256":"sha256:abababababababababababababababababababababababababababababababab","cwdChoices":["\\\\?\\D:\\work\\app"],"entryFiles":[{"path":"\\\\?\\D:\\tools\\cli.js","sha256Prefix":"abcdef012345"}],"args":["--verbose"],"resumeArgs":null,"envSet":[{"name":"LANG","value":"ko_KR.UTF-8"}],"envPass":["ANTHROPIC_API_KEY"],"approval":{"signAllow":true,"detectors":"basic","interactionTtlSec":300},"readiness":"userConfirm","ptyDefault":{"rows":40,"cols":100},"truncated":false,"loosenings":["classChanged","fileChanged"],"reapprovalReasons":[],"word":"셸 실행","review":"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}"#;
 
 /// A `shutdownAbandon` of a closing state whose store doesn't close.
 const ABANDON: &str = r#"{"shutdownAbandon":{"shown":{"lifecycle":"closing","exitBlockers":["shutdownFailed","storeUnsettled"],"unsavedRevision":6,"uncertain":true,"protectionBehind":false,"missedRejections":{"missing":0,"maybeMissing":1},"shutdownFailed":true}}}"#;
@@ -232,9 +271,9 @@ const NO_PROBLEM: AdminChannel = AdminChannel {
 /// Also inside [`SNAPSHOT`].
 const UNSAVED: &str = r#"{"revision":6,"count":2,"savingStopped":false,"uncertain":false,"protectionBehind":false,"missedRejections":{"missing":0,"maybeMissing":0},"storeClosed":false,"shutdownFailed":false,"details":{"counts":{"locks":1,"revocations":1,"count":2,"pending":1,"notSaved":1,"unknown":0},"items":[{"kind":"lock","deviceId":null,"state":"pending"},{"kind":"revocation","deviceId":"<DEV>","state":"notSaved"}],"itemsOmitted":0,"runningOperations":[{"kind":"lockSave","count":1}]},"observed":{"oldestOperationMs":71000,"oldestReadMs":null,"exitBlockers":["operationsRunning","unsaved"],"stuckAfterMs":null}}"#;
 
-const SNAPSHOT: &str = r#"{"lifecycle":"running","mode":"normal","serverName":"거실 PC","serviceAddr":"127.0.0.1:18443","serverKeyFingerprint":"<FP>","firstRun":false,"emergency":{"locked":true,"lockEpoch":4,"lockNumber":"1","persistence":"pending"},"pairing":{"sessionId":"<SESS>","phase":"pending","remainingMs":71000,"request":{"pairingId":"<PAIR>","deviceName":"Pixel","platform":"android","deviceSpkiFingerprint":"<FP>","sas":"<SAS>"}},"deviceCount":2,"connectedDeviceCount":1,"devicesRevision":9,"unsaved":{"revision":6,"count":2,"savingStopped":false,"uncertain":false,"protectionBehind":false,"missedRejections":{"missing":0,"maybeMissing":0},"storeClosed":false,"shutdownFailed":false,"details":{"counts":{"locks":1,"revocations":1,"count":2,"pending":1,"notSaved":1,"unknown":0},"items":[{"kind":"lock","deviceId":null,"state":"pending"},{"kind":"revocation","deviceId":"<DEV>","state":"notSaved"}],"itemsOmitted":0,"runningOperations":[{"kind":"lockSave","count":1}]},"observed":{"oldestOperationMs":71000,"oldestReadMs":null,"exitBlockers":["operationsRunning","unsaved"],"stuckAfterMs":null}},"adminChannel":{"problem":"none","restartAdvised":false,"lostInstances":0}}"#;
+const SNAPSHOT: &str = r#"{"lifecycle":"running","mode":"normal","serverName":"거실 PC","serviceAddr":"127.0.0.1:18443","serverKeyFingerprint":"<FP>","serverCert":null,"firstRun":false,"emergency":{"locked":true,"lockEpoch":4,"lockNumber":"1","persistence":"pending"},"pairing":{"sessionId":"<SESS>","phase":"pending","remainingMs":71000,"request":{"pairingId":"<PAIR>","deviceName":"Pixel","platform":"android","deviceSpkiFingerprint":"<FP>","sas":"<SAS>"}},"deviceCount":2,"connectedDeviceCount":1,"devicesRevision":9,"unsaved":{"revision":6,"count":2,"savingStopped":false,"uncertain":false,"protectionBehind":false,"missedRejections":{"missing":0,"maybeMissing":0},"storeClosed":false,"shutdownFailed":false,"details":{"counts":{"locks":1,"revocations":1,"count":2,"pending":1,"notSaved":1,"unknown":0},"items":[{"kind":"lock","deviceId":null,"state":"pending"},{"kind":"revocation","deviceId":"<DEV>","state":"notSaved"}],"itemsOmitted":0,"runningOperations":[{"kind":"lockSave","count":1}]},"observed":{"oldestOperationMs":71000,"oldestReadMs":null,"exitBlockers":["operationsRunning","unsaved"],"stuckAfterMs":null}},"adminChannel":{"problem":"none","restartAdvised":false,"lostInstances":0}}"#;
 
-const DEVICE: &str = r#"{"deviceId":"<DEV>","name":"Pixel","platform":"android","serial":"0a1b2c","deviceSpkiFingerprint":"<FP>","registeredAt":1700000000,"expiresAt":1800000000,"revocation":{"notRevoked":{}},"permissions":["room.approve","room.read","room.write"],"permissionsOmitted":0,"connectionCount":1,"connectionCountIsMinimum":false,"hidden":{"count":0,"anyActive":false,"anyUnsaved":false}}"#;
+const DEVICE: &str = r#"{"deviceId":"<DEV>","name":"Pixel","platform":"android","serial":"0a1b2c","deviceSpkiFingerprint":"<FP>","registeredAt":1700000000,"expiresAt":1800000000,"revocation":{"notRevoked":{}},"permissions":["room.approve","room.read","room.write"],"permissionsOmitted":0,"connectionCount":1,"connectionCountIsMinimum":false,"hidden":{"count":0,"anyActive":false,"anyUnsaved":false},"lastSeen":{"at":{"at":1700000100}}}"#;
 
 fn ok_results() -> Vec<(&'static str, String)> {
     vec![
@@ -243,7 +282,7 @@ fn ok_results() -> Vec<(&'static str, String)> {
         (
             "snapshot",
             t(
-                r#"{"snapshot":{"lifecycle":"closing","mode":"normal","serverName":null,"serviceAddr":null,"serverKeyFingerprint":null,"firstRun":true,"emergency":{"locked":false,"lockEpoch":0,"lockNumber":null,"persistence":null},"pairing":null,"deviceCount":0,"connectedDeviceCount":1,"devicesRevision":0,"unsaved":{"revision":0,"count":0,"savingStopped":null,"uncertain":false,"protectionBehind":false,"missedRejections":{"missing":0,"maybeMissing":0},"storeClosed":false,"shutdownFailed":false,"details":null,"observed":null},"adminChannel":{"problem":"none","restartAdvised":false,"lostInstances":0}}}"#,
+                r#"{"snapshot":{"lifecycle":"closing","mode":"normal","serverName":null,"serviceAddr":null,"serverKeyFingerprint":null,"serverCert":null,"firstRun":true,"emergency":{"locked":false,"lockEpoch":0,"lockNumber":null,"persistence":null},"pairing":null,"deviceCount":0,"connectedDeviceCount":1,"devicesRevision":0,"unsaved":{"revision":0,"count":0,"savingStopped":null,"uncertain":false,"protectionBehind":false,"missedRejections":{"missing":0,"maybeMissing":0},"storeClosed":false,"shutdownFailed":false,"details":null,"observed":null},"adminChannel":{"problem":"none","restartAdvised":false,"lostInstances":0}}}"#,
             ),
         ),
         (
@@ -261,7 +300,7 @@ fn ok_results() -> Vec<(&'static str, String)> {
         (
             "devices",
             t(
-                r#"{"devices":{"devicesRevision":9,"items":[{"deviceId":"<DEV>","name":null,"platform":"windows","serial":null,"deviceSpkiFingerprint":null,"registeredAt":null,"expiresAt":null,"revocation":{"revoked":{"at":null,"save":"pending"}},"permissions":["room.admin"],"permissionsOmitted":2,"connectionCount":3,"connectionCountIsMinimum":true,"hidden":{"count":2,"anyActive":true,"anyUnsaved":true}}],"omitted":3,"nextAfter":null}}"#,
+                r#"{"devices":{"devicesRevision":9,"items":[{"deviceId":"<DEV>","name":null,"platform":"windows","serial":null,"deviceSpkiFingerprint":null,"registeredAt":null,"expiresAt":null,"revocation":{"revoked":{"at":null,"save":"pending"}},"permissions":["room.admin"],"permissionsOmitted":2,"connectionCount":3,"connectionCountIsMinimum":true,"hidden":{"count":2,"anyActive":true,"anyUnsaved":true},"lastSeen":{"notRecorded":{}}}],"omitted":3,"nextAfter":null}}"#,
             ),
         ),
         (
@@ -377,8 +416,18 @@ fn ok_results() -> Vec<(&'static str, String)> {
         (
             "network",
             t(
-                r#"{"network":{"saved":{"serverName":null,"lanAccess":false,"lanAddress":null,"servicePort":18443,"pairingPort":18444},"candidates":["192.168.0.10","fd00::5"],"running":{"addressMissing":"192.168.0.9"},"servicePort":18443,"pairingPort":18444,"restartNeeded":true}}"#,
+                r#"{"network":{"saved":{"serverName":null,"lanAccess":false,"lanAddress":null,"servicePort":18443,"pairingPort":18444,"externalAccess":false,"externalHost":null},"candidates":["192.168.0.10","fd00::5"],"running":{"addressMissing":"192.168.0.9"},"servicePort":18443,"pairingPort":18444,"restartNeeded":true}}"#,
             ),
+        ),
+        (
+            "execProfiles",
+            format!(
+                r#"{{"execProfiles":{{"items":[{EXEC_VIEW}],"omitted":1,"nextAfter":"{EXEC_ID}"}}}}"#
+            ),
+        ),
+        (
+            "execProfileReview",
+            format!(r#"{{"execProfileReview":{EXEC_REVIEW}}}"#),
         ),
     ]
 }
@@ -387,12 +436,13 @@ const PROFILE_ID: &str = "prof-0123456789abcdef0123456789abcdef";
 const KEY_ID: &str = "key-0123456789abcdef0123456789abcdef";
 const SSH_FP: &str = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
 const PROFILE_VIEW: &str = r#"{"profileId":"prof-0123456789abcdef0123456789abcdef","kind":"db","envLabel":"prod","user":"ro","host":"db.example","port":3306,"database":"shop","dialect":"postgres","authMethod":"password","keyId":null,"readOnly":true,"tunnel":{"user":"jump","host":"10.0.0.1","port":22,"authMethod":"key","keyId":"key-0123456789abcdef0123456789abcdef"},"logs":[],"tlsAnchorSha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000","tlsServerName":"db.lan","channelBinding":"required","enabled":false,"digest":"sha256:abababababababababababababababababababababababababababababababab"}"#;
-const SSH_KEY_VIEW: &str = r#"{"keyId":"key-0123456789abcdef0123456789abcdef","name":"ops key","algorithm":"ssh-ed25519","fingerprint":"SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU","cipher":"aes256-ctr","importedAt":1700000000,"inUse":true}"#;
+const SSH_KEY_VIEW: &str = r#"{"keyId":"key-0123456789abcdef0123456789abcdef","name":"ops key","algorithm":"ssh-ed25519","fingerprint":"SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU","cipher":"aes256-ctr","importedAt":1700000000,"inUse":true,"profiles":["prof-0123456789abcdef0123456789abcdef"],"profilesOmitted":0,"activeSessions":1}"#;
 const HOST_KEY_VIEW: &str = r#"{"host":"host.example","port":22,"algorithm":"ssh-ed25519","fingerprint":"SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"}"#;
 
 /// One success of each configuration change.
 fn config_saved() -> Vec<(&'static str, String)> {
     let profile = format!(r#"{{"profileId":"{PROFILE_ID}"}}"#);
+    let exec = format!(r#"{{"profileId":"{EXEC_ID}"}}"#);
     let approval = t(r#"{"deviceId":"<DEV>","keyFingerprint":"<FP>"}"#);
     let one = |done: &str, body: &str| {
         format!(r#"{{"configSaved":{{"change":{{"{done}":{body}}},"save":"saved"}}}}"#)
@@ -424,7 +474,7 @@ fn config_saved() -> Vec<(&'static str, String)> {
             "networkSet",
             one(
                 "networkSaved",
-                r#"{"serverName":"Home PC","lanAccess":true,"lanAddress":"192.168.0.10","servicePort":18443,"pairingPort":18444}"#,
+                r#"{"serverName":"Home PC","lanAccess":true,"lanAddress":"192.168.0.10","servicePort":18443,"pairingPort":18444,"externalAccess":false,"externalHost":"home.example.net"}"#,
             ),
         ),
         (
@@ -433,6 +483,14 @@ fn config_saved() -> Vec<(&'static str, String)> {
                 "devicePermissionSet",
                 &t(r#"{"deviceId":"<DEV>","permission":"room.create","granted":false}"#),
             ),
+        ),
+        ("execProfileCreate", one("execProfileCreated", &exec)),
+        ("execProfileUpdate", one("execProfileUpdated", &exec)),
+        ("execProfileReapprove", one("execProfileReapproved", &exec)),
+        ("execProfileDisable", one("execProfileDisabled", &exec)),
+        (
+            "execProfileCwdLabelsSet",
+            one("execProfileCwdLabelsSaved", &exec),
         ),
     ]
 }
@@ -613,6 +671,8 @@ const ERROR_CODES: &[&str] = &[
     "configNotSaved",
     "configSaveUnknown",
     "invalidSetting",
+    "roomRunning",
+    "wrongPassphrase",
     "replyUnavailable",
     "internal",
 ];
@@ -1463,7 +1523,7 @@ fn every_corpus_document_is_valid_before_it_is_corrupted() {
     let corpus = corpus();
     let of = |kind| corpus.iter().filter(|(k, _)| *k == kind).count();
     assert_eq!((of(Kind::First), of(Kind::FirstReply)), (3, 5));
-    assert_eq!((of(Kind::Request), of(Kind::Response)), (35, 108));
+    assert_eq!((of(Kind::Request), of(Kind::Response)), (41, 112));
     for (kind, doc) in &corpus {
         assert_eq!(decodes(*kind, doc), Ok(()), "{doc}");
         assert!(doc.len() <= MAX_REQUEST_BYTES || !matches!(kind, Kind::First | Kind::Request));
@@ -2178,6 +2238,7 @@ fn full_pages_of_the_longest_values_fit_the_response_limit() {
         }),
         permissions: permissions.iter().map(String::as_str).collect(),
         connection_count: usize::MAX,
+        last_seen: None,
     });
     let mut page = DevicesPage::build(u64::MAX, records, None, limit(DEVICES_PAGE_MAX));
     assert!(page.next_after.is_some());
@@ -2447,6 +2508,53 @@ fn no_other_command_takes_the_arguments_of_a_forced_shutdown() {
             Command::NetworkGet(_) => "networkGet",
             Command::NetworkSet(_) => "networkSet",
             Command::DevicePermissionSet(_) => "devicePermissionSet",
+            Command::ExecProfilesList(_) => "execProfilesList",
+            Command::ExecProfileCreate(_) => "execProfileCreate",
+            Command::ExecProfileUpdate(_) => "execProfileUpdate",
+            Command::ExecProfileReapprove(_) => "execProfileReapprove",
+            Command::ExecProfileDisable(_) => "execProfileDisable",
+            Command::ExecProfileCwdLabelsSet(_) => "execProfileCwdLabelsSet",
+            Command::SshKeyReplace(_) => "sshKeyReplace",
+            Command::PcActivity(_) => "pcActivity",
+            Command::CliSessionsEndAll(_) => "cliSessionsEndAll",
+            Command::RetentionGet(_) => "retentionGet",
+            Command::RetentionSet(_) => "retentionSet",
+            Command::HistoryClear(_) => "historyClear",
+            Command::ServerKeysGet(_) => "serverKeysGet",
+            Command::ServerCertRenew(_) => "serverCertRenew",
+            Command::ServerKeyPrepare(_) => "serverKeyPrepare",
+            Command::ServerKeyCancel(_) => "serverKeyCancel",
+            Command::ServerKeyActivate(_) => "serverKeyActivate",
+            Command::DeviceCaReset(_) => "deviceCaReset",
+            Command::ProfileSensitiveSet(_) => "profileSensitiveSet",
+            Command::BackupCreate(_) => "backupCreate",
+            Command::BackupInspect(_) => "backupInspect",
+            Command::BackupRestore(_) => "backupRestore",
+            Command::AiSettingsGet(_) => "aiSettingsGet",
+            Command::AiSettingsSet(_) => "aiSettingsSet",
+            Command::ExecProfileAgentSet(_) => "execProfileAgentSet",
+            Command::ExecProfileModelSet(_) => "execProfileModelSet",
+            Command::AiModelCatalogGet(_) => "aiModelCatalogGet",
+            Command::AiAgentIconSet(_) => "aiAgentIconSet",
+            Command::AiAgentIconClear(_) => "aiAgentIconClear",
+            Command::AiParticipantsList(_) => "aiParticipantsList",
+            Command::AiProjectsList(_) => "aiProjectsList",
+            Command::McpStatus(_) => "mcpStatus",
+            Command::McpFeatureSet(_) => "mcpFeatureSet",
+            Command::McpPortSet(_) => "mcpPortSet",
+            Command::CliVerifiedSet(_) => "cliVerifiedSet",
+            Command::CliVerifiedRemove(_) => "cliVerifiedRemove",
+            Command::McpDetect(_) => "mcpDetect",
+            Command::McpPreview(_) => "mcpPreview",
+            Command::McpApply(_) => "mcpApply",
+            Command::McpRemove(_) => "mcpRemove",
+            Command::McpRestore(_) => "mcpRestore",
+            Command::McpStaticTokenIssue(_) => "mcpStaticTokenIssue",
+            Command::McpStaticTokenRevoke(_) => "mcpStaticTokenRevoke",
+            Command::ScheduleList(_) => "scheduleList",
+            Command::SchedulePause(_) => "schedulePause",
+            Command::ScheduleResume(_) => "scheduleResume",
+            Command::ScheduleDelete(_) => "scheduleDelete",
         };
         assert_eq!(known, name);
         // With any other spelling, or with the arguments of a forced stop, it doesn't decode.
@@ -2517,6 +2625,7 @@ fn record(device_id: &str) -> DeviceInput<'_> {
         revoked: None,
         permissions: vec!["room.read", "room.write", "room.approve"],
         connection_count: 1,
+        last_seen: None,
     }
 }
 
@@ -2962,6 +3071,7 @@ fn snapshot_input() -> SnapshotInput<'static> {
         server_name: "거실 PC",
         service_addr: Some("127.0.0.1:18443".parse().unwrap()),
         server_key_fingerprint: FP,
+        server_cert: None,
         first_run: false,
         pairing: None,
         device_count: 2,
@@ -4139,6 +4249,12 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "networkSet",
             "devicePermissionSet",
             "approvalKeyApprove",
+            "execProfilesList",
+            "execProfileCreate",
+            "execProfileUpdate",
+            "execProfileReapprove",
+            "execProfileDisable",
+            "execProfileCwdLabelsSet",
             "approvalKeyRevoke",
         ],
     ),
@@ -4161,6 +4277,11 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "networkSet",
             "devicePermissionSet",
             "approvalKeyApprove",
+            "execProfileCreate",
+            "execProfileUpdate",
+            "execProfileReapprove",
+            "execProfileDisable",
+            "execProfileCwdLabelsSet",
             "approvalKeyRevoke",
         ],
     ),
@@ -4169,8 +4290,27 @@ const NOT_RUN: &[(&str, &[&str])] = &[
     ("nothingUnsaved", &["shutdownForce"]),
     ("notStuck", &["shutdownAbandon"]),
     // S5-1: the daemon checks each of these before it writes or changes anything.
-    ("invalidProfile", &["profileCreate", "profileUpdate"]),
-    ("forbiddenTarget", &["profileCreate", "profileUpdate"]),
+    (
+        "invalidProfile",
+        &[
+            "profileCreate",
+            "profileUpdate",
+            "execProfileCreate",
+            "execProfileUpdate",
+            "execProfileReapprove",
+            "execProfileCwdLabelsSet",
+        ],
+    ),
+    (
+        "forbiddenTarget",
+        &[
+            "profileCreate",
+            "profileUpdate",
+            "execProfileCreate",
+            "execProfileUpdate",
+            "execProfileReapprove",
+        ],
+    ),
     ("invalidSetting", &["networkSet"]),
     (
         "itemNotFound",
@@ -4184,11 +4324,22 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "devicePermissionSet",
             "approvalKeyApprove",
             "approvalKeyRevoke",
+            "execProfileUpdate",
+            "execProfileReapprove",
+            "execProfileDisable",
+            "execProfileCwdLabelsSet",
         ],
     ),
     (
         "fileUnreadable",
-        &["profileCreate", "profileUpdate", "sshKeyImport"],
+        &[
+            "profileCreate",
+            "profileUpdate",
+            "sshKeyImport",
+            "execProfileCreate",
+            "execProfileUpdate",
+            "execProfileReapprove",
+        ],
     ),
     ("keyNotEncrypted", &["sshKeyImport"]),
     ("keyUnsupported", &["sshKeyImport"]),
@@ -4196,7 +4347,12 @@ const NOT_RUN: &[(&str, &[&str])] = &[
     ("keyInUse", &["sshKeyRemove"]),
     (
         "tooMany",
-        &["profileCreate", "sshKeyImport", "hostKeyApprove"],
+        &[
+            "profileCreate",
+            "sshKeyImport",
+            "hostKeyApprove",
+            "execProfileCreate",
+        ],
     ),
     ("notPending", &["hostKeyApprove"]),
     ("fingerprintMismatch", &["hostKeyApprove"]),
@@ -4211,6 +4367,10 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "approvalKeyApprove",
             "networkSet",
             "devicePermissionSet",
+            "execProfileCreate",
+            "execProfileUpdate",
+            "execProfileReapprove",
+            "execProfileCwdLabelsSet",
         ],
     ),
     (
@@ -4227,6 +4387,11 @@ const NOT_RUN: &[(&str, &[&str])] = &[
             "networkSet",
             "devicePermissionSet",
             "approvalKeyApprove",
+            "execProfileCreate",
+            "execProfileUpdate",
+            "execProfileReapprove",
+            "execProfileDisable",
+            "execProfileCwdLabelsSet",
             "approvalKeyRevoke",
         ],
     ),
@@ -4271,6 +4436,11 @@ const UNCLEAR: &[(&str, &[&str])] = &[
             "networkSet",
             "devicePermissionSet",
             "approvalKeyApprove",
+            "execProfileCreate",
+            "execProfileUpdate",
+            "execProfileReapprove",
+            "execProfileDisable",
+            "execProfileCwdLabelsSet",
             "approvalKeyRevoke",
         ],
     ),
@@ -4320,6 +4490,11 @@ const NOT_STARTED: &[(&str, &[&str])] = &[
             "networkSet",
             "devicePermissionSet",
             "approvalKeyApprove",
+            "execProfileCreate",
+            "execProfileUpdate",
+            "execProfileReapprove",
+            "execProfileDisable",
+            "execProfileCwdLabelsSet",
             "approvalKeyRevoke",
         ],
     ),
@@ -4361,7 +4536,7 @@ fn every_command_and_refusal_is_decided_only_for_its_own_reply() {
     }
 
     let commands = one_of_each_command();
-    assert_eq!((commands.len(), refusals.len()), (33, 41 + 5));
+    assert_eq!((commands.len(), refusals.len()), (39, 43 + 5));
     let right = RequestId::parse(REQ).unwrap();
     let other = RequestId::parse(PAIR).unwrap();
     let (mut not_run, mut unconfirmed, mut lost, mut allowed) = (0, 0, 0, 0);
@@ -4441,12 +4616,12 @@ fn every_command_and_refusal_is_decided_only_for_its_own_reply() {
     );
     let safe: usize = NOT_RUN.iter().chain(NOT_STARTED).map(|e| e.1.len()).sum();
     assert_eq!(not_run, safe);
-    assert_eq!(lost, 46);
-    assert_eq!(not_run + lost + unconfirmed, 33 * 46 * 3 * 2);
+    assert_eq!(lost, 48);
+    assert_eq!(not_run + lost + unconfirmed, 39 * 48 * 3 * 2);
     // Those, the 12 pairs of one code (3 more since a repeated reject or cancel is unclear)
-    // and the 12 configuration changes with `configSaveUnknown`,
-    // 3 codes for all 33, and `instanceChanged` for all 33.
-    assert_eq!(allowed, safe + 12 + 12 + 3 * 33 + 33);
+    // and the 17 configuration changes with `configSaveUnknown`,
+    // 3 codes for all 39, and `instanceChanged` for all 39.
+    assert_eq!(allowed, safe + 12 + 17 + 3 * 39 + 39);
 }
 
 /// From the design and the daemon's code, not from `Asked::effect`. A new command doesn't
@@ -4479,7 +4654,23 @@ fn every_command_is_a_read_or_a_change() {
             | Command::HostKeysList(_)
             | Command::ApprovalKeysList(_)
             | Command::RoomsList(_)
-            | Command::NetworkGet(_) => Effect::Read,
+            | Command::NetworkGet(_)
+            | Command::ExecProfilesList(_)
+            // J2, J3, B5, H4: from memory too.
+            | Command::PcActivity(_)
+            | Command::RetentionGet(_)
+            | Command::ServerKeysGet(_)
+            // G5: the AI group's reads (the store, the model table, the root's folder names).
+            | Command::AiSettingsGet(_)
+            | Command::AiModelCatalogGet(_)
+            | Command::AiParticipantsList(_)
+            | Command::AiProjectsList(_)
+            // P3g2: the store and the CLIs' config files, read only; nothing is run.
+            | Command::McpStatus(_)
+            | Command::McpDetect(_)
+            | Command::McpPreview(_)
+            // P4e: the store, read only.
+            | Command::ScheduleList(_) => Effect::Read,
             // They write the store and change what can connect or approve.
             Command::ProfileCreate(_)
             | Command::ProfileUpdate(_)
@@ -4492,7 +4683,48 @@ fn every_command_is_a_read_or_a_change() {
             | Command::ApprovalKeyRevoke(_)
             | Command::RoomRemove(_)
             | Command::NetworkSet(_)
-            | Command::DevicePermissionSet(_) => Effect::Change,
+            | Command::DevicePermissionSet(_)
+            | Command::ExecProfileCreate(_)
+            | Command::ExecProfileUpdate(_)
+            | Command::ExecProfileReapprove(_)
+            | Command::ExecProfileDisable(_)
+            | Command::ExecProfileCwdLabelsSet(_)
+            | Command::SshKeyReplace(_)
+            | Command::CliSessionsEndAll(_)
+            | Command::RetentionSet(_)
+            | Command::HistoryClear(_)
+            // SEC-KEY-*: they write the store and change the keys or what can connect.
+            | Command::ServerCertRenew(_)
+            | Command::ServerKeyPrepare(_)
+            | Command::ServerKeyCancel(_)
+            | Command::ServerKeyActivate(_)
+            | Command::DeviceCaReset(_)
+            // L8, L5: the patterns and the backup. Opening a backup file writes nothing, but it
+            // is a long, secret-carrying request: a change like the others.
+            | Command::ProfileSensitiveSet(_)
+            | Command::BackupCreate(_)
+            | Command::BackupInspect(_)
+            | Command::BackupRestore(_)
+            // G5: the AI root, the agents' metadata, model and icon.
+            | Command::AiSettingsSet(_)
+            | Command::ExecProfileAgentSet(_)
+            | Command::ExecProfileModelSet(_)
+            | Command::AiAgentIconSet(_)
+            | Command::AiAgentIconClear(_)
+            // P3g2: the store, a CLI's config file and its backups, a token.
+            | Command::McpFeatureSet(_)
+            | Command::McpPortSet(_)
+            | Command::CliVerifiedSet(_)
+            | Command::CliVerifiedRemove(_)
+            | Command::McpApply(_)
+            | Command::McpRemove(_)
+            | Command::McpRestore(_)
+            | Command::McpStaticTokenIssue(_)
+            | Command::McpStaticTokenRevoke(_)
+            // P4e: a schedule record and its audit entry.
+            | Command::SchedulePause(_)
+            | Command::ScheduleResume(_)
+            | Command::ScheduleDelete(_) => Effect::Change,
         };
         assert_eq!(effect(&request.cmd), expected, "{name}");
     }
@@ -4523,7 +4755,7 @@ fn a_config_change_is_answered_only_by_its_own_kind() {
             }
         }
     }
-    assert_eq!(answered, 12);
+    assert_eq!(answered, 17);
     // Another host, another action; the same arguments, the same action, whatever the code.
     let approve = |host: &str| {
         parse_request(&format!(
@@ -4567,6 +4799,9 @@ fn a_success_only_answers_its_own_request() {
             "network" => &["networkGet"],
             "approvalKeys" => &["approvalKeysList"],
             "configSaved" => &["hostKeyForget"],
+            "execProfiles" => &["execProfilesList"],
+            // Its action is `update`.
+            "execProfileReview" => &["execProfileUpdate"],
             // These are about another operation than the request's (its ID is REQ), or they
             // need to know what the owner confirmed.
             "operationRunning" | "operationUnknown" | "shutdownForced" | "shutdownAbandoned" => &[],
@@ -5315,6 +5550,11 @@ fn only_operations_are_stored_and_only_some_can_be_refused() {
                 "roomRemove",
                 "networkSet",
                 "devicePermissionSet",
+                "execProfileCreate",
+                "execProfileUpdate",
+                "execProfileReapprove",
+                "execProfileDisable",
+                "execProfileCwdLabelsSet",
             ]
             .contains(&name)
             || name.starts_with("approvalKey") && name != "approvalKeysList";
@@ -7900,4 +8140,2047 @@ fn room_ids_are_checked_and_room_remove_is_a_change() {
         assert!(decode_request(doc.as_bytes()).is_err(), "{bad}");
     }
     assert!(decode_request(req_doc(r#"{"roomsList":{"x":1}}"#).as_bytes()).is_err());
+}
+
+/// A review answers an update or a reapproval only if it is the review of the profile that the
+/// command names: the review of another profile (same action) is a wrong answer.
+#[test]
+fn a_review_of_another_profile_does_not_answer_an_update() {
+    let other = EXEC_REVIEW.replace(
+        r#""profileId":"exec-0123456789abcdef0123456789abcdef""#,
+        r#""profileId":"exec-fedcba9876543210fedcba9876543210""#,
+    );
+    assert_ne!(other, EXEC_REVIEW);
+    let (_, update) = one_of_each_command()
+        .into_iter()
+        .find(|(name, _)| *name == "execProfileUpdate")
+        .unwrap();
+    let doc = ok_doc(&format!(r#"{{"execProfileReview":{other}}}"#));
+    let reply = decode_response(doc.as_bytes()).unwrap();
+    let sent = SentRequest::of(&update);
+    assert!(!sent.may_answer(reply.instance_id, &reply.result));
+    let own = ok_doc(&format!(r#"{{"execProfileReview":{EXEC_REVIEW}}}"#));
+    let reply = decode_response(own.as_bytes()).unwrap();
+    assert!(sent.may_answer(reply.instance_id, &reply.result));
+}
+
+/// Folder labels: `""` (none) or the name rules, at most 64 bytes, nothing that looks like a path;
+/// at most 16. A profile view never has more labels than folders.
+#[test]
+fn exec_cwd_labels_are_checked_on_the_wire() {
+    let set = |labels: &str| {
+        req_doc(&format!(
+            r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":{labels},"expectedDigest":"{EXEC_DIGEST}"}}}}"#
+        ))
+    };
+    let long_ok = format!(r#"["{}"]"#, "a".repeat(64));
+    // Kept as typed: the rule only refuses separators, so these are not "paths" (decided, not
+    // widened).
+    for ok in [
+        r#"[]"#,
+        r#"[""]"#,
+        r#"["앱","","문서"]"#,
+        r#"["","",""]"#,
+        long_ok.as_str(),
+        r#"["a／b"]"#,
+        r#"["a＼b"]"#,
+        r#"[".."]"#,
+        r#"["C："]"#,
+        r#"["D 드라이브"]"#,
+    ] {
+        let r = decode_request(set(ok).as_bytes()).unwrap();
+        let Command::ExecProfileCwdLabelsSet(l) = r.cmd else {
+            panic!("{ok}");
+        };
+        assert_eq!(l.profile_id.as_str(), EXEC_ID);
+        assert_eq!(l.expected_digest.as_str(), EXEC_DIGEST);
+    }
+    let too_long = format!(r#"["{}"]"#, "a".repeat(65));
+    let seventeen = format!("[{}]", vec![r#""x""#; 17].join(","));
+    for bad in [
+        too_long.as_str(),
+        seventeen.as_str(),
+        r#"["a/b"]"#,
+        r#"["a\b"]"#,
+        r#"["C:"]"#,
+        r#"["a\nb"]"#,
+        r#"["a\u202eb"]"#,
+        r#"["a\u200bb"]"#,
+        r#"["  "]"#,
+        r#"["😀"]"#,
+        r#"[1]"#,
+        r#"null"#,
+        // The same label on two folders.
+        r#"["앱","앱"]"#,
+        r#"["앱","","앱"]"#,
+    ] {
+        assert!(decode_request(set(bad).as_bytes()).is_err(), "{bad}");
+    }
+    // Without the labels, without the digest, a digest of another form, or another key:
+    // refused.
+    for missing in [
+        format!(
+            r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","expectedDigest":"{EXEC_DIGEST}"}}}}"#
+        ),
+        format!(r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":[]}}}}"#),
+        format!(
+            r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":[],"expectedDigest":null}}}}"#
+        ),
+        format!(
+            r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":[],"expectedDigest":"abab"}}}}"#
+        ),
+        format!(
+            r#"{{"execProfileCwdLabelsSet":{{"profileId":"{EXEC_ID}","cwdLabels":[],"expectedDigest":"{EXEC_DIGEST}","x":1}}}}"#
+        ),
+    ] {
+        assert!(
+            decode_request(req_doc(&missing).as_bytes()).is_err(),
+            "{missing}"
+        );
+    }
+
+    // A view: the labels are required, and never more than the folders.
+    let page = |view: &str| {
+        ok_doc(&format!(
+            r#"{{"execProfiles":{{"items":[{view}],"omitted":0,"nextAfter":null}}}}"#
+        ))
+    };
+    assert!(decode_response(page(EXEC_VIEW).as_bytes()).is_ok());
+    let more = EXEC_VIEW.replace(r#""cwdLabels":["앱"]"#, r#""cwdLabels":["앱","둘"]"#);
+    assert!(decode_response(page(&more).as_bytes()).is_err());
+    let none = EXEC_VIEW.replace(r#""cwdLabels":["앱"],"#, "");
+    assert!(decode_response(page(&none).as_bytes()).is_err());
+    let path = EXEC_VIEW.replace(r#""cwdLabels":["앱"]"#, r#""cwdLabels":["D:\w"]"#);
+    assert!(decode_response(page(&path).as_bytes()).is_err());
+}
+
+// ------------------------------------------------------------------------------------------
+// J2, J3, J4, B5, L4, H4: the PC's activity view, ending the CLIs, key replacement, retention.
+// ------------------------------------------------------------------------------------------
+
+const ROOM: &str = "room-0123456789abcdef0123456789abcdef";
+
+/// The new commands, one of each, by name.
+fn pc_commands() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "sshKeyReplace",
+            format!(r#"{{"sshKeyReplace":{{"keyId":"{KEY_ID}","path":"D:\\keys\\new_key"}}}}"#),
+        ),
+        ("pcActivity", r#"{"pcActivity":{}}"#.to_owned()),
+        (
+            "cliSessionsEndAll",
+            r#"{"cliSessionsEndAll":{}}"#.to_owned(),
+        ),
+        ("retentionGet", r#"{"retentionGet":{}}"#.to_owned()),
+        (
+            "retentionSet",
+            r#"{"retentionSet":{"historyDays":30,"auditDays":null}}"#.to_owned(),
+        ),
+        (
+            "historyClear",
+            format!(r#"{{"historyClear":{{"roomId":"{ROOM}"}}}}"#),
+        ),
+    ]
+}
+
+fn pc_activity_doc() -> String {
+    t(&format!(
+        r#"{{"pcActivity":{{"failures":[{{"at":1700000000,"reason":"revoked","source":"192.168.0.7","count":3}},{{"at":null,"reason":"tls","source":"fe80::1","count":1}}],"failureTotals":{{"tls":1,"tlsTimeout":0,"revoked":3,"expired":0,"unknownDevice":0}},"aiEnabled":true,"aiRooms":[{{"roomId":"{ROOM}","name":"앱","profileId":"{EXEC_ID}","profileName":"Claude","creatorDeviceId":"<DEV>","phase":"active","since":1700000100,"pendingApprovals":2,"leaseHolder":"<DEV>"}}],"aiOmitted":0}}}}"#
+    ))
+}
+
+#[test]
+fn the_pc_commands_decode_and_are_reads_or_changes() {
+    for (name, cmd) in pc_commands() {
+        let req = parse_request(&cmd);
+        let expected = match name {
+            "pcActivity" | "retentionGet" => Effect::Read,
+            _ => Effect::Change,
+        };
+        assert_eq!(effect(&req.cmd), expected, "{name}");
+        // An unknown key or a missing one is refused.
+        let extra = cmd.replacen("}}", r#","more":1}}"#, 1);
+        assert!(
+            decode_request(req_doc(&extra).as_bytes()).is_err(),
+            "{extra}"
+        );
+    }
+    // Retention periods out of range don't decode.
+    for bad in [0, 3651] {
+        let doc = req_doc(&format!(
+            r#"{{"retentionSet":{{"historyDays":{bad},"auditDays":null}}}}"#
+        ));
+        assert!(decode_request(doc.as_bytes()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn the_pc_results_answer_only_their_own_command() {
+    let answers = [
+        ("pcActivity", pc_activity_doc()),
+        (
+            "retentionGet",
+            r#"{"retention":{"historyDays":null,"auditDays":365}}"#.to_owned(),
+        ),
+        (
+            "sshKeyReplace",
+            format!(r#"{{"configSaved":{{"change":{{"sshKeyReplaced":{SSH_KEY_VIEW}}},"save":"saved"}}}}"#),
+        ),
+        (
+            "cliSessionsEndAll",
+            r#"{"configSaved":{"change":{"cliSessionsEnded":{"count":2}},"save":"saved"}}"#
+                .to_owned(),
+        ),
+        (
+            "retentionSet",
+            r#"{"configSaved":{"change":{"retentionSaved":{"historyDays":30,"auditDays":null}},"save":"saved"}}"#
+                .to_owned(),
+        ),
+        (
+            "historyClear",
+            format!(r#"{{"configSaved":{{"change":{{"historyCleared":{{"roomId":"{ROOM}"}}}},"save":"saved"}}}}"#),
+        ),
+    ];
+    for (command, cmd) in pc_commands().into_iter().chain(commands()) {
+        let request = parse_request(&cmd);
+        for (owner, ok) in &answers {
+            let reply = decode_response(ok_doc(ok).as_bytes()).unwrap();
+            let sent = SentRequest::of(&request);
+            let fits = *owner == command;
+            assert_eq!(
+                sent.may_answer(reply.instance_id, &reply.result),
+                fits,
+                "{command} {owner}"
+            );
+            let attempt = judge_reply(sent, reply);
+            assert_eq!(
+                matches!(attempt, Attempt::Answered(_)),
+                fits,
+                "{command} {owner}"
+            );
+        }
+    }
+}
+
+#[test]
+fn what_each_refusal_of_a_pc_command_means() {
+    let judge = |name: &str, code: &str| {
+        let (_, cmd) = pc_commands().into_iter().find(|(n, _)| *n == name).unwrap();
+        let request = parse_request(&cmd);
+        let reply = decode_response(error_doc(code).as_bytes()).unwrap();
+        judge_reply(SentRequest::of(&request), reply)
+    };
+    let not_run = |name: &str, code: &str| matches!(judge(name, code), Attempt::NotRun(_));
+    // A running room: only the history clear certainly did nothing.
+    assert!(not_run("historyClear", "roomRunning"));
+    assert!(!not_run("cliSessionsEndAll", "roomRunning"));
+    assert!(not_run("historyClear", "itemNotFound"));
+    assert!(not_run("sshKeyReplace", "itemNotFound"));
+    assert!(not_run("sshKeyReplace", "keyNotEncrypted"));
+    assert!(not_run("sshKeyReplace", "fileUnreadable"));
+    assert!(not_run("retentionSet", "invalidSetting"));
+    // A new key loosens: refused during the lock. Ending the CLIs never is.
+    assert!(not_run("sshKeyReplace", "configLocked"));
+    assert!(!not_run("cliSessionsEndAll", "configLocked"));
+    assert!(!not_run("retentionSet", "configLocked"));
+    assert!(!not_run("historyClear", "configLocked"));
+    for name in [
+        "sshKeyReplace",
+        "cliSessionsEndAll",
+        "retentionSet",
+        "historyClear",
+    ] {
+        assert!(not_run(name, "configNotSaved"), "{name}");
+        assert!(
+            matches!(
+                judge(name, "configSaveUnknown"),
+                Attempt::Unconfirmed(AttemptProblem::Refusal(_))
+            ),
+            "{name}"
+        );
+        assert!(not_run(name, "rateLimited"), "{name}");
+    }
+    // The reads are safe to repeat.
+    for name in ["pcActivity", "retentionGet"] {
+        assert!(not_run(name, "rateLimited"), "{name}");
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// SEC-KEY-*: the server key and the Device CA.
+// ------------------------------------------------------------------------------------------
+
+fn key_commands() -> Vec<(&'static str, String)> {
+    vec![
+        ("serverKeysGet", r#"{"serverKeysGet":{}}"#.to_owned()),
+        ("serverCertRenew", r#"{"serverCertRenew":{}}"#.to_owned()),
+        ("serverKeyPrepare", r#"{"serverKeyPrepare":{}}"#.to_owned()),
+        ("serverKeyCancel", r#"{"serverKeyCancel":{}}"#.to_owned()),
+        (
+            "serverKeyActivate",
+            t(r#"{"serverKeyActivate":{"fingerprint":"<FP>"}}"#),
+        ),
+        ("deviceCaReset", r#"{"deviceCaReset":{}}"#.to_owned()),
+    ]
+}
+
+#[test]
+fn sec_key_commands_decode_and_are_reads_or_changes() {
+    for (name, cmd) in key_commands() {
+        let req = parse_request(&cmd);
+        let expected = if name == "serverKeysGet" {
+            Effect::Read
+        } else {
+            Effect::Change
+        };
+        assert_eq!(effect(&req.cmd), expected, "{name}");
+        let extra = cmd.replacen("}}", r#","more":1}}"#, 1);
+        assert!(
+            decode_request(req_doc(&extra).as_bytes()).is_err(),
+            "{extra}"
+        );
+    }
+    // A fingerprint that is not one doesn't decode.
+    let bad = req_doc(r#"{"serverKeyActivate":{"fingerprint":"md5:x"}}"#);
+    assert!(decode_request(bad.as_bytes()).is_err());
+}
+
+#[test]
+fn sec_key_results_answer_only_their_own_command() {
+    let cert = r#"{"notAfter":1800000000,"daysLeft":59,"renewDue":true,"keyChangePending":true}"#;
+    let next = t(
+        r#"{"fingerprint":"<FP>","preparedAt":1700000000,"until":1707776000,"activateBy":1705184000,"ackedDevices":1,"activeDevices":2}"#,
+    );
+    let answers = [
+        (
+            "serverKeysGet",
+            t(&format!(
+                r#"{{"serverKeys":{{"fingerprint":"<FP>","cert":{cert},"next":{next}}}}}"#
+            )),
+        ),
+        (
+            "serverCertRenew",
+            r#"{"configSaved":{"change":{"serverCertRenewed":{"notAfter":1800000000}},"save":"saved"}}"#
+                .to_owned(),
+        ),
+        (
+            "serverKeyPrepare",
+            format!(r#"{{"configSaved":{{"change":{{"serverKeyPrepared":{next}}},"save":"saved"}}}}"#),
+        ),
+        (
+            "serverKeyCancel",
+            t(r#"{"configSaved":{"change":{"serverKeyCancelled":{"fingerprint":"<FP>"}},"save":"saved"}}"#),
+        ),
+        (
+            "serverKeyActivate",
+            t(r#"{"configSaved":{"change":{"serverKeyActivated":{"fingerprint":"<FP>"}},"save":"saved"}}"#),
+        ),
+        (
+            "deviceCaReset",
+            t(r#"{"configSaved":{"change":{"deviceCaReplaced":{"revoked":3,"fingerprint":"<FP>"}},"save":"saved"}}"#),
+        ),
+    ];
+    for (command, cmd) in key_commands().into_iter().chain(commands()) {
+        let request = parse_request(&cmd);
+        for (owner, ok) in &answers {
+            let reply = decode_response(ok_doc(ok).as_bytes()).unwrap();
+            let fits = *owner == command;
+            assert_eq!(
+                SentRequest::of(&request).may_answer(reply.instance_id, &reply.result),
+                fits,
+                "{command} {owner}"
+            );
+        }
+    }
+}
+
+#[test]
+fn what_each_refusal_of_a_key_command_means() {
+    let judge = |name: &str, code: &str| {
+        let (_, cmd) = key_commands()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap();
+        let request = parse_request(&cmd);
+        let reply = decode_response(error_doc(code).as_bytes()).unwrap();
+        judge_reply(SentRequest::of(&request), reply)
+    };
+    let not_run = |name: &str, code: &str| matches!(judge(name, code), Attempt::NotRun(_));
+    assert!(not_run("serverKeyPrepare", "alreadyExists"));
+    assert!(not_run("serverKeyCancel", "notPending"));
+    assert!(not_run("serverKeyActivate", "notPending"));
+    assert!(not_run("serverKeyActivate", "fingerprintMismatch"));
+    assert!(!not_run("serverKeyCancel", "fingerprintMismatch"));
+    assert!(!not_run("deviceCaReset", "notPending"));
+    assert!(!not_run("serverCertRenew", "alreadyExists"));
+    // The CA-lost procedure only takes access: never refused by the lock.
+    assert!(!not_run("deviceCaReset", "configLocked"));
+    for name in [
+        "serverCertRenew",
+        "serverKeyPrepare",
+        "serverKeyCancel",
+        "serverKeyActivate",
+        "deviceCaReset",
+    ] {
+        assert!(not_run(name, "configNotSaved"), "{name}");
+        assert!(
+            matches!(
+                judge(name, "configSaveUnknown"),
+                Attempt::Unconfirmed(AttemptProblem::Refusal(_))
+            ),
+            "{name}"
+        );
+    }
+    // The words are what the GUI and the CLI ask for.
+    assert_eq!(SERVER_KEY_ACTIVATE_WORD, "서버 키 교체");
+    assert_eq!(DEVICE_CA_RESET_WORD, "모든 기기 다시 페어링");
+}
+
+// ------------------------------------------------------------------------------------------
+// L8, L5: the sensitive column patterns and the encrypted backup.
+// ------------------------------------------------------------------------------------------
+
+const SHA: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const PASSPHRASE: &str = "correct horse battery staple";
+
+fn backup_commands() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "profileSensitiveSet",
+            format!(
+                r#"{{"profileSensitiveSet":{{"profileId":"{PROFILE_ID}","patterns":["password","token*"]}}}}"#
+            ),
+        ),
+        (
+            "backupCreate",
+            format!(
+                r#"{{"backupCreate":{{"path":"D:\\backups\\a.agtbak","passphrase":"{PASSPHRASE}"}}}}"#
+            ),
+        ),
+        (
+            "backupInspect",
+            format!(
+                r#"{{"backupInspect":{{"path":"D:\\backups\\a.agtbak","passphrase":"{PASSPHRASE}"}}}}"#
+            ),
+        ),
+        (
+            "backupRestore",
+            format!(
+                r#"{{"backupRestore":{{"path":"D:\\backups\\a.agtbak","passphrase":"{PASSPHRASE}","sha256Confirm":"{SHA}"}}}}"#
+            ),
+        ),
+    ]
+}
+
+const BACKUP_SUMMARY: &str = r#"{"createdAt":"2026-12-08T10:00:00Z","profiles":[{"profileId":"prof-0123456789abcdef0123456789abcdef","kind":"db","envLabel":"dev"}],"sshKeys":[{"keyId":"key-0123456789abcdef0123456789abcdef","name":"ops key","fingerprint":"SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"}],"sha256":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#;
+
+#[test]
+fn backup_commands_decode_as_changes_and_are_strict() {
+    for (name, cmd) in backup_commands() {
+        let req = parse_request(&cmd);
+        assert_eq!(effect(&req.cmd), Effect::Change, "{name}");
+        let extra = cmd.replacen("}}", r#","more":1}}"#, 1);
+        assert!(
+            decode_request(req_doc(&extra).as_bytes()).is_err(),
+            "{extra}"
+        );
+    }
+    // Patterns: lowercase ASCII, not only `*`, no `**`, at most 64 of at most 64 bytes.
+    for bad in [
+        r#"["Password"]"#,
+        r#"["*"]"#,
+        r#"["a**b"]"#,
+        r#"[""]"#,
+        r#"["pass word"]"#,
+        r#"["pass-word"]"#,
+    ] {
+        let doc = req_doc(&format!(
+            r#"{{"profileSensitiveSet":{{"profileId":"{PROFILE_ID}","patterns":{bad}}}}}"#
+        ));
+        assert!(decode_request(doc.as_bytes()).is_err(), "{bad}");
+    }
+    let many: Vec<String> = (0..65).map(|i| format!(r#""c{i}""#)).collect();
+    let doc = req_doc(&format!(
+        r#"{{"profileSensitiveSet":{{"profileId":"{PROFILE_ID}","patterns":[{}]}}}}"#,
+        many.join(",")
+    ));
+    assert!(decode_request(doc.as_bytes()).is_err());
+    let none = req_doc(&format!(
+        r#"{{"profileSensitiveSet":{{"profileId":"{PROFILE_ID}","patterns":[]}}}}"#
+    ));
+    assert!(decode_request(none.as_bytes()).is_ok());
+    // The passphrase: at least 12 characters (not bytes), no control character, at most 1024
+    // bytes; missing or not a string is refused.
+    let with = |pass: &str| {
+        req_doc(&format!(
+            r#"{{"backupInspect":{{"path":"D:\\b.bak","passphrase":{pass}}}}}"#
+        ))
+    };
+    assert!(decode_request(with(r#""elevenchars""#).as_bytes()).is_err());
+    assert!(decode_request(with(r#""twelve chars""#).as_bytes()).is_ok());
+    assert!(decode_request(with(r#""열두글자열두글자열두글자""#).as_bytes()).is_ok());
+    assert!(decode_request(with(r#""열한글자열한글자열한글""#).as_bytes()).is_err());
+    assert!(decode_request(with(r#""twelve\u0007chars""#).as_bytes()).is_err());
+    assert!(decode_request(with("null").as_bytes()).is_err());
+    assert!(decode_request(with("123456789012").as_bytes()).is_err());
+    let long = format!("\"{}\"", "a".repeat(1025));
+    assert!(decode_request(with(&long).as_bytes()).is_err());
+    let max = format!("\"{}\"", "a".repeat(1024));
+    assert!(decode_request(with(&max).as_bytes()).is_ok());
+    // A restore needs the file's SHA-256 in the one form.
+    for bad in ["null", r#""abab""#, r#""SHA256:0123""#] {
+        let doc = req_doc(&format!(
+            r#"{{"backupRestore":{{"path":"D:\\b.bak","passphrase":"{PASSPHRASE}","sha256Confirm":{bad}}}}}"#
+        ));
+        assert!(decode_request(doc.as_bytes()).is_err(), "{bad}");
+    }
+    let missing = req_doc(&format!(
+        r#"{{"backupRestore":{{"path":"D:\\b.bak","passphrase":"{PASSPHRASE}"}}}}"#
+    ));
+    assert!(decode_request(missing.as_bytes()).is_err());
+    assert_eq!(BACKUP_RESTORE_WORD, "백업 복원");
+}
+
+/// The passphrase is never in a `Debug` text, and is not in the text of an error.
+#[test]
+fn the_backup_passphrase_is_never_shown() {
+    for (name, cmd) in backup_commands() {
+        let request = parse_request(&cmd);
+        let shown = format!("{request:?} {:?}", request.cmd);
+        assert!(!shown.contains(PASSPHRASE), "{name}: {shown}");
+        if let Command::BackupRestore(r) = &request.cmd {
+            let inner = format!("{r:?}");
+            assert!(
+                !inner.contains(PASSPHRASE) && inner.contains("redacted"),
+                "{inner}"
+            );
+        }
+    }
+    let err = decode_request(
+        req_doc(&format!(
+            r#"{{"backupInspect":{{"path":"D:\\b.bak","passphrase":"{PASSPHRASE}","x":1}}}}"#
+        ))
+        .as_bytes(),
+    )
+    .unwrap_err();
+    assert!(!format!("{err:?} {err}").contains(PASSPHRASE));
+}
+
+#[test]
+fn the_backup_results_answer_only_their_own_command() {
+    let answers = [
+        (
+            "profileSensitiveSet",
+            format!(
+                r#"{{"configSaved":{{"change":{{"profileSensitiveSaved":{{"profileId":"{PROFILE_ID}"}}}},"save":"saved"}}}}"#
+            ),
+        ),
+        (
+            "backupCreate",
+            format!(
+                r#"{{"configSaved":{{"change":{{"backupCreated":{BACKUP_SUMMARY}}},"save":"saved"}}}}"#
+            ),
+        ),
+        (
+            "backupInspect",
+            format!(
+                r#"{{"configSaved":{{"change":{{"backupInspected":{BACKUP_SUMMARY}}},"save":"saved"}}}}"#
+            ),
+        ),
+        (
+            "backupRestore",
+            r#"{"configSaved":{"change":{"backupRestored":{"profiles":1,"sshKeys":1,"skipped":0}},"save":"saved"}}"#
+                .to_owned(),
+        ),
+    ];
+    for (command, cmd) in backup_commands()
+        .into_iter()
+        .chain(pc_commands())
+        .chain(commands())
+    {
+        let request = parse_request(&cmd);
+        for (owner, ok) in &answers {
+            let reply = decode_response(ok_doc(ok).as_bytes()).unwrap();
+            let sent = SentRequest::of(&request);
+            let fits = *owner == command;
+            assert_eq!(
+                sent.may_answer(reply.instance_id, &reply.result),
+                fits,
+                "{command} {owner}"
+            );
+            let attempt = judge_reply(sent, reply);
+            assert_eq!(
+                matches!(attempt, Attempt::Answered(_)),
+                fits,
+                "{command} {owner}"
+            );
+        }
+    }
+    // The summary is strict, and the lists are bounded.
+    let bad = BACKUP_SUMMARY.replace(r#""sha256":"sha256:"#, r#""sha256":"sha1:"#);
+    let doc = ok_doc(&format!(
+        r#"{{"configSaved":{{"change":{{"backupInspected":{bad}}},"save":"saved"}}}}"#
+    ));
+    assert!(decode_response(doc.as_bytes()).is_err());
+    let doc = ok_doc(&format!(
+        r#"{{"configSaved":{{"change":{{"backupInspected":{}}},"save":"saved"}}}}"#,
+        BACKUP_SUMMARY.replace(r#""kind":"db""#, r#""kind":"mongo""#)
+    ));
+    assert!(decode_response(doc.as_bytes()).is_err());
+}
+
+#[test]
+fn what_each_refusal_of_a_backup_command_means() {
+    let judge = |name: &str, code: &str| {
+        let (_, cmd) = backup_commands()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap();
+        let request = parse_request(&cmd);
+        let reply = decode_response(error_doc(code).as_bytes()).unwrap();
+        judge_reply(SentRequest::of(&request), reply)
+    };
+    let not_run = |name: &str, code: &str| matches!(judge(name, code), Attempt::NotRun(_));
+    // The new code: only opening a file can get it.
+    assert!(not_run("backupInspect", "wrongPassphrase"));
+    assert!(not_run("backupRestore", "wrongPassphrase"));
+    assert!(!not_run("backupCreate", "wrongPassphrase"));
+    assert!(!not_run("profileSensitiveSet", "wrongPassphrase"));
+    // A new file that exists, a file that can't be read.
+    assert!(not_run("backupCreate", "alreadyExists"));
+    assert!(not_run("backupCreate", "fileUnreadable"));
+    assert!(not_run("backupInspect", "fileUnreadable"));
+    assert!(not_run("backupRestore", "fileUnreadable"));
+    assert!(not_run("backupInspect", "keyUnsupported"));
+    assert!(not_run("backupRestore", "fingerprintMismatch"));
+    assert!(!not_run("backupInspect", "fingerprintMismatch"));
+    assert!(!not_run("backupCreate", "fingerprintMismatch"));
+    // What a restore checks before it writes.
+    for code in [
+        "invalidProfile",
+        "forbiddenTarget",
+        "itemNotFound",
+        "alreadyExists",
+        "tooMany",
+        "configLocked",
+    ] {
+        assert!(not_run("backupRestore", code), "{code}");
+    }
+    // The patterns: no such profile, a rule, and a dropped pattern during the lock.
+    assert!(not_run("profileSensitiveSet", "itemNotFound"));
+    assert!(not_run("profileSensitiveSet", "invalidProfile"));
+    assert!(not_run("profileSensitiveSet", "configLocked"));
+    assert!(!not_run("profileSensitiveSet", "fingerprintMismatch"));
+    // The lock refuses a new backup, but not the look at a file.
+    assert!(not_run("backupCreate", "configLocked"));
+    assert!(!not_run("backupInspect", "configLocked"));
+    for name in [
+        "profileSensitiveSet",
+        "backupCreate",
+        "backupInspect",
+        "backupRestore",
+    ] {
+        assert!(not_run(name, "configNotSaved"), "{name}");
+        assert!(
+            matches!(
+                judge(name, "configSaveUnknown"),
+                Attempt::Unconfirmed(AttemptProblem::Refusal(_))
+            ),
+            "{name}"
+        );
+        assert!(not_run(name, "rateLimited"), "{name}");
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// G5: the AI talk group's PC settings (PROTOCOL §12.5).
+// ------------------------------------------------------------------------------------------
+
+const AI_REVIEW: &str = "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+const AI_ICON: &str = "custom:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// `<EXEC>`, `<DIGEST>`, `<REVIEW>`, `<ICON>`.
+fn ai(template: &str) -> String {
+    template
+        .replace("<EXEC>", EXEC_ID)
+        .replace("<DIGEST>", EXEC_DIGEST)
+        .replace("<REVIEW>", AI_REVIEW)
+        .replace("<ICON>", AI_ICON)
+}
+
+/// One or more of each new command, by name.
+fn ai_commands() -> Vec<(&'static str, String)> {
+    vec![
+        ("aiSettingsGet", r#"{"aiSettingsGet":{}}"#.to_owned()),
+        (
+            "aiSettingsSet",
+            r#"{"aiSettingsSet":{"rootPath":"D:\\ai","expectedRevision":0,"confirm":null}}"#
+                .to_owned(),
+        ),
+        (
+            "aiSettingsSet",
+            ai(
+                r#"{"aiSettingsSet":{"rootPath":"D:\\ai","expectedRevision":3,"confirm":{"word":"루트 변경","review":"<REVIEW>"}}}"#,
+            ),
+        ),
+        (
+            "execProfileAgentSet",
+            ai(
+                r#"{"execProfileAgentSet":{"profileId":"<EXEC>","handle":"claude","adapterKind":"claude","icon":"preset:claude","expectedDigest":"<DIGEST>"}}"#,
+            ),
+        ),
+        (
+            "execProfileAgentSet",
+            ai(
+                r#"{"execProfileAgentSet":{"profileId":"<EXEC>","handle":null,"adapterKind":"generic","icon":null,"expectedDigest":"<DIGEST>"}}"#,
+            ),
+        ),
+        (
+            "execProfileModelSet",
+            ai(
+                r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":"sonnet","modelArgs":["--model","{model}"],"mcp":{"on":true,"rw":true},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+            ),
+        ),
+        (
+            "execProfileModelSet",
+            ai(
+                r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":null,"modelArgs":null,"mcp":{"on":true,"rw":false},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+            ),
+        ),
+        (
+            "execProfileModelSet",
+            ai(
+                r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"choices","model":null,"modelArgs":null,"mcp":{"on":false,"rw":false},"expectedDigest":"<DIGEST>","confirm":{"word":"재승인","review":"<REVIEW>"}}}"#,
+            ),
+        ),
+        (
+            "aiModelCatalogGet",
+            r#"{"aiModelCatalogGet":{"adapterKind":"codex"}}"#.to_owned(),
+        ),
+        (
+            "aiAgentIconSet",
+            ai(
+                r#"{"aiAgentIconSet":{"profileId":"<EXEC>","source":{"preset":{"id":"preset:7"}},"expectedDigest":"<DIGEST>"}}"#,
+            ),
+        ),
+        (
+            "aiAgentIconSet",
+            ai(
+                r#"{"aiAgentIconSet":{"profileId":"<EXEC>","source":{"file":{"absolutePath":"D:\\icons\\a.png"}},"expectedDigest":"<DIGEST>"}}"#,
+            ),
+        ),
+        (
+            "aiAgentIconClear",
+            ai(r#"{"aiAgentIconClear":{"profileId":"<EXEC>","expectedDigest":"<DIGEST>"}}"#),
+        ),
+        (
+            "aiParticipantsList",
+            r#"{"aiParticipantsList":{}}"#.to_owned(),
+        ),
+        ("aiProjectsList", r#"{"aiProjectsList":{}}"#.to_owned()),
+    ]
+}
+
+const AI_PARTICIPANT: &str = r#"{"profileId":"<EXEC>","name":"Claude","handle":"claude","adapterKind":"claude","icon":"<ICON>","cwdPolicy":"choices","model":"sonnet","modelArgs":["--model","{model}"],"mcp":{"on":true,"rw":false},"digest":"<DIGEST>","participant":true,"state":"unknown"}"#;
+
+/// Every new success, with the command that may get it.
+fn ai_answers() -> Vec<(&'static str, &'static str, String)> {
+    let saved = |done: &str, body: &str| {
+        format!(r#"{{"configSaved":{{"change":{{"{done}":{body}}},"save":"saved"}}}}"#)
+    };
+    vec![
+        (
+            "aiSettingsGet",
+            "aiSettings",
+            r#"{"aiSettings":{"rootPath":"D:\\ai","revision":3}}"#.to_owned(),
+        ),
+        (
+            "aiSettingsGet",
+            "aiSettings",
+            r#"{"aiSettings":{"rootPath":null,"revision":0}}"#.to_owned(),
+        ),
+        (
+            "aiSettingsSet",
+            "aiRootReview",
+            ai(r#"{"aiRootReview":{"rootPath":"D:\\ai","warnings":["canonical_differs","owner_not_current_user"],"runningLanes":2,"lanesEnd":true,"word":"루트 변경","review":"<REVIEW>"}}"#),
+        ),
+        (
+            "aiSettingsSet",
+            "aiRootRefused",
+            r#"{"aiRootRefused":{"reason":"root_forbidden","forbidden":"home"}}"#.to_owned(),
+        ),
+        (
+            "aiSettingsSet",
+            "aiRootRefused",
+            r#"{"aiRootRefused":{"reason":"root_not_absolute","forbidden":null}}"#.to_owned(),
+        ),
+        (
+            "aiSettingsSet",
+            "configSaved",
+            saved(
+                "aiSettingsSaved",
+                r#"{"revision":4,"rootChanged":true,"lanesEnded":2}"#,
+            ),
+        ),
+        (
+            "execProfileAgentSet",
+            "configSaved",
+            saved("execProfileAgentSaved", &ai(r#"{"profileId":"<EXEC>"}"#)),
+        ),
+        (
+            "execProfileModelSet",
+            "execModelReview",
+            ai(r#"{"execModelReview":{"profileId":"<EXEC>","name":"Claude","oldCwdPolicy":"choices","oldModel":null,"oldModelArgs":null,"cwdPolicy":"root","model":"sonnet","modelArgs":["--model","{model}"],"oldMcp":{"on":false,"rw":false},"mcp":{"on":true,"rw":true},"sessionsEnd":true,"word":"재승인","review":"<REVIEW>"}}"#),
+        ),
+        (
+            "execProfileModelSet",
+            "configSaved",
+            saved("execProfileModelSaved", &ai(r#"{"profileId":"<EXEC>"}"#)),
+        ),
+        (
+            "aiModelCatalogGet",
+            "aiModelCatalog",
+            r#"{"aiModelCatalog":{"adapterKind":"codex","suggestedModels":[],"defaultModelArgs":["--model","{model}"],"catalogRefresh":false,"verified":false}}"#
+                .to_owned(),
+        ),
+        (
+            "aiAgentIconSet",
+            "configSaved",
+            saved(
+                "aiAgentIconSaved",
+                &ai(r#"{"profileId":"<EXEC>","icon":"<ICON>"}"#),
+            ),
+        ),
+        (
+            "aiAgentIconClear",
+            "configSaved",
+            saved("aiAgentIconCleared", &ai(r#"{"profileId":"<EXEC>"}"#)),
+        ),
+        (
+            "aiParticipantsList",
+            "aiParticipants",
+            ai(&format!(
+                r#"{{"aiParticipants":{{"items":[{AI_PARTICIPANT}],"omitted":0}}}}"#
+            )),
+        ),
+        (
+            "aiProjectsList",
+            "aiProjects",
+            r#"{"aiProjects":{"rootSet":true,"refused":null,"names":["앱","lib"],"truncated":false}}"#
+                .to_owned(),
+        ),
+        (
+            "aiProjectsList",
+            "aiProjects",
+            r#"{"aiProjects":{"rootSet":true,"refused":"root_changed","names":[],"truncated":false}}"#
+                .to_owned(),
+        ),
+    ]
+}
+
+#[test]
+fn every_ai_command_matches_its_literal_json_and_is_a_read_or_a_change() {
+    for (name, cmd) in ai_commands() {
+        let doc = req_doc(&cmd);
+        let parsed = decode_request(doc.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(parsed.cmd.wire_name(), name);
+        let frame = encode_request(&parsed).unwrap();
+        assert_eq!(
+            std::str::from_utf8(frame.as_bytes()).unwrap(),
+            doc,
+            "{name}"
+        );
+        let expected = match name {
+            "aiSettingsGet" | "aiModelCatalogGet" | "aiParticipantsList" | "aiProjectsList" => {
+                Effect::Read
+            }
+            _ => Effect::Change,
+        };
+        assert_eq!(effect(&parsed.cmd), expected, "{name}");
+        // Strict: an unknown key is refused.
+        let body = cmd.find(":{").unwrap() + 2;
+        let comma = if cmd[body..].starts_with('}') {
+            ""
+        } else {
+            ","
+        };
+        let extra = format!(r#"{}"more":1{comma}{}"#, &cmd[..body], &cmd[body..]);
+        assert!(
+            decode_request(req_doc(&extra).as_bytes()).is_err(),
+            "{extra}"
+        );
+    }
+}
+
+#[test]
+fn every_ai_result_matches_its_literal_json() {
+    for (_, name, ok) in ai_answers() {
+        let doc = ok_doc(&ok);
+        let parsed = decode_response(doc.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        match &parsed.result {
+            CommandResult::Ok(r) => assert_eq!(r.wire_name(), name),
+            other => panic!("{other:?}"),
+        }
+        let frame = encode_response(&parsed).unwrap();
+        assert_eq!(
+            std::str::from_utf8(frame.as_bytes()).unwrap(),
+            doc,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_ai_results_answer_only_their_own_command() {
+    for (command, cmd) in ai_commands().into_iter().chain(commands()) {
+        let request = parse_request(&cmd);
+        for (owner, name, ok) in ai_answers() {
+            let reply = decode_response(ok_doc(&ok).as_bytes()).unwrap();
+            let sent = SentRequest::of(&request);
+            let fits = owner == command;
+            assert_eq!(
+                sent.may_answer(reply.instance_id, &reply.result),
+                fits,
+                "{command} {name}"
+            );
+        }
+    }
+    // A model review of another profile doesn't answer.
+    let other = "exec-ffffffffffffffffffffffffffffffff";
+    let (_, _, review) = ai_answers()
+        .into_iter()
+        .find(|(_, n, _)| *n == "execModelReview")
+        .unwrap();
+    let reply = decode_response(ok_doc(&review.replace(EXEC_ID, other)).as_bytes()).unwrap();
+    let (_, set) = ai_commands()
+        .into_iter()
+        .find(|(n, _)| *n == "execProfileModelSet")
+        .unwrap();
+    let sent = SentRequest::of(&parse_request(&set));
+    assert!(!sent.may_answer(reply.instance_id, &reply.result));
+}
+
+#[test]
+fn the_ai_values_are_checked() {
+    let bad_requests = [
+        // `all` and capitals are no handles; no unknown kind.
+        ai(
+            r#"{"execProfileAgentSet":{"profileId":"<EXEC>","handle":"all","adapterKind":"claude","icon":null,"expectedDigest":"<DIGEST>"}}"#,
+        ),
+        ai(
+            r#"{"execProfileAgentSet":{"profileId":"<EXEC>","handle":"Claude","adapterKind":"claude","icon":null,"expectedDigest":"<DIGEST>"}}"#,
+        ),
+        ai(
+            r#"{"execProfileAgentSet":{"profileId":"<EXEC>","handle":null,"adapterKind":"gpt","icon":null,"expectedDigest":"<DIGEST>"}}"#,
+        ),
+        // An icon is never a path.
+        ai(
+            r#"{"execProfileAgentSet":{"profileId":"<EXEC>","handle":null,"adapterKind":"claude","icon":"D:\\x.png","expectedDigest":"<DIGEST>"}}"#,
+        ),
+        ai(
+            r#"{"execProfileAgentSet":{"profileId":"<EXEC>","handle":null,"adapterKind":"claude","icon":"custom:abc","expectedDigest":"<DIGEST>"}}"#,
+        ),
+        // A preset that isn't one of the 24.
+        ai(
+            r#"{"aiAgentIconSet":{"profileId":"<EXEC>","source":{"preset":{"id":"preset:21"}},"expectedDigest":"<DIGEST>"}}"#,
+        ),
+        ai(
+            r#"{"aiAgentIconSet":{"profileId":"<EXEC>","source":{"url":{"id":"preset:1"}},"expectedDigest":"<DIGEST>"}}"#,
+        ),
+        // Model names and templates.
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":"a b","modelArgs":null,"mcp":{"on":false,"rw":false},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":"m","modelArgs":["a","b","c","d","{model}"],"mcp":{"on":false,"rw":false},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":"m","modelArgs":[""],"mcp":{"on":false,"rw":false},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"anywhere","model":null,"modelArgs":null,"mcp":{"on":false,"rw":false},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        // B4: a model is never an option or a step up; `{model}` is an option's value only.
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":"-m","modelArgs":null,"mcp":{"on":false,"rw":false},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":"a..b","modelArgs":null,"mcp":{"on":false,"rw":false},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":"m","modelArgs":["{model}"],"mcp":{"on":false,"rw":false},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":"m","modelArgs":["--model={model}"],"mcp":{"on":false,"rw":false},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":"m","modelArgs":["run","{model}"],"mcp":{"on":false,"rw":false},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":"m","modelArgs":["--","{model}"],"mcp":{"on":false,"rw":false},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":"m","modelArgs":["--model=x","{model}"],"mcp":{"on":false,"rw":false},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        // MCP: rw needs on; `mcp` is required, an object of exactly `on` and `rw`.
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":null,"modelArgs":null,"mcp":{"on":false,"rw":true},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":null,"modelArgs":null,"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":null,"modelArgs":null,"mcp":null,"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":null,"modelArgs":null,"mcp":{"on":true},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":null,"modelArgs":null,"mcp":{"on":true,"rw":false,"x":1},"expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        ai(
+            r#"{"execProfileModelSet":{"profileId":"<EXEC>","cwdPolicy":"root","model":null,"modelArgs":null,"mcp":"rw","expectedDigest":"<DIGEST>","confirm":null}}"#,
+        ),
+        // `confirm` is required (null for the first send).
+        r#"{"aiSettingsSet":{"rootPath":"D:\\ai","expectedRevision":0}}"#.to_owned(),
+        r#"{"aiSettingsSet":{"rootPath":"","expectedRevision":0,"confirm":null}}"#.to_owned(),
+        r#"{"aiModelCatalogGet":{"adapterKind":"Claude"}}"#.to_owned(),
+    ];
+    for cmd in bad_requests {
+        assert!(decode_request(req_doc(&cmd).as_bytes()).is_err(), "{cmd}");
+    }
+    let bad_answers = [
+        r#"{"aiRootRefused":{"reason":"rootForbidden","forbidden":null}}"#.to_owned(),
+        r#"{"aiRootRefused":{"reason":"root_forbidden","forbidden":"elsewhere"}}"#.to_owned(),
+        ai(r#"{"aiRootReview":{"rootPath":"D:\\ai","warnings":["unknown"],"runningLanes":0,"lanesEnd":true,"word":"루트 변경","review":"<REVIEW>"}}"#),
+        // A project name is a name, never a path.
+        r#"{"aiProjects":{"rootSet":true,"refused":null,"names":["a/b"],"truncated":false}}"#.to_owned(),
+        r#"{"aiProjects":{"rootSet":true,"refused":null,"names":[".."],"truncated":false}}"#.to_owned(),
+        // B8: the project name rule (no space, no leading `-`, no `$`, no device name).
+        r#"{"aiProjects":{"rootSet":true,"refused":null,"names":["내 프로젝트"],"truncated":false}}"#.to_owned(),
+        r#"{"aiProjects":{"rootSet":true,"refused":null,"names":["-app"],"truncated":false}}"#.to_owned(),
+        r#"{"aiProjects":{"rootSet":true,"refused":null,"names":["a$b"],"truncated":false}}"#.to_owned(),
+        r#"{"aiProjects":{"rootSet":true,"refused":null,"names":["con"],"truncated":false}}"#.to_owned(),
+        ai(&format!(
+            r#"{{"aiParticipants":{{"items":[{}],"omitted":0}}}}"#,
+            AI_PARTICIPANT.replace(r#""state":"unknown""#, r#""state":"online""#)
+        )),
+        ai(&format!(
+            r#"{{"aiParticipants":{{"items":[{}],"omitted":0}}}}"#,
+            AI_PARTICIPANT.replace(r#""icon":"<ICON>""#, r#""icon":"C:\\Users\\me\\a.png""#)
+        )),
+        // The listed MCP permission follows the same rule (rw needs on) and is required.
+        ai(&format!(
+            r#"{{"aiParticipants":{{"items":[{}],"omitted":0}}}}"#,
+            AI_PARTICIPANT.replace(r#""mcp":{"on":true,"rw":false}"#, r#""mcp":{"on":false,"rw":true}"#)
+        )),
+        ai(&format!(
+            r#"{{"aiParticipants":{{"items":[{}],"omitted":0}}}}"#,
+            AI_PARTICIPANT.replace(r#""mcp":{"on":true,"rw":false},"#, "")
+        )),
+    ];
+    for ok in bad_answers {
+        assert!(decode_response(ok_doc(&ok).as_bytes()).is_err(), "{ok}");
+    }
+    // The icon answer has no path: only the reference.
+    let saved = ai(
+        r#"{"configSaved":{"change":{"aiAgentIconSaved":{"profileId":"<EXEC>","icon":"<ICON>","absolutePath":"D:\\a.png"}},"save":"saved"}}"#,
+    );
+    assert!(decode_response(ok_doc(&saved).as_bytes()).is_err());
+}
+
+#[test]
+fn the_preset_icons_are_24_valid_references() {
+    assert_eq!(PRESET_ICON_IDS.len(), 24);
+    let unique: std::collections::BTreeSet<_> = PRESET_ICON_IDS.iter().collect();
+    assert_eq!(unique.len(), 24);
+    for id in PRESET_ICON_IDS {
+        assert!(PresetIconId::new(id).is_ok(), "{id}");
+        assert!(AgentIconRef::new(id).is_ok(), "{id}");
+    }
+    for kind in AiAdapterKind::ALL {
+        let id = format!("preset:{}", kind.as_str());
+        assert!(PRESET_ICON_IDS.contains(&id.as_str()), "{id}");
+    }
+    assert_eq!(AI_ROOT_WORD, "루트 변경");
+}
+
+/// Every handle the Bridge keeps for itself (`all` and the sender labels) is refused, both as a
+/// value and on the wire, exactly like `bridge_rooms::talk::AgentHandle`.
+#[test]
+fn the_reserved_agent_handles_are_refused() {
+    for reserved in ["all", "owner", "schedule", "system", "bridge"] {
+        assert!(AgentHandle::new(reserved).is_err(), "{reserved}");
+        let cmd = ai(&format!(
+            r#"{{"execProfileAgentSet":{{"profileId":"<EXEC>","handle":"{reserved}","adapterKind":"claude","icon":null,"expectedDigest":"<DIGEST>"}}}}"#
+        ));
+        assert!(decode_request(req_doc(&cmd).as_bytes()).is_err(), "{cmd}");
+    }
+    // Look-alikes are ordinary handles.
+    for ok in ["owner2", "allx", "bridges", "system-a", "sched"] {
+        assert!(AgentHandle::new(ok).is_ok(), "{ok}");
+    }
+}
+
+#[test]
+fn the_root_refusal_codes_are_the_daemon_codes() {
+    let reasons: Vec<&str> = AiRootRefusal::ALL.iter().map(|r| r.as_str()).collect();
+    assert_eq!(
+        reasons,
+        [
+            "root_not_absolute",
+            "root_not_directory",
+            "root_forbidden",
+            "root_unsafe_owner",
+            "root_unsafe_mode",
+            "root_changed",
+            "root_unavailable",
+        ]
+    );
+    let forbidden: Vec<&str> = AiRootForbidden::ALL.iter().map(|r| r.as_str()).collect();
+    assert_eq!(
+        forbidden,
+        [
+            "device",
+            "network",
+            "filesystem_root",
+            "home",
+            "contains_home",
+            "data_dir",
+            "install_dir",
+            "system_dir",
+            "link",
+            "ai_cli_config",
+        ]
+    );
+}
+
+#[test]
+fn what_each_refusal_of_an_ai_command_means() {
+    let judge = |name: &str, code: &str| {
+        let (_, cmd) = ai_commands().into_iter().find(|(n, _)| *n == name).unwrap();
+        let request = parse_request(&cmd);
+        let reply = decode_response(error_doc(code).as_bytes()).unwrap();
+        judge_reply(SentRequest::of(&request), reply)
+    };
+    let not_run = |name: &str, code: &str| matches!(judge(name, code), Attempt::NotRun(_));
+    let changes = [
+        "aiSettingsSet",
+        "execProfileAgentSet",
+        "execProfileModelSet",
+        "aiAgentIconSet",
+        "aiAgentIconClear",
+    ];
+    for name in changes {
+        // A stale digest or revision, the lock, a failed write: nothing changed.
+        for code in [
+            "itemNotFound",
+            "configLocked",
+            "configNotSaved",
+            "rateLimited",
+            "shuttingDown",
+        ] {
+            assert!(not_run(name, code), "{name} {code}");
+        }
+        assert!(
+            matches!(
+                judge(name, "configSaveUnknown"),
+                Attempt::Unconfirmed(AttemptProblem::Refusal(_))
+            ),
+            "{name}"
+        );
+        assert!(!not_run(name, "keyInUse"), "{name}");
+    }
+    // Each change's own checks.
+    assert!(not_run("aiSettingsSet", "invalidSetting"));
+    assert!(!not_run("aiSettingsSet", "invalidProfile"));
+    assert!(not_run("execProfileAgentSet", "invalidProfile"));
+    assert!(not_run("execProfileAgentSet", "alreadyExists"));
+    assert!(!not_run("execProfileModelSet", "alreadyExists"));
+    assert!(not_run("execProfileModelSet", "invalidProfile"));
+    assert!(not_run("aiAgentIconSet", "invalidProfile"));
+    assert!(not_run("aiAgentIconSet", "fileUnreadable"));
+    assert!(not_run("aiAgentIconSet", "tooMany"));
+    assert!(!not_run("aiAgentIconClear", "fileUnreadable"));
+    assert!(!not_run("execProfileAgentSet", "fileUnreadable"));
+    // The reads: refused only before they run.
+    for name in [
+        "aiSettingsGet",
+        "aiModelCatalogGet",
+        "aiParticipantsList",
+        "aiProjectsList",
+    ] {
+        assert!(not_run(name, "rateLimited"), "{name}");
+        assert!(!not_run(name, "itemNotFound"), "{name}");
+        assert!(!not_run(name, "configLocked"), "{name}");
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// P3g2: CLI MCP registration, PC side (PROTOCOL §13.5).
+// ------------------------------------------------------------------------------------------
+
+const MCP_HASH: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+const MCP_AFTER: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+const MCP_TOKEN: &str = "agt_ro_0123456789abcdefABCDEF";
+const MCP_GUIDE: &str = r#"{"adapter":"claude","label":"UNVERIFIED: not checked against this CLI version; the Bridge runs nothing","steps":[{"title":"Add the entry","snippet":"claude mcp add --transport http agettalk http://127.0.0.1:47123/mcp\n(set AGETTALK_MCP_TOKEN first)"}]}"#;
+
+/// `<EXEC>`, `<REVIEW>`, `<HASH>`, `<AFTER>`, `<GUIDE>`, `<TOKEN_VALUE>`.
+fn mcp(template: &str) -> String {
+    ai(template)
+        .replace("<HASH>", MCP_HASH)
+        .replace("<AFTER>", MCP_AFTER)
+        .replace("<GUIDE>", MCP_GUIDE)
+        .replace("<TOKEN_VALUE>", MCP_TOKEN)
+}
+
+/// One or more of each new command, by name.
+fn mcp_commands() -> Vec<(&'static str, String)> {
+    vec![
+        ("mcpStatus", r#"{"mcpStatus":{}}"#.to_owned()),
+        (
+            "mcpFeatureSet",
+            r#"{"mcpFeatureSet":{"feature":"mcp_server","on":true,"expectedRevision":0,"confirm":null}}"#.to_owned(),
+        ),
+        (
+            "mcpFeatureSet",
+            mcp(r#"{"mcpFeatureSet":{"feature":"cli_reg_auto_apply","on":true,"expectedRevision":4,"confirm":{"word":"기능 켜기","review":"<REVIEW>"}}}"#),
+        ),
+        (
+            "mcpPortSet",
+            r#"{"mcpPortSet":{"port":47200,"expectedRevision":2}}"#.to_owned(),
+        ),
+        (
+            "cliVerifiedSet",
+            r#"{"cliVerifiedSet":{"adapter":"claude","version":"1.0.50","expectedRevision":1,"confirm":null}}"#.to_owned(),
+        ),
+        (
+            "cliVerifiedRemove",
+            r#"{"cliVerifiedRemove":{"adapter":"codex","version":"0.46.0-rc.1","expectedRevision":2}}"#.to_owned(),
+        ),
+        ("mcpDetect", mcp(r#"{"mcpDetect":{"profileId":"<EXEC>"}}"#)),
+        ("mcpPreview", mcp(r#"{"mcpPreview":{"profileId":"<EXEC>"}}"#)),
+        (
+            "mcpApply",
+            mcp(r#"{"mcpApply":{"profileId":"<EXEC>","expectedBeforeHash":"<HASH>","confirm":{"word":"설정 파일 수정","review":"<REVIEW>"}}}"#),
+        ),
+        ("mcpRemove", mcp(r#"{"mcpRemove":{"profileId":"<EXEC>"}}"#)),
+        (
+            "mcpRestore",
+            mcp(r#"{"mcpRestore":{"profileId":"<EXEC>","confirm":null}}"#),
+        ),
+        (
+            "mcpStaticTokenIssue",
+            mcp(r#"{"mcpStaticTokenIssue":{"profileId":"<EXEC>","confirm":null}}"#),
+        ),
+        (
+            "mcpStaticTokenRevoke",
+            mcp(r#"{"mcpStaticTokenRevoke":{"profileId":"<EXEC>"}}"#),
+        ),
+    ]
+}
+
+/// Every new success, with the commands that may get it.
+fn mcp_answers() -> Vec<(&'static [&'static str], &'static str, String)> {
+    let saved = |done: &str, body: &str| {
+        format!(r#"{{"configSaved":{{"change":{{"{done}":{body}}},"save":"saved"}}}}"#)
+    };
+    vec![
+        (
+            &["mcpStatus"],
+            "mcpStatus",
+            mcp(
+                r#"{"mcpStatus":{"features":[{"feature":"mcp_server","built":false,"ownerOn":false,"effective":false},{"feature":"cli_reg_auto_apply","built":false,"ownerOn":true,"effective":false}],"featuresRevision":4,"port":47123,"portSaved":false,"settingsRevision":0,"verified":[{"adapter":"claude","version":"1.0.50"}],"verifiedRevision":1,"agents":[{"profileId":"<EXEC>","name":"Claude","adapter":"claude","connection":"manual","detectedVersion":"1.0.50","verified":true,"staticToken":false,"laneRunning":false,"targetFile":"~/.claude.json"}],"omitted":0}}"#,
+            ),
+        ),
+        (
+            &["mcpFeatureSet"],
+            "mcpReview",
+            mcp(
+                r#"{"mcpReview":{"action":"featureOn","profileId":null,"detail":"cli_reg_auto_apply\nneeds: mcp_server","word":"기능 켜기","review":"<REVIEW>"}}"#,
+            ),
+        ),
+        (
+            &["mcpFeatureSet", "mcpStaticTokenIssue"],
+            "mcpRefused",
+            r#"{"mcpRefused":{"reason":"featureNotBuilt"}}"#.to_owned(),
+        ),
+        (
+            &["mcpFeatureSet"],
+            "configSaved",
+            saved(
+                "mcpFeatureSaved",
+                r#"{"feature":"mcp_server","on":false,"revision":5}"#,
+            ),
+        ),
+        (
+            &["mcpPortSet"],
+            "configSaved",
+            saved("mcpPortSaved", r#"{"port":47200,"revision":3}"#),
+        ),
+        (
+            &["cliVerifiedSet"],
+            "mcpReview",
+            mcp(
+                r#"{"mcpReview":{"action":"cliVerified","profileId":null,"detail":"claude 1.0.50","word":"실제 확인 완료","review":"<REVIEW>"}}"#,
+            ),
+        ),
+        (
+            &["cliVerifiedSet"],
+            "configSaved",
+            saved(
+                "cliVerifiedSaved",
+                r#"{"adapter":"claude","version":"1.0.50","revision":2}"#,
+            ),
+        ),
+        (
+            &["cliVerifiedRemove"],
+            "configSaved",
+            saved(
+                "cliVerifiedRemoved",
+                r#"{"adapter":"codex","version":"0.46.0-rc.1","revision":3}"#,
+            ),
+        ),
+        (
+            &["mcpDetect"],
+            "mcpDetected",
+            mcp(
+                r#"{"mcpDetected":{"profileId":"<EXEC>","adapter":"claude","version":"1.0.50","sources":["packageJson","folderName"],"compatKnown":false,"capabilitiesVerified":false,"verified":false,"autoApply":false,"reason":"notVerified"}}"#,
+            ),
+        ),
+        (
+            &["mcpDetect"],
+            "mcpDetected",
+            mcp(
+                r#"{"mcpDetected":{"profileId":"<EXEC>","adapter":"codex","version":null,"sources":[],"compatKnown":false,"capabilitiesVerified":false,"verified":false,"autoApply":false,"reason":"versionUnknown"}}"#,
+            ),
+        ),
+        (
+            &["mcpPreview", "mcpApply"],
+            "mcpPreview",
+            mcp(
+                r#"{"mcpPreview":{"profileId":"<EXEC>","adapter":"claude","targetFile":"~/.claude.json","connection":"none","plan":{"beforeHash":"<HASH>","afterHash":"<AFTER>","change":"added","diffText":"+ \"agettalk\": {\"type\": \"http\"}","word":"설정 파일 수정","review":"<REVIEW>"},"guide":<GUIDE>,"autoApply":false,"reason":"featureNotBuilt"}}"#,
+            ),
+        ),
+        (
+            &["mcpPreview", "mcpApply"],
+            "mcpPreview",
+            mcp(
+                r#"{"mcpPreview":{"profileId":"<EXEC>","adapter":"claude","targetFile":"~/.claude.json","connection":"unknown","plan":null,"guide":<GUIDE>,"autoApply":false,"reason":"fileCorrupt"}}"#,
+            ),
+        ),
+        (
+            &["mcpApply", "mcpRemove", "mcpRestore"],
+            "mcpManual",
+            mcp(
+                r#"{"mcpManual":{"profileId":"<EXEC>","adapter":"claude","reason":"laneRunning","written":false,"guide":<GUIDE>}}"#,
+            ),
+        ),
+        (
+            &["mcpApply"],
+            "configSaved",
+            saved(
+                "mcpApplied",
+                &mcp(
+                    r#"{"profileId":"<EXEC>","adapter":"claude","changed":true,"afterHash":"<AFTER>","backup":"claude-1700000000000-0123456789ab"}"#,
+                ),
+            ),
+        ),
+        (
+            &["mcpRemove"],
+            "configSaved",
+            saved(
+                "mcpRemoved",
+                &mcp(
+                    r#"{"profileId":"<EXEC>","adapter":"claude","changed":false,"afterHash":"<HASH>","backup":null}"#,
+                ),
+            ),
+        ),
+        (
+            &["mcpRestore"],
+            "mcpReview",
+            mcp(
+                r#"{"mcpReview":{"action":"restore","profileId":"<EXEC>","detail":"changed since the Bridge wrote it","word":"설정 복원","review":"<REVIEW>"}}"#,
+            ),
+        ),
+        (
+            &["mcpRestore"],
+            "configSaved",
+            saved(
+                "mcpRestored",
+                &mcp(
+                    r#"{"profileId":"<EXEC>","adapter":"claude","changed":true,"afterHash":"<HASH>","backup":"claude-1700000000001-abcdefabcdef"}"#,
+                ),
+            ),
+        ),
+        (
+            &["mcpStaticTokenIssue"],
+            "mcpReview",
+            mcp(
+                r#"{"mcpReview":{"action":"staticToken","profileId":"<EXEC>","detail":"read tools only","word":"읽기 토큰 발급","review":"<REVIEW>"}}"#,
+            ),
+        ),
+        (
+            &["mcpStaticTokenIssue"],
+            "configSaved",
+            saved(
+                "mcpStaticTokenIssued",
+                &mcp(r#"{"profileId":"<EXEC>","token":"<TOKEN_VALUE>"}"#),
+            ),
+        ),
+        (
+            &["mcpStaticTokenRevoke"],
+            "configSaved",
+            saved("mcpStaticTokenRevoked", &mcp(r#"{"profileId":"<EXEC>"}"#)),
+        ),
+    ]
+}
+
+#[test]
+fn every_mcp_command_matches_its_literal_json_and_is_a_read_or_a_change() {
+    for (name, cmd) in mcp_commands() {
+        let doc = req_doc(&cmd);
+        let parsed = decode_request(doc.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(parsed.cmd.wire_name(), name);
+        let frame = encode_request(&parsed).unwrap();
+        assert_eq!(
+            std::str::from_utf8(frame.as_bytes()).unwrap(),
+            doc,
+            "{name}"
+        );
+        let expected = match name {
+            "mcpStatus" | "mcpDetect" | "mcpPreview" => Effect::Read,
+            _ => Effect::Change,
+        };
+        assert_eq!(effect(&parsed.cmd), expected, "{name}");
+        // Strict: an unknown key is refused.
+        let body = cmd.find(":{").unwrap() + 2;
+        let comma = if cmd[body..].starts_with('}') {
+            ""
+        } else {
+            ","
+        };
+        let extra = format!(r#"{}"more":1{comma}{}"#, &cmd[..body], &cmd[body..]);
+        assert!(
+            decode_request(req_doc(&extra).as_bytes()).is_err(),
+            "{extra}"
+        );
+    }
+}
+
+#[test]
+fn every_mcp_result_matches_its_literal_json() {
+    for (_, name, ok) in mcp_answers() {
+        let doc = ok_doc(&ok);
+        let parsed = decode_response(doc.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        match &parsed.result {
+            CommandResult::Ok(r) => assert_eq!(r.wire_name(), name),
+            other => panic!("{other:?}"),
+        }
+        let frame = encode_response(&parsed).unwrap();
+        assert_eq!(
+            std::str::from_utf8(frame.as_bytes()).unwrap(),
+            doc,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_mcp_results_answer_only_their_own_command() {
+    for (command, cmd) in mcp_commands()
+        .into_iter()
+        .chain(ai_commands())
+        .chain(commands())
+    {
+        let request = parse_request(&cmd);
+        for (owners, name, ok) in mcp_answers() {
+            let reply = decode_response(ok_doc(&ok).as_bytes()).unwrap();
+            let sent = SentRequest::of(&request);
+            let fits = owners.contains(&command);
+            assert_eq!(
+                sent.may_answer(reply.instance_id, &reply.result),
+                fits,
+                "{command} {name} {ok}"
+            );
+        }
+    }
+    // An answer about another profile never answers.
+    let other = "exec-ffffffffffffffffffffffffffffffff";
+    for (owners, name, ok) in mcp_answers() {
+        if !ok.contains(EXEC_ID) || name == "mcpStatus" {
+            continue;
+        }
+        let reply = decode_response(ok_doc(&ok.replace(EXEC_ID, other)).as_bytes()).unwrap();
+        for (command, cmd) in mcp_commands() {
+            if owners.contains(&command) {
+                let sent = SentRequest::of(&parse_request(&cmd));
+                assert!(
+                    !sent.may_answer(reply.instance_id, &reply.result),
+                    "{command} {name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_mcp_values_are_checked() {
+    let bad_requests = [
+        // No unknown feature, adapter or spelling.
+        r#"{"mcpFeatureSet":{"feature":"mcpServer","on":true,"expectedRevision":0,"confirm":null}}"#.to_owned(),
+        r#"{"mcpFeatureSet":{"feature":"mcp_server","on":true,"expectedRevision":0}}"#.to_owned(),
+        r#"{"cliVerifiedSet":{"adapter":"generic","version":"1.0.0","expectedRevision":0,"confirm":null}}"#.to_owned(),
+        // A version is text of `[0-9A-Za-z.+-]`, never a path or a command.
+        r#"{"cliVerifiedSet":{"adapter":"claude","version":"1.0; rm","expectedRevision":0,"confirm":null}}"#.to_owned(),
+        r#"{"cliVerifiedSet":{"adapter":"claude","version":"","expectedRevision":0,"confirm":null}}"#.to_owned(),
+        r#"{"cliVerifiedRemove":{"adapter":"claude","version":"../x","expectedRevision":0}}"#.to_owned(),
+        // A port is a number up to 65535.
+        r#"{"mcpPortSet":{"port":70000,"expectedRevision":0}}"#.to_owned(),
+        r#"{"mcpPortSet":{"port":"47123","expectedRevision":0}}"#.to_owned(),
+        // The hash is a full SHA-256; `confirm` is required (null for the first send).
+        mcp(r#"{"mcpApply":{"profileId":"<EXEC>","expectedBeforeHash":"sha256:12","confirm":null}}"#),
+        mcp(r#"{"mcpApply":{"profileId":"<EXEC>","expectedBeforeHash":"<HASH>"}}"#),
+        mcp(r#"{"mcpRestore":{"profileId":"<EXEC>"}}"#),
+        // Profile IDs as everywhere.
+        r#"{"mcpDetect":{"profileId":"claude"}}"#.to_owned(),
+        // There is no command that runs a binary or takes a path.
+        mcp(r#"{"mcpDetect":{"profileId":"<EXEC>","path":"D:\\x.exe"}}"#),
+        r#"{"mcpRun":{}}"#.to_owned(),
+    ];
+    for cmd in bad_requests {
+        assert!(decode_request(req_doc(&cmd).as_bytes()).is_err(), "{cmd}");
+    }
+    let bad_answers = [
+        r#"{"mcpRefused":{"reason":"featureMissing"}}"#.to_owned(),
+        // A backup name has no path and no secret.
+        mcp(
+            r#"{"configSaved":{"change":{"mcpApplied":{"profileId":"<EXEC>","adapter":"claude","changed":true,"afterHash":"<AFTER>","backup":"..\\claude.json"}},"save":"saved"}}"#,
+        ),
+        mcp(
+            r#"{"configSaved":{"change":{"mcpApplied":{"profileId":"<EXEC>","adapter":"claude","changed":true,"afterHash":"<AFTER>","backup":"claude-1-0123456789AB"}},"save":"saved"}}"#,
+        ),
+        // A token is not empty and has no other characters.
+        mcp(
+            r#"{"configSaved":{"change":{"mcpStaticTokenIssued":{"profileId":"<EXEC>","token":"short"}},"save":"saved"}}"#,
+        ),
+        mcp(
+            r#"{"configSaved":{"change":{"mcpStaticTokenIssued":{"profileId":"<EXEC>","token":"agt ro 0123456789abcdef"}},"save":"saved"}}"#,
+        ),
+        // Display text: no control character but a line break; at most 4 KiB.
+        mcp(
+            r#"{"mcpReview":{"action":"restore","profileId":"<EXEC>","detail":"a\u0007b","word":"설정 복원","review":"<REVIEW>"}}"#,
+        ),
+        mcp(&format!(
+            r#"{{"mcpReview":{{"action":"restore","profileId":"<EXEC>","detail":"{}","word":"설정 복원","review":"<REVIEW>"}}}}"#,
+            "a".repeat(MCP_TEXT_MAX + 1)
+        )),
+        // A connection or a reason that is not listed.
+        mcp(
+            r#"{"mcpManual":{"profileId":"<EXEC>","adapter":"claude","reason":"other","written":false,"guide":<GUIDE>}}"#,
+        ),
+        mcp(
+            r#"{"mcpPreview":{"profileId":"<EXEC>","adapter":"claude","targetFile":"~/.claude.json","connection":"maybe","plan":null,"guide":<GUIDE>,"autoApply":false,"reason":null}}"#,
+        ),
+        // A guide has at most 4 steps.
+        mcp(&format!(
+            r#"{{"mcpManual":{{"profileId":"<EXEC>","adapter":"claude","reason":"manualOnly","written":false,"guide":{{"adapter":"claude","label":"UNVERIFIED","steps":[{s},{s},{s},{s},{s}]}}}}}}"#,
+            s = r#"{"title":"t","snippet":"s"}"#
+        )),
+    ];
+    for ok in bad_answers {
+        assert!(decode_response(ok_doc(&ok).as_bytes()).is_err(), "{ok}");
+    }
+    let words = [
+        MCP_FEATURE_WORD,
+        CLI_VERIFIED_WORD,
+        MCP_APPLY_WORD,
+        MCP_RESTORE_WORD,
+        MCP_STATIC_TOKEN_WORD,
+    ];
+    assert_eq!(
+        words,
+        [
+            "기능 켜기",
+            "실제 확인 완료",
+            "설정 파일 수정",
+            "설정 복원",
+            "읽기 토큰 발급"
+        ]
+    );
+    for word in words {
+        assert!(ConfirmText::new(word).is_ok(), "{word}");
+    }
+    assert_eq!(MCP_DEFAULT_PORT, 47123);
+}
+
+#[test]
+fn the_mcp_wire_names_are_the_daemon_names() {
+    let features: Vec<&str> = McpFeature::ALL.iter().map(|f| f.as_str()).collect();
+    assert_eq!(
+        features,
+        [
+            "mcp_server",
+            "mcp_read",
+            "mcp_post",
+            "delegation_read",
+            "delegation_write",
+            "mcp_schedule_draft",
+            "scheduler",
+            "scheduler_monitor",
+            "mcp_approval_request",
+            "standing_approvals",
+            "cli_reg_auto_apply",
+        ]
+    );
+    assert!(McpFeature::ALL.len() <= MCP_FEATURES_MAX);
+    let adapters: Vec<&str> = McpAdapter::ALL.iter().map(|a| a.as_str()).collect();
+    assert_eq!(adapters, ["claude", "codex", "gemini"]);
+    let reasons: Vec<&str> = McpReason::ALL.iter().map(|r| r.as_str()).collect();
+    assert_eq!(
+        reasons,
+        [
+            "featureNotBuilt",
+            "featureOff",
+            "profileNotApproved",
+            "profileChanged",
+            "versionUnknown",
+            "notVerified",
+            "laneRunning",
+            "changedSinceReview",
+            "backupFailed",
+            "fileRefused",
+            "fileCorrupt",
+            "unsupported",
+            "collision",
+            "manualOnly",
+            "notOwned",
+            "nothingRecorded",
+            "verifyFailed",
+        ]
+    );
+}
+
+/// The token is shown once, in the answer's JSON; never in `Debug` (logs, panics).
+#[test]
+fn the_static_token_is_never_in_debug() {
+    let (_, _, issued) = mcp_answers()
+        .into_iter()
+        .find(|(_, n, ok)| *n == "configSaved" && ok.contains("mcpStaticTokenIssued"))
+        .unwrap();
+    let reply = decode_response(ok_doc(&issued).as_bytes()).unwrap();
+    let shown = format!("{reply:?} {:?}", reply.result);
+    assert!(!shown.contains(MCP_TOKEN), "{shown}");
+    assert!(!shown.contains("0123456789abcdefABCDEF"), "{shown}");
+    // `OkResult`'s own `Debug` names only the answer; the token's `Debug` is redacted wherever
+    // the answer's parts are printed.
+    let CommandResult::Ok(OkResult::ConfigSaved(saved)) = &reply.result else {
+        panic!("{shown}");
+    };
+    let inner = format!("{saved:?}");
+    assert!(inner.contains("mcpStaticTokenIssued") || inner.contains("McpStaticTokenIssued"));
+    assert!(!inner.contains(MCP_TOKEN), "{inner}");
+    assert!(!inner.contains("0123456789abcdefABCDEF"), "{inner}");
+    assert!(inner.contains("McpStaticToken(<redacted>)"), "{inner}");
+    let token = McpStaticToken::new(MCP_TOKEN).unwrap();
+    assert_eq!(format!("{token:?}"), "McpStaticToken(<redacted>)");
+    assert_eq!(token.expose(), MCP_TOKEN);
+    // It is still sent: once, to the PC.
+    let frame = encode_response(&reply).unwrap();
+    assert!(
+        std::str::from_utf8(frame.as_bytes())
+            .unwrap()
+            .contains(MCP_TOKEN)
+    );
+}
+
+#[test]
+fn what_each_refusal_of_an_mcp_command_means() {
+    let judge = |name: &str, code: &str| {
+        let (_, cmd) = mcp_commands()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap();
+        let request = parse_request(&cmd);
+        let reply = decode_response(error_doc(code).as_bytes()).unwrap();
+        judge_reply(SentRequest::of(&request), reply)
+    };
+    let not_run = |name: &str, code: &str| matches!(judge(name, code), Attempt::NotRun(_));
+    let changes = [
+        "mcpFeatureSet",
+        "mcpPortSet",
+        "cliVerifiedSet",
+        "cliVerifiedRemove",
+        "mcpApply",
+        "mcpRemove",
+        "mcpRestore",
+        "mcpStaticTokenIssue",
+        "mcpStaticTokenRevoke",
+    ];
+    for name in changes {
+        // A stale revision or a missing profile, a failed write: nothing changed.
+        for code in [
+            "itemNotFound",
+            "configNotSaved",
+            "rateLimited",
+            "shuttingDown",
+        ] {
+            assert!(not_run(name, code), "{name} {code}");
+        }
+        assert!(
+            matches!(
+                judge(name, "configSaveUnknown"),
+                Attempt::Unconfirmed(AttemptProblem::Refusal(_))
+            ),
+            "{name}"
+        );
+        // A file problem is an `mcpManual` answer, never an error code.
+        for code in [
+            "fileUnreadable",
+            "keyInUse",
+            "roomRunning",
+            "invalidProfile",
+        ] {
+            assert!(!not_run(name, code), "{name} {code}");
+        }
+    }
+    // The lock refuses what widens, never what narrows or undoes.
+    for name in [
+        "mcpFeatureSet",
+        "mcpPortSet",
+        "cliVerifiedSet",
+        "mcpApply",
+        "mcpStaticTokenIssue",
+    ] {
+        assert!(not_run(name, "configLocked"), "{name}");
+    }
+    for name in [
+        "cliVerifiedRemove",
+        "mcpRemove",
+        "mcpRestore",
+        "mcpStaticTokenRevoke",
+    ] {
+        assert!(!not_run(name, "configLocked"), "{name}");
+    }
+    assert!(not_run("mcpPortSet", "invalidSetting"));
+    assert!(not_run("cliVerifiedSet", "invalidSetting"));
+    assert!(!not_run("mcpApply", "invalidSetting"));
+    assert!(not_run("cliVerifiedSet", "alreadyExists"));
+    assert!(not_run("mcpStaticTokenIssue", "alreadyExists"));
+    assert!(not_run("cliVerifiedSet", "tooMany"));
+    assert!(!not_run("mcpApply", "alreadyExists"));
+    // The reads: refused only before they run.
+    for name in ["mcpStatus", "mcpDetect", "mcpPreview"] {
+        assert!(not_run(name, "rateLimited"), "{name}");
+        assert!(!not_run(name, "itemNotFound"), "{name}");
+        assert!(!not_run(name, "configLocked"), "{name}");
+    }
+}
+
+// ------------------------------------------------------------------ PC schedules (P4e)
+//
+// The wire types (`proto.rs`, last section) and, since the daemon slice, the commands
+// `scheduleList`, `schedulePause`, `scheduleResume`, `scheduleDelete` and their results. Each is
+// checked against exact text, and every strict object of every document refuses every mutation.
+
+const SCHED_LIST: &str = r#"{"schedules":[{"scheduleId":"sch-0123456789abcdef0123456789abcdef","profileId":"exec-0123456789abcdef0123456789abcdef","agentName":"Codex","handle":"codex","project":"app","mode":"ro","ruleText":"매일 03:00 (Asia/Seoul)","tz":"Asia/Seoul","nextRun":"2025-01-02(목) 03:00 Asia/Seoul","state":"active","reason":null,"firedCount":2,"lastRun":{"state":"done","dueAt":1735754400,"reason":"succeeded"}},{"scheduleId":"sch-0123456789abcdef0123456789abcdef-t0badc0de","profileId":"exec-0123456789abcdef0123456789abcdef","agentName":"Codex","handle":null,"project":"app","mode":"rw","ruleText":"매주 월 09:00 (Asia/Seoul)","tz":"Asia/Seoul","nextRun":null,"state":"needs_reapproval","reason":"profile_changed","firedCount":0,"lastRun":null}],"schedulerOn":false,"omitted":1}"#;
+const SCHED_REF: &str = r#"{"scheduleId":"sch-0123456789abcdef0123456789abcdef"}"#;
+const SCHED_CHANGED: &str =
+    r#"{"scheduleId":"sch-0123456789abcdef0123456789abcdef","state":"paused"}"#;
+const SCHED_REFUSED: &str =
+    r#"{"scheduleId":"sch-0123456789abcdef0123456789abcdef","reason":"needsReapproval"}"#;
+
+fn sched_exact<T: serde::de::DeserializeOwned + serde::Serialize>(doc: &str) -> T {
+    let v: T = serde_json::from_str(doc).unwrap_or_else(|e| panic!("{e}: {doc}"));
+    assert_eq!(serde_json::to_string(&v).unwrap(), doc, "exact text");
+    v
+}
+
+fn sched_strict<T: serde::de::DeserializeOwned>(doc: &str) -> usize {
+    let mut n = 0;
+    for m in mutations(doc) {
+        assert_ne!(m.doc, doc, "{}", m.label);
+        assert!(
+            serde_json::from_str::<T>(&m.doc).is_err(),
+            "accepted {}\n  to {}",
+            m.label,
+            m.doc
+        );
+        n += 1;
+    }
+    n
+}
+
+#[test]
+fn schedule_admin_types_are_exact_and_strict() {
+    let list: ScheduleListView = sched_exact(SCHED_LIST);
+    assert_eq!(list.schedules.as_slice().len(), 2);
+    assert!(!list.scheduler_on);
+    let first = &list.schedules.as_slice()[0];
+    assert_eq!(first.state, ScheduleState::Active);
+    assert_eq!(
+        first.last_run.as_ref().map(|r| r.state),
+        Some(ScheduleRunState::Done)
+    );
+    assert_eq!(
+        list.schedules.as_slice()[1].state,
+        ScheduleState::NeedsReapproval
+    );
+    let r: ScheduleRef = sched_exact(SCHED_REF);
+    assert_eq!(
+        r.schedule_id.as_str(),
+        "sch-0123456789abcdef0123456789abcdef"
+    );
+    let c: ScheduleChanged = sched_exact(SCHED_CHANGED);
+    assert_eq!(c.state, ScheduleState::Paused);
+    let f: ScheduleRefusedView = sched_exact(SCHED_REFUSED);
+    assert_eq!(f.reason, ScheduleRefusal::NeedsReapproval);
+    let mut n = sched_strict::<ScheduleListView>(SCHED_LIST);
+    n += sched_strict::<ScheduleRef>(SCHED_REF);
+    n += sched_strict::<ScheduleChanged>(SCHED_CHANGED);
+    n += sched_strict::<ScheduleRefusedView>(SCHED_REFUSED);
+    assert!(n > 100, "only {n} mutations");
+}
+
+#[test]
+fn schedule_admin_values_are_checked() {
+    for good in ["sch-0", "sch-0123456789abcdef0123456789abcdef-t0badc0de"] {
+        assert!(ScheduleId::new(good).is_ok(), "{good}");
+    }
+    let long = format!("sch-{}", "a".repeat(61));
+    for bad in [
+        "",
+        "sch-",
+        "SCH-01",
+        "sch-AB",
+        "sch-0/1",
+        "task-01",
+        long.as_str(),
+    ] {
+        assert!(ScheduleId::new(bad).is_err(), "{bad}");
+    }
+    assert!(ScheduleLine::new("").is_err());
+    assert!(ScheduleLine::new("a\nb").is_err());
+    assert!(ScheduleLine::new("x".repeat(257)).is_err());
+    // Unknown enum values are refused (no fallback on these reads).
+    for (bad, what) in [
+        (SCHED_CHANGED.replace("paused", "sleeping"), "state"),
+        (SCHED_REFUSED.replace("needsReapproval", "other"), "reason"),
+        (
+            SCHED_LIST.replace(r#""mode":"ro""#, r#""mode":"rx""#),
+            "mode",
+        ),
+        (
+            SCHED_LIST.replace(r#""state":"done""#, r#""state":"ok""#),
+            "run state",
+        ),
+    ] {
+        assert!(
+            serde_json::from_str::<ScheduleListView>(&bad).is_err()
+                && serde_json::from_str::<ScheduleChanged>(&bad).is_err()
+                && serde_json::from_str::<ScheduleRefusedView>(&bad).is_err(),
+            "{what}"
+        );
+    }
+    // More than the maximum is refused.
+    let one = r#"{"scheduleId":"sch-1","profileId":"exec-0123456789abcdef0123456789abcdef","agentName":"A","handle":null,"project":"p","mode":"ro","ruleText":"r","tz":"UTC","nextRun":null,"state":"paused","reason":null,"firedCount":0,"lastRun":null}"#;
+    let many = vec![one; SCHEDULES_MAX + 1].join(",");
+    let doc = format!(r#"{{"schedules":[{many}],"schedulerOn":true,"omitted":0}}"#);
+    assert!(serde_json::from_str::<ScheduleListView>(&doc).is_err());
+    assert_eq!(SCHEDULE_DELETE_WORD, "예약 삭제");
+    for s in ScheduleState::ALL {
+        assert!(!s.as_str().is_empty());
+    }
+}
+
+/// One of each schedule command, by name.
+fn sched_commands() -> Vec<(&'static str, String)> {
+    vec![
+        ("scheduleList", r#"{"scheduleList":{}}"#.to_owned()),
+        (
+            "schedulePause",
+            format!(r#"{{"schedulePause":{SCHED_REF}}}"#),
+        ),
+        (
+            "scheduleResume",
+            format!(r#"{{"scheduleResume":{SCHED_REF}}}"#),
+        ),
+        (
+            "scheduleDelete",
+            format!(r#"{{"scheduleDelete":{SCHED_REF}}}"#),
+        ),
+    ]
+}
+
+/// Every schedule success, with the commands that may get it.
+fn sched_answers() -> Vec<(&'static [&'static str], &'static str, String)> {
+    let saved = |done: &str, state: &str| {
+        format!(
+            r#"{{"configSaved":{{"change":{{"{done}":{}}},"save":"saved"}}}}"#,
+            SCHED_CHANGED.replace("paused", state)
+        )
+    };
+    vec![
+        (
+            &["scheduleList"],
+            "scheduleList",
+            format!(r#"{{"scheduleList":{SCHED_LIST}}}"#),
+        ),
+        (
+            &["schedulePause"],
+            "configSaved",
+            saved("schedulePaused", "paused"),
+        ),
+        (
+            &["scheduleResume"],
+            "configSaved",
+            saved("scheduleResumed", "active"),
+        ),
+        (
+            &["scheduleDelete"],
+            "configSaved",
+            saved("scheduleDeleted", "ended"),
+        ),
+        (
+            &["schedulePause", "scheduleResume", "scheduleDelete"],
+            "scheduleRefused",
+            format!(r#"{{"scheduleRefused":{SCHED_REFUSED}}}"#),
+        ),
+    ]
+}
+
+#[test]
+fn every_schedule_command_matches_its_literal_json_and_is_a_read_or_a_change() {
+    for (name, cmd) in sched_commands() {
+        let doc = req_doc(&cmd);
+        let parsed = decode_request(doc.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(parsed.cmd.wire_name(), name);
+        let frame = encode_request(&parsed).unwrap();
+        assert_eq!(
+            std::str::from_utf8(frame.as_bytes()).unwrap(),
+            doc,
+            "{name}"
+        );
+        let expected = if name == "scheduleList" {
+            Effect::Read
+        } else {
+            Effect::Change
+        };
+        assert_eq!(effect(&parsed.cmd), expected, "{name}");
+        // Strict: an unknown key is refused (no instruction, no signature, no approval).
+        let body = cmd.find(":{").unwrap() + 2;
+        let comma = if cmd[body..].starts_with('}') {
+            ""
+        } else {
+            ","
+        };
+        for key in ["more", "instruction", "approve", "signature"] {
+            let extra = format!(r#"{}"{key}":1{comma}{}"#, &cmd[..body], &cmd[body..]);
+            assert!(
+                decode_request(req_doc(&extra).as_bytes()).is_err(),
+                "{extra}"
+            );
+        }
+    }
+    // There is no approve command on the PC.
+    let approve = format!(r#"{{"scheduleApprove":{SCHED_REF}}}"#);
+    assert!(decode_request(req_doc(&approve).as_bytes()).is_err());
+}
+
+#[test]
+fn every_schedule_result_matches_its_literal_json() {
+    for (_, name, ok) in sched_answers() {
+        let doc = ok_doc(&ok);
+        let parsed = decode_response(doc.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        match &parsed.result {
+            CommandResult::Ok(r) => assert_eq!(r.wire_name(), name),
+            other => panic!("{other:?}"),
+        }
+        let frame = encode_response(&parsed).unwrap();
+        assert_eq!(
+            std::str::from_utf8(frame.as_bytes()).unwrap(),
+            doc,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_schedule_results_answer_only_their_own_command() {
+    for (command, cmd) in sched_commands()
+        .into_iter()
+        .chain(mcp_commands())
+        .chain(ai_commands())
+        .chain(commands())
+    {
+        let request = parse_request(&cmd);
+        for (owners, name, ok) in sched_answers() {
+            let reply = decode_response(ok_doc(&ok).as_bytes()).unwrap();
+            let sent = SentRequest::of(&request);
+            assert_eq!(
+                sent.may_answer(reply.instance_id, &reply.result),
+                owners.contains(&command),
+                "{command} {name} {ok}"
+            );
+        }
+    }
+    // An answer about another schedule never answers.
+    let other = "sch-ffffffffffffffffffffffffffffffff";
+    for (owners, name, ok) in sched_answers() {
+        if name == "scheduleList" {
+            continue;
+        }
+        let ok = ok.replace("sch-0123456789abcdef0123456789abcdef", other);
+        let reply = decode_response(ok_doc(&ok).as_bytes()).unwrap();
+        for (command, cmd) in sched_commands() {
+            if owners.contains(&command) {
+                let sent = SentRequest::of(&parse_request(&cmd));
+                assert!(
+                    !sent.may_answer(reply.instance_id, &reply.result),
+                    "{command} {name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn what_each_refusal_of_a_schedule_command_means() {
+    let judge = |name: &str, code: &str| {
+        let (_, cmd) = sched_commands()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap();
+        let request = parse_request(&cmd);
+        let reply = decode_response(error_doc(code).as_bytes()).unwrap();
+        judge_reply(SentRequest::of(&request), reply)
+    };
+    let not_run = |name: &str, code: &str| matches!(judge(name, code), Attempt::NotRun(_));
+    for name in ["schedulePause", "scheduleResume", "scheduleDelete"] {
+        // An unknown id or a failed write: nothing changed.
+        for code in [
+            "itemNotFound",
+            "configNotSaved",
+            "rateLimited",
+            "shuttingDown",
+        ] {
+            assert!(not_run(name, code), "{name} {code}");
+        }
+        assert!(
+            matches!(
+                judge(name, "configSaveUnknown"),
+                Attempt::Unconfirmed(AttemptProblem::Refusal(_))
+            ),
+            "{name}"
+        );
+    }
+    // The lock refuses only resume (it widens); pause and delete only narrow.
+    assert!(not_run("scheduleResume", "configLocked"));
+    assert!(!not_run("schedulePause", "configLocked"));
+    assert!(!not_run("scheduleDelete", "configLocked"));
+    // The read: refused only before it runs.
+    assert!(not_run("scheduleList", "rateLimited"));
+    assert!(!not_run("scheduleList", "itemNotFound"));
+    assert!(!not_run("scheduleList", "configLocked"));
 }

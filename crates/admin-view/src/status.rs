@@ -170,6 +170,8 @@ pub struct ServerLine {
     pub name: Option<String>,
     pub addr: Option<String>,
     pub fingerprint: Option<String>,
+    /// The server certificate (SEC-KEY-02): days left and whether to renew.
+    pub cert: Option<bridge_admin::proto::ServerCertStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +256,7 @@ pub fn status_vm(last: Option<&LastState>, now: Instant) -> StatusVm {
                 .server_key_fingerprint
                 .as_ref()
                 .map(|f| f.as_str().to_owned()),
+            cert: s.server_cert,
         }),
         first_run: full.map(|s| s.first_run),
     }

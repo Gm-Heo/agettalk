@@ -184,6 +184,12 @@ enum DeviceCertificate {
     return cert
   }
 
+  /// Whether the CA certificate [caDer] signed [cert] (renewal: the stored certificate must be
+  /// from the same Device CA as the new one).
+  static func isSigned(_ cert: X509, byCa caDer: [UInt8]) -> Bool {
+    signedBy(caDer, cert)
+  }
+
   private static func signedBy(_ caDer: [UInt8], _ cert: X509) -> Bool {
     guard let ca = SecCertificateCreateWithData(nil, Data(caDer) as CFData),
       let key = SecCertificateCopyKey(ca)

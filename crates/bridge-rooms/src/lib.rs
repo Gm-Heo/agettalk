@@ -7,7 +7,9 @@
 //! (`classify_sh`) and SQL (`classify_sql`, one rule set per DB dialect).
 //!
 //! Connection targets are registered on the PC only ([`profile`], owner decision 2026-12-02);
-//! a phone picks a `profileId` and never sends a host, port, user or tunnel.
+//! a phone picks a `profileId` and never sends a host, port, user or tunnel. AI CLI execution
+//! profiles ([`exec_profile`], docs/design/ai-cli-rooms.md §3) follow the same rule: a phone
+//! never sends an executable, argument, environment variable or folder.
 //!
 //! Rules that hold everywhere in this crate:
 //! - Nothing here holds a password, key passphrase or other secret except the transient
@@ -24,12 +26,20 @@ pub mod classify_sql;
 pub mod clock;
 pub mod command;
 pub mod error;
+pub mod exec_profile;
+pub mod features;
 pub mod lifecycle;
+pub mod mcp_reg;
 pub mod profile;
 pub mod query;
 mod random;
 pub mod room;
 pub mod route;
+pub mod schedule;
+pub mod secret_mem;
+pub mod sensitive;
+pub mod talk;
+pub mod tasks;
 pub mod wire;
 
 pub use error::RoomError;

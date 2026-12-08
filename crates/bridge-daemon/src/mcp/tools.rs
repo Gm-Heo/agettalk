@@ -1,0 +1,960 @@
+//! The MCP tool contract (design `ai-talk-orchestration.md` §8, PROTOCOL §13.4).
+//!
+//! * `tools/list` shows a tool only when every feature switch it needs is on ([`FeatureGate`])
+//!   **and** the token's binding allows it ([`Binding::allowed_tools`]).
+//! * `tools/call` for any other name (unknown, switched off, not allowed) is the same JSON-RPC
+//!   error, [`RpcError::tool_not_available`].
+//! * Arguments are parsed into structs with `deny_unknown_fields`: identity fields (`agentId`,
+//!   `from`, `depth`, `projectId`, ...) are unknown fields and refused with `-32602`. Who calls
+//!   comes from the binding only.
+//! * Every tool (reads too, T74) is refused while the emergency lock is on ([`McpState::is_locked`]),
+//!   before the arguments are even looked at, and the backend is never called.
+//! * There is no raw shell tool, and no tool takes a path.
+//!
+//! What a tool does is a [`ToolBackend`]; this slice ships only [`DisabledBackend`].
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use super::auth::{Binding, Mode};
+use super::jsonrpc::RpcError;
+use super::{McpAuditEvent, McpState};
+
+/// Bytes of `send_message.text` and `*.instruction` at most (PROTOCOL §13.4).
+pub const MAX_TEXT_BYTES: usize = 16 * 1024;
+/// `get_messages.limit` at most.
+pub const MAX_MESSAGES_LIMIT: u32 = 50;
+/// Agent handles, project names, task ids.
+pub const MAX_NAME_BYTES: usize = 64;
+pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
+pub const MAX_TITLE_BYTES: usize = 200;
+pub const MAX_DETAIL_BYTES: usize = 4 * 1024;
+pub const MAX_REF_BYTES: usize = 256;
+pub const MAX_APPROVAL_OPTIONS: usize = 4;
+pub const MAX_OPTION_BYTES: usize = 64;
+/// Shortest repeat interval of a schedule (design §11, "interval ≥ 15분").
+pub const MIN_INTERVAL_MINUTES: u32 = 15;
+pub const MAX_INTERVAL_MINUTES: u32 = 7 * 24 * 60;
+
+/// Feature switch names, as `bridge_rooms::features::Feature::as_str` spells them today. A
+/// later slice adapts [`FeatureGate`] to that module (build gate AND owner toggle AND the
+/// `requires` chain).
+pub mod feature {
+    pub const MCP_SERVER: &str = "mcp_server";
+    pub const MCP_READ: &str = "mcp_read";
+    pub const MCP_POST: &str = "mcp_post";
+    pub const DELEGATION_READ: &str = "delegation_read";
+    pub const DELEGATION_WRITE: &str = "delegation_write";
+    pub const MCP_SCHEDULE_DRAFT: &str = "mcp_schedule_draft";
+    pub const MCP_APPROVAL_REQUEST: &str = "mcp_approval_request";
+}
+
+/// Whether a feature is in effect. Local stand-in until `bridge_rooms::features` is wired in.
+pub trait FeatureGate: Send + Sync {
+    fn enabled(&self, feature: &str) -> bool;
+}
+
+/// Every feature off.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AllOff;
+
+impl FeatureGate for AllOff {
+    fn enabled(&self, _feature: &str) -> bool {
+        false
+    }
+}
+
+/// The tools. Nothing else exists, in particular no shell or file tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tool {
+    ListAgents,
+    ListProjects,
+    SendMessage,
+    GetMessages,
+    DelegateTask,
+    AskAgent,
+    RequestReview,
+    GetTaskStatus,
+    GetTaskResult,
+    ScheduleTask,
+    RequestApproval,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 11] = [
+        Tool::ListAgents,
+        Tool::ListProjects,
+        Tool::SendMessage,
+        Tool::GetMessages,
+        Tool::DelegateTask,
+        Tool::AskAgent,
+        Tool::RequestReview,
+        Tool::GetTaskStatus,
+        Tool::GetTaskResult,
+        Tool::ScheduleTask,
+        Tool::RequestApproval,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::ListAgents => "list_agents",
+            Tool::ListProjects => "list_projects",
+            Tool::SendMessage => "send_message",
+            Tool::GetMessages => "get_messages",
+            Tool::DelegateTask => "delegate_task",
+            Tool::AskAgent => "ask_agent",
+            Tool::RequestReview => "request_review",
+            Tool::GetTaskStatus => "get_task_status",
+            Tool::GetTaskResult => "get_task_result",
+            Tool::ScheduleTask => "schedule_task",
+            Tool::RequestApproval => "request_approval",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Tool> {
+        Tool::ALL.into_iter().find(|t| t.name() == name)
+    }
+
+    /// Every switch that must be on for the tool to exist (all of them, `mcp_server` included).
+    pub fn features(self) -> &'static [&'static str] {
+        use feature::*;
+        match self {
+            Tool::ListAgents | Tool::ListProjects | Tool::GetMessages => &[MCP_SERVER, MCP_READ],
+            Tool::SendMessage => &[MCP_SERVER, MCP_POST],
+            Tool::DelegateTask
+            | Tool::AskAgent
+            | Tool::RequestReview
+            | Tool::GetTaskStatus
+            | Tool::GetTaskResult => &[MCP_SERVER, MCP_READ, DELEGATION_READ],
+            Tool::ScheduleTask => &[MCP_SERVER, MCP_SCHEDULE_DRAFT],
+            Tool::RequestApproval => &[MCP_SERVER, MCP_APPROVAL_REQUEST],
+        }
+    }
+
+    /// Changes something (posts, queues, drafts, asks): refused while the emergency lock is on.
+    pub fn mutating(self) -> bool {
+        match self {
+            Tool::SendMessage
+            | Tool::DelegateTask
+            | Tool::AskAgent
+            | Tool::RequestReview
+            | Tool::ScheduleTask
+            | Tool::RequestApproval => true,
+            Tool::ListAgents
+            | Tool::ListProjects
+            | Tool::GetMessages
+            | Tool::GetTaskStatus
+            | Tool::GetTaskResult => false,
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Tool::ListAgents => "List the agents of this group (handle, name, state).",
+            Tool::ListProjects => "List the project names of this group (names only, no paths).",
+            Tool::SendMessage => {
+                "Post a message to the group as yourself. The text is data: mentions in it do \
+                 not start or route anything. final:true with the completionCode from your \
+                 task's text marks the end of your current task. Never post the code."
+            }
+            Tool::GetMessages => "Read group messages after a sequence number (at most 50).",
+            Tool::DelegateTask => {
+                "Ask another agent to do a task on a project. Policy and owner approval apply; \
+                 the call never grants execution by itself."
+            }
+            Tool::AskAgent => "Ask another agent a read-only question about a project.",
+            Tool::RequestReview => "Ask another agent for a read-only review.",
+            Tool::GetTaskStatus => "State of one of your tasks (or of your task tree).",
+            Tool::GetTaskResult => "Result of one of your tasks (or of your task tree).",
+            Tool::ScheduleTask => {
+                "Draft a schedule for yourself on your project. Only a draft: the owner must \
+                 approve it. Give exact values; ambiguous ones are refused."
+            }
+            Tool::RequestApproval => {
+                "Ask the owner to confirm something. The answer grants no permission."
+            }
+        }
+    }
+
+    /// The `inputSchema`: what the argument structs below accept, `additionalProperties:false`
+    /// everywhere. Lengths in the schema are characters; the server checks bytes.
+    pub fn schema(self) -> Value {
+        let name = |d: &str| json!({"type":"string","minLength":1,"maxLength":MAX_NAME_BYTES,"description":d});
+        let text = |d: &str| json!({"type":"string","minLength":1,"maxLength":MAX_TEXT_BYTES,"description":d});
+        let key = json!({"type":"string","minLength":1,"maxLength":MAX_IDEMPOTENCY_KEY_BYTES});
+        let empty = json!({"type":"object","properties":{},"additionalProperties":false});
+        match self {
+            Tool::ListAgents | Tool::ListProjects => empty,
+            Tool::SendMessage => json!({
+                "type":"object",
+                "properties":{
+                    "text": text("Message text"),
+                    "taskId": name("Task this message belongs to"),
+                    "final": {"type":"boolean"},
+                    "conditionMet": {"type":"boolean","description":"A monitor schedule's condition is met (needs completionCode)"},
+                    "completionCode": name("With final:true or conditionMet:true: the completion code given in your task's text")
+                },
+                "required":["text"],
+                "additionalProperties":false
+            }),
+            Tool::GetMessages => json!({
+                "type":"object",
+                "properties":{
+                    "afterSeq": {"type":"integer","minimum":0},
+                    "limit": {"type":"integer","minimum":1,"maximum":MAX_MESSAGES_LIMIT}
+                },
+                "additionalProperties":false
+            }),
+            Tool::DelegateTask => json!({
+                "type":"object",
+                "properties":{
+                    "target": name("Agent handle"),
+                    "project": name("Project name"),
+                    "instruction": text("What to do"),
+                    "mode": {"type":"string","enum":["ro","rw"]},
+                    "handoff": {"type":"boolean"},
+                    "idempotencyKey": key
+                },
+                "required":["target","project","instruction","mode","idempotencyKey"],
+                "additionalProperties":false
+            }),
+            Tool::AskAgent => json!({
+                "type":"object",
+                "properties":{
+                    "target": name("Agent handle"),
+                    "project": name("Project name"),
+                    "instruction": text("Question"),
+                    "idempotencyKey": key
+                },
+                "required":["target","project","instruction","idempotencyKey"],
+                "additionalProperties":false
+            }),
+            Tool::RequestReview => json!({
+                "type":"object",
+                "properties":{
+                    "target": name("Agent handle"),
+                    "project": name("Project name"),
+                    "subject": {"type":"string","minLength":1,"maxLength":MAX_DETAIL_BYTES},
+                    "ref": {"type":"string","minLength":1,"maxLength":MAX_REF_BYTES}
+                },
+                "required":["target","project","subject"],
+                "additionalProperties":false
+            }),
+            Tool::GetTaskStatus | Tool::GetTaskResult => json!({
+                "type":"object",
+                "properties":{"taskId": name("Task id")},
+                "required":["taskId"],
+                "additionalProperties":false
+            }),
+            Tool::ScheduleTask => json!({
+                "type":"object",
+                "properties":{
+                    "title": {"type":"string","minLength":1,"maxLength":MAX_TITLE_BYTES},
+                    "instruction": text("Sent to you on every run"),
+                    "mode": {"type":"string","enum":["ro","rw"]},
+                    "recurrence": {
+                        "type":"object",
+                        "properties":{
+                            "kind": {"type":"string","enum":["once","interval","daily","weekly"]},
+                            "at": {"type":"string","pattern":"^[0-2][0-9]:[0-5][0-9]$"},
+                            "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+                            "weekdays": {
+                                "type":"array",
+                                "items":{"type":"string","enum":["mon","tue","wed","thu","fri","sat","sun"]},
+                                "minItems":1,"maxItems":7,"uniqueItems":true
+                            },
+                            "everyMinutes": {"type":"integer","minimum":MIN_INTERVAL_MINUTES,"maximum":MAX_INTERVAL_MINUTES},
+                            "timezone": {"type":"string","minLength":1,"maxLength":MAX_NAME_BYTES}
+                        },
+                        "required":["kind"],
+                        "additionalProperties":false
+                    }
+                },
+                "required":["instruction","recurrence"],
+                "additionalProperties":false
+            }),
+            Tool::RequestApproval => json!({
+                "type":"object",
+                "properties":{
+                    "title": {"type":"string","minLength":1,"maxLength":MAX_TITLE_BYTES},
+                    "detail": {"type":"string","minLength":1,"maxLength":MAX_DETAIL_BYTES},
+                    "options": {
+                        "type":"array",
+                        "items":{"type":"string","minLength":1,"maxLength":MAX_OPTION_BYTES},
+                        "minItems":1,"maxItems":MAX_APPROVAL_OPTIONS
+                    }
+                },
+                "required":["title","detail"],
+                "additionalProperties":false
+            }),
+        }
+    }
+}
+
+// ---- Arguments --------------------------------------------------------------------------------
+//
+// No struct has an identity field. `deny_unknown_fields` turns `agentId`, `from`, `depth`,
+// `projectId` (and anything else) into `-32602`.
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NoArgs {}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SendMessageArgs {
+    pub text: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default, rename = "final")]
+    pub is_final: Option<bool>,
+    #[serde(default)]
+    pub condition_met: Option<bool>,
+    /// With `final:true` or `conditionMet:true`: the completion code the Bridge put in this
+    /// task's input text (T76).
+    #[serde(default)]
+    pub completion_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct GetMessagesArgs {
+    #[serde(default)]
+    pub after_seq: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DelegateTaskArgs {
+    pub target: String,
+    pub project: String,
+    pub instruction: String,
+    pub mode: Mode,
+    #[serde(default)]
+    pub handoff: Option<bool>,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AskAgentArgs {
+    pub target: String,
+    pub project: String,
+    pub instruction: String,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RequestReviewArgs {
+    pub target: String,
+    pub project: String,
+    pub subject: String,
+    #[serde(default, rename = "ref")]
+    pub reference: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct TaskIdArgs {
+    pub task_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RecurrenceKind {
+    Once,
+    Interval,
+    Daily,
+    Weekly,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+/// Provisional shape (P4 fixes the schedule model). Ambiguous or missing values are refused
+/// rather than guessed (design §11.1).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Recurrence {
+    pub kind: RecurrenceKind,
+    #[serde(default)]
+    pub at: Option<String>,
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub weekdays: Option<Vec<Weekday>>,
+    #[serde(default)]
+    pub every_minutes: Option<u32>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ScheduleTaskArgs {
+    #[serde(default)]
+    pub title: Option<String>,
+    pub instruction: String,
+    #[serde(default)]
+    pub mode: Option<Mode>,
+    pub recurrence: Recurrence,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RequestApprovalArgs {
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub options: Option<Vec<String>>,
+}
+
+/// Size and shape checks the struct types can't express.
+trait Validate {
+    fn valid(&self) -> bool;
+}
+
+/// Non-empty, at most `max` bytes, no control character but `\n`, `\r`, `\t`.
+fn text_ok(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && !s
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
+/// Non-empty, at most `max` bytes, one line, no control character.
+fn name_ok(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control)
+}
+
+fn opt<T>(v: &Option<T>, f: impl Fn(&T) -> bool) -> bool {
+    v.as_ref().is_none_or(f)
+}
+
+fn hhmm_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 5
+        && b[2] == b':'
+        && b[..2].iter().chain(&b[3..]).all(u8::is_ascii_digit)
+        && (b[0] - b'0') * 10 + (b[1] - b'0') < 24
+        && (b[3] - b'0') * 10 + (b[4] - b'0') < 60
+}
+
+fn date_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    if !(b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4]
+            .iter()
+            .chain(&b[5..7])
+            .chain(&b[8..])
+            .all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let num = |r: &[u8]| r.iter().fold(0u32, |n, d| n * 10 + u32::from(d - b'0'));
+    let (y, m, d) = (num(&b[..4]), num(&b[5..7]), num(&b[8..]));
+    let (Ok(year), Ok(month), Ok(day)) = (i32::try_from(y), u8::try_from(m), u8::try_from(d))
+    else {
+        return false;
+    };
+    let Ok(month) = time::Month::try_from(month) else {
+        return false;
+    };
+    time::Date::from_calendar_date(year, month, day).is_ok()
+}
+
+/// IANA-like: letters, digits, `_`, `/`, `+`, `-`.
+fn tz_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_NAME_BYTES
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'/' | b'+' | b'-'))
+}
+
+impl Validate for NoArgs {
+    fn valid(&self) -> bool {
+        true
+    }
+}
+
+impl Validate for SendMessageArgs {
+    fn valid(&self) -> bool {
+        text_ok(&self.text, MAX_TEXT_BYTES)
+            && opt(&self.task_id, |t| name_ok(t, MAX_NAME_BYTES))
+            && opt(&self.completion_code, |c| name_ok(c, MAX_NAME_BYTES))
+    }
+}
+
+impl Validate for GetMessagesArgs {
+    fn valid(&self) -> bool {
+        opt(&self.limit, |l| (1..=MAX_MESSAGES_LIMIT).contains(l))
+    }
+}
+
+impl Validate for DelegateTaskArgs {
+    fn valid(&self) -> bool {
+        name_ok(&self.target, MAX_NAME_BYTES)
+            && name_ok(&self.project, MAX_NAME_BYTES)
+            && text_ok(&self.instruction, MAX_TEXT_BYTES)
+            && name_ok(&self.idempotency_key, MAX_IDEMPOTENCY_KEY_BYTES)
+    }
+}
+
+impl Validate for AskAgentArgs {
+    fn valid(&self) -> bool {
+        name_ok(&self.target, MAX_NAME_BYTES)
+            && name_ok(&self.project, MAX_NAME_BYTES)
+            && text_ok(&self.instruction, MAX_TEXT_BYTES)
+            && name_ok(&self.idempotency_key, MAX_IDEMPOTENCY_KEY_BYTES)
+    }
+}
+
+impl Validate for RequestReviewArgs {
+    fn valid(&self) -> bool {
+        name_ok(&self.target, MAX_NAME_BYTES)
+            && name_ok(&self.project, MAX_NAME_BYTES)
+            && text_ok(&self.subject, MAX_DETAIL_BYTES)
+            && opt(&self.reference, |r| name_ok(r, MAX_REF_BYTES))
+    }
+}
+
+impl Validate for TaskIdArgs {
+    fn valid(&self) -> bool {
+        name_ok(&self.task_id, MAX_NAME_BYTES)
+    }
+}
+
+impl Validate for Recurrence {
+    fn valid(&self) -> bool {
+        let at = self.at.as_deref().is_some_and(hhmm_ok);
+        let tz = opt(&self.timezone, |t| tz_ok(t));
+        let shape = match self.kind {
+            RecurrenceKind::Once => {
+                at && self.date.as_deref().is_some_and(date_ok)
+                    && self.weekdays.is_none()
+                    && self.every_minutes.is_none()
+            }
+            RecurrenceKind::Interval => {
+                self.every_minutes
+                    .is_some_and(|m| (MIN_INTERVAL_MINUTES..=MAX_INTERVAL_MINUTES).contains(&m))
+                    && self.at.is_none()
+                    && self.date.is_none()
+                    && self.weekdays.is_none()
+            }
+            RecurrenceKind::Daily => {
+                at && self.date.is_none() && self.weekdays.is_none() && self.every_minutes.is_none()
+            }
+            RecurrenceKind::Weekly => {
+                at && self.date.is_none()
+                    && self.every_minutes.is_none()
+                    && self.weekdays.as_ref().is_some_and(|w| {
+                        let mut s = w.clone();
+                        s.sort();
+                        s.dedup();
+                        !w.is_empty() && s.len() == w.len()
+                    })
+            }
+        };
+        tz && shape
+    }
+}
+
+impl Validate for ScheduleTaskArgs {
+    fn valid(&self) -> bool {
+        opt(&self.title, |t| name_ok(t, MAX_TITLE_BYTES))
+            && text_ok(&self.instruction, MAX_TEXT_BYTES)
+            && self.recurrence.valid()
+    }
+}
+
+impl Validate for RequestApprovalArgs {
+    fn valid(&self) -> bool {
+        name_ok(&self.title, MAX_TITLE_BYTES)
+            && text_ok(&self.detail, MAX_DETAIL_BYTES)
+            && opt(&self.options, |o| {
+                !o.is_empty()
+                    && o.len() <= MAX_APPROVAL_OPTIONS
+                    && o.iter().all(|x| name_ok(x, MAX_OPTION_BYTES))
+            })
+    }
+}
+
+// ---- Results and the backend ------------------------------------------------------------------
+
+/// What a tool answers. Becomes an MCP `CallToolResult`
+/// (`{content:[{type:"text",text}], isError, structuredContent?}`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolOutcome {
+    pub is_error: bool,
+    pub text: String,
+    pub structured: Option<Value>,
+}
+
+impl ToolOutcome {
+    pub fn ok(text: impl Into<String>, structured: Option<Value>) -> Self {
+        Self {
+            is_error: false,
+            text: text.into(),
+            structured,
+        }
+    }
+
+    /// A refusal with a stable `code` (`structuredContent.error`) and a short text.
+    pub fn error(code: &str, text: impl Into<String>) -> Self {
+        Self {
+            is_error: true,
+            text: text.into(),
+            structured: Some(json!({ "error": code })),
+        }
+    }
+
+    pub fn feature_disabled() -> Self {
+        Self::error("feature.disabled", "feature disabled")
+    }
+
+    pub fn emergency_locked() -> Self {
+        Self::error(
+            "emergency.locked",
+            "refused: the Bridge emergency lock is on",
+        )
+    }
+
+    pub(crate) fn to_result(&self) -> Value {
+        let mut v = json!({
+            "content": [{ "type": "text", "text": self.text }],
+            "isError": self.is_error,
+        });
+        if let (Some(s), Value::Object(m)) = (&self.structured, &mut v) {
+            m.insert("structuredContent".into(), s.clone());
+        }
+        v
+    }
+}
+
+pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = ToolOutcome> + Send + 'a>>;
+
+/// What the tools do. Called only for a tool the token may call, with validated arguments, and
+/// only while the emergency lock is off. The binding is the caller's whole identity. Each call
+/// runs inside the per-call timeout and may be dropped there: an implementation that changes
+/// state must finish that change even when its future is dropped (`OrchToolBackend` runs each
+/// call as a detached task and only awaits its handle).
+pub trait ToolBackend: Send + Sync {
+    fn list_agents(&self, caller: Arc<Binding>, args: NoArgs) -> ToolFuture<'_>;
+    fn list_projects(&self, caller: Arc<Binding>, args: NoArgs) -> ToolFuture<'_>;
+    fn send_message(&self, caller: Arc<Binding>, args: SendMessageArgs) -> ToolFuture<'_>;
+    fn get_messages(&self, caller: Arc<Binding>, args: GetMessagesArgs) -> ToolFuture<'_>;
+    fn delegate_task(&self, caller: Arc<Binding>, args: DelegateTaskArgs) -> ToolFuture<'_>;
+    fn ask_agent(&self, caller: Arc<Binding>, args: AskAgentArgs) -> ToolFuture<'_>;
+    fn request_review(&self, caller: Arc<Binding>, args: RequestReviewArgs) -> ToolFuture<'_>;
+    fn get_task_status(&self, caller: Arc<Binding>, args: TaskIdArgs) -> ToolFuture<'_>;
+    fn get_task_result(&self, caller: Arc<Binding>, args: TaskIdArgs) -> ToolFuture<'_>;
+    fn schedule_task(&self, caller: Arc<Binding>, args: ScheduleTaskArgs) -> ToolFuture<'_>;
+    fn request_approval(&self, caller: Arc<Binding>, args: RequestApprovalArgs) -> ToolFuture<'_>;
+}
+
+/// Every tool answers `isError:true`, `feature.disabled`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DisabledBackend;
+
+fn disabled<'a>() -> ToolFuture<'a> {
+    Box::pin(std::future::ready(ToolOutcome::feature_disabled()))
+}
+
+impl ToolBackend for DisabledBackend {
+    fn list_agents(&self, _: Arc<Binding>, _: NoArgs) -> ToolFuture<'_> {
+        disabled()
+    }
+    fn list_projects(&self, _: Arc<Binding>, _: NoArgs) -> ToolFuture<'_> {
+        disabled()
+    }
+    fn send_message(&self, _: Arc<Binding>, _: SendMessageArgs) -> ToolFuture<'_> {
+        disabled()
+    }
+    fn get_messages(&self, _: Arc<Binding>, _: GetMessagesArgs) -> ToolFuture<'_> {
+        disabled()
+    }
+    fn delegate_task(&self, _: Arc<Binding>, _: DelegateTaskArgs) -> ToolFuture<'_> {
+        disabled()
+    }
+    fn ask_agent(&self, _: Arc<Binding>, _: AskAgentArgs) -> ToolFuture<'_> {
+        disabled()
+    }
+    fn request_review(&self, _: Arc<Binding>, _: RequestReviewArgs) -> ToolFuture<'_> {
+        disabled()
+    }
+    fn get_task_status(&self, _: Arc<Binding>, _: TaskIdArgs) -> ToolFuture<'_> {
+        disabled()
+    }
+    fn get_task_result(&self, _: Arc<Binding>, _: TaskIdArgs) -> ToolFuture<'_> {
+        disabled()
+    }
+    fn schedule_task(&self, _: Arc<Binding>, _: ScheduleTaskArgs) -> ToolFuture<'_> {
+        disabled()
+    }
+    fn request_approval(&self, _: Arc<Binding>, _: RequestApprovalArgs) -> ToolFuture<'_> {
+        disabled()
+    }
+}
+
+// ---- tools/list and tools/call ----------------------------------------------------------------
+
+/// Whether `tool` exists for this caller: every switch on and allowed by the binding.
+pub(crate) fn visible(features: &dyn FeatureGate, caller: &Binding, tool: Tool) -> bool {
+    tool.features().iter().all(|f| features.enabled(f))
+        && caller.allowed_tools.contains(tool.name())
+}
+
+/// The `tools/list` result. No pagination (eleven tools at most).
+pub(crate) fn list(state: &McpState, caller: &Binding) -> Value {
+    let tools: Vec<Value> = Tool::ALL
+        .into_iter()
+        .filter(|t| visible(state.features.as_ref(), caller, *t))
+        .map(|t| {
+            json!({
+                "name": t.name(),
+                "description": t.description(),
+                "inputSchema": t.schema(),
+            })
+        })
+        .collect();
+    json!({ "tools": tools })
+}
+
+fn args<T: DeserializeOwned + Validate>(v: Value) -> Result<T, RpcError> {
+    let parsed: T = serde_json::from_value(v).map_err(|_| RpcError::invalid_params())?;
+    if parsed.valid() {
+        Ok(parsed)
+    } else {
+        Err(RpcError::invalid_params())
+    }
+}
+
+/// `tools/call`. `arguments`: as sent (`None`: absent, same as `{}`).
+pub(crate) async fn call(
+    state: &McpState,
+    caller: &Arc<Binding>,
+    name: &str,
+    arguments: Option<Value>,
+) -> Result<Value, RpcError> {
+    let Some(tool) = Tool::from_name(name).filter(|t| visible(state.features.as_ref(), caller, *t))
+    else {
+        return Err(RpcError::tool_not_available());
+    };
+    let outcome = run(state, caller, tool, arguments).await;
+    let ok = matches!(&outcome, Ok(o) if !o.is_error);
+    state.audit(McpAuditEvent::ToolCalled {
+        tool: tool.name(),
+        agent_id: caller.agent_id.clone(),
+        ok,
+    });
+    outcome.map(|o| o.to_result())
+}
+
+async fn run(
+    state: &McpState,
+    caller: &Arc<Binding>,
+    tool: Tool,
+    arguments: Option<Value>,
+) -> Result<ToolOutcome, RpcError> {
+    // Before the arguments are looked at: no tool at all while locked (T74: reads too; every
+    // token is revoked on the lock anyway, this covers the moment in between).
+    if state.is_locked() {
+        return Ok(ToolOutcome::emergency_locked());
+    }
+    let v = match arguments {
+        None => Value::Object(serde_json::Map::new()),
+        Some(v @ Value::Object(_)) => v,
+        Some(_) => return Err(RpcError::invalid_params()),
+    };
+    let b = state.backend.as_ref();
+    let c = caller.clone();
+    Ok(match tool {
+        Tool::ListAgents => b.list_agents(c, args(v)?).await,
+        Tool::ListProjects => b.list_projects(c, args(v)?).await,
+        Tool::SendMessage => b.send_message(c, args(v)?).await,
+        Tool::GetMessages => b.get_messages(c, args(v)?).await,
+        Tool::DelegateTask => {
+            let a: DelegateTaskArgs = args(v)?;
+            if a.mode == Mode::Rw && !state.features.enabled(feature::DELEGATION_WRITE) {
+                return Ok(ToolOutcome::feature_disabled());
+            }
+            b.delegate_task(c, a).await
+        }
+        Tool::AskAgent => b.ask_agent(c, args(v)?).await,
+        Tool::RequestReview => b.request_review(c, args(v)?).await,
+        Tool::GetTaskStatus => b.get_task_status(c, args(v)?).await,
+        Tool::GetTaskResult => b.get_task_result(c, args(v)?).await,
+        Tool::ScheduleTask => b.schedule_task(c, args(v)?).await,
+        Tool::RequestApproval => b.request_approval(c, args(v)?).await,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_round_trip_and_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for t in Tool::ALL {
+            assert_eq!(Tool::from_name(t.name()), Some(t));
+            assert!(seen.insert(t.name()));
+        }
+        assert_eq!(Tool::from_name("shell"), None);
+    }
+
+    /// SEC-MCP-07: no raw shell, exec or file tool, and every schema is closed.
+    #[test]
+    fn sec_mcp_07_no_raw_shell_tool() {
+        for t in Tool::ALL {
+            let n = t.name();
+            for bad in [
+                "shell", "exec", "bash", "run", "cmd", "file", "path", "eval",
+            ] {
+                assert!(!n.contains(bad), "{n}");
+            }
+            let s = t.schema();
+            assert_eq!(s["type"], "object", "{n}");
+            assert_eq!(s["additionalProperties"], false, "{n}");
+            if let Some(props) = s["properties"].as_object() {
+                for id in [
+                    "agentId",
+                    "from",
+                    "depth",
+                    "projectId",
+                    "agent",
+                    "path",
+                    "cwd",
+                ] {
+                    assert!(!props.contains_key(id), "{n}: {id}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mutating_set_is_the_designed_one() {
+        let m: Vec<_> = Tool::ALL
+            .into_iter()
+            .filter(|t| t.mutating())
+            .map(Tool::name)
+            .collect();
+        assert_eq!(
+            m,
+            [
+                "send_message",
+                "delegate_task",
+                "ask_agent",
+                "request_review",
+                "schedule_task",
+                "request_approval"
+            ]
+        );
+    }
+
+    #[test]
+    fn argument_checks() {
+        let p = |v: Value| args::<SendMessageArgs>(v).is_ok();
+        assert!(p(json!({"text":"hi"})));
+        assert!(p(
+            json!({"text":"hi","taskId":"t1","final":true,"conditionMet":false})
+        ));
+        assert!(!p(json!({"text":""})));
+        assert!(!p(json!({"text":"x".repeat(MAX_TEXT_BYTES + 1)})));
+        assert!(p(json!({"text":"x".repeat(MAX_TEXT_BYTES)})));
+        assert!(!p(json!({"text":"a\u{0007}b"})));
+        for id in ["agentId", "from", "depth", "projectId"] {
+            let mut v = json!({"text":"hi"});
+            v[id] = json!("b");
+            assert!(!p(v), "{id}");
+        }
+        let g = |v: Value| args::<GetMessagesArgs>(v).is_ok();
+        assert!(g(json!({})));
+        assert!(g(json!({"limit":50,"afterSeq":3})));
+        assert!(!g(json!({"limit":51})));
+        assert!(!g(json!({"limit":0})));
+        let d = |v: Value| args::<DelegateTaskArgs>(v).is_ok();
+        let base =
+            json!({"target":"b","project":"p","instruction":"do","mode":"ro","idempotencyKey":"k"});
+        assert!(d(base.clone()));
+        let mut bad = base.clone();
+        bad["mode"] = json!("admin");
+        assert!(!d(bad));
+        let mut bad = base.clone();
+        bad["depth"] = json!(0);
+        assert!(!d(bad));
+        let a = |v: Value| args::<RequestApprovalArgs>(v).is_ok();
+        assert!(a(json!({"title":"t","detail":"d","options":["yes","no"]})));
+        assert!(!a(json!({"title":"t","detail":"d","options":[]})));
+        assert!(!a(
+            json!({"title":"t","detail":"d","options":["1","2","3","4","5"]})
+        ));
+    }
+
+    #[test]
+    fn schedule_values_are_never_guessed() {
+        let s = |r: Value| {
+            args::<ScheduleTaskArgs>(json!({"instruction":"test","recurrence":r})).is_ok()
+        };
+        assert!(s(
+            json!({"kind":"daily","at":"03:00","timezone":"Asia/Seoul"})
+        ));
+        assert!(!s(json!({"kind":"daily"})));
+        assert!(!s(json!({"kind":"daily","at":"3:00"})));
+        assert!(!s(json!({"kind":"daily","at":"24:00"})));
+        assert!(!s(json!({"kind":"daily","at":"03:00","weekdays":["mon"]})));
+        assert!(s(
+            json!({"kind":"weekly","at":"09:30","weekdays":["mon","fri"]})
+        ));
+        assert!(!s(
+            json!({"kind":"weekly","at":"09:30","weekdays":["mon","mon"]})
+        ));
+        assert!(!s(json!({"kind":"weekly","at":"09:30"})));
+        assert!(s(json!({"kind":"once","at":"09:30","date":"2027-02-28"})));
+        assert!(!s(json!({"kind":"once","at":"09:30","date":"2027-02-29"})));
+        assert!(s(json!({"kind":"interval","everyMinutes":15})));
+        assert!(!s(json!({"kind":"interval","everyMinutes":14})));
+        assert!(!s(
+            json!({"kind":"daily","at":"03:00","timezone":"Asia/Seoul; rm"})
+        ));
+        assert!(!s(json!({"kind":"daily","at":"03:00","cron":"* * * * *"})));
+        // Project and agent come from the binding only.
+        assert!(
+            args::<ScheduleTaskArgs>(json!({
+                "instruction":"t","recurrence":{"kind":"interval","everyMinutes":60},"project":"x"
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn outcome_result_shape() {
+        let r = ToolOutcome::feature_disabled().to_result();
+        assert_eq!(r["isError"], true);
+        assert_eq!(r["content"][0]["type"], "text");
+        assert_eq!(r["structuredContent"]["error"], "feature.disabled");
+        let r = ToolOutcome::ok("fine", None).to_result();
+        assert_eq!(r["isError"], false);
+        assert!(r.get("structuredContent").is_none());
+    }
+}

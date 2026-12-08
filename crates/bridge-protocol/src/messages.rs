@@ -33,10 +33,15 @@ fn empty_object() -> Value {
     Value::Object(Default::default())
 }
 
+/// `sync.request {afterSequence, historyEpoch?}` (PROTOCOL §6, §11.4). `historyEpoch` is the
+/// epoch the client's `afterSequence` belongs to (hex, from `hello` or an earlier `sync.*`);
+/// without it, or with another one, the AI rooms answer with a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SyncRequest {
     pub after_sequence: u64,
+    #[serde(default)]
+    pub history_epoch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -62,6 +67,69 @@ pub const ROOM_COMMAND_TYPES: [&str; 13] = [
     "approvalKey.enroll",
     "profile.list",
 ];
+
+/// Types of the AI talk group (PROTOCOL §12.2, capability `ai.group.v1`). Their payloads are
+/// decoded by the daemon (`rooms/talk`, `deny_unknown_fields`) with the raw frame bytes
+/// (duplicate keys). `message.send` to the group room is the ordinary `message.send`.
+pub const GROUP_COMMAND_TYPES: [&str; 9] = [
+    "group.create",
+    "group.invite",
+    "group.remove",
+    "participant.start",
+    "participant.stop",
+    "participant.limited",
+    "participant.next",
+    "ai.projects.list",
+    "agent.icon",
+];
+
+/// Task commands of the AI talk group's orchestrator (PROTOCOL §13.1, capability `ai.orch.v1`).
+/// Decoded like [`GROUP_COMMAND_TYPES`] (the payload names the group as `roomId`); a Bridge
+/// without a running orchestrator answers `room.not_implemented`. The `schedule.*` commands
+/// (`crate::schedule_frames::SCHEDULE_COMMAND_TYPES`, PROTOCOL §13.6) take the same group path
+/// (a Bridge without a scheduler answers `room.not_implemented`).
+pub const TASK_COMMAND_TYPES: [&str; 5] = [
+    "task.get",
+    "task.cancel",
+    "task.resume_held",
+    "task.approve",
+    "task.reject",
+];
+
+/// `task.get` / `task.cancel` / `task.approve` / `task.reject {roomId, taskId}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct TaskRef {
+    pub room_id: String,
+    pub task_id: String,
+}
+
+/// The owner's decision on a `held` task (`needs_confirmation`, PROTOCOL §13.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldChoice {
+    MarkSucceeded,
+    MarkFailed,
+    Rerun,
+    Cancel,
+}
+
+/// `task.resume_held {roomId, taskId, decision}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct TaskResumeHeld {
+    pub room_id: String,
+    pub task_id: String,
+    pub decision: HeldChoice,
+}
+
+/// An AI talk group command whose payload is decoded by the daemon (see
+/// [`GROUP_COMMAND_TYPES`], [`TASK_COMMAND_TYPES`]). No secret is ever in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupFrame {
+    pub kind: String,
+    pub payload: Value,
+}
 
 /// The room command type whose payload carries a secret (PROTOCOL §10.2).
 pub const SECRET_SUBMIT: &str = "secret.submit";
@@ -120,10 +188,132 @@ impl std::fmt::Debug for RoomFrame {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// `message.send` (PROTOCOL §11.3). `roomId` may be in the envelope, the payload or both (then
+/// they must be equal). `secret`: the text is neither logged nor echoed (`message.user` is
+/// `redacted`). `Debug` shows only the text's length.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MessageSend {
+    #[serde(default)]
+    pub room_id: Option<String>,
     pub text: String,
+    #[serde(default)]
+    pub secret: bool,
+}
+
+impl std::fmt::Debug for MessageSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MessageSend")
+            .field("room_id", &self.room_id)
+            .field("text_len", &self.text.len())
+            .field("secret", &self.secret)
+            .finish()
+    }
+}
+
+/// `lease.acquire {roomId?, takeover?}` (PROTOCOL §11.3).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct LeaseAcquire {
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub takeover: bool,
+}
+
+/// `lease.release {roomId?}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct LeaseRelease {
+    #[serde(default)]
+    pub room_id: Option<String>,
+}
+
+/// `room.ready {roomId, generation, sessionId}` (AI rooms, `readiness: user_confirm`). Both the
+/// generation and the session of the start that is waiting must match (S7): a `ready` meant for
+/// an earlier start, also one from before a Bridge restart, never confirms a new one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RoomReady {
+    pub room_id: String,
+    pub generation: u32,
+    pub session_id: String,
+}
+
+/// The most events one `history.page` asks for (PROTOCOL §11.3).
+pub const MAX_HISTORY_PAGE: u32 = 100;
+
+/// `history.page {roomId, beforeSeq?, limit}` (AI rooms): stored events of one room older than
+/// `beforeSeq` (none: the newest), at most `limit` (1 to [`MAX_HISTORY_PAGE`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HistoryPage {
+    pub room_id: String,
+    #[serde(default)]
+    pub before_seq: Option<u64>,
+    pub limit: u32,
+}
+
+/// `history.clear {roomId}` (AI rooms, H3): the user deletes every stored event of one room.
+/// Explicit only; the phone asks the user to confirm first.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HistoryClear {
+    pub room_id: String,
+}
+
+/// `room.start {roomId, resume}` (AI rooms): an explicit restart, never automatic.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RoomStart {
+    pub room_id: String,
+    pub resume: bool,
+}
+
+/// `room.stop {roomId}` (AI rooms).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RoomStop {
+    pub room_id: String,
+}
+
+/// Longest key name of `message.key` (the server's table has short names only).
+pub const MAX_KEY_NAME_BYTES: usize = 16;
+
+/// `message.key {roomId, key}` (AI rooms). Only a name of the server's fixed table is accepted
+/// later; here only its form is checked.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MessageKey {
+    pub room_id: String,
+    pub key: String,
+    /// AI talk group (PROTOCOL §12.2): `roomId` is the group's, the key goes to this agent's
+    /// running lane (in `project`, or the root).
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+/// `room.resize {roomId, rows, cols}` (AI rooms; the range is checked by the room).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RoomResize {
+    pub room_id: String,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+/// `room.create` of an AI room (PROTOCOL §11.1): a profile, a name, a folder **by index**. No
+/// `strict`, and no path, argument, environment or folder field: any other field is refused.
+/// Decoded by the daemon from a `room.create` [`RoomFrame`] whose profile is an execution profile.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AiRoomCreate {
+    pub profile_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub cwd_index: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -140,6 +330,9 @@ pub struct ApprovalResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct InteractionInput {
+    /// Optional; must equal the envelope's `roomId` when both are given.
+    #[serde(default)]
+    pub room_id: Option<String>,
     pub interaction_id: String,
     #[serde(default)]
     pub option_id: Option<String>,
@@ -169,15 +362,73 @@ pub enum ClientCommand {
     /// An SSH/DB room command (PROTOCOL §10.2), decoded later by `bridge-rooms`.
     Room(RoomFrame),
     MessageSend(MessageSend),
-    LeaseAcquire,
-    LeaseRelease,
+    LeaseAcquire(LeaseAcquire),
+    LeaseRelease(LeaseRelease),
     ApprovalResponse(ApprovalResponse),
     InteractionInput(InteractionInput),
     ControlChallengeRequest(ControlChallengeRequest),
     ControlSigned(ControlSigned),
+    // AI rooms (PROTOCOL §11.3).
+    RoomReady(RoomReady),
+    RoomStart(RoomStart),
+    RoomStop(RoomStop),
+    MessageKey(MessageKey),
+    RoomResize(RoomResize),
+    HistoryPage(HistoryPage),
+    /// `history.clear {roomId}` (AI rooms, H3).
+    HistoryClear(HistoryClear),
+    /// `exec.profile.list {}` (AI rooms, PROTOCOL §11.3): the execution profiles a device may
+    /// create an AI room with. Read only; no field at all.
+    ExecProfileList,
+    /// `cert.renew {csrDer}` (PROTOCOL §1.3): device certificate renewal for the same key.
+    CertRenew(CertRenew),
+    /// `server.keyAck {fingerprint}` (PROTOCOL §1.4): the phone keeps the announced next server
+    /// key's pin.
+    ServerKeyAck(ServerKeyAck),
+    /// An AI talk group command (PROTOCOL §12.2), decoded by the daemon.
+    Group(GroupFrame),
 }
 
+/// `cert.renew {csrDer}` (PROTOCOL §1.3). `csrDer` is standard base64 (with padding) of a
+/// PKCS#10 CSR for the key of the connection's certificate. Decoded and checked by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct CertRenew {
+    pub csr_der: String,
+}
+
+/// `server.keyAck {fingerprint}` (PROTOCOL §1.4). `fingerprint` is the announced next key's
+/// (`sha256:` + 43 base64url characters); checked by the daemon against the announcement.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ServerKeyAck {
+    pub fingerprint: String,
+}
+
+/// Longest `cert.renew.csrDer` text: base64 of a 4 KiB CSR.
+pub const MAX_CERT_RENEW_CSR_TEXT: usize = 4 * 1024 * 4 / 3 + 4;
+
 impl ClientCommand {
+    /// The `roomId` named in the payload of an AI room command, if the type carries one. The
+    /// daemon compares it with the envelope's (PROTOCOL §11.1).
+    pub fn payload_room_id(&self) -> Option<&str> {
+        match self {
+            ClientCommand::MessageSend(m) => m.room_id.as_deref(),
+            ClientCommand::LeaseAcquire(l) => l.room_id.as_deref(),
+            ClientCommand::LeaseRelease(l) => l.room_id.as_deref(),
+            ClientCommand::InteractionInput(i) => i.room_id.as_deref(),
+            ClientCommand::RoomReady(r) => Some(&r.room_id),
+            ClientCommand::RoomStart(r) => Some(&r.room_id),
+            ClientCommand::RoomStop(r) => Some(&r.room_id),
+            ClientCommand::MessageKey(k) => Some(&k.room_id),
+            ClientCommand::RoomResize(r) => Some(&r.room_id),
+            ClientCommand::HistoryPage(h) => Some(&h.room_id),
+            ClientCommand::HistoryClear(h) => Some(&h.room_id),
+            ClientCommand::Group(g) => g.payload.get("roomId").and_then(Value::as_str),
+            _ => None,
+        }
+    }
+
     /// Device id claimed inside the payload, if the command type carries one.
     pub fn payload_device_claim(&self) -> Option<&str> {
         match self {

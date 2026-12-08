@@ -138,7 +138,98 @@ class CredentialManager(
         if (durable && previous != null) deleteQuietly(previous.keyAlias)
     }
 
+    /**
+     * Device certificate renewal (PROTOCOL.md §1.3): replaces only the certificate of the active
+     * record, for the **same** key. The record must name [alias] and [deviceId]; the new
+     * certificate must pass [DeviceCertificate.verifyIssued] for that key and device; [caCertDer]
+     * must also have signed the certificate stored now (the Device CA that the pairing trusted,
+     * so a different CA can't slip in); and the new one must end later. The record is replaced
+     * atomically; any failure leaves it, and the certificate in use, unchanged. No key is
+     * created or deleted, and connections need not be retired: the key stays the same.
+     */
+    fun renew(
+        bridgeId: String,
+        alias: String,
+        deviceId: String,
+        certificateDer: ByteArray,
+        caCertDer: ByteArray,
+    ) = locked {
+        if (bridgeIdOf(alias) != bridgeId || !KeyAliases.isUuid(deviceId)) {
+            fail(ErrorCodes.INVALID_ARGUMENT)
+        }
+        val record = store.read(bridgeId) ?: fail(ErrorCodes.CREDENTIAL_MISSING)
+        if (record.keyAlias != alias || record.deviceId != deviceId) {
+            fail(ErrorCodes.INVALID_ARGUMENT)
+        }
+        val spki = requireHardware(alias).spki
+        val renewed =
+            DeviceCertificate.verifyIssued(certificateDer, caCertDer, spki, deviceId, clock())
+        val current = DeviceCertificate.parse(record.certificateDer)
+        try {
+            current.verify(DeviceCertificate.parse(caCertDer).publicKey)
+        } catch (e: java.security.GeneralSecurityException) {
+            fail(ErrorCodes.CERT_INVALID, e)
+        }
+        if (!renewed.notAfter.after(current.notAfter)) fail(ErrorCodes.CERT_INVALID)
+        store.write(
+            BridgeCredential(
+                record.bridgeId, record.pin, alias, deviceId, record.serviceEndpoint,
+                certificateDer, record.displayName,
+            ),
+        )
+        Unit
+    }
+
     fun get(bridgeId: String): BridgeCredential? = locked { store.read(bridgeId) }
+
+    /**
+     * The Bridge announced its next server key (PROTOCOL.md §1.4, SEC-KEY-04), signed by the key
+     * that [ServerKeyHandover.verify] checks against the **stored** pin. Kept beside the record
+     * until [until]; replaces an earlier announcement. Returns the next pin and its end.
+     */
+    fun pinNext(
+        bridgeId: String,
+        nextSpki: ByteArray,
+        currentSpki: ByteArray,
+        until: String,
+        signature: ByteArray,
+    ): NextPin = locked {
+        val record = store.read(bridgeId) ?: fail(ErrorCodes.CREDENTIAL_MISSING)
+        val untilMillis = ServerKeyHandover.untilMillis(until, clock())
+        val next = ServerKeyHandover.verify(
+            bridgeId, record.pin, currentSpki, nextSpki, until, signature,
+        )
+        NextPin(next, untilMillis).also { store.writeNext(bridgeId, it) }
+    }
+
+    /** The Bridge no longer announces a next key (it was cancelled): forget it. */
+    fun clearNext(bridgeId: String) = locked {
+        store.deleteNext(bridgeId)
+    }
+
+    /** The announced next pin, while it is still accepted. */
+    fun nextPin(bridgeId: String): NextPin? = locked { liveNext(bridgeId) }
+
+    /**
+     * A connection with the announced next pin worked (the Bridge switched keys, SEC-KEY-05):
+     * it becomes the pin. Only the stored, unexpired next pin is taken; anything else is refused
+     * and changes nothing.
+     */
+    fun promote(bridgeId: String, pin: SpkiPin) = locked {
+        val record = store.read(bridgeId) ?: fail(ErrorCodes.CREDENTIAL_MISSING)
+        val next = liveNext(bridgeId) ?: fail(ErrorCodes.PIN_MISMATCH)
+        if (!next.pin.sameAs(pin)) fail(ErrorCodes.PIN_MISMATCH)
+        store.write(
+            BridgeCredential(
+                record.bridgeId, next.pin, record.keyAlias, record.deviceId,
+                record.serviceEndpoint, record.certificateDer, record.displayName,
+            ),
+        )
+        store.deleteNext(bridgeId)
+    }
+
+    private fun liveNext(bridgeId: String): NextPin? =
+        store.readNext(bridgeId)?.takeIf { clock() < it.untilMillis }
 
     /**
      * Readable records only, in bridge id order, at most [MAX_LIST] (`credential.list`). A damaged
@@ -167,12 +258,18 @@ class CredentialManager(
         store.delete(bridgeId)
     }
 
-    /** Client identity for a connection. The alias must be active and bound to this [pin]. */
+    /**
+     * Client identity for a connection. The alias must be active and bound to this [pin], or to
+     * the announced next pin while it is accepted.
+     */
     fun identityFor(alias: String, pin: SpkiPin): DeviceIdentity = locked {
         val bridgeId = bridgeIdOf(alias)
         val record = store.read(bridgeId)
         if (record == null || record.keyAlias != alias) fail(ErrorCodes.CREDENTIAL_MISSING)
-        if (!record.pin.sameAs(pin)) fail(ErrorCodes.CREDENTIAL_PIN_CONFLICT)
+        // The announced next pin too (SEC-KEY-05): only while it is accepted.
+        if (!record.pin.sameAs(pin) && liveNext(bridgeId)?.pin?.sameAs(pin) != true) {
+            fail(ErrorCodes.CREDENTIAL_PIN_CONFLICT)
+        }
         val spki = requireHardware(alias).spki
         val cert = DeviceCertificate.parse(record.certificateDer)
         DeviceCertificate.requireUsable(cert, spki, clock())

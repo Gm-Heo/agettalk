@@ -9,7 +9,15 @@
 //!   file, whose unlocked protector the caller passes in [`StoreOptions`]; other platforms
 //!   refuse)
 //! * [`rooms`]   the SSH/DB room configuration records (schema 3)
+//! * [`backup`]  passphrase-encrypted backup files of profiles and encrypted SSH keys (L5)
 //! * [`network`] the network settings record (schema 4)
+//! * [`exec_profiles`] the execution profiles of AI CLI rooms (schema 5)
+//! * [`ai_group`] the AI talk group: participants, root folder settings, custom agent icons, and
+//!   the rules across them and the group's rooms (schema 5)
+//! * [`orchestration`] schedules (with their fire cursor), standing approvals, MCP
+//!   registrations, verified CLI versions, feature switches and the MCP port (schema 5)
+//! * [`history`] the conversation history of AI rooms: a separate `history.db` (SQLCipher, key
+//!   derived from the store's), group commits, epoch and checkpoint against rollback, retention
 //! * `seal`      per-record encryption bound to store, schema, table and row (inside SQLCipher)
 //! * `db`        schema, migrations, and the root hash that detects edited or replayed rows
 //! * `store`     data directory, crash-safe first run, start-up checks, rollback anchor
@@ -35,15 +43,21 @@ mod acl;
 // The same API as `acl`, for the store flow (docs/design/unix-bridge.md 2.2).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod acl_unix;
+pub mod ai_group;
+pub mod backup;
 mod db;
+pub mod exec_profiles;
 mod fsutil;
 mod handle;
+pub mod history;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod layout;
 pub mod network;
+pub mod orchestration;
 pub mod protect;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod record;
+pub mod retention;
 pub mod rooms;
 mod seal;
 mod store;
@@ -56,7 +70,12 @@ pub mod test_support;
 #[path = "test_support_unix.rs"]
 pub mod test_support;
 
-pub use db::{AuditEntry, AuditEvent, AuditNote, MAX_AUDIT_DETAIL, check_audit_detail};
+#[cfg(windows)]
+pub use acl::private_dir_problem;
+pub use db::{
+    AuditEntry, AuditEvent, AuditNote, MAX_AUDIT_DETAIL, ai_approval_detail, check_audit_detail,
+    check_event_detail,
+};
 pub use handle::StoreHandle;
 #[cfg(all(
     feature = "test-hooks",
@@ -70,5 +89,6 @@ pub use store::recovery::{
     ForgetError, NothingToDo, Recovery, RecoveryAction, RecoveryReport, SlotView, StoreView,
 };
 pub use store::{
-    FaultPoint, Loaded, OpenError, RevokeResult, StoreCause, StoreError, StoreOptions,
+    FaultPoint, KeyChanged, Loaded, OpenError, PendingServerKey, RevokeResult, StoreCause,
+    StoreError, StoreOptions,
 };

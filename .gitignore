@@ -36,3 +36,5 @@ key.properties
 *.mobileprovision
 *.p8
 *.cer
+target-ui/
+target-*/

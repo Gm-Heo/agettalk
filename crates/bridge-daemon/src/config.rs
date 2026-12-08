@@ -7,11 +7,10 @@ use std::time::Duration;
 use bridge_protocol::limits::MAX_NAME_BYTES;
 use bridge_protocol::text::is_valid_name;
 
-/// G4 (external exposure) gate. Connection-flood limits, rate limiting, quotas and a real
-/// external network test have NOT been completed, so external binds stay refused even if the
-/// user enabled external access. Flip only together with the G4 evidence in
-/// docs/security/SECURITY_TEST_RESULTS.md.
-pub const G4_GATE_PASSED: bool = false;
+// The former build-time G4 gate (`G4_GATE_PASSED`) is gone: the owner decided on 2026-12-08 to
+// make internet access an owner switch on the PC, off by default (`allow_external`, set only by
+// `apply_saved` from the saved settings). The owner does the real external-network test and any
+// port forwarding on the router (docs/NETWORK.md).
 
 pub const DEFAULT_SERVICE_PORT: u16 = 18443;
 pub const DEFAULT_PAIRING_PORT: u16 = 18444;
@@ -29,8 +28,11 @@ pub struct BridgeConfig {
     pub server_name: String,
     pub service_addr: SocketAddr,
     pub pairing_addr: SocketAddr,
-    /// External access switch. Must only be set through the local admin path (admin IPC is not
-    /// implemented, so the binary never sets it). Even when set, [`G4_GATE_PASSED`] blocks it.
+    /// Internet access (owner decision 2026-12-08): any address may be bound (the unspecified one
+    /// and public ones included), and both listeners accept public source addresses
+    /// ([`crate::netpolicy::Sources::Internet`]). In the program only [`apply_saved`] sets it,
+    /// from the switch that the PC owner saved through the admin channel; off by default.
+    /// Per-source limits, mTLS and the owner's pairing approval stay as they are.
     pub allow_external: bool,
     /// Same-network access (owner decision 2026-12-03): binding a private address of this PC
     /// ([`crate::netpolicy::is_lan_bindable`]) is allowed. Only [`apply_saved`] sets it, from the
@@ -57,6 +59,8 @@ pub struct BridgeConfig {
     /// How long handing one WebSocket message to the OS may take before the connection is
     /// dropped, for example because the client has stopped reading. A cut never waits for this.
     pub ws_send_timeout: Duration,
+    /// How long a TLS handshake may hold its pre-auth place. [`INTERNET_HANDSHAKE_TIMEOUT`] at
+    /// most while internet access is on ([`apply_saved`]).
     pub handshake_timeout: Duration,
     pub max_service_connections: usize,
     pub max_pairing_connections: usize,
@@ -88,7 +92,7 @@ impl Default for BridgeConfig {
             ws_send_timeout: Duration::from_secs(10),
             handshake_timeout: Duration::from_secs(10),
             max_service_connections: 64,
-            max_pairing_connections: 4,
+            max_pairing_connections: DEFAULT_PAIRING_CONNECTIONS,
             pairing_request_timeout: Duration::from_secs(10),
             service_sources: crate::netpolicy::SourceLimits::SERVICE,
             pairing_sources: crate::netpolicy::SourceLimits::PAIRING,
@@ -110,15 +114,10 @@ impl std::fmt::Debug for UnlockedKey {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
     #[error(
-        "refusing to bind {0}: non-loopback addresses require external access to be enabled \
-         explicitly on the PC (admin path)"
+        "refusing to bind {0}: this address needs same-network access (a private address of \
+         this PC) or internet access, switched on by the owner on the PC"
     )]
     ExternalNotEnabled(SocketAddr),
-    #[error(
-        "refusing to bind {0}: external access is blocked until the G4 security gate \
-         (connection limits, rate limits, quotas, external network test) has passed"
-    )]
-    G4GateNotPassed(SocketAddr),
     #[error("recheck interval must be between 1 ms and 30 s")]
     BadRecheckInterval,
     #[error("websocket idle timeout must be at least the recheck interval")]
@@ -194,8 +193,9 @@ pub fn default_key_file() -> Result<PathBuf, &'static str> {
 }
 
 /// Bind policy: loopback always allowed; a private address of this PC with same-network access
-/// on (`lan_access`); anything else needs `allow_external` AND the G4 gate. The unspecified
-/// address (`0.0.0.0`, `[::]`) is never a private address.
+/// on (`lan_access`); anything else (the unspecified address `0.0.0.0`/`[::]`, public addresses)
+/// only with internet access on (`allow_external`, the owner's saved switch). The unspecified
+/// address is never a private address.
 pub fn check_bind(
     addr: SocketAddr,
     allow_external: bool,
@@ -207,13 +207,10 @@ pub fn check_bind(
     if lan_access && crate::netpolicy::is_lan_bindable(addr.ip()) {
         return Ok(());
     }
-    if !allow_external {
-        return Err(ConfigError::ExternalNotEnabled(addr));
+    if allow_external {
+        return Ok(());
     }
-    if !G4_GATE_PASSED {
-        return Err(ConfigError::G4GateNotPassed(addr));
-    }
-    Ok(())
+    Err(ConfigError::ExternalNotEnabled(addr))
 }
 
 /// Host names that both phone URL parsers accept. Kotlin's `java.net.URI` is the stricter one:
@@ -264,6 +261,15 @@ impl BridgeConfig {
         })
     }
 
+    /// Which source addresses both listeners accept: public ones only with internet access on.
+    pub fn accepted_sources(&self) -> crate::netpolicy::Sources {
+        if self.allow_external {
+            crate::netpolicy::Sources::Internet
+        } else {
+            crate::netpolicy::Sources::Local
+        }
+    }
+
     pub(crate) fn service_endpoint(&self, port: u16) -> Result<String, ConfigError> {
         Ok(format!("wss://{}/v1/ws", self.authority(port)?))
     }
@@ -288,14 +294,60 @@ impl BridgeConfig {
             return Err(ConfigError::BadWsIdleTimeout);
         }
         use crate::netpolicy::SourceLimits;
-        if !self.service_sources.within(&SourceLimits::SERVICE)
-            || !self.pairing_sources.within(&SourceLimits::PAIRING)
+        let sources = self.accepted_sources();
+        if !self
+            .service_sources
+            .within(&SourceLimits::max_for(false, sources))
+            || !self
+                .pairing_sources
+                .within(&SourceLimits::max_for(true, sources))
         {
             return Err(ConfigError::LooseSourceLimits);
         }
         Ok(())
     }
+
+    /// Internet access is on (A3): a shorter TLS handshake ([`INTERNET_HANDSHAKE_TIMEOUT`]) and
+    /// the listener limits for it (`SourceLimits::SERVICE_INTERNET`, `PAIRING_INTERNET`,
+    /// [`INTERNET_PAIRING_CONNECTIONS`]). Limits that are tighter than the built-in local ones
+    /// (tests) only get the group share; nothing gets looser than the internet ones.
+    fn use_internet_limits(&mut self) {
+        use crate::netpolicy::SourceLimits;
+        let pick = |own: SourceLimits, local: SourceLimits, internet: SourceLimits| {
+            if own == local {
+                internet
+            } else {
+                SourceLimits {
+                    per_group_handshakes: own
+                        .per_group_handshakes
+                        .min(internet.per_group_handshakes),
+                    ..own
+                }
+            }
+        };
+        self.handshake_timeout = self.handshake_timeout.min(INTERNET_HANDSHAKE_TIMEOUT);
+        self.service_sources = pick(
+            self.service_sources,
+            SourceLimits::SERVICE,
+            SourceLimits::SERVICE_INTERNET,
+        );
+        self.pairing_sources = pick(
+            self.pairing_sources,
+            SourceLimits::PAIRING,
+            SourceLimits::PAIRING_INTERNET,
+        );
+        if self.max_pairing_connections == DEFAULT_PAIRING_CONNECTIONS {
+            self.max_pairing_connections = INTERNET_PAIRING_CONNECTIONS;
+        }
+    }
 }
+
+/// The TLS handshake time limit while internet access is on (A3): pre-auth places are freed
+/// twice as fast as on the home network ([`BridgeConfig::handshake_timeout`], 10 s by default).
+pub const INTERNET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Connections of the pairing listener at once, by default and while internet access is on (A3).
+pub const DEFAULT_PAIRING_CONNECTIONS: usize = 4;
+pub const INTERNET_PAIRING_CONNECTIONS: usize = 8;
 
 /// What the network of this run is, after [`apply_saved`]. Shown on the PC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,6 +363,9 @@ pub enum NetworkStatus {
     /// (for example after the router gave the PC another one). This PC only, until the owner
     /// picks an address again and restarts.
     AddressMissing(IpAddr),
+    /// Internet access is on: listening on every address of this PC, public sources accepted,
+    /// and the saved external host in the QR code.
+    External,
     /// The saved settings break a rule of this build. This PC only, with the default name and
     /// ports.
     Refused,
@@ -333,6 +388,12 @@ pub fn bind_fallback(base: &BridgeConfig, applied: &BridgeConfig) -> Option<Brid
     let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut c = applied.clone();
     c.lan_access = false;
+    c.allow_external = false;
+    // Internet access off again: the home-network limits of `base`.
+    c.handshake_timeout = base.handshake_timeout;
+    c.service_sources = base.service_sources;
+    c.pairing_sources = base.pairing_sources;
+    c.max_pairing_connections = base.max_pairing_connections;
     c.advertised_host = loopback.to_string();
     c.service_addr = SocketAddr::new(loopback, base.service_addr.port());
     c.pairing_addr = SocketAddr::new(loopback, base.pairing_addr.port());
@@ -347,8 +408,27 @@ pub fn server_name_ok(name: &str) -> bool {
     name.len() <= MAX_NAME_BYTES && is_valid_name(name)
 }
 
+/// Whether an external host may go into the QR code: what the phones accept as a host (a host
+/// name, an IPv4 address or an IPv6 address without brackets), and never a loopback or the
+/// unspecified address.
+pub fn external_host_ok(host: &str) -> bool {
+    if host.starts_with('[') {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast();
+    }
+    BridgeConfig {
+        advertised_host: host.to_owned(),
+        ..BridgeConfig::default()
+    }
+    .host()
+    .is_ok()
+}
+
 /// The saved settings that this build accepts: the name follows the rule for names, the ports
-/// are at least [`MIN_PORT`] and differ, and a LAN address is one that may be bound.
+/// are at least [`MIN_PORT`] and differ, a LAN address is one that may be bound, and an external
+/// host is one that the phones accept.
 pub fn saved_ok(s: &bridge_storage::network::NetworkSettings) -> bool {
     let address_ok = s.lan_address.as_deref().is_none_or(|a| {
         a.parse::<IpAddr>()
@@ -359,6 +439,7 @@ pub fn saved_ok(s: &bridge_storage::network::NetworkSettings) -> bool {
         && s.service_port >= MIN_PORT
         && s.pairing_port >= MIN_PORT
         && address_ok
+        && s.external_host.as_deref().is_none_or(external_host_ok)
 }
 
 /// The configuration of this run from `base` and the saved settings, given the PC's current
@@ -374,6 +455,7 @@ pub fn apply_saved(
     if !base.use_saved_network {
         return (c, NetworkStatus::NotUsed);
     }
+    c.allow_external = false;
     let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
     c.advertised_host = loopback.to_string();
     if !saved_ok(saved) {
@@ -383,6 +465,22 @@ pub fn apply_saved(
     }
     if let Some(name) = &saved.server_name {
         c.server_name = name.clone();
+    }
+    // Internet access (owner decision 2026-12-08): every address of this PC, so that what the
+    // router forwards arrives whatever the PC's private address is. IPv4 unless the external
+    // host is an IPv6 address (a `[::]` socket on Windows takes IPv6 only).
+    if let (true, Some(host)) = (saved.external_access, saved.external_host.as_deref()) {
+        let any = if host.parse::<Ipv6Addr>().is_ok() {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        };
+        c.allow_external = true;
+        c.use_internet_limits();
+        c.advertised_host = host.to_owned();
+        c.service_addr = SocketAddr::new(any, saved.service_port);
+        c.pairing_addr = SocketAddr::new(any, saved.pairing_port);
+        return (c, NetworkStatus::External);
     }
     let chosen = saved.lan_address.as_deref().and_then(|a| a.parse().ok());
     let (ip, status) = match chosen {
@@ -418,7 +516,145 @@ mod tests {
             lan_address: Some(addr.into()),
             service_port: 28443,
             pairing_port: 28444,
+            external_access: false,
+            external_host: None,
         }
+    }
+
+    fn internet(host: &str) -> NetworkSettings {
+        NetworkSettings {
+            external_access: true,
+            external_host: Some(host.into()),
+            ..lan("192.168.0.10")
+        }
+    }
+
+    /// Internet access (owner decision 2026-12-08): every address of this PC, public sources,
+    /// and the external host in the QR code. Off unless the owner saved it on.
+    #[test]
+    fn saved_internet_access_binds_every_address() {
+        use crate::netpolicy::Sources;
+        let ip: IpAddr = "192.168.0.10".parse().unwrap();
+        let (c, status) = apply_saved(&program(), &internet("home.example.net"), &[ip]);
+        assert_eq!(status, NetworkStatus::External);
+        assert_eq!(c.service_addr, "0.0.0.0:28443".parse().unwrap());
+        assert_eq!(c.pairing_addr, "0.0.0.0:28444".parse().unwrap());
+        assert_eq!(c.advertised_host, "home.example.net");
+        assert!(c.allow_external);
+        assert_eq!(c.accepted_sources(), Sources::Internet);
+        assert_eq!(c.validate(), Ok(()));
+        assert_eq!(
+            c.service_endpoint(28443).unwrap(),
+            "wss://home.example.net:28443/v1/ws"
+        );
+        // Works without same-network access, and with an address the PC doesn't have now.
+        let (c, status) = apply_saved(
+            &program(),
+            &NetworkSettings {
+                lan_access: false,
+                ..internet("203.0.113.5")
+            },
+            &[],
+        );
+        assert_eq!(status, NetworkStatus::External);
+        assert_eq!(c.advertised_host, "203.0.113.5");
+        // An IPv6 external host listens on IPv6.
+        let (c, _) = apply_saved(&program(), &internet("2001:db8::5"), &[ip]);
+        assert_eq!(c.service_addr, "[::]:28443".parse().unwrap());
+        assert_eq!(
+            c.pairing_endpoint(28444).unwrap(),
+            "https://[2001:db8::5]:28444"
+        );
+        // Off, with the host kept for later: same-network access as before, local sources only.
+        let off = NetworkSettings {
+            external_access: false,
+            ..internet("home.example.net")
+        };
+        let (c, status) = apply_saved(&program(), &off, &[ip]);
+        assert_eq!(status, NetworkStatus::Lan(ip));
+        assert!(!c.allow_external);
+        assert_eq!(c.accepted_sources(), Sources::Local);
+        // Hosts the phones don't accept, or that can't be reached: refused, loopback.
+        for bad in [
+            "localhost.",
+            "127.0.0.1",
+            "0.0.0.0",
+            "::1",
+            "[2001:db8::5]",
+            "my_pc",
+        ] {
+            let (c, status) = apply_saved(&program(), &internet(bad), &[ip]);
+            assert_eq!(status, NetworkStatus::Refused, "{bad}");
+            assert!(!c.allow_external && c.service_addr.ip().is_loopback());
+        }
+        // Not the program: never.
+        let (c, status) = apply_saved(
+            &BridgeConfig::default(),
+            &internet("home.example.net"),
+            &[ip],
+        );
+        assert_eq!(status, NetworkStatus::NotUsed);
+        assert!(!c.allow_external);
+        // A bind failure falls back to this PC only, with internet access off.
+        let (applied, _) = apply_saved(&program(), &internet("home.example.net"), &[ip]);
+        let f = bind_fallback(&program(), &applied).unwrap();
+        assert!(!f.allow_external && f.service_addr.ip().is_loopback());
+        assert_eq!(f.accepted_sources(), Sources::Local);
+        // ... and the home-network limits again.
+        assert_eq!(f.handshake_timeout, program().handshake_timeout);
+        assert_eq!(f.service_sources, program().service_sources);
+        assert_eq!(f.pairing_sources, program().pairing_sources);
+        assert_eq!(f.max_pairing_connections, DEFAULT_PAIRING_CONNECTIONS);
+        assert_eq!(f.validate(), Ok(()));
+    }
+
+    /// A3: internet access shortens the handshake to 5 s and uses the internet listener limits
+    /// (more pre-auth places, a /24 share); without it nothing changes and nothing looser passes.
+    #[test]
+    fn internet_access_uses_its_own_pre_auth_limits() {
+        use crate::netpolicy::SourceLimits;
+        let ip: IpAddr = "192.168.0.10".parse().unwrap();
+        let (c, _) = apply_saved(&program(), &internet("home.example.net"), &[ip]);
+        assert_eq!(c.handshake_timeout, Duration::from_secs(5));
+        assert_eq!(c.service_sources, SourceLimits::SERVICE_INTERNET);
+        assert_eq!(c.pairing_sources, SourceLimits::PAIRING_INTERNET);
+        assert_eq!(c.max_pairing_connections, INTERNET_PAIRING_CONNECTIONS);
+        assert_eq!(c.validate(), Ok(()));
+        // Same network only, or nothing saved on: as before.
+        for saved in [lan("192.168.0.10"), NetworkSettings::default()] {
+            let (c, _) = apply_saved(&program(), &saved, &[ip]);
+            assert_eq!(c.handshake_timeout, Duration::from_secs(10));
+            assert_eq!(c.service_sources, SourceLimits::SERVICE);
+            assert_eq!(c.pairing_sources, SourceLimits::PAIRING);
+            assert_eq!(c.max_pairing_connections, DEFAULT_PAIRING_CONNECTIONS);
+        }
+        // The internet limits without internet access are too loose.
+        let loose = BridgeConfig {
+            service_sources: SourceLimits::SERVICE_INTERNET,
+            ..BridgeConfig::default()
+        };
+        assert_eq!(loose.validate(), Err(ConfigError::LooseSourceLimits));
+        let loose = BridgeConfig {
+            pairing_sources: SourceLimits::PAIRING_INTERNET,
+            ..BridgeConfig::default()
+        };
+        assert_eq!(loose.validate(), Err(ConfigError::LooseSourceLimits));
+        // Tighter limits (tests) stay tight, with the group share added; a shorter handshake
+        // stays shorter.
+        let tight = SourceLimits {
+            handshakes: 2,
+            per_group_handshakes: 2,
+            ..SourceLimits::SERVICE
+        };
+        let base = BridgeConfig {
+            service_sources: tight,
+            handshake_timeout: Duration::from_secs(1),
+            ..program()
+        };
+        let (c, _) = apply_saved(&base, &internet("home.example.net"), &[ip]);
+        assert_eq!(c.service_sources, tight);
+        assert_eq!(c.handshake_timeout, Duration::from_secs(1));
+        assert_eq!(c.validate(), Ok(()));
     }
 
     /// Same-network access binds the chosen private address of this PC, and nothing wider.
@@ -553,8 +789,8 @@ mod tests {
         assert_eq!(loose.validate(), Err(ConfigError::LooseSourceLimits));
     }
 
-    /// Same-network access never opens a public or unspecified address, and the G4 gate still
-    /// refuses everything else.
+    /// Same-network access never opens a public or unspecified address; only internet access
+    /// does.
     #[test]
     fn lan_access_only_allows_private_addresses() {
         for a in [
@@ -583,11 +819,7 @@ mod tests {
                 Err(ConfigError::ExternalNotEnabled(addr)),
                 "{a}"
             );
-            assert_eq!(
-                check_bind(addr, true, true),
-                Err(ConfigError::G4GateNotPassed(addr)),
-                "{a}"
-            );
+            assert_eq!(check_bind(addr, true, false), Ok(()), "{a}");
         }
     }
 
@@ -706,7 +938,8 @@ mod tests {
         }
     }
 
-    /// SEC-NET-01: non-loopback binds refused by default and while G4 is not passed.
+    /// SEC-NET-01: non-loopback binds refused by default; the unspecified and public addresses
+    /// only with the owner's internet-access switch on (owner decision 2026-12-08).
     #[test]
     fn sec_net_01_non_loopback_bind_refused() {
         for a in [
@@ -720,11 +953,20 @@ mod tests {
                 check_bind(addr, false, false),
                 Err(ConfigError::ExternalNotEnabled(addr))
             );
-            assert_eq!(
-                check_bind(addr, true, false),
-                Err(ConfigError::G4GateNotPassed(addr))
-            );
+            assert_eq!(check_bind(addr, true, false), Ok(()));
         }
+        // The default configuration has the switch off, and the saved settings default to off.
+        assert!(!BridgeConfig::default().allow_external);
+        let (c, _) = apply_saved(&program(), &NetworkSettings::default(), &[]);
+        assert!(!c.allow_external);
+        let wide = BridgeConfig {
+            service_addr: "0.0.0.0:18443".parse().unwrap(),
+            ..BridgeConfig::default()
+        };
+        assert_eq!(
+            wide.validate(),
+            Err(ConfigError::ExternalNotEnabled(wide.service_addr))
+        );
         for a in ["127.0.0.1:18443", "[::1]:18443", "127.0.0.2:0"] {
             assert!(check_bind(a.parse().unwrap(), false, false).is_ok());
         }

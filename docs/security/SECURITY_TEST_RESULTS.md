@@ -202,3 +202,98 @@ macOS·Linux 개발(S0–S11)과 검토 수정을 모두 커밋한 뒤 한 번 �
 - Linux는 Docker 컨테이너에서만 시험했다. systemd로 실제 실행, 재부팅, 실제 PC, 휴대폰 페어링, ARM Linux는 미검증이다(`docs/LINUX-ko.md` 확인 목록).
 - 전원 차단 시험, 실제 SSH·DB 서버, iOS 컴파일, 실기기, 서명·배포는 하지 않았다.
 - `SKIPPED`와 `ignored`는 통과가 아니다.
+
+## AI CLI 방 (S6–S12), 실행일 2026-12-08, HEAD 9cf3959
+
+Windows 11에서 별도 target(`target-s12`)으로 전체 시험을 **정확히 1회**(`--no-fail-fast`) 실행한 확정 결과다. 실제 Bridge와 GUI는 직접 실행하지 않았고, 시험 하니스가 띄우는 것만 있었다. **Linux 결과는 아래 표에 추가 예정**이다(별도 에이전트가 같은 HEAD로 실행 중이며 이 절에서는 비워 둔다).
+
+### 이전 실행(2026-12-07, HEAD 1efadbf)의 이력
+
+이전 실행에서는 4건이 실패했고, 그 뒤 제품 코드는 바꾸지 않고 시험 쪽만 고쳤다(커밋 9cf3959). 당시 실패와 원인은 다음과 같다.
+
+1. `bridge::tests::a_newer_record_while_running_stops_all_saving` — 정리 단계에서 시험용 폴더가 "다른 프로세스가 사용 중"(os error 32)으로 남아 `unwrap_err()`가 `Ok`를 받음.
+2. `exit_tests::nothing_else_ends_the_process` — 소스 검사 시험의 허용 목록이 새 AI 방 시험 코드의 `exit` 메서드 정의를 몰랐음.
+3. `sec_proto_ws_validation_and_dedupe` — AI 방 기능 이후 `message.send`의 오류 코드가 바뀌었는데 시험 기대가 갱신되지 않음.
+4. `no_fixture_uses_the_temp_directory_or_the_old_default` — 소스 검사 시험이 `launch.rs`의 `temp_dir()` 사용에 걸림.
+
+같은 커밋에서 폴더 라벨 검토 지적(expectedDigest, 중복, 롤백 기록 설명)도 반영했고, 롤백 기록 칸은 선택 사항임을 설명에 적었다. 이번 확정 실행에서는 위 4건이 모두 통과했다.
+
+### 명령과 결과
+
+| 항목 | 명령 | 결과 |
+|---|---|---|
+| 픽스처 빌드 | `cargo build -p bridge-pty --bin agettalk-pty-fixture` | 성공 |
+| Windows Rust 전체 시험 | `cargo test --workspace --locked --offline --no-fail-fast -j 4` (1회, 로그 `.work/tmp/s12-final-win.log`) | **2010 passed / 0 failed / 13 ignored** (doc 시험 포함) |
+| clippy | `cargo clippy --workspace --all-targets --locked --offline -j 4 -- -D warnings` | 통과 |
+| 형식 | `cargo fmt --check` | 통과 |
+| 의존성 취약점 | `cargo audit --no-fetch` | 취약점 0건, 허용된 경고 5건(unmaintained 4: chrono, zbus_names, zvariant, zvariant_derive / yanked 1: pin-project-lite). PC에 받아 둔 정보(1596건) 기준 |
+| 릴리스 확인 | `cargo check --release -p bridge-daemon` | 통과 |
+| 출시 의존성 | `cargo tree -p bridge-daemon -e normal,build,features` | `test-hooks`가 한 건도 나타나지 않음(0건) |
+| Flutter | `flutter analyze` / `flutter test` (전체 1회) | No issues / **586 passed**, 실패 0 |
+| Android 단위 시험 | `./gradlew --offline --no-daemon :app:testDebugUnitTest` | BUILD SUCCESSFUL. 단, 이번 호출에서 `:app:testDebugUnitTest`는 **UP-TO-DATE**(입력이 같아 다시 실행하지 않음)였고, 보고된 결과는 직전 실행(2026-12-07 23:44)의 XML이다: 13개 묶음 161 tests / 0 failures / 0 errors / 12 skipped(`BridgeInteropTest`) |
+| Linux | 아래 표에 추가 예정 | |
+
+### 크레이트별 집계 (passed / failed / ignored, doc 시험 포함)
+
+| 크레이트 | passed | failed | ignored |
+|---|---|---|---|
+| admin-view | 88 | 0 | 0 |
+| agettalk-desktop | 62 | 0 | 0 |
+| bridge-admin (lib 227, alloc 16, frames 31, locked_versions 3, protocol 136, doc 96) | 509 | 0 | 6 |
+| bridge-admin-cli (lib 19, pipe 1) | 20 | 0 | 0 |
+| bridge-daemon (lib 400, bin 50, log_filter 2, recover_cli 2, rooms_live 10, security 61, doc 11) | 536 | 0 | 1 |
+| bridge-os (lib 5, exe_identity 12) | 17 | 0 | 0 |
+| bridge-protocol | 29 | 0 | 0 |
+| bridge-pty (lib 61, pty_session 16) | 77 | 0 | 0 |
+| bridge-remote | 118 | 0 | 1 |
+| bridge-rooms | 154 | 0 | 0 |
+| bridge-security (lib 99, doc 5) | 104 | 0 | 1 |
+| bridge-storage | 296 | 0 | 4 |
+| **합계** | **2010** | **0** | **13** |
+
+`ignored` 13개는 통과로 세지 않는다. 이전 기록과 같은 시험들이다.
+
+### 실패한 시험
+
+없음. 이번 실행에서 실패한 시험은 없었고, 실패 시험의 단독 재실행도 하지 않았다.
+
+### 이번에 검증하지 않은 것
+
+- **Linux는 이 절에서 비워 둔다.** 같은 HEAD의 Linux 결과는 아래 표에 추가 예정이다.
+- **macOS와 Swift는 실행하지 않았다.**
+- iPhone, Duo 등 실기기는 시험하지 않았다.
+- 실제 외부망(인터넷)을 통한 접속(C6/G4)은 실행하지 않았다.
+- Windows 설치 파일은 다시 만들지 않았다.
+- Android `BridgeInteropTest` 12개는 실제 Bridge 실행 파일 경로를 주어야 켜지는 선택 시험이라 **건너뛰었다**(통과 아님).
+- Android 단위 시험은 이번 호출에서 다시 실행되지 않고 직전 결과가 재사용되었다(위 표 참고). Android 소스는 직전 실행 이후 바뀌지 않았으나 이번에 새로 실행한 것은 아니다.
+- `SKIPPED`와 `ignored`는 통과가 아니다.
+
+## AI 그룹 채팅 · 위임(MCP) · 예약 (S13+), 실행일 2026-12-09, 브랜치 `feature/ai-cli-rooms` (미커밋 작업 트리)
+
+환경: Windows 11, Rust 1.100.1, Flutter/Dart 3.13.7, Gradle 9.3.1. **실제 CLI·실기기·Mac·iOS·외부 네트워크는 실행하지 않았다.** 위임, MCP 서버, 예약, 상시 승인은 빌드 게이트가 모두 꺼져 있다.
+
+| 항목 | 명령 | 결과 |
+|---|---|---|
+| 형식·lint | `cargo fmt --all`, `cargo clippy --workspace --all-targets -j 1 -- -D warnings` | 통과 (exit 0) |
+| Rust 전체 | `cargo test --workspace --no-fail-fast -j 1` | **2838 passed / 0 failed / 13 ignored** (재검토 수정 후) |
+| Flutter | `flutter analyze` / `flutter test -j 1` | 이상 없음 / **930 passed, 3 skipped, 0 failed** (재검토 수정 후; 실패 1건은 오류 코드 허용 변경에 맞춰 시험을 고쳐 통과) |
+| Android JVM | `gradlew --offline :app:testDebugUnitTest` | BUILD SUCCESSFUL (재검토 수정 후, 새 승인 3종 거부 시험 포함) |
+| 의존성 취약점 | `cargo audit --no-fetch` (2026-12-03 DB) | 취약점 0건, 경고 5건(관리 중단 4, 철회 1). 새 의존성(jiff, jiff-tzdb, toml_edit, toml_writer)은 지적 없음. DB가 6일 지난 것 |
+
+### 독립 보안 검토(읽기 전용 3건)와 수정
+- 위임·MCP·승인: 토큰 없이 접근, 에이전트 출력의 명령화, 서명 재사용 경로는 찾지 못함. 수정한 것: 작업별 완료 코드, 전달 불명·취소 시 채널 정지 후 잠금 해제, MCP 처리 분리 실행, 위임 한도 직렬화, 긴급 잠금의 전체 토큰 폐기, 토큰 유출 필터·출력 마스크, 쓰기 지시문 길이 제한과 서명 텍스트 v2, 대기 기한, 상위 작업 종료 재확인.
+- 루트 폴더·CLI 등록: 경로 탈출·argv 주입은 찾지 못함. 수정한 것: 등록 쓰기 분리 실행과 직전 재확인, 임시 파일 먼저 쓰고 CAS·이름 변경, 프로젝트 폴더 정체 전달, 민감 폴더(`ai_cli_config`), 틀린 `@`/`#` 단어 거부, 예약 핸들, 버전 감지 강화 등.
+- 휴대폰 서명·카드: 게이트 우회 불가 확인. 수정한 것: 숨은 문자 경고·서명 버튼 잠금, 대조의 fail-closed와 서명 직전 재대조, 새 열거 값 허용, 잠금 시 정리, 대기 중 카드 보호.
+- 시험이 처음 드러낸 실제 결함: MCP 설정 JSON 검증이 항상 실패, 위임 큐 FIFO 순서, MCP `get_messages` 본문 경로, 휴대폰 turn/typing 처리.
+
+### 미해결 / 켜기 전 결정 (게이트 켜기 전 필수)
+- `ro`(읽기 전용)는 샌드박스가 아니라 권고. 상시 승인과 위임 게이트는 결정 전까지 꺼 둔다.
+- 휴대폰이 예약 정책(겹침·재시도 등)과 정의 해시를 직접 검증하지 못함(카드에는 해시만 표시). tzdb 재승인 경로의 일정 ID 불일치.
+- `ai.approve` 서명이 선택한 옵션을 묶지 않음. approve-v1 새 3종 벡터와 네이티브 서명은 미작성(게이트 꺼짐).
+- `waiting_child` 상위 작업 만료 시 하위 작업이 계속 실행됨. 출력 마스크는 자기 채널 토큰만, 읽기 경계에서 앞 7바이트까지 보일 수 있음.
+- 미검증: 실제 CLI(한도 문구, MCP 연결, 모델 목록), 실기기, Mac/iOS/Linux 실행, Windows `subst`·파일 ID 실동작, 외부 네트워크(포트 포워딩), 서명·배포.
+
+### 2차 재검토 (2026-12-09, 수정 코드 독립 검토) 결과와 수정
+- 확인된 문제: 중지한 채널의 프로젝트 잠금이 프로세스 종료 전에 풀림, `dispatching` 고착과 전달 불명 경합, 취소가 하위 작업이 남아도 성공 보고, 거부된 `final` 메시지가 기록에 남음, 정리가 폴더 보유 상태까지 삭제, 팬아웃 정리 오보, 토큰 발급 경합, 백업 정리가 다른 에이전트 백업 삭제.
+- 모두 수정하고 시험 추가. 후속 전체 시험(위 표)에서 통과.
+- 남은 한계: ConPTY 재그리기가 토큰을 두 번의 읽기에 걸쳐 쪼개면 출력 마스크가 놓칠 수 있음(Windows 실행 확인 필요: 좁은 터미널에서 `env | findstr AGETTALK`). 고착된 채널의 잠금을 풀 소유자 명령 없음. `textEquals` 감시 조건 미구현(채널 출력을 읽지 않는 규칙과 충돌, 결정 필요). 실행 중 상위 작업 종료 시 읽기 전용 하위 작업은 자기 만료까지 진행. Swift 새 시험은 Mac에서 미실행.

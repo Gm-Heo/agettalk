@@ -1,0 +1,632 @@
+// AI Talk 단체방 프로토콜 (PROTOCOL.md §12): 엄격 파서와 명령 빌더.
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:agettalk/dev/dev_fake_ai.dart' show aiStatePayload;
+import 'package:agettalk/dev/server_frames.dart';
+import 'package:agettalk/protocol/protocol.dart';
+import 'package:crypto/crypto.dart' show sha256;
+import 'package:flutter_test/flutter_test.dart';
+
+import '../support/fake_bridge.dart' show fbBridgeId, fbDeviceId;
+import '../support/talk_frames.dart';
+import 'fixtures.dart' show throwsProto;
+
+const invalid = ProtocolErrorCodes.invalid;
+const tooLarge = ProtocolErrorCodes.tooLarge;
+
+TalkPayload talk(String type, Map<String, Object?> payload, {String? roomId, int? seq}) {
+  final ev = IncomingEvent.parse(serverFrame(type, payload, roomId: roomId, sequence: seq));
+  if (ev is! TalkServerEvent) throw StateError('not a talk event: $ev');
+  return ev.payload;
+}
+
+Uint8List png([int extra = 16]) => Uint8List.fromList([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+  ...List<int>.filled(extra, 7),
+]);
+
+Map<String, Object?> without(Map<String, Object?> m, String key) => {...m}..remove(key);
+
+void main() {
+  group('group room.state', () {
+    test('parses kind ai_group', () {
+      final s = talk('room.state', groupState()) as TalkGroupState;
+      expect(s.roomId, talkGroup);
+      expect(s.name, 'AI Talk');
+      expect(s.emergency, isFalse);
+    });
+
+    test('AI room.state (kind ai) is not a talk frame', () {
+      final ev = IncomingEvent.parse(
+        serverFrame(
+          'room.state',
+          aiStatePayload(
+            roomId: 'room-ai-1',
+            name: 'AI',
+            phase: 'active',
+            generation: 1,
+            sessionId: 's',
+          ),
+        ),
+      );
+      expect(ev, isA<AiServerEvent>());
+    });
+
+    test('rejects unknown field, null, missing v', () {
+      expect(() => talk('room.state', {...groupState(), 'extra': 1}), throwsProto(invalid));
+      expect(() => talk('room.state', {...groupState(), 'name': null}), throwsProto(invalid));
+      expect(() => talk('room.state', without(groupState(), 'v')), throwsProto(invalid));
+    });
+
+    test('room.list.result splits ai_group into aiGroups', () {
+      final ev = IncomingEvent.parse(
+        serverFrame('room.list.result', {
+          'rooms': [groupState()],
+        }),
+      );
+      expect(ev, isA<RoomListResultEvent>());
+      final r = (ev as RoomListResultEvent).result;
+      expect(r.aiGroups.single.roomId, talkGroup);
+      expect(r.aiRooms, isEmpty);
+    });
+  });
+
+  group('participant.state', () {
+    test('parses all fields', () {
+      final p = talk(
+        'participant.state',
+        participant(
+          state: 'limited?',
+          excerpt: 'usage limit',
+          project: 'app',
+          iconId: 'a' * 64,
+          iconRev: 3,
+        ),
+      ) as TalkParticipantState;
+      expect(p.state, TalkAgentState.limited);
+      expect(p.state.estimated, isTrue);
+      expect(p.excerpt, 'usage limit');
+      expect(p.project, 'app');
+      expect(p.iconRev, 3);
+      expect(p.laneId, laneClaude);
+    });
+
+    test('unknown but well-formed state / adapterKind / reason map to unknown (no close)', () {
+      final s =
+          talk(
+                'participant.state',
+                participant(state: 'thinking', adapterKind: 'llama', reason: 'warming_up'),
+              )
+              as TalkParticipantState;
+      expect(s.state, TalkAgentState.unknown);
+      expect(s.rawState, 'thinking');
+      expect(s.adapterKind, TalkAdapterKind.unknown);
+      expect(s.reason, 'warming_up');
+      // 모르는 추정 상태(`?`)는 excerpt 를 가질 수 있다.
+      final e =
+          talk('participant.state', participant(state: 'busy?', excerpt: 'x')) as TalkParticipantState;
+      expect(e.state, TalkAgentState.unknown);
+      expect(e.excerpt, 'x');
+      final known = talk('participant.state', participant(state: 'idle')) as TalkParticipantState;
+      expect(known.rawState, 'idle');
+    });
+
+    test('malformed state / adapterKind / reason and bad handles are rejected', () {
+      for (final bad in [
+        participant(state: 'Thinking'),
+        participant(state: 'a b'),
+        participant(state: ''),
+        participant(adapterKind: 'Llama!'),
+        participant(reason: 'Bad Reason'),
+        participant(handle: 'Claude'),
+        participant(handle: 'a b'),
+      ]) {
+        expect(() => talk('participant.state', bad), throwsProto(invalid), reason: '$bad');
+      }
+    });
+
+    test('a reserved handle is shown as "no handle" (no close, not routable)', () {
+      for (final h in ['all', 'owner', 'schedule', 'system', 'bridge']) {
+        final s = talk('participant.state', participant(handle: h)) as TalkParticipantState;
+        expect(s.handle, isNull, reason: h);
+        expect(s.name, 'Claude', reason: 'the agent itself is still displayable');
+      }
+    });
+
+    test('excerpt only with an estimated state', () {
+      expect(
+        () => talk('participant.state', participant(state: 'idle', excerpt: 'x')),
+        throwsProto(invalid),
+      );
+    });
+
+    test('excerpt is at most 200 bytes', () {
+      expect(
+        () => talk('participant.state', participant(state: 'limited?', excerpt: 'x' * 201)),
+        throwsProto(tooLarge),
+      );
+    });
+
+    test('waitingFor only with reason waiting_for; waiting_for without waitingFor is tolerated', () {
+      final bare = talk('participant.state', participant(reason: 'waiting_for'))
+          as TalkParticipantState;
+      expect(bare.reason, 'waiting_for');
+      expect(bare.waitingFor, isNull);
+      expect(
+        () => talk('participant.state', participant(waitingFor: agentCodex)),
+        throwsProto(invalid),
+      );
+      final ok = talk(
+        'participant.state',
+        participant(reason: 'waiting_for', waitingFor: agentCodex),
+      ) as TalkParticipantState;
+      expect(ok.waitingFor, agentCodex);
+    });
+
+    test('handle null (no @name yet) and a deleted profile (no handle/name/adapterKind)', () {
+      final noHandle = talk(
+        'participant.state',
+        {...participant(state: 'installed', laneId: null), 'handle': null},
+      ) as TalkParticipantState;
+      expect(noHandle.handle, isNull);
+      expect(noHandle.name, 'Claude');
+      final gone = talk('participant.state', {
+        'v': 1,
+        'roomId': talkGroup,
+        'agentId': agentClaude,
+        'state': 'error',
+        'since': '2026-12-08T00:00:00.000Z',
+      }) as TalkParticipantState;
+      expect(gone.handle, isNull);
+      expect(gone.name, isNull);
+      expect(gone.adapterKind, TalkAdapterKind.generic);
+      // 다른 필드의 null 은 여전히 거부한다.
+      expect(
+        () => talk('participant.state', {...participant(), 'name': null}),
+        throwsProto(invalid),
+      );
+    });
+
+    test('iconId must be lowercase sha256 hex', () {
+      expect(() => talk('participant.state', participant(iconId: 'A' * 64)), throwsProto(invalid));
+    });
+  });
+
+  group('group message.user', () {
+    test('routing is decoded; text xor redacted', () {
+      final u = talk('message.user', groupUser(), seq: 5) as TalkUserMessage;
+      expect(u.targets, [agentClaude]);
+      expect(u.tokens, ['@claude']);
+      expect(u.text, '@claude hi');
+      final s = talk('message.user', groupUser(text: null)) as TalkUserMessage;
+      expect(s.redacted, isTrue);
+      expect(
+        () => talk('message.user', {...groupUser(), 'redacted': true}),
+        throwsProto(invalid),
+      );
+    });
+
+    test('empty or duplicate targets are rejected', () {
+      expect(() => talk('message.user', groupUser(targets: const [])), throwsProto(invalid));
+      expect(
+        () => talk('message.user', groupUser(targets: const [agentClaude, agentClaude])),
+        throwsProto(invalid),
+      );
+    });
+
+    test('more than 8 targets is rejected', () {
+      expect(
+        () => talk('message.user', groupUser(targets: [for (var i = 0; i < 9; i++) 'a$i'])),
+        throwsA(isA<ProtocolException>()),
+      );
+    });
+
+    test('a token that is not @/# is rejected', () {
+      expect(() => talk('message.user', groupUser(tokens: const ['claude'])), throwsProto(invalid));
+    });
+  });
+
+  group('group message.delivery', () {
+    test('parses and checks reason only with failed', () {
+      final d = talk('message.delivery', groupDelivery(state: 'queued')) as TalkDelivery;
+      expect(d.state, AiMessageState.queued);
+      expect(
+        () => talk('message.delivery', groupDelivery(state: 'sent', reason: 'exited')),
+        throwsProto(invalid),
+      );
+      expect(() => talk('message.delivery', groupDelivery(state: 'accepted')), throwsProto(invalid));
+    });
+
+    test('an unknown (future) delivery state is "delivery unknown", never a close', () {
+      final d = talk('message.delivery', groupDelivery(state: 'bounced')) as TalkDelivery;
+      expect(d.state, AiMessageState.deliveryUnknown);
+      final r =
+          talk('message.delivery', groupDelivery(state: 'bounced', reason: 'exited')) as TalkDelivery;
+      expect(r.reason, isNull, reason: 'a reason is only kept with failed');
+      expect(() => talk('message.delivery', groupDelivery(state: 'Bounced!')), throwsProto(invalid));
+    });
+
+    test('every daemon delivery reason is accepted as itself', () {
+      const daemon = [
+        'not_running',
+        'busy',
+        'lease',
+        'input_locked',
+        'emergency_locked',
+        'revoked',
+        'too_large',
+        'root_changed',
+        'invalid',
+        'perm',
+        // §11 이유
+        'exited',
+        'emergency',
+        'input_blocked',
+        'lease_lost',
+        'history_unavailable',
+        'stale',
+      ];
+      expect(talkDeliveryReasons, containsAll(daemon));
+      for (final r in talkDeliveryReasons) {
+        final d = talk('message.delivery', groupDelivery(state: 'failed', reason: r)) as TalkDelivery;
+        expect(d.reason, r);
+      }
+    });
+
+    test('an unknown (future) delivery reason keeps the event as a generic failure', () {
+      final d = talk('message.delivery', groupDelivery(state: 'failed', reason: 'brand_new'))
+          as TalkDelivery;
+      expect(d.state, AiMessageState.failed);
+      expect(d.reason, talkDeliveryReasonOther);
+      // 형식은 여전히 엄격하다.
+      expect(
+        () => talk('message.delivery', groupDelivery(state: 'failed', reason: 'Bad Reason!')),
+        throwsProto(invalid),
+      );
+      expect(
+        () => talk('message.delivery', groupDelivery(state: 'sent', reason: 'brand_new')),
+        throwsProto(invalid),
+      );
+    });
+  });
+
+  group('lane events', () {
+    test('output: wrapper stripped, inner decoded strictly', () {
+      final e = talk('message.output', laneOutput('m1', 'hello', turn: 'gm-1'), roomId: laneClaude)
+          as TalkLaneEvent;
+      expect(e.groupId, talkGroup);
+      expect(e.agentId, agentClaude);
+      expect(e.laneId, laneClaude);
+      expect(e.turn?.groupMessageId, 'gm-1');
+      expect((e.inner as AiMessageOutput).text, 'hello');
+    });
+
+    test('unknown inner field is still rejected', () {
+      expect(
+        () => talk('message.output', {...laneOutput('m1', 'x'), 'laneSecret': 1}),
+        throwsProto(invalid),
+      );
+    });
+
+    test('turn.laneId must be this lane', () {
+      final p = laneOutput('m1', 'x', turn: 'gm-1');
+      p['turn'] = {'groupMessageId': 'gm-1', 'laneId': 'lane-other'};
+      expect(() => talk('message.output', p), throwsProto(invalid));
+    });
+
+    test('envelope roomId must equal the lane', () {
+      expect(
+        () => talk('message.output', laneOutput('m1', 'x'), roomId: talkGroup),
+        throwsProto(invalid),
+      );
+    });
+
+    test('lane room.state and interaction.detected decode as §11 payloads', () {
+      expect((talk('room.state', laneState()) as TalkLaneEvent).inner, isA<AiRoomState>());
+      expect(
+        (talk('interaction.detected', laneDetected()) as TalkLaneEvent).inner,
+        isA<AiInteractionDetected>(),
+      );
+    });
+  });
+
+  group('message.route_error', () {
+    test('parses kind, token and choices', () {
+      final e = talk('message.route_error', routeError()) as TalkRouteErrorEvent;
+      expect(e.kind, TalkRouteErrorKind.unknown);
+      expect(e.token, '@claud');
+      expect(e.choices, ['claude', 'codex']);
+    });
+
+    test('multiple_projects and empty_body come with token ""', () {
+      for (final (kind, want) in const [
+        ('multiple_projects', TalkRouteErrorKind.multipleProjects),
+        ('empty_body', TalkRouteErrorKind.emptyBody),
+        ('no_targets', TalkRouteErrorKind.noTargets),
+      ]) {
+        final e = talk(
+          'message.route_error',
+          routeError(kind: kind, token: '', choices: const []),
+        ) as TalkRouteErrorEvent;
+        expect(e.kind, want);
+        expect(e.token, '');
+        expect(e.choices, isEmpty);
+      }
+    });
+
+    test('unknown but well-formed kind is "other"; malformed kind and bad choices are rejected', () {
+      final e = talk('message.route_error', routeError(kind: 'nope')) as TalkRouteErrorEvent;
+      expect(e.kind, TalkRouteErrorKind.other);
+      expect(() => talk('message.route_error', routeError(kind: 'No Pe')), throwsProto(invalid));
+      expect(
+        () => talk('message.route_error', routeError(choices: const ['a b\u0000'])),
+        throwsProto(invalid),
+      );
+    });
+  });
+
+  group('agent.icon.result', () {
+    Map<String, Object?> icon(Uint8List bytes, {String? id}) => {
+      'v': 1,
+      'roomId': talkGroup,
+      'agentId': agentClaude,
+      'iconId': id ?? sha256.convert(bytes).toString(),
+      'mime': 'image/png',
+      'data': base64.encode(bytes),
+    };
+
+    test('accepts a PNG whose sha256 matches', () {
+      final b = png();
+      final r = talk('agent.icon.result', icon(b)) as TalkIconResult;
+      expect(r.bytes, b);
+    });
+
+    test('rejects sha256 mismatch, non-PNG, and too large', () {
+      expect(() => talk('agent.icon.result', icon(png(), id: 'b' * 64)), throwsProto(invalid));
+      final notPng = Uint8List.fromList(List.filled(32, 1));
+      expect(() => talk('agent.icon.result', icon(notPng)), throwsProto(invalid));
+      expect(
+        () => talk('agent.icon.result', icon(png(TalkLimits.maxIconBytes))),
+        throwsProto(tooLarge),
+      );
+      expect(
+        () => talk('agent.icon.result', {...icon(png()), 'mime': 'image/svg+xml'}),
+        throwsProto(invalid),
+      );
+    });
+  });
+
+  group('commands', () {
+    Map<String, Object?> body(Envelope e) =>
+        (jsonDecode(e.encode()) as Map<String, Object?>)['payload']! as Map<String, Object?>;
+
+    test('send carries the raw text only', () {
+      final e = TalkCommands.send(talkGroup, '@claude hi');
+      expect(e.type, 'message.send');
+      expect(body(e), {'roomId': talkGroup, 'text': '@claude hi'});
+    });
+
+    test('key names the agent, never a lane', () {
+      final e = TalkCommands.key(talkGroup, agentClaude, AiKey.enter, project: 'app');
+      expect(body(e), {'roomId': talkGroup, 'agentId': agentClaude, 'project': 'app', 'key': 'enter'});
+    });
+
+    test('limited until must be in the future and within 30 days', () {
+      final now = DateTime.utc(2026, 12, 7);
+      expect(
+        body(TalkCommands.limited(talkGroup, agentClaude, on: true, now: now)),
+        {'roomId': talkGroup, 'agentId': agentClaude, 'on': true},
+      );
+      expect(
+        () => TalkCommands.limited(
+          talkGroup,
+          agentClaude,
+          on: true,
+          until: now.subtract(const Duration(minutes: 1)),
+          now: now,
+        ),
+        throwsProto(invalid),
+      );
+      expect(
+        () => TalkCommands.limited(
+          talkGroup,
+          agentClaude,
+          on: true,
+          until: now.add(const Duration(days: 31)),
+          now: now,
+        ),
+        throwsProto(invalid),
+      );
+      expect(
+        () => TalkCommands.limited(
+          talkGroup,
+          agentClaude,
+          on: false,
+          until: now.add(const Duration(hours: 1)),
+          now: now,
+        ),
+        throwsProto(invalid),
+      );
+    });
+
+    test('agent.icon requires a sha256 iconId', () {
+      expect(() => TalkCommands.agentIcon(talkGroup, agentClaude, 'x'), throwsProto(invalid));
+    });
+
+    test('all talk command types are client-to-server types', () {
+      for (final t in const [
+        'group.create',
+        'group.invite',
+        'group.remove',
+        'participant.start',
+        'participant.stop',
+        'participant.limited',
+        'participant.next',
+        'ai.projects.list',
+        'agent.icon',
+      ]) {
+        expect(MessageTypes.clientToServer, contains(t));
+      }
+    });
+
+    test('participant.next names the group, the agent and the project (no lane)', () {
+      final e = TalkCommands.next(talkGroup, agentCodex, project: 'app');
+      expect(e.type, 'participant.next');
+      expect(body(e), {'roomId': talkGroup, 'agentId': agentCodex, 'project': 'app'});
+      expect(body(TalkCommands.next(talkGroup, agentCodex)), {
+        'roomId': talkGroup,
+        'agentId': agentCodex,
+      });
+    });
+  });
+
+  group('iconPreset', () {
+    test('the preset id list is exactly the 24 PC ids', () {
+      expect(talkPresetIconIds, [
+        'preset:claude',
+        'preset:codex',
+        'preset:gemini',
+        'preset:generic',
+        for (var i = 1; i <= 20; i++) 'preset:$i',
+      ]);
+    });
+
+    test('known preset is kept; unknown but well-formed falls back (null); bad form is rejected', () {
+      final known = talk('participant.state', {...participant(), 'iconPreset': 'preset:7'})
+          as TalkParticipantState;
+      expect(known.iconPreset, 'preset:7');
+      final unknown = talk('participant.state', {...participant(), 'iconPreset': 'preset:99'})
+          as TalkParticipantState;
+      expect(unknown.iconPreset, isNull);
+      for (final bad in ['7', 'preset:', 'preset:Robot', 'icon:7', 'preset:a b']) {
+        expect(
+          () => talk('participant.state', {...participant(), 'iconPreset': bad}),
+          throwsProto(invalid),
+          reason: bad,
+        );
+      }
+    });
+  });
+
+  group('group history (shape kept in ai_talk_history.dart)', () {
+    Map<String, Object?> wire(int seq, String type, Map<String, Object?> payload) => {
+      'seq': seq,
+      'type': type,
+      'timestamp': '2026-12-07T00:00:00Z',
+      'payload': payload,
+    };
+
+    test('request: history.page{roomId, beforeSeq?, limit<=50}', () {
+      final e = TalkCommands.historyPage(talkGroup, beforeSeq: 12, limit: 20);
+      final m = jsonDecode(e.encode()) as Map<String, Object?>;
+      expect(m['type'], 'history.page');
+      expect(m['payload'], {'roomId': talkGroup, 'beforeSeq': 12, 'limit': 20});
+      expect(
+        (jsonDecode(TalkCommands.historyPage(talkGroup).encode()) as Map)['payload'],
+        {'roomId': talkGroup, 'limit': 50},
+      );
+      expect(() => TalkCommands.historyPage(talkGroup, limit: 51), throwsProto(invalid));
+      expect(() => TalkCommands.historyPage(talkGroup, beforeSeq: 0), throwsProto(invalid));
+    });
+
+    test('result with hasMore is a group page; events newest first', () {
+      final page = talk('history.page.result', {
+        'v': 1,
+        'roomId': talkGroup,
+        'events': [
+          wire(3, 'message.output', laneOutput('o1', 'hi', turn: 'gm-1')),
+          wire(2, 'message.delivery', groupDelivery()),
+          wire(1, 'message.user', groupUser()),
+        ],
+        'hasMore': true,
+      }) as TalkHistoryPage;
+      expect(page.events.map((e) => e.seq), [3, 2, 1]);
+      expect(page.events.first.payload, isA<TalkLaneEvent>());
+      expect(page.hasMore, isTrue);
+      expect(page.skipped, 0);
+    });
+
+    test('§11 page (more) is still an AI page', () {
+      final ev = IncomingEvent.parse(
+        serverFrame('history.page.result', {
+          'v': 1,
+          'roomId': 'room-ai-1',
+          'events': <Object?>[],
+          'more': false,
+        }),
+      );
+      expect(ev, isA<AiServerEvent>());
+    });
+
+    test('out-of-order, foreign and unparsable events are skipped and counted', () {
+      final page = talk('history.page.result', {
+        'roomId': talkGroup,
+        'events': [
+          wire(5, 'message.user', groupUser()),
+          wire(6, 'message.user', groupUser(messageId: 'gm-2')), // 순서 위반
+          wire(4, 'message.output', {...laneOutput('o', 'x'), 'groupId': 'room-other'}),
+          wire(3, 'message.user', {...groupUser(), 'extra': 1}),
+          wire(2, 'participant.state', participant()), // 기록 type 아님
+          wire(1, 'message.delivery', groupDelivery()),
+        ],
+        'hasMore': false,
+      }) as TalkHistoryPage;
+      expect(page.events.map((e) => e.seq), [5, 1]);
+      expect(page.skipped, 4);
+    });
+
+    test('unknown top-level field is rejected', () {
+      expect(
+        () => talk('history.page.result', {
+          'roomId': talkGroup,
+          'events': <Object?>[],
+          'hasMore': false,
+          'cursor': 'x',
+        }),
+        throwsProto(invalid),
+      );
+    });
+
+    test('snapshot: ai_group entry is decoded (ascending), AI rooms unchanged', () {
+      final ev = IncomingEvent.parse(
+        serverFrame('sync.snapshot', {
+          'v': 1,
+          'sequence': 9,
+          'historyEpoch': '0' * 32,
+          'gap': true,
+          'rooms': [
+            {
+              'roomId': talkGroup,
+              'state': groupState(),
+              'events': [
+                wire(1, 'message.user', groupUser()),
+                wire(2, 'message.output', laneOutput('o1', 'hi')),
+              ],
+              'more': true,
+              'history': 'ok',
+            },
+          ],
+        }),
+      ) as AiServerEvent;
+      final s = ev.payload as AiSyncSnapshot;
+      expect(s.rooms, isEmpty);
+      final g = s.groups.single;
+      expect(g.roomId, talkGroup);
+      expect(g.events.map((e) => e.seq), [1, 2]);
+      expect(g.more, isTrue);
+      expect(s.otherRoomIds, [talkGroup]);
+    });
+  });
+
+  test('hello: ai.group.v1 counts only with ai.v1', () {
+    final ev = IncomingEvent.parse(
+      helloFrame(bridgeId: fbBridgeId, deviceId: fbDeviceId, historyEpoch: '0' * 32, aiGroup: true),
+    ) as HelloEvent;
+    expect(ev.hello.supportsAiGroup, isTrue);
+    final no = IncomingEvent.parse(
+      helloFrame(bridgeId: fbBridgeId, deviceId: fbDeviceId, aiGroup: true),
+    ) as HelloEvent;
+    expect(no.hello.supportsAiGroup, isFalse);
+  });
+}

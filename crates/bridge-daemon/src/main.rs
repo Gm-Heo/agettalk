@@ -4,7 +4,7 @@
 //! the PC owner's interface; it is not reachable over the network.
 //!
 //! Usage: agettalk-bridge [--data-dir ABSOLUTE_PATH] [--service-addr IP:PORT]
-//!        [--pairing-addr IP:PORT]
+//!        [--pairing-addr IP:PORT] [--log-dir ABSOLUTE_PATH]
 //!        agettalk-bridge recover [--data-dir ABSOLUTE_PATH]   (see `recover.rs`; never starts
 //!        the Bridge)
 //!        agettalk-bridge init-key | change-passphrase   (Linux only, see `keycmd.rs`; never
@@ -13,9 +13,12 @@
 //! `~/Library/Application Support/AGETTALK`; `bridge_admin::paths`) unless `--data-dir` is given.
 //! Linux: the start first unlocks the key file made by `init-key`, with the passphrase from the
 //! terminal or, without one, from `agettalk-admin unlock-keys` (`unlock.rs`).
-//! Non-loopback addresses are refused (G4 gate). There is no flag to enable external access.
-//! Without address options, the network settings saved on the PC apply (`config::apply_saved`):
-//! the server name, the ports, and same-network access to one private address of this PC.
+//! `--log-dir` (the GUI's start, B3): log to `bridge.log` in that folder, with size rotation,
+//! instead of standard output (`logging.rs`). Without it, the log goes to standard output.
+//! Non-loopback addresses on the command line are refused. There is no flag to enable external
+//! access: without address options, the network settings saved on the PC apply
+//! (`config::apply_saved`): the server name, the ports, same-network access to one private
+//! address of this PC, and internet access (owner decision 2026-12-08, off by default).
 
 mod exit;
 #[cfg(target_os = "linux")]
@@ -54,7 +57,8 @@ fn usage() -> ! {
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut text = String::from(
         "usage: agettalk-bridge [--data-dir ABSOLUTE_PATH] [--service-addr IP:PORT] \
-         [--pairing-addr IP:PORT]\n       agettalk-bridge recover [--data-dir ABSOLUTE_PATH]",
+         [--pairing-addr IP:PORT] [--log-dir ABSOLUTE_PATH]\n       \
+         agettalk-bridge recover [--data-dir ABSOLUTE_PATH]",
     );
     #[cfg(target_os = "linux")]
     text.push_str("\n       agettalk-bridge init-key\n       agettalk-bridge change-passphrase");
@@ -77,7 +81,8 @@ enum Command {
     ChangePassphrase,
 }
 
-fn parse_args() -> Command {
+/// The command, and the `--log-dir` folder if one was given.
+fn parse_args() -> (Command, Option<std::path::PathBuf>) {
     // There is no option for this: the same records protect every data directory. `None` (Linux
     // and macOS, without a usable home or state folder) refuses the start before anything opens.
     let mut cfg = BridgeConfig {
@@ -91,18 +96,30 @@ fn parse_args() -> Command {
         if args.next().is_some() {
             usage();
         }
-        return if command == "init-key" {
+        let command = if command == "init-key" {
             Command::InitKey
         } else {
             Command::ChangePassphrase
         };
+        return (command, None);
     }
     // Only as the first argument.
     let recover = args.next_if(|a| a == "recover").is_some();
     let mut addresses_given = false;
+    let mut log_dir = None;
     while let Some(a) = args.next() {
         if a == "--data-dir" {
             cfg.data_dir = Some(args.next().unwrap_or_else(|| usage()).into());
+            continue;
+        }
+        // The GUI's start (B3): log to a file there instead of standard output. Not for
+        // `recover`, which talks to the owner on the console.
+        if a == "--log-dir" && !recover {
+            let dir = std::path::PathBuf::from(args.next().unwrap_or_else(|| usage()));
+            if !dir.is_absolute() {
+                usage();
+            }
+            log_dir = Some(dir);
             continue;
         }
         // `recover` takes no address: it never opens the network.
@@ -129,11 +146,12 @@ fn parse_args() -> Command {
     if cfg.data_dir.is_none() {
         cfg.data_dir = default_data_dir();
     }
-    if recover {
+    let command = if recover {
         Command::Recover(cfg)
     } else {
         Command::Run(cfg)
-    }
+    };
+    (command, log_dir)
 }
 
 /// `approve` is left out on purpose: only [`pending_text`] suggests it, once there is a code.
@@ -1143,13 +1161,24 @@ async fn bridge(
 /// Never returns: see `exit.rs`.
 fn main() -> ! {
     exit::run(|| async {
-        bridge_daemon::logging::init();
-        match parse_args() {
+        let (command, log_dir) = parse_args();
+        bridge_daemon::logging::init(log_dir.as_deref());
+        match command {
             #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             Command::Run(mut cfg) => match Ends::prepare() {
                 // The admin server is kept, so that `run_to_end` can close its admission.
                 #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
                 Ok(mut ends) => {
+                    // L6: keep secrets out of crash dumps, before any is read (best effort,
+                    // only logged). Never in a test build: the Windows step writes below HKCU.
+                    #[cfg(not(feature = "test-hooks"))]
+                    {
+                        use bridge_daemon::rooms::harden;
+                        let _ = harden::harden(
+                            &harden::SystemHardening,
+                            harden::current_exe_name().as_deref(),
+                        );
+                    }
                     // Linux: nothing is opened before the key file is unlocked.
                     #[cfg(target_os = "linux")]
                     {

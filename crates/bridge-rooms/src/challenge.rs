@@ -12,8 +12,15 @@
 //! LP("agettalk-approve-v1") || LP(bridgeId) || LP(deviceId) || LP(challengeId) ||
 //! LP(requestId) || LP(kind) || LP(roomId) || LP(sessionId) || LP(u64be(generation)) ||
 //! LP(target) || LP(profileId) || LP(profileDigest[32]) || LP(cwd) || LP(keyId or "") ||
-//! LP(hostKey or "") || LP(SHA-256(text)) || LP(nonce[32]) || LP(expiresAt)
+//! LP(keyFingerprint or "") || LP(hostKey or "") || LP(SHA-256(text)) || LP(nonce[32]) ||
+//! LP(expiresAt)
 //! ```
+//!
+//! `keyFingerprint` is the OpenSSH fingerprint (`SHA256:...`) of the public half of the
+//! user's registered SSH key that `keyId` names (key authentication only, `ssh.connect` /
+//! `db.connect` through a key-authenticated tunnel); empty otherwise. The phone shows it with
+//! the approval (request §2A step 3), and a key replaced on the PC under the same `keyId` makes
+//! every challenge issued before the replacement stale.
 //!
 //! `hostKey` is the OpenSSH fingerprint (`SHA256:...`) of the SSH server key that the session
 //! verified against the PC's trusted keys (the SSH server itself, or the tunnel hop of a DB
@@ -71,6 +78,35 @@ pub enum ChallengeKind {
     SshExec,
     DbConnect,
     DbQuery,
+    /// An unmasked DB result ("export", gaps L7/L8): `@c` SQL whose result keeps the values of
+    /// sensitive columns. The same fields as [`ChallengeKind::DbQuery`]; its own kind, so that a
+    /// signature for a masked query never releases unmasked values. Always signed, even for
+    /// allow-listed SQL.
+    DbExport,
+    /// An allow answer to a CLI prompt of an AI room (AI-D4, PROTOCOL §11.5). The signing input
+    /// is the same; its fields are filled as: `target` = the execution profile's name,
+    /// `profileId`/`profileDigest` = the execution profile, `cwd` = the room's chosen folder,
+    /// `text` = the prompt's `rawExcerpt`, `requestId` = the prompt's request id, `keyId` and
+    /// `hostKey` empty.
+    AiApprove,
+    /// Approval of a delegated task (AI talk group P3, gated by
+    /// [`crate::features::DELEGATION_READ`]). Same signing input; fields: `target` = the target
+    /// agent's name, `profileId`/`profileDigest` = its execution profile, `cwd` =
+    /// `project:<name>` (never a path), `text` = delegation text v2
+    /// ([`crate::tasks::delegation_text`], PROTOCOL §13.2): `[from @a · depth n · mode rw]`,
+    /// `[instruction <bytes> bytes]`, the instruction's first bytes with every line prefixed by
+    /// `> `, `[… <bytes> bytes · sha256:<hex>]` when it was cut, and `[action sha256:<hex>]`;
+    /// `requestId` = the task id, `keyId`/`keyFingerprint`/`hostKey` empty.
+    DelegationApprove,
+    /// Approval of a schedule (P4, gated by [`crate::features::SCHEDULER`]). `text` = the
+    /// normalized schedule JSON, a long instruction as prefix + SHA-256
+    /// ([`crate::tasks::schedule_text`]); other fields as for `delegation.approve`.
+    ScheduleApprove,
+    /// The owner's answer to an agent's confirm request (P3, gated by
+    /// [`crate::features::MCP_APPROVAL_REQUEST`]). `text` = the question, the allowed answers
+    /// and the chosen answer ([`crate::tasks::confirm_text`]); other fields as for
+    /// `delegation.approve`, with `target` = the asking agent.
+    AgentConfirm,
 }
 
 impl ChallengeKind {
@@ -80,6 +116,11 @@ impl ChallengeKind {
             ChallengeKind::SshExec => "ssh.exec",
             ChallengeKind::DbConnect => "db.connect",
             ChallengeKind::DbQuery => "db.query",
+            ChallengeKind::DbExport => "db.export",
+            ChallengeKind::AiApprove => "ai.approve",
+            ChallengeKind::DelegationApprove => "delegation.approve",
+            ChallengeKind::ScheduleApprove => "schedule.approve",
+            ChallengeKind::AgentConfirm => "agent.confirm",
         }
     }
 
@@ -87,8 +128,56 @@ impl ChallengeKind {
     pub fn required_permission(self) -> RoomPermission {
         match self {
             ChallengeKind::SshConnect | ChallengeKind::DbConnect => RoomPermission::Connect,
-            ChallengeKind::SshExec | ChallengeKind::DbQuery => RoomPermission::Exec,
+            ChallengeKind::SshExec
+            | ChallengeKind::DbQuery
+            | ChallengeKind::DbExport
+            | ChallengeKind::AiApprove
+            | ChallengeKind::DelegationApprove
+            | ChallengeKind::ScheduleApprove
+            | ChallengeKind::AgentConfirm => RoomPermission::Exec,
         }
+    }
+
+    /// The feature whose build gate must be on before this kind is issued (`None`: always).
+    /// The gated kinds have no cross-language vectors yet, so [`ChallengeBook::issue`] refuses
+    /// them while the gate is off.
+    pub fn build_gate(self) -> Option<crate::features::Feature> {
+        use crate::features::Feature;
+        match self {
+            ChallengeKind::SshConnect
+            | ChallengeKind::SshExec
+            | ChallengeKind::DbConnect
+            | ChallengeKind::DbQuery
+            | ChallengeKind::DbExport
+            | ChallengeKind::AiApprove => None,
+            ChallengeKind::DelegationApprove => Some(Feature::DelegationRead),
+            ChallengeKind::ScheduleApprove => Some(Feature::Scheduler),
+            ChallengeKind::AgentConfirm => Some(Feature::McpApprovalRequest),
+        }
+    }
+
+    /// Whether this build may issue the kind at all (see [`ChallengeKind::build_gate`]).
+    pub fn issuable(self) -> bool {
+        self.build_gate().is_none_or(crate::features::build_enabled)
+    }
+}
+
+/// Where a challenge's profile digest is checked: the connection profiles (SSH/DB rooms) or the
+/// execution profiles (AI rooms). `None`: missing, disabled or (execution profiles) not
+/// approved, so every challenge bound to it is stale.
+pub trait ProfileDigests {
+    fn current_digest(&self, profile_id: &str) -> Option<[u8; 32]>;
+}
+
+impl ProfileDigests for ProfileRegistry {
+    fn current_digest(&self, profile_id: &str) -> Option<[u8; 32]> {
+        ProfileRegistry::current_digest(self, profile_id)
+    }
+}
+
+impl ProfileDigests for crate::exec_profile::ExecProfileRegistry {
+    fn current_digest(&self, profile_id: &str) -> Option<[u8; 32]> {
+        crate::exec_profile::ExecProfileRegistry::current_digest(self, profile_id)
     }
 }
 
@@ -112,6 +201,9 @@ pub struct ChallengeBinding {
     /// Managed cwd (SSH); empty for DB.
     pub cwd: String,
     pub key_id: Option<String>,
+    /// OpenSSH fingerprint (`SHA256:...`) of the registered SSH key `key_id` names: its public
+    /// half, readable without the passphrase. `Some` exactly when `key_id` is.
+    pub key_fingerprint: Option<String>,
     /// OpenSSH fingerprint of the session's verified SSH host key (the server, or the tunnel
     /// hop of a DB room); `None` for a DB room without a tunnel.
     pub host_key: Option<String>,
@@ -152,6 +244,7 @@ fn same_binding(a: &ChallengeBinding, b: &ChallengeBinding) -> bool {
         profile_digest,
         cwd,
         key_id,
+        key_fingerprint,
         host_key,
         text_digest,
     } = a;
@@ -167,6 +260,7 @@ fn same_binding(a: &ChallengeBinding, b: &ChallengeBinding) -> bool {
         && *profile_digest == b.profile_digest
         && *cwd == b.cwd
         && *key_id == b.key_id
+        && *key_fingerprint == b.key_fingerprint
         && *host_key == b.host_key
         && *text_digest == b.text_digest
 }
@@ -216,6 +310,10 @@ pub fn signing_input(
     push_lp(&mut out, &b.profile_digest)?;
     push_lp(&mut out, b.cwd.as_bytes())?;
     push_lp(&mut out, b.key_id.as_deref().unwrap_or("").as_bytes())?;
+    push_lp(
+        &mut out,
+        b.key_fingerprint.as_deref().unwrap_or("").as_bytes(),
+    )?;
     push_lp(&mut out, b.host_key.as_deref().unwrap_or("").as_bytes())?;
     push_lp(&mut out, &b.text_digest)?;
     push_lp(&mut out, nonce)?;
@@ -498,8 +596,11 @@ impl ChallengeBook {
         &mut self,
         binding: ChallengeBinding,
         text: &str,
-        profiles: &ProfileRegistry,
+        profiles: &dyn ProfileDigests,
     ) -> Result<IssuedChallenge, RoomError> {
+        if !binding.kind.issuable() {
+            return Err(RoomError::NotImplemented);
+        }
         for id in [
             &binding.bridge_id,
             &binding.device_id,
@@ -527,6 +628,19 @@ impl ChallengeBook {
             binding.host_key.as_deref().unwrap_or(""),
             MAX_HOST_KEY_BYTES,
         )?;
+        // The key's fingerprint comes with its id, and only then.
+        match (&binding.key_id, &binding.key_fingerprint) {
+            (Some(_), Some(fp)) => {
+                if fp.is_empty()
+                    || fp.len() > MAX_HOST_KEY_BYTES
+                    || !fp.bytes().all(|b| b.is_ascii_graphic())
+                {
+                    return Err(RoomError::Invalid);
+                }
+            }
+            (None, None) => {}
+            _ => return Err(RoomError::Invalid),
+        }
         if text.len() > MAX_COMMAND_TEXT_BYTES || sha256(text.as_bytes()) != binding.text_digest {
             return Err(RoomError::Invalid);
         }
@@ -589,7 +703,7 @@ impl ChallengeBook {
         key: Option<&ApprovalKeyRecord>,
         current: &ChallengeBinding,
         acl: &RoomAcl,
-        profiles: &ProfileRegistry,
+        profiles: &dyn ProfileDigests,
     ) -> Result<ApprovedChallenge, RoomError> {
         let now = self.clock.now();
         self.check_suspend(now);
@@ -660,7 +774,7 @@ impl ChallengeBook {
         key: Option<&ApprovalKeyRecord>,
         current: &ChallengeBinding,
         acl: &RoomAcl,
-        profiles: &ProfileRegistry,
+        profiles: &dyn ProfileDigests,
     ) -> Result<ApprovedChallenge, RoomError> {
         if now >= entry.deadline {
             return Err(RoomError::ApprovalExpired);
@@ -835,6 +949,7 @@ pub(crate) mod tests {
             profile_digest: registry().current_digest("prof-1").unwrap(),
             cwd: "/home/test".into(),
             key_id: None,
+            key_fingerprint: None,
             host_key: Some(VECTOR_HOST_KEY.into()),
             text_digest: sha256(TEXT.as_bytes()),
         }
@@ -1154,10 +1269,73 @@ pub(crate) mod tests {
         bound_profile_id: |b| b.profile_id = "prof-2".into();
         bound_profile_digest: |b| b.profile_digest = [9; 32];
         bound_cwd: |b| b.cwd = "/".into();
-        bound_key_id: |b| b.key_id = Some("key-1".into());
+        bound_key_id: |b| {
+            b.key_id = Some("key-1".into());
+            b.key_fingerprint = Some(VECTOR_KEY_FINGERPRINT.into());
+        };
         bound_host_key: |b| b.host_key = Some("SHA256:AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI".into());
         bound_host_key_absent: |b| b.host_key = None;
         bound_text_digest: |b| b.text_digest = sha256(b"rm -rf /");
+    }
+
+    /// L3: a key connection binds the SSH key's public fingerprint. A key replaced on the PC
+    /// under the same id (new fingerprint) makes the approval stale; a phone that signed some
+    /// other fingerprint is refused. A fingerprint without its key id (or the reverse) is never
+    /// issued.
+    #[test]
+    fn key_fingerprint_is_bound() {
+        let keyed = || {
+            let mut b = binding();
+            b.kind = ChallengeKind::SshConnect;
+            b.key_id = Some("key-1".into());
+            b.key_fingerprint = Some(VECTOR_KEY_FINGERPRINT.into());
+            b
+        };
+        let replaced = || {
+            let mut b = keyed();
+            b.key_fingerprint = Some("SHA256:BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ".into());
+            b
+        };
+        let issue = |f: &mut Fx| {
+            f.issued = f.book.issue(keyed(), TEXT, &f.reg).unwrap();
+        };
+        let mut f = fx();
+        issue(&mut f);
+        let sig = f.sign_over(&keyed());
+        assert!(f.submit(&sig, &keyed()).is_ok());
+
+        let mut f = fx();
+        issue(&mut f);
+        let sig = f.sign_over(&keyed());
+        assert_eq!(f.submit(&sig, &replaced()), Err(RoomError::ApprovalStale));
+
+        let mut f = fx();
+        issue(&mut f);
+        let sig = f.sign_over(&replaced());
+        assert_eq!(
+            f.submit(&sig, &keyed()),
+            Err(RoomError::ApprovalSignatureInvalid)
+        );
+
+        let mut f = fx();
+        let mut half = keyed();
+        half.key_fingerprint = None;
+        assert_eq!(
+            f.book.issue(half, TEXT, &f.reg).unwrap_err(),
+            RoomError::Invalid
+        );
+        let mut half = binding();
+        half.key_fingerprint = Some(VECTOR_KEY_FINGERPRINT.into());
+        assert_eq!(
+            f.book.issue(half, TEXT, &f.reg).unwrap_err(),
+            RoomError::Invalid
+        );
+        let mut bad = keyed();
+        bad.key_fingerprint = Some("SHA256:a b".into());
+        assert_eq!(
+            f.book.issue(bad, TEXT, &f.reg).unwrap_err(),
+            RoomError::Invalid
+        );
     }
 
     #[test]
@@ -1372,11 +1550,367 @@ pub(crate) mod tests {
         );
     }
 
-    const VECTOR_SHA256: &str = "b007008d769d5a7b7fdb504e42fa8127452917d4a11563c75ef44c3cf440b315";
-    /// 355 B before the host key was bound, + LP(hostKey) (4 + 50).
-    const VECTOR_LEN: usize = 409;
+    /// The shared vector file (`docs/security/approve-v1-vectors.json`, S9): every kind, the
+    /// existing ones pinned bit for bit, `ai.approve` with its field mapping (PROTOCOL §11.5).
+    /// The values were made by a separate implementation; Kotlin, Swift and Dart read the same
+    /// file (S10).
+    #[test]
+    fn signing_input_vectors_of_every_kind() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/security/approve-v1-vectors.json"
+        ))
+        .unwrap();
+        assert_eq!(doc["format"], "approve-v1");
+        let kinds = [
+            ChallengeKind::SshConnect,
+            ChallengeKind::SshExec,
+            ChallengeKind::DbConnect,
+            ChallengeKind::DbQuery,
+            ChallengeKind::DbExport,
+            ChallengeKind::AiApprove,
+        ];
+        // Every kind the daemon can issue must be in `kinds` (and so need a vector): this match
+        // stops compiling when a kind is added without one. The gated kinds have their vectors
+        // under `gatedVectors` (asserted by `tasks::tests::gated_kind_vectors`), not here; they
+        // must not be issuable, so turning a gate on without moving them here fails.
+        let _every_kind_listed = |k: ChallengeKind| match k {
+            ChallengeKind::SshConnect
+            | ChallengeKind::SshExec
+            | ChallengeKind::DbConnect
+            | ChallengeKind::DbQuery
+            | ChallengeKind::DbExport
+            | ChallengeKind::AiApprove => (),
+            ChallengeKind::DelegationApprove
+            | ChallengeKind::ScheduleApprove
+            | ChallengeKind::AgentConfirm => (),
+        };
+        for k in GATED_KINDS {
+            assert!(
+                !k.issuable(),
+                "{} needs its vectors moved to `vectors` and native support before its gate is on",
+                k.as_str()
+            );
+        }
+        let hex32 = |s: &serde_json::Value| -> [u8; 32] {
+            let s = s.as_str().unwrap();
+            let mut out = [0u8; 32];
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+            }
+            out
+        };
+        let text = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap().to_owned();
+        let opt = |v: &serde_json::Value, k: &str| Some(text(v, k)).filter(|s| !s.is_empty());
+        let mut seen = Vec::new();
+        for v in doc["vectors"].as_array().unwrap() {
+            let kind = *kinds
+                .iter()
+                .find(|k| k.as_str() == v["kind"])
+                .expect("a known kind");
+            seen.push(kind);
+            let b = ChallengeBinding {
+                bridge_id: text(v, "bridgeId"),
+                device_id: text(v, "deviceId"),
+                request_id: text(v, "requestId"),
+                kind,
+                room_id: text(v, "roomId"),
+                session_id: text(v, "sessionId"),
+                generation: v["generation"].as_u64().unwrap(),
+                target: text(v, "target"),
+                profile_id: text(v, "profileId"),
+                profile_digest: hex32(&v["profileDigestHex"]),
+                cwd: text(v, "cwd"),
+                key_id: opt(v, "keyId"),
+                key_fingerprint: opt(v, "keyFingerprint"),
+                host_key: opt(v, "hostKey"),
+                text_digest: sha256(text(v, "text").as_bytes()),
+            };
+            let input = signing_input(
+                &b,
+                &text(v, "challengeId"),
+                &hex32(&v["nonceHex"]),
+                &text(v, "expiresAt"),
+            )
+            .unwrap();
+            let e = &v["expect"];
+            let name = &v["name"];
+            assert_eq!(text_digest_hex(&b.text_digest), e["textDigest"], "{name}");
+            let hex: String = input.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, e["hex"], "{name}");
+            assert_eq!(input.len() as u64, e["length"].as_u64().unwrap(), "{name}");
+            let digest: String = sha256(&input).iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(digest, e["sha256"], "{name}");
+        }
+        for k in kinds {
+            assert!(seen.contains(&k), "a vector for {}", k.as_str());
+        }
+        // The §10.3 vector is the file's first.
+        assert_eq!(doc["vectors"][0]["expect"]["sha256"], VECTOR_SHA256);
+        assert_eq!(doc["vectors"][0]["expect"]["length"], VECTOR_LEN);
+    }
+
+    /// `db.export` (L7) needs `exec`, and a signature made over the same SQL as `db.query`
+    /// does not approve it: the kind is in the signing input.
+    #[test]
+    fn db_export_is_its_own_kind() {
+        assert_eq!(ChallengeKind::DbExport.as_str(), "db.export");
+        assert_eq!(
+            ChallengeKind::DbExport.required_permission(),
+            RoomPermission::Exec
+        );
+        let mut f = fx();
+        let mut export = binding();
+        export.kind = ChallengeKind::DbExport;
+        let mut query = binding();
+        query.kind = ChallengeKind::DbQuery;
+        let issued = f.book.issue(export.clone(), TEXT, &f.reg).unwrap();
+        let wrong = f.sign_for(&issued, &query);
+        let id = issued.challenge_id.clone();
+        assert_eq!(
+            f.book.verify_and_consume(
+                &id,
+                "dev-a",
+                &wrong,
+                Some(&f.record),
+                &export,
+                &f.acl,
+                &f.reg
+            ),
+            Err(RoomError::ApprovalSignatureInvalid)
+        );
+    }
+
+    /// `ai.approve` binds like `ssh.exec`: `exec` in the room is needed when it is consumed, and
+    /// its digest is checked against the execution profiles.
+    #[test]
+    fn ai_approve_needs_exec_and_an_approved_execution_profile() {
+        use crate::exec_profile::{ExecProfileRegistry, tests::win_spec};
+        assert_eq!(ChallengeKind::AiApprove.as_str(), "ai.approve");
+        assert_eq!(
+            ChallengeKind::AiApprove.required_permission(),
+            RoomPermission::Exec
+        );
+        let mut reg = ExecProfileRegistry::new();
+        let id = reg.create(win_spec(), |_| false).unwrap();
+        let digest = reg.current_digest(&id).unwrap();
+        let clock = Arc::new(ManualClock::new(1_796_169_600_000));
+        let mut book = ChallengeBook::new(clock);
+        let key = TestKey::new();
+        let text = "Overwrite? [y/N]";
+        let b = ChallengeBinding {
+            bridge_id: "00000000-0000-4000-8000-000000000001".into(),
+            device_id: "dev-a".into(),
+            request_id: "int-1".into(),
+            kind: ChallengeKind::AiApprove,
+            room_id: "room-1".into(),
+            session_id: "ses-1".into(),
+            generation: 1,
+            target: "Tool".into(),
+            profile_id: id.clone(),
+            profile_digest: digest,
+            cwd: r"D:\work".into(),
+            key_id: None,
+            key_fingerprint: None,
+            host_key: None,
+            text_digest: sha256(text.as_bytes()),
+        };
+        let issued = book.issue(b.clone(), text, &reg).unwrap();
+        let sig = key.sign(
+            &signing_input(&b, &issued.challenge_id, &issued.nonce, &issued.expires_at).unwrap(),
+        );
+        // A connection-profile registry does not know the execution profile: stale.
+        let mut other = ChallengeBinding {
+            profile_id: "prof-1".into(),
+            ..b.clone()
+        };
+        other.profile_digest = registry().current_digest("prof-1").unwrap();
+        assert!(book.issue(other, text, &reg).is_err());
+        let acl = RoomAcl::for_creator("room-1", "dev-a").unwrap();
+        // Only `view`: refused at consumption.
+        let mut viewer = RoomAcl::for_creator("room-1", "dev-b").unwrap();
+        viewer.grant("dev-a", RoomPermission::View).unwrap();
+        let ok = book
+            .verify_and_consume(
+                &issued.challenge_id,
+                "dev-a",
+                &sig,
+                Some(&key.record("dev-a")),
+                &b,
+                &acl,
+                &reg,
+            )
+            .unwrap();
+        assert_eq!(ok.kind(), ChallengeKind::AiApprove);
+        let issued = book.issue(b.clone(), text, &reg).unwrap();
+        let sig = key.sign(
+            &signing_input(&b, &issued.challenge_id, &issued.nonce, &issued.expires_at).unwrap(),
+        );
+        assert_eq!(
+            book.verify_and_consume(
+                &issued.challenge_id,
+                "dev-a",
+                &sig,
+                Some(&key.record("dev-a")),
+                &b,
+                &viewer,
+                &reg,
+            ),
+            Err(RoomError::PermDenied)
+        );
+    }
+
+    /// Kinds that exist in code but are gated off. Their vectors are under `gatedVectors` of
+    /// `approve-v1-vectors.json` (Rust and Dart builders asserted; the Kotlin and Swift
+    /// signers do not accept these kinds yet), not in `vectors`.
+    const GATED_KINDS: [ChallengeKind; 3] = [
+        ChallengeKind::DelegationApprove,
+        ChallengeKind::ScheduleApprove,
+        ChallengeKind::AgentConfirm,
+    ];
+
+    #[test]
+    fn gated_kinds_names_permission_and_gate() {
+        use crate::features::Feature;
+        let expect = [
+            (
+                ChallengeKind::DelegationApprove,
+                "delegation.approve",
+                Feature::DelegationRead,
+            ),
+            (
+                ChallengeKind::ScheduleApprove,
+                "schedule.approve",
+                Feature::Scheduler,
+            ),
+            (
+                ChallengeKind::AgentConfirm,
+                "agent.confirm",
+                Feature::McpApprovalRequest,
+            ),
+        ];
+        for (k, name, gate) in expect {
+            assert_eq!(k.as_str(), name);
+            assert_eq!(k.required_permission(), RoomPermission::Exec);
+            assert_eq!(k.build_gate(), Some(gate));
+            assert!(!k.issuable(), "{name} is off in this build");
+        }
+        for k in [
+            ChallengeKind::SshConnect,
+            ChallengeKind::SshExec,
+            ChallengeKind::DbConnect,
+            ChallengeKind::DbQuery,
+            ChallengeKind::DbExport,
+            ChallengeKind::AiApprove,
+        ] {
+            assert_eq!(k.build_gate(), None);
+            assert!(k.issuable());
+        }
+    }
+
+    /// While a kind's build gate is off, no challenge of it is issued, whatever the fields.
+    #[test]
+    fn gated_kinds_not_issued_while_gate_off() {
+        let clock = Arc::new(ManualClock::new(0));
+        let mut book = ChallengeBook::new(clock);
+        let reg = registry();
+        for k in GATED_KINDS {
+            let mut b = binding();
+            b.kind = k;
+            assert_eq!(
+                book.issue(b, TEXT, &reg).unwrap_err(),
+                RoomError::NotImplemented,
+                "{}",
+                k.as_str()
+            );
+        }
+        assert_eq!(book.pending_count(), 0);
+        book.issue(binding(), TEXT, &reg).unwrap();
+    }
+
+    /// The kind name is in the signing input: a signature for `ai.approve` (or any other kind)
+    /// over the same fields never approves a gated kind. Wire format unchanged: only the
+    /// `LP(kind)` bytes differ.
+    #[test]
+    fn gated_kinds_bound_by_name_in_signing_input() {
+        let input = |k: ChallengeKind| {
+            let mut b = binding();
+            b.kind = k;
+            signing_input(&b, "ch-1", &[0x01; 32], "2026-12-02T00:00:30.000Z").unwrap()
+        };
+        let base = input(ChallengeKind::AiApprove);
+        let mut seen = vec![base.clone()];
+        for k in GATED_KINDS {
+            let v = input(k);
+            assert!(!seen.contains(&v), "{}", k.as_str());
+            assert_eq!(
+                v.len() as isize - base.len() as isize,
+                k.as_str().len() as isize - "ai.approve".len() as isize
+            );
+            let mut lp = (k.as_str().len() as u32).to_be_bytes().to_vec();
+            lp.extend_from_slice(k.as_str().as_bytes());
+            assert!(v.windows(lp.len()).any(|w| w == lp.as_slice()));
+            seen.push(v);
+        }
+    }
+
+    /// The field mapping of the gated kinds (see `crate::tasks`) fits what `issue` accepts:
+    /// `cwd` is `project:<name>`, no key or host key, the text digest matches the text.
+    #[test]
+    fn gated_kind_bindings_follow_the_field_rules() {
+        use crate::talk::{AgentHandle, ProjectName};
+        use crate::tasks::{
+            ApprovalAgent, ApprovalScope, DelegationApproval, Mode, TaskId, delegation_approval,
+        };
+        let project = ProjectName::new("web").unwrap();
+        let scope = ApprovalScope {
+            bridge_id: "00000000-0000-4000-8000-000000000001",
+            device_id: "dev-a",
+            room_id: "room-1",
+            session_id: "ses-1",
+            generation: 1,
+        };
+        let agent = ApprovalAgent {
+            name: "Codex",
+            profile_id: "xp-1",
+            profile_digest: [0x05; 32],
+            project: &project,
+        };
+        let task = TaskId::new("task-2");
+        let from = AgentHandle::new("claude").unwrap();
+        let r = delegation_approval(
+            &scope,
+            &agent,
+            &DelegationApproval {
+                task_id: &task,
+                from: &from,
+                depth: 1,
+                mode: Mode::ReadWrite,
+                instruction: "Fix it",
+                action_digest: [0; 32],
+            },
+        )
+        .unwrap();
+        let b = &r.binding;
+        assert_eq!(b.cwd, "project:web");
+        assert!(check_free_text(&b.cwd, MAX_CWD_BYTES).is_ok());
+        assert!(check_free_text(&b.target, MAX_TARGET_BYTES).is_ok());
+        assert!(check_id(&b.request_id).is_ok());
+        assert_eq!(
+            (&b.key_id, &b.key_fingerprint, &b.host_key),
+            (&None, &None, &None)
+        );
+        assert_eq!(b.text_digest, sha256(r.text.as_bytes()));
+        assert!(r.text.len() <= MAX_COMMAND_TEXT_BYTES);
+    }
+
+    const VECTOR_SHA256: &str = "5e66dd522a463b408459cb1ca647c5d25c94bc22a61eb6d09120d099f68f12d5";
+    /// 355 B before the host key was bound, + LP(hostKey) (4 + 50), + LP(keyFingerprint) (4 + 0,
+    /// L3).
+    const VECTOR_LEN: usize = 413;
     /// `SHA256:` and base64 (no padding) of `[0x01; 32]`.
     const VECTOR_HOST_KEY: &str = "SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+    /// `SHA256:` and base64 (no padding) of `[0x03; 32]`.
+    const VECTOR_KEY_FINGERPRINT: &str = "SHA256:AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM";
     const VECTOR_TEXT_DIGEST: &str =
         "56e9568a063f756214288981d1d1a7eaa6bf8feb375c6e4c64a6843deadabc6e";
 }

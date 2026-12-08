@@ -19,14 +19,23 @@ bridge-admin.workspace = true
 # Each worker runs its own current-thread runtime (design section 2).
 tokio.workspace = true
 # Pinned here, not in the root, because only the GUI uses them. Approved downloads (section 8).
-# No egui_kittest, egui_extras, rfd, arboard or tray-icon.
+# No egui_kittest, egui_extras, rfd or arboard. tray-icon is Windows only (below).
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "glow", "default_fonts"] }
 # For the pairing QR (slice G5). Drawn as shapes, never as an image.
 qrcode = { version = "=0.15.0", default-features = false }
 
-# Only the message box shown when no Korean font can be loaded (design section 6).
+# The message box shown when no Korean font can be loaded (design section 6), and the per-user
+# Run value of the opt-in start at sign-in (B1, `autostart.rs`). Features of the same crate.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# The notification-area icon and its menu (B2, `tray.rs`; owner approved 2026-12-08). Windows
+# only: Linux and macOS keep the window without a tray. No default features (on Windows they
+# add nothing; elsewhere they would pull GTK). The icon's pixels come from eframe's PNG reader.
+tray-icon = { version = "=0.28.0", default-features = false }
 
 [dev-dependencies]
 # Paused time for the worker tests.

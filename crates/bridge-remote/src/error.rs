@@ -199,6 +199,19 @@ impl RemoteError {
         }
     }
 
+    /// The database's own error number behind `db.error`, as a short code safe to show and to
+    /// audit: `mysql:<n>` (MySQL/MariaDB error number), `sqlstate:<5 chars>` (PostgreSQL) or
+    /// `ora:<n>` (Oracle). Built from the number only, never from a message, so it can't carry
+    /// a value, a name or a secret. `None` for every other error.
+    pub fn db_detail(&self) -> Option<String> {
+        match self {
+            RemoteError::DbServer(n) => Some(format!("mysql:{n}")),
+            RemoteError::DbSqlState(s) => Some(format!("sqlstate:{}", s.as_str())),
+            RemoteError::DbOracle(n) => Some(format!("ora:{n}")),
+            _ => None,
+        }
+    }
+
     /// The room-core error with the same meaning, where one exists.
     pub fn room_error(&self) -> Option<RoomError> {
         Some(match self {
@@ -248,5 +261,40 @@ pub(crate) fn from_russh(e: &russh::Error) -> RemoteError {
         | russh::Error::InactivityTimeout
         | russh::Error::IO(_) => RemoteError::Closed,
         _ => RemoteError::Internal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::pg::SqlState;
+
+    /// The detail is the number only: the same for every message the server could have sent.
+    #[test]
+    fn db_detail_is_a_bare_code() {
+        assert_eq!(
+            RemoteError::DbServer(1146).db_detail().as_deref(),
+            Some("mysql:1146")
+        );
+        assert_eq!(
+            RemoteError::DbSqlState(SqlState::QUERY_CANCELED)
+                .db_detail()
+                .as_deref(),
+            Some("sqlstate:57014")
+        );
+        assert_eq!(
+            RemoteError::DbOracle(942).db_detail().as_deref(),
+            Some("ora:942")
+        );
+        for e in [
+            RemoteError::AuthFailed,
+            RemoteError::DbTlsRequired,
+            RemoteError::DbUnsupported,
+            RemoteError::Closed,
+        ] {
+            assert_eq!(e.db_detail(), None, "{e:?}");
+        }
+        // The wire code itself stays the one coarse `db.error`.
+        assert_eq!(RemoteError::DbServer(1146).code(), "db.error");
     }
 }

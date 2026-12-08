@@ -441,6 +441,42 @@ pub(super) fn audit_event(e: AuditEvent) -> bridge_admin::proto::Label<w::AuditE
         AuditEvent::RemoteCommand => Label::from_stored("remoteCommand"),
         AuditEvent::RemoteDenied => Label::from_stored("remoteDenied"),
         AuditEvent::RoomDeleted => Label::from_stored("roomDeleted"),
+        // AI CLI rooms (schema 5): no wire name in admin protocol v1 yet either.
+        AuditEvent::ExecProfileCreated => Label::from_stored("execProfileCreated"),
+        AuditEvent::ExecProfileUpdated => Label::from_stored("execProfileUpdated"),
+        AuditEvent::ExecProfileApproved => Label::from_stored("execProfileApproved"),
+        AuditEvent::ExecProfileDisabled => Label::from_stored("execProfileDisabled"),
+        AuditEvent::ExecIdentityMismatch => Label::from_stored("execIdentityMismatch"),
+        AuditEvent::AiRoomCreated => Label::from_stored("aiRoomCreated"),
+        AuditEvent::AiRoomStarted => Label::from_stored("aiRoomStarted"),
+        AuditEvent::AiRoomEnded => Label::from_stored("aiRoomEnded"),
+        AuditEvent::LeaseTakeover => Label::from_stored("leaseTakeover"),
+        AuditEvent::AiApproval => Label::from_stored("aiApproval"),
+        AuditEvent::HistoryOrphanCleared => Label::from_stored("historyOrphanCleared"),
+        AuditEvent::DeviceCertRenewed => Label::from_stored("deviceCertRenewed"),
+        // PC admin additions (J2, H4, J4).
+        AuditEvent::ConnectionRefused => Label::from_stored("connectionRefused"),
+        AuditEvent::HistoryCleared => Label::from_stored("historyCleared"),
+        AuditEvent::CliSessionsEnded => Label::from_stored("cliSessionsEnded"),
+        // SEC-KEY-*: the server key and the Device CA.
+        AuditEvent::ServerCertRenewed => Label::from_stored("serverCertRenewed"),
+        AuditEvent::ServerKeyPrepared => Label::from_stored("serverKeyPrepared"),
+        AuditEvent::ServerKeyCancelled => Label::from_stored("serverKeyCancelled"),
+        AuditEvent::ServerKeyReplaced => Label::from_stored("serverKeyReplaced"),
+        AuditEvent::DeviceCaReplaced => Label::from_stored("deviceCaReplaced"),
+        // H4: a retention pass deleted old audit entries.
+        AuditEvent::RetentionPruned => Label::from_stored("retentionPruned"),
+        // AI talk group (ai-talk-group.md §1.3, §1.4).
+        AuditEvent::AiGroupParticipantChanged => Label::from_stored("aiGroupParticipantChanged"),
+        AuditEvent::AiSettingsChanged => Label::from_stored("aiSettingsChanged"),
+        // MCP registration on the PC (P3g2).
+        AuditEvent::McpFeatureChanged => Label::from_stored("mcpFeatureChanged"),
+        AuditEvent::McpSettingsChanged => Label::from_stored("mcpSettingsChanged"),
+        AuditEvent::CliVerifiedChanged => Label::from_stored("cliVerifiedChanged"),
+        AuditEvent::McpRegistrationChanged => Label::from_stored("mcpRegistrationChanged"),
+        AuditEvent::McpStaticTokenChanged => Label::from_stored("mcpStaticTokenChanged"),
+        // AI talk group schedules on the PC (P4e).
+        AuditEvent::ScheduleChanged => Label::from_stored("scheduleChanged"),
     }
 }
 

@@ -12,11 +12,15 @@ import '../../security/approval_key.dart';
 import '../../session/room_models.dart';
 import '../../session/room_repository.dart';
 import '../room_text.dart';
+import '../talk_text.dart' show talkTitle;
+import '../layout/duo_layout.dart';
 import '../theme.dart';
+import '../widgets/app_rail.dart';
 import '../widgets/dev_fake_banner.dart';
 import '../widgets/profile_picker.dart';
 import '../widgets/safe_cli_text.dart';
 import '../widgets/ui_kit.dart';
+import 'ai_talk_screen.dart';
 import 'bridge_list_screen.dart' show linkLabel, linkTone;
 import 'room_screen.dart';
 
@@ -36,6 +40,10 @@ class RoomListScreen extends StatefulWidget {
 
 class _RoomListScreenState extends State<RoomListScreen> {
   Timer? _tick;
+  PaneController? _panes;
+
+  /// 등장 효과를 이미 보인 방(방마다 한 번만).
+  final _seenRooms = <String>{};
 
   /// 이 휴대폰의 승인 키 상태. 등록 단계가 바뀌면 다시 읽는다.
   Future<ApprovalKeyStatus>? _keyStatus;
@@ -53,8 +61,17 @@ class _RoomListScreenState extends State<RoomListScreen> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _panes = AppLayoutScope.maybeOf(context)?.panes;
+  }
+
+  @override
   void dispose() {
     _tick?.cancel();
+    // 이 목록을 떠나면 둘째 영역에 열려 있던 방도 닫는다.
+    final panes = _panes;
+    if (panes != null) WidgetsBinding.instance.addPostFrameCallback((_) => panes.clear());
     super.dispose();
   }
 
@@ -71,6 +88,7 @@ class _RoomListScreenState extends State<RoomListScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
+  /// "방 만들기"는 SSH·DB 방만 만든다. AI 는 목록의 "AI Talk" 한 줄(단체방 하나)로 들어간다.
   Future<void> _create() async {
     await showModalBottomSheet<bool>(
       context: context,
@@ -78,6 +96,13 @@ class _RoomListScreenState extends State<RoomListScreen> {
       useSafeArea: true,
       showDragHandle: true,
       builder: (_) => CreateRoomSheet(repo: repo, loadProfiles: widget.loadProfiles),
+    );
+  }
+
+  /// AI Talk 단체방(하나)을 전체 화면으로 연다.
+  void _openTalk() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => AiTalkScreen(repo: repo)),
     );
   }
 
@@ -119,18 +144,32 @@ class _RoomListScreenState extends State<RoomListScreen> {
     }
   }
 
-  void _open(RoomView r) => Navigator.of(context).push(
-    MaterialPageRoute<void>(
-      builder: (_) => RoomScreen(repo: repo, roomId: r.roomId),
-    ),
-  );
+  void _open(RoomView r) {
+    final scope = AppLayoutScope.maybeOf(context);
+    // 두 영역이면 둘째 영역에 연다. 아니면 전체 화면으로 연다.
+    if (scope != null && scope.twoPane) {
+      scope.panes.select(repo, r.roomId);
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => RoomScreen(repo: repo, roomId: r.roomId),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
+    final scope = AppLayoutScope.maybeOf(context);
+    // 사이드바 자리가 있으면 주 동작은 사이드바에 두고 플로팅 버튼·빈 상태 버튼은 없앤다.
+    final hasRail = scope?.hasRail ?? false;
     return ListenableBuilder(
-      listenable: repo,
+      listenable: Listenable.merge([repo, ?scope?.panes]),
       builder: (context, _) {
         final rooms = repo.rooms;
+        // AI 는 에이전트별 방 대신 "AI Talk" 한 줄(Bridge 가 `ai.group.v1` 을 알릴 때만).
+        final showTalk = repo.talk.supported;
+        final noRooms = rooms.isEmpty && !showTalk;
         final e = repo.enrollment;
         final online = repo.link == LinkState.online;
         final theme = Theme.of(context);
@@ -139,7 +178,37 @@ class _RoomListScreenState extends State<RoomListScreen> {
           _keyStatusStage = e.stage;
           _keyStatus = _readKeyStatus();
         }
-        return Scaffold(
+        void enroll() => repo.enrollApprovalKey().catchError((Object _) {
+          _snack('지금은 등록할 수 없습니다');
+        });
+        final railActions = hasRail
+            ? [
+                RailAction(
+                  id: 'create',
+                  key: const ValueKey('room-create'),
+                  icon: Icons.add,
+                  label: '방 만들기',
+                  onPressed: online ? _create : null,
+                ),
+                RailAction(
+                  id: 'refresh',
+                  key: const ValueKey('rail-refresh'),
+                  icon: Icons.refresh,
+                  label: online ? '새로고침' : '다시 연결',
+                  onPressed: online ? repo.refreshRooms : repo.connect,
+                ),
+                RailAction(
+                  id: 'enroll',
+                  key: const ValueKey('rail-enroll'),
+                  icon: Icons.fingerprint,
+                  label: '승인 키 등록',
+                  onPressed: enroll,
+                ),
+              ]
+            : const <RailAction>[];
+        return RailRegistration(
+          actions: railActions,
+          child: Scaffold(
           appBar: AppBar(
             titleSpacing: 0,
             title: Column(
@@ -155,7 +224,10 @@ class _RoomListScreenState extends State<RoomListScreen> {
                 ),
               ],
             ),
-            actions: [
+            // 사이드바가 있으면 같은 동작이 사이드바에 있다.
+            actions: hasRail
+                ? const []
+                : [
               IconButton(
                 tooltip: online ? '목록 새로고침' : '다시 연결',
                 icon: const Icon(Icons.refresh),
@@ -176,17 +248,24 @@ class _RoomListScreenState extends State<RoomListScreen> {
               ),
             ],
           ),
-          floatingActionButton: FloatingActionButton.extended(
-            key: const ValueKey('room-create'),
-            onPressed: online ? _create : null,
-            backgroundColor: online ? null : AppPalette.of(context).surfaceAlt,
-            foregroundColor: online ? null : AppPalette.of(context).textMuted,
-            icon: const Icon(Icons.add),
-            label: const Text('방 만들기'),
-          ),
+          // 방이 없을 때는 빈 상태의 주 버튼 하나만 둔다(같은 key).
+          floatingActionButton: noRooms || hasRail
+              ? null
+              : FloatingActionButton.extended(
+                  key: const ValueKey('room-create'),
+                  onPressed: online ? _create : null,
+                  backgroundColor: online ? null : AppPalette.of(context).surfaceAlt,
+                  foregroundColor: online ? null : AppPalette.of(context).textMuted,
+                  icon: const Icon(Icons.add),
+                  label: const Text('방 만들기'),
+                ),
           body: ListView(
             padding: const EdgeInsets.only(bottom: 96),
             children: [
+              if (noRooms)
+                const SizedBox(height: 150, child: GrainBackdrop(shape: GrainShape.hills))
+              else
+                const GrainHeader(title: '어느 서버와 대화할까요', highlight: ['대화']),
               if (repo.isDevFake) const DevFakeNotice(),
               if (repo.linkError != null)
                 NoticeBanner(
@@ -201,28 +280,71 @@ class _RoomListScreenState extends State<RoomListScreen> {
                   text: '방을 만들지 못했습니다: ${errorLabel(repo.createError!)}',
                 ),
               _ApprovalKeyPanel(status: _keyStatus!, enrollment: e),
-              SectionLabel(rooms.isEmpty ? '채팅방' : '채팅방 ${rooms.length}'),
-              if (rooms.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: Space.x8),
-                  child: Center(
-                    child: Text(
-                      '채팅방이 없습니다',
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: AppPalette.of(context).textMuted,
+              SectionLabel(
+                'ROOMS',
+                trailing: noRooms
+                    ? null
+                    : Text(
+                        '${rooms.length + (showTalk ? 1 : 0)}',
+                        style: AppFonts.monoStyle(
+                          fontSize: 11,
+                          color: AppPalette.of(context).textMuted,
+                        ),
                       ),
-                    ),
+              ),
+              if (noRooms)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(Space.x5, Space.x2, Space.x5, Space.x4),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const DimHeadline('채팅방이 없습니다', highlight: ['채팅방']),
+                      const SizedBox(height: Space.x3),
+                      Text(
+                        'PC에 등록된 접속 프로필로 방을 만듭니다.',
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: AppPalette.of(context).textMuted,
+                        ),
+                      ),
+                      const SizedBox(height: Space.x6),
+                      if (!hasRail)
+                        PressScale(
+                          enabled: online,
+                          child: FilledButton.icon(
+                            key: const ValueKey('room-create'),
+                            onPressed: online ? _create : null,
+                            icon: const Icon(Icons.add),
+                            label: const Text('방 만들기'),
+                          ),
+                        ),
+                    ],
                   ),
                 )
-              else
-                for (final r in rooms)
-                  _RoomTile(
-                    room: r,
-                    now: repo.monotonicNow(),
-                    onOpen: () => _open(r),
-                    onDelete: online ? () => _delete(r) : null,
+              else ...[
+                if (showTalk)
+                  _AiTalkTile(
+                    subtitle: talkListSubtitle(repo.talk),
+                    typing: repo.talk.typingAgents.isNotEmpty,
+                    onOpen: _openTalk,
                   ),
+                for (final (i, r) in rooms.indexed)
+                  Appear(
+                    key: ValueKey('room-appear-${r.roomId}'),
+                    // 처음 보이는 몇 개만, 방마다 한 번만.
+                    animate: i < Motion.appearMaxItems && _seenRooms.add(r.roomId),
+                    child: _RoomTile(
+                      room: r,
+                      now: repo.monotonicNow(),
+                      onOpen: () => _open(r),
+                      onDelete: online ? () => _delete(r) : null,
+                      selected: scope?.panes.selected?.ai != true &&
+                          scope?.panes.selected?.roomId == r.roomId &&
+                          identical(scope?.panes.selected?.repo, repo),
+                    ),
+                  ),
+              ],
             ],
+          ),
           ),
         );
       },
@@ -347,8 +469,10 @@ class _RoomTile extends StatelessWidget {
     required this.now,
     required this.onOpen,
     required this.onDelete,
+    this.selected = false,
   });
 
+  final bool selected;
   final RoomView room;
   final Duration now;
   final VoidCallback onOpen;
@@ -372,11 +496,17 @@ class _RoomTile extends StatelessWidget {
     final target =
         '${t.account == null ? '' : '${t.account}@'}${t.hostPort}'
         '${t.database == null ? '' : ' · DB ${t.database}'}';
-    return Padding(
+    return PressScale(
+      child: Padding(
       padding: const EdgeInsets.symmetric(horizontal: Space.x2, vertical: 2),
       child: Material(
         type: MaterialType.transparency,
-        child: InkWell(
+        child: Ink(
+          decoration: BoxDecoration(
+            color: selected ? p.surface : null,
+            borderRadius: BorderRadius.circular(Radii.card),
+          ),
+          child: InkWell(
           key: ValueKey('room-tile-${r.roomId}'),
           borderRadius: BorderRadius.circular(Radii.card),
           onTap: onOpen,
@@ -412,14 +542,14 @@ class _RoomTile extends StatelessWidget {
                           ),
                         ],
                       ),
-                      const SizedBox(height: 3),
+                      const SizedBox(height: 4),
+                      StatusLabel(text: state, tone: tone, filled: filled, maxLines: 1),
+                      const SizedBox(height: 2),
                       PlainRemoteText(
                         target,
                         maxLines: 1,
-                        style: theme.textTheme.bodySmall,
+                        style: theme.textTheme.bodySmall?.copyWith(color: p.textMuted),
                       ),
-                      const SizedBox(height: 3),
-                      StatusLabel(text: state, tone: tone, filled: filled, maxLines: 1),
                     ],
                   ),
                 ),
@@ -427,6 +557,23 @@ class _RoomTile extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.end,
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    if (left != null)
+                      Padding(
+                        padding: const EdgeInsets.only(right: Space.x3, top: Space.x2),
+                        child: Semantics(
+                          label: '남은 시간 ${formatClock(left)}',
+                          child: ExcludeSemantics(
+                            child: Text(
+                              formatClock(left),
+                              style: AppFonts.monoStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                color: left <= const Duration(minutes: 1) ? p.danger : p.textMuted,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     PopupMenuButton<String>(
                       key: ValueKey('room-menu-${r.roomId}'),
                       tooltip: '방 메뉴',
@@ -442,26 +589,74 @@ class _RoomTile extends StatelessWidget {
                         ),
                       ],
                     ),
-                    if (left != null)
-                      Padding(
-                        padding: const EdgeInsets.only(right: Space.x3),
-                        child: Semantics(
-                          label: '남은 시간 ${formatClock(left)}',
-                          child: ExcludeSemantics(
-                            child: Text(
-                              formatClock(left),
-                              style: AppFonts.monoStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                color: left <= const Duration(minutes: 1) ? p.danger : p.accent,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
                   ],
                 ),
               ],
+            ),
+          ),
+        ),
+        ),
+      ),
+      ),
+    );
+  }
+}
+
+/// 목록의 "AI Talk" 한 줄. 에이전트별 AI 방 목록을 대신한다(고정 문구만, 대화 본문은 보이지 않는다).
+class _AiTalkTile extends StatelessWidget {
+  const _AiTalkTile({required this.subtitle, required this.typing, required this.onOpen});
+
+  final String subtitle;
+  final bool typing;
+  final VoidCallback onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final p = AppPalette.of(context);
+    return PressScale(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: Space.x2, vertical: 2),
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            key: const ValueKey('ai-talk-tile'),
+            borderRadius: BorderRadius.circular(Radii.card),
+            onTap: onOpen,
+            child: Padding(
+              padding: const EdgeInsets.all(Space.x3),
+              child: Row(
+                children: [
+                  AppAvatar(
+                    icon: Icons.forum_outlined,
+                    size: 48,
+                    badge: typing ? const StatusDot(tone: Tone.accent, size: 10) : null,
+                  ),
+                  const SizedBox(width: Space.x3),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Text(talkTitle, style: theme.textTheme.titleMedium),
+                            const SizedBox(width: Space.x2),
+                            const Tag('AI', key: ValueKey('ai-kind-tag')),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(color: p.textMuted),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Icon(Icons.chevron_right, color: p.textMuted),
+                ],
+              ),
             ),
           ),
         ),

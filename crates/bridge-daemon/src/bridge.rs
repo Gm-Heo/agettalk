@@ -42,6 +42,15 @@ use crate::saves::{
 use crate::server::{ListenerKind, ListenerLimits, ListenerStop, serve};
 use crate::state::BridgeState;
 
+/// Device certificate renewal (PROTOCOL.md §1.3) on these operations.
+pub(crate) mod ai_admin;
+pub(crate) mod key_ops;
+pub(crate) mod pc_admin;
+
+/// The MCP registration commands' store and static tokens (P3e2).
+mod mcp_reg_env;
+mod renew_ops;
+
 /// How long pairing requests in progress get to finish after a session ends normally.
 const PAIRING_DRAIN: Duration = Duration::from_secs(2);
 /// How long a new pairing start waits for the previous listener to free its port. Longer than
@@ -49,6 +58,12 @@ const PAIRING_DRAIN: Duration = Duration::from_secs(2);
 const PAIRING_RELEASE: Duration = Duration::from_secs(5);
 /// Pairing starts that may run or wait at once. Only one of them can succeed anyway.
 const MAX_PAIRING_STARTS: usize = 4;
+/// How long a shutdown waits for the AI rooms' processes to be gone before the store closes:
+/// a little more than an actor waits after a kill (5 s), far below the 20 s of a signal.
+const AI_SHUTDOWN_WAIT: Duration = Duration::from_secs(6);
+
+/// How often the AI rooms' history checkpoint is saved in the store when it is due (S7).
+const HISTORY_CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -582,6 +597,15 @@ type InstallHook = Box<dyn FnOnce(&Arc<Ops>) + Send>;
 pub struct PreparedBridge {
     config: BridgeConfig,
     store: StoreHandle,
+    /// For `history.db` (S7): the key the store gave out and the checkpoint it holds.
+    history_key: bridge_storage::history::HistoryKey,
+    history_checkpoint: Option<bridge_storage::history::HistoryCheckpoint>,
+    /// When each device was last seen (J1), as the store holds it.
+    last_seen: bridge_storage::retention::LastSeen,
+    /// The announced next server key (SEC-KEY-04), as the store holds it.
+    pending_server_key: Option<bridge_storage::PendingServerKey>,
+    /// The retention periods (H4), as the store holds them.
+    retention: bridge_storage::retention::Retention,
     state: Arc<BridgeState>,
     saves: Arc<Saves>,
     first_run: bool,
@@ -636,6 +660,9 @@ struct Ops {
     state: Arc<BridgeState>,
     pairing: Arc<PairingManager>,
     store: StoreHandle,
+    /// The AI rooms' conversation history (S7), once the network started; `None` if it could not
+    /// be opened (the AI rooms then keep nothing and lock their input, fail closed).
+    history: std::sync::OnceLock<bridge_storage::history::History>,
     saves: Arc<Saves>,
     /// Orders the *disk* writes of the emergency state. An async mutex, held across the write.
     /// The in-memory lock never waits for it.
@@ -645,6 +672,9 @@ struct Ops {
     pairing_starts: tokio::sync::Mutex<()>,
     /// Limits how many starts wait for `pairing_starts`.
     pairing_start_slots: Arc<Semaphore>,
+    /// How many execution-profile measurements run at once (`rooms::exec::MEASURE_SLOTS`). A
+    /// slot is held until the blocking thread is done, whatever the timeout did.
+    exec_measure_slots: Arc<Semaphore>,
     pairing_listener: Mutex<Option<PairingListener>>,
     /// The QR of the newest session, for `BridgeHandle::pairing_qr`, until the session leaves
     /// `open` or its listener is stopped. `None` inside if it could not be kept. Wiped on drop.
@@ -666,6 +696,12 @@ struct Ops {
     pairing_port: u16,
     /// Orders the writes of network settings and device permissions. Held across the write.
     settings_writes: tokio::sync::Mutex<()>,
+    /// What the PC's admin screens read besides devices and rooms (J1): see `pc_admin.rs`.
+    pc: pc_admin::PcAdmin,
+    /// The server key and the Device CA (SEC-KEY-*): see `key_ops.rs`.
+    keys: key_ops::KeyBook,
+    /// The AI talk group's root folder and icons (G5): see `ai_admin.rs`.
+    ai: ai_admin::AiAdmin,
     /// Ends once every service connection, WebSockets included, has given back its slot.
     #[cfg(feature = "test-hooks")]
     service_task: tokio::task::JoinHandle<()>,
@@ -990,6 +1026,10 @@ impl Ops {
         // the sessions to `RoomsState::stop_sessions`). The registry already refuses it, so a
         // change that lands later can't bring its keys back.
         self.rooms.device_cut(device_id);
+        // Its AI leases and starts in progress end; the processes keep running (design §4.4).
+        if let Some(ai) = self.ai() {
+            ai.rooms.on_device_revoked(device_id);
+        }
         #[cfg(test)]
         {
             // Released before the hook runs, because the hook may come back here.
@@ -1186,6 +1226,382 @@ impl Ops {
         done
     }
 
+    // ------------------------------------------------------------- execution profiles (S5a)
+
+    /// Plan, check the lock and admit an execution-profile change that is already measured
+    /// (`rooms/exec.rs`), then run it to its end even if the caller goes away. A review answers
+    /// at once and admits nothing.
+    fn exec_change(
+        self: &Arc<Self>,
+        change: crate::rooms::exec::ExecChange,
+    ) -> impl Future<Output = Result<crate::rooms::exec::ExecDone, crate::rooms::ChangeError>>
+    + Send
+    + use<> {
+        use crate::rooms::ChangeError;
+        use crate::rooms::exec::{ExecDone, ExecPlan};
+        let admitted = (|| {
+            let write = match self.rooms.exec_plan(&change)? {
+                // A change that needs the owner's word never only tightens: during the lock it
+                // is refused at once, not reviewed first.
+                ExecPlan::Review(r) => {
+                    self.exec_lock_allows(false)?;
+                    return Ok(Err(ExecDone::Review(r)));
+                }
+                ExecPlan::Write(w) => w,
+            };
+            self.exec_lock_allows(write.tightening)?;
+            match self.saves.admit(Work::Config) {
+                Ok(permit) => Ok(Ok(permit)),
+                Err(NotAdmitted::ShuttingDown) => Err(ChangeError::ShuttingDown),
+                Err(NotAdmitted::Busy) => Err(ChangeError::Busy),
+            }
+        })();
+        let ops = self.clone();
+        async move {
+            let permit = match admitted? {
+                Ok(permit) => permit,
+                Err(review) => return Ok(review),
+            };
+            let runtime = ops.runtime.clone();
+            detached(&runtime, async move {
+                let _permit = permit;
+                ops.run_exec(change).await
+            })
+            .await
+        }
+    }
+
+    /// The AI rooms, once the network (and the phone-facing rooms) started.
+    fn ai(&self) -> Option<&Arc<crate::rooms::live::ai_rooms::AiLive>> {
+        self.state.live.get()?.ai.get()
+    }
+
+    /// Open `history.db` for the AI rooms (S7) and keep its checkpoint in the store: right away
+    /// if the open asks for it, then every so often (a task that ends with the Bridge), and at a
+    /// normal stop. If it can't be opened, the AI rooms run without a history: nothing they do
+    /// is sent or written to a child (fail closed, `history.unavailable`).
+    async fn open_history(
+        self: &Arc<Self>,
+        data_dir: Option<std::path::PathBuf>,
+        key: bridge_storage::history::HistoryKey,
+        checkpoint: Option<bridge_storage::history::HistoryCheckpoint>,
+    ) -> Arc<dyn crate::rooms::live::ai_log::EventLog> {
+        use bridge_storage::history::History;
+        let unavailable = || -> Arc<dyn crate::rooms::live::ai_log::EventLog> {
+            Arc::new(crate::rooms::live::ai_log::Unavailable)
+        };
+        let Some(dir) = data_dir else {
+            return unavailable();
+        };
+        let (history, report) = match History::open(dir, key, checkpoint).await {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::error!(error = %e, "the AI rooms' conversation history could not be opened; their input stays locked");
+                return unavailable();
+            }
+        };
+        if report.rolled_back {
+            tracing::warn!(reason = ?report.reason.as_ref().map(|r| r.code()), "the AI rooms' conversation history was older than expected; it starts a new epoch and phones resynchronize");
+        }
+        let _ = self.history.set(history.clone());
+        if report.needs_checkpoint {
+            self.save_history_checkpoint().await;
+        }
+        let weak = Arc::downgrade(self);
+        // A shutdown cancels the network first: from then on the shutdown saves the last
+        // checkpoint itself (`finish_shutdown`), and this one does not race the store's close.
+        let stop = self.network.clone();
+        self.runtime.spawn(async move {
+            let mut every = tokio::time::interval(HISTORY_CHECKPOINT_EVERY);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return,
+                    _ = every.tick() => {}
+                }
+                let Some(ops) = weak.upgrade() else {
+                    return;
+                };
+                if ops.network.is_cancelled() {
+                    return;
+                }
+                ops.save_history_checkpoint().await;
+            }
+        });
+        Arc::new(history)
+    }
+
+    /// Save the history's checkpoint in the store if it is due. "Must not go backwards" means
+    /// the store already holds a newer one: counted as saved.
+    async fn save_history_checkpoint(&self) {
+        let Some(h) = self.history.get() else {
+            return;
+        };
+        let Some(c) = h.checkpoint_due() else {
+            return;
+        };
+        match self.store.save_history_checkpoint(c).await {
+            Ok(()) | Err(StoreError::Refused(_)) => h.checkpoint_saved(c),
+            Err(e) => tracing::warn!(error = %e, "the history checkpoint was not saved"),
+        }
+    }
+
+    /// An execution-profile change in memory, then (S6 required (a)) every AI session of that
+    /// profile ends: a disable, an update, a reapproval or a mark. After the rooms mutex is
+    /// released: the AI rooms read the profiles under it. A change of the folder labels only
+    /// ends nothing (display only, outside the digest).
+    fn exec_apply(&self, write: crate::rooms::exec::ExecWrite) {
+        let id = write.profile_id().to_owned();
+        let content = write.changes_content();
+        self.rooms.exec_apply(write);
+        if content {
+            self.exec_changed(&id);
+        }
+    }
+
+    fn exec_changed(&self, id: &str) {
+        if let Some(ai) = self.ai() {
+            ai.rooms.on_profile_changed(id);
+        }
+    }
+
+    /// The internal `AiRootChanged` notification (G5: the PC owner saved another root folder,
+    /// `AiSettingsChange::root_changed`). Every running lane of the AI talk group ends with
+    /// `ai.root_changed`; nothing starts again by itself (G7).
+    /// Returns how many lanes were running and ended.
+    pub(crate) fn ai_root_changed(&self) -> usize {
+        self.state
+            .live
+            .get()
+            .map_or(0, |live| live.ai_root_changed())
+    }
+
+    /// How many AI talk group lanes run now (the root review's `runningLanes`).
+    pub(crate) fn ai_running_lanes(&self) -> usize {
+        self.state
+            .live
+            .get()
+            .map_or(0, |live| live.ai_running_lanes())
+    }
+
+    /// An AI room's identity check found `reasons` (S6b): the profile needs the PC again, in
+    /// memory at once, then saved with an `execIdentityMismatch` entry; its sessions end.
+    async fn exec_room_mismatch(
+        self: Arc<Self>,
+        id: String,
+        room: String,
+        reasons: Vec<bridge_rooms::exec_profile::ReapprovalReason>,
+    ) {
+        use bridge_storage::exec_profiles::ExecStateRecord;
+        let _order = self.rooms.changes.lock().await;
+        let marked = self.rooms.exec_mark(&id, &reasons);
+        self.exec_changed(&id);
+        let Some((expected, state, saved)) = marked else {
+            // Gone or disabled meanwhile: nothing to mark.
+            return;
+        };
+        debug_assert_eq!(state, ExecStateRecord::NeedsReapproval);
+        let mut detail = format!("profile={id} room={room}");
+        for r in &reasons {
+            detail.push_str(" reason=");
+            detail.push_str(r.as_str());
+        }
+        let note = bridge_storage::AuditNote {
+            at: OffsetDateTime::now_utc(),
+            event: bridge_storage::AuditEvent::ExecIdentityMismatch,
+            device_id: None,
+            detail: Some(detail),
+        };
+        let Ok(_permit) = self.saves.admit(Work::Remote) else {
+            tracing::error!(profile = %id, "an execution profile that needs the PC again was not saved (not admitted); it needs the PC until the next start, which checks again");
+            return;
+        };
+        let call = self
+            .store
+            .set_exec_profile_state(&id, expected, state, saved, note);
+        match self.write(call).await {
+            Ok(()) | Err(StoreError::AnchorBehind(_)) => {}
+            Err(e) => {
+                tracing::error!(profile = %id, error = %e, "an execution profile that needs the PC again was not saved");
+            }
+        }
+    }
+
+    /// **Fail closed during the emergency lock:** only a disable or an update that only narrows.
+    fn exec_lock_allows(&self, tightening: bool) -> Result<(), crate::rooms::ChangeError> {
+        if !tightening && self.state.is_emergency_locked() {
+            return Err(crate::rooms::ChangeError::Locked);
+        }
+        Ok(())
+    }
+
+    /// The admitted change, under [`crate::rooms::Rooms::changes`]: plan again, check the lock
+    /// again, write with its audit entry in one commit, then memory.
+    async fn run_exec(
+        &self,
+        change: crate::rooms::exec::ExecChange,
+    ) -> Result<crate::rooms::exec::ExecDone, crate::rooms::ChangeError> {
+        use crate::rooms::ChangeError;
+        use crate::rooms::exec::{ExecDone, ExecPlan, StoreOp};
+        use bridge_storage::exec_profiles::ExecStateRecord;
+        let _order = self.rooms.changes.lock().await;
+        // The state may have changed since the check before admission; then the owner sees the
+        // new review, and nothing is written.
+        let write = match self.rooms.exec_plan(&change)? {
+            ExecPlan::Review(r) => {
+                self.exec_lock_allows(false)?;
+                return Ok(ExecDone::Review(r));
+            }
+            ExecPlan::Write(w) => *w,
+        };
+        self.exec_lock_allows(write.tightening)?;
+        let note = write.note.clone();
+        let result = match write.op.clone() {
+            StoreOp::Create(record) => {
+                self.write(self.store.create_exec_profile(record, note))
+                    .await
+            }
+            StoreOp::Update { expected, record } => {
+                self.write(self.store.update_exec_profile(expected, record, note))
+                    .await
+            }
+            StoreOp::Disable { id, expected } => {
+                let call = self.store.set_exec_profile_state(
+                    &id,
+                    expected,
+                    ExecStateRecord::Disabled,
+                    vec![],
+                    note,
+                );
+                self.write(call).await
+            }
+            // AI group agent metadata (G5): digest and state stay.
+            StoreOp::Agent {
+                id,
+                expected,
+                agent,
+            } => {
+                let call = self
+                    .store
+                    .set_exec_profile_agent(&id, expected, agent, note);
+                self.write(call).await
+            }
+        };
+        // The store's cross-record checks (G5): another profile has the handle, or a `custom:`
+        // icon is not stored. Nothing was written; said as what it is.
+        match &result {
+            Err(StoreError::Refused("the agent handle is already in use")) => {
+                return Err(ChangeError::AlreadyExists);
+            }
+            Err(StoreError::Refused("no such agent icon")) => return Err(ChangeError::NotFound),
+            Err(StoreError::Refused("the agent metadata is malformed")) => {
+                return Err(ChangeError::InvalidProfile);
+            }
+            _ => {}
+        }
+        let outcome = write.outcome.clone();
+        let done = |protection_behind| {
+            Ok(ExecDone::Changed {
+                outcome: outcome.clone(),
+                protection_behind,
+            })
+        };
+        // The lock may have come on while the write ran. What is on disk can't be taken back,
+        // but a change that loosens (create, reapprove, widening) must not reach memory then:
+        // it shows at the next start, and the owner is told that it is unknown. A disable or a
+        // narrowing stays in effect.
+        let locked_out = !write.tightening && self.state.is_emergency_locked();
+        let unknown_after_lock = || {
+            tracing::error!(
+                "an execution profile change was saved while the emergency lock came on; it is not in effect until a restart"
+            );
+            ChangeError::SaveUnknown("the emergency lock came on during the write".to_owned())
+        };
+        match result {
+            Ok(()) if locked_out => Err(unknown_after_lock()),
+            Err(StoreError::AnchorBehind(_)) if locked_out => Err(unknown_after_lock()),
+            Ok(()) => {
+                self.exec_apply(write);
+                done(false)
+            }
+            Err(StoreError::AnchorBehind(_)) => {
+                self.exec_apply(write);
+                done(true)
+            }
+            Err(e) if e.nothing_written() => Err(ChangeError::NotSaved(e.to_string())),
+            Err(e) => {
+                // A disable or a narrowing may be on disk: keep it in effect. A new or loosened
+                // profile stays out until a restart shows what was saved.
+                if write.tightening {
+                    self.exec_apply(write);
+                }
+                tracing::error!(error = %e, "it is unknown whether an execution profile change was saved");
+                Err(ChangeError::SaveUnknown(e.to_string()))
+            }
+        }
+    }
+
+    /// The identity check of one profile against its files now (design §3.3). A difference
+    /// makes it need the PC again: in memory at once, whatever the write does, then saved with an
+    /// `execIdentityMismatch` entry in the same commit. Returns the reasons found (empty: as
+    /// approved). `Err(FileUnreadable)`: a file can't be opened now, nothing changes. `Err(Busy)`: the
+    /// profile changed while the files were read; that result is dropped and nothing changes
+    /// (check again).
+    async fn exec_identity_check(
+        self: Arc<Self>,
+        id: String,
+    ) -> Result<Vec<bridge_rooms::exec_profile::ReapprovalReason>, crate::rooms::ChangeError> {
+        use crate::rooms::ChangeError;
+        use bridge_storage::exec_profiles::ExecStateRecord;
+        let spec = self.rooms.exec_spec(&id).ok_or(ChangeError::NotFound)?;
+        // The profile this check looks at. If an update, a reapproval or another check changed
+        // it while the files were read, the result is about something else: it is dropped.
+        let checked = self.rooms.exec_digest(&id).ok_or(ChangeError::NotFound)?;
+        let reasons =
+            tokio::task::spawn_blocking(move || crate::rooms::exec::identity_reasons(&spec))
+                .await
+                .map_err(|_| ChangeError::Internal)??;
+        if reasons.is_empty() {
+            return match self.rooms.exec_digest(&id) {
+                Some(now) if now == checked => Ok(reasons),
+                _ => Err(ChangeError::Busy),
+            };
+        }
+        let _order = self.rooms.changes.lock().await;
+        if self.rooms.exec_digest(&id) != Some(checked) {
+            return Err(ChangeError::Busy);
+        }
+        let marked = self.rooms.exec_mark(&id, &reasons);
+        // S6 required (a): its AI sessions end.
+        self.exec_changed(&id);
+        let Some((expected, state, saved)) = marked else {
+            return Err(ChangeError::NotFound);
+        };
+        debug_assert_eq!(state, ExecStateRecord::NeedsReapproval);
+        let mut detail = format!("profile={id}");
+        for r in &reasons {
+            detail.push_str(" reason=");
+            detail.push_str(r.as_str());
+        }
+        let note = bridge_storage::AuditNote {
+            at: OffsetDateTime::now_utc(),
+            event: bridge_storage::AuditEvent::ExecIdentityMismatch,
+            device_id: None,
+            detail: Some(detail),
+        };
+        let call = self
+            .store
+            .set_exec_profile_state(&id, expected, state, saved, note);
+        match self.write(call).await {
+            Ok(()) | Err(StoreError::AnchorBehind(_)) => Ok(reasons),
+            Err(e) => {
+                // It needs the PC until the next start anyway; the start checks again.
+                tracing::error!(profile = %id, error = %e, "an execution profile that needs the PC again was not saved");
+                Err(ChangeError::SaveUnknown(e.to_string()))
+            }
+        }
+    }
+
     // ------------------------------------------------------------- network settings, permissions
 
     /// Save the network settings (they take effect at the next start). Checked, admitted
@@ -1214,7 +1630,8 @@ impl Ops {
                     return Err(ChangeError::InvalidSetting);
                 }
             }
-            if settings.lan_access && self.state.is_emergency_locked() {
+            if (settings.lan_access || settings.external_access) && self.state.is_emergency_locked()
+            {
                 return Err(ChangeError::Locked);
             }
             match self.saves.admit(Work::Config) {
@@ -1231,16 +1648,20 @@ impl Ops {
                 let _permit = permit;
                 let _order = ops.settings_writes.lock().await;
                 // Again, right before the write: a lock that came after admission refuses it too.
-                if settings.lan_access && ops.state.is_emergency_locked() {
+                if (settings.lan_access || settings.external_access)
+                    && ops.state.is_emergency_locked()
+                {
                     return Err(ChangeError::Locked);
                 }
                 let detail = format!(
-                    "network lanAccess={} lanAddress={} servicePort={} pairingPort={} serverName={}",
+                    "network lanAccess={} lanAddress={} servicePort={} pairingPort={} serverName={} externalAccess={} externalHost={}",
                     if settings.lan_access { "on" } else { "off" },
                     settings.lan_address.as_deref().unwrap_or("-"),
                     settings.service_port,
                     settings.pairing_port,
                     if settings.server_name.is_some() { "custom" } else { "default" },
+                    if settings.external_access { "on" } else { "off" },
+                    settings.external_host.as_deref().unwrap_or("-"),
                 );
                 let note = bridge_storage::AuditNote {
                     at: OffsetDateTime::now_utc(),
@@ -1264,6 +1685,7 @@ impl Ops {
                 };
                 tracing::warn!(
                     lan_access = settings.lan_access,
+                    external_access = settings.external_access,
                     "network settings saved: they take effect when the Bridge starts the next time"
                 );
                 ops.network_info
@@ -1363,6 +1785,12 @@ impl Ops {
         let connections_cut = cut.cut();
         // Every approval challenge is void, and every remote session ends (S5-2).
         self.rooms.emergency_locked();
+        // AI rooms: input refused, queues and leases gone; the CLIs keep running (T54).
+        // Read again under the rooms' own mutex: an unlock that overtook this must not leave the
+        // rooms locked (and the same the other way round in `unlock`).
+        if let Some(ai) = self.ai() {
+            ai.rooms.sync_emergency(|| self.state.is_emergency_locked());
+        }
         if let Some(save) = save {
             self.spawn_lock_save(save);
         }
@@ -1428,6 +1856,9 @@ impl Ops {
         let (mut on_disk, result) = self.write_emergency(false).await;
         // Compares and clears in one step: a newer lock may have arrived during the write.
         if result.is_ok() && self.saves.lift_lock(expected) {
+            if let Some(ai) = self.ai() {
+                ai.rooms.sync_emergency(|| self.state.is_emergency_locked());
+            }
             return UnlockOutcome::Unlocked;
         }
         let mut error = result.clone().err();
@@ -1577,6 +2008,7 @@ impl Ops {
                 handshake_timeout: cfg.handshake_timeout,
                 request_timeout: Some(cfg.pairing_request_timeout),
                 sources: cfg.pairing_sources,
+                accept: cfg.accepted_sources(),
             },
             stop.clone(),
         );
@@ -1713,13 +2145,25 @@ impl Ops {
                     (false, true)
                 }
             };
-        let steps: [&dyn Fn(); 5] = [
+        let steps: [&dyn Fn(); 7] = [
             &|| self.hooks.sync(HookPoint::AfterDrain),
+            // The scheduler fires nothing more (P4b); before the AI rooms end below.
+            &|| {
+                if let Some(live) = self.state.live.get() {
+                    live.stop_scheduler();
+                }
+            },
             &|| self.network.cancel(),
             &|| self.saves.stop_connections(),
             &|| self.stop_pairing_now(),
             // Remote SSH/DB sessions end with the bridge (`session.ended` `shutdown`).
             &|| self.rooms.shutdown_sessions(),
+            // So do the AI rooms' processes (`session.ended` `bridge_restart`); nothing starts.
+            &|| {
+                if let Some(ai) = self.ai() {
+                    ai.rooms.on_bridge_shutdown();
+                }
+            },
         ];
         for step in steps {
             if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
@@ -1794,6 +2238,37 @@ impl Ops {
                 }
             }
         }
+        // The AI rooms' processes were ended by `begin_shutdown`. Before the store closes, wait a
+        // bounded time (`AI_SHUTDOWN_WAIT`, well inside the 20 s of a signal or console close)
+        // for them to be gone: last events emitted, processes reaped, slots given back.
+        if let Some(ai) = self.ai().cloned() {
+            let rooms = ai.clone();
+            let waited = tokio::task::spawn_blocking(move || {
+                rooms.rooms.shutdown_and_wait(AI_SHUTDOWN_WAIT)
+            })
+            .await;
+            if !matches!(waited, Ok(true)) {
+                tracing::warn!("AI rooms were still ending when the store closed");
+            }
+            // Their last events (`session.ended`) recorded, then the history closed with its
+            // checkpoint in the store (S7).
+            ai.flush().await;
+        }
+        if let Some(h) = self.history.get() {
+            if let Ok(c) = h.checkpoint().await {
+                match self.store.save_history_checkpoint(c).await {
+                    Ok(()) | Err(StoreError::Refused(_)) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "the last history checkpoint was not saved")
+                    }
+                }
+            }
+            if h.close().await.is_err() {
+                tracing::error!("the history worker died before it closed");
+            }
+        }
+        // Last-seen times and refusal audits still waiting (review B6).
+        self.flush_pc_admin().await;
         // The only way to an end that was not forced. Do not add a time limit here: this must
         // wait for the worker's thread, because whoever exits before that could still interrupt
         // SQLCipher, or a write by a read.
@@ -1993,6 +2468,174 @@ impl crate::rooms::live::Backend for LiveBackend {
             .upgrade()
             .is_none_or(|ops| ops.state.is_emergency_locked())
     }
+
+    fn device_name(&self, device_id: &str) -> Option<String> {
+        let ops = self.0.upgrade()?;
+        ops.state.registry.get(device_id).map(|d| d.name)
+    }
+
+    fn device_has(&self, device_id: &str, permission: &str) -> bool {
+        self.0.upgrade().is_some_and(|ops| {
+            ops.state
+                .registry
+                .get(device_id)
+                .is_some_and(|d| d.revoked_at.is_none() && d.has(permission))
+        })
+    }
+
+    fn exec_mismatch(
+        &self,
+        profile_id: String,
+        room_id: String,
+        reasons: Vec<bridge_rooms::exec_profile::ReapprovalReason>,
+    ) -> crate::rooms::live::BoxFut<()> {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            if let Some(ops) = ops {
+                ops.exec_room_mismatch(profile_id, room_id, reasons).await;
+            }
+        })
+    }
+
+    /// The AI talk group is wired over the store (`ai.group.v1`).
+    fn talk_store(&self) -> Option<Arc<dyn crate::rooms::talk::TalkStore>> {
+        Some(Arc::new(TalkBackend(self.0.clone())))
+    }
+}
+
+/// The AI talk group's store and root folder (G7, `rooms::talk::TalkStore`).
+struct TalkBackend(Weak<Ops>);
+
+impl TalkBackend {
+    fn fail(e: &StoreError) -> crate::rooms::talk::StoreFail {
+        match e {
+            StoreError::Refused(_) => crate::rooms::talk::StoreFail::Limit,
+            _ => crate::rooms::talk::StoreFail::Internal,
+        }
+    }
+}
+
+impl crate::rooms::talk::TalkStore for TalkBackend {
+    fn participants(
+        &self,
+    ) -> crate::rooms::live::BoxFut<
+        Result<Vec<bridge_storage::ai_group::ParticipantRecord>, crate::rooms::talk::StoreFail>,
+    > {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            let ops = ops.ok_or(crate::rooms::talk::StoreFail::Internal)?;
+            ops.store
+                .ai_participants()
+                .await
+                .map(|m| m.into_values().collect())
+                .map_err(|e| Self::fail(&e))
+        })
+    }
+
+    fn put_participant(
+        &self,
+        record: bridge_storage::ai_group::ParticipantRecord,
+        note: bridge_storage::AuditNote,
+    ) -> crate::rooms::live::BoxFut<Result<(), crate::rooms::talk::StoreFail>> {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            let ops = ops.ok_or(crate::rooms::talk::StoreFail::Internal)?;
+            let _permit = ops
+                .saves
+                .admit(Work::Remote)
+                .map_err(|_| crate::rooms::talk::StoreFail::Internal)?;
+            match ops.write(ops.store.put_ai_participant(record, note)).await {
+                Ok(()) | Err(StoreError::AnchorBehind(_)) => Ok(()),
+                Err(e) => Err(Self::fail(&e)),
+            }
+        })
+    }
+
+    fn remove_participant(
+        &self,
+        row_id: String,
+        note: bridge_storage::AuditNote,
+    ) -> crate::rooms::live::BoxFut<Result<(), crate::rooms::talk::StoreFail>> {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            let ops = ops.ok_or(crate::rooms::talk::StoreFail::Internal)?;
+            let _permit = ops
+                .saves
+                .admit(Work::Remote)
+                .map_err(|_| crate::rooms::talk::StoreFail::Internal)?;
+            match ops
+                .write(ops.store.remove_ai_participant(&row_id, note))
+                .await
+            {
+                Ok(()) | Err(StoreError::AnchorBehind(_)) => Ok(()),
+                Err(StoreError::Refused(_)) => Err(crate::rooms::talk::StoreFail::NotFound),
+                Err(e) => Err(Self::fail(&e)),
+            }
+        })
+    }
+
+    fn settings(
+        &self,
+    ) -> crate::rooms::live::BoxFut<
+        Result<Option<bridge_storage::ai_group::AiSettings>, crate::rooms::talk::StoreFail>,
+    > {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            let ops = ops.ok_or(crate::rooms::talk::StoreFail::Internal)?;
+            ops.store.ai_settings().await.map_err(|e| Self::fail(&e))
+        })
+    }
+
+    fn icon(
+        &self,
+        id: String,
+    ) -> crate::rooms::live::BoxFut<Result<Option<Vec<u8>>, crate::rooms::talk::StoreFail>> {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            let ops = ops.ok_or(crate::rooms::talk::StoreFail::Internal)?;
+            ops.store.agent_icon(&id).await.map_err(|e| Self::fail(&e))
+        })
+    }
+
+    fn list_projects(
+        &self,
+        root: &bridge_storage::ai_group::AiSettings,
+    ) -> Result<crate::rooms::talk::Projects, String> {
+        let ctx = self.root_context()?;
+        crate::rooms::talk::chat_root_projects(root, &ctx)
+    }
+
+    fn resolve_cwd(
+        &self,
+        root: &bridge_storage::ai_group::AiSettings,
+        project: Option<&str>,
+    ) -> Result<String, String> {
+        let ctx = self.root_context()?;
+        crate::rooms::talk::chat_root_cwd(root, &ctx, project)
+    }
+
+    fn resolve_lane_cwd(
+        &self,
+        root: &bridge_storage::ai_group::AiSettings,
+        project: Option<&str>,
+    ) -> Result<crate::rooms::talk::ResolvedCwd, String> {
+        let ctx = self.root_context()?;
+        crate::rooms::talk::chat_root_resolve(root, &ctx, project)
+    }
+}
+
+impl TalkBackend {
+    /// The same forbidden places the PC's root check uses (G5 `ai_admin::root_context`). Read
+    /// for each call (blocking: called off the runtime's workers). Unknown: `root_forbidden`
+    /// (fail closed).
+    fn root_context(&self) -> Result<bridge_os::chat_root::RootContext, String> {
+        let ops = self
+            .0
+            .upgrade()
+            .ok_or_else(|| "root_forbidden".to_owned())?;
+        ai_admin::root_context(ops.state.config.data_dir.clone())
+            .map_err(|_| "root_forbidden".to_owned())
+    }
 }
 
 /// Start `fut` now, and run it to completion even if the returned future is dropped. A panic
@@ -2102,7 +2745,13 @@ impl Bridge {
         match running {
             crate::config::NetworkStatus::Lan(ip) => tracing::warn!(
                 %ip,
-                "SAME-NETWORK ACCESS IS ON: phones on this PC's network can connect (internet access stays refused)"
+                "SAME-NETWORK ACCESS IS ON: phones on this PC's network can connect (internet access is off)"
+            ),
+            crate::config::NetworkStatus::External => tracing::warn!(
+                host = %config.advertised_host,
+                service = %config.service_addr,
+                pairing = %config.pairing_addr,
+                "INTERNET ACCESS IS ON (owner's switch): listening on every address of this PC and accepting public source addresses. Pairing still needs the owner's approval on this PC and every connection needs mTLS; port forwarding on the router is the owner's own action"
             ),
             crate::config::NetworkStatus::AddressMissing(ip) => tracing::warn!(
                 %ip,
@@ -2130,15 +2779,23 @@ impl Bridge {
         };
         let identity: Arc<BridgeIdentity> = Arc::new(loaded.identity);
         // The persisted lock is in place before any connection can be accepted. Device ids are
-        // unique: they are the key of the verified store.
+        // unique: they are the key of the verified store. Stored AI rooms are only loaded here;
+        // `start_network` brings them back `interrupted` (nothing runs).
         let rooms =
-            crate::rooms::RoomsState::load(loaded.rooms, &loaded.devices, &identity.bridge_id);
+            crate::rooms::RoomsState::load(loaded.rooms, &loaded.devices, &identity.bridge_id)
+                .with_exec_profiles(loaded.exec_profiles);
         let rooms = Arc::new(crate::rooms::Rooms::new(rooms));
         let (saves, registry, conns) = Saves::new(loaded.devices, loaded.emergency_locked, start);
+        saves.restore_cert_grace(loaded.cert_grace);
         let state = Arc::new(BridgeState::new(config.clone(), identity, registry, conns));
         Ok(PreparedBridge {
             config,
             store,
+            history_key: loaded.history_key,
+            history_checkpoint: loaded.history_checkpoint,
+            last_seen: loaded.last_seen,
+            retention: loaded.retention,
+            pending_server_key: loaded.pending_server_key,
             state,
             saves,
             first_run: loaded.first_run,
@@ -2181,6 +2838,11 @@ impl PreparedBridge {
         let Self {
             config,
             store,
+            history_key,
+            history_checkpoint,
+            last_seen,
+            retention,
+            pending_server_key,
             mut state,
             saves,
             first_run,
@@ -2254,6 +2916,7 @@ impl PreparedBridge {
                 handshake_timeout: config.handshake_timeout,
                 request_timeout: None,
                 sources: config.service_sources,
+                accept: config.accepted_sources(),
             },
             ListenerStop::new(network.clone()),
         ));
@@ -2265,6 +2928,7 @@ impl PreparedBridge {
             "service listener started (mTLS)"
         );
         let ops = Arc::new(Ops {
+            history: std::sync::OnceLock::new(),
             saves,
             rooms,
             hooks: state.hooks.clone(),
@@ -2274,11 +2938,15 @@ impl PreparedBridge {
             emergency_writes: tokio::sync::Mutex::new(()),
             pairing_starts: tokio::sync::Mutex::new(()),
             pairing_start_slots: Arc::new(Semaphore::new(MAX_PAIRING_STARTS)),
+            exec_measure_slots: Arc::new(Semaphore::new(crate::rooms::exec::MEASURE_SLOTS)),
             pairing_listener: Mutex::new(None),
             pairing_qr: Mutex::new(None),
             network_info: Mutex::new(network_info),
             pairing_port: config.pairing_addr.port(),
             settings_writes: tokio::sync::Mutex::new(()),
+            pc: pc_admin::PcAdmin::new(last_seen, retention),
+            keys: key_ops::KeyBook::new(pending_server_key),
+            ai: ai_admin::AiAdmin::new(),
             service_addr,
             first_run,
             network,
@@ -2306,10 +2974,97 @@ impl PreparedBridge {
             Arc::new(LiveBackend(Arc::downgrade(&ops))),
             host_keys,
         );
-        let _ = ops.state.live.set(live);
-        Ok(BridgeHandle { ops, owner: true })
+        let _ = ops.state.live.set(live.clone());
+        let _ = ops.state.renew.set(renew_ops::OpsRenewer::new(&ops));
+        let _ = ops.state.key_acks.set(key_ops::OpsKeyAcks::new(&ops));
+        ops.publish_key_notice();
+        ops.spawn_pc_admin();
+        // AI rooms (S6b): stored ones come back `interrupted`, none starts by itself. After the
+        // line above, so that a lock or revocation from now on reaches them through the hooks;
+        // a lock from before is read by `enable_ai` itself.
+        let log = ops
+            .open_history(config.data_dir.clone(), history_key, history_checkpoint)
+            .await;
+        live.enable_ai(
+            Arc::new(crate::rooms::ai::PtyLauncher),
+            Arc::new(bridge_rooms::clock::SystemClock),
+            crate::rooms::ai::bridge_environment(),
+            log,
+        )
+        .await;
+        let handle = BridgeHandle { ops, owner: true };
+        // G5's root-change hook (G7): the AI talk group's lanes. After `enable_ai`, so that a
+        // root change from now on ends them; before it nothing could run a lane.
+        let hook = Arc::new(LaneRootHook(Arc::downgrade(&handle.ops)));
+        if !handle.set_ai_root_hook(hook) {
+            tracing::error!("the AI root hook was already registered");
+        }
+        // The orchestrator and MCP wiring (P3e2). Inert while every build gate is off (this
+        // build): the switches and the port are not even read, no listener is bound, no token is
+        // issued, and the task store below is never used (`enable_orchestration` builds no
+        // orchestrator unless `delegation_read` or `scheduler` is in effect).
+        // The profiles' stored `mcp` permission (approved profiles only). Read only when a lane
+        // starts with MCP in effect or by the orchestrator, so inert while the gates are off.
+        let mut startup = crate::rooms::live::ai_rooms::OrchStartup {
+            profiles: Some(Arc::new(
+                crate::rooms::ai::mcp_profiles::ExecMcpProfiles::new(&handle.ops.rooms),
+            )),
+            ..Default::default()
+        };
+        // The orchestrator's tasks in `history.db` plus the store's standing approvals and
+        // schedules (P3b adapter). No history (it could not be opened): no task store, so no
+        // orchestrator (fail closed). Building it reads nothing.
+        if let Some(history) = handle.ops.history.get().cloned() {
+            // The scheduler's records (store, rollback-protected cursor) and the occurrence
+            // claim (history). Used only when `scheduler` is in effect (never in this build).
+            startup.sched_store = Some(Arc::new(crate::sched::ports::StorageSched {
+                store: handle.ops.store.clone(),
+                history: history.clone(),
+            }));
+            startup.task_store = Some(Arc::new(crate::orch::store_impl::StorageTaskStore::new(
+                history,
+                Arc::new(handle.ops.store.clone()),
+                Arc::new(bridge_rooms::clock::SystemClock),
+            )));
+        }
+        if crate::mcp::gate::any_build_gate_on() {
+            if let Ok(Some(f)) = handle.ops.store.ai_features().await {
+                startup.toggles = crate::mcp::gate::toggles_from(&f.owner_toggles);
+            }
+            if let Ok(Some(m)) = handle.ops.store.mcp_settings().await {
+                startup.mcp_port = Some(m.port);
+            }
+        }
+        live.enable_orchestration(startup).await;
+        Ok(handle)
     }
 }
+
+/// G5's [`ai_admin::AiRootHook`] over the AI talk group's lanes (G7): counts the running lanes
+/// for the owner's review, ends them all when the root changed (`session.ended{root_changed}`).
+struct LaneRootHook(Weak<Ops>);
+
+impl ai_admin::AiRootHook for LaneRootHook {
+    fn running_lanes(&self) -> usize {
+        self.0.upgrade().map_or(0, |ops| ops.ai_running_lanes())
+    }
+
+    fn root_changed(&self, change: ai_admin::AiRootChanged) -> usize {
+        let n = self.0.upgrade().map_or(0, |ops| ops.ai_root_changed());
+        tracing::info!(
+            revision = change.revision,
+            lanes = n,
+            "AI root changed; lanes ended"
+        );
+        n
+    }
+}
+
+/// What [`BridgeHandle::schedule_env`] returns: the schedule store and the scheduler, if built.
+type ScheduleEnv = (
+    Arc<dyn crate::sched::ports::SchedStore>,
+    Option<Arc<crate::sched::Scheduler>>,
+);
 
 impl BridgeHandle {
     /// Internal state, for tests only. Even this cannot change devices or the lock.
@@ -2400,6 +3155,99 @@ impl BridgeHandle {
         self.ops.state.conns.connections_by_device()
     }
 
+    /// When `device` was last seen connected (J1), unix seconds: noted every 30 s while it has a
+    /// connection, kept across restarts. `None`: not recorded.
+    pub fn last_seen(&self, device: &str) -> Option<i64> {
+        self.ops.pc.last_seen(device)
+    }
+
+    /// The newest refused connections, newest first, and the count per reason (J2).
+    pub(crate) fn connection_refusals(&self) -> (Vec<crate::refusals::RefusedEntry>, [u64; 5]) {
+        self.ops.state.refusals.recent()
+    }
+
+    /// Every AI room for the PC (J3, B5). `None`: this Bridge runs no AI rooms.
+    pub(crate) fn ai_activity(&self) -> Option<Vec<crate::rooms::live::ai_rooms::AiActivity>> {
+        let live = self.ops.state.live.get()?;
+        Some(live.ai.get()?.activity(live))
+    }
+
+    /// End every AI CLI process (J4): see `Ops::cli_end_all`.
+    pub(crate) fn cli_end_all(
+        &self,
+    ) -> impl Future<Output = Result<pc_admin::CliEnded, crate::rooms::ChangeError>> + Send + use<>
+    {
+        self.ops.cli_end_all()
+    }
+
+    /// The retention periods in effect (H4).
+    pub fn retention(&self) -> bridge_storage::retention::Retention {
+        self.ops.pc.retention()
+    }
+
+    /// Save the retention periods (H4): see `Ops::retention_set`.
+    pub fn retention_set(
+        &self,
+        r: bridge_storage::retention::Retention,
+    ) -> impl Future<Output = Result<bool, crate::rooms::ChangeError>> + Send + use<> {
+        self.ops.retention_set(r)
+    }
+
+    /// Delete one AI room's history on the PC (H4): see `Ops::pc_history_clear`.
+    pub(crate) fn pc_history_clear(
+        &self,
+        room_id: String,
+    ) -> impl Future<Output = Result<bool, pc_admin::PcHistoryError>> + Send + use<> {
+        self.ops.pc_history_clear(room_id)
+    }
+
+    /// The server key, its certificate and an announced next key (SEC-KEY-*), from memory.
+    pub(crate) fn keys_info(&self) -> key_ops::KeysInfo {
+        self.ops.keys_info()
+    }
+
+    /// A new server certificate for the same key (SEC-KEY-02): see `Ops::server_cert_renew`.
+    pub(crate) fn server_cert_renew(
+        &self,
+    ) -> impl Future<Output = Result<(OffsetDateTime, bool), crate::rooms::ChangeError>> + Send + use<>
+    {
+        self.ops.server_cert_renew()
+    }
+
+    /// Announce a next server key (SEC-KEY-04): see `Ops::server_key_prepare`.
+    pub(crate) fn server_key_prepare(
+        &self,
+    ) -> impl Future<Output = Result<(key_ops::NextInfo, bool), crate::rooms::ChangeError>> + Send + use<>
+    {
+        self.ops.server_key_prepare()
+    }
+
+    /// Drop the announced next server key: see `Ops::server_key_cancel`.
+    pub(crate) fn server_key_cancel(
+        &self,
+    ) -> impl Future<Output = Result<(String, bool), crate::rooms::ChangeError>> + Send + use<>
+    {
+        self.ops.server_key_cancel()
+    }
+
+    /// Switch to the announced server key (SEC-KEY-05): see `Ops::server_key_activate`.
+    pub(crate) fn server_key_activate(
+        &self,
+        fingerprint: String,
+    ) -> impl Future<Output = Result<key_ops::KeysReplaced, crate::rooms::ChangeError>> + Send + use<>
+    {
+        self.ops.server_key_activate(fingerprint)
+    }
+
+    /// The CA-lost procedure (SEC-KEY-07): see `Ops::device_ca_reset`. Destructive: every device
+    /// is revoked.
+    pub(crate) fn device_ca_reset(
+        &self,
+    ) -> impl Future<Output = Result<key_ops::KeysReplaced, crate::rooms::ChangeError>> + Send + use<>
+    {
+        self.ops.device_ca_reset()
+    }
+
     pub fn bridge_id(&self) -> &str {
         &self.ops.state.identity.bridge_id
     }
@@ -2421,6 +3269,12 @@ impl BridgeHandle {
 
     pub fn is_emergency_locked(&self) -> bool {
         self.ops.state.is_emergency_locked()
+    }
+
+    /// A `Work::Config` admission for a change run on its own task outside this module (the
+    /// admin pipe's CLI registration writes, `admin/mcp_reg.rs`): held until it ends.
+    pub(crate) fn admit_config_change(&self) -> Result<Permit, crate::rooms::ChangeError> {
+        pc_admin::admitted(&self.ops, Work::Config)
     }
 
     /// What to show the owner. `epoch` goes back into [`Self::emergency_unlock`].
@@ -2834,9 +3688,120 @@ impl BridgeHandle {
         self.ops.permission_set(device_id.to_owned(), granted)
     }
 
+    /// **PC only.** Step 1 of an execution-profile change (S5a, `rooms/exec.rs`): open and measure
+    /// the files and folders that the request names, on a blocking thread, with no mutex held and
+    /// nothing admitted. Over [`crate::rooms::exec::MEASURE_LIMIT`], or for a file over
+    /// [`crate::rooms::exec::MEASURE_FILE_MAX`], it is `FileUnreadable`; at most
+    /// [`crate::rooms::exec::MEASURE_SLOTS`] run at once, and one more is `Busy` (the slot is
+    /// held until the blocking thread ended, so a timeout can't pile up work).
+    pub fn exec_measure(
+        &self,
+        request: crate::rooms::exec::ExecRequest,
+    ) -> impl Future<Output = Result<crate::rooms::exec::ExecChange, crate::rooms::ChangeError>>
+    + Send
+    + use<> {
+        use crate::rooms::ChangeError;
+        use crate::rooms::exec::{ExecRequest, MEASURE_LIMIT, measure};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // A reapproval measures what is stored now.
+        let stored = match &request {
+            ExecRequest::Reapprove { id, .. } => self.ops.rooms.exec_spec(id),
+            _ => None,
+        };
+        let slots = self.ops.exec_measure_slots.clone();
+        // Set when nobody waits any more (timeout, or the caller went away): the blocking
+        // thread then stops before it reads the next file.
+        struct GiveUp(Arc<AtomicBool>);
+        impl Drop for GiveUp {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        async move {
+            // Full: refused before anything is read (`NotStarted`: too many operations).
+            let slot = slots.try_acquire_owned().map_err(|_| ChangeError::Busy)?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let _give_up = GiveUp(cancel.clone());
+            let task = tokio::task::spawn_blocking(move || {
+                // Free when the work really ended, not when the timeout did.
+                let _slot = slot;
+                measure(request, stored, &cancel)
+            });
+            match tokio::time::timeout(MEASURE_LIMIT, task).await {
+                Ok(Ok(measured)) => measured,
+                Ok(Err(_)) => Err(ChangeError::Internal),
+                Err(_) => Err(ChangeError::FileUnreadable),
+            }
+        }
+    }
+
+    /// Step 2: plan, admit and run a measured change; see `Ops::exec_change`. Admitted when
+    /// called. A review is answered at once and changes nothing.
+    pub fn exec_change(
+        &self,
+        change: crate::rooms::exec::ExecChange,
+    ) -> impl Future<Output = Result<crate::rooms::exec::ExecDone, crate::rooms::ChangeError>>
+    + Send
+    + use<> {
+        self.ops.exec_change(change)
+    }
+
+    /// The identity check of an execution profile against its files now; see
+    /// `Ops::exec_identity_check`. The start of an AI room (S6) runs it too.
+    pub async fn exec_identity_check(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<bridge_rooms::exec_profile::ReapprovalReason>, crate::rooms::ChangeError> {
+        self.ops
+            .clone()
+            .exec_identity_check(profile_id.to_owned())
+            .await
+    }
+
     /// The SSH/DB room state, for reads (admin lists) and for S5-2.
     pub fn rooms(&self) -> &Arc<crate::rooms::Rooms> {
         &self.ops.rooms
+    }
+
+    /// What the PC's MCP registration commands use (P3g2): the store's orchestration records,
+    /// the static tokens of the MCP endpoint's shared registry, the data directory, the owner's
+    /// home folder and the build gates. `None` before the orchestration wiring exists (no AI
+    /// group store) or without a data directory: every such command is then `internal`.
+    pub(crate) fn mcp_reg_env(&self) -> Option<crate::admin::mcp_reg::McpRegEnv> {
+        let wire = self.ops.state.live.get()?.orch_wire()?;
+        let data_dir = self.ops.state.config.data_dir.clone()?;
+        Some(crate::admin::mcp_reg::McpRegEnv {
+            store: Arc::new(mcp_reg_env::OpsMcpRegStore {
+                ops: Arc::downgrade(&self.ops),
+            }),
+            tokens: Arc::new(mcp_reg_env::RegistryStaticTokens {
+                registry: wire.registry.clone(),
+            }),
+            data_dir,
+            home: crate::admin::mcp_reg::default_home(),
+            build: bridge_rooms::features::build_enabled,
+        })
+    }
+
+    /// What the PC's schedule commands use (P4e, `admin/schedule.rs`): the schedule records
+    /// (store and history, as the scheduler has them) and the scheduler if one was built (the
+    /// `scheduler` feature was in effect at the start; never in this build). `None`: no history
+    /// (it could not be opened), so no schedule store.
+    pub(crate) fn schedule_env(&self) -> Option<ScheduleEnv> {
+        let history = self.ops.history.get()?.clone();
+        let store: Arc<dyn crate::sched::ports::SchedStore> =
+            Arc::new(crate::sched::ports::StorageSched {
+                store: self.ops.store.clone(),
+                history,
+            });
+        let scheduler = self
+            .ops
+            .state
+            .live
+            .get()
+            .and_then(|l| l.orch_wire())
+            .and_then(|w| w.scheduler());
+        Some((store, scheduler))
     }
 
     /// The persistent host-key trust store for the SSH adapter (S5-2). An unknown key is kept as
@@ -3089,6 +4054,12 @@ impl Drop for BridgeHandle {
         self.ops.network.cancel();
         self.ops.saves.stop_connections();
         self.ops.rooms.shutdown_sessions();
+        if let Some(live) = self.ops.state.live.get() {
+            live.stop_scheduler();
+        }
+        if let Some(ai) = self.ops.ai() {
+            ai.rooms.on_bridge_shutdown();
+        }
     }
 }
 
@@ -5238,10 +6209,21 @@ pub(crate) mod tests {
                 let session = h.active_pairing().unwrap();
                 h.cancel_pairing(session).unwrap();
             } else {
-                // Until the session is locked out.
+                // Wrong tokens are only refused (SEC-DOS-04); replays of the token lock the
+                // session out.
                 for _ in 0..10 {
                     let wrong = h.ops.pairing.status(&phone.id, "wrong-token", now);
                     assert!(wrong.is_err());
+                }
+                let replay = bridge_protocol::pairing::CsrRequest {
+                    pairing_token: phone.token.clone(),
+                    csr_der: "AA".into(),
+                    device_name: "phone".into(),
+                    platform: "android".into(),
+                    client_commitment: "A".repeat(43),
+                };
+                for _ in 0..10 {
+                    assert!(h.ops.pairing.submit_csr(&replay, now).is_err());
                 }
             }
         }
@@ -5392,8 +6374,18 @@ pub(crate) mod tests {
         let dir = TestDir::new();
         let (data, root) = (dir.0.data(), dir.0.record_root());
         let (h, _) = start_failing_record(&dir, false).await;
+        let before = save_record(&data, &root);
         seed(&h, "dev-a").await;
-        plant_record(&data, &root, 0, b"AGTREC99 newer");
+        let after = save_record(&data, &root);
+        // The record alternates between two slots, and a write looks again only at the slot it
+        // replaces. The newer record goes there: into the slot that the commit of `seed` did not
+        // write. Which one that is depends on how many commits the start made (the history
+        // checkpoint is one of them), so it is found out, not assumed.
+        let written: Vec<usize> = (0..2)
+            .filter(|&i| before.slot(i) != after.slot(i))
+            .collect();
+        assert_eq!(written.len(), 1, "seed wrote {written:?}");
+        plant_record(&data, &root, 1 - written[0], b"AGTREC99 newer");
         let planted = save_record(&data, &root);
         let lock = within(h.emergency_lock()).await.unwrap_err();
         let behind = matches!(&lock, LockError::RollbackProtectionBehind { .. });
@@ -7109,6 +8101,8 @@ pub(crate) mod tests {
             lan_address: None,
             service_port: port,
             pairing_port: other(28444),
+            external_access: false,
+            external_host: None,
         };
         let h = Bridge::start(dir.config()).await.unwrap();
         within(h.network_set(saved.clone())).await.unwrap();

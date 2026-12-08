@@ -1,0 +1,41 @@
+{
+  "_source": "Hand-written from docs/PROTOCOL.md §11.2 (event table), §11.4 (S7 sync.snapshot / sync.complete / history.page.result / sync.gap) and §11.5 (S9 interaction.detected / interaction.resolved / approval.resolved), 2026-12-07. NOT captured from the Rust bridge (crates/* untouched in S10 review); replace with Rust-generated frames when a fixture exporter exists.",
+  "frames": [
+    {"type": "room.state", "sequence": 11, "payload": {"v": 1, "roomId": "room-ai-1", "kind": "ai", "name": "AI 작업", "profileId": "exec-claude", "profileName": "Claude Code", "phase": "active", "generation": 2, "sessionId": "ses-0f1e", "inputLocked": false, "emergency": false, "lease": {"mine": true, "expiresAt": "2026-12-07T00:02:00Z"}, "pty": {"rows": 40, "cols": 120}, "access": "workdir", "shell": false}},
+    {"type": "room.state", "payload": {"v": 1, "roomId": "room-ai-1", "kind": "ai", "name": "AI 작업", "profileId": "exec-claude", "profileName": null, "phase": "interrupted", "generation": 3, "sessionId": null, "inputLocked": true, "emergency": false, "lease": {"mine": false, "holderName": "iPad"}, "pty": {"rows": 40, "cols": 120}, "access": "workdir", "shell": true, "historyUnavailable": true}},
+    {"type": "message.accepted", "payload": {"v": 1, "roomId": "room-ai-1", "messageId": "msg-1", "state": "accepted", "duplicate": false}},
+    {"type": "message.accepted", "payload": {"v": 1, "roomId": "room-ai-1", "messageId": "msg-1", "state": "failed", "reason": "lease_lost", "duplicate": true}},
+    {"type": "room.create.failed", "payload": {"v": 1, "roomId": "room-ai-2", "stage": "starting", "code": "exec.spawn_failed", "osCode": 2}},
+    {"type": "message.user", "sequence": 12, "payload": {"v": 1, "roomId": "room-ai-1", "messageId": "msg-1", "deviceId": "dev-a", "clientRequestId": "c-1", "text": "hello"}},
+    {"type": "message.user", "sequence": 13, "payload": {"v": 1, "roomId": "room-ai-1", "messageId": "msg-2", "deviceId": "dev-a", "clientRequestId": "c-2", "redacted": true}},
+    {"type": "message.delivery", "sequence": 14, "payload": {"v": 1, "roomId": "room-ai-1", "messageId": "msg-1", "state": "queued"}},
+    {"type": "message.delivery", "sequence": 15, "payload": {"v": 1, "roomId": "room-ai-1", "messageId": "msg-1", "state": "failed", "reason": "history_unavailable"}},
+    {"type": "message.delta", "payload": {"v": 1, "roomId": "room-ai-1", "generation": 2, "messageId": "out-1", "text": "생각", "replaceFrom": 0}},
+    {"type": "message.output", "sequence": 16, "payload": {"v": 1, "roomId": "room-ai-1", "generation": 2, "messageId": "out-1", "origin": "cli", "format": "plain", "text": "done", "confidence": "normal", "truncated": false, "masked": false, "screen": false}},
+    {"type": "screen.snapshot", "payload": {"v": 1, "roomId": "room-ai-1", "generation": 2, "rev": 7, "rows": [{"i": 0, "text": "> "}, {"i": 1, "text": "", "masked": true}], "cursor": {"row": 0, "col": 2}, "alt": false}},
+    {"type": "room.activity", "payload": {"v": 1, "roomId": "room-ai-1", "state": "quiet", "sinceMs": 1500}},
+    {"type": "interaction.detected", "sequence": 17, "payload": {"v": 1, "roomId": "room-ai-1", "requestId": "ir-1", "sessionId": "ses-0f1e", "generation": 2, "source": "pty_detected", "verificationLevel": "detected", "kind": "yes_no", "title": "Overwrite notes.txt? [y/N]", "rawExcerpt": "Overwrite notes.txt? [y/N]", "options": [{"id": "yes", "label": "y"}, {"id": "no", "label": "N"}], "screenDigest": "sha256:576dd8416de5619ea001d9662291d62444d1292a38e96956bc4651c01f14bca1", "actionDigest": "sha256:576dd8416de5619ea001d9662291d62444d1292a38e96956bc4651c01f14bca1", "expiresAt": "2026-12-07T00:05:00Z", "signOptions": ["yes"]}},
+    {"type": "interaction.detected", "sequence": 18, "payload": {"v": 1, "roomId": "room-ai-1", "requestId": "ir-2", "sessionId": null, "generation": 2, "source": "pty_detected", "verificationLevel": "detected", "kind": "menu", "title": "Pick one", "rawExcerpt": "Pick one\n❯ 1. a\n  2. b", "options": [], "screenDigest": "sha256:576dd8416de5619ea001d9662291d62444d1292a38e96956bc4651c01f14bca1"}},
+    {"type": "approval.resolved", "payload": {"v": 1, "roomId": "room-ai-1", "requestId": "ir-1", "optionId": "yes", "state": "consumed"}},
+    {"type": "interaction.resolved", "sequence": 19, "payload": {"v": 1, "roomId": "room-ai-1", "requestId": "ir-1", "state": "consumed", "deviceId": "dev-a", "optionId": "yes"}},
+    {"type": "interaction.resolved", "sequence": 20, "payload": {"v": 1, "roomId": "room-ai-1", "requestId": "ir-1", "state": "sent"}},
+    {"type": "interaction.resolved", "sequence": 21, "payload": {"v": 1, "roomId": "room-ai-1", "requestId": "ir-1", "state": "unconfirmed", "reason": "bridge_restart"}},
+    {"type": "interaction.resolved", "sequence": 22, "payload": {"v": 1, "roomId": "room-ai-1", "requestId": "ir-2", "state": "stale", "reason": "exited"}},
+    {"type": "lease.lost", "payload": {"v": 1, "roomId": "room-ai-1", "byDeviceName": "iPad"}},
+    {"type": "session.ended", "sequence": 23, "payload": {"v": 1, "roomId": "room-ai-1", "generation": 2, "sessionId": "ses-0f1e", "reason": "exited", "exitCode": 0}},
+    {"type": "room.history_cleared", "sequence": 24, "payload": {"v": 1, "roomId": "room-ai-1"}},
+    {"type": "history.unavailable", "payload": {"v": 1, "roomId": "room-ai-1", "code": "history.unavailable"}},
+    {"type": "stream.gap", "payload": {"v": 1, "roomId": "room-ai-1", "generation": 2, "reason": "output_limit", "droppedBytes": 70000, "messageIds": ["out-2"]}},
+    {"type": "stream.gap", "payload": {"v": 1, "roomId": "room-ai-1", "generation": 2, "reason": "interaction_limit", "droppedCount": 3}},
+    {"type": "sync.gap", "payload": {"v": 1, "fromSequence": 25, "toSequence": 27}},
+    {"type": "sync.snapshot", "payload": {"v": 1, "sequence": 30, "historyEpoch": "0123456789abcdef0123456789abcdef", "gap": true, "rooms": [{"roomId": "room-ai-1", "state": {"v": 1, "roomId": "room-ai-1", "kind": "ai", "name": "AI 작업", "profileId": "exec-claude", "profileName": "Claude Code", "phase": "active", "generation": 2, "sessionId": "ses-0f1e", "inputLocked": false, "emergency": false, "lease": {"mine": true}, "pty": {"rows": 40, "cols": 120}, "access": "workdir", "shell": false, "historyUnavailable": false}, "events": [{"seq": 16, "type": "message.output", "timestamp": "2026-12-07T00:00:01.000Z", "payload": {"v": 1, "roomId": "room-ai-1", "generation": 2, "messageId": "out-1", "origin": "cli", "format": "plain", "text": "done", "confidence": "low", "truncated": true, "masked": true, "screen": true}}], "more": true, "history": "damaged"}]}},
+    {"type": "sync.complete", "payload": {"sequence": 30, "historyEpoch": "0123456789abcdef0123456789abcdef", "historyUnavailable": ["room-ai-1"]}},
+    {"type": "sync.complete", "payload": {"sequence": 0}},
+    {"type": "history.page.result", "payload": {"v": 1, "roomId": "room-ai-1", "events": [{"seq": 12, "type": "message.user", "timestamp": "2026-12-07T00:00:00Z", "payload": {"v": 1, "roomId": "room-ai-1", "messageId": "msg-1", "deviceId": "dev-a", "clientRequestId": "c-1", "text": "hello"}}], "more": false}}
+  ],
+  "malformedPersisted": [
+    {"type": "interaction.resolved", "sequence": 40, "payload": {"v": 1, "roomId": "room-ai-1", "requestId": "ir-1", "state": "stale", "reason": "signature_refused"}},
+    {"type": "message.output", "sequence": 41, "payload": {"v": 1, "roomId": "room-ai-1", "generation": 2, "messageId": "out-9", "origin": "cli", "format": "html", "text": "x", "confidence": "normal", "truncated": false, "masked": false, "screen": false}},
+    {"type": "message.user", "sequence": 42, "payload": {"v": 2, "roomId": "room-ai-1", "messageId": "msg-9", "deviceId": "dev-a", "clientRequestId": "c-9", "text": "x"}}
+  ]
+}

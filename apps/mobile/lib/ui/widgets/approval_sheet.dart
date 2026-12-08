@@ -33,6 +33,23 @@ import 'ui_kit.dart';
 /// 모든 값이 배치된 뒤 승인 버튼이 켜지기까지의 최소 시간.
 const Duration kApprovalDwell = Duration(seconds: 1);
 
+/// 시트 경로 [route] 만 닫는다. 위에 다른 경로(대화 상자 등)가 있을 때 `pop` 은 맨 위 경로를 닫아
+/// 버리므로, 그때는 [NavigatorState.removeRoute] 로 이 경로만 없앤다(시트를 띄운 쪽은 [result] 를
+/// 받는다). 이미 닫히는 중이면 아무것도 하지 않는다.
+void closeSheetRoute(BuildContext context, ModalRoute<Object?>? route, bool result) {
+  if (route == null) {
+    Navigator.of(context).pop(result);
+    return;
+  }
+  if (!route.isActive) return;
+  final nav = route.navigator ?? Navigator.of(context);
+  if (route.isCurrent) {
+    nav.pop(result);
+  } else {
+    nav.removeRoute(route, result);
+  }
+}
+
 /// 시트를 띄우고 닫힐 때까지 기다린다. 승인하지 않고 닫히면 거절한다.
 Future<void> showApprovalSheet(
   BuildContext context, {
@@ -71,6 +88,9 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
   Timer? _tick;
   Timer? _dwell;
   AppLock? _lock;
+
+  /// 이 시트의 경로(닫을 때 이것만 없앤다).
+  ModalRoute<Object?>? _route;
   ScrollController? _scroll;
   bool _closing = false;
   bool _ready = false;
@@ -123,6 +143,7 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _route ??= ModalRoute.of(context);
     final lock = AppLockScope.maybeOf(context);
     if (!identical(lock, _lock)) {
       _lock?.removeListener(_onLock);
@@ -137,7 +158,7 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
   void _close(bool approved) {
     if (_closing || !mounted) return;
     _closing = true;
-    Navigator.of(context).pop(approved);
+    closeSheetRoute(context, _route, approved);
   }
 
   @override
@@ -180,6 +201,13 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
       ChallengeKind.dbConnect => 'DB 연결 승인',
       ChallengeKind.sshExec => '명령 실행 승인',
       ChallengeKind.dbQuery => 'SQL 실행 승인',
+      ChallengeKind.dbExport => 'DB 내보내기 승인 (가리지 않은 결과)',
+      // AI 방 승인 화면은 S11(interaction_card). 이 시트로 오지 않지만 종류는 빠짐없이 둔다.
+      ChallengeKind.aiApprove => 'AI CLI 응답 승인',
+      // AI Talk 작업·스케줄 승인은 talk_orch_widgets.dart 의 시트로 간다(이 시트로 오지 않음).
+      ChallengeKind.delegationApprove => '위임 작업 승인',
+      ChallengeKind.scheduleApprove => '스케줄 등록 승인',
+      ChallengeKind.agentConfirm => '에이전트 확인 요청 답',
     };
     final left = _left;
     final urgent = left.inSeconds <= 10;
@@ -217,6 +245,22 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
       key: const ValueKey('approval-hostkey'),
       boxed: isConnect && c.hostKey != null,
     );
+
+    // L3: 키 연결이면 키 이름과 공개키 지문을 함께 보여 준다(서명에 묶인 값 그대로).
+    final sshKey = c.keyId == null
+        ? null
+        : field(
+            'SSH 키 · 공개키 지문',
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                RevealedText(c.keyId!, style: mono),
+                if (c.keyFingerprint != null) RevealedText(c.keyFingerprint!, style: mono),
+              ],
+            ),
+            key: const ValueKey('approval-keyid'),
+            boxed: isConnect,
+          );
 
     return DraggableScrollableSheet(
       expand: false,
@@ -317,6 +361,7 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
                           boxed: true,
                         ),
                       if (isConnect) hostKey,
+                      if (isConnect && sshKey != null) sshKey,
                       field(
                         '작업 경로 (cwd)',
                         c.cwd.isEmpty
@@ -342,12 +387,7 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
                         key: const ValueKey('approval-profile'),
                       ),
                       if (!isConnect) hostKey,
-                      if (c.keyId != null)
-                        field(
-                          'SSH 키',
-                          RevealedText(c.keyId!, style: mono),
-                          key: const ValueKey('approval-keyid'),
-                        ),
+                      if (!isConnect && sshKey != null) sshKey,
                       Text(
                         '세션 ${c.sessionId} · 세대 ${c.generation} · 요청 ${c.requestId}',
                         style: theme.textTheme.bodySmall,

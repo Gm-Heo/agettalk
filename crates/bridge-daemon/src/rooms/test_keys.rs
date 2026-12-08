@@ -46,3 +46,18 @@ Q5fhYRMcdSpctA1Gx//bhBs7ongZv8LxvFu3yMz6kDkK0rKlUBmq6v+h04MohtjyexKpgn
 ZpDEuVxr8A==
 -----END OPENSSH PRIVATE KEY-----
 ";
+
+/// A second encrypted ed25519 key (aes256-ctr, bcrypt-pbkdf, passphrase `test-passphrase-2`):
+/// the replacement in the key-replace test (L4).
+pub(crate) const ENCRYPTED_ED25519_2: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABCH9ytk70
+vbJP/iHRLseWL3AAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAINZN3c6Upe2uZrzf
+jw2129xnQqLuwQu0lTlcCQnS6QsHAAAAkKhNw3RWEJcI4ufzHmR6OIMEDn3l+yV+vIkJnu
+/5rT8ioy5VNoNb7TI7PpudSjJXgYO2bIV+vZ7lcKnEgF3CQuYaeox7Epo3Cv+FPj+6qyEU
+5PAmgAqHQjBHXc019RCSRWMaGYFmOO2MUByQY1nwFOLfc261wN5kMTNaYjCAoOoDiTikK7
+KFRL7zSK1RZWw/Bg==
+-----END OPENSSH PRIVATE KEY-----
+";
+pub(crate) const ENCRYPTED_ED25519_2_FINGERPRINT: &str =
+    "SHA256:WhNVry5nf3cnSHGOcAodeQV9VUnr5MJ0+Laxbm3ZukM";
