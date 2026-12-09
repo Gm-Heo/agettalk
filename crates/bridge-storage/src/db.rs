@@ -1657,7 +1657,7 @@ fn prepare(
     Ok((Snapshot { state: next, index }, change))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn prepare_next(
     sealer: &Sealer,
     version: u32,
@@ -1668,7 +1668,7 @@ pub(crate) fn prepare_next(
     prepare_pruned(sealer, version, current, next, audit, 0)
 }
 
-/// [`prepare_next`], and the oldest `prune` audit entries of `current` go too (H4).
+/// `prepare_next`, and the oldest `prune` audit entries of `current` go too (H4).
 pub(crate) fn prepare_pruned(
     sealer: &Sealer,
     version: u32,

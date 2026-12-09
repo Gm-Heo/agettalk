@@ -256,3 +256,11 @@ macOS 27(Apple Silicon, APFS)에서 Rust 전체 시험을 돌린 결과(Bridge �
 - [ ] 3번 시험 (3) **동시 실행 때만 실패**: 시험마다 폴더는 무작위 이름으로 이미 분리돼 있다. 다른 시험이 자식 프로세스를 띄우는 순간 그 자식이 `exec` 전까지 열린 기술자 사본을 쥐어, 방금 푼 `flock`이 잠깐 풀리지 않는 것으로 추정한다(macOS에서 확인한 것은 아니다). 시험 도우미(`store::tests::open`, `acl_unix::tests::locked`와 잠금 해제 확인)가 `InUse`를 최대 10초 다시 시도한다. 제품 코드는 바꾸지 않았다.
 - **이 PC에서 확인**: Windows `cargo test -p bridge-storage -p bridge-os` 통과(bridge-storage 383개). Linux(Docker): `bridge-os` 전체(tty 5개 포함)와 `bridge-storage --lib` 315개 통과.
 - **Mac에서 다시 확인**(소유자): `cargo test --locked --no-fail-fast -p bridge-os -p bridge-storage`를 `AGETTALK_TEST_ROOT=$HOME/agettalk-tests`로 돌려, 위 시험 네 개(`a_deleted_folder_is_gone_for_good`, tty 세 개와 `tty_restore`)가 통과하고 `bridge-storage --lib`이 동시 실행에서도 통과하는지 본다. macOS 전용 분기(`F_GETPATH`와 임시 파일 대안)는 이 PC에서 컴파일하지 못했다.
+
+### 2026-12-09 macOS 재확인(HEAD 65c017d)과 고친 것
+
+Mac 재확인 결과: 터미널 입력 시험 5개 통과(멈춤 해결), 동시 실행 때 실패하던 3개 통과, 전체 1,971개 통과, agettalk-desktop 시험 통과. 남은 문제 셋을 고쳤다.
+
+- [ ] **`SlotDir::gone()`이 아직 `nlink == 0`을 봄**: 앞선 수정(2d572f8)이 `record/files.rs`를 잘못 바꿔 1행 주석이 깨지고 `gone()`은 그대로였다(Linux·Windows 시험은 이 함수의 macOS 분기를 거치지 않아 놓쳤다). 1행 주석을 되돌리고 `gone()`이 `Dir::is_unlinked()`를 쓰게 했다. Mac에서 `record::` 시험 7개 통과(소유자 확인). Linux(Docker)에서도 같은 7개 통과.
+- [ ] **macOS clippy `dead_code`(Windows 전용 코드)**: `apps/desktop/src/autostart.rs`(레지스트리 Run 키)는 Windows에서만 쓰이므로 `mod autostart`와 `ConfigUi::autostart` 필드를 `#[cfg(windows)]`로 묶었다(호출하는 쪽은 이미 `cfg(windows)`). `bridge-storage::db::prepare_next`는 Windows 전용 시험(`record/tests.rs`)에서만 쓰여 `#[cfg(all(test, windows))]`로 묶었다. 결과: 이 PC의 Windows `clippy --workspace --all-targets -D warnings` 통과, Linux(Docker)의 같은 명령도 통과(**`agettalk-desktop` 제외**: 이 Linux 이미지에는 wayland 개발 라이브러리가 없어 빌드되지 않는다). Linux에서 `agettalk-desktop`의 dead_code는 이 PC에서 확인하지 못했다. Mac에서 `cargo clippy --locked --workspace --all-targets -- -D warnings`를 다시 돌려 확인한다.
+- [ ] **부하가 클 때만 실패하는 `a_websocket_that_lost_events_is_told_the_gap`**: 기기마다 있는 전송 작업이 대기열의 이벤트를 아직 채널로 옮기는 중이면, 시험이 채널을 비운 뒤 한 번만 `flush_ai_gaps()`를 부르는 순간 채널이 다시 차 있어 `sync.gap`이 가지 못하고, 시험은 다시 부르지 않은 채 10초를 기다렸다. 시험이 채널을 비우고 `flush_ai_gaps()`를 부르는 일을 gap이 올 때까지 시간 제한(10초) 안에서 반복하게 했다. 고정 대기는 쓰지 않는다. 제품 코드는 바꾸지 않았다(제품에서는 다음 이벤트와 ticker가 다시 보낸다). 이 PC에서는 한 번 통과 확인이며, 부하 상황 재현은 하지 않았다.

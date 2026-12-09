@@ -61,6 +61,7 @@ pub struct ConfigUi {
     pub retention_audit: String,
     pub retention_seen: Option<RetentionSpec>,
     /// The start at sign-in (B1) as last read from the Run key; `None`: not read yet.
+    #[cfg(windows)]
     pub autostart: Option<Result<crate::autostart::AutoStart, String>>,
     /// The backup screen's file path (L5). The passphrase is never here: it is typed in the
     /// dialog's masked field and wiped with it.

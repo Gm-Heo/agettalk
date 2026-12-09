@@ -1,4 +1,4 @@
-//! Th        if self.dir.is_unlinked().map_err(|e| io_code(&e))? { Linux and macOS [`SlotBackend`] (docs/design/unix-bridge.md 2.3): the slots are the files
+//! The Linux and macOS [`SlotBackend`] (docs/design/unix-bridge.md 2.3): the slots are the files
 //! `A` and `B` in `<record root>/<path id>/`. Errors are `errno` values. Only `ENOENT` for a name in
 //! a folder that still exists counts as "does not exist".
 //!
@@ -289,8 +289,7 @@ pub(crate) fn locate(
 impl SlotDir {
     /// `ENOENT` once the held folder was deleted: no call through it can work again.
     fn gone(&self) -> Result<(), u32> {
-        let m = self.dir.meta().map_err(|e| io_code(&e))?;
-        if m.nlink == 0 {
+        if self.dir.is_unlinked().map_err(|e| io_code(&e))? {
             return Err(Self::GONE);
         }
         Ok(())
