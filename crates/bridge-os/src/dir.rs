@@ -293,6 +293,40 @@ impl Dir {
         Meta::of(self)
     }
 
+    /// Whether this directory was deleted while the handle was held (no longer reachable by any
+    /// path). Linux: `nlink` is 0. macOS (APFS): a deleted directory keeps `nlink` 2, so the path
+    /// the kernel gives for the handle (`F_GETPATH`) is looked up again: no entry there, or an
+    /// entry that is another object (`dev`, `ino`), means deleted. If the kernel gives no path, a
+    /// new file is made inside it (`O_CREAT | O_EXCL`) and removed again: `ENOENT` means deleted.
+    pub fn is_unlinked(&self) -> io::Result<bool> {
+        let held = self.meta()?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(path) = self.kernel_path() {
+                return match std::fs::symlink_metadata(&path) {
+                    Ok(now) => Ok(now.dev() != held.dev || now.ino() != held.ino),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+                    Err(e) => Err(e),
+                };
+            }
+            let name = OsString::from(format!(".agettalk-probe-{}", std::process::id()));
+            match self.create_file(&name) {
+                Ok(_) => {
+                    let _ = self.remove_file(&name);
+                    Ok(false)
+                }
+                Err(e) if e.is_not_found() => Ok(true),
+                Err(Error::Exists) => Ok(false),
+                Err(e) => Err(io::Error::other(e.to_string())),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(held.nlink == 0)
+        }
+    }
+
     /// Open the subdirectory `name` without following a link. Checks nothing about its owner or
     /// mode.
     pub fn open_dir(&self, name: &OsStr) -> Result<Dir, Error> {

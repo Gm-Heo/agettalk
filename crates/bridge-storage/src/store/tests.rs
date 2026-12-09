@@ -158,8 +158,21 @@ fn switch(point: FaultPoint) -> (Arc<AtomicBool>, FaultHook) {
     (on, hook)
 }
 
+/// Opens the store. The folder of a test is its own, so another instance cannot hold its lock;
+/// but a child process that another test spawns at that moment (fork or `posix_spawn`) holds a
+/// copy of every open descriptor until its `exec`, and on macOS that keeps a just released `flock`
+/// held for a short while. So `InUse` is tried again for a few seconds; a real conflict still ends
+/// as the failure it is (`open_err` is for tests that expect one).
 pub(super) fn open(dir: &Path) -> (Store, Loaded) {
-    Store::open(opts(dir)).unwrap()
+    let start = std::time::Instant::now();
+    loop {
+        match Store::open(opts(dir)) {
+            Err(OpenError::InUse(_)) if start.elapsed() < std::time::Duration::from_secs(10) => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            other => return other.unwrap(),
+        }
+    }
 }
 
 pub(super) fn open_err(dir: &Path) -> OpenError {

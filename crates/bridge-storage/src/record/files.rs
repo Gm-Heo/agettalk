@@ -1,4 +1,4 @@
-//! The Linux and macOS [`SlotBackend`] (docs/design/unix-bridge.md 2.3): the slots are the files
+//! Th        if self.dir.is_unlinked().map_err(|e| io_code(&e))? { Linux and macOS [`SlotBackend`] (docs/design/unix-bridge.md 2.3): the slots are the files
 //! `A` and `B` in `<record root>/<path id>/`. Errors are `errno` values. Only `ENOENT` for a name in
 //! a folder that still exists counts as "does not exist".
 //!
@@ -21,7 +21,8 @@
 //!   relied on.
 //! * A leftover `<slot>.tmp` is never read. A write removes its own one before it makes a new one;
 //!   nothing else deletes it.
-//! * **A folder that was deleted** while it was held (`nlink` 0) fails every later call with
+//! * **A folder that was deleted** while it was held (Linux: `nlink` 0; macOS: its kernel path no longer
+//!   leads to it, because APFS keeps `nlink` 2 for a deleted folder: `Dir::is_unlinked`) fails every later call with
 //!   `ENOENT` ([`SlotDir::GONE`]), also a read, which never reports such a slot as absent: the
 //!   handle can never be used again, like a deleted registry key.
 //!
