@@ -76,8 +76,11 @@ pub fn read_secret_from(tty: &File, prompt: &str, max_len: usize) -> Result<Secr
     quiet.c_lflag |= libc::ECHONL | libc::ICANON;
     quiet.c_iflag |= libc::ICRNL;
     quiet.c_iflag &= !(libc::INLCR | libc::IGNCR);
-    // TCSAFLUSH: drop anything typed before the prompt, so it cannot end up in the secret.
-    set_attr(tty, libc::TCSAFLUSH, &quiet)?;
+    // Settings first (no echo from now on), then drop anything typed before the prompt so it
+    // cannot end up in the secret. Not `TCSAFLUSH`: on macOS a pty makes it wait until the
+    // master side has read all output, which hangs when nobody reads it.
+    set_attr(tty, libc::TCSANOW, &quiet)?;
+    flush_input(tty)?;
     *active() = Some((tty.as_raw_fd(), saved));
     let restore = Restore { tty, saved };
     (&*restore.tty).write_all(prompt.as_bytes())?;
@@ -99,9 +102,10 @@ pub fn discard_typed_ahead() -> bool {
     }
 }
 
-/// Puts the saved settings back, also when reading fails. TCSAFLUSH: input typed after the line
-/// (or the rest of a line that was too long) is dropped rather than echoed by the restored
-/// settings or read by the next program as a command.
+/// Puts the saved settings back, also when reading fails. Input typed after the line (or the
+/// rest of a line that was too long) is dropped (`tcflush(TCIFLUSH)`, then `TCSANOW`) rather than
+/// echoed by the restored settings or read by the next program as a command. Not `TCSAFLUSH`,
+/// which also waits for the output to drain (macOS pty: forever, if nobody reads the master).
 struct Restore<'a> {
     tty: &'a File,
     saved: libc::termios,
@@ -109,7 +113,8 @@ struct Restore<'a> {
 
 impl Drop for Restore<'_> {
     fn drop(&mut self) {
-        let _ = set_attr(self.tty, libc::TCSAFLUSH, &self.saved);
+        let _ = flush_input(self.tty);
+        let _ = set_attr(self.tty, libc::TCSANOW, &self.saved);
         *active() = None;
     }
 }
@@ -178,6 +183,13 @@ fn get_attr(tty: &File) -> io::Result<libc::termios> {
     check(unsafe { libc::tcgetattr(tty.as_raw_fd(), t.as_mut_ptr()) })?;
     // SAFETY: `tcgetattr` succeeded, so it filled the whole structure.
     Ok(unsafe { t.assume_init() })
+}
+
+#[allow(unsafe_code)]
+/// Drop what was typed and not read yet, without waiting for output to drain.
+fn flush_input(tty: &File) -> io::Result<()> {
+    // SAFETY: valid descriptor.
+    retry(|| check(unsafe { libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH) })).map(drop)
 }
 
 #[allow(unsafe_code)]

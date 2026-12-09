@@ -246,3 +246,13 @@ A=/Applications/AGETTALK.app/Contents/MacOS
 - [ ] 20. **확장 ACL이 홈에 있을 때의 영향 없음**: `ls -lde ~ ~/Library/Application\ Support >> $R/20-home-acl.txt`(홈의 기본 "everyone deny delete"는 상위 폴더라 검사하지 않는다; 시작이 정상인지 함께 적는다).
 
 다 되면 `~/agettalk-mac-results/`와 `~/agettalk-mac-build.txt`를 압축해 보낸다. 압축 파일은 이 계정만 읽을 수 있게 만든다(출력에 경로·계정 이름이 들어 있다): `(umask 077 && tar -czf ~/agettalk-mac-results.tar.gz -C ~ agettalk-mac-results agettalk-mac-build.txt)`. 보낸 뒤에는 지운다. 시험 폴더는 그 뒤 지워도 된다: `rm -rf ~/agettalk-tests ~/agettalk-admin-tests`(남은 것이 있으면 무작위 이름의 시험 폴더뿐이다).
+
+### 2026-12-09 macOS 시험 결과(HEAD 038be68)와 고친 것
+
+macOS 27(Apple Silicon, APFS)에서 Rust 전체 시험을 돌린 결과(Bridge 쪽 1,872개, agettalk-desktop 91개, Flutter 930개, iOS RunnerTests 22개 통과)에서 나온 세 가지를 고쳤다. **Mac에서 다시 돌린 결과는 아직 없다**(아래 "Mac에서 다시 확인"). 이 PC에서 확인한 것은 Windows와 Linux(Docker)뿐이다.
+
+- [ ] 3번 시험 (1) **지워진 기록 폴더**: APFS는 지워진 폴더의 `nlink`를 2로 돌려줘서(`nlink == 0` 판정이 맞지 않음) `a_deleted_folder_is_gone_for_good`이 `Ok(Absent)`로 실패했다. `bridge_os::dir::Dir::is_unlinked()`를 추가했다. macOS는 `F_GETPATH`로 얻은 경로를 `lstat`해 (dev, ino)가 열린 폴더와 같은지 보고, 경로가 없거나 다르면 지워진 것으로 본다. 경로를 얻지 못하면 폴더 안에 임시 이름을 `O_CREAT|O_EXCL`로 만들어 `ENOENT`면 지워진 것으로 본다. Linux는 `nlink == 0`을 그대로 쓴다. `SlotDir::gone()`이 이 함수를 쓴다.
+- [ ] 3번 시험 (2) **비밀 입력 시험이 멈춤**: macOS pty는 `TCSAFLUSH`가 출력이 master 쪽에서 다 읽힐 때까지 기다린다(남은 출력은 `ECHONL`의 `\n`). 코드에서 `TCSAFLUSH`를 없앴다: 처음 설정은 `tcsetattr(TCSANOW)` 뒤 `tcflush(TCIFLUSH)`, `Restore::drop`은 `tcflush(TCIFLUSH)` 뒤 `tcsetattr(TCSANOW)`. 출력을 읽어 줄 쪽이 없는 실제 사용에서도 멈추지 않는다. 시험의 `read_until`은 `poll`로 10초 시간 제한을 걸어, 멈추지 않고 실패한다.
+- [ ] 3번 시험 (3) **동시 실행 때만 실패**: 시험마다 폴더는 무작위 이름으로 이미 분리돼 있다. 다른 시험이 자식 프로세스를 띄우는 순간 그 자식이 `exec` 전까지 열린 기술자 사본을 쥐어, 방금 푼 `flock`이 잠깐 풀리지 않는 것으로 추정한다(macOS에서 확인한 것은 아니다). 시험 도우미(`store::tests::open`, `acl_unix::tests::locked`와 잠금 해제 확인)가 `InUse`를 최대 10초 다시 시도한다. 제품 코드는 바꾸지 않았다.
+- **이 PC에서 확인**: Windows `cargo test -p bridge-storage -p bridge-os` 통과(bridge-storage 383개). Linux(Docker): `bridge-os` 전체(tty 5개 포함)와 `bridge-storage --lib` 315개 통과.
+- **Mac에서 다시 확인**(소유자): `cargo test --locked --no-fail-fast -p bridge-os -p bridge-storage`를 `AGETTALK_TEST_ROOT=$HOME/agettalk-tests`로 돌려, 위 시험 네 개(`a_deleted_folder_is_gone_for_good`, tty 세 개와 `tty_restore`)가 통과하고 `bridge-storage --lib`이 동시 실행에서도 통과하는지 본다. macOS 전용 분기(`F_GETPATH`와 임시 파일 대안)는 이 PC에서 컴파일하지 못했다.

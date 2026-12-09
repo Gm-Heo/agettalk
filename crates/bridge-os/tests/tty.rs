@@ -53,6 +53,17 @@ fn read_until(master: &mut File, want: &str) -> String {
             start.elapsed() < Duration::from_secs(10),
             "timeout, saw {seen:?}"
         );
+        let left = Duration::from_secs(10).saturating_sub(start.elapsed());
+        let mut p = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd. A blocking read would ignore the time limit.
+        let ready = unsafe { libc::poll(&mut p, 1, left.as_millis().min(1000) as libc::c_int) };
+        if ready <= 0 {
+            continue;
+        }
         let n = master.read(&mut buf).unwrap();
         seen.extend_from_slice(&buf[..n]);
     }

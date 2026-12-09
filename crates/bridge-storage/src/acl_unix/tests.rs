@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::process::Command;
+use std::time::Duration;
 
 use super::*;
 use crate::store::{MARKER_FILE, STAGING_DIR, STORE_DIR};
@@ -53,8 +54,20 @@ fn prepare_err(path: &Path) -> DirError {
     CheckedDir::prepare(path).expect_err("must be refused")
 }
 
+/// Locks the data directory. A child process that another test spawns at that moment holds a copy
+/// of every open descriptor until its `exec`, which on macOS keeps a just released `flock` held for
+/// a short while; so `InUse` is tried again for a few seconds (every test has its own folder).
 fn locked(data: &Path) -> LockedDir {
-    CheckedDir::prepare(data).unwrap().lock().unwrap()
+    let start = std::time::Instant::now();
+    loop {
+        match CheckedDir::prepare(data).unwrap().lock() {
+            Ok(l) => return l,
+            Err(DirError::InUse { .. }) if start.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => panic!("lock: {e}"),
+        }
+    }
 }
 
 /// A data directory with a store, a marker and the lock, checked; the lock is released again.
@@ -292,7 +305,16 @@ fn refused_entry(what: &str, plant: impl Fn(&Path) -> PathBuf, expect: impl Fn(&
     );
     // The failed check released the lock (taken here without any of the checks).
     let again = Dir::open_checked(&data, current_uid()).unwrap();
-    let lock = again.lock_file(OsStr::new(LOCK_FILE));
+    // (tried again for a few seconds, see `locked`)
+    let start = std::time::Instant::now();
+    let lock = loop {
+        match again.lock_file(OsStr::new(LOCK_FILE)) {
+            Err(bridge_os::dir::LockError::InUse) if start.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            other => break other,
+        }
+    };
     assert!(lock.is_ok(), "{what}: the lock was not released");
 }
 
