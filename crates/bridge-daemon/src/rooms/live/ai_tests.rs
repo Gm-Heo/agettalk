@@ -2280,9 +2280,20 @@ async fn a_websocket_that_lost_events_is_told_the_gap() {
         .to_owned();
     next(&mut rx_a, delivered(&id, "sent")).await;
     let last = r.log.last();
-    drain(&mut rx_b);
-    r.live.outbox.flush_ai_gaps();
-    let gap = next(&mut rx_b, |e| e.kind == "sync.gap").await;
+    // The device's own task may still be moving the queued events into its channel, which can
+    // be full again when the flush tries: so empty the channel and flush again until the gap
+    // arrives (no fixed pause, so no dependence on how busy the machine is).
+    let gap = tokio::time::timeout(T, async {
+        loop {
+            if let Some(g) = drain(&mut rx_b).into_iter().find(|e| e.kind == "sync.gap") {
+                return g;
+            }
+            r.live.outbox.flush_ai_gaps();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("gap in time");
     assert_eq!(gap.payload["fromSequence"], first);
     assert_eq!(gap.payload["toSequence"], last);
     // Told once.
