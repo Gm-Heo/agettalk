@@ -270,12 +270,14 @@ pub fn theme_choice(ui: &mut Ui, names: [&str; 3]) {
     });
 }
 
-/// The "움직임" switch, beside the theme choice. Off by the system: shown off, and it can't be
-/// turned on here (the hover says why).
+/// The "움직임" switch, beside the theme choice. Always pressable: the owner's choice wins over
+/// the system. Off only because the system asks for it: says so, and the hover says that a
+/// press turns it on for this app only.
 pub fn motion_choice(ui: &mut Ui, prefs: &mut MotionPrefs, names: MotionNames) {
     ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
     let on = prefs.allowed();
-    let label = if prefs.os_reduced {
+    let system_off = prefs.system_off();
+    let label = if system_off {
         names.system_off
     } else if on {
         names.on
@@ -284,11 +286,12 @@ pub fn motion_choice(ui: &mut Ui, prefs: &mut MotionPrefs, names: MotionNames) {
     };
     let button =
         Button::selectable(on, RichText::new(label).small()).corner_radius(CornerRadius::same(8));
-    let r = ui.add_enabled(!prefs.os_reduced, button);
-    if prefs.os_reduced {
-        r.on_disabled_hover_text(names.system_hint);
-    } else if r.clicked() {
-        prefs.enabled = !prefs.enabled;
+    let mut r = ui.add(button);
+    if system_off {
+        r = r.on_hover_text(names.system_hint);
+    }
+    if r.clicked() {
+        prefs.toggle();
     }
 }
 
@@ -304,15 +307,15 @@ pub struct MotionNames {
 pub const MOTION_KOREAN: MotionNames = MotionNames {
     on: "움직임 켬",
     off: "움직임 끔",
-    system_off: "움직임 끔(시스템)",
-    system_hint: "Windows의 ‘애니메이션 효과’가 꺼져 있어 움직임을 쓰지 않습니다.",
+    system_off: "움직임 끔(시스템 설정)",
+    system_hint: "누르면 이 앱에서만 켭니다",
 };
 
 pub const MOTION_ENGLISH: MotionNames = MotionNames {
     on: "Motion on",
     off: "Motion off",
-    system_off: "Motion off (system)",
-    system_hint: "Animation effects are off in Windows, so nothing moves.",
+    system_off: "Motion off (system setting)",
+    system_hint: "Press to turn it on in this app only",
 };
 
 // ------------------------------------------------------------------ building blocks

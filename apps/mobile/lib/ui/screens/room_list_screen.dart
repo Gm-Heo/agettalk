@@ -9,10 +9,11 @@ import 'package:flutter/material.dart';
 
 import '../../protocol/rooms.dart';
 import '../../security/approval_key.dart';
+import '../../session/ai_talk_controller.dart';
 import '../../session/room_models.dart';
 import '../../session/room_repository.dart';
 import '../room_text.dart';
-import '../talk_text.dart' show talkTitle;
+import '../talk_icons.dart';
 import '../layout/duo_layout.dart';
 import '../theme.dart';
 import '../widgets/app_rail.dart';
@@ -22,6 +23,7 @@ import '../widgets/safe_cli_text.dart';
 import '../widgets/ui_kit.dart';
 import 'ai_talk_screen.dart';
 import 'bridge_list_screen.dart' show linkLabel, linkTone;
+import 'new_chat_screen.dart';
 import 'room_screen.dart';
 
 class RoomListScreen extends StatefulWidget {
@@ -88,7 +90,7 @@ class _RoomListScreenState extends State<RoomListScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
-  /// "방 만들기"는 SSH·DB 방만 만든다. AI 는 목록의 "AI Talk" 한 줄(단체방 하나)로 들어간다.
+  /// "방 만들기"는 SSH·DB 방만 만든다. AI 채팅방은 "새 채팅"으로 만든다.
   Future<void> _create() async {
     await showModalBottomSheet<bool>(
       context: context,
@@ -99,25 +101,57 @@ class _RoomListScreenState extends State<RoomListScreen> {
     );
   }
 
-  /// AI Talk 단체방(하나)을 전체 화면으로 연다.
-  void _openTalk() {
+  /// AI 채팅방 하나를 전체 화면으로 연다(1:1 AI 방은 열지 않는다).
+  void _openTalk(String roomId) {
     Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => AiTalkScreen(repo: repo)),
+      MaterialPageRoute<void>(builder: (_) => AiTalkScreen(repo: repo, roomId: roomId)),
     );
   }
 
+  /// 새 AI 채팅: 에이전트를 고르고 이름을 정해 만든다(만들면 그 방이 열린다).
+  void _newChat() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => NewChatScreen(repo: repo)),
+    );
+  }
+
+  Future<void> _deleteTalk(AiTalkController t) async {
+    final g = t.group;
+    if (g == null) return;
+    final ok = await _confirmDelete(
+      '"${g.name}" 채팅방을 삭제할까요?\n'
+      '실행 중인 에이전트는 멈춥니다. 방을 만든 기기만 삭제할 수 있습니다.',
+    );
+    if (ok != true) return;
+    try {
+      repo.deleteRoom(t.roomId);
+    } on Object catch (_) {
+      _snack('지금은 삭제할 수 없습니다');
+    }
+  }
+
   Future<void> _delete(RoomView r) async {
-    final ok = await showDialog<bool>(
+    final ok = await _confirmDelete(
+      '"${r.info.name}" 방을 삭제할까요?\n'
+      '연결된 세션은 바로 끝납니다. 방을 만든 기기만 삭제할 수 있습니다. '
+      'PC에 등록된 접속 프로필은 지워지지 않습니다.',
+    );
+    if (ok != true) return;
+    try {
+      repo.deleteRoom(r.roomId);
+    } on Object catch (_) {
+      _snack('지금은 삭제할 수 없습니다');
+    }
+  }
+
+  Future<bool?> _confirmDelete(String body) {
+    return showDialog<bool>(
       context: context,
       builder: (ctx) {
         final p = AppPalette.of(ctx);
         return AlertDialog(
           title: const Text('방 삭제'),
-          content: PlainRemoteText(
-            '"${r.info.name}" 방을 삭제할까요?\n'
-            '연결된 세션은 바로 끝납니다. 방을 만든 기기만 삭제할 수 있습니다. '
-            'PC에 등록된 접속 프로필은 지워지지 않습니다.',
-          ),
+          content: PlainRemoteText(body),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx, false),
@@ -136,12 +170,6 @@ class _RoomListScreenState extends State<RoomListScreen> {
         );
       },
     );
-    if (ok != true) return;
-    try {
-      repo.deleteRoom(r.roomId);
-    } on Object catch (_) {
-      _snack('지금은 삭제할 수 없습니다');
-    }
   }
 
   void _open(RoomView r) {
@@ -167,8 +195,9 @@ class _RoomListScreenState extends State<RoomListScreen> {
       listenable: Listenable.merge([repo, ?scope?.panes]),
       builder: (context, _) {
         final rooms = repo.rooms;
-        // AI 는 에이전트별 방 대신 "AI Talk" 한 줄(Bridge 가 `ai.group.v1` 을 알릴 때만).
-        final showTalk = repo.talk.supported;
+        // AI 는 채팅방마다 한 줄(Bridge 가 `ai.group.v1` 을 알릴 때만), 최근 대화가 위로.
+        final showTalk = repo.talks.supported;
+        final talks = showTalk ? _byRecent(repo.talks.rooms) : const <AiTalkController>[];
         final noRooms = rooms.isEmpty && !showTalk;
         final e = repo.enrollment;
         final online = repo.link == LinkState.online;
@@ -183,6 +212,14 @@ class _RoomListScreenState extends State<RoomListScreen> {
         });
         final railActions = hasRail
             ? [
+                if (showTalk)
+                  RailAction(
+                    id: 'new-chat',
+                    key: const ValueKey('talk-new-chat'),
+                    icon: Icons.add_comment_outlined,
+                    label: '새 채팅',
+                    onPressed: online ? _newChat : null,
+                  ),
                 RailAction(
                   id: 'create',
                   key: const ValueKey('room-create'),
@@ -228,6 +265,13 @@ class _RoomListScreenState extends State<RoomListScreen> {
             actions: hasRail
                 ? const []
                 : [
+              if (showTalk)
+                IconButton(
+                  key: const ValueKey('talk-new-chat'),
+                  tooltip: '새 채팅',
+                  icon: const Icon(Icons.add_comment_outlined),
+                  onPressed: online ? _newChat : null,
+                ),
               IconButton(
                 tooltip: online ? '목록 새로고침' : '다시 연결',
                 icon: const Icon(Icons.refresh),
@@ -285,7 +329,7 @@ class _RoomListScreenState extends State<RoomListScreen> {
                 trailing: noRooms
                     ? null
                     : Text(
-                        '${rooms.length + (showTalk ? 1 : 0)}',
+                        '${rooms.length + talks.length}',
                         style: AppFonts.monoStyle(
                           fontSize: 11,
                           color: AppPalette.of(context).textMuted,
@@ -321,11 +365,13 @@ class _RoomListScreenState extends State<RoomListScreen> {
                   ),
                 )
               else ...[
-                if (showTalk)
+                if (showTalk && talks.isEmpty)
+                  _NoChatsRow(onNewChat: online ? _newChat : null),
+                for (final t in talks)
                   _AiTalkTile(
-                    subtitle: talkListSubtitle(repo.talk),
-                    typing: repo.talk.typingAgents.isNotEmpty,
-                    onOpen: _openTalk,
+                    talk: t,
+                    onOpen: () => _openTalk(t.roomId),
+                    onDelete: online ? () => _deleteTalk(t) : null,
                   ),
                 for (final (i, r) in rooms.indexed)
                   Appear(
@@ -602,36 +648,87 @@ class _RoomTile extends StatelessWidget {
   }
 }
 
-/// 목록의 "AI Talk" 한 줄. 에이전트별 AI 방 목록을 대신한다(고정 문구만, 대화 본문은 보이지 않는다).
-class _AiTalkTile extends StatelessWidget {
-  const _AiTalkTile({required this.subtitle, required this.typing, required this.onOpen});
+/// 최근 대화가 있는 방이 위로(이 기기 타임라인의 마지막 시각). 시각이 없으면 알게 된 순서대로 아래에.
+List<AiTalkController> _byRecent(List<AiTalkController> list) {
+  final indexed = list.indexed.toList();
+  indexed.sort((a, b) {
+    final x = talkLastMessage(a.$2)?.at, y = talkLastMessage(b.$2)?.at;
+    if (x != null && y != null && x != y) return y.compareTo(x);
+    if (x != null && y == null) return -1;
+    if (x == null && y != null) return 1;
+    return a.$1.compareTo(b.$1);
+  });
+  return [for (final (_, t) in indexed) t];
+}
 
-  final String subtitle;
-  final bool typing;
+String _clock(DateTime t) {
+  final l = t.toLocal();
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${two(l.hour)}:${two(l.minute)}';
+}
+
+/// AI 채팅방이 하나도 없을 때의 한 줄: "새 채팅" 버튼.
+class _NoChatsRow extends StatelessWidget {
+  const _NoChatsRow({required this.onNewChat});
+
+  final VoidCallback? onNewChat;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    return Padding(
+      key: const ValueKey('talk-no-chats'),
+      padding: const EdgeInsets.fromLTRB(Space.x4, Space.x2, Space.x3, Space.x2),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              'AI 채팅이 없습니다. 에이전트를 골라 새 채팅을 시작하세요.',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(color: p.textMuted),
+            ),
+          ),
+          TextButton.icon(
+            key: const ValueKey('talk-new-chat-empty'),
+            onPressed: onNewChat,
+            icon: const Icon(Icons.add_comment_outlined, size: 18),
+            label: const Text('새 채팅'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// AI 채팅방 한 줄(요즘 채팅 앱처럼): 참가자 아이콘, 방 이름, 마지막 글 미리보기, 시각, 메뉴(삭제).
+class _AiTalkTile extends StatelessWidget {
+  const _AiTalkTile({required this.talk, required this.onOpen, required this.onDelete});
+
+  final AiTalkController talk;
   final VoidCallback onOpen;
+  final VoidCallback? onDelete;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final p = AppPalette.of(context);
+    final id = talk.roomId;
+    final name = talk.group?.name ?? '';
+    final typing = talk.typingAgents.isNotEmpty;
+    final at = talkLastMessage(talk)?.at;
     return PressScale(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: Space.x2, vertical: 2),
         child: Material(
           type: MaterialType.transparency,
           child: InkWell(
-            key: const ValueKey('ai-talk-tile'),
+            key: ValueKey('ai-talk-tile-$id'),
             borderRadius: BorderRadius.circular(Radii.card),
             onTap: onOpen,
             child: Padding(
-              padding: const EdgeInsets.all(Space.x3),
+              padding: const EdgeInsets.fromLTRB(Space.x3, Space.x3, 0, Space.x3),
               child: Row(
                 children: [
-                  AppAvatar(
-                    icon: Icons.forum_outlined,
-                    size: 48,
-                    badge: typing ? const StatusDot(tone: Tone.accent, size: 10) : null,
-                  ),
+                  _TalkAvatars(talk: talk, typing: typing),
                   const SizedBox(width: Space.x3),
                   Expanded(
                     child: Column(
@@ -639,27 +736,103 @@ class _AiTalkTile extends StatelessWidget {
                       children: [
                         Row(
                           children: [
-                            Text(talkTitle, style: theme.textTheme.titleMedium),
+                            Flexible(
+                              child: PlainRemoteText(
+                                name,
+                                maxLines: 1,
+                                style: theme.textTheme.titleMedium,
+                              ),
+                            ),
                             const SizedBox(width: Space.x2),
                             const Tag('AI', key: ValueKey('ai-kind-tag')),
                           ],
                         ),
                         const SizedBox(height: 4),
-                        Text(
-                          subtitle,
+                        PlainRemoteText(
+                          talkListSubtitle(talk),
+                          key: ValueKey('ai-talk-preview-$id'),
                           maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall?.copyWith(color: p.textMuted),
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: typing ? p.accent : p.textMuted,
+                          ),
                         ),
                       ],
                     ),
                   ),
-                  Icon(Icons.chevron_right, color: p.textMuted),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (at != null)
+                        Padding(
+                          padding: const EdgeInsets.only(right: Space.x3, top: Space.x2),
+                          child: Text(
+                            _clock(at),
+                            style: theme.textTheme.labelSmall?.copyWith(color: p.textMuted),
+                          ),
+                        ),
+                      PopupMenuButton<String>(
+                        key: ValueKey('ai-talk-menu-$id'),
+                        tooltip: '방 메뉴',
+                        icon: Icon(Icons.more_vert, color: p.textMuted),
+                        onSelected: (v) {
+                          if (v == 'delete') onDelete?.call();
+                        },
+                        itemBuilder: (_) => [
+                          PopupMenuItem(
+                            value: 'delete',
+                            enabled: onDelete != null,
+                            child: const Text('방 삭제'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ],
               ),
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// 참가자 아이콘(앞의 셋까지 겹쳐서). 참가자가 없으면 채팅 아이콘.
+class _TalkAvatars extends StatelessWidget {
+  const _TalkAvatars({required this.talk, required this.typing});
+
+  final AiTalkController talk;
+  final bool typing;
+
+  @override
+  Widget build(BuildContext context) {
+    final people = talk.participants.take(3).toList();
+    final badge = typing ? const StatusDot(tone: Tone.accent, size: 10) : null;
+    if (people.isEmpty) return AppAvatar(icon: Icons.forum_outlined, size: 48, badge: badge);
+    if (people.length == 1) {
+      return Stack(
+        clipBehavior: Clip.none,
+        children: [
+          TalkAvatar(participant: people.single, talk: talk, size: 48),
+          if (badge != null) Positioned(right: -2, bottom: -2, child: badge),
+        ],
+      );
+    }
+    return SizedBox(
+      width: 52,
+      height: 48,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          for (final (i, a) in people.indexed)
+            Positioned(
+              left: i * 12.0,
+              top: i * 8.0,
+              child: TalkAvatar(participant: a, talk: talk, size: 30),
+            ),
+          if (badge != null) Positioned(right: -2, bottom: -2, child: badge),
+        ],
       ),
     );
   }

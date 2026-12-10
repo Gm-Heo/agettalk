@@ -1,7 +1,8 @@
-//! The AI talk group (PROTOCOL §12, G7) over the real `Live`, `RoomsState` and sequencer, with
+//! The AI chat rooms (PROTOCOL §12, G7) over the real `Live`, `RoomsState` and sequencer, with
 //! the fake terminal and launcher and a fake group store: routing end to end, commit before
 //! delivery, fan-out order, per-agent failures, no auto-start, route errors, T66, the lane ACL
-//! read from the group, same-folder order, manual limits, root change, restart, caps, icons.
+//! read from the room, same-folder order, manual limits, root change, restart, caps, icons, and
+//! several rooms each with its own folder.
 
 use std::collections::HashMap;
 
@@ -9,9 +10,10 @@ use bridge_rooms::acl::RoomPermission;
 use bridge_rooms::exec_profile::{CwdPolicy, ExecAgentContent, exec_profile_digest_ext};
 use bridge_storage::ai_group::{AiSettings, ParticipantRecord};
 use bridge_storage::exec_profiles::{ExecProfileRecord, FileIdRecord};
+use bridge_storage::rooms::ChatFolderRecord;
 
 use super::*;
-use crate::rooms::talk::{Projects, StoreFail, TalkStore};
+use crate::rooms::talk::{ResolvedCwd, StoreFail, TalkStore};
 
 const ROOT: &str = if cfg!(windows) { r"D:\root" } else { "/root" };
 
@@ -19,11 +21,21 @@ const ROOT: &str = if cfg!(windows) { r"D:\root" } else { "/root" };
 pub(in crate::rooms::live) struct FakeTalk {
     participants: Mutex<Vec<ParticipantRecord>>,
     settings: Mutex<Option<AiSettings>>,
-    projects: Vec<String>,
     icons: Mutex<HashMap<String, Vec<u8>>>,
-    /// The next `resolve_cwd` also saves another root revision (a root change between a
+    /// The next `resolve_folder` also saves another root revision (a root change between a
     /// start's resolve and its spawn, B8).
     bump_on_resolve: AtomicBool,
+    /// Folders made so far (their names, in order).
+    made: Mutex<Vec<String>>,
+    /// Folders removed again (a refused `group.create`'s roll-back).
+    removed: Mutex<Vec<String>>,
+    /// Folders gone or replaced on disk: `folder_missing`.
+    missing: Mutex<BTreeSet<String>>,
+    /// The next `create_folder` fails with this `RootError` code.
+    create_fails: Mutex<Option<&'static str>>,
+    /// The next `create_folder` also saves another root revision (a root change while the
+    /// folder is made).
+    bump_on_create: AtomicBool,
 }
 
 impl FakeTalk {
@@ -39,9 +51,18 @@ impl FakeTalk {
                 },
                 revision: 1,
             })),
-            projects: vec!["app".into()],
             icons: Mutex::new(HashMap::new()),
+            made: Mutex::new(Vec::new()),
+            removed: Mutex::new(Vec::new()),
+            missing: Mutex::new(BTreeSet::new()),
+            create_fails: Mutex::new(None),
+            bump_on_create: AtomicBool::new(false),
         }
+    }
+
+    /// The folder `name` as the real store would give it.
+    fn folder_path(root: &AiSettings, name: &str) -> String {
+        format!("{}{}{name}", root.root_canonical, std::path::MAIN_SEPARATOR)
     }
 }
 
@@ -81,30 +102,55 @@ impl TalkStore for FakeTalk {
         let b = self.icons.lock().unwrap().get(&id).cloned();
         Box::pin(async move { Ok(b) })
     }
-    fn list_projects(&self, _: &AiSettings) -> Result<Projects, String> {
-        Ok(Projects {
-            names: self.projects.clone(),
-            truncated: false,
+    fn create_folder(&self, _: &AiSettings) -> Result<ChatFolderRecord, String> {
+        if let Some(code) = self.create_fails.lock().unwrap().take() {
+            return Err(code.into());
+        }
+        if self.bump_on_create.swap(false, Ordering::SeqCst)
+            && let Some(s) = self.settings.lock().unwrap().as_mut()
+        {
+            s.revision += 1;
+        }
+        const B32: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
+        let mut made = self.made.lock().unwrap();
+        let n = made.len();
+        let name = format!(
+            "chat-aaaaaaaa{}{}",
+            char::from(B32[(n / 32) % 32]),
+            char::from(B32[n % 32])
+        );
+        made.push(name.clone());
+        Ok(ChatFolderRecord {
+            name,
+            file_id: FileIdRecord::Windows {
+                volume_serial: 1,
+                file_id: [u8::try_from(n % 250).unwrap() + 5; 16],
+            },
         })
     }
-    fn resolve_cwd(&self, root: &AiSettings, project: Option<&str>) -> Result<String, String> {
+    fn remove_empty_folder(&self, _: &AiSettings, folder: &ChatFolderRecord) -> bool {
+        self.removed.lock().unwrap().push(folder.name.clone());
+        true
+    }
+    fn resolve_folder(
+        &self,
+        root: &AiSettings,
+        folder: &ChatFolderRecord,
+    ) -> Result<ResolvedCwd, String> {
         if self.bump_on_resolve.swap(false, Ordering::SeqCst)
             && let Some(s) = self.settings.lock().unwrap().as_mut()
         {
             s.revision += 1;
         }
-        match project {
-            None => Ok(root.root_canonical.clone()),
-            Some(p) if self.projects.iter().any(|x| x == p) => Ok(format!(
-                "{}{}{p}",
-                root.root_canonical,
-                std::path::MAIN_SEPARATOR
-            )),
-            Some(_) => Err("project_unknown".into()),
+        if self.missing.lock().unwrap().contains(&folder.name) {
+            return Err("folder_missing".into());
         }
+        Ok(ResolvedCwd {
+            path: Self::folder_path(root, &folder.name),
+            identity: None,
+        })
     }
 }
-
 /// An agent's record: `cwdPolicy=root`, a handle, the digest that binds them.
 fn agent_record(reg: &ExecProfileRegistry, id: &str, handle: &str) -> ExecProfileRecord {
     let p = reg.get(id).unwrap();
@@ -203,23 +249,39 @@ async fn group_rig_n(n: usize, edit: impl Fn(&mut ExecProfileRecord)) -> G {
     }
 }
 
-/// Group permissions for another device.
+/// The ids of every chat room now.
+fn room_ids(g: &G) -> Vec<String> {
+    let st = g.r.live.rooms.lock().unwrap();
+    st.ai_groups().map(|e| e.record.room_id.clone()).collect()
+}
+
+/// Permissions for another device, in every chat room there is now.
 fn grant(g: &G, device: &str, perms: &[RoomPermission]) {
+    for gid in room_ids(g) {
+        grant_in(g, &gid, device, perms);
+    }
+}
+
+/// Permissions for another device in the chat room `gid` only.
+fn grant_in(g: &G, gid: &str, device: &str, perms: &[RoomPermission]) {
     let mut st = g.r.live.rooms.lock().unwrap();
-    let acl = st.group_acl_for_test().unwrap();
+    let acl = st.group_acl_for_test(gid).unwrap();
     for p in perms {
         acl.grant(device, *p).unwrap();
     }
 }
 
+/// Takes a permission back in every chat room there is now.
 fn revoke(g: &G, device: &str, p: RoomPermission) {
-    g.r.live
-        .rooms
-        .lock()
-        .unwrap()
-        .group_acl_for_test()
-        .unwrap()
-        .revoke(device, p);
+    for gid in room_ids(g) {
+        g.r.live
+            .rooms
+            .lock()
+            .unwrap()
+            .group_acl_for_test(&gid)
+            .unwrap()
+            .revoke(device, p);
+    }
 }
 
 fn lanes(r: &Rig) -> BTreeSet<String> {
@@ -272,27 +334,39 @@ async fn gcmd(r: &Rig, rec: &DeviceRecord, kind: &str, payload: Value, crid: &st
         .expect("an answer")
 }
 
-/// The group with both agents invited by [`A`].
+/// The folder of the first chat room the fake store makes.
+const FIRST_FOLDER: &str = "chat-aaaaaaaaaa";
+
+/// A chat room (with both agents invited by [`A`]).
 async fn group(g: &G) -> String {
+    room_named(g, "team").await
+}
+
+/// A chat room named `name` with both agents invited by [`A`].
+async fn room_named(g: &G, name: &str) -> String {
+    let crid = if name == "team" { "c-g".to_owned() } else { format!("c-g-{name}") };
     let ev = gcmd(
         &g.r,
         &owner(A),
         "group.create",
-        json!({"name": "team"}),
-        "c-g",
+        json!({"name": name}),
+        &crid,
     )
     .await;
     assert_eq!(ev.kind, "room.state", "{:?}", ev.payload);
     assert_eq!(ev.payload["kind"], "ai_group");
-    assert_eq!(ev.client_request_id.as_deref(), Some("c-g"));
+    assert_eq!(ev.client_request_id.as_deref(), Some(crid.as_str()));
+    // Its own folder below the root, by name only.
+    let folder = ev.payload["folder"].as_str().unwrap();
+    assert!(folder.starts_with("chat-") && folder.len() == 15, "{folder}");
     let gid = ev.payload["roomId"].as_str().unwrap().to_owned();
-    for (a, crid) in [(&g.a1, "c-i1"), (&g.a2, "c-i2")] {
+    for (a, i) in [(&g.a1, 1), (&g.a2, 2)] {
         let ev = gcmd(
             &g.r,
             &owner(A),
             "group.invite",
             json!({"roomId": gid, "profileId": a}),
-            crid,
+            &format!("{crid}-i{i}"),
         )
         .await;
         assert_eq!(ev.kind, "room.state", "{:?}", ev.payload);
@@ -314,23 +388,19 @@ async fn start(
     gid: &str,
     agent: &str,
 ) -> (String, Arc<FakeTerminal>) {
-    start_in(g, rx, A, gid, agent, None).await
+    start_in(g, rx, A, gid, agent).await
 }
 
-/// `participant.start` by `device` in the root or `project`, confirmed, active. Its lane.
+/// `participant.start` by `device` (in the room's folder), confirmed, active. Its lane.
 async fn start_in(
     g: &G,
     rx: &mut mpsc::Receiver<ServerEvent>,
     device: &str,
     gid: &str,
     agent: &str,
-    project: Option<&str>,
 ) -> (String, Arc<FakeTerminal>) {
     let before = lanes(&g.r);
-    let mut p = json!({"roomId": gid, "agentId": agent});
-    if let Some(x) = project {
-        p["project"] = json!(x);
-    }
+    let p = json!({"roomId": gid, "agentId": agent});
     let ev = gcmd(&g.r, &owner(device), "participant.start", p, "c-start").await;
     assert_eq!(ev.kind, "room.state", "{:?}", ev.payload);
     let lane = lanes(&g.r)
@@ -894,7 +964,7 @@ async fn sec_talk_04_lane_acl_read_from_group() {
         .rooms
         .lock()
         .unwrap()
-        .group_acl_for_test()
+        .group_acl_for_test(&gid)
         .unwrap()
         .revoke(A, RoomPermission::Exec);
     let key = cmd(
@@ -1023,14 +1093,16 @@ async fn root_change_through_the_hook_ends_lanes() {
     assert_eq!(g.r.launch.prepares.load(Ordering::SeqCst), prepares);
 }
 
-/// At most 6 participants (`group.limit`); one group (`group.exists`).
+/// At most 6 participants per room (`group.limit`); a second room is allowed (several chat
+/// rooms since 2026-12-10).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn caps_six_participants_one_group() {
+async fn caps_six_participants_per_room() {
     let g = group_rig().await;
     let ev = gcmd(&g.r, &owner(A), "group.create", json!({"name": "t"}), "c-1").await;
     let gid = ev.payload["roomId"].as_str().unwrap().to_owned();
     let again = gcmd(&g.r, &owner(A), "group.create", json!({"name": "t"}), "c-2").await;
-    assert_eq!(code(&again), "group.exists");
+    assert_eq!(again.kind, "room.state", "{:?}", again.payload);
+    assert_ne!(again.payload["roomId"], gid.as_str());
     *g.talk.participants.lock().unwrap() = (0..6)
         .map(|i| ParticipantRecord {
             group_id: gid.clone(),
@@ -1099,8 +1171,8 @@ async fn the_seventh_participant_is_refused() {
     assert_eq!(g.talk.participants.lock().unwrap().len(), 6);
 }
 
-/// At most 8 running lanes in the group: 8 start (two devices, 4 processes each, root and a
-/// project), the ninth (a third device) is `room.limit` before anything is made or started.
+/// At most 8 running lanes on the Bridge: 8 start (two devices, 4 processes each, in two chat
+/// rooms), the ninth (a third device) is `room.limit` before anything is made or started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_ninth_running_lane_is_refused() {
     const C: &str = "dev-c";
@@ -1119,20 +1191,32 @@ async fn the_ninth_running_lane_is_refused() {
         )
         .await;
     }
+    // A second room with the same agents: one lane per (room, agent), all counted together.
+    let gid2 = room_named(&g, "team2").await;
+    for (i, a) in g.agents.iter().enumerate().skip(2).take(2) {
+        gcmd(
+            &g.r,
+            &owner(A),
+            "group.invite",
+            json!({"roomId": gid2, "profileId": a}),
+            &format!("c-j{i}"),
+        )
+        .await;
+    }
     grant(&g, B, &[RoomPermission::View, RoomPermission::Connect]);
     grant(&g, C, &[RoomPermission::View, RoomPermission::Connect]);
     let plan = [
-        (A, 0, None),
-        (A, 0, Some("app")),
-        (A, 1, None),
-        (A, 1, Some("app")),
-        (B, 2, None),
-        (B, 2, Some("app")),
-        (B, 3, None),
-        (B, 3, Some("app")),
+        (A, &gid, 0),
+        (A, &gid2, 0),
+        (A, &gid, 1),
+        (A, &gid2, 1),
+        (B, &gid, 2),
+        (B, &gid2, 2),
+        (B, &gid, 3),
+        (B, &gid2, 3),
     ];
-    for (dev, agent, project) in plan {
-        start_in(&g, &mut rx, dev, &gid, &g.agents[agent], project).await;
+    for (dev, room, agent) in plan {
+        start_in(&g, &mut rx, dev, room, &g.agents[agent]).await;
     }
     assert_eq!(g.r.live.ai_running_lanes(), 8);
     let made = lanes(&g.r).len();
@@ -1233,6 +1317,13 @@ fn restart_loads_lanes_interrupted_with_the_group_acl() {
         cwd_index: None,
         cwd_canonical: None,
         group_id: None,
+        folder: Some(ChatFolderRecord {
+            name: FIRST_FOLDER.into(),
+            file_id: FileIdRecord::Windows {
+                volume_serial: 1,
+                file_id: [5; 16],
+            },
+        }),
     };
     let lane = RoomRecord {
         room_id: "lane-1".into(),
@@ -1245,17 +1336,18 @@ fn restart_loads_lanes_interrupted_with_the_group_acl() {
         cwd_index: None,
         cwd_canonical: Some(ROOT.into()),
         group_id: Some("group-1".into()),
+        folder: None,
     };
     let mut recs = bridge_storage::rooms::RoomsRecords::default();
     recs.rooms.insert(group.row_id(), group);
     recs.rooms.insert(lane.row_id(), lane);
     let st = RoomsState::load(recs, &[], "00000000-0000-4000-8000-000000000001");
-    assert!(st.ai_group().is_some());
+    assert!(st.ai_group("group-1").is_some());
     assert!(st.is_lane("lane-1"));
     assert_eq!(st.ai_acl("lane-1"), st.ai_acl("group-1"));
     assert!(st.ai_acl("lane-1").unwrap().allows(A, RoomPermission::Exec));
-    // Not counted as a phone's rooms.
-    assert_eq!(st.room_counts(A), (0, 0));
+    // A chat room counts as one of the device's rooms; its lanes do not.
+    assert_eq!(st.room_counts(A), (1, 1));
 }
 
 // ------------------------------------------------------------------------- schedules (P4c wiring)
@@ -1267,7 +1359,7 @@ fn run_binding(lane: &str, agent: &str, generation: u64) -> crate::mcp::Binding 
         session_id: "s-1".into(),
         generation,
         agent_id: agent.into(),
-        project_id: "app".into(),
+        project_id: FIRST_FOLDER.into(),
         allowed_tools: BTreeSet::from(["schedule_task".to_owned()]),
         current_task_id: None,
         root_task_id: None,
@@ -1671,7 +1763,7 @@ async fn agent_messages_are_stored_and_read_back() {
         (stored.kind.as_str(), stored.room_id.as_str()),
         ("message.agent", gid.as_str())
     );
-    let page = g.r.live.group_messages_for_test(0, 10).await.unwrap();
+    let page = g.r.live.group_messages_for_test(&caller, 0, 10).await.unwrap();
     let m = page
         .messages
         .iter()
@@ -1801,10 +1893,10 @@ async fn a_full_folder_wait_is_busy() {
 async fn a_lost_fanout_is_swept() {
     let g = group_rig().await;
     let (_ga, mut rx) = g.r.live.register(A);
-    let _gid = group(&g).await;
+    let gid = group(&g).await;
     let id =
         g.r.ai()
-            .group_stale_fanout_for_test(A, &[g.a1.as_str(), g.a2.as_str()]);
+            .group_stale_fanout_for_test(&gid, A, &[g.a1.as_str(), g.a2.as_str()]);
     let whole = |e: &ServerEvent| e.kind == "error" && e.payload["code"] == "history.unavailable";
     for agent in [&g.a1, &g.a2] {
         let failed = next(&mut rx, |e| {
@@ -1855,3 +1947,200 @@ async fn the_emergency_lock_drops_kept_texts_and_waiting_deliveries() {
 }
 
 mod confirm;
+
+// ------------------------------------------------------------- several chat rooms (2026-12-10)
+
+/// The lane of `agent` in the chat room `gid`, and its folder.
+fn lane_in(r: &Rig, gid: &str, agent: &str) -> Option<(String, String)> {
+    let g = r.live.rooms.lock().unwrap();
+    g.lanes_of(gid)
+        .find(|e| e.record.profile_id == agent)
+        .map(|e| {
+            (
+                e.record.room_id.clone(),
+                e.record.cwd_canonical.clone().unwrap_or_default(),
+            )
+        })
+}
+
+/// The folder name of the chat room `gid`.
+fn folder_of(r: &Rig, gid: &str) -> String {
+    let g = r.live.rooms.lock().unwrap();
+    g.ai_group(gid)
+        .and_then(|e| e.record.folder.as_ref())
+        .map(|f| f.name.clone())
+        .expect("a folder")
+}
+
+/// `group.create` makes the room's own folder directly below the root and stores it with the
+/// room (`room.state.folder`: the name only); a second room gets another folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_create_makes_a_folder_and_stores_it() {
+    let g = group_rig().await;
+    let g1 = group(&g).await;
+    let g2 = room_named(&g, "second").await;
+    assert_eq!(folder_of(&g.r, &g1), FIRST_FOLDER);
+    assert_ne!(folder_of(&g.r, &g2), FIRST_FOLDER);
+    assert_eq!(g.talk.made.lock().unwrap().len(), 2);
+    assert!(g.talk.removed.lock().unwrap().is_empty());
+}
+
+/// No root on the PC: no chat room (and no folder made).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_create_needs_a_root() {
+    let g = group_rig().await;
+    *g.talk.settings.lock().unwrap() = None;
+    let ev = gcmd(&g.r, &owner(A), "group.create", json!({"name": "t"}), "c-1").await;
+    assert_eq!(code(&ev), "ai.root_not_set");
+    assert!(g.talk.made.lock().unwrap().is_empty());
+    assert_eq!(g.r.live.rooms.lock().unwrap().ai_groups().count(), 0);
+}
+
+/// A folder that cannot be made is `ai.folder_unavailable`; a root change while it was made
+/// refuses the room and removes the new (empty) folder again; nothing is stored either time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_create_rolls_back_the_folder_on_refusal() {
+    let g = group_rig().await;
+    *g.talk.create_fails.lock().unwrap() = Some("root_unavailable");
+    let ev = gcmd(&g.r, &owner(A), "group.create", json!({"name": "t"}), "c-1").await;
+    assert_eq!(code(&ev), "ai.folder_unavailable");
+    *g.talk.create_fails.lock().unwrap() = Some("root_changed");
+    let ev = gcmd(&g.r, &owner(A), "group.create", json!({"name": "t"}), "c-2").await;
+    assert_eq!(code(&ev), "ai.root_changed");
+    assert!(g.talk.made.lock().unwrap().is_empty());
+    g.talk.bump_on_create.store(true, Ordering::SeqCst);
+    let ev = gcmd(&g.r, &owner(A), "group.create", json!({"name": "t"}), "c-3").await;
+    assert_eq!(code(&ev), "ai.root_changed");
+    assert_eq!(*g.talk.made.lock().unwrap(), vec![FIRST_FOLDER.to_owned()]);
+    assert_eq!(*g.talk.removed.lock().unwrap(), vec![FIRST_FOLDER.to_owned()]);
+    assert_eq!(g.r.live.rooms.lock().unwrap().ai_groups().count(), 0);
+}
+
+/// Two rooms with the same agent: each start makes that room's lane in that room's folder, a
+/// message reaches only the lane of the room it was sent in, and each room's `ai.projects.list`
+/// is its own folder only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_rooms_route_and_list_independently() {
+    let g = group_rig().await;
+    let (_ga, mut rx) = g.r.live.register(A);
+    let g1 = group(&g).await;
+    let g2 = room_named(&g, "second").await;
+    let (_l1, t1) = start(&g, &mut rx, &g1, &g.a1).await;
+    let (_l2, t2) = start(&g, &mut rx, &g2, &g.a1).await;
+    let (f1, f2) = (folder_of(&g.r, &g1), folder_of(&g.r, &g2));
+    let (_, cwd1) = lane_in(&g.r, &g1, &g.a1).unwrap();
+    let (_, cwd2) = lane_in(&g.r, &g2, &g.a1).unwrap();
+    assert!(cwd1.ends_with(&f1) && cwd2.ends_with(&f2), "{cwd1} {cwd2}");
+    let ev = send(&g.r, &g2, "@claude only here", "c-m2");
+    assert_eq!(ev.kind, "message.accepted", "{:?}", ev.payload);
+    until(|| !t2.written().is_empty()).await;
+    assert_eq!(t2.written()[0], b"only here\r".to_vec());
+    assert!(t1.written().is_empty());
+    for (gid, folder) in [(&g1, &f1), (&g2, &f2)] {
+        let ev = gcmd(
+            &g.r,
+            &owner(A),
+            "ai.projects.list",
+            json!({"roomId": gid}),
+            "c-p",
+        )
+        .await;
+        assert_eq!(ev.kind, "ai.projects.list.result", "{:?}", ev.payload);
+        assert_eq!(ev.payload["projects"], json!([folder]));
+    }
+    // `#project` is gone: any `#x` is a route error (no project to choose).
+    let ev = send(&g.r, &g1, &format!("#{f1} @claude hi"), "c-h");
+    assert_eq!(ev.kind, "message.route_error");
+    assert_eq!(ev.payload["kind"], "project_not_allowed");
+    // A start naming another room's folder is `ai.project_unknown`.
+    let ev = gcmd(
+        &g.r,
+        &owner(A),
+        "participant.start",
+        json!({"roomId": g1, "agentId": g.a2, "project": f2}),
+        "c-s",
+    )
+    .await;
+    assert_eq!(code(&ev), "ai.project_unknown");
+}
+
+/// One room's ACL is that room's only: a device with rights in one room cannot send to,
+/// start in or read the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acl_of_one_room_does_not_open_another() {
+    let g = group_rig().await;
+    let g1 = group(&g).await;
+    let g2 = room_named(&g, "second").await;
+    grant_in(
+        &g,
+        &g1,
+        B,
+        &[
+            RoomPermission::View,
+            RoomPermission::Connect,
+            RoomPermission::Exec,
+        ],
+    );
+    let ev = gcmd(
+        &g.r,
+        &owner(B),
+        "ai.projects.list",
+        json!({"roomId": g1}),
+        "c-1",
+    )
+    .await;
+    assert_eq!(ev.kind, "ai.projects.list.result", "{:?}", ev.payload);
+    let ev = gcmd(
+        &g.r,
+        &owner(B),
+        "ai.projects.list",
+        json!({"roomId": g2}),
+        "c-2",
+    )
+    .await;
+    assert_eq!(code(&ev), "perm.denied");
+    let ev = gcmd(
+        &g.r,
+        &owner(B),
+        "participant.start",
+        json!({"roomId": g2, "agentId": g.a1}),
+        "c-3",
+    )
+    .await;
+    assert_eq!(code(&ev), "perm.denied");
+    let ev = cmd(
+        &g.r,
+        &owner(B),
+        "message.send",
+        json!({"roomId": g2, "text": "@claude hi"}),
+        None,
+        "c-4",
+    );
+    assert_eq!(code(&ev), "perm.denied");
+}
+
+/// A room whose folder is gone or replaced is never started (`ai.folder_missing`, nothing
+/// made, no lane), and the folder is never made again by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_folder_is_folder_missing() {
+    let g = group_rig().await;
+    let gid = group(&g).await;
+    g.talk
+        .missing
+        .lock()
+        .unwrap()
+        .insert(FIRST_FOLDER.to_owned());
+    let prepares = g.r.launch.prepares.load(Ordering::SeqCst);
+    let ev = gcmd(
+        &g.r,
+        &owner(A),
+        "participant.start",
+        json!({"roomId": gid, "agentId": g.a1}),
+        "c-1",
+    )
+    .await;
+    assert_eq!(code(&ev), "ai.folder_missing");
+    assert!(lanes(&g.r).is_empty());
+    assert_eq!(g.r.launch.prepares.load(Ordering::SeqCst), prepares);
+    assert_eq!(g.talk.made.lock().unwrap().len(), 1);
+}

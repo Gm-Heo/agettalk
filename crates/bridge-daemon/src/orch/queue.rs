@@ -146,7 +146,7 @@ impl Orchestrator {
             }
             _ => return Err(OrchError::Denied("caller")),
         };
-        if self.env.group_room_id().is_none() {
+        if self.env.room_of_project(&spec.project).is_none() {
             return Err(OrchError::Denied("no_group"));
         }
         // From here to the new task's place in `open`, one submit at a time: the limits of
@@ -329,7 +329,7 @@ impl Orchestrator {
             return Err(OrchError::Transition(e));
         }
         rec.state = first;
-        let group = self.env.group_room_id().unwrap_or_default();
+        let group = self.env.room_of_project(&rec.project).unwrap_or_default();
         let row = outbox::task_state_event(&group, &rec, first, None, now);
         let submitted = match self.store.submit_task(rec.clone(), row).await {
             Ok(s) => s,

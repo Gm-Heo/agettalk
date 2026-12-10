@@ -39,7 +39,7 @@ import '../protocol/server_key.dart';
 import '../security/approval_key.dart';
 import '../security/security_exception.dart';
 import 'ai_rooms_controller.dart';
-import 'ai_talk_controller.dart';
+import 'ai_talk_hub.dart';
 import 'bridge_session.dart';
 import 'cert_renewal.dart';
 import 'query_favorites.dart';
@@ -158,9 +158,9 @@ class RoomRepository extends ChangeNotifier {
   );
   final AiTimerFactory? _aiTimer;
 
-  /// AI Talk 단체방 (PROTOCOL.md §12, `ai.group.v1`). seq·재개 지점은 [ai] 의 것을 함께 쓰고, lane 의
+  /// AI 채팅방들 (PROTOCOL.md §12, `ai.group.v1`, 방마다 컨트롤러 하나). seq·재개 지점은 [ai] 의 것을 함께 쓰고, lane 의
   /// 승인·화면·세션 이벤트는 [ai] 로 넘긴다.
-  late final AiTalkController talk = AiTalkController(
+  late final AiTalkHub talks = AiTalkHub(
     sync: ai.sync,
     now: _wallClock,
     forwardLane: (p, {crid, seq}) => ai.handleLane(p, crid: crid, seq: seq),
@@ -276,7 +276,7 @@ class RoomRepository extends ChangeNotifier {
       supportsAi: s.hello.supportsAi,
       helloSequence: s.hello.sequence,
     );
-    talk.onConnected(
+    talks.onConnected(
       link: _RepoAiLink(this),
       deviceId: s.hello.deviceId,
       supportsGroup: s.hello.supportsAiGroup,
@@ -335,7 +335,7 @@ class RoomRepository extends ChangeNotifier {
     linkError = reason.code == 'local' ? null : reason.code;
     _markLinkLost();
     ai.onDisconnected();
-    talk.onDisconnected();
+    talks.onDisconnected();
     certRenewal?.onDisconnected();
     _notify();
     if (reason.code == 'local') return;
@@ -883,7 +883,7 @@ class RoomRepository extends ChangeNotifier {
       }
     }
     ai.lock();
-    talk.lock();
+    talks.lock();
     clearSensitive();
     _lockedAt = (_monotonic(), _wallClock());
     _graceTimer?.cancel();
@@ -937,7 +937,7 @@ class RoomRepository extends ChangeNotifier {
     _lockedAt = null;
     _locked = false;
     ai.unlock();
-    talk.unlock();
+    talks.unlock();
     _notify();
   }
 
@@ -992,7 +992,7 @@ class RoomRepository extends ChangeNotifier {
         final renewal = certRenewal?.handleError(crid, error.code) ?? false;
         if (!renewal &&
             !ai.handleError(crid, error.code) &&
-            !talk.handleError(crid, error.code)) {
+            !talks.handleError(crid, error.code)) {
           _onError(crid, error.code, detail: error.detail);
         }
       case CertRenewedEvent(:final renewed):
@@ -1001,26 +1001,26 @@ class RoomRepository extends ChangeNotifier {
         _pending.remove(crid);
         _onRoomList(result.rooms);
         ai.onRoomList(result.aiRooms);
-        talk.onRoomList(result.aiGroups);
+        talks.onRoomList(result.aiGroups);
       case RoomServerEvent(payload: final ApprovalChallenge c)
           when c.kind.isAi:
         ai.handleChallenge(c, crid);
       case RoomServerEvent(payload: final ApprovalChallenge c)
           when c.kind.isOrch:
         // 작업·스케줄 서명(§13.2): SSH·DB 승인 시트로 보내지 않는다.
-        talk.handleOrchChallenge(c, crid);
+        talks.handleOrchChallenge(c, crid);
       case RoomServerEvent(:final payload):
         if (payload is RoomDeletedPayload) {
           ai.onRoomDeleted(payload.roomId);
-          talk.onRoomDeleted(payload.roomId);
+          talks.onRoomDeleted(payload.roomId);
         }
         _onRoomPayload(payload, crid);
       case AiServerEvent():
         // 단체방의 AI 형식 이벤트(`message.accepted` 등)는 단체방 컨트롤러가 맡는다. sync 이벤트는
         // 단체방 컨트롤러가 먼저 살펴본 뒤(적용 전 상태가 필요) AI 컨트롤러가 적용한다.
-        if (!talk.handleAi(ev)) ai.handle(ev);
+        if (!talks.handleAi(ev)) ai.handle(ev);
       case TalkServerEvent():
-        talk.handle(ev);
+        talks.handle(ev);
       case ExecProfileListEvent(:final list):
         final pending = crid == null ? null : _pending[crid];
         final pc = pending?.ref;
@@ -1047,7 +1047,7 @@ class RoomRepository extends ChangeNotifier {
           final s = _session;
           if (s != null) unawaited(s.closeProtocol());
         } else {
-          talk.noteMalformed(ev.roomIdHint);
+          talks.noteMalformed(ev.roomIdHint);
         }
       case HelloEvent() || ApprovalRequestEvent() || UnmodeledServerEvent():
         break;
@@ -1823,7 +1823,7 @@ class RoomRepository extends ChangeNotifier {
     _graceTimer?.cancel();
     favorites.dispose();
     ai.dispose();
-    talk.dispose();
+    talks.dispose();
     for (final t in _timers) {
       t.cancel();
     }

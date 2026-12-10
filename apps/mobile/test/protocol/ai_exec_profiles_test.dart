@@ -126,9 +126,10 @@ void main() {
     }
   });
 
-  test('indexes are 0..n-1 in order, 1..16 of them', () {
-    for (final slots in [
-      <Object?>[],
+  test('indexes are 0..n-1 in order, 0..16 of them', () {
+    // 0개: 단체방용 프로필(작업 폴더 없음).
+    expect(parse(result([item(slots: 0)])).items.single.cwdCount, 0);
+    for (final slots in <Object?>[
       [
         {'index': 1},
       ],

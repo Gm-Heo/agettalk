@@ -50,6 +50,11 @@ pub struct DesktopApp {
     quitting: bool,
     /// The firewall step running off the UI thread (the administrator prompt waits there).
     firewall: Option<FirewallTask>,
+    /// Writes the owner's "움직임" choice off the UI thread (`ui::motion::spawn_saver`). `None`:
+    /// no file for it, the choice lasts for this run.
+    motion_saver: Option<std::sync::mpsc::Sender<bool>>,
+    /// The choice last sent to be saved (or read at start).
+    motion_saved: Option<bool>,
 }
 
 type FirewallTask = std::sync::mpsc::Receiver<(
@@ -104,12 +109,26 @@ impl DesktopApp {
             tray: None,
             hidden: false,
             quitting: false,
+            motion_saver: None,
+            motion_saved: None,
         }
     }
 
     /// With the notification-area icon (B2): closing the window then hides it there.
     pub fn with_tray(mut self, tray: Option<Tray>) -> Self {
         self.tray = tray;
+        self
+    }
+
+    /// The owner's saved "움직임" choice (read at start) and where a new one is written. It wins
+    /// over the system's setting.
+    pub fn with_motion_file(mut self, file: Option<std::path::PathBuf>) -> Self {
+        if let Some(file) = file {
+            let saved = ui::motion::load_choice(&file);
+            self.ui.shell.motion.choice = saved;
+            self.motion_saved = saved;
+            self.motion_saver = Some(ui::motion::spawn_saver(file));
+        }
         self
     }
 
@@ -313,6 +332,14 @@ impl eframe::App for DesktopApp {
             self.start_before = self.model.vm.last_state().map(|l| l.instance_id);
             self.child_run = None;
             launcher.start();
+        }
+        // A new "움직임" choice is kept for the next start.
+        let motion = self.ui.shell.motion.choice;
+        if motion != self.motion_saved
+            && let (Some(on), Some(saver)) = (motion, &self.motion_saver)
+        {
+            let _ = saver.send(on);
+            self.motion_saved = motion;
         }
         // The owner's clicks of this frame, with the same `now` that drew them.
         for action in frame.actions {

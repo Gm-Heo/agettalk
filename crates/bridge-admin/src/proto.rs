@@ -3108,7 +3108,8 @@ strict_struct! {
         pub entry_files: Bounded<ExecPath, EXEC_ENTRY_FILES_MAX> = "entryFiles",
         pub args: Bounded<ExecArg, EXEC_ARGS_MAX> = "args",
         pub resume_args: Option<Bounded<ExecArg, EXEC_ARGS_MAX>> = "resumeArgs",
-        /// 1 to 16 existing folders. A phone picks one by its index.
+        /// 0 to 16 existing folders (`[]` is the usual value: the group chat runs in the AI root
+        /// folder or a project below it). Only a 1:1 room picks one, by its index.
         pub cwd_choices: Bounded<ExecPath, EXEC_CWD_MAX> = "cwdChoices",
         pub env_set: Bounded<ExecEnvVar, EXEC_ENV_MAX> = "envSet",
         /// Names only: their values are read from the Bridge's environment at start.
@@ -3116,16 +3117,6 @@ strict_struct! {
         pub approval: ExecApproval = "approval",
         pub readiness: ExecReadiness = "readiness",
         pub pty_default: ExecPty = "ptyDefault",
-    }
-    check = ExecProfileSpec::check;
-}
-
-impl ExecProfileSpec {
-    fn check(&self) -> Result<(), &'static str> {
-        if self.cwd_choices.as_slice().is_empty() {
-            return Err("no working folder");
-        }
-        Ok(())
     }
 }
 
@@ -7337,7 +7328,8 @@ strict_struct! {
         pub entry_files: Bounded<ExecEntryFileView, EXEC_ENTRY_FILES_MAX> = "entryFiles",
         pub args: Bounded<ExecArg, EXEC_ARGS_MAX> = "args",
         pub resume_args: Option<Bounded<ExecArg, EXEC_ARGS_MAX>> = "resumeArgs",
-        /// Canonical, in the order a phone names them by index.
+        /// Canonical, in the order a phone names them by index. May be empty (a group-chat
+        /// profile has no folders).
         pub cwd_choices: Bounded<ExecPath, EXEC_CWD_MAX> = "cwdChoices",
         /// The labels of `cwdChoices` by index (`""`: none), never more than folders. What the
         /// phone shows instead of "폴더 N".
@@ -7359,9 +7351,6 @@ impl ExecProfileView {
         let needs = self.state == ExecState::NeedsReapproval;
         if needs == self.reapproval_reasons.as_slice().is_empty() {
             return Err("reasons only with needsReapproval");
-        }
-        if self.cwd_choices.as_slice().is_empty() {
-            return Err("no working folder");
         }
         if self.cwd_labels.as_slice().len() > self.cwd_choices.as_slice().len() {
             return Err("more folder labels than folders");
@@ -11840,12 +11829,13 @@ mod tests {
         assert!(create(&with(r#""shell":false,"shell":true"#)).is_err());
         // A missing key.
         assert!(create(&EXEC_SPEC.replacen(r#""shell":false,"#, "", 1)).is_err());
-        // No working folder; more than 16; more than 64 arguments.
+        // No working folder is fine (the group chat needs none); more than 16 and more than 64
+        // arguments are not.
         let cwd = |n: usize| {
             let list = vec![r#""D:\\w""#; n].join(",");
             EXEC_SPEC.replacen(r#"["D:\\w"]"#, &format!("[{list}]"), 1)
         };
-        assert!(create(&cwd(0)).is_err());
+        assert!(create(&cwd(0)).is_ok());
         assert!(create(&cwd(16)).is_ok());
         assert!(create(&cwd(17)).is_err());
         let args = |n: usize| {

@@ -170,7 +170,7 @@ impl Scheduler {
     ) -> Result<ApprovalRequest, SchedError> {
         let group = self
             .env
-            .group_room_id()
+            .room_of_project(&target.project_name)
             .ok_or(SchedError::FeatureDisabled)?;
         let pname = ProjectName::new(&target.project_name).ok_or(SchedError::Invalid)?;
         let digest = model::stored_digest(target);
@@ -223,7 +223,7 @@ impl Scheduler {
         let req = self.signed_request(&rec, &target, &agent, bridge_id, device_id)?;
         if rec.state == ScheduleState::NeedsReapproval {
             // The card the owner signs against: the live definition.
-            let room = self.room();
+            let room = self.room_of(&target.project_name);
             if let Ok(card) = model::card_payload(
                 &target,
                 &CardCtx {
@@ -237,7 +237,7 @@ impl Scheduler {
             ) {
                 let mut card = card;
                 card["draftId"] = json!(rec.id);
-                self.emit(KIND_CARD, card).await;
+                self.emit(&room, KIND_CARD, card).await;
             }
         }
         Ok(req)
@@ -259,10 +259,11 @@ impl Scheduler {
         {
             return Err(SchedError::Unsigned);
         }
-        if self.env.group_room_id().as_deref() != Some(proof.room_id.as_str()) {
+        let rec = self.find(&proof.request_id).await?;
+        // Signed for the room the schedule's project is (another room's proof is stale).
+        if self.env.room_of_project(&rec.project_name).as_deref() != Some(proof.room_id.as_str()) {
             return Err(SchedError::ApprovalStale);
         }
-        let rec = self.find(&proof.request_id).await?;
         let now = self.now_ms();
         if Self::expired(&rec, now) {
             return Err(SchedError::DraftExpired);
@@ -322,8 +323,9 @@ impl Scheduler {
                 .await;
             t
         };
-        let room = self.room();
+        let room = self.room_of(&new.project_name);
         self.emit(
+            &room,
             KIND_CARD_UPDATE,
             json!({
                 "v": 1, "roomId": room, "draftId": rec.id, "state": "approved",
@@ -332,6 +334,7 @@ impl Scheduler {
         )
         .await;
         self.emit(
+            &room,
             KIND_STATE,
             model::state_payload(&room, &new, Some(&agent.handle), now, Some("approved")),
         )
@@ -351,8 +354,9 @@ impl Scheduler {
             .remove_schedule(draft_id)
             .await
             .map_err(store_err)?;
-        let room = self.room();
+        let room = self.room_of(&rec.project_name);
         self.emit(
+            &room,
             KIND_CARD_UPDATE,
             json!({
                 "v": 1, "roomId": room, "draftId": draft_id, "state": "rejected",
@@ -518,16 +522,16 @@ impl Scheduler {
 
     /// `schedule.list.result` for the asking device only (not persisted): every record, drafts
     /// included, as `schedule.state` payloads.
-    pub async fn list(&self) -> Result<Value, SchedError> {
+    pub async fn list(&self, room: &str) -> Result<Value, SchedError> {
         let all = self.store.schedules().await.map_err(store_err)?;
-        let room = self.room();
         let now = self.now_ms();
         let items: Vec<Value> = all
             .values()
+            .filter(|r| self.room_of(&r.project_name) == room)
             .take(MAX_LIST)
             .map(|r| {
                 let handle = self.handle_of(&r.agent_profile_id);
-                model::state_payload(&room, r, handle.as_deref(), now, None)
+                model::state_payload(room, r, handle.as_deref(), now, None)
             })
             .collect();
         Ok(json!({
@@ -539,10 +543,10 @@ impl Scheduler {
     }
 
     async fn state_changed(&self, rec: &ScheduleRecord, reason: &str, device_id: &str, now: i64) {
-        let room = self.room();
+        let room = self.room_of(&rec.project_name);
         let handle = self.handle_of(&rec.agent_profile_id);
         let mut p = model::state_payload(&room, rec, handle.as_deref(), now, Some(reason));
         p["by"] = json!(device_id);
-        self.emit(KIND_STATE, p).await;
+        self.emit(&room, KIND_STATE, p).await;
     }
 }

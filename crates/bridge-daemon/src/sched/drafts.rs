@@ -141,9 +141,10 @@ impl Scheduler {
         if self.env.emergency_locked() {
             return Err(SchedError::EmergencyLocked);
         }
+        // The caller's chat room: the one whose folder is its binding's project.
         let room = self
             .env
-            .group_room_id()
+            .room_of_project(&caller.project_id)
             .ok_or(SchedError::FeatureDisabled)?;
         // 2. The agent is the caller (binding), never an argument.
         let agent = self
@@ -244,6 +245,7 @@ impl Scheduler {
         };
         for old in gone {
             self.emit(
+                &room,
                 KIND_CARD_UPDATE,
                 serde_json::json!({
                     "v": 1, "roomId": room, "draftId": old, "state": "expired",
@@ -252,7 +254,7 @@ impl Scheduler {
             )
             .await;
         }
-        self.emit(KIND_CARD, card).await;
+        self.emit(&room, KIND_CARD, card).await;
         Ok(Drafted {
             draft_id: id,
             expires_at_ms: now.saturating_add(DRAFT_TTL_MS),

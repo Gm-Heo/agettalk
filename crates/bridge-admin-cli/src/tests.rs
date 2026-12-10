@@ -1066,17 +1066,19 @@ fn exec_profile_commands_parse() {
         assert!(parse(&with(bad)).is_err(), "{bad:?}");
     }
     assert!(err(&["exec-profile", "create", "--name", "x", "--cwd", r"C:\W"]).contains("--path"));
-    assert!(
-        err(&[
-            "exec-profile",
-            "create",
-            "--name",
-            "x",
-            "--path",
-            r"C:\T\a.exe"
-        ])
-        .contains("--cwd")
-    );
+    // No working folder: the group chat needs none.
+    let bare = ok(&[
+        "exec-profile",
+        "create",
+        "--name",
+        "x",
+        "--path",
+        r"C:\T\a.exe",
+    ]);
+    let Cmd::ExecProfile(ExecProfileCmd::Create { spec, .. }) = bare else {
+        panic!("create");
+    };
+    assert!(spec.cwd_choices.as_slice().is_empty());
     for path in [r"C:\T\a.cmd", r"C:\T\a", "a.exe", r"C:\T\a.exe\..\b.exe"] {
         let w = [
             "exec-profile",

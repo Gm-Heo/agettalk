@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 use bridge_protocol::ServerEvent;
 use bridge_protocol::messages::{HeldChoice, TaskRef, TaskResumeHeld};
 use bridge_rooms::RoomError;
-use bridge_rooms::challenge::{ChallengeBinding, sha256};
+use bridge_rooms::challenge::ChallengeBinding;
 use bridge_rooms::clock::SystemClock;
 use bridge_rooms::features::{Feature, OwnerToggles};
 use bridge_rooms::wire::{self, ApprovalChallenge};
@@ -597,16 +597,23 @@ fn ctx(live: &Weak<Live>) -> Option<(Arc<Live>, Arc<AiLive>)> {
     Some((l, ai))
 }
 
-fn group_id(live: &Live) -> Option<String> {
+/// The chat room whose folder is `project` (a lane's MCP scope is its room's folder name).
+fn room_of_project(live: &Live, project: &str) -> Option<String> {
     live.rooms
         .lock()
-        .and_then(|g| g.ai_group().map(|e| e.record.room_id.clone()))
+        .and_then(|g| g.group_of_folder(project).map(|e| e.record.room_id.clone()))
 }
 
 impl GroupOrchEnv {
+    /// `active`: an enabled participant of some chat room (each room's own check is
+    /// [`OrchEnv::project_allowed`]).
     fn info(&self, live: &Live, ai: &AiLive, agent_id: &str) -> Option<AgentInfo> {
-        let gid = group_id(live)?;
-        let member = ai.member(&gid, agent_id)?;
+        let enabled = {
+            let st = ai.group.st();
+            let mut of_agent = st.participants.iter().filter(|p| p.profile_id == agent_id);
+            let first = of_agent.next()?;
+            first.enabled || of_agent.any(|p| p.enabled)
+        };
         let (meta, digest) = live.rooms.lock().and_then(|g| {
             let v = g.exec.registry().get(agent_id)?;
             let meta = AgentMeta::of(&v);
@@ -620,7 +627,7 @@ impl GroupOrchEnv {
             name: meta.name.clone(),
             profile_id: agent_id.to_owned(),
             profile_digest: digest,
-            active: member.enabled && meta.approved && !meta.disabled && meta.root_policy,
+            active: enabled && meta.approved && !meta.disabled,
             may_delegate: mcp,
             accepts_delegation: mcp,
         })
@@ -638,9 +645,9 @@ impl OrchEnv for GroupOrchEnv {
             .is_none_or(|l| l.backend.emergency_locked())
     }
 
-    fn group_room_id(&self) -> Option<String> {
+    fn room_of_project(&self, project: &str) -> Option<String> {
         let live = self.live.upgrade()?;
-        group_id(&live)
+        room_of_project(&live, project)
     }
 
     fn agent(&self, agent_id: &str) -> Option<AgentInfo> {
@@ -650,45 +657,48 @@ impl OrchEnv for GroupOrchEnv {
 
     fn agent_by_handle(&self, handle: &str) -> Option<AgentInfo> {
         let (l, ai) = ctx(&self.live)?;
-        let gid = group_id(&l)?;
-        let ids: Vec<String> = ai.members(&gid).into_iter().map(|p| p.profile_id).collect();
+        let ids: std::collections::BTreeSet<String> = ai
+            .group
+            .st()
+            .participants
+            .iter()
+            .map(|p| p.profile_id.clone())
+            .collect();
         ids.iter()
             .filter_map(|id| self.info(&l, &ai, id))
             .find(|a| a.handle == handle)
     }
 
-    /// Resolved now below the saved root (a short blocking folder check, as
-    /// `participant.start`'s). `file_id`: a hash of the canonical folder — a stand-in until
-    /// `TalkStore` returns the project's file id (a folder replaced at the same path is not
-    /// told apart by it; the lane start re-checks the folder itself).
+    /// The chat room's folder, checked now below the saved root as the same object (a short
+    /// blocking folder check, as `participant.start`'s). `file_id`: the folder's own file id
+    /// as stored with the room (a folder replaced at the same path does not pass the check).
     fn project(&self, name: &str) -> Option<ProjectInfo> {
-        let (_, ai) = ctx(&self.live)?;
+        let (l, ai) = ctx(&self.live)?;
+        let folder = l
+            .rooms
+            .lock()
+            .and_then(|g| g.group_of_folder(name).and_then(|e| e.record.folder.clone()))?;
         let store = ai.talk()?;
         let settings = ai.group.st().settings.clone()?;
-        let cwd = store.resolve_cwd(&settings, Some(name)).ok()?;
-        let mut input = b"agettalk.project.v1\0".to_vec();
-        input.extend_from_slice(cwd.as_bytes());
-        let file_id: String = sha256(&input).iter().map(|b| format!("{b:02x}")).collect();
+        store.resolve_folder(&settings, &folder).ok()?;
         Some(ProjectInfo {
             name: name.to_owned(),
             project_id: name.to_owned(),
-            file_id,
+            file_id: crate::rooms::talk::folder_file_id_text(&folder),
             root_revision: settings.revision,
         })
     }
 
-    /// No per-project ACL is stored yet: an enabled participant may work in every project below
-    /// the root (whether it takes tasks at all is `AgentInfo::accepts_delegation`).
+    /// An enabled participant of the chat room whose folder is `project` (whether it takes
+    /// tasks at all is `AgentInfo::accepts_delegation`).
     fn project_allowed(&self, agent_id: &str, project: &str) -> bool {
         let Some((l, ai)) = ctx(&self.live) else {
             return false;
         };
-        let Some(gid) = group_id(&l) else {
+        let Some(gid) = room_of_project(&l, project) else {
             return false;
         };
-        let member = ai.member(&gid, agent_id).is_some_and(|p| p.enabled);
-        let known = ai.group.st().projects.iter().any(|p| p == project);
-        member && known
+        ai.member(&gid, agent_id).is_some_and(|p| p.enabled)
     }
 }
 
@@ -704,12 +714,12 @@ pub(crate) struct GroupLanes {
 }
 
 impl GroupLanes {
-    /// The active lane of `(agent, project)`.
+    /// The active lane of `agent` in the chat room whose folder is `project`.
     fn active_lane(&self, agent_id: &str, project: &str) -> Result<LaneRef, LaneError> {
         let (l, ai) = ctx(&self.live).ok_or(LaneError::NotRunning)?;
-        let v = ai.view(&l).ok_or(LaneError::NotRunning)?;
-        let lane = ai
-            .lanes_of(&v, agent_id, Some(project))
+        let gid = room_of_project(&l, project).ok_or(LaneError::NotRunning)?;
+        let v = ai.view(&l, &gid).ok_or(LaneError::NotRunning)?;
+        let lane = AiLive::lanes_of(&v, agent_id)
             .into_iter()
             .find_map(|lane| {
                 let h = ai.rooms.get(&lane.id)?;
@@ -825,8 +835,7 @@ impl GroupSink for GroupSeqSink {
             }
             let (l, ai) = ctx(&self.live).ok_or(SinkError)?;
             // Another group (deleted meantime) or another kind: nothing to send; acknowledged.
-            if row.kind != TASK_STATE_KIND || group_id(&l).as_deref() != Some(row.room_id.as_str())
-            {
+            if row.kind != TASK_STATE_KIND || !ai.is_group_room(&l, &row.room_id) {
                 return Ok(());
             }
             if ai.seq_state_blocked(&row.room_id) {
@@ -953,7 +962,7 @@ impl SchedSink for GroupSchedSink {
     ) -> crate::sched::ports::PortFuture<'a, Result<(), ()>> {
         Box::pin(async move {
             let (l, ai) = ctx(&self.live).ok_or(())?;
-            if group_id(&l).as_deref() != Some(room_id) {
+            if !ai.is_group_room(&l, room_id) {
                 return Err(());
             }
             if ai.seq_state_blocked(room_id) {
@@ -1013,7 +1022,8 @@ pub(crate) struct GroupDraftOrigin {
 impl DraftOrigin for GroupDraftOrigin {
     fn origin(&self, caller: &Binding) -> Option<OriginMessage> {
         let (l, ai) = ctx(&self.live)?;
-        let gid = group_id(&l)?;
+        // The caller's lane is a lane of the room its project is.
+        let gid = room_of_project(&l, &caller.project_id)?;
         // The rooms mutex alone, then the group's (never both).
         let lane_ok = l.rooms.lock().is_some_and(|g| {
             g.ai_rooms.get(&caller.lane_room_id).is_some_and(|e| {
@@ -1107,13 +1117,14 @@ impl Live {
     /// **Tests only**: MCP `get_messages` through [`GroupMcpPort`].
     pub(crate) async fn group_messages_for_test(
         self: &Arc<Self>,
+        caller: &Binding,
         after_seq: u64,
         limit: usize,
     ) -> Result<MessagePage, &'static str> {
         GroupMcpPort {
             live: Arc::downgrade(self),
         }
-        .messages(after_seq, limit)
+        .messages(caller, after_seq, limit)
         .await
     }
 }
@@ -1143,11 +1154,11 @@ impl GroupMcpPort {
 }
 
 impl GroupPort for GroupMcpPort {
-    fn agents(&self) -> Vec<AgentEntry> {
+    fn agents(&self, caller: &Binding) -> Vec<AgentEntry> {
         let Some((l, ai)) = ctx(&self.live) else {
             return Vec::new();
         };
-        let Some(v) = ai.view(&l) else {
+        let Some(v) = room_of_project(&l, &caller.project_id).and_then(|g| ai.view(&l, &g)) else {
             return Vec::new();
         };
         // One entry per agent (its lanes' states follow it; the first is the agent's own).
@@ -1169,15 +1180,19 @@ impl GroupPort for GroupMcpPort {
             .collect()
     }
 
-    fn projects(&self) -> Vec<String> {
-        ctx(&self.live).map_or_else(Vec::new, |(_, ai)| ai.group.st().projects.clone())
+    /// The caller's own project (its room's folder), while that room is there.
+    fn projects(&self, caller: &Binding) -> Vec<String> {
+        ctx(&self.live)
+            .and_then(|(l, _)| room_of_project(&l, &caller.project_id))
+            .map_or_else(Vec::new, |_| vec![caller.project_id.clone()])
     }
 
     fn post<'a>(&'a self, post: AgentPost<'a>) -> PortFuture<'a, Result<String, &'static str>> {
         let r = (|| {
             let (l, ai) = ctx(&self.live).ok_or("feature.disabled")?;
-            let gid = group_id(&l).ok_or("delegation.denied")?;
-            // The caller's lane must be this group's lane of the caller's agent, and the agent an
+            // The caller's room: the one whose folder is its project.
+            let gid = room_of_project(&l, &post.caller.project_id).ok_or("delegation.denied")?;
+            // The caller's lane must be this room's lane of the caller's agent, and the agent an
             // enabled participant.
             let lane_ok = l.rooms.lock().is_some_and(|g| {
                 g.ai_rooms.get(&post.caller.lane_room_id).is_some_and(|e| {
@@ -1224,14 +1239,16 @@ impl GroupPort for GroupMcpPort {
         Box::pin(std::future::ready(r))
     }
 
-    fn messages(
-        &self,
+    fn messages<'a>(
+        &'a self,
+        caller: &'a Binding,
         after_seq: u64,
         limit: usize,
-    ) -> PortFuture<'_, Result<MessagePage, &'static str>> {
+    ) -> PortFuture<'a, Result<MessagePage, &'static str>> {
         Box::pin(async move {
             let (l, ai) = ctx(&self.live).ok_or("feature.disabled")?;
-            let gid = group_id(&l).ok_or("feature.disabled")?;
+            // The caller's room only (its project is the room's folder).
+            let gid = room_of_project(&l, &caller.project_id).ok_or("feature.disabled")?;
             let up_to = ai.log.progress().map_or(0, |p| p.seq);
             let handles = Self::handles(&l, &ai, &gid);
             let mut out: Vec<GroupMessage> = Vec::new();
@@ -1354,14 +1371,23 @@ impl AiLive {
         let Some(o) = self.orchestrator() else {
             return error(RoomError::NotImplemented.code(), c);
         };
-        let Some(gid) = group_id(live) else {
+        // The chat room the command names (checked by the caller: a chat room, with its ACL).
+        let Some(gid) = payload
+            .get("roomId")
+            .and_then(Value::as_str)
+            .filter(|r| self.is_group_room(live, r))
+            .map(str::to_owned)
+        else {
             return error(RoomError::PermDenied.code(), c);
         };
         if kind == "task.resume_held" {
             let Ok(x) = serde_json::from_value::<TaskResumeHeld>(payload) else {
                 return error(RoomError::Invalid.code(), c);
             };
-            if !self.manages(live, device) {
+            if !Self::task_in_room(&o, live, &gid, &x.task_id).await {
+                return error(OrchError::UnknownTask.code(), c);
+            }
+            if !self.manages(live, &gid, device) {
                 return error(RoomError::PermDenied.code(), c);
             }
             let decision = match x.decision {
@@ -1379,10 +1405,14 @@ impl AiLive {
         let Ok(x) = serde_json::from_value::<TaskRef>(payload) else {
             return error(RoomError::Invalid.code(), c);
         };
+        // A task of another chat room is unknown here (as one that does not exist).
+        if !Self::task_in_room(&o, live, &gid, &x.task_id).await {
+            return error(OrchError::UnknownTask.code(), c);
+        }
         match kind {
             "task.get" => self.task_reply(&o, &gid, &x.task_id, crid).await,
             "task.cancel" => {
-                if !self.manages(live, device) {
+                if !self.manages(live, &gid, device) {
                     return error(RoomError::PermDenied.code(), c);
                 }
                 let by = Canceller::Owner {
@@ -1394,7 +1424,7 @@ impl AiLive {
                 }
             }
             "task.reject" => {
-                if !self.manages(live, device)
+                if !self.manages(live, &gid, device)
                     || !live.backend.device_has(device, perm::ROOM_APPROVE)
                 {
                     return error(RoomError::PermDenied.code(), c);
@@ -1405,11 +1435,19 @@ impl AiLive {
                 }
             }
             "task.approve" => {
-                self.delegation_challenge(live, &o, device, &x.task_id, crid)
+                self.delegation_challenge(live, &o, &gid, device, &x.task_id, crid)
                     .await
             }
             _ => error(RoomError::NotImplemented.code(), c),
         }
+    }
+
+    /// Whether `task_id` is a task of the chat room `gid` (its project is the room's folder).
+    async fn task_in_room(o: &Orchestrator, live: &Live, gid: &str, task_id: &str) -> bool {
+        matches!(
+            o.task(task_id).await,
+            Ok(Some(rec)) if room_of_project(live, &rec.project).as_deref() == Some(gid)
+        )
     }
 
     async fn task_reply(
@@ -1434,12 +1472,13 @@ impl AiLive {
         &self,
         live: &Arc<Live>,
         o: &Orchestrator,
+        gid: &str,
         device: &str,
         task_id: &str,
         crid: &str,
     ) -> ServerEvent {
         let c = Some(crid);
-        if !self.manages(live, device) || !live.backend.device_has(device, perm::ROOM_APPROVE) {
+        if !self.manages(live, gid, device) || !live.backend.device_has(device, perm::ROOM_APPROVE) {
             return error(RoomError::PermDenied.code(), c);
         }
         let Some(bridge_id) = live.rooms.lock().map(|g| g.bridge_id.clone()) else {
@@ -1529,7 +1568,7 @@ impl AiLive {
         let Some(entry) = entry else {
             return refuse(RoomError::ApprovalNotFound.code());
         };
-        if !rec.has(perm::ROOM_APPROVE) || !rec.has(perm::ROOM_WRITE) || !self.manages(live, device)
+        if !rec.has(perm::ROOM_APPROVE) || !rec.has(perm::ROOM_WRITE) || !self.manages(live, &entry.binding.room_id, device)
         {
             return refuse(RoomError::PermDenied.code());
         }
@@ -1651,17 +1690,29 @@ impl AiLive {
         let Some(s) = self.scheduler() else {
             return error(RoomError::NotImplemented.code(), c);
         };
-        let Some(gid) = group_id(live) else {
-            return error(RoomError::PermDenied.code(), c);
-        };
         let Ok(cmd) = schedule_frames::parse(kind, payload) else {
             return error(RoomError::Invalid.code(), c);
         };
-        if cmd.room_id() != gid {
+        let gid = cmd.room_id().to_owned();
+        if !self.is_group_room(live, &gid) {
             return error(RoomError::PermDenied.code(), c);
         }
-        if !matches!(cmd, ScheduleCommand::List(_)) && !self.manages(live, device) {
+        if !matches!(cmd, ScheduleCommand::List(_)) && !self.manages(live, &gid, device) {
             return error(RoomError::PermDenied.code(), c);
+        }
+        // A schedule of another chat room is unknown here (as one that does not exist).
+        let named = match &cmd {
+            ScheduleCommand::List(_) => None,
+            ScheduleCommand::Approve(x) => Some(x.draft_id.as_str()),
+            ScheduleCommand::Reject(x) => Some(x.draft_id.as_str()),
+            ScheduleCommand::Pause(x) => Some(x.schedule_id.as_str()),
+            ScheduleCommand::Resume(x) => Some(x.schedule_id.as_str()),
+            ScheduleCommand::Delete(x) => Some(x.schedule_id.as_str()),
+        };
+        if let Some(id) = named
+            && s.room_of_schedule(id).await != gid
+        {
+            return sched_error(SchedError::Unknown, crid);
         }
         let r = match cmd {
             ScheduleCommand::List(_) => return Self::schedule_list_reply(&s, &gid, crid).await,
@@ -1683,7 +1734,7 @@ impl AiLive {
 
     /// `schedule.list.result` for the asking device only (not persisted).
     async fn schedule_list_reply(s: &Scheduler, gid: &str, crid: &str) -> ServerEvent {
-        match s.list().await {
+        match s.list(gid).await {
             Ok(p) => ai_event(schedule_frames::EVENT_LIST_RESULT, gid, Some(crid), p),
             Err(e) => sched_error(e, crid),
         }
@@ -1794,7 +1845,7 @@ impl AiLive {
         let Some(entry) = entry else {
             return refuse(RoomError::ApprovalNotFound.code());
         };
-        if !rec.has(perm::ROOM_APPROVE) || !rec.has(perm::ROOM_WRITE) || !self.manages(live, device)
+        if !rec.has(perm::ROOM_APPROVE) || !rec.has(perm::ROOM_WRITE) || !self.manages(live, &entry.binding.room_id, device)
         {
             return refuse(RoomError::PermDenied.code());
         }

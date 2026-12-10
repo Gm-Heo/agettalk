@@ -2637,6 +2637,7 @@ mod tests {
             cwd_index: None,
             cwd_canonical: None,
             group_id: None,
+            folder: None,
         }
     }
 
@@ -2714,7 +2715,7 @@ mod tests {
         ));
         let mut rows = both.rows(5).unwrap();
         let malformed = crate::exec_profiles::ExecProfileRecord {
-            cwd_choices: vec![],
+            cwd_choices: vec![String::new()],
             ..p
         };
         rows.insert(
@@ -2785,6 +2786,10 @@ mod tests {
                 profile_id: String::new(),
                 kind: crate::rooms::ROOM_KIND_AI_GROUP.into(),
                 strict: false,
+                folder: Some(crate::rooms::ChatFolderRecord {
+                    name: "chat-aaaaabbbbb".into(),
+                    file_id: crate::exec_profiles::FileIdRecord::Unix { dev: 1, ino: 9 },
+                }),
                 ..ssh_room("room-g")
             },
         );
@@ -2858,7 +2863,7 @@ mod tests {
                 Box::new(|r: &mut PlainRows| drop(r.remove(&(Table::Room, "room-g".into())))),
             ),
             (
-                "second group",
+                "second group in the same folder",
                 Box::new(|r: &mut PlainRows| {
                     let g = r[&(Table::Room, "room-g".into())].clone();
                     let g = String::from_utf8(g.to_vec())

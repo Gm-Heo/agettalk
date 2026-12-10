@@ -6,7 +6,8 @@
 /// - 감지 카드: 머리에 에이전트 이름·프로젝트·"감지됨(미확인)". 선택지로만 답한다(직접 입력은
 ///   lane ID 가 필요해 이 화면에서 보내지 않는다).
 /// - 화면 모드 "보기": 고른 **한** 에이전트의 터미널 화면과 키 막대(키는 그 에이전트에게만).
-/// - 입력: `@`/`#` 자동완성(칩처럼 보임), 미리보기는 참고일 뿐 대상은 서버가 정한다.
+/// - 입력: `@` 자동완성(칩처럼 보임), 미리보기는 참고일 뿐 대상은 서버가 정한다. `#프로젝트`는 없다
+///   (채팅방마다 폴더가 하나다).
 ///   route_error 는 보내지 않은 메시지 카드로 바뀌고, 고르면 **초안만** 고친다(자동 재전송 없음).
 /// - 연결이 끊기거나 잠기면 보내지 않고 초안으로 둔다. 열려 있는 동안 화면 보호를 요청한다.
 library;
@@ -43,15 +44,17 @@ String? talkInputLockReason(AiTalkController t, {required bool appLocked}) {
   if (!t.supported) return '이 Bridge는 AI Talk를 지원하지 않습니다';
   if (appLocked) return '화면 잠김';
   final g = t.group;
-  if (g == null) return 'AI Talk 방이 없습니다';
+  if (g == null) return '채팅방이 없습니다';
   if (g.emergency) return 'PC에서 긴급 차단 중 (CLI는 계속 실행됨)';
   if (t.historyLocked) return talkHistoryLocked;
   return null;
 }
 
+/// AI 채팅방 하나([roomId])의 화면.
 class AiTalkScreen extends StatefulWidget {
-  const AiTalkScreen({super.key, required this.repo});
+  const AiTalkScreen({super.key, required this.repo, required this.roomId});
   final RoomRepository repo;
+  final String roomId;
 
   @override
   State<AiTalkScreen> createState() => _AiTalkScreenState();
@@ -65,26 +68,34 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
   /// 화면 모드로 보고 있는 줄(agentId, project). 키는 이 lane 에게만 간다.
   TalkLaneKey? _screenKey;
 
+  /// 연 때의 이 방 컨트롤러. 방이 목록에서 빠져도 참조만 남는다(화면은 "없어짐"을 보인다).
+  AiTalkController? _ctl;
+
   RoomRepository get repo => widget.repo;
-  AiTalkController get talk => repo.talk;
+  AiTalkController get talk => _ctl!;
   AiRoomsController get ai => repo.ai;
   bool get _appLocked => AppLockScope.maybeOf(context)?.locked ?? false;
+
+  /// 방이 아직 목록에 있다.
+  bool get _present => _ctl != null && identical(repo.talks.room(widget.roomId), _ctl);
 
   @override
   void initState() {
     super.initState();
     PrivacyChannel.retainSecure();
-    if (talk.draft.isNotEmpty) _input.text = talk.draft;
+    _ctl = repo.talks.room(widget.roomId);
+    final t = _ctl;
+    if (t != null && t.draft.isNotEmpty) _input.text = t.draft;
     _input.addListener(_keepDraft);
     // 앱을 열었을 때 이 기기에 대화가 없으면 Bridge 기록의 최근 페이지를 받는다.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || talk.items.isNotEmpty) return;
+      if (!mounted || _ctl == null || talk.items.isNotEmpty) return;
       _loadOlder();
     });
   }
 
   void _loadOlder() {
-    if (!talk.canLoadOlder) return;
+    if (!_present || !talk.canLoadOlder) return;
     talk.loadOlder();
     if (mounted) setState(() {});
   }
@@ -95,7 +106,7 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     return false;
   }
 
-  void _keepDraft() => talk.draft = _input.text;
+  void _keepDraft() => _ctl?.draft = _input.text;
 
   @override
   void didChangeDependencies() {
@@ -217,7 +228,7 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     builder: (context, _) {
       final p = AppPalette.of(context);
       final theme = Theme.of(context);
-      final g = talk.group;
+      final g = _present ? talk.group : null;
       return Scaffold(
         appBar: AppBar(
           titleSpacing: 0,
@@ -253,7 +264,8 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                 key: const ValueKey('talk-open-participants'),
                 tooltip: '참가자',
                 icon: const Icon(Icons.group_outlined),
-                onPressed: () => unawaited(showTalkParticipantSheet(context, repo: repo)),
+                onPressed: () =>
+                    unawaited(showTalkParticipantSheet(context, repo: repo, talk: talk)),
               ),
           ],
         ),
@@ -273,44 +285,25 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     },
   );
 
-  Widget _empty(BuildContext context, AppPalette p, ThemeData theme) {
-    final reason = !talk.online
-        ? '연결 끊김'
-        : !talk.supported
-        ? '이 Bridge는 AI Talk를 지원하지 않습니다. PC의 Bridge를 업데이트하세요.'
-        : null;
-    final err = talk.createError;
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(Space.x6),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.forum_outlined, size: 40, color: p.textMuted),
-            const SizedBox(height: Space.x3),
-            Text(
-              reason ?? '여러 AI CLI와 한 방에서 대화합니다. @이름으로 고르고, 이름이 없으면 켜진 에이전트 모두에게 갑니다.',
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodyMedium?.copyWith(color: p.textMuted),
-            ),
-            if (err != null)
-              Padding(
-                padding: const EdgeInsets.only(top: Space.x2),
-                child: Text(talkErrorLabel(err), style: TextStyle(color: p.danger)),
-              ),
-            const SizedBox(height: Space.x4),
-            FilledButton(
-              key: const ValueKey('talk-create'),
-              onPressed: reason != null || talk.creating || _appLocked
-                  ? null
-                  : () => _guard(() => talk.createGroup(talkTitle)),
-              child: Text(talk.creating ? '만드는 중…' : 'AI Talk 시작'),
-            ),
-          ],
-        ),
+  /// 방이 없다(삭제됐거나 목록에서 빠졌다). 새 채팅은 목록에서 만든다.
+  Widget _empty(BuildContext context, AppPalette p, ThemeData theme) => Center(
+    key: const ValueKey('talk-room-gone'),
+    child: Padding(
+      padding: const EdgeInsets.all(Space.x6),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.forum_outlined, size: 40, color: p.textMuted),
+          const SizedBox(height: Space.x3),
+          Text(
+            '이 채팅방이 없습니다. 목록에서 다시 고르거나 새 채팅을 시작하세요.',
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodyMedium?.copyWith(color: p.textMuted),
+          ),
+        ],
       ),
-    );
-  }
+    ),
+  );
 
   Widget _talk(BuildContext context, AppPalette p, ThemeData theme) {
     final people = talk.participants;
@@ -344,7 +337,12 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                           participant: a,
                           talk: talk,
                           onTap: () => unawaited(
-                            showTalkParticipantSheet(context, repo: repo, focusAgentId: a.agentId),
+                            showTalkParticipantSheet(
+                              context,
+                              repo: repo,
+                              talk: talk,
+                              focusAgentId: a.agentId,
+                            ),
                           ),
                         ),
                       ),
@@ -476,9 +474,7 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     TalkMessage m => TalkSystemLine(
       text: m.agentId == null
           ? talkNoticeLabel(m.code!)
-          : '${displayRemoteName(_nameOf(m.agentId!))}'
-                '${m.detail == null ? '' : ' · #${serverToken(m.detail!, maxChars: 40)}'}'
-                ': ${talkNoticeLabel(m.code!)}',
+          : '${displayRemoteName(_nameOf(m.agentId!))}: ${talkNoticeLabel(m.code!)}',
     ),
     TalkRouteErrorItem r => TalkRouteErrorCard(
       item: r,
@@ -561,7 +557,6 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
 
   Widget _card(TalkParticipant? who, AiApprovalCard c, AppPalette p, ThemeData theme) {
     final name = who == null ? '에이전트' : displayRemoteName(who.name);
-    final project = who?.project;
     return Padding(
       key: ValueKey('talk-card-${c.requestId.hashCode}'),
       padding: const EdgeInsets.symmetric(vertical: Space.x2),
@@ -574,7 +569,7 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
               const SizedBox(width: Space.x2),
               Flexible(
                 child: Text(
-                  project == null ? name : '$name · #${serverToken(project, maxChars: 40)}',
+                  name,
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.labelMedium?.copyWith(color: p.text),
                 ),
@@ -673,7 +668,7 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
             final at = talkActiveToken(v);
             final preview = rustTrim(v.text).isEmpty
                 ? null
-                : previewTalkRouting(v.text, talk.routeParticipants, talk.knownProjects);
+                : previewTalkRouting(v.text, talk.routeParticipants, const []);
             final perr = preview?.error;
             final hint = perr == null || perr.code == 'empty_body'
                 ? null
@@ -687,12 +682,12 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (at != null && lockReason == null)
+                if (at != null && at.$3 == '@' && lockReason == null)
                   TalkSuggestions(
                     lead: at.$3,
                     typed: at.$4,
                     participants: people,
-                    projects: talk.projects,
+                    projects: const [],
                     talk: talk,
                     onPick: _pick,
                   ),
@@ -704,14 +699,11 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                   )
                 else if (targets != null && targets.isNotEmpty)
                   Text(
-                    // 대상마다 받을 lane: `이름 #프로젝트`(root 면 이름만), 그 lane 이 실행 중이 아니면
-                    // "(꺼짐)"(서버가 그 에이전트에게 `failed(not_running)` 을 낸다).
+                    // 대상마다 이름, 그 lane 이 실행 중이 아니면 "(꺼짐)"(서버가 그 에이전트에게
+                    // `failed(not_running)` 을 낸다).
                     '→ ${targets.map((t) {
-                      final where = t.project == null
-                          ? ''
-                          : ' #${serverToken(t.project!, maxChars: 24)}';
                       final off = t.running ? '' : ' $talkLaneOff';
-                      return '${displayRemoteName(_nameOf(t.agentId))}$where$off';
+                      return '${displayRemoteName(_nameOf(t.agentId))}$off';
                     }).join(', ')}',
                     key: const ValueKey('talk-preview-targets'),
                     maxLines: 1,
@@ -738,15 +730,6 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                         keyboardType: TextInputType.multiline,
                         enableSuggestions: false,
                         autocorrect: false,
-                        onTap: () {
-                          if (talk.projects.isEmpty && lockReason == null) {
-                            try {
-                              talk.requestProjects();
-                            } on Object {
-                              // 목록 없이도 쓸 수 있다(# 후보만 없음).
-                            }
-                          }
-                        },
                         decoration: InputDecoration(
                           hintText: '@이름 메시지  (이름 없으면 켜진 에이전트 모두)',
                           isDense: true,
@@ -785,12 +768,36 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
   );
 }
 
-/// 목록 화면의 "AI Talk" 한 줄에 보일 요약(참가자 수·응답 대기 수).
+/// 이 기기 타임라인의 마지막 글(사용자 글 또는 에이전트 출력). 없으면 null. 잠기면 타임라인이
+/// 비므로 null 이다. 한 줄로 줄이고 길면 자른다(원격 텍스트, 화면은 일반 텍스트로만 그린다).
+TalkMessage? talkLastMessage(AiTalkController t) {
+  final items = t.items;
+  for (var i = items.length - 1; i >= 0; i--) {
+    final m = items[i];
+    if (m is! TalkMessage) continue;
+    if (m.sender == TalkSender.user) return m;
+    if (m.sender == TalkSender.agent && m.output!.text.trim().isNotEmpty) return m;
+  }
+  return null;
+}
+
+/// 목록 한 줄의 미리보기: 입력 중이면 그것, 아니면 마지막 글, 없으면 참가자 수.
 String talkListSubtitle(AiTalkController t) {
   if (!t.supported) return '이 Bridge는 AI Talk를 지원하지 않음';
-  final g = t.group;
-  if (g == null) return '여러 AI CLI와 한 방에서 대화';
+  if (t.typingAgents.isNotEmpty) return '입력 중…';
+  final m = talkLastMessage(t);
+  if (m != null) {
+    final String text;
+    if (m.sender == TalkSender.user) {
+      text = m.secret ? '나: (비밀 입력)' : '나: ${m.text ?? ''}';
+    } else {
+      final who = t.participant(m.agentId!)?.name;
+      text = '${who == null ? '' : '${displayRemoteName(who)}: '}${m.output!.text}';
+    }
+    final one = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final r = one.runes;
+    return r.length > 80 ? '${String.fromCharCodes(r.take(80))}…' : one;
+  }
   final n = t.participants.length;
-  final busy = t.typingAgents.length;
-  return busy == 0 ? '참가자 $n' : '참가자 $n · 응답 대기 $busy';
+  return n == 0 ? '참가자 없음 · 에이전트를 초대하세요' : '참가자 $n';
 }

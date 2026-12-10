@@ -98,8 +98,8 @@ fn sign_cmd(r: &Rig, rec: &DeviceRecord, challenge: &Value, sig: &str, crid: &st
         .expect("an answer")
 }
 
-/// The group with the confirm feature in effect and an active project lane of `a1`, and the
-/// run's binding (its token registered, as a lane start would).
+/// The group with the confirm feature in effect and an active lane of `a1` (its project: the
+/// room's folder), and the run's binding (its token registered, as a lane start would).
 async fn confirm_rig(g: &G, rx: &mut mpsc::Receiver<ServerEvent>) -> (String, String, Binding) {
     let gid = group(g).await;
     let mut toggles = OwnerToggles::new();
@@ -113,13 +113,13 @@ async fn confirm_rig(g: &G, rx: &mut mpsc::Receiver<ServerEvent>) -> (String, St
             })
             .await
     );
-    let (lane, _t) = start_in(g, rx, A, &gid, &g.a1, Some("app")).await;
+    let (lane, _t) = start_in(g, rx, A, &gid, &g.a1).await;
     let me = Binding {
         lane_room_id: lane.clone(),
         session_id: "ses-confirm".into(),
         generation: 1,
         agent_id: g.a1.clone(),
-        project_id: "app".into(),
+        project_id: FIRST_FOLDER.into(),
         allowed_tools: BTreeSet::new(),
         current_task_id: None,
         root_task_id: None,
@@ -202,7 +202,7 @@ async fn sec_confirm_card_answer_signed_and_read_by_its_run_only() {
     assert_eq!(c["requestId"], ack.card_id.as_str());
     assert_eq!(c["roomId"], gid.as_str());
     assert_eq!(c["sessionId"], "ses-confirm");
-    assert_eq!(c["cwd"], "project:app");
+    assert_eq!(c["cwd"], format!("project:{FIRST_FOLDER}"));
     assert_eq!(
         c["text"],
         "[@claude asks]\nDeploy?\nv2 to staging\n[answers: 예 | 아니요]\n[answer: 아니요]"

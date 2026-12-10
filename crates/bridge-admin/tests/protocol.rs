@@ -8252,6 +8252,20 @@ fn exec_cwd_labels_are_checked_on_the_wire() {
     assert!(decode_response(page(&none).as_bytes()).is_err());
     let path = EXEC_VIEW.replace(r#""cwdLabels":["앱"]"#, r#""cwdLabels":["D:\w"]"#);
     assert!(decode_response(page(&path).as_bytes()).is_err());
+    // No folder (a group-chat profile): no label either.
+    let bare = EXEC_VIEW.replace(
+        r#""cwdChoices":["\\\\?\\D:\\work\\app"],"cwdLabels":["앱"]"#,
+        r#""cwdChoices":[],"cwdLabels":[]"#,
+    );
+    assert_ne!(bare, EXEC_VIEW);
+    assert!(decode_response(page(&bare).as_bytes()).is_ok());
+    let label = bare.replace(r#""cwdLabels":[]"#, r#""cwdLabels":["앱"]"#);
+    assert!(decode_response(page(&label).as_bytes()).is_err());
+    // A registration without folders.
+    let spec = EXEC_SPEC.replace(r#""cwdChoices":["D:\\work\\app","D:\\work\\lib"]"#, r#""cwdChoices":[]"#);
+    assert_ne!(spec, EXEC_SPEC);
+    let create = format!(r#"{{"execProfileCreate":{{"spec":{spec},"confirm":null}}}}"#);
+    assert!(decode_request(req_doc(&create).as_bytes()).is_ok(), "{create}");
 }
 
 // ------------------------------------------------------------------------------------------

@@ -25,6 +25,9 @@ thiserror.workspace = true
 # a workspace dependency (bridge-security) and in Cargo.lock; pure Rust, no C build (ring would
 # need a C compiler for the target and break the macOS check without an Apple SDK).
 sha2.workspace = true
+# The random part of an AI chat room's folder name (chat_root). Already a workspace dependency
+# (bridge-security) and in Cargo.lock; pure Rust, no C build.
+getrandom.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "=0.2.191"

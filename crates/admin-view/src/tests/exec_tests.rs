@@ -398,9 +398,12 @@ fn the_form_follows_the_daemons_rules() {
     f.path = r"C:\Windows\runas.exe".into();
     assert!(!problems(&f).is_empty(), "an elevation tool");
 
+    // No working folder: valid (the group chat needs none). An older profile's folders still
+    // follow the rules.
     let mut f = form();
     f.cwd_choices.clear();
-    assert_eq!(problems(&f)[0].1, text::EXEC_CWD_NONE);
+    let bare = f.validate().unwrap();
+    assert!(bare.cwd_choices.as_slice().is_empty());
     f.cwd_choices = (0..17)
         .map(|i| format!(r"C:\Work{i}"))
         .collect::<Vec<_>>()
@@ -989,49 +992,50 @@ fn found(entry: bool) -> crate::exec_profile::DetectedCli {
 }
 
 /// An npm install fills node plus its script as the entry file and the first argument: the
-/// daemon's `classify` takes that as a CLI, not a shell. The AI root becomes the working folder.
+/// daemon's `classify` takes that as a CLI, not a shell. No working folder is filled or needed.
 #[test]
 fn a_found_npm_cli_fills_a_form_that_is_not_a_shell() {
-    let mut f = ExecForm::new_in(Some(r"D:\ai"));
-    assert_eq!(f.cwd_choices, r"D:\ai");
+    let mut f = ExecForm::new();
+    assert!(f.cwd_choices.is_empty());
     f.args = "--old".into();
     f.resume = true;
     f.resume_args = "--continue".into();
     f.shell = true;
-    f.fill_detected(&found(true), Some(r"D:\other"));
+    f.fill_detected(&found(true));
     assert_eq!(f.name, "Claude Code");
     assert_eq!(f.path, r"C:\Program Files\nodejs\node.exe");
     let script = found(true).entry.unwrap();
     assert_eq!(f.entry_files, script);
     assert_eq!(f.args, script);
     assert!(!f.resume && f.resume_args.is_empty() && !f.shell);
-    assert_eq!(f.cwd_choices, r"D:\ai", "a folder already there is kept");
+    assert!(f.cwd_choices.is_empty(), "no folder is filled in");
     let spec = f.validate().expect("valid");
+    assert!(spec.cwd_choices.as_slice().is_empty());
     assert!(!crate::exec_profile::spec_is_shell(&spec));
     assert_eq!(f.runs_as_shell(), Some(false));
     // The policy keeps the daemon's defaults (signature asked).
     assert!(spec.approval.sign_allow);
 }
 
-/// A native program: no entry file, no argument. Without an AI root the folder stays empty and
-/// the form asks for it, as before.
+/// A native program: no entry file, no argument, and no folder: the name and the executable are
+/// all a new profile needs. An older profile's folders (edited) are kept as they were.
 #[test]
-fn a_found_native_cli_needs_only_a_folder() {
-    let mut f = ExecForm::new_in(None);
-    assert!(f.cwd_choices.is_empty());
+fn a_found_native_cli_needs_nothing_more() {
+    let mut f = ExecForm::new();
     f.entry_files = "x".into();
-    f.fill_detected(&found(false), None);
+    f.fill_detected(&found(false));
     assert_eq!(f.name, "Codex");
     assert!(f.entry_files.is_empty() && f.args.is_empty());
-    assert_eq!(problems(&f)[0].1, text::EXEC_CWD_NONE);
-    f.fill_detected(&found(false), Some("  "));
-    assert!(f.cwd_choices.is_empty(), "a blank root is no root");
-    f.fill_detected(&found(false), Some(r"D:\ai"));
-    assert_eq!(f.cwd_choices, r"D:\ai");
+    assert!(f.cwd_choices.is_empty());
+    f.validate().expect("valid");
+    f.cwd_choices = r"D:\ai".into();
+    f.fill_detected(&found(false));
+    assert_eq!(f.cwd_choices, r"D:\ai", "a folder already there is kept");
     f.validate().expect("valid");
 }
 
-/// Name, executable and folders are always shown; any other problem opens "고급 설정".
+/// Name and executable are always shown; a folder problem (an older profile only) is listed but
+/// does not open "고급 설정" (no folder input there); any other problem opens it.
 #[test]
 fn problems_outside_the_simple_part_are_advanced() {
     use crate::exec_profile::is_advanced;
@@ -1067,9 +1071,6 @@ fn the_simple_form_texts_say_what_each_input_is() {
         text::EXEC_DETECT_FILL,
         text::EXEC_DETECT_AGAIN,
         text::EXEC_PATH_NOTE,
-        text::EXEC_CWD_LABEL,
-        text::EXEC_CWD_NOTE,
-        text::EXEC_ROOT_MISSING,
         text::EXEC_ADVANCED_SHOW,
         text::EXEC_ADVANCED_HIDE,
         text::EXEC_ADVANCED_NOTE,

@@ -31,7 +31,9 @@ pub const MAX_EXEC_PROFILES: usize = 256;
 pub const MAX_EXEC_PATH_BYTES: usize = 4096;
 pub const MAX_ARGS: usize = 64;
 pub const MAX_ARG_BYTES: usize = 4096;
-pub const MIN_CWD_CHOICES: usize = 1;
+/// At most this many working folders. None is allowed (owner decision 2026-12-10): the group
+/// chat's lanes run in the AI root folder or a project below it (`cwdPolicy=root`), so a new
+/// profile is registered without folders; a 1:1 room on such a profile is refused at start.
 pub const MAX_CWD_CHOICES: usize = 16;
 /// Longest display label of one working folder ([`check_cwd_label`]), in UTF-8 bytes.
 pub const MAX_CWD_LABEL_BYTES: usize = 64;
@@ -827,7 +829,8 @@ fn validate_exec_profile(spec: &ExecProfileSpec) -> Result<(), RoomError> {
     if let Some(r) = &spec.resume_args {
         check_argv(r)?;
     }
-    if !(MIN_CWD_CHOICES..=MAX_CWD_CHOICES).contains(&spec.cwd_choices.len()) {
+    // 0 to 16 folders; each one still follows the rules below (old stored profiles keep theirs).
+    if spec.cwd_choices.len() > MAX_CWD_CHOICES {
         return Err(RoomError::Invalid);
     }
     // Caller contract (S5/S6): every `cwdChoices` entry must be the value of
@@ -2207,11 +2210,6 @@ pub(crate) mod tests {
                 RoomError::Invalid,
             ),
             (
-                "no cwd",
-                with(&w, |x| x.cwd_choices.clear()),
-                RoomError::Invalid,
-            ),
-            (
                 "17 cwd",
                 with(&w, |x| {
                     x.cwd_choices = (0..17).map(|i| format!(r"D:\w\{i}")).collect();
@@ -2536,6 +2534,42 @@ pub(crate) mod tests {
 
     fn hex(d: &[u8]) -> String {
         d.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A profile without working folders (the group chat needs none) validates, and its digest
+    /// is the count 0 with no entries: deterministic, and not the digest of any folder list.
+    #[test]
+    fn profile_without_folders_validates_and_digests_stably() {
+        for base in [win_spec(), unix_node_spec()] {
+            let bare = with(&base, |s| s.cwd_choices.clear());
+            validate_exec_spec(&bare).unwrap();
+            let d = exec_profile_digest("exec-1", &bare).unwrap();
+            assert_eq!(d, exec_profile_digest("exec-1", &bare.clone()).unwrap());
+            assert_ne!(d, exec_profile_digest("exec-1", &base).unwrap());
+        }
+        let bare = with(&unix_node_spec(), |s| s.cwd_choices.clear());
+        let mut m = Vec::new();
+        lp(&mut m, b"agettalk-exec-profile-v1");
+        lp(&mut m, b"exec-2");
+        lp(&mut m, b"cli");
+        lp(&mut m, b"/usr/local/bin/node");
+        lp(&mut m, &H1);
+        lp(&mut m, &1u32.to_be_bytes());
+        lp(&mut m, b"/opt/codex/cli.js");
+        lp(&mut m, &H2);
+        lp(&mut m, &1u32.to_be_bytes());
+        lp(&mut m, b"/opt/codex/cli.js");
+        lp(&mut m, &[0]);
+        lp(&mut m, &0u32.to_be_bytes());
+        lp(&mut m, &0u32.to_be_bytes());
+        lp(&mut m, &0u32.to_be_bytes());
+        lp(&mut m, b"workdir");
+        lp(&mut m, b"universal");
+        lp(&mut m, &[1]);
+        lp(&mut m, b"basic");
+        lp(&mut m, &300u32.to_be_bytes());
+        lp(&mut m, b"first_output");
+        assert_eq!(exec_profile_digest("exec-2", &bare).unwrap(), sha256(&m));
     }
 
     /// Fixed vector: the bytes written out by hand, and the resulting hash pinned.
@@ -3182,7 +3216,7 @@ pub(crate) mod tests {
         assert_eq!(d1, exec_profile_digest(&id, &measured).unwrap());
 
         // Invalid specs change nothing.
-        let bad = with(&win_spec(), |s| s.cwd_choices.clear());
+        let bad = with(&win_spec(), |s| s.cwd_choices = vec!["work".into()]);
         assert_eq!(reg.update(&id, bad.clone(), &[]), Err(RoomError::Invalid));
         assert_eq!(reg.reapprove(&id, bad), Err(RoomError::Invalid));
         assert_eq!(reg.current_digest(&id), Some(d1));
@@ -3271,7 +3305,7 @@ pub(crate) mod tests {
         );
         reg.update(&id, shifted, &[L::CwdIndexShifted]).unwrap();
         // An invalid spec is `invalid` even when everything is confirmed.
-        let bad = with(&narrow, |s| s.cwd_choices.clear());
+        let bad = with(&narrow, |s| s.cwd_choices = vec!["work".into()]);
         assert_eq!(
             reg.update(&id, bad, &[L::CwdIndexShifted, L::CwdAdded]),
             Err(RoomError::Invalid)

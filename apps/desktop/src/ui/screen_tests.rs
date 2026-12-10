@@ -1631,7 +1631,7 @@ fn a_review_opens_its_dialog_and_is_confirmed_with_the_word() {
     let mut form = ExecForm::new();
     form.name = "셸".into();
     form.path = r"C:\Windows\System32\cmd.exe".into();
-    form.cwd_choices = r"C:\Work".into();
+    // No working folder: the form has no such input any more.
     w.state.config.exec_form = Some(form.clone());
     let sha = |c: char| Sha256Hex::new(format!("sha256:{}", c.to_string().repeat(64))).unwrap();
     let review = || ExecProfileReview {
@@ -1646,7 +1646,7 @@ fn a_review_opens_its_dialog_and_is_confirmed_with_the_word() {
         file_size: SafeU64::new(300_000).unwrap(),
         old_canonical_path: None,
         old_file_sha256: None,
-        cwd_choices: Bounded::new(vec![ExecPath::new(r"C:\Work").unwrap()]).unwrap(),
+        cwd_choices: Bounded::new(vec![]).unwrap(),
         entry_files: Bounded::new(vec![]).unwrap(),
         loosenings: Bounded::new(vec![]).unwrap(),
         args: Bounded::new(vec![
@@ -1949,10 +1949,22 @@ fn the_home_backdrop_is_never_under_a_dialog() {
     assert!(backdrop(&w).is_some(), "no backdrop on the home screen");
 
     let mut w = Window::new(Screen::Status);
-    w.state.shell.motion.enabled = false;
+    w.state.shell.motion.choice = Some(false);
     w.settle(&mut model, None, now);
     let still = backdrop(&w).expect("a backdrop with motion off");
     assert!(still.is_still() && still.max_moved() == 0.0);
+
+    // The system asks for less animation: still while the owner hasn't chosen, and the
+    // owner's "움직임 켬" wins over the system.
+    let mut w = Window::new(Screen::Status);
+    w.state.shell.motion.os_reduced = true;
+    w.settle(&mut model, None, now);
+    assert!(!crate::ui::motion::allowed(&w.ctx), "follows the system");
+    let still = backdrop(&w).expect("a backdrop with the system's motion off");
+    assert!(still.is_still() && still.max_moved() == 0.0);
+    w.state.shell.motion.choice = Some(true);
+    w.settle(&mut model, None, now);
+    assert!(crate::ui::motion::allowed(&w.ctx), "the owner's choice wins");
 
     let sent = Sent::default();
     model.act(UiAction::OpenUnlock, t0, &sent);

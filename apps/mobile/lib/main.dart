@@ -19,6 +19,8 @@ void main() {
     // 저장된 브릿지를 되살린다.
     unawaited(model.restoreFromNative());
   }
+  // 주인이 고른 "움직임"(있으면 시스템 설정보다 앞선다).
+  unawaited(MotionPrefs.shared.restore());
   // iOS(iPhone Duo)에서만 접힘 정보를 MediaQuery 로 올린다(duo_kit). 다른 플랫폼은 그대로 통과.
   runApp(DuoBridgeHost(child: AgettalkApp(model: model)));
 }
@@ -28,7 +30,7 @@ class AgettalkApp extends StatelessWidget {
 
   final AppModel model;
 
-  /// 앱 설정 "움직임". 없으면 앱 공용 값([MotionPrefs.shared], 메모리만).
+  /// 앱 설정 "움직임". 없으면 앱 공용 값([MotionPrefs.shared], 선택은 저장된다).
   final MotionPrefs? motion;
 
   @override

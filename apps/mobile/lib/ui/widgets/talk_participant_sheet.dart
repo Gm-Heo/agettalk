@@ -31,17 +31,21 @@ const List<(String, Duration?)> talkLimitedChoices = [
 Future<void> showTalkParticipantSheet(
   BuildContext context, {
   required RoomRepository repo,
+  required AiTalkController talk,
   String? focusAgentId,
 }) => showModalBottomSheet<void>(
   context: context,
   isScrollControlled: true,
   showDragHandle: true,
-  builder: (ctx) => _TalkParticipantSheet(repo: repo, focusAgentId: focusAgentId),
+  builder: (ctx) => _TalkParticipantSheet(repo: repo, talk: talk, focusAgentId: focusAgentId),
 );
 
 class _TalkParticipantSheet extends StatefulWidget {
-  const _TalkParticipantSheet({required this.repo, this.focusAgentId});
+  const _TalkParticipantSheet({required this.repo, required this.talk, this.focusAgentId});
   final RoomRepository repo;
+
+  /// 이 시트가 보이는 채팅방.
+  final AiTalkController talk;
   final String? focusAgentId;
 
   @override
@@ -49,7 +53,7 @@ class _TalkParticipantSheet extends StatefulWidget {
 }
 
 class _TalkParticipantSheetState extends State<_TalkParticipantSheet> {
-  AiTalkController get talk => widget.repo.talk;
+  AiTalkController get talk => widget.talk;
 
   void _guard(void Function() f) {
     try {
@@ -159,7 +163,7 @@ class _TalkParticipantSheetState extends State<_TalkParticipantSheet> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('내보내기'),
-        content: Text('${displayRemoteName(a.name)}을(를) AI Talk에서 뺍니다. 실행 중이면 멈춥니다.'),
+        content: Text('${displayRemoteName(a.name)}을(를) 이 채팅방에서 뺍니다. 실행 중이면 멈춥니다.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('취소')),
           FilledButton(
@@ -216,47 +220,6 @@ class _TalkParticipantSheetState extends State<_TalkParticipantSheet> {
 
   /// lane 이 여럿인 에이전트 중 펼친 것(처음에는 [_TalkParticipantSheet.focusAgentId]).
   late final Set<String> _expanded = {?widget.focusAgentId};
-
-  Future<void> _startInProject(TalkParticipant a) async {
-    if (talk.projects.isEmpty) {
-      try {
-        talk.requestProjects();
-      } on Object {
-        // 목록 없이 고를 수 없다: 아래 안내.
-      }
-    }
-    final have = {for (final l in talk.lanesOf(a.agentId)) l.project};
-    final pick = await showDialog<String>(
-      context: context,
-      builder: (ctx) => ListenableBuilder(
-        listenable: widget.repo,
-        builder: (ctx, _) {
-          final names = [
-            for (final n in talk.knownProjects)
-              if (!have.contains(n)) n,
-          ];
-          return SimpleDialog(
-            title: const Text('프로젝트에서 시작'),
-            children: [
-              if (names.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.all(Space.x6),
-                  child: Text('고를 수 있는 프로젝트가 없습니다 (PC의 root 폴더 아래 폴더 이름)'),
-                ),
-              for (final (i, n) in names.indexed)
-                SimpleDialogOption(
-                  key: ValueKey('talk-start-project-$i'),
-                  onPressed: () => Navigator.pop(ctx, n),
-                  child: Text('#${serverToken(n, maxChars: 40)}'),
-                ),
-            ],
-          );
-        },
-      ),
-    );
-    if (pick == null || !mounted) return;
-    _guard(() => talk.start(a.agentId, project: pick));
-  }
 
   /// 에이전트 한 명: 머리(대표 상태·한도 표시·내보내기) + lane 줄들(시작/멈춤/지금 보내기).
   /// lane 이 하나면 그 줄의 버튼을 머리에 바로 둔다.
@@ -335,11 +298,6 @@ class _TalkParticipantSheetState extends State<_TalkParticipantSheet> {
             children: [
               if (!many) ..._laneButtons(a, online),
               OutlinedButton(
-                key: ValueKey('talk-start-in-project-${a.agentId}'),
-                onPressed: online ? () => unawaited(_startInProject(a)) : null,
-                child: const Text('프로젝트에서 시작'),
-              ),
-              OutlinedButton(
                 key: ValueKey('talk-limited-${a.agentId}'),
                 onPressed: online ? () => unawaited(_limited(a)) : null,
                 child: Text(a.manualLimited ? '한도 표시 끄기' : '한도 표시'),
@@ -356,13 +314,10 @@ class _TalkParticipantSheetState extends State<_TalkParticipantSheet> {
     );
   }
 
-  /// 한 lane 의 상태 글: 상태 · 추정 · #프로젝트(root 는 "root") · 한도 기한.
+  /// 한 lane 의 상태 글: 상태 · 추정 · 한도 기한. 방마다 폴더가 하나라 폴더 이름은 보이지 않는다.
   String _laneStatus(TalkParticipant l, DateTime? until) =>
       talkStateLabel(l.state) +
       (l.estimated ? ' · $talkEstimatedMark' : '') +
-      (l.project == null
-          ? (l.hasLane ? ' · root' : '')
-          : ' · #${serverToken(l.project!, maxChars: 40)}') +
       (until == null ? '' : ' · ${_untilLabel(until)}까지');
 
   List<Widget> _reasonLine(TalkParticipant l, AppPalette p, ThemeData theme) => [

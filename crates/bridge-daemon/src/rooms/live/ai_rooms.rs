@@ -662,12 +662,12 @@ impl AiLive {
 
     /// Drops what was deleted; returns the stored rooms to bring back (marked as restoring).
     fn missing(self: &Arc<Self>, live: &Arc<Live>) -> Vec<AiRoomRecord> {
-        let group: Option<String>;
+        let groups: Vec<String>;
         let entries: Vec<AiRoomRecord> = {
             let Some(g) = live.rooms.lock() else {
                 return Vec::new();
             };
-            group = g.ai_group().map(|e| e.record.room_id.clone());
+            groups = g.ai_groups().map(|e| e.record.room_id.clone()).collect();
             g.ai_rooms
                 .values()
                 .map(|e| AiRoomRecord {
@@ -680,9 +680,9 @@ impl AiLive {
                 .collect()
         };
         let mut now: BTreeSet<&str> = entries.iter().map(|r| r.room_id.as_str()).collect();
-        // The AI talk group has no process, but its history is the group's conversation: it is
+        // An AI chat room has no process, but its history is the room's conversation: it is
         // "stored" while its record is (and cleared once it is gone, below).
-        if let Some(gid) = &group {
+        for gid in &groups {
             now.insert(gid);
             self.stored().insert(gid.clone());
         }
@@ -786,7 +786,7 @@ impl AiLive {
             // A lane's viewers are its group's, read now (SEC-TALK-04); a lane without its
             // group: nobody.
             let known = g.ai_rooms.contains_key(room)
-                || g.ai_group().is_some_and(|e| e.record.room_id == room);
+                || g.ai_group(room).is_some();
             match known.then_some(()) {
                 Some(()) => g
                     .ai_acl(room)
@@ -1104,7 +1104,7 @@ impl AiLive {
             return match cmd {
                 ClientCommand::MessageSend(m) => self.group_message_send(live, rec, &room, m, crid),
                 ClientCommand::MessageKey(k) => {
-                    if !self.group_allows(live, device, RoomPermission::Exec) {
+                    if !self.group_allows(live, &room, device, RoomPermission::Exec) {
                         return error(RoomError::PermDenied.code(), c);
                     }
                     self.group_key(live, device, &k, crid)

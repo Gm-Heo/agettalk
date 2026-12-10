@@ -53,8 +53,11 @@ class _TalkPending {
 /// lane 이벤트를 AI 방 컨트롤러로 넘기는 통로 (seq 는 이미 받아들였다).
 typedef TalkLaneForward = void Function(AiPayload p, {String? crid, int? seq});
 
+/// AI 채팅방 **하나**의 상태 기계. 방마다 하나씩 [AiTalkHub] 가 만들고 이벤트를 나눠 준다
+/// ([roomId] 는 바뀌지 않는다).
 class AiTalkController {
   AiTalkController({
+    required this.roomId,
     required this._sync,
     required this._now,
     TalkLaneForward? forwardLane,
@@ -72,6 +75,9 @@ class AiTalkController {
     final s = Stopwatch()..start();
     return () => s.elapsed;
   }
+
+  /// 이 컨트롤러의 채팅방 id(고정).
+  final String roomId;
 
   final SyncCursor _sync;
   final DateTime Function() _now;
@@ -141,12 +147,12 @@ class AiTalkController {
   /// 에이전트 확인 카드의 끝(cardId → (update, seq)). 기록 페이지에서 카드보다 먼저 올 수 있다.
   final LinkedHashMap<String, (TalkConfirmCardUpdate, int?)> _confirmOutcomes = LinkedHashMap();
 
-  /// Bridge 의 단체방(없으면 null: 만들기를 보인다).
+  /// 이 채팅방의 마지막 `room.state`. 목록·상태를 받기 전이면 null(화면에 보이지 않는다).
   TalkGroupState? group;
 
-  /// 마지막 `group.create` 결과.
-  String? createError;
-  bool creating = false;
+  /// 차례로 보낼 초대(새 채팅을 만든 직후, profileId). 앞 초대의 답(`room.state`·오류)이 오면 다음을
+  /// 보낸다. 실패한 초대는 [lastError] 로 이 방에 보이고 방은 남는다.
+  final List<String> _inviteQueue = [];
 
   /// 마지막 사용자 동작 오류 코드(표시용).
   String? lastError;
@@ -380,7 +386,7 @@ class AiTalkController {
     _projectsRequest = null;
     _pageRequest = null;
     loadingOlder = false;
-    creating = false;
+    _inviteQueue.clear();
     _iconInFlight.clear();
     for (final id in _openDelta.keys.toList()) {
       _dropDelta(id);
@@ -397,8 +403,15 @@ class AiTalkController {
     }
   }
 
+  /// 방이 목록에서 빠졌거나 저장소가 닫힌다. 본문을 지우고 더 보내지 않는다.
   void dispose() {
     _link = null;
+    _pending.clear();
+    _inviteQueue.clear();
+    _items.clear();
+    _openDelta.clear();
+    _orchReset();
+    draft = '';
   }
 
   // ------------------------------------------------------------ lock
@@ -468,39 +481,19 @@ class AiTalkController {
 
   // ------------------------------------------------------------ incoming
 
-  /// `room.list.result` 의 단체방. 없으면 null(만들기 버튼).
-  void onRoomList(List<TalkGroupState> groups) {
-    final g = groups.isEmpty ? null : groups.first;
-    _setGroup(g);
-  }
+  /// `room.list.result` 의 이 방 항목([AiTalkHub] 가 나눠 준다).
+  void onListed(TalkGroupState g) => _setGroup(g);
 
-  /// 이 단체방의 이벤트인가. 목록을 받기 전(group == null)에 온 replay·상태도 받아 둔다(목록과
-  /// replay 의 도착 순서는 정해져 있지 않다).
-  bool _ours(String roomId) => group == null || group!.roomId == roomId;
+  /// 이 채팅방의 이벤트인가([roomId] 는 고정이다).
+  bool _ours(String id) => id == roomId;
 
-  void _setGroup(TalkGroupState? g) {
-    // 처음 알게 된 경우(null → g)는 먼저 받아 둔 것을 지우지 않는다.
-    if (group != null && g?.roomId != group!.roomId) {
-      _items.clear();
-      _openDelta.clear();
-      _participants.clear();
-      _agentOrder.clear();
-      _laneAgent.clear();
-      projects = const [];
-      hasOlder = true;
-      loadingOlder = false;
-      _pageRequest = null;
-      _contiguousFrom = null;
-      _restoreFloor = null;
-      _orchReset();
-    }
-    if (g == null) historyLocked = false;
+  /// 이 방의 AI 형식 이벤트인가: 방 id, 또는 이 방이 아는 lane id([AiTalkHub] 의 길잡이).
+  bool claimsAi(String? id) => id != null && (id == roomId || _laneAgent.containsKey(id));
+
+  void _setGroup(TalkGroupState g) {
+    if (g.roomId != roomId) return;
     group = g;
-    if (g?.historyUnavailable case final hu?) historyLocked = hu;
-  }
-
-  void onRoomDeleted(String roomId) {
-    if (roomId == group?.roomId) _setGroup(null);
+    if (g.historyUnavailable case final hu?) historyLocked = hu;
   }
 
   /// AI 방 이벤트 중 단체방의 것(`message.accepted`·`history.unavailable` 등)을 맡는다. 맡았으면
@@ -551,8 +544,7 @@ class AiTalkController {
       if (ev.sequence != null && !_locked) _markGap(TalkGapKind.history);
       return true;
     }
-    final g = group?.roomId;
-    if (g == null || p.roomId != g) return false;
+    if (p.roomId != roomId) return false;
     if (!_sync.accept(ev.sequence)) return true;
     // 단체방 id 로 오는 AI 이벤트 중 아는 것만 처리한다. 모르는 종류는 AI 방 컨트롤러로 보내지 않고
     // (단체방은 AI 방이 아니다: 그쪽은 모르는 방의 기록을 받으러 간다) 세어 두며, 영속이면 끊김을 남긴다.
@@ -603,9 +595,7 @@ class AiTalkController {
   /// 해석하지 못한 영속 이벤트(replay 의 한 줄)가 단체방의 것이면 끊김을 남긴다.
   void noteMalformed(String? roomId) {
     if (_locked || roomId == null) return;
-    if (roomId == group?.roomId || _laneAgent.containsKey(roomId)) {
-      _markGap(TalkGapKind.history);
-    }
+    if (claimsAi(roomId)) _markGap(TalkGapKind.history);
   }
 
   /// 오류 답. 이 컨트롤러의 요청이 아니면 false.
@@ -619,9 +609,9 @@ class AiTalkController {
     }
     if (_orchError(p, code)) return true;
     switch (p.type) {
-      case MessageTypes.groupCreate:
-        creating = false;
-        createError = code;
+      case MessageTypes.groupInvite:
+        lastError = code;
+        _pumpInvites();
       case MessageTypes.messageSend:
         final i = p.ref;
         if (i is TalkMessage && !i.state.isTerminal) {
@@ -725,7 +715,6 @@ class AiTalkController {
 
   void _onGroupState(TalkGroupState s, String? crid) {
     final pend = _take(crid, const {
-      MessageTypes.groupCreate,
       MessageTypes.groupInvite,
       MessageTypes.groupRemove,
       MessageTypes.participantStart,
@@ -734,16 +723,14 @@ class AiTalkController {
       MessageTypes.participantNext,
       MessageTypes.messageKey,
     });
-    if (pend?.type == MessageTypes.groupCreate) creating = false;
-    if (group == null || group!.roomId == s.roomId) {
-      _setGroup(s);
-    }
+    _setGroup(s);
     // 가정: `group.remove` 의 성공 답은 이 `room.state` 다(그 에이전트의 상태는 더 오지 않는다).
     final removed = pend?.type == MessageTypes.groupRemove ? pend!.ref : null;
     if (removed is String) {
       _participants.removeWhere((k, _) => k.$1 == removed);
       _agentOrder.remove(removed);
     }
+    if (pend?.type == MessageTypes.groupInvite) _pumpInvites();
   }
 
   /// `participant.state` 하나 = 에이전트의 lane 하나(`laneId`·`project`). lane 이 없는 한 줄(`laneId`
@@ -1022,12 +1009,7 @@ class AiTalkController {
   /// 없는 내 보내는 중 메시지는 남김), 더 오래된 기록이 있으면 [hasOlder]. 끊김 표시는 snapshot 이
   /// 기록 손상(`history != ok`)이나 해석 못 한 이벤트를 알릴 때만.
   void _applySnapshot(TalkSnapshotRoom s, {bool keepPending = true}) {
-    if (group == null || group!.roomId != s.roomId) {
-      _setGroup(s.state);
-    } else {
-      group = s.state;
-      if (s.state.historyUnavailable case final hu?) historyLocked = hu;
-    }
+    _setGroup(s.state);
     final keep = [
       for (final i in _items)
         if (i is TalkMessage &&
@@ -1151,7 +1133,7 @@ class AiTalkController {
     final before = _pageBefore;
     try {
       _pageRequest = _send(
-        TalkCommands.historyPage(group!.roomId, beforeSeq: before),
+        TalkCommands.historyPage(roomId, beforeSeq: before),
         const _TalkPending(MessageTypes.historyPage),
       );
       _pageAsked = before;
@@ -1266,9 +1248,8 @@ class AiTalkController {
 
   void _maybeFetchIcon(TalkParticipant p) {
     final id = p.iconId;
-    final g = group?.roomId;
+    final g = roomId;
     if (id == null ||
-        g == null ||
         !online ||
         !supported ||
         _icons.containsKey(id) ||
@@ -1299,9 +1280,8 @@ class AiTalkController {
   }
 
   String _requireGroup() {
-    final g = group?.roomId;
-    if (g == null) throw StateError('no talk group');
-    return g;
+    if (group == null) throw StateError('unknown chat room');
+    return roomId;
   }
 
   _TalkPending? _take(String? crid, Set<String> types) {
@@ -1324,21 +1304,42 @@ class AiTalkController {
     return crid;
   }
 
-  void createGroup(String name) {
-    _requireUnlocked();
-    createError = null;
-    _send(TalkCommands.groupCreate(name), const _TalkPending(MessageTypes.groupCreate));
-    creating = true;
-  }
-
-  /// PC 에 등록·승인되고 handle 이 있는 실행 프로필을 초대한다.
-  void invite(String profileId) {
+  /// PC 에 등록·승인되고 handle 이 있는 실행 프로필을 초대한다. 요청 id 를 돌려준다.
+  String invite(String profileId) {
     _requireUnlocked();
     lastError = null;
-    _send(
+    return _send(
       TalkCommands.invite(_requireGroup(), profileId),
       const _TalkPending(MessageTypes.groupInvite),
     );
+  }
+
+  /// 여러 프로필을 **차례로** 초대한다(앞 초대의 답이 오면 다음). 하나가 실패해도 나머지는 보낸다.
+  void inviteAll(List<String> profileIds) {
+    _inviteQueue.addAll(profileIds);
+    _pumpInvites();
+  }
+
+  /// 초대를 기다리는 중이다(차례 대기 포함).
+  bool get inviting =>
+      _inviteQueue.isNotEmpty || _pending.values.any((p) => p.type == MessageTypes.groupInvite);
+
+  void _pumpInvites() {
+    while (_inviteQueue.isNotEmpty) {
+      if (_pending.values.any((p) => p.type == MessageTypes.groupInvite)) return;
+      final id = _inviteQueue.removeAt(0);
+      // 앞 초대의 실패([lastError])를 다음 초대가 지우지 않게 둔다.
+      final shown = lastError;
+      try {
+        invite(id);
+        lastError = shown;
+        return;
+      } on Object {
+        // 보내지 못했다(연결 끊김·잠금): 남은 초대도 지금은 보낼 수 없다. 방은 남는다.
+        lastError = _locked ? 'app.locked' : 'link.lost';
+        _inviteQueue.clear();
+      }
+    }
   }
 
   void remove(String agentId) {
@@ -1350,11 +1351,14 @@ class AiTalkController {
     );
   }
 
+  // 채팅방마다 폴더가 하나다(에이전트마다 lane 하나): 명령에 `project` 를 넣지 않는다(Bridge 가 방의
+  // 폴더를 쓴다). [project] 인자는 화면이 줄을 고를 때만 쓴다.
+
   void start(String agentId, {String? project}) {
     _requireUnlocked();
     lastError = null;
     _send(
-      TalkCommands.start(_requireGroup(), agentId, project: project),
+      TalkCommands.start(_requireGroup(), agentId),
       _TalkPending(MessageTypes.participantStart, agentId),
     );
   }
@@ -1363,7 +1367,7 @@ class AiTalkController {
   void stop(String agentId, {String? project}) {
     lastError = null;
     _send(
-      TalkCommands.stop(_requireGroup(), agentId, project: project),
+      TalkCommands.stop(_requireGroup(), agentId),
       _TalkPending(MessageTypes.participantStop, agentId),
     );
   }
@@ -1376,7 +1380,7 @@ class AiTalkController {
     final p = entry(agentId, project);
     if (p == null || !p.waiting) throw StateError('agent is not waiting');
     _send(
-      TalkCommands.next(_requireGroup(), agentId, project: p.project),
+      TalkCommands.next(_requireGroup(), agentId),
       _TalkPending(MessageTypes.participantNext, agentId),
     );
   }
@@ -1471,7 +1475,7 @@ class AiTalkController {
     final p = entry(agentId, project);
     if (p == null) throw StateError('unknown agent');
     _send(
-      TalkCommands.key(_requireGroup(), agentId, key, project: p.project),
+      TalkCommands.key(_requireGroup(), agentId, key),
       _TalkPending(MessageTypes.messageKey, agentId),
     );
   }
