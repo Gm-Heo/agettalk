@@ -28,11 +28,13 @@ qrcode = { version = "=0.15.0", default-features = false }
 serde_json.workspace = true
 
 # The message box shown when no Korean font can be loaded (design section 6), and the per-user
-# Run value of the opt-in start at sign-in (B1, `autostart.rs`). Features of the same crate.
+# Run value of the opt-in start at sign-in (B1, `autostart.rs`), and the one-window mutex and
+# event (`single_instance.rs`). Features of the same crate.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Registry",
+    "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
 # The notification-area icon and its menu (B2, `tray.rs`; owner approved 2026-12-08). Windows

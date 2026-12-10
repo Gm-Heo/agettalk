@@ -7,7 +7,13 @@ use std::ffi::OsStr;
 use crate::store::{LOCK_FILE, MARKER_FILE, STAGING_DIR, STORE_DIR};
 
 /// The only directories allowed inside the data directory. They hold files only.
-pub(crate) const SUBDIRS: [&str; 2] = [STORE_DIR, STAGING_DIR];
+/// `mcp-backups`: the copies of CLI config files the Bridge keeps before it writes them
+/// (`bridge-daemon` `admin::mcp_reg::files`). Before it was listed here, a Bridge that had applied
+/// an MCP registration refused to start again (2026-12-10).
+pub(crate) const SUBDIRS: [&str; 3] = [STORE_DIR, STAGING_DIR, MCP_BACKUP_DIR];
+
+/// See [`SUBDIRS`]. The daemon writes its backups here.
+pub const MCP_BACKUP_DIR: &str = "mcp-backups";
 
 /// What the checked directory holds, judged by its names only. A name in another letter case is
 /// "something else", so it can never make a directory look emptier.

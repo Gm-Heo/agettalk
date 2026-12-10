@@ -16,6 +16,7 @@ mod cli_detect;
 mod fonts;
 mod launch;
 mod model;
+mod single_instance;
 #[cfg(test)]
 mod test_support;
 mod tray;
@@ -101,6 +102,10 @@ fn font_message_box(details: &str) {
 }
 
 fn main() -> ExitCode {
+    // Before anything else: a second copy only asks the first to show its window.
+    if single_instance::acquire() == single_instance::Start::Other {
+        return ExitCode::SUCCESS;
+    }
     let (Ok(client), Ok(version)) = (
         ClientKind::new("gui"),
         Version::new(env!("CARGO_PKG_VERSION")),
@@ -160,6 +165,7 @@ fn main() -> ExitCode {
             let defs = fonts.unwrap_or_default();
             cc.egui_ctx.set_fonts(fonts::with_mono(defs));
             ui::theme::apply(&cc.egui_ctx);
+            single_instance::set_context(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
             let wake: worker::Wake = Arc::new(move || ctx.request_repaint());
             let no_target = port.problem().map(NoTarget::reason);
