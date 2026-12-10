@@ -26,10 +26,8 @@ import 'ui_kit.dart';
 String talkLaneTag(TalkParticipant a) =>
     a.project == null ? a.agentId : '${a.agentId}#${a.project}';
 
-/// 사람에게 보일 줄 이름: `이름` 또는 `이름 · #프로젝트`.
-String talkLaneName(TalkParticipant a) => a.project == null
-    ? displayRemoteName(a.name)
-    : '${displayRemoteName(a.name)} · #${serverToken(a.project!, maxChars: 40)}';
+/// 사람에게 보일 줄 이름. 채팅방마다 폴더가 하나라 폴더(프로젝트) 이름은 붙이지 않는다.
+String talkLaneName(TalkParticipant a) => displayRemoteName(a.name);
 
 /// 상단 참가자 칩(에이전트마다 하나): 아이콘·이름·대표 상태 점·"추정". lane 이 여럿이면 대표 lane 의
 /// 프로젝트와 나머지 수를 작게 붙인다(대표 = [AiTalkController.participant]).
@@ -217,13 +215,6 @@ class TalkTypingRow extends StatelessWidget {
               ),
               child: const TalkTypingDots(),
             ),
-            if (participant.project != null) ...[
-              const SizedBox(width: Space.x2),
-              Text(
-                '#${serverToken(participant.project!, maxChars: 24)}',
-                style: Theme.of(context).textTheme.labelSmall?.copyWith(color: p.textDim),
-              ),
-            ],
           ],
         ),
       ),
@@ -318,7 +309,6 @@ class TalkAgentBubble extends StatelessWidget {
     final theme = Theme.of(context);
     final o = item.output!;
     final name = participant == null ? '에이전트' : displayRemoteName(participant!.name);
-    final project = item.project;
     final body = o.text + (o.isFinal ? '' : ' ▍');
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: Space.x1),
@@ -336,7 +326,7 @@ class TalkAgentBubble extends StatelessWidget {
                   children: [
                     Flexible(
                       child: Text(
-                        project == null ? name : '$name · #${serverToken(project, maxChars: 40)}',
+                        name,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: theme.textTheme.labelSmall?.copyWith(color: p.textMuted),

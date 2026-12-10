@@ -27,6 +27,9 @@ use crate::rooms::{ROOM_KIND_AI_GROUP, hex, present, text_loadable, text_ok};
 
 /// Agents in the group (design §8, SEC-TALK-11).
 pub const MAX_PARTICIPANTS: usize = 6;
+/// Stored lanes of one chat room (with the room itself the history's room set of 64, so one
+/// room's page reads every lane). Per room since 2026-12-10 (any number of rooms).
+pub const MAX_LANES_PER_GROUP: usize = 63;
 /// Custom icons in the store, referenced or not (design §1.5).
 pub const MAX_CUSTOM_ICONS: usize = 24;
 /// Largest custom icon file.
@@ -460,7 +463,8 @@ fn referenced_icons(profiles: &ExecProfiles) -> BTreeSet<String> {
 
 /// The rules across records. Each `Err` names the rule.
 ///
-/// * At most one group; every lane names an existing group (also [`crate::rooms::RoomsRecords`]).
+/// * Every lane names an existing group (also [`crate::rooms::RoomsRecords`]); at most
+///   [`MAX_LANES_PER_GROUP`] lanes per group; no two groups name one folder.
 /// * Every participant belongs to the group, and its profile exists, is not disabled and has a
 ///   handle; at most [`MAX_PARTICIPANTS`] per group.
 /// * The handles of the profiles that are not disabled are distinct.
@@ -474,8 +478,16 @@ pub(crate) fn check(state: &State) -> Result<(), &'static str> {
         .filter(|r| r.kind == ROOM_KIND_AI_GROUP)
         .map(|r| r.room_id.as_str())
         .collect();
-    if groups.len() > 1 {
-        return Err("an AI group already exists");
+    if !crate::rooms::folders_unique(rooms.rooms.values()) {
+        return Err("an AI chat folder is already used");
+    }
+    let mut lanes_per_group: BTreeMap<&str, usize> = BTreeMap::new();
+    for g in rooms.rooms.values().filter_map(|r| r.group_id.as_deref()) {
+        let n = lanes_per_group.entry(g).or_default();
+        *n += 1;
+        if *n > MAX_LANES_PER_GROUP {
+            return Err("too many AI lanes");
+        }
     }
     if rooms
         .rooms

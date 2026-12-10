@@ -101,7 +101,7 @@ void main() {
     await h.online(t);
     await t.pumpWidget(h.app(RoomListScreen(repo: h.repo)));
     await t.pump(const Duration(milliseconds: 300));
-    final tile = find.byKey(const ValueKey('ai-talk-tile'));
+    final tile = find.byKey(const ValueKey('ai-talk-tile-$talkGroup'));
     expect(tile, findsOneWidget);
     expect(find.descendant(of: tile, matching: find.text(talkTitle)), findsOneWidget);
     expect(find.descendant(of: tile, matching: find.text('참가자 2')), findsOneWidget);
@@ -116,7 +116,7 @@ void main() {
     phone(t);
     final h = TalkUi();
     await h.online(t);
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     expect(find.byKey(const ValueKey('talk-chip-$agentClaude')), findsOneWidget);
     expect(find.byKey(const ValueKey('talk-chip-estimated-$agentCodex')), findsOneWidget);
@@ -133,7 +133,7 @@ void main() {
     phone(t);
     final h = TalkUi();
     await h.online(t);
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo), reduceMotion: true));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup), reduceMotion: true));
     await flush(t);
     await h.ev(t, 'message.delivery', groupDelivery(), seq: 1);
     expect(find.byKey(const ValueKey('talk-typing-$agentClaude')), findsOneWidget);
@@ -151,7 +151,7 @@ void main() {
     phone(t);
     final h = TalkUi();
     await h.online(t);
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     await h.ev(t, 'message.delivery', groupDelivery(), seq: 1);
     expect(find.byKey(const ValueKey('talk-typing-animated')), findsOneWidget);
@@ -162,7 +162,7 @@ void main() {
     phone(t);
     final h = TalkUi();
     await h.online(t);
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     await t.enterText(find.byKey(const ValueKey('talk-input')), '@claud hi');
     await t.pump();
@@ -185,7 +185,7 @@ void main() {
     phone(t);
     final h = TalkUi();
     await h.online(t);
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     await t.enterText(find.byKey(const ValueKey('talk-input')), '@cl');
     await t.pump();
@@ -201,7 +201,7 @@ void main() {
     phone(t);
     final h = TalkUi();
     await h.online(t);
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     await h.ev(t, 'room.state', laneState(), seq: 1);
     await h.ev(t, 'interaction.detected', laneDetected(), seq: 2);
@@ -215,7 +215,7 @@ void main() {
     phone(t);
     final h = TalkUi();
     await h.online(t);
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     final req = h.bridge.last('history.page');
     expect(h.bridge.payload(req), {'roomId': talkGroup, 'limit': 50});
@@ -249,7 +249,7 @@ void main() {
     final h = TalkUi();
     await h.online(t);
     await h.ev(t, 'participant.state', {...participant(), 'iconPreset': 'preset:7'});
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     expect(find.byKey(const ValueKey('talk-avatar-preset-preset:7')), findsWidgets);
     expect(find.byKey(const ValueKey('talk-avatar-preset-preset:claude')), findsNothing);
@@ -273,7 +273,7 @@ void main() {
         waitingFor: agentClaude,
       ),
     );
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     expect(find.text('Codex: ${talkWaitingLabel('claude')}'), findsOneWidget);
     expect(find.textContaining('같은 폴더 · @claude'), findsOneWidget);
@@ -292,7 +292,7 @@ void main() {
     final h = TalkUi();
     await h.online(t);
     await h.ev(t, 'room.state', laneState(phase: 'awaiting_ready'));
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     expect(find.text('Claude: $talkAwaitingReady'), findsOneWidget);
     await t.tap(find.byKey(const ValueKey('talk-ready-confirm-$agentClaude')));
@@ -313,7 +313,7 @@ void main() {
       'participant.state',
       participant(state: 'idle', laneId: laneClaudeApp, project: 'app'),
     );
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     expect(find.byKey(const ValueKey('talk-chip-$agentClaude')), findsOneWidget);
     // 대표는 running 인 root lane: "root +1".
@@ -334,7 +334,7 @@ void main() {
     expect(h.bridge.payload(h.bridge.last('participant.stop')), {
       'roomId': talkGroup,
       'agentId': agentClaude,
-      'project': 'app',
+      // 채팅방마다 폴더 하나: project 를 보내지 않는다.
     });
     await t.tap(find.byKey(const ValueKey('talk-lanes-toggle-$agentClaude')));
     await t.pump(const Duration(milliseconds: 50));
@@ -342,7 +342,7 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
-  testWidgets('composer preview shows the receiving lane and "off" when it does not run', (t) async {
+  testWidgets('composer preview names the receiving agents; no # project suggestions', (t) async {
     phone(t);
     final h = TalkUi();
     await h.online(t);
@@ -351,15 +351,18 @@ void main() {
       'participant.state',
       participant(state: 'idle', laneId: laneClaudeApp, project: 'app'),
     );
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
-    await t.enterText(find.byKey(const ValueKey('talk-input')), '#app @claude @codex hi');
+    await t.enterText(find.byKey(const ValueKey('talk-input')), '@claude hi');
     await flush(t);
-    expect(find.text('→ Claude #app, Codex #app $talkLaneOff'), findsOneWidget);
+    expect(find.text('→ Claude'), findsOneWidget);
+    await t.enterText(find.byKey(const ValueKey('talk-input')), '#');
+    await flush(t);
+    expect(find.byKey(const ValueKey('talk-suggestions')), findsNothing);
     await t.pumpWidget(const SizedBox());
   });
 
-  testWidgets('without a group: a create button that sends group.create', (t) async {
+  testWidgets('without chat rooms: the list offers 새 채팅; an unknown room id shows "no room"', (t) async {
     phone(t);
     final h = TalkUi();
     await h.repo.connect();
@@ -373,11 +376,56 @@ void main() {
       'historyUnavailable': <String>[],
     }, crid: h.bridge.crid(h.bridge.last('sync.request')));
     await flush(t);
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(RoomListScreen(repo: h.repo)));
+    await t.pump(const Duration(milliseconds: 300));
+    expect(find.byKey(const ValueKey('talk-no-chats')), findsOneWidget);
+    expect(find.byKey(const ValueKey('talk-new-chat')), findsOneWidget);
+    expect(find.byKey(const ValueKey('talk-create')), findsNothing);
+
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
-    await t.tap(find.byKey(const ValueKey('talk-create')));
-    await flush(t);
-    expect(h.bridge.payload(h.bridge.last('group.create')), {'name': talkTitle});
+    expect(find.byKey(const ValueKey('talk-room-gone')), findsOneWidget);
+    expect(find.byKey(const ValueKey('talk-input')), findsNothing);
+    expect(h.bridge.ofType('group.create'), isEmpty);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('two chat rooms: one row each with name and last message preview; delete sends room.delete', (t) async {
+    phone(t);
+    final h = TalkUi();
+    await h.online(t);
+    const other = 'room-talk-2';
+    await h.ev(t, 'room.state', {...groupState(name: 'Second'), 'roomId': other, 'folder': 'chat-abcdefghij'});
+    await h.ev(t, 'message.user', groupUser(text: '@claude 안녕'), seq: 1);
+    await t.pumpWidget(h.app(RoomListScreen(repo: h.repo)));
+    await t.pump(const Duration(milliseconds: 300));
+    expect(find.byKey(const ValueKey('ai-talk-tile-$talkGroup')), findsOneWidget);
+    expect(find.byKey(const ValueKey('ai-talk-tile-$other')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('ai-talk-tile-$talkGroup')),
+        matching: find.text('나: @claude 안녕'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: find.byKey(const ValueKey('ai-talk-tile-$other')), matching: find.text('Second')),
+      findsOneWidget,
+    );
+    await t.tap(find.byKey(const ValueKey('ai-talk-menu-$other')));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 500));
+    await t.tap(find.text('방 삭제').last);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 500));
+    await t.tap(find.byKey(const ValueKey('room-delete-confirm')));
+    await t.pump(const Duration(milliseconds: 300));
+    final del = h.bridge.last('room.delete');
+    expect(h.bridge.payload(del)['roomId'], other);
+    h.bridge.event('room.deleted', {'v': 1, 'roomId': other}, roomId: other, crid: h.bridge.crid(del));
+    await t.pump(const Duration(milliseconds: 300));
+    expect(find.byKey(const ValueKey('ai-talk-tile-$other')), findsNothing);
+    expect(find.byKey(const ValueKey('ai-talk-tile-$talkGroup')), findsOneWidget);
     await t.pumpWidget(const SizedBox());
   });
 }

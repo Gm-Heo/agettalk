@@ -1301,7 +1301,7 @@ async fn reject_delete_and_list() {
     assert!(w.store.d().schedules.is_empty());
     assert_eq!(w.sink.of(KIND_CARD_UPDATE)[0]["state"], "rejected");
     seed_daily(&w, "sch-1", "03:00", "Asia/Seoul");
-    let list = w.s.list().await.unwrap();
+    let list = w.s.list(GROUP).await.unwrap();
     assert_eq!(list["schedules"][0]["scheduleId"], "sch-1");
     assert_eq!(list["schedules"][0]["state"], "active");
     assert_eq!(

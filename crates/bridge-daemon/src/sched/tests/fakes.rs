@@ -2,7 +2,7 @@
 //! fence relies on (the store's cursor CAS, `UNIQUE(scheduleId, occurrenceKey)`, the draft rules),
 //! and a clock whose wall time can jump either way without the monotonic clock.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -112,6 +112,8 @@ impl Gates for TestGates {
 pub(crate) struct EnvData {
     pub(crate) locked: bool,
     pub(crate) group: Option<String>,
+    /// Projects in another chat room than `group` (project name → room id).
+    pub(crate) project_rooms: BTreeMap<String, String>,
     pub(crate) agents: HashMap<String, AgentInfo>,
     pub(crate) projects: HashMap<String, ProjectInfo>,
     /// The owner's switches at their default (all off) instead of all on.
@@ -141,6 +143,7 @@ impl FakeEnv {
         Self(Mutex::new(EnvData {
             locked: false,
             group: Some(GROUP.into()),
+            project_rooms: BTreeMap::new(),
             agents: HashMap::from([(AGENT.to_owned(), agent)]),
             projects: HashMap::from([(PROJECT.to_owned(), project)]),
             switches_off: false,
@@ -163,8 +166,12 @@ impl OrchEnv for FakeEnv {
     fn emergency_locked(&self) -> bool {
         self.d().locked
     }
-    fn group_room_id(&self) -> Option<String> {
-        self.d().group.clone()
+    fn room_of_project(&self, project: &str) -> Option<String> {
+        let d = self.d();
+        d.project_rooms
+            .get(project)
+            .cloned()
+            .or_else(|| d.group.clone())
     }
     fn agent(&self, agent_id: &str) -> Option<AgentInfo> {
         self.d().agents.get(agent_id).cloned()

@@ -149,8 +149,10 @@ pub trait OrchEnv: Send + Sync {
     /// The owner's runtime toggles (store `ai_features`).
     fn owner_toggles(&self) -> OwnerToggles;
     fn emergency_locked(&self) -> bool;
-    /// The AI talk group's room id (`task.state` goes there); `None`: no group.
-    fn group_room_id(&self) -> Option<String>;
+    /// The AI chat room whose folder is `project` (a lane's MCP scope is its room's folder
+    /// name; `task.state` of a task in it goes there); `None`: no such room (deleted, or an
+    /// unknown name).
+    fn room_of_project(&self, project: &str) -> Option<String>;
     fn agent(&self, agent_id: &str) -> Option<AgentInfo>;
     fn agent_by_handle(&self, handle: &str) -> Option<AgentInfo>;
     /// `None`: unknown, refused, or the root changed.
@@ -546,7 +548,7 @@ impl Orchestrator {
         let now = self.now_ms();
         let reason_code = (!code.is_empty()).then_some(code);
         // No group (deleted meanwhile): the row has no room and is acknowledged unsent.
-        let group = self.env.group_room_id().unwrap_or_default();
+        let group = self.env.room_of_project(&rec.project).unwrap_or_default();
         let row = outbox::task_state_event(&group, rec, to, reason_code, now);
         match self
             .store

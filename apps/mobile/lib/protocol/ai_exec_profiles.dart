@@ -168,9 +168,8 @@ class AiExecProfile {
       'cwdSlots',
       maxLength: AiExecProfileLimits.maxCwdSlots,
     );
-    if (slots.isEmpty) {
-      throw ProtocolException.invalid('$ctx.cwdSlots: empty');
-    }
+    // 0개도 된다: 단체방 에이전트는 AI 루트 폴더(또는 그 아래 프로젝트)에서 돌므로 새 프로필에는
+    // 작업 폴더가 없다(2026-12-10). 그런 프로필로는 1:1 방을 만들 수 없을 뿐이다.
     final labels = <String?>[];
     for (var i = 0; i < slots.length; i++) {
       final s = slots[i];

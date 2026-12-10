@@ -41,7 +41,7 @@ class H {
   final keys = FakeApprovalKeyStore();
   late final RoomRepository repo;
 
-  AiTalkController get talk => repo.talk;
+  AiTalkController get talk => repo.talks.room(talkGroup)!;
   FakeConnection get bridge => connector.current;
 
   Future<void> connect() async {
@@ -424,7 +424,7 @@ void main() {
       });
       final (h2, t2) = await pending(devFake: true);
       h2.talk.approveTask(t2);
-      h2.repo.talk.onDisconnected();
+      h2.repo.talks.onDisconnected();
       expect(t2.flow!.stage, TalkSignStage.voided);
       expect(t2.flow!.error, TalkOrchCodes.linkLost);
     });
@@ -1495,7 +1495,7 @@ void main() {
       addTearDown(repo.dispose);
       await repo.connect();
       await pumpEventQueue(times: 50);
-      final talk = repo.talk;
+      final talk = repo.talks.room(devTalkGroupId)!;
       expect(talk.orchVisible, isTrue);
       expect(talk.schedVisible, isTrue);
       expect(talk.groupId, devTalkGroupId);

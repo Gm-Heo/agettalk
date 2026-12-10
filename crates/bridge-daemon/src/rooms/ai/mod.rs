@@ -228,9 +228,10 @@ impl AiRooms {
         Ok((plan, p))
     }
 
-    /// The plan of an AI talk group lane: the folder is the one the daemon resolved from the
-    /// PC's root just now (`chat_root::resolve_project`), and the argv the one the exec profile
-    /// gives for this agent (`launch_argv`, model included). Everything else as [`Self::plan`].
+    /// The plan of an AI chat room lane: the folder is the room's own, checked by the daemon
+    /// below the PC's root just now (`chat_root::open_chat_folder`), and the argv the one the
+    /// exec profile gives for this agent (`launch_argv`, model included). Everything else as
+    /// [`Self::plan`].
     fn lane_plan(
         &self,
         profile_id: &str,
@@ -241,10 +242,8 @@ impl AiRooms {
             .profiles
             .startable(profile_id)
             .map_err(|e| CreateFailed::new(Stage::Validating, FailCode::Profile(e)))?;
-        // Only a `cwdPolicy=root` profile runs in the root or a project below it.
-        if p.content.cwd_policy != bridge_rooms::exec_profile::CwdPolicy::Root {
-            return Err(CreateFailed::new(Stage::Validating, FailCode::ExecCwd));
-        }
+        // Every lane runs in its chat room's own folder (owner decision 2026-12-10), whatever
+        // the profile's folder policy: that policy is a standalone room's.
         let env = child_environment(&p.spec, &*self.deps.env)?;
         let (rows, cols) = pty_size(&p.spec);
         let plan = LaunchPlan {

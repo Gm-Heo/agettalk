@@ -41,7 +41,7 @@ class OrchUi {
   late final FakeConnector connector;
   late final RoomRepository repo;
   FakeConnection get bridge => connector.current;
-  AiTalkController get talk => repo.talk;
+  AiTalkController get talk => repo.talks.room(talkGroup)!;
 
   Future<void> online(WidgetTester t) async {
     await repo.connect();
@@ -87,7 +87,7 @@ void main() {
     final h = OrchUi();
     await h.online(t);
     await h.ev(t, 'confirm.card', confirmCard(), seq: 1);
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
 
     final card = find.byKey(const ValueKey('talk-confirm-card-$confirmCardId'));
@@ -124,7 +124,7 @@ void main() {
     final h = OrchUi();
     await h.online(t);
     await h.ev(t, 'confirm.card', confirmCard(), seq: 1);
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     await t.ensureVisible(find.byKey(const ValueKey('talk-confirm-opt-0')));
     await t.tap(find.byKey(const ValueKey('talk-confirm-opt-0')));
@@ -194,7 +194,7 @@ void main() {
     await h.online(t);
     // 화면의 카운트다운은 실제 시계를 쓴다: 만료를 먼 미래로 둔다.
     await h.ev(t, 'schedule.card', scheduleCard(expiresAt: '2099-01-01T00:00:00.000Z'), seq: 1);
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
 
     final card = find.byKey(const ValueKey('talk-sched-card-$schedDraft'));
@@ -237,7 +237,7 @@ void main() {
     await h.ev(t, 'schedule.card', scheduleCard(), seq: 1);
     await h.ev(t, 'schedule.card.update', scheduleCardUpdate(), seq: 2);
     await h.ev(t, 'schedule.state', scheduleState(), seq: 3);
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     expect(find.byKey(const ValueKey('talk-sched-approve')), findsNothing);
     expect(find.byKey(const ValueKey('talk-sched-state')), findsOneWidget);
@@ -298,7 +298,7 @@ void main() {
       participant(agentId: agentCodex, handle: 'codex', name: 'Codex', adapterKind: 'codex', laneId: laneCodex),
     );
     await h.ev(t, 'task.state', taskState(from: 'claude', to: 'codex', depth: 1, state: 'running'));
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     expect(find.text('Claude → Codex · #app'), findsOneWidget);
     expect(find.text(talkTaskStateLabel(TalkTaskStateKind.running)), findsOneWidget);
@@ -321,7 +321,7 @@ void main() {
     await h.online(t);
     await h.ev(t, 'task.state', taskState(state: 'pending_approval'));
     await h.ev(t, 'task.state', taskState(taskId: 'task-2', rootTaskId: 'task-2', state: 'warp_speed'));
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     expect(find.byKey(const ValueKey('talk-task-approve')), findsOneWidget);
     expect(find.byKey(const ValueKey('talk-task-reject')), findsOneWidget);
@@ -339,7 +339,7 @@ void main() {
     await h.ev(t, 'schedule.occurrence', scheduleOccurrence(), seq: 1);
     await h.ev(t, 'task.state', taskState(taskId: 'task-s1', rootTaskId: 'task-s1', from: 'schedule'));
     await h.ev(t, 'message.output', laneOutput('o1', 'summary', laneId: laneClaudeApp, project: 'app'), seq: 2);
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     expect(find.byKey(const ValueKey('talk-scheduled-badge')), findsOneWidget);
     expect(find.text('summary'), findsOneWidget);
@@ -352,7 +352,7 @@ void main() {
     await h.online(t);
     await h.ev(t, 'schedule.card', scheduleCard(), seq: 1);
     await h.ev(t, 'task.state', taskState());
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     expect(find.byKey(const ValueKey('talk-open-schedules')), findsNothing);
     expect(find.byKey(const ValueKey('talk-sched-card-$schedDraft')), findsNothing);
@@ -365,7 +365,7 @@ void main() {
     final h = OrchUi();
     await h.online(t);
     await h.ev(t, 'schedule.card', scheduleCard(expiresAt: '2099-01-01T00:00:00.000Z'), seq: 1);
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     final row = find.byKey(const ValueKey('talk-sched-digest'));
     expect(row, findsOneWidget);
@@ -393,7 +393,7 @@ void main() {
       ),
       seq: 1,
     );
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     final warn = find.byKey(const ValueKey('talk-sched-hidden'));
     expect(warn, findsOneWidget);
@@ -481,7 +481,7 @@ void main() {
       participant(agentId: agentCodex, handle: 'codex', name: 'Claude\u{034F}', laneId: laneCodex),
     );
     await h.ev(t, 'task.state', taskState(from: 'claude', to: 'codex', depth: 1));
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     expect(find.text('Claude → Claude⟨U+034F⟩ · #app'), findsOneWidget);
     await unmount(t);
@@ -503,7 +503,7 @@ void main() {
         laneId: laneCodex,
       ),
     );
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     expect(t.takeException(), isNull);
     expect(h.talk.participant(agentCodex)!.state, TalkAgentState.unknown);
@@ -514,7 +514,7 @@ void main() {
     phone(t);
     final h = OrchUi();
     await h.online(t);
-    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     await t.tap(find.byKey(const ValueKey('talk-open-schedules')));
     await flush(t);

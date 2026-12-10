@@ -39,7 +39,7 @@ class H {
   final timers = FakeTimers();
   late final RoomRepository repo;
 
-  AiTalkController get talk => repo.talk;
+  AiTalkController get talk => repo.talks.room(talkGroup)!;
   FakeConnection get bridge => connector.current;
 
   Future<void> connect({bool complete = true}) async {
@@ -94,7 +94,7 @@ void main() {
     addTearDown(h2.repo.dispose);
     await h2.connect();
     expect(h2.talk.supported, isFalse);
-    expect(() => h2.talk.createGroup('AI Talk'), throwsStateError);
+    expect(() => h2.repo.talks.createChat('AI Talk'), throwsStateError);
   });
 
   test('send → accepted → user(seq) → delivery → delta → output: one user, one agent bubble', () async {
@@ -331,7 +331,7 @@ void main() {
     expect(lane.cards.single.isPending, isTrue);
     expect(h.repo.ai.rooms, isEmpty);
     expect(h.repo.ai.isLane(laneClaude), isTrue);
-    expect(h.talk.agentOfLane(laneClaude), agentClaude);
+    expect(h.repo.talks.known(talkGroup)!.agentOfLane(laneClaude), agentClaude);
     for (final m in h.bridge.ofType('history.page')) {
       expect(h.bridge.payload(m)['roomId'], isNot(laneClaude));
     }
@@ -526,7 +526,7 @@ void main() {
     expect(h.talk.participant(agentClaude)!.presetId, 'preset:generic');
   });
 
-  test('participant.next: only for a waiting agent, names group+agent+project, answered by room.state', () async {
+  test('participant.next: only for a waiting agent, names room+agent (no project), answered by room.state', () async {
     final h = H();
     addTearDown(h.repo.dispose);
     await h.connect();
@@ -550,7 +550,7 @@ void main() {
     expect(h.talk.entry(agentCodex, null), isNull, reason: 'same lane, new address replaces the old');
     h.talk.next(agentCodex, project: 'app');
     final req = h.bridge.last('participant.next');
-    expect(h.bridge.payload(req), {'roomId': talkGroup, 'agentId': agentCodex, 'project': 'app'});
+    expect(h.bridge.payload(req), {'roomId': talkGroup, 'agentId': agentCodex});
     expect(jsonEncode(h.bridge.sent), isNot(contains(laneCodex)));
     await h.ev('room.state', groupState(), crid: h.bridge.crid(req));
     expect(h.talk.lastError, isNull);
@@ -621,7 +621,7 @@ void main() {
     // 단체방 항목 바로 앞: lane room.state(순번 없음, 단체방은 아직 모름).
     await h.ev('room.state', laneState(), crid: syncCrid);
     expect(h.repo.ai.isLane(laneClaude), isTrue);
-    expect(h.talk.agentOfLane(laneClaude), agentClaude);
+    expect(h.repo.talks.known(talkGroup)!.agentOfLane(laneClaude), agentClaude);
     h.bridge.event('sync.snapshot', {
       'v': 1,
       'sequence': 0,
@@ -783,7 +783,7 @@ void main() {
       expect(h.talk.typingAgents, isEmpty);
     });
 
-    test('commands address the lane: stop/key/next carry its project; limited is per agent', () async {
+    test('commands name the room and agent only: stop/key never carry a project; limited is per agent', () async {
       final h = H();
       addTearDown(h.repo.dispose);
       await h.connect();
@@ -792,10 +792,10 @@ void main() {
       expect(h.lastPayload('participant.stop'), {
         'roomId': talkGroup,
         'agentId': agentClaude,
-        'project': 'app',
+        // 채팅방마다 폴더 하나: project 를 보내지 않는다.
       });
       h.talk.sendKey(agentClaude, AiKey.enter, project: 'app');
-      expect(h.lastPayload('message.key')['project'], 'app');
+      expect(h.lastPayload('message.key').containsKey('project'), isFalse);
       h.talk.sendKey(agentClaude, AiKey.enter);
       expect(h.lastPayload('message.key').containsKey('project'), isFalse);
       h.talk.setLimited(agentClaude, on: true, until: DateTime.utc(2026, 12, 7, 5));
@@ -1073,7 +1073,7 @@ void main() {
     addTearDown(repo.dispose);
     await repo.connect();
     await pumpEventQueue();
-    final t = repo.talk;
+    final t = repo.talks.room(devTalkGroupId)!;
     expect(t.supported, isTrue);
     expect(t.group?.roomId, devTalkGroupId);
     expect(t.participants.map((p) => p.handle), ['claude', 'codex', 'gemini']);

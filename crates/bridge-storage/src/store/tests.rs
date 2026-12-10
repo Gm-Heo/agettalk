@@ -2019,6 +2019,7 @@ fn room_record() -> RoomRecord {
         cwd_index: None,
         cwd_canonical: None,
         group_id: None,
+        folder: None,
     }
 }
 
@@ -2244,6 +2245,7 @@ fn ai_room_record(id: &str, profile: &str, cwd: u8) -> RoomRecord {
         cwd_index: Some(cwd),
         cwd_canonical: Some(exec_record(profile).cwd_choices[usize::from(cwd)].clone()),
         group_id: None,
+        folder: None,
     }
 }
 
@@ -2400,7 +2402,7 @@ fn exec_profiles_round_trip_and_refuse_what_they_must() {
     let changed = note(AuditEvent::ConfigChanged, "profile=exec-1");
     assert_eq!(s.save_rooms_audited(clash(), changed), in_use);
     let mut malformed = exec_record("exec-3");
-    malformed.cwd_choices.clear();
+    malformed.cwd_choices = vec![String::new()];
     assert_eq!(
         s.create_exec_profile(malformed, created()),
         Err(StoreError::Refused(
@@ -2733,6 +2735,23 @@ fn group_record(id: &str) -> RoomRecord {
         cwd_index: None,
         cwd_canonical: None,
         group_id: None,
+        folder: Some(folder_record(id)),
+    }
+}
+
+/// A room folder named after the room id's letters (`room-g` → `chat-roomgaaaaa`).
+fn folder_record(id: &str) -> crate::rooms::ChatFolderRecord {
+    let mut tail: String = id
+        .chars()
+        .filter(char::is_ascii_lowercase)
+        .take(10)
+        .collect();
+    while tail.len() < 10 {
+        tail.push('a');
+    }
+    crate::rooms::ChatFolderRecord {
+        name: format!("chat-{tail}"),
+        file_id: crate::exec_profiles::FileIdRecord::Unix { dev: 1, ino: 5 },
     }
 }
 
@@ -2815,19 +2834,96 @@ fn a_store_without_ai_group_records_opens() {
     assert_eq!(s.gc_agent_icons(), Ok(0));
 }
 
-/// SEC-TALK-11, T70: the store keeps one group, refuses a lane without its group or with an
-/// ACL of its own, resolves a lane's ACL from its group, and removes the lanes and participants
-/// of a removed group in the same commit.
+/// Owner decision 2026-12-10: several chat rooms, each with its own folder and participants;
+/// one folder name is never two rooms'; a room without its folder is not written.
 #[test]
-fn sec_talk_11_one_group_enforced_by_store() {
+fn group_rooms_coexist_with_their_own_folders() {
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    save_group_with_agents(&mut s, 1);
+    s.save_rooms(vec![put_room(group_record("room-h"))])
+        .unwrap();
+    s.put_ai_participant(participant("exec-0"), changed("exec-0", "invited"))
+        .unwrap();
+    let in_h = ParticipantRecord {
+        group_id: "room-h".into(),
+        ..participant("exec-0")
+    };
+    s.put_ai_participant(in_h, changed("exec-0", "invited"))
+        .unwrap();
+    s.save_rooms(vec![
+        put_room(lane_record("lane-1", "room-g", "exec-0")),
+        put_room(lane_record("lane-2", "room-h", "exec-0")),
+    ])
+    .unwrap();
+    let generation = s.current.index.generation;
+    let same_folder = RoomRecord {
+        room_id: "room-k".into(),
+        ..group_record("room-g")
+    };
+    assert_eq!(
+        s.save_rooms(vec![put_room(same_folder)]),
+        Err(StoreError::Refused("an AI chat folder is already used"))
+    );
+    let no_folder = RoomRecord {
+        folder: None,
+        ..group_record("room-z")
+    };
+    assert_eq!(
+        s.save_rooms(vec![put_room(no_folder)]),
+        Err(StoreError::Refused("a room record is malformed"))
+    );
+    assert_eq!(s.current.index.generation, generation, "nothing written");
+    drop(s);
+    let (mut s, l) = open(&d.0);
+    assert_eq!(l.rooms.ai_groups().count(), 2);
+    assert_eq!(l.ai_group.participants.len(), 2);
+    // Removing one room takes its own lane and participant only.
+    s.save_rooms(vec![RoomsOp::Remove(RoomsKind::Room, "room-g".into())])
+        .unwrap();
+    let st = &s.current.state;
+    assert!(st.rooms.rooms.contains_key("lane-2") && !st.rooms.rooms.contains_key("lane-1"));
+    assert_eq!(st.ai.participants.len(), 1);
+}
+
+/// The lane cap (`MAX_LANES_PER_GROUP`) is per room: a full room does not stop another's lane.
+#[test]
+fn group_lane_limit_is_per_group() {
+    use crate::ai_group::MAX_LANES_PER_GROUP;
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    save_group_with_agents(&mut s, 1);
+    s.save_rooms(vec![put_room(group_record("room-h"))])
+        .unwrap();
+    s.put_ai_participant(participant("exec-0"), changed("exec-0", "invited"))
+        .unwrap();
+    let in_h = ParticipantRecord {
+        group_id: "room-h".into(),
+        ..participant("exec-0")
+    };
+    s.put_ai_participant(in_h, changed("exec-0", "invited"))
+        .unwrap();
+    let full: Vec<RoomsOp> = (0..MAX_LANES_PER_GROUP)
+        .map(|i| put_room(lane_record(&format!("lane-g{i}"), "room-g", "exec-0")))
+        .collect();
+    s.save_rooms(full).unwrap();
+    assert_eq!(
+        s.save_rooms(vec![put_room(lane_record("lane-gx", "room-g", "exec-0"))]),
+        Err(StoreError::Refused("too many AI lanes"))
+    );
+    s.save_rooms(vec![put_room(lane_record("lane-h0", "room-h", "exec-0"))])
+        .unwrap();
+}
+
+/// SEC-TALK-11, T70: the store refuses a lane without its group or with an ACL of its own,
+/// resolves a lane's ACL from its group, and removes the lanes and participants of a removed
+/// group in the same commit.
+#[test]
+fn sec_talk_11_group_rules_enforced_by_store() {
     let d = TestDir::new();
     let (mut s, _) = open(&d.0);
     save_group_with_agents(&mut s, 1);
     let generation = s.current.index.generation;
-    assert_eq!(
-        s.save_rooms(vec![put_room(group_record("room-h"))]),
-        Err(StoreError::Refused("an AI group already exists"))
-    );
     assert_eq!(
         s.save_rooms(vec![put_room(lane_record("lane-x", "room-x", "exec-0"))]),
         Err(StoreError::Refused("an AI lane names no AI group"))
@@ -2862,7 +2958,7 @@ fn sec_talk_11_one_group_enforced_by_store() {
     drop(s);
 
     let (mut s, l) = open(&d.0);
-    assert_eq!(l.rooms.ai_group().unwrap().room_id, "room-g");
+    assert_eq!(l.rooms.ai_group("room-g").unwrap().room_id, "room-g");
     assert_eq!(l.rooms.lanes_of("room-g").count(), 1);
     assert_eq!(l.ai_group.participants.len(), 1);
     // Taking `view` from the group takes it from the lane, with no lane record written.

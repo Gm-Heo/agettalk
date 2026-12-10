@@ -85,10 +85,11 @@ pub const MAX_ROOMS: usize = 256;
 /// Rooms that one device may have made (and not deleted). With [`MAX_ROOMS`] for all of them,
 /// one phone can't take every room slot.
 pub const MAX_ROOMS_PER_DEVICE: usize = 16;
-/// Stored lanes of the AI talk group (one per agent and folder; 6 agents × root and a few
-/// projects). Past it a new (agent, project) start is `room.limit`. With the group's own room
-/// that is the history's `MAX_ROOM_SET` (64), so one group page reads every lane.
-pub const MAX_LANES: usize = 63;
+/// Stored lanes of one AI chat room (one per agent in the room's folder; older stores may have
+/// more). Past it a new lane is `room.limit`. With the room itself that is the history's
+/// `MAX_ROOM_SET` (64), so one room's page reads every lane. The store has the same cap
+/// (`ai_group::MAX_LANES_PER_GROUP`).
+pub const MAX_LANES: usize = bridge_storage::ai_group::MAX_LANES_PER_GROUP;
 /// Wrong six-digit approval-key codes accepted per pending key before it must be enrolled again.
 pub const MAX_CODE_FAILURES: u32 = 5;
 /// A pending host key of an endpoint is replaced at most this often (rotation throttle).
@@ -171,13 +172,15 @@ pub enum ChangeRequest {
         profile_id: String,
         cwd_index: u8,
     },
-    /// `group.create` (AI talk group, PROTOCOL §12.2): the one `ai_group` room, its creator gets
-    /// every right. The store refuses a second one (`group.exists`). Audit `aiRoomCreated` with
-    /// `kind=ai_group` in the same commit.
+    /// `group.create` (AI chat room, PROTOCOL §12.2): an `ai_group` room with the folder the
+    /// Bridge just made for it below the PC's root (owner decision 2026-12-10: any number of
+    /// rooms, one folder each); its creator gets every right. Audit `aiRoomCreated` with
+    /// `kind=ai_group` and the folder's name (never a path) in the same commit.
     AiGroupCreate {
         device_id: String,
         room_id: String,
         name: String,
+        folder: bridge_storage::rooms::ChatFolderRecord,
     },
     /// A hidden lane of the group (`kind="ai"`, `groupId`, **no ACL of its own**: the group's is
     /// read every time, TG-D2), stored before its first start. `cwd` is the canonical folder the
@@ -268,11 +271,14 @@ impl ChangeRequest {
                 format!("room={room_id} profile={profile_id} cwd={cwd_index}"),
             ),
             Self::AiGroupCreate {
-                device_id, room_id, ..
+                device_id,
+                room_id,
+                folder,
+                ..
             } => (
                 bridge_storage::AuditEvent::AiRoomCreated,
                 Some(device_id.clone()),
-                format!("room={room_id} kind=ai_group"),
+                format!("room={room_id} kind=ai_group folder={}", folder.name),
             ),
             // Never the folder (it holds the user name).
             Self::AiLaneCreate {
@@ -345,10 +351,16 @@ fn restore_ai_room(r: &RoomRecord) -> Result<AiRoomEntry, RoomError> {
     restore_entry(r)
 }
 
-/// The AI talk group's room (`kind="ai_group"`): ids, name and ACL checked like any room's.
+/// An AI chat room (`kind="ai_group"`): ids, name and ACL checked like any room's; its folder,
+/// when it has one, by name. One without a folder (an older store) loads, and can't start a lane
+/// (`ai.folder_missing`) until the owner deletes it.
 fn restore_ai_group(r: &RoomRecord) -> Result<AiRoomEntry, RoomError> {
     use bridge_protocol::validate::check_id;
     let ok = r.kind == bridge_storage::rooms::ROOM_KIND_AI_GROUP
+        && r
+            .folder
+            .as_ref()
+            .is_none_or(|f| bridge_storage::rooms::chat_folder_name_ok(&f.name))
         && check_id(&r.room_id).is_ok()
         && check_id(&r.creator_device_id).is_ok()
         && r.profile_id.is_empty()
@@ -558,17 +570,18 @@ pub struct RoomsState {
     pub(crate) exec: exec::ExecBook,
     /// The stored AI rooms (S6b), by room id. Their records are also in `records.rooms`.
     pub(crate) ai_rooms: BTreeMap<String, AiRoomEntry>,
-    /// The AI talk group's room (`kind="ai_group"`, at most one, design `ai-talk-group.md`
-    /// §1.1). Its lanes are in `ai_rooms` (with `record.group_id`) and have no ACL of their own:
-    /// [`RoomsState::ai_acl`] reads this one's every time (TG-D2, SEC-TALK-04).
-    pub(crate) ai_group: Option<AiRoomEntry>,
+    /// The AI chat rooms (`kind="ai_group"`, any number since 2026-12-10, each with its own
+    /// folder), by room id. Their lanes are in `ai_rooms` (with `record.group_id`) and have no
+    /// ACL of their own: [`RoomsState::ai_acl`] reads their room's every time (TG-D2,
+    /// SEC-TALK-04).
+    pub(crate) ai_groups: BTreeMap<String, AiRoomEntry>,
     /// Room ids (and row ids) of records that are on disk but did not load at start (S8 item 0:
     /// their history is never taken for an orphan's).
     pub(crate) unloaded_rooms: std::collections::BTreeSet<String>,
-    /// The AI talk group's participants (profile ids) as the group last read them from the
-    /// store (`live::ai_rooms::group`); `None` before that. A lane is made only for one of them
-    /// (the store's rule, `ai_group::settle`); fail closed while unknown.
-    ai_participants: Option<std::collections::BTreeSet<String>>,
+    /// The AI chat rooms' participants as `(room id, profile id)`, as the rooms last read them
+    /// from the store (`live::ai_rooms::group`); `None` before that. A lane is made only for one
+    /// of its room (the store's rule, `ai_group::settle`); fail closed while unknown.
+    ai_participants: Option<std::collections::BTreeSet<(String, String)>>,
     /// Built by [`RoomsState::load`] from the store's complete record set.
     loaded_from_store: bool,
 }
@@ -896,7 +909,7 @@ impl RoomsState {
         });
         let mut rooms = BTreeMap::new();
         let mut ai_rooms = BTreeMap::new();
-        let mut ai_group = None;
+        let mut ai_groups = BTreeMap::new();
         let mut unloaded_rooms = std::collections::BTreeSet::new();
         records.rooms.retain(|id, r| {
             // AI rooms (S6b) have their own map; the daemon restores them as `interrupted`.
@@ -907,7 +920,7 @@ impl RoomsState {
                 })
             } else if r.kind == bridge_storage::rooms::ROOM_KIND_AI_GROUP {
                 restore_ai_group(r).map(|e| {
-                    ai_group = Some(e);
+                    ai_groups.insert(r.room_id.clone(), e);
                 })
             } else {
                 restore_room(r).map(|room| {
@@ -936,7 +949,7 @@ impl RoomsState {
             closed: false,
             exec: exec::ExecBook::default(),
             ai_rooms,
-            ai_group,
+            ai_groups,
             unloaded_rooms,
             ai_participants: None,
             loaded_from_store: true,
@@ -947,25 +960,44 @@ impl RoomsState {
     /// never copied (TG-D2, SEC-TALK-04, T70); `None` (no access, fail closed) for a lane whose
     /// group is not here and for an unknown room. The group's own id gives the group's ACL.
     pub(crate) fn ai_acl(&self, room: &str) -> Option<&RoomAcl> {
-        if let Some(g) = &self.ai_group
-            && g.record.room_id == room
-        {
+        if let Some(g) = self.ai_groups.get(room) {
             return Some(&g.acl);
         }
         let e = self.ai_rooms.get(room)?;
         match &e.record.group_id {
             None => Some(&e.acl),
-            Some(gid) => self
-                .ai_group
-                .as_ref()
-                .filter(|g| &g.record.room_id == gid)
-                .map(|g| &g.acl),
+            Some(gid) => self.ai_groups.get(gid).map(|g| &g.acl),
         }
     }
 
-    /// The AI talk group's room, if there is one.
-    pub(crate) fn ai_group(&self) -> Option<&AiRoomEntry> {
-        self.ai_group.as_ref()
+    /// The AI chat room `id`.
+    pub(crate) fn ai_group(&self, id: &str) -> Option<&AiRoomEntry> {
+        self.ai_groups.get(id)
+    }
+
+    /// Every AI chat room, by room id.
+    pub(crate) fn ai_groups(&self) -> impl Iterator<Item = &AiRoomEntry> {
+        self.ai_groups.values()
+    }
+
+    /// The chat room whose folder is `name` (orchestrator projects are room folders).
+    pub(crate) fn group_of_folder(&self, name: &str) -> Option<&AiRoomEntry> {
+        self.ai_groups
+            .values()
+            .find(|g| g.record.folder.as_ref().is_some_and(|f| f.name == name))
+    }
+
+    /// The chat room of the lane `lane`.
+    pub(crate) fn group_of_lane(&self, lane: &str) -> Option<&AiRoomEntry> {
+        let gid = self.ai_rooms.get(lane)?.record.group_id.as_deref()?;
+        self.ai_groups.get(gid)
+    }
+
+    /// The stored lanes of the chat room `group`.
+    pub(crate) fn lanes_of(&self, group: &str) -> impl Iterator<Item = &AiRoomEntry> {
+        self.ai_rooms
+            .values()
+            .filter(move |e| e.record.group_id.as_deref() == Some(group))
     }
 
     /// Whether `room` is a hidden lane of the AI talk group.
@@ -1002,15 +1034,19 @@ impl RoomsState {
         }
     }
 
-    /// The group's current participants, as just read from the store.
-    pub(crate) fn set_ai_participants(&mut self, ids: std::collections::BTreeSet<String>) {
+    /// Every chat room's current participants `(room id, profile id)`, as just read from the
+    /// store.
+    pub(crate) fn set_ai_participants(
+        &mut self,
+        ids: std::collections::BTreeSet<(String, String)>,
+    ) {
         self.ai_participants = Some(ids);
     }
 
-    /// **Tests only**: change the group's ACL the way a PC grant would (SEC-TALK-04).
+    /// **Tests only**: change a chat room's ACL the way a PC grant would (SEC-TALK-04).
     #[cfg(test)]
-    pub(crate) fn group_acl_for_test(&mut self) -> Option<&mut RoomAcl> {
-        self.ai_group.as_mut().map(|g| &mut g.acl)
+    pub(crate) fn group_acl_for_test(&mut self, group: &str) -> Option<&mut RoomAcl> {
+        self.ai_groups.get_mut(group).map(|g| &mut g.acl)
     }
 
     /// Whether `room` may have a room record on disk: one in memory (any kind), one that did not
@@ -1018,10 +1054,7 @@ impl RoomsState {
     /// an orphan (S8 item 0).
     pub(crate) fn may_be_stored(&self, room: &str) -> bool {
         self.ai_rooms.contains_key(room)
-            || self
-                .ai_group
-                .as_ref()
-                .is_some_and(|g| g.record.room_id == room)
+            || self.ai_groups.contains_key(room)
             || self.unloaded_rooms.contains(room)
             || self.records.rooms.contains_key(room)
             || self.records.rooms.values().any(|r| r.room_id == room)
@@ -1085,14 +1118,15 @@ impl RoomsState {
         &self.ai_rooms
     }
 
-    /// Stored rooms of every kind, all and of `device` (the room limits of AI rooms). The AI
-    /// talk group and its lanes are not counted (their own limits: one group, the lane cap of
-    /// [`MAX_LANES`]), so a group never takes a phone's room places.
+    /// Stored rooms of every kind, all and of `device` (the room limits of AI rooms and chat
+    /// rooms). A chat room counts like any room (any number since 2026-12-10); its lanes do not
+    /// (their own cap, [`MAX_LANES`] per chat room).
     pub(crate) fn room_counts(&self, device: &str) -> (usize, usize) {
         let ai = || {
             self.ai_rooms
                 .values()
                 .filter(|e| e.record.group_id.is_none())
+                .chain(self.ai_groups.values())
         };
         let mine = self
             .rooms
@@ -1685,6 +1719,7 @@ impl RoomsState {
                     cwd_index: Some(cwd_index),
                     cwd_canonical: Some(cwd),
                     group_id: None,
+                    folder: None,
                 };
                 restore_ai_room(&record).map_err(room_error)?;
                 Ok(Plan {
@@ -1700,15 +1735,21 @@ impl RoomsState {
                 device_id,
                 room_id,
                 name,
+                folder,
             } => {
                 if !is_active_device(&device_id) {
                     return Err(ChangeError::NotFound);
                 }
-                // One group per Bridge (the store refuses a second one as well).
-                if self.ai_group.is_some() {
-                    return Err(ChangeError::AlreadyExists);
+                // A chat room counts like any room (owner decision 2026-12-10).
+                let (all, mine) = self.room_counts(&device_id);
+                if all >= MAX_ROOMS || mine >= MAX_ROOMS_PER_DEVICE {
+                    return Err(ChangeError::TooMany);
                 }
-                if self.rooms.contains_key(&room_id) || self.ai_rooms.contains_key(&room_id) {
+                if self.rooms.contains_key(&room_id)
+                    || self.ai_rooms.contains_key(&room_id)
+                    || self.ai_groups.contains_key(&room_id)
+                    || self.group_of_folder(&folder.name).is_some()
+                {
                     return Err(ChangeError::AlreadyExists);
                 }
                 let acl = RoomAcl::for_creator(&room_id, &device_id).map_err(room_error)?;
@@ -1731,6 +1772,7 @@ impl RoomsState {
                     cwd_index: None,
                     cwd_canonical: None,
                     group_id: None,
+                    folder: Some(folder),
                 };
                 restore_ai_group(&record).map_err(room_error)?;
                 Ok(Plan {
@@ -1752,14 +1794,11 @@ impl RoomsState {
                 if !is_active_device(&device_id) {
                     return Err(ChangeError::NotFound);
                 }
-                if self
-                    .ai_group
-                    .as_ref()
-                    .is_none_or(|g| g.record.room_id != group_id)
-                {
+                if !self.ai_groups.contains_key(&group_id) {
                     return Err(ChangeError::NotFound);
                 }
-                if self.lanes().count() >= MAX_LANES {
+                // Per chat room (the store's `MAX_LANES_PER_GROUP`).
+                if self.lanes_of(&group_id).count() >= MAX_LANES {
                     return Err(ChangeError::TooMany);
                 }
                 if self.rooms.contains_key(&room_id) || self.ai_rooms.contains_key(&room_id) {
@@ -1770,11 +1809,12 @@ impl RoomsState {
                     .registry()
                     .startable(&profile_id)
                     .map_err(|_| ChangeError::NotFound)?;
-                // A current participant only (the store's rule: every lane names one).
+                // A current participant of that room only (the store's rule: every lane names
+                // one).
                 if !self
                     .ai_participants
                     .as_ref()
-                    .is_some_and(|p| p.contains(&profile_id))
+                    .is_some_and(|p| p.contains(&(group_id.clone(), profile_id.clone())))
                 {
                     return Err(ChangeError::NotFound);
                 }
@@ -1791,6 +1831,7 @@ impl RoomsState {
                     cwd_index: None,
                     cwd_canonical: Some(cwd),
                     group_id: Some(group_id),
+                    folder: None,
                 };
                 restore_ai_room(&record).map_err(room_error)?;
                 Ok(Plan {
@@ -1805,19 +1846,14 @@ impl RoomsState {
             ChangeRequest::RoomDelete { device_id, room_id } => {
                 // The group: its lanes go first, by explicit removals in the same commit (the
                 // in-memory mirror follows the ops; design §1.1 "lanes end and go first").
-                if let Some(g) = self
-                    .ai_group
-                    .as_ref()
-                    .filter(|g| g.record.room_id == room_id)
-                {
+                if let Some(g) = self.ai_groups.get(&room_id) {
                     if let Some(d) = &device_id
                         && (g.creator() != d || !is_active_device(d))
                     {
                         return Err(ChangeError::NotFound);
                     }
                     let mut ops: Vec<RoomsOp> = self
-                        .lanes()
-                        .filter(|e| e.record.group_id.as_deref() == Some(room_id.as_str()))
+                        .lanes_of(&room_id)
                         .map(|e| RoomsOp::Remove(RoomsKind::Room, e.record.row_id()))
                         .collect();
                     ops.push(RoomsOp::Remove(RoomsKind::Room, g.record.row_id()));
@@ -2154,7 +2190,7 @@ impl RoomsState {
                         }
                     } else if room.kind == bridge_storage::rooms::ROOM_KIND_AI_GROUP {
                         if let Ok(entry) = restore_ai_group(&room) {
-                            self.ai_group = Some(entry);
+                            self.ai_groups.insert(room.room_id.clone(), entry);
                         }
                     } else if let Ok(live) = restore_room(&room) {
                         self.rooms.insert(room.room_id.clone(), live);
@@ -2180,13 +2216,7 @@ impl RoomsState {
                                 if gone.group_id.is_some() {
                                     self.ai_rooms.remove(&gone.room_id);
                                 }
-                                if self
-                                    .ai_group
-                                    .as_ref()
-                                    .is_some_and(|g| g.record.room_id == gone.room_id)
-                                {
-                                    self.ai_group = None;
-                                }
+                                self.ai_groups.remove(&gone.room_id);
                                 true
                             }
                             None => false,
@@ -2215,12 +2245,7 @@ impl RoomsState {
                 self.rooms.remove(&id);
                 // An AI room's process is ended by `live::ai_rooms` when it sees the room gone.
                 self.ai_rooms.remove(&id);
-                if self
-                    .ai_group
-                    .as_ref()
-                    .is_some_and(|g| g.record.room_id == id)
-                {
-                    self.ai_group = None;
+                if self.ai_groups.remove(&id).is_some() {
                     // Lanes left without their group (a partial write) have no ACL any more
                     // (`ai_acl` fails closed); drop them from the mirror too.
                     self.ai_rooms
@@ -2275,6 +2300,7 @@ pub fn room_record(room: &Room, acl: &RoomAcl) -> RoomRecord {
         cwd_index: None,
         cwd_canonical: None,
         group_id: None,
+        folder: None,
     }
 }
 

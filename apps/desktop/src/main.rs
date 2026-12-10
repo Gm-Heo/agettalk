@@ -109,6 +109,8 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let dir = data_dir();
+    // The owner's "움직임" choice, next to the data folder (never inside it).
+    let motion_file = dir.as_deref().and_then(ui::motion::prefs_file);
     let port = RealPort::new(check_current_process().ok(), dir.clone(), client, version);
     // Section 5, option B: only the daemon next to this exe, with this GUI's folder.
     let bridge_exe = launch::bridge_exe();
@@ -188,7 +190,8 @@ fn main() -> ExitCode {
                     notes,
                     no_target,
                 )
-                .with_tray(tray),
+                .with_tray(tray)
+                .with_motion_file(motion_file),
             ))
         }),
     );

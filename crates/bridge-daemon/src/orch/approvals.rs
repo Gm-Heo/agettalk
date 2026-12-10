@@ -225,7 +225,10 @@ impl Orchestrator {
         bridge_id: &str,
         device_id: &str,
     ) -> Result<ApprovalRequest, OrchError> {
-        let group = self.env.group_room_id().ok_or(OrchError::ApprovalStale)?;
+        let group = self
+            .env
+            .room_of_project(&rec.project)
+            .ok_or(OrchError::ApprovalStale)?;
         let (agent, project) = self.live(rec).ok_or(OrchError::ApprovalStale)?;
         let digest = action_of(rec, &agent, &project);
         tasks::verify_action_digest(&rec.action_digest, &digest)
@@ -266,7 +269,9 @@ impl Orchestrator {
         if proof.kind != ChallengeKind::DelegationApprove || proof.request_id != rec.task_id {
             return Err(OrchError::Invalid);
         }
-        if self.env.group_room_id().as_deref() != Some(proof.room_id.as_str()) {
+        // The proof was signed for the room the task's project is (a proof from another
+        // room, or for a room deleted meanwhile, is stale).
+        if self.env.room_of_project(&rec.project).as_deref() != Some(proof.room_id.as_str()) {
             return Err(OrchError::ApprovalStale);
         }
         // Any bridge id: it is not part of the text; the challenge book checked the binding.

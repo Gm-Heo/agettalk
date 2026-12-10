@@ -544,6 +544,36 @@ async fn sec_dlg_06_no_signature_zero_execution() {
     assert!(h.lanes.d().ensured.is_empty());
 }
 
+/// Several chat rooms: a task's approval is bound to the room its project is
+/// (`OrchEnv::room_of_project`). A proof signed in another room is stale, and so is one for a
+/// task whose room is gone; the signed text names the right room.
+#[tokio::test]
+async fn proof_from_another_room_is_stale() {
+    let h = harness().await;
+    h.env
+        .d()
+        .project_rooms
+        .insert("q".into(), "grp-q".into());
+    let run = H::lane_run("ag-a", "q");
+    let t = h
+        .delegate(&run, "beta", "q", false, "k1")
+        .await
+        .unwrap()
+        .task_id;
+    let req = h.o.approval_challenge(&t, "brg-1", "dev-1").await.unwrap();
+    assert_eq!(req.binding.room_id, "grp-q");
+    let digest = sha256(req.text.as_bytes());
+    let other = ApprovalProof::for_test(ChallengeKind::DelegationApprove, &t, "dev-1", GROUP, digest);
+    assert_eq!(
+        h.o.approve(&other).await.unwrap_err(),
+        OrchError::ApprovalStale
+    );
+    assert_eq!(h.state(&t), TaskState::PendingApproval);
+    let own = ApprovalProof::for_test(ChallengeKind::DelegationApprove, &t, "dev-1", "grp-q", digest);
+    h.o.approve(&own).await.unwrap();
+    assert_eq!(h.state(&t), TaskState::Queued);
+}
+
 /// SEC-DLG-06: 30 minutes without an answer: `rejected{approval_expired}`, zero runs.
 #[tokio::test]
 async fn sec_dlg_06_expired_zero_execution() {

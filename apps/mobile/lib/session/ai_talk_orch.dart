@@ -838,7 +838,7 @@ extension AiTalkOrch on AiTalkController {
     _ => false,
   };
 
-  /// 다른 단체방으로 바뀌었다.
+  /// 방을 닫는다(목록에서 빠짐·저장소 종료).
   void _orchReset() {
     _schedules.clear();
     _scheduleSeq.clear();

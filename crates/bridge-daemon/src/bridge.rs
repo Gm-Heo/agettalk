@@ -2600,30 +2600,29 @@ impl crate::rooms::talk::TalkStore for TalkBackend {
         })
     }
 
-    fn list_projects(
+    fn create_folder(
         &self,
         root: &bridge_storage::ai_group::AiSettings,
-    ) -> Result<crate::rooms::talk::Projects, String> {
+    ) -> Result<bridge_storage::rooms::ChatFolderRecord, String> {
         let ctx = self.root_context()?;
-        crate::rooms::talk::chat_root_projects(root, &ctx)
+        crate::rooms::talk::chat_folder_create(root, &ctx)
     }
 
-    fn resolve_cwd(
+    fn remove_empty_folder(
         &self,
         root: &bridge_storage::ai_group::AiSettings,
-        project: Option<&str>,
-    ) -> Result<String, String> {
-        let ctx = self.root_context()?;
-        crate::rooms::talk::chat_root_cwd(root, &ctx, project)
+        folder: &bridge_storage::rooms::ChatFolderRecord,
+    ) -> bool {
+        crate::rooms::talk::chat_folder_remove(root, folder)
     }
 
-    fn resolve_lane_cwd(
+    fn resolve_folder(
         &self,
         root: &bridge_storage::ai_group::AiSettings,
-        project: Option<&str>,
+        folder: &bridge_storage::rooms::ChatFolderRecord,
     ) -> Result<crate::rooms::talk::ResolvedCwd, String> {
         let ctx = self.root_context()?;
-        crate::rooms::talk::chat_root_resolve(root, &ctx, project)
+        crate::rooms::talk::chat_folder_resolve(root, &ctx, folder)
     }
 }
 

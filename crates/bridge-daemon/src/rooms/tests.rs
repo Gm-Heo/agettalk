@@ -1336,3 +1336,145 @@ async fn a_backup_restores_on_a_new_bridge_and_only_adds() {
     assert_eq!(records(&b), before);
     within(b.shutdown()).await;
 }
+
+// ---- AI chat rooms (owner decision 2026-12-10: several rooms, each with its own folder) ----
+
+fn chat_folder(name: &str, n: u8) -> bridge_storage::rooms::ChatFolderRecord {
+    bridge_storage::rooms::ChatFolderRecord {
+        name: name.into(),
+        file_id: bridge_storage::exec_profiles::FileIdRecord::Windows {
+            volume_serial: 1,
+            file_id: [n; 16],
+        },
+    }
+}
+
+fn chat_room_create(room_id: &str, folder: &str, n: u8) -> ChangeRequest {
+    ChangeRequest::AiGroupCreate {
+        device_id: "dev-a".into(),
+        room_id: room_id.into(),
+        name: "team".into(),
+        folder: chat_folder(folder, n),
+    }
+}
+
+fn chat_room_record(room_id: &str, folder: Option<&str>) -> RoomRecord {
+    RoomRecord {
+        room_id: room_id.into(),
+        profile_id: String::new(),
+        kind: bridge_storage::rooms::ROOM_KIND_AI_GROUP.into(),
+        creator_device_id: "dev-a".into(),
+        name: "team".into(),
+        strict: false,
+        acl: [("dev-a".to_owned(), vec!["view".to_owned(), "exec".to_owned()])].into(),
+        cwd_index: None,
+        cwd_canonical: None,
+        group_id: None,
+        folder: folder.map(|f| chat_folder(f, 9)),
+    }
+}
+
+fn lane_record(room_id: &str, group: &str) -> RoomRecord {
+    RoomRecord {
+        room_id: room_id.into(),
+        profile_id: "exec-1".into(),
+        kind: bridge_storage::rooms::ROOM_KIND_AI.into(),
+        creator_device_id: "dev-a".into(),
+        name: "lane".into(),
+        strict: false,
+        acl: Default::default(),
+        cwd_index: None,
+        cwd_canonical: Some("/root/chat-aaaaaaaaaa".into()),
+        group_id: Some(group.into()),
+        folder: None,
+    }
+}
+
+/// Two chat rooms are made side by side, each with its own folder and ACL; a folder already
+/// used by a room is refused (`AlreadyExists`), and every chat room counts as a room.
+#[test]
+fn ai_group_rooms_coexist_each_with_its_own_folder() {
+    let mut st = RoomsState::load(RoomsRecords::default(), &[], "bridge");
+    let active = |_: &str| true;
+    for (id, folder, n) in [
+        ("group-1", "chat-aaaaaaaaaa", 1),
+        ("group-2", "chat-aaaaaaaaab", 2),
+    ] {
+        let plan = st
+            .plan(chat_room_create(id, folder, n), &FileInput::None, &active)
+            .unwrap();
+        st.apply(plan, &active);
+    }
+    assert_eq!(st.ai_groups().count(), 2);
+    assert_eq!(
+        st.group_of_folder("chat-aaaaaaaaab").unwrap().record.room_id,
+        "group-2"
+    );
+    assert!(st.ai_group("group-1").unwrap().record.folder.is_some());
+    assert!(matches!(
+        st.plan(
+            chat_room_create("group-3", "chat-aaaaaaaaaa", 3),
+            &FileInput::None,
+            &active
+        ),
+        Err(ChangeError::AlreadyExists)
+    ));
+    // One room's ACL is not the other's.
+    st.group_acl_for_test("group-1")
+        .unwrap()
+        .grant("dev-b", RoomPermission::View)
+        .unwrap();
+    assert!(st.ai_acl("group-1").unwrap().allows("dev-b", RoomPermission::View));
+    assert!(!st.ai_acl("group-2").unwrap().allows("dev-b", RoomPermission::View));
+    assert_eq!(st.room_counts("dev-a"), (2, 2));
+}
+
+/// The lane limit is per chat room: a full room refuses another lane (`TooMany`), another room
+/// does not (here it stops later, at the profile it does not know).
+#[test]
+fn ai_group_lane_limit_is_per_room() {
+    let mut recs = RoomsRecords::default();
+    for r in [
+        chat_room_record("group-1", Some("chat-aaaaaaaaaa")),
+        chat_room_record("group-2", Some("chat-aaaaaaaaab")),
+    ] {
+        recs.rooms.insert(r.row_id(), r);
+    }
+    for i in 0..MAX_LANES {
+        let r = lane_record(&format!("lane-{i}"), "group-1");
+        recs.rooms.insert(r.row_id(), r);
+    }
+    let st = RoomsState::load(recs, &[], "bridge");
+    assert_eq!(st.lanes_of("group-1").count(), MAX_LANES);
+    let lane = |group: &str| ChangeRequest::AiLaneCreate {
+        device_id: "dev-a".into(),
+        room_id: "lane-new".into(),
+        group_id: group.into(),
+        profile_id: "exec-1".into(),
+        cwd: "/root/chat-aaaaaaaaab".into(),
+    };
+    let active = |_: &str| true;
+    assert!(matches!(
+        st.plan(lane("group-1"), &FileInput::None, &active),
+        Err(ChangeError::TooMany)
+    ));
+    assert!(matches!(
+        st.plan(lane("group-2"), &FileInput::None, &active),
+        Err(ChangeError::NotFound)
+    ));
+}
+
+/// A chat room of an older store (no folder) still loads, with its lanes; it has no folder,
+/// so it can never start a lane (`ai.folder_missing`), and the owner deletes it.
+#[test]
+fn ai_group_legacy_room_without_a_folder_loads() {
+    let mut recs = RoomsRecords::default();
+    for r in [chat_room_record("group-old", None), lane_record("lane-1", "group-old")] {
+        recs.rooms.insert(r.row_id(), r);
+    }
+    let st = RoomsState::load(recs, &[], "bridge");
+    let g = st.ai_group("group-old").expect("loaded");
+    assert!(g.record.folder.is_none());
+    assert!(st.is_lane("lane-1"));
+    assert_eq!(st.group_of_lane("lane-1").unwrap().record.room_id, "group-old");
+}

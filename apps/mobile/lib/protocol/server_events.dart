@@ -172,7 +172,7 @@ class RoomListResult {
   final List<RoomStateInfo> rooms;
   final List<AiRoomState> aiRooms;
 
-  /// AI 단체방(`kind:"ai_group"`, §12.1). Bridge 당 최대 하나지만 목록은 그대로 받는다.
+  /// AI 채팅방(`kind:"ai_group"`, §12.1). 여러 개일 수 있다(방마다 폴더 하나).
   final List<TalkGroupState> aiGroups;
   final int hiddenUnknown;
 

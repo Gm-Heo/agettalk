@@ -33,7 +33,6 @@ pub const MAX_EXEC_PROFILES: usize = 256;
 pub const MAX_PATH: usize = 4096;
 const MAX_ARGS: usize = 64;
 const MAX_ARG: usize = 4096;
-const MIN_CWD_CHOICES: usize = 1;
 /// As `bridge_rooms::exec_profile::MAX_CWD_CHOICES`; also bounds a room's `cwd_index`.
 pub const MAX_CWD_CHOICES: usize = 16;
 /// As `bridge_rooms::exec_profile::MAX_CWD_LABEL_BYTES`.
@@ -478,7 +477,8 @@ impl ExecProfileRecord {
             && self.entry_files.iter().all(|e| path_ok(&e.path))
             && argv_ok(&self.args)
             && self.resume_args.as_deref().is_none_or(argv_ok)
-            && (MIN_CWD_CHOICES..=MAX_CWD_CHOICES).contains(&self.cwd_choices.len())
+            // 0 to 16: a profile for the group chat has no folders.
+            && self.cwd_choices.len() <= MAX_CWD_CHOICES
             && self.cwd_choices.iter().all(|c| path_ok(c))
             && self.cwd_labels.len() <= self.cwd_choices.len()
             && self
@@ -760,7 +760,13 @@ pub(crate) mod tests {
             ..exec_profile("exec-1")
         };
         assert!(max.well_formed_strict());
-        let bad = |f: fn(&mut ExecProfileRecord)| {
+        // No working folder: a group-chat profile.
+        let bare = ExecProfileRecord {
+            cwd_choices: vec![],
+            ..exec_profile("exec-1")
+        };
+        assert!(bare.well_formed_strict());
+        let bad =|f: fn(&mut ExecProfileRecord)| {
             let mut p = exec_profile("exec-1");
             f(&mut p);
             p
@@ -773,7 +779,7 @@ pub(crate) mod tests {
             bad(|p| p.args = vec![String::new(); MAX_ARGS + 1]),
             bad(|p| p.args = vec!["a\0b".into()]),
             bad(|p| p.resume_args = Some(vec!["x".repeat(MAX_ARG + 1)])),
-            bad(|p| p.cwd_choices = vec![]),
+            bad(|p| p.cwd_choices = vec![String::new()]),
             bad(|p| p.cwd_choices = vec!["/w".into(); MAX_CWD_CHOICES + 1]),
             bad(|p| {
                 p.entry_files = vec![
@@ -900,7 +906,7 @@ pub(crate) mod tests {
         let taken = create(&mut all, exec_profile("prof-1"), true);
         assert_eq!(taken, Err("the profile id is already in use"));
         let mut malformed = exec_profile("exec-2");
-        malformed.cwd_choices.clear();
+        malformed.cwd_choices = vec![String::new()];
         assert!(create(&mut all, malformed, false).is_err());
         assert_eq!(all.len(), 1);
     }

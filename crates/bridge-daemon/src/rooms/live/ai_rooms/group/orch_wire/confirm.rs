@@ -510,22 +510,21 @@ impl AiLive {
         let Some(w) = self.group.orch.get().cloned() else {
             return error(RoomError::NotImplemented.code(), c);
         };
-        let Some(gid) = group_id(live) else {
-            return error(RoomError::PermDenied.code(), c);
-        };
         let Ok(x) = serde_json::from_value::<ConfirmAnswer>(payload) else {
             return error(RoomError::Invalid.code(), c);
         };
+        // The chat room the answer names (a card of another room is unknown in this one).
+        let gid = x.room_id.clone();
+        if !self.is_group_room(live, &gid) {
+            return error(RoomError::PermDenied.code(), c);
+        }
         if bridge_protocol::validate::check_id(&x.card_id).is_err() || x.answer.is_empty() {
             return error(RoomError::Invalid.code(), c);
-        }
-        if x.room_id != gid {
-            return error(RoomError::PermDenied.code(), c);
         }
         if !w.gate.effective(Feature::McpApprovalRequest) {
             return error("feature.disabled", c);
         }
-        if !self.manages(live, device) || !live.backend.device_has(device, perm::ROOM_APPROVE) {
+        if !self.manages(live, &gid, device) || !live.backend.device_has(device, perm::ROOM_APPROVE) {
             return error(RoomError::PermDenied.code(), c);
         }
         let locked = self.rooms.emergency();
@@ -535,7 +534,7 @@ impl AiLive {
         if locked {
             return error("emergency.locked", c);
         }
-        // Only a card of this group (there is one group; a card of a deleted one is unknown).
+        // Only a card of this room (a card of another or a deleted one is unknown).
         let Some(card) = card.filter(|k| k.room_id == gid) else {
             return error("confirm.unknown", c);
         };
@@ -638,7 +637,7 @@ impl AiLive {
         let Some(entry) = entry else {
             return refuse(RoomError::ApprovalNotFound.code());
         };
-        if !rec.has(perm::ROOM_APPROVE) || !rec.has(perm::ROOM_WRITE) || !self.manages(live, device)
+        if !rec.has(perm::ROOM_APPROVE) || !rec.has(perm::ROOM_WRITE) || !self.manages(live, &entry.binding.room_id, device)
         {
             return refuse(RoomError::PermDenied.code());
         }
@@ -733,8 +732,9 @@ impl GroupMcpPort {
     ) -> Result<ConfirmAck, &'static str> {
         let (l, ai) = ctx(&self.live).ok_or("feature.disabled")?;
         let w = l.orch_wire().ok_or("feature.disabled")?;
-        let gid = group_id(&l).ok_or("delegation.denied")?;
-        // The caller's lane must be this group's lane of the caller's agent (as `post`).
+        // The caller's room: the one whose folder is its project.
+        let gid = room_of_project(&l, &caller.project_id).ok_or("delegation.denied")?;
+        // The caller's lane must be this room's lane of the caller's agent (as `post`).
         let handle = l.rooms.lock().and_then(|g| {
             let e = g.ai_rooms.get(&caller.lane_room_id)?;
             if e.record.group_id.as_deref() != Some(gid.as_str())
@@ -932,6 +932,7 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bridge_rooms::challenge::sha256;
 
     fn card(id: &str, lane: &str, session: &str, now: Instant) -> Card {
         Card {

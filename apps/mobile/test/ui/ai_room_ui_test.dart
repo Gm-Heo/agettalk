@@ -776,7 +776,7 @@ void main() {
     await t.pump(const Duration(milliseconds: 300));
     expect(h.repo.ai.room(room), isNotNull, reason: 'the AI controller still knows the room');
     expect(find.byKey(const ValueKey('ai-room-tile-$room')), findsNothing);
-    expect(find.byKey(const ValueKey('ai-talk-tile')), findsNothing);
+    expect(find.byKey(ValueKey('ai-talk-tile-$room')), findsNothing);
     await t.pumpWidget(const SizedBox());
   });
 

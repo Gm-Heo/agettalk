@@ -457,6 +457,36 @@ fn some_group<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Erro
     String::deserialize(d).map(Some)
 }
 
+/// `folder` is written only for an AI chat room, and never as `null`.
+fn some_folder<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ChatFolderRecord>, D::Error> {
+    ChatFolderRecord::deserialize(d).map(Some)
+}
+
+/// First part of an AI chat room's folder name (`bridge_os::chat_root::CHAT_FOLDER_PREFIX`).
+pub const CHAT_FOLDER_PREFIX: &str = "chat-";
+
+/// `chat-` and 10 of `a-z2-7` (`bridge_os::chat_root::is_chat_folder_name`; this crate does not
+/// depend on bridge-os on Windows).
+pub fn chat_folder_name_ok(name: &str) -> bool {
+    name.strip_prefix(CHAT_FOLDER_PREFIX).is_some_and(|rest| {
+        rest.len() == 10
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+    })
+}
+
+/// The folder the Bridge made for an AI chat room, directly below the PC's root folder (owner
+/// decision 2026-12-10: one folder per room, every agent of the room works in it). The name only
+/// — never the root path, which holds the user name — and the folder's file ID when it was made:
+/// a folder deleted and made again under the name is not the room's (`ai.folder_missing`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatFolderRecord {
+    pub name: String,
+    pub file_id: crate::exec_profiles::FileIdRecord,
+}
+
 /// A room: its profile, the device that made it, and its ACL (device id → permission names).
 ///
 /// From schema 5 on the record always has `cwd_index` and `cwd_canonical`, as values or `null`
@@ -497,6 +527,16 @@ pub struct RoomRecord {
         deserialize_with = "some_group"
     )]
     pub group_id: Option<String>,
+    /// AI chat rooms ([`ROOM_KIND_AI_GROUP`]) only: the room's own folder. Required for a room
+    /// that is written now; a record of an older store without it still loads (it can't start a
+    /// lane, `ai.folder_missing`, and the owner deletes it). Left out for every other room, never
+    /// `null`. Folder names are unique across rooms.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_folder"
+    )]
+    pub folder: Option<ChatFolderRecord>,
 }
 
 /// A room record of schema 3 and 4: the same without the AI room fields.
@@ -525,6 +565,7 @@ impl RoomRowV3 {
             cwd_index: None,
             cwd_canonical: None,
             group_id: None,
+            folder: None,
         }
     }
 }
@@ -550,6 +591,7 @@ impl RoomRecord {
         if self.kind == ROOM_KIND_AI
             || self.is_ai_group()
             || self.group_id.is_some()
+            || self.folder.is_some()
             || self.cwd_index.is_some()
             || self.cwd_canonical.is_some()
         {
@@ -568,15 +610,15 @@ impl RoomRecord {
 
     /// As read from the store (the older, more lenient text rule: see [`text_loadable`]).
     pub(crate) fn well_formed(&self) -> bool {
-        self.checked(text_loadable)
+        self.checked(text_loadable, false)
     }
 
-    /// As it may be written now ([`text_ok`]).
+    /// As it may be written now ([`text_ok`]); an AI chat room needs its folder.
     pub(crate) fn well_formed_strict(&self) -> bool {
-        self.checked(text_ok)
+        self.checked(text_ok, true)
     }
 
-    fn checked(&self, text_ok: fn(&str) -> bool) -> bool {
+    fn checked(&self, text_ok: fn(&str) -> bool, strict: bool) -> bool {
         // An AI room has both folder fields and is never strict; any other room has neither. A
         // lane (an AI room with a group) may leave `cwd_index` out (`cwdPolicy=root`), and has
         // no ACL of its own. The group has no profile, no folder, no group, and is not strict.
@@ -597,6 +639,10 @@ impl RoomRecord {
             None => true,
             Some(g) => ai && text_ok(g) && !g.contains(':') && self.acl.is_empty(),
         };
+        let folder_ok = match &self.folder {
+            None => !(group && strict),
+            Some(f) => group && chat_folder_name_ok(&f.name),
+        };
         let profile_ok = if group {
             // No `:` in its id: participants are stored under `<groupId>:<profileId>`.
             self.profile_id.is_empty() && !self.strict && !self.room_id.contains(':')
@@ -612,6 +658,7 @@ impl RoomRecord {
         .into_iter()
         .all(|s| text_ok(s))
             && profile_ok
+            && folder_ok
             && group_ok
             && cwd_ok
             && self.acl.len() <= MAX_GRANTS
@@ -687,9 +734,14 @@ impl RoomsRecords {
         }
     }
 
-    /// The AI group room, if there is one (there is never more than one).
-    pub fn ai_group(&self) -> Option<&RoomRecord> {
-        self.rooms.values().find(|r| r.is_ai_group())
+    /// The AI chat rooms (any number since 2026-12-10, each with its own folder).
+    pub fn ai_groups(&self) -> impl Iterator<Item = &RoomRecord> {
+        self.rooms.values().filter(|r| r.is_ai_group())
+    }
+
+    /// The AI chat room `id`.
+    pub fn ai_group(&self, id: &str) -> Option<&RoomRecord> {
+        self.rooms.get(id).filter(|r| r.is_ai_group())
     }
 
     /// The lanes of the group `group_id`.
@@ -719,11 +771,11 @@ impl RoomsRecords {
     /// Apply `ops` in order. `Err` (nothing applied to `self`) for a malformed record or a
     /// removal ([`RoomsOp::Remove`]) of a record that does not exist.
     ///
-    /// Then the AI group rules hold for the result (design `ai-talk-group.md` §1.1): the lanes of
-    /// a group that these ops removed are removed with it, in the same commit (a caller that
-    /// mirrors the ops in memory must do the same, or remove the lanes itself first); a second
-    /// group (`"an AI group already exists"`) and a lane whose group is not there (`"an AI lane
-    /// names no AI group"`) are refused.
+    /// Then the AI chat room rules hold for the result (design `ai-talk-group.md` §1.1, owner
+    /// decision 2026-12-10): the lanes of a room that these ops removed are removed with it, in
+    /// the same commit (a caller that mirrors the ops in memory must do the same, or remove the
+    /// lanes itself first); a lane whose room is not there (`"an AI lane names no AI group"`) and
+    /// two rooms with one folder name (`"an AI chat folder is already used"`) are refused.
     pub(crate) fn apply(&mut self, ops: Vec<RoomsOp>) -> Result<(), &'static str> {
         let groups_before: Vec<String> = self
             .rooms
@@ -738,8 +790,8 @@ impl RoomsRecords {
             .filter(|r| r.is_ai_group())
             .map(|r| r.room_id.clone())
             .collect();
-        if groups.len() > 1 {
-            return Err("an AI group already exists");
+        if !folders_unique(next.rooms.values()) {
+            return Err("an AI chat folder is already used");
         }
         let removed: Vec<&String> = groups_before
             .iter()
@@ -791,6 +843,14 @@ impl RoomsRecords {
     }
 }
 
+/// No two AI chat rooms name the same folder.
+pub(crate) fn folders_unique<'a>(rooms: impl Iterator<Item = &'a RoomRecord>) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    rooms
+        .filter_map(|r| r.folder.as_ref())
+        .all(|f| seen.insert(f.name.as_str()))
+}
+
 impl RoomsRecord {
     /// Whether it may be written (the strict text rule, [`text_ok`]).
     pub(crate) fn well_formed(&self) -> bool {
@@ -820,6 +880,23 @@ mod tests {
             cwd_index: None,
             cwd_canonical: None,
             group_id: None,
+            folder: None,
+        }
+    }
+
+    /// A folder name derived from the room id (`room-g` → `chat-roomgaaaaa`).
+    fn folder_of(id: &str) -> ChatFolderRecord {
+        let mut tail: String = id
+            .chars()
+            .filter(char::is_ascii_lowercase)
+            .take(10)
+            .collect();
+        while tail.len() < 10 {
+            tail.push('a');
+        }
+        ChatFolderRecord {
+            name: format!("chat-{tail}"),
+            file_id: crate::exec_profiles::FileIdRecord::Unix { dev: 1, ino: 7 },
         }
     }
 
@@ -829,6 +906,7 @@ mod tests {
             profile_id: String::new(),
             kind: ROOM_KIND_AI_GROUP.into(),
             acl: [("dev-a".to_string(), vec!["view".into(), "manage".into()])].into(),
+            folder: Some(folder_of(id)),
             ..room("AI")
         }
     }
@@ -906,11 +984,34 @@ mod tests {
                 group_id: None,
                 ..root_lane.clone()
             },
+            // Only a chat room has a room folder, and only one of the Bridge's names.
+            RoomRecord {
+                folder: Some(folder_of("lane")),
+                ..l.clone()
+            },
+            RoomRecord {
+                folder: Some(ChatFolderRecord {
+                    name: "app".into(),
+                    ..folder_of("x")
+                }),
+                ..g.clone()
+            },
         ] {
             assert!(!bad.well_formed(), "{bad:?}");
         }
+        // A chat room of an older store, without its folder: it loads, but is never written.
+        let legacy = RoomRecord {
+            folder: None,
+            ..g.clone()
+        };
+        assert!(legacy.well_formed() && !legacy.well_formed_strict());
+        let gj = serde_json::to_string(&g).unwrap();
+        assert!(gj.contains(r#""folder":{"name":"chat-roomgaaaaa""#), "{gj}");
+        assert_eq!(serde_json::from_str::<RoomRecord>(&gj).unwrap(), g);
         let ssh = serde_json::to_string(&room("x")).unwrap();
-        assert!(!ssh.contains("group_id"));
+        assert!(!ssh.contains("group_id") && !ssh.contains("folder"));
+        let null = ssh.replacen('{', r#"{"folder":null,"#, 1);
+        assert!(serde_json::from_str::<RoomRecord>(&null).is_err());
         let json = serde_json::to_string(&l).unwrap();
         assert!(json.contains(r#""group_id":"room-g""#));
         assert_eq!(serde_json::from_str::<RoomRecord>(&json).unwrap(), l);
@@ -918,10 +1019,47 @@ mod tests {
         assert!(serde_json::from_str::<RoomRecord>(&null).is_err());
     }
 
-    /// SEC-TALK-11, T70: one group per store, no lane without its group, a removed group takes its
-    /// lanes along, and a lane's ACL is the group's, read each time.
+    /// Owner decision 2026-12-10: any number of chat rooms, each with its own folder; a second
+    /// room with a folder name already in use is refused.
     #[test]
-    fn sec_talk_11_one_group_and_lanes_follow_it() {
+    fn two_groups_coexist() {
+        let mut r = RoomsRecords::default();
+        let put = |x: RoomRecord| RoomsOp::Put(RoomsRecord::Room(x));
+        r.apply(vec![put(group("room-g")), put(group("room-h"))])
+            .unwrap();
+        r.apply(vec![put(lane("lane-1", "room-g")), put(lane("lane-2", "room-h"))])
+            .unwrap();
+        assert_eq!(r.ai_groups().count(), 2);
+        assert_eq!(r.lanes_of("room-g").count(), 1);
+        assert_eq!(r.lanes_of("room-h").count(), 1);
+        let same_folder = RoomRecord {
+            room_id: "room-k".into(),
+            ..group("room-g")
+        };
+        assert_eq!(
+            r.apply(vec![put(same_folder)]),
+            Err("an AI chat folder is already used")
+        );
+        // Removing one room takes only its own lanes.
+        r.apply(vec![RoomsOp::Remove(RoomsKind::Room, "room-g".into())])
+            .unwrap();
+        assert!(r.rooms.contains_key("room-h") && r.rooms.contains_key("lane-2"));
+        assert!(!r.rooms.contains_key("lane-1"));
+        // A room written now needs its folder.
+        let legacy = RoomRecord {
+            folder: None,
+            ..group("room-z")
+        };
+        assert_eq!(
+            r.apply(vec![put(legacy)]),
+            Err("a room record is malformed")
+        );
+    }
+
+    /// SEC-TALK-11, T70: no lane without its group, a removed group takes its lanes along, and a
+    /// lane's ACL is the group's, read each time.
+    #[test]
+    fn sec_talk_11_lanes_follow_their_group() {
         let mut r = RoomsRecords::default();
         let put = |x: RoomRecord| RoomsOp::Put(RoomsRecord::Room(x));
         assert_eq!(
@@ -933,12 +1071,8 @@ mod tests {
             .unwrap();
         r.apply(vec![put(lane("lane-2", "room-g")), put(room("ssh"))])
             .unwrap();
-        assert_eq!(
-            r.apply(vec![put(group("room-h"))]),
-            Err("an AI group already exists")
-        );
         assert_eq!(r.lanes_of("room-g").count(), 2);
-        assert_eq!(r.ai_group().unwrap().room_id, "room-g");
+        assert_eq!(r.ai_group("room-g").unwrap().room_id, "room-g");
         let lane1 = r.rooms["lane-1"].clone();
         assert_eq!(r.group_acl_for(&lane1), Some(&group("room-g").acl));
         let ssh = r.rooms["room-1"].clone();

@@ -278,6 +278,7 @@ class TalkGroupState extends TalkPayload {
     required this.name,
     this.emergency = false,
     this.historyUnavailable,
+    this.folder,
   });
 
   @override
@@ -286,6 +287,9 @@ class TalkGroupState extends TalkPayload {
   final bool emergency;
   final bool? historyUnavailable;
 
+  /// 이 채팅방의 폴더 이름(AI 루트 바로 아래, 경로 아님). 폴더가 없는 옛 방이면 null.
+  final String? folder;
+
   static TalkGroupState fromPayload(Map<String, Object?> p) {
     final r = _reader(p, 'room.state(ai_group)', const {
       'roomId',
@@ -293,6 +297,7 @@ class TalkGroupState extends TalkPayload {
       'name',
       'emergency',
       'historyUnavailable',
+      'folder',
     });
     r.oneOf('kind', const {'ai_group'});
     return TalkGroupState(
@@ -300,6 +305,7 @@ class TalkGroupState extends TalkPayload {
       name: _name(r, 'name'),
       emergency: r.optionalBoolean('emergency') ?? false,
       historyUnavailable: r.optionalBoolean('historyUnavailable'),
+      folder: r.has('folder') ? _project(r, 'folder') : null,
     );
   }
 

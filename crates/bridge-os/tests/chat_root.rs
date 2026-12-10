@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use bridge_os::chat_root::{
-    ForbiddenReason, MAX_PROJECTS, RootContext, RootError, RootWarning, UserId, ValidatedRoot,
-    list_projects, open_root_checked, resolve_project, validate_root,
+    ForbiddenReason, MAX_PROJECTS, MAX_ROOT_ENTRIES, RootContext, RootError, RootWarning, UserId,
+    ValidatedRoot, create_chat_folder, is_chat_folder_name, list_projects, new_chat_folder_name,
+    open_chat_folder, open_root_checked, remove_empty_chat_folder, resolve_project, validate_root,
 };
 use bridge_os::exe_identity::HeldDir;
 
@@ -523,6 +524,133 @@ fn sec_talk_06_symlink_project_rejected() {
         assert_eq!(e.code(), "project_escapes");
     }
     resolve_project(&root, &f.ctx, "alpha", accept).unwrap();
+}
+
+// ---- Room folders (owner decision 2026-12-10) ----
+
+#[test]
+fn chat_folder_names_are_random_and_well_formed() {
+    let a = new_chat_folder_name().unwrap();
+    let b = new_chat_folder_name().unwrap();
+    assert!(is_chat_folder_name(&a), "{a}");
+    assert!(is_chat_folder_name(&b), "{b}");
+    assert_ne!(a, b);
+    assert_eq!(a.len(), 15);
+    for bad in [
+        "",
+        "chat-",
+        "chat-abcdefghi",
+        "chat-abcdefghijk",
+        "chat-ABCDEFGHIJ",
+        "chat-abcdefgh01",
+        "Chat-abcdefghij",
+        "chat_abcdefghij",
+        "alpha",
+    ] {
+        assert!(!is_chat_folder_name(bad), "{bad}");
+    }
+}
+
+#[test]
+fn chat_folder_create_open_and_remove() {
+    let f = fixture("chatfolder");
+    let root = open_root_checked(&validate_root(s(&f.work), &f.ctx).unwrap().saved()).unwrap();
+    let made = create_chat_folder(&root, &f.ctx).unwrap();
+    assert!(is_chat_folder_name(&made.name));
+    let path = f.work.join(&made.name);
+    assert!(path.is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+    let opened = open_chat_folder(&root, &f.ctx, &made.name, made.file_id).unwrap();
+    assert_eq!(opened.path, path);
+    assert_eq!(opened.file_id, made.file_id);
+    drop(opened);
+    // A second folder gets another name.
+    let other = create_chat_folder(&root, &f.ctx).unwrap();
+    assert_ne!(other.name, made.name);
+    // Not empty: left alone.
+    fs::write(path.join("work.txt"), b"x").unwrap();
+    assert!(!remove_empty_chat_folder(&root, &made.name, made.file_id).unwrap());
+    assert!(path.is_dir());
+    // Another folder's ID: left alone.
+    assert!(!remove_empty_chat_folder(&root, &other.name, made.file_id).unwrap());
+    assert!(remove_empty_chat_folder(&root, &other.name, other.file_id).unwrap());
+    assert!(!f.work.join(&other.name).exists());
+}
+
+#[test]
+fn chat_folder_replaced_or_missing_is_unknown() {
+    let f = fixture("chatswap");
+    let root = open_root_checked(&validate_root(s(&f.work), &f.ctx).unwrap().saved()).unwrap();
+    let made = create_chat_folder(&root, &f.ctx).unwrap();
+    let path = f.work.join(&made.name);
+    fs::remove_dir(&path).unwrap();
+    let e = open_chat_folder(&root, &f.ctx, &made.name, made.file_id).unwrap_err();
+    assert!(matches!(e, RootError::UnknownProject), "{e:?}");
+    // Made again by someone else: another object, not the room's folder.
+    mkdir(&path);
+    let e = open_chat_folder(&root, &f.ctx, &made.name, made.file_id).unwrap_err();
+    assert!(matches!(e, RootError::UnknownProject), "{e:?}");
+    // Names that are not room folder names are never opened.
+    fs::create_dir(f.work.join("alpha")).unwrap();
+    let alpha = HeldDir::open(&f.work.join("alpha")).unwrap().file_id();
+    for name in ["alpha", "..", "chat-ABCDEFGHIJ"] {
+        let e = open_chat_folder(&root, &f.ctx, name, alpha).unwrap_err();
+        assert!(matches!(e, RootError::UnknownProject), "{name}: {e:?}");
+    }
+}
+
+/// The root is not listed: a folder past `MAX_ROOT_ENTRIES` other entries still opens.
+#[test]
+fn chat_folder_opens_in_a_crowded_root() {
+    let f = fixture("chatcrowd");
+    let root = open_root_checked(&validate_root(s(&f.work), &f.ctx).unwrap().saved()).unwrap();
+    for i in 0..(MAX_ROOT_ENTRIES + 4) {
+        fs::write(f.work.join(format!("f{i:03}")), b"").unwrap();
+    }
+    let made = create_chat_folder(&root, &f.ctx).unwrap();
+    open_chat_folder(&root, &f.ctx, &made.name, made.file_id).unwrap();
+}
+
+#[test]
+fn chat_folder_link_is_refused() {
+    let f = fixture("chatlink");
+    let root = open_root_checked(&validate_root(s(&f.work), &f.ctx).unwrap().saved()).unwrap();
+    let made = create_chat_folder(&root, &f.ctx).unwrap();
+    let path = f.work.join(&made.name);
+    let elsewhere = f.t.dir("elsewhere");
+    fs::remove_dir(&path).unwrap();
+    if !make_dir_link(&elsewhere, &path) {
+        eprintln!("SKIP: no directory link could be made without administrator rights");
+        return;
+    }
+    let id = HeldDir::open(&elsewhere).unwrap().file_id();
+    let e = open_chat_folder(&root, &f.ctx, &made.name, id).unwrap_err();
+    assert!(
+        matches!(e, RootError::ProjectEscapes | RootError::UnknownProject),
+        "{e:?}"
+    );
+    assert!(!remove_empty_chat_folder(&root, &made.name, id).unwrap());
+}
+
+/// A root that is a forbidden place by now (the context changed): nothing is made.
+#[test]
+fn chat_folder_not_made_in_a_forbidden_root() {
+    let f = fixture("chatforbid");
+    let root = open_root_checked(&validate_root(s(&f.work), &f.ctx).unwrap().saved()).unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.data_dir = f.t.dir("work/data");
+    let e = create_chat_folder(&root, &ctx).unwrap_err();
+    assert!(matches!(e, RootError::Forbidden(_)), "{e:?}");
+    let made = fs::read_dir(&f.work)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| is_chat_folder_name(&e.file_name().to_string_lossy()));
+    assert!(!made);
 }
 
 // ---- Platform helpers ----

@@ -311,6 +311,8 @@ pub(crate) struct EnvData {
     pub(crate) denied: BTreeSet<(String, String)>,
     pub(crate) emergency: bool,
     pub(crate) group: Option<String>,
+    /// Projects in another chat room than `group` (project name → room id).
+    pub(crate) project_rooms: BTreeMap<String, String>,
     pub(crate) toggles: OwnerToggles,
 }
 
@@ -336,8 +338,12 @@ impl OrchEnv for FakeEnv {
     fn emergency_locked(&self) -> bool {
         self.d().emergency
     }
-    fn group_room_id(&self) -> Option<String> {
-        self.d().group.clone()
+    fn room_of_project(&self, project: &str) -> Option<String> {
+        let d = self.d();
+        d.project_rooms
+            .get(project)
+            .cloned()
+            .or_else(|| d.group.clone())
     }
     fn agent(&self, agent_id: &str) -> Option<AgentInfo> {
         self.d()
@@ -556,6 +562,7 @@ pub(crate) fn env_default() -> FakeEnv {
         denied: BTreeSet::new(),
         emergency: false,
         group: Some(GROUP.to_owned()),
+        project_rooms: BTreeMap::new(),
         toggles: all_on(),
     }))
 }

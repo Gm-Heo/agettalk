@@ -208,6 +208,52 @@ pub(super) fn project_by_handle(root: &HeldDir, name: &str) -> Result<Option<Fil
     }
 }
 
+/// `CreateDirectory` of `root\name` (the held root can't be renamed meanwhile); `AlreadyExists`
+/// when the name is taken in any form.
+pub(super) fn create_dir_below(root: &HeldDir, name: &str) -> io::Result<()> {
+    std::fs::create_dir(root.canonical_path().join(name))
+}
+
+/// Remove `root\name` when it is a folder (not a link or reparse point) with the ID `expected`
+/// (any when `None`) and empty. `Ok(false)` otherwise, nothing removed.
+pub(super) fn remove_empty_dir_below(
+    root: &HeldDir,
+    name: &str,
+    expected: Option<FileId>,
+) -> io::Result<bool> {
+    let p = root.canonical_path().join(name);
+    let m = match std::fs::symlink_metadata(&p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !m.is_dir()
+        || m.file_type().is_symlink()
+        || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Ok(false);
+    }
+    if let Some(want) = expected
+        && dir_id(&p)? != want
+    {
+        return Ok(false);
+    }
+    match std::fs::remove_dir(&p) {
+        Ok(()) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(false)
+        }
+        // ERROR_DIR_NOT_EMPTY (145) on older mappings.
+        Err(e) if e.raw_os_error() == Some(145) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// [`super::read_owner_file`]: the path's own entry is looked at without following it (a link
 /// or any reparse point is refused) and its file ID read on an attributes-only handle that
 /// opens the reparse point itself; then the file is opened for reading (read sharing only, so

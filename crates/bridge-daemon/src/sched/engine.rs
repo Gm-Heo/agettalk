@@ -10,6 +10,7 @@
 //! 7. every active schedule: live checks, due occurrences, missed and overlap policies, then the
 //!    three fence steps.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use bridge_rooms::features::Feature;
@@ -120,10 +121,12 @@ impl Scheduler {
             return report;
         }
         self.follow(&schedules, now, &mut report).await;
-        if !self.env.emergency_locked() && self.env.group_room_id().is_some() {
+        if !self.env.emergency_locked() {
+            // A schedule whose room is gone never fires (its task would have no room).
             for rec in schedules
                 .values()
                 .filter(|r| r.state == ScheduleState::Active)
+                .filter(|r| self.env.room_of_project(&r.project_name).is_some())
             {
                 // The Bridge began to shut down during this tick: nothing more is fired.
                 if self.is_stopped() {
@@ -147,15 +150,28 @@ impl Scheduler {
     }
 
     async fn note(&self, n: OccurrenceNote) {
-        let room = self.room();
-        self.emit(KIND_OCCURRENCE, model::occurrence_payload(&room, &n))
+        let room = self.room_of_schedule(&n.schedule_id).await;
+        self.emit(&room, KIND_OCCURRENCE, model::occurrence_payload(&room, &n))
             .await;
     }
 
+    /// The chat room of the schedule `id` (its project's room); `""` when the schedule or its
+    /// room is gone, or the store does not answer.
+    pub(crate) async fn room_of_schedule(&self, id: &str) -> String {
+        match self.store.schedules().await {
+            Ok(all) => all
+                .get(id)
+                .map(|r| self.room_of(&r.project_name))
+                .unwrap_or_default(),
+            Err(_) => String::new(),
+        }
+    }
+
     async fn state_event(&self, rec: &ScheduleRecord, reason: Option<&str>, now: i64) {
-        let room = self.room();
+        let room = self.room_of(&rec.project_name);
         let handle = self.handle_of(&rec.agent_profile_id);
         self.emit(
+            &room,
             KIND_STATE,
             model::state_payload(&room, rec, handle.as_deref(), now, reason),
         )
@@ -163,12 +179,18 @@ impl Scheduler {
     }
 
     async fn purge_expired(&self, now: i64) {
+        // Each draft's room, read before it goes (the purge returns ids only).
+        let before = self.store.schedules().await.unwrap_or_default();
         let Ok(gone) = self.store.purge_drafts(now).await else {
             return;
         };
         for id in gone {
-            let room = self.room();
+            let room = before
+                .get(&id)
+                .map(|r| self.room_of(&r.project_name))
+                .unwrap_or_default();
             self.emit(
+                &room,
                 KIND_CARD_UPDATE,
                 json!({
                     "v": 1,
@@ -231,19 +253,27 @@ impl Scheduler {
     /// `missed{clock_jump}`, the next due time moves past now); a backward jump changes nothing
     /// (the cursor and [`model::key_after`] keep a key from firing twice).
     async fn on_clock_jump(&self, schedules: &Schedules, now: i64, wall_d: i64, mono_d: i64) {
-        let room = self.room();
-        self.emit(
-            KIND_CLOCK,
-            json!({
-                "v": 1,
-                "roomId": room,
-                "kind": "clock_jump",
-                "wallDeltaMs": wall_d,
-                "monoDeltaMs": mono_d,
-                "needsCheck": true,
-            }),
-        )
-        .await;
+        // Every chat room with a schedule learns it (a jump is the Bridge's, not a room's).
+        let rooms: BTreeSet<String> = schedules
+            .values()
+            .map(|r| self.room_of(&r.project_name))
+            .filter(|r| !r.is_empty())
+            .collect();
+        for room in rooms {
+            self.emit(
+                &room,
+                KIND_CLOCK,
+                json!({
+                    "v": 1,
+                    "roomId": room,
+                    "kind": "clock_jump",
+                    "wallDeltaMs": wall_d,
+                    "monoDeltaMs": mono_d,
+                    "needsCheck": true,
+                }),
+            )
+            .await;
+        }
         if wall_d <= mono_d {
             return;
         }

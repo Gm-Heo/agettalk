@@ -130,6 +130,54 @@ pub(super) fn project_by_handle(root: &HeldDir, name: &str) -> Result<Option<Fil
     }
 }
 
+/// `mkdirat(name, 0700)` below the held root, the root flushed (`AlreadyExists` when the name is
+/// taken in any form, a link included).
+pub(super) fn create_dir_below(root: &HeldDir, name: &str) -> io::Result<()> {
+    match root.unix_dir().create_dir_flushed(OsStr::new(name)) {
+        Ok(_) => Ok(()),
+        Err(DirError::Exists) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(DirError::Io(e)) => Err(e),
+        Err(other) => Err(io::Error::other(other.to_string())),
+    }
+}
+
+/// `unlinkat(AT_REMOVEDIR)` of `name` below the held root when it is a folder (opened with
+/// `O_NOFOLLOW`) with the ID `expected` (any when `None`). Not empty, missing, a link or another
+/// folder: `Ok(false)`, nothing removed.
+pub(super) fn remove_empty_dir_below(
+    root: &HeldDir,
+    name: &str,
+    expected: Option<FileId>,
+) -> io::Result<bool> {
+    let dir = root.unix_dir();
+    let id = match dir.open_dir(OsStr::new(name)) {
+        Ok(d) => {
+            let m = d.meta()?;
+            FileId::Unix {
+                dev: m.dev,
+                ino: m.ino,
+            }
+        }
+        Err(DirError::Io(e)) if !matches!(e.kind(), io::ErrorKind::NotFound) => return Err(e),
+        Err(_) => return Ok(false),
+    };
+    if expected.is_some_and(|e| e != id) {
+        return Ok(false);
+    }
+    match dir.remove_dir(OsStr::new(name)) {
+        Ok(()) => Ok(true),
+        Err(DirError::Io(e))
+            if e.raw_os_error() == Some(libc::ENOTEMPTY)
+                || e.raw_os_error() == Some(libc::EEXIST)
+                || e.kind() == io::ErrorKind::NotFound =>
+        {
+            Ok(false)
+        }
+        Err(DirError::Io(e)) => Err(e),
+        Err(other) => Err(io::Error::other(other.to_string())),
+    }
+}
+
 /// [`super::read_owner_file`]: `lstat` first (a link is refused, not followed), then the open
 /// with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, then the opened file must be the one looked at
 /// (device and inode) and a regular file within `max`.

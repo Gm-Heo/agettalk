@@ -1845,14 +1845,9 @@ impl Live {
                 .is_some_and(|e| e.creator() == device && e.record.group_id.is_none());
             // The AI talk group: its creator deletes it, its lanes with it (design §1.1).
             let group_lanes: Option<Vec<String>> = g
-                .ai_group()
-                .filter(|e| e.record.room_id == room && e.creator() == device)
-                .map(|_| {
-                    g.lanes()
-                        .filter(|e| e.record.group_id.as_deref() == Some(room))
-                        .map(|e| e.record.room_id.clone())
-                        .collect()
-                });
+                .ai_group(room)
+                .filter(|e| e.creator() == device)
+                .map(|_| g.lanes_of(room).map(|e| e.record.room_id.clone()).collect());
             if !mine && !mine_ai && group_lanes.is_none() {
                 return Some(room_error(RoomError::PermDenied, c));
             }

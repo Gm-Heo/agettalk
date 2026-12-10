@@ -3367,7 +3367,6 @@ use bridge_admin::proto::{
 };
 
 pub const EXEC_NOTE: &str = "AI CLI 실행 파일은 이 PC에서만 등록합니다. 휴대폰은 등록된 프로필을 고르기만 하고 경로·인자·환경 변수를 보내지 않도록 되어 있습니다(AI 방 시작은 아직 연결 전). 파일의 해시·크기·실제 경로는 Bridge가 파일을 직접 읽어 잽니다.";
-pub const EXEC_CWD_NONE: &str = "작업 폴더를 하나 이상 적으세요(한 줄에 하나, 절대 경로).";
 pub const EXEC_PROFILE_INVALID: &str = "이 조합은 받을 수 없습니다(인터프리터가 아닌 프로그램에 진입 파일, 같은 값 중복, 개수 한도 등). Bridge가 한 번 더 검사합니다.";
 pub const EXEC_NO_PROFILES: &str = "등록된 AI CLI 프로필이 없습니다.";
 pub const EXEC_DISABLED_NOTE: &str = "비활성 프로필은 다시 켤 수 없습니다. 새로 등록하세요.";
@@ -3392,7 +3391,7 @@ pub const EXEC_LABELS_WARNING: &str =
 pub const EXEC_LABELS_TOO_MANY: &str = "폴더 이름이 폴더 수보다 많습니다.";
 pub const EXEC_REAPPROVE_INFO: &str = "다시 승인하려면 Bridge가 파일을 지금 다시 잰 뒤, 이전 값과 비교한 내용을 보여 줍니다. 이 단계에서는 아무것도 바뀌지 않습니다.";
 
-// The registration form's simple part: what the PC app found, and the folder note.
+// The registration form's simple part: what the PC app found, and the executable note.
 pub const EXEC_DETECT_TITLE: &str = "자동으로 찾기";
 pub const EXEC_DETECT_NOTE: &str = "이 PC에 설치된 Claude Code·Codex·Gemini CLI를 파일만 읽어서 찾습니다(실행하지 않음). 채운 뒤에도 등록 전에 내용을 한 번 더 보여 주고, Bridge가 파일을 직접 다시 잽니다.";
 pub const EXEC_DETECT_RUNNING: &str = "찾는 중…";
@@ -3402,10 +3401,6 @@ pub const EXEC_DETECT_FILL: &str = "이걸로 채우기";
 pub const EXEC_DETECT_AGAIN: &str = "다시 찾기";
 pub const EXEC_PATH_NOTE: &str =
     "AI CLI 프로그램 파일입니다. 위에서 채우면 들어갑니다. 바뀌면 다시 승인해야 합니다.";
-pub const EXEC_CWD_LABEL: &str = "작업 폴더(한 줄에 하나, 절대 경로)";
-pub const EXEC_CWD_NOTE: &str = "휴대폰에서 ‘AI 방’을 만들 때 고르는 폴더 목록입니다(1~16개). AI 채팅에서는 에이전트의 작업 폴더 방식이 ‘AI 루트 폴더’이면 이 목록 대신 AI 루트 폴더 또는 그 바로 아래 프로젝트 폴더를 씁니다. 그래도 목록에는 하나 이상 있어야 하니 보통 AI 루트 폴더 하나면 됩니다.";
-pub const EXEC_ROOT_MISSING: &str =
-    "AI 루트 폴더를 먼저 정하면 작업 폴더가 자동으로 채워집니다(‘AI 채팅 설정’ 화면).";
 pub const EXEC_ADVANCED_SHOW: &str = "▸ 고급 설정";
 pub const EXEC_ADVANCED_HIDE: &str = "▾ 고급 설정";
 pub const EXEC_ADVANCED_NOTE: &str =
@@ -3619,10 +3614,13 @@ pub fn exec_profile_detail(p: &ExecProfileView) -> Vec<String> {
             exec_args_text(r.as_slice().iter().map(|a| a.as_str()))
         ));
     }
-    lines.push(format!(
-        "작업 폴더: {}",
-        exec_list_text(p.cwd_choices.as_slice().iter().map(|c| c.as_str()))
-    ));
+    // Only an older profile has folders (the group chat needs none): no line otherwise.
+    if !p.cwd_choices.as_slice().is_empty() {
+        lines.push(format!(
+            "작업 폴더: {}",
+            exec_list_text(p.cwd_choices.as_slice().iter().map(|c| c.as_str()))
+        ));
+    }
     if p.cwd_labels
         .as_slice()
         .iter()

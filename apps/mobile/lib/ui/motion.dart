@@ -2,13 +2,20 @@
 ///
 /// 모든 효과(점 입자 반응, 눌림, 등장, 상태 점, 화면 전환, 제목 밝아짐)는 지속시간·곡선을 여기서
 /// 가져오고, 켜도 되는지는 [MotionPrefs.allowed] 로 묻는다:
-/// - 시스템의 "동작 줄이기"(`MediaQuery.disableAnimations`)가 켜져 있으면 끈다.
-/// - 앱 설정 "움직임"([MotionPrefs.enabled])이 꺼져 있으면 끈다.
+/// - 앱 설정 "움직임"([MotionPrefs.enabled])을 주인이 골랐으면 그 값이 시스템보다 앞선다.
+/// - 고르지 않았으면(null) 시스템의 "동작 줄이기"(`MediaQuery.disableAnimations`)를 따른다.
+/// 주인의 선택은 앱을 다시 켜도 남는다([MotionStore]).
+///
+/// Flutter 자체 효과(머티리얼 잉크 등)는 여전히 시스템 설정을 따른다. 여기의 값은 이 앱의 효과
+/// (점 입자, 눌림·등장·전환 등 [MotionPrefs.allowed] 를 묻는 것)에만 쓰인다.
 ///
 /// 끄면 입자는 정적이고 이동·크기 효과는 없고 상태는 즉시 바뀐다. 승인 시트의 버튼 지연·확인 문구는
 /// 이 파일과 무관하게 따로 돈다(타이머는 애니메이션에 기대지 않는다).
 library;
 
+import 'dart:io' show Directory, File;
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 /// 지속시간·곡선·크기 토큰.
@@ -77,34 +84,139 @@ abstract final class Motion {
       MotionPrefs.allowed(context) ? d : Duration.zero;
 }
 
-/// 앱 설정의 "움직임" 켬/끔. 영속은 아직 없다(메모리): 앱을 다시 켜면 켜진 상태로 돌아간다.
+/// 앱 설정의 "움직임". [enabled] 가 null 이면 시스템을 따르고(기본), true/false 면 주인이 고른
+/// 값이 시스템 설정과 관계없이 쓰인다. [store] 가 있으면 주인의 선택을 저장하고 [restore] 로
+/// 되살린다.
 class MotionPrefs extends ChangeNotifier {
-  MotionPrefs({bool enabled = true}) : _enabled = enabled; // ignore: prefer_initializing_formals
+  MotionPrefs({bool? enabled, this.store}) : _enabled = enabled; // ignore: prefer_initializing_formals
 
-  /// 앱이 쓰는 기본 인스턴스([AgettalkApp] 이 [MotionScope] 로 내려 준다).
-  static final MotionPrefs shared = MotionPrefs();
+  /// 앱이 쓰는 기본 인스턴스([AgettalkApp] 이 [MotionScope] 로 내려 준다). 선택은 앱 전용
+  /// 폴더의 작은 파일에 남는다([FileMotionStore]).
+  static final MotionPrefs shared = MotionPrefs(store: FileMotionStore.platform());
 
-  bool _enabled;
+  final MotionStore? store;
 
-  bool get enabled => _enabled;
+  bool? _enabled;
 
-  set enabled(bool v) {
+  /// 주인의 선택. null 이면 아직 고르지 않음(시스템을 따름).
+  bool? get enabled => _enabled;
+
+  /// 주인의 선택. 저장소가 있으면 저장한다(실패해도 이번 실행 동안은 그대로 쓴다).
+  set enabled(bool? v) {
     if (_enabled == v) return;
     _enabled = v;
     notifyListeners();
+    final s = store;
+    // 하나씩 차례로 쓴다: 빠르게 여러 번 눌러도 마지막 선택이 남는다.
+    if (s != null) _saving = _saving.then((_) => s.save(v)).catchError((Object _) {});
   }
 
-  /// 이 위치에서 움직임 효과를 써도 되는가. [MotionScope] 가 없으면 앱 설정은 켠 것으로 본다
-  /// (시스템 동작 줄이기는 항상 지킨다). 설정이 바뀌면 이 값을 읽은 위젯이 다시 만들어진다.
+  Future<void> _saving = Future<void>.value();
+
+  /// 저장된 선택을 되살린다. 그사이 주인이 이미 골랐으면 그 값을 둔다.
+  Future<void> restore() async {
+    final s = store;
+    if (s == null) return;
+    bool? saved;
+    try {
+      saved = await s.load();
+    } catch (_) {
+      return;
+    }
+    if (_enabled != null || saved == null) return;
+    _enabled = saved;
+    notifyListeners();
+  }
+
+  /// 시스템이 [systemReduced] 일 때 실제로 움직이는가.
+  bool effective({required bool systemReduced}) => _enabled ?? !systemReduced;
+
+  /// 주인이 고르지 않았고 시스템이 동작 줄이기를 켜서 꺼져 있는가(설정 화면의 안내용).
+  bool systemOff({required bool systemReduced}) => _enabled == null && systemReduced;
+
+  /// 이 위치에서 움직임 효과를 써도 되는가. 주인의 선택이 시스템보다 앞서고, 고르지 않았거나
+  /// [MotionScope] 가 없으면 시스템 동작 줄이기를 따른다. 설정이 바뀌면 이 값을 읽은 위젯이 다시
+  /// 만들어진다.
   static bool allowed(BuildContext context) {
     final scope = context.dependOnInheritedWidgetOfExactType<MotionScope>();
-    final app = scope?.notifier?.enabled ?? true;
-    return app && !Motion.reduced(context);
+    final choice = scope?.notifier?.enabled;
+    return choice ?? !Motion.reduced(context);
   }
 
   /// 앱 설정 값(시스템 설정은 보지 않는다). 설정 화면의 스위치용.
   static MotionPrefs? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<MotionScope>()?.notifier;
+}
+
+/// 주인의 "움직임" 선택을 저장하는 곳. null 은 "시스템을 따름"(저장된 선택 없음).
+abstract interface class MotionStore {
+  Future<bool?> load();
+  Future<void> save(bool? enabled);
+}
+
+/// 파일 하나(`motion=on`/`motion=off`)에 저장한다. 새 의존성 없이, 앱 전용 폴더에 둔다.
+class FileMotionStore implements MotionStore {
+  const FileMotionStore(this.file);
+
+  /// 앱 전용 폴더: Android·iOS 에서 Flutter 의 임시 폴더(`Directory.systemTemp`, Android 는 앱
+  /// 캐시, iOS 는 앱 컨테이너의 tmp)의 상위가 앱 자신의 폴더다. 캐시는 지워질 수 있어 그 옆에
+  /// 둔다(Android `files/`, iOS `Library/Application Support/`). 다른 플랫폼(테스트 포함)에는
+  /// 저장하지 않는다(null): 그때 선택은 이번 실행 동안만 남는다.
+  ///
+  /// **실기기 미검증**: 폴더를 만들거나 쓰지 못하면 조용히 이번 실행 동안만 쓴다.
+  static FileMotionStore? platform() {
+    if (kIsWeb) return null;
+    final String rel;
+    switch (defaultTargetPlatform) {
+      case TargetPlatform.android:
+        rel = 'files';
+      case TargetPlatform.iOS:
+        rel = 'Library/Application Support';
+      default:
+        return null;
+    }
+    try {
+      final root = Directory.systemTemp.parent.path;
+      return FileMotionStore(File('$root/$rel/agettalk_prefs.txt'));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  final File file;
+
+  static const _key = 'motion=';
+
+  /// `motion=on` → true, `motion=off` → false, 그 밖(또는 파일 없음) → null.
+  static bool? parse(String text) {
+    bool? out;
+    for (final line in text.split('\n')) {
+      final l = line.trim();
+      if (!l.startsWith(_key)) continue;
+      out = switch (l.substring(_key.length).trim()) {
+        'on' => true,
+        'off' => false,
+        _ => null,
+      };
+    }
+    return out;
+  }
+
+  @override
+  Future<bool?> load() async {
+    if (!await file.exists()) return null;
+    return parse(await file.readAsString());
+  }
+
+  @override
+  Future<void> save(bool? enabled) async {
+    if (enabled == null) {
+      if (await file.exists()) await file.delete();
+      return;
+    }
+    await file.parent.create(recursive: true);
+    await file.writeAsString('$_key${enabled ? 'on' : 'off'}\n', flush: true);
+  }
 }
 
 class MotionScope extends InheritedNotifier<MotionPrefs> {

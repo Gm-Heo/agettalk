@@ -357,15 +357,18 @@ impl Scheduler {
             .min(bridge_rooms::schedule::MAX_UTC_MS)
     }
 
-    /// Publish a group event (best effort; see `ports::SchedSink`).
-    pub(crate) async fn emit(&self, kind: &'static str, payload: Value) {
-        if let Some(room) = self.env.group_room_id() {
-            let _ = self.sink.publish(&room, kind, payload).await;
+    /// Publish an event into the chat room `room` (best effort; see `ports::SchedSink`);
+    /// nothing for `""` (the room is gone).
+    pub(crate) async fn emit(&self, room: &str, kind: &'static str, payload: Value) {
+        if !room.is_empty() {
+            let _ = self.sink.publish(room, kind, payload).await;
         }
     }
 
-    pub(crate) fn room(&self) -> String {
-        self.env.group_room_id().unwrap_or_default()
+    /// The chat room whose folder is `project` (a schedule runs in its project's room); `""`
+    /// when there is none (deleted meanwhile).
+    pub(crate) fn room_of(&self, project: &str) -> String {
+        self.env.room_of_project(project).unwrap_or_default()
     }
 
     pub(crate) fn handle_of(&self, agent_id: &str) -> Option<String> {

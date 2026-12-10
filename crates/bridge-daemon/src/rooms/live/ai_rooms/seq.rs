@@ -1680,7 +1680,7 @@ impl AiLive {
                 self.lock_room(live, &lane, &lane_creator);
             }
             // What the group keeps of delivered texts goes; what waits for a folder fails.
-            self.group_history_locked(live);
+            self.group_history_locked(live, room);
             if fresh {
                 let p = json!({
                     "v": wire::EVENT_VERSION,
@@ -1735,10 +1735,10 @@ impl AiLive {
                 let creator = live
                     .rooms
                     .lock()
-                    .and_then(|g| g.ai_group().map(|e| e.creator().to_owned()))
+                    .and_then(|g| g.ai_group(&room).map(|e| e.creator().to_owned()))
                     .unwrap_or_default();
                 for d in self.viewers(live, &room, &creator) {
-                    if let Some(p) = self.group_state(live, &d) {
+                    if let Some(p) = self.group_state(live, &room, &d) {
                         live.outbox
                             .try_send_ai(&d, &super::ai_event("room.state", &room, None, p));
                     }
@@ -1955,10 +1955,10 @@ impl AiLive {
                     .is_some_and(|acl| acl.allows(device, RoomPermission::View))
         };
         let mut out: HashSet<String> = g.ai_rooms.keys().filter(|id| may(id)).cloned().collect();
-        if let Some(group) = g.ai_group()
-            && may(&group.record.room_id)
-        {
-            out.insert(group.record.room_id.clone());
+        for group in g.ai_groups() {
+            if may(&group.record.room_id) {
+                out.insert(group.record.room_id.clone());
+            }
         }
         out
     }
@@ -2032,7 +2032,7 @@ impl AiLive {
         let group = self.is_group_room(live, room);
         let h = self.rooms.get(room);
         let state = match (&h, group) {
-            (_, true) => match self.group_state(live, device) {
+            (_, true) => match self.group_state(live, room, device) {
                 Some(s) => s,
                 None => return Ok(None),
             },
@@ -2078,7 +2078,7 @@ impl AiLive {
         }
         // `view` again after the read.
         let may = match &h {
-            _ if group => self.group_allows(live, device, RoomPermission::View),
+            _ if group => self.group_allows(live, room, device, RoomPermission::View),
             Some(h) => self.allowed(live, h, device, RoomPermission::View),
             None => false,
         };
@@ -2263,7 +2263,7 @@ impl AiLive {
         device: &str,
         tx: &mpsc::Sender<ServerEvent>,
     ) -> bool {
-        if !self.is_group_room(live, room) || !self.group_allows(live, device, RoomPermission::View)
+        if !self.is_group_room(live, room) || !self.group_allows(live, room, device, RoomPermission::View)
         {
             return true;
         }
@@ -2302,7 +2302,7 @@ impl AiLive {
         crid: &str,
     ) -> Result<AiStream, Box<ServerEvent>> {
         let c = Some(crid);
-        if !self.group_allows(live, device, RoomPermission::View) {
+        if !self.group_allows(live, &req.room_id, device, RoomPermission::View) {
             return Err(Box::new(error(RoomError::PermDenied.code(), c)));
         }
         let rooms = self.group_rooms(live, &req.room_id);
@@ -2328,7 +2328,7 @@ impl AiLive {
             let read = ai
                 .bounded(ai.log.page_rooms(rooms, req.before_seq, limit))
                 .await;
-            let ev = if !ai.group_allows(&live, &device, RoomPermission::View) {
+            let ev = if !ai.group_allows(&live, &req.room_id, &device, RoomPermission::View) {
                 error(RoomError::PermDenied.code(), c)
             } else {
                 match read {
@@ -2654,7 +2654,7 @@ impl Live {
         let (room, message, state, reason) = ai.book().lookup(&rec.device_id, crid)?;
         // A group message (its `messageId` is the group's): the group's `view`.
         let may = if ai.is_group_room(self, &room) {
-            ai.group_allows(self, &rec.device_id, RoomPermission::View)
+            ai.group_allows(self, &room, &rec.device_id, RoomPermission::View)
         } else {
             let h: AiRoomHandle = ai.rooms.get(&room)?;
             ai.allowed(self, &h, &rec.device_id, RoomPermission::View)

@@ -110,7 +110,7 @@ impl GroupPort for FakeGroup {
         };
         Box::pin(std::future::ready(r))
     }
-    fn agents(&self) -> Vec<AgentEntry> {
+    fn agents(&self, _: &Binding) -> Vec<AgentEntry> {
         (0..100)
             .map(|i| AgentEntry {
                 handle: format!("a{i}"),
@@ -119,7 +119,7 @@ impl GroupPort for FakeGroup {
             })
             .collect()
     }
-    fn projects(&self) -> Vec<String> {
+    fn projects(&self, _: &Binding) -> Vec<String> {
         vec!["p".into(), "q".into()]
     }
     fn post<'a>(&'a self, p: AgentPost<'a>) -> PortFuture<'a, Result<String, &'static str>> {
@@ -146,11 +146,12 @@ impl GroupPort for FakeGroup {
         let id = format!("amsg-{}", g.len());
         Box::pin(std::future::ready(Ok(id)))
     }
-    fn messages(
-        &self,
+    fn messages<'a>(
+        &'a self,
+        _: &'a Binding,
         after: u64,
         limit: usize,
-    ) -> PortFuture<'_, Result<MessagePage, &'static str>> {
+    ) -> PortFuture<'a, Result<MessagePage, &'static str>> {
         let all = self.messages.lock().unwrap();
         let v: Vec<GroupMessage> = all.iter().filter(|m| m.seq > after).cloned().collect();
         let more = v.len() > limit;
@@ -288,7 +289,7 @@ async fn gate_off_refuses_every_tool() {
             },
         )
         .await,
-        f.b.delegate_task(c.clone(), delegate("beta", "q", "k1"))
+        f.b.delegate_task(c.clone(), delegate("beta", "p", "k1"))
             .await,
         f.b.ask_agent(
             c.clone(),
@@ -362,7 +363,7 @@ async fn one_delegation_switch_for_every_mode() {
     let f = fx().await;
     let t = f.h.running_owner("alpha", "p").await;
     let c = binding_of(&f.h.run_of(&t));
-    let mut legacy = delegate("beta", "q", "k1");
+    let mut legacy = delegate("beta", "p", "k1");
     legacy.mode = Some(crate::mcp::tools::ModeArg::Rw);
     ok(&f.b.delegate_task(c.clone(), legacy).await);
     let id =
@@ -375,7 +376,7 @@ async fn one_delegation_switch_for_every_mode() {
             .unwrap();
     assert_eq!(f.h.store.rec(&id).mode, TaskMode::ReadWrite);
     f.gate.off(feature::DELEGATION);
-    let o = f.b.delegate_task(c, delegate("beta", "q", "k2")).await;
+    let o = f.b.delegate_task(c, delegate("beta", "p", "k2")).await;
     assert_eq!(code(&o), Some("feature.disabled"));
 }
 
@@ -386,7 +387,7 @@ async fn no_orchestrator_is_feature_disabled() {
     let f = fx_with(Gate::all(), false).await;
     let c = binding_of(&H::lane_run("ag-a", "p"));
     let o =
-        f.b.delegate_task(c.clone(), delegate("beta", "q", "k1"))
+        f.b.delegate_task(c.clone(), delegate("beta", "p", "k1"))
             .await;
     assert_eq!(code(&o), Some("feature.disabled"));
     let o = f.b.get_task_status(c.clone(), task_args("task-x")).await;
@@ -404,7 +405,7 @@ async fn emergency_lock_refuses_every_tool() {
     f.locked.store(true, Ordering::SeqCst);
     let before = f.h.store.d().tasks.len();
     let o =
-        f.b.delegate_task(c.clone(), delegate("beta", "q", "k1"))
+        f.b.delegate_task(c.clone(), delegate("beta", "p", "k1"))
             .await;
     assert_eq!(code(&o), Some("emergency.locked"));
     let o =
@@ -469,6 +470,45 @@ async fn wrong_project_is_refused() {
     assert_eq!(f.h.store.d().tasks.len(), before);
 }
 
+/// A lane's project is its chat room's folder: `delegate_task`, `ask_agent` and
+/// `request_review` into any other project (another room's folder) are `delegation.denied`
+/// before the orchestrator is asked; nothing is stored.
+#[tokio::test]
+async fn delegation_stays_in_the_callers_room() {
+    let f = fx().await;
+    let t = f.h.running_owner("alpha", "p").await;
+    let c = binding_of(&f.h.run_of(&t));
+    let before = f.h.store.d().tasks.len();
+    let outs = vec![
+        f.b.delegate_task(c.clone(), delegate("beta", "q", "k1"))
+            .await,
+        f.b.ask_agent(
+            c.clone(),
+            AskAgentArgs {
+                target: "beta".into(),
+                project: "q".into(),
+                instruction: "?".into(),
+                idempotency_key: "k2".into(),
+            },
+        )
+        .await,
+        f.b.request_review(
+            c.clone(),
+            super::tools::RequestReviewArgs {
+                target: "gamma".into(),
+                project: "q".into(),
+                subject: "module x".into(),
+                reference: None,
+            },
+        )
+        .await,
+    ];
+    for o in &outs {
+        assert_eq!(code(o), Some("delegation.denied"), "{}", o.text);
+    }
+    assert_eq!(f.h.store.d().tasks.len(), before);
+}
+
 /// Cycle and depth refusals of the orchestrator come back as their codes.
 #[tokio::test]
 async fn cycle_and_depth_pass_through() {
@@ -476,7 +516,7 @@ async fn cycle_and_depth_pass_through() {
     let t0 = f.h.running_owner("alpha", "p").await;
     // Self: a cycle.
     let o =
-        f.b.delegate_task(binding_of(&f.h.run_of(&t0)), delegate("alpha", "q", "s1"))
+        f.b.delegate_task(binding_of(&f.h.run_of(&t0)), delegate("alpha", "p", "s1"))
             .await;
     assert_eq!(code(&o), Some("delegation.cycle"));
     // Depth: alpha → beta → gamma, then a third level.
@@ -485,7 +525,7 @@ async fn cycle_and_depth_pass_through() {
         f.h.running_child(&f.h.run_of(&t1), "gamma", "r", "d2")
             .await;
     let o =
-        f.b.delegate_task(binding_of(&f.h.run_of(&t2)), delegate("delta", "p", "d3"))
+        f.b.delegate_task(binding_of(&f.h.run_of(&t2)), delegate("delta", "r", "d3"))
             .await;
     assert_eq!(code(&o), Some("delegation.limit"));
 }
@@ -693,7 +733,7 @@ async fn secrets_are_never_posted_or_read_back() {
     assert!(f.group.posts.lock().unwrap().is_empty());
     // Passed on in an instruction: refused, nothing stored.
     let before = f.h.store.d().tasks.len();
-    let mut d = delegate("beta", "q", "k-secret");
+    let mut d = delegate("beta", "p", "k-secret");
     d.instruction = format!("use {tok} to call the server");
     let o = f.b.delegate_task(me.clone(), d).await;
     assert_eq!(code(&o), Some("message.contains_secret"));
@@ -947,13 +987,13 @@ async fn delegation_instruction_must_fit_the_card() {
     let t = f.h.running_owner("alpha", "p").await;
     let me = binding_of(&f.h.run_of(&t));
     let before = f.h.store.d().tasks.len();
-    let mut d = delegate("beta", "q", "k-long");
+    let mut d = delegate("beta", "p", "k-long");
     d.instruction = "x".repeat(bridge_rooms::tasks::DELEGATION_TEXT_INSTRUCTION_BYTES + 1);
     let o = f.b.delegate_task(me.clone(), d).await;
     assert_eq!(code(&o), Some("delegation.instruction_too_large"));
     assert!(o.text.contains("2048"));
     assert_eq!(f.h.store.d().tasks.len(), before);
-    let mut d = delegate("beta", "q", "k-fits");
+    let mut d = delegate("beta", "p", "k-fits");
     d.instruction = "x".repeat(bridge_rooms::tasks::DELEGATION_TEXT_INSTRUCTION_BYTES);
     ok(&f.b.delegate_task(me, d).await);
 }

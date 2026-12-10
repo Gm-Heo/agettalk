@@ -196,7 +196,7 @@ impl Screen {
 #[derive(Debug)]
 pub struct ShellState {
     pub screen: Screen,
-    /// The "움직임" switch and the system's choice (`motion`).
+    /// The owner's "움직임" choice, if any, and the system's (`motion`).
     pub motion: MotionPrefs,
 }
 

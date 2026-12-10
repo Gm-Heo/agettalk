@@ -73,7 +73,9 @@ pub struct ExecForm {
     /// "이어서 시작" arguments are used.
     pub resume: bool,
     pub resume_args: String,
-    /// One absolute folder per line (1 to 16); the first is the first choice of a phone.
+    /// One absolute folder per line (0 to 16). Not shown in the form: the group chat runs in the
+    /// AI root folder or a project below it, so a new profile has none; an update keeps the
+    /// folders of an older profile as they were.
     pub cwd_choices: String,
     /// One `NAME=VALUE` per line. Not secret.
     pub env_set: String,
@@ -235,13 +237,6 @@ impl ExecForm {
             &self.cwd_choices,
             form,
         );
-        if lines_of(&self.cwd_choices).is_empty() {
-            add(
-                &mut problems,
-                ExecField::Cwd,
-                text::EXEC_CWD_NONE.to_owned(),
-            );
-        }
         let args = argv(&mut problems, ExecField::Args, "인자", &self.args);
         let resume_args = self.resume.then(|| {
             argv(
@@ -414,32 +409,12 @@ impl ExecForm {
         Some(spec_is_shell(&spec))
     }
 
-    /// An empty form for a new profile whose working folder is the AI root folder, when one is
-    /// set. The owner may change it; nothing is sent until the dialog is confirmed.
-    pub fn new_in(ai_root: Option<&str>) -> Self {
-        let mut f = ExecForm::new();
-        f.fill_root(ai_root);
-        f
-    }
-
-    /// Puts the AI root folder in an empty working-folder list. Returns whether it did. A list
-    /// the owner typed is kept.
-    pub fn fill_root(&mut self, ai_root: Option<&str>) -> bool {
-        match ai_root.map(str::trim).filter(|r| !r.is_empty()) {
-            Some(root) if lines_of(&self.cwd_choices).is_empty() => {
-                self.cwd_choices = root.to_owned();
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// Fills the form with an AI CLI that the PC app found: its name, the executable, and for
     /// an npm install the script as the entry file and as the first argument (the daemon runs
     /// an interpreter as a CLI only then, `classify`). Other arguments, the resume arguments
-    /// and the shell mark are cleared; the working folders are kept, or set to the AI root
-    /// folder when empty. The policy (signature, detectors, readiness, screen size) is kept.
-    pub fn fill_detected(&mut self, cli: &DetectedCli, ai_root: Option<&str>) {
+    /// and the shell mark are cleared. The working folders and the policy (signature,
+    /// detectors, readiness, screen size) are kept.
+    pub fn fill_detected(&mut self, cli: &DetectedCli) {
         self.name = cli.kind.name().to_owned();
         self.path = cli.executable.clone();
         self.shell = false;
@@ -447,13 +422,13 @@ impl ExecForm {
         self.args = cli.entry.clone().unwrap_or_default();
         self.resume = false;
         self.resume_args.clear();
-        self.fill_root(ai_root);
     }
 }
 
 /// Whether a problem is about an input of the "고급 설정" part of the form (opened when it has
-/// one, so that the problem's input can be seen). Name, executable and working folders are
-/// always shown.
+/// one, so that the problem's input can be seen). Name and executable are always shown; the
+/// working folders are not an input any more (only an older profile has them, kept as they
+/// were), so opening "고급 설정" would not show them either: their problem is only listed.
 pub fn is_advanced(field: ExecField) -> bool {
     !matches!(field, ExecField::Name | ExecField::Path | ExecField::Cwd)
 }

@@ -524,6 +524,160 @@ pub fn resolve_project(
     })
 }
 
+/// First part of every AI chat room folder name (owner decision 2026-12-10: one folder per room,
+/// made by the Bridge directly below the root).
+pub const CHAT_FOLDER_PREFIX: &str = "chat-";
+
+/// Random characters after [`CHAT_FOLDER_PREFIX`]: lowercase base32 (`a-z2-7`), 50 bits.
+pub const CHAT_FOLDER_RANDOM_CHARS: usize = 10;
+
+/// Names [`create_chat_folder`] tries before it gives up (a name that exists already is not
+/// reused: another one is drawn).
+pub const CHAT_FOLDER_TRIES: usize = 8;
+
+const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+/// `chat-` followed by exactly [`CHAT_FOLDER_RANDOM_CHARS`] of `a-z2-7`. Pure.
+pub fn is_chat_folder_name(name: &str) -> bool {
+    name.strip_prefix(CHAT_FOLDER_PREFIX).is_some_and(|rest| {
+        rest.len() == CHAT_FOLDER_RANDOM_CHARS && rest.bytes().all(|b| BASE32.contains(&b))
+    })
+}
+
+/// A new random folder name from the OS random source ([`is_chat_folder_name`]).
+pub fn new_chat_folder_name() -> io::Result<String> {
+    let mut b = [0u8; CHAT_FOLDER_RANDOM_CHARS];
+    getrandom::fill(&mut b).map_err(|_| io::Error::other("no random source"))?;
+    let mut s = String::with_capacity(CHAT_FOLDER_PREFIX.len() + CHAT_FOLDER_RANDOM_CHARS);
+    s.push_str(CHAT_FOLDER_PREFIX);
+    s.extend(b.iter().map(|x| char::from(BASE32[usize::from(x & 31)])));
+    Ok(s)
+}
+
+/// A room folder [`create_chat_folder`] made: its name (the only part that is stored, sent or
+/// audited — the root path holds the user name) and file ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewChatFolder {
+    pub name: String,
+    pub file_id: FileId,
+}
+
+/// Make a new, empty room folder directly below the root under a fresh random name
+/// ([`new_chat_folder_name`]); a name that exists already is never reused (up to
+/// [`CHAT_FOLDER_TRIES`] names, then [`RootError::Io`] `AlreadyExists`). Unix: `mkdirat` below
+/// the held root, mode 0700, the root flushed. Windows: `CreateDirectory` at the canonical path of
+/// the held root (which can't be renamed while held); the new folder inherits the root's access
+/// rules. The root must still be the saved one ([`RootError::Changed`]) and not a forbidden place;
+/// the new folder must open as `root/name` and pass the same check, else it is removed again (it is
+/// empty) and the check's error returned.
+pub fn create_chat_folder(
+    root: &RootHandle,
+    ctx: &RootContext,
+) -> Result<NewChatFolder, RootError> {
+    drop(reopen_root(root.canonical_path(), root.file_id())?);
+    let places = Places::of(ctx)?;
+    let root_chain = IdChain::of_held(&root.held)?;
+    places.check(root.canonical_path(), &root_chain)?;
+    for _ in 0..CHAT_FOLDER_TRIES {
+        let name = new_chat_folder_name().map_err(RootError::Io)?;
+        match platform::create_dir_below(&root.held, &name) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(RootError::Io(e)),
+        }
+        let checked = check_chat_folder(root, &places, &root_chain, &name, None);
+        return match checked {
+            Ok(held) => Ok(NewChatFolder {
+                name,
+                file_id: held.file_id(),
+            }),
+            Err(e) => {
+                let _ = platform::remove_empty_dir_below(&root.held, &name, None);
+                Err(e)
+            }
+        };
+    }
+    Err(RootError::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free chat folder name",
+    )))
+}
+
+/// Open a room's stored folder for a lane start: `name` must be a chat folder name, the root still
+/// the saved one ([`RootError::Changed`]), `root/name` a real folder (not a link or reparse point,
+/// [`RootError::ProjectEscapes`]) whose parent is the root, with the file ID `expected` — a
+/// missing folder or another folder under that name (deleted and made again, swapped) is
+/// [`RootError::UnknownProject`] (`ai.folder_missing`; it is never made again silently). Root and
+/// folder pass the forbidden-place check of `ctx` again. Unlike [`resolve_project`] the root is
+/// not listed, so a crowded root does not hide a room's folder.
+pub fn open_chat_folder(
+    root: &RootHandle,
+    ctx: &RootContext,
+    name: &str,
+    expected: FileId,
+) -> Result<ResolvedProject, RootError> {
+    if !is_chat_folder_name(name) || !name_floor(name) {
+        return Err(RootError::UnknownProject);
+    }
+    drop(reopen_root(root.canonical_path(), root.file_id())?);
+    let places = Places::of(ctx)?;
+    let root_chain = IdChain::of_held(&root.held)?;
+    places.check(root.canonical_path(), &root_chain)?;
+    let held = check_chat_folder(root, &places, &root_chain, name, Some(expected))?;
+    Ok(ResolvedProject {
+        path: root.canonical_path().join(name),
+        file_id: held.file_id(),
+        held,
+    })
+}
+
+/// Remove a room folder again, only while it is empty and still the folder `expected` (the
+/// roll-back of a [`create_chat_folder`] whose room was then refused). `Ok(false)`: not removed
+/// (not empty, missing, another folder under the name); the folder is left alone then.
+pub fn remove_empty_chat_folder(
+    root: &RootHandle,
+    name: &str,
+    expected: FileId,
+) -> Result<bool, RootError> {
+    if !is_chat_folder_name(name) {
+        return Ok(false);
+    }
+    drop(reopen_root(root.canonical_path(), root.file_id())?);
+    platform::remove_empty_dir_below(&root.held, name, Some(expected)).map_err(RootError::Io)
+}
+
+/// `root/name` opened as the working-folder handle: not a link, parent is the root, same object
+/// as the entry looked at below the held root (Unix), file ID `expected` when given, not a
+/// forbidden place.
+fn check_chat_folder(
+    root: &RootHandle,
+    places: &Places,
+    root_chain: &IdChain,
+    name: &str,
+    expected: Option<FileId>,
+) -> Result<HeldDir, RootError> {
+    let by_handle = platform::project_by_handle(&root.held, name)?;
+    let path = root.canonical_path().join(name);
+    let held = HeldDir::open_cwd(&path).map_err(|e| match e {
+        IdentityError::CwdMismatch { .. } | IdentityError::Link { .. } => RootError::ProjectEscapes,
+        IdentityError::NotADirectory => RootError::UnknownProject,
+        IdentityError::Io(e) if e.kind() == io::ErrorKind::NotFound => RootError::UnknownProject,
+        other => identity_io(other),
+    })?;
+    if held.canonical_path().parent() != Some(root.canonical_path()) {
+        return Err(RootError::ProjectEscapes);
+    }
+    // Another object under the name than the one looked at below the held root (swapped
+    // meanwhile), or than the stored one: not the room's folder. `Changed` stays the root's.
+    if by_handle.is_some_and(|id| id != held.file_id())
+        || expected.is_some_and(|id| id != held.file_id())
+    {
+        return Err(RootError::UnknownProject);
+    }
+    places.check(held.canonical_path(), &root_chain.child(held.file_id()))?;
+    Ok(held)
+}
+
 fn reopen_root(canonical: &Path, file_id: FileId) -> Result<HeldDir, RootError> {
     let held = HeldDir::open_cwd(canonical).map_err(|e| match e {
         IdentityError::NotAbsolute

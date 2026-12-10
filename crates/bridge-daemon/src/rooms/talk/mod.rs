@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 use bridge_rooms::talk::RouteError;
 use bridge_storage::AuditNote;
 use bridge_storage::ai_group::{AiSettings, ParticipantRecord};
+use bridge_storage::exec_profiles::FileIdRecord;
+use bridge_storage::rooms::ChatFolderRecord;
 use serde::Deserialize;
 
 pub(crate) use crate::rooms::ai::CwdIdentity;
@@ -90,13 +92,6 @@ pub(crate) enum StoreFail {
     Internal,
 }
 
-/// The project folders below the root, names only.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct Projects {
-    pub(crate) names: Vec<String>,
-    pub(crate) truncated: bool,
-}
-
 /// What the group needs from the Bridge's store and the PC's root folder. Implemented in
 /// `bridge.rs` over the store and `bridge_os::chat_root`; tests use a fake.
 pub(crate) trait TalkStore: Send + Sync {
@@ -111,123 +106,145 @@ pub(crate) trait TalkStore: Send + Sync {
     fn settings(&self) -> BoxFut<Result<Option<AiSettings>, StoreFail>>;
     /// The bytes of a stored custom icon.
     fn icon(&self, id: String) -> BoxFut<Result<Option<Vec<u8>>, StoreFail>>;
-    /// The project folders below the saved root (blocking: called off the runtime's workers).
-    /// `Err`: a `RootError::code()` (`root_changed`, ...).
-    fn list_projects(&self, root: &AiSettings) -> Result<Projects, String>;
-    /// The canonical folder for a start: the root (`None`) or one project below it, checked
-    /// now (blocking). `Err`: a `RootError::code()`.
-    fn resolve_cwd(&self, root: &AiSettings, project: Option<&str>) -> Result<String, String>;
-    /// [`Self::resolve_cwd`] for a lane start, with the identity the launcher compares when it
-    /// opens the folder right before the spawn (`launch.rs`, [`CwdIdentity`]). The default has
-    /// none (a fake store); the Bridge's implementation is [`chat_root_resolve`].
-    fn resolve_lane_cwd(
+    /// Make a new room folder directly below the saved root (blocking: called off the
+    /// runtime's workers; owner decision 2026-12-10). `Err`: a `RootError::code()`
+    /// (`root_changed`, `root_forbidden`, `root_unavailable`, ...).
+    fn create_folder(&self, root: &AiSettings) -> Result<ChatFolderRecord, String>;
+    /// Remove a room folder made by [`Self::create_folder`] again, only while it is empty and
+    /// still that folder (the roll-back of a refused `group.create`; blocking, best effort).
+    fn remove_empty_folder(&self, root: &AiSettings, folder: &ChatFolderRecord) -> bool;
+    /// A room's folder for a lane start, checked now (blocking): directly below the saved root,
+    /// the same object as when it was made, not a link, not a forbidden place. With the identity
+    /// the launcher compares when it opens the folder right before the spawn (`launch.rs`,
+    /// [`CwdIdentity`]). `Err`: `folder_missing` (gone, replaced or a link: never made again by
+    /// itself) or a root's `RootError::code()`.
+    fn resolve_folder(
         &self,
         root: &AiSettings,
-        project: Option<&str>,
-    ) -> Result<ResolvedCwd, String> {
-        self.resolve_cwd(root, project).map(|path| ResolvedCwd {
-            path,
-            identity: None,
-        })
-    }
+        folder: &ChatFolderRecord,
+    ) -> Result<ResolvedCwd, String>;
 }
 
-/// A lane's folder as [`TalkStore::resolve_lane_cwd`] found it.
+/// The code of a room folder that is gone, replaced, or a link (`ai.folder_missing`).
+pub(crate) const FOLDER_MISSING: &str = "folder_missing";
+
+/// A lane's folder as [`TalkStore::resolve_folder`] found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedCwd {
-    /// The canonical folder (as [`TalkStore::resolve_cwd`]).
+    /// The **canonical** folder (Windows: the verbatim `\\?\` form). It is what a lane stores
+    /// and compares, and what the launcher reopens right before the spawn
+    /// (`HeldDir::open_cwd`); the child itself is given its `chat_root::cli_path` form
+    /// (launch.rs).
     pub(crate) path: String,
     /// The folder's identity and the root it is in, as checked; `None`: not known (a fake).
     pub(crate) identity: Option<CwdIdentity>,
 }
 
-/// [`TalkStore::list_projects`] over `chat_root` (the Bridge's implementation).
-/// `ctx`: the Bridge's forbidden places (`bridge::ai_admin::root_context`); a root that is one
-/// now is `root_forbidden`, a project that is one is left out.
-pub(crate) fn chat_root_projects(
+/// [`TalkStore::create_folder`] over `chat_root` (the Bridge's implementation). `ctx`: the
+/// Bridge's forbidden places (`bridge::ai_admin::root_context`).
+pub(crate) fn chat_folder_create(
     root: &AiSettings,
     ctx: &bridge_os::chat_root::RootContext,
-) -> Result<Projects, String> {
+) -> Result<ChatFolderRecord, String> {
     use bridge_os::chat_root;
     let h = chat_root::open_root_checked(&saved_root(root)).map_err(|e| e.code().to_owned())?;
-    let list = chat_root::list_projects(&h, ctx, |n| {
-        bridge_rooms::talk::ProjectName::new(n).is_some()
-    })
-    .map_err(|e| e.code().to_owned())?;
-    Ok(Projects {
-        names: list.entries.into_iter().map(|e| e.name).collect(),
-        truncated: list.truncated,
+    let made = chat_root::create_chat_folder(&h, ctx).map_err(|e| e.code().to_owned())?;
+    Ok(ChatFolderRecord {
+        name: made.name,
+        file_id: file_id_record(made.file_id),
     })
 }
 
-/// [`TalkStore::resolve_cwd`] over `chat_root`: the **canonical** folder (Windows: the verbatim
-/// `\\?\` form). It is what a lane stores and compares, and what the launcher reopens right
-/// before the spawn (`HeldDir::open_cwd`); the child itself is given its `chat_root::cli_path`
-/// form (launch.rs). `ctx`: the Bridge's forbidden places — the root and the project are
-/// checked against them now (`root_forbidden`).
-pub(crate) fn chat_root_cwd(
-    root: &AiSettings,
-    ctx: &bridge_os::chat_root::RootContext,
-    project: Option<&str>,
-) -> Result<String, String> {
-    chat_root_resolve(root, ctx, project).map(|r| r.path)
-}
-
-/// [`chat_root_cwd`] with the identity of what was checked: the folder's file ID (the root's
-/// own for the root), and the root's canonical path and file ID. The launcher refuses the start
-/// when the folder it opens right before the spawn is not that object directly in that root
-/// (a folder swapped in after this check).
-pub(crate) fn chat_root_resolve(
-    root: &AiSettings,
-    ctx: &bridge_os::chat_root::RootContext,
-    project: Option<&str>,
-) -> Result<ResolvedCwd, String> {
+/// [`TalkStore::remove_empty_folder`] over `chat_root`.
+pub(crate) fn chat_folder_remove(root: &AiSettings, folder: &ChatFolderRecord) -> bool {
     use bridge_os::chat_root;
-    let h = chat_root::open_root_checked(&saved_root(root)).map_err(|e| e.code().to_owned())?;
-    let accept = |n: &str| bridge_rooms::talk::ProjectName::new(n).is_some();
-    let (path, file_id) = match project {
-        None => {
-            // The root's own forbidden-place check (`list_projects` does it first; no name
-            // is accepted, so nothing below is looked at closely).
-            chat_root::list_projects(&h, ctx, |_| false).map_err(|e| e.code().to_owned())?;
-            (h.canonical_path().to_path_buf(), h.file_id())
-        }
-        Some(name) => {
-            let p = chat_root::resolve_project(&h, ctx, name, accept)
-                .map_err(|e| e.code().to_owned())?;
-            (p.path.clone(), p.file_id)
-        }
+    let Ok(h) = chat_root::open_root_checked(&saved_root(root)) else {
+        return false;
     };
+    chat_root::remove_empty_chat_folder(&h, &folder.name, file_id_of(folder.file_id))
+        .unwrap_or(false)
+}
+
+/// [`TalkStore::resolve_folder`] over `chat_root`: the folder's canonical path and the
+/// identity of what was checked (its file ID, the root's canonical path and file ID). The
+/// launcher refuses the start when the folder it opens right before the spawn is not that
+/// object directly in that root (a folder swapped in after this check).
+pub(crate) fn chat_folder_resolve(
+    root: &AiSettings,
+    ctx: &bridge_os::chat_root::RootContext,
+    folder: &ChatFolderRecord,
+) -> Result<ResolvedCwd, String> {
+    use bridge_os::chat_root::{self, RootError};
+    let h = chat_root::open_root_checked(&saved_root(root)).map_err(|e| e.code().to_owned())?;
+    let p = chat_root::open_chat_folder(&h, ctx, &folder.name, file_id_of(folder.file_id))
+        .map_err(|e| match e {
+            RootError::UnknownProject | RootError::ProjectEscapes => FOLDER_MISSING.to_owned(),
+            other => other.code().to_owned(),
+        })?;
     let identity = CwdIdentity {
-        file_id,
+        file_id: p.file_id,
         root: h.canonical_path().to_path_buf(),
         root_id: h.file_id(),
     };
-    let path = path
+    let path = p
+        .path
+        .clone()
         .into_os_string()
         .into_string()
-        .map_err(|_| "root_not_directory".to_owned())?;
+        .map_err(|_| FOLDER_MISSING.to_owned())?;
     Ok(ResolvedCwd {
         path,
         identity: Some(identity),
     })
 }
 
-fn saved_root(s: &AiSettings) -> bridge_os::chat_root::SavedRoot {
+fn file_id_of(r: FileIdRecord) -> bridge_os::exe_identity::FileId {
     use bridge_os::exe_identity::FileId;
-    use bridge_storage::exec_profiles::FileIdRecord;
+    match r {
+        FileIdRecord::Windows {
+            volume_serial,
+            file_id,
+        } => FileId::Windows {
+            volume_serial,
+            file_id,
+        },
+        FileIdRecord::Unix { dev, ino } => FileId::Unix { dev, ino },
+    }
+}
+
+fn file_id_record(id: bridge_os::exe_identity::FileId) -> FileIdRecord {
+    use bridge_os::exe_identity::FileId;
+    match id {
+        FileId::Windows {
+            volume_serial,
+            file_id,
+        } => FileIdRecord::Windows {
+            volume_serial,
+            file_id,
+        },
+        FileId::Unix { dev, ino } => FileIdRecord::Unix { dev, ino },
+    }
+}
+
+fn saved_root(s: &AiSettings) -> bridge_os::chat_root::SavedRoot {
     bridge_os::chat_root::SavedRoot {
         canonical: std::path::PathBuf::from(&s.root_canonical),
-        file_id: match s.root_file_id {
-            FileIdRecord::Windows {
-                volume_serial,
-                file_id,
-            } => FileId::Windows {
-                volume_serial,
-                file_id,
-            },
-            FileIdRecord::Unix { dev, ino } => FileId::Unix { dev, ino },
-        },
+        file_id: file_id_of(s.root_file_id),
+    }
+}
+
+/// A stable text of a room folder's file ID (the orchestrator's `ProjectInfo::file_id`, which
+/// approvals bind: a folder replaced under the same name is another project).
+pub(crate) fn folder_file_id_text(f: &ChatFolderRecord) -> String {
+    match f.file_id {
+        FileIdRecord::Windows {
+            volume_serial,
+            file_id,
+        } => {
+            let hex: String = file_id.iter().map(|b| format!("{b:02x}")).collect();
+            format!("win:{volume_serial:016x}:{hex}")
+        }
+        FileIdRecord::Unix { dev, ino } => format!("unix:{dev:x}:{ino:x}"),
     }
 }
 

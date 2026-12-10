@@ -107,18 +107,20 @@ pub struct AgentPost<'a> {
 
 /// What the MCP tools need of the AI talk group. Errors are wire codes.
 pub trait GroupPort: Send + Sync {
-    /// The group's participants (at most [`MAX_LIST_ITEMS`] are shown).
-    fn agents(&self) -> Vec<AgentEntry>;
-    /// Project names below the root (names only).
-    fn projects(&self) -> Vec<String>;
+    /// The participants of the caller's chat room (at most [`MAX_LIST_ITEMS`] are shown).
+    fn agents(&self, caller: &Binding) -> Vec<AgentEntry>;
+    /// The caller's project: its chat room's folder name (names only; the only one it has).
+    fn projects(&self, caller: &Binding) -> Vec<String>;
     /// Post `post.text` to the group as the caller's agent (`message.agent`); its id.
     fn post<'a>(&'a self, post: AgentPost<'a>) -> PortFuture<'a, Result<String, &'static str>>;
-    /// Group messages with a sequence above `after_seq`, oldest first, at most `limit`.
-    fn messages(
-        &self,
+    /// Messages of the caller's chat room with a sequence above `after_seq`, oldest first, at
+    /// most `limit`.
+    fn messages<'a>(
+        &'a self,
+        caller: &'a Binding,
         after_seq: u64,
         limit: usize,
-    ) -> PortFuture<'_, Result<MessagePage, &'static str>>;
+    ) -> PortFuture<'a, Result<MessagePage, &'static str>>;
     /// `request_approval`: a confirm card in the group ("Bridge는 실행을 통제하지 않습니다"),
     /// stored before this answers. The owner's answer is an `agent.confirm` signature and grants
     /// nothing. Default: `feature.disabled`.
@@ -164,16 +166,21 @@ pub struct ConfirmStatus {
 pub struct NoGroup;
 
 impl GroupPort for NoGroup {
-    fn agents(&self) -> Vec<AgentEntry> {
+    fn agents(&self, _: &Binding) -> Vec<AgentEntry> {
         Vec::new()
     }
-    fn projects(&self) -> Vec<String> {
+    fn projects(&self, _: &Binding) -> Vec<String> {
         Vec::new()
     }
     fn post<'a>(&'a self, _: AgentPost<'a>) -> PortFuture<'a, Result<String, &'static str>> {
         Box::pin(std::future::ready(Err("feature.disabled")))
     }
-    fn messages(&self, _: u64, _: usize) -> PortFuture<'_, Result<MessagePage, &'static str>> {
+    fn messages<'a>(
+        &'a self,
+        _: &'a Binding,
+        _: u64,
+        _: usize,
+    ) -> PortFuture<'a, Result<MessagePage, &'static str>> {
         Box::pin(std::future::ready(Err("feature.disabled")))
     }
 }
@@ -670,7 +677,7 @@ impl Inner {
             .clamp(1, MAX_MESSAGES_LIMIT);
         let page = match self
             .group
-            .messages(a.after_seq.unwrap_or(0), limit as usize)
+            .messages(&caller, a.after_seq.unwrap_or(0), limit as usize)
             .await
         {
             Ok(p) => p,
@@ -714,6 +721,11 @@ impl Inner {
         if let Some(r) = self.admit(Tool::DelegateTask, &caller) {
             return r;
         }
+        // Delegation stays in the caller's chat room: the project is the caller's own (its
+        // room's folder name, owner decision 2026-12-10).
+        if a.project != caller.project_id {
+            return refuse("delegation.denied");
+        }
         // Every delegated task may write (`mode` is ignored: no read-only mode since
         // 2026-12-10). The owner signs its whole instruction, never a cut prefix and a hash.
         if a.instruction.len() > bridge_rooms::tasks::DELEGATION_TEXT_INSTRUCTION_BYTES {
@@ -736,6 +748,11 @@ impl Inner {
         if let Some(r) = self.admit(Tool::AskAgent, &caller) {
             return r;
         }
+        // Delegation stays in the caller's chat room: the project is the caller's own (its
+        // room's folder name, owner decision 2026-12-10).
+        if a.project != caller.project_id {
+            return refuse("delegation.denied");
+        }
         let spec = TaskSpec {
             origin: Origin::Delegation,
             caller: Caller::Run(RunIdentity::from_binding(&caller)),
@@ -754,6 +771,11 @@ impl Inner {
     async fn do_review(&self, caller: Arc<Binding>, a: RequestReviewArgs) -> ToolOutcome {
         if let Some(r) = self.admit(Tool::RequestReview, &caller) {
             return r;
+        }
+        // Delegation stays in the caller's chat room: the project is the caller's own (its
+        // room's folder name, owner decision 2026-12-10).
+        if a.project != caller.project_id {
+            return refuse("delegation.denied");
         }
         let spec = TaskSpec {
             origin: Origin::Review,
@@ -861,7 +883,7 @@ impl Inner {
         }
         let agents: Vec<Value> = self
             .group
-            .agents()
+            .agents(caller)
             .into_iter()
             .take(MAX_LIST_ITEMS)
             .map(|a| json!({"handle": a.handle, "name": a.name, "state": a.state}))
@@ -875,7 +897,7 @@ impl Inner {
         }
         let projects: Vec<String> = self
             .group
-            .projects()
+            .projects(caller)
             .into_iter()
             .take(MAX_LIST_ITEMS)
             .collect();

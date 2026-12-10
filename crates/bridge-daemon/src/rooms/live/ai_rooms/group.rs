@@ -29,6 +29,7 @@ use bridge_rooms::talk::{ParticipantView, parse_routing, resolve_routing};
 use bridge_rooms::wire;
 use bridge_security::registry::{DeviceRecord, perm};
 use bridge_storage::ai_group::{AiSettings, MAX_ICON_BYTES, MAX_PARTICIPANTS, ParticipantRecord};
+use bridge_storage::rooms::ChatFolderRecord;
 use bridge_storage::{AuditEvent, AuditNote};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -41,10 +42,10 @@ use crate::rooms::live::{Live, change_code, error, new_id};
 use crate::rooms::talk::order::{FolderOrder, Offer, Waiting};
 use crate::rooms::talk::state::{LaneTrack, Tick, hint};
 use crate::rooms::talk::{
-    AgentIcon, AgentMeta, AgentRef, GroupCreate, GroupFail, GroupInvite, IconLimit,
-    MAX_EXCERPT_BYTES, MAX_RUNNING_LANES, ParticipantLane, ParticipantLimited, ProjectsList,
-    StoreFail, TalkStore, excerpt, manual_limited, parse_until, project_of, project_ok, route_kind,
-    until_ok,
+    AgentIcon, AgentMeta, AgentRef, FOLDER_MISSING, GroupCreate, GroupFail, GroupInvite,
+    IconLimit, MAX_EXCERPT_BYTES, MAX_RUNNING_LANES, ParticipantLane, ParticipantLimited,
+    ProjectsList, StoreFail, TalkStore, excerpt, manual_limited, parse_until, project_of,
+    project_ok, route_kind, until_ok,
 };
 use crate::rooms::{ChangeDone, ChangeError, ChangeOutcome, ChangeRequest};
 
@@ -87,6 +88,8 @@ fn echo_tail(s: &str) -> String {
 /// overwritten when dropped (best effort, as `message.send`'s).
 pub(crate) struct Delivery {
     device: String,
+    /// The chat room the message was sent to.
+    group_id: String,
     agent_id: String,
     text: String,
     secret: bool,
@@ -133,6 +136,8 @@ struct Target {
 /// A group message between `message.user` and its commit.
 struct Fanout {
     device: String,
+    /// The chat room the message was sent to.
+    group_id: String,
     text: String,
     secret: bool,
     targets: Vec<Target>,
@@ -158,8 +163,6 @@ struct GroupSt {
     /// `participants` was read from the store at least once (before: never prune by it).
     participants_loaded: bool,
     settings: Option<AiSettings>,
-    /// Project names below the root, as last listed.
-    projects: Vec<String>,
     tracks: HashMap<String, LaneTrack>,
     /// Lane → the group message last handed to it (`turn`).
     turns: HashMap<String, String>,
@@ -172,7 +175,8 @@ struct GroupSt {
     lane_msg_order: VecDeque<String>,
     fanouts: HashMap<String, Fanout>,
     order: FolderOrder<Delivery>,
-    /// The last `participant.state` payload sent per key (agent or lane): only changes go out.
+    /// The last `participant.state` payload sent per key (`room/agent/agent-or-lane`): only
+    /// changes go out.
     shown: HashMap<String, Value>,
     /// Lane approval cards not answered yet: request id → (lane, decorated payload). The phone
     /// does not take them from the group's history; they are sent again after a sync.
@@ -240,13 +244,33 @@ struct LaneRec {
     cwd: String,
 }
 
-/// The group as the rooms mutex has it, copied out.
+/// One chat room as the rooms mutex has it, copied out.
 struct View {
     group_id: String,
     name: String,
     creator: String,
+    /// The room's own folder (`None`: a room of an older store, which can't start a lane).
+    folder: Option<ChatFolderRecord>,
     lanes: Vec<LaneRec>,
     agents: HashMap<String, AgentMeta>,
+}
+
+/// Whether a lane's stored folder is the room folder `name` (its last name; the parent is the
+/// root, checked at every start).
+fn lane_in_folder(cwd: &str, name: &str) -> bool {
+    std::path::Path::new(cwd)
+        .file_name()
+        .is_some_and(|n| n == std::ffi::OsStr::new(name))
+}
+
+/// A command's `project`: none, or the room's own folder name (the only project a room has).
+fn project_is_folder(project: Option<&str>, folder: Option<&ChatFolderRecord>) -> bool {
+    project.is_none_or(|p| folder.is_some_and(|f| f.name == p))
+}
+
+/// The `participant.state` cache key of `agent` in `group` (`k`: the agent or its lane).
+fn shown_key(group: &str, agent: &str, k: &str) -> String {
+    format!("{group}/{agent}/{k}")
 }
 
 fn now_secs() -> i64 {
@@ -334,7 +358,12 @@ impl AiLive {
     /// **Tests only**: a fan-out from `device` to `agents` whose commit (or its hand-off) never
     /// came, already past [`FANOUT_TTL`] (the ticker sweeps it). Its id.
     #[cfg(test)]
-    pub(crate) fn group_stale_fanout_for_test(&self, device: &str, agents: &[&str]) -> String {
+    pub(crate) fn group_stale_fanout_for_test(
+        &self,
+        group: &str,
+        device: &str,
+        agents: &[&str],
+    ) -> String {
         let id = "msg-stale-fanout".to_owned();
         let at = mono()
             .checked_sub(FANOUT_TTL + Duration::from_secs(1))
@@ -343,6 +372,7 @@ impl AiLive {
             id.clone(),
             Fanout {
                 device: device.to_owned(),
+                group_id: group.to_owned(),
                 text: "lost".to_owned(),
                 secret: false,
                 targets: agents
@@ -410,39 +440,30 @@ impl AiLive {
         });
     }
 
-    /// Read participants, settings and the project names again.
+    /// Read participants (of every chat room) and the root settings again.
     async fn group_refresh(self: &Arc<Self>) {
         let Some(store) = self.talk() else {
             return;
         };
         let participants = store.participants().await;
         let settings = store.settings().await;
-        let projects = match &settings {
-            Ok(Some(s)) => {
-                let (store, s) = (store.clone(), s.clone());
-                tokio::task::spawn_blocking(move || store.list_projects(&s))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-            }
-            _ => None,
-        };
-        // The rooms' mirror of who may have a lane (`AiLaneCreate`); the rooms mutex is taken
-        // alone, before the group's.
+        // The rooms' mirror of who may have a lane in which room (`AiLaneCreate`); the rooms
+        // mutex is taken alone, before the group's.
         if let Ok(p) = &participants
             && let Some(live) = self.group.live.get().and_then(Weak::upgrade)
             && let Some(mut g) = live.rooms.lock()
         {
-            let group = g.ai_group().map(|e| e.record.room_id.clone());
-            g.set_ai_participants(
-                p.iter()
-                    .filter(|x| Some(&x.group_id) == group.as_ref())
-                    .map(|x| x.profile_id.clone())
-                    .collect(),
-            );
+            let pairs = p
+                .iter()
+                .filter(|x| g.ai_group(&x.group_id).is_some())
+                .map(|x| (x.group_id.clone(), x.profile_id.clone()))
+                .collect();
+            g.set_ai_participants(pairs);
         }
-        // Agents that were enabled participants before this read and are not any more (removed
-        // or turned off on the PC, or by another path that only changed the store).
+        // Agents that were enabled participants of some room before this read and are now an
+        // enabled participant of none (removed or turned off on the PC, or by another path that
+        // only changed the store). One that is still enabled in another room keeps its tokens:
+        // its lanes in the room it left end (`prune_lanes`), and their tokens with them.
         let left: Vec<String> = {
             let mut st = self.group.st();
             let mut left = Vec::new();
@@ -453,14 +474,13 @@ impl AiLive {
                         .iter()
                         .filter(|old| old.enabled)
                         .filter(|old| {
-                            !p.iter().any(|n| {
-                                n.enabled
-                                    && n.group_id == old.group_id
-                                    && n.profile_id == old.profile_id
-                            })
+                            !p.iter()
+                                .any(|n| n.enabled && n.profile_id == old.profile_id)
                         })
                         .map(|old| old.profile_id.clone())
                         .collect();
+                    left.sort();
+                    left.dedup();
                 }
                 st.participants = p;
                 st.participants_loaded = true;
@@ -468,7 +488,6 @@ impl AiLive {
             if let Ok(s) = settings {
                 st.settings = s;
             }
-            st.projects = projects.map(|p| p.names).unwrap_or_default();
             left
         };
         for agent in &left {
@@ -510,40 +529,49 @@ impl AiLive {
             }
             st.participants.clone()
         };
-        let (gone, off): (Vec<(String, String)>, Vec<String>) = {
+        let (gone, off): (Vec<(String, String, String)>, Vec<String>) = {
             let Some(g) = live.rooms.lock() else {
                 return;
             };
-            let Some(group) = g.ai_group().map(|e| e.record.room_id.clone()) else {
-                return;
+            let disabled = |p: &str| {
+                g.exec().registry().get(p).is_none_or(|v| {
+                    *v.state() == bridge_rooms::exec_profile::ExecProfileState::Disabled
+                })
             };
-            // Participants turned off, or whose profile is disabled or gone: no MCP token of
-            // theirs may work (a disabled profile shows in the registry at once).
-            let off: Vec<String> = participants
+            // Agents whose profile is disabled or gone, or that are an enabled participant of no
+            // room: no MCP token of theirs may work (a disabled profile shows in the registry at
+            // once).
+            let mut off: Vec<String> = participants
                 .iter()
-                .filter(|x| x.group_id == group)
                 .filter(|x| {
-                    !x.enabled
-                        || g.exec().registry().get(&x.profile_id).is_none_or(|v| {
-                            *v.state() == bridge_rooms::exec_profile::ExecProfileState::Disabled
+                    disabled(&x.profile_id)
+                        || !participants.iter().any(|y| {
+                            y.enabled
+                                && y.profile_id == x.profile_id
+                                && g.ai_group(&y.group_id).is_some()
                         })
                 })
                 .map(|x| x.profile_id.clone())
                 .collect();
+            off.sort();
+            off.dedup();
             let gone = g
                 .lanes()
                 .filter(|e| {
                     let p = &e.record.profile_id;
-                    let member = e.record.group_id.as_deref() == Some(group.as_str())
-                        && participants
-                            .iter()
-                            .any(|x| x.group_id == group && &x.profile_id == p);
-                    let disabled = g.exec().registry().get(p).is_none_or(|v| {
-                        *v.state() == bridge_rooms::exec_profile::ExecProfileState::Disabled
-                    });
-                    !member || disabled
+                    let group = e.record.group_id.as_deref().unwrap_or_default();
+                    let member = participants
+                        .iter()
+                        .any(|x| x.group_id == group && &x.profile_id == p);
+                    !member || disabled(p)
                 })
-                .map(|e| (e.record.room_id.clone(), e.record.profile_id.clone()))
+                .map(|e| {
+                    (
+                        e.record.room_id.clone(),
+                        e.record.group_id.clone().unwrap_or_default(),
+                        e.record.profile_id.clone(),
+                    )
+                })
                 .collect();
             (gone, off)
         };
@@ -553,10 +581,10 @@ impl AiLive {
         if gone.is_empty() {
             return;
         }
-        for (lane, _) in &gone {
+        for (lane, _, _) in &gone {
             self.stop_for_delete(lane);
         }
-        let ids: Vec<String> = gone.iter().map(|(l, _)| l.clone()).collect();
+        let ids: Vec<String> = gone.iter().map(|(l, _, _)| l.clone()).collect();
         if let Some(mut g) = live.rooms.lock() {
             g.forget_lanes(&ids);
         }
@@ -565,43 +593,59 @@ impl AiLive {
             "AI group lanes of a removed participant or a disabled profile left memory"
         );
         self.reconcile(live);
-        let agents: std::collections::BTreeSet<String> = gone.into_iter().map(|(_, a)| a).collect();
-        for a in agents {
-            self.emit_agent(live, &a);
+        let agents: std::collections::BTreeSet<(String, String)> =
+            gone.into_iter().map(|(_, g, a)| (g, a)).collect();
+        for (g, a) in agents {
+            self.emit_agent(live, &g, &a);
         }
     }
 
+    /// Whether `room` is one of the chat rooms.
     pub(super) fn is_group_room(&self, live: &Live, room: &str) -> bool {
         live.rooms
             .lock()
-            .is_some_and(|g| g.ai_group().is_some_and(|e| e.record.room_id == room))
+            .is_some_and(|g| g.ai_group(room).is_some())
     }
 
     pub(super) fn is_lane_room(&self, live: &Live, room: &str) -> bool {
         live.rooms.lock().is_some_and(|g| g.is_lane(room))
     }
 
-    /// The group's ACL, read now.
-    pub(super) fn group_allows(&self, live: &Live, device: &str, p: RoomPermission) -> bool {
+    /// The chat room `group`'s ACL, read now (`false` for a room that is not one).
+    pub(super) fn group_allows(
+        &self,
+        live: &Live,
+        group: &str,
+        device: &str,
+        p: RoomPermission,
+    ) -> bool {
         live.rooms
             .lock()
-            .is_some_and(|g| g.ai_group().is_some_and(|e| e.acl.allows(device, p)))
+            .is_some_and(|g| g.ai_group(group).is_some_and(|e| e.acl.allows(device, p)))
     }
 
-    fn view(&self, live: &Live) -> Option<View> {
+    /// Every chat room's id.
+    fn group_ids(live: &Live) -> Vec<String> {
+        live.rooms
+            .lock()
+            .map(|g| g.ai_groups().map(|e| e.record.room_id.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn view(&self, live: &Live, group: &str) -> Option<View> {
         let ids: Vec<String> = self
             .group
             .st()
             .participants
             .iter()
+            .filter(|p| p.group_id == group)
             .map(|p| p.profile_id.clone())
             .collect();
         let g = live.rooms.lock()?;
-        let e = g.ai_group()?;
+        let e = g.ai_group(group)?;
         let group_id = e.record.room_id.clone();
         let lanes = g
-            .lanes()
-            .filter(|l| l.record.group_id.as_deref() == Some(group_id.as_str()))
+            .lanes_of(&group_id)
             .map(|l| LaneRec {
                 id: l.record.room_id.clone(),
                 agent: l.record.profile_id.clone(),
@@ -621,6 +665,7 @@ impl AiLive {
             group_id,
             name: e.record.name.clone(),
             creator: e.creator().to_owned(),
+            folder: e.record.folder.clone(),
             lanes,
             agents,
         })
@@ -652,12 +697,6 @@ impl AiLive {
         };
         let member = Some(member);
         let meta = v.agents.get(agent);
-        let root = self
-            .group
-            .st()
-            .settings
-            .as_ref()
-            .map(|s| s.root_canonical.clone());
         let base = |state: &str| {
             let mut p = json!({
                 "v": wire::EVENT_VERSION,
@@ -735,10 +774,11 @@ impl AiLive {
                 _ => base("offline"),
             };
             p["laneId"] = json!(l.id);
-            if let Some(r) = &root
-                && let Some(project) = project_of(&l.cwd, r)
+            // The room's folder name (every lane of a room runs in it).
+            if let Some(f) = &v.folder
+                && lane_in_folder(&l.cwd, &f.name)
             {
-                p["project"] = json!(project);
+                p["project"] = json!(f.name);
             }
             out.push((l.id.clone(), p));
         }
@@ -754,9 +794,10 @@ impl AiLive {
             .collect()
     }
 
-    /// Send `agent`'s `participant.state`s that changed to the group's viewers.
-    fn emit_agent(&self, live: &Arc<Live>, agent: &str) {
-        let Some(v) = self.view(live) else {
+    /// Send `agent`'s `participant.state`s in the chat room `group` that changed to the room's
+    /// viewers.
+    fn emit_agent(&self, live: &Arc<Live>, group: &str, agent: &str) {
+        let Some(v) = self.view(live, group) else {
             return;
         };
         let changed: Vec<Value> = {
@@ -768,7 +809,7 @@ impl AiLive {
                     // `since` alone does not make a change.
                     let mut cmp = p.clone();
                     cmp["since"] = Value::Null;
-                    let key = format!("{agent}/{k}");
+                    let key = shown_key(group, agent, k);
                     let same = st.shown.get(&key) == Some(&cmp);
                     st.shown.insert(key, cmp);
                     !same
@@ -789,46 +830,57 @@ impl AiLive {
     }
 
     fn emit_lane(&self, live: &Arc<Live>, lane: &str) {
-        let agent = live
-            .rooms
-            .lock()
-            .and_then(|g| g.ai_rooms.get(lane).map(|e| e.record.profile_id.clone()));
-        if let Some(a) = agent {
-            self.emit_agent(live, &a);
+        let who = live.rooms.lock().and_then(|g| {
+            let e = g.ai_rooms.get(lane)?;
+            Some((e.record.group_id.clone()?, e.record.profile_id.clone()))
+        });
+        if let Some((g, a)) = who {
+            self.emit_agent(live, &g, &a);
         }
     }
 
-    /// The group's entry for `room.list` / its state in a snapshot (`kind:"ai_group"`).
-    pub(super) fn group_state(&self, live: &Live, device: &str) -> Option<Value> {
-        let v = self.view(live)?;
-        let allowed = live.rooms.lock().is_some_and(|g| {
-            g.ai_group()
-                .is_some_and(|e| e.acl.allows(device, RoomPermission::View))
-        });
-        if !allowed {
+    /// A chat room's entry for `room.list` / its state in a snapshot (`kind:"ai_group"`).
+    pub(super) fn group_state(&self, live: &Live, group: &str, device: &str) -> Option<Value> {
+        if !self.group_allows(live, group, device, RoomPermission::View) {
             return None;
         }
-        // PROTOCOL §12.1: `{v, roomId, kind:"ai_group", name, emergency?, historyUnavailable?}`.
-        // The participants come as `participant.state` events ([`Self::states_for`]).
+        let v = self.view(live, group)?;
+        // PROTOCOL §12.1: `{v, roomId, kind:"ai_group", name, folder?, emergency?,
+        // historyUnavailable?}`. `folder`: the room folder's name only (never a path); absent for
+        // a room of an older store, which can't start an agent. The participants come as
+        // `participant.state` events ([`Self::states_for`]).
         let blocked = self.seq_state_blocked(&v.group_id);
-        Some(json!({
+        let mut p = json!({
             "v": wire::EVENT_VERSION,
             "roomId": v.group_id,
             "kind": "ai_group",
             "name": v.name,
             "emergency": self.rooms.emergency(),
             "historyUnavailable": blocked,
-        }))
+        });
+        if let Some(f) = &v.folder {
+            p["folder"] = json!(f.name);
+        }
+        Some(p)
     }
 
-    /// `room.list`'s group entry. The participants' `participant.state`s follow it to the
-    /// device (a moment later, so the list is there first).
-    pub(super) fn group_list_entry(&self, live: &Live, device: &str) -> Option<Value> {
+    /// `room.list`'s chat room entries (each room `device` may view). The participants'
+    /// `participant.state`s follow them to the device (a moment later, so the list is there
+    /// first).
+    pub(super) fn group_list_entry(&self, live: &Live, device: &str) -> Vec<Value> {
         if !self.group_wired() || !live.backend.device_has(device, perm::ROOM_READ) {
-            return None;
+            return Vec::new();
         }
-        let entry = self.group_state(live, device)?;
-        let weak = self.group.live.get()?.clone();
+        let entries: Vec<Value> = Self::group_ids(live)
+            .iter()
+            .filter_map(|g| self.group_state(live, g, device))
+            .collect();
+        if entries.is_empty() {
+            return entries;
+        }
+        let Some(weak) = self.group.live.get().cloned() else {
+            return entries;
+        };
         let device = device.to_owned();
         self.runtime.spawn(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -840,24 +892,30 @@ impl AiLive {
                 }
             }
         });
-        Some(entry)
+        entries
     }
 
-    /// Every participant's `participant.state` for `device` (after the room list, after a
-    /// replay): none without the group's `view`.
+    /// Every participant's `participant.state` of every chat room `device` may view (after the
+    /// room list, after a replay).
     pub(super) fn states_for(&self, live: &Live, device: &str) -> Vec<ServerEvent> {
-        if !self.group_allows(live, device, RoomPermission::View)
-            || !live.backend.device_has(device, perm::ROOM_READ)
-        {
+        if !live.backend.device_has(device, perm::ROOM_READ) {
             return Vec::new();
         }
-        let Some(v) = self.view(live) else {
-            return Vec::new();
-        };
-        self.all_states(&v)
-            .into_iter()
-            .map(|p| ai_event("participant.state", &v.group_id, None, p))
-            .collect()
+        let mut out = Vec::new();
+        for g in Self::group_ids(live) {
+            if !self.group_allows(live, &g, device, RoomPermission::View) {
+                continue;
+            }
+            let Some(v) = self.view(live, &g) else {
+                continue;
+            };
+            out.extend(
+                self.all_states(&v)
+                    .into_iter()
+                    .map(|p| ai_event("participant.state", &v.group_id, None, p)),
+            );
+        }
+        out
     }
 
     /// A lane event about a prompt (`seq::prepare`, after decoration): a detected card is kept
@@ -883,9 +941,7 @@ impl AiLive {
     /// phone does not restore lane cards from history (PROTOCOL §12.3). None without the
     /// group's `view`. The phone keeps one card per `requestId`.
     pub(super) fn cards_for(&self, live: &Live, device: &str) -> Vec<ServerEvent> {
-        if !self.group_allows(live, device, RoomPermission::View)
-            || !live.backend.device_has(device, perm::ROOM_READ)
-        {
+        if !live.backend.device_has(device, perm::ROOM_READ) {
             return Vec::new();
         }
         let cards: Vec<(String, String, Value)> = self
@@ -898,7 +954,12 @@ impl AiLive {
         cards
             .into_iter()
             .filter(|(id, lane, _)| {
-                self.is_lane_room(live, lane)
+                // Only cards of the rooms `device` may view (each lane's own room).
+                let group = live
+                    .rooms
+                    .lock()
+                    .and_then(|g| g.group_of_lane(lane).map(|e| e.record.room_id.clone()));
+                group.is_some_and(|g| self.group_allows(live, &g, device, RoomPermission::View))
                     && self
                         .approvals
                         .get(id)
@@ -912,21 +973,20 @@ impl AiLive {
 
     /// What `seq::prepare` adds to a lane's events.
     pub(super) fn lane_tag(&self, live: &Live, room: &str) -> Option<LaneTag> {
-        let (group_id, agent_id, cwd) = {
+        let (group_id, agent_id, project) = {
             let g = live.rooms.lock()?;
             let e = g.ai_rooms.get(room)?;
             let gid = e.record.group_id.clone()?;
-            (
-                gid,
-                e.record.profile_id.clone(),
-                e.record.cwd_canonical.clone().unwrap_or_default(),
-            )
+            let cwd = e.record.cwd_canonical.clone().unwrap_or_default();
+            // The room's folder name, for a lane that runs in it.
+            let project = g
+                .ai_group(&gid)
+                .and_then(|r| r.record.folder.as_ref())
+                .filter(|f| lane_in_folder(&cwd, &f.name))
+                .map(|f| f.name.clone());
+            (gid, e.record.profile_id.clone(), project)
         };
         let st = self.group.st();
-        let project = st
-            .settings
-            .as_ref()
-            .and_then(|s| project_of(&cwd, &s.root_canonical));
         Some(LaneTag {
             group_id,
             agent_id,
@@ -991,16 +1051,16 @@ impl AiLive {
             | AiEvent::SessionEnded { room_id, .. } => room_id.clone(),
             _ => return,
         };
-        let Some((agent, kind)) = live.rooms.lock().and_then(|g| {
+        let Some((group, agent, kind)) = live.rooms.lock().and_then(|g| {
             let e = g.ai_rooms.get(&room)?;
-            e.record.group_id.as_ref()?;
+            let group = e.record.group_id.clone()?;
             let kind = g
                 .exec
                 .registry()
                 .get(&e.record.profile_id)
                 .map(|v| v.agent().adapter_kind.clone())
                 .unwrap_or_default();
-            Some((e.record.profile_id.clone(), kind))
+            Some((group, e.record.profile_id.clone(), kind))
         }) else {
             return;
         };
@@ -1091,7 +1151,7 @@ impl AiLive {
             self.deliver(live, w);
         }
         if emit {
-            self.emit_agent(live, &agent);
+            self.emit_agent(live, &group, &agent);
         }
     }
 
@@ -1108,6 +1168,7 @@ impl AiLive {
         for w in failed {
             self.fail_delivery(
                 live,
+                &w.item.group_id,
                 &w.group_message_id,
                 &w.item.agent_id,
                 GroupFail::NotRunning,
@@ -1146,12 +1207,14 @@ impl AiLive {
             st.order.clear_waiting()
         };
         for w in waiting {
-            self.fail_delivery(live, &w.group_message_id, &w.item.agent_id, reason);
+            self.fail_delivery(live, &w.item.group_id, &w.group_message_id, &w.item.agent_id, reason);
         }
     }
 
-    /// The group's history stopped recording (`seq::lock_room`): see [`Self::group_scrub`].
-    pub(super) fn group_history_locked(&self, live: &Arc<Live>) {
+    /// The history of the chat room `_room` stopped recording (`seq::lock_room`): see
+    /// [`Self::group_scrub`]. The in-memory state is shared by every chat room, so all of them
+    /// are scrubbed (fail closed: one history store backs them all).
+    pub(super) fn group_history_locked(&self, live: &Arc<Live>, _room: &str) {
         if self.group_wired() {
             self.group_scrub(live, GroupFail::HistoryUnavailable);
         }
@@ -1181,7 +1244,7 @@ impl AiLive {
             wipe(&mut f.text);
             let reason = f.void.unwrap_or(GroupFail::HistoryUnavailable);
             for t in std::mem::take(&mut f.targets) {
-                self.fail_delivery(live, &gmid, &t.agent_id, reason);
+                self.fail_delivery(live, &f.group_id, &gmid, &t.agent_id, reason);
             }
         }
     }
@@ -1224,7 +1287,7 @@ impl AiLive {
             self.emit_lane(live, &lane);
         }
         // Manual limits that ran out show again (only changes go out).
-        let agents: Vec<String> = {
+        let agents: Vec<(String, String)> = {
             let now = now_secs();
             self.group
                 .st()
@@ -1234,11 +1297,11 @@ impl AiLive {
                     p.manual_limited
                         .is_some_and(|m| m.until.is_some_and(|u| u <= now))
                 })
-                .map(|p| p.profile_id.clone())
+                .map(|p| (p.group_id.clone(), p.profile_id.clone()))
                 .collect()
         };
-        for a in agents {
-            self.emit_agent(live, &a);
+        for (g, a) in agents {
+            self.emit_agent(live, &g, &a);
         }
     }
 
@@ -1256,6 +1319,7 @@ impl AiLive {
         for w in waiting {
             self.fail_delivery(
                 live,
+                &w.item.group_id,
                 &w.group_message_id,
                 &w.item.agent_id,
                 GroupFail::RootChanged,
@@ -1269,10 +1333,12 @@ impl AiLive {
         n
     }
 
-    /// After a root change (B15): lanes whose folder is neither the new root nor a project
-    /// directly below it can never run again; they are deleted (record and history, as the
-    /// PC deletes a room), so they do not use up the stored-lane limit. Their agents stay
-    /// participants. Lanes in the same folders stay (`offline`, started again by hand).
+    /// After a root change (B15): lanes (of every chat room) whose folder is not directly below
+    /// the new root can never run again; they are deleted (record and history, as the PC
+    /// deletes a room), so they do not use up the stored-lane limit. Their agents stay
+    /// participants. Lanes in the same folders stay (`offline`, started again by hand). A room
+    /// whose folder is not below the new root as the same object stays, and its starts are
+    /// `ai.folder_missing` (the folder is never made again by itself).
     async fn drop_stale_lanes(self: &Arc<Self>, live: &Arc<Live>) {
         let root = self
             .group
@@ -1280,23 +1346,26 @@ impl AiLive {
             .settings
             .as_ref()
             .map(|s| s.root_canonical.clone());
-        let Some(v) = self.view(live) else {
-            return;
-        };
-        let stale: Vec<LaneRec> = v
-            .lanes
-            .iter()
-            .filter(|l| match &root {
-                None => true,
-                Some(r) => l.cwd != *r && project_of(&l.cwd, r).is_none(),
-            })
-            .cloned()
-            .collect();
+        let mut stale: Vec<(String, LaneRec)> = Vec::new();
+        for g in Self::group_ids(live) {
+            let Some(v) = self.view(live, &g) else {
+                continue;
+            };
+            stale.extend(
+                v.lanes
+                    .iter()
+                    .filter(|l| match &root {
+                        None => true,
+                        Some(r) => project_of(&l.cwd, r).is_none(),
+                    })
+                    .map(|l| (g.clone(), l.clone())),
+            );
+        }
         if stale.is_empty() {
             return;
         }
         let _one = self.group.starts.lock().await;
-        for l in &stale {
+        for (_, l) in &stale {
             self.stop_for_delete(&l.id);
             let request = ChangeRequest::RoomDelete {
                 device_id: None,
@@ -1315,13 +1384,13 @@ impl AiLive {
         self.group
             .st()
             .shown
-            .retain(|k, _| !stale.iter().any(|l| k.ends_with(&format!("/{}", l.id))));
-        for a in stale
+            .retain(|k, _| !stale.iter().any(|(_, l)| k.ends_with(&format!("/{}", l.id))));
+        for (g, a) in stale
             .iter()
-            .map(|l| l.agent.clone())
+            .map(|(g, l)| (g.clone(), l.agent.clone()))
             .collect::<std::collections::BTreeSet<_>>()
         {
-            self.emit_agent(live, &a);
+            self.emit_agent(live, &g, &a);
         }
     }
 
@@ -1363,7 +1432,7 @@ impl AiLive {
         if !self.group_wired() {
             return error(RoomError::NotImplemented.code(), c);
         }
-        if !self.group_allows(live, device, RoomPermission::Exec) {
+        if !self.group_allows(live, room, device, RoomPermission::Exec) {
             return error(RoomError::PermDenied.code(), c);
         }
         if self.rooms.emergency() {
@@ -1402,7 +1471,7 @@ impl AiLive {
             s: std::mem::take(&mut parsed.body),
             secret: m.secret,
         };
-        let Some(v) = self.view(live) else {
+        let Some(v) = self.view(live, room) else {
             return error(RoomError::PermDenied.code(), c);
         };
         // Fail closed (B9): while a group event is not recorded, nothing more is taken.
@@ -1424,34 +1493,23 @@ impl AiLive {
                 })
             })
             .collect();
-        let projects = self.group.st().projects.clone();
-        let routing = match resolve_routing(&parsed.tokens, &views, &projects) {
+        // No `#project` any more (owner decision 2026-12-10: a room is its own folder): with no
+        // project to choose, a leading `#x` is a route error (`project_not_allowed`).
+        let routing = match resolve_routing(&parsed.tokens, &views, &[]) {
             Ok(r) => r,
             Err(e) => return route_error(&e),
         };
         if body.s.trim().is_empty() {
             return route_error(&bridge_rooms::talk::RouteError::EmptyBody);
         }
-        let root = self
-            .group
-            .st()
-            .settings
-            .as_ref()
-            .map(|s| s.root_canonical.clone());
-        // Each target's running lane in the routed folder (root or the project). A message
-        // never starts one: no lane is that agent's `not_running` (SEC-TALK-03).
+        // Each target's running lane in this room (all of them run in the room's folder). A
+        // message never starts one: no lane is that agent's `not_running` (SEC-TALK-03).
         let targets: Vec<Target> = routing
             .targets
             .iter()
             .map(|t| {
                 let lane = v.lanes.iter().find(|l| {
                     l.agent == t.agent_id
-                        && root.as_deref().is_some_and(|r| {
-                            project_of(&l.cwd, r) == routing.project && {
-                                // The root itself, or the named project directly below it.
-                                routing.project.is_some() || l.cwd == r
-                            }
-                        })
                         && self
                             .rooms
                             .get(&l.id)
@@ -1484,7 +1542,6 @@ impl AiLive {
             "clientRequestId": crid,
             "routing": {"targets": agent_ids, "tokens": tokens},
         });
-        // The project is in `tokens` (`#name`); §12.3 has no other field for it.
         if m.secret {
             p["redacted"] = json!(true);
         } else {
@@ -1499,6 +1556,7 @@ impl AiLive {
                 gmid.clone(),
                 Fanout {
                     device: device.to_owned(),
+                    group_id: v.group_id.clone(),
                     text: body.s.clone(),
                     secret: m.secret,
                     targets,
@@ -1534,7 +1592,7 @@ impl AiLive {
         // Voided by the emergency lock or a history lock before the commit: nothing goes.
         if let Some(reason) = f.void {
             for t in targets {
-                self.fail_delivery(live, gmid, &t.agent_id, reason);
+                self.fail_delivery(live, &f.group_id, gmid, &t.agent_id, reason);
             }
             return;
         }
@@ -1542,11 +1600,12 @@ impl AiLive {
         let mut waiting_lanes = Vec::new();
         for t in targets {
             let Some((lane, cwd)) = t.lane else {
-                self.fail_delivery(live, gmid, &t.agent_id, t.fail);
+                self.fail_delivery(live, &f.group_id, gmid, &t.agent_id, t.fail);
                 continue;
             };
             let d = Delivery {
                 device: f.device.clone(),
+                group_id: f.group_id.clone(),
                 agent_id: t.agent_id.clone(),
                 text: f.text.clone(),
                 secret: f.secret,
@@ -1562,11 +1621,11 @@ impl AiLive {
             match offered {
                 Offer::Go(w) => self.deliver(live, w),
                 Offer::Waits => waiting_lanes.push(t.agent_id),
-                Offer::Full(w) => self.fail_delivery(live, gmid, &w.item.agent_id, GroupFail::Busy),
+                Offer::Full(w) => self.fail_delivery(live, &f.group_id, gmid, &w.item.agent_id, GroupFail::Busy),
             }
         }
         for a in waiting_lanes {
-            self.emit_agent(live, &a);
+            self.emit_agent(live, &f.group_id, &a);
         }
     }
 
@@ -1587,7 +1646,7 @@ impl AiLive {
             item,
         } = w;
         let fail = |reason: GroupFail| {
-            self.fail_delivery(live, &gmid, &item.agent_id, reason);
+            self.fail_delivery(live, &item.group_id, &gmid, &item.agent_id, reason);
             let next = self.group.st().order.release(&lane, mono());
             for n in next {
                 self.deliver(live, n);
@@ -1596,7 +1655,8 @@ impl AiLive {
         // Read again now (a folder wait can be minutes): the sender may have been revoked or
         // lost the right to message the group, the agent may be out (B6); the group's history
         // may have stopped recording (B9). Nothing is written to the lane then.
-        if let Some(why) = self.delivery_refused(live, &item.device, &item.agent_id) {
+        if let Some(why) = self.delivery_refused(live, &item.group_id, &item.device, &item.agent_id)
+        {
             return fail(why);
         }
         let Some(h) = self.rooms.get(&lane).filter(|h| h.phase() == Phase::Active) else {
@@ -1644,22 +1704,22 @@ impl AiLive {
     /// the device is revoked (`revoked`); it lacks `room.write` or the group's `exec`, or the
     /// agent is no longer an enabled participant (`perm`); the group's history is locked
     /// (`history_unavailable`); the emergency lock (`emergency_locked`).
-    fn delivery_refused(&self, live: &Live, device: &str, agent: &str) -> Option<GroupFail> {
+    fn delivery_refused(
+        &self,
+        live: &Live,
+        group: &str,
+        device: &str,
+        agent: &str,
+    ) -> Option<GroupFail> {
         if !live.backend.device_active(device) {
             return Some(GroupFail::Revoked);
         }
         if self.rooms.emergency() {
             return Some(GroupFail::EmergencyLocked);
         }
-        let Some(group) = live
-            .rooms
-            .lock()
-            .and_then(|g| g.ai_group().map(|e| e.record.room_id.clone()))
-        else {
-            return Some(GroupFail::Perm);
-        };
+        // The room is gone (deleted meanwhile): its ACL is gone with it.
         if !live.backend.device_has(device, perm::ROOM_WRITE)
-            || !self.group_allows(live, device, RoomPermission::Exec)
+            || !self.group_allows(live, group, device, RoomPermission::Exec)
         {
             return Some(GroupFail::Perm);
         }
@@ -1672,19 +1732,27 @@ impl AiLive {
         if !member_ok {
             return Some(GroupFail::Perm);
         }
-        if self.seq_state_blocked(&group) {
+        if self.seq_state_blocked(group) {
             return Some(GroupFail::HistoryUnavailable);
         }
         None
     }
 
-    /// `message.delivery{failed}` of one agent, stored under the group.
-    fn fail_delivery(&self, live: &Arc<Live>, gmid: &str, agent: &str, reason: GroupFail) {
+    /// `message.delivery{failed}` of one agent, stored under its chat room `group` (nothing
+    /// when the room is gone).
+    fn fail_delivery(
+        &self,
+        live: &Arc<Live>,
+        group: &str,
+        gmid: &str,
+        agent: &str,
+        reason: GroupFail,
+    ) {
         let reason = reason.as_str();
         let Some(gid) = live
             .rooms
             .lock()
-            .and_then(|g| g.ai_group().map(|e| e.record.room_id.clone()))
+            .and_then(|g| g.ai_group(group).map(|e| e.record.room_id.clone()))
         else {
             return;
         };
@@ -1747,11 +1815,10 @@ impl AiLive {
             return refuse(RoomError::PermDenied.code());
         }
         if frame.kind != "group.create" {
-            // Every other command names the group; it must be this Bridge's group.
-            match payload_room {
-                Some(r) if self.is_group_room(live, r) => {}
-                _ => return refuse(RoomError::PermDenied.code()),
-            }
+            // Every other command names a chat room; the device's rights are that room's.
+            let Some(room) = payload_room.filter(|r| self.is_group_room(live, r)) else {
+                return refuse(RoomError::PermDenied.code());
+            };
             let acl = match frame.kind.as_str() {
                 "ai.projects.list" | "agent.icon" | "task.get" | "schedule.list" => {
                     RoomPermission::View
@@ -1759,7 +1826,7 @@ impl AiLive {
                 "participant.start" | "participant.stop" => RoomPermission::Connect,
                 _ => RoomPermission::Exec,
             };
-            if !self.group_allows(live, &device, acl) {
+            if !self.group_allows(live, room, &device, acl) {
                 return refuse(RoomError::PermDenied.code());
             }
         }
@@ -1812,7 +1879,7 @@ impl AiLive {
                 Err(_) => invalid(),
             },
             "ai.projects.list" => match serde_json::from_value::<ProjectsList>(p) {
-                Ok(x) => self.projects_list(x, crid).await,
+                Ok(x) => self.projects_list(live, x, crid),
                 Err(_) => invalid(),
             },
             "agent.icon" => match serde_json::from_value::<AgentIcon>(p) {
@@ -1834,9 +1901,10 @@ impl AiLive {
         }
     }
 
-    /// The answer of a command that changed something: the group as `device` sees it.
-    fn group_reply(&self, live: &Live, device: &str, crid: &str) -> ServerEvent {
-        match self.group_state(live, device) {
+    /// The answer of a command that changed something: the chat room `group` as `device` sees
+    /// it.
+    fn group_reply(&self, live: &Live, group: &str, device: &str, crid: &str) -> ServerEvent {
+        match self.group_state(live, group, device) {
             Some(p) => {
                 let room = p["roomId"].as_str().unwrap_or_default().to_owned();
                 ai_event("room.state", &room, Some(crid), p)
@@ -1858,16 +1926,70 @@ impl AiLive {
         {
             return error(RoomError::Invalid.code(), c);
         }
-        if live.rooms.lock().is_some_and(|g| g.ai_group().is_some()) {
-            return error("group.exists", c);
+        if self.rooms.emergency() {
+            return error(AiError::EmergencyLocked.code(), c);
+        }
+        let Some(store) = self.talk() else {
+            return error(RoomError::NotImplemented.code(), c);
+        };
+        // The room's folder is made below the PC's root: none set, no room.
+        let settings = match store.settings().await {
+            Ok(Some(s)) => s,
+            Ok(None) => return error("ai.root_not_set", c),
+            Err(_) => return error("store.unavailable", c),
+        };
+        // The room limits before a folder is made (the change checks them again).
+        let full = live.rooms.lock().is_none_or(|g| {
+            let (all, mine) = g.room_counts(device);
+            all >= crate::rooms::MAX_ROOMS || mine >= crate::rooms::MAX_ROOMS_PER_DEVICE
+        });
+        if full {
+            return error("room.limit", c);
         }
         let Some(room_id) = new_id("group-") else {
             return error(RoomError::Internal.code(), c);
         };
+        // A root change from here on refuses this room (its folder would be below the old one).
+        let epoch = self.group.root_epoch.load(Ordering::SeqCst);
+        let made = {
+            let (store, s) = (store.clone(), settings.clone());
+            tokio::task::spawn_blocking(move || store.create_folder(&s)).await
+        };
+        let folder = match made {
+            Ok(Ok(f)) => f,
+            Ok(Err(code)) if code == "root_changed" || code == "root_forbidden" => {
+                return error("ai.root_changed", c);
+            }
+            Ok(Err(_)) | Err(_) => return error("ai.folder_unavailable", c),
+        };
+        // The folder is empty and ours until the room is stored; any refusal removes it again.
+        let roll_back = |folder: ChatFolderRecord| {
+            let (store, s) = (store.clone(), settings.clone());
+            async move {
+                let removed =
+                    tokio::task::spawn_blocking(move || store.remove_empty_folder(&s, &folder))
+                        .await
+                        .unwrap_or(false);
+                if !removed {
+                    tracing::warn!("a refused chat room's new folder could not be removed");
+                }
+            }
+        };
+        let now_root = store.settings().await;
+        let same_root = matches!(
+            &now_root,
+            Ok(Some(s)) if s.revision == settings.revision
+                && s.root_canonical == settings.root_canonical
+        );
+        if !same_root || self.group.root_epoch.load(Ordering::SeqCst) != epoch {
+            roll_back(folder).await;
+            return error("ai.root_changed", c);
+        }
         let request = ChangeRequest::AiGroupCreate {
             device_id: device.to_owned(),
             room_id: room_id.clone(),
             name: x.name,
+            folder: folder.clone(),
         };
         match live.backend.change(request).await {
             Ok(ChangeDone {
@@ -1875,18 +1997,26 @@ impl AiLive {
                 ..
             }) if id == room_id => {
                 self.stored().insert(id);
-                self.group_reply(live, device, crid)
+                self.group_reply(live, &room_id, device, crid)
             }
+            // Maybe stored: the folder stays (a stored room without its folder would be worse
+            // than an empty folder nobody uses).
+            Err(e @ ChangeError::SaveUnknown(_)) => error(change_code(&e), c),
             Ok(_) => error(RoomError::Internal.code(), c),
-            Err(ChangeError::AlreadyExists) => error("group.exists", c),
-            Err(e) => error(change_code(&e), c),
+            Err(e) => {
+                roll_back(folder).await;
+                match e {
+                    ChangeError::TooMany => error("room.limit", c),
+                    e => error(change_code(&e), c),
+                }
+            }
         }
     }
 
-    /// `manage` on the group: its creator (there is no grant for it yet).
-    fn manages(&self, live: &Live, device: &str) -> bool {
+    /// `manage` on the chat room `group`: its creator (there is no grant for it yet).
+    fn manages(&self, live: &Live, group: &str, device: &str) -> bool {
         live.rooms.lock().is_some_and(|g| {
-            g.ai_group().is_some_and(|e| {
+            g.ai_group(group).is_some_and(|e| {
                 e.creator() == device && e.acl.allows(device, RoomPermission::Exec)
             })
         })
@@ -1900,7 +2030,7 @@ impl AiLive {
         crid: &str,
     ) -> ServerEvent {
         let c = Some(crid);
-        if !self.manages(live, device) {
+        if !self.manages(live, &x.room_id, device) {
             return error(RoomError::PermDenied.code(), c);
         }
         let Some(store) = self.talk() else {
@@ -1925,7 +2055,7 @@ impl AiLive {
         self.group_refresh().await;
         let members = self.members(&x.room_id);
         if members.iter().any(|p| p.profile_id == x.profile_id) {
-            return self.group_reply(live, device, crid);
+            return self.group_reply(live, &x.room_id, device, crid);
         }
         if members.len() >= MAX_PARTICIPANTS {
             return error("group.limit", c);
@@ -1945,8 +2075,8 @@ impl AiLive {
             Err(_) => return error("store.unavailable", c),
         }
         self.group_refresh().await;
-        self.emit_agent(live, &x.profile_id);
-        self.group_reply(live, device, crid)
+        self.emit_agent(live, &x.room_id, &x.profile_id);
+        self.group_reply(live, &x.room_id, device, crid)
     }
 
     async fn group_remove(
@@ -1957,18 +2087,20 @@ impl AiLive {
         crid: &str,
     ) -> ServerEvent {
         let c = Some(crid);
-        if !self.manages(live, device) {
+        if !self.manages(live, &x.room_id, device) {
             return error(RoomError::PermDenied.code(), c);
         }
         let Some(store) = self.talk() else {
             return error(RoomError::NotImplemented.code(), c);
         };
-        // Its lanes end first (PROTOCOL §12.2).
-        if let Some(v) = self.view(live) {
+        // Its lanes in this room end first (PROTOCOL §12.2).
+        let mut lanes = Vec::new();
+        if let Some(v) = self.view(live, &x.room_id) {
             for l in v.lanes.iter().filter(|l| l.agent == x.agent_id) {
                 if let Some(h) = self.rooms.get(&l.id) {
                     let _ = h.stop();
                 }
+                lanes.push(l.id.clone());
             }
         }
         let row = ParticipantRecord::row_id_of(&x.room_id, &x.agent_id);
@@ -1978,14 +2110,21 @@ impl AiLive {
             Err(StoreFail::NotFound) => return error("agent.not_invited", c),
             Err(_) => return error("store.unavailable", c),
         }
-        // Removed: every MCP token of it ends now, reads included.
-        self.revoke_agent_tokens(&x.agent_id);
+        // Removed: every MCP token of its lanes in this room ends now, reads included; every
+        // token of it when it is an enabled participant of no other room.
+        if let Some(cred) = self.rooms.mcp_cred() {
+            cred.revoke_rooms(&lanes);
+        }
         self.group_refresh().await;
-        self.group
-            .st()
-            .shown
-            .retain(|k, _| !k.starts_with(&format!("{}/", x.agent_id)));
-        self.group_reply(live, device, crid)
+        let elsewhere = self.group.st().participants.iter().any(|p| {
+            p.enabled && p.profile_id == x.agent_id && p.group_id != x.room_id
+        });
+        if !elsewhere {
+            self.revoke_agent_tokens(&x.agent_id);
+        }
+        let prefix = format!("{}/{}/", x.room_id, x.agent_id);
+        self.group.st().shown.retain(|k, _| !k.starts_with(&prefix));
+        self.group_reply(live, &x.room_id, device, crid)
     }
 
     /// The participant record of `agent` in the group, if invited.
@@ -2035,45 +2174,38 @@ impl AiLive {
         if !meta.approved {
             return error("profile.reapproval_required", c);
         }
-        if !meta.root_policy {
-            return error("ai.cwd_policy", c);
-        }
         let Some(settings) = self.group.st().settings.clone() else {
             return error("ai.root_not_set", c);
         };
-        // The folder from the PC's saved root, checked now (never from the phone).
-        let project = x.project.clone();
+        let Some(v) = self.view(live, &x.room_id) else {
+            return error(RoomError::PermDenied.code(), c);
+        };
+        // Every lane of a room runs in the room's own folder (owner decision 2026-12-10): no
+        // other project may be named. A room of an older store has none.
+        if !project_is_folder(x.project.as_deref(), v.folder.as_ref()) {
+            return error("ai.project_unknown", c);
+        }
+        let Some(folder) = v.folder.clone() else {
+            return error("ai.folder_missing", c);
+        };
+        // The room's folder below the PC's saved root, checked now (never from the phone).
         let resolved = {
-            let (store, s) = (store.clone(), settings.clone());
-            tokio::task::spawn_blocking(move || store.resolve_lane_cwd(&s, project.as_deref()))
-                .await
+            let (store, s, f) = (store.clone(), settings.clone(), folder.clone());
+            tokio::task::spawn_blocking(move || store.resolve_folder(&s, &f)).await
         };
         // The identity of what was checked goes with the folder: the launcher compares it when
         // it opens the folder right before the spawn (a folder swapped in meanwhile refuses).
         let (cwd, cwd_identity) = match resolved {
             Ok(Ok(r)) => (r.path, r.identity),
-            // The root moved, or is a forbidden place now (`root_forbidden`: the PC owner
-            // must set it again): both are `ai.root_changed` for the phone. A forbidden
-            // project is `ai.project_unknown` (below), like any project that does not pass.
-            Ok(Err(code)) if code == "root_changed" => return error("ai.root_changed", c),
-            Ok(Err(code)) if code == "root_forbidden" && x.project.is_none() => {
-                return error("ai.root_changed", c);
-            }
-            Ok(Err(_)) if x.project.is_some() => return error("ai.project_unknown", c),
+            // Gone, replaced or a link: never made again by itself (the owner deletes the room
+            // or puts the folder back).
+            Ok(Err(code)) if code == FOLDER_MISSING => return error("ai.folder_missing", c),
+            // The root moved, or is a forbidden place now (`root_forbidden`: the PC owner must
+            // set it again): both are `ai.root_changed` for the phone.
             Ok(Err(_)) | Err(_) => return error("ai.root_changed", c),
         };
-        let Some(v) = self.view(live) else {
-            return error(RoomError::PermDenied.code(), c);
-        };
-        let running = v
-            .lanes
-            .iter()
-            .filter(|l| {
-                self.rooms
-                    .get(&l.id)
-                    .is_some_and(|h| h.phase().is_running())
-            })
-            .count();
+        // Running lanes of every room at once (`MAX_RUNNING_LANES` is the Bridge's).
+        let running = self.group_running_lanes(live);
         let existing = v
             .lanes
             .iter()
@@ -2085,8 +2217,8 @@ impl AiLive {
                 .get(&l.id)
                 .is_some_and(|h| h.phase().is_running())
         {
-            self.emit_agent(live, &x.agent_id);
-            return self.group_reply(live, device, crid);
+            self.emit_agent(live, &x.room_id, &x.agent_id);
+            return self.group_reply(live, &x.room_id, device, crid);
         }
         if running >= MAX_RUNNING_LANES {
             return error("room.limit", c);
@@ -2125,26 +2257,24 @@ impl AiLive {
         if !same_root || self.group.root_epoch.load(Ordering::SeqCst) != epoch {
             return error("ai.root_changed", c);
         }
-        // A project lane may get a run token (only when MCP is in effect, listening and the
-        // profile has `mcp:on`: `mcp_cred.rs`); a root lane has no project and never gets one.
-        // Rw is asked for; the issuer gives rw only when the profile and the gates allow it.
+        // Every lane may get a run token (only when MCP is in effect, listening and the profile
+        // has `mcp:on`: `mcp_cred.rs`); its project is the room's folder name, so delegation
+        // stays in the caller's room (`OrchEnv::room_of_project`). Rw is asked for; the issuer
+        // gives rw only when the profile and the gates allow it.
         let launch = LaneLaunch {
             cwd,
             args,
             cwd_identity,
         };
-        let started = match x.project.as_deref() {
-            Some(project) => self.rooms.start_lane_mcp(
-                &lane,
-                device,
-                launch,
-                crate::rooms::ai::mcp_cred::LaneMcpScope {
-                    agent_id: x.agent_id.clone(),
-                    project_id: project.to_owned(),
-                },
-            ),
-            None => self.rooms.start_lane(&lane, device, launch),
-        };
+        let started = self.rooms.start_lane_mcp(
+            &lane,
+            device,
+            launch,
+            crate::rooms::ai::mcp_cred::LaneMcpScope {
+                agent_id: x.agent_id.clone(),
+                project_id: folder.name.clone(),
+            },
+        );
         // A root change that came while it was being started: its sweep may have missed this
         // lane, so it ends here (`session.ended{root_changed}`), never left running.
         if started.is_ok() && self.group.root_epoch.load(Ordering::SeqCst) != epoch {
@@ -2163,8 +2293,8 @@ impl AiLive {
                     done,
                     crid,
                 );
-                self.emit_agent(live, &x.agent_id);
-                self.group_reply(live, device, crid)
+                self.emit_agent(live, &x.room_id, &x.agent_id);
+                self.group_reply(live, &x.room_id, device, crid)
             }
             Err(StartRefused::Room(e)) => Self::ai_error(live, &e, crid),
             Err(StartRefused::Failed(f)) => {
@@ -2229,22 +2359,11 @@ impl AiLive {
         Ok(lane)
     }
 
-    /// The lanes of `agent` (in `project` if named; every one otherwise).
-    fn lanes_of(&self, v: &View, agent: &str, project: Option<&str>) -> Vec<LaneRec> {
-        let root = self
-            .group
-            .st()
-            .settings
-            .as_ref()
-            .map(|s| s.root_canonical.clone());
+    /// The lanes of `agent` in the room `v` (all of them run in the room's folder).
+    fn lanes_of(v: &View, agent: &str) -> Vec<LaneRec> {
         v.lanes
             .iter()
             .filter(|l| l.agent == agent)
-            .filter(|l| match (project, &root) {
-                (None, _) => true,
-                (Some(p), Some(r)) => project_of(&l.cwd, r).as_deref() == Some(p),
-                (Some(_), None) => false,
-            })
             .cloned()
             .collect()
     }
@@ -2256,25 +2375,29 @@ impl AiLive {
         x: ParticipantLane,
         crid: &str,
     ) -> ServerEvent {
-        let Some(v) = self.view(live) else {
+        let Some(v) = self.view(live, &x.room_id) else {
             return error(RoomError::PermDenied.code(), Some(crid));
         };
+        if !project_is_folder(x.project.as_deref(), v.folder.as_ref()) {
+            return error("ai.project_unknown", Some(crid));
+        }
         if self.member(&v.group_id, &x.agent_id).is_none() {
             return error("agent.not_invited", Some(crid));
         }
-        for l in self.lanes_of(&v, &x.agent_id, x.project.as_deref()) {
+        for l in Self::lanes_of(&v, &x.agent_id) {
             if let Some(h) = self.rooms.get(&l.id)
                 && h.phase().is_running()
             {
                 let _ = h.stop();
             }
         }
-        self.emit_agent(live, &x.agent_id);
-        self.group_reply(live, device, crid)
+        self.emit_agent(live, &x.room_id, &x.agent_id);
+        self.group_reply(live, &x.room_id, device, crid)
     }
 
-    /// `message.key {roomId:<group>, agentId, project?, key}`: one key to that agent's running
-    /// lane (the lease as for any input; the group's `exec`, checked by the caller).
+    /// `message.key {roomId:<room>, agentId, project?, key}`: one key to that agent's running
+    /// lane in the room (the lease as for any input; the room's `exec`, checked by the caller).
+    /// `project`, if given, must be the room's folder name.
     pub(super) fn group_key(
         &self,
         live: &Arc<Live>,
@@ -2289,9 +2412,12 @@ impl AiLive {
         if !project_ok(k.project.as_deref()) {
             return error(RoomError::Invalid.code(), c);
         }
-        let Some(v) = self.view(live) else {
+        let Some(v) = self.view(live, &k.room_id) else {
             return error(RoomError::PermDenied.code(), c);
         };
+        if !project_is_folder(k.project.as_deref(), v.folder.as_ref()) {
+            return error("ai.project_unknown", c);
+        }
         if self.member(&v.group_id, agent).is_none() {
             return error("agent.not_invited", c);
         }
@@ -2299,17 +2425,8 @@ impl AiLive {
         if self.seq_state_blocked(&v.group_id) {
             return error("history.unavailable", c);
         }
-        let root = self
-            .group
-            .st()
-            .settings
-            .as_ref()
-            .map(|s| s.root_canonical.clone());
         let lane = v.lanes.iter().find(|l| {
             l.agent == agent
-                && root.as_deref().is_some_and(|r| {
-                    project_of(&l.cwd, r) == k.project && (k.project.is_some() || l.cwd == r)
-                })
                 && self
                     .rooms
                     .get(&l.id)
@@ -2319,7 +2436,7 @@ impl AiLive {
             return error(AiError::IllegalState.code(), c);
         };
         match h.send_key(device, &k.key) {
-            Ok(()) => self.group_reply(live, device, crid),
+            Ok(()) => self.group_reply(live, &k.room_id, device, crid),
             Err(e) => Self::ai_error(live, &e, crid),
         }
     }
@@ -2332,10 +2449,13 @@ impl AiLive {
         x: ParticipantLane,
         crid: &str,
     ) -> ServerEvent {
-        let Some(v) = self.view(live) else {
+        let Some(v) = self.view(live, &x.room_id) else {
             return error(RoomError::PermDenied.code(), Some(crid));
         };
-        let lanes = self.lanes_of(&v, &x.agent_id, x.project.as_deref());
+        if !project_is_folder(x.project.as_deref(), v.folder.as_ref()) {
+            return error("ai.project_unknown", Some(crid));
+        }
+        let lanes = Self::lanes_of(&v, &x.agent_id);
         let mut released = Vec::new();
         {
             let mut st = self.group.st();
@@ -2348,8 +2468,8 @@ impl AiLive {
             self.deliver(live, w);
             self.emit_lane(live, &lane);
         }
-        self.emit_agent(live, &x.agent_id);
-        self.group_reply(live, device, crid)
+        self.emit_agent(live, &x.room_id, &x.agent_id);
+        self.group_reply(live, &x.room_id, device, crid)
     }
 
     async fn participant_limited(
@@ -2391,33 +2511,18 @@ impl AiLive {
             return error("store.unavailable", c);
         }
         self.group_refresh().await;
-        self.emit_agent(live, &x.agent_id);
-        self.group_reply(live, device, crid)
+        self.emit_agent(live, &x.room_id, &x.agent_id);
+        self.group_reply(live, &x.room_id, device, crid)
     }
 
-    async fn projects_list(self: &Arc<Self>, x: ProjectsList, crid: &str) -> ServerEvent {
+    /// `ai.projects.list`: the room's own folder name, its only project (owner decision
+    /// 2026-12-10); empty for a room of an older store.
+    fn projects_list(&self, live: &Live, x: ProjectsList, crid: &str) -> ServerEvent {
         let c = Some(crid);
-        let Some(store) = self.talk() else {
-            return error(RoomError::NotImplemented.code(), c);
+        let Some(v) = self.view(live, &x.room_id) else {
+            return error(RoomError::PermDenied.code(), c);
         };
-        let settings = match store.settings().await {
-            Ok(Some(s)) => s,
-            Ok(None) => return error("ai.root_not_set", c),
-            Err(_) => return error("store.unavailable", c),
-        };
-        let listed = {
-            let (store, s) = (store.clone(), settings.clone());
-            tokio::task::spawn_blocking(move || store.list_projects(&s)).await
-        };
-        let projects = match listed {
-            Ok(Ok(p)) => p,
-            Ok(Err(_)) | Err(_) => return error("ai.root_changed", c),
-        };
-        {
-            let mut st = self.group.st();
-            st.settings = Some(settings);
-            st.projects = projects.names.clone();
-        }
+        let projects: Vec<String> = v.folder.iter().map(|f| f.name.clone()).collect();
         ai_event(
             "ai.projects.list.result",
             &x.room_id,
@@ -2425,8 +2530,8 @@ impl AiLive {
             json!({
                 "v": wire::EVENT_VERSION,
                 "roomId": x.room_id,
-                "projects": projects.names,
-                "truncated": projects.truncated,
+                "projects": projects,
+                "truncated": false,
             }),
         )
     }

@@ -1,6 +1,7 @@
 // 인터랙티브 애니메이션: 토큰·MotionPrefs, 점 입자 반응(Ticker 수명·점 수 상한·복귀), PressScale,
 // 등장·상태 점·제목·화면 전환, 승인 시트(입자 없음, 지연은 애니메이션과 독립).
 import 'dart:convert';
+import 'dart:io' show Directory, File, pid;
 
 import 'package:agettalk/dev/fake_approval_key_store.dart';
 import 'package:agettalk/dev/server_frames.dart';
@@ -29,6 +30,16 @@ Widget _app(Widget child, {MotionPrefs? prefs, bool systemReduce = false}) => Mo
     home: Scaffold(body: child),
   ),
 );
+
+class _MemoryStore implements MotionStore {
+  bool? value;
+
+  @override
+  Future<bool?> load() async => value;
+
+  @override
+  Future<void> save(bool? enabled) async => value = enabled;
+}
 
 Widget _grain() => const Center(child: SizedBox(width: 360, height: 200, child: GrainBackdrop()));
 
@@ -62,7 +73,7 @@ void main() {
       expect(Motion.grainMaxPoints, 1800);
     });
 
-    testWidgets('allowed follows the app switch and the system reduce-motion', (t) async {
+    testWidgets('allowed: the owner choice wins, otherwise follow the system reduce-motion', (t) async {
       final prefs = MotionPrefs();
       bool? seen;
       Widget probe() => Builder(
@@ -79,7 +90,12 @@ void main() {
       prefs.enabled = true;
       await t.pump();
       expect(seen, isTrue);
+      // 주인이 켰으면 시스템 동작 줄이기보다 앞선다.
       await t.pumpWidget(_app(probe(), prefs: prefs, systemReduce: true));
+      expect(seen, isTrue);
+      // 고르지 않았으면(기본) 시스템을 따라 정적.
+      prefs.enabled = null;
+      await t.pump();
       expect(seen, isFalse);
       // 앱 설정 범위 밖(scope 없음)에서는 시스템 설정만 본다.
       await t.pumpWidget(MaterialApp(home: probe()));
@@ -96,6 +112,61 @@ void main() {
       await t.tap(find.byKey(const ValueKey('motion-switch')));
       await t.pump();
       expect(prefs.enabled, isTrue);
+    });
+
+    testWidgets('settings sheet under system reduce-motion: labelled, still clickable, turns on', (t) async {
+      final prefs = MotionPrefs();
+      await t.pumpWidget(_app(const SettingsSheet(), prefs: prefs, systemReduce: true));
+      expect(find.text('움직임 끔(시스템 설정) · 누르면 이 앱에서만 켭니다'), findsOneWidget);
+      expect(t.widget<SwitchListTile>(find.byKey(const ValueKey('motion-switch'))).value, isFalse);
+      await t.tap(find.byKey(const ValueKey('motion-switch')));
+      await t.pump();
+      expect(prefs.enabled, isTrue);
+      expect(t.widget<SwitchListTile>(find.byKey(const ValueKey('motion-switch'))).value, isTrue);
+      expect(find.text('움직임 끔(시스템 설정) · 누르면 이 앱에서만 켭니다'), findsNothing);
+    });
+
+    test('the owner choice is saved and restored (null = follow the system)', () async {
+      final store = _MemoryStore();
+      final prefs = MotionPrefs(store: store);
+      prefs.enabled = true;
+      await Future<void>.delayed(Duration.zero);
+      expect(store.value, isTrue);
+      prefs.enabled = false;
+      await Future<void>.delayed(Duration.zero);
+      expect(store.value, isFalse);
+
+      final restarted = MotionPrefs(store: store);
+      expect(restarted.enabled, isNull);
+      await restarted.restore();
+      expect(restarted.enabled, isFalse);
+      expect(restarted.effective(systemReduced: false), isFalse);
+
+      store.value = true;
+      final again = MotionPrefs(store: store);
+      await again.restore();
+      expect(again.effective(systemReduced: true), isTrue);
+      expect(again.systemOff(systemReduced: true), isFalse);
+      expect(MotionPrefs().systemOff(systemReduced: true), isTrue);
+    });
+
+    test('FileMotionStore writes on/off and reads them back', () async {
+      expect(FileMotionStore.parse('motion=on\n'), isTrue);
+      expect(FileMotionStore.parse('motion=off\r\n'), isFalse);
+      expect(FileMotionStore.parse('motion=maybe'), isNull);
+      expect(FileMotionStore.parse(''), isNull);
+      final dir = Directory('../../target/tmp-tests/mobile-motion-$pid');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final store = FileMotionStore(File('${dir.path}/sub/agettalk_prefs.txt'));
+      expect(await store.load(), isNull);
+      await store.save(true);
+      expect(await store.load(), isTrue);
+      await store.save(false);
+      expect(await store.load(), isFalse);
+      await store.save(null);
+      expect(await store.load(), isNull);
     });
   });
 
@@ -242,6 +313,13 @@ void main() {
       expect(t.binding.transientCallbackCount, 0);
       expect(_grainState(t).debugField!.maxDisplacement, 0);
       await g.up();
+    });
+
+    testWidgets('app "motion" on overrides the system reduce-motion: the backdrop moves', (t) async {
+      await t.pumpWidget(_app(_grain(), prefs: MotionPrefs(enabled: true), systemReduce: true));
+      await _frames(t, 5);
+      expect(_grainState(t).debugTickerCreated, isTrue);
+      expect(_grainState(t).debugTickerActive, isTrue);
     });
 
     testWidgets('app "motion" switch off never creates a Ticker; turning off mid-touch freezes', (t) async {

@@ -1,7 +1,7 @@
 /// 앱 설정 시트(설정 > 화면). 지금은 "움직임" 스위치 하나.
 ///
-/// 값은 메모리에만 있다([MotionPrefs]): 이 앱에는 아직 설정을 저장하는 곳이 없어서, 앱을 다시 켜면
-/// 켜진 상태로 돌아간다. 시스템의 "동작 줄이기"가 켜져 있으면 이 스위치와 관계없이 움직임은 꺼진다.
+/// 주인이 고르기 전에는 시스템의 "동작 줄이기"를 따르고, 스위치를 누르면 그 선택이 시스템보다
+/// 앞서며 앱을 다시 켜도 남는다([MotionPrefs]). 시스템 때문에 꺼져 있어도 스위치는 늘 누를 수 있다.
 library;
 
 import 'package:flutter/material.dart';
@@ -39,17 +39,20 @@ class SettingsSheet extends StatelessWidget {
             listenable: prefs,
             builder: (context, _) {
               final system = Motion.reduced(context);
+              final systemOff = prefs.systemOff(systemReduced: system);
               return SwitchListTile(
                 key: const ValueKey('motion-switch'),
                 contentPadding: const EdgeInsets.symmetric(horizontal: Space.x5),
                 title: const Text('움직임'),
                 subtitle: Text(
-                  system
-                      ? '휴대폰의 "동작 줄이기"가 켜져 있어 지금은 움직임이 꺼져 있습니다.'
+                  systemOff
+                      ? '움직임 끔(시스템 설정) · 누르면 이 앱에서만 켭니다'
                       : '점 입자 반응, 눌림·등장·전환 효과. 끄면 정적으로 보이고 배터리를 덜 씁니다.',
+                  key: const ValueKey('motion-switch-subtitle'),
                   style: theme.textTheme.bodySmall?.copyWith(color: p.textMuted),
                 ),
-                value: prefs.enabled,
+                value: prefs.effective(systemReduced: system),
+                // 주인의 선택: 시스템 설정과 관계없이 이 앱에서 쓴다.
                 onChanged: (v) => prefs.enabled = v,
               );
             },

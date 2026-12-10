@@ -54,9 +54,6 @@ pub struct ConfigUi {
     pub exec_scan: Option<CliScan>,
     /// The form's "고급 설정" part is open.
     pub exec_advanced: bool,
-    /// The new form's working folders were filled with the AI root folder once (not again, so
-    /// that the owner can empty the field and type another folder).
-    pub exec_root_filled: bool,
     /// The folder-label form of one profile. Closes once its labels are saved
     /// (`Model::exec_labels_saved`).
     pub exec_labels: Option<ExecLabelsForm>,
@@ -530,9 +527,7 @@ pub fn exec_profiles(
     let fresh = same_run(model, list);
     notes(ui, model, screen, fresh || list.page.is_none(), true);
     if ui.add(theme::button("새 AI CLI 프로필")).clicked() {
-        let root = ai_root(model);
-        state.exec_form = Some(ExecForm::new_in(root));
-        state.exec_root_filled = root.is_some();
+        state.exec_form = Some(ExecForm::new());
         state.exec_advanced = false;
         if state.exec_scan.is_none() {
             state.exec_scan = Some(CliScan::start(ui.ctx()));
@@ -543,7 +538,6 @@ pub fn exec_profiles(
         let mut extra = ExecExtra {
             scan: &mut state.exec_scan,
             advanced: &mut state.exec_advanced,
-            root_filled: &mut state.exec_root_filled,
         };
         let close = theme::card(ui, |ui| {
             exec_form(ui, form, &mut extra, model, change, frame)
@@ -608,12 +602,15 @@ pub fn exec_profiles(
                         state.exec_form = Some(ExecForm::edit(view, list.instance));
                         state.exec_advanced = false;
                     }
-                    let labels = ui.add(theme::button("폴더 이름…"));
-                    if i == 0 {
-                        frame.probe(Probe::ExecLabels, &labels);
-                    }
-                    if labels.clicked() {
-                        state.exec_labels = Some(ExecLabelsForm::new(view, list.instance));
+                    // Folder names only for an older profile that has folders.
+                    if !view.cwd_choices.as_slice().is_empty() {
+                        let labels = ui.add(theme::button("폴더 이름…"));
+                        if i == 0 {
+                            frame.probe(Probe::ExecLabels, &labels);
+                        }
+                        if labels.clicked() {
+                            state.exec_labels = Some(ExecLabelsForm::new(view, list.instance));
+                        }
                     }
                     let reapprove = ui.add_enabled(change, theme::primary(ui, "다시 승인…"));
                     if i == 0 {
@@ -638,27 +635,15 @@ pub fn exec_profiles(
     ai_agents(ui, state, model, now, frame);
 }
 
-/// The AI root folder as last read, if one is set.
-fn ai_root(model: &Model) -> Option<&str> {
-    model
-        .config
-        .ai_settings
-        .page
-        .as_ref()
-        .and_then(|v| v.root_path.as_ref())
-        .map(|p| p.as_str())
-}
-
 /// The form's state that is not the profile itself (kept in [`ConfigUi`]).
 struct ExecExtra<'a> {
     scan: &'a mut Option<CliScan>,
     advanced: &'a mut bool,
-    root_filled: &'a mut bool,
 }
 
 /// What the PC app found (a new profile only): one line per AI CLI, and a button that fills
 /// the form with it. Filling only edits the form.
-fn exec_detected(ui: &mut Ui, form: &mut ExecForm, extra: &mut ExecExtra<'_>, root: Option<&str>) {
+fn exec_detected(ui: &mut Ui, form: &mut ExecForm, extra: &mut ExecExtra<'_>) {
     ui.label(RichText::new(text::EXEC_DETECT_TITLE).strong());
     ui.weak(text::EXEC_DETECT_NOTE);
     let found = extra.scan.as_ref().map(|s| s.result().map(<[_]>::to_vec));
@@ -673,10 +658,7 @@ fn exec_detected(ui: &mut Ui, form: &mut ExecForm, extra: &mut ExecExtra<'_>, ro
             for cli in &list {
                 ui.horizontal(|ui| {
                     if ui.add(theme::button(text::EXEC_DETECT_FILL)).clicked() {
-                        let had = !form.cwd_choices.trim().is_empty();
-                        let fill = if *extra.root_filled { None } else { root };
-                        form.fill_detected(cli, fill);
-                        *extra.root_filled |= !had && !form.cwd_choices.trim().is_empty();
+                        form.fill_detected(cli);
                     }
                     ui.vertical(|ui| {
                         let [title, path] = text::exec_detected_lines(cli);
@@ -697,9 +679,10 @@ fn exec_detected(ui: &mut Ui, form: &mut ExecForm, extra: &mut ExecExtra<'_>, ro
     }
 }
 
-/// The registration and edit form. Returns whether the owner closed it. Name, executable and
-/// working folders are shown; everything else is in "고급 설정", which opens by itself while one
-/// of its inputs has a problem.
+/// The registration and edit form. Returns whether the owner closed it. Name and executable are
+/// shown; everything else is in "고급 설정", which opens by itself while one of its inputs has a
+/// problem. There is no working-folder input: the group chat runs in the AI root folder or a
+/// project below it, and an older profile's folders are kept as they were.
 fn exec_form(
     ui: &mut Ui,
     form: &mut ExecForm,
@@ -713,13 +696,8 @@ fn exec_form(
         None => "새 AI CLI 프로필".to_owned(),
     }));
     ui.spacing_mut().item_spacing.y = 6.0;
-    let root = ai_root(model);
     if form.update.is_none() {
-        // The AI root may be read after the form opened: filled once, then left to the owner.
-        if !*extra.root_filled && form.fill_root(root) {
-            *extra.root_filled = true;
-        }
-        exec_detected(ui, form, extra, root);
+        exec_detected(ui, form, extra);
         ui.separator();
     }
     theme::row(ui, "이름", |ui| {
@@ -739,11 +717,6 @@ fn exec_form(
     ui.weak(text::EXEC_PATH_NOTE);
     if form.runs_as_shell() == Some(true) {
         ui.label(theme::attention(ui, text::EXEC_SHELL_WARNING).strong());
-    }
-    lines_input(ui, text::EXEC_CWD_LABEL, &mut form.cwd_choices, 2);
-    ui.weak(text::EXEC_CWD_NOTE);
-    if root.is_none() {
-        ui.weak(text::EXEC_ROOT_MISSING);
     }
 
     // A problem in a hidden input opens the part it is in.
