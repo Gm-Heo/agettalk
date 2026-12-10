@@ -2428,6 +2428,14 @@ impl Rooms {
         g.exec.plan(change, &in_use)
     }
 
+    /// The default agent metadata of the CLI profiles that have none (see
+    /// `ExecBook::default_agent_changes`). Nothing changes.
+    pub(crate) fn exec_default_agent_changes(&self) -> Vec<(String, exec::ExecChange)> {
+        self.lock()
+            .map(|g| g.exec.default_agent_changes())
+            .unwrap_or_default()
+    }
+
     /// Put a planned execution-profile change in effect. Call with [`Rooms::changes`] held,
     /// after its write. Its approval challenges are void, unless only the folder labels changed
     /// (they are outside the digest).

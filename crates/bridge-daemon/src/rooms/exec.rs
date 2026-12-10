@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bridge_admin::proto::{EXEC_REAPPROVE_WORD, EXEC_SHELL_WORD};
 use bridge_os::exe_identity::{self, ExeSnapshot, HeldDir, IdentityError};
 use bridge_rooms::RoomError;
+use bridge_rooms::talk::{AdapterKind, AgentHandle, handle_from_name};
 use bridge_rooms::exec_profile::{
     ApprovalPolicy, Converter, CwdPolicy, Detectors, EntryFile, EnvVar, ExecAccess,
     ExecAgentContent, ExecClass, ExecLoosening, ExecProfile, ExecProfileRegistry, ExecProfileSpec,
@@ -770,6 +771,85 @@ fn agent_of(r: &ExecProfileRecord) -> Result<AgentEntry, RoomError> {
     })
 }
 
+/// The adapter kinds a file name can name. `generic` is what is left.
+const NAMED_KINDS: [AdapterKind; 3] = [AdapterKind::Claude, AdapterKind::Codex, AdapterKind::Gemini];
+
+/// The file name of `path` (either separator) without its extensions, lowercase.
+fn file_stem(path: &str) -> String {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let stem = file.split_once('.').map_or(file, |(s, _)| s);
+    stem.to_ascii_lowercase()
+}
+
+/// The adapter kind that the profile's file names say: the executable as typed, as resolved, the
+/// entry files, then the entry files' folders (`claude-code\cli.js`). A name says a kind when it
+/// is the kind's word, alone or followed by a non-alphanumeric character (`claude`, `codex-x86_64-
+/// pc-windows-msvc`, `gemini-cli`); `claudette` does not. Anything else is `generic`.
+fn kind_from_files(spec: &ExecProfileSpec) -> AdapterKind {
+    let entries = spec.entry_files.iter().map(|e| e.path.as_str());
+    let folders = entries
+        .clone()
+        .filter_map(|p| p.rsplit(['\\', '/']).nth(1))
+        .map(str::to_ascii_lowercase);
+    let names = [spec.requested_path.as_str(), spec.canonical_path.as_str()]
+        .into_iter()
+        .chain(entries)
+        .map(file_stem)
+        .chain(folders);
+    let says = |name: &str, kind: AdapterKind| {
+        name.strip_prefix(kind.as_str())
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+    };
+    for name in names {
+        if let Some(kind) = NAMED_KINDS.into_iter().find(|k| says(&name, *k)) {
+            return kind;
+        }
+    }
+    AdapterKind::Generic
+}
+
+/// `base`, or (taken) `base2`, `base3`, ... cut so that it stays a valid handle. `None` when
+/// none of them up to 99 is free.
+fn free_handle(base: &str, taken: &dyn Fn(&str) -> bool) -> Option<String> {
+    if !taken(base) {
+        return Some(base.to_owned());
+    }
+    (2..100u32).find_map(|n| {
+        let n = n.to_string();
+        // ASCII only (a valid handle), so any index is a char boundary.
+        let cut = &base[..base.len().min(bridge_rooms::talk::MAX_HANDLE_BYTES - n.len())];
+        let h = format!("{cut}{n}");
+        (AgentHandle::new(&h).is_some() && !taken(&h)).then_some(h)
+    })
+}
+
+/// The agent metadata that a CLI profile gets when nobody has set any (a new profile, or one
+/// registered before this existed, see [`ExecBook::default_agent_changes`]): the kind its file
+/// names say ([`kind_from_files`]), and a handle that no other profile has: the kind's word
+/// (`claude`, `codex`, `gemini`), else a slug of the profile's name, else of the executable's
+/// name, with a number added when taken (`claude2`). No icon (the apps show the kind's). A shell
+/// gets none of it: it is not an agent, and without a handle it is never offered as one.
+/// Outside the digest: no approval, no signature changes.
+pub(crate) fn default_agent(
+    spec: &ExecProfileSpec,
+    taken: &dyn Fn(&str) -> bool,
+) -> ExecAgentRecord {
+    if spec.class != ExecClass::Cli {
+        return ExecAgentRecord::default();
+    }
+    let kind = kind_from_files(spec);
+    let base = match kind {
+        AdapterKind::Generic => handle_from_name(&spec.name)
+            .or_else(|| handle_from_name(&file_stem(&spec.requested_path))),
+        named => AgentHandle::new(named.as_str()),
+    };
+    ExecAgentRecord {
+        handle: base.and_then(|b| free_handle(b.as_str(), taken)),
+        adapter_kind: kind.as_str().to_owned(),
+        icon: None,
+    }
+}
+
 /// `state` with `reason` added (a disabled profile stays disabled).
 fn with_reason(state: ExecProfileState, reason: ReapprovalReason) -> ExecProfileState {
     match state {
@@ -1131,6 +1211,44 @@ impl ExecBook {
         self.registry.contains(id) || self.records.contains_key(id) || self.omitted.contains(id)
     }
 
+    /// Whether a profile (stored in any state, or in memory) has the handle `h`. Wider than the
+    /// store's rule (active profiles only), so a default never takes a disabled one's handle.
+    fn handle_taken(&self, h: &str) -> bool {
+        self.records.values().any(|r| r.handle.as_deref() == Some(h))
+            || self
+                .registry
+                .agents
+                .values()
+                .any(|a| a.meta.handle.as_deref() == Some(h))
+    }
+
+    /// At start: the agent metadata ([`default_agent`]) for every CLI profile that is not
+    /// disabled and whose metadata nobody has set (no handle, `generic`, no icon), as
+    /// `execProfileAgentSet` changes under each profile's current digest. Handles are unique
+    /// among them too. Profiles stored before defaults existed get theirs this way once.
+    ///
+    /// The store can't tell "never set" from an owner's `--no-handle` on a `generic` profile
+    /// without an icon: such a profile gets its default again at the next start. Every other
+    /// choice (any handle, another kind, an icon) is never touched.
+    pub(crate) fn default_agent_changes(&self) -> Vec<(String, ExecChange)> {
+        let mut given: BTreeSet<String> = BTreeSet::new();
+        let mut changes = Vec::new();
+        for p in self.registry.iter() {
+            if *p.state() == ExecProfileState::Disabled || *p.agent() != ExecAgentRecord::default()
+            {
+                continue;
+            }
+            let meta = default_agent(p.spec(), &|h| self.handle_taken(h) || given.contains(h));
+            if meta == ExecAgentRecord::default() {
+                continue;
+            }
+            given.extend(meta.handle.clone());
+            let id = p.id().to_owned();
+            changes.push((id.clone(), ExecChange::agent(id, meta, p.digest())));
+        }
+        changes
+    }
+
     fn active(&self, id: &str) -> Result<ExecProfileView<'_>, ChangeError> {
         self.registry
             .get(id)
@@ -1195,12 +1313,21 @@ impl ExecBook {
                     }
                 }
                 let class = spec.class;
+                // A new CLI profile gets the default handle and kind of its files, so that it is
+                // offered as an agent at once; the rest of the agent part is the default (no
+                // icon, `choices`, no model, MCP off). Outside the digest.
+                let meta = default_agent(&spec, &|h| self.handle_taken(h));
                 let id = next
                     .inner
                     .create(spec, |id| id_in_use(id) || self.known(id))
                     .map_err(room_error)?;
-                // A new profile has the default agent part (no handle, generic, `choices`).
-                next.agents.insert(id.clone(), AgentEntry::default());
+                next.agents.insert(
+                    id.clone(),
+                    AgentEntry {
+                        meta,
+                        ..AgentEntry::default()
+                    },
+                );
                 let record = record_with(&next.get(&id).ok_or(ChangeError::Internal)?);
                 Ok(ExecPlan::Write(Box::new(ExecWrite {
                     op: StoreOp::Create(record.clone()),
@@ -1460,9 +1587,11 @@ impl ExecBook {
                 next.agents.get_mut(id).ok_or(ChangeError::Internal)?.meta = meta.clone();
                 let record = record_with(&next.get(id).ok_or(ChangeError::Internal)?);
                 // Whether the handle is set (never the handle), the kind, and the icon by its
-                // preset ID or hash prefix (never a path).
+                // preset ID or hash prefix (never a path). Only `key=value` pairs: the store
+                // refuses any other form for this event (`check_event_detail`), and then nothing
+                // is saved.
                 let detail = format!(
-                    "profile={id} agent handle={} kind={} icon={}",
+                    "profile={id} change=agent handle={} kind={} icon={}",
                     if meta.handle.is_some() { "set" } else { "none" },
                     meta.adapter_kind,
                     audit_icon(meta.icon.as_deref()),
@@ -2193,6 +2322,12 @@ mod tests {
         assert_eq!(w.outcome, ExecOutcome::AgentSet(id.clone()));
         assert!(matches!(&w.op, StoreOp::Agent { agent, .. } if *agent == meta));
         assert!(!w.note.detail.as_deref().unwrap().contains("coder"));
+        // The store takes the entry (it refused a detail outside the `key=value` form, and then
+        // nothing was saved: "저장하지 못해 적용하지 않았습니다").
+        assert!(bridge_storage::check_event_detail(
+            w.note.event,
+            w.note.detail.as_deref()
+        ));
         book.apply(w);
         let p = book.registry().get(&id).unwrap();
         assert_eq!(p.digest(), narrowed);
@@ -2373,6 +2508,137 @@ mod tests {
         assert_eq!(launch_argv(&p), Some(vec!["--a".to_owned()]));
     }
 
+    /// The default agent metadata: the kind from the file names, the handle from the kind (else
+    /// the name), a number when taken; a shell gets none.
+    #[test]
+    fn a_cli_profile_gets_a_default_handle_and_kind_from_its_files() {
+        let at = |requested: &str, entries: &[&str], name: &str| ExecProfileSpec {
+            name: name.into(),
+            requested_path: requested.into(),
+            canonical_path: requested.into(),
+            entry_files: entries
+                .iter()
+                .map(|p| EntryFile {
+                    path: (*p).into(),
+                    sha256: [3; 32],
+                })
+                .collect(),
+            ..spec()
+        };
+        let free = |_: &str| false;
+        let meta = |s: &ExecProfileSpec, taken: &dyn Fn(&str) -> bool| {
+            let m = default_agent(s, taken);
+            (m.handle, m.adapter_kind, m.icon)
+        };
+        let want = |h: &str, k: &str| (Some(h.to_owned()), k.to_owned(), None);
+        let cases = [
+            (at(r"C:\u\.local\bin\claude.exe", &[], "클로드"), want("claude", "claude")),
+            (
+                at(r"C:\x\codex-x86_64-pc-windows-msvc.exe", &[], "Codex"),
+                want("codex", "codex"),
+            ),
+            (
+                at(r"C:\n\node.exe", &[r"C:\m\@anthropic-ai\claude-code\cli.js"], "x"),
+                want("claude", "claude"),
+            ),
+            (at("/usr/local/bin/gemini", &[], "g"), want("gemini", "gemini")),
+            // Not a kind's word: generic, the handle from the profile name.
+            (at(r"C:\t\claudette.exe", &[], "My Helper"), want("my-helper", "generic")),
+            // A name without ASCII letters: from the executable's name.
+            (at(r"C:\t\aider.exe", &[], "도우미"), want("aider", "generic")),
+        ];
+        for (s, expected) in cases {
+            assert_eq!(meta(&s, &free), expected, "{}", s.requested_path);
+        }
+        // Taken: a number is added, the next free one.
+        let claude = at(r"C:\b\claude.exe", &[], "c");
+        let taken = |h: &str| h == "claude" || h == "claude2";
+        assert_eq!(meta(&claude, &taken), want("claude3", "claude"));
+        // Cut to stay a valid handle (32 bytes with the number).
+        let long = at(r"C:\t\x.exe", &[], &"a".repeat(40));
+        let (h, _, _) = meta(&long, &|h: &str| h == "a".repeat(32));
+        assert_eq!(h, Some(format!("{}2", "a".repeat(31))));
+        // Nothing to make a handle of: the kind only, no handle.
+        assert_eq!(
+            meta(&at(r"C:\t\123.exe", &[], "도우미"), &free),
+            (None, "generic".to_owned(), None)
+        );
+        // A shell is not an agent.
+        let shell = ExecProfileSpec {
+            class: ExecClass::Shell,
+            ..at(r"C:\w\claude.exe", &[], "c")
+        };
+        assert_eq!(default_agent(&shell, &free), ExecAgentRecord::default());
+    }
+
+    /// A new CLI profile is created with its default metadata (outside the digest); at start,
+    /// only the profiles whose metadata nobody has set get theirs, with unique handles, and a
+    /// change of each one passes the store's audit rule.
+    #[test]
+    fn defaults_go_to_new_profiles_and_to_unset_ones_at_start() {
+        let claude = ExecProfileSpec {
+            requested_path: r"C:\b\claude.exe".into(),
+            canonical_path: r"C:\b\claude.exe".into(),
+            ..spec()
+        };
+        let (mut book, first) = book_with(claude.clone());
+        // Stored before defaults existed: nothing set.
+        assert_eq!(
+            *book.registry().get(&first).unwrap().agent(),
+            ExecAgentRecord::default()
+        );
+        // A new one is created with `claude` (free in memory: the first has no handle yet).
+        let w = write(
+            book.plan(&change(Kind::Create, Some(claude.clone()), None), &|_| false)
+                .unwrap(),
+        );
+        let StoreOp::Create(record) = &w.op else {
+            panic!("not a create")
+        };
+        assert_eq!(
+            (record.handle.as_deref(), record.adapter_kind.as_str()),
+            (Some("claude"), "claude")
+        );
+        let (second, digest) = (record.profile_id.clone(), record.digest);
+        book.apply(w);
+        // The digest does not bind the metadata: the one of the default agent content.
+        let p = book.registry().get(&second).unwrap();
+        assert_eq!(
+            Ok(digest),
+            exec_profile_digest_ext(&second, p.spec(), &ExecAgentContent::default())
+        );
+
+        // At start: only the first one, with the next free handle.
+        let changes = book.default_agent_changes();
+        assert_eq!(changes.len(), 1);
+        let (id, c) = &changes[0];
+        assert_eq!(*id, first);
+        let w = write(book.plan(c, &|_| false).unwrap());
+        assert!(bridge_storage::check_event_detail(
+            w.note.event,
+            w.note.detail.as_deref()
+        ));
+        assert!(!w.note.detail.as_deref().unwrap().contains("claude2"));
+        book.apply(w);
+        let agent = |id: &str| book.registry().get(id).unwrap().agent().clone();
+        assert_eq!(agent(&first).handle.as_deref(), Some("claude2"));
+        assert_eq!(agent(&second).handle.as_deref(), Some("claude"));
+        // Nothing left to do; an owner's choice is never touched.
+        assert!(book.default_agent_changes().is_empty());
+        let seen = book.registry().get(&first).unwrap().digest();
+        let kept = ExecAgentRecord {
+            handle: None,
+            adapter_kind: "claude".into(),
+            icon: None,
+        };
+        let w = write(
+            book.plan(&ExecChange::agent(first.clone(), kept, seen), &|_| false)
+                .unwrap(),
+        );
+        book.apply(w);
+        assert!(book.default_agent_changes().is_empty());
+    }
+
     /// B9: an icon change merges only the icon into the metadata as it is when planned, so a
     /// handle or kind set in between is kept; the audit has the icon's hash prefix, no path.
     #[test]
@@ -2402,6 +2668,7 @@ mod tests {
         );
         assert!(!detail.contains(&hash), "{detail}");
         assert!(!detail.contains("coder"), "{detail}");
+        assert!(bridge_storage::check_event_detail(w.note.event, Some(&detail)), "{detail}");
         book.apply(w);
         let p = book.registry().get(&id).unwrap();
         assert_eq!(p.agent().handle.as_deref(), Some("coder"));

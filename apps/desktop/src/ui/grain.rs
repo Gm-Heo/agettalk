@@ -4,17 +4,21 @@
 //! - Only on the home screen's head and in empty lists, and never while a dialog is open:
 //!   never behind security texts, approvals, confirmation phrases or the emergency lock.
 //! - With motion on, the dots undulate slowly like water (the idle wave), and a painted
-//!   backdrop asks for frames about [`WAVE_FRAME`] apart; hover pushes gently, a press pushes
-//!   further, and a push asks for every frame until the dots are home.
+//!   backdrop asks for frames about [`WAVE_FRAME`] apart while the window is seen (not
+//!   minimized, hidden or in the background); hover pushes gently, a press pushes further, and a
+//!   push asks for every frame until the dots are home.
 //! - With motion off ([`super::motion`]) the dots are still, react to nothing and ask for no
 //!   frame (the app's own 250 ms refresh is not this module's).
 //! - Not in the accessibility tree: it is painted, not a widget, and senses only hover, so
 //!   every widget over it still gets its clicks.
+//! - Light: all the dots are one mesh of small soft squares, built into buffers kept from frame
+//!   to frame.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use admin_view::grain::{self, Grain, GrainShape, Push};
-use eframe::egui::{self, Id, Rect, Sense, Shape, Ui, pos2};
+use eframe::egui::{self, Color32, Id, Mesh, Pos2, Rect, Sense, Shape, Ui, epaint::Vertex, pos2};
 
 use super::{motion, theme};
 
@@ -33,14 +37,49 @@ const MAX_ALPHA_DARK: f32 = 0.26;
 const MAX_ALPHA_LIGHT: f32 = 0.20;
 const LAYERS: [(f32, f32); 3] = [(1.0, 0.75), (0.62, 0.65), (0.30, 0.55)];
 
-/// How far apart the idle wave's frames are (about 30 a second): smooth enough for a slow
-/// wave, light on the CPU.
-pub const WAVE_FRAME: Duration = Duration::from_millis(33);
+/// How far apart the idle wave's frames are (about 60 a second): a smooth wave.
+pub const WAVE_FRAME: Duration = Duration::from_millis(16);
+
+/// Half the side of a square as large as a disc of radius 1 (sqrt(pi) / 2): a dot drawn as a
+/// square is as bright as the round one was.
+const SQUARE_HALF: f32 = 0.886_227;
+
+/// Whether the window is seen: not minimized, not hidden, and in front. Unknown counts as seen.
+fn window_seen(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        let v = i.viewport();
+        v.minimized != Some(true) && v.occluded != Some(true) && v.focused != Some(false)
+    })
+}
+
+/// Adds one soft dot: a solid square of half side `inner` inside a ring that fades out to half
+/// side `outer` (the anti-aliasing), 8 vertices and 10 triangles.
+fn add_dot(mesh: &mut Mesh, at: Pos2, inner: f32, outer: f32, color: Color32) {
+    let base = mesh.vertices.len() as u32;
+    for (h, c) in [(inner, color), (outer, Color32::TRANSPARENT)] {
+        for (dx, dy) in [(-h, -h), (h, -h), (h, h), (-h, h)] {
+            mesh.vertices.push(Vertex {
+                pos: pos2(at.x + dx, at.y + dy),
+                uv: egui::epaint::WHITE_UV,
+                color: c,
+            });
+        }
+    }
+    // The solid middle.
+    mesh.indices
+        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    // The fading ring, one side at a time.
+    for k in 0..4 {
+        let (i0, i1) = (base + k, base + (k + 1) % 4);
+        let (o0, o1) = (i0 + 4, i1 + 4);
+        mesh.indices.extend_from_slice(&[i0, o0, o1, i0, o1, i1]);
+    }
+}
 
 /// Steps the dots of the backdrop `id` over `rect` and returns their shapes, to be painted
-/// behind what is drawn over the backdrop (see [`paint_behind`]). With motion on, asks for the
-/// idle wave's next frame [`WAVE_FRAME`] later, and for the very next one while pushed dots
-/// move; with motion off, for none.
+/// behind what is drawn over the backdrop (see [`paint_behind`]). With motion on and the window
+/// seen, asks for the idle wave's next frame [`WAVE_FRAME`] later, and for the very next one
+/// while pushed dots move; with motion off, for none.
 pub fn shapes(ui: &Ui, rect: Rect, id: Id, look: Look) -> Vec<Shape> {
     if !rect.is_positive() || look.intensity <= 0.0 {
         return Vec::new();
@@ -76,34 +115,49 @@ pub fn shapes(ui: &Ui, rect: Rect, id: Id, look: Look) -> Vec<Shape> {
         p.text
             .gamma_multiply((max_alpha * a * look.intensity).clamp(0.0, 1.0))
     });
+    // The anti-aliasing ring: one physical pixel, half inside the dot and half outside.
+    let feather = 0.5 / ctx.pixels_per_point().max(0.1);
+    let sizes = LAYERS.map(|(_, r)| {
+        let half = r * SQUARE_HALF;
+        ((half - feather).max(0.0), half + feather)
+    });
     let (w, h) = (rect.width(), rect.height());
-    let (needs_frame, waving, out) = ctx.data_mut(|d| {
+    let mesh_id = id.with("mesh");
+    let (needs_frame, waving, mesh) = ctx.data_mut(|d| {
+        // Last frame's mesh, painted and dropped by now: its buffers are reused.
+        let mut mesh: Arc<Mesh> = d.remove_temp(mesh_id).unwrap_or_default();
         let g = d.get_temp_mut_or_insert_with(id, || Grain::new(w, h, look.shape, look.seed));
         if !g.matches(w, h, look.shape, look.seed) {
             *g = Grain::new(w, h, look.shape, look.seed);
         }
         let needs_frame = g.step(dt, push, motion);
         let waving = g.wave(time, motion);
-        let out: Vec<Shape> = g
-            .points()
-            .map(|dot| {
-                let layer = usize::from(dot.layer.min(2));
-                let at = pos2(rect.left() + dot.x, rect.top() + dot.y);
-                Shape::circle_filled(at, LAYERS[layer].1, colors[layer])
-            })
-            .filter(|s| match s {
-                Shape::Circle(c) => rect.contains(c.center),
-                _ => true,
-            })
-            .collect();
-        (needs_frame, waving, out)
+        let m = Arc::make_mut(&mut mesh);
+        m.clear();
+        m.reserve_vertices(g.len() * 8);
+        m.reserve_triangles(g.len() * 10);
+        for dot in g.points() {
+            let at = pos2(rect.left() + dot.x, rect.top() + dot.y);
+            if !rect.contains(at) {
+                continue;
+            }
+            let layer = usize::from(dot.layer.min(2));
+            let (inner, outer) = sizes[layer];
+            add_dot(m, at, inner, outer, colors[layer]);
+        }
+        d.insert_temp(mesh_id, Arc::clone(&mesh));
+        (needs_frame, waving, mesh)
     });
     if needs_frame {
         ctx.request_repaint();
-    } else if waving {
+    } else if waving && window_seen(&ctx) {
         ctx.request_repaint_after(WAVE_FRAME);
     }
-    out
+    if mesh.is_empty() {
+        Vec::new()
+    } else {
+        vec![Shape::Mesh(mesh)]
+    }
 }
 
 /// Reserves a place for a backdrop before the contents over it are drawn: fill it with
@@ -135,6 +189,8 @@ mod tests {
     struct Backdrop {
         ctx: egui::Context,
         time: f64,
+        /// What the system says about the window.
+        window: egui::ViewportInfo,
     }
 
     const RECT: Rect = Rect {
@@ -150,7 +206,11 @@ mod tests {
         fn new(motion: bool) -> Self {
             let ctx = crate::ui::theme::test_context();
             crate::ui::motion::set(&ctx, motion);
-            Backdrop { ctx, time: 0.0 }
+            Backdrop {
+                ctx,
+                time: 0.0,
+                window: egui::ViewportInfo::default(),
+            }
         }
 
         /// One frame with only the backdrop. Returns how soon egui was asked for another frame
@@ -161,6 +221,7 @@ mod tests {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
                 time: Some(self.time),
                 events,
+                viewports: std::iter::once((ViewportId::ROOT, self.window.clone())).collect(),
                 ..Default::default()
             };
             let mut output = self.ctx.run_ui(input, |ui| {
@@ -218,13 +279,65 @@ mod tests {
         assert!(!before.is_empty());
         for i in 0..5 {
             let delay = b.run(Vec::new());
-            assert!(throttled(delay), "frame {i}: asked for a frame in {delay:?}");
+            assert!(
+                throttled(delay),
+                "frame {i}: asked for a frame in {delay:?}"
+            );
             let now = b.dots();
             assert_ne!(now, before, "frame {i}: the idle wave moved no dot");
             before = now;
         }
         // The wave is not a push.
         assert_eq!(b.moved(), 0.0);
+    }
+
+    #[test]
+    fn the_wave_asks_for_no_frame_while_the_window_is_not_seen() {
+        let mut b = Backdrop::new(true);
+        b.run(Vec::new());
+        b.run(Vec::new());
+        assert!(throttled(b.run(Vec::new())));
+        for (what, window) in [
+            (
+                "minimized",
+                egui::ViewportInfo {
+                    minimized: Some(true),
+                    ..Default::default()
+                },
+            ),
+            (
+                "in the background",
+                egui::ViewportInfo {
+                    focused: Some(false),
+                    ..Default::default()
+                },
+            ),
+            (
+                "hidden",
+                egui::ViewportInfo {
+                    occluded: Some(true),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            b.window = window;
+            assert_eq!(
+                b.run(Vec::new()),
+                Duration::MAX,
+                "{what}: asked for a frame"
+            );
+        }
+        // Back in front: the wave goes on.
+        b.window = egui::ViewportInfo {
+            focused: Some(true),
+            ..Default::default()
+        };
+        assert!(throttled(b.run(Vec::new())));
+        // A drawn backdrop is one mesh.
+        let mesh = b
+            .ctx
+            .data(|d| d.get_temp::<std::sync::Arc<egui::Mesh>>(id().with("mesh")));
+        assert!(mesh.is_some_and(|m| !m.is_empty()), "no mesh");
     }
 
     #[test]

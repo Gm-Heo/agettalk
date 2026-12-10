@@ -90,7 +90,7 @@ class _RoomListScreenState extends State<RoomListScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
-  /// "방 만들기"는 SSH·DB 방만 만든다. AI 채팅방은 "새 채팅"으로 만든다.
+  /// "SSH·DB 방 만들기"(메뉴·사이드바)는 SSH·DB 방만 만든다. AI 채팅방은 "새 채팅"으로 만든다.
   Future<void> _create() async {
     await showModalBottomSheet<bool>(
       context: context,
@@ -223,8 +223,8 @@ class _RoomListScreenState extends State<RoomListScreen> {
                 RailAction(
                   id: 'create',
                   key: const ValueKey('room-create'),
-                  icon: Icons.add,
-                  label: '방 만들기',
+                  icon: Icons.dns_outlined,
+                  label: 'SSH·DB 방 만들기',
                   onPressed: online ? _create : null,
                 ),
                 RailAction(
@@ -261,17 +261,10 @@ class _RoomListScreenState extends State<RoomListScreen> {
                 ),
               ],
             ),
-            // 사이드바가 있으면 같은 동작이 사이드바에 있다.
+            // 사이드바가 있으면 같은 동작이 사이드바에 있다. "새 채팅"은 플로팅 버튼에 있다.
             actions: hasRail
                 ? const []
                 : [
-              if (showTalk)
-                IconButton(
-                  key: const ValueKey('talk-new-chat'),
-                  tooltip: '새 채팅',
-                  icon: const Icon(Icons.add_comment_outlined),
-                  onPressed: online ? _newChat : null,
-                ),
               IconButton(
                 tooltip: online ? '목록 새로고침' : '다시 연결',
                 icon: const Icon(Icons.refresh),
@@ -280,28 +273,36 @@ class _RoomListScreenState extends State<RoomListScreen> {
               PopupMenuButton<String>(
                 tooltip: '메뉴',
                 onSelected: (v) {
-                  if (v == 'enroll') {
-                    repo.enrollApprovalKey().catchError((Object _) {
-                      _snack('지금은 등록할 수 없습니다');
-                    });
+                  if (v == 'sshdb') {
+                    _create();
+                  } else if (v == 'enroll') {
+                    enroll();
                   }
                 },
-                itemBuilder: (_) => const [
-                  PopupMenuItem(value: 'enroll', child: Text('승인 키 등록')),
+                itemBuilder: (_) => [
+                  PopupMenuItem(
+                    key: const ValueKey('room-create'),
+                    value: 'sshdb',
+                    enabled: online,
+                    child: const Text('SSH·DB 방 만들기'),
+                  ),
+                  const PopupMenuItem(value: 'enroll', child: Text('승인 키 등록')),
                 ],
               ),
             ],
           ),
-          // 방이 없을 때는 빈 상태의 주 버튼 하나만 둔다(같은 key).
-          floatingActionButton: noRooms || hasRail
+          // 주 버튼은 "새 채팅" 하나. SSH·DB 방은 메뉴에서 만든다.
+          floatingActionButton: hasRail
               ? null
               : FloatingActionButton.extended(
-                  key: const ValueKey('room-create'),
-                  onPressed: online ? _create : null,
-                  backgroundColor: online ? null : AppPalette.of(context).surfaceAlt,
-                  foregroundColor: online ? null : AppPalette.of(context).textMuted,
-                  icon: const Icon(Icons.add),
-                  label: const Text('방 만들기'),
+                  key: const ValueKey('talk-new-chat'),
+                  onPressed: online && showTalk ? _newChat : null,
+                  backgroundColor:
+                      online && showTalk ? null : AppPalette.of(context).surfaceAlt,
+                  foregroundColor:
+                      online && showTalk ? null : AppPalette.of(context).textMuted,
+                  icon: const Icon(Icons.add_comment_outlined),
+                  label: const Text('새 채팅'),
                 ),
           body: ListView(
             padding: const EdgeInsets.only(bottom: 96),
@@ -345,28 +346,19 @@ class _RoomListScreenState extends State<RoomListScreen> {
                       const DimHeadline('채팅방이 없습니다', highlight: ['채팅방']),
                       const SizedBox(height: Space.x3),
                       Text(
-                        'PC에 등록된 접속 프로필로 방을 만듭니다.',
+                        hasRail
+                            ? 'SSH·DB 방은 사이드바에서 만듭니다.'
+                            : 'SSH·DB 방은 메뉴에서 만듭니다.',
                         style: theme.textTheme.bodyMedium?.copyWith(
                           color: AppPalette.of(context).textMuted,
                         ),
                       ),
-                      const SizedBox(height: Space.x6),
-                      if (!hasRail)
-                        PressScale(
-                          enabled: online,
-                          child: FilledButton.icon(
-                            key: const ValueKey('room-create'),
-                            onPressed: online ? _create : null,
-                            icon: const Icon(Icons.add),
-                            label: const Text('방 만들기'),
-                          ),
-                        ),
                     ],
                   ),
                 )
               else ...[
                 if (showTalk && talks.isEmpty)
-                  _NoChatsRow(onNewChat: online ? _newChat : null),
+                  const _NoChatsRow(),
                 for (final t in talks)
                   _AiTalkTile(
                     talk: t,
@@ -667,11 +659,9 @@ String _clock(DateTime t) {
   return '${two(l.hour)}:${two(l.minute)}';
 }
 
-/// AI 채팅방이 하나도 없을 때의 한 줄: "새 채팅" 버튼.
+/// AI 채팅방이 하나도 없을 때의 한 줄(안내만; "새 채팅" 버튼은 플로팅 버튼·사이드바에 하나만 둔다).
 class _NoChatsRow extends StatelessWidget {
-  const _NoChatsRow({required this.onNewChat});
-
-  final VoidCallback? onNewChat;
+  const _NoChatsRow();
 
   @override
   Widget build(BuildContext context) {
@@ -679,21 +669,9 @@ class _NoChatsRow extends StatelessWidget {
     return Padding(
       key: const ValueKey('talk-no-chats'),
       padding: const EdgeInsets.fromLTRB(Space.x4, Space.x2, Space.x3, Space.x2),
-      child: Row(
-        children: [
-          Expanded(
-            child: Text(
-              'AI 채팅이 없습니다. 에이전트를 골라 새 채팅을 시작하세요.',
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(color: p.textMuted),
-            ),
-          ),
-          TextButton.icon(
-            key: const ValueKey('talk-new-chat-empty'),
-            onPressed: onNewChat,
-            icon: const Icon(Icons.add_comment_outlined, size: 18),
-            label: const Text('새 채팅'),
-          ),
-        ],
+      child: Text(
+        'AI 채팅이 없습니다. 새 채팅에서 에이전트를 골라 시작하세요.',
+        style: Theme.of(context).textTheme.bodySmall?.copyWith(color: p.textMuted),
       ),
     );
   }

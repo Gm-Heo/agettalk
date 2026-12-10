@@ -437,7 +437,12 @@ pub(super) fn change_error(e: &ChangeError) -> CommandResult {
                 reason: NotStartedReason::TooManyOperations,
             });
         }
-        ChangeError::NotSaved(_) => ErrorCode::ConfigNotSaved,
+        ChangeError::NotSaved(reason) => {
+            // The store's reason (fixed texts and OS error messages, never a path or a secret):
+            // without it a refused write leaves no trace in bridge.log.
+            tracing::warn!(reason = %reason, "a configuration change was not saved");
+            ErrorCode::ConfigNotSaved
+        }
         ChangeError::SaveUnknown(_) => ErrorCode::ConfigSaveUnknown,
         ChangeError::Internal => return internal(),
     };

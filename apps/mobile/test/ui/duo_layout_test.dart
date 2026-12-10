@@ -100,7 +100,7 @@ void main() {
   });
 
   group('room list layout', () {
-    testWidgets('wide: no FAB, the sidebar holds "방 만들기", tapping a room opens the second pane', (t) async {
+    testWidgets('wide: no FAB, the sidebar holds "SSH·DB 방 만들기", tapping a room opens the second pane', (t) async {
       _view(t, const Size(1000, 700));
       final repo = await _repo(t);
       await t.pumpWidget(_app(RoomListScreen(repo: repo)));
@@ -109,8 +109,8 @@ void main() {
 
       expect(find.byType(FloatingActionButton), findsNothing);
       expect(find.byKey(const ValueKey('app-rail')), findsOneWidget);
-      expect(find.descendant(of: find.byKey(const ValueKey('app-rail')), matching: find.text('방 만들기')), findsOneWidget);
-      expect(find.text('방 만들기'), findsOneWidget);
+      expect(find.descendant(of: find.byKey(const ValueKey('app-rail')), matching: find.text('SSH·DB 방 만들기')), findsOneWidget);
+      expect(find.text('SSH·DB 방 만들기'), findsOneWidget);
       expect(find.byKey(const ValueKey('room-create')), findsOneWidget);
       expect(find.byKey(const ValueKey('detail-empty')), findsOneWidget);
 
@@ -136,13 +136,24 @@ void main() {
       await t.pumpWidget(const SizedBox());
     });
 
-    testWidgets('narrow phone keeps the floating button and no sidebar', (t) async {
+    testWidgets('narrow phone: "새 채팅" floating button, SSH·DB in the menu, no sidebar', (t) async {
       _view(t, const Size(400, 800));
       final repo = await _repo(t);
       await t.pumpWidget(_app(RoomListScreen(repo: repo)));
       await t.pump(const Duration(milliseconds: 50));
       expect(find.byType(FloatingActionButton), findsOneWidget);
+      expect(find.byKey(const ValueKey('talk-new-chat')), findsOneWidget);
+      expect(find.text('새 채팅'), findsOneWidget);
+      // SSH·DB 방 만들기는 메뉴 안에만 있다.
+      expect(find.byKey(const ValueKey('room-create')), findsNothing);
+      await t.tap(find.byTooltip('메뉴'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 300));
       expect(find.byKey(const ValueKey('room-create')), findsOneWidget);
+      expect(find.text('SSH·DB 방 만들기'), findsOneWidget);
+      await t.tapAt(const Offset(10, 790));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 300));
       expect(find.byKey(const ValueKey('app-rail')), findsNothing);
       expect(find.byKey(const ValueKey('detail-empty')), findsNothing);
       // 새로고침·메뉴는 앱 바에 그대로 있다.
