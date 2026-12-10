@@ -237,9 +237,9 @@ pub(crate) fn refused_detail(
 ) -> String {
     match forbidden {
         Some(f) => {
-            format!("aiRoot refused={code} forbidden={f} expectedRevision={expected_revision}")
+            format!("change=aiRoot refused={code} forbidden={f} expectedRevision={expected_revision}")
         }
-        None => format!("aiRoot refused={code} expectedRevision={expected_revision}"),
+        None => format!("change=aiRoot refused={code} expectedRevision={expected_revision}"),
     }
 }
 
@@ -324,7 +324,7 @@ impl Ops {
         // A new root is new access for the lanes: refused during the emergency lock.
         if self.state.is_emergency_locked() {
             self.audit_root_attempt(format!(
-                "aiRoot refused=locked expectedRevision={expected_revision}"
+                "change=aiRoot refused=locked expectedRevision={expected_revision}"
             ))
             .await;
             return Err(ChangeError::Locked);
@@ -339,7 +339,7 @@ impl Ops {
                 at: OffsetDateTime::now_utc(),
                 event: bridge_storage::AuditEvent::AiSettingsChanged,
                 device_id: None,
-                detail: Some(format!("aiRoot expectedRevision={expected_revision}")),
+                detail: Some(format!("change=aiRoot expectedRevision={expected_revision}")),
             };
             let call = ops
                 .store
@@ -724,12 +724,23 @@ mod tests {
     fn a_refused_root_is_audited_without_its_path() {
         assert_eq!(
             refused_detail("root_forbidden", Some("home"), 3),
-            "aiRoot refused=root_forbidden forbidden=home expectedRevision=3"
+            "change=aiRoot refused=root_forbidden forbidden=home expectedRevision=3"
         );
         assert_eq!(
             refused_detail("root_not_directory", None, 0),
-            "aiRoot refused=root_not_directory expectedRevision=0"
+            "change=aiRoot refused=root_not_directory expectedRevision=0"
         );
+        // The store refuses an AI event detail that is not `key=value` pairs; the save and
+        // every refusal were lost that way (2026-12-10).
+        use bridge_storage::{AuditEvent, check_event_detail};
+        for d in [
+            refused_detail("root_forbidden", Some("home"), 3),
+            refused_detail("root_not_directory", None, 0),
+            "change=aiRoot refused=locked expectedRevision=1".to_owned(),
+            "change=aiRoot expectedRevision=0".to_owned(),
+        ] {
+            assert!(check_event_detail(AuditEvent::AiSettingsChanged, Some(&d)), "{d}");
+        }
     }
 
     /// A link to a good icon is refused as a link, never followed.
