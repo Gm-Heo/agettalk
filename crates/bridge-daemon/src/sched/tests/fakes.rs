@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use bridge_rooms::challenge::ChallengeKind;
 use bridge_rooms::clock::Clock;
 use bridge_rooms::features::{Feature, OwnerToggles};
-use bridge_rooms::tasks::{Mode, TaskState};
+use bridge_rooms::tasks::TaskState;
 use bridge_storage::history::{OccurrenceClaim, OccurrenceOutcome};
 use bridge_storage::orchestration::{
     CursorAdvance, DRAFT_TTL_MS, MAX_ACTIVE_SCHEDULES, MAX_DRAFTS_PER_OWNER,
@@ -114,6 +114,8 @@ pub(crate) struct EnvData {
     pub(crate) group: Option<String>,
     pub(crate) agents: HashMap<String, AgentInfo>,
     pub(crate) projects: HashMap<String, ProjectInfo>,
+    /// The owner's switches at their default (all off) instead of all on.
+    pub(crate) switches_off: bool,
 }
 
 pub(crate) struct FakeEnv(pub(crate) Mutex<EnvData>);
@@ -129,7 +131,6 @@ impl FakeEnv {
             active: true,
             may_delegate: true,
             accepts_delegation: true,
-            max_mode: Mode::ReadWrite,
         };
         let project = ProjectInfo {
             name: PROJECT.into(),
@@ -142,6 +143,7 @@ impl FakeEnv {
             group: Some(GROUP.into()),
             agents: HashMap::from([(AGENT.to_owned(), agent)]),
             projects: HashMap::from([(PROJECT.to_owned(), project)]),
+            switches_off: false,
         }))
     }
 
@@ -154,7 +156,7 @@ impl OrchEnv for FakeEnv {
     fn owner_toggles(&self) -> OwnerToggles {
         let mut t = OwnerToggles::new();
         for f in Feature::ALL {
-            t.set(f, true);
+            t.set(f, !self.d().switches_off);
         }
         t
     }
@@ -177,7 +179,7 @@ impl OrchEnv for FakeEnv {
     fn project(&self, name: &str) -> Option<ProjectInfo> {
         self.d().projects.get(name).cloned()
     }
-    fn project_allowed(&self, agent_id: &str, project: &str, _: Mode) -> bool {
+    fn project_allowed(&self, agent_id: &str, project: &str) -> bool {
         let d = self.d();
         d.agents.contains_key(agent_id) && d.projects.contains_key(project)
     }
@@ -695,14 +697,13 @@ impl DraftOrigin for FakeOrigin {
     }
 }
 
-pub(crate) fn binding(mode: crate::mcp::Mode) -> Binding {
+pub(crate) fn binding() -> Binding {
     Binding {
         lane_room_id: "lane-1".into(),
         session_id: "s-1".into(),
         generation: 1,
         agent_id: AGENT.into(),
         project_id: PROJECT.into(),
-        mode,
         allowed_tools: BTreeSet::from(["schedule_task".to_owned()]),
         current_task_id: None,
         root_task_id: None,

@@ -352,7 +352,7 @@ impl OrchEnv for FakeEnv {
     fn project(&self, name: &str) -> Option<ProjectInfo> {
         self.d().projects.iter().find(|p| p.name == name).cloned()
     }
-    fn project_allowed(&self, agent_id: &str, project: &str, _mode: Mode) -> bool {
+    fn project_allowed(&self, agent_id: &str, project: &str) -> bool {
         !self
             .d()
             .denied
@@ -484,7 +484,7 @@ impl GroupSink for FakeSink {
 
 // ------------------------------------------------------------------------------------- gates
 
-/// The owner toggle alone decides (the build gates are all off in this build).
+/// The owner toggle alone decides (the build gates are not consulted).
 pub(crate) struct TestGates {
     pub(crate) issuable: bool,
 }
@@ -500,7 +500,7 @@ impl Gates for TestGates {
 
 // ----------------------------------------------------------------------------------- harness
 
-pub(crate) fn agent(id: &str, handle: &str, n: u8, max_mode: Mode) -> AgentInfo {
+pub(crate) fn agent(id: &str, handle: &str, n: u8) -> AgentInfo {
     AgentInfo {
         agent_id: id.to_owned(),
         handle: handle.to_owned(),
@@ -510,7 +510,6 @@ pub(crate) fn agent(id: &str, handle: &str, n: u8, max_mode: Mode) -> AgentInfo 
         active: true,
         may_delegate: true,
         accepts_delegation: true,
-        max_mode,
     }
 }
 
@@ -543,11 +542,15 @@ pub(crate) struct H {
 pub(crate) fn env_default() -> FakeEnv {
     FakeEnv(Mutex::new(EnvData {
         agents: vec![
-            agent("ag-a", "alpha", 1, Mode::ReadWrite),
-            agent("ag-b", "beta", 2, Mode::ReadWrite),
-            agent("ag-c", "gamma", 3, Mode::ReadWrite),
-            agent("ag-d", "delta", 4, Mode::ReadWrite),
-            agent("ag-r", "reader", 5, Mode::Read),
+            agent("ag-a", "alpha", 1),
+            agent("ag-b", "beta", 2),
+            agent("ag-c", "gamma", 3),
+            agent("ag-d", "delta", 4),
+            // MCP off: takes no task (every task may write since 2026-12-10).
+            AgentInfo {
+                accepts_delegation: false,
+                ..agent("ag-r", "nomcp", 5)
+            },
         ],
         projects: vec![project("p", 1), project("q", 2), project("r", 3)],
         denied: BTreeSet::new(),
@@ -630,7 +633,6 @@ impl H {
         &self,
         target: &str,
         project: &str,
-        mode: Mode,
         key: &str,
     ) -> Result<TaskHandle, OrchError> {
         self.o
@@ -641,7 +643,6 @@ impl H {
                 },
                 target: target.into(),
                 project: project.into(),
-                mode,
                 instruction: "run the tests".into(),
                 handoff: false,
                 idempotency_key: key.into(),
@@ -651,10 +652,10 @@ impl H {
     }
 
     /// An owner task, dispatched and `running`.
-    pub(crate) async fn running_owner(&self, target: &str, project: &str, mode: Mode) -> String {
+    pub(crate) async fn running_owner(&self, target: &str, project: &str) -> String {
         let key = format!("gmsg-{target}-{project}");
         let t = self
-            .submit_owner(target, project, mode, &key)
+            .submit_owner(target, project, &key)
             .await
             .unwrap()
             .task_id;
@@ -674,7 +675,6 @@ impl H {
             generation: u64::from(lane.generation),
             agent_id: rec.to_agent,
             project: rec.project,
-            mode: rec.mode,
             task_id: Some(task.to_owned()),
             root_task_id: Some(rec.root_task_id),
             depth: rec.depth,
@@ -699,7 +699,6 @@ impl H {
             generation: 1,
             agent_id: agent_id.into(),
             project: project.into(),
-            mode: Mode::ReadWrite,
             task_id: None,
             root_task_id: None,
             depth: 0,
@@ -711,7 +710,6 @@ impl H {
         run: &RunIdentity,
         target: &str,
         project: &str,
-        mode: Mode,
         handoff: bool,
         key: &str,
     ) -> Result<TaskHandle, OrchError> {
@@ -721,7 +719,6 @@ impl H {
                 caller: Caller::Run(run.clone()),
                 target: target.into(),
                 project: project.into(),
-                mode,
                 instruction: "please review module x".into(),
                 handoff,
                 idempotency_key: key.into(),
@@ -750,11 +747,10 @@ impl H {
         run: &RunIdentity,
         target: &str,
         project: &str,
-        mode: Mode,
         key: &str,
     ) -> String {
         let c = self
-            .delegate(run, target, project, mode, false, key)
+            .delegate(run, target, project, false, key)
             .await
             .unwrap()
             .task_id;
@@ -787,7 +783,7 @@ pub(crate) fn stored(id: &str, state: TaskState, origin: Origin) -> TaskRecord {
         project_id: "prj-p".into(),
         project_file_id: "fid-1".into(),
         root_revision: 1,
-        mode: Mode::Read,
+        mode: Mode::ReadWrite,
         instruction: "x".into(),
         instruction_sha256: sha256(b"x"),
         depth: 0,

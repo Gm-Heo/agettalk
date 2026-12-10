@@ -1076,8 +1076,10 @@ pub fn check_model_args(template: &[String]) -> Result<(), RoomError> {
 
 /// An agent's MCP permission (design `ai-talk-orchestration.md` §7, SEC-MCP-08; owner
 /// 2026-12-08). **Content: inside the digest.** `on`: a lane session of the agent may get an MCP
-/// run token, and the agent may delegate and be delegated to. `rw`: its tokens and tasks may be
-/// read-write (write to its project); otherwise everything of it is read-only.
+/// run token, and the agent may delegate and be delegated to; its tokens and tasks may write to
+/// its project. `rw` **has no effect any more** (owner decision 2026-12-10: the read-only mode is
+/// gone): the Bridge writes `rw: true` with every `on` ([`McpAccess::RW`]), and a stored
+/// `rw: false` (from before) still reads, keeps its digest and means the same as `on`.
 ///
 /// One form only: "off" is `ExecAgentContent::mcp == None`, never `Some` with `on: false`; `rw`
 /// needs `on` ([`check_agent_content`]).
@@ -1088,20 +1090,15 @@ pub struct McpAccess {
 }
 
 impl McpAccess {
-    /// On, read-only.
-    pub const RO: McpAccess = McpAccess {
-        on: true,
-        rw: false,
-    };
-    /// On, read-write.
+    /// On: the form the Bridge writes.
     pub const RW: McpAccess = McpAccess { on: true, rw: true };
 }
 
-/// How much an MCP permission allows: off 0, ro 1, rw 2 (a change to a higher level loosens).
+/// How much an MCP permission allows: off 0, on 1 (a change to a higher level loosens). `rw`
+/// does not count (see [`McpAccess`]).
 pub fn mcp_level(mcp: Option<McpAccess>) -> u8 {
     match mcp {
         None => 0,
-        Some(m) if m.on && m.rw => 2,
         Some(m) if m.on => 1,
         // Not a valid form ([`check_agent_content`]); counted as off.
         Some(_) => 0,
@@ -1110,7 +1107,7 @@ pub fn mcp_level(mcp: Option<McpAccess>) -> u8 {
 
 /// The content an AI group agent adds to its profile. **Inside the digest**
 /// ([`exec_profile_digest_ext`]): `cwdPolicy` decides where it runs, `model` and `modelArgs`
-/// change the executed argv, `mcp` decides whether it gets an MCP token (and rw), so changing any
+/// change the executed argv, `mcp` decides whether it gets an MCP token, so changing any
 /// of them needs the PC owner's approval again. (`handle`, `adapterKind` and `icon` are outside:
 /// display and routing only.)
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1131,11 +1128,6 @@ impl ExecAgentContent {
     /// `mcp:on`.
     pub fn mcp_on(&self) -> bool {
         mcp_level(self.mcp) >= 1
-    }
-
-    /// `mcp:on` with `rw`.
-    pub fn mcp_rw(&self) -> bool {
-        mcp_level(self.mcp) == 2
     }
 }
 
@@ -2677,8 +2669,9 @@ pub(crate) mod tests {
 
     /// The MCP permission: off by default (the default content keeps the plain digest and the
     /// fixed vectors); set, it is inside the digest as a piece of its own after the agent part
-    /// (content without it keeps its digest); ro and rw differ; `rw` without `on` (or `on: false`
-    /// at all: off is `None`) is refused.
+    /// (content without it keeps its digest); a stored legacy `rw: false` keeps its own digest but
+    /// means the same as `on`; `rw` without `on` (or `on: false` at all: off is `None`) is
+    /// refused.
     #[test]
     fn mcp_access_is_inside_the_digest_only_when_set() {
         let spec = win_spec();
@@ -2686,8 +2679,12 @@ pub(crate) mod tests {
         let ext = |c: &ExecAgentContent| exec_profile_digest_ext("exec-1", &spec, c).unwrap();
         assert_eq!(ExecAgentContent::default().mcp, None);
         assert_eq!(ext(&ExecAgentContent::default()), plain);
+        // Stored before 2026-12-10 (the read-only mode is gone).
         let ro = ExecAgentContent {
-            mcp: Some(McpAccess::RO),
+            mcp: Some(McpAccess {
+                on: true,
+                rw: false,
+            }),
             ..ExecAgentContent::default()
         };
         let rw = ExecAgentContent {
@@ -2697,8 +2694,8 @@ pub(crate) mod tests {
         assert_ne!(ext(&ro), plain);
         assert_ne!(ext(&rw), plain);
         assert_ne!(ext(&ro), ext(&rw));
-        assert!(ro.mcp_on() && !ro.mcp_rw());
-        assert!(rw.mcp_on() && rw.mcp_rw());
+        assert!(ro.mcp_on() && rw.mcp_on());
+        assert_eq!(mcp_level(ro.mcp), mcp_level(rw.mcp), "rw does not count");
         assert!(!ExecAgentContent::default().mcp_on());
 
         // The bytes by hand: the agent part as before, then the MCP piece.
@@ -2759,8 +2756,8 @@ pub(crate) mod tests {
             assert!(effective_argv(&[], &c).is_err());
         }
         assert_eq!(mcp_level(None), 0);
-        assert_eq!(mcp_level(Some(McpAccess::RO)), 1);
-        assert_eq!(mcp_level(Some(McpAccess::RW)), 2);
+        assert_eq!(mcp_level(ro.mcp), 1);
+        assert_eq!(mcp_level(Some(McpAccess::RW)), 1);
         assert_eq!(
             mcp_level(Some(McpAccess {
                 on: false,

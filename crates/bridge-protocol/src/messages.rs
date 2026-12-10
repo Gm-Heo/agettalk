@@ -96,6 +96,26 @@ pub const TASK_COMMAND_TYPES: [&str; 5] = [
     "task.reject",
 ];
 
+/// The owner's answer to an agent's confirm card (MCP `request_approval`, PROTOCOL §13.7).
+/// Decoded like [`TASK_COMMAND_TYPES`] (group path); a Bridge without the card feature answers
+/// `feature.disabled` or `room.not_implemented`.
+pub const CONFIRM_COMMAND_TYPES: [&str; 1] = ["confirm.answer"];
+/// The persisted group event of a new confirm card.
+pub const CONFIRM_CARD_EVENT: &str = "confirm.card";
+/// The persisted group event of a card's change (answered, expired, cancelled).
+pub const CONFIRM_CARD_UPDATE_EVENT: &str = "confirm.card.update";
+
+/// `confirm.answer {roomId, cardId, answer}`: the owner picked `answer` (one of the card's
+/// options). The Bridge answers with an `agent.confirm` approve-v1 challenge for that answer;
+/// the card is answered only once that challenge is signed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ConfirmAnswer {
+    pub room_id: String,
+    pub card_id: String,
+    pub answer: String,
+}
+
 /// `task.get` / `task.cancel` / `task.approve` / `task.reject {roomId, taskId}`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]

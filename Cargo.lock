@@ -171,6 +171,7 @@ dependencies = [
  "bridge-admin",
  "eframe",
  "qrcode",
+ "serde_json",
  "tokio",
  "tray-icon",
  "windows-sys 0.61.2",

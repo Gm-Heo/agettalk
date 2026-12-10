@@ -800,12 +800,12 @@ async fn a_removed_participant_loses_its_lanes() {
 }
 
 /// `McpCred::revoke_agent` is wired to the group: an agent removed (`group.remove`) loses every
-/// MCP token at once (a read-only static one too, so even its read tools stop); one turned off
+/// MCP token at once (a static one too, so even its read tools stop); one turned off
 /// on the PC (store only) loses them by the next refresh. Another agent keeps its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removed_or_disabled_participant_loses_its_mcp_tokens() {
     use crate::mcp::tools::FeatureGate;
-    use crate::mcp::{Binding, Mode as McpMode, TokenRegistry};
+    use crate::mcp::{Binding, TokenRegistry};
     use crate::rooms::ai::mcp_cred::{McpCred, NoMcpProfiles};
 
     struct AllOn;
@@ -823,7 +823,7 @@ async fn a_removed_or_disabled_participant_loses_its_mcp_tokens() {
         Arc::new(NoMcpProfiles),
     ));
     assert!(g.r.ai().rooms.set_mcp_cred(cred));
-    // A static read-only token of each agent (as `mcp_reg`'s `static_ro` issues them).
+    // A static token (read tools only) of each agent (as `mcp_reg`'s `static_ro` issues them).
     let token = |agent: &str| {
         registry
             .issue(Binding {
@@ -832,7 +832,6 @@ async fn a_removed_or_disabled_participant_loses_its_mcp_tokens() {
                 generation: 0,
                 agent_id: agent.to_owned(),
                 project_id: String::new(),
-                mode: McpMode::Ro,
                 allowed_tools: BTreeSet::from(["get_messages".to_owned()]),
                 current_task_id: None,
                 root_task_id: None,
@@ -1269,7 +1268,6 @@ fn run_binding(lane: &str, agent: &str, generation: u64) -> crate::mcp::Binding 
         generation,
         agent_id: agent.into(),
         project_id: "app".into(),
-        mode: crate::mcp::Mode::Ro,
         allowed_tools: BTreeSet::from(["schedule_task".to_owned()]),
         current_task_id: None,
         root_task_id: None,
@@ -1330,6 +1328,62 @@ async fn schedule_commands_without_a_scheduler() {
     )
     .await;
     assert_eq!(code(&ev), RoomError::PermDenied.code());
+}
+
+/// Shutdown race: once `stop_scheduler` ran, a switch turned on later builds nothing (no
+/// orchestrator, no scheduler), whatever stores were given. Before the stop, the same wiring
+/// does build (so the refusal is the stop's, not the fakes').
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_late_orchestration_build_after_stop() {
+    use bridge_rooms::features::{Feature, OwnerToggles};
+    let stores = || crate::rooms::live::ai_rooms::OrchStartup {
+        task_store: Some(Arc::new(crate::orch::tests::fakes::FakeStore::default())
+            as Arc<dyn crate::orch::TaskStore>),
+        sched_store: Some(Arc::new(crate::sched::tests::fakes::FakeStore::default())
+            as Arc<dyn crate::sched::ports::SchedStore>),
+        ..Default::default()
+    };
+    let on = |features: &[Feature]| {
+        let mut t = OwnerToggles::new();
+        for f in features {
+            t.set(*f, true);
+        }
+        t
+    };
+    let all = [
+        Feature::McpServer,
+        Feature::McpRead,
+        Feature::Delegation,
+        Feature::Scheduler,
+    ];
+
+    // Stopped before anything was built: neither is built later.
+    let g = group_rig().await;
+    let _gid = group(&g).await;
+    assert!(g.r.live.enable_orchestration(stores()).await);
+    let w = g.r.live.orch_wire().unwrap();
+    assert!(w.slot.get().is_none(), "every switch off: nothing built");
+    g.r.live.stop_scheduler();
+    assert!(w.is_stopped());
+    w.gate().set_toggles(on(&all));
+    g.r.live.start_orchestration(&w).await;
+    assert!(w.slot.get().is_none(), "no orchestrator after the stop");
+    assert!(w.scheduler().is_none(), "no scheduler after the stop");
+
+    // The orchestrator built before the stop; the scheduler's switch turned on after it: no
+    // scheduler.
+    let g = group_rig().await;
+    let _gid = group(&g).await;
+    assert!(g.r.live.enable_orchestration(stores()).await);
+    let w = g.r.live.orch_wire().unwrap();
+    w.gate().set_toggles(on(&all[..3]));
+    g.r.live.start_orchestration(&w).await;
+    assert!(w.slot.get().is_some(), "built before the stop");
+    assert!(w.scheduler().is_none(), "`scheduler` still off");
+    g.r.live.stop_scheduler();
+    w.gate().set_toggles(on(&all));
+    g.r.live.start_orchestration(&w).await;
+    assert!(w.scheduler().is_none(), "no scheduler after the stop");
 }
 
 /// A draft's origin (`GroupDraftOrigin`): the last group message handed to the calling run's
@@ -1563,7 +1617,7 @@ async fn task_state_is_stored_before_it_is_sent() {
     let (_ga, mut rx) = g.r.live.register(A);
     let gid = group(&g).await;
     let payload = json!({"v": 1, "roomId": gid, "taskId": "tsk-1", "rootTaskId": "tsk-1",
-        "from": "owner", "to": "claude", "project": "app", "mode": "ro",
+        "from": "owner", "to": "claude", "project": "app", "mode": "rw",
         "state": "queued", "depth": 0, "since": "2026-12-08T00:00:00.000Z"});
     let row = OutboxRow {
         id: 1,
@@ -1799,3 +1853,5 @@ async fn the_emergency_lock_drops_kept_texts_and_waiting_deliveries() {
     // after the lock lifts waits for it (SEC-TALK-09).
     assert!(g.r.ai().group_holds_folder_for_test(&l1));
 }
+
+mod confirm;

@@ -225,7 +225,8 @@ pub struct TaskRecord {
     pub project_id: String,
     pub project_file_id: String,
     pub root_revision: u64,
-    /// `ro` or `rw` (`bridge_rooms::tasks::Mode::as_str`).
+    /// `rw` (`bridge_rooms::tasks::Mode::as_str`); a legacy `ro` (before 2026-12-10) still reads
+    /// and means the same.
     pub mode: String,
     /// One of [`TASK_STATES`]. Changed only by [`History::transition_task`].
     pub state: String,

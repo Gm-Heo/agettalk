@@ -5,10 +5,12 @@
 //!
 //! - The same size, shape and seed always give the same dots ([`Grain::new`]), at most
 //!   [`MAX_POINTS`] of them.
-//! - At rest nothing moves and [`Grain::step`] asks for no frame: only a pointer that moves the
-//!   dots, or dots on their way back, ask for one.
-//! - With motion off ([`Grain::step`]'s `motion`), the dots stay where they are drawn, and any
-//!   that were moved are put back at once.
+//! - With motion on, the whole ridge undulates slowly like water ([`Grain::wave`], driven by the
+//!   GUI's elapsed time): a travelling wave of a few pixels, under the pointer's push.
+//! - Without the wave and at rest nothing moves and [`Grain::step`] asks for no frame: only a
+//!   pointer that moves the dots, or dots on their way back, ask for one.
+//! - With motion off ([`Grain::step`]'s or [`Grain::wave`]'s `motion`), the dots stay where they
+//!   are drawn, and any that were moved are put back at once.
 //! - Only for the home screen, empty lists and connection guides: never behind security texts,
 //!   approvals, confirmation phrases or the emergency lock.
 
@@ -38,6 +40,26 @@ const HOME: f32 = 0.05;
 const STILL: f32 = 0.01;
 /// The shortest step: a frame that reports no time still moves the dots.
 const MIN_DT: f32 = 1.0 / 240.0;
+
+/// The idle wave: the seconds one crest takes to pass a point, and its length (logical px).
+pub const WAVE_PERIOD: f64 = 8.0;
+pub const WAVE_LENGTH: f32 = 360.0;
+/// The idle wave's height (logical px): this share of the backdrop's height, within
+/// [`WAVE_MIN`]..[`WAVE_MAX`].
+const WAVE_SHARE: f32 = 0.035;
+pub const WAVE_MIN: f32 = 2.5;
+pub const WAVE_MAX: f32 = 5.0;
+/// The sideways sway, as a share of the height.
+const WAVE_SWAY: f32 = 0.35;
+/// A second, slower and shorter swell running the other way, as a share of the first: the
+/// surface never repeats exactly.
+const SWELL: f32 = 0.35;
+const SWELL_PERIOD: f64 = 13.0;
+const SWELL_LENGTH: f32 = 210.0;
+/// How far each dot's phase is off the wave's (radians): water, not a rigid sheet.
+const PHASE_JITTER: f32 = 0.6;
+/// How much each layer follows the wave: the far, faint layers less.
+const LAYER_WAVE: [f32; 3] = [1.0, 0.8, 0.6];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrainShape {
@@ -78,6 +100,10 @@ pub struct Grain {
     moved: Vec<[f32; 2]>,
     /// No dot is away from home.
     still: bool,
+    /// Each dot's phase offset in the idle wave (radians).
+    phase: Vec<f32>,
+    /// The idle wave's time (seconds), `None` with motion off or before [`Grain::wave`].
+    wave_t: Option<f64>,
 }
 
 /// SplitMix64: small, fixed, and the same on every platform.
@@ -167,6 +193,11 @@ impl Grain {
             });
         }
         let moved = vec![[0.0; 2]; home.len()];
+        // From a stream of its own, so the dots are where they always were.
+        let mut rng = Rng(seed ^ 0x5741_5645_5741_5645);
+        let phase = (0..home.len())
+            .map(|_| (rng.unit() * 2.0 - 1.0) * PHASE_JITTER)
+            .collect();
         Grain {
             width,
             height,
@@ -175,6 +206,8 @@ impl Grain {
             home,
             moved,
             still: true,
+            phase,
+            wave_t: None,
         }
     }
 
@@ -196,16 +229,60 @@ impl Grain {
         self.still
     }
 
-    /// The dots where they are now.
+    /// The dots where they are now: home, pushed, and on the idle wave.
     pub fn points(&self) -> impl Iterator<Item = Dot> + '_ {
-        self.home.iter().zip(&self.moved).map(|(h, m)| Dot {
-            x: h.x + m[0],
-            y: h.y + m[1],
-            layer: h.layer,
-        })
+        use std::f32::consts::TAU;
+        // The wave's phase now, in turns, from f64 so a long-running app keeps its precision.
+        let wave = self.wave_t.map(|t| {
+            let amp = (self.height * WAVE_SHARE).clamp(WAVE_MIN, WAVE_MAX);
+            let main = (t / WAVE_PERIOD).rem_euclid(1.0) as f32;
+            let swell = (t / SWELL_PERIOD).rem_euclid(1.0) as f32;
+            (amp, main, swell)
+        });
+        self.home
+            .iter()
+            .zip(&self.moved)
+            .zip(&self.phase)
+            .map(move |((h, m), ph)| {
+                let (wx, wy) = match wave {
+                    Some((amp, main, swell)) => {
+                        let a = amp * LAYER_WAVE[usize::from(h.layer.min(2))];
+                        let p = TAU * (h.x / WAVE_LENGTH - main) + ph;
+                        // The swell runs the other way.
+                        let q = TAU * (h.x / SWELL_LENGTH + swell) + ph * 0.5;
+                        (
+                            a * WAVE_SWAY * p.cos(),
+                            a * (p.sin() + SWELL * q.sin()) / (1.0 + SWELL),
+                        )
+                    }
+                    None => (0.0, 0.0),
+                };
+                Dot {
+                    x: h.x + m[0] + wx,
+                    y: h.y + m[1] + wy,
+                    layer: h.layer,
+                }
+            })
     }
 
-    /// The farthest any dot is from home (logical px).
+    /// Sets the idle wave to `time` (seconds since any fixed start: the GUI's elapsed time).
+    /// Returns whether it wants frames: always with `motion` on (and dots to move), never with
+    /// it off, which stops the wave and leaves the dots where they are drawn.
+    pub fn wave(&mut self, time: f64, motion: bool) -> bool {
+        if !motion || self.home.is_empty() || !time.is_finite() {
+            self.wave_t = None;
+            return false;
+        }
+        self.wave_t = Some(time);
+        true
+    }
+
+    /// Whether the idle wave is moving the dots.
+    pub fn is_waving(&self) -> bool {
+        self.wave_t.is_some()
+    }
+
+    /// The farthest any dot has been pushed from home (logical px; the idle wave not counted).
     pub fn max_moved(&self) -> f32 {
         self.moved
             .iter()
@@ -225,6 +302,7 @@ impl Grain {
     /// dots are put back home at once and stay there).
     pub fn step(&mut self, dt: f32, push: Option<Push>, motion: bool) -> bool {
         if !motion {
+            self.wave_t = None;
             if !self.still {
                 self.reset();
             }

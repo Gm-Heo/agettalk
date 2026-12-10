@@ -1,7 +1,8 @@
 //! The real [`FeatureGate`]: `bridge_rooms::features::effective` (build gate AND the owner's
 //! runtime toggle AND every dependency), with the owner's toggles from the store's `ai_features`
-//! row (design §13). Every build gate is `false` in this build, so every feature is off whatever
-//! the owner toggled; [`any_build_gate_on`] lets the daemon skip even reading the store then.
+//! row (design §13). Every build gate is on in this build (owner decision 2026-12-10), so the
+//! owner's switches (default off) decide; [`any_build_gate_on`] lets a build with every gate off skip
+//! even reading the store.
 //!
 //! The toggles are a snapshot: [`OwnerFeatureGate::set_toggles`] after the store changed them
 //! (the PC's admin path) and once at startup.
@@ -13,8 +14,8 @@ use bridge_rooms::features::{self, Feature, OwnerToggles};
 
 use super::tools::FeatureGate;
 
-/// Whether any build gate is on. `false` in this build: nothing MCP or orchestration related
-/// starts, reads the store or listens.
+/// Whether any build gate is on (`true` in this build). When `false`, nothing MCP or orchestration
+/// related starts, reads the store or listens.
 pub fn any_build_gate_on() -> bool {
     Feature::ALL.into_iter().any(features::build_enabled)
 }
@@ -80,8 +81,7 @@ mod tests {
             feature::MCP_SERVER,
             feature::MCP_READ,
             feature::MCP_POST,
-            feature::DELEGATION_READ,
-            feature::DELEGATION_WRITE,
+            feature::DELEGATION,
             feature::MCP_SCHEDULE_DRAFT,
             feature::MCP_APPROVAL_REQUEST,
         ] {
@@ -90,18 +90,24 @@ mod tests {
         assert!(feature_named("shell").is_none());
     }
 
-    /// This build: every build gate is off, so nothing is in effect even with every toggle on.
+    /// This build: every build gate is on (owner decision 2026-12-10), so the owner's switches
+    /// decide: default off ⇒ nothing in effect; every switch on ⇒ everything.
     #[test]
-    fn everything_is_off_in_this_build() {
-        assert!(!any_build_gate_on());
+    fn owner_switches_decide_in_this_build() {
+        assert!(any_build_gate_on());
+        let g = OwnerFeatureGate::default();
+        for f in Feature::ALL {
+            assert!(!g.toggles().is_on(f));
+            assert!(!g.enabled(f.as_str()), "{}", f.as_str());
+        }
         let all: BTreeMap<String, bool> = Feature::ALL
             .into_iter()
             .map(|f| (f.as_str().to_owned(), true))
             .collect();
-        let g = OwnerFeatureGate::new(toggles_from(&all));
+        g.set_toggles(toggles_from(&all));
         for f in Feature::ALL {
             assert!(g.toggles().is_on(f));
-            assert!(!g.enabled(f.as_str()), "{}", f.as_str());
+            assert!(g.enabled(f.as_str()), "{}", f.as_str());
         }
         assert!(!g.enabled("unknown"));
     }

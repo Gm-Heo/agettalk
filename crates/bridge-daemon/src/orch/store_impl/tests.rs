@@ -166,7 +166,6 @@ async fn every_task_field_round_trips() {
         idempotency_key: "c1".into(),
         depth: 2,
         handoff: false,
-        mode: Mode::Read,
         ..rec("tsk-1")
     };
     assert_eq!(submit(&s, &child).await, Submitted::Created);
@@ -476,8 +475,9 @@ async fn runs_record_their_delivery() {
     h.close().await.unwrap();
 }
 
-/// The store reads: a standing approval is asked for as `delegate.read` of the target's profile
-/// with the delegating agent; a schedule is seen as its approved view.
+/// The store reads: a standing approval is asked for as `delegate.write` of the target's profile
+/// with the delegating agent (a legacy `delegate.read` grant of the same scope is never used);
+/// a schedule is seen as its approved view.
 #[tokio::test]
 async fn standing_approvals_and_schedules_come_from_the_store() {
     let root = TestRoot::new();
@@ -495,7 +495,7 @@ async fn standing_approvals_and_schedules_come_from_the_store() {
     assert_eq!(
         u,
         StandingUse {
-            action: bridge_storage::orchestration::StandingAction::DelegateRead,
+            action: bridge_storage::orchestration::StandingAction::DelegateWrite,
             from_agent: Some("ag-a".into()),
             to_agent_profile_id: "ag-b".into(),
             to_profile_digest: [2; 32],
@@ -503,6 +503,18 @@ async fn standing_approvals_and_schedules_come_from_the_store() {
         }
     );
     assert_eq!(at, i64::try_from(WALL0).unwrap());
+    // A legacy `delegate.read` grant (from when it meant read-only work) of the same scope never
+    // authorizes a task now that every task may write.
+    let legacy = StandingUse {
+        action: bridge_storage::orchestration::StandingAction::DelegateRead,
+        ..u.clone()
+    };
+    records
+        .standing
+        .lock()
+        .unwrap()
+        .push(("sa-0".into(), legacy, 5));
+    assert_eq!(s.consume_standing_approval(&scope, WALL0).await, Ok(None));
     records.standing.lock().unwrap().push(("sa-1".into(), u, 1));
     assert_eq!(
         s.consume_standing_approval(&scope, WALL0).await,
@@ -522,12 +534,14 @@ async fn standing_approvals_and_schedules_come_from_the_store() {
     assert_eq!(view, approved_view(&sched));
     assert_eq!(view.agent_id, "ag-b");
     assert_eq!(view.project, "q");
-    assert_eq!(view.mode, Mode::Read);
+    // A legacy `ro` record reads as rw (no read-only mode since 2026-12-10).
+    assert_eq!(view.mode, Mode::ReadWrite);
     assert!(!view.active);
     h.close().await.unwrap();
 }
 
-/// A schedule record of `ag-b` in `q`, read-only. Only the fields the view uses matter here.
+/// A schedule record of `ag-b` in `q`, stored with the legacy `mode: "ro"` (before 2026-12-10).
+/// Only the fields the view uses matter here.
 fn bridge_storage_schedule(id: &str) -> ScheduleRecord {
     let text = json!({
         "id": id,
@@ -589,7 +603,6 @@ async fn restart_recovery_lists_and_settles_every_open_task() {
         from_project: None,
         from_label: "owner".into(),
         depth: 0,
-        mode: Mode::Read,
         handoff: false,
         ..rec(id)
     };
@@ -674,7 +687,6 @@ async fn restart_recovery_lists_and_settles_every_open_task() {
             },
             target: "alpha".into(),
             project: "p".into(),
-            mode: Mode::Read,
             instruction: "run the tests".into(),
             handoff: false,
             idempotency_key: "gmsg=1@x".into(),

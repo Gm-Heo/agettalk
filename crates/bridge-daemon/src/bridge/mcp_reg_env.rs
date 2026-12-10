@@ -31,7 +31,7 @@ use crate::admin::mcp_reg::store::{
     StaticTokenIssuer, StoreError, StoreFut,
 };
 use crate::mcp::tools::Tool;
-use crate::mcp::{Binding, Mode, TokenRegistry};
+use crate::mcp::{Binding, TokenRegistry};
 
 /// The lane id of every static token's binding (no lane runs under it).
 const STATIC_LANE: &str = "static";
@@ -93,6 +93,18 @@ pub(crate) struct OpsMcpRegStore {
     pub(super) ops: Weak<Ops>,
 }
 
+/// The MCP port: the saved `mcp_settings.port`, or [`MCP_DEFAULT_PORT`] when none is saved (or
+/// the read failed), as the PC's MCP screen shows it and `mcpApply` writes it into a CLI's
+/// config. The listener still opens only while `mcp_server` is in effect.
+pub(crate) async fn stored_or_default_port(store: &bridge_storage::StoreHandle) -> u16 {
+    store
+        .mcp_settings()
+        .await
+        .ok()
+        .flatten()
+        .map_or(bridge_admin::proto::MCP_DEFAULT_PORT, |m| m.port)
+}
+
 impl OpsMcpRegStore {
     fn ops(&self) -> Result<Arc<Ops>, StoreError> {
         self.ops.upgrade().ok_or(StoreError::ShuttingDown)
@@ -113,14 +125,27 @@ impl OpsMcpRegStore {
         }
         let runtime = wire.runtime.clone();
         let store = ops.store.clone();
+        let live = live.clone();
+        let switches_changed = toggles.is_some();
         ops.runtime.spawn(async move {
-            // The port as stored now (a toggle change keeps the saved port).
+            // The listener first: it never waits for an orchestrator's task recovery below.
+            // The port as stored now (a toggle change keeps the saved port); none saved: the
+            // default port, as the PC shows and the CLI registration writes.
             let port = match port {
                 Some(p) => Some(p),
-                None => store.mcp_settings().await.ok().flatten().map(|m| m.port),
+                None => Some(stored_or_default_port(&store).await),
             };
             if let Err(e) = runtime.reconcile(port).await {
                 tracing::warn!(error = %e, "MCP stays off after the owner's change");
+            }
+            // MCP turned off revokes every run token: their pending confirm cards end now.
+            if let Some(ai) = live.ai.get() {
+                ai.confirm_sweep();
+            }
+            // A switch turned on builds the orchestrator / scheduler now (not at the next start;
+            // nothing once the Bridge is shutting down).
+            if switches_changed {
+                live.start_orchestration(&wire).await;
             }
         });
     }
@@ -279,11 +304,14 @@ pub(crate) struct RegistryStaticTokens {
     pub(super) registry: Arc<TokenRegistry>,
 }
 
-/// The read tools a static token may see (never a mutating one).
+/// The read tools a static token may see (never a mutating one, nor `get_approval_result`,
+/// which reads a run's own cards). A static token belongs to no lane and no task, so it gets no
+/// tool that posts, queues or drafts; this is the token's tool scope, not a read-only mode (that
+/// mode is gone since 2026-12-10).
 fn read_tools() -> std::collections::BTreeSet<String> {
     Tool::ALL
         .iter()
-        .filter(|t| !t.mutating())
+        .filter(|t| !t.mutating() && !t.run_only())
         .map(|t| t.name().to_owned())
         .collect()
 }
@@ -298,7 +326,6 @@ impl StaticTokenIssuer for RegistryStaticTokens {
             generation: 0,
             agent_id: profile_id.to_owned(),
             project_id: String::new(),
-            mode: Mode::Ro,
             allowed_tools: read_tools(),
             current_task_id: None,
             root_task_id: None,
@@ -348,13 +375,14 @@ mod tests {
         assert!((16..=128).contains(&text.len()));
         assert_eq!(a.hash, bridge_rooms::challenge::sha256(text.as_bytes()));
         let bind = registry.lookup(&text).expect("live");
-        assert_eq!(bind.mode, Mode::Ro);
         assert!(
             bind.allowed_tools
                 .iter()
                 .all(|n| { Tool::from_name(n).is_some_and(|t| !t.mutating()) })
         );
         assert!(!bind.allowed_tools.contains("delegate_task"));
+        // A static token belongs to no run: it never reads a run's confirm cards.
+        assert!(!bind.allowed_tools.contains("get_approval_result"));
         // A second issue replaces the first.
         let a2 = t.issue("prof-a").unwrap();
         assert!(registry.lookup(&text).is_none());

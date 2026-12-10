@@ -11,8 +11,6 @@
 //!   token's binding, the scheduler); there is no `FromStr`, `From<&str>` or `Deserialize`, so
 //!   text an agent printed can never become a caller (T66, SEC-DLG-07).
 
-use bridge_rooms::tasks::Mode;
-
 /// Why a system principal acts.
 ///
 /// No `FromStr` / `Deserialize`: never parsed from anything a phone or an agent sent.
@@ -102,7 +100,6 @@ pub struct RunIdentity {
     pub agent_id: String,
     /// The project name the run's lane works in.
     pub project: String,
-    pub mode: Mode,
     /// The task this run executes; `None` for a lane the owner talks to directly.
     pub task_id: Option<String>,
     pub root_task_id: Option<String>,
@@ -118,10 +115,6 @@ impl RunIdentity {
             generation: b.generation,
             agent_id: b.agent_id.clone(),
             project: b.project_id.clone(),
-            mode: match b.mode {
-                crate::mcp::Mode::Ro => Mode::Read,
-                crate::mcp::Mode::Rw => Mode::ReadWrite,
-            },
             task_id: b.current_task_id.clone(),
             root_task_id: b.root_task_id.clone(),
             depth: u32::from(b.depth),

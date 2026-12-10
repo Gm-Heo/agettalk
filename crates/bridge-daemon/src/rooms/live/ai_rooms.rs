@@ -409,7 +409,7 @@ impl Live {
             if ai.group_wired() {
                 caps.push(group::GROUP_CAPABILITY);
                 // `ai.orch.v1` / `ai.sched.v1` only while the orchestrator / scheduler exists and
-                // its gates are in effect (PROTOCOL §13; none in this build).
+                // its gates are in effect (PROTOCOL §13; the owner's switches, default off).
                 caps.extend(ai.orch_capabilities());
             }
         }

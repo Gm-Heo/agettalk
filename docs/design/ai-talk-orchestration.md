@@ -25,7 +25,7 @@
 6. 격리는 없다. 잠금은 Bridge가 쓰는 입력의 순서만 정한다(§7 한계).
 7. 시스템 주체(스케줄러 등)가 한 일은 모두 감사에 남고, 승인된 레코드 밖의 일은 하지 않는다.
 
-> **`ro`는 권고일 뿐이다 — sandbox로 강제되지 않는다 (2026-12-09 보안 리뷰, THREAT_MODEL T80/T84).** 읽기 전용(`ro`) 작업·토큰·lane이라도 CLI는 사용자 권한으로 프로젝트 폴더를 쓸 수 있다. Bridge가 막는 것은 rw 입력의 순서(잠금·fence)와 MCP 도구 목록뿐이다. 그래서 ro 위임을 서명 없이 보내는 상시 승인은 사실상 쓰기를 미리 승인하는 것과 같다. **`standing_approvals`, `delegation_read`, `delegation_write` 게이트는 소유자가 결정할 때까지 꺼 둔다.** 이 문서의 "ro"는 "Bridge가 쓰기 잠금을 주지 않는다"는 뜻으로만 읽는다.
+> **읽기 전용(`ro`) 모드는 없다 (소유자 결정 2026-12-10, SEC-OPEN-01 closed, THREAT_MODEL T80/T84).** 예전 `ro` 작업·토큰·lane은 sandbox로 강제되지 않았으므로(2026-12-09 보안 리뷰) 제거했다. 에이전트의 MCP 접근·MCP 토큰·lane·위임 작업·상시 승인은 모두 쓰기로 다룬다. 보호는 CLI 자체의 승인 요청과 agettalk의 승인 전달이다(권한 생략 플래그에 경고를 붙이지 않음). 프로젝트 쓰기 잠금·순서·handoff fence는 **충돌 방지용**으로 남는다. 위임 스위치는 `delegation_read` 하나(이름은 저장 호환을 위해 유지, `delegation_write`는 없앰). wire·저장은 `ro`/`rw`를 받아 쓰기로 읽고 늘 `rw`를 쓴다. 아래 본문의 ro 관련 문장은 이 결정으로 대체된다.
 
 ### 1.1 저장소 지침 확인 (2026-12-08)
 
@@ -46,7 +46,7 @@
 | 테이블 | 내용 |
 |---|---|
 | `schedule` | 승인된 스케줄 레코드: 정규화된 정의, 소유자 서명·PC 확인 기록, digest, `nextDueUtc`, 커서, 상태(`active`·`paused`·`needs_reapproval`·`ended`) |
-| `standing_approval` | 범위(대상·프로젝트·모드 ro만), 만료(≤ 30일), 남은 횟수 |
+| `standing_approval` | 범위(위임 에이전트·대상·프로젝트), 만료(≤ 30일), 남은 횟수. 위임 작업에만 쓰이고 CLI/PTY 권한 프롬프트에는 답하지 않음 |
 | `mcp_registration` | CLI별 등록 상태: 마지막으로 쓴 파일 hash, 소유 지문, 백업 세대 |
 | `cli_verified_version` | 소유자가 실제 체크리스트 뒤 표시한 (adapter, 버전 범위) |
 | `ai_features` 상태 행 | 소유자 런타임 토글(§14) |
@@ -138,8 +138,8 @@
 - 프로젝트 쓰기 잠금은 **작업당 하나**이며 dispatch 때 **원자적으로** 잡는다. 잡을 때마다 새 fence를 준다. Bridge가 lane에 쓰기 **직전**에 fence를 다시 확인한다. 오래된 fence의 쓰기는 거부한다.
 - 부모가 잠금을 가진 채 **같은 프로젝트**에 쓰기를 위임하면 `handoff:true`가 필요하다. 부모 → `waiting_child`가 되고 부모 fence는 무효, 자식이 새 fence를 받는다. 자식이 끝나면 부모가 새 fence를 받는다. `handoff`가 없으면 즉시 `lock.ancestor_holds`(대기하지 않음, 교착 방지).
 - 조상이 아닌 보유자: 큐에서 대기, 10분 뒤 `failed{lock_timeout}`.
-- **한계(명시):** 잠금은 Bridge가 쓰는 입력의 순서만 정한다. 이미 실행 중인 CLI가 스스로 파일을 쓰는 것은 막지 못한다(격리 없음, TG-D9). 문서·UI에서 "충돌을 막는다"고 쓰지 않는다.
-- 읽기 전용(ro) 작업은 잠금이 없다. 대상 프로필이 ro여야 한다.
+- **한계(명시):** 잠금은 충돌 방지용이며 보안 경계가 아니다. 잠금은 Bridge가 쓰는 입력의 순서만 정한다. 이미 실행 중인 CLI가 스스로 파일을 쓰는 것은 막지 못한다(격리 없음, TG-D9). 문서·UI에서 "충돌을 막는다"고 쓰지 않는다.
+- 모든 작업이 잠금을 잡는다(읽기 전용 작업은 없다, 2026-12-10). 한 프로젝트에는 한 번에 한 작업만 dispatch된다.
 - git worktree는 **범위 밖**(P4 선택 항목, 지금은 하지 않음).
 
 ## 6. 재시작 복구
@@ -170,8 +170,8 @@
   8. 인증 실패는 사유와 관계없이 **같은 401**
 - 한도: 토큰당 동시 4·분당 60, 전체 동시 16, 호출당 10초.
 - `GET`은 405. 메서드: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`(자세한 내용은 PROTOCOL §13).
-- **실행 토큰**: lane 세션 시작 때 `launch.rs`가 만든다(32바이트). 묶임: `{laneRoomId, sessionId, generation, agentId, projectId, mode(ro/rw), 허용 도구 집합, 현재 taskId, rootTaskId, depth}`. 세션 종료·프로필·root 변경 시 폐기. **긴급 차단은 레지스트리의 모든 토큰(lane ro·rw, 정적)을 폐기하고, 차단 중에는 읽기를 포함한 모든 도구를 거부한다**(T74). 정적 토큰은 리스너 재시작·긴급 차단과 함께 사라지고 프로젝트에 묶이지 않는다(THREAT_MODEL 참고). 도구 인자에는 **신원 필드가 없다**(있으면 거부).
-- `launch.rs` 환경 변수 규칙은 **예외 하나**: Bridge가 만든 `AGETTALK_MCP_URL`, `AGETTALK_MCP_TOKEN`. 프로필 플래그 `mcp:on`(과 `rw`)은 digest 안에 있다: 확장 digest 끝에 설정됐을 때만 `LP("agettalk-exec-mcp-v1") ‖ LP(on) ‖ LP(rw)`를 붙이므로 `mcp`가 없는 프로필의 digest·고정 벡터는 그대로다(`bridge_rooms::exec_profile::exec_profile_digest_ext`).
+- **실행 토큰**: lane 세션 시작 때 `launch.rs`가 만든다(32바이트). 묶임: `{laneRoomId, sessionId, generation, agentId, projectId, 허용 도구 집합, 현재 taskId, rootTaskId, depth}`(모드 없음, 2026-12-10). 세션 종료·프로필·root 변경 시 폐기. **긴급 차단은 레지스트리의 모든 토큰(lane, 정적)을 폐기하고, 차단 중에는 읽기를 포함한 모든 도구를 거부한다**(T74). 정적 토큰은 리스너 재시작·긴급 차단과 함께 사라지고 프로젝트에 묶이지 않는다(THREAT_MODEL 참고). 도구 인자에는 **신원 필드가 없다**(있으면 거부).
+- `launch.rs` 환경 변수 규칙은 **예외 하나**: Bridge가 만든 `AGETTALK_MCP_URL`, `AGETTALK_MCP_TOKEN`. 프로필 플래그 `mcp:on`(과 효과 없는 호환 필드 `rw`)은 digest 안에 있다: 확장 digest 끝에 설정됐을 때만 `LP("agettalk-exec-mcp-v1") ‖ LP(on) ‖ LP(rw)`를 붙이므로 `mcp`가 없는 프로필의 digest·고정 벡터는 그대로다(`bridge_rooms::exec_profile::exec_profile_digest_ext`).
 - 같은 사용자 권한의 다른 프로세스가 토큰을 훔칠 수 있다는 점은 한계로 남는다(T74): 토큰은 세션 수명·읽기/변경 범위로 제한한다.
 
 ## 8. 도구 계약
@@ -184,16 +184,17 @@
 | `list_projects` | — | 프로젝트 이름(경로 아님) |
 | `send_message` | `text ≤ 16K`, `taskId?`, `final?`, `conditionMet?`, `completionCode?` | 그룹에 **그 에이전트로** 게시. 데이터이며 **라우팅 없음**. `final:true` + 그 dispatch의 `completionCode`가 그 실행의 작업 완료 신호. 살아 있는 토큰·완료 코드가 든 텍스트는 거부(`message.contains_secret`) |
 | `get_messages` | `afterSeq?`, `limit ≤ 50` | 그룹 메시지 읽기 |
-| `delegate_task` | `target`, `project`, `instruction ≤ 16K`, `mode`, `handoff?`, `idempotencyKey` | 아래 검사 순서. 같은 (실행, key)는 같은 `taskId` |
-| `ask_agent` | `delegate_task`의 ro 형태 | ro 위임 |
-| `request_review` | `target`, `project`, `subject`, `ref?` | ro, kind `review` |
+| `delegate_task` | `target`, `project`, `instruction ≤ 16K`(위임은 ≤ 2048바이트), `mode?`(무시, `rw`/예전 `ro`), `handoff?`, `idempotencyKey` | 아래 검사 순서. 같은 (실행, key)는 같은 `taskId` |
+| `ask_agent` | `delegate_task`의 질문 형태 | 위임(쓰기 작업, 잠금) |
+| `request_review` | `target`, `project`, `subject`, `ref?` | 위임(쓰기 작업, 잠금), kind `review` |
 | `get_task_status` / `get_task_result` | `taskId` | 자기 작업 또는 같은 root 트리 |
 | `schedule_task` | 반복·지시문 등 구조화 필드(프로젝트·에이전트는 인자가 아니라 토큰 바인딩) | **초안(draft)만** 만들고 확인 카드를 게시한다(§11.1). 활성화 불가. 실행당 열린 초안 3, 30분 만료. 모호한 값은 오류로 되묻게 함 |
-| `request_approval` | `title`, `detail`, `options?` | 카드 "에이전트의 확인 요청 — Bridge는 실행을 통제하지 않습니다". **아무 권한도 주지 않음** |
+| `request_approval` | `title`, `detail`, `options?`(1..4, 기본 "예"/"아니요") | 카드 "에이전트의 확인 요청 — Bridge는 실행을 통제하지 않습니다"를 만들고 바로 `cardId`를 돌려줌(블로킹 없음, §8.2). **아무 권한도 주지 않음** |
+| `get_approval_result` | `cardId` | 자기 실행의 카드 상태 `pending`·`answered`(+`answer`)·`expired`·`cancelled`(§8.2) |
 
 `delegate_task` 검사 순서(앞에서 실패하면 즉시 거부, 기록은 거부 사유만):
 
-1. 기능 스위치 → 2. 호출자의 위임 권한 → 3. 대상이 활성이고 위임 허용 → 4. 양쪽 프로젝트 권한 → 5. rw는 대상 프로필이 rw이고 잠금 정책 통과 → 6. 순환·한도·예산 → 7. 승인 정책(§12).
+1. 기능 스위치 → 2. 호출자의 위임 권한 → 3. 대상이 활성이고 위임 허용 → 4. 양쪽 프로젝트 권한 → 5. 대상 프로필이 MCP 켜짐이고 잠금 정책 통과 → 6. 순환·한도·예산 → 7. 승인 정책(§12).
 
 ### 8.1 P3e2에서 정한 것 (코드 작성, 컴파일·시험 전)
 
@@ -206,8 +207,17 @@
 - **`request_review`**: 자체 멱등 키가 없으므로 `review-` + sha256(길이 접두 target, project, subject, ref) 앞 16바이트를 쓴다(같은 실행의 같은 대상·프로젝트·검토만 한 작업).
 - **데몬 배선**(`rooms/live/ai_rooms/group/orch_wire.rs`): 토큰 레지스트리 하나를 `McpState`·`McpCred`가 공유하고, 리스너는 `mcp_server`가 실제로 켜졌고 포트가 있을 때만 연다(`mcp/runtime.rs`). 오케스트레이터는 `delegation_read` 또는 `scheduler`가 켜졌고 작업 저장소가 있을 때만 만든다. **작업 저장소 어댑터는 아직 없다**(`orch/store_impl.rs`는 늘 `Unavailable`; `bridge-storage`의 작업 기록이 필요한 필드를 담지 못함 — 그 파일의 목록). 따라서 이 빌드에서는 오케스트레이터가 만들어지지 않는다.
 - **lane**: 작업은 이미 `active`인 lane만 받는다(메시지·위임·스케줄은 lane을 시작하지 않음, SEC-TALK-03). 스케줄의 새 세대 시작은 P4b. 입력을 넣기 직전 lane 토큰을 그 작업에 묶고 실행이 끝나면 푼다. 루트 lane(프로젝트 없음)은 토큰이 없다.
-- **위임 권한**: 프로필의 `mcp` 플래그(`McpProfileFlags`). 실행 프로필의 에이전트 내용에 `mcp{on, rw}`가 저장되고(digest 안, 꺼짐이 기본이며 저장 형태는 필드 없음), 데몬은 `rooms/ai/mcp_profiles.rs`의 `ExecMcpProfiles`로 레지스트리를 읽는다(`bridge.rs`가 `OrchStartup.profiles`로 넘김). **승인(`approved`)된 프로필만** 효력이 있고, 재승인 필요·꺼짐·없는 프로필은 둘 다 false(fail closed). 켜기·`rw` 허용은 `execProfileModelSet`의 `재승인` 검토를 거치고 새 digest가 되어 그 프로필의 세션·토큰이 끝난다. 낮추기(rw → ro → 꺼짐)는 좁히기로 바로 적용된다. 프로젝트별 ACL은 아직 없어 활성 참가자는 루트 아래 모든 프로젝트를 ro로 쓸 수 있고 rw는 rw 프로필만이다. **코드 작성, 컴파일·시험 전.**
+- **위임 권한**: 프로필의 `mcp` 플래그(`McpProfileFlags`). 실행 프로필의 에이전트 내용에 `mcp{on, rw}`가 저장되고(digest 안, 꺼짐이 기본이며 저장 형태는 필드 없음), 데몬은 `rooms/ai/mcp_profiles.rs`의 `ExecMcpProfiles`로 레지스트리를 읽는다(`bridge.rs`가 `OrchStartup.profiles`로 넘김). **승인(`approved`)된 프로필만** 효력이 있고, 재승인 필요·꺼짐·없는 프로필은 false(fail closed). 켜기는 `execProfileModelSet`의 `재승인` 검토를 거치고 새 digest가 되어 그 프로필의 세션·토큰이 끝난다. 끄기는 좁히기로 바로 적용된다. `rw`는 2026-12-10부터 효과가 없다(켜짐이면 위임을 받고 보낼 수 있음). 프로젝트별 ACL은 아직 없어 활성 참가자는 루트 아래 모든 프로젝트에 위임할 수 있다. **코드 작성, 컴파일·시험 전.**
 - **프로젝트 정체**: `TalkStore`가 파일 ID를 주지 않으므로 `projectFileId`는 정규 경로의 sha256으로 대신한다(같은 경로에 바꿔 넣은 폴더는 이것으로 구별되지 않음; lane 시작이 폴더를 다시 확인함).
+
+### 8.2 확인 요청 카드 (`request_approval`, 2026-12-10 결정·구현)
+
+- **블로킹하지 않음.** `request_approval{title, detail, options?}`은 카드를 만들고 바로 `{cardId, state:"pending", expiresAtMs, note:"the answer grants no permission"}`을 돌려준다. 에이전트는 `get_approval_result{cardId}`로 `{state: pending|answered|expired|cancelled, answer?}`를 읽는다. 읽을 수 있는 것은 그 카드를 만든 실행(같은 에이전트·lane·세션·세대)의 토큰뿐이고, 정적(조회용) 토큰에는 두 도구가 없다. 두 도구 모두 `mcp.approval_request`가 켜졌을 때만 목록에 있다.
+- **선택지.** 없으면 `["예","아니요"]`. 한도는 `valid_confirm_answers`와 같다(≤ 32 B, `|`·`[`·`]`·제어 문자 없음, 1..4개, 중복 없음).
+- **서명하는 질문** = 제목 + `\n` + 설명(`confirm_text`의 4096 B 자름 유지; 문구 형식·벡터는 그대로).
+- **카드 수명.** 30분. 카드(`confirm.card`)와 답 상태(`confirm.card.update`)는 단체방 기록의 영속 kind. 실행·lane이 끝나거나 긴급 잠금이면 답 전 카드는 `cancelled`. 레지스트리는 메모리(전체 64, 실행당 답 전 4, 끝난 카드는 30분 뒤 잊음)이며 Bridge 재시작 뒤에는 `confirm.unknown`. 호출 한도 분당 3.
+- **휴대폰 흐름.** 카드: 제목·설명·답 버튼·"Bridge는 실행을 통제하지 않습니다 · 이 답은 아무 권한도 주지 않습니다". 답을 누르면 `confirm.answer{roomId, cardId, answer}` → Bridge가 그 답의 `agent.confirm` challenge를 발급 → 휴대폰은 문구 전체를 카드와 고른 답으로 다시 만들어 대조하고 기존 서명 시트로 서명 → Bridge는 살아 있는 카드·프로필로 바인딩을 다시 만들어 `verify_and_consume`, 카드를 `answered`로 바꾸고 `get_approval_result`용으로 답을 둔다. 권한은 위임 승인과 같다(`ROOM_APPROVE` + 방 관리). 단체방의 시스템 줄은 만들지 않았다(선택 사항).
+- 와이어 세부는 PROTOCOL §13.7, 시험은 SEC-CONFIRM-01..05.
 
 ## 9. CLI 자동 등록
 
@@ -239,7 +249,7 @@
 - **`delegation.approve` 문구 v2 (2026-12-09, 휴대폰 미러 필요 — PROTOCOL §13 참고):** 줄은 `\n`으로 잇고 끝 줄 뒤에는 줄바꿈이 없다. ① `[from @<from> · depth <n> · mode <ro|rw>]` ② `[instruction <지시문 전체 바이트 수> bytes]` ③ 지시문의 앞 2048바이트 이하(UTF-8 경계에서 자름)를 줄로 나눠(`\n`, `\r`, VT, FF, U+0085, U+2028, U+2029에서 나누고 `\r\n`은 한 번, 빈 줄·끝 줄바꿈 뒤의 빈 줄도 한 줄) 각 줄을 `> ` + 줄로 ④ 잘렸으면 `[… <지시문 전체 바이트 수> bytes · sha256:<지시문 전체 sha256 hex>]` ⑤ `[action sha256:<actionDigest hex>]`. 지시문은 늘 `> `로 시작하는 줄 안에만 있으므로 `[from …]`·`[action …]` 줄을 흉내 낼 수 없다. 위임 지시문에 `\r`(단독), VT, FF, U+0085, U+2028, U+2029, `\n`·`\t` 외 제어 문자, 양방향 제어 문자(U+200E/200F/061C, U+202A..202E, U+2066..2069)가 있으면 제출이 `proto.invalid`. 시험 벡터: `bridge-rooms/src/tasks.rs`의 `delegation_approval_fields`(`"[from @claude · depth 1 · mode rw]\n[instruction 20 bytes]\n> Fix the failing test\n[action sha256:0a…]"`).
 - `approval.sign`의 `verify_and_consume(current)`에 넘기는 `current`는 발급 때 저장한 바인딩이 아니라 **서명 시점의 라이브 데이터로 다시 만든 것**이다(`Orchestrator::live_delegation_binding`: 작업이 아직 `pending_approval`, 대상·프로필 digest·프로젝트·root 개정·문구·digest). `schedule.approve`는 저장한 바인딩을 넘기고(비동기 재구성) 스케줄러의 `approve`가 라이브 데이터로 문구 digest를 다시 비교한다. 발급한 챌린지 기억은 `CHALLENGE_TTL`+30초로 만료하고, 가득 차면 가장 먼저 만료되는 것부터 버린다.
 - `actionDigest = sha256(정규 JSON{taskId, rootTaskId, parentTaskId, from, to, toProfileDigest, projectId, projectFileId, rootRevision, mode, instructionSha256, limits})`. **dispatch 직전에 다시 계산**하고 다르면 `approval.stale`(실행 0).
-- 기본 정책: rw 위임은 **항상 서명**. ro 위임은 서명, 단 범위·만료(≤ 30일)·횟수 안의 `standing_approval`이 있으면 생략. 스케줄 발화 = 승인된 스케줄 자체. **PTY가 감지한 CLI 프롬프트는 절대 사전 승인 불가.**
+- 기본 정책: 위임은 **서명**, 단 범위·만료(≤ 30일)·횟수 안의 `standing_approval`이 있으면 생략(소유자 스위치 `standing_approvals`, 기본 꺼짐; 2026-12-10부터 모든 위임이 쓰기 작업이므로 상시 승인은 작업을 보내는 것만 미리 허락하며 작업 안의 파일 쓰기 등은 CLI 자체 승인 요청이 막는다). 스케줄 발화 = 승인된 스케줄 자체. **PTY가 감지한 CLI 프롬프트는 절대 사전 승인 불가.**
 - 접속한 기기가 없으면 대기. 위임 승인 TTL 30분 뒤 `rejected{approval_expired}`.
 
 ## 11. 스케줄러
@@ -290,14 +300,14 @@ UI는 "PC와 Bridge가 켜져 있을 때만 실행", 다음 실행(현지 시각
 
 ### 11.5 P4b·P4c 구현 메모 (2026-12-08, 코드 작성, 컴파일·시험 전)
 
-코드: `crates/bridge-daemon/src/sched/`(`mod.rs` 루프·오류, `engine.rs` 틱, `drafts.rs` 초안, `lifecycle.rs` 소유자 명령, `model.rs` 순수 도우미, `ports.rs` 포트, `mcp_impl.rs` MCP 백엔드), 메시지 형식은 PROTOCOL §13.6. **이 빌드에서는 동작하지 않는다**(`scheduler` 빌드 게이트 꺼짐: 틱이 아무것도 읽지 않음). 데몬 배선(P4d)과 PC 관리 명령(P4e)도 코드 작성, 컴파일·시험 전이다(아래 "배선").
+코드: `crates/bridge-daemon/src/sched/`(`mod.rs` 루프·오류, `engine.rs` 틱, `drafts.rs` 초안, `lifecycle.rs` 소유자 명령, `model.rs` 순수 도우미, `ports.rs` 포트, `mcp_impl.rs` MCP 백엔드), 메시지 형식은 PROTOCOL §13.6. **빌드 게이트는 2026-12-10 소유자 결정으로 켬**(소유자 `scheduler` 스위치는 기본 꺼짐, 꺼져 있으면 틱이 아무것도 읽지 않음). 데몬 배선(P4d)과 PC 관리 명령(P4e)은 2026-12-10 컴파일·단위 시험(가짜 환경)했고 실제 CLI·휴대폰 검증은 아직이다(아래 "배선").
 
 - **루프**: 다음 실행 시각까지 Tokio 타이머(최소 250ms), 최대 30초. 틱 하나와 모든 소유자 명령은 비동기 mutex 하나로 직렬화한다.
 - **fence 순서**(§11.3): store 커서 CAS(`Conflict`·결과 모름 ⇒ 발화 안 함) → history `occurrence` 선점(`Duplicate`·오류 ⇒ 발화 안 함) → `Orchestrator::submit(origin Schedule, Caller::Scheduler, 멱등 키 = occurrence key)`. 시작 후 첫 틱은 최근 커서 키를 작업 없이 선점해 본다: 새로 선점되면(1과 2 사이에 죽음 또는 history 롤백) `needs_confirmation{fence_interrupted}`로 알리고 **발화하지 않는다**. 키 순서 검사(`model::key_after`)가 커서 이전·같은 키를 막는다.
 - **정책**: 2분 안의 발생은 제시간, 그보다 오래되면 놓친 실행(`skip` 기본 / `once_on_return` 최신 하나). 겹침 `skip`/`queue`(대기 1). 재시도는 submit 거부(`history.unavailable`·queue_full·lock timeout) 또는 쓰기 전 실패 사유(`lane_busy`·`lane_start_failed` 등)만, 레코드의 backoff, 키 `<key>/r<n>`. 따라가는 발화(시도 횟수·다음 재시도 시각·작업 id)는 스케줄 레코드의 `retries`(최대 4개, 2026-12-09)에 바로 저장되고 시작 뒤 첫 틱에 다시 읽힌다: 재시작이 횟수를 되돌리거나 기다리는 재시도를 잃지 않는다(저장 실패면 그때까지 메모리가 맡고, 재시작 뒤에는 마지막 저장 상태만 안다; 감사 항목 없음). maxRuntime은 오케스트레이터가 집행. 벽시계가 단조시계와 2분 넘게 어긋나면 그 틱은 발화 없이 `schedule.clock`을 알리고 앞으로 뛴 경우 지나간 발생을 `missed{clock_jump}`로 건너뛴다. 프로필 digest·폴더 file id·tzdb 표지(tzdb 표지 문자열의 sha256 앞 16hex; 2026-12-09부터 표지 문자열은 상수가 아니라 `jiff-tzdb-<VERSION>+sha256:<번들된 모든 zone 이름·데이터의 해시 앞 16바이트>`라 tz 데이터가 바뀌면 같은 릴리스 이름이어도 바뀐다, `schedule::tzdb_version`)가 바뀌면 `needs_reapproval`. monitor는 `scheduler_monitor`가 켜져야 하고 `maxCount`·`maxDuration`에서 끝난다.
 - **초안**: 대상은 호출 실행 자신(바인딩), 프로젝트는 바인딩, rw는 rw 토큰·rw 프로필만. 시간대 없는 벽시계 규칙은 `schedule.needs_confirmation`, 모르는 tz·없는 날짜·과거·간격 범위 밖은 `schedule.invalid`. 기본값: 겹침 skip, 놓침 skip, 재시도 3회 1·5·15분, maxRuntime 30분, onPrompt wait. 초안 id = 스케줄 id.
 - **승인 digest**: 정의 JSON(모든 정책·지시문 sha256·tz·tzdb·기준 시각 포함)의 sha256을 `schedule_text`의 `rule` 줄 끝 `def=`로 넣어 서명에 묶는다(카드 `digest`와 같음).
-- **배선(P4d·P4e, 코드 작성, 컴파일·시험 전)**: `orch_wire.rs`의 `enable_orchestration`이 오케스트레이터가 있고 시작할 때 `scheduler`가 실제로 켜져 있으며 스케줄 저장소(history 필요)가 있을 때만 스케줄러를 만들고 돌린다(`SchedSink`=단체방 sequencer, `DraftOrigin`=레인이 마지막으로 받은 소유자 메시지). MCP `schedule_task`는 `SchedSlotBackend`(스케줄러가 없으면 `feature.disabled`). 소유자 스위치가 바뀌면 깨우고, Bridge 종료 때 멈춘다. 단체방 `schedule.*` 명령·`approval.sign` 라우팅·`ai.orch.v1`/`ai.sched.v1` 알림은 PROTOCOL §13.6 "데몬 배선". PC 관리 명령 `scheduleList`·`schedulePause`·`scheduleResume`·`scheduleDelete`(`admin/schedule.rs`, 규칙은 `sched/pc.rs`, 감사 `schedule_changed`)는 PROTOCOL §13.6 부록. `TaskStore::approved_schedule`는 `sched::model::approved_view`를 쓴다(중복 제거).
+- **배선(P4d·P4e, 2026-12-10 컴파일·단위 시험)**: `orch_wire.rs`의 `enable_orchestration`이 오케스트레이터가 있고 `scheduler`가 실제로 켜져 있으며(시작할 때, 또는 실행 중 소유자가 스위치를 켠 때: `start_orchestration`, 2026-12-10부터 재시작 불필요) 스케줄 저장소(history 필요)가 있을 때만 스케줄러를 만들고 돌린다(`SchedSink`=단체방 sequencer, `DraftOrigin`=레인이 마지막으로 받은 소유자 메시지). MCP `schedule_task`는 `SchedSlotBackend`(스케줄러가 없으면 `feature.disabled`). 소유자 스위치가 바뀌면 깨우고, Bridge 종료 때 멈춘다. 단체방 `schedule.*` 명령·`approval.sign` 라우팅·`ai.orch.v1`/`ai.sched.v1` 알림은 PROTOCOL §13.6 "데몬 배선". PC 관리 명령 `scheduleList`·`schedulePause`·`scheduleResume`·`scheduleDelete`(`admin/schedule.rs`, 규칙은 `sched/pc.rs`, 감사 `schedule_changed`)는 PROTOCOL §13.6 부록. `TaskStore::approved_schedule`는 `sched::model::approved_view`를 쓴다(중복 제거).
 - **설계와 다른 점**: (1) occurrence는 작업 없이 선점한다(submit이 작업 행을 직접 만들므로); 연결은 `originRef=schedule:<id>` + 멱등 키. (2) 스케줄러는 결과 텍스트를 저장하지 않는다(lane 말풍선만, 최종 상태·사유만 `schedule.occurrence`). (3) `schedule.*` 이벤트는 history outbox가 아니라 store 커밋 뒤 sink로 보낸다. sink는 단체방 sequencer로 넘겨 **영속**으로 저장한다(2026-12-08 소유자 결정: 단체방 seq, 커밋 뒤에만 전송, replay·snapshot·`history.page`로 다시 옴; `task.state`·`message.agent`도 같다). `schedule.clock`은 `needsCheck`가 바뀔 때만 저장하고, history 한 본문 한도를 넘는 카드는 `originalText`를 빼고 저장하며 그래도 넘으면 보내지 않는다. store 커밋과 이벤트 저장은 한 트랜잭션이 아니다(store가 진실, `schedule.list`가 다시 읽음). 형식·규칙은 PROTOCOL §13.1 "영속". (4) 상시 승인(standing approval)은 스케줄 발화에 쓰지 않는다: 발화 권한은 스케줄 승인 자체이며 오케스트레이터는 `approved_schedule`로 다시 확인한다. (5) `title`은 저장하지 않는다. (6) 2026-12-09부터 집행한다: `onPrompt:fail`이면 스케줄 실행 중 프롬프트가 보이는 즉시 `failed{on_prompt_fail}`로 끝나고 lane을 멈추며 아무것도 답하지 않는다(재시도 없음). monitor `conditionMet`은 그 실행 자신의 토큰이 `send_message{conditionMet:true}`를 그 dispatch의 `completionCode`와 함께 보낼 때만 표시되고(스케줄 작업만, 메모리에만 — 보고와 스케줄러 확인 사이 재시작이면 잃음), 작업이 끝난 뒤 스케줄러가 한 번 읽어 스케줄을 `ended{condition_met}`로 끝낸다. 소유자의 고정 문자열 조건(`textEquals`)은 **아직 평가하지 않는다**(lane 출력을 읽지 않는 규칙과 어긋나 결정 필요). `wait`의 상한은 설계의 "maxRuntime까지"가 아니라 기존 대기 상한(min(30분, maxRuntime))이다. (7) `schedule.edit`·`schedule.cancel` 대신 `schedule.reject`만 둔다.
 
 ### 11.6 휴대폰 확인 카드가 대조하는 것과 못 하는 것 (2026-12-09, 휴대폰 보안 리뷰 #2·#5·#12)
@@ -308,7 +318,7 @@ UI는 "PC와 Bridge가 켜져 있을 때만 실행", 다음 실행(현지 시각
 - **대상**: challenge `target`·`profileId`는 카드 `agentId`의 참가자 줄(이름·handle)과 같아야 한다. 참가자나 이름을 모르면 거부(fail closed). 단체방 에이전트의 프로필 ID = agentId(`orch_wire.rs`).
 - **`def=` 정의 digest는 다시 계산할 수 없다.** `definition_json`은 카드에 없는 값(프로필 digest, 프로젝트 file id, tzdb 표지, `anchorUtcMs`)도 담는다. 그래서 휴대폰은 카드의 `digest`를 그대로 `rule` 끝에 넣어 대조한다: 카드 digest와 서명 digest가 같다는 것만 확인된다. **카드에 보이는 정책 값(`overlap`·`missed`·`retry`·`end`·`onPrompt`·`monitor`)은 표시일 뿐**이며 서명과는 이 digest로만 묶인다(Bridge가 카드의 정책 값과 다른 정의로 digest를 만들면 휴대폰은 알아채지 못한다). `maxRuntimeSec`만 서명 문구(`maxRuntimeMs`)로 직접 묶인다. 휴대폰 카드는 digest 전체(`def=…`)를 보여 주므로 PC 관리 화면의 값과 눈으로 대조할 수 있다. 정의 digest를 휴대폰이 확인하려면 카드에 그 입력(또는 정의 JSON 자체)을 실어야 한다(게이트를 켜기 전 결정할 항목).
 - **숨은 문자**: 카드의 지시문·규칙 문구·원문에 숨은 문자(bidi 제어, tag 문자 U+E0000–E007F, zero-width 등)가 있으면 "숨은 문자 N개" 경고를 띄우고, 소유자가 펼쳐(⟨U+XXXX⟩) 보기 전에는 등록 버튼을 끈다. 서명 시트는 늘 펼쳐 보이며 수를 함께 알린다.
-- 이 종류(`schedule.approve`·`delegation.approve`·`agent.confirm`)는 여전히 **게이트됨**(`ApproveV1Gates`, 네이티브 `KINDS` 없음): 휴대폰은 대조·표시까지만 하고 서명하지 않는다.
+- 이 종류(`schedule.approve`·`delegation.approve`·`agent.confirm`)는 2026-12-10 소유자 결정으로 게이트를 켰다(`ApproveV1Gates.enabled`, 네이티브 `ORCH_KINDS`/`orchKinds`): 휴대폰은 대조한 뒤 서명한다. `agent.confirm`은 확인 카드(§8.2)의 답으로만 발급된다.
 
 ## 12. 시스템 주체
 

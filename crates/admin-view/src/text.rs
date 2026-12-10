@@ -128,6 +128,8 @@ pub fn tray_state(c: ConnState) -> &'static str {
         ConnState::VersionMismatch => "버전이 다릅니다 · 창에서 확인하세요",
         ConnState::UntrustedServer => "확인되지 않은 Bridge · 창에서 확인하세요",
         ConnState::ModeUnknown => "알 수 없는 상태 · 창에서 확인하세요",
+        ConnState::Stopping => "Bridge 종료 중 · 끝나기를 기다림",
+        ConnState::Stopped => "Bridge 꺼짐 (종료 요청대로)",
     }
 }
 pub const UNKNOWN: &str = "알 수 없음";
@@ -156,8 +158,15 @@ pub fn conn_state(c: ConnState) -> &'static str {
         ConnState::VersionMismatch => "버전이 다릅니다 · 긴급 차단과 정상 종료만 할 수 있습니다",
         ConnState::UntrustedServer => "이 PC의 다른 프로그램이 Bridge인 척할 수 있습니다",
         ConnState::ModeUnknown => "알 수 없는 상태 · 일반 기능을 숨겼습니다",
+        ConnState::Stopping => "Bridge 종료 중 · 프로세스가 끝나기를 기다리는 중",
+        ConnState::Stopped => "Bridge 꺼짐 · 종료 요청대로 프로세스가 끝났습니다",
     }
 }
+
+/// The header's state words while no session is open and the owner didn't stop it (in place of
+/// [`conn_state`] of [`ConnState::DisconnectedOrStale`], which also covers a connected but stale
+/// state).
+pub const CONN_NOT_CONNECTED: &str = "Bridge에 연결되지 않음 (꺼져 있거나 응답하지 않음)";
 
 pub fn version_mismatch(m: &HelloMismatch, gui_version: &str) -> String {
     let supported: Vec<String> = m
@@ -792,11 +801,11 @@ pub fn config_saved(s: &ConfigSaved) -> String {
         ),
         // Never the value: the desktop shows it once in its own window.
         ConfigDone::McpStaticTokenIssued(i) => format!(
-            "읽기 전용 토큰을 발급했습니다: {}. 값은 따로 열린 창에서 한 번만 보여 주며, Bridge와 이 PC 화면은 값을 보관하지 않습니다",
+            "조회용 토큰을 발급했습니다: {}. 값은 따로 열린 창에서 한 번만 보여 주며, Bridge와 이 PC 화면은 값을 보관하지 않습니다",
             safe_name(i.profile_id.as_str())
         ),
         ConfigDone::McpStaticTokenRevoked(p) => format!(
-            "읽기 전용 토큰을 폐기했습니다: {}. 그 토큰으로는 더 이상 접속할 수 없습니다",
+            "조회용 토큰을 폐기했습니다: {}. 그 토큰으로는 더 이상 접속할 수 없습니다",
             safe_name(p.profile_id.as_str())
         ),
         // P4e: the AI talk group's schedules (audited as `scheduleChanged`).
@@ -1372,6 +1381,10 @@ pub fn mode(m: ModeLine) -> &'static str {
 // Warnings (section 3.7)
 // ---------------------------------------------------------------------------------------------
 
+/// [`Warning::StopNotFinished`]: the session closed after the owner's stop, but the process
+/// wasn't seen to end within `STOP_EXIT_GRACE`.
+pub const STOP_NOT_FINISHED: &str = "Bridge가 아직 끝나지 않았습니다. 종료 요청 뒤 연결은 닫혔지만, 프로세스가 끝났다는 확인이 없습니다. 종료가 멈춰 있을 수 있습니다. 긴급 차단은 그대로 쓸 수 있습니다. 이 PC에 agettalk-bridge 프로세스가 남아 있는지 확인하세요.";
+
 pub fn warning(w: Warning) -> String {
     match w {
         Warning::StateUnreadable => {
@@ -1393,6 +1406,7 @@ pub fn warning(w: Warning) -> String {
             "저장은 했지만, 이전 데이터 복원을 막는 보호 정보는 갱신하지 못했습니다.".to_owned()
         }
         Warning::ShutdownFailed => SHUTDOWN_FAILED.to_owned(),
+        Warning::StopNotFinished => STOP_NOT_FINISHED.to_owned(),
     }
 }
 
@@ -1939,6 +1953,20 @@ pub fn force_observed(observed: Option<&UnsavedObserved>, age_secs: u64) -> Vec<
 pub const CONFIG_PC_ONLY: &str = "접속 대상·키·신뢰는 이 PC에서만 등록합니다. 휴대폰은 등록된 프로필을 고르기만 합니다. 비밀번호와 키 암호는 여기서 묻지 않고 저장하지도 않습니다(연결할 때마다 휴대폰에서 입력).";
 pub const CONFIG_RELOAD: &str = "다시 읽기";
 pub const CONFIG_LOADING: &str = "읽는 중…";
+/// A list not read while no Bridge session is open: nothing is asked, so never "읽는 중".
+pub const CONFIG_NEEDS_BRIDGE: &str = "Bridge가 켜져 있을 때 읽을 수 있습니다.";
+/// A list whose newest read failed: it isn't read again until the owner asks.
+pub const CONFIG_READ_AGAIN: &str = "읽지 못했습니다. 위의 \"다시 읽기\"를 누르면 다시 읽습니다.";
+
+/// What a list without rows says: `connected` is a Bridge session, `problem` a failed newest
+/// read (shown above it). "읽는 중" only when a read can be on its way.
+pub fn config_not_read(connected: bool, problem: bool) -> &'static str {
+    match (connected, problem) {
+        (false, _) => CONFIG_NEEDS_BRIDGE,
+        (true, true) => CONFIG_READ_AGAIN,
+        (true, false) => CONFIG_LOADING,
+    }
+}
 /// A loosening change while the emergency lock is on: the daemon refuses it (`configLocked`).
 pub const CONFIG_LOCKED_NOTE: &str = "긴급 차단 중에는 설정을 넓히는 변경(등록·완화하는 수정·신뢰·승인·키 가져오기)을 할 수 없습니다. 비활성화·지우기·잊기·폐기와 좁히기만 하는 수정은 됩니다.";
 /// A list read from another daemon run than the one shown: its rows can't be acted on.
@@ -3364,6 +3392,61 @@ pub const EXEC_LABELS_WARNING: &str =
 pub const EXEC_LABELS_TOO_MANY: &str = "폴더 이름이 폴더 수보다 많습니다.";
 pub const EXEC_REAPPROVE_INFO: &str = "다시 승인하려면 Bridge가 파일을 지금 다시 잰 뒤, 이전 값과 비교한 내용을 보여 줍니다. 이 단계에서는 아무것도 바뀌지 않습니다.";
 
+// The registration form's simple part: what the PC app found, and the folder note.
+pub const EXEC_DETECT_TITLE: &str = "자동으로 찾기";
+pub const EXEC_DETECT_NOTE: &str = "이 PC에 설치된 Claude Code·Codex·Gemini CLI를 파일만 읽어서 찾습니다(실행하지 않음). 채운 뒤에도 등록 전에 내용을 한 번 더 보여 주고, Bridge가 파일을 직접 다시 잽니다.";
+pub const EXEC_DETECT_RUNNING: &str = "찾는 중…";
+pub const EXEC_DETECT_NONE: &str =
+    "설치된 AI CLI를 찾지 못했습니다. 실행 파일 경로를 직접 적으세요.";
+pub const EXEC_DETECT_FILL: &str = "이걸로 채우기";
+pub const EXEC_DETECT_AGAIN: &str = "다시 찾기";
+pub const EXEC_PATH_NOTE: &str =
+    "AI CLI 프로그램 파일입니다. 위에서 채우면 들어갑니다. 바뀌면 다시 승인해야 합니다.";
+pub const EXEC_CWD_LABEL: &str = "작업 폴더(한 줄에 하나, 절대 경로)";
+pub const EXEC_CWD_NOTE: &str = "휴대폰에서 ‘AI 방’을 만들 때 고르는 폴더 목록입니다(1~16개). AI 채팅에서는 에이전트의 작업 폴더 방식이 ‘AI 루트 폴더’이면 이 목록 대신 AI 루트 폴더 또는 그 바로 아래 프로젝트 폴더를 씁니다. 그래도 목록에는 하나 이상 있어야 하니 보통 AI 루트 폴더 하나면 됩니다.";
+pub const EXEC_ROOT_MISSING: &str =
+    "AI 루트 폴더를 먼저 정하면 작업 폴더가 자동으로 채워집니다(‘AI 채팅 설정’ 화면).";
+pub const EXEC_ADVANCED_SHOW: &str = "▸ 고급 설정";
+pub const EXEC_ADVANCED_HIDE: &str = "▾ 고급 설정";
+pub const EXEC_ADVANCED_NOTE: &str =
+    "보통은 바꿀 필요가 없습니다. 자동으로 찾은 값과 기본값이 들어 있습니다.";
+pub const EXEC_ADVANCED_OPENED: &str = "고급 설정에 확인할 값이 있어 펼쳤습니다.";
+
+// One line per advanced input: what it is and when it is needed.
+pub const EXEC_HELP_ENTRY: &str = "npm으로 설치한 CLI는 node가 실행하는 .js 파일입니다. 자동으로 찾으면 채워집니다. 바뀌면 다시 승인해야 합니다.";
+pub const EXEC_HELP_ARGS: &str =
+    "시작할 때 붙는 값입니다. 진입 파일이 있으면 첫 줄은 그 파일이어야 합니다. 보통 그대로 둡니다.";
+pub const EXEC_HELP_RESUME: &str =
+    "지난 대화를 이어서 시작할 때 쓸 인자입니다. 쓰지 않으면 위 인자로 시작합니다.";
+pub const EXEC_HELP_ENV_SET: &str =
+    "프로필에 저장해 함께 넘겨줄 값입니다(예: 언어 설정). 비밀 값은 쓰지 마세요. 보통 비워 둡니다.";
+pub const EXEC_HELP_ENV_PASS: &str = "API 키처럼 프로필에 저장하지 않고 Bridge 실행 환경에서 그대로 넘겨줄 변수 이름입니다. 보통 비워 둡니다.";
+pub const EXEC_HELP_SHELL: &str =
+    "cmd·PowerShell·bash 같은 셸을 등록할 때만 켭니다. AI CLI에는 켜지 않습니다.";
+pub const EXEC_HELP_SIGN: &str = "AI가 묻는 ‘허용할까요?’에 휴대폰에서 허용으로 답할 때 휴대폰 키의 서명을 요구합니다. 켜 두는 것을 권합니다.";
+pub const EXEC_HELP_DETECTORS: &str = "AI의 ‘허용할까요?’ 질문을 알아보고 휴대폰에 승인 요청으로 보여 줍니다. 유효 시간이 지나면 그 요청은 닫힙니다.";
+pub const EXEC_HELP_READINESS: &str = "AI CLI를 시작한 뒤 휴대폰에서 직접 준비됐다고 확인할지, 첫 출력이 나오면 준비된 것으로 볼지 정합니다. 보통 그대로 둡니다.";
+pub const EXEC_HELP_PTY: &str =
+    "AI CLI가 그리는 화면의 처음 크기(행·열)입니다. 보통 그대로 둡니다.";
+
+/// One found AI CLI: its name and version, then what would be registered. Paths and the
+/// version come from files on this PC, so they go through `safe_name`.
+pub fn exec_detected_lines(cli: &crate::exec_profile::DetectedCli) -> [String; 2] {
+    let version = cli.version.as_deref().map_or_else(
+        || "버전 모름".to_owned(),
+        |v| format!("버전 {}", safe_name(v)),
+    );
+    let how = match cli.entry {
+        Some(_) => "npm 설치",
+        None => "실행 파일",
+    };
+    let path = match &cli.entry {
+        Some(entry) => format!("{} + {}", safe_name(&cli.executable), safe_name(entry)),
+        None => safe_name(&cli.executable),
+    };
+    [format!("{} · {version} · {how}", cli.kind.name()), path]
+}
+
 /// A word that a review asks for → the prompt that asks for it.
 pub fn exec_word_prompt(word: &str) -> &'static str {
     if word == EXEC_SHELL_WORD {
@@ -4101,6 +4184,8 @@ pub const EXEC_WORDS: [&str; 2] = [EXEC_SHELL_WORD, EXEC_REAPPROVE_WORD];
 // ---------------------------------------------------------------------------------------------
 
 pub const SERVER_KEYS_TITLE: &str = "서버 키와 인증서";
+/// What the section is for, under its heading.
+pub const SERVER_KEYS_NOTE: &str = "휴대폰이 접속할 때 이 PC의 Bridge가 진짜인지 확인하는 TLS 서버 키·인증서와, 휴대폰 인증서를 발급하는 기기 CA입니다. 서버 키 지문은 페어링 때 휴대폰에 저장됩니다.";
 pub const SERVER_CERT_RENEW_BUTTON: &str = "인증서 갱신";
 pub const SERVER_KEY_PREPARE_BUTTON: &str = "다음 서버 키 준비";
 pub const SERVER_KEY_CANCEL_BUTTON: &str = "준비한 키 취소";
@@ -4544,22 +4629,17 @@ pub fn ai_participant_lines(p: &AiParticipantView) -> Vec<String> {
     ]
 }
 
-/// An agent's MCP permission: off, read-only or read-write.
+/// An agent's MCP permission: off or on (`rw` has no effect: there is no read-only mode).
 pub fn ai_mcp_text(m: bridge_admin::proto::AiMcpAccess) -> &'static str {
-    match (m.on, m.rw) {
-        (false, _) => "꺼짐",
-        (true, false) => "읽기 전용",
-        (true, true) => "쓰기 허용",
-    }
+    if m.on { "켜짐" } else { "꺼짐" }
 }
 
 pub const AI_MCP_ON_LABEL: &str = "MCP 사용";
-pub const AI_MCP_RW_LABEL: &str = "MCP 쓰기 허용";
-pub const AI_MCP_NOTE: &str = "MCP를 켜거나 쓰기를 허용하면 승인 범위가 넓어지므로 확인 화면에서 ‘재승인’ 입력이 필요합니다. 끄거나 쓰기를 빼는 것은 확인 문구 없이 바로 적용됩니다. 쓰기 허용은 MCP 사용이 켜져 있을 때만 고를 수 있습니다.";
+pub const AI_MCP_NOTE: &str = "MCP를 켜면 승인 범위가 넓어지므로 확인 화면에서 ‘재승인’ 입력이 필요합니다. 끄는 것은 확인 문구 없이 바로 적용됩니다. MCP를 켠 에이전트는 프로젝트 폴더에 쓸 수 있습니다. 쓰기를 막는 것은 CLI 자체의 승인 요청(휴대폰으로 전달)이고, 같은 폴더에 두 에이전트가 동시에 쓰지 않도록 쓰기 잠금이 있습니다.";
 
 // The agent area of the AI CLI profile screen.
 pub const AI_AGENTS_TITLE: &str = "AI 채팅 에이전트";
-pub const AI_AGENTS_NOTE: &str = "핸들·종류·아이콘은 재승인 없이 바꿉니다. 모델, 작업 폴더 방식, MCP 사용·쓰기 허용은 승인 범위에 들어가므로, 넓히면 이 프로필의 승인 대기와 AI 세션이 끝나고 확인 문구가 필요합니다(MCP를 끄거나 쓰기를 빼는 것은 바로 적용).";
+pub const AI_AGENTS_NOTE: &str = "핸들·종류·아이콘은 재승인 없이 바꿉니다. 모델, 작업 폴더 방식, MCP 사용은 승인 범위에 들어가므로, 넓히면 이 프로필의 승인 대기와 AI 세션이 끝나고 확인 문구가 필요합니다(MCP를 끄는 것은 바로 적용).";
 pub const AI_AGENTS_EMPTY: &str = "에이전트로 쓸 수 있는 승인된 프로필이 없습니다.";
 pub const AI_HANDLE_LABEL: &str = "핸들";
 pub const AI_HANDLE_HINT: &str = "영문 소문자로 시작, 소문자·숫자·_·- (32자까지)";
@@ -4883,6 +4963,12 @@ pub const MCP_TOKEN_REVOKE_WARNING: &str =
     "▲ 폐기하면 그 토큰을 넣어 둔 CLI는 더 이상 MCP에 접속할 수 없습니다.";
 pub const MCP_REVIEW_AGAIN: &str = "▲ 내용이 바뀌었습니다. 다시 확인하세요: 방금 확인한 내용과 Bridge가 지금 확인한 내용이 다릅니다. 아직 아무것도 바뀌지 않았습니다. 아래의 새 내용을 읽고 다시 입력하세요.";
 pub const MCP_WORD_PROMPT_FEATURE: &str = "위 내용을 확인했으면 ‘기능 켜기’를 입력하세요:";
+/// Shown above a dialog's input field, before the exact words to type (every typed word).
+pub const CONFIG_TYPE_EXACT_LABEL: &str = "아래 입력 칸에 그대로 입력할 문구:";
+/// The empty input field's placeholder.
+pub const CONFIG_TYPE_HINT: &str = "여기에 입력하세요";
+/// The first "기능 켜기" dialog: where the typed word comes next.
+pub const MCP_FEATURE_ON_NEXT: &str = "[확인 화면 열기]를 누르면 다음 확인 창이 열리고, 그 창의 입력 칸에 ‘기능 켜기’를 입력해 켭니다.";
 pub const MCP_WORD_PROMPT_VERIFIED: &str =
     "실제 CLI로 직접 확인했으면 ‘실제 확인 완료’를 입력하세요:";
 pub const MCP_WORD_PROMPT_APPLY: &str = "위 내용을 확인했으면 ‘설정 파일 수정’을 입력하세요:";
@@ -4935,8 +5021,7 @@ pub fn mcp_feature_name(f: McpFeature) -> &'static str {
         McpFeature::McpServer => "MCP 서버(이 PC 안의 끝점)",
         McpFeature::McpRead => "MCP 읽기 도구",
         McpFeature::McpPost => "MCP 메시지 보내기",
-        McpFeature::DelegationRead => "위임 상태 읽기",
-        McpFeature::DelegationWrite => "작업 위임",
+        McpFeature::Delegation => "작업 위임",
         McpFeature::McpScheduleDraft => "스케줄 초안",
         McpFeature::Scheduler => "스케줄 실행",
         McpFeature::SchedulerMonitor => "스케줄 감시",
@@ -4978,9 +5063,9 @@ pub fn mcp_connection(c: McpConnection) -> &'static str {
         McpConnection::None => "연결 없음",
         McpConnection::Manual => "수동(직접 넣은 항목)",
         McpConnection::Auto => "자동(Bridge가 쓴 항목)",
-        McpConnection::StaticRo => "읽기 전용 토큰",
+        McpConnection::StaticRo => "조회용 토큰",
         McpConnection::StaticExpired => {
-            "읽기 전용 토큰 만료됨(Bridge 재시작이나 긴급 차단으로 끝남, 다시 발급하세요)"
+            "조회용 토큰 만료됨(Bridge 재시작이나 긴급 차단으로 끝남, 다시 발급하세요)"
         }
         McpConnection::Unknown => "알 수 없음(파일을 읽거나 해석할 수 없음)",
     }
@@ -5297,7 +5382,7 @@ pub fn mcp_feature_set_lines(v: &McpFeatureView, on: bool) -> Vec<String> {
         ),
         format!("지금: {}", mcp_feature_state(crate::mcp::feature_state(v))),
         if on {
-            MCP_FIRST_SEND_NOTE.to_owned()
+            format!("{MCP_FIRST_SEND_NOTE} {MCP_FEATURE_ON_NEXT}")
         } else {
             "끄면 바로 저장됩니다. 확인 문구는 필요 없습니다.".to_owned()
         },
@@ -5365,7 +5450,7 @@ pub fn mcp_restore_lines(agent: &McpAgentView) -> Vec<String> {
 pub fn mcp_token_issue_lines(agent: &McpAgentView) -> Vec<String> {
     vec![
         format!("에이전트: {}", mcp_agent_title(agent)),
-        "환경 변수를 참조할 수 없는 CLI를 위해, 이 에이전트에 묶인 읽기 전용 토큰을 만듭니다."
+        "환경 변수를 참조할 수 없는 CLI를 위해, 이 에이전트에 묶인 조회용 토큰을 만듭니다."
             .to_owned(),
         MCP_FIRST_SEND_NOTE.to_owned(),
     ]
@@ -5374,7 +5459,7 @@ pub fn mcp_token_issue_lines(agent: &McpAgentView) -> Vec<String> {
 pub fn mcp_token_revoke_lines(agent: &McpAgentView) -> Vec<String> {
     vec![
         format!("에이전트: {}", mcp_agent_title(agent)),
-        "이 에이전트의 읽기 전용 토큰을 폐기합니다. 확인 문구는 필요 없습니다.".to_owned(),
+        "이 에이전트의 조회용 토큰을 폐기합니다. 확인 문구는 필요 없습니다.".to_owned(),
     ]
 }
 
@@ -5407,9 +5492,7 @@ pub fn mcp_review_warnings(r: &McpReviewView, again: bool) -> Vec<String> {
 // ---------------------------------------------------------------------------------------------
 
 use crate::schedule::ScheduleAction;
-use bridge_admin::proto::{
-    ScheduleAdminView, ScheduleMode, ScheduleRefusal, ScheduleRunState, ScheduleState,
-};
+use bridge_admin::proto::{ScheduleAdminView, ScheduleRefusal, ScheduleRunState, ScheduleState};
 
 pub const SCHEDULE_TITLE: &str = "AI 예약";
 pub const SCHEDULE_NOTES: [&str; 3] = [
@@ -5451,13 +5534,6 @@ pub fn schedule_state(s: ScheduleState) -> &'static str {
         ScheduleState::Paused => "일시정지",
         ScheduleState::NeedsReapproval => "다시 승인 필요(휴대폰)",
         ScheduleState::Ended => "끝남",
-    }
-}
-
-pub fn schedule_mode(m: ScheduleMode) -> &'static str {
-    match m {
-        ScheduleMode::Ro => "읽기 전용",
-        ScheduleMode::Rw => "읽기·쓰기",
     }
 }
 
@@ -5525,11 +5601,7 @@ pub fn schedule_cells(v: &ScheduleAdminView) -> [String; 7] {
     };
     [
         agent,
-        format!(
-            "{} ({})",
-            safe_name(v.project.as_str()),
-            schedule_mode(v.mode)
-        ),
+        safe_name(v.project.as_str()),
         safe_name(v.rule_text.as_str()),
         safe_name(v.tz.as_str()),
         v.next_run

@@ -963,3 +963,148 @@ fn folder_labels_are_typed_per_folder_and_need_no_approval() {
         assert!(FORBIDDEN.iter().all(|w| !lower.contains(w)), "{line}");
     }
 }
+
+// ------------------------------------------------------------------ found AI CLIs fill the form
+
+fn found(entry: bool) -> crate::exec_profile::DetectedCli {
+    use crate::exec_profile::{CliKind, DetectedCli};
+    if entry {
+        DetectedCli {
+            kind: CliKind::ClaudeCode,
+            version: Some("1.0.100".into()),
+            executable: r"C:\Program Files\nodejs\node.exe".into(),
+            entry: Some(
+                r"C:\Users\me\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js"
+                    .into(),
+            ),
+        }
+    } else {
+        DetectedCli {
+            kind: CliKind::Codex,
+            version: None,
+            executable: r"C:\Users\me\.local\bin\codex.exe".into(),
+            entry: None,
+        }
+    }
+}
+
+/// An npm install fills node plus its script as the entry file and the first argument: the
+/// daemon's `classify` takes that as a CLI, not a shell. The AI root becomes the working folder.
+#[test]
+fn a_found_npm_cli_fills_a_form_that_is_not_a_shell() {
+    let mut f = ExecForm::new_in(Some(r"D:\ai"));
+    assert_eq!(f.cwd_choices, r"D:\ai");
+    f.args = "--old".into();
+    f.resume = true;
+    f.resume_args = "--continue".into();
+    f.shell = true;
+    f.fill_detected(&found(true), Some(r"D:\other"));
+    assert_eq!(f.name, "Claude Code");
+    assert_eq!(f.path, r"C:\Program Files\nodejs\node.exe");
+    let script = found(true).entry.unwrap();
+    assert_eq!(f.entry_files, script);
+    assert_eq!(f.args, script);
+    assert!(!f.resume && f.resume_args.is_empty() && !f.shell);
+    assert_eq!(f.cwd_choices, r"D:\ai", "a folder already there is kept");
+    let spec = f.validate().expect("valid");
+    assert!(!crate::exec_profile::spec_is_shell(&spec));
+    assert_eq!(f.runs_as_shell(), Some(false));
+    // The policy keeps the daemon's defaults (signature asked).
+    assert!(spec.approval.sign_allow);
+}
+
+/// A native program: no entry file, no argument. Without an AI root the folder stays empty and
+/// the form asks for it, as before.
+#[test]
+fn a_found_native_cli_needs_only_a_folder() {
+    let mut f = ExecForm::new_in(None);
+    assert!(f.cwd_choices.is_empty());
+    f.entry_files = "x".into();
+    f.fill_detected(&found(false), None);
+    assert_eq!(f.name, "Codex");
+    assert!(f.entry_files.is_empty() && f.args.is_empty());
+    assert_eq!(problems(&f)[0].1, text::EXEC_CWD_NONE);
+    f.fill_detected(&found(false), Some("  "));
+    assert!(f.cwd_choices.is_empty(), "a blank root is no root");
+    f.fill_detected(&found(false), Some(r"D:\ai"));
+    assert_eq!(f.cwd_choices, r"D:\ai");
+    f.validate().expect("valid");
+}
+
+/// Name, executable and folders are always shown; any other problem opens "고급 설정".
+#[test]
+fn problems_outside_the_simple_part_are_advanced() {
+    use crate::exec_profile::is_advanced;
+    for f in [ExecField::Name, ExecField::Path, ExecField::Cwd] {
+        assert!(!is_advanced(f), "{f:?}");
+    }
+    for f in [
+        ExecField::Entry,
+        ExecField::Args,
+        ExecField::ResumeArgs,
+        ExecField::EnvSet,
+        ExecField::EnvPass,
+        ExecField::Ttl,
+        ExecField::Pty,
+        ExecField::Profile,
+    ] {
+        assert!(is_advanced(f), "{f:?}");
+    }
+    let mut f = form();
+    f.ttl = "x".into();
+    assert!(problems(&f).iter().all(|p| is_advanced(p.0)));
+}
+
+/// The form's new texts: no word that would call a profile isolated, no "실패", no "정상", and
+/// a found CLI's line goes through `safe_name`.
+#[test]
+fn the_simple_form_texts_say_what_each_input_is() {
+    let mut lines: Vec<String> = [
+        text::EXEC_DETECT_TITLE,
+        text::EXEC_DETECT_NOTE,
+        text::EXEC_DETECT_RUNNING,
+        text::EXEC_DETECT_NONE,
+        text::EXEC_DETECT_FILL,
+        text::EXEC_DETECT_AGAIN,
+        text::EXEC_PATH_NOTE,
+        text::EXEC_CWD_LABEL,
+        text::EXEC_CWD_NOTE,
+        text::EXEC_ROOT_MISSING,
+        text::EXEC_ADVANCED_SHOW,
+        text::EXEC_ADVANCED_HIDE,
+        text::EXEC_ADVANCED_NOTE,
+        text::EXEC_ADVANCED_OPENED,
+        text::EXEC_HELP_ENTRY,
+        text::EXEC_HELP_ARGS,
+        text::EXEC_HELP_RESUME,
+        text::EXEC_HELP_ENV_SET,
+        text::EXEC_HELP_ENV_PASS,
+        text::EXEC_HELP_SHELL,
+        text::EXEC_HELP_SIGN,
+        text::EXEC_HELP_DETECTORS,
+        text::EXEC_HELP_READINESS,
+        text::EXEC_HELP_PTY,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    lines.extend(text::exec_detected_lines(&found(true)));
+    lines.extend(text::exec_detected_lines(&found(false)));
+    for line in &lines {
+        let lower = line.to_lowercase();
+        assert!(FORBIDDEN.iter().all(|w| !lower.contains(w)), "{line}");
+        assert!(!line.contains("실패") && !line.contains("정상"), "{line}");
+        assert!(!line.contains("Windows"), "{line}");
+    }
+    let [title, path] = text::exec_detected_lines(&found(true));
+    assert_eq!(title, "Claude Code · 버전 1.0.100 · npm 설치");
+    assert!(
+        path.starts_with(r"C:\Program Files\nodejs\node.exe + "),
+        "{path}"
+    );
+    let [title, _] = text::exec_detected_lines(&found(false));
+    assert_eq!(title, "Codex · 버전 모름 · 실행 파일");
+    let mut odd = found(false);
+    odd.version = Some("1\u{202E}".into());
+    let [title, _] = text::exec_detected_lines(&odd);
+    assert!(title.contains("U+202E"), "{title}");
+}

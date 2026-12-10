@@ -16,7 +16,7 @@ use admin_view::text;
 use bridge_admin::proto::ScheduleListView;
 use eframe::egui::{Button, Grid, RichText, Ui};
 
-use super::config::{can_change, list_head, notes, open, results, same_run};
+use super::config::{can_change, list_head, not_read, notes, open, results, same_run};
 use super::{Frame, Probe, theme};
 use crate::model::Model;
 
@@ -46,7 +46,7 @@ pub fn table(
         ui.label(theme::attention(ui, text::SCHEDULE_NOT_WIRED).strong());
     }
     let Some(list) = list else {
-        ui.weak(text::CONFIG_LOADING);
+        not_read(ui, model, &model.config.schedules);
         return;
     };
     if !list.scheduler_on {

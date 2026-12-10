@@ -84,7 +84,9 @@ fn policy_of(p: AiCwdPolicy) -> CwdPolicy {
     }
 }
 
-/// The stored MCP permission on the wire: off is `{on:false, rw:false}`.
+/// The stored MCP permission on the wire: off is `{on:false, rw:false}`. `rw` is passed through
+/// as stored (it has no effect since 2026-12-10; the PC sends it back unchanged so a profile
+/// keeps its digest).
 fn wire_mcp(m: Option<McpAccess>) -> AiMcpAccess {
     match m {
         Some(m) if m.on => AiMcpAccess { on: true, rw: m.rw },
@@ -682,13 +684,23 @@ mod tests {
         assert_eq!((none.model, none.model_args), (None, None));
     }
 
-    /// The MCP permission: off on the wire is `None` in the content (the one stored form), ro
-    /// and rw map both ways; the model fields are untouched by it.
+    /// The MCP permission: off on the wire is `None` in the content (the one stored form), on
+    /// maps both ways with its `rw` bit as it is (a legacy `rw: false` too); the model fields
+    /// are untouched by it.
     #[test]
     fn the_mcp_permission_maps_to_the_content_and_back() {
         for (wire, want) in [
             (AiMcpAccess::OFF, None),
-            (AiMcpAccess::RO, Some(McpAccess::RO)),
+            (
+                AiMcpAccess {
+                    on: true,
+                    rw: false,
+                },
+                Some(McpAccess {
+                    on: true,
+                    rw: false,
+                }),
+            ),
             (AiMcpAccess::RW, Some(McpAccess::RW)),
         ] {
             let m = ExecProfileModelSet {

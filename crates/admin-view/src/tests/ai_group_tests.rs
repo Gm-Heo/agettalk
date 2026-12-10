@@ -98,7 +98,7 @@ fn model_review(profile: char, word: &str) -> ExecModelReview {
         model: Some(ModelName::new("fast-1").unwrap()),
         model_args: Some(args(&["--model", "{model}"])),
         old_mcp: bridge_admin::proto::AiMcpAccess::OFF,
-        mcp: bridge_admin::proto::AiMcpAccess::RO,
+        mcp: bridge_admin::proto::AiMcpAccess::RW,
         sessions_end: true,
         word: ConfirmText::new(word).unwrap(),
         review: sha('f'),
@@ -931,10 +931,8 @@ pub(super) fn ai_texts() -> Vec<String> {
             text::AI_AGENTS_NOTE,
             text::AI_AGENTS_EMPTY,
             text::AI_MCP_ON_LABEL,
-            text::AI_MCP_RW_LABEL,
             text::AI_MCP_NOTE,
             text::ai_mcp_text(bridge_admin::proto::AiMcpAccess::OFF),
-            text::ai_mcp_text(bridge_admin::proto::AiMcpAccess::RO),
             text::ai_mcp_text(bridge_admin::proto::AiMcpAccess::RW),
             text::AI_HANDLE_LABEL,
             text::AI_HANDLE_HINT,
@@ -1116,24 +1114,28 @@ fn the_root_notes_say_what_a_root_change_does() {
     assert!(notes.contains("이 PC 사용자와 같은 권한"));
 }
 
-/// "MCP 사용" / "MCP 쓰기 허용": writing never without MCP on; the boxes start as listed; an MCP
-/// change alone is a change (reviewed by the daemon when it widens); the lines show old → new.
+/// "MCP 사용": one box (there is no read-only mode since 2026-12-10); it starts as listed; an
+/// MCP change alone is a change (reviewed by the daemon when it widens); the lines show old →
+/// new. Switched on it is sent as `rw`; a listed legacy `rw: false` is sent back unchanged so
+/// the profile keeps its digest.
 #[test]
-fn the_mcp_boxes_follow_the_rw_needs_on_rule() {
+fn the_mcp_box_is_on_or_off() {
     use bridge_admin::proto::AiMcpAccess;
     let t0 = Instant::now();
     let mut a = agent('1', Some("one"), AiAdapterKind::Claude);
-    a.mcp = AiMcpAccess::RO;
+    // Stored before 2026-12-10.
+    a.mcp = AiMcpAccess {
+        on: true,
+        rw: false,
+    };
     let mut f = ModelForm::new(&a, Some(inst(1)));
-    assert!(f.mcp_on && !f.mcp_rw, "as listed");
+    assert!(f.mcp_on, "as listed");
     assert!(ConfigTarget::ai_model_set(&f).is_err(), "nothing changed");
-    // Writing without MCP on is never sent.
     f.mcp_on = false;
-    f.mcp_rw = true;
     assert_eq!(f.mcp(), AiMcpAccess::OFF);
     let d = open(ConfigTarget::ai_model_set(&f).unwrap(), t0);
     assert!(
-        d.lines().iter().any(|l| l == "MCP: 읽기 전용 → 꺼짐"),
+        d.lines().iter().any(|l| l == "MCP: 켜짐 → 꺼짐"),
         "{:?}",
         d.lines()
     );
@@ -1141,34 +1143,41 @@ fn the_mcp_boxes_follow_the_rw_needs_on_rule() {
         Some(ConfigChange::ExecProfileModelSet(m)) => assert_eq!(m.mcp, AiMcpAccess::OFF),
         other => panic!("{other:?}"),
     }
-    f.mcp_on = true;
-    let d = open(ConfigTarget::ai_model_set(&f).unwrap(), t0);
+    // Switched on from off: sent as rw.
+    let mut off = agent('2', Some("two"), AiAdapterKind::Claude);
+    off.mcp = AiMcpAccess::OFF;
+    let mut h = ModelForm::new(&off, Some(inst(1)));
+    h.mcp_on = true;
+    let d = open(ConfigTarget::ai_model_set(&h).unwrap(), t0);
     match d.confirm() {
         Some(ConfigChange::ExecProfileModelSet(m)) => assert_eq!(m.mcp, AiMcpAccess::RW),
         other => panic!("{other:?}"),
     }
-    // A form that only changes the model keeps the listed MCP.
+    // A form that only changes the model keeps the listed MCP, byte for byte.
     let mut g = ModelForm::new(&a, Some(inst(1)));
     g.model = "fast-1".into();
     match open(ConfigTarget::ai_model_set(&g).unwrap(), t0).confirm() {
-        Some(ConfigChange::ExecProfileModelSet(m)) => assert_eq!(m.mcp, AiMcpAccess::RO),
+        Some(ConfigChange::ExecProfileModelSet(m)) => assert_eq!(m.mcp, a.mcp),
         other => panic!("{other:?}"),
     }
     // The model list step keeps it too.
     let mut step = crate::mcp::ModelListForm::new(&a, Some(inst(1)));
     step.typed = "fast-1".into();
-    assert_eq!(step.model_form().mcp(), AiMcpAccess::RO);
-    // Shown in the agent's lines and in the review.
+    assert_eq!(step.model_form().mcp(), a.mcp);
+    // Shown in the agent's lines and in the review: on or off, never "read-only".
     assert!(
         text::ai_participant_lines(&a)
             .iter()
-            .any(|l| l == "MCP: 읽기 전용")
+            .any(|l| l == "MCP: 켜짐")
     );
     let r = model_review('1', EXEC_REAPPROVE_WORD);
     assert!(
         text::ai_model_review_lines(&r)
             .iter()
-            .any(|l| l == "MCP: 꺼짐 → 읽기 전용")
+            .any(|l| l == "MCP: 꺼짐 → 켜짐")
     );
     assert!(text::AI_MCP_NOTE.contains("재승인") && text::AI_MCP_NOTE.contains("바로 적용"));
+    assert!(
+        !text::AI_MCP_NOTE.contains("읽기 전용") && !text::AI_AGENTS_NOTE.contains("쓰기 허용")
+    );
 }

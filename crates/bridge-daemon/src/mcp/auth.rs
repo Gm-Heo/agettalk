@@ -27,23 +27,6 @@ pub const MAX_TOKENS: usize = 256;
 /// Requests of one token in flight at once (PROTOCOL §13.4).
 pub const PER_TOKEN_IN_FLIGHT: usize = 4;
 
-/// What a run may do with its project.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    Ro,
-    Rw,
-}
-
-impl Mode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Mode::Ro => "ro",
-            Mode::Rw => "rw",
-        }
-    }
-}
-
 /// Who a token speaks for. Set by the Bridge when it starts the lane session; never taken from
 /// a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +36,6 @@ pub struct Binding {
     pub generation: u64,
     pub agent_id: String,
     pub project_id: String,
-    pub mode: Mode,
     /// Tool names this token may see and call (`tools.rs` names). Intersected with the feature
     /// switches.
     pub allowed_tools: BTreeSet<String>,
@@ -247,7 +229,7 @@ impl TokenRegistry {
 
     /// The task that one lane session's tokens now act for (the orchestrator dispatched a task
     /// into the lane, or it ended: all `None`/0). Only these three fields change; the identity
-    /// (lane, session, agent, project, mode, tools, expiry) stays. Requests already
+    /// (lane, session, agent, project, tools, expiry) stays. Requests already
     /// authenticated keep the binding they had. Returns how many tokens changed.
     pub fn set_session_task(
         &self,
@@ -403,7 +385,6 @@ pub(crate) mod tests {
             generation: 1,
             agent_id: agent.into(),
             project_id: "proj-1".into(),
-            mode: Mode::Rw,
             allowed_tools: crate::mcp::tools::Tool::ALL
                 .iter()
                 .map(|t| t.name().to_owned())

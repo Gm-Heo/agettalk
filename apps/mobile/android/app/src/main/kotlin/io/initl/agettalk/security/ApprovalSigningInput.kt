@@ -73,8 +73,19 @@ object ApprovalSigningInput {
     /**
      * `db.export` (L7): the same fields as `db.query`, its own kind (an unmasked result).
      * `ai.approve`: AI room answer (PROTOCOL.md §11.5); keyId and hostKey are always `""`.
+     * [ORCH_KINDS]: the AI talk group's approvals (PROTOCOL.md §13.2), enabled 2026-12-10 by the
+     * owner's decision together with the Rust build gates, Dart `ApproveV1Gates.enabled` and Swift
+     * `ApprovalSigningInput.kinds` (vectors: `gatedVectors` of approve-v1-vectors.json).
      */
-    val KINDS = setOf("ssh.connect", "ssh.exec", "db.connect", "db.query", "db.export", "ai.approve")
+    val ORCH_KINDS = setOf("delegation.approve", "schedule.approve", "agent.confirm")
+    val KINDS = setOf("ssh.connect", "ssh.exec", "db.connect", "db.query", "db.export", "ai.approve") +
+        ORCH_KINDS
+
+    /** §13.2: an orchestration approval's `cwd` is `project:<name>`, never a path. */
+    const val ORCH_CWD_PREFIX = "project:"
+
+    /** `project:` + a project name of at most 128 bytes (Dart `OrchChallengeLimits.maxCwdBytes`). */
+    const val ORCH_MAX_CWD_BYTES = 8 + 128
 
     /** Far above any wire limit (§10.2 `input.submit` text ≤ 16 KiB); stops absurd channel input. */
     const val MAX_FIELD_BYTES = 64 * 1024
@@ -106,6 +117,12 @@ object ApprovalSigningInput {
             strings.any { it.toByteArray(Charsets.UTF_8).size > MAX_FIELD_BYTES } ||
             // PROTOCOL.md §11.5: an AI answer never binds an SSH key or host key.
             (f.kind == "ai.approve" && (f.keyId.isNotEmpty() || f.hostKey.isNotEmpty())) ||
+            // PROTOCOL.md §13.2: no key, no host key, `cwd` = `project:<name>`.
+            (f.kind in ORCH_KINDS && (
+                f.keyId.isNotEmpty() || f.keyFingerprint.isNotEmpty() || f.hostKey.isNotEmpty() ||
+                    !f.cwd.startsWith(ORCH_CWD_PREFIX) ||
+                    f.cwd.toByteArray(Charsets.UTF_8).size > ORCH_MAX_CWD_BYTES
+                )) ||
             // L3: the key's fingerprint comes exactly with its id.
             f.keyId.isEmpty() != f.keyFingerprint.isEmpty() ||
             (f.keyFingerprint.isNotEmpty() && !OPENSSH_FINGERPRINT.matches(f.keyFingerprint))
@@ -261,6 +278,9 @@ object ApprovalPrompt {
         "db.query" -> "DB 쿼리"
         "db.export" -> "DB 내보내기(가리지 않은 결과)"
         "ai.approve" -> "AI CLI 응답"
+        "delegation.approve" -> "위임 작업"
+        "schedule.approve" -> "스케줄 등록"
+        "agent.confirm" -> "에이전트 확인 요청 답"
         else -> "작업"
     }
 

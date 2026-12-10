@@ -1,18 +1,20 @@
 //! The orchestrator and the MCP server wired into the AI talk group (P3e2; design
 //! `ai-talk-orchestration.md` §3-§8, §13; PROTOCOL §13).
 //!
-//! **Inert while the features are off** (every build gate is off in this build):
+//! **Inert while the owner's switches are off** (the default; the build gates are on since
+//! 2026-12-10):
 //! [`Live::enable_orchestration`] builds the shared [`TokenRegistry`], the run-token issuer
 //! ([`McpCred`], set on the AI rooms) and the MCP state, then asks [`McpRuntime::reconcile`],
 //! which binds nothing while `mcp_server` is off; the orchestrator is built only when
-//! `delegation_read` or `scheduler` is in effect **and** a task store is given; without it no
+//! `delegation_read` or `scheduler` is in effect (at the start or later, when the owner turns one
+//! on: [`Live::start_orchestration`]) **and** a task store is given; without it no
 //! dispatcher ticks, no outbox is read, no lane signal is forwarded, and every `task.*` command
 //! answers `room.not_implemented` (`ai.orch.v1` is not announced).
 //!
 //! Parts (each is the orchestrator's or the MCP backend's trait over this group):
 //! * [`GroupOrchEnv`] ([`OrchEnv`]): participants, profiles, projects, the emergency lock.
-//!   Delegation permission is the profile's MCP flag ([`McpProfileFlags::mcp_on`]; rw:
-//!   [`McpProfileFlags::rw_allowed`]): the profile's stored `mcp` permission, approved profiles
+//!   Delegation permission is the profile's MCP flag ([`McpProfileFlags::mcp_on`]; every task
+//!   may write, there is no read-only mode since 2026-12-10): the profile's stored `mcp` permission, approved profiles
 //!   only (`rooms::ai::mcp_profiles::ExecMcpProfiles`, passed by `bridge.rs`); without one
 //!   ([`NoMcpProfiles`]) no agent may delegate or be delegated to (fail closed).
 //! * [`GroupLanes`] ([`LaneDriver`]): only an **already active** lane of `(agent, project)` takes
@@ -21,14 +23,17 @@
 //!   to the task ([`McpCred::bind_task`]); when the run ends it is cleared.
 //! * [`GroupSeqSink`] ([`GroupSink`]): `task.state` rows into the group's sequencer.
 //! * [`GroupMcpPort`] ([`GroupPort`]): `list_agents`, `list_projects`, `send_message`
-//!   (`message.agent`, never routed), `get_messages`.
+//!   (`message.agent`, never routed), `get_messages`, `request_approval` and
+//!   `get_approval_result` (the agents' confirm cards, [`confirm`]: device command
+//!   `confirm.answer` → an approve-v1 `agent.confirm` challenge → `approval.sign`; independent of
+//!   the orchestrator).
 //! * Lane events → [`Orchestrator::on_lane_signal`], in order, for lanes that run a task only.
 //! * Device commands `task.get`, `task.cancel`, `task.resume_held`, `task.approve` (an
 //!   approve-v1 `delegation.approve` challenge), `task.reject`, and `approval.sign` of such a
 //!   challenge.
 //!
-//! * The scheduler (P4b/P4c, `crate::sched`): built only when `scheduler` is in effect at the
-//!   start **and** the orchestrator and a schedule store exist; fires through this orchestrator
+//! * The scheduler (P4b/P4c, `crate::sched`): built only when `scheduler` is in effect (at the
+//!   start or later) **and** the orchestrator and a schedule store exist; fires through it
 //!   (`FirePort`), publishes `schedule.*` through [`GroupSchedSink`], and takes a draft's
 //!   origin from [`GroupDraftOrigin`]. MCP `schedule_task` reaches it through
 //!   [`SchedSlotBackend`] (`feature.disabled` while there is none). Device commands
@@ -37,7 +42,8 @@
 //!   `approval.sign` of such a challenge. Stopped by the Bridge's shutdown
 //!   ([`Live::stop_scheduler`]).
 //!
-//! `task.state`, `message.agent` and the group's `schedule.*` events are **persistent**
+//! `task.state`, `message.agent`, `confirm.card`, `confirm.card.update` and the group's
+//! `schedule.*` events are **persistent**
 //! (`bridge_storage::history::PERSISTENT_KINDS`, PROTOCOL §13 "Persistence"): stored under the
 //! group's id through its sequencer (a sequence number, committed before any device gets it, in
 //! `sync.request` replays, snapshots and `history.page`). `schedule.clock` is stored only when
@@ -45,6 +51,7 @@
 //! schedule store stays the truth of a schedule (`schedule.list` re-reads it).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -54,7 +61,6 @@ use bridge_rooms::RoomError;
 use bridge_rooms::challenge::{ChallengeBinding, sha256};
 use bridge_rooms::clock::SystemClock;
 use bridge_rooms::features::{Feature, OwnerToggles};
-use bridge_rooms::tasks::Mode as TaskMode;
 use bridge_rooms::wire::{self, ApprovalChallenge};
 use bridge_security::registry::{DeviceRecord, perm};
 use serde_json::{Value, json};
@@ -86,6 +92,8 @@ use crate::sched::lifecycle::ScheduleApprovalProof;
 use crate::sched::ports::{DraftOrigin, FirePort, OriginMessage, SchedSink, SchedStore};
 use crate::sched::{SchedDeps, SchedError, SchedSlot, SchedSlotBackend, Scheduler};
 use bridge_protocol::schedule_frames::{self, ScheduleCommand};
+
+mod confirm;
 
 /// Lane signals waiting for the orchestrator (a full queue drops the signal; the dispatcher's
 /// watchdog then ends the run in `needs_confirmation`, never a second write).
@@ -180,9 +188,28 @@ pub(crate) struct OrchWire {
     gate: Arc<OwnerFeatureGate>,
     signals: Mutex<Option<mpsc::Sender<(String, LaneSignal)>>>,
     signs: Mutex<HashMap<String, DelegationSign>>,
-    /// The scheduler (P4b); empty unless `scheduler` was in effect at the start.
+    /// The scheduler (P4b); empty until `scheduler` is in effect (at the start or after the
+    /// owner's switch, [`Live::start_orchestration`]).
     pub(crate) sched: SchedSlot,
     sched_signs: Mutex<HashMap<String, ScheduleSign>>,
+    /// The agents' confirm cards (MCP `request_approval`, [`confirm`]).
+    cards: Mutex<confirm::ConfirmCards>,
+    /// Outstanding `agent.confirm` challenges.
+    confirm_signs: Mutex<HashMap<String, confirm::ConfirmSign>>,
+    /// What a late start needs (the owner turned `delegation_read` or `scheduler` on while the
+    /// Bridge runs): taken once by the start that builds the orchestrator / the scheduler.
+    late: Mutex<LateStart>,
+    /// The Bridge is shutting down ([`Live::stop_scheduler`]): no orchestrator or scheduler is
+    /// built from now on, and a scheduler published while the stop came is stopped.
+    stopped: AtomicBool,
+}
+
+/// See [`OrchWire::late`]. `None` once used (or never given: no history, so never built).
+struct LateStart {
+    task_store: Option<Arc<dyn TaskStore>>,
+    sched_store: Option<Arc<dyn SchedStore>>,
+    profiles: Arc<dyn McpProfileFlags>,
+    cred: Arc<McpCred>,
 }
 
 impl OrchWire {
@@ -205,6 +232,11 @@ impl OrchWire {
         self.sched.get().cloned()
     }
 
+    /// Whether [`Live::stop_scheduler`] ran (the Bridge is shutting down).
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
     /// An owner switch changed (the PC's `mcpFeatureSet`): the scheduler looks at once (turned
     /// off: its next tick is inert; on again: it fires what is due). Nothing without one.
     pub(crate) fn wake_scheduler(&self) {
@@ -219,7 +251,7 @@ impl OrchWire {
     pub(crate) fn capabilities(&self) -> Vec<&'static str> {
         let mut caps = Vec::new();
         let gates_on =
-            self.gate.effective(Feature::DelegationRead) || self.gate.effective(Feature::Scheduler);
+            self.gate.effective(Feature::Delegation) || self.gate.effective(Feature::Scheduler);
         if self.slot.get().is_some() && gates_on {
             caps.push(ORCH_CAPABILITY);
             if self.sched.get().is_some_and(|s| s.enabled()) {
@@ -291,35 +323,129 @@ impl Live {
             return false;
         };
         let wire = Arc::new(OrchWire {
-            slot: slot.clone(),
+            slot,
             runtime: Arc::new(runtime),
             registry,
-            gate: gate.clone(),
+            gate,
             signals: Mutex::new(None),
             signs: Mutex::new(HashMap::new()),
-            sched: sched_slot.clone(),
+            sched: sched_slot,
             sched_signs: Mutex::new(HashMap::new()),
+            cards: Mutex::new(confirm::ConfirmCards::default()),
+            confirm_signs: Mutex::new(HashMap::new()),
+            late: Mutex::new(LateStart {
+                task_store: s.task_store,
+                sched_store: s.sched_store,
+                profiles,
+                cred: cred.clone(),
+            }),
+            stopped: AtomicBool::new(false),
         });
         if ai.group.orch.set(wire.clone()).is_err() {
             return false;
         }
-        if !ai.rooms.set_mcp_cred(cred.clone()) {
+        if !ai.rooms.set_mcp_cred(cred) {
             tracing::error!("the MCP run-token issuer was already set");
         }
         // Binds nothing while `mcp_server` is off.
         if let Err(e) = wire.runtime.reconcile(s.mcp_port).await {
             tracing::warn!(error = %e, "MCP is off: its port could not be used");
         }
-        let wanted = gate.effective(Feature::DelegationRead) || gate.effective(Feature::Scheduler);
-        let Some(store) = s.task_store.filter(|_| wanted) else {
-            return true;
+        self.start_orchestration(&wire).await;
+        true
+    }
+
+    /// Build the orchestrator once `delegation_read` or `scheduler` is in effect, and the
+    /// scheduler once `scheduler` is (with the orchestrator). Called at the start and after every
+    /// change of the owner's switches (`bridge/mcp_reg_env.rs`), so a switch turned on takes
+    /// effect without a restart. Each is built at most once (its inputs are taken from
+    /// [`OrchWire::late`]); a switch turned off later leaves it built but inert (every entry
+    /// checks the switches). Without a history (no task store) nothing is ever built.
+    ///
+    /// Shutting down ([`Self::stop_scheduler`]): nothing is built any more. The stop is looked
+    /// at before each build and again once each is ready to run, so a build that raced the stop
+    /// never keeps running (a scheduler published after the stop is stopped here).
+    pub(crate) async fn start_orchestration(self: &Arc<Self>, wire: &Arc<OrchWire>) {
+        let Some(ai) = self.ai.get().cloned() else {
+            return;
         };
+        if wire.is_stopped() {
+            return;
+        }
+        let gate = wire.gate.clone();
+        let weak = Arc::downgrade(self);
+        let wanted = gate.effective(Feature::Delegation) || gate.effective(Feature::Scheduler);
+        let taken = if wanted && wire.slot.get().is_none() {
+            let mut late = wire.late.lock().unwrap_or_else(PoisonError::into_inner);
+            late.task_store
+                .take()
+                .map(|t| (t, late.profiles.clone(), late.cred.clone()))
+        } else {
+            None
+        };
+        if let Some((store, profiles, cred)) = taken {
+            self.build_orchestrator(&ai, wire, store, profiles, cred)
+                .await;
+        }
+        // The scheduler (P4b): only with `scheduler` in effect now, the orchestrator and a
+        // schedule store. Its loop holds it weakly (the wire keeps it) and ends with
+        // `stop_scheduler`.
+        let Some(o) = wire.slot.get().cloned() else {
+            return;
+        };
+        if wire.sched.get().is_some() || !gate.effective(Feature::Scheduler) || wire.is_stopped() {
+            return;
+        }
+        let (store, profiles) = {
+            let mut late = wire.late.lock().unwrap_or_else(PoisonError::into_inner);
+            match late.sched_store.take() {
+                Some(s) => (s, late.profiles.clone()),
+                None => return,
+            }
+        };
+        let fire: Arc<dyn FirePort> = o;
+        let sched = Scheduler::new(SchedDeps {
+            env: Arc::new(GroupOrchEnv {
+                live: weak.clone(),
+                gate,
+                profiles,
+            }),
+            store,
+            fire,
+            sink: Arc::new(GroupSchedSink::new(weak.clone())),
+            origin: Arc::new(GroupDraftOrigin { live: weak }),
+            clock: Arc::new(SystemClock),
+        });
+        if wire.sched.set(sched.clone()).is_ok() {
+            // Published, then the stop looked at once more (paired with the fence in
+            // `stop_scheduler`): either that stop saw this scheduler in the slot, or this sees
+            // the stop. A stopped scheduler fires nothing and its loop is never started.
+            fence(Ordering::SeqCst);
+            if wire.is_stopped() {
+                sched.stop();
+                return;
+            }
+            // Already spawned; dropping the handle detaches the loop (`stop_scheduler`).
+            drop(sched.spawn());
+        }
+    }
+
+    /// The orchestrator of [`Self::start_orchestration`]: recovery, the lane-signal forwarder,
+    /// the dispatcher, then it is published in the wire's slot.
+    async fn build_orchestrator(
+        self: &Arc<Self>,
+        ai: &Arc<AiLive>,
+        wire: &Arc<OrchWire>,
+        store: Arc<dyn TaskStore>,
+        profiles: Arc<dyn McpProfileFlags>,
+        cred: Arc<McpCred>,
+    ) {
+        let weak = Arc::downgrade(self);
         let env = Arc::new(GroupOrchEnv {
             live: weak.clone(),
-            gate: gate.clone(),
+            gate: wire.gate.clone(),
             profiles,
         });
-        let sched_env = env.clone();
         let lanes = Arc::new(GroupLanes {
             live: weak.clone(),
             cred,
@@ -330,11 +456,18 @@ impl Live {
         });
         let o = Orchestrator::new(env, store, lanes, sink, Arc::new(SystemClock));
         if let Err(e) = o.recover().await {
-            // Closed: no submit, no dispatch (fail closed); the tools answer its refusals.
+            // Closed: no submit, no dispatch (fail closed); the tools answer its refusals. The
+            // task store was taken for this build, so nothing tries again in this run.
             tracing::error!(
                 code = e.code(),
-                "task recovery failed; the orchestrator stays closed"
+                "task recovery failed; orchestration (delegation and schedules) stays off until \
+                 the Bridge restarts"
             );
+        }
+        // The Bridge began to shut down while recovery ran: nothing is started or published
+        // (no dispatcher, no signal forwarder; the orchestrator is dropped here).
+        if wire.is_stopped() {
+            return;
         }
         let (tx, mut rx) = mpsc::channel::<(String, LaneSignal)>(SIGNAL_QUEUE);
         *wire.signals.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
@@ -350,32 +483,20 @@ impl Live {
         // Already spawned on the runtime; the handle is dropped, which detaches the task (it
         // ends when the orchestrator is dropped).
         drop(o.spawn_dispatcher());
-        let _ = slot.set(o.clone());
-        // The scheduler (P4b): only with `scheduler` in effect now and a schedule store. Its
-        // loop holds it weakly (the wire keeps it) and ends with `stop_scheduler`.
-        if gate.effective(Feature::Scheduler)
-            && let Some(store) = s.sched_store
-        {
-            let fire: Arc<dyn FirePort> = o;
-            let sched = Scheduler::new(SchedDeps {
-                env: sched_env,
-                store,
-                fire,
-                sink: Arc::new(GroupSchedSink::new(weak.clone())),
-                origin: Arc::new(GroupDraftOrigin { live: weak.clone() }),
-                clock: Arc::new(SystemClock),
-            });
-            if sched_slot.set(sched.clone()).is_ok() {
-                // Already spawned; dropping the handle detaches the loop (`stop_scheduler`).
-                drop(sched.spawn());
-            }
-        }
-        true
+        let _ = wire.slot.set(o);
     }
 
     /// The Bridge is shutting down: the scheduler fires nothing more (see `Scheduler::stop`).
+    /// From now on nothing is built either ([`Self::start_orchestration`] looks at the stop
+    /// before each build and after publishing one).
     pub(crate) fn stop_scheduler(&self) {
-        if let Some(s) = self.orch_wire().and_then(|w| w.scheduler()) {
+        let Some(w) = self.orch_wire() else {
+            return;
+        };
+        w.stopped.store(true, Ordering::SeqCst);
+        // Paired with the fence after `sched.set` in `start_orchestration`.
+        fence(Ordering::SeqCst);
+        if let Some(s) = w.scheduler() {
             s.stop();
         }
     }
@@ -436,6 +557,9 @@ impl AiLive {
         let Some(w) = self.group.orch.get() else {
             return;
         };
+        // A lane's session ended: its run's pending confirm cards end (with or without an
+        // orchestrator).
+        self.confirm_observe(ev);
         let Some(o) = w.slot.get() else {
             return;
         };
@@ -499,11 +623,6 @@ impl GroupOrchEnv {
             active: member.enabled && meta.approved && !meta.disabled && meta.root_policy,
             may_delegate: mcp,
             accepts_delegation: mcp,
-            max_mode: if mcp && self.profiles.rw_allowed(agent_id) {
-                TaskMode::ReadWrite
-            } else {
-                TaskMode::Read
-            },
         })
     }
 }
@@ -559,8 +678,8 @@ impl OrchEnv for GroupOrchEnv {
     }
 
     /// No per-project ACL is stored yet: an enabled participant may work in every project below
-    /// the root; rw only with an rw profile.
-    fn project_allowed(&self, agent_id: &str, project: &str, mode: TaskMode) -> bool {
+    /// the root (whether it takes tasks at all is `AgentInfo::accepts_delegation`).
+    fn project_allowed(&self, agent_id: &str, project: &str) -> bool {
         let Some((l, ai)) = ctx(&self.live) else {
             return false;
         };
@@ -569,10 +688,7 @@ impl OrchEnv for GroupOrchEnv {
         };
         let member = ai.member(&gid, agent_id).is_some_and(|p| p.enabled);
         let known = ai.group.st().projects.iter().any(|p| p == project);
-        member
-            && known
-            && (mode == TaskMode::Read
-                || (self.profiles.mcp_on(agent_id) && self.profiles.rw_allowed(agent_id)))
+        member && known
     }
 }
 
@@ -1173,6 +1289,22 @@ impl GroupPort for GroupMcpPort {
             })
         })
     }
+
+    fn confirm_card<'a>(
+        &'a self,
+        caller: &'a Binding,
+        args: &'a crate::mcp::tools::RequestApprovalArgs,
+    ) -> PortFuture<'a, Result<crate::mcp::backend::ConfirmAck, &'static str>> {
+        Box::pin(self.make_card(caller, args))
+    }
+
+    fn confirm_result<'a>(
+        &'a self,
+        caller: &'a Binding,
+        card_id: &'a str,
+    ) -> PortFuture<'a, Result<crate::mcp::backend::ConfirmStatus, &'static str>> {
+        Box::pin(std::future::ready(self.card_result(caller, card_id)))
+    }
 }
 
 // ---- Device commands --------------------------------------------------------------------------
@@ -1180,6 +1312,11 @@ impl GroupPort for GroupMcpPort {
 /// The `task.*` command kinds (PROTOCOL §13.1).
 pub(crate) fn is_task_command(kind: &str) -> bool {
     bridge_protocol::messages::TASK_COMMAND_TYPES.contains(&kind)
+}
+
+/// The confirm card's answer command (PROTOCOL §13.7).
+pub(crate) fn is_confirm_command(kind: &str) -> bool {
+    bridge_protocol::messages::CONFIRM_COMMAND_TYPES.contains(&kind)
 }
 
 fn orch_error(e: OrchError, crid: &str) -> ServerEvent {

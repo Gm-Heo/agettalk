@@ -7,11 +7,11 @@
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use admin_view::actions::UserAction;
+use admin_view::actions::{Link, UserAction};
 use admin_view::ai_group::{AgentForm, IconShown, ModelForm, PathInput, icon_shown};
 use admin_view::config::{ConfigList, ConfigScreen, ConfigTarget, Listed, NetworkForm};
 use admin_view::convert::ChangeOutcome;
-use admin_view::exec_profile::{ExecForm, ExecLabelsForm};
+use admin_view::exec_profile::{ExecForm, ExecLabelsForm, is_advanced};
 use admin_view::mcp::ModelListForm;
 use admin_view::profile_form::{ProfileForm, TlsChoice};
 use admin_view::text;
@@ -24,6 +24,7 @@ use bridge_admin::proto::{
 use eframe::egui::{ComboBox, RichText, TextEdit, Ui};
 
 use super::{Frame, Probe, UiAction, agent_icon, earlier_results, result_lines, theme};
+use crate::cli_detect::CliScan;
 use crate::model::{ActionKind, Model};
 use crate::worker::control::{ActionId, ChangeReport};
 
@@ -48,6 +49,14 @@ pub struct ConfigUi {
     /// (`Model::exec_saved`).
     pub exec_form: Option<ExecForm>,
     pub exec_saved_seen: u64,
+    /// The installed AI CLIs found for the form (`crate::cli_detect`): one scan, started when a
+    /// new form first opens, kept until "다시 찾기".
+    pub exec_scan: Option<CliScan>,
+    /// The form's "고급 설정" part is open.
+    pub exec_advanced: bool,
+    /// The new form's working folders were filled with the AI root folder once (not again, so
+    /// that the owner can empty the field and type another folder).
+    pub exec_root_filled: bool,
     /// The folder-label form of one profile. Closes once its labels are saved
     /// (`Model::exec_labels_saved`).
     pub exec_labels: Option<ExecLabelsForm>,
@@ -182,6 +191,13 @@ pub(super) fn list_head<T>(
         }
     });
     ui.add_space(4.0);
+}
+
+/// The line in place of a list that has no rows yet: "읽는 중…" only while a read can be on its
+/// way; with no Bridge session, that it can be read once the Bridge runs.
+pub(super) fn not_read<T>(ui: &mut Ui, model: &Model, list: &Listed<T>) {
+    let connected = matches!(model.vm.link(), Link::Connected { .. });
+    ui.weak(text::config_not_read(connected, list.problem.is_some()));
 }
 
 pub(super) fn open(frame: &mut Frame, target: ConfigTarget) {
@@ -514,11 +530,24 @@ pub fn exec_profiles(
     let fresh = same_run(model, list);
     notes(ui, model, screen, fresh || list.page.is_none(), true);
     if ui.add(theme::button("새 AI CLI 프로필")).clicked() {
-        state.exec_form = Some(ExecForm::new());
+        let root = ai_root(model);
+        state.exec_form = Some(ExecForm::new_in(root));
+        state.exec_root_filled = root.is_some();
+        state.exec_advanced = false;
+        if state.exec_scan.is_none() {
+            state.exec_scan = Some(CliScan::start(ui.ctx()));
+        }
     }
     ui.add_space(8.0);
     if let Some(form) = &mut state.exec_form {
-        let close = theme::card(ui, |ui| exec_form(ui, form, model, change, frame));
+        let mut extra = ExecExtra {
+            scan: &mut state.exec_scan,
+            advanced: &mut state.exec_advanced,
+            root_filled: &mut state.exec_root_filled,
+        };
+        let close = theme::card(ui, |ui| {
+            exec_form(ui, form, &mut extra, model, change, frame)
+        });
         if close {
             state.exec_form = None;
         }
@@ -577,6 +606,7 @@ pub fn exec_profiles(
                 ui.horizontal_wrapped(|ui| {
                     if ui.add(theme::button("수정…")).clicked() {
                         state.exec_form = Some(ExecForm::edit(view, list.instance));
+                        state.exec_advanced = false;
                     }
                     let labels = ui.add(theme::button("폴더 이름…"));
                     if i == 0 {
@@ -608,10 +638,72 @@ pub fn exec_profiles(
     ai_agents(ui, state, model, now, frame);
 }
 
-/// The registration and edit form. Returns whether the owner closed it.
+/// The AI root folder as last read, if one is set.
+fn ai_root(model: &Model) -> Option<&str> {
+    model
+        .config
+        .ai_settings
+        .page
+        .as_ref()
+        .and_then(|v| v.root_path.as_ref())
+        .map(|p| p.as_str())
+}
+
+/// The form's state that is not the profile itself (kept in [`ConfigUi`]).
+struct ExecExtra<'a> {
+    scan: &'a mut Option<CliScan>,
+    advanced: &'a mut bool,
+    root_filled: &'a mut bool,
+}
+
+/// What the PC app found (a new profile only): one line per AI CLI, and a button that fills
+/// the form with it. Filling only edits the form.
+fn exec_detected(ui: &mut Ui, form: &mut ExecForm, extra: &mut ExecExtra<'_>, root: Option<&str>) {
+    ui.label(RichText::new(text::EXEC_DETECT_TITLE).strong());
+    ui.weak(text::EXEC_DETECT_NOTE);
+    let found = extra.scan.as_ref().map(|s| s.result().map(<[_]>::to_vec));
+    match found {
+        Some(None) => {
+            ui.weak(text::EXEC_DETECT_RUNNING);
+        }
+        Some(Some(list)) if list.is_empty() => {
+            ui.weak(text::EXEC_DETECT_NONE);
+        }
+        Some(Some(list)) => {
+            for cli in &list {
+                ui.horizontal(|ui| {
+                    if ui.add(theme::button(text::EXEC_DETECT_FILL)).clicked() {
+                        let had = !form.cwd_choices.trim().is_empty();
+                        let fill = if *extra.root_filled { None } else { root };
+                        form.fill_detected(cli, fill);
+                        *extra.root_filled |= !had && !form.cwd_choices.trim().is_empty();
+                    }
+                    ui.vertical(|ui| {
+                        let [title, path] = text::exec_detected_lines(cli);
+                        ui.label(title);
+                        ui.weak(RichText::new(path).monospace());
+                    });
+                });
+            }
+        }
+        None => {}
+    }
+    let searching = matches!(extra.scan.as_ref().map(CliScan::result), Some(None));
+    if ui
+        .add_enabled(!searching, theme::button(text::EXEC_DETECT_AGAIN))
+        .clicked()
+    {
+        *extra.scan = Some(CliScan::start(ui.ctx()));
+    }
+}
+
+/// The registration and edit form. Returns whether the owner closed it. Name, executable and
+/// working folders are shown; everything else is in "고급 설정", which opens by itself while one
+/// of its inputs has a problem.
 fn exec_form(
     ui: &mut Ui,
     form: &mut ExecForm,
+    extra: &mut ExecExtra<'_>,
     model: &Model,
     change: bool,
     frame: &mut Frame,
@@ -621,79 +713,58 @@ fn exec_form(
         None => "새 AI CLI 프로필".to_owned(),
     }));
     ui.spacing_mut().item_spacing.y = 6.0;
+    let root = ai_root(model);
+    if form.update.is_none() {
+        // The AI root may be read after the form opened: filled once, then left to the owner.
+        if !*extra.root_filled && form.fill_root(root) {
+            *extra.root_filled = true;
+        }
+        exec_detected(ui, form, extra, root);
+        ui.separator();
+    }
     theme::row(ui, "이름", |ui| {
         ui.add(TextEdit::singleline(&mut form.name).desired_width(240.0));
     });
     theme::row(ui, "실행 파일", |ui| {
         ui.add(
             TextEdit::singleline(&mut form.path)
-                .hint_text("C:\\Tools\\ai-cli.exe")
+                .hint_text(if cfg!(windows) {
+                    "C:\\Tools\\ai-cli.exe"
+                } else {
+                    "/usr/local/bin/ai-cli"
+                })
                 .desired_width(360.0),
         );
     });
-    ui.checkbox(&mut form.shell, "셸로 등록(이름이 셸이 아니어도 셸로 다룸)");
+    ui.weak(text::EXEC_PATH_NOTE);
     if form.runs_as_shell() == Some(true) {
         ui.label(theme::attention(ui, text::EXEC_SHELL_WARNING).strong());
     }
-    lines_input(
-        ui,
-        "진입 파일(인터프리터일 때만, 한 줄에 하나)",
-        &mut form.entry_files,
-        2,
-    );
-    lines_input(ui, "인자(한 줄에 하나)", &mut form.args, 3);
-    ui.checkbox(&mut form.resume, "이어서 시작 인자를 따로 쓰기");
-    if form.resume {
-        lines_input(
-            ui,
-            "이어서 시작 인자(한 줄에 하나)",
-            &mut form.resume_args,
-            2,
-        );
+    lines_input(ui, text::EXEC_CWD_LABEL, &mut form.cwd_choices, 2);
+    ui.weak(text::EXEC_CWD_NOTE);
+    if root.is_none() {
+        ui.weak(text::EXEC_ROOT_MISSING);
     }
-    lines_input(
-        ui,
-        "작업 폴더(1~16개, 한 줄에 하나, 절대 경로. 휴대폰은 번호로 고름)",
-        &mut form.cwd_choices,
-        3,
-    );
-    lines_input(
-        ui,
-        "환경 변수(이름=값, 한 줄에 하나. 비밀 값은 쓰지 마세요)",
-        &mut form.env_set,
-        2,
-    );
-    lines_input(
-        ui,
-        "Bridge 환경에서 넘겨받을 변수(이름만, 한 줄에 하나. 값은 저장하지 않음)",
-        &mut form.env_pass,
-        2,
-    );
-    ui.checkbox(&mut form.sign_allow, "허용 답에는 휴대폰의 서명을 요구");
-    ui.horizontal_wrapped(|ui| {
-        ui.label("승인 요청 감지기:");
-        ui.radio_value(&mut form.detectors, ExecDetectors::Basic, "기본");
-        ui.radio_value(&mut form.detectors, ExecDetectors::Off, "끔");
-        ui.label("유효 시간(초)");
-        ui.add(TextEdit::singleline(&mut form.ttl).desired_width(60.0));
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.label("준비 확인:");
-        ui.radio_value(
-            &mut form.readiness,
-            ExecReadiness::UserConfirm,
-            text::exec_readiness(ExecReadiness::UserConfirm),
-        );
-        ui.radio_value(
-            &mut form.readiness,
-            ExecReadiness::FirstOutput,
-            text::exec_readiness(ExecReadiness::FirstOutput),
-        );
-        ui.label("화면 크기 행");
-        ui.add(TextEdit::singleline(&mut form.pty_rows).desired_width(40.0));
-        ui.label("× 열");
-        ui.add(TextEdit::singleline(&mut form.pty_cols).desired_width(40.0));
-    });
+
+    // A problem in a hidden input opens the part it is in.
+    let forced = ConfigTarget::exec_save(form)
+        .err()
+        .is_some_and(|ps| ps.iter().any(|p| is_advanced(p.field)));
+    let shown = *extra.advanced || forced;
+    let toggle = if shown {
+        text::EXEC_ADVANCED_HIDE
+    } else {
+        text::EXEC_ADVANCED_SHOW
+    };
+    if ui.add(theme::button(toggle)).clicked() {
+        *extra.advanced = !shown;
+    }
+    if forced && !*extra.advanced {
+        ui.label(theme::attention(ui, text::EXEC_ADVANCED_OPENED));
+    }
+    if shown {
+        theme::card(ui, |ui| exec_advanced(ui, form));
+    }
     ui.weak(bridge_admin::proto::EXEC_ACCESS_LABEL);
     let checked = ConfigTarget::exec_save(form);
     if let Err(problems) = &checked {
@@ -724,6 +795,79 @@ fn exec_form(
         }
     });
     close
+}
+
+/// The "고급 설정" inputs, each with one line on what it is and when it is needed.
+fn exec_advanced(ui: &mut Ui, form: &mut ExecForm) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.weak(text::EXEC_ADVANCED_NOTE);
+    ui.add_space(4.0);
+    lines_input(
+        ui,
+        "진입 파일(인터프리터일 때만, 한 줄에 하나)",
+        &mut form.entry_files,
+        2,
+    );
+    ui.weak(text::EXEC_HELP_ENTRY);
+    lines_input(ui, "인자(한 줄에 하나)", &mut form.args, 2);
+    ui.weak(text::EXEC_HELP_ARGS);
+    ui.checkbox(&mut form.resume, "이어서 시작 인자를 따로 쓰기");
+    ui.weak(text::EXEC_HELP_RESUME);
+    if form.resume {
+        lines_input(
+            ui,
+            "이어서 시작 인자(한 줄에 하나)",
+            &mut form.resume_args,
+            2,
+        );
+    }
+    lines_input(
+        ui,
+        "환경 변수(이름=값, 한 줄에 하나. 비밀 값은 쓰지 마세요)",
+        &mut form.env_set,
+        2,
+    );
+    ui.weak(text::EXEC_HELP_ENV_SET);
+    lines_input(
+        ui,
+        "Bridge 환경에서 넘겨받을 변수(이름만, 한 줄에 하나. 값은 저장하지 않음)",
+        &mut form.env_pass,
+        2,
+    );
+    ui.weak(text::EXEC_HELP_ENV_PASS);
+    ui.checkbox(&mut form.shell, "셸로 등록(이름이 셸이 아니어도 셸로 다룸)");
+    ui.weak(text::EXEC_HELP_SHELL);
+    ui.checkbox(&mut form.sign_allow, "허용 답에는 휴대폰의 서명을 요구");
+    ui.weak(text::EXEC_HELP_SIGN);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("승인 요청 감지기:");
+        ui.radio_value(&mut form.detectors, ExecDetectors::Basic, "기본");
+        ui.radio_value(&mut form.detectors, ExecDetectors::Off, "끔");
+        ui.label("유효 시간(초)");
+        ui.add(TextEdit::singleline(&mut form.ttl).desired_width(60.0));
+    });
+    ui.weak(text::EXEC_HELP_DETECTORS);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("준비 확인:");
+        ui.radio_value(
+            &mut form.readiness,
+            ExecReadiness::UserConfirm,
+            text::exec_readiness(ExecReadiness::UserConfirm),
+        );
+        ui.radio_value(
+            &mut form.readiness,
+            ExecReadiness::FirstOutput,
+            text::exec_readiness(ExecReadiness::FirstOutput),
+        );
+    });
+    ui.weak(text::EXEC_HELP_READINESS);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("화면 크기 행");
+        ui.add(TextEdit::singleline(&mut form.pty_rows).desired_width(40.0));
+        ui.label("× 열");
+        ui.add(TextEdit::singleline(&mut form.pty_cols).desired_width(40.0));
+    });
+    ui.weak(text::EXEC_HELP_PTY);
 }
 
 /// The folder-label form of one listed profile: one line per folder, shown with its path. The
@@ -1253,7 +1397,7 @@ fn retention(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, fra
             ui.label(theme::attention(ui, problem));
         }
         let Some(saved) = list.page else {
-            ui.weak(text::CONFIG_LOADING);
+            not_read(ui, model, list);
             return;
         };
         ui.weak(format!("지금: {}", text::retention_summary(&saved)));
@@ -1490,11 +1634,12 @@ pub fn server_keys(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) 
     let list = &model.config.server_keys;
     theme::section(ui, text::SERVER_KEYS_TITLE, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
+        ui.weak(text::SERVER_KEYS_NOTE);
         if let Some(problem) = &list.problem {
             ui.label(theme::attention(ui, problem));
         }
         let Some(view) = &list.page else {
-            ui.weak(text::CONFIG_LOADING);
+            not_read(ui, model, list);
             return;
         };
         for (i, line) in text::server_keys_lines(view).into_iter().enumerate() {
@@ -1753,7 +1898,7 @@ pub fn ai_chat(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, f
             ui.label(theme::attention(ui, text::AI_ROOT_LOCKED_NOTE).strong());
         }
         let Some(view) = &settings.page else {
-            ui.weak(text::CONFIG_LOADING);
+            not_read(ui, model, settings);
             return;
         };
         match &view.root_path {
@@ -1809,7 +1954,7 @@ fn ai_projects(ui: &mut Ui, model: &Model) {
             ui.label(theme::attention(ui, problem));
         }
         let Some(page) = &list.page else {
-            ui.weak(text::CONFIG_LOADING);
+            not_read(ui, model, list);
             return;
         };
         let names_shown = page.root_set && page.refused.is_none();
@@ -1834,7 +1979,7 @@ fn ai_participants(ui: &mut Ui, model: &Model) {
             ui.label(theme::attention(ui, problem));
         }
         let Some(page) = &list.page else {
-            ui.weak(text::CONFIG_LOADING);
+            not_read(ui, model, list);
             return;
         };
         if let Some(line) = text::ai_participants_omitted(page.omitted) {
@@ -1890,7 +2035,7 @@ fn ai_agents(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, fra
             ui.label(theme::attention(ui, text::CONFIG_LOCKED_NOTE).strong());
         }
         let Some(page) = &list.page else {
-            ui.weak(text::CONFIG_LOADING);
+            not_read(ui, model, list);
             return;
         };
         if let Some(line) = text::ai_participants_omitted(page.omitted) {
@@ -2264,19 +2409,9 @@ fn ai_model_form(
         });
     }
     ui.weak(text::AI_MODEL_NOTE);
-    // MCP: writing only with MCP on (unchecking "MCP 사용" also clears and disables writing).
-    ui.horizontal_wrapped(|ui| {
-        let on = ui.checkbox(&mut form.mcp_on, text::AI_MCP_ON_LABEL);
-        frame.probe(Probe::AiMcpOn, &on);
-        if !form.mcp_on {
-            form.mcp_rw = false;
-        }
-        let rw = ui.add_enabled(
-            form.mcp_on,
-            eframe::egui::Checkbox::new(&mut form.mcp_rw, text::AI_MCP_RW_LABEL),
-        );
-        frame.probe(Probe::AiMcpRw, &rw);
-    });
+    // MCP: on or off (there is no read-only mode since 2026-12-10).
+    let on = ui.checkbox(&mut form.mcp_on, text::AI_MCP_ON_LABEL);
+    frame.probe(Probe::AiMcpOn, &on);
     ui.weak(text::AI_MCP_NOTE);
     if form.args_editable() {
         lines_input(ui, text::AI_ARGS_GENERIC_LABEL, &mut form.args, 4);

@@ -1,9 +1,11 @@
 /// 점 입자(스티플) 언덕·파동 배경 (Mono Dusk). 장식이다. 터치·드래그에 반응한다.
 ///
-/// - 가만히 있을 때는 정적이다: 시드가 같으면 늘 같은 그림이고 [Ticker] 는 멈춰 있다(프레임을 요청하지
-///   않는다). 손가락이 닿거나 점이 제자리로 돌아오는 동안에만 tick 하고, 다 돌아오면 멈춘다.
-/// - 손가락 근처의 점이 부드럽게 밀려났다가 천천히 제자리로 돌아온다. 시스템 "동작 줄이기"나 앱 설정
-///   "움직임" 꺼짐이면 Ticker 를 만들지 않고 늘 정적이다([MotionPrefs]).
+/// - 움직임이 허용되면 점들이 물결처럼 천천히 일렁인다(진행파, [GrainField.wave]). 이때 [Ticker] 는
+///   계속 돌지만, 손가락이 닿지 않은 동안에는 약 30fps 로만 다시 칠한다. 화면이 가려지면(다른 화면이
+///   위에 덮임 등) [TickerMode] 로, 앱이 백그라운드면 프레임이 멈춰서 tick 하지 않는다.
+/// - 손가락 근처의 점이 부드럽게 밀려났다가 천천히 제자리로 돌아온다(물결 위에 더해진다). 시스템
+///   "동작 줄이기"나 앱 설정 "움직임" 꺼짐이면 Ticker 를 만들지 않고 늘 정적이다([MotionPrefs]):
+///   시드가 같으면 늘 같은 그림이다.
 /// - 점 수 상한 [Motion.grainMaxPoints]. 반응 중 프레임이 느리면([GrainFrameBudget]) 점 수를 줄인다.
 /// - 접근성 트리에서 제외된다([ExcludeSemantics]). 터치는 [Listener] 로 위치만 읽고 막지 않는다:
 ///   위·아래 위젯과 스크롤은 그대로 동작한다.
@@ -75,9 +77,30 @@ class GrainField {
   bool matches(Size s, GrainShape sh, int sd, double q) =>
       size == s && shape == sh && seed == sd && quality == q;
 
+  /// 물결 진폭(dp, 세로)·주기(초)·파장(dp).
+  static const double waveAmplitude = 4.5;
+  static const double wavePeriod = 8;
+  static const double waveLength = 260;
+
+  /// 처음 켜질 때 물결이 갑자기 튀지 않게 이 시간(초) 동안 진폭을 0 에서 키운다.
+  static const double waveFadeIn = 1.2;
+
+  /// 시각 [t](초)에 x 위치의 점이 물결로 움직이는 양. 오른쪽으로 흐르는 큰 파동 + 반대로 느리게 흐르는
+  /// 작은 파동. 늘 `|dx| <= 0.35·A`, `|dy| <= A` 이다(A = [waveAmplitude] × [amp]).
+  static Offset wave(double x, double t, {double amp = 1}) {
+    const tau = 2 * math.pi;
+    final a = waveAmplitude * amp;
+    final p1 = tau * (x / waveLength - t / wavePeriod);
+    final p2 = tau * (x / (waveLength * 0.55) + t / (wavePeriod * 1.7)) + 1.3;
+    final dy = a * (0.75 * math.sin(p1) + 0.25 * math.sin(p2));
+    final dx = a * 0.35 * math.cos(p1);
+    return Offset(dx, dy);
+  }
+
   /// 한 걸음(초 단위 [dt]). [pointers] 근처의 점은 바깥으로 밀리고([flow] 만큼 쓸리고), 나머지는
-  /// 제자리로 지수 감쇠한다. 남은 최대 밀림(dp)을 돌려준다.
-  double step(double dt, Iterable<Offset> pointers, Offset flow) {
+  /// 제자리로 지수 감쇠한다. [time] 이 있으면 그 시각의 물결([wave], 진폭 배율 [waveAmp])을 더해
+  /// 그린다. 남은 최대 밀림(dp, 물결은 빼고)을 돌려준다.
+  double step(double dt, Iterable<Offset> pointers, Offset flow, {double? time, double waveAmp = 1}) {
     final decay = math.exp(-dt / (Motion.grainReturn.inMicroseconds / 1e6));
     final follow = 1 - math.exp(-dt / (Motion.grainPush.inMicroseconds / 1e6));
     const r = Motion.grainRadius;
@@ -115,13 +138,26 @@ class GrainField {
         }
         d[i] = dx;
         d[i + 1] = dy;
-        c[i] = bx + dx;
-        c[i + 1] = by + dy;
+        if (time != null) {
+          final w = wave(bx, time, amp: waveAmp);
+          c[i] = bx + dx + w.dx;
+          c[i + 1] = by + dy + w.dy;
+        } else {
+          c[i] = bx + dx;
+          c[i + 1] = by + dy;
+        }
         final m = dx.abs() + dy.abs();
         if (m > maxD) maxD = m;
       }
     }
     return maxD;
+  }
+
+  /// 손가락에 밀린 양만 0 으로 한다(물결은 다음 [step] 이 다시 더한다).
+  void settle() {
+    for (final d in _disp) {
+      d.fillRange(0, d.length, 0);
+    }
   }
 
   /// 모든 점을 제자리에 놓는다.
@@ -132,7 +168,7 @@ class GrainField {
     }
   }
 
-  /// 시험·진단용: 제자리에서 가장 멀리 떨어진 점의 거리(dp).
+  /// 시험·진단용: 손가락에 밀려 제자리에서 가장 멀리 떨어진 점의 거리(dp). 물결은 넣지 않는다.
   double get maxDisplacement {
     var m = 0.0;
     for (final d in _disp) {
@@ -176,8 +212,17 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
   Offset _flow = Offset.zero;
   Ticker? _ticker;
   Duration? _last;
+
+  /// 마지막으로 점을 움직여 칠한 tick 시각(손을 대지 않은 동안 약 30fps 로 줄이는 데 쓴다).
+  Duration? _lastStep;
+
+  /// 물결 시각(초). 칠한 걸음의 시간만 더한다: 가려졌다 돌아와도 물결이 튀지 않는다.
+  double _waveTime = 0;
   GrainField? _field;
   bool _motion = true;
+
+  /// 손이 닿지 않은 동안 다시 칠하는 최소 간격(약 30fps).
+  static const _idleFrame = Duration(milliseconds: 33);
 
   /// 이 배경이 지금 Ticker 를 돌리고 있는가(시험·진단용).
   bool get debugTickerActive => _ticker?.isActive ?? false;
@@ -187,12 +232,30 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
 
   GrainField? get debugField => _field;
 
+  /// 시험·진단용: 물결 시각(초).
+  double get debugWaveTime => _waveTime;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final allowed = MotionPrefs.allowed(context);
     if (_motion && !allowed) _freeze();
     _motion = allowed;
+    _syncIdle();
+  }
+
+  @override
+  void didUpdateWidget(GrainBackdrop oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.intensity != widget.intensity) {
+      if (widget.intensity <= 0) _freeze();
+      _syncIdle();
+    }
+  }
+
+  /// 움직임이 허용되고 그릴 것이 있으면 물결을 위해 Ticker 를 계속 돌린다.
+  void _syncIdle() {
+    if (_motion && widget.intensity > 0) _kick();
   }
 
   @override
@@ -215,12 +278,15 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
     final t = _ticker;
     if (t != null && t.isActive) t.stop();
     _last = null;
+    _lastStep = null;
+    _waveTime = 0;
   }
 
   void _kick() {
     final t = _ticker ??= createTicker(_onTick);
     if (!t.isActive) {
       _last = null;
+      _lastStep = null;
       t.start();
     }
   }
@@ -249,22 +315,28 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
     if (field == null) return;
     final prev = _last;
     _last = elapsed;
-    final dtRaw = prev == null ? 1 / 60 : (elapsed - prev).inMicroseconds / 1e6;
-    if (prev != null && _budget.add(dtRaw * 1000)) {
+    // 프레임 예산은 실제 프레임 간격으로 잰다(아래에서 건너뛰는 tick 과 무관).
+    if (prev != null && _budget.add((elapsed - prev).inMicroseconds / 1000)) {
       // 느리다: 점을 줄인다(같은 시드의 앞부분이라 그림은 거의 같다).
       _field = GrainField(field.size, field.shape, field.seed, _budget.quality);
       // 칠하는 쪽이 새 점들을 보게 다시 만든다(드문 일).
       setState(() {});
     }
+    final lastStep = _lastStep;
+    // 손이 닿지 않은 동안은 물결만 있으니 약 30fps 면 충분하다(배터리).
+    if (_pointers.isEmpty && lastStep != null && elapsed - lastStep < _idleFrame) return;
+    _lastStep = elapsed;
+    final dtRaw = lastStep == null ? 1 / 60 : (elapsed - lastStep).inMicroseconds / 1e6;
+    // 가려졌다 돌아온 긴 간격은 짧게 친다: 밀린 점과 물결이 갑자기 뛰지 않는다.
     final dt = dtRaw.clamp(0.0, 0.05);
-    final maxD = _field!.step(dt, _pointers.values, _flow);
+    _waveTime += dt;
+    // 켜질 때 진폭을 부드럽게(smoothstep) 0 에서 1 로.
+    final a = math.min(1.0, _waveTime / GrainField.waveFadeIn);
+    final maxD = _field!.step(dt, _pointers.values, _flow, time: _waveTime, waveAmp: a * a * (3 - 2 * a));
     _flow = _flow * math.exp(-dt / 0.12);
+    // 다 돌아왔다: 밀린 양은 0 으로(물결은 계속).
+    if (_pointers.isEmpty && maxD > 0 && maxD < 0.05) _field!.settle();
     _repaint.poke();
-    if (_pointers.isEmpty && maxD < 0.05) {
-      _field!.reset();
-      _stop();
-      _repaint.poke();
-    }
   }
 
   GrainField _ensureField(Size size) {

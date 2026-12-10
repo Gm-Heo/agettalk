@@ -22,7 +22,7 @@ use bridge_admin::proto::{
 };
 use eframe::egui::{Context, Grid, Rect, RichText, TextEdit, Ui};
 
-use super::config::{ConfigUi, can_change, list_head, notes, open, results, same_run};
+use super::config::{ConfigUi, can_change, list_head, not_read, notes, open, results, same_run};
 use super::{Frame, Probe, UiAction, risky, shell, theme};
 use crate::model::{ActionKind, Model};
 use crate::worker::control::ChangeReport;
@@ -44,7 +44,7 @@ pub fn draw(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, fram
     let fresh = same_run(model, list);
     notes(ui, model, screen, fresh || list.page.is_none(), true);
     let Some(status) = &list.page else {
-        ui.weak(text::CONFIG_LOADING);
+        not_read(ui, model, list);
         return;
     };
     if rules::server_off(status) {

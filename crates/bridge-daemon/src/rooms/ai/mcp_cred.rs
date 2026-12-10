@@ -29,21 +29,18 @@ use bridge_pty::env::McpEnv;
 use time::OffsetDateTime;
 
 use crate::mcp::tools::{FeatureGate, Tool, feature};
-use crate::mcp::{Binding, Mode, TokenRegistry};
+use crate::mcp::{Binding, TokenRegistry};
 
 /// A run token lives at most this long (the lane session's lifetime cap).
 pub const SESSION_TOKEN_LIFETIME: time::Duration = time::Duration::hours(4);
 
 /// The MCP flags of an execution profile, read at each lane start. Implemented by the daemon
-/// from the stored profile (its `mcp:on` is inside the digest). An unknown profile is `false`
-/// for both, so the default is "nothing changes".
+/// from the stored profile (its `mcp:on` is inside the digest). An unknown profile is `false`,
+/// so the default is "nothing changes". There is no read-only mode (2026-12-10): a token of an
+/// `mcp:on` profile may write to its project, protected by the CLI's own permission prompts.
 pub trait McpProfileFlags: Send + Sync {
     /// The profile's `mcp:on`.
     fn mcp_on(&self, profile_id: &str) -> bool;
-    /// The profile may run rw (write to its project). `false`: every token of it is ro.
-    fn rw_allowed(&self, _profile_id: &str) -> bool {
-        false
-    }
 }
 
 /// Every profile `mcp:off`.
@@ -62,8 +59,6 @@ impl McpProfileFlags for NoMcpProfiles {
 pub struct LaneMcpScope {
     pub agent_id: String,
     pub project_id: String,
-    /// What the lane asks for; rw only if the profile also allows it.
-    pub mode: Mode,
 }
 
 /// One start of a lane, as [`super::AiRooms`] knows it.
@@ -77,16 +72,11 @@ pub struct LaneStart<'a> {
     pub started_by: &'a str,
 }
 
-/// The tools a token of `mode` may use: those whose switches are all in effect; `delegate_task`
-/// (the rw delegation) only for an rw token with `delegation_write`.
-pub fn allowed_tools(features: &dyn FeatureGate, mode: Mode) -> BTreeSet<String> {
+/// The tools a lane token may use: those whose switches are all in effect.
+pub fn allowed_tools(features: &dyn FeatureGate) -> BTreeSet<String> {
     Tool::ALL
         .into_iter()
         .filter(|t| t.features().iter().all(|f| features.enabled(f)))
-        .filter(|t| {
-            *t != Tool::DelegateTask
-                || (mode == Mode::Rw && features.enabled(feature::DELEGATION_WRITE))
-        })
         .map(|t| t.name().to_owned())
         .collect()
 }
@@ -177,12 +167,7 @@ impl McpCred {
         {
             return None;
         }
-        let mode = if scope.mode == Mode::Rw && self.profiles.rw_allowed(start.profile_id) {
-            Mode::Rw
-        } else {
-            Mode::Ro
-        };
-        let allowed = allowed_tools(&*self.features, mode);
+        let allowed = allowed_tools(&*self.features);
         let mut s = self.lock();
         if s.emergency {
             return None;
@@ -198,7 +183,6 @@ impl McpCred {
             generation: u64::from(start.generation),
             agent_id: scope.agent_id.clone(),
             project_id: scope.project_id.clone(),
-            mode,
             allowed_tools: allowed,
             current_task_id: None,
             root_task_id: None,
@@ -421,22 +405,18 @@ mod tests {
             MCP_SERVER,
             MCP_READ,
             MCP_POST,
-            DELEGATION_READ,
-            DELEGATION_WRITE,
+            DELEGATION,
             MCP_SCHEDULE_DRAFT,
             MCP_APPROVAL_REQUEST,
         ])
     }
 
-    /// `mcp:on` for the listed profiles; rw for those ending in `-rw`.
+    /// `mcp:on` for the listed profiles.
     struct Flags(Vec<&'static str>);
     impl McpProfileFlags for Flags {
         #[allow(clippy::manual_contains)] // `Vec<&'static str>::contains` needs a `'static` argument
         fn mcp_on(&self, p: &str) -> bool {
             self.0.iter().any(|x| *x == p)
-        }
-        fn rw_allowed(&self, p: &str) -> bool {
-            self.mcp_on(p) && p.ends_with("-rw")
         }
     }
 
@@ -460,11 +440,10 @@ mod tests {
         }
     }
 
-    fn scope(agent: &str, project: &str, mode: Mode) -> LaneMcpScope {
+    fn scope(agent: &str, project: &str) -> LaneMcpScope {
         LaneMcpScope {
             agent_id: agent.into(),
             project_id: project.into(),
-            mode,
         }
     }
 
@@ -480,16 +459,10 @@ mod tests {
     fn no_token_when_flags_off_profile_off_or_not_listening() {
         // Every switch off (this build).
         let c = cred(gate(&[]), vec!["a"]);
-        assert!(
-            c.issue(start("l", "s", "a"), &scope("a", "p", Mode::Ro))
-                .is_none()
-        );
+        assert!(c.issue(start("l", "s", "a"), &scope("a", "p")).is_none());
         // MCP on, profile mcp:off.
         let c = cred(all_on(), vec![]);
-        assert!(
-            c.issue(start("l", "s", "a"), &scope("a", "p", Mode::Ro))
-                .is_none()
-        );
+        assert!(c.issue(start("l", "s", "a"), &scope("a", "p")).is_none());
         // The default flags: nothing for any profile.
         let c = Arc::new(McpCred::new(
             Arc::new(TokenRegistry::new()),
@@ -497,25 +470,16 @@ mod tests {
             Arc::new(NoMcpProfiles),
         ));
         c.set_url(Some(URL.into()));
-        assert!(
-            c.issue(start("l", "s", "a"), &scope("a", "p", Mode::Rw))
-                .is_none()
-        );
+        assert!(c.issue(start("l", "s", "a"), &scope("a", "p")).is_none());
         // Not listening.
         let c = cred(all_on(), vec!["a"]);
         c.set_url(None);
-        assert!(
-            c.issue(start("l", "s", "a"), &scope("a", "p", Mode::Ro))
-                .is_none()
-        );
+        assert!(c.issue(start("l", "s", "a"), &scope("a", "p")).is_none());
         assert!(c.registry().is_empty());
         // A URL of the wrong shape never reaches a child, and leaves no token.
         let c = cred(all_on(), vec!["a"]);
         c.set_url(Some("http://0.0.0.0:1/mcp".into()));
-        assert!(
-            c.issue(start("l", "s", "a"), &scope("a", "p", Mode::Ro))
-                .is_none()
-        );
+        assert!(c.issue(start("l", "s", "a"), &scope("a", "p")).is_none());
         assert!(c.registry().is_empty());
     }
 
@@ -523,10 +487,7 @@ mod tests {
     fn the_token_is_bound_to_the_lane_session() {
         let c = cred(all_on(), vec!["a"]);
         let s = c
-            .issue(
-                start("lane-1", "ses-1", "a"),
-                &scope("a", "proj-1", Mode::Rw),
-            )
+            .issue(start("lane-1", "ses-1", "a"), &scope("a", "proj-1"))
             .unwrap();
         let b = c.registry().lookup(&token_of(&s)).unwrap();
         assert_eq!(b.lane_room_id, "lane-1");
@@ -534,9 +495,8 @@ mod tests {
         assert_eq!(b.generation, 3);
         assert_eq!(b.agent_id, "a");
         assert_eq!(b.project_id, "proj-1");
-        // The profile does not allow rw: the lane's rw request becomes ro.
-        assert_eq!(b.mode, Mode::Ro);
-        assert!(!b.allowed_tools.contains("delegate_task"));
+        // No read-only mode (2026-12-10): an `mcp:on` profile's token may delegate.
+        assert!(b.allowed_tools.contains("delegate_task"));
         assert!(b.allowed_tools.contains("ask_agent"));
         assert_eq!(
             (b.current_task_id.clone(), b.root_task_id.clone(), b.depth),
@@ -550,52 +510,47 @@ mod tests {
         assert_eq!(c.session_of("lane-1").as_deref(), Some("ses-1"));
     }
 
+    /// The tools follow the switches only: one delegation switch for every delegation tool.
     #[test]
-    fn rw_delegation_needs_an_rw_profile_and_delegation_write() {
-        let c = cred(all_on(), vec!["a-rw"]);
-        let s = c
-            .issue(start("l", "s", "a-rw"), &scope("a-rw", "p", Mode::Rw))
-            .unwrap();
-        let b = c.registry().lookup(&token_of(&s)).unwrap();
-        assert_eq!(b.mode, Mode::Rw);
-        assert!(b.allowed_tools.contains("delegate_task"));
-        drop(s);
-
+    fn delegation_tools_follow_the_one_delegation_switch() {
         use feature::*;
-        let c = cred(
-            gate(&[MCP_SERVER, MCP_READ, MCP_POST, DELEGATION_READ]),
-            vec!["a-rw"],
-        );
-        let s = c
-            .issue(start("l", "s", "a-rw"), &scope("a-rw", "p", Mode::Rw))
-            .unwrap();
+        let c = cred(gate(&[MCP_SERVER, MCP_READ, MCP_POST]), vec!["a"]);
+        let s = c.issue(start("l", "s", "a"), &scope("a", "p")).unwrap();
         let b = c.registry().lookup(&token_of(&s)).unwrap();
-        assert!(!b.allowed_tools.contains("delegate_task"));
-        assert!(!b.allowed_tools.contains("schedule_task"));
+        for t in [
+            "delegate_task",
+            "ask_agent",
+            "request_review",
+            "schedule_task",
+        ] {
+            assert!(!b.allowed_tools.contains(t), "{t}");
+        }
         assert!(b.allowed_tools.contains("send_message"));
-        // An ro lane of an rw profile stays ro.
-        let s = c
-            .issue(start("l2", "s2", "a-rw"), &scope("a-rw", "p", Mode::Ro))
-            .unwrap();
-        assert_eq!(c.registry().lookup(&token_of(&s)).unwrap().mode, Mode::Ro);
+        drop(s);
+        let c = cred(
+            gate(&[MCP_SERVER, MCP_READ, MCP_POST, DELEGATION]),
+            vec!["a"],
+        );
+        let s = c.issue(start("l", "s", "a"), &scope("a", "p")).unwrap();
+        let b = c.registry().lookup(&token_of(&s)).unwrap();
+        for t in ["delegate_task", "ask_agent", "request_review"] {
+            assert!(b.allowed_tools.contains(t), "{t}");
+        }
+        assert!(!b.allowed_tools.contains("schedule_task"));
     }
 
     #[test]
     fn revoked_on_session_end_root_change_profile_device_and_all() {
         let c = cred(all_on(), vec!["a", "b"]);
         // Session end: the guard's drop.
-        let s = c
-            .issue(start("l1", "s1", "a"), &scope("a", "p", Mode::Ro))
-            .unwrap();
+        let s = c.issue(start("l1", "s1", "a"), &scope("a", "p")).unwrap();
         let t = token_of(&s);
         drop(s);
         assert!(c.registry().lookup(&t).is_none());
         assert_eq!(c.session_of("l1"), None);
 
         // Root change / group removal.
-        let s = c
-            .issue(start("l1", "s2", "a"), &scope("a", "p", Mode::Ro))
-            .unwrap();
+        let s = c.issue(start("l1", "s2", "a"), &scope("a", "p")).unwrap();
         let t = token_of(&s);
         assert_eq!(c.revoke_rooms(&["l1".into()]), 1);
         assert!(c.registry().lookup(&t).is_none());
@@ -603,9 +558,7 @@ mod tests {
         drop(s);
 
         // Profile change.
-        let s = c
-            .issue(start("l2", "s3", "b"), &scope("b", "p", Mode::Ro))
-            .unwrap();
+        let s = c.issue(start("l2", "s3", "b"), &scope("b", "p")).unwrap();
         let t = token_of(&s);
         assert_eq!(c.revoke_profile("a"), 0);
         assert!(c.registry().lookup(&t).is_some());
@@ -614,9 +567,7 @@ mod tests {
         drop(s);
 
         // Device revocation: only lanes that device started.
-        let s = c
-            .issue(start("l3", "s4", "a"), &scope("a", "p", Mode::Ro))
-            .unwrap();
+        let s = c.issue(start("l3", "s4", "a"), &scope("a", "p")).unwrap();
         let t = token_of(&s);
         assert_eq!(c.revoke_device("dev-2"), 0);
         assert_eq!(c.revoke_device("dev-1"), 1);
@@ -624,12 +575,8 @@ mod tests {
         drop(s);
 
         // A new start of the same lane replaces the old session's token.
-        let old = c
-            .issue(start("l4", "s5", "a"), &scope("a", "p", Mode::Ro))
-            .unwrap();
-        let new = c
-            .issue(start("l4", "s6", "a"), &scope("a", "p", Mode::Ro))
-            .unwrap();
+        let old = c.issue(start("l4", "s5", "a"), &scope("a", "p")).unwrap();
+        let new = c.issue(start("l4", "s6", "a"), &scope("a", "p")).unwrap();
         assert!(c.registry().lookup(&token_of(&old)).is_none());
         // The old guard's late drop does not touch the new session.
         drop(old);
@@ -638,32 +585,25 @@ mod tests {
         // Agent, then everything; MCP switched off.
         assert_eq!(c.revoke_agent("a"), 1);
         assert!(c.registry().lookup(&token_of(&new)).is_none());
-        let s = c
-            .issue(start("l5", "s7", "b"), &scope("b", "p", Mode::Ro))
-            .unwrap();
+        let s = c.issue(start("l5", "s7", "b"), &scope("b", "p")).unwrap();
         c.revoke_all();
         assert!(c.registry().lookup(&token_of(&s)).is_none());
-        let s = c
-            .issue(start("l5", "s8", "b"), &scope("b", "p", Mode::Ro))
-            .unwrap();
+        let s = c.issue(start("l5", "s8", "b"), &scope("b", "p")).unwrap();
         c.set_url(None);
         assert!(c.registry().lookup(&token_of(&s)).is_none());
-        assert!(
-            c.issue(start("l5", "s9", "b"), &scope("b", "p", Mode::Ro))
-                .is_none()
-        );
+        assert!(c.issue(start("l5", "s9", "b"), &scope("b", "p")).is_none());
     }
 
-    /// T74 / SEC-MCP-08: the lock revokes **every** token of the shared registry: rw and ro
-    /// lane tokens and a static token issued straight into the registry alike.
+    /// T74 / SEC-MCP-08: the lock revokes **every** token of the shared registry: lane tokens and
+    /// a static token issued straight into the registry alike.
     #[test]
     fn emergency_lock_revokes_every_token_and_issues_none() {
         let c = cred(all_on(), vec!["a-rw"]);
         let rw = c
-            .issue(start("l1", "s1", "a-rw"), &scope("a-rw", "p", Mode::Rw))
+            .issue(start("l1", "s1", "a-rw"), &scope("a-rw", "p"))
             .unwrap();
         let ro = c
-            .issue(start("l2", "s2", "a-rw"), &scope("a-rw", "p", Mode::Ro))
+            .issue(start("l2", "s2", "a-rw"), &scope("a-rw", "p"))
             .unwrap();
         // A static token (`bridge/mcp_reg_env.rs` issues these into the same registry).
         let mut sb = crate::mcp::auth::tests::binding("a-rw", "static:a-rw");
@@ -676,12 +616,12 @@ mod tests {
         assert!(c.registry().is_empty());
         assert_eq!(c.session_of("l2"), None);
         assert!(
-            c.issue(start("l3", "s3", "a-rw"), &scope("a-rw", "p", Mode::Ro))
+            c.issue(start("l3", "s3", "a-rw"), &scope("a-rw", "p"))
                 .is_none()
         );
         c.on_emergency_cleared();
         assert!(
-            c.issue(start("l3", "s3", "a-rw"), &scope("a-rw", "p", Mode::Ro))
+            c.issue(start("l3", "s3", "a-rw"), &scope("a-rw", "p"))
                 .is_some()
         );
     }
@@ -692,10 +632,10 @@ mod tests {
     fn concurrent_lanes_of_one_cli_get_separate_tokens() {
         let c = cred(all_on(), vec!["a"]);
         let s1 = c
-            .issue(start("l1", "s1", "a"), &scope("a", "proj-1", Mode::Ro))
+            .issue(start("l1", "s1", "a"), &scope("a", "proj-1"))
             .unwrap();
         let s2 = c
-            .issue(start("l2", "s2", "a"), &scope("a", "proj-2", Mode::Ro))
+            .issue(start("l2", "s2", "a"), &scope("a", "proj-2"))
             .unwrap();
         let (t1, t2) = (token_of(&s1), token_of(&s2));
         assert_ne!(t1, t2);
@@ -719,9 +659,7 @@ mod tests {
     #[test]
     fn bind_and_clear_task_change_only_the_task() {
         let c = cred(all_on(), vec!["a"]);
-        let s = c
-            .issue(start("l1", "s1", "a"), &scope("a", "p", Mode::Ro))
-            .unwrap();
+        let s = c.issue(start("l1", "s1", "a"), &scope("a", "p")).unwrap();
         let t = token_of(&s);
         let before = c.registry().lookup(&t).unwrap();
         assert!(c.bind_task("l1", "s1", "task-2", "task-1", 1));
@@ -735,7 +673,6 @@ mod tests {
                 &b.session_id,
                 &b.agent_id,
                 &b.project_id,
-                b.mode,
                 &b.allowed_tools,
                 b.expires_at
             ),
@@ -744,7 +681,6 @@ mod tests {
                 &before.session_id,
                 &before.agent_id,
                 &before.project_id,
-                before.mode,
                 &before.allowed_tools,
                 before.expires_at
             )
@@ -765,9 +701,7 @@ mod tests {
     #[test]
     fn debug_output_carries_no_token() {
         let c = cred(all_on(), vec!["a"]);
-        let s = c
-            .issue(start("l1", "s1", "a"), &scope("a", "p", Mode::Ro))
-            .unwrap();
+        let s = c.issue(start("l1", "s1", "a"), &scope("a", "p")).unwrap();
         let t = token_of(&s);
         for shown in [
             format!("{s:?}"),

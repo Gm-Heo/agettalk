@@ -413,6 +413,102 @@ impl ExecForm {
         let spec = self.validate().ok()?;
         Some(spec_is_shell(&spec))
     }
+
+    /// An empty form for a new profile whose working folder is the AI root folder, when one is
+    /// set. The owner may change it; nothing is sent until the dialog is confirmed.
+    pub fn new_in(ai_root: Option<&str>) -> Self {
+        let mut f = ExecForm::new();
+        f.fill_root(ai_root);
+        f
+    }
+
+    /// Puts the AI root folder in an empty working-folder list. Returns whether it did. A list
+    /// the owner typed is kept.
+    pub fn fill_root(&mut self, ai_root: Option<&str>) -> bool {
+        match ai_root.map(str::trim).filter(|r| !r.is_empty()) {
+            Some(root) if lines_of(&self.cwd_choices).is_empty() => {
+                self.cwd_choices = root.to_owned();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Fills the form with an AI CLI that the PC app found: its name, the executable, and for
+    /// an npm install the script as the entry file and as the first argument (the daemon runs
+    /// an interpreter as a CLI only then, `classify`). Other arguments, the resume arguments
+    /// and the shell mark are cleared; the working folders are kept, or set to the AI root
+    /// folder when empty. The policy (signature, detectors, readiness, screen size) is kept.
+    pub fn fill_detected(&mut self, cli: &DetectedCli, ai_root: Option<&str>) {
+        self.name = cli.kind.name().to_owned();
+        self.path = cli.executable.clone();
+        self.shell = false;
+        self.entry_files = cli.entry.clone().unwrap_or_default();
+        self.args = cli.entry.clone().unwrap_or_default();
+        self.resume = false;
+        self.resume_args.clear();
+        self.fill_root(ai_root);
+    }
+}
+
+/// Whether a problem is about an input of the "고급 설정" part of the form (opened when it has
+/// one, so that the problem's input can be seen). Name, executable and working folders are
+/// always shown.
+pub fn is_advanced(field: ExecField) -> bool {
+    !matches!(field, ExecField::Name | ExecField::Path | ExecField::Cwd)
+}
+
+/// The AI CLIs that the PC app looks for, to fill the form (`DetectedCli`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CliKind {
+    ClaudeCode,
+    Codex,
+    Gemini,
+}
+
+impl CliKind {
+    pub const ALL: [CliKind; 3] = [CliKind::ClaudeCode, CliKind::Codex, CliKind::Gemini];
+
+    /// The profile name the form suggests.
+    pub fn name(self) -> &'static str {
+        match self {
+            CliKind::ClaudeCode => "Claude Code",
+            CliKind::Codex => "Codex",
+            CliKind::Gemini => "Gemini CLI",
+        }
+    }
+
+    /// The command typed in a terminal: also the name of the npm `bin` entry and its shim.
+    pub fn command(self) -> &'static str {
+        match self {
+            CliKind::ClaudeCode => "claude",
+            CliKind::Codex => "codex",
+            CliKind::Gemini => "gemini",
+        }
+    }
+
+    /// The npm package (the same names the MCP registration knows).
+    pub fn package(self) -> &'static str {
+        use bridge_rooms::mcp_reg::{claude, codex, gemini};
+        match self {
+            CliKind::ClaudeCode => claude::PACKAGE_NAMES[0],
+            CliKind::Codex => codex::PACKAGE_NAMES[0],
+            CliKind::Gemini => gemini::PACKAGE_NAMES[0],
+        }
+    }
+}
+
+/// One AI CLI found on this PC by reading files (nothing is run). Only a suggestion for the
+/// form: the owner confirms it, and the daemon measures and checks the files itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedCli {
+    pub kind: CliKind,
+    /// From the package's `package.json` (or the install's own manifest), when there is one.
+    pub version: Option<String>,
+    /// The program to register: a real executable (on Windows an `.exe`), never a `.cmd` shim.
+    pub executable: String,
+    /// The script the interpreter runs (an npm install); `None` for a native program.
+    pub entry: Option<String>,
 }
 
 fn add(problems: &mut Vec<ExecProblem>, field: ExecField, text: String) {

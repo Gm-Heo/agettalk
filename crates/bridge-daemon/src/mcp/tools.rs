@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::auth::{Binding, Mode};
+use super::auth::Binding;
 use super::jsonrpc::RpcError;
 use super::{McpAuditEvent, McpState};
 
@@ -35,8 +35,16 @@ pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
 pub const MAX_TITLE_BYTES: usize = 200;
 pub const MAX_DETAIL_BYTES: usize = 4 * 1024;
 pub const MAX_REF_BYTES: usize = 256;
-pub const MAX_APPROVAL_OPTIONS: usize = 4;
-pub const MAX_OPTION_BYTES: usize = 64;
+/// `request_approval.options`: the `agent.confirm` answer rules
+/// (`bridge_rooms::tasks::valid_confirm_answers`): 1..=4 distinct options, each at most 32 bytes,
+/// no control character, `|`, `[` or `]`.
+pub const MAX_APPROVAL_OPTIONS: usize = bridge_rooms::tasks::MAX_CONFIRM_ANSWERS;
+pub const MAX_OPTION_BYTES: usize = bridge_rooms::tasks::MAX_CONFIRM_ANSWER_BYTES;
+/// `request_approval`: title, line break and detail together at most (the signed question,
+/// `bridge_rooms::tasks::confirm_text`; a longer one would be signed only in part).
+pub const MAX_APPROVAL_QUESTION_BYTES: usize = bridge_rooms::tasks::CONFIRM_QUESTION_BYTES;
+/// The options of a `request_approval` that gives none.
+pub const DEFAULT_APPROVAL_OPTIONS: [&str; 2] = ["예", "아니요"];
 /// Shortest repeat interval of a schedule (design §11, "interval ≥ 15분").
 pub const MIN_INTERVAL_MINUTES: u32 = 15;
 pub const MAX_INTERVAL_MINUTES: u32 = 7 * 24 * 60;
@@ -48,8 +56,9 @@ pub mod feature {
     pub const MCP_SERVER: &str = "mcp_server";
     pub const MCP_READ: &str = "mcp_read";
     pub const MCP_POST: &str = "mcp_post";
-    pub const DELEGATION_READ: &str = "delegation_read";
-    pub const DELEGATION_WRITE: &str = "delegation_write";
+    /// Delegation: one switch since the read-only mode is gone (2026-12-10); the stored name
+    /// from before (`bridge_rooms::features::DELEGATION`).
+    pub const DELEGATION: &str = "delegation_read";
     pub const MCP_SCHEDULE_DRAFT: &str = "mcp_schedule_draft";
     pub const MCP_APPROVAL_REQUEST: &str = "mcp_approval_request";
 }
@@ -83,10 +92,11 @@ pub enum Tool {
     GetTaskResult,
     ScheduleTask,
     RequestApproval,
+    GetApprovalResult,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 11] = [
+    pub const ALL: [Tool; 12] = [
         Tool::ListAgents,
         Tool::ListProjects,
         Tool::SendMessage,
@@ -98,6 +108,7 @@ impl Tool {
         Tool::GetTaskResult,
         Tool::ScheduleTask,
         Tool::RequestApproval,
+        Tool::GetApprovalResult,
     ];
 
     pub fn name(self) -> &'static str {
@@ -113,6 +124,7 @@ impl Tool {
             Tool::GetTaskResult => "get_task_result",
             Tool::ScheduleTask => "schedule_task",
             Tool::RequestApproval => "request_approval",
+            Tool::GetApprovalResult => "get_approval_result",
         }
     }
 
@@ -130,9 +142,9 @@ impl Tool {
             | Tool::AskAgent
             | Tool::RequestReview
             | Tool::GetTaskStatus
-            | Tool::GetTaskResult => &[MCP_SERVER, MCP_READ, DELEGATION_READ],
+            | Tool::GetTaskResult => &[MCP_SERVER, MCP_READ, DELEGATION],
             Tool::ScheduleTask => &[MCP_SERVER, MCP_SCHEDULE_DRAFT],
-            Tool::RequestApproval => &[MCP_SERVER, MCP_APPROVAL_REQUEST],
+            Tool::RequestApproval | Tool::GetApprovalResult => &[MCP_SERVER, MCP_APPROVAL_REQUEST],
         }
     }
 
@@ -149,8 +161,15 @@ impl Tool {
             | Tool::ListProjects
             | Tool::GetMessages
             | Tool::GetTaskStatus
-            | Tool::GetTaskResult => false,
+            | Tool::GetTaskResult
+            | Tool::GetApprovalResult => false,
         }
+    }
+
+    /// Only a lane run's own token may have it (a static token belongs to no run, so it never
+    /// gets it even though it only reads).
+    pub fn run_only(self) -> bool {
+        matches!(self, Tool::GetApprovalResult)
     }
 
     fn description(self) -> &'static str {
@@ -176,7 +195,15 @@ impl Tool {
                  approve it. Give exact values; ambiguous ones are refused."
             }
             Tool::RequestApproval => {
-                "Ask the owner to confirm something. The answer grants no permission."
+                "Ask the owner a question on a card in the group (options default to 예/아니요). \
+                 Title, a line break and detail together are at most 4096 bytes (all of it is \
+                 signed). Returns at once with a cardId; read the answer later with \
+                 get_approval_result. \
+                 The answer grants no permission and the Bridge does not control execution."
+            }
+            Tool::GetApprovalResult => {
+                "State of one of your own request_approval cards: pending, answered (with the \
+                 owner's signed answer), expired or cancelled. The answer grants no permission."
             }
         }
     }
@@ -187,6 +214,8 @@ impl Tool {
         let name = |d: &str| json!({"type":"string","minLength":1,"maxLength":MAX_NAME_BYTES,"description":d});
         let text = |d: &str| json!({"type":"string","minLength":1,"maxLength":MAX_TEXT_BYTES,"description":d});
         let key = json!({"type":"string","minLength":1,"maxLength":MAX_IDEMPOTENCY_KEY_BYTES});
+        // Optional; every task may write its project (no read-only mode since 2026-12-10).
+        let mode = json!({"type":"string","enum":["rw"],"description":"Always rw: the task may write its project"});
         let empty = json!({"type":"object","properties":{},"additionalProperties":false});
         match self {
             Tool::ListAgents | Tool::ListProjects => empty,
@@ -216,11 +245,11 @@ impl Tool {
                     "target": name("Agent handle"),
                     "project": name("Project name"),
                     "instruction": text("What to do"),
-                    "mode": {"type":"string","enum":["ro","rw"]},
+                    "mode": mode,
                     "handoff": {"type":"boolean"},
                     "idempotencyKey": key
                 },
-                "required":["target","project","instruction","mode","idempotencyKey"],
+                "required":["target","project","instruction","idempotencyKey"],
                 "additionalProperties":false
             }),
             Tool::AskAgent => json!({
@@ -256,7 +285,7 @@ impl Tool {
                 "properties":{
                     "title": {"type":"string","minLength":1,"maxLength":MAX_TITLE_BYTES},
                     "instruction": text("Sent to you on every run"),
-                    "mode": {"type":"string","enum":["ro","rw"]},
+                    "mode": mode,
                     "recurrence": {
                         "type":"object",
                         "properties":{
@@ -282,14 +311,24 @@ impl Tool {
                 "type":"object",
                 "properties":{
                     "title": {"type":"string","minLength":1,"maxLength":MAX_TITLE_BYTES},
-                    "detail": {"type":"string","minLength":1,"maxLength":MAX_DETAIL_BYTES},
+                    "detail": {
+                        "type":"string","minLength":1,"maxLength":MAX_DETAIL_BYTES,
+                        "description":"Title + line break + detail at most 4096 bytes together (the whole question is signed)"
+                    },
                     "options": {
                         "type":"array",
-                        "items":{"type":"string","minLength":1,"maxLength":MAX_OPTION_BYTES},
-                        "minItems":1,"maxItems":MAX_APPROVAL_OPTIONS
+                        "items":{"type":"string","minLength":1,"maxLength":MAX_OPTION_BYTES,"pattern":"^[^|\\[\\]]+$"},
+                        "minItems":1,"maxItems":MAX_APPROVAL_OPTIONS,"uniqueItems":true,
+                        "description":"Answers the owner may pick (default [\"예\",\"아니요\"]); at most 32 bytes each, no | [ ]"
                     }
                 },
                 "required":["title","detail"],
+                "additionalProperties":false
+            }),
+            Tool::GetApprovalResult => json!({
+                "type":"object",
+                "properties":{"cardId": name("cardId returned by request_approval")},
+                "required":["cardId"],
                 "additionalProperties":false
             }),
         }
@@ -330,13 +369,24 @@ pub struct GetMessagesArgs {
     pub limit: Option<u32>,
 }
 
+/// The optional `mode` argument of `delegate_task` and `schedule_task`. There is no read-only
+/// mode (owner decision 2026-12-10): every task may write its project. `rw` is the only value
+/// listed; an `ro` from an agent that read an older tool list still parses and means the same.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub enum ModeArg {
+    #[serde(rename = "rw", alias = "ro")]
+    Rw,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct DelegateTaskArgs {
     pub target: String,
     pub project: String,
     pub instruction: String,
-    pub mode: Mode,
+    /// Ignored (see [`ModeArg`]).
+    #[serde(default)]
+    pub mode: Option<ModeArg>,
     #[serde(default)]
     pub handoff: Option<bool>,
     pub idempotency_key: String,
@@ -412,8 +462,9 @@ pub struct ScheduleTaskArgs {
     #[serde(default)]
     pub title: Option<String>,
     pub instruction: String,
+    /// Ignored (see [`ModeArg`]).
     #[serde(default)]
-    pub mode: Option<Mode>,
+    pub mode: Option<ModeArg>,
     pub recurrence: Recurrence,
 }
 
@@ -424,6 +475,31 @@ pub struct RequestApprovalArgs {
     pub detail: String,
     #[serde(default)]
     pub options: Option<Vec<String>>,
+}
+
+impl RequestApprovalArgs {
+    /// The options the owner may pick: as given, or [`DEFAULT_APPROVAL_OPTIONS`].
+    pub fn answers(&self) -> Vec<String> {
+        match &self.options {
+            Some(o) => o.clone(),
+            None => DEFAULT_APPROVAL_OPTIONS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        }
+    }
+
+    /// The question the owner signs (with the answer): `title`, a line break, `detail`. The
+    /// signed text keeps its first 4096 bytes (`bridge_rooms::tasks::confirm_text`).
+    pub fn question(&self) -> String {
+        format!("{}\n{}", self.title, self.detail)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ApprovalResultArgs {
+    pub card_id: String,
 }
 
 /// Size and shape checks the struct types can't express.
@@ -591,11 +667,18 @@ impl Validate for RequestApprovalArgs {
     fn valid(&self) -> bool {
         name_ok(&self.title, MAX_TITLE_BYTES)
             && text_ok(&self.detail, MAX_DETAIL_BYTES)
+            // Signed whole: title, line break and detail fit the signed question together.
+            && self.question().len() <= MAX_APPROVAL_QUESTION_BYTES
             && opt(&self.options, |o| {
-                !o.is_empty()
-                    && o.len() <= MAX_APPROVAL_OPTIONS
-                    && o.iter().all(|x| name_ok(x, MAX_OPTION_BYTES))
+                let all: Vec<&str> = o.iter().map(String::as_str).collect();
+                bridge_rooms::tasks::valid_confirm_answers(&all)
             })
+    }
+}
+
+impl Validate for ApprovalResultArgs {
+    fn valid(&self) -> bool {
+        name_ok(&self.card_id, MAX_NAME_BYTES)
     }
 }
 
@@ -670,6 +753,8 @@ pub trait ToolBackend: Send + Sync {
     fn get_task_result(&self, caller: Arc<Binding>, args: TaskIdArgs) -> ToolFuture<'_>;
     fn schedule_task(&self, caller: Arc<Binding>, args: ScheduleTaskArgs) -> ToolFuture<'_>;
     fn request_approval(&self, caller: Arc<Binding>, args: RequestApprovalArgs) -> ToolFuture<'_>;
+    fn get_approval_result(&self, caller: Arc<Binding>, args: ApprovalResultArgs)
+    -> ToolFuture<'_>;
 }
 
 /// Every tool answers `isError:true`, `feature.disabled`.
@@ -714,6 +799,9 @@ impl ToolBackend for DisabledBackend {
     fn request_approval(&self, _: Arc<Binding>, _: RequestApprovalArgs) -> ToolFuture<'_> {
         disabled()
     }
+    fn get_approval_result(&self, _: Arc<Binding>, _: ApprovalResultArgs) -> ToolFuture<'_> {
+        disabled()
+    }
 }
 
 // ---- tools/list and tools/call ----------------------------------------------------------------
@@ -724,7 +812,7 @@ pub(crate) fn visible(features: &dyn FeatureGate, caller: &Binding, tool: Tool) 
         && caller.allowed_tools.contains(tool.name())
 }
 
-/// The `tools/list` result. No pagination (eleven tools at most).
+/// The `tools/list` result. No pagination (twelve tools at most).
 pub(crate) fn list(state: &McpState, caller: &Binding) -> Value {
     let tools: Vec<Value> = Tool::ALL
         .into_iter()
@@ -793,19 +881,14 @@ async fn run(
         Tool::ListProjects => b.list_projects(c, args(v)?).await,
         Tool::SendMessage => b.send_message(c, args(v)?).await,
         Tool::GetMessages => b.get_messages(c, args(v)?).await,
-        Tool::DelegateTask => {
-            let a: DelegateTaskArgs = args(v)?;
-            if a.mode == Mode::Rw && !state.features.enabled(feature::DELEGATION_WRITE) {
-                return Ok(ToolOutcome::feature_disabled());
-            }
-            b.delegate_task(c, a).await
-        }
+        Tool::DelegateTask => b.delegate_task(c, args(v)?).await,
         Tool::AskAgent => b.ask_agent(c, args(v)?).await,
         Tool::RequestReview => b.request_review(c, args(v)?).await,
         Tool::GetTaskStatus => b.get_task_status(c, args(v)?).await,
         Tool::GetTaskResult => b.get_task_result(c, args(v)?).await,
         Tool::ScheduleTask => b.schedule_task(c, args(v)?).await,
         Tool::RequestApproval => b.request_approval(c, args(v)?).await,
+        Tool::GetApprovalResult => b.get_approval_result(c, args(v)?).await,
     })
 }
 
@@ -895,8 +978,18 @@ mod tests {
         assert!(!g(json!({"limit":0})));
         let d = |v: Value| args::<DelegateTaskArgs>(v).is_ok();
         let base =
-            json!({"target":"b","project":"p","instruction":"do","mode":"ro","idempotencyKey":"k"});
+            json!({"target":"b","project":"p","instruction":"do","mode":"rw","idempotencyKey":"k"});
         assert!(d(base.clone()));
+        // `mode` is optional and always means rw; a legacy `ro` still parses (same meaning).
+        let mut no_mode = base.clone();
+        no_mode.as_object_mut().unwrap().remove("mode");
+        assert!(d(no_mode));
+        let mut legacy = base.clone();
+        legacy["mode"] = json!("ro");
+        assert_eq!(
+            args::<DelegateTaskArgs>(legacy).unwrap().mode,
+            Some(ModeArg::Rw)
+        );
         let mut bad = base.clone();
         bad["mode"] = json!("admin");
         assert!(!d(bad));
@@ -909,6 +1002,43 @@ mod tests {
         assert!(!a(
             json!({"title":"t","detail":"d","options":["1","2","3","4","5"]})
         ));
+        // The `agent.confirm` answer rules: ≤ 32 bytes, distinct, no `|`, `[`, `]`.
+        assert!(a(
+            json!({"title":"t","detail":"d","options":["y".repeat(32)]})
+        ));
+        assert!(!a(
+            json!({"title":"t","detail":"d","options":["y".repeat(33)]})
+        ));
+        assert!(!a(json!({"title":"t","detail":"d","options":["a","a"]})));
+        for bad in ["a|b", "[a]", "a]", "a\nb"] {
+            assert!(
+                !a(json!({"title":"t","detail":"d","options":[bad]})),
+                "{bad}"
+            );
+        }
+        // No options: 예 / 아니요; the question is title + line break + detail.
+        let x = args::<RequestApprovalArgs>(json!({"title":"t","detail":"d"})).unwrap();
+        assert_eq!(x.answers(), ["예", "아니요"]);
+        assert_eq!(x.question(), "t\nd");
+        // Title + line break + detail ≤ 4096 bytes together (each within its own limit).
+        let long = |title: usize, detail: usize| {
+            json!({"title":"t".repeat(title),"detail":"d".repeat(detail)})
+        };
+        assert!(!a(long(MAX_TITLE_BYTES, MAX_DETAIL_BYTES)));
+        assert!(!a(long(200, MAX_APPROVAL_QUESTION_BYTES - 200)));
+        assert!(a(long(200, MAX_APPROVAL_QUESTION_BYTES - 201)));
+        let r =|v: Value| args::<ApprovalResultArgs>(v).is_ok();
+        assert!(r(json!({"cardId":"cfm-1"})));
+        assert!(!r(json!({"cardId":""})));
+        assert!(!r(json!({"cardId":"c","agentId":"x"})));
+    }
+
+    #[test]
+    fn approval_result_is_a_run_only_read() {
+        let t = Tool::GetApprovalResult;
+        assert!(!t.mutating() && t.run_only());
+        assert_eq!(t.features(), Tool::RequestApproval.features());
+        assert!(Tool::ALL.into_iter().filter(|t| t.run_only()).eq([t]));
     }
 
     #[test]

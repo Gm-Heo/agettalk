@@ -3537,8 +3537,9 @@ strict_struct! {
 strict_struct! {
     /// An agent's MCP permission (`bridge_rooms::exec_profile::McpAccess`; inside the digest).
     /// `{on:false, rw:false}`: off (no MCP token, no delegation; the default). `on`: its lane
-    /// sessions may get an MCP token and it may delegate and be delegated to, read-only.
-    /// `rw`: read-write too; **needs `on`** (`{on:false, rw:true}` is a decoding error).
+    /// sessions may get an MCP token and it may delegate and be delegated to; its tasks may write
+    /// (there is no read-only mode since 2026-12-10). `rw` has no effect: the PC sends and the
+    /// daemon lists `rw = on`; **needs `on`** (`{on:false, rw:true}` is a decoding error).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub struct AiMcpAccess {
         pub on: bool = "on",
@@ -3550,10 +3551,6 @@ strict_struct! {
 impl AiMcpAccess {
     pub const OFF: AiMcpAccess = AiMcpAccess {
         on: false,
-        rw: false,
-    };
-    pub const RO: AiMcpAccess = AiMcpAccess {
-        on: true,
         rw: false,
     };
     pub const RW: AiMcpAccess = AiMcpAccess { on: true, rw: true };
@@ -3571,9 +3568,8 @@ impl AiMcpAccess {
 strict_struct! {
     /// Set where an agent runs, which model it asks for and its MCP permission. **Inside the
     /// digest**: anything but narrowing (back to `choices` or the same policy, the same model and
-    /// template, MCP kept or lowered rw → ro → off) is answered with an [`ExecModelReview`]
-    /// first (word [`EXEC_REAPPROVE_WORD`]): switching MCP on or allowing rw is reviewed like a
-    /// model change. Once saved the profile has a new digest, its pending approvals are void and
+    /// template, MCP kept or switched off) is answered with an [`ExecModelReview`]
+    /// first (word [`EXEC_REAPPROVE_WORD`]): switching MCP on is reviewed like a model change. Once saved the profile has a new digest, its pending approvals are void and
     /// its AI sessions end (their MCP tokens are revoked). `modelArgs: null` with a model: the
     /// adapter kind's default template (`aiModelCatalogGet`); a `generic` agent has none, so it
     /// must send one (`invalidProfile` otherwise). `mcp` is always sent: a form that only
@@ -3846,8 +3842,8 @@ wire_enum! {
         McpServer = "mcp_server",
         McpRead = "mcp_read",
         McpPost = "mcp_post",
-        DelegationRead = "delegation_read",
-        DelegationWrite = "delegation_write",
+        /// Delegation (one switch; the stored name from before the read-only mode was removed).
+        Delegation = "delegation_read",
         McpScheduleDraft = "mcp_schedule_draft",
         Scheduler = "scheduler",
         SchedulerMonitor = "scheduler_monitor",
@@ -12881,11 +12877,6 @@ wire_enum! {
 }
 
 wire_enum! {
-    /// Read-only (`ro`) or read-write (`rw`) runs.
-    pub enum ScheduleMode { Ro = "ro", Rw = "rw" }
-}
-
-wire_enum! {
     /// The newest occurrence's state (`schedule.occurrence.state`, §13.6).
     pub enum ScheduleRunState {
         Fired = "fired",
@@ -12934,7 +12925,6 @@ strict_struct! {
         pub agent_name: DisplayName = "agentName",
         pub handle: Option<AgentHandle> = "handle",
         pub project: AiProjectName = "project",
-        pub mode: ScheduleMode = "mode",
         /// `매일 03:00 (Asia/Seoul)`: the daemon's text.
         pub rule_text: ScheduleLine = "ruleText",
         pub tz: ScheduleLine = "tz",

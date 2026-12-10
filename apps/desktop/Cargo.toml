@@ -23,6 +23,9 @@ tokio.workspace = true
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "glow", "default_fonts"] }
 # For the pairing QR (slice G5). Drawn as shapes, never as an image.
 qrcode = { version = "=0.15.0", default-features = false }
+# Reads an npm package's `package.json` to find an installed AI CLI (`cli_detect.rs`). Already in
+# the workspace (bridge-admin uses it): nothing new is downloaded.
+serde_json.workspace = true
 
 # The message box shown when no Korean font can be loaded (design section 6), and the per-user
 # Run value of the opt-in start at sign-in (B1, `autostart.rs`). Features of the same crate.

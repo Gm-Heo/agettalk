@@ -93,6 +93,9 @@ pub const MAX_VERIFIED_VERSIONS: usize = 64;
 pub const MAX_LABEL_BYTES: usize = 128;
 
 /// `bridge_rooms::features::Feature::as_str`, in its order. Only these names can be toggled.
+/// `delegation_write` is kept only so a row stored before 2026-12-10 stays well formed: the
+/// delegation switches were merged into `delegation_read` (the read-only mode is gone) and the
+/// Bridge ignores `delegation_write`.
 pub const FEATURE_NAMES: [&str; 11] = [
     "mcp_server",
     "mcp_read",
@@ -344,7 +347,8 @@ pub enum OnPrompt {
     Fail,
 }
 
-/// `bridge_rooms::tasks::Mode::as_str`.
+/// `bridge_rooms::tasks::Mode::as_str`. The Bridge writes only `Rw` since 2026-12-10 (the
+/// read-only mode is gone); `Ro` stays readable for records from before and means the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModeRecord {

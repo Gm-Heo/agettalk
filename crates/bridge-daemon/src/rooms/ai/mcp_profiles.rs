@@ -55,10 +55,6 @@ impl McpProfileFlags for ExecMcpProfiles {
     fn mcp_on(&self, profile_id: &str) -> bool {
         self.access(profile_id).is_some()
     }
-
-    fn rw_allowed(&self, profile_id: &str) -> bool {
-        self.access(profile_id).is_some_and(|m| m.on && m.rw)
-    }
 }
 
 #[cfg(test)]
@@ -74,8 +70,8 @@ mod tests {
     };
     use bridge_storage::exec_profiles::{ExecProfiles, McpAccessRecord};
 
+    use crate::mcp::TokenRegistry;
     use crate::mcp::tools::{FeatureGate, feature};
-    use crate::mcp::{Mode, TokenRegistry};
     use crate::rooms::RoomsState;
     use crate::rooms::ai::mcp_cred::{LaneMcpScope, LaneStart, McpCred, McpSession};
     use crate::rooms::exec::{ExecBook, record_of};
@@ -126,7 +122,11 @@ mod tests {
         reg.disable(&ids[4]).unwrap();
         let access = [
             None,
-            Some(McpAccess::RO),
+            // Stored before 2026-12-10 (`rw` has no effect any more).
+            Some(McpAccess {
+                on: true,
+                rw: false,
+            }),
             Some(McpAccess::RW),
             Some(McpAccess::RW),
             Some(McpAccess::RW),
@@ -164,20 +164,21 @@ mod tests {
         }
     }
 
-    /// The flags are the registry's: off, ro, rw as stored and approved; a profile that needs
-    /// the PC again, a disabled or unknown one, and every profile once the rooms are gone: off.
+    /// The flag is the registry's: on for an approved `mcp:on` profile (a legacy `rw: false`
+    /// too: there is no read-only mode since 2026-12-10); a profile that needs the PC again, a
+    /// disabled or unknown one, and every profile once the rooms are gone: off.
     #[test]
     fn the_flags_follow_the_registry_and_need_an_approved_profile() {
         let fx = fixture();
         let f = ExecMcpProfiles::new(&fx.rooms);
-        let flags = |id: &str| (f.mcp_on(id), f.rw_allowed(id));
-        assert_eq!(flags(&fx.off), (false, false));
-        assert_eq!(flags(&fx.ro), (true, false));
-        assert_eq!(flags(&fx.rw), (true, true));
-        // Stored rw, but needs reapproval / disabled: nothing.
-        assert_eq!(flags(&fx.stale), (false, false));
-        assert_eq!(flags(&fx.gone), (false, false));
-        assert_eq!(flags("exec-unknown"), (false, false));
+        let flags = |id: &str| f.mcp_on(id);
+        assert!(!flags(&fx.off));
+        assert!(flags(&fx.ro));
+        assert!(flags(&fx.rw));
+        // Stored on, but needs reapproval / disabled: nothing.
+        assert!(!flags(&fx.stale));
+        assert!(!flags(&fx.gone));
+        assert!(!flags("exec-unknown"));
         {
             let g = fx.rooms.lock().unwrap();
             let reg = g.exec.registry();
@@ -187,7 +188,7 @@ mod tests {
         }
         let Fx { rooms, rw, .. } = fx;
         drop(rooms);
-        assert_eq!(flags(&rw), (false, false));
+        assert!(!flags(&rw));
     }
 
     struct AllOn;
@@ -197,8 +198,7 @@ mod tests {
                 feature::MCP_SERVER,
                 feature::MCP_READ,
                 feature::MCP_POST,
-                feature::DELEGATION_READ,
-                feature::DELEGATION_WRITE,
+                feature::DELEGATION,
             ]
             .contains(&f)
         }
@@ -211,8 +211,8 @@ mod tests {
         pairs[1].1.to_string_lossy().into_owned()
     }
 
-    /// With the real flags: no token for an `mcp:off` profile (nor one that needs the PC again),
-    /// an ro token for an ro profile even when the lane asks for rw, rw only for an rw profile.
+    /// With the real flags: no token for an `mcp:off` profile (nor one that needs the PC again);
+    /// every `mcp:on` profile's token may delegate (a legacy `rw: false` one too).
     #[test]
     fn tokens_follow_the_stored_permission() {
         let fx = fixture();
@@ -222,7 +222,7 @@ mod tests {
             Arc::new(ExecMcpProfiles::new(&fx.rooms)),
         ));
         cred.set_url(Some("http://127.0.0.1:47123/mcp".into()));
-        let issue = |lane: &str, profile: &str, mode| {
+        let issue = |lane: &str, profile: &str| {
             cred.issue(
                 LaneStart {
                     lane_room_id: lane,
@@ -234,22 +234,18 @@ mod tests {
                 &LaneMcpScope {
                     agent_id: profile.to_owned(),
                     project_id: "app".to_owned(),
-                    mode,
                 },
             )
         };
-        assert!(issue("l-off", &fx.off, Mode::Ro).is_none());
-        assert!(issue("l-stale", &fx.stale, Mode::Rw).is_none());
-        assert!(issue("l-gone", &fx.gone, Mode::Rw).is_none());
+        assert!(issue("l-off", &fx.off).is_none());
+        assert!(issue("l-stale", &fx.stale).is_none());
+        assert!(issue("l-gone", &fx.gone).is_none());
         assert!(cred.registry().is_empty());
-        let ro = issue("l-ro", &fx.ro, Mode::Rw).unwrap();
-        let b = cred.registry().lookup(&token_of(&ro)).unwrap();
-        assert_eq!(b.mode, Mode::Ro);
-        assert!(!b.allowed_tools.contains("delegate_task"));
-        let rw = issue("l-rw", &fx.rw, Mode::Rw).unwrap();
-        let b = cred.registry().lookup(&token_of(&rw)).unwrap();
-        assert_eq!(b.mode, Mode::Rw);
-        let tools: BTreeSet<String> = b.allowed_tools.clone();
-        assert!(tools.contains("delegate_task"));
+        for (lane, profile) in [("l-ro", &fx.ro), ("l-rw", &fx.rw)] {
+            let s = issue(lane, profile).unwrap();
+            let b = cred.registry().lookup(&token_of(&s)).unwrap();
+            let tools: BTreeSet<String> = b.allowed_tools.clone();
+            assert!(tools.contains("delegate_task"), "{lane}");
+        }
     }
 }

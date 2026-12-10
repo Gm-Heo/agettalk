@@ -11,6 +11,8 @@
 ///   값을 모두 보이고, 진입 애니메이션 뒤 [TalkSignFlow.markShown], 최소 표시 시간·끝까지 스크롤 뒤에만
 ///   승인 버튼이 켜진다. 게이트된 종류는 컨트롤러가 이미 `refused` 로 두므로 이 시트가 열리지 않는다.
 /// - [showTalkScheduleListSheet]: `schedule.list` 의 목록.
+/// - [TalkConfirmCardView]: 에이전트 확인 카드(§13.7). 제목·설명·답 버튼·"Bridge는 실행을 통제하지
+///   않습니다" 안내, 30분 만료. 답을 누르면 그 답의 `agent.confirm` 서명 시트가 열린다.
 ///
 /// 원격 텍스트는 [PlainRemoteText]/[RevealedText]/[serverToken] 으로만 그리며 위젯 key 에는 ID 만 쓴다.
 library;
@@ -47,25 +49,22 @@ String? talkSignFlowLabel(TalkSignFlow? f) {
   };
 }
 
-String _modeLabel(String mode) => mode == 'rw' ? '쓰기 가능' : '읽기 전용';
-
 String _project(String project) => '#${serverToken(project, maxChars: 40)}';
 
-/// 머리 줄: 아바타 + 이름 + 프로젝트 + 모드.
+/// 머리 줄: 아바타 + 이름 + 프로젝트. 읽기 전용 모드는 없다(2026-12-10 소유자 결정): 모든 작업이
+/// 프로젝트 폴더에 쓸 수 있으므로 모드를 따로 보이지 않는다.
 class _AgentHeader extends StatelessWidget {
   const _AgentHeader({
     required this.talk,
     required this.participant,
     required this.fallbackName,
     required this.project,
-    required this.mode,
   });
 
   final AiTalkController talk;
   final TalkParticipant? participant;
   final String fallbackName;
   final String project;
-  final String mode;
 
   @override
   Widget build(BuildContext context) {
@@ -84,9 +83,231 @@ class _AgentHeader extends StatelessWidget {
             style: theme.textTheme.labelMedium?.copyWith(color: p.text),
           ),
         ),
-        const SizedBox(width: Space.x2),
-        Tag(_modeLabel(mode), tone: mode == 'rw' ? Tone.warn : Tone.neutral),
       ],
+    );
+  }
+}
+
+// ---------------------------------------------------------------- confirm card (§13.7)
+
+/// 확인 카드에 늘 보이는 안내.
+const String talkConfirmNote = 'Bridge는 실행을 통제하지 않습니다 · 이 답은 아무 권한도 주지 않습니다';
+
+/// 에이전트 확인 카드(MCP `request_approval`). 제목·설명·답 버튼과 안내. 답을 누르면
+/// `confirm.answer` → 서명 시트(그 답의 `agent.confirm`). 답·만료·취소 뒤에는 결과만 보인다.
+class TalkConfirmCardView extends StatefulWidget {
+  const TalkConfirmCardView({
+    super.key,
+    required this.item,
+    required this.talk,
+    required this.enabled,
+    required this.onAnswer,
+    required this.onOpenSign,
+    this.now = DateTime.now,
+  });
+
+  final TalkConfirmCardItem item;
+  final AiTalkController talk;
+
+  /// 연결돼 있고 잠기지 않았다(버튼을 켠다).
+  final bool enabled;
+  final void Function(String answer) onAnswer;
+
+  /// 받은 challenge 의 서명 시트를 연다.
+  final VoidCallback onOpenSign;
+
+  /// 만료 카운트다운용 벽시계(시험에서 바꾼다).
+  final DateTime Function() now;
+
+  @override
+  State<TalkConfirmCardView> createState() => _TalkConfirmCardViewState();
+}
+
+class _TalkConfirmCardViewState extends State<TalkConfirmCardView> {
+  Timer? _tick;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncTimer();
+  }
+
+  @override
+  void didUpdateWidget(TalkConfirmCardView old) {
+    super.didUpdateWidget(old);
+    _syncTimer();
+  }
+
+  /// 답할 수 있을 때만 1초마다 다시 그린다(만료 카운트다운). 휴대폰 시계로 지난 카드는 멈춘다.
+  void _syncTimer() {
+    final need = widget.item.answerableAt(widget.now());
+    if (need && _tick == null) {
+      _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) return;
+        setState(() {});
+        if (!widget.item.answerableAt(widget.now())) {
+          _tick?.cancel();
+          _tick = null;
+        }
+      });
+    } else if (!need) {
+      _tick?.cancel();
+      _tick = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  Duration get _left {
+    final ms = widget.item.card.expiresAtMs - widget.now().millisecondsSinceEpoch;
+    return ms <= 0 ? Duration.zero : Duration(milliseconds: ms);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final item = widget.item;
+    final c = item.card;
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    final flow = item.flow;
+    final flowLabel = talkSignFlowLabel(flow);
+    final left = _left;
+    final expiredByClock = item.awaitingAnswer && left == Duration.zero;
+    // 답 버튼: 서버 상태가 pending 이고 휴대폰 시계로도 만료 전일 때만.
+    final answerable = item.awaitingAnswer && !expiredByClock;
+    final busy = (flow?.stage.inProgress ?? false) || item.pendingAction != null;
+    final hidden = countHiddenChars(c.title) + countHiddenChars(c.detail);
+    final tag = switch (item.state) {
+      TalkConfirmState.pending => Tag(expiredByClock ? '만료' : '답 대기', tone: Tone.warn),
+      TalkConfirmState.answered => const Tag('답함', tone: Tone.accent),
+      TalkConfirmState.expired => const Tag('만료'),
+      TalkConfirmState.cancelled => const Tag('취소됨'),
+    };
+    return Padding(
+      key: ValueKey('talk-confirm-card-${c.cardId}'),
+      padding: const EdgeInsets.symmetric(vertical: Space.x2),
+      child: SurfaceCard(
+        padding: const EdgeInsets.all(Space.x3),
+        borderColor: answerable ? p.softBorder(p.accent) : null,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.help_outline, size: 18, color: p.accent),
+                const SizedBox(width: Space.x2),
+                Expanded(child: Text('에이전트의 확인 요청', style: theme.textTheme.titleSmall)),
+                tag,
+              ],
+            ),
+            const SizedBox(height: Space.x2),
+            _AgentHeader(
+              talk: widget.talk,
+              participant: widget.talk.participant(c.agentId),
+              fallbackName: '@${c.handle}',
+              project: c.project,
+            ),
+            const SizedBox(height: Space.x2),
+            PlainRemoteText(
+              c.title,
+              key: const ValueKey('talk-confirm-title'),
+              style: theme.textTheme.bodyLarge?.copyWith(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: Space.x1),
+            PlainRemoteText(
+              capDisplayLines(c.detail),
+              key: const ValueKey('talk-confirm-detail'),
+              style: theme.textTheme.bodyMedium?.copyWith(color: p.text),
+            ),
+            if (hidden > 0)
+              Padding(
+                padding: const EdgeInsets.only(top: Space.x1),
+                child: Text(
+                  '숨은 문자 $hidden개 — 서명 확인 화면에서 ⟨U+XXXX⟩ 로 펼쳐 보입니다',
+                  key: const ValueKey('talk-confirm-hidden'),
+                  style: theme.textTheme.bodySmall?.copyWith(color: p.danger),
+                ),
+              ),
+            const SizedBox(height: Space.x2),
+            Text(
+              talkConfirmNote,
+              key: const ValueKey('talk-confirm-note'),
+              style: theme.textTheme.bodySmall?.copyWith(color: p.warn),
+            ),
+            if (item.state == TalkConfirmState.answered && item.answer != null)
+              Padding(
+                padding: const EdgeInsets.only(top: Space.x2),
+                child: Text(
+                  '답: ${sanitizeSingleLine(item.answer!)}',
+                  key: const ValueKey('talk-confirm-answer'),
+                  style: theme.textTheme.bodyMedium?.copyWith(color: p.text),
+                ),
+              ),
+            if (item.awaitingAnswer)
+              Padding(
+                padding: const EdgeInsets.only(top: Space.x1),
+                child: Text(
+                  expiredByClock
+                      ? '답할 시간이 지났습니다 (30분)'
+                      : '답 만료까지 ${left.inMinutes}분 ${left.inSeconds % 60}초',
+                  key: const ValueKey('talk-confirm-expiry'),
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: left.inMinutes < 2 ? p.danger : p.textMuted,
+                  ),
+                ),
+              ),
+            if (flowLabel != null)
+              Padding(
+                padding: const EdgeInsets.only(top: Space.x1),
+                child: Text(
+                  flow?.stage == TalkSignStage.done ? '답 서명됨' : flowLabel,
+                  key: const ValueKey('talk-confirm-flow'),
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: flow?.stage == TalkSignStage.refused ||
+                            flow?.stage == TalkSignStage.signFailed
+                        ? p.danger
+                        : p.textMuted,
+                  ),
+                ),
+              ),
+            if (item.actionError != null && flow?.error != item.actionError)
+              Padding(
+                padding: const EdgeInsets.only(top: Space.x1),
+                child: Text(
+                  talkErrorLabel(item.actionError!),
+                  style: theme.textTheme.bodySmall?.copyWith(color: p.danger),
+                ),
+              ),
+            if (answerable) ...[
+              const SizedBox(height: Space.x2),
+              if (flow?.stage == TalkSignStage.challenged)
+                FilledButton.icon(
+                  key: const ValueKey('talk-confirm-open-sign'),
+                  onPressed: widget.enabled ? widget.onOpenSign : null,
+                  icon: const Icon(Icons.fingerprint),
+                  label: Text('「${sanitizeSingleLine(item.chosen ?? '')}」 서명 확인'),
+                )
+              else
+                Wrap(
+                  spacing: Space.x2,
+                  runSpacing: Space.x2,
+                  children: [
+                    for (final (i, o) in c.options.indexed)
+                      OutlinedButton(
+                        key: ValueKey('talk-confirm-opt-$i'),
+                        onPressed: widget.enabled && !busy ? () => widget.onAnswer(o) : null,
+                        child: Text(sanitizeSingleLine(o)),
+                      ),
+                  ],
+                ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }
@@ -246,7 +467,6 @@ class _TalkScheduleCardViewState extends State<TalkScheduleCardView> {
               participant: talk.participant(c.agentId),
               fallbackName: '@${c.handle}',
               project: c.project,
-              mode: c.mode,
             ),
             const SizedBox(height: Space.x2),
             if (hidden > 0)
@@ -594,13 +814,12 @@ class TalkTaskCard extends StatelessWidget {
                 ),
               ],
             ),
-            if (s.depth > 0 || s.mode == 'rw' || s.reason != null)
+            if (s.depth > 0 || s.reason != null)
               Padding(
                 padding: const EdgeInsets.only(top: Space.x1),
                 child: Text(
                   [
                     if (s.depth > 0) '위임 깊이 ${s.depth}',
-                    _modeLabel(s.mode),
                     if (s.reason != null) serverToken(s.reason!, maxChars: 40),
                   ].join(' · '),
                   style: theme.textTheme.bodySmall?.copyWith(color: p.textMuted),
@@ -852,6 +1071,7 @@ class _TalkSignSheetState extends State<TalkSignSheet> {
       return const SizedBox(height: 120, child: Center(child: Text('서명할 요청이 없습니다')));
     }
     final schedule = widget.item is TalkScheduleCardItem;
+    final confirm = widget.item is TalkConfirmCardItem;
     final mono = AppFonts.monoStyle(fontSize: 13, color: p.text, height: 1.45);
     final targetStyle = AppFonts.monoStyle(
       fontSize: 19,
@@ -918,7 +1138,9 @@ class _TalkSignSheetState extends State<TalkSignSheet> {
                           const SizedBox(width: Space.x3),
                           Expanded(
                             child: Text(
-                              schedule ? '스케줄 등록 서명' : '위임 작업 승인 서명',
+                              confirm
+                                  ? '확인 요청 답 서명'
+                                  : (schedule ? '스케줄 등록 서명' : '위임 작업 승인 서명'),
                               style: theme.textTheme.titleLarge,
                             ),
                           ),
@@ -926,7 +1148,11 @@ class _TalkSignSheetState extends State<TalkSignSheet> {
                       ),
                       const SizedBox(height: Space.x3),
                       Text(
-                        schedule
+                        confirm
+                            ? '서명하면 아래 답이 묻는 에이전트에게 전해집니다. 이 답은 아무 권한도 주지 않으며 '
+                                  'Bridge는 에이전트의 실행을 통제하지 않습니다. 아래 서명 내용은 카드와 고른 '
+                                  '답으로 대조했습니다. '
+                            : schedule
                             ? '서명하면 아래 지시문이 규칙에 따라 PC와 Bridge가 켜져 있을 때 반복해서 실행됩니다. '
                                   '아래 서명 내용은 카드와 대조했습니다. '
                             : '서명하면 이 작업이 대상 에이전트에게 전달됩니다. 아래 원문은 Bridge가 만든 '

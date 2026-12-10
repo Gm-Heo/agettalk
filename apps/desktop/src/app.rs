@@ -183,6 +183,9 @@ impl eframe::App for DesktopApp {
                     if let Some((run, meaning)) = run
                         && code != Some(1)
                     {
+                        // Its own run has ended: the evidence that the owner's stop of that
+                        // run is over ("Bridge 꺼짐"), which a closed session alone isn't.
+                        self.model.vm.on_bridge_exited(run);
                         self.model.child_exit = Some(ChildExit { code, run, meaning });
                     }
                 }

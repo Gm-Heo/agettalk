@@ -6,8 +6,8 @@
 //! - `mcpFeatureSet`, `mcpPortSet`, `cliVerifiedSet`, `cliVerifiedRemove`: the owner's records,
 //!   compare-and-set, audited.
 //! - `mcpApply`, `mcpRemove`, `mcpRestore`: a CLI's own config file, through every gate of
-//!   `logic.rs` (in this build `cli_reg_auto_apply` is off, so `mcpApply` always answers with the
-//!   manual guide).
+//!   `logic.rs` (while the owner's `cli_reg_auto_apply` switch is off, its default, `mcpApply`
+//!   answers with the manual guide).
 //! - `mcpStaticTokenIssue`, `mcpStaticTokenRevoke`: an agent-bound read-only token; only its
 //!   hash is kept, the value is shown once.
 //!

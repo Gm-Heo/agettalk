@@ -221,6 +221,7 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
         // payload must be a valid id when present.
         k if crate::messages::GROUP_COMMAND_TYPES.contains(&k)
             || crate::messages::TASK_COMMAND_TYPES.contains(&k)
+            || crate::messages::CONFIRM_COMMAND_TYPES.contains(&k)
             || crate::schedule_frames::SCHEDULE_COMMAND_TYPES.contains(&k) =>
         {
             if let Some(r) = env.payload.get("roomId") {
@@ -677,6 +678,31 @@ mod tests {
             }
         }
         assert!(parse_client_frame(&frame(base("task.get", json!({"roomId": 7})))).is_err());
+        // The confirm card's answer (PROTOCOL §13.7) takes the same path.
+        for k in crate::messages::CONFIRM_COMMAND_TYPES {
+            let f = frame(base(
+                k,
+                json!({"roomId": "grp-1", "cardId": "cfm-1", "answer": "예"}),
+            ));
+            match parse_client_frame(&f).unwrap().command {
+                ClientCommand::Group(g) => assert_eq!(g.kind, k),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(
+            parse_client_frame(&frame(base("confirm.answer", json!({"roomId": "a b"})))).is_err()
+        );
+        let a: crate::messages::ConfirmAnswer = serde_json::from_value(
+            json!({"roomId": "grp-1", "cardId": "cfm-1", "answer": "아니요"}),
+        )
+        .unwrap();
+        assert_eq!(a.answer, "아니요");
+        assert!(
+            serde_json::from_value::<crate::messages::ConfirmAnswer>(
+                json!({"roomId": "grp-1", "cardId": "cfm-1", "answer": "예", "agentId": "x"})
+            )
+            .is_err()
+        );
         let held: crate::messages::TaskResumeHeld = serde_json::from_value(
             json!({"roomId": "grp-1", "taskId": "t-1", "decision": "mark_failed"}),
         )

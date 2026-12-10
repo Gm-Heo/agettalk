@@ -9,8 +9,11 @@
 // - `schedule.*`: `crates/bridge-daemon/src/sched/model.rs`·`lifecycle.rs`·`engine.rs`. 이 이벤트들은
 //   `null` 값을 쓴다(`originalText`, `scheduleId`, `by`, `handle`, `nextDueAt` …): 이 파일만 `null` 을
 //   "없음"으로 받는다. 모르는 필드는 거부한다.
-// - `approval.resolved{v, roomId:<group>, requestId:<taskId>, state:"consumed"}` (`optionId` 없음):
-//   `delegation.approve` 서명이 검증됨(§13.1 P3e2). §11 의 `approval.resolved` 는 늘 `optionId` 가 있다.
+// - `approval.resolved{v, roomId:<group>, requestId:<taskId|cardId>, state:"consumed"}` (`optionId`
+//   없음): `delegation.approve`·`agent.confirm` 서명이 검증됨(§13.1 P3e2, §13.7). §11 의
+//   `approval.resolved` 는 늘 `optionId` 가 있다.
+// - `confirm.card`·`confirm.card.update`(§13.7): `orch_wire/confirm.rs` `Card::payload`·
+//   `CardChange::payload`. 에이전트의 확인 요청 카드. 답은 아무 권한도 주지 않는다.
 //
 // 상태 문자열이 목록 밖이면 **거부하지 않고** `unknown` 으로 받는다(새 daemon 상태로 화면이 죽지 않게).
 // 원격 텍스트(지시문·원문·규칙 문구)는 데이터다. 어떤 `toString` 도 본문을 보여 주지 않는다.
@@ -70,6 +73,8 @@ String _line(StrictJsonReader r, String key, int max, {bool allowEmpty = false})
 String? _optLine(StrictJsonReader r, String key, int max) =>
     r.has(key) && r.optionalString(key, maxBytes: max) != null ? _line(r, key, max) : null;
 
+/// 읽기 전용 모드는 없다(2026-12-10 소유자 결정): Bridge 는 늘 `rw` 를 보낸다. 예전 Bridge·기록의
+/// `ro` 도 읽지만 뜻은 같다(화면에 모드를 보이지 않는다). 서명 문구는 받은 값 그대로 다시 만든다.
 String _mode(StrictJsonReader r) => r.oneOf('mode', const {'ro', 'rw'});
 
 /// `task.state.from`: 에이전트 handle, 또는 에이전트가 아닌 보낸 쪽([talkSystemSenders]).
@@ -182,7 +187,7 @@ class TalkTaskState extends TalkOrchPayload {
   final String to;
   final String project;
 
-  /// `ro`/`rw`.
+  /// 늘 `rw` (예전 `ro` 도 읽음, [_mode]).
   final String mode;
   final TalkTaskStateKind state;
 
@@ -853,6 +858,173 @@ class TalkScheduleList extends TalkOrchPayload {
   }
 }
 
+// ---------------------------------------------------------------- confirm cards (§13.7)
+
+/// 에이전트 확인 카드 상한(Rust `mcp::tools`·`bridge_rooms::tasks`).
+abstract final class ConfirmLimits {
+  static const int maxTitleBytes = 200;
+  static const int maxDetailBytes = 4 * 1024;
+  static const int maxOptions = 4;
+  static const int maxOptionBytes = 32;
+}
+
+/// 답 하나: 1..32 바이트, 제어 문자·`|`·`[`·`]` 없음(Rust `valid_confirm_answers`).
+bool _confirmOptionOk(String a) =>
+    a.isNotEmpty &&
+    utf8ByteLength(a) <= ConfirmLimits.maxOptionBytes &&
+    !a.runes.any((c) => c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x7c || c == 0x5b || c == 0x5d);
+
+/// `confirm.card` (§13.7): 에이전트가 MCP `request_approval` 로 묻는 카드. **답은 아무 권한도 주지
+/// 않고 Bridge 는 실행을 통제하지 않는다.** 제목·설명·답은 데이터다.
+class TalkConfirmCard extends TalkOrchPayload {
+  const TalkConfirmCard({
+    required this.roomId,
+    required this.cardId,
+    required this.agentId,
+    required this.handle,
+    required this.laneId,
+    required this.project,
+    required this.title,
+    required this.detail,
+    required this.options,
+    required this.createdAtMs,
+    required this.expiresAtMs,
+    this.taskId,
+  });
+
+  @override
+  final String roomId;
+  final String cardId;
+  final String agentId;
+  final String handle;
+
+  /// 내부용(보이지 않음).
+  final String laneId;
+  final String project;
+  final String title;
+  final String detail;
+
+  /// 고를 수 있는 답(1..4, 서로 다름).
+  final List<String> options;
+  final int createdAtMs;
+
+  /// 이 시각(Unix ms) 뒤에는 답할 수 없다(30분).
+  final int expiresAtMs;
+  final String? taskId;
+
+  /// 서명 문구의 질문: 제목, 줄바꿈, 설명(Rust `RequestApprovalArgs::question`).
+  String get question => '$title\n$detail';
+
+  static TalkConfirmCard fromPayload(Map<String, Object?> p) {
+    final r = _reader(p, 'confirm.card', const {
+      'roomId',
+      'cardId',
+      'agentId',
+      'handle',
+      'laneId',
+      'project',
+      'taskId',
+      'title',
+      'detail',
+      'options',
+      'state',
+      'createdAtMs',
+      'expiresAtMs',
+    });
+    r.oneOf('state', const {'pending'});
+    final options = <String>[];
+    for (final v in r.list('options', maxLength: ConfirmLimits.maxOptions)) {
+      if (v is! String || !_confirmOptionOk(v) || options.contains(v)) {
+        throw const ProtocolException.invalid('confirm.card.options');
+      }
+      options.add(v);
+    }
+    if (options.isEmpty) throw const ProtocolException.invalid('confirm.card.options: empty');
+    final detail = r.string('detail', maxBytes: ConfirmLimits.maxDetailBytes);
+    return TalkConfirmCard(
+      roomId: r.protocolId('roomId'),
+      cardId: r.protocolId('cardId'),
+      agentId: r.protocolId('agentId'),
+      handle: _handle(r, 'handle'),
+      laneId: r.protocolId('laneId'),
+      project: _project(r, 'project'),
+      taskId: r.optionalProtocolId('taskId'),
+      title: _line(r, 'title', ConfirmLimits.maxTitleBytes),
+      detail: detail,
+      options: List.unmodifiable(options),
+      createdAtMs: r.integer('createdAtMs'),
+      expiresAtMs: r.integer('expiresAtMs'),
+    );
+  }
+
+  @override
+  String toString() => 'TalkConfirmCard($cardId)';
+}
+
+/// 확인 카드의 상태(§13.7).
+enum TalkConfirmState {
+  pending('pending'),
+  answered('answered'),
+  expired('expired'),
+  cancelled('cancelled');
+
+  const TalkConfirmState(this.wire);
+  final String wire;
+
+  static TalkConfirmState? of(String w) {
+    for (final v in values) {
+      if (v.wire == w) return v;
+    }
+    return null;
+  }
+}
+
+/// `confirm.card.update` (§13.7): 서명된 답(`answered`+`answer`), 만료, 취소(실행 끝·긴급 잠금).
+class TalkConfirmCardUpdate extends TalkOrchPayload {
+  const TalkConfirmCardUpdate({
+    required this.roomId,
+    required this.cardId,
+    required this.state,
+    required this.atMs,
+    this.answer,
+  });
+
+  @override
+  final String roomId;
+  final String cardId;
+  final TalkConfirmState state;
+  final int atMs;
+  final String? answer;
+
+  static TalkConfirmCardUpdate fromPayload(Map<String, Object?> p) {
+    final r = _reader(p, 'confirm.card.update', const {
+      'roomId',
+      'cardId',
+      'state',
+      'answer',
+      'atMs',
+    });
+    final state = TalkConfirmState.of(
+      r.oneOf('state', const {'answered', 'expired', 'cancelled'}),
+    )!;
+    final answer = r.has('answer') ? r.string('answer', maxBytes: ConfirmLimits.maxOptionBytes) : null;
+    if ((state == TalkConfirmState.answered) != (answer != null) ||
+        (answer != null && !_confirmOptionOk(answer))) {
+      throw const ProtocolException.invalid('confirm.card.update.answer: only when answered');
+    }
+    return TalkConfirmCardUpdate(
+      roomId: r.protocolId('roomId'),
+      cardId: r.protocolId('cardId'),
+      state: state,
+      answer: answer,
+      atMs: r.integer('atMs'),
+    );
+  }
+
+  @override
+  String toString() => 'TalkConfirmCardUpdate($cardId, ${state.wire})';
+}
+
 /// 작업·스케줄 이벤트 type (영속 단체방 이벤트, 기록에 올 수 있는 것).
 const Set<String> talkOrchPersistedTypes = {
   MessageTypes.taskState,
@@ -862,6 +1034,8 @@ const Set<String> talkOrchPersistedTypes = {
   MessageTypes.scheduleState,
   MessageTypes.scheduleOccurrence,
   MessageTypes.scheduleClock,
+  MessageTypes.confirmCard,
+  MessageTypes.confirmCardUpdate,
 };
 
 /// type + payload 로 작업·스케줄 이벤트를 푼다. 아니면 null.
@@ -874,6 +1048,8 @@ TalkOrchPayload? decodeOrchFrame(String type, Map<String, Object?> p) => switch 
   MessageTypes.scheduleOccurrence => TalkScheduleOccurrence.fromPayload(p),
   MessageTypes.scheduleClock => TalkScheduleClock.fromPayload(p),
   MessageTypes.scheduleListResult => TalkScheduleList.fromPayload(p),
+  MessageTypes.confirmCard => TalkConfirmCard.fromPayload(p),
+  MessageTypes.confirmCardUpdate => TalkConfirmCardUpdate.fromPayload(p),
   // §11 의 `approval.resolved` 는 늘 `optionId` 가, lane 의 것은 `groupId` 가, 예전 §4 형식은
   // `"v"` 가 없다. 작업 형식은 `v`·`state:"consumed"` 이고 `optionId` 가 없다.
   MessageTypes.approvalResolved
@@ -953,5 +1129,19 @@ abstract final class OrchCommands {
   static Envelope scheduleList(String roomId) {
     _id('roomId', roomId);
     return _cmd(MessageTypes.scheduleList, {'roomId': roomId});
+  }
+
+  /// 확인 카드의 답(§13.7). Bridge 는 그 답의 `agent.confirm` challenge 로 답한다(서명해야 답이 된다).
+  static Envelope confirmAnswer(String roomId, String cardId, String answer) {
+    _id('roomId', roomId);
+    _id('cardId', cardId);
+    if (!_confirmOptionOk(answer)) {
+      throw const ProtocolException.invalid('answer: not a valid confirm answer');
+    }
+    return _cmd(MessageTypes.confirmAnswer, {
+      'roomId': roomId,
+      'cardId': cardId,
+      'answer': answer,
+    });
   }
 }

@@ -28,6 +28,8 @@ pub fn conn_state(c: ConnState) -> &'static str {
         }
         ConnState::UntrustedServer => "Another program on this PC may be posing as the Bridge",
         ConnState::ModeUnknown => "Unknown state · normal controls are hidden",
+        ConnState::Stopping => "Bridge stopping · waiting for its process to end",
+        ConnState::Stopped => "Bridge off · it ended after your stop request",
     }
 }
 
@@ -141,5 +143,7 @@ pub fn tray_state(c: ConnState) -> &'static str {
         ConnState::VersionMismatch => "Different versions · check the window",
         ConnState::UntrustedServer => "Bridge not trusted · check the window",
         ConnState::ModeUnknown => "Unknown state · check the window",
+        ConnState::Stopping => "Bridge stopping…",
+        ConnState::Stopped => "Bridge off (as requested)",
     }
 }

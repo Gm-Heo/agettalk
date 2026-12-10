@@ -81,6 +81,113 @@ Future<void> unmount(WidgetTester t) async {
 }
 
 void main() {
+  testWidgets('confirm card: title, detail, note, answer buttons; an answer sends confirm.answer; '
+      'the update shows the answer', (t) async {
+    phone(t);
+    final h = OrchUi();
+    await h.online(t);
+    await h.ev(t, 'confirm.card', confirmCard(), seq: 1);
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await flush(t);
+
+    final card = find.byKey(const ValueKey('talk-confirm-card-$confirmCardId'));
+    expect(card, findsOneWidget);
+    Finder inCard(String s) => find.descendant(of: card, matching: find.textContaining(s));
+    expect(inCard('Deploy?'), findsOneWidget);
+    expect(inCard('v2 to staging'), findsOneWidget);
+    expect(inCard('Bridge는 실행을 통제하지 않습니다'), findsOneWidget);
+    expect(inCard('답 대기'), findsOneWidget);
+    expect(find.byKey(const ValueKey('talk-confirm-expiry')), findsOneWidget);
+
+    await t.ensureVisible(find.byKey(const ValueKey('talk-confirm-opt-1')));
+    await t.tap(find.byKey(const ValueKey('talk-confirm-opt-1')));
+    await flush(t);
+    expect(h.bridge.payload(h.bridge.last('confirm.answer')), {
+      'roomId': talkGroup,
+      'cardId': confirmCardId,
+      'answer': '아니요',
+    });
+    final opt0 = t.widget<OutlinedButton>(find.byKey(const ValueKey('talk-confirm-opt-0')));
+    expect(opt0.onPressed, isNull, reason: 'busy while the answer is requested');
+
+    await h.ev(t, 'confirm.card.update', confirmCardUpdate(answer: '예'), seq: 2);
+    expect(inCard('답: 예'), findsOneWidget);
+    expect(inCard('답함'), findsOneWidget);
+    expect(find.byKey(const ValueKey('talk-confirm-opt-0')), findsNothing);
+    await unmount(t);
+    h.repo.dispose();
+  });
+
+  testWidgets('confirm card: confirm.unknown (Bridge restarted) closes the card, no live buttons',
+      (t) async {
+    phone(t);
+    final h = OrchUi();
+    await h.online(t);
+    await h.ev(t, 'confirm.card', confirmCard(), seq: 1);
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo)));
+    await flush(t);
+    await t.ensureVisible(find.byKey(const ValueKey('talk-confirm-opt-0')));
+    await t.tap(find.byKey(const ValueKey('talk-confirm-opt-0')));
+    await flush(t);
+    await h.ev(
+      t,
+      'error',
+      {'code': 'confirm.unknown', 'message': 'gone'},
+      crid: h.bridge.crid(h.bridge.last('confirm.answer')),
+    );
+    final card = find.byKey(const ValueKey('talk-confirm-card-$confirmCardId'));
+    expect(find.descendant(of: card, matching: find.text('취소됨')), findsOneWidget);
+    expect(find.byKey(const ValueKey('talk-confirm-opt-0')), findsNothing);
+    expect(find.byKey(const ValueKey('talk-confirm-opt-1')), findsNothing);
+    expect(find.byKey(const ValueKey('talk-confirm-open-sign')), findsNothing);
+    expect(find.byKey(const ValueKey('talk-confirm-expiry')), findsNothing);
+    await unmount(t);
+    h.repo.dispose();
+  });
+
+  testWidgets('confirm card past its deadline by the phone clock: no buttons, countdown stops',
+      (t) async {
+    phone(t);
+    final h = OrchUi();
+    await h.online(t);
+    final deadline = DateTime.utc(2026, 12, 8, 0, 30);
+    await h.ev(t, 'confirm.card', confirmCard(expiresAtMs: deadline.millisecondsSinceEpoch), seq: 1);
+    var now = DateTime.utc(2026, 12, 8, 0, 29, 58);
+    Widget view() => h.app(
+      Scaffold(
+        body: SingleChildScrollView(
+          child: TalkConfirmCardView(
+            item: h.talk.confirmCardItem(confirmCardId)!,
+            talk: h.talk,
+            enabled: true,
+            now: () => now,
+            onAnswer: (_) {},
+            onOpenSign: () {},
+          ),
+        ),
+      ),
+    );
+    await t.pumpWidget(view());
+    expect(find.textContaining('답 만료까지 0분 2초'), findsOneWidget);
+    expect(find.byKey(const ValueKey('talk-confirm-opt-0')), findsOneWidget);
+
+    now = deadline;
+    await t.pump(const Duration(seconds: 1));
+    expect(find.textContaining('답할 시간이 지났습니다'), findsOneWidget);
+    expect(find.text('만료'), findsOneWidget);
+    expect(find.byKey(const ValueKey('talk-confirm-opt-0')), findsNothing);
+    expect(find.byKey(const ValueKey('talk-confirm-opt-1')), findsNothing);
+    expect(h.talk.confirmCardItem(confirmCardId)!.answerableAt(now), isFalse);
+
+    // 1초 타이머가 멈췄다: 시계가 (시험에서) 되돌아가도 더는 다시 그리지 않는다.
+    now = DateTime.utc(2026, 12, 8, 0, 29);
+    await t.pump(const Duration(seconds: 3));
+    expect(find.textContaining('답할 시간이 지났습니다'), findsOneWidget);
+    expect(find.byKey(const ValueKey('talk-confirm-opt-0')), findsNothing);
+    await unmount(t);
+    h.repo.dispose();
+  });
+
   testWidgets('schedule card shows every bound value; 등록 sends schedule.approve', (t) async {
     phone(t);
     final h = OrchUi();
@@ -327,7 +434,7 @@ void main() {
         profileId: agentCodex,
         profileDigest: hexDigestOf([1, 2, 3]),
         cwd: 'project:app',
-        text: '[from @claude · depth 1 · mode ro]\nREADME\u{202E} 요약\n[action sha256:${'0' * 64}]',
+        text: '[from @claude · depth 1 · mode rw]\nREADME\u{202E} 요약\n[action sha256:${'0' * 64}]',
         expiresAt: '2099-01-01T00:00:30.000Z',
       ),
     );
@@ -339,7 +446,7 @@ void main() {
         from: 'claude',
         to: 'codex',
         project: 'app',
-        mode: 'ro',
+        mode: 'rw',
         state: TalkTaskStateKind.pendingApproval,
         rawState: 'pending_approval',
         depth: 1,

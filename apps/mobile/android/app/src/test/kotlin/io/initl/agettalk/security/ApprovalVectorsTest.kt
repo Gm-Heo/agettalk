@@ -4,7 +4,6 @@ import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
-import org.junit.Ignore
 import org.junit.Test
 
 /**
@@ -19,7 +18,10 @@ class ApprovalVectorsTest {
             listOf("ssh.exec", "ssh.connect", "db.connect", "db.query", "db.export", "ai.approve"),
             vectors.map { it["kind"] },
         )
-        assertEquals(ApprovalSigningInput.KINDS, vectors.map { it["kind"] }.toSet())
+        assertEquals(
+            ApprovalSigningInput.KINDS - ApprovalSigningInput.ORCH_KINDS,
+            vectors.map { it["kind"] }.toSet(),
+        )
         for (v in vectors) {
             @Suppress("UNCHECKED_CAST")
             val e = v["expect"] as Map<String, Any?>
@@ -89,52 +91,50 @@ class ApprovalVectorsTest {
     )
 
     /**
-     * `gatedVectors` (delegation.approve, schedule.approve, agent.confirm): the kinds stay gated,
-     * so the native signer must still refuse every one of them (`invalid_argument`, kind not in
-     * [ApprovalSigningInput.KINDS]) even though its fields and digest are valid.
+     * `gatedVectors` (delegation.approve, schedule.approve, agent.confirm): enabled 2026-12-10 by
+     * the owner's decision (Rust build gates, Dart `ApproveV1Gates.enabled`, Swift `kinds`). The
+     * native signer accepts them and builds exactly the vector's signing input. The phone has no
+     * native text builder for these kinds (and needs none: the native signer gets `text` and
+     * checks its digest), so only the signing input is compared.
      */
     @Test
-    fun gatedVectorsAreRefusedWhileGated() {
+    fun gatedVectorsMatchByteForByte() {
         val gated = loadGatedVectors()
-        assertEquals(
-            setOf("delegation.approve", "schedule.approve", "agent.confirm"),
-            gated.map { it["kind"] }.toSet(),
-        )
+        assertEquals(ApprovalSigningInput.ORCH_KINDS, gated.map { it["kind"] }.toSet())
         for (v in gated) {
             @Suppress("UNCHECKED_CAST")
             val e = v["expect"] as Map<String, Any?>
             val name = v["name"] as String
-            assertTrue(name, v["kind"] !in ApprovalSigningInput.KINDS)
-            val err = assertThrows(name, BridgeSecurityException::class.java) {
-                ApprovalSigningInput.build(fields(v, e))
-            }
-            assertEquals(name, ErrorCodes.INVALID_ARGUMENT, err.code)
-        }
-    }
-
-    /**
-     * TODO(approve-v1 gated kinds): not runnable yet. Missing natively:
-     * - `delegation.approve`, `schedule.approve`, `agent.confirm` in [ApprovalSigningInput.KINDS]
-     *   (deliberately absent while the gates are off; add together with Dart
-     *   `ApproveV1Gates.enabled` and Swift `ApprovalSigningInput.kinds`);
-     * - their field rules in [ApprovalSigningInput.validate] (cwd `project:<name>`, no
-     *   keyId/keyFingerprint/hostKey, as Rust `approval_request` and Dart `fromPayload`);
-     * - prompt labels for them in [ApprovalPrompt] (`kindLabel` falls back to "작업").
-     * The phone has no native text builder for these kinds (and needs none: the native signer
-     * gets `text` and checks its digest), so only the signing input is compared. When the kinds
-     * are enabled, drop the @Ignore and [gatedVectorsAreRefusedWhileGated].
-     */
-    @Ignore("TODO: gated kinds are not in ApprovalSigningInput.KINDS yet (gate off)")
-    @Test
-    fun gatedVectorsMatchByteForByteOnceEnabled() {
-        for (v in loadGatedVectors()) {
-            @Suppress("UNCHECKED_CAST")
-            val e = v["expect"] as Map<String, Any?>
-            val name = v["name"] as String
+            assertTrue(name, v["kind"] in ApprovalSigningInput.KINDS)
             val input = ApprovalSigningInput.build(fields(v, e))
             assertEquals(name, (e["length"] as Long).toInt(), input.size)
             assertEquals(name, e["sha256"], hex(ApprovalSigningInput.sha256(input)))
             assertEquals(name, e["hex"], hex(input))
+        }
+    }
+
+    /** §13.2 field rules: a path as `cwd`, or any key or host key, is refused (valid digest). */
+    @Test
+    fun gatedKindsFieldRules() {
+        val v = loadGatedVectors().first()
+        @Suppress("UNCHECKED_CAST")
+        val e = v["expect"] as Map<String, Any?>
+        val ok = fields(v, e)
+        fun with(cwd: String = ok.cwd, hostKey: String = ok.hostKey) = ApprovalSigningFields(
+            bridgeId = ok.bridgeId, deviceId = ok.deviceId, challengeId = ok.challengeId,
+            requestId = ok.requestId, kind = ok.kind, roomId = ok.roomId,
+            sessionId = ok.sessionId, generation = ok.generation, target = ok.target,
+            profileId = ok.profileId, profileDigest = ok.profileDigest, cwd = cwd,
+            keyId = ok.keyId, keyFingerprint = ok.keyFingerprint, hostKey = hostKey,
+            text = ok.text, textDigest = ok.textDigest, nonce = ok.nonce,
+            expiresAt = ok.expiresAt,
+        )
+        ApprovalSigningInput.build(ok)
+        for (bad in listOf(with(cwd = "/home/x"), with(hostKey = "SHA256:AQEB"))) {
+            val err = assertThrows(BridgeSecurityException::class.java) {
+                ApprovalSigningInput.build(bad)
+            }
+            assertEquals(ErrorCodes.INVALID_ARGUMENT, err.code)
         }
     }
 

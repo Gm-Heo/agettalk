@@ -341,3 +341,188 @@ fn unlock_dialog_binds_the_epoch_it_was_opened_with() {
     };
     assert_eq!(device_id, device);
 }
+
+fn connected_vm(instance: u64, conn_no: u64, at: Instant) -> AppVm {
+    let mut vm = AppVm::new();
+    vm.on_link(
+        Link::Connected {
+            instance_id: inst(instance),
+            conn_no,
+        },
+        at,
+    );
+    vm.on_state(
+        last(Spec::default().kind(), instance, conn_no, 1, at),
+        &StateLog::new(),
+        at,
+    )
+    .unwrap();
+    vm
+}
+
+/// The owner's "Bridge 종료(정상)", then the session closes: "Bridge 종료 중", not "stale" and
+/// not yet "off". Its unreadable state is no warning during the grace; after it, the specific
+/// warning that the end wasn't seen. No start while it may still run; the abandon stays.
+#[test]
+fn owner_shutdown_then_closed_session_is_stopping_until_the_exit_is_seen() {
+    use crate::actions::UserAction as A;
+    use crate::app::STOP_EXIT_GRACE;
+    use crate::health::Warning;
+    let t0 = Instant::now();
+    let mut vm = connected_vm(1, 1, t0);
+    assert_eq!(vm.conn_state(t0), ConnState::Connected);
+    assert!(vm.shutdown(t0).is_some());
+    let closed = t0 + secs(1);
+    vm.on_link(Link::NotConnected, closed);
+    let soon = closed + secs(2);
+    assert_eq!(vm.conn_state(soon), ConnState::Stopping);
+    let w = vm.warnings(soon);
+    assert!(!w.contains(&Warning::StateUnreadable), "{w:?}");
+    assert!(!w.contains(&Warning::StopNotFinished), "{w:?}");
+    assert!(vm.allowed(A::EmergencyLock, soon));
+    assert!(vm.allowed(A::AbandonShutdown, soon));
+    assert!(!vm.allowed(A::StartBridge, soon));
+    assert!(!vm.allowed(A::ShutdownGraceful, soon));
+
+    // No evidence within the grace: a specific warning, still no start.
+    let late = closed + STOP_EXIT_GRACE;
+    assert_eq!(vm.conn_state(late), ConnState::Stopping);
+    let w = vm.warnings(late);
+    assert!(w.contains(&Warning::StopNotFinished), "{w:?}");
+    assert!(!w.contains(&Warning::StateUnreadable), "{w:?}");
+    assert!(
+        !vm.warnings(late - ms(1))
+            .contains(&Warning::StopNotFinished)
+    );
+    assert!(!vm.allowed(A::StartBridge, late));
+
+    // A connect that fails otherwise (busy, refused) is no evidence.
+    vm.on_connect_failed(false);
+    vm.on_connect_failed(true);
+    vm.on_connect_failed(false);
+    vm.on_connect_failed(true);
+    assert_eq!(vm.conn_state(late), ConnState::Stopping);
+    // No admin endpoint twice in a row: the process is gone. Off as asked.
+    vm.on_connect_failed(true);
+    let off = late + secs(1);
+    assert_eq!(vm.conn_state(off), ConnState::Stopped);
+    let w = vm.warnings(off);
+    assert!(!w.contains(&Warning::StateUnreadable), "{w:?}");
+    assert!(!w.contains(&Warning::StopNotFinished), "{w:?}");
+    assert!(vm.allowed(A::StartBridge, off));
+    assert!(vm.allowed(A::EmergencyLock, off));
+    assert!(!vm.allowed(A::AbandonShutdown, off));
+    assert!(!vm.allowed(A::ShutdownGraceful, off));
+}
+
+/// The child that this GUI started, and that was the stopped run, exited: off at once, also
+/// when its exit is seen before the session's close. Another run's exit says nothing.
+#[test]
+fn the_exit_of_the_stopped_child_is_the_evidence() {
+    let t0 = Instant::now();
+    let mut vm = connected_vm(1, 1, t0);
+    assert!(vm.shutdown(t0).is_some());
+    vm.on_link(Link::NotConnected, t0 + secs(1));
+    vm.on_bridge_exited(inst(2));
+    assert_eq!(vm.conn_state(t0 + secs(2)), ConnState::Stopping);
+    vm.on_bridge_exited(inst(1));
+    assert_eq!(vm.conn_state(t0 + secs(2)), ConnState::Stopped);
+
+    // Exit first, then the close.
+    let mut vm = connected_vm(1, 1, t0);
+    assert!(vm.shutdown(t0).is_some());
+    vm.on_bridge_exited(inst(1));
+    assert_eq!(vm.conn_state(t0), ConnState::Connected);
+    vm.on_link(Link::NotConnected, t0 + secs(1));
+    assert_eq!(vm.conn_state(t0 + secs(1)), ConnState::Stopped);
+
+    // Without the owner's stop, neither an exit nor an absent endpoint makes it "off".
+    let mut vm = connected_vm(1, 1, t0);
+    vm.on_link(Link::NotConnected, t0 + secs(1));
+    vm.on_bridge_exited(inst(1));
+    for _ in 0..3 {
+        vm.on_connect_failed(true);
+    }
+    assert_eq!(vm.conn_state(t0 + secs(1)), ConnState::DisconnectedOrStale);
+}
+
+/// Reconnecting to the same run while it shuts down: it answers, so it is shown as shutting
+/// down; when that session closes too, "종료 중" again with a new grace, and the earlier
+/// absent endpoints don't count.
+#[test]
+fn a_new_session_of_the_stopped_run_starts_stopping_over() {
+    use crate::app::STOP_EXIT_GRACE;
+    use crate::health::Warning;
+    let t0 = Instant::now();
+    let mut vm = connected_vm(1, 1, t0);
+    assert!(vm.shutdown(t0).is_some());
+    vm.on_link(Link::NotConnected, t0 + secs(1));
+    vm.on_connect_failed(true);
+    let t2 = t0 + secs(20);
+    vm.on_link(
+        Link::Connected {
+            instance_id: inst(1),
+            conn_no: 2,
+        },
+        t2,
+    );
+    assert_ne!(vm.conn_state(t2), ConnState::Stopping);
+    vm.on_link(Link::NotConnected, t2 + secs(1));
+    vm.on_connect_failed(true);
+    assert_eq!(vm.conn_state(t2 + secs(2)), ConnState::Stopping);
+    assert!(
+        !vm.warnings(t2 + secs(2))
+            .contains(&Warning::StopNotFinished)
+    );
+    assert!(
+        vm.warnings(t2 + secs(1) + STOP_EXIT_GRACE)
+            .contains(&Warning::StopNotFinished)
+    );
+}
+
+/// Without the owner's stop, a closed session stays "disconnected or stale", with its warning.
+#[test]
+fn closed_session_without_owner_stop_is_not_stopped() {
+    use crate::health::Warning;
+    let t0 = Instant::now();
+    let mut vm = connected_vm(1, 1, t0);
+    vm.on_link(Link::NotConnected, t0 + secs(1));
+    let later = t0 + secs(30);
+    assert_eq!(vm.conn_state(later), ConnState::DisconnectedOrStale);
+    assert!(vm.warnings(later).contains(&Warning::StateUnreadable));
+    // A stop that was refused (nothing ran) isn't the stop either.
+    let mut vm = connected_vm(1, 1, t0);
+    assert!(vm.shutdown(t0).is_some());
+    vm.on_shutdown_not_run();
+    vm.on_link(Link::NotConnected, t0 + secs(1));
+    assert_eq!(vm.conn_state(later), ConnState::DisconnectedOrStale);
+}
+
+/// A new connection ends the stopped state; a new run forgets the stop for good.
+#[test]
+fn stopped_is_cleared_on_reconnect() {
+    let t0 = Instant::now();
+    let mut vm = connected_vm(1, 1, t0);
+    assert!(vm.shutdown(t0).is_some());
+    vm.on_link(Link::NotConnected, t0 + secs(1));
+    vm.on_bridge_exited(inst(1));
+    assert_eq!(vm.conn_state(t0 + secs(2)), ConnState::Stopped);
+    let t3 = t0 + secs(3);
+    vm.on_link(
+        Link::Connected {
+            instance_id: inst(2),
+            conn_no: 2,
+        },
+        t3,
+    );
+    vm.on_state(
+        last(Spec::default().kind(), 2, 2, 1, t3),
+        &StateLog::new(),
+        t3,
+    )
+    .unwrap();
+    assert_eq!(vm.conn_state(t3), ConnState::Connected);
+    // The new run closing by itself is not the owner's stop.
+    vm.on_link(Link::NotConnected, t3 + secs(1));
+    assert_eq!(vm.conn_state(t3 + secs(30)), ConnState::DisconnectedOrStale);
+}

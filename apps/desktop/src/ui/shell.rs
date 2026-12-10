@@ -399,8 +399,21 @@ pub fn draw(
                 // The connection state: fixed-width.
                 let state_text = |s: &str| RichText::new(s).font(FontId::new(12.0, title_family()));
                 match view.lang {
-                    Lang::Korean => {
+                    // Ending or off as the owner asked: only that. Its old state and channel
+                    // aren't "unconfirmed", there is nothing to confirm (a stop that doesn't
+                    // end has its own warning).
+                    Lang::Korean if matches!(conn, ConnState::Stopping | ConnState::Stopped) => {
                         ui.label(state_text(text::conn_state(conn)));
+                    }
+                    Lang::Korean => {
+                        // No session at all reads differently from a connected but stale one.
+                        let words = match (conn, vm.link()) {
+                            (ConnState::DisconnectedOrStale, Link::NotConnected) => {
+                                text::CONN_NOT_CONNECTED
+                            }
+                            _ => text::conn_state(conn),
+                        };
+                        ui.label(state_text(words));
                         ui.label(sep());
                         ui.label(small(&text::freshness(status.freshness, age)));
                         ui.label(sep());
@@ -499,7 +512,10 @@ fn conn_dot(ui: &Ui, conn: ConnState) -> (Color32, Mark) {
     let p = theme::palette(ui);
     match conn {
         ConnState::Connected => (p.accent, Mark::Filled),
-        ConnState::Starting | ConnState::DisconnectedOrStale => (p.muted, Mark::Hollow),
+        ConnState::Starting
+        | ConnState::DisconnectedOrStale
+        | ConnState::Stopping
+        | ConnState::Stopped => (p.muted, Mark::Hollow),
         ConnState::ShuttingDown | ConnState::VersionMismatch | ConnState::ModeUnknown => {
             (p.warning, Mark::Triangle)
         }
@@ -577,6 +593,8 @@ fn banner(ui: &mut Ui, vm: &AppVm, view: &ShellView<'_>, conn: ConnState, now: I
             text::conn_state(conn),
             text::mode(status.mode)
         )),
+        // Ending or off as asked: no "마지막으로 확인한 상태", which reads as a problem.
+        ConnState::Stopping | ConnState::Stopped => Some(text::conn_state(conn).to_owned()),
     };
     if korean && let Some(line) = state_line {
         lines.push(line);
@@ -587,7 +605,7 @@ fn banner(ui: &mut Ui, vm: &AppVm, view: &ShellView<'_>, conn: ConnState, now: I
         (Notice::DialogClosed(why), _) => text::dialog_closed(why).to_owned(),
         (Notice::ForceClosed(why), _) => text::force_closed(why).to_owned(),
     });
-    let start_row = korean && conn == ConnState::DisconnectedOrStale;
+    let start_row = korean && matches!(conn, ConnState::DisconnectedOrStale | ConnState::Stopped);
     let start_lines: &[(String, bool)] = if korean { &view.start.lines } else { &[] };
     if lines.is_empty() && notice.is_none() && !start_row && start_lines.is_empty() {
         return Banner::default();

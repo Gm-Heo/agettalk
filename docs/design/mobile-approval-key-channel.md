@@ -127,7 +127,7 @@ Dart가 지키는 것(네이티브가 믿지 말 것, 심층 방어): 화면이 
 
 §10.3 벡터(413 B, SHA-256 `5e66dd52…12d5`, L3 2026-12-08 이전에는 409 B `b007008d…b315`)를 Kotlin JVM 시험(S7)과 Swift 시험(S8)에서도 같은 필드로 재현한다. Dart: `apps/mobile/test/protocol/approve_v1_test.dart`.
 
-게이트된 kind(`delegation.approve`·`schedule.approve`·`agent.confirm`, PROTOCOL §13.2)의 벡터는 `docs/security/approve-v1-vectors.json`의 `gatedVectors`에 있다(2026-12-09). 네이티브는 이 kind를 `KINDS`에 넣지 않았으므로 Kotlin `ApprovalVectorsTest`·Swift `ApprovalSigningInputTests`는 이 벡터를 **거부하는지**만 확인하고, 바이트 비교 시험은 꺼 둔 채(@Ignore / XCTSkip, TODO) 있다. 네이티브에는 이 kind의 문구 빌더가 없다(필요도 없다: 네이티브는 `text`를 받아 digest만 확인한다).
+게이트된 kind(`delegation.approve`·`schedule.approve`·`agent.confirm`, PROTOCOL §13.2)의 벡터는 `docs/security/approve-v1-vectors.json`의 `gatedVectors`에 있다(2026-12-09). 2026-12-10부터 네이티브도 이 kind를 받으므로(`ORCH_KINDS`/`orchKinds`) Kotlin `ApprovalVectorsTest`·Swift `ApprovalSigningInputTests`가 이 벡터를 바이트 단위로 비교한다(Swift는 Mac에서만 실행). 네이티브에는 이 kind의 문구 빌더가 없다(필요도 없다: 네이티브는 `text`를 받아 digest만 확인한다).
 
 ## 8. Android 구현 (S7, 2026-12-03, 보안 리뷰 반영)
 

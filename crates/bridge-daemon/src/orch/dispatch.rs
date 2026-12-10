@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_rooms::tasks::{
-    self, Acquired, Actor, Fence, LockError, LockTick, Mode, Reason, TaskId, TaskState,
+    self, Acquired, Actor, Fence, LockError, LockTick, Reason, TaskId, TaskState,
 };
 
 use super::lanes::{Delivery, LaneRef, LaneSignal, TaskInput};
@@ -120,7 +120,7 @@ impl Orchestrator {
     fn note_held(&self, rec: &TaskRecord) {
         self.st()
             .held
-            .insert(rec.task_id.clone(), (rec.project.clone(), rec.mode));
+            .insert(rec.task_id.clone(), rec.project.clone());
     }
 
     /// The concurrency limits for `rec` now.
@@ -202,12 +202,11 @@ impl Orchestrator {
         }
     }
 
-    /// A task in `waiting_lock`: ro goes on at once; rw takes its parent's handed-off lock or
-    /// asks for the project lock (granted: on; queued: waits; refused: failed, nothing written).
+    /// A task in `waiting_lock` (every task may write: there is no read-only mode since
+    /// 2026-12-10) takes its parent's handed-off lock or asks for the project lock (granted: on;
+    /// queued: waits; refused: failed, nothing written). The lock keeps two agents from writing
+    /// one folder at once (SEC-DLG-05, SEC-TALK-09); it is not a security boundary.
     async fn lock_and_go(&self, rec: TaskRecord, now: u64) {
-        if rec.mode == Mode::Read {
-            return self.advance(rec, None).await;
-        }
         let task = TaskId::new(&rec.task_id);
         if rec.handoff
             && let Some(parent) = rec.parent_task_id.clone()
@@ -226,13 +225,10 @@ impl Orchestrator {
             Ok(a) => a,
             Err(_) => return self.fail_unwritten(rec, "history.unavailable").await,
         };
-        match self
-            .locks
-            .acquire(&task, &rec.project, Mode::ReadWrite, &ancestors, now)
-        {
+        match self.locks.acquire(&task, &rec.project, &ancestors, now) {
             Ok(Acquired::Granted(fence)) => {
                 self.note_held(&rec);
-                self.advance(rec, Some(fence)).await;
+                self.advance(rec, fence).await;
             }
             // Waits; `lock_step` polls it (10 min, then `lock_timeout`).
             Ok(Acquired::Queued { .. }) => {}
@@ -261,11 +257,11 @@ impl Orchestrator {
         if !ok {
             return self.fail_unwritten(rec, "lock.parent_gone").await;
         }
-        self.advance(rec, Some(fence)).await;
+        self.advance(rec, fence).await;
     }
 
     /// `waiting_lock → dispatching`, the re-check, the lane, the run, the input.
-    async fn advance(&self, rec: TaskRecord, fence: Option<Fence>) {
+    async fn advance(&self, rec: TaskRecord, fence: Fence) {
         let rec = match self
             .commit(
                 &rec,
@@ -315,7 +311,7 @@ impl Orchestrator {
         };
         let guard = RunGuard::new(
             TaskId::new(&rec.task_id),
-            fence.map(|f| (rec.project.clone(), f)),
+            Some((rec.project.clone(), fence)),
             &self.locks,
         );
         let message_id = format!("msg-{}", uuid::Uuid::new_v4().simple());
@@ -364,7 +360,7 @@ impl Orchestrator {
             return self.fail_unwritten(rec, "lock.stale_fence").await;
         }
         // A cancel (or another change) that committed while the lane was being found: nothing
-        // is handed over (an ro run has no fence that would have caught it).
+        // is handed over (the fence alone would not catch a cancel).
         if self
             .open_rec(&rec.task_id)
             .is_none_or(|r| r.state != TaskState::Dispatching)
@@ -392,7 +388,7 @@ impl Orchestrator {
     /// a schedule fire whose approved record says `onPrompt: fail` (read here, with the rest of
     /// the approved schedule, right before the write).
     async fn recheck(&self, rec: &TaskRecord) -> Result<bool, &'static str> {
-        if !self.feature_on(feature_of(rec.origin, rec.mode)) {
+        if !self.feature_on(feature_of(rec.origin)) {
             return Err("feature.disabled");
         }
         if self.env.emergency_locked() {
@@ -411,10 +407,9 @@ impl Orchestrator {
             return Err("approval.stale");
         };
         if !agent.active
-            || !self
-                .env
-                .project_allowed(&agent.agent_id, &project.name, rec.mode)
-            || (rec.mode == Mode::ReadWrite && agent.max_mode != Mode::ReadWrite)
+            // Every task may write (no read-only mode): only an agent with MCP on takes one.
+            || !agent.accepts_delegation
+            || !self.env.project_allowed(&agent.agent_id, &project.name)
         {
             return Err("delegation.denied");
         }
@@ -674,29 +669,25 @@ impl Orchestrator {
                 continue;
             }
             let id = rec.task_id.clone();
-            if rec.mode == Mode::Read {
-                self.advance(rec, None).await;
-            } else {
-                match self.locks.poll(&TaskId::new(&id), now) {
-                    Ok(Some(fence)) => {
-                        self.note_held(&rec);
-                        self.advance(rec, Some(fence)).await;
-                    }
-                    Ok(None) => {}
-                    Err(LockError::Timeout) => {
-                        let _ = self
-                            .commit(
-                                &rec,
-                                TaskState::Failed,
-                                &Actor::Orchestrator,
-                                Reason::LockTimeout,
-                                "lock_timeout",
-                            )
-                            .await;
-                    }
-                    // Not in the table (its wait was lost): ask again.
-                    Err(_) => self.lock_and_go(rec, now).await,
+            match self.locks.poll(&TaskId::new(&id), now) {
+                Ok(Some(fence)) => {
+                    self.note_held(&rec);
+                    self.advance(rec, fence).await;
                 }
+                Ok(None) => {}
+                Err(LockError::Timeout) => {
+                    let _ = self
+                        .commit(
+                            &rec,
+                            TaskState::Failed,
+                            &Actor::Orchestrator,
+                            Reason::LockTimeout,
+                            "lock_timeout",
+                        )
+                        .await;
+                }
+                // Not in the table (its wait was lost): ask again.
+                Err(_) => self.lock_and_go(rec, now).await,
             }
             self.unclaim(&id);
         }
@@ -1031,7 +1022,7 @@ impl Orchestrator {
     ) -> Result<(), OrchError> {
         self.own_run_proof(run, task_id, completion_code)?;
         let rec = self.task(task_id).await?.ok_or(OrchError::UnknownTask)?;
-        if !self.feature_on(feature_of(rec.origin, rec.mode)) {
+        if !self.feature_on(feature_of(rec.origin)) {
             return Err(OrchError::FeatureDisabled);
         }
         let next = self
@@ -1061,7 +1052,7 @@ impl Orchestrator {
     ) -> Result<(), OrchError> {
         self.own_run_proof(run, task_id, completion_code)?;
         let rec = self.task(task_id).await?.ok_or(OrchError::UnknownTask)?;
-        if !self.feature_on(feature_of(rec.origin, rec.mode)) {
+        if !self.feature_on(feature_of(rec.origin)) {
             return Err(OrchError::FeatureDisabled);
         }
         if rec.origin != Origin::Schedule {
@@ -1096,7 +1087,7 @@ impl Orchestrator {
     ) -> Result<(), OrchError> {
         self.own_run_proof(run, task_id, completion_code)?;
         let rec = self.task(task_id).await?.ok_or(OrchError::UnknownTask)?;
-        if !self.feature_on(feature_of(rec.origin, rec.mode)) {
+        if !self.feature_on(feature_of(rec.origin)) {
             return Err(OrchError::FeatureDisabled);
         }
         if condition_met {

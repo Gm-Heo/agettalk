@@ -154,7 +154,8 @@ fn not_choices<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Erro
 
 /// An agent's MCP permission (`bridge_rooms::exec_profile::McpAccess`). **Content:** inside the
 /// digest. Stored only when on: off is the field left out, so `on` is always `true` in a
-/// well-formed record (one form), and `rw` is read-write on top of it.
+/// well-formed record (one form). `rw` has no effect since 2026-12-10 (the read-only mode is
+/// gone): the Bridge writes `true`, and a stored `false` still reads with its digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpAccessRecord {

@@ -124,6 +124,16 @@ fn app_lock_enabled_in_every_reached_state() {
     vm.on_link(Link::VersionMismatch(mismatch), t0);
     check(&mut vm, t0, ConnState::VersionMismatch, None, &mut reached);
 
+    // After the owner's own stop: ending (no exit seen yet, also past the grace), then off.
+    let mut vm = connected(&Spec::default());
+    assert!(vm.shutdown(t0).is_some());
+    vm.on_link(Link::NotConnected, t0);
+    check(&mut vm, t0, ConnState::Stopping, None, &mut reached);
+    let late = t0 + crate::app::STOP_EXIT_GRACE + secs(1);
+    check(&mut vm, late, ConnState::Stopping, None, &mut reached);
+    vm.on_bridge_exited(inst(1));
+    check(&mut vm, late, ConnState::Stopped, None, &mut reached);
+
     for conn in ConnState::ALL {
         assert!(reached.contains(&conn), "{conn:?} not reached");
     }

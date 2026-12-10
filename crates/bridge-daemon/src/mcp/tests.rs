@@ -127,6 +127,9 @@ impl ToolBackend for TestBackend {
     fn request_approval(&self, c: Arc<Binding>, _: RequestApprovalArgs) -> ToolFuture<'_> {
         self.run("request_approval", c)
     }
+    fn get_approval_result(&self, c: Arc<Binding>, _: ApprovalResultArgs) -> ToolFuture<'_> {
+        self.run("get_approval_result", c)
+    }
 }
 
 struct Fx {
@@ -265,7 +268,7 @@ fn valid_args(t: Tool) -> Value {
         Tool::SendMessage => json!({"text":"hi"}),
         Tool::GetMessages => json!({"limit":10}),
         Tool::DelegateTask => {
-            json!({"target":"b","project":"p","instruction":"do it","mode":"ro","idempotencyKey":"k1"})
+            json!({"target":"b","project":"p","instruction":"do it","mode":"rw","idempotencyKey":"k1"})
         }
         Tool::AskAgent => {
             json!({"target":"b","project":"p","instruction":"why?","idempotencyKey":"k2"})
@@ -276,6 +279,7 @@ fn valid_args(t: Tool) -> Value {
             json!({"instruction":"run tests","recurrence":{"kind":"daily","at":"03:00"}})
         }
         Tool::RequestApproval => json!({"title":"t","detail":"d"}),
+        Tool::GetApprovalResult => json!({"cardId":"cfm-1"}),
     }
 }
 
@@ -974,10 +978,15 @@ async fn sec_mcp_07_tools_list_follows_flags() {
     fx.flags.set(feature::MCP_READ, false);
     assert_eq!(
         tool_names(&rpc(&fx, t.expose(), list.clone()).await),
-        ["send_message", "schedule_task", "request_approval"]
+        [
+            "send_message",
+            "schedule_task",
+            "request_approval",
+            "get_approval_result"
+        ]
     );
     fx.flags.set(feature::MCP_READ, true);
-    fx.flags.set(feature::DELEGATION_READ, false);
+    fx.flags.set(feature::DELEGATION, false);
     assert_eq!(
         tool_names(&rpc(&fx, t.expose(), list.clone()).await),
         [
@@ -986,9 +995,21 @@ async fn sec_mcp_07_tools_list_follows_flags() {
             "send_message",
             "get_messages",
             "schedule_task",
-            "request_approval"
+            "request_approval",
+            "get_approval_result"
         ]
     );
+    fx.flags.set(feature::DELEGATION, true);
+    // The confirm switch off: both card tools go together.
+    fx.flags.set(feature::MCP_APPROVAL_REQUEST, false);
+    let names = tool_names(&rpc(&fx, t.expose(), list.clone()).await);
+    assert!(
+        !names
+            .iter()
+            .any(|n| n == "request_approval" || n == "get_approval_result")
+    );
+    fx.flags.set(feature::MCP_APPROVAL_REQUEST, true);
+    fx.flags.set(feature::DELEGATION, false);
 
     // A switched-off tool is not callable, with the same error as one that does not exist.
     let hidden = rpc(
@@ -1000,7 +1021,7 @@ async fn sec_mcp_07_tools_list_follows_flags() {
     let unknown = rpc(&fx, t.expose(), call("shell", json!({"cmd":"rm -rf /"}))).await;
     assert_eq!(hidden["error"], unknown["error"]);
     assert_eq!(hidden["error"]["message"], "tool not available");
-    fx.flags.set(feature::DELEGATION_READ, true);
+    fx.flags.set(feature::DELEGATION, true);
 
     // The token's allowed set narrows it further.
     let mut nb = binding("n", "s");
@@ -1018,24 +1039,24 @@ async fn sec_mcp_07_tools_list_follows_flags() {
     .await;
     assert_eq!(v["error"]["message"], "tool not available");
 
-    // rw delegation needs its own switch.
-    fx.flags.set(feature::DELEGATION_WRITE, false);
-    let mut rw = valid_args(Tool::DelegateTask);
-    rw["mode"] = json!("rw");
-    let v = rpc(&fx, t.expose(), call("delegate_task", rw)).await;
-    assert_eq!(v["result"]["isError"], true);
+    // One delegation switch (no read-only mode since 2026-12-10): `delegate_task` works with
+    // `mode` left out or a legacy `ro` as well.
+    let mut legacy = valid_args(Tool::DelegateTask);
+    legacy["mode"] = json!("ro");
+    let mut no_mode = valid_args(Tool::DelegateTask);
+    no_mode.as_object_mut().unwrap().remove("mode");
+    for args in [valid_args(Tool::DelegateTask), legacy, no_mode] {
+        let v = rpc(&fx, t.expose(), call("delegate_task", args)).await;
+        assert_eq!(v["result"]["isError"], false);
+    }
     assert_eq!(
-        v["result"]["structuredContent"]["error"],
-        "feature.disabled"
+        fx.backend.calls(),
+        [
+            ("delegate_task", "a".to_owned()),
+            ("delegate_task", "a".to_owned()),
+            ("delegate_task", "a".to_owned())
+        ]
     );
-    let v = rpc(
-        &fx,
-        t.expose(),
-        call("delegate_task", valid_args(Tool::DelegateTask)),
-    )
-    .await;
-    assert_eq!(v["result"]["isError"], false);
-    assert_eq!(fx.backend.calls(), [("delegate_task", "a".to_owned())]);
 }
 
 #[tokio::test]

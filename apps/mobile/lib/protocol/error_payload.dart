@@ -123,6 +123,8 @@ abstract final class ErrorCodes {
     'schedule.unsigned',
     'schedule.unknown',
     'schedule.conflict',
+    // 에이전트 확인 카드(§13.7): 모르는 카드(Bridge 재시작 뒤 등).
+    'confirm.unknown',
   };
 
   /// `error` payload 로 받을 수 있는 모든 코드.

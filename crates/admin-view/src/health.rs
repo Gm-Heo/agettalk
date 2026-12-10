@@ -88,6 +88,11 @@ pub enum Warning {
     SavingStopped,
     ProtectionBehind,
     ShutdownFailed,
+    /// Not from a state: the owner's stop closed the session at least
+    /// [`STOP_EXIT_GRACE`](crate::app::STOP_EXIT_GRACE) ago, and nothing shows that the
+    /// process has ended ([`ConnState::Stopping`](crate::actions::ConnState::Stopping)). Only
+    /// [`AppVm::warnings`](crate::app::AppVm::warnings) adds it.
+    StopNotFinished,
 }
 
 /// Every warning for the newest state, its freshness and the admin channel. A stale state still

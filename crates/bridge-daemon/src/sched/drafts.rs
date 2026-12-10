@@ -6,8 +6,9 @@
 //! 2. the caller's agent is an active participant (`agent.not_invited`): the target is the caller
 //!    itself, from the token's binding — the arguments carry no agent and no project;
 //! 3. the binding's project resolves below the root now (`ai.project_unknown`) and the agent may
-//!    work there in the asked mode; `rw` only for an `rw` binding and an `rw` profile
-//!    (`perm.denied`, never widened);
+//!    work there and takes tasks (MCP on; `perm.denied`). Every schedule may write its project:
+//!    there is no read-only mode since 2026-12-10, the `mode` argument is ignored and `rw` is
+//!    stored;
 //! 4. the instruction: not blank, at most 4 KiB, no NUL (`proto.invalid` / `proto.too_large`);
 //! 5. the recurrence, never guessed: a wall-clock rule without a time zone is
 //!    `schedule.needs_confirmation`; an unknown zone, an impossible date, a time in the past, a
@@ -21,7 +22,6 @@
 
 use bridge_rooms::challenge::sha256;
 use bridge_rooms::schedule::{self, MAX_INTERVAL_SEC, MIN_INTERVAL_SEC};
-use bridge_rooms::tasks::Mode;
 use bridge_storage::orchestration::{
     DRAFT_TTL_MS, Missed, ModeRecord, OnPrompt, Overlap, ScheduleIntent, ScheduleRecord,
     ScheduleState, id_ok, tz_ok,
@@ -31,7 +31,6 @@ use super::model::{self, CardCtx};
 use super::ports::PortError;
 use super::{KIND_CARD, KIND_CARD_UPDATE, SchedError, Scheduler};
 use crate::mcp::Binding;
-use crate::mcp::Mode as BindingMode;
 use crate::mcp::tools::{
     Recurrence as ArgRecurrence, RecurrenceKind, ScheduleTaskArgs, Weekday as ArgWeekday,
 };
@@ -157,19 +156,7 @@ impl Scheduler {
             .env
             .project(&caller.project_id)
             .ok_or(SchedError::ProjectUnknown)?;
-        let mode = match args.mode.unwrap_or(BindingMode::Ro) {
-            BindingMode::Ro => Mode::Read,
-            BindingMode::Rw => Mode::ReadWrite,
-        };
-        if mode == Mode::ReadWrite
-            && (caller.mode != BindingMode::Rw || agent.max_mode != Mode::ReadWrite)
-        {
-            return Err(SchedError::Denied);
-        }
-        if !self
-            .env
-            .project_allowed(&agent.agent_id, &project.name, mode)
-        {
+        if !agent.accepts_delegation || !self.env.project_allowed(&agent.agent_id, &project.name) {
             return Err(SchedError::Denied);
         }
         // 4.
@@ -207,10 +194,7 @@ impl Scheduler {
             missed: Missed::Skip,
             on_prompt: OnPrompt::Wait,
             monitor: None,
-            mode: match mode {
-                Mode::Read => ModeRecord::Ro,
-                Mode::ReadWrite => ModeRecord::Rw,
-            },
+            mode: ModeRecord::Rw,
             state: ScheduleState::Draft,
             approved_digest: None,
             approved_by: None,

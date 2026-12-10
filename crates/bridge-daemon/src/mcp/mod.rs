@@ -1,8 +1,8 @@
 //! Local MCP server for AI CLI runs (design `ai-talk-orchestration.md` §7-§8, PROTOCOL §13.4,
 //! SEC-MCP-01..08). Transport and auth (P3e1); the tool backend over the orchestrator
 //! ([`backend`]), the feature gate ([`gate`]) and the listener's life ([`runtime`], wired in
-//! `rooms::live::ai_rooms::group::orch_wire`) are P3e2. Inert while `mcp_server` is off (every
-//! build gate is off in this build).
+//! `rooms::live::ai_rooms::group::orch_wire`) are P3e2. Inert while `mcp_server` is off (the
+//! owner's switch, default off; the build gate is on since 2026-12-10).
 //!
 //! * Its own listener on `127.0.0.1:<port>` only, its own router ([`http::router`]); it shares
 //!   nothing with the service or pairing listeners. No fallback port: if the port can't be bound,
@@ -43,7 +43,7 @@ use crate::netpolicy::canonical;
 use crate::pairing_http::LockProbe;
 use crate::server::PeerIp;
 
-pub use auth::{AuthFailClass, Binding, IssueError, Mode, Token, TokenRegistry};
+pub use auth::{AuthFailClass, Binding, IssueError, Token, TokenRegistry};
 pub use tools::{DisabledBackend, FeatureGate, Tool, ToolBackend, ToolOutcome};
 
 /// Body bytes at most (PROTOCOL §13.4).

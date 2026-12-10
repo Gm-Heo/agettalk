@@ -214,11 +214,11 @@ String enrollmentCode({
 /// 새 challenge 종류(`delegation.approve`·`schedule.approve`·`agent.confirm`)의 서명 게이트.
 ///
 /// Rust `ChallengeKind::build_gate` 와 같은 뜻. 교차 언어 벡터는
-/// `docs/security/approve-v1-vectors.json` 의 `gatedVectors` 에 있고 Rust·Dart 빌더와 서명 입력은
-/// 그 값과 같지만, 네이티브 서명기(Kotlin·Swift `KINDS`)는 아직 이 종류를 모른다. 그래서 휴대폰은
-/// 디코드·표시·대조는 하지만 **서명하지 않는다**(컨트롤러가 `approval.kind_gated` 로 멈춘다).
-/// 켜려면: 네이티브 `KINDS`·필드 규칙 추가 → Kotlin·Swift 의 꺼 둔 벡터 시험 켜기 → 벡터를
-/// `vectors` 로 옮기기 → 여기 [enabled] 에 넣기(Rust 게이트와 함께, 한 번에).
+/// `docs/security/approve-v1-vectors.json` 의 `gatedVectors` 에 있고 Rust·Dart 빌더와 서명 입력,
+/// 네이티브 서명기(Kotlin·Swift `KINDS`)가 그 값과 같다. 2026-12-10 소유자 결정으로 Rust 빌드
+/// 게이트와 함께 셋 모두 [enabled] 에 넣었다(실제 CLI로 시험하기 위해서; SEC-OPEN-05 등은 아직
+/// 결정 필요). 끄려면 [enabled] 에서 빼면 된다: 컨트롤러가 대조까지만 하고 `approval.kind_gated` 로
+/// 멈춘다.
 abstract final class ApproveV1Gates {
   static const Set<ChallengeKind> gated = {
     ChallengeKind.delegationApprove,
@@ -226,8 +226,12 @@ abstract final class ApproveV1Gates {
     ChallengeKind.agentConfirm,
   };
 
-  /// 벡터와 네이티브 지원이 갖춰져 켠 게이트 종류. 지금은 없다.
-  static const Set<ChallengeKind> enabled = {};
+  /// 켠 게이트 종류(2026-12-10 소유자 결정: 셋 모두).
+  static const Set<ChallengeKind> enabled = {
+    ChallengeKind.delegationApprove,
+    ChallengeKind.scheduleApprove,
+    ChallengeKind.agentConfirm,
+  };
 
   static bool signable(ChallengeKind k) => !gated.contains(k) || enabled.contains(k);
 }
@@ -391,7 +395,7 @@ class ScheduleSigningSpec {
   final String agent;
   final String project;
 
-  /// `ro` / `rw`.
+  /// 늘 `rw` (읽기 전용 모드는 없다, 2026-12-10). 서버가 보낸 값 그대로 문구에 넣는다.
   final String mode;
 
   /// `<intentJson> tz=<tz> def=<64hex>` (서버가 만든 문자열 그대로).

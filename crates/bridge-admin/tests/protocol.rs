@@ -9725,7 +9725,6 @@ fn the_mcp_wire_names_are_the_daemon_names() {
             "mcp_read",
             "mcp_post",
             "delegation_read",
-            "delegation_write",
             "mcp_schedule_draft",
             "scheduler",
             "scheduler_monitor",
@@ -9884,7 +9883,7 @@ fn what_each_refusal_of_an_mcp_command_means() {
 // `scheduleList`, `schedulePause`, `scheduleResume`, `scheduleDelete` and their results. Each is
 // checked against exact text, and every strict object of every document refuses every mutation.
 
-const SCHED_LIST: &str = r#"{"schedules":[{"scheduleId":"sch-0123456789abcdef0123456789abcdef","profileId":"exec-0123456789abcdef0123456789abcdef","agentName":"Codex","handle":"codex","project":"app","mode":"ro","ruleText":"매일 03:00 (Asia/Seoul)","tz":"Asia/Seoul","nextRun":"2025-01-02(목) 03:00 Asia/Seoul","state":"active","reason":null,"firedCount":2,"lastRun":{"state":"done","dueAt":1735754400,"reason":"succeeded"}},{"scheduleId":"sch-0123456789abcdef0123456789abcdef-t0badc0de","profileId":"exec-0123456789abcdef0123456789abcdef","agentName":"Codex","handle":null,"project":"app","mode":"rw","ruleText":"매주 월 09:00 (Asia/Seoul)","tz":"Asia/Seoul","nextRun":null,"state":"needs_reapproval","reason":"profile_changed","firedCount":0,"lastRun":null}],"schedulerOn":false,"omitted":1}"#;
+const SCHED_LIST: &str = r#"{"schedules":[{"scheduleId":"sch-0123456789abcdef0123456789abcdef","profileId":"exec-0123456789abcdef0123456789abcdef","agentName":"Codex","handle":"codex","project":"app","ruleText":"매일 03:00 (Asia/Seoul)","tz":"Asia/Seoul","nextRun":"2025-01-02(목) 03:00 Asia/Seoul","state":"active","reason":null,"firedCount":2,"lastRun":{"state":"done","dueAt":1735754400,"reason":"succeeded"}},{"scheduleId":"sch-0123456789abcdef0123456789abcdef-t0badc0de","profileId":"exec-0123456789abcdef0123456789abcdef","agentName":"Codex","handle":null,"project":"app","ruleText":"매주 월 09:00 (Asia/Seoul)","tz":"Asia/Seoul","nextRun":null,"state":"needs_reapproval","reason":"profile_changed","firedCount":0,"lastRun":null}],"schedulerOn":false,"omitted":1}"#;
 const SCHED_REF: &str = r#"{"scheduleId":"sch-0123456789abcdef0123456789abcdef"}"#;
 const SCHED_CHANGED: &str =
     r#"{"scheduleId":"sch-0123456789abcdef0123456789abcdef","state":"paused"}"#;
@@ -9968,10 +9967,6 @@ fn schedule_admin_values_are_checked() {
         (SCHED_CHANGED.replace("paused", "sleeping"), "state"),
         (SCHED_REFUSED.replace("needsReapproval", "other"), "reason"),
         (
-            SCHED_LIST.replace(r#""mode":"ro""#, r#""mode":"rx""#),
-            "mode",
-        ),
-        (
             SCHED_LIST.replace(r#""state":"done""#, r#""state":"ok""#),
             "run state",
         ),
@@ -9984,7 +9979,7 @@ fn schedule_admin_values_are_checked() {
         );
     }
     // More than the maximum is refused.
-    let one = r#"{"scheduleId":"sch-1","profileId":"exec-0123456789abcdef0123456789abcdef","agentName":"A","handle":null,"project":"p","mode":"ro","ruleText":"r","tz":"UTC","nextRun":null,"state":"paused","reason":null,"firedCount":0,"lastRun":null}"#;
+    let one = r#"{"scheduleId":"sch-1","profileId":"exec-0123456789abcdef0123456789abcdef","agentName":"A","handle":null,"project":"p","ruleText":"r","tz":"UTC","nextRun":null,"state":"paused","reason":null,"firedCount":0,"lastRun":null}"#;
     let many = vec![one; SCHEDULES_MAX + 1].join(",");
     let doc = format!(r#"{{"schedules":[{many}],"schedulerOn":true,"omitted":0}}"#);
     assert!(serde_json::from_str::<ScheduleListView>(&doc).is_err());

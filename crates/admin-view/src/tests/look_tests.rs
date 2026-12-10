@@ -169,6 +169,70 @@ fn with_motion_off_the_dots_never_move() {
 }
 
 #[test]
+fn the_idle_wave_moves_the_dots_gently_over_time_with_motion_on() {
+    let mut g = Grain::new(600.0, 110.0, GrainShape::Hills, 7);
+    let home: Vec<_> = g.points().collect();
+    let mut prev = dots(&g);
+    for i in 1..=10 {
+        let t = 1_000.0 + f64::from(i) * 0.5;
+        assert!(g.wave(t, true), "the wave asked for no frame");
+        assert!(g.is_waving());
+        let now = dots(&g);
+        assert_ne!(now, prev, "t {t}: the wave moved no dot");
+        prev = now;
+        // A gentle ripple: never more than the wave's height from home.
+        for (h, d) in home.iter().zip(g.points()) {
+            assert!(
+                (d.x - h.x).hypot(d.y - h.y) <= grain::WAVE_MAX + 0.01,
+                "a dot moved too far"
+            );
+        }
+    }
+    // Deterministic: the same time draws the same dots.
+    let mut h = Grain::new(600.0, 110.0, GrainShape::Hills, 7);
+    h.wave(1_005.0, true);
+    assert_eq!(dots(&g), dots(&h));
+    // Not a push: no frames of the push physics, nothing counted as moved.
+    assert_eq!(g.max_moved(), 0.0);
+    assert!(!g.step(FRAME, None, true));
+    // A push still works on top of the wave.
+    let target = g.points().next().expect("dots");
+    let push = Push {
+        x: target.x,
+        y: target.y,
+        strength: 1.0,
+    };
+    for _ in 0..10 {
+        g.step(FRAME, Some(push), true);
+    }
+    assert!(g.max_moved() > 0.5);
+}
+
+#[test]
+fn with_motion_off_there_is_no_wave() {
+    let mut g = Grain::new(600.0, 110.0, GrainShape::Wave, 3);
+    let home = dots(&g);
+    for i in 0..10 {
+        assert!(!g.wave(f64::from(i) * 0.25, false), "motion off asked for a frame");
+        assert!(!g.step(FRAME, None, false));
+        assert_eq!(dots(&g), home);
+    }
+    // Turned off mid-wave: back on the ridge at once, by either call.
+    assert!(g.wave(3.0, true));
+    assert_ne!(dots(&g), home);
+    assert!(!g.step(FRAME, None, false));
+    assert!(!g.is_waving());
+    assert_eq!(dots(&g), home);
+    assert!(g.wave(4.0, true));
+    assert!(!g.wave(4.1, false));
+    assert_eq!(dots(&g), home);
+    // An empty backdrop or a broken clock asks for nothing.
+    assert!(!Grain::new(0.0, 0.0, GrainShape::Wave, 3).wave(1.0, true));
+    assert!(!g.wave(f64::NAN, true));
+    assert_eq!(dots(&g), home);
+}
+
+#[test]
 fn a_frame_without_time_still_brings_the_dots_home() {
     let mut g = Grain::new(300.0, 80.0, GrainShape::Hills, 1);
     let target = g.points().next().expect("dots");

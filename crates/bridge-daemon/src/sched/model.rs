@@ -226,10 +226,12 @@ pub fn missed_policy(m: Missed) -> MissedPolicy {
     }
 }
 
+/// Every schedule may write (no read-only mode since 2026-12-10). A record stored before with
+/// `ro` reads as `rw`: its definition digest changes, so it needs the owner's approval again
+/// before it fires (`schedule.needs_reapproval`), never a silent widening.
 pub fn mode_of(m: ModeRecord) -> Mode {
     match m {
-        ModeRecord::Ro => Mode::Read,
-        ModeRecord::Rw => Mode::ReadWrite,
+        ModeRecord::Ro | ModeRecord::Rw => Mode::ReadWrite,
     }
 }
 
@@ -495,7 +497,9 @@ pub fn approved_view(rec: &ScheduleRecord) -> ApprovedSchedule {
         agent_id: rec.agent_profile_id.clone(),
         project: rec.project_name.clone(),
         mode: mode_of(rec.mode),
-        active: rec.state == ScheduleState::Active,
+        // A schedule approved as `ro` before 2026-12-10 never fires as a writer without a new
+        // approval: the orchestrator refuses its fire (`schedule.needs_reapproval`).
+        active: rec.state == ScheduleState::Active && rec.mode == ModeRecord::Rw,
         fail_on_prompt: rec.on_prompt == OnPrompt::Fail,
     }
 }

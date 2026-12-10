@@ -14,10 +14,14 @@
 // - 서명(`delegation.approve`·`schedule.approve`)은 이 기기가 보낸 `task.approve`·`schedule.approve`
 //   의 답(같은 clientRequestId)인 challenge 만 받는다. challenge 는 카드와 대조한다(SEC-SCHED-14:
 //   서명 문구를 카드 값으로 다시 만들어 바이트가 같아야 한다). 이 종류들은 **게이트**
-//   ([ApproveV1Gates]): 개발용 가짜 Bridge 가 아니면 대조까지만 하고 서명하지 않는다.
+//   ([ApproveV1Gates], 2026-12-10부터 켬): 게이트가 꺼진 종류는 개발용 가짜 Bridge 가 아니면 대조까지만
+//   하고 서명하지 않는다.
 // - 기능이 없거나(hello) `feature.disabled` 를 받으면 그 부분을 숨긴다. 이벤트의 seq 는 소비한다.
 // - 스케줄 실행의 출력에는 작은 배지를 붙인다(실행 중인 스케줄 작업의 lane 출력, 그 작업의
 //   `message.agent`). 휴대폰이 붙인 표시다.
+// - 에이전트 확인 카드(`confirm.card`·`.update`, §13.7, 영속): 카드마다 하나. 답을 고르면
+//   `confirm.answer` → 그 답의 `agent.confirm` challenge(문구 전체를 카드 값과 고른 답으로 다시 만들어
+//   대조) → 서명. 답은 아무 권한도 주지 않는다. 작업·스케줄 capability 와 따로 보인다(카드가 오면).
 part of 'ai_talk_controller.dart';
 
 /// 작업·스케줄 오류 중 서명 흐름에 쓰는 고정 코드(서버 코드가 아님).
@@ -171,8 +175,76 @@ extension AiTalkOrch on AiTalkController {
             ..at = at,
           older: historical,
         );
+      case TalkConfirmCard():
+        _onConfirmCard(p, seq, at, historical);
+      case TalkConfirmCardUpdate():
+        _onConfirmUpdate(p, crid, seq, historical);
       case TalkScheduleList() || TalkOrchApprovalConsumed():
         break;
+    }
+  }
+
+  // ---- confirm cards (§13.7)
+
+  TalkConfirmCardItem? confirmCardItem(String cardId) {
+    for (final i in _items) {
+      if (i is TalkConfirmCardItem && i.cardId == cardId) return i;
+    }
+    return null;
+  }
+
+  void _onConfirmCard(TalkConfirmCard c, int? seq, DateTime at, bool historical) {
+    if (_locked) {
+      // 잠긴 동안 온 카드(답 전): 잠금 해제 뒤 이 seq 까지 기록을 받아 되살린다.
+      if (seq != null) _noteRestore(seq);
+      return;
+    }
+    if (confirmCardItem(c.cardId) != null) return;
+    final item = TalkConfirmCardItem(c)
+      ..lastSeq = seq
+      ..seq = seq
+      ..at = at;
+    // 기록 페이지는 새것부터 온다: 이 카드의 끝이 먼저 와 있을 수 있다.
+    final known = _confirmOutcomes[c.cardId];
+    if (known != null && (seq == null || known.$2 == null || known.$2! > seq)) {
+      item
+        ..state = known.$1.state
+        ..answer = known.$1.answer
+        ..lastSeq = known.$2 ?? seq;
+    }
+    _insert(item, older: historical);
+  }
+
+  void _onConfirmUpdate(TalkConfirmCardUpdate u, String? crid, int? seq, bool historical) {
+    _confirmOutcomes
+      ..remove(u.cardId)
+      ..[u.cardId] = (u, seq);
+    while (_confirmOutcomes.length > _maxRemembered) {
+      _confirmOutcomes.remove(_confirmOutcomes.keys.first);
+    }
+    final item = _locked ? null : confirmCardItem(u.cardId);
+    if (item == null) return;
+    final last = item.lastSeq;
+    if (seq != null && last != null && seq < last) return;
+    item
+      ..state = u.state
+      ..answer = u.answer
+      ..lastSeq = seq ?? item.lastSeq;
+    if (!historical) {
+      item
+        ..pendingAction = null
+        ..actionError = null;
+    }
+    final f = item.flow;
+    if (f != null && f.stage.inProgress) {
+      if (u.state == TalkConfirmState.answered && f.stage == TalkSignStage.signSent) {
+        f.stage = TalkSignStage.done;
+      } else {
+        f
+          ..stage = TalkSignStage.voided
+          ..error = 'confirm.${u.state.wire}';
+      }
+      _dropFlowPending(item);
     }
   }
 
@@ -574,6 +646,16 @@ extension AiTalkOrch on AiTalkController {
     if (g == null || r.roomId != g || _locked) return;
     final pend = crid == null ? null : _pending[crid];
     final ref = pend?.ref;
+    // 확인 카드의 답(`agent.confirm`, requestId = cardId). 카드의 끝은 `confirm.card.update` 가 알린다.
+    if (pend?.type == MessageTypes.approvalSign && ref is TalkConfirmCardItem) {
+      if (ref.cardId != r.requestId) return;
+      _pending.remove(crid);
+      final f = ref.flow;
+      if (f != null && f.stage == TalkSignStage.signSent && f.challenge?.requestId == r.requestId) {
+        f.stage = TalkSignStage.done;
+      }
+      return;
+    }
     final TalkTaskItem? item;
     if (pend?.type == MessageTypes.approvalSign && ref is TalkTaskItem) {
       if (ref.taskId != r.requestId) return;
@@ -608,8 +690,13 @@ extension AiTalkOrch on AiTalkController {
             ..actionError = code;
         }
         return true;
-      case MessageTypes.taskApprove || MessageTypes.scheduleApprove || MessageTypes.approvalSign:
-        if (disabled) {
+      case MessageTypes.taskApprove ||
+          MessageTypes.scheduleApprove ||
+          MessageTypes.approvalSign ||
+          MessageTypes.confirmAnswer:
+        if (ref is TalkConfirmCardItem) {
+          // 확인 카드: 작업·스케줄 화면은 그대로 둔다(그 기능과 따로 켜고 끈다).
+        } else if (disabled) {
           if (p.type == MessageTypes.scheduleApprove || ref is TalkScheduleCardItem) {
             schedDisabled = true;
           } else {
@@ -625,6 +712,7 @@ extension AiTalkOrch on AiTalkController {
           }
           ref.actionError = code;
         }
+        if (ref is TalkConfirmCardItem) _closeConfirmLocally(ref, p.type, code);
         return true;
       case MessageTypes.scheduleReject ||
           MessageTypes.schedulePause ||
@@ -646,6 +734,23 @@ extension AiTalkOrch on AiTalkController {
         return true;
       default:
         return false;
+    }
+  }
+
+  /// 확인 카드의 답이 거절됐다: Bridge 가 그 카드를 더 이상 받지 않는다는 오류면 카드를 이 기기에서
+  /// 닫는다(버튼을 끈다). Bridge 가 다시 켜지면 저장된 `pending` 카드는 `confirm.unknown` 이 되고
+  /// `confirm.card.update` 는 오지 않을 수 있다. 나중에 온 서버의 `confirm.card.update` 가 이긴다
+  /// (lastSeq 는 그대로 둔다). 이미 끝난 카드는 바꾸지 않는다.
+  /// - `confirm.unknown`: 이 실행의 카드가 아니다 → 취소됨.
+  /// - `approval.expired`: `confirm.answer` 의 답이면 카드가 만료됐다. `approval.sign` 의 답은
+  ///   challenge(30초) 만료일 수도 있으므로 휴대폰 시계로도 카드가 지났을 때만 만료로 본다.
+  void _closeConfirmLocally(TalkConfirmCardItem item, String type, String code) {
+    if (!item.awaitingAnswer) return;
+    if (code == 'confirm.unknown') {
+      item.state = TalkConfirmState.cancelled;
+    } else if (code == SecurityErrorCodes.approvalExpired &&
+        (type == MessageTypes.confirmAnswer || item.expiredAt(_now()))) {
+      item.state = TalkConfirmState.expired;
     }
   }
 
@@ -680,6 +785,7 @@ extension AiTalkOrch on AiTalkController {
     }
     _pending.removeWhere((_, p) => p.ref is TalkSignable);
     _cardOutcomes.clear();
+    _confirmOutcomes.clear();
     _schedules.clear();
     _scheduleSeq.clear();
     scheduleList = null;
@@ -723,6 +829,8 @@ extension AiTalkOrch on AiTalkController {
   /// 진행 중인 서명 흐름.
   bool _awaitsDecision(TalkItem i) => switch (i) {
     final TalkScheduleCardItem c => c.awaitingDecision || (c.flow?.stage.inProgress ?? false),
+    final TalkConfirmCardItem c =>
+      c.answerableAt(_now()) || (c.flow?.stage.inProgress ?? false),
     final TalkTaskItem t =>
       t.last.state == TalkTaskStateKind.pendingApproval ||
           t.last.state.needsOwnerDecision ||
@@ -737,6 +845,7 @@ extension AiTalkOrch on AiTalkController {
     _scheduledTasks.clear();
     _runningScheduled.clear();
     _cardOutcomes.clear();
+    _confirmOutcomes.clear();
     scheduleList = null;
     schedulerOn = null;
     scheduleListLoading = false;
@@ -751,6 +860,7 @@ extension AiTalkOrch on AiTalkController {
           identical(p.ref, item) &&
           (p.type == MessageTypes.taskApprove ||
               p.type == MessageTypes.scheduleApprove ||
+              p.type == MessageTypes.confirmAnswer ||
               p.type == MessageTypes.approvalSign),
     );
   }
@@ -850,6 +960,24 @@ extension AiTalkOrch on AiTalkController {
   void deleteSchedule(String scheduleId) =>
       _scheduleCommand(scheduleId, OrchCommands.scheduleDelete(_requireGroup(), scheduleId));
 
+  /// 확인 카드에 [answer] 로 답한다(`confirm.answer` → `agent.confirm` challenge). 화면은
+  /// [TalkSignFlow] 를 본다. 서명해야 답이 되고, 답은 아무 권한도 주지 않는다.
+  void answerConfirm(TalkConfirmCardItem item, String answer) {
+    _requireUnlocked();
+    if (!supported) throw StateError('the group is not available');
+    if (!item.awaitingAnswer) throw StateError('card is already closed');
+    if (item.expiredAt(_now())) throw StateError('card has expired');
+    if (!item.card.options.contains(answer)) throw ArgumentError.value(answer, 'answer');
+    if (item.flow?.stage.inProgress ?? false) throw StateError('approval in progress');
+    final env = OrchCommands.confirmAnswer(_requireGroup(), item.cardId, answer);
+    _send(env, _TalkPending(MessageTypes.confirmAnswer, item));
+    item
+      ..chosen = answer
+      ..flow = TalkSignFlow(requestCrid: env.clientRequestId!, clock: _clock)
+      ..actionError = null;
+    _changed?.call();
+  }
+
   /// 스케줄 목록(`schedule.list`)을 요청한다. 이미 기다리면 아무것도 안 한다.
   void requestScheduleList() {
     _requireSched();
@@ -865,13 +993,16 @@ extension AiTalkOrch on AiTalkController {
   // ------------------------------------------------------------ 서명
 
   /// `approval.challenge{kind: delegation.approve | schedule.approve | agent.confirm}`. 이 기기가 보낸
-  /// `task.approve`·`schedule.approve` 의 답이고 카드와 맞을 때만 받는다. 그 밖은 서명하지 않는다.
+  /// `task.approve`·`schedule.approve`·`confirm.answer` 의 답이고 카드와 맞을 때만 받는다. 그 밖은
+  /// 서명하지 않는다.
   void handleOrchChallenge(ApprovalChallenge c, String? crid) {
     final p = crid == null ? null : _pending[crid];
     final ref = p?.ref;
     if (p == null ||
         ref is! TalkSignable ||
-        (p.type != MessageTypes.taskApprove && p.type != MessageTypes.scheduleApprove)) {
+        (p.type != MessageTypes.taskApprove &&
+            p.type != MessageTypes.scheduleApprove &&
+            p.type != MessageTypes.confirmAnswer)) {
       lastError = TalkOrchCodes.unsolicited;
       _changed?.call();
       return;
@@ -900,7 +1031,7 @@ extension AiTalkOrch on AiTalkController {
       ..challenge = c
       ..challengeReceivedAt = _clock();
     if (!ApproveV1Gates.signable(c.kind) && !_allowGated) {
-      // 대조까지는 했다(화면은 묶인 값을 보여 줄 수 있다). 교차 언어 벡터가 없어 서명하지 않는다.
+      // 대조까지는 했다(화면은 묶인 값을 보여 줄 수 있다). 게이트가 꺼진 종류라 서명하지 않는다.
       f
         ..stage = TalkSignStage.refused
         ..error = TalkOrchCodes.kindGated;
@@ -928,8 +1059,32 @@ extension AiTalkOrch on AiTalkController {
     return switch (item) {
       final TalkTaskItem t => _matchesTask(c, t),
       final TalkScheduleCardItem k => _matchesCard(c, k),
+      final TalkConfirmCardItem k => _matchesConfirm(c, k),
       _ => false,
     };
+  }
+
+  /// 확인 답 challenge ↔ 확인 카드: 서명 문구 **전체**를 카드 값(handle, 제목+줄바꿈+설명, 답 목록)과
+  /// 이 기기가 고른 답으로 다시 만들어 바이트가 같아야 한다(다른 답의 challenge 는 받지 않는다).
+  /// 세션·세대(묻는 실행의 것)는 카드에 없어 대조하지 못한다(시트가 그대로 보여 준다).
+  bool _matchesConfirm(ApprovalChallenge c, TalkConfirmCardItem item) {
+    final card = item.card;
+    final chosen = item.chosen;
+    if (c.kind != ChallengeKind.agentConfirm ||
+        !item.answerableAt(_now()) ||
+        chosen == null ||
+        c.requestId != card.cardId ||
+        c.cwd != '${OrchChallengeLimits.cwdPrefix}${card.project}') {
+      return false;
+    }
+    final text = agentConfirmText(
+      askerHandle: card.handle,
+      question: card.question,
+      allowed: card.options,
+      chosen: chosen,
+    );
+    if (text == null || text != c.text) return false;
+    return _matchesAgent(c, participant(card.agentId), card.handle);
   }
 
   /// 대상 에이전트(참가자 줄)가 challenge 의 대상·프로필과 같다. 참가자·이름을 모르면 **거부**한다

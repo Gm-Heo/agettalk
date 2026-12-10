@@ -15,7 +15,7 @@
 //! The PC never approves: a draft or a `needs_reapproval` schedule becomes active only by the
 //! phone's signed `schedule.approve` (SEC-SCHED-13).
 //!
-//! Code written, not compiled or tested.
+//! Compiled and unit-tested (the mappings, 2026-12-10); not yet tried end to end with real CLIs.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -25,10 +25,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bridge_admin::proto::{
     AgentHandle, AiProjectName, Bounded, Command, CommandResult, ConfigDone, ConfigSave,
     ConfigSaved, DisplayName, ErrorCode, ExecProfileId, OkResult, SCHEDULES_MAX, ScheduleAdminView,
-    ScheduleChanged, ScheduleId, ScheduleLine, ScheduleListView, ScheduleMode, ScheduleRefusal,
+    ScheduleChanged, ScheduleId, ScheduleLine, ScheduleListView, ScheduleRefusal,
     ScheduleRefusedView, ScheduleState as WState,
 };
-use bridge_storage::orchestration::{ModeRecord, ScheduleRecord, ScheduleState};
+use bridge_storage::orchestration::{ScheduleRecord, ScheduleState};
 
 use super::map::{error, internal};
 use crate::bridge::BridgeHandle;
@@ -156,10 +156,6 @@ pub(super) fn admin_view(
             .ok()?,
         handle: handle.and_then(|h| AgentHandle::new(h).ok()),
         project: AiProjectName::new(rec.project_name.clone()).ok()?,
-        mode: match rec.mode {
-            ModeRecord::Ro => ScheduleMode::Ro,
-            ModeRecord::Rw => ScheduleMode::Rw,
-        },
         rule_text,
         tz: line(&rec.tz)?,
         next_run: next_runs.first().and_then(|n| line(n)),

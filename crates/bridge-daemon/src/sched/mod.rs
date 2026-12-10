@@ -1,6 +1,7 @@
 //! The scheduler (P4b) and the schedule lifecycle (P4c): design `ai-talk-orchestration.md` §11,
-//! PROTOCOL §13.3/§13.6, SEC-SCHED-01..17, T81-T86. **Inert in this build**: every entry checks
-//! the `scheduler` feature first ([`bridge_rooms::features::SCHEDULER`] is `false`), so nothing
+//! PROTOCOL §13.3/§13.6, SEC-SCHED-01..17, T81-T86. **Inert while the owner's `scheduler` switch is
+//! off** (its default; the build gate is on since 2026-12-10): every entry checks
+//! the `scheduler` feature first, so nothing
 //! is read, written, fired or published.
 //!
 //! # What it is
@@ -45,9 +46,10 @@
 //! `ChallengeBook` — refused while its build gate is off) activates it ([`Scheduler::approve`]);
 //! `schedule.reject`/`pause`/`resume`/`delete`/`list` are [`lifecycle`].
 //!
-//! # Wiring (P4d, P4e; code written, not compiled)
+//! # Wiring (P4d, P4e; compiled and unit-tested 2026-12-10, not yet tried with real CLIs)
 //! Built by `rooms/live/ai_rooms/group/orch_wire.rs` (`enable_orchestration`) only when the
-//! orchestrator exists, `scheduler` is in effect **at the start** and the store has a history:
+//! orchestrator exists, `scheduler` is in effect (at the start, or later through
+//! `Live::start_orchestration` after the owner's switch) and the store has a history:
 //! sink = the group sequencer, origin = the lane's last owner message, fire = the orchestrator.
 //! MCP reaches it through [`SchedSlotBackend`] (`feature.disabled` while unset). The group's
 //! `schedule.*` commands and the `approval.sign` of a `schedule.approve` challenge are routed in
@@ -82,7 +84,7 @@ pub mod pc;
 pub mod ports;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -289,7 +291,7 @@ pub struct SchedDeps {
 }
 
 impl Scheduler {
-    /// With the build's gates (all off in this build: the scheduler does nothing).
+    /// With the build's gates (build gate and the owner's switches).
     pub fn new(deps: SchedDeps) -> Arc<Self> {
         Self::build(deps, Box::new(BuildGates))
     }

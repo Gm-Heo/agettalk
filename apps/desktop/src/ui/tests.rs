@@ -51,6 +51,21 @@ fn vm_in(state: ConnState, dialog: bool, now: Instant) -> AppVm {
             &mut vm,
             StateKind::Minimal(snapshot(Lifecycle::Running, false).minimal()),
         ),
+        // The owner's own stop, then the session closes: ending until the process is seen to
+        // end.
+        ConnState::Stopping => {
+            with_state(&mut vm, full(Lifecycle::Running, false));
+            assert!(vm.shutdown(now).is_some());
+            vm.on_link(Link::NotConnected, now);
+        }
+        // The same, and then no admin endpoint twice in a row: off.
+        ConnState::Stopped => {
+            with_state(&mut vm, full(Lifecycle::Running, false));
+            assert!(vm.shutdown(now).is_some());
+            vm.on_link(Link::NotConnected, now);
+            vm.on_connect_failed(true);
+            vm.on_connect_failed(true);
+        }
     }
     if dialog && state == ConnState::Connected {
         assert!(vm.open_unlock(now), "no unlock dialog");
@@ -271,7 +286,9 @@ fn the_start_button_only_starts_on_a_click_and_only_when_disconnected() {
         frames.run(&vm, Lang::Korean, false, Vec::new(), now);
         let out = frames.run(&vm, Lang::Korean, false, Vec::new(), now);
         assert!(!out.start_bridge, "{state:?}: pressed by itself");
-        let offered = state == ConnState::DisconnectedOrStale;
+        // Also after the owner's own stop once its process was seen to end: the Bridge is off,
+        // and may be started again. Never while it may still be ending.
+        let offered = matches!(state, ConnState::DisconnectedOrStale | ConnState::Stopped);
         assert_eq!(out.start_button.is_some(), offered, "{state:?}");
         // English: only the safety texts, no start.
         let english = frames.run(&vm, Lang::English, false, Vec::new(), now);

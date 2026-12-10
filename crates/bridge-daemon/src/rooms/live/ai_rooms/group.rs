@@ -1821,6 +1821,11 @@ impl AiLive {
             },
             // PROTOCOL §13.1 (`room.not_implemented` without an orchestrator).
             k if orch_wire::is_task_command(k) => self.task_command(live, device, k, p, crid).await,
+            // PROTOCOL §13.7: the answer to an agent's confirm card (`room.not_implemented`
+            // before the orchestration wiring).
+            k if orch_wire::is_confirm_command(k) => {
+                self.confirm_command(live, device, p, crid).await
+            }
             // PROTOCOL §13.6 (`room.not_implemented` without a scheduler).
             k if orch_wire::is_schedule_command(k) => {
                 self.schedule_command(live, device, k, p, crid).await
@@ -2136,7 +2141,6 @@ impl AiLive {
                 crate::rooms::ai::mcp_cred::LaneMcpScope {
                     agent_id: x.agent_id.clone(),
                     project_id: project.to_owned(),
-                    mode: crate::mcp::Mode::Rw,
                 },
             ),
             None => self.rooms.start_lane(&lane, device, launch),

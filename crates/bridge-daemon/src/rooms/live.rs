@@ -1741,6 +1741,10 @@ impl Live {
                 Some(ai) if ai.owns_schedule_challenge(&a.challenge_id) => {
                     Some(ai.schedule_sign(self, rec, a, crid))
                 }
+                // An `agent.confirm` challenge is the confirm card's (PROTOCOL §13.7).
+                Some(ai) if ai.owns_confirm_challenge(&a.challenge_id) => {
+                    Some(ai.confirm_sign(self, rec, a, crid))
+                }
                 _ => self.approval_sign(device, a, crid),
             },
             RoomCommand::CommandCancel(r) => {

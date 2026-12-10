@@ -19,7 +19,7 @@ use admin_view::app::AppVm;
 use admin_view::config::{ConfigDialog, Expect, Zeroizing};
 use admin_view::text;
 use eframe::egui::text_edit::TextEditState;
-use eframe::egui::{Context, Id, Rect, ScrollArea, TextEdit};
+use eframe::egui::{Context, Id, Rect, RichText, ScrollArea, TextEdit};
 
 use super::{Frame, Probe, UiAction, risky, shell, theme};
 
@@ -79,6 +79,15 @@ pub fn draw(
             });
         for (i, prompt) in dialog.prompts().iter().enumerate() {
             ui.label(prompt.label);
+            // The exact words to type, set apart from the prose, right above the field.
+            if let Expect::Exact(word) = &prompt.expect
+                && !word.is_empty()
+            {
+                ui.horizontal(|ui| {
+                    ui.label(text::CONFIG_TYPE_EXACT_LABEL);
+                    ui.label(RichText::new(word.as_str()).monospace().strong());
+                });
+            }
             let before = dialog.typed(i);
             let mut typed = Zeroizing::new(before.to_owned());
             let width = match prompt.expect {
@@ -89,6 +98,7 @@ pub fn draw(
                 TextEdit::singleline(&mut *typed)
                     .id(field_id(dialog.serial(), i))
                     .password(prompt.expect.secret())
+                    .hint_text(text::CONFIG_TYPE_HINT)
                     .desired_width(width),
             );
             if i == 0 {

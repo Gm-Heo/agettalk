@@ -6,9 +6,14 @@
 //!   lane a tree was delegated from (`delegation.cycle`, SEC-DLG-01/02). A lane running an
 //!   ancestor is refused as well.
 //! * Locks: an ancestor's lock on the target project is `lock.ancestor_holds` at once unless the
-//!   caller hands its own lock over (`handoff`); then the caller goes `waiting_child` when the
-//!   child is dispatched, its fence stops being valid, the child gets a new fence, and the caller
-//!   gets another new fence when the child ends (SEC-DLG-05).
+//!   caller hands its own lock over (`handoff`). A caller that holds the target project's lock
+//!   itself always hands it over (`delegate_task`, `ask_agent` and `request_review` alike; it is
+//!   the only way the child could run there): the caller goes `waiting_child` when the child is
+//!   dispatched, its fence stops being valid, the child gets a new fence, and the caller gets
+//!   another new fence when the child ends (SEC-DLG-05). The chain may go deeper (A → B → C on
+//!   one project): each suspended task gets the lock back as its child ends. An ancestor that
+//!   holds the lock without having handed it down to the caller is still refused at once (it
+//!   may be waiting for this very child: a wait would deadlock).
 //! * Cancel: the owner's cancel cascades to every open descendant (deepest first); a parent run
 //!   may name its **own children** only (`tasks::Actor::ParentRun`), and the named child's open
 //!   descendants then go with it as the system's `cancelled{parent_ended}` (deepest first). A
@@ -19,7 +24,7 @@
 use std::collections::HashMap;
 
 use bridge_rooms::tasks::{
-    self, Actor, DelegationContext, HeldLock, Lane, LockError, Mode, Reason, TaskId, TaskState,
+    self, Actor, DelegationContext, HeldLock, Lane, LockError, Reason, TaskId, TaskState,
 };
 
 use super::principal::RunIdentity;
@@ -35,6 +40,9 @@ pub(crate) struct Place {
     pub(crate) parent_task_id: Option<String>,
     pub(crate) depth: u32,
     pub(crate) tree_started_ms: u64,
+    /// The caller hands its lock on the project to the new task (asked for, or the caller holds
+    /// that project's lock now).
+    pub(crate) handoff: bool,
 }
 
 /// Who cancels.
@@ -95,23 +103,26 @@ impl Orchestrator {
         let ctx = self.delegation_context(run, caller.as_ref(), &tree, target_waiting, now);
         // Refused calls count too: a run cannot probe the limits for free.
         self.note_call(&run.origin_ref(), now);
-        let req = Self::delegation_request(spec, target);
+        // The caller holds the target project's lock itself (it is that project's running
+        // writer): the child can only ever run there with that lock, so it is handed down
+        // whatever the tool (`delegate_task`, `ask_agent`, `request_review`) asked. Otherwise
+        // the child would wait on its own ancestor (`lock.ancestor_holds`).
+        let own = ctx
+            .ancestor_locks
+            .iter()
+            .any(|h| h.holder == ctx.caller_task && h.project == spec.project);
+        let mut req = Self::delegation_request(spec, target);
+        req.handoff = spec.handoff || own;
         tasks::check_delegation(&ctx, &req, &self.limits).map_err(OrchError::Delegation)?;
-        if spec.handoff {
-            let own = ctx.ancestor_locks.iter().any(|h| {
-                h.holder == ctx.caller_task
-                    && h.project == spec.project
-                    && h.mode == Mode::ReadWrite
-            });
-            if spec.mode != Mode::ReadWrite || !own {
-                return Err(OrchError::Lock(LockError::NotHolder));
-            }
+        if spec.handoff && !own {
+            return Err(OrchError::Lock(LockError::NotHolder));
         }
         Ok(Place {
             root_task_id: caller.as_ref().map(|c| c.root_task_id.clone()),
             parent_task_id: caller.as_ref().map(|c| c.task_id.clone()),
             depth: ctx.caller_depth.saturating_add(1),
             tree_started_ms: ctx.tree_started_ms,
+            handoff: req.handoff,
         })
     }
 
@@ -191,10 +202,9 @@ impl Orchestrator {
         let ancestor_locks = lineage
             .iter()
             .filter_map(|t| {
-                st.held.get(t).map(|(p, m)| HeldLock {
+                st.held.get(t).map(|p| HeldLock {
                     project: p.clone(),
                     holder: TaskId::new(t),
-                    mode: *m,
                 })
             })
             .collect();

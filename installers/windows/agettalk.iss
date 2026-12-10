@@ -207,7 +207,7 @@ end;
 { Windows Firewall rule (owner decision 2026-12-07): the app makes one rule named AGETTALK-Bridge
   only when the owner turns network access on (docs/NETWORK.md). The uninstaller removes it: it
   looks for the rule without rights first, and asks for administrator rights (UAC) only when the
-  rule is there, and only for the system's own netsh.exe ({sys}), never for a program of this
+  rule is there, and only for the system's own netsh.exe (system folder), never for a program of this
   user-writable install. A refused prompt leaves the rule; the uninstall goes on. Never at
   install. }
 const
