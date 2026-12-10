@@ -137,8 +137,16 @@ impl DesktopApp {
     fn tray_logic(&mut self, ctx: &egui::Context, now: Instant) {
         use egui::ViewportCommand;
         let inputs = self.tray.as_ref().map(Tray::drain).unwrap_or_default();
-        for input in inputs {
-            match tray::action(input, TrayState::of(&self.model.vm, now)) {
+        let mut actions: Vec<tray::Action> = inputs
+            .into_iter()
+            .map(|input| tray::action(input, TrayState::of(&self.model.vm, now)))
+            .collect();
+        // Another copy of this program was started: it ended and asks this one to show itself.
+        if crate::single_instance::take_show_request() {
+            actions.push(tray::Action::Show { pairing: false });
+        }
+        for action in actions {
+            match action {
                 tray::Action::Show { pairing } => {
                     // The request's own prompt. Only ever entering the pairing screen, never
                     // leaving it: leaving is the shell's to report.
