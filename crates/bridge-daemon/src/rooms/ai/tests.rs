@@ -2461,7 +2461,7 @@ async fn shown_prompt(
     r.clock.advance(SNAPSHOT_EVERY);
     l.term.output(text.as_bytes());
     // The actor has the text (its snapshot) before the clock moves.
-    let marker = text.trim();
+    let marker = text.trim().lines().last().unwrap_or_default().trim();
     next_where(&mut l.rx, |e| matches!(e, AiEvent::ScreenSnapshot { rows, .. } if rows.iter().any(|r| r.text.contains(marker)))).await;
     r.clock.advance(DETECT_SETTLE);
     l.h.poke();
@@ -2844,6 +2844,62 @@ async fn a_raw_cli_gets_the_letter_and_no_enter() {
     assert_ne!(request_id, id);
     assert_eq!(title, "Delete b.txt? [Y/n]");
     assert_eq!(l.term.written().len(), 1);
+}
+
+/// A cursor menu without numbers (Claude Code's folder trust question): the selected item is
+/// Enter alone, the other one its arrow then, in a second write, the Enter, only once the menu
+/// shows its cursor there. A CLI that did not move the cursor gets no Enter.
+#[tokio::test]
+async fn a_cursor_menu_answer_writes_the_arrow_then_a_checked_enter() {
+    const MENU: &str = "Trust?\r\n\u{276f} No, exit\r\n  Yes, I trust this folder\r\n";
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    let (id, options, answers, _) = shown_prompt(&r, &mut l, MENU).await;
+    assert_eq!(options, ["1", "2"]);
+    assert_eq!(answers, [b"\r".to_vec(), b"\x1b[B\r".to_vec()]);
+    l.h.answer("a", &id, "2", |_, _, _| {
+        Ok::<_, ()>(Some(answers[1].clone()))
+    })
+    .unwrap();
+    eventually(|| l.term.written() == [b"\x1b[B".to_vec()]).await;
+    // The CLI moves its cursor to the second item.
+    l.term.output(
+        "\x1b[2A\r\x1b[2K  No, exit\r\n\x1b[2K\u{276f} Yes, I trust this folder\r\n".as_bytes(),
+    );
+    let seen = settle_answer(&r, &mut l, &id, CONFIRM_WINDOW).await;
+    assert!(
+        matches!(
+            seen.last(),
+            Some(AiEvent::InteractionDelivery {
+                state: DeliveryState::Sent,
+                ..
+            })
+        ),
+        "{seen:?}"
+    );
+    assert_eq!(l.term.written(), [b"\x1b[B".to_vec(), b"\r".to_vec()]);
+
+    // The same menu again, and a CLI that ignores the arrow: no Enter.
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    let (id, _, answers, _) = shown_prompt(&r, &mut l, MENU).await;
+    l.h.answer("a", &id, "2", |_, _, _| {
+        Ok::<_, ()>(Some(answers[1].clone()))
+    })
+    .unwrap();
+    eventually(|| l.term.written() == [b"\x1b[B".to_vec()]).await;
+    let seen = settle_answer(&r, &mut l, &id, CONFIRM_WINDOW).await;
+    assert!(
+        matches!(
+            seen.last(),
+            Some(AiEvent::InteractionDelivery {
+                state: DeliveryState::Sent,
+                ..
+            })
+        ),
+        "{seen:?}"
+    );
+    assert_eq!(l.term.written(), [b"\x1b[B".to_vec()], "no Enter");
 }
 
 /// S9 review [1]: between the letter and its Enter the lease is taken over, or the emergency lock

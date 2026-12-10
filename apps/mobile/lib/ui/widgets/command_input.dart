@@ -190,7 +190,10 @@ class _CommandInputState extends State<CommandInput> {
           borderRadius: BorderRadius.circular(Radii.input),
           borderSide: BorderSide(color: c, width: w),
         );
-        return Column(
+        // 입력 묶음(모드 표시·들여쓰기·보내기 버튼)은 "입력창 안"으로 친다: 여기를 눌러도
+        // 키보드가 내려가지 않고, 바깥(메시지 목록 등)을 누를 때만 내려간다.
+        return TextFieldTapRegion(
+          child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -283,6 +286,7 @@ class _CommandInputState extends State<CommandInput> {
                           ? TextInputAction.newline
                           : TextInputAction.send,
                       onSubmitted: direct ? null : _onSubmitted,
+                      onTapOutside: (_) => FocusScope.of(context).unfocus(),
                       // 명령에 비밀이 들어갈 수 있다: 자동 수정·키보드 학습을 끈다.
                       autocorrect: false,
                       enableIMEPersonalizedLearning: false,
@@ -334,6 +338,7 @@ class _CommandInputState extends State<CommandInput> {
               ],
             ),
           ],
+          ),
         );
       },
     );

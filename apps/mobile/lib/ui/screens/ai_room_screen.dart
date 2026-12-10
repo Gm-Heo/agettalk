@@ -919,7 +919,9 @@ class _InputRow extends StatelessWidget {
       builder: (context, value, _) {
         final hasText = secretMode || value.text.trim().isNotEmpty;
         final canSend = !locked && hasText;
-        return Row(
+        // 입력 줄(비밀 토글·보내기 포함)은 "입력창 안": 바깥을 누를 때만 키보드가 내려간다.
+        return TextFieldTapRegion(
+          child: Row(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
             SizedBox(
@@ -949,6 +951,7 @@ class _InputRow extends StatelessWidget {
                         maxLines: null,
                         keyboardType: TextInputType.multiline,
                         textInputAction: TextInputAction.newline,
+                        onTapOutside: (_) => FocusScope.of(context).unfocus(),
                         autocorrect: false,
                         enableIMEPersonalizedLearning: false,
                         smartDashesType: SmartDashesType.disabled,
@@ -987,6 +990,7 @@ class _InputRow extends StatelessWidget {
               ),
             ),
           ],
+          ),
         );
       },
     );
