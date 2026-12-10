@@ -42,6 +42,8 @@ final class MtlsWebSocket {
   private var backpressureTimer: DispatchWorkItem?
   private var pingTimer: DispatchSourceTimer?
   private var awaitingPong = false
+  /// Last `.waiting` error before the TLS handshake got anywhere.
+  private var waitingError: NWError?
 
   init(endpoint: String, pin: SpkiPin, identity: SecIdentity, listener: Listener) throws {
     let target = try Endpoints.service(endpoint)
@@ -68,7 +70,10 @@ final class MtlsWebSocket {
     connection.start(queue: queue)
     queue.asyncAfter(deadline: .now() + PinnedTls.connectTimeout) { [weak self] in
       guard let self, !self.opened else { return }
-      self.fail(ErrorCodes.netTimeout)
+      // Still waiting for a usable path: report why, not just that time ran out.
+      self.fail(
+        self.waitingError.map { PinnedTls.classify($0, server: self.server) }
+          ?? ErrorCodes.netTimeout)
     }
   }
 
@@ -139,6 +144,14 @@ final class MtlsWebSocket {
     switch state {
     case .ready:
       onReady()
+    case .waiting(let error) where !opened && server.verifiedSpki == nil:
+      // Before any TLS progress `.waiting` is not final: Network.framework retries the
+      // connection setup by itself (see `PinnedTls.waitingCode`). Later it keeps the old rule.
+      if let code = PinnedTls.waitingCode(error, connection, server: server) {
+        fail(code)
+      } else {
+        waitingError = error
+      }
     case .waiting(let error), .failed(let error):
       // No automatic retry. A failure after the pin check but before `.ready` is most likely
       // the upgrade being refused, unless TLS itself reported it.

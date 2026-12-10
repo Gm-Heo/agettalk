@@ -270,26 +270,15 @@ pub fn theme_choice(ui: &mut Ui, names: [&str; 3]) {
     });
 }
 
-/// The "움직임" switch, beside the theme choice. Always pressable: the owner's choice wins over
-/// the system. Off only because the system asks for it: says so, and the hover says that a
-/// press turns it on for this app only.
+/// The "움직임" switch, beside the theme choice. On by default; only the owner's press turns it
+/// off (the system setting is ignored).
 pub fn motion_choice(ui: &mut Ui, prefs: &mut MotionPrefs, names: MotionNames) {
     ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
     let on = prefs.allowed();
-    let system_off = prefs.system_off();
-    let label = if system_off {
-        names.system_off
-    } else if on {
-        names.on
-    } else {
-        names.off
-    };
+    let label = if on { names.on } else { names.off };
     let button =
         Button::selectable(on, RichText::new(label).small()).corner_radius(CornerRadius::same(8));
-    let mut r = ui.add(button);
-    if system_off {
-        r = r.on_hover_text(names.system_hint);
-    }
+    let r = ui.add(button);
     if r.clicked() {
         prefs.toggle();
     }
@@ -300,22 +289,16 @@ pub fn motion_choice(ui: &mut Ui, prefs: &mut MotionPrefs, names: MotionNames) {
 pub struct MotionNames {
     pub on: &'static str,
     pub off: &'static str,
-    pub system_off: &'static str,
-    pub system_hint: &'static str,
 }
 
 pub const MOTION_KOREAN: MotionNames = MotionNames {
     on: "움직임 켬",
     off: "움직임 끔",
-    system_off: "움직임 끔(시스템 설정)",
-    system_hint: "누르면 이 앱에서만 켭니다",
 };
 
 pub const MOTION_ENGLISH: MotionNames = MotionNames {
     on: "Motion on",
     off: "Motion off",
-    system_off: "Motion off (system setting)",
-    system_hint: "Press to turn it on in this app only",
 };
 
 // ------------------------------------------------------------------ building blocks

@@ -1,10 +1,9 @@
 //! Motion (`docs/design/ui-style.md`, "인터랙티브 애니메이션"): the durations, and whether
 //! anything may move at all.
 //!
-//! The owner's "움직임" switch (the foot of the window) decides, and it wins over the operating
-//! system. Until the owner has pressed it, motion follows the system: off when the system asks
-//! for less animation (Windows: "애니메이션 효과" off, read once at start), on otherwise. The
-//! owner's choice is kept across runs in a small file of this GUI's own ([`prefs_file`]), never
+//! Motion is on by default (owner decision 2026-12-10): the operating system's "less animation"
+//! setting is ignored, and only the owner's "움직임" switch (the foot of the window) turns it
+//! off. The owner's choice is kept across runs in a small file of this GUI's own ([`prefs_file`]), never
 //! in the Bridge's database. Off, every transition is immediate, egui's own fades included, and
 //! the stippled backdrops stay still.
 //!
@@ -27,8 +26,8 @@ pub const EGUI: f32 = 0.16;
 /// The owner's choice and the system's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MotionPrefs {
-    /// The "움직임" switch: `None` until the owner presses it (follow the system), then the
-    /// owner's choice, whatever the system says.
+    /// The "움직임" switch: `None` until the owner presses it (on), then the owner's choice,
+    /// whatever the system says.
     pub choice: Option<bool>,
     /// The operating system asks for less animation.
     pub os_reduced: bool,
@@ -36,12 +35,8 @@ pub struct MotionPrefs {
 
 impl MotionPrefs {
     pub fn allowed(self) -> bool {
-        self.choice.unwrap_or(!self.os_reduced)
-    }
-
-    /// Off only because the system asks for it (the owner hasn't chosen).
-    pub fn system_off(self) -> bool {
-        self.choice.is_none() && self.os_reduced
+        // Owner decision 2026-12-10: on unless the owner turned it off (the OS setting is ignored).
+        self.choice.unwrap_or(true)
     }
 
     /// The owner's press: the opposite of what is shown, from now on whatever the system says.
@@ -113,7 +108,7 @@ pub fn prefs_file(data_dir: &Path) -> Option<PathBuf> {
 const MOTION_KEY: &str = "motion=";
 
 /// The saved choice, if the file has one (`motion=on` or `motion=off`). Anything else, or no
-/// file: `None`, follow the system. Read once at start, before the window.
+/// file: `None`, motion on. Read once at start, before the window.
 pub fn load_choice(file: &Path) -> Option<bool> {
     parse_choice(&std::fs::read_to_string(file).ok()?)
 }
@@ -156,27 +151,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn motion_follows_the_system_until_the_owner_chooses() {
+    fn motion_is_on_by_default_even_when_the_system_reduces() {
         let mut p = MotionPrefs::default();
-        assert!(p.allowed() && !p.system_off());
+        assert!(p.allowed());
         p.os_reduced = true;
-        assert!(!p.allowed() && p.system_off(), "following the system: still");
+        assert!(p.allowed(), "the system setting is ignored");
     }
 
     #[test]
-    fn motion_the_owners_choice_wins_over_the_system() {
+    fn motion_only_the_owners_choice_turns_it_off() {
         let mut p = MotionPrefs {
             choice: None,
             os_reduced: true,
         };
         p.toggle();
-        assert_eq!(p.choice, Some(true));
-        assert!(p.allowed() && !p.system_off(), "on although the system reduces");
-        p.toggle();
-        assert_eq!(p.choice, Some(false));
-        assert!(!p.allowed() && !p.system_off());
+        assert_eq!(p.choice, Some(false), "from the default (on), a press turns it off");
+        assert!(!p.allowed());
         p.os_reduced = false;
         assert!(!p.allowed(), "off although the system allows");
+        p.toggle();
+        assert_eq!(p.choice, Some(true));
+        p.os_reduced = true;
+        assert!(p.allowed(), "on although the system reduces");
     }
 
     #[test]
@@ -208,7 +204,7 @@ mod tests {
             .join(format!("motion-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let file = prefs_file(&dir.join("AGETTALK")).unwrap();
-        assert_eq!(load_choice(&file), None, "no file: follow the system");
+        assert_eq!(load_choice(&file), None, "no file: no choice (on)");
         save_choice(&file, true).unwrap();
         assert_eq!(load_choice(&file), Some(true));
         save_choice(&file, false).unwrap();

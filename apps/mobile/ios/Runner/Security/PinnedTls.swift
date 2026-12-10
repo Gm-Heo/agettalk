@@ -124,6 +124,35 @@ enum PinnedTls {
     return parameters
   }
 
+  /// What to do with `.waiting(error)` before `.ready`.
+  ///
+  /// `.waiting` is not a final state: Network.framework reports it when the current path cannot
+  /// be used (no route yet, cellular still coming up, refused) and tries again by itself when the
+  /// path changes. On cellular it can arrive within milliseconds of `start()`, before any packet
+  /// was sent, so treating it as fatal fails a connection that would have worked.
+  ///
+  /// Returns a code to fail with now, or nil to keep waiting until [connectTimeout]:
+  /// - a rejected pin or a TLS error: fail now, never reconnect to that server;
+  /// - the system denies this app the network (iPhone Settings: Cellular Data / Wi-Fi / Local
+  ///   Network off for the app): `net.denied` now, waiting cannot fix it;
+  /// - anything else: keep waiting. Only connection setup is retried; no application data has
+  ///   been written before `.ready`, so nothing of ours is sent twice.
+  static func waitingCode(
+    _ error: NWError, _ connection: NWConnection, server: PinnedServerIdentity
+  ) -> String? {
+    let code = classify(error, server: server)
+    if code == ErrorCodes.pinMismatch || code == ErrorCodes.tlsFailure { return code }
+    if let path = connection.currentPath, path.status == .unsatisfied {
+      switch path.unsatisfiedReason {
+      case .cellularDenied, .wifiDenied, .localNetworkDenied:
+        return ErrorCodes.netDenied
+      default:
+        break
+      }
+    }
+    return nil
+  }
+
   /// Fixed error code for a failed attempt. Never includes the error text.
   static func classify(_ error: NWError?, server: PinnedServerIdentity) -> String {
     if server.rejected { return ErrorCodes.pinMismatch }

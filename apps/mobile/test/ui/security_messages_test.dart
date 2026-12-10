@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:agettalk/protocol/pairing_http.dart';
 import 'package:agettalk/security/security_exception.dart';
 import 'package:agettalk/ui/security_messages.dart';
@@ -34,6 +36,23 @@ void main() {
     expect(m, isNot(contains('시간이 끝났습니다')));
     // 만료는 폰이 스스로 알 때만 시간이 끝났다고 말한다.
     expect(_msg(SecurityErrorCodes.pairingExpired), contains('시간이 끝났습니다'));
+  });
+
+  test('net.denied points to the per-app network setting', () {
+    expect(SecurityErrorCodes.native, contains(SecurityErrorCodes.netDenied));
+    final m = _msg(SecurityErrorCodes.netDenied);
+    expect(m, contains('셀룰러 데이터'));
+    expect(m, isNot(equals(_msg(SecurityErrorCodes.netFailure))));
+    expect(
+      File('ios/Runner/Security/SecurityError.swift').readAsStringSync(),
+      contains('"${SecurityErrorCodes.netDenied}"'),
+    );
+    expect(
+      File(
+        'android/app/src/main/kotlin/io/initl/agettalk/security/BridgeSecurityException.kt',
+      ).readAsStringSync(),
+      contains('"${SecurityErrorCodes.netDenied}"'),
+    );
   });
 
   test('a reused token and a full list have clear messages', () {

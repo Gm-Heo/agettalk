@@ -95,6 +95,8 @@ private final class TlsExchange {
   private let request: [UInt8]?
   private let queue = DispatchQueue(label: "io.initl.agettalk.pairing")
   private var received: [UInt8] = []
+  /// Last `.waiting` error before `.ready`; only touched on [queue].
+  private var waitingError: NWError?
 
   init(endpoint: Endpoint, pin: SpkiPin, request: [UInt8]?) {
     self.endpoint = endpoint
@@ -120,8 +122,13 @@ private final class TlsExchange {
       self?.onState(state, connection, finish)
     }
     connection.start(queue: queue)
-    queue.asyncAfter(deadline: .now() + PinnedTls.connectTimeout) {
-      finish(.failure(SecurityError(ErrorCodes.netTimeout)))
+    queue.asyncAfter(deadline: .now() + PinnedTls.connectTimeout) { [weak self] in
+      // Still waiting for a usable path: report why, not just that time ran out.
+      var code = ErrorCodes.netTimeout
+      if let self, let error = self.waitingError {
+        code = PinnedTls.classify(error, server: self.server)
+      }
+      finish(.failure(SecurityError(code)))
     }
     semaphore.wait()
     let response = try outcome.get()
@@ -153,7 +160,15 @@ private final class TlsExchange {
             self.receive(connection, finish)
           }
         })
-    case .waiting(let error), .failed(let error):
+    case .waiting(let error):
+      // Not final: Network.framework retries the connection setup by itself (see
+      // `PinnedTls.waitingCode`). Nothing of ours has been sent before `.ready`.
+      if let code = PinnedTls.waitingCode(error, connection, server: server) {
+        finish(.failure(SecurityError(code)))
+      } else {
+        waitingError = error
+      }
+    case .failed(let error):
       // No automatic retry: report the first failure.
       finish(.failure(SecurityError(PinnedTls.classify(error, server: server))))
     case .cancelled:

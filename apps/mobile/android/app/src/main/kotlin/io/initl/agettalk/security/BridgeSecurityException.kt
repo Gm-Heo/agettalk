@@ -18,6 +18,9 @@ object ErrorCodes {
     const val TLS_FAILURE = "tls.failure"
     const val NET_FAILURE = "net.failure"
     const val NET_TIMEOUT = "net.timeout"
+
+    /** Only iOS sends it (per-app network denied); kept here so the code lists match. */
+    const val NET_DENIED = "net.denied"
     const val HTTP_INVALID = "http.invalid_response"
     const val CERT_INVALID = "cert.invalid"
     const val CERT_KEY_MISMATCH = "cert.key_mismatch"

@@ -20,6 +20,9 @@ abstract final class SecurityErrorCodes {
   static const String tlsFailure = 'tls.failure';
   static const String netFailure = 'net.failure';
   static const String netTimeout = 'net.timeout';
+
+  /// 시스템이 이 앱의 네트워크 사용을 막았다 (iOS 앱별 셀룰러 데이터·Wi-Fi·로컬 네트워크 설정).
+  static const String netDenied = 'net.denied';
   static const String httpInvalid = 'http.invalid_response';
   static const String certInvalid = 'cert.invalid';
   static const String certKeyMismatch = 'cert.key_mismatch';
@@ -82,6 +85,7 @@ abstract final class SecurityErrorCodes {
     tlsFailure,
     netFailure,
     netTimeout,
+    netDenied,
     httpInvalid,
     certInvalid,
     certKeyMismatch,
