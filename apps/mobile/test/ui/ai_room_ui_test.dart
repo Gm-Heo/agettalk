@@ -858,12 +858,15 @@ void main() {
     });
   });
 
-  // G9: "방 만들기"는 SSH·DB 방만 만든다(AI 종류 선택 없음; AI 는 AI Talk 로 들어간다).
+  // G9: "SSH·DB 방 만들기"(메뉴)는 SSH·DB 방만 만든다(AI 종류 선택 없음; AI 는 새 채팅으로 들어간다).
   testWidgets('room list: creating no longer offers an AI room kind', (t) async {
     phone(t);
     final h = AiUi();
     await h.online(t);
     await t.pumpWidget(h.app(RoomListScreen(repo: h.repo)));
+    await t.pump(const Duration(milliseconds: 300));
+    await t.tap(find.byTooltip('메뉴'));
+    await t.pump();
     await t.pump(const Duration(milliseconds: 300));
     await t.tap(find.byKey(const ValueKey('room-create')));
     await t.pump();

@@ -14,11 +14,12 @@
 //! - Only for the home screen, empty lists and connection guides: never behind security texts,
 //!   approvals, confirmation phrases or the emergency lock.
 
-/// The most dots that one backdrop draws (the PC; phones draw fewer).
-pub const MAX_POINTS: usize = 2_500;
+/// The most dots that one backdrop draws (the PC; phones draw fewer). The wave redraws every
+/// dot on every frame, so few and fine.
+pub const MAX_POINTS: usize = 1_500;
 
 /// One dot per this many square logical pixels, before the cap.
-pub const AREA_PER_POINT: f32 = 60.0;
+pub const AREA_PER_POINT: f32 = 240.0;
 
 /// The radius (logical px) around the pointer in which dots are pushed.
 pub const PUSH_RADIUS: f32 = 64.0;

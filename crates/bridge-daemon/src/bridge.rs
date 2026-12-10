@@ -3039,7 +3039,28 @@ impl PreparedBridge {
             startup.mcp_port = Some(mcp_reg_env::stored_or_default_port(&handle.ops.store).await);
         }
         live.enable_orchestration(startup).await;
+        handle.ops.give_default_agents().await;
         Ok(handle)
+    }
+}
+
+impl Ops {
+    /// At start: the CLI profiles whose agent metadata nobody has set get the default handle
+    /// and kind (`ExecBook::default_agent_changes`), so that the phone offers them as agents.
+    /// Each goes through the owner's `execProfileAgentSet` path (digest check, store rules,
+    /// emergency lock, audit `change=agent`). Best effort: a refusal is logged (profile ID and
+    /// reason, never the handle) and tried again at the next start.
+    async fn give_default_agents(self: &Arc<Self>) {
+        for (id, change) in self.rooms.exec_default_agent_changes() {
+            match self.exec_change(change).await {
+                Ok(_) => {
+                    tracing::info!(profile = %id, "an execution profile got its default agent handle and kind");
+                }
+                Err(e) => {
+                    tracing::warn!(profile = %id, error = %e, "an execution profile did not get its default agent handle");
+                }
+            }
+        }
     }
 }
 
