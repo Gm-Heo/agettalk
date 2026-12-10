@@ -80,7 +80,7 @@ class GrainField {
 
   /// 물결 진폭(dp, 세로)·주기(초)·파장(dp).
   static const double waveAmplitude = 4.5;
-  static const double wavePeriod = 8;
+  static const double wavePeriod = 3;
   static const double waveLength = 260;
 
   /// 처음 켜질 때 물결이 갑자기 튀지 않게 이 시간(초) 동안 진폭을 0 에서 키운다.

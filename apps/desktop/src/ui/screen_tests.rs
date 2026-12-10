@@ -1954,17 +1954,16 @@ fn the_home_backdrop_is_never_under_a_dialog() {
     let still = backdrop(&w).expect("a backdrop with motion off");
     assert!(still.is_still() && still.max_moved() == 0.0);
 
-    // The system asks for less animation: still while the owner hasn't chosen, and the
-    // owner's "움직임 켬" wins over the system.
+    // The system asks for less animation: ignored, motion stays on until the owner turns it
+    // off.
     let mut w = Window::new(Screen::Status);
     w.state.shell.motion.os_reduced = true;
     w.settle(&mut model, None, now);
-    assert!(!crate::ui::motion::allowed(&w.ctx), "follows the system");
-    let still = backdrop(&w).expect("a backdrop with the system's motion off");
-    assert!(still.is_still() && still.max_moved() == 0.0);
-    w.state.shell.motion.choice = Some(true);
+    assert!(crate::ui::motion::allowed(&w.ctx), "the system setting is ignored");
+    assert!(backdrop(&w).is_some(), "a backdrop with the system's motion off");
+    w.state.shell.motion.choice = Some(false);
     w.settle(&mut model, None, now);
-    assert!(crate::ui::motion::allowed(&w.ctx), "the owner's choice wins");
+    assert!(!crate::ui::motion::allowed(&w.ctx), "the owner's choice turns it off");
 
     let sent = Sent::default();
     model.act(UiAction::OpenUnlock, t0, &sent);

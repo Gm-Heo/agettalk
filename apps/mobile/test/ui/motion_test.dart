@@ -73,7 +73,7 @@ void main() {
       expect(Motion.grainMaxPoints, 1800);
     });
 
-    testWidgets('allowed: the owner choice wins, otherwise follow the system reduce-motion', (t) async {
+    testWidgets('allowed: on by default, only the owner choice turns it off (system reduce-motion ignored)', (t) async {
       final prefs = MotionPrefs();
       bool? seen;
       Widget probe() => Builder(
@@ -90,14 +90,17 @@ void main() {
       prefs.enabled = true;
       await t.pump();
       expect(seen, isTrue);
-      // 주인이 켰으면 시스템 동작 줄이기보다 앞선다.
+      // 시스템 동작 줄이기는 보지 않는다: 고르지 않았으면(기본) 켜짐.
       await t.pumpWidget(_app(probe(), prefs: prefs, systemReduce: true));
       expect(seen, isTrue);
-      // 고르지 않았으면(기본) 시스템을 따라 정적.
       prefs.enabled = null;
       await t.pump();
+      expect(seen, isTrue);
+      // 주인이 끄면 시스템과 관계없이 꺼짐.
+      prefs.enabled = false;
+      await t.pump();
       expect(seen, isFalse);
-      // 앱 설정 범위 밖(scope 없음)에서는 시스템 설정만 본다.
+      // 앱 설정 범위 밖(scope 없음)에서도 켜짐.
       await t.pumpWidget(MaterialApp(home: probe()));
       expect(seen, isTrue);
     });
@@ -114,19 +117,21 @@ void main() {
       expect(prefs.enabled, isTrue);
     });
 
-    testWidgets('settings sheet under system reduce-motion: labelled, still clickable, turns on', (t) async {
+    testWidgets('settings sheet under system reduce-motion: shows on (system ignored), a tap turns it off', (t) async {
       final prefs = MotionPrefs();
       await t.pumpWidget(_app(const SettingsSheet(), prefs: prefs, systemReduce: true));
-      expect(find.text('움직임 끔(시스템 설정) · 누르면 이 앱에서만 켭니다'), findsOneWidget);
+      expect(t.widget<SwitchListTile>(find.byKey(const ValueKey('motion-switch'))).value, isTrue);
+      expect(find.textContaining('시스템 설정'), findsNothing);
+      await t.tap(find.byKey(const ValueKey('motion-switch')));
+      await t.pump();
+      expect(prefs.enabled, isFalse);
       expect(t.widget<SwitchListTile>(find.byKey(const ValueKey('motion-switch'))).value, isFalse);
       await t.tap(find.byKey(const ValueKey('motion-switch')));
       await t.pump();
       expect(prefs.enabled, isTrue);
-      expect(t.widget<SwitchListTile>(find.byKey(const ValueKey('motion-switch'))).value, isTrue);
-      expect(find.text('움직임 끔(시스템 설정) · 누르면 이 앱에서만 켭니다'), findsNothing);
     });
 
-    test('the owner choice is saved and restored (null = follow the system)', () async {
+    test('the owner choice is saved and restored (null = on)', () async {
       final store = _MemoryStore();
       final prefs = MotionPrefs(store: store);
       prefs.enabled = true;
@@ -146,8 +151,8 @@ void main() {
       final again = MotionPrefs(store: store);
       await again.restore();
       expect(again.effective(systemReduced: true), isTrue);
-      expect(again.systemOff(systemReduced: true), isFalse);
-      expect(MotionPrefs().systemOff(systemReduced: true), isTrue);
+      // 고르지 않았으면 시스템이 줄여도 켜짐.
+      expect(MotionPrefs().effective(systemReduced: true), isTrue);
     });
 
     test('FileMotionStore writes on/off and reads them back', () async {
@@ -206,7 +211,7 @@ void main() {
     test('idle wave is a small travelling wave within its amplitude', () {
       const a = GrainField.waveAmplitude;
       expect(a, inInclusiveRange(3, 6));
-      expect(GrainField.wavePeriod, inInclusiveRange(6, 10));
+      expect(GrainField.wavePeriod, inInclusiveRange(2, 4));
       for (var x = 0.0; x < 400; x += 13) {
         for (var s = 0.0; s < 10; s += 0.7) {
           final w = GrainField.wave(x, s);
@@ -304,8 +309,8 @@ void main() {
       }
     });
 
-    testWidgets('reduce motion (system) never creates a Ticker and stays static', (t) async {
-      await t.pumpWidget(_app(_grain(), systemReduce: true));
+    testWidgets('app "motion" off never creates a Ticker and stays static, even when touched', (t) async {
+      await t.pumpWidget(_app(_grain(), prefs: MotionPrefs(enabled: false)));
       await t.pumpAndSettle();
       final g = await t.startGesture(t.getCenter(find.byType(GrainBackdrop)));
       await _frames(t, 6);
@@ -315,8 +320,8 @@ void main() {
       await g.up();
     });
 
-    testWidgets('app "motion" on overrides the system reduce-motion: the backdrop moves', (t) async {
-      await t.pumpWidget(_app(_grain(), prefs: MotionPrefs(enabled: true), systemReduce: true));
+    testWidgets('system reduce-motion is ignored: with no owner choice the backdrop moves', (t) async {
+      await t.pumpWidget(_app(_grain(), systemReduce: true));
       await _frames(t, 5);
       expect(_grainState(t).debugTickerCreated, isTrue);
       expect(_grainState(t).debugTickerActive, isTrue);
@@ -484,8 +489,9 @@ void main() {
       expect(opacityOf(t), 1);
       await t.pumpWidget(_app(const Appear(child: Text('b')), prefs: MotionPrefs(enabled: false)));
       expect(opacityOf(t), 1);
-      await t.pumpWidget(_app(const Appear(child: Text('c')), systemReduce: true));
-      expect(opacityOf(t), 1);
+      // 시스템 동작 줄이기는 보지 않는다: 새로 등장하면 페이드한다.
+      await t.pumpWidget(_app(const Appear(key: ValueKey('c'), child: Text('c')), systemReduce: true));
+      expect(opacityOf(t), 0);
     });
 
     testWidgets('StatusDot keeps its shape (fill vs ring) and transitions', (t) async {
@@ -501,7 +507,7 @@ void main() {
       expect(t.takeException(), isNull);
     });
 
-    testWidgets('DimHeadline brightens once over 600ms; not for animate:false or reduced motion', (t) async {
+    testWidgets('DimHeadline brightens once over 600ms; not for animate:false or motion off', (t) async {
       Color? brightColor() {
         final tx = t.widget<Text>(find.byType(Text));
         return (tx.textSpan! as TextSpan).children!.cast<TextSpan>().last.style!.color;
@@ -518,8 +524,6 @@ void main() {
       expect(brightColor(), AppPalette.dark.text);
 
       await t.pumpWidget(_app(const DimHeadline('Work from anywhere', highlight: ['anywhere'], animate: false)));
-      expect(brightColor(), AppPalette.dark.text);
-      await t.pumpWidget(_app(h, systemReduce: true));
       expect(brightColor(), AppPalette.dark.text);
       await t.pumpWidget(_app(h, prefs: MotionPrefs(enabled: false)));
       expect(brightColor(), AppPalette.dark.text);
@@ -607,7 +611,7 @@ void main() {
     for (final (label, prefs, reduce) in [
       ('motion on', null, false),
       ('motion off', MotionPrefs(enabled: false), false),
-      ('system reduce', null, true),
+      ('system reduce (ignored, motion on)', null, true),
     ]) {
       testWidgets('no particles, and the approve delay is independent of animation ($label)', (t) async {
         t.view.physicalSize = const Size(1080, 2340);

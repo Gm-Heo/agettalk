@@ -42,7 +42,7 @@ const STILL: f32 = 0.01;
 const MIN_DT: f32 = 1.0 / 240.0;
 
 /// The idle wave: the seconds one crest takes to pass a point, and its length (logical px).
-pub const WAVE_PERIOD: f64 = 8.0;
+pub const WAVE_PERIOD: f64 = 3.0;
 pub const WAVE_LENGTH: f32 = 360.0;
 /// The idle wave's height (logical px): this share of the backdrop's height, within
 /// [`WAVE_MIN`]..[`WAVE_MAX`].
@@ -54,7 +54,7 @@ const WAVE_SWAY: f32 = 0.35;
 /// A second, slower and shorter swell running the other way, as a share of the first: the
 /// surface never repeats exactly.
 const SWELL: f32 = 0.35;
-const SWELL_PERIOD: f64 = 13.0;
+const SWELL_PERIOD: f64 = 5.0;
 const SWELL_LENGTH: f32 = 210.0;
 /// How far each dot's phase is off the wave's (radians): water, not a rigid sheet.
 const PHASE_JITTER: f32 = 0.6;

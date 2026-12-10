@@ -25,6 +25,8 @@ enum ErrorCodes {
   static let tlsFailure = "tls.failure"
   static let netFailure = "net.failure"
   static let netTimeout = "net.timeout"
+  /// The system denies this app the network (per-app Cellular Data, Wi-Fi or Local Network).
+  static let netDenied = "net.denied"
   static let httpInvalid = "http.invalid_response"
   static let certInvalid = "cert.invalid"
   static let certKeyMismatch = "cert.key_mismatch"

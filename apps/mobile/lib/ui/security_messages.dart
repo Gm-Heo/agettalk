@@ -23,7 +23,12 @@ String securityErrorMessage(Object error) {
           '연결을 중단했습니다.',
     SecurityErrorCodes.tlsFailure =>
       '안전한 연결(TLS 1.3)을 맺지 못했습니다. 서버가 자기 신원을 증명하지 못했을 수도 있습니다.',
-    SecurityErrorCodes.netFailure => 'PC에 연결하지 못했습니다. 같은 네트워크에 있는지 확인하세요.',
+    SecurityErrorCodes.netFailure =>
+      'PC에 연결하지 못했습니다. 휴대폰의 네트워크 연결과 PC 주소를 확인하세요. 같은 네트워크에 '
+          '있거나, 외부에서는 공유기 포트 전달이 되어 있어야 합니다.',
+    SecurityErrorCodes.netDenied =>
+      '이 앱의 네트워크 사용이 꺼져 있습니다. 휴대폰 설정 > AGETTALK에서 셀룰러 데이터(또는 '
+          'Wi-Fi·로컬 네트워크)를 허용한 뒤 다시 시도하세요.',
     SecurityErrorCodes.netTimeout => 'PC가 제시간에 응답하지 않았습니다.',
     SecurityErrorCodes.httpInvalid => '서버 응답이 올바르지 않거나 너무 큽니다.',
     SecurityErrorCodes.certKeyMismatch => '발급된 인증서가 이 기기의 키와 맞지 않아 저장하지 않았습니다.',

@@ -2,8 +2,9 @@
 ///
 /// 모든 효과(점 입자 반응, 눌림, 등장, 상태 점, 화면 전환, 제목 밝아짐)는 지속시간·곡선을 여기서
 /// 가져오고, 켜도 되는지는 [MotionPrefs.allowed] 로 묻는다:
-/// - 앱 설정 "움직임"([MotionPrefs.enabled])을 주인이 골랐으면 그 값이 시스템보다 앞선다.
-/// - 고르지 않았으면(null) 시스템의 "동작 줄이기"(`MediaQuery.disableAnimations`)를 따른다.
+/// - 기본은 켜짐이고 시스템의 "동작 줄이기"(`MediaQuery.disableAnimations`)는 보지 않는다
+///   (소유자 결정 2026-12-10).
+/// - 앱 설정 "움직임"([MotionPrefs.enabled])을 주인이 끄면(false) 그때만 꺼진다.
 /// 주인의 선택은 앱을 다시 켜도 남는다([MotionStore]).
 ///
 /// Flutter 자체 효과(머티리얼 잉크 등)는 여전히 시스템 설정을 따른다. 여기의 값은 이 앱의 효과
@@ -84,8 +85,8 @@ abstract final class Motion {
       MotionPrefs.allowed(context) ? d : Duration.zero;
 }
 
-/// 앱 설정의 "움직임". [enabled] 가 null 이면 시스템을 따르고(기본), true/false 면 주인이 고른
-/// 값이 시스템 설정과 관계없이 쓰인다. [store] 가 있으면 주인의 선택을 저장하고 [restore] 로
+/// 앱 설정의 "움직임". [enabled] 가 null 이면 켜짐(기본), true/false 면 주인이 고른 값이 쓰인다.
+/// 시스템 설정은 보지 않는다. [store] 가 있으면 주인의 선택을 저장하고 [restore] 로
 /// 되살린다.
 class MotionPrefs extends ChangeNotifier {
   MotionPrefs({bool? enabled, this.store}) : _enabled = enabled; // ignore: prefer_initializing_formals
@@ -98,7 +99,7 @@ class MotionPrefs extends ChangeNotifier {
 
   bool? _enabled;
 
-  /// 주인의 선택. null 이면 아직 고르지 않음(시스템을 따름).
+  /// 주인의 선택. null 이면 아직 고르지 않음(켜짐).
   bool? get enabled => _enabled;
 
   /// 주인의 선택. 저장소가 있으면 저장한다(실패해도 이번 실행 동안은 그대로 쓴다).
@@ -129,18 +130,15 @@ class MotionPrefs extends ChangeNotifier {
   }
 
   /// 시스템이 [systemReduced] 일 때 실제로 움직이는가.
-  bool effective({required bool systemReduced}) => _enabled ?? !systemReduced;
+  /// 소유자 결정(2026-12-10): 주인이 끄지 않았으면 켜짐(시스템 설정은 보지 않음).
+  bool effective({required bool systemReduced}) => _enabled ?? true;
 
-  /// 주인이 고르지 않았고 시스템이 동작 줄이기를 켜서 꺼져 있는가(설정 화면의 안내용).
-  bool systemOff({required bool systemReduced}) => _enabled == null && systemReduced;
-
-  /// 이 위치에서 움직임 효과를 써도 되는가. 주인의 선택이 시스템보다 앞서고, 고르지 않았거나
-  /// [MotionScope] 가 없으면 시스템 동작 줄이기를 따른다. 설정이 바뀌면 이 값을 읽은 위젯이 다시
-  /// 만들어진다.
+  /// 이 위치에서 움직임 효과를 써도 되는가. 주인이 끄지 않았으면(또는 [MotionScope] 가 없으면)
+  /// 켜짐. 설정이 바뀌면 이 값을 읽은 위젯이 다시 만들어진다.
   static bool allowed(BuildContext context) {
     final scope = context.dependOnInheritedWidgetOfExactType<MotionScope>();
     final choice = scope?.notifier?.enabled;
-    return choice ?? !Motion.reduced(context);
+    return choice ?? true;
   }
 
   /// 앱 설정 값(시스템 설정은 보지 않는다). 설정 화면의 스위치용.
