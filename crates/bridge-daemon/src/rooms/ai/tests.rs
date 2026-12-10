@@ -1169,6 +1169,20 @@ async fn a_profile_change_ends_its_sessions() {
     assert_eq!(r.persist.count(), 1);
 }
 
+/// SEC-PROF-11: a vendor-update approval waits while a session of the profile runs (it would
+/// end it); `profile_running` says so for that profile only, and no longer once it ended.
+#[tokio::test]
+async fn vendor_update_waits_for_a_running_session_of_the_profile() {
+    let r = rig(Readiness::UserConfirm);
+    assert!(!r.rooms.profile_running(PROFILE));
+    let mut l = live(&r, "r", "a").await;
+    assert!(r.rooms.profile_running(PROFILE));
+    assert!(!r.rooms.profile_running("exec-other"));
+    r.rooms.on_profile_changed(PROFILE);
+    next_where(&mut l.rx, phase_is(Phase::Ended)).await;
+    assert!(!r.rooms.profile_running(PROFILE));
+}
+
 #[tokio::test]
 async fn a_revoked_device_loses_its_lease_and_the_process_stays() {
     let r = rig(Readiness::UserConfirm);

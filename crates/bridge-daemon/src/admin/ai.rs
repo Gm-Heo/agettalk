@@ -236,6 +236,8 @@ fn participant_view(
 /// the group is read from the store first.
 fn participants(bridge: &BridgeHandle) -> Task {
     let bridge = bridge.shared();
+    // SEC-PROF-11 on its own task: a CLI that only updated itself shows approved next time.
+    bridge.exec_vendor_sweep();
     Box::pin(async move {
         let invited = match bridge.ai_participant_ids().await {
             Ok(ids) => ids,

@@ -1054,11 +1054,12 @@ fn every_mcp_text_is_plain_and_never_holds_a_token() {
             assert!(!t.contains(word), "{word}: {t}");
         }
     }
-    // The real connection is unverified in this build, and unverified versions never get an
-    // automatic change: both said in the notes.
+    // The real connection is unverified in this build, and an unverified version is changed only
+    // after the owner's review and typed word, with a warning (owner decision 2026-12-10).
     let notes = text::MCP_NOTES.join("\n");
-    assert!(notes.contains("직접 확인한 버전이 아니면"), "{notes}");
-    assert!(notes.contains("자동으로 고치지 않습니다"), "{notes}");
+    assert!(notes.contains("직접 확인하지 않은 버전도"), "{notes}");
+    assert!(notes.contains("확인 안 된 버전"), "{notes}");
+    assert!(notes.contains("혼자서 고치지 않습니다"), "{notes}");
     assert!(
         notes.contains("실제 CLI와의 연결을 확인하지 않았습니다"),
         "{notes}"

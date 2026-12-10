@@ -31,6 +31,7 @@
 //! reach either store (no token, fence or lock; `project` is a name).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bridge_rooms::clock::Clock;
 use bridge_rooms::tasks::{Mode, TaskState};
@@ -99,6 +100,8 @@ pub struct StorageTaskStore {
     history: History,
     records: Arc<dyn OrchRecordSource>,
     clock: Arc<dyn Clock>,
+    /// The closed history was logged once already (see `unavailable`).
+    closed_noted: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for StorageTaskStore {
@@ -109,10 +112,20 @@ impl std::fmt::Debug for StorageTaskStore {
 
 // ------------------------------------------------------------------------------- conversions
 
-fn unavailable(what: &'static str) -> impl FnOnce(HistoryError) -> StoreError {
-    move |e| {
-        tracing::warn!(error = %e, what, "task history request failed");
-        StoreError::Unavailable
+impl StorageTaskStore {
+    /// A failed history request as [`StoreError::Unavailable`], logged. A closed history (the
+    /// Bridge is shutting down) is expected: noted once at debug, never a warning per request.
+    fn unavailable(&self, what: &'static str) -> impl FnOnce(HistoryError) -> StoreError + '_ {
+        move |e| {
+            if matches!(e, HistoryError::Closed) {
+                if !self.closed_noted.swap(true, Ordering::Relaxed) {
+                    tracing::debug!(what, "the task history is closed");
+                }
+            } else {
+                tracing::warn!(error = %e, what, "task history request failed");
+            }
+            StoreError::Unavailable
+        }
     }
 }
 
@@ -299,6 +312,7 @@ impl StorageTaskStore {
             history,
             records,
             clock,
+            closed_noted: Arc::default(),
         }
     }
 
@@ -309,7 +323,7 @@ impl StorageTaskStore {
             .history
             .submit_task_with_outbox(rec, vec![row])
             .await
-            .map_err(unavailable("a task was not submitted"))?;
+            .map_err(self.unavailable("a task was not submitted"))?;
         match outcome {
             SubmitOutcome::Created(_) => Ok(Submitted::Created),
             SubmitOutcome::Existing(other) => Ok(Submitted::Existing(from_stored(other)?)),
@@ -320,7 +334,7 @@ impl StorageTaskStore {
         self.history
             .find_task(origin_ref, key)
             .await
-            .map_err(unavailable("a task could not be looked up"))?
+            .map_err(self.unavailable("a task could not be looked up"))?
             .map(from_stored)
             .transpose()
     }
@@ -329,7 +343,7 @@ impl StorageTaskStore {
         self.history
             .get_task(task_id)
             .await
-            .map_err(unavailable("a task could not be read"))?
+            .map_err(self.unavailable("a task could not be read"))?
             .map(from_stored)
             .transpose()
     }
@@ -339,7 +353,7 @@ impl StorageTaskStore {
             self.history
                 .tasks_of_tree(root_task_id)
                 .await
-                .map_err(unavailable("a task tree could not be read"))?,
+                .map_err(self.unavailable("a task tree could not be read"))?,
         )
     }
 
@@ -348,7 +362,7 @@ impl StorageTaskStore {
             self.history
                 .open_tasks()
                 .await
-                .map_err(unavailable("the open tasks could not be read"))?,
+                .map_err(self.unavailable("the open tasks could not be read"))?,
         )
     }
 
@@ -391,7 +405,7 @@ impl StorageTaskStore {
                     Err(StoreError::Unavailable)
                 }
             },
-            Err(e) => Err(unavailable("a transition was not saved")(e)),
+            Err(e) => Err(self.unavailable("a transition was not saved")(e)),
         }
     }
 
@@ -412,7 +426,7 @@ impl StorageTaskStore {
         self.history
             .start_run(rec)
             .await
-            .map_err(unavailable("a run was not recorded"))?;
+            .map_err(self.unavailable("a run was not recorded"))?;
         Ok(id)
     }
 
@@ -424,7 +438,7 @@ impl StorageTaskStore {
             DeliveryMark::Unknown => self.history.mark_run_delivery_unknown(&key).await,
         };
         r.map(|_| ())
-            .map_err(unavailable("a run's delivery was not recorded"))
+            .map_err(self.unavailable("a run's delivery was not recorded"))
     }
 
     async fn run_ended(&self, run_id: u64, outcome: &str, now_ms: u64) -> Result<(), StoreError> {
@@ -432,7 +446,7 @@ impl StorageTaskStore {
             .end_run(&run_key(run_id), to_ms(now_ms)?, outcome)
             .await
             .map(|_| ())
-            .map_err(unavailable("a run's end was not recorded"))
+            .map_err(self.unavailable("a run's end was not recorded"))
     }
 
     async fn ack(&self, id: u64) -> Result<(), StoreError> {
@@ -441,7 +455,7 @@ impl StorageTaskStore {
             .ack_outbox(id, at)
             .await
             .map(|_| ())
-            .map_err(unavailable("an outbox entry was not acknowledged"))
+            .map_err(self.unavailable("an outbox entry was not acknowledged"))
     }
 
     async fn unacked(&self, limit: usize) -> Result<Vec<OutboxRow>, StoreError> {
@@ -451,7 +465,7 @@ impl StorageTaskStore {
         self.history
             .list_unacked_outbox(limit.min(MAX_OUTBOX_LIST))
             .await
-            .map_err(unavailable("the outbox could not be read"))?
+            .map_err(self.unavailable("the outbox could not be read"))?
             .into_iter()
             .map(from_outbox)
             .collect()

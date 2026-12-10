@@ -612,6 +612,11 @@ impl Orchestrator {
     /// Grants and timeouts of one lock-table step. A parent back from its handoff gets its new
     /// fence and `waiting_child → running`; a waiter goes on at the next tick.
     async fn apply_lock_tick(&self, tick: LockTick) {
+        // An empty step changed nothing: waking the dispatcher for it (every tick runs one)
+        // would make it spin without ever sleeping.
+        if tick.granted.is_empty() && tick.timed_out.is_empty() {
+            return;
+        }
         for t in tick.timed_out {
             if let Some(rec) = self.open_rec(t.as_str())
                 && rec.state == TaskState::WaitingLock

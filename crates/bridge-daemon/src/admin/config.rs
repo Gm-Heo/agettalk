@@ -1287,6 +1287,10 @@ fn exec_view(p: &crate::rooms::exec::ExecProfileView<'_>) -> Option<ExecProfileV
 /// view would not fit [`EXEC_PAGE_BUDGET`]; a view that can't be sent at all is counted in
 /// `omitted`, and so are (on the first page) the stored profiles that did not load.
 pub(super) fn exec_profiles(bridge: &BridgeHandle, list: &ExecProfilesList) -> CommandResult {
+    // SEC-PROF-11 on its own task: a CLI that only updated itself shows approved next time.
+    if list.after.is_none() {
+        bridge.exec_vendor_sweep();
+    }
     let Some(g) = bridge.rooms().lock() else {
         return internal();
     };

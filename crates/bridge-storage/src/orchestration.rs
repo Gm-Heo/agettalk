@@ -1179,8 +1179,9 @@ impl McpRegistrationRecord {
             && ids.len() == self.backup_ids.len()
             && self.backup_ids.iter().all(|b| id_ok(b))
             && (self.static_token_hash.is_none() || self.mode == McpRegMode::StaticRo)
-            && (self.mode != McpRegMode::Auto
-                || (self.hash_after_write.is_some() && self.detected_version.is_some()))
+            // `auto` needs the hash it wrote. The version may be unknown (owner decision
+            // 2026-12-10: a CLI without a static version source may be written too).
+            && (self.mode != McpRegMode::Auto || self.hash_after_write.is_some())
             && self.updated_at_ms >= 0
     }
 }
@@ -2031,6 +2032,12 @@ pub(crate) mod tests {
             r.static_token_hash = Some([9; 32]);
         });
         assert!(manual.checked(text_ok));
+        // `auto` with an unknown version (no static source): allowed, with the hash it wrote.
+        let unknown = with(|r| {
+            r.detected_version = None;
+            r.version_source = None;
+        });
+        assert!(unknown.checked(text_ok));
 
         let v = CliVerifiedVersionRecord {
             adapter: "claude".into(),

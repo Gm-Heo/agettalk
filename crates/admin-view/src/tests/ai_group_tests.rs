@@ -1181,3 +1181,34 @@ fn the_mcp_box_is_on_or_off() {
         !text::AI_MCP_NOTE.contains("읽기 전용") && !text::AI_AGENTS_NOTE.contains("쓰기 허용")
     );
 }
+
+/// The card's one-click "MCP 켜기…" (owner decision 2026-12-10): the listed content with only
+/// MCP switched on, through the reviewed `execProfileModelSet`; refused when MCP is on already.
+#[test]
+fn mcp_on_is_one_click_for_an_agent_with_mcp_off() {
+    use bridge_admin::proto::AiMcpAccess;
+    let t0 = Instant::now();
+    let mut off = agent('2', Some("two"), AiAdapterKind::Codex);
+    off.mcp = AiMcpAccess::OFF;
+    let target = ConfigTarget::ai_mcp_on(&off, Some(inst(1))).unwrap();
+    assert!(target.loosens());
+    let d = open(target, t0);
+    assert!(d.lines().iter().any(|l| l == "MCP: 꺼짐 → 켜짐"), "{:?}", d.lines());
+    match d.confirm() {
+        Some(ConfigChange::ExecProfileModelSet(m)) => {
+            assert_eq!(m.mcp, AiMcpAccess::RW);
+            // Nothing else changes, and the digest the owner's list showed is bound.
+            assert_eq!(
+                (m.cwd_policy, m.model.clone(), m.model_args.clone()),
+                (off.cwd_policy, off.model.clone(), off.model_args.clone())
+            );
+            assert_eq!(m.expected_digest, off.digest);
+            assert!(m.confirm.is_none(), "the daemon's review asks for the word");
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut on = agent('1', Some("one"), AiAdapterKind::Claude);
+    on.mcp = AiMcpAccess::RW;
+    assert!(ConfigTarget::ai_mcp_on(&on, Some(inst(1))).is_err());
+    assert!(text::AI_MCP_ON_BUTTON.contains("MCP 켜기"));
+}

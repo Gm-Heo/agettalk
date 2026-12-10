@@ -289,6 +289,23 @@ async fn out_of_range_records_are_refused() {
     h.close().await.unwrap();
 }
 
+/// A closed history (shutdown) fails closed like any other failure, but is noted once, not
+/// warned about on every request.
+#[tokio::test]
+async fn a_closed_history_is_unavailable_and_noted_once() {
+    use std::sync::atomic::Ordering;
+    let root = TestRoot::new();
+    let h = open(&root).await;
+    let s = adapter(&h, Arc::default());
+    assert!(!s.closed_noted.load(Ordering::Relaxed));
+    h.close().await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(s.list_unacked_outbox(10).await, Err(StoreError::Unavailable));
+    }
+    assert_eq!(s.ack_outbox(1).await, Err(StoreError::Unavailable));
+    assert!(s.closed_noted.load(Ordering::Relaxed));
+}
+
 /// The same `(originRef, idempotencyKey)` twice is one task and one outbox row.
 #[tokio::test]
 async fn submit_is_idempotent() {

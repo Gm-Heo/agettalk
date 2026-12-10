@@ -613,6 +613,10 @@ impl ProfileListResult {
 pub const MAX_EXEC_PROFILE_LIST_ITEMS: usize = 128;
 pub const MAX_EXEC_PROFILE_LIST_BYTES: usize = 128 * 1024;
 
+/// Bytes kept free per item for the agent fields the daemon adds after capping (`handle`, at
+/// most 32 bytes, and `adapterKind`).
+const AGENT_RESERVE: usize = 80;
+
 /// One work folder of an execution profile as the phone sees it: its index, and the label the PC
 /// owner gave it, if any. The folder's path (which holds the user name and the home folder)
 /// never leaves the PC; the phone sends the index back in `room.create{cwdIndex}`, and shows
@@ -657,6 +661,13 @@ pub struct ExecProfileItem {
     /// approved profile and a device that may answer approvals (`room.approve`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_digest: Option<String>,
+    /// The agent's `@handle` (PROTOCOL §12, outside the digest). Filled in by the daemon, which
+    /// holds the agent part; the phone lists only profiles with one for a new chat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// The agent's adapter kind (`generic`, `claude`, ...). Filled in by the daemon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_kind: Option<String>,
 }
 
 event!("exec.profile.list.result", ExecProfileListResult {
@@ -726,8 +737,11 @@ impl ExecProfileListResult {
                     })
                     .collect(),
                 profile_digest: (with_digest && approved).then(|| text_digest_hex(&p.digest())),
+                handle: None,
+                adapter_kind: None,
             };
-            let size = serde_json::to_vec(&item).map_or(usize::MAX, |v| v.len() + 1);
+            // Room for the daemon's handle (≤ 32 bytes) and adapter kind, added later.
+            let size = serde_json::to_vec(&item).map_or(usize::MAX, |v| v.len() + 1 + AGENT_RESERVE);
             if items.len() >= max_items || bytes.saturating_add(size) > max_bytes {
                 truncated = true;
                 break;
@@ -1505,7 +1519,7 @@ mod tests {
         assert_eq!(p["items"][0]["cwdSlots"][15]["index"], 15);
 
         // The byte cap on its own.
-        let one = serde_json::to_vec(&full.items[0]).unwrap().len() + 1;
+        let one = serde_json::to_vec(&full.items[0]).unwrap().len() + 1 + AGENT_RESERVE;
         let few = ExecProfileListResult::capped(&reg, true, usize::MAX, one * 3);
         assert_eq!(few.items.len(), 3);
         assert!(few.truncated);

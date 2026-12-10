@@ -2458,6 +2458,38 @@ impl Rooms {
         self.lock()?.exec.active_spec(id)
     }
 
+    /// The spec and state of an execution profile that is not disabled (the vendor-update check,
+    /// SEC-PROF-11).
+    pub(crate) fn exec_spec_state(
+        &self,
+        id: &str,
+    ) -> Option<(
+        bridge_rooms::exec_profile::ExecProfileSpec,
+        bridge_rooms::exec_profile::ExecProfileState,
+    )> {
+        let g = self.lock()?;
+        let p = g.exec.registry().get(id)?;
+        (*p.state() != bridge_rooms::exec_profile::ExecProfileState::Disabled)
+            .then(|| (p.spec().clone(), p.state().clone()))
+    }
+
+    /// The IDs of the CLI execution profiles that are not disabled.
+    pub(crate) fn exec_cli_ids(&self) -> Vec<String> {
+        use bridge_rooms::exec_profile::{ExecClass, ExecProfileState};
+        self.lock()
+            .map(|g| {
+                g.exec
+                    .registry()
+                    .iter()
+                    .filter(|p| {
+                        p.class() == ExecClass::Cli && *p.state() != ExecProfileState::Disabled
+                    })
+                    .map(|p| p.id().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The digest of the content of an execution profile that is not disabled: what an identity
     /// check compares to know that the profile is still the one it looked at.
     pub(crate) fn exec_digest(&self, id: &str) -> Option<[u8; 32]> {

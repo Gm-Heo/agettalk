@@ -4633,6 +4633,10 @@ pub fn ai_mcp_text(m: bridge_admin::proto::AiMcpAccess) -> &'static str {
 }
 
 pub const AI_MCP_ON_LABEL: &str = "MCP 사용";
+/// An agent whose MCP is off, on its card, with [`AI_MCP_ON_BUTTON`] next to it.
+pub const AI_MCP_OFF_NOTE: &str = "▲ MCP가 꺼져 있습니다. 이 에이전트는 다른 에이전트에게 일을 맡기거나 받을 수 없습니다. 새로 등록하는 CLI 프로필은 MCP가 켜진 채로 만들어집니다.";
+/// One click to the reviewed `execProfileModelSet` with only MCP switched on.
+pub const AI_MCP_ON_BUTTON: &str = "MCP 켜기…";
 pub const AI_MCP_NOTE: &str = "MCP를 켜면 승인 범위가 넓어지므로 확인 화면에서 ‘재승인’ 입력이 필요합니다. 끄는 것은 확인 문구 없이 바로 적용됩니다. MCP를 켠 에이전트는 프로젝트 폴더에 쓸 수 있습니다. 쓰기를 막는 것은 CLI 자체의 승인 요청(휴대폰으로 전달)이고, 같은 폴더에 두 에이전트가 동시에 쓰지 않도록 쓰기 잠금이 있습니다.";
 
 // The agent area of the AI CLI profile screen.
@@ -4855,11 +4859,12 @@ use bridge_admin::proto::{
 };
 
 /// The notes at the top of the screen (Korean, as the owner asked): what it does, that an
-/// unverified version is never changed by itself, that the real connection is not checked in
-/// this build, and that the manual way is always there.
+/// unverified version is changed only after the owner's review and typed word (with a warning,
+/// owner decision 2026-12-10), that the real connection is not checked in this build, and that
+/// the manual way is always there.
 pub const MCP_NOTES: [&str; 4] = [
     "AI CLI(claude·codex·gemini)가 Bridge의 MCP 끝점에 연결되도록 각 CLI의 설정 파일을 관리합니다. 감지와 미리보기는 파일을 읽기만 하고 아무것도 실행하지 않습니다.",
-    "직접 확인한 버전이 아니면 Bridge는 CLI 설정 파일을 절대 자동으로 고치지 않습니다. 그때는 수동 안내를 따라 직접 넣으세요.",
+    "직접 확인하지 않은 버전도 미리보기를 확인하고 확인 문구를 입력하면 Bridge가 CLI 설정 파일을 고칩니다(‘확인 안 된 버전’ 경고 표시). 고치기 전에 백업하며 ‘복원’으로 되돌릴 수 있습니다. Bridge는 혼자서 고치지 않습니다.",
     "이 빌드에서는 실제 CLI와의 연결을 확인하지 않았습니다. 수동 안내와 호환 표는 문서를 바탕으로 한 것이며 확인되지 않은 값입니다.",
     MCP_GUIDE_ALWAYS,
 ];
@@ -4923,8 +4928,8 @@ pub const MCP_PORT_SAME: &str = "지금 저장된 포트와 같습니다.";
 
 // The verified versions.
 pub const MCP_VERIFIED_TITLE: &str = "직접 확인한 CLI 버전";
-pub const MCP_VERIFIED_EMPTY: &str = "아직 직접 확인한 버전이 없습니다. 그래서 Bridge는 어떤 CLI 설정 파일도 자동으로 고치지 않습니다.";
-pub const MCP_VERIFIED_ONLY_TRIED: &str = "▲ 실제 CLI로 직접 써 보고 확인한 버전만 표시하세요. 표시한 버전에만 Bridge가 설정 파일을 자동으로 고칠 수 있게 됩니다(다른 조건도 모두 맞을 때). 확인하지 않은 버전은 표시하지 마세요.";
+pub const MCP_VERIFIED_EMPTY: &str = "아직 직접 확인한 버전이 없습니다. 설정 파일 자동 수정은 되지만 ‘확인 안 된 버전’ 경고가 함께 나옵니다.";
+pub const MCP_VERIFIED_ONLY_TRIED: &str = "▲ 실제 CLI로 직접 써 보고 확인한 버전만 표시하세요. 표시한 버전에는 ‘확인 안 된 버전’ 경고가 나오지 않습니다. 확인하지 않은 버전은 표시하지 마세요.";
 pub const MCP_ADAPTER_LABEL: &str = "CLI";
 pub const MCP_VERSION_LABEL: &str = "버전(예: 1.0.50)";
 pub const MCP_VERIFIED_ADD_BUTTON: &str = "검증 버전 추가…";
@@ -5097,9 +5102,9 @@ pub fn mcp_reason(r: McpReason) -> &'static str {
             "승인한 뒤 프로필의 파일이 바뀌어 아무것도 읽지 않았습니다. 다시 승인하세요"
         }
         McpReason::VersionUnknown => {
-            "승인된 파일에서 버전을 알 수 없습니다(읽을 곳이 없거나 출처마다 다름)"
+            "승인된 파일에서 버전을 알 수 없습니다(읽을 곳이 없거나 출처마다 다름). 이 CLI의 지금 설정 형식으로 씁니다"
         }
-        McpReason::NotVerified => "이 CLI 버전은 직접 확인한 버전 목록에 없습니다",
+        McpReason::NotVerified => "이 버전은 직접 확인하지 않았습니다",
         McpReason::LaneRunning => {
             "이 CLI의 레인이 실행 중입니다. CLI가 파일을 직접 고칠 수 있어 건드리지 않습니다"
         }
@@ -5242,10 +5247,10 @@ pub fn mcp_detected_summary(d: &McpDetectedView) -> String {
             .as_ref()
             .map_or("알 수 없음".to_owned(), |v| safe_name(v.as_str())),
         if d.verified { "예" } else { "아니요" },
-        if d.auto_apply {
-            "가능"
-        } else {
-            "하지 않음"
+        match (d.auto_apply, d.verified) {
+            (true, true) => "가능",
+            (true, false) => "가능(확인 안 된 버전)",
+            (false, _) => "하지 않음",
         }
     )
 }
@@ -5286,7 +5291,11 @@ pub fn mcp_detected_lines(d: &McpDetectedView) -> Vec<String> {
             if d.verified { "예" } else { "아니요" }
         ),
         match (d.auto_apply, d.reason) {
-            (true, _) => "자동 적용: 가능(미리보기와 확인 문구가 필요함)".to_owned(),
+            (true, Some(r)) => format!(
+                "자동 적용: 가능(확인 안 된 버전, 미리보기와 확인 문구가 필요함) — ▲ {}",
+                mcp_reason(r)
+            ),
+            (true, None) => "자동 적용: 가능(미리보기와 확인 문구가 필요함)".to_owned(),
             (false, Some(r)) => format!("자동 적용: 하지 않음 — {}", mcp_reason(r)),
             (false, None) => "자동 적용: 하지 않음".to_owned(),
         },
@@ -5312,7 +5321,11 @@ pub fn mcp_preview_lines(p: &McpPreviewView) -> Vec<String> {
         None => out.push(MCP_NO_PLAN.to_owned()),
     }
     out.push(match (p.auto_apply, p.reason) {
-        (true, _) => "자동 적용: 가능(확인 문구가 필요함)".to_owned(),
+        (true, Some(r)) => format!(
+            "자동 적용: 가능(확인 안 된 버전, 확인 문구가 필요함) — ▲ {}",
+            mcp_reason(r)
+        ),
+        (true, None) => "자동 적용: 가능(확인 문구가 필요함)".to_owned(),
         (false, Some(r)) => format!("자동 적용: 하지 않음 — {}", mcp_reason(r)),
         (false, None) => "자동 적용: 하지 않음".to_owned(),
     });

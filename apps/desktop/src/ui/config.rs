@@ -2069,6 +2069,21 @@ fn ai_agents(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, fra
                     for line in text::ai_participant_lines(view) {
                         ui.weak(line);
                     }
+                    // MCP off (a profile from before MCP was on by default): said plainly, with
+                    // one click to the usual reviewed change (the owner types the word).
+                    if !view.mcp.on {
+                        ui.label(theme::attention(ui, text::AI_MCP_OFF_NOTE).strong());
+                        let checked = ConfigTarget::ai_mcp_on(view, list.instance);
+                        let mcp_on = ui.add_enabled(
+                            change && !locked && checked.is_ok(),
+                            theme::primary(ui, text::AI_MCP_ON_BUTTON),
+                        );
+                        if mcp_on.clicked()
+                            && let Ok(target) = checked
+                        {
+                            open(frame, target);
+                        }
+                    }
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         let edit = ui.add(theme::button(text::AI_AGENT_EDIT_BUTTON));

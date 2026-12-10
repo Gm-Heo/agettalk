@@ -173,6 +173,19 @@ async fn sec_dlg_03_concurrency_and_rate() {
     assert_eq!(waiting, 1);
 }
 
+/// A tick in which nothing changed leaves no wake-up behind: the dispatcher sleeps until the
+/// next tick instead of spinning (it once woke itself on every empty lock step, and read the
+/// outbox in a busy loop; after shutdown that was a warning per read).
+#[tokio::test]
+async fn an_idle_tick_does_not_wake_the_dispatcher() {
+    let h = harness().await;
+    let woken = || tokio::time::timeout(Duration::from_millis(20), h.o.notify.notified());
+    // Whatever recovery left behind.
+    let _ = woken().await;
+    h.o.tick().await;
+    assert!(woken().await.is_err(), "an idle tick woke the dispatcher");
+}
+
 // ---------------------------------------------------------------------------------- SEC-DLG-04
 
 /// SEC-DLG-04: both the caller and the target must be allowed in the project.
