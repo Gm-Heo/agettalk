@@ -113,6 +113,16 @@ void main() {
       expect(find.text('SSH·DB 방 만들기'), findsOneWidget);
       expect(find.byKey(const ValueKey('room-create')), findsOneWidget);
       expect(find.byKey(const ValueKey('detail-empty')), findsOneWidget);
+      // 빈 상세 칸 글자는 앱 글꼴이다: Flutter 기본(빨간 글자·노란 이중 밑줄)이 아니다.
+      for (final text in ['방을 선택하세요']) {
+        final el = t.element(find.descendant(
+          of: find.byKey(const ValueKey('detail-empty')),
+          matching: find.textContaining(text, findRichText: true),
+        ).first);
+        final style = DefaultTextStyle.of(el).style;
+        expect(style.decoration, isNot(TextDecoration.underline));
+        expect(style.color, isNot(const Color(0xD0FF0000)));
+      }
 
       await t.tap(find.byKey(const ValueKey('room-tile-room-1')));
       await t.pump(const Duration(milliseconds: 50));

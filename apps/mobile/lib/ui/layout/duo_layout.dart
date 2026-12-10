@@ -347,7 +347,8 @@ class _DetailPane extends StatelessWidget {
       builder: (context, _) {
         final sel = panes.selected;
         if (sel == null) {
-          return ColoredBox(
+          // Material: 위에 Scaffold·DefaultTextStyle 이 없어 Flutter 기본(노란 이중 밑줄) 글꼴이 쓰였다.
+          return Material(
             key: const ValueKey('detail-empty'),
             color: AppPalette.of(context).bg,
             child: EmptyState(
