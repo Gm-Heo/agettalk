@@ -28,7 +28,7 @@ pub enum Link {
     Untrusted(UntrustedReason),
 }
 
-/// The seven connection states of section 3.10.
+/// The seven connection states of section 3.10, and the two phases of the owner's own stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnState {
     /// Connected, with a current state of a running daemon in normal mode.
@@ -44,10 +44,18 @@ pub enum ConnState {
     /// The mode is unknown (a newer daemon, or a minimal snapshot), or the lifecycle can't be
     /// read: hide the normal controls.
     ModeUnknown,
+    /// Not connected after the owner's own "Bridge 종료(정상)", and nothing shows yet that the
+    /// process has ended: a closed session alone isn't that (a shutdown can hang after it). Only
+    /// the lock and the abandon of a stuck shutdown remain; no start while it may still run.
+    Stopping,
+    /// Not connected after the owner's own "Bridge 종료(정상)", and the GUI saw the process end
+    /// (`AppVm::on_bridge_exited`, `AppVm::on_connect_failed`). Not a problem and not "stale":
+    /// the Bridge is off. Only the lock and a start remain.
+    Stopped,
 }
 
 impl ConnState {
-    pub const ALL: [ConnState; 7] = [
+    pub const ALL: [ConnState; 9] = [
         ConnState::Connected,
         ConnState::Starting,
         ConnState::DisconnectedOrStale,
@@ -55,6 +63,8 @@ impl ConnState {
         ConnState::VersionMismatch,
         ConnState::UntrustedServer,
         ConnState::ModeUnknown,
+        ConnState::Stopping,
+        ConnState::Stopped,
     ];
 }
 
@@ -150,6 +160,8 @@ pub fn lock_button(conn: ConnState, dialog: Option<DialogKind>) -> ButtonState {
         ConnState::VersionMismatch => ButtonState::Enabled,
         ConnState::UntrustedServer => ButtonState::Enabled,
         ConnState::ModeUnknown => ButtonState::Enabled,
+        ConnState::Stopping => ButtonState::Enabled,
+        ConnState::Stopped => ButtonState::Enabled,
     }
 }
 
@@ -208,10 +220,18 @@ pub fn is_allowed(conn: ConnState, action: UserAction) -> bool {
         // A minimal snapshot has no mode, but its shutdown can be stuck all the same.
         ConnState::ModeUnknown => matches!(action, A::EmergencyLock | A::AbandonShutdown),
         ConnState::Starting | ConnState::UntrustedServer => matches!(action, A::EmergencyLock),
+        // The owner's stop closed the session, but the process may still run (a stuck
+        // shutdown): the lock, and the abandon of a stuck shutdown (which also needs a current
+        // offer). Never a second Bridge start while this one may hold the folder.
+        ConnState::Stopping => matches!(action, A::EmergencyLock | A::AbandonShutdown),
+        // Off as the owner asked, and seen to end: only the lock and a new start.
+        ConnState::Stopped => matches!(action, A::EmergencyLock | A::StartBridge),
     }
 }
 
-/// The connection state from the link, the newest state and its freshness.
+/// The connection state from the link, the newest state and its freshness. Never
+/// [`ConnState::Stopping`] or [`ConnState::Stopped`]: only [`crate::app::AppVm::conn_state`]
+/// knows of the owner's stop.
 pub fn conn_state(link: &Link, last: Option<&LastState>, fresh: Freshness) -> ConnState {
     let instance_id = match link {
         Link::Untrusted(_) => return ConnState::UntrustedServer,

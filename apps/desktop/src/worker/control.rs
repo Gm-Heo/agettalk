@@ -116,6 +116,12 @@ pub enum ChangeReport {
 #[allow(clippy::large_enum_variant)] // one per reply
 pub enum ControlEvent {
     Link(Link),
+    /// A Hello that opened no session, after its [`ControlEvent::Link`]. `endpoint_absent`:
+    /// see [`endpoint_absent`]. The view-model uses it only after the owner's stop
+    /// (`AppVm::on_connect_failed`).
+    ConnectFailed {
+        endpoint_absent: bool,
+    },
     /// A state reply. The view-model decides whether it is old (`AppVm::on_state`).
     State {
         state: LastState,
@@ -149,6 +155,26 @@ pub enum ControlEvent {
         id: ActionId,
         status: OperationStatus,
     },
+}
+
+/// Whether a Hello that failed found no admin endpoint at all: Windows has no pipe of that name
+/// (`ERROR_FILE_NOT_FOUND`), Unix has no socket (`ENOENT`) or nothing listens on it
+/// (`ECONNREFUSED`). Code 0 (the target couldn't be built) and every other failure (busy, a
+/// deadline, an untrusted server, a refused Hello) say nothing. The daemon keeps its listener
+/// until its process ends, so this is the evidence the GUI has that a Bridge it can't reach has
+/// ended, also one that it didn't start.
+pub fn endpoint_absent(e: &OpenError) -> bool {
+    let OpenError::NotSent(NotSentReason::Connect(ConnectError::Unreachable(code))) = e else {
+        return false;
+    };
+    let Ok(code) = i32::try_from(*code) else {
+        return false;
+    };
+    code != 0
+        && matches!(
+            std::io::Error::from_raw_os_error(code).kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        )
 }
 
 #[derive(Debug, Clone)]
@@ -288,6 +314,7 @@ impl<P: AdminPort> Control<P> {
                 });
             }
             Err(e) => {
+                let absent = endpoint_absent(&e);
                 let link = match e {
                     OpenError::Mismatch(m) => Link::VersionMismatch(m),
                     OpenError::NotSent(NotSentReason::Connect(ConnectError::UntrustedServer(
@@ -298,6 +325,9 @@ impl<P: AdminPort> Control<P> {
                     }
                 };
                 self.set_link(link);
+                self.report(ControlEvent::ConnectFailed {
+                    endpoint_absent: absent,
+                });
                 self.schedule_reconnect();
             }
         }

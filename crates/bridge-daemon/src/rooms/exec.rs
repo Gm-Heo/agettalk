@@ -1425,7 +1425,7 @@ impl ExecBook {
                     } else {
                         "none"
                     },
-                    ["off", "ro", "rw"][usize::from(mcp_level(content.mcp))],
+                    ["off", "on"][usize::from(mcp_level(content.mcp).min(1))],
                 );
                 Ok(ExecPlan::Write(Box::new(ExecWrite {
                     op: StoreOp::Update {
@@ -2206,9 +2206,10 @@ mod tests {
         );
     }
 
-    /// The MCP permission is agent content: switching it on, or allowing rw (also from ro), is
-    /// reviewed with the word and gives a new digest; lowering it (rw → ro → off) narrows and is
-    /// written at once; `rw` without `on` is refused; the record and a reload carry it.
+    /// The MCP permission is agent content: switching it on is reviewed with the word and gives a
+    /// new digest; `rw` has no effect (no read-only mode since 2026-12-10), so a legacy
+    /// `rw: false` is no widening or narrowing; off narrows and is written at once; `rw` without
+    /// `on` is refused; the record and a reload carry it.
     #[test]
     fn mcp_changes_are_reviewed_unless_they_narrow() {
         let (book, id) = book_with(spec());
@@ -2251,42 +2252,30 @@ mod tests {
             .err(),
             Some(ChangeError::InvalidProfile)
         );
-        // Off → ro: the word.
-        let ro = content(Some(McpAccess::RO));
+        // Off → on: the word. The Bridge writes `rw: true` with every `on`.
+        let on = content(Some(McpAccess::RW));
         let w = write(
-            book.plan(&confirm_of(&book, &ro, plain), &|_| false)
+            book.plan(&confirm_of(&book, &on, plain), &|_| false)
                 .unwrap(),
         );
         assert!(w.changes_content() && !w.tightening);
-        assert_eq!(
-            w.record.mcp,
-            Some(McpAccessRecord {
-                on: true,
-                rw: false
-            })
-        );
-        assert!(w.note.detail.as_deref().unwrap().ends_with("mcp=ro"));
+        assert_eq!(w.record.mcp, Some(McpAccessRecord { on: true, rw: true }));
+        assert!(w.note.detail.as_deref().unwrap().ends_with("mcp=on"));
         book.apply(w);
-        let d_ro = book.registry().get(&id).unwrap().digest();
-        assert_ne!(d_ro, plain);
-        assert_eq!(book.registry().get(&id).unwrap().mcp(), Some(McpAccess::RO));
-        // Ro → rw: the word again (a reapproval, like a model change).
-        let rw = content(Some(McpAccess::RW));
-        let w = write(
-            book.plan(&confirm_of(&book, &rw, d_ro), &|_| false)
-                .unwrap(),
-        );
-        assert!(w.changes_content() && !w.tightening);
-        book.apply(w);
-        let d_rw = book.registry().get(&id).unwrap().digest();
-        assert!(d_rw != d_ro && d_rw != plain);
+        let d_on = book.registry().get(&id).unwrap().digest();
+        assert_ne!(d_on, plain);
         // A reload of the stored record keeps it, approved, with the same digest.
         let again = ExecBook::load(book.records.clone(), &|_| false);
         let p = again.registry().get(&id).unwrap();
-        assert_eq!((p.mcp(), p.digest()), (Some(McpAccess::RW), d_rw));
+        assert_eq!((p.mcp(), p.digest()), (Some(McpAccess::RW), d_on));
         assert_eq!(*p.state(), ExecProfileState::Approved);
-        // Rw → ro → off: narrowing, written at once without the word.
-        for (lower, level) in [(ro.clone(), "ro"), (content(None), "off")] {
+        // A legacy `rw: false` (stored before 2026-12-10) is the same permission: no word,
+        // its own digest; then off narrows. Both are written at once.
+        let legacy = content(Some(McpAccess {
+            on: true,
+            rw: false,
+        }));
+        for (lower, level) in [(legacy, "on"), (content(None), "off")] {
             let seen = book.registry().get(&id).unwrap().digest();
             let w = write(
                 book.plan(&ExecChange::content(id.clone(), lower, seen, None), &|_| {

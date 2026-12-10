@@ -351,6 +351,9 @@ impl Model {
                 self.vm.on_lock_result(lock_outcome(result, current), now);
             }
             Event::Control(ControlEvent::Link(link)) => self.vm.on_link(link, now),
+            Event::Control(ControlEvent::ConnectFailed { endpoint_absent }) => {
+                self.vm.on_connect_failed(endpoint_absent);
+            }
             Event::Control(ControlEvent::State {
                 state,
                 force_warning,
@@ -406,6 +409,24 @@ impl Model {
                 ) = &report
                 {
                     self.vm.on_pairing_changed();
+                }
+                // "Bridge 종료(정상)" that surely did nothing: a session closing later isn't the
+                // stop the owner asked for. An unconfirmed one may have stopped it.
+                let not_run = matches!(
+                    &report,
+                    ChangeReport::NotSent(_)
+                        | ChangeReport::Change(
+                            ChangeOutcome::NotSent(_) | ChangeOutcome::NotRun(_),
+                            _
+                        )
+                        | ChangeReport::Stop(StopResult::NothingThisTime(_))
+                );
+                let shutdown = self
+                    .actions
+                    .get(&ActionKind::Shutdown)
+                    .is_some_and(|list| list.iter().any(|r| r.id == id));
+                if not_run && shutdown {
+                    self.vm.on_shutdown_not_run();
                 }
                 let saved = matches!(
                     &report,

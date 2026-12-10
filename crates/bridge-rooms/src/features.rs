@@ -1,7 +1,9 @@
 //! Build gates for the orchestration features of the AI talk group (P3/P4, design
 //! `docs/design/ai-talk-group.md` §9-§10). Pure logic, no I/O.
 //!
-//! Every feature here is **off in this build**. A feature is in effect only when all three hold:
+//! **Every build gate is on in this build** (owner decision 2026-12-10, so the owner can try the
+//! features with real CLIs; SEC-OPEN-01..05 in `docs/security/SECURITY_REQUIREMENTS.md` are still
+//! undecided). Nothing runs by itself: a feature is in effect only when all three hold:
 //!
 //! 1. its build gate below is `true` (a source change, reviewed against the listed gate tests);
 //! 2. the owner turned it on ([`OwnerToggles`], default off);
@@ -13,9 +15,12 @@
 //! `SEC-REG-*`, `SEC-TALK-*`, `SEC-PROC-*`); the test names are the table's. Where the table has
 //! no row yet, the comment says so (no id is invented here).
 //!
-//! **`ro` is advisory** (T80/T84, SEC-OPEN-01): a read-only task, token or lane is not enforced by any
-//! sandbox; the CLI can still write. Standing approvals and the delegation gates stay off until
-//! the owner decides (design `ai-talk-orchestration.md` §2.1).
+//! **No read-only mode** (owner decision 2026-12-10, SEC-OPEN-01 closed): every agent token,
+//! lane, delegated task and standing approval may write. Protection is the CLI's own permission
+//! prompts, relayed to the phone for the owner's answer; the project write lock (SEC-DLG-05,
+//! SEC-TALK-09) only keeps two agents from writing one folder at once. The owner's switches
+//! (standing approvals and delegation included) stay off by default, and turning one on needs the
+//! PC's typed confirmation (design `ai-talk-orchestration.md` §2.1).
 
 /// Local MCP server for agent runs (loopback only).
 ///
@@ -24,64 +29,71 @@
 /// (one `401` for every token failure, revocation, rate and concurrency limits), SEC-MCP-05
 /// (body, batch, duplicate keys, depth), SEC-MCP-08 (emergency lock: every token revoked and
 /// every tool refused; the environment exception), SEC-TALK-02 (agent output is data).
-pub const MCP_SERVER: bool = false;
+pub const MCP_SERVER: bool = true;
 /// MCP tools that read the group's history and the run's task tree.
 ///
 /// Gate tests: SEC-MCP-06 (no identity field in the arguments; token A never acts as B),
 /// SEC-MCP-07 (`tools/list` follows the switches; no raw shell tool), plus every test of
 /// [`MCP_SERVER`].
-pub const MCP_READ: bool = false;
+pub const MCP_READ: bool = true;
 /// MCP tool that posts a message into the group.
 ///
 /// Gate tests: SEC-DLG-07 (a posted `@x` or `#p` starts, queues or re-targets nothing; the table
 /// names `sec_dlg_07_send_message_no_routing`, the test that exists is `posted_text_is_never_routed`
 /// in `mcp/backend_tests.rs`; same rule as SEC-TALK-02), plus [`MCP_SERVER`].
-pub const MCP_POST: bool = false;
-/// Delegation of read-only tasks to another agent (`delegation.approve`, mode `ro`).
+pub const MCP_POST: bool = true;
+/// Delegation of tasks to another agent (`delegation.approve`). Every delegated task may write
+/// its project folder (mode `rw`; the read-only mode is gone, owner decision 2026-12-10). One
+/// switch since then: the former `delegation_read` and `delegation_write` are this one feature,
+/// which keeps the stored name `delegation_read` so the owner's saved switch still applies (a
+/// stored `delegation_write` is ignored).
 ///
 /// Gate tests: SEC-DLG-01 (self delegation), SEC-DLG-02 (cycles), SEC-DLG-03 (limits),
-/// SEC-DLG-04 (project permission on both sides), SEC-DLG-06 (approval digest, expiry, no
-/// pre-approved PTY prompt), SEC-DLG-07 (agent text creates no task), SEC-DLG-08 (restart:
-/// `needs_confirmation`/`held`, SEC-PROC-07), SEC-DLG-09 (idempotency), plus [`MCP_READ`].
-pub const DELEGATION_READ: bool = false;
-/// Delegation of tasks that may write the project folder (mode `rw`).
-///
-/// Gate tests: SEC-DLG-05 (write lock, stale fence refused right before a Bridge write,
-/// handoff round trip, ancestor holds, no deadlock), SEC-DLG-06 (rw always signed), SEC-TALK-09
-/// (write order), plus [`DELEGATION_READ`].
-pub const DELEGATION_WRITE: bool = false;
+/// SEC-DLG-04 (project permission on both sides), SEC-DLG-05 (write lock as conflict prevention,
+/// stale fence refused right before a Bridge write, handoff round trip, ancestor holds, no
+/// deadlock), SEC-DLG-06 (approval digest, expiry, no pre-approved PTY prompt), SEC-DLG-07
+/// (agent text creates no task), SEC-DLG-08 (restart: `needs_confirmation`/`held`,
+/// SEC-PROC-07), SEC-DLG-09 (idempotency), SEC-TALK-09 (write order), plus [`MCP_READ`].
+pub const DELEGATION: bool = true;
 /// MCP tool that drafts a schedule. A draft never runs without `schedule.approve`.
 ///
 /// Gate tests: SEC-SCHED-09 (an agent's draft is inactive), SEC-SCHED-12 (draft bound to the
 /// token's identity), SEC-SCHED-16 (draft flood and expiry), plus [`MCP_SERVER`].
-pub const MCP_SCHEDULE_DRAFT: bool = false;
+pub const MCP_SCHEDULE_DRAFT: bool = true;
 /// The scheduler (runs only while the PC and the Bridge are on; no catch-up burst).
 ///
 /// Gate tests: SEC-SCHED-01 .. SEC-SCHED-08, SEC-SCHED-13, SEC-SCHED-14, SEC-SCHED-15,
 /// SEC-SCHED-17, SEC-PROC-07 (no automatic run after a restart).
-pub const SCHEDULER: bool = false;
+pub const SCHEDULER: bool = true;
 /// Scheduler run history and status shown to the owner.
 ///
 /// Gate tests: SEC-SCHED-10 (monitor limits, no shell condition), plus [`SCHEDULER`].
-pub const SCHEDULER_MONITOR: bool = false;
-/// MCP tool by which an agent asks the owner to confirm something (`agent.confirm`).
+pub const SCHEDULER_MONITOR: bool = true;
+/// MCP tools by which an agent asks the owner to confirm something (`request_approval`, read back
+/// with `get_approval_result`; the owner's answer is signed as `agent.confirm`).
 ///
-/// Gate tests: no row in the table yet (the answer is signed and one of the allowed answers;
-/// it grants nothing). Add one before flipping; the missing approve-v1 vectors are SEC-OPEN-05.
-/// Plus [`MCP_SERVER`].
-pub const MCP_APPROVAL_REQUEST: bool = false;
+/// Gate tests: SEC-CONFIRM-01..05 (the answer grants nothing and is not a permission; only the
+/// asking run reads its card; the signature is bound to the card and the chosen answer; one
+/// allowed answer, once, before the 30-minute expiry; cards end with their run and on the
+/// emergency lock, bounded to 64). The approve-v1 vectors are `gatedVectors` of
+/// `docs/security/approve-v1-vectors.json`. Plus [`MCP_SERVER`].
+pub const MCP_APPROVAL_REQUEST: bool = true;
 /// Standing (pre-given, scoped, expiring) approvals instead of one signature per action.
 ///
-/// Gate tests: SEC-DLG-06 (`sec_dlg_06_standing_scope_expiry_uses`: scope, uses, never rw, never
+/// A standing approval stands in for the owner's signature on a delegated task inside its scope
+/// (target, project, profile digest, delegating agent, expiry, uses). Since the read-only mode is
+/// gone (2026-12-10) such a task may write; it **never** answers a CLI permission prompt (those
+/// always go to the phone).
+///
+/// Gate tests: SEC-DLG-06 (`sec_dlg_06_standing_scope_expiry_uses`: scope, uses, expiry, never
 /// a PTY prompt); a row for revocation by the emergency lock and a device revoke is still to be
-/// added. **Keep off** while `ro` is advisory (see the module docs). Plus
-/// [`MCP_APPROVAL_REQUEST`].
-pub const STANDING_APPROVALS: bool = false;
+/// added. The owner's switch stays off by default. Plus [`MCP_APPROVAL_REQUEST`].
+pub const STANDING_APPROVALS: bool = true;
 /// Writing the Bridge's MCP entry into a CLI's own config without a manual step.
 ///
 /// Gate tests: SEC-REG-01 .. SEC-REG-08 (PC only, verified versions, CAS, backup and restore,
 /// owned entries only, no token in the config), plus [`MCP_SERVER`].
-pub const CLI_REG_AUTO_APPLY: bool = false;
+pub const CLI_REG_AUTO_APPLY: bool = true;
 
 /// One gated feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -89,8 +101,7 @@ pub enum Feature {
     McpServer,
     McpRead,
     McpPost,
-    DelegationRead,
-    DelegationWrite,
+    Delegation,
     McpScheduleDraft,
     Scheduler,
     SchedulerMonitor,
@@ -100,12 +111,11 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 11] = [
+    pub const ALL: [Feature; 10] = [
         Feature::McpServer,
         Feature::McpRead,
         Feature::McpPost,
-        Feature::DelegationRead,
-        Feature::DelegationWrite,
+        Feature::Delegation,
         Feature::McpScheduleDraft,
         Feature::Scheduler,
         Feature::SchedulerMonitor,
@@ -120,8 +130,8 @@ impl Feature {
             Feature::McpServer => "mcp_server",
             Feature::McpRead => "mcp_read",
             Feature::McpPost => "mcp_post",
-            Feature::DelegationRead => "delegation_read",
-            Feature::DelegationWrite => "delegation_write",
+            // The name from before the merge (see [`DELEGATION`]).
+            Feature::Delegation => "delegation_read",
             Feature::McpScheduleDraft => "mcp_schedule_draft",
             Feature::Scheduler => "scheduler",
             Feature::SchedulerMonitor => "scheduler_monitor",
@@ -140,8 +150,7 @@ impl Feature {
             | Feature::McpScheduleDraft
             | Feature::McpApprovalRequest
             | Feature::CliRegAutoApply => Some(Feature::McpServer),
-            Feature::DelegationRead => Some(Feature::McpRead),
-            Feature::DelegationWrite => Some(Feature::DelegationRead),
+            Feature::Delegation => Some(Feature::McpRead),
             Feature::SchedulerMonitor => Some(Feature::Scheduler),
             Feature::StandingApprovals => Some(Feature::McpApprovalRequest),
         }
@@ -152,14 +161,13 @@ impl Feature {
             Feature::McpServer => 0,
             Feature::McpRead => 1,
             Feature::McpPost => 2,
-            Feature::DelegationRead => 3,
-            Feature::DelegationWrite => 4,
-            Feature::McpScheduleDraft => 5,
-            Feature::Scheduler => 6,
-            Feature::SchedulerMonitor => 7,
-            Feature::McpApprovalRequest => 8,
-            Feature::StandingApprovals => 9,
-            Feature::CliRegAutoApply => 10,
+            Feature::Delegation => 3,
+            Feature::McpScheduleDraft => 4,
+            Feature::Scheduler => 5,
+            Feature::SchedulerMonitor => 6,
+            Feature::McpApprovalRequest => 7,
+            Feature::StandingApprovals => 8,
+            Feature::CliRegAutoApply => 9,
         }
     }
 }
@@ -170,8 +178,7 @@ pub fn build_enabled(feature: Feature) -> bool {
         Feature::McpServer => MCP_SERVER,
         Feature::McpRead => MCP_READ,
         Feature::McpPost => MCP_POST,
-        Feature::DelegationRead => DELEGATION_READ,
-        Feature::DelegationWrite => DELEGATION_WRITE,
+        Feature::Delegation => DELEGATION,
         Feature::McpScheduleDraft => MCP_SCHEDULE_DRAFT,
         Feature::Scheduler => SCHEDULER,
         Feature::SchedulerMonitor => SCHEDULER_MONITOR,
@@ -184,7 +191,7 @@ pub fn build_enabled(feature: Feature) -> bool {
 /// The owner's on/off choice per feature (PC settings). Default: everything off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OwnerToggles {
-    on: [bool; 11],
+    on: [bool; 10],
 }
 
 impl OwnerToggles {
@@ -207,8 +214,8 @@ pub fn effective(feature: Feature, owner_toggles: &OwnerToggles) -> bool {
     effective_with(feature, owner_toggles, build_enabled)
 }
 
-/// [`effective`] with the build gates supplied, so the dependency logic is testable while every
-/// real gate is off. The walk is bounded by the number of features (the chain is acyclic; see
+/// [`effective`] with the build gates supplied, so the dependency logic is testable whatever the
+/// real gates are. The walk is bounded by the number of features (the chain is acyclic; see
 /// the tests), so a mistake there cannot loop.
 fn effective_with(feature: Feature, toggles: &OwnerToggles, build: fn(Feature) -> bool) -> bool {
     let mut cur = Some(feature);
@@ -242,13 +249,24 @@ mod tests {
         t
     }
 
+    /// Owner decision 2026-12-10: every build gate is on. The owner's switches still decide:
+    /// with every switch off (the default) nothing is in effect; with every switch on, all is.
     #[test]
-    fn every_gate_is_off_in_this_build() {
+    fn every_gate_is_on_in_this_build() {
         let on = all_on();
         for f in Feature::ALL {
-            assert!(!build_enabled(f), "{} must stay off", f.as_str());
-            assert!(!effective(f, &on), "{} must not be in effect", f.as_str());
-            assert!(!effective(f, &OwnerToggles::new()));
+            assert!(build_enabled(f), "{} is built in", f.as_str());
+            assert!(effective(f, &on), "{} with every switch on", f.as_str());
+            assert!(!effective(f, &OwnerToggles::new()), "{}", f.as_str());
+            // Only its own switch on: in effect only when it needs nothing else.
+            let mut only = OwnerToggles::new();
+            only.set(f, true);
+            assert_eq!(
+                effective(f, &only),
+                f.requires().is_none(),
+                "{}",
+                f.as_str()
+            );
         }
     }
 
@@ -263,7 +281,7 @@ mod tests {
 
     #[test]
     fn all_list_is_complete_and_indexes_distinct() {
-        let mut seen = [false; 11];
+        let mut seen = [false; 10];
         for f in Feature::ALL {
             assert!(!seen[f.index()], "duplicate index for {}", f.as_str());
             seen[f.index()] = true;
@@ -274,8 +292,7 @@ mod tests {
             Feature::McpServer
             | Feature::McpRead
             | Feature::McpPost
-            | Feature::DelegationRead
-            | Feature::DelegationWrite
+            | Feature::Delegation
             | Feature::McpScheduleDraft
             | Feature::Scheduler
             | Feature::SchedulerMonitor
@@ -283,6 +300,18 @@ mod tests {
             | Feature::StandingApprovals
             | Feature::CliRegAutoApply => (),
         };
+    }
+
+    /// One delegation switch since the read-only mode is gone (2026-12-10): it keeps the stored
+    /// name of the former `delegation_read`; `delegation_write` names nothing any more.
+    #[test]
+    fn one_delegation_switch_keeps_its_stored_name() {
+        assert_eq!(Feature::Delegation.as_str(), "delegation_read");
+        assert!(
+            Feature::ALL
+                .iter()
+                .all(|f| f.as_str() != "delegation_write")
+        );
     }
 
     #[test]
@@ -300,18 +329,13 @@ mod tests {
     }
 
     #[test]
-    fn delegation_write_chain() {
-        let chain = [
-            Feature::McpServer,
-            Feature::McpRead,
-            Feature::DelegationRead,
-            Feature::DelegationWrite,
-        ];
+    fn delegation_chain() {
+        let chain = [Feature::McpServer, Feature::McpRead, Feature::Delegation];
         let mut t = OwnerToggles::new();
         for f in chain {
             t.set(f, true);
         }
-        assert!(effective_with(Feature::DelegationWrite, &t, all_built));
+        assert!(effective_with(Feature::Delegation, &t, all_built));
         // Any link off turns every feature above it off.
         for (i, off) in chain.iter().enumerate() {
             let mut t2 = t;
@@ -328,8 +352,7 @@ mod tests {
         }
         // A build gate off has the same effect as the owner toggle off.
         let no_read = |f: Feature| f != Feature::McpRead;
-        assert!(!effective_with(Feature::DelegationWrite, &t, no_read));
-        assert!(!effective_with(Feature::DelegationRead, &t, no_read));
+        assert!(!effective_with(Feature::Delegation, &t, no_read));
         assert!(effective_with(Feature::McpServer, &t, no_read));
     }
 
@@ -345,8 +368,7 @@ mod tests {
             Feature::McpApprovalRequest,
             Feature::StandingApprovals,
             Feature::CliRegAutoApply,
-            Feature::DelegationRead,
-            Feature::DelegationWrite,
+            Feature::Delegation,
         ] {
             assert!(!effective_with(f, &t, all_built), "{}", f.as_str());
         }

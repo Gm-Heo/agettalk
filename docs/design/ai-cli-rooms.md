@@ -6,7 +6,7 @@
 
 **AI 단체방(`ai_group`)과 에이전트 lane(2026-12-08):** 한 방에서 여러 AI CLI와 대화하는 확장은 [ai-talk-group.md](ai-talk-group.md)에서 설계한다. lane은 이 문서의 AI 방(actor·큐·lease·승인·assembler·감지기)을 그대로 재사용하며 DB·SSH 방은 건드리지 않는다. 프로토콜은 `PROTOCOL.md` §12, 위협은 T66~T73, 시험은 SEC-TALK-01~14.
 
-**현황(2026-12-09):** AI Talk 단체방은 구현되어 있다(자동 시험은 가짜 환경만, 실제 CLI·휴대폰 검증은 하지 않음). 예약 handle(`all`·`owner`·`schedule`·`system`·`bridge`)은 에이전트 이름으로 쓸 수 없다. root 폴더는 PC 관리 명령으로만 정하고, CLI 설정 폴더(`ai_cli_config`)는 root로 거부한다. MCP 서버·위임·스케줄러·상시 승인·CLI 설정 자동 쓰기는 구현되어 있으나 `bridge-rooms/src/features.rs`의 빌드 게이트가 모두 꺼져 있어 이 빌드에서는 동작하지 않는다([ai-talk-orchestration.md](ai-talk-orchestration.md)). 게이트를 켜기 전에 SEC-OPEN-01~05(`docs/security/SECURITY_REQUIREMENTS.md`)의 결정이 필요하다.
+**현황(2026-12-09):** AI Talk 단체방은 구현되어 있다(자동 시험은 가짜 환경만, 실제 CLI·휴대폰 검증은 하지 않음). 예약 handle(`all`·`owner`·`schedule`·`system`·`bridge`)은 에이전트 이름으로 쓸 수 없다. root 폴더는 PC 관리 명령으로만 정하고, CLI 설정 폴더(`ai_cli_config`)는 root로 거부한다. MCP 서버·위임·스케줄러·상시 승인·CLI 설정 자동 쓰기는 구현되어 있고, 2026-12-10 소유자 결정(실제 CLI로 시험하기 위해)으로 `bridge-rooms/src/features.rs`의 빌드 게이트 11개를 모두 켰다([ai-talk-orchestration.md](ai-talk-orchestration.md)). 각 기능은 여전히 소유자 스위치(기본 꺼짐, PC 앱에서 "기능 켜기"를 입력해 켬)와 의존 기능이 모두 켜져야 동작하고, 휴대폰은 `delegation.approve`·`schedule.approve`·`agent.confirm`에 서명한다. SEC-OPEN-01~05(`docs/security/SECURITY_REQUIREMENTS.md`)는 여전히 결정이 필요하다.
 
 
 ## 0. 결정 요약

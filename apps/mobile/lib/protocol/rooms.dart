@@ -226,7 +226,8 @@ enum ChallengeKind {
 
   /// 위임 작업 승인 (PROTOCOL §13.2, Rust `ChallengeKind::DelegationApprove`). 서명 입력 형식은
   /// 같고: `target`=대상 에이전트 이름, `cwd`=`project:<이름>`, `text`=`delegation_text`,
-  /// `requestId`=taskId, keyId·hostKey 없음. **게이트**([ApproveV1Gates], 교차 언어 벡터 없음).
+  /// `requestId`=taskId, keyId·hostKey 없음. **게이트**([ApproveV1Gates], 2026-12-10부터 켬;
+  /// 벡터는 `gatedVectors`).
   delegationApprove('delegation.approve'),
 
   /// 스케줄 승인 (PROTOCOL §13.6). `text`=`schedule_text`(정규 JSON). **게이트**.

@@ -203,7 +203,7 @@ Map<String, Object?> taskState({
   String from = 'owner',
   String to = 'claude',
   String project = 'app',
-  String mode = 'ro',
+  String mode = 'rw',
   String state = 'running',
   String? reason,
   int depth = 0,
@@ -275,7 +275,7 @@ Map<String, Object?> scheduleCard({
   'agentId': agentClaude,
   'handle': 'claude',
   'project': 'app',
-  'mode': 'ro',
+  'mode': 'rw',
   'ruleText': ruleText,
   'intent': intent,
   'tz': 'Asia/Seoul',
@@ -320,7 +320,7 @@ Map<String, Object?> scheduleState({
   'agentId': agentClaude,
   'handle': 'claude',
   'project': 'app',
-  'mode': 'ro',
+  'mode': 'rw',
   'state': state,
   'ruleText': '매일 오전 9시',
   'tz': 'Asia/Seoul',
@@ -364,4 +364,51 @@ Map<String, Object?> routeError({
   'token': token,
   'kind': kind,
   'choices': choices,
+};
+
+// ---------------------------------------------------------------- confirm cards (§13.7)
+
+const String confirmCardId = 'cfm-0123456789abcdef0123456789abcdef';
+
+/// `confirm.card` (daemon `orch_wire/confirm.rs` `Card::payload`).
+Map<String, Object?> confirmCard({
+  String cardId = confirmCardId,
+  String agentId = agentClaude,
+  String handle = 'claude',
+  String laneId = laneClaudeApp,
+  String project = 'app',
+  String title = 'Deploy?',
+  String detail = 'v2 to staging',
+  List<String> options = const ['예', '아니요'],
+  int expiresAtMs = 4102444800000,
+  String? taskId,
+}) => {
+  'v': 1,
+  'roomId': talkGroup,
+  'cardId': cardId,
+  'agentId': agentId,
+  'handle': handle,
+  'laneId': laneId,
+  'project': project,
+  'title': title,
+  'detail': detail,
+  'options': options,
+  'state': 'pending',
+  'createdAtMs': 1765000000000,
+  'expiresAtMs': expiresAtMs,
+  'taskId': ?taskId,
+};
+
+/// `confirm.card.update` (daemon `CardChange::payload`).
+Map<String, Object?> confirmCardUpdate({
+  String cardId = confirmCardId,
+  String state = 'answered',
+  String? answer = '예',
+}) => {
+  'v': 1,
+  'roomId': talkGroup,
+  'cardId': cardId,
+  'state': state,
+  'answer': ?answer,
+  'atMs': 1765000001000,
 };

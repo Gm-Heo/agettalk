@@ -59,9 +59,17 @@ enum ApprovalSigningInput {
   static let enrollDomain = "agettalk-approve-enroll-v1"
   /// `db.export` (L7): the same fields as `db.query`, its own kind (an unmasked result).
   /// `ai.approve`: AI room answer (PROTOCOL.md §11.5); keyId and hostKey are always `""`.
-  static let kinds: Set<String> = [
+  /// `orchKinds`: the AI talk group's approvals (PROTOCOL.md §13.2), enabled 2026-12-10 by the
+  /// owner's decision together with the Rust build gates, Dart `ApproveV1Gates.enabled` and
+  /// Kotlin `ApprovalSigningInput.KINDS` (vectors: `gatedVectors` of approve-v1-vectors.json).
+  static let orchKinds: Set<String> = ["delegation.approve", "schedule.approve", "agent.confirm"]
+  static let kinds: Set<String> = Set([
     "ssh.connect", "ssh.exec", "db.connect", "db.query", "db.export", "ai.approve",
-  ]
+  ]).union(orchKinds)
+  /// §13.2: an orchestration approval's `cwd` is `project:<name>`, never a path.
+  static let orchCwdPrefix = "project:"
+  /// `project:` + a project name of at most 128 bytes (Dart `OrchChallengeLimits.maxCwdBytes`).
+  static let orchMaxCwdBytes = 8 + 128
   /// Far above any wire limit (§10.2 `input.submit` text ≤ 16 KiB); stops absurd channel input.
   static let maxFieldBytes = 64 * 1024
 
@@ -76,6 +84,10 @@ enum ApprovalSigningInput {
       strings.allSatisfy({ $0.utf8.count <= maxFieldBytes }),
       // PROTOCOL.md §11.5: an AI answer never binds an SSH key or host key.
       f.kind != "ai.approve" || (f.keyId.isEmpty && f.hostKey.isEmpty),
+      // PROTOCOL.md §13.2: no key, no host key, `cwd` = `project:<name>`.
+      !orchKinds.contains(f.kind)
+        || (f.keyId.isEmpty && f.keyFingerprint.isEmpty && f.hostKey.isEmpty
+          && f.cwd.hasPrefix(orchCwdPrefix) && f.cwd.utf8.count <= orchMaxCwdBytes),
       // L3: the key's fingerprint comes exactly with its id.
       f.keyId.isEmpty == f.keyFingerprint.isEmpty,
       f.keyFingerprint.isEmpty || isOpenSshFingerprint(f.keyFingerprint)
@@ -210,6 +222,9 @@ enum ApprovalPrompt {
     case "db.query": return "DB 쿼리"
     case "db.export": return "DB 내보내기(가리지 않은 결과)"
     case "ai.approve": return "AI CLI 응답"
+    case "delegation.approve": return "위임 작업"
+    case "schedule.approve": return "스케줄 등록"
+    case "agent.confirm": return "에이전트 확인 요청 답"
     default: return "작업"
     }
   }

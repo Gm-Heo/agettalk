@@ -13,14 +13,14 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::TokenRegistry;
-use super::auth::{Binding, Mode};
+use super::auth::Binding;
 use super::backend::{
-    AgentEntry, AgentPost, GroupMessage, GroupPort, MAX_MESSAGES_BYTES, MessagePage, NoSchedules,
-    OrchSlot, OrchToolBackend, PortFuture, RateClass,
+    AgentEntry, AgentPost, ConfirmAck, ConfirmStatus, GroupMessage, GroupPort, MAX_MESSAGES_BYTES,
+    MessagePage, NoSchedules, OrchSlot, OrchToolBackend, PortFuture, RateClass,
 };
 use super::tools::{
-    AskAgentArgs, DelegateTaskArgs, FeatureGate, GetMessagesArgs, NoArgs, SendMessageArgs,
-    TaskIdArgs, Tool, ToolBackend, ToolOutcome, feature,
+    ApprovalResultArgs, AskAgentArgs, DelegateTaskArgs, FeatureGate, GetMessagesArgs, NoArgs,
+    RequestApprovalArgs, SendMessageArgs, TaskIdArgs, Tool, ToolBackend, ToolOutcome, feature,
 };
 use crate::orch::RunIdentity;
 use crate::orch::tests::fakes::{H, WALL0, harness};
@@ -38,8 +38,7 @@ impl Gate {
                 feature::MCP_SERVER,
                 feature::MCP_READ,
                 feature::MCP_POST,
-                feature::DELEGATION_READ,
-                feature::DELEGATION_WRITE,
+                feature::DELEGATION,
                 feature::MCP_SCHEDULE_DRAFT,
             ]
             .into_iter()
@@ -48,6 +47,9 @@ impl Gate {
     }
     fn none() -> Arc<Self> {
         Arc::new(Self(Mutex::new(HashSet::new())))
+    }
+    fn on(&self, f: &'static str) {
+        self.0.lock().unwrap().insert(f);
     }
     fn off(&self, f: &'static str) {
         self.0.lock().unwrap().remove(f);
@@ -67,9 +69,47 @@ struct FakeGroup {
     messages: Mutex<Vec<GroupMessage>>,
     /// Set: a post waits for a permit of this before it is made (a slow group).
     hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// `request_approval` cards: (agent id, question, answers).
+    #[allow(clippy::type_complexity)]
+    cards: Mutex<Vec<(String, String, Vec<String>)>>,
 }
 
 impl GroupPort for FakeGroup {
+    fn confirm_card<'a>(
+        &'a self,
+        caller: &'a Binding,
+        args: &'a RequestApprovalArgs,
+    ) -> PortFuture<'a, Result<ConfirmAck, &'static str>> {
+        let mut g = self.cards.lock().unwrap();
+        g.push((caller.agent_id.clone(), args.question(), args.answers()));
+        let card_id = format!("cfm-{}", g.len());
+        Box::pin(std::future::ready(Ok(ConfirmAck {
+            card_id,
+            expires_at_ms: 77,
+        })))
+    }
+    fn confirm_result<'a>(
+        &'a self,
+        caller: &'a Binding,
+        card_id: &'a str,
+    ) -> PortFuture<'a, Result<ConfirmStatus, &'static str>> {
+        let g = self.cards.lock().unwrap();
+        let own = card_id
+            .strip_prefix("cfm-")
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| g.get(n.wrapping_sub(1)))
+            .is_some_and(|c| c.0 == caller.agent_id);
+        let r = if own {
+            Ok(ConfirmStatus {
+                state: "answered",
+                answer: Some("예".into()),
+                expires_at_ms: 77,
+            })
+        } else {
+            Err("confirm.unknown")
+        };
+        Box::pin(std::future::ready(r))
+    }
     fn agents(&self) -> Vec<AgentEntry> {
         (0..100)
             .map(|i| AgentEntry {
@@ -174,11 +214,6 @@ fn binding_of(run: &RunIdentity) -> Arc<Binding> {
         generation: run.generation,
         agent_id: run.agent_id.clone(),
         project_id: run.project.clone(),
-        mode: if run.mode == TaskMode::ReadWrite {
-            Mode::Rw
-        } else {
-            Mode::Ro
-        },
         allowed_tools: Tool::ALL.iter().map(|t| t.name().to_owned()).collect(),
         current_task_id: run.task_id.clone(),
         root_task_id: run.root_task_id.clone(),
@@ -199,12 +234,12 @@ fn ok(o: &ToolOutcome) -> &Value {
     o.structured.as_ref().expect("structured")
 }
 
-fn delegate(target: &str, project: &str, mode: Mode, key: &str) -> DelegateTaskArgs {
+fn delegate(target: &str, project: &str, key: &str) -> DelegateTaskArgs {
     DelegateTaskArgs {
         target: target.into(),
         project: project.into(),
         instruction: "look at module x".into(),
-        mode,
+        mode: None,
         handoff: None,
         idempotency_key: key.into(),
     }
@@ -238,7 +273,7 @@ fn task_args(t: &str) -> TaskIdArgs {
 #[tokio::test]
 async fn gate_off_refuses_every_tool() {
     let f = fx_with(Gate::none(), true).await;
-    let t = f.h.running_owner("alpha", "p", TaskMode::ReadWrite).await;
+    let t = f.h.running_owner("alpha", "p").await;
     let c = binding_of(&f.h.run_of(&t));
     let before = f.h.store.d().tasks.len();
     let outs = vec![
@@ -253,7 +288,7 @@ async fn gate_off_refuses_every_tool() {
             },
         )
         .await,
-        f.b.delegate_task(c.clone(), delegate("beta", "q", Mode::Ro, "k1"))
+        f.b.delegate_task(c.clone(), delegate("beta", "q", "k1"))
             .await,
         f.b.ask_agent(
             c.clone(),
@@ -275,21 +310,73 @@ async fn gate_off_refuses_every_tool() {
     assert_eq!(f.h.store.d().tasks.len(), before);
 }
 
-/// `delegation_write` off: an rw delegation is refused even with every other switch on.
+/// `ask_agent`, `request_review` and `delegate_task` (no `handoff`) from a task into its own
+/// project are accepted, and each child is stored as a handoff of the caller's lock (never
+/// `lock.ancestor_holds`).
 #[tokio::test]
-async fn rw_delegation_needs_delegation_write() {
+async fn ask_and_review_into_own_project_hand_the_lock_down() {
     let f = fx().await;
-    f.gate.off(feature::DELEGATION_WRITE);
-    let t = f.h.running_owner("alpha", "p", TaskMode::ReadWrite).await;
+    let t = f.h.running_owner("alpha", "p").await;
     let c = binding_of(&f.h.run_of(&t));
-    let o =
-        f.b.delegate_task(c.clone(), delegate("beta", "q", Mode::Rw, "k1"))
-            .await;
+    let task_id = |o: &ToolOutcome| ok(o)["taskId"].as_str().unwrap().to_owned();
+    let asked = f
+        .b
+        .ask_agent(
+            c.clone(),
+            AskAgentArgs {
+                target: "beta".into(),
+                project: "p".into(),
+                instruction: "?".into(),
+                idempotency_key: "k-ask".into(),
+            },
+        )
+        .await;
+    let reviewed = f
+        .b
+        .request_review(
+            c.clone(),
+            super::tools::RequestReviewArgs {
+                target: "gamma".into(),
+                project: "p".into(),
+                subject: "module x".into(),
+                reference: None,
+            },
+        )
+        .await;
+    let delegated = f
+        .b
+        .delegate_task(c.clone(), delegate("delta", "p", "k-del"))
+        .await;
+    for o in [&asked, &reviewed, &delegated] {
+        let id = task_id(o);
+        let rec = f.h.store.rec(&id);
+        assert!(rec.handoff, "{id}: the caller's lock is handed down");
+        assert_eq!(rec.parent_task_id.as_deref(), Some(t.as_str()));
+    }
+}
+
+/// One delegation switch (no read-only mode since 2026-12-10): with `delegation_read` off every
+/// delegation is refused; on, a legacy `mode: ro` is the same writing delegation as `rw`.
+#[tokio::test]
+async fn one_delegation_switch_for_every_mode() {
+    let f = fx().await;
+    let t = f.h.running_owner("alpha", "p").await;
+    let c = binding_of(&f.h.run_of(&t));
+    let mut legacy = delegate("beta", "q", "k1");
+    legacy.mode = Some(crate::mcp::tools::ModeArg::Rw);
+    ok(&f.b.delegate_task(c.clone(), legacy).await);
+    let id =
+        f.h.store
+            .d()
+            .tasks
+            .keys()
+            .find(|k| **k != t)
+            .cloned()
+            .unwrap();
+    assert_eq!(f.h.store.rec(&id).mode, TaskMode::ReadWrite);
+    f.gate.off(feature::DELEGATION);
+    let o = f.b.delegate_task(c, delegate("beta", "q", "k2")).await;
     assert_eq!(code(&o), Some("feature.disabled"));
-    let o =
-        f.b.delegate_task(c, delegate("beta", "q", Mode::Ro, "k2"))
-            .await;
-    ok(&o);
 }
 
 /// No orchestrator (its features not in effect at startup): delegations and task reads are
@@ -299,7 +386,7 @@ async fn no_orchestrator_is_feature_disabled() {
     let f = fx_with(Gate::all(), false).await;
     let c = binding_of(&H::lane_run("ag-a", "p"));
     let o =
-        f.b.delegate_task(c.clone(), delegate("beta", "q", Mode::Ro, "k1"))
+        f.b.delegate_task(c.clone(), delegate("beta", "q", "k1"))
             .await;
     assert_eq!(code(&o), Some("feature.disabled"));
     let o = f.b.get_task_status(c.clone(), task_args("task-x")).await;
@@ -311,13 +398,13 @@ async fn no_orchestrator_is_feature_disabled() {
 #[tokio::test]
 async fn emergency_lock_refuses_every_tool() {
     let f = fx().await;
-    let t = f.h.running_owner("alpha", "p", TaskMode::ReadWrite).await;
+    let t = f.h.running_owner("alpha", "p").await;
     let c = binding_of(&f.h.run_of(&t));
     let code_t = f.h.code_of(&t);
     f.locked.store(true, Ordering::SeqCst);
     let before = f.h.store.d().tasks.len();
     let o =
-        f.b.delegate_task(c.clone(), delegate("beta", "q", Mode::Ro, "k1"))
+        f.b.delegate_task(c.clone(), delegate("beta", "q", "k1"))
             .await;
     assert_eq!(code(&o), Some("emergency.locked"));
     let o =
@@ -352,7 +439,7 @@ async fn emergency_lock_refuses_every_tool() {
 #[tokio::test]
 async fn wrong_run_sees_no_task() {
     let f = fx().await;
-    let t = f.h.running_owner("alpha", "p", TaskMode::ReadWrite).await;
+    let t = f.h.running_owner("alpha", "p").await;
     let other = binding_of(&H::lane_run("ag-d", "q"));
     let o = f.b.get_task_status(other.clone(), task_args(&t)).await;
     assert_eq!(code(&o), Some("task.unknown"));
@@ -372,11 +459,11 @@ async fn wrong_run_sees_no_task() {
 #[tokio::test]
 async fn wrong_project_is_refused() {
     let f = fx().await;
-    let t = f.h.running_owner("alpha", "p", TaskMode::ReadWrite).await;
+    let t = f.h.running_owner("alpha", "p").await;
     let c = binding_of(&f.h.run_of(&t));
     let before = f.h.store.d().tasks.len();
     let o =
-        f.b.delegate_task(c, delegate("beta", "nowhere", Mode::Ro, "k1"))
+        f.b.delegate_task(c, delegate("beta", "nowhere", "k1"))
             .await;
     assert_eq!(code(&o), Some("delegation.denied"));
     assert_eq!(f.h.store.d().tasks.len(), before);
@@ -386,28 +473,20 @@ async fn wrong_project_is_refused() {
 #[tokio::test]
 async fn cycle_and_depth_pass_through() {
     let f = fx().await;
-    let t0 = f.h.running_owner("alpha", "p", TaskMode::Read).await;
+    let t0 = f.h.running_owner("alpha", "p").await;
     // Self: a cycle.
     let o =
-        f.b.delegate_task(
-            binding_of(&f.h.run_of(&t0)),
-            delegate("alpha", "q", Mode::Ro, "s1"),
-        )
-        .await;
+        f.b.delegate_task(binding_of(&f.h.run_of(&t0)), delegate("alpha", "q", "s1"))
+            .await;
     assert_eq!(code(&o), Some("delegation.cycle"));
     // Depth: alpha → beta → gamma, then a third level.
-    let t1 =
-        f.h.running_child(&f.h.run_of(&t0), "beta", "q", TaskMode::Read, "d1")
-            .await;
+    let t1 = f.h.running_child(&f.h.run_of(&t0), "beta", "q", "d1").await;
     let t2 =
-        f.h.running_child(&f.h.run_of(&t1), "gamma", "r", TaskMode::Read, "d2")
+        f.h.running_child(&f.h.run_of(&t1), "gamma", "r", "d2")
             .await;
     let o =
-        f.b.delegate_task(
-            binding_of(&f.h.run_of(&t2)),
-            delegate("delta", "p", Mode::Ro, "d3"),
-        )
-        .await;
+        f.b.delegate_task(binding_of(&f.h.run_of(&t2)), delegate("delta", "p", "d3"))
+            .await;
     assert_eq!(code(&o), Some("delegation.limit"));
 }
 
@@ -417,7 +496,7 @@ async fn cycle_and_depth_pass_through() {
 #[tokio::test]
 async fn final_from_a_non_owner_run_is_refused() {
     let f = fx().await;
-    let t = f.h.running_owner("alpha", "p", TaskMode::ReadWrite).await;
+    let t = f.h.running_owner("alpha", "p").await;
     let code_t = f.h.code_of(&t);
     let other = binding_of(&H::lane_run("ag-d", "q"));
     let o =
@@ -562,7 +641,7 @@ async fn list_agents_is_bounded() {
 #[tokio::test]
 async fn final_needs_the_dispatch_completion_code() {
     let f = fx().await;
-    let t = f.h.running_owner("alpha", "p", TaskMode::Read).await;
+    let t = f.h.running_owner("alpha", "p").await;
     let me = binding_of(&f.h.run_of(&t));
     let code_t = f.h.code_of(&t);
     // The code was delivered inside the task's input text only.
@@ -595,7 +674,7 @@ async fn final_needs_the_dispatch_completion_code() {
 #[tokio::test]
 async fn secrets_are_never_posted_or_read_back() {
     let f = fx().await;
-    let t = f.h.running_owner("alpha", "p", TaskMode::Read).await;
+    let t = f.h.running_owner("alpha", "p").await;
     let me = binding_of(&f.h.run_of(&t));
     let code_t = f.h.code_of(&t);
     let token = f
@@ -614,7 +693,7 @@ async fn secrets_are_never_posted_or_read_back() {
     assert!(f.group.posts.lock().unwrap().is_empty());
     // Passed on in an instruction: refused, nothing stored.
     let before = f.h.store.d().tasks.len();
-    let mut d = delegate("beta", "q", Mode::Ro, "k-secret");
+    let mut d = delegate("beta", "q", "k-secret");
     d.instruction = format!("use {tok} to call the server");
     let o = f.b.delegate_task(me.clone(), d).await;
     assert_eq!(code(&o), Some("message.contains_secret"));
@@ -649,7 +728,7 @@ async fn secrets_are_never_posted_or_read_back() {
 #[tokio::test]
 async fn dropped_final_call_still_finishes_its_bookkeeping() {
     let f = fx().await;
-    let t = f.h.running_owner("alpha", "p", TaskMode::ReadWrite).await;
+    let t = f.h.running_owner("alpha", "p").await;
     let me = binding_of(&f.h.run_of(&t));
     let code_t = f.h.code_of(&t);
     let pause = Arc::new(tokio::sync::Semaphore::new(0));
@@ -680,7 +759,7 @@ async fn dropped_final_call_still_finishes_its_bookkeeping() {
     }
     // The project lock is free: another rw task on `p` is dispatched at once.
     let t2 =
-        f.h.submit_owner("beta", "p", TaskMode::ReadWrite, "after-drop")
+        f.h.submit_owner("beta", "p", "after-drop")
             .await
             .unwrap()
             .task_id;
@@ -698,7 +777,7 @@ async fn scheduled_running(h: &H) -> String {
             schedule_id: "sch-1".into(),
             agent_id: "ag-b".into(),
             project: "q".into(),
-            mode: TaskMode::Read,
+            mode: TaskMode::ReadWrite,
             active: true,
             fail_on_prompt: false,
         },
@@ -712,7 +791,6 @@ async fn scheduled_running(h: &H) -> String {
             },
             target: "beta".into(),
             project: "q".into(),
-            mode: TaskMode::Read,
             instruction: "check whether the build is green".into(),
             handoff: false,
             idempotency_key: "2026-12-09T03:00@UTC".into(),
@@ -781,7 +859,7 @@ async fn condition_met_through_send_message() {
     assert_eq!(f.h.state(&t), TaskState::Succeeded);
     assert!(f.h.o.take_condition_met(&t));
     // An owner's task is no monitor run: refused, nothing posted.
-    let o = f.h.running_owner("alpha", "p", TaskMode::Read).await;
+    let o = f.h.running_owner("alpha", "p").await;
     let before = f.group.posts.lock().unwrap().len();
     let r =
         f.b.send_message(
@@ -802,7 +880,7 @@ async fn condition_met_through_send_message() {
 #[tokio::test]
 async fn refused_final_posts_no_final_message() {
     let f = fx().await;
-    let t = f.h.running_owner("alpha", "p", TaskMode::Read).await;
+    let t = f.h.running_owner("alpha", "p").await;
     let me = binding_of(&f.h.run_of(&t));
     let code_t = f.h.code_of(&t);
     for wrong in ["done-0000", "", &code_t[..code_t.len() - 1]] {
@@ -862,20 +940,20 @@ async fn timed_out_call_keeps_its_in_flight_permit_until_the_work_ends() {
     );
 }
 
-/// Item 7: an rw delegation's instruction must fit the approval card in full.
+/// Item 7: a delegation's instruction (every one may write) must fit the approval card in full.
 #[tokio::test]
-async fn rw_delegation_instruction_must_fit_the_card() {
+async fn delegation_instruction_must_fit_the_card() {
     let f = fx().await;
-    let t = f.h.running_owner("alpha", "p", TaskMode::ReadWrite).await;
+    let t = f.h.running_owner("alpha", "p").await;
     let me = binding_of(&f.h.run_of(&t));
     let before = f.h.store.d().tasks.len();
-    let mut d = delegate("beta", "q", Mode::Rw, "k-long");
+    let mut d = delegate("beta", "q", "k-long");
     d.instruction = "x".repeat(bridge_rooms::tasks::DELEGATION_TEXT_INSTRUCTION_BYTES + 1);
     let o = f.b.delegate_task(me.clone(), d).await;
     assert_eq!(code(&o), Some("delegation.instruction_too_large"));
     assert!(o.text.contains("2048"));
     assert_eq!(f.h.store.d().tasks.len(), before);
-    let mut d = delegate("beta", "q", Mode::Rw, "k-fits");
+    let mut d = delegate("beta", "q", "k-fits");
     d.instruction = "x".repeat(bridge_rooms::tasks::DELEGATION_TEXT_INSTRUCTION_BYTES);
     ok(&f.b.delegate_task(me, d).await);
 }
@@ -886,9 +964,6 @@ struct On;
 impl McpProfileFlags for On {
     fn mcp_on(&self, _: &str) -> bool {
         true
-    }
-    fn rw_allowed(&self, _: &str) -> bool {
-        false
     }
 }
 
@@ -911,15 +986,14 @@ fn token_revoked_after_session_end() {
             &LaneMcpScope {
                 agent_id: "ag-a".into(),
                 project_id: "p".into(),
-                mode: Mode::Rw,
             },
         )
         .expect("issued");
     let env = s.env();
     let token = env.pairs()[1].1.to_string_lossy().into_owned();
     let b = registry.lookup(&token).expect("live");
-    // rw asked for, the profile allows ro only.
-    assert_eq!(b.mode, Mode::Ro);
+    // No read-only mode (2026-12-10): the lane token of an `mcp:on` profile may delegate.
+    assert!(b.allowed_tools.contains("delegate_task"));
     assert!(cred.bind_task("lane-1", "ses-1", "task-1", "task-1", 0));
     assert_eq!(
         registry.lookup(&token).unwrap().current_task_id.as_deref(),
@@ -931,4 +1005,89 @@ fn token_revoked_after_session_end() {
     drop(s);
     assert!(registry.lookup(&token).is_none());
     assert!(cred.session_of("lane-1").is_none());
+}
+
+// ---- request_approval / get_approval_result ----------------------------------------------------
+
+/// The confirm card tools: both need `mcp_approval_request`; the card is never made with a live
+/// token in its title, detail or options; no options are 예 / 아니요 and the question is title +
+/// line break + detail; the call answers at once (non-blocking) and the result is read through
+/// the group port with the caller's own binding.
+#[tokio::test]
+async fn confirm_card_tools_gate_secret_defaults_and_pass_through() {
+    let f = fx().await;
+    let t = f.h.running_owner("alpha", "p").await;
+    let me = binding_of(&f.h.run_of(&t));
+    let ask = |detail: &str, options: Option<Vec<&str>>| RequestApprovalArgs {
+        title: "Deploy?".into(),
+        detail: detail.into(),
+        options: options.map(|o| o.into_iter().map(str::to_owned).collect()),
+    };
+    // The switch is off in `Gate::all()`: both tools are `feature.disabled`, nothing is made.
+    let o = f.b.request_approval(me.clone(), ask("d", None)).await;
+    assert_eq!(code(&o), Some("feature.disabled"));
+    let o =
+        f.b.get_approval_result(
+            me.clone(),
+            ApprovalResultArgs {
+                card_id: "cfm-1".into(),
+            },
+        )
+        .await;
+    assert_eq!(code(&o), Some("feature.disabled"));
+    assert!(f.group.cards.lock().unwrap().is_empty());
+    f.gate.on(feature::MCP_APPROVAL_REQUEST);
+    // A live token anywhere in the card: refused, nothing made.
+    let token = f
+        .tokens
+        .issue(crate::mcp::auth::tests::binding("ag-a", "ses-x"))
+        .unwrap();
+    let tok = token.expose().to_owned();
+    let o =
+        f.b.request_approval(me.clone(), ask(&format!("use {tok}"), None))
+            .await;
+    assert_eq!(code(&o), Some("message.contains_secret"));
+    assert!(f.group.cards.lock().unwrap().is_empty());
+    // Made: the id at once, pending, with the note.
+    let v = ok(&f.b.request_approval(me.clone(), ask("ship v2", None)).await).clone();
+    assert_eq!(v["cardId"], "cfm-1");
+    assert_eq!(v["state"], "pending");
+    assert_eq!(v["note"], "the answer grants no permission");
+    assert_eq!(v["expiresAtMs"], 77);
+    {
+        let cards = f.group.cards.lock().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].0, me.agent_id);
+        assert_eq!(cards[0].1, "Deploy?\nship v2");
+        assert_eq!(cards[0].2, ["예", "아니요"]);
+    }
+    // Given options are kept as given.
+    ok(&f
+        .b
+        .request_approval(me.clone(), ask("which", Some(vec!["A", "B", "C"])))
+        .await);
+    assert_eq!(f.group.cards.lock().unwrap()[1].2, ["A", "B", "C"]);
+    // The result: the caller's own card only (the fake answers for the asking agent only).
+    let v = ok(&f
+        .b
+        .get_approval_result(
+            me.clone(),
+            ApprovalResultArgs {
+                card_id: "cfm-1".into(),
+            },
+        )
+        .await)
+    .clone();
+    assert_eq!(v["state"], "answered");
+    assert_eq!(v["answer"], "예");
+    let other = binding_of(&H::lane_run("ag-other", "p"));
+    let o =
+        f.b.get_approval_result(
+            other,
+            ApprovalResultArgs {
+                card_id: "cfm-1".into(),
+            },
+        )
+        .await;
+    assert_eq!(code(&o), Some("confirm.unknown"));
 }

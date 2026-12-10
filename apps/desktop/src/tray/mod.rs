@@ -111,7 +111,9 @@ impl TrayState {
                 | ConnState::ShuttingDown
                 | ConnState::VersionMismatch
                 | ConnState::UntrustedServer
-                | ConnState::ModeUnknown,
+                | ConnState::ModeUnknown
+                | ConnState::Stopping
+                | ConnState::Stopped,
             ) => Look::Stopped,
         };
         // Only from a current state of a connected Bridge: an old request may be gone.

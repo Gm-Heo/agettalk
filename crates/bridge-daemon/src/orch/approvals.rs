@@ -3,10 +3,11 @@
 //! Policy at submit:
 //! * an owner task: the owner's own command (no extra signature);
 //! * a schedule fire: its approved schedule (active, same agent, project and mode);
-//! * an rw delegation: **always** a signature (`pending_approval`);
-//! * an ro delegation or review: a signature, unless the `standing_approvals` feature is on and
-//!   a standing approval covers (target, project, `ro`, profile digest) now (one use consumed;
-//!   given back if the task is then not stored, so a failed submit never spends it);
+//! * a delegation or review (every task may write since 2026-12-10): a signature
+//!   (`pending_approval`), unless the `standing_approvals` feature is on and a `delegate.write`
+//!   standing approval covers (target, project, profile digest, delegating agent) now (one use
+//!   consumed; given back if the task is then not stored, so a failed submit never spends it).
+//!   A legacy `delegate.read` grant never covers a task (it was given for read-only work);
 //! * a prompt the lane's PTY detected is **never** pre-approved: it moves a running task to
 //!   `awaiting_approval` and only the owner's answer, through the existing signed answer path,
 //!   moves it back (`dispatch.rs`).
@@ -24,8 +25,8 @@ use bridge_rooms::challenge::{ApprovedChallenge, ChallengeKind, sha256};
 use bridge_rooms::features::Feature;
 use bridge_rooms::talk::{AgentHandle, ProjectName};
 use bridge_rooms::tasks::{
-    self, Actor, ApprovalAgent, ApprovalRequest, ApprovalScope, DelegationApproval, Mode, Reason,
-    TaskId, TaskState,
+    self, Actor, ApprovalAgent, ApprovalRequest, ApprovalScope, DelegationApproval, Reason, TaskId,
+    TaskState,
 };
 
 use super::queue::{TaskHandle, TaskSpec, action_of, feature_of};
@@ -138,7 +139,11 @@ impl Orchestrator {
                 Ok(Policy::Queued)
             }
             Origin::Delegation | Origin::Review => {
-                if rec.mode == Mode::Read && self.feature_on(Feature::StandingApprovals) {
+                // A standing approval stands in for the owner's signature on a delegated task
+                // inside its scope. Every task may write since 2026-12-10 (no read-only mode); a
+                // standing approval never answers a CLI permission prompt (those always go to
+                // the phone, SEC-DLG-06).
+                if self.feature_on(Feature::StandingApprovals) {
                     let scope = StandingScope {
                         target_agent: rec.to_agent.clone(),
                         project: rec.project.clone(),
@@ -179,7 +184,7 @@ impl Orchestrator {
         bridge_id: &str,
         device_id: &str,
     ) -> Result<ApprovalRequest, OrchError> {
-        if !self.feature_on(Feature::DelegationRead)
+        if !self.feature_on(Feature::Delegation)
             || !self.gates.issuable(ChallengeKind::DelegationApprove)
         {
             return Err(OrchError::FeatureDisabled);
@@ -277,7 +282,7 @@ impl Orchestrator {
     /// `approval.expired` (and the task is `rejected{approval_expired}`); changed:
     /// `approval.stale` (nothing changes).
     pub async fn approve(&self, proof: &ApprovalProof) -> Result<TaskHandle, OrchError> {
-        if !self.feature_on(Feature::DelegationRead) {
+        if !self.feature_on(Feature::Delegation) {
             return Err(OrchError::FeatureDisabled);
         }
         if !self.is_recovered() {
@@ -287,7 +292,7 @@ impl Orchestrator {
             .task(&proof.request_id)
             .await?
             .ok_or(OrchError::UnknownTask)?;
-        if !self.feature_on(feature_of(rec.origin, rec.mode)) {
+        if !self.feature_on(feature_of(rec.origin)) {
             return Err(OrchError::FeatureDisabled);
         }
         match rec.state {
@@ -373,7 +378,7 @@ impl Orchestrator {
             return Err(OrchError::Unavailable);
         }
         let rec = self.task(task_id).await?.ok_or(OrchError::UnknownTask)?;
-        if !self.feature_on(feature_of(rec.origin, rec.mode)) {
+        if !self.feature_on(feature_of(rec.origin)) {
             return Err(OrchError::FeatureDisabled);
         }
         let (to, reason, code) = match decision {

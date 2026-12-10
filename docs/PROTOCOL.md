@@ -789,8 +789,8 @@ lane은 항상 현재 참가자이면서 꺼지지 않은 실행 프로필을 �
 - `aiSettingsSet{rootPath, expectedRevision, confirm: null|{word, review}}`. 첫 전송은 저장하지 않고 `aiRootReview{rootPath(정규 경로), warnings[], runningLanes, lanesEnd, word:"루트 변경", review}` 또는 `aiRootRefused{reason, forbidden|null}`로 답한다(`reason`은 `RootError::code()`, `forbidden`은 `ForbiddenReason::as_str()` 그대로). `warnings`: `owner_not_current_user`, `canonical_differs`, `sensitive_folder`(홈 아래 `.ssh`·`.aws`·`.gnupg`·`.config`·`.kube`·`.docker`·`.npmrc`·`AppData\Roaming`·`AppData\Local`·`Library` 안). 설치 폴더를 **포함하는** 폴더도 `install_dir`로 거부된다. 홈 아래 AI CLI 설정 폴더(`.claude`·`.codex`·`.gemini`)와 그 안은 `forbidden:"ai_cli_config"`로 거부된다(경로와 파일 ID 두 층; lane이 자기 CLI의 설정·MCP 서버·인증 정보를 바꿀 수 있기 때문). 거부(`aiRootRefused`)와 긴급 차단 중 거부도 감사에 남는다(`aiSettingsChanged`, `aiRoot refused=<code> [forbidden=<reason>] expectedRevision=<n>` 또는 `refused=locked`; 경로 없음). 저장되면 `configSaved{aiSettingsSaved{revision, rootChanged, lanesEnded}}`. 다른 revision은 `itemNotFound`.
 - `execProfileAgentSet{profileId, handle|null, adapterKind, icon|null, expectedDigest}` → `execProfileAgentSaved{profileId}`. digest 밖(재승인 없음). 다른 프로필의 handle은 `alreadyExists`.
 - `execProfileModelSet{profileId, cwdPolicy, model|null, modelArgs|null, mcp:{on, rw}, expectedDigest, confirm}`. digest 안: `execModelReview{profileId, name, oldCwdPolicy, oldModel, oldModelArgs, cwdPolicy, model, modelArgs, oldMcp:{on, rw}, mcp:{on, rw}, sessionsEnd, word:"재승인", review}` 뒤 `execProfileModelSaved{profileId}`. `modelArgs: null`은 종류의 기본 틀, `generic`은 직접 줘야 한다(`invalidProfile`).
-  - `mcp`(필수, 키는 정확히 `on`·`rw`): 에이전트의 MCP 권한(오케스트레이션 설계 §7). `{on:false, rw:false}` 꺼짐(기본: MCP 토큰 없음·위임 없음), `{on:true, rw:false}` 읽기 전용, `{on:true, rw:true}` 쓰기 허용. `{on:false, rw:true}`는 디코딩 오류. 모델만 바꾸는 화면도 목록의 `mcp`를 그대로 보내야 한다(빠뜨리면 디코딩 오류, 다른 값이면 그 값으로 바뀜).
-  - 검토(`재승인`) 없이 바로 저장되는 것은 좁히기뿐이다: 같은 모델·틀, 작업 폴더 방식은 그대로이거나 `choices`로, MCP는 그대로이거나 낮춤(rw → ro → 꺼짐). MCP 켜기와 `rw` 허용(ro에서 rw 포함)은 모델 변경처럼 검토를 거친다. 저장되면 새 digest가 되어 그 프로필의 승인 대기·AI 세션·MCP 토큰이 끝난다. 감사에는 `mcp=off|ro|rw`만 남는다.
+  - `mcp`(필수, 키는 정확히 `on`·`rw`): 에이전트의 MCP 권한(오케스트레이션 설계 §7). `{on:false, rw:false}` 꺼짐(기본: MCP 토큰 없음·위임 없음), `on:true`면 켜짐(위임을 받고 보낼 수 있음). 읽기 전용 모드는 없다(2026-12-10 소유자 결정): `rw`는 digest 호환을 위해 wire에 남지만 효과가 없고, Bridge는 새로 켤 때 `{on:true, rw:true}`를 쓴다(예전 `{on:true, rw:false}`도 같은 켜짐). `{on:false, rw:true}`는 디코딩 오류. 모델만 바꾸는 화면도 목록의 `mcp`를 그대로 보내야 한다(빠뜨리면 디코딩 오류, 다른 값이면 그 값으로 바뀜).
+  - 검토(`재승인`) 없이 바로 저장되는 것은 좁히기뿐이다: 같은 모델·틀, 작업 폴더 방식은 그대로이거나 `choices`로, MCP는 그대로이거나 끔(`rw` 값만 바뀌는 것도 검토 없이 저장). MCP 켜기는 모델 변경처럼 검토를 거친다. 저장되면 새 digest가 되어 그 프로필의 승인 대기·AI 세션·MCP 토큰이 끝난다. 감사에는 `mcp=off|on`만 남는다.
   - 효력: 승인(`approved`)된 프로필에서만. 재승인이 필요하거나 꺼진 프로필은 저장된 `mcp`와 관계없이 꺼짐으로 다룬다.
   - `model`: 1~64바이트, 첫 바이트는 ASCII 영문·숫자, 나머지 `[A-Za-z0-9._:/@-]`, `..` 금지.
   - `modelArgs`: 1~4개, 각 1~64바이트·제어 문자 없음, `{model}`은 전체에서 정확히 한 번. 첫 요소는 `{model}` 없는 `-`로 시작하는 글자 그대로의 옵션. `--` 요소 금지. `{model}`은 (a) `-`로 시작하고 `{model}` 앞에 `=`가 있는 요소의 끝(`--model={model}`, 첫 요소가 아니므로 앞에 옵션 하나가 필요), 또는 (b) 바로 앞 요소가 `-`로 시작하고 `=`가 없는 글자 그대로의 옵션인 단독 요소(`--model`, `{model}`). 어기면 디코딩 오류(관리 채널) 또는 `invalidProfile`.
@@ -803,13 +803,13 @@ lane은 항상 현재 참가자이면서 꺼지지 않은 실행 프로필을 �
 
 ## 13. 작업·스케줄·승인 메시지와 MCP 끝점 (설계, 일부 코드 작성 — P3/P4)
 
-Status: **설계(2026-12-08). 오케스트레이터(P3d)·MCP 전송(P3e1)·도구와 데몬 배선(P3e2)은 코드 작성, P3e2는 컴파일·시험 전. 기본 비활성**(모든 빌드 게이트 꺼짐). 기준 문서는 [design/ai-talk-orchestration.md](design/ai-talk-orchestration.md)이다. 모든 payload는 `"v":1`이다. `hello.capabilities`에 `ai.orch.v1`(작업·승인)과 `ai.sched.v1`(스케줄)을 추가한다(`ai.group.v1` 필요). 없는 Bridge에서는 `proto.not_implemented`다. approve-v1 와이어 형식은 **바뀌지 않는다**(새 챌린지 종류만 추가).
+Status: **설계(2026-12-08). 오케스트레이터(P3d)·MCP 전송(P3e1)·도구와 데몬 배선(P3e2)은 구현·단위 시험(가짜 환경). 빌드 게이트는 2026-12-10 소유자 결정으로 모두 켬, 소유자 스위치는 기본 꺼짐**(PC 앱에서 켬; 실제 CLI·휴대폰 검증 전, SEC-OPEN-01~05 결정 필요). 기준 문서는 [design/ai-talk-orchestration.md](design/ai-talk-orchestration.md)이다. 모든 payload는 `"v":1`이다. `hello.capabilities`에 `ai.orch.v1`(작업·승인)과 `ai.sched.v1`(스케줄)을 추가한다(`ai.group.v1` 필요). 없는 Bridge에서는 `proto.not_implemented`다. approve-v1 와이어 형식은 **바뀌지 않는다**(새 챌린지 종류만 추가).
 
 ### 13.1 작업 (휴대폰 ↔ Bridge)
 
 | 방향 | type | payload |
 |---|---|---|
-| 서버 → 클라이언트 | `task.state` | `{taskId, rootTaskId, parentTaskId?, from, to, project, mode, state, reason?, depth, since}`. `state`: `draft`·`pending_approval`·`queued`·`waiting_lock`·`dispatching`·`running`·`awaiting_approval`·`waiting_child`·`held`·`needs_confirmation`·`succeeded`·`output_ready`·`failed`·`timed_out`·`cancelled`·`rejected`. 영속(단체방 이벤트). 경로·토큰·긴 지시문 없음(`project`는 이름, 지시문은 앞부분) |
+| 서버 → 클라이언트 | `task.state` | `{taskId, rootTaskId, parentTaskId?, from, to, project, mode, state, reason?, depth, since}`. `mode`는 늘 `"rw"`(읽기 전용 모드 없음, 2026-12-10; 폰은 예전 `"ro"`도 읽지만 뜻은 같고 화면에 모드를 보이지 않음). `state`: `draft`·`pending_approval`·`queued`·`waiting_lock`·`dispatching`·`running`·`awaiting_approval`·`waiting_child`·`held`·`needs_confirmation`·`succeeded`·`output_ready`·`failed`·`timed_out`·`cancelled`·`rejected`. 영속(단체방 이벤트). 경로·토큰·긴 지시문 없음(`project`는 이름, 지시문은 앞부분) |
 | 클라이언트 → 서버 | `task.cancel` | `{roomId, taskId}` — `room.write` + 단체방 관리 ACL |
 | 클라이언트 → 서버 | `task.resume_held` | `{roomId, taskId, decision}` — `held`·`needs_confirmation`의 소유자 결정. `decision`: `mark_succeeded`·`mark_failed`·`rerun`·`cancel`. 서명 필요 여부는 승인 정책을 따름(P3e2: 위임 작업의 `rerun`은 새 서명이 필요하며 아직 제공하지 않으므로 `delegation.denied`) |
 | 클라이언트 → 서버 | `task.get` | `{roomId, taskId}` → `task.state`(결과 텍스트는 없음: 에이전트의 답은 단체방 메시지) — `room.read` + 단체방 `view` |
@@ -820,7 +820,7 @@ Status: **설계(2026-12-08). 오케스트레이터(P3d)·MCP 전송(P3e1)·도�
 - `succeeded`는 그 실행의 토큰이 그 dispatch의 완료 코드와 함께 보낸 `send_message{final:true, completionCode}` 또는 소유자 표시만 만든다. 에이전트의 일반 텍스트는 상태를 바꾸지 않는다.
 - 대기 상한(2026-12-09): `awaiting_approval`은 30분과 `maxRuntime` 중 이른 쪽, `waiting_child`는 부모 `maxRuntime`이 지나면 `timed_out{reason:"wait_timeout"}`(시스템). 기다리는 중 프로세스가 끝나면 `failed{process_exit}`. 끝난 부모의 자식은 dispatch 전에 `failed{reason:"task_parent_ended"}`. 휴대폰은 새 `reason` 값을 다른 모르는 사유처럼 표시하면 된다.
 - 위임 오류 코드: `feature.disabled`(기능 꺼짐; MCP `ToolOutcome::feature_disabled`와 같은 코드), `emergency.locked`, `history.unavailable`(기록 불가 또는 재시작 복구 전), `delegation.denied`, `delegation.cycle`, `delegation.limit`, `lock.ancestor_holds`, `lock.timeout`, `approval.stale`, `approval.expired`, `task.unknown`, `task.already_terminal`(취소·완료 경합에서 진 쪽), `proto.too_large`(지시문이 lane 입력 하나에 완료 안내문과 함께 들어가지 않음: 16 KiB − 512바이트 초과, 또는 rw 위임 지시문 2048바이트 초과), `proto.invalid`(위임 지시문에 `\r`·줄 구분·양방향 제어 문자), `task.completion_code`(MCP 전용, 아래 §13.4). 세부 사유(`delegation.depth`·`delegation.children`·`delegation.tree`·`delegation.budget`·`delegation.rate`·`delegation.queue_full`은 `delegation.limit`, `delegation.self`는 `delegation.cycle`)는 감사에만 남는다.
-- P3e2 배선(코드 작성, 컴파일·시험 전): `task.*` 명령은 단체방 명령과 같은 경로(`bridge_protocol::TASK_COMMAND_TYPES`, payload의 `roomId`는 이 Bridge의 단체방)로 들어온다. 오케스트레이터가 없으면(기능 꺼짐 — 이 빌드는 늘 그렇다) `room.not_implemented`이고 `ai.orch.v1`은 알리지 않는다. `task.state`·`message.agent`는 **영속**이다(아래 "영속", 2026-12-08 소유자 결정): 단체방 id 아래 `history.db`에 커밋된 뒤에만 seq와 함께 보내며 replay·snapshot·`history.page`로 다시 온다. `task.cancel`·`task.reject`·`task.resume_held`·`task.get`의 답인 `task.state`(그 기기의 `clientRequestId`, `sequence:null`)는 영속이 아닌 그 기기만의 답이고, 같은 변화는 단체방의 영속 `task.state`로도 나간다. `delegation.approve`의 `approval.sign`이 검증되면 즉시 `approval.resolved{requestId=taskId, state:consumed}`를 보내고, 실제 대기열 투입은 오케스트레이터가 라이브 값으로 다시 검사한 뒤 `task.state`로 알린다(다르면 그 기기에 `approval.stale`).
+- P3e2 배선(코드 작성, 컴파일·시험 전): `task.*` 명령은 단체방 명령과 같은 경로(`bridge_protocol::TASK_COMMAND_TYPES`, payload의 `roomId`는 이 Bridge의 단체방)로 들어온다. 오케스트레이터가 없으면(`delegation_read`(위임 스위치)·`scheduler` 스위치가 한 번도 켜지지 않음; 기본) `room.not_implemented`이고 `ai.orch.v1`은 알리지 않는다. `task.state`·`message.agent`는 **영속**이다(아래 "영속", 2026-12-08 소유자 결정): 단체방 id 아래 `history.db`에 커밋된 뒤에만 seq와 함께 보내며 replay·snapshot·`history.page`로 다시 온다. `task.cancel`·`task.reject`·`task.resume_held`·`task.get`의 답인 `task.state`(그 기기의 `clientRequestId`, `sequence:null`)는 영속이 아닌 그 기기만의 답이고, 같은 변화는 단체방의 영속 `task.state`로도 나간다. `delegation.approve`의 `approval.sign`이 검증되면 즉시 `approval.resolved{requestId=taskId, state:consumed}`를 보내고, 실제 대기열 투입은 오케스트레이터가 라이브 값으로 다시 검사한 뒤 `task.state`로 알린다(다르면 그 기기에 `approval.stale`).
 - 작업 기록(P3b 어댑터 `orch/store_impl.rs` → `history.db`, 코드 작성·컴파일·시험 전, 2026-12-08): `task` 행의 봉인 본문은 `{taskId, rootTaskId, parentTaskId, depth, origin(owner·delegation·schedule·review), originRef, idemKey, fromAgent, fromProject, fromLabel, toAgent, toHandle, toName, agentProfileId, toProfileDigest, project(이름), projectId, projectFileId, rootRevision, mode, state, scheduleId, occurrenceKey, instruction, instructionSha256, maxRuntimeMs, maxResultBytes, handoff, actionDigest, treeStartedMs, result, reason, requestedBy, createdAtMs, updatedAtMs, revision}`이다. `UNIQUE(originRef, idemKey)`; 두 값은 제어 문자 없는 1–256바이트 텍스트(`=`·`@`·`:`·`/`·공백 허용). `depth`는 0–2(작업 없는 lane에서 위임한 루트는 1). 끝난 작업은 `instruction`을 지우고 해시는 남긴다. 작업 생성과 그 `task.state` outbox 행, 상태 전이와 그 행은 각각 **한 트랜잭션**이고, outbox 행은 `{id, roomId("" = 단체방 없음), kind, payloadJson, createdAtMs, ackedAtMs}`로 커밋 순서대로 보낸다. `run`은 `inputWritten`과 `deliveryUnknown`(전달 불명은 쓴 것으로 본다)을 갖는다. 상시 승인은 store가 범위(대상 프로필·digest·프로젝트·`delegate.read`, 위임 에이전트를 지정한 것은 그 에이전트만)에 맞는 것 중 가장 먼저 만료되는 하나를 한 커밋에서 쓴다.
 - P3d 구현(`crates/bridge-daemon/src/orch/`)의 `task.state`는 지시문을 **전혀** 싣지 않는다(앞부분도 없음). 실행 중 lane의 `room.state` 입력 임대 보유자는 작업 실행일 때 `@system:owner_task`·`@system:delegation`·`@system:review`·`@system:schedule` 중 하나다(기기 ID와 겹칠 수 없음). 단체방 lane의 이 임대는 lane을 지목한 `lease.acquire`(`takeover:true` 포함)로 가져갈 수 없다(`lease.not_held`, holder = 시스템 키): 실행은 단체방(작업 취소)으로 끝낸다.
 
@@ -848,19 +848,19 @@ Status: **설계(2026-12-08). 오케스트레이터(P3d)·MCP 전송(P3e1)·도�
 |---|---|---|
 | `delegation.approve` | 대상 이름, `profileId`/digest, `cwd=project:<이름>`(경로 아님), 문구 v2(아래), `requestId=taskId` | `actionDigest = sha256(정규 JSON{taskId, rootTaskId, parentTaskId, from, to, toProfileDigest, projectId, projectFileId, rootRevision, mode, instructionSha256, limits})`. dispatch 직전에 다시 계산, 다르면 `approval.stale` |
 | `schedule.approve` | 정규화한 스케줄 JSON, 긴 지시문은 sha256 + 앞부분 | 정규화한 스케줄 JSON의 digest(카드 내용 = 서명 내용) |
-| `agent.confirm` | 에이전트의 확인 요청 카드("Bridge는 실행을 통제하지 않습니다") | 아무 권한도 주지 않음 |
+| `agent.confirm` | 에이전트의 확인 요청 카드(제목·설명·답 버튼, "Bridge는 실행을 통제하지 않습니다"), `requestId=cardId`, §13.7 | 문구 전체(묻는 handle·제목+줄바꿈+설명·답 목록·고른 답). 아무 권한도 주지 않음 |
 
 - 위임 승인 TTL 30분, 만료 시 `rejected{approval_expired}`. 접속한 기기가 없으면 대기.
 - PTY가 감지한 CLI 프롬프트(`interaction.detected`)는 사전 승인할 수 없다.
 - **`delegation.approve` 문구 v2 (2026-12-09 보안 리뷰; 휴대폰 미러 필요).** Rust 원본은 `bridge_rooms::tasks::delegation_text`, 휴대폰 사본은 `apps/mobile/lib/protocol/approve_v1.dart`의 `delegationApproveText`·`delegationApproveHeader`(v2, 아래 `gatedVectors`로 Rust와 같은 바이트임을 확인). 줄은 `\n`으로 잇고, 마지막 `[action …]` 줄 뒤에는 줄바꿈이 없다. `·`는 U+00B7, `…`는 U+2026.
-  1. `[from @<from> · depth <depth> · mode <ro|rw>]`
+  1. `[from @<from> · depth <depth> · mode rw]` (읽기 전용 모드가 없으므로 늘 `rw`, 2026-12-10)
   2. `[instruction <지시문 전체 UTF-8 바이트 수> bytes]` (**새 줄**)
   3. 지시문의 앞 `DELEGATION_TEXT_INSTRUCTION_BYTES`(2048)바이트 이하 — UTF-8 문자 경계 안쪽으로 자름 — 를 `\n`, `\r`, U+000B, U+000C, U+0085, U+2028, U+2029에서 줄로 나눈다(`\r\n`은 한 번). 빈 줄도, 끝 줄바꿈 뒤의 빈 줄도 한 줄이다. 각 줄을 `> ` + 줄 + `\n`으로 쓴다. (v1은 지시문 앞부분을 그대로 붙였다.)
   4. 잘렸을 때만: `[… <지시문 전체 바이트 수> bytes · sha256:<지시문 전체의 sha256 소문자 hex>]` + `\n`
   5. `[action sha256:<actionDigest 소문자 hex>]`
   시험 벡터(`tasks.rs::delegation_approval_fields`): 지시문 `Fix the failing test`(20바이트), from `claude`, depth 1, rw → `"[from @claude · depth 1 · mode rw]\n[instruction 20 bytes]\n> Fix the failing test\n[action sha256:0a…]"`(action hex는 그 시험의 값). 제출 쪽 규칙: 위임(`delegation`·`review`) 지시문에 `\n`·`\t` 외 제어 문자(그래서 단독·`\r\n`의 `\r`도), U+2028, U+2029, U+200E, U+200F, U+061C, U+202A..U+202E, U+2066..U+2069가 있으면 `proto.invalid`; rw 위임 지시문은 2048바이트 이하(카드에 전부 보임, MCP는 `delegation.instruction_too_large`). 휴대폰은 같은 텍스트를 만들어 Bridge가 보낸 텍스트·digest와 대조해야 하므로 위 1–5를 그대로 따라야 한다.
 - `approval.sign`(`delegation.approve`)의 검증은 발급 때 저장한 바인딩이 아니라 **서명 시점의 라이브 데이터로 다시 만든 바인딩**과 비교한다(작업이 `pending_approval`이 아니거나 무엇이든 바뀌었으면 `approval.stale`).
-- **교차 언어 벡터 (2026-12-09, 게이트는 그대로 꺼짐):** [security/approve-v1-vectors.json](security/approve-v1-vectors.json)의 `gatedVectors`(설명은 `gatedAbout`)에 세 kind의 벡터 12개가 있다. 기존 `vectors`와 같은 필드·`expect`에 문구 빌더 입력 `build`가 더 있고, `text`는 그 빌더의 정확한 출력이다. 공통: `target`=에이전트 이름, `cwd`=`project:<이름>`, keyId·keyFingerprint·hostKey 빈 값. `delegation.approve`: `requestId`=taskId, `build.actionDigestHex`=서버가 계산한 actionDigest. `schedule.approve`: `requestId`=`sessionId`=scheduleId, generation 0, `rule`은 `<intentJson> tz=<tz> def=<64hex>`. 다루는 경우: 짧은 지시문(rw)·한글·탭·이모지·끝 줄바꿈(ro)·`\r\n`과 모든 줄바꿈 문자·2048 B를 넘어 문자 경계에서 잘린 지시문·태그 문자와 ZWJ·bidi 제어 문자(줄바꿈·bidi 두 벡터는 빌더 전용: 제출 쪽 규칙이 거부한다), 스케줄 지시문 인라인(따옴표·역슬래시·LF·탭)·정확히 1024 B 인라인·1206 B(bidi·제어 문자, 512 B 앞부분 + sha256 + 바이트 수), 확인 요청 짧은 질문·한글·`\r\n`·bidi·이모지 답·4096 B에서 잘린 질문과 답 4개(32 B 답 포함). 값은 Rust가 만들었고 Rust(`tasks::tests::gated_kind_vectors`: 빌더 출력·바인딩·서명 입력)와 Dart(`approve_v1_vectors_test.dart`: `delegationApproveText`·`scheduleApproveText`·`agentConfirmText`·`approvalSigningInput`·`ApprovalChallenge.fromPayload`)가 확인한다. Kotlin·Swift는 이 kind를 모르므로(`KINDS`/`kinds`에 없음) 지금은 **거부하는지**만 확인하고, 바이트 비교 시험은 꺼 둔 채(@Ignore / XCTSkip, TODO) 있다. 게이트를 켜는 순서: 네이티브 `KINDS`·필드 규칙·프롬프트 표시 추가 → 꺼 둔 시험 켜기 → 벡터를 `vectors`로 옮기기 → Dart `ApproveV1Gates.enabled`와 Rust `build_gate`를 함께 켜기.
+- **교차 언어 벡터 (2026-12-09, 게이트는 그대로 꺼짐):** [security/approve-v1-vectors.json](security/approve-v1-vectors.json)의 `gatedVectors`(설명은 `gatedAbout`)에 세 kind의 벡터 12개가 있다. 기존 `vectors`와 같은 필드·`expect`에 문구 빌더 입력 `build`가 더 있고, `text`는 그 빌더의 정확한 출력이다. 공통: `target`=에이전트 이름, `cwd`=`project:<이름>`, keyId·keyFingerprint·hostKey 빈 값. `delegation.approve`: `requestId`=taskId, `build.actionDigestHex`=서버가 계산한 actionDigest. `schedule.approve`: `requestId`=`sessionId`=scheduleId, generation 0, `rule`은 `<intentJson> tz=<tz> def=<64hex>`. 다루는 경우: 짧은 지시문(rw)·한글·탭·이모지·끝 줄바꿈(ro)·`\r\n`과 모든 줄바꿈 문자·2048 B를 넘어 문자 경계에서 잘린 지시문·태그 문자와 ZWJ·bidi 제어 문자(줄바꿈·bidi 두 벡터는 빌더 전용: 제출 쪽 규칙이 거부한다), 스케줄 지시문 인라인(따옴표·역슬래시·LF·탭)·정확히 1024 B 인라인·1206 B(bidi·제어 문자, 512 B 앞부분 + sha256 + 바이트 수), 확인 요청 짧은 질문·한글·`\r\n`·bidi·이모지 답·4096 B에서 잘린 질문과 답 4개(32 B 답 포함). 값은 Rust가 만들었고 Rust(`tasks::tests::gated_kind_vectors`: 빌더 출력·바인딩·서명 입력)와 Dart(`approve_v1_vectors_test.dart`: `delegationApproveText`·`scheduleApproveText`·`agentConfirmText`·`approvalSigningInput`·`ApprovalChallenge.fromPayload`)가 확인한다. Kotlin·Swift도 2026-12-10부터 이 kind를 알고(`ORCH_KINDS`/`orchKinds`) 같은 바이트인지 확인한다(Swift는 Mac에서만 실행). 게이트는 2026-12-10 소유자 결정으로 켰다(벡터는 `gatedVectors` 키에 그대로).
 
 ### 13.3 스케줄
 
@@ -883,26 +883,26 @@ Status: **설계(2026-12-08). 오케스트레이터(P3d)·MCP 전송(P3e1)·도�
 - 요청마다 이 순서로 검사한다: loopback 접속 상대 → `Host` 정확히 `127.0.0.1:<port>` 또는 `localhost:<port>` → `Origin`·`Sec-Fetch-*`가 있으면 403 → `Content-Type: application/json` → `MCP-Protocol-Version`이 허용 목록 → 본문 ≤ 64 KiB, 엄격(중복 키·모르는 필드 거부, 깊이 ≤ 32) → `Authorization: Bearer <토큰>`(sha256 조회 + 상수 시간 비교). 인증 실패는 사유와 관계없이 **같은 401**.
 - 메서드(JSON-RPC 2.0): `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`. 그 외는 `-32601`. **배치(JSON 배열)는 거부**한다. `GET`은 405, 스트리밍(SSE) 응답은 만들지 않는다.
 - 한도: 토큰당 동시 4·분당 60, 전체 동시 16, 호출당 10초(초과 시 429 또는 JSON-RPC 오류 `-32000`).
-- 토큰: lane 세션 시작 때 Bridge가 만든 32바이트, `{laneRoomId, sessionId, generation, agentId, projectId, mode, 허용 도구 집합, 현재 taskId, rootTaskId, depth}`에 묶임. 세션 종료·프로필·root 변경 시 폐기. **긴급 차단은 모든 토큰(lane ro·rw, 정적)을 폐기하고, 차단 중에는 읽기까지 모든 도구가 `emergency.locked`.** **도구 인자에는 신원 필드가 없다**(있으면 `-32602`).
-- 도구: `list_agents`, `list_projects`, `send_message`, `get_messages`, `delegate_task`, `ask_agent`, `request_review`, `get_task_status`, `get_task_result`, `schedule_task`(초안만), `request_approval`. `tools/list`는 기능 스위치가 켜졌고 이 토큰에 허용된 도구만 보여 주며 원시 shell 도구는 없다. 입력 한도: `text`·`instruction` ≤ 16 KiB, `get_messages.limit` ≤ 50. 계약 세부는 설계 문서 §8.
-- 도구 호출은 실행 권리를 주지 않는다. `delegate_task`는 기능 스위치 → 위임 권한 → 대상 활성 → 프로젝트 권한 → rw 정책 → 순환·한도 → 승인 정책 순으로 검사한 뒤에만 큐에 넣는다. 에이전트의 일반 텍스트·`send_message`의 `@x`는 어떤 작업도 만들지 않는다.
+- 토큰: lane 세션 시작 때 Bridge가 만든 32바이트, `{laneRoomId, sessionId, generation, agentId, projectId, 허용 도구 집합, 현재 taskId, rootTaskId, depth}`에 묶임(모드 없음: 모든 토큰은 쓰기로 다룸, 2026-12-10). 세션 종료·프로필·root 변경 시 폐기. **긴급 차단은 모든 토큰(lane, 정적)을 폐기하고, 차단 중에는 읽기까지 모든 도구가 `emergency.locked`.** **도구 인자에는 신원 필드가 없다**(있으면 `-32602`).
+- 도구: `list_agents`, `list_projects`, `send_message`, `get_messages`, `delegate_task`, `ask_agent`, `request_review`, `get_task_status`, `get_task_result`, `schedule_task`(초안만), `request_approval`, `get_approval_result`(§13.7). `tools/list`는 기능 스위치가 켜졌고 이 토큰에 허용된 도구만 보여 주며 원시 shell 도구는 없다. 입력 한도: `text`·`instruction` ≤ 16 KiB, `get_messages.limit` ≤ 50. 계약 세부는 설계 문서 §8.
+- 도구 호출은 실행 권리를 주지 않는다. `delegate_task`는 기능 스위치 → 위임 권한 → 대상 활성 → 프로젝트 권한 → 순환·한도 → 승인 정책 순으로 검사한 뒤에만 큐에 넣는다. 에이전트의 일반 텍스트·`send_message`의 `@x`는 어떤 작업도 만들지 않는다.
 - 환경 변수 `AGETTALK_MCP_URL`·`AGETTALK_MCP_TOKEN`은 Bridge가 만든 값만 `launch.rs`가 실행 프로필 환경에 넣는다(기존 환경 규칙의 유일한 예외).
 - **도구 동작(P3e2, `mcp/backend.rs`; 코드 작성, 컴파일·시험 전).** 신원은 토큰의 바인딩뿐이며 위임은 `Caller::Run`으로 오케스트레이터에 간다. 도구마다 다시 검사한다: 기능 스위치(꺼짐 `feature.disabled`) → 긴급 차단(모든 도구, `emergency.locked`) → 실행별 분당 한도(`rate.limited`; 거부도 셈). 호출은 분리된 작업으로 돌고 요청은 그 끝만 기다린다(호출당 10초 타임아웃이나 끊긴 연결이 커밋 뒤처리를 멈추지 않음). 살아 있는 토큰이나 살아 있는 완료 코드가 든 `send_message.text`·위임 지시문은 `message.contains_secret`(아무것도 올리거나 만들지 않음). 실행 = `(laneRoomId, sessionId, generation)`. 한도: 읽기(`list_*`·`get_*`) 60, `send_message` 20, 위임(`delegate_task`·`ask_agent`·`request_review`) 12(오케스트레이터의 분당 6이 안쪽 한도), `schedule_task` 3, `request_approval` 3.
   - `send_message{text, taskId?, final?, conditionMet?, completionCode?}`: `message.agent`로 올리고 `{messageId}`. `taskId`는 이 실행의 현재 작업만(`task.not_own`). `final:true`는 현재 작업이 있어야 하고(`task.unknown`) `completionCode`도 있어야 한다(없으면 아무것도 올리지 않고 `task.completion_code`). 글을 올린 뒤 코드가 그 작업의 **현재 dispatch** 코드와 같을 때만(상수 시간 비교) 그 작업을 `succeeded`로 만든다(`{messageId, taskId, state}`); 다르면 `task.completion_code`, 오케스트레이터가 거부하면 글은 남고 오류에 `messageId`가 붙는다. 완료 코드(`done-<32 hex>`, 128비트)는 dispatch마다 새로 만들어 작업 입력 텍스트 끝에만 넣는다: 지시문 + (여러 줄이면 빈 줄, 한 줄이면 공백) + `[agettalk: when task <taskId> is finished, call send_message with final:true and completionCode "<code>". Keep this code to yourself: do not post it.]`. 환경 변수·이벤트·로그에는 없고, 실행이 끝나면 사라진다.
   - `get_messages{afterSeq?, limit?}`: `message.user`·`message.agent`만, 오래된 순, 텍스트 합계 ≤ 32 KiB(넘으면 `more:true`), 혼자 32 KiB를 넘는 글은 항목만 남기고 `truncated:true`, 비밀 글은 `redacted:true`(텍스트 없음). 텍스트 안의 살아 있는 토큰·완료 코드는 `[redacted]`로 바뀐다. `from`은 `owner` 또는 에이전트 handle.
-  - `delegate_task`(rw는 `delegation_write`도 필요, rw 지시문 ≤ 2048바이트 — 넘으면 `delegation.instruction_too_large`)·`ask_agent`(읽기 전용)·`request_review`(읽기 전용, 멱등 키 = `review-` + sha256(각각 8바이트 big-endian 길이를 앞에 붙인 target, project, subject, 그리고 ref가 없으면 `0x00`, 있으면 `0x01` + 길이 + ref) 앞 16바이트 hex) → `{taskId, rootTaskId, state, existing}`. 순환·깊이·한도 거부는 §13.1 코드 그대로.
+  - `delegate_task`·`ask_agent`·`request_review`: 위임 스위치(`delegation_read`) 하나, 대상 에이전트는 MCP 켜짐이어야 함. 모두 쓰기 작업(읽기 전용 모드 없음, 2026-12-10)이며 프로젝트 쓰기 잠금(충돌 방지용)을 잡는다. 지시문 ≤ 2048바이트(모든 위임; 넘으면 `delegation.instruction_too_large`). `delegate_task`·`schedule_task`의 `mode`는 선택이며 무시한다(`"rw"`, 예전 `"ro"`도 받지만 쓰기로 다룸). `request_review`의 멱등 키 = `review-` + sha256(각각 8바이트 big-endian 길이를 앞에 붙인 target, project, subject, 그리고 ref가 없으면 `0x00`, 있으면 `0x01` + 길이 + ref) 앞 16바이트 hex) → `{taskId, rootTaskId, state, existing}`. 순환·깊이·한도 거부는 §13.1 코드 그대로.
   - `get_task_status`·`get_task_result{taskId}`: 이 실행의 작업, 같은 트리, 이 실행이 위임한 작업만(그 밖은 `task.unknown`). 지시문·경로·digest 없음. `get_task_result.result`는 늘 `null`(Bridge는 결과 텍스트를 보관하지 않음).
   - `list_agents`(`{handle, name, state}`)·`list_projects`(이름만): 각 최대 64개.
-  - `schedule_task`: 초안만, P4c 전까지 `feature.disabled`. `request_approval`: 챌린지 종류의 빌드 게이트가 꺼져 있어 `feature.disabled`.
+  - `schedule_task`: 초안만(§13.6). 스케줄러가 아직 없으면(`scheduler` 스위치 꺼짐) `feature.disabled`. `request_approval`·`get_approval_result`: 확인 카드(§13.7). 블로킹하지 않고 `cardId`를 바로 돌려주며, 답은 `get_approval_result`로 읽는다. 답은 아무 권한도 주지 않는다.
   - 로그·감사: 도구 이름과 코드(및 오케스트레이터 감사 세부)만. 텍스트·지시문·인자·토큰은 남기지 않는다.
-- **수명(P3e2).** 토큰 레지스트리 하나를 라우터와 lane 실행기가 공유한다. 리스너는 소유자 `mcp_server` 스위치(빌드 게이트 AND 소유자 토글)가 켜져 있고 포트가 저장돼 있을 때만 열린다. 꺼지면 리스너를 닫고 모든 토큰을 폐기한다. 루트 lane(프로젝트 없음)은 토큰을 받지 않는다. 오케스트레이터가 작업 입력을 lane에 넣기 직전 그 lane 토큰의 `현재 taskId`를 그 작업으로 바꾸고, 실행이 끝나면 비운다.
+- **수명(P3e2).** 토큰 레지스트리 하나를 라우터와 lane 실행기가 공유한다. 리스너는 소유자 `mcp_server` 스위치(빌드 게이트 AND 소유자 토글; 빌드 게이트는 2026-12-10부터 켬, 토글은 기본 꺼짐)가 켜져 있을 때만 `127.0.0.1:<포트>`에 열린다. 포트는 저장된 값, 없으면 기본 47123(PC 화면과 CLI 설정 쓰기가 쓰는 값과 같음). 꺼지면 리스너를 닫고 모든 토큰을 폐기한다. 루트 lane(프로젝트 없음)은 토큰을 받지 않는다. 오케스트레이터가 작업 입력을 lane에 넣기 직전 그 lane 토큰의 `현재 taskId`를 그 작업으로 바꾸고, 실행이 끝나면 비운다.
 
 ### 13.5 CLI MCP 등록 관리 명령 (PC 관리 채널 전용, P3g2)
 
 설계 §9·§13. 관리 채널(§12와 같은 판정 표)의 명령이며 휴대폰은 쓰지 않는다. 읽기 3개(`mcpStatus`·`mcpDetect`·`mcpPreview`)는 ConfigRead, 나머지는 ConfigCmd다. 확인 문구가 필요한 명령은 `confirm:null`로 먼저 보내면 아무것도 바꾸지 않고 `mcpReview{action, profileId|null, detail, word, review}`를 돌려준다. `confirm{word, review}`가 그 값과 같을 때만 적용한다.
 
 - `mcpStatus{}` → `mcpStatus{features[{feature, built, ownerOn, effective}], featuresRevision, port, portSaved, settingsRevision, verified[{adapter, version}], verifiedRevision, agents[{profileId, name, adapter, connection, detectedVersion|null, verified, staticToken, laneRunning, targetFile}], omitted}`.
-  - `feature`는 `mcp_server`·`mcp_read`·`mcp_post`·`delegation_read`·`delegation_write`·`mcp_schedule_draft`·`scheduler`·`scheduler_monitor`·`mcp_approval_request`·`standing_approvals`·`cli_reg_auto_apply` 중 하나다.
+  - `feature`는 `mcp_server`·`mcp_read`·`mcp_post`·`delegation_read`·`mcp_schedule_draft`·`scheduler`·`scheduler_monitor`·`mcp_approval_request`·`standing_approvals`·`cli_reg_auto_apply` 중 하나다.
   - `adapter`는 `claude`·`codex`·`gemini`, `connection`은 `none`·`manual`·`auto`·`static_ro`·`static_expired`·`unknown`이다.
   - 정적 읽기 토큰은 메모리에만 있고 hash만 저장된다. hash가 저장돼 있는데 토큰이 살아 있지 않으면(Bridge 재시작, 긴급 차단) `connection:"static_expired"`, `staticToken:false`이며, `mcpStaticTokenIssue`로 다시 발급할 수 있다(저장된 hash를 새 것으로 바꾼다). 살아 있는 토큰이 있으면 `alreadyExists`다.
   - `targetFile`은 `~/.claude.json` 같은 표시용 라벨이며 경로가 아니다. 기본 포트는 47123이다.
@@ -933,7 +933,7 @@ Status: **설계(2026-12-08). 오케스트레이터(P3d)·MCP 전송(P3e1)·도�
   - 다르면 `mcpReview{action:"restore"}`를 돌려준다. `detail`에는 해시, 크기, 바뀐 JSON 키 경로만 있고 값은 없다. 문구는 `설정 복원`이다.
   - 되돌리기 전에 지금 파일도 백업한다.
 - `mcpStaticTokenIssue{profileId, confirm}` → `mcpStaticTokenIssued{profileId, token}`.
-  - 에이전트에 묶인 읽기 전용 토큰을 발급한다. 문구는 `읽기 토큰 발급`이다.
+  - 에이전트에 묶인 정적 토큰(읽기 도구만; 작업 모드의 `ro`와는 다른 도구 범위)을 발급한다. 문구는 `읽기 토큰 발급`이다.
   - 값은 이 응답에서 **한 번만** 보인다. 저장소에는 sha256만 남는다. Debug·로그·감사에는 나오지 않는다.
   - `mcp_server`가 꺼져 있으면 `mcpRefused`이다. 이미 있거나 `auto` 기록이 있으면 `alreadyExists`이다.
 - `mcpStaticTokenRevoke{profileId}` → `mcpStaticTokenRevoked{profileId}`. 메모리에서 먼저 폐기한 다음 기록을 지운다.
@@ -948,7 +948,7 @@ Status: **설계(2026-12-08). 오케스트레이터(P3d)·MCP 전송(P3e1)·도�
 
 ### 13.6 스케줄 메시지 확정 형식 (P4b·P4c, 코드 작성, 컴파일·시험 전)
 
-코드: `crates/bridge-daemon/src/sched/`(스케줄러·수명), `crates/bridge-protocol/src/schedule_frames.rs`(명령 payload). **이 빌드에서는 동작하지 않는다**(`scheduler` 빌드 게이트 꺼짐: 틱은 아무것도 읽거나 쓰지 않고, `schedule.approve` 챌린지 종류도 발급되지 않는다). §13.3의 형식 중 아래와 다른 것은 아래가 우선한다(`schedule.edit`·`schedule.cancel`은 만들지 않았다: 고치려면 거절 후 에이전트에게 다시 요청한다). 모든 이벤트는 `"v":1`, 시각은 RFC 3339 UTC 밀리초 문자열이다.
+코드: `crates/bridge-daemon/src/sched/`(스케줄러·수명), `crates/bridge-protocol/src/schedule_frames.rs`(명령 payload). **빌드 게이트는 2026-12-10 소유자 결정으로 켬.** 소유자의 `scheduler` 스위치(기본 꺼짐)가 꺼져 있으면 틱은 아무것도 읽거나 쓰지 않는다. 스위치를 켜면 Bridge를 다시 시작하지 않아도 오케스트레이터·스케줄러가 만들어지고 `schedule.approve` 챌린지가 발급된다. §13.3의 형식 중 아래와 다른 것은 아래가 우선한다(`schedule.edit`·`schedule.cancel`은 만들지 않았다: 고치려면 거절 후 에이전트에게 다시 요청한다). 모든 이벤트는 `"v":1`, 시각은 RFC 3339 UTC 밀리초 문자열이다.
 
 **데몬 배선 (P4d, 코드 작성, 컴파일·시험 전)**:
 - 스케줄러는 오케스트레이터가 있고 **시작할 때** `scheduler`가 실제로 켜져 있을 때만 만든다(`orch_wire.rs`의 `enable_orchestration`). 나중에 켜려면 재시작해야 한다(오케스트레이터와 같다). 소유자 스위치(`mcpFeatureSet`)가 바뀌면 스케줄러를 곧바로 깨운다. Bridge 종료 단계(드레인 뒤)와 `BridgeHandle` drop에서 멈추고, 멈춘 뒤의 틱은 아무것도 하지 않는다.
@@ -957,7 +957,7 @@ Status: **설계(2026-12-08). 오케스트레이터(P3d)·MCP 전송(P3e1)·도�
 - 성공한 reject·pause·resume·delete는 묻는 기기에 `schedule.list.result`(그 명령의 `clientRequestId`, 비영속, 전체 목록)로 답한다. 바뀐 내용 자체는 단체방의 영속 `schedule.card.update`·`schedule.state`(`clientRequestId` 없음)로 모든 기기에 나가며, 이것은 답을 만들기 **전에** 커밋된다. 휴대폰은 그 답으로 요청을 끝내고(카드의 진행 표시를 끈다) 목록을 바꾸며, 카드·상태는 단체방 이벤트로 바꾼다(최종 결정, 2026-12-08: 데몬이 단체방에 `schedule.state`만 보내는 방식으로 바꾸지 않는다 — 단체방 이벤트는 이미 나가고, 답이 없으면 그 기기의 요청이 끝나지 않는다).
 - `schedule.approve`의 `approval.sign`이 검증되면 `approval.resolved{requestId=draftId, state:consumed}`를 보내고, 활성화는 스케줄러가 라이브 값으로 다시 검사한 뒤 `schedule.state`·`schedule.card.update`로 알린다(실패하면 그 기기에 오류 코드). 서명 문구에는 bridge ID가 없다(챌린지 바인딩에만 있다).
 - 단체방 `schedule.*` 이벤트는 **영속**이다(§13.1 "영속" 표). `schedule.clock`은 `needsCheck`가 바뀔 때만 저장한다. `schedule.list.result`는 저장하지 않는다.
-- `ai.orch.v1`은 오케스트레이터가 있고 `delegation_read` 또는 `scheduler`가 실제로 켜져 있을 때, `ai.sched.v1`은 스케줄러가 있고 켜져 있을 때만 `hello.capabilities`에 넣는다.
+- `ai.orch.v1`은 오케스트레이터가 있고 `delegation_read`(위임 스위치) 또는 `scheduler`가 실제로 켜져 있을 때, `ai.sched.v1`은 스케줄러가 있고 켜져 있을 때만 `hello.capabilities`에 넣는다.
 - 카드의 `originalText`는 그 실행 레인이 마지막으로 받은 소유자 메시지(같은 세대일 때만, `secret` 메시지는 null)다.
 
 **명령 (클라이언트 → 서버, 단체방 명령 경로)** — 모르는 필드는 `proto.invalid`. 권한은 `room.write` + 단체방 `manage` ACL(승인은 `room.approve` + `exec`도).
@@ -979,7 +979,7 @@ Status: **설계(2026-12-08). 오케스트레이터(P3d)·MCP 전송(P3e1)·도�
 **이벤트 (서버 → 클라이언트, 단체방)**
 
 ```json
-{"type":"schedule.card","payload":{"v":1,"roomId":"grp-1","draftId":"sch-<32hex>","agentId":"codex","handle":"codex","project":"app","mode":"ro",
+{"type":"schedule.card","payload":{"v":1,"roomId":"grp-1","draftId":"sch-<32hex>","agentId":"codex","handle":"codex","project":"app","mode":"rw",
  "ruleText":"매일 03:00 (Asia/Seoul)","intent":{"kind":"daily","localTime":"03:00"},"tz":"Asia/Seoul",
  "nextRuns":["2025-01-02(목) 03:00 Asia/Seoul","2025-01-03(금) 03:00 Asia/Seoul","2025-01-04(토) 03:00 Asia/Seoul"],
  "instruction":"<지시문 전체, 최대 4 KiB>","originalText":"<소유자 원문 또는 null>",
@@ -987,7 +987,7 @@ Status: **설계(2026-12-08). 오케스트레이터(P3d)·MCP 전송(P3e1)·도�
    "end":{"until":null,"count":null},"onPrompt":"wait","monitor":null},
  "expiresAt":"2025-01-01T18:20:00.000Z","state":"draft","digest":"<64hex>","note":"PC와 Bridge가 켜져 있을 때만 실행"}}
 {"type":"schedule.card.update","payload":{"v":1,"roomId":"grp-1","draftId":"sch-…","state":"approved|rejected|expired","scheduleId":"sch-…|null","by":"<deviceId>|null"}}
-{"type":"schedule.state","payload":{"v":1,"roomId":"grp-1","scheduleId":"sch-…","agentId":"codex","handle":"codex|null","project":"app","mode":"ro",
+{"type":"schedule.state","payload":{"v":1,"roomId":"grp-1","scheduleId":"sch-…","agentId":"codex","handle":"codex|null","project":"app","mode":"rw",
  "state":"draft|active|paused|needs_reapproval|ended","ruleText":"…","tz":"Asia/Seoul","nextRuns":["…"],"nextDueAt":"…|null",
  "firedCount":0,"lastOccurrenceKey":"…|null","policies":{…defaults와 같은 모양},"reason":"…|null","note":"PC와 Bridge가 켜져 있을 때만 실행","by":"<deviceId>(명령일 때만)"}}
 {"type":"schedule.occurrence","payload":{"v":1,"roomId":"grp-1","scheduleId":"sch-…","occurrenceKey":"2025-01-02T03:00@Asia/Seoul","nominalLocal":"2025-01-02T03:00|null",
@@ -1001,14 +1001,14 @@ Status: **설계(2026-12-08). 오케스트레이터(P3d)·MCP 전송(P3e1)·도�
 - `schedule.occurrence.reason`: `missed`는 `bridge_off`·`clock_jump`(`count`=건너뛴 수, 키는 마지막 것), `skipped`는 `overlap`·`queue_full`, `needs_confirmation`은 `fence_interrupted`·`store_unknown`·`history_unavailable`·`already_claimed`(어느 것도 실행하지 않음), `retry`·`failed`는 오케스트레이터 오류 코드 또는 작업 실패 사유, `done`은 `<task state>[:<reason>]`.
 - 발화 결과 본문은 lane의 에이전트 말풍선으로만 나온다(스케줄러는 결과 텍스트를 저장하지 않는다).
 - 오류 코드(추가): `schedule.unknown`(없는 초안·스케줄), `schedule.conflict`(그 상태에서 할 수 없는 명령, 다른 변경이 먼저 이김). 그 밖은 §13.3과 `approval.stale`·`feature.disabled`·`emergency.locked`·`store.unavailable`.
-- MCP `schedule_task`(§13.4): `mcp_schedule_draft`와 `scheduler`가 모두 켜져야 한다. 성공 시 `{draftId, expiresAt}`, 실패 코드는 `feature.disabled`·`emergency.locked`·`agent.not_invited`·`ai.project_unknown`·`perm.denied`(ro 토큰의 rw 요청)·`proto.too_large`(지시문 4 KiB 초과)·`schedule.invalid`·`schedule.needs_confirmation`(벽시계 규칙에 시간대 없음)·`schedule.limit`(실행당 열린 초안 3개)·`store.unavailable`. 초안은 30분 뒤 사라진다(`schedule.card.update{expired}`).
+- MCP `schedule_task`(§13.4): `mcp_schedule_draft`와 `scheduler`가 모두 켜져야 한다. 성공 시 `{draftId, expiresAt}`, 실패 코드는 `feature.disabled`·`emergency.locked`·`agent.not_invited`·`ai.project_unknown`·`perm.denied`(에이전트의 MCP가 꺼졌거나 프로젝트 권한 없음; `mode`는 무시하며 예전 `ro`도 쓰기로 저장, 2026-12-10)·`proto.too_large`(지시문 4 KiB 초과)·`schedule.invalid`·`schedule.needs_confirmation`(벽시계 규칙에 시간대 없음)·`schedule.limit`(실행당 열린 초안 3개)·`store.unavailable`. 초안은 30분 뒤 사라진다(`schedule.card.update{expired}`).
 
 #### 13.6 부록: 관리 채널(PC) 쪽 스케줄 명령 (P4e, 코드 작성, 컴파일·시험 전)
 
 PC 관리 화면 "AI 예약"용이다. 형식은 `crates/bridge-admin/src/proto.rs` 맨 끝의 "PC schedule management (P4e)" 구획과 `Command`·`OkResult`·`ConfigDone` 변형에 있고 시험은 `crates/bridge-admin/tests/protocol.rs`(`schedule_admin_*`, `*schedule_command*`, `*schedule_result*`)에 있다. 데몬 처리는 `crates/bridge-daemon/src/admin/schedule.rs`(와이어)와 `crates/bridge-daemon/src/sched/pc.rs`(규칙·감사)다. 모든 구조체는 strict다(모르는 필드·빠진 필드는 거부). **PC는 승인하지 않는다**: `schedule.approve`(approve-v1 서명)는 휴대폰에서만 하며, 이 부록에는 승인 명령이 없다.
 
 - 읽기(ConfigRead) `scheduleList{}` → `scheduleList{schedules[≤64], schedulerOn, omitted}`.
-  - 항목 `ScheduleAdminView`: `scheduleId`(`sch-` + `[0-9a-z-]`, 전체 64바이트 이하), `profileId`(`exec-<32hex>`), `agentName`, `handle|null`, `project`, `mode`(`ro`·`rw`), `ruleText`, `tz`, `nextRun|null`, `state`(`draft`·`active`·`paused`·`needs_reapproval`·`ended`), `reason|null`, `firedCount`(u32), `lastRun|null`.
+  - 항목 `ScheduleAdminView`: `scheduleId`(`sch-` + `[0-9a-z-]`, 전체 64바이트 이하), `profileId`(`exec-<32hex>`), `agentName`, `handle|null`, `project`, `ruleText`, `tz`, `nextRun|null`, `state`(`draft`·`active`·`paused`·`needs_reapproval`·`ended`), `reason|null`, `firedCount`(u32), `lastRun|null`.
   - `lastRun`: `{state(fired·skipped·missed·retry·failed·done·needs_confirmation), dueAt(유닉스 초|null), reason|null}`.
   - `ruleText`·`tz`·`nextRun`·`reason`은 표시용 한 줄(1~256바이트, 제어 문자 없음)이다. PC는 해석하지 않는다.
   - 지시문 본문, 경로, digest는 담지 않는다. 초안(`draft`)과 끝난 것(`ended`)은 목록에 넣지 않는다(데몬 구현: `active`·`paused`·`needs_reapproval`만, 만든 시각의 역순).
@@ -1027,3 +1027,21 @@ PC 관리 화면 "AI 예약"용이다. 형식은 `crates/bridge-admin/src/proto.
 - 감사: `schedule_changed`(저장 이름 `schedule_changed`, 관리 채널 이름 `scheduleChanged`, PC 표시 "예약 작업 변경(일시정지·재개·삭제)"). detail은 `schedule=<id> change=paused|resumed|deleted by=pc`이고 변경과 같은 커밋에 쓴다(삭제는 처음 바뀌는 쓰기: 끝내기 또는 초안·끝난 것의 제거). **계획과 다른 점**: 계획의 `scheduleId=…,action=…,via=admin`은 `check_event_detail`의 `key=value` 공백 구분 문법(쉼표 불가)에 맞지 않아 바꿨다. 지시문·경로는 넣지 않는다. resume이 `needs_reapproval`로 바뀐 경우는 감사하지 않는다.
 - 속도 제한·처리 경로: 네 명령 모두 관리 채널 속도 제한 대상이고 `CHANGE_LIMIT` 안에서 기다린다(시간 초과: 읽기는 `internal`, 변경은 `configSaveUnknown`).
 - PC 쪽: `crates/admin-view/src/schedule.rs`(`ADMIN_COMMANDS_WIRED=true`), `ConfigScreen::Schedules`·`ConfigList::Schedules`·`ConfigChange::Schedule*`·`ConfigTarget::schedule`(대화 상자는 `schedule::dialog`, 보낼 값은 `schedule::request`), 화면 `apps/desktop/src/ui/schedule.rs`(버튼은 대화 상자만 연다). CLI(`bridge-admin-cli`) 하위 명령은 아직 없다.
+
+### 13.7 에이전트 확인 요청 카드 (`request_approval` → `agent.confirm`, 2026-12-10)
+
+에이전트가 MCP `request_approval`로 소유자에게 묻고, 소유자가 휴대폰에서 답을 고르고 서명하면 그 답이 묻는 실행에 **데이터로만** 돌아간다. 답은 아무 권한도 주지 않고 Bridge는 에이전트의 실행을 통제하지 않는다(카드·도구 답·휴대폰 화면에 늘 보인다). 기능 스위치는 `mcp.approval_request`(빌드 게이트 + 소유자 토글)와 `mcp.server`. 코드: `crates/bridge-daemon/src/rooms/live/ai_rooms/group/orch_wire/confirm.rs`, `mcp/tools.rs`·`mcp/backend.rs`, 휴대폰 `lib/protocol/ai_orch.dart`·`lib/session/ai_talk_orch.dart`·`lib/ui/widgets/talk_orch_widgets.dart`(`TalkConfirmCardView`).
+
+- **MCP 도구 (블로킹하지 않음).** 둘 다 `mcp.approval_request`가 켜졌을 때만 `tools/list`에 있고, 실행 토큰(lane)에만 있다(정적 조회용 토큰에는 없음).
+  - `request_approval{title, detail, options?}` → 바로 `{cardId, state:"pending", expiresAtMs, note:"the answer grants no permission"}`. `options`가 없으면 `["예","아니요"]`. 선택지 규칙은 `valid_confirm_answers`와 같다: 1..4개, 각 1..32바이트, `|`·`[`·`]`·제어 문자 없음, 중복 없음(어기면 `-32602`). 제목·설명·선택지에 살아 있는 토큰·완료 코드가 있으면 `message.contains_secret`. 분당 3회.
+  - `get_approval_result{cardId}` → `{cardId, state: pending|answered|expired|cancelled, expiresAtMs, note, answer?}`(`answer`는 `answered`일 때만). 그 카드를 만든 실행(같은 에이전트·lane·세션·세대)만 읽는다. 다른 실행의 카드·모르는 카드·재시작 전 카드는 `confirm.unknown`. 읽기 한도(분당 60).
+  - 그 밖의 실패 코드: `feature.disabled`, `emergency.locked`, `delegation.denied`(단체방 밖·초대되지 않은 실행), `history.unavailable`, `confirm.limit`(카드 전체 64개·실행당 답 전 4개를 넘음), `rate.limited`.
+  - 필드 이름은 `expiresAtMs`(Unix ms)다(설계 메모의 `expiresAt`과 다름).
+- **서명하는 질문.** `agent.confirm` 문구의 질문 = 제목 + `\n` + 설명(`confirm_text`의 4096바이트 자름을 그대로 씀). 문구 형식과 `gatedVectors`는 바뀌지 않았다: `[@<handle> asks]\n<질문>\n[answers: <a> | <b> …]\n[answer: <고른 답>]`.
+- **카드 수명.** 30분(만료 `expired`). 묻는 실행(세션)·lane이 끝나거나 긴급 잠금이면 답 전 카드는 `cancelled`. 카드는 Bridge 메모리에만 있어(전체 ≤ 64) Bridge가 다시 시작되면 기록에 `pending`으로 남은 카드도 답할 수 없다(`confirm.unknown`).
+- **이벤트 (단체방, 영속 kind; 기록·replay·페이지로 다시 온다).**
+  - `confirm.card`: `{v, roomId, cardId, agentId, handle, laneId, project, title, detail, options[1..4], state:"pending", createdAtMs, expiresAtMs, taskId?}`. 휴대폰은 모르는 필드·`pending`이 아닌 상태·규칙에 어긋난 선택지를 거부한다.
+  - `confirm.card.update`: `{v, roomId, cardId, state: answered|expired|cancelled, atMs, answer?}` — `answer`는 `answered`일 때만, 그때는 꼭 있다. 기록 페이지는 새것부터 오므로 휴대폰은 카드보다 먼저 온 update를 기억해 두었다가 붙인다.
+- **답 (휴대폰 → Bridge).** `confirm.answer{roomId, cardId, answer}`(단체방 명령). 권한은 위임 승인과 같다: `ROOM_APPROVE` + 방 관리. 검사 순서: 형식(`proto.invalid`) → 방(`perm.denied`) → 기능(`feature.disabled`) → 권한(`perm.denied`) → 만료·취소 정리 → 긴급 잠금(`emergency.locked`) → 모르는 카드(`confirm.unknown`) → 만료(`approval.expired`) → 이미 끝남(`approval.stale`) → 선택지 밖(`proto.invalid`) → 승인 키 없음(`approval.key_not_enrolled`). 통과하면 그 답의 `approval.challenge{kind:"agent.confirm", requestId: cardId, sessionId·generation: 묻는 실행의 것, target: 에이전트 이름, profileId: agentId, cwd: "project:<이름>"}`로 답한다.
+- **서명.** 휴대폰은 문구 **전체**를 카드 값(handle, 제목·줄바꿈·설명, 선택지)과 이 기기가 고른 답으로 다시 만들어 바이트가 같을 때만 기존 서명 시트를 연다(다른 답·다른 카드의 challenge는 `refused`). `approval.sign`이 오면 Bridge는 살아 있는 카드와 프로필로 바인딩을 다시 만들어 `verify_and_consume`하고, 카드를 `answered`로 바꾸고 `confirm.card.update`를 보낸 뒤 `approval.resolved{requestId: cardId, state:"consumed"}`로 답한다. 카드가 그 사이 끝났으면 `approval.stale`·`approval.expired`.
+- 시험: SEC-CONFIRM-01..05(`docs/security/SECURITY_REQUIREMENTS.md`).

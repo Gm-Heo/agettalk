@@ -35,7 +35,9 @@ void main() {
       _usePhoneSurface(tester);
       await tester.pumpWidget(AgettalkApp(model: AppModel()));
       await tester.tap(find.text('QR 페어링'));
-      await tester.pumpAndSettle();
+      // 점 입자가 계속 물결치므로 pumpAndSettle 대신 화면 전환(250ms)이 끝날 만큼만 진행한다.
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
       // 카메라 스캔이 주 버튼이고, 붙여넣기는 대체 경로로 남는다.
       expect(find.byKey(const ValueKey('qr-scan')), findsOneWidget);
       expect(find.text('QR 스캔'), findsOneWidget);

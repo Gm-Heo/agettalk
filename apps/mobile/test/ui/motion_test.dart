@@ -132,15 +132,71 @@ void main() {
       expect(pause.quality, 1);
     });
 
-    testWidgets('at rest there is no Ticker and no frame request', (t) async {
-      await t.pumpWidget(_app(_grain()));
-      await t.pumpAndSettle();
-      expect(t.binding.transientCallbackCount, 0);
-      expect(t.binding.hasScheduledFrame, isFalse);
-      expect(_grainState(t).debugTickerCreated, isFalse);
+    test('idle wave is a small travelling wave within its amplitude', () {
+      const a = GrainField.waveAmplitude;
+      expect(a, inInclusiveRange(3, 6));
+      expect(GrainField.wavePeriod, inInclusiveRange(6, 10));
+      for (var x = 0.0; x < 400; x += 13) {
+        for (var s = 0.0; s < 10; s += 0.7) {
+          final w = GrainField.wave(x, s);
+          expect(w.dy.abs(), lessThanOrEqualTo(a + 1e-9));
+          expect(w.dx.abs(), lessThanOrEqualTo(0.35 * a + 1e-9));
+        }
+      }
+      // 시간이 흐르면 같은 자리의 점이 움직이고, 진폭 0 이면 움직이지 않는다.
+      expect((GrainField.wave(100, 0) - GrainField.wave(100, 2)).distance, greaterThan(1));
+      expect(GrainField.wave(100, 3, amp: 0), Offset.zero);
     });
 
-    testWidgets('touch moves nearby dots, then they return home and the Ticker stops', (t) async {
+    testWidgets('at rest the dots drift like a slow wave; the Ticker keeps running at about 30fps', (t) async {
+      await t.pumpWidget(_app(_grain()));
+      final state = _grainState(t);
+      expect(state.debugTickerActive, isTrue);
+      final field = state.debugField!;
+      // 첫 진폭 키우기(1.2초)가 끝나게.
+      await _frames(t, 100);
+      final snap = [for (final l in field.cur) List<double>.of(l)];
+      final w0 = state.debugWaveTime;
+      await _frames(t, 60);
+      expect(state.debugWaveTime - w0, greaterThan(0.8));
+      var moved = 0;
+      var maxOff = 0.0;
+      for (var li = 0; li < snap.length; li++) {
+        for (var i = 0; i < snap[li].length; i += 2) {
+          final d = Offset(field.cur[li][i] - snap[li][i], field.cur[li][i + 1] - snap[li][i + 1]);
+          if (d.distance > 0.2) moved++;
+        }
+        for (var i = 0; i < snap[li].length; i++) {
+          final off = (field.cur[li][i] - field.base[li][i]).abs();
+          if (off > maxOff) maxOff = off;
+        }
+      }
+      expect(moved, greaterThan(field.count ~/ 2));
+      // 손을 대지 않았으니 밀림은 없고, 물결만큼만 제자리에서 벗어난다.
+      expect(field.maxDisplacement, 0);
+      expect(maxOff, inExclusiveRange(1, GrainField.waveAmplitude + 1e-3));
+      expect(state.debugTickerActive, isTrue);
+      expect(t.binding.transientCallbackCount, greaterThan(0));
+
+      // 손을 대지 않으면 33ms 보다 짧은 간격의 tick 은 건너뛴다(16ms 프레임 12개 중 약 4개만 칠함).
+      var steps = 0;
+      for (var i = 0; i < 12; i++) {
+        final before = state.debugWaveTime;
+        await t.pump(const Duration(milliseconds: 16));
+        if (state.debugWaveTime != before) steps++;
+      }
+      expect(steps, inInclusiveRange(3, 5));
+    });
+
+    testWidgets('a covered route mutes the Ticker (TickerMode)', (t) async {
+      await t.pumpWidget(_app(TickerMode(enabled: false, child: _grain())));
+      final state = _grainState(t);
+      await _frames(t, 10);
+      expect(state.debugWaveTime, 0);
+      expect(t.binding.transientCallbackCount, 0);
+    });
+
+    testWidgets('touch moves nearby dots on top of the wave, then they return home', (t) async {
       await t.pumpWidget(_app(_grain()));
       final state = _grainState(t);
       final field = state.debugField!;
@@ -154,7 +210,7 @@ void main() {
       var moved = 0;
       for (var li = 0; li < base.length; li++) {
         for (var i = 0; i < base[li].length; i++) {
-          if ((field.cur[li][i] - base[li][i]).abs() > 0.5) moved++;
+          if ((field.cur[li][i] - base[li][i]).abs() > GrainField.waveAmplitude + 0.5) moved++;
         }
       }
       expect(moved, greaterThan(20));
@@ -166,15 +222,13 @@ void main() {
       await _frames(t, 3);
       expect(field.maxDisplacement, greaterThan(0));
 
-      // 프레임 간격 16ms(느린 프레임으로 점 수가 줄지 않게).
-      await t.pumpAndSettle(const Duration(milliseconds: 16));
+      // 프레임 간격 16ms(느린 프레임으로 점 수가 줄지 않게). 약 5τ 뒤 밀림은 0, 물결은 계속.
+      await _frames(t, 250);
       expect(field.maxDisplacement, 0);
-      expect(state.debugTickerActive, isFalse);
-      expect(t.binding.transientCallbackCount, 0);
-      expect(t.binding.hasScheduledFrame, isFalse);
+      expect(state.debugTickerActive, isTrue);
       for (var li = 0; li < base.length; li++) {
         for (var i = 0; i < base[li].length; i++) {
-          expect(field.cur[li][i], base[li][i]);
+          expect((field.cur[li][i] - base[li][i]).abs(), lessThanOrEqualTo(GrainField.waveAmplitude + 1e-3));
         }
       }
     });
@@ -200,17 +254,31 @@ void main() {
 
       final prefs = MotionPrefs();
       await t.pumpWidget(_app(_grain(), prefs: prefs));
-      await t.pumpAndSettle();
+      await _frames(t, 5);
       final g = await t.startGesture(t.getCenter(find.byType(GrainBackdrop)));
       await _frames(t, 5);
       expect(_grainState(t).debugTickerActive, isTrue);
       prefs.enabled = false;
       await t.pump();
       expect(_grainState(t).debugTickerActive, isFalse);
-      expect(_grainState(t).debugField!.maxDisplacement, 0);
+      final field = _grainState(t).debugField!;
+      expect(field.maxDisplacement, 0);
+      // 물결도 멈추고 모든 점이 제자리.
+      for (var li = 0; li < field.base.length; li++) {
+        expect(field.cur[li], field.base[li]);
+      }
       await g.up();
-      await t.pump();
+      // 꺼진 뒤에는 점 입자 쪽에서 프레임을 요청하지 않는다(다른 위젯의 짧은 애니메이션은 끝나게 둔다).
+      await t.pumpAndSettle();
       expect(t.binding.transientCallbackCount, 0);
+      await _frames(t, 5);
+      expect(t.binding.transientCallbackCount, 0);
+      expect(t.binding.hasScheduledFrame, isFalse);
+
+      // 다시 켜면 물결이 다시 돈다.
+      prefs.enabled = true;
+      await _frames(t, 5);
+      expect(_grainState(t).debugTickerActive, isTrue);
     });
 
     testWidgets('does not intercept input: a button under the dots still taps', (t) async {

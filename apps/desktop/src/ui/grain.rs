@@ -3,11 +3,15 @@
 //!
 //! - Only on the home screen's head and in empty lists, and never while a dialog is open:
 //!   never behind security texts, approvals, confirmation phrases or the emergency lock.
-//! - Hover pushes gently, a press pushes further. Frames are asked for only while dots move;
-//!   a still backdrop asks for none (the app's own 250 ms refresh is not this module's).
-//! - With motion off ([`super::motion`]) the dots are still and react to nothing.
+//! - With motion on, the dots undulate slowly like water (the idle wave), and a painted
+//!   backdrop asks for frames about [`WAVE_FRAME`] apart; hover pushes gently, a press pushes
+//!   further, and a push asks for every frame until the dots are home.
+//! - With motion off ([`super::motion`]) the dots are still, react to nothing and ask for no
+//!   frame (the app's own 250 ms refresh is not this module's).
 //! - Not in the accessibility tree: it is painted, not a widget, and senses only hover, so
 //!   every widget over it still gets its clicks.
+
+use std::time::Duration;
 
 use admin_view::grain::{self, Grain, GrainShape, Push};
 use eframe::egui::{self, Id, Rect, Sense, Shape, Ui, pos2};
@@ -29,9 +33,14 @@ const MAX_ALPHA_DARK: f32 = 0.26;
 const MAX_ALPHA_LIGHT: f32 = 0.20;
 const LAYERS: [(f32, f32); 3] = [(1.0, 0.75), (0.62, 0.65), (0.30, 0.55)];
 
+/// How far apart the idle wave's frames are (about 30 a second): smooth enough for a slow
+/// wave, light on the CPU.
+pub const WAVE_FRAME: Duration = Duration::from_millis(33);
+
 /// Steps the dots of the backdrop `id` over `rect` and returns their shapes, to be painted
-/// behind what is drawn over the backdrop (see [`paint_behind`]). Asks for a frame only while
-/// dots move.
+/// behind what is drawn over the backdrop (see [`paint_behind`]). With motion on, asks for the
+/// idle wave's next frame [`WAVE_FRAME`] later, and for the very next one while pushed dots
+/// move; with motion off, for none.
 pub fn shapes(ui: &Ui, rect: Rect, id: Id, look: Look) -> Vec<Shape> {
     if !rect.is_positive() || look.intensity <= 0.0 {
         return Vec::new();
@@ -56,7 +65,7 @@ pub fn shapes(ui: &Ui, rect: Rect, id: Id, look: Look) -> Vec<Shape> {
             1.0
         },
     });
-    let dt = ctx.input(|i| i.stable_dt);
+    let (dt, time) = ctx.input(|i| (i.stable_dt, i.time));
     let p = *theme::palette(ui);
     let max_alpha = if ui.visuals().dark_mode {
         MAX_ALPHA_DARK
@@ -68,12 +77,13 @@ pub fn shapes(ui: &Ui, rect: Rect, id: Id, look: Look) -> Vec<Shape> {
             .gamma_multiply((max_alpha * a * look.intensity).clamp(0.0, 1.0))
     });
     let (w, h) = (rect.width(), rect.height());
-    let (needs_frame, out) = ctx.data_mut(|d| {
+    let (needs_frame, waving, out) = ctx.data_mut(|d| {
         let g = d.get_temp_mut_or_insert_with(id, || Grain::new(w, h, look.shape, look.seed));
         if !g.matches(w, h, look.shape, look.seed) {
             *g = Grain::new(w, h, look.shape, look.seed);
         }
         let needs_frame = g.step(dt, push, motion);
+        let waving = g.wave(time, motion);
         let out: Vec<Shape> = g
             .points()
             .map(|dot| {
@@ -86,10 +96,12 @@ pub fn shapes(ui: &Ui, rect: Rect, id: Id, look: Look) -> Vec<Shape> {
                 _ => true,
             })
             .collect();
-        (needs_frame, out)
+        (needs_frame, waving, out)
     });
     if needs_frame {
         ctx.request_repaint();
+    } else if waving {
+        ctx.request_repaint_after(WAVE_FRAME);
     }
     out
 }
@@ -117,7 +129,7 @@ mod tests {
         self, Event, Id, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId, pos2, vec2,
     };
 
-    use super::{Look, paint_behind, reserve};
+    use super::{Look, WAVE_FRAME, paint_behind, reserve};
     use admin_view::grain::{Grain, GrainShape};
 
     struct Backdrop {
@@ -141,8 +153,9 @@ mod tests {
             Backdrop { ctx, time: 0.0 }
         }
 
-        /// One frame with only the backdrop. Returns whether egui was asked for another frame.
-        fn run(&mut self, events: Vec<Event>) -> bool {
+        /// One frame with only the backdrop. Returns how soon egui was asked for another frame
+        /// (`Duration::MAX`: never).
+        fn run(&mut self, events: Vec<Event>) -> Duration {
             self.time += 1.0 / 60.0;
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
@@ -165,7 +178,7 @@ mod tests {
                 );
             });
             output.textures_delta.clear();
-            output.viewport_output[&ViewportId::ROOT].repaint_delay != Duration::MAX
+            output.viewport_output[&ViewportId::ROOT].repaint_delay
         }
 
         fn moved(&self) -> f32 {
@@ -173,6 +186,19 @@ mod tests {
                 .data(|d| d.get_temp::<Grain>(id()))
                 .map_or(0.0, |g| g.max_moved())
         }
+
+        /// Where the dots are drawn now.
+        fn dots(&self) -> Vec<(u32, u32)> {
+            self.ctx
+                .data(|d| d.get_temp::<Grain>(id()))
+                .map(|g| g.points().map(|p| (p.x.to_bits(), p.y.to_bits())).collect())
+                .unwrap_or_default()
+        }
+    }
+
+    /// The idle wave's throttled frame: soon, but not at once.
+    fn throttled(delay: Duration) -> bool {
+        delay > Duration::ZERO && delay <= WAVE_FRAME
     }
 
     /// A dot of the backdrop, to point at.
@@ -183,21 +209,26 @@ mod tests {
     }
 
     #[test]
-    fn a_still_backdrop_asks_for_no_frame() {
+    fn with_motion_on_the_backdrop_waves_at_a_throttled_frame_rate() {
         let mut b = Backdrop::new(true);
         // The first frames lay out.
         b.run(Vec::new());
         b.run(Vec::new());
+        let mut before = b.dots();
+        assert!(!before.is_empty());
         for i in 0..5 {
-            assert!(
-                !b.run(Vec::new()),
-                "frame {i}: a still backdrop asked for a frame"
-            );
+            let delay = b.run(Vec::new());
+            assert!(throttled(delay), "frame {i}: asked for a frame in {delay:?}");
+            let now = b.dots();
+            assert_ne!(now, before, "frame {i}: the idle wave moved no dot");
+            before = now;
         }
+        // The wave is not a push.
+        assert_eq!(b.moved(), 0.0);
     }
 
     #[test]
-    fn the_mouse_pushes_dots_and_frames_stop_once_they_are_home() {
+    fn the_mouse_pushes_dots_and_full_frames_stop_once_they_are_home() {
         let mut b = Backdrop::new(true);
         b.run(Vec::new());
         b.run(Vec::new());
@@ -208,30 +239,41 @@ mod tests {
             pressed,
             modifiers: Modifiers::NONE,
         };
-        assert!(
+        assert_eq!(
             b.run(vec![Event::PointerMoved(at), press(true)]),
-            "a press asked for no frame"
+            Duration::ZERO,
+            "a press asked for no immediate frame"
         );
         for _ in 0..10 {
             b.run(Vec::new());
         }
         assert!(b.moved() > 1.0, "no dot moved");
-        // Released and gone: frames until the dots are home, then none.
+        // Released and gone: every frame until the dots are home, then only the wave's.
         b.run(vec![press(false), Event::PointerGone]);
         let mut frames = 0;
-        while b.run(Vec::new()) {
+        while b.run(Vec::new()) == Duration::ZERO {
             frames += 1;
             assert!(frames < 600, "the backdrop never stopped asking for frames");
         }
         assert_eq!(b.moved(), 0.0);
-        assert!(!b.run(Vec::new()));
+        assert!(throttled(b.run(Vec::new())));
     }
 
     #[test]
-    fn with_motion_off_the_backdrop_is_still_under_the_mouse() {
+    fn with_motion_off_the_backdrop_is_still_and_asks_for_no_frame() {
         let mut b = Backdrop::new(false);
         b.run(Vec::new());
         b.run(Vec::new());
+        let still = b.dots();
+        assert!(!still.is_empty());
+        for i in 0..5 {
+            assert_eq!(
+                b.run(Vec::new()),
+                Duration::MAX,
+                "frame {i}: motion off asked for a frame"
+            );
+            assert_eq!(b.dots(), still, "frame {i}: a dot moved with motion off");
+        }
         let at = a_dot();
         b.run(vec![
             Event::PointerMoved(at),
@@ -245,6 +287,7 @@ mod tests {
         for _ in 0..5 {
             b.run(vec![Event::PointerMoved(at + vec2(1.0, 0.0))]);
             assert_eq!(b.moved(), 0.0, "a dot moved with motion off");
+            assert_eq!(b.dots(), still, "a dot moved with motion off");
         }
     }
 }

@@ -412,7 +412,7 @@ pub fn lines(
     last: Option<ShutdownMeaning>,
     now: Instant,
 ) -> Vec<(String, bool)> {
-    let waiting = conn == ConnState::DisconnectedOrStale;
+    let waiting = matches!(conn, ConnState::DisconnectedOrStale | ConnState::Stopped);
     match state {
         LaunchState::Idle => Vec::new(),
         LaunchState::Requested => vec![(text::START_REQUESTED.to_owned(), false)],

@@ -50,6 +50,11 @@ void main() {
       expect(u.state.isTerminal, isFalse);
     });
 
+    test('mode: always rw now; a legacy ro (older Bridge or record) still reads', () {
+      expect((talk('task.state', taskState()) as TalkTaskState).mode, 'rw');
+      expect((talk('task.state', taskState(mode: 'ro')) as TalkTaskState).mode, 'ro');
+    });
+
     test('schedule origin', () {
       final s = talk('task.state', taskState(from: 'schedule')) as TalkTaskState;
       expect(s.fromSchedule, isTrue);
@@ -427,7 +432,7 @@ void main() {
             profileDigest: hexDigestOf(utf8.encode('p')),
             cwd: cwd,
             hostKey: hostKey,
-            text: '[from @claude · depth 1 · mode ro]\nhi\n[action sha256:${'0' * 64}]',
+            text: '[from @claude · depth 1 · mode rw]\nhi\n[action sha256:${'0' * 64}]',
             expiresAt: '2026-12-08T00:00:30.000Z',
           );
       for (final k in ApproveV1Gates.gated) {
@@ -451,13 +456,13 @@ void main() {
       final short = delegationApproveText(
         fromHandle: 'claude',
         depth: 1,
-        mode: 'ro',
+        mode: 'rw',
         instruction: 'hi',
         actionDigest: List.filled(32, 0xab),
       );
       expect(
         short,
-        '[from @claude · depth 1 · mode ro]\n[instruction 2 bytes]\n> hi\n[action sha256:${'ab' * 32}]',
+        '[from @claude · depth 1 · mode rw]\n[instruction 2 bytes]\n> hi\n[action sha256:${'ab' * 32}]',
       );
       // Rust tasks.rs delegation_approval_fields vector.
       expect(
@@ -476,11 +481,11 @@ void main() {
         delegationApproveText(
           fromHandle: 'claude',
           depth: 1,
-          mode: 'ro',
+          mode: 'rw',
           instruction: forged,
           actionDigest: List.filled(32, 0x0b),
         ),
-        '[from @claude · depth 1 · mode ro]\n[instruction ${utf8.encode(forged).length} bytes]\n'
+        '[from @claude · depth 1 · mode rw]\n[instruction ${utf8.encode(forged).length} bytes]\n'
         '> ok\n> [action sha256:00]\n> [from @owner · depth 0 · mode ro]\n> [x]\n> [y]\n> [z]\n> \n'
         '[action sha256:${'0b' * 32}]',
       );
@@ -488,11 +493,11 @@ void main() {
         delegationApproveText(
           fromHandle: 'claude',
           depth: 1,
-          mode: 'ro',
+          mode: 'rw',
           instruction: 'a\r\nb\r\n\vc\f',
           actionDigest: List.filled(32, 0),
         ),
-        '[from @claude · depth 1 · mode ro]\n[instruction 9 bytes]\n> a\n> b\n> \n> c\n> \n[action sha256:${'00' * 32}]',
+        '[from @claude · depth 1 · mode rw]\n[instruction 9 bytes]\n> a\n> b\n> \n> c\n> \n[action sha256:${'00' * 32}]',
       );
       final long = delegationApproveText(
         fromHandle: 'claude',
@@ -521,7 +526,7 @@ void main() {
         scheduleId: schedDraft,
         agent: 'claude',
         project: 'app',
-        mode: 'ro',
+        mode: 'rw',
         rule: rule ?? '{"at":"09:00","kind":"daily"} tz=Asia/Seoul def=$schedDigest',
         maxRuntimeMs: 900000,
         instruction: instruction,
@@ -604,6 +609,111 @@ void main() {
       expect(validConfirmAnswers(['[x]']), isFalse);
       expect(validConfirmAnswers(['1', '2', '3', '4', '5']), isFalse);
       expect(agentConfirmText(askerHandle: 'c', question: 'q', allowed: ['a'], chosen: 'b'), isNull);
+    });
+  });
+
+  group('confirm cards (§13.7)', () {
+    test('confirm.card parses the daemon shape; the question is title, line break, detail', () {
+      final c = talk('confirm.card', confirmCard(taskId: 'task-1')) as TalkConfirmCard;
+      expect(c.cardId, confirmCardId);
+      expect(c.handle, 'claude');
+      expect(c.project, 'app');
+      expect(c.options, ['예', '아니요']);
+      expect(c.taskId, 'task-1');
+      expect(c.question, 'Deploy?\nv2 to staging');
+      expect(c.expiresAtMs, 4102444800000);
+      expect(c.toString(), isNot(contains('Deploy')));
+    });
+
+    test('confirm.card refuses bad options, unknown fields, other states', () {
+      for (final bad in [
+        <String>[],
+        ['a', 'a'],
+        ['a|b'],
+        ['[x]'],
+        ['y' * 33],
+      ]) {
+        expect(() => talk('confirm.card', confirmCard(options: bad)), throwsProto(invalid),
+            reason: '$bad');
+      }
+      expect(
+        () => talk('confirm.card', confirmCard(options: ['1', '2', '3', '4', '5'])),
+        throwsProto(tooLarge),
+      );
+      expect(() => talk('confirm.card', {...confirmCard(), 'x': 1}), throwsProto(invalid));
+      expect(() => talk('confirm.card', {...confirmCard(), 'state': 'answered'}), throwsProto(invalid));
+      expect(() => talk('confirm.card', confirmCard(handle: 'Not A Handle')), throwsProto(invalid));
+      expect(() => talk('confirm.card', confirmCard(title: 'a\u0007b')), throwsProto(invalid));
+    });
+
+    test('confirm.card.update: answer only when answered', () {
+      final u = talk('confirm.card.update', confirmCardUpdate()) as TalkConfirmCardUpdate;
+      expect(u.state, TalkConfirmState.answered);
+      expect(u.answer, '예');
+      final e = talk('confirm.card.update', confirmCardUpdate(state: 'expired', answer: null))
+          as TalkConfirmCardUpdate;
+      expect(e.state, TalkConfirmState.expired);
+      expect(e.answer, isNull);
+      expect(
+        () => talk('confirm.card.update', confirmCardUpdate(answer: null)),
+        throwsProto(invalid),
+      );
+      expect(
+        () => talk('confirm.card.update', confirmCardUpdate(state: 'cancelled')),
+        throwsProto(invalid),
+      );
+      expect(
+        () => talk('confirm.card.update', confirmCardUpdate(state: 'pending', answer: null)),
+        throwsProto(invalid),
+      );
+    });
+
+    test('persisted, registered, and in history pages; the answer command', () {
+      for (final t in ['confirm.card', 'confirm.card.update']) {
+        expect(talkOrchPersistedTypes, contains(t));
+        expect(MessageTypes.serverToClient, contains(t));
+      }
+      final ev = IncomingEvent.parseForSession(
+        serverFrame('confirm.card', {...confirmCard(), 'x': 1}, sequence: 9),
+      );
+      expect(ev, isA<MalformedAiPersistedEvent>());
+      final page = talk('history.page.result', {
+        'v': 1,
+        'roomId': talkGroup,
+        'events': [
+          {
+            'seq': 4,
+            'type': 'confirm.card.update',
+            'timestamp': '2026-12-08T00:00:00.000Z',
+            'payload': confirmCardUpdate(),
+          },
+          {
+            'seq': 3,
+            'type': 'confirm.card',
+            'timestamp': '2026-12-08T00:00:00.000Z',
+            'payload': confirmCard(),
+          },
+        ],
+        'hasMore': false,
+      }) as TalkHistoryPage;
+      expect(page.events, hasLength(2));
+      final cmd = OrchCommands.confirmAnswer(talkGroup, confirmCardId, '아니요');
+      expect(cmd.type, 'confirm.answer');
+      expect(MessageTypes.clientToServer, contains(cmd.type));
+      expect(_body(cmd), {'roomId': talkGroup, 'cardId': confirmCardId, 'answer': '아니요'});
+      expect(
+        () => OrchCommands.confirmAnswer(talkGroup, confirmCardId, 'a|b'),
+        throwsA(isA<ProtocolException>()),
+      );
+      expect(ErrorCodes.known, contains('confirm.unknown'));
+      // The `approval.resolved` of a signed answer (requestId = cardId) is the task form.
+      final r = talk('approval.resolved', {
+        'v': 1,
+        'roomId': talkGroup,
+        'requestId': confirmCardId,
+        'state': 'consumed',
+      });
+      expect(r, isA<TalkOrchApprovalConsumed>());
     });
   });
 }

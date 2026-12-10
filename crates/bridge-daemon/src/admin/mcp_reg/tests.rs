@@ -495,11 +495,14 @@ async fn sec_reg_01_unverified_version_zero_writes() {
     assert_eq!(rig.store.writes.load(Ordering::SeqCst), 0);
 }
 
-/// In this build every build constant is off: `mcpApply` is the guide, whatever else holds.
+/// The real build (every gate built in since 2026-12-10) with the owner's switches at their
+/// default (off): `mcpApply` is the guide and writes nothing; turning the switch on asks for the
+/// typed confirmation first and saves nothing without it.
 #[tokio::test]
 async fn sec_reg_01_the_real_build_never_writes() {
     let mut rig = Rig::new();
     rig.env.build = bridge_rooms::features::build_enabled;
+    rig.store.state.lock().unwrap().features = None;
     let before = tree(&rig.home);
     let m = manual_of(
         rig.run(Command::McpApply(McpApply {
@@ -513,22 +516,25 @@ async fn sec_reg_01_the_real_build_never_writes() {
         }))
         .await,
     );
-    assert_eq!(m.reason, McpReason::FeatureNotBuilt);
+    assert_eq!(m.reason, McpReason::FeatureOff);
     assert_eq!(tree(&rig.home), before);
     assert!(!rig.data.join("mcp-backups").exists());
-    // And the owner's toggle can't be turned on.
+    // The owner's switch: a review first (the typed word), nothing saved.
+    let writes = rig.store.writes.load(Ordering::SeqCst);
     let r = rig
         .run(Command::McpFeatureSet(McpFeatureSet {
             feature: McpFeature::CliRegAutoApply,
             on: true,
-            expected_revision: SafeU64::new(1).unwrap(),
+            expected_revision: SafeU64::new(0).unwrap(),
             confirm: None,
         }))
         .await;
     assert!(matches!(
         r,
-        CommandResult::Ok(OkResult::McpRefused(ref v)) if v.reason == McpReason::FeatureNotBuilt
+        CommandResult::Ok(OkResult::McpReview(ref v)) if v.action == McpReviewAction::FeatureOn
     ));
+    assert_eq!(rig.store.writes.load(Ordering::SeqCst), writes);
+    assert!(rig.store.state.lock().unwrap().features.is_none());
 }
 
 #[tokio::test]
@@ -1339,7 +1345,7 @@ async fn a_feature_is_turned_on_after_its_word() {
     let rig = Rig::new();
     let set = |on: bool, rev: u64, confirm| {
         Command::McpFeatureSet(McpFeatureSet {
-            feature: McpFeature::DelegationRead,
+            feature: McpFeature::Delegation,
             on,
             expected_revision: SafeU64::new(rev).unwrap(),
             confirm,
@@ -1440,7 +1446,7 @@ async fn the_status_shows_each_connection() {
         other => panic!("{other:?}"),
     };
     let s = status(rig.run(Command::McpStatus(Empty {})).await);
-    assert_eq!(s.features.as_slice().len(), 11);
+    assert_eq!(s.features.as_slice().len(), 10);
     assert_eq!((s.port, s.port_saved), (47123, false));
     let a = &s.agents.as_slice()[0];
     assert_eq!(

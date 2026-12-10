@@ -463,6 +463,8 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     // 작업·스케줄(§13). 기능이 없거나 꺼졌으면 숨긴다.
     TalkScheduleCardItem c => talk.schedVisible ? _scheduleCard(c) : const SizedBox.shrink(),
     TalkTaskItem t => talk.orchVisible ? _taskCard(t) : const SizedBox.shrink(),
+    // 에이전트 확인 카드(§13.7): 카드가 오면 보인다(작업·스케줄 capability 와 따로).
+    TalkConfirmCardItem c => _confirmCard(c),
     TalkMessage m when m.code?.startsWith('schedule.') ?? false =>
       talk.schedVisible
           ? TalkSystemLine(
@@ -536,6 +538,14 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     onPause: (id) => _guard(() => talk.pauseSchedule(id)),
     onResume: (id) => _guard(() => talk.resumeSchedule(id)),
     onDelete: (id) => _guard(() => talk.deleteSchedule(id)),
+  );
+
+  Widget _confirmCard(TalkConfirmCardItem c) => TalkConfirmCardView(
+    item: c,
+    talk: talk,
+    enabled: _orchEnabled,
+    onAnswer: (a) => _approveThenSign(c, () => talk.answerConfirm(c, a)),
+    onOpenSign: () => unawaited(_openSign(c)),
   );
 
   Widget _taskCard(TalkTaskItem t) => TalkTaskCard(

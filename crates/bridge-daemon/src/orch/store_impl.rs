@@ -21,7 +21,8 @@
 //! * **Runs:** the run id is a random 64-bit number (`run-<16 hex>` in the history); a
 //!   [`DeliveryMark::Unknown`] is recorded as written **and** unknown (never written again).
 //! * **Standing approvals:** the store takes whichever approval covers the use (the one expiring
-//!   first) in one commit (`delegate.read`: only `ro` work ever asks). `target_agent` is matched as
+//!   first) in one commit (`delegate.write`: every task may write; a legacy `delegate.read`
+//!   grant never covers a use, so it authorizes nothing). `target_agent` is matched as
 //!   the approval's target profile id: in this Bridge an AI agent's id **is** its execution
 //!   profile id (`GroupOrchEnv`). Approved schedules likewise name the agent by its profile id.
 //!
@@ -133,10 +134,12 @@ fn origin_of(s: &str) -> Option<Origin> {
     })
 }
 
+/// Every task may write (no read-only mode since 2026-12-10). A legacy `ro` row still reads,
+/// as `rw`: its action digest (bound to `ro`) no longer matches, so a pending approval of it is
+/// stale and nothing it approved runs without a fresh signature.
 fn mode_of(s: &str) -> Option<Mode> {
     Some(match s {
-        "ro" => Mode::Read,
-        "rw" => Mode::ReadWrite,
+        "ro" | "rw" => Mode::ReadWrite,
         _ => return None,
     })
 }
@@ -459,8 +462,11 @@ impl StorageTaskStore {
         scope: &StandingScope,
         now_ms: u64,
     ) -> Result<Option<String>, StoreError> {
+        // Every delegated task may write (no read-only mode since 2026-12-10): a use is always
+        // `delegate.write`. A stored `delegate.read` grant (given when it meant read-only work)
+        // never covers it, so it can never authorize a write: it is unusable until it expires.
         let use_ = StandingUse {
-            action: StandingAction::DelegateRead,
+            action: StandingAction::DelegateWrite,
             from_agent: scope.from_agent.clone(),
             to_agent_profile_id: scope.target_agent.clone(),
             to_profile_digest: scope.profile_digest,

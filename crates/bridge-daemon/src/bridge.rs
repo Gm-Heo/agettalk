@@ -1790,6 +1790,9 @@ impl Ops {
         // rooms locked (and the same the other way round in `unlock`).
         if let Some(ai) = self.ai() {
             ai.rooms.sync_emergency(|| self.state.is_emergency_locked());
+            // Every run token is gone: the agents' pending confirm cards are cancelled now
+            // (`confirm.card.update`), not when someone next touches them.
+            ai.confirm_sweep();
         }
         if let Some(save) = save {
             self.spawn_lock_save(save);
@@ -2999,12 +3002,13 @@ impl PreparedBridge {
         if !handle.set_ai_root_hook(hook) {
             tracing::error!("the AI root hook was already registered");
         }
-        // The orchestrator and MCP wiring (P3e2). Inert while every build gate is off (this
-        // build): the switches and the port are not even read, no listener is bound, no token is
-        // issued, and the task store below is never used (`enable_orchestration` builds no
-        // orchestrator unless `delegation_read` or `scheduler` is in effect).
+        // The orchestrator and MCP wiring (P3e2). Every build gate is on since 2026-12-10 (owner
+        // decision); the owner's switches (default off) decide: no listener is bound, no token
+        // is issued and the task store below is not used until the owner turns a switch on
+        // (`start_orchestration` builds the orchestrator once `delegation_read` or `scheduler` is
+        // in effect, at the start or after the switch).
         // The profiles' stored `mcp` permission (approved profiles only). Read only when a lane
-        // starts with MCP in effect or by the orchestrator, so inert while the gates are off.
+        // starts with MCP in effect or by the orchestrator, so inert while the switches are off.
         let mut startup = crate::rooms::live::ai_rooms::OrchStartup {
             profiles: Some(Arc::new(
                 crate::rooms::ai::mcp_profiles::ExecMcpProfiles::new(&handle.ops.rooms),
@@ -3016,7 +3020,7 @@ impl PreparedBridge {
         // orchestrator (fail closed). Building it reads nothing.
         if let Some(history) = handle.ops.history.get().cloned() {
             // The scheduler's records (store, rollback-protected cursor) and the occurrence
-            // claim (history). Used only when `scheduler` is in effect (never in this build).
+            // claim (history). Used only once `scheduler` is in effect.
             startup.sched_store = Some(Arc::new(crate::sched::ports::StorageSched {
                 store: handle.ops.store.clone(),
                 history: history.clone(),
@@ -3031,9 +3035,9 @@ impl PreparedBridge {
             if let Ok(Some(f)) = handle.ops.store.ai_features().await {
                 startup.toggles = crate::mcp::gate::toggles_from(&f.owner_toggles);
             }
-            if let Ok(Some(m)) = handle.ops.store.mcp_settings().await {
-                startup.mcp_port = Some(m.port);
-            }
+            // None saved: the default port (the listener opens only while `mcp_server` is in
+            // effect, `McpRuntime::reconcile`).
+            startup.mcp_port = Some(mcp_reg_env::stored_or_default_port(&handle.ops.store).await);
         }
         live.enable_orchestration(startup).await;
         Ok(handle)
@@ -3785,8 +3789,8 @@ impl BridgeHandle {
 
     /// What the PC's schedule commands use (P4e, `admin/schedule.rs`): the schedule records
     /// (store and history, as the scheduler has them) and the scheduler if one was built (the
-    /// `scheduler` feature was in effect at the start; never in this build). `None`: no history
-    /// (it could not be opened), so no schedule store.
+    /// `scheduler` feature was in effect at the start or after the owner's switch). `None`: no
+    /// history (it could not be opened), so no schedule store.
     pub(crate) fn schedule_env(&self) -> Option<ScheduleEnv> {
         let history = self.ops.history.get()?.clone();
         let store: Arc<dyn crate::sched::ports::SchedStore> =

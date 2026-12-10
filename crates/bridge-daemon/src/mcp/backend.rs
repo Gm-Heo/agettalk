@@ -39,14 +39,13 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bridge_rooms::challenge::sha256;
 use bridge_rooms::clock::Clock;
-use bridge_rooms::tasks::Mode as TaskMode;
 use serde_json::{Value, json};
 
-use super::auth::{Binding, Mode, TokenRegistry};
+use super::auth::{Binding, TokenRegistry};
 use super::tools::{
-    AskAgentArgs, DelegateTaskArgs, FeatureGate, GetMessagesArgs, MAX_MESSAGES_LIMIT, NoArgs,
-    RequestApprovalArgs, RequestReviewArgs, ScheduleTaskArgs, SendMessageArgs, TaskIdArgs, Tool,
-    ToolBackend, ToolFuture, ToolOutcome,
+    ApprovalResultArgs, AskAgentArgs, DelegateTaskArgs, FeatureGate, GetMessagesArgs,
+    MAX_MESSAGES_LIMIT, NoArgs, RequestApprovalArgs, RequestReviewArgs, ScheduleTaskArgs,
+    SendMessageArgs, TaskIdArgs, Tool, ToolBackend, ToolFuture, ToolOutcome,
 };
 use crate::orch::{Caller, OrchError, Orchestrator, Origin, RunIdentity, TaskRecord, TaskSpec};
 use crate::pairing_http::LockProbe;
@@ -120,15 +119,44 @@ pub trait GroupPort: Send + Sync {
         after_seq: u64,
         limit: usize,
     ) -> PortFuture<'_, Result<MessagePage, &'static str>>;
-    /// `request_approval`: an `agent.confirm` card ("Bridge는 실행을 통제하지 않습니다"). Grants
-    /// nothing. Default: `feature.disabled` (its challenge kind's build gate is off).
+    /// `request_approval`: a confirm card in the group ("Bridge는 실행을 통제하지 않습니다"),
+    /// stored before this answers. The owner's answer is an `agent.confirm` signature and grants
+    /// nothing. Default: `feature.disabled`.
     fn confirm_card<'a>(
         &'a self,
         _caller: &'a Binding,
         _args: &'a RequestApprovalArgs,
-    ) -> PortFuture<'a, Result<String, &'static str>> {
+    ) -> PortFuture<'a, Result<ConfirmAck, &'static str>> {
         Box::pin(std::future::ready(Err("feature.disabled")))
     }
+    /// `get_approval_result`: one of the **caller's own** cards (same agent, lane, session and
+    /// generation); any other card is `confirm.unknown`, exactly as a card that does not exist.
+    /// Default: `feature.disabled`.
+    fn confirm_result<'a>(
+        &'a self,
+        _caller: &'a Binding,
+        _card_id: &'a str,
+    ) -> PortFuture<'a, Result<ConfirmStatus, &'static str>> {
+        Box::pin(std::future::ready(Err("feature.disabled")))
+    }
+}
+
+/// A confirm card the group made (`request_approval`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmAck {
+    pub card_id: String,
+    /// Unix ms: the card can no longer be answered after this.
+    pub expires_at_ms: u64,
+}
+
+/// A card as its asking run reads it (`get_approval_result`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmStatus {
+    /// `pending`, `answered`, `expired` or `cancelled`.
+    pub state: &'static str,
+    /// The owner's signed answer (`answered` only).
+    pub answer: Option<String>,
+    pub expires_at_ms: u64,
 }
 
 /// No group: nothing listed, every post or read `feature.disabled`.
@@ -218,7 +246,8 @@ impl RateClass {
             | Tool::ListProjects
             | Tool::GetMessages
             | Tool::GetTaskStatus
-            | Tool::GetTaskResult => RateClass::Read,
+            | Tool::GetTaskResult
+            | Tool::GetApprovalResult => RateClass::Read,
             Tool::SendMessage => RateClass::Post,
             Tool::DelegateTask | Tool::AskAgent | Tool::RequestReview => RateClass::Delegate,
             Tool::ScheduleTask => RateClass::Draft,
@@ -318,13 +347,6 @@ where
     })
 }
 
-fn mode_of(m: Mode) -> TaskMode {
-    match m {
-        Mode::Ro => TaskMode::Read,
-        Mode::Rw => TaskMode::ReadWrite,
-    }
-}
-
 /// A fixed, short text per code (never an argument or instruction).
 fn text_of(code: &str) -> &'static str {
     match code {
@@ -351,8 +373,10 @@ fn text_of(code: &str) -> &'static str {
         "message.contains_secret" => {
             "refused: the text contains a live access token or completion code"
         }
+        "confirm.unknown" => "no such card of this run",
+        "confirm.limit" => "refused: too many open cards; wait for an answer first",
         "delegation.instruction_too_large" => {
-            "refused: an rw delegation's instruction must fit the owner's approval card \
+            "refused: a delegated instruction must fit the owner's approval card \
              (at most 2048 bytes); shorten it"
         }
         _ => "refused",
@@ -430,8 +454,8 @@ fn review_key(a: &RequestReviewArgs) -> String {
 
 fn review_instruction(a: &RequestReviewArgs) -> String {
     match &a.reference {
-        Some(r) => format!("Review request (read-only): {}\nRef: {r}", a.subject),
-        None => format!("Review request (read-only): {}", a.subject),
+        Some(r) => format!("Review request: {}\nRef: {r}", a.subject),
+        None => format!("Review request: {}", a.subject),
     }
 }
 
@@ -690,18 +714,9 @@ impl Inner {
         if let Some(r) = self.admit(Tool::DelegateTask, &caller) {
             return r;
         }
-        // rw needs `delegation_write` too (the router checked it; again here).
-        if a.mode == Mode::Rw
-            && !self
-                .features
-                .enabled(super::tools::feature::DELEGATION_WRITE)
-        {
-            return ToolOutcome::feature_disabled();
-        }
-        // The owner signs an rw delegation's whole instruction, never a cut prefix and a hash.
-        if a.mode == Mode::Rw
-            && a.instruction.len() > bridge_rooms::tasks::DELEGATION_TEXT_INSTRUCTION_BYTES
-        {
+        // Every delegated task may write (`mode` is ignored: no read-only mode since
+        // 2026-12-10). The owner signs its whole instruction, never a cut prefix and a hash.
+        if a.instruction.len() > bridge_rooms::tasks::DELEGATION_TEXT_INSTRUCTION_BYTES {
             return refuse("delegation.instruction_too_large");
         }
         let spec = TaskSpec {
@@ -709,7 +724,6 @@ impl Inner {
             caller: Caller::Run(RunIdentity::from_binding(&caller)),
             target: a.target,
             project: a.project,
-            mode: mode_of(a.mode),
             instruction: a.instruction,
             handoff: a.handoff == Some(true),
             idempotency_key: a.idempotency_key,
@@ -727,8 +741,9 @@ impl Inner {
             caller: Caller::Run(RunIdentity::from_binding(&caller)),
             target: a.target,
             project: a.project,
-            mode: TaskMode::Read,
             instruction: a.instruction,
+            // Not asked for; still handed down when the caller holds the project's lock
+            // (`orch::delegation`), so an ask into the caller's own project runs.
             handoff: false,
             idempotency_key: a.idempotency_key,
             max_runtime_ms: None,
@@ -747,7 +762,7 @@ impl Inner {
             instruction: review_instruction(&a),
             target: a.target,
             project: a.project,
-            mode: TaskMode::Read,
+            // As for `ask_agent`: handed down when the caller holds the project's lock.
             handoff: false,
             max_runtime_ms: None,
         };
@@ -795,11 +810,47 @@ impl Inner {
         if let Some(r) = self.admit(Tool::RequestApproval, &caller) {
             return r;
         }
+        // The card is shown to the group and stored: never with a live token or code in it.
+        let secret = self.holds_secret(&a.title)
+            || self.holds_secret(&a.detail)
+            || a.options.iter().flatten().any(|o| self.holds_secret(o));
+        if secret {
+            tracing::info!(
+                tool = "request_approval",
+                "mcp tool refused: secret in text"
+            );
+            return refuse("message.contains_secret");
+        }
+        // Non-blocking: the card is made (and stored) and its id answered at once; the run
+        // reads the owner's answer later with `get_approval_result`.
         match self.group.confirm_card(&caller, &a).await {
-            Ok(id) => answer(json!({
-                "cardId": id,
+            Ok(ack) => answer(json!({
+                "cardId": ack.card_id,
+                "state": "pending",
+                "expiresAtMs": ack.expires_at_ms,
                 "note": "the answer grants no permission",
             })),
+            Err(code) => refuse(code),
+        }
+    }
+
+    async fn do_approval_result(&self, caller: Arc<Binding>, a: ApprovalResultArgs) -> ToolOutcome {
+        if let Some(r) = self.admit(Tool::GetApprovalResult, &caller) {
+            return r;
+        }
+        match self.group.confirm_result(&caller, &a.card_id).await {
+            Ok(s) => {
+                let mut v = json!({
+                    "cardId": a.card_id,
+                    "state": s.state,
+                    "expiresAtMs": s.expires_at_ms,
+                    "note": "the answer grants no permission",
+                });
+                if let Some(ans) = s.answer {
+                    v["answer"] = json!(ans);
+                }
+                answer(v)
+            }
             Err(code) => refuse(code),
         }
     }
@@ -875,6 +926,14 @@ impl ToolBackend for OrchToolBackend {
     fn request_approval(&self, caller: Arc<Binding>, args: RequestApprovalArgs) -> ToolFuture<'_> {
         let i = self.inner.clone();
         detached(async move { i.do_confirm(caller, args).await })
+    }
+    fn get_approval_result(
+        &self,
+        caller: Arc<Binding>,
+        args: ApprovalResultArgs,
+    ) -> ToolFuture<'_> {
+        let i = self.inner.clone();
+        detached(async move { i.do_approval_result(caller, args).await })
     }
 }
 

@@ -90,7 +90,7 @@ pub enum ChallengeKind {
     /// `hostKey` empty.
     AiApprove,
     /// Approval of a delegated task (AI talk group P3, gated by
-    /// [`crate::features::DELEGATION_READ`]). Same signing input; fields: `target` = the target
+    /// [`crate::features::DELEGATION`]). Same signing input; fields: `target` = the target
     /// agent's name, `profileId`/`profileDigest` = its execution profile, `cwd` =
     /// `project:<name>` (never a path), `text` = delegation text v2
     /// ([`crate::tasks::delegation_text`], PROTOCOL §13.2): `[from @a · depth n · mode rw]`,
@@ -139,8 +139,9 @@ impl ChallengeKind {
     }
 
     /// The feature whose build gate must be on before this kind is issued (`None`: always).
-    /// The gated kinds have no cross-language vectors yet, so [`ChallengeBook::issue`] refuses
-    /// them while the gate is off.
+    /// [`ChallengeBook::issue`] refuses a kind while its gate is off. Every gate is on since
+    /// 2026-12-10 (owner decision); the gated kinds' cross-language vectors are `gatedVectors`
+    /// of `docs/security/approve-v1-vectors.json`.
     pub fn build_gate(self) -> Option<crate::features::Feature> {
         use crate::features::Feature;
         match self {
@@ -150,7 +151,7 @@ impl ChallengeKind {
             | ChallengeKind::DbQuery
             | ChallengeKind::DbExport
             | ChallengeKind::AiApprove => None,
-            ChallengeKind::DelegationApprove => Some(Feature::DelegationRead),
+            ChallengeKind::DelegationApprove => Some(Feature::Delegation),
             ChallengeKind::ScheduleApprove => Some(Feature::Scheduler),
             ChallengeKind::AgentConfirm => Some(Feature::McpApprovalRequest),
         }
@@ -1571,8 +1572,9 @@ pub(crate) mod tests {
         ];
         // Every kind the daemon can issue must be in `kinds` (and so need a vector): this match
         // stops compiling when a kind is added without one. The gated kinds have their vectors
-        // under `gatedVectors` (asserted by `tasks::tests::gated_kind_vectors`), not here; they
-        // must not be issuable, so turning a gate on without moving them here fails.
+        // under `gatedVectors` (asserted by `tasks::tests::gated_kind_vectors`, through the Rust
+        // text builders), not here. Their build gates are on since 2026-12-10 (owner decision),
+        // so they are issuable; the phone signs them (Dart, Kotlin and Swift accept the kinds).
         let _every_kind_listed = |k: ChallengeKind| match k {
             ChallengeKind::SshConnect
             | ChallengeKind::SshExec
@@ -1585,11 +1587,7 @@ pub(crate) mod tests {
             | ChallengeKind::AgentConfirm => (),
         };
         for k in GATED_KINDS {
-            assert!(
-                !k.issuable(),
-                "{} needs its vectors moved to `vectors` and native support before its gate is on",
-                k.as_str()
-            );
+            assert!(k.issuable(), "{} is built in", k.as_str());
         }
         let hex32 = |s: &serde_json::Value| -> [u8; 32] {
             let s = s.as_str().unwrap();
@@ -1775,7 +1773,7 @@ pub(crate) mod tests {
             (
                 ChallengeKind::DelegationApprove,
                 "delegation.approve",
-                Feature::DelegationRead,
+                Feature::Delegation,
             ),
             (
                 ChallengeKind::ScheduleApprove,
@@ -1792,7 +1790,10 @@ pub(crate) mod tests {
             assert_eq!(k.as_str(), name);
             assert_eq!(k.required_permission(), RoomPermission::Exec);
             assert_eq!(k.build_gate(), Some(gate));
-            assert!(!k.issuable(), "{name} is off in this build");
+            assert!(
+                k.issuable(),
+                "{name} is built in (owner decision 2026-12-10)"
+            );
         }
         for k in [
             ChallengeKind::SshConnect,
@@ -1807,24 +1808,22 @@ pub(crate) mod tests {
         }
     }
 
-    /// While a kind's build gate is off, no challenge of it is issued, whatever the fields.
+    /// The gated kinds' build gates are on (owner decision 2026-12-10): a challenge of each is
+    /// issued like any other kind. (While a gate is off, `issue` refuses the kind with
+    /// `NotImplemented`: the first check of `issue`.)
     #[test]
-    fn gated_kinds_not_issued_while_gate_off() {
+    fn gated_kinds_issued_with_gate_on() {
         let clock = Arc::new(ManualClock::new(0));
         let mut book = ChallengeBook::new(clock);
         let reg = registry();
         for k in GATED_KINDS {
             let mut b = binding();
             b.kind = k;
-            assert_eq!(
-                book.issue(b, TEXT, &reg).unwrap_err(),
-                RoomError::NotImplemented,
-                "{}",
-                k.as_str()
-            );
+            b.request_id = format!("req-{}", k.as_str().replace('.', "-"));
+            book.issue(b, TEXT, &reg)
+                .unwrap_or_else(|e| panic!("{}: {e:?}", k.as_str()));
         }
-        assert_eq!(book.pending_count(), 0);
-        book.issue(binding(), TEXT, &reg).unwrap();
+        assert_eq!(book.pending_count(), GATED_KINDS.len());
     }
 
     /// The kind name is in the signing input: a signature for `ai.approve` (or any other kind)

@@ -1,6 +1,7 @@
 //! The task orchestrator of the AI talk group (P3d; design `docs/design/ai-talk-orchestration.md`,
-//! PROTOCOL §13, SEC-DLG-01..09, T74-T86). **Off in this build**: every entry checks
-//! `bridge_rooms::features::effective(...)` first, and every build gate is `false`, so every
+//! PROTOCOL §13, SEC-DLG-01..09, T74-T86). **Off while the owner's switches are off** (their
+//! default; the build gates are on since 2026-12-10): every entry checks
+//! `bridge_rooms::features::effective(...)` first, so while they are off every
 //! [`Orchestrator::submit`] answers `feature.disabled` and nothing is ever dispatched.
 //!
 //! # Parts
@@ -71,7 +72,7 @@ use bridge_rooms::challenge::ChallengeKind;
 use bridge_rooms::clock::Clock;
 use bridge_rooms::features::{self, Feature, OwnerToggles};
 use bridge_rooms::tasks::{
-    self, Actor, DelegationError, Limits, LockError, Mode, Reason, TaskId, TaskState, TaskSubject,
+    self, Actor, DelegationError, Limits, LockError, Reason, TaskId, TaskState, TaskSubject,
     TransitionError,
 };
 
@@ -127,10 +128,9 @@ pub struct AgentInfo {
     pub active: bool,
     /// May ask other agents for work (delegation permission of the caller side).
     pub may_delegate: bool,
-    /// May be given delegated work.
+    /// May be given delegated work. (Every task may write its project: there is no read-only
+    /// mode since 2026-12-10.)
     pub accepts_delegation: bool,
-    /// What its profile allows: `ReadWrite` only for an rw profile.
-    pub max_mode: Mode,
 }
 
 /// A project as resolved **now** (`bridge_os::chat_root::resolve_project` below the saved root).
@@ -155,8 +155,8 @@ pub trait OrchEnv: Send + Sync {
     fn agent_by_handle(&self, handle: &str) -> Option<AgentInfo>;
     /// `None`: unknown, refused, or the root changed.
     fn project(&self, name: &str) -> Option<ProjectInfo>;
-    /// Whether `agent_id` may work in `project` in `mode` (the owner's project permissions).
-    fn project_allowed(&self, agent_id: &str, project: &str, mode: Mode) -> bool;
+    /// Whether `agent_id` may work in `project` (the owner's project permissions).
+    fn project_allowed(&self, agent_id: &str, project: &str) -> bool;
 }
 
 /// Feature gates and challenge issuability. Production: [`BuildGates`]
@@ -314,8 +314,8 @@ pub(crate) struct OrchState {
     pub(crate) lane_runs: HashMap<String, String>,
     /// Run origin ref → times of its delegation calls (last minute matters).
     pub(crate) calls: HashMap<String, Vec<u64>>,
-    /// Task id → the project lock it holds (handed-off ones included) and its mode.
-    pub(crate) held: HashMap<String, (String, Mode)>,
+    /// Task id → the project whose lock it holds (handed-off ones included).
+    pub(crate) held: HashMap<String, String>,
     /// Tasks a tick is moving right now (no second tick takes them meanwhile).
     pub(crate) busy: BTreeSet<String>,
     /// Task id → its place in submit order on this boot (1, 2, ...). Tasks submitted within the
@@ -480,7 +480,7 @@ impl Orchestrator {
         run: &RunIdentity,
         task_id: &str,
     ) -> Result<TaskRecord, OrchError> {
-        if !self.feature_on(Feature::DelegationRead) {
+        if !self.feature_on(Feature::Delegation) {
             return Err(OrchError::FeatureDisabled);
         }
         let rec = self.task(task_id).await?.ok_or(OrchError::UnknownTask)?;

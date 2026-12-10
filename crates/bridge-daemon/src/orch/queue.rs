@@ -1,19 +1,21 @@
 //! [`Orchestrator::submit`]: the only way task work enters the Bridge (design §3.1, §8).
 //!
 //! Checks, in this order; the first failure refuses and nothing is stored:
-//! 1. feature switches (`delegation.read`/`delegation.write` by mode; `scheduler` for a fire) —
+//! 1. feature switches (`delegation_read`, the one delegation switch; `scheduler` for a fire) —
 //!    `feature.disabled`;
 //! 2. restart recovery done (`history.unavailable` before), the emergency lock;
 //! 3. the caller principal fits the origin (a run token for delegation/review, a device for an
 //!    owner task, the scheduler for a fire);
 //! 4. idempotency: the same `(originRef, idempotencyKey)` answers the same task, unchanged;
-//! 5. the caller agent is active and may delegate; the target agent is active and accepts work;
-//! 6. the project on both sides (caller and target may work in it; rw needs an rw target profile);
+//! 5. the caller agent is active and may delegate; the target agent is active and accepts work
+//!    (MCP on: every task may write its project, there is no read-only mode since 2026-12-10);
+//! 6. the project on both sides (caller and target may work in it);
 //! 7. the instruction (not empty; with the completion note it must fit one lane input; a
-//!    delegated one has no `\r`, line separator or bidi control, and an rw delegated one is at
-//!    most `tasks::DELEGATION_TEXT_INSTRUCTION_BYTES`, so the owner signs all of it);
+//!    delegated one has no `\r`, line separator or bidi control and is at most
+//!    `tasks::DELEGATION_TEXT_INSTRUCTION_BYTES`, so the owner signs all of it);
 //! 8. cycles and limits (`tasks::check_delegation`; owner and schedule tasks: the target's
-//!    waiting limit only), handoff needs the caller's own lock;
+//!    waiting limit only), handoff needs the caller's own lock (and is used whenever the caller
+//!    holds the target project's lock);
 //! 9. the approval policy (`approvals.rs`): `pending_approval` or `queued`.
 //!
 //! Steps 4 to the end run under the orchestrator's `submitting` mutex (one at a time), so the
@@ -47,9 +49,9 @@ pub struct TaskSpec {
     pub target: String,
     /// The project's name (never a path).
     pub project: String,
-    pub mode: Mode,
     pub instruction: String,
-    /// rw delegation into the caller's own locked project: hand the lock to the child.
+    /// Delegation into the caller's own locked project: hand the lock to the child (refused when
+    /// the caller does not hold it). Also done without asking when the caller holds it.
     pub handoff: bool,
     /// `idempotencyKey` (MCP), the group message id (owner), the occurrence key (schedule).
     pub idempotency_key: String,
@@ -62,7 +64,6 @@ impl std::fmt::Debug for TaskSpec {
             .field("origin", &self.origin)
             .field("target", &self.target)
             .field("project", &self.project)
-            .field("mode", &self.mode)
             .field("handoff", &self.handoff)
             .finish_non_exhaustive()
     }
@@ -93,12 +94,11 @@ pub(crate) fn new_task_id() -> String {
     format!("tsk-{}", uuid::Uuid::new_v4().simple())
 }
 
-/// The feature a spec needs (step 1).
-pub(crate) fn feature_of(origin: Origin, mode: Mode) -> Feature {
-    match (origin, mode) {
-        (Origin::Schedule, _) => Feature::Scheduler,
-        (_, Mode::ReadWrite) => Feature::DelegationWrite,
-        (_, Mode::Read) => Feature::DelegationRead,
+/// The feature a spec needs (step 1). One delegation switch: every task may write.
+pub(crate) fn feature_of(origin: Origin) -> Feature {
+    match origin {
+        Origin::Schedule => Feature::Scheduler,
+        Origin::OwnerMsg | Origin::Delegation | Origin::Review => Feature::Delegation,
     }
 }
 
@@ -127,11 +127,8 @@ impl Orchestrator {
     /// See the module docs. Returns at once with the task's id and first state.
     pub async fn submit(&self, spec: TaskSpec) -> Result<TaskHandle, OrchError> {
         // 1. Feature switches, before anything else is looked at.
-        if !self.feature_on(feature_of(spec.origin, spec.mode)) {
+        if !self.feature_on(feature_of(spec.origin)) {
             return Err(OrchError::FeatureDisabled);
-        }
-        if spec.origin == Origin::Review && spec.mode != Mode::Read {
-            return Err(OrchError::Invalid);
         }
         // 2.
         if !self.is_recovered() {
@@ -189,7 +186,9 @@ impl Orchestrator {
             .agent_by_handle(&spec.target)
             .filter(|a| a.active)
             .ok_or(OrchError::Denied("target"))?;
-        if spec.origin.is_delegated() && !target.accepts_delegation {
+        // Every task may write its project (no read-only mode since 2026-12-10): only an agent
+        // with MCP on takes one, whatever the origin.
+        if !target.accepts_delegation {
             return Err(OrchError::Denied("target"));
         }
         // 6. The project, both sides.
@@ -198,20 +197,12 @@ impl Orchestrator {
             .project(&spec.project)
             .ok_or(OrchError::Denied("project"))?;
         if let Some(c) = &caller_agent
-            && !self
-                .env
-                .project_allowed(&c.agent_id, &project.name, Mode::Read)
+            && !self.env.project_allowed(&c.agent_id, &project.name)
         {
             return Err(OrchError::Denied("project"));
         }
-        if !self
-            .env
-            .project_allowed(&target.agent_id, &project.name, spec.mode)
-        {
+        if !self.env.project_allowed(&target.agent_id, &project.name) {
             return Err(OrchError::Denied("project"));
-        }
-        if spec.mode == Mode::ReadWrite && target.max_mode != Mode::ReadWrite {
-            return Err(OrchError::Denied("target_ro"));
         }
         // 7. The instruction.
         if spec.instruction.trim().is_empty() || spec.instruction.contains('\0') {
@@ -229,10 +220,9 @@ impl Orchestrator {
         if spec.instruction.len() > max {
             return Err(OrchError::Delegation(DelegationError::InstructionTooLarge));
         }
-        // What the owner signs for an rw delegation is all of it: never a cut prefix and a hash
-        // (the sheet shows `DELEGATION_TEXT_INSTRUCTION_BYTES`).
+        // What the owner signs for a delegation (every one may write) is all of it: never a cut
+        // prefix and a hash (the sheet shows `DELEGATION_TEXT_INSTRUCTION_BYTES`).
         if spec.origin.is_delegated()
-            && spec.mode == Mode::ReadWrite
             && spec.instruction.len() > tasks::DELEGATION_TEXT_INSTRUCTION_BYTES
         {
             return Err(OrchError::Delegation(DelegationError::InstructionTooLarge));
@@ -304,13 +294,14 @@ impl Orchestrator {
             project_id: project.project_id.clone(),
             project_file_id: project.file_id.clone(),
             root_revision: project.root_revision,
-            mode: spec.mode,
+            mode: Mode::ReadWrite,
             instruction: spec.instruction.clone(),
             instruction_sha256: sha256(spec.instruction.as_bytes()),
             depth,
             max_runtime_ms,
             max_result_bytes: u64::try_from(self.limits.max_result_bytes).unwrap_or(u64::MAX),
-            handoff: spec.handoff,
+            // The place's: also on when the caller holds the project's lock (`delegation.rs`).
+            handoff: tree.as_ref().map_or(spec.handoff, |p| p.handoff),
             action_digest: [0; 32],
             state: TaskState::Draft,
             reason: None,
@@ -404,7 +395,6 @@ impl Orchestrator {
         DelegationRequest {
             target_agent: target.agent_id.clone(),
             target_project: spec.project.clone(),
-            mode: spec.mode,
             instruction_bytes: spec.instruction.len(),
             handoff: spec.handoff,
         }

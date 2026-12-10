@@ -128,9 +128,8 @@ pub enum Probe {
     /// The first agent's "정보 수정…" and "모델·실행 위치 변경…" buttons.
     AiAgentEdit,
     AiModelEdit,
-    /// The model form's "MCP 사용" and "MCP 쓰기 허용" boxes.
+    /// The model form's "MCP 사용" box.
     AiMcpOn,
-    AiMcpRw,
     /// The first agent's "MCP 연결과 모델 목록…" button, and that step's save button.
     AiModelList,
     AiModelListSave,

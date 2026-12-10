@@ -85,7 +85,7 @@ class AiTalkController {
   final void Function()? _changed;
 
   /// 개발용 가짜 Bridge(가짜 키)에서만 true: 게이트된 종류도 서명 흐름을 끝까지 보인다.
-  /// 실제 Bridge 연결에서는 언제나 false([ApproveV1Gates]).
+  /// 실제 Bridge 연결에서는 언제나 false(게이트는 [ApproveV1Gates] 가 정한다; 2026-12-10부터 켬).
   final bool _allowGated;
 
   AiLink? _link;
@@ -137,6 +137,9 @@ class AiTalkController {
 
   /// 확인 카드의 결정(draftId → (update, seq)). 기록 페이지에서 카드보다 먼저 올 수 있다.
   final LinkedHashMap<String, (TalkScheduleCardUpdate, int?)> _cardOutcomes = LinkedHashMap();
+
+  /// 에이전트 확인 카드의 끝(cardId → (update, seq)). 기록 페이지에서 카드보다 먼저 올 수 있다.
+  final LinkedHashMap<String, (TalkConfirmCardUpdate, int?)> _confirmOutcomes = LinkedHashMap();
 
   /// Bridge 의 단체방(없으면 null: 만들기를 보인다).
   TalkGroupState? group;

@@ -212,10 +212,8 @@ pub struct ModelForm {
     /// One template element per line. Only a `generic` agent has an editable template: the
     /// other kinds use the kind's default (`aiModelCatalog`).
     pub args: String,
-    /// "MCP 사용" and "MCP 쓰기 허용". Writing is sent only with MCP on (the second box is
-    /// disabled while the first is off).
+    /// "MCP 사용". There is no read-only mode (2026-12-10): an agent with MCP on may write.
     pub mcp_on: bool,
-    pub mcp_rw: bool,
     pub listed_in: Option<InstanceId>,
 }
 
@@ -241,16 +239,18 @@ impl ModelForm {
                 })
                 .unwrap_or_default(),
             mcp_on: view.mcp.on,
-            mcp_rw: view.mcp.on && view.mcp.rw,
             listed_in,
         }
     }
 
-    /// The MCP permission as the boxes say: writing never without MCP on.
+    /// The MCP permission as the box says. `rw` has no effect any more: switched on now it is
+    /// sent as `rw` (the form the Bridge writes); left on, the listed value is sent back as it
+    /// is, so a profile stored before 2026-12-10 keeps its digest.
     pub fn mcp(&self) -> AiMcpAccess {
-        AiMcpAccess {
-            on: self.mcp_on,
-            rw: self.mcp_on && self.mcp_rw,
+        match (self.mcp_on, self.view.mcp.on) {
+            (false, _) => AiMcpAccess::OFF,
+            (true, true) => self.view.mcp,
+            (true, false) => AiMcpAccess::RW,
         }
     }
 

@@ -38,6 +38,13 @@ pub const POLL_ACTIVE: Duration = Duration::from_millis(500);
 pub const POLL_MINIMIZED: Duration = Duration::from_secs(2);
 /// A lock without a result after this long is shown as "확인하지 못함".
 pub const LOCK_REPLY_WAIT: Duration = Duration::from_secs(2);
+/// How long [`ConnState::Stopping`] waits for evidence that the process ended before it warns
+/// ([`Warning::StopNotFinished`]). Until then its unreadable state is no warning.
+pub const STOP_EXIT_GRACE: Duration = Duration::from_secs(15);
+/// Failed connects in a row that found no admin endpoint at all
+/// ([`AppVm::on_connect_failed`]) before that counts as the stopped process being gone. More
+/// than one, so that a moment between two pipe instances isn't taken for it.
+pub const ENDPOINT_ABSENT_IN_A_ROW: u32 = 2;
 /// Reconnect pauses after a session closed: 0.5 s, 1 s, 2 s, then at most 5 s.
 pub const RECONNECT_STEPS: [Duration; 4] = [
     Duration::from_millis(500),
@@ -109,6 +116,19 @@ pub struct AppVm {
     /// The newest `snapshot` reply of the current session offered an abandon. Only replies
     /// set it, also the `internal` of a daemon whose state can't be read.
     abandon_offer: Option<AbandonOffer>,
+    /// The daemon run that the owner's own "Bridge 종료(정상)" was sent to, until it was
+    /// refused or another run answers.
+    owner_stop: Option<InstanceId>,
+    /// When the session closed after that stop ([`ConnState::Stopping`]). Cleared by any new
+    /// connection.
+    stopping_since: Option<Instant>,
+    /// Positive evidence that the process of that stop has ended: the child this GUI started
+    /// exited ([`AppVm::on_bridge_exited`]), or no admin endpoint exists any more
+    /// ([`AppVm::on_connect_failed`]). With `stopping_since`, [`ConnState::Stopped`]. Cleared by
+    /// any new connection.
+    stop_exited: bool,
+    /// Failed connects in a row, since the session closed, that found no admin endpoint.
+    absent_in_a_row: u32,
 }
 
 impl Default for AppVm {
@@ -133,6 +153,10 @@ impl AppVm {
             dialog: None,
             notice: None,
             abandon_offer: None,
+            owner_stop: None,
+            stopping_since: None,
+            stop_exited: false,
+            absent_in_a_row: 0,
         }
     }
 
@@ -145,6 +169,15 @@ impl AppVm {
     }
 
     pub fn conn_state(&self, now: Instant) -> ConnState {
+        // The owner's stop: "off" only once the process was seen to end, not when the session
+        // closed (a shutdown can hang after that).
+        if self.stopping_since.is_some() && self.link == Link::NotConnected {
+            return if self.stop_exited {
+                ConnState::Stopped
+            } else {
+                ConnState::Stopping
+            };
+        }
         conn_state(&self.link, self.last.as_ref(), self.freshness(now))
     }
 
@@ -184,11 +217,34 @@ impl AppVm {
     }
 
     pub fn warnings(&self, now: Instant) -> Vec<Warning> {
-        warnings(
+        let mut out = warnings(
             self.last.as_ref(),
             self.freshness(now),
             self.channel(now).as_ref(),
-        )
+        );
+        match self.conn_state(now) {
+            // Off as the owner asked: that its state can't be read is expected, not a warning.
+            ConnState::Stopped => out.retain(|w| *w != Warning::StateUnreadable),
+            // Ending as asked: expected for a while. After the grace, the specific warning that
+            // its end wasn't seen, in place of the general one.
+            ConnState::Stopping => {
+                out.retain(|w| *w != Warning::StateUnreadable);
+                if self
+                    .stopping_since
+                    .is_some_and(|at| now.saturating_duration_since(at) >= STOP_EXIT_GRACE)
+                {
+                    out.insert(0, Warning::StopNotFinished);
+                }
+            }
+            ConnState::Connected
+            | ConnState::Starting
+            | ConnState::DisconnectedOrStale
+            | ConnState::ShuttingDown
+            | ConnState::VersionMismatch
+            | ConnState::UntrustedServer
+            | ConnState::ModeUnknown => {}
+        }
+        out
     }
 
     /// The daemon's own `adminChannel` report, from the newest state. `None`: no state was
@@ -264,7 +320,71 @@ impl AppVm {
                 self.next_poll = None;
             }
         }
+        // The owner's stop: "Bridge 종료 중" once the session closes, "꺼짐" once the process
+        // was seen to end; any new connection ends both, and only the run it was sent to keeps
+        // the stop pending.
+        let run = match &link {
+            Link::NotConnected => {
+                if self.owner_stop.is_some() && self.stopping_since.is_none() {
+                    self.stopping_since = Some(now);
+                }
+                None
+            }
+            Link::Connected { instance_id, .. } => Some(*instance_id),
+            Link::VersionMismatch(m) => Some(m.instance_id),
+            Link::Starting { .. } | Link::Untrusted(_) => None,
+        };
+        if !matches!(link, Link::NotConnected) {
+            self.stopping_since = None;
+            self.stop_exited = false;
+            self.absent_in_a_row = 0;
+            if run.is_none() || self.owner_stop != run {
+                self.owner_stop = None;
+            }
+        }
         self.link = link;
+    }
+
+    /// The owner's "Bridge 종료(정상)" was refused or never sent: nothing was stopped. Not for
+    /// an unconfirmed answer, which may have stopped it.
+    pub fn on_shutdown_not_run(&mut self) {
+        self.owner_stop = None;
+        self.stopping_since = None;
+        self.stop_exited = false;
+        self.absent_in_a_row = 0;
+    }
+
+    /// Evidence that the Bridge run `instance_id` has ended: the child that this GUI started,
+    /// and that served as that run, exited. Only the run of the owner's stop counts; any other
+    /// exit says nothing about it. May come before the session is seen to close.
+    pub fn on_bridge_exited(&mut self, instance_id: InstanceId) {
+        if self.owner_stop == Some(instance_id) {
+            self.stop_exited = true;
+        }
+    }
+
+    /// One failed connect of the control worker. `endpoint_absent`: it found no admin endpoint
+    /// at all (no pipe of that name; Unix: no socket, or nothing listens on it). The daemon
+    /// keeps its listener until its process ends, so after the owner's stop
+    /// [`ENDPOINT_ABSENT_IN_A_ROW`] of these in a row are the evidence that the process ended,
+    /// for a Bridge that this GUI didn't start too. Any other failure breaks the row. Nothing
+    /// else uses it: an absent endpoint without the owner's stop stays "not connected".
+    ///
+    /// Not proof in every case: a daemon whose accept loop died could have no endpoint while
+    /// its process still runs. It is the best that the GUI can see without opening the data
+    /// folder's lock, which a probe must never take from a starting Bridge.
+    pub fn on_connect_failed(&mut self, endpoint_absent: bool) {
+        if !endpoint_absent {
+            self.absent_in_a_row = 0;
+            return;
+        }
+        if self.link != Link::NotConnected || self.stopping_since.is_none() {
+            return;
+        }
+        self.absent_in_a_row = self.absent_in_a_row.saturating_add(1);
+        if self.absent_in_a_row >= ENDPOINT_ABSENT_IN_A_ROW {
+            self.stop_exited = true;
+        }
     }
 
     /// A state reply. Every session's state must also be in the shared `log` already (the
@@ -290,6 +410,9 @@ impl AppVm {
             None => false,
         };
         self.conn_no = state.conn_no;
+        if self.owner_stop.is_some_and(|id| id != state.instance_id) {
+            self.owner_stop = None;
+        }
         if restarted {
             self.notice = Some(Notice::Restarted);
             self.pairing.clear(ClearReason::ContextChanged);
@@ -735,7 +858,9 @@ impl AppVm {
             | ConnState::DisconnectedOrStale
             | ConnState::VersionMismatch
             | ConnState::UntrustedServer
-            | ConnState::ModeUnknown => UserAction::ShutdownGraceful,
+            | ConnState::ModeUnknown
+            | ConnState::Stopping
+            | ConnState::Stopped => UserAction::ShutdownGraceful,
         };
         if !self.allowed(action, now) || !self.retry_shown(action) {
             return None;
@@ -745,6 +870,8 @@ impl AppVm {
             Link::VersionMismatch(m) => m.instance_id,
             Link::NotConnected | Link::Starting { .. } | Link::Untrusted(_) => return None,
         };
+        // When this session closes, the Bridge is ending as asked; off once its end is seen.
+        self.owner_stop = Some(instance_id);
         Some(Intent::Change(ChangeIntent::Shutdown { instance_id }))
     }
 
@@ -894,7 +1021,9 @@ impl AppVm {
                         | ConnState::DisconnectedOrStale
                         | ConnState::VersionMismatch
                         | ConnState::UntrustedServer
-                        | ConnState::ModeUnknown => Some(ClearReason::Stale),
+                        | ConnState::ModeUnknown
+                        | ConnState::Stopping
+                        | ConnState::Stopped => Some(ClearReason::Stale),
                     }
                 };
                 (s.pairing.as_ref(), blocked)

@@ -137,8 +137,8 @@ void main() {
       'db.export',
       'ai.approve',
     ]);
-    // 게이트된 종류(§13.2)의 벡터는 `gatedVectors` 에만 있다: `vectors` 로 옮기면(게이트를 켤 때)
-    // 이 줄이 실패해 게이트·네이티브 KINDS 를 함께 보게 한다.
+    // 게이트된 종류(§13.2)의 벡터는 `gatedVectors` 에만 있다(게이트를 켠 뒤에도 파일 구조는
+    // 그대로; Rust·Kotlin·Swift 시험이 같은 키를 읽는다).
     expect(
       vectors.map((v) => v['kind']).toSet(),
       ChallengeKind.values
@@ -148,12 +148,13 @@ void main() {
     );
   });
 
-  test('gated kinds are not signable; their vectors are only in gatedVectors', () {
+  // 2026-12-10 소유자 결정: 게이트된 세 종류 모두 켰다(Rust 빌드 게이트·Kotlin·Swift KINDS 와 함께).
+  test('gated kinds are signable (enabled); their vectors are only in gatedVectors', () {
     for (final k in ApproveV1Gates.gated) {
-      expect(ApproveV1Gates.signable(k), isFalse, reason: k.wire);
+      expect(ApproveV1Gates.signable(k), isTrue, reason: k.wire);
       expect(vectors.where((v) => v['kind'] == k.wire), isEmpty, reason: k.wire);
     }
-    expect(ApproveV1Gates.enabled, isEmpty);
+    expect(ApproveV1Gates.enabled, ApproveV1Gates.gated);
     expect(
       _gatedVectors().map((v) => v['kind']).toSet(),
       ApproveV1Gates.gated.map((k) => k.wire).toSet(),
@@ -161,8 +162,8 @@ void main() {
   });
 
   // 게이트된 종류(§13.2)의 벡터: Rust 가 만든 값이다(손으로 고치지 않는다). 여기서는 Dart 문구
-  // 빌더와 서명 입력 조립만 확인한다. 게이트는 닫힌 채이고(서명 경로·네이티브 KINDS 는 그대로),
-  // 켜려면 ApproveV1Gates 주석의 순서를 따른다.
+  // 빌더와 서명 입력 조립을 확인한다. 게이트는 켜져 있어(2026-12-10) 휴대폰이 이 바이트에
+  // 서명한다(네이티브 KINDS 의 같은 벡터 시험도 켰다).
   for (final v in _gatedVectors()) {
     final e = v['expect']! as Map<String, Object?>;
     group('gated ${v['name']}', () {
@@ -181,7 +182,7 @@ void main() {
       test('wire challenge -> fromChallenge gives the same bytes', () {
         final c = ApprovalChallenge.fromPayload(_wire(v));
         expect(c.kind.wire, v['kind']);
-        expect(ApproveV1Gates.signable(c.kind), isFalse);
+        expect(ApproveV1Gates.signable(c.kind), isTrue);
         expect(_hex(approvalSigningInput(ApprovalSigningFields.fromChallenge(c))), e['hex']);
       });
     });

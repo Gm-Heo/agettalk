@@ -4,7 +4,7 @@
 
 use bridge_admin::proto::{
     AgentHandle, AiProjectName, DisplayName, ExecProfileId, SCHEDULE_DELETE_WORD,
-    ScheduleAdminView, ScheduleId, ScheduleLastRun, ScheduleLine, ScheduleMode, ScheduleRefusal,
+    ScheduleAdminView, ScheduleId, ScheduleLastRun, ScheduleLine, ScheduleRefusal,
     ScheduleRunState, ScheduleState, UnixTime,
 };
 
@@ -18,7 +18,6 @@ fn view(state: ScheduleState) -> ScheduleAdminView {
         agent_name: DisplayName::new("코드 도우미").unwrap(),
         handle: Some(AgentHandle::new("coder").unwrap()),
         project: AiProjectName::new("web").unwrap(),
-        mode: ScheduleMode::Ro,
         rule_text: ScheduleLine::new("매주 월요일 09:00").unwrap(),
         tz: ScheduleLine::new("Asia/Seoul").unwrap(),
         next_run: Some(ScheduleLine::new("2026-12-14 09:00").unwrap()),
@@ -111,7 +110,7 @@ fn the_row_shows_every_column() {
     assert_eq!(cells.len(), text::SCHEDULE_COLUMNS.len());
     assert!(cells[0].contains("@coder"), "{cells:?}");
     assert!(cells[0].contains("코드 도우미"));
-    assert_eq!(cells[1], "web (읽기 전용)");
+    assert_eq!(cells[1], "web");
     assert_eq!(cells[2], "매주 월요일 09:00");
     assert_eq!(cells[3], "Asia/Seoul");
     assert_eq!(cells[4], "2026-12-14 09:00");
@@ -166,9 +165,6 @@ pub(super) fn schedule_texts() -> Vec<String> {
                 out.extend(d.warnings);
             }
         }
-    }
-    for m in ScheduleMode::ALL {
-        out.push(text::schedule_mode(*m).to_owned());
     }
     for r in ScheduleRunState::ALL {
         out.push(text::schedule_run_state(*r).to_owned());

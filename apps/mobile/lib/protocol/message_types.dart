@@ -121,6 +121,9 @@ abstract final class MessageTypes {
   static const String scheduleDelete = 'schedule.delete';
   static const String scheduleList = 'schedule.list';
 
+  // 클라이언트 → 서버, 에이전트 확인 카드 (§13.7).
+  static const String confirmAnswer = 'confirm.answer';
+
   // 서버 → 클라이언트, 작업·스케줄 (§13.1·§13.6).
   static const String taskState = 'task.state';
   static const String messageAgent = 'message.agent';
@@ -130,6 +133,10 @@ abstract final class MessageTypes {
   static const String scheduleOccurrence = 'schedule.occurrence';
   static const String scheduleClock = 'schedule.clock';
   static const String scheduleListResult = 'schedule.list.result';
+
+  // 서버 → 클라이언트, 에이전트 확인 카드 (§13.7, 영속).
+  static const String confirmCard = 'confirm.card';
+  static const String confirmCardUpdate = 'confirm.card.update';
 
   // 기기 인증서 갱신 (PROTOCOL.md §1.3).
   static const String certRenew = 'cert.renew';
@@ -195,6 +202,7 @@ abstract final class MessageTypes {
     scheduleResume,
     scheduleDelete,
     scheduleList,
+    confirmAnswer,
     certRenew,
     serverKeyAck,
   };
@@ -259,6 +267,8 @@ abstract final class MessageTypes {
     scheduleOccurrence,
     scheduleClock,
     scheduleListResult,
+    confirmCard,
+    confirmCardUpdate,
     certRenewed,
     serverKeyAcked,
   };

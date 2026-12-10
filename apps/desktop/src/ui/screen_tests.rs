@@ -2725,7 +2725,7 @@ mod schedule_screen {
     use admin_view::config::{ConfigList, ConfigScreen};
     use bridge_admin::proto::{
         AiProjectName, Bounded, DisplayName, ExecProfileId, ScheduleAdminView, ScheduleId,
-        ScheduleLine, ScheduleListView, ScheduleMode, ScheduleState,
+        ScheduleLine, ScheduleListView, ScheduleState,
     };
     use eframe::egui::{Pos2, RawInput, Rect, vec2};
 
@@ -2743,7 +2743,6 @@ mod schedule_screen {
             agent_name: DisplayName::new("코드 도우미").unwrap(),
             handle: None,
             project: AiProjectName::new("web").unwrap(),
-            mode: ScheduleMode::Ro,
             rule_text: ScheduleLine::new("매일 09:00").unwrap(),
             tz: ScheduleLine::new("Asia/Seoul").unwrap(),
             next_run: None,

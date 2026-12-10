@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use bridge_rooms::tasks::{Acquired, Fence, LockError, LockTick, Mode, ProjectLocks, TaskId};
+use bridge_rooms::tasks::{Acquired, Fence, LockError, LockTick, ProjectLocks, TaskId};
 
 /// Asked under the room lock right before a task's input is written: `false` fails the item
 /// (`stale`) and nothing is written.
@@ -42,11 +42,10 @@ impl LockTable {
         &self,
         task: &TaskId,
         project: &str,
-        mode: Mode,
         ancestors: &[TaskId],
         now_ms: u64,
     ) -> Result<Acquired, LockError> {
-        self.g().acquire(task, project, mode, ancestors, now_ms)
+        self.g().acquire(task, project, ancestors, now_ms)
     }
 
     pub fn poll(&self, task: &TaskId, now_ms: u64) -> Result<Option<Fence>, LockError> {

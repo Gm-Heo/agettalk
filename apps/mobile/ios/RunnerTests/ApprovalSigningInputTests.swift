@@ -235,7 +235,8 @@ final class ApprovalSigningInputTests: XCTestCase {
       vectors.compactMap { $0["kind"] as? String },
       ["ssh.exec", "ssh.connect", "db.connect", "db.query", "db.export", "ai.approve"])
     XCTAssertEqual(
-      Set(vectors.compactMap { $0["kind"] as? String }), ApprovalSigningInput.kinds)
+      Set(vectors.compactMap { $0["kind"] as? String }),
+      ApprovalSigningInput.kinds.subtracting(ApprovalSigningInput.orchKinds))
     for v in vectors {
       let name = v["name"] as? String ?? "?"
       let e = try XCTUnwrap(v["expect"] as? [String: Any])
@@ -256,42 +257,45 @@ final class ApprovalSigningInputTests: XCTestCase {
     XCTAssertFalse(reason.contains("호스트 키"))
   }
 
-  /// `gatedVectors` (delegation.approve, schedule.approve, agent.confirm): the kinds stay gated,
-  /// so the native signer must still refuse every one of them (`invalid_argument`, kind not in
-  /// `ApprovalSigningInput.kinds`) even though its fields and digest are valid.
-  func testGatedVectorsAreRefusedWhileGated() throws {
+  /// `gatedVectors` (delegation.approve, schedule.approve, agent.confirm): enabled 2026-12-10 by
+  /// the owner's decision (Rust build gates, Dart `ApproveV1Gates.enabled`, Kotlin `KINDS`). The
+  /// native signer accepts them and builds exactly the vector's signing input. The phone has no
+  /// native text builder for these kinds (and needs none: the native signer gets `text` and
+  /// checks its digest), so only the signing input is compared.
+  func testGatedVectorsMatchByteForByte() throws {
     let gated = try loadVectors("gatedVectors")
     XCTAssertEqual(
-      Set(gated.compactMap { $0["kind"] as? String }),
-      ["delegation.approve", "schedule.approve", "agent.confirm"])
+      Set(gated.compactMap { $0["kind"] as? String }), ApprovalSigningInput.orchKinds)
     for v in gated {
       let name = v["name"] as? String ?? "?"
-      XCTAssertFalse(ApprovalSigningInput.kinds.contains(v["kind"] as? String ?? ""), name)
-      XCTAssertThrowsError(try ApprovalSigningInput.build(try fields(v)), name) { error in
-        XCTAssertEqual((error as? SecurityError)?.code, ErrorCodes.invalidArgument, name)
-      }
-    }
-  }
-
-  /// TODO(approve-v1 gated kinds): not runnable yet. Missing natively:
-  /// - `delegation.approve`, `schedule.approve`, `agent.confirm` in `ApprovalSigningInput.kinds`
-  ///   (deliberately absent while the gates are off; add together with Dart
-  ///   `ApproveV1Gates.enabled` and Kotlin `ApprovalSigningInput.KINDS`);
-  /// - their field rules in `ApprovalSigningInput.validate` (cwd `project:<name>`, no
-  ///   keyId/keyFingerprint/hostKey, as Rust `approval_request` and Dart `fromPayload`);
-  /// - prompt labels for them in `ApprovalPrompt`.
-  /// The phone has no native text builder for these kinds (and needs none: the native signer
-  /// gets `text` and checks its digest), so only the signing input is compared. When the kinds
-  /// are enabled, remove the skip and `testGatedVectorsAreRefusedWhileGated`.
-  func testGatedVectorsMatchByteForByteOnceEnabled() throws {
-    try XCTSkipIf(true, "TODO: gated kinds are not in ApprovalSigningInput.kinds yet (gate off)")
-    for v in try loadVectors("gatedVectors") {
-      let name = v["name"] as? String ?? "?"
+      XCTAssertTrue(ApprovalSigningInput.kinds.contains(v["kind"] as? String ?? ""), name)
       let e = try XCTUnwrap(v["expect"] as? [String: Any])
       let input = try ApprovalSigningInput.build(try fields(v))
       XCTAssertEqual(input.count, e["length"] as? Int, name)
       XCTAssertEqual(hex(Bytes.sha256(input)), e["sha256"] as? String, name)
       XCTAssertEqual(hex(input), e["hex"] as? String, name)
+    }
+  }
+
+  /// §13.2 field rules of the orchestration kinds: a path as `cwd`, or any key or host key, is
+  /// refused even with a valid digest.
+  func testGatedKindsFieldRules() throws {
+    let v = try XCTUnwrap(try loadVectors("gatedVectors").first)
+    let ok = try fields(v)
+    func with(cwd: String? = nil, hostKey: String? = nil) -> ApprovalSigningFields {
+      ApprovalSigningFields(
+        bridgeId: ok.bridgeId, deviceId: ok.deviceId, challengeId: ok.challengeId,
+        requestId: ok.requestId, kind: ok.kind, roomId: ok.roomId, sessionId: ok.sessionId,
+        generation: ok.generation, target: ok.target, profileId: ok.profileId,
+        profileDigest: ok.profileDigest, cwd: cwd ?? ok.cwd, keyId: ok.keyId,
+        keyFingerprint: ok.keyFingerprint, hostKey: hostKey ?? ok.hostKey, text: ok.text,
+        textDigest: ok.textDigest, nonce: ok.nonce, expiresAt: ok.expiresAt)
+    }
+    XCTAssertNoThrow(try ApprovalSigningInput.build(ok))
+    for bad in [with(cwd: "/home/x"), with(hostKey: "SHA256:AQEB")] {
+      XCTAssertThrowsError(try ApprovalSigningInput.build(bad)) { error in
+        XCTAssertEqual((error as? SecurityError)?.code, ErrorCodes.invalidArgument)
+      }
     }
   }
 }

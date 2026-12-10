@@ -1,7 +1,8 @@
 //! Scheduler tests (P4b/P4c) with a manual clock and in-memory fakes (`fakes.rs`). Names follow
 //! SEC-SCHED-xx where a test is that requirement's gate test.
 
-mod fakes;
+/// Shared with the group wiring's shutdown test (`rooms/live/ai_tests/group.rs`).
+pub(crate) mod fakes;
 
 use std::sync::Arc;
 
@@ -23,7 +24,6 @@ use super::ports::{Occupancy, PortError};
 use super::{
     KIND_CARD, KIND_CARD_UPDATE, KIND_CLOCK, KIND_OCCURRENCE, SchedDeps, SchedError, Scheduler,
 };
-use crate::mcp::Mode as BMode;
 use crate::mcp::tools::ScheduleTaskArgs;
 use crate::orch::{BuildGates, Caller, Gates, OrchError, Origin};
 use fakes::*;
@@ -87,6 +87,9 @@ fn build(
 
 fn world_with(wall: i64, gates: Box<dyn Gates>, all_on: bool) -> World {
     let env = Arc::new(FakeEnv::new());
+    // The real gates come with the owner's switches at their default (off): every build gate is
+    // on since 2026-12-10, so the switches are what keeps the scheduler inert.
+    env.d().switches_off = !all_on;
     let store = Arc::new(FakeStore::default());
     let fire = Arc::new(FakeFire::default());
     let sink = Arc::new(FakeSink::default());
@@ -183,7 +186,7 @@ fn base(id: &str, intent: ScheduleIntent, tz: &str, now: i64) -> ScheduleRecord 
         missed: Missed::Skip,
         on_prompt: OnPrompt::Wait,
         monitor: None,
-        mode: ModeRecord::Ro,
+        mode: ModeRecord::Rw,
         state: ScheduleState::Draft,
         approved_digest: None,
         approved_by: None,
@@ -274,8 +277,7 @@ async fn gate_off_everything_is_inert() {
     assert_eq!(w.store.d().advances, 0);
     assert_eq!(w.sink.len(), 0);
     assert_eq!(
-        w.s.create_draft(&binding(BMode::Rw), &daily_args("03:00"))
-            .await,
+        w.s.create_draft(&binding(), &daily_args("03:00")).await,
         Err(SchedError::FeatureDisabled)
     );
     assert_eq!(
@@ -292,8 +294,7 @@ async fn draft_needs_both_draft_and_scheduler_features() {
     for off in [Feature::Scheduler, Feature::McpScheduleDraft] {
         let w = world_with(seoul_0250(), Box::new(TestGates { off: vec![off] }), true);
         assert_eq!(
-            w.s.create_draft(&binding(BMode::Rw), &daily_args("03:00"))
-                .await,
+            w.s.create_draft(&binding(), &daily_args("03:00")).await,
             Err(SchedError::FeatureDisabled)
         );
         assert!(w.store.d().schedules.is_empty());
@@ -306,7 +307,7 @@ async fn draft_needs_both_draft_and_scheduler_features() {
 async fn sec_sched_09_agent_draft_inactive_until_signed() {
     let w = world(seoul_0250());
     let d =
-        w.s.create_draft(&binding(BMode::Rw), &daily_args("03:00"))
+        w.s.create_draft(&binding(), &daily_args("03:00"))
             .await
             .unwrap();
     assert_eq!(w.store.rec(&d.draft_id).state, ScheduleState::Draft);
@@ -333,7 +334,7 @@ async fn sec_sched_09_agent_draft_inactive_until_signed() {
 #[tokio::test]
 async fn sec_sched_16_draft_expiry_30min_and_flood_limit() {
     let w = world(seoul_0250());
-    let b = binding(BMode::Rw);
+    let b = binding();
     let d = w.s.create_draft(&b, &daily_args("03:00")).await.unwrap();
     assert_eq!(d.expires_at_ms, seoul_0250() + 30 * MIN);
     w.s.create_draft(&b, &daily_args("04:00")).await.unwrap();
@@ -368,7 +369,7 @@ async fn sec_sched_16_draft_expiry_30min_and_flood_limit() {
 async fn sec_sched_12_draft_bound_to_credential() {
     let w = world(seoul_0250());
     let d =
-        w.s.create_draft(&binding(BMode::Rw), &daily_args("03:00"))
+        w.s.create_draft(&binding(), &daily_args("03:00"))
             .await
             .unwrap();
     let rec = w.store.rec(&d.draft_id);
@@ -376,7 +377,11 @@ async fn sec_sched_12_draft_bound_to_credential() {
     assert_eq!(rec.project_name, PROJECT);
     assert_eq!(rec.project_file_id, FILE_ID);
     assert_eq!(rec.profile_digest, DIGEST);
-    assert_eq!(rec.mode, ModeRecord::Ro, "read-only unless asked");
+    assert_eq!(
+        rec.mode,
+        ModeRecord::Rw,
+        "every schedule may write (no read-only mode)"
+    );
     assert_eq!(rec.origin_group_message_id.as_deref(), Some("msg-1"));
     assert!(
         rec.draft_owner
@@ -391,20 +396,28 @@ async fn sec_sched_12_draft_bound_to_credential() {
         }))
         .is_err()
     );
-    // rw needs an rw binding.
-    let rw = args(json!({
-        "instruction": "x", "mode": "rw",
+    // `mode` is ignored (no read-only mode since 2026-12-10): a legacy `ro` still parses and
+    // the draft is stored as rw all the same.
+    let ro = args(json!({
+        "instruction": "x", "mode": "ro",
         "recurrence": { "kind": "daily", "at": "03:00", "timezone": "Asia/Seoul" },
     }));
+    let d2 = w.s.create_draft(&binding(), &ro).await.unwrap();
+    assert_eq!(w.store.rec(&d2.draft_id).mode, ModeRecord::Rw);
+    // An agent with MCP off takes no task, so it drafts none.
+    w.env
+        .d()
+        .agents
+        .values_mut()
+        .for_each(|a| a.accepts_delegation = false);
     assert_eq!(
-        w.s.create_draft(&binding(BMode::Ro), &rw).await,
+        w.s.create_draft(&binding(), &daily_args("04:00")).await,
         Err(SchedError::Denied)
     );
     // Not a participant.
     w.env.d().agents.clear();
     assert_eq!(
-        w.s.create_draft(&binding(BMode::Rw), &daily_args("03:00"))
-            .await,
+        w.s.create_draft(&binding(), &daily_args("03:00")).await,
         Err(SchedError::AgentUnknown)
     );
 }
@@ -412,7 +425,7 @@ async fn sec_sched_12_draft_bound_to_credential() {
 #[tokio::test]
 async fn sec_sched_17_ambiguous_values_not_guessed() {
     let w = world(seoul_0250());
-    let b = binding(BMode::Rw);
+    let b = binding();
     let try_ = |v: Value| {
         let s = w.s.clone();
         let b = b.clone();
@@ -459,7 +472,7 @@ async fn sec_sched_17_ambiguous_values_not_guessed() {
 async fn sec_sched_14_card_content_equals_signed_digest() {
     let w = world(seoul_0250());
     let d =
-        w.s.create_draft(&binding(BMode::Rw), &daily_args("03:00"))
+        w.s.create_draft(&binding(), &daily_args("03:00"))
             .await
             .unwrap();
     let rec = w.store.rec(&d.draft_id);
@@ -474,7 +487,7 @@ async fn sec_sched_14_card_content_equals_signed_digest() {
     assert_eq!(card["instruction"], "run the tests");
     assert_eq!(card["originalText"], ORIGINAL);
     assert_eq!(card["state"], "draft");
-    assert_eq!(card["mode"], "ro");
+    assert_eq!(card["mode"], "rw");
     assert_eq!(card["ruleText"], "매일 03:00 (Asia/Seoul)");
     assert_eq!(card["nextRuns"].as_array().unwrap().len(), 3);
     assert_eq!(card["nextRuns"][0], "2025-01-02(목) 03:00 Asia/Seoul");
@@ -509,7 +522,7 @@ async fn sec_sched_14_long_instruction_text_exact_on_card() {
         "instruction": instruction,
         "recurrence": { "kind": "daily", "at": "03:00", "timezone": "Asia/Seoul" },
     }));
-    let d = w.s.create_draft(&binding(BMode::Rw), &a).await.unwrap();
+    let d = w.s.create_draft(&binding(), &a).await.unwrap();
     assert_eq!(w.sink.of(KIND_CARD)[0]["instruction"], instruction.as_str());
     let req =
         w.s.approval_request(&d.draft_id, "b", "dev-1")
@@ -527,7 +540,7 @@ async fn sec_sched_14_long_instruction_text_exact_on_card() {
 async fn sec_sched_13_unsigned_expired_or_other_does_not_activate() {
     let w = world(seoul_0250());
     let d =
-        w.s.create_draft(&binding(BMode::Rw), &daily_args("03:00"))
+        w.s.create_draft(&binding(), &daily_args("03:00"))
             .await
             .unwrap();
     let id = d.draft_id.as_str();
@@ -593,7 +606,7 @@ async fn sec_sched_15_nothing_but_a_signed_proof_activates() {
     // whatever the group says. Only `approve(proof)` changes it.
     let w = world(seoul_0250());
     let d =
-        w.s.create_draft(&binding(BMode::Rw), &daily_args("02:55"))
+        w.s.create_draft(&binding(), &daily_args("02:55"))
             .await
             .unwrap();
     let fired = w.run_until(seoul_0250() + 20 * MIN, 30_000).await;
@@ -650,7 +663,6 @@ async fn fire_spec_is_the_approved_record() {
     assert_eq!(spec.idempotency_key, "2025-01-02T03:00@Asia/Seoul");
     assert_eq!(spec.target, AGENT);
     assert_eq!(spec.project, PROJECT);
-    assert_eq!(spec.mode, Mode::Read);
     assert_eq!(spec.instruction, r.instruction);
     assert_eq!(spec.max_runtime_ms, Some(1_800_000));
     assert!(!spec.handoff);
@@ -1273,8 +1285,7 @@ async fn emergency_lock_fires_nothing_and_moves_nothing() {
     assert!(w.tick().await.fired.is_empty());
     assert_eq!(w.store.rec("sch-1"), r);
     assert_eq!(
-        w.s.create_draft(&binding(BMode::Rw), &daily_args("04:00"))
-            .await,
+        w.s.create_draft(&binding(), &daily_args("04:00")).await,
         Err(SchedError::EmergencyLocked)
     );
 }
@@ -1283,7 +1294,7 @@ async fn emergency_lock_fires_nothing_and_moves_nothing() {
 async fn reject_delete_and_list() {
     let w = world(seoul_0250());
     let d =
-        w.s.create_draft(&binding(BMode::Rw), &daily_args("03:00"))
+        w.s.create_draft(&binding(), &daily_args("03:00"))
             .await
             .unwrap();
     w.s.reject(&d.draft_id, "dev-1").await.unwrap();
@@ -1316,7 +1327,7 @@ async fn slot_backend_is_disabled_until_a_scheduler_is_set() {
     use crate::mcp::backend::ScheduleBackend;
     let slot: super::SchedSlot = Arc::default();
     let backend = super::SchedSlotBackend(slot.clone());
-    let b = binding(BMode::Rw);
+    let b = binding();
     let a = daily_args("03:00");
     assert_eq!(
         backend.create_draft(&b, &a).await.unwrap_err(),
@@ -1331,7 +1342,8 @@ async fn slot_backend_is_disabled_until_a_scheduler_is_set() {
         ack.expires_at_ms,
         u64::try_from(seoul_0250() + 30 * MIN).unwrap()
     );
-    // The build's gates (all off): the same scheduler type answers `feature.disabled`.
+    // The build's gates with the owner's switches off: the same scheduler type answers
+    // `feature.disabled`.
     let off = world_with(seoul_0250(), Box::new(BuildGates), false);
     let slot_off: super::SchedSlot = Arc::default();
     assert!(slot_off.set(off.s.clone()).is_ok());
@@ -1479,4 +1491,17 @@ async fn pc_resume_of_a_changed_profile_needs_the_phone() {
     );
     assert_eq!(w.store.rec("sch-1").state, ScheduleState::NeedsReapproval);
     assert!(w.store.d().notes.is_empty());
+}
+
+/// A schedule approved as `ro` before 2026-12-10 (the read-only mode is gone) never fires as a
+/// writer without a new approval: the orchestrator's view of it is inactive, and it reads as rw.
+#[test]
+fn legacy_ro_schedule_is_not_active_for_a_fire() {
+    let now = seoul_0250();
+    let mut r = activate(base("sch-ro", daily("03:00"), "Asia/Seoul", now), now);
+    assert!(model::approved_view(&r).active);
+    r.mode = ModeRecord::Ro;
+    let v = model::approved_view(&r);
+    assert!(!v.active);
+    assert_eq!(v.mode, Mode::ReadWrite);
 }

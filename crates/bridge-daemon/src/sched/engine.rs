@@ -626,7 +626,6 @@ impl Scheduler {
             },
             target: handle.to_owned(),
             project: rec.project_name.clone(),
-            mode: model::mode_of(rec.mode),
             instruction: rec.instruction.clone(),
             handoff: false,
             idempotency_key: key.clone(),

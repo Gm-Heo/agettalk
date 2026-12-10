@@ -7,7 +7,7 @@
 //! - `ai agent set --profile <ID> [--handle <h>|--no-handle] [--kind <종류>]
 //!   [--icon preset:<id>|file:<PNG 절대 경로>|none]`: outside the digest, no new approval.
 //! - `ai agent model set --profile <ID> [--model <이름>|--no-model] [--model-arg <a>]...
-//!   [--cwd-policy choices|root] [--mcp off|ro|rw]`: inside the digest; reviewed with `재승인`
+//!   [--cwd-policy choices|root] [--mcp off|on]`: inside the digest; reviewed with `재승인`
 //!   unless it only narrows. Without `--mcp` the listed permission is sent back unchanged.
 //! - `ai models <종류>`: the built-in, **unverified** model table.
 //! - `ai projects`: the project folders under the root, names only.
@@ -42,8 +42,8 @@ AI 대화 그룹(PC 전용):
                              에이전트 정보 바꾸기. 승인·세션은 그대로. 아이콘 파일은 32 KiB 이하
                              정사각형 PNG만, Bridge가 한 번 읽고 경로는 저장하지 않음
   ai agent model set --profile <ID> [--model <이름>|--no-model] [--model-arg <인자>]...
-               [--cwd-policy choices|root] [--mcp off|ro|rw]
-                             모델, 작업 폴더 방식, MCP 권한(off 끔·ro 읽기·rw 쓰기 허용).
+               [--cwd-policy choices|root] [--mcp off|on]
+                             모델, 작업 폴더 방식, MCP 권한(off 끔·on 켬).
                              승인 범위가 넓어지면 ‘재승인’ 입력 필요(MCP 켜기·쓰기 허용 포함).
                              --model-arg가 없으면 종류의 기본 틀을 씀(generic은 직접 입력),
                              --mcp가 없으면 지금 값 그대로
@@ -83,7 +83,7 @@ pub enum AiCmd {
         model: Option<Option<String>>,
         model_args: Vec<String>,
         cwd_policy: Option<String>,
-        /// `--mcp off|ro|rw`; `None`: as it is.
+        /// `--mcp off|on`; `None`: as it is.
         mcp: Option<String>,
         confirm: Option<(String, String)>,
     },
@@ -93,7 +93,7 @@ pub enum AiCmd {
 
 const ROOT_SET_USAGE: &str = "ai root set <절대 경로> [--confirm <문구> --review <sha256:…>]";
 const AGENT_SET_USAGE: &str = "ai agent set --profile <ID> [--handle <핸들>|--no-handle] [--kind <종류>] [--icon preset:<id>|file:<경로>|none]";
-const MODEL_SET_USAGE: &str = "ai agent model set --profile <ID> [--model <이름>|--no-model] [--model-arg <인자>]... [--cwd-policy choices|root] [--mcp off|ro|rw] [--confirm <문구> --review <sha256:…>]";
+const MODEL_SET_USAGE: &str = "ai agent model set --profile <ID> [--model <이름>|--no-model] [--model-arg <인자>]... [--cwd-policy choices|root] [--mcp off|on] [--confirm <문구> --review <sha256:…>]";
 
 fn set_once<V>(slot: &mut Option<V>, value: V, flag: &str) -> Result<(), String> {
     if slot.is_some() {
@@ -230,23 +230,19 @@ fn kind_of(s: &str) -> Option<AiAdapterKind> {
     AiAdapterKind::ALL.iter().copied().find(|k| k.as_str() == s)
 }
 
-/// `--mcp off|ro|rw`.
+/// `--mcp off|on`. There is no read-only mode (2026-12-10): the old `ro` and `rw` still parse
+/// and both mean `on`.
 fn mcp_arg(s: &str) -> Option<AiMcpAccess> {
     match s {
         "off" => Some(AiMcpAccess::OFF),
-        "ro" => Some(AiMcpAccess::RO),
-        "rw" => Some(AiMcpAccess::RW),
+        "on" | "rw" | "ro" => Some(AiMcpAccess::RW),
         _ => None,
     }
 }
 
-/// An MCP permission as shown: `off`, `ro` or `rw`.
+/// An MCP permission as shown: `off` or `on` (`rw` has no effect).
 fn mcp_text(m: &AiMcpAccess) -> &'static str {
-    match (m.on, m.rw) {
-        (true, true) => "rw",
-        (true, false) => "ro",
-        _ => "off",
-    }
+    if m.on { "on" } else { "off" }
 }
 
 fn not_run(lines: Vec<String>) -> Shown {
@@ -562,7 +558,7 @@ pub async fn run(cmd: &AiCmd, ctx: &mut Ctx<'_>, s: &mut Session) -> Code {
                 None => a.mcp,
                 Some(m) => match mcp_arg(m) {
                     Some(v) => v,
-                    None => return ctx.show(&usage("--mcp는 off, ro, rw 중 하나입니다")),
+                    None => return ctx.show(&usage("--mcp는 off, on 중 하나입니다")),
                 },
             };
             let model = match model {
@@ -973,10 +969,20 @@ mod tests {
             .is_err()
         );
         assert_eq!(mcp_arg("off"), Some(AiMcpAccess::OFF));
-        assert_eq!(mcp_arg("ro"), Some(AiMcpAccess::RO));
+        assert_eq!(mcp_arg("on"), Some(AiMcpAccess::RW));
+        // The old words still parse: there is no read-only mode, both mean on.
+        assert_eq!(mcp_arg("ro"), Some(AiMcpAccess::RW));
         assert_eq!(mcp_arg("rw"), Some(AiMcpAccess::RW));
-        assert_eq!(mcp_arg("on"), None);
-        assert_eq!(mcp_text(&AiMcpAccess::RW), "rw");
+        assert_eq!(mcp_arg("all"), None);
+        assert_eq!(mcp_text(&AiMcpAccess::RW), "on");
+        assert_eq!(
+            mcp_text(&AiMcpAccess {
+                on: true,
+                rw: false
+            }),
+            "on"
+        );
+        assert_eq!(mcp_text(&AiMcpAccess::OFF), "off");
         assert!(parse(&["agent", "model", "set", "--model", "x"]).is_err());
         assert_eq!(
             parse(&["models", "codex"]),

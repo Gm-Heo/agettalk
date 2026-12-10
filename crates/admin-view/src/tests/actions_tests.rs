@@ -58,6 +58,15 @@ fn allowed_actions_table() {
         allowed(ConnState::ModeUnknown),
         vec![A::EmergencyLock, A::AbandonShutdown]
     );
+    // The owner's stop: no start while the process may still run, only once it was seen to end.
+    assert_eq!(
+        allowed(ConnState::Stopping),
+        vec![A::EmergencyLock, A::AbandonShutdown]
+    );
+    assert_eq!(
+        allowed(ConnState::Stopped),
+        vec![A::EmergencyLock, A::StartBridge]
+    );
 }
 
 #[test]

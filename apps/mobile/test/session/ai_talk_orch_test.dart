@@ -115,7 +115,7 @@ class H {
       scheduleId: schedDraft,
       agent: 'claude',
       project: 'app',
-      mode: 'ro',
+      mode: 'rw',
       // daemon `rule_line`: serde 형식의 intent(손으로 쓴 바이트) + tz + def.
       rule: rule ?? '{"kind":"daily","localTime":"09:00"} tz=Asia/Seoul def=$schedDigest',
       maxRuntimeMs: 900000,
@@ -259,12 +259,13 @@ void main() {
     String text({String from = 'claude', int depth = 1}) => delegationApproveText(
       fromHandle: from,
       depth: depth,
-      mode: 'ro',
+      mode: 'rw',
       instruction: 'README 요약',
       actionDigest: List.filled(32, 7),
     );
 
-    test('real Bridge: challenge is matched but NOT signed (approve-v1 gate)', () async {
+    // 2026-12-10 소유자 결정: approve-v1 게이트를 켰다. 실제 Bridge 에서도 대조 뒤 서명한다.
+    test('real Bridge: challenge is matched and signed (approve-v1 gate on)', () async {
       final (h, t) = await pending();
       h.talk.approveTask(t);
       final req = h.bridge.last('task.approve');
@@ -282,11 +283,13 @@ void main() {
         ),
         crid: h.bridge.crid(req),
       );
-      expect(t.flow!.stage, TalkSignStage.refused);
-      expect(t.flow!.error, TalkOrchCodes.kindGated);
-      expect(t.flow!.challenge, isNotNull, reason: 'matched and kept for display');
-      expect(() => h.talk.confirmOrchSignature(t), throwsStateError);
-      expect(h.keys.signCalls, isEmpty);
+      expect(t.flow!.stage, TalkSignStage.challenged);
+      expect(t.flow!.error, isNull);
+      h.showAndDwell(t);
+      await h.talk.confirmOrchSignature(t);
+      expect(h.keys.signCalls.single.kind, 'delegation.approve');
+      expect(t.flow!.stage, TalkSignStage.signSent);
+      expect(h.bridge.last('approval.sign'), isNotNull);
     });
 
     test('dev fake: sign → approval.sign → approval.resolved{consumed} → done', () async {
@@ -464,7 +467,7 @@ void main() {
     test('SEC-SCHED-14: a challenge whose text differs from the card is refused', () async {
       for (final text in [
         (H h) => h.scheduleText(instruction: '다른 지시문'),
-        (H h) => h.scheduleText().replaceFirst('"ro"', '"rw"'),
+        (H h) => h.scheduleText().replaceFirst('"rw"', '"ro"'),
         (H h) => h.scheduleText().replaceFirst('Asia/Seoul', 'UTC'),
         (H h) => 'not json',
       ]) {
@@ -489,12 +492,14 @@ void main() {
       }
     });
 
-    test('real Bridge: schedule.approve challenge is gated (not signed)', () async {
+    // 2026-12-10 소유자 결정: approve-v1 게이트를 켰다. 실제 Bridge 에서도 서명한다.
+    test('real Bridge: schedule.approve challenge is signed (gate on)', () async {
       final h = H();
       addTearDown(h.repo.dispose);
       await h.connect();
       await h.ev('schedule.card', scheduleCard(), seq: 1);
-      h.talk.approveSchedule(h.card());
+      final c = h.card();
+      h.talk.approveSchedule(c);
       await h.ev(
         'approval.challenge',
         h.challenge(
@@ -505,7 +510,12 @@ void main() {
         ),
         crid: h.bridge.crid(h.bridge.last('schedule.approve')),
       );
-      expect(h.card().flow!.error, TalkOrchCodes.kindGated);
+      expect(c.flow!.stage, TalkSignStage.challenged);
+      expect(c.flow!.error, isNull);
+      h.showAndDwell(c);
+      await h.talk.confirmOrchSignature(c);
+      expect(h.keys.signCalls.single.kind, 'schedule.approve');
+      expect(h.bridge.last('approval.sign'), isNotNull);
     });
 
     test('reject, then pause/resume/delete answered by schedule.state', () async {
@@ -615,6 +625,220 @@ void main() {
         ),
         crid: h.bridge.crid(h.bridge.last('schedule.approve')),
       );
+      expect(h.keys.signCalls, isEmpty);
+    });
+  });
+
+  group('confirm card (§13.7, agent.confirm)', () {
+    String confirmText(String chosen) => agentConfirmText(
+      askerHandle: 'claude',
+      question: 'Deploy?\nv2 to staging',
+      allowed: ['예', '아니요'],
+      chosen: chosen,
+    )!;
+
+    Future<(H, TalkConfirmCardItem)> card() async {
+      final h = H();
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      await h.ev('confirm.card', confirmCard(), seq: 5);
+      return (h, h.talk.confirmCardItem(confirmCardId)!);
+    }
+
+    Map<String, Object?> ch(H h, {String chosen = '아니요', String requestId = confirmCardId}) =>
+        h.challenge(
+          kind: ChallengeKind.agentConfirm,
+          requestId: requestId,
+          sessionId: 'ses-confirm',
+          text: confirmText(chosen),
+        );
+
+    test('answer → challenge matched with the chosen answer → signed → card answered', () async {
+      final (h, c) = await card();
+      expect(c.awaitingAnswer, isTrue);
+      expect(() => h.talk.answerConfirm(c, '몰라'), throwsArgumentError);
+      h.talk.answerConfirm(c, '아니요');
+      final req = h.bridge.last('confirm.answer');
+      expect(h.bridge.payload(req), {
+        'roomId': talkGroup,
+        'cardId': confirmCardId,
+        'answer': '아니요',
+      });
+      expect(c.flow!.stage, TalkSignStage.requesting);
+      await h.ev('approval.challenge', ch(h), crid: h.bridge.crid(req));
+      expect(c.flow!.stage, TalkSignStage.challenged);
+      h.showAndDwell(c);
+      await h.talk.confirmOrchSignature(c);
+      expect(h.keys.signCalls.single.kind, 'agent.confirm');
+      final sign = h.bridge.last('approval.sign');
+      expect(c.flow!.stage, TalkSignStage.signSent);
+      await h.ev('approval.resolved', {
+        'v': 1,
+        'roomId': talkGroup,
+        'requestId': confirmCardId,
+        'state': 'consumed',
+      }, crid: h.bridge.crid(sign));
+      expect(c.flow!.stage, TalkSignStage.done);
+      await h.ev('confirm.card.update', confirmCardUpdate(answer: '아니요'), seq: 6);
+      expect(c.state, TalkConfirmState.answered);
+      expect(c.answer, '아니요');
+      expect(c.awaitingAnswer, isFalse);
+      expect(() => h.talk.answerConfirm(c, '예'), throwsStateError);
+    });
+
+    test('a challenge for another answer, card, kind or text is refused, never signed', () async {
+      for (final bad in <Map<String, Object?> Function(H)>[
+        (h) => ch(h, chosen: '예'),
+        (h) => ch(h, requestId: 'cfm-other'),
+        (h) => {...ch(h), 'kind': 'delegation.approve'},
+        (h) => {...ch(h), 'cwd': 'project:other'},
+        (h) => {...ch(h), 'target': 'Codex'},
+        (h) => {
+          ...ch(h),
+          'text': confirmText('아니요').replaceFirst('Deploy?', 'Deploy!'),
+          'textDigest': hexDigestOf(utf8.encode(confirmText('아니요').replaceFirst('Deploy?', 'Deploy!'))),
+        },
+      ]) {
+        final (h, c) = await card();
+        h.talk.answerConfirm(c, '아니요');
+        await h.ev(
+          'approval.challenge',
+          bad(h),
+          crid: h.bridge.crid(h.bridge.last('confirm.answer')),
+        );
+        expect(c.flow!.stage, TalkSignStage.refused);
+        expect(h.keys.signCalls, isEmpty);
+      }
+    });
+
+    test('expiry or cancellation voids a waiting flow; errors stay on the card', () async {
+      final (h, c) = await card();
+      h.talk.answerConfirm(c, '예');
+      await h.ev('confirm.card.update', confirmCardUpdate(state: 'cancelled', answer: null), seq: 6);
+      expect(c.state, TalkConfirmState.cancelled);
+      expect(c.flow!.stage, TalkSignStage.voided);
+      expect(c.flow!.error, 'confirm.cancelled');
+      final (h2, c2) = await card();
+      h2.talk.answerConfirm(c2, '예');
+      await h2.ev(
+        'error',
+        {'code': 'confirm.unknown', 'message': 'gone'},
+        crid: h2.bridge.crid(h2.bridge.last('confirm.answer')),
+      );
+      expect(c2.flow!.stage, TalkSignStage.refused);
+      expect(c2.flow!.error, 'confirm.unknown');
+      expect(c2.state, TalkConfirmState.cancelled, reason: 'closed locally');
+      expect(h2.talk.orchVisible, isTrue);
+    });
+
+    test('after a Bridge restart confirm.unknown closes the card locally; a later update wins',
+        () async {
+      final (h, c) = await card();
+      h.talk.answerConfirm(c, '예');
+      await h.ev(
+        'error',
+        {'code': 'confirm.unknown', 'message': 'gone'},
+        crid: h.bridge.crid(h.bridge.last('confirm.answer')),
+      );
+      expect(c.state, TalkConfirmState.cancelled);
+      expect(c.awaitingAnswer, isFalse);
+      expect(c.answerableAt(DateTime.utc(2026, 12, 8)), isFalse);
+      expect(() => h.talk.answerConfirm(c, '예'), throwsStateError);
+      // 서버가 나중에 알린 끝이 이 기기의 표시를 바꾼다(lastSeq 는 그대로 두었다).
+      await h.ev('confirm.card.update', confirmCardUpdate(state: 'expired', answer: null), seq: 6);
+      expect(c.state, TalkConfirmState.expired);
+    });
+
+    test('approval.expired: on confirm.answer the card is expired; on approval.sign only when '
+        'the card is past its deadline (a 30 s challenge expiry keeps it open)', () async {
+      final (h, c) = await card();
+      h.talk.answerConfirm(c, '예');
+      await h.ev(
+        'error',
+        {'code': 'approval.expired', 'message': 'late'},
+        crid: h.bridge.crid(h.bridge.last('confirm.answer')),
+      );
+      expect(c.state, TalkConfirmState.expired);
+      expect(c.awaitingAnswer, isFalse);
+
+      final (h2, c2) = await card();
+      h2.talk.answerConfirm(c2, '아니요');
+      await h2.ev('approval.challenge', ch(h2), crid: h2.bridge.crid(h2.bridge.last('confirm.answer')));
+      h2.showAndDwell(c2);
+      await h2.talk.confirmOrchSignature(c2);
+      await h2.ev(
+        'error',
+        {'code': 'approval.expired', 'message': 'challenge'},
+        crid: h2.bridge.crid(h2.bridge.last('approval.sign')),
+      );
+      expect(c2.flow!.stage, TalkSignStage.refused);
+      expect(c2.state, TalkConfirmState.pending, reason: 'the card itself has not expired');
+      expect(c2.awaitingAnswer, isTrue);
+
+      // 다른 오류는 카드를 닫지 않는다.
+      final (h3, c3) = await card();
+      h3.talk.answerConfirm(c3, '예');
+      await h3.ev(
+        'error',
+        {'code': 'approval.stale', 'message': 'x'},
+        crid: h3.bridge.crid(h3.bridge.last('confirm.answer')),
+      );
+      expect(c3.state, TalkConfirmState.pending);
+    });
+
+    test('a card past its deadline by the phone clock is not answerable', () async {
+      final h = H();
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      // H 의 벽시계는 2026-12-08T00:00:00Z: 그 1초 전에 만료된 카드.
+      final deadline = DateTime.utc(2026, 12, 8).millisecondsSinceEpoch - 1000;
+      await h.ev('confirm.card', confirmCard(expiresAtMs: deadline), seq: 5);
+      final c = h.talk.confirmCardItem(confirmCardId)!;
+      expect(c.awaitingAnswer, isTrue, reason: 'the server has not said yet');
+      expect(c.expiredAt(DateTime.utc(2026, 12, 8)), isTrue);
+      expect(c.answerableAt(DateTime.utc(2026, 12, 8)), isFalse);
+      expect(() => h.talk.answerConfirm(c, '예'), throwsStateError);
+      expect(h.bridge.ofType('confirm.answer'), isEmpty);
+    });
+
+    test('history pages: the update (newer page) is applied to the older card', () async {
+      final h = H();
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      Map<String, Object?> e(int seq, String type, Map<String, Object?> p) => {
+        'seq': seq,
+        'type': type,
+        'timestamp': '2026-12-08T00:00:00.000Z',
+        'payload': p,
+      };
+      h.talk.loadOlder();
+      await h.ev('history.page.result', {
+        'v': 1,
+        'roomId': talkGroup,
+        'events': [e(7, 'confirm.card.update', confirmCardUpdate(state: 'expired', answer: null))],
+        'hasMore': true,
+      }, crid: h.bridge.crid(h.bridge.last('history.page')));
+      expect(h.talk.confirmCardItem(confirmCardId), isNull);
+      h.talk.loadOlder();
+      await h.ev('history.page.result', {
+        'v': 1,
+        'roomId': talkGroup,
+        'events': [e(5, 'confirm.card', confirmCard())],
+        'hasMore': false,
+      }, crid: h.bridge.crid(h.bridge.last('history.page')));
+      final c = h.talk.confirmCardItem(confirmCardId)!;
+      expect(c.state, TalkConfirmState.expired);
+      expect(c.awaitingAnswer, isFalse);
+    });
+
+    test('lock clears confirm cards and voids the flow', () async {
+      final (h, c) = await card();
+      h.talk.answerConfirm(c, '예');
+      h.talk.lock();
+      expect(c.flow!.stage, TalkSignStage.voided);
+      expect(h.talk.items.whereType<TalkConfirmCardItem>(), isEmpty);
+      await h.ev('approval.challenge', ch(h, chosen: '예'),
+          crid: h.bridge.crid(h.bridge.last('confirm.answer')));
       expect(h.keys.signCalls, isEmpty);
     });
   });
@@ -828,7 +1052,7 @@ void main() {
     String dtext({int depth = 1}) => delegationApproveText(
       fromHandle: 'claude',
       depth: depth,
-      mode: 'ro',
+      mode: 'rw',
       instruction: 'README 요약',
       actionDigest: List.filled(32, 7),
     );

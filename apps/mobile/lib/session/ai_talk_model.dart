@@ -410,6 +410,37 @@ class TalkScheduleCardItem extends TalkItem with TalkSignable {
   String toString() => 'TalkScheduleCardItem($draftId, ${outcome ?? card.state})';
 }
 
+/// 에이전트 확인 카드(`confirm.card`, §13.7) 하나와 그 끝(`confirm.card.update`). 카드마다 하나.
+/// 답은 아무 권한도 주지 않는다(Bridge 는 실행을 통제하지 않는다).
+class TalkConfirmCardItem extends TalkItem with TalkSignable {
+  TalkConfirmCardItem(this.card);
+
+  final TalkConfirmCard card;
+
+  /// `pending` / `answered` / `expired` / `cancelled`.
+  TalkConfirmState state = TalkConfirmState.pending;
+
+  /// 서명된 답(`answered`).
+  String? answer;
+
+  /// 이 기기에서 고른 답(`confirm.answer` 를 보냈고 서명을 기다린다). challenge 대조에 쓴다.
+  String? chosen;
+
+  String get cardId => card.cardId;
+
+  /// 서버가 알린 상태로 아직 답·만료·취소 전. 휴대폰 시계의 만료는 [answerableAt] 이 함께 본다.
+  bool get awaitingAnswer => state == TalkConfirmState.pending;
+
+  /// 휴대폰 시계로 본 만료(판단은 Bridge 가 한다; 지난 카드에는 답하지 않는다).
+  bool expiredAt(DateTime now) => now.millisecondsSinceEpoch >= card.expiresAtMs;
+
+  /// 답할 수 있다(답 버튼을 보일 때): 서버 상태가 `pending` 이고 휴대폰 시계로도 만료 전.
+  bool answerableAt(DateTime now) => awaitingAnswer && !expiredAt(now);
+
+  @override
+  String toString() => 'TalkConfirmCardItem($cardId, ${state.wire})';
+}
+
 /// 작업 한 줄(`task.state`). 지시문은 없다(이벤트가 싣지 않음).
 class TalkTaskItem extends TalkItem with TalkSignable {
   TalkTaskItem(TalkTaskState s) : last = s {

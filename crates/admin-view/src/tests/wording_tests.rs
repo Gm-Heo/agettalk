@@ -427,6 +427,13 @@ fn all_texts() -> Vec<String> {
         out.push(text::conn_state(c).to_owned());
         out.push(text::tray_state(c).to_owned());
     }
+    out.push(text::CONN_NOT_CONNECTED.to_owned());
+    for connected in [false, true] {
+        for problem in [false, true] {
+            out.push(text::config_not_read(connected, problem).to_owned());
+        }
+    }
+    out.push(text::SERVER_KEYS_NOTE.to_owned());
     for f in Freshness::ALL {
         out.push(text::freshness(f, Some(super::secs(3))));
     }
@@ -522,7 +529,7 @@ fn shutdown_meanings() -> [ShutdownMeaning; 10] {
     ]
 }
 
-fn warnings_all() -> [Warning; 9] {
+fn warnings_all() -> [Warning; 10] {
     [
         Warning::StateUnreadable,
         Warning::PartialState,
@@ -533,6 +540,7 @@ fn warnings_all() -> [Warning; 9] {
         Warning::SavingStopped,
         Warning::ProtectionBehind,
         Warning::ShutdownFailed,
+        Warning::StopNotFinished,
     ]
 }
 
@@ -736,4 +744,49 @@ fn internet_mode_names_the_public_network_profile() {
         assert!(t.contains("'공용'은 허용하지 마세요"), "{t}");
     }
     assert!(text::NETWORK_FIREWALL_NOTE.contains("netsh.exe만"));
+}
+
+/// The owner's own stop reads as off, not as a state that couldn't be confirmed.
+#[test]
+fn stopped_reads_as_off_not_as_unconfirmed() {
+    for t in [
+        text::conn_state(ConnState::Stopped),
+        text::tray_state(ConnState::Stopped),
+    ] {
+        assert!(t.contains("Bridge 꺼짐"), "{t}");
+        assert!(!t.contains("확인되지 않음"), "{t}");
+        assert!(!t.contains("마지막으로 확인한"), "{t}");
+        assert!(!t.contains("오래됨"), "{t}");
+    }
+    // Before the exit is seen it is ending, never "off", and never a promise.
+    for t in [
+        text::conn_state(ConnState::Stopping),
+        text::tray_state(ConnState::Stopping),
+    ] {
+        assert!(t.contains("Bridge 종료 중"), "{t}");
+        assert!(!t.contains("꺼짐"), "{t}");
+        assert!(!t.contains("정상"), "{t}");
+        assert!(!t.contains("실패"), "{t}");
+    }
+    assert!(text::conn_state(ConnState::Stopping).contains("프로세스가 끝나기를 기다리는 중"));
+    // Past the grace without the exit: says that it hasn't ended, and that the lock still works.
+    let late = text::warning(Warning::StopNotFinished);
+    assert!(late.starts_with("Bridge가 아직 끝나지 않았습니다"), "{late}");
+    assert!(late.contains("긴급 차단은 그대로 쓸 수 있습니다"), "{late}");
+    for bad in NOT_DONE {
+        assert!(!late.contains(bad), "{bad:?} in {late:?}");
+    }
+    assert!(!late.contains("정상"), "{late}");
+    // A list is never "읽는 중" while no Bridge session can read it.
+    assert_eq!(
+        text::config_not_read(false, false),
+        text::CONFIG_NEEDS_BRIDGE
+    );
+    assert_eq!(
+        text::config_not_read(false, true),
+        text::CONFIG_NEEDS_BRIDGE
+    );
+    assert_eq!(text::config_not_read(true, false), text::CONFIG_LOADING);
+    assert!(text::config_not_read(true, true).contains(text::CONFIG_RELOAD));
+    assert!(text::SERVER_KEYS_NOTE.contains("페어링"));
 }

@@ -5,6 +5,7 @@ import 'package:agettalk/security/native_security_channel.dart';
 import 'package:agettalk/security/pairing_token_registry.dart';
 import 'package:agettalk/security/sas.dart';
 import 'package:agettalk/session/app_model.dart';
+import 'package:agettalk/ui/motion.dart';
 import 'package:agettalk/ui/screens/pairing_screen.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -14,6 +15,13 @@ import 'package:flutter_test/flutter_test.dart';
 import '../security/native_fixtures.dart';
 
 Uint8List _json(Object body) => utf8.encode(jsonEncode(body));
+
+/// 안내 단계의 점 입자는 움직임이 켜져 있으면 계속 물결쳐 pumpAndSettle 이 끝나지 않는다. 이 파일은
+/// 페어링 절차만 보므로 앱 설정 "움직임"을 끈다(입자 움직임은 test/ui/motion_test.dart).
+Widget pairingApp(PairingTokenRegistry registry) => MotionScope(
+  prefs: MotionPrefs(enabled: false),
+  child: MaterialApp(home: PairingScreen(registry: registry)),
+);
 
 void main() {
   late List<String> calls;
@@ -90,7 +98,7 @@ void main() {
         null,
       ),
     );
-    final app = MaterialApp(home: PairingScreen(registry: registry));
+    final app = pairingApp(registry);
     await tester.pumpWidget(
       model == null ? app : AppScope(model: model, child: app),
     );
@@ -381,7 +389,7 @@ void main() {
         // 화면을 나갔다 다시 들어와도 목록은 앱 전체에서 유지된다.
         await tester.pumpWidget(const SizedBox());
         await tester.pumpWidget(
-          MaterialApp(home: PairingScreen(registry: registry)),
+          pairingApp(registry),
         );
       }
       await paste(tester);

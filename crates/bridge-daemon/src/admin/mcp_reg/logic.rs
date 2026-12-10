@@ -7,7 +7,8 @@
 //! `mcpApply` writes only when **all** hold, checked in this order, each answered by
 //! `mcpManual{reason}` with the guide (nothing written) when it does not:
 //! 1. `cli_reg_auto_apply` is in effect (its build constant, the owner's toggle, and
-//!    `mcp_server`'s): `featureNotBuilt` / `featureOff`. **Off in this build.**
+//!    `mcp_server`'s): `featureNotBuilt` / `featureOff`. Built in since 2026-12-10; the owner's
+//!    toggle is off by default.
 //! 2. Not during the emergency lock (`configLocked`, an error code).
 //! 3. The profile is approved (`profileNotApproved`) and its files are the approved ones
 //!    (`profileChanged`); a version is detected (`versionUnknown`) and the owner marked that
@@ -221,8 +222,7 @@ fn feature_of(f: McpFeature) -> Feature {
         McpFeature::McpServer => Feature::McpServer,
         McpFeature::McpRead => Feature::McpRead,
         McpFeature::McpPost => Feature::McpPost,
-        McpFeature::DelegationRead => Feature::DelegationRead,
-        McpFeature::DelegationWrite => Feature::DelegationWrite,
+        McpFeature::Delegation => Feature::Delegation,
         McpFeature::McpScheduleDraft => Feature::McpScheduleDraft,
         McpFeature::Scheduler => Feature::Scheduler,
         McpFeature::SchedulerMonitor => Feature::SchedulerMonitor,
@@ -237,8 +237,7 @@ fn wire_feature(f: Feature) -> McpFeature {
         Feature::McpServer => McpFeature::McpServer,
         Feature::McpRead => McpFeature::McpRead,
         Feature::McpPost => McpFeature::McpPost,
-        Feature::DelegationRead => McpFeature::DelegationRead,
-        Feature::DelegationWrite => McpFeature::DelegationWrite,
+        Feature::Delegation => McpFeature::Delegation,
         Feature::McpScheduleDraft => McpFeature::McpScheduleDraft,
         Feature::Scheduler => McpFeature::Scheduler,
         Feature::SchedulerMonitor => McpFeature::SchedulerMonitor,

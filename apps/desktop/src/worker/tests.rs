@@ -878,3 +878,75 @@ fn a_devices_reply_from_another_run_is_dropped() {
     assert_eq!(model.devices.items.len(), 1);
     assert_eq!(model.devices.instance, Some(inst(1)));
 }
+
+/// After the owner's stop, only a Hello that found no admin endpoint at all counts as the
+/// process being gone: no pipe (Windows error 2), no socket (ENOENT = 2), nothing listening
+/// (ECONNREFUSED). Code 0, busy, a deadline, an untrusted server, a refusal or no reply never do.
+#[test]
+fn only_a_missing_admin_endpoint_counts_as_gone() {
+    use bridge_admin::proto::RefusedCode;
+    use bridge_admin::transport::UntrustedReason;
+
+    let unreachable =
+        |code: u32| OpenError::NotSent(NotSentReason::Connect(ConnectError::Unreachable(code)));
+    assert!(control::endpoint_absent(&unreachable(2)));
+    #[cfg(target_os = "linux")]
+    assert!(control::endpoint_absent(&unreachable(111)));
+    #[cfg(target_os = "macos")]
+    assert!(control::endpoint_absent(&unreachable(61)));
+    // Windows: ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY; and the target that couldn't be built.
+    for code in [0, 5, 231] {
+        assert!(!control::endpoint_absent(&unreachable(code)), "{code}");
+    }
+    for e in [
+        OpenError::NotSent(NotSentReason::Connect(ConnectError::Busy)),
+        OpenError::NotSent(NotSentReason::Connect(ConnectError::DeadlinePassed)),
+        OpenError::NotSent(NotSentReason::Connect(ConnectError::UntrustedServer(
+            UntrustedReason::WrongOwner,
+        ))),
+        OpenError::NotSent(NotSentReason::DeadlinePassed),
+        OpenError::Refused(RefusedCode::Internal),
+        OpenError::NoReply(Unconfirmed::NoReply),
+    ] {
+        assert!(!control::endpoint_absent(&e), "{e:?}");
+    }
+}
+
+/// The model hands the failed connects to the view-model: after the owner's stop, "종료 중"
+/// until no endpoint was found twice in a row, then "꺼짐".
+#[test]
+fn failed_connects_after_the_owners_stop_end_in_stopped() {
+    use admin_view::actions::ConnState;
+
+    use crate::test_support::{full, last};
+    let now = Instant::now();
+    let mut model = Model::new(StateLog::new());
+    model.apply(
+        Event::Control(ControlEvent::Link(Link::Connected {
+            instance_id: inst(1),
+            conn_no: 1,
+        })),
+        now,
+    );
+    model.apply(
+        Event::Control(ControlEvent::State {
+            state: last(full(Lifecycle::Running, false), 1, 1, 1, now),
+            force_warning: None,
+            abandon_warning: None,
+        }),
+        now,
+    );
+    assert!(model.vm.shutdown(now).is_some());
+    model.apply(Event::Control(ControlEvent::Link(Link::NotConnected)), now);
+    let failed = |absent| {
+        Event::Control(ControlEvent::ConnectFailed {
+            endpoint_absent: absent,
+        })
+    };
+    model.apply(failed(true), now);
+    model.apply(failed(false), now);
+    model.apply(failed(true), now);
+    assert_eq!(model.vm.conn_state(now), ConnState::Stopping);
+    model.apply(failed(true), now);
+    assert_eq!(model.vm.conn_state(now), ConnState::Stopped);
+}

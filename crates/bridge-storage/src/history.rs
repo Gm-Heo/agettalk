@@ -123,9 +123,11 @@ pub const GROUP_COMMIT_MAX: usize = 64;
 /// group's room id like its `message.user`: `task.state` (never any instruction text),
 /// `message.agent`, and `schedule.card` (its instruction by design, sealed like every body),
 /// `schedule.card.update`, `schedule.state`, `schedule.occurrence`, `schedule.clock` (the daemon
-/// stores only a change of its `needsCheck`). `schedule.list.result` is an answer to one
-/// device and is never stored. None of them is an [`OUTPUT_KINDS`] kind (retention).
-pub const PERSISTENT_KINDS: [&str; 18] = [
+/// stores only a change of its `needsCheck`), and an agent's confirm card (`confirm.card`: its
+/// title, detail and options; `confirm.card.update`: its answer or end; PROTOCOL §13.7).
+/// `schedule.list.result` is an answer to one device and is never stored. None of them is an
+/// [`OUTPUT_KINDS`] kind (retention).
+pub const PERSISTENT_KINDS: [&str; 20] = [
     "room.state",
     "room.deleted",
     "room.history_cleared",
@@ -144,6 +146,8 @@ pub const PERSISTENT_KINDS: [&str; 18] = [
     "schedule.state",
     "schedule.occurrence",
     "schedule.clock",
+    "confirm.card",
+    "confirm.card.update",
 ];
 
 /// The kinds a flood of output makes: dropped before any other kind (retention, AI-D7).

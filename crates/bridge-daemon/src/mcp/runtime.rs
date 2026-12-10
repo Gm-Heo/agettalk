@@ -2,7 +2,7 @@
 //! ([`McpState`]) and the lane launcher ([`McpCred`]), and the listener started or stopped by
 //! [`McpRuntime::reconcile`] to follow the owner's `mcp_server` switch and the stored port.
 //!
-//! **Inert while the switch is off** (every build gate is off in this build): no listener is
+//! **Inert while the switch is off** (the owner's default; the build gate is on): no listener is
 //! bound, the URL given to [`McpCred::set_url`] is `None`, so no lane gets a token. Turning it
 //! off again stops the listener and revokes every token at once. A port that cannot be bound is
 //! never replaced by another (design §7): MCP stays off and the caller tells the PC.
