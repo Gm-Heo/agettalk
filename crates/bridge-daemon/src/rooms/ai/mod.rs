@@ -542,6 +542,14 @@ impl AiRooms {
         }
     }
 
+    /// A session of the profile runs (validating, starting, awaiting ready, active): what
+    /// [`Self::on_profile_changed`] would end. SEC-PROF-11 approves nothing by itself then.
+    pub fn profile_running(&self, profile_id: &str) -> bool {
+        self.handles()
+            .iter()
+            .any(|h| h.profile_id() == profile_id && h.phase().is_running())
+    }
+
     /// The PC owner ends every AI CLI process at once (J4), apart from the emergency lock: each
     /// running room ends as by `room.stop` (`session.ended{killed}`); a start in progress fails.
     /// Rooms stay, and each can be started again. Returns how many were running.

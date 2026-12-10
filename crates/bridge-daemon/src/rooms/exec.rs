@@ -34,7 +34,7 @@ use bridge_rooms::exec_profile::{
     ExecAgentContent, ExecClass, ExecLoosening, ExecProfile, ExecProfileRegistry, ExecProfileSpec,
     ExecProfileState, FileId, McpAccess, PtySize, Readiness, ReapprovalReason, check_agent_content,
     check_dir_path, check_executable_path, classify, effective_argv, exec_loosenings,
-    exec_profile_digest_ext, mcp_level, validate_exec_spec,
+    exec_profile_digest_ext, mcp_level, validate_exec_spec, vendor_update_check,
 };
 use bridge_security::rng::sha256;
 use bridge_storage::exec_profiles::{
@@ -144,6 +144,10 @@ enum Kind {
     /// is when the change is planned (under the book's lock), so a concurrent handle or kind
     /// change is never undone by an icon change that read the metadata earlier.
     Icon(String, Option<String>, [u8; 32]),
+    /// ID, the owner's home folder (canonical): a reapproval measured from the stored paths,
+    /// approved **without the owner's word** only while [`vendor_update_check`] holds against the
+    /// profile as it is when planned (SEC-PROF-11). Anything else: refused, nothing changes.
+    VendorUpdate(String, String),
 }
 
 impl ExecChange {
@@ -179,6 +183,33 @@ impl ExecChange {
             kind: Kind::Icon(id, icon, expected_digest),
             confirm: None,
             spec: None,
+        }
+    }
+
+    /// A measured reapproval ([`ExecRequest::Reapprove`]) as a vendor update (SEC-PROF-11):
+    /// [`ExecBook::plan`] approves it without a word only if [`vendor_update_check`] holds with
+    /// `home`. `None` for any other change.
+    pub(crate) fn into_vendor_update(self, home: String) -> Option<Self> {
+        match self.kind {
+            Kind::Reapprove(id) => Some(Self {
+                kind: Kind::VendorUpdate(id, home),
+                confirm: None,
+                spec: self.spec,
+            }),
+            _ => None,
+        }
+    }
+
+    /// What was measured (`None` for a change that measures nothing).
+    pub(crate) fn measured(&self) -> Option<&ExecProfileSpec> {
+        self.spec.as_ref()
+    }
+
+    /// The profile of a vendor-update approval ([`Self::into_vendor_update`]), else `None`.
+    pub(crate) fn vendor_update_of(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::VendorUpdate(id, _) => Some(id),
+            _ => None,
         }
     }
 }
@@ -850,6 +881,16 @@ pub(crate) fn default_agent(
     }
 }
 
+/// The agent content a new profile is created with: a CLI gets MCP on ([`McpAccess::RW`], the
+/// form the Bridge writes; owner decision 2026-12-10), a shell the default (MCP off). Inside the
+/// digest: it is set before the first digest is made, so it never needs an approval of its own.
+pub(crate) fn default_content(class: ExecClass) -> ExecAgentContent {
+    ExecAgentContent {
+        mcp: (class == ExecClass::Cli).then_some(McpAccess::RW),
+        ..ExecAgentContent::default()
+    }
+}
+
 /// `state` with `reason` added (a disabled profile stays disabled).
 fn with_reason(state: ExecProfileState, reason: ReapprovalReason) -> ExecProfileState {
     match state {
@@ -1189,6 +1230,11 @@ impl ExecBook {
             if item.profile_digest.is_some() {
                 item.profile_digest = Some(bridge_rooms::challenge::text_digest_hex(&p.digest()));
             }
+            // The agent part (outside the digest): without a handle the phone can't offer the
+            // profile for a new chat.
+            let agent = p.agent();
+            item.handle = agent.handle.clone();
+            item.adapter_kind = Some(agent.adapter_kind.clone());
             true
         });
         list
@@ -1314,20 +1360,17 @@ impl ExecBook {
                 }
                 let class = spec.class;
                 // A new CLI profile gets the default handle and kind of its files, so that it is
-                // offered as an agent at once; the rest of the agent part is the default (no
-                // icon, `choices`, no model, MCP off). Outside the digest.
+                // offered as an agent at once (outside the digest), and MCP on (owner decision
+                // 2026-12-10; inside the digest, so it is part of what is created and approved
+                // here, never a later change). The rest is the default (no icon, `choices`, no
+                // model). A shell gets neither.
                 let meta = default_agent(&spec, &|h| self.handle_taken(h));
+                let content = default_content(class);
                 let id = next
                     .inner
                     .create(spec, |id| id_in_use(id) || self.known(id))
                     .map_err(room_error)?;
-                next.agents.insert(
-                    id.clone(),
-                    AgentEntry {
-                        meta,
-                        ..AgentEntry::default()
-                    },
-                );
+                next.agents.insert(id.clone(), AgentEntry { content, meta });
                 let record = record_with(&next.get(&id).ok_or(ChangeError::Internal)?);
                 Ok(ExecPlan::Write(Box::new(ExecWrite {
                     op: StoreOp::Create(record.clone()),
@@ -1418,6 +1461,40 @@ impl ExecBook {
                     } else {
                         ExecOutcome::Updated(id.clone())
                     },
+                    registry: next,
+                    record,
+                    content: true,
+                })))
+            }
+            Kind::VendorUpdate(id, home) => {
+                // SEC-PROF-11: checked here, under the book's lock, against the profile as it is
+                // now (an owner's change in between makes the measured spec differ: refused).
+                let spec = spec.ok_or(ChangeError::Internal)?;
+                let old = self.active(id)?;
+                if let Err(why) = vendor_update_check(old.spec(), old.state(), &spec, home) {
+                    tracing::debug!(profile = %id, refusal = ?why, "not a vendor update");
+                    return Err(ChangeError::InvalidProfile);
+                }
+                // Approved and measured the same: nothing to approve, no write, no audit entry.
+                if *old.state() == ExecProfileState::Approved && *old.spec() == spec {
+                    return Err(ChangeError::AlreadyExists);
+                }
+                let expected = self.stored_digest(id)?;
+                // The agent content (MCP, model, folder policy) stays as it is.
+                next.inner.reapprove(id, spec).map_err(room_error)?;
+                let record = record_with(&next.get(id).ok_or(ChangeError::Internal)?);
+                Ok(ExecPlan::Write(Box::new(ExecWrite {
+                    op: StoreOp::Update {
+                        expected,
+                        record: record.clone(),
+                    },
+                    note: note(
+                        AuditEvent::ExecProfileApproved,
+                        format!("profile={id} change=auto_reapprove reason=vendor_update"),
+                    ),
+                    // Like a reapproval: refused during the emergency lock.
+                    tightening: false,
+                    outcome: ExecOutcome::Reapproved(id.clone()),
                     registry: next,
                     record,
                     content: true,
@@ -1733,6 +1810,106 @@ mod tests {
         let r2 = book2.records[&id2].clone();
         let book = ExecBook::load(ExecProfiles::from([(id2.clone(), r2)]), &|x| x == id2);
         assert_eq!(book.omitted(), 1);
+    }
+
+    /// SEC-PROF-11: a measured reapproval that is only a vendor's update is approved without a
+    /// word, audited `change=auto_reapprove reason=vendor_update` (a detail the store accepts),
+    /// with the agent content kept; anything else is refused and nothing changes.
+    #[test]
+    fn a_vendor_update_is_approved_and_anything_else_is_refused() {
+        let home = r"\\?\C:\Users\me";
+        let release =
+            |v: &str| format!(r"{home}\.codex\packages\standalone\releases\{v}\bin\codex.exe");
+        let old = ExecProfileSpec {
+            requested_path: r"C:\Users\me\AppData\Local\Programs\OpenAI\Codex\bin\codex.exe"
+                .into(),
+            canonical_path: release("0.153.4-x86_64-pc-windows-msvc"),
+            ..spec()
+        };
+        let (mut book, id) = book_with(old.clone());
+        book.mark_needs_reapproval(&id, &[ReapprovalReason::CanonicalPathChanged])
+            .unwrap();
+        let before = book.registry().get(&id).unwrap().content().clone();
+        let new = ExecProfileSpec {
+            canonical_path: release("0.175.0-x86_64-pc-windows-msvc"),
+            file_sha256: [7; 32],
+            file_size: 99,
+            ..old.clone()
+        };
+        let vendor = |s: ExecProfileSpec| {
+            change(Kind::Reapprove(id.clone()), Some(s), None)
+                .into_vendor_update(home.to_owned())
+                .unwrap()
+        };
+        // Refused: another argument, outside the home folder, another release root, a shell.
+        for s in [
+            ExecProfileSpec {
+                args: vec!["--dangerous".into()],
+                ..new.clone()
+            },
+            ExecProfileSpec {
+                canonical_path: r"\\?\C:\Tools\codex.exe".into(),
+                ..new.clone()
+            },
+            ExecProfileSpec {
+                canonical_path: format!(r"{home}\Downloads\0.175.0\bin\codex.exe"),
+                ..new.clone()
+            },
+            ExecProfileSpec {
+                class: ExecClass::Shell,
+                ..new.clone()
+            },
+        ] {
+            assert_eq!(
+                book.plan(&vendor(s.clone()), &|_| false).err(),
+                Some(ChangeError::InvalidProfile),
+                "{s:?}"
+            );
+        }
+        // Another home folder: refused too.
+        let elsewhere = change(Kind::Reapprove(id.clone()), Some(new.clone()), None)
+            .into_vendor_update(r"\\?\C:\Users\other".to_owned())
+            .unwrap();
+        assert!(book.plan(&elsewhere, &|_| false).is_err());
+        assert!(matches!(
+            book.registry().get(&id).unwrap().state(),
+            ExecProfileState::NeedsReapproval(_)
+        ));
+        // Only another kind of change can be turned into one.
+        assert!(
+            change(Kind::Disable(id.clone()), None, None)
+                .into_vendor_update(home.to_owned())
+                .is_none()
+        );
+        // The update: approved, no word, audited, content kept.
+        let w = write(book.plan(&vendor(new.clone()), &|_| false).unwrap());
+        assert_eq!(w.outcome, ExecOutcome::Reapproved(id.clone()));
+        assert_eq!(w.note.event, AuditEvent::ExecProfileApproved);
+        let detail = format!("profile={id} change=auto_reapprove reason=vendor_update");
+        assert_eq!(w.note.detail.as_deref(), Some(detail.as_str()));
+        assert!(bridge_storage::check_event_detail(
+            w.note.event,
+            w.note.detail.as_deref()
+        ));
+        assert!(!w.tightening, "refused during the emergency lock");
+        assert!(w.changes_content());
+        book.apply(w);
+        let p = book.registry().get(&id).unwrap();
+        assert_eq!(*p.state(), ExecProfileState::Approved);
+        assert_eq!(p.spec(), &new);
+        assert_eq!(p.content(), &before);
+        assert_eq!(book.records[&id].state, ExecStateRecord::Approved);
+        // Approved and measured the same again: no write, no audit entry.
+        assert_eq!(
+            book.plan(&vendor(new.clone()), &|_| false).err(),
+            Some(ChangeError::AlreadyExists)
+        );
+        // The vendor-update profile is told apart (the running-session check uses it).
+        assert_eq!(vendor(new.clone()).vendor_update_of(), Some(id.as_str()));
+        assert_eq!(
+            change(Kind::Reapprove(id.clone()), Some(new), None).vendor_update_of(),
+            None
+        );
     }
 
     /// A measurement that was given up stops before it reads anything, and a file over the size
@@ -2599,14 +2776,21 @@ mod tests {
             (record.handle.as_deref(), record.adapter_kind.as_str()),
             (Some("claude"), "claude")
         );
+        // MCP on from the start (owner decision 2026-12-10), inside the first digest.
+        assert_eq!(record.mcp, Some(McpAccessRecord { on: true, rw: true }));
         let (second, digest) = (record.profile_id.clone(), record.digest);
         book.apply(w);
-        // The digest does not bind the metadata: the one of the default agent content.
+        // The digest does not bind the metadata: the one of the default agent content of a CLI
+        // (MCP on), so the new profile is approved as it is, with no second approval for MCP.
         let p = book.registry().get(&second).unwrap();
+        assert_eq!(*p.state(), ExecProfileState::Approved);
+        assert_eq!(p.mcp(), Some(McpAccess::RW));
         assert_eq!(
             Ok(digest),
-            exec_profile_digest_ext(&second, p.spec(), &ExecAgentContent::default())
+            exec_profile_digest_ext(&second, p.spec(), &default_content(ExecClass::Cli))
         );
+        assert_eq!(p.digest(), digest);
+        assert_eq!(default_content(ExecClass::Shell), ExecAgentContent::default());
 
         // At start: only the first one, with the next free handle.
         let changes = book.default_agent_changes();
@@ -2623,6 +2807,13 @@ mod tests {
         let agent = |id: &str| book.registry().get(id).unwrap().agent().clone();
         assert_eq!(agent(&first).handle.as_deref(), Some("claude2"));
         assert_eq!(agent(&second).handle.as_deref(), Some("claude"));
+        // The phone's list carries the handle and kind: without them it offers no agent.
+        let list = book.phone_list(false);
+        let item = list.items.iter().find(|i| i.profile_id == second).unwrap();
+        assert_eq!(item.handle.as_deref(), Some("claude"));
+        assert_eq!(item.adapter_kind.as_deref(), Some("claude"));
+        let json = serde_json::to_string(item).unwrap();
+        assert!(json.contains(r#""handle":"claude""#) && json.contains(r#""adapterKind":"claude""#));
         // Nothing left to do; an owner's choice is never touched.
         assert!(book.default_agent_changes().is_empty());
         let seen = book.registry().get(&first).unwrap().digest();

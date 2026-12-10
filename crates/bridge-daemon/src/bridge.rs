@@ -50,6 +50,7 @@ pub(crate) mod pc_admin;
 /// The MCP registration commands' store and static tokens (P3e2).
 mod mcp_reg_env;
 mod renew_ops;
+mod vendor_update;
 
 /// How long pairing requests in progress get to finish after a session ends normally.
 const PAIRING_DRAIN: Duration = Duration::from_secs(2);
@@ -675,6 +676,15 @@ struct Ops {
     /// How many execution-profile measurements run at once (`rooms::exec::MEASURE_SLOTS`). A
     /// slot is held until the blocking thread is done, whatever the timeout did.
     exec_measure_slots: Arc<Semaphore>,
+    /// The execution profiles whose vendor-update check (SEC-PROF-11, `vendor_update.rs`) runs
+    /// now: one check per profile at a time.
+    vendor_checks: Mutex<std::collections::BTreeSet<String>>,
+    /// The vendor-update checks' own measurement slot (one): they never take the owner's
+    /// `exec_measure_slots`.
+    vendor_measure_slots: Arc<Semaphore>,
+    /// Per profile, what its last vendor-update check that changed nothing looked at
+    /// (`vendor_update::Seen`): the same again is not measured again.
+    vendor_seen: Mutex<std::collections::BTreeMap<String, vendor_update::Seen>>,
     pairing_listener: Mutex<Option<PairingListener>>,
     /// The QR of the newest session, for `BridgeHandle::pairing_qr`, until the session leaves
     /// `open` or its listener is stopped. `None` inside if it could not be kept. Wiped on drop.
@@ -1240,6 +1250,7 @@ impl Ops {
         use crate::rooms::ChangeError;
         use crate::rooms::exec::{ExecDone, ExecPlan};
         let admitted = (|| {
+            self.exec_vendor_lane_check(&change)?;
             let write = match self.rooms.exec_plan(&change)? {
                 // A change that needs the owner's word never only tightens: during the lock it
                 // is refused at once, not reviewed first.
@@ -1359,6 +1370,25 @@ impl Ops {
         }
     }
 
+    /// A session of the profile runs now (`AiRooms::profile_running`); `false` before the AI
+    /// rooms started.
+    fn exec_profile_running(&self, id: &str) -> bool {
+        self.ai().is_some_and(|ai| ai.rooms.profile_running(id))
+    }
+
+    /// SEC-PROF-11: an approval after a vendor's update never ends a running session (it would,
+    /// through [`Self::exec_changed`]): while one of the profile runs it is refused as `Busy`,
+    /// nothing written, and a later check (a list, a start, a mismatch) approves it.
+    fn exec_vendor_lane_check(
+        &self,
+        change: &crate::rooms::exec::ExecChange,
+    ) -> Result<(), crate::rooms::ChangeError> {
+        match change.vendor_update_of() {
+            Some(id) if self.exec_profile_running(id) => Err(crate::rooms::ChangeError::Busy),
+            _ => Ok(()),
+        }
+    }
+
     fn exec_changed(&self, id: &str) {
         if let Some(ai) = self.ai() {
             ai.rooms.on_profile_changed(id);
@@ -1420,7 +1450,11 @@ impl Ops {
             .store
             .set_exec_profile_state(&id, expected, state, saved, note);
         match self.write(call).await {
-            Ok(()) | Err(StoreError::AnchorBehind(_)) => {}
+            Ok(()) | Err(StoreError::AnchorBehind(_)) => {
+                // SEC-PROF-11: if only the vendor's updater changed it, it is approved again
+                // (after `changes` is released; its own change takes it again).
+                self.vendor_update_later(id, vendor_update::Look::Full);
+            }
             Err(e) => {
                 tracing::error!(profile = %id, error = %e, "an execution profile that needs the PC again was not saved");
             }
@@ -1455,6 +1489,8 @@ impl Ops {
             ExecPlan::Write(w) => *w,
         };
         self.exec_lock_allows(write.tightening)?;
+        // Again right before the write: a session may have started since admission.
+        self.exec_vendor_lane_check(&change)?;
         let note = write.note.clone();
         let result = match write.op.clone() {
             StoreOp::Create(record) => {
@@ -1593,7 +1629,12 @@ impl Ops {
             .store
             .set_exec_profile_state(&id, expected, state, saved, note);
         match self.write(call).await {
-            Ok(()) | Err(StoreError::AnchorBehind(_)) => Ok(reasons),
+            Ok(()) | Err(StoreError::AnchorBehind(_)) => {
+                // SEC-PROF-11: approved again on its own task if only the vendor's updater
+                // changed it (it takes `changes` once this check released it).
+                self.vendor_update_later(id, vendor_update::Look::Full);
+                Ok(reasons)
+            }
             Err(e) => {
                 // It needs the PC until the next start anyway; the start checks again.
                 tracing::error!(profile = %id, error = %e, "an execution profile that needs the PC again was not saved");
@@ -2941,6 +2982,9 @@ impl PreparedBridge {
             pairing_starts: tokio::sync::Mutex::new(()),
             pairing_start_slots: Arc::new(Semaphore::new(MAX_PAIRING_STARTS)),
             exec_measure_slots: Arc::new(Semaphore::new(crate::rooms::exec::MEASURE_SLOTS)),
+            vendor_checks: Mutex::new(std::collections::BTreeSet::new()),
+            vendor_measure_slots: Arc::new(Semaphore::new(1)),
+            vendor_seen: Mutex::new(std::collections::BTreeMap::new()),
             pairing_listener: Mutex::new(None),
             pairing_qr: Mutex::new(None),
             network_info: Mutex::new(network_info),
@@ -3040,6 +3084,9 @@ impl PreparedBridge {
         }
         live.enable_orchestration(startup).await;
         handle.ops.give_default_agents().await;
+        // SEC-PROF-11: profiles whose CLI updated itself while the Bridge was off, on their own
+        // task (an owner's change waits for nothing here; each goes through `exec_change`).
+        handle.ops.vendor_sweep();
         Ok(handle)
     }
 }
@@ -3768,6 +3815,19 @@ impl BridgeHandle {
     + Send
     + use<> {
         self.ops.exec_change(change)
+    }
+
+    /// SEC-PROF-11 for one profile (`bridge/vendor_update.rs`, the cheap look) on its own task:
+    /// when the PC reads an agent's MCP state. Never awaited (a measurement can take long); an
+    /// approval it makes shows from the next read on.
+    pub(crate) fn exec_vendor_update_later(&self, profile_id: &str) {
+        self.ops
+            .vendor_update_later(profile_id.to_owned(), vendor_update::Look::Cheap);
+    }
+
+    /// SEC-PROF-11 for every CLI profile, on its own task (the PC's profile lists).
+    pub(crate) fn exec_vendor_sweep(&self) {
+        self.ops.vendor_sweep();
     }
 
     /// The identity check of an execution profile against its files now; see

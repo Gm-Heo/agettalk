@@ -550,7 +550,7 @@ S7 현재(`rooms/live/ai_rooms/seq.rs`, `rooms/live/ai_log.rs`, 2026-12-07):
 | `history.clear.result` | 아니오(요청 기기) | `{roomId}` — `history.clear`의 답(H3). 화면 항목은 이것이 아니라 영속 `room.history_cleared`로 지운다 |
 | `history.unavailable` | 아니오 | `{roomId, code:"history.unavailable"}` — 기록 저장 실패. 방 입력을 다음 시작까지 잠근다(fail closed, 프로세스는 유지) |
 | `stream.gap` | 아니오 | §10.10 재사용. AI 방(S8): `{roomId, generation, reason:"output_limit", droppedBytes, messageIds}` 또는 `{roomId, generation, reason:"interaction_limit", droppedCount}` |
-| `exec.profile.list.result` | 아니오(요청 기기) | `{items:[{profileId, name, state, shell, access:"workdir", partialCheck, signAllow, detectors, readiness, resume, cwdSlots:[{index, label?}], profileDigest?}], truncated}` — `exec.profile.list`의 답. 아래 "실행 프로필 목록" |
+| `exec.profile.list.result` | 아니오(요청 기기) | `{items:[{profileId, name, state, shell, access:"workdir", partialCheck, signAllow, detectors, readiness, resume, cwdSlots:[{index, label?}], profileDigest?, handle?, adapterKind?}], truncated}` — `exec.profile.list`의 답. `handle`·`adapterKind`는 에이전트 정보(§12, digest 밖)이며 휴대폰은 `handle`이 있는 프로필만 새 채팅에 보인다. 아래 "실행 프로필 목록" |
 
 - 영속 대상은 `room.state`(단계 변화), `message.user`, `message.delivery`, `message.output`, `interaction.detected`, `approval.request`, `*.resolved`, `session.ended`, `room.deleted`, `room.history_cleared`다. AI Talk 단체방(§12·§13)은 여기에 `task.state`, `message.agent`, `schedule.card`, `schedule.card.update`, `schedule.state`, `schedule.occurrence`, `schedule.clock`(바뀔 때만)을 더한다(§13 "영속", `bridge_storage::history::PERSISTENT_KINDS`). 원시 PTY 바이트는 저장하지 않는다.
 - CLI 출력은 언제나 데이터이며 JSON처럼 보여도 이벤트로 승격하지 않는다(SEC-APPR-05). universal 변환기의 `format`은 `plain`이다.
@@ -793,6 +793,13 @@ lane은 항상 현재 참가자이면서 꺼지지 않은 실행 프로필을 �
   - `mcp`(필수, 키는 정확히 `on`·`rw`): 에이전트의 MCP 권한(오케스트레이션 설계 §7). `{on:false, rw:false}` 꺼짐(기본: MCP 토큰 없음·위임 없음), `on:true`면 켜짐(위임을 받고 보낼 수 있음). 읽기 전용 모드는 없다(2026-12-10 소유자 결정): `rw`는 digest 호환을 위해 wire에 남지만 효과가 없고, Bridge는 새로 켤 때 `{on:true, rw:true}`를 쓴다(예전 `{on:true, rw:false}`도 같은 켜짐). `{on:false, rw:true}`는 디코딩 오류. 모델만 바꾸는 화면도 목록의 `mcp`를 그대로 보내야 한다(빠뜨리면 디코딩 오류, 다른 값이면 그 값으로 바뀜).
   - 검토(`재승인`) 없이 바로 저장되는 것은 좁히기뿐이다: 같은 모델·틀, 작업 폴더 방식은 그대로이거나 `choices`로, MCP는 그대로이거나 끔(`rw` 값만 바뀌는 것도 검토 없이 저장). MCP 켜기는 모델 변경처럼 검토를 거친다. 저장되면 새 digest가 되어 그 프로필의 승인 대기·AI 세션·MCP 토큰이 끝난다. 감사에는 `mcp=off|on`만 남는다.
   - 효력: 승인(`approved`)된 프로필에서만. 재승인이 필요하거나 꺼진 프로필은 저장된 `mcp`와 관계없이 꺼짐으로 다룬다.
+  - 기본값(2026-12-10 소유자 결정): 새로 등록하는 `cli` 프로필은 `mcp:{on:true, rw:true}`로 만들어진다. 등록 때 정해지므로 첫 digest에 들어 있고 따로 승인할 것이 없다. 셸 프로필은 꺼짐. 그 전에 등록한 프로필은 저절로 바꾸지 않는다(digest가 바뀌므로). PC 화면의 에이전트 카드에 "MCP 켜기…"가 있으며 이것도 같은 `execProfileModelSet` 검토(`재승인`)를 거친다.
+- **실행 프로필 자동 재승인(SEC-PROF-11, 2026-12-10 소유자 결정):** CLI가 스스로 업데이트해 실행 파일이 바뀐 경우, 아래가 **모두** 맞으면 Bridge가 소유자 문구 없이 다시 승인한다. 저장한 경로를 다시 재서(`execProfileReapprove`와 같은 측정) `Rooms::changes` 아래에서 규칙을 한 번 더 확인하고, 저장과 같은 커밋에 감사 `execProfileApproved`(`profile=<id> change=auto_reapprove reason=vendor_update`)를 쓰며 INFO 로그를 남긴다. 긴급 차단 중에는 하지 않는다. 재승인처럼 새 digest가 되어 그 프로필의 승인 대기·AI 세션이 끝난다.
+  - `cli` 프로필(셸은 절대 아님), `approved`이거나 `needs_reapproval`의 이유가 `file_hash`·`canonical_path`·`entry_file_hash`·`file_id`뿐.
+  - 요청 경로(`requestedPath`)·인자·작업 폴더·환경·정책·진입 파일 수가 그대로이고, 바뀐 것은 측정값(정규 경로·크기·fileId·해시)뿐.
+  - 실행 파일과 각 진입 파일의 정규 경로가 전과 후 모두 소유자 홈 폴더 아래에 있고, 같은 깊이에서 한 구성 요소만 다름: 같은 폴더 안의 다른 파일(같은 확장자, 제자리 업데이트) 또는 홈 아래 공급사 폴더 안의 버전 폴더 하나(`…\.codex\packages\standalone\releases\<버전>\bin\codex.exe`, 이름이 숫자 또는 `v`+숫자로 시작). 링크가 다른 곳을 가리키면 정규 경로가 이 규칙에서 벗어난다.
+  - 그 밖(다른 루트, 홈 밖, 다른 파일 이름, 요청 경로 변경, `setid_bit`·`stored_digest`, 셸)은 지금처럼 `needs_reapproval`로 남는다.
+  - 언제: Bridge 시작 때, PC가 실행 프로필·에이전트 목록이나 `mcpStatus`를 읽을 때(요청 경로가 다른 곳으로 풀리거나 크기가 바뀐 경우만 측정), `mcpDetect`·`mcpPreview` 직전(그 프로필), 신원 확인이 `needs_reapproval`을 표시한 직후.
   - `model`: 1~64바이트, 첫 바이트는 ASCII 영문·숫자, 나머지 `[A-Za-z0-9._:/@-]`, `..` 금지.
   - `modelArgs`: 1~4개, 각 1~64바이트·제어 문자 없음, `{model}`은 전체에서 정확히 한 번. 첫 요소는 `{model}` 없는 `-`로 시작하는 글자 그대로의 옵션. `--` 요소 금지. `{model}`은 (a) `-`로 시작하고 `{model}` 앞에 `=`가 있는 요소의 끝(`--model={model}`, 첫 요소가 아니므로 앞에 옵션 하나가 필요), 또는 (b) 바로 앞 요소가 `-`로 시작하고 `=`가 없는 글자 그대로의 옵션인 단독 요소(`--model`, `{model}`). 어기면 디코딩 오류(관리 채널) 또는 `invalidProfile`.
   - 실행 argv는 `args`(또는 `resumeArgs`) 뒤에 틀을 붙인다. 모델이 있는데 `args`에 `--`가 있으면 시작을 거부한다(모델 없이 실행하지 않음).
@@ -918,11 +925,16 @@ Status: **설계(2026-12-08). 오케스트레이터(P3d)·MCP 전송(P3e1)·도�
 - `mcpDetect{profileId}` → `mcpDetected{profileId, adapter, version|null, sources[packageJson|versionInfo|folderName], compatKnown, capabilitiesVerified, verified, autoApply, reason|null}`.
   - **정적 검사만 한다. 아무것도 실행하지 않는다.**
   - 승인된 파일의 신원과 해시를 확인하고 그 파일을 잡아 둔 채로 다음만 읽는다: 그 옆의 `package.json`(엔트리 파일이 있을 때), PE의 `VERSIONINFO`(데이터로만 읽음), 폴더 이름.
+  - 읽기 전에 SEC-PROF-11(위 "실행 프로필 자동 재승인")을 그 프로필에 한 번 적용한다(`mcpPreview`도 같음).
+  - `reason`(2026-12-10 소유자 결정): 막는 이유가 있으면 그 이유이고 `autoApply:false`다. 막는 이유가 없으면 `autoApply:true`이고 `reason`은 **경고**다: 버전을 알 수 없으면 `versionUnknown`(그 CLI의 지금 설정 형식을 가정), 소유자가 확인한 버전 목록에 없으면 `notVerified`, 둘 다 아니면 `null`. 알려진 버전이 호환 표의 모든 줄보다 낮으면 `manualOnly`(막음).
 - `mcpPreview{profileId}` → `mcpPreview{profileId, adapter, targetFile, connection, plan|null, guide, autoApply, reason|null}`.
+  - `reason`은 `mcpDetected`와 같은 규칙이다: `autoApply:true`와 함께 오는 `versionUnknown`·`notVerified`는 경고일 뿐이다.
+  - Codex(`~/.codex/config.toml`)의 항목은 `[mcp_servers.agettalk]`의 `url = "http://127.0.0.1:<port>/mcp"`와 `bearer_token_env_var = "AGETTALK_MCP_TOKEN"`이다(토큰 값은 쓰지 않음). 수동 안내에는 같은 내용의 `codex mcp add agettalk --url … --bearer-token-env-var AGETTALK_MCP_TOKEN`도 있다.
   - `plan`은 `{beforeHash, afterHash, change(added|replaced|unchanged), diffText(≤4 KiB, Bridge 항목만), word:"설정 파일 수정", review}`이다.
   - `guide`는 `{adapter, label:"UNVERIFIED: …", steps[≤4]{title, snippet}}`이다. 확인되지 않은 수동 안내다.
 - `mcpApply{profileId, expectedBeforeHash, confirm}` → `mcpApplied{profileId, adapter, changed, afterHash, backup|null}`.
-  - 다음 조건이 **모두** 맞아야 한다: 기능 게이트(`cli_reg_auto_apply`와 그 선행 기능, 이 빌드에서는 꺼짐), 승인된 프로필, 직접 확인한 버전, 그 CLI의 레인이 실행 중이 아님, 파일 해시 CAS, 백업, 문구.
+  - 다음 조건이 **모두** 맞아야 한다: 기능 게이트(`cli_reg_auto_apply`와 그 선행 기능, 소유자 스위치 기본 꺼짐), 승인된 프로필(파일이 승인한 그대로), 환경 변수를 참조할 수 있는 설정 형식(`manualOnly`가 아님), 그 CLI의 레인이 실행 중이 아님, 파일 해시 CAS, 백업, 문구.
+  - **직접 확인한 버전은 더 이상 조건이 아니다**(2026-12-10 소유자 결정, SEC-REG-01): 확인하지 않은 버전·알 수 없는 버전도 위 조건이 모두 맞으면 쓴다. 알 수 없는 버전의 기록은 `detectedVersion:null`이다.
   - 하나라도 맞지 않으면 `mcpManual{profileId, adapter, reason, written:false, guide}`이고 파일은 쓰지 않는다.
   - 문구가 틀리면 `mcpPreview`를 다시 돌려준다.
   - 쓰는 순서: 임시 파일 → 원자적 rename → 다시 읽어 확인 → 기록. 기록이 확실히 실패하면 파일을 되돌린다.

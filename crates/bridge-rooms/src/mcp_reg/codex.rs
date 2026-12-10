@@ -13,8 +13,9 @@
 //!
 //! The block is appended at the end of the file or replaced in place; every byte outside it is
 //! kept (BOM, CRLF/LF) and `verify` proves that byte for byte. The table form and
-//! `bearer_token_env_var` come from public documentation and are NOT verified against a real
-//! CLI (see [`super::COMPAT`]).
+//! `bearer_token_env_var` match `codex mcp add --url <URL> --bearer-token-env-var <VAR>`
+//! (codex-cli 0.175.0's help, checked 2026-12-10); the TOML key itself is from documentation and
+//! not verified against a real CLI (see [`super::COMPAT`]).
 //!
 //! Writing is byte level (above); reading and proof use `toml_edit`:
 //! - the whole file must parse (`toml_edit::DocumentMut`), else [`RegError::Corrupt`]
@@ -485,6 +486,13 @@ impl CliAdapter for CodexAdapter {
                 step(
                     "Add this block at the end of ~/.codex/config.toml while Codex is closed.",
                     render_block(&desired.url, var, "\n"),
+                ),
+                step(
+                    "Or let Codex add it (codex-cli with streamable HTTP support).",
+                    format!(
+                        "codex mcp add agettalk --url {} --bearer-token-env-var {var}",
+                        desired.url
+                    ),
                 ),
                 step(
                     "The CLI must start with this environment variable set (Bridge sets it for its own lanes).",

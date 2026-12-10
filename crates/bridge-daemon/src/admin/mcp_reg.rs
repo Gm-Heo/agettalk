@@ -93,6 +93,16 @@ pub(super) fn change(bridge: &BridgeHandle, cmd: &Command) -> Option<Task> {
     ) {
         return None;
     }
+    // SEC-PROF-11 (a CLI that only updated itself is approved again, through the usual change
+    // path), on its own task: the answer never waits for a measurement; an approval shows from
+    // the next read on.
+    match cmd {
+        Command::McpDetect(r) | Command::McpPreview(r) => {
+            bridge.exec_vendor_update_later(r.profile_id.as_str());
+        }
+        Command::McpStatus(_) => bridge.exec_vendor_sweep(),
+        _ => {}
+    }
     let (Some(env), Some(world)) = (bridge.mcp_reg_env(), world_of(bridge)) else {
         return Some(Box::pin(async { internal() }));
     };

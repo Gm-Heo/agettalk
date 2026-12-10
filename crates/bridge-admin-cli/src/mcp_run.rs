@@ -43,7 +43,8 @@ AI CLI의 MCP 연결(PC 전용):
   mcp detect --profile <ID>  CLI 버전 확인. 승인된 파일만 읽고 아무것도 실행하지 않음
   mcp preview --profile <ID> 설정 파일 변경 미리보기와 수동 설정 안내(확인되지 않은 안내)
   mcp apply --profile <ID>   설정 파일 자동 수정. 모든 조건이 맞을 때만, ‘설정 파일 수정’ 입력.
-                             이 빌드에서는 자동 수정이 꺼져 있어 수동 안내만 보여 줌
+                             cli_reg_auto_apply 기능이 켜져 있어야 함. 직접 확인하지 않은
+                             버전도 됨(경고만 표시)
   mcp remove --profile <ID>  Bridge가 넣은 항목만 지움
   mcp restore --profile <ID> Bridge가 쓰기 전으로 되돌림. 그 뒤 바뀌었으면 ‘설정 복원’ 입력
   mcp token issue --profile <ID>
@@ -200,8 +201,10 @@ pub fn reason_text(r: McpReason) -> &'static str {
         McpReason::FeatureOff => "필요한 기능이 꺼져 있습니다(`mcp status`)",
         McpReason::ProfileNotApproved => "프로필이 승인되지 않았습니다",
         McpReason::ProfileChanged => "승인한 파일이 바뀌었습니다. 다시 승인하세요",
-        McpReason::VersionUnknown => "CLI 버전을 확인하지 못했습니다",
-        McpReason::NotVerified => "이 버전은 아직 직접 확인하지 않았습니다(`mcp verified add`)",
+        McpReason::VersionUnknown => {
+            "CLI 버전을 알 수 없습니다. 이 CLI의 현재 설정 형식으로 씁니다(직접 확인하지 않았습니다)"
+        }
+        McpReason::NotVerified => "이 버전은 직접 확인하지 않았습니다(`mcp verified add`)",
         McpReason::LaneRunning => "이 CLI가 실행 중입니다. 끝난 뒤 다시 하세요",
         McpReason::ChangedSinceReview => "미리보기 뒤 설정 파일이 바뀌었습니다",
         McpReason::BackupFailed => "백업을 만들지 못했습니다",
@@ -273,9 +276,22 @@ fn preview_lines(p: &McpPreviewView) -> Vec<String> {
         None => lines.push("변경 내용을 만들 수 없습니다.".to_owned()),
     }
     if let Some(r) = p.reason {
-        lines.push(format!("▲ 자동 수정 불가: {}", reason_text(r)));
+        lines.push(reason_line(p.auto_apply, r));
     }
     lines
+}
+
+/// The reason under a preview or a detection. With `autoApply` it is a warning only (an unknown
+/// or unverified version, owner decision 2026-12-10).
+fn reason_line(auto_apply: bool, r: McpReason) -> String {
+    if auto_apply {
+        format!(
+            "▲ 자동 수정 가능(확인 안 된 버전): {}",
+            reason_text(r)
+        )
+    } else {
+        format!("▲ 자동 수정 불가: {}", reason_text(r))
+    }
 }
 
 fn not_run(lines: Vec<String>) -> Shown {
@@ -770,10 +786,14 @@ pub async fn run(cmd: &McpCmd, ctx: &mut Ctx<'_>, s: &mut Session) -> Code {
                         } else {
                             "안 됨"
                         },
-                        if d.auto_apply { "가능" } else { "불가" }
+                        match (d.auto_apply, d.verified) {
+                            (true, true) => "가능",
+                            (true, false) => "가능(확인 안 된 버전)",
+                            (false, _) => "불가",
+                        }
                     ));
                     if let Some(r) = d.reason {
-                        lines.push(format!("▲ {}", reason_text(r)));
+                        lines.push(reason_line(d.auto_apply, r));
                     }
                     ctx.show(&Shown::new(Code::Done, lines))
                 }

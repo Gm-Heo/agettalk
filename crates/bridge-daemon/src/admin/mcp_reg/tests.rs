@@ -466,18 +466,34 @@ const OTHER_SERVERS: &[u8] =
 
 // ------------------------------------------------------------------ SEC-REG-01
 
+/// SEC-REG-01 (owner decision 2026-12-10): a version the owner did not verify is written once
+/// the preview was reviewed and the word typed, with `notVerified` as the warning; without the
+/// word nothing is written.
 #[tokio::test]
-async fn sec_reg_01_unverified_version_zero_writes() {
+async fn sec_reg_01_unverified_version_written_with_warning() {
     let rig = Rig::new();
     rig.store.state.lock().unwrap().verified.clear();
     rig.write_target(OTHER_SERVERS);
     let (home, data) = (tree(&rig.home), tree(&rig.data));
     let p = rig.preview().await;
     assert_eq!(p.reason, Some(McpReason::NotVerified));
-    assert!(!p.auto_apply);
+    assert!(p.auto_apply);
     let plan = p.plan.clone().expect("the diff is shown");
-    let m = manual_of(
-        rig.run(Command::McpApply(McpApply {
+    // No word: the preview again, zero writes.
+    let again = rig
+        .run(Command::McpApply(McpApply {
+            profile_id: pid(ID),
+            expected_before_hash: plan.before_hash.clone(),
+            confirm: None,
+        }))
+        .await;
+    assert!(matches!(again, CommandResult::Ok(OkResult::McpPreview(_))));
+    assert_eq!(tree(&rig.home), home);
+    assert_eq!(tree(&rig.data), data);
+    assert_eq!(rig.store.writes.load(Ordering::SeqCst), 0);
+    // The word: written, backed up, recorded.
+    let r = rig
+        .run(Command::McpApply(McpApply {
             profile_id: pid(ID),
             expected_before_hash: plan.before_hash,
             confirm: Some(ExecConfirm {
@@ -485,14 +501,12 @@ async fn sec_reg_01_unverified_version_zero_writes() {
                 review: plan.review,
             }),
         }))
-        .await,
-    );
-    assert_eq!((m.reason, m.written), (McpReason::NotVerified, false));
-    assert!(m.guide.label.as_str().starts_with("UNVERIFIED"));
-    // Zero writes: the home folder, the data folder (no backup) and the store.
-    assert_eq!(tree(&rig.home), home);
-    assert_eq!(tree(&rig.data), data);
-    assert_eq!(rig.store.writes.load(Ordering::SeqCst), 0);
+        .await;
+    assert!(matches!(r, CommandResult::Ok(OkResult::ConfigSaved(_))), "{r:?}");
+    let after = value(&rig.target_bytes().unwrap());
+    assert!(after["mcpServers"]["agettalk"].is_object());
+    assert_eq!(rig.backups().len(), 1);
+    assert_eq!(rig.store.writes.load(Ordering::SeqCst), 1);
 }
 
 /// The real build (every gate built in since 2026-12-10) with the owner's switches at their
@@ -846,27 +860,21 @@ async fn sec_reg_06_detect_executes_nothing() {
     );
     assert!(d.sources.as_slice().is_empty());
     assert!(!d.capabilities_verified);
-    assert!(!d.verified && !d.auto_apply);
-    // Preview and apply detect too; nothing is written without a known version.
+    // An unknown version is no longer a gate (owner decision 2026-12-10): the CLI's current
+    // form is assumed, and `versionUnknown` is the warning.
+    assert!(!d.verified && d.auto_apply);
+    // Preview and apply detect too (still without running anything).
     let p = rig.preview().await;
     assert_eq!(p.reason, Some(McpReason::VersionUnknown));
-    assert!(!p.auto_apply);
-    if let Some(plan) = p.plan {
-        let m = manual_of(
-            rig.run(Command::McpApply(McpApply {
-                profile_id: pid(ID),
-                expected_before_hash: plan.before_hash,
-                confirm: Some(ExecConfirm {
-                    word: plan.word,
-                    review: plan.review,
-                }),
-            }))
-            .await,
-        );
-        assert_eq!((m.reason, m.written), (McpReason::VersionUnknown, false));
-    }
-    assert_eq!(rig.target_bytes(), None);
-    assert_eq!(rig.store.writes.load(Ordering::SeqCst), 0);
+    assert!(p.auto_apply);
+    assert!(matches!(
+        rig.apply_reviewed().await,
+        CommandResult::Ok(OkResult::ConfigSaved(_))
+    ));
+    assert!(rig.target_bytes().is_some());
+    // The record has no version (none was found).
+    let rec = rig.store.state.lock().unwrap().registrations[0].clone();
+    assert_eq!((rec.detected_version, rec.version_source), (None, None));
     assert!(!marker.exists(), "something ran the CLI");
 }
 

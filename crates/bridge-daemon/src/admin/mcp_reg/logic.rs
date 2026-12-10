@@ -11,9 +11,10 @@
 //!    toggle is off by default.
 //! 2. Not during the emergency lock (`configLocked`, an error code).
 //! 3. The profile is approved (`profileNotApproved`) and its files are the approved ones
-//!    (`profileChanged`); a version is detected (`versionUnknown`) and the owner marked that
-//!    adapter and version verified (`notVerified`); the CLI can refer to a variable
-//!    (`manualOnly`).
+//!    (`profileChanged`); the CLI can refer to a variable (`manualOnly`: a known version below
+//!    every compatibility row). **Not gates any more** (owner decision 2026-12-10): an unknown
+//!    version (the CLI's current form is assumed) and a version the owner did not verify; both
+//!    are answered as a warning (`reason: versionUnknown|notVerified` with `autoApply: true`).
 //! 4. No lane of that CLI runs (`laneRunning`).
 //! 5. The file can be used (`fileRefused`, `fileCorrupt`, `unsupported`), it is the one the
 //!    owner reviewed (`changedSinceReview`), and an `agettalk` entry in it is the Bridge's own
@@ -960,6 +961,8 @@ struct Prepared {
     detected: DetectedVersion,
     /// `profileNotApproved` or `profileChanged`.
     profile_reason: Option<McpReason>,
+    /// The owner's list holds this version. Shown as a warning only (owner decision 2026-12-10:
+    /// an unverified version no longer blocks a write).
     verified: bool,
     desired: ServerEntry,
     wanted: Fingerprint,
@@ -975,13 +978,6 @@ impl Prepared {
         let t = toggles(&self.snap);
         feature_gate(Feature::CliRegAutoApply, &t, env.build)
             .or(self.profile_reason)
-            .or_else(|| {
-                self.detected
-                    .version()
-                    .is_none()
-                    .then_some(McpReason::VersionUnknown)
-            })
-            .or_else(|| (!self.verified).then_some(McpReason::NotVerified))
             .or_else(|| {
                 matches!(self.desired.auth, AuthMode::StaticReadOnly)
                     .then_some(McpReason::ManualOnly)
@@ -1002,6 +998,18 @@ impl Prepared {
 
     fn manual(&self, reason: McpReason, written: bool) -> CommandResult {
         manual_answer(&self.id, self.adapter, reason, written, self.guide.clone())
+    }
+
+    /// Not a gate: why the version is not one the owner verified (`versionUnknown`,
+    /// `notVerified`), shown as a warning next to `autoApply: true`.
+    fn warning(&self) -> Option<McpReason> {
+        if self.detected.version().is_none() {
+            Some(McpReason::VersionUnknown)
+        } else if !self.verified {
+            Some(McpReason::NotVerified)
+        } else {
+            None
+        }
     }
 
     fn apply_digest(&self, p: &reg::Preview) -> [u8; 32] {
@@ -1082,7 +1090,8 @@ impl Prepared {
                 auto_apply: gate.is_none() && plan.is_some(),
                 plan,
                 guide: self.guide.clone()?,
-                reason: gate.or(plan_reason),
+                // With every gate holding, an unverified or unknown version is the warning.
+                reason: gate.or(plan_reason).or_else(|| self.warning()),
             })
         })();
         view.map_or_else(internal, |v| ok(OkResult::McpPreview(v)))
@@ -1144,7 +1153,7 @@ async fn prepare(
         }
     };
     let verified = profile_reason.is_none()
-        && reg::is_auto_apply_allowed(adapter, &detected, &verified_list(&snap));
+        && reg::is_owner_verified(adapter, &detected, &verified_list(&snap));
     let (port, _, _) = port_of(&snap);
     let caps = reg::capabilities_for(adapter, &detected);
     let desired = ServerEntry::new(&url_of(port), reg::choose_auth(&caps, DEFAULT_TOKEN_VAR));
@@ -1199,14 +1208,16 @@ async fn detect_cmd(env: &McpRegEnv, world: &World, r: &ExecProfileRef) -> Comma
     let list = verified_list(&snap);
     let version = detected.version();
     let compat_known = version.is_some_and(|v| reg::compat_row(adapter, v).is_some());
-    let verified =
-        version.is_some_and(|v| list.iter().any(|o| o.adapter == adapter && o.version == *v));
-    let allowed = profile_reason.is_none() && reg::is_auto_apply_allowed(adapter, &detected, &list);
+    let verified = reg::is_owner_verified(adapter, &detected, &list);
+    let allowed = profile_reason.is_none() && reg::is_auto_apply_allowed(adapter, &detected);
     let gate = feature_gate(Feature::CliRegAutoApply, &toggles(&snap), env.build);
+    // The first blocking reason; with none, an unknown or unverified version is the warning
+    // (`autoApply: true`, owner decision 2026-12-10).
     let reason = profile_reason
+        .or_else(|| (!allowed).then_some(McpReason::ManualOnly))
+        .or(gate)
         .or_else(|| version.is_none().then_some(McpReason::VersionUnknown))
-        .or_else(|| (!allowed).then_some(McpReason::NotVerified))
-        .or(gate);
+        .or_else(|| (!verified).then_some(McpReason::NotVerified));
     let sources: Vec<McpDetectSource> = match &detected {
         DetectedVersion::Known { sources, .. } => {
             sources.iter().copied().map(wire_source).collect()
@@ -1427,9 +1438,8 @@ async fn apply_cmd(env: &McpRegEnv, world: &World, a: &McpApply) -> CommandResul
     if !confirmed(&a.confirm, MCP_APPLY_WORD, &p.apply_digest(&preview)) {
         return p.preview_answer(env, world);
     }
-    let Some(version) = p.detected.version() else {
-        return p.manual(McpReason::VersionUnknown, false);
-    };
+    // An unknown version is written too (owner decision 2026-12-10); the record then has none.
+    let version = p.detected.version().map(ToString::to_string);
     let source = match &p.detected {
         DetectedVersion::Known { sources, .. } => sources.first().copied().map(stored_source),
         DetectedVersion::Unknown => None,
@@ -1437,8 +1447,10 @@ async fn apply_cmd(env: &McpRegEnv, world: &World, a: &McpApply) -> CommandResul
     let record = |hash_after: [u8; 32], backups: Vec<String>| McpRegistrationRecord {
         agent_profile_id: p.id.clone(),
         adapter: adapter.as_str().to_owned(),
-        detected_version: Some(version.to_string()),
-        version_source: source.or(Some(VersionSource::Manual)),
+        version_source: version
+            .as_ref()
+            .map(|_| source.unwrap_or(VersionSource::Manual)),
+        detected_version: version.clone(),
         mode: McpRegMode::Auto,
         target_file_label: p.label.clone(),
         fingerprint: p.wanted.0,

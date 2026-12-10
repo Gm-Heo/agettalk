@@ -2083,6 +2083,18 @@ impl ConfigTarget {
         Self::ai_model_set(&form.model_form())
     }
 
+    /// The one-click "MCP 켜기" of a listed agent whose MCP is off: the agent's content as
+    /// listed with only MCP switched on, through the same reviewed `execProfileModelSet` (the
+    /// owner types the word on Bridge's review). Refused for an agent whose MCP is on.
+    pub fn ai_mcp_on(
+        view: &AiParticipantView,
+        listed_in: Option<InstanceId>,
+    ) -> Result<Self, Vec<String>> {
+        let mut form = ModelForm::new(view, listed_in);
+        form.mcp_on = true;
+        Self::ai_model_set(&form)
+    }
+
     // -------------------------------------------------------------- P3g2: MCP connection
 
     /// Turn a feature of `status` (read in run `run`) on or off. A feature that this build does

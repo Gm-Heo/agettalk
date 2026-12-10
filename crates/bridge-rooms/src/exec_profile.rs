@@ -1419,6 +1419,188 @@ pub fn exec_loosenings(old: &ExecProfileSpec, new: &ExecProfileSpec) -> Vec<Exec
 }
 
 // ---------------------------------------------------------------------------------------------
+// Vendor self-update (SEC-PROF-11, owner decision 2026-12-10)
+
+/// The reasons a vendor's own update explains: the file at the approved path is another one now.
+/// Never [`ReapprovalReason::SetIdBit`] or [`ReapprovalReason::StoredDigestMismatch`].
+pub const VENDOR_UPDATE_REASONS: [ReapprovalReason; 4] = [
+    ReapprovalReason::FileHashMismatch,
+    ReapprovalReason::CanonicalPathChanged,
+    ReapprovalReason::EntryFileHashMismatch,
+    ReapprovalReason::FileIdChanged,
+];
+
+/// Why a changed profile is **not** re-approved by itself ([`vendor_update_check`]): it stays
+/// `needs_reapproval` for the PC owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VendorUpdateRefusal {
+    /// A shell (before or after): never.
+    Shell,
+    /// Disabled, or needing the PC for a reason an update does not explain.
+    State,
+    /// Something but the measured file identity differs (requested path, arguments, folders,
+    /// environment, policies, the number of entry files, ...).
+    Content,
+    /// A file is not below the owner's home folder, before or after.
+    OutsideHome,
+    /// The file is somewhere else than an update of the same install puts it.
+    Moved,
+    /// The home folder is not one: fewer than two components below the root or drive
+    /// (`C:\`, `C:\Users`, `/`, `/home`). The rule is off.
+    Home,
+    /// A file is below `AppData\LocalLow` (any case), which low-integrity processes can write.
+    LowIntegrity,
+}
+
+/// Components of a path of either form (`\` and `/`), without empty ones.
+fn path_parts(p: &str) -> Vec<&str> {
+    p.split(['\\', '/']).filter(|c| !c.is_empty()).collect()
+}
+
+/// How many components `home` has below its root: without a `\\?\` or `\\.\` prefix, a drive
+/// (`C:`), or the server and share of a UNC path (`\\server\share`, `\\?\UNC\server\share`).
+fn home_depth(home: &str) -> usize {
+    let mut parts = path_parts(home);
+    let verbatim = matches!(parts.first(), Some(&"?" | &"."))
+        && (home.starts_with(r"\\") || home.starts_with("//"));
+    if verbatim {
+        parts.remove(0);
+    }
+    let unc = if verbatim {
+        parts.first().is_some_and(|c| c.eq_ignore_ascii_case("UNC"))
+    } else {
+        home.starts_with(r"\\") || home.starts_with("//")
+    };
+    let skip = if unc {
+        // `UNC` (verbatim only), server, share.
+        usize::from(verbatim) + 2
+    } else {
+        let drive = parts.first().is_some_and(|c| c.len() == 2 && c.ends_with(':'));
+        usize::from(drive)
+    };
+    parts.len().saturating_sub(skip)
+}
+
+/// A path below `AppData\LocalLow` (components, any case).
+fn in_local_low(parts: &[&str]) -> bool {
+    parts
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("AppData") && w[1].eq_ignore_ascii_case("LocalLow"))
+}
+
+/// A folder name that a vendor's release layout uses: a digit first, after an optional `v`
+/// (`0.175.0-x86_64-pc-windows-msvc`, `2.1.341`, `v1.2.3`).
+fn version_like(name: &str) -> bool {
+    let n = name
+        .strip_prefix('v')
+        .or_else(|| name.strip_prefix('V'))
+        .unwrap_or(name);
+    n.as_bytes().first().is_some_and(u8::is_ascii_digit)
+}
+
+/// The extension of a file name, lowercase (`""`: none). A suffix without an ASCII letter is
+/// part of a version, not an extension (`2.1.341`: none).
+fn extension(name: &str) -> String {
+    name.rsplit_once('.')
+        .filter(|(_, e)| e.bytes().any(|b| b.is_ascii_alphabetic()))
+        .map_or(String::new(), |(_, e)| e.to_ascii_lowercase())
+}
+
+/// `new` is where an update of the install at `old` puts the file: both below `home`, the same
+/// depth, and at most one component different, which is either
+/// - the file name (an update in place, in the same folder), with the same extension, or
+/// - one version folder below a vendor folder that is itself below `home`, both names
+///   [`version_like`], every other component (the file name too) the same
+///   (`…\.codex\packages\standalone\releases\<version>\bin\codex.exe`).
+///
+/// The paths are canonical (links resolved by `bridge_os::exe_identity`), so a link that points
+/// elsewhere shows as a path that fails this rule.
+fn same_install(old: &str, new: &str, home: &[&str]) -> Result<(), VendorUpdateRefusal> {
+    let (o, n) = (path_parts(old), path_parts(new));
+    let below = |c: &[&str]| {
+        c.len() > home.len()
+            && c[..home.len()] == *home
+            && c.iter().all(|x| *x != "." && *x != "..")
+    };
+    if home.is_empty() || !below(&o) || !below(&n) {
+        return Err(VendorUpdateRefusal::OutsideHome);
+    }
+    if in_local_low(&o) || in_local_low(&n) {
+        return Err(VendorUpdateRefusal::LowIntegrity);
+    }
+    if o.len() != n.len() {
+        return Err(VendorUpdateRefusal::Moved);
+    }
+    let diffs: Vec<usize> = (home.len()..o.len()).filter(|&i| o[i] != n[i]).collect();
+    let last = o.len() - 1;
+    match diffs.as_slice() {
+        [] => Ok(()),
+        [i] if *i == last && extension(o[last]) == extension(n[last]) => Ok(()),
+        [i] if *i != last && *i > home.len() && version_like(o[*i]) && version_like(n[*i]) => {
+            Ok(())
+        }
+        _ => Err(VendorUpdateRefusal::Moved),
+    }
+}
+
+/// Whether `new` (the profile's stored paths measured again) is `old` changed **only** by the
+/// vendor's own updater (owner decision 2026-12-10, SEC-PROF-11), so that it may be approved
+/// again without the owner's word:
+/// - a CLI profile, before and after (a shell never);
+/// - `approved`, or `needs_reapproval` only for [`VENDOR_UPDATE_REASONS`];
+/// - everything but the measured identity the same: the requested path, arguments, folders,
+///   environment, policies and the number of entry files;
+/// - `home` (the owner's home folder in the same canonical form as the stored paths) has at
+///   least two components below its root or drive (`C:\Users\me`, `/home/me`);
+/// - the executable's canonical path and each entry file's path pass [`same_install`] below
+///   `home`, none of them below `AppData\LocalLow`.
+///
+/// Pure: the caller measured `new` on open handles (regular file, not setuid, the Unix owner and
+/// mode rules) and re-checks this under its change lock.
+pub fn vendor_update_check(
+    old: &ExecProfileSpec,
+    state: &ExecProfileState,
+    new: &ExecProfileSpec,
+    home: &str,
+) -> Result<(), VendorUpdateRefusal> {
+    if old.class != ExecClass::Cli || new.class != ExecClass::Cli {
+        return Err(VendorUpdateRefusal::Shell);
+    }
+    match state {
+        ExecProfileState::Approved => {}
+        ExecProfileState::NeedsReapproval(r)
+            if r.iter().all(|x| VENDOR_UPDATE_REASONS.contains(x)) => {}
+        _ => return Err(VendorUpdateRefusal::State),
+    }
+    if old.entry_files.len() != new.entry_files.len() {
+        return Err(VendorUpdateRefusal::Content);
+    }
+    // `new` with the old identity values must be `old` exactly.
+    let mut same = new.clone();
+    same.canonical_path.clone_from(&old.canonical_path);
+    same.file_sha256 = old.file_sha256;
+    same.file_size = old.file_size;
+    same.file_id = old.file_id;
+    for (s, o) in same.entry_files.iter_mut().zip(&old.entry_files) {
+        s.path.clone_from(&o.path);
+        s.sha256 = o.sha256;
+    }
+    if same != *old {
+        return Err(VendorUpdateRefusal::Content);
+    }
+    // A drive, `/` or `C:\Users` alone is no home folder (an odd `USERPROFILE`/`HOME`).
+    if home_depth(home) < 2 {
+        return Err(VendorUpdateRefusal::Home);
+    }
+    let home = path_parts(home);
+    same_install(&old.canonical_path, &new.canonical_path, &home)?;
+    for (o, n) in old.entry_files.iter().zip(&new.entry_files) {
+        same_install(&o.path, &n.path, &home)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
 // Registry
 
 /// Registered execution profiles of one Bridge. PC-side mutation only (see module docs).
@@ -3675,5 +3857,280 @@ pub(crate) mod tests {
         assert!(check_env_name("AGETTALK_STORE_KEY").is_err());
         assert!(check_env_name("Agettalk_x").is_err());
         assert!(check_env_name("AGETTALKX").is_ok());
+    }
+
+    // --------------------------------------------------------------- SEC-PROF-11 vendor update
+
+    const HOME: &str = r"\\?\C:\Users\me";
+    const RELEASES: &str = r"\\?\C:\Users\me\.codex\packages\standalone\releases";
+
+    /// Codex's standalone install: the requested path in `Programs`, resolved into a release.
+    fn codex(release: &str) -> ExecProfileSpec {
+        ExecProfileSpec {
+            name: "Codex".into(),
+            requested_path: r"C:\Users\me\AppData\Local\Programs\OpenAI\Codex\bin\codex.exe"
+                .into(),
+            canonical_path: format!(r"{RELEASES}\{release}\bin\codex.exe"),
+            ..win_spec()
+        }
+    }
+
+    /// What the updater left: another release, another file.
+    fn updated(release: &str) -> ExecProfileSpec {
+        ExecProfileSpec {
+            file_sha256: H2,
+            file_size: 4321,
+            file_id: FileId::Windows {
+                volume_serial: 7,
+                file_id: [4; 16],
+            },
+            ..codex(release)
+        }
+    }
+
+    const OLD: &str = "0.153.4-x86_64-pc-windows-msvc";
+    const NEW: &str = "0.175.0-x86_64-pc-windows-msvc";
+
+    fn needs(r: &[ReapprovalReason]) -> ExecProfileState {
+        ExecProfileState::NeedsReapproval(r.to_vec())
+    }
+
+    #[test]
+    fn sec_prof_11_vendor_update_is_accepted() {
+        let old = codex(OLD);
+        // A new release folder next to the old one, from `approved` or from a mark.
+        for state in [
+            ExecProfileState::Approved,
+            needs(&[ReapprovalReason::CanonicalPathChanged]),
+            needs(&VENDOR_UPDATE_REASONS),
+        ] {
+            assert_eq!(
+                vendor_update_check(&old, &state, &updated(NEW), HOME),
+                Ok(()),
+                "{state:?}"
+            );
+        }
+        // In place: the same path, another file.
+        let in_place = ExecProfileSpec {
+            canonical_path: old.canonical_path.clone(),
+            ..updated(OLD)
+        };
+        let state = needs(&[ReapprovalReason::FileHashMismatch]);
+        assert_eq!(vendor_update_check(&old, &state, &in_place, HOME), Ok(()));
+        // In the same folder under another name (same extension), e.g. Claude's `versions\x`.
+        let claude = ExecProfileSpec {
+            canonical_path: r"\\?\C:\Users\me\.local\share\claude\versions\2.1.341.exe".into(),
+            ..win_spec()
+        };
+        let next = ExecProfileSpec {
+            canonical_path: r"\\?\C:\Users\me\.local\share\claude\versions\2.1.400.exe".into(),
+            file_sha256: H2,
+            ..claude.clone()
+        };
+        assert_eq!(
+            vendor_update_check(&claude, &ExecProfileState::Approved, &next, HOME),
+            Ok(())
+        );
+        // Unix form; an entry file updated in place.
+        let node = ExecProfileSpec {
+            canonical_path: "/home/me/.nvm/versions/node/v20.1.0/bin/node".into(),
+            entry_files: vec![EntryFile {
+                path: "/home/me/.npm/codex/cli.js".into(),
+                sha256: H2,
+            }],
+            args: vec!["/home/me/.npm/codex/cli.js".into()],
+            ..unix_node_spec()
+        };
+        let node_next = ExecProfileSpec {
+            canonical_path: "/home/me/.nvm/versions/node/v22.0.0/bin/node".into(),
+            entry_files: vec![EntryFile {
+                path: "/home/me/.npm/codex/cli.js".into(),
+                sha256: H1,
+            }],
+            ..node.clone()
+        };
+        let state = needs(&[
+            ReapprovalReason::CanonicalPathChanged,
+            ReapprovalReason::EntryFileHashMismatch,
+        ]);
+        assert_eq!(
+            vendor_update_check(&node, &state, &node_next, "/home/me"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn sec_prof_11_anything_else_is_refused() {
+        use VendorUpdateRefusal as R;
+        let old = codex(OLD);
+        let ok_state = needs(&[ReapprovalReason::CanonicalPathChanged]);
+        let check = |new: &ExecProfileSpec| vendor_update_check(&old, &ok_state, new, HOME);
+        let moved = |canonical: &str| ExecProfileSpec {
+            canonical_path: canonical.to_owned(),
+            ..updated(NEW)
+        };
+        // Another root, outside the home folder, another drive, a link to elsewhere.
+        for (path, why) in [
+            (
+                r"\\?\C:\Users\me\.codex\packages\other\releases\0.175.0\bin\codex.exe",
+                R::Moved,
+            ),
+            (r"\\?\C:\Users\me\Downloads\x\0.175.0\bin\codex.exe", R::Moved),
+            (
+                r"\\?\C:\Users\other\.codex\packages\standalone\releases\0.175.0\bin\codex.exe",
+                R::OutsideHome,
+            ),
+            (
+                r"\\?\D:\Users\me\.codex\packages\standalone\releases\0.175.0\bin\codex.exe",
+                R::OutsideHome,
+            ),
+            (r"\\?\C:\Windows\System32\cmd.exe", R::OutsideHome),
+            // Another file name in the release (`bin\evil.exe`): two components differ.
+            (&format!(r"{RELEASES}\{NEW}\bin\evil.exe"), R::Moved),
+            // Not a version folder.
+            (&format!(r"{RELEASES}\latest-evil\bin\codex.exe"), R::Moved),
+            // One level deeper or higher.
+            (&format!(r"{RELEASES}\{NEW}\bin\x\codex.exe"), R::Moved),
+            (&format!(r"{RELEASES}\{NEW}\codex.exe"), R::Moved),
+            // In the same folder, another extension.
+            (&format!(r"{RELEASES}\{OLD}\bin\codex.cmd"), R::Moved),
+            (&format!(r"{RELEASES}\{NEW}\..\{OLD}\bin\codex.exe"), R::OutsideHome),
+        ] {
+            assert_eq!(check(&moved(path)), Err(why), "{path}");
+        }
+        // The requested path, an argument, a folder: not an update.
+        for new in [
+            with(&updated(NEW), |s| s.requested_path = r"C:\Users\me\codex.exe".into()),
+            with(&updated(NEW), |s| s.args.push("--yolo".into())),
+            with(&updated(NEW), |s| s.cwd_choices.push(r"D:\work\d".into())),
+            with(&updated(NEW), |s| s.env_pass.push("OPENAI_API_KEY".into())),
+            with(&updated(NEW), |s| {
+                s.entry_files.push(EntryFile {
+                    path: r"\\?\C:\Users\me\x.js".into(),
+                    sha256: H1,
+                })
+            }),
+        ] {
+            assert_eq!(check(&new), Err(R::Content));
+        }
+        // A shell, before or after.
+        let shell = with(&old, |s| s.class = ExecClass::Shell);
+        assert_eq!(
+            vendor_update_check(&shell, &ok_state, &updated(NEW), HOME),
+            Err(R::Shell)
+        );
+        assert_eq!(
+            check(&with(&updated(NEW), |s| s.class = ExecClass::Shell)),
+            Err(R::Shell)
+        );
+        // A reason an update does not explain, or a disabled profile.
+        for state in [
+            needs(&[ReapprovalReason::SetIdBit]),
+            needs(&[
+                ReapprovalReason::CanonicalPathChanged,
+                ReapprovalReason::StoredDigestMismatch,
+            ]),
+            ExecProfileState::Disabled,
+        ] {
+            assert_eq!(
+                vendor_update_check(&old, &state, &updated(NEW), HOME),
+                Err(R::State),
+                "{state:?}"
+            );
+        }
+        // A home folder that is not above the files, or none.
+        for home in [r"\\?\C:\Users\other", "", r"\\?\C:\Users\me\.codex\packages\standalone\releases"] {
+            assert!(vendor_update_check(&old, &ok_state, &updated(NEW), home).is_err(), "{home}");
+        }
+        // An entry file moved to another root.
+        let node = ExecProfileSpec {
+            canonical_path: "/home/me/bin/node".into(),
+            entry_files: vec![EntryFile {
+                path: "/home/me/.npm/codex/cli.js".into(),
+                sha256: H2,
+            }],
+            args: vec![],
+            ..unix_node_spec()
+        };
+        let elsewhere = with(&node, |s| s.entry_files[0].path = "/tmp/codex/cli.js".into());
+        assert_eq!(
+            vendor_update_check(&node, &ExecProfileState::Approved, &elsewhere, "/home/me"),
+            Err(R::OutsideHome)
+        );
+    }
+
+    /// Claude's Unix layout: `~/.local/share/claude/versions/<version>`, a file without an
+    /// extension whose name is the version (`341` is no extension).
+    #[test]
+    fn sec_prof_11_unix_version_files_without_an_extension() {
+        use VendorUpdateRefusal as R;
+        let at = |name: &str| ExecProfileSpec {
+            requested_path: "/home/me/.local/bin/claude".into(),
+            canonical_path: format!("/home/me/.local/share/claude/versions/{name}"),
+            entry_files: vec![],
+            args: vec![],
+            ..unix_node_spec()
+        };
+        let next = |name: &str| ExecProfileSpec {
+            file_sha256: H2,
+            file_size: 1234,
+            file_id: FileId::Unix { dev: 1, ino: 3 },
+            ..at(name)
+        };
+        let approved = ExecProfileState::Approved;
+        let check = |old: &str, new: &str| {
+            vendor_update_check(&at(old), &approved, &next(new), "/home/me")
+        };
+        assert_eq!(check("2.1.341", "2.1.400"), Ok(()));
+        // A real extension: the same one (any case) or refused; none and one differ.
+        assert_eq!(check("2.1.341.exe", "2.1.400.EXE"), Ok(()));
+        assert_eq!(check("2.1.341", "2.1.400.sh"), Err(R::Moved));
+        assert_eq!(check("2.1.341.exe", "2.1.400"), Err(R::Moved));
+        assert_eq!(extension("2.1.341"), "");
+        assert_eq!(extension("codex.EXE"), "exe");
+        assert_eq!(extension("node"), "");
+    }
+
+    /// A home folder too short to be one turns the rule off; `AppData\LocalLow` never passes.
+    #[test]
+    fn sec_prof_11_short_home_and_local_low_are_refused() {
+        use VendorUpdateRefusal as R;
+        let old = codex(OLD);
+        let ok_state = needs(&[ReapprovalReason::CanonicalPathChanged]);
+        for home in [r"\\?\C:\", r"\\?\C:\Users", r"C:\", "/", "/home", r"\\server\share\me"] {
+            assert_eq!(
+                vendor_update_check(&old, &ok_state, &updated(NEW), home),
+                Err(R::Home),
+                "{home}"
+            );
+        }
+        for home in [
+            HOME,
+            r"C:\Users\me",
+            "/home/me",
+            r"\\?\UNC\server\share\Users\me",
+            r"\\server\share\Users\me",
+        ] {
+            assert_eq!(home_depth(home), 2, "{home}");
+        }
+        let low = |release: &str| ExecProfileSpec {
+            canonical_path: format!(
+                r"\\?\C:\Users\me\appdata\LOCALLOW\vendor\releases\{release}\bin\codex.exe"
+            ),
+            ..updated(release)
+        };
+        let old_low = ExecProfileSpec {
+            canonical_path: low(OLD).canonical_path,
+            ..codex(OLD)
+        };
+        assert_eq!(
+            vendor_update_check(&old_low, &ok_state, &low(NEW), HOME),
+            Err(R::LowIntegrity)
+        );
+        // Into it from a trusted place: refused too (moved as well, but never trusted).
+        assert_eq!(
+            vendor_update_check(&old, &ok_state, &low(NEW), HOME),
+            Err(R::LowIntegrity)
+        );
     }
 }

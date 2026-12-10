@@ -16,8 +16,11 @@
 //! - **No token value in any config, preview or guide.** [`ServerEntry`] has no token field; the
 //!   config refers to an environment variable ([`AuthMode::EnvRef`]). A CLI without env-reference
 //!   support gets [`AuthMode::StaticReadOnly`], which is manual only ([`RegError::ManualOnly`]).
-//! - **Writes need an owner-verified version** ([`is_auto_apply_allowed`], SEC-REG-01). The
-//!   feature switch `cli_reg.auto_apply` is the caller's check.
+//! - **Writes need a config form Bridge knows for the version** ([`is_auto_apply_allowed`],
+//!   SEC-REG-01, owner decision 2026-12-10): a version the owner did not verify is allowed (the
+//!   PC shows a warning, [`is_owner_verified`]); an unknown version is taken to use the current
+//!   form of its CLI; a known version below every [`COMPAT`] row is manual only. The feature
+//!   switch `cli_reg.auto_apply`, the preview, CAS and the typed word are the caller's checks.
 //! - **CAS** (SEC-REG-02): `apply_bytes` takes the hash the preview was made from.
 //! - **Idempotent** (SEC-REG-04): applying the same entry twice yields the same bytes.
 //! - **Owned-only removal** (SEC-REG-05): only an entry whose fingerprint we wrote.
@@ -425,8 +428,10 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
+    /// The config can refer to the token's variable: a [`COMPAT`] row's form, matched or (for an
+    /// unknown version) assumed, see [`capabilities_for`].
     pub fn supports_env_ref(&self) -> bool {
-        self.known && self.http && self.env_ref != EnvRefStyle::None
+        self.http && self.env_ref != EnvRefStyle::None
     }
 
     fn unknown(format: ConfigFormat) -> Self {
@@ -452,9 +457,9 @@ pub struct CompatRow {
 /// Compatibility table.
 ///
 /// **Filled from documentation, NOT verified against real CLIs; owner marks versions verified on
-/// the PC** (`cli_verified_version`). Every row is `verified: false`; the version bounds are
-/// conservative guesses from public docs and decide only which config form is offered. Whether
-/// Bridge may write is decided by [`is_auto_apply_allowed`] alone.
+/// the PC** (`cli_verified_version`, shown, no longer required). Every row is `verified: false`;
+/// the version bounds are conservative guesses from public docs and decide which config form is
+/// offered. Whether Bridge may write is decided by [`is_auto_apply_allowed`] alone.
 pub static COMPAT: [CompatRow; 3] = [
     // Claude Code: `~/.claude.json` `mcpServers.<name>` with `"type": "http"`, `url`, and
     // `headers` whose values expand `${VAR}`.
@@ -519,12 +524,31 @@ pub(crate) fn config_format(adapter: AdapterId) -> ConfigFormat {
     }
 }
 
-/// Capabilities for a detected version; unknown versions get manual-only capabilities.
+/// The adapter's current config form: its open-ended [`COMPAT`] row (no upper bound).
+fn current_row(adapter: AdapterId) -> Option<&'static CompatRow> {
+    COMPAT
+        .iter()
+        .filter(|r| r.adapter == adapter && r.below.is_none())
+        .max_by(|a, b| a.min.cmp(&b.min))
+}
+
+/// Capabilities for a detected version. A known version gets its [`COMPAT`] row (none: manual
+/// only). An **unknown** version (no static source, e.g. a vendor's standalone executable without
+/// a version resource) is taken to use the adapter's current form, with `known: false`; the owner
+/// still reviews the preview and types the word before anything is written (owner decision
+/// 2026-12-10).
 pub fn capabilities_for(adapter: AdapterId, detected: &DetectedVersion) -> Capabilities {
-    detected
-        .version()
-        .and_then(|v| compat_row(adapter, v))
-        .map_or_else(|| Capabilities::unknown(config_format(adapter)), |r| r.caps)
+    match detected.version() {
+        Some(v) => compat_row(adapter, v)
+            .map_or_else(|| Capabilities::unknown(config_format(adapter)), |r| r.caps),
+        None => current_row(adapter).map_or_else(
+            || Capabilities::unknown(config_format(adapter)),
+            |r| Capabilities {
+                known: false,
+                ..r.caps
+            },
+        ),
+    }
 }
 
 /// A version the owner marked verified on the PC after the real checklist.
@@ -534,21 +558,26 @@ pub struct VerifiedVersion {
     pub version: Version,
 }
 
-/// True only when the version is known, has a [`COMPAT`] row, and the owner's list holds exactly
-/// that adapter and version (SEC-REG-01). The build/runtime switch `cli_reg.auto_apply` is the
-/// caller's check.
-pub fn is_auto_apply_allowed(
+/// Whether Bridge may write the config for this version (SEC-REG-01, owner decision
+/// 2026-12-10): the config can refer to the token's variable ([`capabilities_for`]). The owner's
+/// verified list is **not** required any more ([`is_owner_verified`] is shown as a warning);
+/// the build/runtime switch `cli_reg.auto_apply`, the preview, CAS and the typed word are the
+/// caller's checks.
+pub fn is_auto_apply_allowed(adapter: AdapterId, detected: &DetectedVersion) -> bool {
+    capabilities_for(adapter, detected).supports_env_ref()
+}
+
+/// The owner's list holds exactly this adapter and (known) version.
+pub fn is_owner_verified(
     adapter: AdapterId,
     detected: &DetectedVersion,
     owner_verified: &[VerifiedVersion],
 ) -> bool {
-    let Some(v) = detected.version() else {
-        return false;
-    };
-    compat_row(adapter, v).is_some()
-        && owner_verified
+    detected.version().is_some_and(|v| {
+        owner_verified
             .iter()
             .any(|o| o.adapter == adapter && o.version == *v)
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1103,7 +1132,19 @@ mod tests {
         for row in &COMPAT {
             assert!(!row.caps.verified, "COMPAT rows are documentation-only");
         }
-        let caps = capabilities_for(AdapterId::Claude, &DetectedVersion::Unknown);
+        // An unknown version: the current form, not marked known.
+        for id in AdapterId::ALL {
+            let caps = capabilities_for(id, &DetectedVersion::Unknown);
+            assert!(!caps.known && caps.supports_env_ref(), "{id:?}");
+            assert!(matches!(
+                choose_auth(&caps, DEFAULT_TOKEN_VAR),
+                AuthMode::EnvRef { .. }
+            ));
+        }
+        let codex = capabilities_for(AdapterId::Codex, &DetectedVersion::Unknown);
+        assert_eq!(codex.env_ref, EnvRefStyle::BearerTokenEnvVar);
+        // A known version below every row: manual only.
+        let caps = capabilities_for(AdapterId::Claude, &known("0.2.9"));
         assert!(!caps.known && !caps.supports_env_ref());
         assert_eq!(
             choose_auth(&caps, DEFAULT_TOKEN_VAR),
@@ -1117,52 +1158,40 @@ mod tests {
         ));
     }
 
+    /// SEC-REG-01 (owner decision 2026-12-10): an unverified version may be written (with a
+    /// warning); a known version outside every COMPAT row may not.
     #[test]
-    fn sec_reg_01_unverified_version_zero_writes() {
+    fn sec_reg_01_unverified_version_allowed_with_warning() {
         let owner = vec![VerifiedVersion {
             adapter: AdapterId::Claude,
             version: v("1.0.50"),
         }];
-        assert!(is_auto_apply_allowed(
-            AdapterId::Claude,
-            &known("1.0.50"),
-            &owner
-        ));
-        assert!(!is_auto_apply_allowed(
-            AdapterId::Claude,
-            &known("1.0.51"),
-            &owner
-        ));
-        assert!(!is_auto_apply_allowed(
-            AdapterId::Claude,
-            &known("1.0.50-rc.1"),
-            &owner
-        ));
-        assert!(!is_auto_apply_allowed(
-            AdapterId::Gemini,
-            &known("1.0.50"),
-            &owner
-        ));
-        assert!(!is_auto_apply_allowed(
+        assert!(is_auto_apply_allowed(AdapterId::Claude, &known("1.0.50")));
+        assert!(is_owner_verified(AdapterId::Claude, &known("1.0.50"), &owner));
+        // Not on the owner's list: allowed, not verified.
+        for (id, ver) in [
+            (AdapterId::Claude, "2.1.341"),
+            (AdapterId::Codex, "0.175.0"),
+            (AdapterId::Gemini, "1.0.50"),
+        ] {
+            assert!(is_auto_apply_allowed(id, &known(ver)), "{id:?} {ver}");
+            assert!(!is_owner_verified(id, &known(ver), &owner), "{id:?} {ver}");
+        }
+        // Unknown: allowed (the current form), never verified.
+        assert!(is_auto_apply_allowed(AdapterId::Codex, &DetectedVersion::Unknown));
+        assert!(!is_owner_verified(
             AdapterId::Claude,
             &DetectedVersion::Unknown,
             &owner
         ));
-        assert!(!is_auto_apply_allowed(
-            AdapterId::Claude,
-            &known("1.0.50"),
-            &[]
-        ));
-        // Owner-verified but outside every COMPAT row: still no.
+        // Known but below every COMPAT row: no, even if the owner listed it.
         let odd = vec![VerifiedVersion {
             adapter: AdapterId::Codex,
             version: v("0.1.0"),
         }];
-        assert!(!is_auto_apply_allowed(
-            AdapterId::Codex,
-            &known("0.1.0"),
-            &odd
-        ));
+        assert!(!is_auto_apply_allowed(AdapterId::Codex, &known("0.1.0")));
+        assert!(is_owner_verified(AdapterId::Codex, &known("0.1.0"), &odd));
+        assert!(!is_auto_apply_allowed(AdapterId::Claude, &known("1.0.0-rc.1")));
     }
 
     #[test]
