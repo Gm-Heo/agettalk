@@ -211,6 +211,30 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  testWidgets('a detected menu of a lane (folder trust) shows its choices', (t) async {
+    phone(t);
+    final h = TalkUi();
+    await h.online(t);
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
+    await flush(t);
+    await h.ev(t, 'room.state', laneState(), seq: 1);
+    await h.ev(t, 'interaction.detected', {
+      ...laneDetected(),
+      'kind': 'menu',
+      'title': 'Security guide',
+      'rawExcerpt': 'Security guide\n❯ No, exit\n  Yes, I trust this folder',
+      'options': [
+        {'id': '1', 'label': 'No, exit'},
+        {'id': '2', 'label': 'Yes, I trust this folder'},
+      ],
+      'signOptions': ['1', '2'],
+    }, seq: 2);
+    expect(find.text(talkDetectedUnconfirmed), findsOneWidget);
+    expect(find.textContaining('No, exit'), findsWidgets);
+    expect(find.textContaining('Yes, I trust this folder'), findsWidgets);
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('opening with no local chat loads the latest history page; button hides at the start', (t) async {
     phone(t);
     final h = TalkUi();

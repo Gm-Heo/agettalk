@@ -51,11 +51,18 @@ pub const CONFIRM_MAX: Duration = Duration::from_secs(1);
 ///   as the end of the screen with the cursor at or below its selected row
 ///   (`bridge_pty::detect`).
 ///
+/// * `menu` without numbers (a cursor menu): the item the cursor stands on is Enter alone; any
+///   other is the arrow key towards it as many times as items lie between (in the child's
+///   cursor key mode now), then Enter. The arrows and the Enter are written in two steps: the
+///   Enter only after [`selector_on`] (the screen shows the cursor on that item, the items
+///   unchanged; else no Enter: `unconfirmed`).
+///
 /// A shell room has no candidates at all (the actor does not look for them there).
 pub fn answer_bytes(
     c: &Candidate,
     rows: &[String],
     cursor: (u16, u16),
+    application_cursor: bool,
 ) -> Vec<(String, String, Vec<u8>)> {
     let opt = |id: &str, bytes: &[u8]| {
         c.options
@@ -89,16 +96,101 @@ pub fn answer_bytes(
             .filter(|o| o.id.len() == 1 && matches!(o.id.as_bytes()[0], b'1'..=b'8'))
             .map(|o| (o.id.clone(), o.label.clone(), o.id.as_bytes().to_vec()))
             .collect(),
+        InteractionKind::CursorMenu { selected } => {
+            let (up, down): (&[u8], &[u8]) = if application_cursor {
+                (b"\x1bOA", b"\x1bOB")
+            } else {
+                (b"\x1b[A", b"\x1b[B")
+            };
+            c.options
+                .iter()
+                .enumerate()
+                .map(|(k, o)| {
+                    let (key, n) = if k >= selected {
+                        (down, k - selected)
+                    } else {
+                        (up, selected - k)
+                    };
+                    let mut bytes = key.repeat(n);
+                    bytes.push(b'\r');
+                    (o.id.clone(), o.label.clone(), bytes)
+                })
+                .collect()
+        }
     }
 }
 
-/// The letter of a two-step yes/no answer (`y\r`, `n\r`): written first, its Enter only after
-/// [`echo_shown`]. `None`: the answer is written in one step (Enter alone, a menu number).
-pub(super) fn two_step(bytes: &[u8]) -> Option<u8> {
-    match bytes {
-        [letter, b'\r'] if letter.is_ascii_alphabetic() => Some(*letter),
-        _ => None,
+/// The first step of a two-step answer; its Enter follows only once the screen shows it took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TwoStep {
+    /// A yes/no answer's letter (`y\r`, `n\r`): the Enter only after [`echo_shown`].
+    Letter(u8),
+    /// A cursor menu's arrows: `count` times up or down, then the Enter only after
+    /// [`selector_on`].
+    Arrows { up: bool, count: usize },
+}
+
+/// How `bytes` (an answer's) are written in two steps. `None`: in one step (Enter alone, a menu
+/// number).
+pub(super) fn two_step(bytes: &[u8]) -> Option<TwoStep> {
+    if let [letter, b'\r'] = bytes
+        && letter.is_ascii_alphabetic()
+    {
+        return Some(TwoStep::Letter(*letter));
     }
+    let keys = bytes.strip_suffix(b"\r")?;
+    if keys.is_empty() || keys.len() % 3 != 0 {
+        return None;
+    }
+    let first: [u8; 3] = keys[..3].try_into().ok()?;
+    let up = match first {
+        [0x1b, b'[' | b'O', b'A'] => true,
+        [0x1b, b'[' | b'O', b'B'] => false,
+        _ => return None,
+    };
+    keys.chunks(3)
+        .all(|k| k == first)
+        .then_some(TwoStep::Arrows {
+            up,
+            count: keys.len() / 3,
+        })
+}
+
+/// Whether the screen, after the arrows of a cursor menu answer were written, shows the menu of
+/// `before` (the question's region as it was, its rows trimmed) with the same items and the
+/// selection cursor on item `target` now, in the same region (`region`, rows of `rows_now`).
+/// Anything else (no menu, other items, the cursor elsewhere, the menu gone) is no Enter.
+pub fn selector_on(
+    before: &[String],
+    region: (u16, u16),
+    target: usize,
+    rows_now: &[String],
+) -> bool {
+    let (a, b) = (usize::from(region.0), usize::from(region.1));
+    let Some(now) = rows_now.get(a..=b) else {
+        return false;
+    };
+    match (
+        bridge_pty::detect::cursor_menu(before),
+        bridge_pty::detect::cursor_menu(now),
+    ) {
+        (Some((top0, _, was)), Some((top1, sel, items))) => {
+            top0 == top1 && was == items && sel == target
+        }
+        _ => false,
+    }
+}
+
+/// The item a cursor menu answer's arrows lead to from the menu shown in `before` (the
+/// question's region): `None` when there is no such menu there or the arrows lead out of it.
+pub(super) fn arrow_target(before: &[String], up: bool, count: usize) -> Option<usize> {
+    let (_, sel, items) = bridge_pty::detect::cursor_menu(before)?;
+    let t = if up {
+        sel.checked_sub(count)?
+    } else {
+        sel.checked_add(count)?
+    };
+    (t < items.len()).then_some(t)
 }
 
 /// Whether the screen, after the letter of a yes/no answer was written, shows a line read up to
@@ -488,7 +580,7 @@ mod tests {
         let blank = |_: usize| false;
         let map = |r: &[String], cur: (u16, u16)| {
             let c = detect(r, cur, &blank).expect("a candidate");
-            answer_bytes(&c, r, cur)
+            answer_bytes(&c, r, cur, false)
                 .into_iter()
                 .map(|(id, _, b)| (id, b))
                 .collect::<Vec<_>>()
@@ -525,9 +617,13 @@ mod tests {
         let mut r: Vec<String> = vec!["덮어쓸까요? [y/N] ".into()];
         r.resize(4, String::new());
         let c = detect(&r, (0, 18), &blank).expect("a candidate");
-        assert_eq!(answer_bytes(&c, &r, (0, 18)).len(), 2, "after it, in cells");
+        assert_eq!(
+            answer_bytes(&c, &r, (0, 18), false).len(),
+            2,
+            "after it, in cells"
+        );
         // Inside the question in cells, though past it in characters (12 characters).
-        assert!(answer_bytes(&c, &r, (0, 13)).is_empty());
+        assert!(answer_bytes(&c, &r, (0, 13), false).is_empty());
         let mut r: Vec<String> = ["Pick", "❯ 1. Yes", "  2. No", "picked 1", "$ "]
             .map(String::from)
             .to_vec();
@@ -575,10 +671,106 @@ mod tests {
         assert!(echo_shown(&before, (0, 0), (0, 18), b'y', &now, (0, 19)));
         assert!(!echo_shown(&before, (0, 0), (0, 13), b'y', &now, (0, 14)));
         // Two-step bytes: a letter and Enter only.
-        assert_eq!(two_step(b"y\r"), Some(b'y'));
+        assert_eq!(two_step(b"y\r"), Some(TwoStep::Letter(b'y')));
         assert_eq!(two_step(b"\r"), None);
         assert_eq!(two_step(b"1"), None);
         assert_eq!(two_step(b"yes\r"), None);
+    }
+
+    /// A cursor menu (no numbers): the selected item is Enter alone, another one the arrows
+    /// towards it (in the cursor key mode) and Enter, written in two steps; the Enter only once
+    /// the menu shows its cursor on the chosen item with the same items.
+    #[test]
+    fn a_cursor_menu_is_answered_with_arrows_then_a_checked_enter() {
+        use bridge_pty::detect::detect;
+        let blank = |_: usize| false;
+        let screen = |lines: &[&str]| -> Vec<String> {
+            let mut v: Vec<String> = lines.iter().map(|s| (*s).to_owned()).collect();
+            v.resize(10, String::new());
+            v
+        };
+        let r = screen(&[
+            " Security guide",
+            "",
+            " ❯ No, exit",
+            "   Yes, I trust this folder",
+            "",
+            " Enter to confirm · Esc to cancel",
+        ]);
+        let c = detect(&r, (6, 0), &blank).expect("a candidate");
+        let map = |app: bool| {
+            answer_bytes(&c, &r, (6, 0), app)
+                .into_iter()
+                .map(|(id, _, b)| (id, b))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            map(false),
+            [
+                ("1".to_string(), b"\r".to_vec()),
+                ("2".to_string(), b"\x1b[B\r".to_vec())
+            ]
+        );
+        assert_eq!(map(true)[1].1, b"\x1bOB\r".to_vec());
+        // Up from the third of three, twice.
+        let r3 = screen(&["Pick", "  a", "  b", "› c"]);
+        let c3 = detect(&r3, (4, 0), &blank).expect("a candidate");
+        let b = answer_bytes(&c3, &r3, (4, 0), false);
+        assert_eq!(b[0].2, b"\x1b[A\x1b[A\r".to_vec());
+        assert_eq!(
+            two_step(&b[0].2),
+            Some(TwoStep::Arrows { up: true, count: 2 })
+        );
+        assert_eq!(
+            two_step(b"\x1bOB\r"),
+            Some(TwoStep::Arrows {
+                up: false,
+                count: 1
+            })
+        );
+        // Mixed or other keys, or no Enter: one step (never written by the server anyway).
+        assert_eq!(two_step(b"\x1b[A\x1b[B\r"), None);
+        assert_eq!(two_step(b"\x1b[C\r"), None);
+        assert_eq!(two_step(b"\x1b[B"), None);
+        // Where the arrows lead, from the region as it was.
+        let region = (0u16, 5u16);
+        let before = region_texts(&r, region);
+        assert_eq!(arrow_target(&before, false, 1), Some(1));
+        assert_eq!(arrow_target(&before, false, 2), None);
+        assert_eq!(arrow_target(&before, true, 1), None);
+        // The cursor moved to the chosen item: Enter. Not moved, other items, gone: none.
+        let moved = screen(&[
+            " Security guide",
+            "",
+            "   No, exit",
+            " ❯ Yes, I trust this folder",
+            "",
+            " Enter to confirm · Esc to cancel",
+        ]);
+        assert!(selector_on(&before, region, 1, &moved));
+        assert!(!selector_on(&before, region, 1, &r));
+        let other = screen(&[
+            " Security guide",
+            "",
+            "   No, exit",
+            " ❯ Yes, delete everything",
+            "",
+            " Enter to confirm · Esc to cancel",
+        ]);
+        assert!(!selector_on(&before, region, 1, &other));
+        assert!(!selector_on(
+            &before,
+            region,
+            1,
+            &screen(&["Welcome", "> "])
+        ));
+    }
+
+    fn region_texts(rows: &[String], r: (u16, u16)) -> Vec<String> {
+        rows[usize::from(r.0)..=usize::from(r.1)]
+            .iter()
+            .map(|t| t.trim_end().to_owned())
+            .collect()
     }
 
     #[test]

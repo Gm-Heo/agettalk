@@ -401,12 +401,14 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                       TalkSystemLine(
                         key: ValueKey('talk-ready-${talkLaneTag(a)}'),
                         text: '${talkLaneName(a)}: $talkAwaitingReady',
-                        action: TextButton(
+                        // 글자 버튼은 안내 문장의 일부처럼 보였다: 눈에 띄는 채운 버튼으로.
+                        action: FilledButton.icon(
                           key: ValueKey('talk-ready-confirm-${talkLaneTag(a)}'),
                           onPressed: talk.online && !_appLocked
                               ? () => _guard(() => ai.confirmReady(lane))
                               : null,
-                          child: const Text('시작 확인'),
+                          icon: const Icon(Icons.play_arrow, size: 18),
+                          label: const Text('시작 확인'),
                         ),
                       ),
                     for (final a in typing.reversed) TalkTypingRow(participant: a, talk: talk),
@@ -678,7 +680,9 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                 ? null
                 : talk.laneTargets(routing.targets, routing.project);
             final canSend = lockReason == null && rustTrim(v.text).isNotEmpty;
-            return Column(
+            // 입력 묶음(@ 제안·보내기 포함)은 "입력창 안": 바깥을 누를 때만 키보드가 내려간다.
+            return TextFieldTapRegion(
+              child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -725,6 +729,7 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                         key: const ValueKey('talk-input'),
                         controller: _input,
                         focusNode: _focus,
+                        onTapOutside: (_) => _focus.unfocus(),
                         minLines: 1,
                         maxLines: 5,
                         keyboardType: TextInputType.multiline,
@@ -760,6 +765,7 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                   ],
                 ),
               ],
+              ),
             );
           },
         ),

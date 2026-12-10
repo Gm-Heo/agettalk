@@ -10,8 +10,12 @@
 //!   exactly one selection cursor (`❯`, `>`), only while it is what the screen ends with (after
 //!   its last item at most [`MENU_TAIL_ROWS`] rows, blank or key hints) and the cursor stands on
 //!   the selected item's row or below it, at most one row past the last non-blank one (S9
-//!   review: a menu left in earlier output is not a menu). Looked for in the bottom
-//!   [`REGION_ROWS`] rows up to the last non-blank one.
+//!   review: a menu left in earlier output is not a menu); (3b) the same without numbers (a
+//!   cursor menu, [`cursor_menu`]: 2 to 8 consecutive items, the selected one `❯ label`, the
+//!   others indented so their labels start in its label's column), under the same end-of-screen
+//!   rule, with the cursor below the selected row or on it left of its label (an input line's
+//!   cursor stands in its text). Looked for in the bottom [`REGION_ROWS`] rows up to the last
+//!   non-blank one.
 //!
 //! What this finds is a **candidate** (`verificationLevel = detected`): it never makes input
 //! bytes, never changes what the output shows (a false positive stays ordinary output), and the
@@ -52,6 +56,12 @@ pub enum InteractionKind {
     YesNo,
     PressEnter,
     Menu,
+    /// A menu without numbers, moved through with the arrow keys; `selected` is the index of the
+    /// item the selection cursor stands on. On the wire it is a `menu` too (options `1`, `2`, ..
+    /// by position).
+    CursorMenu {
+        selected: usize,
+    },
 }
 
 impl InteractionKind {
@@ -59,7 +69,7 @@ impl InteractionKind {
         match self {
             InteractionKind::YesNo => "yes_no",
             InteractionKind::PressEnter => "press_enter",
-            InteractionKind::Menu => "menu",
+            InteractionKind::Menu | InteractionKind::CursorMenu { .. } => "menu",
         }
     }
 }
@@ -213,6 +223,68 @@ fn menu_item(line: &str) -> Option<(bool, u32, String)> {
     Some((selected, number, label.chars().take(MAX_LABEL).collect()))
 }
 
+/// One row of a cursor menu (items without numbers, moved through with the arrow keys):
+/// `(selected, label column in characters, label)`. The selected row is `[spaces] selector
+/// space(s) label`; any other row is `spaces label` (its label column is where it starts). A row
+/// that is a numbered item ([`menu_item`]) or blank is none.
+fn cursor_item(line: &str) -> Option<(bool, usize, String)> {
+    let t = line.trim_end();
+    if t.trim().is_empty() || menu_item(t).is_some() {
+        return None;
+    }
+    let lead = t.chars().take_while(|c| *c == ' ').count();
+    let rest = &t[lead..];
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+    if SELECTORS.contains(&first) {
+        let after = &rest[first.len_utf8()..];
+        let gap = after.chars().take_while(|c| *c == ' ').count();
+        let label = after[gap..].trim();
+        if gap == 0 || label.is_empty() || label.starts_with(SELECTORS) {
+            return None;
+        }
+        return Some((
+            true,
+            lead + 1 + gap,
+            label.chars().take(MAX_LABEL).collect(),
+        ));
+    }
+    Some((false, lead, rest.trim().chars().take(MAX_LABEL).collect()))
+}
+
+/// A cursor menu in `rows` (all of them, in order): its items are consecutive rows whose labels
+/// start in the same column, exactly one of them with the selection cursor in front, every other
+/// one indented to that column (so a selector row alone, a quoted line, a paragraph are none).
+/// The **last** such block in `rows` is taken. `(first item row, selected index, labels)`, 2 to
+/// [`MAX_MENU_ITEMS`] items.
+pub fn cursor_menu(rows: &[String]) -> Option<(usize, usize, Vec<String>)> {
+    for s in (0..rows.len()).rev() {
+        let Some((true, col, _)) = cursor_item(&rows[s]) else {
+            continue;
+        };
+        // Siblings: not selected, the label at the selected one's column (they are indented
+        // exactly to it: a row that starts further left or right ends the block).
+        let sibling = |i: usize| matches!(cursor_item(&rows[i]), Some((false, c, _)) if c == col);
+        let mut top = s;
+        while top > 0 && sibling(top - 1) {
+            top -= 1;
+        }
+        let mut bottom = s;
+        while bottom + 1 < rows.len() && sibling(bottom + 1) {
+            bottom += 1;
+        }
+        let n = bottom - top + 1;
+        if !(2..=MAX_MENU_ITEMS).contains(&n) {
+            return None;
+        }
+        let labels = (top..=bottom)
+            .filter_map(|i| cursor_item(&rows[i]).map(|(_, _, l)| l))
+            .collect();
+        return Some((top, s - top, labels));
+    }
+    None
+}
+
 /// A short row that names keys of a menu (`Enter to confirm · Esc to exit`, `↑/↓ to navigate`).
 fn key_hint(line: &str) -> bool {
     let t = line.trim();
@@ -316,6 +388,36 @@ pub fn detect(
                 })
                 .collect();
             return Some(candidate(InteractionKind::Menu, title, &keep, options));
+        }
+    }
+    // (3b) A cursor menu (no numbers): only as the end of the screen too, and the cursor below
+    // the selected row or on it left of its label (a line editor's cursor stands in or after
+    // the text: an input line with a hint under it is no menu).
+    if let Some((top, sel, labels)) = cursor_menu(region) {
+        let (top, selected) = (first + top, first + top + sel);
+        let last_item = top + labels.len() - 1;
+        let at_the_end = last - last_item <= MENU_TAIL_ROWS
+            && (last_item + 1..=last).all(|i| rows[i].trim().is_empty() || key_hint(&rows[i]));
+        let label_cells = cursor_item(&rows[selected]).map_or(0, |(_, col, _)| {
+            display_width(&rows[selected].chars().take(col).collect::<String>())
+        });
+        let cursor_in = (cursor_row > selected && cursor_row <= last + 1)
+            || (cursor_row == selected && usize::from(cursor.1) < label_cells);
+        if at_the_end && cursor_in {
+            let title_row = (first..top).rev().find(|&i| !rows[i].trim().is_empty());
+            let title = title_row.map_or("", |i| rows[i].as_str());
+            let mut keep: Vec<usize> = (top..=last_item).collect();
+            keep.extend(title_row);
+            let options = labels
+                .into_iter()
+                .enumerate()
+                .map(|(k, label)| Choice {
+                    id: (k + 1).to_string(),
+                    label,
+                })
+                .collect();
+            let kind = InteractionKind::CursorMenu { selected: sel };
+            return Some(candidate(kind, title, &keep, options));
         }
     }
     // (1) A yes/no question at the end of a row at or just above the cursor.
@@ -618,6 +720,80 @@ mod tests {
         );
         let r = rows(&["Pick", "❯ 1. a", "  2. b", "", "", "", "Esc"], 8);
         assert_eq!(detect(&r, (7, 0), &none), None);
+    }
+
+    /// A menu without numbers (Claude Code's folder trust question): found with the selected
+    /// index, options by position; look-alikes (an input line with a hint under it, a quote, a
+    /// lone selector row, ragged indents, a menu with output after it) are not.
+    #[test]
+    fn cursor_menus_without_numbers() {
+        let trust = [
+            " Quick safety check: Is this a project you created or one you trust?",
+            " Claude Code'll be able to read, edit, and execute files here.",
+            "",
+            " Security guide",
+            "",
+            " ❯ No, exit",
+            "   Yes, I trust this folder",
+            "",
+            " Enter to confirm · Esc to cancel",
+        ];
+        let r = rows(&trust, 24);
+        for cur in [(9, 0), (5, 0), (8, 1)] {
+            let c = detect(&r, cur, &none).unwrap_or_else(|| panic!("{cur:?}"));
+            assert_eq!(c.kind, InteractionKind::CursorMenu { selected: 0 });
+            assert_eq!(c.kind.as_str(), "menu");
+            assert_eq!(c.title, "Security guide");
+            let opts: Vec<_> = c
+                .options
+                .iter()
+                .map(|o| (o.id.as_str(), o.label.as_str()))
+                .collect();
+            assert_eq!(opts, [("1", "No, exit"), ("2", "Yes, I trust this folder")]);
+            assert!(c.excerpt.contains("❯ No, exit"));
+        }
+        // The cursor in the selected row's text (an input line), above it, or far below: none.
+        assert_eq!(detect(&r, (5, 3), &none), None);
+        assert_eq!(detect(&r, (4, 0), &none), None);
+        assert_eq!(detect(&r, (12, 0), &none), None);
+        // The cursor on the second item.
+        let r = rows(&["Pick", "  First", "› Second", "  Third"], 8);
+        let c = detect(&r, (4, 0), &none).unwrap();
+        assert_eq!(c.kind, InteractionKind::CursorMenu { selected: 1 });
+        assert_eq!(c.options.len(), 3);
+        // An input line with a hint under it (cursor in the line): no menu.
+        let r = rows(&["› Ask anything", "  ⏎ send   ⌃J newline"], 4);
+        assert_eq!(detect(&r, (0, 14), &none), None);
+        assert_eq!(detect(&r, (0, 2), &none), None);
+        // A lone selector row, a quote with a paragraph, ragged indents, two selectors.
+        for lines in [
+            &["Pick", "❯ only one"][..],
+            &["> quoted", "plain text"][..],
+            &["Pick", "❯ a", "   b"][..],
+            &["Pick", "❯ a", "❯ b"][..],
+        ] {
+            let r = rows(lines, 6);
+            assert_eq!(
+                detect(&r, (lines.len() as u16, 0), &none),
+                None,
+                "{lines:?}"
+            );
+        }
+        // Output after it (an old menu): none.
+        let r = rows(&["Pick", "❯ a", "  b", "picked a", "$ "], 8);
+        assert_eq!(detect(&r, (4, 2), &none), None);
+        // A numbered menu stays a numbered one.
+        let r = rows(&["Pick", "❯ 1. a", "  2. b"], 4);
+        assert_eq!(
+            detect(&r, (3, 0), &none).map(|c| c.kind),
+            Some(InteractionKind::Menu)
+        );
+        // More than eight items: none.
+        let mut many = vec!["Pick".to_owned(), "❯ i0".to_owned()];
+        many.extend((1..9).map(|k| format!("  i{k}")));
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(detect(&rows(&refs, 16), (10, 0), &none), None);
+        assert_eq!(cursor_menu(&rows(&["❯ a", "  b"], 2)).map(|m| m.1), Some(0));
     }
 
     /// A wide character (Hangul, CJK) takes two cells, as the terminal counts it.

@@ -65,7 +65,8 @@ use super::lease::Lease;
 use super::limits::{AiLimits, PendingRoom, ProcessSlot};
 use super::output::{
     ANSWER_WATCH, Budget, CONFIRM_MAX, CONFIRM_QUIET, CONFIRM_WINDOW, DETECT_SETTLE, GAP_IDS,
-    PromptBudget, Prompts, answer_bytes, echo_shown, region_digest, two_step,
+    PromptBudget, Prompts, TwoStep, answer_bytes, arrow_target, echo_shown, region_digest,
+    selector_on, two_step,
 };
 use super::queue::{InputItem, InputQueue, TaskWrite};
 use super::types::{
@@ -1240,8 +1241,9 @@ enum Target {
     Key,
 }
 
-/// The most bytes an answer maps to (S9: `y\r`, a menu number, Enter).
-const MAX_ANSWER_BYTES: usize = 16;
+/// The most bytes an answer maps to (S9: `y\r`, a menu number, Enter; a cursor menu's arrows,
+/// at most seven of three bytes, and Enter).
+const MAX_ANSWER_BYTES: usize = 32;
 
 /// Why [`AiRoomHandle::answer`] did not queue an answer.
 #[derive(Debug, PartialEq, Eq)]
@@ -1270,7 +1272,9 @@ struct Watch {
 /// A yes/no answer written in two steps (S9 review): its letter went (or goes) to the child
 /// first; its Enter follows only if, once the screen settled ([`Confirm::due`]), the question is
 /// still shown with the letter echoed right after it and the cursor behind
-/// ([`super::output::echo_shown`]: a line read up to Enter). Otherwise the answer ends without an
+/// ([`super::output::echo_shown`]: a line read up to Enter). A cursor menu's answer the same
+/// way: its arrows first, the Enter only if the menu now shows its cursor on the chosen item
+/// ([`super::output::selector_on`]). Otherwise the answer ends without an
 /// Enter (a CLI that takes single keys has it already, and a left-over Enter would answer
 /// whatever it asks next, unsigned). Both writes are one answer: one `sent` (after the second
 /// step), or `delivery_unknown` if either write fails; nothing else is written in between, and
@@ -1279,9 +1283,13 @@ struct Confirm {
     request_id: String,
     /// The device whose answer it is: the Enter is written only while it holds the lease.
     device: String,
-    /// The letter's write.
+    /// The letter's (arrows') write.
     seq: u64,
-    letter: u8,
+    step: TwoStep,
+    /// What the first step writes: the letter, or the arrows.
+    first: Vec<u8>,
+    /// A cursor menu: the item the arrows lead to.
+    target: usize,
     /// The question's region, its rows (trimmed) and the cursor when the letter was handed over.
     region: (u16, u16),
     before: Vec<String>,
@@ -2022,14 +2030,19 @@ impl Actor {
         let Some(c) = self.confirm.take() else {
             return;
         };
-        let echoed = echo_shown(
-            &c.before,
-            c.region,
-            c.cursor,
-            c.letter,
-            &self.conv.row_texts(),
-            self.conv.cursor_position(),
-        );
+        let echoed = match c.step {
+            TwoStep::Letter(letter) => echo_shown(
+                &c.before,
+                c.region,
+                c.cursor,
+                letter,
+                &self.conv.row_texts(),
+                self.conv.cursor_position(),
+            ),
+            TwoStep::Arrows { .. } => {
+                selector_on(&c.before, c.region, c.target, &self.conv.row_texts())
+            }
+        };
         let core = self.core.clone();
         let target = Target::Interaction(c.request_id.clone(), true);
         let mut out = Vec::new();
@@ -2076,7 +2089,7 @@ impl Actor {
                 true
             } else {
                 if !echoed {
-                    tracing::info!(room = %core.room_id, "a yes/no answer's letter was taken without a line (or the screen moved on): no Enter");
+                    tracing::info!(room = %core.room_id, "a two-step answer's first keys were taken without a line, or the menu's cursor is not on the chosen item (or the screen moved on): no Enter");
                 }
                 false
             };
@@ -2132,13 +2145,29 @@ impl Actor {
             }
             let texts = region_texts(&self.conv.row_texts(), rows);
             if let InputItem::InteractionReply { bytes, .. } = &item
-                && let Some(letter) = two_step(bytes)
+                && let Some(step) = two_step(bytes)
             {
+                let (first, target) = match step {
+                    TwoStep::Letter(letter) => (vec![letter], 0),
+                    TwoStep::Arrows { up, count } => {
+                        // Where the arrows lead from the menu shown now. None (cannot happen:
+                        // the region is the one detected, unchanged): nothing is written.
+                        let Some(t) = arrow_target(&texts, up, count) else {
+                            self.watch = None;
+                            let failed = DeliveryState::Failed(FailReason::Stale);
+                            out.extend(delivery_event(&self.core.room_id, &item, failed));
+                            return;
+                        };
+                        (bytes[..bytes.len() - 1].to_vec(), t)
+                    }
+                };
                 self.confirm = Some(Confirm {
                     request_id: request_id.clone(),
                     device: item.holder_key().to_owned(),
                     seq: self.next_seq + 1,
-                    letter,
+                    step,
+                    first,
+                    target,
                     region: rows,
                     before: texts.clone(),
                     cursor: self.conv.cursor_position(),
@@ -2180,9 +2209,9 @@ impl Actor {
                 answer,
                 ..
             } => {
-                // A two-step yes/no answer: its letter alone now (see `Confirm`).
+                // A two-step answer: its letter (arrows) alone now (see `Confirm`).
                 let first = match &self.confirm {
-                    Some(c) if c.seq == self.next_seq + 1 => vec![c.letter],
+                    Some(c) if c.seq == self.next_seq + 1 => c.first.clone(),
                     _ => bytes.clone(),
                 };
                 (
@@ -2681,7 +2710,7 @@ impl Actor {
             });
         }
         if let Some((request_id, c, screen_digest)) = change.new {
-            let mapped = answer_bytes(&c, &rows, cursor);
+            let mapped = answer_bytes(&c, &rows, cursor, self.conv.application_cursor());
             let session_id = self.core.lock().session_id.clone();
             self.core.emit(AiEvent::InteractionDetected {
                 room_id: self.core.room_id.clone(),
