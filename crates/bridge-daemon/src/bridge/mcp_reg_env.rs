@@ -383,6 +383,8 @@ mod tests {
         assert!(!bind.allowed_tools.contains("delegate_task"));
         // A static token belongs to no run: it never reads a run's confirm cards.
         assert!(!bind.allowed_tools.contains("get_approval_result"));
+        // Nor is it in any conversation: no agent-to-agent talk (SEC-TALK-17).
+        assert!(!bind.allowed_tools.contains("say_to"));
         // A second issue replaces the first.
         let a2 = t.issue("prof-a").unwrap();
         assert!(registry.lookup(&text).is_none());

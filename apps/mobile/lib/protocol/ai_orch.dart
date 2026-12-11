@@ -240,7 +240,8 @@ class TalkTaskState extends TalkOrchPayload {
   String toString() => 'TalkTaskState($taskId, $rawState)';
 }
 
-/// `message.agent` (§13.1): 실행이 MCP `send_message` 로 올린 글. **데이터일 뿐**.
+/// `message.agent` (§13.1): 실행이 MCP `send_message` 로 올린 글, 또는 `say_to` 의 물음([to]·
+/// [groupMessageId] 가 함께 있음, 설계 §6.2). **데이터일 뿐**(안의 `@x` 도 라우팅하지 않음).
 class TalkAgentMessage extends TalkOrchPayload {
   const TalkAgentMessage({
     required this.roomId,
@@ -250,6 +251,8 @@ class TalkAgentMessage extends TalkOrchPayload {
     required this.text,
     this.taskId,
     this.isFinal = false,
+    this.to,
+    this.groupMessageId,
   });
 
   @override
@@ -263,6 +266,15 @@ class TalkAgentMessage extends TalkOrchPayload {
   final String? taskId;
   final bool isFinal;
 
+  /// `say_to` 의 물음이면 물은 상대 agentId.
+  final String? to;
+
+  /// `say_to` 의 물음이면 그 대화를 연 사용자 메시지.
+  final String? groupMessageId;
+
+  /// 에이전트가 다른 에이전트에게 물은 글.
+  bool get isAsk => to != null;
+
   static TalkAgentMessage fromPayload(Map<String, Object?> p) {
     final r = _reader(p, 'message.agent', const {
       'roomId',
@@ -272,7 +284,14 @@ class TalkAgentMessage extends TalkOrchPayload {
       'text',
       'taskId',
       'final',
+      'to',
+      'groupMessageId',
     });
+    final to = r.optionalProtocolId('to');
+    final gmid = r.optionalProtocolId('groupMessageId');
+    if ((to == null) != (gmid == null)) {
+      throw const ProtocolException.invalid('message.agent: to and groupMessageId go together');
+    }
     return TalkAgentMessage(
       roomId: r.protocolId('roomId'),
       messageId: r.protocolId('messageId'),
@@ -281,6 +300,8 @@ class TalkAgentMessage extends TalkOrchPayload {
       text: r.string('text', maxBytes: OrchLimits.maxAgentTextBytes, allowEmpty: true),
       taskId: r.optionalProtocolId('taskId'),
       isFinal: r.optionalBoolean('final') ?? false,
+      to: to,
+      groupMessageId: gmid,
     );
   }
 

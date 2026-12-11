@@ -130,6 +130,9 @@ impl ToolBackend for TestBackend {
     fn get_approval_result(&self, c: Arc<Binding>, _: ApprovalResultArgs) -> ToolFuture<'_> {
         self.run("get_approval_result", c)
     }
+    fn say_to(&self, c: Arc<Binding>, _: SayToArgs) -> ToolFuture<'_> {
+        self.run("say_to", c)
+    }
 }
 
 struct Fx {
@@ -280,6 +283,7 @@ fn valid_args(t: Tool) -> Value {
         }
         Tool::RequestApproval => json!({"title":"t","detail":"d"}),
         Tool::GetApprovalResult => json!({"cardId":"cfm-1"}),
+        Tool::SayTo => json!({"to":"@b","text":"what do you think?"}),
     }
 }
 
@@ -982,7 +986,8 @@ async fn sec_mcp_07_tools_list_follows_flags() {
             "send_message",
             "schedule_task",
             "request_approval",
-            "get_approval_result"
+            "get_approval_result",
+            "say_to"
         ]
     );
     fx.flags.set(feature::MCP_READ, true);
@@ -996,7 +1001,8 @@ async fn sec_mcp_07_tools_list_follows_flags() {
             "get_messages",
             "schedule_task",
             "request_approval",
-            "get_approval_result"
+            "get_approval_result",
+            "say_to"
         ]
     );
     fx.flags.set(feature::DELEGATION, true);

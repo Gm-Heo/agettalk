@@ -13,6 +13,7 @@ import 'package:agettalk/session/ai_talk_controller.dart';
 import 'package:agettalk/session/ai_talk_model.dart';
 import 'package:agettalk/session/pending_reply.dart';
 import 'package:agettalk/session/room_repository.dart';
+import 'package:agettalk/ui/widgets/talk_widgets.dart' show talkLostAgents, talkLostWhole;
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter_test/flutter_test.dart';
 
@@ -1353,6 +1354,67 @@ void main() {
         isEmpty,
         reason: 'no relay.step for superseded: no note',
       );
+    });
+
+    // 에이전트가 일으킨 단계(`by`, 설계 §6.2)의 전달은 사용자 메시지의 그 에이전트 단계가 아니다.
+    Future<(H, TalkMessage, TalkParticipant)> relayed() async {
+      final (h, mine, crid) = await sentRelay();
+      await h.ev(
+        'message.user',
+        groupUser(
+          deviceId: fbDeviceId,
+          clientRequestId: crid,
+          text: 'hello both',
+          targets: const [agentCodex, agentClaude],
+          tokens: const [],
+          relay: true,
+        ),
+        seq: 10,
+      );
+      await h.ev('message.delivery', groupDelivery(agentId: agentCodex), seq: 11);
+      await h.ev('relay.step', relayStep(agentId: agentCodex), seq: 12);
+      return (h, mine, h.talk.entry(agentClaude, null)!);
+    }
+
+    test('stop after the owner step is done: no lost delivery, no retry for that agent', () async {
+      final (h, mine, _) = await relayed();
+      await h.ev('relay.step', relayStep(agentId: agentCodex, state: 'done'), seq: 13);
+      await h.ev('message.delivery', groupDelivery(), seq: 14);
+      await h.ev('relay.step', relayStep(step: 2), seq: 15);
+      await h.ev('message.output', laneOutput('o1', 'answer', turn: 'gm-1'), seq: 16);
+      await h.ev('relay.step', relayStep(step: 2, state: 'done'), seq: 17);
+      expect(mine.relayStateOf(agentClaude), TalkRelayState.done);
+      // Codex 가 Claude 에게 물었고, 소유자가 대화를 멈춰 Claude 의 물음 단계가 취소됐다.
+      await h.ev(
+        'message.delivery',
+        groupDelivery(state: 'failed', reason: 'superseded', by: agentCodex),
+        seq: 18,
+      );
+      await h.ev(
+        'message.delivery',
+        groupDelivery(state: 'failed', reason: 'not_running', by: agentCodex),
+        seq: 19,
+      );
+      expect(mine.perAgent[agentClaude], AiDelivery.sent);
+      expect(mine.reason, isNull);
+      expect(mine.relayStateOf(agentClaude), TalkRelayState.done);
+      expect(talkLostWhole(mine), isFalse);
+      expect(talkLostAgents(mine), isEmpty, reason: 'no retry button for Claude');
+    });
+
+    test("an ask step superseded while the agent's owner step waits keeps its wait", () async {
+      final (h, mine, claude) = await relayed();
+      expect(h.talk.relayWaitOf(claude)!.current, isFalse);
+      await h.ev(
+        'message.delivery',
+        groupDelivery(state: 'failed', reason: 'superseded', by: agentCodex),
+        seq: 13,
+      );
+      expect(mine.relayStateOf(agentClaude), TalkRelayState.pending);
+      expect(mine.perAgent.containsKey(agentClaude), isFalse);
+      expect(claude.pendingReply, isNotNull);
+      expect(claude.pendingReply!.end, isNull, reason: 'the wait bubble stays');
+      expect(h.talk.relayWaitOf(claude), isNotNull);
     });
 
     test('a skipped step with an unknown reason, and the last step, note no handoff', () async {

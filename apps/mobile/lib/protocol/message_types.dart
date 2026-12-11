@@ -101,6 +101,9 @@ abstract final class MessageTypes {
   static const String participantStop = 'participant.stop';
   static const String participantLimited = 'participant.limited';
   static const String participantNext = 'participant.next';
+
+  /// 에이전트끼리 대화(`say_to`)를 멈춘다(§12.2, 설계 §6.2).
+  static const String talkStopExchange = 'talk.stop_exchange';
   static const String aiProjectsList = 'ai.projects.list';
   static const String agentIcon = 'agent.icon';
 
@@ -112,6 +115,9 @@ abstract final class MessageTypes {
 
   /// 이어 답하기의 한 단계(§12.3, 영속, 본문 없음).
   static const String relayStep = 'relay.step';
+
+  /// 에이전트끼리 대화의 상태(§12.3, 영속, 본문 없음).
+  static const String talkExchange = 'talk.exchange';
 
   // 클라이언트 → 서버, 작업·스케줄 (§13.1·§13.6, `ai.orch.v1`·`ai.sched.v1`).
   static const String taskGet = 'task.get';
@@ -195,6 +201,7 @@ abstract final class MessageTypes {
     participantStop,
     participantLimited,
     participantNext,
+    talkStopExchange,
     aiProjectsList,
     agentIcon,
     taskGet,
@@ -267,6 +274,7 @@ abstract final class MessageTypes {
     aiProjectsListResult,
     agentIconResult,
     relayStep,
+    talkExchange,
     taskState,
     messageAgent,
     scheduleCard,

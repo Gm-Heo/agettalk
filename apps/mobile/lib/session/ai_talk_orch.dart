@@ -363,6 +363,13 @@ extension AiTalkOrch on AiTalkController {
       }
     }
     _noteLane(m.laneId, m.agentId);
+    // `say_to` 의 물음(설계 §6.2): 그 메시지의 열린 물음으로 기억한다(되돌림 단계를 알아보게).
+    final to = m.to;
+    final gmid = m.groupMessageId;
+    if (to != null && gmid != null && !historical) {
+      final u = _userByMessage(gmid);
+      if (u != null && u.openAsks.length < TalkLimits.maxKnownAgents) u.openAsks[m.agentId] = to;
+    }
     final tid = m.taskId;
     _insert(
       TalkMessage.agent(
@@ -377,6 +384,7 @@ extension AiTalkOrch on AiTalkController {
           project: tid == null ? null : taskItem(tid)?.last.project,
         )
         ..viaMcp = true
+        ..askTo = to
         ..taskId = tid
         ..scheduled = tid == null ? null : _scheduledTasks[tid]
         ..seq = seq

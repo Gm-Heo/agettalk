@@ -10,10 +10,12 @@
 //! * [`relay`]: 이어 답하기 (design §6.1): the room's transcript in memory, the text a lane
 //!   gets (the owner's message with the chain's earlier replies and what it has not seen),
 //!   the shuffle of an un-addressed message's targets.
+//! * [`exchange`]: 에이전트끼리 대화 (design §6.2): MCP `say_to`'s count, open asks and hint.
 //! * [`IconLimit`]: `agent.icon` requests per device.
 //!
 //! The glue (commands, fan-out, events) is `live::ai_rooms::group`.
 
+pub(crate) mod exchange;
 pub(crate) mod order;
 pub(crate) mod relay;
 pub(crate) mod state;
@@ -332,6 +334,14 @@ pub(crate) fn parse_until(s: &str) -> Option<i64> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ProjectsList {
+    pub(crate) room_id: String,
+}
+
+/// `talk.stop_exchange{roomId}` (design §6.2): the agents' talk of the room's current message
+/// stops.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct StopExchange {
     pub(crate) room_id: String,
 }
 

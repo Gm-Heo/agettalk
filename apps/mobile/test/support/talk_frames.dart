@@ -92,11 +92,27 @@ Map<String, Object?> relayStep({
   'depth': ?depth,
 };
 
+/// 에이전트끼리 대화 상태 (PROTOCOL §12.3 `talk.exchange`, 설계 §6.2).
+Map<String, Object?> talkExchange({
+  String groupMessageId = 'gm-1',
+  String state = 'running',
+  int used = 1,
+  int max = 10,
+}) => {
+  'v': 1,
+  'roomId': talkGroup,
+  'groupMessageId': groupMessageId,
+  'state': state,
+  'used': used,
+  'max': max,
+};
+
 Map<String, Object?> groupDelivery({
   String groupMessageId = 'gm-1',
   String agentId = agentClaude,
   String state = 'sent',
   String? reason,
+  String? by,
 }) => {
   'v': 1,
   'roomId': talkGroup,
@@ -104,6 +120,7 @@ Map<String, Object?> groupDelivery({
   'agentId': agentId,
   'state': state,
   'reason': ?reason,
+  'by': ?by,
 };
 
 Map<String, Object?> _wrap(
@@ -256,6 +273,8 @@ Map<String, Object?> agentMessage({
   String text = 'done',
   String? taskId,
   bool? isFinal,
+  String? to,
+  String? groupMessageId,
 }) => {
   'v': 1,
   'roomId': talkGroup,
@@ -265,6 +284,8 @@ Map<String, Object?> agentMessage({
   'text': text,
   'taskId': ?taskId,
   'final': ?isFinal,
+  'to': ?to,
+  'groupMessageId': ?groupMessageId,
 };
 
 const String schedDigest = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';

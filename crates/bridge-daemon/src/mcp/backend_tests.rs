@@ -619,6 +619,7 @@ async fn get_messages_output_limit() {
             from: "owner".into(),
             text: Some("x".repeat(MAX_MESSAGES_BYTES + 1)),
             redacted: false,
+            to: None,
         });
         m.push(GroupMessage {
             seq: 2,
@@ -626,6 +627,7 @@ async fn get_messages_output_limit() {
             from: "owner".into(),
             text: None,
             redacted: true,
+            to: None,
         });
         for seq in 3..8 {
             m.push(GroupMessage {
@@ -634,6 +636,7 @@ async fn get_messages_output_limit() {
                 from: "beta".into(),
                 text: Some("y".repeat(10 * 1024)),
                 redacted: false,
+                to: None,
             });
         }
     }
@@ -745,6 +748,7 @@ async fn secrets_are_never_posted_or_read_back() {
         from: "owner".into(),
         text: Some(format!("here: {tok} and {code_t}")),
         redacted: false,
+        to: None,
     });
     let o =
         f.b.get_messages(

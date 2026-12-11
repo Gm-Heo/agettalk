@@ -270,6 +270,21 @@ class TalkMessage extends TalkItem {
   /// 대상이 [targets] 순서로 한 번에 하나씩 받는다.
   bool relay = false;
 
+  // ---- 에이전트끼리 대화(설계 §6.2, `say_to`)
+
+  /// 이 메시지의 에이전트끼리 대화 상태(`talk.exchange`). 없으면 대화 없음.
+  TalkExchangeState? exchange;
+
+  /// 받은 `say_to` 수(`talk.exchange.used`).
+  int exchangeUsed = 0;
+
+  /// 답을 기다리는 물음: 물은 에이전트 → 물은 상대(`message.agent{to}` 로 안다).
+  final Map<String, String> openAsks = {};
+
+  /// 지금 차례인 에이전트가 일으킨 단계(`relay.step{by}`): 일으킨 에이전트, 받는 에이전트, 되돌림인지.
+  /// 이 단계들은 [relaySteps] 를 바꾸지 않는다(사용자 메시지의 차례·기다림과 따로).
+  ({String by, String agent, bool answer})? agentTurn;
+
   /// 에이전트별 단계(`relay.step`·`message.delivery{superseded}`). 없으면 아직 차례 전.
   final Map<String, TalkRelayStepInfo> relaySteps = {};
 
@@ -309,6 +324,9 @@ class TalkMessage extends TalkItem {
 
   /// MCP `send_message` 로 올린 글(`message.agent`). 데이터일 뿐이다.
   bool viaMcp = false;
+
+  /// MCP `say_to` 의 물음이면 물은 상대 agentId(`message.agent.to`, 설계 §6.2). 데이터일 뿐이다.
+  String? askTo;
 
   /// `message.agent.taskId`(있을 때).
   String? taskId;

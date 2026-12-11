@@ -127,7 +127,7 @@ pub const GROUP_COMMIT_MAX: usize = 64;
 /// title, detail and options; `confirm.card.update`: its answer or end; PROTOCOL §13.7).
 /// `schedule.list.result` is an answer to one device and is never stored. None of them is an
 /// [`OUTPUT_KINDS`] kind (retention).
-pub const PERSISTENT_KINDS: [&str; 21] = [
+pub const PERSISTENT_KINDS: [&str; 22] = [
     "room.state",
     "room.deleted",
     "room.history_cleared",
@@ -150,6 +150,8 @@ pub const PERSISTENT_KINDS: [&str; 21] = [
     "confirm.card.update",
     // The AI talk group's relay steps (PROTOCOL §12.3): ids and counts only, never text.
     "relay.step",
+    // The agents' talk of a message (PROTOCOL §12.3, design §6.2): ids and counts only.
+    "talk.exchange",
 ];
 
 /// The kinds a flood of output makes: dropped before any other kind (retention, AI-D7).

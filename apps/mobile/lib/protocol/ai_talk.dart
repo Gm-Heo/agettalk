@@ -55,8 +55,8 @@ abstract final class TalkLimits {
   /// `participant.state.excerpt` 200 B (§12.3).
   static const int maxExcerptBytes = 200;
 
-  /// `relay.step.step`·`of` 상한. 지금은 대상 수(≤ 8)지만, 끼워 넣는 단계(예약 `by`·`depth`)로
-  /// `of` 가 늘 수 있어 넉넉히 둔다.
+  /// `relay.step.step`·`of` 상한. 대상 수(≤ 8)에 끼워 넣는 단계(`say_to` 10번과 그 되돌림)로
+  /// `of` 가 늘어난다(≤ 28). 넉넉히 둔다.
   static const int maxRelaySteps = 64;
 
   /// `relay.step.relayed.earlier` 0..12 (설계 §6.1 backlog ≤ 12항목).
@@ -645,6 +645,7 @@ class TalkDelivery extends TalkPayload {
     required this.agentId,
     required this.state,
     this.reason,
+    this.by,
   });
 
   @override
@@ -654,6 +655,10 @@ class TalkDelivery extends TalkPayload {
   final AiMessageState state;
   final String? reason;
 
+  /// 에이전트가 일으킨 단계(`say_to` 의 물음·되돌림, 설계 §6.2)의 전달이면 그 에이전트. 없으면 사용자
+  /// 메시지의 단계(그 메시지의 대상별 상태·기다림은 이것만 바꾼다).
+  final String? by;
+
   static TalkDelivery fromPayload(Map<String, Object?> p) {
     final r = _reader(p, 'message.delivery(group)', const {
       'roomId',
@@ -661,6 +666,7 @@ class TalkDelivery extends TalkPayload {
       'agentId',
       'state',
       'reason',
+      'by',
     });
     // 모르는(새) 전달 상태는 형식만 맞으면 "전달 여부 모름"으로 받는다(연결을 끊지 않는다).
     final raw = r.matching('state', _enumToken, 'a state token');
@@ -679,6 +685,7 @@ class TalkDelivery extends TalkPayload {
       agentId: r.protocolId('agentId'),
       state: state,
       reason: r.has('reason') && state == AiMessageState.failed ? _deliveryReason(r) : null,
+      by: r.optionalProtocolId('by'),
     );
   }
 
@@ -767,10 +774,11 @@ class TalkRelayStep extends TalkPayload {
   /// `turn` 일 때만.
   final TalkRelayed? relayed;
 
-  /// 예약: 그 단계를 일으킨 에이전트(없으면 사용자 메시지).
+  /// 그 단계를 일으킨 에이전트(없으면 사용자 메시지): `say_to` 로 물은 에이전트(질문 단계) 또는
+  /// 답한 에이전트(되돌려 주는 단계), 설계 §6.2.
   final String? by;
 
-  /// 예약: 깊이(없으면 0).
+  /// 사용자 메시지에서 몇 단계 떨어졌는지(없으면 0).
   final int depth;
 
   static TalkRelayStep fromPayload(Map<String, Object?> p) {
@@ -818,8 +826,75 @@ class TalkRelayStep extends TalkPayload {
   String toString() => 'TalkRelayStep($agentId, $step/$of, ${state.wire})';
 }
 
+
+/// `talk.exchange.state` (§12.3). 모르는 값은 [other] (무시).
+enum TalkExchangeState {
+  /// 첫 `say_to` 를 받았다: 에이전트끼리 대화가 진행 중.
+  running('running'),
+
+  /// 열린 물음도 에이전트가 일으킨 턴도 남지 않았다.
+  ended('ended'),
+
+  /// 이 메시지의 10번을 다 썼다(메시지마다 한 번).
+  capped('capped'),
+
+  /// 소유자가 `talk.stop_exchange` 로 멈췄다.
+  stopped('stopped'),
+
+  /// 모르는 값(새 Bridge).
+  other('');
+
+  const TalkExchangeState(this.wire);
+  final String wire;
+  static TalkExchangeState of(String w) =>
+      values.firstWhere((v) => v != other && v.wire == w, orElse: () => other);
+}
+
+/// 단체방 `talk.exchange` (영속, 본문 없음): 한 사용자 메시지의 **에이전트끼리 대화**(MCP
+/// `say_to`, 설계 §6.2) 상태. 횟수는 Bridge 만 센다(휴대폰은 보여 주기만).
+class TalkExchange extends TalkPayload {
+  const TalkExchange({
+    required this.roomId,
+    required this.groupMessageId,
+    required this.state,
+    required this.used,
+    required this.max,
+  });
+
+  @override
+  final String roomId;
+  final String groupMessageId;
+  final TalkExchangeState state;
+
+  /// 받은 `say_to` 수(되돌림은 세지 않음).
+  final int used;
+
+  /// 메시지당 상한(10).
+  final int max;
+
+  static TalkExchange fromPayload(Map<String, Object?> p) {
+    final r = _reader(p, 'talk.exchange', const {
+      'roomId',
+      'groupMessageId',
+      'state',
+      'used',
+      'max',
+    });
+    final max = r.integer('max', min: 1, max: TalkLimits.maxRelaySteps);
+    return TalkExchange(
+      roomId: r.protocolId('roomId'),
+      groupMessageId: r.protocolId('groupMessageId'),
+      state: TalkExchangeState.of(r.matching('state', _reasonPattern, 'a state token')),
+      used: r.integer('used', min: 0, max: max),
+      max: max,
+    );
+  }
+
+  @override
+  String toString() => 'TalkExchange($groupMessageId, ${state.wire}, $used/$max)';
+}
 /// 단체방 전용 영속 type(§12.3): 기록·replay 의 한 줄.
-const Set<String> talkGroupPersistedTypes = {MessageTypes.relayStep};
+const Set<String> talkGroupPersistedTypes = {MessageTypes.relayStep, MessageTypes.talkExchange};
 
 /// lane 이벤트의 순서 표시 (§12.3). "이 출력이 저 질문의 답"이라는 주장이 아니다.
 class TalkTurn {
@@ -1028,6 +1103,7 @@ const Set<String> talkOnlyTypes = {
   MessageTypes.aiProjectsListResult,
   MessageTypes.agentIconResult,
   MessageTypes.relayStep,
+  MessageTypes.talkExchange,
 };
 
 /// 단체방 이벤트 디코더. 단체방·lane 형식이 아니면 null(그러면 §10·§11 디코더가 본다).
@@ -1055,6 +1131,7 @@ TalkPayload? _decodeGroupFrame(String type, Map<String, Object?> p) => switch (t
   MessageTypes.aiProjectsListResult => TalkProjectList.fromPayload(p),
   MessageTypes.agentIconResult => TalkIconResult.fromPayload(p),
   MessageTypes.relayStep => TalkRelayStep.fromPayload(p),
+  MessageTypes.talkExchange => TalkExchange.fromPayload(p),
   MessageTypes.historyPageResult when TalkHistoryWire.isGroupPage(p) =>
     TalkHistoryPage.fromPayload(p),
   MessageTypes.roomState when p['kind'] == 'ai_group' => TalkGroupState.fromPayload(p),
@@ -1137,6 +1214,12 @@ abstract final class TalkCommands {
       'agentId': agentId,
       'project': ?project,
     });
+  }
+
+  /// 이 방의 현재 메시지에서 에이전트끼리 대화(`say_to`)를 멈춘다(§12.2 `talk.stop_exchange`).
+  static Envelope stopExchange(String roomId) {
+    _id('roomId', roomId);
+    return _cmd(MessageTypes.talkStopExchange, {'roomId': roomId});
   }
 
   /// 수동 한도 표시(`limited_manual`). [until] 은 켤 때만, [now] 보다 뒤이고 30일 이내.

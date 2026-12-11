@@ -187,6 +187,9 @@ class AiTalkController {
   final LinkedHashMap<String, List<(TalkRelayStep, int?, DateTime)>> _orphanSteps =
       LinkedHashMap();
   static const int _maxOrphanMessages = 64;
+
+  /// 에이전트끼리 대화가 진행 중인 사용자 메시지(`talk.exchange{running}` 부터 끝·새 메시지까지).
+  String? _exchangeGmid;
   final Map<String, _TalkPending> _pending = {};
 
   /// 단체방 기록이 잠겨 보내기를 멈췄다(`history.unavailable`). 단체방
@@ -541,6 +544,11 @@ class AiTalkController {
     DateTime at, {
     required bool historical,
   }) {
+    final by = s.by;
+    if (by != null) {
+      _applyAgentStep(m, s, by, historical: historical);
+      return;
+    }
     final info = m.relaySteps[s.agentId] ??= TalkRelayStepInfo();
     final last = info.seq;
     // 더 새 상태를 덮지 않는다(기록 페이지는 live 뒤에 올 수 있다).
@@ -585,6 +593,90 @@ class AiTalkController {
       }
     }
     _syncRelayHolds();
+  }
+
+  // ------------------------------------------------- 에이전트끼리 대화 (설계 §6.2)
+
+  /// 에이전트가 일으킨 단계(`relay.step{by}`): 사용자 메시지의 차례·기다림([TalkMessage.relaySteps])은
+  /// 바꾸지 않고, 지금 단계 한 줄([TalkMessage.agentTurn])만 고친다. 점 세 개는 평소처럼 그 lane 의
+  /// 전달·상태로 켜진다.
+  void _applyAgentStep(TalkMessage m, TalkRelayStep s, String by, {required bool historical}) {
+    if (historical) return;
+    switch (s.state) {
+      case TalkRelayStepState.turn:
+        // 물은 에이전트가 받는 단계면 되돌림(그 물음은 닫힌다), 아니면 물음.
+        final answer = m.openAsks[s.agentId] == by;
+        if (answer) m.openAsks.remove(s.agentId);
+        m.agentTurn = (by: by, agent: s.agentId, answer: answer);
+      case TalkRelayStepState.done || TalkRelayStepState.skipped:
+        if (m.agentTurn?.agent == s.agentId) m.agentTurn = null;
+    }
+  }
+
+  /// `talk.exchange` (영속): 그 메시지의 대화 상태. 한도·멈춤은 안내 한 줄을 남긴다(기록에도).
+  void _onExchange(TalkExchange x, int? seq, DateTime at, {bool historical = false}) {
+    if (!_ours(x.roomId) || _locked) return;
+    final m = _userByMessage(x.groupMessageId);
+    if (m != null) {
+      m
+        ..exchange = x.state
+        ..exchangeUsed = x.used;
+      if (x.state != TalkExchangeState.running) m.agentTurn = null;
+    }
+    if (!historical) {
+      switch (x.state) {
+        case TalkExchangeState.running:
+          // 앞 메시지의 대화(이미 끝남)는 다시 켜지 않는다.
+          final newest = _newestUserMessageId();
+          if (newest == null || newest == x.groupMessageId) _exchangeGmid = x.groupMessageId;
+        case TalkExchangeState.ended || TalkExchangeState.capped || TalkExchangeState.stopped:
+          if (_exchangeGmid == x.groupMessageId) _exchangeGmid = null;
+        case TalkExchangeState.other:
+          break;
+      }
+    }
+    final code = switch (x.state) {
+      TalkExchangeState.capped => 'talk.capped',
+      TalkExchangeState.stopped => 'talk.stopped',
+      _ => null,
+    };
+    if (code == null) return;
+    if (seq != null) {
+      for (final i in _items) {
+        if (i.seq == seq) return;
+      }
+    }
+    _insert(
+      TalkMessage.system(code)
+        ..seq = seq
+        ..at = at,
+      older: historical,
+    );
+  }
+
+  String? _newestUserMessageId() {
+    for (var i = _items.length - 1; i >= 0; i--) {
+      final m = _items[i];
+      if (m is TalkMessage && m.sender == TalkSender.user && m.messageId != null) {
+        return m.messageId;
+      }
+    }
+    return null;
+  }
+
+  /// 에이전트끼리 대화가 진행 중이다("AI 대화 멈춤" 버튼).
+  bool get exchangeRunning => _exchangeGmid != null && !_locked;
+
+  /// 이 방의 현재 메시지에서 에이전트끼리 대화를 멈춘다(`talk.stop_exchange`). 답은 `room.state`,
+  /// 대화가 진행 중이었으면 `talk.exchange{stopped}` 가 뒤따른다.
+  void stopExchange() {
+    _requireUnlocked();
+    lastError = null;
+    _send(
+      TalkCommands.stopExchange(_requireGroup()),
+      const _TalkPending(MessageTypes.talkStopExchange),
+    );
+    _exchangeGmid = null;
   }
 
   /// [m] 의 [agentId] 다음 단계 중 아직 끝나지 않은 첫 에이전트.
@@ -692,6 +784,7 @@ class AiTalkController {
     _items.clear();
     _openDelta.clear();
     _orphanSteps.clear();
+    _exchangeGmid = null;
     _orchReset();
     draft = '';
   }
@@ -712,6 +805,7 @@ class AiTalkController {
     _items.clear();
     _openDelta.clear();
     _orphanSteps.clear();
+    _exchangeGmid = null;
     _contiguousFrom = null;
     draft = '';
     // 답을 기다리는 보내기 요청이 원문을 담은 메시지를 붙들고 있다: 참조를 버린다(답은 무시됨, 잠금
@@ -777,7 +871,11 @@ class AiTalkController {
   void _setGroup(TalkGroupState g) {
     if (g.roomId != roomId) return;
     group = g;
-    if (g.historyUnavailable case final hu?) historyLocked = hu;
+    if (g.historyUnavailable case final hu?) {
+      historyLocked = hu;
+      // 기록 잠금은 Bridge 의 에이전트끼리 대화도 지운다(그 끝 알림이 기록되지 못할 수 있다).
+      if (hu) _exchangeGmid = null;
+    }
   }
 
   /// AI 방 이벤트 중 단체방의 것(`message.accepted`·`history.unavailable` 등)을 맡는다. 맡았으면
@@ -845,6 +943,7 @@ class AiTalkController {
         _items.clear();
         _openDelta.clear();
         _orphanSteps.clear();
+        _exchangeGmid = null;
         _contiguousFrom = null;
         _restoreFloor = null;
         hasOlder = false;
@@ -880,8 +979,9 @@ class AiTalkController {
         }
       case AiHistoryUnavailable():
         // 단체방 기록이 잠겼다: 보내기를 멈춘다(배너). 단체방 `room.state{historyUnavailable:false}`
-        // 가 오면 푼다.
+        // 가 오면 푼다. 에이전트끼리 대화도 끝났다(Bridge 가 지운다).
         historyLocked = true;
+        _exchangeGmid = null;
       default:
         break;
     }
@@ -902,6 +1002,7 @@ class AiTalkController {
     if (code == 'history.unavailable' &&
         (p.type == MessageTypes.messageSend || p.type == MessageTypes.messageKey)) {
       historyLocked = true;
+      _exchangeGmid = null;
     }
     if (_orchError(p, code)) return true;
     switch (p.type) {
@@ -961,6 +1062,8 @@ class AiTalkController {
         _onDelivery(p, seq: seq);
       case TalkRelayStep():
         _onRelayStep(p, seq, ev.envelope.timestamp);
+      case TalkExchange():
+        _onExchange(p, seq, ev.envelope.timestamp);
       case TalkLaneEvent():
         _onLane(p, crid, seq, ev.envelope.timestamp);
       case TalkProjectList():
@@ -1020,6 +1123,7 @@ class AiTalkController {
       MessageTypes.participantStop,
       MessageTypes.participantLimited,
       MessageTypes.participantNext,
+      MessageTypes.talkStopExchange,
       MessageTypes.messageKey,
     });
     _setGroup(s);
@@ -1100,6 +1204,8 @@ class AiTalkController {
 
   void _onUser(TalkUserMessage u, int? seq, DateTime at, {bool older = false}) {
     if (!_ours(u.roomId) || _locked) return;
+    // 새 사용자 메시지는 앞 메시지의 에이전트끼리 대화를 끝낸다(Bridge 도 같은 때 끝냄, 설계 §6.2).
+    if (!older) _exchangeGmid = null;
     final local = u.deviceId == _deviceId ? _userByRequest(u.clientRequestId) : null;
     if (local != null && local.seq == null) {
       _items.remove(local);
@@ -1159,6 +1265,23 @@ class AiTalkController {
     if (!_ours(d.roomId)) return;
     final state = AiDelivery.of(d.state);
     final m = _userByMessage(d.groupMessageId);
+    // 에이전트가 일으킨 단계(`by`, 설계 §6.2)의 전달은 사용자 메시지의 그 에이전트 단계가 아니다: 대상별
+    // 상태·이어 답하기·이유·기다림은 건드리지 않고, live 의 `queued`/`sent` 면 typing 만 켠다.
+    if (d.by != null) {
+      if (historical || _replaying || _locked) return;
+      if (state != AiDelivery.queued && state != AiDelivery.sent) return;
+      final TalkParticipant? p;
+      if (m != null) {
+        p = entry(d.agentId, m.routedProject);
+      } else {
+        final l = lanesOf(d.agentId);
+        p = l.length == 1 ? l.single : null;
+      }
+      p
+        ?..awaitingOutput = true
+        ..deliveryQueued = state == AiDelivery.queued;
+      return;
+    }
     final superseded = state == AiDelivery.failed && d.reason == 'superseded';
     if (m != null && !_locked) {
       m.perAgent[d.agentId] = state;
@@ -1450,6 +1573,7 @@ class AiTalkController {
     _items.clear();
     _openDelta.clear();
     _orphanSteps.clear();
+    _exchangeGmid = null;
     _pageRequest = null;
     loadingOlder = false;
     hasOlder = s.more || _locked;
@@ -1484,6 +1608,8 @@ class AiTalkController {
         _onDelivery(p, historical: true, seq: e.seq);
       case TalkRelayStep():
         _onRelayStep(p, e.seq, e.timestamp, historical: true);
+      case TalkExchange():
+        _onExchange(p, e.seq, e.timestamp, historical: true);
       case TalkLaneEvent():
         if (!_ours(p.groupId)) return;
         _noteLane(p.laneId, p.agentId);
@@ -1626,6 +1752,7 @@ class AiTalkController {
     _items.clear();
     _openDelta.clear();
     _orphanSteps.clear();
+    _exchangeGmid = null;
     _contiguousFrom = null;
     _restoreFloor = null;
     _items.add(TalkGapItem(TalkGapKind.history)..at = _now());
@@ -2000,6 +2127,7 @@ class AiTalkController {
     _items.clear();
     _openDelta.clear();
     _orphanSteps.clear();
+    _exchangeGmid = null;
     _contiguousFrom = null;
   }
 }

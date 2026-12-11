@@ -258,6 +258,41 @@ void main() {
     });
   });
 
+  group('talk.exchange', () {
+    test('states, counts, persisted; an unknown state is other', () {
+      for (final (w, s) in [
+        ('running', TalkExchangeState.running),
+        ('ended', TalkExchangeState.ended),
+        ('capped', TalkExchangeState.capped),
+        ('stopped', TalkExchangeState.stopped),
+        ('brand_new', TalkExchangeState.other),
+      ]) {
+        final x = talk('talk.exchange', talkExchange(state: w, used: 10), seq: 4) as TalkExchange;
+        expect(x.state, s);
+        expect((x.used, x.max, x.groupMessageId), (10, 10, 'gm-1'));
+      }
+      expect(talkGroupPersistedTypes, contains('talk.exchange'));
+      expect(MessageTypes.serverToClient, contains('talk.exchange'));
+    });
+
+    test('strict keys and field rules', () {
+      expect(() => talk('talk.exchange', {...talkExchange(), 'text': 'x'}), throwsProto(invalid));
+      for (final k in ['v', 'roomId', 'groupMessageId', 'state', 'used', 'max']) {
+        expect(() => talk('talk.exchange', without(talkExchange(), k)), throwsProto(invalid), reason: k);
+      }
+      expect(() => talk('talk.exchange', talkExchange(used: 11)), throwsProto(invalid));
+      expect(() => talk('talk.exchange', talkExchange(state: 'Bad!')), throwsProto(invalid));
+    });
+  });
+
+  test('talk.stop_exchange command', () {
+    final e = TalkCommands.stopExchange(talkGroup);
+    expect(e.type, 'talk.stop_exchange');
+    expect(MessageTypes.clientToServer, contains('talk.stop_exchange'));
+    expect((jsonDecode(e.encode()) as Map<String, Object?>)['payload'], {'roomId': talkGroup});
+    expect(() => TalkCommands.stopExchange('bad id!'), throwsProto(invalid));
+  });
+
   group('relay.step', () {
     test('turn with relayed; done; skipped with a known reason', () {
       final t = talk(
@@ -364,6 +399,16 @@ void main() {
         throwsProto(invalid),
       );
       expect(() => talk('message.delivery', groupDelivery(state: 'accepted')), throwsProto(invalid));
+    });
+
+    test('by: the agent that caused the step (an id), absent for the owner step', () {
+      expect((talk('message.delivery', groupDelivery()) as TalkDelivery).by, isNull);
+      final d = talk('message.delivery', groupDelivery(by: agentCodex)) as TalkDelivery;
+      expect(d.by, agentCodex);
+      expect(
+        () => talk('message.delivery', {...groupDelivery(), 'by': 'Not An Id!'}),
+        throwsProto(invalid),
+      );
     });
 
     test('an unknown (future) delivery state is "delivery unknown", never a close', () {

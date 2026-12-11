@@ -131,6 +131,7 @@ class H {
 }
 
 void main() {
+  _exchangeGroup();
   group('capabilities and feature.disabled', () {
     test('hello without ai.orch.v1 / ai.sched.v1 hides and ignores the events', () async {
       final h = H(orch: false, sched: false);
@@ -1528,6 +1529,141 @@ void main() {
       expect(pending.flow!.stage, TalkSignStage.done);
       expect(pending.last.state.isTerminal, isTrue);
       expect(keys.signCalls.map((f) => f.kind), ['schedule.approve', 'delegation.approve']);
+    });
+  });
+}
+
+// 에이전트끼리 대화(설계 §6.2, PROTOCOL §12.3 `talk.exchange`, §13.1 `message.agent{to}`).
+
+void _exchangeGroup() {
+  group('agent-to-agent talk (say_to)', () {
+    Future<(H, TalkMessage)> started() async {
+      final h = H();
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      await h.ev(
+        'message.user',
+        groupUser(
+          text: 'which is best?',
+          targets: const [agentCodex, agentClaude],
+          tokens: const [],
+          relay: true,
+        ),
+        seq: 10,
+      );
+      await h.ev('relay.step', relayStep(agentId: agentCodex), seq: 11);
+      final m = h.talk.items.whereType<TalkMessage>().singleWhere((m) => m.messageId == 'gm-1');
+      return (h, m);
+    }
+
+    test('ask bubble, agent steps beside the owner turn order, ended', () async {
+      final (h, m) = await started();
+      await h.ev(
+        'message.agent',
+        agentMessage(to: agentClaude, groupMessageId: 'gm-1', text: 'what do you think? @codex'),
+        seq: 12,
+      );
+      final ask = h.talk.items.whereType<TalkMessage>().singleWhere((i) => i.viaMcp);
+      expect((ask.agentId, ask.askTo), (agentCodex, agentClaude));
+      expect(m.openAsks, {agentCodex: agentClaude});
+      expect(h.talk.exchangeRunning, isFalse);
+      await h.ev('talk.exchange', talkExchange(), seq: 13);
+      expect(h.talk.exchangeRunning, isTrue);
+      expect((m.exchange, m.exchangeUsed), (TalkExchangeState.running, 1));
+
+      // Claude 의 물음 단계: 사용자 메시지의 차례(Claude 는 아직 대기)는 그대로.
+      await h.ev(
+        'relay.step',
+        relayStep(step: 3, of: 3, by: agentCodex, depth: 1),
+        seq: 14,
+      );
+      expect(m.agentTurn, (by: agentCodex, agent: agentClaude, answer: false));
+      expect(m.relayStateOf(agentClaude), TalkRelayState.pending);
+      expect(m.relayStateOf(agentCodex), TalkRelayState.turn);
+      await h.ev(
+        'relay.step',
+        relayStep(step: 3, of: 3, by: agentCodex, depth: 1, state: 'done'),
+        seq: 15,
+      );
+      expect(m.agentTurn, isNull);
+      expect(m.relayStateOf(agentClaude), TalkRelayState.pending);
+      // Claude 의 답이 Codex 에게 되돌아간다.
+      await h.ev(
+        'relay.step',
+        relayStep(agentId: agentCodex, step: 4, of: 4, by: agentClaude, depth: 2),
+        seq: 16,
+      );
+      expect(m.agentTurn, (by: agentClaude, agent: agentCodex, answer: true));
+      expect(m.openAsks, isEmpty);
+      await h.ev('talk.exchange', talkExchange(state: 'ended'), seq: 17);
+      expect(h.talk.exchangeRunning, isFalse);
+      expect(m.agentTurn, isNull);
+      expect(
+        h.talk.items.whereType<TalkMessage>().where((i) => i.code?.startsWith('talk.') ?? false),
+        isEmpty,
+        reason: 'ended leaves no notice',
+      );
+    });
+
+    test('the cap leaves one notice; a new owner message ends the talk', () async {
+      final (h, _) = await started();
+      await h.ev('talk.exchange', talkExchange(), seq: 12);
+      await h.ev('talk.exchange', talkExchange(state: 'capped', used: 10), seq: 13);
+      await h.ev('talk.exchange', talkExchange(state: 'capped', used: 10), seq: 13);
+      final notes = h.talk.items.whereType<TalkMessage>().where((i) => i.code == 'talk.capped');
+      expect(notes, hasLength(1));
+      expect(notes.single.seq, 13);
+      expect(h.talk.exchangeRunning, isFalse);
+
+      await h.ev('talk.exchange', talkExchange(used: 1), seq: 14);
+      expect(h.talk.exchangeRunning, isTrue);
+      await h.ev('message.user', groupUser(messageId: 'gm-2', clientRequestId: 'crid-2'), seq: 15);
+      expect(h.talk.exchangeRunning, isFalse, reason: 'a new message ends the earlier talk');
+      // 앞 메시지의 늦은 running 은 다시 켜지 않는다.
+      await h.ev('talk.exchange', talkExchange(used: 2), seq: 16);
+      expect(h.talk.exchangeRunning, isFalse);
+    });
+
+    test('stop sends talk.stop_exchange; stopped leaves a notice', () async {
+      final (h, _) = await started();
+      await h.ev('talk.exchange', talkExchange(), seq: 12);
+      h.talk.stopExchange();
+      final sent = h.bridge.last('talk.stop_exchange');
+      expect(h.bridge.payload(sent), {'roomId': talkGroup});
+      expect(h.talk.exchangeRunning, isFalse);
+      await h.ev('room.state', groupState(), crid: h.bridge.crid(sent));
+      await h.ev('talk.exchange', talkExchange(state: 'stopped'), seq: 13);
+      expect(
+        h.talk.items.whereType<TalkMessage>().where((i) => i.code == 'talk.stopped'),
+        hasLength(1),
+      );
+    });
+
+    test('dev fake: "물어" makes the first agent ask the next one', () async {
+      final repo = RoomRepository(
+        bridgeId: devFakeBridgeId,
+        deviceId: devFakeDeviceId,
+        displayName: 'dev',
+        connector: DevFakeConnector(
+          latency: Duration.zero,
+          aiStore: DevFakeAiStore(),
+          talkStep: Duration.zero,
+        ),
+        approvalKeys: FakeApprovalKeyStore(),
+      );
+      addTearDown(repo.dispose);
+      await repo.connect();
+      await pumpEventQueue();
+      final t = repo.talks.room(devTalkGroupId)!;
+      final m = t.sendMessage('@codex @claude 서로 물어 봐');
+      await pumpEventQueue(times: 200);
+      final ask = t.items.whereType<TalkMessage>().singleWhere((i) => i.askTo != null);
+      expect((ask.agentId, ask.askTo), ('agent-codex', 'agent-claude'));
+      expect(m.exchange, TalkExchangeState.ended);
+      expect(m.relayStateOf('agent-codex'), TalkRelayState.done);
+      expect(m.relayStateOf('agent-claude'), TalkRelayState.done);
+      expect(t.exchangeRunning, isFalse);
+      expect(t.typingAgents, isEmpty);
     });
   });
 }

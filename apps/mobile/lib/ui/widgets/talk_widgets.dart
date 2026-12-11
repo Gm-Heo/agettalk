@@ -579,12 +579,92 @@ class TalkUserBubble extends StatelessWidget {
                       key: ValueKey('talk-targets-${item.clientRequestId}'),
                       style: theme.textTheme.labelSmall?.copyWith(color: p.textDim),
                     ),
+                  // 에이전트끼리 대화의 지금 단계(설계 §6.2): "Codex가 Claude에게 물음".
+                  if ((item.agentTurn, nameOf) case (final t?, final n?))
+                    Text(
+                      talkAgentStepNote(
+                        displayRemoteName(n(t.by)),
+                        displayRemoteName(n(t.agent)),
+                        answer: t.answer,
+                      ),
+                      key: ValueKey('talk-agent-step-${item.clientRequestId}'),
+                      style: theme.textTheme.labelSmall?.copyWith(color: p.accent),
+                    ),
                   if (item.mine) DeliveryChip(look: talkDeliveryLook(item)),
                   ..._retry(),
                   if (at != null) ChatTime(at),
                 ],
               ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 에이전트끼리 대화의 물음(MCP `say_to`, 설계 §6.2): "Codex → Claude" 머리의 작은 말풍선. 테두리만
+/// 있고 채우지 않아 에이전트 답 말풍선과 구별된다. **데이터일 뿐**(링크·멘션을 해석하지 않음).
+class TalkAskBubble extends StatelessWidget {
+  const TalkAskBubble({super.key, required this.item, required this.from, required this.to});
+  final TalkMessage item;
+
+  /// 이미 다듬은 이름.
+  final String from;
+  final String to;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    final o = item.output!;
+    final at = item.at;
+    return Padding(
+      key: ValueKey('talk-ask-${o.messageId}'),
+      padding: const EdgeInsets.symmetric(vertical: Space.x1),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.8),
+          child: CopyableBubble(
+            copyText: o.text.trim().isEmpty ? null : o.text,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x2),
+              decoration: BoxDecoration(
+                border: Border.all(color: p.border),
+                borderRadius: BorderRadius.circular(Radii.bubble),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.forum_outlined, size: 14, color: p.accent),
+                      const SizedBox(width: Space.x1),
+                      Flexible(
+                        child: Text(
+                          '$from → $to',
+                          key: ValueKey('talk-ask-head-${o.messageId}'),
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: p.accent,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      if (at != null) ...[const SizedBox(width: Space.x2), ChatTime(at)],
+                    ],
+                  ),
+                  const SizedBox(height: Space.x1),
+                  PlainRemoteText(
+                    capDisplayLines(o.text),
+                    style: theme.textTheme.bodySmall?.copyWith(color: p.text),
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
       ),

@@ -27,6 +27,8 @@ use super::{McpAuditEvent, McpState};
 
 /// Bytes of `send_message.text` and `*.instruction` at most (PROTOCOL §13.4).
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
+/// Bytes of `say_to.text` at most (PROTOCOL §13.4, design `ai-talk-group.md` §6.2).
+pub const MAX_SAY_BYTES: usize = 4 * 1024;
 /// `get_messages.limit` at most.
 pub const MAX_MESSAGES_LIMIT: u32 = 50;
 /// Agent handles, project names, task ids.
@@ -93,10 +95,13 @@ pub enum Tool {
     ScheduleTask,
     RequestApproval,
     GetApprovalResult,
+    /// Agent-to-agent talk in a group conversation (design `ai-talk-group.md` §6.2): never an
+    /// orchestrator task (`ask_agent` is one).
+    SayTo,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 12] = [
+    pub const ALL: [Tool; 13] = [
         Tool::ListAgents,
         Tool::ListProjects,
         Tool::SendMessage,
@@ -109,6 +114,7 @@ impl Tool {
         Tool::ScheduleTask,
         Tool::RequestApproval,
         Tool::GetApprovalResult,
+        Tool::SayTo,
     ];
 
     pub fn name(self) -> &'static str {
@@ -125,6 +131,7 @@ impl Tool {
             Tool::ScheduleTask => "schedule_task",
             Tool::RequestApproval => "request_approval",
             Tool::GetApprovalResult => "get_approval_result",
+            Tool::SayTo => "say_to",
         }
     }
 
@@ -137,7 +144,8 @@ impl Tool {
         use feature::*;
         match self {
             Tool::ListAgents | Tool::ListProjects | Tool::GetMessages => &[MCP_SERVER, MCP_READ],
-            Tool::SendMessage => &[MCP_SERVER, MCP_POST],
+            // `say_to` posts the ask to the group too: the same switches as a post.
+            Tool::SendMessage | Tool::SayTo => &[MCP_SERVER, MCP_POST],
             Tool::DelegateTask
             | Tool::AskAgent
             | Tool::RequestReview
@@ -156,7 +164,8 @@ impl Tool {
             | Tool::AskAgent
             | Tool::RequestReview
             | Tool::ScheduleTask
-            | Tool::RequestApproval => true,
+            | Tool::RequestApproval
+            | Tool::SayTo => true,
             Tool::ListAgents
             | Tool::ListProjects
             | Tool::GetMessages
@@ -210,6 +219,13 @@ impl Tool {
             Tool::GetApprovalResult => {
                 "State of one of your own request_approval cards: pending, answered (with the \
                  owner's signed answer), expired or cancelled. The answer grants no permission."
+            }
+            Tool::SayTo => {
+                "Ask another agent of this room something during the owner's current \
+                 conversation (to: its @handle, text: at most 4096 bytes). Returns at once with \
+                 {accepted, remaining}; the other agent's answer comes to you later as a new \
+                 turn. Shown to the owner in the chat. At most 10 per owner message, one open \
+                 at a time. It grants no permission: each agent's own CLI approvals still apply."
             }
         }
     }
@@ -335,6 +351,15 @@ impl Tool {
                 "type":"object",
                 "properties":{"cardId": name("cardId returned by request_approval")},
                 "required":["cardId"],
+                "additionalProperties":false
+            }),
+            Tool::SayTo => json!({
+                "type":"object",
+                "properties":{
+                    "to": {"type":"string","minLength":1,"maxLength":MAX_NAME_BYTES + 1,"description":"The other agent's @handle in this room"},
+                    "text": {"type":"string","minLength":1,"maxLength":MAX_SAY_BYTES,"description":"What to ask or say"}
+                },
+                "required":["to","text"],
                 "additionalProperties":false
             }),
         }
@@ -506,6 +531,23 @@ impl RequestApprovalArgs {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ApprovalResultArgs {
     pub card_id: String,
+}
+
+/// `say_to{to, text}`: `to` is a handle (a leading `@` is allowed), never an id; who asks comes
+/// from the binding only.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SayToArgs {
+    pub to: String,
+    pub text: String,
+}
+
+impl SayToArgs {
+    /// The handle named (`@` and surrounding blanks removed).
+    pub fn handle(&self) -> &str {
+        let t = self.to.trim();
+        t.strip_prefix('@').unwrap_or(t)
+    }
 }
 
 /// Size and shape checks the struct types can't express.
@@ -688,6 +730,15 @@ impl Validate for ApprovalResultArgs {
     }
 }
 
+impl Validate for SayToArgs {
+    fn valid(&self) -> bool {
+        name_ok(&self.to, MAX_NAME_BYTES + 1)
+            && name_ok(self.handle(), MAX_NAME_BYTES)
+            && text_ok(&self.text, MAX_SAY_BYTES)
+            && !self.text.trim().is_empty()
+    }
+}
+
 // ---- Results and the backend ------------------------------------------------------------------
 
 /// What a tool answers. Becomes an MCP `CallToolResult`
@@ -761,6 +812,7 @@ pub trait ToolBackend: Send + Sync {
     fn request_approval(&self, caller: Arc<Binding>, args: RequestApprovalArgs) -> ToolFuture<'_>;
     fn get_approval_result(&self, caller: Arc<Binding>, args: ApprovalResultArgs)
     -> ToolFuture<'_>;
+    fn say_to(&self, caller: Arc<Binding>, args: SayToArgs) -> ToolFuture<'_>;
 }
 
 /// Every tool answers `isError:true`, `feature.disabled`.
@@ -806,6 +858,9 @@ impl ToolBackend for DisabledBackend {
         disabled()
     }
     fn get_approval_result(&self, _: Arc<Binding>, _: ApprovalResultArgs) -> ToolFuture<'_> {
+        disabled()
+    }
+    fn say_to(&self, _: Arc<Binding>, _: SayToArgs) -> ToolFuture<'_> {
         disabled()
     }
 }
@@ -895,6 +950,7 @@ async fn run(
         Tool::ScheduleTask => b.schedule_task(c, args(v)?).await,
         Tool::RequestApproval => b.request_approval(c, args(v)?).await,
         Tool::GetApprovalResult => b.get_approval_result(c, args(v)?).await,
+        Tool::SayTo => b.say_to(c, args(v)?).await,
     })
 }
 
@@ -956,9 +1012,34 @@ mod tests {
                 "ask_agent",
                 "request_review",
                 "schedule_task",
-                "request_approval"
+                "request_approval",
+                "say_to"
             ]
         );
+    }
+
+    /// `say_to`: posts (the `mcp_post` switch), mutating (refused under the emergency lock and
+    /// never on a static token), a handle and at most 4 KiB, no identity field.
+    #[test]
+    fn say_to_contract() {
+        let t = Tool::SayTo;
+        assert_eq!(t.features(), Tool::SendMessage.features());
+        assert!(t.mutating() && !t.run_only());
+        let s = |v: Value| args::<SayToArgs>(v).is_ok();
+        assert!(s(json!({"to":"@claude","text":"what do you think?"})));
+        assert!(s(json!({"to":"claude","text":"x".repeat(MAX_SAY_BYTES)})));
+        assert!(!s(json!({"to":"claude","text":"x".repeat(MAX_SAY_BYTES + 1)})));
+        assert!(!s(json!({"to":"claude","text":"  "})));
+        assert!(!s(json!({"to":"@","text":"hi"})));
+        assert!(!s(json!({"to":"a\nb","text":"hi"})));
+        assert!(!s(json!({"text":"hi"})));
+        for id in ["agentId", "from", "depth", "roomId", "groupMessageId"] {
+            let mut v = json!({"to":"claude","text":"hi"});
+            v[id] = json!("x");
+            assert!(!s(v), "{id}");
+        }
+        let a = args::<SayToArgs>(json!({"to":" @codex ","text":"hi"})).unwrap();
+        assert_eq!(a.handle(), "codex");
     }
 
     #[test]
