@@ -53,9 +53,9 @@ List<md.Node>? _parse(String text) {
   if (text.length <= kReplyMarkdownMaxChars) {
     try {
       nodes = md.Document(
-        extensionSet: md.ExtensionSet.gitHubFlavored,
+        extensionSet: _replyExtensions,
         encodeHtml: false,
-      ).parse(text);
+      ).parse(normalizeReplyText(text));
     } on Object {
       nodes = null;
     }
@@ -63,6 +63,115 @@ List<md.Node>? _parse(String text) {
   _cache[text] = nodes;
   if (_cache.length > _cacheSize) _cache.remove(_cache.keys.first);
   return nodes;
+}
+
+/// 취소선은 `~~두 개~~` 만. 패키지의 GFM 취소선은 `~하나~` 도 받아서 `01:00~03:00 … 4~13` 같은
+/// 범위 표기 사이를 지워 버린다. 한 개짜리 `~` 는 패턴에 걸리지 않으므로 그냥 글자다.
+class _DoubleTildeStrikethroughSyntax extends md.DelimiterSyntax {
+  _DoubleTildeStrikethroughSyntax()
+    : super(
+        '~~+',
+        requiresDelimiterRun: true,
+        allowIntraWord: true,
+        startCharacter: 0x7E, // ~
+        tags: [md.DelimiterTag('del', 2)],
+      );
+}
+
+/// GFM 과 같되 취소선만 [_DoubleTildeStrikethroughSyntax] 로 바꾼다.
+final md.ExtensionSet _replyExtensions = md.ExtensionSet(
+  md.ExtensionSet.gitHubFlavored.blockSyntaxes,
+  [
+    for (final s in md.ExtensionSet.gitHubFlavored.inlineSyntaxes)
+      if (s is md.StrikethroughSyntax) _DoubleTildeStrikethroughSyntax() else s,
+  ],
+);
+
+final RegExp _fenceOpen = RegExp(r'^ {0,3}(`{3,}|~{3,})');
+final RegExp _tuiMarker = RegExp(r'^[●⏺] ');
+
+/// 앞 공백을 뺀 첫 글자가 상자 그림 문자(U+2500–U+257F)인 줄: TUI 가 그린 표·틀.
+bool _isBoxLine(String line) {
+  final t = line.trimLeft();
+  if (t.isEmpty) return false;
+  final c = t.codeUnitAt(0);
+  return c >= 0x2500 && c <= 0x257F;
+}
+
+/// 줄마다 fenced code 안(여는·닫는 줄 포함)인지.
+List<bool> _fencedLines(List<String> lines) {
+  final out = List<bool>.filled(lines.length, false);
+  String? fence; // 열린 울타리(문자 반복). null 이면 밖.
+  for (var i = 0; i < lines.length; i++) {
+    final m = _fenceOpen.firstMatch(lines[i]);
+    if (fence == null) {
+      if (m != null) {
+        fence = m.group(1);
+        out[i] = true;
+      }
+    } else {
+      out[i] = true;
+      final g = m?.group(1);
+      if (g != null && g[0] == fence[0] && g.length >= fence.length && lines[i].trim() == g) fence = null;
+    }
+  }
+  return out;
+}
+
+/// CLI 화면(TUI)을 그대로 옮긴 답을 Markdown 으로 읽을 수 있게 고친다. 깨끗한 Markdown 은 그대로 돌려준다.
+///
+/// fenced code 밖에서 줄 첫머리의 `● `/`⏺ ` 또는 상자 그림 줄이 있을 때만 TUI 로 본다. 그러면:
+/// - 줄 첫머리 `● `/`⏺ ` 표시를 뺀다. 그 뒤 2칸 들여 쓴 이어지는 줄은 2칸 내어 쓴다(4칸 코드 블록이 되지 않게).
+/// - 이어진 상자 그림 줄(`┌─┬─┐`, `│ a │`, `└─┘`, 홀로 선 `────`)은 fenced code 로 감싸
+///   고정폭·줄바꿈 없음·가로 스크롤로 보이게 한다. 이미 fenced code 안인 줄은 건드리지 않는다.
+String normalizeReplyText(String text) {
+  if (!text.contains('●') && !text.contains('⏺') && !RegExp('[─-╿]').hasMatch(text)) return text;
+  var lines = text.split('\n');
+  var fenced = _fencedLines(lines);
+  var tui = false;
+  for (var i = 0; i < lines.length && !tui; i++) {
+    if (!fenced[i] && (_tuiMarker.hasMatch(lines[i]) || _isBoxLine(lines[i]))) tui = true;
+  }
+  if (!tui) return text;
+
+  // 1) 표시 빼기 + 이어지는 줄 내어 쓰기. 표시 줄부터, 2칸 미만으로 시작하는 글 줄 전까지가 한 덩어리.
+  final out = <String>[];
+  var inMarked = false;
+  for (var i = 0; i < lines.length; i++) {
+    var l = lines[i];
+    if (!fenced[i] && _tuiMarker.hasMatch(l)) {
+      out.add(l.substring(2));
+      inMarked = true;
+      continue;
+    }
+    if (inMarked && l.trim().isNotEmpty) {
+      if (l.startsWith('  ')) {
+        l = l.substring(2);
+      } else if (!fenced[i]) {
+        inMarked = false;
+      }
+    }
+    out.add(l);
+  }
+
+  // 2) 상자 그림 줄 묶음을 fenced code 로.
+  lines = out;
+  fenced = _fencedLines(lines);
+  final res = <String>[];
+  var inBox = false;
+  for (var i = 0; i < lines.length; i++) {
+    final box = !fenced[i] && _isBoxLine(lines[i]);
+    if (box && !inBox) {
+      res.add('```');
+      inBox = true;
+    } else if (!box && inBox) {
+      res.add('```');
+      inBox = false;
+    }
+    res.add(lines[i]);
+  }
+  if (inBox) res.add('```');
+  return res.join('\n');
 }
 
 const Set<String> _blockTags = {
