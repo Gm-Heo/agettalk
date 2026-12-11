@@ -2641,11 +2641,14 @@ impl Actor {
     /// [`MAX_HELD_BYTES`] what was held goes as it is: screen output is never thrown away), or
     /// dropped while the tied log has the conversation (its replies replace them; what was held
     /// is dropped too). `release`: the process ended, nothing is held any more. Deltas are never
-    /// held (the block's final text is). Other rooms: as they are.
+    /// held (the block's final text is), and before the first write they do not go either
+    /// ([`ReplySource::before_first_write`]: only closed blocks pass then). Other rooms: as they
+    /// are.
     fn gate(&mut self, pieces: Vec<Piece>, release: bool) -> Vec<Piece> {
         let Some(r) = &self.reply else {
             return pieces;
         };
+        let unwritten = !release && r.before_first_write();
         let gate = match r.screen(Instant::now()) {
             ScreenGate::Hold(_) if release => ScreenGate::Pass,
             g => g,
@@ -2654,7 +2657,16 @@ impl Actor {
             ScreenGate::Pass => {
                 self.held_bytes = 0;
                 let mut out: Vec<Piece> = self.held_blocks.drain(..).map(Piece::Output).collect();
-                out.extend(pieces);
+                for p in pieces {
+                    match p {
+                        // Announced again from its start if the block is let through later
+                        // (it is: as a closed block, or streamed after a fallback).
+                        Piece::Delta(d) if unwritten => {
+                            self.asm.delta_lost(&d.message_id, d.replace_from);
+                        }
+                        p => out.push(p),
+                    }
+                }
                 out
             }
             ScreenGate::Drop => {

@@ -148,6 +148,23 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  testWidgets('clean replies render as Markdown; screen-flagged output stays plain text', (t) async {
+    phone(t);
+    final h = TalkUi();
+    await h.online(t);
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup), reduceMotion: true));
+    await flush(t);
+    await h.ev(t, 'message.output', laneOutput('o1', '## Plan\n**bold** step'), seq: 1);
+    expect(find.byKey(const ValueKey('reply-md')), findsOneWidget);
+    expect(find.text('Plan'), findsOneWidget);
+    expect(find.textContaining('## Plan'), findsNothing);
+
+    await h.ev(t, 'message.output', laneOutput('o2', '## Screen\n**raw**', screen: true), seq: 2);
+    expect(find.textContaining('## Screen\n**raw**'), findsOneWidget);
+    expect(find.byKey(const ValueKey('reply-md')), findsOneWidget, reason: 'only the clean reply is formatted');
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('typing dots animate when animations are allowed', (t) async {
     phone(t);
     final h = TalkUi();
@@ -193,6 +210,48 @@ void main() {
       expect(dots, findsNothing);
       expect(ended, findsNothing);
       expect(find.text('from claude'), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    // 2026-12-11 실기기 순서: lane 줄은 방 폴더를 project 로 가지고 메시지에는 `@` 가 없다. 보낸 순간부터
+    // 로그 답까지 점이 보인다(빈 delta·내 글의 화면 되비침·빈 블록은 답이 아니다).
+    testWidgets('device sequence: untagged send to a lane with the room folder, dots until the log reply', (t) async {
+      phone(t);
+      final h = TalkUi();
+      await h.online(t);
+      await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
+      await flush(t);
+      const folder = 'chat-uxle56az3k';
+      // The bubble's key names the lane (agent#project).
+      final dots = find.byKey(const ValueKey('talk-typing-$agentClaude#$folder'));
+      await h.ev(t, 'participant.state', participant(state: 'idle', project: folder));
+      await h.ev(t, 'room.state', laneState(project: folder), seq: 1);
+      const text = '88년 8월 26일 3시 40분 목포태생이야 서머타임이랑 지역시간보정해서 봐줘';
+      await t.enterText(find.byKey(const ValueKey('talk-input')), text);
+      await t.pump();
+      await t.tap(find.byKey(const ValueKey('talk-send')));
+      await flush(t);
+      expect(dots, findsOneWidget, reason: 'at once');
+      final crid = h.bridge.crid(h.bridge.last('message.send'));
+      await h.ev(
+        t,
+        'message.user',
+        groupUser(deviceId: fbDeviceId, clientRequestId: crid, text: text, tokens: const []),
+        seq: 5,
+      );
+      await h.ev(t, 'message.delivery', groupDelivery(state: 'queued'), seq: 6);
+      await h.ev(t, 'message.delivery', groupDelivery(), seq: 7);
+      expect(dots, findsOneWidget);
+      await h.ev(t, 'message.delta', laneDelta('s1', '  ', 0, project: folder));
+      expect(dots, findsOneWidget, reason: 'an open delta with nothing visible does not hide them');
+      await h.ev(t, 'message.output', laneOutput('s1', '> $text', screen: true, project: folder), seq: 8);
+      expect(dots, findsOneWidget, reason: 'the echo of my text is no reply');
+      await h.ev(t, 'participant.state', participant(state: 'idle', project: folder));
+      expect(dots, findsOneWidget);
+      await h.ev(t, 'message.output', laneOutput('r1', '시간을 보정해서 봤어요', project: folder), seq: 9);
+      expect(dots, findsNothing);
+      expect(ended, findsNothing);
+      expect(find.text('시간을 보정해서 봤어요'), findsOneWidget);
       await t.pumpWidget(const SizedBox());
     });
 

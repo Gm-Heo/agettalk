@@ -315,7 +315,7 @@ void main() {
     expect(find.byKey(const ValueKey('ai-output-live')), findsNothing);
     expect(find.byKey(const ValueKey('ai-output')), findsOneWidget);
     expect(find.textContaining('최종 답입니다'), findsOneWidget);
-    expect(body(), '최종 답입니다');
+    expect(find.byKey(const ValueKey('reply-md')), findsOneWidget, reason: 'clean reply renders as Markdown');
     expect(find.textContaining('생각 중'), findsNothing);
     // 출력 카드는 왼쪽.
     expect(
@@ -323,13 +323,18 @@ void main() {
       lessThan(t.getSize(find.byType(Scaffold)).width / 2),
     );
 
-    // Markdown 보기는 사용자가 고를 때만.
+    // 깨끗한 답(screen:false)은 기본 Markdown, 사용자가 일반 텍스트로 바꿀 수 있다.
     await h.live(t, 'message.output', out('m-2', '# 제목\n- **굵게**'), seq: 5);
-    expect(find.textContaining('# 제목'), findsOneWidget, reason: 'plain text by default');
-    expect(find.byKey(const ValueKey('md-view')), findsNothing);
+    expect(find.textContaining('# 제목'), findsNothing, reason: 'formatted by default');
+    expect(find.byKey(const ValueKey('reply-md')), findsNWidgets(2));
     await t.tap(find.byKey(const ValueKey('ai-md-toggle')).first);
     await flush(t);
-    expect(find.byKey(const ValueKey('md-view')), findsOneWidget);
+    expect(find.byKey(const ValueKey('reply-md')), findsOneWidget);
+    expect(find.textContaining('# 제목'), findsOneWidget);
+    // 화면에서 뽑은 출력은 글자 그대로.
+    await h.live(t, 'message.output', {...out('m-3', '# 화면\n**x**'), 'screen': true}, seq: 6);
+    expect(find.textContaining('# 화면'), findsOneWidget);
+    expect(find.byKey(const ValueKey('reply-md')), findsOneWidget);
     await t.pumpWidget(const SizedBox());
   });
 

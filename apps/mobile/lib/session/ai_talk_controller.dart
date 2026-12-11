@@ -271,9 +271,24 @@ class AiTalkController {
   }
 
   /// (agentId, project) 줄. project 는 정확히 같거나, 대소문자만 다른 것이 하나뿐일 때.
+  /// project 가 없으면(`#` 토큰 없는 메시지: 2026-12-10 부터 언제나) 그 에이전트의 줄이 하나뿐일 때
+  /// 그 줄, 여럿이면 실행 중인 lane 이 하나뿐일 때 그 줄이다. 방마다 제 폴더가 있어 daemon 의 lane 줄은
+  /// 언제나 `project`(방 폴더 이름)를 가진다: 정확히 (agentId, null) 인 줄은 없다.
   TalkParticipant? entry(String agentId, String? project) {
     final exact = _participants[(agentId, project)];
-    if (exact != null || project == null) return exact;
+    if (exact != null) return exact;
+    if (project == null) {
+      final all = [
+        for (final p in _participants.values)
+          if (p.agentId == agentId) p,
+      ];
+      if (all.length == 1) return all.single;
+      final live = [
+        for (final p in all)
+          if (p.hasLane && talkLaneRunning(p.state)) p,
+      ];
+      return live.length == 1 ? live.single : null;
+    }
     final lower = project.toLowerCase();
     TalkParticipant? hit;
     for (final p in _participants.values) {
@@ -352,8 +367,14 @@ class AiTalkController {
       if (p.pendingReply != null) p,
   ];
 
-  /// 이 줄의 출력이 delta 로 자라는 중이다(그 말풍선이 보이는 동안 기다림 말풍선은 숨긴다).
-  bool streaming(TalkParticipant p) => p.laneId != null && _openDelta.containsKey(p.laneId);
+  /// 이 줄의 출력이 delta 로 자라는 중이고 보이는 글이 이미 있다(그 말풍선이 보이는 동안 기다림
+  /// 말풍선은 숨긴다). 글이 아직 없는 delta(빈 줄·공백뿐)는 아무것도 보이지 않으므로 점을 숨기지 않는다.
+  bool streaming(TalkParticipant p) {
+    final id = p.laneId;
+    if (id == null) return false;
+    final open = _openDelta[id];
+    return open != null && open.output!.text.trim().isNotEmpty;
+  }
 
   /// 단조 시계(기다림의 시간 초과를 화면이 판단한다).
   Duration get monotonicNow => _clock();
@@ -373,8 +394,14 @@ class AiTalkController {
   }
 
   /// 이 보내기는 보내지 못했다(실패·전달 불명): 그 요청을 기다리는 줄에서 빼고, 더 기다릴 보내기가
-  /// 없으면 "연결이 끊겼습니다". [routeError] 면(아무것도 보내지 않음, 카드가 대신한다) 표시를 끈다.
-  void _dropRequest(String crid, {String? agentId, bool routeError = false}) {
+  /// 없으면 [end](기본 "연결이 끊겼습니다"). [routeError] 면(아무것도 보내지 않음, 카드가 대신한다)
+  /// 표시를 끈다.
+  void _dropRequest(
+    String crid, {
+    String? agentId,
+    bool routeError = false,
+    PendingReplyEnd end = PendingReplyEnd.linkLost,
+  }) {
     for (final p in _participants.values) {
       if (agentId != null && p.agentId != agentId) continue;
       final w = p.pendingReply;
@@ -382,7 +409,7 @@ class AiTalkController {
       if (routeError) {
         p.pendingReply = null;
       } else {
-        w.end ??= PendingReplyEnd.linkLost;
+        w.end ??= end;
       }
     }
   }
@@ -823,12 +850,7 @@ class AiTalkController {
     p.apply(s);
     // lane 이 멈췄다(꺼짐·오류·재승인 필요): 답 없이 기다림이 끝난다. `idle`·`no_reply` 는 추정일
     // 뿐이라 끝내지 않는다(답은 세션 로그에서 늦게 올 수 있다).
-    if (const {
-      TalkAgentState.offline,
-      TalkAgentState.error,
-      TalkAgentState.installed,
-      TalkAgentState.needsReapproval,
-    }.contains(s.state)) {
+    if (talkLaneStopped(s.state)) {
       p.pendingReply?.end ??= PendingReplyEnd.stopped;
     }
     if (_locked) p.excerpt = null;
@@ -956,7 +978,12 @@ class AiTalkController {
         ..deliveryQueued = false;
       final crid = m?.clientRequestId;
       if (crid != null && (state == AiDelivery.failed || state == AiDelivery.deliveryUnknown)) {
-        _dropRequest(crid, agentId: d.agentId);
+        // 실행 중인 lane 이 없었다: 연결 문제가 아니라 멈춘 에이전트다.
+        _dropRequest(
+          crid,
+          agentId: d.agentId,
+          end: d.reason == 'not_running' ? PendingReplyEnd.stopped : PendingReplyEnd.linkLost,
+        );
       }
     }
   }
@@ -1091,9 +1118,11 @@ class AiTalkController {
 
   void _onOutput(TalkLaneEvent e, AiMessageOutput o, int? seq, DateTime at) {
     _stopTyping(e);
-    // 보낸 뒤의 다음 출력(화면 카드 포함)이 답이다: 기다림 말풍선을 이것이 대신한다.
+    // 보낸 뒤의 다음 출력(화면 카드 포함)이 답이다: 기다림 말풍선을 이것이 대신한다. 보이는 글이 없는
+    // 출력과 화면에 되비친 내 입력은 답이 아니다.
     final p = _entryOf(e);
-    if (p != null && (p.pendingReply?.answeredBy(seq) ?? false)) p.pendingReply = null;
+    final w = p?.pendingReply;
+    if (p != null && w != null && w.answeredBy(seq) && _isReply(w, o)) p.pendingReply = null;
     final open = _openDelta[e.laneId];
     if (open != null && open.output!.messageId == o.messageId) {
       _openDelta.remove(e.laneId);
@@ -1128,6 +1157,34 @@ class AiTalkController {
     _tagScheduledOutput(m, e.agentId, e.project);
     _insert(m);
   }
+
+  /// [o] 가 기다림 [w] 의 답이다: 보이는 글이 있고(가린 출력은 글이 없어도 답), 화면 블록이면 이
+  /// 기기가 보낸 글의 되비침만은 아니다(줄 앞 프롬프트 문자·공백은 빼고 비교; 보낸 글 안에 들어 있고
+  /// 그 절반 이상이면 되비침. 짧은 답이 질문 속 낱말과 같아도 답으로 본다).
+  bool _isReply(PendingReply w, AiMessageOutput o) {
+    if (o.masked) return true;
+    final out = _foldEcho(o.text);
+    if (out.isEmpty) return false;
+    if (!o.screen) return true;
+    for (final crid in w.requests) {
+      final sent = _userByRequest(crid)?.text;
+      if (sent == null) continue;
+      final s = _foldEcho(sent);
+      if (s.contains(out) && out.length * 2 >= s.length) return false;
+    }
+    return true;
+  }
+
+  static final _promptLead = RegExp(r'^[\s>❯›»$#]+');
+  static final _spaces = RegExp(r'\s+');
+
+  /// 줄마다 앞의 프롬프트 문자·공백을 빼고 공백을 하나로 접는다.
+  static String _foldEcho(String s) => s
+      .split('\n')
+      .map((l) => l.replaceFirst(_promptLead, ''))
+      .join(' ')
+      .replaceAll(_spaces, ' ')
+      .trim();
 
   // ------------------------------------------------------------ history
 
@@ -1549,11 +1606,14 @@ class AiTalkController {
     _items.add(item);
     // 보내는 즉시 받을 에이전트 쪽에 기다림 말풍선을 켠다. 대상은 미리보기로 짐작하고(서버가 정한다),
     // `message.user` 의 실제 대상으로 고친다([_onUser]).
+    // 상태 추정(`idle` 등)과 상관없이 멈추지 않은 대상 줄이면 모두 기다린다.
     final routing = previewTalkRouting(text, routeParticipants, knownProjects).routing;
     if (routing != null) {
       for (final t in laneTargets(routing.targets, routing.project)) {
         final lane = t.lane;
-        if (lane != null && t.running) _awaitReply(lane, item.clientRequestId);
+        if (lane != null && lane.hasLane && !talkLaneStopped(lane.state)) {
+          _awaitReply(lane, item.clientRequestId);
+        }
       }
     }
     return item;
