@@ -338,6 +338,66 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  testWidgets('history replies (snapshot and older page) render as Markdown; history screen blocks stay plain', (t) async {
+    phone(t);
+    final h = AiUi();
+    await h.repo.connect();
+    await flush(t);
+    h.bridge.event('room.list.result', {
+      'rooms': [aiState()],
+    }, crid: h.bridge.crid(h.bridge.last('room.list')));
+    await flush(t);
+    Map<String, Object?> hist(int seq, Map<String, Object?> p) => {
+      'seq': seq,
+      'type': 'message.output',
+      'timestamp': '2026-12-07T00:00:00Z',
+      'payload': p,
+    };
+    h.bridge.event('sync.snapshot', {
+      'v': 1,
+      'sequence': 20,
+      'historyEpoch': epochA,
+      'gap': true,
+      'rooms': [
+        {
+          'roomId': room,
+          'state': aiState(),
+          'events': [
+            hist(19, out('m-19', '# 제목\n- **굵게**')),
+            hist(20, {...out('m-20', '# 화면\n**x**'), 'screen': true}),
+          ],
+          'more': true,
+          'history': 'ok',
+        },
+      ],
+    }, crid: h.bridge.crid(h.bridge.last('sync.request')));
+    await flush(t);
+    h.bridge.event('sync.complete', {
+      'sequence': 20,
+      'historyEpoch': epochA,
+      'historyUnavailable': <String>[],
+    }, crid: h.bridge.crid(h.bridge.last('sync.request')));
+    await flush(t);
+    await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room)));
+    await flush(t);
+    expect(find.byKey(const ValueKey('reply-md')), findsOneWidget, reason: 'the clean snapshot reply is formatted');
+    expect(find.textContaining('# 제목'), findsNothing);
+    expect(find.textContaining('# 화면'), findsOneWidget, reason: 'a history screen block stays plain text');
+
+    expect(h.repo.ai.loadOlder(room), isTrue);
+    final req = h.bridge.last('history.page');
+    await h.live(t, 'history.page.result', {
+      'v': 1,
+      'roomId': room,
+      'events': [hist(18, out('m-18', '## 이전\n**앞**'))],
+      'more': false,
+    }, crid: h.bridge.crid(req));
+    await flush(t);
+    expect(find.byKey(const ValueKey('reply-md')), findsNWidgets(2), reason: 'the older page reply is formatted');
+    expect(find.textContaining('## 이전'), findsNothing);
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('input lock keeps the text as a draft and sends nothing (lock, then link loss)', (t) async {
     phone(t);
     final h = AiUi();

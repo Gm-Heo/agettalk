@@ -166,6 +166,44 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  testWidgets('history replies render as Markdown too; history screen blocks stay plain text', (t) async {
+    phone(t);
+    final h = TalkUi();
+    await h.online(t);
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup), reduceMotion: true));
+    await flush(t);
+    final req = h.bridge.last('history.page');
+    await h.ev(t, 'history.page.result', {
+      'roomId': talkGroup,
+      'events': [
+        {
+          'seq': 3,
+          'type': 'message.output',
+          'timestamp': '2026-12-07T00:00:00Z',
+          'payload': laneOutput('o2', '## Screen\n**raw**', screen: true),
+        },
+        {
+          'seq': 2,
+          'type': 'message.output',
+          'timestamp': '2026-12-07T00:00:00Z',
+          'payload': laneOutput('o1', '## Plan\n**bold** step'),
+        },
+        {
+          'seq': 1,
+          'type': 'message.user',
+          'timestamp': '2026-12-07T00:00:00Z',
+          'payload': groupUser(deviceId: 'other-device', text: '@claude plan'),
+        },
+      ],
+      'hasMore': false,
+    }, crid: h.bridge.crid(req));
+    expect(find.byKey(const ValueKey('reply-md')), findsOneWidget, reason: 'the clean history reply is formatted');
+    expect(find.text('Plan'), findsOneWidget);
+    expect(find.textContaining('## Plan'), findsNothing);
+    expect(find.textContaining('## Screen\n**raw**'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('typing dots animate when animations are allowed', (t) async {
     phone(t);
     final h = TalkUi();

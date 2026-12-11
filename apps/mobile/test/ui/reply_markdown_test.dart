@@ -150,6 +150,61 @@ void main() {
     expect(find.byKey(const ValueKey('reply-md')), findsNothing);
   });
 
+  testWidgets('single tildes are literal; only ~~double~~ strikes through', (t) async {
+    await t.pumpWidget(wrap(const ReplyMarkdown('작업 01:00~03:00, 나이 4~13 | 1992~2001 and ~~gone~~')));
+    final text = allText(t);
+    expect(text, contains('01:00~03:00'));
+    expect(text, contains('4~13 | 1992~2001'));
+    expect(text, isNot(contains('~~')));
+    final struck = findSpan(t, (s) => s.style?.decoration == TextDecoration.lineThrough);
+    expect(struck, isNotNull);
+    expect(struck!.toPlainText(), 'gone');
+  });
+
+  testWidgets('a TUI box table becomes a monospace, horizontally scrolling code block', (t) async {
+    const table = '┌──────┬───────┐\n│ 단계 │ 시각  │\n├──────┼───────┤\n│ 시작 │ 01:00 │\n└──────┴───────┘';
+    await t.pumpWidget(wrap(const ReplyMarkdown('● 일정입니다:\n\n$table\n\n끝.')));
+    final code = find.byKey(const ValueKey('reply-md-code'));
+    expect(code, findsOneWidget);
+    final txt = t.widget<Text>(find.descendant(of: code, matching: find.byType(Text)));
+    expect(txt.data, table);
+    expect(txt.softWrap, isFalse);
+    expect(txt.style?.fontFamily, 'JetBrainsMono');
+    // `┌` 줄은 문단으로 갈라지지 않는다: 코드 블록 밖 글에는 상자 문자가 없다.
+    final outside = t
+        .widgetList<RichText>(find.byType(RichText))
+        .where((r) => !r.text.toPlainText().contains('│'))
+        .map((r) => r.text.toPlainText())
+        .join('\n');
+    expect(outside, isNot(contains('┌')));
+    expect(allText(t), contains('일정입니다:'));
+    expect(allText(t), contains('끝.'));
+  });
+
+  testWidgets('a ●-prefixed TUI capture loses the marker and its 2-space indent', (t) async {
+    await t.pumpWidget(wrap(const ReplyMarkdown('● 첫 줄입니다\n  이어지는 줄\n\n  - 하나\n  - 둘')));
+    final text = allText(t);
+    expect(text, isNot(contains('●')));
+    expect(text, contains('첫 줄입니다'));
+    expect(find.text('•'), findsNWidgets(2));
+    expect(find.byKey(const ValueKey('reply-md-code')), findsNothing);
+  });
+
+  test('clean Markdown is passed through unchanged', () {
+    const clean = '# T\n\n- a\n  - b\n\n```\n● not a marker\n┌─┐\n```\n\n    indented code\n\n| x | y |\n|---|---|\n| 1 | 2 |';
+    expect(identical(normalizeReplyText(clean), clean), isTrue);
+    const plain = 'just **text** with ~ and 4~13';
+    expect(identical(normalizeReplyText(plain), plain), isTrue);
+  });
+
+  test('TUI normalization: marker, dedent, box fencing', () {
+    expect(
+      normalizeReplyText('● 답\n  ┌─┐\n  │a│\n  └─┘\n  끝'),
+      '답\n```\n┌─┐\n│a│\n└─┘\n```\n끝',
+    );
+    expect(normalizeReplyText('위\n──────\n아래'), '위\n```\n──────\n```\n아래');
+  });
+
   test('only final, non-screen, unmasked output renders as Markdown', () {
     AiOutputItem item({bool screen = false, bool masked = false, bool isFinal = true}) =>
         AiOutputItem(messageId: 'm', generation: 1, text: '# x', isFinal: isFinal)
