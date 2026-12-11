@@ -45,7 +45,10 @@
 //! resume <id>`) when that log is still there, and ties it at once from its current end
 //! ([`ReplyPlan::resume`]): rules 2 and 5 do not apply (the Bridge's own record named it), rule
 //! 3 does, and rule 4 lets only the same room tie it again. What the CLI logs before the first
-//! write is skipped (the old conversation is never posted again).
+//! write is skipped (the old conversation is never posted again). Nor is the CLI's redraw of it
+//! on the screen before that write ([`ReplySource::redraws_old`]; the owner's PC, 2026-12-11:
+//! `claude --resume` printed the old turns, relay frames included, and they were posted as new
+//! replies), unless the process ends by itself.
 //!
 //! # A new file of the same process (`/clear`, `/new`, `/resume` in the CLI)
 //! The CLI starts another session file itself. A tied source keeps the texts written since the
@@ -838,6 +841,15 @@ impl ReplySource {
         !self.gave_up && (!self.tied || self.resumed) && self.first_write.is_none()
     }
 
+    /// It continues a remembered conversation whose log it follows, and nothing was written
+    /// yet: what the CLI shows now is its redraw of the old conversation (`claude --resume`,
+    /// `codex resume` print the old turns, the prompts the Bridge typed included), which the
+    /// earlier starts posted from the log already. The actor does not post it again unless the
+    /// process ends by itself (a failed resume must be seen).
+    pub fn redraws_old(&self) -> bool {
+        !self.gave_up && self.resumed && self.bound() && self.first_write.is_none()
+    }
+
     /// Where the screen's blocks go now (real time; see the module docs).
     pub fn screen(&self, now: Instant) -> ScreenGate {
         let until = |t: Instant| {
@@ -851,8 +863,9 @@ impl ReplySource {
         if self.gave_up {
             ScreenGate::Pass
         } else if self.bound() && self.first_write.is_none() {
-            // A continued conversation before its first write: the log has nothing new, so
-            // the screen passes as at any start (a failed resume must be seen).
+            // A continued conversation before its first write: the log has nothing new. The
+            // screen is the CLI's redraw of the old conversation ([`Self::redraws_old`]): the
+            // actor drops it, and lets it pass only if the process ends by itself.
             ScreenGate::Pass
         } else if self.bound() {
             self.unseen
