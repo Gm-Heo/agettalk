@@ -56,6 +56,7 @@ use crate::rooms::{ChangeDone, ChangeError, ChangeOutcome, ChangeRequest};
 pub(super) use crate::rooms::talk::GROUP_CAPABILITY;
 
 mod orch_wire;
+mod images;
 mod talk_ex;
 pub(crate) use orch_wire::OrchStartup;
 
@@ -404,6 +405,8 @@ pub(crate) struct GroupLive {
     live: OnceLock<Weak<Live>>,
     st: Mutex<GroupSt>,
     icons: Mutex<IconLimit>,
+    /// `image.get` parts per device ([`crate::rooms::talk::IMAGE_PARTS_PER_MINUTE`]).
+    image_gets: Mutex<IconLimit>,
     /// `participant.start` one at a time (B7): the lane look-up, the running count, the lane's
     /// creation and its start are one step, so two starts never make two lanes or a ninth.
     starts: tokio::sync::Mutex<()>,
@@ -1720,6 +1723,12 @@ impl AiLive {
         self.group.st().transcript(group).post(agent, text, seq);
     }
 
+    /// An image post of `agent` in `group` for the relay: its caption only (MCP `send_image`).
+    pub(super) fn relay_image(&self, group: &str, agent: &str, caption: Option<&str>) {
+        let seq = self.log.progress().map_or(0, |p| p.seq);
+        self.group.st().transcript(group).image(agent, caption, seq);
+    }
+
     /// The history of the chat room `_room` stopped recording (`seq::lock_room`): see
     /// [`Self::group_scrub`]. The in-memory state is shared by every chat room, so all of them
     /// are scrubbed (fail closed: one history store backs them all).
@@ -2669,7 +2678,9 @@ impl AiLive {
         // Device permission first (PROTOCOL §12.2).
         let device_perm = match frame.kind.as_str() {
             "group.create" => perm::ROOM_CREATE,
-            "ai.projects.list" | "agent.icon" | "task.get" | "schedule.list" => perm::ROOM_READ,
+            "ai.projects.list" | "agent.icon" | "image.get" | "task.get" | "schedule.list" => {
+                perm::ROOM_READ
+            }
             _ => perm::ROOM_WRITE,
         };
         if !rec.has(device_perm) {
@@ -2681,7 +2692,7 @@ impl AiLive {
                 return refuse(RoomError::PermDenied.code());
             };
             let acl = match frame.kind.as_str() {
-                "ai.projects.list" | "agent.icon" | "task.get" | "schedule.list" => {
+                "ai.projects.list" | "agent.icon" | "image.get" | "task.get" | "schedule.list" => {
                     RoomPermission::View
                 }
                 "participant.start" | "participant.stop" => RoomPermission::Connect,
@@ -2745,6 +2756,10 @@ impl AiLive {
             },
             "agent.icon" => match serde_json::from_value::<AgentIcon>(p) {
                 Ok(x) => self.agent_icon(live, device, x, crid).await,
+                Err(_) => invalid(),
+            },
+            "image.get" => match serde_json::from_value::<crate::rooms::talk::ImageGet>(p) {
+                Ok(x) => self.image_get(live, device, x, crid).await,
                 Err(_) => invalid(),
             },
             "talk.stop_exchange" => {

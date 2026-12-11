@@ -72,6 +72,20 @@ abstract final class TalkLimits {
   static const int maxIconBytes = 32 * 1024;
   static const int maxIconBase64 = ((maxIconBytes + 2) ~/ 3) * 4;
 
+  /// 에이전트 이미지(설계 §6.3): 원본 5 MiB, 한 변 8192, 캡션 500 B (Rust `MAX_IMAGE_BYTES`,
+  /// `image::MAX_SIDE`, `MAX_CAPTION_BYTES`).
+  static const int maxImageBytes = 5 * 1024 * 1024;
+  static const int maxImageSide = 8192;
+  static const int maxImageCaptionBytes = 500;
+
+  /// 가로×세로 합 24 MP (Rust `image::MAX_PIXELS`): 디코드하면 RGBA 약 96 MiB.
+  static const int maxImagePixels = 24000000;
+
+  /// `image.get.result` 한 조각 144 KiB(Rust `IMAGE_PART_BYTES`), 조각 수 ≤ 36.
+  static const int imagePartBytes = 144 * 1024;
+  static const int maxImageParts = (maxImageBytes + imagePartBytes - 1) ~/ imagePartBytes;
+  static const int maxImagePartBase64 = ((imagePartBytes + 2) ~/ 3) * 4;
+
   /// 이름 규칙 256 B.
   static const int maxNameBytes = AiLimits.maxNameBytes;
 
@@ -1096,12 +1110,94 @@ class TalkIconResult extends TalkPayload {
   String toString() => 'TalkIconResult($agentId, ${bytes.length} B)';
 }
 
+/// `image.get.result` (비영속, 요청 기기에만): 에이전트 이미지의 한 조각. 형식·크기·조각 번호만
+/// 확인한다(조각을 이은 전체의 매직·크기는 컨트롤러가 본다). **디코딩은 하지 않는다.**
+class TalkImageResult extends TalkPayload {
+  const TalkImageResult({
+    required this.roomId,
+    required this.imageId,
+    required this.mime,
+    required this.bytes,
+    required this.part,
+    required this.parts,
+    required this.data,
+  });
+
+  @override
+  final String roomId;
+  final String imageId;
+  final String mime;
+
+  /// 전체 이미지 크기.
+  final int bytes;
+  final int part;
+  final int parts;
+  final Uint8List data;
+
+  static TalkImageResult fromPayload(Map<String, Object?> p) {
+    final r = _reader(p, 'image.get.result', const {
+      'roomId',
+      'imageId',
+      'mime',
+      'bytes',
+      'part',
+      'parts',
+      'data',
+    });
+    final bytes = r.integer('bytes', min: 1, max: TalkLimits.maxImageBytes);
+    final parts = r.integer('parts', min: 1, max: TalkLimits.maxImageParts);
+    final part = r.integer('part', max: TalkLimits.maxImageParts - 1);
+    if (part >= parts ||
+        parts != (bytes + TalkLimits.imagePartBytes - 1) ~/ TalkLimits.imagePartBytes) {
+      throw const ProtocolException.invalid('image.get.result: part');
+    }
+    final Uint8List data;
+    try {
+      data = base64.decode(r.string('data', maxBytes: TalkLimits.maxImagePartBase64));
+    } on FormatException {
+      throw const ProtocolException.invalid('image.get.result.data: not base64');
+    }
+    final want = part + 1 == parts
+        ? bytes - (parts - 1) * TalkLimits.imagePartBytes
+        : TalkLimits.imagePartBytes;
+    if (data.length != want) {
+      throw const ProtocolException.invalid('image.get.result.data: size');
+    }
+    return TalkImageResult(
+      roomId: r.protocolId('roomId'),
+      imageId: r.protocolId('imageId'),
+      mime: r.oneOf('mime', talkImageMimes),
+      bytes: bytes,
+      part: part,
+      parts: parts,
+      data: data,
+    );
+  }
+
+  @override
+  String toString() => 'TalkImageResult($imageId, $part/$parts)';
+}
+
+/// [bytes] 가 [mime] 의 시그니처로 시작하는지(디코드 전 확인).
+bool talkImageMagicMatches(String mime, Uint8List bytes) {
+  bool starts(List<int> m, [int at = 0]) =>
+      bytes.length >= at + m.length && m.indexed.every((e) => bytes[at + e.$1] == e.$2);
+  return switch (mime) {
+    'image/png' => starts(_pngMagic),
+    'image/jpeg' => starts(const [0xff, 0xd8, 0xff]),
+    'image/gif' => starts(ascii.encode('GIF87a')) || starts(ascii.encode('GIF89a')),
+    'image/webp' => starts(ascii.encode('RIFF')) && starts(ascii.encode('WEBP'), 8),
+    _ => false,
+  };
+}
+
 /// 단체방 type (lane 이 아닌 것).
 const Set<String> talkOnlyTypes = {
   MessageTypes.participantState,
   MessageTypes.messageRouteError,
   MessageTypes.aiProjectsListResult,
   MessageTypes.agentIconResult,
+  MessageTypes.imageGetResult,
   MessageTypes.relayStep,
   MessageTypes.talkExchange,
 };
@@ -1130,6 +1226,7 @@ TalkPayload? _decodeGroupFrame(String type, Map<String, Object?> p) => switch (t
   MessageTypes.messageRouteError => TalkRouteErrorEvent.fromPayload(p),
   MessageTypes.aiProjectsListResult => TalkProjectList.fromPayload(p),
   MessageTypes.agentIconResult => TalkIconResult.fromPayload(p),
+  MessageTypes.imageGetResult => TalkImageResult.fromPayload(p),
   MessageTypes.relayStep => TalkRelayStep.fromPayload(p),
   MessageTypes.talkExchange => TalkExchange.fromPayload(p),
   MessageTypes.historyPageResult when TalkHistoryWire.isGroupPage(p) =>
@@ -1278,6 +1375,20 @@ abstract final class TalkCommands {
       'roomId': roomId,
       'agentId': agentId,
       'iconId': iconId,
+    });
+  }
+
+  /// 에이전트 이미지의 한 조각(§12.2 `image.get`).
+  static Envelope imageGet(String roomId, String imageId, {int part = 0}) {
+    _id('roomId', roomId);
+    _id('imageId', imageId);
+    if (part < 0 || part >= TalkLimits.maxImageParts) {
+      throw const ProtocolException.invalid('image part out of range');
+    }
+    return _cmd(MessageTypes.imageGet, {
+      'roomId': roomId,
+      'imageId': imageId,
+      if (part != 0) 'part': part,
     });
   }
 

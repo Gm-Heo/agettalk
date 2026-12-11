@@ -217,6 +217,15 @@ pub(super) fn open_owner_file(p: &Path, max: u64) -> Result<std::fs::File, Owner
     Ok(file)
 }
 
+/// Device and inode of an open file.
+pub(super) fn handle_id(f: &std::fs::File) -> io::Result<FileId> {
+    let m = f.metadata()?;
+    Ok(FileId::Unix {
+        dev: m.dev(),
+        ino: m.ino(),
+    })
+}
+
 /// Device and inode of the folder at `p`, links followed (`stat`).
 pub(super) fn dir_id(p: &Path) -> io::Result<FileId> {
     let m = std::fs::metadata(p)?;
@@ -224,6 +233,38 @@ pub(super) fn dir_id(p: &Path) -> io::Result<FileId> {
         dev: m.dev(),
         ino: m.ino(),
     })
+}
+
+/// Device and inode of the folder at `p` itself, never followed: `open(O_RDONLY | O_DIRECTORY |
+/// O_NOFOLLOW | O_CLOEXEC)` (a link fails with `ELOOP`, anything but a folder with `ENOTDIR`),
+/// then `fstat` of the handle.
+pub(super) fn folder_id_nofollow(p: &Path) -> Result<FileId, super::RoomFileError> {
+    use super::RoomFileError;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(p)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => RoomFileError::Link,
+            // Some kernels answer `ENOTDIR` for a link with `O_DIRECTORY`; tell them apart.
+            _ if is_link(p).unwrap_or(false) => RoomFileError::Link,
+            Some(libc::ENOTDIR) => RoomFileError::NotFile,
+            _ => RoomFileError::Unreadable,
+        })?;
+    let m = file.metadata().map_err(|_| RoomFileError::Unreadable)?;
+    if !m.is_dir() {
+        return Err(RoomFileError::NotFile);
+    }
+    Ok(FileId::Unix {
+        dev: m.dev(),
+        ino: m.ino(),
+    })
+}
+
+/// How many names (hard links) the open file has (`fstat`'s `st_nlink`).
+pub(super) fn link_count(f: &std::fs::File) -> io::Result<u64> {
+    Ok(f.metadata()?.nlink())
 }
 
 pub(super) fn name_is_not_device(_name: &str) -> bool {

@@ -127,7 +127,7 @@ pub const GROUP_COMMIT_MAX: usize = 64;
 /// title, detail and options; `confirm.card.update`: its answer or end; PROTOCOL §13.7).
 /// `schedule.list.result` is an answer to one device and is never stored. None of them is an
 /// [`OUTPUT_KINDS`] kind (retention).
-pub const PERSISTENT_KINDS: [&str; 22] = [
+pub const PERSISTENT_KINDS: [&str; 23] = [
     "room.state",
     "room.deleted",
     "room.history_cleared",
@@ -152,6 +152,9 @@ pub const PERSISTENT_KINDS: [&str; 22] = [
     "relay.step",
     // The agents' talk of a message (PROTOCOL §12.3, design §6.2): ids and counts only.
     "talk.exchange",
+    // An agent's image post (MCP `send_image`, design §6.3): id, type, size and caption only;
+    // the bytes are in the image tables (`images.rs`), never in an event.
+    "message.image",
 ];
 
 /// The kinds a flood of output makes: dropped before any other kind (retention, AI-D7).
@@ -179,8 +182,9 @@ const MAX_ROOM_ID: usize = 128;
 const QUEUE: usize = 256;
 /// Rows one [`History::range`] call looks at, matching or not.
 const RANGE_SCAN_ROWS: usize = 4096;
-/// `PRAGMA user_version`.
-const VERSION: u32 = 1;
+/// `PRAGMA user_version`. Version 2 adds the image tables (`images.rs`); a version 1 file is
+/// brought up to it when it is opened ([`images::upgrade`]).
+const VERSION: u32 = 2;
 /// The schema number in each seal's associated data.
 const SEAL_SCHEMA: u32 = 1;
 const EVENT_TABLE: &str = "history.event";
@@ -619,6 +623,8 @@ pub(crate) struct Limits {
     pub(crate) room_output_events: u64,
     pub(crate) room_bytes: u64,
     pub(crate) total_bytes: u64,
+    /// The image tables' own limits (`images.rs`).
+    pub(crate) images: images::ImageLimits,
 }
 
 impl Default for Limits {
@@ -628,6 +634,7 @@ impl Default for Limits {
             room_output_events: MAX_ROOM_OUTPUT_EVENTS,
             room_bytes: MAX_ROOM_BYTES,
             total_bytes: MAX_TOTAL_BYTES,
+            images: images::ImageLimits::default(),
         }
     }
 }
@@ -909,7 +916,7 @@ fn read_facts(conn: &Connection, sealer: &Sealer) -> Result<Facts, DbError> {
     if version != VERSION {
         return Err(corrupt("the history has no schema"));
     }
-    db::check_objects(conn, &[V1])?;
+    db::check_objects(conn, &[V1, images::V2])?;
 
     let mut q = conn.prepare("SELECT k, v FROM meta")?;
     let meta: Vec<(String, Vec<u8>)> = q
@@ -1000,7 +1007,7 @@ fn create(
         .ok_or(DbError::Exhausted("history sequence overflow"))?;
     to_i64(next)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for (_, sql) in V1 {
+    for (_, sql) in V1.iter().chain(images::V2) {
         tx.execute_batch(sql)?;
     }
     tx.pragma_update(None, "user_version", VERSION)?;
@@ -1188,6 +1195,8 @@ impl Db {
         let mut existing = None;
         if is_regular_file(&path)? {
             let opened = connect(&path, &opts.key.cipher, false).and_then(|conn| {
+                // A version 1 file gets the image tables first (one transaction).
+                images::upgrade(&conn)?;
                 let facts = read_facts(&conn, &sealer)?;
                 Ok((conn, facts))
             });
@@ -1438,6 +1447,8 @@ impl Db {
                 .map_err(|e| s(e.into()))?;
             tx.execute("DELETE FROM event WHERE room_id = ?1", params![room_id])
                 .map_err(|e| s(e.into()))?;
+            // Its images go with its events (SEC-TALK-18).
+            images::delete_room_images(&tx, room_id).map_err(s)?;
             set_floor(&tx, room_id, floor).map_err(s)?;
             if !rows.is_empty() {
                 let mut insert = tx
@@ -1502,7 +1513,24 @@ impl Db {
     /// first event that is not older, or whose time can't be read (see [`event_time`]): a clock
     /// that went backwards keeps events rather than dropping newer ones. Says how many went, and
     /// whether an unreadable time stopped it.
+    ///
+    /// Images older than the cutoff go too, in their own commit **after** the events: a failing
+    /// image trim never keeps the events (the owner's retention period) from going. Its error is
+    /// not the result: the next pass tries again, and a commit that failed stopped the history
+    /// (its state shows it).
     fn trim_before(
+        &mut self,
+        cutoff: time::OffsetDateTime,
+        max: usize,
+    ) -> Result<TrimmedBefore, HistoryError> {
+        let events = self.trim_events_before(cutoff, max);
+        if self.stopped.is_none() {
+            let _ = self.trim_images_before(cutoff.unix_timestamp());
+        }
+        events
+    }
+
+    fn trim_events_before(
         &mut self,
         cutoff: time::OffsetDateTime,
         max: usize,
@@ -2622,3 +2650,14 @@ pub use tasks::{
 /// Tests of `tasks`, using the helpers of `tests`.
 #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
 mod task_tests;
+
+/// Images agents posted (schema version 2, MCP `send_image`).
+mod images;
+pub use images::{
+    IMAGE_MIMES, IMAGE_PART_BYTES, ImagePart, MAX_IMAGE_BYTES, MAX_IMAGE_PARTS, MAX_ROOM_IMAGE_BYTES,
+    MAX_ROOM_IMAGES, MAX_TOTAL_IMAGE_BYTES, NewImage,
+};
+
+/// Tests of `images`, using the helpers of `tests`.
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+mod image_tests;

@@ -15,6 +15,11 @@ use std::collections::HashMap;
 
 /// `say_to` calls per owner message at most (owner decision 2026-12-11).
 pub(crate) const MAX_EXCHANGES: u8 = 10;
+/// `send_image` posts per owner message at most, all agents of the room together (design §6.3).
+pub(crate) const MAX_IMAGES_PER_MESSAGE: u8 = 10;
+/// The line a lane with MCP gets while images may still be posted for the message.
+pub(crate) const IMAGE_HINT: &str =
+    "이미지를 보여 주려면 방 폴더에 저장한 뒤 agettalk 도구 send_image(path, caption)로 올리세요.";
 /// The deepest step an exchange makes (each ask and each relay-back is one deeper than the turn
 /// it came from): never more than every ask and its answer in a row.
 pub(crate) const MAX_DEPTH: u8 = 2 * MAX_EXCHANGES + 1;
@@ -86,6 +91,9 @@ pub(crate) struct Exchange {
     pub(crate) capped: bool,
     /// `talk.exchange{running}` went out and `ended` (or `stopped`) not yet.
     pub(crate) running: bool,
+    /// `send_image` posts taken (or under way) for this message (design §6.3): at most
+    /// [`MAX_IMAGES_PER_MESSAGE`], all agents together.
+    pub(crate) images: u8,
     /// Asking agent → its open ask.
     pub(crate) pending: HashMap<String, Pending>,
 }
@@ -101,6 +109,7 @@ impl Exchange {
             stopped: false,
             capped: false,
             running: false,
+            images: 0,
             pending: HashMap::new(),
         }
     }
@@ -108,6 +117,33 @@ impl Exchange {
     /// Asks left for this owner message.
     pub(crate) fn remaining(&self) -> u8 {
         MAX_EXCHANGES.saturating_sub(self.used)
+    }
+
+    /// Takes one image post of `caller_turn` (the caller's own turn, as [`Exchange::check`]):
+    /// `Err` is the wire code. Give it back with [`Exchange::image_failed`] if it fails.
+    pub(crate) fn take_image(&mut self, caller_turn: Option<&str>) -> Result<(), &'static str> {
+        if caller_turn != Some(self.gmid.as_str()) {
+            return Err("image.no_conversation");
+        }
+        if self.stopped {
+            return Err("image.stopped");
+        }
+        if self.images >= MAX_IMAGES_PER_MESSAGE {
+            return Err("image.limit");
+        }
+        self.images += 1;
+        Ok(())
+    }
+
+    /// Whether an image may still be posted for this message (the image hint is shown only
+    /// then): not stopped by the owner, not all taken.
+    pub(crate) fn images_open(&self) -> bool {
+        !self.stopped && self.images < MAX_IMAGES_PER_MESSAGE
+    }
+
+    /// An image taken with [`Exchange::take_image`] was not posted.
+    pub(crate) fn image_failed(&mut self) {
+        self.images = self.images.saturating_sub(1);
     }
 
     /// Whether `caller` may ask now. `caller_turn`: the owner message of the turn its lane is in
@@ -196,6 +232,35 @@ mod tests {
         // Nothing left, or nobody to ask: no hint.
         assert_eq!(hint(&others, 0), None);
         assert_eq!(hint(&[], 10), None);
+    }
+
+    #[test]
+    fn images_are_counted_per_message_in_the_callers_turn() {
+        let mut x = Exchange::new("g1", "dev", "hi", 1);
+        assert_eq!(x.take_image(None), Err("image.no_conversation"));
+        assert_eq!(x.take_image(Some("g0")), Err("image.no_conversation"));
+        for _ in 0..MAX_IMAGES_PER_MESSAGE {
+            assert_eq!(x.take_image(Some("g1")), Ok(()));
+        }
+        assert_eq!(x.take_image(Some("g1")), Err("image.limit"));
+        // One that failed is given back.
+        x.image_failed();
+        assert_eq!(x.take_image(Some("g1")), Ok(()));
+        // The say_to count is its own.
+        assert_eq!(x.remaining(), MAX_EXCHANGES);
+        assert!(!x.images_open());
+    }
+
+    /// Once the owner stopped the talk no image is taken, and the hint is gone.
+    #[test]
+    fn a_stopped_exchange_takes_no_image() {
+        let mut x = Exchange::new("g1", "dev", "hi", 1);
+        assert!(x.images_open());
+        x.stopped = true;
+        assert!(!x.images_open());
+        assert_eq!(x.take_image(Some("g1")), Err("image.stopped"));
+        assert_eq!(x.take_image(Some("g0")), Err("image.no_conversation"));
+        assert_eq!(x.images, 0);
     }
 
     #[test]

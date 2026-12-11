@@ -605,6 +605,33 @@ async fn per_run_rate_limit() {
     ok(&f.b.list_projects(a, NoArgs {}).await);
 }
 
+/// `send_image`: 6 a minute per run (refusals of the group count too), then `rate.limited`
+/// before the group is asked; a caption with a live token never reaches the group.
+#[tokio::test]
+async fn send_image_rate_and_secret() {
+    let f = fx().await;
+    let a = binding_of(&H::lane_run("ag-a", "p"));
+    let img = |caption: Option<String>| crate::mcp::tools::SendImageArgs {
+        path: "out/chart.png".into(),
+        caption,
+    };
+    for _ in 0..RateClass::Image.limit() {
+        // The fake group has no images: its own refusal, after the limiter took the call.
+        let o = f.b.send_image(a.clone(), img(None)).await;
+        assert_eq!(code(&o), Some("feature.disabled"));
+    }
+    let o = f.b.send_image(a.clone(), img(None)).await;
+    assert_eq!(code(&o), Some("rate.limited"));
+    f.clock.advance(Duration::from_secs(61));
+    let token = f
+        .tokens
+        .issue(crate::mcp::auth::tests::binding("ag-a", "ses-x"))
+        .unwrap();
+    let tok = token.expose().to_owned();
+    let o = f.b.send_image(a, img(Some(format!("see {tok}")))).await;
+    assert_eq!(code(&o), Some("message.contains_secret"));
+}
+
 /// `get_messages`: at most `MAX_MESSAGES_BYTES` of text, `more` when cut; one message over the
 /// budget alone keeps its entry without text; a redacted one has no text.
 #[tokio::test]
@@ -620,6 +647,7 @@ async fn get_messages_output_limit() {
             text: Some("x".repeat(MAX_MESSAGES_BYTES + 1)),
             redacted: false,
             to: None,
+            image_id: None,
         });
         m.push(GroupMessage {
             seq: 2,
@@ -628,6 +656,7 @@ async fn get_messages_output_limit() {
             text: None,
             redacted: true,
             to: None,
+            image_id: None,
         });
         for seq in 3..8 {
             m.push(GroupMessage {
@@ -637,6 +666,7 @@ async fn get_messages_output_limit() {
                 text: Some("y".repeat(10 * 1024)),
                 redacted: false,
                 to: None,
+                image_id: None,
             });
         }
     }
@@ -749,6 +779,7 @@ async fn secrets_are_never_posted_or_read_back() {
         text: Some(format!("here: {tok} and {code_t}")),
         redacted: false,
         to: None,
+        image_id: None,
     });
     let o =
         f.b.get_messages(

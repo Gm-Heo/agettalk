@@ -620,6 +620,97 @@ void main() {
     });
   });
 
+  group('message.image / image.get.result (설계 §6.3)', () {
+    test('message.image: persisted, no bytes, bounded', () {
+      final r = talk('message.image', agentImage(), seq: 5) as TalkAgentImage;
+      expect(r.imageId, 'img-1');
+      expect((r.mime, r.width, r.height, r.bytes), ('image/png', 640, 480, 1000));
+      expect(r.caption, 'chart');
+      expect(r.groupMessageId, 'gmsg-1');
+      expect(talkOrchPersistedTypes, contains('message.image'));
+      expect(MessageTypes.serverToClient, contains('message.image'));
+      expect(talk('message.image', agentImage(caption: null)), isA<TalkAgentImage>());
+      // Bytes, a URL, or anything else unknown: refused.
+      for (final extra in ['data', 'url']) {
+        expect(
+          () => talk('message.image', {...agentImage(), extra: 'x'}),
+          throwsProto(invalid),
+          reason: extra,
+        );
+      }
+      expect(() => talk('message.image', agentImage(mime: 'image/svg+xml')), throwsProto(invalid));
+      expect(() => talk('message.image', agentImage(width: 8193)), throwsProto(invalid));
+      expect(() => talk('message.image', agentImage(height: 0)), throwsProto(invalid));
+      // 한 변은 맞아도 합이 24 MP 를 넘으면 거부(Rust `MAX_PIXELS`); 딱 24 MP 는 된다.
+      expect(
+        () => talk('message.image', agentImage(width: 8192, height: 8192)),
+        throwsProto(invalid),
+      );
+      expect(
+        () => talk('message.image', agentImage(width: 6000, height: 4001)),
+        throwsProto(invalid),
+      );
+      expect(talk('message.image', agentImage(width: 6000, height: 4000)), isA<TalkAgentImage>());
+      expect(
+        () => talk('message.image', agentImage(bytes: TalkLimits.maxImageBytes + 1)),
+        throwsProto(invalid),
+      );
+      expect(() => talk('message.image', agentImage(caption: 'x' * 501)), throwsProto(tooLarge));
+      expect(
+        () => talk('message.image', without(agentImage(), 'groupMessageId')),
+        throwsProto(invalid),
+      );
+    });
+
+    test('image.get.result: one part whose size fits its place', () {
+      final b = png();
+      final r = talk('image.get.result', imagePart(b, bytes: b.length, parts: 1)) as TalkImageResult;
+      expect(r.data, b);
+      expect((r.part, r.parts, r.mime), (0, 1, 'image/png'));
+      // The size of the data must be the part's.
+      expect(
+        () => talk('image.get.result', imagePart(b, bytes: b.length + 1, parts: 1)),
+        throwsProto(invalid),
+      );
+      // A part past the last, a part count that does not fit the size.
+      expect(
+        () => talk('image.get.result', imagePart(b, bytes: b.length, part: 1, parts: 1)),
+        throwsProto(invalid),
+      );
+      expect(
+        () => talk('image.get.result', imagePart(b, bytes: b.length, parts: 2)),
+        throwsProto(invalid),
+      );
+      // Two parts: the first is a full part, the last the rest.
+      const total = TalkLimits.imagePartBytes + 10;
+      final last = List<int>.filled(10, 1);
+      final r2 =
+          talk('image.get.result', imagePart(last, bytes: total, part: 1, parts: 2))
+              as TalkImageResult;
+      expect(r2.data.length, 10);
+      expect(
+        () => talk('image.get.result', imagePart(last, bytes: total, parts: 2)),
+        throwsProto(invalid),
+      );
+      expect(
+        () => talk('image.get.result', {...imagePart(b, bytes: b.length, parts: 1), 'mime': 'text/plain'}),
+        throwsProto(invalid),
+      );
+    });
+
+    test('magic bytes per type', () {
+      expect(talkImageMagicMatches('image/png', png()), isTrue);
+      expect(talkImageMagicMatches('image/jpeg', png()), isFalse);
+      expect(talkImageMagicMatches('image/jpeg', Uint8List.fromList([0xff, 0xd8, 0xff, 0xe0])), isTrue);
+      expect(talkImageMagicMatches('image/gif', Uint8List.fromList(ascii.encode('GIF89a..'))), isTrue);
+      expect(
+        talkImageMagicMatches('image/webp', Uint8List.fromList(ascii.encode('RIFF\x00\x00\x00\x00WEBPVP8 '))),
+        isTrue,
+      );
+      expect(talkImageMagicMatches('image/png', Uint8List.fromList(ascii.encode('hello'))), isFalse);
+    });
+  });
+
   group('commands', () {
     Map<String, Object?> body(Envelope e) =>
         (jsonDecode(e.encode()) as Map<String, Object?>)['payload']! as Map<String, Object?>;
@@ -675,6 +766,22 @@ void main() {
 
     test('agent.icon requires a sha256 iconId', () {
       expect(() => TalkCommands.agentIcon(talkGroup, agentClaude, 'x'), throwsProto(invalid));
+    });
+
+    test('image.get names the group and the image; part only when not 0', () {
+      final e = TalkCommands.imageGet(talkGroup, 'img-1');
+      expect(e.type, 'image.get');
+      expect(body(e), {'roomId': talkGroup, 'imageId': 'img-1'});
+      expect(body(TalkCommands.imageGet(talkGroup, 'img-1', part: 3)), {
+        'roomId': talkGroup,
+        'imageId': 'img-1',
+        'part': 3,
+      });
+      expect(
+        () => TalkCommands.imageGet(talkGroup, 'img-1', part: TalkLimits.maxImageParts),
+        throwsProto(invalid),
+      );
+      expect(MessageTypes.clientToServer, contains('image.get'));
     });
 
     test('all talk command types are client-to-server types', () {

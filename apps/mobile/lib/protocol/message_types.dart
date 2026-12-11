@@ -107,11 +107,18 @@ abstract final class MessageTypes {
   static const String aiProjectsList = 'ai.projects.list';
   static const String agentIcon = 'agent.icon';
 
+  /// 에이전트가 올린 이미지의 한 조각(§12.2, 설계 §6.3).
+  static const String imageGet = 'image.get';
+
   // 서버 → 클라이언트, AI 단체방 (§12.3).
   static const String participantState = 'participant.state';
   static const String messageRouteError = 'message.route_error';
   static const String aiProjectsListResult = 'ai.projects.list.result';
   static const String agentIconResult = 'agent.icon.result';
+  static const String imageGetResult = 'image.get.result';
+
+  /// 에이전트가 MCP `send_image`로 올린 이미지(§12.3, 영속, 바이트 없음).
+  static const String messageImage = 'message.image';
 
   /// 이어 답하기의 한 단계(§12.3, 영속, 본문 없음).
   static const String relayStep = 'relay.step';
@@ -204,6 +211,7 @@ abstract final class MessageTypes {
     talkStopExchange,
     aiProjectsList,
     agentIcon,
+    imageGet,
     taskGet,
     taskCancel,
     taskResumeHeld,
@@ -273,6 +281,8 @@ abstract final class MessageTypes {
     messageRouteError,
     aiProjectsListResult,
     agentIconResult,
+    imageGetResult,
+    messageImage,
     relayStep,
     talkExchange,
     taskState,

@@ -304,6 +304,14 @@ pub(super) fn open_owner_file(p: &Path, max: u64) -> Result<File, OwnerFileError
     Ok(file)
 }
 
+/// The file ID of an open file.
+pub(super) fn handle_id(f: &File) -> io::Result<FileId> {
+    file_id(f).map_err(|e| match e {
+        crate::exe_identity::IdentityError::Io(e) => e,
+        other => io::Error::other(other.to_string()),
+    })
+}
+
 /// The file ID of the folder (or drive root) at `p`, links followed. Opened for attributes only
 /// with every share mode, so nothing else is disturbed.
 pub(super) fn dir_id(p: &Path) -> io::Result<FileId> {
@@ -316,6 +324,46 @@ pub(super) fn dir_id(p: &Path) -> io::Result<FileId> {
         crate::exe_identity::IdentityError::Io(e) => e,
         other => io::Error::other(other.to_string()),
     })
+}
+
+/// The file ID of the folder at `p` itself, never followed: opened for attributes only with
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (the reparse point itself, not its target), then the handle must
+/// be a folder without the reparse attribute. `Link` for a link or any reparse point, `NotFile`
+/// for something else than a folder.
+pub(super) fn folder_id_nofollow(p: &Path) -> Result<FileId, super::RoomFileError> {
+    use super::RoomFileError;
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(p)
+        .map_err(|_| RoomFileError::Unreadable)?;
+    let m = file.metadata().map_err(|_| RoomFileError::Unreadable)?;
+    if m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(RoomFileError::Link);
+    }
+    if !m.is_dir() {
+        return Err(RoomFileError::NotFile);
+    }
+    handle_id(&file).map_err(|_| RoomFileError::Unreadable)
+}
+
+/// How many names (hard links) the open file has: `GetFileInformationByHandle`'s
+/// `nNumberOfLinks`.
+#[allow(unsafe_code)]
+pub(super) fn link_count(f: &File) -> io::Result<u64> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: an all-zero `BY_HANDLE_FILE_INFORMATION` (plain integers) is valid.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `f` is open for the call and `info` is a writable, aligned
+    // `BY_HANDLE_FILE_INFORMATION`, which is what the call fills.
+    let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle(), &raw mut info) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u64::from(info.nNumberOfLinks))
 }
 
 pub(super) fn name_is_not_device(name: &str) -> bool {

@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use bridge_os::chat_root::{
-    ForbiddenReason, MAX_PROJECTS, MAX_ROOT_ENTRIES, RootContext, RootError, RootWarning, UserId,
-    ValidatedRoot, create_chat_folder, is_chat_folder_name, list_projects, new_chat_folder_name,
-    open_chat_folder, open_root_checked, remove_empty_chat_folder, resolve_project, validate_root,
+    ForbiddenReason, MAX_PROJECTS, MAX_ROOT_ENTRIES, RootContext, RootError, RoomFileError,
+    RootWarning, UserId, ValidatedRoot, create_chat_folder, is_chat_folder_name, list_projects,
+    new_chat_folder_name, open_chat_folder, open_root_checked, read_room_file,
+    remove_empty_chat_folder, resolve_project, validate_root,
 };
 use bridge_os::exe_identity::HeldDir;
 
@@ -651,6 +652,110 @@ fn chat_folder_not_made_in_a_forbidden_root() {
         .filter_map(Result::ok)
         .any(|e| is_chat_folder_name(&e.file_name().to_string_lossy()));
     assert!(!made);
+}
+
+// ---- read_room_file (MCP send_image, SEC-TALK-18) ----
+
+/// A room folder with `img/a.png`, and a file outside it.
+fn room_fixture(tag: &str) -> (Temp, PathBuf) {
+    let t = Temp::new(tag);
+    let room = t.dir("room");
+    t.dir("room/img");
+    t.dir("outside");
+    fs::write(t.p("room/img/a.png"), b"PNGDATA").unwrap();
+    fs::write(t.p("room/top.png"), b"TOP").unwrap();
+    fs::write(t.p("outside/secret.png"), b"SECRET").unwrap();
+    (t, room)
+}
+
+/// Relative and absolute paths below the folder are read; `..`, a path outside, UNC, device and
+/// stream paths, a device name and an oversized file are refused before or at the read.
+#[test]
+fn sec_talk_18_room_file_paths_are_confined() {
+    let (t, room) = room_fixture("roomfile");
+    assert_eq!(read_room_file(&room, "img/a.png", 64).unwrap(), b"PNGDATA");
+    assert_eq!(read_room_file(&room, "top.png", 64).unwrap(), b"TOP");
+    // Absolute below the folder (with or without the verbatim prefix).
+    let abs = s(&t.p("room/img/a.png")).to_owned();
+    assert_eq!(read_room_file(&room, &abs, 64).unwrap(), b"PNGDATA");
+    let plain_abs = abs.trim_start_matches(r"\\?\").to_owned();
+    assert_eq!(read_room_file(&room, &plain_abs, 64).unwrap(), b"PNGDATA");
+    // Up and out, absolute outside, the folder itself.
+    for p in ["../outside/secret.png", "img/../../outside/secret.png", "./top.png", ""] {
+        assert_eq!(read_room_file(&room, p, 64), Err(RoomFileError::Refused), "{p}");
+    }
+    let outside = s(&t.p("outside/secret.png")).to_owned();
+    assert_eq!(read_room_file(&room, &outside, 64), Err(RoomFileError::Outside));
+    assert_eq!(read_room_file(&room, s(&room), 64), Err(RoomFileError::Outside));
+    // A stream, a drive in the middle, a device name, a control character.
+    for p in ["top.png:secret", "img/a.png::$DATA", "C:x.png", "img/NUL", "con.png", "a\u{1}.png"] {
+        assert!(read_room_file(&room, p, 64).is_err(), "{p}");
+    }
+    // Not a file, too large, missing.
+    assert_eq!(read_room_file(&room, "img", 64), Err(RoomFileError::NotFile));
+    assert_eq!(read_room_file(&room, "img/a.png", 3), Err(RoomFileError::TooLarge));
+    assert_eq!(read_room_file(&room, "img/none.png", 64), Err(RoomFileError::Unreadable));
+    #[cfg(windows)]
+    {
+        for p in [
+            r"\\server\share\a.png",
+            r"\\.\C:\a.png",
+            r"\\?\UNC\server\share\a.png",
+            "//server/share/a.png",
+        ] {
+            assert!(
+                matches!(
+                    read_room_file(&room, p, 64),
+                    Err(RoomFileError::Refused | RoomFileError::Outside)
+                ),
+                "{p}"
+            );
+        }
+    }
+}
+
+/// A folder on the way that is a link (junction on Windows) is refused, even though the file it
+/// reaches looks fine; so is a room folder that is itself a link.
+#[test]
+fn sec_talk_18_links_on_the_way_are_refused() {
+    let (t, room) = room_fixture("roomlink");
+    if !make_dir_link(&t.p("outside"), &t.p("room/via")) {
+        eprintln!("skipped: no directory link could be made");
+        return;
+    }
+    assert_eq!(read_room_file(&room, "via/secret.png", 64), Err(RoomFileError::Link));
+    if make_dir_link(&t.p("room"), &t.p("roomlink")) {
+        assert_eq!(
+            read_room_file(&t.p("roomlink"), "top.png", 64),
+            Err(RoomFileError::Link)
+        );
+    }
+    // A file link (needs rights on Windows; skipped there when it can't be made).
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(t.p("outside/secret.png"), t.p("room/l.png")).unwrap();
+        assert_eq!(read_room_file(&room, "l.png", 64), Err(RoomFileError::Link));
+    }
+    #[cfg(windows)]
+    {
+        let made = std::os::windows::fs::symlink_file(t.p("outside/secret.png"), t.p("room/l.png"));
+        if made.is_ok() {
+            assert_eq!(read_room_file(&room, "l.png", 64), Err(RoomFileError::Link));
+        }
+    }
+}
+
+/// A file with a second name (a hard link, here to a file outside the folder) is refused, by
+/// either name; once the other name is gone the file reads again.
+#[test]
+fn sec_talk_18_hard_links_are_refused() {
+    let (t, room) = room_fixture("roomhard");
+    fs::hard_link(t.p("outside/secret.png"), t.p("room/hard.png")).unwrap();
+    assert_eq!(read_room_file(&room, "hard.png", 64), Err(RoomFileError::HardLinked));
+    fs::hard_link(t.p("room/top.png"), t.p("room/top2.png")).unwrap();
+    assert_eq!(read_room_file(&room, "top.png", 64), Err(RoomFileError::HardLinked));
+    fs::remove_file(t.p("room/top2.png")).unwrap();
+    assert_eq!(read_room_file(&room, "top.png", 64).unwrap(), b"TOP");
 }
 
 // ---- Platform helpers ----

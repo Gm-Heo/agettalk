@@ -1,4 +1,6 @@
 // AI Talk 시험용 payload 빌더 (PROTOCOL.md §12 + 휴대폰 쪽 와이어 가정, lib/protocol/ai_talk.dart).
+import 'dart:convert';
+
 import 'package:agettalk/dev/dev_fake_ai.dart' show aiStatePayload;
 
 const talkGroup = 'room-talk-1';
@@ -286,6 +288,50 @@ Map<String, Object?> agentMessage({
   'final': ?isFinal,
   'to': ?to,
   'groupMessageId': ?groupMessageId,
+};
+
+/// `message.image` (§12.3): 바이트 없음.
+Map<String, Object?> agentImage({
+  String imageId = 'img-1',
+  String agentId = agentClaude,
+  String laneId = laneClaude,
+  String mime = 'image/png',
+  int width = 640,
+  int height = 480,
+  int bytes = 1000,
+  String? caption = 'chart',
+  String groupMessageId = 'gmsg-1',
+}) => {
+  'v': 1,
+  'roomId': talkGroup,
+  'agentId': agentId,
+  'laneId': laneId,
+  'imageId': imageId,
+  'mime': mime,
+  'width': width,
+  'height': height,
+  'bytes': bytes,
+  'caption': ?caption,
+  'groupMessageId': groupMessageId,
+};
+
+/// `image.get.result` (§12.2) 한 조각.
+Map<String, Object?> imagePart(
+  List<int> data, {
+  String imageId = 'img-1',
+  String mime = 'image/png',
+  required int bytes,
+  int part = 0,
+  required int parts,
+}) => {
+  'v': 1,
+  'roomId': talkGroup,
+  'imageId': imageId,
+  'mime': mime,
+  'bytes': bytes,
+  'part': part,
+  'parts': parts,
+  'data': base64.encode(data),
 };
 
 const String schedDigest = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';

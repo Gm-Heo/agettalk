@@ -62,6 +62,10 @@ pub(crate) enum Kind {
     /// An agent's ask to another one (`message.agent{to}`, MCP `say_to`, design §6.2): part of
     /// the owner message's chain it was asked in.
     Ask,
+    /// An agent's image post (`message.image`, MCP `send_image`, design §6.3): its caption only
+    /// (the body; `None` without one), shown as `[이름가 이미지를 올림: caption]`. The image's
+    /// bytes are never relayed.
+    Image,
 }
 
 /// What [`Transcript::snapshot_for`] is made for besides the chain.
@@ -371,6 +375,12 @@ impl Transcript {
     /// A post of `agent` (`message.agent`).
     pub(crate) fn post(&mut self, agent: &str, text: &str, seq: u64) {
         let e = self.entry(Kind::Post, Some(agent), None, Some(text), seq);
+        self.push(e);
+    }
+
+    /// An image post of `agent` (`message.image`): the caption only, never the image.
+    pub(crate) fn image(&mut self, agent: &str, caption: Option<&str>, seq: u64) {
+        let e = self.entry(Kind::Image, Some(agent), None, caption, seq);
         self.push(e);
     }
 
@@ -927,6 +937,7 @@ pub(crate) fn build(b: &Build<'_>) -> Built {
         };
         let text = match (&e.text, e.kind) {
             (None, Kind::User) => SECRET_MESSAGE.to_owned(),
+            (None, Kind::Image) => String::new(),
             (None, _) => MASKED_REPLY.to_owned(),
             (Some(c), _) => {
                 let head = data(&c.head);
@@ -936,7 +947,11 @@ pub(crate) fn build(b: &Build<'_>) -> Built {
                 t
             }
         };
-        let line = format!("[{who}] {text}");
+        let line = match e.kind {
+            Kind::Image if text.is_empty() => format!("[{who}가 이미지를 올림]"),
+            Kind::Image => format!("[{who}가 이미지를 올림: {text}]"),
+            _ => format!("[{who}] {text}"),
+        };
         if used + line.len() + 1 > budget {
             cut_any = true;
             break;
@@ -1193,6 +1208,20 @@ mod tests {
         let snap = t.snapshot("a1", "g3");
         assert_eq!(snap.backlog_count, 0);
         assert_eq!(run(&snap, "again", None, false).text, "again");
+    }
+
+    /// An image post is relayed as one line with its caption (never the image).
+    #[test]
+    fn an_image_post_is_a_line_with_its_caption() {
+        let mut t = Transcript::new(true, 0);
+        t.user("g1", &["a2".into()], Some("draw"), 1);
+        t.image("a2", Some("sales chart"), 2);
+        t.image("a2", None, 3);
+        t.user("g2", &["a1".into()], Some("to claude"), 4);
+        let snap = t.snapshot("a1", "g2");
+        let b = run(&snap, "to claude", None, false);
+        assert!(b.text.contains("[Codex가 이미지를 올림: sales chart]"), "{}", b.text);
+        assert!(b.text.contains("[Codex가 이미지를 올림]"), "{}", b.text);
     }
 
     #[test]

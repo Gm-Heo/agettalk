@@ -1,5 +1,6 @@
 // AI Talk 화면 (G9): 목록의 한 줄, 참가자 칩·"추정", 에이전트별 말풍선, typing 점(애니메이션 끔이면
 // 고정), route_error 카드(고르면 초안만), 자동완성, 감지 카드 머리, lane ID 비표시, 격리 배지.
+import 'package:agettalk/dev/dev_fake_talk.dart' show devSamplePng;
 import 'package:agettalk/dev/fake_approval_key_store.dart';
 import 'package:agettalk/session/room_repository.dart';
 import 'package:agettalk/ui/screens/ai_talk_screen.dart';
@@ -811,6 +812,59 @@ void main() {
     await t.pump(const Duration(milliseconds: 300));
     expect(find.byKey(const ValueKey('ai-talk-tile-$other')), findsNothing);
     expect(find.byKey(const ValueKey('ai-talk-tile-$talkGroup')), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('an agent image: thumbnail after image.get, caption, tap opens the zoom viewer', (t) async {
+    phone(t);
+    final h = TalkUi();
+    await h.online(t);
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup), reduceMotion: true));
+    await flush(t);
+    await h.ev(
+      t,
+      'message.image',
+      agentImage(width: 1, height: 1, bytes: devSamplePng.length, caption: '매출 추이'),
+      seq: 1,
+    );
+    // Before its bytes: a placeholder of its size, and one request.
+    expect(find.byKey(const ValueKey('talk-image-loading-img-1')), findsOneWidget);
+    expect(find.text('매출 추이'), findsOneWidget);
+    final req = h.bridge.last('image.get');
+    expect(h.bridge.payload(req), {'roomId': talkGroup, 'imageId': 'img-1'});
+    await h.ev(
+      t,
+      'image.get.result',
+      imagePart(devSamplePng, bytes: devSamplePng.length, parts: 1),
+      crid: h.bridge.crid(req),
+    );
+    final thumb = find.byKey(const ValueKey('talk-image-img-1'));
+    expect(thumb, findsOneWidget);
+    expect(find.byKey(const ValueKey('talk-image-loading-img-1')), findsNothing);
+    await t.tap(thumb);
+    await t.pump(const Duration(milliseconds: 50));
+    await t.pump(const Duration(milliseconds: 400));
+    expect(find.byKey(const ValueKey('talk-image-viewer')), findsOneWidget);
+    expect(find.byType(InteractiveViewer), findsOneWidget);
+    expect(find.byKey(const ValueKey('talk-image-copy-caption')), findsOneWidget);
+    expect(find.text('매출 추이'), findsWidgets);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('an image that cannot be fetched shows the error and a retry', (t) async {
+    phone(t);
+    final h = TalkUi();
+    await h.online(t);
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup), reduceMotion: true));
+    await flush(t);
+    await h.ev(t, 'message.image', agentImage(caption: null), seq: 1);
+    final req = h.bridge.last('image.get');
+    await h.ev(t, 'error', {'code': 'image.unknown', 'message': 'x'}, crid: h.bridge.crid(req));
+    expect(find.byKey(const ValueKey('talk-image-failed-img-1')), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('talk-image-retry-img-1')));
+    await flush(t);
+    expect(h.bridge.ofType('image.get').length, 2);
+    expect(find.byKey(const ValueKey('talk-image-loading-img-1')), findsOneWidget);
     await t.pumpWidget(const SizedBox());
   });
 }
