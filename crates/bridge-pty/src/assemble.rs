@@ -39,7 +39,8 @@
 //!   the cursor was on when the input was sent (and the rows right after it, for the next lines)
 //!   and ends with the next expected line of the input, after nothing or a short prompt, is left
 //!   out. An input of [`ECHO_SHORT`] characters or fewer counts only as a whole line (after a bare
-//!   prompt).
+//!   prompt). In an agent CLI's room also, until the reply starts, a line that is a line of a
+//!   text sent or a wrapped piece of one, wherever it shows ([`Assembler::set_strip_typed`]).
 //! * Spinner frames and progress bars ([`is_noise`]).
 //! * Masked rows (see above).
 //!
@@ -79,6 +80,15 @@ const ECHO_MAX: usize = 16;
 const ECHO_PREFIX: usize = 32;
 /// Characters a prompt is made of.
 const PROMPT_CHARS: [char; 7] = ['>', '$', '#', ':', '❯', '›', '»'];
+/// What a CLI puts before the lines of an input it shows back (a prompt, a quote bar), besides
+/// spaces: skipped before a line is compared with what was typed ([`Assembler::set_strip_typed`]).
+const TYPED_MARKS: [char; 6] = ['>', '❯', '›', '│', '┃', '|'];
+/// A screen line (marks skipped, spaces folded) this long or longer that is a typed line or a
+/// wrapped piece of one is left out ([`Assembler::set_strip_typed`]); a shorter one is kept.
+pub const TYPED_MIN_CHARS: usize = 8;
+/// The texts sent last whose lines are kept for that, and the most of each (bytes).
+const TYPED_KEEP: usize = 2;
+const TYPED_MAX_BYTES: usize = 64 * 1024;
 
 /// How the room's output is read now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +200,13 @@ pub struct Assembler {
     echo_looked: usize,
     /// The row where the next expected echo line starts (moved along with the screen).
     echo_row: Option<i64>,
+    /// Lines that are part of a text sent are left out wherever they show
+    /// ([`Self::set_strip_typed`]).
+    strip_typed: bool,
+    /// The lines of the last texts sent (not secrets), each with spaces folded, newest last.
+    typed: VecDeque<Vec<String>>,
+    /// The echo phase of the last text sent ends at this (or at the first line of the reply).
+    typed_until: Option<Instant>,
     #[cfg(test)]
     max_marks: usize,
 }
@@ -232,8 +249,28 @@ impl Assembler {
             echo_since: None,
             echo_looked: 0,
             echo_row: None,
+            strip_typed: false,
+            typed: VecDeque::new(),
+            typed_until: None,
             #[cfg(test)]
             max_marks: MAX_MARKS,
+        }
+    }
+
+    /// An agent CLI's room (not a shell's): besides the echo where it was typed, in the echo
+    /// phase of a text sent (from the write until the first line of the reply that is not
+    /// typed text, at most [`ECHO_FOR`]) a line is left out of blocks and of the last screen
+    /// wherever it shows if it is a line of one of the last texts sent ([`TYPED_KEEP`]) or a
+    /// wrapped piece of one (between spaces), [`TYPED_MIN_CHARS`] or longer, the CLI's prompt
+    /// or quote bar before it skipped and spaces folded. A CLI shows a long input its own way (a
+    /// TUI wraps it at its width, indents it, keeps the frame's blank lines): the echo rule
+    /// alone left most of a relay frame in the reply (the owner's PC, 2026-12-11). After the
+    /// echo phase a reply that repeats a typed line (a pasted code line) keeps it.
+    pub fn set_strip_typed(&mut self, on: bool) {
+        self.strip_typed = on;
+        if !on {
+            self.typed.clear();
+            self.typed_until = None;
         }
     }
 
@@ -625,8 +662,47 @@ impl Assembler {
             }
             self.echo_looked = 0;
             self.echo_since = Some(now);
+            if self.strip_typed {
+                let mut lines = Vec::new();
+                let mut bytes = 0;
+                for line in text.split('\n').map(fold) {
+                    if line.chars().count() < TYPED_MIN_CHARS {
+                        continue;
+                    }
+                    bytes += line.len();
+                    if bytes > TYPED_MAX_BYTES {
+                        break;
+                    }
+                    lines.push(line);
+                }
+                if self.typed.len() >= TYPED_KEEP {
+                    self.typed.pop_front();
+                }
+                self.typed.push_back(lines);
+                self.typed_until = Some(now + ECHO_FOR);
+            }
         }
         out
+    }
+
+    /// In the echo phase, the line is a line of a text sent or a wrapped piece of one
+    /// ([`Self::set_strip_typed`]).
+    fn is_typed(&self, line: &str, now: Instant) -> bool {
+        if self.typed_until.is_none_or(|t| now > t) {
+            return false;
+        }
+        let t = line.trim_start_matches(|c: char| c.is_whitespace() || TYPED_MARKS.contains(&c));
+        let t = fold(t);
+        if t.chars().count() < TYPED_MIN_CHARS {
+            return false;
+        }
+        self.typed.iter().flatten().any(|l| wrap_piece(l, &t))
+    }
+
+    /// A line of the reply came: the echo phase of the texts sent is over.
+    fn end_typed(&mut self) {
+        self.typed.clear();
+        self.typed_until = None;
     }
 
     /// Close the open block now, with every row above the cursor (a message of the user is on
@@ -657,7 +733,7 @@ impl Assembler {
     pub fn finish(&mut self, now: Instant) -> Vec<Piece> {
         let mut out = Vec::new();
         match self.mode {
-            Mode::Screen => self.screen_card(&mut out),
+            Mode::Screen => self.screen_card(now, &mut out),
             Mode::Line => {
                 let end = self
                     .rows
@@ -758,7 +834,7 @@ impl Assembler {
         if self.alt || !calm {
             return false;
         }
-        self.screen_card(out);
+        self.screen_card(now, out);
         self.mode = Mode::Line;
         self.last_burst = None;
         self.redraws.clear();
@@ -769,11 +845,12 @@ impl Assembler {
     }
 
     /// The last full screen as one block.
-    fn screen_card(&mut self, out: &mut Vec<Piece>) {
+    fn screen_card(&mut self, now: Instant, out: &mut Vec<Piece>) {
         let text = self
             .screen
             .iter()
             .map(|r| r.trim_end())
+            .filter(|r| !self.is_typed(r, now))
             .collect::<Vec<_>>()
             .join("\n");
         let text = text.trim_matches('\n');
@@ -902,8 +979,16 @@ impl Assembler {
             self.add_line("", false, out);
             return;
         }
-        if self.is_echo(line, start, rows, now) || is_noise(line) || only_prompt(line) {
+        if self.is_echo(line, start, rows, now)
+            || self.is_typed(line, now)
+            || is_noise(line)
+            || only_prompt(line)
+        {
             return;
+        }
+        if line.chars().any(char::is_alphanumeric) {
+            // The reply (not a border or a rule): what it repeats of the input is its own.
+            self.end_typed();
         }
         self.add_line(line, false, out);
     }
@@ -1066,6 +1151,22 @@ impl Assembler {
             }));
         }
     }
+}
+
+/// Spaces folded, ends trimmed.
+fn fold(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `piece` is the typed `line` (both folded) or a piece of it a CLI's wrapping makes: it starts
+/// and ends where `line` does or at a space of it.
+fn wrap_piece(line: &str, piece: &str) -> bool {
+    line == piece
+        || line.match_indices(piece).any(|(p, _)| {
+            let end = p + piece.len();
+            (p == 0 || line[..p].ends_with(' '))
+                && (end == line.len() || line[end..].starts_with(' '))
+        })
 }
 
 /// `line` ends with the expected input line, after nothing or a prompt (see the module docs).

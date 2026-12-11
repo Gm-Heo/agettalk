@@ -3719,6 +3719,171 @@ async fn a_resume_that_fails_at_once_is_forgotten_and_shown() {
     );
 }
 
+/// The owner's PC, 2026-12-11: a group lane of Claude Code that continues its conversation
+/// (started when the room was opened, `--resume=<id>`) gets the old turns redrawn by the CLI,
+/// the relay frames the Bridge typed included. None of that redraw is posted: not when the
+/// start hold ends, not at the first write, not after it. The next turn's reply comes from the
+/// log, and nothing of the screen with it.
+#[tokio::test]
+async fn a_resumed_lane_never_posts_the_redraw_of_its_old_conversation() {
+    use bridge_rooms::talk::AdapterKind;
+    let t = bridge_storage::test_support::TestRoot::new();
+    let (r, h, mut rx) = lane_rig(
+        AdapterKind::Claude,
+        "CLAUDE_CONFIG_DIR",
+        &t.path(),
+        "lane-redraw",
+    );
+    let cwd = lane_cli_cwd();
+    let dir = t
+        .path()
+        .join("projects")
+        .join(reply::claude::slug(&cwd).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = "4a68b7c8-7ea5-4119-b53e-e1c600849da9";
+    let file = dir.join(format!("{id}.jsonl"));
+    let rec = |kind: &str, content: serde_json::Value| {
+        serde_json::json!({
+            "parentUuid": null, "isSidechain": false, "type": kind,
+            "message": {"role": kind, "content": content, "stop_reason": "end_turn"},
+            "uuid": "u", "timestamp": "2026-12-11T13:18:02.632Z", "cwd": cwd,
+            "sessionId": id, "version": "2.1.345",
+        })
+        .to_string()
+    };
+    append_line(&file, &rec("user", serde_json::json!("old frame")));
+    append_line(
+        &file,
+        &rec(
+            "assistant",
+            serde_json::json!([{"type": "text", "text": "old reply"}]),
+        ),
+    );
+    r.sessions.save(
+        "lane-redraw",
+        bridge_storage::ai_group::LaneSessionRecord {
+            adapter_kind: "claude".into(),
+            session: Some(id.into()),
+            log: None,
+        },
+    );
+    let term = start_lane_live(&r, &h, &mut rx, 1).await;
+    assert_eq!(
+        r.launch.plans.lock().unwrap()[0].args[0],
+        format!("--resume={id}")
+    );
+    // The CLI's start: the banner, then the old conversation as it shows it.
+    let redraw = "\u{25cf} old reply\r\n\r\n\
+        > [agettalk group 2/2 E4XPHL3S]\r\n  <<E4XPHL3S earlier talk>>\r\n\
+        \x20 [Codex] hello\r\n  <<E4XPHL3S end>>\r\n\r\n\
+        \u{25cf} an old answer in a few lines\r\n  and a second line\r\n  and a third\r\n  \
+        and a fourth\r\n\r\n";
+    // One output: the next snapshot would wait for the room's clock.
+    term.output(format!("{CLAUDE_BANNER}{redraw}").as_bytes());
+    let mut seen = shown(&mut rx, "E4XPHL3S").await;
+    r.clock.advance(QUIET_AFTER * 2);
+    h.poke();
+    seen.extend(drain_for(&mut rx, Duration::from_millis(400)).await);
+    // The start hold ends without an input.
+    r.clock.advance(super::actor::START_HOLD);
+    h.poke();
+    seen.extend(drain_for(&mut rx, Duration::from_millis(400)).await);
+    // Review: a key first (a trust or update question answered), then the CLI draws more of
+    // it (a resize, a late line): still the redraw.
+    h.send_key("a", "enter").unwrap();
+    eventually(|| !term.written().is_empty()).await;
+    term.output(b"  <<E4XPHL3S end>> late\r\n\r\n");
+    r.clock.advance(QUIET_AFTER * 2);
+    h.poke();
+    seen.extend(drain_for(&mut rx, Duration::from_millis(400)).await);
+    assert!(seen.iter().all(|e| !is_output(e)), "{seen:?}");
+    // The first relay step.
+    h.send_group_message("a", "m1", "new frame text", false)
+        .unwrap();
+    let mut between = until(&mut rx, delivery_of("m1")).await;
+    term.output(b"> new frame text\r\n");
+    r.clock.advance(QUIET_AFTER * 2);
+    h.poke();
+    between.extend(drain_for(&mut rx, Duration::from_millis(400)).await);
+    assert!(between.iter().all(|e| !is_output(e)), "{between:?}");
+    append_line(&file, &rec("user", serde_json::json!("new frame text")));
+    append_line(
+        &file,
+        &rec(
+            "assistant",
+            serde_json::json!([{"type": "text", "text": "new reply"}]),
+        ),
+    );
+    let out = next_where(&mut rx, is_output).await;
+    assert!(
+        matches!(&out, AiEvent::MessageOutput { text, screen: false, .. } if text == "new reply"),
+        "{out:?}"
+    );
+    r.clock.advance(QUIET_AFTER * 2);
+    h.poke();
+    let later = drain_for(&mut rx, Duration::from_millis(400)).await;
+    assert!(later.iter().all(|e| !is_output(e)), "{later:?}");
+}
+
+/// Review: a continued conversation whose CLI shows an error right below its redraw (one block)
+/// and keeps running past [`super::actor::START_HOLD`]: the error lines are posted, the redraw
+/// is not. When the CLI then ends by itself before anything was written, the last of the
+/// redraw that was dropped is posted too (a failed resume must be seen).
+#[tokio::test]
+async fn a_resume_that_fails_after_the_start_hold_is_shown() {
+    use bridge_rooms::talk::AdapterKind;
+    let t = bridge_storage::test_support::TestRoot::new();
+    let (r, h, mut rx) = lane_rig(
+        AdapterKind::Claude,
+        "CLAUDE_CONFIG_DIR",
+        &t.path(),
+        "lane-late-fail",
+    );
+    let dir = t
+        .path()
+        .join("projects")
+        .join(reply::claude::slug(&lane_cli_cwd()).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = "5a68b7c8-7ea5-4119-b53e-e1c600849da9";
+    std::fs::write(dir.join(format!("{id}.jsonl")), "").unwrap();
+    r.sessions.save(
+        "lane-late-fail",
+        bridge_storage::ai_group::LaneSessionRecord {
+            adapter_kind: "claude".into(),
+            session: Some(id.into()),
+            log: None,
+        },
+    );
+    let term = start_lane_live(&r, &h, &mut rx, 1).await;
+    let redraw = "\u{25cf} old reply\r\n\r\n> old question\r\n\r\n\u{25cf} an old answer\r\n  \
+        in a few lines\r\nError: failed to load the session\r\n\r\n";
+    term.output(format!("{CLAUDE_BANNER}{redraw}").as_bytes());
+    let mut seen = shown(&mut rx, "failed to load").await;
+    r.clock.advance(QUIET_AFTER * 2);
+    h.poke();
+    seen.extend(drain_for(&mut rx, Duration::from_millis(400)).await);
+    r.clock.advance(super::actor::START_HOLD);
+    h.poke();
+    seen.extend(drain_for(&mut rx, Duration::from_millis(400)).await);
+    let posted = output_texts(&seen);
+    assert!(
+        posted.contains("Error: failed to load the session"),
+        "{seen:?}"
+    );
+    assert!(!posted.contains("old"), "{seen:?}");
+    // More of the redraw after the hold: dropped, kept in the tail.
+    term.output(b"  more of the old talk\r\n\r\n");
+    r.clock.advance(QUIET_AFTER * 2);
+    h.poke();
+    let later = drain_for(&mut rx, Duration::from_millis(400)).await;
+    assert!(later.iter().all(|e| !is_output(e)), "{later:?}");
+    term.child_exits(1);
+    let end = until(&mut rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
+    let all = output_texts(&end);
+    assert!(all.contains("more of the old talk"), "{end:?}");
+    assert!(all.contains(NOTICE_RESUME_FAILED), "{end:?}");
+}
+
 /// Codex: a lane that remembers a rollout continues it with `codex resume <id>` (before the
 /// profile's arguments) and ties that rollout from its end: the old reply is never posted
 /// again, the new one is.

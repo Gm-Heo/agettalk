@@ -38,7 +38,7 @@
 //! while `Shared` is held, never the other way. Kills ([`Terminal::kill`]) never block and are
 //! made after `Shared` is released.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self as smpsc, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -1467,6 +1467,48 @@ fn problem_text(text: &str) -> bool {
     WORDS.iter().any(|w| t.contains(w))
 }
 
+/// What of a block of a continued conversation's redraw is posted anyway ([`replay_kept`]): at
+/// most this much (a turn of the old conversation is longer).
+const REPLAY_NOTICE_BYTES: usize = 512;
+const REPLAY_NOTICE_LINES: usize = 3;
+/// The last blocks of a redraw that were not posted, kept to be posted if the process ends by
+/// itself before anything was written (a failed resume must be seen): at most this many and
+/// this much, the oldest go first.
+const REPLAY_TAIL_BLOCKS: usize = 4;
+const REPLAY_TAIL_BYTES: usize = 16 * 1024;
+
+/// What is posted of a block shown before the first text of a continued conversation (the
+/// CLI's redraw of the old one): a short block that reads as an error or a warning
+/// ([`problem_text`], review M2) as it is; of a longer one only its lines that read so, at
+/// most [`REPLAY_NOTICE_LINES`] and [`REPLAY_NOTICE_BYTES`] (an error printed right below the
+/// redraw is in the same block); `None`: nothing.
+fn replay_kept(b: &Block) -> Option<Block> {
+    if b.masked {
+        return None;
+    }
+    let lines = b.text.lines().filter(|l| !l.trim().is_empty()).count();
+    if b.text.len() <= REPLAY_NOTICE_BYTES && lines <= REPLAY_NOTICE_LINES {
+        return problem_text(&b.text).then(|| b.clone());
+    }
+    let mut text = String::new();
+    for line in b
+        .text
+        .lines()
+        .filter(|l| problem_text(l))
+        .take(REPLAY_NOTICE_LINES)
+    {
+        let line = line.trim_end();
+        if text.len() + line.len() + 1 > REPLAY_NOTICE_BYTES {
+            break;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(line);
+    }
+    (!text.trim().is_empty()).then(|| Block { text, ..b.clone() })
+}
+
 /// A CLI's start banner, read conservatively (review M2): every line is empty, a rule, a box
 /// border, a logo (no letter or digit), a version (`2.1.345`, `v0.46`, a model's `5.5`), a
 /// `model:` / `directory:` / `cwd:` line, a folder, or a start hint (`Welcome …`, `Tips …`,
@@ -1618,6 +1660,10 @@ struct Actor {
     /// What the first input kept of the held start screen, posted (not gated) once the room
     /// lock is released.
     start_kept: Vec<Piece>,
+    /// The last blocks of a continued conversation's redraw of which nothing was posted
+    /// ([`Self::drop_replay`]): posted if the process ends by itself before the first text.
+    replay_tail: VecDeque<Block>,
+    replay_tail_bytes: usize,
     /// Notices posted (`<prefix>-n<n>`).
     notice_next: u64,
     /// The process ended by itself: nothing of its screen is held any more.
@@ -1841,13 +1887,17 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
     let out_prefix = format!("out-{}", uuid::Uuid::new_v4().simple());
     let mut asm = Assembler::new(out_prefix.clone());
     asm.after_resize(&conv, now);
+    let shell = plan.spec.class == bridge_rooms::exec_profile::ExecClass::Shell;
+    // An agent CLI's screen never posts back the texts written to it (a relay frame included);
+    // a shell's output may repeat its command line on purpose (`echo`).
+    asm.set_strip_typed(!shell);
     let reply = reply
         .as_ref()
         .and_then(|p| ReplySource::new(p, spawned_at, Instant::now()));
     let mut actor = Actor {
         core: core.clone(),
         generation,
-        shell: plan.spec.class == bridge_rooms::exec_profile::ExecClass::Shell,
+        shell,
         conv,
         terminal: terminal.clone(),
         jobs: Some(jobs_tx),
@@ -1898,6 +1948,8 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
         start_hold_over: false,
         start_streamed: None,
         start_kept: Vec::new(),
+        replay_tail: VecDeque::new(),
+        replay_tail_bytes: 0,
         notice_next: 1,
         ended_alone: false,
     };
@@ -2554,6 +2606,13 @@ impl Actor {
         // lane that started before holds it); any input then ends the start screen, and of a
         // held one only what is not a banner goes (review M2: keys and answers too).
         let pieces = self.start_filter(pieces, false);
+        // What a continued conversation showed before this first input is its CLI's redraw of
+        // the old one: not held to be posted after the write.
+        let pieces = if self.replaying() {
+            self.drop_replay(pieces)
+        } else {
+            pieces
+        };
         self.first_input();
         self.held.extend(pieces);
         // The reply source ties its log by what was written (a secret's replies are masked).
@@ -2564,6 +2623,9 @@ impl Actor {
             } else {
                 r.wrote(text, t);
             }
+            // The redraw is over: what was dropped of it is not news any more.
+            self.replay_tail.clear();
+            self.replay_tail_bytes = 0;
         }
         // Whatever the input is, the prompt shown now is used up by it (S9 answers it; the
         // same text asked again is a new request).
@@ -2972,9 +3034,10 @@ impl Actor {
     /// ([`Self::start_kept`]).
     fn first_input(&mut self) {
         if !self.wrote_input {
+            let replay = self.replaying();
             self.wrote_input = true;
             self.start_streamed = None;
-            let mut kept = self.end_start_hold();
+            let mut kept = self.end_start_hold(replay);
             self.start_kept.append(&mut kept);
         }
     }
@@ -2983,14 +3046,71 @@ impl Actor {
     /// one): a block that reads as the CLI's start banner ([`start_banner`]) is dropped unless
     /// it also reads as an error or a warning ([`problem_text`]); the others are returned to be
     /// posted, oldest first (review M2: "Invalid API key", a model that is not there, a resume
-    /// that fell back, while the process keeps running).
-    fn end_start_hold(&mut self) -> Vec<Piece> {
+    /// that fell back, while the process keeps running). `replay` ([`Self::replaying`]): the
+    /// screen is the CLI's redraw of the old conversation ([`Self::drop_replay`]).
+    fn end_start_hold(&mut self, replay: bool) -> Vec<Piece> {
         self.start_bytes = 0;
-        self.start_blocks
-            .drain(..)
+        let blocks: Vec<Block> = self.start_blocks.drain(..).collect();
+        if replay {
+            return self.drop_replay(blocks.into_iter().map(Piece::Output).collect());
+        }
+        blocks
+            .into_iter()
             .filter(|b| b.masked || problem_text(&b.text) || !start_banner(&b.text))
             .map(Piece::Output)
             .collect()
+    }
+
+    /// A lane that continues its remembered conversation, its log tied, before the first text
+    /// written in this start ([`ReplySource::redraws_old`]; a key or a card's answer before it
+    /// does not end this: the CLI may redraw after a trust or update question): what the screen
+    /// shows is the CLI's redraw of the old conversation, which the earlier starts posted from
+    /// the log already (the owner's PC, 2026-12-11: `claude --resume` printed its old turns,
+    /// the relay frames the Bridge had typed included, and the start hold posted them as new
+    /// replies). Not posted again ([`Self::drop_replay`]). Once the process has ended by itself
+    /// what it shows goes as at any end, and the redraw's last blocks that were dropped are
+    /// posted first ([`Self::replay_tail`]): a failed resume must be seen.
+    fn replaying(&self) -> bool {
+        !self.ended_alone && self.reply.as_ref().is_some_and(ReplySource::redraws_old)
+    }
+
+    /// The pieces of the screen while [`Self::replaying`]: deltas never go (the block is
+    /// announced again from its start if it is let through later); of a closed block what reads
+    /// as a problem is posted ([`replay_kept`]), and a block of which nothing is posted is kept
+    /// in the bounded [`Self::replay_tail`].
+    fn drop_replay(&mut self, pieces: Vec<Piece>) -> Vec<Piece> {
+        let mut out = Vec::new();
+        for p in pieces {
+            match p {
+                Piece::Delta(d) => self.asm.delta_lost(&d.message_id, d.replace_from),
+                Piece::Output(b) => match replay_kept(&b) {
+                    Some(k) => out.push(Piece::Output(k)),
+                    None => {
+                        let mut b = b;
+                        if b.text.len() > REPLAY_TAIL_BYTES {
+                            // Its end (an error comes last).
+                            let mut cut = b.text.len() - REPLAY_TAIL_BYTES;
+                            while !b.text.is_char_boundary(cut) {
+                                cut += 1;
+                            }
+                            b.text = b.text[cut..].to_owned();
+                            b.truncated = true;
+                        }
+                        self.replay_tail_bytes += b.text.len();
+                        self.replay_tail.push_back(b);
+                        while self.replay_tail.len() > REPLAY_TAIL_BLOCKS
+                            || self.replay_tail_bytes > REPLAY_TAIL_BYTES
+                        {
+                            let Some(old) = self.replay_tail.pop_front() else {
+                                break;
+                            };
+                            self.replay_tail_bytes -= old.text.len();
+                        }
+                    }
+                },
+            }
+        }
+        out
     }
 
     /// Remember the lane's conversation (`AiDeps::sessions`).
@@ -3034,6 +3154,13 @@ impl Actor {
     fn ended_by_itself(&mut self) {
         self.ended_alone = true;
         let now = self.now();
+        // A continued conversation that ended before its first text: the last of its redraw
+        // that was dropped goes first (a failed resume printed below it must be seen).
+        self.replay_tail_bytes = 0;
+        let tail: Vec<Piece> = self.replay_tail.drain(..).map(Piece::Output).collect();
+        if self.reply.as_ref().is_some_and(ReplySource::redraws_old) {
+            self.emit_pieces(tail, now);
+        }
         let held = self.start_filter(Vec::new(), true);
         let held = self.gate(held, true);
         self.emit_pieces(held, now);
@@ -3061,9 +3188,14 @@ impl Actor {
     /// dropped while the tied log has the conversation (its replies replace them; what was held
     /// is dropped too). `release`: the process ended, nothing is held any more. Deltas are never
     /// held (the block's final text is), and before the first write they do not go either
-    /// ([`ReplySource::before_first_write`]: only closed blocks pass then). Other rooms: as they
-    /// are.
+    /// ([`ReplySource::before_first_write`]: only closed blocks pass then). A continued
+    /// conversation's redraw before the first input is dropped ([`Self::replaying`]). Other
+    /// rooms: as they are.
     fn gate(&mut self, pieces: Vec<Piece>, release: bool) -> Vec<Piece> {
+        if self.replaying() {
+            // The CLI's redraw of a continued conversation (also at a stop: it is not news).
+            return self.drop_replay(pieces);
+        }
         let Some(r) = &self.reply else {
             return pieces;
         };
@@ -3417,7 +3549,8 @@ impl Actor {
         self.handle_pieces(pieces, now);
         if self.start_hold_until.is_some_and(|t| now >= t) && !self.start_hold_over {
             self.start_hold_over = true;
-            let kept = self.end_start_hold();
+            let replay = self.replaying();
+            let kept = self.end_start_hold(replay);
             self.emit_pieces(kept, now);
         }
         self.reply_step(now, false);

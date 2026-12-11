@@ -301,17 +301,17 @@ void main() {
     await h.live(t, 'message.delivery', {'v': 1, 'roomId': room, 'messageId': 'u-1', 'state': 'sent'}, seq: 3);
     expect(find.byKey(const ValueKey('delivery-sent')), findsOneWidget);
 
-    await h.live(t, 'message.delta', delta('m-1', '생각 중', 0));
+    await h.live(t, 'message.delta', delta('out-a-r1', '생각 중', 0));
     expect(find.byKey(const ValueKey('ai-output-live')), findsOneWidget);
     String body() => t
         .widget<Text>(find.byKey(const ValueKey('ai-output-text')))
         .textSpan!
         .toPlainText(includeSemanticsLabels: false);
     expect(body(), '생각 중▍');
-    await h.live(t, 'message.delta', delta('m-1', '…', 4));
+    await h.live(t, 'message.delta', delta('out-a-r1', '…', 4));
     expect(body(), '생각 중…▍');
 
-    await h.live(t, 'message.output', out('m-1', '최종 답입니다'), seq: 4);
+    await h.live(t, 'message.output', out('out-a-r1', '최종 답입니다'), seq: 4);
     expect(find.byKey(const ValueKey('ai-output-live')), findsNothing);
     expect(find.byKey(const ValueKey('ai-output')), findsOneWidget);
     expect(find.textContaining('최종 답입니다'), findsOneWidget);
@@ -324,7 +324,7 @@ void main() {
     );
 
     // 깨끗한 답(screen:false)은 기본 Markdown, 사용자가 일반 텍스트로 바꿀 수 있다.
-    await h.live(t, 'message.output', out('m-2', '# 제목\n- **굵게**'), seq: 5);
+    await h.live(t, 'message.output', out('out-a-r2', '# 제목\n- **굵게**'), seq: 5);
     expect(find.textContaining('# 제목'), findsNothing, reason: 'formatted by default');
     expect(find.byKey(const ValueKey('reply-md')), findsNWidgets(2));
     await t.tap(find.byKey(const ValueKey('ai-md-toggle')).first);
@@ -363,7 +363,7 @@ void main() {
           'roomId': room,
           'state': aiState(),
           'events': [
-            hist(19, out('m-19', '# 제목\n- **굵게**')),
+            hist(19, out('out-a-r19', '# 제목\n- **굵게**')),
             hist(20, {...out('m-20', '# 화면\n**x**'), 'screen': true}),
           ],
           'more': true,
@@ -389,7 +389,7 @@ void main() {
     await h.live(t, 'history.page.result', {
       'v': 1,
       'roomId': room,
-      'events': [hist(18, out('m-18', '## 이전\n**앞**'))],
+      'events': [hist(18, out('out-a-r18', '## 이전\n**앞**'))],
       'more': false,
     }, crid: h.bridge.crid(req));
     await flush(t);

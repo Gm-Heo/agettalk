@@ -251,7 +251,7 @@ void main() {
       await h.online(t);
       await h.open(t);
       await h.send(t, '@claude hi there');
-      await h.ev(t, 'message.output', laneOutput('o1', '## Plan\n**bold** step'), seq: 2);
+      await h.ev(t, 'message.output', laneOutput('out-a-r1', '## Plan\n**bold** step'), seq: 2);
 
       await longPress(t, find.text('@claude hi there'));
       expect(find.text('복사'), findsOneWidget);

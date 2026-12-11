@@ -155,7 +155,7 @@ void main() {
     await h.online(t);
     await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup), reduceMotion: true));
     await flush(t);
-    await h.ev(t, 'message.output', laneOutput('o1', '## Plan\n**bold** step'), seq: 1);
+    await h.ev(t, 'message.output', laneOutput('out-a-r1', '## Plan\n**bold** step'), seq: 1);
     expect(find.byKey(const ValueKey('reply-md')), findsOneWidget);
     expect(find.text('Plan'), findsOneWidget);
     expect(find.textContaining('## Plan'), findsNothing);
@@ -163,6 +163,23 @@ void main() {
     await h.ev(t, 'message.output', laneOutput('o2', '## Screen\n**raw**', screen: true), seq: 2);
     expect(find.textContaining('## Screen\n**raw**'), findsOneWidget);
     expect(find.byKey(const ValueKey('reply-md')), findsOneWidget, reason: 'only the clean reply is formatted');
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets("an agent's MCP message (say) renders as Markdown; a screen fallback block stays plain", (t) async {
+    phone(t);
+    final h = TalkUi();
+    h.connector.aiOrch = true;
+    await h.online(t);
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup), reduceMotion: true));
+    await flush(t);
+    await h.ev(t, 'message.agent', agentMessage(text: '## x\n**y** z'), seq: 1);
+    expect(find.byKey(const ValueKey('reply-md')), findsOneWidget, reason: 'amsg-… is an MCP message');
+    expect(find.textContaining('## x'), findsNothing);
+    // 로그가 묶이지 않았을 때 화면 조립기의 블록(out-…-<n>)은 screen:false 여도 글자 그대로.
+    await h.ev(t, 'message.output', laneOutput('out-a-3', '## Fallback\n**raw**'), seq: 2);
+    expect(find.textContaining('## Fallback\n**raw**'), findsOneWidget);
+    expect(find.byKey(const ValueKey('reply-md')), findsOneWidget);
     await t.pumpWidget(const SizedBox());
   });
 
@@ -186,7 +203,7 @@ void main() {
           'seq': 2,
           'type': 'message.output',
           'timestamp': '2026-12-07T00:00:00Z',
-          'payload': laneOutput('o1', '## Plan\n**bold** step'),
+          'payload': laneOutput('out-a-r1', '## Plan\n**bold** step'),
         },
         {
           'seq': 1,

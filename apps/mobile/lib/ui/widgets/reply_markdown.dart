@@ -27,8 +27,18 @@ const int kReplyMarkdownMaxChars = 64 * 1024;
 /// 블록 중첩(목록·인용) 상한. 넘는 부분은 글자만 보인다.
 const int kReplyMarkdownMaxDepth = 8;
 
-/// 이 출력을 Markdown 으로 그리는가: 최종본이고, 화면에서 뽑은 것이 아니며, 가린 줄이 없을 때만.
-bool replyRendersMarkdown(AiOutputItem o) => o.isFinal && !o.screen && !o.masked;
+/// 세션 기록에서 온 답의 messageId 꼴(PROTOCOL "응답 출처": `out-<uuid>-r<n>`). 화면 조립기의 블록은
+/// `out-<uuid>-<n>`, Bridge 알림은 `-n<n>` 이다.
+final RegExp _logReplyId = RegExp(r'-r\d+$');
+
+/// 세션 기록(CLI 로그)에서 온 깨끗한 답인가. 화면 조립기의 블록은 `screen:false` 여도 아니다(로그가 묶이지
+/// 않았을 때의 대체 출력: TUI 의 테두리·들여쓰기·되돌아 보인 입력이 섞일 수 있다).
+bool isLogReply(AiOutputItem o) => _logReplyId.hasMatch(o.messageId);
+
+/// 이 출력을 Markdown 으로 그리는가: 최종본이고, 세션 기록에서 온 답이며, 화면에서 뽑은 것(확실도 낮음)이
+/// 아니고, 가린 줄이 없을 때만.
+bool replyRendersMarkdown(AiOutputItem o) =>
+    o.isFinal && isLogReply(o) && !o.screen && !o.lowConfidence && !o.masked;
 
 /// 시험용: 실제로 해석한 횟수(캐시에 있으면 늘지 않는다).
 @visibleForTesting

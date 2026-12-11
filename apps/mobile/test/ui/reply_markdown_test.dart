@@ -205,14 +205,26 @@ void main() {
     expect(normalizeReplyText('위\n──────\n아래'), '위\n```\n──────\n```\n아래');
   });
 
-  test('only final, non-screen, unmasked output renders as Markdown', () {
-    AiOutputItem item({bool screen = false, bool masked = false, bool isFinal = true}) =>
-        AiOutputItem(messageId: 'm', generation: 1, text: '# x', isFinal: isFinal)
+  test('only a final, unmasked reply from the session log renders as Markdown', () {
+    AiOutputItem item({
+      String id = 'out-0a1b-r3',
+      bool screen = false,
+      bool low = false,
+      bool masked = false,
+      bool isFinal = true,
+    }) =>
+        AiOutputItem(messageId: id, generation: 1, text: '# x', isFinal: isFinal)
           ..screen = screen
+          ..lowConfidence = low
           ..masked = masked;
     expect(replyRendersMarkdown(item()), isTrue);
     expect(replyRendersMarkdown(item(screen: true)), isFalse);
+    expect(replyRendersMarkdown(item(low: true)), isFalse);
     expect(replyRendersMarkdown(item(masked: true)), isFalse);
     expect(replyRendersMarkdown(item(isFinal: false)), isFalse);
+    // 화면 조립기의 블록(로그가 묶이지 않았을 때의 대체 출력)과 Bridge 알림은 screen:false 여도 글자 그대로.
+    expect(replyRendersMarkdown(item(id: 'out-0a1b-3')), isFalse);
+    expect(replyRendersMarkdown(item(id: 'out-0a1b-n1')), isFalse);
+    expect(replyRendersMarkdown(item(id: 'out-0a1b-r')), isFalse);
   });
 }

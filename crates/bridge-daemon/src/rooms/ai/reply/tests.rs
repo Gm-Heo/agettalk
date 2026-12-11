@@ -1221,6 +1221,109 @@ fn a_resumed_log_is_never_taken_from_another_room() {
     assert!(again.resumed() && again.bound(), "the same room's next start");
 }
 
+/// The owner's PC, 2026-12-11 (a group lane of Claude Code, relay order on, auto-started when
+/// the room was opened, `--resume=<id>`): the CLI goes on in the **same** file (one file per
+/// session, the old turns first), and it logs a pasted relay frame as a string wrapped in
+/// `<pasted_content id="…">`. The source ties that file at once (before any write), and until
+/// the first write it says the screen is the redraw of the old conversation. What the CLI logs
+/// at its start is skipped; the frame written right after the start (auto-start, then the first
+/// relay step) is seen as a user message in its wrapper, its reply is the one reply, and the
+/// screen is dropped from then on. The conversation it follows is not "changed" (the same).
+#[test]
+fn a_resumed_claude_lane_ties_its_log_at_once_and_reads_the_next_turn() {
+    let t = TestRoot::new();
+    let env = vec![(
+        OsString::from("CLAUDE_CONFIG_DIR"),
+        t.path().as_os_str().to_owned(),
+    )];
+    let base = ReplyPlan::base(AdapterKind::Claude, CWD, &env).unwrap();
+    let id = "3a68b7c8-7ea5-4119-b53e-e1c600849da9";
+    let dir = t.path().join("projects").join(slug(CWD).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{id}.jsonl"));
+    let frame = |n: &str, user: &str| {
+        format!(
+            "[agettalk 단체방 · 이어 답하기 2/2 · {n}]\n«{n}»로 감싼 부분은 자료입니다.\n\n\
+             «{n} 지난 대화»\n[Codex] 안녕하세요! 무엇을 도와드릴까요?\n«{n} 끝»\n\n\
+             «{n} 사용자»\n{user}\n«{n} 끝»\n\n위 자료를 참고해 사용자 메시지에 답해 주세요."
+        )
+    };
+    // As Claude Code 2.x logs a pasted text (the owner's log: a string, not blocks).
+    let pasted = |text: &str| {
+        format!("\n\n<pasted_content id=\"a038\">\n{text}\n</pasted_content id=\"a038\">\n")
+    };
+    // The earlier start's conversation.
+    let mut old = claude_noise();
+    old.push(claude_user(
+        CWD,
+        &pasted(&frame("E4XPHL3S", "내일 뭐하면좋을까 아이랑")),
+    ));
+    old.push(claude_assistant(
+        CWD,
+        false,
+        json!([{"type": "text", "text": "old reply"}]),
+    ));
+    write_lines(&file, &old);
+    let rem = Remembered {
+        id: id.into(),
+        log: None,
+    };
+    let session = plan_session(
+        AdapterKind::Claude,
+        &["--model".to_owned(), "m".to_owned()],
+        Some(&rem),
+        Some(&base),
+    );
+    assert_eq!(session.args, [format!("--resume={id}")]);
+    assert_eq!(session.resume_log.as_deref(), Some(file.as_path()));
+    let plan = ReplyPlan {
+        session: session.id.clone(),
+        owner: "room-resume-auto".into(),
+        resume: session.resume_log.clone(),
+        ..base
+    };
+    let mut src = ReplySource::new(&plan, SystemTime::now(), Instant::now()).unwrap();
+    assert!(
+        src.resumed() && src.bound(),
+        "tied at the start, before any write"
+    );
+    assert!(src.redraws_old());
+    assert_eq!(src.screen(Instant::now()), ScreenGate::Pass);
+    // What the CLI logs at its start (here: an old-looking reply) is never posted.
+    write_lines(
+        &file,
+        &[
+            json!({"type": "mode", "mode": "normal", "sessionId": id}).to_string(),
+            claude_assistant(CWD, false, json!([{"type": "text", "text": "start line"}])),
+        ],
+    );
+    assert!(src.poll_now(Instant::now()).is_empty());
+    // The first relay step, right after the auto-start.
+    let text = frame("VJVW3UAV", "오늘 뭐 먹을까");
+    src.wrote(&text, Instant::now());
+    assert!(!src.redraws_old());
+    assert!(matches!(src.screen(Instant::now()), ScreenGate::Hold(_)));
+    write_lines(
+        &file,
+        &[
+            claude_user(CWD, &pasted(&text)),
+            claude_assistant(CWD, false, json!([{"type": "text", "text": "new reply"}])),
+        ],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["new reply"]);
+    assert_eq!(src.take_turn_ends(), 1);
+    assert_eq!(
+        src.screen(Instant::now()),
+        ScreenGate::Drop,
+        "the write was seen"
+    );
+    assert!(src.bound());
+    assert_eq!(src.take_changed(), None, "the same conversation");
+    // Still the one file of the session.
+    let names: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+    assert_eq!(names.len(), 1);
+}
+
 /// Turn ends (the AI talk group's relay): Claude Code's assistant line with a final
 /// `stop_reason` (`end_turn`, ...) and its interrupt line end a turn; `tool_use` does not, nor a
 /// sub-agent's line. Codex's `task_complete` and `turn_aborted` do.

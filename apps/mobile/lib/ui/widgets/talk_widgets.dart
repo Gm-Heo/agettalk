@@ -778,8 +778,9 @@ class TalkAgentBubble extends StatelessWidget {
                               ),
                             ),
                         ]
-                        // 깨끗한 답(세션 기록)은 Markdown, 화면에서 뽑은 것·가린 것은 글자 그대로.
-                        else if (replyRendersMarkdown(o))
+                        // 깨끗한 답(세션 기록)과 에이전트가 MCP 로 보낸 말(`say`·`say_to`, messageId `amsg-…`)은
+                        // Markdown, 화면에서 뽑은 것·가린 것은 글자 그대로.
+                        else if (replyRendersMarkdown(o) || (item.viaMcp && o.isFinal && !o.masked))
                           ReplyMarkdown(o.text)
                         else
                           PlainRemoteText(
