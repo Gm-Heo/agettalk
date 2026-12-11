@@ -89,6 +89,8 @@ struct Launch {
     prepares: AtomicUsize,
     fail_prepare: Mutex<Option<CreateFailed>>,
     terminals: Mutex<Vec<Arc<FakeTerminal>>>,
+    /// Every plan `prepare` was given, in order.
+    plans: Mutex<Vec<LaunchPlan>>,
 }
 
 impl Launch {
@@ -101,7 +103,8 @@ struct FakeLauncher(Arc<Launch>);
 struct FakePrepared(Arc<Launch>);
 
 impl Launcher for FakeLauncher {
-    fn prepare(&self, _: &LaunchPlan) -> Result<Box<dyn Prepared>, CreateFailed> {
+    fn prepare(&self, plan: &LaunchPlan) -> Result<Box<dyn Prepared>, CreateFailed> {
+        self.0.plans.lock().unwrap().push(plan.clone());
         self.0.prepares.fetch_add(1, Ordering::SeqCst);
         if let Some(f) = self.0.fail_prepare.lock().unwrap().clone() {
             return Err(f);

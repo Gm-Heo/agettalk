@@ -43,9 +43,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self as smpsc, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use bridge_pty::assemble::{Assembler, Piece};
+use bridge_pty::assemble::{Assembler, Block, MAX_BLOCK_BYTES, Piece};
 use bridge_pty::detect;
 use bridge_pty::input::{InputError, InputMode, MAX_TEXT_BYTES, text_to_input};
 use bridge_pty::keys::key_bytes;
@@ -69,6 +69,7 @@ use super::output::{
     selector_on, two_step,
 };
 use super::queue::{InputItem, InputQueue, TaskWrite};
+use super::reply::{Reply, ReplyPlan, ReplySource, ScreenGate, chunks};
 use super::types::{
     ActivityState, AiError, AiEvent, CreateFailed, DeliveryState, EndReason, FailCode, FailReason,
     LeaseView, Phase, ScreenRow, Stage,
@@ -110,6 +111,9 @@ pub struct StartProfile {
     /// The agent content inside the digest (`cwdPolicy`, `model`, `modelArgs`): the argv is
     /// `exec::launch_argv_of(spec, content)`, so what runs is what the digest bound.
     pub content: bridge_rooms::exec_profile::ExecAgentContent,
+    /// The agent's adapter kind (outside the digest: display and routing). It only chooses
+    /// where the replies are read ([`super::reply`]); it never changes what runs.
+    pub adapter_kind: bridge_rooms::talk::AdapterKind,
 }
 
 impl std::fmt::Debug for StartProfile {
@@ -133,6 +137,7 @@ impl ProfileSource for Mutex<ExecProfileRegistry> {
             spec: p.spec().clone(),
             digest: p.digest(),
             content: Default::default(),
+            adapter_kind: Default::default(),
         })
     }
 }
@@ -1226,6 +1231,8 @@ pub(super) struct StartJob {
     /// The lane session's MCP run token (`mcp_cred.rs`); revoked when it is dropped, i.e. when
     /// this actor ends, whatever way.
     pub(super) mcp: Option<super::mcp_cred::McpSession>,
+    /// Where the replies are read (claude, codex), if anywhere (`reply`).
+    pub(super) reply: Option<ReplyPlan>,
 }
 
 pub(super) fn spawn_actor(core: Arc<RoomCore>, job: StartJob) -> std::io::Result<JoinHandle<()>> {
@@ -1385,7 +1392,22 @@ struct Actor {
     exited: Option<u32>,
     /// A `secret` is being answered: the assembler masks (see [`SECRET_MASK_FOR`]).
     secret: Option<SecretHold>,
+    /// The replies of a claude/codex room, from its session log (`reply`). While it has a log
+    /// tied (and every write seen in it), the assembler's blocks are not posted (the screen is
+    /// the CLI's whole UI); otherwise they pass or are held ([`Self::gate`]).
+    reply: Option<ReplySource>,
+    /// Message ids of replies: `<prefix>-r<n>` (the assembler's are `<prefix>-<n>`).
+    reply_ids: String,
+    reply_next: u64,
+    /// The assembler's closed blocks held while a log may still be tied (at
+    /// [`MAX_HELD_BLOCKS`] / [`MAX_HELD_BYTES`] all of them go, oldest first; none is dropped).
+    held_blocks: Vec<Block>,
+    held_bytes: usize,
 }
+
+/// Assembler blocks held for a room with a reply source: at this many (or bytes) they go out.
+const MAX_HELD_BLOCKS: usize = 32;
+const MAX_HELD_BYTES: usize = 256 * 1024;
 
 /// The masking of one `secret` (the latest).
 struct SecretHold {
@@ -1545,9 +1567,11 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
         done,
         after,
         mcp,
+        reply,
     } = job;
-    // Lives until this function returns (session end, failed start, panic): then revoked.
-    let _mcp = mcp;
+    // Lives until this function returns (session end, failed start, panic): then revoked, and
+    // a Gemini CLI lane's project settings file removed.
+    let mut mcp = mcp;
     if let Some(previous) = after {
         // Its events end before this generation's begin, and its slot is back.
         let _ = previous.join();
@@ -1570,7 +1594,15 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
     if let Err(f) = still_wanted(&core, &plan, Stage::Validating) {
         return fail_start(fin, f, done);
     }
+    // In the folder the launcher holds and checked, after the previous session (joined above)
+    // took its own file out: Gemini CLI reads the server from it at its start (`mcp_cred.rs`).
+    // Not placed: the lane starts without the server, as before.
+    if let Some(m) = mcp.as_mut() {
+        m.place_lane_files(std::path::Path::new(&plan.cwd));
+    }
     set_phase(&core, Phase::Starting);
+    // A log file of this session is created after this (wall clock, as file times are).
+    let spawned_at = SystemTime::now();
     // §3.5 steps 4-5: nothing is written before the running process was checked.
     let Launched { terminal, events } = match prepared.spawn() {
         Ok(l) => l,
@@ -1582,8 +1614,12 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
     let threads = start_threads(&terminal, events, &inbox_tx, jobs_rx);
     let now = core.deps.clock.now();
     let conv = TerminalConverter::new(plan.rows, plan.cols);
-    let mut asm = Assembler::new(format!("out-{}", uuid::Uuid::new_v4().simple()));
+    let out_prefix = format!("out-{}", uuid::Uuid::new_v4().simple());
+    let mut asm = Assembler::new(out_prefix.clone());
     asm.after_resize(&conv, now);
+    let reply = reply
+        .as_ref()
+        .and_then(|p| ReplySource::new(p, spawned_at, Instant::now()));
     let mut actor = Actor {
         core: core.clone(),
         generation,
@@ -1623,6 +1659,11 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
         quiet_sent: false,
         exited: None,
         secret: None,
+        reply,
+        reply_ids: out_prefix,
+        reply_next: 1,
+        held_blocks: Vec::new(),
+        held_bytes: 0,
     };
     if threads.is_err() {
         actor.kill_and_wait();
@@ -1732,14 +1773,19 @@ impl Actor {
         // A gap that did not go out has its own retry time (no 1 ms wake-ups meanwhile).
         let gap =
             (self.gap_bytes > 0 || self.gap_prompts > 0).then(|| self.gap_retry.unwrap_or(now));
-        [
+        let room = [
             extra, lease, quiet, snapshot, write, mask, detect, assembly, gap, watch, confirm,
         ]
         .into_iter()
         .flatten()
         .min()
-        .map_or(IDLE_WAKE, |t| t.saturating_duration_since(now))
-        .clamp(Duration::from_millis(1), IDLE_WAKE)
+        .map_or(IDLE_WAKE, |t| t.saturating_duration_since(now));
+        // The reply source keeps real time (file times are wall clock).
+        let real = Instant::now();
+        let reply = self
+            .reply_deadline()
+            .map_or(IDLE_WAKE, |t| t.saturating_duration_since(real));
+        room.min(reply).clamp(Duration::from_millis(1), IDLE_WAKE)
     }
 
     /// Wait for one message or the next deadline, and handle it.
@@ -2243,6 +2289,15 @@ impl Actor {
         };
         let pieces = self.asm.user_input(now, echo.as_deref());
         self.held.extend(pieces);
+        // The reply source ties its log by what was written (a secret's replies are masked).
+        if let (Some(r), InputItem::UserText { text, secret, .. }) = (&mut self.reply, &item) {
+            let t = Instant::now();
+            if *secret {
+                r.wrote_secret(t);
+            } else {
+                r.wrote(text, t);
+            }
+        }
         // Whatever the input is, the prompt shown now is used up by it (S9 answers it; the
         // same text asked again is a new request).
         self.inputs += 1;
@@ -2577,6 +2632,111 @@ impl Actor {
     /// closed blocks are stored within the room's limit, past it they are counted for
     /// `OutputGap` and the next stored block is `truncated`.
     fn handle_pieces(&mut self, pieces: Vec<Piece>, now: Instant) {
+        let pieces = self.gate(pieces, false);
+        self.emit_pieces(pieces, now);
+    }
+
+    /// The assembler's pieces of a room with a reply source, as [`ReplySource::screen`] says:
+    /// passed (with what was held, oldest first), held (at [`MAX_HELD_BLOCKS`] /
+    /// [`MAX_HELD_BYTES`] what was held goes as it is: screen output is never thrown away), or
+    /// dropped while the tied log has the conversation (its replies replace them; what was held
+    /// is dropped too). `release`: the process ended, nothing is held any more. Deltas are never
+    /// held (the block's final text is). Other rooms: as they are.
+    fn gate(&mut self, pieces: Vec<Piece>, release: bool) -> Vec<Piece> {
+        let Some(r) = &self.reply else {
+            return pieces;
+        };
+        let gate = match r.screen(Instant::now()) {
+            ScreenGate::Hold(_) if release => ScreenGate::Pass,
+            g => g,
+        };
+        match gate {
+            ScreenGate::Pass => {
+                self.held_bytes = 0;
+                let mut out: Vec<Piece> = self.held_blocks.drain(..).map(Piece::Output).collect();
+                out.extend(pieces);
+                out
+            }
+            ScreenGate::Drop => {
+                self.held_blocks.clear();
+                self.held_bytes = 0;
+                for p in pieces {
+                    if let Piece::Delta(d) = p {
+                        self.asm.delta_lost(&d.message_id, d.replace_from);
+                    }
+                }
+                Vec::new()
+            }
+            ScreenGate::Hold(_) => {
+                let mut out = Vec::new();
+                for p in pieces {
+                    match p {
+                        // Announced again from its start if the block is let through later.
+                        Piece::Delta(d) => self.asm.delta_lost(&d.message_id, d.replace_from),
+                        Piece::Output(b) => {
+                            self.held_bytes += b.text.len();
+                            self.held_blocks.push(b);
+                            // Owner, 2026-12-11: at the cap what was held goes as it is, oldest
+                            // first, and holding starts again.
+                            if self.held_blocks.len() >= MAX_HELD_BLOCKS
+                                || self.held_bytes >= MAX_HELD_BYTES
+                            {
+                                self.held_bytes = 0;
+                                out.extend(self.held_blocks.drain(..).map(Piece::Output));
+                            }
+                        }
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// The nearest time (real) the reply source or the end of the hold has something to do.
+    fn reply_deadline(&self) -> Option<Instant> {
+        let r = self.reply.as_ref()?;
+        let wait = match r.screen(Instant::now()) {
+            ScreenGate::Hold(t) if !self.held_blocks.is_empty() => Some(t),
+            _ => None,
+        };
+        [r.next_poll(), wait].into_iter().flatten().min()
+    }
+
+    /// Replies read from the session log, as blocks (`now`: all that is there, the process
+    /// ended). Held assembler blocks go once the wait is over without a log.
+    fn reply_step(&mut self, now: Instant, all: bool) {
+        let Some(r) = &mut self.reply else {
+            return;
+        };
+        let real = Instant::now();
+        let replies = if all { r.poll_now(real) } else { r.poll(real) };
+        let mut pieces = Vec::new();
+        for reply in replies {
+            let texts = match reply {
+                Reply::Text(t) => chunks(&t, MAX_BLOCK_BYTES),
+                Reply::Masked => vec![String::new()],
+            };
+            let masked = texts.len() == 1 && texts[0].is_empty();
+            for text in texts {
+                let message_id = format!("{}-r{}", self.reply_ids, self.reply_next);
+                self.reply_next += 1;
+                pieces.push(Piece::Output(Block {
+                    message_id,
+                    text,
+                    truncated: false,
+                    masked,
+                    screen: false,
+                }));
+            }
+        }
+        // A log tied now: what was held is dropped; the wait over: it goes.
+        let held = self.gate(Vec::new(), false);
+        self.emit_pieces(held, now);
+        self.emit_pieces(pieces, now);
+    }
+
+    /// [`Self::handle_pieces`] without the gate.
+    fn emit_pieces(&mut self, pieces: Vec<Piece>, now: Instant) {
         for p in pieces {
             match p {
                 Piece::Delta(d) => {
@@ -2753,6 +2913,7 @@ impl Actor {
         }
         let pieces = self.asm.tick(now);
         self.handle_pieces(pieces, now);
+        self.reply_step(now, false);
         self.look_for_prompt(now);
         self.settle_watch(now);
         self.snapshot(now, false);
@@ -2762,8 +2923,11 @@ impl Actor {
     /// throttle); a prompt still shown is stale.
     fn flush_output(&mut self) {
         let now = self.now();
+        self.reply_step(now, true);
         let pieces = self.asm.finish(now);
-        self.handle_pieces(pieces, now);
+        // The process ended: what was held goes now (unless the tied log has it).
+        let pieces = self.gate(pieces, true);
+        self.emit_pieces(pieces, now);
         if let Some(id) = self.prompts.end() {
             self.publish_prompt();
             self.core.emit(AiEvent::InteractionStale {

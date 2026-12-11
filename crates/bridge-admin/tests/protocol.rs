@@ -9405,7 +9405,7 @@ fn mcp_answers() -> Vec<(&'static [&'static str], &'static str, String)> {
             &["mcpStatus"],
             "mcpStatus",
             mcp(
-                r#"{"mcpStatus":{"features":[{"feature":"mcp_server","built":false,"ownerOn":false,"effective":false},{"feature":"cli_reg_auto_apply","built":false,"ownerOn":true,"effective":false}],"featuresRevision":4,"port":47123,"portSaved":false,"settingsRevision":0,"verified":[{"adapter":"claude","version":"1.0.50"}],"verifiedRevision":1,"agents":[{"profileId":"<EXEC>","name":"Claude","adapter":"claude","connection":"manual","detectedVersion":"1.0.50","verified":true,"staticToken":false,"laneRunning":false,"targetFile":"~/.claude.json"}],"omitted":0}}"#,
+                r#"{"mcpStatus":{"features":[{"feature":"mcp_server","built":false,"ownerOn":false,"effective":false},{"feature":"cli_reg_auto_apply","built":false,"ownerOn":true,"effective":false}],"featuresRevision":4,"port":47123,"portSaved":false,"settingsRevision":0,"verified":[{"adapter":"claude","version":"1.0.50"}],"verifiedRevision":1,"agents":[{"profileId":"<EXEC>","name":"Claude","adapter":"claude","connection":"manual","detectedVersion":"1.0.50","verified":true,"staticToken":false,"laneRunning":false,"laneConfig":true,"targetFile":"~/.claude.json"}],"omitted":0}}"#,
             ),
         ),
         (
@@ -9771,6 +9771,7 @@ fn the_mcp_wire_names_are_the_daemon_names() {
             "notOwned",
             "nothingRecorded",
             "verifyFailed",
+            "laneConfig",
         ]
     );
 }

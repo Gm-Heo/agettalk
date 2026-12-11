@@ -125,6 +125,56 @@ pub fn warnings(n: usize) -> String {
     format!("/!\\ Warnings {n}")
 }
 
+// The Bridge switch (turning the Bridge off cuts remote access: a safety control).
+pub const SHUTDOWN_NOTE: &str = "The Bridge cuts the network first and waits for its saves.";
+pub const START_NOTE: &str =
+    "Starts the Bridge on this PC. It keeps running when this window is closed.";
+pub const START_UNAVAILABLE: &str = "This window can't start the Bridge.";
+pub const CANCEL: &str = "Cancel";
+pub const STOP_CONFIRM: &str = "Turn off";
+
+/// The switch's words (`admin_view::text::POWER_*`) in English; ASCII only (no `…`).
+pub fn power_words(korean: &str) -> &'static str {
+    use admin_view::text as t;
+    match korean {
+        k if k == t::POWER_ON => "Bridge on",
+        k if k == t::POWER_OFF => "Bridge off",
+        k if k == t::POWER_NOT_CONNECTED => "Bridge not connected",
+        k if k == t::POWER_STARTING => "Bridge starting...",
+        k if k == t::POWER_STOPPING => "Bridge stopping...",
+        _ => "Bridge: check needed",
+    }
+}
+
+/// [`admin_view::text::stop_cuts`] in English.
+pub fn stop_cuts(
+    devices: Option<u32>,
+    running: Option<u64>,
+    ai_rooms: Option<usize>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(n @ 1..) = devices {
+        parts.push(format!("{n} connected device(s)"));
+    }
+    if let Some(n @ 1..) = ai_rooms {
+        parts.push(format!("{n} running AI room(s)"));
+    }
+    if let Some(n @ 1..) = running {
+        parts.push(format!("{n} operation(s) in progress"));
+    }
+    let mut out = Vec::new();
+    if !parts.is_empty() {
+        out.push(format!("This cuts {}.", parts.join(", ")));
+    }
+    if ai_rooms.is_none() {
+        out.push("AI rooms may be running.".to_owned());
+    }
+    if devices.is_none() || running.is_none() {
+        out.push("Devices may be connected or operations in progress.".to_owned());
+    }
+    (!out.is_empty()).then(|| out.join(" "))
+}
+
 // The notification area (B2, Windows). The OS draws these with its own font, but a PC without
 // the Korean font may have no Korean glyphs at all.
 pub const TRAY_NAME: &str = "AGETTALK admin";

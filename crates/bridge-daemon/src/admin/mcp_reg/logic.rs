@@ -6,6 +6,8 @@
 //! # The gates of a write (design §9.2, SEC-REG-01..08)
 //! `mcpApply` writes only when **all** hold, checked in this order, each answered by
 //! `mcpManual{reason}` with the guide (nothing written) when it does not:
+//! 0. The CLI does not get the server per lane ([`lane_config`]): `laneConfig` otherwise, with
+//!    the guide to remove an old entry. Removing and restoring stay as they are.
 //! 1. `cli_reg_auto_apply` is in effect (its build constant, the owner's toggle, and
 //!    `mcp_server`'s): `featureNotBuilt` / `featureOff`. Built in since 2026-12-10; the owner's
 //!    toggle is off by default.
@@ -74,6 +76,19 @@ pub(crate) struct McpRegEnv {
     pub(crate) home: Option<PathBuf>,
     /// The build gates: `bridge_rooms::features::build_enabled` (a test passes its own).
     pub(crate) build: fn(Feature) -> bool,
+    /// The CLIs whose lanes get the server on their own command line ([`lane_config`]; a test
+    /// passes its own): nothing is written to their config file any more.
+    pub(crate) lane_config: fn(AdapterId) -> bool,
+}
+
+/// Lanes of this CLI get the `agettalk` server at their launch, for that process only
+/// (`rooms::ai::mcp_cred`, 2026-12-11: Claude Code and Codex on the command line, Gemini CLI
+/// through a project settings file in the lane's room folder). An entry in its user config is
+/// not needed, and is harmful: every other session of the CLI on this PC (the owner's own
+/// included) tries the endpoint without a token and gets HTTP 401. So `mcpApply` writes nothing
+/// for it (`laneConfig`), and the status and the guide offer the removal of an old entry.
+pub(crate) fn lane_config(adapter: AdapterId) -> bool {
+    crate::rooms::ai::mcp_cred::LaneCli::of_kind(adapter.as_str()).is_some()
 }
 
 /// The home folder of this account, as the CLIs find it. Never a guess: `None` if unset.
@@ -654,6 +669,7 @@ async fn status(env: &McpRegEnv, world: &World) -> CommandResult {
                         .as_ref()
                         .is_some_and(|r| r.static_token_hash.is_some()),
                 lane_running: world.lane_running(adapter),
+                lane_config: (env.lane_config)(adapter),
                 target_file: line(&target_label(adapter))?,
             })
         })();
@@ -975,6 +991,9 @@ impl Prepared {
     /// The first gate that does not hold, in the order of the module docs (the file's own
     /// state and the typed word apart).
     fn gate(&self, env: &McpRegEnv, world: &World) -> Option<McpReason> {
+        if (env.lane_config)(self.adapter) {
+            return Some(McpReason::LaneConfig);
+        }
         let t = toggles(&self.snap);
         feature_gate(Feature::CliRegAutoApply, &t, env.build)
             .or(self.profile_reason)
@@ -1072,7 +1091,9 @@ impl Prepared {
 
     fn preview_answer(&self, env: &McpRegEnv, world: &World) -> CommandResult {
         let gate = self.gate(env, world);
+        // A per-lane CLI: no entry to write, so no plan (nothing to confirm).
         let (plan, plan_reason) = match self.plan() {
+            _ if gate == Some(McpReason::LaneConfig) => (None, None),
             Ok((_, plan)) => (Some(plan), None),
             Err(r) => (None, Some(r)),
         };
@@ -1117,8 +1138,71 @@ fn manual_answer(
     view.map_or_else(internal, |v| ok(OkResult::McpManual(v)))
 }
 
-/// The guide for an agent whose version is not known (the manual path is always there).
-fn plain_guide(adapter: AdapterId, port: u16) -> Option<McpGuide> {
+/// The guide of a [`lane_config`] CLI: nothing to add; how to take an old `agettalk` entry out of
+/// its user config by hand (the "제거" button does it for an entry the Bridge wrote). Commands
+/// checked with each CLI's `mcp remove --help` (Gemini CLI: its documentation, `gemini mcp
+/// remove <name> -s user`; the CLI is not installed on this PC); the Bridge never runs them.
+fn removal_guide(adapter: AdapterId) -> Option<McpGuide> {
+    let (remove, how) = match adapter {
+        AdapterId::Claude => (
+            "claude mcp remove agettalk --scope user",
+            "The Bridge passes the server on the lane's own command line",
+        ),
+        AdapterId::Codex => (
+            "codex mcp remove agettalk",
+            "The Bridge passes the server on the lane's own command line",
+        ),
+        AdapterId::Gemini => (
+            "gemini mcp remove agettalk --scope user\n(or delete \"agettalk\" under \
+             \"mcpServers\" in ~/.gemini/settings.json by hand)",
+            "The Bridge writes .gemini/settings.json (the server's URL and the token variable's \
+             name, no token) into the lane's own room folder before the start and removes it at \
+             the end",
+        ),
+    };
+    let mut steps = vec![
+        McpGuideStep {
+            title: line("Nothing to add: AI room lanes get agettalk when the Bridge starts them")?,
+            snippet: text(&format!(
+                "{how}, with the token in the lane's environment only. Other sessions of this \
+                 CLI do not see it."
+            )),
+        },
+        McpGuideStep {
+            title: line(
+                "Remove an old user-scope agettalk entry (it fails with HTTP 401 outside lanes)",
+            )?,
+            snippet: text(remove),
+        },
+    ];
+    if adapter == AdapterId::Gemini {
+        // The CLI reads a project settings file only in a trusted folder; the Bridge does not
+        // trust one on the owner's behalf.
+        steps.push(McpGuideStep {
+            title: line("Trust the AI room folders once (Gemini CLI reads them only if trusted)")?,
+            snippet: text(
+                "In the first Gemini lane, answer the CLI's folder trust prompt with \"Trust \
+                 parent folder\": that trusts the AI root and every room folder below it. \
+                 Untrusted: the lane starts without agettalk.",
+            ),
+        });
+    }
+    Some(McpGuide {
+        adapter: wire_adapter(adapter),
+        label: line(&format!(
+            "UNVERIFIED: {} — per-lane MCP config; not run by the Bridge",
+            adapter.as_str()
+        ))?,
+        steps: Bounded::new(steps).ok()?,
+    })
+}
+
+/// The guide for an agent whose version is not known (the manual path is always there), or the
+/// [`removal_guide`] of a [`lane_config`] CLI.
+fn plain_guide(env: &McpRegEnv, adapter: AdapterId, port: u16) -> Option<McpGuide> {
+    if (env.lane_config)(adapter) {
+        return removal_guide(adapter);
+    }
     let caps = reg::capabilities_for(adapter, &DetectedVersion::Unknown);
     let desired = ServerEntry::new(&url_of(port), reg::choose_auth(&caps, DEFAULT_TOKEN_VAR));
     wire_guide(&reg::adapter(adapter).manual_guide(&desired, &caps))
@@ -1161,7 +1245,11 @@ async fn prepare(
     let wanted = a
         .fingerprint(&env_entry(port))
         .unwrap_or(Fingerprint([0; 32]));
-    let guide = wire_guide(&a.manual_guide(&desired, &caps));
+    let guide = if (env.lane_config)(adapter) {
+        removal_guide(adapter)
+    } else {
+        wire_guide(&a.manual_guide(&desired, &caps))
+    };
     Prepared {
         id: agent.id.clone(),
         adapter,
@@ -1210,10 +1298,15 @@ async fn detect_cmd(env: &McpRegEnv, world: &World, r: &ExecProfileRef) -> Comma
     let compat_known = version.is_some_and(|v| reg::compat_row(adapter, v).is_some());
     let verified = reg::is_owner_verified(adapter, &detected, &list);
     let allowed = profile_reason.is_none() && reg::is_auto_apply_allowed(adapter, &detected);
-    let gate = feature_gate(Feature::CliRegAutoApply, &toggles(&snap), env.build);
+    // A per-lane CLI first: nothing is ever written for it.
+    let gate = (env.lane_config)(adapter)
+        .then_some(McpReason::LaneConfig)
+        .or_else(|| feature_gate(Feature::CliRegAutoApply, &toggles(&snap), env.build));
     // The first blocking reason; with none, an unknown or unverified version is the warning
     // (`autoApply: true`, owner decision 2026-12-10).
-    let reason = profile_reason
+    let reason = (gate == Some(McpReason::LaneConfig))
+        .then_some(McpReason::LaneConfig)
+        .or(profile_reason)
         .or_else(|| (!allowed).then_some(McpReason::ManualOnly))
         .or(gate)
         .or_else(|| version.is_none().then_some(McpReason::VersionUnknown))
@@ -1410,8 +1503,20 @@ async fn apply_cmd(env: &McpRegEnv, world: &World, a: &McpApply) -> CommandResul
     };
     // Gate 1 before anything is read: with the feature off nothing but the store was looked at.
     let (port, _, _) = port_of(&snap);
+    // Gate 0: a per-lane CLI gets no user-config entry (it would make every other session of it
+    // fail with HTTP 401).
+    if (env.lane_config)(adapter) {
+        let guide = plain_guide(env, adapter, port);
+        return manual_answer(&agent.id, adapter, McpReason::LaneConfig, false, guide);
+    }
     if let Some(r) = feature_gate(Feature::CliRegAutoApply, &toggles(&snap), env.build) {
-        return manual_answer(&agent.id, adapter, r, false, plain_guide(adapter, port));
+        return manual_answer(
+            &agent.id,
+            adapter,
+            r,
+            false,
+            plain_guide(env, adapter, port),
+        );
     }
     if world.locked {
         return error(ErrorCode::ConfigLocked);
@@ -1597,7 +1702,7 @@ async fn remove_cmd(env: &McpRegEnv, world: &World, r: &ExecProfileRef) -> Comma
         return internal();
     };
     let (port, _, _) = port_of(&snap);
-    let guide = plain_guide(adapter, port);
+    let guide = plain_guide(env, adapter, port);
     let manual = |reason, w| manual_answer(&agent.id, adapter, reason, w, guide.clone());
     // SEC-REG-05: only an entry the Bridge recorded as written is ever removed.
     let Some(record) = recorded(&snap, &agent.id).filter(|r| r.mode == McpRegMode::Auto) else {
@@ -1742,7 +1847,7 @@ async fn restore_cmd(env: &McpRegEnv, world: &World, r: &McpRestore) -> CommandR
         return internal();
     };
     let (port, _, _) = port_of(&snap);
-    let guide = plain_guide(adapter, port);
+    let guide = plain_guide(env, adapter, port);
     let manual = |reason, w| manual_answer(&agent.id, adapter, reason, w, guide.clone());
     let Some(record) = recorded(&snap, &agent.id).filter(|r| r.mode == McpRegMode::Auto) else {
         return manual(McpReason::NothingRecorded, false);

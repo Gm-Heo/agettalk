@@ -25,6 +25,9 @@ const String aiShellBadge = '셸: 보낸 글이 명령으로 실행됨';
 /// `room.activity{quiet}` 표시(설계 §6.1: 조용함은 완료가 아니다).
 const String aiQuietLabel = '출력 멈춤 (완료 여부 확인 불가)';
 
+/// CLI 가 출력 중일 때 대화 끝에 그리는 점 세 개의 읽기 이름(답이 오기 전에도 일하는 중임을 보인다).
+const String aiWorkingSemantics = 'CLI 작업 중';
+
 String aiPhaseLabel(AiPhase p) => switch (p) {
   AiPhase.validating => '확인 중',
   AiPhase.starting => '시작 중',

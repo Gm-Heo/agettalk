@@ -53,14 +53,14 @@ use crate::status::{BlockerLine, LockLine, LockSaveLine, ModeLine, UnsavedLine};
 #[cfg(not(windows))]
 pub const RESTART_STEPS: [&str; 3] = [
     "① 먼저 PC의 네트워크 연결을 끊으세요.",
-    "② ‘종료’ 화면(agettalk-admin status)에서 저장 안 된 차단·폐기를 확인하세요.",
+    "② ‘상태’ 화면(agettalk-admin status)에서 저장 안 된 차단·폐기를 확인하세요.",
     "③ 그다음 Bridge를 정상 종료(agettalk-admin shutdown)하고 다시 시작하세요. kill -KILL 등으로 강제로 끝내지 마세요.",
 ];
 /// The order for every advice that involves a restart (section 6).
 #[cfg(windows)]
 pub const RESTART_STEPS: [&str; 3] = [
     "① 먼저 PC의 네트워크 연결을 끊으세요.",
-    "② ‘종료’ 화면에서 저장 안 된 차단·폐기를 확인하세요.",
+    "② ‘상태’ 화면에서 저장 안 된 차단·폐기를 확인하세요.",
     "③ 그다음 Bridge를 정상 종료하고 다시 시작하세요. 작업 관리자로 끝내지 마세요.",
 ];
 
@@ -93,15 +93,15 @@ pub const LOCK_REQUESTING: &str = "차단 요청 중… 아직 차단이 확인�
 pub const RESTARTED_BANNER: &str =
     "Bridge가 다시 시작되었습니다. 이전 실행의 결과는 확인할 수 없습니다.";
 pub const CLOSE_WINDOW: &str =
-    "이 창을 닫아도 Bridge는 계속 실행됩니다. 끝내려면 ‘Bridge 종료’를 선택하세요.";
+    "이 창을 닫아도 Bridge는 계속 실행됩니다. 끝내려면 위쪽 ‘Bridge’ 스위치를 끄세요.";
 #[cfg(windows)]
 pub const LOGOFF_NOTE: &str =
-    "로그오프하거나 Windows를 끄기 전에 ‘Bridge 종료’로 끝내고 저장을 확인하세요.";
+    "로그오프하거나 Windows를 끄기 전에 ‘Bridge’ 스위치를 끄고 저장을 확인하세요.";
 #[cfg(not(windows))]
 pub const LOGOFF_NOTE: &str =
-    "로그아웃하거나 시스템을 끄기 전에 ‘Bridge 종료’로 끝내고 저장을 확인하세요.";
+    "로그아웃하거나 시스템을 끄기 전에 ‘Bridge’ 스위치를 끄고 저장을 확인하세요.";
 /// Instead of [`CLOSE_WINDOW`] while the notification-area icon is there (B2, Windows).
-pub const CLOSE_TO_TRAY: &str = "이 창을 닫으면 알림 영역(트레이)으로 숨기고, Bridge는 계속 실행됩니다. 관리 창을 끝내려면 트레이 메뉴의 ‘관리 창 끝내기’를, Bridge를 끝내려면 ‘Bridge 종료’를 선택하세요.";
+pub const CLOSE_TO_TRAY: &str = "이 창을 닫으면 알림 영역(트레이)으로 숨기고, Bridge는 계속 실행됩니다. 관리 창을 끝내려면 트레이 메뉴의 ‘관리 창 끝내기’를, Bridge를 끝내려면 위쪽 ‘Bridge’ 스위치를 끄세요.";
 pub const NOT_YET_AVAILABLE: &str = "아직 제공되지 않음";
 
 // ---------------------------------------------------------------------------------------------
@@ -1932,7 +1932,7 @@ pub fn recover_exit_table() -> Vec<String> {
 
 // Shutdown (section 3.6).
 
-pub const SHUTDOWN_BUTTON: &str = "Bridge 종료(정상)";
+/// The hover of the Bridge switch while it is on: what turning it off does.
 pub const SHUTDOWN_NOTE: &str = "Bridge가 네트워크를 먼저 끊고 저장을 기다립니다.";
 pub const RETRY_BUTTON: &str = "저장 다시 시도";
 pub const FORCE_BUTTON: &str = "강제 종료…";
@@ -3016,8 +3016,51 @@ pub fn config_omitted(omitted: u32) -> Option<String> {
 // Starting the Bridge from the GUI (section 5, option B)
 // ---------------------------------------------------------------------------------------------
 
-pub const START_BUTTON: &str = "Bridge 시작";
-pub const START_NOTE: &str = "이 PC에서 Bridge를 시작합니다. 이 창을 닫아도 Bridge는 계속 실행됩니다. 끝내려면 ‘종료’ 화면의 ‘Bridge 종료’를 쓰세요.";
+/// The words of the global bar's Bridge switch: one place that starts and stops it.
+pub const POWER_ON: &str = "Bridge 켜짐";
+pub const POWER_OFF: &str = "Bridge 꺼짐";
+/// Off as far as this window can tell: no session, and the owner didn't stop it.
+pub const POWER_NOT_CONNECTED: &str = "Bridge 연결 안 됨";
+pub const POWER_STARTING: &str = "Bridge 켜는 중…";
+pub const POWER_STOPPING: &str = "Bridge 끄는 중…";
+/// Connected to something this window can't vouch for: neither start nor stop.
+pub const POWER_UNKNOWN: &str = "Bridge 확인 필요";
+/// The hover of the switch while it is off.
+pub const START_NOTE: &str =
+    "이 PC에서 Bridge를 시작합니다. 이 창을 닫아도 Bridge는 계속 실행됩니다.";
+/// The inline confirmation's button, and its cancel is [`CANCEL`].
+pub const STOP_CONFIRM: &str = "끄기";
+
+/// What turning the Bridge off cuts, for the inline confirmation. Only the parts that are more
+/// than zero; a count that is not known (`None`) asks too, because it may be more than zero.
+/// `None` only when every count is known and zero.
+pub fn stop_cuts(devices: Option<u32>, running: Option<u64>, ai_rooms: Option<usize>) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(n @ 1..) = devices {
+        parts.push(format!("연결된 기기 {n}대"));
+    }
+    if let Some(n @ 1..) = ai_rooms {
+        parts.push(format!("실행 중인 AI 방 {n}개"));
+    }
+    if let Some(n @ 1..) = running {
+        parts.push(format!("진행 중인 작업 {n}개"));
+    }
+    let mut out = Vec::new();
+    if !parts.is_empty() {
+        out.push(format!("{}의 연결이 끊깁니다.", parts.join(" · ")));
+    }
+    if ai_rooms.is_none() {
+        out.push(STOP_MAY_CUT_AI.to_owned());
+    }
+    if devices.is_none() || running.is_none() {
+        out.push(STOP_MAY_CUT_OTHERS.to_owned());
+    }
+    (!out.is_empty()).then(|| out.join(" "))
+}
+/// The running AI rooms are not known (no activity list of this run was read).
+pub const STOP_MAY_CUT_AI: &str = "실행 중인 AI 방이 있을 수 있습니다.";
+/// The phones or the operations are not known.
+pub const STOP_MAY_CUT_OTHERS: &str = "연결된 기기나 진행 중인 작업이 있을 수 있습니다.";
 pub const START_REQUESTED: &str = "Bridge 시작을 요청했습니다…";
 pub const STARTING: &str = "Bridge 시작 중… 연결을 기다립니다(최대 15초).";
 pub const STILL_STARTING: &str = "Bridge가 15초 안에 연결되지 않았지만 아직 실행 중입니다. 시작이 끝나기를 기다리는 중이며, 두 번째 Bridge는 실행하지 않습니다.";
@@ -4884,12 +4927,18 @@ use bridge_admin::proto::{
 /// owner decision 2026-12-10), that the real connection is not checked in this build, and that
 /// the manual way is always there.
 pub const MCP_NOTES: [&str; 4] = [
-    "AI CLI(claude·codex·gemini)가 Bridge의 MCP 끝점에 연결되도록 각 CLI의 설정 파일을 관리합니다. 감지와 미리보기는 파일을 읽기만 하고 아무것도 실행하지 않습니다.",
+    "‘AI 방에서 자동 연결’인 CLI는 Bridge가 AI 방의 CLI를 시작할 때 그 프로세스에만 MCP 끝점을 알려 주므로 설정 파일에 넣을 것이 없습니다. 설정 파일에 예전 agettalk 항목이 남아 있으면 이 PC의 다른 세션이 토큰 없이 접속해 401 오류를 내니 지우세요. 그 밖의 CLI는 설정 파일을 관리하며, 감지와 미리보기는 파일을 읽기만 하고 아무것도 실행하지 않습니다.",
     "직접 확인하지 않은 버전도 미리보기를 확인하고 확인 문구를 입력하면 Bridge가 CLI 설정 파일을 고칩니다(‘확인 안 된 버전’ 경고 표시). 고치기 전에 백업하며 ‘복원’으로 되돌릴 수 있습니다. Bridge는 혼자서 고치지 않습니다.",
     "이 빌드에서는 실제 CLI와의 연결을 확인하지 않았습니다. 수동 안내와 호환 표는 문서를 바탕으로 한 것이며 확인되지 않은 값입니다.",
     MCP_GUIDE_ALWAYS,
 ];
 pub const MCP_GUIDE_ALWAYS: &str = "수동 안내는 언제나 쓸 수 있습니다(미리보기에서 열림). Bridge는 안내의 단계를 대신 실행하지 않습니다.";
+/// The connection of a CLI whose lanes get the server at their launch (`laneConfig`).
+pub const MCP_LANE_CONNECTED: &str = "AI 방에서 자동 연결";
+/// On a `laneConfig` agent's card when its file still has an old `agettalk` entry.
+pub const MCP_LANE_LEFTOVER: &str = "▲ 설정 파일에 예전 agettalk 항목이 남아 있습니다. 이 PC의 다른 세션(직접 쓰는 CLI 포함)이 토큰 없이 접속해 401 오류를 냅니다. 지우세요.";
+/// Above the removal command of an old entry the Bridge did not write (`manual`).
+pub const MCP_LANE_REMOVE_BY_HAND: &str = "직접 넣은 항목이라 Bridge가 지우지 않습니다. 터미널에서 이 명령으로 지우세요(Bridge는 실행하지 않음, 확인되지 않은 안내):";
 pub const MCP_SERVER_OFF_NOTE: &str = "▲ MCP 서버 기능이 지금 꺼져 있습니다(이 빌드에 없거나 스위치가 꺼짐). CLI 설정 파일에 항목을 넣어도 지금은 Bridge의 MCP 끝점에 연결되지 않습니다.";
 
 // The agents.
@@ -5141,6 +5190,43 @@ pub fn mcp_reason(r: McpReason) -> &'static str {
         McpReason::NotOwned => "agettalk 항목이 Bridge가 쓴 것이 아닙니다",
         McpReason::NothingRecorded => "Bridge가 이 CLI의 파일에 쓴 기록이 없습니다",
         McpReason::VerifyFailed => "다시 읽은 내용이 쓴 내용과 다릅니다",
+        McpReason::LaneConfig => {
+            "이 CLI는 AI 방에서 자동 연결됩니다. 설정 파일에는 쓰지 않습니다(남은 예전 항목은 ‘제거’로 지우세요)"
+        }
+    }
+}
+
+/// The connection of a CLI whose lanes get the server at their launch ([`McpAgentView`]'s
+/// `laneConfig`): always "AI 방에서 자동 연결", and what is left of an old entry in its file.
+pub fn mcp_lane_connection(c: McpConnection) -> &'static str {
+    match c {
+        McpConnection::None => MCP_LANE_CONNECTED,
+        McpConnection::Auto => "AI 방에서 자동 연결 · 예전 등록이 남아 있음(‘제거’를 누르세요)",
+        McpConnection::Manual => {
+            "AI 방에서 자동 연결 · 직접 넣은 예전 항목이 남아 있음(직접 지우세요)"
+        }
+        McpConnection::StaticRo => "AI 방에서 자동 연결 · 조회용 토큰도 있음",
+        McpConnection::StaticExpired => "AI 방에서 자동 연결 · 조회용 토큰 만료됨",
+        McpConnection::Unknown => "AI 방에서 자동 연결 · 설정 파일을 읽을 수 없음",
+    }
+}
+
+/// The command that takes an old user-scope `agettalk` entry out of a CLI's config by hand
+/// (shown for a `laneConfig` agent whose entry the Bridge did not write; never run by it).
+pub fn mcp_lane_remove_command(a: McpAdapter) -> &'static str {
+    match a {
+        McpAdapter::Claude => "claude mcp remove agettalk --scope user",
+        McpAdapter::Codex => "codex mcp remove agettalk",
+        McpAdapter::Gemini => "gemini mcp remove --scope user agettalk",
+    }
+}
+
+/// The "연결" cell of an agent.
+pub fn mcp_agent_connection(a: &McpAgentView) -> &'static str {
+    if a.lane_config {
+        mcp_lane_connection(a.connection)
+    } else {
+        mcp_connection(a.connection)
     }
 }
 
@@ -5238,11 +5324,17 @@ pub fn mcp_agent_cells(a: &McpAgentView) -> [String; 7] {
     [
         safe_name(a.name.as_str()),
         mcp_adapter_name(a.adapter).to_owned(),
-        mcp_connection(a.connection).to_owned(),
-        a.detected_version
-            .as_ref()
-            .map_or("없음".to_owned(), |v| safe_name(v.as_str())),
-        yes_no(a.verified).to_owned(),
+        mcp_agent_connection(a).to_owned(),
+        // The version and the owner's check only matter for writing the file: not for a
+        // `laneConfig` CLI.
+        if a.lane_config {
+            "—".to_owned()
+        } else {
+            a.detected_version
+                .as_ref()
+                .map_or("없음".to_owned(), |v| safe_name(v.as_str()))
+        },
+        if a.lane_config { "—" } else { yes_no(a.verified) }.to_owned(),
         if a.lane_running {
             "실행 중"
         } else {

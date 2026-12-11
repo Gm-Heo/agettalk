@@ -70,6 +70,9 @@ fn agent(c: char, connection: McpConnection) -> McpAgentView {
         verified: false,
         static_token: false,
         lane_running: false,
+        // Every MCP-capable CLI gets the server per lane (2026-12-11); a test of a CLI that
+        // still uses its config file turns it off.
+        lane_config: true,
         target_file: McpLine::new("~/.claude.json").unwrap(),
     }
 }
@@ -388,6 +391,48 @@ fn features_off_say_so_and_a_feature_not_built_cannot_be_turned_on() {
 }
 
 // ------------------------------------------------------------------ apply, manual guide
+
+/// 2026-12-11: a CLI whose lanes get the server at their launch (any adapter: the daemon's
+/// flag decides) shows "AI 방에서 자동 연결", never "연결 없음", nor the apply-only version
+/// and check; an old entry the Bridge wrote is removed by "제거…", one added by hand by its
+/// command.
+#[test]
+fn a_lane_config_cli_is_connected_in_ai_rooms_and_offers_only_removal() {
+    for adapter in McpAdapter::ALL {
+        let mut a = agent('1', McpConnection::Auto);
+        a.adapter = *adapter;
+        assert!(ConfigTarget::mcp_remove(&a, r1()).is_ok());
+        let cells = text::mcp_agent_cells(&a);
+        assert!(cells[2].starts_with(text::MCP_LANE_CONNECTED), "{}", cells[2]);
+        assert!(cells[2].contains("제거"), "{}", cells[2]);
+        assert_eq!((cells[3].as_str(), cells[4].as_str()), ("—", "—"));
+        a.connection = McpConnection::None;
+        assert_eq!(text::mcp_agent_cells(&a)[2], text::MCP_LANE_CONNECTED);
+        assert!(ConfigTarget::mcp_remove(&a, r1()).is_err());
+        a.connection = McpConnection::Manual;
+        assert!(ConfigTarget::mcp_remove(&a, r1()).is_err());
+        assert!(text::mcp_agent_cells(&a)[2].contains("직접 지우세요"));
+        let cmd = text::mcp_lane_remove_command(*adapter);
+        assert!(
+            cmd.starts_with(adapter.as_str()) && cmd.contains("mcp remove") && cmd.contains("agettalk"),
+            "{cmd}"
+        );
+        for c in McpConnection::ALL {
+            let line = text::mcp_lane_connection(*c);
+            assert!(line.starts_with(text::MCP_LANE_CONNECTED), "{line}");
+            assert!(!line.contains("연결 없음") && !line.contains("연결 안 됨"), "{line}");
+        }
+    }
+    // A CLI that still uses its config file: the connection as before.
+    let mut a = agent('1', McpConnection::Manual);
+    a.lane_config = false;
+    assert_eq!(
+        text::mcp_agent_cells(&a)[2],
+        text::mcp_connection(McpConnection::Manual)
+    );
+    assert_eq!(text::mcp_agent_cells(&a)[3], "1.0.50");
+    assert!(text::mcp_reason(McpReason::LaneConfig).contains("AI 방에서 자동 연결"));
+}
 
 #[test]
 fn apply_is_offered_only_when_the_daemon_allows_it_and_asks_for_its_word() {
@@ -910,8 +955,22 @@ pub(super) fn mcp_texts() -> Vec<String> {
         out.extend(text::mcp_verified_remove_lines(*a, "1.0.50"));
         out.push(text::mcp_version_listed(*a, "1.0.50"));
     }
+    for s in [
+        text::MCP_LANE_CONNECTED,
+        text::MCP_LANE_LEFTOVER,
+        text::MCP_LANE_REMOVE_BY_HAND,
+    ] {
+        out.push(s.to_owned());
+    }
+    for a in McpAdapter::ALL {
+        out.push(text::mcp_lane_remove_command(*a).to_owned());
+    }
     for c in McpConnection::ALL {
-        let a = agent('1', *c);
+        let lane = agent('1', *c);
+        out.push(text::mcp_lane_connection(*c).to_owned());
+        out.extend(text::mcp_agent_cells(&lane));
+        let mut a = agent('1', *c);
+        a.lane_config = false;
         out.push(text::mcp_connection(*c).to_owned());
         out.extend(text::mcp_agent_cells(&a));
         out.push(text::mcp_agent_title(&a));

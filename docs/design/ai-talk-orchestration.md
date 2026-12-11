@@ -173,6 +173,14 @@
 - **실행 토큰**: lane 세션 시작 때 `launch.rs`가 만든다(32바이트). 묶임: `{laneRoomId, sessionId, generation, agentId, projectId, 허용 도구 집합, 현재 taskId, rootTaskId, depth}`(모드 없음, 2026-12-10). 세션 종료·프로필·root 변경 시 폐기. **긴급 차단은 레지스트리의 모든 토큰(lane, 정적)을 폐기하고, 차단 중에는 읽기를 포함한 모든 도구를 거부한다**(T74). 정적 토큰은 리스너 재시작·긴급 차단과 함께 사라지고 프로젝트에 묶이지 않는다(THREAT_MODEL 참고). 도구 인자에는 **신원 필드가 없다**(있으면 거부).
 - `launch.rs` 환경 변수 규칙은 **예외 하나**: Bridge가 만든 `AGETTALK_MCP_URL`, `AGETTALK_MCP_TOKEN`. 프로필 플래그 `mcp:on`(과 효과 없는 호환 필드 `rw`)은 digest 안에 있다: 확장 digest 끝에 설정됐을 때만 `LP("agettalk-exec-mcp-v1") ‖ LP(on) ‖ LP(rw)`를 붙이므로 `mcp`가 없는 프로필의 digest·고정 벡터는 그대로다(`bridge_rooms::exec_profile::exec_profile_digest_ext`).
 - 같은 사용자 권한의 다른 프로세스가 토큰을 훔칠 수 있다는 점은 한계로 남는다(T74): 토큰은 세션 수명·읽기/변경 범위로 제한한다.
+- **lane별 MCP 설정 (2026-12-11).** CLI가 `agettalk` 서버를 찾는 곳은 CLI의 사용자 설정이 아니라 **그 lane 프로세스의 명령줄**이다(`rooms/ai/mcp_cred.rs::lane_mcp_args`). 사용자 설정(`~/.claude.json`, `~/.codex/config.toml`)에 항목이 있으면 토큰 변수가 없는 그 CLI의 다른 세션(소유자가 직접 쓰는 세션 포함)이 모두 끝점에 접속해 401을 받는다(Bridge 로그 `mcp request refused: not authenticated reason=malformed`).
+  - Claude Code: `--mcp-config=<JSON>` 한 요소(`{"mcpServers":{"agettalk":{"type":"http","url":"http://127.0.0.1:<port>/mcp","headers":{"Authorization":"Bearer ${AGETTALK_MCP_TOKEN}"}}}}`). `=` 형태라 가변 인자 옵션이 뒤의 인자를 먹지 않는다. `--strict-mcp-config`는 붙이지 않는다(소유자의 다른 서버는 그대로).
+  - Codex: `-c mcp_servers.agettalk.url="<url>"`, `-c mcp_servers.agettalk.bearer_token_env_var="AGETTALK_MCP_TOKEN"`(`codex --help`: TOML 값, 점 경로; "deprecated"로 표시되지만 받음).
+  - 둘 다 `claude --help`·`codex --help`로 확인했다(2026-12-11, 실행은 `--help`만).
+  - Gemini CLI: MCP 서버를 더하는 실행 옵션이 없다(`--allowed-mcp-server-names`는 거르기만 함). 그래서 토큰이 발급된 Gemini lane은 실행 직전 **lane 방 폴더의 프로젝트 설정** `.gemini/settings.json`(`{"mcpServers":{"agettalk":{"httpUrl":"<url>","headers":{"Authorization":"Bearer ${AGETTALK_MCP_TOKEN}"}}}}`, 토큰 없음)을 받고, 세션이 끝나면 지워진다(`rooms/ai/mcp_cred/gemini.rs`, PROTOCOL §13.4). 남의 파일·링크는 건드리지 않는다. 시스템 설정 경로 변수(`GEMINI_CLI_SYSTEM_SETTINGS_PATH`)는 쓰지 않는다: Gemini가 root/Administrators 소유가 아닌 시스템 설정 파일을 건너뛰기 때문이다. 프로젝트 설정은 신뢰한 폴더에서만 읽히므로 소유자가 첫 lane에서 "Trust parent folder"를 한 번 고른다. Gemini CLI 소스·문서(2026-12-11 `main`)로만 확인했고 이 PC에는 없다: **장치 검증 필요**.
+  - **토큰은 argv에 없다**(다른 프로세스가 볼 수 있음): 인자에는 URL(`127.0.0.1`, 비밀 아님)과 변수 **이름**만 있고 토큰은 `AGETTALK_MCP_TOKEN` 환경 변수로만 간다. 임시 파일도 쓰지 않는다(JSON 문자열을 인자로 넘김).
+  - 위치: 프로필 인자 **앞**(`--` 뒤에 붙지 않도록). 인터프리터로 진입 파일을 실행하는 프로필(`node cli.js …`)은 진입 파일 **바로 뒤**(진입 파일이 첫 인자여야 한다는 `exec_profile::classify` 규칙, 그 앞의 옵션은 인터프리터의 것).
+  - digest: 이 인자는 프로필이 아니라 Bridge가 정하는 고정값이며 토큰이 발급됐을 때만(= 프로필의 `mcp:on`, digest 안) 붙는다. 어느 형태인지는 에이전트의 `adapterKind`(digest 밖, 의도적)로 고른다. 종류가 틀려도 CLI가 이 고정·비밀 없는 인자를 거부하거나 글로 읽어 서버를 못 찾을 뿐이다.
 
 ## 8. 도구 계약
 
@@ -220,6 +228,8 @@
 - 와이어 세부는 PROTOCOL §13.7, 시험은 SEC-CONFIRM-01..05.
 
 ## 9. CLI 자동 등록
+
+> **2026-12-11: Claude Code·Codex는 등록하지 않는다.** lane이 시작될 때 명령줄로 서버를 받으므로(§7 "lane별 MCP 설정") 사용자 설정 항목은 필요 없고 해롭다(다른 세션의 401). `mcpApply`·`mcpPreview`·`mcpDetect`는 이 CLI에 `reason:"laneConfig"`(계획 없음, `autoApply:false`)와 **예전 항목을 지우는 수동 안내**(`claude mcp remove agettalk --scope user`, `codex mcp remove agettalk`)를 돌려준다. `mcpStatus`의 `laneConfig:true`로 PC 화면은 "AI 방에서 자동 연결"을 보이고, Bridge가 쓴 예전 항목(`connection:auto`)은 기존의 검토된 `mcpRemove`(백업 → 원자적 쓰기 → 다시 읽기 → 기록)로 지운다. 실제 파일을 지우는 것은 소유자의 PC 화면 동작뿐이다. Gemini는 아래 그대로다.
 
 ### 9.1 구조
 

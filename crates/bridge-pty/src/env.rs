@@ -106,7 +106,15 @@ pub const UNIX_NAMES: &[&str] = &[
 /// The fixed value of `TERM`.
 pub const TERM_VALUE: &str = "xterm-256color";
 
-/// The base environment for this OS, read from the Bridge's environment, plus `TERM`.
+/// Set on every child, like `TERM`: Claude Code draws on the main screen (its classic renderer)
+/// even when its own settings ask for the alternate screen (`"tui": "fullscreen"`). A full-screen
+/// program on the alternate screen makes no output blocks at all (`assemble`, screen mode), so a
+/// room or group lane would never show a reply. A fixed value that names nothing of the Bridge;
+/// other programs ignore it, and a profile may still declare its own value.
+pub const CLASSIC_SCREEN: (&str, &str) = ("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN", "1");
+
+/// The base environment for this OS, read from the Bridge's environment, plus `TERM` and
+/// [`CLASSIC_SCREEN`].
 pub fn base_environment() -> Vec<(OsString, OsString)> {
     base_environment_from(|name| std::env::var_os(name))
 }
@@ -125,6 +133,10 @@ pub fn base_environment_from(get: impl Fn(&str) -> Option<OsString>) -> Vec<(OsS
         .filter_map(|n| get(n).map(|v| (OsString::from(n), v)))
         .collect();
     out.push((OsString::from("TERM"), OsString::from(TERM_VALUE)));
+    out.push((
+        OsString::from(CLASSIC_SCREEN.0),
+        OsString::from(CLASSIC_SCREEN.1),
+    ));
     out
 }
 
@@ -150,12 +162,17 @@ mod tests {
         } else {
             UNIX_NAMES
         };
-        assert_eq!(names.len(), expected.len() + 1);
+        assert_eq!(names.len(), expected.len() + 2);
         for n in expected {
             assert!(names.iter().any(|x| x == n), "{n}");
         }
         assert!(env.iter().any(|(k, v)| k == "TERM" && v == TERM_VALUE));
         assert!(!names.iter().any(|n| n == "COLORTERM"));
+        // Fixed, never read from the Bridge's environment (the lookup says `v-...` for all).
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == CLASSIC_SCREEN.0 && v == CLASSIC_SCREEN.1)
+        );
     }
 
     #[test]
@@ -163,8 +180,11 @@ mod tests {
         let env = base_environment_from(|n| {
             (n == "PATH" || n.starts_with("AGETTALK_")).then(|| OsString::from("x"))
         });
-        assert_eq!(env.len(), 2);
-        assert!(env.iter().all(|(k, _)| k == "PATH" || k == "TERM"));
+        assert_eq!(env.len(), 3);
+        assert!(
+            env.iter()
+                .all(|(k, _)| k == "PATH" || k == "TERM" || k == CLASSIC_SCREEN.0)
+        );
         assert!(is_internal(OsStr::new("AGETTALK_TOKEN")));
         assert!(is_internal(OsStr::new("agettalk_x")));
         assert!(!is_internal(OsStr::new("AGETTALK")));

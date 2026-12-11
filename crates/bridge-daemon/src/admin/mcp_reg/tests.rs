@@ -323,6 +323,8 @@ impl Rig {
             data_dir: data.clone(),
             home: Some(home.clone()),
             build: all_built,
+            // The writing paths below are the ones of a CLI without a per-lane option.
+            lane_config: |_| false,
         };
         let world = World {
             agents: vec![Agent {
@@ -1784,4 +1786,157 @@ fn backups_in_one_millisecond_keep_their_order() {
     let late = b.write(AdapterId::Codex, None, 1).unwrap();
     assert_eq!(b.list(AdapterId::Codex).last(), Some(&late));
     assert_eq!(b.newest(AdapterId::Codex).last(), Some(&late));
+}
+
+// ------------------------------------------------------------------ per-lane config (2026-12-11)
+
+/// Claude Code and Codex lanes get the server on their own command line: an entry in the user
+/// config only makes the owner's other sessions fail with HTTP 401. The migration: an old entry
+/// the Bridge wrote (by an earlier build) is shown, nothing new is applied, and "제거" takes it
+/// out through the reviewed backup path (a temporary home: never the owner's real file).
+#[tokio::test]
+async fn a_per_lane_cli_gets_no_entry_and_its_old_one_is_removed() {
+    use super::logic::lane_config;
+    assert!(
+        lane_config(AdapterId::Claude)
+            && lane_config(AdapterId::Codex)
+            && lane_config(AdapterId::Gemini)
+    );
+
+    let mut rig = Rig::new();
+    rig.write_target(OTHER_SERVERS);
+    // An earlier build wrote the user-scope entry.
+    done_of(rig.apply_reviewed().await);
+    let written = rig.target_bytes().unwrap();
+    assert!(value(&written)["mcpServers"]["agettalk"].is_object());
+    rig.env.lane_config = lane_config;
+
+    let status = match rig.run(Command::McpStatus(Empty {})).await {
+        CommandResult::Ok(OkResult::McpStatus(s)) => s,
+        other => panic!("{other:?}"),
+    };
+    let a = &status.agents.as_slice()[0];
+    assert!(a.lane_config);
+    assert_eq!(a.connection, McpConnection::Auto, "the old entry is shown");
+
+    // Nothing to apply: no plan, `laneConfig`, and the guide is the removal one.
+    let p = rig.preview().await;
+    assert_eq!(
+        (p.plan.is_none(), p.auto_apply, p.reason),
+        (true, false, Some(McpReason::LaneConfig))
+    );
+    let snippets: Vec<&str> = p
+        .guide
+        .steps
+        .as_slice()
+        .iter()
+        .map(|s| s.snippet.as_str())
+        .collect();
+    assert!(
+        snippets.contains(&"claude mcp remove agettalk --scope user"),
+        "{snippets:?}"
+    );
+    assert!(
+        !snippets.iter().any(|s| s.contains("mcp add")),
+        "{snippets:?}"
+    );
+    let m = manual_of(
+        rig.run(Command::McpApply(McpApply {
+            profile_id: pid(ID),
+            expected_before_hash: bridge_admin::proto::Sha256Hex::new(format!(
+                "sha256:{}",
+                hex(&sha256(&written))
+            ))
+            .unwrap(),
+            confirm: None,
+        }))
+        .await,
+    );
+    assert_eq!((m.reason, m.written), (McpReason::LaneConfig, false));
+    assert_eq!(rig.target_bytes().as_deref(), Some(written.as_slice()));
+    let CommandResult::Ok(OkResult::McpDetected(d)) =
+        rig.run(Command::McpDetect(profile_ref(ID))).await
+    else {
+        panic!("detect");
+    };
+    assert_eq!(
+        (d.auto_apply, d.reason),
+        (false, Some(McpReason::LaneConfig))
+    );
+
+    // "제거": the old entry goes, with a backup; the owner's other servers stay.
+    let backups = rig.backups().len();
+    let done = done_of(rig.run(Command::McpRemove(profile_ref(ID))).await);
+    assert!(matches!(done, ConfigDone::McpRemoved(ref w) if w.changed && w.backup.is_some()));
+    assert_eq!(value(&rig.target_bytes().unwrap()), value(OTHER_SERVERS));
+    assert_eq!(rig.backups().len(), backups + 1);
+    let status = match rig.run(Command::McpStatus(Empty {})).await {
+        CommandResult::Ok(OkResult::McpStatus(s)) => s,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(status.agents.as_slice()[0].connection, McpConnection::None);
+
+    // Pasted by hand (no record): not removed by the Bridge; the guide says how.
+    let hand = br#"{"mcpServers":{"agettalk":{"type":"http","url":"http://127.0.0.1:47123/mcp"}}}"#;
+    rig.write_target(hand);
+    let m = manual_of(rig.run(Command::McpRemove(profile_ref(ID))).await);
+    assert_eq!(m.reason, McpReason::NothingRecorded);
+    assert!(
+        m.guide
+            .steps
+            .as_slice()
+            .iter()
+            .any(|s| s.snippet.as_str() == "claude mcp remove agettalk --scope user")
+    );
+    assert_eq!(rig.target_bytes().as_deref(), Some(hand.as_slice()));
+}
+
+/// Gemini CLI lanes get the server per lane too (a project settings file in the lane's room
+/// folder): nothing is applied to `~/.gemini/settings.json`, and the guide tells how to remove an
+/// old user-scope entry and to trust the room folders.
+#[tokio::test]
+async fn a_gemini_agent_gets_no_entry_and_the_removal_and_trust_guide() {
+    use super::logic::lane_config;
+    let mut rig = Rig::new();
+    rig.env.lane_config = lane_config;
+    rig.world.agents[0].adapter = Some(AdapterId::Gemini);
+    let gemini_file = rig.home.join(".gemini").join("settings.json");
+
+    let p = rig.preview().await;
+    assert_eq!(
+        (p.plan.is_none(), p.auto_apply, p.reason),
+        (true, false, Some(McpReason::LaneConfig))
+    );
+    let steps: Vec<(&str, &str)> = p
+        .guide
+        .steps
+        .as_slice()
+        .iter()
+        .map(|s| (s.title.as_str(), s.snippet.as_str()))
+        .collect();
+    assert_eq!(steps.len(), 3, "{steps:?}");
+    assert!(steps[0].1.contains(".gemini/settings.json"), "{steps:?}");
+    assert!(
+        steps[1]
+            .1
+            .starts_with("gemini mcp remove agettalk --scope user"),
+        "{steps:?}"
+    );
+    assert!(steps[2].1.contains("Trust parent folder"), "{steps:?}");
+    assert!(!steps.iter().any(|s| s.1.contains("mcp add")), "{steps:?}");
+
+    let m = manual_of(
+        rig.run(Command::McpApply(McpApply {
+            profile_id: pid(ID),
+            expected_before_hash: bridge_admin::proto::Sha256Hex::new(format!(
+                "sha256:{}",
+                hex(&sha256(b""))
+            ))
+            .unwrap(),
+            confirm: None,
+        }))
+        .await,
+    );
+    assert_eq!((m.reason, m.written), (McpReason::LaneConfig, false));
+    assert!(!gemini_file.exists());
 }

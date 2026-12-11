@@ -386,6 +386,13 @@ class AiRoom {
   bool quiet = false;
   int quietSinceMs = 0;
 
+  /// `room.activity` 를 한 번이라도 받았다(그 전에는 출력 중인지 모른다).
+  bool activitySeen = false;
+
+  /// CLI 가 출력 중이다(`room.activity` output 뒤 아직 quiet 아님). 세션 로그에서 답을 읽는 방
+  /// (claude·codex)은 답이 오기 전 화면 블록을 보내지 않으므로, 이것으로 "작업 중"을 보인다.
+  bool get working => activitySeen && !quiet;
+
   final AiScreenView screen = AiScreenView();
 
   /// 진행 중인 `history.page` 요청.

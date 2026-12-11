@@ -4,7 +4,8 @@
 /// - 가운데: 하나의 타임라인. 에이전트마다 독립 말풍선, 출력 전이면 점 세 개(응답 대기).
 ///   `limited?`·`login_needed?` 는 추정 안내로만 보이며 에이전트를 빼지 않는다.
 /// - 감지 카드: 머리에 에이전트 이름·프로젝트·"감지됨(미확인)". 선택지로만 답한다(직접 입력은
-///   lane ID 가 필요해 이 화면에서 보내지 않는다).
+///   lane ID 가 필요해 이 화면에서 보내지 않는다). 카드는 감지된 자리(seq)에 메시지 사이로 끼고,
+///   답이 끝나면 그 자리에 한 줄로 남는다. 답을 기다리는 카드가 있으면 타임라인 아래에 고정 줄 하나.
 /// - 화면 모드 "보기": 고른 **한** 에이전트의 터미널 화면과 키 막대(키는 그 에이전트에게만).
 /// - 입력: `@` 자동완성(칩처럼 보임), 미리보기는 참고일 뿐 대상은 서버가 정한다. `#프로젝트`는 없다
 ///   (채팅방마다 폴더가 하나다).
@@ -28,6 +29,7 @@ import '../privacy.dart';
 import '../talk_icons.dart';
 import '../talk_text.dart';
 import '../theme.dart';
+import '../widgets/delivery_chip.dart';
 import '../widgets/dev_fake_banner.dart';
 import '../widgets/interaction_card.dart';
 import '../widgets/key_bar.dart';
@@ -50,6 +52,44 @@ String? talkInputLockReason(AiTalkController t, {required bool appLocked}) {
   return null;
 }
 
+/// 타임라인 항목([items], 오래된 것 먼저)과 감지 카드([cards])를 한 줄로 합친다. 단체방과 lane 의
+/// 영속 이벤트는 같은 Bridge seq 공간이라 카드는 감지된 자리(seq)에 놓인다: seq 가 그보다 큰 첫 항목
+/// 앞(seq 없는 항목은 비교하지 않는다, 컨트롤러가 항목을 끼우는 규칙과 같다). seq 없는 카드는 끝에.
+/// 결과의 원소는 [TalkItem] 이거나 [C] 다.
+List<Object> mergeTalkTimeline<C extends Object>(
+  List<TalkItem> items,
+  List<C> cards,
+  int? Function(C) seqOf,
+) {
+  final out = List<Object>.of(items);
+  // 안정 정렬: seq 순, 같으면(또는 seq 가 없으면) 받은 순서. seq 없는 카드는 끝에.
+  final sorted = cards.indexed.toList()
+    ..sort((a, b) {
+      final x = seqOf(a.$2);
+      final y = seqOf(b.$2);
+      if (x != null && y != null && x != y) return x.compareTo(y);
+      if (x == null && y != null) return 1;
+      if (x != null && y == null) return -1;
+      return a.$1.compareTo(b.$1);
+    });
+  for (final (_, c) in sorted) {
+    final s = seqOf(c);
+    var at = out.length;
+    if (s != null) {
+      for (var i = 0; i < out.length; i++) {
+        final e = out[i];
+        final x = e is TalkItem ? e.seq : null;
+        if (x != null && x > s) {
+          at = i;
+          break;
+        }
+      }
+    }
+    out.insert(at, c);
+  }
+  return out;
+}
+
 /// AI 채팅방 하나([roomId])의 화면.
 class AiTalkScreen extends StatefulWidget {
   const AiTalkScreen({super.key, required this.repo, required this.roomId});
@@ -63,6 +103,7 @@ class AiTalkScreen extends StatefulWidget {
 class _AiTalkScreenState extends State<AiTalkScreen> {
   final _input = TalkComposerController();
   final _focus = FocusNode();
+  final _timeline = ScrollController();
   AppLock? _lock;
 
   /// 화면 모드로 보고 있는 줄(agentId, project). 키는 이 lane 에게만 간다.
@@ -131,6 +172,7 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     _input.removeListener(_keepDraft);
     _input.dispose();
     _focus.dispose();
+    _timeline.dispose();
     PrivacyChannel.releaseSecure();
     super.dispose();
   }
@@ -205,13 +247,41 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
           (a, lane),
   ];
 
-  /// 이 화면이 그릴 감지 카드(lane 별, 답을 기다리는 것만).
-  List<(TalkParticipant?, AiApprovalCard)> _pendingCards() => [
+  /// 이 화면이 타임라인에 그릴 감지 카드(lane 별): 답을 기다리는 것, 그리고 답한 것(이 기기의 답 흐름이
+  /// 있거나 어느 기기가 골랐다). 답한 카드는 감지된 자리에 작게 남는다([_cardOpen]).
+  List<(TalkParticipant?, AiApprovalCard)> _laneCards() => [
     for (final lane in talk.lanes)
       for (final c in ai.room(lane)?.cards ?? const Iterable<AiApprovalCard>.empty())
-        if (c.isPending || c.flow != null)
+        if (c.isPending || c.flow != null || c.consumedOptionId != null)
           (talk.entryOfLane(lane) ?? talk.participant(talk.agentOfLane(lane) ?? ''), c),
   ];
+
+  /// 카드 전체(선택지·서명 단계)를 보인다: 아직 답을 기다리거나 이 기기의 답이 진행 중이다. 아니면
+  /// 한 줄로 작게.
+  static bool _cardOpen(AiApprovalCard c) => c.isPending || (c.flow?.stage.inProgress ?? false);
+
+  /// 타임라인 맨 아래 고정 줄(답을 기다리는 카드가 있을 때만)을 누르면 그 카드로 스크롤한다. 카드가 아직
+  /// 그려지지 않았으면(목록 위쪽 멀리) 한 화면씩 올라가며 몇 번 더 찾는다.
+  void _showCard(AiApprovalCard c, [int tries = 0]) {
+    final ctx = GlobalObjectKey(c).currentContext;
+    if (ctx != null) {
+      unawaited(
+        Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.5,
+          duration: const Duration(milliseconds: 250),
+        ),
+      );
+      return;
+    }
+    if (tries >= 20 || !_timeline.hasClients) return;
+    final pos = _timeline.position;
+    if (pos.pixels >= pos.maxScrollExtent) return;
+    _timeline.jumpTo(math.min(pos.pixels + pos.viewportDimension, pos.maxScrollExtent));
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _showCard(c, tries + 1);
+    });
+  }
 
   /// 추정 한도 안내: 에이전트마다 한 번(한도 표시는 에이전트 단위), 추정 상태인 첫 줄로.
   List<TalkParticipant> _estimatedNotices() {
@@ -310,7 +380,9 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     final items = talk.items;
     final typing = talk.typingAgents;
     final waiting = talk.waitingAgents;
-    final cards = _pendingCards();
+    final cards = _laneCards();
+    final timeline = mergeTalkTimeline(items, cards, (c) => c.$2.seq);
+    final pending = [for (final c in cards) if (c.$2.isPending) c];
     final lockReason = talkInputLockReason(talk, appLocked: _appLocked);
     final sk = _screenKey;
     final screenP = sk == null ? null : talk.entry(sk.$1, sk.$2);
@@ -380,6 +452,7 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                 onNotification: _onScroll,
                 child: ListView(
                   key: const ValueKey('talk-timeline'),
+                  controller: _timeline,
                   reverse: true,
                   padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x2),
                   children: [
@@ -412,14 +485,19 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                         ),
                       ),
                     for (final a in typing.reversed) TalkTypingRow(participant: a, talk: talk),
-                    for (final (who, c) in cards.reversed) _card(who, c, p, theme),
-                    for (final item in items.reversed) _item(item),
+                    // 감지 카드는 감지된 자리에(seq 순), 메시지 사이에 끼어 있다.
+                    for (final e in timeline.reversed)
+                      if (e is TalkItem)
+                        _item(e)
+                      else if (e case (final TalkParticipant? who, final AiApprovalCard c))
+                        _card(who, c, p, theme),
                     // 맨 위: 더 오래된 기록(스크롤하면 저절로, 버튼으로도).
                     if (talk.hasOlder) _olderRow(p, theme),
                   ],
                 ),
               ),
             ),
+            if (pending.isNotEmpty) _pendingBar(pending, p, theme),
             if (screenP != null && screenRoom != null)
               _screen(screenP, screenRoom, screenMax, p, theme, lockReason),
             _composer(context, p, theme, lockReason, people),
@@ -557,7 +635,77 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     onResume: (d) => _guard(() => talk.resumeHeld(t, d)),
   );
 
-  Widget _card(TalkParticipant? who, AiApprovalCard c, AppPalette p, ThemeData theme) {
+  /// 감지 카드 하나, 감지된 자리에. 답을 기다리거나 이 기기의 답이 진행 중이면 전체 카드, 끝났으면 한 줄.
+  /// [GlobalObjectKey] 는 고정 줄에서 이 카드로 스크롤할 때 쓴다.
+  Widget _card(TalkParticipant? who, AiApprovalCard c, AppPalette p, ThemeData theme) =>
+      KeyedSubtree(
+        key: GlobalObjectKey(c),
+        child: _cardOpen(c) ? _fullCard(who, c, p, theme) : _compactCard(who, c, p, theme),
+      );
+
+  /// 끝난 카드: 이름·질문 한 줄·결과 칩.
+  Widget _compactCard(TalkParticipant? who, AiApprovalCard c, AppPalette p, ThemeData theme) {
+    final name = who == null ? '에이전트' : displayRemoteName(who.name);
+    final title = sanitizeSingleLine(c.detected.title);
+    return Padding(
+      key: ValueKey('talk-card-compact-${c.requestId.hashCode}'),
+      padding: const EdgeInsets.symmetric(vertical: Space.x1),
+      child: Row(
+        children: [
+          TalkAvatar(participant: who, talk: talk, size: 16),
+          const SizedBox(width: Space.x2),
+          Expanded(
+            child: Text(
+              title.isEmpty ? '$name · 확인 요청' : '$name · $title',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(color: p.textMuted),
+            ),
+          ),
+          const SizedBox(width: Space.x2),
+          DeliveryChip(look: DeliveryLook.ofInteraction(ai.shownCardState(c))),
+        ],
+      ),
+    );
+  }
+
+  /// 답을 기다리는 카드가 있으면 타임라인 아래에 고정되는 한 줄. 누르면 (가장 최근) 카드로 간다.
+  Widget _pendingBar(
+    List<(TalkParticipant?, AiApprovalCard)> pending,
+    AppPalette p,
+    ThemeData theme,
+  ) {
+    final (who, c) = pending.last;
+    final name = who == null ? '에이전트' : displayRemoteName(who.name);
+    final more = pending.length > 1 ? ' 외 ${pending.length - 1}건' : '';
+    return Material(
+      color: p.warn.withValues(alpha: 0.10),
+      child: InkWell(
+        key: const ValueKey('talk-pending-bar'),
+        onTap: () => _showCard(c),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x2),
+          child: Row(
+            children: [
+              Icon(Icons.help_outline_rounded, size: 16, color: p.warn),
+              const SizedBox(width: Space.x2),
+              Expanded(
+                child: Text(
+                  '$name: 확인을 기다립니다$more',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelMedium?.copyWith(color: p.text),
+                ),
+              ),
+              Icon(Icons.arrow_upward_rounded, size: 16, color: p.textMuted),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _fullCard(TalkParticipant? who, AiApprovalCard c, AppPalette p, ThemeData theme) {
     final name = who == null ? '에이전트' : displayRemoteName(who.name);
     return Padding(
       key: ValueKey('talk-card-${c.requestId.hashCode}'),

@@ -44,6 +44,8 @@ pub struct LaunchPlan {
     /// One of `spec.cwd_choices`, as approved (canonical).
     pub cwd: String,
     /// `spec.args`, or `spec.resume_args` for "이어서 시작". A user message is never an argument.
+    /// A lane with an MCP token also gets the Bridge's fixed, secret-free MCP config arguments
+    /// (`mcp_cred::lane_mcp_args`; never the token).
     pub args: Vec<String>,
     /// The child's whole environment ([`child_environment`]). Never an `AGETTALK_*` name.
     pub env: Vec<(OsString, OsString)>,
@@ -538,11 +540,13 @@ mod tests {
         };
         let env = child_environment(&s, &get).unwrap();
         let n = names(&env);
-        assert_eq!(n, ["PATH", "TERM", "MODE", "API_KEY"]);
+        let classic = bridge_pty::env::CLASSIC_SCREEN;
+        assert_eq!(n, ["PATH", "TERM", classic.0, "MODE", "API_KEY"]);
         assert!(
             env.iter()
                 .any(|(k, v)| k == "API_KEY" && v.to_string_lossy() == "secret")
         );
+        assert!(env.iter().any(|(k, v)| k == classic.0 && v == classic.1));
 
         // A declared name replaces the base entry instead of doubling it.
         s.env_set = vec![EnvVar {
@@ -551,8 +555,17 @@ mod tests {
         }];
         s.env_pass = vec![];
         let env = child_environment(&s, &get).unwrap();
-        assert_eq!(names(&env), ["PATH", "TERM"]);
-        assert_eq!(env[1].1, OsString::from("dumb"));
+        assert_eq!(names(&env), ["PATH", classic.0, "TERM"]);
+        assert_eq!(env[2].1, OsString::from("dumb"));
+
+        // So is the fixed renderer switch (the owner's profile has the last word).
+        s.env_set = vec![EnvVar {
+            name: classic.0.into(),
+            value: "0".into(),
+        }];
+        let env = child_environment(&s, &get).unwrap();
+        assert_eq!(names(&env), ["PATH", "TERM", classic.0]);
+        assert_eq!(env[2].1, OsString::from("0"));
 
         for bad in ["AGETTALK_TOKEN", "agettalk_x"] {
             let mut s = spec();

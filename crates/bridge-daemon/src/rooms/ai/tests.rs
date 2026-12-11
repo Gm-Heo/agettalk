@@ -246,6 +246,7 @@ fn profile(readiness: Readiness) -> StartProfile {
         spec: spec(readiness),
         digest: [7; 32],
         content: Default::default(),
+        adapter_kind: Default::default(),
     }
 }
 
@@ -3070,4 +3071,151 @@ async fn an_answer_and_a_history_that_fails() {
         "{later:?}"
     );
     assert!(l.term.written().is_empty());
+}
+
+// ------------------------------------------------------------------------------ reply source
+
+/// A claude room reads its replies from its own session log (`reply`): exactly the assistant's
+/// text, as one normal block (not `screen`); the user's message, thinking and tool calls never.
+/// Once the log is tied, the screen's own blocks (the echo, the footer) are not posted.
+#[tokio::test]
+async fn a_claude_room_posts_only_the_assistant_text_of_its_log() {
+    let t = bridge_storage::test_support::TestRoot::new();
+    let config = t.path();
+    let mut p = profile(Readiness::UserConfirm);
+    p.adapter_kind = bridge_rooms::talk::AdapterKind::Claude;
+    p.spec.env_set = vec![bridge_rooms::exec_profile::EnvVar {
+        name: "CLAUDE_CONFIG_DIR".into(),
+        value: config.to_string_lossy().into_owned(),
+    }];
+    let fake = Arc::new(FakeProfiles(Mutex::new(Ok(p))));
+    let r = rig_with(fake.clone(), fake);
+    let mut l = live(&r, "r", "a").await;
+    // The room's folder as the child gets it (`cwdChoices[1]`), and Claude Code's folder of it.
+    let cwd = bridge_os::chat_root::cli_path(std::path::Path::new(r"\\?\D:\v")).unwrap();
+    let cwd = cwd.to_str().unwrap().to_owned();
+    let dir = config
+        .join("projects")
+        .join(reply::claude::slug(&cwd).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    l.h.text("a", "m1", "what is 2+2?").unwrap();
+    next_where(&mut l.rx, delivery_of("m1")).await;
+    // The screen as the CLI draws it: the echo, the answer, its footer.
+    l.term
+        .output("> what is 2+2?\r\n\r\n\u{23fa} 4\r\n\r\n? for shortcuts\r\n".as_bytes());
+    let rec = |kind: &str, content: serde_json::Value| {
+        serde_json::json!({
+            "parentUuid": null, "isSidechain": false, "type": kind,
+            "message": {"role": kind, "content": content},
+            "uuid": "u", "timestamp": "2026-12-11T02:19:04.745Z", "cwd": cwd,
+            "sessionId": "s", "version": "2.1.0",
+        })
+        .to_string()
+    };
+    let log = [
+        rec("user", serde_json::json!("what is 2+2?")),
+        rec(
+            "assistant",
+            serde_json::json!([{"type": "thinking", "thinking": "", "signature": "x"}]),
+        ),
+        rec("assistant", serde_json::json!([{"type": "text", "text": "4"}])),
+        rec(
+            "assistant",
+            serde_json::json!([{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]),
+        ),
+    ]
+    .join("\n")
+        + "\n";
+    // The session id the Bridge gave the process (`--session-id=<uuid>`, first): only that
+    // file is the room's; another session of the folder with the same text is not.
+    let args = r.launch.plans.lock().unwrap()[0].args.clone();
+    let session = args[0]
+        .strip_prefix("--session-id=")
+        .unwrap_or_else(|| panic!("{args:?}"))
+        .to_owned();
+    std::fs::write(
+        dir.join("00000000-0000-4000-8000-0000000000bb.jsonl"),
+        log.replace("\"4\"", "\"not ours\""),
+    )
+    .unwrap();
+    std::fs::write(dir.join(format!("{session}.jsonl")), log).unwrap();
+    let out = next_where(&mut l.rx, |e| {
+        matches!(e, AiEvent::MessageOutput { .. } | AiEvent::MessageDelta { .. })
+    })
+    .await;
+    let AiEvent::MessageOutput {
+        text,
+        screen,
+        masked,
+        truncated,
+        ..
+    } = &out
+    else {
+        panic!("{out:?}")
+    };
+    assert_eq!(
+        (text.as_str(), *screen, *masked, *truncated),
+        ("4", false, false, false)
+    );
+    // The screen's blocks never come: closed by the quiet, they are dropped.
+    r.clock.advance(QUIET_AFTER * 2);
+    l.h.poke();
+    let later = drain_for(&mut l.rx, Duration::from_millis(700)).await;
+    assert!(
+        later.iter().all(|e| !matches!(
+            e,
+            AiEvent::MessageOutput { .. } | AiEvent::MessageDelta { .. }
+        )),
+        "{later:?}"
+    );
+}
+
+/// Screen output is never thrown away for the reply source (owner, 2026-12-11): a claude room
+/// whose log is never tied, with more closed screen blocks than the hold's cap before the wait
+/// ends, gets every block out (the held ones at the cap, oldest first; the rest at the end),
+/// none lost and no gap.
+#[tokio::test]
+async fn held_screen_blocks_over_the_cap_all_go_out() {
+    let t = bridge_storage::test_support::TestRoot::new();
+    let mut p = profile(Readiness::UserConfirm);
+    p.adapter_kind = bridge_rooms::talk::AdapterKind::Claude;
+    p.spec.env_set = vec![bridge_rooms::exec_profile::EnvVar {
+        name: "CLAUDE_CONFIG_DIR".into(),
+        value: t.path().to_string_lossy().into_owned(),
+    }];
+    let fake = Arc::new(FakeProfiles(Mutex::new(Ok(p))));
+    let r = rig_with(fake.clone(), fake);
+    let mut l = live(&r, "r", "a").await;
+    l.h.text("a", "m1", "go").unwrap();
+    next_where(&mut l.rx, delivery_of("m1")).await;
+    let n = 40;
+    let mut seen = Vec::new();
+    for i in 0..n {
+        // Within the room's own output rate (not this test's subject).
+        r.clock.advance(Duration::from_secs(5));
+        let line = format!("block {i:02}");
+        l.term.output(format!("{line}\r\n> ").as_bytes());
+        seen.extend(
+            until(&mut l.rx, |e| {
+                matches!(e, AiEvent::ScreenSnapshot { rows, .. } if rows.iter().any(|r| r.text.contains(&line)))
+            })
+            .await,
+        );
+    }
+    seen.extend(drain_for(&mut l.rx, Duration::from_millis(200)).await);
+    // The cap let the held blocks go before the wait (20 s) or the end.
+    assert!(output_texts(&seen).contains("block 00"), "{seen:?}");
+    l.term.child_exits(0);
+    seen.extend(drain_for(&mut l.rx, Duration::from_millis(700)).await);
+    let all = output_texts(&seen);
+    let mut at = 0;
+    for i in 0..n {
+        let line = format!("block {i:02}");
+        let found = all[at..].find(&line).unwrap_or_else(|| panic!("{line} in order: {all}"));
+        at += found;
+    }
+    assert!(
+        seen.iter().all(|e| !matches!(e, AiEvent::OutputGap { .. })),
+        "{seen:?}"
+    );
 }

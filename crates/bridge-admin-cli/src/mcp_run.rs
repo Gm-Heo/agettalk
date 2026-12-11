@@ -45,6 +45,7 @@ AI CLI의 MCP 연결(PC 전용):
   mcp apply --profile <ID>   설정 파일 자동 수정. 모든 조건이 맞을 때만, ‘설정 파일 수정’ 입력.
                              cli_reg_auto_apply 기능이 켜져 있어야 함. 직접 확인하지 않은
                              버전도 됨(경고만 표시)
+                             (‘AI 방에서 자동 연결’인 CLI는 detect·preview·apply가 할 일 없음)
   mcp remove --profile <ID>  Bridge가 넣은 항목만 지움
   mcp restore --profile <ID> Bridge가 쓰기 전으로 되돌림. 그 뒤 바뀌었으면 ‘설정 복원’ 입력
   mcp token issue --profile <ID>
@@ -53,6 +54,16 @@ AI CLI의 MCP 연결(PC 전용):
   (확인 문구가 필요한 명령은 스크립트에서 --confirm <문구> --review <sha256:…>를 붙일 수 있음)";
 
 const NOTHING_SENT: &str = "아무것도 보내지 않았습니다.";
+
+/// `mcp detect|preview|apply` for a CLI whose lanes get the server at their launch (the daemon
+/// answers `laneConfig`): nothing to apply, nothing more sent.
+const LANE_CONFIG_SKIP: &str = "AI 방에서 자동 연결 — 적용할 필요 없음";
+
+/// The daemon's reason says this CLI is `laneConfig`: the short line instead of the answer.
+fn lane_config_skip(ctx: &mut Ctx<'_>, reason: Option<McpReason>) -> Option<Code> {
+    (reason == Some(McpReason::LaneConfig))
+        .then(|| ctx.show(&Shown::one(Code::Done, LANE_CONFIG_SKIP)))
+}
 
 /// `--confirm <word> --review <sha256:…>` from a script.
 type Given = Option<(String, String)>;
@@ -216,6 +227,9 @@ pub fn reason_text(r: McpReason) -> &'static str {
         McpReason::NotOwned => "Bridge가 넣은 항목이 아닙니다",
         McpReason::NothingRecorded => "Bridge가 기록한 설정이 없습니다",
         McpReason::VerifyFailed => "쓴 뒤 다시 읽어 확인하지 못했습니다",
+        McpReason::LaneConfig => {
+            "AI 방에서 자동 연결되는 CLI라 설정 파일에 쓰지 않습니다. 남은 예전 항목은 `mcp remove`로 지우세요"
+        }
     }
 }
 
@@ -374,7 +388,12 @@ fn status_lines(v: &McpStatusView) -> Vec<String> {
             text::safe_name(a.name.as_str()),
             a.adapter.as_str(),
             text::safe_name(a.target_file.as_str()),
-            connection_text(a.connection),
+            // Its lanes get the server at their launch: "연결 안 됨" would be wrong.
+            if a.lane_config {
+                text::mcp_lane_connection(a.connection)
+            } else {
+                connection_text(a.connection)
+            },
             a.detected_version
                 .as_ref()
                 .map_or("알 수 없음", McpVersionText::as_str),
@@ -623,6 +642,9 @@ async fn apply(ctx: &mut Ctx<'_>, s: &mut Session, id: ExecProfileId, given: &Gi
         Ok(p) => p,
         Err(code) => return code,
     };
+    if let Some(code) = lane_config_skip(ctx, p.reason) {
+        return code;
+    }
     for line in preview_lines(&p) {
         ctx.print(&line);
     }
@@ -762,6 +784,9 @@ pub async fn run(cmd: &McpCmd, ctx: &mut Ctx<'_>, s: &mut Session) -> Code {
             let cmd = Command::McpDetect(ExecProfileRef { profile_id: id });
             match read(ctx, s, cmd, "CLI 버전 확인").await {
                 Ok(OkResult::McpDetected(d)) => {
+                    if let Some(code) = lane_config_skip(ctx, d.reason) {
+                        return code;
+                    }
                     let sources: Vec<&str> =
                         d.sources.as_slice().iter().map(|x| x.as_str()).collect();
                     let mut lines = vec![format!(
@@ -808,6 +833,9 @@ pub async fn run(cmd: &McpCmd, ctx: &mut Ctx<'_>, s: &mut Session) -> Code {
             };
             match preview(ctx, s, id).await {
                 Ok(p) => {
+                    if let Some(code) = lane_config_skip(ctx, p.reason) {
+                        return code;
+                    }
                     let mut lines = preview_lines(&p);
                     lines.extend(guide_lines(&p.guide));
                     ctx.show(&Shown::new(Code::Done, lines))

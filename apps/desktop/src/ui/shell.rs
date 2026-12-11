@@ -24,15 +24,15 @@ use admin_view::status::LockLine;
 use admin_view::text;
 use bridge_admin::transport::NothingThisTime;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Margin, Modifiers, Panel, Rect,
-    RichText, ScrollArea, Shape, Stroke, Ui, Vec2,
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Modifiers,
+    Panel, Rect, RichText, ScrollArea, Shape, Stroke, Ui, Vec2,
 };
 
 use crate::fonts::{Lang, title_family};
 use crate::ui::grain::{self, Look};
 use crate::ui::motion::{self, MotionPrefs};
 use crate::ui::theme::Mark;
-use crate::ui::{english, theme};
+use crate::ui::{english, risky, theme};
 use admin_view::grain::GrainShape;
 
 /// The left menu (section 3). The first seven have Ctrl+1 to Ctrl+7.
@@ -42,7 +42,6 @@ pub enum Screen {
     Devices,
     Pairing,
     Audit,
-    Shutdown,
     Warnings,
     Help,
     Network,
@@ -65,12 +64,11 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub const ALL: [Screen; 19] = [
+    pub const ALL: [Screen; 18] = [
         Screen::Status,
         Screen::Devices,
         Screen::Pairing,
         Screen::Audit,
-        Screen::Shutdown,
         Screen::Warnings,
         Screen::Help,
         Screen::Network,
@@ -104,7 +102,6 @@ impl Screen {
             Screen::Devices => ("기기", "기기"),
             Screen::Pairing => ("페어링", "페어링"),
             Screen::Audit => ("감사 기록", "감사"),
-            Screen::Shutdown => ("종료", "종료"),
             Screen::Warnings => ("경고", "경고"),
             Screen::Help => ("도움말·복구", "도움말"),
             Screen::Network => ("네트워크", "네트워크"),
@@ -128,7 +125,6 @@ impl Screen {
             Screen::Devices => "Devices",
             Screen::Pairing => "Pairing",
             Screen::Audit => "Audit",
-            Screen::Shutdown => "Shutdown",
             Screen::Warnings => "Warnings",
             Screen::Help => "Help",
             Screen::Network => "Network",
@@ -168,7 +164,6 @@ impl Screen {
             | Screen::Devices
             | Screen::Pairing
             | Screen::Audit
-            | Screen::Shutdown
             | Screen::Warnings
             | Screen::Help => None,
         }
@@ -184,7 +179,6 @@ impl Screen {
         matches!(
             self,
             Screen::Pairing
-                | Screen::Shutdown
                 | Screen::HostKeys
                 | Screen::ApprovalKeys
                 | Screen::Mcp
@@ -198,6 +192,9 @@ pub struct ShellState {
     pub screen: Screen,
     /// The owner's "움직임" choice, if any, and the system's (`motion`).
     pub motion: MotionPrefs,
+    /// The owner turned the Bridge switch off while something would be cut: the short inline
+    /// confirmation is shown next to it. Nothing is sent until its button.
+    pub stop_confirm: bool,
 }
 
 impl Default for ShellState {
@@ -205,6 +202,7 @@ impl Default for ShellState {
         ShellState {
             screen: Screen::Status,
             motion: MotionPrefs::default(),
+            stop_confirm: false,
         }
     }
 }
@@ -222,16 +220,21 @@ pub struct ShellView<'a> {
     pub start: StartView,
     /// The notification-area icon exists: closing the window hides it there (B2).
     pub tray: bool,
+    /// AI rooms with a CLI running, from the newest activity list of the shown run (`None` when
+    /// none was read: not known, the switch asks): turning the Bridge off ends them.
+    pub ai_rooms_running: Option<usize>,
+    /// The owner's last stop was sent and has no answer yet: the switch waits.
+    pub stop_sent: bool,
 }
 
-/// What the banner shows about starting the Bridge.
+/// What the Bridge switch knows about starting the Bridge.
 #[derive(Debug, Default)]
 pub struct StartView {
     /// This GUI may start one at all (a folder, a process that the admin channel accepts).
     pub available: bool,
     /// No start is on its way and no child started here runs.
     pub can_start: bool,
-    /// Why it may not start one at all (the hover of the disabled button).
+    /// Why it may not start one at all (the hover of the disabled switch).
     pub unavailable: Option<&'static str>,
     /// What happened to the last start: (text, needs attention).
     pub lines: Vec<(String, bool)>,
@@ -258,10 +261,94 @@ pub struct ShellOutput {
     pub dismiss_notice: bool,
     /// The owner closed the result of the last start.
     pub dismiss_start: bool,
-    /// The owner pressed "Bridge 시작" in this frame.
+    /// The owner turned the Bridge switch on in this frame.
     pub start_bridge: bool,
-    /// Where "Bridge 시작" was drawn and whether it was enabled, if it was.
-    pub start_button: Option<(Rect, bool)>,
+    /// The owner turned it off (at once, or with the inline confirmation's button): the
+    /// graceful shutdown, [`super::UiAction::Shutdown`].
+    pub stop_bridge: bool,
+    /// Where the Bridge switch was drawn and whether it was enabled, if it was.
+    pub power: Option<(Rect, bool)>,
+    /// Where the inline confirmation's "끄기" was drawn, if it was.
+    pub stop_confirm: Option<Rect>,
+}
+
+/// What the Bridge switch shows and does, from the connection state and the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Power {
+    pub words: &'static str,
+    pub on: bool,
+    /// Starting or stopping: the switch waits, disabled.
+    pub busy: bool,
+    pub enabled: bool,
+}
+
+/// One switch for starting and stopping. On: a connected Bridge; a press sends the graceful
+/// shutdown. Off: no Bridge answers; a press starts one (section 5, option B). Busy while a
+/// start or a stop is on its way (`stop_sent`: the stop has no answer yet; once answered, the
+/// state says). A Bridge that can't be vouched for is neither.
+pub fn power(vm: &AppVm, start: &StartView, stop_sent: bool, now: Instant) -> Power {
+    let conn = vm.conn_state(now);
+    let (words, on, busy, action) = match conn {
+        ConnState::Connected | ConnState::VersionMismatch | ConnState::ModeUnknown if stop_sent => {
+            (text::POWER_STOPPING, true, true, None)
+        }
+        ConnState::Connected | ConnState::VersionMismatch | ConnState::ModeUnknown => (
+            text::POWER_ON,
+            true,
+            false,
+            Some(UserAction::ShutdownGraceful),
+        ),
+        ConnState::Starting => (text::POWER_STARTING, false, true, None),
+        ConnState::ShuttingDown | ConnState::Stopping => (text::POWER_STOPPING, true, true, None),
+        // A start on its way, or a child of this window that runs but doesn't answer yet.
+        ConnState::DisconnectedOrStale | ConnState::Stopped if !start.can_start => {
+            (text::POWER_STARTING, false, true, None)
+        }
+        ConnState::Stopped => (text::POWER_OFF, false, false, Some(UserAction::StartBridge)),
+        ConnState::DisconnectedOrStale => (
+            text::POWER_NOT_CONNECTED,
+            false,
+            false,
+            Some(UserAction::StartBridge),
+        ),
+        ConnState::UntrustedServer => (text::POWER_UNKNOWN, false, false, None),
+    };
+    let enabled = match action {
+        Some(UserAction::StartBridge) => {
+            start.available && vm.allowed(UserAction::StartBridge, now)
+        }
+        Some(a) => vm.allowed(a, now),
+        None => false,
+    };
+    Power {
+        words,
+        on,
+        busy,
+        enabled,
+    }
+}
+
+/// What turning the Bridge off would cut, if anything: the phones connected, the AI rooms
+/// running, the operations in progress. A count that is not known asks too (it may be more
+/// than zero): `None` only when every count is known and zero.
+fn stop_cuts(vm: &AppVm, view: &ShellView<'_>, now: Instant) -> Option<String> {
+    let (devices, running) = stop_counts(vm, now);
+    match view.lang {
+        Lang::Korean => text::stop_cuts(devices, running, view.ai_rooms_running),
+        Lang::English => english::stop_cuts(devices, running, view.ai_rooms_running),
+    }
+}
+
+/// The phones connected and the operations in progress, from the newest state (`None`: not
+/// known).
+fn stop_counts(vm: &AppVm, now: Instant) -> (Option<u32>, Option<u64>) {
+    let status = vm.status(now);
+    let devices = status.devices.map(|(_, connected)| connected);
+    let running = status
+        .running
+        .as_deref()
+        .map(|list| list.iter().map(|r| r.count.unwrap_or(1)).sum::<u64>());
+    (devices, running)
 }
 
 /// Colours that never mean "safe": no green (section 7). Shapes and words carry the meaning.
@@ -327,6 +414,8 @@ pub fn draw(
     let conn = vm.conn_state(now);
     let status = vm.status(now);
     let warning_count = vm.warnings(now).len();
+    // The Bridge switch's press and its inline confirmation, in the global bar.
+    let mut power_out = PowerOut::default();
 
     // The global bar: outside the scroll area and every dialog.
     let bar_frame = Frame::new()
@@ -348,41 +437,49 @@ pub fn draw(
                 let response = ui.add(button);
                 lock_response = Some(response);
                 ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    let shown = vm.lock_result(now);
-                    if matches!(shown, LockResultView::None) {
-                        // One line only: level with the button's text.
-                        ui.add_space(10.0);
-                    }
-                    let (line, color) = lock_line(ui, &status.lock, view.lang);
-                    // A state: fixed-width.
-                    ui.label(
-                        RichText::new(line)
-                            .font(FontId::new(14.0, title_family()))
-                            .color(color),
-                    );
-                    if let Some(result) = lock_result(shown, view.lang) {
-                        let age = vm.lock_result_age(now);
-                        let old = age.is_some_and(|a| a.old);
-                        let result = if old {
-                            RichText::new(result).weak()
-                        } else {
-                            RichText::new(result)
-                        };
-                        ui.label(result);
-                        if view.lang == Lang::Korean {
-                            if let (Some(reason), LockResultView::Outcome(outcome)) =
-                                (view.no_target, shown)
-                                && not_sent_here(&outcome)
-                            {
-                                ui.label(text::lock_not_sent_here(reason));
+                // The Bridge switch at the right end, placed first so that it keeps its room;
+                // the lock's lines take what is left.
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // In the English fallback too: turning the Bridge off is a safety control.
+                    power_out = power_row(ui, &mut state.stop_confirm, vm, view, now);
+                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let shown = vm.lock_result(now);
+                            if matches!(shown, LockResultView::None) {
+                                // One line only: level with the button's text.
+                                ui.add_space(10.0);
                             }
-                            if let Some(age) = age {
-                                ui.weak(text::lock_result_age(age));
+                            let (line, color) = lock_line(ui, &status.lock, view.lang);
+                            // A state: fixed-width.
+                            ui.label(
+                                RichText::new(line)
+                                    .font(FontId::new(14.0, title_family()))
+                                    .color(color),
+                            );
+                            if let Some(result) = lock_result(shown, view.lang) {
+                                let age = vm.lock_result_age(now);
+                                let old = age.is_some_and(|a| a.old);
+                                let result = if old {
+                                    RichText::new(result).weak()
+                                } else {
+                                    RichText::new(result)
+                                };
+                                ui.label(result);
+                                if view.lang == Lang::Korean {
+                                    if let (Some(reason), LockResultView::Outcome(outcome)) =
+                                        (view.no_target, shown)
+                                        && not_sent_here(&outcome)
+                                    {
+                                        ui.label(text::lock_not_sent_here(reason));
+                                    }
+                                    if let Some(age) = age {
+                                        ui.weak(text::lock_result_age(age));
+                                    }
+                                }
                             }
-                        }
-                    }
+                        });
+                    });
                 });
             });
             ui.add_space(4.0);
@@ -486,9 +583,99 @@ pub fn draw(
         left_pairing: before == Screen::Pairing && state.screen != Screen::Pairing,
         dismiss_notice: banner.dismiss_notice,
         dismiss_start: banner.dismiss_start,
-        start_bridge: banner.start,
-        start_button: banner.button,
+        start_bridge: power_out.start,
+        stop_bridge: power_out.stop,
+        power: power_out.rect,
+        stop_confirm: power_out.confirm,
     }
+}
+
+/// What the Bridge switch reports of this frame.
+#[derive(Default)]
+struct PowerOut {
+    start: bool,
+    stop: bool,
+    rect: Option<(Rect, bool)>,
+    confirm: Option<Rect>,
+}
+
+/// The Bridge switch and, after a press that would cut something, its short confirmation, in a
+/// right-to-left layout: the switch at the right end, then "취소", "끄기" and what is cut. Only
+/// the owner's click starts or stops it, never Enter (as in the risky dialogs) and never a
+/// timer.
+fn power_row(
+    ui: &mut Ui,
+    confirm: &mut bool,
+    vm: &AppVm,
+    view: &ShellView<'_>,
+    now: Instant,
+) -> PowerOut {
+    let mut out = PowerOut::default();
+    let p = power(vm, &view.start, view.stop_sent, now);
+    // Only a switch that is on and usable can be confirmed off.
+    if !(p.on && !p.busy && p.enabled) {
+        *confirm = false;
+    }
+    let korean = view.lang == Lang::Korean;
+    let words = if korean {
+        p.words
+    } else {
+        english::power_words(p.words)
+    };
+    let (shutdown_note, start_note, cancel, stop_word) = if korean {
+        (
+            text::SHUTDOWN_NOTE,
+            text::START_NOTE,
+            text::CANCEL,
+            text::STOP_CONFIRM,
+        )
+    } else {
+        (
+            english::SHUTDOWN_NOTE,
+            english::START_NOTE,
+            english::CANCEL,
+            english::STOP_CONFIRM,
+        )
+    };
+    let r = ui
+        .add_enabled_ui(p.enabled, |ui| theme::switch(ui, p.on, p.busy, words))
+        .inner;
+    let r = match view.start.unavailable {
+        Some(why) if !p.on && !p.busy && !view.start.available => {
+            r.on_disabled_hover_text(if korean { why } else { english::START_UNAVAILABLE })
+        }
+        _ if p.on && !p.busy => r.on_hover_text(shutdown_note),
+        _ if !p.on && !p.busy => r.on_hover_text(start_note),
+        _ => r,
+    };
+    out.rect = Some((r.rect, r.enabled()));
+    if risky::clicked(ui, &r) {
+        if !p.on {
+            out.start = true;
+        } else if *confirm {
+            // A second press on the switch: the same as "취소".
+            *confirm = false;
+        } else if stop_cuts(vm, view, now).is_some() {
+            *confirm = true;
+        } else {
+            out.stop = true;
+        }
+    }
+    if *confirm {
+        let cuts = stop_cuts(vm, view, now).unwrap_or_else(|| shutdown_note.to_owned());
+        ui.add_space(8.0);
+        let cancel = ui.add(theme::button(cancel));
+        let stop = ui.add(theme::danger(ui, stop_word));
+        ui.label(RichText::new(cuts).color(theme::palette(ui).warning));
+        out.confirm = Some(stop.rect);
+        if risky::clicked(ui, &stop) {
+            out.stop = true;
+            *confirm = false;
+        } else if risky::clicked(ui, &cancel) || risky::escape(ui) {
+            *confirm = false;
+        }
+    }
+    out
 }
 
 fn lock_line(ui: &Ui, line: &LockLine, lang: Lang) -> (String, Color32) {
@@ -551,7 +738,7 @@ fn lock_result(view: LockResultView, lang: Lang) -> Option<String> {
 }
 
 /// The connection banner (section 3.10), start problems and notices. Returns whether the owner
-/// closed the notice, and whether they pressed "Bridge 시작".
+/// closed the notice or the result of the last start.
 fn banner(ui: &mut Ui, vm: &AppVm, view: &ShellView<'_>, conn: ConnState, now: Instant) -> Banner {
     let status = vm.status(now);
     let mut lines: Vec<String> = view.notes.to_vec();
@@ -605,9 +792,8 @@ fn banner(ui: &mut Ui, vm: &AppVm, view: &ShellView<'_>, conn: ConnState, now: I
         (Notice::DialogClosed(why), _) => text::dialog_closed(why).to_owned(),
         (Notice::ForceClosed(why), _) => text::force_closed(why).to_owned(),
     });
-    let start_row = korean && matches!(conn, ConnState::DisconnectedOrStale | ConnState::Stopped);
     let start_lines: &[(String, bool)] = if korean { &view.start.lines } else { &[] };
-    if lines.is_empty() && notice.is_none() && !start_row && start_lines.is_empty() {
+    if lines.is_empty() && notice.is_none() && start_lines.is_empty() {
         return Banner::default();
     }
     let mut out = Banner::default();
@@ -658,29 +844,10 @@ fn banner(ui: &mut Ui, vm: &AppVm, view: &ShellView<'_>, conn: ConnState, now: I
                                 ui.label(RichText::new(line).color(color));
                             }
                         });
-                    let dismissable = korean && view.start.dismissable;
-                    if dismissable && !start_row && ui.button(text::START_DISMISS).clicked() {
+                    // Starting is the global bar's Bridge switch: here only its result.
+                    if korean && view.start.dismissable && ui.button(text::START_DISMISS).clicked()
+                    {
                         out.dismiss_start = true;
-                    }
-                    if start_row {
-                        // Section 5, option B: only the owner's press starts it, never a timer.
-                        ui.horizontal_wrapped(|ui| {
-                            let enabled = view.start.available
-                                && view.start.can_start
-                                && vm.allowed(UserAction::StartBridge, now);
-                            let r = ui.add_enabled(enabled, theme::primary(ui, text::START_BUTTON));
-                            let r = match view.start.unavailable {
-                                Some(why) if !view.start.available => r.on_disabled_hover_text(why),
-                                _ => r,
-                            };
-                            out.start = r.clicked();
-                            out.button = Some((r.rect, r.enabled()));
-                            // On the same row: the banner stays as low as it can.
-                            if dismissable && ui.button(text::START_DISMISS).clicked() {
-                                out.dismiss_start = true;
-                            }
-                            ui.label(RichText::new(text::START_NOTE).color(p.muted));
-                        });
                     }
                 });
         });
@@ -692,8 +859,6 @@ fn banner(ui: &mut Ui, vm: &AppVm, view: &ShellView<'_>, conn: ConnState, now: I
 struct Banner {
     dismiss_notice: bool,
     dismiss_start: bool,
-    start: bool,
-    button: Option<(Rect, bool)>,
 }
 
 fn menu(ui: &mut Ui, state: &mut ShellState, view: &ShellView<'_>, warning_count: usize) {

@@ -937,6 +937,60 @@ async fn a_removed_or_disabled_participant_loses_its_mcp_tokens() {
     until(|| registry.lookup(&t2).is_none()).await;
 }
 
+/// 2026-12-11: a lane with an MCP token gets the `agettalk` server on its own command line, in
+/// its CLI's form (the agent's `adapterKind`), so no user-config entry is needed; the token is
+/// in its environment only, never in an argument.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lane_gets_its_mcp_server_on_its_own_command_line() {
+    use crate::mcp::TokenRegistry;
+    use crate::mcp::tools::FeatureGate;
+    use crate::rooms::ai::mcp_cred::{LaneCli, McpCred, McpProfileFlags, lane_mcp_args};
+
+    struct AllOn;
+    impl FeatureGate for AllOn {
+        fn enabled(&self, _: &str) -> bool {
+            true
+        }
+    }
+    struct McpOn;
+    impl McpProfileFlags for McpOn {
+        fn mcp_on(&self, _: &str) -> bool {
+            true
+        }
+    }
+    const URL: &str = "http://127.0.0.1:47123/mcp";
+    // `@claude` is a Claude Code agent, `@codex` a Codex one.
+    let g = group_rig_n(2, |r| {
+        r.adapter_kind = r.handle.clone().unwrap_or_default();
+    })
+    .await;
+    let (_ga, mut rx) = g.r.live.register(A);
+    let gid = group(&g).await;
+    let cred = Arc::new(McpCred::new(
+        Arc::new(TokenRegistry::new()),
+        Arc::new(AllOn),
+        Arc::new(McpOn),
+    ));
+    cred.set_url(Some(URL.into()));
+    assert!(g.r.ai().rooms.set_mcp_cred(cred));
+    start(&g, &mut rx, &gid, &g.a1).await;
+    start(&g, &mut rx, &gid, &g.a2).await;
+    let plans = g.r.launch.plans.lock().unwrap().clone();
+    assert_eq!(plans.len(), 2);
+    for (plan, cli) in plans.iter().zip([LaneCli::Claude, LaneCli::Codex]) {
+        let env = plan.mcp_env.as_ref().expect("a run token");
+        let token = env.pairs()[1].1.to_string_lossy().into_owned();
+        let want = lane_mcp_args(cli, URL);
+        assert_eq!(plan.args[..want.len()], want[..], "{cli:?}");
+        assert!(
+            plan.args.len() > want.len(),
+            "the profile's own args follow"
+        );
+        assert!(plan.args.iter().all(|a| !a.contains(&token)), "{cli:?}");
+        assert!(!format!("{plan:?}").contains(&token));
+    }
+}
+
 /// SEC-TALK-04 / T70: a lane has no ACL of its own; the group's is read every time. Phones
 /// never message or start a lane by its id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -670,6 +670,82 @@ pub fn dot(ui: &mut Ui, id: Id, color: Color32, mark: Mark) {
     painter.add(mark_shapes(c, m, col.gamma_multiply(t)));
 }
 
+/// An on/off switch with its words after it: a 1 px pill whose knob slides (over
+/// [`motion::FAST`], at once with motion off). On: the accent fills the track. `busy`: the knob
+/// sits in the middle, hollow, while the words say what is happening. The words always carry
+/// the state; the knob only repeats it. Enabled or not as `ui` is.
+pub fn switch(ui: &mut Ui, on: bool, busy: bool, words: &str) -> Response {
+    let p = *palette(ui);
+    let track = Vec2::new(36.0, 20.0);
+    let font = FontId::new(13.0, title_family());
+    let enabled = ui.is_enabled();
+    let color = if enabled { p.text } else { p.muted };
+    let galley = ui.painter().layout_no_wrap(words.to_owned(), font, color);
+    let size = Vec2::new(
+        track.x + 8.0 + galley.size().x,
+        CONTROL_HEIGHT.max(galley.size().y),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::selected(egui::Role::Switch, enabled, on, words));
+    if ui.is_rect_visible(rect) {
+        let ctx = ui.ctx();
+        let target = if busy {
+            0.5
+        } else if on {
+            1.0
+        } else {
+            0.0
+        };
+        let x = ctx.animate_value_with_time(
+            response.id.with("knob"),
+            target,
+            motion::time(ctx, motion::FAST),
+        );
+        let painter = ui.painter();
+        let track_rect =
+            egui::Rect::from_min_size(pos2(rect.left(), rect.center().y - track.y / 2.0), track);
+        let radius = CornerRadius::same((track.y / 2.0) as u8);
+        let lit = on && !busy;
+        let (fill, knob) = if lit {
+            (p.accent, p.on_accent)
+        } else {
+            (p.surface, p.control)
+        };
+        let hover = response.hovered() && enabled;
+        painter.rect(
+            track_rect,
+            radius,
+            if hover && !lit { p.raised } else { fill },
+            Stroke::new(1.0, if lit { p.accent } else { p.control }),
+            egui::StrokeKind::Inside,
+        );
+        if response.has_focus() {
+            painter.rect_stroke(
+                track_rect.expand(2.0),
+                radius,
+                Stroke::new(1.0, p.accent),
+                egui::StrokeKind::Outside,
+            );
+        }
+        let r = track.y / 2.0 - 4.0;
+        let c = pos2(
+            track_rect.left() + 4.0 + r + x * (track.x - 8.0 - 2.0 * r),
+            track_rect.center().y,
+        );
+        if busy {
+            painter.circle_stroke(c, r - 0.5, Stroke::new(1.5, p.muted));
+        } else {
+            painter.circle_filled(c, r, knob);
+        }
+        let pos = pos2(
+            track_rect.right() + 8.0,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        painter.galley(pos, galley, color);
+    }
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DARK, LIGHT, Palette, danger_soft, tint};

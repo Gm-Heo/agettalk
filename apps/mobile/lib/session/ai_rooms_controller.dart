@@ -466,6 +466,7 @@ class AiRoomsController {
         _onScreen(r, p);
       case AiRoomActivity():
         r
+          ..activitySeen = true
           ..quiet = p.quiet
           ..quietSinceMs = p.sinceMs;
       case AiLeaseLost():

@@ -2233,15 +2233,15 @@ impl AiLive {
                 Err(code) => return error(code, c),
             },
         };
-        // The argv the digest bound (G5 `launch_argv`), read now.
+        // The argv the digest bound (G5 `launch_argv`), read now, and the agent's CLI for its
+        // per-lane MCP config (`mcp_cred::lane_mcp_args`).
         let args = live.rooms.lock().and_then(|g| {
-            g.exec
-                .registry()
-                .startable(&x.agent_id)
-                .ok()
-                .and_then(|v| crate::rooms::exec::launch_argv(&v))
+            g.exec.registry().startable(&x.agent_id).ok().and_then(|v| {
+                let cli = crate::rooms::ai::mcp_cred::LaneCli::of_kind(&v.agent().adapter_kind);
+                crate::rooms::exec::launch_argv(&v).map(|a| (a, cli))
+            })
         });
-        let Some(args) = args else {
+        let Some((args, cli)) = args else {
             return error("profile.reapproval_required", c);
         };
         let Some(h) = self.rooms.get(&lane) else {
@@ -2273,6 +2273,7 @@ impl AiLive {
             crate::rooms::ai::mcp_cred::LaneMcpScope {
                 agent_id: x.agent_id.clone(),
                 project_id: folder.name.clone(),
+                cli,
             },
         );
         // A root change that came while it was being started: its sweep may have missed this

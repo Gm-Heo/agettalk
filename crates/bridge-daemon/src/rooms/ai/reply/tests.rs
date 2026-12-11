@@ -1,0 +1,1063 @@
+//! Reply sources over fixture logs shaped like the real ones (Claude Code 2.x, codex-cli 0.175 on
+//! the owner's PC: the record structure, none of the content), in folders below
+//! `AGETTALK_TEST_ROOT`.
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use bridge_rooms::talk::AdapterKind;
+use bridge_storage::test_support::TestRoot;
+use serde_json::json;
+
+use super::claude::{Claude, slug};
+use super::codex::{Codex, day_dir};
+use super::*;
+
+const CWD: &str = r"E:\AI_CHAT\chat-abc123";
+
+/// A Claude Code record of a conversation (the fields the CLI writes around the message).
+fn claude_rec(kind: &str, cwd: &str, side: bool, message: serde_json::Value) -> String {
+    json!({
+        "parentUuid": null,
+        "isSidechain": side,
+        "type": kind,
+        "message": message,
+        "uuid": "00000000-0000-0000-0000-000000000001",
+        "timestamp": "2026-12-11T02:19:04.745Z",
+        "userType": "external",
+        "entrypoint": "cli",
+        "cwd": cwd,
+        "sessionId": "00000000-0000-0000-0000-0000000000aa",
+        "version": "2.1.0",
+        "gitBranch": "",
+    })
+    .to_string()
+}
+
+fn claude_user(cwd: &str, text: &str) -> String {
+    claude_rec("user", cwd, false, json!({"role": "user", "content": text}))
+}
+
+fn claude_assistant(cwd: &str, side: bool, blocks: serde_json::Value) -> String {
+    claude_rec(
+        "assistant",
+        cwd,
+        side,
+        json!({
+            "model": "claude-x",
+            "id": "msg_01",
+            "type": "message",
+            "role": "assistant",
+            "content": blocks,
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }),
+    )
+}
+
+/// The other record types of a real log, none of them a reply or a user message.
+fn claude_noise() -> Vec<String> {
+    vec![
+        json!({"type": "permission-mode", "permissionMode": "auto", "sessionId": "s"}).to_string(),
+        json!({"type": "api-request-blob", "sessionId": "s", "hash": "h",
+               "message": {"role": "user", "content": [{"type": "text", "text": "hello there"}]}})
+        .to_string(),
+        json!({"type": "attachment", "isSidechain": false, "cwd": CWD,
+               "attachment": {"type": "hook_success", "stdout": "x"}})
+        .to_string(),
+        json!({"type": "system", "subtype": "turn_duration", "cwd": CWD, "isMeta": false})
+            .to_string(),
+        json!({"type": "file-history-snapshot", "messageId": "m", "snapshot": {}}).to_string(),
+    ]
+}
+
+fn write_lines(path: &Path, lines: &[String]) {
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    for l in lines {
+        writeln!(f, "{l}").unwrap();
+    }
+}
+
+fn texts(r: &[Reply]) -> Vec<&str> {
+    r.iter()
+        .map(|x| match x {
+            Reply::Text(t) => t.as_str(),
+            Reply::Masked => "<masked>",
+        })
+        .collect()
+}
+
+/// A test format over one fixed folder (the parsing of the real one).
+struct In<F>(PathBuf, F);
+
+impl<F: LogFormat> LogFormat for In<F> {
+    fn dirs(&self, _: SystemTime) -> Vec<PathBuf> {
+        vec![self.0.clone()]
+    }
+    fn name_ok(&self, name: &str) -> bool {
+        self.1.name_ok(name)
+    }
+    fn parse(&self, line: &[u8]) -> Line {
+        self.1.parse(line)
+    }
+    fn exact_name(&self) -> Option<&str> {
+        self.1.exact_name()
+    }
+    fn kind(&self) -> &'static str {
+        self.1.kind()
+    }
+}
+
+/// A test format over one fixed folder that ties by text (as Codex does) any `*.jsonl`, with
+/// the parsing of `F`: the text rules over Claude-shaped lines.
+struct ByText<F>(PathBuf, F);
+
+impl<F: LogFormat> LogFormat for ByText<F> {
+    fn dirs(&self, _: SystemTime) -> Vec<PathBuf> {
+        vec![self.0.clone()]
+    }
+    fn name_ok(&self, name: &str) -> bool {
+        name.ends_with(".jsonl")
+    }
+    fn parse(&self, line: &[u8]) -> Line {
+        self.1.parse(line)
+    }
+    fn kind(&self) -> &'static str {
+        self.1.kind()
+    }
+}
+
+const SESSION: &str = "00000000-0000-4000-8000-0000000000aa";
+
+/// The file of Claude Code session `session` in `dir`.
+fn session_file(dir: &Path, session: &str) -> PathBuf {
+    dir.join(format!("{session}.jsonl"))
+}
+
+fn claude_source(dir: &Path, start: SystemTime, session: &str) -> ReplySource {
+    let fmt = In(dir.to_path_buf(), Claude::new(dir, CWD, session).unwrap());
+    ReplySource::with_format(Box::new(fmt), CWD, start, Instant::now())
+}
+
+/// A source tying by text over Claude-shaped lines in `dir`, for the working folder `cwd`
+/// (one of its own per test: untied sources of one folder see each other's texts).
+fn text_source(dir: &Path, cwd: &str, start: SystemTime) -> ReplySource {
+    let fmt = ByText(dir.to_path_buf(), Claude::new(dir, cwd, SESSION).unwrap());
+    ReplySource::with_format(Box::new(fmt), cwd, start, Instant::now())
+}
+
+/// A Codex source over `dir` for `cwd`.
+fn codex_source(dir: &Path, cwd: &str, start: SystemTime) -> ReplySource {
+    let fmt = In(dir.to_path_buf(), Codex::new(dir));
+    ReplySource::with_format(Box::new(fmt), cwd, start, Instant::now())
+}
+
+/// Poll until something comes (or `n` polls, real time).
+fn poll_some(src: &mut ReplySource) -> Vec<Reply> {
+    for _ in 0..40 {
+        let r = src.poll_now(Instant::now());
+        if !r.is_empty() {
+            return r;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Vec::new()
+}
+
+// ------------------------------------------------------------------------------- the rules
+
+/// The slug rule, from the owner's real folders: every character other than an ASCII letter
+/// or digit is `-` (one per UTF-16 unit), and a long one has no source.
+#[test]
+fn the_claude_slug_rule() {
+    assert_eq!(
+        slug(r"E:\AI_CHAT\chat-3otuhjycvq").as_deref(),
+        Some("E--AI-CHAT-chat-3otuhjycvq")
+    );
+    assert_eq!(
+        slug(r"D:\Project\prj_agettalk").as_deref(),
+        Some("D--Project-prj-agettalk")
+    );
+    assert_eq!(
+        slug(r"C:\Users\me\IdeaProjects\App").as_deref(),
+        Some("C--Users-me-IdeaProjects-App")
+    );
+    assert_eq!(slug("/home/me/a.b c").as_deref(), Some("-home-me-a-b-c"));
+    assert_eq!(slug(r"D:\작업\😀").as_deref(), Some("D-------"));
+    assert_eq!(slug(&"a".repeat(MAX_SLUG_TEST)).map(|s| s.len()), Some(200));
+    assert_eq!(slug(&"a".repeat(MAX_SLUG_TEST + 1)), None);
+}
+
+const MAX_SLUG_TEST: usize = super::claude::MAX_SLUG;
+
+/// The plan comes from the kind, the canonical folder as the child gets it (no `\\?\`) and the
+/// child's environment; generic and gemini have none.
+#[test]
+fn the_plan_of_a_start() {
+    let home = if cfg!(windows) {
+        (r"C:\Users\me", "USERPROFILE")
+    } else {
+        ("/home/me", "HOME")
+    };
+    let env = vec![(OsString::from(home.1), OsString::from(home.0))];
+    let cwd = if cfg!(windows) {
+        r"\\?\E:\AI_CHAT\chat-abc123"
+    } else {
+        "/srv/ai/chat-abc123"
+    };
+    let p = ReplyPlan::of(AdapterKind::Claude, cwd, &env, Some(SESSION)).unwrap();
+    assert_eq!(p.config, Path::new(home.0).join(".claude"));
+    assert_eq!(p.session.as_deref(), Some(SESSION));
+    // Claude Code without a session id the Bridge gave it (a resumed start): no source.
+    assert_eq!(ReplyPlan::of(AdapterKind::Claude, cwd, &env, None), None);
+    if cfg!(windows) {
+        assert_eq!(p.cwd, CWD);
+    }
+    let p = ReplyPlan::of(AdapterKind::Codex, cwd, &env, None).unwrap();
+    assert_eq!(p.config, Path::new(home.0).join(".codex"));
+    assert_eq!(ReplyPlan::of(AdapterKind::Generic, cwd, &env, None), None);
+    assert_eq!(ReplyPlan::of(AdapterKind::Gemini, cwd, &env, None), None);
+    // The profile's own folder wins; a relative one is not used.
+    let abs = if cfg!(windows) { r"D:\cfg" } else { "/cfg" };
+    let mut env2 = env.clone();
+    env2.push(("CLAUDE_CONFIG_DIR".into(), abs.into()));
+    env2.push(("CODEX_HOME".into(), "rel".into()));
+    assert_eq!(
+        ReplyPlan::of(AdapterKind::Claude, cwd, &env2, Some(SESSION)).unwrap().config,
+        Path::new(abs)
+    );
+    assert_eq!(
+        ReplyPlan::of(AdapterKind::Codex, cwd, &env2, None).unwrap().config,
+        Path::new(home.0).join(".codex")
+    );
+    // No home at all: no source.
+    assert_eq!(ReplyPlan::of(AdapterKind::Claude, cwd, &[], Some(SESSION)), None);
+}
+
+#[test]
+fn folders_compare_without_prefix_and_case() {
+    assert!(same_dir(r"\\?\E:\AI_CHAT\x", r"E:\AI_CHAT\x\"));
+    assert_eq!(same_dir(r"e:\ai_chat\x", r"E:\AI_CHAT\x"), cfg!(windows));
+    assert!(!same_dir(r"E:\AI_CHAT\x", r"E:\AI_CHAT\xy"));
+    assert!(!same_dir("", ""));
+}
+
+/// Claude Code lines: only the text blocks of the main conversation's assistant records are a
+/// reply; the user's string content ties; everything else says nothing but its folder.
+#[test]
+fn claude_lines() {
+    let f = Claude::new(Path::new("/c"), CWD, SESSION).unwrap();
+    let p = |s: &str| f.parse(s.as_bytes());
+    let u = p(&claude_user(CWD, "hello"));
+    assert_eq!(
+        (u.cwd.as_deref(), u.user.as_deref(), u.assistant),
+        (Some(CWD), Some("hello"), None)
+    );
+    let a = p(&claude_assistant(
+        CWD,
+        false,
+        json!([{"type": "text", "text": "Answer."}]),
+    ));
+    assert_eq!((a.user, a.assistant.as_deref()), (None, Some("Answer.")));
+    for blocks in [
+        json!([{"type": "thinking", "thinking": "", "signature": "x"}]),
+        json!([{"type": "tool_use", "id": "t", "name": "Read", "input": {}}]),
+    ] {
+        assert_eq!(p(&claude_assistant(CWD, false, blocks)).assistant, None);
+    }
+    // A tool result comes back as a user record: no text block, ties nothing.
+    let tr = p(&claude_rec(
+        "user",
+        CWD,
+        false,
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "secret file"}]}),
+    ));
+    assert_eq!(tr.user, None);
+    // A sub-agent's records are not the conversation.
+    let side = p(&claude_assistant(
+        CWD,
+        true,
+        json!([{"type": "text", "text": "sub"}]),
+    ));
+    assert_eq!((side.assistant, side.cwd.as_deref()), (None, Some(CWD)));
+    for n in claude_noise() {
+        let l = p(&n);
+        assert_eq!((l.user, l.assistant), (None, None), "{n}");
+    }
+    assert_eq!(p("not json {"), Line::default());
+    // The session the Bridge named first; any session file of the CLI's form (a later one).
+    assert_eq!(f.exact_name(), Some(format!("{SESSION}.jsonl").as_str()));
+    assert!(f.name_ok(&format!("{SESSION}.jsonl")));
+    assert!(f.name_ok("31df0579-6c04-4491-981b-5002c91910ce.jsonl"));
+    assert!(!f.name_ok("31df0579-6c04-4491-981b-5002c91910ce.json"));
+    assert!(!f.name_ok("notes.jsonl"));
+    assert!(!f.name_ok(".jsonl") && !f.name_ok("x.json") && !f.name_ok("memory"));
+    assert!(Claude::new(Path::new("/c"), CWD, "not-a-uuid").is_none());
+}
+
+/// The session id goes to Claude Code starts only, and never to one that resumes or names a
+/// session itself (then there is no source: the screen).
+#[test]
+fn a_claude_start_gets_a_session_id_unless_it_resumes() {
+    let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let (id, extra) = session_args(AdapterKind::Claude, &args(&["--model", "m"])).unwrap();
+    assert!(uuid::Uuid::try_parse(&id).is_ok());
+    assert_eq!(extra, [format!("--session-id={id}")]);
+    let (id2, _) = session_args(AdapterKind::Claude, &[]).unwrap();
+    assert_ne!(id, id2, "a fresh id per start");
+    for kind in [AdapterKind::Codex, AdapterKind::Gemini, AdapterKind::Generic] {
+        assert_eq!(session_args(kind, &[]), None);
+    }
+    for resumes in [
+        &["--resume"][..],
+        &["-r", "x"],
+        &["--continue"],
+        &["-c"],
+        &["--resume=abc"],
+        &["--session-id", "x"],
+        &["--fork-session"],
+        &["-cp"],
+        &["C:/x/cli.js", "--model", "m", "--continue"],
+    ] {
+        assert_eq!(
+            session_args(AdapterKind::Claude, &args(resumes)),
+            None,
+            "{resumes:?}"
+        );
+    }
+}
+
+fn codex_line(kind: &str, payload: serde_json::Value) -> String {
+    json!({"timestamp": "2026-12-11T02:19:04.745Z", "type": kind, "payload": payload}).to_string()
+}
+
+/// Codex rollout lines: assistant `output_text` is a reply; user `input_text` and
+/// `user_message` tie; reasoning, tool calls and `agent_message` (the same text again) are not.
+#[test]
+fn codex_lines() {
+    let f = Codex::new(Path::new("/c"));
+    let p = |s: String| f.parse(s.as_bytes());
+    let m = p(codex_line(
+        "session_meta",
+        json!({"id": "0199", "timestamp": "t", "cwd": CWD, "originator": "codex_cli_rs", "cli_version": "0.175.0"}),
+    ));
+    assert_eq!(m.cwd.as_deref(), Some(CWD));
+    let t = p(codex_line(
+        "turn_context",
+        json!({"cwd": CWD, "model": "m"}),
+    ));
+    assert_eq!(t.cwd.as_deref(), Some(CWD));
+    let u = p(codex_line(
+        "response_item",
+        json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}),
+    ));
+    assert_eq!(u.user.as_deref(), Some("hello"));
+    let e = p(codex_line(
+        "event_msg",
+        json!({"type": "user_message", "message": "hello", "kind": "plain"}),
+    ));
+    assert_eq!(e.user.as_deref(), Some("hello"));
+    let a = p(codex_line(
+        "response_item",
+        json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]}),
+    ));
+    assert_eq!(a.assistant.as_deref(), Some("Done."));
+    for (kind, payload) in [
+        (
+            "response_item",
+            json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "think"}]}),
+        ),
+        (
+            "response_item",
+            json!({"type": "function_call", "name": "shell", "arguments": "{}", "call_id": "c"}),
+        ),
+        (
+            "response_item",
+            json!({"type": "function_call_output", "call_id": "c", "output": "out"}),
+        ),
+        (
+            "response_item",
+            json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "rules"}]}),
+        ),
+        ("event_msg", json!({"type": "agent_message", "message": "Done."})),
+    ] {
+        let l = p(codex_line(kind, payload));
+        assert_eq!((l.user, l.assistant), (None, None));
+    }
+    assert!(f.name_ok("rollout-2026-12-11T10-10-23-019fc52c-0339-74e3-bb4c-661755caeb54.jsonl"));
+    assert!(!f.name_ok("rollout-2026-12-11T10-10-23-x.jsonl.zst"));
+    assert!(!f.name_ok("history.jsonl"));
+    // The date folders: yesterday, today, tomorrow (UTC).
+    let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_947_200); // 2026-12-11T00:00Z
+    assert_eq!(day_dir(t).unwrap(), Path::new("2026").join("12").join("11"));
+    let dirs = Codex::new(Path::new("/c")).dirs(t);
+    assert_eq!(dirs.len(), 3);
+    assert!(dirs[0].ends_with(Path::new("2026").join("12").join("10")));
+    assert!(dirs[2].ends_with(Path::new("2026").join("12").join("12")));
+}
+
+#[test]
+fn long_texts_are_cut_into_blocks() {
+    assert_eq!(chunks("short", 10), ["short"]);
+    let c = chunks("aaaa\nbbbbbbb", 8);
+    assert_eq!(c, ["aaaa", "bbbbbbb"]);
+    let c = chunks("가나다라", 7);
+    assert!(c.iter().all(|p| p.len() <= 7));
+    assert_eq!(c.concat(), "가나다라");
+    // A piece of spaces only in the middle is not a piece.
+    let c = chunks(&format!("ab\n{}\ncd", " ".repeat(10)), 6);
+    assert!(c.iter().all(|p| !p.trim().is_empty() && p.len() <= 6), "{c:?}");
+    assert_eq!(c.first().map(String::as_str), Some("ab"));
+    assert!(c.last().unwrap().ends_with("cd"));
+    assert_eq!(chunks("", 6), [""]);
+}
+
+// --------------------------------------------------------------------------- the source
+
+/// The whole path over a real folder: the session file the Bridge named is tied once found
+/// (after a write), then only assistant text comes out, in order, once; the user's message never.
+#[test]
+fn a_claude_log_gives_only_the_assistant_text() {
+    let t = TestRoot::new();
+    let dir = t.path().join("projects").join(slug(CWD).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let start = SystemTime::now();
+    let mut src = claude_source(&dir, start, SESSION);
+    assert_eq!(src.next_poll(), None, "nothing to do before a write");
+    src.wrote("hello   there\nsecond line", Instant::now());
+    let log = session_file(&dir, SESSION);
+    // Another session of the folder (the same text): never this room's.
+    write_lines(
+        &session_file(&dir, "00000000-0000-4000-8000-0000000000bb"),
+        &[
+            claude_user(CWD, "hello there\nsecond line"),
+            claude_assistant(CWD, false, json!([{"type": "text", "text": "not ours"}])),
+        ],
+    );
+    let mut lines = claude_noise();
+    lines.push(claude_user(CWD, "hello there\nsecond line"));
+    lines.push(claude_assistant(
+        CWD,
+        false,
+        json!([{"type": "thinking", "thinking": "", "signature": "x"}]),
+    ));
+    lines.push(claude_assistant(
+        CWD,
+        false,
+        json!([{"type": "text", "text": "The answer.\u{202E}\u{1b}[31m"}]),
+    ));
+    lines.push(claude_assistant(
+        CWD,
+        false,
+        json!([{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "ls"}}]),
+    ));
+    lines.push(claude_assistant(
+        CWD,
+        true,
+        json!([{"type": "text", "text": "a sub-agent"}]),
+    ));
+    write_lines(&log, &lines);
+    let r = poll_some(&mut src);
+    assert!(src.bound());
+    // Sanitized: no bidi override, no escape character.
+    assert_eq!(texts(&r), ["The answer.[31m"]);
+    assert!(src.poll_now(Instant::now()).is_empty(), "once");
+    // A line written in two parts is read once it is whole.
+    let more = claude_assistant(CWD, false, json!([{"type": "text", "text": "Next."}]));
+    let (a, b) = more.split_at(40);
+    let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+    f.write_all(a.as_bytes()).unwrap();
+    f.flush().unwrap();
+    assert!(src.poll_now(Instant::now()).is_empty());
+    writeln!(f, "{b}").unwrap();
+    drop(f);
+    assert_eq!(texts(&poll_some(&mut src)), ["Next."]);
+    // A secret: the next replies are masked, until a text that is not secret.
+    src.wrote_secret(Instant::now());
+    write_lines(
+        &log,
+        &[claude_assistant(
+            CWD,
+            false,
+            json!([{"type": "text", "text": "your key is hunter2"}]),
+        )],
+    );
+    assert_eq!(poll_some(&mut src), [Reply::Masked]);
+    src.wrote("thanks", Instant::now());
+    // A reply to the secret logged after the next text was handed over, but before the log
+    // shows that text: still masked.
+    write_lines(
+        &log,
+        &[claude_assistant(
+            CWD,
+            false,
+            json!([{"type": "text", "text": "again: hunter2"}]),
+        )],
+    );
+    assert_eq!(poll_some(&mut src), [Reply::Masked]);
+    write_lines(
+        &log,
+        &[
+            claude_user(CWD, "thanks"),
+            claude_assistant(CWD, false, json!([{"type": "text", "text": "ok"}])),
+        ],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["ok"]);
+    // A line that names another folder: the log is dropped at once.
+    write_lines(
+        &log,
+        &[
+            claude_assistant(
+                r"E:\elsewhere",
+                false,
+                json!([{"type": "text", "text": "x"}]),
+            ),
+            claude_assistant(CWD, false, json!([{"type": "text", "text": "y"}])),
+        ],
+    );
+    assert!(src.poll_now(Instant::now()).is_empty());
+    assert!(!src.bound());
+}
+
+/// Files that are not this room's are never read as replies (tied by text): created before the
+/// start, another folder in its lines, nothing this room wrote, a link, a line over the limit;
+/// a file one room tied is no other room's, and stays so after that room is gone (never
+/// replayed as another's).
+#[test]
+fn only_the_rooms_own_log_is_tied() {
+    const C: &str = r"E:\AI_CHAT\chat-own";
+    let t = TestRoot::new();
+    let dir = t.path().join("p");
+    std::fs::create_dir_all(&dir).unwrap();
+    let reply = |text: &str| claude_assistant(C, false, json!([{"type": "text", "text": text}]));
+    // Older than the process (a folder of its own: the slack would let it pass below).
+    let old_dir = t.path().join("old");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    write_lines(&old_dir.join("old.jsonl"), &[claude_user(C, "hello"), reply("old")]);
+    let start = SystemTime::now() + CREATED_SLACK + Duration::from_secs(1);
+    let mut old = text_source(&old_dir, C, start);
+    old.wrote("hello", Instant::now());
+    assert!(old.poll_now(Instant::now()).is_empty());
+    assert!(!old.bound());
+    drop(old);
+
+    let mut src = text_source(&dir, C, SystemTime::now());
+    src.wrote("hello", Instant::now());
+    // Another folder.
+    write_lines(
+        &dir.join("other.jsonl"),
+        &[claude_user(r"E:\elsewhere", "hello"), reply("foreign")],
+    );
+    // Not what this room wrote.
+    write_lines(
+        &dir.join("unrelated.jsonl"),
+        &[claude_user(C, "something else"), reply("unrelated")],
+    );
+    // A line far over the limit, then a real one.
+    let big = format!(
+        "{{\"type\":\"api-request-blob\",\"x\":\"{}\"}}",
+        "a".repeat(MAX_LINE_BYTES + 10)
+    );
+    write_lines(
+        &dir.join("ours.jsonl"),
+        &[big, claude_user(C, "hello"), reply("ours")],
+    );
+    let r = poll_some(&mut src);
+    assert_eq!(texts(&r), ["ours"]);
+    // A second room of the same folder that wrote the same text: the file is taken.
+    let mut other = text_source(&dir, C, SystemTime::now() - Duration::from_secs(1));
+    other.wrote("hello", Instant::now());
+    for _ in 0..5 {
+        assert!(other.poll_now(Instant::now()).is_empty());
+    }
+    assert!(!other.bound());
+    drop(other);
+    // Not freed when the first room's source goes: never tied again, never replayed.
+    drop(src);
+    assert!(taken(&dir.join("ours.jsonl")));
+    let mut third = text_source(&dir, C, SystemTime::now() - Duration::from_secs(5));
+    third.wrote("hello", Instant::now());
+    write_lines(&dir.join("ours.jsonl"), &[claude_user(C, "hello"), reply("again")]);
+    for _ in 0..5 {
+        assert!(third.poll_now(Instant::now()).is_empty());
+    }
+    assert!(!third.bound());
+    drop(third);
+    #[cfg(unix)]
+    {
+        let link_dir = t.path().join("l");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        std::os::unix::fs::symlink(dir.join("unrelated.jsonl"), link_dir.join("link.jsonl"))
+            .unwrap();
+        let mut src = text_source(&link_dir, C, SystemTime::now() - Duration::from_secs(5));
+        src.wrote("something else", Instant::now());
+        assert!(src.poll_now(Instant::now()).is_empty());
+        assert!(!src.bound());
+    }
+}
+
+/// Two Claude Code lanes of one group room: one folder, the same text, files in either order.
+/// Each ties only the session file the Bridge named for it.
+#[test]
+fn two_claude_lanes_of_one_folder_each_tie_their_own_session() {
+    let t = TestRoot::new();
+    let dir = t.path().join("projects").join(slug(CWD).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let (sa, sb) = (
+        "00000000-0000-4000-8000-00000000000a",
+        "00000000-0000-4000-8000-00000000000b",
+    );
+    let start = SystemTime::now();
+    let mut a = claude_source(&dir, start, sa);
+    let mut b = claude_source(&dir, start, sb);
+    a.wrote("review this", Instant::now());
+    b.wrote("review this", Instant::now());
+    let log = |text: &str| {
+        vec![
+            claude_user(CWD, "review this"),
+            claude_assistant(CWD, false, json!([{"type": "text", "text": text}])),
+        ]
+    };
+    // B's file first: A keeps looking and never takes it.
+    write_lines(&session_file(&dir, sb), &log("from B"));
+    for _ in 0..3 {
+        assert!(a.poll_now(Instant::now()).is_empty());
+    }
+    assert!(!a.bound());
+    write_lines(&session_file(&dir, sa), &log("from A"));
+    assert_eq!(texts(&poll_some(&mut a)), ["from A"]);
+    assert_eq!(texts(&poll_some(&mut b)), ["from B"]);
+    // Once tied, nothing else: more in B's file is B's only.
+    write_lines(
+        &session_file(&dir, sb),
+        &[claude_assistant(CWD, false, json!([{"type": "text", "text": "B2"}]))],
+    );
+    assert_eq!(texts(&poll_some(&mut b)), ["B2"]);
+    assert!(a.poll_now(Instant::now()).is_empty());
+}
+
+fn codex_user(text: &str) -> String {
+    codex_line(
+        "response_item",
+        json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}),
+    )
+}
+
+fn codex_reply(text: &str) -> String {
+    codex_line(
+        "response_item",
+        json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}),
+    )
+}
+
+fn codex_meta(cwd: &str) -> String {
+    codex_line("session_meta", json!({"id": "019f", "cwd": cwd}))
+}
+
+/// Two Codex lanes of one group room got the same text: while both are untied, that text ties
+/// neither (a lane never takes the other's rollout, whichever is written first). A text only
+/// one of them wrote ties its own; then the other ties its own by its next text.
+#[test]
+fn two_codex_lanes_with_the_same_text_never_take_each_others_rollout() {
+    const C: &str = r"E:\AI_CHAT\chat-codex-two";
+    let t = TestRoot::new();
+    let dir = t.path().join("s");
+    std::fs::create_dir_all(&dir).unwrap();
+    let start = SystemTime::now();
+    let mut a = codex_source(&dir, C, start);
+    let mut b = codex_source(&dir, C, start);
+    a.wrote("hello all", Instant::now());
+    b.wrote("hello all", Instant::now());
+    let fb = dir.join("rollout-2026-12-11T10-10-23-b.jsonl");
+    write_lines(&fb, &[codex_meta(C), codex_user("hello all"), codex_reply("from B")]);
+    for _ in 0..3 {
+        assert!(a.poll_now(Instant::now()).is_empty());
+        assert!(b.poll_now(Instant::now()).is_empty());
+    }
+    assert!(!a.bound() && !b.bound());
+    // A text for A alone ties A's rollout.
+    a.wrote("only for A", Instant::now());
+    let fa = dir.join("rollout-2026-12-11T10-10-24-a.jsonl");
+    write_lines(
+        &fa,
+        &[
+            codex_meta(C),
+            codex_user("hello all"),
+            codex_reply("A to all"),
+            codex_user("only for A"),
+            codex_reply("from A"),
+        ],
+    );
+    assert_eq!(texts(&poll_some(&mut a)), ["from A"]);
+    assert!(a.bound() && !b.bound());
+    // B's next text ties B's own (A's is taken; A is no longer untied).
+    b.wrote("next for B", Instant::now());
+    write_lines(&fb, &[codex_user("next for B"), codex_reply("B2")]);
+    assert_eq!(texts(&poll_some(&mut b)), ["B2"]);
+    // A never looks again.
+    write_lines(&fb, &[codex_user("only for A"), codex_reply("B3")]);
+    assert!(a.poll_now(Instant::now()).is_empty());
+}
+
+/// One Codex lane and two untied rollouts that tie in the same poll: neither is tied, and the
+/// source gives up (the screen) instead of guessing.
+#[test]
+fn two_rollouts_at_once_tie_neither() {
+    const C: &str = r"E:\AI_CHAT\chat-codex-both";
+    let t = TestRoot::new();
+    let dir = t.path().join("s");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut a = codex_source(&dir, C, SystemTime::now());
+    a.wrote("do it", Instant::now());
+    for n in ["x", "y"] {
+        write_lines(
+            &dir.join(format!("rollout-2026-12-11T10-10-23-{n}.jsonl")),
+            &[codex_meta(C), codex_user("do it"), codex_reply(n)],
+        );
+    }
+    for _ in 0..5 {
+        assert!(a.poll_now(Instant::now()).is_empty());
+    }
+    assert!(!a.bound());
+    // Given up: a later single one is not tied either.
+    write_lines(
+        &dir.join("rollout-2026-12-11T10-10-25-z.jsonl"),
+        &[codex_meta(C), codex_user("do it"), codex_reply("z")],
+    );
+    for _ in 0..3 {
+        assert!(a.poll_now(Instant::now()).is_empty());
+    }
+    assert!(!a.bound());
+}
+
+/// A rollout created before this lane's first write (beyond the slack) is another session's.
+#[test]
+fn a_rollout_older_than_the_first_write_is_not_tied() {
+    const C: &str = r"E:\AI_CHAT\chat-codex-old";
+    let t = TestRoot::new();
+    let dir = t.path().join("s");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut a = codex_source(&dir, C, SystemTime::now() - Duration::from_secs(60));
+    write_lines(
+        &dir.join("rollout-2026-12-11T10-10-23-o.jsonl"),
+        &[codex_meta(C), codex_user("go"), codex_reply("old")],
+    );
+    // The first write is (as far as file times go) well after that file was made.
+    a.wrote_at(
+        "go",
+        Instant::now(),
+        SystemTime::now() + CREATED_SLACK + Duration::from_secs(5),
+    );
+    for _ in 0..3 {
+        assert!(a.poll_now(Instant::now()).is_empty());
+    }
+    assert!(!a.bound());
+}
+
+
+/// A Codex rollout in its date folder: tied by the session's folder and the user's message,
+/// then the assistant's `output_text` only.
+#[test]
+fn a_codex_rollout_gives_only_the_assistant_text() {
+    let t = TestRoot::new();
+    let now = SystemTime::now();
+    let dir = t.path().join("sessions").join(day_dir(now).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let plan = ReplyPlan {
+        kind: AdapterKind::Codex,
+        cwd: CWD.into(),
+        config: t.path().to_path_buf(),
+        session: None,
+    };
+    let mut src = ReplySource::new(&plan, now, Instant::now()).unwrap();
+    src.wrote("fix the bug", Instant::now());
+    write_lines(
+        &dir.join("rollout-2026-12-11T10-10-23-019fc52c-0339-74e3-bb4c-661755caeb54.jsonl"),
+        &[
+            codex_line(
+                "session_meta",
+                json!({"id": "019f", "cwd": format!(r"\\?\{CWD}"), "originator": "codex_cli_rs"}),
+            ),
+            codex_line(
+                "response_item",
+                json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>x</environment_context>"}]}),
+            ),
+            codex_line(
+                "response_item",
+                json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "fix the bug"}]}),
+            ),
+            codex_line(
+                "event_msg",
+                json!({"type": "user_message", "message": "fix the bug"}),
+            ),
+            codex_line(
+                "response_item",
+                json!({"type": "reasoning", "summary": []}),
+            ),
+            codex_line(
+                "response_item",
+                json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Fixed it."}]}),
+            ),
+            codex_line(
+                "event_msg",
+                json!({"type": "agent_message", "message": "Fixed it."}),
+            ),
+        ],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["Fixed it."]);
+    // The `.zst` of a finished session is never read.
+    assert!(!Codex::new(&t.path()).name_ok("rollout-x.jsonl.zst"));
+}
+
+// ------------------------------------------------------------------- what the CLI shows besides
+
+/// Claude Code: API errors and limit messages (assistant records the CLI makes itself), the
+/// output of `!` and slash commands, and the CLI's notices are posted; the command itself, the
+/// CLI's bookkeeping and a sub-agent's records are not, and none of them is a text written.
+#[test]
+fn claude_shows_errors_command_output_and_notices() {
+    let f = Claude::new(Path::new("/c"), CWD, SESSION).unwrap();
+    let p = |v: serde_json::Value| f.parse(v.to_string().as_bytes());
+    // The limit message, as the CLI logs it (`isApiErrorMessage`, model `<synthetic>`).
+    let limit = p(json!({
+        "type": "assistant", "isSidechain": false, "isApiErrorMessage": true, "cwd": CWD,
+        "message": {"model": "<synthetic>", "role": "assistant", "type": "message",
+                    "content": [{"type": "text", "text": "You've hit your limit · resets 1am"}]},
+    }));
+    assert_eq!(limit.assistant.as_deref(), Some("You've hit your limit · resets 1am"));
+    // `!ls`: its output comes back as a user record; shown as a code block, never a user text.
+    let bash = p(json!({
+        "type": "user", "isSidechain": false, "cwd": CWD,
+        "message": {"role": "user",
+                    "content": "<bash-stdout>a.txt\nb.txt</bash-stdout><bash-stderr></bash-stderr>"},
+    }));
+    assert_eq!(
+        (bash.user, bash.shown.as_deref()),
+        (None, Some("```\na.txt\nb.txt\n```"))
+    );
+    // A slash command's output (a `system` record), and the command's own echo (not posted).
+    let cmd = |content: &str| {
+        p(json!({"type": "system", "subtype": "local_command", "content": content,
+                 "level": "info", "isSidechain": false, "cwd": CWD}))
+    };
+    assert_eq!(
+        cmd("<local-command-stdout>Remote Control disconnected.</local-command-stdout>")
+            .shown
+            .as_deref(),
+        Some("```\nRemote Control disconnected.\n```")
+    );
+    assert_eq!(cmd("<local-command-stdout></local-command-stdout>").shown, None);
+    assert_eq!(
+        cmd("<command-name>/cost</command-name>\n<command-message>cost</command-message>").shown,
+        None
+    );
+    // Notices.
+    let notice = |subtype: &str, level: &str| {
+        p(json!({"type": "system", "subtype": subtype, "content": "Compacted while idle",
+                 "level": level, "isSidechain": false, "cwd": CWD}))
+        .shown
+    };
+    assert_eq!(notice("informational", "notice").as_deref(), Some("Compacted while idle"));
+    assert_eq!(notice("api_error", "error").as_deref(), Some("Compacted while idle"));
+    assert_eq!(notice("something_new", "warning").as_deref(), Some("Compacted while idle"));
+    for quiet in ["turn_duration", "compact_boundary", "bridge_status"] {
+        assert_eq!(notice(quiet, "info"), None, "{quiet}");
+    }
+    // A sub-agent's: nothing.
+    let side = p(json!({"type": "system", "subtype": "informational", "content": "x",
+                        "level": "notice", "isSidechain": true, "cwd": CWD}));
+    assert_eq!(side.shown, None);
+}
+
+/// Codex: error events and the output of a command the owner ran (`!`) are shown; the agent's
+/// own commands (tool calls) are not.
+#[test]
+fn codex_shows_errors_and_the_owners_command_output() {
+    let f = Codex::new(Path::new("/c"));
+    let p = |kind: &str, payload: serde_json::Value| f.parse(codex_line(kind, payload).as_bytes());
+    assert_eq!(
+        p("event_msg", json!({"type": "error", "message": "stream disconnected"}))
+            .shown
+            .as_deref(),
+        Some("stream disconnected")
+    );
+    assert_eq!(
+        p(
+            "event_msg",
+            json!({"type": "exec_command_end", "source": "user_shell", "call_id": "c",
+                   "stdout": "", "stderr": "", "aggregated_output": "a.txt\n", "exit_code": 0})
+        )
+        .shown
+        .as_deref(),
+        Some("```\na.txt\n```")
+    );
+    let agent = p(
+        "event_msg",
+        json!({"type": "exec_command_end", "call_id": "c", "aggregated_output": "secret"}),
+    );
+    assert_eq!(agent.shown, None);
+}
+
+/// From a tied log: the reply and the command output, each a block of its own, in order.
+#[test]
+fn a_tied_log_posts_what_the_cli_shows_in_order() {
+    let t = TestRoot::new();
+    let dir = t.path().join("p");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut src = claude_source(&dir, SystemTime::now(), SESSION);
+    src.wrote("!ls", Instant::now());
+    write_lines(
+        &session_file(&dir, SESSION),
+        &[
+            claude_user(CWD, "<bash-input>ls</bash-input>"),
+            claude_user(CWD, "<bash-stdout>a.txt</bash-stdout><bash-stderr></bash-stderr>"),
+            claude_assistant(CWD, false, json!([{"type": "text", "text": "Two files."}])),
+        ],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["```\na.txt\n```", "Two files."]);
+}
+
+// --------------------------------------------------------------------------- the screen gate
+
+/// Where the screen goes: before a write it passes; after a write, held until a log is tied
+/// (then dropped: the log has it) or the wait ends; a write the tied log has not shown yet
+/// holds it again.
+#[test]
+fn the_screen_is_held_while_a_write_waits_and_dropped_while_the_log_has_it() {
+    let t = TestRoot::new();
+    let dir = t.path().join("p");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut src = claude_source(&dir, SystemTime::now(), SESSION);
+    let now = Instant::now();
+    assert_eq!(src.screen(now), ScreenGate::Pass);
+    src.wrote("hello", now);
+    assert_eq!(src.screen(now), ScreenGate::Hold(now + BIND_WAIT));
+    assert_eq!(src.screen(now + BIND_WAIT), ScreenGate::Pass);
+    write_lines(
+        &session_file(&dir, SESSION),
+        &[claude_user(CWD, "hello"), claude_assistant(CWD, false, json!([{"type": "text", "text": "hi"}]))],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["hi"]);
+    assert_eq!(src.screen(Instant::now()), ScreenGate::Drop);
+    let at = Instant::now();
+    src.wrote("next", at);
+    assert_eq!(src.screen(at), ScreenGate::Hold(at + BIND_WAIT));
+    write_lines(&session_file(&dir, SESSION), &[claude_user(CWD, "next")]);
+    src.poll_now(Instant::now());
+    assert_eq!(src.screen(Instant::now()), ScreenGate::Drop);
+}
+
+// ------------------------------------------------- the CLI's next file (`/clear`, `/new`, ...)
+
+/// A moment [`SWITCH_AFTER`] ago and more (the switch is looked for at once).
+fn a_while_ago() -> Instant {
+    Instant::now()
+        .checked_sub(SWITCH_AFTER + Duration::from_secs(1))
+        .unwrap()
+}
+
+/// `/clear` in Claude Code: the CLI starts a session file of its own. A text the tied log does
+/// not show makes the source take the new file that has it; the old one is retired.
+#[test]
+fn after_clear_the_new_session_file_is_followed() {
+    let t = TestRoot::new();
+    let dir = t.path().join("p");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut src = claude_source(&dir, SystemTime::now(), SESSION);
+    src.wrote("first", Instant::now());
+    let old = session_file(&dir, SESSION);
+    write_lines(
+        &old,
+        &[claude_user(CWD, "first"), claude_assistant(CWD, false, json!([{"type": "text", "text": "one"}]))],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["one"]);
+    // `/clear`, then a question; both handed over a while ago (as far as the source knows).
+    src.wrote_at("/clear", a_while_ago(), SystemTime::now());
+    src.wrote_at("after the clear", a_while_ago(), SystemTime::now());
+    let new = session_file(&dir, "00000000-0000-4000-8000-0000000000c1");
+    write_lines(
+        &new,
+        &[
+            claude_user(CWD, "<command-name>/clear</command-name>"),
+            claude_user(CWD, "after the clear"),
+            claude_assistant(CWD, false, json!([{"type": "text", "text": "two"}])),
+        ],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["two"]);
+    assert!(src.bound());
+    assert_eq!(src.screen(Instant::now()), ScreenGate::Drop);
+    assert!(taken(&new) && taken(&old));
+    // The old file is no longer read.
+    write_lines(&old, &[claude_assistant(CWD, false, json!([{"type": "text", "text": "stale"}]))]);
+    write_lines(&new, &[claude_assistant(CWD, false, json!([{"type": "text", "text": "three"}]))]);
+    assert_eq!(texts(&poll_some(&mut src)), ["three"]);
+}
+
+/// Two new files with the text at once: neither is taken, and the lane falls back to the
+/// screen.
+#[test]
+fn two_new_files_at_once_fall_back_to_the_screen() {
+    let t = TestRoot::new();
+    let dir = t.path().join("p");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut src = claude_source(&dir, SystemTime::now(), SESSION);
+    src.wrote("first", Instant::now());
+    write_lines(&session_file(&dir, SESSION), &[claude_user(CWD, "first")]);
+    src.poll_now(Instant::now());
+    assert!(src.bound());
+    src.wrote_at("again", a_while_ago(), SystemTime::now());
+    for id in ["00000000-0000-4000-8000-0000000000d1", "00000000-0000-4000-8000-0000000000d2"] {
+        write_lines(
+            &session_file(&dir, id),
+            &[claude_user(CWD, "again"), claude_assistant(CWD, false, json!([{"type": "text", "text": id}]))],
+        );
+    }
+    for _ in 0..3 {
+        assert!(src.poll_now(Instant::now()).is_empty());
+    }
+    assert!(!src.bound());
+    assert_eq!(src.screen(Instant::now()), ScreenGate::Pass);
+}
+
+/// Two Claude lanes of one folder that both wrote the same text their logs do not show: a new
+/// file with that text is neither's (each waits; the screen comes after the wait), and never
+/// the other lane's.
+#[test]
+fn a_new_file_with_a_text_two_lanes_wrote_is_neithers() {
+    let t = TestRoot::new();
+    let dir = t.path().join("p");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (sa, sb) = (
+        "00000000-0000-4000-8000-0000000000e1",
+        "00000000-0000-4000-8000-0000000000e2",
+    );
+    let mut a = claude_source(&dir, SystemTime::now(), sa);
+    let mut b = claude_source(&dir, SystemTime::now(), sb);
+    for (src, s) in [(&mut a, sa), (&mut b, sb)] {
+        src.wrote("begin the work", Instant::now());
+        write_lines(&session_file(&dir, s), &[claude_user(CWD, "begin the work")]);
+        src.poll_now(Instant::now());
+        assert!(src.bound());
+    }
+    let at = a_while_ago();
+    a.wrote_at("both of you", at, SystemTime::now());
+    b.wrote_at("both of you", at, SystemTime::now());
+    write_lines(
+        &session_file(&dir, "00000000-0000-4000-8000-0000000000e3"),
+        &[claude_user(CWD, "both of you"), claude_assistant(CWD, false, json!([{"type": "text", "text": "B's"}]))],
+    );
+    for _ in 0..3 {
+        assert!(a.poll_now(Instant::now()).is_empty());
+        assert!(b.poll_now(Instant::now()).is_empty());
+    }
+    // Still on their own files, and the screen is held, then passes.
+    assert!(a.bound() && b.bound());
+    assert_eq!(a.screen(at), ScreenGate::Hold(at + BIND_WAIT));
+    assert_eq!(a.screen(at + BIND_WAIT), ScreenGate::Pass);
+}

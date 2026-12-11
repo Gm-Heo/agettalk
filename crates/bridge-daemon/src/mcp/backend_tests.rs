@@ -1026,6 +1026,7 @@ fn token_revoked_after_session_end() {
             &LaneMcpScope {
                 agent_id: "ag-a".into(),
                 project_id: "p".into(),
+                cli: None,
             },
         )
         .expect("issued");
