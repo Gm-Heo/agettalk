@@ -25,6 +25,7 @@ import '../../session/ai_room_model.dart';
 import '../../session/ai_rooms_controller.dart';
 import '../../session/ai_talk_controller.dart';
 import '../../session/ai_talk_model.dart';
+import '../../session/pending_reply.dart';
 import '../../session/room_repository.dart';
 import '../privacy.dart';
 import '../talk_icons.dart';
@@ -115,6 +116,23 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
 
   void _keepDraft() => _ctl?.draft = _input.text;
 
+  /// 기다림이 "응답이 없습니다"로 바뀔 때 다시 그린다(가장 가까운 시간 초과 한 번).
+  Timer? _replyTimeout;
+
+  void _armReplyTimeout(List<PendingReply> waits, Duration now) {
+    _replyTimeout?.cancel();
+    _replyTimeout = null;
+    Duration? next;
+    for (final w in waits) {
+      final left = w.remaining(now);
+      if (left != null && (next == null || left < next)) next = left;
+    }
+    if (next == null) return;
+    _replyTimeout = Timer(next, () {
+      if (mounted) setState(() {});
+    });
+  }
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -137,6 +155,7 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     _lock?.removeListener(_onLock);
     _input.removeListener(_keepDraft);
     _input.dispose();
+    _replyTimeout?.cancel();
     _focus.dispose();
     _timeline.dispose();
     PrivacyChannel.releaseSecure();
@@ -333,9 +352,17 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
   Widget _talk(BuildContext context, AppPalette p, ThemeData theme) {
     final people = talk.participants;
     final items = talk.items;
-    final typing = talk.typingAgents;
     final waiting = talk.waitingAgents;
     final cards = _laneCards();
+    // 답 기다림 말풍선: 감지 카드가 떠 있거나(입력창 위 카드가 대신한다) 출력이 자라는 중인 줄은 뺀다.
+    final carded = {for (final (a, _) in cards) ?a?.laneId};
+    final now = talk.monotonicNow;
+    final pending = [
+      for (final a in talk.pendingReplies)
+        if (a.pendingReply!.endAt(now) != null || (!carded.contains(a.laneId) && !talk.streaming(a)))
+          (a, a.pendingReply!),
+    ];
+    _armReplyTimeout([for (final (_, w) in pending) w], now);
     final lockReason = talkInputLockReason(talk, appLocked: _appLocked);
     final sk = _screenKey;
     final screenP = sk == null ? null : talk.entry(sk.$1, sk.$2);
@@ -437,7 +464,8 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                           label: const Text('시작 확인'),
                         ),
                       ),
-                    for (final a in typing.reversed) TalkTypingRow(participant: a, talk: talk),
+                    for (final (a, w) in pending.reversed)
+                      TalkPendingRow(participant: a, talk: talk, end: w.endAt(now)),
                     for (final e in items.reversed) _item(e),
                     // 맨 위: 더 오래된 기록(스크롤하면 저절로, 버튼으로도).
                     if (talk.hasOlder) _olderRow(p, theme),

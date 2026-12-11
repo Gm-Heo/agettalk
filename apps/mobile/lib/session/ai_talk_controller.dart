@@ -10,7 +10,9 @@
 ///   ([AiRoomsController.handleLane]): 감지 카드·서명 흐름은 검증된 그 코드를 그대로 쓴다.
 /// - **typing**: 순수 클라이언트 표시(영속 안 함, replay 로 되살리지 않음). live 의
 ///   `message.delivery{queued|sent}` 로 켜고 첫 출력·`idle`·`no_reply`·`limited*`·`error`·`offline`
-///   에서 끈다([TalkParticipant.typing]).
+///   에서 끈다([TalkParticipant.typing]). 목록 한 줄의 "입력 중"에만 쓴다.
+/// - **답 기다림**: 타임라인의 기다림 말풍선([TalkParticipant.pendingReply], [PendingReply]). 보내는
+///   즉시 대상 줄마다 켜고, 그 뒤의 다음 출력·멈춤·감지 카드·실패에서 끈다.
 /// - **route_error**: 아무것도 보내지 않았다. 이 기기의 그 메시지를 타임라인에서 빼고 고칠 수 있는
 ///   카드(비영속)로 바꾼다. 자동으로 다시 보내지 않는다.
 /// - **아이콘**: `iconId`·`iconRev` 가 바뀔 때만 `agent.icon` 을 요청하고 sha256 으로 캐시한다.
@@ -39,6 +41,7 @@ import '../security/security_exception.dart';
 import 'ai_room_model.dart';
 import 'ai_rooms_controller.dart' show AiLink;
 import 'ai_talk_model.dart';
+import 'pending_reply.dart';
 import 'secret_input.dart';
 import 'sync_client.dart';
 
@@ -342,6 +345,48 @@ class AiTalkController {
       if (p.typing) p,
   ];
 
+  /// 답을 기다리는 말풍선을 그릴 줄(에이전트 × lane, 참가 순서). 대기열에 메시지가 여럿이어도 줄마다
+  /// 하나([PendingReply]).
+  List<TalkParticipant> get pendingReplies => [
+    for (final p in _participants.values)
+      if (p.pendingReply != null) p,
+  ];
+
+  /// 이 줄의 출력이 delta 로 자라는 중이다(그 말풍선이 보이는 동안 기다림 말풍선은 숨긴다).
+  bool streaming(TalkParticipant p) => p.laneId != null && _openDelta.containsKey(p.laneId);
+
+  /// 단조 시계(기다림의 시간 초과를 화면이 판단한다).
+  Duration get monotonicNow => _clock();
+
+  /// 보냈다(또는 전달이 시작됐다): 그 줄의 점 세 개를 켠다(이미 기다리면 이어 가고, 끝난 기다림은
+  /// 새로 시작한다).
+  PendingReply _awaitReply(TalkParticipant p, String? crid) {
+    final now = _clock();
+    var w = p.pendingReply;
+    if (w == null || w.endAt(now) != null) w = p.pendingReply = PendingReply(now);
+    if (crid != null) {
+      w
+        ..requests.add(crid)
+        ..since = now;
+    }
+    return w;
+  }
+
+  /// 이 보내기는 보내지 못했다(실패·전달 불명): 그 요청을 기다리는 줄에서 빼고, 더 기다릴 보내기가
+  /// 없으면 "연결이 끊겼습니다". [routeError] 면(아무것도 보내지 않음, 카드가 대신한다) 표시를 끈다.
+  void _dropRequest(String crid, {String? agentId, bool routeError = false}) {
+    for (final p in _participants.values) {
+      if (agentId != null && p.agentId != agentId) continue;
+      final w = p.pendingReply;
+      if (w == null || !w.requests.remove(crid) || w.requests.isNotEmpty) continue;
+      if (routeError) {
+        p.pendingReply = null;
+      } else {
+        w.end ??= PendingReplyEnd.linkLost;
+      }
+    }
+  }
+
   /// 순서 대기 중인 에이전트(점 대신 이유). daemon 은 보낼 것이 있을 때만 `waiting_for` 를 알리므로
   /// 이 기기가 전달을 보지 못했어도(다른 기기가 보냄, 다시 연결) 보인다.
   List<TalkParticipant> get waitingAgents => [
@@ -400,6 +445,7 @@ class AiTalkController {
       p
         ..awaitingOutput = false
         ..deliveryQueued = false;
+      p.pendingReply?.end ??= PendingReplyEnd.linkLost;
     }
   }
 
@@ -440,7 +486,8 @@ class AiTalkController {
     for (final p in _participants.values) {
       p
         ..excerpt = null
-        ..awaitingOutput = false;
+        ..awaitingOutput = false
+        ..pendingReply = null;
     }
   }
 
@@ -581,6 +628,17 @@ class AiTalkController {
             ..reason = p.reason
             ..duplicate = p.duplicate
             ..linkLost = false;
+          final c = item.clientRequestId;
+          if (c != null) {
+            if (item.state == AiDelivery.failed || item.state == AiDelivery.deliveryUnknown) {
+              _dropRequest(c);
+            } else {
+              for (final x in _participants.values) {
+                final w = x.pendingReply;
+                if (w != null && w.requests.contains(c)) w.acknowledged = true;
+              }
+            }
+          }
         }
       case AiHistoryUnavailable():
         // 단체방 기록이 잠겼다: 보내기를 멈춘다(배너). 단체방 `room.state{historyUnavailable:false}`
@@ -619,6 +677,7 @@ class AiTalkController {
             ..state = AiDelivery.failed
             ..reason = code;
         }
+        if (crid != null) _dropRequest(crid);
       case MessageTypes.aiProjectsList:
         if (_projectsRequest == crid) _projectsRequest = null;
         projectsError = code;
@@ -661,7 +720,7 @@ class AiTalkController {
       case TalkUserMessage():
         _onUser(p, seq, ev.envelope.timestamp);
       case TalkDelivery():
-        _onDelivery(p);
+        _onDelivery(p, seq: seq);
       case TalkLaneEvent():
         _onLane(p, crid, seq, ev.envelope.timestamp);
       case TalkProjectList():
@@ -762,6 +821,16 @@ class AiTalkController {
     _agentOrder.add(s.agentId);
     p.touched = ++_touch;
     p.apply(s);
+    // lane 이 멈췄다(꺼짐·오류·재승인 필요): 답 없이 기다림이 끝난다. `idle`·`no_reply` 는 추정일
+    // 뿐이라 끝내지 않는다(답은 세션 로그에서 늦게 올 수 있다).
+    if (const {
+      TalkAgentState.offline,
+      TalkAgentState.error,
+      TalkAgentState.installed,
+      TalkAgentState.needsReapproval,
+    }.contains(s.state)) {
+      p.pendingReply?.end ??= PendingReplyEnd.stopped;
+    }
     if (_locked) p.excerpt = null;
     final lane = s.laneId;
     if (lane != null) _noteLane(lane, s.agentId);
@@ -775,6 +844,7 @@ class AiTalkController {
   void _onRouteError(TalkRouteErrorEvent e) {
     if (!_ours(e.roomId)) return;
     _pending.remove(e.clientRequestId);
+    _dropRequest(e.clientRequestId, routeError: true);
     final local = _userByRequest(e.clientRequestId);
     String? text;
     if (local != null) {
@@ -806,6 +876,7 @@ class AiTalkController {
         ..tokens = u.tokens;
       if (local.state == AiDelivery.sending) local.state = AiDelivery.accepted;
       _insert(local, older: older);
+      if (!older) _settleTargets(local, u.targets, seq);
       return;
     }
     if (local != null || _userByMessage(u.messageId) != null) return;
@@ -826,7 +897,25 @@ class AiTalkController {
     );
   }
 
-  void _onDelivery(TalkDelivery d, {bool historical = false}) {
+  /// 서버가 정한 이 기기 메시지의 대상으로 기다림을 고친다: 미리보기와 달리 빠진 에이전트의 기다림을
+  /// 빼고, 대상 줄마다 기다림을 켜고 그 seq 를 기준으로 둔다(그보다 큰 seq 의 출력이 답).
+  void _settleTargets(TalkMessage m, List<String> targets, int? seq) {
+    final crid = m.clientRequestId;
+    if (crid == null || _locked) return;
+    final lanes = [
+      for (final t in targets) ?entry(t, m.routedProject),
+    ];
+    for (final p in _participants.values) {
+      if (lanes.contains(p)) continue;
+      final w = p.pendingReply;
+      if (w != null && w.requests.remove(crid) && w.requests.isEmpty) p.pendingReply = null;
+    }
+    for (final p in lanes) {
+      _awaitReply(p, crid).noteSeq(seq);
+    }
+  }
+
+  void _onDelivery(TalkDelivery d, {bool historical = false, int? seq}) {
     if (!_ours(d.roomId)) return;
     final state = AiDelivery.of(d.state);
     final m = _userByMessage(d.groupMessageId);
@@ -845,7 +934,14 @@ class AiTalkController {
       final l = lanesOf(d.agentId);
       p = l.length == 1 ? l.single : null;
     }
-    if (p == null) return;
+    if (p == null) {
+      // 줄을 정하지 못했다: 실패한 이 기기의 보내기는 그 에이전트의 기다림에서 뺀다.
+      final crid = m?.clientRequestId;
+      if (crid != null && (state == AiDelivery.failed || state == AiDelivery.deliveryUnknown)) {
+        _dropRequest(crid, agentId: d.agentId);
+      }
+      return;
+    }
     if (state == AiDelivery.queued || state == AiDelivery.sent) {
       // typing 은 live 에서만 켠다(replay 로 되살리지 않는다).
       if (!_replaying && !_locked) {
@@ -853,11 +949,29 @@ class AiTalkController {
           ..awaitingOutput = true
           ..deliveryQueued = state == AiDelivery.queued;
       }
+      _deliveryWait(p, m, seq);
     } else {
       p
         ..awaitingOutput = false
         ..deliveryQueued = false;
+      final crid = m?.clientRequestId;
+      if (crid != null && (state == AiDelivery.failed || state == AiDelivery.deliveryUnknown)) {
+        _dropRequest(crid, agentId: d.agentId);
+      }
     }
+  }
+
+  /// `queued`/`sent`: 이 기기가 기다리는 보내기면 기준 seq 를 둔다. 기다리지 않던 메시지(다른 기기가
+  /// 보냄)의 live 전달이면 그때부터 기다린다(replay 로 되살리지 않는다).
+  void _deliveryWait(TalkParticipant p, TalkMessage? m, int? seq) {
+    if (_locked) return;
+    final crid = m?.clientRequestId;
+    var w = p.pendingReply;
+    if (w == null || w.endAt(_clock()) != null) {
+      if (_replaying) return;
+      w = _awaitReply(p, m != null && m.mine ? crid : null);
+    }
+    if (w.requests.isEmpty || (crid != null && w.requests.contains(crid))) w.noteSeq(seq);
   }
 
   void _onLane(TalkLaneEvent e, String? crid, int? seq, DateTime at) {
@@ -876,9 +990,18 @@ class AiTalkController {
           _dropDelta(e.laneId);
         }
         _markGap(TalkGapKind.output, agentId: e.agentId);
+      case AiInteractionDetected():
+        // CLI 가 답 대신 확인을 묻는다: 기다림 대신 입력창 위 카드가 보인다.
+        _entryOf(e)?.pendingReply = null;
+        _forward?.call(inner, crid: crid, seq: seq);
+      case AiRoomState() when !inner.phase.isCreating && inner.phase != AiPhase.active:
+        // lane 이 멈췄거나 중단됐다.
+        _entryOf(e)?.pendingReply?.end ??= PendingReplyEnd.stopped;
+        _forward?.call(inner, crid: crid, seq: seq);
       case AiSessionEnded():
         _dropDelta(e.laneId);
         _stopTyping(e);
+        _entryOf(e)?.pendingReply?.end ??= PendingReplyEnd.stopped;
         if (!_locked) {
           _insert(
             TalkMessage.system('session.ended.${inner.reason.wire}', agentId: e.agentId)
@@ -968,6 +1091,9 @@ class AiTalkController {
 
   void _onOutput(TalkLaneEvent e, AiMessageOutput o, int? seq, DateTime at) {
     _stopTyping(e);
+    // 보낸 뒤의 다음 출력(화면 카드 포함)이 답이다: 기다림 말풍선을 이것이 대신한다.
+    final p = _entryOf(e);
+    if (p != null && (p.pendingReply?.answeredBy(seq) ?? false)) p.pendingReply = null;
     final open = _openDelta[e.laneId];
     if (open != null && open.output!.messageId == o.messageId) {
       _openDelta.remove(e.laneId);
@@ -1421,6 +1547,15 @@ class AiTalkController {
     )..at = _now();
     _send(env, _TalkPending(MessageTypes.messageSend, item));
     _items.add(item);
+    // 보내는 즉시 받을 에이전트 쪽에 기다림 말풍선을 켠다. 대상은 미리보기로 짐작하고(서버가 정한다),
+    // `message.user` 의 실제 대상으로 고친다([_onUser]).
+    final routing = previewTalkRouting(text, routeParticipants, knownProjects).routing;
+    if (routing != null) {
+      for (final t in laneTargets(routing.targets, routing.project)) {
+        final lane = t.lane;
+        if (lane != null && t.running) _awaitReply(lane, item.clientRequestId);
+      }
+    }
     return item;
   }
 

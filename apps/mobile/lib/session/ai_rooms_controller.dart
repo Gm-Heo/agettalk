@@ -40,6 +40,7 @@ import '../protocol/rooms.dart' show ApprovalChallenge, RoomCommands;
 import '../security/approval_key.dart';
 import '../security/security_exception.dart';
 import 'ai_room_model.dart';
+import 'pending_reply.dart';
 import 'secret_input.dart';
 import 'sync_client.dart';
 
@@ -173,6 +174,7 @@ class AiRoomsController {
     _pending.clear();
     for (final r in _rooms.values) {
       _dropDelta(r);
+      r.pendingReply?.end ??= PendingReplyEnd.linkLost;
       r
         ..pageRequestId = null
         ..clearRequestId = null;
@@ -364,6 +366,7 @@ class AiRoomsController {
             ..state = AiDelivery.failed
             ..reason = code;
         }
+        if (r != null && crid != null) _dropRequest(r, crid);
       case MessageTypes.approvalResponse || MessageTypes.approvalSign:
         final c = p.ref;
         if (c is AiApprovalCard) {
@@ -707,7 +710,46 @@ class AiRoomsController {
     );
     _send(env, _AiPending(MessageTypes.messageSend, roomId, item));
     r.add(item);
+    _awaitReply(r, item.clientRequestId);
     return item;
+  }
+
+  /// 보냈다: 답을 기다리는 점 세 개를 켠다(방마다 하나, 대기열의 메시지가 여럿이어도). 끝난 기다림은
+  /// 새로 시작한다.
+  void _awaitReply(AiRoom r, String crid) {
+    final now = _monotonic();
+    var w = r.pendingReply;
+    if (w == null || w.endAt(now) != null) w = r.pendingReply = PendingReply(now);
+    w
+      ..requests.add(crid)
+      ..since = now;
+  }
+
+  /// 전달 상태: 이 기기의 보내기면 기준 seq 를 두고, 실패면 끝낸다. 기다리지 않던 메시지(다른 기기가
+  /// 보냄)의 live 전달이면 그때부터 기다린다(replay 로 되살리지 않는다).
+  void _onDeliveryWait(AiRoom r, AiUserItem? i, AiDelivery state, int? seq) {
+    final crid = i?.clientRequestId;
+    switch (state) {
+      case AiDelivery.failed || AiDelivery.deliveryUnknown:
+        if (crid != null) _dropRequest(r, crid);
+      case AiDelivery.queued || AiDelivery.sent:
+        var w = r.pendingReply;
+        final now = _monotonic();
+        if (w == null || w.endAt(now) != null) {
+          if (sync.phase == SyncPhase.requested || r.state.phase != AiPhase.active) return;
+          w = r.pendingReply = PendingReply(now);
+        }
+        if (w.requests.isEmpty || (crid != null && w.requests.contains(crid))) w.noteSeq(seq);
+      case AiDelivery.sending || AiDelivery.accepted:
+        break;
+    }
+  }
+
+  /// 이 보내기는 보내지 못했다(실패·전달 불명). 기다리는 보내기가 더 없으면 "연결이 끊겼습니다".
+  void _dropRequest(AiRoom r, String crid) {
+    final w = r.pendingReply;
+    if (w == null || !w.requests.remove(crid)) return;
+    if (w.requests.isEmpty) w.end ??= PendingReplyEnd.linkLost;
   }
 
   /// 사용자가 누른 "같은 요청으로 다시 확인". 같은 clientRequestId 이므로 서버가 이미 받았으면
@@ -734,6 +776,7 @@ class AiRoomsController {
     item
       ..linkLost = false
       ..state = AiDelivery.sending;
+    _awaitReply(r, item.clientRequestId);
   }
 
   /// 비밀 입력(`message.send{secret:true}`). [input] 은 성공·실패와 상관없이 비운다. 값은 모델·
@@ -772,6 +815,7 @@ class AiRoomsController {
       rethrow;
     }
     _rooms[roomId]!.add(item);
+    _awaitReply(_rooms[roomId]!, item.clientRequestId);
     return item;
   }
 
@@ -1021,6 +1065,10 @@ class AiRoomsController {
   void _applyState(AiRoom r, AiRoomState s) {
     final old = r.state;
     r.state = s;
+    // 멈췄거나 중단됐다: 답 없이 기다림이 끝난다.
+    if (!s.phase.isCreating && s.phase != AiPhase.active) {
+      r.pendingReply?.end ??= PendingReplyEnd.stopped;
+    }
     final h = s.historyUnavailable;
     if (h != null) r.historyBlocked = h;
     if (old.generation != s.generation || old.sessionId != s.sessionId) {
@@ -1091,6 +1139,14 @@ class AiRoomsController {
       ..reason = a.reason
       ..duplicate = a.duplicate
       ..linkLost = false;
+    final w = r.pendingReply;
+    if (w != null && w.requests.contains(item.clientRequestId)) {
+      if (item.state == AiDelivery.failed || item.state == AiDelivery.deliveryUnknown) {
+        _dropRequest(r, item.clientRequestId);
+      } else {
+        w.acknowledged = true;
+      }
+    }
   }
 
   void _dropDelta(AiRoom r) {
@@ -1194,6 +1250,8 @@ class AiRoomsController {
             local.state = AiDelivery.accepted;
           }
           r.add(local);
+          final w = r.pendingReply;
+          if (live && w != null && w.requests.contains(local.clientRequestId)) w.noteSeq(seq);
         } else if (local == null) {
           r.add(
             AiUserItem(
@@ -1214,7 +1272,10 @@ class AiRoomsController {
             ..reason = p.reason
             ..linkLost = false;
         }
+        if (live) _onDeliveryWait(r, i, AiDelivery.of(p.state), seq);
       case AiMessageOutput():
+        // 보낸 뒤의 다음 출력(화면 카드 포함)이 답이다: 기다림 말풍선을 이것이 대신한다.
+        if (live && (r.pendingReply?.answeredBy(seq) ?? false)) r.pendingReply = null;
         final open = r.openDelta;
         if (open != null && open.messageId == p.messageId) {
           r.remove(open);
@@ -1243,6 +1304,8 @@ class AiRoomsController {
         }
       case AiInteractionDetected():
         if (r.card(p.requestId) == null) r.add(AiApprovalCard(p)..seq = seq);
+        // CLI 가 답 대신 확인을 묻는다: 기다림 대신 입력창 위 카드가 보인다.
+        if (live) r.pendingReply = null;
       case AiInteractionResolved():
         final c = r.card(p.requestId);
         if (c == null) return;
@@ -1269,6 +1332,7 @@ class AiRoomsController {
         }
       case AiSessionEnded():
         _dropDelta(r);
+        if (live) r.pendingReply?.end ??= PendingReplyEnd.stopped;
         for (final c in r.cards) {
           _voidFlow(c, 'session.ended');
         }

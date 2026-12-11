@@ -13,6 +13,7 @@ import '../protocol/ai_talk.dart';
 import '../protocol/json_guard.dart';
 import '../protocol/rooms.dart' show ApprovalChallenge;
 import 'ai_room_model.dart' show AiDelivery, AiOutputItem;
+import 'pending_reply.dart';
 
 abstract final class TalkModelLimits {
   /// 타임라인 항목 수. 넘으면 오래된 것부터 버린다.
@@ -118,7 +119,10 @@ class TalkParticipant {
   /// 이 기기가 보낸 manual limited 의 `until`(서버는 돌려주지 않는다, 표시용).
   DateTime? manualUntil;
 
-  // ---- typing (설계 §5.4, 클라이언트 렌더링, 영속 안 함)
+  /// 보낸 뒤 답을 기다리는 말풍선(클라이언트 전용, [PendingReply]). 타임라인은 이것을 그린다.
+  PendingReply? pendingReply;
+
+  // ---- typing (설계 §5.4, 클라이언트 렌더링, 영속 안 함). 목록 한 줄의 "입력 중"에 쓴다.
 
   /// 메시지가 이 에이전트에 `queued`/`sent` 된 뒤 아직 출력이 없다.
   bool awaitingOutput = false;

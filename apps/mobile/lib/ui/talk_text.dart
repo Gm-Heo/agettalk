@@ -25,6 +25,11 @@ const String talkEstimatedMark = '추정';
 /// typing 말풍선의 읽기 이름.
 const String talkTypingSemantics = '응답 대기';
 
+/// 답 기다림이 답 없이 끝났을 때 그 자리의 한 줄.
+const String pendingReplyLinkLost = '연결이 끊겼습니다';
+const String pendingReplyStopped = '에이전트가 멈췄습니다';
+const String pendingReplyNone = '응답이 없습니다';
+
 /// 감지 카드 머리의 표시(§7).
 const String talkDetectedUnconfirmed = '감지됨(미확인)';
 

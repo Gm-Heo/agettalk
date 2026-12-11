@@ -9,6 +9,7 @@ import 'package:agettalk/ui/screens/ai_talk_screen.dart';
 import 'package:agettalk/ui/screens/room_list_screen.dart';
 import 'package:agettalk/ui/screens/room_screen.dart';
 import 'package:agettalk/ui/theme.dart';
+import 'package:duo_kit/duo_kit.dart' show FoldDivision;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -238,6 +239,181 @@ void main() {
       // 새로고침·메뉴는 앱 바에 그대로 있다.
       expect(find.byIcon(Icons.refresh), findsOneWidget);
       await t.pumpWidget(const SizedBox());
+    });
+  });
+
+  // 고른 방은 PaneController 하나가 정한다: 접고 펴도(좁음↔넓음) 방이 두 번 보이거나 엉뚱한 쪽에
+  // 남지 않는다.
+  group('selection survives fold / unfold', () {
+    const tile = ValueKey('room-tile-room-1');
+    const empty = ValueKey('detail-empty');
+
+    Future<void> settle(WidgetTester t) async {
+      await t.pump(const Duration(milliseconds: 50));
+      await t.pump(const Duration(milliseconds: 600));
+    }
+
+    Future<void> resize(WidgetTester t, Size size, {List<DisplayFeature> features = const []}) async {
+      t.view.physicalSize = size;
+      t.view.displayFeatures = features;
+      await settle(t);
+    }
+
+    Future<void> open(WidgetTester t) async {
+      await t.tap(find.byKey(tile));
+      await settle(t);
+    }
+
+    void expectListLeftChatRight(WidgetTester t) {
+      expect(find.byType(RoomScreen), findsOneWidget);
+      expect(find.byKey(empty), findsNothing);
+      expect(find.byType(RoomListScreen), findsOneWidget);
+      expect(find.byKey(tile).hitTestable(), findsOneWidget, reason: 'the list is visible on the left');
+      expect(t.getTopLeft(find.byType(RoomScreen)).dx, greaterThanOrEqualTo(t.getTopRight(find.byKey(tile)).dx));
+    }
+
+    void expectFullScreenChat(WidgetTester t, double width) {
+      expect(find.byType(RoomScreen), findsOneWidget);
+      expect(find.byKey(empty), findsNothing);
+      expect(t.getTopLeft(find.byType(RoomScreen)).dx, 0);
+      expect(t.getSize(find.byType(RoomScreen)).width, width);
+      expect(find.byKey(tile).hitTestable(), findsNothing, reason: 'the chat covers the list');
+    }
+
+    testWidgets('narrow open → unfold: exactly one chat, on the right; the list on the left', (t) async {
+      _view(t, const Size(400, 800));
+      final repo = await _repo(t);
+      await t.pumpWidget(_app(RoomListScreen(repo: repo)));
+      await settle(t);
+      await open(t);
+      expectFullScreenChat(t, 400);
+      final state = t.state(find.byType(RoomScreen));
+
+      await resize(t, const Size(1000, 700));
+      expectListLeftChatRight(t);
+      expect(t.state(find.byType(RoomScreen)), same(state), reason: 'the same room screen moves, not a copy');
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('narrow open → back → open → unfold: the right pane has the chat', (t) async {
+      _view(t, const Size(400, 800));
+      final repo = await _repo(t);
+      await t.pumpWidget(_app(RoomListScreen(repo: repo)));
+      await settle(t);
+      await open(t);
+      // Android 뒤로 가기: 방이 닫히고 목록.
+      await t.binding.handlePopRoute();
+      await settle(t);
+      expect(find.byType(RoomScreen), findsNothing);
+      expect(find.byKey(tile).hitTestable(), findsOneWidget);
+
+      await open(t);
+      expectFullScreenChat(t, 400);
+      await resize(t, const Size(1000, 700));
+      expectListLeftChatRight(t);
+      expect(find.text('방을 선택하세요'), findsNothing);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('wide select → fold: full-screen chat; back returns to the list and clears the selection', (t) async {
+      _view(t, const Size(1000, 700));
+      final repo = await _repo(t);
+      await t.pumpWidget(_app(RoomListScreen(repo: repo)));
+      await settle(t);
+      await open(t);
+      expectListLeftChatRight(t);
+      final state = t.state(find.byType(RoomScreen));
+
+      await resize(t, const Size(400, 800));
+      expectFullScreenChat(t, 400);
+      expect(t.state(find.byType(RoomScreen)), same(state));
+      expect(find.byKey(const ValueKey('app-rail')), findsNothing);
+
+      // 앱 바 뒤로 버튼(방 화면 안): 목록으로.
+      await t.tap(find.byType(BackButton));
+      await settle(t);
+      expect(find.byType(RoomScreen), findsNothing);
+      expect(find.byKey(tile).hitTestable(), findsOneWidget);
+      expect(find.byType(FloatingActionButton), findsOneWidget);
+
+      // 선택이 풀렸으므로 다시 펴도 빈 둘째 영역.
+      await resize(t, const Size(1000, 700));
+      expect(find.byType(RoomScreen), findsNothing);
+      expect(find.byKey(empty), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('narrow: iOS edge swipe closes the chat and clears the selection', (t) async {
+      _view(t, const Size(400, 800));
+      final repo = await _repo(t);
+      await t.pumpWidget(MaterialApp(
+        theme: buildTheme(Brightness.dark).copyWith(platform: TargetPlatform.iOS),
+        builder: (context, child) => DuoLayout(child: child!),
+        home: RoomListScreen(repo: repo),
+      ));
+      await settle(t);
+      await open(t);
+      expectFullScreenChat(t, 400);
+
+      await t.dragFrom(const Offset(5, 400), const Offset(380, 0));
+      await settle(t);
+      expect(find.byType(RoomScreen), findsNothing);
+      expect(find.byKey(tile).hitTestable(), findsOneWidget);
+      // 다시 펴도 방이 되살아나지 않는다.
+      await resize(t, const Size(1000, 700));
+      expect(find.byKey(empty), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('unfolded portrait (also half-open like a book) is one pane; landscape splits', (t) async {
+      // 펼친 폴더블을 세로로: 폭은 넓지만 세로로 길다.
+      _view(t, const Size(720, 840));
+      final repo = await _repo(t);
+      await t.pumpWidget(_app(RoomListScreen(repo: repo)));
+      await settle(t);
+      expect(find.byKey(empty), findsNothing);
+      expect(find.byKey(const ValueKey('app-rail')), findsNothing);
+      expect(find.byType(FloatingActionButton), findsOneWidget);
+      await open(t);
+      expectFullScreenChat(t, 720);
+
+      // 책처럼 반쯤 접어도(틈 없는 세로 접힘) 세로 창이면 나누지 않는다.
+      await resize(
+        t,
+        const Size(720, 840),
+        features: [
+          const DisplayFeature(
+            bounds: Rect.fromLTWH(360, 0, 0, 840),
+            type: DisplayFeatureType.fold,
+            state: DisplayFeatureState.postureHalfOpened,
+          ),
+        ],
+      );
+      expectFullScreenChat(t, 720);
+
+      // 가로로 돌리면 두 영역: 목록 왼쪽, 방 오른쪽.
+      await resize(t, const Size(840, 720));
+      expectListLeftChatRight(t);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    test('two-pane rule', () {
+      expect(useTwoPanes(const Size(400, 800), null), isFalse);
+      expect(useTwoPanes(const Size(720, 840), null), isFalse, reason: 'portrait');
+      expect(useTwoPanes(const Size(760, 400), null), isFalse, reason: 'panes under 360dp');
+      expect(useTwoPanes(const Size(840, 720), null), isTrue);
+      // 틈이 있는 힌지는 방향과 상관없이 나눈다(내용이 힌지에 걸칠 수 없다).
+      expect(
+        useTwoPanes(
+          const Size(720, 1114),
+          FoldDivision(
+            bounds: const Rect.fromLTWH(0, 543, 720, 28),
+            axis: Axis.horizontal,
+            posture: DisplayFeatureState.postureFlat,
+          ),
+        ),
+        isTrue,
+      );
     });
   });
 }

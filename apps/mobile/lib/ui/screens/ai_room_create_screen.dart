@@ -190,9 +190,9 @@ class _AiRoomCreateScreenState extends State<AiRoomCreateScreen> {
       open(context, roomId);
       return;
     }
-    // 두 영역이면 만든 방을 둘째 영역에 열고 이 화면은 닫는다.
+    // 만든 방을 고른 방으로 정하고 이 화면은 닫는다(두 영역이면 둘째 영역, 아니면 전체 화면).
     final scope = AppLayoutScope.maybeOf(context);
-    if (scope != null && scope.twoPane) {
+    if (scope != null) {
       scope.panes.select(repo, roomId, kind: PaneKind.aiRoom);
       Navigator.of(context).pop();
       return;

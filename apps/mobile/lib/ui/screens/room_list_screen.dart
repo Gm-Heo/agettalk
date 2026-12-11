@@ -101,10 +101,11 @@ class _RoomListScreenState extends State<RoomListScreen> {
     );
   }
 
-  /// AI 채팅방 하나를 연다: 두 영역이면 둘째 영역에, 아니면 전체 화면으로(1:1 AI 방은 열지 않는다).
+  /// AI 채팅방 하나를 연다(1:1 AI 방은 열지 않는다). 고른 방은 [PaneController] 가 정하고, 배치가
+  /// 둘째 영역 또는 전체 화면으로 그린다.
   void _openTalk(String roomId) {
     final scope = AppLayoutScope.maybeOf(context);
-    if (scope != null && scope.twoPane) {
+    if (scope != null) {
       scope.panes.select(repo, roomId, kind: PaneKind.talk);
       return;
     }
@@ -214,8 +215,8 @@ class _RoomListScreenState extends State<RoomListScreen> {
 
   void _open(RoomView r) {
     final scope = AppLayoutScope.maybeOf(context);
-    // 두 영역이면 둘째 영역에 연다. 아니면 전체 화면으로 연다.
-    if (scope != null && scope.twoPane) {
+    // 고른 방으로 정한다: 두 영역이면 둘째 영역, 아니면 전체 화면으로 그려진다.
+    if (scope != null) {
       scope.panes.select(repo, r.roomId);
       return;
     }
@@ -281,12 +282,12 @@ class _RoomListScreenState extends State<RoomListScreen> {
                 ),
               ]
             : const <RailAction>[];
-        // 두 영역에서 방이 열려 있으면 뒤로 가기는 목록을 닫지 않고 둘째 영역만 비운다.
-        final paneOpen = (scope?.twoPane ?? false) && scope?.panes.selected != null;
+        // 방이 열려 있으면(둘째 영역이든 전체 화면이든) 뒤로 가기는 목록을 닫지 않고 방 쪽을 닫는다.
+        final paneOpen = scope?.panes.selected != null;
         return PopScope<Object?>(
           canPop: !paneOpen,
           onPopInvokedWithResult: (didPop, _) {
-            if (!didPop && paneOpen) scope?.panes.clear();
+            if (!didPop && paneOpen) unawaited(scope?.panes.back());
           },
           child: RailRegistration(
           actions: railActions,

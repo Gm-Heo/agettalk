@@ -7,6 +7,7 @@ import 'package:agettalk/dev/fake_approval_key_store.dart';
 import 'package:agettalk/dev/server_frames.dart';
 import 'package:agettalk/protocol/protocol.dart';
 import 'package:agettalk/session/ai_room_model.dart';
+import 'package:agettalk/session/pending_reply.dart';
 import 'package:agettalk/session/room_repository.dart';
 import 'package:agettalk/ui/ai_text.dart';
 import 'package:agettalk/ui/layout/duo_layout.dart';
@@ -16,10 +17,12 @@ import 'package:agettalk/ui/screens/ai_exec_profile_loader.dart';
 import 'package:agettalk/ui/screens/ai_room_create_screen.dart';
 import 'package:agettalk/ui/screens/ai_room_screen.dart';
 import 'package:agettalk/ui/screens/room_list_screen.dart';
+import 'package:agettalk/ui/talk_text.dart';
 import 'package:agettalk/ui/theme.dart';
 import 'package:agettalk/ui/widgets/delivery_chip.dart';
 import 'package:agettalk/ui/widgets/interaction_card.dart';
 import 'package:agettalk/ui/widgets/safe_cli_text.dart';
+import 'package:agettalk/ui/widgets/talk_widgets.dart' show TalkTypingDots;
 import 'package:agettalk/ui/widgets/terminal_screen_view.dart';
 import 'package:agettalk/ui/widgets/ui_kit.dart';
 import 'package:flutter/material.dart';
@@ -658,26 +661,91 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
-  testWidgets('three dots show while the CLI works, before any reply, and go when it is quiet', (t) async {
-    phone(t);
-    final h = AiUi();
-    await h.online(t, aiState());
-    await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room)));
-    await flush(t);
-    // Nothing known yet: no dots.
-    expect(find.byKey(const ValueKey('ai-working')), findsNothing);
-    // The CLI prints (the reply comes from its log later, the screen blocks don't): dots.
-    await h.live(t, 'room.activity', {'v': 1, 'roomId': room, 'state': 'output', 'sinceMs': 0});
-    expect(find.byKey(const ValueKey('ai-working')), findsOneWidget);
-    await h.live(t, 'room.activity', {'v': 1, 'roomId': room, 'state': 'quiet', 'sinceMs': 1600});
-    expect(find.byKey(const ValueKey('ai-working')), findsNothing);
-    // Working again, then the session ends: no dots outside an active room.
-    await h.live(t, 'room.activity', {'v': 1, 'roomId': room, 'state': 'output', 'sinceMs': 0});
-    expect(find.byKey(const ValueKey('ai-working')), findsOneWidget);
-    await h.live(t, 'room.state', aiState(phase: 'ended'));
-    expect(find.byKey(const ValueKey('ai-working')), findsNothing);
-    await h.live(t, 'error', {'code': 'perm.denied', 'message': 'x'}, crid: h.bridge.crid(h.bridge.last('exec.profile.list')));
-    await t.pumpWidget(const SizedBox());
+  group('reply dots', () {
+    final dots = find.byKey(const ValueKey('ai-pending'));
+    final ended = find.byKey(const ValueKey('pending-reply-end'));
+
+    Future<AiUi> sent(WidgetTester t, {int times = 1}) async {
+      phone(t);
+      final h = AiUi();
+      await h.online(t, aiState());
+      await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room)));
+      await flush(t);
+      expect(dots, findsNothing);
+      for (var i = 0; i < times; i++) {
+        await t.enterText(find.byKey(const ValueKey('ai-input')), 'hello $i');
+        await t.pump();
+        await t.tap(find.byKey(const ValueKey('ai-send')));
+        await flush(t);
+      }
+      return h;
+    }
+
+    testWidgets('sending shows the three dots at once; the reply replaces them', (t) async {
+      final h = await sent(t);
+      expect(dots, findsOneWidget);
+      expect(find.descendant(of: dots, matching: find.byType(TalkTypingDots)), findsOneWidget);
+      await h.live(t, 'message.accepted', {
+        'v': 1,
+        'roomId': room,
+        'messageId': 'u-1',
+        'state': 'queued',
+        'duplicate': false,
+      }, crid: h.bridge.crid(h.bridge.last('message.send')));
+      await h.live(t, 'message.delivery', {'v': 1, 'roomId': room, 'messageId': 'u-1', 'state': 'sent'}, seq: 3);
+      expect(dots, findsOneWidget, reason: 'still waiting after delivery');
+      // An output from before the send (lower seq) is not the reply.
+      await h.live(t, 'message.output', out('m-0', 'start screen'), seq: 2);
+      expect(dots, findsOneWidget);
+      await h.live(t, 'message.output', out('m-1', '답입니다'), seq: 4);
+      expect(dots, findsNothing);
+      expect(ended, findsNothing);
+      expect(find.textContaining('답입니다'), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('several sends show one bubble', (t) async {
+      final h = await sent(t, times: 3);
+      expect(h.bridge.ofType('message.send').length, 3);
+      expect(dots, findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a pending card hides the dots and the dock shows it', (t) async {
+      final h = await sent(t);
+      await h.live(t, 'interaction.detected', detected(), seq: 6);
+      expect(dots, findsNothing);
+      expect(find.byKey(const ValueKey('ai-dock')), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('link loss turns the bubble into "연결이 끊겼습니다"', (t) async {
+      final h = await sent(t);
+      h.bridge.drop();
+      await flush(t);
+      expect(find.byType(TalkTypingDots), findsNothing);
+      expect(ended, findsOneWidget);
+      expect(find.textContaining(pendingReplyLinkLost), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('the room stopping turns the bubble into "에이전트가 멈췄습니다"', (t) async {
+      final h = await sent(t);
+      await h.live(t, 'room.state', aiState(phase: 'ended'));
+      expect(find.byType(TalkTypingDots), findsNothing);
+      expect(find.textContaining(pendingReplyStopped), findsOneWidget);
+      await h.live(t, 'error', {'code': 'perm.denied', 'message': 'x'}, crid: h.bridge.crid(h.bridge.last('exec.profile.list')));
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('no reply in 10 minutes shows "응답이 없습니다"', (t) async {
+      final h = await sent(t);
+      h.clock += PendingReply.timeout;
+      await t.pump(PendingReply.timeout);
+      expect(find.byType(TalkTypingDots), findsNothing);
+      expect(find.textContaining(pendingReplyNone), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
   });
 
   testWidgets('the access badge is always shown and no forbidden word appears anywhere', (t) async {
