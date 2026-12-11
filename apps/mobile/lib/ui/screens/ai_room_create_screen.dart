@@ -23,6 +23,7 @@ import '../../protocol/name_rules.dart';
 import '../../session/ai_room_model.dart';
 import '../../session/room_repository.dart';
 import '../ai_text.dart';
+import '../layout/duo_layout.dart';
 import '../privacy.dart';
 import '../theme.dart';
 import '../widgets/dev_fake_banner.dart';
@@ -187,6 +188,13 @@ class _AiRoomCreateScreenState extends State<AiRoomCreateScreen> {
     final open = widget.onOpenRoom;
     if (open != null) {
       open(context, roomId);
+      return;
+    }
+    // 두 영역이면 만든 방을 둘째 영역에 열고 이 화면은 닫는다.
+    final scope = AppLayoutScope.maybeOf(context);
+    if (scope != null && scope.twoPane) {
+      scope.panes.select(repo, roomId, kind: PaneKind.aiRoom);
+      Navigator.of(context).pop();
       return;
     }
     Navigator.of(context).pushReplacement(

@@ -25,6 +25,7 @@ import 'package:flutter/material.dart';
 
 import '../../session/room_repository.dart';
 import '../screens/ai_room_screen.dart';
+import '../screens/ai_talk_screen.dart';
 import '../screens/room_screen.dart';
 import '../theme.dart';
 import '../widgets/app_rail.dart';
@@ -110,12 +111,28 @@ class RailController extends ChangeNotifier {
   }
 }
 
-/// 둘째 영역에 열린 방. [ai] 면 AI CLI 방 화면, 아니면 SSH·DB 방 화면.
+/// 둘째 영역에 여는 방의 종류.
+enum PaneKind {
+  /// SSH·DB 방([RoomScreen]).
+  room,
+
+  /// 1:1 AI CLI 방([AiRoomScreen]).
+  aiRoom,
+
+  /// AI 채팅방(여러 에이전트, [AiTalkScreen]).
+  talk,
+}
+
+/// 둘째 영역에 열린 방.
 class PaneSelection {
-  const PaneSelection(this.repo, this.roomId, {this.ai = false});
+  const PaneSelection(this.repo, this.roomId, {this.kind = PaneKind.room});
   final RoomRepository repo;
   final String roomId;
-  final bool ai;
+  final PaneKind kind;
+
+  /// 이 저장소의 이 종류·방이 열려 있다(목록 강조용).
+  bool isOf(RoomRepository r, String id, PaneKind k) =>
+      identical(repo, r) && roomId == id && kind == k;
 }
 
 class PaneController extends ChangeNotifier {
@@ -130,11 +147,11 @@ class PaneController extends ChangeNotifier {
 
   PaneSelection? get selected => _selected;
 
-  void select(RoomRepository repo, String roomId, {bool ai = false}) {
+  void select(RoomRepository repo, String roomId, {PaneKind kind = PaneKind.room}) {
     if (_disposed) return;
     final cur = _selected;
-    if (cur != null && identical(cur.repo, repo) && cur.roomId == roomId && cur.ai == ai) return;
-    _selected = PaneSelection(repo, roomId, ai: ai);
+    if (cur != null && cur.isOf(repo, roomId, kind)) return;
+    _selected = PaneSelection(repo, roomId, kind: kind);
     notifyListeners();
   }
 
@@ -363,11 +380,13 @@ class _DetailPane extends StatelessWidget {
         // Hero 컨트롤러는 Navigator 하나만 쓸 수 있다(앱의 Navigator 가 이미 쓴다).
         return HeroControllerScope.none(
           child: Navigator(
-            key: ValueKey('detail-${sel.ai ? 'ai' : 'room'}-${sel.repo.bridgeId}-${sel.roomId}'),
+            key: ValueKey('detail-${sel.kind.name}-${sel.repo.bridgeId}-${sel.roomId}'),
             onGenerateRoute: (_) => MaterialPageRoute<void>(
-              builder: (_) => sel.ai
-                  ? AiRoomScreen(repo: sel.repo, roomId: sel.roomId)
-                  : RoomScreen(repo: sel.repo, roomId: sel.roomId),
+              builder: (_) => switch (sel.kind) {
+                PaneKind.room => RoomScreen(repo: sel.repo, roomId: sel.roomId),
+                PaneKind.aiRoom => AiRoomScreen(repo: sel.repo, roomId: sel.roomId),
+                PaneKind.talk => AiTalkScreen(repo: sel.repo, roomId: sel.roomId),
+              },
             ),
           ),
         );

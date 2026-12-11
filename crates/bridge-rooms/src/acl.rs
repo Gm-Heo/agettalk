@@ -87,6 +87,18 @@ impl RoomAcl {
         &self.room_id
     }
 
+    /// The same grants under another room id. For an AI lane checked against its group's
+    /// grants (SEC-TALK-04: a lane's ACL is its group's): the caller reads the group's ACL at
+    /// sign time and checks the lane's binding with this copy, so the permissions are still
+    /// the group's, read now. Never stored.
+    pub fn for_room(&self, room_id: &str) -> Result<Self, RoomError> {
+        check_id(room_id).map_err(|_| RoomError::Invalid)?;
+        Ok(Self {
+            room_id: room_id.to_owned(),
+            grants: self.grants.clone(),
+        })
+    }
+
     pub fn allows(&self, device_id: &str, perm: RoomPermission) -> bool {
         self.grants
             .get(device_id)
@@ -194,5 +206,22 @@ mod tests {
             RoomAcl::restore("r", saved.iter().map(|(d, p)| (d.as_str(), p.as_slice()))).unwrap();
         assert_eq!(restored, acl);
         assert!(RoomAcl::restore("r", [("dev-a", &[][..])]).is_err());
+    }
+
+    #[test]
+    fn for_room_keeps_the_grants_under_another_id() {
+        let mut group = RoomAcl::for_creator("group-1", "dev-a").unwrap();
+        group.grant("dev-b", RoomPermission::View).unwrap();
+        let lane = group.for_room("lane-1").unwrap();
+        assert_eq!(lane.room_id(), "lane-1");
+        assert_eq!(group.room_id(), "group-1");
+        assert_eq!(
+            lane.grants().collect::<Vec<_>>(),
+            group.grants().collect::<Vec<_>>()
+        );
+        assert!(lane.allows("dev-a", RoomPermission::Exec));
+        assert!(lane.allows("dev-b", RoomPermission::View));
+        assert!(!lane.allows("dev-b", RoomPermission::Exec));
+        assert_eq!(group.for_room("bad id"), Err(RoomError::Invalid));
     }
 }

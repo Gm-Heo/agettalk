@@ -101,8 +101,13 @@ class _RoomListScreenState extends State<RoomListScreen> {
     );
   }
 
-  /// AI 채팅방 하나를 전체 화면으로 연다(1:1 AI 방은 열지 않는다).
+  /// AI 채팅방 하나를 연다: 두 영역이면 둘째 영역에, 아니면 전체 화면으로(1:1 AI 방은 열지 않는다).
   void _openTalk(String roomId) {
+    final scope = AppLayoutScope.maybeOf(context);
+    if (scope != null && scope.twoPane) {
+      scope.panes.select(repo, roomId, kind: PaneKind.talk);
+      return;
+    }
     Navigator.of(context).push(
       MaterialPageRoute<void>(builder: (_) => AiTalkScreen(repo: repo, roomId: roomId)),
     );
@@ -276,7 +281,14 @@ class _RoomListScreenState extends State<RoomListScreen> {
                 ),
               ]
             : const <RailAction>[];
-        return RailRegistration(
+        // 두 영역에서 방이 열려 있으면 뒤로 가기는 목록을 닫지 않고 둘째 영역만 비운다.
+        final paneOpen = (scope?.twoPane ?? false) && scope?.panes.selected != null;
+        return PopScope<Object?>(
+          canPop: !paneOpen,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop && paneOpen) scope?.panes.clear();
+          },
+          child: RailRegistration(
           actions: railActions,
           child: Scaffold(
           appBar: AppBar(
@@ -401,6 +413,8 @@ class _RoomListScreenState extends State<RoomListScreen> {
                     talk: t,
                     onOpen: () => _openTalk(t.roomId),
                     onDelete: online ? () => _deleteTalk(t) : null,
+                    selected:
+                        scope?.panes.selected?.isOf(repo, t.roomId, PaneKind.talk) ?? false,
                   ),
                 for (final (i, r) in rooms.indexed)
                   Appear(
@@ -412,13 +426,13 @@ class _RoomListScreenState extends State<RoomListScreen> {
                       now: repo.monotonicNow(),
                       onOpen: () => _open(r),
                       onDelete: online ? () => _delete(r) : null,
-                      selected: scope?.panes.selected?.ai != true &&
-                          scope?.panes.selected?.roomId == r.roomId &&
-                          identical(scope?.panes.selected?.repo, repo),
+                      selected:
+                          scope?.panes.selected?.isOf(repo, r.roomId, PaneKind.room) ?? false,
                     ),
                   ),
               ],
             ],
+          ),
           ),
           ),
         );
@@ -737,11 +751,19 @@ class _NoChatsRow extends StatelessWidget {
 
 /// AI 채팅방 한 줄(요즘 채팅 앱처럼): 참가자 아이콘, 방 이름, 마지막 글 미리보기, 시각, 메뉴(삭제).
 class _AiTalkTile extends StatelessWidget {
-  const _AiTalkTile({required this.talk, required this.onOpen, required this.onDelete});
+  const _AiTalkTile({
+    required this.talk,
+    required this.onOpen,
+    required this.onDelete,
+    this.selected = false,
+  });
 
   final AiTalkController talk;
   final VoidCallback onOpen;
   final VoidCallback? onDelete;
+
+  /// 두 영역에서 이 방이 둘째 영역에 열려 있다.
+  final bool selected;
 
   @override
   Widget build(BuildContext context) {
@@ -755,7 +777,10 @@ class _AiTalkTile extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: Space.x2, vertical: 2),
         child: Material(
-          type: MaterialType.transparency,
+          // 둘째 영역에 열려 있으면 방 줄처럼 강조한다.
+          type: selected ? MaterialType.canvas : MaterialType.transparency,
+          color: selected ? p.surface : null,
+          borderRadius: selected ? BorderRadius.circular(Radii.card) : null,
           child: InkWell(
             key: ValueKey('ai-talk-tile-$id'),
             borderRadius: BorderRadius.circular(Radii.card),

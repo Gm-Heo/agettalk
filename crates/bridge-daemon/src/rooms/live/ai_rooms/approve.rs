@@ -584,8 +584,18 @@ impl AiLive {
             };
             approved_fp = key.as_ref().map(|k| k.key.fingerprint());
             // A lane's ACL is its group's, read now (SEC-TALK-04).
-            let Some(acl) = st.ai_acl(h.room_id()).cloned() else {
+            let Some(group_acl) = st.ai_acl(h.room_id()) else {
                 return refuse(RoomError::PermDenied.code());
+            };
+            // The binding names the lane; the group's grants are checked under the lane's id
+            // (the challenge book requires the ACL's room id to be the binding's).
+            let acl = if group_acl.room_id() == h.room_id() {
+                group_acl.clone()
+            } else {
+                match group_acl.for_room(h.room_id()) {
+                    Ok(a) => a,
+                    Err(e) => return refuse(e.code()),
+                }
             };
             st.challenges.verify_and_consume(
                 &a.challenge_id,
