@@ -872,6 +872,19 @@ void main() {
       );
     });
 
+    test('a room without a terminal (pty 0x0 after a restart) is listed', () {
+      final r = RoomListResult.fromPayload({
+        'rooms': [
+          {
+            ...state(phase: 'interrupted'),
+            'sessionId': null,
+            'pty': {'rows': 0, 'cols': 0},
+          },
+        ],
+      });
+      expect((r.aiRooms.single.ptyRows, r.aiRooms.single.ptyCols), (0, 0));
+    });
+
     test('hello: historyEpoch and ai.v1', () {
       final h = HelloPayload.fromPayload({
         'deviceId': '6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b',

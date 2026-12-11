@@ -322,6 +322,54 @@ void main() {
       );
     });
 
+    // 실기기 2026-12-11: Bridge 재시작 뒤 sync.snapshot 앞의 lane `room.state`(비영속)가 터미널 없는
+    // `pty:{0,0}` 이라 거부되어 연결이 매번 `protocol` 로 끊겼다. 아래는 Bridge 가 보낸 모양 그대로다.
+    test('a lane without a terminal (pty 0x0, not persisted) keeps the link', () {
+      final frame = jsonEncode({
+        'protocolVersion': 1,
+        'eventId': '40a6b5cc-0176-4c18-b111-2c557573f4ca',
+        'type': 'room.state',
+        'roomId': laneClaude,
+        'sequence': null,
+        'timestamp': '2026-12-11T02:13:04.0432765Z',
+        'payload': {
+          'access': 'workdir',
+          'agentId': agentClaude,
+          'emergency': false,
+          'generation': 1,
+          'groupId': talkGroup,
+          'historyUnavailable': false,
+          'inputLocked': true,
+          'kind': 'ai',
+          'lease': {'mine': false},
+          'name': 'lane',
+          'phase': 'interrupted',
+          'profileId': agentClaude,
+          'profileName': 'Agent claude',
+          'project': 'chat-aaaaaaaaaa',
+          'pty': {'cols': 0, 'rows': 0},
+          'roomId': laneClaude,
+          'sessionId': null,
+          'shell': false,
+          'v': 1,
+        },
+      });
+      final ev = IncomingEvent.parseForSession(frame);
+      expect(ev, isA<TalkServerEvent>());
+      final s = ((ev as TalkServerEvent).payload as TalkLaneEvent).inner as AiRoomState;
+      expect((s.phase, s.ptyRows, s.ptyCols), (AiPhase.interrupted, 0, 0));
+      // 범위 밖은 여전히 거부한다.
+      for (final bad in [
+        {'rows': -1, 'cols': 0},
+        {'rows': 0, 'cols': 1001},
+      ]) {
+        expect(
+          () => talk('room.state', {...laneState(phase: 'interrupted'), 'pty': bad}),
+          throwsProto(invalid),
+        );
+      }
+    });
+
     test('lane room.state and interaction.detected decode as §11 payloads', () {
       expect((talk('room.state', laneState()) as TalkLaneEvent).inner, isA<AiRoomState>());
       expect(
