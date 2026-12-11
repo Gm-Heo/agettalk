@@ -16,6 +16,7 @@
 //! The glue (commands, fan-out, events) is `live::ai_rooms::group`.
 
 pub(crate) mod exchange;
+pub(crate) mod image;
 pub(crate) mod order;
 pub(crate) mod relay;
 pub(crate) mod state;
@@ -43,6 +44,9 @@ pub(crate) const MAX_RUNNING_LANES: usize = 8;
 pub(crate) const MAX_EXCERPT_BYTES: usize = 200;
 /// `agent.icon` requests per device and minute.
 pub(crate) const ICONS_PER_MINUTE: usize = 30;
+/// `image.get` requests (one part each) per device and minute: a few full 5 MiB images
+/// (36 parts each) and many thumbnails.
+pub(crate) const IMAGE_PARTS_PER_MINUTE: usize = 240;
 /// Longest `participant.limited{until}` from now.
 pub(crate) const MAX_LIMITED_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
 /// A same-folder holder that has not gone idle lets the next one go after this.
@@ -354,6 +358,16 @@ pub(crate) struct AgentIcon {
     pub(crate) icon_id: String,
 }
 
+/// `image.get{roomId, imageId, part?}` (PROTOCOL §12.2): one part of an image an agent posted.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct ImageGet {
+    pub(crate) room_id: String,
+    pub(crate) image_id: String,
+    #[serde(default)]
+    pub(crate) part: u32,
+}
+
 /// A project name as the phone may send it (`ProjectName`), or none.
 pub(crate) fn project_ok(p: Option<&str>) -> bool {
     p.is_none_or(|p| bridge_rooms::talk::ProjectName::new(p).is_some())
@@ -572,6 +586,11 @@ pub(crate) struct IconLimit {
 
 impl IconLimit {
     pub(crate) fn allow(&mut self, device: &str, now: Instant) -> bool {
+        self.allow_up_to(device, now, ICONS_PER_MINUTE)
+    }
+
+    /// The same window with another limit (`image.get`: [`IMAGE_PARTS_PER_MINUTE`]).
+    pub(crate) fn allow_up_to(&mut self, device: &str, now: Instant, max: usize) -> bool {
         let q = self.seen.entry(device.to_owned()).or_default();
         while q
             .front()
@@ -579,7 +598,7 @@ impl IconLimit {
         {
             q.pop_front();
         }
-        if q.len() >= ICONS_PER_MINUTE {
+        if q.len() >= max {
             return false;
         }
         q.push_back(now);

@@ -29,6 +29,10 @@ use super::{McpAuditEvent, McpState};
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 /// Bytes of `say_to.text` at most (PROTOCOL §13.4, design `ai-talk-group.md` §6.2).
 pub const MAX_SAY_BYTES: usize = 4 * 1024;
+/// Bytes of `send_image.path` at most (design `ai-talk-group.md` §6.3).
+pub const MAX_IMAGE_PATH_BYTES: usize = 1024;
+/// Bytes of `send_image.caption` at most.
+pub const MAX_CAPTION_BYTES: usize = 500;
 /// `get_messages.limit` at most.
 pub const MAX_MESSAGES_LIMIT: u32 = 50;
 /// Agent handles, project names, task ids.
@@ -98,10 +102,13 @@ pub enum Tool {
     /// Agent-to-agent talk in a group conversation (design `ai-talk-group.md` §6.2): never an
     /// orchestrator task (`ask_agent` is one).
     SayTo,
+    /// Post an image file of the caller's room folder to the room (design `ai-talk-group.md`
+    /// §6.3, SEC-TALK-18). The only tool with a path: confined to that folder, images only.
+    SendImage,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 13] = [
+    pub const ALL: [Tool; 14] = [
         Tool::ListAgents,
         Tool::ListProjects,
         Tool::SendMessage,
@@ -115,6 +122,7 @@ impl Tool {
         Tool::RequestApproval,
         Tool::GetApprovalResult,
         Tool::SayTo,
+        Tool::SendImage,
     ];
 
     pub fn name(self) -> &'static str {
@@ -132,6 +140,7 @@ impl Tool {
             Tool::RequestApproval => "request_approval",
             Tool::GetApprovalResult => "get_approval_result",
             Tool::SayTo => "say_to",
+            Tool::SendImage => "send_image",
         }
     }
 
@@ -145,7 +154,7 @@ impl Tool {
         match self {
             Tool::ListAgents | Tool::ListProjects | Tool::GetMessages => &[MCP_SERVER, MCP_READ],
             // `say_to` posts the ask to the group too: the same switches as a post.
-            Tool::SendMessage | Tool::SayTo => &[MCP_SERVER, MCP_POST],
+            Tool::SendMessage | Tool::SayTo | Tool::SendImage => &[MCP_SERVER, MCP_POST],
             Tool::DelegateTask
             | Tool::AskAgent
             | Tool::RequestReview
@@ -165,7 +174,8 @@ impl Tool {
             | Tool::RequestReview
             | Tool::ScheduleTask
             | Tool::RequestApproval
-            | Tool::SayTo => true,
+            | Tool::SayTo
+            | Tool::SendImage => true,
             Tool::ListAgents
             | Tool::ListProjects
             | Tool::GetMessages
@@ -226,6 +236,14 @@ impl Tool {
                  {accepted, remaining}; the other agent's answer comes to you later as a new \
                  turn. Shown to the owner in the chat. At most 10 per owner message, one open \
                  at a time. It grants no permission: each agent's own CLI approvals still apply."
+            }
+            Tool::SendImage => {
+                "Show the owner an image you made (a chart, a picture, a screenshot): save it \
+                 in your room folder (your working folder) first, then give its path (relative \
+                 to the folder). PNG, JPEG, GIF or WebP, at most 5 MiB and 8192 pixels a side; \
+                 caption at most 500 bytes. Only during your turn of the owner's current \
+                 message, at most 10 per message. Other agents see only the caption. Returns \
+                 {accepted, imageId}."
             }
         }
     }
@@ -360,6 +378,15 @@ impl Tool {
                     "text": {"type":"string","minLength":1,"maxLength":MAX_SAY_BYTES,"description":"What to ask or say"}
                 },
                 "required":["to","text"],
+                "additionalProperties":false
+            }),
+            Tool::SendImage => json!({
+                "type":"object",
+                "properties":{
+                    "path": {"type":"string","minLength":1,"maxLength":MAX_IMAGE_PATH_BYTES,"description":"The image file in your room folder, relative to it (e.g. out/chart.png)"},
+                    "caption": {"type":"string","minLength":1,"maxLength":MAX_CAPTION_BYTES,"description":"A short caption shown under the image"}
+                },
+                "required":["path"],
                 "additionalProperties":false
             }),
         }
@@ -550,6 +577,15 @@ impl SayToArgs {
     }
 }
 
+/// `send_image{path, caption?}`: a file of the caller's room folder (the folder comes from the
+/// binding only; the path is checked and read by `bridge_os::chat_root::read_room_file`).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SendImageArgs {
+    pub path: String,
+    pub caption: Option<String>,
+}
+
 /// Size and shape checks the struct types can't express.
 trait Validate {
     fn valid(&self) -> bool;
@@ -730,6 +766,17 @@ impl Validate for ApprovalResultArgs {
     }
 }
 
+impl Validate for SendImageArgs {
+    fn valid(&self) -> bool {
+        !self.path.trim().is_empty()
+            && self.path.len() <= MAX_IMAGE_PATH_BYTES
+            && !self.path.chars().any(char::is_control)
+            && self.caption.as_deref().is_none_or(|c| {
+                text_ok(c, MAX_CAPTION_BYTES) && !c.trim().is_empty()
+            })
+    }
+}
+
 impl Validate for SayToArgs {
     fn valid(&self) -> bool {
         name_ok(&self.to, MAX_NAME_BYTES + 1)
@@ -813,6 +860,7 @@ pub trait ToolBackend: Send + Sync {
     fn get_approval_result(&self, caller: Arc<Binding>, args: ApprovalResultArgs)
     -> ToolFuture<'_>;
     fn say_to(&self, caller: Arc<Binding>, args: SayToArgs) -> ToolFuture<'_>;
+    fn send_image(&self, caller: Arc<Binding>, args: SendImageArgs) -> ToolFuture<'_>;
 }
 
 /// Every tool answers `isError:true`, `feature.disabled`.
@@ -861,6 +909,9 @@ impl ToolBackend for DisabledBackend {
         disabled()
     }
     fn say_to(&self, _: Arc<Binding>, _: SayToArgs) -> ToolFuture<'_> {
+        disabled()
+    }
+    fn send_image(&self, _: Arc<Binding>, _: SendImageArgs) -> ToolFuture<'_> {
         disabled()
     }
 }
@@ -951,6 +1002,7 @@ async fn run(
         Tool::RequestApproval => b.request_approval(c, args(v)?).await,
         Tool::GetApprovalResult => b.get_approval_result(c, args(v)?).await,
         Tool::SayTo => b.say_to(c, args(v)?).await,
+        Tool::SendImage => b.send_image(c, args(v)?).await,
     })
 }
 
@@ -991,6 +1043,11 @@ mod tests {
                     "path",
                     "cwd",
                 ] {
+                    // `send_image` alone names a file: of its own room folder, images only
+                    // (SEC-TALK-18).
+                    if id == "path" && t == Tool::SendImage {
+                        continue;
+                    }
                     assert!(!props.contains_key(id), "{n}: {id}");
                 }
             }
@@ -1013,9 +1070,34 @@ mod tests {
                 "request_review",
                 "schedule_task",
                 "request_approval",
-                "say_to"
+                "say_to",
+                "send_image"
             ]
         );
+    }
+
+    /// `send_image`: posts (the `mcp_post` switch), mutating (refused under the emergency lock
+    /// and never on a static token), a path and an optional short caption, no identity field.
+    #[test]
+    fn send_image_contract() {
+        let t = Tool::SendImage;
+        assert_eq!(t.features(), Tool::SendMessage.features());
+        assert!(t.mutating() && !t.run_only());
+        let s = |v: Value| args::<SendImageArgs>(v).is_ok();
+        assert!(s(json!({"path":"out/chart.png"})));
+        assert!(s(json!({"path":"chart.png","caption":"매출 추이"})));
+        assert!(s(json!({"path":"a.png","caption":"x".repeat(MAX_CAPTION_BYTES)})));
+        assert!(!s(json!({"path":"a.png","caption":"x".repeat(MAX_CAPTION_BYTES + 1)})));
+        assert!(!s(json!({"path":"a.png","caption":"  "})));
+        assert!(!s(json!({"path":" "})));
+        assert!(!s(json!({"path":"a\u{0}.png"})));
+        assert!(!s(json!({"path":"x".repeat(MAX_IMAGE_PATH_BYTES + 1)})));
+        assert!(!s(json!({"caption":"hi"})));
+        for id in ["agentId", "from", "roomId", "cwd", "data", "mime"] {
+            let mut v = json!({"path":"a.png"});
+            v[id] = json!("x");
+            assert!(!s(v), "{id}");
+        }
     }
 
     /// `say_to`: posts (the `mcp_post` switch), mutating (refused under the emergency lock and

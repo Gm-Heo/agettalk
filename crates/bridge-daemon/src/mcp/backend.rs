@@ -45,7 +45,7 @@ use super::auth::{Binding, TokenRegistry};
 use super::tools::{
     ApprovalResultArgs, AskAgentArgs, DelegateTaskArgs, FeatureGate, GetMessagesArgs, SayToArgs,
     MAX_MESSAGES_LIMIT, NoArgs, RequestApprovalArgs, RequestReviewArgs, ScheduleTaskArgs,
-    SendMessageArgs, TaskIdArgs, Tool, ToolBackend, ToolFuture, ToolOutcome,
+    SendImageArgs, SendMessageArgs, TaskIdArgs, Tool, ToolBackend, ToolFuture, ToolOutcome,
 };
 use crate::orch::{Caller, OrchError, Orchestrator, Origin, RunIdentity, TaskRecord, TaskSpec};
 use crate::pairing_http::LockProbe;
@@ -89,6 +89,9 @@ pub struct GroupMessage {
     pub redacted: bool,
     /// An agent's ask (`message.agent` from `say_to`): the asked agent's handle.
     pub to: Option<String>,
+    /// An agent's image post (`message.image` from `send_image`): its id (`text` is its
+    /// caption). The image itself is never in a page.
+    pub image_id: Option<String>,
 }
 
 /// A `say_to` the group took (design `ai-talk-group.md` §6.2).
@@ -164,6 +167,25 @@ pub trait GroupPort: Send + Sync {
     ) -> PortFuture<'a, Result<SayAck, &'static str>> {
         Box::pin(std::future::ready(Err("feature.disabled")))
     }
+    /// `send_image`: the image file `path` of the caller's room folder, posted to the room as
+    /// the caller's `message.image` (design `ai-talk-group.md` §6.3, SEC-TALK-18): read only
+    /// inside the folder, an image type by its bytes, its size and dimensions in bounds, in the
+    /// caller's own turn of the owner's current (not secret, not command) message, within the
+    /// per-message count. Stored sealed before its event. Default: `feature.disabled`.
+    fn send_image<'a>(
+        &'a self,
+        _caller: &'a Binding,
+        _path: &'a str,
+        _caption: Option<&'a str>,
+    ) -> PortFuture<'a, Result<ImageAck, &'static str>> {
+        Box::pin(std::future::ready(Err("feature.disabled")))
+    }
+}
+
+/// An image the group took (`send_image`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageAck {
+    pub image_id: String,
 }
 
 /// A confirm card the group made (`request_approval`).
@@ -257,6 +279,8 @@ pub enum RateClass {
     Draft,
     /// `request_approval`.
     Confirm,
+    /// `send_image`.
+    Image,
 }
 
 impl RateClass {
@@ -267,6 +291,7 @@ impl RateClass {
             RateClass::Delegate => 12,
             RateClass::Draft => 3,
             RateClass::Confirm => 3,
+            RateClass::Image => 6,
         }
     }
 
@@ -282,6 +307,7 @@ impl RateClass {
             Tool::DelegateTask | Tool::AskAgent | Tool::RequestReview => RateClass::Delegate,
             Tool::ScheduleTask => RateClass::Draft,
             Tool::RequestApproval => RateClass::Confirm,
+            Tool::SendImage => RateClass::Image,
         }
     }
 }
@@ -417,6 +443,21 @@ fn text_of(code: &str) -> &'static str {
         "talk.denied" => "refused: this token is not a lane of this room",
         "talk.limited" => "refused: the owner has limited you for now; you cannot ask others",
         "room.busy" => "refused: the room is busy; try again later",
+        "image.no_conversation" => {
+            "refused: you can post an image only while answering the owner's current message"
+        }
+        "image.limit" => "refused: the image limit for this owner message was reached",
+        "image.stopped" => "refused: the owner stopped the agents' talk for this message",
+        "image.path" => {
+            "refused: the path must name a file inside your room folder (no links or hard \
+             links, no ..)"
+        }
+        "image.unreadable" => "refused: the file cannot be read",
+        "image.type" => "refused: not a PNG, JPEG, GIF or WebP image",
+        "image.too_large" => "refused: the image is larger than 5 MiB",
+        "image.dimensions" => "refused: the image is larger than 8192 pixels a side",
+        "image.denied" => "refused: this token is not a lane of this room",
+        "image.limited" => "refused: the owner has limited you for now",
         "delegation.instruction_too_large" => {
             "refused: a delegated instruction must fit the owner's approval card \
              (at most 2048 bytes); shorten it"
@@ -750,6 +791,10 @@ impl Inner {
             if let Some(to) = m.to {
                 e["to"] = json!(to);
             }
+            // An image post: its id and caption only (`text`), never the image.
+            if let Some(id) = m.image_id {
+                e["imageId"] = json!(id);
+            }
             out.push(e);
         }
         answer(json!({ "messages": out, "more": page.more || cut }))
@@ -935,6 +980,30 @@ impl Inner {
         }
     }
 
+    /// `send_image` (design `ai-talk-group.md` §6.3, SEC-TALK-18): the switches, the lock and
+    /// the per-run rate first, a caption with a live token or completion code never (it is
+    /// posted and relayed), then the group reads, checks, stores and posts it.
+    async fn do_send_image(&self, caller: Arc<Binding>, a: SendImageArgs) -> ToolOutcome {
+        if let Some(r) = self.admit(Tool::SendImage, &caller) {
+            return r;
+        }
+        if a.caption.as_deref().is_some_and(|c| self.holds_secret(c)) {
+            tracing::info!(tool = "send_image", "mcp tool refused: secret in text");
+            return refuse("message.contains_secret");
+        }
+        match self
+            .group
+            .send_image(&caller, &a.path, a.caption.as_deref())
+            .await
+        {
+            Ok(ack) => answer(json!({"accepted": true, "imageId": ack.image_id})),
+            Err(code) => {
+                tracing::info!(tool = "send_image", code, "mcp tool refused");
+                refuse(code)
+            }
+        }
+    }
+
     fn do_list_agents(&self, caller: &Binding) -> ToolOutcome {
         if let Some(r) = self.admit(Tool::ListAgents, caller) {
             return r;
@@ -1018,6 +1087,10 @@ impl ToolBackend for OrchToolBackend {
     fn say_to(&self, caller: Arc<Binding>, args: SayToArgs) -> ToolFuture<'_> {
         let i = self.inner.clone();
         detached(async move { i.do_say_to(caller, args).await })
+    }
+    fn send_image(&self, caller: Arc<Binding>, args: SendImageArgs) -> ToolFuture<'_> {
+        let i = self.inner.clone();
+        detached(async move { i.do_send_image(caller, args).await })
     }
 }
 

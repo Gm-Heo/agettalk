@@ -5,7 +5,8 @@
 use std::collections::HashSet;
 
 use bridge_storage::history::{
-    History, HistoryCheckpoint, HistoryError, HistoryEvent, NewEvent, Page, RangeFrame,
+    History, HistoryCheckpoint, HistoryError, HistoryEvent, ImagePart, NewEvent, NewImage, Page,
+    RangeFrame,
 };
 
 use super::BoxFut;
@@ -66,6 +67,26 @@ pub(crate) trait EventLog: Send + Sync {
         _rooms: Vec<String>,
         _limit: usize,
     ) -> BoxFut<Result<Vec<HistoryEvent>, HistoryError>> {
+        Box::pin(async { Err(stopped()) })
+    }
+    /// Store an image an agent posted ([`History::put_image`]): sealed, before its event.
+    /// Default: unavailable (fail closed).
+    fn put_image(&self, _image: NewImage) -> BoxFut<Result<u64, HistoryError>> {
+        Box::pin(async { Err(stopped()) })
+    }
+    /// Delete a stored image of `room` whose event was never sent ([`History::delete_image`]).
+    /// Default: unavailable.
+    fn delete_image(&self, _room: String, _image_id: String) -> BoxFut<Result<bool, HistoryError>> {
+        Box::pin(async { Err(stopped()) })
+    }
+    /// One part of a stored image of `room` ([`History::image_part`]); `None`: no such image
+    /// in that room. Default: unavailable.
+    fn image_part(
+        &self,
+        _room: String,
+        _image_id: String,
+        _part: u32,
+    ) -> BoxFut<Result<Option<ImagePart>, HistoryError>> {
         Box::pin(async { Err(stopped()) })
     }
 }
@@ -163,6 +184,26 @@ impl EventLog for History {
             h.recent_rooms(&refs, limit).await
         })
     }
+
+    fn put_image(&self, image: NewImage) -> BoxFut<Result<u64, HistoryError>> {
+        let h = self.clone();
+        Box::pin(async move { h.put_image(image).await })
+    }
+
+    fn delete_image(&self, room: String, image_id: String) -> BoxFut<Result<bool, HistoryError>> {
+        let h = self.clone();
+        Box::pin(async move { h.delete_image(&room, &image_id).await })
+    }
+
+    fn image_part(
+        &self,
+        room: String,
+        image_id: String,
+        part: u32,
+    ) -> BoxFut<Result<Option<ImagePart>, HistoryError>> {
+        let h = self.clone();
+        Box::pin(async move { h.image_part(&room, &image_id, part).await })
+    }
 }
 
 /// `history.db` could not be opened: every append fails (the rooms' input locks, fail closed,
@@ -235,8 +276,8 @@ pub(crate) mod mem {
     use std::sync::{Arc, Mutex};
 
     use bridge_storage::history::{
-        HistoryCheckpoint, HistoryEpoch, HistoryError, HistoryEvent, MAX_FRAME_BYTES, NewEvent,
-        Page, RangeFrame, is_persistent_kind,
+        HistoryCheckpoint, HistoryEpoch, HistoryError, HistoryEvent, IMAGE_PART_BYTES, ImagePart,
+        MAX_FRAME_BYTES, NewEvent, NewImage, Page, RangeFrame, is_persistent_kind,
     };
     use tokio::sync::Notify;
 
@@ -245,6 +286,8 @@ pub(crate) mod mem {
     #[derive(Default)]
     pub(crate) struct State {
         pub events: Vec<HistoryEvent>,
+        /// Stored images by id (`put_image`); a room's clear drops its own.
+        pub images: BTreeMap<String, NewImage>,
         pub last: u64,
         pub oldest: u64,
         pub floors: BTreeMap<String, u64>,
@@ -548,6 +591,7 @@ pub(crate) mod mem {
                 }
                 let mut s = me.state.lock().unwrap();
                 s.events.retain(|e| e.room_id != room);
+                s.images.retain(|_, i| i.room_id != room);
                 let first = s.last + 1;
                 s.floors.insert(room, first);
                 Ok(first)
@@ -570,6 +614,7 @@ pub(crate) mod mem {
                 }
                 let mut s = me.state.lock().unwrap();
                 s.events.retain(|e| e.room_id != room);
+                s.images.retain(|_, i| i.room_id != room);
                 let first = s.last + 1;
                 s.floors.insert(room, first);
                 for e in events {
@@ -670,6 +715,65 @@ pub(crate) mod mem {
                 }
                 out.reverse();
                 Ok(out)
+            })
+        }
+
+        /// As the real one: refused while appends fail, else kept (no limits here).
+        fn put_image(&self, image: NewImage) -> BoxFut<Result<u64, HistoryError>> {
+            let me = self.clone();
+            Box::pin(async move {
+                if me.fail.load(Ordering::SeqCst) {
+                    return Err(HistoryError::NotSaved("injected".into()));
+                }
+                let mut s = me.state.lock().unwrap();
+                if s.images.contains_key(&image.image_id) {
+                    return Err(HistoryError::Refused("the image id is taken"));
+                }
+                s.images.insert(image.image_id.clone(), image);
+                Ok(0)
+            })
+        }
+
+        /// As the real one: only an image of that room goes.
+        fn delete_image(
+            &self,
+            room: String,
+            image_id: String,
+        ) -> BoxFut<Result<bool, HistoryError>> {
+            let me = self.clone();
+            Box::pin(async move {
+                let mut s = me.state.lock().unwrap();
+                if s.images.get(&image_id).is_some_and(|i| i.room_id == room) {
+                    s.images.remove(&image_id);
+                    return Ok(true);
+                }
+                Ok(false)
+            })
+        }
+
+        fn image_part(
+            &self,
+            room: String,
+            image_id: String,
+            part: u32,
+        ) -> BoxFut<Result<Option<ImagePart>, HistoryError>> {
+            let me = self.clone();
+            Box::pin(async move {
+                let s = me.state.lock().unwrap();
+                let Some(i) = s.images.get(&image_id).filter(|i| i.room_id == room) else {
+                    return Ok(None);
+                };
+                let parts = i.bytes.len().div_ceil(IMAGE_PART_BYTES) as u32;
+                let Some(data) = i.bytes.chunks(IMAGE_PART_BYTES).nth(part as usize) else {
+                    return Err(HistoryError::Refused("no such part"));
+                };
+                Ok(Some(ImagePart {
+                    mime: i.mime.clone(),
+                    bytes: i.bytes.len() as u64,
+                    parts,
+                    part,
+                    data: data.to_vec(),
+                }))
             })
         }
     }

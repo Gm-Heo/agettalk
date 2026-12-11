@@ -404,11 +404,11 @@ async fn a_newer_file_and_a_folder_in_its_place_are_left_alone() {
     let d = Dir::new();
     let (h, _) = d.open(None).await;
     h.close().await.unwrap();
-    d.raw(|c| c.pragma_update(None, "user_version", 2).unwrap());
+    d.raw(|c| c.pragma_update(None, "user_version", VERSION + 1).unwrap());
     let before = fs::read(d.file()).unwrap();
     let e = History::open_with(d.opts(None)).await.unwrap_err();
     assert!(
-        matches!(e, HistoryOpenError::Newer { found: 2, .. }),
+        matches!(e, HistoryOpenError::Newer { found, .. } if found == VERSION + 1),
         "{e:?}"
     );
     assert_eq!(fs::read(d.file()).unwrap(), before);

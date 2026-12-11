@@ -147,6 +147,9 @@ extension AiTalkOrch on AiTalkController {
       case TalkAgentMessage():
         if (!supportsOrch) return;
         _onAgentMessage(p, seq, at, historical);
+      // 이미지 결과(설계 §6.3): MCP 스위치로 켜지며 작업 capability 와 따로다.
+      case TalkAgentImage():
+        _onAgentImage(p, seq, at, historical);
       case TalkScheduleCard():
         if (!supportsSched) return;
         _onScheduleCard(p, crid, seq, at, historical);
@@ -350,6 +353,32 @@ extension AiTalkOrch on AiTalkController {
     m
       ..scheduled = _scheduledTasks[taskId] ?? const TalkScheduleTag()
       ..taskId ??= taskId;
+  }
+
+  /// `message.image`: 에이전트 말풍선 하나(썸네일 + 캡션). 바이트는 화면이 볼 때 받는다.
+  void _onAgentImage(TalkAgentImage m, int? seq, DateTime at, bool historical) {
+    if (_locked) return;
+    for (final i in _items) {
+      if (i is TalkMessage && i.image?.imageId == m.imageId) return;
+    }
+    _noteLane(m.laneId, m.agentId);
+    _insert(
+      TalkMessage.agent(
+          agentId: m.agentId,
+          laneId: m.laneId,
+          output: AiOutputItem(
+            messageId: m.imageId,
+            generation: 0,
+            text: m.caption ?? '',
+            isFinal: true,
+          ),
+        )
+        ..viaMcp = true
+        ..image = m
+        ..seq = seq
+        ..at = at,
+      older: historical,
+    );
   }
 
   void _onAgentMessage(TalkAgentMessage m, int? seq, DateTime at, bool historical) {

@@ -316,20 +316,38 @@ impl AiLive {
         if !self.lane_can_say(lane) {
             return None;
         }
-        let remaining = {
+        let (remaining, stopped, images) = {
             let st = self.group.st();
             let x = st.exchanges.get(&v.group_id)?;
-            if x.gmid != gmid || x.stopped {
+            if x.gmid != gmid {
                 return None;
             }
-            x.remaining()
+            (x.remaining(), x.stopped, x.images_open())
         };
-        let others: Vec<(String, String)> = self
-            .askable(v, agent)
-            .into_iter()
-            .map(|(_, name, handle)| (name, handle))
-            .collect();
-        exchange::hint(&others, remaining)
+        // No image hint once the owner stopped the talk (`images_open`) or for an agent the
+        // owner limited (its `send_image` is refused, `image.limited`).
+        let images = images
+            && !self
+                .member(&v.group_id, agent)
+                .is_some_and(|m| manual_limited(&m, now_secs()));
+        let say = if stopped {
+            None
+        } else {
+            let others: Vec<(String, String)> = self
+                .askable(v, agent)
+                .into_iter()
+                .map(|(_, name, handle)| (name, handle))
+                .collect();
+            exchange::hint(&others, remaining)
+        };
+        // `send_image` (design §6.3) has the same switches: one line more, merged.
+        let image = images.then_some(exchange::IMAGE_HINT);
+        match (say, image) {
+            (Some(s), Some(i)) => Some(format!("{s}\n{i}")),
+            (Some(s), None) => Some(s),
+            (None, Some(i)) => Some(i.to_owned()),
+            (None, None) => None,
+        }
     }
 
     /// MCP `say_to` of `caller` (a lane of the chat room `gid`, checked by the port) to the

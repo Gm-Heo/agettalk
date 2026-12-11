@@ -309,6 +309,78 @@ class TalkAgentMessage extends TalkOrchPayload {
   String toString() => 'TalkAgentMessage($messageId)';
 }
 
+/// 에이전트가 올리는 이미지의 형식(§12.3 `message.image`, 설계 §6.3). Bridge 가 바이트로 판정한 것.
+const Set<String> talkImageMimes = {'image/png', 'image/jpeg', 'image/gif', 'image/webp'};
+
+/// `message.image` (§12.3, 영속): 에이전트가 MCP `send_image` 로 **스스로 올린** 이미지 한 장.
+/// **바이트는 없다**(화면이 필요할 때 `image.get` 으로 받는다). 원격 URL 도 없다. 캡션은 데이터.
+class TalkAgentImage extends TalkOrchPayload {
+  const TalkAgentImage({
+    required this.roomId,
+    required this.agentId,
+    required this.laneId,
+    required this.imageId,
+    required this.mime,
+    required this.width,
+    required this.height,
+    required this.bytes,
+    required this.groupMessageId,
+    this.caption,
+  });
+
+  @override
+  final String roomId;
+  final String agentId;
+
+  /// 내부용(보이지 않음).
+  final String laneId;
+  final String imageId;
+  final String mime;
+  final int width;
+  final int height;
+
+  /// 원본 크기(바이트).
+  final int bytes;
+  final String groupMessageId;
+  final String? caption;
+
+  static TalkAgentImage fromPayload(Map<String, Object?> p) {
+    final r = _reader(p, 'message.image', const {
+      'roomId',
+      'agentId',
+      'laneId',
+      'imageId',
+      'mime',
+      'width',
+      'height',
+      'bytes',
+      'caption',
+      'groupMessageId',
+    });
+    final width = r.integer('width', min: 1, max: TalkLimits.maxImageSide);
+    final height = r.integer('height', min: 1, max: TalkLimits.maxImageSide);
+    // 한 변만이 아니라 합도 막는다: 8192×8192 를 디코드하면 RGBA 256 MiB.
+    if (width * height > TalkLimits.maxImagePixels) {
+      throw const ProtocolException.invalid('message.image: pixels');
+    }
+    return TalkAgentImage(
+      roomId: r.protocolId('roomId'),
+      agentId: r.protocolId('agentId'),
+      laneId: r.protocolId('laneId'),
+      imageId: r.protocolId('imageId'),
+      mime: r.oneOf('mime', talkImageMimes),
+      width: width,
+      height: height,
+      bytes: r.integer('bytes', min: 1, max: TalkLimits.maxImageBytes),
+      caption: r.optionalString('caption', maxBytes: TalkLimits.maxImageCaptionBytes),
+      groupMessageId: r.protocolId('groupMessageId'),
+    );
+  }
+
+  @override
+  String toString() => 'TalkAgentImage($imageId, $mime, $bytes B)';
+}
+
 /// `approval.resolved` 의 작업 형식(`optionId` 없음): `delegation.approve` 서명이 받아들여졌다.
 /// 작업 자체의 변화는 뒤따르는 `task.state` 로 온다.
 class TalkOrchApprovalConsumed extends TalkOrchPayload {
@@ -1050,6 +1122,7 @@ class TalkConfirmCardUpdate extends TalkOrchPayload {
 const Set<String> talkOrchPersistedTypes = {
   MessageTypes.taskState,
   MessageTypes.messageAgent,
+  MessageTypes.messageImage,
   MessageTypes.scheduleCard,
   MessageTypes.scheduleCardUpdate,
   MessageTypes.scheduleState,
@@ -1063,6 +1136,7 @@ const Set<String> talkOrchPersistedTypes = {
 TalkOrchPayload? decodeOrchFrame(String type, Map<String, Object?> p) => switch (type) {
   MessageTypes.taskState => TalkTaskState.fromPayload(p),
   MessageTypes.messageAgent => TalkAgentMessage.fromPayload(p),
+  MessageTypes.messageImage => TalkAgentImage.fromPayload(p),
   MessageTypes.scheduleCard => TalkScheduleCard.fromPayload(p),
   MessageTypes.scheduleCardUpdate => TalkScheduleCardUpdate.fromPayload(p),
   MessageTypes.scheduleState => TalkScheduleState.fromPayload(p),

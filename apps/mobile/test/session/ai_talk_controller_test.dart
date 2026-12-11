@@ -309,6 +309,132 @@ void main() {
     expect(h.talk.iconBytes(p), isNull);
   });
 
+  test('images (설계 §6.3): fetched on demand part by part, checked, cached, errors kept', () async {
+    final h = H();
+    addTearDown(h.repo.dispose);
+    await h.connect();
+    await h.agents();
+    const partBytes = TalkLimits.imagePartBytes;
+    const total = partBytes + 5;
+    final bytes = Uint8List(total)..setAll(0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    await h.ev('message.image', agentImage(bytes: total, width: 2, height: 2), seq: 3);
+    final item = h.talk.items.whereType<TalkMessage>().firstWhere((m) => m.image != null);
+    expect(item.sender, TalkSender.agent);
+    expect(item.output!.text, 'chart');
+    final img = item.image!;
+    expect(h.talk.imageState('img-1'), TalkImageLoad.idle);
+    expect(h.bridge.ofType('image.get'), isEmpty, reason: 'only when the screen asks');
+
+    h.talk.requestImage(img);
+    h.talk.requestImage(img);
+    await pumpEventQueue();
+    expect(h.bridge.ofType('image.get').length, 1, reason: 'one fetch at a time per image');
+    expect(h.talk.imageState('img-1'), TalkImageLoad.loading);
+    final r0 = h.bridge.last('image.get');
+    expect(h.bridge.payload(r0), {'roomId': talkGroup, 'imageId': 'img-1'});
+    await h.ev(
+      'image.get.result',
+      imagePart(bytes.sublist(0, partBytes), bytes: total, parts: 2),
+      crid: h.bridge.crid(r0),
+    );
+    final r1 = h.bridge.last('image.get');
+    expect(h.bridge.payload(r1), {'roomId': talkGroup, 'imageId': 'img-1', 'part': 1});
+    await h.ev(
+      'image.get.result',
+      imagePart(bytes.sublist(partBytes), bytes: total, part: 1, parts: 2),
+      crid: h.bridge.crid(r1),
+    );
+    expect(h.talk.imageState('img-1'), TalkImageLoad.ready);
+    expect(h.talk.imageOf('img-1'), bytes);
+    // Cached: no new request.
+    h.talk.requestImage(img);
+    expect(h.bridge.ofType('image.get').length, 2);
+
+    // An error is kept until "다시".
+    await h.ev('message.image', agentImage(imageId: 'img-2', bytes: 10), seq: 4);
+    final img2 = h.talk.items.whereType<TalkMessage>().last.image!;
+    h.talk.requestImage(img2);
+    await h.ev(
+      'error',
+      {'code': 'image.unknown', 'message': 'x'},
+      crid: h.bridge.crid(h.bridge.last('image.get')),
+    );
+    expect(h.talk.imageState('img-2'), TalkImageLoad.failed);
+    expect(h.talk.imageError('img-2'), 'image.unknown');
+    h.talk.requestImage(img2);
+    expect(h.bridge.ofType('image.get').length, 3);
+    h.talk.retryImage(img2);
+    expect(h.bridge.ofType('image.get').length, 4);
+    // Bytes that are not the announced type: refused before any decode.
+    await h.ev(
+      'image.get.result',
+      imagePart(List<int>.filled(10, 1), imageId: 'img-2', bytes: 10, parts: 1),
+      crid: h.bridge.crid(h.bridge.last('image.get')),
+    );
+    expect(h.talk.imageState('img-2'), TalkImageLoad.failed);
+    expect(h.talk.imageError('img-2'), 'image.mismatch');
+    expect(h.talk.imageOf('img-2'), isNull);
+
+    // The cache keeps the most recent ones.
+    final small = Uint8List.fromList([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2]);
+    for (var i = 0; i < TalkModelLimits.maxImages; i++) {
+      await h.ev('message.image', agentImage(imageId: 'img-c$i', bytes: small.length), seq: 10 + i);
+      h.talk.requestImage(h.talk.items.whereType<TalkMessage>().last.image!);
+      await h.ev(
+        'image.get.result',
+        imagePart(small, imageId: 'img-c$i', bytes: small.length, parts: 1),
+        crid: h.bridge.crid(h.bridge.last('image.get')),
+      );
+      expect(h.talk.imageOf('img-c$i'), small);
+    }
+    expect(h.talk.imageOf('img-1'), isNull, reason: 'the oldest went');
+    expect(h.talk.imageState('img-1'), TalkImageLoad.idle);
+
+    // The lock forgets the images.
+    h.talk.lock();
+    expect(h.talk.imageOf('img-c0'), isNull);
+  });
+
+  test('images: an answer for another image or part fails the asked one (no endless loading)',
+      () async {
+    final h = H();
+    addTearDown(h.repo.dispose);
+    await h.connect();
+    await h.agents();
+    final png = Uint8List.fromList([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2]);
+    await h.ev('message.image', agentImage(imageId: 'img-a', bytes: png.length), seq: 3);
+    final a = h.talk.items.whereType<TalkMessage>().last.image!;
+    h.talk.requestImage(a);
+    // Another image's part under img-a's request.
+    await h.ev(
+      'image.get.result',
+      imagePart(png, imageId: 'img-z', bytes: png.length, parts: 1),
+      crid: h.bridge.crid(h.bridge.last('image.get')),
+    );
+    expect(h.talk.imageState('img-a'), TalkImageLoad.failed);
+    expect(h.talk.imageError('img-a'), 'image.mismatch');
+    // Another part than the one asked (part 1 for part 0).
+    const total = TalkLimits.imagePartBytes + 2;
+    await h.ev('message.image', agentImage(imageId: 'img-b', bytes: total), seq: 4);
+    final b = h.talk.items.whereType<TalkMessage>().last.image!;
+    h.talk.requestImage(b);
+    await h.ev(
+      'image.get.result',
+      imagePart([1, 2], imageId: 'img-b', bytes: total, part: 1, parts: 2),
+      crid: h.bridge.crid(h.bridge.last('image.get')),
+    );
+    expect(h.talk.imageState('img-b'), TalkImageLoad.failed);
+    expect(h.talk.imageError('img-b'), 'image.mismatch');
+    // "다시" then the right answer works.
+    h.talk.retryImage(a);
+    await h.ev(
+      'image.get.result',
+      imagePart(png, imageId: 'img-a', bytes: png.length, parts: 1),
+      crid: h.bridge.crid(h.bridge.last('image.get')),
+    );
+    expect(h.talk.imageState('img-a'), TalkImageLoad.ready);
+  });
+
   test('icon error: the same iconId is not asked again until it changes', () async {
     final h = H();
     addTearDown(h.repo.dispose);

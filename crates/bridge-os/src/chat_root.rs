@@ -749,6 +749,232 @@ pub fn read_owner_file(path: &str, max: usize) -> Result<Vec<u8>, OwnerFileError
     Ok(out)
 }
 
+/// Why [`read_room_file`] refused. The path is never in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoomFileError {
+    /// The path string: empty, too long, a control character, `..` or `.`, a `:` (a drive other
+    /// than the folder's, an alternate data stream), a device name, a UNC or device namespace
+    /// path, a name Win32 would change (trailing dot or space).
+    Refused,
+    /// An absolute path that is not below the folder.
+    Outside,
+    /// The folder, a folder on the way or the file itself is a symbolic link, junction or other
+    /// reparse point.
+    Link,
+    /// Not a regular file (a folder, a device, a pipe), or a folder on the way is not a folder.
+    NotFile,
+    /// Over the limit.
+    TooLarge,
+    /// Can't be opened or read.
+    Unreadable,
+    /// Something else was at the path between the looks (before and after the read).
+    Changed,
+    /// The file has more than one name (a hard link): it may be a file outside the folder.
+    HardLinked,
+}
+
+/// The room folder as [`read_room_file`] looked at it: its file ID (opened without following a
+/// link) and its canonical path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FolderSeen {
+    id: FileId,
+    canon: PathBuf,
+}
+
+impl FolderSeen {
+    /// The folder's own file ID without following it (a link or reparse point is
+    /// [`RoomFileError::Link`]), then its canonical path, then the folder at the canonical path
+    /// must have that ID (a swap between the open and the canonicalize resolves elsewhere).
+    fn look(folder: &Path) -> Result<FolderSeen, RoomFileError> {
+        let id = platform::folder_id_nofollow(folder)?;
+        let canon = std::fs::canonicalize(folder).map_err(|_| RoomFileError::Unreadable)?;
+        if platform::dir_id(&canon).map_err(|_| RoomFileError::Unreadable)? != id {
+            return Err(RoomFileError::Changed);
+        }
+        Ok(FolderSeen { id, canon })
+    }
+
+    /// The look after the read must be this one: it worked (not a link now), the same canonical
+    /// path and the same file ID. Anything else is [`RoomFileError::Changed`].
+    fn still(&self, now: Result<FolderSeen, RoomFileError>) -> Result<(), RoomFileError> {
+        match now {
+            Ok(now) if now == *self => Ok(()),
+            _ => Err(RoomFileError::Changed),
+        }
+    }
+}
+
+/// Longest path [`read_room_file`] takes, in bytes.
+pub const MAX_ROOM_FILE_PATH_BYTES: usize = 1024;
+/// Most names in a [`read_room_file`] path below the folder.
+pub const MAX_ROOM_FILE_DEPTH: usize = 16;
+
+/// The separators of a path an agent gives: `/` everywhere, `\` too on Windows (and refused as a
+/// name character on Unix, so a path means the same on both).
+fn split_names(s: &str) -> Vec<&str> {
+    s.split(['/', '\\']).collect()
+}
+
+/// A name below a room folder: not empty, not `.` or `..`, no `:`, no control character, no
+/// device name, no trailing dot or space (Win32 drops them, so two names could be one file).
+fn room_file_name_ok(n: &str) -> bool {
+    !n.is_empty()
+        && n != "."
+        && n != ".."
+        && !n.contains(':')
+        && !n.chars().any(char::is_control)
+        && !n.ends_with(['.', ' '])
+        && !is_superscript_device(n)
+        && platform::name_is_not_device(n)
+        && !is_win_device_name(n)
+}
+
+/// Names compared the way the platform's usual file systems do (Windows and macOS ignore case).
+fn fold_name(n: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        n.to_lowercase()
+    } else {
+        n.to_owned()
+    }
+}
+
+/// The names of `path` below `folder` (an absolute path must lie below it; a relative one is
+/// taken from it). Only the path string is looked at.
+fn names_below<'a>(folder: &Path, path: &'a str) -> Result<Vec<&'a str>, RoomFileError> {
+    if path.is_empty()
+        || path.len() > MAX_ROOM_FILE_PATH_BYTES
+        || path.chars().any(char::is_control)
+    {
+        return Err(RoomFileError::Refused);
+    }
+    let p = Path::new(path);
+    // Absolute (or rooted, or with a drive): the [`validate_root`] string rules (UNC, device
+    // namespace, a `:` after the drive), then the folder's names must come first.
+    let rooted = p.is_absolute()
+        || p.has_root()
+        || matches!(p.components().next(), Some(Component::Prefix(_)));
+    if !rooted {
+        return names_ok(split_names(path));
+    }
+    if platform::check_path_string(p).is_err() {
+        return Err(RoomFileError::Refused);
+    }
+    let strip = |s: &str| s.strip_prefix(r"\\?\").unwrap_or(s).to_owned();
+    let folder_s = strip(&folder.to_string_lossy());
+    let base: Vec<String> = split_names(&folder_s)
+        .into_iter()
+        .filter(|n| !n.is_empty())
+        .map(fold_name)
+        .collect();
+    let given: Vec<&str> = split_names(path.strip_prefix(r"\\?\").unwrap_or(path))
+        .into_iter()
+        .filter(|n| !n.is_empty())
+        .collect();
+    if given.len() <= base.len()
+        || !given
+            .iter()
+            .zip(&base)
+            .all(|(g, b)| fold_name(g) == *b)
+    {
+        return Err(RoomFileError::Outside);
+    }
+    names_ok(given[base.len()..].to_vec())
+}
+
+fn names_ok(names: Vec<&str>) -> Result<Vec<&str>, RoomFileError> {
+    if names.is_empty()
+        || names.len() > MAX_ROOM_FILE_DEPTH
+        || !names.iter().all(|n| room_file_name_ok(n))
+    {
+        return Err(RoomFileError::Refused);
+    }
+    Ok(names)
+}
+
+/// The folders between `folder` and the file are real folders, none a link or reparse point.
+fn check_between(folder: &Path, dirs: &[&str]) -> Result<PathBuf, RoomFileError> {
+    let mut cur = folder.to_path_buf();
+    for d in dirs {
+        cur.push(d);
+        let m = std::fs::symlink_metadata(&cur).map_err(|_| RoomFileError::Unreadable)?;
+        if platform::is_link(&cur).map_err(|_| RoomFileError::Unreadable)? {
+            return Err(RoomFileError::Link);
+        }
+        if !m.is_dir() {
+            return Err(RoomFileError::NotFile);
+        }
+    }
+    Ok(cur)
+}
+
+/// Read a file an agent saved in its room folder (MCP `send_image`, design `ai-talk-group.md`
+/// §6.3, SEC-TALK-18): `path` relative to `folder` (or absolute below it), at most `max` bytes.
+///
+/// * The path string first: [`names_below`] (no `..`, no `:` stream, no device, UNC or device
+///   namespace path, nothing outside `folder`).
+/// * `folder` itself and every folder on the way must be a real folder, not a link or reparse
+///   point (junction), looked at name by name without following.
+/// * The file: [`read_owner_file`]'s open (not a link, a regular file, Unix `O_NOFOLLOW |
+///   O_NONBLOCK`, the file ID before the open must be the opened handle's).
+/// * The file must have a single name: a hard link (link count above 1, read on the opened
+///   handle) could be a second name of a file outside the folder, so it is refused as
+///   [`RoomFileError::HardLinked`].
+/// * The folder is looked at by handle before anything is read ([`FolderSeen::look`]: its file ID
+///   opened without following a link, its canonical path, and the canonical path must be that
+///   same folder) and again after the read ([`FolderSeen::still`]): still not a link, the same
+///   canonical path, the same file ID. A folder swapped between the looks is
+///   [`RoomFileError::Changed`].
+/// * After the read: the canonical path of the file must still be below the canonical folder,
+///   **and** the file at it must be the very file that was read (its file ID is the handle's).
+///   So a folder swapped for a junction while the file was opened (the bytes would be another
+///   file's) is refused as [`RoomFileError::Changed`], whatever was read.
+pub fn read_room_file(folder: &Path, path: &str, max: usize) -> Result<Vec<u8>, RoomFileError> {
+    use std::io::Read;
+    let names = names_below(folder, path)?;
+    let seen = FolderSeen::look(folder)?;
+    let canon_folder = seen.canon.clone();
+    let (last, dirs) = names.split_last().ok_or(RoomFileError::Refused)?;
+    let parent = check_between(folder, dirs)?;
+    let full = parent.join(last);
+    if platform::check_path_string(&full).is_err() {
+        return Err(RoomFileError::Refused);
+    }
+    let file = platform::open_owner_file(&full, max as u64).map_err(|e| match e {
+        OwnerFileError::NotAbsolute | OwnerFileError::Refused(_) => RoomFileError::Refused,
+        OwnerFileError::Unreadable => RoomFileError::Unreadable,
+        OwnerFileError::Link => RoomFileError::Link,
+        OwnerFileError::NotFile => RoomFileError::NotFile,
+        OwnerFileError::TooLarge => RoomFileError::TooLarge,
+        OwnerFileError::Changed => RoomFileError::Changed,
+    })?;
+    let read_id = platform::handle_id(&file).map_err(|_| RoomFileError::Unreadable)?;
+    if platform::link_count(&file).map_err(|_| RoomFileError::Unreadable)? > 1 {
+        return Err(RoomFileError::HardLinked);
+    }
+    let mut out = Vec::with_capacity(max.saturating_add(1).min(1 << 20));
+    (&file)
+        .take(max as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|_| RoomFileError::Unreadable)?;
+    drop(file);
+    if out.len() > max {
+        return Err(RoomFileError::TooLarge);
+    }
+    // The folder is the one looked at before (not a link, same canonical path, same file ID);
+    // what was read is the file below it now: no link on the way, the canonical path below the
+    // folder's, and the same file ID there.
+    seen.still(FolderSeen::look(folder))?;
+    check_between(folder, dirs).map_err(|_| RoomFileError::Changed)?;
+    let canon = std::fs::canonicalize(&full).map_err(|_| RoomFileError::Changed)?;
+    if !canon.starts_with(&canon_folder) || canon == canon_folder {
+        return Err(RoomFileError::Changed);
+    }
+    if platform::dir_id(&canon).map_err(|_| RoomFileError::Changed)? != read_id {
+        return Err(RoomFileError::Changed);
+    }
+    Ok(out)
+}
+
 /// Longest project name the floor lets through, in bytes (`bridge_rooms::talk`).
 const NAME_FLOOR_MAX_BYTES: usize = 128;
 
@@ -1117,6 +1343,60 @@ mod tests {
             id: fid(id),
             above: above.iter().map(|n| fid(*n)).collect(),
         }
+    }
+
+    /// SEC-TALK-18: the room folder looked at again after the read must be the same one: a link
+    /// now, another canonical path or another file ID is `Changed`.
+    #[test]
+    fn sec_talk_18_room_folder_recheck() {
+        let seen = FolderSeen {
+            id: fid(7),
+            canon: PathBuf::from("/root/room"),
+        };
+        assert_eq!(seen.still(Ok(seen.clone())), Ok(()));
+        let moved = FolderSeen {
+            canon: PathBuf::from("/elsewhere"),
+            ..seen.clone()
+        };
+        let other = FolderSeen {
+            id: fid(8),
+            ..seen.clone()
+        };
+        for now in [
+            Ok(moved),
+            Ok(other),
+            Err(RoomFileError::Link),
+            Err(RoomFileError::Unreadable),
+            Err(RoomFileError::NotFile),
+        ] {
+            assert_eq!(seen.still(now), Err(RoomFileError::Changed));
+        }
+    }
+
+    /// SEC-TALK-18: the look itself refuses a room folder that is a link, and one that is not a
+    /// folder.
+    #[test]
+    fn sec_talk_18_room_folder_look() {
+        let base = std::env::var_os("AGETTALK_TEST_ROOT")
+            .filter(|r| !r.is_empty())
+            .map(PathBuf::from)
+            .expect("AGETTALK_TEST_ROOT is not set (source .work/env.sh)")
+            .join(format!("bridge-os-look-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("room")).unwrap();
+        std::fs::write(base.join("file"), b"x").unwrap();
+        let seen = FolderSeen::look(&base.join("room")).unwrap();
+        assert_eq!(seen.canon, std::fs::canonicalize(base.join("room")).unwrap());
+        assert_eq!(seen.still(FolderSeen::look(&base.join("room"))), Ok(()));
+        assert_eq!(FolderSeen::look(&base.join("file")), Err(RoomFileError::NotFile));
+        // The folder replaced by another one under the same name: another file ID.
+        std::fs::rename(base.join("room"), base.join("old")).unwrap();
+        std::fs::create_dir(base.join("room")).unwrap();
+        assert_eq!(
+            seen.still(FolderSeen::look(&base.join("room"))),
+            Err(RoomFileError::Changed)
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// B3: the file-ID layer alone. Tree: 1 = fs root, 2 = /users, 3 = home, 4 = home/data,

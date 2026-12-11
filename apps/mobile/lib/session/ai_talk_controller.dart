@@ -747,6 +747,7 @@ class AiTalkController {
     schedDisabled = false;
     _groupSnapshotted = false;
     _iconInFlight.clear();
+    _imagesStop();
   }
 
   /// 연결이 끊겼다. 답을 못 받은 메시지는 `delivery_unknown` 으로 보이고 다시 보내지 않는다.
@@ -760,6 +761,7 @@ class AiTalkController {
     loadingOlder = false;
     _inviteQueue.clear();
     _iconInFlight.clear();
+    _imagesStop();
     for (final id in _openDelta.keys.toList()) {
       _dropDelta(id);
     }
@@ -786,6 +788,7 @@ class AiTalkController {
     _orphanSteps.clear();
     _exchangeGmid = null;
     _orchReset();
+    _imagesForget();
     draft = '';
   }
 
@@ -802,6 +805,7 @@ class AiTalkController {
     }
     _locked = true;
     _orchLock();
+    _imagesForget();
     _items.clear();
     _openDelta.clear();
     _orphanSteps.clear();
@@ -1026,6 +1030,8 @@ class AiTalkController {
           loadingOlder = false;
         }
         historyError = code;
+      case MessageTypes.imageGet:
+        _onImageError(p.ref, code);
       case MessageTypes.agentIcon:
         final id = p.ref;
         if (id is String) {
@@ -1112,6 +1118,8 @@ class AiTalkController {
         while (_icons.length > TalkModelLimits.maxIcons) {
           _icons.remove(_icons.keys.first);
         }
+      case TalkImageResult():
+        _onImagePart(p, crid);
     }
   }
 
@@ -1796,6 +1804,185 @@ class AiTalkController {
     _icons.remove(iconId);
   }
 
+  // ------------------------------------------------------------ images (설계 §6.3)
+
+  /// 받은 이미지(imageId → 바이트). 가장 최근에 본 것이 끝. 항목·바이트 상한을 넘으면 앞에서 버린다.
+  final LinkedHashMap<String, Uint8List> _images = LinkedHashMap();
+  int _imageCacheBytes = 0;
+
+  /// 받는 중인 이미지(조각을 차례로).
+  final Map<String, _ImageFetch> _imageFetch = {};
+
+  /// 차례를 기다리는 이미지(동시에 [TalkModelLimits.maxImageFetches] 장까지 받는다).
+  final List<TalkAgentImage> _imageQueue = [];
+
+  /// 받지 못한 이미지 → 오류 코드. "다시"를 누르기 전에는 다시 묻지 않는다.
+  final LinkedHashMap<String, String> _imageFailed = LinkedHashMap();
+
+  /// 이미지 하나의 화면 상태.
+  TalkImageLoad imageState(String imageId) {
+    if (_images.containsKey(imageId)) return TalkImageLoad.ready;
+    if (_imageFailed.containsKey(imageId)) return TalkImageLoad.failed;
+    if (_imageFetch.containsKey(imageId) || _imageQueue.any((i) => i.imageId == imageId)) {
+      return TalkImageLoad.loading;
+    }
+    return TalkImageLoad.idle;
+  }
+
+  /// 받은 이미지 바이트(형식·크기·시그니처를 확인한 것). 없으면 null. 본 것은 최근 쪽으로 옮긴다.
+  Uint8List? imageOf(String imageId) {
+    final b = _images.remove(imageId);
+    if (b != null) _images[imageId] = b;
+    return b;
+  }
+
+  /// 받지 못한 이유(오류 코드). 없으면 null.
+  String? imageError(String imageId) => _imageFailed[imageId];
+
+  /// 화면이 이미지를 보이려 한다: 없으면 받는다(이미 받았거나 받는 중이거나 실패했으면 아무것도 안
+  /// 함). 연결이 없거나 잠겼으면 나중에 다시 부른다.
+  void requestImage(TalkAgentImage img) {
+    final id = img.imageId;
+    if (_locked ||
+        !online ||
+        !supported ||
+        img.roomId != groupId ||
+        _images.containsKey(id) ||
+        _imageFailed.containsKey(id) ||
+        _imageFetch.containsKey(id) ||
+        _imageQueue.any((i) => i.imageId == id)) {
+      return;
+    }
+    if (_imageFetch.length >= TalkModelLimits.maxImageFetches) {
+      if (_imageQueue.length < TalkModelLimits.maxImageQueue) _imageQueue.add(img);
+      return;
+    }
+    _startImage(img);
+  }
+
+  /// "다시": 실패를 잊고 다시 받는다.
+  void retryImage(TalkAgentImage img) {
+    _imageFailed.remove(img.imageId);
+    requestImage(img);
+  }
+
+  /// 화면의 디코더가 실패했다: 바이트를 버리고 실패로 둔다(앱은 오류 표시).
+  void markImageBroken(String imageId) {
+    final b = _images.remove(imageId);
+    if (b != null) _imageCacheBytes -= b.length;
+    _imageFailedAdd(imageId, 'image.decode');
+  }
+
+  void _imageFailedAdd(String imageId, String code) {
+    _imageFailed.remove(imageId);
+    _imageFailed[imageId] = code;
+    while (_imageFailed.length > _maxRemembered) {
+      _imageFailed.remove(_imageFailed.keys.first);
+    }
+  }
+
+  void _startImage(TalkAgentImage img) {
+    final f = _ImageFetch(img);
+    _imageFetch[img.imageId] = f;
+    if (!_askPart(f)) _imageDone(img.imageId);
+  }
+
+  /// 다음 조각을 묻는다. 보내지 못하면 false(그 이미지는 받는 중에서 빠진다; 다음에 다시 묻는다).
+  bool _askPart(_ImageFetch f) {
+    final g = groupId;
+    if (g == null) return false;
+    try {
+      _send(
+        TalkCommands.imageGet(g, f.ref.imageId, part: f.next),
+        _TalkPending(MessageTypes.imageGet, (f.ref.imageId, f.next)),
+      );
+      return true;
+    } on Object {
+      return false;
+    }
+  }
+
+  /// 받는 중에서 빼고 기다리던 다음 이미지를 시작한다.
+  void _imageDone(String imageId) {
+    _imageFetch.remove(imageId);
+    while (_imageQueue.isNotEmpty && _imageFetch.length < TalkModelLimits.maxImageFetches) {
+      final next = _imageQueue.removeAt(0);
+      if (_images.containsKey(next.imageId) || _imageFailed.containsKey(next.imageId)) continue;
+      _startImage(next);
+    }
+  }
+
+  void _imageFailedWith(String imageId, String code) {
+    _imageFailedAdd(imageId, code);
+    _imageDone(imageId);
+  }
+
+  void _onImagePart(TalkImageResult p, String? crid) {
+    final pend = _take(crid, const {MessageTypes.imageGet});
+    if (pend == null) return;
+    final ref = pend.ref;
+    // 물은 것과 다른 답(다른 이미지·조각)이면 물은 이미지를 실패로 둔다: 답을 버리기만 하면
+    // 다음 조각을 묻지 않아 "받는 중"에 영영 머문다.
+    if (ref is! (String, int)) {
+      if (_imageFetch.containsKey(p.imageId)) _imageFailedWith(p.imageId, 'image.mismatch');
+      return;
+    }
+    final f = _imageFetch[ref.$1];
+    if (f == null) return;
+    if (ref.$1 != p.imageId || ref.$2 != p.part || f.next != p.part) {
+      _imageFailedWith(ref.$1, 'image.mismatch');
+      return;
+    }
+    // 알린 형식·크기와 다르면 받지 않는다.
+    if (p.roomId != f.ref.roomId || p.mime != f.ref.mime || p.bytes != f.ref.bytes) {
+      _imageFailedWith(p.imageId, 'image.mismatch');
+      return;
+    }
+    f.data.add(p.data);
+    f.next++;
+    if (f.next < p.parts) {
+      if (!_askPart(f)) _imageDone(p.imageId);
+      return;
+    }
+    final bytes = f.data.takeBytes();
+    if (bytes.length != f.ref.bytes || !talkImageMagicMatches(f.ref.mime, bytes)) {
+      _imageFailedWith(p.imageId, 'image.mismatch');
+      return;
+    }
+    if (_locked) {
+      _imageDone(p.imageId);
+      return;
+    }
+    _images[p.imageId] = bytes;
+    _imageCacheBytes += bytes.length;
+    while (_images.length > TalkModelLimits.maxImages ||
+        (_imageCacheBytes > TalkModelLimits.maxImageCacheBytes && _images.length > 1)) {
+      final first = _images.keys.first;
+      _imageCacheBytes -= _images.remove(first)!.length;
+    }
+    _imageDone(p.imageId);
+  }
+
+  void _onImageError(Object? ref, String code) {
+    if (ref is! (String, int)) return;
+    if (!_imageFetch.containsKey(ref.$1)) return;
+    _imageFailedWith(ref.$1, code);
+  }
+
+  /// 받는 중인 것을 모두 잊는다(연결이 끊김; 화면이 다시 부르면 처음부터 받는다).
+  void _imagesStop() {
+    _imageFetch.clear();
+    _imageQueue.clear();
+  }
+
+  /// 받은 이미지도 지운다(잠금·방 없어짐).
+  void _imagesForget() {
+    _imagesStop();
+    _images.clear();
+    _imageCacheBytes = 0;
+    _imageFailed.clear();
+  }
+
   void _maybeFetchIcon(TalkParticipant p) {
     final id = p.iconId;
     final g = roomId;
@@ -2130,4 +2317,15 @@ class AiTalkController {
     _exchangeGmid = null;
     _contiguousFrom = null;
   }
+}
+
+/// 에이전트 이미지의 화면 상태.
+enum TalkImageLoad { idle, loading, ready, failed }
+
+/// 받는 중인 이미지 한 장.
+class _ImageFetch {
+  _ImageFetch(this.ref);
+  final TalkAgentImage ref;
+  final BytesBuilder data = BytesBuilder(copy: false);
+  int next = 0;
 }

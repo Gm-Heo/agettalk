@@ -22,6 +22,14 @@ abstract final class TalkModelLimits {
   /// 아이콘 캐시 항목 수(sha256 으로 찾는다).
   static const int maxIcons = 32;
 
+  /// 받은 에이전트 이미지의 메모리 캐시(설계 §6.3): 12장·32 MiB, 오래 안 본 것부터 버린다.
+  static const int maxImages = 12;
+  static const int maxImageCacheBytes = 32 * 1024 * 1024;
+
+  /// 동시에 받는 이미지 수와 기다리는 줄.
+  static const int maxImageFetches = 2;
+  static const int maxImageQueue = 32;
+
   /// 참가자 줄(lane) 수. daemon 은 저장 lane 63개까지 둔다(§12.2 한도).
   static const int maxLanes = 64;
 }
@@ -330,6 +338,10 @@ class TalkMessage extends TalkItem {
 
   /// `message.agent.taskId`(있을 때).
   String? taskId;
+
+  /// MCP `send_image` 로 올린 이미지(`message.image`, 설계 §6.3). 바이트는 없다: 화면이 필요할 때
+  /// 컨트롤러로 받는다(`AiTalkController.imageOf`). 캡션은 [output] 의 텍스트(데이터)다.
+  TalkAgentImage? image;
 
   // ---- system
   final String? code;

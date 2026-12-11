@@ -2052,6 +2052,7 @@ async fn the_emergency_lock_drops_kept_texts_and_waiting_deliveries() {
 }
 
 mod confirm;
+mod images;
 mod relay;
 
 // ------------------------------------------------------------- several chat rooms (2026-12-10)

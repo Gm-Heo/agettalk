@@ -12,6 +12,8 @@
 /// - 에이전트끼리 대화(설계 §6.2): 이어 답하기 메시지에 "물어"가 있으면 첫 답이 끝난 에이전트가 다음
 ///   에이전트에게 묻고(`message.agent{to}`, `relay.step{by, depth}`, `talk.exchange`), 답이 되돌아간 뒤
 ///   사슬이 이어진다. `talk.stop_exchange` 는 되돌림 전에 멈춘다.
+/// - 이미지 결과(설계 §6.3): 메시지에 "이미지"가 있으면 첫 대상이 작은 PNG 를 `message.image` 로 올리고,
+///   바이트는 `image.get` 으로만 준다.
 /// - 초대: 가짜 실행 프로필 `@helper` 하나. 사용자 PNG 는 없고, `@codex` 만 `iconPreset:"preset:7"`.
 /// - 기록: 첫 연결의 `sync.snapshot` 에 단체방 항목(최근 50), `history.page`(단체방 ID)는 새것부터.
 library;
@@ -404,6 +406,8 @@ class DevFakeTalk {
         _page(p, crid);
       case 'agent.icon' when forGroup:
         _error('agent.icon_unknown', crid);
+      case 'image.get' when forGroup:
+        _imageGet(p, crid);
       case 'task.get' ||
               'task.cancel' ||
               'task.resume_held' ||
@@ -525,6 +529,11 @@ class DevFakeTalk {
       }
       if (parsed.body.contains('멈춤')) {
         _later(1, () => _heldTask(first));
+        return;
+      }
+      // 이미지 결과(설계 §6.3): 첫 대상이 작은 PNG 를 올린다(`message.image`, 바이트는 `image.get`).
+      if (parsed.body.contains('이미지')) {
+        _later(1, () => _devImage(first, id));
         return;
       }
     }
@@ -752,6 +761,47 @@ class DevFakeTalk {
   }
 
 
+  // ---- 이미지 결과(설계 §6.3): 작은 PNG 한 장. 바이트는 `image.get` 으로만 준다.
+
+  final Set<String> _devImages = {};
+
+  void _devImage(DevTalkAgent a, String gmid) {
+    final imageId = 'img-dev-${_s.seq + 1}';
+    _devImages.add(imageId);
+    _persist('message.image', {
+      'v': 1,
+      'roomId': devTalkGroupId,
+      'agentId': a.id,
+      'laneId': a.laneId,
+      'imageId': imageId,
+      'mime': 'image/png',
+      'width': 1,
+      'height': 1,
+      'bytes': devSamplePng.length,
+      'caption': '샘플 차트',
+      'groupMessageId': gmid,
+    });
+  }
+
+  void _imageGet(Map<String, Object?> p, String? crid) {
+    final id = p['imageId'];
+    final part = p['part'] ?? 0;
+    if (id is! String || !_devImages.contains(id) || part != 0) {
+      _error('image.unknown', crid);
+      return;
+    }
+    _live('image.get.result', {
+      'v': 1,
+      'roomId': devTalkGroupId,
+      'imageId': id,
+      'mime': 'image/png',
+      'bytes': devSamplePng.length,
+      'part': 0,
+      'parts': 1,
+      'data': base64.encode(devSamplePng),
+    }, crid: crid);
+  }
+
   // ---- 에이전트끼리 대화(설계 §6.2): 메시지에 "물어"가 있으면 첫 답이 끝난 에이전트가 다른 에이전트에게
   // `say_to` 로 묻고(물음 말풍선 `message.agent{to}`), 그 답이 되돌아온 뒤 사슬이 이어진다.
 
@@ -954,3 +1004,8 @@ class _DevRelay {
   /// 끼워 넣은 단계 수(`relay.step.of` 가 그만큼 는다).
   int extra = 0;
 }
+
+/// 개발용 샘플 이미지: 1×1 PNG(유효한 덩어리·CRC).
+final List<int> devSamplePng = base64.decode(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+);

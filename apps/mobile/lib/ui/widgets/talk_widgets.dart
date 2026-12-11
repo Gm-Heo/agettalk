@@ -23,6 +23,7 @@ import 'chat_meta.dart';
 import 'delivery_chip.dart';
 import 'reply_markdown.dart';
 import 'safe_cli_text.dart';
+import 'talk_image.dart';
 import 'ui_kit.dart';
 
 /// 위젯 키 접미사: 줄(에이전트 + 프로젝트). root 줄은 agentId 그대로.
@@ -765,8 +766,20 @@ class TalkAgentBubble extends StatelessWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        // 에이전트가 올린 이미지(설계 §6.3): 썸네일, 아래 캡션(데이터, 글자 그대로).
+                        if (item.image case final img?) ...[
+                          TalkImageThumb(image: img, talk: talk, title: name),
+                          if (o.text.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(top: Space.x2),
+                              child: PlainRemoteText(
+                                capDisplayLines(o.text),
+                                style: theme.textTheme.bodySmall?.copyWith(color: p.text),
+                              ),
+                            ),
+                        ]
                         // 깨끗한 답(세션 기록)은 Markdown, 화면에서 뽑은 것·가린 것은 글자 그대로.
-                        if (replyRendersMarkdown(o))
+                        else if (replyRendersMarkdown(o))
                           ReplyMarkdown(o.text)
                         else
                           PlainRemoteText(

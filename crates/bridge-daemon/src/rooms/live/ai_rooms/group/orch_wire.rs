@@ -1126,6 +1126,20 @@ impl Live {
         .await
     }
 
+    /// **Tests only**: MCP `send_image` through [`GroupMcpPort`].
+    pub(crate) async fn send_image_for_test(
+        self: &Arc<Self>,
+        caller: &Binding,
+        path: &str,
+        caption: Option<&str>,
+    ) -> Result<crate::mcp::backend::ImageAck, &'static str> {
+        GroupMcpPort {
+            live: Arc::downgrade(self),
+        }
+        .send_image(caller, path, caption)
+        .await
+    }
+
     /// **Tests only**: MCP `get_messages` through [`GroupMcpPort`].
     pub(crate) async fn group_messages_for_test(
         self: &Arc<Self>,
@@ -1312,6 +1326,11 @@ impl GroupPort for GroupMcpPort {
                         k if k == AGENT_MESSAGE_KIND && e.room_id == gid => {
                             (AGENT_MESSAGE_KIND, agent_from())
                         }
+                        // An image post: its id and caption only, never the image.
+                        k if k == super::images::IMAGE_KIND && e.room_id == gid => {
+                            text = p.get("caption").and_then(Value::as_str).map(str::to_owned);
+                            (super::images::IMAGE_KIND, agent_from())
+                        }
                         // A lane's reply; never the screen of a full-screen CLI. Only a reply the
                         // group marked readable when it came (an ordinary turn's: never a CLI
                         // command's `/…` `!…`, a secret's, a notice, or one with no turn known;
@@ -1334,13 +1353,20 @@ impl GroupPort for GroupMcpPort {
                         .then(|| p.get("to").and_then(Value::as_str))
                         .flatten()
                         .and_then(|a| handles.get(a).cloned());
+                    let image_id = (kind == super::images::IMAGE_KIND)
+                        .then(|| p.get("imageId").and_then(Value::as_str))
+                        .flatten()
+                        .map(str::to_owned);
                     out.push(GroupMessage {
                         seq: e.seq,
                         kind: kind.to_owned(),
                         from,
-                        redacted: e.redacted || text.is_none(),
+                        // An image without a caption has no text, and nothing was hidden.
+                        redacted: e.redacted
+                            || (text.is_none() && kind != super::images::IMAGE_KIND),
                         text: if e.redacted { None } else { text },
                         to,
+                        image_id,
                     });
                 }
                 if more || frame.done || frame.scanned_to <= after {
@@ -1380,6 +1406,30 @@ impl GroupPort for GroupMcpPort {
             ai.talk_say_to(&l, caller, &gid, handle, text)
         })();
         Box::pin(std::future::ready(r))
+    }
+
+    /// `send_image` (design §6.3): the same caller checks as `say_to`; the group reads only its
+    /// lane's room folder.
+    fn send_image<'a>(
+        &'a self,
+        caller: &'a Binding,
+        path: &'a str,
+        caption: Option<&'a str>,
+    ) -> PortFuture<'a, Result<crate::mcp::backend::ImageAck, &'static str>> {
+        Box::pin(async move {
+            let (l, ai) = ctx(&self.live).ok_or("feature.disabled")?;
+            let gid = room_of_project(&l, &caller.project_id).ok_or("image.denied")?;
+            let lane_ok = l.rooms.lock().is_some_and(|g| {
+                g.ai_rooms.get(&caller.lane_room_id).is_some_and(|e| {
+                    e.record.group_id.as_deref() == Some(gid.as_str())
+                        && e.record.profile_id == caller.agent_id
+                })
+            });
+            if !lane_ok || !ai.member(&gid, &caller.agent_id).is_some_and(|p| p.enabled) {
+                return Err("image.denied");
+            }
+            ai.talk_send_image(&l, caller, &gid, path, caption).await
+        })
     }
 
     fn confirm_card<'a>(
