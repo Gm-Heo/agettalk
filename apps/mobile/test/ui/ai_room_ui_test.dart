@@ -637,6 +637,27 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  testWidgets('a detected card shows in the panel above the input, not in the chat; it goes once handled', (t) async {
+    phone(t);
+    final h = AiUi();
+    await h.online(t);
+    await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room)));
+    await flush(t);
+    await h.live(t, 'interaction.detected', detected(), seq: 6);
+    final dock = find.byKey(const ValueKey('ai-dock'));
+    expect(dock, findsOneWidget);
+    expect(find.descendant(of: dock, matching: find.byKey(const ValueKey('ai-option-0'))), findsOneWidget);
+    expect(
+      find.descendant(of: find.byKey(const ValueKey('ai-chat-list')), matching: find.byKey(const ValueKey('ai-interaction-card'))),
+      findsNothing,
+    );
+    expect(t.getTopLeft(dock).dy < t.getTopLeft(find.byKey(const ValueKey('ai-input-area'))).dy, isTrue);
+    await h.live(t, 'interaction.resolved', {'v': 1, 'roomId': room, 'requestId': 'ir-1', 'state': 'handled'}, seq: 7);
+    expect(dock, findsNothing);
+    expect(find.byKey(const ValueKey('ai-interaction-card')), findsNothing);
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('three dots show while the CLI works, before any reply, and go when it is quiet', (t) async {
     phone(t);
     final h = AiUi();
@@ -1373,7 +1394,8 @@ void main() {
       expect(t.takeException(), isNull);
       final inset = 132 / 2.75;
       expect(t.getRect(find.byKey(const ValueKey('ai-input'))).left, greaterThanOrEqualTo(inset));
-      expect(t.getRect(find.byKey(const ValueKey('ai-chat-list'))).left, greaterThanOrEqualTo(inset));
+      // The card is in the panel above the input (the chat itself is empty).
+      expect(t.getRect(find.byKey(const ValueKey('ai-dock'))).left, greaterThanOrEqualTo(inset));
 
       t.view.viewInsets = const FakeViewPadding(bottom: 500);
       await t.pump();

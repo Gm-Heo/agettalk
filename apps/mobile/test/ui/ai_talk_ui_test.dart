@@ -1,7 +1,6 @@
 // AI Talk 화면 (G9): 목록의 한 줄, 참가자 칩·"추정", 에이전트별 말풍선, typing 점(애니메이션 끔이면
 // 고정), route_error 카드(고르면 초안만), 자동완성, 감지 카드 머리, lane ID 비표시, 격리 배지.
 import 'package:agettalk/dev/fake_approval_key_store.dart';
-import 'package:agettalk/session/ai_talk_model.dart';
 import 'package:agettalk/session/room_repository.dart';
 import 'package:agettalk/ui/screens/ai_talk_screen.dart';
 import 'package:agettalk/ui/screens/room_list_screen.dart';
@@ -236,8 +235,20 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
-  // 실기기(2026-12-11): 폴더 신뢰 카드가 그 뒤 메시지들 아래, 타임라인 맨 끝에 붙어 있었다.
-  testWidgets('a detected card sits where it was detected; later messages come below it', (t) async {
+  // 2026-12-11 소유자: 감지 카드는 타임라인에 넣지 않고 입력창 바로 위 고정 패널에 보인다.
+  Map<String, Object?> resolved(String state, [Map<String, Object?> more = const {}, String requestId = 'ir-1']) => {
+    'v': 1,
+    'roomId': laneClaude,
+    'requestId': requestId,
+    'state': state,
+    ...more,
+    'groupId': talkGroup,
+    'agentId': agentClaude,
+  };
+  final dock = find.byKey(const ValueKey('ai-dock'));
+  final timeline = find.byKey(const ValueKey('talk-timeline'));
+
+  testWidgets('a pending card shows in the panel above the composer, not in the timeline', (t) async {
     phone(t);
     final h = TalkUi();
     await h.online(t);
@@ -247,18 +258,19 @@ void main() {
     await h.ev(t, 'message.output', laneOutput('o1', 'before the card'), seq: 2);
     await h.ev(t, 'interaction.detected', laneDetected(), seq: 3);
     await h.ev(t, 'message.output', laneOutput('o2', 'after the card'), seq: 4);
-    final card = find.byKey(ValueKey('talk-card-${'ir-1'.hashCode}'));
-    expect(card, findsOneWidget);
-    final before = t.getTopLeft(find.text('before the card')).dy;
-    final at = t.getTopLeft(card).dy;
-    final after = t.getTopLeft(find.text('after the card')).dy;
-    expect(before < at && at < after, isTrue, reason: 'before=$before card=$at after=$after');
-    // Still waiting: a sticky line under the timeline.
-    expect(find.byKey(const ValueKey('talk-pending-bar')), findsOneWidget);
+    expect(dock, findsOneWidget);
+    expect(find.descendant(of: dock, matching: find.byKey(const ValueKey('ai-option-0'))), findsOneWidget);
+    expect(find.descendant(of: timeline, matching: find.byKey(const ValueKey('ai-interaction-card'))), findsNothing);
+    expect(find.byKey(const ValueKey('ai-dock-count')), findsNothing, reason: 'one card: no 1/n');
+    expect(find.byKey(const ValueKey('ai-card-dismiss')), findsNothing, reason: 'a pending card cannot be closed');
+    // Above the composer, below the timeline.
+    final dockTop = t.getTopLeft(dock).dy;
+    expect(t.getTopLeft(find.text('after the card')).dy < dockTop, isTrue);
+    expect(dockTop < t.getTopLeft(find.byKey(const ValueKey('talk-input'))).dy, isTrue);
     await t.pumpWidget(const SizedBox());
   });
 
-  testWidgets('a handled card stays in its place, compact; the sticky line goes', (t) async {
+  testWidgets('answering removes the card; a card answered elsewhere goes too', (t) async {
     phone(t);
     final h = TalkUi();
     await h.online(t);
@@ -266,33 +278,25 @@ void main() {
     await flush(t);
     await h.ev(t, 'room.state', laneState(), seq: 1);
     await h.ev(t, 'interaction.detected', laneDetected(), seq: 2);
-    Map<String, Object?> resolved(String state, [Map<String, Object?> more = const {}]) => {
-      'v': 1,
-      'roomId': laneClaude,
-      'requestId': 'ir-1',
-      'state': state,
-      ...more,
-      'groupId': talkGroup,
-      'agentId': agentClaude,
-    };
-    await h.ev(t, 'interaction.resolved', resolved('consumed', {'deviceId': 'dev-2', 'optionId': 'yes'}), seq: 3);
+    // "no" needs no signature.
+    await t.tap(find.byKey(const ValueKey('ai-option-1')));
+    await flush(t);
+    expect(h.bridge.payload(h.bridge.last('approval.response'))['selectedOptionId'], 'no');
+    expect(dock, findsOneWidget, reason: 'stays while the answer is in progress');
+    expect(find.byKey(const ValueKey('ai-flow-status')), findsOneWidget);
+    await h.ev(t, 'interaction.resolved', resolved('consumed', {'deviceId': fbDeviceId, 'optionId': 'no'}), seq: 3);
     await h.ev(t, 'interaction.resolved', resolved('handled'), seq: 4);
-    await h.ev(t, 'message.output', laneOutput('o1', 'reply after the answer'), seq: 5);
+    expect(dock, findsNothing);
+    expect(find.byKey(const ValueKey('ai-interaction-card')), findsNothing);
 
-    expect(find.byKey(ValueKey('talk-card-${'ir-1'.hashCode}')), findsNothing, reason: 'no full card');
-    final compact = find.byKey(ValueKey('talk-card-compact-${'ir-1'.hashCode}'));
-    expect(compact, findsOneWidget);
-    expect(find.descendant(of: compact, matching: find.text('CLI가 처리함')), findsOneWidget);
-    expect(find.byKey(const ValueKey('talk-pending-bar')), findsNothing);
-    expect(
-      t.getTopLeft(compact).dy < t.getTopLeft(find.text('reply after the answer')).dy,
-      isTrue,
-      reason: 'the handled card stays above what came after it',
-    );
+    await h.ev(t, 'interaction.detected', laneDetected(requestId: 'ir-2'), seq: 5);
+    expect(dock, findsOneWidget);
+    await h.ev(t, 'interaction.resolved', resolved('consumed', {'deviceId': 'dev-2', 'optionId': 'yes'}, 'ir-2'), seq: 6);
+    expect(dock, findsNothing);
     await t.pumpWidget(const SizedBox());
   });
 
-  testWidgets('the sticky line scrolls back to a pending card far up the timeline', (t) async {
+  testWidgets('a failed answer keeps the card with its error until closed', (t) async {
     phone(t);
     final h = TalkUi();
     await h.online(t);
@@ -300,40 +304,69 @@ void main() {
     await flush(t);
     await h.ev(t, 'room.state', laneState(), seq: 1);
     await h.ev(t, 'interaction.detected', laneDetected(), seq: 2);
-    for (var i = 0; i < 30; i++) {
-      await h.ev(t, 'message.output', laneOutput('o$i', 'line $i\n\n\n'), seq: 3 + i);
-    }
-    final card = find.byKey(ValueKey('talk-card-${'ir-1'.hashCode}'));
-    expect(card.hitTestable(), findsNothing, reason: 'pushed out of view by later output');
-    await t.tap(find.byKey(const ValueKey('talk-pending-bar')));
-    // Frames for the step-up retries and the 250 ms scroll (the screen animates forever, so no
-    // pumpAndSettle).
-    for (var i = 0; i < 30; i++) {
-      await t.pump(const Duration(milliseconds: 50));
-    }
-    expect(card.hitTestable(), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('ai-option-1')));
+    await flush(t);
+    // The question went stale before the answer landed: this device's answer failed.
+    await h.ev(t, 'interaction.resolved', resolved('stale', {'reason': 'stale'}), seq: 3);
+    expect(dock, findsOneWidget);
+    final status = find.byKey(const ValueKey('ai-flow-status'));
+    expect(status, findsOneWidget);
+    expect(t.widget<Text>(status).data, startsWith('중단됨'));
+    expect(find.byKey(const ValueKey('ai-option-0')), findsNothing, reason: 'no longer answerable');
+    await t.tap(find.byKey(const ValueKey('ai-card-dismiss')));
+    await flush(t);
+    expect(dock, findsNothing);
     await t.pumpWidget(const SizedBox());
   });
 
-  test('mergeTalkTimeline puts cards by seq; equal or missing seq keeps arrival order', () {
-    TalkItem m(int? seq) => TalkMessage.system('x')..seq = seq;
-    final a = m(1), b = m(5), c = m(9), local = m(null);
-    final out = mergeTalkTimeline<(String, int?)>(
-      [a, b, c, local],
-      [('late', 12), ('none', null), ('mid', 5), ('early', 0), ('mid2', 5)],
-      (x) => x.$2,
-    );
-    expect(out, [
-      ('early', 0),
-      a,
-      b,
-      ('mid', 5),
-      ('mid2', 5),
-      c,
-      local,
-      ('late', 12),
-      ('none', null),
-    ]);
+  testWidgets('two pending cards: one at a time, oldest first, "1/2" and switchable', (t) async {
+    phone(t);
+    final h = TalkUi();
+    await h.online(t);
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
+    await flush(t);
+    await h.ev(t, 'room.state', laneState(), seq: 1);
+    await h.ev(t, 'interaction.detected', {...laneDetected(), 'rawExcerpt': 'first question'}, seq: 2);
+    await h.ev(t, 'interaction.detected', {...laneDetected(requestId: 'ir-2'), 'rawExcerpt': 'second question'}, seq: 3);
+    expect(find.byKey(const ValueKey('ai-interaction-card')), findsOneWidget);
+    expect(t.widget<Text>(find.byKey(const ValueKey('ai-dock-count'))).data, '1/2');
+    expect(find.text('first question'), findsOneWidget);
+    expect(find.text('second question'), findsNothing);
+    await t.tap(find.byKey(const ValueKey('ai-dock-next')));
+    await flush(t);
+    expect(t.widget<Text>(find.byKey(const ValueKey('ai-dock-count'))).data, '2/2');
+    expect(find.text('second question'), findsOneWidget);
+    expect(find.text('first question'), findsNothing);
+    await t.tap(find.byKey(const ValueKey('ai-dock-prev')));
+    await flush(t);
+    expect(find.text('first question'), findsOneWidget);
+    // The first one is answered elsewhere: the second is shown, no counter.
+    await h.ev(t, 'interaction.resolved', resolved('consumed', {'deviceId': 'dev-2', 'optionId': 'yes'}), seq: 4);
+    expect(find.text('second question'), findsOneWidget);
+    expect(find.byKey(const ValueKey('ai-dock-count')), findsNothing);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('the panel collapses to one line and opens again; it cannot be closed while pending', (t) async {
+    phone(t);
+    final h = TalkUi();
+    await h.online(t);
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
+    await flush(t);
+    await h.ev(t, 'room.state', laneState(), seq: 1);
+    await h.ev(t, 'interaction.detected', laneDetected(), seq: 2);
+    await t.tap(find.byKey(const ValueKey('ai-dock-collapse')));
+    await flush(t);
+    final line = find.byKey(const ValueKey('ai-dock-collapsed'));
+    expect(line, findsOneWidget);
+    expect(find.descendant(of: line, matching: find.textContaining('응답을 기다립니다')), findsOneWidget);
+    expect(find.byKey(const ValueKey('ai-interaction-card')), findsNothing);
+    expect(find.byKey(const ValueKey('ai-card-dismiss')), findsNothing);
+    await t.tap(line);
+    await flush(t);
+    expect(find.byKey(const ValueKey('ai-interaction-card')), findsOneWidget);
+    expect(find.byKey(const ValueKey('ai-option-0')), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
   });
 
   testWidgets('opening with no local chat loads the latest history page; button hides at the start', (t) async {
