@@ -1238,6 +1238,25 @@ impl RoomsState {
         });
     }
 
+    /// What the PC holds for `device_id`'s key with `key_fingerprint` (`approvalKey.check`):
+    /// only that device's own records are looked at. A pending key past
+    /// [`PENDING_APPROVAL_TTL`] is `None`, as if already purged.
+    pub fn approval_key_status(
+        &self,
+        device_id: &str,
+        key_fingerprint: &str,
+        now: OffsetDateTime,
+    ) -> bridge_rooms::wire::ApprovalKeyStatusKind {
+        use bridge_rooms::wire::ApprovalKeyStatusKind as S;
+        match self.find_approval_key(device_id, key_fingerprint) {
+            Some((_, k)) if k.state == ApprovalKeyState::Approved => S::Approved,
+            Some((_, k)) if k.state == ApprovalKeyState::Pending && !pending_expired(k, now) => {
+                S::Pending
+            }
+            _ => S::None,
+        }
+    }
+
     /// The approved key of a device, as challenge verification wants it (S5-2).
     pub fn approval_key(
         &self,

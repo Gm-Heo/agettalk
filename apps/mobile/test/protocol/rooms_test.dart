@@ -147,6 +147,10 @@ final Map<String, (Map<String, Object?>, Set<String>)> validEvents = {
     },
     <String>{},
   ),
+  'approvalKey.status': (
+    {'v': 1, 'fingerprint': 'sha256:${'A' * 43}', 'status': 'approved'},
+    <String>{},
+  ),
   'room.deleted': ({'v': 1, 'roomId': 'r'}, <String>{}),
   'profile.list.result': (
     {
@@ -186,7 +190,8 @@ void main() {
             'approval.challenge', 'command.state', 'output.chunk', 'log.batch',
             'stream.gap', 'log.state', 'result.truncated', 'sftp.list', 'db.result.schema',
             'db.result.rows', 'db.result.done', 'query.unsupported',
-            'approvalKey.pending', 'room.deleted', 'profile.list.result',
+            'approvalKey.pending', 'approvalKey.status', 'room.deleted',
+            'profile.list.result',
           }.contains(t),
         )),
       );

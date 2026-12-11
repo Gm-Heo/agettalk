@@ -227,6 +227,7 @@ Status: **초안 — S5-2부터 daemon에 연결됨(§10.8).** Rust 정의: `cra
 | `approval.sign` | `{challengeId, signature}`. `signature`는 표준 base64(패딩 필수, 정규형)로 96자 이하이고, DER로 72 B 이하다 | 그 challenge의 기기 |
 | `command.cancel` · `log.stop` · `session.keepalive` | `{roomId, requestId?}` | 방 ACL. `log.stop`은 `query` 권한이 있는 **세션 소유 기기**만(§10.10) |
 | `approvalKey.enroll` | `{spkiDer, popSignature}`. 둘 다 표준 base64이고 SPKI는 정확히 91 B(아래 형식)다 → `approvalKey.pending` | 연결된 기기 |
+| `approvalKey.check` | `{fingerprint}`. 이 휴대폰이 가진 승인 키의 지문(`sha256:` + base64url 43자, 정확히 이 형식) → `approvalKey.status`(§10.3 "승인 키 상태") | 연결된 기기(항상 TLS principal 자신의 키만) |
 | `profile.list` | `{}`. 필드가 없고, 보내면 `proto.invalid`다. 답은 `profile.list.result`(§10.5). 같은 기기 재확인과 방 프레임 속도 제한(§10.5)을 다른 방 메시지와 똑같이 거친다 | 기기 `room.create`. 없으면 `perm.denied` |
 
 ### 10.3 승인 키와 challenge 서명 (approve-v1)
@@ -253,6 +254,8 @@ Status: **초안 — S5-2부터 daemon에 연결됨(§10.8).** Rust 정의: `cra
 - 방이나 세션이 끝나거나, 기기가 폐기되거나, 키가 바뀌거나, 프로필이 수정·비활성화되면 그 challenge는 무효가 된다.
 - **Suspend:** 두 검사 사이에 벽시계가 단조 시계보다 15초 넘게 더 가면(PC 절전 등) 모든 challenge를 만료시키고 원격 세션을 닫는다(`session.ended` reason `suspended`). 벽시계가 앞으로 튀는 경우(NTP 보정)도 같게 다루며, 이 규칙은 무엇도 늘리지 않는다.
 - **승인 키 등록:** `popSignature`는 `LP("agettalk-approve-enroll-v1") ‖ LP(bridgeId) ‖ LP(deviceId) ‖ LP(spkiDer)`에 대한 서명이다. 검증되면 `pending`으로 저장하고 `approvalKey.pending{enrollmentId, serverNonce, fingerprint}`를 보낸다. `serverNonce`는 키를 받은 **뒤에** 만든 32 B다. PC와 폰이 함께 보여 주는 6자리 코드는 `decimal6(SHA-256(LP("agettalk-approve-code-v1") ‖ LP(bridgeId) ‖ LP(deviceId) ‖ LP(spkiDer) ‖ LP(serverNonce)))`이고, `decimal6`은 §2.1과 같다. 소유자가 PC에서 대조해 승인해야 키가 `approved`가 된다. `fingerprint`는 `sha256:` 뒤에 base64url(SHA-256(SPKI))을 붙인 값이다.
+- **승인 키 상태 (2026-12-11):** 휴대폰은 PC가 자기 키를 승인했는지 `approvalKey.check{fingerprint}`로 묻고, Bridge는 `approvalKey.status{fingerprint, status}`로 답한다. `status`는 `approved`(PC 승인, 서명을 이 키로 검증), `pending`(등록됨, PC 대조 대기, 만료 전), `none`(이 기기에 그 지문의 키가 없음: 등록 안 함, 다른 키로 바뀜, 대기 만료, 이미 지움) 중 하나다. 조회는 **TLS principal 기기의 기록만** 보며 다른 기기의 키·지문·개수는 어떤 답에도 드러나지 않는다(다른 기기의 지문을 물어도 `none`). PC 소유자가 기기의 키를 승인하거나 지우면 Bridge는 그 기기의 열린 연결마다 `approvalKey.status`(`approved` / `revoked`, `clientRequestId` 없음)를 보낸다(최선 노력: 연결이 없으면 보내지 않고, 휴대폰은 연결할 때마다 다시 묻는다). 휴대폰은 자기 키의 지문과 같을 때만 반영하고, 다른 지문의 알림이면 다시 묻는다. 휴대폰은 `approval.signature_invalid`를 받거나 등록이 거부되면 다시 묻는다.
+  - **다시 등록할 때:** 휴대폰의 네이티브 `approvalKey.create`는 이전 키를 **먼저 지우고** 새 키를 만든다. PC는 새 키를 승인할 때까지 이전에 승인한 키로 검증하므로, 그 사이(또는 등록이 `rate.limited` 등으로 거부되어 새 키가 PC에 없을 때) 모든 서명은 `approval.signature_invalid`다. 휴대폰은 이 상태를 `none`/`pending`으로 알아 "다시 등록 필요" / "PC 승인 대기"로 보이고, PC가 승인한 키가 있으면 다시 등록 전에 확인을 받는다. Bridge 로그에는 서명이 맞지 않을 때 승인된 키의 지문이 남는다(`approved_key=sha256:...`).
 - **교차 언어 벡터:** 아래 입력을 쓴다.
   - bridgeId `00000000-0000-4000-8000-000000000001`, deviceId `dev-a`, challengeId `ch-00112233445566778899aabbccddeeff`, requestId `req-1`
   - kind `ssh.exec`, roomId `room-1`, sessionId `sess-1`, generation 3
@@ -307,6 +310,7 @@ Status: **초안 — S5-2부터 daemon에 연결됨(§10.8).** Rust 정의: `cra
 | `db.result.schema` / `db.result.rows` / `db.result.done` | `{roomId, requestId, columns:[{name,type}]}` / `{roomId, requestId, rows:[[{t, v?, len?, trunc?}]], seq}` / `{roomId, requestId, rowCount, affected?, elapsedMs}` |
 | `query.unsupported` | `{roomId, suggestions}` |
 | `approvalKey.pending` | `{enrollmentId, serverNonce, fingerprint}` |
+| `approvalKey.status` | `{fingerprint, status}`. `status`는 `approved` / `pending` / `revoked` / `none`(§10.3 "승인 키 상태"). `approvalKey.check`의 답(그 `clientRequestId`)이거나, PC가 이 기기의 키를 승인(`approved`)·삭제(`revoked`)했을 때의 알림(`clientRequestId` 없음). 이 기기 자신의 키에 대한 것뿐이다 |
 | `room.deleted` | `{roomId}`. `room.delete`가 저장된 뒤 그 기기에 보내는 답 |
 | `profile.list.result` | `{items:[{profileId, name, kind, dialect?, envLabel?, display}]}`. 사용 중인(비활성이 아닌) 프로필만, `profileId` 순서. `kind`는 `ssh`/`db`, `dialect`는 DB만(`mysql`/`mariadb`/`postgres`/`oracle`), `envLabel`은 `prod`/`dev`. `display`는 `user@host:port`, DB는 뒤에 `/database`, 터널이 있으면 ` via user@hop:port`. 프로필에는 별도 이름이 없어 `name`은 SSH는 호스트, DB는 데이터베이스 이름이다. **비밀, keyId, authMethod, readOnly, TLS 앵커·서버 이름, 등록 로그 경로, digest는 절대 넣지 않는다(§10.7)** |
 
@@ -364,7 +368,7 @@ Oracle(2026-12-03): `db.tls_required`는 `tcps`가 아닌 연결(평문 `tcp`)�
   - 필드 이름: `sshPassword`, `sshPassphrase`(키 인증), `dbPassword`. SSH 경유 DB는 SSH와 DB 비밀을 따로 받는다.
   - `secret.submit`: 시도를 시작한 기기만(다른 기기·모르는 시도 = `perm.denied`, 값 폐기, 시도 영향 없음). `(attemptId, field)`마다 한 번(반복 = `proto.duplicate`). 인증 실패 = `auth.remote_failed` + 세션 종료, 새 연결은 새 승인과 새 비밀.
   - keyboard-interactive(OTP 등, 2026-12-08 L2): 연결 승인 뒤 미리 묻는 비밀이 없으면 `secret.request` 없이 바로 `authenticating`이 되고, 서버가 묻는 라운드마다 `secret.request{fields:[{field:"kbd-<라운드>-<번호>", prompt:<서버 질문>, echo}]}`가 온다. 라운드는 최대 4번, 라운드당 질문 4개까지(`kbd-1-1`…`kbd-4-4`). 질문 문구는 제어문자를 지우고 한 줄로 만들어 256 B로 자른다(비면 필드 이름). 답은 다른 비밀과 같다(`secret.submit`, 저장·로그 없음, 보낸 뒤 지움). 질문이 4개를 넘으면 `proto.not_implemented`, 라운드가 4번을 넘거나 서버가 거부하면 `auth.remote_failed`이고 세션이 끝난다. 질문 없는 안내 라운드는 빈 답으로 넘긴다. 휴대폰은 `authenticating` 상태에서도 첫 `secret.request`를 받는다(필드가 모두 `kbd-`일 때만). Oracle 프로필(2026-12-03)은 연결한다: 프로필의 DB 이름이 Oracle **서비스 이름**이다(Oracle 프로필만 영문·숫자·`_`·`.`·`$`·`#`·`-`, 예: `pdb1.example.com`. 다른 DB는 영문·숫자·`_` 그대로). TLS(`tcps`)만, SSH 터널 또는 검사한 주소로만 연결하고, 결과 셀 모양은 PostgreSQL과 같다(LOB은 형식과 크기만).
-- **시도 제한:** (기기, 방)마다 인증 실패 후 1·2·4·8초 지연, 5번 실패면 15분 잠금, Bridge 전체 시간당 인증 30번, **기기마다 시간당 10번**, 한 기기가 1시간 안에 두 방에서 잠기면 그 기기의 모든 방(`rate.limited`, §10.9). `approvalKey.enroll`은 기기당 10분에 3번. 활성 세션 Bridge당 8개, 기기당 4개.
+- **시도 제한:** (기기, 방)마다 인증 실패 후 1·2·4·8초 지연, 5번 실패면 15분 잠금, Bridge 전체 시간당 인증 30번, **기기마다 시간당 10번**, 한 기기가 1시간 안에 두 방에서 잠기면 그 기기의 모든 방(`rate.limited`, §10.9). `approvalKey.enroll`은 기기당 10분에 3번(거부된 시도도 센다. PC 소유자가 그 기기의 승인 키를 지우면 그 기기의 횟수는 다시 0부터, 2026-12-11). 활성 세션 Bridge당 8개, 기기당 4개.
 - **명령:** 일반 조회는 SFTP 목록(`sftp.list`), 등록된 로그의 마지막 N줄(`log.batch`, 200줄·64 KiB 묶음), 관리 cwd 이동·확인(`cwd.updated`), DB 고정 metadata 조회. `실시간 로그 보여줘`·`로그 중지`·`log.stop`은 §10.10(`room.delete`는 §10.9). `@c` 직접 명령: `command.prepared{policy}` → `auto_readonly`면 감사 기록 → `start_direct`(현재 규칙·cwd로 재분류) → 실행. `approval_required`면 `approval.challenge`(소유 기기에만) → `approval.sign` → 감사 기록 → `CommandBook::start` → 실행. **감사 기록을 쓰지 못하면 `command.state{rejected}`이고 실행하지 않는다.** 서명이 거부되면(다른 기기의 서명 시도 제외) 그 명령은 `rejected`, 연결 승인이면 세션 종료.
   - 진행: `command.state{executing}` → `output.chunk`(32 KiB, ANSI·OSC·제어문자 제거, 스트림별) / `db.result.schema` → `db.result.rows`(50행씩) → `result.truncated{rows|bytes}` → `db.result.done` → `command.state{completed|failed|cancelled|unknown, exitCode?}`. 단순 `cd <경로>`는 관리 cwd 이동으로 처리한다.
   - DB 셀 태그에 PostgreSQL의 `bool`(v `"true"`/`"false"`)과 `other`(v = 형식 이름, `len` = 크기)가 추가되었다.

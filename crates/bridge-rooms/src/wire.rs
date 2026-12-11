@@ -277,6 +277,23 @@ pub struct ApprovalKeyEnroll {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ApprovalKeyCheckWire {
+    fingerprint: String,
+}
+
+/// `approvalKey.check{fingerprint}`: `sha256:` + base64url (no padding) of SHA-256(SPKI), the
+/// form of [`ApprovalPublicKey::fingerprint`]. Checked to be exactly that shape.
+fn approval_key_fingerprint(s: &str) -> Result<(), ProtocolError> {
+    let ok = s.strip_prefix("sha256:").is_some_and(|b| {
+        URL_SAFE_NO_PAD
+            .decode(b)
+            .is_ok_and(|d| d.len() == 32 && URL_SAFE_NO_PAD.encode(&d) == b)
+    });
+    if ok { Ok(()) } else { Err(invalid("fingerprint")) }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct SecretSubmitMeta {
     attempt_id: String,
     field: String,
@@ -332,6 +349,8 @@ pub enum RoomCommand {
     SessionKeepalive(RoomRequestRef),
     ApprovalKeyEnroll(ApprovalKeyEnroll),
     ProfileList,
+    /// `approvalKey.check{fingerprint}`: the state of the sender's own key with that fingerprint.
+    ApprovalKeyCheck(String),
 }
 
 /// `profile.list {}`: no field at all.
@@ -480,6 +499,11 @@ pub fn parse_room_command(
         "profile.list" => {
             let _: ProfileListWire = payload(v)?;
             RoomCommand::ProfileList
+        }
+        "approvalKey.check" => {
+            let p: ApprovalKeyCheckWire = payload(v)?;
+            approval_key_fingerprint(&p.fingerprint)?;
+            RoomCommand::ApprovalKeyCheck(p.fingerprint)
         }
         _ => return Ok(None),
     };
@@ -1106,6 +1130,40 @@ event!(
     }
 );
 
+/// What the PC holds for one approval key of the device it is sent to (PROTOCOL §10.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalKeyStatusKind {
+    /// The PC owner approved it: challenges are verified with it.
+    Approved,
+    /// Enrolled, waiting for the PC owner to compare the code.
+    Pending,
+    /// The PC owner removed it (sent when that happens).
+    Revoked,
+    /// The PC has no key of this device with that fingerprint (never enrolled, replaced, an
+    /// expired enrollment, or removed earlier).
+    None,
+}
+
+impl ApprovalKeyStatusKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Pending => "pending",
+            Self::Revoked => "revoked",
+            Self::None => "none",
+        }
+    }
+}
+
+event!(
+    "approvalKey.status",
+    ApprovalKeyStatusEvent {
+        fingerprint: String,
+        /// [`ApprovalKeyStatusKind::as_str`].
+        status: &'static str,
+    }
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1172,7 +1230,61 @@ mod tests {
                 "approvalKey.enroll",
                 json!({"spkiDer":STANDARD.encode(k.spki()),"popSignature":STANDARD.encode(k.sign(b"x"))}),
             ),
+            (
+                "approvalKey.check",
+                json!({"fingerprint": ApprovalPublicKey::from_spki_der(&k.spki()).unwrap().fingerprint()}),
+            ),
         ]
+    }
+
+    /// `approvalKey.check`: only the exact `sha256:` + 43 base64url form of a key fingerprint;
+    /// `approvalKey.status` carries the fingerprint and one of the four words.
+    #[test]
+    fn approval_key_check_and_status() {
+        let k = TestKey::new();
+        let fp = ApprovalPublicKey::from_spki_der(&k.spki())
+            .unwrap()
+            .fingerprint();
+        let v = json!({ "fingerprint": fp });
+        match ok("approvalKey.check", v) {
+            RoomCommand::ApprovalKeyCheck(f) => assert_eq!(f, fp),
+            other => panic!("{other:?}"),
+        }
+        let body = fp.strip_prefix("sha256:").unwrap().to_owned();
+        for bad in [
+            body.clone(),
+            format!("SHA256:{body}"),
+            format!("sha256:{body}="),
+            format!("sha256:{}", &body[1..]),
+            format!("sha256:{body}A"),
+            format!("sha256:{}", body.replace(|c: char| c.is_ascii_alphanumeric(), "+")),
+            String::new(),
+        ] {
+            assert!(
+                parse("approvalKey.check", json!({ "fingerprint": bad })).is_err(),
+                "{bad}"
+            );
+        }
+        let ev = ApprovalKeyStatusEvent {
+            v: EVENT_VERSION,
+            fingerprint: fp.clone(),
+            status: ApprovalKeyStatusKind::Approved.as_str(),
+        };
+        assert_eq!(ApprovalKeyStatusEvent::TYPE, "approvalKey.status");
+        assert_eq!(
+            ev.to_payload().unwrap(),
+            json!({"v": 1, "fingerprint": fp, "status": "approved"})
+        );
+        let words: Vec<_> = [
+            ApprovalKeyStatusKind::Approved,
+            ApprovalKeyStatusKind::Pending,
+            ApprovalKeyStatusKind::Revoked,
+            ApprovalKeyStatusKind::None,
+        ]
+        .iter()
+        .map(|s| s.as_str())
+        .collect();
+        assert_eq!(words, ["approved", "pending", "revoked", "none"]);
     }
 
     #[test]

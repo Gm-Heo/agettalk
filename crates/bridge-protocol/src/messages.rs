@@ -52,7 +52,7 @@ pub struct Empty {}
 /// here: `bridge_rooms::wire::parse_room_command` does that with the raw frame bytes (duplicate
 /// keys, `secret.submit` zeroization). Includes `room.create`, whose payload is the §10.2 one
 /// `{profileId, name, strict?}` (the earlier `{name, profileId, cwd?}` is gone).
-pub const ROOM_COMMAND_TYPES: [&str; 13] = [
+pub const ROOM_COMMAND_TYPES: [&str; 14] = [
     "room.create",
     "room.delete",
     "room.attach",
@@ -66,6 +66,8 @@ pub const ROOM_COMMAND_TYPES: [&str; 13] = [
     "session.keepalive",
     "approvalKey.enroll",
     "profile.list",
+    // The PC's view of this device's own approval key (answer: `approvalKey.status`).
+    "approvalKey.check",
 ];
 
 /// Types of the AI talk group (PROTOCOL §12.2, capability `ai.group.v1`). Their payloads are

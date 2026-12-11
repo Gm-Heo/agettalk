@@ -706,3 +706,99 @@ async fn a_restart_ends_the_prompts_left_open() {
         "not a request of this run"
     );
 }
+
+/// A pending approval key of `device`: a newer enrollment the PC owner has not approved (yet).
+/// The phone's Secure Enclave / Keystore then holds only this key: creating it deleted the old.
+fn enroll_pending(r: &Rig, device: &str) -> KeyPair {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let rec = ApprovalKeyRecord {
+        device_id: device.into(),
+        spki: key.subject_public_key_info(),
+        state: ApprovalKeyState::Pending,
+        code_nonce: [2; 32],
+        enrolled_at: OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap(),
+    };
+    r.live
+        .rooms
+        .lock()
+        .unwrap()
+        .records
+        .approval_keys
+        .insert(rec.row_id(), rec);
+    key
+}
+
+fn fingerprint(key: &KeyPair) -> String {
+    bridge_rooms::challenge::ApprovalPublicKey::from_spki_der(&key.subject_public_key_info())
+        .unwrap()
+        .fingerprint()
+}
+
+/// `approvalKey.check`, as the service routes it.
+fn check_cmd(r: &Rig, rec: &DeviceRecord, fp: &str, crid: &str) -> ServerEvent {
+    let payload = json!({ "fingerprint": fp });
+    let raw = serde_json::to_vec(&json!({"type": "approvalKey.check", "payload": payload})).unwrap();
+    let frame = RoomFrame {
+        kind: "approvalKey.check".into(),
+        payload,
+    };
+    r.live
+        .handle(rec, &raw, frame, None, crid)
+        .expect("an answer")
+}
+
+/// Device report 2026-12-11 (iPhone, Claude Code's folder trust menu, `approval.signature_invalid`).
+/// The signing input the phone builds from the `approval.challenge` JSON alone (the verbatim
+/// Windows folder `\\?\D:\w`, the cursor menu excerpt with `❯`) is the server's: signed with the
+/// approved key it is consumed. Signed with the phone's newer key (enrolled again but not
+/// approved on the PC, so the server still verifies with the old approved one) it is
+/// `approval.signature_invalid`, the error seen on the device. `approvalKey.check` tells the
+/// phone that its key is `pending` and the old one `approved`, about this device's keys only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_menu_signature_verifies_only_with_the_approved_key() {
+    const TRUST: &str = "Trust?\r\n\u{276f} No, exit\r\n  Yes, I trust this folder\r\n";
+    let r = rig().await;
+    let (_g, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let approved = enroll(&r, A);
+    let newer = enroll_pending(&r, A);
+    let det = prompt(&r, &mut rx, &room, TRUST.as_bytes()).await;
+    assert_eq!(det["kind"], "menu", "{det:?}");
+    assert_eq!(det["signOptions"], json!(["1", "2"]));
+    let id = det["requestId"].as_str().unwrap().to_owned();
+
+    // The phone holds the newer key: refused exactly as on the device, nothing written.
+    let c = answer(&r, &approver(A), &det, "2", "c-1").payload;
+    assert_eq!(c["kind"], "ai.approve", "{c:?}");
+    assert_eq!(c["cwd"], r"\\?\D:\w");
+    assert!(c["text"].as_str().unwrap().contains("\u{276f} No, exit"));
+    assert_eq!(
+        code(&sign_cmd(&r, &approver(A), &c, &sign(&newer, &c), "c-2")),
+        "approval.signature_invalid"
+    );
+    assert!(r.launch.last().written().is_empty());
+    assert_eq!(r.ai().approvals_state(&id), Some("pending"));
+
+    // What a phone learns: only about its own keys.
+    let status = |fp: &str, rec: &DeviceRecord, crid: &str| {
+        let ev = check_cmd(&r, rec, fp, crid);
+        assert_eq!(ev.kind, "approvalKey.status", "{:?}", ev.payload);
+        assert_eq!(ev.client_request_id.as_deref(), Some(crid));
+        assert_eq!(ev.payload["fingerprint"], fp);
+        ev.payload["status"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(status(&fingerprint(&newer), &approver(A), "k-1"), "pending");
+    assert_eq!(status(&fingerprint(&approved), &approver(A), "k-2"), "approved");
+    assert_eq!(status(&fingerprint(&approved), &approver(B), "k-3"), "none");
+    let stranger = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    assert_eq!(status(&fingerprint(&stranger), &approver(A), "k-4"), "none");
+
+    // The same request and fields, signed with the approved key: consumed.
+    let c = answer(&r, &approver(A), &det, "2", "c-3").payload;
+    let ok = sign_cmd(&r, &approver(A), &c, &sign(&approved, &c), "c-4");
+    assert_eq!(ok.kind, "approval.resolved", "{:?}", ok.payload);
+    assert_eq!(ok.payload["optionId"], "2");
+    next(&mut rx, resolved(&id, "consumed")).await;
+}

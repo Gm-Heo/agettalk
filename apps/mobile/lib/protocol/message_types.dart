@@ -24,6 +24,7 @@ abstract final class MessageTypes {
   static const String logStop = 'log.stop';
   static const String sessionKeepalive = 'session.keepalive';
   static const String approvalKeyEnroll = 'approvalKey.enroll';
+  static const String approvalKeyCheck = 'approvalKey.check';
   static const String profileList = 'profile.list';
 
   // 서버 → 클라이언트 (§3.2)
@@ -60,6 +61,7 @@ abstract final class MessageTypes {
   static const String dbResultDone = 'db.result.done';
   static const String queryUnsupported = 'query.unsupported';
   static const String approvalKeyPending = 'approvalKey.pending';
+  static const String approvalKeyStatus = 'approvalKey.status';
   static const String roomDeleted = 'room.deleted';
   static const String profileListResult = 'profile.list.result';
 
@@ -146,7 +148,7 @@ abstract final class MessageTypes {
   static const String serverKeyAck = 'server.keyAck';
   static const String serverKeyAcked = 'server.keyAcked';
 
-  /// §10.2 의 13개 type (Rust `bridge_protocol::ROOM_COMMAND_TYPES` 와 같다).
+  /// §10.2 의 14개 type (Rust `bridge_protocol::ROOM_COMMAND_TYPES` 와 같다).
   static const Set<String> roomCommands = {
     roomCreate,
     roomDelete,
@@ -161,6 +163,7 @@ abstract final class MessageTypes {
     sessionKeepalive,
     approvalKeyEnroll,
     profileList,
+    approvalKeyCheck,
   };
 
   static const Set<String> clientToServer = {
@@ -238,6 +241,7 @@ abstract final class MessageTypes {
     dbResultDone,
     queryUnsupported,
     approvalKeyPending,
+    approvalKeyStatus,
     roomDeleted,
     profileListResult,
     messageAccepted,

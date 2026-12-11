@@ -144,6 +144,41 @@ class _RoomListScreenState extends State<RoomListScreen> {
     }
   }
 
+  /// 승인 키 등록. PC 가 이미 승인한 키가 있으면 먼저 묻는다: 새 키를 만들면 이 휴대폰의 승인된
+  /// 키가 지워지고, PC 에서 새 키를 승인할 때까지 서명이 거부된다.
+  Future<void> _enroll() async {
+    if (repo.serverKeyStatus == ServerKeyStatus.approved) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('승인 키 다시 등록'),
+          content: const Text(
+            '이 휴대폰의 승인 키는 이미 PC에서 승인되었습니다.\n'
+            '새 키를 만들면 지금 키는 지워지고, PC에서 새 키를 승인할 때까지 '
+            '승인 서명이 거부됩니다.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('취소'),
+            ),
+            FilledButton(
+              key: const ValueKey('enroll-again-confirm'),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('새 키 만들기'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+    }
+    try {
+      await repo.enrollApprovalKey();
+    } on Object catch (_) {
+      _snack('지금은 등록할 수 없습니다');
+    }
+  }
+
   Future<bool?> _confirmDelete(String body) {
     return showDialog<bool>(
       context: context,
@@ -207,9 +242,7 @@ class _RoomListScreenState extends State<RoomListScreen> {
           _keyStatusStage = e.stage;
           _keyStatus = _readKeyStatus();
         }
-        void enroll() => repo.enrollApprovalKey().catchError((Object _) {
-          _snack('지금은 등록할 수 없습니다');
-        });
+        void enroll() => unawaited(_enroll());
         final railActions = hasRail
             ? [
                 if (showTalk)
@@ -324,7 +357,11 @@ class _RoomListScreenState extends State<RoomListScreen> {
                   icon: Icons.error_outline,
                   text: '방을 만들지 못했습니다: ${errorLabel(repo.createError!)}',
                 ),
-              _ApprovalKeyPanel(status: _keyStatus!, enrollment: e),
+              _ApprovalKeyPanel(
+                status: _keyStatus!,
+                enrollment: e,
+                server: repo.serverKeyStatus,
+              ),
               SectionLabel(
                 'ROOMS',
                 trailing: noRooms
@@ -395,15 +432,23 @@ String _enrollLabel(EnrollmentStage s) => switch (s) {
   EnrollmentStage.creating => '키 만드는 중',
   EnrollmentStage.sent => 'Bridge로 보냄',
   EnrollmentStage.pending => 'PC 승인 대기',
+  EnrollmentStage.approved => 'PC에서 승인됨',
   EnrollmentStage.failed => '실패',
 };
 
 /// 승인 키: 이 휴대폰에 키가 있는지(`approvalKey.status`)와 진행 중인 등록.
 class _ApprovalKeyPanel extends StatelessWidget {
-  const _ApprovalKeyPanel({required this.status, required this.enrollment});
+  const _ApprovalKeyPanel({
+    required this.status,
+    required this.enrollment,
+    required this.server,
+  });
 
   final Future<ApprovalKeyStatus> status;
   final EnrollmentView enrollment;
+
+  /// PC 가 이 키를 어떻게 갖고 있는지(`approvalKey.status`). 모르면 null.
+  final ServerKeyStatus? server;
 
   @override
   Widget build(BuildContext context) {
@@ -420,8 +465,21 @@ class _ApprovalKeyPanel extends StatelessWidget {
             : data == null
             ? ('승인 키 상태를 읽지 못했습니다', Tone.warn, false)
             : switch (data.state) {
-                // 키가 이 휴대폰에 있다는 뜻일 뿐, PC 가 등록을 승인했는지는 PC 에서 확인한다.
-                ApprovalKeyState.ready => ('이 휴대폰에 승인 키 있음', Tone.accent, true),
+                // PC 의 상태(`approvalKey.status`)를 알면 그것을, 모르면 키가 있다는 것만 보인다.
+                ApprovalKeyState.ready => switch (server) {
+                  ServerKeyStatus.approved => ('승인 키: PC에서 승인됨', Tone.accent, true),
+                  ServerKeyStatus.pending => (
+                    '승인 키: PC 승인 대기 · PC에서 코드를 대조해 승인하세요',
+                    Tone.warn,
+                    false,
+                  ),
+                  ServerKeyStatus.revoked || ServerKeyStatus.none => (
+                    '이 휴대폰의 키는 PC에서 승인되지 않았습니다 · 다시 등록 필요',
+                    Tone.danger,
+                    true,
+                  ),
+                  null => ('이 휴대폰에 승인 키 있음', Tone.accent, true),
+                },
                 ApprovalKeyState.none => ('승인 키 없음 · 메뉴에서 등록', Tone.neutral, false),
                 ApprovalKeyState.invalidated => (
                   '승인 키 무효 (생체 정보 변경 등) · 다시 등록하세요',

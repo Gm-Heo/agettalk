@@ -570,6 +570,8 @@ impl AiLive {
         };
         // Revocation is checked here too (read before the rooms mutex).
         let active = live.backend.device_active(device);
+        // For the log line of a signature that does not verify (a public fingerprint only).
+        let approved_fp: Option<String>;
         let verified = {
             let Some(mut g) = live.rooms.lock() else {
                 return refuse(RoomError::Internal.code());
@@ -580,6 +582,7 @@ impl AiLive {
             } else {
                 None
             };
+            approved_fp = key.as_ref().map(|k| k.key.fingerprint());
             // A lane's ACL is its group's, read now (SEC-TALK-04).
             let Some(acl) = st.ai_acl(h.room_id()).cloned() else {
                 return refuse(RoomError::PermDenied.code());
@@ -598,6 +601,15 @@ impl AiLive {
             // Only a signature that does not verify counts (not an expired challenge, a key
             // that is not enrolled, a permission, a stale binding).
             if e == RoomError::ApprovalSignatureInvalid {
+                // The signed fields are the challenge's own, so this is almost always a phone
+                // whose key is not the one approved on the PC (a newer enrollment that was not
+                // approved): the phone's `approvalKey.check` tells it so.
+                tracing::warn!(
+                    device = %device,
+                    room = %req.room_id,
+                    approved_key = approved_fp.as_deref().unwrap_or("-"),
+                    "approval signature did not verify against this device's approved key"
+                );
                 self.sign_failed(&req.room_id, &entry.request_id, device);
             }
             return refuse(e.code());
