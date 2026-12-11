@@ -49,6 +49,7 @@ sealed class IncomingEvent {
     if (e.sequence == null) return false;
     // 작업·스케줄 단체방 이벤트(§13)도 기록의 한 줄이다(새 형식 하나로 연결을 닫지 않는다).
     if (talkOrchPersistedTypes.contains(e.type)) return true;
+    if (talkGroupPersistedTypes.contains(e.type)) return true;
     if (!aiPersistedTypes.contains(e.type)) return false;
     return switch (e.type) {
       // SSH·DB 방과 같은 이름: AI 형식으로 보이는 것만.

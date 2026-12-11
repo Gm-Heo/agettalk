@@ -17,6 +17,10 @@ enum PendingReplyEnd {
 
   /// [PendingReply.timeout] 동안 답이 없었다(저절로 다시 보내지 않는다).
   noReply,
+
+  /// 이어 답하기의 그 단계가 넘겨졌거나 취소됐다([PendingReply.endReason]: `relay.step.reason` 또는
+  /// `superseded`).
+  skipped,
 }
 
 class PendingReply {
@@ -41,6 +45,12 @@ class PendingReply {
   /// 답 없이 끝났다(그 까닭). null 이면 기다리는 중(시간 초과는 [endAt]).
   PendingReplyEnd? end;
 
+  /// [PendingReplyEnd.skipped] 의 이유(`no_reply`·`next`·…·`superseded`). 표시용.
+  String? endReason;
+
+  /// 이어 답하기에서 아직 차례가 오지 않았다: 시간 초과를 세지 않는다(차례가 오면 [since] 부터 다시).
+  bool held = false;
+
   /// 보내기의 seq 를 알았다(가장 이른 것만 기준으로 둔다).
   void noteSeq(int? seq) {
     acknowledged = true;
@@ -56,11 +66,11 @@ class PendingReply {
 
   /// 지금 보일 끝(없으면 점 세 개).
   PendingReplyEnd? endAt(Duration now) =>
-      end ?? (now - since >= timeout ? PendingReplyEnd.noReply : null);
+      end ?? (!held && now - since >= timeout ? PendingReplyEnd.noReply : null);
 
-  /// 시간 초과까지 남은 시간(이미 끝났으면 null).
+  /// 시간 초과까지 남은 시간(이미 끝났거나 차례를 기다리면 null).
   Duration? remaining(Duration now) {
-    if (endAt(now) != null) return null;
+    if (held || endAt(now) != null) return null;
     return timeout - (now - since);
   }
 }

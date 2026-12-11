@@ -171,6 +171,9 @@ pub(in crate::rooms::live) enum SeqIn {
         creator: String,
         /// Boxed: an event is much larger than the other variants.
         ev: Box<AiEvent>,
+        /// A group lane's `message.output`: whether the room's agents may read it, as the
+        /// group decided when it saw the event in order (`AiLive::group_observe`).
+        relay: Option<bool>,
     },
     /// Events made ready elsewhere, in order (a restored room's `delivery_unknown` and
     /// `interrupted`): committed and sent like the others.
@@ -315,7 +318,9 @@ pub(super) fn accepted_event(
     super::ai_event("message.accepted", room, Some(crid), p)
 }
 
-/// Never stored, never waited for: they go straight from the pump.
+/// Never stored, never waited for: they go straight from the pump. A reply source's mark
+/// (`ReplyMark`) is internal: the pump shows it to the group's relay, and the forwarder drops
+/// it (never sent).
 pub(super) fn is_droppable(ev: &AiEvent) -> bool {
     matches!(
         ev,
@@ -324,6 +329,7 @@ pub(super) fn is_droppable(ev: &AiEvent) -> bool {
             | AiEvent::MessageDelta { .. }
             | AiEvent::OutputGap { .. }
             | AiEvent::InteractionGap { .. }
+            | AiEvent::ReplyMark { .. }
     )
 }
 
@@ -386,6 +392,7 @@ pub(super) fn group_item(
         state: None,
         persist,
         redacted: false,
+        relay: None,
         at: now_text(),
         after: group_user.map_or(After::None, After::GroupUser),
     }
@@ -404,9 +411,16 @@ pub(in crate::rooms::live) struct Item {
     state: Option<(Phase, u32)>,
     persist: bool,
     redacted: bool,
+    /// A lane `message.output` of an AI talk group: whether the room's agents may read it
+    /// (`get_messages`; design `ai-talk-group.md` §6.1, SEC-TALK-16). Stored beside the
+    /// payload (`"r"`), never in it, so never sent. `None`: not such an output (nothing stored).
+    relay: Option<bool>,
     at: String,
     after: After,
 }
+
+/// The stored body's key of [`Item::relay`].
+pub(in crate::rooms::live) const RELAY_KEY: &str = "r";
 
 impl Item {
     fn body(&self) -> Vec<u8> {
@@ -414,7 +428,11 @@ impl Item {
             .lease
             .as_ref()
             .map(|l| json!({"h": l.holder_device_id, "e": l.expires_at_ms}));
-        serde_json::to_vec(&json!({"t": self.at, "p": self.payload, "l": l})).unwrap_or_default()
+        let mut b = json!({"t": self.at, "p": self.payload, "l": l});
+        if let Some(r) = self.relay {
+            b[RELAY_KEY] = json!(r);
+        }
+        serde_json::to_vec(&b).unwrap_or_default()
     }
 }
 
@@ -835,6 +853,7 @@ impl AiLive {
                     state,
                     persist: true,
                     redacted: false,
+                    relay: None,
                     at: at.clone(),
                     after: After::None,
                 };
@@ -912,6 +931,8 @@ impl AiLive {
             Value::Null,
         );
         let cleared = json!({"v": wire::EVENT_VERSION, "roomId": room});
+        // A lane's history cleared: its chat room's relay transcript goes too (SEC-TALK-16).
+        self.relay_history_cleared(live, &room);
         {
             let mut s = self.seq_state();
             s.forget(&room);
@@ -931,6 +952,7 @@ impl AiLive {
             state,
             persist: true,
             redacted: false,
+            relay: None,
             at: at.clone(),
             after: After::None,
         };
@@ -991,6 +1013,7 @@ impl AiLive {
                 is_state: false,
                 state: None,
                 redacted: false,
+                relay: None,
                 at: at.clone(),
                 after: After::None,
             })
@@ -1115,7 +1138,13 @@ impl AiLive {
     /// lane's events also name their group, agent and turn (design §4.3, PROTOCOL §12.3):
     /// `groupId`, `agentId`, `turn{groupMessageId}` (the last message written to the lane), and
     /// a lane `message.delivery` its `groupMessageId`.
-    fn prepare(&self, live: &Arc<Live>, creator: String, ev: AiEvent) -> Option<Item> {
+    fn prepare(
+        &self,
+        live: &Arc<Live>,
+        creator: String,
+        ev: AiEvent,
+        relay: Option<bool>,
+    ) -> Option<Item> {
         let mut it = self.prepare_event(live, creator, ev)?;
         let Some(tag) = self.lane_tag(live, &it.room) else {
             return Some(it);
@@ -1147,6 +1176,11 @@ impl AiLive {
         // approve-v1 binding is unchanged).
         let _ = tag;
         self.tag_lane_payload(live, &it.room, &mut it.payload);
+        // A lane reply's class for `get_messages` (stored beside the payload, never sent): what
+        // the group said; none is "not readable" there.
+        if it.kind == "message.output" {
+            it.relay = Some(relay == Some(true));
+        }
         if INTERACTION_KINDS.contains(&it.kind) {
             self.note_card(&it.room, it.kind, &it.payload);
         }
@@ -1166,6 +1200,7 @@ impl AiLive {
             state: None,
             persist,
             redacted: false,
+            relay: None,
             at: at.clone(),
             after,
         };
@@ -1472,7 +1507,9 @@ impl AiLive {
             | AiEvent::ScreenSnapshot { .. }
             | AiEvent::MessageDelta { .. }
             | AiEvent::OutputGap { .. }
-            | AiEvent::InteractionGap { .. } => return None,
+            | AiEvent::InteractionGap { .. }
+            // Internal (the group's relay): never stored or sent.
+            | AiEvent::ReplyMark { .. } => return None,
         })
     }
 
@@ -1489,7 +1526,9 @@ impl AiLive {
         for x in batch {
             match x {
                 SeqIn::Flush(tx) => flushes.push(tx),
-                SeqIn::Event { creator, ev } => items.extend(self.prepare(live, creator, *ev)),
+                SeqIn::Event { creator, ev, relay } => {
+                    items.extend(self.prepare(live, creator, *ev, relay));
+                }
                 SeqIn::Items(v) => items.extend(v),
                 // Never batched (the sequencer takes a clear alone); fail closed if it were.
                 SeqIn::Clear { done, .. } => {

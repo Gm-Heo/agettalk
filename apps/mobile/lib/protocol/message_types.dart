@@ -110,6 +110,9 @@ abstract final class MessageTypes {
   static const String aiProjectsListResult = 'ai.projects.list.result';
   static const String agentIconResult = 'agent.icon.result';
 
+  /// 이어 답하기의 한 단계(§12.3, 영속, 본문 없음).
+  static const String relayStep = 'relay.step';
+
   // 클라이언트 → 서버, 작업·스케줄 (§13.1·§13.6, `ai.orch.v1`·`ai.sched.v1`).
   static const String taskGet = 'task.get';
   static const String taskCancel = 'task.cancel';
@@ -263,6 +266,7 @@ abstract final class MessageTypes {
     messageRouteError,
     aiProjectsListResult,
     agentIconResult,
+    relayStep,
     taskState,
     messageAgent,
     scheduleCard,

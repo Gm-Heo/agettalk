@@ -79,11 +79,12 @@ pub struct AgentEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupMessage {
     pub seq: u64,
-    /// `message.user` (the owner) or `message.agent` (an agent through `send_message`).
+    /// `message.user` (the owner), `message.agent` (an agent through `send_message`) or
+    /// `message.output` (an agent's reply in its lane; never a screen block).
     pub kind: String,
-    /// `owner`, or the posting agent's handle.
+    /// `owner`, or the posting (replying) agent's handle.
     pub from: String,
-    /// `None`: a secret message (`redacted`), or no text.
+    /// `None`: a secret message or a masked reply (`redacted`), or no text.
     pub text: Option<String>,
     pub redacted: bool,
 }

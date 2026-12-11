@@ -1234,7 +1234,8 @@ class _UserBubble extends StatelessWidget {
                     look: DeliveryLook.ofMessage(item),
                     reason: item.reason == null ? null : aiReasonLabel(item.reason!),
                   ),
-                  if (aiLostMessage(item))
+                  // 같은 요청으로 다시 보내기(중복 없음)가 있으면 그것만 보인다: 새 보내기는 두 번 실행될 수 있다.
+                  if (aiLostMessage(item) && !retry)
                     if (item.secret || text == null)
                       const ChatMetaNote('다시 입력해 주세요', key: ValueKey('ai-resend-secret'))
                     else if (item.retried)

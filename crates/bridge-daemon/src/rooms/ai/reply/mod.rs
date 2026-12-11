@@ -74,6 +74,11 @@
 //! the replies read are [`Reply::Masked`] (no text) until a tied log shows the next text that is
 //! not secret as a user message (a reply to the secret may be logged after that text was handed
 //! over): the assistant may quote what it was given, and the secret is never kept to look for.
+//!
+//! Besides the replies, a tied log's **turn ends** are counted ([`Line::turn_end`],
+//! [`ReplySource::take_turn_ends`]): the actor turns them into `AiEvent::ReplyMark` (never
+//! stored or sent), which the AI talk group's relay takes as "this lane's answer is complete"
+//! (design `ai-talk-group.md` §6.1). A turn end is a mark only: no text of it is used.
 
 pub mod claude;
 pub mod codex;
@@ -139,6 +144,11 @@ pub struct Line {
     /// Something else the CLI shows in its conversation, ready to post (the output of the
     /// owner's own commands as a code block, a notice of the CLI).
     pub shown: Option<String>,
+    /// The line ends the CLI's turn (its answer to a prompt is complete, or it was interrupted):
+    /// Claude Code's assistant line with a final `stop_reason`, its `[Request interrupted by
+    /// user` line; Codex's `task_complete` / `turn_aborted`. Only a tied file's lines count
+    /// ([`ReplySource::take_turn_ends`]).
+    pub turn_end: bool,
 }
 
 /// One CLI's session log: the common interface of the reply sources.
@@ -439,7 +449,9 @@ impl ReplyPlan {
         };
         let home = || get(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
         let config = match kind {
-            AdapterKind::Claude => get("CLAUDE_CONFIG_DIR").or_else(|| Some(home()?.join(".claude"))),
+            AdapterKind::Claude => {
+                get("CLAUDE_CONFIG_DIR").or_else(|| Some(home()?.join(".claude")))
+            }
             AdapterKind::Codex => get("CODEX_HOME").or_else(|| Some(home()?.join(".codex"))),
             AdapterKind::Generic | AdapterKind::Gemini => None,
         }?;
@@ -637,6 +649,8 @@ pub struct ReplySource {
     /// The conversation it follows changed (a file tied): to be remembered
     /// ([`Self::take_changed`]).
     changed: Option<Remembered>,
+    /// Turn ends read from the tied file since the last [`Self::take_turn_ends`].
+    turn_ends: u32,
 }
 
 impl ReplySource {
@@ -702,6 +716,14 @@ impl ReplySource {
         self.changed.take()
     }
 
+    /// How many turns the tied log showed ending since the last call ([`Line::turn_end`]; what
+    /// a continued CLI logs before its first write is not counted). Read after each poll: the
+    /// marks go after that poll's replies (the AI talk group's relay, design `ai-cli-rooms.md`
+    /// §6.1a).
+    pub fn take_turn_ends(&mut self) -> u32 {
+        std::mem::take(&mut self.turn_ends)
+    }
+
     pub fn with_format(
         format: Box<dyn LogFormat>,
         cwd: &str,
@@ -729,6 +751,7 @@ impl ReplySource {
             owner: String::new(),
             resumed: false,
             changed: None,
+            turn_ends: 0,
         }
     }
 
@@ -839,8 +862,7 @@ impl ReplySource {
             // Its file was dropped: the screen again.
             ScreenGate::Pass
         } else {
-            self.first_write
-                .map_or(ScreenGate::Pass, |(_, t)| until(t))
+            self.first_write.map_or(ScreenGate::Pass, |(_, t)| until(t))
         }
     }
 
@@ -855,7 +877,9 @@ impl ReplySource {
             if self.format.exact_name().is_some() || self.written.is_empty() {
                 return None;
             }
-            let since = self.first_write.map_or(self.start, |(w, _)| self.start.max(w));
+            let since = self
+                .first_write
+                .map_or(self.start, |(w, _)| self.start.max(w));
             return Some((self.written.iter().cloned().collect(), since));
         }
         let (_, wall, at) = self.unseen.front()?;
@@ -1131,7 +1155,11 @@ impl ReplySource {
             if let Some(u) = line.user.as_deref() {
                 let u = fold(u);
                 // Seen: this text and every one written before it.
-                if let Some(k) = self.unseen.iter().position(|(w, _, _)| u.contains(w.as_str())) {
+                if let Some(k) = self
+                    .unseen
+                    .iter()
+                    .position(|(w, _, _)| u.contains(w.as_str()))
+                {
                     self.unseen.drain(..=k);
                 }
                 // The text written after a secret, in a tied log: what follows is not the
@@ -1156,6 +1184,9 @@ impl ReplySource {
                 } else {
                     Reply::Text(text.to_owned())
                 });
+            }
+            if line.turn_end {
+                self.turn_ends = self.turn_ends.saturating_add(1);
             }
         }
         true

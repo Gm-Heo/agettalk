@@ -124,6 +124,13 @@ pub fn command_output(s: &str) -> Option<String> {
 /// `system` subtypes whose `content` the CLI shows as a notice.
 const NOTICES: [&str; 3] = ["informational", "api_error", "away_summary"];
 
+/// `message.stop_reason` values of an assistant line that end the turn ([`Line::turn_end`]).
+/// `tool_use` does not: the CLI goes on with the tool's result.
+const TURN_ENDS: [&str; 4] = ["end_turn", "stop_sequence", "max_tokens", "refusal"];
+
+/// The start of the user line Claude Code logs when the owner interrupts a turn.
+const INTERRUPTED: &str = "[Request interrupted by user";
+
 impl LogFormat for Claude {
     fn dirs(&self, _now: SystemTime) -> Vec<PathBuf> {
         vec![self.dir.clone()]
@@ -186,13 +193,23 @@ impl LogFormat for Claude {
             (Some("user"), Some("user")) => match content.as_str().and_then(command_output) {
                 // The output of a command the owner ran: shown, and not a text written.
                 Some(o) => out.shown = Some(o).filter(|s| !s.is_empty()),
-                None => out.user = texts(content),
+                None => {
+                    out.user = texts(content);
+                    out.turn_end = out
+                        .user
+                        .as_deref()
+                        .is_some_and(|u| u.trim_start().starts_with(INTERRUPTED));
+                }
             },
             (Some("assistant"), Some("assistant")) => {
                 // A string content is not what the CLI writes for a reply; only text blocks.
                 if content.is_array() {
                     out.assistant = texts(content);
                 }
+                out.turn_end = msg
+                    .get("stop_reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| TURN_ENDS.contains(&r));
             }
             _ => {}
         }

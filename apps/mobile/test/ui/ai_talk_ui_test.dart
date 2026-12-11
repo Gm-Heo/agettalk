@@ -576,6 +576,58 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  testWidgets('relay: order line under the message, n-th wait, skip note, relay chip on the turn', (t) async {
+    phone(t);
+    final h = TalkUi();
+    await h.online(t);
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
+    await flush(t);
+    await h.ev(
+      t,
+      'message.user',
+      groupUser(text: 'hello both', targets: const [agentCodex, agentClaude], tokens: const [], relay: true),
+      seq: 1,
+    );
+    await h.ev(t, 'message.delivery', groupDelivery(agentId: agentCodex), seq: 2);
+    await h.ev(t, 'relay.step', relayStep(agentId: agentCodex), seq: 3);
+    await h.ev(t, 'message.delivery', groupDelivery(state: 'queued'), seq: 4);
+    final order = find.byKey(const ValueKey('talk-relay-order-crid-1'));
+    expect(order, findsOneWidget);
+    String plain() => t.widget<Text>(order).textSpan!.toPlainText();
+    expect(plain(), '순서: Codex → Claude');
+    expect(find.text('Claude · ${talkRelayWaitLabel(2)}'), findsOneWidget);
+    expect(find.text('→ Codex, Claude'), findsNothing, reason: 'the order line replaces the targets');
+
+    await h.ev(t, 'relay.step', relayStep(agentId: agentCodex, state: 'skipped', reason: 'no_reply'), seq: 5);
+    await h.ev(
+      t,
+      'relay.step',
+      relayStep(step: 2, relayed: {
+        'replies': [agentCodex],
+        'earlier': 1,
+        'cut': false,
+      }),
+      seq: 6,
+    );
+    expect(plain(), '순서: Codex 응답 없음 → Claude');
+    final spans = <TextSpan>[];
+    t.widget<Text>(order).textSpan!.visitChildren((s) {
+      if (s is TextSpan && s.text != null) spans.add(s);
+      return true;
+    });
+    final codex = spans.firstWhere((s) => s.text == 'Codex');
+    final claude = spans.firstWhere((s) => s.text == 'Claude');
+    expect(codex.style?.decoration, TextDecoration.lineThrough);
+    expect(claude.style?.fontWeight, FontWeight.w700, reason: 'the agent on turn is highlighted');
+    expect(find.text('Codex 응답 없음 · Claude로 넘어감'), findsOneWidget);
+    expect(find.text('Codex 답 포함해 전달 · 지난 대화 1개 포함'), findsOneWidget);
+    expect(find.text('Claude · ${talkRelayWaitLabel(2)}'), findsNothing);
+    expect(find.byType(TalkTypingDots), findsOneWidget, reason: 'dots only on the turn');
+    expect(find.text(talkDeliveryReasonLabel('superseded')), findsNothing);
+    expect(talkDeliveryReasonLabel('superseded'), '새 메시지로 취소됨');
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('a lane awaiting ready shows a confirm button that sends room.ready to the lane', (t) async {
     phone(t);
     final h = TalkUi();

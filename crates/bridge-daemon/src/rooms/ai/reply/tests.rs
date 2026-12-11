@@ -1220,3 +1220,67 @@ fn a_resumed_log_is_never_taken_from_another_room() {
     let again = ReplySource::new(&plan("room-l5-a"), now, Instant::now()).unwrap();
     assert!(again.resumed() && again.bound(), "the same room's next start");
 }
+
+/// Turn ends (the AI talk group's relay): Claude Code's assistant line with a final
+/// `stop_reason` (`end_turn`, ...) and its interrupt line end a turn; `tool_use` does not, nor a
+/// sub-agent's line. Codex's `task_complete` and `turn_aborted` do.
+#[test]
+fn turn_end_markers() {
+    let f = Claude::new(Path::new("/c"), CWD, SESSION).unwrap();
+    let with = |reason: Option<&str>| {
+        let mut v: serde_json::Value = serde_json::from_str(&claude_assistant(
+            CWD,
+            false,
+            json!([{"type": "text", "text": "x"}]),
+        ))
+        .unwrap();
+        v["message"]["stop_reason"] = reason.map_or(serde_json::Value::Null, |r| json!(r));
+        f.parse(v.to_string().as_bytes())
+    };
+    assert!(with(Some("end_turn")).turn_end);
+    assert!(with(Some("max_tokens")).turn_end);
+    assert!(!with(Some("tool_use")).turn_end);
+    assert!(!with(None).turn_end);
+    let side = claude_assistant(CWD, true, json!([{"type": "text", "text": "x"}]));
+    assert!(!f.parse(side.as_bytes()).turn_end);
+    let stop = claude_rec(
+        "user",
+        CWD,
+        false,
+        json!({"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}),
+    );
+    assert!(f.parse(stop.as_bytes()).turn_end);
+    assert!(!f.parse(claude_user(CWD, "hello").as_bytes()).turn_end);
+
+    let c = Codex::new(Path::new("/c"));
+    let ev = |t: &str| c.parse(codex_line("event_msg", json!({"type": t})).as_bytes());
+    assert!(ev("task_complete").turn_end);
+    assert!(ev("turn_aborted").turn_end);
+    assert!(!ev("task_started").turn_end);
+    assert!(!ev("agent_message").turn_end);
+}
+
+/// Only a tied file's turn ends are counted, once each.
+#[test]
+fn a_tied_log_counts_its_turn_ends() {
+    let root = TestRoot::new();
+    let dir = root.path().join("projects").join(slug(CWD).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let start = SystemTime::now();
+    let mut src = claude_source(&dir, start, SESSION);
+    src.wrote("hello there", Instant::now());
+    let log = session_file(&dir, SESSION);
+    let mut tool = claude_assistant(CWD, false, json!([{"type": "text", "text": "Looking."}]));
+    tool = tool.replace("\"end_turn\"", "\"tool_use\"");
+    write_lines(
+        &log,
+        &[
+            claude_user(CWD, "hello there"),
+            tool,
+            claude_assistant(CWD, false, json!([{"type": "text", "text": "Done."}])),
+        ],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["Looking.", "Done."]);
+    assert_eq!(src.take_turn_ends(), 1);
+    assert_eq!(src.take_turn_ends(), 0);
+}

@@ -56,6 +56,7 @@ Map<String, Object?> groupUser({
   String? text = '@claude hi',
   List<String> targets = const [agentClaude],
   List<String> tokens = const ['@claude'],
+  bool relay = false,
 }) => {
   'v': 1,
   'roomId': talkGroup,
@@ -63,7 +64,32 @@ Map<String, Object?> groupUser({
   'deviceId': deviceId,
   'clientRequestId': clientRequestId,
   if (text != null) 'text': text else 'redacted': true,
-  'routing': {'targets': targets, 'tokens': tokens},
+  'routing': {'targets': targets, 'tokens': tokens, if (relay) 'relay': true},
+};
+
+/// 이어 답하기 단계 (PROTOCOL §12.3 `relay.step`).
+Map<String, Object?> relayStep({
+  String groupMessageId = 'gm-1',
+  String agentId = agentClaude,
+  int step = 1,
+  int of = 2,
+  String state = 'turn',
+  String? reason,
+  Map<String, Object?>? relayed,
+  String? by,
+  int? depth,
+}) => {
+  'v': 1,
+  'roomId': talkGroup,
+  'groupMessageId': groupMessageId,
+  'agentId': agentId,
+  'step': step,
+  'of': of,
+  'state': state,
+  'reason': ?reason,
+  'relayed': ?relayed,
+  'by': ?by,
+  'depth': ?depth,
 };
 
 Map<String, Object?> groupDelivery({

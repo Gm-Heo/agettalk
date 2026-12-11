@@ -674,10 +674,10 @@ impl OrchEnv for GroupOrchEnv {
     /// as stored with the room (a folder replaced at the same path does not pass the check).
     fn project(&self, name: &str) -> Option<ProjectInfo> {
         let (l, ai) = ctx(&self.live)?;
-        let folder = l
-            .rooms
-            .lock()
-            .and_then(|g| g.group_of_folder(name).and_then(|e| e.record.folder.clone()))?;
+        let folder = l.rooms.lock().and_then(|g| {
+            g.group_of_folder(name)
+                .and_then(|e| e.record.folder.clone())
+        })?;
         let store = ai.talk()?;
         let settings = ai.group.st().settings.clone()?;
         store.resolve_folder(&settings, &folder).ok()?;
@@ -719,15 +719,13 @@ impl GroupLanes {
         let (l, ai) = ctx(&self.live).ok_or(LaneError::NotRunning)?;
         let gid = room_of_project(&l, project).ok_or(LaneError::NotRunning)?;
         let v = ai.view(&l, &gid).ok_or(LaneError::NotRunning)?;
-        let lane = AiLive::lanes_of(&v, agent_id)
-            .into_iter()
-            .find_map(|lane| {
-                let h = ai.rooms.get(&lane.id)?;
-                (h.phase() == Phase::Active).then(|| LaneRef {
-                    room_id: lane.id.clone(),
-                    generation: h.generation(),
-                })
-            });
+        let lane = AiLive::lanes_of(&v, agent_id).into_iter().find_map(|lane| {
+            let h = ai.rooms.get(&lane.id)?;
+            (h.phase() == Phase::Active).then(|| LaneRef {
+                room_id: lane.id.clone(),
+                generation: h.generation(),
+            })
+        });
         lane.ok_or(LaneError::NotRunning)
     }
 }
@@ -1234,6 +1232,8 @@ impl GroupPort for GroupMcpPort {
             ai.seq_tx
                 .try_send(SeqIn::Items(vec![item]))
                 .map_err(|_| "room.busy")?;
+            // The other agents get it with their next turn (the relay, design §6.1).
+            ai.relay_post(&gid, &post.caller.agent_id, post.text);
             Ok(mid)
         })();
         Box::pin(std::future::ready(r))
@@ -1251,6 +1251,17 @@ impl GroupPort for GroupMcpPort {
             let gid = room_of_project(&l, &caller.project_id).ok_or("feature.disabled")?;
             let up_to = ai.log.progress().map_or(0, |p| p.seq);
             let handles = Self::handles(&l, &ai, &gid);
+            // The room and its lanes: the agents' replies are their lanes' `message.output`
+            // (design §6.1: the relay points here for what an agent has not seen).
+            let rooms: HashSet<String> = {
+                let mut r: HashSet<String> = l
+                    .rooms
+                    .lock()
+                    .map(|g| g.lanes_of(&gid).map(|e| e.record.room_id.clone()).collect())
+                    .unwrap_or_default();
+                r.insert(gid.clone());
+                r
+            };
             let mut out: Vec<GroupMessage> = Vec::new();
             let mut after = after_seq;
             let mut more = false;
@@ -1259,7 +1270,7 @@ impl GroupPort for GroupMcpPort {
                 if after >= up_to {
                     break;
                 }
-                let rooms: HashSet<String> = std::iter::once(gid.clone()).collect();
+                let rooms = rooms.clone();
                 let frame = ai
                     .log
                     .range(after, up_to, rooms)
@@ -1276,13 +1287,31 @@ impl GroupPort for GroupMcpPort {
                     };
                     let null = Value::Null;
                     let p = body.get("p").unwrap_or(&null);
-                    let text = p.get("text").and_then(Value::as_str).map(str::to_owned);
+                    let mut text = p.get("text").and_then(Value::as_str).map(str::to_owned);
+                    let flag = |k: &str| p.get(k).and_then(Value::as_bool) == Some(true);
+                    let agent_from = || {
+                        let agent = p.get("agentId").and_then(Value::as_str).unwrap_or("");
+                        handles.get(agent).cloned().unwrap_or_default()
+                    };
                     let (kind, from) = match e.kind.as_str() {
-                        "message.user" => ("message.user", "owner".to_owned()),
-                        k if k == AGENT_MESSAGE_KIND => {
-                            let agent = p.get("agentId").and_then(Value::as_str).unwrap_or("");
-                            let from = handles.get(agent).cloned().unwrap_or_default();
-                            (AGENT_MESSAGE_KIND, from)
+                        "message.user" if e.room_id == gid => ("message.user", "owner".to_owned()),
+                        k if k == AGENT_MESSAGE_KIND && e.room_id == gid => {
+                            (AGENT_MESSAGE_KIND, agent_from())
+                        }
+                        // A lane's reply; never the screen of a full-screen CLI. Only a reply the
+                        // group marked readable when it came (an ordinary turn's: never a CLI
+                        // command's `/…` `!…`, a secret's, a notice, or one with no turn known;
+                        // SEC-TALK-16). Masked: `redacted`, no text.
+                        "message.output" if e.room_id != gid => {
+                            let readable = body.get(seq::RELAY_KEY).and_then(Value::as_bool)
+                                == Some(true);
+                            if !readable || flag("screen") {
+                                continue;
+                            }
+                            if flag("masked") {
+                                text = None;
+                            }
+                            ("message.output", agent_from())
                         }
                         _ => continue,
                     };
@@ -1478,7 +1507,8 @@ impl AiLive {
         crid: &str,
     ) -> ServerEvent {
         let c = Some(crid);
-        if !self.manages(live, gid, device) || !live.backend.device_has(device, perm::ROOM_APPROVE) {
+        if !self.manages(live, gid, device) || !live.backend.device_has(device, perm::ROOM_APPROVE)
+        {
             return error(RoomError::PermDenied.code(), c);
         }
         let Some(bridge_id) = live.rooms.lock().map(|g| g.bridge_id.clone()) else {
@@ -1568,7 +1598,9 @@ impl AiLive {
         let Some(entry) = entry else {
             return refuse(RoomError::ApprovalNotFound.code());
         };
-        if !rec.has(perm::ROOM_APPROVE) || !rec.has(perm::ROOM_WRITE) || !self.manages(live, &entry.binding.room_id, device)
+        if !rec.has(perm::ROOM_APPROVE)
+            || !rec.has(perm::ROOM_WRITE)
+            || !self.manages(live, &entry.binding.room_id, device)
         {
             return refuse(RoomError::PermDenied.code());
         }
@@ -1845,7 +1877,9 @@ impl AiLive {
         let Some(entry) = entry else {
             return refuse(RoomError::ApprovalNotFound.code());
         };
-        if !rec.has(perm::ROOM_APPROVE) || !rec.has(perm::ROOM_WRITE) || !self.manages(live, &entry.binding.room_id, device)
+        if !rec.has(perm::ROOM_APPROVE)
+            || !rec.has(perm::ROOM_WRITE)
+            || !self.manages(live, &entry.binding.room_id, device)
         {
             return refuse(RoomError::PermDenied.code());
         }

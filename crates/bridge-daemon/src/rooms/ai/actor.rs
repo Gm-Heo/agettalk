@@ -72,7 +72,7 @@ use super::queue::{InputItem, InputQueue, TaskWrite};
 use super::reply::{Reply, ReplyPlan, ReplySource, ScreenGate, chunks};
 use super::types::{
     ActivityState, AiError, AiEvent, CreateFailed, DeliveryState, EndReason, FailCode, FailReason,
-    LeaseView, Phase, ScreenRow, Stage,
+    LeaseView, Phase, ReplyMark, ScreenRow, Stage,
 };
 
 /// How long one write to the child may take (SEC-PROC-08).
@@ -219,6 +219,15 @@ pub const RESUME_GRACE: Duration = Duration::from_secs(30);
 pub const NOTICE_LOST: &str = "(이전 대화 기록을 찾지 못해 새 대화로 시작했습니다.)";
 pub const NOTICE_RESUME_FAILED: &str =
     "(이전 대화를 이어가지 못했습니다. 다시 시작하면 새 대화로 시작합니다.)";
+
+/// Whether a `message.output`'s id is a notice's (`<prefix>-n<k>`; replies are `-r<k>`, the
+/// assembler's blocks `-<k>`): the Bridge's own words, never an agent's reply.
+pub fn is_notice_id(message_id: &str) -> bool {
+    message_id.rsplit_once('-').is_some_and(|(_, last)| {
+        last.strip_prefix('n')
+            .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
 
 /// What the rooms need from the daemon.
 pub struct AiDeps {
@@ -1584,6 +1593,8 @@ struct Actor {
     /// [`MAX_HELD_BLOCKS`] / [`MAX_HELD_BYTES`] all of them go, oldest first; none is dropped).
     held_blocks: Vec<Block>,
     held_bytes: usize,
+    /// Whether the last [`AiEvent::ReplyMark`] said a log is tied (`Bound`) or not.
+    reply_bound: bool,
     /// An AI chat lane's CLI conversation ([`LaneSessionStart`]).
     lane: Option<LaneSessionStart>,
     /// When the process was spawned (real time).
@@ -1877,6 +1888,7 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
         reply_next: 1,
         held_blocks: Vec::new(),
         held_bytes: 0,
+        reply_bound: false,
         lane,
         spawned: Instant::now(),
         wrote_input: false,
@@ -2982,7 +2994,7 @@ impl Actor {
         self.core.deps.sessions.save(&self.core.room_id, record);
     }
 
-    /// One notice in the room (a block of its own, never input).
+    /// One notice in the room (a block of its own, never input; [`is_notice_id`]).
     fn notice(&mut self, text: &str) {
         let message_id = format!("{}-n{}", self.reply_ids, self.notice_next);
         self.notice_next += 1;
@@ -3125,6 +3137,8 @@ impl Actor {
         };
         let real = Instant::now();
         let replies = if all { r.poll_now(real) } else { r.poll(real) };
+        let turn_ends = r.take_turn_ends();
+        let bound = r.bound();
         // The conversation the lane follows now (a file tied): remembered for its next start.
         let changed = r.take_changed();
         if let (Some(c), Some(l)) = (changed, &self.lane) {
@@ -3160,6 +3174,24 @@ impl Actor {
         let held = self.gate(Vec::new(), false);
         self.emit_pieces(held, now);
         self.emit_pieces(pieces, now);
+        // The marks go after this poll's replies (internal: never stored or sent).
+        let mut marks = Vec::new();
+        if bound != self.reply_bound {
+            self.reply_bound = bound;
+            marks.push(if bound {
+                ReplyMark::Bound
+            } else {
+                ReplyMark::Unbound
+            });
+        }
+        marks.extend((0..turn_ends).map(|_| ReplyMark::TurnEnd));
+        for mark in marks {
+            self.core.emit(AiEvent::ReplyMark {
+                room_id: self.core.room_id.clone(),
+                generation: self.generation,
+                mark,
+            });
+        }
     }
 
     /// [`Self::handle_pieces`] without the gate.

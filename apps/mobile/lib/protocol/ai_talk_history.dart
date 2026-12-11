@@ -53,10 +53,15 @@ class TalkHistoryEvent {
 }
 
 /// 단체방 기록에 올 수 있는 type: §11 영속 type + 작업·스케줄(§13).
-final Set<String> _talkHistoryTypes = {...aiPersistedTypes, ...talkOrchPersistedTypes};
+final Set<String> _talkHistoryTypes = {
+  ...aiPersistedTypes,
+  ...talkOrchPersistedTypes,
+  ...talkGroupPersistedTypes,
+};
 
 bool _belongsTo(TalkPayload p, String groupId) => switch (p) {
-  TalkUserMessage() || TalkDelivery() || TalkGroupState() => p.roomId == groupId,
+  TalkUserMessage() || TalkDelivery() || TalkGroupState() || TalkRelayStep() =>
+    p.roomId == groupId,
   // 작업·스케줄 이벤트(§13). 요청 기기에만 오는 답(`schedule.list.result`, 작업 서명 확인)은 기록에
   // 없다.
   TalkScheduleList() || TalkOrchApprovalConsumed() => false,

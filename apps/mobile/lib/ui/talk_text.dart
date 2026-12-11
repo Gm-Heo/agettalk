@@ -111,8 +111,55 @@ String talkDeliveryReasonLabel(String reason) => switch (reason) {
   'lease_lost' => '입력 권한을 잃음',
   'history_unavailable' => '기록 저장 실패',
   'stale' => '화면이 바뀜',
+  'superseded' => '새 메시지로 취소됨',
   _ => '전달 안 됨',
 };
+
+// ---- 이어 답하기 (설계 §6.1, PROTOCOL §12.3 `relay.step`)
+
+/// 넘겨진 단계의 이유(`relay.step.reason`)와 새 메시지로 취소된 단계(`superseded`). 모르는 이유는
+/// 일반 "건너뜀".
+String talkRelayReasonLabel(String? reason) => switch (reason) {
+  'no_reply' => '응답 없음',
+  'stalled' => '진행 없음',
+  'timeout' => '시간 초과',
+  'next' => '건너뜀',
+  'ended' => '멈춤',
+  'failed' => '전달 실패',
+  'superseded' => '취소됨',
+  _ => '건너뜀',
+};
+
+/// 이름 뒤의 "(으)로": 받침 있는 한글(ㄹ 빼고)이면 "으로", 아니면 "로".
+String talkParticleRo(String name) {
+  final r = name.runes;
+  if (r.isEmpty) return '로';
+  final c = r.last;
+  if (c < 0xAC00 || c > 0xD7A3) return '로';
+  final jong = (c - 0xAC00) % 28;
+  return jong == 0 || jong == 8 ? '로' : '으로';
+}
+
+/// 건너뜀 안내 한 줄: "Claude 응답 없음 · Codex로 넘어감" (다음이 없으면 앞부분만). 이름은 이미 다듬은
+/// 글자.
+String talkRelaySkipNote(String name, String? reason, String? nextName) =>
+    '$name ${talkRelayReasonLabel(reason)}'
+    '${nextName == null ? '' : ' · $nextName${talkParticleRo(nextName)} 넘어감'}';
+
+/// 이어 답하기에서 차례를 기다리는 줄.
+String talkRelayWaitLabel(int step) => '$step번째 대기';
+
+/// 차례에 함께 받은 것: "Claude 답 포함해 전달(일부) · 지난 대화 2개 포함". 함께 받은 것이 없으면 null.
+String? talkRelayChipLabel(List<String> replyNames, {required int earlier, required bool cut}) {
+  final parts = [
+    if (replyNames.isNotEmpty) '${replyNames.join(', ')} 답 포함해 전달${cut ? ' (일부)' : ''}',
+    if (earlier > 0) '지난 대화 $earlier개 포함${replyNames.isEmpty && cut ? ' (일부)' : ''}',
+  ];
+  return parts.isEmpty ? null : parts.join(' · ');
+}
+
+/// 이어 답하기 중 순서 대기를 푸는 버튼(지금 차례를 건너뛴다).
+const String talkRelaySkip = '건너뛰기';
 
 /// 입력창 미리보기의 오류(서버가 다시 정한다).
 String talkPreviewErrorLabel(String code) => switch (code) {

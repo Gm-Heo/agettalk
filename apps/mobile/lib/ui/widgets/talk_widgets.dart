@@ -185,11 +185,12 @@ class _TalkTypingDotsState extends State<TalkTypingDots> with SingleTickerProvid
   }
 }
 
-/// 답 없이 끝난 기다림의 한 줄.
-String pendingReplyEndLabel(PendingReplyEnd e) => switch (e) {
+/// 답 없이 끝난 기다림의 한 줄. [reason] 은 [PendingReplyEnd.skipped] 의 이유.
+String pendingReplyEndLabel(PendingReplyEnd e, {String? reason}) => switch (e) {
   PendingReplyEnd.linkLost => pendingReplyLinkLost,
   PendingReplyEnd.stopped => pendingReplyStopped,
   PendingReplyEnd.noReply => pendingReplyNone,
+  PendingReplyEnd.skipped => talkRelayReasonLabel(reason),
 };
 
 /// 보낸 뒤 답을 기다리는 말풍선(에이전트 쪽, 타임라인 맨 아래): 아바타·이름·점 세 개. 답 없이
@@ -200,6 +201,9 @@ class PendingReplyBubble extends StatelessWidget {
     required this.avatar,
     required this.name,
     required this.end,
+    this.endReason,
+    this.waitLabel,
+    this.footer = const [],
   });
 
   final Widget avatar;
@@ -208,16 +212,47 @@ class PendingReplyBubble extends StatelessWidget {
   final String name;
   final PendingReplyEnd? end;
 
+  /// [PendingReplyEnd.skipped] 의 이유.
+  final String? endReason;
+
+  /// 점 세 개 대신 보일 짧은 글(이어 답하기의 "n번째 대기"). null 이면 점.
+  final String? waitLabel;
+
+  /// 말풍선 아래 작은 줄(이어 답하기의 함께 받은 것·건너뛰기).
+  final List<Widget> footer;
+
   @override
   Widget build(BuildContext context) {
     final e = end;
     if (e != null) {
       return TalkSystemLine(
         key: const ValueKey('pending-reply-end'),
-        text: '$name: ${pendingReplyEndLabel(e)}',
+        text: '$name: ${pendingReplyEndLabel(e, reason: endReason)}',
       );
     }
     final p = AppPalette.of(context);
+    final wait = waitLabel;
+    if (wait != null) {
+      // 차례를 기다린다: 점 없이 이름과 순서만 작게.
+      return Padding(
+        key: const ValueKey('pending-reply-wait'),
+        padding: const EdgeInsets.symmetric(vertical: Space.x1),
+        child: Row(
+          children: [
+            Opacity(opacity: 0.6, child: avatar),
+            const SizedBox(width: Space.x2),
+            Flexible(
+              child: Text(
+                '$name · $wait',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(color: p.textDim),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
     return Semantics(
       label: '$name $talkTypingSemantics',
       excludeSemantics: true,
@@ -253,6 +288,15 @@ class PendingReplyBubble extends StatelessWidget {
                     ),
                     child: const TalkTypingDots(),
                   ),
+                  if (footer.isNotEmpty) ...[
+                    const SizedBox(height: Space.x1),
+                    Wrap(
+                      spacing: Space.x2,
+                      runSpacing: Space.x1,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: footer,
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -263,27 +307,129 @@ class PendingReplyBubble extends StatelessWidget {
   }
 }
 
-/// 단체방에서 에이전트 줄 하나의 답 기다림 말풍선.
+/// 단체방에서 에이전트 줄 하나의 답 기다림 말풍선. 이어 답하기(설계 §6.1)면 지금 차례만 점 세 개와
+/// 함께 받은 것·"건너뛰기", 나머지는 "n번째 대기".
 class TalkPendingRow extends StatelessWidget {
   const TalkPendingRow({
     super.key,
     required this.participant,
     required this.talk,
     required this.end,
+    this.endReason,
+    this.onSkip,
   });
   final TalkParticipant participant;
   final AiTalkController talk;
   final PendingReplyEnd? end;
+  final String? endReason;
+
+  /// "건너뛰기"(지금 차례를 끝내고 다음 에이전트에게). null 이면 버튼을 끈다.
+  final VoidCallback? onSkip;
 
   @override
-  Widget build(BuildContext context) => KeyedSubtree(
-    key: ValueKey('talk-typing-${talkLaneTag(participant)}'),
-    child: PendingReplyBubble(
-      avatar: TalkAvatar(participant: participant, talk: talk, size: 28),
-      name: talkLaneName(participant),
-      end: end,
-    ),
+  Widget build(BuildContext context) {
+    final tag = talkLaneTag(participant);
+    final r = end == null ? talk.relayWaitOf(participant) : null;
+    final footer = <Widget>[];
+    if (r != null && r.current) {
+      final relayed = r.message.relaySteps[participant.agentId]?.relayed;
+      if (relayed != null) {
+        final chip = talkRelayedChip(relayed, talk, key: ValueKey('talk-relay-chip-$tag'));
+        if (chip != null) footer.add(chip);
+      }
+      if (talk.relaySkipTarget(participant) != null) {
+        footer.add(
+          TextButton(
+            key: ValueKey('talk-relay-skip-$tag'),
+            style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+            onPressed: onSkip,
+            child: const Text(talkRelaySkip),
+          ),
+        );
+      }
+    }
+    return KeyedSubtree(
+      key: ValueKey('talk-typing-$tag'),
+      child: PendingReplyBubble(
+        avatar: TalkAvatar(participant: participant, talk: talk, size: 28),
+        name: talkLaneName(participant),
+        end: end,
+        endReason: endReason,
+        waitLabel: r != null && !r.current ? talkRelayWaitLabel(r.step) : null,
+        footer: footer,
+      ),
+    );
+  }
+}
+
+/// 차례에 함께 받은 것의 작은 표(`relay.step.relayed`). 받은 것이 없으면 null.
+Widget? talkRelayedChip(TalkRelayed r, AiTalkController talk, {Key? key}) {
+  final label = talkRelayChipLabel(
+    [for (final a in r.replies) displayRemoteName(talk.participant(a)?.name ?? '에이전트')],
+    earlier: r.earlier,
+    cut: r.cut,
   );
+  return label == null ? null : Tag(label, key: key, icon: Icons.forward_to_inbox_outlined);
+}
+
+/// 이어 답하기의 순서 한 줄: "순서: Claude → Codex → Gemini". 지금 차례는 강조, 끝난 것은 흐리게,
+/// 건너뛴 것은 줄을 긋고 이유, 취소된 것은 "취소됨".
+class TalkRelayOrderLine extends StatelessWidget {
+  const TalkRelayOrderLine({super.key, required this.item, required this.nameOf});
+  final TalkMessage item;
+  final String Function(String agentId) nameOf;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final base = Theme.of(context).textTheme.labelSmall?.copyWith(color: p.textDim);
+    final current = item.relayCurrent;
+    final spans = <InlineSpan>[const TextSpan(text: '순서: ')];
+    for (final (i, a) in item.targets.indexed) {
+      if (i > 0) spans.add(const TextSpan(text: ' → '));
+      final name = displayRemoteName(nameOf(a));
+      final st = item.relayStateOf(a);
+      final reason = item.relaySteps[a]?.reason;
+      switch (st) {
+        case TalkRelayState.turn || TalkRelayState.pending when a == current:
+          spans.add(
+            TextSpan(
+              text: name,
+              style: TextStyle(color: p.accent, fontWeight: FontWeight.w700),
+            ),
+          );
+        case TalkRelayState.pending:
+          spans.add(TextSpan(text: name));
+        case TalkRelayState.turn:
+          spans.add(TextSpan(text: name, style: TextStyle(color: p.accent)));
+        case TalkRelayState.done:
+          spans.add(
+            TextSpan(text: name, style: TextStyle(color: p.textMuted.withValues(alpha: 0.6))),
+          );
+        case TalkRelayState.skipped || TalkRelayState.superseded:
+          final why = talkRelayReasonLabel(
+            st == TalkRelayState.superseded ? 'superseded' : reason,
+          );
+          spans
+            ..add(
+              TextSpan(
+                text: name,
+                style: TextStyle(
+                  color: p.textMuted,
+                  decoration: TextDecoration.lineThrough,
+                ),
+              ),
+            )
+            ..add(TextSpan(text: ' $why', style: TextStyle(color: p.textMuted)));
+      }
+    }
+    return Text.rich(
+      TextSpan(children: spans),
+      key: ValueKey('talk-relay-order-${item.clientRequestId}'),
+      style: base,
+      textAlign: TextAlign.end,
+    );
+  }
 }
 
 bool _lost(AiDelivery s) => s == AiDelivery.failed || s == AiDelivery.deliveryUnknown;
@@ -293,8 +439,10 @@ bool _lost(AiDelivery s) => s == AiDelivery.failed || s == AiDelivery.deliveryUn
 bool talkLostWhole(TalkMessage m) {
   if (m.sender != TalkSender.user || !m.mine) return false;
   final s = m.shownState;
+  // 이어 답하기에서 새 메시지로 취소된 전달(`superseded`)은 잃은 것이 아니다([TalkMessage.deliveries]).
   if (m.perAgent.isEmpty || s == AiDelivery.sending) return _lost(s);
-  return m.perAgent.values.every(_lost);
+  final d = m.deliveries;
+  return d.isNotEmpty && d.values.every(_lost);
 }
 
 /// 일부 에이전트에게만 전달되지 않았다: 그 agentId 들(전체를 잃었으면 빈 목록).
@@ -302,7 +450,7 @@ List<String> talkLostAgents(TalkMessage m) {
   if (m.sender != TalkSender.user || !m.mine || talkLostWhole(m)) return const [];
   if (m.shownState == AiDelivery.sending) return const [];
   return [
-    for (final e in m.perAgent.entries)
+    for (final e in m.deliveries.entries)
       if (_lost(e.value)) e.key,
   ];
 }
@@ -341,8 +489,12 @@ class TalkUserBubble extends StatelessWidget {
   List<Widget> _retry() {
     final r = onRetry;
     if (r == null || !item.mine) return const [];
-    final whole = talkLostWhole(item);
-    final agents = talkLostAgents(item);
+    // 이미 따로 다시 보낸 에이전트가 있으면 전체 재시도 대신 에이전트별로만 보인다(같은 에이전트에 두 번 가지 않게).
+    final lostAll = talkLostWhole(item);
+    final whole = lostAll && item.retriedAgents.isEmpty;
+    final agents = lostAll && !whole
+        ? [for (final e in item.perAgent.entries) if (_lost(e.value)) e.key]
+        : talkLostAgents(item);
     if (!whole && agents.isEmpty) return const [];
     // 비밀 메시지는 값이 없어 다시 보낼 수 없다.
     if (item.secret || item.text == null) {
@@ -419,7 +571,9 @@ class TalkUserBubble extends StatelessWidget {
                 alignment: WrapAlignment.end,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  if (targets.isNotEmpty && nameOf != null)
+                  if (item.relay && targets.length > 1 && nameOf != null)
+                    TalkRelayOrderLine(item: item, nameOf: nameOf!)
+                  else if (targets.isNotEmpty && nameOf != null)
                     Text(
                       '→ ${targets.map((t) => displayRemoteName(nameOf!(t))).join(', ')}',
                       key: ValueKey('talk-targets-${item.clientRequestId}'),
@@ -467,6 +621,11 @@ class TalkAgentBubble extends StatelessWidget {
     final o = item.output!;
     final name = participant == null ? '에이전트' : displayRemoteName(participant!.name);
     final body = o.text + (o.isFinal ? '' : ' ▍');
+    // 이어 답하기: 이 차례에 함께 받은 것(그 차례의 첫 말풍선에만).
+    final relayed = talk.relayStepOfReply(item)?.relayed;
+    final relayChip = relayed == null
+        ? null
+        : talkRelayedChip(relayed, talk, key: ValueKey('talk-relay-reply-chip-${item.agentId}'));
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: Space.x1),
       child: Row(
@@ -504,6 +663,10 @@ class TalkAgentBubble extends StatelessWidget {
                     ],
                   ],
                 ),
+                if (relayChip != null) ...[
+                  const SizedBox(height: Space.x1),
+                  relayChip,
+                ],
                 const SizedBox(height: Space.x1),
                 CopyableBubble(
                   copyText: talkOutputCopyText(o),
@@ -767,7 +930,8 @@ DeliveryLook talkDeliveryLook(TalkMessage m) {
       AiDelivery.deliveryUnknown => DeliveryLook.unknown,
     };
   }
-  final v = m.perAgent.values;
+  // 이어 답하기에서 새 메시지로 취소된 전달은 세지 않는다.
+  final v = m.deliveries.values;
   if (v.contains(AiDelivery.failed)) return DeliveryLook.failed;
   if (v.contains(AiDelivery.deliveryUnknown)) return DeliveryLook.unknown;
   if (v.every((x) => x == AiDelivery.sent)) return DeliveryLook.sent;
@@ -879,7 +1043,7 @@ class TalkSuggestions extends StatelessWidget {
 /// 사용자 메시지의 에이전트별 전달 상태 중 실패만 짧게.
 String? talkPerAgentProblem(TalkMessage m, String Function(String) nameOf) {
   final bad = [
-    for (final e in m.perAgent.entries)
+    for (final e in m.deliveries.entries)
       if (e.value == AiDelivery.failed || e.value == AiDelivery.deliveryUnknown)
         displayRemoteName(nameOf(e.key)),
   ];
