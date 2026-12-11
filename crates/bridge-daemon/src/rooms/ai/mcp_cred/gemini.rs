@@ -17,6 +17,11 @@
 //!   (`isFileAndDirectorySecureSync`), which no file of the Bridge is; and it would hide the
 //!   machine's own system settings and defaults.
 //!
+//! No update setting is written here (SEC-PROC-11, 2026-12-11): the keys that turn Gemini's
+//! auto-update and its notice off could not be confirmed against this PC (no CLI, no source at
+//! hand), and a key the CLI does not know may stop it with a settings error at its start. The
+//! file is written only for lanes with MCP anyway. **장치 검증 필요** before adding one.
+//!
 //! Only a file the Bridge can tell is its own is ever replaced or removed: a `.gemini` that is
 //! a link, or a `settings.json` with anything else in it (the owner's or the AI's), is left as
 //! it is and the lane starts without the server (a warning in the log).

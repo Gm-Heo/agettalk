@@ -439,6 +439,8 @@ void main() {
         'lease_lost',
         'history_unavailable',
         'stale',
+        // 열린 질문 카드가 있어 텍스트를 쓰지 않음(SEC-PROC-12)
+        'interaction_pending',
         // 이어 답하기(설계 §6.1)
         'superseded',
       ];

@@ -101,6 +101,7 @@ String aiReasonLabel(String reason) => switch (reason) {
   'lease_lost' => '입력 권한 잃음',
   'history_unavailable' => '기록 저장 실패',
   'stale' => '화면이 바뀜',
+  'interaction_pending' => '선택 대기 중: 카드에서 먼저 답하세요',
   'bridge_restart' => 'Bridge 재시작',
   'signature_refused' => '서명 거부',
   _ => aiErrorLabel(reason),

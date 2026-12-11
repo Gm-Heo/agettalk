@@ -136,6 +136,9 @@ abstract final class AiReasons {
     'lease_lost',
     'history_unavailable',
     'stale',
+    // CLI 가 카드로 답할 질문(메뉴·Press Enter·커서의 y/n)을 띄우고 있어 텍스트를 쓰지 않음
+    // (SEC-PROC-12, 2026-12-11). 키·카드 답은 그대로 간다.
+    'interaction_pending',
   };
   static const Set<String> interaction = {...delivery, 'bridge_restart'};
 }

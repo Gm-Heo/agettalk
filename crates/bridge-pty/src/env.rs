@@ -113,8 +113,16 @@ pub const TERM_VALUE: &str = "xterm-256color";
 /// other programs ignore it, and a profile may still declare its own value.
 pub const CLASSIC_SCREEN: (&str, &str) = ("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN", "1");
 
-/// The base environment for this OS, read from the Bridge's environment, plus `TERM` and
-/// [`CLASSIC_SCREEN`].
+/// Set on every child, like [`CLASSIC_SCREEN`] (SEC-PROC-11, 2026-12-11): Claude Code never
+/// updates itself in a room or lane (its auto-updater is off). A CLI's own update flow is not
+/// the Bridge's to run on the owner's behalf: an update menu answered by a chat message's Enter
+/// once ran a remote install script (Codex, see `THREAT_MODEL.md`). Only this name, not
+/// `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` (it turns off more than updates). Other programs
+/// ignore it; a profile may still declare its own value (the owner's profile has the last word).
+pub const NO_AUTOUPDATE: (&str, &str) = ("DISABLE_AUTOUPDATER", "1");
+
+/// The base environment for this OS, read from the Bridge's environment, plus `TERM`,
+/// [`CLASSIC_SCREEN`] and [`NO_AUTOUPDATE`].
 pub fn base_environment() -> Vec<(OsString, OsString)> {
     base_environment_from(|name| std::env::var_os(name))
 }
@@ -136,6 +144,10 @@ pub fn base_environment_from(get: impl Fn(&str) -> Option<OsString>) -> Vec<(OsS
     out.push((
         OsString::from(CLASSIC_SCREEN.0),
         OsString::from(CLASSIC_SCREEN.1),
+    ));
+    out.push((
+        OsString::from(NO_AUTOUPDATE.0),
+        OsString::from(NO_AUTOUPDATE.1),
     ));
     out
 }
@@ -162,7 +174,7 @@ mod tests {
         } else {
             UNIX_NAMES
         };
-        assert_eq!(names.len(), expected.len() + 2);
+        assert_eq!(names.len(), expected.len() + 3);
         for n in expected {
             assert!(names.iter().any(|x| x == n), "{n}");
         }
@@ -173,6 +185,11 @@ mod tests {
             env.iter()
                 .any(|(k, v)| k == CLASSIC_SCREEN.0 && v == CLASSIC_SCREEN.1)
         );
+        // So is the update switch (SEC-PROC-11).
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == NO_AUTOUPDATE.0 && v == NO_AUTOUPDATE.1)
+        );
     }
 
     #[test]
@@ -180,11 +197,11 @@ mod tests {
         let env = base_environment_from(|n| {
             (n == "PATH" || n.starts_with("AGETTALK_")).then(|| OsString::from("x"))
         });
-        assert_eq!(env.len(), 3);
-        assert!(
-            env.iter()
-                .all(|(k, _)| k == "PATH" || k == "TERM" || k == CLASSIC_SCREEN.0)
-        );
+        assert_eq!(env.len(), 4);
+        assert!(env.iter().all(|(k, _)| k == "PATH"
+            || k == "TERM"
+            || k == CLASSIC_SCREEN.0
+            || k == NO_AUTOUPDATE.0));
         assert!(is_internal(OsStr::new("AGETTALK_TOKEN")));
         assert!(is_internal(OsStr::new("agettalk_x")));
         assert!(!is_internal(OsStr::new("AGETTALK")));

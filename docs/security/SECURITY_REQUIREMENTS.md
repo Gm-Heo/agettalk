@@ -96,6 +96,8 @@
 | SEC-PROC-08 | 자식이 읽지 않아 쓰기가 막히면 5초 뒤 `delivery_unknown`, Tokio 스레드는 막히지 않음 | `rooms/ai` 쓰기 작업자(S6) | — | **미구현** |
 | SEC-PROC-09 | 자식 토큰이 관리자 아님 / euid ≠ 0 | `bridge-pty`(S3), `process_token.rs`·`ids.rs` | — | **미구현** |
 | SEC-PROC-10 | 100 MB 출력 + 느린 모바일 → 메모리 상한 유지, `stream.gap`과 snapshot | `rooms/ai`(S6), `assemble.rs`(S8) | — | **미구현** |
+| SEC-PROC-11 | CLI 자체 업데이트 끔(2026-12-11, T89): Bridge가 띄우는 모든 1:1 AI 방·단체방 lane은 CLI의 업데이트 확인을 끈 채 시작한다. Codex는 `-c check_for_update_on_startup=false`(하위 명령 `resume <id>` 뒤, MCP 인자 앞), Claude Code는 기본 환경 `DISABLE_AUTOUPDATER=1`. 소유자 프로필이 같은 키를 정하면 그 값이 이기고 덧붙이지 않는다. Gemini는 설정 키 미확인으로 없음(장치 검증 필요) | `rooms/ai/mod.rs` `no_update_args`, `bridge-pty/src/env.rs` `NO_AUTOUPDATE` | `codex_starts_with_its_update_check_off`, `the_environment_is_the_base_plus_what_the_profile_declares`, `only_listed_names_and_term_come_through` | 검증(단위, 실제 CLI는 장치 검증 필요) |
+| SEC-PROC-12 | 열린 질문에 채팅 텍스트를 쓰지 않음(2026-12-11, T89): 화면에 서버가 답할 수 있는 질문(메뉴·`Press Enter`·커서의 y/n)이 감지되어 있거나 지금 화면에서 찾히면, 텍스트 입력(1:1 메시지·단체방 lane 전달·작업 입력)은 쓰지 않고 `failed{interaction_pending}`. 키와 카드 답은 간다. 줄이 접힌 번호 메뉴·키 안내 줄 아래 숨은 커서도 메뉴로 감지 | `rooms/ai/actor.rs` `hand_over`·`holds_text`, `bridge-pty/src/detect.rs` | `a_chat_text_is_never_typed_into_a_pending_menu`, `codexs_update_menu_is_a_menu`, `claude_codes_input_box_is_no_menu` | 검증(단위·통합) |
 | SEC-FILE-01..03 | traversal/절대·UNC/ADS·예약명 | `bridge-security/src/safe_path.rs` | `sec_file_01..03_*` | 검증(Windows) |
 | SEC-FILE-04 | junction/symlink 탈출 | no-follow open + `GetFinalPathNameByHandleW` | `sec_file_04_junction_escape_rejected` (실행), `sec_file_04_file_symlink_rejected` (**ignored**: 권한 필요), unix 테스트(미실행) | 부분 |
 | SEC-FILE-05 | 업로드 quota | — | — | **미구현** |

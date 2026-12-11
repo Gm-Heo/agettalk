@@ -2288,6 +2288,10 @@ impl Actor {
                 // nothing is written for it (`ai-talk-orchestration.md` §5). Lock order: the
                 // room's `Shared`, then the orchestrator's lock table (never the other way).
                 Some(FailReason::Stale)
+            } else if matches!(item, InputItem::UserText { .. }) && self.holds_text(now) {
+                // SEC-PROC-12: never typed into a prompt waiting on its card (a group lane's
+                // delivery, a 1:1 message, a task run's input alike); keys and answers still go.
+                Some(FailReason::InteractionPending)
             } else {
                 None
             };
@@ -3292,14 +3296,8 @@ impl Actor {
             return;
         }
         let rows = self.conv.row_texts();
-        let masked = self.asm.masked_rows(now);
         let cursor = self.conv.cursor_position();
-        let found = detect::detect(&rows, cursor, &|i| {
-            masked
-                .get(i)
-                .copied()
-                .unwrap_or_else(|| rows.get(i).is_some_and(|r| !r.trim().is_empty()))
-        });
+        let found = self.prompt_on_screen(&rows, cursor, now);
         let epoch = self.inputs;
         let found = found.map(|c| {
             let digest = region_digest(&rows, c.rows.0, c.rows.1, epoch);
@@ -3308,6 +3306,12 @@ impl Actor {
         let change = self
             .prompts
             .seen(found, || format!("int-{}", uuid::Uuid::new_v4().simple()));
+        if let Some((_, c, _)) = &change.new {
+            // SEC-PROC-12: one the server can answer holds chat text back while it is shown.
+            let app = self.conv.application_cursor();
+            let holds = !answer_bytes(c, &rows, cursor, app).is_empty();
+            self.prompts.set_holds_text(holds);
+        }
         if change.stale.is_some() || change.new.is_some() {
             if change.new.is_some() && !self.prompt_budget.take(now) {
                 self.prompts.unannounced();
@@ -3350,6 +3354,42 @@ impl Actor {
                 screen_digest,
             });
         }
+    }
+
+    /// The prompt candidate on the screen now (`rows`, `cursor` of it); rows a secret changed
+    /// count as masked (nothing is found in a region that has one).
+    fn prompt_on_screen(
+        &self,
+        rows: &[String],
+        cursor: (u16, u16),
+        now: Instant,
+    ) -> Option<detect::Candidate> {
+        let masked = self.asm.masked_rows(now);
+        detect::detect(rows, cursor, &|i| {
+            masked
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| rows.get(i).is_some_and(|r| !r.trim().is_empty()))
+        })
+    }
+
+    /// SEC-PROC-12 (2026-12-11): a chat text is not typed into a prompt the owner answers on its
+    /// card. The prompt detected and shown ([`Prompts::holds_text`]), or one on the screen right
+    /// now that has not settled into a card yet ([`DETECT_SETTLE`]): a menu whose default item
+    /// an Enter chooses (Codex's update menu ran a remote install script that way). Only where
+    /// prompts are detected at all (`detectors: basic`, never a shell room).
+    fn holds_text(&self, now: Instant) -> bool {
+        if !self.detectors {
+            return false;
+        }
+        if self.prompts.holds_text() {
+            return true;
+        }
+        let rows = self.conv.row_texts();
+        let cursor = self.conv.cursor_position();
+        self.prompt_on_screen(&rows, cursor, now).is_some_and(|c| {
+            !answer_bytes(&c, &rows, cursor, self.conv.application_cursor()).is_empty()
+        })
     }
 
     /// `room.activity{quiet}`, output blocks, a pending `OutputGap`, prompts and throttled

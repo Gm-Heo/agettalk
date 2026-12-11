@@ -210,6 +210,7 @@ fn every_delivery_reason_is_listed() {
         FailReason::LeaseLost,
         FailReason::HistoryUnavailable,
         FailReason::Stale,
+        FailReason::InteractionPending,
     ];
     // A new `FailReason` must be added above (and to the list).
     let _exhaustive = |f: FailReason| match f {
@@ -218,7 +219,8 @@ fn every_delivery_reason_is_listed() {
         | FailReason::InputBlocked
         | FailReason::LeaseLost
         | FailReason::HistoryUnavailable
-        | FailReason::Stale => (),
+        | FailReason::Stale
+        | FailReason::InteractionPending => (),
     };
     let emitted: Vec<&str> = GroupFail::ALL
         .iter()

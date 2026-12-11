@@ -1972,9 +1972,9 @@ async fn prompts_are_used_up_by_input_and_go_stale_at_once() {
     r.clock.advance(DETECT_SETTLE);
     l.h.poke();
     let first = id_of(next_where(&mut l.rx, detected).await);
-    l.h.text("a", "m1", "y").unwrap();
+    // A key (a chat text is held back from it, SEC-PROC-12).
+    l.h.send_key("a", "enter").unwrap();
     next_where(&mut l.rx, stale_of(first.clone())).await;
-    next_where(&mut l.rx, delivery_of("m1")).await;
     // The very same prompt, on the same row.
     r.clock.advance(SNAPSHOT_EVERY);
     l.term.output(b"\r\x1b[2KContinue? (y/n) ");
@@ -1989,9 +1989,89 @@ async fn prompts_are_used_up_by_input_and_go_stale_at_once() {
     next_where(&mut l.rx, stale_of(second)).await;
     assert_eq!(
         l.term.written(),
-        [b"y\r".to_vec()],
+        [b"\r".to_vec()],
         "nothing written for a prompt"
     );
+}
+
+/// SEC-PROC-12 (2026-12-11, a Codex group lane's update menu): while the CLI shows a prompt the
+/// owner answers on its card, no chat text is typed into it (its Enter chose the menu's
+/// default, "Update now", which ran a remote install script): a group delivery and a 1:1
+/// message both fail `interaction_pending`, with nothing written, also before the prompt
+/// settled into a card. Keys and the card's answer still go; once the screen moved on, text
+/// goes again. A menu answered by a digit only.
+#[tokio::test]
+async fn a_chat_text_is_never_typed_into_a_pending_menu() {
+    let menu = "\r\n  Update available \u{b7} 0.175.0 \u{2192} 0.177.1\r\n\r\n  Release notes: \
+                https://github.com/openai/codex/releases/latest\r\n\r\n\u{203a} 1. Update now \
+                (runs `powershell -ExecutionPolicy Bypass -c '$env:CODEX_NON_INTERACTIVE=1; irm\r\n     \
+                https://chatgpt.com/codex/install.ps1 | iex'`)\r\n  2. Skip\r\n  3. Skip until next \
+                version\r\n\r\n  enter continue \u{b7} esc skip";
+    let failed_pending = |id: &'static str| {
+        move |e: &AiEvent| {
+            matches!(e, AiEvent::MessageDelivery { message_id, state, .. }
+                if message_id == id
+                    && *state == DeliveryState::Failed(FailReason::InteractionPending))
+        }
+    };
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    l.term.output(menu.as_bytes());
+    next_where(&mut l.rx, snapshot_with("Skip until next")).await;
+    // Not settled into a card yet: held back all the same (the screen is looked at now).
+    l.h.send_group_message("a", "g0", "hello", false).unwrap();
+    next_where(&mut l.rx, failed_pending("g0")).await;
+    // The card.
+    r.clock.advance(DETECT_SETTLE);
+    l.h.poke();
+    let det = next_where(&mut l.rx, |e| {
+        matches!(e, AiEvent::InteractionDetected { .. })
+    })
+    .await;
+    let AiEvent::InteractionDetected {
+        request_id,
+        kind,
+        options,
+        answers,
+        ..
+    } = det
+    else {
+        unreachable!()
+    };
+    assert_eq!(kind, "menu");
+    let ids: Vec<&str> = options.iter().map(|o| o.0.as_str()).collect();
+    assert_eq!(ids, ["1", "2", "3"]);
+    assert_eq!(answers, [b"1".to_vec(), b"2".to_vec(), b"3".to_vec()]);
+    // A group delivery, a 1:1 message: refused, nothing written, the card stays.
+    l.h.send_group_message("a", "g1", "please continue", false)
+        .unwrap();
+    next_where(&mut l.rx, failed_pending("g1")).await;
+    l.h.text("a", "m1", "go on").unwrap();
+    next_where(&mut l.rx, failed_pending("m1")).await;
+    let quiet = drain_for(&mut l.rx, Duration::from_millis(100)).await;
+    assert!(
+        quiet
+            .iter()
+            .all(|e| !matches!(e, AiEvent::InteractionStale { .. })),
+        "{quiet:?}"
+    );
+    assert!(l.term.written().is_empty(), "{:?}", l.term.written());
+    // The owner's answer on the card ("2. Skip"): a digit, no Enter.
+    l.h.send_interaction_reply("a", &request_id, b"2".to_vec())
+        .unwrap();
+    eventually(|| !l.term.written().is_empty()).await;
+    assert_eq!(l.term.written(), [b"2".to_vec()]);
+    // The CLI goes on: text goes again.
+    r.clock.advance(SNAPSHOT_EVERY);
+    l.term.output(b"\x1b[2J\x1b[Hskipped\r\n> ");
+    next_where(&mut l.rx, snapshot_with("skipped")).await;
+    l.h.send_group_message("a", "g2", "hello", false).unwrap();
+    let d = next_where(&mut l.rx, delivery_of("g2")).await;
+    assert!(
+        matches!(&d, AiEvent::MessageDelivery { state: DeliveryState::Sent, .. }),
+        "{d:?}"
+    );
+    assert_eq!(l.term.written()[1], b"hello\r".to_vec());
 }
 
 /// D4: a room reports at most `INTERACTIONS_PER_MIN` prompts a minute; past it a prompt is not
@@ -3678,7 +3758,19 @@ async fn a_restarted_codex_lane_resumes_its_rollout() {
     );
     let _term = start_lane_live(&r, &h, &mut rx, 1).await;
     let args = r.launch.plans.lock().unwrap()[0].args.clone();
-    assert_eq!(args[..4], ["resume", id, "--model", "m"], "{args:?}");
+    // The subcommand leads; the update check is off (SEC-PROC-11) before the profile's own.
+    assert_eq!(
+        args[..6],
+        [
+            "resume",
+            id,
+            "-c",
+            "check_for_update_on_startup=false",
+            "--model",
+            "m"
+        ],
+        "{args:?}"
+    );
     h.send_group_message("a", "m1", "second", false).unwrap();
     next_where(&mut rx, delivery_of("m1")).await;
     append_line(
@@ -3697,6 +3789,63 @@ async fn a_restarted_codex_lane_resumes_its_rollout() {
         (saved.session.as_deref(), saved.log.as_deref()),
         (Some(id), Some(log.as_str()))
     );
+}
+
+/// SEC-PROC-11: every Codex room and lane starts with its startup update check off (`-c
+/// check_for_update_on_startup=false`, before the profile's arguments); a profile that names the
+/// key keeps its own value, never doubled; other CLIs get no such argument (Claude Code gets
+/// `DISABLE_AUTOUPDATER=1` in its environment instead).
+#[tokio::test]
+async fn codex_starts_with_its_update_check_off() {
+    use bridge_rooms::talk::AdapterKind;
+    let flag = ["-c", "check_for_update_on_startup=false"];
+    // A fresh lane.
+    let t = bridge_storage::test_support::TestRoot::new();
+    let (r, h, mut rx) = lane_rig(AdapterKind::Codex, "CODEX_HOME", &t.path(), "lane-up");
+    let _term = start_lane_live(&r, &h, &mut rx, 1).await;
+    let plan = r.launch.plans.lock().unwrap()[0].clone();
+    assert_eq!(plan.args, [flag[0], flag[1], "--model", "m"]);
+    assert!(
+        plan.env
+            .iter()
+            .any(|(k, v)| k == "DISABLE_AUTOUPDATER" && v == "1")
+    );
+    drop(r);
+    // The owner's profile already sets it: theirs only.
+    let t = bridge_storage::test_support::TestRoot::new();
+    let (r, h, mut rx) = lane_rig(AdapterKind::Codex, "CODEX_HOME", &t.path(), "lane-own");
+    let own = LaneLaunch {
+        cwd: LANE_CWD.into(),
+        args: vec!["-c".into(), "check_for_update_on_startup=true".into()],
+        cwd_identity: None,
+    };
+    let done = r.rooms.start_lane(h.room_id(), "a", own).unwrap();
+    next_where(&mut rx, phase_is(Phase::AwaitingReady)).await;
+    h.confirm_ready(1).unwrap();
+    outcome(done).await.unwrap();
+    let args = r.launch.plans.lock().unwrap()[0].args.clone();
+    assert_eq!(args, ["-c", "check_for_update_on_startup=true"]);
+    drop(r);
+    // A 1:1 room of a Codex profile.
+    let mut p = profile(Readiness::UserConfirm);
+    p.adapter_kind = AdapterKind::Codex;
+    let fake = Arc::new(FakeProfiles(Mutex::new(Ok(p))));
+    let r = rig_with(fake.clone(), fake);
+    let _l = live(&r, "r-up", "a").await;
+    let args = r.launch.plans.lock().unwrap()[0].args.clone();
+    assert_eq!(args, [flag[0], flag[1], "--x"]);
+    drop(r);
+    // Claude Code and a generic CLI: no Codex argument.
+    for kind in [AdapterKind::Claude, AdapterKind::Generic] {
+        let t = bridge_storage::test_support::TestRoot::new();
+        let (r, h, mut rx) = lane_rig(kind, "CLAUDE_CONFIG_DIR", &t.path(), "lane-cl");
+        let _term = start_lane_live(&r, &h, &mut rx, 1).await;
+        let args = r.launch.plans.lock().unwrap()[0].args.clone();
+        assert!(
+            !args.iter().any(|a| a.contains("check_for_update")),
+            "{kind:?}: {args:?}"
+        );
+    }
 }
 
 /// Review M1: a room without a reply source streams its start screen. A block of rules only

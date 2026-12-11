@@ -99,6 +99,9 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     if (t != null && t.draft.isNotEmpty) _input.text = t.draft;
     _input.addListener(_keepDraft);
     _focus.addListener(_onComposerFocus);
+    // 방을 연 주인의 동작: 설정이 켜져 있으면 꺼진 에이전트를 한 번 시작한다(동기화·참가자 상태 뒤).
+    repo.addListener(_onAutoStarted);
+    t?.roomOpened();
     // 앱을 열었을 때 이 기기에 대화가 없으면 Bridge 기록의 최근 페이지를 받는다.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _ctl == null || talk.items.isNotEmpty) return;
@@ -119,6 +122,12 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
   }
 
   void _keepDraft() => _ctl?.draft = _input.text;
+
+  /// 열 때 자동 시작의 알림(한 번).
+  void _onAutoStarted() {
+    final n = _ctl?.takeAutoStarted();
+    if (n != null) _snack('에이전트 $n개를 시작했습니다');
+  }
 
   /// 입력창을 누르면(포커스) 맨 아래로 내려간다.
   void _onComposerFocus() {
@@ -161,6 +170,8 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
 
   @override
   void dispose() {
+    repo.removeListener(_onAutoStarted);
+    _ctl?.roomClosed();
     _lock?.removeListener(_onLock);
     _input.removeListener(_keepDraft);
     _input.dispose();

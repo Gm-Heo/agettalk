@@ -5,6 +5,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'dev/dev_mode.dart';
 import 'session/app_model.dart';
+import 'session/talk_auto_start.dart';
 import 'ui/screens/bridge_list_screen.dart';
 import 'ui/layout/duo_layout.dart';
 import 'ui/motion.dart';
@@ -21,6 +22,8 @@ void main() {
   }
   // 주인이 고른 "움직임"(있으면 시스템 설정보다 앞선다).
   unawaited(MotionPrefs.shared.restore());
+  // 채팅방을 열 때 꺼진 에이전트 자동 시작(설정과 이 폰에서 멈춘 기록).
+  unawaited(TalkAutoStartPrefs.shared.restore());
   // iOS(iPhone Duo)에서만 접힘 정보를 MediaQuery 로 올린다(duo_kit). 다른 플랫폼은 그대로 통과.
   runApp(DuoBridgeHost(child: AgettalkApp(model: model)));
 }

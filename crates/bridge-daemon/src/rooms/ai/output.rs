@@ -336,6 +336,9 @@ struct Shown {
     rows: (u16, u16),
     /// It went out (`interaction.detected`); one over the limit did not, and never goes stale.
     announced: bool,
+    /// The server can answer it (its card has options): no chat text is written while it is
+    /// shown ([`Prompts::holds_text`]).
+    holds_text: bool,
 }
 
 /// The prompt candidate shown now (at most one per room). The same region (same digest) is
@@ -368,6 +371,7 @@ impl Prompts {
                         digest: digest.clone(),
                         rows: c.rows,
                         announced: true,
+                        holds_text: false,
                     });
                     change.new = Some((id, c, digest));
                 }
@@ -408,6 +412,20 @@ impl Prompts {
     /// Whether a prompt is shown.
     pub(super) fn shown(&self) -> bool {
         self.current.is_some()
+    }
+
+    /// The prompt shown now has answers the server made (a menu, `Press Enter`, a yes/no at the
+    /// cursor): set right after it was seen.
+    pub(super) fn set_holds_text(&mut self, holds: bool) {
+        if let Some(s) = &mut self.current {
+            s.holds_text = holds;
+        }
+    }
+
+    /// SEC-PROC-12: a chat text must not be typed into the prompt shown now (its Enter would
+    /// choose a menu's default item). Announced or not: one over the limit is on the screen too.
+    pub(super) fn holds_text(&self) -> bool {
+        self.current.as_ref().is_some_and(|s| s.holds_text)
     }
 
     /// The screen changed: the prompt shown is stale at once (no quiet needed, a spinner

@@ -131,6 +131,8 @@ capability `ai.group.v1`.
 
 `participant.start{agentId, project?}`·첫 메시지의 자동 시작 모두 같은 시작 검증(AI 방 설계 §3.5: 정체 확인, cwd 핸들)과 root 재검증(§1.4)을 거친다. 상태 `installed`(참가했지만 lane 없음), `needs_reapproval`(프로필), `offline`(실행 파일 없음), `starting`, `idle`, `running`, `error`.
 
+**채팅방을 열 때 시작(2026-12-11):** Bridge는 lane을 스스로 띄우지 않는다(재시작·크래시 뒤 lane은 `offline`으로 남는다). 대신 폰이 주인이 채팅방을 여는 동작에 맞춰 `participant.start`를 보낸다: 연결돼 있고 이 연결의 동기화(`sync.complete`)와 참가자 상태를 받은 뒤, 열 때마다 **한 번**(실패해도 다시 시도하지 않고 기존 오류를 한 번 보인다). 대상은 모든 lane이 `offline`이고 handle이 있으며 수동 한도가 아닌 에이전트뿐이다(`installed`·`needs_reapproval`·`error`·시작 중은 제외). `participant.state`는 "주인이 멈춤"과 "Bridge 재시작으로 끝남"을 구분하지 않으므로(둘 다 `offline`), 폰이 **이 폰에서** 주인이 멈춘 에이전트를 방마다 기억해 빼고, 주인이 다시 시작하면 지운다. 다른 기기에서 멈춘 것은 모른다. 앱 설정 "채팅방에 들어가면 꺼진 에이전트 자동 시작"(기본 켬)으로 끈다.
+
 ### 5.2 완료와 무응답
 
 - `idle` = 프롬프트가 돌아오고 **1.5초 조용함**. 이 값은 추정이며 "완료"라고 표시하지 않는다.

@@ -539,7 +539,7 @@ S7 현재(`rooms/live/ai_rooms/seq.rs`, `rooms/live/ai_log.rs`, 2026-12-07):
 | `sync.gap` | 아니오 | `{fromSequence, toSequence}` — 그 연결이 받지 못한 seq 구간. `sync.request`로 메운다(S7) |
 | `room.create.failed` | 아니오(요청 기기) | `{stage, code, osCode?}` |
 | `message.user` | 예 | `{messageId, deviceId, text 또는 redacted:true, clientRequestId}` |
-| `message.delivery` | 예 | `{messageId, state: queued/sent/failed/delivery_unknown}` |
+| `message.delivery` | 예 | `{messageId, state: queued/sent/failed/delivery_unknown, reason?}`. `reason`은 `failed`일 때만: `exited`·`emergency`·`input_blocked`·`lease_lost`·`history_unavailable`·`stale`·`interaction_pending`(CLI가 카드로 답할 질문을 띄우고 있어 텍스트를 쓰지 않음, SEC-PROC-12, 2026-12-11) |
 | `message.delta` | 아니오 | `{generation, messageId, text, replaceFrom}` (S8: `replaceFrom`은 문자 수, 항상 있음) |
 | `message.output` | 예 | `{generation, messageId, origin:"cli", format:"plain", text(≤ 32 KiB), confidence:"normal"/"low", truncated, masked, screen}` |
 | `screen.snapshot` | 아니오 | `{generation, rev, rows:[{i, text, masked?}], cursor, alt}` (≤ 4 Hz, 바뀐 행만) |
@@ -730,7 +730,7 @@ Status: **daemon 구현(G7, 2026-12-08), 컴파일·테스트 전.** 휴대폰(G
 | `group.create` | `{name}`. 답 `room.state(ai_group)`(요청 id 반향). 이미 있으면 `group.exists` | `room.create` / — |
 | `group.invite` | `{roomId, profileId}`. 프로필은 `approved`·`handle`·`cwdPolicy=root`, 참가자 최대 6. 답 `room.state(ai_group)` | `room.write` / `manage` |
 | `group.remove` | `{roomId, agentId}`. 그 에이전트의 lane을 먼저 끝냄. 답 `room.state(ai_group)`, 그 뒤 그 에이전트의 `participant.state`는 없음 | `room.write` / `manage` |
-| `participant.start` | `{roomId, agentId, project?}`. root 재검증·정체 확인 포함. **자동 시작 없음**(이 명령만 lane을 띄움). 답 `room.state(ai_group)`, lane은 §11처럼 `awaiting_ready`→(`room.ready`, lane id)→`active` | `room.write` / `connect` |
+| `participant.start` | `{roomId, agentId, project?}`. root 재검증·정체 확인 포함. **자동 시작 없음**(이 명령만 lane을 띄움; Bridge는 재시작·크래시 뒤에도 스스로 lane을 띄우지 않는다). 폰은 주인이 채팅방을 **열 때** 꺼진(`offline`) 에이전트에 이 명령을 보낼 수 있다(앱 설정, 기본 켬; 이 폰에서 주인이 멈춘 에이전트는 빼고 열 때마다 한 번, 다시 시도하지 않음). 답 `room.state(ai_group)`, lane은 §11처럼 `awaiting_ready`→(`room.ready`, lane id)→`active` | `room.write` / `connect` |
 | `participant.stop` | `{roomId, agentId, project?}`. 답 `room.state(ai_group)` | `room.write` / `connect` |
 | `participant.next` | `{roomId, agentId, project?}`. 같은 폴더 순서 대기를 풀고 그 에이전트에게 지금 보냄. 답 `room.state(ai_group)` | `room.write` / `exec` |
 | `participant.limited` | `{roomId, agentId, on:bool, until?}`(`until`은 RFC 3339, 현재 이후 30일 이내). 감사. 답 `room.state(ai_group)` | `room.write` / `exec` |
@@ -779,7 +779,7 @@ Status: **daemon 구현(G7, 2026-12-08), 컴파일·테스트 전.** 휴대폰(G
 - 승인: lane의 `interaction.detected`·`approval.*`·`ai.approve`는 §11.5 그대로이며(`ai.approve` 챌린지의 `roomId`는 lane id) 카드에 `groupId`·`agentId`·`project?`가 더해진다("감지됨(미확인)"). 휴대폰은 lane 카드를 기록에서 복원하지 않고, 서버가 `sync.complete` 뒤 열린 카드를 다시 보낸다(§12.1).
 - lane 이벤트에는 `turn{groupMessageId, laneId}`가 붙을 수 있다(그 lane에 마지막으로 전달한 단체방 메시지). 이는 순서 표시이며 "이 출력이 저 질문의 답"이라는 주장이 아니다.
 - 에이전트 출력의 `@이름`은 텍스트일 뿐 라우팅하지 않는다(T66).
-- **`message.delivery{state:"failed"}`의 `reason` (전체 목록, daemon `talk::DELIVERY_REASONS`와 같음, 휴대폰 `talkDeliveryReasons`가 그대로 따름):** 단체방이 내는 것 `not_running`(실행 중인 lane 없음), `busy`(lane 큐 가득), `lease`(lease를 얻지 못함), `input_locked`, `emergency_locked`, `revoked`(보낸 기기가 그 사이 폐기됨), `too_large`, `invalid`(lane이 입력을 거부), `root_changed`(root가 바뀌어 대기분 취소), `perm`(보낸 기기가 그 사이 `room.write`나 단체방 `exec`를 잃었거나 그 에이전트가 더 이상 켜진 참가자가 아님), `history_unavailable`, `superseded`(그 방에 새 메시지가 와서 아직 차례가 오지 않은 전달을 취소함, 설계 §6.1; 그 에이전트는 다음 차례에 그 내용을 지난 대화로 받음); lane(§11)이 내는 것 `exited`, `emergency`, `input_blocked`, `lease_lost`, `stale`. 이 목록 밖의 값은 오지 않는다.
+- **`message.delivery{state:"failed"}`의 `reason` (전체 목록, daemon `talk::DELIVERY_REASONS`와 같음, 휴대폰 `talkDeliveryReasons`가 그대로 따름):** 단체방이 내는 것 `not_running`(실행 중인 lane 없음), `busy`(lane 큐 가득), `lease`(lease를 얻지 못함), `input_locked`, `emergency_locked`, `revoked`(보낸 기기가 그 사이 폐기됨), `too_large`, `invalid`(lane이 입력을 거부), `root_changed`(root가 바뀌어 대기분 취소), `perm`(보낸 기기가 그 사이 `room.write`나 단체방 `exec`를 잃었거나 그 에이전트가 더 이상 켜진 참가자가 아님), `history_unavailable`, `superseded`(그 방에 새 메시지가 와서 아직 차례가 오지 않은 전달을 취소함, 설계 §6.1; 그 에이전트는 다음 차례에 그 내용을 지난 대화로 받음); lane(§11)이 내는 것 `exited`, `emergency`, `input_blocked`, `lease_lost`, `stale`, `interaction_pending`(CLI가 카드로 답할 질문을 띄우고 있어 텍스트를 쓰지 않음, SEC-PROC-12). 이 목록 밖의 값은 오지 않는다.
 - **전달 직전 재확인:** 순서 대기가 끝나 lane에 쓰기 직전마다 보낸 기기의 활성·`room.write`·단체방 `exec`, 참가자의 초대·켜짐, 단체방 기록 잠금, 긴급 차단을 다시 확인한다. 하나라도 아니면 그 에이전트는 위 `failed`이고 아무것도 쓰지 않는다.
 - **`room.history_cleared`:** 단체방 id에 대해서는 **나오지 않는다**(이 버전에는 단체방 기록 지우기가 없다). 휴대폰은 lane id로 `history.clear`를 보낼 수 없다(`perm.denied`). PC가 lane 기록을 지우면 그 lane의 `room.history_cleared{v, roomId:<lane>, groupId, agentId}`가 나오며, 휴대폰은 그 lane(`agentId`)의 지난 출력을 단체방 시간줄에서 지운다.
 - **root 변경 뒤 정리:** 새 root에도 그 프로젝트에도 속하지 않게 된 lane은 끝난 뒤 기록과 함께 지워진다(저장 lane 한도를 차지하지 않게). 에이전트는 참가자로 남고 `participant.state`는 `installed`가 된다. 같은 폴더의 lane은 남아 `offline`이다. 시작 도중 root가 바뀌면(폴더 확인과 실행 사이) 그 시작은 `ai.root_changed`이고 아무것도 실행하지 않는다.
