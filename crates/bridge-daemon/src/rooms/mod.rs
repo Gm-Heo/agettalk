@@ -2635,6 +2635,9 @@ impl ai::ProfileSource for Rooms {
                 spec: p.spec().clone(),
                 digest: p.digest(),
                 content: p.content().clone(),
+                // Unknown text (cannot happen: stored ones are checked): generic, the screen.
+                adapter_kind: bridge_rooms::talk::AdapterKind::parse(&p.agent().adapter_kind)
+                    .unwrap_or_default(),
             })
     }
 }

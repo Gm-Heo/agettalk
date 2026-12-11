@@ -84,6 +84,8 @@ struct Frames {
     sent: usize,
     /// Whether this GUI may start a Bridge (`StartView::available`).
     start_available: bool,
+    /// No start is on its way (`StartView::can_start`).
+    can_start: bool,
     /// The banner's start lines.
     start_lines: Vec<(String, bool)>,
     /// The window's size.
@@ -100,6 +102,7 @@ impl Frames {
             sent: 0,
             size: vec2(1000.0, 700.0),
             start_available: false,
+            can_start: true,
             start_lines: Vec::new(),
         }
     }
@@ -128,12 +131,14 @@ impl Frames {
             no_target: None,
             start: super::shell::StartView {
                 available: self.start_available,
-                can_start: true,
+                can_start: self.can_start,
                 unavailable: None,
                 dismissable: !self.start_lines.is_empty(),
                 lines: self.start_lines.clone(),
             },
             tray: false,
+            ai_rooms_running: Some(0),
+            stop_sent: false,
         };
         let mut out = None;
         let (shell_state, text, sent) = (&mut self.shell, &mut self.text, &mut self.sent);
@@ -273,36 +278,8 @@ fn lock_button_works_in_every_state_with_and_without_a_dialog() {
     }
 }
 
-/// Section 5, option B: "Bridge 시작" is offered only while no Bridge is connected, starts
-/// nothing by itself, and a click on it is reported once. Without a folder (or from a refused
-/// process) it is shown disabled.
-#[test]
-fn the_start_button_only_starts_on_a_click_and_only_when_disconnected() {
-    let now = Instant::now();
-    for state in ConnState::ALL {
-        let vm = vm_in(state, false, now);
-        let mut frames = Frames::new();
-        frames.start_available = true;
-        frames.run(&vm, Lang::Korean, false, Vec::new(), now);
-        let out = frames.run(&vm, Lang::Korean, false, Vec::new(), now);
-        assert!(!out.start_bridge, "{state:?}: pressed by itself");
-        // Also after the owner's own stop once its process was seen to end: the Bridge is off,
-        // and may be started again. Never while it may still be ending.
-        let offered = matches!(state, ConnState::DisconnectedOrStale | ConnState::Stopped);
-        assert_eq!(out.start_button.is_some(), offered, "{state:?}");
-        // English: only the safety texts, no start.
-        let english = frames.run(&vm, Lang::English, false, Vec::new(), now);
-        assert!(english.start_button.is_none(), "{state:?}");
-    }
-
-    let vm = vm_in(ConnState::DisconnectedOrStale, false, now);
-    let mut frames = Frames::new();
-    frames.start_available = true;
-    frames.run(&vm, Lang::Korean, false, Vec::new(), now);
-    let out = frames.run(&vm, Lang::Korean, false, Vec::new(), now);
-    let (rect, enabled) = out.start_button.expect("offered");
-    assert!(enabled);
-    let at = rect.center();
+/// A mouse click at `at` over two frames: both frames' outputs.
+fn click_at(frames: &mut Frames, vm: &AppVm, at: Pos2, now: Instant) -> (ShellOutput, ShellOutput) {
     let press = |pressed| Event::PointerButton {
         pos: at,
         button: PointerButton::Primary,
@@ -310,20 +287,157 @@ fn the_start_button_only_starts_on_a_click_and_only_when_disconnected() {
         modifiers: Modifiers::NONE,
     };
     let a = frames.run(
-        &vm,
+        vm,
         Lang::Korean,
         false,
         vec![Event::PointerMoved(at), press(true)],
         now,
     );
-    let b = frames.run(&vm, Lang::Korean, false, vec![press(false)], now);
+    let b = frames.run(vm, Lang::Korean, false, vec![press(false)], now);
+    (a, b)
+}
+
+/// The one Bridge switch in the global bar: off, a click starts it (section 5, option B); on, a
+/// click stops it with the graceful shutdown, after a short inline confirmation when a phone is
+/// connected; busy and disabled while a start or a stop is on its way. Never pressed by itself,
+/// and there in the English fallback too.
+#[test]
+fn the_bridge_switch_starts_when_off_stops_when_on_and_waits_while_busy() {
+    use super::shell::{StartView, power};
+    use admin_view::text;
+
+    let now = Instant::now();
+    let start = StartView {
+        available: true,
+        can_start: true,
+        ..StartView::default()
+    };
+    for state in ConnState::ALL {
+        let vm = vm_in(state, false, now);
+        let mut frames = Frames::new();
+        frames.start_available = true;
+        frames.run(&vm, Lang::Korean, false, Vec::new(), now);
+        let out = frames.run(&vm, Lang::Korean, false, Vec::new(), now);
+        assert!(
+            !out.start_bridge && !out.stop_bridge,
+            "{state:?}: by itself"
+        );
+        assert!(out.stop_confirm.is_none(), "{state:?}");
+        let (_, enabled) = out.power.expect("the switch is always there");
+        let usable = matches!(
+            state,
+            ConnState::Connected
+                | ConnState::VersionMismatch
+                | ConnState::DisconnectedOrStale
+                | ConnState::Stopped
+        );
+        assert_eq!(enabled, usable, "{state:?}");
+        let p = power(&vm, &start, false, now);
+        let busy = matches!(
+            state,
+            ConnState::Starting | ConnState::ShuttingDown | ConnState::Stopping
+        );
+        assert_eq!(p.busy, busy, "{state:?}");
+        assert!(!(p.busy && p.enabled), "{state:?}: busy but enabled");
+        // English: the switch is a safety control too, the same as in Korean.
+        let english = frames.run(&vm, Lang::English, false, Vec::new(), now);
+        assert_eq!(
+            english.power.map(|(_, e)| e),
+            Some(usable),
+            "{state:?}"
+        );
+    }
+
+    // Off: one click, one start, and no stop.
+    let off = vm_in(ConnState::DisconnectedOrStale, false, now);
+    let mut frames = Frames::new();
+    frames.start_available = true;
+    frames.run(&off, Lang::Korean, false, Vec::new(), now);
+    let out = frames.run(&off, Lang::Korean, false, Vec::new(), now);
+    let (rect, enabled) = out.power.expect("drawn");
+    assert!(enabled);
+    let (a, b) = click_at(&mut frames, &off, rect.center(), now);
     assert!(a.start_bridge != b.start_bridge, "one click, one start");
+    assert!(!a.stop_bridge && !b.stop_bridge);
     assert!(!a.lock_pressed && !b.lock_pressed);
 
+    // A start on its way: "켜는 중…", disabled, and a click does nothing.
+    frames.can_start = false;
+    let out = frames.run(&off, Lang::Korean, false, Vec::new(), now);
+    assert_eq!(out.power.map(|(_, e)| e), Some(false));
+    let busy = StartView {
+        available: true,
+        can_start: false,
+        ..StartView::default()
+    };
+    let p = power(&off, &busy, false, now);
+    assert!(p.busy && !p.enabled);
+    assert_eq!(p.words, text::POWER_STARTING);
+    let (a, b) = click_at(&mut frames, &off, rect.center(), now);
+    assert!(!a.start_bridge && !b.start_bridge, "started while busy");
+
+    // No folder (or a refused process): off, disabled.
     let mut frames = Frames::new();
-    frames.run(&vm, Lang::Korean, false, Vec::new(), now);
-    let out = frames.run(&vm, Lang::Korean, false, Vec::new(), now);
-    assert_eq!(out.start_button.map(|(_, e)| e), Some(false));
+    frames.run(&off, Lang::Korean, false, Vec::new(), now);
+    let out = frames.run(&off, Lang::Korean, false, Vec::new(), now);
+    assert_eq!(out.power.map(|(_, e)| e), Some(false));
+
+    // On, with a phone connected: the first click only asks, the confirmation's "끄기" sends
+    // the shutdown once, a second click on the switch cancels.
+    let on = vm_in(ConnState::Connected, false, now);
+    assert_eq!(power(&on, &start, false, now).words, text::POWER_ON);
+    let sent = power(&on, &start, true, now);
+    assert!(sent.busy && !sent.enabled && sent.words == text::POWER_STOPPING);
+    let mut frames = Frames::new();
+    frames.run(&on, Lang::Korean, false, Vec::new(), now);
+    let out = frames.run(&on, Lang::Korean, false, Vec::new(), now);
+    let (switch, enabled) = out.power.expect("drawn");
+    assert!(enabled);
+    let (a, b) = click_at(&mut frames, &on, switch.center(), now);
+    assert!(
+        !a.stop_bridge && !b.stop_bridge,
+        "stopped without the confirmation"
+    );
+    assert!(!a.start_bridge && !b.start_bridge);
+    let confirm = b.stop_confirm.expect("the inline confirmation");
+    assert!(frames.shell.stop_confirm);
+    let (a, b) = click_at(&mut frames, &on, confirm.center(), now);
+    assert!(a.stop_bridge != b.stop_bridge, "one confirmation, one stop");
+    assert!(!frames.shell.stop_confirm, "closed once sent");
+    let out = frames.run(&on, Lang::Korean, false, Vec::new(), now);
+    assert!(out.stop_confirm.is_none());
+    // Asked again, then cancelled from the switch: nothing sent.
+    click_at(&mut frames, &on, switch.center(), now);
+    assert!(frames.shell.stop_confirm);
+    let (a, b) = click_at(&mut frames, &on, switch.center(), now);
+    assert!(!a.stop_bridge && !b.stop_bridge);
+    assert!(!frames.shell.stop_confirm);
+}
+
+/// What the switch's confirmation says: known counts over zero, and a count that is not known
+/// (no activity list of this run read; no phone or operation count) asks too. It stops without
+/// asking only when every count is known and zero. The same in the English fallback.
+#[test]
+fn the_switch_asks_when_a_count_is_not_known() {
+    use admin_view::text;
+
+    assert_eq!(text::stop_cuts(Some(0), Some(0), Some(0)), None);
+    assert_eq!(super::english::stop_cuts(Some(0), Some(0), Some(0)), None);
+    let ai = text::stop_cuts(Some(0), Some(0), None).expect("asks");
+    assert!(ai.contains("실행 중인 AI 방이 있을 수 있습니다"), "{ai}");
+    let others = text::stop_cuts(None, Some(0), Some(0)).expect("asks");
+    assert!(others.contains(text::STOP_MAY_CUT_OTHERS), "{others}");
+    let others = text::stop_cuts(Some(0), None, Some(0)).expect("asks");
+    assert!(others.contains(text::STOP_MAY_CUT_OTHERS), "{others}");
+    let known = text::stop_cuts(Some(1), Some(0), Some(2)).expect("asks");
+    assert!(
+        known.contains("연결된 기기 1대") && known.contains("실행 중인 AI 방 2개"),
+        "{known}"
+    );
+    assert!(!known.contains(text::STOP_MAY_CUT_AI));
+    let en = super::english::stop_cuts(Some(0), Some(0), None).expect("asks");
+    assert!(en.contains("AI rooms may be running"), "{en}");
+    assert!(en.is_ascii());
 }
 
 /// Design section 7: at the smallest window (720×480), in every state, with a dialog and the

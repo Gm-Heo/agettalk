@@ -234,6 +234,7 @@ mod tests {
                 &LaneMcpScope {
                     agent_id: profile.to_owned(),
                     project_id: "app".to_owned(),
+                    cli: None,
                 },
             )
         };

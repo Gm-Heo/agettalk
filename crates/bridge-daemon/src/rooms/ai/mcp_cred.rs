@@ -10,6 +10,16 @@
 //! the environment rule): never argv, never a file, never a log ([`McpSession`]'s `Debug` shows no
 //! value). Otherwise nothing changes for any profile: no token, no variable.
 //!
+//! The CLI finds the server through the lane's own command line ([`lane_mcp_args`]: Claude Code
+//! `--mcp-config`, Codex `-c mcp_servers.agettalk.*`), never through its user config, so only
+//! that process tries the endpoint. Gemini CLI has no such option: it gets a project settings
+//! file in the lane's own room folder for the session ([`gemini`], [`McpSession::place_lane_files`]).
+//! The arguments and the file hold the URL and the variable's **name**
+//! only. Which shape is chosen follows the agent's `adapterKind` (outside the digest, like the
+//! agent's display parts); they are only added when a token was issued, which needs the
+//! profile's `mcp:on` (inside the digest). A wrong kind only makes the CLI misread these fixed,
+//! secret-free arguments (refuse them, or take them as text) and find no server.
+//!
 //! The token is revoked when the session ends (the [`McpSession`] guard is dropped with its
 //! actor, on every path), and at once on a profile change, a root change, a room or group
 //! removal, a device revocation (lanes it started), the end of every AI process, a Bridge
@@ -19,7 +29,10 @@
 //! The orchestrator moves a session's binding to the task it dispatched ([`McpCred::bind_task`],
 //! [`McpCred::clear_task`]); the identity fields never change.
 //!
-//! Lock order: `live` before the registry's own (leaf) mutex. Nothing here blocks.
+//! Lock order: `live` before the registry's own (leaf) mutex. Nothing here blocks, except
+//! [`McpSession::place_lane_files`] (a small file, on the actor's thread).
+
+pub mod gemini;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -59,6 +72,89 @@ impl McpProfileFlags for NoMcpProfiles {
 pub struct LaneMcpScope {
     pub agent_id: String,
     pub project_id: String,
+    /// The CLI of the agent (its `adapterKind`), for the per-lane MCP config ([`lane_mcp_args`]).
+    /// `None`: a kind without a known per-process config (`generic`): the lane gets the two
+    /// variables only.
+    pub cli: Option<LaneCli>,
+}
+
+/// A CLI that gets the `agettalk` MCP server for that one lane process (2026-12-11): nothing is
+/// registered in the CLI's user config, so the owner's own sessions of the CLI never try the
+/// endpoint without a token (HTTP 401). Checked with the CLIs' `--help`: Claude Code
+/// `--mcp-config <configs...>` (JSON files or strings), Codex `-c key=value` (dotted path, TOML
+/// value; marked deprecated in favour of `config.toml`, still accepted). Gemini CLI (no such
+/// option; checked against its source, **not run on this PC**): a project settings file in the
+/// lane's room folder for the session ([`gemini`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LaneCli {
+    Claude,
+    Codex,
+    Gemini,
+}
+
+impl LaneCli {
+    /// From an agent's `adapterKind`. `None` for every other kind.
+    pub fn of_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "gemini" => Some(Self::Gemini),
+            _ => None,
+        }
+    }
+}
+
+/// The arguments that give one lane process the `agettalk` server at `url` (the listener's
+/// `http://127.0.0.1:<port>/mcp`, already checked by [`McpEnv::new`]). **Never the token**: argv
+/// is visible to other processes, so the token stays in `AGETTALK_MCP_TOKEN` and the config only
+/// names it (Claude Code expands `${VAR}` in headers; Codex reads `bearer_token_env_var`).
+/// Nothing in them comes from the phone or the profile; [`with_lane_mcp_args`] places them.
+pub fn lane_mcp_args(cli: LaneCli, url: &str) -> Vec<String> {
+    use bridge_pty::env::MCP_TOKEN_NAME;
+    match cli {
+        // One element with `=`: a variadic option given this way takes exactly this value, so
+        // nothing after it can be read as another config.
+        LaneCli::Claude => {
+            let config = serde_json::json!({
+                "mcpServers": {
+                    "agettalk": {
+                        "type": "http",
+                        "url": url,
+                        "headers": { "Authorization": format!("Bearer ${{{MCP_TOKEN_NAME}}}") },
+                    }
+                }
+            });
+            vec![format!("--mcp-config={config}")]
+        }
+        LaneCli::Codex => {
+            // Quoted, so the value is a TOML string, never a guess: a JSON string of these
+            // ASCII values (a checked URL, a fixed name) is a TOML basic string.
+            let toml = |s: &str| serde_json::Value::from(s).to_string();
+            vec![
+                "-c".to_owned(),
+                format!("mcp_servers.agettalk.url={}", toml(url)),
+                "-c".to_owned(),
+                format!(
+                    "mcp_servers.agettalk.bearer_token_env_var={}",
+                    toml(MCP_TOKEN_NAME)
+                ),
+            ]
+        }
+        // No launch option: [`McpSession::place_lane_files`] writes its project settings.
+        LaneCli::Gemini => Vec::new(),
+    }
+}
+
+/// `args` with `extra` put in front, or right after the entry file when the profile runs one
+/// through an interpreter (`node cli.js …`): the entry file must stay the first argument
+/// (`exec_profile::classify`), and an option before it would be the interpreter's own.
+pub fn with_lane_mcp_args(args: Vec<String>, has_entry: bool, extra: &[String]) -> Vec<String> {
+    let at = usize::from(has_entry && !args.is_empty());
+    let mut out = Vec::with_capacity(args.len() + extra.len());
+    out.extend_from_slice(&args[..at]);
+    out.extend_from_slice(extra);
+    out.extend_from_slice(&args[at..]);
+    out
 }
 
 /// One start of a lane, as [`super::AiRooms`] knows it.
@@ -202,6 +298,10 @@ impl McpCred {
             return None;
         };
         drop(token);
+        let launch_args = scope
+            .cli
+            .map(|cli| lane_mcp_args(cli, &url))
+            .unwrap_or_default();
         s.live.insert(
             start.lane_room_id.to_owned(),
             Live {
@@ -216,6 +316,9 @@ impl McpCred {
             lane_room_id: start.lane_room_id.to_owned(),
             session_id: start.session_id.to_owned(),
             env: Arc::new(env),
+            launch_args,
+            gemini_url: (scope.cli == Some(LaneCli::Gemini)).then_some(url),
+            placed: None,
         })
     }
 
@@ -351,12 +454,47 @@ pub struct McpSession {
     lane_room_id: String,
     session_id: String,
     env: Arc<McpEnv>,
+    /// [`lane_mcp_args`] of the lane's CLI; empty when it has none. No secret.
+    launch_args: Vec<String>,
+    /// A Gemini CLI lane: the URL its project settings name ([`Self::place_lane_files`]).
+    gemini_url: Option<String>,
+    /// The file placed for this session; dropped (removed) after the token is revoked.
+    placed: Option<gemini::Placed>,
 }
 
 impl McpSession {
+    /// Right before the spawn, in the lane's folder `cwd` (held by the launcher, checked to be
+    /// the room's own): the file a CLI without a launch option reads the server from (Gemini
+    /// CLI's `.gemini/settings.json`, [`gemini::place`]); nothing for the others. `false`: it
+    /// could not be placed, so the lane starts without the server (the token stays, unused).
+    /// Blocking (a small file): call it on the actor's thread.
+    pub fn place_lane_files(&mut self, cwd: &std::path::Path) -> bool {
+        let Some(url) = &self.gemini_url else {
+            return true;
+        };
+        // A second call (none today) replaces the first file with the same bytes.
+        self.placed = None;
+        match gemini::place(cwd, url) {
+            Ok(p) => {
+                self.placed = Some(p);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(room = %self.lane_room_id, error = ?e, "Gemini CLI lane: no project settings placed; it starts without the agettalk server");
+                false
+            }
+        }
+    }
+
     /// The two variables for the spawn.
     pub fn env(&self) -> Arc<McpEnv> {
         self.env.clone()
+    }
+
+    /// The arguments that give this lane process the server ([`lane_mcp_args`]); empty for a
+    /// CLI without such an option. Placed with [`with_lane_mcp_args`].
+    pub fn launch_args(&self) -> &[String] {
+        &self.launch_args
     }
 
     pub fn session_id(&self) -> &str {
@@ -444,6 +582,7 @@ mod tests {
         LaneMcpScope {
             agent_id: agent.into(),
             project_id: project.into(),
+            cli: None,
         }
     }
 
@@ -696,6 +835,105 @@ mod tests {
         );
         drop(s);
         assert!(!c.clear_task("l1", "s1"));
+    }
+
+    /// 2026-12-11: the lane's own command line names the server; the token stays in the env.
+    #[test]
+    fn lane_mcp_args_per_cli_name_the_variable_never_the_token() {
+        let claude = lane_mcp_args(LaneCli::Claude, URL);
+        assert_eq!(claude.len(), 1);
+        let json = claude[0].strip_prefix("--mcp-config=").unwrap();
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"mcpServers": {"agettalk": {
+                "type": "http",
+                "url": URL,
+                "headers": {"Authorization": "Bearer ${AGETTALK_MCP_TOKEN}"},
+            }}})
+        );
+        assert_eq!(
+            lane_mcp_args(LaneCli::Codex, URL),
+            [
+                "-c",
+                "mcp_servers.agettalk.url=\"http://127.0.0.1:47123/mcp\"",
+                "-c",
+                "mcp_servers.agettalk.bearer_token_env_var=\"AGETTALK_MCP_TOKEN\"",
+            ]
+        );
+        assert!(lane_mcp_args(LaneCli::Gemini, URL).is_empty());
+        assert_eq!(LaneCli::of_kind("claude"), Some(LaneCli::Claude));
+        assert_eq!(LaneCli::of_kind("codex"), Some(LaneCli::Codex));
+        assert_eq!(LaneCli::of_kind("gemini"), Some(LaneCli::Gemini));
+        for other in ["generic", "Claude", "Gemini", ""] {
+            assert_eq!(LaneCli::of_kind(other), None, "{other}");
+        }
+
+        // An issued session carries them; the token is in its env only, never in an argument.
+        let c = cred(all_on(), vec!["a"]);
+        for (cli, want) in [
+            (Some(LaneCli::Claude), lane_mcp_args(LaneCli::Claude, URL)),
+            (Some(LaneCli::Codex), lane_mcp_args(LaneCli::Codex, URL)),
+            (Some(LaneCli::Gemini), vec![]),
+            (None, vec![]),
+        ] {
+            let mut sc = scope("a", "p");
+            sc.cli = cli;
+            let s = c.issue(start("l1", "s1", "a"), &sc).unwrap();
+            let t = token_of(&s);
+            assert_eq!(s.launch_args(), want.as_slice());
+            assert!(s.launch_args().iter().all(|a| !a.contains(&t)));
+            assert!(!format!("{s:?}").contains("mcp-config"));
+            drop(s);
+        }
+    }
+
+    /// A Gemini CLI lane: its project settings are placed in the lane's folder for the session,
+    /// hold no token, and go when the session ends (after its token). Other CLIs place nothing.
+    #[test]
+    fn a_gemini_lane_gets_its_settings_file_for_the_session_only() {
+        // A private folder below `AGETTALK_TEST_ROOT`, deleted when `t` is dropped.
+        let t = bridge_storage::test_support::TestRoot::new();
+        let lane = t.path().join("lane");
+        std::fs::create_dir_all(&lane).unwrap();
+        let file = lane.join(gemini::DIR).join(gemini::FILE);
+        let c = cred(all_on(), vec!["a"]);
+
+        let mut sc = scope("a", "p");
+        sc.cli = Some(LaneCli::Claude);
+        let mut s = c.issue(start("l1", "s1", "a"), &sc).unwrap();
+        assert!(s.place_lane_files(&lane));
+        assert!(!lane.join(gemini::DIR).exists());
+        drop(s);
+
+        sc.cli = Some(LaneCli::Gemini);
+        let mut s = c.issue(start("l1", "s2", "a"), &sc).unwrap();
+        let tok = token_of(&s);
+        assert!(s.place_lane_files(&lane));
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(bytes, gemini::project_settings(URL));
+        assert!(!String::from_utf8_lossy(&bytes).contains(&tok));
+        assert!(!format!("{s:?}").contains("47123"));
+        drop(s);
+        assert!(c.registry().lookup(&tok).is_none());
+        assert!(!file.exists() && !lane.join(gemini::DIR).exists());
+    }
+
+    #[test]
+    fn lane_mcp_args_go_first_or_right_after_the_entry_file() {
+        let extra = vec!["--mcp-config=x".to_owned()];
+        let args = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            with_lane_mcp_args(args(&["--model", "m", "--"]), false, &extra),
+            ["--mcp-config=x", "--model", "m", "--"]
+        );
+        // `node cli.js …`: the entry file stays first (`exec_profile::classify`).
+        assert_eq!(
+            with_lane_mcp_args(args(&["C:/x/cli.js", "--model", "m"]), true, &extra),
+            ["C:/x/cli.js", "--mcp-config=x", "--model", "m"]
+        );
+        assert_eq!(with_lane_mcp_args(vec![], true, &extra), extra);
+        assert_eq!(with_lane_mcp_args(args(&["a"]), false, &[]), ["a"]);
     }
 
     #[test]

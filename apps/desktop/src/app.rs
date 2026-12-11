@@ -26,9 +26,9 @@ pub struct DesktopApp {
     /// Starts the Bridge (section 5, option B). `None` when this GUI may not start one.
     launcher: Option<Launcher>,
     launch: LaunchState,
-    /// Why this GUI may not start a Bridge (the hover of the disabled button).
+    /// Why this GUI may not start a Bridge (the hover of the disabled switch).
     start_unavailable: Option<&'static str>,
-    /// The run shown when "Bridge 시작" was pressed: the child's own run is any other one.
+    /// The run shown when the Bridge switch was turned on: the child's own run is any other one.
     start_before: Option<InstanceId>,
     /// The run that the running child serves, and the newest shutdown meaning read from it.
     child_run: Option<(InstanceId, ShutdownMeaning)>,
@@ -73,6 +73,24 @@ fn start_firewall(step: bridge_admin::firewall::FirewallStep) -> FirewallTask {
         let _ = tx.send((step, result));
     });
     rx
+}
+
+/// AI rooms with a CLI running, from the newest activity list if it is of the shown run: the
+/// Bridge switch asks before it ends them. `None` when no such list was read: not known, so
+/// the switch asks too.
+fn ai_rooms_running(model: &Model) -> Option<usize> {
+    let list = &model.config.activity;
+    let shown = model.vm.last_state().map(|l| l.instance_id);
+    match &list.page {
+        Some(page) if list.instance.is_some() && list.instance == shown => Some(
+            page.ai_rooms
+                .as_slice()
+                .iter()
+                .filter(|r| r.phase.is_running())
+                .count(),
+        ),
+        _ => None,
+    }
 }
 
 impl DesktopApp {
@@ -303,6 +321,8 @@ impl eframe::App for DesktopApp {
                 lines: start_lines,
             },
             tray: self.tray.is_some(),
+            ai_rooms_running: ai_rooms_running(&self.model),
+            stop_sent: ui::shutdown::stop_sent(&self.model),
         };
         // The lock goes to the safety worker from inside the shell, as soon as the press is
         // known: before the screens are drawn, so that a slow frame can't hold it up.

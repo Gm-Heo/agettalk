@@ -33,6 +33,7 @@ import '../widgets/interaction_card.dart';
 import '../widgets/key_bar.dart';
 import '../widgets/safe_cli_text.dart';
 import '../widgets/safe_markdown.dart';
+import '../widgets/talk_widgets.dart' show TalkTypingDots;
 import '../widgets/terminal_screen_view.dart';
 import '../widgets/ui_kit.dart';
 
@@ -595,6 +596,17 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                         },
                       ),
               ),
+              // 작업 중(출력 중) 표시: 답이 오기 전에도 CLI 가 일하는 동안 점 세 개.
+              if (s.phase == AiPhase.active && r.working)
+                Padding(
+                  key: const ValueKey('ai-working'),
+                  padding: const EdgeInsets.fromLTRB(Space.x4, 0, Space.x4, Space.x1),
+                  child: Semantics(
+                    label: aiWorkingSemantics,
+                    excludeSemantics: true,
+                    child: const Align(alignment: Alignment.centerLeft, child: TalkTypingDots()),
+                  ),
+                ),
               if (showScreen)
                 ConstrainedBox(
                   key: const ValueKey('ai-screen-area'),

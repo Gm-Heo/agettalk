@@ -33,7 +33,8 @@
 //! it `stream.gap`), masks what a `secret` made the child echo (by row position, see
 //! `bridge_pty::assemble`), and reports prompt candidates (`interaction.detected`, within a
 //! per-room limit; `stale` when gone, changed or used up by input). It never writes to the child
-//! because of output.
+//! because of output. A claude or codex room reads its replies from the CLI's own session log
+//! instead (`reply`): then the screen's blocks are not posted.
 //!
 //! Not here: the store and audit (S6b), history and sequence numbers (S7, `rooms/live/ai_rooms/
 //! seq.rs`), approvals (S9). What S7 needs of the core: a session ID per
@@ -50,6 +51,7 @@ pub mod mcp_cred;
 pub mod mcp_profiles;
 mod output;
 mod queue;
+pub mod reply;
 mod types;
 
 #[cfg(all(test, windows))]
@@ -101,6 +103,25 @@ pub const EVENT_CAPACITY: usize = 64;
 /// `ready` from before a Bridge restart never matches a later start of the same generation.
 fn new_session_id() -> String {
     format!("ses-{}", uuid::Uuid::new_v4().simple())
+}
+
+/// The arguments the Bridge adds to a start (the "bridge lane args"): the per-lane MCP
+/// arguments `mcp` (`mcp_cred::lane_mcp_args`, empty without a token) and a Claude Code
+/// session id (`reply::session_args`, MCP or not), placed together by
+/// `mcp_cred::with_lane_mcp_args` (first, or right after the entry file of a `node cli.js`
+/// profile). Both follow the agent's `adapterKind` (outside the digest); neither holds a
+/// secret. Returns the session id given, if any.
+fn with_bridge_args(plan: &mut LaunchPlan, p: &StartProfile, mcp: &[String]) -> Option<String> {
+    let session = reply::session_args(p.adapter_kind, &plan.args);
+    let mut extra = mcp.to_vec();
+    if let Some((_, args)) = &session {
+        extra.extend_from_slice(args);
+    }
+    if !extra.is_empty() {
+        let has_entry = !plan.spec.entry_files.is_empty();
+        plan.args = mcp_cred::with_lane_mcp_args(std::mem::take(&mut plan.args), has_entry, &extra);
+    }
+    session.map(|(id, _)| id)
 }
 
 /// `room.create` as the caller checked it (device permission `room.create`, protocol fields).
@@ -280,7 +301,7 @@ impl AiRooms {
         let pending =
             PendingRoom::take(&self.deps.limits, &req.device_id, req.counts).map_err(draft)?;
         let cwd_index = req.cwd_index.unwrap_or(0);
-        let (plan, p) = self.plan(&req.profile_id, cwd_index, false)?;
+        let (mut plan, p) = self.plan(&req.profile_id, cwd_index, false)?;
         let slot = ProcessSlot::take(&self.deps.limits, &req.device_id, self.deps.clock.now())
             .map_err(|c| CreateFailed::new(Stage::Validating, c))?;
 
@@ -314,6 +335,8 @@ impl AiRooms {
             handle.0.lock().phase = Phase::Failed;
             return Err(draft(FailCode::Cancelled));
         }
+        let session = with_bridge_args(&mut plan, &p, &[]);
+        let reply = reply::ReplyPlan::of(p.adapter_kind, &plan.cwd, &plan.env, session.as_deref());
         let (done_tx, done) = oneshot::channel();
         let job = StartJob {
             generation: 1,
@@ -324,6 +347,7 @@ impl AiRooms {
             done: done_tx,
             after: None,
             mcp: None,
+            reply,
         };
         match spawn_actor(core.clone(), job) {
             Ok(thread) => core.lock().actor = Some(thread),
@@ -455,6 +479,11 @@ impl AiRooms {
             _ => None,
         };
         plan.mcp_env = mcp.as_ref().map(mcp_cred::McpSession::env);
+        // The server for this process only (no user-config entry, 2026-12-11): fixed arguments
+        // with the URL and the variable's name, never the token.
+        let mcp_args = mcp.as_ref().map_or(&[][..], |m| m.launch_args());
+        let session = with_bridge_args(&mut plan, &p, mcp_args);
+        let reply = reply::ReplyPlan::of(p.adapter_kind, &plan.cwd, &plan.env, session.as_deref());
         let (done_tx, done) = oneshot::channel();
         let job = StartJob {
             generation,
@@ -465,6 +494,7 @@ impl AiRooms {
             done: done_tx,
             after,
             mcp,
+            reply,
         };
         match spawn_actor(core.clone(), job) {
             Ok(thread) => core.lock().actor = Some(thread),

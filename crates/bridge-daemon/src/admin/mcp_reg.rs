@@ -33,7 +33,7 @@ use bridge_rooms::exec_profile::ExecProfileState;
 use bridge_rooms::mcp_reg::AdapterId;
 
 use self::logic::{Agent, Live, LiveProbe, adapter_of_kind};
-pub(crate) use self::logic::{McpRegEnv, World, default_home};
+pub(crate) use self::logic::{McpRegEnv, World, default_home, lane_config};
 use super::map::internal;
 use crate::bridge::BridgeHandle;
 

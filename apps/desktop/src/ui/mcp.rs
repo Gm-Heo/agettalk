@@ -8,6 +8,11 @@
 //! **The manual guide is always there**: with every preview and every `mcpManual` answer, its
 //! snippets with a copy button each. "적용…" is enabled only when the daemon said `autoApply`.
 //!
+//! **A `laneConfig` agent** (its lanes get the server at their launch, 2026-12-11) has no
+//! "감지", "미리보기" or "적용…": only "AI 방에서 자동 연결", and an old entry left in its file
+//! ("제거…" for the Bridge's own, the removal command for one added by hand). Decided by the
+//! flag the daemon sends, never by the CLI's name.
+//!
 //! **The one-time token** ([`token_window`]) is drawn from [`crate::model::Model::mcp_token`]
 //! only; closing the window drops it.
 
@@ -18,7 +23,8 @@ use admin_view::convert::ChangeOutcome;
 use admin_view::mcp::{self as rules, FeatureState, TokenReveal};
 use admin_view::text;
 use bridge_admin::proto::{
-    McpAdapter, McpAgentView, McpChange, McpGuide, McpPreviewView, McpStatusView, OkResult,
+    McpAdapter, McpAgentView, McpChange, McpConnection, McpGuide, McpPreviewView, McpStatusView,
+    OkResult,
 };
 use eframe::egui::{Context, Grid, Rect, RichText, TextEdit, Ui};
 
@@ -29,7 +35,16 @@ use crate::worker::control::ChangeReport;
 
 pub fn draw(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, frame: &mut Frame) {
     let screen = ConfigScreen::Mcp;
-    for note in text::MCP_NOTES {
+    // Detection, preview, apply and the guide only serve a CLI that still uses its config file
+    // (not `laneConfig`): with none listed, they are not shown.
+    let writes = model
+        .config
+        .mcp
+        .page
+        .as_ref()
+        .is_none_or(|s| s.agents.as_slice().iter().any(|a| !a.lane_config));
+    let notes_shown = if writes { text::MCP_NOTES.len() } else { 1 };
+    for &note in &text::MCP_NOTES[..notes_shown] {
         theme::caption(ui, note);
     }
     ui.add_space(4.0);
@@ -54,8 +69,10 @@ pub fn draw(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, fram
     let change = fresh && can_change(model, now, screen);
     let locked = model.vm.config_locked();
     agents(ui, status, model, change, locked, frame);
-    detected(ui, model);
-    preview(ui, status, model, change, locked, frame);
+    if writes {
+        detected(ui, model);
+        preview(ui, status, model, change, locked, frame);
+    }
     features(ui, status, model, change, locked, frame);
     port(ui, state, status, model, change, locked, frame);
     verified(ui, state, status, model, change, locked, frame);
@@ -118,9 +135,13 @@ fn agents(
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ui.label(RichText::new(text::mcp_agent_title(agent)).strong());
                 ui.weak(text::safe_name(agent.target_file.as_str()));
-                ui.horizontal_wrapped(|ui| {
-                    agent_buttons(ui, agent, i == 0, run, reading, change, locked, frame);
-                });
+                if agent.lane_config {
+                    lane_agent(ui, agent, i == 0, run, change, locked, frame);
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        agent_buttons(ui, agent, i == 0, run, reading, change, locked, frame);
+                    });
+                }
             });
         }
     });
@@ -151,6 +172,66 @@ fn agent_buttons(
         }));
     }
     // Changes: each through its dialog. Removing, restoring and revoking only narrow.
+    remove_button(ui, agent, first, run, change, frame);
+    if ui
+        .add_enabled(change, theme::button(text::MCP_RESTORE_BUTTON))
+        .clicked()
+    {
+        open(frame, ConfigTarget::mcp_restore(agent, run));
+    }
+    token_button(ui, agent, first, run, change, locked, frame);
+    if first {
+        frame.probe(Probe::McpDetect, &detect);
+        frame.probe(Probe::McpPreview, &preview);
+    }
+}
+
+/// A CLI whose lanes get the server at their launch (`laneConfig`): nothing to detect, preview
+/// or apply. Only its connection line, and an old `agettalk` entry left in its file: "제거…"
+/// for the Bridge's own, the removal command for one added by hand.
+fn lane_agent(
+    ui: &mut Ui,
+    agent: &McpAgentView,
+    first: bool,
+    run: Option<bridge_admin::proto::InstanceId>,
+    change: bool,
+    locked: bool,
+    frame: &mut Frame,
+) {
+    let leftover = matches!(
+        agent.connection,
+        McpConnection::Auto | McpConnection::Manual
+    );
+    ui.label(if leftover {
+        text::MCP_LANE_CONNECTED
+    } else {
+        text::mcp_lane_connection(agent.connection)
+    });
+    if leftover {
+        ui.label(theme::attention(ui, text::MCP_LANE_LEFTOVER).strong());
+    }
+    if agent.connection == McpConnection::Manual {
+        ui.weak(text::MCP_LANE_REMOVE_BY_HAND);
+        snippet(ui, text::mcp_lane_remove_command(agent.adapter));
+    }
+    ui.horizontal_wrapped(|ui| {
+        if agent.connection == McpConnection::Auto {
+            remove_button(ui, agent, first, run, change, frame);
+        }
+        // The read-only token is for a session outside the AI rooms, set by hand.
+        token_button(ui, agent, first, run, change, locked, frame);
+    });
+}
+
+/// "제거…": only the entry the Bridge wrote (only narrows: allowed during the lock).
+fn remove_button(
+    ui: &mut Ui,
+    agent: &McpAgentView,
+    first: bool,
+    run: Option<bridge_admin::proto::InstanceId>,
+    change: bool,
+    frame: &mut Frame,
+) {
     let remove = ConfigTarget::mcp_remove(agent, run);
     let r = ui.add_enabled(
         change && remove.is_ok(),
@@ -160,17 +241,26 @@ fn agent_buttons(
         Err(why) => r.on_disabled_hover_text(*why),
         Ok(_) => r,
     };
+    if first {
+        frame.probe(Probe::McpRemove, &r);
+    }
     if r.clicked()
         && let Ok(target) = remove
     {
         open(frame, target);
     }
-    if ui
-        .add_enabled(change, theme::button(text::MCP_RESTORE_BUTTON))
-        .clicked()
-    {
-        open(frame, ConfigTarget::mcp_restore(agent, run));
-    }
+}
+
+/// "읽기 토큰 발급…" (not during the lock), or "토큰 폐기…" when the agent has one.
+fn token_button(
+    ui: &mut Ui,
+    agent: &McpAgentView,
+    first: bool,
+    run: Option<bridge_admin::proto::InstanceId>,
+    change: bool,
+    locked: bool,
+    frame: &mut Frame,
+) {
     let token = if agent.static_token {
         let revoke = ConfigTarget::mcp_token_revoke(agent, run);
         let r = ui.add_enabled(
@@ -197,8 +287,6 @@ fn agent_buttons(
         r
     };
     if first {
-        frame.probe(Probe::McpDetect, &detect);
-        frame.probe(Probe::McpPreview, &preview);
         frame.probe(Probe::McpTokenIssue, &token);
     }
 }

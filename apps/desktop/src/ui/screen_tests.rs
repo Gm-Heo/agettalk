@@ -156,6 +156,8 @@ impl Window {
                 lines: self.start_lines.clone(),
             },
             tray: false,
+            ai_rooms_running: Some(0),
+            stop_sent: super::shutdown::stop_sent(model),
         };
         model
             .vm
@@ -324,13 +326,13 @@ fn lock_button_stays_enabled_with_each_dialog_open() {
             ),
             Case::Force => (
                 model_with(&Spec::default(), t0),
-                Screen::Shutdown,
+                Screen::Status,
                 None,
                 Probe::ForceConfirm,
             ),
             Case::Abandon => (
                 model_with(&Spec::default(), t0),
-                Screen::Shutdown,
+                Screen::Status,
                 None,
                 Probe::AbandonConfirm,
             ),
@@ -492,7 +494,7 @@ fn force_dialog_refuses_a_wrong_phrase() {
     let (screen, phrase) = force_screen(t0);
     assert_eq!(phrase, "FORCE 0412");
     let mut model = model_with(&Spec::default(), t0);
-    let mut w = Window::new(Screen::Shutdown);
+    let mut w = Window::new(Screen::Status);
     for typed in [
         "",
         "FORCE 0413",
@@ -626,7 +628,7 @@ fn risky_dialogs_ignore_enter_and_cancel_on_esc() {
         ),
         (
             "force",
-            Screen::Shutdown,
+            Screen::Status,
             vec![
                 (Probe::ForceConfirm, UiAction::ConfirmForce),
                 (Probe::ForceCancel, UiAction::CancelDialog),
@@ -634,7 +636,7 @@ fn risky_dialogs_ignore_enter_and_cancel_on_esc() {
         ),
         (
             "abandon",
-            Screen::Shutdown,
+            Screen::Status,
             vec![
                 (Probe::AbandonConfirm, UiAction::ConfirmAbandon),
                 (Probe::AbandonCancel, UiAction::CancelDialog),
@@ -841,7 +843,7 @@ fn abandon_button_appears_only_when_allowed() {
         }),
         t0,
     );
-    let mut w = Window::new(Screen::Shutdown);
+    let mut w = Window::new(Screen::Status);
     let (_, frame) = w.settle(&mut model, None, t0);
     assert!(
         !frame.probes.contains_key(&Probe::Abandon),
@@ -883,7 +885,7 @@ fn abandon_dialog_refuses_a_wrong_phrase() {
     let (screen, phrase) = abandon_screen(t0);
     assert_eq!(phrase, "ABANDON 0412");
     let mut model = model_with(&Spec::default(), t0);
-    let mut w = Window::new(Screen::Shutdown);
+    let mut w = Window::new(Screen::Status);
     for typed in [
         "",
         "ABANDON 0413",
@@ -914,6 +916,35 @@ fn abandon_dialog_refuses_a_wrong_phrase() {
     let sent = Sent::default();
     act_all(&mut model, actions, t0, &sent);
     assert_eq!(sent.changes(), 0);
+}
+
+/// The Bridge switch in the global bar, through the whole frame: turned off and confirmed (a
+/// phone is connected), it is the graceful shutdown, one change sent; there is no "종료" screen.
+#[test]
+fn bridge_switch_off_sends_the_graceful_shutdown() {
+    let t0 = Instant::now();
+    let sent = Sent::default();
+    let mut model = model_with(&Spec::default(), t0);
+    assert!(!Screen::ALL.iter().any(|s| s.names().0 == "종료"));
+    let mut w = Window::new(Screen::Status);
+    let (out, _) = w.settle(&mut model, None, t0);
+    let (switch, enabled) = out.power.expect("the switch");
+    assert!(enabled);
+    let (_, actions) = w.click(&mut model, None, switch.center(), t0);
+    assert!(
+        actions.is_empty(),
+        "sent without the confirmation: {actions:?}"
+    );
+    let (out, _) = w.settle(&mut model, None, t0);
+    let confirm = out.stop_confirm.expect("the inline confirmation");
+    let (_, actions) = w.click(&mut model, None, confirm.center(), t0);
+    assert_eq!(actions, vec![UiAction::Shutdown]);
+    act_all(&mut model, actions, t0, &sent);
+    assert_eq!(sent.changes(), 1);
+    // Stopping: the switch waits, disabled.
+    let (out, _) = w.settle(&mut model, None, t0);
+    assert_eq!(out.power.map(|(_, e)| e), Some(false));
+    assert!(out.stop_confirm.is_none());
 }
 
 /// admin-gui.md section 3.3: the revoke dialog shows the fingerprint from the device list, and
@@ -1244,7 +1275,7 @@ fn abandon_dialog_buttons_fit_the_smallest_window_with_long_start_lines() {
     let t0 = Instant::now();
     let (screen, phrase) = abandon_screen(t0);
     let mut model = model_with(&Spec::default(), t0);
-    let mut w = Window::new(Screen::Shutdown);
+    let mut w = Window::new(Screen::Status);
     w.size = vec2(720.0, 480.0);
     w.start_lines = vec![
         (admin_view::text::start_exited(Some(7), None), true),
@@ -2382,12 +2413,26 @@ mod mcp_screen {
             verified: false,
             static_token: false,
             lane_running: false,
+            // Every MCP-capable CLI gets the server per lane (2026-12-11).
+            lane_config: true,
             target_file: McpLine::new("~/.claude.json").unwrap(),
+        }
+    }
+
+    /// A CLI that still uses its config file (not `laneConfig`): detect, preview and apply.
+    fn file_agent() -> McpAgentView {
+        McpAgentView {
+            lane_config: false,
+            ..agent()
         }
     }
 
     /// As this build has it: every feature off, `cli_reg_auto_apply` not built.
     fn status() -> McpStatusView {
+        status_of(vec![agent()])
+    }
+
+    fn status_of(agents: Vec<McpAgentView>) -> McpStatusView {
         McpStatusView {
             features: Bounded::new(
                 McpFeature::ALL
@@ -2407,7 +2452,7 @@ mod mcp_screen {
             settings_revision: SafeU64::new(1).unwrap(),
             verified: Bounded::new(vec![]).unwrap(),
             verified_revision: SafeU64::new(0).unwrap(),
-            agents: Bounded::new(vec![agent()]).unwrap(),
+            agents: Bounded::new(agents).unwrap(),
             omitted: 0,
         }
     }
@@ -2479,9 +2524,9 @@ mod mcp_screen {
         }
     }
 
-    /// The menu has the MCP screen. Opening it reads `mcpStatus` only; "감지" and "미리보기" are
-    /// reads; nothing is changed; the manual guide is drawn with the preview, and "적용…" stays
-    /// off while the daemon does not allow it.
+    /// The menu has the MCP screen. Opening it reads `mcpStatus` only; for a CLI that still uses
+    /// its config file "감지" and "미리보기" are reads; nothing is changed; the manual guide is
+    /// drawn with the preview, and "적용…" stays off while the daemon does not allow it.
     #[test]
     fn the_mcp_screen_only_reads_and_shows_the_guide() {
         assert!(Screen::ALL.contains(&Screen::Mcp));
@@ -2501,7 +2546,7 @@ mod mcp_screen {
         read(
             &mut model,
             ConfigList::McpStatus,
-            OkResult::McpStatus(status()),
+            OkResult::McpStatus(status_of(vec![file_agent()])),
             t0,
         );
         let (_, frame) = w.settle(&mut model, None, t0);
@@ -2547,12 +2592,14 @@ mod mcp_screen {
         assert_eq!(sent.changes(), 0, "only reads");
     }
 
-    /// The emergency lock: the loosening buttons are off.
+    /// The emergency lock: the loosening buttons are off; removing an old entry only narrows.
     #[test]
     fn the_lock_turns_off_the_loosening_buttons() {
         let t0 = Instant::now();
         let mut model = model_with(&super::locked(), t0);
-        model.config.mcp.page = Some(status());
+        let mut old = agent();
+        old.connection = McpConnection::Auto;
+        model.config.mcp.page = Some(status_of(vec![old]));
         model.config.mcp.instance = Some(inst(1));
         let mut w = Window::new(Screen::Mcp);
         w.size = eframe::egui::vec2(1000.0, 2400.0);
@@ -2563,7 +2610,57 @@ mod mcp_screen {
         );
         assert!(!frame.probes[&Probe::McpTokenIssue].enabled);
         assert!(!frame.probes[&Probe::McpVerifiedAdd].enabled);
-        assert!(frame.probes[&Probe::McpDetect].enabled, "a read");
+        assert!(frame.probes[&Probe::McpRemove].enabled, "removing narrows");
+    }
+
+    /// 2026-12-11: a `laneConfig` agent's card (a claude agent here) has no "감지", "미리보기"
+    /// or "적용…", and no preview section; "제거…" only when an old entry the Bridge wrote is
+    /// left in its file (one added by hand gets its removal command instead). The read-only
+    /// token stays.
+    #[test]
+    fn a_lane_config_card_has_no_apply_and_offers_removal_only_for_an_old_entry() {
+        let t0 = Instant::now();
+        let mut model = model_with(&Spec::default(), t0);
+        model.config.mcp.instance = Some(inst(1));
+        let mut w = Window::new(Screen::Mcp);
+        w.size = eframe::egui::vec2(1000.0, 2400.0);
+        for connection in McpConnection::ALL {
+            let mut a = agent();
+            a.connection = *connection;
+            model.config.mcp.page = Some(status_of(vec![a]));
+            let (_, frame) = w.settle(&mut model, None, t0);
+            assert!(frame.actions.is_empty(), "drawing sends nothing");
+            for gone in [Probe::McpDetect, Probe::McpPreview, Probe::McpApply] {
+                assert!(!frame.probes.contains_key(&gone), "{connection:?} {gone:?}");
+            }
+            assert_eq!(
+                frame.probes.contains_key(&Probe::McpRemove),
+                *connection == McpConnection::Auto,
+                "{connection:?}"
+            );
+            assert!(frame.probes[&Probe::McpTokenIssue].enabled, "{connection:?}");
+        }
+        // The Bridge's old entry: "제거…" opens its dialog.
+        let mut a = agent();
+        a.connection = McpConnection::Auto;
+        model.config.mcp.page = Some(status_of(vec![a]));
+        let (_, frame) = w.settle(&mut model, None, t0);
+        let remove = frame.probes[&Probe::McpRemove];
+        assert!(remove.enabled);
+        let later = t0 + ms(400);
+        let (_, actions) = w.click(&mut model, None, remove.rect.center(), later);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, UiAction::OpenConfig(_))),
+            "{actions:?}"
+        );
+        // A CLI that still uses its config file keeps its buttons.
+        model.config.mcp.page = Some(status_of(vec![file_agent()]));
+        let (_, frame) = w.settle(&mut model, None, t0);
+        assert!(frame.probes.contains_key(&Probe::McpDetect));
+        assert!(frame.probes.contains_key(&Probe::McpPreview));
+        assert!(!frame.probes.contains_key(&Probe::McpRemove) || !frame.probes[&Probe::McpRemove].enabled);
     }
 
     /// The token: issued after the review's word, shown once in its own window with a copy

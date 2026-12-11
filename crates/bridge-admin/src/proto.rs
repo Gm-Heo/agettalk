@@ -3913,6 +3913,9 @@ wire_enum! {
         NothingRecorded = "nothingRecorded",
         /// The file read back is not what was written, or the semantic check failed.
         VerifyFailed = "verifyFailed",
+        /// Lanes of this CLI get the server on their own command line (2026-12-11): nothing is
+        /// written to its config file; an old `agettalk` entry there should be removed.
+        LaneConfig = "laneConfig",
     }
 }
 
@@ -4034,6 +4037,10 @@ strict_struct! {
         pub static_token: bool = "staticToken",
         /// A lane of this CLI (any agent of the same adapter) runs now.
         pub lane_running: bool = "laneRunning",
+        /// Lanes of this CLI get the `agettalk` server at their launch (2026-12-11): no entry in
+        /// its config file is needed, and an old one (`connection` `auto`/`manual`) makes every
+        /// other session of the CLI fail with HTTP 401, so it should be removed.
+        pub lane_config: bool = "laneConfig",
         /// The config file, relative to the home folder (`~/.claude.json`).
         pub target_file: McpLine = "targetFile",
     }

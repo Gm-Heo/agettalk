@@ -1,6 +1,7 @@
 //! The home screen (design section 3.2). A stale state is drawn greyed out as "마지막으로
 //! 확인한 상태". The unlock button only opens the dialog ([`super::unlock`]); the unlock itself
-//! is only ever the dialog's confirm button.
+//! is only ever the dialog's confirm button. Under the state: what a stop that doesn't end by
+//! itself needs ([`super::shutdown::recovery`]).
 
 use std::time::Instant;
 
@@ -136,5 +137,7 @@ pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
             earlier_results(ui, model, ActionKind::Unlock, frame);
         });
     }
+    // A stop that needs more than the Bridge switch, and the results of the stop requests.
+    super::shutdown::recovery(ui, model, now, frame);
     theme::caption(ui, text::DEV_BUILD_NOTE);
 }

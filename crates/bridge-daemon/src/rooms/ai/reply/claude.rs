@@ -1,0 +1,191 @@
+//! Claude Code's session log: `<config>/projects/<slug>/<session>.jsonl`, one JSON object per
+//! line, written as the conversation goes (checked against Claude Code 2.x logs on the owner's
+//! PC, 2026-12-11).
+//!
+//! * `<config>` is `CLAUDE_CONFIG_DIR`, else `~/.claude` ([`super::ReplyPlan::of`]).
+//! * `<slug>` is the working folder with every character other than an ASCII letter or digit
+//!   replaced by `-` (one per UTF-16 unit, as the CLI's JavaScript does):
+//!   `E:\AI_CHAT\chat-3otuhjycvq` → `E--AI-CHAT-chat-3otuhjycvq`. Longer slugs are shortened by
+//!   the CLI with a hash this module does not know: past [`MAX_SLUG`] there is no source.
+//! * `<session>` of the first file is the id the Bridge gave the process (`--session-id <uuid>`,
+//!   [`super::session_args`], [`LogFormat::exact_name`]). `/clear` and the like start a file
+//!   with an id the CLI chooses (any `<uuid>.jsonl`, followed by text: module docs).
+//! * The file is created when the first prompt is sent (not at the process start).
+//! * Records of a conversation have `type` `user` or `assistant`, `cwd`, `sessionId` and
+//!   `isSidechain` (a sub-agent's: never posted here). `message.content` is a string or a list
+//!   of blocks; each assistant block (`thinking`, `text`, `tool_use`) is a line of its own, with
+//!   the same `message.id`. Only `text` blocks are replies. API errors and limit messages are
+//!   assistant records too (`isApiErrorMessage:true`, model `<synthetic>`, a `text` block), so
+//!   they are posted as replies.
+//! * What the CLI shows besides ([`Line::shown`]): the output of the owner's own commands, as a
+//!   code block — `<bash-stdout>`/`<bash-stderr>` (`!` commands) and
+//!   `<local-command-stdout>`/`<local-command-stderr>` (slash commands) in a user record's
+//!   string content or a `system` record's `content` (`subtype:"local_command"`); the
+//!   `<command-name>` echo of the command itself is not posted. And the CLI's notices: `system`
+//!   records of subtype `informational`, `api_error` or `away_summary`, or of `level`
+//!   `warning`/`error`, by their `content` string. Other `system` subtypes (`turn_duration`,
+//!   `compact_boundary`, `bridge_status`, ...) and other record types (`attachment`,
+//!   `api-request-blob`, `file-history-snapshot`, ...) are ignored.
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde_json::Value;
+
+use super::{Line, LogFormat};
+
+/// Slugs the CLI keeps whole (it shortens longer ones with a hash).
+pub const MAX_SLUG: usize = 200;
+
+/// The folder name Claude Code keeps a working folder's logs in; `None` past [`MAX_SLUG`].
+pub fn slug(cwd: &str) -> Option<String> {
+    let mut s = String::with_capacity(cwd.len());
+    for c in cwd.chars() {
+        if c.is_ascii_alphanumeric() {
+            s.push(c);
+        } else {
+            s.extend(std::iter::repeat_n('-', c.len_utf16()));
+        }
+    }
+    (!s.is_empty() && s.len() <= MAX_SLUG).then_some(s)
+}
+
+pub struct Claude {
+    dir: PathBuf,
+    /// `<session>.jsonl`: the one file of the session the Bridge named (`--session-id`).
+    file: String,
+}
+
+impl Claude {
+    /// `config`: Claude Code's folder; `cwd`: the working folder as the child got it;
+    /// `session`: the id the Bridge gave the process (`super::session_args`). `None` past
+    /// [`MAX_SLUG`] or for an id that is not a UUID.
+    pub fn new(config: &Path, cwd: &str, session: &str) -> Option<Self> {
+        let id = uuid::Uuid::try_parse(session).ok()?.hyphenated().to_string();
+        Some(Self {
+            dir: config.join("projects").join(slug(cwd)?),
+            file: format!("{id}.jsonl"),
+        })
+    }
+}
+
+/// The text blocks of `content` (a string, or a list of `{type:"text", text}` among others),
+/// joined by a blank line.
+fn texts(content: &Value) -> Option<String> {
+    match content {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(blocks) => {
+            let parts: Vec<&str> = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("\n\n"))
+        }
+        _ => None,
+    }
+}
+
+/// The output tags of the owner's own commands, with their closing tags.
+const OUTPUT_TAGS: [(&str, &str); 4] = [
+    ("<bash-stdout>", "</bash-stdout>"),
+    ("<bash-stderr>", "</bash-stderr>"),
+    ("<local-command-stdout>", "</local-command-stdout>"),
+    ("<local-command-stderr>", "</local-command-stderr>"),
+];
+
+/// The command output in `s` as one code block; `None` when `s` has no output tag (`Some("")`
+/// when every output is empty: nothing to post, and not the user's text either).
+pub fn command_output(s: &str) -> Option<String> {
+    let mut found = false;
+    let mut parts = Vec::new();
+    for (open, close) in OUTPUT_TAGS {
+        let mut rest = s;
+        while let Some(a) = rest.find(open) {
+            found = true;
+            let body = &rest[a + open.len()..];
+            let end = body.find(close).unwrap_or(body.len());
+            let part = body[..end].trim_matches(['\r', '\n']);
+            if !part.trim().is_empty() {
+                parts.push(part.to_owned());
+            }
+            rest = &body[end..];
+        }
+    }
+    found.then(|| {
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("```\n{}\n```", parts.join("\n"))
+        }
+    })
+}
+
+/// `system` subtypes whose `content` the CLI shows as a notice.
+const NOTICES: [&str; 3] = ["informational", "api_error", "away_summary"];
+
+impl LogFormat for Claude {
+    fn dirs(&self, _now: SystemTime) -> Vec<PathBuf> {
+        vec![self.dir.clone()]
+    }
+
+    fn name_ok(&self, name: &str) -> bool {
+        name.strip_suffix(".jsonl")
+            .is_some_and(|id| id.len() == 36 && uuid::Uuid::try_parse(id).is_ok())
+    }
+
+    fn exact_name(&self) -> Option<&str> {
+        Some(&self.file)
+    }
+
+    fn kind(&self) -> &'static str {
+        "claude"
+    }
+
+    fn parse(&self, line: &[u8]) -> Line {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            return Line::default();
+        };
+        let mut out = Line {
+            cwd: v.get("cwd").and_then(Value::as_str).map(str::to_owned),
+            ..Line::default()
+        };
+        if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            return out;
+        }
+        let str_of = |k: &str| v.get(k).and_then(Value::as_str);
+        if str_of("type") == Some("system") {
+            let content = str_of("content").unwrap_or("");
+            if let Some(o) = command_output(content) {
+                out.shown = Some(o);
+            } else if !content.contains("<command-name>")
+                && (str_of("subtype").is_some_and(|s| NOTICES.contains(&s))
+                    || matches!(str_of("level"), Some("warning" | "error")))
+            {
+                out.shown = Some(content.to_owned());
+            }
+            out.shown = out.shown.filter(|s| !s.trim().is_empty());
+            return out;
+        }
+        let Some(msg) = v.get("message") else {
+            return out;
+        };
+        let content = msg.get("content").unwrap_or(&Value::Null);
+        let role = msg.get("role").and_then(Value::as_str);
+        match (str_of("type"), role) {
+            (Some("user"), Some("user")) => match content.as_str().and_then(command_output) {
+                // The output of a command the owner ran: shown, and not a text written.
+                Some(o) => out.shown = Some(o).filter(|s| !s.is_empty()),
+                None => out.user = texts(content),
+            },
+            (Some("assistant"), Some("assistant")) => {
+                // A string content is not what the CLI writes for a reply; only text blocks.
+                if content.is_array() {
+                    out.assistant = texts(content);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+}

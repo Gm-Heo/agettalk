@@ -637,6 +637,28 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  testWidgets('three dots show while the CLI works, before any reply, and go when it is quiet', (t) async {
+    phone(t);
+    final h = AiUi();
+    await h.online(t, aiState());
+    await t.pumpWidget(h.app(AiRoomScreen(repo: h.repo, roomId: room)));
+    await flush(t);
+    // Nothing known yet: no dots.
+    expect(find.byKey(const ValueKey('ai-working')), findsNothing);
+    // The CLI prints (the reply comes from its log later, the screen blocks don't): dots.
+    await h.live(t, 'room.activity', {'v': 1, 'roomId': room, 'state': 'output', 'sinceMs': 0});
+    expect(find.byKey(const ValueKey('ai-working')), findsOneWidget);
+    await h.live(t, 'room.activity', {'v': 1, 'roomId': room, 'state': 'quiet', 'sinceMs': 1600});
+    expect(find.byKey(const ValueKey('ai-working')), findsNothing);
+    // Working again, then the session ends: no dots outside an active room.
+    await h.live(t, 'room.activity', {'v': 1, 'roomId': room, 'state': 'output', 'sinceMs': 0});
+    expect(find.byKey(const ValueKey('ai-working')), findsOneWidget);
+    await h.live(t, 'room.state', aiState(phase: 'ended'));
+    expect(find.byKey(const ValueKey('ai-working')), findsNothing);
+    await h.live(t, 'error', {'code': 'perm.denied', 'message': 'x'}, crid: h.bridge.crid(h.bridge.last('exec.profile.list')));
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('the access badge is always shown and no forbidden word appears anywhere', (t) async {
     phone(t);
     final h = AiUi();

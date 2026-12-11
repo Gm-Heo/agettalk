@@ -3886,6 +3886,7 @@ impl BridgeHandle {
             data_dir,
             home: crate::admin::mcp_reg::default_home(),
             build: bridge_rooms::features::build_enabled,
+            lane_config: crate::admin::mcp_reg::lane_config,
         })
     }
 

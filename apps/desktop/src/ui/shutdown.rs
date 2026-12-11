@@ -1,5 +1,7 @@
-//! Shutdown (design section 3.6): the graceful shutdown and "저장 다시 시도" (each click a new
-//! action), the forced shutdown dialog, and "확인 후 종료" (`shutdownAbandon`, slice G7).
+//! Shutdown (design section 3.6). The graceful shutdown is the global bar's Bridge switch
+//! (`shell::power`); what is here is shown on the home screen only when a stop needs more:
+//! "저장 다시 시도" (each click a new action), the forced shutdown dialog, and "확인 후 종료"
+//! (`shutdownAbandon`, slice G7).
 //!
 //! The forced shutdown dialog shows all seven parts that `ForceScreenRecorder` took, asks for
 //! `FORCE <4 digits>`, and its button follows `admin_view::force::confirm_allowed`. The
@@ -19,7 +21,7 @@ use admin_view::actions::{ConnState, UserAction};
 use admin_view::convert::AbandonOutcome;
 use admin_view::exit::ExitKnowledge;
 use admin_view::force::{ForceDialog, ForceScreenRecorder, confirm_allowed};
-use admin_view::status::{RunningLine, UnsavedLine};
+use admin_view::status::UnsavedLine;
 use admin_view::text;
 use bridge_admin::proto::{SavingStopped, ShutdownMeaning};
 use eframe::egui::{Context, Rect, ScrollArea, TextEdit, Ui};
@@ -28,65 +30,23 @@ use super::{Frame, Probe, UiAction, earlier_results, result_lines, risky, shell,
 use crate::model::{ActionKind, ChildExit, Model};
 use crate::worker::control::ChangeReport;
 
-pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
+/// The owner's last stop (the Bridge switch, or "저장 다시 시도") was sent and has no answer
+/// yet: the switch waits.
+pub fn stop_sent(model: &Model) -> bool {
+    model
+        .action(ActionKind::Shutdown)
+        .is_some_and(|record| record.report.is_none())
+}
+
+/// What a stop that doesn't end by itself needs, on the home screen under the state: "저장 다시
+/// 시도", the forced shutdown and "확인 후 종료" (each only when the state offers it), and the
+/// results of those requests. Nothing at all while the Bridge runs and nothing was asked. Turning
+/// the Bridge off is the global bar's switch.
+pub fn recovery(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
     let vm = &model.vm;
     let status = vm.status(now);
     let conn = vm.conn_state(now);
     let no_dialog = vm.dialog().is_none();
-
-    theme::card(ui, |ui| {
-        let r = ui.add_enabled(
-            vm.allowed(UserAction::ShutdownGraceful, now),
-            theme::button(text::SHUTDOWN_BUTTON),
-        );
-        frame.probe(Probe::Shutdown, &r);
-        if r.clicked() {
-            frame.act(UiAction::Shutdown);
-        }
-        ui.label(format!("→ {}", text::SHUTDOWN_NOTE));
-        theme::caption(ui, text::LOGOFF_NOTE);
-    });
-
-    theme::card(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 10.0;
-        ui.label(format!(
-            "단계: {}",
-            status
-                .shutdown
-                .map_or(text::UNKNOWN, text::shutdown_meaning)
-        ));
-        ui.label(format!(
-            "저장 안 된 차단·폐기: {}",
-            text::unsaved_line(&status.unsaved)
-        ));
-        ui.label(text::blockers(status.blockers.as_deref()));
-        match &status.running {
-            Some(list) if !list.is_empty() => {
-                let names: Vec<String> = list
-                    .iter()
-                    .map(|RunningLine { kind, count }| {
-                        format!(
-                            "{} {}",
-                            text::operation_kind(*kind),
-                            text::running_count(*count)
-                        )
-                    })
-                    .collect();
-                ui.label(format!("실행 중인 작업: {}", names.join(", ")))
-            }
-            Some(_) => ui.label("실행 중인 작업: 보고된 것 없음"),
-            None => ui.label(format!("실행 중인 작업: {}", text::UNKNOWN)),
-        };
-        let unsaved_left = match status.unsaved {
-            UnsavedLine::Known {
-                locks, revocations, ..
-            } => locks + revocations > 0,
-            UnsavedLine::Unknown | UnsavedLine::NoDetails { .. } => false,
-        };
-        if conn == ConnState::ShuttingDown && unsaved_left {
-            ui.label(theme::attention(ui, text::STOP_BLOCKED).strong());
-        }
-    });
 
     let retry = conn == ConnState::ShuttingDown;
     let force = model.force_warning.is_some();
@@ -94,6 +54,15 @@ pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
     let wait = vm.abandon_wait(now);
     if retry || force || abandon || wait.is_some() {
         theme::card(ui, |ui| {
+            let unsaved_left = match status.unsaved {
+                UnsavedLine::Known {
+                    locks, revocations, ..
+                } => locks + revocations > 0,
+                UnsavedLine::Unknown | UnsavedLine::NoDetails { .. } => false,
+            };
+            if retry && unsaved_left {
+                ui.label(theme::attention(ui, text::STOP_BLOCKED).strong());
+            }
             ui.horizontal_wrapped(|ui| {
                 if retry {
                     if vm.retry_shown(UserAction::ShutdownRetry) {

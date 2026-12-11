@@ -65,7 +65,7 @@ pub enum UiAction {
     SetPairingChecked(bool),
     ApprovePairing,
     RejectPairing,
-    /// "Bridge 종료(정상)" or "저장 다시 시도": each click a new action.
+    /// The Bridge switch turned off, or "저장 다시 시도": each click a new action.
     Shutdown,
     OpenForce,
     SetForceTyped(String),
@@ -133,10 +133,11 @@ pub enum Probe {
     /// The first agent's "MCP 연결과 모델 목록…" button, and that step's save button.
     AiModelList,
     AiModelListSave,
-    /// The MCP screen's first agent: "감지", "미리보기", "적용…", "읽기 토큰 발급…".
+    /// The MCP screen's first agent: "감지", "미리보기", "적용…", "제거…", "읽기 토큰 발급…".
     McpDetect,
     McpPreview,
     McpApply,
+    McpRemove,
     McpTokenIssue,
     /// The first feature's switch button, and "검증 버전 추가…".
     McpFeature,
@@ -149,7 +150,6 @@ pub enum Probe {
     ScheduleResume,
     ScheduleDelete,
     AuditLoad,
-    Shutdown,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -228,7 +228,6 @@ pub fn draw(
             Screen::Devices => devices::draw(ui, model, now, &mut frame),
             Screen::Pairing => pairing::draw(ui, pairing_ui, model, now, &mut frame),
             Screen::Audit => audit::draw(ui, model, now, &mut frame),
-            Screen::Shutdown => shutdown::draw(ui, model, now, &mut frame),
             Screen::Warnings => warnings::draw(ui, model, now),
             Screen::Help => help::draw(ui, model),
             Screen::Network => {
@@ -250,6 +249,10 @@ pub fn draw(
     );
     if shell.screen != Screen::Pairing {
         pairing_ui.clear();
+    }
+    // The Bridge switch turned off: the graceful shutdown, like any other owner action.
+    if out.stop_bridge {
+        frame.act(UiAction::Shutdown);
     }
     if view.lang == Lang::Korean {
         let ctx = ui.ctx().clone();
