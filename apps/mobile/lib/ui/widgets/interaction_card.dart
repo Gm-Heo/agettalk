@@ -67,6 +67,23 @@ String? aiFlowLabel(AiAnswerFlow? f) {
   };
 }
 
+/// 이 기기의 답 시도가 실패로 끝났고(거부·서명 실패·중단) 아무도 답하지 않았다. 카드는 오류와 함께
+/// 남아 왜 안 됐는지 보인다.
+bool aiAnswerFailed(AiApprovalCard c) =>
+    c.consumedOptionId == null &&
+    switch (c.flow?.stage) {
+      AiAnswerStage.refused || AiAnswerStage.signFailed || AiAnswerStage.voided => true,
+      _ => false,
+    };
+
+/// 입력창 위 패널([InteractionDock])에 카드를 보인다: 답을 기다리거나, 이 기기의 답이 진행 중(서명·결과
+/// 대기)이거나, 이 기기의 답이 실패했고 사용자가 닫지 않았으며 새 감지 카드가 대신하지 않았다.
+/// 답한·처리된·무효·만료 카드는 사라진다.
+bool aiCardVisible(AiApprovalCard c, {required bool dismissed, required bool replaced}) =>
+    c.isPending ||
+    (c.flow?.stage.inProgress ?? false) ||
+    (aiAnswerFailed(c) && !dismissed && !replaced);
+
 class InteractionCard extends StatefulWidget {
   const InteractionCard({
     super.key,
@@ -77,7 +94,15 @@ class InteractionCard extends StatefulWidget {
     required this.onChanged,
     required this.clock,
     this.changes,
+    this.onDismiss,
+    this.framed = true,
   });
+
+  /// 자기 테두리·배경(카드)을 그린다. 아래 고정 패널([InteractionDock]) 안에서는 false.
+  final bool framed;
+
+  /// 실패한 답의 카드를 닫는다(답을 기다리는 카드에는 보이지 않는다). null 이면 닫기 버튼이 없다.
+  final VoidCallback? onDismiss;
 
   final AiApprovalCard card;
   final AiRoomsController ai;
@@ -228,11 +253,7 @@ class _InteractionCardState extends State<InteractionCard> {
     final waitingText = card.isPending && card.textRequestId == null && widget.canText;
     final chipReason = card.reason == null ? null : aiReasonLabel(card.reason!);
     final chosen = card.consumedOptionId;
-    return SurfaceCard(
-      key: const ValueKey('ai-interaction-card'),
-      padding: const EdgeInsets.all(Space.x4),
-      borderColor: card.isPending ? p.softBorder(p.warn) : p.border,
-      child: Column(
+    final body = Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
@@ -332,6 +353,15 @@ class _InteractionCardState extends State<InteractionCard> {
                 ),
               ),
             ),
+          if (widget.onDismiss != null && !card.isPending && aiAnswerFailed(card))
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                key: const ValueKey('ai-card-dismiss'),
+                onPressed: widget.onDismiss,
+                child: const Text('닫기'),
+              ),
+            ),
           if (flow?.stage == AiAnswerStage.challenged)
             Padding(
               padding: const EdgeInsets.only(top: Space.x2),
@@ -408,7 +438,15 @@ class _InteractionCardState extends State<InteractionCard> {
               ),
           ],
         ],
-      ),
+      );
+    if (!widget.framed) {
+      return KeyedSubtree(key: const ValueKey('ai-interaction-card'), child: body);
+    }
+    return SurfaceCard(
+      key: const ValueKey('ai-interaction-card'),
+      padding: const EdgeInsets.all(Space.x4),
+      borderColor: card.isPending ? p.softBorder(p.warn) : p.border,
+      child: body,
     );
   }
 }

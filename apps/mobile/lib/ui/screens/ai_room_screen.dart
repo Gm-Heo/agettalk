@@ -30,6 +30,7 @@ import '../theme.dart';
 import '../widgets/delivery_chip.dart';
 import '../widgets/dev_fake_banner.dart';
 import '../widgets/interaction_card.dart';
+import '../widgets/interaction_dock.dart';
 import '../widgets/key_bar.dart';
 import '../widgets/safe_cli_text.dart';
 import '../widgets/safe_markdown.dart';
@@ -131,6 +132,9 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
 
   /// 출력 블록마다 Markdown 보기를 켰는지(기본 끔: 고정폭 일반 텍스트).
   final _markdown = Expando<bool>('markdown');
+
+  /// 사용자가 닫은 실패 카드(같은 객체).
+  final Set<AiApprovalCard> _dismissed = Set.identity();
 
   RoomRepository get repo => widget.repo;
   AiRoomsController get ai => repo.ai;
@@ -393,7 +397,16 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
         final keysOn = why == null && s.lease.mine;
         // 키보드가 열렸다: 터미널 보기·상단 부가 정보를 접어 입력창이 언제나 보이게 한다.
         final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
-        final items = r.items.reversed.toList();
+        // 감지 카드는 타임라인에 넣지 않고 입력창 위 고정 패널([InteractionDock])에 보인다.
+        final items = [
+          for (final i in r.items.reversed)
+            if (i is! AiApprovalCard) i,
+        ];
+        final allCards = r.cards.toList();
+        final dockCards = [
+          for (final (i, c) in allCards.indexed)
+            if (aiCardVisible(c, dismissed: _dismissed.contains(c), replaced: i < allCards.length - 1)) c,
+        ];
         final hasOlderRow = r.hasOlder || r.pageRequestId != null;
         final ended = const {AiPhase.ended, AiPhase.interrupted, AiPhase.failed}.contains(s.phase);
         final resumeInfo = repo.execProfileResume(s.profileId);
@@ -570,27 +583,14 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                               markdown: _markdown[o] ?? false,
                               onToggle: () => setState(() => _markdown[o] = !(_markdown[o] ?? false)),
                             ),
-                            AiApprovalCard c => Padding(
-                              padding: const EdgeInsets.symmetric(vertical: Space.x2),
-                              child: InteractionCard(
-                                card: c,
-                                ai: ai,
-                                roomName: s.name,
-                                canText: canText,
-                                clock: repo.monotonicNow,
-                                changes: repo,
-                                onChanged: () {
-                                  if (mounted) setState(() {});
-                                },
-                              ),
-                            ),
+                            // 감지 카드는 위에서 걸렀다(아래 패널에 보인다).
+                            AiApprovalCard _ => const SizedBox.shrink(),
                             AiNoticeItem n => _NoticeLine(item: n),
                             AiGapItem g => _GapMarker(item: g),
                           };
-                          // 질문 카드는 등장 효과 없이 바로 보인다(보안 표시 먼저).
                           return Appear(
                             key: ObjectKey(item),
-                            animate: fresh && item is! AiApprovalCard,
+                            animate: fresh,
                             child: child,
                           );
                         },
@@ -622,6 +622,27 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                       ),
                     ),
                   ),
+                ),
+              // 감지 카드: 입력창 바로 위 고정 패널(모달 아님, 채팅·키보드를 막지 않는다).
+              if (dockCards.isNotEmpty)
+                InteractionDock(
+                  entries: [
+                    for (final c in dockCards)
+                      InteractionDockEntry(
+                        card: c,
+                        name: s.name,
+                        avatar: const AppAvatar(icon: Icons.terminal_rounded, size: 20),
+                      ),
+                  ],
+                  ai: ai,
+                  canText: canText,
+                  clock: repo.monotonicNow,
+                  changes: repo,
+                  maxHeight: bodyHeight * (keyboardOpen ? 0.25 : (showScreen ? 0.3 : 0.4)),
+                  onChanged: () {
+                    if (mounted) setState(() {});
+                  },
+                  onDismiss: (c) => setState(() => _dismissed.add(c)),
                 ),
               DecoratedBox(
                 decoration: BoxDecoration(
