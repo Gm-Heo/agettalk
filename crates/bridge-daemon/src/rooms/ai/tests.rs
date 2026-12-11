@@ -3170,6 +3170,118 @@ async fn a_claude_room_posts_only_the_assistant_text_of_its_log() {
     );
 }
 
+/// 2026-12-11, a phone's reply dots: a group lane of Claude Code, as on the owner's PC. Before
+/// the first write the start screen's block is not streamed (no deltas); from the write to the
+/// log's reply nothing of the screen goes out (the echo of the typed two lines, the spinner,
+/// their deltas, the blocks the quiet closes), and the first output after the write is the
+/// log's reply. The same for the next message, with the log already tied.
+#[tokio::test]
+async fn a_claude_lane_sends_nothing_of_the_screen_between_a_write_and_its_log_reply() {
+    let t = bridge_storage::test_support::TestRoot::new();
+    let config = t.path();
+    let mut p = profile(Readiness::UserConfirm);
+    p.adapter_kind = bridge_rooms::talk::AdapterKind::Claude;
+    p.spec.env_set = vec![bridge_rooms::exec_profile::EnvVar {
+        name: "CLAUDE_CONFIG_DIR".into(),
+        value: config.to_string_lossy().into_owned(),
+    }];
+    let fake = Arc::new(FakeProfiles(Mutex::new(Ok(p))));
+    let r = rig_with(fake.clone(), fake);
+    let mut l = live(&r, "r", "a").await;
+    let cwd = bridge_os::chat_root::cli_path(std::path::Path::new(r"\\?\D:\v")).unwrap();
+    let cwd = cwd.to_str().unwrap().to_owned();
+    let dir = config
+        .join("projects")
+        .join(reply::claude::slug(&cwd).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let args = r.launch.plans.lock().unwrap()[0].args.clone();
+    let session = args[0]
+        .strip_prefix("--session-id=")
+        .unwrap_or_else(|| panic!("{args:?}"))
+        .to_owned();
+    let file = dir.join(format!("{session}.jsonl"));
+    let rec = |kind: &str, content: serde_json::Value| {
+        serde_json::json!({
+            "parentUuid": null, "isSidechain": false, "type": kind,
+            "message": {"role": kind, "content": content},
+            "uuid": "u", "timestamp": "2026-12-11T06:01:26.809Z", "cwd": cwd,
+            "sessionId": session, "version": "2.1.345",
+        })
+        .to_string()
+            + "\n"
+    };
+    let append = |line: String| {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file)
+            .unwrap();
+        f.write_all(line.as_bytes()).unwrap();
+    };
+    let is_out = |e: &AiEvent| matches!(e, AiEvent::MessageOutput { .. } | AiEvent::MessageDelta { .. });
+
+    // The start screen, before anything is written: its block may go, never as deltas.
+    l.term
+        .output("Claude Code v2.1.345\r\n\r\nTips for getting started\r\n".as_bytes());
+    let mut before = until(&mut l.rx, |e| {
+        matches!(e, AiEvent::ScreenSnapshot { rows, .. } if rows.iter().any(|r| r.text.contains("Tips")))
+    })
+    .await;
+    before.extend(drain_for(&mut l.rx, Duration::from_millis(150)).await);
+    assert!(
+        before.iter().all(|e| !matches!(e, AiEvent::MessageDelta { .. })),
+        "{before:?}"
+    );
+
+    for (n, (text, reply)) in [
+        ("안녕", "안녕하세요!"),
+        (
+            "88년 8월 26일 3시 40분 목포태생이야\n서머타임이랑 지역시간보정해서 봐줘",
+            "시간을 보정해서 사주를 세워 봤어요.",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("m{n}");
+        l.h.send_group_message("a", &id, text, false).unwrap();
+        let mut between = until(&mut l.rx, delivery_of(&id)).await;
+        // Claude Code logs the message as it takes it.
+        append(rec("user", serde_json::json!(text)));
+        // The echo of the two lines, the spinner going on, closed by the quiet now and then.
+        let echo = text.replace('\n', "\r\n  ");
+        for i in 0..6 {
+            r.clock.advance(Duration::from_millis(400));
+            l.term
+                .output(format!("\r\n> {echo}\r\n\r\n✻ Thinking… ({i}s)\r\n\r\n❯ \r\n").as_bytes());
+            l.h.poke();
+            between.extend(drain_for(&mut l.rx, Duration::from_millis(120)).await);
+        }
+        r.clock.advance(QUIET_AFTER * 2);
+        l.h.poke();
+        between.extend(drain_for(&mut l.rx, Duration::from_millis(500)).await);
+        assert!(between.iter().all(|e| !is_out(e)), "message {n}: {between:?}");
+        assert!(
+            between
+                .iter()
+                .all(|e| !matches!(e, AiEvent::InteractionDetected { .. })),
+            "message {n}: {between:?}"
+        );
+        // The reply in the log: the first output after the write.
+        append(rec(
+            "assistant",
+            serde_json::json!([{"type": "thinking", "thinking": "", "signature": "x"}]),
+        ));
+        append(rec("assistant", serde_json::json!([{"type": "text", "text": reply}])));
+        let out = next_where(&mut l.rx, is_out).await;
+        let AiEvent::MessageOutput { text: got, screen, .. } = &out else {
+            panic!("{out:?}")
+        };
+        assert_eq!((got.as_str(), *screen), (reply, false), "message {n}");
+    }
+}
+
 /// Screen output is never thrown away for the reply source (owner, 2026-12-11): a claude room
 /// whose log is never tied, with more closed screen blocks than the hold's cap before the wait
 /// ends, gets every block out (the held ones at the cap, oldest first; the rest at the end),

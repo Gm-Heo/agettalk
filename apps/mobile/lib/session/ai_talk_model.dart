@@ -62,6 +62,15 @@ bool talkLaneRunning(TalkAgentState s) => const {
   TalkAgentState.limitedManual,
 }.contains(s);
 
+/// lane 이 멈췄다(꺼짐·오류·재승인 필요·lane 없음): 보내도 답이 오지 않는다. `idle`·`no_reply`·추정
+/// 상태는 추정일 뿐이라 멈춘 것이 아니다.
+bool talkLaneStopped(TalkAgentState s) => const {
+  TalkAgentState.offline,
+  TalkAgentState.error,
+  TalkAgentState.installed,
+  TalkAgentState.needsReapproval,
+}.contains(s);
+
 /// 참가자 한 줄: 에이전트의 lane 하나(또는 lane 이 없는 에이전트). [key] 로 찾는다.
 class TalkParticipant {
   TalkParticipant(TalkParticipantState s) : agentId = s.agentId, _s = s;

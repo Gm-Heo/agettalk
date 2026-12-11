@@ -20,6 +20,7 @@ import '../talk_icons.dart';
 import '../talk_text.dart';
 import '../theme.dart';
 import 'delivery_chip.dart';
+import 'reply_markdown.dart';
 import 'safe_cli_text.dart';
 import 'ui_kit.dart';
 
@@ -421,10 +422,14 @@ class TalkAgentBubble extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      PlainRemoteText(
-                        capDisplayLines(body),
-                        style: AppFonts.monoStyle(fontSize: 13, color: p.text, height: 1.4),
-                      ),
+                      // 깨끗한 답(세션 기록)은 Markdown, 화면에서 뽑은 것·가린 것은 글자 그대로.
+                      if (replyRendersMarkdown(o))
+                        ReplyMarkdown(o.text)
+                      else
+                        PlainRemoteText(
+                          capDisplayLines(body),
+                          style: AppFonts.monoStyle(fontSize: 13, color: p.text, height: 1.4),
+                        ),
                       if (o.truncated || o.lowConfidence || o.masked)
                         Padding(
                           padding: const EdgeInsets.only(top: Space.x1),

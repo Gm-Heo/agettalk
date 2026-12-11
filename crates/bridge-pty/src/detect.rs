@@ -13,8 +13,10 @@
 //!   review: a menu left in earlier output is not a menu); (3b) the same without numbers (a
 //!   cursor menu, [`cursor_menu`]: 2 to 8 consecutive items, the selected one `❯ label`, the
 //!   others indented so their labels start in its label's column), under the same end-of-screen
-//!   rule, with the cursor below the selected row or on it left of its label (an input line's
-//!   cursor stands in its text). Looked for in the bottom [`REGION_ROWS`] rows up to the last
+//!   rule, with the cursor below the items, or on the selected row or an item below it left of
+//!   that row's label (an input line's cursor stands in its text; a multi-line input, such as
+//!   Claude Code's prompt box `❯ first` / `  next`, is no menu). Looked for in the bottom
+//!   [`REGION_ROWS`] rows up to the last
 //!   non-blank one.
 //!
 //! What this finds is a **candidate** (`verificationLevel = detected`): it never makes input
@@ -398,11 +400,20 @@ pub fn detect(
         let last_item = top + labels.len() - 1;
         let at_the_end = last - last_item <= MENU_TAIL_ROWS
             && (last_item + 1..=last).all(|i| rows[i].trim().is_empty() || key_hint(&rows[i]));
-        let label_cells = cursor_item(&rows[selected]).map_or(0, |(_, col, _)| {
-            display_width(&rows[selected].chars().take(col).collect::<String>())
-        });
-        let cursor_in = (cursor_row > selected && cursor_row <= last + 1)
-            || (cursor_row == selected && usize::from(cursor.1) < label_cells);
+        let label_cells = |i: usize| {
+            cursor_item(&rows[i]).map_or(0, |(_, col, _)| {
+                display_width(&rows[i].chars().take(col).collect::<String>())
+            })
+        };
+        // On an item row the cursor stands left of its label (a menu's cursor is parked there or
+        // below the menu); in a row's text it is a line editor's (a multi-line input such as
+        // Claude Code's prompt box, `❯ first line` / `  next line`).
+        let cursor_in = if cursor_row == selected || (cursor_row > selected && cursor_row <= last_item)
+        {
+            usize::from(cursor.1) < label_cells(cursor_row)
+        } else {
+            cursor_row > last_item && cursor_row <= last + 1
+        };
         if at_the_end && cursor_in {
             let title_row = (first..top).rev().find(|&i| !rows[i].trim().is_empty());
             let title = title_row.map_or("", |i| rows[i].as_str());
@@ -794,6 +805,50 @@ mod tests {
         let refs: Vec<&str> = many.iter().map(String::as_str).collect();
         assert_eq!(detect(&rows(&refs, 16), (10, 0), &none), None);
         assert_eq!(cursor_menu(&rows(&["❯ a", "  b"], 2)).map(|m| m.1), Some(0));
+    }
+
+    /// Claude Code's own prompt box is never a prompt to answer (2026-12-11, a phone's reply dots):
+    /// a typed multi-line message (`❯ first` / `  next`, the cursor in its text) with or without
+    /// the box's rules and footer, a one-line message, the empty box, and the echo of a sent
+    /// message above the spinner and the box.
+    #[test]
+    fn claude_codes_input_box_is_no_menu() {
+        let rule = "─".repeat(60);
+        let rule = rule.as_str();
+        let first = "❯ 88년 8월 26일 3시 40분 목포태생이야";
+        let next = "  서머타임이랑 지역시간보정해서 봐줘";
+        let end_of = |s: &str| u16::try_from(display_width(s)).unwrap();
+        let footer = "  ⏵⏵ auto mode on (shift+tab to cycle)";
+        // Typed, before the Enter: in the box, and without rules (the cursor in the text).
+        let r = rows(&[rule, first, next, rule, footer], 12);
+        assert_eq!(detect(&r, (2, end_of(next)), &none), None);
+        assert_eq!(detect(&r, (5, 0), &none), None);
+        let r = rows(&[first, next], 12);
+        assert_eq!(detect(&r, (1, end_of(next)), &none), None);
+        assert_eq!(detect(&r, (1, 2), &none), None);
+        let r = rows(&[first, next, footer], 12);
+        assert_eq!(detect(&r, (1, end_of(next)), &none), None);
+        // One line, and the empty box with its footer.
+        let r = rows(&[rule, "❯ hello", rule, "  ? for shortcuts"], 12);
+        assert_eq!(detect(&r, (1, 7), &none), None);
+        assert_eq!(detect(&r, (4, 0), &none), None);
+        let r = rows(&[rule, "❯ ", rule, footer], 12);
+        assert_eq!(detect(&r, (1, 2), &none), None);
+        assert_eq!(detect(&r, (4, 0), &none), None);
+        // After the Enter: the echo, the spinner, the box.
+        let r = rows(
+            &[first, next, "", "✻ Thinking… (esc to interrupt)", "", rule, "❯ ", rule, footer],
+            16,
+        );
+        assert_eq!(detect(&r, (6, 2), &none), None);
+        assert_eq!(detect(&r, (9, 0), &none), None);
+        // A real cursor menu still is one with the cursor parked left of an item's label.
+        let r = rows(&["Pick", "❯ a", "  b"], 6);
+        assert_eq!(
+            detect(&r, (2, 0), &none).map(|c| c.kind),
+            Some(InteractionKind::CursorMenu { selected: 0 })
+        );
+        assert_eq!(detect(&r, (2, 3), &none), None, "in the item's text");
     }
 
     /// A wide character (Hangul, CJK) takes two cells, as the terminal counts it.

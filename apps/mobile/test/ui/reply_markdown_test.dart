@@ -1,0 +1,163 @@
+// 에이전트 답 Markdown 렌더러: 제목·굵게·목록·표·코드 블록, HTML 은 글자, 이미지는 대체 글,
+// 링크는 열지 않는다, 해석은 글마다 한 번.
+import 'package:agettalk/session/ai_room_model.dart';
+import 'package:agettalk/ui/widgets/reply_markdown.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+Widget wrap(Widget w) => MaterialApp(home: Scaffold(body: SingleChildScrollView(child: w)));
+
+/// 화면의 모든 RichText 글을 이어 붙인다.
+String allText(WidgetTester t) =>
+    t.widgetList<RichText>(find.byType(RichText)).map((r) => r.text.toPlainText()).join('\n');
+
+/// 화면의 모든 TextSpan(글이 없는 묶음 span 포함) 중 [test] 를 만족하는 첫 span.
+TextSpan? findSpan(WidgetTester t, bool Function(TextSpan) test) {
+  TextSpan? walk(InlineSpan s) {
+    if (s is! TextSpan) return null;
+    if (test(s)) return s;
+    for (final c in s.children ?? const <InlineSpan>[]) {
+      final hit = walk(c);
+      if (hit != null) return hit;
+    }
+    return null;
+  }
+
+  for (final r in t.widgetList<RichText>(find.byType(RichText))) {
+    final hit = walk(r.text);
+    if (hit != null) return hit;
+  }
+  return null;
+}
+
+/// [label] 글을 가진 span 중 recognizer 가 붙은 것.
+TextSpan? linkSpan(WidgetTester t, String label) =>
+    findSpan(t, (s) => s.recognizer != null && s.toPlainText() == label);
+
+void main() {
+  setUp(clearReplyMarkdownCache);
+
+  testWidgets('heading, bold, list render formatted without the markup', (t) async {
+    await t.pumpWidget(wrap(const ReplyMarkdown('# Title\n\nSome **bold** and *it* ~~del~~ 🎉\n\n- one\n- two\n  - nested\n1. first\n2. second')));
+    expect(find.byKey(const ValueKey('reply-md')), findsOneWidget);
+    final text = allText(t);
+    expect(text, contains('Title'));
+    expect(text, isNot(contains('# Title')));
+    expect(text, isNot(contains('**')));
+    expect(text, contains('🎉'));
+    expect(find.text('•'), findsNWidgets(2));
+    expect(find.text('◦'), findsOneWidget);
+    expect(find.text('1.'), findsOneWidget);
+    expect(find.text('2.'), findsOneWidget);
+    expect(find.text('nested'), findsOneWidget);
+
+    // 제목은 머리글, 굵게는 굵게.
+    final header = find.byWidgetPredicate((w) => w is Semantics && w.properties.header == true);
+    final heading = t.widget<RichText>(find.descendant(of: header, matching: find.byType(RichText)).first);
+    expect(heading.text.toPlainText(), 'Title');
+    expect(findSpan(t, (s) => s.style?.fontWeight == FontWeight.w700 && s.toPlainText() == 'bold'), isNotNull);
+  });
+
+  testWidgets('GFM table renders as a bordered, horizontally scrollable table', (t) async {
+    await t.pumpWidget(wrap(const ReplyMarkdown('| Name | Value |\n|:-----|------:|\n| a | **1** |\n| b | 2 |')));
+    final table = find.byKey(const ValueKey('reply-md-table'));
+    expect(table, findsOneWidget);
+    expect(t.widget<SingleChildScrollView>(table).scrollDirection, Axis.horizontal);
+    final tw = t.widget<Table>(find.byType(Table));
+    expect(tw.children.length, 3);
+    expect(tw.border, isNotNull);
+    expect(find.text('Name'), findsOneWidget);
+    expect(find.text('1'), findsOneWidget);
+    expect(allText(t), isNot(contains('|')));
+  });
+
+  testWidgets('fenced code block is monospace and scrolls horizontally', (t) async {
+    await t.pumpWidget(wrap(const ReplyMarkdown('Run:\n\n```bash\necho "<b>hi</b>" && ls\n```\n\nand `inline` code')));
+    final code = find.byKey(const ValueKey('reply-md-code'));
+    expect(code, findsOneWidget);
+    final txt = t.widget<Text>(find.descendant(of: code, matching: find.byType(Text)));
+    expect(txt.data, 'echo "<b>hi</b>" && ls');
+    expect(txt.style?.fontFamily, 'JetBrainsMono');
+    expect(txt.softWrap, isFalse);
+    expect(
+      t.widget<SingleChildScrollView>(find.descendant(of: code, matching: find.byType(SingleChildScrollView))).scrollDirection,
+      Axis.horizontal,
+    );
+    expect(allText(t), contains('inline'));
+    expect(allText(t), isNot(contains('`')));
+  });
+
+  testWidgets('HTML is shown as text, never interpreted', (t) async {
+    await t.pumpWidget(wrap(const ReplyMarkdown('a <script>alert(1)</script> b\n\n<div onclick="x">block</div>\n\n&lt;i&gt;')));
+    final text = allText(t);
+    expect(text, contains('<script>alert(1)</script>'));
+    expect(text, contains('<div onclick="x">block</div>'));
+    expect(text, contains('<i>'));
+  });
+
+  testWidgets('a remote image becomes its alt text (nothing is loaded)', (t) async {
+    await t.pumpWidget(wrap(const ReplyMarkdown('see ![diagram alt](https://example.com/x.png) here')));
+    expect(find.byType(Image), findsNothing);
+    final text = allText(t);
+    expect(text, contains('diagram alt'));
+    expect(text, isNot(contains('example.com')));
+  });
+
+  testWidgets('a link is accent text and tapping only shows the address dialog (never launched)', (t) async {
+    final launched = <MethodCall>[];
+    const launcher = MethodChannel('plugins.flutter.io/url_launcher');
+    t.binding.defaultBinaryMessenger.setMockMethodCallHandler(launcher, (call) async {
+      launched.add(call);
+      return null;
+    });
+    addTearDown(() => t.binding.defaultBinaryMessenger.setMockMethodCallHandler(launcher, null));
+
+    const url = 'https://example.com/path?q=1';
+    await t.pumpWidget(wrap(const ReplyMarkdown('open [the docs]($url) please')));
+    expect(find.textContaining(url), findsNothing, reason: 'only the label is shown inline');
+    final span = linkSpan(t, 'the docs');
+    expect(span, isNotNull);
+    expect(span!.style?.color, isNotNull);
+    expect(find.byKey(const ValueKey('md-link-dialog')), findsNothing, reason: 'not opened automatically');
+
+    (span.recognizer! as TapGestureRecognizer).onTap!();
+    await t.pumpAndSettle();
+    expect(find.byKey(const ValueKey('md-link-dialog')), findsOneWidget);
+    expect(find.text(url), findsOneWidget);
+    expect(launched, isEmpty);
+    await t.tap(find.text('닫기'));
+    await t.pumpAndSettle();
+  });
+
+  testWidgets('parses once per text', (t) async {
+    replyMarkdownParseCount = 0;
+    await t.pumpWidget(wrap(const ReplyMarkdown('**a**')));
+    await t.pumpWidget(wrap(const ReplyMarkdown('**a**', style: TextStyle(fontSize: 15))));
+    expect(replyMarkdownParseCount, 1);
+    // 위젯이 새로 만들어져도(목록 스크롤) 캐시에서 꺼낸다.
+    await t.pumpWidget(const SizedBox());
+    await t.pumpWidget(wrap(const ReplyMarkdown('**a**')));
+    expect(replyMarkdownParseCount, 1);
+    await t.pumpWidget(wrap(const ReplyMarkdown('*b*')));
+    expect(replyMarkdownParseCount, 2);
+  });
+
+  testWidgets('too long input falls back to plain text', (t) async {
+    await t.pumpWidget(wrap(ReplyMarkdown('# x\n' * (kReplyMarkdownMaxChars ~/ 4 + 1))));
+    expect(find.byKey(const ValueKey('reply-md-fallback')), findsOneWidget);
+    expect(find.byKey(const ValueKey('reply-md')), findsNothing);
+  });
+
+  test('only final, non-screen, unmasked output renders as Markdown', () {
+    AiOutputItem item({bool screen = false, bool masked = false, bool isFinal = true}) =>
+        AiOutputItem(messageId: 'm', generation: 1, text: '# x', isFinal: isFinal)
+          ..screen = screen
+          ..masked = masked;
+    expect(replyRendersMarkdown(item()), isTrue);
+    expect(replyRendersMarkdown(item(screen: true)), isFalse);
+    expect(replyRendersMarkdown(item(masked: true)), isFalse);
+    expect(replyRendersMarkdown(item(isFinal: false)), isFalse);
+  });
+}

@@ -524,6 +524,13 @@ impl ReplySource {
         self.files.iter().any(|f| f.bound)
     }
 
+    /// Nothing written yet, and the source has not fallen back to the screen: the screen's
+    /// blocks pass ([`Self::screen`]) but are not streamed (no deltas) — a block the first write
+    /// closes is held with it, and its deltas would leave a bubble that never ends.
+    pub fn before_first_write(&self) -> bool {
+        !self.gave_up && !self.tied && self.first_write.is_none()
+    }
+
     /// Where the screen's blocks go now (real time; see the module docs).
     pub fn screen(&self, now: Instant) -> ScreenGate {
         let until = |t: Instant| {

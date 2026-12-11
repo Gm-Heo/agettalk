@@ -34,7 +34,7 @@ import '../widgets/interaction_card.dart';
 import '../widgets/interaction_dock.dart';
 import '../widgets/key_bar.dart';
 import '../widgets/safe_cli_text.dart';
-import '../widgets/safe_markdown.dart';
+import '../widgets/reply_markdown.dart';
 import '../widgets/talk_widgets.dart' show PendingReplyBubble;
 import '../widgets/terminal_screen_view.dart';
 import '../widgets/ui_kit.dart';
@@ -131,7 +131,7 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
   /// 처음 한 번만 등장 효과.
   final _appeared = Expando<bool>('appeared');
 
-  /// 출력 블록마다 Markdown 보기를 켰는지(기본 끔: 고정폭 일반 텍스트).
+  /// 출력 블록마다 사용자가 고른 보기(없으면 [replyRendersMarkdown]: 깨끗한 답만 Markdown).
   final _markdown = Expando<bool>('markdown');
 
   /// 사용자가 닫은 실패 카드(같은 객체).
@@ -612,8 +612,8 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                             ),
                             AiOutputItem o => _OutputBubble(
                               item: o,
-                              markdown: _markdown[o] ?? false,
-                              onToggle: () => setState(() => _markdown[o] = !(_markdown[o] ?? false)),
+                              markdown: _markdown[o] ?? replyRendersMarkdown(o),
+                              onToggle: () => setState(() => _markdown[o] = !(_markdown[o] ?? replyRendersMarkdown(o))),
                             ),
                             // 감지 카드는 위에서 걸렀다(아래 패널에 보인다).
                             AiApprovalCard _ => const SizedBox.shrink(),
@@ -1157,7 +1157,8 @@ class _UserBubble extends StatelessWidget {
   }
 }
 
-/// CLI 출력(왼쪽 카드). 기본은 고정폭 일반 텍스트, 사용자가 고르면 [SafeMarkdown].
+/// CLI 출력(왼쪽 카드). 깨끗한 답([replyRendersMarkdown])은 기본 [ReplyMarkdown], 화면·가린 출력은
+/// 고정폭 일반 텍스트. 사용자가 메시지별로 바꿀 수 있다.
 class _OutputBubble extends StatelessWidget {
   const _OutputBubble({required this.item, required this.markdown, required this.onToggle});
 
@@ -1224,7 +1225,7 @@ class _OutputBubble extends StatelessWidget {
               ),
               const SizedBox(height: Space.x1),
               if (markdown && !live)
-                SafeMarkdown(item.text, style: theme.textTheme.bodyMedium?.copyWith(color: p.text))
+                ReplyMarkdown(item.text, style: theme.textTheme.bodyMedium?.copyWith(color: p.text))
               else
                 Text.rich(
                   TextSpan(

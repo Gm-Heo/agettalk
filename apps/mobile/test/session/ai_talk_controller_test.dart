@@ -11,6 +11,7 @@ import 'package:agettalk/protocol/protocol.dart';
 import 'package:agettalk/session/ai_room_model.dart';
 import 'package:agettalk/session/ai_talk_controller.dart';
 import 'package:agettalk/session/ai_talk_model.dart';
+import 'package:agettalk/session/pending_reply.dart';
 import 'package:agettalk/session/room_repository.dart';
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter_test/flutter_test.dart';
@@ -547,7 +548,8 @@ void main() {
     );
     expect(h.talk.waitingForHandle(agentCodex, project: 'app'), 'claude',
         reason: 'waitingFor is an agentId');
-    expect(h.talk.entry(agentCodex, null), isNull, reason: 'same lane, new address replaces the old');
+    expect(h.talk.lanesOf(agentCodex).map((p) => p.project), ['app'],
+        reason: 'same lane, new address replaces the old');
     h.talk.next(agentCodex, project: 'app');
     final req = h.bridge.last('participant.next');
     expect(h.bridge.payload(req), {'roomId': talkGroup, 'agentId': agentCodex});
@@ -1116,5 +1118,100 @@ void main() {
     expect(t.loadingOlder, isFalse);
     expect(t.hasOlder, isFalse);
     expect(t.items.whereType<TalkMessage>().length, before);
+  });
+
+  // 2026-12-11 실기기: 방마다 제 폴더가 있어 lane 의 participant.state 는 언제나 `project`(방 폴더
+  // 이름)를 가지는데, 메시지에는 `#` 토큰이 없다(project=null). (agentId, null) 줄을 찾지 못해 보내기·
+  // message.user·delivery 어디서도 기다림이 생기지 않았다(점이 아예 안 보임).
+  group('reply dots with the room folder as the lane project (device sequence)', () {
+    const folder = 'chat-uxle56az3k';
+    const text = '88년 8월 26일 3시 40분 목포태생이야\n서머타임이랑 지역시간보정해서 봐줘';
+
+    Future<(H, String)> sentUntagged({String state = 'idle'}) async {
+      final h = H();
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      await h.ev('participant.state', participant(state: state, project: folder));
+      h.talk.sendMessage(text);
+      final crid = h.bridge.crid(h.bridge.last('message.send'));
+      return (h, crid);
+    }
+
+    test('an untagged message to an idle lane: dots from the send until the log reply', () async {
+      final (h, crid) = await sentUntagged();
+      final claude = h.talk.entry(agentClaude, null)!;
+      expect(claude.project, folder);
+      expect(h.talk.pendingReplies, [claude], reason: 'from the moment of sending');
+
+      await h.ev('message.accepted', {
+        'v': 1,
+        'roomId': talkGroup,
+        'messageId': 'gm-1',
+        'state': 'accepted',
+        'duplicate': false,
+      }, crid: crid);
+      await h.ev(
+        'message.user',
+        groupUser(deviceId: fbDeviceId, clientRequestId: crid, text: text, tokens: const []),
+        seq: 10,
+      );
+      await h.ev('message.delivery', groupDelivery(state: 'queued'), seq: 11);
+      await h.ev('message.delivery', groupDelivery(), seq: 12);
+      await h.ev('participant.state', participant(state: 'running', project: folder));
+      await h.ev('participant.state', participant(state: 'idle', project: folder));
+      expect(h.talk.pendingReplies, [claude]);
+      expect(claude.pendingReply!.afterSeq, 10);
+
+      // The screen: a delta with nothing visible yet, the echo of the typed text, an empty block.
+      await h.ev('message.delta', laneDelta('s1', '\n  ', 0, project: folder));
+      expect(h.talk.pendingReplies, [claude]);
+      expect(h.talk.streaming(claude), isFalse, reason: 'nothing visible: the dots stay');
+      await h.ev(
+        'message.output',
+        laneOutput('s1', '❯ 88년 8월 26일 3시 40분 목포태생이야\n  서머타임이랑 지역시간보정해서 봐줘', screen: true, project: folder),
+        seq: 13,
+      );
+      expect(h.talk.pendingReplies, [claude], reason: 'the echo of my own text is no reply');
+      await h.ev('message.output', laneOutput('s2', ' \n ', screen: true, project: folder), seq: 14);
+      expect(h.talk.pendingReplies, [claude], reason: 'nothing visible is no reply');
+
+      // The reply from the session log.
+      await h.ev('message.output', laneOutput('r1', '시간을 보정해서 사주를 세워 봤어요.', project: folder), seq: 15);
+      expect(h.talk.pendingReplies, isEmpty);
+      expect(h.agentBubbles().last.output!.text, '시간을 보정해서 사주를 세워 봤어요.');
+    });
+
+    test('a delta with visible text hides the dots; its block ends the wait', () async {
+      final (h, crid) = await sentUntagged();
+      final claude = h.talk.entry(agentClaude, null)!;
+      await h.ev(
+        'message.user',
+        groupUser(deviceId: fbDeviceId, clientRequestId: crid, text: text, tokens: const []),
+        seq: 10,
+      );
+      await h.ev('message.delta', laneDelta('r1', '시간을', 0, project: folder));
+      expect(h.talk.streaming(claude), isTrue);
+      expect(h.talk.pendingReplies, [claude], reason: 'hidden by the bubble, not ended');
+      await h.ev('message.output', laneOutput('r1', '시간을 보정해서', project: folder), seq: 11);
+      expect(h.talk.pendingReplies, isEmpty);
+    });
+
+    test('a lane that is not running yet still gets the dots; not_running ends them as stopped', () async {
+      final (h, crid) = await sentUntagged(state: 'starting');
+      final claude = h.talk.entry(agentClaude, null)!;
+      expect(h.talk.pendingReplies, [claude]);
+      await h.ev(
+        'message.user',
+        groupUser(deviceId: fbDeviceId, clientRequestId: crid, text: text, tokens: const []),
+        seq: 10,
+      );
+      await h.ev('message.delivery', groupDelivery(state: 'failed', reason: 'not_running'), seq: 11);
+      expect(claude.pendingReply!.end, PendingReplyEnd.stopped);
+    });
+
+    test('an offline lane gets no dots', () async {
+      final (h, _) = await sentUntagged(state: 'offline');
+      expect(h.talk.pendingReplies, isEmpty);
+    });
   });
 }
