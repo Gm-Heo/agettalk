@@ -73,7 +73,7 @@ pub const ROOM_COMMAND_TYPES: [&str; 14] = [
 /// Types of the AI talk group (PROTOCOL §12.2, capability `ai.group.v1`). Their payloads are
 /// decoded by the daemon (`rooms/talk`, `deny_unknown_fields`) with the raw frame bytes
 /// (duplicate keys). `message.send` to the group room is the ordinary `message.send`.
-pub const GROUP_COMMAND_TYPES: [&str; 9] = [
+pub const GROUP_COMMAND_TYPES: [&str; 10] = [
     "group.create",
     "group.invite",
     "group.remove",
@@ -83,6 +83,8 @@ pub const GROUP_COMMAND_TYPES: [&str; 9] = [
     "participant.next",
     "ai.projects.list",
     "agent.icon",
+    // The owner stops the agents' talk of the room's current message (PROTOCOL §12.2).
+    "talk.stop_exchange",
 ];
 
 /// Task commands of the AI talk group's orchestrator (PROTOCOL §13.1, capability `ai.orch.v1`).

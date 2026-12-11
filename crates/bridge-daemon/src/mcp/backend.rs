@@ -43,7 +43,7 @@ use serde_json::{Value, json};
 
 use super::auth::{Binding, TokenRegistry};
 use super::tools::{
-    ApprovalResultArgs, AskAgentArgs, DelegateTaskArgs, FeatureGate, GetMessagesArgs,
+    ApprovalResultArgs, AskAgentArgs, DelegateTaskArgs, FeatureGate, GetMessagesArgs, SayToArgs,
     MAX_MESSAGES_LIMIT, NoArgs, RequestApprovalArgs, RequestReviewArgs, ScheduleTaskArgs,
     SendMessageArgs, TaskIdArgs, Tool, ToolBackend, ToolFuture, ToolOutcome,
 };
@@ -87,6 +87,15 @@ pub struct GroupMessage {
     /// `None`: a secret message or a masked reply (`redacted`), or no text.
     pub text: Option<String>,
     pub redacted: bool,
+    /// An agent's ask (`message.agent` from `say_to`): the asked agent's handle.
+    pub to: Option<String>,
+}
+
+/// A `say_to` the group took (design `ai-talk-group.md` §6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SayAck {
+    /// Agent-to-agent asks left for the owner's current message.
+    pub remaining: u8,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -140,6 +149,19 @@ pub trait GroupPort: Send + Sync {
         _caller: &'a Binding,
         _card_id: &'a str,
     ) -> PortFuture<'a, Result<ConfirmStatus, &'static str>> {
+        Box::pin(std::future::ready(Err("feature.disabled")))
+    }
+    /// `say_to`: the caller's ask to another agent of its room, in the owner's current
+    /// conversation (design `ai-talk-group.md` §6.2). Posted to the room as the caller's
+    /// `message.agent{to}` and put in the folder's queue right after the agent answering now;
+    /// the answer comes back to the caller as a turn of its own. The count is the Bridge's
+    /// (never an argument). Default: `feature.disabled`.
+    fn say_to<'a>(
+        &'a self,
+        _caller: &'a Binding,
+        _handle: &'a str,
+        _text: &'a str,
+    ) -> PortFuture<'a, Result<SayAck, &'static str>> {
         Box::pin(std::future::ready(Err("feature.disabled")))
     }
 }
@@ -226,7 +248,7 @@ impl ScheduleBackend for NoSchedules {
 pub enum RateClass {
     /// `list_*`, `get_*`.
     Read,
-    /// `send_message`.
+    /// `send_message`, `say_to`.
     Post,
     /// `delegate_task`, `ask_agent`, `request_review` (the orchestrator also limits these to 6
     /// per minute, refused calls included; this is an outer bound).
@@ -256,7 +278,7 @@ impl RateClass {
             | Tool::GetTaskStatus
             | Tool::GetTaskResult
             | Tool::GetApprovalResult => RateClass::Read,
-            Tool::SendMessage => RateClass::Post,
+            Tool::SendMessage | Tool::SayTo => RateClass::Post,
             Tool::DelegateTask | Tool::AskAgent | Tool::RequestReview => RateClass::Delegate,
             Tool::ScheduleTask => RateClass::Draft,
             Tool::RequestApproval => RateClass::Confirm,
@@ -383,6 +405,18 @@ fn text_of(code: &str) -> &'static str {
         }
         "confirm.unknown" => "no such card of this run",
         "confirm.limit" => "refused: too many open cards; wait for an answer first",
+        "talk.no_conversation" => {
+            "refused: you can ask another agent only while answering the owner's current message"
+        }
+        "talk.limit" => "refused: the agents' talk reached its limit for this owner message",
+        "talk.busy" => "refused: your earlier say_to is still open; wait for its answer",
+        "talk.stopped" => "refused: the owner stopped the agents' talk",
+        "talk.unknown_agent" => "refused: no such agent in this room",
+        "talk.self" => "refused: you cannot ask yourself",
+        "talk.unavailable" => "refused: that agent is not running now",
+        "talk.denied" => "refused: this token is not a lane of this room",
+        "talk.limited" => "refused: the owner has limited you for now; you cannot ask others",
+        "room.busy" => "refused: the room is busy; try again later",
         "delegation.instruction_too_large" => {
             "refused: a delegated instruction must fit the owner's approval card \
              (at most 2048 bytes); shorten it"
@@ -713,6 +747,9 @@ impl Inner {
             if truncated {
                 e["truncated"] = json!(true);
             }
+            if let Some(to) = m.to {
+                e["to"] = json!(to);
+            }
             out.push(e);
         }
         answer(json!({ "messages": out, "more": page.more || cut }))
@@ -878,6 +915,26 @@ impl Inner {
         }
     }
 
+    /// `say_to` (design `ai-talk-group.md` §6.2): the switches, the lock and the per-run rate
+    /// first, a text with a live token or completion code never (it is posted and relayed),
+    /// then the group decides (conversation, count, target, one open ask per caller).
+    async fn do_say_to(&self, caller: Arc<Binding>, a: SayToArgs) -> ToolOutcome {
+        if let Some(r) = self.admit(Tool::SayTo, &caller) {
+            return r;
+        }
+        if self.holds_secret(&a.text) {
+            tracing::info!(tool = "say_to", "mcp tool refused: secret in text");
+            return refuse("message.contains_secret");
+        }
+        match self.group.say_to(&caller, a.handle(), &a.text).await {
+            Ok(ack) => answer(json!({"accepted": true, "remaining": ack.remaining})),
+            Err(code) => {
+                tracing::info!(tool = "say_to", code, "mcp tool refused");
+                refuse(code)
+            }
+        }
+    }
+
     fn do_list_agents(&self, caller: &Binding) -> ToolOutcome {
         if let Some(r) = self.admit(Tool::ListAgents, caller) {
             return r;
@@ -957,6 +1014,10 @@ impl ToolBackend for OrchToolBackend {
     ) -> ToolFuture<'_> {
         let i = self.inner.clone();
         detached(async move { i.do_approval_result(caller, args).await })
+    }
+    fn say_to(&self, caller: Arc<Binding>, args: SayToArgs) -> ToolFuture<'_> {
+        let i = self.inner.clone();
+        detached(async move { i.do_say_to(caller, args).await })
     }
 }
 

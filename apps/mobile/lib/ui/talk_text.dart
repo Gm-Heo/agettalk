@@ -146,6 +146,21 @@ String talkRelaySkipNote(String name, String? reason, String? nextName) =>
     '$name ${talkRelayReasonLabel(reason)}'
     '${nextName == null ? '' : ' · $nextName${talkParticleRo(nextName)} 넘어감'}';
 
+/// 이름 뒤 주격 조사(받침 있으면 "이", 없거나 한글이 아니면 "가"; Bridge `relay::subject` 와 같음).
+String talkParticleSubject(String name) {
+  final r = name.runes;
+  if (r.isEmpty) return '가';
+  final c = r.last;
+  if (c < 0xAC00 || c > 0xD7A3) return '가';
+  return (c - 0xAC00) % 28 == 0 ? '가' : '이';
+}
+
+/// 에이전트끼리 대화(설계 §6.2)의 지금 단계 한 줄: "Codex가 Claude에게 물음", 되돌림이면
+/// "Claude의 답을 Codex에게 전함". 이름은 이미 다듬은 글자.
+String talkAgentStepNote(String by, String agent, {required bool answer}) => answer
+    ? '$by의 답을 $agent에게 전함'
+    : '$by${talkParticleSubject(by)} $agent에게 물음';
+
 /// 이어 답하기에서 차례를 기다리는 줄.
 String talkRelayWaitLabel(int step) => '$step번째 대기';
 
@@ -385,6 +400,8 @@ String talkNoticeLabel(String code) {
     'history.unavailable' => '기록을 저장하지 못해 입력이 잠깁니다 (CLI는 계속 실행됨)',
     'history.cleared' => '대화 기록을 지웠습니다',
     'lane.history_cleared' => 'PC에서 이 에이전트의 지난 출력 기록을 지웠습니다',
+    'talk.capped' => 'AI끼리 대화가 10번에 도달해 멈췄습니다',
+    'talk.stopped' => 'AI끼리 대화를 멈췄습니다',
     _ => serverToken(code),
   };
 }

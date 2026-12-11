@@ -750,3 +750,34 @@ fn a_newer_message_supersedes_what_waits() {
     assert_eq!(o.release("l1", t)[0].group_message_id, "g2");
     assert!(o.cancel_waiting("none", |_| true).is_empty());
 }
+
+/// Design §6.2: a step an agent causes goes right behind the turn under way, ahead of what the
+/// owner's message queued already (which still runs after it); a free folder takes it at once.
+#[test]
+fn an_inserted_step_goes_right_behind_the_holder() {
+    let mut o = FolderOrder::default();
+    let t = Instant::now();
+    // The owner's chain: codex (l2) answers, claude (l1) and gemini (l3) wait.
+    assert!(goes(o.offer("f", w("l2", "g1"), t)));
+    assert!(waits(o.offer("f", w("l1", "g1"), t)));
+    assert!(waits(o.offer("f", w("l3", "g1"), t)));
+    // Codex asks gemini: gemini's ask step is next, before claude's own step.
+    assert!(waits(o.offer_front("f", w("l3", "g1-ask"), t)));
+    assert_eq!(o.waiting_for("l3"), Some("l2"));
+    let next = o.release("l2", t);
+    assert_eq!((next[0].lane.as_str(), next[0].group_message_id.as_str()), ("l3", "g1-ask"));
+    // Gemini's answer back to codex goes before claude's own step too.
+    assert!(waits(o.offer_front("f", w("l2", "g1-back"), t)));
+    let next = o.release("l3", t);
+    assert_eq!(next[0].group_message_id, "g1-back");
+    // Then the owner's chain goes on in its order.
+    assert_eq!(o.release("l2", t)[0].lane, "l1");
+    assert_eq!(o.release("l1", t)[0].lane, "l3");
+    // A free folder: at once, holding it.
+    let mut o = FolderOrder::default();
+    assert!(goes(o.offer_front("f", w("l1", "g"), t)));
+    assert!(o.holds("l1"));
+    // The stale holders are named without being let go.
+    assert_eq!(o.stale(t + SAME_FOLDER_WAIT, |_| false), ["l1"]);
+    assert!(o.holds("l1"));
+}

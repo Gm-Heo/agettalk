@@ -466,6 +466,20 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                     reverse: true,
                     padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x2),
                     children: [
+                      // 에이전트끼리 대화(설계 §6.2) 진행 중: 맨 아래 작은 멈춤 버튼.
+                      if (talk.exchangeRunning)
+                        TalkSystemLine(
+                          key: const ValueKey('talk-exchange-running'),
+                          text: 'AI끼리 대화 중',
+                          action: TextButton.icon(
+                            key: const ValueKey('talk-exchange-stop'),
+                            onPressed: talk.online && !_appLocked
+                                ? () => _guard(talk.stopExchange)
+                                : null,
+                            icon: const Icon(Icons.stop_circle_outlined, size: 16),
+                            label: const Text('AI 대화 멈춤'),
+                          ),
+                        ),
                       // 이어 답하기의 순서 대기는 그 줄의 "n번째 대기"가 대신한다(건너뛰기는 지금 차례
                       // 줄에).
                       for (final a in waiting.reversed)
@@ -560,6 +574,12 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
       onRetry: (agentId) => unawaited(_retry(m, agentId)),
       retryEnabled: talkInputLockReason(talk, appLocked: _appLocked) == null,
       canRetryAgent: (agentId) => talk.retryTextFor(m, agentId) != null,
+    ),
+    // 에이전트끼리 대화의 물음(`say_to`): "Codex → Claude" 작은 말풍선.
+    TalkMessage m when m.sender == TalkSender.agent && m.askTo != null => TalkAskBubble(
+      item: m,
+      from: displayRemoteName(_nameOf(m.agentId!)),
+      to: displayRemoteName(_nameOf(m.askTo!)),
     ),
     TalkMessage m when m.sender == TalkSender.agent => TalkAgentBubble(
       item: m,

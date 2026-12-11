@@ -94,6 +94,28 @@ void main() {
       expect(f.isFinal, isTrue);
     });
 
+    test('say_to ask: to and groupMessageId together (design §6.2)', () {
+      final m = talk(
+        'message.agent',
+        agentMessage(to: agentClaude, groupMessageId: 'gm-1', text: 'what do you think? @codex'),
+      ) as TalkAgentMessage;
+      expect(m.isAsk, isTrue);
+      expect((m.to, m.groupMessageId), (agentClaude, 'gm-1'));
+      expect((talk('message.agent', agentMessage()) as TalkAgentMessage).isAsk, isFalse);
+      expect(
+        () => talk('message.agent', agentMessage(to: agentClaude)),
+        throwsProto(invalid),
+      );
+      expect(
+        () => talk('message.agent', agentMessage(groupMessageId: 'gm-1')),
+        throwsProto(invalid),
+      );
+      expect(
+        () => talk('message.agent', agentMessage(to: 'bad id!', groupMessageId: 'gm-1')),
+        throwsProto(invalid),
+      );
+    });
+
     test('size limit 16 KiB and strictness', () {
       talk('message.agent', agentMessage(text: 'a' * (16 * 1024)));
       expect(

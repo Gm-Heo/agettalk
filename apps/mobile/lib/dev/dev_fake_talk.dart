@@ -9,6 +9,9 @@
 /// - 이어 답하기(설계 §6.1): 대상이 둘 이상이면(`#프로젝트` 빼고) `routing.relay:true` 와 함께 한 번에
 ///   하나씩 보내고 `relay.step` 을 남긴다. 무지목은 순서를 섞는다. `@gemini` 는 `no_reply` 로 넘겨진다.
 ///   새 메시지는 앞 메시지의 남은 단계를 `superseded` 로 취소한다.
+/// - 에이전트끼리 대화(설계 §6.2): 이어 답하기 메시지에 "물어"가 있으면 첫 답이 끝난 에이전트가 다음
+///   에이전트에게 묻고(`message.agent{to}`, `relay.step{by, depth}`, `talk.exchange`), 답이 되돌아간 뒤
+///   사슬이 이어진다. `talk.stop_exchange` 는 되돌림 전에 멈춘다.
 /// - 초대: 가짜 실행 프로필 `@helper` 하나. 사용자 PNG 는 없고, `@codex` 만 `iconPreset:"preset:7"`.
 /// - 기록: 첫 연결의 `sync.snapshot` 에 단체방 항목(최근 50), `history.page`(단체방 ID)는 새것부터.
 library;
@@ -358,6 +361,9 @@ class DevFakeTalk {
           _release(w);
         }
         _live('room.state', groupState(), crid: crid);
+      case 'talk.stop_exchange' when forGroup:
+        _stopExchange();
+        _live('room.state', groupState(), crid: crid);
       case 'participant.next' when forGroup:
         final a = _g.agents[p['agentId']];
         if (a == null) return _unknown(crid);
@@ -594,7 +600,7 @@ class DevFakeTalk {
   /// 지금 차례가 답하는 이어 답하기(새 메시지로 취소됐어도 그 차례는 끝까지 간다).
   _DevRelay? _active;
 
-  void _relayDelivery(_DevRelay r, DevTalkAgent a, String state, {String? reason}) =>
+  void _relayDelivery(_DevRelay r, DevTalkAgent a, String state, {String? reason, String? by}) =>
       _persist('message.delivery', {
         'v': 1,
         'roomId': devTalkGroupId,
@@ -602,6 +608,7 @@ class DevFakeTalk {
         'agentId': a.id,
         'state': state,
         'reason': ?reason,
+        'by': ?by,
       });
 
   void _relayStep(_DevRelay r, DevTalkAgent a, String state, {String? reason}) =>
@@ -611,7 +618,7 @@ class DevFakeTalk {
         'groupMessageId': r.id,
         'agentId': a.id,
         'step': r.cur + 1,
-        'of': r.targets.length,
+        'of': r.targets.length + r.extra,
         'state': state,
         'reason': ?reason,
         if (state == 'turn')
@@ -710,6 +717,27 @@ class DevFakeTalk {
     if (r.over || r.targets[r.cur] != a.id) return;
     _relayStep(r, a, state, reason: reason);
     if (state == 'done') r.replied.add(a.id);
+    // "물어": 첫 답이 끝난 에이전트가 다음(없으면 다른) 에이전트에게 묻는다(설계 §6.2).
+    if (state == 'done' && !r.asked && !r.cancelled && r.body.contains('물어')) {
+      final others = [
+        ...r.targets.skip(r.cur + 1),
+        ..._g.agents.keys.where((k) => k != a.id && !r.targets.contains(k)),
+      ].map((k) => _g.agents[k]!).where((b) => b.id != a.id && b.state != 'limited?');
+      if (others.isNotEmpty) {
+        r
+          ..asked = true
+          ..token += 1;
+        final token = r.token;
+        _devAsk(r, a, others.first, () {
+          if (token == r.token) _relayAdvance(r);
+        });
+        return;
+      }
+    }
+    _relayAdvance(r);
+  }
+
+  void _relayAdvance(_DevRelay r) {
     r
       ..token += 1
       ..cur += 1;
@@ -723,6 +751,98 @@ class DevFakeTalk {
     _relayTurn(r);
   }
 
+
+  // ---- 에이전트끼리 대화(설계 §6.2): 메시지에 "물어"가 있으면 첫 답이 끝난 에이전트가 다른 에이전트에게
+  // `say_to` 로 묻고(물음 말풍선 `message.agent{to}`), 그 답이 되돌아온 뒤 사슬이 이어진다.
+
+  void _exchange(_DevRelay r, String state) => _persist('talk.exchange', {
+    'v': 1,
+    'roomId': devTalkGroupId,
+    'groupMessageId': r.id,
+    'state': state,
+    'used': r.asks,
+    'max': 10,
+  });
+
+  void _agentStep(
+    _DevRelay r,
+    DevTalkAgent a,
+    DevTalkAgent by,
+    String state, {
+    required int step,
+    required int depth,
+  }) => _persist('relay.step', {
+    'v': 1,
+    'roomId': devTalkGroupId,
+    'groupMessageId': r.id,
+    'agentId': a.id,
+    'step': step,
+    'of': r.targets.length + r.extra,
+    'state': state,
+    'by': by.id,
+    'depth': depth,
+  });
+
+  /// [asker] 가 [target] 에게 묻고, 답이 [asker] 에게 되돌아간 뒤 [then].
+  void _devAsk(_DevRelay r, DevTalkAgent asker, DevTalkAgent target, void Function() then) {
+    final question = '${target.name}의 생각은 어떤가요?';
+    r
+      ..asks += 1
+      ..exchanging = true;
+    _persist('message.agent', {
+      'v': 1,
+      'roomId': devTalkGroupId,
+      'messageId': 'amsg-${_s.seq + 1}',
+      'agentId': asker.id,
+      'laneId': asker.laneId,
+      'text': question,
+      'to': target.id,
+      'groupMessageId': r.id,
+    });
+    _exchange(r, 'running');
+    r.extra += 1;
+    final ask = r.targets.length + r.extra;
+    _agentStep(r, target, asker, 'turn', step: ask, depth: 1);
+    _relayDelivery(r, target, 'sent', by: asker.id);
+    target.state = 'running';
+    _live('participant.state', _participant(target));
+    _later(1, () {
+      _reply(target, r.id, question, then: () {
+        _agentStep(r, target, asker, 'done', step: ask, depth: 1);
+        if (r.exchangeStopped) {
+          r.exchanging = false;
+          then();
+          return;
+        }
+        r.extra += 1;
+        final back = r.targets.length + r.extra;
+        _agentStep(r, asker, target, 'turn', step: back, depth: 2);
+        _relayDelivery(r, asker, 'sent', by: target.id);
+        asker.state = 'running';
+        _live('participant.state', _participant(asker));
+        _later(1, () {
+          _reply(asker, r.id, '${target.name}의 답', then: () {
+            _agentStep(r, asker, target, 'done', step: back, depth: 2);
+            if (r.exchanging) {
+              r.exchanging = false;
+              _exchange(r, 'ended');
+            }
+            then();
+          });
+        });
+      });
+    });
+  }
+
+  /// `talk.stop_exchange`: 진행 중이면 `talk.exchange{stopped}`, 되돌림은 하지 않는다.
+  void _stopExchange() {
+    final r = _active;
+    if (r == null || !r.exchanging) return;
+    r
+      ..exchanging = false
+      ..exchangeStopped = true;
+    _exchange(r, 'stopped');
+  }
   void _start(DevTalkAgent a, String turn, String body, int i) {
     a.state = 'running';
     _live('participant.state', _participant(a));
@@ -824,4 +944,13 @@ class _DevRelay {
   /// 새 메시지가 남은 단계를 취소했다: 지금 차례가 끝나면 [then](새 메시지 시작).
   bool cancelled = false;
   void Function()? then;
+
+  // 에이전트끼리 대화(설계 §6.2).
+  bool asked = false;
+  bool exchanging = false;
+  bool exchangeStopped = false;
+  int asks = 0;
+
+  /// 끼워 넣은 단계 수(`relay.step.of` 가 그만큼 는다).
+  int extra = 0;
 }

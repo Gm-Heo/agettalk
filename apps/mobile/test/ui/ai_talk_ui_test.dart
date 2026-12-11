@@ -628,6 +628,50 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  testWidgets('agent talk: "Codex → Claude" ask bubble, step note, stop button, cap notice', (t) async {
+    phone(t);
+    final h = TalkUi();
+    h.connector.aiOrch = true;
+    await h.online(t);
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
+    await flush(t);
+    await h.ev(
+      t,
+      'message.user',
+      groupUser(text: 'hello both', targets: const [agentCodex, agentClaude], tokens: const [], relay: true),
+      seq: 1,
+    );
+    await h.ev(t, 'relay.step', relayStep(agentId: agentCodex), seq: 2);
+    await h.ev(
+      t,
+      'message.agent',
+      agentMessage(to: agentClaude, groupMessageId: 'gm-1', text: 'what do you think? @claude'),
+      seq: 3,
+    );
+    await h.ev(t, 'talk.exchange', talkExchange(), seq: 4);
+    expect(find.byKey(const ValueKey('talk-ask-amsg-1')), findsOneWidget);
+    expect(find.text('Codex → Claude'), findsOneWidget);
+    expect(find.text('what do you think? @claude'), findsOneWidget);
+
+    await h.ev(t, 'relay.step', relayStep(step: 3, of: 3, by: agentCodex, depth: 1), seq: 5);
+    expect(find.text('Codex가 Claude에게 물음'), findsOneWidget);
+    final order = find.byKey(const ValueKey('talk-relay-order-crid-1'));
+    expect(t.widget<Text>(order).textSpan!.toPlainText(), '순서: Codex → Claude');
+
+    final stop = find.byKey(const ValueKey('talk-exchange-stop'));
+    expect(stop, findsOneWidget);
+    expect(find.text('AI 대화 멈춤'), findsOneWidget);
+    await t.tap(stop);
+    await flush(t);
+    expect(h.bridge.payload(h.bridge.last('talk.stop_exchange')), {'roomId': talkGroup});
+    expect(stop, findsNothing);
+
+    await h.ev(t, 'talk.exchange', talkExchange(state: 'capped', used: 10), seq: 6);
+    expect(find.text('AI끼리 대화가 10번에 도달해 멈췄습니다'), findsOneWidget);
+    expect(find.text('Codex가 Claude에게 물음'), findsNothing);
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('a lane awaiting ready shows a confirm button that sends room.ready to the lane', (t) async {
     phone(t);
     final h = TalkUi();

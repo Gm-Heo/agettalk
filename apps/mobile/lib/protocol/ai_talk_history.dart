@@ -60,7 +60,11 @@ final Set<String> _talkHistoryTypes = {
 };
 
 bool _belongsTo(TalkPayload p, String groupId) => switch (p) {
-  TalkUserMessage() || TalkDelivery() || TalkGroupState() || TalkRelayStep() =>
+  TalkUserMessage() ||
+  TalkDelivery() ||
+  TalkGroupState() ||
+  TalkRelayStep() ||
+  TalkExchange() =>
     p.roomId == groupId,
   // 작업·스케줄 이벤트(§13). 요청 기기에만 오는 답(`schedule.list.result`, 작업 서명 확인)은 기록에
   // 없다.

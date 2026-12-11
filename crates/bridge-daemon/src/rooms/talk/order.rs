@@ -123,8 +123,27 @@ impl<T> FolderOrder<T> {
         }
     }
 
-    /// Whether `lane` holds a folder now (tests).
-    #[cfg(test)]
+    /// A step put in right after the folder's holder (design §6.2: an agent's ask, its answer
+    /// back): first in line behind the turn under way, or at once when nobody holds the folder.
+    /// Never [`Offer::Full`]: the caller bounds what it puts in (one open ask per agent; a new
+    /// ask is checked with [`Self::full`] first). A step handed back [`Offer::Go`] holds the
+    /// folder from now on: one that is then not written must be released.
+    pub(crate) fn offer_front(&mut self, cwd: &str, mut w: Waiting<T>, now: Instant) -> Offer<T> {
+        let f = self.folders.entry(cwd.to_owned()).or_default();
+        if f.holder.is_some() {
+            w.joined = false;
+            f.waiting.push_front(w);
+            return Offer::Waits;
+        }
+        f.holder = Some(Hold {
+            lane: w.lane.clone(),
+            since: now,
+        });
+        w.joined = false;
+        Offer::Go(w)
+    }
+
+    /// Whether `lane` holds a folder now (its turn is open).
     pub(crate) fn holds(&self, lane: &str) -> bool {
         self.folders
             .values()
@@ -182,21 +201,27 @@ impl<T> FolderOrder<T> {
     /// timed by their lane's own estimate (a turn that runs: `state::STALL` and
     /// `state::HARD_CAP` let it go; an open card pauses only the stall, so the cap always ends
     /// it and this backstop applies again). What is handed back, with the lanes that let go.
+    #[cfg(test)]
     pub(crate) fn expired(
         &mut self,
         now: Instant,
         timed: impl Fn(&str) -> bool,
     ) -> (Vec<String>, Vec<Waiting<T>>) {
-        let old: Vec<String> = self
-            .folders
+        let old = self.stale(now, timed);
+        let next = old.iter().flat_map(|l| self.release(l, now)).collect();
+        (old, next)
+    }
+
+    /// The holders [`Self::expired`] lets go, without letting go yet: the caller ends their
+    /// turns first (which may put a step in right behind them) and then [`Self::release`]s.
+    pub(crate) fn stale(&self, now: Instant, timed: impl Fn(&str) -> bool) -> Vec<String> {
+        self.folders
             .values()
             .filter_map(|f| f.holder.as_ref())
             .filter(|h| now.saturating_duration_since(h.since) >= SAME_FOLDER_WAIT)
             .filter(|h| !timed(&h.lane))
             .map(|h| h.lane.clone())
-            .collect();
-        let next = old.iter().flat_map(|l| self.release(l, now)).collect();
-        (old, next)
+            .collect()
     }
 
     /// A new message to the room of folder `cwd` (design §6.1 "이어 답하기"): every delivery

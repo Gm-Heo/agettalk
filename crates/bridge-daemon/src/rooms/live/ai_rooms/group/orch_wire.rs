@@ -1112,6 +1112,20 @@ impl Live {
         .await
     }
 
+    /// **Tests only**: MCP `say_to` through [`GroupMcpPort`].
+    pub(crate) async fn say_to_for_test(
+        self: &Arc<Self>,
+        caller: &Binding,
+        handle: &str,
+        text: &str,
+    ) -> Result<crate::mcp::backend::SayAck, &'static str> {
+        GroupMcpPort {
+            live: Arc::downgrade(self),
+        }
+        .say_to(caller, handle, text)
+        .await
+    }
+
     /// **Tests only**: MCP `get_messages` through [`GroupMcpPort`].
     pub(crate) async fn group_messages_for_test(
         self: &Arc<Self>,
@@ -1315,12 +1329,18 @@ impl GroupPort for GroupMcpPort {
                         }
                         _ => continue,
                     };
+                    // An agent's ask (`say_to`): whom it asked (a handle, as `from`).
+                    let to = (kind == AGENT_MESSAGE_KIND)
+                        .then(|| p.get("to").and_then(Value::as_str))
+                        .flatten()
+                        .and_then(|a| handles.get(a).cloned());
                     out.push(GroupMessage {
                         seq: e.seq,
                         kind: kind.to_owned(),
                         from,
                         redacted: e.redacted || text.is_none(),
                         text: if e.redacted { None } else { text },
+                        to,
                     });
                 }
                 if more || frame.done || frame.scanned_to <= after {
@@ -1334,6 +1354,32 @@ impl GroupPort for GroupMcpPort {
                 more,
             })
         })
+    }
+
+    /// `say_to` (design §6.2): the caller's room is the one whose folder is its project, and its
+    /// lane must be that room's lane of its agent (a static token names no lane, so it never
+    /// gets here: it has no mutating tool either). Never another room.
+    fn say_to<'a>(
+        &'a self,
+        caller: &'a Binding,
+        handle: &'a str,
+        text: &'a str,
+    ) -> PortFuture<'a, Result<crate::mcp::backend::SayAck, &'static str>> {
+        let r = (|| {
+            let (l, ai) = ctx(&self.live).ok_or("feature.disabled")?;
+            let gid = room_of_project(&l, &caller.project_id).ok_or("talk.denied")?;
+            let lane_ok = l.rooms.lock().is_some_and(|g| {
+                g.ai_rooms.get(&caller.lane_room_id).is_some_and(|e| {
+                    e.record.group_id.as_deref() == Some(gid.as_str())
+                        && e.record.profile_id == caller.agent_id
+                })
+            });
+            if !lane_ok || !ai.member(&gid, &caller.agent_id).is_some_and(|p| p.enabled) {
+                return Err("talk.denied");
+            }
+            ai.talk_say_to(&l, caller, &gid, handle, text)
+        })();
+        Box::pin(std::future::ready(r))
     }
 
     fn confirm_card<'a>(

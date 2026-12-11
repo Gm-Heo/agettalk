@@ -1150,10 +1150,11 @@ impl AiLive {
             return Some(it);
         };
         // A group delivery's state is the group's (PROTOCOL §12.3): `{v, roomId:<group>,
-        // groupMessageId, agentId, state, reason?}`, stored under the group.
+        // groupMessageId, agentId, state, reason?, by?}`, stored under the group (`by`: the
+        // agent that caused the step, design §6.2).
         if it.kind == "message.delivery"
             && let Some(m) = it.payload.get("messageId").and_then(Value::as_str)
-            && let Some(g) = self.group_message_of(m)
+            && let Some((g, by)) = self.group_message_of(m)
         {
             let mut p = json!({
                 "v": wire::EVENT_VERSION,
@@ -1164,6 +1165,9 @@ impl AiLive {
             });
             if let Some(r) = it.payload.get("reason") {
                 p["reason"] = r.clone();
+            }
+            if let Some(b) = by {
+                p["by"] = json!(b);
             }
             it.payload = p;
             it.persist = self.stored().contains(&tag.group_id);
