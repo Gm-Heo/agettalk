@@ -93,3 +93,56 @@ fn new_texts_never_say_failed_or_normal() {
     let unconfirmed = text::stop_result(&StopResult::Unconfirmed(Unconfirmed::NoReply));
     assert!(!unconfirmed.contains("실행되지 않"), "{unconfirmed}");
 }
+
+/// Every stored audit name the bridge sends without a wire name (bridge-daemon
+/// `admin::map::audit_event`) has its own Korean name in `agettalk-admin audit`.
+#[test]
+fn every_stored_audit_event_has_a_name() {
+    let stored = [
+        "configChanged",
+        "roomCreated",
+        "remoteConnect",
+        "remoteCommand",
+        "remoteDenied",
+        "roomDeleted",
+        "execProfileCreated",
+        "execProfileUpdated",
+        "execProfileApproved",
+        "execProfileDisabled",
+        "execIdentityMismatch",
+        "aiRoomCreated",
+        "aiRoomStarted",
+        "aiRoomEnded",
+        "leaseTakeover",
+        "aiApproval",
+        "historyOrphanCleared",
+        "deviceCertRenewed",
+        "connectionRefused",
+        "historyCleared",
+        "cliSessionsEnded",
+        "serverCertRenewed",
+        "serverKeyPrepared",
+        "serverKeyCancelled",
+        "serverKeyReplaced",
+        "deviceCaReplaced",
+        "retentionPruned",
+        "aiGroupParticipantChanged",
+        "aiSettingsChanged",
+        "mcpFeatureChanged",
+        "mcpSettingsChanged",
+        "cliVerifiedChanged",
+        "mcpRegistrationChanged",
+        "mcpStaticTokenChanged",
+        "scheduleChanged",
+    ];
+    let mut names: Vec<_> = stored
+        .iter()
+        .map(|w| text::audit_event(&bridge_admin::proto::Label::from_stored(w)))
+        .collect();
+    for (w, n) in stored.iter().zip(&names) {
+        assert_ne!(*n, "알 수 없는 사건", "{w}");
+    }
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), stored.len(), "each name its own");
+}

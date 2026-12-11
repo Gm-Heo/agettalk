@@ -346,7 +346,8 @@ abstract final class SecretFieldNames {
 
 // ---------------------------------------------------------------- server -> client payloads
 
-/// 모든 §10.5 이벤트 payload. [roomId] 가 없는 것은 `approvalKey.pending` 뿐이다.
+/// 모든 §10.5 이벤트 payload. [roomId] 가 없는 것은 `approvalKey.pending`·
+/// `approvalKey.status` 뿐이다.
 sealed class RoomPayload {
   const RoomPayload();
   String? get roomId;
@@ -1695,6 +1696,56 @@ class ApprovalKeyPendingPayload extends RoomPayload {
   }
 }
 
+/// PC 가 이 기기의 승인 키 하나를 어떻게 갖고 있는지 (`approvalKey.status`, §10.3).
+enum ServerKeyStatus {
+  /// PC 에서 승인됨: 서명이 이 키로 검증된다.
+  approved('approved'),
+
+  /// 등록됨, PC 에서 코드 대조를 기다린다.
+  pending('pending'),
+
+  /// PC 에서 지웠다(그때 알림으로 온다).
+  revoked('revoked'),
+
+  /// PC 에 이 지문의 키가 없다(등록 안 함, 다른 키로 바뀜, 등록 만료, 이미 지움).
+  none('none');
+
+  const ServerKeyStatus(this.wire);
+  final String wire;
+
+  static final Map<String, ServerKeyStatus> byWire = {
+    for (final s in values) s.wire: s,
+  };
+}
+
+/// `approvalKey.status{fingerprint, status}`: `approvalKey.check` 의 답이거나, PC 가 이 기기의 키를
+/// 승인·삭제했을 때의 알림. 이 기기 자신의 키에 대한 것뿐이다.
+class ApprovalKeyStatusPayload extends RoomPayload {
+  const ApprovalKeyStatusPayload({
+    required this.fingerprint,
+    required this.status,
+  });
+
+  /// `sha256:` + base64url(SHA-256(SPKI)).
+  final String fingerprint;
+  final ServerKeyStatus status;
+
+  @override
+  String? get roomId => null;
+
+  static ApprovalKeyStatusPayload fromPayload(Map<String, Object?> p) {
+    final r = _reader(p, 'approvalKey.status', const {'fingerprint', 'status'});
+    return ApprovalKeyStatusPayload(
+      fingerprint: r.matching(
+        'fingerprint',
+        sha256Base64UrlPattern,
+        'sha256:<base64url>',
+      ),
+      status: _wireEnum(r, 'status', ServerKeyStatus.byWire),
+    );
+  }
+}
+
 class RoomDeletedPayload extends RoomPayload {
   const RoomDeletedPayload({required this.roomId});
 
@@ -1827,6 +1878,7 @@ RoomPayload? decodeRoomPayload(Envelope e) {
     MessageTypes.dbResultDone => DbResultDonePayload.fromPayload(p),
     MessageTypes.queryUnsupported => QueryUnsupportedPayload.fromPayload(p),
     MessageTypes.approvalKeyPending => ApprovalKeyPendingPayload.fromPayload(p),
+    MessageTypes.approvalKeyStatus => ApprovalKeyStatusPayload.fromPayload(p),
     MessageTypes.roomDeleted => RoomDeletedPayload.fromPayload(p),
     MessageTypes.profileListResult => ProfileListResultPayload.fromPayload(p),
     _ => null,
@@ -1999,6 +2051,15 @@ abstract final class RoomCommands {
       'spkiDer': base64.encode(spkiDer),
       'popSignature': base64.encode(popSignatureDer),
     });
+  }
+
+  /// `approvalKey.check{fingerprint}`: PC 가 이 기기의 이 키를 승인했는지 묻는다(§10.3). 답은
+  /// `approvalKey.status`.
+  static Envelope approvalKeyCheck(String fingerprint) {
+    if (!sha256Base64UrlPattern.hasMatch(fingerprint)) {
+      throw const ProtocolException.invalid('fingerprint must be sha256:<base64url>');
+    }
+    return _cmd(MessageTypes.approvalKeyCheck, {'fingerprint': fingerprint});
   }
 }
 

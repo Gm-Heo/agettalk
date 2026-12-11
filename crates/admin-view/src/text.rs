@@ -1822,6 +1822,27 @@ pub fn audit_event(e: &Label<AuditEvent>) -> &'static str {
         Some(AuditEvent::EmergencyUnlocked) => "긴급 차단 해제",
         // Stored names without a wire name of their own (PC admin additions).
         None => match e.wire() {
+            // SSH/DB rooms and approvals from the phone (S5-2). `remoteDenied` is also a refused
+            // approval signature (`approval.sign code=...` in its detail).
+            "configChanged" => "SSH·DB 설정 변경(PC)",
+            "roomCreated" => "SSH·DB 방 만듦",
+            "remoteConnect" => "원격 접속(SSH·DB)",
+            "remoteCommand" => "원격 명령 실행",
+            "remoteDenied" => "원격 요청 거부",
+            "roomDeleted" => "SSH·DB 방 지움",
+            // AI CLI rooms (schema 5).
+            "execProfileCreated" => "실행 프로필 등록",
+            "execProfileUpdated" => "실행 프로필 변경",
+            "execProfileApproved" => "실행 프로필 다시 승인",
+            "execProfileDisabled" => "실행 프로필 사용 중지",
+            "execIdentityMismatch" => "실행 파일 확인 불일치",
+            "aiRoomCreated" => "AI 방 만듦",
+            "aiRoomStarted" => "AI 방 시작",
+            "aiRoomEnded" => "AI 방 종료",
+            "leaseTakeover" => "AI 방 조작권 가져옴",
+            "aiApproval" => "AI CLI 질문에 답함",
+            "historyOrphanCleared" => "주인 없는 대화 기록 정리",
+            "deviceCertRenewed" => "기기 인증서 갱신",
             "connectionRefused" => "연결 거부(인증 실패)",
             "historyCleared" => "대화 기록 지움(PC)",
             "cliSessionsEnded" => "CLI 세션 모두 종료(PC)",

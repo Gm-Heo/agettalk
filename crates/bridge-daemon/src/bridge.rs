@@ -1225,6 +1225,8 @@ impl Ops {
                 if let ChangeOutcome::ApprovalKeyApproved { device_id, .. } = &d.outcome {
                     self.rooms.code_reset(device_id);
                 }
+                // The phone learns at once what the PC did with its own key (PROTOCOL §10.3).
+                self.push_approval_key_status(&d.outcome);
                 // A new enrollment has a new nonce and code: earlier wrong codes no longer count.
                 if let Some(device_id) = &enrolling {
                     self.rooms.code_reset(device_id);
@@ -1234,6 +1236,26 @@ impl Ops {
             _ => {}
         }
         done
+    }
+
+    /// `approvalKey.status` to the device whose key the PC owner approved or removed.
+    fn push_approval_key_status(&self, outcome: &crate::rooms::ChangeOutcome) {
+        use crate::rooms::ChangeOutcome;
+        use bridge_rooms::wire::ApprovalKeyStatusKind as S;
+        let (device_id, key_fingerprint, status) = match outcome {
+            ChangeOutcome::ApprovalKeyApproved {
+                device_id,
+                key_fingerprint,
+            } => (device_id, key_fingerprint, S::Approved),
+            ChangeOutcome::ApprovalKeyRevoked {
+                device_id,
+                key_fingerprint,
+            } => (device_id, key_fingerprint, S::Revoked),
+            _ => return,
+        };
+        if let Some(live) = self.state.live.get() {
+            live.approval_key_changed(device_id, key_fingerprint, status);
+        }
     }
 
     // ------------------------------------------------------------- execution profiles (S5a)

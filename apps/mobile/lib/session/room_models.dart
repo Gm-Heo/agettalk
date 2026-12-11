@@ -327,7 +327,8 @@ class SecretPrompt {
       'SecretPrompt($attemptId, sent: ${sentFields.join(',')}, ${state.name})';
 }
 
-enum EnrollmentStage { idle, creating, sent, pending, failed }
+/// `approved`: PC 가 이 등록의 키를 승인했다(`approvalKey.status`, §10.3).
+enum EnrollmentStage { idle, creating, sent, pending, approved, failed }
 
 /// 승인 키 등록 (§10.3). [code] 는 PC 화면의 6자리와 대조한다.
 class EnrollmentView {

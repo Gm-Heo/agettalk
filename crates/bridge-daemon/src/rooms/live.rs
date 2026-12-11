@@ -231,6 +231,23 @@ fn event<E: RoomEvent>(e: &E, room_id: Option<&str>, crid: Option<&str>) -> Opti
     })
 }
 
+/// `approvalKey.status` (PROTOCOL §10.3): no room.
+fn approval_key_status_event(
+    fingerprint: String,
+    status: wire::ApprovalKeyStatusKind,
+    crid: Option<&str>,
+) -> Option<ServerEvent> {
+    event(
+        &wire::ApprovalKeyStatusEvent {
+            v: wire::EVENT_VERSION,
+            fingerprint,
+            status: status.as_str(),
+        },
+        None,
+        crid,
+    )
+}
+
 fn raw_event(kind: &str, crid: Option<&str>, payload: Value) -> ServerEvent {
     ServerEvent {
         protocol_version: PROTOCOL_VERSION,
@@ -1707,6 +1724,7 @@ impl Live {
             | RoomCommand::SecretSubmit(_)
             | RoomCommand::ApprovalSign(_)
             | RoomCommand::ApprovalKeyEnroll(_)
+            | RoomCommand::ApprovalKeyCheck(_)
             | RoomCommand::ProfileList => None,
         };
         // The envelope's roomId, when given, must be the payload's.
@@ -1752,6 +1770,7 @@ impl Live {
             }
             RoomCommand::ApprovalKeyEnroll(e) => self.enroll(device, e, crid),
             RoomCommand::ProfileList => Some(self.profile_list(rec, crid)),
+            RoomCommand::ApprovalKeyCheck(fp) => Some(self.approval_key_check(device, fp, crid)),
         }
     }
 
@@ -2906,6 +2925,39 @@ impl Live {
             }
         });
         None
+    }
+
+    /// `approvalKey.check{fingerprint}`: what the PC holds for the sender's own key with that
+    /// fingerprint (always the TLS principal; nothing about other devices or other keys).
+    fn approval_key_check(&self, device: &str, fingerprint: String, crid: &str) -> ServerEvent {
+        let now = time::OffsetDateTime::now_utc();
+        let Some(status) = self
+            .rooms
+            .lock()
+            .map(|g| g.approval_key_status(device, &fingerprint, now))
+        else {
+            return error(RoomError::Internal.code(), Some(crid));
+        };
+        approval_key_status_event(fingerprint, status, Some(crid))
+            .unwrap_or_else(|| error(RoomError::Internal.code(), Some(crid)))
+    }
+
+    /// The PC owner approved or removed `device`'s key `fingerprint`: tell that device, on every
+    /// connection it has open (best effort; it asks again with `approvalKey.check` on connect).
+    pub(crate) fn approval_key_changed(
+        &self,
+        device: &str,
+        fingerprint: &str,
+        status: wire::ApprovalKeyStatusKind,
+    ) {
+        // The owner just removed this device's key on the PC: the phone may enroll again at
+        // once (earlier attempts in the window no longer count; only the PC can do this).
+        if status == wire::ApprovalKeyStatusKind::Revoked {
+            self.limiter().enrolls.remove(device);
+        }
+        if let Some(ev) = approval_key_status_event(fingerprint.to_owned(), status, None) {
+            self.outbox.try_send(device, ev);
+        }
     }
 
     // ------------------------------------------------------------ input

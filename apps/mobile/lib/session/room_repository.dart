@@ -284,6 +284,8 @@ class RoomRepository extends ChangeNotifier {
       supportsSched: s.hello.supportsAiSched,
       bridgeId: s.hello.bridgeId,
     );
+    // 이 휴대폰의 승인 키를 PC 가 승인했는지 묻는다(§10.3). 키가 없으면 보내지 않는다.
+    unawaited(checkApprovalKey());
     // 서버 키 인계(PROTOCOL.md §1.4): 알린 다음 키를 네이티브가 확인해 보관하면 확인을 보낸다.
     // 실패해도 연결은 그대로다.
     if (connector case final ServerKeyHandover handover) {
@@ -814,6 +816,79 @@ class RoomRepository extends ChangeNotifier {
   /// PC 가 등록을 승인했는지는 알려 주지 않는다. 읽지 못하면 오류를 던진다.
   Future<ApprovalKeyStatus> approvalKeyStatus() => _keys.status(bridgeId: bridgeId);
 
+  /// PC 가 이 휴대폰의 **지금** 승인 키를 어떻게 갖고 있는지(`approvalKey.status`, §10.3). 모르면
+  /// null(키 없음, 아직 묻지 않음, 오래된 Bridge). [localKeyFingerprint] 의 키에 대한 값이다.
+  ServerKeyStatus? serverKeyStatus;
+
+  /// [serverKeyStatus] 가 가리키는 이 휴대폰의 키 지문.
+  String? localKeyFingerprint;
+
+  /// 이 휴대폰의 승인 키 지문을 읽어 `approvalKey.check` 를 보낸다. 연결될 때, PC 가 키를 바꿨다는
+  /// 알림이 다른 키에 대한 것일 때, 서명이 거부되었을 때(`approval.signature_invalid`) 부른다.
+  /// 실패해도 조용히 끝난다(화면은 모름으로 남는다).
+  Future<void> checkApprovalKey() async {
+    final s = _session;
+    if (s == null || link != LinkState.online) return;
+    final ApprovalKeyStatus local;
+    try {
+      local = await _keys.status(bridgeId: bridgeId);
+    } on Object {
+      return;
+    }
+    if (!identical(s, _session) || link != LinkState.online) return;
+    final spki = local.spkiDer;
+    if (local.state != ApprovalKeyState.ready || spki == null) {
+      if (serverKeyStatus != null || localKeyFingerprint != null) {
+        serverKeyStatus = null;
+        localKeyFingerprint = null;
+        _notify();
+      }
+      return;
+    }
+    final fp = approvalKeyFingerprint(spki);
+    if (fp != localKeyFingerprint) {
+      localKeyFingerprint = fp;
+      serverKeyStatus = null;
+      _notify();
+    }
+    try {
+      _sendTracked(
+        RoomCommands.approvalKeyCheck(fp),
+        const _Pending(MessageTypes.approvalKeyCheck),
+      );
+    } on Object {
+      // 연결이 막 끊겼다: 다음 연결에서 다시 묻는다.
+    }
+  }
+
+  void _onApprovalKeyStatus(ApprovalKeyStatusPayload p, String? crid) {
+    if (crid != null) _pending.remove(crid);
+    if (p.fingerprint != localKeyFingerprint) {
+      // 다른 키에 대한 알림(예: PC 가 다른 키를 승인): 이 휴대폰의 키를 다시 묻는다. 답에는
+      // 다시 묻지 않는다(오래된 답이 되풀이되지 않게).
+      if (crid == null) unawaited(checkApprovalKey());
+      return;
+    }
+    serverKeyStatus = p.status;
+    final e = enrollment;
+    if (e.fingerprint == p.fingerprint &&
+        (e.stage == EnrollmentStage.pending || e.stage == EnrollmentStage.approved)) {
+      switch (p.status) {
+        case ServerKeyStatus.approved:
+          e
+            ..stage = EnrollmentStage.approved
+            ..code = null;
+        case ServerKeyStatus.revoked || ServerKeyStatus.none:
+          e
+            ..stage = EnrollmentStage.failed
+            ..code = null
+            ..error = 'approval.key_not_enrolled';
+        case ServerKeyStatus.pending:
+          break;
+      }
+    }
+  }
+
   /// 승인 키를 만들고 `approvalKey.enroll` 을 보낸다. 6자리 코드는 [enrollment] 에 나온다.
   Future<void> enrollApprovalKey() async {
     _requireUnlocked();
@@ -850,6 +925,10 @@ class RoomRepository extends ChangeNotifier {
       _notify();
       return;
     }
+    // 네이티브가 이전 키를 지우고 새 키를 만들었다: PC 가 새 키를 승인하기 전까지 서명은
+    // 거부된다(PC 는 이전에 승인한 키로 검증한다).
+    localKeyFingerprint = approvalKeyFingerprint(created.spkiDer);
+    serverKeyStatus = null;
     enrollment
       ..spkiDer = created.spkiDer
       ..stage = EnrollmentStage.sent
@@ -989,6 +1068,8 @@ class RoomRepository extends ChangeNotifier {
     final crid = ev.envelope.clientRequestId;
     switch (ev) {
       case ErrorEvent(:final error):
+        // 서명이 맞지 않으면 대개 이 휴대폰의 키가 PC 에서 승인한 키가 아니다: 상태를 다시 묻는다.
+        if (error.code == 'approval.signature_invalid') unawaited(checkApprovalKey());
         final renewal = certRenewal?.handleError(crid, error.code) ?? false;
         if (!renewal &&
             !ai.handleError(crid, error.code) &&
@@ -1116,6 +1197,12 @@ class RoomRepository extends ChangeNotifier {
         enrollment
           ..stage = EnrollmentStage.failed
           ..error = code;
+        // 새 키는 이미 이 휴대폰에 있다(이전 키는 지워졌다): PC 가 무엇을 갖고 있는지 다시 본다.
+        unawaited(checkApprovalKey());
+      case MessageTypes.approvalKeyCheck:
+        // 묻지 못했다(오래된 Bridge 의 `proto.unknown_type`, `rate.limited` 등): 모름으로 남기고
+        // 연결 오류로 보이지 않는다.
+        break;
       case MessageTypes.roomAttach:
         if (r != null) {
           r
@@ -1450,6 +1537,8 @@ class RoomRepository extends ChangeNotifier {
         }
       case ApprovalKeyPendingPayload():
         _onEnrollmentPending(p, crid);
+      case ApprovalKeyStatusPayload():
+        _onApprovalKeyStatus(p, crid);
       case ProfileListResultPayload():
         final pc = pending?.ref;
         if (pending?.type == MessageTypes.profileList &&
@@ -1728,6 +1817,9 @@ class RoomRepository extends ChangeNotifier {
         spkiDer: spki,
         serverNonce: p.serverNonce,
       );
+    // 이 휴대폰의 키는 이제 이것이다(PC 에는 이전에 승인한 키가 남아 있을 수 있다).
+    localKeyFingerprint = p.fingerprint;
+    serverKeyStatus = ServerKeyStatus.pending;
   }
 
   // ------------------------------------------------------------ helpers
