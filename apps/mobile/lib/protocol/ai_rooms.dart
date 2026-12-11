@@ -369,6 +369,8 @@ class AiRoomState extends AiPayload {
   final bool inputLocked;
   final bool emergency;
   final AiLease lease;
+
+  /// 터미널 크기. 터미널이 없으면(시작 전·재시작 뒤) `0`.
   final int ptyRows;
   final int ptyCols;
 
@@ -427,8 +429,10 @@ class AiRoomState extends AiPayload {
       inputLocked: r.boolean('inputLocked'),
       emergency: r.boolean('emergency'),
       lease: AiLease.fromJson(_object(r, 'lease')),
-      ptyRows: pty.integer('rows', min: 1, max: 1000),
-      ptyCols: pty.integer('cols', min: 1, max: 1000),
+      // 터미널이 없으면(시작 전 `validating`·`starting`, 재시작 뒤 `interrupted`) Bridge 는 `0×0`
+      // 을 보낸다(`rooms/ai/actor.rs` `size`). 거부하면 그 방 하나로 연결 전체가 끊긴다.
+      ptyRows: pty.integer('rows', min: 0, max: 1000),
+      ptyCols: pty.integer('cols', min: 0, max: 1000),
       shell: r.boolean('shell'),
       historyUnavailable: r.optionalBoolean('historyUnavailable'),
     );
