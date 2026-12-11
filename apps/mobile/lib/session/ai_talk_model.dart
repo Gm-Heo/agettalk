@@ -236,6 +236,12 @@ class TalkMessage extends TalkItem {
   bool linkLost = false;
   bool duplicate = false;
 
+  /// 사용자가 "재시도"로 같은 글을 새로 보냈다(메시지 전체). 새 보내기는 새 항목이다.
+  bool retried = false;
+
+  /// 에이전트별 "재시도"로 그 에이전트에게만 새로 보냈다(agentId).
+  final Set<String> retriedAgents = {};
+
   /// 서버가 정한 대상(agentId)과 기록한 토큰.
   List<String> targets = const [];
   List<String> tokens = const [];

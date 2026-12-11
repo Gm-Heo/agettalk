@@ -197,6 +197,10 @@ const AI_SETTINGS_ROW: &str = "ai_settings";
 /// (`orchestration::{AiFeatures, McpSettings}`). Never removed once set.
 const AI_FEATURES_ROW: &str = "ai_features";
 const MCP_SETTINGS_ROW: &str = "mcp_settings";
+/// Optional state row of schema 5: the lanes' remembered CLI conversations
+/// (`ai_group::LaneSessionRecord`, by lane room id). Present means at least one entry; a store
+/// without it encodes exactly as before.
+const AI_LANE_SESSIONS_ROW: &str = "ai_lane_sessions";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DbError {
@@ -1127,6 +1131,15 @@ impl State {
             for (id, i) in &self.ai.icons {
                 out.insert((Table::AgentIcon, id.clone()), to_json(i)?);
             }
+            if !self.ai.lane_sessions.is_empty() {
+                if !crate::ai_group::lane_sessions_well_formed(&self.ai.lane_sessions) {
+                    return Err(DbError::Encode("malformed AI lane sessions"));
+                }
+                out.insert(
+                    (Table::State, AI_LANE_SESSIONS_ROW.to_string()),
+                    to_json(&self.ai.lane_sessions)?,
+                );
+            }
         } else if !self.ai.is_empty() {
             return Err(DbError::Encode("AI group records need schema 5"));
         }
@@ -1254,8 +1267,24 @@ impl State {
         } else {
             None
         };
+        // Optional row of schema 5 (the lanes' CLI conversations). Present means non-empty.
+        let lane_sessions = if version >= AI_ROOMS_SINCE {
+            rows.remove(&(Table::State, AI_LANE_SESSIONS_ROW.to_string()))
+                .map(|body| {
+                    let s: crate::ai_group::LaneSessions = from_json(&body, "AI lane sessions")?;
+                    if !crate::ai_group::lane_sessions_well_formed(&s) {
+                        return Err(corrupt("the AI lane sessions record is malformed"));
+                    }
+                    Ok(s)
+                })
+                .transpose()?
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
         let mut ai = AiGroupRecords {
             settings: ai_settings,
+            lane_sessions,
             ..AiGroupRecords::default()
         };
         // Optional rows of schema 5 (the owner's feature switches, the MCP port). Present means
@@ -1596,11 +1625,12 @@ fn prepare(
             continue;
         }
         // Devices are revoked, never deleted, and every state row is required, except exactly
-        // two optional ones: the key change row, which goes away once the change is over
-        // (cancelled, switched, finished), and the retention row, which goes away when the
-        // owner sets the periods back to the default (no age limit). No other row.
-        let optional_over =
-            *table == Table::State && (key == KEY_CHANGE_ROW || key == RETENTION_ROW);
+        // three optional ones: the key change row, which goes away once the change is over
+        // (cancelled, switched, finished), the retention row, which goes away when the
+        // owner sets the periods back to the default (no age limit), and the lanes' sessions
+        // row, which goes away with its last entry (its lanes gone). No other row.
+        let optional_over = *table == Table::State
+            && (key == KEY_CHANGE_ROW || key == RETENTION_ROW || key == AI_LANE_SESSIONS_ROW);
         if !table.removable() && !optional_over {
             return Err(DbError::Encode("records must not be removed"));
         }

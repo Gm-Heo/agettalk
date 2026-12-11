@@ -427,6 +427,76 @@ pub struct AiSettingsChange {
     pub root_changed: bool,
 }
 
+// ------------------------------------------------------------------ lane sessions
+
+/// Lanes with a remembered CLI conversation, in the whole store.
+pub const MAX_LANE_SESSIONS: usize = 4096;
+/// Longest [`LaneSessionRecord::log`].
+pub const MAX_LANE_LOG_BYTES: usize = 200;
+
+/// What a lane's CLI conversation was the last time it ran (design `ai-cli-rooms.md` §6.1a,
+/// "이어가기"): the lane started at least once, and the session its replies were read from. Kept
+/// in the optional state row `ai_lane_sessions`, keyed by the lane's room id; a lane that goes
+/// takes its entry with it ([`settle`]). Written by the Bridge only, from the session it gave
+/// the CLI or the log file it tied (never from the phone). No secret: a session id names a
+/// conversation the CLI keeps in the owner's own folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct LaneSessionRecord {
+    /// The agent's adapter kind when it was written ([`ADAPTER_KINDS`]).
+    pub adapter_kind: String,
+    /// The CLI's session id (a lowercase hyphenated UUID); `None`: none to continue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// The session's log file, relative to the CLI's log folder (`/` separated, names of
+    /// `[A-Za-z0-9._-]` only, no `..`), when it is not derived from the id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<String>,
+}
+
+/// A lowercase hyphenated UUID (`8-4-4-4-12` hex digits).
+pub fn session_id_ok(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+        })
+}
+
+/// A relative log path as [`LaneSessionRecord::log`] allows.
+pub fn lane_log_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_LANE_LOG_BYTES
+        && s.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+}
+
+impl LaneSessionRecord {
+    pub fn well_formed(&self) -> bool {
+        adapter_kind_ok(&self.adapter_kind)
+            && self.session.as_deref().is_none_or(session_id_ok)
+            && self.log.as_deref().is_none_or(lane_log_ok)
+            && (self.log.is_none() || self.session.is_some())
+    }
+}
+
+/// Every remembered lane session, by the lane's room id.
+pub type LaneSessions = BTreeMap<String, LaneSessionRecord>;
+
+/// The row as stored: present means at least one entry.
+pub(crate) fn lane_sessions_well_formed(s: &LaneSessions) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_LANE_SESSIONS
+        && s.iter()
+            .all(|(id, r)| text_ok(id) && id.len() <= 128 && r.well_formed())
+}
+
 // ------------------------------------------------------------------ all of it
 
 /// Every AI group record that is not a room or a profile. Empty in a new store.
@@ -437,11 +507,16 @@ pub struct AiGroupRecords {
     pub settings: Option<AiSettings>,
     /// Custom icons, by icon id.
     pub icons: BTreeMap<String, AgentIconRecord>,
+    /// The lanes' remembered CLI conversations ([`LaneSessionRecord`]).
+    pub lane_sessions: LaneSessions,
 }
 
 impl AiGroupRecords {
     pub fn is_empty(&self) -> bool {
-        self.participants.is_empty() && self.settings.is_none() && self.icons.is_empty()
+        self.participants.is_empty()
+            && self.settings.is_none()
+            && self.icons.is_empty()
+            && self.lane_sessions.is_empty()
     }
 }
 
@@ -551,6 +626,7 @@ pub(crate) fn check(state: &State) -> Result<(), &'static str> {
 /// is committed, so the rules hold in the same commit:
 ///
 /// * participants whose group was removed, or whose profile is gone or disabled, go;
+/// * remembered lane sessions of lanes that are gone go;
 /// * custom icons that a profile showed in `before` and none shows in `next` go (an icon that was
 ///   only put and not yet used stays: [`crate::StoreHandle::gc_agent_icons`] removes those);
 /// * then [`check`].
@@ -579,6 +655,11 @@ pub(crate) fn settle(before: &State, next: &mut State) -> Result<(), &'static st
         let row = ParticipantRecord::row_id_of(group, &r.profile_id);
         participants.contains_key(&row) || !before.ai.participants.contains_key(&row)
     });
+    // A lane that went takes its remembered conversation along (never another lane's later).
+    let rooms = &next.rooms.rooms;
+    next.ai
+        .lane_sessions
+        .retain(|id, _| rooms.get(id).is_some_and(|r| r.is_lane()));
     let now = referenced_icons(&next.exec_profiles);
     for gone in referenced_icons(&before.exec_profiles).difference(&now) {
         next.ai.icons.remove(gone);

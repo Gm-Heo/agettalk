@@ -150,6 +150,114 @@ pub(crate) struct AiLive {
     sign_failures: Mutex<std::collections::HashMap<(String, String), u32>>,
     /// The AI talk group (PROTOCOL §12, `group.rs`); not wired without the backend's store.
     group: group::GroupLive,
+    /// The lanes' remembered CLI conversations (the rooms' `AiDeps::sessions`).
+    pub(super) lane_sessions: Arc<StoreLaneSessions>,
+}
+
+/// The lanes' remembered CLI conversations over the store (`ai_lane_sessions`, design
+/// `ai-cli-rooms.md` §6.1a): a cache read by a lane's start and written by its actor, filled
+/// from the store when the group is wired ([`Self::load`]) and written through in order by one
+/// task ([`Self::connect`]). Before that (no group store) it remembers in memory, and what was
+/// saved meanwhile is written once it connects. A write the store refuses is logged and the
+/// entry marked: the lane's next save writes it again even if it is the same (review L4).
+#[derive(Default)]
+pub(crate) struct StoreLaneSessions {
+    cache: Arc<Mutex<LaneCache>>,
+    writer: std::sync::OnceLock<
+        mpsc::UnboundedSender<(String, bridge_storage::ai_group::LaneSessionRecord)>,
+    >,
+}
+
+#[derive(Default)]
+struct LaneCache {
+    map: BTreeMap<String, bridge_storage::ai_group::LaneSessionRecord>,
+    /// Lanes whose entry the store may not have (saved before [`StoreLaneSessions::connect`],
+    /// or a write that failed).
+    unsynced: BTreeSet<String>,
+}
+
+impl StoreLaneSessions {
+    fn cache(&self) -> std::sync::MutexGuard<'_, LaneCache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What the store holds (once, before any lane starts): entries written meanwhile win.
+    pub(super) fn load(&self, stored: bridge_storage::ai_group::LaneSessions) {
+        let mut c = self.cache();
+        for (k, v) in stored {
+            c.map.entry(k).or_insert(v);
+        }
+    }
+
+    /// Write every later change to `store`, in order (one task), starting with what was saved
+    /// before.
+    pub(super) fn connect(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        store: Arc<dyn crate::rooms::talk::TalkStore>,
+    ) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(String, _)>();
+        {
+            // Under the cache lock: a save meanwhile is either flushed here or sent after.
+            let mut c = self.cache();
+            if self.writer.set(tx.clone()).is_err() {
+                return;
+            }
+            for room in std::mem::take(&mut c.unsynced) {
+                if let Some(r) = c.map.get(&room) {
+                    let _ = tx.send((room, r.clone()));
+                }
+            }
+        }
+        let cache = Arc::downgrade(&self.cache);
+        runtime.spawn(async move {
+            while let Some((room, record)) = rx.recv().await {
+                if store
+                    .set_lane_session(room.clone(), Some(record))
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("an AI lane's conversation could not be remembered in the store");
+                    if let Some(c) = cache.upgrade() {
+                        let mut c = c.lock().unwrap_or_else(|e| e.into_inner());
+                        if c.map.contains_key(&room) {
+                            c.unsynced.insert(room);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// A lane that is gone: its entry goes too (the store drops its own with the room).
+    pub(super) fn forget(&self, room_id: &str) {
+        let mut c = self.cache();
+        c.map.remove(room_id);
+        c.unsynced.remove(room_id);
+    }
+}
+
+impl crate::rooms::ai::LaneSessions for StoreLaneSessions {
+    fn saved(&self, room_id: &str) -> Option<bridge_storage::ai_group::LaneSessionRecord> {
+        self.cache().map.get(room_id).cloned()
+    }
+
+    fn save(&self, room_id: &str, record: bridge_storage::ai_group::LaneSessionRecord) {
+        let mut c = self.cache();
+        if c.map.get(room_id) == Some(&record) && !c.unsynced.contains(room_id) {
+            return;
+        }
+        c.map.insert(room_id.to_owned(), record.clone());
+        match self.writer.get() {
+            Some(w) => {
+                c.unsynced.remove(room_id);
+                let _ = w.send((room_id.to_owned(), record));
+            }
+            None => {
+                c.unsynced.insert(room_id.to_owned());
+            }
+        }
+    }
 }
 
 /// A room that is being created has no record and no ACL (its creator only).
@@ -285,6 +393,7 @@ impl Live {
             live: Arc::downgrade(self),
             runtime: runtime.clone(),
         });
+        let lane_sessions = Arc::new(StoreLaneSessions::default());
         let rooms = AiRooms::new(AiDeps {
             clock,
             launcher,
@@ -293,6 +402,7 @@ impl Live {
             limits: Arc::new(Mutex::new(AiLimits::new())),
             env,
             recorded_input: true,
+            sessions: lane_sessions.clone(),
         });
         let (seq_tx, seq_rx) = mpsc::channel(seq::SEQ_QUEUE);
         let ai = Arc::new(AiLive {
@@ -316,6 +426,7 @@ impl Live {
             signs: Mutex::new(std::collections::HashMap::new()),
             sign_failures: Mutex::new(std::collections::HashMap::new()),
             group: group::GroupLive::default(),
+            lane_sessions,
         });
         if self.ai.set(ai.clone()).is_err() {
             return false;
@@ -696,6 +807,7 @@ impl AiLive {
             self.stored().remove(&id);
             self.seq_state().drop_room(&id);
             self.unsettled().remove(&id);
+            self.lane_sessions.forget(&id);
             if self.rooms.remove_room(&id).is_some() {
                 tracing::info!(room = %id, "an AI room was deleted; its process is ended");
             }

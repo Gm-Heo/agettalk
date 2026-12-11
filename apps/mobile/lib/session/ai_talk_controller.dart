@@ -1619,6 +1619,51 @@ class AiTalkController {
     return item;
   }
 
+  /// [m] 을 에이전트 [agentId] 에게만 다시 보낼 글: `@handle` + 원문의 `#프로젝트` 토큰 + 본문.
+  /// 그 에이전트에게 handle 이 없거나 원문을 해석하지 못하면 null(그 에이전트만 고를 수 없다).
+  String? retryTextFor(TalkMessage m, String agentId) {
+    final text = m.text;
+    final a = participant(agentId);
+    if (text == null || a == null || !a.hasHandle) return null;
+    final TalkParsedMessage parsed;
+    try {
+      parsed = parseTalkRouting(text);
+    } on TalkRouteError {
+      return null;
+    }
+    return [
+      '@${a.handle}',
+      for (final t in parsed.tokens)
+        if (t.kind == TalkRouteTokenKind.project) t.display,
+      parsed.body,
+    ].join(' ');
+  }
+
+  /// 사용자가 누른 "재시도": 실패·전달 불명인 내 메시지의 글을 **새 보내기**로 한 번 보낸다
+  /// ([sendMessage], 기다림 말풍선도 그 길로 켜진다). [agentId] 가 있으면 그 에이전트에게만
+  /// (`@handle`, [retryTextFor]). 옛 항목은 [TalkMessage.retried]·[TalkMessage.retriedAgents] 로
+  /// 표시한다. 비밀 메시지는 값이 없어 할 수 없다. `delivery_unknown` 확인은 화면이 먼저 받는다.
+  TalkMessage retryMessage(TalkMessage m, {String? agentId}) {
+    final text = m.text;
+    if (m.sender != TalkSender.user || !m.mine || m.secret || text == null || m.retried) {
+      throw StateError('cannot resend this message');
+    }
+    final String out;
+    if (agentId == null) {
+      out = text;
+    } else {
+      if (m.retriedAgents.contains(agentId)) throw StateError('already resent');
+      out = retryTextFor(m, agentId) ?? (throw StateError('agent has no handle'));
+    }
+    final next = sendMessage(out);
+    if (agentId == null) {
+      m.retried = true;
+    } else {
+      m.retriedAgents.add(agentId);
+    }
+    return next;
+  }
+
   /// 비밀 입력. [input] 은 성공·실패와 상관없이 비운다. 값은 모델에 남지 않는다.
   TalkMessage sendSecret(SecretInput input) {
     if (_locked) {

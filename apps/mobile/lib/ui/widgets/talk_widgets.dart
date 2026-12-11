@@ -12,13 +12,14 @@ import 'package:flutter/material.dart';
 
 import '../../protocol/ai_talk.dart';
 import '../../protocol/ai_talk_routing.dart';
-import '../../session/ai_room_model.dart' show AiDelivery;
+import '../../session/ai_room_model.dart' show AiDelivery, AiOutputItem;
 import '../../session/ai_talk_controller.dart';
 import '../../session/ai_talk_model.dart';
 import '../../session/pending_reply.dart';
 import '../talk_icons.dart';
 import '../talk_text.dart';
 import '../theme.dart';
+import 'chat_meta.dart';
 import 'delivery_chip.dart';
 import 'reply_markdown.dart';
 import 'safe_cli_text.dart';
@@ -285,13 +286,93 @@ class TalkPendingRow extends StatelessWidget {
   );
 }
 
+bool _lost(AiDelivery s) => s == AiDelivery.failed || s == AiDelivery.deliveryUnknown;
+
+/// 내 메시지 전체가 전달되지 않았다(실패·전달 불명·연결 끊김): 에이전트별 상태가 없으면 메시지 상태로,
+/// 있으면 모두 잃었을 때. [talkDeliveryLook] 과 같은 기준이다.
+bool talkLostWhole(TalkMessage m) {
+  if (m.sender != TalkSender.user || !m.mine) return false;
+  final s = m.shownState;
+  if (m.perAgent.isEmpty || s == AiDelivery.sending) return _lost(s);
+  return m.perAgent.values.every(_lost);
+}
+
+/// 일부 에이전트에게만 전달되지 않았다: 그 agentId 들(전체를 잃었으면 빈 목록).
+List<String> talkLostAgents(TalkMessage m) {
+  if (m.sender != TalkSender.user || !m.mine || talkLostWhole(m)) return const [];
+  if (m.shownState == AiDelivery.sending) return const [];
+  return [
+    for (final e in m.perAgent.entries)
+      if (_lost(e.value)) e.key,
+  ];
+}
+
+/// 다시 보내기 전에 "이미 전달됐을 수 있음" 확인이 필요하다([agentId] 가 null 이면 메시지 전체).
+bool talkResendNeedsConfirm(TalkMessage m, {String? agentId}) {
+  if (agentId != null) return m.perAgent[agentId] == AiDelivery.deliveryUnknown;
+  return m.shownState == AiDelivery.deliveryUnknown ||
+      m.perAgent.values.contains(AiDelivery.deliveryUnknown);
+}
+
 /// 내(또는 다른 기기의) 메시지.
 class TalkUserBubble extends StatelessWidget {
-  const TalkUserBubble({super.key, required this.item, this.nameOf});
+  const TalkUserBubble({
+    super.key,
+    required this.item,
+    this.nameOf,
+    this.onRetry,
+    this.retryEnabled = false,
+    this.canRetryAgent,
+  });
   final TalkMessage item;
 
   /// agentId → 표시 이름(대상 줄).
   final String Function(String agentId)? nameOf;
+
+  /// "재시도"(agentId 가 null 이면 메시지 전체). null 이면 버튼을 그리지 않는다.
+  final void Function(String? agentId)? onRetry;
+
+  /// 지금 보낼 수 있다(연결됨·잠기지 않음). 아니면 버튼을 끈다.
+  final bool retryEnabled;
+
+  /// 그 에이전트에게만 다시 보낼 수 있다(handle 이 있음).
+  final bool Function(String agentId)? canRetryAgent;
+
+  List<Widget> _retry() {
+    final r = onRetry;
+    if (r == null || !item.mine) return const [];
+    final whole = talkLostWhole(item);
+    final agents = talkLostAgents(item);
+    if (!whole && agents.isEmpty) return const [];
+    // 비밀 메시지는 값이 없어 다시 보낼 수 없다.
+    if (item.secret || item.text == null) {
+      return const [ChatMetaNote('다시 입력해 주세요', key: ValueKey('talk-retry-secret'))];
+    }
+    final crid = item.clientRequestId;
+    if (whole) {
+      return [
+        if (item.retried)
+          const ChatMetaNote('다시 보냄', key: ValueKey('talk-retried'))
+        else
+          ChatRetryButton(
+            key: ValueKey('talk-retry-$crid'),
+            onPressed: retryEnabled ? () => r(null) : null,
+          ),
+      ];
+    }
+    String name(String a) => displayRemoteName(nameOf?.call(a) ?? '에이전트');
+    return [
+      for (final a in agents)
+        if (item.retriedAgents.contains(a))
+          ChatMetaNote('다시 보냄 · ${name(a)}', key: ValueKey('talk-retried-$a'))
+        else if (canRetryAgent?.call(a) ?? false)
+          ChatRetryButton(
+            key: ValueKey('talk-retry-$crid-$a'),
+            label: '재시도 · ${name(a)}',
+            onPressed: retryEnabled ? () => r(a) : null,
+          ),
+    ];
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -299,6 +380,7 @@ class TalkUserBubble extends StatelessWidget {
     final theme = Theme.of(context);
     final text = item.secret ? '비밀 입력 (값은 표시하지 않음)' : (item.text ?? '(지움)');
     final targets = item.targets;
+    final at = item.at;
     return Align(
       alignment: Alignment.centerRight,
       child: ConstrainedBox(
@@ -308,28 +390,33 @@ class TalkUserBubble extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: Space.x4, vertical: Space.x3),
-                decoration: BoxDecoration(
-                  color: item.mine ? p.accent : p.surfaceAlt,
-                  borderRadius: const BorderRadius.only(
-                    topLeft: Radius.circular(Radii.bubble),
-                    topRight: Radius.circular(Radii.bubbleTail),
-                    bottomLeft: Radius.circular(Radii.bubble),
-                    bottomRight: Radius.circular(Radii.bubble),
+              CopyableBubble(
+                key: ValueKey('talk-user-bubble-${item.clientRequestId}'),
+                copyText: item.secret ? null : item.text,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: Space.x4, vertical: Space.x3),
+                  decoration: BoxDecoration(
+                    color: item.mine ? p.accent : p.surfaceAlt,
+                    borderRadius: const BorderRadius.only(
+                      topLeft: Radius.circular(Radii.bubble),
+                      topRight: Radius.circular(Radii.bubbleTail),
+                      bottomLeft: Radius.circular(Radii.bubble),
+                      bottomRight: Radius.circular(Radii.bubble),
+                    ),
                   ),
-                ),
-                child: PlainRemoteText(
-                  capDisplayLines(text),
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: item.mine ? p.onAccent : p.text,
-                    fontStyle: item.secret ? FontStyle.italic : null,
+                  child: PlainRemoteText(
+                    capDisplayLines(text),
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: item.mine ? p.onAccent : p.text,
+                      fontStyle: item.secret ? FontStyle.italic : null,
+                    ),
                   ),
                 ),
               ),
               const SizedBox(height: Space.x1),
               Wrap(
                 spacing: Space.x2,
+                alignment: WrapAlignment.end,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   if (targets.isNotEmpty && nameOf != null)
@@ -339,6 +426,8 @@ class TalkUserBubble extends StatelessWidget {
                       style: theme.textTheme.labelSmall?.copyWith(color: p.textDim),
                     ),
                   if (item.mine) DeliveryChip(look: talkDeliveryLook(item)),
+                  ..._retry(),
+                  if (at != null) ChatTime(at),
                 ],
               ),
             ],
@@ -348,6 +437,11 @@ class TalkUserBubble extends StatelessWidget {
     );
   }
 }
+
+/// 에이전트 출력을 복사할 글: 원문 그대로(Markdown 이면 Markdown 원문). 가린 출력·빈 출력은 null
+/// (복사 메뉴 없음). 화면에서 뽑은 출력은 그 글 그대로 복사한다.
+String? talkOutputCopyText(AiOutputItem o) =>
+    o.masked || o.text.trim().isEmpty ? null : o.text;
 
 /// 에이전트 출력(에이전트마다 독립 말풍선). 진행 중이면 커서를 붙인다.
 class TalkAgentBubble extends StatelessWidget {
@@ -404,51 +498,58 @@ class TalkAgentBubble extends StatelessWidget {
                         icon: Icons.schedule,
                       ),
                     ],
+                    if (item.at case final at?) ...[
+                      const SizedBox(width: Space.x2),
+                      ChatTime(at),
+                    ],
                   ],
                 ),
                 const SizedBox(height: Space.x1),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x2),
-                  decoration: BoxDecoration(
-                    color: p.surface,
-                    border: Border.all(color: p.border),
-                    borderRadius: const BorderRadius.only(
-                      topLeft: Radius.circular(Radii.bubbleTail),
-                      topRight: Radius.circular(Radii.bubble),
-                      bottomLeft: Radius.circular(Radii.bubble),
-                      bottomRight: Radius.circular(Radii.bubble),
+                CopyableBubble(
+                  copyText: talkOutputCopyText(o),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x2),
+                    decoration: BoxDecoration(
+                      color: p.surface,
+                      border: Border.all(color: p.border),
+                      borderRadius: const BorderRadius.only(
+                        topLeft: Radius.circular(Radii.bubbleTail),
+                        topRight: Radius.circular(Radii.bubble),
+                        bottomLeft: Radius.circular(Radii.bubble),
+                        bottomRight: Radius.circular(Radii.bubble),
+                      ),
                     ),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      // 깨끗한 답(세션 기록)은 Markdown, 화면에서 뽑은 것·가린 것은 글자 그대로.
-                      if (replyRendersMarkdown(o))
-                        ReplyMarkdown(o.text)
-                      else
-                        PlainRemoteText(
-                          capDisplayLines(body),
-                          style: AppFonts.monoStyle(fontSize: 13, color: p.text, height: 1.4),
-                        ),
-                      if (o.truncated || o.lowConfidence || o.masked)
-                        Padding(
-                          padding: const EdgeInsets.only(top: Space.x1),
-                          child: Text(
-                            [
-                              if (o.truncated) '잘림',
-                              if (o.lowConfidence) '화면에서 추출 (불확실)',
-                              if (o.masked) '일부 가림',
-                            ].join(' · '),
-                            style: theme.textTheme.labelSmall?.copyWith(color: p.textDim),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // 깨끗한 답(세션 기록)은 Markdown, 화면에서 뽑은 것·가린 것은 글자 그대로.
+                        if (replyRendersMarkdown(o))
+                          ReplyMarkdown(o.text)
+                        else
+                          PlainRemoteText(
+                            capDisplayLines(body),
+                            style: AppFonts.monoStyle(fontSize: 13, color: p.text, height: 1.4),
                           ),
-                        ),
-                      if (o.screen && onScreenView != null)
-                        TextButton(
-                          key: ValueKey('talk-screen-view-${item.agentId}'),
-                          onPressed: onScreenView,
-                          child: const Text(talkScreenView),
-                        ),
-                    ],
+                        if (o.truncated || o.lowConfidence || o.masked)
+                          Padding(
+                            padding: const EdgeInsets.only(top: Space.x1),
+                            child: Text(
+                              [
+                                if (o.truncated) '잘림',
+                                if (o.lowConfidence) '화면에서 추출 (불확실)',
+                                if (o.masked) '일부 가림',
+                              ].join(' · '),
+                              style: theme.textTheme.labelSmall?.copyWith(color: p.textDim),
+                            ),
+                          ),
+                        if (o.screen && onScreenView != null)
+                          TextButton(
+                            key: ValueKey('talk-screen-view-${item.agentId}'),
+                            onPressed: onScreenView,
+                            child: const Text(talkScreenView),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ],

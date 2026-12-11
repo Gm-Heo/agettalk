@@ -409,9 +409,16 @@ impl AiLive {
         let Some(store) = live.backend.talk_store() else {
             return;
         };
-        if self.group.store.set(store).is_err() {
+        if self.group.store.set(store.clone()).is_err() {
             return;
         }
+        // The lanes' remembered CLI conversations, before any lane can start (a lane starts only
+        // through the wired group). Unreadable: none (every lane starts fresh, banner shown).
+        match store.lane_sessions().await {
+            Ok(s) => self.lane_sessions.load(s),
+            Err(_) => tracing::warn!("the AI lanes' remembered conversations could not be read"),
+        }
+        self.lane_sessions.connect(&self.runtime, store);
         let _ = self.group.live.set(Arc::downgrade(live));
         self.group_refresh().await;
         let weak: Weak<Live> = Arc::downgrade(live);

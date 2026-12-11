@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use bridge_rooms::talk::RouteError;
 use bridge_storage::AuditNote;
-use bridge_storage::ai_group::{AiSettings, ParticipantRecord};
+use bridge_storage::ai_group::{AiSettings, LaneSessionRecord, LaneSessions, ParticipantRecord};
 use bridge_storage::exec_profiles::FileIdRecord;
 use bridge_storage::rooms::ChatFolderRecord;
 use serde::Deserialize;
@@ -123,6 +123,14 @@ pub(crate) trait TalkStore: Send + Sync {
         root: &AiSettings,
         folder: &ChatFolderRecord,
     ) -> Result<ResolvedCwd, String>;
+    /// Every lane's remembered CLI conversation (`ai_lane_sessions`).
+    fn lane_sessions(&self) -> BoxFut<Result<LaneSessions, StoreFail>>;
+    /// Remember (or forget) one lane's CLI conversation: no audit entry.
+    fn set_lane_session(
+        &self,
+        room_id: String,
+        record: Option<LaneSessionRecord>,
+    ) -> BoxFut<Result<(), StoreFail>>;
 }
 
 /// The code of a room folder that is gone, replaced, or a link (`ai.folder_missing`).

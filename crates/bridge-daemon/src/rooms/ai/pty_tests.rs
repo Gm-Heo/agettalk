@@ -134,6 +134,7 @@ fn rooms(spec: ExecProfileSpec) -> (Rooms, Arc<Persist>) {
         limits: Arc::new(Mutex::new(AiLimits::new())),
         env: bridge_environment(),
         recorded_input: false,
+        sessions: Arc::new(MemLaneSessions::default()),
     });
     (Rooms(rooms), persist)
 }

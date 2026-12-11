@@ -39,6 +39,14 @@
 //!      gives up (the screen): safer than a guess. Only lines from the one that tied the file
 //!      on are read.
 //!
+//! # A lane's next start ([`plan_session`], design §6.1a "이어가기")
+//! An AI chat lane remembers the session its source last tied ([`LogFormat::remember`], kept
+//! by the daemon in the store). Its next start continues it (`claude --resume=<id>`, `codex
+//! resume <id>`) when that log is still there, and ties it at once from its current end
+//! ([`ReplyPlan::resume`]): rules 2 and 5 do not apply (the Bridge's own record named it), rule
+//! 3 does, and rule 4 lets only the same room tie it again. What the CLI logs before the first
+//! write is skipped (the old conversation is never posted again).
+//!
 //! # A new file of the same process (`/clear`, `/new`, `/resume` in the CLI)
 //! The CLI starts another session file itself. A tied source keeps the texts written since the
 //! tie that its log has not shown as a user message yet; when the oldest is [`SWITCH_AFTER`] old,
@@ -151,6 +159,27 @@ pub trait LogFormat: Send {
     fn kind(&self) -> &'static str {
         ""
     }
+    /// The session a tied file of this format is, as a lane remembers it for its next start
+    /// ([`Remembered`]); `None`: not one the CLI can continue by id.
+    fn remember(&self, _path: &Path) -> Option<Remembered> {
+        None
+    }
+}
+
+/// A lane's conversation as the Bridge remembers it between starts (the store's
+/// `LaneSessionRecord`, design `ai-cli-rooms.md` §6.1a "이어가기"): the CLI's session id, and the
+/// log file relative to the CLI's log folder when the id does not give it (Codex). Only ever
+/// from a file a source of the Bridge tied, never from the phone or the CLI's output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remembered {
+    pub id: String,
+    pub log: Option<String>,
+}
+
+/// A lowercase hyphenated UUID, as the store keeps it.
+fn uuid_text(s: &str) -> Option<String> {
+    let id = uuid::Uuid::try_parse(s).ok()?.hyphenated().to_string();
+    (s.len() == 36 && bridge_storage::ai_group::session_id_ok(&id)).then_some(id)
 }
 
 /// Where the screen's blocks go now ([`ReplySource::screen`]).
@@ -214,6 +243,153 @@ pub fn session_args(kind: AdapterKind, args: &[String]) -> Option<(String, Vec<S
     Some((id, vec![arg]))
 }
 
+/// The option that continues a Claude Code session by id (`claude --help`, 2.1.345:
+/// "-r, --resume [value]  Resume a conversation by session ID"); without `--fork-session` the
+/// session keeps its id and its log file.
+pub const RESUME_FLAG: &str = "--resume";
+
+/// Codex CLI's subcommand that continues a session by id (`codex resume --help`, codex-cli
+/// 0.175: `codex resume [OPTIONS] [SESSION_ID] [PROMPT]`, with the same options as `codex`).
+pub const CODEX_RESUME: &str = "resume";
+
+/// Codex CLI's subcommands (`codex --help`, 0.175): a profile whose arguments name one already
+/// is never continued (a second subcommand would change what runs).
+const CODEX_SUBCOMMANDS: [&str; 29] = [
+    "agents",
+    "exec",
+    "e",
+    "review",
+    "login",
+    "logout",
+    "mcp",
+    "mcp-server",
+    "plugin",
+    "app-server",
+    "remote-control",
+    "app",
+    "completion",
+    "update",
+    "doctor",
+    "sandbox",
+    "debug",
+    "resume",
+    "queue",
+    "archive",
+    "delete",
+    "migrate-rollouts",
+    "migrate-nfs-db",
+    "unarchive",
+    "fork",
+    "exec-server",
+    "features",
+    "help",
+    "apply",
+];
+
+/// What a start does about the CLI's own session ([`plan_session`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionPlan {
+    /// The arguments the Bridge adds (placed first, before the MCP ones: Codex's `resume <id>`
+    /// is a subcommand and must lead).
+    pub args: Vec<String>,
+    /// The session id the reply source ties (Claude Code: every start; Codex: a resumed one).
+    pub id: Option<String>,
+    /// The log of the conversation continued: tied at once and read from its current end.
+    pub resume_log: Option<PathBuf>,
+    /// It continues the remembered conversation.
+    pub resumed: bool,
+    /// A remembered conversation could not be continued (its log is gone): a fresh one, and
+    /// one notice in the room.
+    pub lost: bool,
+}
+
+/// The session part of a start of an `adapterKind` agent with the profile's `args` (as they
+/// will run), `remembered` the lane's conversation of its last start (the Bridge's own record,
+/// `None` for a standalone room) and `base` its reply plan ([`ReplyPlan::of`] without a
+/// session, for the CLI's log folder).
+///
+/// * **Claude Code**: `--resume=<id>` when `<config>/projects/<slug>/<id>.jsonl` is still a
+///   regular file, else a fresh `--session-id=<uuid>` ([`session_args`]; `lost` if one was
+///   remembered). Nothing when the profile's arguments pick a session themselves.
+/// * **Codex**: `resume <id>` when the remembered rollout is still there (`<CODEX_HOME>/
+///   sessions/<log>`; one compressed to `.zst` since counts as gone), else nothing (`lost` if
+///   one was remembered). Nothing when the profile's arguments name a subcommand.
+/// * Gemini CLI and generic agents: nothing (no per-folder resume by id that a reply source
+///   could follow; design §6.1a).
+///
+/// The id goes into the argv only after it was checked to be a UUID; the log path is joined
+/// from checked names below the CLI's own folder only.
+pub fn plan_session(
+    kind: AdapterKind,
+    args: &[String],
+    remembered: Option<&Remembered>,
+    base: Option<&ReplyPlan>,
+) -> SessionPlan {
+    match kind {
+        AdapterKind::Claude => {
+            let Some((fresh, fresh_args)) = session_args(kind, args) else {
+                return SessionPlan::default();
+            };
+            let found = remembered.and_then(|r| {
+                let id = uuid_text(&r.id)?;
+                let base = base?;
+                let dir = base.config.join("projects").join(claude::slug(&base.cwd)?);
+                let path = dir.join(format!("{id}.jsonl"));
+                let meta = std::fs::symlink_metadata(&path).ok()?;
+                meta.is_file().then_some((id, path))
+            });
+            match found {
+                Some((id, path)) => SessionPlan {
+                    args: vec![format!("{RESUME_FLAG}={id}")],
+                    id: Some(id),
+                    resume_log: Some(path),
+                    resumed: true,
+                    lost: false,
+                },
+                None => SessionPlan {
+                    args: fresh_args,
+                    id: Some(fresh),
+                    resume_log: None,
+                    resumed: false,
+                    lost: remembered.is_some(),
+                },
+            }
+        }
+        AdapterKind::Codex => {
+            let Some(r) = remembered else {
+                return SessionPlan::default();
+            };
+            if args.iter().any(|a| CODEX_SUBCOMMANDS.contains(&a.as_str())) {
+                return SessionPlan::default();
+            }
+            let found = (|| {
+                let id = uuid_text(&r.id)?;
+                let rel = codex::rollout_path(r.log.as_deref()?, &id)?;
+                let path = base?.config.join("sessions").join(rel);
+                // Only the plain rollout: one compressed to `.zst` since is never read here, and
+                // a source that cannot tie it from its end could post its old replies again
+                // (review L3): it counts as gone (a fresh start, with the notice).
+                let file = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+                file.then_some((id, path))
+            })();
+            match found {
+                Some((id, log)) => SessionPlan {
+                    args: vec![CODEX_RESUME.to_owned(), id.clone()],
+                    id: Some(id),
+                    resume_log: Some(log),
+                    resumed: true,
+                    lost: false,
+                },
+                None => SessionPlan {
+                    lost: true,
+                    ..SessionPlan::default()
+                },
+            }
+        }
+        AdapterKind::Generic | AdapterKind::Gemini => SessionPlan::default(),
+    }
+}
+
 /// What a start decides for its reply source: from the profile's adapter kind, the room's
 /// working folder and the child's environment (the approved profile's, never from output).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,6 +402,11 @@ pub struct ReplyPlan {
     /// The session id the Bridge gave the process ([`session_args`]); Claude Code has a source
     /// only with one.
     pub session: Option<String>,
+    /// The room the source reads for (its taken files are its own: [`Registry::taken`]).
+    pub owner: String,
+    /// The log of the conversation this start continues ([`plan_session`]): tied at once, read
+    /// from its end on.
+    pub resume: Option<PathBuf>,
 }
 
 impl ReplyPlan {
@@ -267,6 +448,17 @@ impl ReplyPlan {
             cwd: cli,
             config,
             session: session.map(str::to_owned),
+            owner: String::new(),
+            resume: None,
+        })
+    }
+
+    /// [`Self::of`] for the folders only (Claude Code without a session yet): the base of
+    /// [`plan_session`].
+    pub fn base(kind: AdapterKind, cwd: &str, env: &[(OsString, OsString)]) -> Option<Self> {
+        Self::of(kind, cwd, env, Some("")).map(|mut p| {
+            p.session = None;
+            p
         })
     }
 
@@ -293,9 +485,11 @@ pub enum Reply {
 /// What the reply sources of the Bridge share (a leaf lock: nothing else is taken under it).
 #[derive(Default)]
 struct Registry {
-    /// Every file a source ever tied. Never freed: a file is tied by one source in the Bridge's
-    /// lifetime, so an ended room's conversation is never read again as another room's.
-    taken: HashSet<PathBuf>,
+    /// Every file a source ever tied, and the room it tied it for ([`ReplyPlan::owner`]). Never
+    /// freed: a file is tied by one room in the Bridge's lifetime, so an ended room's
+    /// conversation is never read again as another room's. Only the same room's later start
+    /// may tie it again, and only as the conversation it continues ([`ReplyPlan::resume`]).
+    taken: HashMap<PathBuf, String>,
     /// Sources looking for a file by text (not tied yet, switching, or given up): their folder
     /// and kind ([`ReplySource::key`]) and the starts of the texts they look for. A user message
     /// another of them wrote too ties nothing.
@@ -311,7 +505,7 @@ fn registry() -> MutexGuard<'static, Registry> {
 
 /// A source of the Bridge tied this file (ever).
 pub fn taken(p: &Path) -> bool {
-    registry().taken.contains(p)
+    registry().taken.contains_key(p)
 }
 
 /// A working folder without a `\\?\` prefix and trailing separators; on Windows without ASCII
@@ -340,7 +534,10 @@ fn fold(s: &str) -> String {
 /// A followed file.
 struct Tracked {
     path: PathBuf,
-    created: SystemTime,
+    /// Its birth time, the file's identity (a file replaced is dropped). `None`: the file
+    /// system keeps none (Linux without `statx`; only a resumed log is followed so): the
+    /// length check alone.
+    created: Option<SystemTime>,
     offset: u64,
     partial: Vec<u8>,
     /// The rest of a line over [`MAX_LINE_BYTES`] is being skipped.
@@ -358,7 +555,7 @@ impl Tracked {
     fn read_lines(&mut self) -> Result<Vec<Vec<u8>>, ()> {
         let meta = std::fs::symlink_metadata(&self.path).map_err(|_| ())?;
         if !meta.is_file()
-            || meta.created().ok() != Some(self.created)
+            || meta.created().ok() != self.created
             || meta.len() < self.offset
             || meta.len() > MAX_FILE_BYTES
         {
@@ -433,13 +630,76 @@ pub struct ReplySource {
     next_scan: Instant,
     next_poll: Instant,
     active_until: Option<Instant>,
+    /// The room it reads for ([`ReplyPlan::owner`]).
+    owner: String,
+    /// It continues a remembered conversation: its log was tied at the start, from its end.
+    resumed: bool,
+    /// The conversation it follows changed (a file tied): to be remembered
+    /// ([`Self::take_changed`]).
+    changed: Option<Remembered>,
 }
 
 impl ReplySource {
     /// `start`: right before the spawn (wall clock, as file times are). `None` when the plan's
     /// kind has no log.
     pub fn new(plan: &ReplyPlan, start: SystemTime, now: Instant) -> Option<Self> {
-        Some(Self::with_format(plan.format()?, &plan.cwd, start, now))
+        let mut s = Self::with_format(plan.format()?, &plan.cwd, start, now);
+        s.owner.clone_from(&plan.owner);
+        if let Some(path) = &plan.resume {
+            s.resume_from(path);
+        }
+        Some(s)
+    }
+
+    /// Tie the log of the conversation this start continues, from its current end (what it
+    /// holds was posted by the earlier starts, and is never posted again). Rules 2 (created
+    /// after the start) and 5 do not apply: the Bridge's own record named it. Rule 3 does, on
+    /// every line read from now on, and rule 4 for other rooms: a file another room tied is
+    /// never taken. Nothing tied (gone, not a regular file, too large): the source goes on as
+    /// for a fresh start.
+    fn resume_from(&mut self, path: &Path) {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        // Review L2: a file system without birth times (Linux without `statx`) still resumes;
+        // rule 2 does not apply here, and the file is followed by its length alone.
+        let created = meta.created().ok();
+        if !meta.is_file() || meta.len() > MAX_FILE_BYTES || self.files.len() >= MAX_FILES {
+            return;
+        }
+        {
+            let mut reg = registry();
+            if reg.taken.get(path).is_some_and(|o| *o != self.owner) {
+                tracing::warn!("an AI room's remembered session log is another room's");
+                return;
+            }
+            reg.taken.insert(path.to_path_buf(), self.owner.clone());
+        }
+        self.seen.insert(path.to_path_buf());
+        self.files.push(Tracked {
+            path: path.to_path_buf(),
+            created,
+            offset: meta.len(),
+            partial: Vec::new(),
+            skipping: false,
+            queue: VecDeque::new(),
+            matched: false,
+            bound: true,
+        });
+        self.tied = true;
+        self.resumed = true;
+        tracing::info!("an AI room continues its remembered session log");
+    }
+
+    /// It continues a remembered conversation (its log tied at the start).
+    pub fn resumed(&self) -> bool {
+        self.resumed
+    }
+
+    /// The conversation it follows now, once after each change (a file tied: the first, or the
+    /// CLI's next after `/clear`, `/new`, `/resume`).
+    pub fn take_changed(&mut self) -> Option<Remembered> {
+        self.changed.take()
     }
 
     pub fn with_format(
@@ -466,6 +726,9 @@ impl ReplySource {
             next_scan: now,
             next_poll: now,
             active_until: None,
+            owner: String::new(),
+            resumed: false,
+            changed: None,
         }
     }
 
@@ -481,6 +744,7 @@ impl ReplySource {
 
     /// [`Self::wrote`] at wall clock `wall`.
     fn wrote_at(&mut self, text: &str, now: Instant, wall: SystemTime) {
+        self.skip_start_lines();
         self.first_write.get_or_insert((wall, now));
         let start: String = fold(text).chars().take(MATCH_CHARS).collect();
         if !start.is_empty() {
@@ -507,10 +771,30 @@ impl ReplySource {
     /// A secret text was handed to the child: replies are [`Reply::Masked`] until a tied log
     /// shows the next [`Self::wrote`] text as a user message.
     pub fn wrote_secret(&mut self, now: Instant) {
-        self.first_write.get_or_insert_with(|| (SystemTime::now(), now));
+        self.skip_start_lines();
+        self.first_write
+            .get_or_insert_with(|| (SystemTime::now(), now));
         self.secret = true;
         self.unmask = None;
         self.busy(now);
+    }
+
+    /// A continued conversation's first write: what its CLI logged since the start (not read
+    /// yet) belongs to the old conversation and is skipped; replies are read from here on.
+    fn skip_start_lines(&mut self) {
+        if !self.resumed || self.first_write.is_some() {
+            return;
+        }
+        for f in self.files.iter_mut().filter(|f| f.bound) {
+            if let Ok(m) = std::fs::symlink_metadata(&f.path)
+                && m.len() >= f.offset
+            {
+                f.offset = m.len();
+                f.partial.clear();
+                f.skipping = false;
+                f.queue.clear();
+            }
+        }
     }
 
     fn busy(&mut self, now: Instant) {
@@ -528,7 +812,7 @@ impl ReplySource {
     /// blocks pass ([`Self::screen`]) but are not streamed (no deltas) — a block the first write
     /// closes is held with it, and its deltas would leave a bubble that never ends.
     pub fn before_first_write(&self) -> bool {
-        !self.gave_up && !self.tied && self.first_write.is_none()
+        !self.gave_up && (!self.tied || self.resumed) && self.first_write.is_none()
     }
 
     /// Where the screen's blocks go now (real time; see the module docs).
@@ -542,6 +826,10 @@ impl ReplySource {
             }
         };
         if self.gave_up {
+            ScreenGate::Pass
+        } else if self.bound() && self.first_write.is_none() {
+            // A continued conversation before its first write: the log has nothing new, so
+            // the screen passes as at any start (a failed resume must be seen).
             ScreenGate::Pass
         } else if self.bound() {
             self.unseen
@@ -682,10 +970,20 @@ impl ReplySource {
             return;
         }
         let i = self.files.iter().position(|f| f.matched).unwrap_or(0);
-        if !registry().taken.insert(self.files[i].path.clone()) {
-            // Tied by another source just now.
-            self.files.remove(i);
-            return;
+        {
+            let mut reg = registry();
+            if reg.taken.contains_key(&self.files[i].path) {
+                // Tied by another source just now.
+                drop(reg);
+                self.files.remove(i);
+                return;
+            }
+            reg.taken
+                .insert(self.files[i].path.clone(), self.owner.clone());
+        }
+        // The conversation the room follows now: remembered for its next start.
+        if let Some(r) = self.format.remember(&self.files[i].path) {
+            self.changed = Some(r);
         }
         if self.tied {
             tracing::info!("an AI room follows its CLI's new session log");
@@ -731,7 +1029,7 @@ impl ReplySource {
         }
         self.files.push(Tracked {
             path,
-            created,
+            created: Some(created),
             offset: 0,
             partial: Vec::new(),
             skipping: false,
@@ -842,6 +1140,10 @@ impl ReplySource {
                     self.secret = false;
                     self.unmask = None;
                 }
+            }
+            if self.resumed && self.first_write.is_none() {
+                // What a continued CLI logs at its start belongs to the old conversation.
+                continue;
             }
             for text in [line.assistant, line.shown].into_iter().flatten() {
                 let text = bridge_pty::converter::sanitize_text(&text);

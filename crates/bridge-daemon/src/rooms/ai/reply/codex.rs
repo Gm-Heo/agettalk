@@ -52,6 +52,31 @@ pub fn day_dir(t: SystemTime) -> Option<PathBuf> {
     )
 }
 
+/// The session id at the end of a rollout's name (`rollout-<time>-<uuid>.jsonl`).
+fn rollout_id(name: &str) -> Option<String> {
+    let stem = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    let at = stem.len().checked_sub(36)?;
+    super::uuid_text(stem.get(at..)?)
+}
+
+/// A remembered rollout `YYYY/MM/DD/rollout-<time>-<id>.jsonl` (relative to `sessions`), as
+/// a path below that folder: four names, the date's digits, a rollout name of session `id`.
+/// Anything else is `None` (never joined).
+pub fn rollout_path(log: &str, id: &str) -> Option<PathBuf> {
+    if !bridge_storage::ai_group::lane_log_ok(log) {
+        return None;
+    }
+    let parts: Vec<&str> = log.split('/').collect();
+    let [y, m, d, name] = parts.as_slice() else {
+        return None;
+    };
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    if !(digits(y, 4) && digits(m, 2) && digits(d, 2)) || name.len() > 160 {
+        return None;
+    }
+    (rollout_id(name)? == id).then(|| PathBuf::from(y).join(m).join(d).join(name))
+}
+
 /// The texts of the blocks of type `kind` in `content`, joined by a blank line.
 fn texts(content: Option<&Value>, kind: &str) -> Option<String> {
     let parts: Vec<&str> = content?
@@ -76,6 +101,20 @@ impl LogFormat for Codex {
 
     fn kind(&self) -> &'static str {
         "codex"
+    }
+
+    /// `sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl` is session `<id>` (`codex resume <id>`),
+    /// remembered with its place below `sessions` (the id alone does not give the date).
+    fn remember(&self, path: &Path) -> Option<super::Remembered> {
+        let rel = path.strip_prefix(&self.sessions).ok()?;
+        let parts: Vec<&str> = rel
+            .components()
+            .map(|c| c.as_os_str().to_str())
+            .collect::<Option<_>>()?;
+        let log = parts.join("/");
+        let id = rollout_id(parts.last()?)?;
+        rollout_path(&log, &id)?;
+        Some(super::Remembered { id, log: Some(log) })
     }
 
     fn name_ok(&self, name: &str) -> bool {

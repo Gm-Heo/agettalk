@@ -260,6 +260,22 @@ impl StoreHandle {
         self.run(|s| Ok(s.ai_settings())).await
     }
 
+    /// Remember (or forget) a lane's CLI conversation. See `Store::set_ai_lane_session`.
+    pub async fn set_ai_lane_session(
+        &self,
+        room_id: &str,
+        record: Option<crate::ai_group::LaneSessionRecord>,
+    ) -> Result<(), StoreError> {
+        let room_id = room_id.to_string();
+        self.run(move |s| s.set_ai_lane_session(&room_id, record))
+            .await
+    }
+
+    /// Every lane's remembered CLI conversation, as last committed.
+    pub async fn ai_lane_sessions(&self) -> Result<crate::ai_group::LaneSessions, StoreError> {
+        self.run(|s| Ok(s.ai_lane_sessions())).await
+    }
+
     /// Compare-and-set the AI group's root folder, with one audit entry, in one commit. See
     /// `Store::set_ai_settings`: `root_changed` means every running lane must end.
     pub async fn set_ai_settings(

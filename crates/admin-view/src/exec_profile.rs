@@ -128,7 +128,7 @@ impl ExecForm {
             sign_allow: true,
             detectors: ExecDetectors::Basic,
             ttl: rooms::DEFAULT_INTERACTION_TTL_SEC.to_string(),
-            readiness: ExecReadiness::UserConfirm,
+            readiness: ExecReadiness::FirstOutput,
             pty_rows: rooms::DEFAULT_PTY_ROWS.to_string(),
             pty_cols: rooms::DEFAULT_PTY_COLS.to_string(),
             original: None,
