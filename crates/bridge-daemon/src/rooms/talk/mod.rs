@@ -6,12 +6,16 @@
 //! * [`route_kind`]: a [`RouteError`] as `message.route_error{kind}`.
 //! * [`order::FolderOrder`]: same-folder delivery one at a time (SEC-TALK-09).
 //! * [`state::LaneTrack`]: a lane's estimated activity (`running`, `idle`, `no_reply`,
-//!   `limited?`, `login_needed?`), never "done".
+//!   `limited?`, `login_needed?`), never "done"; with a tied session log, its turn ends.
+//! * [`relay`]: 이어 답하기 (design §6.1): the room's transcript in memory, the text a lane
+//!   gets (the owner's message with the chain's earlier replies and what it has not seen),
+//!   the shuffle of an un-addressed message's targets.
 //! * [`IconLimit`]: `agent.icon` requests per device.
 //!
 //! The glue (commands, fan-out, events) is `live::ai_rooms::group`.
 
 pub(crate) mod order;
+pub(crate) mod relay;
 pub(crate) mod state;
 #[cfg(test)]
 mod tests;
@@ -381,7 +385,7 @@ pub(crate) fn route_kind(e: &RouteError) -> (&'static str, Option<String>, Vec<S
 /// Characters that change how text is shown without being seen (T68): bidi embeddings,
 /// overrides and isolates, zero-width characters, marks, the BOM, line/paragraph separators,
 /// and other format characters of the ranges below.
-fn invisible(c: char) -> bool {
+pub(crate) fn invisible(c: char) -> bool {
     matches!(c,
         '\u{00AD}'                  // soft hyphen
         | '\u{061C}'                // Arabic letter mark
@@ -482,11 +486,14 @@ pub(crate) enum GroupFail {
     Perm,
     /// The group's history does not record (fail closed: nothing more reaches an agent).
     HistoryUnavailable,
+    /// A newer message to the room came before this relay step's turn (design §6.1): the step
+    /// is cancelled; the agent sees that content as unseen context next time.
+    Superseded,
 }
 
 impl GroupFail {
     #[cfg(test)]
-    pub(crate) const ALL: [GroupFail; 11] = [
+    pub(crate) const ALL: [GroupFail; 12] = [
         GroupFail::NotRunning,
         GroupFail::Busy,
         GroupFail::Lease,
@@ -498,6 +505,7 @@ impl GroupFail {
         GroupFail::RootChanged,
         GroupFail::Perm,
         GroupFail::HistoryUnavailable,
+        GroupFail::Superseded,
     ];
 
     pub(crate) fn as_str(self) -> &'static str {
@@ -513,6 +521,7 @@ impl GroupFail {
             GroupFail::RootChanged => "root_changed",
             GroupFail::Perm => "perm",
             GroupFail::HistoryUnavailable => "history_unavailable",
+            GroupFail::Superseded => "superseded",
         }
     }
 }
@@ -534,6 +543,7 @@ pub(crate) const DELIVERY_REASONS: &[&str] = &[
     "root_changed",
     "perm",
     "history_unavailable",
+    "superseded",
     // FailReason (§11)
     "exited",
     "emergency",

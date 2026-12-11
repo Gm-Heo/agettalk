@@ -217,7 +217,9 @@ impl StoreLaneSessions {
                     .await
                     .is_err()
                 {
-                    tracing::warn!("an AI lane's conversation could not be remembered in the store");
+                    tracing::warn!(
+                        "an AI lane's conversation could not be remembered in the store"
+                    );
                     if let Some(c) = cache.upgrade() {
                         let mut c = c.lock().unwrap_or_else(|e| e.into_inner());
                         if c.map.contains_key(&room) {
@@ -808,6 +810,8 @@ impl AiLive {
             self.seq_state().drop_room(&id);
             self.unsettled().remove(&id);
             self.lane_sessions.forget(&id);
+            // A deleted chat room's relay transcript goes with it.
+            self.relay_forget(&id);
             if self.rooms.remove_room(&id).is_some() {
                 tracing::info!(room = %id, "an AI room was deleted; its process is ended");
             }
@@ -835,11 +839,13 @@ impl AiLive {
         self.runtime.spawn(async move {
             while let Some(ev) = events.recv().await {
                 let _busy = seq::Busy::new(&pumping);
-                // An AI talk group lane's activity estimate sees every event, in order.
+                // An AI talk group lane's activity estimate sees every event, in order (and
+                // says whether a lane reply may be read by the room's agents).
+                let mut relay = None;
                 if let Some(live) = weak.upgrade()
                     && let Some(ai) = live.ai.get().cloned()
                 {
-                    ai.group_observe(&live, &ev);
+                    relay = ai.group_observe(&live, &ev);
                 }
                 if seq::is_droppable(&ev) {
                     let Some(live) = weak.upgrade() else {
@@ -854,6 +860,7 @@ impl AiLive {
                 let item = SeqIn::Event {
                     creator: creator.clone(),
                     ev: Box::new(ev),
+                    relay,
                 };
                 if tx.send(item).await.is_err() {
                     return;
@@ -897,8 +904,7 @@ impl AiLive {
             };
             // A lane's viewers are its group's, read now (SEC-TALK-04); a lane without its
             // group: nobody.
-            let known = g.ai_rooms.contains_key(room)
-                || g.ai_group(room).is_some();
+            let known = g.ai_rooms.contains_key(room) || g.ai_group(room).is_some();
             match known.then_some(()) {
                 Some(()) => g
                     .ai_acl(room)

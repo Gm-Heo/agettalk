@@ -13,6 +13,9 @@
 ///   에서 끈다([TalkParticipant.typing]). 목록 한 줄의 "입력 중"에만 쓴다.
 /// - **답 기다림**: 타임라인의 기다림 말풍선([TalkParticipant.pendingReply], [PendingReply]). 보내는
 ///   즉시 대상 줄마다 켜고, 그 뒤의 다음 출력·멈춤·감지 카드·실패에서 끈다.
+/// - **이어 답하기**(설계 §6.1): `routing.relay:true` 메시지는 대상이 `targets` 순서로 한 번에 하나씩
+///   받는다. `relay.step`(영속)·`message.delivery{superseded}` 를 메시지의 단계([TalkRelayStepInfo])로
+///   두고, 지금 차례 줄만 점 세 개, 나머지는 "n번째 대기"([relayWaitOf]). 건너뛴 단계는 안내 한 줄.
 /// - **route_error**: 아무것도 보내지 않았다. 이 기기의 그 메시지를 타임라인에서 빼고 고칠 수 있는
 ///   카드(비영속)로 바꾼다. 자동으로 다시 보내지 않는다.
 /// - **아이콘**: `iconId`·`iconRev` 가 바뀔 때만 `agent.icon` 을 요청하고 sha256 으로 캐시한다.
@@ -178,6 +181,12 @@ class AiTalkController {
   final Map<String, String> _laneAgent = {};
   final List<TalkItem> _items = [];
   final Map<String, TalkMessage> _openDelta = {};
+
+  /// 메시지(`message.user`)보다 먼저 온 `relay.step`(기록 페이지 경계): groupMessageId → 단계들.
+  /// 그 메시지가 들어오면 붙인다. ID·개수만 담는다.
+  final LinkedHashMap<String, List<(TalkRelayStep, int?, DateTime)>> _orphanSteps =
+      LinkedHashMap();
+  static const int _maxOrphanMessages = 64;
   final Map<String, _TalkPending> _pending = {};
 
   /// 단체방 기록이 잠겨 보내기를 멈췄다(`history.unavailable`). 단체방
@@ -414,6 +423,205 @@ class AiTalkController {
     }
   }
 
+  // ------------------------------------------------------------ relay (설계 §6.1)
+
+  /// 이 줄이 이어 답하기 안에서 기다리는 단계: 지금 차례(`turn`)인 메시지, 없으면 이 에이전트를 대상으로
+  /// 한 가장 새 메시지가 이어 답하기이고 그 단계가 끝나지 않았을 때. [current] 면 점 세 개, 아니면
+  /// "n번째 대기". 아니면 null(평소의 점).
+  ({TalkMessage message, int step, int of, bool current})? relayWaitOf(TalkParticipant p) {
+    TalkMessage? newest;
+    for (var i = _items.length - 1; i >= 0; i--) {
+      final m = _items[i];
+      if (m is! TalkMessage || m.sender != TalkSender.user || !m.targets.contains(p.agentId)) {
+        continue;
+      }
+      if (m.relay &&
+          m.relayStateOf(p.agentId) == TalkRelayState.turn &&
+          entry(p.agentId, m.routedProject) == p) {
+        return _relayWait(m, p, current: true);
+      }
+      newest ??= m;
+    }
+    final m = newest;
+    if (m == null || !m.relay || entry(p.agentId, m.routedProject) != p) return null;
+    if (m.relayStateOf(p.agentId).finished) return null;
+    // 차례가 막 넘어가는 사이(앞 단계 끝, 이 단계 `turn` 전)는 차례로 본다. 다른 메시지의 답을 기다리는
+    // 줄(`waiting_for`)은 아직이다.
+    return _relayWait(m, p, current: m.relayCurrent == p.agentId && !p.waiting);
+  }
+
+  ({TalkMessage message, int step, int of, bool current}) _relayWait(
+    TalkMessage m,
+    TalkParticipant p, {
+    required bool current,
+  }) {
+    final info = m.relaySteps[p.agentId];
+    return (
+      message: m,
+      step: info?.step ?? m.targets.indexOf(p.agentId) + 1,
+      of: info?.of ?? m.targets.length,
+      current: current,
+    );
+  }
+
+  /// 이어 답하기에서 순서를 기다리는 줄(`waiting_for`). 화면은 "지금 보내기" 대신 "건너뛰기"라 부른다.
+  bool relayHeld(TalkParticipant p) => p.waiting && relayWaitOf(p) != null;
+
+  /// 지금 차례인 [p] 를 건너뛸 때 `participant.next` 를 받을 줄: 같은 메시지의 다음 단계이며 순서를
+  /// 기다리는 줄. 없으면(마지막 단계, 다음 줄이 기다리지 않음) null.
+  TalkParticipant? relaySkipTarget(TalkParticipant p) {
+    final r = relayWaitOf(p);
+    if (r == null || !r.current) return null;
+    final m = r.message;
+    final idx = m.targets.indexOf(p.agentId);
+    for (final t in m.targets.skip(idx + 1)) {
+      if (m.relayStateOf(t) != TalkRelayState.pending) continue;
+      final l = entry(t, m.routedProject);
+      return l != null && l.waiting ? l : null;
+    }
+    return null;
+  }
+
+  /// "건너뛰기": 지금 차례인 [p] 의 단계를 끝내고 다음 에이전트에게 보낸다(§12.2 `participant.next`
+  /// 를 다음 줄에, Bridge 가 지금 차례를 `skipped{next}` 로 끝낸다).
+  void skipTurn(TalkParticipant p) {
+    final n = relaySkipTarget(p);
+    if (n == null) throw StateError('nothing to skip to');
+    next(n.agentId, project: n.project);
+  }
+
+  /// 답 말풍선 [reply] 의 이어 답하기 단계(함께 받은 것 표시용). 그 차례의 첫 말풍선에만, 함께 받은
+  /// 것이 있을 때만.
+  TalkRelayStepInfo? relayStepOfReply(TalkMessage reply) {
+    final turn = reply.turnMessageId;
+    final agent = reply.agentId;
+    if (turn == null || agent == null) return null;
+    final m = _userByMessage(turn);
+    final info = m == null || !m.relay ? null : m.relaySteps[agent];
+    if (info?.relayed == null) return null;
+    for (final i in _items) {
+      if (i is TalkMessage &&
+          i.sender == TalkSender.agent &&
+          i.agentId == agent &&
+          i.turnMessageId == turn) {
+        return identical(i, reply) ? info : null;
+      }
+    }
+    return null;
+  }
+
+  void _onRelayStep(TalkRelayStep s, int? seq, DateTime at, {bool historical = false}) {
+    if (!_ours(s.roomId) || _locked) return;
+    final m = _userByMessage(s.groupMessageId);
+    if (m == null) {
+      final l = _orphanSteps.putIfAbsent(s.groupMessageId, () => []);
+      if (l.length < TalkLimits.maxRelaySteps * 2) l.add((s, seq, at));
+      while (_orphanSteps.length > _maxOrphanMessages) {
+        _orphanSteps.remove(_orphanSteps.keys.first);
+      }
+      return;
+    }
+    _applyRelayStep(m, s, seq, at, historical: historical);
+  }
+
+  /// 메시지보다 먼저 받아 둔 단계를 붙인다(기록에서 왔으므로 기다림에는 영향 없음).
+  void _adoptOrphanSteps(TalkMessage m) {
+    final id = m.messageId;
+    final l = id == null ? null : _orphanSteps.remove(id);
+    if (l == null) return;
+    for (final (s, seq, at) in l) {
+      _applyRelayStep(m, s, seq, at, historical: true);
+    }
+  }
+
+  void _applyRelayStep(
+    TalkMessage m,
+    TalkRelayStep s,
+    int? seq,
+    DateTime at, {
+    required bool historical,
+  }) {
+    final info = m.relaySteps[s.agentId] ??= TalkRelayStepInfo();
+    final last = info.seq;
+    // 더 새 상태를 덮지 않는다(기록 페이지는 live 뒤에 올 수 있다).
+    if (seq != null && last != null && seq <= last) return;
+    if (seq == null && info.state.finished) return;
+    m.relay = true;
+    info
+      ..state = switch (s.state) {
+        TalkRelayStepState.turn => TalkRelayState.turn,
+        TalkRelayStepState.done => TalkRelayState.done,
+        TalkRelayStepState.skipped => TalkRelayState.skipped,
+      }
+      ..reason = s.reason
+      ..step = s.step
+      ..of = s.of
+      ..by = s.by
+      ..depth = s.depth
+      ..seq = seq ?? last;
+    if (s.relayed case final r?) info.relayed = r;
+    if (s.state == TalkRelayStepState.skipped) {
+      // "Claude 응답 없음 · Codex로 넘어감" (기록에 남는 이벤트라 다시 열어도 보인다).
+      _insert(
+        TalkMessage.system('relay.skipped', agentId: s.agentId, detail: s.reason)
+          ..relayNext = _relayNextAfter(m, s.agentId)
+          ..seq = seq
+          ..at = at,
+        older: historical,
+      );
+    }
+    if (historical) return;
+    final p = entry(s.agentId, m.routedProject);
+    final w = p?.pendingReply;
+    if (p != null && w != null) {
+      switch (s.state) {
+        case TalkRelayStepState.turn:
+          // 시간 초과는 그 차례부터 센다.
+          if (w.end == null) w.since = _clock();
+        case TalkRelayStepState.skipped:
+          _endRelayWait(p, w, m, s.reason ?? talkRelayReasonOther);
+        case TalkRelayStepState.done:
+          break;
+      }
+    }
+    _syncRelayHolds();
+  }
+
+  /// [m] 의 [agentId] 다음 단계 중 아직 끝나지 않은 첫 에이전트.
+  String? _relayNextAfter(TalkMessage m, String agentId) {
+    final idx = m.targets.indexOf(agentId);
+    if (idx < 0) return null;
+    for (final t in m.targets.skip(idx + 1)) {
+      if (!m.relayStateOf(t).finished) return t;
+    }
+    return null;
+  }
+
+  /// 이어 답하기 단계가 넘겨졌거나 취소됐다: 그 메시지의 기다림을 그 이유로 끝낸다(이 줄이 더 기다릴
+  /// 다른 보내기·이어 답하기가 있으면 이어 간다).
+  void _endRelayWait(TalkParticipant p, PendingReply w, TalkMessage m, String reason) {
+    final crid = m.clientRequestId;
+    if (m.mine && crid != null) w.requests.remove(crid);
+    if (w.requests.isNotEmpty || relayWaitOf(p) != null) return;
+    if (w.end == null) {
+      w
+        ..end = PendingReplyEnd.skipped
+        ..endReason = reason;
+    }
+  }
+
+  /// 이어 답하기에서 아직 차례가 오지 않은 줄의 기다림은 시간 초과를 세지 않는다. 차례가 오면 그때부터.
+  void _syncRelayHolds() {
+    for (final p in _participants.values) {
+      final w = p.pendingReply;
+      if (w == null || w.end != null) continue;
+      final r = relayWaitOf(p);
+      final held = r != null && !r.current;
+      if (w.held && !held) w.since = _clock();
+      w.held = held;
+    }
+  }
+
   /// 순서 대기 중인 에이전트(점 대신 이유). daemon 은 보낼 것이 있을 때만 `waiting_for` 를 알리므로
   /// 이 기기가 전달을 보지 못했어도(다른 기기가 보냄, 다시 연결) 보인다.
   List<TalkParticipant> get waitingAgents => [
@@ -483,6 +691,7 @@ class AiTalkController {
     _inviteQueue.clear();
     _items.clear();
     _openDelta.clear();
+    _orphanSteps.clear();
     _orchReset();
     draft = '';
   }
@@ -502,6 +711,7 @@ class AiTalkController {
     _orchLock();
     _items.clear();
     _openDelta.clear();
+    _orphanSteps.clear();
     _contiguousFrom = null;
     draft = '';
     // 답을 기다리는 보내기 요청이 원문을 담은 메시지를 붙들고 있다: 참조를 버린다(답은 무시됨, 잠금
@@ -634,6 +844,7 @@ class AiTalkController {
       case AiHistoryCleared():
         _items.clear();
         _openDelta.clear();
+        _orphanSteps.clear();
         _contiguousFrom = null;
         _restoreFloor = null;
         hasOlder = false;
@@ -748,6 +959,8 @@ class AiTalkController {
         _onUser(p, seq, ev.envelope.timestamp);
       case TalkDelivery():
         _onDelivery(p, seq: seq);
+      case TalkRelayStep():
+        _onRelayStep(p, seq, ev.envelope.timestamp);
       case TalkLaneEvent():
         _onLane(p, crid, seq, ev.envelope.timestamp);
       case TalkProjectList():
@@ -895,28 +1108,31 @@ class AiTalkController {
         ..seq = seq
         ..at = at
         ..targets = u.targets
-        ..tokens = u.tokens;
+        ..tokens = u.tokens
+        ..relay = u.relay;
       if (local.state == AiDelivery.sending) local.state = AiDelivery.accepted;
       _insert(local, older: older);
+      _adoptOrphanSteps(local);
       if (!older) _settleTargets(local, u.targets, seq);
       return;
     }
     if (local != null || _userByMessage(u.messageId) != null) return;
-    _insert(
-      TalkMessage.user(
-          clientRequestId: u.clientRequestId,
-          mine: u.deviceId == _deviceId,
-          text: u.text,
-          secret: u.redacted,
-          messageId: u.messageId,
-          state: AiDelivery.accepted,
-        )
-        ..seq = seq
-        ..at = at
-        ..targets = u.targets
-        ..tokens = u.tokens,
-      older: older,
-    );
+    final m = TalkMessage.user(
+        clientRequestId: u.clientRequestId,
+        mine: u.deviceId == _deviceId,
+        text: u.text,
+        secret: u.redacted,
+        messageId: u.messageId,
+        state: AiDelivery.accepted,
+      )
+      ..seq = seq
+      ..at = at
+      ..targets = u.targets
+      ..tokens = u.tokens
+      ..relay = u.relay;
+    _insert(m, older: older);
+    _adoptOrphanSteps(m);
+    if (!older && u.relay) _syncRelayHolds();
   }
 
   /// 서버가 정한 이 기기 메시지의 대상으로 기다림을 고친다: 미리보기와 달리 빠진 에이전트의 기다림을
@@ -935,15 +1151,29 @@ class AiTalkController {
     for (final p in lanes) {
       _awaitReply(p, crid).noteSeq(seq);
     }
+    // 이어 답하기: 순서를 알았다. 지금 차례만 점, 나머지는 "n번째 대기".
+    _syncRelayHolds();
   }
 
   void _onDelivery(TalkDelivery d, {bool historical = false, int? seq}) {
     if (!_ours(d.roomId)) return;
     final state = AiDelivery.of(d.state);
     final m = _userByMessage(d.groupMessageId);
+    final superseded = state == AiDelivery.failed && d.reason == 'superseded';
     if (m != null && !_locked) {
       m.perAgent[d.agentId] = state;
-      if (d.reason != null) m.reason = d.reason;
+      if (superseded) {
+        // 새 메시지가 아직 쓰지 않은 이 단계를 취소했다(실패가 아니다, `relay.step` 은 오지 않는다).
+        final info = m.relaySteps[d.agentId] ??= TalkRelayStepInfo();
+        final last = info.seq;
+        if (!info.state.finished && (seq == null || last == null || seq > last)) {
+          info
+            ..state = TalkRelayState.superseded
+            ..seq = seq ?? last;
+        }
+      } else if (d.reason != null) {
+        m.reason = d.reason;
+      }
     }
     // 기록에서 온 전달 상태는 지금의 typing 과 상관없다.
     if (historical) return;
@@ -972,6 +1202,12 @@ class AiTalkController {
           ..deliveryQueued = state == AiDelivery.queued;
       }
       _deliveryWait(p, m, seq);
+      if (m != null && m.relay) _syncRelayHolds();
+    } else if (superseded) {
+      // 다른 보내기·이어 답하기를 기다리면 그 줄은 이어 간다.
+      final w = p.pendingReply;
+      if (m != null && w != null && !_locked) _endRelayWait(p, w, m, 'superseded');
+      _syncRelayHolds();
     } else {
       p
         ..awaitingOutput = false
@@ -1213,6 +1449,7 @@ class AiTalkController {
     }
     _items.clear();
     _openDelta.clear();
+    _orphanSteps.clear();
     _pageRequest = null;
     loadingOlder = false;
     hasOlder = s.more || _locked;
@@ -1244,7 +1481,9 @@ class AiTalkController {
       case TalkUserMessage():
         _onUser(p, e.seq, e.timestamp, older: true);
       case TalkDelivery():
-        _onDelivery(p, historical: true);
+        _onDelivery(p, historical: true, seq: e.seq);
+      case TalkRelayStep():
+        _onRelayStep(p, e.seq, e.timestamp, historical: true);
       case TalkLaneEvent():
         if (!_ours(p.groupId)) return;
         _noteLane(p.laneId, p.agentId);
@@ -1386,6 +1625,7 @@ class AiTalkController {
     ];
     _items.clear();
     _openDelta.clear();
+    _orphanSteps.clear();
     _contiguousFrom = null;
     _restoreFloor = null;
     _items.add(TalkGapItem(TalkGapKind.history)..at = _now());
@@ -1650,6 +1890,8 @@ class AiTalkController {
     }
     final String out;
     if (agentId == null) {
+      // 이미 따로 다시 보낸 에이전트가 있으면 전체 재시도는 그 에이전트에게 또 보낸다: 막는다.
+      if (m.retriedAgents.isNotEmpty) throw StateError('already resent to some agents');
       out = text;
     } else {
       if (m.retriedAgents.contains(agentId)) throw StateError('already resent');
@@ -1757,6 +1999,7 @@ class AiTalkController {
     _orchLock();
     _items.clear();
     _openDelta.clear();
+    _orphanSteps.clear();
     _contiguousFrom = null;
   }
 }

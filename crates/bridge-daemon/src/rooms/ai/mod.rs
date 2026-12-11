@@ -70,7 +70,7 @@ pub use actor::{
     AiDeps, AiRoomHandle, AiRoomRecord, AnswerRefused, CONSUMER_STALL, IDLE_WAKE, LaneSessions,
     MemLaneSessions, NOTICE_LOST, NOTICE_RESUME_FAILED, POLL, PersistError, ProfileSource,
     QUIET_AFTER, READY_TIMEOUT, RESUME_GRACE, RoomPersist, SECRET_MASK_FOR, SECRET_MASK_MIN,
-    SNAPSHOT_EVERY, StartProfile, WRITE_TIMEOUT,
+    SNAPSHOT_EVERY, StartProfile, WRITE_TIMEOUT, is_notice_id,
 };
 pub use launch::{
     CwdIdentity, EnvLookup, LaunchPlan, Launched, Launcher, PTY_CHANNEL, Prepared, PtyLauncher,
@@ -90,7 +90,7 @@ pub use output::{
 pub use queue::{InputItem, QUEUE_MAX_BYTES, QUEUE_MAX_ITEMS, TaskWrite};
 pub use types::{
     ActivityState, AiError, AiEvent, CreateFailed, DeliveryState, EndReason, FailCode, FailReason,
-    LeaseView, Phase, ScreenRow, Stage,
+    LeaseView, Phase, ReplyMark, ScreenRow, Stage,
 };
 
 use actor::{Cancel, Hub, RoomCore, Shared, StartJob, spawn_actor};

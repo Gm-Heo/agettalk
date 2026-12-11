@@ -6,7 +6,9 @@
 /// 와이어 가정(PROTOCOL §12 가 정하지 않은 부분, daemon 이 맞춰야 한다 — 보고서의 목록과 같다):
 /// - 단체방 `room.state`·`room.list.result` 항목: `{v, roomId, kind:"ai_group", name, emergency?,
 ///   historyUnavailable?}`.
-/// - 단체방 `message.user` 는 §11 형식에 `routing{targets, tokens}` 가 **반드시** 붙는다(구분자).
+/// - 단체방 `message.user` 는 §11 형식에 `routing{targets, tokens, relay?}` 가 **반드시** 붙는다(구분자).
+/// - 이어 답하기의 단계는 단체방 `relay.step` (§12.3, 영속, 본문 없음): roomId 는 단체방,
+///   `{v, roomId, groupMessageId, agentId, step, of, state, reason?, relayed?, by?, depth?}`.
 /// - 단체방 `message.delivery` 는 `{v, roomId:<group>, groupMessageId, agentId, state, reason?}`
 ///   (구분자: `groupMessageId`).
 /// - lane 이벤트는 §11 형식 그대로에 `groupId`(필수)·`agentId`(필수)·`project?`·`turn?{
@@ -52,6 +54,13 @@ abstract final class TalkLimits {
 
   /// `participant.state.excerpt` 200 B (§12.3).
   static const int maxExcerptBytes = 200;
+
+  /// `relay.step.step`·`of` 상한. 지금은 대상 수(≤ 8)지만, 끼워 넣는 단계(예약 `by`·`depth`)로
+  /// `of` 가 늘 수 있어 넉넉히 둔다.
+  static const int maxRelaySteps = 64;
+
+  /// `relay.step.relayed.earlier` 0..12 (설계 §6.1 backlog ≤ 12항목).
+  static const int maxRelayEarlier = 12;
 
   /// 프로젝트 목록 64 (설계 §1.4), 이름 128 B (Rust `MAX_PROJECT_NAME_BYTES`).
   static const int maxProjects = 64;
@@ -178,7 +187,23 @@ const Set<String> talkDeliveryReasons = {
   'root_changed',
   'invalid',
   'perm',
+  // 이어 답하기: 새 메시지가 와서 아직 차례가 오지 않은 전달을 취소함(설계 §6.1).
+  'superseded',
 };
+
+/// `relay.step.reason` (§12.3, `skipped` 일 때만). 여기 없는(새) 이유는 [talkRelayReasonOther] 로
+/// 받는다(화면은 일반 "건너뜀").
+const Set<String> talkRelayReasons = {
+  'no_reply',
+  'stalled',
+  'timeout',
+  'next',
+  'ended',
+  'failed',
+};
+
+/// 목록에 없는(새) 이어 답하기 건너뜀 이유.
+const String talkRelayReasonOther = 'other';
 
 /// 목록에 없는(새) 전달 실패 이유.
 const String talkDeliveryReasonOther = 'other';
@@ -524,6 +549,7 @@ class TalkUserMessage extends TalkPayload {
     required this.text,
     required this.targets,
     required this.tokens,
+    this.relay = false,
   });
 
   @override
@@ -536,11 +562,15 @@ class TalkUserMessage extends TalkPayload {
   final String? text;
   bool get redacted => text == null;
 
-  /// agentId, 서버가 정한 순서.
+  /// agentId, **전달 순서**(무지목·`@all` 은 Bridge 가 메시지마다 섞은 순서, `@a @b` 는 쓴 순서).
   final List<String> targets;
 
   /// 서버가 기록한 접두 토큰 문자열.
   final List<String> tokens;
+
+  /// 이어 답하기(`routing.relay:true`, 설계 §6.1): 대상이 한 번에 하나씩 [targets] 순서로 받는다.
+  /// 대상 둘 이상, 비밀도 `/`·`!` 명령도 아닐 때만.
+  final bool relay;
 
   static TalkUserMessage fromPayload(Map<String, Object?> p) {
     final r = _reader(p, 'message.user(group)', const {
@@ -571,10 +601,16 @@ class TalkUserMessage extends TalkPayload {
     final routing = _reader(r.object('routing'), 'message.user.routing', const {
       'targets',
       'tokens',
+      'relay',
     }, versioned: false);
     final targets = _idList(routing, 'targets', TalkLimits.maxTargets);
     if (targets.isEmpty) {
       throw const ProtocolException.invalid('message.user.routing.targets: empty');
+    }
+    // `relay` 는 있으면 `true` 뿐이며, 대상 둘 이상인 비밀 아닌 메시지에만 온다.
+    final relay = routing.has('relay');
+    if (relay && (!routing.boolean('relay') || targets.length < 2 || !hasText)) {
+      throw const ProtocolException.invalid('message.user.routing.relay');
     }
     final tokens = <String>[];
     for (final v in routing.list('tokens', maxLength: TalkLimits.maxTokens)) {
@@ -593,6 +629,7 @@ class TalkUserMessage extends TalkPayload {
       text: text,
       targets: targets,
       tokens: List.unmodifiable(tokens),
+      relay: relay,
     );
   }
 
@@ -652,6 +689,137 @@ class TalkDelivery extends TalkPayload {
     return talkDeliveryReasons.contains(v) ? v : talkDeliveryReasonOther;
   }
 }
+
+/// `relay.step.state` (§12.3).
+enum TalkRelayStepState {
+  /// 지금 그 에이전트에게 썼다(그 차례).
+  turn('turn'),
+
+  /// 그 턴이 끝났다.
+  done('done'),
+
+  /// 끝을 기다리지 않고 넘겼거나 쓰지 못했다([TalkRelayStep.reason]).
+  skipped('skipped');
+
+  const TalkRelayStepState(this.wire);
+  final String wire;
+  static final Map<String, TalkRelayStepState> byWire = {for (final v in values) v.wire: v};
+}
+
+/// `relay.step.relayed` (`turn` 일 때만): 그 에이전트가 함께 받은 것. **텍스트는 없다.**
+class TalkRelayed {
+  const TalkRelayed({required this.replies, required this.earlier, required this.cut});
+
+  /// 앞 에이전트 답 가운데 함께 받은 것(agentId, 순서대로).
+  final List<String> replies;
+
+  /// 함께 받은 지난 대화 항목 수(0..12).
+  final int earlier;
+
+  /// 길어서 자른 것이 있다.
+  final bool cut;
+
+  static TalkRelayed _from(StrictJsonReader r) {
+    final x = _reader(r.object('relayed'), 'relay.step.relayed', const {
+      'replies',
+      'earlier',
+      'cut',
+    }, versioned: false);
+    return TalkRelayed(
+      replies: _idList(x, 'replies', TalkLimits.maxRelaySteps),
+      earlier: x.integer('earlier', max: TalkLimits.maxRelayEarlier),
+      cut: x.boolean('cut'),
+    );
+  }
+}
+
+/// 단체방 `relay.step` (영속): 이어 답하기(설계 §6.1)의 한 단계. `routing.relay:true` 메시지에만.
+/// `superseded` 로 취소된 단계는 이것을 내지 않는다(`message.delivery` 만).
+class TalkRelayStep extends TalkPayload {
+  const TalkRelayStep({
+    required this.roomId,
+    required this.groupMessageId,
+    required this.agentId,
+    required this.step,
+    required this.of,
+    required this.state,
+    this.reason,
+    this.relayed,
+    this.by,
+    this.depth = 0,
+  });
+
+  @override
+  final String roomId;
+  final String groupMessageId;
+  final String agentId;
+
+  /// 1..[of]: 그 에이전트의 `routing.targets` 안 위치.
+  final int step;
+
+  /// 대상 수(끼워 넣는 단계가 생기면 늘 수 있다).
+  final int of;
+  final TalkRelayStepState state;
+
+  /// `skipped` 일 때만: [talkRelayReasons] 중 하나 또는 [talkRelayReasonOther].
+  final String? reason;
+
+  /// `turn` 일 때만.
+  final TalkRelayed? relayed;
+
+  /// 예약: 그 단계를 일으킨 에이전트(없으면 사용자 메시지).
+  final String? by;
+
+  /// 예약: 깊이(없으면 0).
+  final int depth;
+
+  static TalkRelayStep fromPayload(Map<String, Object?> p) {
+    final r = _reader(p, 'relay.step', const {
+      'roomId',
+      'groupMessageId',
+      'agentId',
+      'step',
+      'of',
+      'state',
+      'reason',
+      'relayed',
+      'by',
+      'depth',
+    });
+    final state = TalkRelayStepState.byWire[r.oneOf('state', TalkRelayStepState.byWire.keys.toSet())]!;
+    final of = r.integer('of', min: 1, max: TalkLimits.maxRelaySteps);
+    final step = r.integer('step', min: 1, max: of);
+    if (r.has('reason') != (state == TalkRelayStepState.skipped)) {
+      throw const ProtocolException.invalid('relay.step.reason: only and always when skipped');
+    }
+    if (r.has('relayed') && state != TalkRelayStepState.turn) {
+      throw const ProtocolException.invalid('relay.step.relayed: only with turn');
+    }
+    String? reason;
+    if (r.has('reason')) {
+      final v = r.matching('reason', _reasonPattern, 'a reason token');
+      reason = talkRelayReasons.contains(v) ? v : talkRelayReasonOther;
+    }
+    return TalkRelayStep(
+      roomId: r.protocolId('roomId'),
+      groupMessageId: r.protocolId('groupMessageId'),
+      agentId: r.protocolId('agentId'),
+      step: step,
+      of: of,
+      state: state,
+      reason: reason,
+      relayed: r.has('relayed') ? TalkRelayed._from(r) : null,
+      by: r.optionalProtocolId('by'),
+      depth: r.optionalInteger('depth', min: 1, max: TalkLimits.maxRelaySteps) ?? 0,
+    );
+  }
+
+  @override
+  String toString() => 'TalkRelayStep($agentId, $step/$of, ${state.wire})';
+}
+
+/// 단체방 전용 영속 type(§12.3): 기록·replay 의 한 줄.
+const Set<String> talkGroupPersistedTypes = {MessageTypes.relayStep};
 
 /// lane 이벤트의 순서 표시 (§12.3). "이 출력이 저 질문의 답"이라는 주장이 아니다.
 class TalkTurn {
@@ -859,6 +1027,7 @@ const Set<String> talkOnlyTypes = {
   MessageTypes.messageRouteError,
   MessageTypes.aiProjectsListResult,
   MessageTypes.agentIconResult,
+  MessageTypes.relayStep,
 };
 
 /// 단체방 이벤트 디코더. 단체방·lane 형식이 아니면 null(그러면 §10·§11 디코더가 본다).
@@ -885,6 +1054,7 @@ TalkPayload? _decodeGroupFrame(String type, Map<String, Object?> p) => switch (t
   MessageTypes.messageRouteError => TalkRouteErrorEvent.fromPayload(p),
   MessageTypes.aiProjectsListResult => TalkProjectList.fromPayload(p),
   MessageTypes.agentIconResult => TalkIconResult.fromPayload(p),
+  MessageTypes.relayStep => TalkRelayStep.fromPayload(p),
   MessageTypes.historyPageResult when TalkHistoryWire.isGroupPage(p) =>
     TalkHistoryPage.fromPayload(p),
   MessageTypes.roomState when p['kind'] == 'ai_group' => TalkGroupState.fromPayload(p),

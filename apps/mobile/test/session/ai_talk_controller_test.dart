@@ -1214,4 +1214,256 @@ void main() {
       expect(h.talk.pendingReplies, isEmpty);
     });
   });
+
+  // 이어 답하기(설계 §6.1, PROTOCOL §12.3 `relay.step`).
+  group('relay turn order', () {
+    Map<String, Object?> wire(int seq, String type, Map<String, Object?> payload) => {
+      'seq': seq,
+      'type': type,
+      'timestamp': '2026-12-07T00:00:00Z',
+      'payload': payload,
+    };
+
+    Future<(H, TalkMessage, String)> sentRelay() async {
+      final h = H();
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      await h.agents();
+      final mine = h.talk.sendMessage('hello both');
+      final crid = h.bridge.crid(h.bridge.last('message.send'));
+      return (h, mine, crid);
+    }
+
+    test('order from routing; dots only on turn; skip note; done', () async {
+      final (h, mine, crid) = await sentRelay();
+      final claude = h.talk.entry(agentClaude, null)!;
+      final codex = h.talk.entry(agentCodex, null)!;
+      // 순서를 알기 전: 대상마다 점.
+      expect(h.talk.pendingReplies, [claude, codex]);
+      expect(h.talk.relayWaitOf(claude), isNull);
+      expect(h.talk.relayWaitOf(codex), isNull);
+
+      await h.ev(
+        'message.user',
+        groupUser(
+          deviceId: fbDeviceId,
+          clientRequestId: crid,
+          text: 'hello both',
+          targets: const [agentCodex, agentClaude],
+          tokens: const [],
+          relay: true,
+        ),
+        seq: 10,
+      );
+      expect(mine.relay, isTrue);
+      expect(mine.targets, [agentCodex, agentClaude], reason: 'delivery order');
+      expect(h.talk.relayWaitOf(codex)!.current, isTrue);
+      final wait = h.talk.relayWaitOf(claude)!;
+      expect((wait.current, wait.step, wait.of), (false, 2, 2));
+      expect(claude.pendingReply!.held, isTrue, reason: 'no timeout before its turn');
+      expect(codex.pendingReply!.held, isFalse);
+
+      await h.ev('message.delivery', groupDelivery(agentId: agentCodex), seq: 11);
+      await h.ev('message.delivery', groupDelivery(state: 'queued'), seq: 12);
+      await h.ev(
+        'participant.state',
+        participant(state: 'running', reason: 'waiting_for', waitingFor: agentCodex),
+      );
+      await h.ev('relay.step', relayStep(agentId: agentCodex, relayed: {
+        'replies': <String>[],
+        'earlier': 0,
+        'cut': false,
+      }), seq: 13);
+      expect(mine.relayStateOf(agentCodex), TalkRelayState.turn);
+      expect(mine.relayCurrent, agentCodex);
+      expect(h.talk.relayHeld(claude), isTrue);
+
+      // "건너뛰기": 다음 줄(기다리는 Claude)에 participant.next.
+      expect(h.talk.relaySkipTarget(codex), same(claude));
+      expect(h.talk.relaySkipTarget(claude), isNull);
+      h.talk.skipTurn(codex);
+      expect(h.lastPayload('participant.next'), {'roomId': talkGroup, 'agentId': agentClaude});
+
+      await h.ev(
+        'relay.step',
+        relayStep(agentId: agentCodex, state: 'skipped', reason: 'no_reply'),
+        seq: 14,
+      );
+      expect(mine.relayStateOf(agentCodex), TalkRelayState.skipped);
+      expect(codex.pendingReply!.end, PendingReplyEnd.skipped);
+      expect(codex.pendingReply!.endReason, 'no_reply');
+      final note = h.talk.items.whereType<TalkMessage>().singleWhere((m) => m.code == 'relay.skipped');
+      expect((note.agentId, note.detail, note.relayNext, note.seq), (agentCodex, 'no_reply', agentClaude, 14));
+
+      await h.ev('participant.state', participant(state: 'running'));
+      await h.ev('relay.step', relayStep(step: 2, relayed: {
+        'replies': [agentCodex],
+        'earlier': 2,
+        'cut': true,
+      }), seq: 15);
+      expect(mine.relayCurrent, agentClaude);
+      expect(h.talk.relayWaitOf(claude)!.current, isTrue);
+      expect(claude.pendingReply!.held, isFalse);
+
+      await h.ev('message.output', laneOutput('o1', 'answer', turn: 'gm-1'), seq: 16);
+      expect(h.talk.pendingReplies, [codex], reason: 'only the ended wait is left');
+      final reply = h.agentBubbles().single;
+      final info = h.talk.relayStepOfReply(reply)!;
+      expect(info.relayed!.replies, [agentCodex]);
+      expect((info.relayed!.earlier, info.relayed!.cut), (2, true));
+
+      await h.ev('relay.step', relayStep(step: 2, state: 'done'), seq: 17);
+      expect(mine.relayStateOf(agentClaude), TalkRelayState.done);
+      expect(mine.relayCurrent, isNull);
+      expect(h.talk.relayStepOfReply(reply), isNotNull, reason: 'the chip stays after done');
+    });
+
+    test('superseded: a newer message cancels a step not yet written; it is no failure', () async {
+      final (h, mine, crid) = await sentRelay();
+      final codex = h.talk.entry(agentCodex, null)!;
+      await h.ev(
+        'message.user',
+        groupUser(
+          deviceId: fbDeviceId,
+          clientRequestId: crid,
+          text: 'hello both',
+          targets: const [agentClaude, agentCodex],
+          tokens: const [],
+          relay: true,
+        ),
+        seq: 10,
+      );
+      await h.ev('relay.step', relayStep(), seq: 11);
+      expect(h.talk.relayWaitOf(codex)!.current, isFalse);
+
+      await h.ev(
+        'message.delivery',
+        groupDelivery(agentId: agentCodex, state: 'failed', reason: 'superseded'),
+        seq: 12,
+      );
+      expect(mine.relayStateOf(agentCodex), TalkRelayState.superseded);
+      expect(mine.perAgent[agentCodex], AiDelivery.failed);
+      expect(mine.deliveries.containsKey(agentCodex), isFalse);
+      expect(mine.reason, isNull, reason: 'superseded is not a failure reason');
+      expect(codex.pendingReply!.end, PendingReplyEnd.skipped);
+      expect(codex.pendingReply!.endReason, 'superseded');
+      expect(mine.relayCurrent, agentClaude);
+      expect(
+        h.talk.items.whereType<TalkMessage>().where((m) => m.code == 'relay.skipped'),
+        isEmpty,
+        reason: 'no relay.step for superseded: no note',
+      );
+    });
+
+    test('a skipped step with an unknown reason, and the last step, note no handoff', () async {
+      final (h, mine, crid) = await sentRelay();
+      await h.ev(
+        'message.user',
+        groupUser(
+          deviceId: fbDeviceId,
+          clientRequestId: crid,
+          text: 'hello both',
+          targets: const [agentClaude, agentCodex],
+          tokens: const [],
+          relay: true,
+        ),
+        seq: 10,
+      );
+      await h.ev('relay.step', relayStep(step: 2, agentId: agentCodex), seq: 11);
+      await h.ev(
+        'relay.step',
+        relayStep(step: 2, agentId: agentCodex, state: 'skipped', reason: 'brand_new'),
+        seq: 12,
+      );
+      final note = h.talk.items.whereType<TalkMessage>().singleWhere((m) => m.code == 'relay.skipped');
+      expect(note.detail, talkRelayReasonOther);
+      expect(note.relayNext, isNull);
+      expect(mine.relaySteps[agentCodex]!.reason, talkRelayReasonOther);
+    });
+
+    test('history restore: steps that came before their message are kept and adopted', () async {
+      final h = H();
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      await h.agents();
+      h.talk.loadOlder();
+      await h.ev('history.page.result', {
+        'roomId': talkGroup,
+        'events': [
+          wire(12, 'relay.step', relayStep(agentId: agentCodex, step: 2, state: 'done')),
+          wire(11, 'message.output', laneOutput('o1', 'codex answer', agentId: agentCodex, laneId: laneCodex, turn: 'gm-1')),
+          wire(10, 'relay.step', relayStep(agentId: agentCodex, step: 2, relayed: {
+            'replies': [agentClaude],
+            'earlier': 0,
+            'cut': false,
+          })),
+          wire(9, 'relay.step', relayStep(state: 'skipped', reason: 'stalled')),
+        ],
+        'hasMore': true,
+      }, crid: h.bridge.crid(h.bridge.last('history.page')));
+      expect(
+        h.talk.items.whereType<TalkMessage>().where((m) => m.code == 'relay.skipped'),
+        isEmpty,
+        reason: 'the message is not here yet',
+      );
+
+      h.talk.loadOlder();
+      expect(h.lastPayload('history.page')['beforeSeq'], 9);
+      await h.ev('history.page.result', {
+        'roomId': talkGroup,
+        'events': [
+          wire(8, 'relay.step', relayStep()),
+          wire(7, 'message.user', groupUser(
+            deviceId: 'other-device',
+            text: 'hello both',
+            targets: const [agentClaude, agentCodex],
+            tokens: const [],
+            relay: true,
+          )),
+        ],
+        'hasMore': false,
+      }, crid: h.bridge.crid(h.bridge.last('history.page')));
+      final m = h.talk.items.whereType<TalkMessage>().firstWhere((m) => m.sender == TalkSender.user);
+      expect(m.relay, isTrue);
+      expect(m.relayStateOf(agentClaude), TalkRelayState.skipped, reason: 'older turn does not undo it');
+      expect(m.relaySteps[agentClaude]!.reason, 'stalled');
+      expect(m.relayStateOf(agentCodex), TalkRelayState.done);
+      expect(m.relayCurrent, isNull);
+      final note = h.talk.items.whereType<TalkMessage>().singleWhere((m) => m.code == 'relay.skipped');
+      expect((note.seq, note.relayNext), (9, agentCodex));
+      expect(h.talk.items.map((i) => i.seq), [7, 9, 11]);
+      expect(h.talk.relayStepOfReply(h.agentBubbles().single)!.relayed!.replies, [agentClaude]);
+      expect(h.talk.pendingReplies, isEmpty, reason: 'history never starts a wait');
+    });
+
+    test('dev fake: a relay goes one agent at a time with relay.step', () async {
+      final repo = RoomRepository(
+        bridgeId: devFakeBridgeId,
+        deviceId: devFakeDeviceId,
+        displayName: 'dev',
+        connector: DevFakeConnector(
+          latency: Duration.zero,
+          aiStore: DevFakeAiStore(),
+          talkStep: Duration.zero,
+        ),
+        approvalKeys: FakeApprovalKeyStore(),
+      );
+      addTearDown(repo.dispose);
+      await repo.connect();
+      await pumpEventQueue();
+      final t = repo.talks.room(devTalkGroupId)!;
+      final m = t.sendMessage('@codex @gemini @claude go');
+      await pumpEventQueue();
+      expect(m.relay, isTrue);
+      expect(m.targets, ['agent-codex', 'agent-gemini', 'agent-claude']);
+      expect(m.relayStateOf('agent-codex'), TalkRelayState.done);
+      expect(m.relayStateOf('agent-gemini'), TalkRelayState.skipped);
+      expect(m.relaySteps['agent-gemini']!.reason, 'no_reply');
+      expect(m.relayStateOf('agent-claude'), TalkRelayState.done);
+      expect(m.relaySteps['agent-claude']!.relayed!.replies, ['agent-codex']);
+      final note = t.items.whereType<TalkMessage>().singleWhere((x) => x.code == 'relay.skipped');
+      expect((note.agentId, note.relayNext), ('agent-gemini', 'agent-claude'));
+      expect(t.typingAgents, isEmpty);
+    });
+  });
 }

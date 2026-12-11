@@ -11,16 +11,23 @@ use super::order::{FolderOrder, Offer, Waiting};
 use super::state::{Activity, IDLE_QUIET, LaneTrack, NO_REPLY, Tick, hint};
 use super::*;
 
+/// A relay step or a single `@x` delivery: it never joins its lane's open turn.
 fn w(lane: &str, gmid: &str) -> Waiting<u32> {
-    Waiting {
-        lane: lane.into(),
-        group_message_id: gmid.into(),
-        item: 0,
-    }
+    Waiting::new(lane.into(), gmid.into(), 0, false)
+}
+
+/// A raw delivery (a CLI command, a secret): it joins its lane's open turn at once.
+fn wj(lane: &str, gmid: &str) -> Waiting<u32> {
+    Waiting::new(lane.into(), gmid.into(), 0, true)
 }
 
 fn goes(o: Offer<u32>) -> bool {
     matches!(o, Offer::Go(_))
+}
+
+/// It went to a lane that held its folder already (it does not own the folder).
+fn joined(o: Offer<u32>) -> bool {
+    matches!(o, Offer::Go(w) if w.joined)
 }
 
 fn waits(o: Offer<u32>) -> bool {
@@ -250,9 +257,10 @@ fn group_fail_all_is_complete() {
         | GroupFail::Invalid
         | GroupFail::RootChanged
         | GroupFail::Perm
-        | GroupFail::HistoryUnavailable => (),
+        | GroupFail::HistoryUnavailable
+        | GroupFail::Superseded => (),
     };
-    assert_eq!(GroupFail::ALL.len(), 11);
+    assert_eq!(GroupFail::ALL.len(), 12);
 }
 
 #[test]
@@ -285,8 +293,42 @@ fn one_folder_goes_one_lane_at_a_time_in_order() {
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].lane, "l2");
     assert_eq!(o.waiting_for("l3"), Some("l2"));
-    // The holder's own next message is not held behind the others.
-    assert!(goes(o.offer("D:/r", w("l2", "g2"), t)));
+    // The holder's own raw delivery (a CLI command) is not held behind the others: it joins
+    // the open turn and does not own the folder.
+    assert!(joined(o.offer("D:/r", wj("l2", "g2"), t)));
+    // Its own next relay step or `@x` message waits for its turn like the others (design
+    // §6.1): it answers the current one fully first.
+    assert!(waits(o.offer("D:/r", w("l2", "g3"), t)));
+    assert_eq!(o.waiting_for("l2"), Some("l2"));
+    let next = o.release("l2", t);
+    assert_eq!(next.len(), 1, "l3 waited first");
+    assert_eq!((next[0].lane.as_str(), next[0].joined), ("l3", false));
+    let next = o.release("l3", t);
+    assert_eq!(
+        (next[0].lane.as_str(), next[0].group_message_id.as_str()),
+        ("l2", "g3")
+    );
+}
+
+/// After a release, joining deliveries right behind the new holder's go with it (joined); a
+/// non-joining one of the same lane waits for that turn.
+#[test]
+fn a_release_hands_on_joining_deliveries_with_the_first() {
+    let mut o = FolderOrder::default();
+    let t = Instant::now();
+    assert!(goes(o.offer("f", w("l0", "g0"), t)));
+    assert!(waits(o.offer("f", w("l1", "g1"), t)));
+    assert!(waits(o.offer("f", wj("l1", "g2"), t)));
+    assert!(waits(o.offer("f", w("l1", "g3"), t)));
+    let next = o.release("l0", t);
+    let got: Vec<(&str, bool)> = next
+        .iter()
+        .map(|x| (x.group_message_id.as_str(), x.joined))
+        .collect();
+    assert_eq!(got, [("g1", false), ("g2", true)]);
+    assert_eq!(o.waiting_for("l1"), Some("l1"));
+    let next = o.release("l1", t);
+    assert_eq!(next[0].group_message_id, "g3");
 }
 
 /// SEC-TALK-09 across a lock (emergency, history): what waited is handed back to fail, but the
@@ -322,10 +364,14 @@ fn a_folder_goes_on_after_ten_minutes_or_on_next() {
     o.offer("f", w("l2", "g"), t);
     o.offer("f", w("l3", "g"), t);
     assert!(
-        o.expired(t + SAME_FOLDER_WAIT - Duration::from_secs(1))
+        o.expired(t + SAME_FOLDER_WAIT - Duration::from_secs(1), |_| false)
+            .1
             .is_empty()
     );
-    let next = o.expired(t + SAME_FOLDER_WAIT);
+    // A holder whose turn its own estimate times (it runs) is not let go by the folder.
+    assert!(o.expired(t + SAME_FOLDER_WAIT, |l| l == "l1").1.is_empty());
+    let (gone, next) = o.expired(t + SAME_FOLDER_WAIT, |_| false);
+    assert_eq!(gone, ["l1"]);
     assert_eq!(next[0].lane, "l2");
     // `participant.next` for l3: l2 lets go now.
     let next = o.next_for("l3", t + SAME_FOLDER_WAIT);
@@ -475,23 +521,232 @@ fn a_folder_takes_at_most_eight_waiting() {
     use super::order::MAX_WAITING_PER_FOLDER;
     let mut o = FolderOrder::default();
     let t = Instant::now();
-    assert!(!o.full("f", "l0"));
+    assert!(!o.full("f", "l0", false));
     assert!(goes(o.offer("f", w("l0", "g"), t)));
     for i in 0..MAX_WAITING_PER_FOLDER {
         let lane = format!("l{}", i + 1);
-        assert!(!o.full("f", &lane), "{i}");
+        assert!(!o.full("f", &lane, false), "{i}");
         assert!(waits(o.offer("f", w(&lane, "g"), t)));
     }
-    assert!(o.full("f", "lx"));
+    assert!(o.full("f", "lx", false));
     // `offer` itself refuses one more (whatever the caller checked): handed back, not kept.
     match o.offer("f", w("lx", "g-full"), t) {
         Offer::Full(back) => assert_eq!(back.group_message_id, "g-full"),
         other => panic!("{other:?}"),
     }
     assert_eq!(o.waiting_for("lx"), None);
-    // The holder itself goes at once, whatever waits.
-    assert!(!o.full("f", "l0"));
-    assert!(goes(o.offer("f", w("l0", "g2"), t)));
+    // The holder's own joining delivery goes at once, whatever waits; a non-joining one of it
+    // is refused like any other.
+    assert!(!o.full("f", "l0", true));
+    assert!(o.full("f", "l0", false));
+    assert!(joined(o.offer("f", wj("l0", "g2"), t)));
+    assert!(matches!(o.offer("f", w("l0", "g3"), t), Offer::Full(_)));
     // Another folder is not affected.
-    assert!(!o.full("g", "lx"));
+    assert!(!o.full("g", "lx", false));
+}
+
+// ------------------------------------------------------------------ relay (design §6.1)
+
+/// A lane with a tied log: the quiet does not settle it; its log's turn end does.
+#[test]
+fn a_bound_lane_settles_on_its_turn_end_not_on_the_quiet() {
+    let t = Instant::now();
+    let s = |n: u64| t + Duration::from_secs(n);
+    let mut l = LaneTrack::new(0);
+    l.bind(true);
+    l.written(t, 1, Some("hi".into()));
+    l.output(s(1));
+    l.quiet(s(2));
+    assert_eq!(l.tick(s(60), 2), Tick::Nothing, "quiet alone");
+    assert_eq!(l.activity, Activity::Running);
+    assert_eq!(l.turn_end(s(61), 3), Tick::Settled);
+    assert_eq!(l.activity, Activity::Settled);
+    // A late turn end of nothing open changes nothing.
+    assert_eq!(l.turn_end(s(62), 4), Tick::Nothing);
+    // Unbound again: the quiet estimate as before.
+    l.bind(false);
+    l.written(s(70), 5, None);
+    l.output(s(71));
+    l.quiet(s(72));
+    assert_eq!(l.tick(s(72) + IDLE_QUIET, 6), Tick::Settled);
+}
+
+/// Two writes the CLI answered in one turn: one turn end leaves one open; the quiet after it
+/// settles the lane ([`TURN_END_QUIET`]).
+#[test]
+fn two_writes_in_one_turn_settle_after_the_quiet() {
+    use super::state::TURN_END_QUIET;
+    let t = Instant::now();
+    let s = |n: u64| t + Duration::from_secs(n);
+    let mut l = LaneTrack::new(0);
+    l.bind(true);
+    l.written(t, 1, None);
+    l.written(s(1), 2, None);
+    l.output(s(2));
+    assert_eq!(l.turn_end(s(3), 3), Tick::Nothing);
+    l.quiet(s(4));
+    assert_eq!(
+        l.tick(s(4) + TURN_END_QUIET - Duration::from_millis(1), 4),
+        Tick::Nothing
+    );
+    assert_eq!(l.tick(s(4) + TURN_END_QUIET, 5), Tick::Settled);
+}
+
+/// No progress for [`STALL`]: the folder goes on once (the lane still shows `running`); the
+/// cap [`HARD_CAP`] after the write however busy it is.
+#[test]
+fn a_stalled_or_endless_turn_lets_its_folder_go() {
+    use super::state::{HARD_CAP, STALL};
+    let t = Instant::now();
+    // A lane without a tied log whose room never went quiet (a bound one settles after
+    // `BOUND_QUIET_FALLBACK` of no output instead).
+    let mut l = LaneTrack::new(0);
+    l.written(t, 1, None);
+    l.output(t + Duration::from_secs(5));
+    let at = t + Duration::from_secs(5) + STALL;
+    assert_eq!(l.tick(at - Duration::from_millis(1), 2), Tick::Nothing);
+    assert_eq!(l.tick(at, 3), Tick::Stalled);
+    assert_eq!(l.shown(false).0, "running");
+    assert_eq!(l.tick(at + STALL, 4), Tick::Nothing, "once");
+    // Busy all along: the cap.
+    let mut l = LaneTrack::new(0);
+    l.bind(true);
+    l.written(t, 1, None);
+    let mut now = t;
+    // Output every 30 s: never the bound lane's 60 s fallback quiet.
+    while now < t + HARD_CAP - Duration::from_secs(30) {
+        now += Duration::from_secs(30);
+        l.output(now);
+        assert_eq!(l.tick(now, 2), Tick::Nothing);
+    }
+    assert_eq!(l.tick(t + HARD_CAP, 3), Tick::Timeout);
+    // The next write starts them again.
+    l.written(t + HARD_CAP, 4, None);
+    assert_eq!(
+        l.tick(t + HARD_CAP + Duration::from_secs(1), 5),
+        Tick::Nothing
+    );
+}
+
+/// An open card pauses the stall, `no_reply` and quiet clocks: the time it was open does not
+/// count for them, and the quiet never settles the lane then. The cap still runs (a card
+/// nobody answers never holds the folder for good).
+#[test]
+fn an_open_card_pauses_the_stall_no_reply_and_quiet_clocks() {
+    use super::state::{HARD_CAP, STALL};
+    let t = Instant::now();
+    let m = |n: u64| t + Duration::from_secs(60 * n);
+    let mut l = LaneTrack::new(0);
+    l.written(t, 1, None);
+    l.output(t);
+    assert_eq!(l.tick(m(1), 2), Tick::Nothing);
+    l.pause(true);
+    for i in 2..20 {
+        assert_eq!(l.tick(m(i), 3), Tick::Nothing, "paused at {i} min");
+    }
+    l.pause(false);
+    // 18 minutes paused (from the tick at 1 to the one at 19): the stall comes at 10 + 18.
+    assert_eq!(STALL, Duration::from_secs(600));
+    assert_eq!(l.tick(m(28) - Duration::from_millis(1), 4), Tick::Nothing);
+    assert_eq!(l.tick(m(28), 5), Tick::Stalled);
+
+    // No output yet: `no_reply` waits too.
+    let mut l = LaneTrack::new(0);
+    l.written(t, 1, None);
+    assert_eq!(l.tick(m(1), 2), Tick::Nothing);
+    l.pause(true);
+    assert_eq!(l.tick(m(5), 3), Tick::Nothing);
+    l.pause(false);
+    // 4 minutes paused: `no_reply` at 2 + 4.
+    assert_eq!(l.tick(m(6) - Duration::from_millis(1), 4), Tick::Nothing);
+    assert_eq!(l.tick(m(6), 5), Tick::NoReply);
+
+    // The cap runs however long the card stays open.
+    let mut l = LaneTrack::new(0);
+    l.written(t, 1, None);
+    l.output(t);
+    l.pause(true);
+    for i in 1..30 {
+        assert_eq!(l.tick(m(i), 2), Tick::Nothing, "paused at {i} min");
+    }
+    assert_eq!(HARD_CAP, Duration::from_secs(30 * 60));
+    assert_eq!(l.tick(m(30), 3), Tick::Timeout);
+    assert!(!l.holds_turn(), "the folder's own backstop applies again");
+
+    // The quiet never settles a lane with a card open (the CLI waits for the owner); once
+    // the card closes a fresh quiet is needed.
+    let mut l = LaneTrack::new(0);
+    l.written(t, 1, None);
+    l.output(t);
+    l.pause(true);
+    assert_eq!(l.tick(m(1), 2), Tick::Nothing);
+    l.quiet(m(1));
+    for i in 2..10 {
+        assert_eq!(l.tick(m(i), 3), Tick::Nothing, "card open at {i} min");
+    }
+    l.pause(false);
+    // The quiet counts again from the last paused tick (9 min).
+    assert_eq!(l.tick(m(9) + IDLE_QUIET - Duration::from_millis(1), 4), Tick::Nothing);
+    assert_eq!(l.tick(m(9) + IDLE_QUIET, 5), Tick::Settled);
+}
+
+/// A lane with a tied log whose turn end never comes settles after output and a long quiet
+/// with no output of any kind; later turns count from zero again.
+#[test]
+fn a_bound_lane_without_a_turn_end_settles_after_a_long_quiet() {
+    use super::state::BOUND_QUIET_FALLBACK;
+    let t = Instant::now();
+    let s = |n: u64| t + Duration::from_secs(n);
+    let mut l = LaneTrack::new(0);
+    l.bind(true);
+    l.written(t, 1, None);
+    // Nothing came: `no_reply` is its business, not this fallback.
+    assert_eq!(l.tick(s(59), 2), Tick::Nothing);
+    l.output(s(1));
+    l.quiet(s(2));
+    assert_eq!(
+        l.tick(s(1) + BOUND_QUIET_FALLBACK - Duration::from_millis(1), 3),
+        Tick::Nothing
+    );
+    // A screen change (any output) keeps it running.
+    l.output(s(30));
+    assert_eq!(l.tick(s(1) + BOUND_QUIET_FALLBACK, 4), Tick::Nothing);
+    assert_eq!(l.tick(s(30) + BOUND_QUIET_FALLBACK, 5), Tick::Settled);
+    assert_eq!(l.activity, Activity::Settled);
+    // That turn's late turn end changes nothing; the next write is one open turn again.
+    assert_eq!(l.turn_end(s(100), 6), Tick::Nothing);
+    l.written(s(200), 7, None);
+    l.output(s(201));
+    assert_eq!(l.turn_end(s(202), 8), Tick::Settled);
+}
+
+/// `no_reply` lets the folder go too, once.
+#[test]
+fn no_reply_lets_the_folder_go_once() {
+    let t = Instant::now();
+    let mut l = LaneTrack::new(0);
+    l.written(t, 1, None);
+    assert_eq!(l.tick(t + NO_REPLY, 2), Tick::NoReply);
+    assert_eq!(l.tick(t + NO_REPLY * 10, 3), Tick::Nothing);
+    assert!(!l.holds_turn());
+}
+
+/// A newer message to the room: what waits there is handed back (superseded), the holder
+/// keeps its turn, other folders are not touched.
+#[test]
+fn a_newer_message_supersedes_what_waits() {
+    let mut o: FolderOrder<u32> = FolderOrder::default();
+    let t = Instant::now();
+    assert!(goes(o.offer("f", w("l1", "g1"), t)));
+    assert!(waits(o.offer("f", w("l2", "g1"), t)));
+    assert!(waits(o.offer("f", w("l3", "g1"), t)));
+    assert!(goes(o.offer("h", w("l9", "g0"), t)));
+    let gone = o.cancel_waiting("f", |x| x.group_message_id == "g1");
+    assert_eq!(gone.len(), 2);
+    assert!(o.holds("l1") && o.holds("l9"));
+    assert_eq!(o.waiting_for("l2"), None);
+    // The new message's first target waits behind the one answering now.
+    assert!(waits(o.offer("f", w("l2", "g2"), t)));
+    assert_eq!(o.release("l1", t)[0].group_message_id, "g2");
+    assert!(o.cancel_waiting("none", |_| true).is_empty());
 }

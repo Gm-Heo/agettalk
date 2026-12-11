@@ -25,7 +25,7 @@ use bridge_protocol::messages::{MessageKey, MessageSend};
 use bridge_protocol::{GroupFrame, ServerEvent};
 use bridge_rooms::RoomError;
 use bridge_rooms::acl::RoomPermission;
-use bridge_rooms::talk::{ParticipantView, parse_routing, resolve_routing};
+use bridge_rooms::talk::{ParticipantView, RouteToken, parse_routing, resolve_routing};
 use bridge_rooms::wire;
 use bridge_security::registry::{DeviceRecord, perm};
 use bridge_storage::ai_group::{AiSettings, MAX_ICON_BYTES, MAX_PARTICIPANTS, ParticipantRecord};
@@ -37,15 +37,18 @@ use tokio::sync::mpsc;
 
 use super::seq::{self, AiStream, SeqIn};
 use super::{AiLive, ai_event, rfc3339_ms};
-use crate::rooms::ai::{AiError, AiEvent, AiRoomRecord, LaneLaunch, Phase, StartRefused};
+use crate::rooms::ai::{
+    AiError, AiEvent, AiRoomRecord, LaneLaunch, Phase, ReplyMark, StartRefused, is_notice_id,
+};
 use crate::rooms::live::{Live, change_code, error, new_id};
 use crate::rooms::talk::order::{FolderOrder, Offer, Waiting};
+use crate::rooms::talk::relay::{self, Transcript};
 use crate::rooms::talk::state::{LaneTrack, Tick, hint};
 use crate::rooms::talk::{
-    AgentIcon, AgentMeta, AgentRef, FOLDER_MISSING, GroupCreate, GroupFail, GroupInvite,
-    IconLimit, MAX_EXCERPT_BYTES, MAX_RUNNING_LANES, ParticipantLane, ParticipantLimited,
-    ProjectsList, StoreFail, TalkStore, excerpt, manual_limited, parse_until, project_of,
-    project_ok, route_kind, until_ok,
+    AgentIcon, AgentMeta, AgentRef, FOLDER_MISSING, GroupCreate, GroupFail, GroupInvite, IconLimit,
+    MAX_EXCERPT_BYTES, MAX_RUNNING_LANES, ParticipantLane, ParticipantLimited, ProjectsList,
+    StoreFail, TalkStore, excerpt, manual_limited, parse_until, project_of, project_ok, route_kind,
+    until_ok,
 };
 use crate::rooms::{ChangeDone, ChangeError, ChangeOutcome, ChangeRequest};
 
@@ -84,8 +87,25 @@ fn echo_tail(s: &str) -> String {
     s[start..].to_owned()
 }
 
-/// A delivery to one lane, kept until it is written to the lane's queue. A secret's text is
-/// overwritten when dropped (best effort, as `message.send`'s).
+/// How a delivery's text is made when it is written ([`AiLive::relay_text`], design §6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// The owner's text as it is: a secret message, a CLI command (`/…`, `!…`).
+    Raw,
+    /// The only target: with what it has not seen of the room, if anything.
+    Single,
+    /// Step `step` (1-based) of a relay of `of` targets known when it was queued: with the
+    /// earlier ones' replies too. A chain is the folder's queue of these steps
+    /// ([`FolderOrder`]), not a fixed list: a later step may be put in (an agent asking another
+    /// one, planned; `depth` then counts how far from the owner's message it is, 0 = the
+    /// owner's targets, and `Delivery::by` names the agent that asked), and its replies join
+    /// the chain since the chain is read by group message id ([`relay::Transcript::snapshot`]).
+    Relay { step: usize, of: usize, depth: u8 },
+}
+
+/// A delivery to one lane, kept until it is written to the lane's queue. Its text is the
+/// owner's (routing tokens removed); what the lane gets is made from it at the write
+/// ([`Mode`]). A secret's text is overwritten when dropped (best effort, as `message.send`'s).
 pub(crate) struct Delivery {
     device: String,
     /// The chat room the message was sent to.
@@ -93,6 +113,10 @@ pub(crate) struct Delivery {
     agent_id: String,
     text: String,
     secret: bool,
+    mode: Mode,
+    /// Who caused this step: `None` = the owner's message (every step today); an agent id for
+    /// a step an agent asks for (planned, [`Mode::Relay`]).
+    by: Option<String>,
 }
 
 impl Drop for Delivery {
@@ -140,7 +164,12 @@ struct Fanout {
     group_id: String,
     text: String,
     secret: bool,
+    /// The body is a CLI command (`/…`, `!…`): written as it is, never recorded.
+    command: bool,
+    /// In delivery order (an un-addressed message or `@all`: shuffled; else token order).
     targets: Vec<Target>,
+    /// The room's lane folders: what still waits there for an older message is superseded.
+    cwds: Vec<String>,
     /// When `message.send` made it ([`FANOUT_TTL`]).
     at: Instant,
     /// The emergency lock or a history lock came before the commit: the text is gone, and
@@ -181,6 +210,113 @@ struct GroupSt {
     /// Lane approval cards not answered yet: request id → (lane, decorated payload). The phone
     /// does not take them from the group's history; they are sent again after a sync.
     cards: BTreeMap<String, (String, Value)>,
+    /// Chat room → its recent conversation for the relay (design §6.1; memory only, wiped by
+    /// the emergency lock, a history lock or clear, and the room's deletion).
+    transcripts: HashMap<String, Transcript>,
+    /// Lane → the relay step it answers now (`relay.step{turn}` went out).
+    on_turn: HashMap<String, OnTurn>,
+    /// Lane → the class of what was last written to it (its `message.delivery{sent}`, in order
+    /// with its output): output after it is that input's answer. Set to [`Record::Skip`] by a
+    /// write that is not a group delivery, and by the emergency lock or a history lock.
+    sent_class: HashMap<String, Record>,
+}
+
+impl GroupSt {
+    /// The room's transcript (an empty one that knows nothing older if there is none: after a
+    /// restart or a wipe).
+    fn transcript(&mut self, group: &str) -> &mut Transcript {
+        self.transcripts
+            .entry(group.to_owned())
+            .or_insert_with(|| Transcript::new(false, 0))
+    }
+
+    /// The relay step `lane` answers ends (`done`, or `skipped` with a reason): its
+    /// `relay.step` to send. A skipped one's reply so far is relayed as partial.
+    fn finish_turn(&mut self, lane: &str, reason: Option<&'static str>) -> Option<StepOut> {
+        let t = self.on_turn.remove(lane)?;
+        if reason.is_some()
+            && let Some(r) = self.transcripts.get_mut(&t.group_id)
+        {
+            r.mark_partial(&t.agent_id, &t.gmid);
+        }
+        Some(StepOut {
+            group_id: t.group_id,
+            gmid: t.gmid,
+            agent_id: t.agent_id,
+            step: t.step,
+            of: t.of,
+            by: t.by,
+            depth: t.depth,
+            state: if reason.is_some() { "skipped" } else { "done" },
+            reason,
+            relayed: None,
+        })
+    }
+}
+
+/// A text made for a lane ([`AiLive::relay_text`]) and what the agent saw with it.
+struct Made {
+    built: relay::Built,
+    /// The transcript's newest entry when it was made (the agent's cursor once written).
+    upto_n: u64,
+    /// The history's sequence number then.
+    seq: u64,
+    /// The transcript it was made from ([`relay::Transcript::epoch`]): the cursor is set on
+    /// that one only, never on one made after a wipe in between.
+    epoch: u64,
+}
+
+/// See `GroupSt::on_turn`.
+struct OnTurn {
+    group_id: String,
+    gmid: String,
+    agent_id: String,
+    step: usize,
+    of: usize,
+    by: Option<String>,
+    depth: u8,
+    /// The lane message that carried it (a failure of that one ends the step).
+    lane_message: String,
+}
+
+/// One `relay.step` to send (PROTOCOL §12.3): ids and counts only, never text.
+struct StepOut {
+    group_id: String,
+    gmid: String,
+    agent_id: String,
+    step: usize,
+    of: usize,
+    /// `by`/`depth` of the step ([`Mode::Relay`]); sent only when not the owner's / not 0.
+    by: Option<String>,
+    depth: u8,
+    /// `turn`, `done`, `skipped`.
+    state: &'static str,
+    /// Why a step was skipped: `no_reply`, `stalled`, `timeout`, `next`, `ended`, `failed`.
+    reason: Option<&'static str>,
+    /// `{replies, earlier, cut}` of a `turn`.
+    relayed: Option<Value>,
+}
+
+/// What a turn's replies are recorded as in the transcript, and whether `get_messages` may
+/// return them (only [`Record::Text`]; SEC-TALK-16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Record {
+    Text,
+    /// A secret message's turn: placeholders only; never readable through `get_messages`.
+    Masked,
+    /// A CLI command's turn (`/…`, `!…`), or a turn not known: nothing.
+    Skip,
+}
+
+impl Record {
+    /// The stricter of two classes (`Skip` over `Masked` over `Text`).
+    fn stricter(self, other: Record) -> Record {
+        match (self, other) {
+            (Record::Skip, _) | (_, Record::Skip) => Record::Skip,
+            (Record::Masked, _) | (_, Record::Masked) => Record::Masked,
+            _ => Record::Text,
+        }
+    }
 }
 
 /// See `GroupSt::lane_msgs`.
@@ -190,6 +326,11 @@ struct LaneMsg {
     /// the lane's estimate or dropped); never a secret's.
     echo: Option<String>,
     secret: bool,
+    /// The class of its turn (`GroupSt::sent_class` once it is written).
+    record: Record,
+    /// It joined its lane's open turn ([`Waiting::joined`]): its failure does not let the
+    /// folder go.
+    joined: bool,
 }
 
 /// See `GroupSt::turn_origins`. The text is kept whole (it is the schedule card's
@@ -197,9 +338,12 @@ struct LaneMsg {
 /// and a history lock drop it.
 struct TurnOrigin {
     group_message_id: String,
-    /// The text written to the lane (routing tokens removed); `None` for a secret message.
+    /// The owner's text (routing tokens removed; never the relay's frame or context); `None`
+    /// for a secret message.
     text: Option<String>,
     generation: u32,
+    /// How the lane's replies in this turn are recorded for the relay.
+    record: Record,
 }
 
 /// At most this many open lane cards are kept for the re-send (oldest request ids go first).
@@ -283,8 +427,35 @@ fn now_ms() -> u64 {
 
 /// `participant.state.since`: never null (the phone refuses `since:null`). `rfc3339_ms` fails
 /// only past year 9999; then the Unix epoch stands in.
+/// `map[key]` back to `prev` (removed when there was none).
+fn put_back<V>(map: &mut HashMap<String, V>, key: &str, prev: Option<V>) {
+    match prev {
+        Some(v) => {
+            map.insert(key.to_owned(), v);
+        }
+        None => {
+            map.remove(key);
+        }
+    }
+}
+
 fn since_text(ms: u64) -> String {
     rfc3339_ms(ms).unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned())
+}
+
+/// An un-addressed message's targets in a random order (Fisher–Yates over the OS's random
+/// source; should it fail, the order is fixed but still a permutation).
+fn shuffle_targets<T>(v: &mut [T]) {
+    relay::shuffle(v, || {
+        bridge_security::rng::random_bytes::<4>().map_or(0, u32::from_le_bytes)
+    });
+}
+
+/// A fresh nonce for one relayed text ([`relay::nonce_of`]); `None`: no random source.
+fn relay_nonce() -> Option<String> {
+    bridge_security::rng::random_bytes::<5>()
+        .ok()
+        .map(relay::nonce_of)
 }
 
 /// The monotonic now that follows tokio's clock (paused in tests).
@@ -375,6 +546,8 @@ impl AiLive {
                 group_id: group.to_owned(),
                 text: "lost".to_owned(),
                 secret: false,
+                command: false,
+                cwds: Vec::new(),
                 targets: agents
                     .iter()
                     .map(|a| Target {
@@ -394,6 +567,31 @@ impl AiLive {
     #[cfg(test)]
     pub(crate) fn group_holds_folder_for_test(&self, lane: &str) -> bool {
         self.group.st().order.holds(lane)
+    }
+
+    /// **Tests only**: `lane`'s estimate as if `d` passed with nothing new (the relay's timers).
+    #[cfg(test)]
+    pub(crate) fn group_age_lane_for_test(&self, lane: &str, d: Duration) {
+        if let Some(t) = self.group.st().tracks.get_mut(lane) {
+            t.age(d);
+        }
+    }
+
+    /// **Tests only**: `ev` as if its room's pump had shown it (a reply source's mark, which
+    /// the fake lanes do not make).
+    #[cfg(test)]
+    pub(crate) fn group_observe_for_test(&self, live: &Arc<Live>, ev: &AiEvent) {
+        self.group_observe(live, ev);
+    }
+
+    /// **Tests only**: entries in the chat room `group`'s relay transcript.
+    #[cfg(test)]
+    pub(crate) fn group_transcript_len_for_test(&self, group: &str) -> usize {
+        self.group
+            .st()
+            .transcripts
+            .get(group)
+            .map_or(0, Transcript::len)
     }
 
     pub(super) fn group_wired(&self) -> bool {
@@ -769,7 +967,9 @@ impl AiLive {
                     }
                     // Same-folder order (SEC-TALK-09): `reason:"waiting_for"` + `waitingFor`.
                     // Only with the holder's agent (`waitingFor` is required with the reason).
+                    // A lane whose next message waits for its own turn shows that turn.
                     if let Some(holder) = st.order.waiting_for(&l.id)
+                        && holder != l.id
                         && let Some(h) = v.lanes.iter().find(|x| x.id == holder)
                     {
                         p["reason"] = json!("waiting_for");
@@ -1041,10 +1241,12 @@ impl AiLive {
     }
 
     /// Every event of every room passes here (from its pump, in order) before it is handed on:
-    /// a lane's activity estimate.
-    pub(super) fn group_observe(&self, live: &Arc<Live>, ev: &AiEvent) {
+    /// a lane's activity estimate. For a lane's `message.output`: whether the room's agents
+    /// may read it (`get_messages`, stored beside it: [`seq`]'s `Item::relay`); `None` for
+    /// anything else.
+    pub(super) fn group_observe(&self, live: &Arc<Live>, ev: &AiEvent) -> Option<bool> {
         if !self.group_wired() {
-            return;
+            return None;
         }
         // Lanes that run a task tell the orchestrator first (nothing without one).
         self.orch_observe(ev);
@@ -1055,10 +1257,11 @@ impl AiLive {
             | AiEvent::MessageOutput { room_id, .. }
             | AiEvent::ScreenSnapshot { room_id, .. }
             | AiEvent::RoomActivity { room_id, .. }
+            | AiEvent::ReplyMark { room_id, .. }
             | AiEvent::SessionEnded { room_id, .. } => room_id.clone(),
-            _ => return,
+            _ => return None,
         };
-        let Some((group, agent, kind)) = live.rooms.lock().and_then(|g| {
+        let (group, agent, kind) = live.rooms.lock().and_then(|g| {
             let e = g.ai_rooms.get(&room)?;
             let group = e.record.group_id.clone()?;
             let kind = g
@@ -1068,13 +1271,18 @@ impl AiLive {
                 .map(|v| v.agent().adapter_kind.clone())
                 .unwrap_or_default();
             Some((group, e.record.profile_id.clone(), kind))
-        }) else {
-            return;
-        };
+        })?;
+        let mut readable = None;
         let now = mono();
         let mut emit = false;
         let mut ended = false;
         let mut released = Vec::new();
+        let mut steps = Vec::new();
+        // A reply's place in the history (a floor: its own sequence number is later).
+        let seq_now = match ev {
+            AiEvent::MessageOutput { .. } => self.log.progress().map_or(0, |p| p.seq),
+            _ => 0,
+        };
         {
             let mut st = self.group.st();
             match ev {
@@ -1100,8 +1308,12 @@ impl AiLive {
                         let msg = st
                             .lane_msgs
                             .get_mut(message_id)
-                            .map(|m| (m.echo.take(), m.secret));
-                        if let Some((echo, secret)) = msg {
+                            .map(|m| (m.echo.take(), m.secret, m.record));
+                        // What comes out after this write answers it: its class from now on
+                        // (a write that is not a group delivery: nothing of it is readable).
+                        let class = msg.as_ref().map_or(Record::Skip, |m| m.2);
+                        st.sent_class.insert(room.clone(), class);
+                        if let Some((echo, secret, _)) = msg {
                             let t = st
                                 .tracks
                                 .entry(room.clone())
@@ -1114,25 +1326,85 @@ impl AiLive {
                             emit = true;
                         }
                     }
-                    // Not written: nothing will come of it; its folder goes on.
+                    // Not written: nothing will come of it; its folder goes on (unless it only
+                    // joined the lane's open turn: that turn still holds the folder).
                     crate::rooms::ai::DeliveryState::Failed(_) => {
-                        let known = match st.lane_msgs.get_mut(message_id) {
+                        let owned = match st.lane_msgs.get_mut(message_id) {
                             Some(m) => {
                                 m.echo = None;
-                                true
+                                Some(!m.joined)
                             }
-                            None => false,
+                            None => None,
                         };
-                        if known {
-                            released = st.order.release(&room, now);
+                        if let Some(owned) = owned {
+                            if owned {
+                                released = st.order.release(&room, now);
+                            }
+                            // The relay step it carried ends.
+                            if st
+                                .on_turn
+                                .get(&room)
+                                .is_some_and(|t| t.lane_message == *message_id)
+                            {
+                                steps.extend(st.finish_turn(&room, Some("failed")));
+                            }
                         }
                     }
                     _ => {}
                 },
-                AiEvent::MessageOutput { text, .. } => {
+                AiEvent::MessageOutput {
+                    message_id,
+                    text,
+                    masked,
+                    screen,
+                    ..
+                } => {
                     if let Some(t) = st.tracks.get_mut(&room) {
                         t.output(now);
                         emit |= t.block(hint(&kind), text, now);
+                    }
+                    // The relay's transcript (design §6.1): a reply in the lane's turn, never a
+                    // screen block or the Bridge's own notice; masked after a secret, nothing
+                    // for a CLI command's turn. The class is the stricter of the turn handed
+                    // over last and the input written last (output in between may still be
+                    // the earlier input's answer); a lane with neither: nothing.
+                    let turn = st
+                        .turn_origins
+                        .get(&room)
+                        .map(|o| (o.group_message_id.clone(), o.record));
+                    let written = st.sent_class.get(&room).copied().unwrap_or(Record::Skip);
+                    let record = match (&turn, *screen || is_notice_id(message_id)) {
+                        (Some((_, r)), false) => r.stricter(written),
+                        _ => Record::Skip,
+                    };
+                    // `get_messages` reads only an ordinary turn's replies (SEC-TALK-16).
+                    readable = Some(record == Record::Text);
+                    if let Some((gmid, _)) = turn
+                        && record != Record::Skip
+                    {
+                        let hidden = *masked || record == Record::Masked;
+                        let body = (!hidden).then_some(text.as_str());
+                        if hidden || !text.trim().is_empty() {
+                            st.transcript(&group).reply(&agent, &gmid, body, seq_now);
+                        }
+                    }
+                }
+                AiEvent::ReplyMark { mark, .. } => {
+                    let t = st
+                        .tracks
+                        .entry(room.clone())
+                        .or_insert_with(|| LaneTrack::new(now_ms()));
+                    match mark {
+                        ReplyMark::Bound => t.bind(true),
+                        ReplyMark::Unbound => t.bind(false),
+                        // Its log says the answer is complete: the next one goes.
+                        ReplyMark::TurnEnd => {
+                            if t.turn_end(now, now_ms()) == Tick::Settled {
+                                emit = true;
+                                released = st.order.release(&room, now);
+                                steps.extend(st.finish_turn(&room, None));
+                            }
+                        }
                     }
                 }
                 AiEvent::MessageDelta { .. } | AiEvent::ScreenSnapshot { .. } => {
@@ -1151,6 +1423,9 @@ impl AiLive {
                 _ => {}
             }
         }
+        for s in steps {
+            self.emit_step(live, s);
+        }
         if ended {
             self.lane_ended(live, &room);
         }
@@ -1160,30 +1435,96 @@ impl AiLive {
         if emit {
             self.emit_agent(live, &group, &agent);
         }
+        readable
     }
 
     /// A lane stopped: its estimate goes, what waited for its folder behind it goes on, what
     /// waited to reach it fails (`not_running`).
     fn lane_ended(&self, live: &Arc<Live>, lane: &str) {
-        let (failed, next) = {
+        let (failed, next, step) = {
             let mut st = self.group.st();
             st.tracks.remove(lane);
             st.turn_origins.remove(lane);
+            st.sent_class.remove(lane);
             st.cards.retain(|_, (l, _)| l != lane);
-            st.order.drop_lane(lane, mono())
+            let step = st.finish_turn(lane, Some("ended"));
+            let (failed, next) = st.order.drop_lane(lane, mono());
+            (failed, next, step)
         };
+        if let Some(s) = step {
+            self.emit_step(live, s);
+        }
         for w in failed {
-            self.fail_delivery(
-                live,
-                &w.item.group_id,
-                &w.group_message_id,
-                &w.item.agent_id,
-                GroupFail::NotRunning,
-            );
+            self.fail_waiting(live, &w, GroupFail::NotRunning, "ended");
         }
         for w in next {
             self.deliver(live, w);
         }
+    }
+
+    /// A delivery that will not be written: its `message.delivery{failed, reason}`, and a
+    /// relay step's `relay.step{skipped, reason: step_reason}` (none for `superseded`: the
+    /// delivery says it).
+    fn fail_waiting(
+        &self,
+        live: &Arc<Live>,
+        w: &Waiting<Delivery>,
+        reason: GroupFail,
+        step_reason: &'static str,
+    ) {
+        self.fail_delivery(
+            live,
+            &w.item.group_id,
+            &w.group_message_id,
+            &w.item.agent_id,
+            reason,
+        );
+        if let Mode::Relay { step, of, depth } = w.item.mode
+            && reason != GroupFail::Superseded
+        {
+            self.emit_step(
+                live,
+                StepOut {
+                    group_id: w.item.group_id.clone(),
+                    gmid: w.group_message_id.clone(),
+                    agent_id: w.item.agent_id.clone(),
+                    step,
+                    of,
+                    by: w.item.by.clone(),
+                    depth,
+                    state: "skipped",
+                    reason: Some(step_reason),
+                    relayed: None,
+                },
+            );
+        }
+    }
+
+    /// `relay.step` (PROTOCOL §12.3), stored under its chat room like `message.delivery`
+    /// (nothing when the room is gone). Ids and counts only, never text.
+    fn emit_step(&self, live: &Arc<Live>, s: StepOut) {
+        let mut p = json!({
+            "v": wire::EVENT_VERSION,
+            "roomId": s.group_id,
+            "groupMessageId": s.gmid,
+            "agentId": s.agent_id,
+            "step": s.step,
+            "of": s.of,
+            "state": s.state,
+        });
+        if let Some(r) = s.reason {
+            p["reason"] = json!(r);
+        }
+        if let Some(b) = s.by {
+            p["by"] = json!(b);
+        }
+        if s.depth > 0 {
+            p["depth"] = json!(s.depth);
+        }
+        if let Some(r) = s.relayed {
+            p["relayed"] = r;
+        }
+        self.group_event(live, &s.group_id, "relay.step", p);
     }
 
     /// The emergency lock ([`Self::group_tick`]) or a lock of the group's history
@@ -1199,8 +1540,14 @@ impl AiLive {
             for m in st.lane_msgs.values_mut() {
                 m.echo = None;
             }
+            // Nothing more of the turns under way is recorded for the relay (or readable
+            // through `get_messages`): what they still print came before the wipe's cut.
             for o in st.turn_origins.values_mut() {
                 o.text = None;
+                o.record = Record::Skip;
+            }
+            for c in st.sent_class.values_mut() {
+                *c = Record::Skip;
             }
             for t in st.tracks.values_mut() {
                 t.forget_echo();
@@ -1211,11 +1558,39 @@ impl AiLive {
                     f.void = Some(reason);
                 }
             }
+            // The relay's transcripts go (SEC-TALK-16); each room starts again knowing nothing
+            // older (an agent is told there may be messages it has not seen).
+            st.transcripts.clear();
             st.order.clear_waiting()
         };
         for w in waiting {
-            self.fail_delivery(live, &w.item.group_id, &w.group_message_id, &w.item.agent_id, reason);
+            self.fail_waiting(live, &w, reason, "failed");
         }
+    }
+
+    /// The relay transcript of the chat room `group` goes (its history was cleared, or a lane's
+    /// of it; the room was deleted).
+    pub(super) fn relay_forget(&self, group: &str) {
+        self.group.st().transcripts.remove(group);
+    }
+
+    /// `room` (a lane or a chat room) had its history cleared: its chat room's transcript goes.
+    pub(super) fn relay_history_cleared(&self, live: &Live, room: &str) {
+        let group = live.rooms.lock().and_then(|g| {
+            g.ai_group(room)
+                .map(|e| e.record.room_id.clone())
+                .or_else(|| g.group_of_lane(room).map(|e| e.record.room_id.clone()))
+        });
+        if let Some(g) = group {
+            self.relay_forget(&g);
+        }
+    }
+
+    /// An agent's post to the chat room `group` (`message.agent`, MCP `send_message`): in the
+    /// relay's transcript (the text was checked for live secrets before it was posted).
+    pub(super) fn relay_post(&self, group: &str, agent: &str, text: &str) {
+        let seq = self.log.progress().map_or(0, |p| p.seq);
+        self.group.st().transcript(group).post(agent, text, seq);
     }
 
     /// The history of the chat room `_room` stopped recording (`seq::lock_room`): see
@@ -1264,27 +1639,48 @@ impl AiLive {
             self.group_scrub(live, GroupFail::EmergencyLocked);
         }
         self.sweep_fanouts(live, now);
-        let (changed, released) = {
-            let mut st = self.group.st();
+        let (changed, released, steps) = {
+            let mut guard = self.group.st();
+            let st: &mut GroupSt = &mut guard;
             let mut changed = Vec::new();
-            let mut settled = Vec::new();
+            // Lanes whose turn ends now, with the relay step's reason (`None`: done).
+            let mut ends: Vec<(String, Option<&'static str>)> = Vec::new();
+            // A lane with an open card waits for its owner: its stall and `no_reply` clocks
+            // pause (the quiet still settles it; the hard cap still runs).
+            let carded: std::collections::HashSet<&str> =
+                st.cards.values().map(|(l, _)| l.as_str()).collect();
             for (lane, t) in st.tracks.iter_mut() {
-                match t.tick(now, now_ms()) {
-                    Tick::Nothing => {}
-                    Tick::Settled => {
-                        settled.push(lane.clone());
-                        changed.push(lane.clone());
-                    }
-                    Tick::NoReply => changed.push(lane.clone()),
-                }
+                t.pause(carded.contains(lane.as_str()));
+                let end = match t.tick(now, now_ms()) {
+                    Tick::Nothing => continue,
+                    Tick::Settled => None,
+                    Tick::NoReply => Some("no_reply"),
+                    Tick::Stalled => Some("stalled"),
+                    Tick::Timeout => Some("timeout"),
+                };
+                changed.push(lane.clone());
+                ends.push((lane.clone(), end));
             }
             let mut released = Vec::new();
-            for l in settled {
+            let mut steps = Vec::new();
+            for (l, end) in ends {
                 released.extend(st.order.release(&l, now));
+                steps.extend(st.finish_turn(&l, end));
             }
-            released.extend(st.order.expired(now));
-            (changed, released)
+            // The folder's own backstop, for a holder whose turn its estimate does not time.
+            let tracks = &st.tracks;
+            let (gone, next) = st
+                .order
+                .expired(now, |l| tracks.get(l).is_some_and(LaneTrack::holds_turn));
+            released.extend(next);
+            for l in gone {
+                steps.extend(st.finish_turn(&l, Some("timeout")));
+            }
+            (changed, released, steps)
         };
+        for s in steps {
+            self.emit_step(live, s);
+        }
         for w in released {
             let lane = w.lane.clone();
             self.deliver(live, w);
@@ -1324,13 +1720,7 @@ impl AiLive {
         );
         let waiting = self.group.st().order.clear();
         for w in waiting {
-            self.fail_delivery(
-                live,
-                &w.item.group_id,
-                &w.group_message_id,
-                &w.item.agent_id,
-                GroupFail::RootChanged,
-            );
+            self.fail_waiting(live, &w, GroupFail::RootChanged, "failed");
         }
         let (ai, live) = (self.clone(), live.clone());
         self.runtime.spawn(async move {
@@ -1388,10 +1778,11 @@ impl AiLive {
             }
         }
         self.reconcile(live);
-        self.group
-            .st()
-            .shown
-            .retain(|k, _| !stale.iter().any(|(_, l)| k.ends_with(&format!("/{}", l.id))));
+        self.group.st().shown.retain(|k, _| {
+            !stale
+                .iter()
+                .any(|(_, l)| k.ends_with(&format!("/{}", l.id)))
+        });
         for (g, a) in stale
             .iter()
             .map(|(g, l)| (g.clone(), l.agent.clone()))
@@ -1502,12 +1893,22 @@ impl AiLive {
             .collect();
         // No `#project` any more (owner decision 2026-12-10: a room is its own folder): with no
         // project to choose, a leading `#x` is a route error (`project_not_allowed`).
-        let routing = match resolve_routing(&parsed.tokens, &views, &[]) {
+        let mut routing = match resolve_routing(&parsed.tokens, &views, &[]) {
             Ok(r) => r,
             Err(e) => return route_error(&e),
         };
         if body.s.trim().is_empty() {
             return route_error(&bridge_rooms::talk::RouteError::EmptyBody);
+        }
+        // Delivery order (design §6.1): an un-addressed message or `@all` goes to the agents in
+        // an order drawn for this message; named agents keep the owner's order.
+        let named = parsed
+            .tokens
+            .iter()
+            .any(|t| matches!(t, RouteToken::Agent(_)));
+        let all = parsed.tokens.iter().any(|t| matches!(t, RouteToken::All));
+        if all || !named {
+            shuffle_targets(&mut routing.targets);
         }
         // Each target's running lane in this room (all of them run in the room's folder). A
         // message never starts one: no lane is that agent's `not_running` (SEC-TALK-03).
@@ -1541,14 +1942,24 @@ impl AiLive {
         };
         let tokens: Vec<String> = parsed.tokens.iter().map(|t| t.display()).collect();
         let agent_ids: Vec<&str> = targets.iter().map(|t| t.agent_id.as_str()).collect();
+        // A CLI command (`/…`, `!…`) and a secret go as they are, never with context.
+        let command = relay::is_command(&body.s);
         let mut p = json!({
             "v": wire::EVENT_VERSION,
             "roomId": v.group_id,
             "messageId": gmid,
             "deviceId": device,
             "clientRequestId": crid,
+            // `targets`: the delivery order.
             "routing": {"targets": agent_ids, "tokens": tokens},
         });
+        // Each target after the first gets the earlier ones' replies (design §6.1).
+        if agent_ids.len() > 1 && !m.secret && !command {
+            p["routing"]["relay"] = json!(true);
+        }
+        let mut cwds: Vec<String> = v.lanes.iter().map(|l| l.cwd.clone()).collect();
+        cwds.sort();
+        cwds.dedup();
         if m.secret {
             p["redacted"] = json!(true);
         } else {
@@ -1566,7 +1977,9 @@ impl AiLive {
                     group_id: v.group_id.clone(),
                     text: body.s.clone(),
                     secret: m.secret,
+                    command,
                     targets,
+                    cwds,
                     at: mono(),
                     void: None,
                 },
@@ -1604,11 +2017,46 @@ impl AiLive {
             return;
         }
         let now = mono();
+        let of = targets.len();
+        let seq_now = self.log.progress().map_or(0, |p| p.seq);
+        let superseded = {
+            let mut st = self.group.st();
+            // A newer message to the room: the relay steps of older ones that have not had
+            // their turn yet are cancelled (the one answering now finishes; design §6.1). A
+            // single `@x` message and a raw one (a CLI command, a secret) are never cancelled:
+            // they keep waiting (at most `MAX_WAITING_PER_FOLDER`).
+            let mut gone = Vec::new();
+            for cwd in &f.cwds {
+                gone.extend(st.order.cancel_waiting(cwd, |w| {
+                    w.item.group_id == f.group_id && matches!(w.item.mode, Mode::Relay { .. })
+                }));
+            }
+            // The relay's transcript: the owner's message (a secret as a placeholder; a CLI
+            // command not at all).
+            if !f.command {
+                let ids: Vec<String> = targets.iter().map(|t| t.agent_id.clone()).collect();
+                let text = (!f.secret).then_some(f.text.as_str());
+                st.transcript(&f.group_id).user(gmid, &ids, text, seq_now);
+            }
+            gone
+        };
+        for w in superseded {
+            self.fail_waiting(live, &w, GroupFail::Superseded, "failed");
+            // It no longer waits (`waiting_for` goes).
+            self.emit_agent(live, &w.item.group_id, &w.item.agent_id);
+        }
         let mut waiting_lanes = Vec::new();
-        for t in targets {
-            let Some((lane, cwd)) = t.lane else {
-                self.fail_delivery(live, &f.group_id, gmid, &t.agent_id, t.fail);
-                continue;
+        for (i, t) in targets.into_iter().enumerate() {
+            let mode = if f.secret || f.command {
+                Mode::Raw
+            } else if of > 1 {
+                Mode::Relay {
+                    step: i + 1,
+                    of,
+                    depth: 0,
+                }
+            } else {
+                Mode::Single
             };
             let d = Delivery {
                 device: f.device.clone(),
@@ -1616,19 +2064,26 @@ impl AiLive {
                 agent_id: t.agent_id.clone(),
                 text: f.text.clone(),
                 secret: f.secret,
+                mode,
+                by: None,
             };
-            let w = Waiting {
-                lane: lane.clone(),
-                group_message_id: gmid.to_owned(),
-                item: d,
+            // A raw delivery joins its lane's open turn at once (its lane's own queue keeps the
+            // order); a relay step or a single `@x` message waits for that turn to end, so the
+            // lane answers its current message fully first (design §6.1).
+            let joins = mode == Mode::Raw;
+            let Some((lane, cwd)) = t.lane else {
+                let w = Waiting::new(String::new(), gmid.to_owned(), d, joins);
+                self.fail_waiting(live, &w, t.fail, "failed");
+                continue;
             };
+            let w = Waiting::new(lane.clone(), gmid.to_owned(), d, joins);
             // At most `MAX_WAITING_PER_FOLDER` wait per folder (`offer` refuses more): one more
             // is this agent's `busy` (each waiting one holds the text, possibly for minutes).
             let offered = self.group.st().order.offer(&cwd, w, now);
             match offered {
                 Offer::Go(w) => self.deliver(live, w),
                 Offer::Waits => waiting_lanes.push(t.agent_id),
-                Offer::Full(w) => self.fail_delivery(live, &f.group_id, gmid, &w.item.agent_id, GroupFail::Busy),
+                Offer::Full(w) => self.fail_waiting(live, &w, GroupFail::Busy, "failed"),
             }
         }
         for a in waiting_lanes {
@@ -1645,16 +2100,26 @@ impl AiLive {
     }
 
     /// Write one delivery into its lane's queue (lease taken there, auto-acquired as for
-    /// `message.send`). A refusal is this agent's failure only, and its folder goes on.
+    /// `message.send`). A refusal is this agent's failure only, and its folder goes on, unless
+    /// it only joined the lane's open turn ([`Waiting::joined`]): that turn still holds the
+    /// folder and is not this delivery's to end.
     fn deliver(&self, live: &Arc<Live>, w: Waiting<Delivery>) {
-        let Waiting {
-            lane,
-            group_message_id: gmid,
-            item,
-        } = w;
+        let w = &w;
+        let (lane, gmid, item) = (&w.lane, &w.group_message_id, &w.item);
         let fail = |reason: GroupFail| {
-            self.fail_delivery(live, &item.group_id, &gmid, &item.agent_id, reason);
-            let next = self.group.st().order.release(&lane, mono());
+            self.fail_waiting(live, w, reason, "failed");
+            if w.joined {
+                return;
+            }
+            let (next, step) = {
+                let mut st = self.group.st();
+                // The lane let go of its folder: a relay step it was still answering ends too.
+                let step = st.finish_turn(lane, Some("failed"));
+                (st.order.release(lane, mono()), step)
+            };
+            if let Some(s) = step {
+                self.emit_step(live, s);
+            }
             for n in next {
                 self.deliver(live, n);
             }
@@ -1666,7 +2131,7 @@ impl AiLive {
         {
             return fail(why);
         }
-        let Some(h) = self.rooms.get(&lane).filter(|h| h.phase() == Phase::Active) else {
+        let Some(h) = self.rooms.get(lane).filter(|h| h.phase() == Phase::Active) else {
             return fail(GroupFail::NotRunning);
         };
         let Some(mid) = new_id("msg-") else {
@@ -1674,15 +2139,35 @@ impl AiLive {
         };
         // Read before the group's mutex (a handle and that mutex are never held together).
         let generation = h.generation();
-        {
+        // The text the lane gets, made now (design §6.1): the owner's, or framed with the
+        // chain's earlier replies and what the agent has not seen.
+        let made = self.relay_text(live, lane, gmid, item);
+        let text = made
+            .as_ref()
+            .map_or(item.text.as_str(), |m| m.built.text.as_str());
+        let record = match item.mode {
+            _ if item.secret => Record::Masked,
+            Mode::Raw => Record::Skip,
+            Mode::Single | Mode::Relay { .. } => Record::Text,
+        };
+        let step = match item.mode {
+            Mode::Relay { step, of, depth } => Some((step, of, depth)),
+            Mode::Raw | Mode::Single => None,
+        };
+        // Everything the lane's own events look for is in place before the write: a fast
+        // `message.delivery{failed}` from its pump finds the message and the step. What it
+        // replaces is put back should the write be refused.
+        let replaced = {
             let mut st = self.group.st();
-            let echo = (!item.secret).then(|| item.text.clone());
             st.lane_msgs.insert(
                 mid.clone(),
                 LaneMsg {
                     group_message_id: gmid.clone(),
-                    echo: echo.as_deref().map(echo_tail),
+                    // The echo check compares with what the CLI got (the reply log too).
+                    echo: (!item.secret).then(|| echo_tail(text)),
                     secret: item.secret,
+                    record,
+                    joined: w.joined,
                 },
             );
             st.lane_msg_order.push_back(mid.clone());
@@ -1691,19 +2176,175 @@ impl AiLive {
                     st.lane_msgs.remove(&old);
                 }
             }
-            st.turns.insert(lane.clone(), gmid.clone());
-            st.turn_origins.insert(
+            let turn = st.turns.insert(lane.clone(), gmid.clone());
+            let origin = st.turn_origins.insert(
                 lane.clone(),
                 TurnOrigin {
                     group_message_id: gmid.clone(),
-                    text: echo,
+                    // The schedule card's `originalText`: the owner's words only.
+                    text: (!item.secret).then(|| item.text.clone()),
                     generation,
+                    record,
+                },
+            );
+            let on_turn = step.map(|(step, of, depth)| {
+                st.on_turn.insert(
+                    lane.clone(),
+                    OnTurn {
+                        group_id: item.group_id.clone(),
+                        gmid: gmid.clone(),
+                        agent_id: item.agent_id.clone(),
+                        step,
+                        of,
+                        by: item.by.clone(),
+                        depth,
+                        lane_message: mid.clone(),
+                    },
+                )
+            });
+            (turn, origin, on_turn)
+        };
+        // A relay step's turn starts with its write (before any `skipped` of it).
+        if let Some((step, of, depth)) = step {
+            let relayed = made.as_ref().map_or_else(
+                || json!({"replies": [], "earlier": 0, "cut": false}),
+                |m| {
+                    json!({
+                        "replies": m.built.replies,
+                        "earlier": m.built.earlier,
+                        "cut": m.built.cut,
+                    })
+                },
+            );
+            self.emit_step(
+                live,
+                StepOut {
+                    group_id: item.group_id.clone(),
+                    gmid: gmid.clone(),
+                    agent_id: item.agent_id.clone(),
+                    step,
+                    of,
+                    by: item.by.clone(),
+                    depth,
+                    state: "turn",
+                    reason: None,
+                    relayed: Some(relayed),
                 },
             );
         }
-        if let Err(e) = h.send_group_message(&item.device, &mid, &item.text, item.secret) {
-            self.group.st().lane_msgs.remove(&mid);
-            fail(reason_of(&e));
+        if let Err(e) = h.send_group_message(&item.device, &mid, text, item.secret) {
+            {
+                let mut st = self.group.st();
+                st.lane_msgs.remove(&mid);
+                let (turn, origin, on_turn) = replaced;
+                // Only what is still this delivery's own is put back.
+                if st.turns.get(lane) == Some(gmid) {
+                    put_back(&mut st.turns, lane, turn);
+                }
+                if st
+                    .turn_origins
+                    .get(lane)
+                    .is_some_and(|o| o.group_message_id == *gmid && o.generation == generation)
+                {
+                    put_back(&mut st.turn_origins, lane, origin);
+                }
+                if let Some(prev) = on_turn
+                    && st.on_turn.get(lane).is_some_and(|t| t.lane_message == mid)
+                {
+                    put_back(&mut st.on_turn, lane, prev);
+                }
+            }
+            return fail(reason_of(&e));
+        }
+        // Handed over: what it was given is seen (never given twice). Only a framed text or
+        // one with nothing to relay counts: the owner's text alone because the context did not
+        // fit (`cut`) gave it nothing, so it is still unseen. And only in the transcript the
+        // text was made from: a wipe in between made a new one that it saw nothing of.
+        if let Some(m) = made
+            && (m.built.wrapped || !m.built.cut)
+        {
+            let mut st = self.group.st();
+            if let Some(t) = st.transcripts.get_mut(&item.group_id)
+                && t.epoch() == m.epoch
+            {
+                t.seen(&item.agent_id, m.upto_n, m.seq);
+            }
+        }
+    }
+
+    /// The text for `item`'s lane, made at its write (design §6.1, SEC-TALK-15/16). `None`: the
+    /// owner's text as it is, nothing seen (a secret, a CLI command, no random source). The
+    /// transcript is read under the group's mutex only; the names, the MCP switches and the
+    /// redaction are read with no lock held.
+    fn relay_text(&self, live: &Live, lane: &str, gmid: &str, item: &Delivery) -> Option<Made> {
+        let step = match item.mode {
+            Mode::Raw => return None,
+            Mode::Single => None,
+            Mode::Relay { step, of, .. } => Some((step, of)),
+        };
+        let nonce = relay_nonce()?;
+        let names: HashMap<String, String> = self
+            .view(live, &item.group_id)
+            .map(|v| v.agents.into_iter().map(|(id, a)| (id, a.name)).collect())
+            .unwrap_or_default();
+        let name_of = |id: &str| names.get(id).cloned().unwrap_or_else(|| id.to_owned());
+        let mcp = self.lane_reads_room(lane);
+        let seq = self.log.progress().map_or(0, |p| p.seq);
+        let snap = self
+            .group
+            .st()
+            .transcript(&item.group_id)
+            .snapshot(&item.agent_id, gmid);
+        let target = name_of(&item.agent_id);
+        let redact = |s: &str| self.relay_redact(s);
+        let built = relay::build(&relay::Build {
+            nonce: &nonce,
+            body: &item.text,
+            target_name: &target,
+            names: &name_of,
+            step,
+            snap: &snap,
+            mcp,
+            redact: &redact,
+            // The room's other agents and `say_to` come with the agent-to-agent follow-up.
+            hint: None,
+        });
+        Some(Made {
+            built,
+            upto_n: snap.upto_n,
+            seq,
+            epoch: snap.epoch,
+        })
+    }
+
+    /// Whether `lane` can read its room itself: it was started with a live MCP token and the
+    /// owner's `mcp_server` and `mcp_read` are on (then the relay points to `get_messages`).
+    fn lane_reads_room(&self, lane: &str) -> bool {
+        use bridge_rooms::features::Feature;
+        let Some(w) = self.group.orch.get() else {
+            return false;
+        };
+        w.gate().effective(Feature::McpServer)
+            && w.gate().effective(Feature::McpRead)
+            && self
+                .rooms
+                .mcp_cred()
+                .is_some_and(|c| c.session_of(lane).is_some())
+    }
+
+    /// `text` as a relay may pass it on: live MCP tokens and completion codes replaced, as
+    /// `get_messages` does (`mcp::backend`).
+    fn relay_redact(&self, text: &str) -> String {
+        let Some(w) = self.group.orch.get() else {
+            return text.to_owned();
+        };
+        let text = w
+            .registry
+            .redact_live_tokens(text)
+            .unwrap_or_else(|| text.to_owned());
+        match w.slot.get().and_then(|o| o.redact_completion_codes(&text)) {
+            Some(r) => r,
+            None => text,
         }
     }
 
@@ -1755,7 +2396,20 @@ impl AiLive {
         agent: &str,
         reason: GroupFail,
     ) {
-        let reason = reason.as_str();
+        let p = json!({
+            "v": wire::EVENT_VERSION,
+            "roomId": group,
+            "groupMessageId": gmid,
+            "agentId": agent,
+            "state": "failed",
+            "reason": reason.as_str(),
+        });
+        self.group_event(live, group, "message.delivery", p);
+    }
+
+    /// A group event of the chat room `group` through its sequencer (stored when the room
+    /// is; nothing when the room is gone). Never waits for the sequencer's queue.
+    fn group_event(&self, live: &Arc<Live>, group: &str, kind: &'static str, p: Value) {
         let Some(gid) = live
             .rooms
             .lock()
@@ -1763,16 +2417,8 @@ impl AiLive {
         else {
             return;
         };
-        let p = json!({
-            "v": wire::EVENT_VERSION,
-            "roomId": gid,
-            "groupMessageId": gmid,
-            "agentId": agent,
-            "state": "failed",
-            "reason": reason,
-        });
         let persist = self.stored().contains(&gid);
-        let item = seq::group_item(&gid, &gid, "message.delivery", p, persist, None);
+        let item = seq::group_item(&gid, &gid, kind, p, persist, None);
         // Called from the sequencer itself: never wait for its queue here.
         match self.seq_tx.try_send(SeqIn::Items(vec![item])) {
             Ok(()) => {}
@@ -2003,6 +2649,12 @@ impl AiLive {
                 outcome: ChangeOutcome::RoomCreated(id),
                 ..
             }) if id == room_id => {
+                // A new room: its relay transcript has every message from now on.
+                let seq = self.log.progress().map_or(0, |p| p.seq);
+                self.group
+                    .st()
+                    .transcripts
+                    .insert(id.clone(), Transcript::new(true, seq));
                 self.stored().insert(id);
                 self.group_reply(live, &room_id, device, crid)
             }
@@ -2123,9 +2775,12 @@ impl AiLive {
             cred.revoke_rooms(&lanes);
         }
         self.group_refresh().await;
-        let elsewhere = self.group.st().participants.iter().any(|p| {
-            p.enabled && p.profile_id == x.agent_id && p.group_id != x.room_id
-        });
+        let elsewhere = self
+            .group
+            .st()
+            .participants
+            .iter()
+            .any(|p| p.enabled && p.profile_id == x.agent_id && p.group_id != x.room_id);
         if !elsewhere {
             self.revoke_agent_tokens(&x.agent_id);
         }
@@ -2465,11 +3120,19 @@ impl AiLive {
         }
         let lanes = Self::lanes_of(&v, &x.agent_id);
         let mut released = Vec::new();
+        let mut steps = Vec::new();
         {
             let mut st = self.group.st();
             for l in &lanes {
+                // The lane answering now is skipped: its reply so far goes on as partial.
+                if let Some(holder) = st.order.waiting_for(&l.id).map(str::to_owned) {
+                    steps.extend(st.finish_turn(&holder, Some("next")));
+                }
                 released.extend(st.order.next_for(&l.id, mono()));
             }
+        }
+        for s in steps {
+            self.emit_step(live, s);
         }
         for w in released {
             let lane = w.lane.clone();

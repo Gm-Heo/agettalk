@@ -142,6 +142,10 @@ impl LogFormat for Codex {
                     _ => {}
                 }
             }
+            // The turn is over: answered, or stopped by the owner ([`Line::turn_end`]).
+            Some("event_msg") if matches!(ptype, Some("task_complete" | "turn_aborted")) => {
+                out.turn_end = true;
+            }
             Some("event_msg") if ptype == Some("user_message") => {
                 out.user = p.get("message").and_then(Value::as_str).map(str::to_owned);
             }

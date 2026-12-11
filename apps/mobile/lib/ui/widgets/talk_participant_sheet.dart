@@ -350,7 +350,8 @@ class _TalkParticipantSheetState extends State<_TalkParticipantSheet> {
         OutlinedButton(
           key: ValueKey('talk-sheet-next-$tag'),
           onPressed: online ? () => _guard(() => talk.next(l.agentId, project: l.project)) : null,
-          child: const Text('지금 보내기'),
+          // 이어 답하기 중에는 지금 차례를 건너뛰는 버튼이다.
+          child: Text(talk.relayHeld(l) ? talkRelaySkip : '지금 보내기'),
         ),
       if (running)
         OutlinedButton(

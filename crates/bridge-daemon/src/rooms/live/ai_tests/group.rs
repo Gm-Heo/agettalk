@@ -373,7 +373,11 @@ async fn group(g: &G) -> String {
 
 /// A chat room named `name` with both agents invited by [`A`].
 async fn room_named(g: &G, name: &str) -> String {
-    let crid = if name == "team" { "c-g".to_owned() } else { format!("c-g-{name}") };
+    let crid = if name == "team" {
+        "c-g".to_owned()
+    } else {
+        format!("c-g-{name}")
+    };
     let ev = gcmd(
         &g.r,
         &owner(A),
@@ -387,7 +391,10 @@ async fn room_named(g: &G, name: &str) -> String {
     assert_eq!(ev.client_request_id.as_deref(), Some(crid.as_str()));
     // Its own folder below the root, by name only.
     let folder = ev.payload["folder"].as_str().unwrap();
-    assert!(folder.starts_with("chat-") && folder.len() == 15, "{folder}");
+    assert!(
+        folder.starts_with("chat-") && folder.len() == 15,
+        "{folder}"
+    );
     let gid = ev.payload["roomId"].as_str().unwrap().to_owned();
     for (a, i) in [(&g.a1, 1), (&g.a2, 2)] {
         let ev = gcmd(
@@ -1846,7 +1853,11 @@ async fn agent_messages_are_stored_and_read_back() {
         (stored.kind.as_str(), stored.room_id.as_str()),
         ("message.agent", gid.as_str())
     );
-    let page = g.r.live.group_messages_for_test(&caller, 0, 10).await.unwrap();
+    let page =
+        g.r.live
+            .group_messages_for_test(&caller, 0, 10)
+            .await
+            .unwrap();
     let m = page
         .messages
         .iter()
@@ -1943,10 +1954,11 @@ async fn a_secret_route_error_names_no_token() {
     assert_eq!(ev.payload["token"], "@hunter2");
 }
 
-/// At most eight deliveries wait for one folder; one more is that agent's `busy` (each waiting
-/// one holds its text in memory, possibly for minutes).
+/// Single `@x` messages are never superseded (design §6.1: only waiting relay steps are), so
+/// they keep queueing behind a folder's holder; at most eight wait per folder, and one more is
+/// that agent's `busy` (each waiting one holds its text in memory, possibly for minutes).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_full_folder_wait_is_busy() {
+async fn waiting_deliveries_do_not_pile_up() {
     use crate::rooms::talk::order::MAX_WAITING_PER_FOLDER;
     let g = group_rig().await;
     let (_ga, mut rx) = g.r.live.register(A);
@@ -1963,7 +1975,17 @@ async fn a_full_folder_wait_is_busy() {
     }
     let ev = send(&g.r, &gid, "@codex one too many", "c-busy");
     let gmid = ev.payload["messageId"].as_str().unwrap().to_owned();
-    let failed = next(&mut rx, delivery(&gmid, &g.a2, "failed")).await;
+    let busy = delivery(&gmid, &g.a2, "failed");
+    // None of the queued ones is superseded by the newer messages on the way.
+    let failed = next(&mut rx, |e| {
+        assert!(
+            !(e.kind == "message.delivery" && e.payload["reason"] == "superseded"),
+            "{:?}",
+            e.payload
+        );
+        busy(e)
+    })
+    .await;
     assert_eq!(failed.payload["reason"], "busy");
     assert!(t2.written().is_empty());
 }
@@ -2030,6 +2052,7 @@ async fn the_emergency_lock_drops_kept_texts_and_waiting_deliveries() {
 }
 
 mod confirm;
+mod relay;
 
 // ------------------------------------------------------------- several chat rooms (2026-12-10)
 
@@ -2095,7 +2118,10 @@ async fn group_create_rolls_back_the_folder_on_refusal() {
     let ev = gcmd(&g.r, &owner(A), "group.create", json!({"name": "t"}), "c-3").await;
     assert_eq!(code(&ev), "ai.root_changed");
     assert_eq!(*g.talk.made.lock().unwrap(), vec![FIRST_FOLDER.to_owned()]);
-    assert_eq!(*g.talk.removed.lock().unwrap(), vec![FIRST_FOLDER.to_owned()]);
+    assert_eq!(
+        *g.talk.removed.lock().unwrap(),
+        vec![FIRST_FOLDER.to_owned()]
+    );
     assert_eq!(g.r.live.rooms.lock().unwrap().ai_groups().count(), 0);
 }
 

@@ -258,6 +258,37 @@ class TalkMessage extends TalkItem {
   /// 에이전트별 전달 상태(`message.delivery`).
   final Map<String, AiDelivery> perAgent = {};
 
+  /// 에이전트별 전달 상태 중 이어 답하기에서 새 메시지로 취소된 것(`superseded`)을 뺀 것. 취소는
+  /// 실패가 아니다(그 에이전트는 다음 차례에 그 내용을 지난 대화로 받는다).
+  Map<String, AiDelivery> get deliveries => {
+    for (final e in perAgent.entries)
+      if (relayStateOf(e.key) != TalkRelayState.superseded) e.key: e.value,
+  };
+
+  // ---- 이어 답하기(설계 §6.1, `routing.relay:true`)
+
+  /// 대상이 [targets] 순서로 한 번에 하나씩 받는다.
+  bool relay = false;
+
+  /// 에이전트별 단계(`relay.step`·`message.delivery{superseded}`). 없으면 아직 차례 전.
+  final Map<String, TalkRelayStepInfo> relaySteps = {};
+
+  TalkRelayState relayStateOf(String agentId) =>
+      relaySteps[agentId]?.state ?? TalkRelayState.pending;
+
+  /// 지금 차례인 에이전트: `turn` 단계, 없으면 [targets] 순서로 아직 끝나지 않은 첫 단계(차례가 막
+  /// 넘어가는 사이). 모두 끝났으면 null.
+  String? get relayCurrent {
+    if (!relay) return null;
+    for (final t in targets) {
+      if (relayStateOf(t) == TalkRelayState.turn) return t;
+    }
+    for (final t in targets) {
+      if (relayStateOf(t) == TalkRelayState.pending) return t;
+    }
+    return null;
+  }
+
   AiDelivery get shownState =>
       linkLost && !state.isTerminal ? AiDelivery.deliveryUnknown : state;
 
@@ -286,6 +317,9 @@ class TalkMessage extends TalkItem {
   final String? code;
   final String? detail;
 
+  /// 이어 답하기 건너뜀 안내(`relay.skipped`)의 다음 에이전트(agentId). 없으면 마지막 단계.
+  String? relayNext;
+
   void redact() => _text = null;
 
   int get approxBytes =>
@@ -295,6 +329,39 @@ class TalkMessage extends TalkItem {
 
   @override
   String toString() => 'TalkMessage(${sender.name}, seq $seq)';
+}
+
+/// 이어 답하기 한 단계의 상태(휴대폰 쪽). [pending] 은 아직 차례 전(이벤트 없음).
+enum TalkRelayState {
+  pending,
+  turn,
+  done,
+  skipped,
+
+  /// 새 메시지가 와서 아직 쓰지 않은 이 단계를 취소했다(`message.delivery{failed, superseded}`).
+  superseded;
+
+  bool get finished => this == done || this == skipped || this == superseded;
+}
+
+/// 메시지 하나의 에이전트 하나에 대한 이어 답하기 단계. 텍스트는 없다(ID·개수만).
+class TalkRelayStepInfo {
+  TalkRelayState state = TalkRelayState.pending;
+
+  /// `skipped` 의 이유(`relay.step.reason`).
+  String? reason;
+
+  /// `turn` 에서 함께 받은 것(그 뒤 `done`·`skipped` 에도 남긴다: 답 말풍선의 표시).
+  TalkRelayed? relayed;
+  int? step;
+  int? of;
+
+  /// 예약(`by`·`depth`): 받아 두기만 한다.
+  String? by;
+  int depth = 0;
+
+  /// 이 단계를 마지막으로 바꾼 영속 이벤트의 seq(기록이 더 새 상태를 덮지 않게).
+  int? seq;
 }
 
 /// `message.route_error`: 서버가 라우팅하지 못해 **아무것도 보내지 않았다**. 비영속이며 사용자가

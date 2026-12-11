@@ -477,28 +477,20 @@ void main() {
       await t.ensureVisible(find.byKey(const ValueKey('ai-resend')));
       await t.tap(find.byKey(const ValueKey('ai-resend')));
       await flush(t);
-      var sends = h.bridge.ofType('message.send');
+      final sends = h.bridge.ofType('message.send');
       expect(sends, hasLength(2));
       expect(h.bridge.payload(sends.last)['text'], 'ls');
       expect(h.bridge.crid(sends.last), isNot(crid));
       expect(find.byKey(const ValueKey('ai-resent')), findsOneWidget);
       expect(find.byKey(const ValueKey('ai-pending')), findsOneWidget, reason: 'dots again');
 
-      // 연결이 끊겨 결과를 모르는 메시지: 확인을 받고 보낸다.
+      // 연결이 끊겨 결과를 모르는 메시지: 같은 요청으로 다시 보내기(서버가 중복을 거른다)만 보이고,
+      // 두 번 실행될 수 있는 새 보내기 "재시도"는 보이지 않는다.
       h.bridge.drop();
       await flush(t);
       await h.online(t);
-      final unknown = find.byKey(const ValueKey('ai-resend'));
-      expect(unknown, findsOneWidget);
-      await t.ensureVisible(unknown);
-      await t.tap(unknown);
-      await flush(t);
-      expect(find.text('이미 전달됐을 수 있습니다. 다시 보낼까요?'), findsOneWidget);
-      await t.tap(find.byKey(const ValueKey('chat-resend-confirm')));
-      await flush(t);
-      sends = h.bridge.ofType('message.send');
-      expect(sends, hasLength(1));
-      expect(h.bridge.payload(sends.single)['text'], 'ls');
+      expect(find.byKey(const ValueKey('ai-retry-same')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-resend')), findsNothing);
       await t.pumpWidget(const SizedBox());
     });
 

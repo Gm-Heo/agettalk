@@ -225,6 +225,134 @@ void main() {
     test('a token that is not @/# is rejected', () {
       expect(() => talk('message.user', groupUser(tokens: const ['claude'])), throwsProto(invalid));
     });
+
+    test('routing.relay: true only, with 2+ targets and text; absent means false', () {
+      const two = [agentCodex, agentClaude];
+      final u = talk('message.user', groupUser(targets: two, tokens: const [], relay: true))
+          as TalkUserMessage;
+      expect(u.relay, isTrue);
+      expect(u.targets, two, reason: 'targets are the delivery order');
+      expect((talk('message.user', groupUser()) as TalkUserMessage).relay, isFalse);
+      Map<String, Object?> withRelay(Object? v, {List<String> targets = two, String? text = 'x'}) {
+        final p = groupUser(targets: targets, tokens: const [], text: text);
+        return {
+          ...p,
+          'routing': {...(p['routing']! as Map<String, Object?>), 'relay': v},
+        };
+      }
+
+      expect(() => talk('message.user', withRelay(false)), throwsProto(invalid));
+      expect(() => talk('message.user', withRelay('yes')), throwsProto(invalid));
+      expect(
+        () => talk('message.user', withRelay(true, targets: const [agentClaude])),
+        throwsProto(invalid),
+      );
+      expect(() => talk('message.user', withRelay(true, text: null)), throwsProto(invalid));
+      expect(
+        () => talk('message.user', {
+          ...groupUser(),
+          'routing': {'targets': two, 'tokens': <String>[], 'order': 1},
+        }),
+        throwsProto(invalid),
+      );
+    });
+  });
+
+  group('relay.step', () {
+    test('turn with relayed; done; skipped with a known reason', () {
+      final t = talk(
+        'relay.step',
+        relayStep(
+          agentId: agentCodex,
+          step: 2,
+          relayed: {
+            'replies': [agentClaude],
+            'earlier': 3,
+            'cut': true,
+          },
+        ),
+        seq: 9,
+      ) as TalkRelayStep;
+      expect(t.state, TalkRelayStepState.turn);
+      expect((t.step, t.of), (2, 2));
+      expect(t.relayed!.replies, [agentClaude]);
+      expect(t.relayed!.earlier, 3);
+      expect(t.relayed!.cut, isTrue);
+      expect(t.reason, isNull);
+      expect(t.depth, 0);
+      final d = talk('relay.step', relayStep(state: 'done')) as TalkRelayStep;
+      expect(d.state, TalkRelayStepState.done);
+      for (final r in talkRelayReasons) {
+        final s = talk('relay.step', relayStep(state: 'skipped', reason: r)) as TalkRelayStep;
+        expect(s.reason, r);
+      }
+    });
+
+    test('an unknown (future) reason is a generic skip; a malformed one is rejected', () {
+      final s = talk('relay.step', relayStep(state: 'skipped', reason: 'brand_new')) as TalkRelayStep;
+      expect(s.reason, talkRelayReasonOther);
+      expect(
+        () => talk('relay.step', relayStep(state: 'skipped', reason: 'Bad!')),
+        throwsProto(invalid),
+      );
+    });
+
+    test('reserved by/depth are accepted and kept', () {
+      final s = talk('relay.step', relayStep(by: agentCodex, depth: 1)) as TalkRelayStep;
+      expect(s.by, agentCodex);
+      expect(s.depth, 1);
+      expect(() => talk('relay.step', relayStep(depth: 0)), throwsProto(invalid));
+    });
+
+    test('strict keys and field rules', () {
+      expect(() => talk('relay.step', {...relayStep(), 'text': 'x'}), throwsProto(invalid));
+      expect(() => talk('relay.step', without(relayStep(), 'v')), throwsProto(invalid));
+      expect(() => talk('relay.step', without(relayStep(), 'of')), throwsProto(invalid));
+      expect(() => talk('relay.step', relayStep(state: 'waiting')), throwsProto(invalid));
+      expect(() => talk('relay.step', relayStep(step: 3, of: 2)), throwsProto(invalid));
+      expect(() => talk('relay.step', relayStep(step: 0)), throwsProto(invalid));
+      expect(
+        () => talk('relay.step', relayStep(state: 'skipped')),
+        throwsProto(invalid),
+        reason: 'skipped needs a reason',
+      );
+      expect(
+        () => talk('relay.step', relayStep(reason: 'next')),
+        throwsProto(invalid),
+        reason: 'reason only with skipped',
+      );
+      final relayed = {'replies': <String>[], 'earlier': 0, 'cut': false};
+      expect(
+        () => talk('relay.step', relayStep(state: 'done', relayed: relayed)),
+        throwsProto(invalid),
+        reason: 'relayed only with turn',
+      );
+      expect(
+        () => talk('relay.step', relayStep(relayed: {...relayed, 'text': 'x'})),
+        throwsProto(invalid),
+      );
+      expect(
+        () => talk('relay.step', relayStep(relayed: {...relayed, 'earlier': 13})),
+        throwsProto(invalid),
+      );
+      expect(
+        () => talk('relay.step', relayStep(relayed: {...relayed, 'replies': [agentClaude, agentClaude]})),
+        throwsProto(invalid),
+      );
+    });
+
+    test('relay.step is a stored group event (history and server types)', () {
+      expect(MessageTypes.serverToClient, contains('relay.step'));
+      final page = talk('history.page.result', {
+        'roomId': talkGroup,
+        'events': [
+          {'seq': 2, 'type': 'relay.step', 'timestamp': '2026-12-07T00:00:00Z', 'payload': relayStep()},
+        ],
+        'hasMore': false,
+      }) as TalkHistoryPage;
+      expect(page.events.single.payload, isA<TalkRelayStep>());
+      expect(page.skipped, 0);
+    });
   });
 
   group('group message.delivery', () {
@@ -266,6 +394,8 @@ void main() {
         'lease_lost',
         'history_unavailable',
         'stale',
+        // 이어 답하기(설계 §6.1)
+        'superseded',
       ];
       expect(talkDeliveryReasons, containsAll(daemon));
       for (final r in talkDeliveryReasons) {

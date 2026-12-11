@@ -4,7 +4,10 @@
 //! before ends. Pure: the caller delivers what is handed back.
 //!
 //! P1 has no `readOnly` pairing and no "parallel allowed" setting: every lane in one folder
-//! waits its turn.
+//! waits its turn. A lane that holds its folder gets its own next delivery at once only if that
+//! one [`Waiting::joins`] (a raw CLI command or secret: its lane's own queue keeps the order);
+//! any other (a relay step, a single `@x` message) waits like the others, so the lane answers
+//! its current message fully first (design §6.1).
 
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
@@ -33,6 +36,24 @@ pub(crate) struct Waiting<T> {
     pub(crate) lane: String,
     pub(crate) group_message_id: String,
     pub(crate) item: T,
+    /// Input: it may go at once to its lane while that lane holds the folder (its turn is
+    /// open), behind it in the lane's own queue.
+    pub(crate) joins: bool,
+    /// Output: it went to a lane that held the folder already ([`Self::joins`]): it does not
+    /// own the folder, so its failure must not let the folder go (the open turn is not its).
+    pub(crate) joined: bool,
+}
+
+impl<T> Waiting<T> {
+    pub(crate) fn new(lane: String, group_message_id: String, item: T, joins: bool) -> Self {
+        Self {
+            lane,
+            group_message_id,
+            item,
+            joins,
+            joined: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -73,22 +94,30 @@ impl<T> Default for FolderOrder<T> {
 impl<T> FolderOrder<T> {
     /// A delivery to `lane` in `cwd`: see [`Offer`]. The limit of [`MAX_WAITING_PER_FOLDER`]
     /// is enforced here, whatever the caller checked before.
-    pub(crate) fn offer(&mut self, cwd: &str, w: Waiting<T>, now: Instant) -> Offer<T> {
-        if self.full(cwd, &w.lane) {
+    pub(crate) fn offer(&mut self, cwd: &str, mut w: Waiting<T>, now: Instant) -> Offer<T> {
+        if self.full(cwd, &w.lane, w.joins) {
             return Offer::Full(w);
         }
         let f = self.folders.entry(cwd.to_owned()).or_default();
         match &f.holder {
-            // The holder itself gets its next message at once: its own queue keeps the order.
-            Some(h) if h.lane != w.lane => {
+            // The holder itself gets a joining delivery at once (its own queue keeps the
+            // order); the open turn stays the one it was.
+            Some(h) if h.lane == w.lane && w.joins => {
+                w.joined = true;
+                Offer::Go(w)
+            }
+            // Anything else waits while the folder is held, the holder's own next message too:
+            // it answers the current one fully first.
+            Some(_) => {
                 f.waiting.push_back(w);
                 Offer::Waits
             }
-            _ => {
+            None => {
                 f.holder = Some(Hold {
                     lane: w.lane.clone(),
                     since: now,
                 });
+                w.joined = false;
                 Offer::Go(w)
             }
         }
@@ -103,16 +132,19 @@ impl<T> FolderOrder<T> {
     }
 
     /// Whether a delivery to `lane` in `cwd` would have to wait behind
-    /// [`MAX_WAITING_PER_FOLDER`] others (refuse it then). The holder's own delivery never
-    /// waits, so it is never full for it.
-    pub(crate) fn full(&self, cwd: &str, lane: &str) -> bool {
+    /// [`MAX_WAITING_PER_FOLDER`] others (refuse it then). The holder's own joining delivery
+    /// (`joins`) never waits, so it is never full for it.
+    pub(crate) fn full(&self, cwd: &str, lane: &str, joins: bool) -> bool {
         self.folders.get(cwd).is_some_and(|f| {
-            f.holder.as_ref().is_some_and(|h| h.lane != lane)
+            f.holder
+                .as_ref()
+                .is_some_and(|h| !(h.lane == lane && joins))
                 && f.waiting.len() >= MAX_WAITING_PER_FOLDER
         })
     }
 
-    /// The lane `lane` waits for in its folder (the holder), if it waits.
+    /// The lane `lane` waits for in its folder (the holder: possibly `lane` itself, whose next
+    /// message waits for its current turn), if it waits.
     pub(crate) fn waiting_for(&self, lane: &str) -> Option<&str> {
         self.folders.values().find_map(|f| {
             f.waiting
@@ -146,18 +178,43 @@ impl<T> FolderOrder<T> {
         }
     }
 
-    /// Holders older than [`SAME_FOLDER_WAIT`] let go.
-    pub(crate) fn expired(&mut self, now: Instant) -> Vec<Waiting<T>> {
+    /// Holders older than [`SAME_FOLDER_WAIT`] let go, except those `timed(lane)` says are
+    /// timed by their lane's own estimate (a turn that runs: `state::STALL` and
+    /// `state::HARD_CAP` let it go; an open card pauses only the stall, so the cap always ends
+    /// it and this backstop applies again). What is handed back, with the lanes that let go.
+    pub(crate) fn expired(
+        &mut self,
+        now: Instant,
+        timed: impl Fn(&str) -> bool,
+    ) -> (Vec<String>, Vec<Waiting<T>>) {
         let old: Vec<String> = self
             .folders
             .values()
             .filter_map(|f| f.holder.as_ref())
             .filter(|h| now.saturating_duration_since(h.since) >= SAME_FOLDER_WAIT)
+            .filter(|h| !timed(&h.lane))
             .map(|h| h.lane.clone())
             .collect();
-        old.into_iter()
-            .flat_map(|l| self.release(&l, now))
-            .collect()
+        let next = old.iter().flat_map(|l| self.release(l, now)).collect();
+        (old, next)
+    }
+
+    /// A new message to the room of folder `cwd` (design §6.1 "이어 답하기"): every delivery
+    /// that waits there and `pred` takes is handed back (the caller fails it `superseded`); the
+    /// holder keeps its turn (the lane that answers now finishes).
+    pub(crate) fn cancel_waiting(
+        &mut self,
+        cwd: &str,
+        pred: impl Fn(&Waiting<T>) -> bool,
+    ) -> Vec<Waiting<T>> {
+        let Some(f) = self.folders.get_mut(cwd) else {
+            return Vec::new();
+        };
+        let (gone, keep): (VecDeque<_>, VecDeque<_>) = f.waiting.drain(..).partition(|w| pred(w));
+        f.waiting = keep;
+        self.folders
+            .retain(|_, f| f.holder.is_some() || !f.waiting.is_empty());
+        gone.into_iter().collect()
     }
 
     /// `lane` ended: what waited for it is handed back as failed (first), and its folders go
@@ -202,19 +259,28 @@ impl<T> FolderOrder<T> {
     }
 }
 
-/// The first waiting delivery of a free folder, which then holds it. Several in a row for the
-/// same lane go together (its own queue keeps their order).
+/// The first waiting delivery of a free folder, which then holds it. Joining ones for the same
+/// lane right behind it go too (its own queue keeps their order); a non-joining one waits for
+/// the turn just started.
 fn next<T>(f: &mut Folder<T>, now: Instant) -> Vec<Waiting<T>> {
-    let Some(first) = f.waiting.pop_front() else {
+    let Some(mut first) = f.waiting.pop_front() else {
         return Vec::new();
     };
     f.holder = Some(Hold {
         lane: first.lane.clone(),
         since: now,
     });
+    first.joined = false;
     let mut out = vec![first];
-    while f.waiting.front().is_some_and(|w| w.lane == out[0].lane) {
-        out.extend(f.waiting.pop_front());
+    while f
+        .waiting
+        .front()
+        .is_some_and(|w| w.lane == out[0].lane && w.joins)
+    {
+        if let Some(mut w) = f.waiting.pop_front() {
+            w.joined = true;
+            out.push(w);
+        }
     }
     out
 }

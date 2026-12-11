@@ -466,20 +466,23 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                     reverse: true,
                     padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x2),
                     children: [
+                      // 이어 답하기의 순서 대기는 그 줄의 "n번째 대기"가 대신한다(건너뛰기는 지금 차례
+                      // 줄에).
                       for (final a in waiting.reversed)
-                        TalkSystemLine(
-                          key: ValueKey('talk-waiting-${talkLaneTag(a)}'),
-                          text:
-                              '${talkLaneName(a)}: '
-                              '${talkWaitingLabel(talk.waitingForHandle(a.agentId, project: a.project))}',
-                          action: TextButton(
-                            key: ValueKey('talk-next-${talkLaneTag(a)}'),
-                            onPressed: talk.online && !_appLocked
-                                ? () => _guard(() => talk.next(a.agentId, project: a.project))
-                                : null,
-                            child: const Text('지금 보내기'),
+                        if (!(a.pendingReply != null && talk.relayHeld(a)))
+                          TalkSystemLine(
+                            key: ValueKey('talk-waiting-${talkLaneTag(a)}'),
+                            text:
+                                '${talkLaneName(a)}: '
+                                '${talkWaitingLabel(talk.waitingForHandle(a.agentId, project: a.project))}',
+                            action: TextButton(
+                              key: ValueKey('talk-next-${talkLaneTag(a)}'),
+                              onPressed: talk.online && !_appLocked
+                                  ? () => _guard(() => talk.next(a.agentId, project: a.project))
+                                  : null,
+                              child: Text(talk.relayHeld(a) ? talkRelaySkip : '지금 보내기'),
+                            ),
                           ),
-                        ),
                       for (final (a, lane) in _awaitingReady(talk.entries).reversed)
                         TalkSystemLine(
                           key: ValueKey('talk-ready-${talkLaneTag(a)}'),
@@ -495,7 +498,15 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                           ),
                         ),
                       for (final (a, w) in pending.reversed)
-                        TalkPendingRow(participant: a, talk: talk, end: w.endAt(now)),
+                        TalkPendingRow(
+                          participant: a,
+                          talk: talk,
+                          end: w.endAt(now),
+                          endReason: w.endReason,
+                          onSkip: talk.online && !_appLocked
+                              ? () => _guard(() => talk.skipTurn(a))
+                              : null,
+                        ),
                       // 새 것부터(목록이 뒤집혀 있다). 날이 바뀌는 자리마다 그 항목 위에 날짜 구분선.
                       for (var i = items.length - 1; i >= 0; i--) ...[
                         _item(items[i]),
@@ -571,6 +582,15 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                   '${m.detail == null ? '' : ' · ${serverToken(m.detail!, maxChars: 60)}'}',
             )
           : const SizedBox.shrink(),
+    // 이어 답하기의 건너뜀: "Claude 응답 없음 · Codex로 넘어감".
+    TalkMessage m when m.code == 'relay.skipped' => TalkSystemLine(
+      key: ValueKey('talk-relay-skip-note-${m.seq}'),
+      text: talkRelaySkipNote(
+        displayRemoteName(_nameOf(m.agentId!)),
+        m.detail,
+        m.relayNext == null ? null : displayRemoteName(_nameOf(m.relayNext!)),
+      ),
+    ),
     TalkMessage m => TalkSystemLine(
       text: m.agentId == null
           ? talkNoticeLabel(m.code!)

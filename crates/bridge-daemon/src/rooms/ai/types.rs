@@ -306,6 +306,25 @@ pub enum AiEvent {
         previous_holder: String,
         by_device_id: String,
     },
+    /// A mark of the room's reply source (design `ai-cli-rooms.md` §6.1a), after that poll's
+    /// output: internal only, **never stored or sent** (dropped by the sequencer and the
+    /// forwarder). The AI talk group's relay reads it (design `ai-talk-group.md` §6.1).
+    ReplyMark {
+        room_id: String,
+        generation: u32,
+        mark: ReplyMark,
+    },
+}
+
+/// See [`AiEvent::ReplyMark`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyMark {
+    /// A session log is tied now: the lane's replies come from it, and so do its turn ends.
+    Bound,
+    /// The tied log is no longer followed (the screen again).
+    Unbound,
+    /// The tied log showed a turn ending (`reply::Line::turn_end`).
+    TurnEnd,
 }
 
 /// Refusal of a room command. Nothing was queued or changed.
