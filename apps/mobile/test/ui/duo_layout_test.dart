@@ -5,6 +5,7 @@ import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 import 'package:agettalk/dev/fake_approval_key_store.dart';
 import 'package:agettalk/session/room_repository.dart';
 import 'package:agettalk/ui/layout/duo_layout.dart';
+import 'package:agettalk/ui/screens/ai_talk_screen.dart';
 import 'package:agettalk/ui/screens/room_list_screen.dart';
 import 'package:agettalk/ui/screens/room_screen.dart';
 import 'package:agettalk/ui/theme.dart';
@@ -12,6 +13,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../support/fake_bridge.dart';
+import '../support/talk_frames.dart';
 
 const _probe = ValueKey('probe');
 
@@ -129,6 +131,73 @@ void main() {
       await t.pump(const Duration(milliseconds: 300));
       expect(find.byType(RoomScreen), findsOneWidget);
       expect(find.byKey(const ValueKey('detail-empty')), findsNothing);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('wide: an AI talk room opens in the second pane, the list stays, back clears the pane', (t) async {
+      _view(t, const Size(1000, 700));
+      const epoch = '0123456789abcdef0123456789abcdef';
+      final connector = FakeConnector(historyEpoch: epoch, aiGroup: true);
+      final repo = RoomRepository(
+        bridgeId: fbBridgeId,
+        deviceId: fbDeviceId,
+        displayName: 'PC',
+        connector: connector,
+        approvalKeys: FakeApprovalKeyStore(),
+        monotonic: () => Duration.zero,
+        wallClock: () => DateTime.utc(2026, 12, 7),
+      );
+      addTearDown(repo.dispose);
+      Future<void> flush() async {
+        for (var i = 0; i < 4; i++) {
+          await t.pump(const Duration(milliseconds: 10));
+        }
+      }
+
+      await repo.connect();
+      await flush();
+      final bridge = connector.current;
+      bridge.event('room.list.result', {
+        'rooms': [groupState(), roomStatePayload()],
+      }, crid: bridge.crid(bridge.last('room.list')));
+      await flush();
+      bridge.event('sync.complete', {
+        'sequence': 0,
+        'historyEpoch': epoch,
+        'historyUnavailable': <String>[],
+      }, crid: bridge.crid(bridge.last('sync.request')));
+      await flush();
+
+      await t.pumpWidget(_app(RoomListScreen(repo: repo)));
+      await t.pump(const Duration(milliseconds: 50));
+      await t.pump(const Duration(milliseconds: 50));
+      const tileKey = ValueKey('ai-talk-tile-$talkGroup');
+      expect(find.byKey(tileKey), findsOneWidget);
+      expect(find.byKey(const ValueKey('detail-empty')), findsOneWidget);
+
+      await t.tap(find.byKey(tileKey));
+      await t.pump(const Duration(milliseconds: 50));
+      await t.pump(const Duration(milliseconds: 300));
+      // 대화는 둘째 영역(오른쪽)에 열리고, 목록은 첫 영역에 그대로 있다.
+      expect(find.byType(AiTalkScreen), findsOneWidget);
+      expect(find.byKey(const ValueKey('detail-empty')), findsNothing);
+      expect(find.byType(RoomListScreen), findsOneWidget);
+      expect(find.byKey(tileKey), findsOneWidget);
+      final listRight = t.getTopRight(find.byKey(tileKey)).dx;
+      expect(t.getTopLeft(find.byType(AiTalkScreen)).dx, greaterThanOrEqualTo(listRight));
+      // 목록에서 열린 방이 강조된다.
+      final tileMaterial = t.widget<Material>(
+        find.ancestor(of: find.byKey(tileKey), matching: find.byType(Material)).first,
+      );
+      expect(tileMaterial.type, MaterialType.canvas);
+
+      // 뒤로 가기: 목록은 남고 둘째 영역만 비운다.
+      await t.binding.handlePopRoute();
+      await t.pump(const Duration(milliseconds: 50));
+      await t.pump(const Duration(milliseconds: 300));
+      expect(find.byType(AiTalkScreen), findsNothing);
+      expect(find.byKey(const ValueKey('detail-empty')), findsOneWidget);
+      expect(find.byType(RoomListScreen), findsOneWidget);
       await t.pumpWidget(const SizedBox());
     });
 

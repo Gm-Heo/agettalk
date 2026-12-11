@@ -2144,3 +2144,48 @@ async fn a_replaced_folder_is_folder_missing() {
     assert_eq!(g.r.launch.prepares.load(Ordering::SeqCst), prepares);
     assert_eq!(g.talk.made.lock().unwrap().len(), 1);
 }
+
+/// Device report 2026-12-11 (Claude Code's folder trust menu in a lane of a chat room,
+/// `approval.stale`): the challenge binds the lane, the ACL is the group's (SEC-TALK-04), read
+/// at sign time under the lane's id. Signed with the approved key it is consumed and written;
+/// a device whose `exec` the group takes back after its challenge is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lane_cursor_menu_signature_is_consumed_with_the_group_acl() {
+    use super::approve as ap;
+    const TRUST: &str = "Trust?\r\n\u{276f} No, exit\r\n  Yes, I trust this folder\r\n";
+    let g = group_rig().await;
+    let (_ga, mut rx) = g.r.live.register(A);
+    let gid = group(&g).await;
+    let (lane, term) = start(&g, &mut rx, &gid, &g.a1).await;
+    grant_in(&g, &gid, B, &[RoomPermission::View, RoomPermission::Exec]);
+    let key_a = ap::enroll(&g.r, A);
+    let key_b = ap::enroll(&g.r, B);
+    let det = ap::prompt(&g.r, &mut rx, &lane, TRUST.as_bytes()).await;
+    assert_eq!(det["kind"], "menu", "{det:?}");
+    let id = det["requestId"].as_str().unwrap().to_owned();
+
+    // B has its challenge, then the group takes `exec` back: refused at sign time.
+    let cb = ap::answer(&g.r, &ap::approver(B), &det, "2", "c-b1").payload;
+    assert_eq!(cb["kind"], "ai.approve", "{cb:?}");
+    assert_eq!(cb["roomId"], lane.as_str());
+    g.r.live
+        .rooms
+        .lock()
+        .unwrap()
+        .group_acl_for_test(&gid)
+        .unwrap()
+        .revoke(B, RoomPermission::Exec);
+    let refused = ap::sign_cmd(&g.r, &ap::approver(B), &cb, &ap::sign(&key_b, &cb), "c-b2");
+    assert_eq!(code(&refused), "perm.denied");
+    assert!(term.written().is_empty());
+    assert_eq!(g.r.ai().approvals_state(&id), Some("pending"));
+
+    // A, with the group's `exec`: consumed, not `approval.stale`, and written.
+    let ca = ap::answer(&g.r, &ap::approver(A), &det, "2", "c-a1").payload;
+    assert_eq!(ca["kind"], "ai.approve", "{ca:?}");
+    let ok = ap::sign_cmd(&g.r, &ap::approver(A), &ca, &ap::sign(&key_a, &ca), "c-a2");
+    assert_eq!(ok.kind, "approval.resolved", "{:?}", ok.payload);
+    assert_eq!(ok.payload["optionId"], "2");
+    next(&mut rx, ap::resolved(&id, "consumed")).await;
+    until(|| !term.written().is_empty()).await;
+}

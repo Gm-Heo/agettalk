@@ -16,6 +16,7 @@ import '../../protocol/ai_talk.dart' show TalkLimits;
 import '../../protocol/json_guard.dart' show utf8ByteLength;
 import '../../protocol/name_rules.dart';
 import '../../session/room_repository.dart';
+import '../layout/duo_layout.dart';
 import '../talk_icons.dart';
 import '../talk_text.dart';
 import '../theme.dart';
@@ -163,6 +164,13 @@ class _NewChatScreenState extends State<NewChatScreen> {
       if (room == null) return;
       _opened = true;
       _crid = null;
+      // 두 영역이면 만든 방을 둘째 영역에 열고 이 화면은 닫는다(목록이 다시 보인다).
+      final scope = AppLayoutScope.maybeOf(context);
+      if (scope != null && scope.twoPane) {
+        scope.panes.select(repo, room.roomId, kind: PaneKind.talk);
+        Navigator.of(context).pop();
+        return;
+      }
       unawaited(
         Navigator.of(context).pushReplacement(
           MaterialPageRoute<void>(builder: (_) => AiTalkScreen(repo: repo, roomId: room.roomId)),

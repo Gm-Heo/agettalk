@@ -16,7 +16,7 @@ use super::*;
 use crate::rooms::ai::{CONFIRM_WINDOW, DETECT_SETTLE, SNAPSHOT_EVERY};
 
 /// Device permissions of a phone that may answer.
-fn approver(id: &str) -> DeviceRecord {
+pub(super) fn approver(id: &str) -> DeviceRecord {
     device(
         id,
         &[
@@ -29,7 +29,7 @@ fn approver(id: &str) -> DeviceRecord {
 }
 
 /// An approved approval key of `device`.
-fn enroll(r: &Rig, device: &str) -> KeyPair {
+pub(super) fn enroll(r: &Rig, device: &str) -> KeyPair {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let rec = ApprovalKeyRecord {
         device_id: device.into(),
@@ -51,7 +51,12 @@ fn enroll(r: &Rig, device: &str) -> KeyPair {
 }
 
 /// `text` on the screen, seen after the quiet: its `interaction.detected`.
-async fn prompt(r: &Rig, rx: &mut mpsc::Receiver<ServerEvent>, room: &str, text: &[u8]) -> Value {
+pub(super) async fn prompt(
+    r: &Rig,
+    rx: &mut mpsc::Receiver<ServerEvent>,
+    room: &str,
+    text: &[u8],
+) -> Value {
     let h = r.ai().rooms.get(room).unwrap();
     r.clock.advance(SNAPSHOT_EVERY);
     r.launch.last().output(text);
@@ -91,7 +96,13 @@ fn respond(r: &Rig, rec: &DeviceRecord, p: Value, crid: &str) -> ServerEvent {
         .unwrap_or_else(|| error("approval.not_found", Some(crid)))
 }
 
-fn answer(r: &Rig, rec: &DeviceRecord, det: &Value, option: &str, crid: &str) -> ServerEvent {
+pub(super) fn answer(
+    r: &Rig,
+    rec: &DeviceRecord,
+    det: &Value,
+    option: &str,
+    crid: &str,
+) -> ServerEvent {
     respond(
         r,
         rec,
@@ -102,7 +113,7 @@ fn answer(r: &Rig, rec: &DeviceRecord, det: &Value, option: &str, crid: &str) ->
 }
 
 /// The phone's signature over an `ai.approve` challenge, field by field (S10 does the same).
-fn sign(key: &KeyPair, c: &Value) -> String {
+pub(super) fn sign(key: &KeyPair, c: &Value) -> String {
     let s = |k: &str| c[k].as_str().unwrap_or("").to_owned();
     let hex32 = |k: &str| -> [u8; 32] {
         let h = s(k);
@@ -141,7 +152,13 @@ fn sign(key: &KeyPair, c: &Value) -> String {
 }
 
 /// `approval.sign`, as the service routes it.
-fn sign_cmd(r: &Rig, rec: &DeviceRecord, challenge: &Value, sig: &str, crid: &str) -> ServerEvent {
+pub(super) fn sign_cmd(
+    r: &Rig,
+    rec: &DeviceRecord,
+    challenge: &Value,
+    sig: &str,
+    crid: &str,
+) -> ServerEvent {
     let payload = json!({"challengeId": challenge["challengeId"], "signature": sig});
     let raw = serde_json::to_vec(&json!({"type": "approval.sign", "payload": payload})).unwrap();
     let frame = RoomFrame {
@@ -153,7 +170,10 @@ fn sign_cmd(r: &Rig, rec: &DeviceRecord, challenge: &Value, sig: &str, crid: &st
         .expect("an answer")
 }
 
-fn resolved<'a>(id: &'a str, state: &'static str) -> impl Fn(&ServerEvent) -> bool + 'a {
+pub(super) fn resolved<'a>(
+    id: &'a str,
+    state: &'static str,
+) -> impl Fn(&ServerEvent) -> bool + 'a {
     move |e| {
         e.kind == "interaction.resolved"
             && e.payload["requestId"] == id
