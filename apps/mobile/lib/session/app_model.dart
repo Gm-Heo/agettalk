@@ -17,6 +17,7 @@ import '../security/bridge_credential_store.dart';
 import 'bridge_session.dart';
 import 'cert_renewal.dart';
 import 'room_repository.dart';
+import 'talk_auto_start.dart';
 
 /// 이 휴대폰에서 브릿지의 키·인증서·기록을 지운다. 기본은 네이티브 `credential.delete`.
 typedef CredentialDeleter = Future<void> Function(String bridgeId);
@@ -41,6 +42,7 @@ class AppModel extends ChangeNotifier {
       connector: DevFakeConnector(),
       approvalKeys: FakeApprovalKeyStore(),
       isDevFake: true,
+      talkAutoStart: TalkAutoStartPrefs.shared,
     ),
   ]);
 
@@ -106,6 +108,7 @@ class AppModel extends ChangeNotifier {
         approvalKeys: const NativeApprovalKeyStore(),
         autoReconnect: true,
         certRenewer: NativeCertRenewer(c),
+        talkAutoStart: TalkAutoStartPrefs.shared,
       ),
     );
     notifyListeners();

@@ -22,9 +22,10 @@ import '../protocol/ai_talk.dart';
 import '../protocol/incoming_event.dart';
 import '../protocol/rooms.dart' show ApprovalChallenge;
 import '../security/approval_key.dart';
-import 'ai_rooms_controller.dart' show AiLink;
+import 'ai_rooms_controller.dart' show AiLink, AiTimerFactory;
 import 'ai_talk_controller.dart';
 import 'sync_client.dart';
+import 'talk_auto_start.dart';
 
 class AiTalkHub {
   AiTalkHub({
@@ -35,6 +36,8 @@ class AiTalkHub {
     this._clock,
     void Function()? onChanged,
     bool allowGatedSigning = false,
+    this._autoStart,
+    this._timer,
   }) : _forward = forwardLane,
        _keys = approvalKeys,
        _changed = onChanged,
@@ -47,6 +50,8 @@ class AiTalkHub {
   final Duration Function()? _clock;
   final void Function()? _changed;
   final bool _allowGated;
+  final TalkAutoStartPrefs? _autoStart;
+  final AiTimerFactory? _timer;
 
   /// 방 id → 컨트롤러(알게 된 순서).
   final LinkedHashMap<String, AiTalkController> _rooms = LinkedHashMap();
@@ -104,6 +109,8 @@ class AiTalkHub {
       clock: _clock,
       onChanged: _changed,
       allowGatedSigning: _allowGated,
+      autoStart: _autoStart,
+      timer: _timer,
     );
     final l = _link, d = _deviceId;
     if (l != null && d != null) {

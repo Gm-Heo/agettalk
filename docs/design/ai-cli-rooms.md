@@ -104,6 +104,12 @@
 
 기본 환경(N3): `env_clear()` 뒤 Windows는 `SystemRoot, SystemDrive, windir, ComSpec, PATHEXT, PATH, TEMP, TMP, USERPROFILE, HOMEDRIVE, HOMEPATH, APPDATA, LOCALAPPDATA, USERNAME, PROCESSOR_ARCHITECTURE, NUMBER_OF_PROCESSORS`, Unix는 `PATH, HOME, USER, LOGNAME, LANG, LC_ALL(있으면), TMPDIR, SHELL`만 넣는다. 공통으로 `TERM=xterm-256color`, `COLORTERM` 없음. 공통으로 고정값 `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1`도 넣는다(2026-12-11): Claude Code가 설정(`"tui": "fullscreen"`)과 무관하게 주 화면에 그리게 해서, 대체 화면이면 응답 블록이 하나도 만들어지지 않는(§6.1 screen 모드) 문제를 막는다. Bridge 정보를 담지 않는 고정값이고, 다른 프로그램은 무시하며, 프로필이 같은 이름을 선언하면 그 값이 이긴다. `AGETTALK_*` 같은 Bridge 내부 변수는 절대 넘기지 않는다.
 
+**CLI 자체 업데이트 끔 (SEC-PROC-11, 2026-12-11).** Bridge가 띄우는 모든 1:1 AI 방과 단체방 lane은 CLI의 자체 업데이트 확인을 끈 채 시작한다. Codex 단체방 lane이 시작 화면에 업데이트 메뉴(`› 1. Update now (runs \`powershell -ExecutionPolicy Bypass -c '…; irm https://chatgpt.com/codex/install.ps1 | iex'\`)`, 기본값 1번)를 띄웠고, 그 위에 쓴 채팅 메시지의 Enter가 기본값을 골라 원격 설치 스크립트가 실행되었다. 업데이트는 소유자가 PC에서 직접 한다.
+- **Codex** (`adapterKind: codex`): `-c check_for_update_on_startup=false`(codex.exe 0.175에 있는 키). Bridge 인자 순서는 그대로: 하위 명령(`resume <id>`)이 먼저, 그다음 이 인자, 그다음 MCP `-c` 인자, 그다음 프로필 인자(`rooms/ai/mod.rs` `with_bridge_args`·`no_update_args`).
+- **Claude Code**: 기본 환경에 고정값 `DISABLE_AUTOUPDATER=1`(`bridge_pty::env::NO_AUTOUPDATE`, 모든 자식). `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`은 다른 기능도 끄므로 쓰지 않는다.
+- **Gemini**: 넣지 않음. 자동 업데이트·알림을 끄는 설정 키를 이 PC에서 확인하지 못했고(CLI·소스 없음), 모르는 키는 CLI 시작 때 설정 오류가 될 수 있다(**장치 검증 필요**).
+- 소유자의 프로필이 같은 키(인자에 `check_for_update_on_startup`, 환경에 `DISABLE_AUTOUPDATER`)를 이미 정하면 그 값이 이기고 Bridge는 덧붙이지 않는다. `adapterKind`가 `generic`인 프로필은 Codex 인자를 받지 않는다(환경 값은 받음).
+
 ### 3.2 digest
 `LP("agettalk-exec-profile-v1") ‖ LP(profileId) ‖ LP(class) ‖ LP(canonicalPath) ‖ LP(fileSha256) ‖ entryFiles(정렬, 경로+해시) ‖ args(개수+각 LP) ‖ resumeArgs ‖ cwdChoices ‖ env.set(정렬) ‖ env.pass 이름(정렬) ‖ access ‖ converter ‖ approval ‖ readiness`. `LP`는 PROTOCOL §2.1과 같다. 구현은 `profile.rs::profile_digest_with`와 같은 방식이다. 휴대폰은 digest를 불투명 바이트로 서명만 한다.
 
@@ -306,6 +312,7 @@ CLI 화면 → 감지기/어댑터 → ApprovalEngine.create (source=pty_detecte
 - CLI가 "이미 사용자가 승인했다"고 출력해도 출력일 뿐이다. 승인 상태를 바꾸는 것은 Bridge 엔진뿐이다.
 - 서명(AI-D4): `ChallengeKind::AiApprove = "ai.approve"`를 추가한다. approve-v1 서명 입력 형식은 그대로 두고 필드만 채운다: `target`=프로필 이름, `profileId/profileDigest`=실행 프로필, `cwd`=선택한 작업 폴더, `text`=`rawExcerpt`, `requestId`=승인 requestId, `keyId·hostKey`="". Kotlin·Swift는 새 kind를 표시하도록 고치고 시험 벡터를 추가한다.
 - 기본 자동 승인은 없다. Bridge는 CLI가 승인 없이 하는 일을 막지 못한다. 이 사실을 프로필 등록 화면과 THREAT_MODEL에 적는다.
+- **열린 질문에는 채팅 텍스트를 쓰지 않는다 (SEC-PROC-12, 2026-12-11).** CLI 화면에 서버가 답 바이트를 만들 수 있는 질문(번호 메뉴·커서 메뉴·`Press Enter`·커서 줄의 y/n, 곧 카드에 선택지가 있는 것)이 떠 있으면, 차례가 온 텍스트 입력(1:1 `message.send`, 단체방 lane 전달, 작업 실행의 입력)은 쓰지 않고 `message.delivery{failed, reason:"interaction_pending"}`가 된다(대기열에 다시 넣지 않음, 소유자가 카드로 답한 뒤 다시 보냄). 판단은 쓰기 직전(`hand_over`, 방 잠금 안)에 한다: 감지되어 떠 있는 질문, 또는 아직 카드가 되기 전(§6.1 `DETECT_SETTLE`)이라도 지금 화면에서 찾은 같은 종류의 질문. 키(`message.key`)와 카드 답은 그대로 간다. 감지를 끈 프로필(`detectors: off`)과 셸 방은 질문을 찾지 않으므로 이 보호도 없다. 선택지가 없는 카드(서버가 답을 못 만드는 y/n)에는 예전처럼 텍스트로 답할 수 있다. 번호 메뉴는 항목 줄이 CLI 폭을 넘어 다음 줄로 접혀도(라벨 열까지 들여 쓴 줄) 메뉴로 보고, 메뉴 아래에 키 안내 줄(`enter continue · esc skip` 등)이 있으면 커서 위치와 상관없이 메뉴로 본다(전체 화면 CLI는 커서를 숨긴 채 아무 데나 둔다). 번호 메뉴의 답은 숫자 하나뿐이다(Enter 없음).
 
 ### 6.4 클라이언트 → 서버 (AI 방)
 | type | payload | 권한(기기 / 방 ACL) |

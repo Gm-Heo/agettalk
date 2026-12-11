@@ -574,6 +574,7 @@ pub(crate) const DELIVERY_REASONS: &[&str] = &[
     "input_blocked",
     "lease_lost",
     "stale",
+    "interaction_pending",
 ];
 
 // ---------------------------------------------------------------------------------- icons

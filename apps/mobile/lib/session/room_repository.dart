@@ -45,6 +45,7 @@ import 'cert_renewal.dart';
 import 'query_favorites.dart';
 import 'room_models.dart';
 import 'secret_input.dart';
+import 'talk_auto_start.dart';
 
 class _Pending {
   const _Pending(this.type, [this.roomId, this.ref]);
@@ -77,6 +78,7 @@ class RoomRepository extends ChangeNotifier {
     this.profileListTimeout = const Duration(seconds: 10),
     this._aiTimer,
     CertRenewer? certRenewer,
+    this.talkAutoStart,
   }) : _keys = approvalKeys,
        _monotonic = monotonic ?? _defaultMonotonic(),
        _wallClock = wallClock ?? DateTime.now,
@@ -158,6 +160,9 @@ class RoomRepository extends ChangeNotifier {
   );
   final AiTimerFactory? _aiTimer;
 
+  /// 채팅방을 열 때 꺼진 에이전트 자동 시작(설정·이 폰에서 멈춘 기록). 없으면 하지 않는다(시험 기본).
+  final TalkAutoStartPrefs? talkAutoStart;
+
   /// AI 채팅방들 (PROTOCOL.md §12, `ai.group.v1`, 방마다 컨트롤러 하나). seq·재개 지점은 [ai] 의 것을 함께 쓰고, lane 의
   /// 승인·화면·세션 이벤트는 [ai] 로 넘긴다.
   late final AiTalkHub talks = AiTalkHub(
@@ -169,6 +174,8 @@ class RoomRepository extends ChangeNotifier {
     clock: _monotonic,
     onChanged: _notify,
     allowGatedSigning: isDevFake,
+    autoStart: talkAutoStart,
+    timer: _aiTimer,
   );
 
   /// 마지막 `room.create` 결과.

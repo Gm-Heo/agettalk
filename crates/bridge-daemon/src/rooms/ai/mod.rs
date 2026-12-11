@@ -111,8 +111,9 @@ fn new_session_id() -> String {
 /// (`reply::plan_session`: a Claude Code session id, MCP or not, or the conversation a lane
 /// continues, `remembered`), placed together by `mcp_cred::with_lane_mcp_args` (first, or right
 /// after the entry file of a `node cli.js` profile; Codex's `resume <id>` before the MCP ones,
-/// a subcommand leads). All follow the agent's `adapterKind` (outside the digest); none holds
-/// a secret. Returns the session plan and the reply plan of the start.
+/// a subcommand leads), and Codex's update check turned off ([`no_update_args`], after the
+/// session's arguments, before the MCP ones). All follow the agent's `adapterKind` (outside the
+/// digest); none holds a secret. Returns the session plan and the reply plan of the start.
 fn with_bridge_args(
     plan: &mut LaunchPlan,
     p: &StartProfile,
@@ -123,8 +124,15 @@ fn with_bridge_args(
     let kind = p.adapter_kind;
     let base = reply::ReplyPlan::base(kind, &plan.cwd, &plan.env);
     let session = reply::plan_session(kind, &plan.args, remembered, base.as_ref());
+    let no_update = no_update_args(kind, &plan.args);
     let extra: Vec<String> = if kind == bridge_rooms::talk::AdapterKind::Codex {
-        session.args.iter().chain(mcp).cloned().collect()
+        session
+            .args
+            .iter()
+            .cloned()
+            .chain(no_update)
+            .chain(mcp.iter().cloned())
+            .collect()
     } else {
         mcp.iter().chain(&session.args).cloned().collect()
     };
@@ -139,6 +147,24 @@ fn with_bridge_args(
             r
         });
     (session, reply)
+}
+
+/// Codex's config key for its startup update check (present in codex.exe 0.175).
+const CODEX_UPDATE_CHECK_KEY: &str = "check_for_update_on_startup";
+
+/// SEC-PROC-11 (2026-12-11): the arguments that turn a CLI's own startup update check off, for
+/// every room and lane the Bridge starts. Codex shows an update menu at its start whose default
+/// item ("Update now") runs a remote install script; a chat message's Enter once chose it.
+/// Codex only (`-c check_for_update_on_startup=false`); Claude Code gets
+/// `bridge_pty::env::NO_AUTOUPDATE` instead, Gemini nothing (see `mcp_cred/gemini.rs`). None
+/// when the owner's profile arguments already name the key (their value stands, never doubled).
+fn no_update_args(kind: bridge_rooms::talk::AdapterKind, args: &[String]) -> Vec<String> {
+    if kind != bridge_rooms::talk::AdapterKind::Codex
+        || args.iter().any(|a| a.contains(CODEX_UPDATE_CHECK_KEY))
+    {
+        return Vec::new();
+    }
+    vec!["-c".to_owned(), format!("{CODEX_UPDATE_CHECK_KEY}=false")]
 }
 
 /// `room.create` as the caller checked it (device permission `room.create`, protocol fields).

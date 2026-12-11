@@ -10,7 +10,9 @@
 //!   exactly one selection cursor (`❯`, `>`), only while it is what the screen ends with (after
 //!   its last item at most [`MENU_TAIL_ROWS`] rows, blank or key hints) and the cursor stands on
 //!   the selected item's row or below it, at most one row past the last non-blank one (S9
-//!   review: a menu left in earlier output is not a menu); (3b) the same without numbers (a
+//!   review: a menu left in earlier output is not a menu), or anywhere when a key hint row closes
+//!   it (a full-screen CLI hides its cursor; 2026-12-11, Codex's update menu). An item's label
+//!   may wrap onto the rows below it, indented to its label column; (3b) the same without numbers (a
 //!   cursor menu, [`cursor_menu`]: 2 to 8 consecutive items, the selected one `❯ label`, the
 //!   others indented so their labels start in its label's column), under the same end-of-screen
 //!   rule, with the cursor below the items, or on the selected row or an item below it left of
@@ -198,8 +200,9 @@ fn press_enter(line: &str) -> bool {
 
 const SELECTORS: [char; 5] = ['❯', '>', '›', '▸', '→'];
 
-/// `[selector] <1-2 digits>(.|)) <label>`: `(selected, number, label)`.
-fn menu_item(line: &str) -> Option<(bool, u32, String)> {
+/// `[selector] <1-2 digits>(.|)) <label>`: `(selected, number, label, label column in
+/// characters)`.
+fn menu_item(line: &str) -> Option<(bool, u32, String, usize)> {
     let mut t = line.trim_start();
     let mut selected = false;
     if let Some(c) = t.chars().next()
@@ -222,7 +225,18 @@ fn menu_item(line: &str) -> Option<(bool, u32, String)> {
     if label.is_empty() {
         return None;
     }
-    Some((selected, number, label.chars().take(MAX_LABEL).collect()))
+    let col = line[..line.len() - rest.trim_start().len()].chars().count();
+    Some((selected, number, label.chars().take(MAX_LABEL).collect(), col))
+}
+
+/// A row that goes on with a numbered item's label wrapped by the CLI (a label longer than the
+/// terminal is wide, such as Codex's `Update now (runs `…`)`): not blank, not an item itself,
+/// and indented at least to the item's label column `col`.
+fn continues_item(line: &str, col: usize) -> bool {
+    let t = line.trim_end();
+    !t.trim().is_empty()
+        && menu_item(t).is_none()
+        && t.chars().take_while(|c| *c == ' ').count() >= col
 }
 
 /// One row of a cursor menu (items without numbers, moved through with the arrow keys):
@@ -354,37 +368,52 @@ pub fn detect(
     // (3) A menu: two to eight items numbered 1, 2, .. on consecutive rows, exactly one of
     // them with the selection cursor; only as the end of the screen, with the cursor on the
     // selected row or below it (else a list left in earlier output: the rules below apply).
-    let items: Vec<(usize, (bool, u32, String))> = region
+    // An item's label may wrap onto the rows below it (indented to its label column,
+    // [`continues_item`]); those rows belong to it.
+    let items: Vec<(usize, (bool, u32, String, usize))> = region
         .iter()
         .enumerate()
         .filter_map(|(i, r)| menu_item(r).map(|m| (first + i, m)))
         .collect();
     if (2..=MAX_MENU_ITEMS).contains(&items.len()) {
-        let consecutive = items.windows(2).all(|w| w[1].0 == w[0].0 + 1);
+        let wraps = |item: usize, col: usize, r: usize| r > item && continues_item(&rows[r], col);
+        let consecutive = items
+            .windows(2)
+            .all(|w| (w[0].0 + 1..w[1].0).all(|r| wraps(w[0].0, w[0].1.3, r)));
         let numbered = items
             .iter()
             .enumerate()
-            .all(|(k, (_, (_, n, _)))| *n == k as u32 + 1);
+            .all(|(k, (_, (_, n, _, _)))| *n == k as u32 + 1);
         let selected: Vec<usize> = items
             .iter()
-            .filter(|(_, (s, _, _))| *s)
+            .filter(|(_, (s, _, _, _))| *s)
             .map(|(i, _)| *i)
             .collect();
-        let last_item = items[items.len() - 1].0;
+        let (last_row, (_, _, _, last_col)) = &items[items.len() - 1];
+        // The last row of the last item (its label wrapped or not).
+        let mut last_item = *last_row;
+        while last_item < last && wraps(*last_row, *last_col, last_item + 1) {
+            last_item += 1;
+        }
         let at_the_end = last - last_item <= MENU_TAIL_ROWS
             && (last_item + 1..=last).all(|i| rows[i].trim().is_empty() || key_hint(&rows[i]));
+        // A key hint row under it (`Press enter to continue`, `enter continue · esc skip`) says
+        // the menu waits for keys now, wherever the CLI left its (hidden) cursor: a full-screen
+        // CLI such as Codex parks it anywhere. Without one, the cursor must be on the selected
+        // row or below it (else a list left in earlier output).
+        let hinted = (last_item + 1..=last).any(|i| key_hint(&rows[i]));
         let cursor_in = selected
             .first()
-            .is_some_and(|&s| cursor_row >= s && cursor_row <= last + 1);
+            .is_some_and(|&s| hinted || (cursor_row >= s && cursor_row <= last + 1));
         if consecutive && numbered && selected.len() == 1 && at_the_end && cursor_in {
             let top = items[0].0;
             let title_row = (first..top).rev().find(|&i| !rows[i].trim().is_empty());
             let title = title_row.map_or("", |i| rows[i].as_str());
-            let mut keep: Vec<usize> = items.iter().map(|(i, _)| *i).collect();
+            let mut keep: Vec<usize> = (top..=last_item).collect();
             keep.extend(title_row);
             let options = items
                 .iter()
-                .map(|(_, (_, n, label))| Choice {
+                .map(|(_, (_, n, label, _))| Choice {
                     id: n.to_string(),
                     label: label.clone(),
                 })
@@ -842,6 +871,11 @@ mod tests {
         );
         assert_eq!(detect(&r, (6, 2), &none), None);
         assert_eq!(detect(&r, (9, 0), &none), None);
+        // A typed numbered list in the box (its footer names keys): still no menu, the rule
+        // under it is no key hint.
+        let r = rows(&[rule, "❯ 1. first", "  2. second", rule, footer], 12);
+        assert_eq!(detect(&r, (2, 11), &none), None);
+        assert_eq!(detect(&r, (0, 0), &none), None);
         // A real cursor menu still is one with the cursor parked left of an item's label.
         let r = rows(&["Pick", "❯ a", "  b"], 6);
         assert_eq!(
@@ -849,6 +883,84 @@ mod tests {
             Some(InteractionKind::CursorMenu { selected: 0 })
         );
         assert_eq!(detect(&r, (2, 3), &none), None, "in the item's text");
+    }
+
+    /// 2026-12-11, a group lane: Codex 0.175's startup update menu (its first item, the default,
+    /// runs a remote install script) is a menu card, as the terminal shows it: its long first
+    /// label wrapped onto the next row (100 columns) or not (wide), its cursor hidden wherever
+    /// the CLI left it. Answered by a digit only (no Enter).
+    #[test]
+    fn codexs_update_menu_is_a_menu() {
+        let item1 = "› 1. Update now (runs `powershell -ExecutionPolicy Bypass -c \
+                     '$env:CODEX_NON_INTERACTIVE=1; irm https://chatgpt.com/codex/install.ps1 | iex'`)";
+        let head = [
+            "",
+            "  Update available · 0.175.0 → 0.177.1",
+            "",
+            "  Release notes: https://github.com/openai/codex/releases/latest",
+            "",
+        ];
+        let tail = ["  2. Skip", "  3. Skip until next version", "", "  enter continue · esc skip"];
+        // Wide: one row per item.
+        let mut wide: Vec<&str> = head.to_vec();
+        wide.push(item1);
+        wide.extend(tail);
+        // 100 columns: the first label wraps, indented to its label column.
+        let (a, b) = item1.split_at(item1.find(" https://").unwrap());
+        let wrapped_rest = format!("    {b}");
+        let mut narrow: Vec<&str> = head.to_vec();
+        narrow.push(a);
+        narrow.push(wrapped_rest.as_str());
+        narrow.extend(tail);
+        // Narrower still: three rows.
+        let (b1, b2) = b.split_at(b.find(" | iex").unwrap());
+        let (r1, r2) = (format!("    {b1}"), format!("    {b2}"));
+        let mut three: Vec<&str> = head.to_vec();
+        three.extend([a, r1.as_str(), r2.as_str()]);
+        three.extend(tail);
+        for lines in [&wide, &narrow, &three] {
+            let n = lines.len();
+            let r = rows(lines, 40);
+            let hint_end = u16::try_from(display_width(lines[n - 1])).unwrap();
+            // At the end of the hint, below it, on the selected row, at the very top (hidden).
+            for cur in [((n - 1) as u16, hint_end), (n as u16, 0), (5, 0), (0, 0), (39, 0)] {
+                let c = detect(&r, cur, &none).unwrap_or_else(|| panic!("{cur:?} {lines:?}"));
+                assert_eq!(c.kind, InteractionKind::Menu, "{cur:?}");
+                let opts: Vec<_> = c
+                    .options
+                    .iter()
+                    .map(|o| (o.id.as_str(), o.label.as_str()))
+                    .collect();
+                assert_eq!(opts[1..], [("2", "Skip"), ("3", "Skip until next version")]);
+                assert_eq!(opts[0].0, "1");
+                assert!(opts[0].1.starts_with("Update now (runs `powershell"), "{opts:?}");
+                assert_eq!(
+                    c.title,
+                    "Release notes: https://github.com/openai/codex/releases/latest"
+                );
+                // The whole command is in the excerpt, wrapped rows included.
+                assert!(c.excerpt.contains("install.ps1"), "{}", c.excerpt);
+                assert!(c.excerpt.contains("| iex'`)"), "{}", c.excerpt);
+            }
+        }
+        // Output after it (the menu was answered, the CLI went on): no menu.
+        let mut later = narrow.clone();
+        later.push("Updating Codex via `powershell …`");
+        let r = rows(&later, 40);
+        assert_eq!(detect(&r, (later.len() as u16, 0), &none), None);
+        // A wrapped row not indented to the label column breaks the items apart: no menu.
+        let mut ragged = head.to_vec();
+        ragged.extend([a, " https://x | iex'`)"]);
+        ragged.extend(tail);
+        assert_eq!(detect(&rows(&ragged, 40), (0, 0), &none), None);
+        // Without a key hint under it the cursor rule still applies.
+        let bare: Vec<&str> = narrow[..narrow.len() - 2].to_vec();
+        let r = rows(&bare, 40);
+        assert_eq!(detect(&r, (0, 0), &none), None);
+        assert_eq!(
+            detect(&r, (bare.len() as u16, 0), &none).map(|c| c.kind),
+            Some(InteractionKind::Menu)
+        );
     }
 
     /// A wide character (Hangul, CJK) takes two cells, as the terminal counts it.

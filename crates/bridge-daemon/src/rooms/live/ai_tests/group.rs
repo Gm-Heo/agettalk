@@ -1016,7 +1016,12 @@ async fn a_lane_gets_its_mcp_server_on_its_own_command_line() {
     for (plan, cli) in plans.iter().zip([LaneCli::Claude, LaneCli::Codex]) {
         let env = plan.mcp_env.as_ref().expect("a run token");
         let token = env.pairs()[1].1.to_string_lossy().into_owned();
-        let want = lane_mcp_args(cli, URL);
+        // Codex: its update check off first (SEC-PROC-11), then the server.
+        let mut want: Vec<String> = match cli {
+            LaneCli::Codex => vec!["-c".into(), "check_for_update_on_startup=false".into()],
+            _ => Vec::new(),
+        };
+        want.extend(lane_mcp_args(cli, URL));
         assert_eq!(plan.args[..want.len()], want[..], "{cli:?}");
         assert!(
             plan.args.len() > want.len(),

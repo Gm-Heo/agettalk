@@ -61,6 +61,11 @@ pub enum FailReason {
     /// An answer to a prompt (S9): the prompt was no longer the one shown when its turn came
     /// (other input used it up, the screen changed). Nothing was written.
     Stale,
+    /// A chat text (a device's, a group delivery, a task run's) came up while the CLI shows a
+    /// prompt the owner answers on its card (a menu, `Press Enter`, a yes/no at the cursor):
+    /// never typed into it (SEC-PROC-12, 2026-12-11: an update menu's default was chosen by a
+    /// message's Enter). Nothing was written; keys and answers still go.
+    InteractionPending,
 }
 
 impl FailReason {
@@ -72,6 +77,7 @@ impl FailReason {
             FailReason::LeaseLost => "lease_lost",
             FailReason::HistoryUnavailable => "history_unavailable",
             FailReason::Stale => "stale",
+            FailReason::InteractionPending => "interaction_pending",
         }
     }
 }

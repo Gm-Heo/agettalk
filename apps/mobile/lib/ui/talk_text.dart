@@ -111,6 +111,7 @@ String talkDeliveryReasonLabel(String reason) => switch (reason) {
   'lease_lost' => '입력 권한을 잃음',
   'history_unavailable' => '기록 저장 실패',
   'stale' => '화면이 바뀜',
+  'interaction_pending' => '선택 대기 중: 카드에서 먼저 답하세요',
   'superseded' => '새 메시지로 취소됨',
   _ => '전달 안 됨',
 };

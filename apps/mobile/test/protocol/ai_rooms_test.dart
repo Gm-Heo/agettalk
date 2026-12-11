@@ -5,6 +5,8 @@ import 'package:agettalk/dev/dev_fake_ai.dart' show aiStatePayload;
 import 'package:agettalk/dev/server_frames.dart';
 import 'package:agettalk/protocol/json_guard.dart';
 import 'package:agettalk/protocol/protocol.dart';
+import 'package:agettalk/ui/ai_text.dart' show aiReasonLabel;
+import 'package:agettalk/ui/talk_text.dart' show talkDeliveryReasonLabel;
 import 'package:flutter_test/flutter_test.dart';
 
 import 'fixtures.dart' show throwsProto;
@@ -658,6 +660,14 @@ void main() {
         () => ai('message.delivery', {...valid['message.delivery']!.$1, 'reason': 'not_running'}),
         throwsProto(ProtocolErrorCodes.invalid),
       );
+      // 열린 질문 카드가 있어 쓰지 않은 텍스트(SEC-PROC-12)는 목록 안이다.
+      final pending = ai('message.delivery', {
+        ...valid['message.delivery']!.$1,
+        'reason': 'interaction_pending',
+      }) as AiMessageDelivery;
+      expect(pending.reason, 'interaction_pending');
+      expect(aiReasonLabel('interaction_pending'), '선택 대기 중: 카드에서 먼저 답하세요');
+      expect(talkDeliveryReasonLabel('interaction_pending'), aiReasonLabel('interaction_pending'));
     });
 
     test('stream.gap: interaction_limit form; SSH form unchanged', () {

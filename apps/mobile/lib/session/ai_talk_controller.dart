@@ -27,6 +27,7 @@
 /// - 로그를 남기지 않는다. 원격 텍스트(출력·excerpt·이름)로 명령·라우팅을 만들지 않는다(T66·T68).
 library;
 
+import 'dart:async';
 import 'dart:collection';
 import 'dart:typed_data';
 
@@ -42,11 +43,12 @@ import '../protocol/rooms.dart'
 import '../security/approval_key.dart';
 import '../security/security_exception.dart';
 import 'ai_room_model.dart';
-import 'ai_rooms_controller.dart' show AiLink;
+import 'ai_rooms_controller.dart' show AiLink, AiTimerFactory;
 import 'ai_talk_model.dart';
 import 'pending_reply.dart';
 import 'secret_input.dart';
 import 'sync_client.dart';
+import 'talk_auto_start.dart';
 
 part 'ai_talk_orch.dart';
 
@@ -71,11 +73,15 @@ class AiTalkController {
     Duration Function()? clock,
     void Function()? onChanged,
     bool allowGatedSigning = false,
+    TalkAutoStartPrefs? autoStart,
+    AiTimerFactory? timer,
   }) : _forward = forwardLane,
        _keys = approvalKeys,
        _clock = clock ?? _stopwatchClock(),
        _changed = onChanged,
-       _allowGated = allowGatedSigning;
+       _allowGated = allowGatedSigning,
+       _autoPrefs = autoStart,
+       _timer = timer ?? Timer.new;
 
   static Duration Function() _stopwatchClock() {
     final s = Stopwatch()..start();
@@ -99,6 +105,29 @@ class AiTalkController {
   /// 개발용 가짜 Bridge(가짜 키)에서만 true: 게이트된 종류도 서명 흐름을 끝까지 보인다.
   /// 실제 Bridge 연결에서는 언제나 false(게이트는 [ApproveV1Gates] 가 정한다; 2026-12-10부터 켬).
   final bool _allowGated;
+
+  // ---- 열 때 자동 시작 (설계 ai-talk-group §5.1, PROTOCOL §12 `participant.start`)
+
+  /// 설정·이 폰에서 주인이 멈춘 에이전트. 없으면 자동 시작하지 않는다.
+  final TalkAutoStartPrefs? _autoPrefs;
+  final AiTimerFactory _timer;
+
+  /// 화면이 방을 열었고 아직 자동 시작을 한 번 하지 않았다([roomOpened]).
+  bool _autoArmed = false;
+  Timer? _autoTimer;
+
+  /// 이 연결의 `sync.complete` 를 받았다(그 뒤 참가자 상태가 한꺼번에 온다).
+  bool _linkSynced = false;
+
+  /// 이 연결에서 `participant.state` 를 받은 에이전트(지난 연결의 상태로 시작하지 않는다).
+  final Set<String> _freshAgents = {};
+
+  /// 참가자 상태가 몰려 오는 동안 기다리는 조용한 시간. 이 시간 동안 새 상태가 없으면 한 번 본다.
+  static const Duration autoStartQuiet = Duration(milliseconds: 400);
+
+  /// 마지막 자동 시작에서 `participant.start` 를 보낸 에이전트 수. 화면이 알림을 한 번 보이고
+  /// [takeAutoStarted] 로 지운다.
+  int? autoStarted;
 
   AiLink? _link;
   String? _deviceId;
@@ -748,12 +777,14 @@ class AiTalkController {
     _groupSnapshotted = false;
     _iconInFlight.clear();
     _imagesStop();
+    _autoLinkReset();
   }
 
   /// 연결이 끊겼다. 답을 못 받은 메시지는 `delivery_unknown` 으로 보이고 다시 보내지 않는다.
   /// typing 은 끈다(영속 안 함).
   void onDisconnected() {
     _link = null;
+    _autoLinkReset();
     _orchDisconnected();
     _pending.clear();
     _projectsRequest = null;
@@ -781,6 +812,7 @@ class AiTalkController {
   /// 방이 목록에서 빠졌거나 저장소가 닫힌다. 본문을 지우고 더 보내지 않는다.
   void dispose() {
     _link = null;
+    roomClosed();
     _pending.clear();
     _inviteQueue.clear();
     _items.clear();
@@ -836,6 +868,7 @@ class AiTalkController {
     _restorePages = 0;
     loadOlder();
     _orchUnlocked();
+    _autoMaybe();
   }
 
   void _noteRestore(int seq) {
@@ -914,7 +947,11 @@ class AiTalkController {
         }
         _groupSnapshotted = false;
         // 잠금 해제 때 오프라인이었거나 연결이 끊겨 멈춘 되살리기를 이어 간다.
-        if (crid != null && crid == _sync.inFlight) _continueRestore();
+        if (crid != null && crid == _sync.inFlight) {
+          _continueRestore();
+          _linkSynced = true;
+          _autoMaybe();
+        }
         return false;
       case AiSyncGap() || AiHistoryPageResult():
         return false;
@@ -1186,6 +1223,8 @@ class AiTalkController {
       if (id != null) _iconFailed.remove(id);
       _maybeFetchIcon(p);
     }
+    if (_link != null) _freshAgents.add(s.agentId);
+    _autoMaybe();
   }
 
   void _onRouteError(TalkRouteErrorEvent e) {
@@ -2086,12 +2125,19 @@ class AiTalkController {
       TalkCommands.remove(_requireGroup(), agentId),
       _TalkPending(MessageTypes.groupRemove, agentId),
     );
+    _autoPrefs?.clearStopped(roomId, agentId);
   }
 
   // 채팅방마다 폴더가 하나다(에이전트마다 lane 하나): 명령에 `project` 를 넣지 않는다(Bridge 가 방의
   // 폴더를 쓴다). [project] 인자는 화면이 줄을 고를 때만 쓴다.
 
+  /// 주인의 시작. 이 폰에서 멈춘 기록을 지운다(다음에 열 때 다시 자동 시작 대상).
   void start(String agentId, {String? project}) {
+    _sendStart(agentId);
+    _autoPrefs?.clearStopped(roomId, agentId);
+  }
+
+  void _sendStart(String agentId) {
     _requireUnlocked();
     lastError = null;
     _send(
@@ -2100,12 +2146,100 @@ class AiTalkController {
     );
   }
 
-  /// 멈춤은 잠긴 동안에도 보낸다(줄이는 동작).
+  /// 멈춤은 잠긴 동안에도 보낸다(줄이는 동작). 주인이 멈춘 에이전트는 열 때 자동 시작하지 않는다.
   void stop(String agentId, {String? project}) {
     lastError = null;
     _send(
       TalkCommands.stop(_requireGroup(), agentId),
       _TalkPending(MessageTypes.participantStop, agentId),
+    );
+    _autoPrefs?.markStopped(roomId, agentId);
+  }
+
+  // ------------------------------------------------------------ auto start on open
+
+  /// 화면이 이 방을 열었다(주인의 동작). 설정이 켜져 있으면 이번 열기에 **한 번**, 이 연결의
+  /// 동기화와 참가자 상태를 받은 뒤 꺼진 에이전트에 `participant.start` 를 보낸다
+  /// ([autoStartQuiet] 동안 새 상태가 없을 때). Bridge 는 스스로 lane 을 띄우지 않는다.
+  void roomOpened() {
+    _autoArmed = _autoPrefs?.enabled ?? false;
+    _autoMaybe();
+  }
+
+  /// 화면이 방을 닫았다: 아직 하지 않은 자동 시작을 버린다.
+  void roomClosed() {
+    _autoArmed = false;
+    _autoTimer?.cancel();
+    _autoTimer = null;
+  }
+
+  /// [autoStarted] 를 한 번 꺼낸다(알림용).
+  int? takeAutoStarted() {
+    final n = autoStarted;
+    autoStarted = null;
+    return n;
+  }
+
+  void _autoLinkReset() {
+    _linkSynced = false;
+    _freshAgents.clear();
+    _autoTimer?.cancel();
+    _autoTimer = null;
+  }
+
+  bool get _autoReady =>
+      _autoArmed &&
+      online &&
+      supported &&
+      !_locked &&
+      _linkSynced &&
+      group != null &&
+      _freshAgents.isNotEmpty;
+
+  void _autoMaybe() {
+    if (!_autoReady) return;
+    _autoTimer?.cancel();
+    _autoTimer = _timer(autoStartQuiet, _autoRun);
+  }
+
+  void _autoRun() {
+    _autoTimer = null;
+    if (!_autoReady) return;
+    _autoArmed = false;
+    final prefs = _autoPrefs;
+    if (prefs == null || !prefs.enabled) return;
+    var n = 0;
+    String? failed;
+    for (final a in _agentOrder.toList()) {
+      if (!_autoEligible(a, prefs)) continue;
+      try {
+        _sendStart(a);
+        n++;
+      } on Object {
+        // 보내지 못했다(연결 끊김 등): 남은 것도 지금은 못 보낸다. 다시 시도하지 않는다.
+        failed = 'link.lost';
+        break;
+      }
+    }
+    if (failed != null) lastError = failed;
+    if (n > 0) autoStarted = n;
+    if (n > 0 || failed != null) _changed?.call();
+  }
+
+  /// 자동 시작 대상: 이 연결에서 상태를 받았고, handle 이 있으며, 모든 lane 이 `offline`(끝남·
+  /// 재시작으로 중단)이고, 이 폰에서 주인이 멈추지 않았고, 시작을 기다리는 중이 아니다.
+  /// `installed`(lane 없음)·`needs_reapproval`·`error`·`limited_manual`·시작 중·실행 중은 빼고
+  /// 아무것도 보이지 않는다(기존 화면이 그 상태를 보인다).
+  bool _autoEligible(String agentId, TalkAutoStartPrefs prefs) {
+    if (!_freshAgents.contains(agentId)) return false;
+    final lanes = lanesOf(agentId);
+    if (lanes.isEmpty) return false;
+    for (final l in lanes) {
+      if (!l.hasHandle || !l.hasLane || l.state != TalkAgentState.offline) return false;
+    }
+    if (prefs.ownerStopped(roomId, agentId)) return false;
+    return !_pending.values.any(
+      (p) => p.type == MessageTypes.participantStart && p.ref == agentId,
     );
   }
 

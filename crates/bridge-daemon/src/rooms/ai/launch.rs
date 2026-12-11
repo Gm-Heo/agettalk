@@ -541,12 +541,19 @@ mod tests {
         let env = child_environment(&s, &get).unwrap();
         let n = names(&env);
         let classic = bridge_pty::env::CLASSIC_SCREEN;
-        assert_eq!(n, ["PATH", "TERM", classic.0, "MODE", "API_KEY"]);
+        let no_update = bridge_pty::env::NO_AUTOUPDATE;
+        assert_eq!(
+            n,
+            ["PATH", "TERM", classic.0, no_update.0, "MODE", "API_KEY"]
+        );
         assert!(
             env.iter()
                 .any(|(k, v)| k == "API_KEY" && v.to_string_lossy() == "secret")
         );
         assert!(env.iter().any(|(k, v)| k == classic.0 && v == classic.1));
+        // SEC-PROC-11: Claude Code's auto-updater is off in every room and lane.
+        assert_eq!(no_update, ("DISABLE_AUTOUPDATER", "1"));
+        assert!(env.iter().any(|(k, v)| k == no_update.0 && v == no_update.1));
 
         // A declared name replaces the base entry instead of doubling it.
         s.env_set = vec![EnvVar {
@@ -555,17 +562,22 @@ mod tests {
         }];
         s.env_pass = vec![];
         let env = child_environment(&s, &get).unwrap();
-        assert_eq!(names(&env), ["PATH", classic.0, "TERM"]);
-        assert_eq!(env[2].1, OsString::from("dumb"));
+        assert_eq!(names(&env), ["PATH", classic.0, no_update.0, "TERM"]);
+        assert_eq!(env[3].1, OsString::from("dumb"));
 
-        // So is the fixed renderer switch (the owner's profile has the last word).
-        s.env_set = vec![EnvVar {
-            name: classic.0.into(),
-            value: "0".into(),
-        }];
-        let env = child_environment(&s, &get).unwrap();
-        assert_eq!(names(&env), ["PATH", "TERM", classic.0]);
-        assert_eq!(env[2].1, OsString::from("0"));
+        // So are the fixed switches (the owner's profile has the last word): never doubled.
+        for fixed in [classic.0, no_update.0] {
+            s.env_set = vec![EnvVar {
+                name: fixed.into(),
+                value: "0".into(),
+            }];
+            let env = child_environment(&s, &get).unwrap();
+            assert_eq!(env.iter().filter(|(k, _)| k == fixed).count(), 1, "{fixed}");
+            assert_eq!(
+                env.last().unwrap(),
+                &(OsString::from(fixed), OsString::from("0"))
+            );
+        }
 
         for bad in ["AGETTALK_TOKEN", "agettalk_x"] {
             let mut s = spec();
