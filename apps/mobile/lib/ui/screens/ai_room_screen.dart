@@ -21,6 +21,7 @@ import 'package:flutter/material.dart';
 import '../../protocol/ai_rooms.dart';
 import '../../session/ai_room_model.dart';
 import '../../session/ai_rooms_controller.dart';
+import '../../session/pending_reply.dart';
 import '../../session/room_repository.dart';
 import '../../session/secret_input.dart';
 import '../ai_text.dart';
@@ -34,7 +35,7 @@ import '../widgets/interaction_dock.dart';
 import '../widgets/key_bar.dart';
 import '../widgets/safe_cli_text.dart';
 import '../widgets/safe_markdown.dart';
-import '../widgets/talk_widgets.dart' show TalkTypingDots;
+import '../widgets/talk_widgets.dart' show PendingReplyBubble;
 import '../widgets/terminal_screen_view.dart';
 import '../widgets/ui_kit.dart';
 
@@ -242,8 +243,22 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
     }
   }
 
+  /// 기다림이 "응답이 없습니다"로 바뀔 때 다시 그린다.
+  Timer? _replyTimeout;
+
+  void _armReplyTimeout(PendingReply? w, Duration now) {
+    _replyTimeout?.cancel();
+    _replyTimeout = null;
+    final left = w?.remaining(now);
+    if (left == null) return;
+    _replyTimeout = Timer(left, () {
+      if (mounted) setState(() {});
+    });
+  }
+
   @override
   void dispose() {
+    _replyTimeout?.cancel();
     _lock?.removeListener(_onLock);
     _input.removeListener(_keepDraft);
     _input.dispose();
@@ -408,7 +423,15 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
             if (aiCardVisible(c, dismissed: _dismissed.contains(c), replaced: i < allCards.length - 1)) c,
         ];
         final hasOlderRow = r.hasOlder || r.pageRequestId != null;
-        final ended = const {AiPhase.ended, AiPhase.interrupted, AiPhase.failed}.contains(s.phase);
+        // 답 기다림 말풍선(타임라인 맨 아래): 감지 카드가 떠 있거나(입력창 위 카드가 대신한다) 출력이
+        // delta 로 자라는 중이면 점을 숨긴다. 답 없이 끝났으면 그 자리의 한 줄.
+        final wait = r.pendingReply;
+        final now = repo.monotonicNow();
+        final showWait = wait != null &&
+            (wait.endAt(now) != null || (dockCards.isEmpty && r.openDelta == null));
+        _armReplyTimeout(showWait ? wait : null, now);
+        final lead = showWait ? 1 : 0;
+        final ended =const {AiPhase.ended, AiPhase.interrupted, AiPhase.failed}.contains(s.phase);
         final resumeInfo = repo.execProfileResume(s.profileId);
         if ((s.phase == AiPhase.ended || s.phase == AiPhase.interrupted) && resumeInfo == null && online) {
           _askResume();
@@ -547,7 +570,7 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                 ),
               ),
               Expanded(
-                child: items.isEmpty && !hasOlderRow
+                child: items.isEmpty && !hasOlderRow && !showWait
                     ? Center(
                         child: Padding(
                           padding: const EdgeInsets.all(Space.x6),
@@ -564,8 +587,17 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                         key: const ValueKey('ai-chat-list'),
                         reverse: true,
                         padding: const EdgeInsets.fromLTRB(Space.x3, Space.x2, Space.x3, Space.x2),
-                        itemCount: items.length + (hasOlderRow ? 1 : 0),
-                        itemBuilder: (context, i) {
+                        itemCount: lead + items.length + (hasOlderRow ? 1 : 0),
+                        itemBuilder: (context, at) {
+                          if (showWait && at == 0) {
+                            return PendingReplyBubble(
+                              key: const ValueKey('ai-pending'),
+                              avatar: const AppAvatar(icon: Icons.terminal_rounded, size: 28),
+                              name: displayRemoteName(s.name),
+                              end: wait.endAt(now),
+                            );
+                          }
+                          final i = at - lead;
                           if (i == items.length) return _OlderRow(room: r, onLoad: () => _guard(() => ai.loadOlder(r.roomId)));
                           final item = items[i];
                           final fresh = _appeared[item] != true && i < Motion.appearMaxItems;
@@ -596,17 +628,6 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                         },
                       ),
               ),
-              // 작업 중(출력 중) 표시: 답이 오기 전에도 CLI 가 일하는 동안 점 세 개.
-              if (s.phase == AiPhase.active && r.working)
-                Padding(
-                  key: const ValueKey('ai-working'),
-                  padding: const EdgeInsets.fromLTRB(Space.x4, 0, Space.x4, Space.x1),
-                  child: Semantics(
-                    label: aiWorkingSemantics,
-                    excludeSemantics: true,
-                    child: const Align(alignment: Alignment.centerLeft, child: TalkTypingDots()),
-                  ),
-                ),
               if (showScreen)
                 ConstrainedBox(
                   key: const ValueKey('ai-screen-area'),

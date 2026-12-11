@@ -164,9 +164,10 @@ class _NewChatScreenState extends State<NewChatScreen> {
       if (room == null) return;
       _opened = true;
       _crid = null;
-      // 두 영역이면 만든 방을 둘째 영역에 열고 이 화면은 닫는다(목록이 다시 보인다).
+      // 만든 방을 고른 방으로 정하고 이 화면은 닫는다: 두 영역이면 둘째 영역, 아니면 목록 위
+      // 전체 화면으로 열린다(뒤로 가기는 목록으로).
       final scope = AppLayoutScope.maybeOf(context);
-      if (scope != null && scope.twoPane) {
+      if (scope != null) {
         scope.panes.select(repo, room.roomId, kind: PaneKind.talk);
         Navigator.of(context).pop();
         return;

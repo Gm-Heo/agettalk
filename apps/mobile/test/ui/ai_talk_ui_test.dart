@@ -6,6 +6,7 @@ import 'package:agettalk/ui/screens/ai_talk_screen.dart';
 import 'package:agettalk/ui/screens/room_list_screen.dart';
 import 'package:agettalk/ui/talk_text.dart';
 import 'package:agettalk/ui/theme.dart';
+import 'package:agettalk/ui/widgets/talk_widgets.dart' show TalkTypingDots;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -156,6 +157,77 @@ void main() {
     await h.ev(t, 'message.delivery', groupDelivery(), seq: 1);
     expect(find.byKey(const ValueKey('talk-typing-animated')), findsOneWidget);
     await t.pumpWidget(const SizedBox());
+  });
+
+  group('reply dots', () {
+    final dots = find.byKey(const ValueKey('talk-typing-$agentClaude'));
+    final ended = find.byKey(const ValueKey('pending-reply-end'));
+
+    Future<TalkUi> sent(WidgetTester t, {int times = 1}) async {
+      phone(t);
+      final h = TalkUi();
+      await h.online(t);
+      await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
+      await flush(t);
+      await h.ev(t, 'room.state', laneState(), seq: 1);
+      expect(dots, findsNothing);
+      for (var i = 0; i < times; i++) {
+        await t.enterText(find.byKey(const ValueKey('talk-input')), '@claude hi $i');
+        await t.pump();
+        await t.tap(find.byKey(const ValueKey('talk-send')));
+        await flush(t);
+      }
+      return h;
+    }
+
+    testWidgets('sending to an agent shows its dots at once; its reply replaces them', (t) async {
+      final h = await sent(t);
+      expect(dots, findsOneWidget);
+      expect(find.descendant(of: dots, matching: find.byType(TalkTypingDots)), findsOneWidget);
+      expect(find.byKey(const ValueKey('talk-typing-$agentCodex')), findsNothing, reason: 'not a target');
+      final crid = h.bridge.crid(h.bridge.last('message.send'));
+      await h.ev(t, 'message.user', groupUser(deviceId: fbDeviceId, clientRequestId: crid), seq: 5);
+      await h.ev(t, 'message.delivery', groupDelivery(), seq: 6);
+      expect(dots, findsOneWidget, reason: 'still waiting after delivery');
+      await h.ev(t, 'message.output', laneOutput('o1', 'from claude'), seq: 7);
+      expect(dots, findsNothing);
+      expect(ended, findsNothing);
+      expect(find.text('from claude'), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('several sends show one bubble per agent', (t) async {
+      final h = await sent(t, times: 3);
+      expect(h.bridge.ofType('message.send').length, 3);
+      expect(dots, findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a pending card hides the dots and the dock shows it', (t) async {
+      final h = await sent(t);
+      await h.ev(t, 'interaction.detected', laneDetected(), seq: 3);
+      expect(dots, findsNothing);
+      expect(find.byKey(const ValueKey('ai-dock')), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('link loss turns the bubble into "연결이 끊겼습니다"', (t) async {
+      final h = await sent(t);
+      h.bridge.drop();
+      await flush(t);
+      expect(find.byType(TalkTypingDots), findsNothing);
+      expect(ended, findsOneWidget);
+      expect(find.textContaining(pendingReplyLinkLost), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('the lane stopping turns the bubble into "에이전트가 멈췄습니다"', (t) async {
+      final h = await sent(t);
+      await h.ev(t, 'session.ended', laneSessionEnded(), seq: 3);
+      expect(find.byType(TalkTypingDots), findsNothing);
+      expect(find.textContaining(pendingReplyStopped), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
   });
 
   testWidgets('route_error card: choosing a name fixes the draft and sends nothing', (t) async {

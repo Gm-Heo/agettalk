@@ -8,6 +8,7 @@ library;
 import '../protocol/ai_rooms.dart';
 import '../protocol/json_guard.dart';
 import '../protocol/rooms.dart' show ApprovalChallenge;
+import 'pending_reply.dart';
 
 /// `verificationLevel: "detected"` 카드에 언제나 함께 보여 주는 문구(§11.5, SEC-APPR-06).
 const String aiDetectedNotice =
@@ -393,6 +394,9 @@ class AiRoom {
   /// (claude·codex)은 답이 오기 전 화면 블록을 보내지 않으므로, 이것으로 "작업 중"을 보인다.
   bool get working => activitySeen && !quiet;
 
+  /// 보낸 뒤 답을 기다리는 표시(클라이언트 전용, [PendingReply]). 없으면 null.
+  PendingReply? pendingReply;
+
   final AiScreenView screen = AiScreenView();
 
   /// 진행 중인 `history.page` 요청.
@@ -461,6 +465,7 @@ class AiRoom {
   }
 
   void clearItems() {
+    pendingReply = null;
     items.clear();
     _seqs.clear();
     _bytes = 0;

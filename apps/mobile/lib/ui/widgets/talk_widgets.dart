@@ -15,6 +15,7 @@ import '../../protocol/ai_talk_routing.dart';
 import '../../session/ai_room_model.dart' show AiDelivery;
 import '../../session/ai_talk_controller.dart';
 import '../../session/ai_talk_model.dart';
+import '../../session/pending_reply.dart';
 import '../talk_icons.dart';
 import '../talk_text.dart';
 import '../theme.dart';
@@ -182,44 +183,105 @@ class _TalkTypingDotsState extends State<TalkTypingDots> with SingleTickerProvid
   }
 }
 
-/// 에이전트 한 명의 typing 줄(아바타 + 점 말풍선).
-class TalkTypingRow extends StatelessWidget {
-  const TalkTypingRow({super.key, required this.participant, required this.talk});
-  final TalkParticipant participant;
-  final AiTalkController talk;
+/// 답 없이 끝난 기다림의 한 줄.
+String pendingReplyEndLabel(PendingReplyEnd e) => switch (e) {
+  PendingReplyEnd.linkLost => pendingReplyLinkLost,
+  PendingReplyEnd.stopped => pendingReplyStopped,
+  PendingReplyEnd.noReply => pendingReplyNone,
+};
+
+/// 보낸 뒤 답을 기다리는 말풍선(에이전트 쪽, 타임라인 맨 아래): 아바타·이름·점 세 개. 답 없이
+/// 끝났으면([end]) 그 자리에서 짧은 한 줄로 바뀐다. 단체방·1:1 AI 방이 함께 쓴다.
+class PendingReplyBubble extends StatelessWidget {
+  const PendingReplyBubble({
+    super.key,
+    required this.avatar,
+    required this.name,
+    required this.end,
+  });
+
+  final Widget avatar;
+
+  /// 표시 이름(이미 다듬은 글자).
+  final String name;
+  final PendingReplyEnd? end;
 
   @override
   Widget build(BuildContext context) {
+    final e = end;
+    if (e != null) {
+      return TalkSystemLine(
+        key: const ValueKey('pending-reply-end'),
+        text: '$name: ${pendingReplyEndLabel(e)}',
+      );
+    }
     final p = AppPalette.of(context);
     return Semantics(
-      label: '${talkLaneName(participant)} $talkTypingSemantics',
+      label: '$name $talkTypingSemantics',
       excludeSemantics: true,
       child: Padding(
-        key: ValueKey('talk-typing-${talkLaneTag(participant)}'),
         padding: const EdgeInsets.symmetric(vertical: Space.x1),
         child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            TalkAvatar(participant: participant, talk: talk, size: 24),
+            avatar,
             const SizedBox(width: Space.x2),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x3),
-              decoration: BoxDecoration(
-                color: p.surface,
-                border: Border.all(color: p.border),
-                borderRadius: const BorderRadius.only(
-                  topLeft: Radius.circular(Radii.bubbleTail),
-                  topRight: Radius.circular(Radii.bubble),
-                  bottomLeft: Radius.circular(Radii.bubble),
-                  bottomRight: Radius.circular(Radii.bubble),
-                ),
+            Flexible(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(color: p.textMuted),
+                  ),
+                  const SizedBox(height: Space.x1),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x3),
+                    decoration: BoxDecoration(
+                      color: p.surface,
+                      border: Border.all(color: p.border),
+                      borderRadius: const BorderRadius.only(
+                        topLeft: Radius.circular(Radii.bubbleTail),
+                        topRight: Radius.circular(Radii.bubble),
+                        bottomLeft: Radius.circular(Radii.bubble),
+                        bottomRight: Radius.circular(Radii.bubble),
+                      ),
+                    ),
+                    child: const TalkTypingDots(),
+                  ),
+                ],
               ),
-              child: const TalkTypingDots(),
             ),
           ],
         ),
       ),
     );
   }
+}
+
+/// 단체방에서 에이전트 줄 하나의 답 기다림 말풍선.
+class TalkPendingRow extends StatelessWidget {
+  const TalkPendingRow({
+    super.key,
+    required this.participant,
+    required this.talk,
+    required this.end,
+  });
+  final TalkParticipant participant;
+  final AiTalkController talk;
+  final PendingReplyEnd? end;
+
+  @override
+  Widget build(BuildContext context) => KeyedSubtree(
+    key: ValueKey('talk-typing-${talkLaneTag(participant)}'),
+    child: PendingReplyBubble(
+      avatar: TalkAvatar(participant: participant, talk: talk, size: 28),
+      name: talkLaneName(participant),
+      end: end,
+    ),
+  );
 }
 
 /// 내(또는 다른 기기의) 메시지.

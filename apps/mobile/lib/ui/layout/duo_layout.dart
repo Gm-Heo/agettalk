@@ -10,9 +10,10 @@
 /// 구성(바깥→안):
 /// 1. 컷아웃 inset(iOS 외): 가장자리에 붙은 컷아웃·시스템 padding 만큼 좌우를 들인다. iOS 는
 ///    duo_rail_kit 이 상태 영역을 처리하므로 여기서 또 들이지 않는다(이중 inset 방지).
-/// 2. 사이드바 + 본문: 사이드바가 필요하면(iOS 시스템 가장자리, 또는 폭 600dp 이상) 한쪽에 사이드바,
+/// 2. 사이드바 + 본문: 사이드바가 필요하면(iOS 시스템 가장자리, 또는 두 영역일 때) 한쪽에 사이드바,
 ///    나머지가 본문. 본문에서는 그 가장자리 padding 을 뺀다.
-/// 3. 본문: 접힘이 있거나 넓으면 첫 영역(Navigator: 방 목록)과 둘째 영역(고른 방), 아니면 첫 영역만.
+/// 3. 본문: 두 영역([useTwoPanes])이면 첫 영역(Navigator: 방 목록)과 둘째 영역(고른 방), 아니면
+///    첫 영역에 목록, 방을 고르면 그 위에 전체 화면으로 방. 고른 방은 [PaneController] 하나가 정한다.
 library;
 
 import 'dart:math' as math;
@@ -31,11 +32,28 @@ import '../theme.dart';
 import '../widgets/app_rail.dart';
 import '../widgets/ui_kit.dart';
 
-/// 이 폭(dp) 이상이면 사이드바와 두 영역을 쓴다.
-const double kWideBreakpoint = 600;
+/// 두 영역 각각에 필요한 최소 폭(dp). 이보다 좁아지면 한 영역(휴대폰처럼)으로 쓴다.
+const double kMinPaneWidth = 360;
 
 /// 사이드바 폭(시스템 가장자리가 아닐 때).
 const double kRailWidth = 76;
+
+/// 두 영역(목록 + 고른 방)으로 쓸지 정한다. 사이드바도 이때만 둔다(iOS 시스템 가장자리 제외).
+///
+/// - 틈이 있는 힌지(폭 > 0)는 내용이 걸칠 수 없으므로 항상 나눈다.
+/// - 세로로 긴 창(펼친 폴더블을 세로로 든 경우 등)은 영역이 좁고 길어지므로 한 영역.
+/// - 가로 창: 반쯤 접힌 접힘이 있으면 그 접힘을 따라 나눈다(좌우일 때는 양쪽이 [kMinPaneWidth]
+///   이상일 때만). 접힘이 없으면 사이드바를 뺀 폭의 절반이 [kMinPaneWidth] 이상일 때만.
+bool useTwoPanes(Size size, FoldDivision? division) {
+  if (division != null && division.bounds.shortestSide > 0) return true;
+  if (size.width <= size.height) return false;
+  if (division != null) {
+    if (division.axis == Axis.horizontal) return true;
+    final b = division.bounds;
+    return math.min(b.left - kRailWidth, size.width - b.right) >= kMinPaneWidth;
+  }
+  return (size.width - kRailWidth) / 2 >= kMinPaneWidth;
+}
 
 /// 앱 전체를 감싼다(MaterialApp 바깥). iOS 에서만 접힘 정보를 MediaQuery 로 올린다.
 class DuoBridgeHost extends StatelessWidget {
@@ -133,11 +151,20 @@ class PaneSelection {
   /// 이 저장소의 이 종류·방이 열려 있다(목록 강조용).
   bool isOf(RoomRepository r, String id, PaneKind k) =>
       identical(repo, r) && roomId == id && kind == k;
+
+  /// 방 화면 페이지의 키(같은 방이면 배치가 바뀌어도 같은 화면 상태를 쓴다).
+  ValueKey<String> get pageKey => ValueKey('detail-${kind.name}-${repo.bridgeId}-$roomId');
 }
 
+/// 고른 방(하나뿐인 상태). 배치와 무관하다: 두 영역이면 둘째 영역에, 한 영역이면 목록 위
+/// 전체 화면으로 이 상태에서 그린다. 방을 열 때 Navigator 에 직접 push 하지 않는다(배치가
+/// 바뀌면 같은 방이 두 번 보이거나 엉뚱한 쪽에 남는다).
 class PaneController extends ChangeNotifier {
   bool _disposed = false;
   PaneSelection? _selected;
+
+  /// 고른 방을 그리는 Navigator. 배치가 바뀌어도 같은 Navigator(같은 방 화면 상태)를 옮긴다.
+  final detailNavigatorKey = GlobalKey<NavigatorState>(debugLabel: 'detail-navigator');
 
   @override
   void dispose() {
@@ -146,6 +173,15 @@ class PaneController extends ChangeNotifier {
   }
 
   PaneSelection? get selected => _selected;
+
+  /// 뒤로 가기: 방 안에서 연 화면·대화상자부터 닫고(방 화면이 막으면 그대로 둔다), 남은 게
+  /// 없으면 방을 닫는다(목록으로).
+  Future<void> back() async {
+    if (_disposed || _selected == null) return;
+    final nav = detailNavigatorKey.currentState;
+    if (nav != null && await nav.maybePop()) return;
+    clear();
+  }
 
   void select(RoomRepository repo, String roomId, {PaneKind kind = PaneKind.room}) {
     if (_disposed) return;
@@ -268,23 +304,47 @@ class _ShellState extends State<_Shell> {
   @override
   Widget build(BuildContext context) {
     final data = MediaQuery.of(context);
+    final division = FoldGeometry.of(context).division;
+    final twoPane = useTwoPanes(data.size, division);
     final layout = RailLayout.of(
       context,
-      showsRailByWidth: (w) => w >= kWideBreakpoint,
+      showsRailByWidth: (_) => twoPane,
       railWidth: kRailWidth,
     );
-    final division = FoldGeometry.of(context).division;
-    final twoPane = division != null || data.size.width >= kWideBreakpoint;
     final hasRail = layout.placement != null;
 
     final nav = KeyedSubtree(key: _navKey, child: widget.child);
+    // 고른 방은 한 곳에만 그린다: 두 영역이면 둘째 영역, 아니면 목록 위 전체 화면.
     final body = FoldSplitView(
-      first: _PaneSize(child: nav),
-      second: _PaneSize(child: _DetailPane(panes: _panes, vertical: division?.axis == Axis.horizontal)),
+      first: _PaneSize(
+        child: ListenableBuilder(
+          listenable: _panes,
+          builder: (context, _) {
+            final covered = !twoPane && _panes.selected != null;
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                // 전체 화면 방 아래의 목록은 화면 낭독기에서 뺀다(뒤로 밀 때는 보인다).
+                ExcludeSemantics(excluding: covered, child: nav),
+                if (!twoPane) _DetailPane(panes: _panes, overlay: true, vertical: false),
+              ],
+            );
+          },
+        ),
+      ),
+      second: twoPane
+          ? _PaneSize(
+              child: _DetailPane(
+                panes: _panes,
+                overlay: false,
+                vertical: division?.axis == Axis.horizontal,
+              ),
+            )
+          : const SizedBox.shrink(),
       unfoldedBuilder: (context, first, second) {
         if (!twoPane) return first;
         final w = math.max(0.0, MediaQuery.sizeOf(context).width);
-        final left = w >= kWideBreakpoint * 1.4 ? (w * 0.38).clamp(340.0, 440.0) : (w * 0.5);
+        final left = w >= 840 ? (w * 0.38).clamp(340.0, 440.0) : (w * 0.5);
         return Row(
           children: [
             SizedBox(width: left, child: first),
@@ -302,12 +362,24 @@ class _ShellState extends State<_Shell> {
       panes: _panes,
       rail: _rail,
       child: ListenableBuilder(
-        listenable: _rail,
+        listenable: Listenable.merge([_rail, _panes]),
         builder: (context, _) {
-          final showRail = hasRail && (layout.followsSystemBar || _rail.actions.isNotEmpty);
+          // 한 영역에서 방이 전체 화면이면 목록의 사이드바 동작은 감춘다.
+          final covered = !twoPane && _panes.selected != null;
+          final actions = covered ? const <RailAction>[] : _rail.actions;
+          final showRail = hasRail && (layout.followsSystemBar || actions.isNotEmpty);
           final edge = showRail ? layout.edge : null;
+          // 한 영역으로 정했으면(세로로 든 폴더블 등) 틈 없는 접힘으로 나누지 않는다.
+          final bodyData = twoPane
+              ? data
+              : data.copyWith(
+                  displayFeatures: [
+                    for (final f in data.displayFeatures)
+                      if (f.type == DisplayFeatureType.cutout) f,
+                  ],
+                );
           final content = MediaQuery(
-            data: edge == null ? data : layout.removeRailEdge(data),
+            data: edge == null ? bodyData : layout.removeRailEdge(bodyData),
             child: body,
           );
           return RailSideRow(
@@ -318,7 +390,7 @@ class _ShellState extends State<_Shell> {
                 data: data.copyWith(padding: layout.centredSafeArea),
                 child: showRail
                     ? AppRail(
-                        actions: _rail.actions,
+                        actions: actions,
                         borderOnRight: layout.edge == HorizontalEdge.left,
                         alignBottom: layout.followsSystemBar,
                       )
@@ -350,12 +422,27 @@ class _PaneSize extends StatelessWidget {
   );
 }
 
-/// 둘째 영역: 고른 방(자체 Navigator: 시트·대화상자가 이 영역 안에 뜬다) 또는 빈 상태.
+/// 고른 방(자체 Navigator: 시트·대화상자가 이 영역 안에 뜬다) 또는 빈 상태.
+///
+/// - 두 영역([overlay] false): 둘째 영역에 방 하나, 고른 방이 없으면 빈 상태.
+/// - 한 영역([overlay] true): 목록 위에 겹친다. 맨 아래에 아무것도 그리지 않는 페이지를 두고 그
+///   위에 방 페이지를 올린다: 방을 고르면 밀려 들어오고, 뒤로 가기·iOS 밀어서 뒤로 가기로 방
+///   페이지가 닫히면 아래 목록이 보이며 선택이 풀린다. 방이 없으면 터치는 아래 목록으로 간다.
+///
+/// Navigator 는 [PaneController.detailNavigatorKey] 로 배치가 바뀌어도 옮겨지므로 방 화면 상태가
+/// 남는다.
 class _DetailPane extends StatelessWidget {
-  const _DetailPane({required this.panes, required this.vertical});
+  const _DetailPane({required this.panes, required this.overlay, required this.vertical});
 
   final PaneController panes;
+  final bool overlay;
   final bool vertical;
+
+  void _onDidRemovePage(Page<Object?> page) {
+    // 사용자가 방 페이지를 닫았다(뒤로 가기·밀어서 뒤로 가기·앱 바 뒤로 버튼).
+    final sel = panes.selected;
+    if (sel != null && page.key == sel.pageKey) panes.clear();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -363,7 +450,7 @@ class _DetailPane extends StatelessWidget {
       listenable: panes,
       builder: (context, _) {
         final sel = panes.selected;
-        if (sel == null) {
+        if (sel == null && !overlay) {
           // Material: 위에 Scaffold·DefaultTextStyle 이 없어 Flutter 기본(노란 이중 밑줄) 글꼴이 쓰였다.
           return Material(
             key: const ValueKey('detail-empty'),
@@ -379,20 +466,49 @@ class _DetailPane extends StatelessWidget {
         }
         // Hero 컨트롤러는 Navigator 하나만 쓸 수 있다(앱의 Navigator 가 이미 쓴다).
         return HeroControllerScope.none(
-          child: Navigator(
-            key: ValueKey('detail-${sel.kind.name}-${sel.repo.bridgeId}-${sel.roomId}'),
-            onGenerateRoute: (_) => MaterialPageRoute<void>(
-              builder: (_) => switch (sel.kind) {
-                PaneKind.room => RoomScreen(repo: sel.repo, roomId: sel.roomId),
-                PaneKind.aiRoom => AiRoomScreen(repo: sel.repo, roomId: sel.roomId),
-                PaneKind.talk => AiTalkScreen(repo: sel.repo, roomId: sel.roomId),
-              },
+          // 이 Navigator 의 "뒤로 갈 수 있음" 알림은 앱 Navigator 의 알림을 덮지 않게 막는다
+          // (Android 뒤로 가기는 앱 Navigator → 목록의 PopScope → [PaneController.back] 으로 온다).
+          child: NotificationListener<NavigationNotification>(
+            onNotification: (_) => true,
+            child: Navigator(
+              key: panes.detailNavigatorKey,
+              pages: [
+                if (overlay) const _BasePage(),
+                if (sel != null)
+                  MaterialPage<void>(
+                    key: sel.pageKey,
+                    child: switch (sel.kind) {
+                      PaneKind.room => RoomScreen(repo: sel.repo, roomId: sel.roomId),
+                      PaneKind.aiRoom => AiRoomScreen(repo: sel.repo, roomId: sel.roomId),
+                      PaneKind.talk => AiTalkScreen(repo: sel.repo, roomId: sel.roomId),
+                    },
+                  ),
+              ],
+              onDidRemovePage: _onDidRemovePage,
             ),
           ),
         );
       },
     );
   }
+}
+
+/// 한 영역에서 방 페이지 아래에 두는 빈 페이지: 아무것도 그리지 않고 터치도 막지 않는다.
+class _BasePage extends Page<void> {
+  const _BasePage() : super(key: const ValueKey('detail-base'));
+
+  @override
+  Route<void> createRoute(BuildContext context) => _BaseRoute(this);
+}
+
+class _BaseRoute extends OverlayRoute<void> {
+  _BaseRoute(_BasePage page) : super(settings: page);
+
+  // Navigator 는 경로마다 항목이 하나 이상 있어야 한다. 빈 상자는 그리지도, 터치를 받지도 않는다.
+  @override
+  Iterable<OverlayEntry> createOverlayEntries() => [
+    OverlayEntry(builder: (_) => const SizedBox.shrink()),
+  ];
 }
 
 /// 화면이 사이드바에 놓을 동작을 등록한다. 이 화면이 맨 위일 때만 보인다.
