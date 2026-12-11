@@ -125,7 +125,7 @@ AI CLI 실행 프로필 (PC에서만. 휴대폰은 등록된 프로필을 고르
           [--entry <진입 파일> (여러 번)]  [--arg <인자> (여러 번)]  [--resume-arg <인자> (여러 번)]
           [--cwd <작업 폴더> (0~16번, 단체방은 쓰지 않음)]  [--env 이름=값 (여러 번)]  [--env-pass 이름 (여러 번)]
           [--sign-allow on|off (기본 on)]  [--detectors off|basic (기본 basic)]  [--ttl 30~3600 (기본 300)]
-          [--ready user-confirm|first-output (기본 user-confirm)]  [--pty 행x열 (기본 40x100)]
+          [--ready user-confirm|first-output (기본 first-output)]  [--pty 행x열 (기본 40x100)]
     한 번의 요청은 모든 값을 합쳐 4 KiB까지입니다(인자·환경 변수·경로가 길면 거부됩니다).
     확인이 필요한 변경(셸 등록, 재승인, 넓히는 수정)은 먼저 표로 보여 주고 아무것도 바꾸지 않습니다.
     대화형 콘솔에서는 확인 단어(셸 실행 / 재승인)를 입력하면 같은 명령을 다시 보내 적용합니다.
@@ -365,7 +365,7 @@ fn exec_spec(opts: &[&str]) -> Result<(ExecProfileSpec, Option<ExecConfirm>), St
     let (mut entries, mut args, mut resume) = (Vec::new(), Vec::new(), None::<Vec<ExecArg>>);
     let (mut cwd, mut env_set, mut env_pass) = (Vec::new(), Vec::new(), Vec::new());
     let (mut sign_allow, mut detectors, mut ttl) = (true, ExecDetectors::Basic, None);
-    let (mut readiness, mut pty) = (ExecReadiness::UserConfirm, None);
+    let (mut readiness, mut pty) = (ExecReadiness::FirstOutput, None);
     let (mut confirm_word, mut review) = (None::<&str>, None::<&str>);
     let mut rest = opts;
     while let Some((flag, tail)) = rest.split_first() {

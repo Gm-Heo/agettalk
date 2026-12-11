@@ -417,7 +417,7 @@ class AiRoomsController {
         break;
     }
     if (!sync.accept(seq)) return;
-    _dispatch(p, crid, seq);
+    _dispatch(p, crid, seq, ev.envelope.timestamp);
   }
 
   /// AI 단체방의 lane 이벤트(§12.3). seq 는 단체방 컨트롤러가 이미 받아들였다(같은 [sync]).
@@ -429,7 +429,8 @@ class AiRoomsController {
     _dispatch(p, crid, seq);
   }
 
-  void _dispatch(AiPayload p, String? crid, int? seq) {
+  void _dispatch(AiPayload p, String? crid, int? seq, [DateTime? at]) {
+    final when = at ?? _wallClock();
     final roomId = p.roomId!;
     if (p is AiRoomState) {
       _onRoomState(p, crid, seq);
@@ -464,7 +465,7 @@ class AiRoomsController {
       case AiMessageAccepted():
         _onAccepted(r, p, crid);
       case AiMessageDelta():
-        _onDelta(r, p);
+        _onDelta(r, p, when);
       case AiScreenSnapshot():
         _onScreen(r, p);
       case AiRoomActivity():
@@ -473,16 +474,16 @@ class AiRoomsController {
           ..quiet = p.quiet
           ..quietSinceMs = p.sinceMs;
       case AiLeaseLost():
-        r.add(AiNoticeItem('lease.lost', deviceName: p.byDeviceName));
+        r.add(AiNoticeItem('lease.lost', deviceName: p.byDeviceName)..at = when);
       case AiHistoryUnavailable():
         r.historyBlocked = true;
-        r.add(AiNoticeItem('history.unavailable'));
+        r.add(AiNoticeItem('history.unavailable')..at = when);
       case AiStreamGap():
         _onStreamGap(r, p);
       case AiApprovalResolved():
         _onApprovalResolved(r, p, crid);
       default:
-        _applyPersisted(r, p, seq, live: true);
+        _applyPersisted(r, p, seq, live: true, at: when);
     }
   }
 
@@ -707,11 +708,30 @@ class AiRoomsController {
       mine: true,
       text: text,
       secret: false,
-    );
+    )..at = _wallClock();
     _send(env, _AiPending(MessageTypes.messageSend, roomId, item));
     r.add(item);
     _awaitReply(r, item.clientRequestId);
     return item;
+  }
+
+  /// 사용자가 누른 "재시도": 실패·전달 불명인 내 메시지의 글을 **새 보내기**(새 clientRequestId)로
+  /// 한 번 보낸다. 옛 항목은 [AiUserItem.retried] 로 표시한다. 비밀 메시지는 값이 없어 할 수 없다.
+  /// `delivery_unknown` 은 이미 CLI 에 들어갔을 수 있으므로 화면이 먼저 확인을 받는다.
+  AiUserItem resend(AiUserItem item) {
+    final text = item.text;
+    if (!item.mine || item.secret || text == null || item.retried) {
+      throw StateError('cannot resend this message');
+    }
+    final s = item.shownState;
+    if (s != AiDelivery.failed && s != AiDelivery.deliveryUnknown) {
+      throw StateError('message was not lost');
+    }
+    final r = _rooms.values.where((x) => x.items.contains(item)).firstOrNull;
+    if (r == null) throw StateError('unknown message');
+    final next = sendMessage(r.roomId, text);
+    item.retried = true;
+    return next;
   }
 
   /// 보냈다: 답을 기다리는 점 세 개를 켠다(방마다 하나, 대기열의 메시지가 여럿이어도). 끝난 기다림은
@@ -802,7 +822,7 @@ class AiRoomsController {
       mine: true,
       text: null,
       secret: true,
-    );
+    )..at = _wallClock();
     _pending[enc.clientRequestId] = _AiPending(
       MessageTypes.messageSend,
       roomId,
@@ -1155,7 +1175,7 @@ class AiRoomsController {
     r.openDelta = null;
   }
 
-  void _onDelta(AiRoom r, AiMessageDelta d) {
+  void _onDelta(AiRoom r, AiMessageDelta d, DateTime at) {
     if (d.generation != r.state.generation) return;
     var open = r.openDelta;
     if (open != null && open.messageId != d.messageId) {
@@ -1169,7 +1189,7 @@ class AiRoomsController {
         messageId: d.messageId,
         generation: d.generation,
         text: '',
-      );
+      )..at = at;
       r
         ..add(open)
         ..openDelta = open;
@@ -1233,7 +1253,13 @@ class AiRoomsController {
   }
 
   /// 영속 이벤트(live·replay·snapshot·page). [live] 가 false 면 기록 재생이다.
-  void _applyPersisted(AiRoom r, AiPayload p, int? seq, {required bool live}) {
+  void _applyPersisted(
+    AiRoom r,
+    AiPayload p,
+    int? seq, {
+    required bool live,
+    DateTime? at,
+  }) {
     switch (p) {
       case AiRoomState():
         if (live) _applyState(r, p);
@@ -1245,7 +1271,8 @@ class AiRoomsController {
           r.remove(local);
           local
             ..messageId = p.messageId
-            ..seq = seq;
+            ..seq = seq
+            ..at = at ?? local.at;
           if (local.state == AiDelivery.sending) {
             local.state = AiDelivery.accepted;
           }
@@ -1261,7 +1288,9 @@ class AiRoomsController {
               secret: p.redacted,
               messageId: p.messageId,
               state: AiDelivery.accepted,
-            )..seq = seq,
+            )
+              ..seq = seq
+              ..at = at,
           );
         }
       case AiMessageDelivery():
@@ -1282,6 +1311,7 @@ class AiRoomsController {
           r.add(
             open
               ..seq = seq
+              ..at = at ?? open.at
               ..applyFinal(p),
           );
         } else {
@@ -1298,12 +1328,19 @@ class AiRoomsController {
                   text: '',
                 )
                 ..seq = seq
+                ..at = at
                 ..applyFinal(p),
             );
           }
         }
       case AiInteractionDetected():
-        if (r.card(p.requestId) == null) r.add(AiApprovalCard(p)..seq = seq);
+        if (r.card(p.requestId) == null) {
+          r.add(
+            AiApprovalCard(p)
+              ..seq = seq
+              ..at = at,
+          );
+        }
         // CLI 가 답 대신 확인을 묻는다: 기다림 대신 입력창 위 카드가 보인다.
         if (live) r.pendingReply = null;
       case AiInteractionResolved():
@@ -1338,12 +1375,17 @@ class AiRoomsController {
         }
         r.add(
           AiNoticeItem('session.ended.${p.reason.wire}', number: p.exitCode)
-            ..seq = seq,
+            ..seq = seq
+            ..at = at,
         );
       case AiHistoryCleared():
         _clearRoom(r, 'history.cleared');
         r.hasOlder = false;
-        r.add(AiNoticeItem('history.cleared')..seq = seq);
+        r.add(
+          AiNoticeItem('history.cleared')
+            ..seq = seq
+            ..at = at,
+        );
       default:
         break;
     }
@@ -1461,7 +1503,7 @@ class AiRoomsController {
       if (i == events.length) break;
       final e = events[i];
       if (skip != null && skip(e.seq)) continue;
-      _applyPersisted(r, e.payload, e.seq, live: false);
+      _applyPersisted(r, e.payload, e.seq, live: false, at: e.timestamp);
     }
   }
 }

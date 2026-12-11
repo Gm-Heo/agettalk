@@ -43,6 +43,9 @@ sealed class AiItem {
   /// 기록의 seq (영속 이벤트에서 온 항목). 로컬 항목·비영속 이벤트는 null.
   int? seq;
 
+  /// 보낸(이 기기) 또는 받은(서버 이벤트·기록의 timestamp) 시각. 표시용, 모르면 null.
+  DateTime? at;
+
   /// 메모리 상한 계산용 대략적인 바이트.
   int get approxBytes;
 }
@@ -96,6 +99,9 @@ class AiUserItem extends AiItem {
 
   /// 서버가 같은 `clientRequestId` 의 기존 상태를 돌려줬다.
   bool duplicate = false;
+
+  /// 사용자가 "재시도"로 같은 글을 새 보내기로 다시 보냈다(새 항목이 따로 생긴다).
+  bool retried = false;
 
   /// 표시할 상태. 연결이 끊겨 답을 못 받은 것은 `delivery_unknown` 으로 보인다.
   AiDelivery get shownState =>

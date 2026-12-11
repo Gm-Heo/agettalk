@@ -21,6 +21,7 @@ import '../widgets/command_card.dart';
 import '../widgets/command_input.dart';
 import '../widgets/dev_fake_banner.dart';
 import '../widgets/log_panel.dart';
+import '../widgets/jump_to_latest.dart';
 import '../widgets/room_header.dart';
 import '../widgets/room_prompts.dart';
 import '../widgets/safe_cli_text.dart';
@@ -48,6 +49,9 @@ class _RoomScreenState extends State<RoomScreen> {
 
   /// 이미 한 번 보인 항목(등장 효과는 처음 한 번만).
   final _appeared = Expando<bool>('appeared');
+
+  /// 타임라인 스크롤과 "최신으로" 버튼.
+  final _jump = TimelineJump();
 
   RoomRepository get repo => widget.repo;
 
@@ -80,6 +84,7 @@ class _RoomScreenState extends State<RoomScreen> {
     _tick?.cancel();
     _lock?.removeListener(_onLock);
     _input.dispose();
+    _jump.dispose();
     PrivacyChannel.releaseSecure();
     super.dispose();
   }
@@ -101,6 +106,7 @@ class _RoomScreenState extends State<RoomScreen> {
     try {
       submitTracked(repo, widget.roomId, text);
       _input.clear();
+      _jump.toLatest();
     } on Object catch (_) {
       _snack('보낼 수 없습니다 (연결·입력 길이 확인). 입력은 그대로 남겨 두었습니다.');
     }
@@ -173,6 +179,7 @@ class _RoomScreenState extends State<RoomScreen> {
                 (remaining != null && remaining <= kExpiryWarning));
         final now = repo.monotonicNow();
         final entries = r.timeline.reversed.toList();
+        _jump.observeNewest(entries.isEmpty ? null : entries.first);
         final isSsh = r.info.kind == RoomKind.ssh;
         final mq = MediaQuery.of(context);
         final bodyHeight = mq.size.height - mq.padding.top - kToolbarHeight;
@@ -313,8 +320,11 @@ class _RoomScreenState extends State<RoomScreen> {
               Expanded(
                 child: entries.isEmpty
                     ? _EmptyRoom(connected: connected, isSsh: isSsh)
-                    : ListView.builder(
+                    : JumpToLatestOverlay(
+                      jump: _jump,
+                      child: ListView.builder(
                         key: const ValueKey('chat-list'),
+                        controller: _jump.scroll,
                         reverse: true,
                         padding: const EdgeInsets.fromLTRB(
                           Space.x3,
@@ -348,6 +358,7 @@ class _RoomScreenState extends State<RoomScreen> {
                           );
                         },
                       ),
+                    ),
               ),
               // 하단 고정 영역(비밀번호 입력·입력창)도 높이를 제한한다.
               DecoratedBox(
@@ -385,12 +396,15 @@ class _RoomScreenState extends State<RoomScreen> {
                               Space.x3,
                               Space.x2,
                             ),
-                            child: CommandInput(
-                              controller: _input,
-                              kind: r.info.kind,
-                              enabled: connected,
-                              onRun: _send,
-                              favorites: repo.favorites,
+                            child: FocusJump(
+                              onFocus: _jump.toLatest,
+                              child: CommandInput(
+                                controller: _input,
+                                kind: r.info.kind,
+                                enabled: connected,
+                                onRun: _send,
+                                favorites: repo.favorites,
+                              ),
                             ),
                           ),
                         ),

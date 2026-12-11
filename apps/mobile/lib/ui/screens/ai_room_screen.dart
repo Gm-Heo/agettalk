@@ -28,10 +28,12 @@ import '../ai_text.dart';
 import '../privacy.dart';
 import '../room_text.dart' show formatBytes;
 import '../theme.dart';
+import '../widgets/chat_meta.dart';
 import '../widgets/delivery_chip.dart';
 import '../widgets/dev_fake_banner.dart';
 import '../widgets/interaction_card.dart';
 import '../widgets/interaction_dock.dart';
+import '../widgets/jump_to_latest.dart';
 import '../widgets/key_bar.dart';
 import '../widgets/safe_cli_text.dart';
 import '../widgets/reply_markdown.dart';
@@ -112,6 +114,47 @@ bool aiLeaseHeldByOther(AiLease l, DateTime now) {
 bool aiCanResume(AiPhase phase, bool? profileResume) =>
     (phase == AiPhase.ended || phase == AiPhase.interrupted) && profileResume == true;
 
+/// 내 메시지에 "재시도"(새 보내기)를 보일지: 실패·전달 불명인 내 메시지이고 아직 다시 보내지 않음.
+/// 비밀이면 버튼 대신 "다시 입력해 주세요"를 보인다(값이 없다).
+bool aiLostMessage(AiUserItem item) =>
+    item.mine &&
+    (item.shownState == AiDelivery.failed || item.shownState == AiDelivery.deliveryUnknown);
+
+/// 출력 블록을 복사할 글: 원문 그대로(Markdown 원문). 가린 출력·빈 출력은 null(복사 메뉴 없음).
+String? aiOutputCopyText(AiOutputItem o) =>
+    o.masked || o.text.trim().isEmpty ? null : o.text;
+
+/// "전체 대화 복사": 지금 이 기기에 있는 대화를 `[HH:mm] 이름: 텍스트` 줄로. 비밀 입력·가린 출력·
+/// 카드·안내는 넣지 않는다.
+String aiTranscript(AiRoom r) {
+  final out = StringBuffer();
+  for (final i in r.items) {
+    final String who;
+    final String? text;
+    switch (i) {
+      case AiUserItem u:
+        who = u.mine ? '나' : '다른 기기';
+        text = u.secret ? null : u.text;
+      case AiOutputItem o:
+        who = 'CLI';
+        text = aiOutputCopyText(o);
+      default:
+        continue;
+    }
+    if (text == null || text.trim().isEmpty) continue;
+    final at = i.at;
+    if (out.isNotEmpty) out.writeln();
+    out.write('${at == null ? '' : '[${chatClock(at)}] '}$who: $text');
+  }
+  return out.toString();
+}
+
+/// 타임라인의 날짜 구분선 자리.
+class _DayMark {
+  const _DayMark(this.day);
+  final DateTime day;
+}
+
 class AiRoomScreen extends StatefulWidget {
   const AiRoomScreen({super.key, required this.repo, required this.roomId});
 
@@ -136,6 +179,9 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
 
   /// 사용자가 닫은 실패 카드(같은 객체).
   final Set<AiApprovalCard> _dismissed = Set.identity();
+
+  /// 타임라인 스크롤과 "최신으로" 버튼.
+  final _jump = TimelineJump();
 
   RoomRepository get repo => widget.repo;
   AiRoomsController get ai => repo.ai;
@@ -189,6 +235,21 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
       );
     });
     _snack('초안으로 옮겼습니다. 보내기를 눌러야 보냅니다.');
+  }
+
+  /// "재시도": 같은 글을 새 보내기로 다시 보낸다. `delivery_unknown` 은 이미 CLI 에 들어갔을 수
+  /// 있으므로 먼저 묻는다.
+  Future<void> _resend(AiRoom r, AiUserItem item) async {
+    if (item.shownState == AiDelivery.deliveryUnknown) {
+      if (!await confirmResendUnknown(context) || !mounted) return;
+    }
+    final why = _reason(r);
+    if (why != null) {
+      _snack('보내지 않았습니다 ($why).');
+      return;
+    }
+    _guard(() => ai.resend(item), '다시 보내지 못했습니다');
+    _jump.toLatest();
   }
 
   /// H5: 이 기기 메모리의 대화 내용만 지운다(Bridge 기록은 남음).
@@ -262,6 +323,7 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
     _lock?.removeListener(_onLock);
     _input.removeListener(_keepDraft);
     _input.dispose();
+    _jump.dispose();
     _secrets.dispose();
     PrivacyChannel.releaseSecure();
     super.dispose();
@@ -316,6 +378,7 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
     try {
       ai.sendMessage(r.roomId, text);
       _input.clear();
+      _jump.toLatest();
     } on Object catch (_) {
       _snack('보내지 못했습니다 (연결·길이 확인). 쓴 글은 초안으로 남겨 두었습니다.');
     }
@@ -334,6 +397,7 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
     }
     try {
       ai.sendSecret(r.roomId, _secret); // 성공·실패와 상관없이 비운다.
+      _jump.toLatest();
     } on Object catch (_) {
       _secret.clear();
       _snack('비밀 입력을 보내지 못했습니다. 값은 지웠습니다.');
@@ -413,9 +477,18 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
         // 키보드가 열렸다: 터미널 보기·상단 부가 정보를 접어 입력창이 언제나 보이게 한다.
         final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
         // 감지 카드는 타임라인에 넣지 않고 입력창 위 고정 패널([InteractionDock])에 보인다.
-        final items = [
-          for (final i in r.items.reversed)
+        final chrono = [
+          for (final i in r.items)
             if (i is! AiApprovalCard) i,
+        ];
+        _jump.observeNewest(chrono.isEmpty ? null : chrono.last);
+        // 새 것부터(목록이 뒤집혀 있다). 날이 바뀌는 자리마다 그 항목 위에 날짜 구분선([_DayMark]).
+        final days = chatDayBreaks([for (final i in chrono) i.at]);
+        final items = <Object>[
+          for (var k = chrono.length - 1; k >= 0; k--) ...[
+            chrono[k],
+            if (days[k] case final d?) _DayMark(d),
+          ],
         ];
         final allCards = r.cards.toList();
         final dockCards = [
@@ -477,10 +550,17 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                 tooltip: '대화 기록',
                 icon: const Icon(Icons.more_vert),
                 onSelected: (v) {
+                  if (v == 'copy-all') unawaited(copyChatText(context, aiTranscript(r)));
                   if (v == 'local') unawaited(_clearLocal(r));
                   if (v == 'history') unawaited(_clearHistory(r));
                 },
                 itemBuilder: (ctx) => [
+                  PopupMenuItem(
+                    key: const ValueKey('ai-copy-all'),
+                    value: 'copy-all',
+                    enabled: !_appLocked && aiTranscript(r).isNotEmpty,
+                    child: const Text('전체 대화 복사'),
+                  ),
                   const PopupMenuItem(
                     key: ValueKey('ai-clear-local'),
                     value: 'local',
@@ -583,8 +663,11 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                           ),
                         ),
                       )
-                    : ListView.builder(
+                    : JumpToLatestOverlay(
+                      jump: _jump,
+                      child: ListView.builder(
                         key: const ValueKey('ai-chat-list'),
+                        controller: _jump.scroll,
                         reverse: true,
                         padding: const EdgeInsets.fromLTRB(Space.x3, Space.x2, Space.x3, Space.x2),
                         itemCount: lead + items.length + (hasOlderRow ? 1 : 0),
@@ -599,7 +682,14 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                           }
                           final i = at - lead;
                           if (i == items.length) return _OlderRow(room: r, onLoad: () => _guard(() => ai.loadOlder(r.roomId)));
-                          final item = items[i];
+                          final entry = items[i];
+                          if (entry is _DayMark) {
+                            return ChatDayDivider(
+                              key: ValueKey('ai-day-${chatDayKey(entry.day)}'),
+                              day: entry.day,
+                            );
+                          }
+                          final item = entry as AiItem;
                           final fresh = _appeared[item] != true && i < Motion.appearMaxItems;
                           _appeared[item] = true;
                           final Widget child = switch (item) {
@@ -609,6 +699,8 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                               onRetry: () => _guard(() => ai.retrySame(u)),
                               redraft: !_appLocked && aiCanRedraft(u),
                               onRedraft: () => unawaited(_redraft(u)),
+                              resendEnabled: why == null,
+                              onResend: () => unawaited(_resend(r, u)),
                             ),
                             AiOutputItem o => _OutputBubble(
                               item: o,
@@ -627,6 +719,7 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                           );
                         },
                       ),
+                    ),
               ),
               if (showScreen)
                 ConstrainedBox(
@@ -752,18 +845,21 @@ class _AiRoomScreenState extends State<AiRoomScreen> {
                               onKey: (k) => _guard(() => ai.sendKey(r.roomId, k)),
                             ),
                             const SizedBox(height: Space.x2),
-                            _InputRow(
-                              input: _input,
-                              secret: _secret,
-                              secretMode: _secretMode,
-                              locked: why != null,
-                              onToggleSecret: () {
-                                setState(() {
-                                  _secretMode = !_secretMode;
-                                  _secret.clear();
-                                });
-                              },
-                              onSend: () => _secretMode ? _sendSecret(r) : _send(r),
+                            FocusJump(
+                              onFocus: _jump.toLatest,
+                              child: _InputRow(
+                                input: _input,
+                                secret: _secret,
+                                secretMode: _secretMode,
+                                locked: why != null,
+                                onToggleSecret: () {
+                                  setState(() {
+                                    _secretMode = !_secretMode;
+                                    _secret.clear();
+                                  });
+                                },
+                                onSend: () => _secretMode ? _sendSecret(r) : _send(r),
+                              ),
                             ),
                           ],
                         ),
@@ -1059,9 +1155,15 @@ class _UserBubble extends StatelessWidget {
     required this.onRetry,
     required this.redraft,
     required this.onRedraft,
+    required this.resendEnabled,
+    required this.onResend,
   });
 
   final AiUserItem item;
+
+  /// "재시도"(새 보내기, [aiLostMessage]). 지금 보낼 수 없으면 꺼진다.
+  final bool resendEnabled;
+  final VoidCallback onResend;
 
   /// [aiCanRetrySame].
   final bool retry;
@@ -1090,39 +1192,60 @@ class _UserBubble extends StatelessWidget {
                   padding: const EdgeInsets.only(bottom: 2, right: Space.x1),
                   child: Text('다른 기기', style: theme.textTheme.labelSmall),
                 ),
-              Container(
-                key: const ValueKey('ai-user-bubble'),
-                padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
-                decoration: BoxDecoration(
-                  color: p.accent,
-                  borderRadius: const BorderRadius.only(
-                    topLeft: Radius.circular(Radii.bubble),
-                    topRight: Radius.circular(Radii.bubble),
-                    bottomLeft: Radius.circular(Radii.bubble),
-                    bottomRight: Radius.circular(Radii.bubbleTail),
+              CopyableBubble(
+                copyText: item.secret ? null : text,
+                child: Container(
+                  key: const ValueKey('ai-user-bubble'),
+                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                  decoration: BoxDecoration(
+                    color: p.accent,
+                    borderRadius: const BorderRadius.only(
+                      topLeft: Radius.circular(Radii.bubble),
+                      topRight: Radius.circular(Radii.bubble),
+                      bottomLeft: Radius.circular(Radii.bubble),
+                      bottomRight: Radius.circular(Radii.bubbleTail),
+                    ),
                   ),
+                  child: item.secret || text == null
+                      ? Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.lock, size: 16, color: p.onAccent),
+                            const SizedBox(width: Space.x2),
+                            Text(
+                              '비밀 입력 (표시하지 않음)',
+                              style: theme.textTheme.bodyMedium?.copyWith(color: p.onAccent),
+                            ),
+                          ],
+                        )
+                      : PlainRemoteText(
+                          capDisplayLines(text),
+                          style: theme.textTheme.bodyMedium?.copyWith(color: p.onAccent),
+                        ),
                 ),
-                child: item.secret || text == null
-                    ? Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.lock, size: 16, color: p.onAccent),
-                          const SizedBox(width: Space.x2),
-                          Text(
-                            '비밀 입력 (표시하지 않음)',
-                            style: theme.textTheme.bodyMedium?.copyWith(color: p.onAccent),
-                          ),
-                        ],
-                      )
-                    : PlainRemoteText(
-                        capDisplayLines(text),
-                        style: theme.textTheme.bodyMedium?.copyWith(color: p.onAccent),
-                      ),
               ),
               const SizedBox(height: Space.x1),
-              DeliveryChip(
-                look: DeliveryLook.ofMessage(item),
-                reason: item.reason == null ? null : aiReasonLabel(item.reason!),
+              Wrap(
+                spacing: Space.x2,
+                alignment: WrapAlignment.end,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  DeliveryChip(
+                    look: DeliveryLook.ofMessage(item),
+                    reason: item.reason == null ? null : aiReasonLabel(item.reason!),
+                  ),
+                  if (aiLostMessage(item))
+                    if (item.secret || text == null)
+                      const ChatMetaNote('다시 입력해 주세요', key: ValueKey('ai-resend-secret'))
+                    else if (item.retried)
+                      const ChatMetaNote('다시 보냄', key: ValueKey('ai-resent'))
+                    else
+                      ChatRetryButton(
+                        key: const ValueKey('ai-resend'),
+                        onPressed: resendEnabled ? onResend : null,
+                      ),
+                  if (item.at case final at?) ChatTime(at),
+                ],
               ),
               if (retry)
                 Padding(
@@ -1177,80 +1300,87 @@ class _OutputBubble extends StatelessWidget {
       alignment: Alignment.centerLeft,
       child: ConstrainedBox(
         constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.92),
-        child: Container(
-          key: ValueKey(live ? 'ai-output-live' : 'ai-output'),
-          margin: const EdgeInsets.symmetric(vertical: Space.x1),
-          padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
-          decoration: BoxDecoration(
-            color: p.surface,
-            border: Border.all(color: p.border),
-            borderRadius: const BorderRadius.only(
-              topLeft: Radius.circular(Radii.bubble),
-              topRight: Radius.circular(Radii.bubble),
-              bottomLeft: Radius.circular(Radii.bubbleTail),
-              bottomRight: Radius.circular(Radii.bubble),
+        child: CopyableBubble(
+          copyText: aiOutputCopyText(item),
+          child: Container(
+            key: ValueKey(live ? 'ai-output-live' : 'ai-output'),
+            margin: const EdgeInsets.symmetric(vertical: Space.x1),
+            padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+            decoration: BoxDecoration(
+              color: p.surface,
+              border: Border.all(color: p.border),
+              borderRadius: const BorderRadius.only(
+                topLeft: Radius.circular(Radii.bubble),
+                topRight: Radius.circular(Radii.bubble),
+                bottomLeft: Radius.circular(Radii.bubbleTail),
+                bottomRight: Radius.circular(Radii.bubble),
+              ),
             ),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Text('CLI', style: AppFonts.monoStyle(fontSize: 11, color: p.textMuted)),
-                  const SizedBox(width: Space.x2),
-                  Expanded(
-                    child: Wrap(
-                      spacing: Space.x1,
-                      runSpacing: 2,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Text('CLI', style: AppFonts.monoStyle(fontSize: 11, color: p.textMuted)),
+                    if (item.at case final at?) ...[
+                      const SizedBox(width: Space.x2),
+                      ChatTime(at),
+                    ],
+                    const SizedBox(width: Space.x2),
+                    Expanded(
+                      child: Wrap(
+                        spacing: Space.x1,
+                        runSpacing: 2,
+                        children: [
+                          if (live) const Tag('출력 중', key: ValueKey('ai-output-live-tag')),
+                          if (item.screen) const Tag('마지막 화면'),
+                          if (item.lowConfidence) const Tag('정확도 낮음', tone: Tone.warn),
+                          if (item.truncated) const Tag('일부 잘림', tone: Tone.warn),
+                          if (item.masked) const Tag('가린 줄 있음', icon: Icons.visibility_off_outlined),
+                        ],
+                      ),
+                    ),
+                    if (!live && body.isNotEmpty)
+                      TextButton(
+                        key: const ValueKey('ai-md-toggle'),
+                        onPressed: onToggle,
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          textStyle: theme.textTheme.labelSmall,
+                        ),
+                        child: Text(markdown ? '일반 텍스트로 보기' : 'Markdown으로 보기'),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: Space.x1),
+                if (markdown && !live)
+                  ReplyMarkdown(item.text, style: theme.textTheme.bodyMedium?.copyWith(color: p.text))
+                else
+                  Text.rich(
+                    TextSpan(
                       children: [
-                        if (live) const Tag('출력 중', key: ValueKey('ai-output-live-tag')),
-                        if (item.screen) const Tag('마지막 화면'),
-                        if (item.lowConfidence) const Tag('정확도 낮음', tone: Tone.warn),
-                        if (item.truncated) const Tag('일부 잘림', tone: Tone.warn),
-                        if (item.masked) const Tag('가린 줄 있음', icon: Icons.visibility_off_outlined),
+                        TextSpan(text: capDisplayLines(body)),
+                        if (live)
+                          TextSpan(
+                            text: '▍',
+                            semanticsLabel: '출력 중',
+                            style: TextStyle(color: p.textMuted),
+                          ),
                       ],
                     ),
+                    key: const ValueKey('ai-output-text'),
+                    style: mono,
                   ),
-                  if (!live && body.isNotEmpty)
-                    TextButton(
-                      key: const ValueKey('ai-md-toggle'),
-                      onPressed: onToggle,
-                      style: TextButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        textStyle: theme.textTheme.labelSmall,
-                      ),
-                      child: Text(markdown ? '일반 텍스트로 보기' : 'Markdown으로 보기'),
+                if (item.broken)
+                  Padding(
+                    padding: const EdgeInsets.only(top: Space.x1),
+                    child: Text(
+                      '중간 출력을 놓쳤습니다. 최종 출력을 기다리는 중',
+                      style: theme.textTheme.labelSmall?.copyWith(color: p.warn),
                     ),
-                ],
-              ),
-              const SizedBox(height: Space.x1),
-              if (markdown && !live)
-                ReplyMarkdown(item.text, style: theme.textTheme.bodyMedium?.copyWith(color: p.text))
-              else
-                Text.rich(
-                  TextSpan(
-                    children: [
-                      TextSpan(text: capDisplayLines(body)),
-                      if (live)
-                        TextSpan(
-                          text: '▍',
-                          semanticsLabel: '출력 중',
-                          style: TextStyle(color: p.textMuted),
-                        ),
-                    ],
                   ),
-                  key: const ValueKey('ai-output-text'),
-                  style: mono,
-                ),
-              if (item.broken)
-                Padding(
-                  padding: const EdgeInsets.only(top: Space.x1),
-                  child: Text(
-                    '중간 출력을 놓쳤습니다. 최종 출력을 기다리는 중',
-                    style: theme.textTheme.labelSmall?.copyWith(color: p.warn),
-                  ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

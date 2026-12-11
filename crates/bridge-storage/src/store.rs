@@ -1731,6 +1731,50 @@ impl Store {
         self.current.state.ai.settings.clone()
     }
 
+    /// Remember (or with `None` forget) the CLI conversation of the lane `room_id` (design
+    /// `ai-cli-rooms.md` §6.1a): the Bridge's own record, no audit entry (it changes no right).
+    /// The same record again writes nothing. `Refused` (nothing written) for a malformed record,
+    /// a room that is not a stored lane, or one lane more than
+    /// [`crate::ai_group::MAX_LANE_SESSIONS`].
+    pub fn set_ai_lane_session(
+        &mut self,
+        room_id: &str,
+        record: Option<crate::ai_group::LaneSessionRecord>,
+    ) -> Result<(), StoreError> {
+        self.ready()?;
+        self.exec_profiles_supported()?;
+        if record.as_ref().is_some_and(|r| !r.well_formed()) {
+            return Err(StoreError::Refused(
+                "an AI lane session record is malformed",
+            ));
+        }
+        let mut next = self.current.state.clone();
+        match record {
+            Some(r) => {
+                if !next.rooms.rooms.get(room_id).is_some_and(|r| r.is_lane()) {
+                    return Err(StoreError::Refused("no such AI lane"));
+                }
+                next.ai.lane_sessions.insert(room_id.to_owned(), r);
+                if next.ai.lane_sessions.len() > crate::ai_group::MAX_LANE_SESSIONS {
+                    return Err(StoreError::Refused("too many AI lane sessions"));
+                }
+            }
+            None => {
+                next.ai.lane_sessions.remove(room_id);
+            }
+        }
+        if next == self.current.state {
+            return Ok(());
+        }
+        self.settle(&mut next)?;
+        self.commit(next, &[])
+    }
+
+    /// Every lane's remembered CLI conversation, as last committed.
+    pub fn ai_lane_sessions(&self) -> crate::ai_group::LaneSessions {
+        self.current.state.ai.lane_sessions.clone()
+    }
+
     /// Set the AI group's root folder (`aiSettingsSet`, PC only, design §1.4), if its revision is
     /// still `expected_revision` (0 when none was set): compare and set. One audit entry in the
     /// same commit (`aiSettingsChanged`; the caller writes the path nowhere). A new folder or a

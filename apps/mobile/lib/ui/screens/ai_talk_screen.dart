@@ -31,9 +31,11 @@ import '../privacy.dart';
 import '../talk_icons.dart';
 import '../talk_text.dart';
 import '../theme.dart';
+import '../widgets/chat_meta.dart';
 import '../widgets/dev_fake_banner.dart';
 import '../widgets/interaction_card.dart';
 import '../widgets/interaction_dock.dart';
+import '../widgets/jump_to_latest.dart';
 import '../widgets/key_bar.dart';
 import '../widgets/safe_cli_text.dart';
 import '../widgets/talk_orch_widgets.dart';
@@ -67,7 +69,8 @@ class AiTalkScreen extends StatefulWidget {
 class _AiTalkScreenState extends State<AiTalkScreen> {
   final _input = TalkComposerController();
   final _focus = FocusNode();
-  final _timeline = ScrollController();
+  /// 타임라인 스크롤과 "최신으로" 버튼.
+  final _jump = TimelineJump();
   AppLock? _lock;
 
   /// 화면 모드로 보고 있는 줄(agentId, project). 키는 이 lane 에게만 간다.
@@ -95,6 +98,7 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     final t = _ctl;
     if (t != null && t.draft.isNotEmpty) _input.text = t.draft;
     _input.addListener(_keepDraft);
+    _focus.addListener(_onComposerFocus);
     // 앱을 열었을 때 이 기기에 대화가 없으면 Bridge 기록의 최근 페이지를 받는다.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _ctl == null || talk.items.isNotEmpty) return;
@@ -115,6 +119,11 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
   }
 
   void _keepDraft() => _ctl?.draft = _input.text;
+
+  /// 입력창을 누르면(포커스) 맨 아래로 내려간다.
+  void _onComposerFocus() {
+    if (_focus.hasFocus) _jump.toLatest();
+  }
 
   /// 기다림이 "응답이 없습니다"로 바뀔 때 다시 그린다(가장 가까운 시간 초과 한 번).
   Timer? _replyTimeout;
@@ -156,8 +165,10 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     _input.removeListener(_keepDraft);
     _input.dispose();
     _replyTimeout?.cancel();
-    _focus.dispose();
-    _timeline.dispose();
+    _focus
+      ..removeListener(_onComposerFocus)
+      ..dispose();
+    _jump.dispose();
     PrivacyChannel.releaseSecure();
     super.dispose();
   }
@@ -183,10 +194,25 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     try {
       talk.sendMessage(text);
       _input.value = TextEditingValue.empty;
+      _jump.toLatest();
     } on Object {
       _snack('보내지 못했습니다. 글은 입력창에 남아 있습니다.');
     }
     setState(() {});
+  }
+
+  /// "재시도": 같은 글을 새로 보낸다([agentId] 가 있으면 그 에이전트에게만). `delivery_unknown` 은
+  /// 이미 전달됐을 수 있으므로 먼저 묻는다.
+  Future<void> _retry(TalkMessage m, String? agentId) async {
+    if (talkResendNeedsConfirm(m, agentId: agentId)) {
+      if (!await confirmResendUnknown(context) || !mounted) return;
+    }
+    if (!_present || talkInputLockReason(talk, appLocked: _appLocked) != null) {
+      _snack('지금은 보낼 수 없습니다');
+      return;
+    }
+    _guard(() => talk.retryMessage(m, agentId: agentId), '다시 보내지 못했습니다');
+    _jump.toLatest();
   }
 
   void _pick(String word) {
@@ -369,6 +395,8 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     final screenLane = screenP?.laneId;
     final screenRoom = screenLane == null ? null : ai.room(screenLane);
     final err = talk.lastError;
+    final days = chatDayBreaks([for (final i in items) i.at]);
+    _jump.observeNewest(items.isEmpty ? null : items.last);
     return LayoutBuilder(
       builder: (context, box) {
         final screenMax = math.max(120.0, box.maxHeight * 0.4);
@@ -428,48 +456,56 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                       : null,
                 ),
             Expanded(
-              child: NotificationListener<ScrollNotification>(
-                onNotification: _onScroll,
-                child: ListView(
-                  key: const ValueKey('talk-timeline'),
-                  controller: _timeline,
-                  reverse: true,
-                  padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x2),
-                  children: [
-                    for (final a in waiting.reversed)
-                      TalkSystemLine(
-                        key: ValueKey('talk-waiting-${talkLaneTag(a)}'),
-                        text:
-                            '${talkLaneName(a)}: '
-                            '${talkWaitingLabel(talk.waitingForHandle(a.agentId, project: a.project))}',
-                        action: TextButton(
-                          key: ValueKey('talk-next-${talkLaneTag(a)}'),
-                          onPressed: talk.online && !_appLocked
-                              ? () => _guard(() => talk.next(a.agentId, project: a.project))
-                              : null,
-                          child: const Text('지금 보내기'),
+              child: JumpToLatestOverlay(
+                jump: _jump,
+                child: NotificationListener<ScrollNotification>(
+                  onNotification: _onScroll,
+                  child: ListView(
+                    key: const ValueKey('talk-timeline'),
+                    controller: _jump.scroll,
+                    reverse: true,
+                    padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x2),
+                    children: [
+                      for (final a in waiting.reversed)
+                        TalkSystemLine(
+                          key: ValueKey('talk-waiting-${talkLaneTag(a)}'),
+                          text:
+                              '${talkLaneName(a)}: '
+                              '${talkWaitingLabel(talk.waitingForHandle(a.agentId, project: a.project))}',
+                          action: TextButton(
+                            key: ValueKey('talk-next-${talkLaneTag(a)}'),
+                            onPressed: talk.online && !_appLocked
+                                ? () => _guard(() => talk.next(a.agentId, project: a.project))
+                                : null,
+                            child: const Text('지금 보내기'),
+                          ),
                         ),
-                      ),
-                    for (final (a, lane) in _awaitingReady(talk.entries).reversed)
-                      TalkSystemLine(
-                        key: ValueKey('talk-ready-${talkLaneTag(a)}'),
-                        text: '${talkLaneName(a)}: $talkAwaitingReady',
-                        // 글자 버튼은 안내 문장의 일부처럼 보였다: 눈에 띄는 채운 버튼으로.
-                        action: FilledButton.icon(
-                          key: ValueKey('talk-ready-confirm-${talkLaneTag(a)}'),
-                          onPressed: talk.online && !_appLocked
-                              ? () => _guard(() => ai.confirmReady(lane))
-                              : null,
-                          icon: const Icon(Icons.play_arrow, size: 18),
-                          label: const Text('시작 확인'),
+                      for (final (a, lane) in _awaitingReady(talk.entries).reversed)
+                        TalkSystemLine(
+                          key: ValueKey('talk-ready-${talkLaneTag(a)}'),
+                          text: '${talkLaneName(a)}: $talkAwaitingReady',
+                          // 글자 버튼은 안내 문장의 일부처럼 보였다: 눈에 띄는 채운 버튼으로.
+                          action: FilledButton.icon(
+                            key: ValueKey('talk-ready-confirm-${talkLaneTag(a)}'),
+                            onPressed: talk.online && !_appLocked
+                                ? () => _guard(() => ai.confirmReady(lane))
+                                : null,
+                            icon: const Icon(Icons.play_arrow, size: 18),
+                            label: const Text('시작 확인'),
+                          ),
                         ),
-                      ),
-                    for (final (a, w) in pending.reversed)
-                      TalkPendingRow(participant: a, talk: talk, end: w.endAt(now)),
-                    for (final e in items.reversed) _item(e),
-                    // 맨 위: 더 오래된 기록(스크롤하면 저절로, 버튼으로도).
-                    if (talk.hasOlder) _olderRow(p, theme),
-                  ],
+                      for (final (a, w) in pending.reversed)
+                        TalkPendingRow(participant: a, talk: talk, end: w.endAt(now)),
+                      // 새 것부터(목록이 뒤집혀 있다). 날이 바뀌는 자리마다 그 항목 위에 날짜 구분선.
+                      for (var i = items.length - 1; i >= 0; i--) ...[
+                        _item(items[i]),
+                        if (days[i] case final d?)
+                          ChatDayDivider(key: ValueKey('talk-day-${chatDayKey(d)}'), day: d),
+                      ],
+                      // 맨 위: 더 오래된 기록(스크롤하면 저절로, 버튼으로도).
+                      if (talk.hasOlder) _olderRow(p, theme),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -507,7 +543,13 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
   );
 
   Widget _item(TalkItem item) => switch (item) {
-    TalkMessage m when m.sender == TalkSender.user => TalkUserBubble(item: m, nameOf: _nameOf),
+    TalkMessage m when m.sender == TalkSender.user => TalkUserBubble(
+      item: m,
+      nameOf: _nameOf,
+      onRetry: (agentId) => unawaited(_retry(m, agentId)),
+      retryEnabled: talkInputLockReason(talk, appLocked: _appLocked) == null,
+      canRetryAgent: (agentId) => talk.retryTextFor(m, agentId) != null,
+    ),
     TalkMessage m when m.sender == TalkSender.agent => TalkAgentBubble(
       item: m,
       participant: talk.participant(m.agentId!),

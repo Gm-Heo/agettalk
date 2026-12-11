@@ -36,6 +36,10 @@ pub(in crate::rooms::live) struct FakeTalk {
     /// The next `create_folder` also saves another root revision (a root change while the
     /// folder is made).
     bump_on_create: AtomicBool,
+    /// The lanes' remembered CLI conversations.
+    pub(in crate::rooms::live) lane_sessions: Mutex<bridge_storage::ai_group::LaneSessions>,
+    /// `set_lane_session` refuses (nothing written).
+    lane_session_fails: AtomicBool,
 }
 
 impl FakeTalk {
@@ -57,6 +61,8 @@ impl FakeTalk {
             missing: Mutex::new(BTreeSet::new()),
             create_fails: Mutex::new(None),
             bump_on_create: AtomicBool::new(false),
+            lane_sessions: Mutex::new(Default::default()),
+            lane_session_fails: AtomicBool::new(false),
         }
     }
 
@@ -149,6 +155,29 @@ impl TalkStore for FakeTalk {
             path: Self::folder_path(root, &folder.name),
             identity: None,
         })
+    }
+    fn lane_sessions(&self) -> BoxFut<Result<bridge_storage::ai_group::LaneSessions, StoreFail>> {
+        let s = self.lane_sessions.lock().unwrap().clone();
+        Box::pin(async move { Ok(s) })
+    }
+    fn set_lane_session(
+        &self,
+        room_id: String,
+        record: Option<bridge_storage::ai_group::LaneSessionRecord>,
+    ) -> BoxFut<Result<(), StoreFail>> {
+        if self.lane_session_fails.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(StoreFail::Internal) });
+        }
+        let mut s = self.lane_sessions.lock().unwrap();
+        match record {
+            Some(r) => {
+                s.insert(room_id, r);
+            }
+            None => {
+                s.remove(&room_id);
+            }
+        }
+        Box::pin(async { Ok(()) })
     }
 }
 /// An agent's record: `cwdPolicy=root`, a handle, the digest that binds them.
@@ -2242,4 +2271,38 @@ async fn a_lane_cursor_menu_signature_is_consumed_with_the_group_acl() {
     assert_eq!(ok.payload["optionId"], "2");
     next(&mut rx, ap::resolved(&id, "consumed")).await;
     until(|| !term.written().is_empty()).await;
+}
+
+/// Review L4: what a lane saved before the store was connected is written once it is; a write
+/// the store refused is written again by the lane's next save (even the same record); a lane
+/// that is gone leaves the cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lane_sessions_reach_the_store_late_and_again() {
+    use crate::rooms::ai::LaneSessions as _;
+    use crate::rooms::live::ai_rooms::StoreLaneSessions;
+    let rec = |s: &str| bridge_storage::ai_group::LaneSessionRecord {
+        adapter_kind: "claude".into(),
+        session: Some(s.into()),
+        log: None,
+    };
+    let (one, two) = (
+        "0f8e2c4a-1b2d-4c3e-8f9a-0123456789ab",
+        "1f8e2c4a-1b2d-4c3e-8f9a-0123456789ab",
+    );
+    let talk = Arc::new(FakeTalk::new());
+    let stored = |room: &str| talk.lane_sessions.lock().unwrap().get(room).cloned();
+    let s = StoreLaneSessions::default();
+    s.save("lane-1", rec(one));
+    s.connect(&tokio::runtime::Handle::current(), talk.clone());
+    until(|| stored("lane-1") == Some(rec(one))).await;
+    // Refused: nothing written, and the next save of the same record writes it.
+    talk.lane_session_fails.store(true, Ordering::SeqCst);
+    s.save("lane-1", rec(two));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(stored("lane-1"), Some(rec(one)));
+    talk.lane_session_fails.store(false, Ordering::SeqCst);
+    s.save("lane-1", rec(two));
+    until(|| stored("lane-1") == Some(rec(two))).await;
+    s.forget("lane-1");
+    assert_eq!(s.saved("lane-1"), None);
 }

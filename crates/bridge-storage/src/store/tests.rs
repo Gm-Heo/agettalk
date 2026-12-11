@@ -3018,6 +3018,100 @@ fn a_participants_lanes_go_with_it() {
     assert!(l.ai_group.participants.is_empty());
 }
 
+/// A lane's remembered CLI conversation (`ai_lane_sessions`) survives a reopen, is written
+/// without an audit entry, refuses a malformed record or a room that is no lane, and goes with
+/// its lane.
+#[test]
+fn lane_sessions_survive_a_reopen_and_go_with_their_lane() {
+    use crate::ai_group::LaneSessionRecord;
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    save_group_with_agents(&mut s, 2);
+    for id in ["exec-0", "exec-1"] {
+        s.put_ai_participant(participant(id), changed(id, "invited"))
+            .unwrap();
+    }
+    s.save_rooms(vec![
+        put_room(lane_record("lane-0", "room-g", "exec-0")),
+        put_room(lane_record("lane-1", "room-g", "exec-1")),
+    ])
+    .unwrap();
+    let claude = LaneSessionRecord {
+        adapter_kind: "claude".into(),
+        session: Some("0f8e2c4a-1b2d-4c3e-8f9a-0123456789ab".into()),
+        log: None,
+    };
+    let codex = LaneSessionRecord {
+        adapter_kind: "codex".into(),
+        session: Some("11111111-2222-4333-8444-555555555555".into()),
+        log: Some(
+            "2026/12/11/rollout-2026-12-11T10-00-00-11111111-2222-4333-8444-555555555555.jsonl"
+                .into(),
+        ),
+    };
+    let audits = s.audit_log(100).unwrap();
+    s.set_ai_lane_session("lane-0", Some(claude.clone()))
+        .unwrap();
+    s.set_ai_lane_session("lane-1", Some(codex.clone()))
+        .unwrap();
+    assert_eq!(s.audit_log(100).unwrap(), audits, "no audit entry");
+    let generation = s.current.index.generation;
+    s.set_ai_lane_session("lane-0", Some(claude.clone()))
+        .unwrap();
+    assert_eq!(
+        s.current.index.generation, generation,
+        "the same again: nothing"
+    );
+    for (room, bad) in [
+        (
+            "lane-0",
+            LaneSessionRecord {
+                session: Some("0F8E2C4A-1B2D-4C3E-8F9A-0123456789AB".into()),
+                ..claude.clone()
+            },
+        ),
+        (
+            "lane-0",
+            LaneSessionRecord {
+                log: Some("../x.jsonl".into()),
+                ..codex.clone()
+            },
+        ),
+        (
+            "lane-0",
+            LaneSessionRecord {
+                adapter_kind: "other".into(),
+                ..claude.clone()
+            },
+        ),
+        ("room-g", claude.clone()),
+        ("lane-9", claude.clone()),
+    ] {
+        assert!(
+            matches!(
+                s.set_ai_lane_session(room, Some(bad)),
+                Err(StoreError::Refused(_))
+            ),
+            "{room}"
+        );
+    }
+    assert_eq!(s.current.index.generation, generation, "nothing written");
+    drop(s);
+
+    let (mut s, l) = open(&d.0);
+    assert_eq!(l.ai_group.lane_sessions["lane-0"], claude);
+    assert_eq!(s.ai_lane_sessions()["lane-1"], codex);
+    // Forgotten on request, and gone with its lane.
+    s.set_ai_lane_session("lane-1", None).unwrap();
+    assert!(!s.ai_lane_sessions().contains_key("lane-1"));
+    s.remove_ai_participant("room-g:exec-0", changed("exec-0", "removed"))
+        .unwrap();
+    assert!(s.ai_lane_sessions().is_empty());
+    drop(s);
+    let (_, l) = open(&d.0);
+    assert!(l.ai_group.lane_sessions.is_empty());
+}
+
 /// SEC-TALK-11, T73: at most six participants; a profile is in the group once; an unknown,
 /// disabled or handle-less profile is refused; disabling a profile removes it from the group in
 /// the same commit, and a participant's handle can't be taken away.

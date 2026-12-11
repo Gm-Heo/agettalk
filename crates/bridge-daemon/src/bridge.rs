@@ -2687,6 +2687,43 @@ impl crate::rooms::talk::TalkStore for TalkBackend {
         let ctx = self.root_context()?;
         crate::rooms::talk::chat_folder_resolve(root, &ctx, folder)
     }
+
+    fn lane_sessions(
+        &self,
+    ) -> crate::rooms::live::BoxFut<
+        Result<bridge_storage::ai_group::LaneSessions, crate::rooms::talk::StoreFail>,
+    > {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            let ops = ops.ok_or(crate::rooms::talk::StoreFail::Internal)?;
+            ops.store
+                .ai_lane_sessions()
+                .await
+                .map_err(|e| Self::fail(&e))
+        })
+    }
+
+    fn set_lane_session(
+        &self,
+        room_id: String,
+        record: Option<bridge_storage::ai_group::LaneSessionRecord>,
+    ) -> crate::rooms::live::BoxFut<Result<(), crate::rooms::talk::StoreFail>> {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            let ops = ops.ok_or(crate::rooms::talk::StoreFail::Internal)?;
+            let _permit = ops
+                .saves
+                .admit(Work::Remote)
+                .map_err(|_| crate::rooms::talk::StoreFail::Internal)?;
+            match ops
+                .write(ops.store.set_ai_lane_session(&room_id, record))
+                .await
+            {
+                Ok(()) | Err(StoreError::AnchorBehind(_)) => Ok(()),
+                Err(e) => Err(Self::fail(&e)),
+            }
+        })
+    }
 }
 
 impl TalkBackend {

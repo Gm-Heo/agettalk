@@ -67,9 +67,10 @@ use bridge_rooms::exec_profile::ExecClass;
 use tokio::sync::{mpsc, oneshot};
 
 pub use actor::{
-    AiDeps, AiRoomHandle, AiRoomRecord, AnswerRefused, CONSUMER_STALL, IDLE_WAKE, POLL,
-    PersistError, ProfileSource, QUIET_AFTER, READY_TIMEOUT, RoomPersist, SECRET_MASK_FOR,
-    SECRET_MASK_MIN, SNAPSHOT_EVERY, StartProfile, WRITE_TIMEOUT,
+    AiDeps, AiRoomHandle, AiRoomRecord, AnswerRefused, CONSUMER_STALL, IDLE_WAKE, LaneSessions,
+    MemLaneSessions, NOTICE_LOST, NOTICE_RESUME_FAILED, POLL, PersistError, ProfileSource,
+    QUIET_AFTER, READY_TIMEOUT, RESUME_GRACE, RoomPersist, SECRET_MASK_FOR, SECRET_MASK_MIN,
+    SNAPSHOT_EVERY, StartProfile, WRITE_TIMEOUT,
 };
 pub use launch::{
     CwdIdentity, EnvLookup, LaunchPlan, Launched, Launcher, PTY_CHANNEL, Prepared, PtyLauncher,
@@ -106,22 +107,38 @@ fn new_session_id() -> String {
 }
 
 /// The arguments the Bridge adds to a start (the "bridge lane args"): the per-lane MCP
-/// arguments `mcp` (`mcp_cred::lane_mcp_args`, empty without a token) and a Claude Code
-/// session id (`reply::session_args`, MCP or not), placed together by
-/// `mcp_cred::with_lane_mcp_args` (first, or right after the entry file of a `node cli.js`
-/// profile). Both follow the agent's `adapterKind` (outside the digest); neither holds a
-/// secret. Returns the session id given, if any.
-fn with_bridge_args(plan: &mut LaunchPlan, p: &StartProfile, mcp: &[String]) -> Option<String> {
-    let session = reply::session_args(p.adapter_kind, &plan.args);
-    let mut extra = mcp.to_vec();
-    if let Some((_, args)) = &session {
-        extra.extend_from_slice(args);
-    }
+/// arguments `mcp` (`mcp_cred::lane_mcp_args`, empty without a token) and the CLI's session
+/// (`reply::plan_session`: a Claude Code session id, MCP or not, or the conversation a lane
+/// continues, `remembered`), placed together by `mcp_cred::with_lane_mcp_args` (first, or right
+/// after the entry file of a `node cli.js` profile; Codex's `resume <id>` before the MCP ones,
+/// a subcommand leads). All follow the agent's `adapterKind` (outside the digest); none holds
+/// a secret. Returns the session plan and the reply plan of the start.
+fn with_bridge_args(
+    plan: &mut LaunchPlan,
+    p: &StartProfile,
+    mcp: &[String],
+    remembered: Option<&reply::Remembered>,
+    owner: &str,
+) -> (reply::SessionPlan, Option<reply::ReplyPlan>) {
+    let kind = p.adapter_kind;
+    let base = reply::ReplyPlan::base(kind, &plan.cwd, &plan.env);
+    let session = reply::plan_session(kind, &plan.args, remembered, base.as_ref());
+    let extra: Vec<String> = if kind == bridge_rooms::talk::AdapterKind::Codex {
+        session.args.iter().chain(mcp).cloned().collect()
+    } else {
+        mcp.iter().chain(&session.args).cloned().collect()
+    };
     if !extra.is_empty() {
         let has_entry = !plan.spec.entry_files.is_empty();
         plan.args = mcp_cred::with_lane_mcp_args(std::mem::take(&mut plan.args), has_entry, &extra);
     }
-    session.map(|(id, _)| id)
+    let reply =
+        reply::ReplyPlan::of(kind, &plan.cwd, &plan.env, session.id.as_deref()).map(|mut r| {
+            r.owner = owner.to_owned();
+            r.resume.clone_from(&session.resume_log);
+            r
+        });
+    (session, reply)
 }
 
 /// `room.create` as the caller checked it (device permission `room.create`, protocol fields).
@@ -335,8 +352,7 @@ impl AiRooms {
             handle.0.lock().phase = Phase::Failed;
             return Err(draft(FailCode::Cancelled));
         }
-        let session = with_bridge_args(&mut plan, &p, &[]);
-        let reply = reply::ReplyPlan::of(p.adapter_kind, &plan.cwd, &plan.env, session.as_deref());
+        let (_, reply) = with_bridge_args(&mut plan, &p, &[], None, &req.room_id);
         let (done_tx, done) = oneshot::channel();
         let job = StartJob {
             generation: 1,
@@ -348,6 +364,7 @@ impl AiRooms {
             after: None,
             mcp: None,
             reply,
+            lane: None,
         };
         match spawn_actor(core.clone(), job) {
             Ok(thread) => core.lock().actor = Some(thread),
@@ -482,8 +499,38 @@ impl AiRooms {
         // The server for this process only (no user-config entry, 2026-12-11): fixed arguments
         // with the URL and the variable's name, never the token.
         let mcp_args = mcp.as_ref().map_or(&[][..], |m| m.launch_args());
-        let session = with_bridge_args(&mut plan, &p, mcp_args);
-        let reply = reply::ReplyPlan::of(p.adapter_kind, &plan.cwd, &plan.env, session.as_deref());
+        // A lane continues its CLI conversation of the last start (the Bridge's own record,
+        // never anything from the phone); a record at all means it started before.
+        let saved = lane
+            .as_ref()
+            .and_then(|_| self.deps.sessions.saved(room_id));
+        let kind = p.adapter_kind;
+        let remembered = saved
+            .as_ref()
+            .filter(|r| r.adapter_kind == kind.as_str())
+            .and_then(|r| {
+                Some(reply::Remembered {
+                    id: r.session.clone()?,
+                    log: r.log.clone(),
+                })
+            });
+        let (session, reply) =
+            with_bridge_args(&mut plan, &p, mcp_args, remembered.as_ref(), room_id);
+        let lane_session = lane.as_ref().map(|_| actor::LaneSessionStart {
+            kind,
+            quiet: saved.is_some(),
+            resumed: session.resumed,
+            lost: session.lost,
+            at_active: bridge_storage::ai_group::LaneSessionRecord {
+                adapter_kind: kind.as_str().to_owned(),
+                // The id as checked (`plan_session`: a lowercase UUID).
+                session: session.id.clone().filter(|_| session.resumed),
+                log: remembered
+                    .as_ref()
+                    .filter(|_| session.resumed)
+                    .and_then(|r| r.log.clone()),
+            },
+        });
         let (done_tx, done) = oneshot::channel();
         let job = StartJob {
             generation,
@@ -495,6 +542,7 @@ impl AiRooms {
             after,
             mcp,
             reply,
+            lane: lane_session,
         };
         match spawn_actor(core.clone(), job) {
             Ok(thread) => core.lock().actor = Some(thread),

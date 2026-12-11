@@ -257,6 +257,7 @@ struct Rig {
     profiles: Arc<FakeProfiles>,
     persist: Arc<FakePersist>,
     limits: Arc<Mutex<AiLimits>>,
+    sessions: Arc<MemLaneSessions>,
 }
 
 /// No room thread outlives its test.
@@ -274,6 +275,7 @@ fn rig_with(profiles: Arc<dyn ProfileSource>, fake: Arc<FakeProfiles>) -> Rig {
     let launch = Arc::new(LaunchState::default());
     let persist = Arc::new(FakePersist::default());
     let limits = Arc::new(Mutex::new(AiLimits::new()));
+    let sessions = Arc::new(MemLaneSessions::default());
     let rooms = AiRooms::new(AiDeps {
         clock: clock.clone(),
         launcher: Arc::new(FakeLauncher(launch.clone())),
@@ -282,6 +284,7 @@ fn rig_with(profiles: Arc<dyn ProfileSource>, fake: Arc<FakeProfiles>) -> Rig {
         limits: limits.clone(),
         env: Arc::new(|_: &str| None),
         recorded_input: false,
+        sessions: sessions.clone(),
     });
     Rig {
         rooms,
@@ -290,6 +293,7 @@ fn rig_with(profiles: Arc<dyn ProfileSource>, fake: Arc<FakeProfiles>) -> Rig {
         profiles: fake,
         persist,
         limits,
+        sessions,
     }
 }
 
@@ -1737,6 +1741,7 @@ async fn shutdown_waits_and_dropping_the_rooms_ends_the_processes() {
         limits: r.limits.clone(),
         env: Arc::new(|_: &str| None),
         recorded_input: false,
+        sessions: Arc::new(MemLaneSessions::default()),
     });
     let st = other.create_ai_room(req("x", "a")).unwrap();
     let mut rx = st.events;
@@ -2352,6 +2357,7 @@ fn rig_recorded(readiness: Readiness) -> Rig {
         limits: r.limits.clone(),
         env: Arc::new(|_: &str| None),
         recorded_input: true,
+        sessions: Arc::new(MemLaneSessions::default()),
     });
     r
 }
@@ -3330,4 +3336,448 @@ async fn held_screen_blocks_over_the_cap_all_go_out() {
         seen.iter().all(|e| !matches!(e, AiEvent::OutputGap { .. })),
         "{seen:?}"
     );
+}
+
+// --------------------------------------------------------------- a lane's conversation goes on
+
+/// The folder every lane test runs in, canonical and as the child gets it.
+const LANE_CWD: &str = r"\\?\D:\v";
+
+fn lane_cli_cwd() -> String {
+    bridge_os::chat_root::cli_path(std::path::Path::new(LANE_CWD))
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// A stored lane `room` (as after a Bridge restart: `interrupted`) of a profile of `kind` whose
+/// CLI keeps its logs in `config` (`var`).
+fn lane_rig(
+    kind: bridge_rooms::talk::AdapterKind,
+    var: &str,
+    config: &std::path::Path,
+    room: &str,
+) -> (Rig, AiRoomHandle, mpsc::Receiver<AiEvent>) {
+    let mut p = profile(Readiness::UserConfirm);
+    p.adapter_kind = kind;
+    p.spec.env_set = vec![bridge_rooms::exec_profile::EnvVar {
+        name: var.into(),
+        value: config.to_string_lossy().into_owned(),
+    }];
+    let fake = Arc::new(FakeProfiles(Mutex::new(Ok(p))));
+    let r = rig_with(fake.clone(), fake);
+    let (h, rx) = r
+        .rooms
+        .register_interrupted(
+            AiRoomRecord {
+                room_id: room.into(),
+                name: "lane".into(),
+                profile_id: PROFILE.into(),
+                cwd_index: 0,
+                created_by: "a".into(),
+            },
+            0,
+        )
+        .unwrap();
+    (r, h, rx)
+}
+
+/// `participant.start` of the lane, up to `active` (generation `generation`); its terminal.
+async fn start_lane_live(
+    r: &Rig,
+    h: &AiRoomHandle,
+    rx: &mut mpsc::Receiver<AiEvent>,
+    generation: u32,
+) -> Arc<FakeTerminal> {
+    let launch = LaneLaunch {
+        cwd: LANE_CWD.into(),
+        args: vec!["--model".into(), "m".into()],
+        cwd_identity: None,
+    };
+    let done = r.rooms.start_lane(h.room_id(), "a", launch).unwrap();
+    next_where(rx, phase_is(Phase::AwaitingReady)).await;
+    h.confirm_ready(generation).unwrap();
+    outcome(done).await.unwrap();
+    next_where(rx, phase_is(Phase::Active)).await;
+    r.launch.last()
+}
+
+fn is_output(e: &AiEvent) -> bool {
+    matches!(
+        e,
+        AiEvent::MessageOutput { .. } | AiEvent::MessageDelta { .. }
+    )
+}
+
+/// Until the room's screen shows `text` (the actor took the output before the clock moves).
+async fn shown(rx: &mut mpsc::Receiver<AiEvent>, text: &str) -> Vec<AiEvent> {
+    until(rx, |e| {
+        matches!(e, AiEvent::ScreenSnapshot { rows, .. } if rows.iter().any(|r| r.text.contains(text)))
+    })
+    .await
+}
+
+fn append_line(file: &std::path::Path, line: &str) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .unwrap();
+    f.write_all(format!("{line}\n").as_bytes()).unwrap();
+}
+
+/// Claude Code's start screen: the banner and the input box's rules.
+const CLAUDE_BANNER: &str = "Claude Code v2.1.345\r\nSonnet 5.5 \u{b7} Claude Max\r\n\
+    D:\\v\r\n\r\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\
+    \r\n> \r\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\r\n";
+
+/// Owner, 2026-12-11: a lane started again (stop and start, a Bridge restart) continues its
+/// CLI conversation. The first start gets a fresh `--session-id` and posts the start banner
+/// without its rule lines; once the log is tied the lane remembers that session. The next
+/// start gets `--resume=<that id>`, posts no banner, ties the same log from its end (the old
+/// reply is never posted again), and the first output after a write is the new reply.
+#[tokio::test]
+async fn a_restarted_claude_lane_resumes_its_session_without_the_banner() {
+    use bridge_rooms::talk::AdapterKind;
+    let t = bridge_storage::test_support::TestRoot::new();
+    let (r, h, mut rx) = lane_rig(
+        AdapterKind::Claude,
+        "CLAUDE_CONFIG_DIR",
+        &t.path(),
+        "lane-cr",
+    );
+    let cwd = lane_cli_cwd();
+    let dir = t
+        .path()
+        .join("projects")
+        .join(reply::claude::slug(&cwd).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let rec = |kind: &str, content: serde_json::Value| {
+        serde_json::json!({
+            "parentUuid": null, "isSidechain": false, "type": kind,
+            "message": {"role": kind, "content": content},
+            "uuid": "u", "timestamp": "2026-12-11T06:01:26.809Z", "cwd": cwd,
+            "sessionId": "s", "version": "2.1.345",
+        })
+        .to_string()
+    };
+
+    // The first start: a fresh session, remembered as started (no conversation yet).
+    let term = start_lane_live(&r, &h, &mut rx, 1).await;
+    let args = r.launch.plans.lock().unwrap()[0].args.clone();
+    let session = args[0]
+        .strip_prefix("--session-id=")
+        .unwrap_or_else(|| panic!("{args:?}"))
+        .to_owned();
+    let saved = r.sessions.saved("lane-cr").unwrap();
+    assert_eq!(
+        (saved.adapter_kind.as_str(), saved.session),
+        ("claude", None)
+    );
+    // Its banner is posted once, without the rule lines.
+    term.output(CLAUDE_BANNER.as_bytes());
+    shown(&mut rx, "Claude Code").await;
+    r.clock.advance(QUIET_AFTER * 2);
+    h.poke();
+    let out = next_where(&mut rx, |e| matches!(e, AiEvent::MessageOutput { .. })).await;
+    let AiEvent::MessageOutput { text, .. } = &out else {
+        unreachable!()
+    };
+    assert!(text.contains("Claude Code v2.1.345"), "{text:?}");
+    assert!(!text.contains('\u{2500}'), "{text:?}");
+    // A conversation: the log is tied and its session remembered.
+    let file = dir.join(format!("{session}.jsonl"));
+    h.send_group_message("a", "m1", "hello", false).unwrap();
+    next_where(&mut rx, delivery_of("m1")).await;
+    append_line(&file, &rec("user", serde_json::json!("hello")));
+    append_line(
+        &file,
+        &rec(
+            "assistant",
+            serde_json::json!([{"type": "text", "text": "old reply"}]),
+        ),
+    );
+    let out = next_where(&mut rx, is_output).await;
+    assert!(
+        matches!(&out, AiEvent::MessageOutput { text, .. } if text == "old reply"),
+        "{out:?}"
+    );
+    eventually(|| r.sessions.saved("lane-cr").unwrap().session.as_deref() == Some(&session)).await;
+    // The lane stops.
+    term.child_exits(0);
+    next_where(&mut rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
+
+    // The next start continues that session.
+    let term = start_lane_live(&r, &h, &mut rx, 2).await;
+    let args = r.launch.plans.lock().unwrap()[1].args.clone();
+    assert_eq!(args[0], format!("--resume={session}"), "{args:?}");
+    assert!(
+        !args.iter().any(|a| a.starts_with("--session-id")),
+        "{args:?}"
+    );
+    // No banner this time (it is dropped at the first text).
+    term.output(CLAUDE_BANNER.as_bytes());
+    shown(&mut rx, "Claude Code").await;
+    r.clock.advance(QUIET_AFTER * 2);
+    h.poke();
+    let quiet = drain_for(&mut rx, Duration::from_millis(500)).await;
+    assert!(quiet.iter().all(|e| !is_output(e)), "{quiet:?}");
+    h.send_group_message("a", "m2", "again", false).unwrap();
+    let mut between = until(&mut rx, delivery_of("m2")).await;
+    r.clock.advance(QUIET_AFTER * 2);
+    h.poke();
+    between.extend(drain_for(&mut rx, Duration::from_millis(500)).await);
+    assert!(between.iter().all(|e| !is_output(e)), "{between:?}");
+    append_line(&file, &rec("user", serde_json::json!("again")));
+    append_line(
+        &file,
+        &rec(
+            "assistant",
+            serde_json::json!([{"type": "text", "text": "new reply"}]),
+        ),
+    );
+    let out = next_where(&mut rx, is_output).await;
+    assert!(
+        matches!(&out, AiEvent::MessageOutput { text, screen: false, .. } if text == "new reply"),
+        "{out:?}"
+    );
+    assert_eq!(
+        r.sessions.saved("lane-cr").unwrap().session.as_deref(),
+        Some(session.as_str())
+    );
+}
+
+/// The remembered session's log is gone: a fresh `--session-id`, one notice, and the lane
+/// remembers that it has no conversation to continue (no second notice next time).
+#[tokio::test]
+async fn a_claude_lane_whose_log_is_gone_starts_fresh_with_one_notice() {
+    use bridge_rooms::talk::AdapterKind;
+    let t = bridge_storage::test_support::TestRoot::new();
+    let (r, h, mut rx) = lane_rig(
+        AdapterKind::Claude,
+        "CLAUDE_CONFIG_DIR",
+        &t.path(),
+        "lane-cg",
+    );
+    let gone = "0f8e2c4a-1b2d-4c3e-8f9a-0123456789ab";
+    r.sessions.save(
+        "lane-cg",
+        bridge_storage::ai_group::LaneSessionRecord {
+            adapter_kind: "claude".into(),
+            session: Some(gone.into()),
+            log: None,
+        },
+    );
+    let _term = start_lane_live(&r, &h, &mut rx, 1).await;
+    let args = r.launch.plans.lock().unwrap()[0].args.clone();
+    let fresh = args[0]
+        .strip_prefix("--session-id=")
+        .unwrap_or_else(|| panic!("{args:?}"));
+    assert_ne!(fresh, gone);
+    assert!(!args.iter().any(|a| a.starts_with("--resume")), "{args:?}");
+    let out = next_where(&mut rx, is_output).await;
+    assert!(
+        matches!(&out, AiEvent::MessageOutput { text, .. } if text == NOTICE_LOST),
+        "{out:?}"
+    );
+    let later = drain_for(&mut rx, Duration::from_millis(300)).await;
+    assert!(later.iter().all(|e| !is_output(e)), "one notice: {later:?}");
+    assert_eq!(r.sessions.saved("lane-cg").unwrap().session, None);
+}
+
+/// A continued conversation whose CLI ends by itself at once (before anything was written):
+/// what it showed is posted (the failure is seen), the conversation is forgotten with one
+/// notice, and the next start is a fresh one. Never restarted by itself.
+#[tokio::test]
+async fn a_resume_that_fails_at_once_is_forgotten_and_shown() {
+    use bridge_rooms::talk::AdapterKind;
+    let t = bridge_storage::test_support::TestRoot::new();
+    let (r, h, mut rx) = lane_rig(
+        AdapterKind::Claude,
+        "CLAUDE_CONFIG_DIR",
+        &t.path(),
+        "lane-cf",
+    );
+    let dir = t
+        .path()
+        .join("projects")
+        .join(reply::claude::slug(&lane_cli_cwd()).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = "1f8e2c4a-1b2d-4c3e-8f9a-0123456789ab";
+    std::fs::write(dir.join(format!("{id}.jsonl")), "").unwrap();
+    r.sessions.save(
+        "lane-cf",
+        bridge_storage::ai_group::LaneSessionRecord {
+            adapter_kind: "claude".into(),
+            session: Some(id.into()),
+            log: None,
+        },
+    );
+    let term = start_lane_live(&r, &h, &mut rx, 1).await;
+    assert_eq!(
+        r.launch.plans.lock().unwrap()[0].args[0],
+        format!("--resume={id}")
+    );
+    term.output(b"No conversation found with session ID\r\n");
+    shown(&mut rx, "No conversation").await;
+    r.clock.advance(QUIET_AFTER * 2);
+    h.poke();
+    let quiet = drain_for(&mut rx, Duration::from_millis(300)).await;
+    assert!(quiet.iter().all(|e| !is_output(e)), "held: {quiet:?}");
+    term.child_exits(1);
+    let seen = until(&mut rx, |e| matches!(e, AiEvent::SessionEnded { .. })).await;
+    let all = output_texts(&seen);
+    assert!(all.contains("No conversation found"), "{seen:?}");
+    assert!(all.contains(NOTICE_RESUME_FAILED), "{seen:?}");
+    assert_eq!(r.sessions.saved("lane-cf").unwrap().session, None);
+    assert_eq!(
+        r.launch.spawns.load(Ordering::SeqCst),
+        1,
+        "no restart by itself"
+    );
+}
+
+/// Codex: a lane that remembers a rollout continues it with `codex resume <id>` (before the
+/// profile's arguments) and ties that rollout from its end: the old reply is never posted
+/// again, the new one is.
+#[tokio::test]
+async fn a_restarted_codex_lane_resumes_its_rollout() {
+    use bridge_rooms::talk::AdapterKind;
+    let t = bridge_storage::test_support::TestRoot::new();
+    let (r, h, mut rx) = lane_rig(AdapterKind::Codex, "CODEX_HOME", &t.path(), "lane-cx");
+    let id = "019fc52c-0339-74e3-bb4c-661755caeb54";
+    let log = format!("2026/12/10/rollout-2026-12-10T10-10-23-{id}.jsonl");
+    let file = t.path().join("sessions").join(&log);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let cwd = lane_cli_cwd();
+    let line = |kind: &str, payload: serde_json::Value| {
+        serde_json::json!({"timestamp": "2026-12-10T02:19:04.745Z", "type": kind, "payload": payload})
+            .to_string()
+    };
+    let msg = |role: &str, kind: &str, text: &str| {
+        line(
+            "response_item",
+            serde_json::json!({"type": "message", "role": role, "content": [{"type": kind, "text": text}]}),
+        )
+    };
+    append_line(
+        &file,
+        &line("session_meta", serde_json::json!({"id": id, "cwd": cwd})),
+    );
+    append_line(&file, &msg("user", "input_text", "first"));
+    append_line(&file, &msg("assistant", "output_text", "old reply"));
+    r.sessions.save(
+        "lane-cx",
+        bridge_storage::ai_group::LaneSessionRecord {
+            adapter_kind: "codex".into(),
+            session: Some(id.into()),
+            log: Some(log.clone()),
+        },
+    );
+    let _term = start_lane_live(&r, &h, &mut rx, 1).await;
+    let args = r.launch.plans.lock().unwrap()[0].args.clone();
+    assert_eq!(args[..4], ["resume", id, "--model", "m"], "{args:?}");
+    h.send_group_message("a", "m1", "second", false).unwrap();
+    next_where(&mut rx, delivery_of("m1")).await;
+    append_line(
+        &file,
+        &line("turn_context", serde_json::json!({"cwd": cwd})),
+    );
+    append_line(&file, &msg("user", "input_text", "second"));
+    append_line(&file, &msg("assistant", "output_text", "new reply"));
+    let out = next_where(&mut rx, is_output).await;
+    assert!(
+        matches!(&out, AiEvent::MessageOutput { text, .. } if text == "new reply"),
+        "{out:?}"
+    );
+    let saved = r.sessions.saved("lane-cx").unwrap();
+    assert_eq!(
+        (saved.session.as_deref(), saved.log.as_deref()),
+        (Some(id), Some(log.as_str()))
+    );
+}
+
+/// Review M1: a room without a reply source streams its start screen. A block of rules only
+/// whose deltas went out is still closed (as it is): no bubble on the phone stays open.
+#[tokio::test]
+async fn a_streamed_rule_only_start_block_is_still_closed() {
+    use bridge_pty::assemble::{LINE_SETTLE, QUIET_CLOSE};
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    l.term
+        .output("\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\r\n".as_bytes());
+    let mut seen = until(&mut l.rx, snapshot_with("\u{2500}\u{2500}\u{2500}")).await;
+    r.clock.advance(LINE_SETTLE * 2);
+    l.h.poke();
+    seen.extend(drain_for(&mut l.rx, Duration::from_millis(300)).await);
+    r.clock.advance(QUIET_CLOSE * 2);
+    l.h.poke();
+    seen.extend(drain_for(&mut l.rx, Duration::from_millis(500)).await);
+    let streamed: Vec<&String> = seen
+        .iter()
+        .filter_map(|e| match e {
+            AiEvent::MessageDelta { message_id, .. } => Some(message_id),
+            _ => None,
+        })
+        .collect();
+    assert!(!streamed.is_empty(), "the block streamed: {seen:?}");
+    for id in streamed {
+        assert!(
+            seen.iter().any(
+                |e| matches!(e, AiEvent::MessageOutput { message_id, .. } if message_id == id)
+            ),
+            "{id} closed: {seen:?}"
+        );
+    }
+}
+
+/// Review M2: a lane that started before holds its start screen, but a CLI that shows an error
+/// and keeps running gets it posted: after [`super::actor::START_HOLD`] without input, and at
+/// the first text. The banner itself is never posted either way.
+#[tokio::test]
+async fn a_quiet_lane_posts_a_start_error_but_not_its_banner() {
+    use bridge_rooms::talk::AdapterKind;
+    for case in ["timeout", "text"] {
+        let t = bridge_storage::test_support::TestRoot::new();
+        let room = format!("lane-m2-{case}");
+        let (r, h, mut rx) = lane_rig(AdapterKind::Claude, "CLAUDE_CONFIG_DIR", &t.path(), &room);
+        // It started before (no conversation to continue): quiet, a fresh session.
+        r.sessions.save(
+            &room,
+            bridge_storage::ai_group::LaneSessionRecord {
+                adapter_kind: "claude".into(),
+                session: None,
+                log: None,
+            },
+        );
+        let term = start_lane_live(&r, &h, &mut rx, 1).await;
+        let mut seen = Vec::new();
+        for (screen, mark) in [
+            ("Claude Code v2.1.345\r\nSonnet 5.5 \u{b7} Claude Max\r\nD:\\v\r\n", "Claude Code"),
+            ("Invalid API key \u{b7} Please run /login\r\n", "Invalid API"),
+        ] {
+            term.output(screen.as_bytes());
+            seen.extend(shown(&mut rx, mark).await);
+            r.clock.advance(QUIET_AFTER * 2);
+            h.poke();
+            seen.extend(drain_for(&mut rx, Duration::from_millis(400)).await);
+        }
+        assert!(seen.iter().all(|e| !is_output(e)), "{case}: held: {seen:?}");
+        match case {
+            "timeout" => {
+                r.clock.advance(super::actor::START_HOLD);
+                h.poke();
+            }
+            _ => {
+                h.send_group_message("a", "m1", "hello", false).unwrap();
+            }
+        }
+        let out = next_where(&mut rx, is_output).await;
+        let later = drain_for(&mut rx, Duration::from_millis(400)).await;
+        let all = output_texts(&[vec![out], later].concat());
+        assert!(all.contains("Invalid API key"), "{case}: {all:?}");
+        assert!(!all.contains("Claude Code v"), "{case}: {all:?}");
+    }
 }

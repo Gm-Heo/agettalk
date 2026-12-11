@@ -142,6 +142,16 @@ impl LogFormat for Claude {
         "claude"
     }
 
+    /// `<id>.jsonl` in this folder is session `<id>` (`claude --resume <id>`).
+    fn remember(&self, path: &Path) -> Option<super::Remembered> {
+        if path.parent()? != self.dir {
+            return None;
+        }
+        let name = path.file_name()?.to_str()?;
+        let id = super::uuid_text(name.strip_suffix(".jsonl")?)?;
+        Some(super::Remembered { id, log: None })
+    }
+
     fn parse(&self, line: &[u8]) -> Line {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             return Line::default();

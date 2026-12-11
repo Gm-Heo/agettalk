@@ -164,6 +164,62 @@ pub trait RoomPersist: Send + Sync {
 #[error("the room could not be stored")]
 pub struct PersistError;
 
+/// The AI chat lanes' remembered CLI conversations (design `ai-cli-rooms.md` §6.1a,
+/// "이어가기"), by lane room id: what the next start of the same lane continues, and that it
+/// started before (its start screen is not posted again). The daemon keeps them in the store
+/// (`ai_lane_sessions`); both calls are quick (a cache) and may come from a room's actor
+/// thread. Only the Bridge writes them, from the session it gave the CLI or the log a reply
+/// source tied: never from the phone.
+pub trait LaneSessions: Send + Sync {
+    fn saved(&self, room_id: &str) -> Option<bridge_storage::ai_group::LaneSessionRecord>;
+    fn save(&self, room_id: &str, record: bridge_storage::ai_group::LaneSessionRecord);
+}
+
+/// [`LaneSessions`] in memory only (the core alone, tests).
+#[derive(Default)]
+pub struct MemLaneSessions(Mutex<BTreeMap<String, bridge_storage::ai_group::LaneSessionRecord>>);
+
+impl LaneSessions for MemLaneSessions {
+    fn saved(&self, room_id: &str) -> Option<bridge_storage::ai_group::LaneSessionRecord> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(room_id)
+            .cloned()
+    }
+
+    fn save(&self, room_id: &str, record: bridge_storage::ai_group::LaneSessionRecord) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(room_id.to_owned(), record);
+    }
+}
+
+/// What a lane's start knows of its CLI conversation (`AiRooms::start_with`).
+#[derive(Debug, Clone)]
+pub(super) struct LaneSessionStart {
+    pub(super) kind: bridge_rooms::talk::AdapterKind,
+    /// The lane started before (a record exists): the screen's blocks before the first text
+    /// written are not posted (the CLI's start banner), unless the process ends first.
+    pub(super) quiet: bool,
+    /// It continues the remembered conversation (`--resume`, `codex resume`).
+    pub(super) resumed: bool,
+    /// The remembered conversation's log is gone: a fresh one, and one notice.
+    pub(super) lost: bool,
+    /// Remembered once the lane is active.
+    pub(super) at_active: bridge_storage::ai_group::LaneSessionRecord,
+}
+
+/// A continued conversation whose process ends by itself within this (real time) of its
+/// spawn, before anything was written, did not continue: it is forgotten, with one notice.
+pub const RESUME_GRACE: Duration = Duration::from_secs(30);
+
+/// The notices of a lane's conversation (one block each, never input).
+pub const NOTICE_LOST: &str = "(이전 대화 기록을 찾지 못해 새 대화로 시작했습니다.)";
+pub const NOTICE_RESUME_FAILED: &str =
+    "(이전 대화를 이어가지 못했습니다. 다시 시작하면 새 대화로 시작합니다.)";
+
 /// What the rooms need from the daemon.
 pub struct AiDeps {
     pub clock: Arc<dyn Clock>,
@@ -177,6 +233,8 @@ pub struct AiDeps {
     /// ([`AiRoomHandle::input_recorded`]). If they can't be recorded, nothing is written
     /// ([`AiRoomHandle::history_failed`]). Off: no `MessageUser`, nothing waits (the core alone).
     pub recorded_input: bool,
+    /// The lanes' remembered CLI conversations ([`LaneSessions`]).
+    pub sessions: Arc<dyn LaneSessions>,
 }
 
 /// The room table and the Bridge-wide flags.
@@ -1233,6 +1291,8 @@ pub(super) struct StartJob {
     pub(super) mcp: Option<super::mcp_cred::McpSession>,
     /// Where the replies are read (claude, codex), if anywhere (`reply`).
     pub(super) reply: Option<ReplyPlan>,
+    /// An AI chat lane's start: its CLI conversation ([`LaneSessionStart`]).
+    pub(super) lane: Option<LaneSessionStart>,
 }
 
 pub(super) fn spawn_actor(core: Arc<RoomCore>, job: StartJob) -> std::io::Result<JoinHandle<()>> {
@@ -1322,6 +1382,127 @@ impl Confirm {
     }
 }
 
+/// A line that is only a horizontal rule: three or more of `─`, `━`, `═`, dashes, `_`, `=` and
+/// the like (a CLI's input box border; the phone shows it as a long underline).
+fn rule_line(line: &str) -> bool {
+    let t = line.trim();
+    t.chars().count() >= 3
+        && t.chars().all(|c| {
+            matches!(
+                c,
+                '─' | '━'
+                    | '═'
+                    | '╌'
+                    | '╍'
+                    | '┄'
+                    | '┅'
+                    | '┈'
+                    | '┉'
+                    | '⎯'
+                    | '▔'
+                    | '▁'
+                    | '—'
+                    | '–'
+                    | '-'
+                    | '_'
+                    | '='
+            )
+        })
+}
+
+/// `text` without its [`rule_line`]s (unchanged when it has none).
+fn without_rule_lines(text: &str) -> String {
+    if !text.lines().any(rule_line) {
+        return text.to_owned();
+    }
+    let kept: Vec<&str> = text.lines().filter(|l| !rule_line(l)).collect();
+    kept.join("\n").trim_matches('\n').to_owned()
+}
+
+/// Text that reads as a CLI's error or warning (a lane's held start screen keeps it; review
+/// M2). Wide on purpose: a block kept by mistake is only shown.
+fn problem_text(text: &str) -> bool {
+    const WORDS: [&str; 30] = [
+        "error",
+        "fail",
+        "invalid",
+        "warn",
+        "unavailable",
+        "not available",
+        "not found",
+        "no conversation",
+        "not exist",
+        "denied",
+        "unauthori",
+        "forbidden",
+        "expired",
+        "/login",
+        "log in",
+        "not logged",
+        "could not",
+        "couldn't",
+        "unable",
+        "cannot",
+        "can't",
+        "rate limit",
+        "quota",
+        "exceeded",
+        "fall back",
+        "fell back",
+        "falling back",
+        "\u{26a0}",
+        "\u{2717}",
+        "\u{2718}",
+    ];
+    let t = text.to_lowercase();
+    WORDS.iter().any(|w| t.contains(w))
+}
+
+/// A CLI's start banner, read conservatively (review M2): every line is empty, a rule, a box
+/// border, a logo (no letter or digit), a version (`2.1.345`, `v0.46`, a model's `5.5`), a
+/// `model:` / `directory:` / `cwd:` line, a folder, or a start hint (`Welcome …`, `Tips …`,
+/// `To get started …` and the lines after it, a `/command` hint). Anything else is not.
+fn start_banner(text: &str) -> bool {
+    let mut hints = false;
+    let mut any = false;
+    let all = text.lines().all(|line| {
+        let ok = banner_line(line, &mut hints);
+        any |= !line.trim().is_empty();
+        ok
+    });
+    all && any
+}
+
+fn banner_line(line: &str, hints: &mut bool) -> bool {
+    const BORDER: &[char] = &['│', '┃', '║', '|', '╭', '╮', '╰', '╯', '┌', '┐', '└', '┘'];
+    let t = line.trim().trim_matches(BORDER).trim();
+    if t.is_empty() || rule_line(t) || !t.chars().any(char::is_alphanumeric) {
+        return true;
+    }
+    // Past a logo's marks (`✻ Welcome`, `▘▘ ▝▝  D:\v`, `>_ OpenAI Codex`).
+    let t = t.trim_start_matches(|c: char| {
+        !(c.is_alphanumeric() || matches!(c, '/' | '\\' | '~' | '.'))
+    });
+    let lower = t.to_lowercase();
+    let b = lower.as_bytes();
+    let version = b
+        .windows(3)
+        .any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit());
+    let field = ["model:", "directory:", "cwd:", "workdir:", "path:"]
+        .iter()
+        .any(|f| lower.starts_with(f));
+    let folder = t.starts_with(['/', '\\', '~'])
+        || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'));
+    if ["welcome", "tips", "to get started"]
+        .iter()
+        .any(|h| lower.starts_with(h))
+    {
+        *hints = true;
+    }
+    let hint = *hints || t.starts_with('/') || lower.contains(" /help");
+    version || field || folder || hint
+}
+
 fn region_texts(rows: &[String], r: (u16, u16)) -> Vec<String> {
     let (a, b) = (usize::from(r.0), usize::from(r.1));
     rows.iter()
@@ -1403,7 +1584,38 @@ struct Actor {
     /// [`MAX_HELD_BLOCKS`] / [`MAX_HELD_BYTES`] all of them go, oldest first; none is dropped).
     held_blocks: Vec<Block>,
     held_bytes: usize,
+    /// An AI chat lane's CLI conversation ([`LaneSessionStart`]).
+    lane: Option<LaneSessionStart>,
+    /// When the process was spawned (real time).
+    spawned: Instant,
+    /// An input (a text, a secret, a key or an answer) was handed to the child in this start:
+    /// its start screen is over ([`Self::start_filter`]).
+    wrote_input: bool,
+    /// The screen's closed blocks before the first input of a lane that started before (its
+    /// start banner): at the first input or [`START_HOLD`] after `active` only what is not a
+    /// banner goes ([`Self::end_start_hold`]); all of them if the process ends first or at
+    /// [`MAX_HELD_BLOCKS`] / [`MAX_HELD_BYTES`].
+    start_blocks: Vec<Block>,
+    start_bytes: usize,
+    /// When the hold of `start_blocks` ends without an input (room clock; set at `active`).
+    start_hold_until: Option<Instant>,
+    /// That hold ended (by time): later blocks pass.
+    start_hold_over: bool,
+    /// The open block whose deltas went out before the first input: its closed block is
+    /// never left out (review M1: the phone's bubble must end).
+    start_streamed: Option<String>,
+    /// What the first input kept of the held start screen, posted (not gated) once the room
+    /// lock is released.
+    start_kept: Vec<Piece>,
+    /// Notices posted (`<prefix>-n<n>`).
+    notice_next: u64,
+    /// The process ended by itself: nothing of its screen is held any more.
+    ended_alone: bool,
 }
+
+/// A lane's held start screen ([`Actor::start_blocks`]) without any input for this long after
+/// `active` (room clock): what is not a banner goes (review M2; as long as the screen hold).
+pub const START_HOLD: Duration = Duration::from_secs(20);
 
 /// Assembler blocks held for a room with a reply source: at this many (or bytes) they go out.
 const MAX_HELD_BLOCKS: usize = 32;
@@ -1568,6 +1780,7 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
         after,
         mcp,
         reply,
+        lane,
     } = job;
     // Lives until this function returns (session end, failed start, panic): then revoked, and
     // a Gemini CLI lane's project settings file removed.
@@ -1664,6 +1877,17 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
         reply_next: 1,
         held_blocks: Vec::new(),
         held_bytes: 0,
+        lane,
+        spawned: Instant::now(),
+        wrote_input: false,
+        start_blocks: Vec::new(),
+        start_bytes: 0,
+        start_hold_until: None,
+        start_hold_over: false,
+        start_streamed: None,
+        start_kept: Vec::new(),
+        notice_next: 1,
+        ended_alone: false,
     };
     if threads.is_err() {
         actor.kill_and_wait();
@@ -1684,9 +1908,16 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
     set_phase(&core, Phase::AwaitingReady);
     match actor.await_ready(&plan, readiness, pending_room) {
         Ok(()) => {
+            // Remembered as started (and its notice posted) before the caller learns of it.
+            actor.lane_active();
             let _ = done.send(Ok(()));
         }
         Err(f) => {
+            // A process that ended by itself: what it showed is posted, and a conversation it
+            // was to continue is forgotten.
+            if f.code == FailCode::ExitedEarly {
+                actor.ended_by_itself();
+            }
             actor.kill_and_wait();
             return fail_start(fin, f, done);
         }
@@ -1773,8 +2004,12 @@ impl Actor {
         // A gap that did not go out has its own retry time (no 1 ms wake-ups meanwhile).
         let gap =
             (self.gap_bytes > 0 || self.gap_prompts > 0).then(|| self.gap_retry.unwrap_or(now));
+        let start = self
+            .start_hold_until
+            .filter(|_| !self.start_blocks.is_empty());
         let room = [
             extra, lease, quiet, snapshot, write, mask, detect, assembly, gap, watch, confirm,
+            start,
         ]
         .into_iter()
         .flatten()
@@ -1897,6 +2132,7 @@ impl Actor {
 
     fn run_active(&mut self) {
         self.active = true;
+        self.start_hold_until = Some(self.now() + START_HOLD);
         loop {
             self.receive(None);
             if let Some(code) = self.exited {
@@ -1907,6 +2143,13 @@ impl Actor {
                         Msg::Written { .. } | Msg::Pty(PtyEvent::Output(_)) => self.handle(m),
                         _ => {}
                     }
+                }
+                let stopped = {
+                    let s = self.core.lock();
+                    s.end_reason.is_some() || s.cancel.is_some()
+                };
+                if !stopped {
+                    self.ended_by_itself();
                 }
                 self.flush_output();
                 return self.on_exit(code);
@@ -2054,6 +2297,9 @@ impl Actor {
         for ev in out {
             core.emit(ev);
         }
+        // What the first input kept of the start screen was shown before it: as it is.
+        let kept = std::mem::take(&mut self.start_kept);
+        self.emit_pieces(kept, now);
         let held = std::mem::take(&mut self.held);
         self.handle_pieces(held, now);
     }
@@ -2288,6 +2534,11 @@ impl Actor {
             _ => None,
         };
         let pieces = self.asm.user_input(now, echo.as_deref());
+        // What it closes was shown before the first input: the start screen's rules go (and a
+        // lane that started before holds it); any input then ends the start screen, and of a
+        // held one only what is not a banner goes (review M2: keys and answers too).
+        let pieces = self.start_filter(pieces, false);
+        self.first_input();
         self.held.extend(pieces);
         // The reply source ties its log by what was written (a secret's replies are masked).
         if let (Some(r), InputItem::UserText { text, secret, .. }) = (&mut self.reply, &item) {
@@ -2632,8 +2883,160 @@ impl Actor {
     /// closed blocks are stored within the room's limit, past it they are counted for
     /// `OutputGap` and the next stored block is `truncated`.
     fn handle_pieces(&mut self, pieces: Vec<Piece>, now: Instant) {
+        let pieces = self.start_filter(pieces, false);
         let pieces = self.gate(pieces, false);
         self.emit_pieces(pieces, now);
+    }
+
+    /// The screen's pieces before the first input written in this start (owner, 2026-12-11):
+    /// lines that are only a rule (the input box's `────`, shown as a long underline) are
+    /// left out of every closed block (a block of rules only is left out, unless its deltas
+    /// went out already: then it goes as it is, so the phone's bubble ends; review M1); and on
+    /// a lane that started before ([`LaneSessionStart::quiet`]), the closed blocks are held
+    /// (the CLI's start banner) and their deltas not sent: at the first input or after
+    /// [`START_HOLD`] only what is not a banner goes ([`Self::end_start_hold`]), but if the
+    /// process ends first (`release`) or the hold is full all of them are posted, oldest first.
+    /// Prompts are not blocks: their cards go as always. After the first input: as they are.
+    fn start_filter(&mut self, pieces: Vec<Piece>, release: bool) -> Vec<Piece> {
+        if self.wrote_input {
+            return pieces;
+        }
+        let release = release || self.ended_alone;
+        let quiet =
+            self.lane.as_ref().is_some_and(|l| l.quiet) && !self.start_hold_over && !release;
+        let mut out = Vec::new();
+        for p in pieces {
+            match p {
+                Piece::Delta(d) if quiet => {
+                    self.asm.delta_lost(&d.message_id, d.replace_from);
+                }
+                Piece::Delta(d) => out.push(Piece::Delta(d)),
+                Piece::Output(mut b) => {
+                    let streamed = self.start_streamed.as_deref() == Some(b.message_id.as_str());
+                    if streamed {
+                        self.start_streamed = None;
+                    }
+                    if !b.masked {
+                        let text = without_rule_lines(&b.text);
+                        if text.trim().is_empty() {
+                            if !streamed {
+                                // Its deltas of this batch do not go either.
+                                out.retain(|p| {
+                                    !matches!(p, Piece::Delta(d) if d.message_id == b.message_id)
+                                });
+                                continue;
+                            }
+                        } else {
+                            b.text = text;
+                        }
+                    }
+                    if quiet {
+                        self.start_bytes += b.text.len();
+                        self.start_blocks.push(b);
+                    } else {
+                        out.push(Piece::Output(b));
+                    }
+                }
+            }
+        }
+        if release
+            || self.start_blocks.len() >= MAX_HELD_BLOCKS
+            || self.start_bytes >= MAX_HELD_BYTES
+        {
+            self.start_bytes = 0;
+            let mut held: Vec<Piece> = self.start_blocks.drain(..).map(Piece::Output).collect();
+            held.append(&mut out);
+            out = held;
+        }
+        out
+    }
+
+    /// The first input of this start was handed over (a text, a secret, a key or an answer):
+    /// of a lane's start screen held so far only what is not a banner goes
+    /// ([`Self::start_kept`]).
+    fn first_input(&mut self) {
+        if !self.wrote_input {
+            self.wrote_input = true;
+            self.start_streamed = None;
+            let mut kept = self.end_start_hold();
+            self.start_kept.append(&mut kept);
+        }
+    }
+
+    /// The hold of a lane's start screen ends (the first input, or [`START_HOLD`] without
+    /// one): a block that reads as the CLI's start banner ([`start_banner`]) is dropped unless
+    /// it also reads as an error or a warning ([`problem_text`]); the others are returned to be
+    /// posted, oldest first (review M2: "Invalid API key", a model that is not there, a resume
+    /// that fell back, while the process keeps running).
+    fn end_start_hold(&mut self) -> Vec<Piece> {
+        self.start_bytes = 0;
+        self.start_blocks
+            .drain(..)
+            .filter(|b| b.masked || problem_text(&b.text) || !start_banner(&b.text))
+            .map(Piece::Output)
+            .collect()
+    }
+
+    /// Remember the lane's conversation (`AiDeps::sessions`).
+    fn remember(&self, record: bridge_storage::ai_group::LaneSessionRecord) {
+        self.core.deps.sessions.save(&self.core.room_id, record);
+    }
+
+    /// One notice in the room (a block of its own, never input).
+    fn notice(&mut self, text: &str) {
+        let message_id = format!("{}-n{}", self.reply_ids, self.notice_next);
+        self.notice_next += 1;
+        let now = self.now();
+        self.emit_pieces(
+            vec![Piece::Output(Block {
+                message_id,
+                text: text.to_owned(),
+                truncated: false,
+                masked: false,
+                screen: false,
+            })],
+            now,
+        );
+    }
+
+    /// The lane became active: it is remembered as started (with the conversation it
+    /// continues, or none yet), and a remembered conversation that is gone gets its notice.
+    fn lane_active(&mut self) {
+        let Some(l) = self.lane.clone() else {
+            return;
+        };
+        self.remember(l.at_active);
+        if l.lost {
+            self.notice(NOTICE_LOST);
+        }
+    }
+
+    /// The process ended by itself (not stopped). What a lane held of its start screen is
+    /// posted (its failure must be seen); a continued conversation that ended within
+    /// [`RESUME_GRACE`] before anything was written did not continue: it is forgotten (the next
+    /// start is a fresh one), with one notice. Never a restart by itself.
+    fn ended_by_itself(&mut self) {
+        self.ended_alone = true;
+        let now = self.now();
+        let held = self.start_filter(Vec::new(), true);
+        let held = self.gate(held, true);
+        self.emit_pieces(held, now);
+        let Some(l) = self.lane.clone() else {
+            return;
+        };
+        if l.resumed && !self.wrote_input && self.spawned.elapsed() < RESUME_GRACE {
+            tracing::warn!(room = %self.core.room_id, "an AI lane's remembered conversation did not continue; it is forgotten");
+            self.remember(bridge_storage::ai_group::LaneSessionRecord {
+                adapter_kind: l.kind.as_str().to_owned(),
+                session: None,
+                log: None,
+            });
+            self.notice(NOTICE_RESUME_FAILED);
+            // Once.
+            if let Some(l) = &mut self.lane {
+                l.resumed = false;
+            }
+        }
     }
 
     /// The assembler's pieces of a room with a reply source, as [`ReplySource::screen`] says:
@@ -2722,6 +3125,18 @@ impl Actor {
         };
         let real = Instant::now();
         let replies = if all { r.poll_now(real) } else { r.poll(real) };
+        // The conversation the lane follows now (a file tied): remembered for its next start.
+        let changed = r.take_changed();
+        if let (Some(c), Some(l)) = (changed, &self.lane) {
+            self.core.deps.sessions.save(
+                &self.core.room_id,
+                bridge_storage::ai_group::LaneSessionRecord {
+                    adapter_kind: l.kind.as_str().to_owned(),
+                    session: Some(c.id),
+                    log: c.log,
+                },
+            );
+        }
         let mut pieces = Vec::new();
         for reply in replies {
             let texts = match reply {
@@ -2761,6 +3176,9 @@ impl Actor {
                     });
                     if !sent {
                         self.asm.delta_lost(&d.message_id, d.replace_from);
+                    } else if !self.wrote_input {
+                        // Its closed block is never left out ([`Self::start_filter`]).
+                        self.start_streamed = Some(d.message_id);
                     }
                 }
                 Piece::Output(b) => {
@@ -2925,6 +3343,11 @@ impl Actor {
         }
         let pieces = self.asm.tick(now);
         self.handle_pieces(pieces, now);
+        if self.start_hold_until.is_some_and(|t| now >= t) && !self.start_hold_over {
+            self.start_hold_over = true;
+            let kept = self.end_start_hold();
+            self.emit_pieces(kept, now);
+        }
         self.reply_step(now, false);
         self.look_for_prompt(now);
         self.settle_watch(now);
@@ -2937,7 +3360,9 @@ impl Actor {
         let now = self.now();
         self.reply_step(now, true);
         let pieces = self.asm.finish(now);
-        // The process ended: what was held goes now (unless the tied log has it).
+        // The process ended: what was held goes now (unless the tied log has it; a lane's
+        // start screen held before any text: only if it ended by itself, `ended_by_itself`).
+        let pieces = self.start_filter(pieces, false);
         let pieces = self.gate(pieces, true);
         self.emit_pieces(pieces, now);
         if let Some(id) = self.prompts.end() {

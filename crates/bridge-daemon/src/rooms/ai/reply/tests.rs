@@ -774,6 +774,8 @@ fn a_codex_rollout_gives_only_the_assistant_text() {
         cwd: CWD.into(),
         config: t.path().to_path_buf(),
         session: None,
+        owner: String::new(),
+        resume: None,
     };
     let mut src = ReplySource::new(&plan, now, Instant::now()).unwrap();
     src.wrote("fix the bug", Instant::now());
@@ -1060,4 +1062,161 @@ fn a_new_file_with_a_text_two_lanes_wrote_is_neithers() {
     assert!(a.bound() && b.bound());
     assert_eq!(a.screen(at), ScreenGate::Hold(at + BIND_WAIT));
     assert_eq!(a.screen(at + BIND_WAIT), ScreenGate::Pass);
+}
+
+/// A lane's next start (design §6.1a "이어가기"): Claude Code resumes the remembered session
+/// while its log is there (else a fresh id, `lost`); Codex resumes a remembered rollout only by
+/// a checked path below its own folder, never with a subcommand of the profile's; Gemini and
+/// generic agents never. What a tied file remembers is its own session.
+#[test]
+fn a_lane_resumes_only_what_it_remembers_and_finds() {
+    let t = TestRoot::new();
+    let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let env = vec![
+        (
+            OsString::from("CLAUDE_CONFIG_DIR"),
+            t.path().as_os_str().to_owned(),
+        ),
+        (
+            OsString::from("CODEX_HOME"),
+            t.path().as_os_str().to_owned(),
+        ),
+    ];
+    let claude = ReplyPlan::base(AdapterKind::Claude, CWD, &env).unwrap();
+    assert_eq!(claude.session, None);
+    let id = "0f8e2c4a-1b2d-4c3e-8f9a-0123456789ab";
+    let rem = Remembered {
+        id: id.into(),
+        log: None,
+    };
+    // Not there: a fresh session, and `lost`.
+    let p = plan_session(AdapterKind::Claude, &[], Some(&rem), Some(&claude));
+    assert!(p.lost && !p.resumed && p.resume_log.is_none());
+    assert!(p.args[0].starts_with("--session-id=") && p.id.as_deref() != Some(id));
+    // There: `--resume=<id>`, the log tied from its end.
+    let dir = t.path().join("projects").join(slug(CWD).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{id}.jsonl"));
+    std::fs::write(&file, "{}\n").unwrap();
+    let p = plan_session(
+        AdapterKind::Claude,
+        &args(&["--model", "m"]),
+        Some(&rem),
+        Some(&claude),
+    );
+    assert_eq!(p.args, [format!("--resume={id}")]);
+    assert_eq!(
+        (p.id.as_deref(), p.resume_log.as_deref()),
+        (Some(id), Some(file.as_path()))
+    );
+    assert!(p.resumed && !p.lost);
+    // A profile that picks a session itself: nothing added; not a UUID: never in the argv.
+    assert_eq!(
+        plan_session(
+            AdapterKind::Claude,
+            &args(&["--continue"]),
+            Some(&rem),
+            Some(&claude)
+        ),
+        SessionPlan::default()
+    );
+    let bad = Remembered {
+        id: "--dangerously-skip-permissions".into(),
+        log: None,
+    };
+    let p = plan_session(AdapterKind::Claude, &[], Some(&bad), Some(&claude));
+    assert!(p.lost && !p.args.iter().any(|a| a.contains("dangerously")));
+    // What a tied Claude Code file remembers: its id.
+    let f = Claude::new(&t.path(), CWD, id).unwrap();
+    assert_eq!(f.remember(&file), Some(rem.clone()));
+    assert_eq!(f.remember(&t.path().join(format!("{id}.jsonl"))), None);
+
+    // Codex.
+    let codex = ReplyPlan::base(AdapterKind::Codex, CWD, &env).unwrap();
+    let cid = "019fc52c-0339-74e3-bb4c-661755caeb54";
+    let log = format!("2026/12/10/rollout-2026-12-10T10-10-23-{cid}.jsonl");
+    let crem = Remembered {
+        id: cid.into(),
+        log: Some(log.clone()),
+    };
+    let p = plan_session(AdapterKind::Codex, &[], Some(&crem), Some(&codex));
+    assert!(p.lost && p.args.is_empty());
+    let cfile = t
+        .path()
+        .join("sessions")
+        .join(codex::rollout_path(&log, cid).unwrap());
+    std::fs::create_dir_all(cfile.parent().unwrap()).unwrap();
+    // Review L3: only compressed (`.zst`): gone, a fresh start with the notice.
+    let mut zst = cfile.clone().into_os_string();
+    zst.push(".zst");
+    std::fs::write(&zst, "").unwrap();
+    let p = plan_session(AdapterKind::Codex, &[], Some(&crem), Some(&codex));
+    assert!(p.lost && !p.resumed && p.args.is_empty(), "{p:?}");
+    std::fs::write(&cfile, "").unwrap();
+    let p = plan_session(
+        AdapterKind::Codex,
+        &args(&["-m", "x"]),
+        Some(&crem),
+        Some(&codex),
+    );
+    assert_eq!(p.args, ["resume", cid]);
+    assert_eq!(p.resume_log.as_deref(), Some(cfile.as_path()));
+    assert!(p.resumed);
+    assert_eq!(
+        plan_session(
+            AdapterKind::Codex,
+            &args(&["exec", "x"]),
+            Some(&crem),
+            Some(&codex)
+        ),
+        SessionPlan::default()
+    );
+    for bad in [
+        "../../x/rollout-a-019fc52c-0339-74e3-bb4c-661755caeb54.jsonl".to_owned(),
+        format!("2026/12/10/rollout-x-{id}.jsonl"),
+        format!("2026/12/rollout-x-{cid}.jsonl"),
+        format!("2026/12/1x/rollout-x-{cid}.jsonl"),
+    ] {
+        assert_eq!(codex::rollout_path(&bad, cid), None, "{bad}");
+    }
+    let fmt = Codex::new(&t.path());
+    assert_eq!(fmt.remember(&cfile), Some(crem));
+    // No session to continue without a record, and none for the others.
+    assert_eq!(
+        plan_session(AdapterKind::Codex, &[], None, Some(&codex)),
+        SessionPlan::default()
+    );
+    for kind in [AdapterKind::Gemini, AdapterKind::Generic] {
+        assert_eq!(
+            plan_session(kind, &[], Some(&rem), None),
+            SessionPlan::default()
+        );
+    }
+}
+
+/// Review L5: a remembered log is tied again only by the room that tied it; another room's
+/// start never takes it (it goes on as a fresh start).
+#[test]
+fn a_resumed_log_is_never_taken_from_another_room() {
+    let t = TestRoot::new();
+    let dir = t.path().join("projects").join(slug(CWD).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("2f8e2c4a-1b2d-4c3e-8f9a-0123456789ab.jsonl");
+    std::fs::write(&file, "{}\n").unwrap();
+    let plan = |owner: &str| ReplyPlan {
+        kind: AdapterKind::Claude,
+        cwd: CWD.into(),
+        config: t.path().to_path_buf(),
+        session: Some("2f8e2c4a-1b2d-4c3e-8f9a-0123456789ab".into()),
+        owner: owner.into(),
+        resume: Some(file.clone()),
+    };
+    let now = SystemTime::now();
+    let a = ReplySource::new(&plan("room-l5-a"), now, Instant::now()).unwrap();
+    assert!(a.resumed() && a.bound());
+    assert!(taken(&file));
+    let b = ReplySource::new(&plan("room-l5-b"), now, Instant::now()).unwrap();
+    assert!(!b.resumed() && !b.bound(), "another room's file");
+    let again = ReplySource::new(&plan("room-l5-a"), now, Instant::now()).unwrap();
+    assert!(again.resumed() && again.bound(), "the same room's next start");
 }
