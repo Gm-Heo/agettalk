@@ -59,7 +59,8 @@ fn submit_failure(e: OrchError) -> AttemptFailure {
     match e {
         OrchError::Unavailable => AttemptFailure::StartFailed,
         OrchError::Delegation(DelegationError::QueueFull) => AttemptFailure::LaneBusy,
-        OrchError::Lock(LockError::Timeout) => AttemptFailure::LockTimeout,
+        // A refused deadlock is before any input too (a schedule's root task never closes one).
+        OrchError::Lock(LockError::Deadlock) => AttemptFailure::LockTimeout,
         // Refused by policy or switches: a retry would be refused the same way.
         _ => AttemptFailure::Unknown,
     }
@@ -76,7 +77,7 @@ fn task_failure(state: TaskState, reason: Option<&str>) -> AttemptFailure {
         "lane_start_failed" | "lane_not_running" => AttemptFailure::StartFailed,
         "exec_identity" => AttemptFailure::IdentityCheckFailed,
         "lane_busy" | "lane_lease_held" | "lane_input_locked" => AttemptFailure::LaneBusy,
-        "lock_timeout" => AttemptFailure::LockTimeout,
+        "lock_timeout" | "lock_deadlock" => AttemptFailure::LockTimeout,
         _ => AttemptFailure::Unknown,
     }
 }
@@ -105,7 +106,16 @@ impl Scheduler {
         }
         let now = self.now_ms();
         let jump = self.clock_check(now);
-        self.purge_expired(now).await;
+        // Drafts wait for their owner without a time limit (2026-12-14); the emergency lock
+        // removes every one of them (`schedule.card.update{expired}`), as their expiry did.
+        // Only when the lock is read as on (it destroys the drafts; an unread lock is no purge).
+        let purge_at = if self.env.emergency_lock_seen_on() {
+            i64::MAX
+        } else {
+            now
+        };
+        self.purge_expired(purge_at).await;
+        self.drop_roomless_drafts().await;
         if !self.st().reconciled {
             let ok = self.reconcile(now).await;
             self.st().reconciled = ok;
@@ -176,6 +186,21 @@ impl Scheduler {
             model::state_payload(&room, rec, handle.as_deref(), now, reason),
         )
         .await;
+    }
+
+    /// A draft whose project positively has no chat room any more (the group was deleted, or the
+    /// project left it; not when a stored room did not load) can never be shown or signed: it
+    /// is removed, so it does not hold a place under the draft limits for ever now that drafts
+    /// do not expire (2026-12-14). No card update (there is no room to send it to). One that could not be removed is tried next tick.
+    async fn drop_roomless_drafts(&self) {
+        let Ok(all) = self.store.schedules().await else {
+            return;
+        };
+        for r in all.values().filter(|r| {
+            r.state == ScheduleState::Draft && self.env.project_room_known_gone(&r.project_name)
+        }) {
+            let _ = self.store.remove_schedule(&r.id).await;
+        }
     }
 
     async fn purge_expired(&self, now: i64) {

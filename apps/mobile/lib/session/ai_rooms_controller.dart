@@ -286,10 +286,11 @@ class AiRoomsController {
       _enqueuePage(r.roomId);
     }
     _pumpPages();
-    // AI 단체방 lane 의 결정 전 승인 카드는 기록에서 복원하지 않고 서버가 `sync.complete` 뒤 다시
-    // 보낸다(PROTOCOL §12.1). 잠금이 지운 그 카드들을 되찾도록 sync 를 한 번 요청한다(이미 진행
-    // 중이면 그 완료가 다시 보낸다). 오프라인이면 다음 연결의 sync 가 맡는다.
-    if (_lanes.isNotEmpty) _scheduleSync();
+    // 결정을 기다리는 것(lane·1:1 방의 승인 카드, 작업 상태, 확인 카드, 스케줄 초안)은 서버가
+    // `sync.complete` 뒤 다시 보낸다(PROTOCOL §11.3, §12.1). 기록 페이지보다 오래돼도 잠금이 지운
+    // 것을 되찾도록 sync 를 한 번 요청한다(이미 진행 중이면 그 완료가 다시 보낸다). 오프라인이면
+    // 다음 연결의 sync 가 맡는다.
+    _scheduleSync();
   }
 
   void _enqueuePage(String roomId) {

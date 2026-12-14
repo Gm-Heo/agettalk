@@ -12,9 +12,9 @@ use bridge_rooms::features::{Feature, OwnerToggles};
 use bridge_rooms::tasks::TaskState;
 use bridge_storage::history::{OccurrenceClaim, OccurrenceOutcome};
 use bridge_storage::orchestration::{
-    CursorAdvance, DRAFT_TTL_MS, MAX_ACTIVE_SCHEDULES, MAX_DRAFTS_PER_OWNER,
-    MAX_SCHEDULE_RETRY_RECORDS, ScheduleOp, ScheduleRecord, ScheduleRetryRecord, ScheduleState,
-    Schedules,
+    CursorAdvance, DRAFT_NEVER_EXPIRES_MS, DRAFT_TTL_MS, MAX_ACTIVE_SCHEDULES,
+    MAX_DRAFTS_PER_OWNER, MAX_SCHEDULE_RETRY_RECORDS, ScheduleOp, ScheduleRecord,
+    ScheduleRetryRecord, ScheduleState, Schedules,
 };
 use serde_json::Value;
 
@@ -111,6 +111,10 @@ impl Gates for TestGates {
 
 pub(crate) struct EnvData {
     pub(crate) locked: bool,
+    /// The lock cannot be read (fail closed for refusals, no purge).
+    pub(crate) lock_unread: bool,
+    /// Some stored room did not load: no room is known to be gone.
+    pub(crate) rooms_unloaded: bool,
     pub(crate) group: Option<String>,
     /// Projects in another chat room than `group` (project name → room id).
     pub(crate) project_rooms: BTreeMap<String, String>,
@@ -142,6 +146,8 @@ impl FakeEnv {
         };
         Self(Mutex::new(EnvData {
             locked: false,
+            lock_unread: false,
+            rooms_unloaded: false,
             group: Some(GROUP.into()),
             project_rooms: BTreeMap::new(),
             agents: HashMap::from([(AGENT.to_owned(), agent)]),
@@ -164,7 +170,14 @@ impl OrchEnv for FakeEnv {
         t
     }
     fn emergency_locked(&self) -> bool {
+        let d = self.d();
+        d.locked || d.lock_unread
+    }
+    fn emergency_lock_seen_on(&self) -> bool {
         self.d().locked
+    }
+    fn project_room_known_gone(&self, project: &str) -> bool {
+        !self.d().rooms_unloaded && self.room_of_project(project).is_none()
     }
     fn room_of_project(&self, project: &str) -> Option<String> {
         let d = self.d();
@@ -265,10 +278,9 @@ impl SchedStore for FakeStore {
                     if rec.created_at_ms > now_ms || expired(&rec, now_ms) {
                         return Err(PortError::Refused("the schedule draft has expired"));
                     }
-                    if rec
-                        .draft_expires_at_ms
-                        .is_none_or(|e| e - rec.created_at_ms > DRAFT_TTL_MS)
-                    {
+                    if rec.draft_expires_at_ms.is_none_or(|e| {
+                        e != DRAFT_NEVER_EXPIRES_MS && e - rec.created_at_ms > DRAFT_TTL_MS
+                    }) {
                         return Err(PortError::Refused("a schedule record is malformed"));
                     }
                 }

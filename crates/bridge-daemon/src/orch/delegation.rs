@@ -475,7 +475,7 @@ impl Orchestrator {
     }
 
     /// Cancel one task (one retry on a conflict with a non-terminal change), then end its run.
-    async fn cancel_one(
+    pub(super) async fn cancel_one(
         &self,
         rec: TaskRecord,
         actor: &Actor,

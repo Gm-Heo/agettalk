@@ -331,38 +331,124 @@ async fn sec_sched_09_agent_draft_inactive_until_signed() {
     assert_eq!(w.sink.of(KIND_CARD_UPDATE)[0]["state"], "approved");
 }
 
+/// SEC-SCHED-16 (2026-12-14): a draft waits for its owner's signature without a time limit
+/// (it used to expire after 30 minutes): ten days later it is still there and can be signed;
+/// the flood limit (3 open drafts per run) still holds; the emergency lock removes every draft
+/// (`schedule.card.update{expired}`), after which it is unknown.
 #[tokio::test]
-async fn sec_sched_16_draft_expiry_30min_and_flood_limit() {
+async fn sec_sched_16_drafts_wait_for_the_owner_and_the_flood_limit() {
+    use bridge_storage::orchestration::DRAFT_NEVER_EXPIRES_MS;
     let w = world(seoul_0250());
     let b = binding();
     let d = w.s.create_draft(&b, &daily_args("03:00")).await.unwrap();
-    assert_eq!(d.expires_at_ms, seoul_0250() + 30 * MIN);
-    w.s.create_draft(&b, &daily_args("04:00")).await.unwrap();
+    assert_eq!(d.expires_at_ms, DRAFT_NEVER_EXPIRES_MS);
+    let d2 = w.s.create_draft(&b, &daily_args("04:00")).await.unwrap();
     w.s.create_draft(&b, &daily_args("05:00")).await.unwrap();
     assert_eq!(
         w.s.create_draft(&b, &daily_args("06:00")).await,
         Err(SchedError::Limit),
         "at most 3 open drafts per run"
     );
-    w.clock.advance(30 * MIN - 1);
+    w.clock.advance(10 * DAY);
     w.tick().await;
     assert_eq!(w.store.d().schedules.len(), 3);
-    // Signing at the very end of the TTL is too late.
-    w.clock.advance(1);
+    assert!(w.sink.of(KIND_CARD_UPDATE).is_empty(), "nothing expired");
     assert_eq!(
-        approve(&w, &d.draft_id).await,
-        Err(SchedError::DraftExpired)
+        w.s.create_draft(&b, &daily_args("06:00")).await,
+        Err(SchedError::Limit)
     );
+    // Signed ten days later: active.
+    approve(&w, &d2.draft_id).await.unwrap();
+    assert_eq!(w.store.rec(&d2.draft_id).state, ScheduleState::Active);
+    // The emergency lock removes the drafts left.
+    w.env.d().locked = true;
     w.tick().await;
-    assert!(w.store.d().schedules.is_empty());
-    let expired: Vec<Value> = w
+    let gone: Vec<Value> = w
         .sink
         .of(KIND_CARD_UPDATE)
         .into_iter()
         .filter(|u| u["state"] == "expired")
         .collect();
-    assert_eq!(expired.len(), 3);
+    assert_eq!(gone.len(), 2);
+    assert_eq!(
+        w.store.d().schedules.len(),
+        1,
+        "the approved schedule stays"
+    );
+    w.env.d().locked = false;
     assert_eq!(approve(&w, &d.draft_id).await, Err(SchedError::Unknown));
+}
+
+/// After a sync the drafts still waiting for a signature are sent again (2026-12-14): each as
+/// its card now (same draft, digest and state as the one first sent, `originalText` unknown),
+/// with its group, oldest first; an approved or rejected one is not.
+#[tokio::test]
+async fn pending_draft_cards_are_the_ones_still_waiting() {
+    let w = world(seoul_0250());
+    let b = binding();
+    let d1 = w.s.create_draft(&b, &daily_args("03:00")).await.unwrap();
+    w.clock.advance(MIN);
+    let d2 = w.s.create_draft(&b, &daily_args("04:00")).await.unwrap();
+    w.clock.advance(MIN);
+    let d3 = w.s.create_draft(&b, &daily_args("05:00")).await.unwrap();
+    let first = w.sink.of(KIND_CARD);
+    approve(&w, &d2.draft_id).await.unwrap();
+    w.s.reject(&d3.draft_id, "dev-1").await.unwrap();
+    w.clock.advance(2 * DAY);
+    let again = w.s.pending_cards().await;
+    assert_eq!(again.len(), 1);
+    let (room, card) = &again[0];
+    assert_eq!(room, GROUP);
+    assert_eq!(card["draftId"], d1.draft_id.as_str());
+    assert_eq!(card["state"], "draft");
+    assert_eq!(card["digest"], first[0]["digest"]);
+    assert_eq!(card["expiresAt"], first[0]["expiresAt"]);
+    assert_eq!(card["originalText"], Value::Null);
+    w.env.d().locked = true;
+    w.tick().await;
+    assert!(w.s.pending_cards().await.is_empty());
+}
+
+/// L4 (2026-12-14): a draft whose project positively has no chat room any more is removed at
+/// the next tick (drafts no longer expire, so it would hold its place under the limits for
+/// ever); not while a stored room did not load (it may be that one). The run can draft again
+/// once its room is back.
+#[tokio::test]
+async fn a_draft_whose_room_is_gone_is_removed() {
+    let w = world(seoul_0250());
+    let b = binding();
+    for at in ["03:00", "04:00", "05:00"] {
+        w.s.create_draft(&b, &daily_args(at)).await.unwrap();
+    }
+    w.tick().await;
+    assert_eq!(w.store.d().schedules.len(), 3, "its room is there: kept");
+    let room = w.env.d().group.take();
+    // A stored room did not load (it may be this one): not known to be gone, kept.
+    w.env.d().rooms_unloaded = true;
+    w.tick().await;
+    assert_eq!(w.store.d().schedules.len(), 3, "not known to be gone: kept");
+    w.env.d().rooms_unloaded = false;
+    w.tick().await;
+    assert!(w.store.d().schedules.is_empty());
+    w.env.d().group = room;
+    assert!(w.s.create_draft(&b, &daily_args("06:00")).await.is_ok());
+}
+
+/// 2026-12-14 review: an emergency lock that cannot be read refuses a new draft but removes
+/// none of the drafts waiting for their owner.
+#[tokio::test]
+async fn an_unreadable_emergency_lock_keeps_the_drafts() {
+    let w = world(seoul_0250());
+    let b = binding();
+    w.s.create_draft(&b, &daily_args("03:00")).await.unwrap();
+    w.env.d().lock_unread = true;
+    w.tick().await;
+    assert_eq!(w.store.d().schedules.len(), 1);
+    assert!(w.sink.of(KIND_CARD_UPDATE).is_empty());
+    assert_eq!(
+        w.s.create_draft(&b, &daily_args("04:00")).await,
+        Err(SchedError::EmergencyLocked)
+    );
 }
 
 #[tokio::test]
@@ -494,10 +580,16 @@ async fn sec_sched_14_card_content_equals_signed_digest() {
     assert_eq!(card["defaults"]["overlap"], "skip");
     assert_eq!(card["defaults"]["missed"], "skip");
     assert_eq!(card["defaults"]["retry"]["max"], 3);
-    assert_eq!(card["defaults"]["maxRuntimeSec"], 1800);
+    // No time limit by default (2026-12-14): `u32::MAX` seconds, the tasks' unlimited value.
+    assert_eq!(card["defaults"]["maxRuntimeSec"], u32::MAX);
+    assert_eq!(
+        u64::from(model::DEFAULT_MAX_RUNTIME_SEC) * 1000,
+        bridge_rooms::tasks::UNLIMITED_MS
+    );
     assert_eq!(
         card["expiresAt"],
-        format_rfc3339_ms((seoul_0250() + 30 * MIN) as u64)
+        format_rfc3339_ms(253_402_300_799_000),
+        "no time limit (2026-12-14)"
     );
     assert_eq!(card["note"], model::ONLY_WHILE_ON);
     // The signed text binds the same digest (and so every policy) and the exact instruction.
@@ -588,13 +680,10 @@ async fn sec_sched_13_unsigned_expired_or_other_does_not_activate() {
         Err(SchedError::ApprovalStale)
     );
     w.env.d().agents.get_mut(AGENT).unwrap().profile_digest = DIGEST;
-    // Expired.
+    // No expiry since 2026-12-14: still an unsigned draft later, and nothing fires.
     w.clock.advance(30 * MIN);
-    assert_eq!(
-        w.s.approve(&p(ChallengeKind::ScheduleApprove, "dev-1", GROUP, good))
-            .await,
-        Err(SchedError::DraftExpired)
-    );
+    w.tick().await;
+    assert_eq!(w.store.rec(id).state, ScheduleState::Draft);
     w.clock.advance_to(seoul_0300() + DAY);
     w.tick().await;
     assert!(w.fire.d().specs.is_empty());
@@ -1340,7 +1429,7 @@ async fn slot_backend_is_disabled_until_a_scheduler_is_set() {
     assert_eq!(w.store.rec(&ack.draft_id).state, ScheduleState::Draft);
     assert_eq!(
         ack.expires_at_ms,
-        u64::try_from(seoul_0250() + 30 * MIN).unwrap()
+        u64::try_from(bridge_storage::orchestration::DRAFT_NEVER_EXPIRES_MS).unwrap()
     );
     // The build's gates with the owner's switches off: the same scheduler type answers
     // `feature.disabled`.

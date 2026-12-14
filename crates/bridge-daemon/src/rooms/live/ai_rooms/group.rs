@@ -1266,7 +1266,9 @@ impl AiLive {
     /// After a sync (`sync.complete`): each lane card still waiting for an answer, as the live
     /// `interaction.detected` (envelope and payload `roomId` = the lane, no `sequence`): the
     /// phone does not restore lane cards from history (PROTOCOL §12.3). None without the
-    /// group's `view`. The phone keeps one card per `requestId`.
+    /// group's `view`. The phone keeps one card per `requestId`. Since 2026-12-14 a 1:1 room's
+    /// unanswered cards too (its own ACL's `view`), so a phone reopened after a full app kill
+    /// sees them even when they fell out of its snapshot (cards no longer expire).
     pub(super) fn cards_for(&self, live: &Live, device: &str) -> Vec<ServerEvent> {
         if !live.backend.device_has(device, perm::ROOM_READ) {
             return Vec::new();
@@ -1281,12 +1283,22 @@ impl AiLive {
         cards
             .into_iter()
             .filter(|(id, lane, _)| {
-                // Only cards of the rooms `device` may view (each lane's own room).
-                let group = live
-                    .rooms
-                    .lock()
-                    .and_then(|g| g.group_of_lane(lane).map(|e| e.record.room_id.clone()));
-                group.is_some_and(|g| self.group_allows(live, &g, device, RoomPermission::View))
+                // Only cards of the rooms `device` may view (each lane's own room; a 1:1
+                // room's own ACL).
+                let (group, solo) = live.rooms.lock().map_or((None, false), |g| {
+                    match g.group_of_lane(lane).map(|e| e.record.room_id.clone()) {
+                        Some(gid) => (Some(gid), false),
+                        None => (
+                            None,
+                            g.ai_rooms.contains_key(lane)
+                                && g.ai_acl(lane)
+                                    .is_some_and(|acl| acl.allows(device, RoomPermission::View)),
+                        ),
+                    }
+                });
+                (solo
+                    || group
+                        .is_some_and(|g| self.group_allows(live, &g, device, RoomPermission::View)))
                     && self
                         .approvals
                         .get(id)
@@ -1530,7 +1542,9 @@ impl AiLive {
                         }
                     }
                 }
-                AiEvent::MessageDelta { .. } | AiEvent::ScreenSnapshot { .. } => {
+                // A whole screen a device asked for (unchanged) is not the lane's output
+                // (2026-12-14): it would keep an unbound lane from settling.
+                AiEvent::MessageDelta { .. } | AiEvent::ScreenSnapshot { asked: false, .. } => {
                     if let Some(t) = st.tracks.get_mut(&room) {
                         t.output(now);
                     }
@@ -1813,8 +1827,8 @@ impl AiLive {
             let mut changed = Vec::new();
             // Lanes whose turn ends now, with the relay step's reason (`None`: done).
             let mut ends: Vec<(String, Option<&'static str>)> = Vec::new();
-            // A lane with an open card waits for its owner: its stall and `no_reply` clocks
-            // pause (the quiet still settles it; the hard cap still runs).
+            // A lane with an open card waits for its owner: its `no_reply` and fallback clocks
+            // pause, and the quiet never settles it then.
             let carded: std::collections::HashSet<&str> =
                 st.cards.values().map(|(l, _)| l.as_str()).collect();
             for (lane, t) in st.tracks.iter_mut() {
@@ -1823,8 +1837,6 @@ impl AiLive {
                     Tick::Nothing => continue,
                     Tick::Settled => None,
                     Tick::NoReply => Some("no_reply"),
-                    Tick::Stalled => Some("stalled"),
-                    Tick::Timeout => Some("timeout"),
                 };
                 changed.push(lane.clone());
                 ends.push((lane.clone(), end));

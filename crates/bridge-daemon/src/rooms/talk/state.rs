@@ -14,12 +14,16 @@
 //! turn end (a missed line, a CLI that wrote none) does not hold the lane forever: after output
 //! and [`BOUND_QUIET_FALLBACK`] with no output at all (log or screen) it settles too.
 //!
-//! **The relay's timers** (design §6.1): a lane whose turn is not over lets its folder go after
-//! [`STALL`] without progress (no output since the write or the last output: `Stalled`) and
-//! [`HARD_CAP`] after the write at the latest (`Timeout`); `NoReply` lets it go too. An open
-//! interaction card of the lane pauses only the `Stalled` and `NoReply` clocks
-//! ([`LaneTrack::pause`]: the lane waits for its owner, not for itself); the quiet still settles
-//! it and [`HARD_CAP`] still runs, so a card left open never holds the folder for good.
+//! **The relay's timers** (design §6.1): since 2026-12-14 (owner decision: development tasks
+//! run for hours) a turn that is not over is never let go by time: the former 30-minute stall
+//! and 4-hour cap are gone. A turn ends by its settle (the quiet, its log's turn end, or a
+//! fallback with no output at all, see above: a working CLI keeps drawing its screen), by
+//! `NoReply` (nothing at all after the write), by the owner (`participant.next`, a stop), or
+//! by the lane's end (its process exit, a revocation, the emergency lock). An open interaction
+//! card of the lane pauses the `no_reply` and fallback clocks ([`LaneTrack::pause`]: the lane
+//! waits for its owner, not for itself; the owner may answer hours later), and the quiet never
+//! settles it then. A card left open holds the folder until it is answered, goes stale (the
+//! prompt left the screen, the session ended), or the emergency lock ends it.
 
 use std::time::{Duration, Instant};
 
@@ -29,20 +33,21 @@ use super::{MAX_EXCERPT_BYTES, excerpt};
 
 /// Quiet time after the prompt came back before a lane counts as `idle`.
 pub(crate) const IDLE_QUIET: Duration = Duration::from_millis(1500);
-/// No output this long after a write: `no_reply`.
+/// No output at all this long after a write: `no_reply` (a working CLI echoes and draws; any
+/// later output makes the lane `running` again).
 pub(crate) const NO_REPLY: Duration = Duration::from_secs(120);
-/// A lane whose turn is not over and that showed no progress (output) this long lets its folder
-/// go (`relay.step{skipped, reason:"stalled"}`).
-pub(crate) const STALL: Duration = Duration::from_secs(30 * 60);
-/// A lane's turn lets its folder go this long after the write at the latest
-/// (`relay.step{skipped, reason:"timeout"}`).
-pub(crate) const HARD_CAP: Duration = Duration::from_secs(4 * 60 * 60);
 /// A lane with a tied log that saw a turn end while another write is still open (the CLI took
 /// both in one turn) settles after this much quiet.
 pub(crate) const TURN_END_QUIET: Duration = Duration::from_secs(10);
 /// A lane with a tied log whose turn end never came settles after output and this long with no
 /// output at all (no log reply, no screen change).
 pub(crate) const BOUND_QUIET_FALLBACK: Duration = Duration::from_secs(60);
+/// A lane without a tied log settles after output and this long with no output at all, even
+/// when the room's quiet signal never came (2026-12-14: a late screen card cleared the quiet
+/// and no new one followed, so the relay waited for the former 30-minute stall). A CLI still
+/// working redraws its screen (spinner, elapsed time) far more often than this. 60 s since
+/// 2026-12-14 review (was 15 s): a CLI that thinks without a redraw is not let go early.
+pub(crate) const UNBOUND_QUIET_FALLBACK: Duration = Duration::from_secs(60);
 /// After a secret message is written to a lane, a limit or login guess from the lane's output
 /// shows no excerpt until the lane next settles (`idle`: the CLI is done with that input, its
 /// echo included), and at most this long: the CLI may echo the secret, and a secret is never
@@ -77,10 +82,6 @@ pub(crate) struct LaneTrack {
     written_at: Option<Instant>,
     output_at: Option<Instant>,
     quiet_at: Option<Instant>,
-    /// The last write or output ([`STALL`]).
-    progress_at: Option<Instant>,
-    /// The write plus [`HARD_CAP`].
-    cap_at: Option<Instant>,
     /// The text last written (for the echo check of the signal), never a secret's: only its
     /// last `bridge_pty::signals::MAX_WINDOW_BYTES`, all the check looks at (the caller cuts).
     echo: Option<String>,
@@ -96,10 +97,10 @@ pub(crate) struct LaneTrack {
     turns_open: u32,
     /// A turn end came while another write was still open ([`TURN_END_QUIET`]).
     turn_ended_at: Option<Instant>,
-    /// This turn's folder was let go already (`NoReply`, `Stalled`, `Timeout`): the timers do
-    /// not fire again until the next write.
+    /// This turn's folder was let go already (`NoReply`): it does not fire again until the
+    /// next write.
     released: bool,
-    /// An interaction card of the lane is open: the `Stalled` and `NoReply` clocks wait
+    /// An interaction card of the lane is open: the `NoReply` and fallback clocks wait
     /// ([`Self::pause`]).
     paused: bool,
     last_tick: Option<Instant>,
@@ -113,10 +114,6 @@ pub(crate) enum Tick {
     Settled,
     /// Became [`Activity::NoReply`]: its folder goes to the next lane too.
     NoReply,
-    /// No progress for [`STALL`]: its folder goes on (the lane still shows `running`).
-    Stalled,
-    /// [`HARD_CAP`] after the write: its folder goes on (the lane still shows `running`).
-    Timeout,
 }
 
 impl LaneTrack {
@@ -126,8 +123,6 @@ impl LaneTrack {
             written_at: None,
             output_at: None,
             quiet_at: None,
-            progress_at: None,
-            cap_at: None,
             echo: None,
             secret_until: None,
             guess: None,
@@ -147,8 +142,6 @@ impl LaneTrack {
         self.written_at = Some(now);
         self.output_at = None;
         self.quiet_at = None;
-        self.progress_at = Some(now);
-        self.cap_at = Some(now + HARD_CAP);
         self.echo = echo;
         self.since_ms = now_ms;
         self.turns_open = self.turns_open.saturating_add(1);
@@ -171,7 +164,6 @@ impl LaneTrack {
     /// Output (a delta, a block, a screen change) came.
     pub(crate) fn output(&mut self, now: Instant) {
         self.output_at = Some(now);
-        self.progress_at = Some(now);
         self.quiet_at = None;
         if self.activity == Activity::NoReply {
             self.activity = Activity::Running;
@@ -194,11 +186,11 @@ impl LaneTrack {
     }
 
     /// An interaction card of the lane is open (`true`) or none is: while one is, the
-    /// [`STALL`] and [`NO_REPLY`] clocks stand still (they go on from where they were once it
-    /// closes), and so do the quiet references: the quiet never settles a lane with a card
-    /// open (the CLI waits for the owner), and after it closes a fresh quiet is needed.
-    /// [`HARD_CAP`] after the write still lets its folder go: a card nobody answers never
-    /// holds the folder for good.
+    /// [`NO_REPLY`] and no-output fallback clocks stand still (they go on from where they
+    /// were once it closes), and so do the quiet references: the quiet never settles a lane with
+    /// a card open (the CLI waits for the owner), and after it closes a fresh quiet is needed.
+    /// The owner may answer hours later (the card does not expire), and the time it waited does
+    /// not count against the lane's turn.
     pub(crate) fn pause(&mut self, on: bool) {
         self.paused = on;
     }
@@ -251,10 +243,10 @@ impl LaneTrack {
         changed
     }
 
-    /// Time passed: `idle` after the quiet (or, with a tied log, its turn end; without one for
-    /// [`BOUND_QUIET_FALLBACK`]), `no_reply` without output, the relay's [`STALL`] and
-    /// [`HARD_CAP`]. Paused: the `no_reply`, stall and quiet reference times move on with the
-    /// clock (none of them fires, no settle); only the cap works as ever.
+    /// Time passed: `idle` after the quiet or [`UNBOUND_QUIET_FALLBACK`] with no output (or,
+    /// with a tied log, its turn end; without one for [`BOUND_QUIET_FALLBACK`]), `no_reply`
+    /// without any output. Nothing else ends a turn by time (2026-12-14). Paused: the
+    /// `no_reply` and quiet reference times move on with the clock (none fires, no settle).
     pub(crate) fn tick(&mut self, now: Instant, now_ms: u64) -> Tick {
         let last = self.last_tick.replace(now);
         if self.paused
@@ -263,7 +255,6 @@ impl LaneTrack {
             let d = now.saturating_duration_since(l);
             for t in [
                 &mut self.written_at,
-                &mut self.progress_at,
                 &mut self.quiet_at,
                 &mut self.output_at,
             ]
@@ -288,10 +279,12 @@ impl LaneTrack {
                 && quiet_for(self.quiet_at, TURN_END_QUIET))
                 || quiet_for(self.output_at, BOUND_QUIET_FALLBACK)
         } else {
-            self.output_at.is_some() && quiet_for(self.quiet_at, IDLE_QUIET)
+            // The room's quiet signal, or (it may never come) no output at all for a while.
+            (self.output_at.is_some() && quiet_for(self.quiet_at, IDLE_QUIET))
+                || quiet_for(self.output_at, UNBOUND_QUIET_FALLBACK)
         };
         // A card waits for the owner: the CLI is quiet by design, so the quiet never settles
-        // the lane then (the next agent must not start while it waits); the cap still runs.
+        // the lane then (the next agent must not start while it waits).
         if settles && !self.paused {
             self.settle(now_ms);
             return Tick::Settled;
@@ -308,22 +301,11 @@ impl LaneTrack {
             self.released = true;
             return Tick::NoReply;
         }
-        if self.cap_at.is_some_and(|c| now >= c) {
-            self.released = true;
-            return Tick::Timeout;
-        }
-        if self
-            .progress_at
-            .is_some_and(|p| now.saturating_duration_since(p) >= STALL)
-        {
-            self.released = true;
-            return Tick::Stalled;
-        }
         Tick::Nothing
     }
 
     /// Whether the lane's turn still holds its folder by the estimate (running, not let go by
-    /// a timer yet): the folder's own backstop wait does not apply to it.
+    /// `no_reply`): the folder's own backstop wait does not apply to it.
     pub(crate) fn holds_turn(&self) -> bool {
         self.activity == Activity::Running && !self.released
     }
@@ -336,8 +318,6 @@ impl LaneTrack {
             &mut self.written_at,
             &mut self.output_at,
             &mut self.quiet_at,
-            &mut self.progress_at,
-            &mut self.cap_at,
             &mut self.turn_ended_at,
             &mut self.last_tick,
         ]

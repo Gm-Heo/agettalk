@@ -238,6 +238,9 @@ pub enum AiEvent {
         rows: Vec<ScreenRow>,
         cursor: (u16, u16),
         alt: bool,
+        /// Sent only because a device asked for the whole screen (the screen did not change):
+        /// not the lane's output (the AI talk group's relay does not count it; never sent).
+        asked: bool,
     },
     /// The open output block grew (`message.delta`, never stored, droppable): `text` replaces
     /// what the client has of `message_id` from character `replace_from` on. A dropped one is

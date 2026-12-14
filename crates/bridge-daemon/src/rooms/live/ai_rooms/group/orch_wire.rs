@@ -85,7 +85,7 @@ use crate::orch::{
     Orchestrator, ProjectInfo, TaskStore, issue_error,
 };
 use crate::rooms::ai::mcp_cred::{McpCred, McpProfileFlags, NoMcpProfiles};
-use crate::rooms::ai::{ActivityState, AiEvent, DeliveryState, Phase, TaskWrite};
+use crate::rooms::ai::{ActivityState, AiEvent, DeliveryState, Phase, ReplyMark, TaskWrite};
 use crate::rooms::live::{Live, error, event};
 use crate::rooms::talk::AgentMeta;
 use crate::sched::lifecycle::ScheduleApprovalProof;
@@ -531,9 +531,14 @@ pub(super) fn lane_signal(ev: &AiEvent) -> Option<(&str, LaneSignal)> {
                 },
             )
         }
+        // A whole screen a device asked for is not the lane's output.
         AiEvent::MessageOutput { room_id, .. }
         | AiEvent::MessageDelta { room_id, .. }
-        | AiEvent::ScreenSnapshot { room_id, .. }
+        | AiEvent::ScreenSnapshot {
+            room_id,
+            asked: false,
+            ..
+        }
         | AiEvent::RoomActivity {
             room_id,
             state: ActivityState::Output,
@@ -545,6 +550,13 @@ pub(super) fn lane_signal(ev: &AiEvent) -> Option<(&str, LaneSignal)> {
         AiEvent::InteractionConsumed { room_id, .. } => {
             (room_id.as_str(), LaneSignal::PromptAnswered)
         }
+        // The prompt left the screen (or was used up): a task waiting on it runs again.
+        AiEvent::InteractionStale { room_id, .. } => (room_id.as_str(), LaneSignal::PromptCleared),
+        AiEvent::ReplyMark {
+            room_id,
+            mark: ReplyMark::TurnEnd,
+            ..
+        } => (room_id.as_str(), LaneSignal::TurnEnd),
         AiEvent::SessionEnded { room_id, .. } => (room_id.as_str(), LaneSignal::Exited),
         _ => return None,
     })
@@ -645,9 +657,24 @@ impl OrchEnv for GroupOrchEnv {
             .is_none_or(|l| l.backend.emergency_locked())
     }
 
+    fn emergency_lock_seen_on(&self) -> bool {
+        self.live
+            .upgrade()
+            .is_some_and(|l| l.backend.emergency_lock_seen_on())
+    }
+
     fn room_of_project(&self, project: &str) -> Option<String> {
         let live = self.live.upgrade()?;
         room_of_project(&live, project)
+    }
+
+    /// Gone only when every stored room loaded (a room that failed to load may be this one).
+    fn project_room_known_gone(&self, project: &str) -> bool {
+        self.live.upgrade().is_some_and(|live| {
+            live.rooms
+                .lock()
+                .is_some_and(|g| g.rooms_known_in_full() && g.group_of_folder(project).is_none())
+        })
     }
 
     fn agent(&self, agent_id: &str) -> Option<AgentInfo> {
@@ -806,6 +833,23 @@ impl LaneDriver for GroupLanes {
         if let Some(s) = self.cred.session_of(&lane.room_id) {
             self.cred.clear_task(&lane.room_id, &s);
         }
+    }
+
+    fn extend(&self, lane: &LaneRef, reason: SystemReason, until: Instant) {
+        if let Some((_, ai)) = ctx(&self.live) {
+            ai.rooms.extend_task_lease(&lane.room_id, reason, until);
+        }
+    }
+
+    /// What the lane's room shows now: a prompt on its screen (card or not). A newer generation
+    /// or a removed room shows none.
+    fn prompt_shown(&self, lane: &LaneRef) -> Option<bool> {
+        let (_, ai) = ctx(&self.live)?;
+        Some(
+            ai.rooms
+                .get(&lane.room_id)
+                .is_some_and(|h| h.generation() == lane.generation && h.prompt_shown()),
+        )
     }
 }
 
@@ -1503,6 +1547,55 @@ fn orch_error(e: OrchError, crid: &str) -> ServerEvent {
 impl AiLive {
     fn orchestrator(&self) -> Option<Arc<Orchestrator>> {
         self.group.orch.get()?.slot.get().cloned()
+    }
+
+    /// After a sync (`sync.complete`, 2026-12-14): the `task.state` of each open task that waits
+    /// for the owner ([`Orchestrator::owner_waits`]: `pending_approval`, `awaiting_approval`,
+    /// `needs_confirmation`, `held`), as last committed, **without a `sequence`**, in chat rooms
+    /// `device` may view (device permission `room.read`, the room's `view`). The phone keeps the
+    /// latest state per `taskId`. Nothing without the orchestrator.
+    pub(in crate::rooms::live) fn owner_waits_for(
+        &self,
+        live: &Live,
+        device: &str,
+    ) -> Vec<ServerEvent> {
+        if !live.backend.device_has(device, perm::ROOM_READ) {
+            return Vec::new();
+        }
+        let Some(o) = self.orchestrator() else {
+            return Vec::new();
+        };
+        o.owner_waits()
+            .into_iter()
+            .filter(|(gid, _)| {
+                self.group_allows(live, gid, device, bridge_rooms::acl::RoomPermission::View)
+            })
+            .map(|(gid, p)| ai_event(TASK_STATE_KIND, &gid, None, p))
+            .collect()
+    }
+
+    /// After a sync (2026-12-14): every schedule draft waiting for the owner's signature, as its
+    /// `schedule.card` now, without a sequence, for the groups `device` may view.
+    pub(in crate::rooms::live) async fn pending_drafts_for(
+        &self,
+        live: &Live,
+        device: &str,
+    ) -> Vec<ServerEvent> {
+        if !live.backend.device_has(device, perm::ROOM_READ) {
+            return Vec::new();
+        }
+        let Some(s) = self.scheduler() else {
+            return Vec::new();
+        };
+        s.pending_cards()
+            .await
+            .into_iter()
+            .filter(|(gid, _)| {
+                !gid.is_empty()
+                    && self.group_allows(live, gid, device, bridge_rooms::acl::RoomPermission::View)
+            })
+            .map(|(gid, p)| ai_event(crate::sched::KIND_CARD, &gid, None, p))
+            .collect()
     }
 
     /// `task.state` of `rec` now, for the requesting device.

@@ -18,7 +18,14 @@
 //!
 //! The challenge binds the action digest (in its text). [`Orchestrator::approve`] recomputes
 //! the digest from live data and the text digest from it; any difference is `approval.stale` and
-//! nothing changes. Unanswered for [`super::APPROVAL_TTL_MS`]: `rejected{approval_expired}`.
+//! nothing changes.
+//!
+//! **No time limit** (2026-12-14): a pending approval waits for its owner however long (the
+//! owner may give a task, close the app and sign hours later). What still ends it: the owner's
+//! rejection, the emergency lock ([`Orchestrator::reject_pending_if_locked`]:
+//! `rejected{emergency_locked}`), and a Bridge restart (`recover.rs`: `held`). A signature made
+//! long after the request still has to match the live action (target agent and its profile
+//! digest, project file id and root revision, the room): anything changed is `approval.stale`.
 
 use bridge_rooms::RoomError;
 use bridge_rooms::challenge::{ApprovedChallenge, ChallengeKind, sha256};
@@ -31,7 +38,7 @@ use bridge_rooms::tasks::{
 
 use super::queue::{TaskHandle, TaskSpec, action_of, feature_of};
 use super::store::{Origin, StandingScope, TaskRecord};
-use super::{APPROVAL_TTL_MS, AgentInfo, OrchError, Orchestrator, ProjectInfo};
+use super::{AgentInfo, OrchError, Orchestrator, ProjectInfo};
 
 /// The first state the policy gives a new task.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,15 +290,18 @@ impl Orchestrator {
     }
 
     /// `approval.sign` of a `delegation.approve` verified by the challenge book:
-    /// `pending_approval → queued` (signer's device), if the live action still matches. Expired:
-    /// `approval.expired` (and the task is `rejected{approval_expired}`); changed:
-    /// `approval.stale` (nothing changes).
+    /// `pending_approval → queued` (signer's device), if the live action still matches, however
+    /// long after the request (no time limit); changed: `approval.stale` (nothing changes). The
+    /// emergency lock refuses it (`emergency.locked`; the tick rejects the task).
     pub async fn approve(&self, proof: &ApprovalProof) -> Result<TaskHandle, OrchError> {
         if !self.feature_on(Feature::Delegation) {
             return Err(OrchError::FeatureDisabled);
         }
         if !self.is_recovered() {
             return Err(OrchError::Unavailable);
+        }
+        if self.env.emergency_locked() {
+            return Err(OrchError::EmergencyLocked);
         }
         let rec = self
             .task(&proof.request_id)
@@ -304,11 +314,6 @@ impl Orchestrator {
             TaskState::PendingApproval => {}
             s if s.is_terminal() => return Err(OrchError::AlreadyTerminal),
             _ => return Err(OrchError::Conflict),
-        }
-        let now = self.now_ms();
-        if now >= rec.state_since_ms.saturating_add(APPROVAL_TTL_MS) {
-            let _ = self.expire_approval(&rec).await;
-            return Err(OrchError::ApprovalExpired);
         }
         self.check_proof(&rec, proof)?;
         let next = self
@@ -342,32 +347,56 @@ impl Orchestrator {
         .map(|_| ())
     }
 
-    pub(crate) async fn expire_approval(&self, rec: &TaskRecord) -> Result<(), OrchError> {
-        self.commit(
-            rec,
-            TaskState::Rejected,
-            &Actor::System,
-            Reason::ApprovalExpired,
-            "approval_expired",
-        )
-        .await
-        .map(|_| ())
-    }
-
-    /// Every pending approval past its TTL: `rejected{approval_expired}`.
-    pub(crate) async fn expire_approvals(&self, now: u64) {
+    /// While the emergency lock is on, every `pending_approval` task is
+    /// `rejected{emergency_locked}` (system), and every task that only waits to run (`queued`,
+    /// `waiting_lock`) is `cancelled{emergency_locked}` (system, 2026-12-14: the lock purges
+    /// queues; its lock wait goes too). Nothing waits for the owner by time any more, so this
+    /// is what ends them when the lock goes on. Run by every tick; one whose change did not
+    /// commit (history unavailable, another change first) is tried again next tick. A running
+    /// task is left alone here (its lane is the rooms' business).
+    pub(crate) async fn reject_pending_if_locked(&self) {
+        // Destroys waiting work: only when the lock is read as on (not when it cannot be read).
+        if !self.env.emergency_lock_seen_on() {
+            return;
+        }
         let due: Vec<TaskRecord> = self
             .st()
             .open
             .values()
             .filter(|t| {
-                t.state == TaskState::PendingApproval
-                    && now >= t.state_since_ms.saturating_add(APPROVAL_TTL_MS)
+                matches!(
+                    t.state,
+                    TaskState::PendingApproval | TaskState::Queued | TaskState::WaitingLock
+                )
             })
             .cloned()
             .collect();
         for rec in due {
-            let _ = self.expire_approval(&rec).await;
+            if rec.state == TaskState::PendingApproval {
+                let _ = self
+                    .commit(
+                        &rec,
+                        TaskState::Rejected,
+                        &Actor::System,
+                        Reason::EmergencyLock,
+                        "emergency_locked",
+                    )
+                    .await;
+                continue;
+            }
+            // Not while a dispatch step has it (it re-checks the lock itself); next tick.
+            if !self.claim(&rec.task_id) {
+                continue;
+            }
+            let id = rec.task_id.clone();
+            let _ = self
+                .cancel_one(
+                    rec,
+                    &Actor::System,
+                    (Reason::EmergencyLock, "emergency_locked"),
+                )
+                .await;
+            self.unclaim(&id);
         }
     }
 

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_rooms::challenge::{ChallengeKind, sha256};
-use bridge_rooms::clock::ManualClock;
+use bridge_rooms::clock::{Clock, ManualClock};
 use bridge_rooms::features::Feature;
 use bridge_rooms::tasks::{DelegationError, LockError, Mode, TaskState};
 
@@ -449,29 +449,125 @@ async fn sec_dlg_05_deep_chain_on_one_project() {
     finish_handed_down(&h, &a, &b).await;
 }
 
-/// SEC-DLG-05: a non-ancestor holder makes the next writer wait at most 10 minutes, then
-/// `failed{lock_timeout}`; nothing waits forever.
+/// SEC-DLG-05 (2026-12-14): a lock wait has no time limit. A non-ancestor holder that works for
+/// 10 hours keeps the next writer `waiting_lock` (never `lock_timeout`); once the holder ends,
+/// the waiter runs.
 #[tokio::test]
-async fn sec_dlg_05_no_deadlock_in_bound() {
+async fn sec_dlg_05_a_lock_wait_has_no_time_limit() {
     let h = harness().await;
     let t1 = h.running_owner("alpha", "p").await;
     let t2 = h.submit_owner("beta", "p", "g2").await.unwrap().task_id;
     h.o.tick().await;
     assert_eq!(h.state(&t2), TaskState::WaitingLock);
-    // The holder keeps printing (so it is neither idle nor past its runtime).
-    for _ in 0..9 {
-        h.advance(mins(1));
+    // The holder keeps printing for 10 hours.
+    for _ in 0..(10 * 12) {
+        h.advance(mins(5));
         h.signal(&t1, LaneSignal::Output).await;
         h.o.tick().await;
     }
     assert_eq!(h.state(&t1), TaskState::Running);
     assert_eq!(h.state(&t2), TaskState::WaitingLock);
-    h.advance(mins(1));
-    h.signal(&t1, LaneSignal::Output).await;
-    h.o.tick().await;
-    assert_eq!(h.state(&t2), TaskState::Failed);
-    assert_eq!(h.reason(&t2).as_deref(), Some("lock_timeout"));
     assert_eq!(h.lanes.writes_of(&t2), 0);
+    // The holder's process ends: the lock goes to the waiter.
+    h.signal(&t1, LaneSignal::Exited).await;
+    h.o.tick().await;
+    h.o.tick().await;
+    assert_eq!(h.lanes.writes_of(&t2), 1);
+}
+
+/// SEC-DLG-05 (2026-12-14): two running trees that delegate into each other's project (A holds
+/// `p` and its child waits for `q`; B holds `q` and its child asks for `p`) are no deadlock: a
+/// parent that delegates into another project keeps running, so both children just wait (no
+/// time limit) and each runs once the holder of its project is done. (A cycle of handed-off,
+/// blocked parents is refused at once: `bridge-rooms` `a_cross_tree_cycle_is_refused_at_once`.)
+#[tokio::test]
+async fn sec_dlg_05_cross_project_children_of_running_parents_just_wait() {
+    let h = harness().await;
+    let a = h.running_owner("alpha", "p").await;
+    let b = h.running_owner("beta", "q").await;
+    let ca = h
+        .delegate(&h.run_of(&a), "gamma", "q", false, "ca")
+        .await
+        .unwrap()
+        .task_id;
+    h.approve(&ca).await.unwrap();
+    h.o.tick().await;
+    assert_eq!(h.state(&ca), TaskState::WaitingLock);
+    let cb = h
+        .delegate(&h.run_of(&b), "delta", "p", false, "cb")
+        .await
+        .unwrap()
+        .task_id;
+    h.approve(&cb).await.unwrap();
+    h.o.tick().await;
+    assert_eq!(h.state(&cb), TaskState::WaitingLock, "not lock_deadlock");
+    // Both holders keep working for 5 hours; both children wait.
+    for _ in 0..(5 * 12) {
+        h.advance(mins(5));
+        h.signal(&a, LaneSignal::Output).await;
+        h.signal(&b, LaneSignal::Output).await;
+        h.o.tick().await;
+    }
+    assert_eq!(h.state(&ca), TaskState::WaitingLock);
+    assert_eq!(h.state(&cb), TaskState::WaitingLock);
+    h.signal(&b, LaneSignal::Exited).await;
+    h.o.tick().await;
+    h.o.tick().await;
+    assert_eq!(h.lanes.writes_of(&ca), 1);
+    assert_eq!(h.lanes.writes_of(&cb), 0, "A still holds p");
+}
+
+/// H1 (2026-12-14): a task waiting for the holder's lock does not keep the holder's own
+/// handoff child off its lane: A holds `p`, X (another tree) waits for `p` on lane beta/p, and
+/// A's child into `p` on beta/p still starts with the handed-down lock.
+#[tokio::test]
+async fn a_lock_waiter_does_not_keep_the_holders_child_off_its_lane() {
+    let h = harness().await;
+    let a = h.running_owner("alpha", "p").await;
+    let x = h.submit_owner("beta", "p", "gx").await.unwrap().task_id;
+    h.o.tick().await;
+    assert_eq!(h.state(&x), TaskState::WaitingLock);
+    let child = h
+        .delegate(&h.run_of(&a), "beta", "p", false, "h1")
+        .await
+        .unwrap()
+        .task_id;
+    dispatch_handed_down(&h, &a, &child).await;
+    assert_eq!(h.state(&x), TaskState::WaitingLock);
+    finish_handed_down(&h, &a, &child).await;
+    assert_eq!(h.lanes.writes_of(&x), 0, "A holds p again");
+}
+
+/// H1 (2026-12-14): two delegated tasks of other trees waiting for `p` fill both delegated
+/// slots; the holder's handoff child takes its parent's place and starts anyway.
+#[tokio::test]
+async fn lock_waiters_in_the_delegated_slots_do_not_block_the_holders_child() {
+    let h = harness().await;
+    let a = h.running_owner("alpha", "p").await;
+    let b = h.running_owner("beta", "q").await;
+    let c = h.running_owner("gamma", "r").await;
+    let d1 = h
+        .delegate(&h.run_of(&b), "delta", "p", false, "d1")
+        .await
+        .unwrap()
+        .task_id;
+    h.approve(&d1).await.unwrap();
+    let d2 = h
+        .delegate(&h.run_of(&c), "beta", "p", false, "d2")
+        .await
+        .unwrap()
+        .task_id;
+    h.approve(&d2).await.unwrap();
+    h.o.tick().await;
+    assert_eq!(h.state(&d1), TaskState::WaitingLock);
+    assert_eq!(h.state(&d2), TaskState::WaitingLock);
+    let child = h
+        .delegate(&h.run_of(&a), "gamma", "p", false, "h2")
+        .await
+        .unwrap()
+        .task_id;
+    dispatch_handed_down(&h, &a, &child).await;
+    finish_handed_down(&h, &a, &child).await;
 }
 
 // ---------------------------------------------------------------------------------- SEC-DLG-06
@@ -587,9 +683,12 @@ async fn proof_from_another_room_is_stale() {
     assert_eq!(h.state(&t), TaskState::Queued);
 }
 
-/// SEC-DLG-06: 30 minutes without an answer: `rejected{approval_expired}`, zero runs.
+/// SEC-DLG-06 (2026-12-14): a pending approval has no time limit. Hours later (five here) it is
+/// still pending with zero runs, and the owner's signature then sends it (the live action is
+/// checked as ever: a change since is `approval.stale`). The emergency lock rejects every pending
+/// one (`rejected{emergency_locked}`), zero runs, and a signature made before the lock is refused.
 #[tokio::test]
-async fn sec_dlg_06_expired_zero_execution() {
+async fn sec_dlg_06_pending_waits_for_owner_and_emergency_lock_rejects() {
     let h = harness().await;
     let run = H::lane_run("ag-a", "p");
     let t = h
@@ -598,10 +697,15 @@ async fn sec_dlg_06_expired_zero_execution() {
         .unwrap()
         .task_id;
     let req = h.o.approval_challenge(&t, "brg-1", "dev-1").await.unwrap();
-    h.advance(mins(30));
-    h.o.tick().await;
-    assert_eq!(h.state(&t), TaskState::Rejected);
-    assert_eq!(h.reason(&t).as_deref(), Some("approval_expired"));
+    for _ in 0..5 {
+        h.advance(mins(60));
+        h.o.tick().await;
+    }
+    // (5 hours: within the tree's 8-hour wall budget, which is not about the wait.)
+    assert_eq!(h.state(&t), TaskState::PendingApproval, "5 hours later");
+    assert_eq!(h.lanes.writes_of(&t), 0);
+    // A change of the live action since: stale, nothing changes.
+    h.env.agent_mut("ag-b", |a| a.profile_digest = [9; 32]);
     let proof = ApprovalProof::for_test(
         ChallengeKind::DelegationApprove,
         &t,
@@ -611,10 +715,108 @@ async fn sec_dlg_06_expired_zero_execution() {
     );
     assert_eq!(
         h.o.approve(&proof).await.unwrap_err(),
+        OrchError::ApprovalStale
+    );
+    assert_eq!(h.state(&t), TaskState::PendingApproval);
+    h.env.agent_mut("ag-b", |a| a.profile_digest = [2; 32]);
+    h.o.approve(&proof).await.unwrap();
+    assert_eq!(h.state(&t), TaskState::Queued);
+    h.o.tick().await;
+    assert_eq!(h.lanes.writes_of(&t), 1, "sent once the owner signed");
+
+    // The emergency lock ends every pending approval; nothing runs.
+    let h = harness().await;
+    let run = H::lane_run("ag-a", "p");
+    let mut pending = Vec::new();
+    for (i, target) in ["beta", "gamma"].iter().enumerate() {
+        let t = h
+            .delegate(&run, target, "q", false, &format!("e{i}"))
+            .await
+            .unwrap()
+            .task_id;
+        pending.push(t);
+    }
+    let req =
+        h.o.approval_challenge(&pending[0], "brg-1", "dev-1")
+            .await
+            .unwrap();
+    h.env.d().emergency = true;
+    h.o.tick().await;
+    for t in &pending {
+        assert_eq!(h.state(t), TaskState::Rejected);
+        assert_eq!(h.reason(t).as_deref(), Some("emergency_locked"));
+        assert_eq!(h.lanes.writes_of(t), 0);
+    }
+    let proof = ApprovalProof::for_test(
+        ChallengeKind::DelegationApprove,
+        &pending[0],
+        "dev-1",
+        GROUP,
+        sha256(req.text.as_bytes()),
+    );
+    assert_eq!(
+        h.o.approve(&proof).await.unwrap_err(),
+        OrchError::EmergencyLocked
+    );
+    h.env.d().emergency = false;
+    assert_eq!(
+        h.o.approve(&proof).await.unwrap_err(),
         OrchError::AlreadyTerminal
     );
     h.o.tick().await;
-    assert_eq!(h.lanes.writes_of(&t), 0);
+    assert!(pending.iter().all(|t| h.lanes.writes_of(t) == 0));
+}
+
+/// M3 (2026-12-14): the emergency lock purges what waits to run: a `waiting_lock` and a
+/// `queued` task are `cancelled{emergency_locked}` (system) and never written, the lock wait
+/// is gone; the running holder is left to the rooms.
+#[tokio::test]
+async fn the_emergency_lock_purges_queued_and_lock_waiting_tasks() {
+    let h = harness().await;
+    let t1 = h.running_owner("alpha", "p").await;
+    let t2 = h.submit_owner("beta", "p", "g2").await.unwrap().task_id;
+    h.o.tick().await;
+    assert_eq!(h.state(&t2), TaskState::WaitingLock);
+    let t3 = h.submit_owner("beta", "p", "g3").await.unwrap().task_id;
+    h.o.tick().await;
+    assert_eq!(h.state(&t3), TaskState::Queued, "its lane is t2's");
+    h.env.d().emergency = true;
+    h.o.tick().await;
+    for t in [&t2, &t3] {
+        assert_eq!(h.state(t), TaskState::Cancelled);
+        assert_eq!(h.reason(t).as_deref(), Some("emergency_locked"));
+    }
+    assert_eq!(h.state(&t1), TaskState::Running);
+    h.env.d().emergency = false;
+    h.signal(&t1, LaneSignal::Exited).await;
+    h.o.tick().await;
+    h.o.tick().await;
+    assert_eq!(h.lanes.writes_of(&t2), 0);
+    assert_eq!(h.lanes.writes_of(&t3), 0);
+}
+
+/// 2026-12-14 review: an emergency lock that cannot be read refuses new work (fail closed) but
+/// purges nothing: pending approvals, queued and lock-waiting tasks stay as they are.
+#[tokio::test]
+async fn an_unreadable_emergency_lock_purges_nothing() {
+    let h = harness().await;
+    let _t1 = h.running_owner("alpha", "p").await;
+    let t2 = h.submit_owner("beta", "p", "g2").await.unwrap().task_id;
+    h.o.tick().await;
+    assert_eq!(h.state(&t2), TaskState::WaitingLock);
+    let t3 = h.submit_owner("beta", "p", "g3").await.unwrap().task_id;
+    let run = H::lane_run("ag-a", "p");
+    let d = h
+        .delegate(&run, "gamma", "q", false, "u1")
+        .await
+        .unwrap()
+        .task_id;
+    h.env.d().emergency_unread = true;
+    h.o.tick().await;
+    assert_eq!(h.state(&t2), TaskState::WaitingLock);
+    assert_eq!(h.state(&t3), TaskState::Queued);
+    assert_eq!(h.state(&d), TaskState::PendingApproval);
+    assert!(h.submit_owner("beta", "q", "g4").await.is_err(), "refused");
 }
 
 /// SEC-DLG-06: a prompt the PTY detected is never pre-approved: a standing approval covers the
@@ -985,33 +1187,208 @@ async fn unknown_or_cancelled_dispatch_stops_the_lane_before_the_lock_goes() {
     assert!(h.lanes.d().stops.iter().any(|l| l == &lane2));
 }
 
-/// Item 8: `awaiting_approval` and `waiting_child` are bounded: `timed_out{wait_timeout}` by the
-/// system, the lane stopped, the lock given back. A process gone while it waits ends the task
-/// `failed`.
-#[tokio::test]
-async fn bounded_waits_time_out_and_release() {
-    let h = harness().await;
-    let t = h.running_owner("alpha", "p").await;
-    let (lane, _) = h.lanes.last(&t).unwrap();
-    h.signal(&t, LaneSignal::PromptDetected).await;
-    assert_eq!(h.state(&t), TaskState::AwaitingApproval);
-    h.advance(Duration::from_millis(super::PROMPT_WAIT_MS - 1000));
-    h.o.tick().await;
-    assert_eq!(h.state(&t), TaskState::AwaitingApproval);
-    h.advance(Duration::from_millis(1000));
-    h.o.tick().await;
-    assert_eq!(h.state(&t), TaskState::TimedOut);
-    assert_eq!(h.reason(&t).as_deref(), Some("wait_timeout"));
-    assert!(h.lanes.d().stops.iter().any(|l| l == &lane));
-    assert!(!h.o.st().held.contains_key(&t));
-    // The lock is free again.
-    let next = h
-        .submit_owner("beta", "p", "after-wait")
+/// An owner task with a 30-minute `maxRuntime`, `running` for `run_mins`, then waiting on a
+/// prompt (`awaiting_approval`).
+async fn waiting_on_prompt(h: &H, key: &str, run_mins: u64) -> String {
+    let t =
+        h.o.submit(TaskSpec {
+            origin: Origin::OwnerMsg,
+            caller: Caller::Owner {
+                device_id: "dev-1".into(),
+            },
+            target: "alpha".into(),
+            project: "p".into(),
+            instruction: "run the tests".into(),
+            handoff: false,
+            idempotency_key: key.into(),
+            max_runtime_ms: Some(30 * 60 * 1000),
+        })
         .await
         .unwrap()
         .task_id;
     h.o.tick().await;
-    assert_eq!(h.lanes.writes_of(&next), 1);
+    h.sent(&t).await;
+    for _ in 0..run_mins {
+        h.advance(mins(1));
+        h.signal(&t, LaneSignal::Output).await;
+        h.o.tick().await;
+    }
+    assert_eq!(h.state(&t), TaskState::Running);
+    h.signal(&t, LaneSignal::PromptDetected).await;
+    assert_eq!(h.state(&t), TaskState::AwaitingApproval);
+    t
+}
+
+/// 2026-12-14 review: a prompt still shown on the lane's screen keeps its task waiting however
+/// long, card or not (the owner answers a card-less one by typed text or keys): the task keeps
+/// its lock and its lane's lease, the lane is not stopped, and the next task on the project
+/// writes nothing. Only once the prompt is gone (its answer or stale signal lost) does the task
+/// run again (`running{prompt_cleared}`, `prompt_gone`, after the grace); the lock goes only
+/// when the run ends, and then the next task runs.
+#[tokio::test]
+async fn a_shown_prompt_keeps_the_lock_and_only_a_gone_one_resumes() {
+    use super::{PROMPT_GONE_GRACE_MS, TASK_IDLE_MS};
+    let h = harness().await;
+    let t = waiting_on_prompt(&h, "na", 0).await;
+    let (lane, _) = h.lanes.last(&t).unwrap();
+    // A card-less prompt is on the screen.
+    h.lanes.d().prompts.insert(lane.room_id.clone(), true);
+    let next = h.submit_owner("beta", "p", "g-next").await.unwrap().task_id;
+    h.o.tick().await;
+    assert_eq!(h.state(&next), TaskState::WaitingLock);
+    for _ in 0..(5 * 12) {
+        h.advance(mins(5));
+        h.o.tick().await;
+    }
+    assert_eq!(h.state(&t), TaskState::AwaitingApproval, "shown: it waits");
+    assert_eq!(h.state(&next), TaskState::WaitingLock, "the lock stays");
+    assert_eq!(h.lanes.writes_of(&next), 0);
+    assert!(
+        !h.lanes
+            .d()
+            .releases
+            .iter()
+            .any(|(l, _)| l.room_id == lane.room_id),
+        "the lease stays the run's"
+    );
+    assert!(!h.lanes.d().stops.contains(&lane), "never stopped");
+    // The prompt left the screen and that signal was lost: it runs again, not before the
+    // grace counted from now on, and the lock is still its own.
+    h.lanes.d().prompts.insert(lane.room_id.clone(), false);
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::Running);
+    assert_eq!(h.reason(&t).as_deref(), Some("prompt_gone"));
+    assert_eq!(h.lanes.writes_of(&next), 0, "still its lock");
+    h.advance(Duration::from_millis(TASK_IDLE_MS));
+    h.o.tick().await;
+    assert_eq!(
+        h.state(&t),
+        TaskState::OutputReady,
+        "ended, the lane is free"
+    );
+    h.o.tick().await;
+    h.o.tick().await;
+    assert_eq!(h.lanes.writes_of(&next), 1, "the next task runs after it");
+
+    // Gone right after it was detected: the grace first.
+    let h = harness().await;
+    let t = waiting_on_prompt(&h, "nb", 0).await;
+    let (lane, _) = h.lanes.last(&t).unwrap();
+    h.lanes.d().prompts.insert(lane.room_id.clone(), false);
+    h.advance(Duration::from_millis(PROMPT_GONE_GRACE_MS - 1));
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::AwaitingApproval);
+    h.advance(Duration::from_millis(1));
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::Running);
+}
+
+/// 2026-12-14: a prompt waits for its owner without a time limit (the owner may answer hours
+/// later, after reopening the app): no `wait_timeout`, the lane is not stopped, the lock and the
+/// lane's system lease stay the run's (the lease is kept alive every tick). The time it waited
+/// does not count against `maxRuntime`: after the answer the run has what was left (here 20 of
+/// 30 minutes), and the lease lasts until the moved deadline. A prompt that leaves the screen
+/// unanswered (`interaction.resolved{stale}`) makes it `running` again the same way. A process
+/// gone while it waits ends the task `failed`; `waiting_child` stays bounded by the parent's
+/// own `maxRuntime`.
+#[tokio::test]
+async fn a_prompt_waits_for_its_owner_and_the_wait_does_not_count() {
+    let h = harness().await;
+    let t = waiting_on_prompt(&h, "wait-answer", 10).await;
+    let (lane, _) = h.lanes.last(&t).unwrap();
+    for hour in 1..=6 {
+        h.advance(mins(60));
+        h.o.tick().await;
+        assert_eq!(h.state(&t), TaskState::AwaitingApproval, "{hour} h");
+        // The system lease is kept: until what is left of the run (20 minutes) from now, plus
+        // one renewal step.
+        let d = h.lanes.d();
+        let (l, reason, until) = d.extends.last().cloned().expect("extended");
+        assert_eq!((l, reason), (lane.clone(), SystemReason::OwnerTask));
+        let step = Duration::from_millis(super::WAIT_LEASE_STEP_MS);
+        assert_eq!(until, h.clock.now() + mins(20) + step, "{hour} h");
+    }
+    // Renewed once a step, not every tick.
+    let before = h.lanes.d().extends.len();
+    for _ in 0..10 {
+        h.advance(Duration::from_secs(1));
+        h.o.tick().await;
+    }
+    assert_eq!(h.lanes.d().extends.len(), before, "not every tick");
+    h.advance(Duration::from_millis(super::WAIT_LEASE_STEP_MS));
+    h.o.tick().await;
+    assert_eq!(h.lanes.d().extends.len(), before + 1, "once a step");
+    assert!(h.lanes.d().stops.is_empty(), "the lane is not stopped");
+    assert!(h.o.st().held.contains_key(&t), "the lock stays the run's");
+    assert!(h.lanes.d().releases.is_empty(), "the lease stays the run's");
+    // The owner answers six hours later.
+    h.signal(&t, LaneSignal::PromptAnswered).await;
+    assert_eq!(h.state(&t), TaskState::Running);
+    assert_eq!(h.reason(&t).as_deref(), Some("prompt_answered"));
+    let until = h.lanes.d().extends.last().map(|e| e.2);
+    assert_eq!(
+        until,
+        Some(h.clock.now() + mins(20)),
+        "lease to the moved deadline"
+    );
+    // 20 minutes of work are left (output every minute keeps the idle clock away).
+    for m in 1..20 {
+        h.advance(mins(1));
+        h.signal(&t, LaneSignal::Output).await;
+        h.o.tick().await;
+        assert_eq!(h.state(&t), TaskState::Running, "{m} min after the answer");
+    }
+    h.advance(mins(1));
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::TimedOut);
+    assert_eq!(h.reason(&t).as_deref(), Some("max_runtime"));
+
+    // The prompt leaves the screen unanswered: running again, nothing answered, and the wait
+    // did not count either.
+    let h = harness().await;
+    let t = waiting_on_prompt(&h, "wait-cleared", 25).await;
+    h.advance(mins(90));
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::AwaitingApproval);
+    h.signal(&t, LaneSignal::PromptCleared).await;
+    assert_eq!(h.state(&t), TaskState::Running);
+    assert_eq!(h.reason(&t).as_deref(), Some("prompt_cleared"));
+    // A stale prompt of a running task changes nothing.
+    h.signal(&t, LaneSignal::PromptCleared).await;
+    assert_eq!(h.state(&t), TaskState::Running);
+    for _ in 1..5 {
+        h.advance(mins(1));
+        h.signal(&t, LaneSignal::Output).await;
+        h.o.tick().await;
+    }
+    assert_eq!(h.state(&t), TaskState::Running, "5 minutes were left");
+    h.advance(mins(1));
+    h.o.tick().await;
+    assert_eq!(h.reason(&t).as_deref(), Some("max_runtime"));
+    // A second prompt later is a second wait (it does not count either).
+    let h = harness().await;
+    let t = waiting_on_prompt(&h, "wait-twice", 5).await;
+    h.advance(mins(30));
+    h.signal(&t, LaneSignal::PromptAnswered).await;
+    for _ in 0..5 {
+        h.advance(mins(1));
+        h.signal(&t, LaneSignal::Output).await;
+        h.o.tick().await;
+    }
+    h.signal(&t, LaneSignal::PromptDetected).await;
+    assert_eq!(h.state(&t), TaskState::AwaitingApproval);
+    h.advance(mins(120));
+    h.o.tick().await;
+    h.signal(&t, LaneSignal::PromptCleared).await;
+    for _ in 1..20 {
+        h.advance(mins(1));
+        h.signal(&t, LaneSignal::Output).await;
+        h.o.tick().await;
+    }
+    assert_eq!(h.state(&t), TaskState::Running, "20 of 30 minutes worked");
+    h.advance(mins(1));
+    h.o.tick().await;
+    assert_eq!(h.reason(&t).as_deref(), Some("max_runtime"));
 
     // `waiting_child`: the parent's own `maxRuntime` (5 minutes here) bounds it, while its
     // child (4 hours) is still busy.
@@ -1214,10 +1591,15 @@ async fn concurrent_delegations_respect_the_children_limit() {
     assert_eq!(children, 4);
 }
 
-/// `maxRuntime` → `timed_out` (lane stopped); quiet → `output_ready`; exit → `failed`. Never
-/// `succeeded` by itself.
+/// The screen's quiet alone → `output_ready` only after [`TASK_IDLE_MS`] (10 minutes) with no
+/// output at all; the session log's turn end (after output that followed the input) → after
+/// [`super::TURN_END_QUIET_MS`]; exit → `failed`. Never `succeeded` by itself. Since 2026-12-14
+/// no time limit by default: a run busy for 12 hours keeps running (no `maxRuntime`, no lease
+/// lapse), and its owner's cancel or its process's end still ends it and frees its lane.
 #[tokio::test]
 async fn run_watch_outcomes() {
+    use super::TURN_END_QUIET_MS;
+    assert_eq!(TASK_IDLE_MS, 10 * 60_000);
     let h = harness().await;
     let t = h.running_owner("alpha", "p").await;
     h.advance(Duration::from_millis(TASK_IDLE_MS - 1000));
@@ -1234,14 +1616,89 @@ async fn run_watch_outcomes() {
     assert_eq!(h.state(&t2), TaskState::Failed);
     assert_eq!(h.reason(&t2).as_deref(), Some("process_exit"));
 
+    // A long build: output every 5 minutes for 12 hours, no turn end. Never ended by time.
     let t3 = h.running_owner("gamma", "r").await;
-    for _ in 0..240 {
-        h.advance(mins(1));
+    let (lane3, input3) = h.lanes.last(&t3).unwrap();
+    assert!(
+        input3.until > h.clock.now() + Duration::from_secs(100 * 365 * 24 * 3600),
+        "the lane's system lease lasts as long as the unlimited run"
+    );
+    for _ in 0..(12 * 12) {
+        h.advance(mins(5));
         h.signal(&t3, LaneSignal::Output).await;
+        h.o.tick().await;
     }
+    assert_eq!(h.state(&t3), TaskState::Running);
+    assert!(!h.lanes.d().stops.contains(&lane3), "never stopped by time");
+    // Its process dies: the task fails and its lane slot goes.
+    h.signal(&t3, LaneSignal::Exited).await;
+    assert_eq!(h.state(&t3), TaskState::Failed);
+    assert_eq!(h.reason(&t3).as_deref(), Some("process_exit"));
+    assert!(!h.o.st().lane_runs.contains_key(&lane3.room_id));
+
+    // The log's turn end: one before any output is not this run's; after output, a short
+    // quiet ends the run.
+    let t4 = h.running_owner("delta", "q").await;
+    h.signal(&t4, LaneSignal::TurnEnd).await;
+    h.advance(Duration::from_millis(TURN_END_QUIET_MS));
     h.o.tick().await;
-    assert_eq!(h.state(&t3), TaskState::TimedOut);
-    assert!(h.lanes.d().stops.iter().any(|l| l.room_id == "lane-ag-c-r"));
+    assert_eq!(h.state(&t4), TaskState::Running, "an earlier turn's end");
+    h.signal(&t4, LaneSignal::Output).await;
+    h.signal(&t4, LaneSignal::TurnEnd).await;
+    h.advance(Duration::from_millis(TURN_END_QUIET_MS - 1));
+    h.o.tick().await;
+    assert_eq!(h.state(&t4), TaskState::Running);
+    h.advance(Duration::from_millis(1));
+    h.o.tick().await;
+    assert_eq!(h.state(&t4), TaskState::OutputReady);
+
+    // Busy for 12 hours, then the owner cancels: stopped; the lock is held until the process
+    // is gone, then free.
+    let h = harness().await;
+    h.lanes.d().slow_exit = true;
+    let t5 = h.running_owner("alpha", "p").await;
+    let (lane5, _) = h.lanes.last(&t5).unwrap();
+    for _ in 0..(12 * 12) {
+        h.advance(mins(5));
+        h.signal(&t5, LaneSignal::Output).await;
+        h.o.tick().await;
+    }
+    assert_eq!(h.state(&t5), TaskState::Running);
+    h.o.cancel(&t5, Canceller::Pc).await.unwrap();
+    assert_eq!(h.state(&t5), TaskState::Cancelled);
+    assert!(h.lanes.d().stops.contains(&lane5));
+    lock_held_until_exit(&h, &[&lane5.room_id], "p", "after-12h").await;
+}
+
+/// L1 (2026-12-14): a turn end counts only while the CLI stays quiet after it. The screen's
+/// redraw right after the turn end keeps it; output later (a new turn, more after a
+/// `max_tokens` stop) drops it, so the short quiet no longer ends the run, until the log's
+/// next turn end.
+#[tokio::test]
+async fn a_turn_end_counts_only_while_the_cli_stays_quiet() {
+    use super::{TASK_IDLE_MS, TURN_END_QUIET_MS, TURN_END_REDRAW_MS};
+    let h = harness().await;
+    let t = h.running_owner("alpha", "p").await;
+    h.signal(&t, LaneSignal::Output).await;
+    h.signal(&t, LaneSignal::TurnEnd).await;
+    // The redraw just after it.
+    h.advance(Duration::from_millis(TURN_END_REDRAW_MS - 1));
+    h.signal(&t, LaneSignal::Output).await;
+    // The CLI goes on.
+    h.advance(Duration::from_millis(3_000));
+    h.signal(&t, LaneSignal::Output).await;
+    h.advance(Duration::from_millis(TURN_END_QUIET_MS * 3));
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::Running, "the CLI went on after it");
+    // Its next turn end, then quiet: done.
+    h.signal(&t, LaneSignal::Output).await;
+    h.signal(&t, LaneSignal::TurnEnd).await;
+    h.advance(Duration::from_millis(TURN_END_REDRAW_MS - 1));
+    h.signal(&t, LaneSignal::Output).await;
+    h.advance(Duration::from_millis(TURN_END_QUIET_MS));
+    h.o.tick().await;
+    assert_eq!(h.state(&t), TaskState::OutputReady);
+    assert!(TURN_END_QUIET_MS * 3 < TASK_IDLE_MS);
 }
 
 /// Only the run's own token completes its task (T76).
@@ -1502,7 +1959,7 @@ async fn lock_held_until_exit(h: &H, rooms: &[&str], project: &str, key: &str) {
     assert!(h.o.stopping_lanes().is_empty());
 }
 
-/// Item 1: on every stop path (cancel, `maxRuntime`, `wait_timeout`, `write_unknown`,
+/// Item 1: on every stop path (cancel, `maxRuntime`, a cancelled prompt wait, `write_unknown`,
 /// `on_prompt_fail`) the project lock, the lane's slot and its system lease stay held until the
 /// lane's process is gone; a second rw task on the project is dispatched only then.
 #[tokio::test]
@@ -1535,25 +1992,29 @@ async fn stopped_lane_keeps_its_lock_until_its_process_is_gone() {
     lock_held_until_exit(&h, &[&lane.room_id], "p", "after-cancel").await;
     assert!(h.lanes.d().releases.iter().any(|(l, _)| l == &lane));
 
-    // `maxRuntime`.
+    // A `maxRuntime` the task asked for (none by default since 2026-12-14).
     let h = harness().await;
     h.lanes.d().slow_exit = true;
-    let t = h.running_owner("alpha", "p").await;
+    let t = waiting_on_prompt(&h, "max", 0).await;
+    h.signal(&t, LaneSignal::PromptAnswered).await;
     let (lane, _) = h.lanes.last(&t).unwrap();
-    h.advance(mins(241));
+    h.advance(mins(31));
     h.o.tick().await;
     assert_eq!(h.state(&t), TaskState::TimedOut);
     lock_held_until_exit(&h, &[&lane.room_id], "p", "after-max").await;
 
-    // `wait_timeout` of an unanswered prompt.
+    // An unanswered prompt (no time limit since 2026-12-14) that the owner cancels hours later.
     let h = harness().await;
     h.lanes.d().slow_exit = true;
     let t = h.running_owner("alpha", "p").await;
     let (lane, _) = h.lanes.last(&t).unwrap();
     h.signal(&t, LaneSignal::PromptDetected).await;
-    h.advance(Duration::from_millis(super::PROMPT_WAIT_MS));
+    h.advance(mins(5 * 60));
     h.o.tick().await;
-    assert_eq!(h.reason(&t).as_deref(), Some("wait_timeout"));
+    assert_eq!(h.state(&t), TaskState::AwaitingApproval);
+    h.o.cancel(&t, Canceller::Pc).await.unwrap();
+    assert_eq!(h.state(&t), TaskState::Cancelled);
+    assert!(h.lanes.d().stops.contains(&lane));
     lock_held_until_exit(&h, &[&lane.room_id], "p", "after-wait").await;
 
     // `write_unknown` (watchdog).

@@ -5,16 +5,23 @@
 //! * **Device** (a phone): [`LEASE_TTL`] long, renewed by every write command (`message.send`,
 //!   `message.key`, `interaction.input`, `room.resize`) and never by output or a ping. A write
 //!   finds the lease free or lapsed and takes it; held by another principal it is refused. A
-//!   holder whose connections are all gone loses it [`LEASE_OFFLINE_GRACE`] later.
+//!   holder whose connections are all gone loses it [`LEASE_OFFLINE_GRACE`] later. Since
+//!   2026-12-14 the room renews (instead of dropping) a device's lease that lapsed only by time
+//!   while items it queued still wait ([`Lease::lapsed_device`]), so what the owner sent before
+//!   closing the app is still written; release, takeover, revocation and the emergency lock
+//!   still fail them.
 //! * **System** (the orchestrator, for one task run; `ai-talk-orchestration.md` §12): its own
 //!   kind. Taken only by [`Lease::acquire_system`], only when the lease is free, lapsed or
 //!   already this system principal's (it never takes a device's lease), until the run's deadline
 //!   (its `maxRuntime`) plus [`SYSTEM_LEASE_SLACK`], so it never lapses before the orchestrator
 //!   has timed the run out and its lane is gone (it releases the lease itself then). No TTL
-//!   renewal by writes, no offline grace. A device with room ACL
+//!   renewal by writes, no offline grace; a run that waited for its owner moves its deadline and
+//!   the lease with it ([`Lease::extend_system`]). A device with room ACL
 //!   `exec` may still take it over (`lease.acquire{takeover}`), exactly as from another device;
 //!   the caller audits it. **Not on a lane of the AI talk group** ([`Lease::acquire_keep_system`]):
-//!   there a run is ended through the group, never by a lane-addressed takeover.
+//!   there a run is ended through the group, never by a lane-addressed takeover. The owner's
+//!   signed answer to a prompt the run waits on is still taken while the system holds the lease
+//!   (`actor.rs` `AiRoomHandle::answer`; the lease stays the run's).
 //!
 //! The strings this API returns and takes are [`Principal::key`]s: the device id, or the system
 //! key (which no device id can equal).
@@ -60,15 +67,33 @@ impl Lease {
     /// Drop a lease that lapsed or whose holder has been gone too long. The key of the principal
     /// that lost it, if one was dropped.
     pub fn expire(&mut self, now: Instant) -> Option<String> {
-        let lapsed = self.held.as_ref().is_some_and(|h| {
-            now >= h.expires_at
-                || h.offline_since
-                    .is_some_and(|t| now.saturating_duration_since(t) >= LEASE_OFFLINE_GRACE)
-        });
-        if lapsed {
+        if self.lapsed(now) {
             return self.held.take().map(|h| h.who.key().to_owned());
         }
         None
+    }
+
+    /// Whether the lease is held and has lapsed by time (TTL, offline grace, a system run's
+    /// deadline) at `now`; nothing changes.
+    fn lapsed(&self, now: Instant) -> bool {
+        self.held.as_ref().is_some_and(|h| {
+            now >= h.expires_at
+                || h.offline_since
+                    .is_some_and(|t| now.saturating_duration_since(t) >= LEASE_OFFLINE_GRACE)
+        })
+    }
+
+    /// The device whose lease lapsed by time at `now` and has not been dropped yet (never a
+    /// system holder); nothing changes. The room keeps it for a device with items still waiting
+    /// (`actor.rs` `Shared::expire_lease`: renewed by [`Self::touch`] instead).
+    pub fn lapsed_device(&self, now: Instant) -> Option<String> {
+        match &self.held {
+            Some(Held {
+                who: Principal::Device(d),
+                ..
+            }) if self.lapsed(now) => Some(d.clone()),
+            _ => None,
+        }
     }
 
     /// When the lease lapses by itself (TTL, offline grace or a system run's deadline), if held.
@@ -177,6 +202,21 @@ impl Lease {
             offline_since: None,
         });
         Ok(())
+    }
+
+    /// The run of this system principal waited for its owner: its deadline moved to `until`, and
+    /// the lease with it (`until` plus [`SYSTEM_LEASE_SLACK`]). Only while it is this
+    /// principal's and not lapsed; never taken here, never shortened below `now`. True if
+    /// changed.
+    pub fn extend_system(&mut self, reason: SystemReason, until: Instant, now: Instant) -> bool {
+        self.expire(now);
+        match self.held.as_mut() {
+            Some(h) if h.who == Principal::System(reason) && until > now => {
+                h.expires_at = until + SYSTEM_LEASE_SLACK;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Release if held by this system principal. True if it was.

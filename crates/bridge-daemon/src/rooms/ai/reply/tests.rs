@@ -509,17 +509,136 @@ fn a_claude_log_gives_only_the_assistant_text() {
         ],
     );
     assert_eq!(texts(&poll_some(&mut src)), ["ok"]);
-    // A line that names another folder: the log is dropped at once.
+    // 2026-12-14: the Bridge named this file (`--session-id`): once tied, a line naming a
+    // subfolder (the CLI ran `cd design`), the Git Bash form or even another folder does not
+    // drop it.
     write_lines(
         &log,
         &[
             claude_assistant(
-                r"E:\elsewhere",
+                &format!(r"{CWD}\design"),
                 false,
                 json!([{"type": "text", "text": "x"}]),
             ),
-            claude_assistant(CWD, false, json!([{"type": "text", "text": "y"}])),
+            claude_assistant(
+                "/e/AI_CHAT/chat-abc123/design",
+                false,
+                json!([{"type": "text", "text": "y"}]),
+            ),
+            claude_assistant(
+                r"E:\elsewhere",
+                false,
+                json!([{"type": "text", "text": "z"}]),
+            ),
         ],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["x", "y", "z"]);
+    assert!(src.bound());
+}
+
+/// 2026-12-14: [`MAX_FILE_BYTES`] bounds only a file not tied yet: a tied log larger than that
+/// (a long Codex rollout) is still resumed and read on from its offset.
+#[test]
+fn a_tied_log_over_the_size_bound_is_still_read() {
+    let t = TestRoot::new();
+    let dir = t.path().join("projects").join(slug(CWD).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("0f8e2c4a-1b2d-4c3e-8f9a-0123456789cd.jsonl");
+    let f = std::fs::File::create(&log).unwrap();
+    f.set_len(MAX_FILE_BYTES + 1).unwrap();
+    drop(f);
+    write_lines(&log, &[String::new()]);
+    let mut src = claude_source(&dir, SystemTime::now(), SESSION);
+    src.resume_from(&log);
+    assert!(src.resumed() && src.bound(), "resumed however large");
+    src.wrote("go on", Instant::now());
+    write_lines(
+        &log,
+        &[
+            claude_user(CWD, "go on"),
+            claude_assistant(CWD, false, json!([{"type": "text", "text": "still read"}])),
+        ],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["still read"]);
+    assert!(src.bound());
+}
+
+/// Folder rules (2026-12-14): below the room folder is the room's once tied, never a parent, a
+/// sibling or a `..` path; the Git Bash form `/e/x` is `e:\x` on Windows.
+#[test]
+fn a_subfolder_is_the_rooms_but_never_a_parent_or_sibling() {
+    let room = r"E:\AI_CHAT\chat-abc123";
+    for (dir, ok) in [
+        (room, true),
+        (r"\\?\E:\AI_CHAT\chat-abc123\", true),
+        (r"E:\AI_CHAT\chat-abc123\design", true),
+        (r"e:\ai_chat\chat-abc123\design\sub", true),
+        ("/e/AI_CHAT/chat-abc123", true),
+        ("/e/AI_CHAT/chat-abc123/design", true),
+        (r"E:\AI_CHAT", false),
+        (r"E:\AI_CHAT\chat-abc1234", false),
+        (r"E:\AI_CHAT\chat-other", false),
+        (r"E:\AI_CHAT\chat-abc123\..\chat-other", false),
+        (r"E:\AI_CHAT\chat-abc123\.\design", false),
+        ("/f/AI_CHAT/chat-abc123", false),
+        ("", false),
+    ] {
+        assert_eq!(within_dir_for(dir, room, true), ok, "{dir}");
+    }
+    assert_eq!(norm_dir_for("/e/AI_CHAT/x/", true), r"e:\ai_chat\x");
+    assert_eq!(norm_dir_for("/e", true), "e:");
+    assert_eq!(norm_dir_for("/etc/x", true), r"\etc\x", "not a drive");
+    // Elsewhere (Linux, macOS): plain paths.
+    assert!(within_dir_for("/home/o/chat/sub", "/home/o/chat", false));
+    assert!(!within_dir_for("/home/o/chat2", "/home/o/chat", false));
+    assert!(!within_dir_for("/home/o/chat/../x", "/home/o/chat", false));
+    assert!(same_dir("/e/AI_CHAT/x", r"E:\AI_CHAT\x") == cfg!(windows));
+}
+
+/// 2026-12-14: a log tied by text is tied only by lines of exactly the room's folder, and
+/// afterwards keeps going when the CLI moves into a subfolder (also in the Git Bash form on
+/// Windows); a sibling folder still drops it.
+#[test]
+fn a_text_tied_log_follows_the_cli_into_a_subfolder() {
+    let t = TestRoot::new();
+    let dir = t.path().join("by-text-sub");
+    std::fs::create_dir_all(&dir).unwrap();
+    const C: &str = r"E:\AI_CHAT\chat-subdir";
+    let mut src = text_source(&dir, C, SystemTime::now() - Duration::from_secs(5));
+    src.wrote("tie me by this text", Instant::now());
+    let log = dir.join("a.jsonl");
+    write_lines(
+        &log,
+        &[
+            claude_user(C, "tie me by this text"),
+            claude_assistant(C, false, json!([{"type": "text", "text": "one"}])),
+            claude_assistant(
+                &format!(r"{C}\design"),
+                false,
+                json!([{"type": "text", "text": "two"}]),
+            ),
+        ],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["one", "two"]);
+    assert!(src.bound());
+    if cfg!(windows) {
+        write_lines(
+            &log,
+            &[claude_assistant(
+                "/e/AI_CHAT/chat-subdir/design",
+                false,
+                json!([{"type": "text", "text": "three"}]),
+            )],
+        );
+        assert_eq!(texts(&poll_some(&mut src)), ["three"]);
+    }
+    write_lines(
+        &log,
+        &[claude_assistant(
+            r"E:\AI_CHAT\chat-other",
+            false,
+            json!([{"type": "text", "text": "never"}]),
+        )],
     );
     assert!(src.poll_now(Instant::now()).is_empty());
     assert!(!src.bound());

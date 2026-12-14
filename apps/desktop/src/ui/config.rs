@@ -816,7 +816,7 @@ fn exec_advanced(ui: &mut Ui, form: &mut ExecForm) {
         ui.label("승인 요청 감지기:");
         ui.radio_value(&mut form.detectors, ExecDetectors::Basic, "기본");
         ui.radio_value(&mut form.detectors, ExecDetectors::Off, "끔");
-        ui.label("유효 시간(초)");
+        ui.label("유효 시간(초, 쓰지 않음)");
         ui.add(TextEdit::singleline(&mut form.ttl).desired_width(60.0));
     });
     ui.weak(text::EXEC_HELP_DETECTORS);

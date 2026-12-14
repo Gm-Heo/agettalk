@@ -69,8 +69,8 @@ impl LockTable {
         self.g().release(task, now_ms)
     }
 
-    pub fn expire(&self, now_ms: u64) -> Result<LockTick, LockError> {
-        self.g().expire(now_ms)
+    pub fn grant_free(&self) -> Result<LockTick, LockError> {
+        self.g().grant_free()
     }
 }
 

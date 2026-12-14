@@ -200,6 +200,42 @@ impl Scheduler {
         rec.state == ScheduleState::Draft && rec.draft_expires_at_ms.is_none_or(|e| e <= now)
     }
 
+    /// Every draft still waiting for its owner's signature, as its `schedule.card` now, with
+    /// its chat room (`""` when the room is gone), oldest first: sent again after a sync
+    /// (2026-12-14), like the other things that wait for the owner. Read only. The owner's
+    /// original sentence is not kept, so `originalText` is `null`.
+    pub async fn pending_cards(&self) -> Vec<(String, Value)> {
+        let Ok(all) = self.store.schedules().await else {
+            return Vec::new();
+        };
+        let now = self.now_ms();
+        let mut drafts: Vec<&ScheduleRecord> = all
+            .values()
+            .filter(|r| r.state == ScheduleState::Draft && !Self::expired(r, now))
+            .collect();
+        drafts.sort_by(|a, b| (a.created_at_ms, &a.id).cmp(&(b.created_at_ms, &b.id)));
+        drafts
+            .into_iter()
+            .filter_map(|r| {
+                let room = self.room_of(&r.project_name);
+                let handle = self.handle_of(&r.agent_profile_id).unwrap_or_default();
+                let card = model::card_payload(
+                    r,
+                    &CardCtx {
+                        room_id: &room,
+                        handle: &handle,
+                        original_text: None,
+                        state: "draft",
+                        now_ms: now,
+                        digest: model::stored_digest(r),
+                    },
+                )
+                .ok()?;
+                Some((room, card))
+            })
+            .collect()
+    }
+
     /// The approve-v1 fields of `schedule.approve` for `device_id`: pass them to
     /// `ChallengeBook::issue` (and build them again as `current` for `verify_and_consume`).
     /// `feature.disabled` while the scheduler or the kind's build gate is off.

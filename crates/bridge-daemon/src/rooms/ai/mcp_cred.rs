@@ -5,7 +5,8 @@
 //! ([`feature::MCP_SERVER`]), its listener runs ([`McpCred::set_url`]) and the lane's profile has
 //! `mcp:on` ([`McpProfileFlags`]), [`McpCred::issue`] makes one token in the shared
 //! [`TokenRegistry`], bound to `{laneRoomId, sessionId, generation, agentId, projectId, mode,
-//! allowed tools, no task, depth 0}` and expiring after [`SESSION_TOKEN_LIFETIME`]. The child
+//! allowed tools, no task, depth 0}` and expiring after [`SESSION_TOKEN_LIFETIME`] (a backstop:
+//! it is revoked with its session, which has no time limit). The child
 //! gets it only through [`McpEnv`] (`AGETTALK_MCP_URL`, `AGETTALK_MCP_TOKEN`, the one exception to
 //! the environment rule): never argv, never a file, never a log ([`McpSession`]'s `Debug` shows no
 //! value). Otherwise nothing changes for any profile: no token, no variable.
@@ -44,8 +45,11 @@ use time::OffsetDateTime;
 use crate::mcp::tools::{FeatureGate, Tool, feature};
 use crate::mcp::{Binding, TokenRegistry};
 
-/// A run token lives at most this long (the lane session's lifetime cap).
-pub const SESSION_TOKEN_LIFETIME: time::Duration = time::Duration::hours(4);
+/// A run token lives at most this long. Since 2026-12-14 (owner decision: development tasks
+/// run for hours) this is no work limit any more (it was 4 hours, which cut a long run off
+/// from its tools): the token lives as long as its lane session and is revoked when that ends,
+/// on every path (see the module doc). The bound stays only as a backstop.
+pub const SESSION_TOKEN_LIFETIME: time::Duration = time::Duration::days(3650);
 
 /// The MCP flags of an execution profile, read at each lane start. Implemented by the daemon
 /// from the stored profile (its `mcp:on` is inside the digest). An unknown profile is `false`,

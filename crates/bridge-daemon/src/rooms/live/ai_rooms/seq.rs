@@ -1073,6 +1073,7 @@ impl AiLive {
                 rows,
                 cursor,
                 alt,
+                asked: _,
             } => {
                 let rows: Vec<Value> = rows
                     .into_iter()
@@ -1166,6 +1167,11 @@ impl AiLive {
     ) -> Option<Item> {
         let mut it = self.prepare_event(live, creator, ev)?;
         let Some(tag) = self.lane_tag(live, &it.room) else {
+            // A 1:1 room's prompt cards are kept too (2026-12-14), to be sent again after a
+            // device's `sync.complete` while still unanswered (`group::cards_for`).
+            if INTERACTION_KINDS.contains(&it.kind) {
+                self.note_card(&it.room, it.kind, &it.payload);
+            }
             return Some(it);
         };
         // A group delivery's state is the group's (PROTOCOL §12.3): `{v, roomId:<group>,
@@ -2505,12 +2511,22 @@ impl Live {
                 return;
             }
             // `participant.state` is not stored: after the replay, as it is now (§12.3); and
-            // the open lane cards, which the phone does not take from history.
+            // the open prompt cards (lanes and 1:1 rooms), which the phone does not take from
+            // history; and (2026-12-14) what waits for the owner: the `task.state` of each
+            // task waiting on them and each pending `confirm.card`. All without a sequence.
             let again = ai
                 .states_for(&live, &device)
                 .into_iter()
-                .chain(ai.cards_for(&live, &device));
+                .chain(ai.cards_for(&live, &device))
+                .chain(ai.owner_waits_for(&live, &device))
+                .chain(ai.pending_cards_for(&live, &device));
             for ev in again {
+                if tx.send(ev).await.is_err() {
+                    return;
+                }
+            }
+            // And each schedule draft waiting for its signature (2026-12-14).
+            for ev in ai.pending_drafts_for(&live, &device).await {
                 if tx.send(ev).await.is_err() {
                     return;
                 }

@@ -624,6 +624,54 @@ fn the_alternate_screen_is_one_screen_block() {
     assert_eq!(outputs(&p)[0].text, "after");
 }
 
+/// 2026-12-14: a screen block leaves out the CLI's chrome (Claude Code / Codex shaped): the
+/// spinner/status line, rules, the empty input box and the footers; the answer stays.
+#[test]
+fn a_screen_block_leaves_out_the_clis_chrome() {
+    let mut t = T::new(12, 60);
+    t.feed(0, b"> ");
+    let frame = "\x1b[?1049h\x1b[H\
+● The answer line.\r\n\
+  second line\r\n\
+\r\n\
+✻ Worked for 45s · done\r\n\
+────────────────────\r\n\
+❯ \r\n\
+────────────────────\r\n\
+╭──────────╮\r\n\
+│ >        │\r\n\
+╰──────────╯\r\n\
+  ⏵⏵ auto mode on (shift+tab to cycle)\r\n\
+? for shortcuts";
+    t.feed(10, frame.as_bytes());
+    let p = t.feed(5_100, b"\x1b[?1049l");
+    let out = outputs(&p);
+    assert_eq!(out.len(), 1);
+    assert!(out[0].screen);
+    assert_eq!(out[0].text, "● The answer line.\nsecond line");
+    for chrome in [
+        "✻ Worked for 45s · done",
+        "────",
+        "❯",
+        "│ >        │",
+        "╰──────────╯",
+        "⏵⏵ auto mode on (shift+tab to cycle)",
+        "? for shortcuts",
+        "· esc to interrupt",
+    ] {
+        assert!(is_screen_chrome(chrome), "{chrome}");
+    }
+    for text in [
+        "● The answer line.",
+        "- a bullet",
+        "│ a table cell │",
+        "a > b",
+        "",
+    ] {
+        assert!(!is_screen_chrome(text), "{text}");
+    }
+}
+
 /// A2: rows not settled yet when the alternate screen comes are taken first, not lost.
 #[test]
 fn rows_before_the_alternate_screen_are_kept() {

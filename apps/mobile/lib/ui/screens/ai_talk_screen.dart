@@ -3,8 +3,8 @@
 /// - 위: 참가자 칩(아이콘·이름·상태 점·"추정"), 탭하면 참가자 시트.
 /// - 가운데: 하나의 타임라인. 에이전트마다 독립 말풍선, 출력 전이면 점 세 개(응답 대기).
 ///   `limited?`·`login_needed?` 는 추정 안내로만 보이며 에이전트를 빼지 않는다.
-/// - 감지 카드: 머리에 에이전트 이름·프로젝트·"감지됨(미확인)". 선택지로만 답한다(직접 입력은
-///   lane ID 가 필요해 이 화면에서 보내지 않는다). 카드는 타임라인에 들어가지 않고 입력창 바로 위
+/// - 감지 카드: 머리에 에이전트 이름·프로젝트·"감지됨(미확인)". 선택지나 직접 입력(카드의 lane ID 로
+///   `interaction.input`, 비밀 입력은 없음)으로 답한다. 카드는 타임라인에 들어가지 않고 입력창 바로 위
 ///   고정 패널([InteractionDock])에 보인다. 답이 끝나면 사라지고, 이 기기의 답이 실패하면 오류와
 ///   함께 남아 닫을 수 있다.
 /// - 화면 모드 "보기": 고른 **한** 에이전트의 터미널 화면과 키 막대(키는 그 에이전트에게만).
@@ -629,7 +629,7 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
             ),
             // 감지 카드: 타임라인 대신 입력창 바로 위 고정 패널(모달 아님, 채팅·키보드를 막지 않는다).
             if (cards.isNotEmpty)
-              _dock(cards, box.maxHeight * (screenRoom != null ? 0.3 : 0.4)),
+              _dock(cards, box.maxHeight * (screenRoom != null ? 0.3 : 0.4), lockReason),
             if (screenP != null && screenRoom != null)
               _screen(screenP, screenRoom, screenMax, p, theme, lockReason),
             _composer(context, p, theme, lockReason, people),
@@ -790,7 +790,11 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
   );
 
   /// 감지 카드 패널(입력창 바로 위). 머리에 에이전트 이름과 "감지됨(미확인)".
-  Widget _dock(List<(TalkParticipant?, AiApprovalCard)> cards, double maxH) => InteractionDock(
+  Widget _dock(
+    List<(TalkParticipant?, AiApprovalCard)> cards,
+    double maxH,
+    String? lockReason,
+  ) => InteractionDock(
     entries: [
       for (final (who, c) in cards)
         InteractionDockEntry(
@@ -801,8 +805,10 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
         ),
     ],
     ai: ai,
-    // 직접 입력은 lane ID 를 담아야 하므로 이 화면에서는 선택지로만 답한다.
-    canText: false,
+    // 직접 입력(`interaction.input`)은 카드의 lane ID 로 간다: Bridge가 답을 정하지 못한 질문도
+    // 작업이 기다리는 동안 소유자가 답할 수 있다(2026-12-14). 비밀 입력은 lane 으로 못 보낸다.
+    canText: lockReason == null,
+    allowSecret: false,
     clock: repo.monotonicNow,
     changes: repo,
     maxHeight: maxH,

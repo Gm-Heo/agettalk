@@ -3,7 +3,12 @@
 //!
 //! A detected prompt (`interaction.detected`) is one request of [`ApprovalEngine`]: its id is the
 //! detector's `requestId`, its options and their bytes are the server's
-//! (`rooms::ai::output::answer_bytes`), it expires after the profile's `interactionTtlSec`.
+//! (`rooms::ai::output::answer_bytes`). **It does not expire** (2026-12-14): the owner may answer
+//! hours later, after reopening the app, and until then the CLI waits on its prompt. Its
+//! `expiresAt` is [`NEVER_EXPIRES`] (the phone's parser requires the field); the profile's
+//! `interactionTtlSec` is kept (it is part of the profile digest) but no longer used. A request
+//! still ends when the prompt leaves the screen or its session ends (`stale`), on the emergency
+//! lock, and an answer still has to match the session, generation, digest and region shown now.
 //! The phone answers with `approval.response{requestId, selectedOptionId, actionDigest}` or
 //! `interaction.input{interactionId, optionId}`; it never sends bytes.
 //!
@@ -14,7 +19,8 @@
 //!    the room's lock ([`AiRoomHandle::answer`]): 4. the emergency lock, the input lock, a revoked
 //!    device; 5. the lease (another holder: `lease.not_held`; a free one is taken); 6. room in
 //!    the queue; then, in the engine: 7. still `pending`; 8. the room's session and generation are
-//!    the request's (`approval.stale`); 9. not expired; 10. the option is one the server offered
+//!    the request's (`approval.stale`); 9. not expired (never, see above); 10. the option is one
+//!    the server offered
 //!    (`approval.invalid_option`); 11. the echoed `actionDigest` (`approval.digest_mismatch`);
 //!    12. the prompt region shown now is the one it was detected in (`approval.stale`); 13. the CAS
 //!    `pending → consumed` (a second answer: `approval.already_consumed`, never written twice).
@@ -44,8 +50,8 @@ use bridge_rooms::acl::RoomPermission;
 use bridge_rooms::challenge::{ChallengeBinding, ChallengeKind, sha256};
 use bridge_rooms::wire::{self, ApprovalChallenge};
 use bridge_security::approval::{
-    Answer, ApprovalOption, ApprovalSource, ApprovalState, CurrentSession, NewApproval,
-    VerificationLevel,
+    Answer, ApprovalOption, ApprovalSource, ApprovalState, CurrentSession, NEVER_EXPIRES,
+    NewApproval, VerificationLevel,
 };
 use bridge_security::registry::{DeviceRecord, perm};
 use serde_json::{Value, json};
@@ -61,7 +67,7 @@ const SIGNS_MAX: usize = 256;
 /// challenges for it (`rate.limited`): a request is not a free target for guessing. Counted per
 /// device, so no device closes a request for another.
 pub(crate) const SIGN_FAILURES_MAX: u32 = 5;
-/// Requests in an end state are forgotten this long after their expiry.
+/// Requests in an end state are forgotten this long after they ended.
 const KEEP_ENDED: time::Duration = time::Duration::minutes(10);
 
 /// An `ai.approve` challenge: the answer it is for.
@@ -118,19 +124,15 @@ impl AiLive {
         self.signs.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The room's profile: `(signAllow, interactionTtlSec, name, id)`.
-    fn policy(&self, live: &Live, room: &str) -> Option<(bool, u32, String, String)> {
+    /// The room's profile: `(signAllow, name, id)`. (Its `interactionTtlSec` is not used: a
+    /// request waits for its owner, see the module docs.)
+    fn policy(&self, live: &Live, room: &str) -> Option<(bool, String, String)> {
         let h = self.rooms.get(room)?;
         let id = h.profile_id().to_owned();
         let g = live.rooms.lock()?;
         let p = g.exec.registry().get(&id)?;
         let s = p.spec();
-        Some((
-            s.approval.sign_allow,
-            s.approval.interaction_ttl_sec,
-            s.name.clone(),
-            id,
-        ))
+        Some((s.approval.sign_allow, s.name.clone(), id))
     }
 
     /// The engine's request of a detected prompt (from the sequencer). `None`: nothing the
@@ -158,8 +160,7 @@ impl AiLive {
         if self.rooms.get(room).is_none_or(|h| h.shell()) {
             return None;
         }
-        let (sign_allow, ttl, _, _) = self.policy(live, room)?;
-        let expires = OffsetDateTime::now_utc() + time::Duration::seconds(i64::from(ttl));
+        let (sign_allow, _, _) = self.policy(live, room)?;
         let n = NewApproval {
             room_id: room.to_owned(),
             session_id: session.to_owned(),
@@ -180,7 +181,8 @@ impl AiLive {
                 .map(|(id, _)| id.clone())
                 .zip(answers)
                 .collect(),
-            expires_at: expires,
+            // Waits for the owner however long (module docs).
+            expires_at: NEVER_EXPIRES,
         };
         match self.approvals.create_detected(request_id, n, screen_digest) {
             Ok(r) => Some(Detected {

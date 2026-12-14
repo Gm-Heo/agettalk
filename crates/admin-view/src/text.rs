@@ -3485,7 +3485,7 @@ pub const EXEC_HELP_ENV_PASS: &str = "API 키처럼 프로필에 저장하지 �
 pub const EXEC_HELP_SHELL: &str =
     "cmd·PowerShell·bash 같은 셸을 등록할 때만 켭니다. AI CLI에는 켜지 않습니다.";
 pub const EXEC_HELP_SIGN: &str = "AI가 묻는 ‘허용할까요?’에 휴대폰에서 허용으로 답할 때 휴대폰 키의 서명을 요구합니다. 켜 두는 것을 권합니다.";
-pub const EXEC_HELP_DETECTORS: &str = "AI의 ‘허용할까요?’ 질문을 알아보고 휴대폰에 승인 요청으로 보여 줍니다. 유효 시간이 지나면 그 요청은 닫힙니다.";
+pub const EXEC_HELP_DETECTORS: &str = "AI의 ‘허용할까요?’ 질문을 알아보고 휴대폰에 승인 요청으로 보여 줍니다. 요청은 휴대폰에서 답할 때까지 열려 있습니다(유효 시간 설정은 쓰지 않습니다).";
 pub const EXEC_HELP_READINESS: &str = "AI CLI를 시작한 뒤 휴대폰에서 직접 준비됐다고 확인할지, 첫 출력이 나오면 준비된 것으로 볼지 정합니다. 보통 그대로 둡니다.";
 pub const EXEC_HELP_PTY: &str =
     "AI CLI가 그리는 화면의 처음 크기(행·열)입니다. 보통 그대로 둡니다.";
@@ -3613,7 +3613,7 @@ fn exec_list_text<'a>(items: impl Iterator<Item = &'a str>) -> String {
 
 fn exec_approval_text(a: &ExecApproval) -> String {
     format!(
-        "허용 답 서명 {} · 감지기 {} · 승인 요청 유효 {}초",
+        "허용 답 서명 {} · 감지기 {} · 승인 요청 만료 없음(유효 {}초 설정은 쓰지 않음)",
         if a.sign_allow { "필요" } else { "불필요" },
         exec_detectors(a.detectors),
         a.interaction_ttl_sec

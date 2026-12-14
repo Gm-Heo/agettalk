@@ -1227,7 +1227,7 @@ fn a_review_is_printed_with_how_to_confirm_it() {
         "\"--resume\"",
         "LANG_MODE=ko",
         "API_KEY",
-        "허용 답 서명 불필요 · 감지기 끔 · 승인 요청 유효 123초",
+        "허용 답 서명 불필요 · 감지기 끔 · 승인 요청 만료 없음(유효 123초 설정은 쓰지 않음)",
         "첫 출력이 나오면",
         "33행 × 111열",
         bridge_admin::proto::EXEC_ACCESS_LABEL,

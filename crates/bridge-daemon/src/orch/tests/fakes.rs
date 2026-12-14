@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bridge_rooms::challenge::{ChallengeKind, sha256};
 use bridge_rooms::clock::ManualClock;
@@ -310,6 +310,8 @@ pub(crate) struct EnvData {
     /// `(agent, project)` pairs the owner did not allow.
     pub(crate) denied: BTreeSet<(String, String)>,
     pub(crate) emergency: bool,
+    /// The lock cannot be read (fail closed for refusals, no purge).
+    pub(crate) emergency_unread: bool,
     pub(crate) group: Option<String>,
     /// Projects in another chat room than `group` (project name → room id).
     pub(crate) project_rooms: BTreeMap<String, String>,
@@ -336,6 +338,10 @@ impl OrchEnv for FakeEnv {
         self.d().toggles
     }
     fn emergency_locked(&self) -> bool {
+        let d = self.d();
+        d.emergency || d.emergency_unread
+    }
+    fn emergency_lock_seen_on(&self) -> bool {
         self.d().emergency
     }
     fn room_of_project(&self, project: &str) -> Option<String> {
@@ -375,6 +381,8 @@ pub(crate) struct LaneData {
     pub(crate) writes: Vec<(LaneRef, TaskInput)>,
     pub(crate) stops: Vec<LaneRef>,
     pub(crate) releases: Vec<(LaneRef, SystemReason)>,
+    /// Every system lease extension (`LaneDriver::extend`): lane, reason, new deadline.
+    pub(crate) extends: Vec<(LaneRef, SystemReason, Instant)>,
     pub(crate) write_err: Option<LaneError>,
     pub(crate) ensure_err: Option<LaneError>,
     /// Set: a stopped lane's process lives on (`running` stays true) until the test ends it
@@ -382,6 +390,8 @@ pub(crate) struct LaneData {
     pub(crate) slow_exit: bool,
     /// Lane rooms stopped but whose process is still running (`slow_exit`).
     pub(crate) lingering: BTreeSet<String>,
+    /// `prompt_shown` per lane room (unset: `None`, the driver cannot tell).
+    pub(crate) prompts: BTreeMap<String, bool>,
 }
 
 #[derive(Default)]
@@ -462,8 +472,16 @@ impl LaneDriver for FakeLanes {
         self.d().lingering.contains(&lane.room_id)
     }
 
+    fn prompt_shown(&self, lane: &LaneRef) -> Option<bool> {
+        self.d().prompts.get(&lane.room_id).copied()
+    }
+
     fn release(&self, lane: &LaneRef, reason: SystemReason) {
         self.d().releases.push((lane.clone(), reason));
+    }
+
+    fn extend(&self, lane: &LaneRef, reason: SystemReason, until: Instant) {
+        self.d().extends.push((lane.clone(), reason, until));
     }
 }
 
@@ -561,6 +579,7 @@ pub(crate) fn env_default() -> FakeEnv {
         projects: vec![project("p", 1), project("q", 2), project("r", 3)],
         denied: BTreeSet::new(),
         emergency: false,
+        emergency_unread: false,
         group: Some(GROUP.to_owned()),
         project_rooms: BTreeMap::new(),
         toggles: all_on(),

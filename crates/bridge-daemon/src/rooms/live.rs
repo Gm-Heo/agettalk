@@ -165,6 +165,12 @@ pub(crate) trait Backend: Send + Sync {
     /// Registered and not revoked, as the registry says now.
     fn device_active(&self, device_id: &str) -> bool;
     fn emergency_locked(&self) -> bool;
+    /// The emergency lock read as **on** (`false` when it cannot be read, e.g. the Bridge is
+    /// going away). Only for what destroys waiting work (purges); every refusal uses
+    /// [`Self::emergency_locked`], which fails closed.
+    fn emergency_lock_seen_on(&self) -> bool {
+        self.emergency_locked()
+    }
     /// The name the owner gave a paired device (AI rooms show the lease holder by name).
     fn device_name(&self, _device_id: &str) -> Option<String> {
         None
@@ -550,6 +556,9 @@ impl Drop for OutboxGuard {
                 empty
             };
             if last {
+                // The pair of the server's `device connected` (2026-12-14): its last
+                // WebSocket closed (the lease's offline grace starts now).
+                tracing::info!(device = %self.device, "device disconnected");
                 live.device_detached(&self.device);
             }
         }
@@ -5806,6 +5815,45 @@ mod tests {
                 "{how}: let go of the log"
             );
         }
+    }
+
+    /// 2026-12-14: a device's last WebSocket closing is logged (`device disconnected`, the pair
+    /// of the server's `device connected`), once, not while another of its sockets is open.
+    #[tokio::test]
+    async fn the_last_websocket_closing_logs_device_disconnected() {
+        #[derive(Clone, Default)]
+        struct Cap(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Cap {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let cap = Cap::default();
+        let writer = cap.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (live, _fake) = live();
+        let count = || {
+            String::from_utf8_lossy(&cap.0.lock().unwrap())
+                .matches("device disconnected")
+                .count()
+        };
+        let (g1, _rx1) = live.register(DEVICE);
+        let (g2, _rx2) = live.register(DEVICE);
+        drop(g1);
+        assert_eq!(count(), 0, "another socket is still open");
+        drop(g2);
+        assert_eq!(count(), 1);
+        let text = String::from_utf8_lossy(&cap.0.lock().unwrap()).into_owned();
+        assert!(text.contains(DEVICE), "{text}");
     }
 
     /// Output a WebSocket's full queue would not take is reported as `stream.gap` before its

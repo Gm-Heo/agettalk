@@ -160,6 +160,19 @@ async fn sec_confirm_card_answer_signed_and_read_by_its_run_only() {
     assert_eq!(card["options"], json!(["예", "아니요"]));
     assert_eq!(card["state"], "pending");
     assert_eq!(card["expiresAtMs"], ack.expires_at_ms);
+    // 2026-12-14: no expiry; after a sync the pending card comes again, without a sequence.
+    assert_eq!(ack.expires_at_ms, 253_402_300_799_000);
+    let out = sync(&g.r, A, 0, None).await;
+    let at = out.iter().position(|e| e.kind == "sync.complete").unwrap();
+    let again: Vec<_> = out[at + 1..]
+        .iter()
+        .filter(|e| e.kind == "confirm.card")
+        .collect();
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(again[0].payload["cardId"], card["cardId"]);
+    assert_eq!(again[0].payload["state"], "pending");
+    assert_eq!(again[0].room_id.as_deref(), Some(gid.as_str()));
+    assert!(again[0].sequence.is_none());
     // SEC-CONFIRM-02: the run reads its card; any other caller can't tell it exists.
     let st = g.r.live.confirm_result_for_test(&me, &ack.card_id).unwrap();
     assert_eq!((st.state, st.answer.as_deref()), ("pending", None));

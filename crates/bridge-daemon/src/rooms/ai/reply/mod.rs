@@ -21,7 +21,11 @@
 //! 2. its name has the CLI's own form, it is a regular file (no link), and it was **created
 //!    after the process started** (with [`CREATED_SLACK`] for coarse file times);
 //! 3. every line that names a working folder names this room's (else the file is dropped, at
-//!    any time);
+//!    any time). Since 2026-12-14 ([`within_dir`]): while tying by text, exactly the room's
+//!    folder; once tied, the room's folder or one below it (the CLI ran `cd sub`; never a parent,
+//!    a sibling or a `..` path); a file the Bridge named (Claude Code's `--session-id` file, a
+//!    resumed log) is not dropped for its folder once tied. A Git Bash form `/e/x` is read as
+//!    `e:\x` on Windows;
 //! 4. no source of the Bridge ever tied it before ([`taken`]: never freed, so an ended room's
 //!    conversation is never replayed as another's); and
 //! 5. it is this session's:
@@ -524,21 +528,54 @@ pub fn taken(p: &Path) -> bool {
 }
 
 /// A working folder without a `\\?\` prefix and trailing separators; on Windows without ASCII
-/// case.
+/// case, and a Git Bash (MSYS) form `/e/AI_CHAT/x` read as `e:\AI_CHAT\x` (2026-12-14: Claude
+/// Code under Git Bash logs that form).
 fn norm_dir(s: &str) -> String {
+    norm_dir_for(s, cfg!(windows))
+}
+
+fn norm_dir_for(s: &str, windows: bool) -> String {
     let s = s.strip_prefix(r"\\?\").unwrap_or(s);
     let s = s.trim_end_matches(['\\', '/']);
-    if cfg!(windows) {
-        s.replace('/', "\\").to_ascii_lowercase()
-    } else {
-        s.to_owned()
+    if !windows {
+        return s.to_owned();
     }
+    let s = s.replace('/', "\\");
+    // `\e` or `\e\...`: a drive letter in MSYS form.
+    let b = s.as_bytes();
+    let s = if b.len() >= 2
+        && b[0] == b'\\'
+        && b[1].is_ascii_alphabetic()
+        && (b.len() == 2 || b[2] == b'\\')
+    {
+        format!("{}:{}", char::from(b[1]), &s[2..])
+    } else {
+        s
+    };
+    s.to_ascii_lowercase()
 }
 
 /// Two working folders are the same ([`norm_dir`]).
 pub fn same_dir(a: &str, b: &str) -> bool {
     let (a, b) = (norm_dir(a), norm_dir(b));
     !a.is_empty() && a == b
+}
+
+/// `dir` is the room folder `room` or a folder below it ([`norm_dir`]; the CLI ran `cd sub`):
+/// never a parent or a sibling, and never a path with a `.` or `..` part.
+pub fn within_dir(dir: &str, room: &str) -> bool {
+    within_dir_for(dir, room, cfg!(windows))
+}
+
+fn within_dir_for(dir: &str, room: &str, windows: bool) -> bool {
+    let (d, r) = (norm_dir_for(dir, windows), norm_dir_for(room, windows));
+    let sep = if windows { '\\' } else { '/' };
+    if d.is_empty() || r.is_empty() || d.split(sep).any(|p| p == ".." || p == ".") {
+        return false;
+    }
+    d == r
+        || d.strip_prefix(r.as_str())
+            .is_some_and(|rest| rest.starts_with(sep))
 }
 
 /// Spaces folded, ends trimmed.
@@ -563,28 +600,39 @@ struct Tracked {
     matched: bool,
     /// Tied to this room (and taken).
     bound: bool,
+    /// The Bridge named it (Claude Code's `--session-id` file, or the remembered log a start
+    /// resumes): this session's whatever folder its later lines name (2026-12-14).
+    named: bool,
 }
 
 impl Tracked {
-    /// The complete lines written since the last read. `Err`: the file is to be dropped.
-    fn read_lines(&mut self) -> Result<Vec<Vec<u8>>, ()> {
-        let meta = std::fs::symlink_metadata(&self.path).map_err(|_| ())?;
-        if !meta.is_file()
-            || meta.created().ok() != self.created
-            || meta.len() < self.offset
-            || meta.len() > MAX_FILE_BYTES
-        {
-            return Err(());
+    /// The complete lines written since the last read. `Err(reason)`: the file is to be
+    /// dropped. [`MAX_FILE_BYTES`] bounds only a file not tied yet; a tied one is read on from
+    /// its offset however large it grows (2026-12-14: a long Codex rollout passed 64 MiB).
+    fn read_lines(&mut self) -> Result<Vec<Vec<u8>>, &'static str> {
+        let meta = std::fs::symlink_metadata(&self.path).map_err(|_| "gone")?;
+        if !meta.is_file() {
+            return Err("not a regular file");
+        }
+        if meta.created().ok() != self.created {
+            return Err("replaced");
+        }
+        if meta.len() < self.offset {
+            return Err("shrunk");
+        }
+        if !self.bound && meta.len() > MAX_FILE_BYTES {
+            return Err("too large");
         }
         if meta.len() == self.offset {
             return Ok(Vec::new());
         }
-        let mut f = std::fs::File::open(&self.path).map_err(|_| ())?;
-        f.seek(SeekFrom::Start(self.offset)).map_err(|_| ())?;
+        let mut f = std::fs::File::open(&self.path).map_err(|_| "unreadable")?;
+        f.seek(SeekFrom::Start(self.offset))
+            .map_err(|_| "unreadable")?;
         let mut buf = Vec::new();
         f.take(READ_PER_POLL as u64)
             .read_to_end(&mut buf)
-            .map_err(|_| ())?;
+            .map_err(|_| "unreadable")?;
         self.offset += buf.len() as u64;
         let mut lines = Vec::new();
         let mut parts = buf.split(|b| *b == b'\n').peekable();
@@ -681,13 +729,14 @@ impl ReplySource {
         // Review L2: a file system without birth times (Linux without `statx`) still resumes;
         // rule 2 does not apply here, and the file is followed by its length alone.
         let created = meta.created().ok();
-        if !meta.is_file() || meta.len() > MAX_FILE_BYTES || self.files.len() >= MAX_FILES {
+        // No size bound: it is read from its end (2026-12-14).
+        if !meta.is_file() || self.files.len() >= MAX_FILES {
             return;
         }
         {
             let mut reg = registry();
             if reg.taken.get(path).is_some_and(|o| *o != self.owner) {
-                tracing::warn!("an AI room's remembered session log is another room's");
+                tracing::warn!(room = %self.owner, "an AI room's remembered session log is another room's");
                 return;
             }
             reg.taken.insert(path.to_path_buf(), self.owner.clone());
@@ -702,6 +751,7 @@ impl ReplySource {
             queue: VecDeque::new(),
             matched: false,
             bound: true,
+            named: true,
         });
         self.tied = true;
         self.resumed = true;
@@ -963,12 +1013,13 @@ impl ReplySource {
         let texts = looking.map(|(t, _)| t);
         let mut i = 0;
         while i < self.files.len() {
-            if self.read_file(i, texts.as_deref()) {
-                i += 1;
-            } else {
-                let f = self.files.remove(i);
-                if f.bound {
-                    tracing::warn!("an AI room's session log is no longer followed");
+            match self.read_file(i, texts.as_deref()) {
+                Ok(()) => i += 1,
+                Err(reason) => {
+                    let f = self.files.remove(i);
+                    if f.bound {
+                        tracing::warn!(room = %self.owner, reason, "an AI room's session log is no longer followed");
+                    }
                 }
             }
         }
@@ -976,11 +1027,17 @@ impl ReplySource {
         let mut out = Vec::new();
         let mut i = 0;
         while i < self.files.len() {
-            if !self.files[i].bound || self.replies_of(i, &mut out) {
-                i += 1;
+            let kept = if self.files[i].bound {
+                self.replies_of(i, &mut out)
             } else {
-                self.files.remove(i);
-                tracing::warn!("an AI room's session log is no longer followed");
+                Ok(())
+            };
+            match kept {
+                Ok(()) => i += 1,
+                Err(reason) => {
+                    self.files.remove(i);
+                    tracing::warn!(room = %self.owner, reason, "an AI room's session log is no longer followed");
+                }
             }
         }
         self.sync_pending(now);
@@ -1073,6 +1130,7 @@ impl ReplySource {
             queue: VecDeque::new(),
             matched: false,
             bound: false,
+            named: false,
         });
     }
 
@@ -1116,33 +1174,33 @@ impl ReplySource {
     }
 
     /// Read file `i`'s new lines into its queue; an untied file's up to the line that ties it
-    /// by one of `texts` (kept, with what follows), or all of them. False if it is to be
-    /// dropped.
-    fn read_file(&mut self, i: usize, texts: Option<&[String]>) -> bool {
+    /// by one of `texts` (kept, with what follows), or all of them. `Err(reason)` if it is to
+    /// be dropped.
+    fn read_file(&mut self, i: usize, texts: Option<&[String]>) -> Result<(), &'static str> {
         if !self.files[i].bound && taken(&self.files[i].path) {
             // Another room's (tied since it was found): it frees its place here.
-            return false;
+            return Err("tied by another room");
         }
-        let Ok(lines) = self.files[i].read_lines() else {
-            return false;
-        };
+        let lines = self.files[i].read_lines()?;
         self.files[i].queue.extend(lines);
         if self.files[i].bound || self.files[i].matched {
-            return true;
+            return Ok(());
         }
         if !self.tied && self.format.exact_name().is_some() {
             // The Bridge named it: this session's, all of it.
             self.files[i].matched = true;
-            return true;
+            self.files[i].named = true;
+            return Ok(());
         }
         let Some(texts) = texts else {
-            return true;
+            return Ok(());
         };
         while let Some(raw) = self.files[i].queue.front() {
             let line = self.format.parse(raw);
+            // Tying by text stays strict: exactly the room's folder.
             if line.cwd.as_deref().is_some_and(|c| !same_dir(c, &self.cwd)) {
                 // Another folder's log (or one that moved): never this room's.
-                return false;
+                return Err("another folder");
             }
             let ours = line.user.as_deref().is_some_and(|u| {
                 let u = fold(u);
@@ -1150,20 +1208,33 @@ impl ReplySource {
             });
             if ours {
                 self.files[i].matched = true;
-                return true;
+                return Ok(());
             }
             self.files[i].queue.pop_front();
         }
-        self.files[i].offset <= PROBE_BYTES
+        if self.files[i].offset <= PROBE_BYTES {
+            Ok(())
+        } else {
+            Err("not tied within the probe")
+        }
     }
 
-    /// The replies in tied file `i`'s queue into `out`; false if it is to be dropped.
-    fn replies_of(&mut self, i: usize, out: &mut Vec<Reply>) -> bool {
+    /// The replies in tied file `i`'s queue into `out`; `Err(reason)` if it is to be dropped.
+    /// A line naming a working folder must name the room's folder or one below it (the CLI may
+    /// `cd` into a subfolder; 2026-12-14); a file the Bridge named (rule 5's first file, or a
+    /// resumed log) is not dropped for its folder at all once tied.
+    fn replies_of(&mut self, i: usize, out: &mut Vec<Reply>) -> Result<(), &'static str> {
         let lines = std::mem::take(&mut self.files[i].queue);
+        let named = self.files[i].named;
         for raw in lines {
             let line = self.format.parse(&raw);
-            if line.cwd.as_deref().is_some_and(|c| !same_dir(c, &self.cwd)) {
-                return false;
+            if !named
+                && line
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|c| !within_dir(c, &self.cwd))
+            {
+                return Err("another folder");
             }
             if let Some(u) = line.user.as_deref() {
                 let u = fold(u);
@@ -1202,7 +1273,7 @@ impl ReplySource {
                 self.turn_ends = self.turn_ends.saturating_add(1);
             }
         }
-        true
+        Ok(())
     }
 }
 

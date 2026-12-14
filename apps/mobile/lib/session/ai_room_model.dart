@@ -446,11 +446,14 @@ class AiRoom {
     _trim();
   }
 
-  /// 오래된 기록(`history.page`)을 앞에 붙인다. 이미 있는 seq 는 건너뛴다.
+  /// 오래된 기록(`history.page`)을 앞에 붙인다. 이미 있는 seq 와 이미 있는 승인 카드(`sync.complete`
+  /// 뒤 순번 없이 다시 받은 것)는 건너뛴다.
   void prepend(List<AiItem> older) {
     final fresh = [
       for (final i in older)
-        if (i.seq == null || !_seqs.contains(i.seq)) i,
+        if ((i.seq == null || !_seqs.contains(i.seq)) &&
+            !(i is AiApprovalCard && card(i.requestId) != null))
+          i,
     ];
     items.insertAll(0, fresh);
     for (final i in fresh) {

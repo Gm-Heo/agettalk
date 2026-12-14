@@ -25,8 +25,11 @@ use serde_json::{Value, json};
 
 use crate::orch::store::ApprovedSchedule;
 
-/// Default `maxRuntime` of a new draft (design §3.2: 30 minutes).
-pub const DEFAULT_MAX_RUNTIME_SEC: u32 = 30 * 60;
+/// Default `maxRuntime` of a new draft: no time limit since 2026-12-14 (was 30 minutes; owner
+/// decision: development tasks run for hours). `u32::MAX` seconds is "unlimited" on the wire
+/// and in the signed schedule text (the field keeps its shape); as a task's `maxRuntimeMs` it is
+/// exactly `bridge_rooms::tasks::UNLIMITED_MS`.
+pub const DEFAULT_MAX_RUNTIME_SEC: u32 = u32::MAX;
 /// Default retry waits of a new draft (design §11.4: 1, 5, 15 minutes; at most 3).
 pub const DEFAULT_RETRY_BACKOFF_SEC: [u32; 3] = [60, 300, 900];
 /// Longest instruction of a draft made through `schedule_task` (the store allows 16 KiB; a

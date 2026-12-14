@@ -723,6 +723,18 @@ impl AiRooms {
             .is_some_and(|h| h.release_task_lease(reason))
     }
 
+    /// A task run's deadline moved on (it waited for its owner): its system lease on the lane
+    /// lasts until `until`. False if the room is unknown or the lease is not that principal's.
+    pub fn extend_task_lease(
+        &self,
+        room_id: &str,
+        reason: crate::orch::principal::SystemReason,
+        until: Instant,
+    ) -> bool {
+        self.get(room_id)
+            .is_some_and(|h| h.extend_task_lease(reason, until))
+    }
+
     /// The emergency lock as the rooms know it.
     pub fn emergency(&self) -> bool {
         self.hub.emergency.load(Ordering::SeqCst)

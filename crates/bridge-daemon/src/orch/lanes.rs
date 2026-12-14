@@ -3,8 +3,9 @@
 //! [`LaneDriver`] is implemented over the existing lane path (`rooms::ai::AiRooms` +
 //! the group's lane start) by [`RoomsLaneDriver`]; the dispatcher's tests use a fake. Lane events
 //! reach the orchestrator as [`LaneSignal`]s through [`super::Orchestrator::on_lane_signal`]
-//! (the group's event observer maps `message.delivery`, `room.activity`, `session.ended` and
-//! `interaction.detected` of a lane that runs a task; see `mod.rs` "Hooks").
+//! (the group's event observer maps `message.delivery`, `room.activity`, `session.ended`,
+//! `interaction.detected`, its consumption and its going stale of a lane that runs a task; see
+//! `mod.rs` "Hooks").
 
 use std::future::Future;
 use std::pin::Pin;
@@ -122,6 +123,18 @@ pub trait LaneDriver: Send + Sync {
 
     /// The run ended: the system principal's lease on the lane goes.
     fn release(&self, lane: &LaneRef, reason: SystemReason);
+
+    /// The run's deadline moved on (it waited for its owner, which does not count against its
+    /// `maxRuntime`): the system principal's lease on the lane lasts until `until` (plus the
+    /// lease's slack) from now on. Nothing if the lease is no longer this principal's.
+    fn extend(&self, lane: &LaneRef, reason: SystemReason, until: Instant);
+
+    /// Whether `lane`'s screen shows a prompt now (detected by its room, with or without a card
+    /// the server can answer). `Some(false)` also when the lane's process or room is gone.
+    /// `None`: this driver cannot tell (the dispatcher then waits for the signals).
+    fn prompt_shown(&self, _lane: &LaneRef) -> Option<bool> {
+        None
+    }
 }
 
 /// What a lane reports about the run it executes.
@@ -135,6 +148,13 @@ pub enum LaneSignal {
     PromptDetected,
     /// The owner answered the prompt through the existing (signed) answer path.
     PromptAnswered,
+    /// `interaction.resolved{stale}` of the lane: the prompt left the screen (the CLI moved on,
+    /// other input used it up, the emergency lock). A task that waited on it runs again; nothing
+    /// was answered for it.
+    PromptCleared,
+    /// The lane's tied session log showed its turn end (`ReplyMark::TurnEnd`): the CLI's own
+    /// signal that it is done with the input, unlike the screen's quiet.
+    TurnEnd,
     /// `session.ended`: the lane's process ended.
     Exited,
 }
@@ -213,5 +233,9 @@ impl LaneDriver for RoomsLaneDriver {
 
     fn release(&self, lane: &LaneRef, reason: SystemReason) {
         self.rooms.release_task_lease(&lane.room_id, reason);
+    }
+
+    fn extend(&self, lane: &LaneRef, reason: SystemReason, until: Instant) {
+        self.rooms.extend_task_lease(&lane.room_id, reason, until);
     }
 }

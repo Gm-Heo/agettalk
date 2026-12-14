@@ -449,9 +449,23 @@ impl Shared {
         }
     }
 
-    /// Drop a lapsed lease (TTL, offline grace) and fail its holder's items. Every use of the
-    /// lease goes through here first, so no lapse goes unnoticed.
+    /// Drop a lapsed lease (TTL, offline grace, a system run's deadline) and fail its holder's
+    /// items. Every use of the lease goes through here first, so no lapse goes unnoticed.
+    ///
+    /// **Except** (2026-12-14) a device whose lease lapsed only by time while items it queued
+    /// still wait: the owner may send and close the app at once, and what was sent must still be
+    /// written in turn. Its lease is renewed instead (as by a write now), again at each lapse,
+    /// until nothing of it waits. A release, a takeover, a revocation, the emergency lock and
+    /// the end of the process still fail them (they never come here).
     fn expire_lease(&mut self, room_id: &str, now: Instant) {
+        if let Some(device) = self.lease.lapsed_device(now)
+            && self.queue.has_items_of(&device)
+        {
+            self.lease.touch(&device, now);
+            self.state_dirty = true;
+            self.wake();
+            return;
+        }
         if let Some(device) = self.lease.expire(now) {
             self.lease_left(room_id, &device);
             self.state_dirty = true;
@@ -459,11 +473,53 @@ impl Shared {
         }
     }
 
+    /// Whether a **system** principal (an orchestrator task run) holds the lease now. Call
+    /// after [`Shared::expire_lease`] (e.g. [`Shared::lease_holder`]) in the same hold.
+    fn system_holds(&mut self, now: Instant) -> bool {
+        self.lease
+            .holder_principal(now)
+            .is_some_and(Principal::is_system)
+    }
+
     /// The current holder, after [`Shared::expire_lease`].
     fn lease_holder(&mut self, room_id: &str, now: Instant) -> Option<String> {
         self.expire_lease(room_id, now);
         self.lease.holder(now).map(|(d, _)| d.to_owned())
     }
+}
+
+/// A device's answer to a prompt ([`AiRoomHandle::answer`]) taken while a **system** principal
+/// (a task run) holds the lease: written while the run still holds it and the device is not
+/// revoked. Anything else of a device under a system lease is never written.
+fn answer_under_system(s: &mut Shared, core: &RoomCore, item: &InputItem, now: Instant) -> bool {
+    let owners = match item {
+        InputItem::InteractionReply {
+            principal: Principal::Device(device),
+            answer: true,
+            ..
+        } => !core.is_revoked(device),
+        // The owner's typed answer or key to the prompt shown now (2026-12-14 review: a prompt
+        // with no card is answered this way while a task run waits on it).
+        InputItem::InteractionReply {
+            principal: Principal::Device(device),
+            answer: false,
+            request_id,
+            ..
+        } => !core.is_revoked(device) && prompt_shown_for(s, Some(request_id)),
+        InputItem::Key {
+            principal: Principal::Device(device),
+            ..
+        } => !core.is_revoked(device) && prompt_shown_for(s, None),
+        _ => false,
+    };
+    owners && s.system_holds(now)
+}
+
+/// A prompt is shown now (`request_id`: that one).
+fn prompt_shown_for(s: &Shared, request_id: Option<&str>) -> bool {
+    s.prompt
+        .as_ref()
+        .is_some_and(|(id, _)| request_id.is_none_or(|r| r == id))
 }
 
 fn delivery_event(room_id: &str, item: &InputItem, state: DeliveryState) -> Option<AiEvent> {
@@ -636,6 +692,11 @@ impl AiRoomHandle {
     pub fn phase(&self) -> Phase {
         self.0.lock().phase
     }
+    /// A prompt candidate is shown on the screen now (announced, with or without a card the
+    /// server can answer); `false` once it left the screen or the process ended.
+    pub fn prompt_shown(&self) -> bool {
+        self.0.lock().prompt.is_some()
+    }
     /// The phase now and since when (unix ms), if a state event showed this phase already.
     pub fn phase_since(&self) -> (Phase, Option<u64>) {
         let s = self.0.lock();
@@ -720,6 +781,40 @@ impl AiRoomHandle {
 
     fn enqueue(&self, device: &str, item: InputItem, crid: Option<&str>) -> Result<(), AiError> {
         self.enqueue_as(device, item, crid, false)
+    }
+
+    /// A device's typed answer (`interaction.input`) or key (`message.key`) to the prompt
+    /// shown now. As [`Self::enqueue`], and also while a **system** principal (a task run that
+    /// waits on that prompt) holds the lease (2026-12-14 review): a prompt with no card the
+    /// server can answer is answered by the owner this way. Owner-initiated only (a device's
+    /// command, never the run's), only while a prompt is shown (`request_id`: that one), and
+    /// the lease stays the run's (not touched). Every other check is the same.
+    fn enqueue_prompt_input(
+        &self,
+        device: &str,
+        item: InputItem,
+        request_id: Option<&str>,
+    ) -> Result<(), AiError> {
+        let now = self.0.now();
+        let mut s = self.0.lock();
+        let held = match self.check_write(&mut s, device, now) {
+            Ok(held) => Some(held),
+            Err(AiError::LeaseNotHeld { .. })
+                if s.system_holds(now) && prompt_shown_for(&s, request_id) =>
+            {
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        let queued = delivery_event(&self.0.room_id, &item, DeliveryState::Queued);
+        s.queue.push(item)?;
+        if let Some(held) = held {
+            s.lease.touch(device, now);
+            s.state_dirty |= !held;
+        }
+        s.pending.extend(queued);
+        s.wake();
+        Ok(())
     }
 
     /// `group`: an AI talk group delivery. Its `message.user` is the group's, committed before
@@ -919,10 +1014,25 @@ impl AiRoomHandle {
         released
     }
 
+    /// The run of a system principal waited for its owner (a prompt), which does not count
+    /// against its deadline: its lease lasts until `until` from now on. Nothing if the lease
+    /// lapsed or is not this principal's (never taken here). True if it was extended.
+    pub fn extend_task_lease(&self, reason: SystemReason, until: Instant) -> bool {
+        let now = self.0.now();
+        let mut s = self.0.lock();
+        s.expire_lease(&self.0.room_id, now);
+        let extended = s.lease.extend_system(reason, until, now);
+        if extended {
+            s.state_dirty = true;
+            s.wake();
+        }
+        extended
+    }
+
     /// `message.key`: a name of the fixed table only.
     pub fn send_key(&self, device: &str, name: &str) -> Result<(), AiError> {
         key_bytes(name, false).map_err(|_| AiError::Invalid)?;
-        self.enqueue(
+        self.enqueue_prompt_input(
             device,
             InputItem::Key {
                 principal: Principal::device(device),
@@ -945,7 +1055,7 @@ impl AiRoomHandle {
         if bytes.len() > MAX_TEXT_BYTES {
             return Err(AiError::TooLarge);
         }
-        self.enqueue(
+        self.enqueue_prompt_input(
             device,
             InputItem::InteractionReply {
                 principal: Principal::device(device),
@@ -953,7 +1063,7 @@ impl AiRoomHandle {
                 bytes,
                 answer: false,
             },
-            None,
+            Some(request_id),
         )
     }
 
@@ -966,6 +1076,12 @@ impl AiRoomHandle {
     /// here). Bytes are queued with `interaction.resolved{consumed}` before them, and are
     /// written only once that is recorded and only if the prompt is still the one shown then
     /// (else `stale`, nothing written). `Ok(true)`: queued.
+    ///
+    /// While a **system** principal (an orchestrator task run of the AI talk group) holds the
+    /// lease, the answer is still taken (2026-12-14): the run waits for exactly this answer
+    /// (`awaiting_approval`), possibly for hours. The lease stays the run's (not touched), and
+    /// the answer is written only while it still is (`Actor::hand_over`); every other check
+    /// is the same. Another device's lease still refuses it.
     pub fn answer<E>(
         &self,
         device: &str,
@@ -975,9 +1091,12 @@ impl AiRoomHandle {
     ) -> Result<bool, AnswerRefused<E>> {
         let now = self.0.now();
         let mut s = self.0.lock();
-        let held = self
-            .check_write(&mut s, device, now)
-            .map_err(AnswerRefused::Room)?;
+        // `None`: a system principal holds the lease and keeps it.
+        let held = match self.check_write(&mut s, device, now) {
+            Ok(held) => Some(held),
+            Err(AiError::LeaseNotHeld { .. }) if s.system_holds(now) => None,
+            Err(e) => return Err(AnswerRefused::Room(e)),
+        };
         if !s.queue.has_room(MAX_ANSWER_BYTES) {
             return Err(AnswerRefused::Room(AiError::Busy));
         }
@@ -1008,8 +1127,10 @@ impl AiRoomHandle {
             device_id: device.to_owned(),
             option_id: option_id.to_owned(),
         });
-        s.lease.touch(device, now);
-        s.state_dirty |= !held;
+        if let Some(held) = held {
+            s.lease.touch(device, now);
+            s.state_dirty |= !held;
+        }
         s.wake();
         Ok(true)
     }
@@ -2331,7 +2452,9 @@ impl Actor {
                 Some(FailReason::InputBlocked)
             } else if s.phase != Phase::Active {
                 Some(FailReason::Exited)
-            } else if holder.as_deref() != Some(item.holder_key()) {
+            } else if holder.as_deref() != Some(item.holder_key())
+                && !answer_under_system(&mut s, &core, &item, now)
+            {
                 Some(FailReason::LeaseLost)
             } else if let InputItem::UserText { task: Some(t), .. } = &item
                 && !t.guard.still_valid()
@@ -2340,6 +2463,13 @@ impl Actor {
                 // nothing is written for it (`ai-talk-orchestration.md` §5). Lock order: the
                 // room's `Shared`, then the orchestrator's lock table (never the other way).
                 Some(FailReason::Stale)
+            } else if matches!(item, InputItem::UserText { task: Some(_), .. })
+                && self.shows_prompt(now)
+            {
+                // A task run's input (the instruction and its Enter) is never typed into a
+                // prompt that is shown, with or without a card (2026-12-14 review): only the
+                // owner answers it, on its card or by typed text/keys.
+                Some(FailReason::InteractionPending)
             } else if matches!(item, InputItem::UserText { .. }) && self.holds_text(now) {
                 // SEC-PROC-12: never typed into a prompt waiting on its card (a group lane's
                 // delivery, a 1:1 message, a task run's input alike); keys and answers still go.
@@ -2375,7 +2505,8 @@ impl Actor {
     /// The second step of a yes/no answer, once due ([`Confirm::due`]): its Enter goes to the
     /// writer only if the screen shows the letter echoed on the question's row with the cursor
     /// right after it, and, under the room lock, input is not locked (emergency, history, a
-    /// blocked write, the end), the answering device is not revoked and still holds the lease.
+    /// blocked write, the end), the answering device is not revoked and still holds the lease
+    /// (or a system principal does: an answer to a task run's prompt, [`AiRoomHandle::answer`]).
     /// Otherwise the answer ends without an Enter: `sent` (its letter was written) and its region
     /// watched from now on.
     fn confirm_step(&mut self, now: Instant) {
@@ -2410,7 +2541,7 @@ impl Actor {
             let mut s = core.lock();
             let holder = s.lease_holder(&core.room_id, now);
             let allowed = !s.input_locked()
-                && holder.as_deref() == Some(c.device.as_str())
+                && (holder.as_deref() == Some(c.device.as_str()) || s.system_holds(now))
                 && !core.is_revoked(&c.device);
             // What the handle did meanwhile goes first.
             out.append(&mut s.pending);
@@ -3524,6 +3655,21 @@ impl Actor {
         })
     }
 
+    /// Any prompt candidate shown now: the one detected (announced or not), or one on the
+    /// screen right now, whether or not the server can answer it. Only where prompts are
+    /// detected at all.
+    fn shows_prompt(&self, now: Instant) -> bool {
+        if !self.detectors {
+            return false;
+        }
+        if self.prompts.shown() {
+            return true;
+        }
+        let rows = self.conv.row_texts();
+        let cursor = self.conv.cursor_position();
+        self.prompt_on_screen(&rows, cursor, now).is_some()
+    }
+
     /// `room.activity{quiet}`, output blocks, a pending `OutputGap`, prompts and throttled
     /// `screen.snapshot`.
     fn output_step(&mut self) {
@@ -3628,6 +3774,7 @@ impl Actor {
             rows: changed,
             cursor: self.conv.cursor_position(),
             alt: self.conv.alternate_screen(),
+            asked: asked && !self.snapshot_dirty,
         });
         if sent {
             self.snap_rows = rows;
