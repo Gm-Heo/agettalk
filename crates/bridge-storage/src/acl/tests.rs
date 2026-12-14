@@ -951,6 +951,17 @@ fn safe_contents_and_crash_leftovers_are_accepted() {
     dir.check().unwrap();
 }
 
+/// The folders the daemon makes beside the store do not stop the next start.
+#[test]
+fn the_daemons_own_folders_are_accepted() {
+    let (_t, data, dir) = filled();
+    for sub in [crate::MCP_BACKUP_DIR, crate::ATTACH_STAGING_DIR] {
+        fs::create_dir(data.join(sub)).unwrap();
+        fs::write(data.join(sub).join("file"), b"x").unwrap();
+    }
+    dir.check().unwrap();
+}
+
 #[test]
 fn every_planted_entry_is_checked_whatever_its_name() {
     for planted in [
