@@ -21,7 +21,8 @@ enum PairingClient {
   /// The pinned server's SPKI, from a full handshake without any HTTP. The commitment in the CSR
   /// request covers the SPKI itself, but the QR code only has its hash.
   static func serverKey(endpoint: String, pin: SpkiPin) throws -> [UInt8] {
-    try TlsExchange(endpoint: try Endpoints.pairing(endpoint), pin: pin, request: nil).run().spki
+    let exchange = TlsExchange(endpoint: try Endpoints.pairing(endpoint), pin: pin, request: nil)
+    return try withExtendedLifetime(exchange) { try exchange.run().spki }
   }
 
   static func submitCsr(endpoint: String, pin: SpkiPin, body: [UInt8]) throws -> PairingReply {

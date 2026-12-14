@@ -1,0 +1,6 @@
+# Windows: link with LLVM's rust-lld instead of MSVC link.exe. Measured 2026-12-14 on this PC:
+# a relink of the bridge-daemon test binary took 18 s instead of 110 s, and the produced binaries
+# behave the same. It does NOT lower the peak memory (that peak is rustc compiling bridge-daemon,
+# not the link step). To go back to link.exe, delete this file.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
