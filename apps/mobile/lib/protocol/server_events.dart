@@ -77,6 +77,12 @@ class HelloPayload {
   bool get supportsAiOrch => supportsAiGroup && capabilities.contains(capAiOrch);
   bool get supportsAiSched => supportsAiGroup && capabilities.contains(capAiSched);
 
+  /// lane 의 진행 중인 도구 목록(`activity.watch` → `participant.activity`, PROTOCOL.md §12.2·§12.3,
+  /// `ai.group.v1` 필요). 이것을 알리지 않는 Bridge 에는 `activity.watch` 를 보내지 않는다.
+  static const String capAiActivity = 'ai.activity.v1';
+
+  bool get supportsAiActivity => supportsAiGroup && capabilities.contains(capAiActivity);
+
   static const int maxPermissions = 64;
 
   /// SSH·DB 방 기능 (PROTOCOL.md §10.1, §10.8).

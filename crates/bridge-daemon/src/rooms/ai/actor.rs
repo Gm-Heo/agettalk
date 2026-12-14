@@ -81,6 +81,10 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// No output for this long: `room.activity{quiet}` (not "done").
 pub const QUIET_AFTER: Duration = Duration::from_millis(1500);
+/// While output goes on without a quiet, `room.activity{output}` is sent again this often: the
+/// group lanes' "no output at all" fallbacks (`talk::state`, 60 s) count from the last one, and a
+/// CLI that keeps drawing (a spinner) would otherwise look silent and be marked idle mid-turn.
+pub const ACTIVITY_REPEAT: Duration = Duration::from_secs(10);
 /// At most this often a `screen.snapshot` (≤ 4 Hz).
 pub const SNAPSHOT_EVERY: Duration = Duration::from_millis(250);
 /// While the event channel is full, a persistent event is offered again this often (real time).
@@ -1741,6 +1745,8 @@ struct Actor {
     /// `rev` of the last delivered snapshot.
     rev: u64,
     last_output: Option<Instant>,
+    /// When `room.activity{output}` was last sent ([`ACTIVITY_REPEAT`]).
+    activity_at: Option<Instant>,
     quiet_sent: bool,
     exited: Option<u32>,
     /// A `secret` is being answered: the assembler masks (see [`SECRET_MASK_FOR`]).
@@ -1758,6 +1764,9 @@ struct Actor {
     held_bytes: usize,
     /// Whether the last [`AiEvent::ReplyMark`] said a log is tied (`Bound`) or not.
     reply_bound: bool,
+    /// A lane's tool-call list not handed on yet ([`AiEvent::ToolActivity`] is droppable: a
+    /// full channel keeps it here for the next poll; a newer list replaces it).
+    tools_unsent: Option<(Vec<super::reply::tools::ToolItem>, u32)>,
     /// An AI chat lane's CLI conversation ([`LaneSessionStart`]).
     lane: Option<LaneSessionStart>,
     /// When the process was spawned (real time).
@@ -2051,6 +2060,7 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
         last_snapshot: None,
         rev: 0,
         last_output: None,
+        activity_at: None,
         quiet_sent: false,
         exited: None,
         secret: None,
@@ -2060,6 +2070,7 @@ fn run(core: Arc<RoomCore>, job: StartJob) {
         held_blocks: Vec::new(),
         held_bytes: 0,
         reply_bound: false,
+        tools_unsent: None,
         lane,
         spawned: Instant::now(),
         wrote_input: false,
@@ -3042,7 +3053,11 @@ impl Actor {
         self.saw_output = true;
         let now = self.now();
         self.expire_mask(now);
-        if self.last_output.is_none() || self.quiet_sent {
+        let repeat = self
+            .activity_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= ACTIVITY_REPEAT);
+        if self.quiet_sent || repeat {
+            self.activity_at = Some(now);
             self.core.emit_droppable(AiEvent::RoomActivity {
                 room_id: self.core.room_id.clone(),
                 state: ActivityState::Output,
@@ -3405,6 +3420,12 @@ impl Actor {
         let real = Instant::now();
         let replies = if all { r.poll_now(real) } else { r.poll(real) };
         let turn_ends = r.take_turn_ends();
+        // The activity list: only a lane's (the group shows it), the newest only.
+        if let Some(t) = r.take_tools()
+            && self.lane.is_some()
+        {
+            self.tools_unsent = Some(t);
+        }
         let bound = r.bound();
         // The conversation the lane follows now (a file tied): remembered for its next start.
         let changed = r.take_changed();
@@ -3458,6 +3479,20 @@ impl Actor {
                 generation: self.generation,
                 mark,
             });
+        }
+        // Never waits (display only): a full channel keeps it for the next poll.
+        if let Some((items, earlier)) = self.tools_unsent.take() {
+            let ev = AiEvent::ToolActivity {
+                room_id: self.core.room_id.clone(),
+                generation: self.generation,
+                items,
+                earlier,
+            };
+            if let Err(TrySendError::Full(AiEvent::ToolActivity { items, earlier, .. })) =
+                self.core.events.try_send(ev)
+            {
+                self.tools_unsent = Some((items, earlier));
+            }
         }
     }
 

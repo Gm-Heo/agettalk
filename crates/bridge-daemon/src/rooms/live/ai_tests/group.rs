@@ -2152,6 +2152,7 @@ async fn the_emergency_lock_drops_kept_texts_and_waiting_deliveries() {
     assert!(g.r.ai().group_holds_folder_for_test(&l1));
 }
 
+mod activity;
 mod attach;
 mod confirm;
 mod images;

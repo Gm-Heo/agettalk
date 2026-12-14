@@ -84,6 +84,7 @@ class FakeConnector implements BridgeConnector {
     this.aiGroup = false,
     this.aiOrch = false,
     this.aiSched = false,
+    this.aiActivity = false,
   });
 
   final String bridgeId;
@@ -95,6 +96,9 @@ class FakeConnector implements BridgeConnector {
   /// hello 가 `ai.orch.v1`(작업·위임)·`ai.sched.v1`(스케줄)도 알린다([aiGroup] 일 때만 의미가 있다).
   bool aiOrch;
   bool aiSched;
+
+  /// hello 가 `ai.activity.v1`(lane 의 도구 목록)도 알린다([aiGroup] 일 때만 의미가 있다).
+  bool aiActivity;
 
   /// 값이 있으면 hello 가 `ai.v1` 과 이 epoch 를 알린다. 시험이 바꿀 수 있다(기록 재생성).
   String? historyEpoch;
@@ -117,6 +121,7 @@ class FakeConnector implements BridgeConnector {
           aiGroup: aiGroup,
           aiOrch: aiOrch,
           aiSched: aiSched,
+          aiActivity: aiActivity,
         ),
       );
     opened.add(c);

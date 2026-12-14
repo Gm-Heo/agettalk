@@ -69,6 +69,9 @@ class AiTalkHub {
   bool supportsOrch = false;
   bool supportsSched = false;
 
+  /// 연결된 Bridge 가 `ai.activity.v1`(lane 의 도구 목록)을 알린다.
+  bool supportsActivity = false;
+
   /// 기다리는 `group.create` 의 요청 id 와 방이 생기면 보낼 초대(profileId).
   String? _createCrid;
   List<String> _createInvites = const [];
@@ -120,6 +123,7 @@ class AiTalkHub {
         supportsGroup: supported,
         supportsOrch: supportsOrch,
         supportsSched: supportsSched,
+        supportsActivity: supportsActivity,
         bridgeId: _bridgeId,
       );
     }
@@ -146,6 +150,7 @@ class AiTalkHub {
     required bool supportsGroup,
     bool supportsOrch = false,
     bool supportsSched = false,
+    bool supportsActivity = false,
     String? bridgeId,
   }) {
     _link = link;
@@ -155,6 +160,7 @@ class AiTalkHub {
     supported = supportsGroup;
     this.supportsOrch = supportsGroup && supportsOrch;
     this.supportsSched = supportsGroup && supportsSched;
+    this.supportsActivity = supportsGroup && supportsActivity;
     for (final c in _rooms.values) {
       c.onConnected(
         link: link,
@@ -162,6 +168,7 @@ class AiTalkHub {
         supportsGroup: supportsGroup,
         supportsOrch: supportsOrch,
         supportsSched: supportsSched,
+        supportsActivity: supportsActivity,
         bridgeId: bridgeId,
       );
     }

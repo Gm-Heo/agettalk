@@ -110,6 +110,9 @@ abstract final class MessageTypes {
   /// 에이전트가 올린 이미지의 한 조각(§12.2, 설계 §6.3).
   static const String imageGet = 'image.get';
 
+  /// 이 기기가 lane 의 도구 목록(`participant.activity`)을 받겠다(§12.2, `ai.activity.v1` 일 때만).
+  static const String activityWatch = 'activity.watch';
+
   /// 휴대폰 첨부(docs/design/attachments.md §3.1): 올리기 시작·조각·취소, 썸네일·원본 되읽기.
   static const String attachBegin = 'attach.begin';
   static const String attachPart = 'attach.part';
@@ -123,6 +126,9 @@ abstract final class MessageTypes {
   static const String aiProjectsListResult = 'ai.projects.list.result';
   static const String agentIconResult = 'agent.icon.result';
   static const String imageGetResult = 'image.get.result';
+
+  /// lane 의 진행 중인 도구 목록(§12.3, 비영속, `activity.watch` 한 기기에만).
+  static const String participantActivity = 'participant.activity';
 
   /// 휴대폰 첨부의 답(attachments.md §3.1). 요청 기기에만, 비영속.
   static const String attachReady = 'attach.ready';
@@ -228,6 +234,7 @@ abstract final class MessageTypes {
     aiProjectsList,
     agentIcon,
     imageGet,
+    activityWatch,
     attachBegin,
     attachPart,
     attachCancel,
@@ -303,6 +310,7 @@ abstract final class MessageTypes {
     aiProjectsListResult,
     agentIconResult,
     imageGetResult,
+    participantActivity,
     attachReady,
     attachAck,
     attachDone,

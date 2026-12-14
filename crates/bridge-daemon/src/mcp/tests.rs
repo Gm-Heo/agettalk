@@ -976,6 +976,16 @@ async fn sec_mcp_07_tools_list_follows_flags() {
     for tool in v["result"]["tools"].as_array().unwrap() {
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }
+    // `say_to`'s description names the limit the Bridge enforces.
+    let say = v["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "say_to")
+        .and_then(|t| t["description"].as_str())
+        .unwrap();
+    let limit = crate::rooms::talk::exchange::MAX_EXCHANGES;
+    assert!(say.contains(&format!("At most {limit} per owner message")), "{say}");
 
     // The server switch off: nothing.
     fx.flags.set(feature::MCP_SERVER, false);
@@ -1185,6 +1195,18 @@ async fn initialize_ping_and_notifications_round_trip() {
     assert_eq!(r["capabilities"], json!({"tools":{}}));
     assert_eq!(r["serverInfo"]["name"], "agettalk-bridge");
     assert_eq!(r["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+    let guide = r["instructions"].as_str().expect("the keep-going guidance");
+    assert!(guide.contains("send_message") && guide.contains("say_to"), "{guide}");
+    // Without the post tool there is no guidance naming it.
+    fx.flags.set(feature::MCP_POST, false);
+    let off = rpc(
+        &fx,
+        t.expose(),
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+    )
+    .await;
+    assert!(off["result"].get("instructions").is_none());
+    fx.flags.set(feature::MCP_POST, true);
 
     let v = rpc(
         &fx,

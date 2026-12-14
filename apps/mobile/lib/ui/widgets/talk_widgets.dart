@@ -6,6 +6,7 @@
 /// - lane ID 는 여기 어디에도 보이지 않는다.
 library;
 
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -30,6 +31,12 @@ import 'ui_kit.dart';
 /// 위젯 키 접미사: 줄(에이전트 + 프로젝트). root 줄은 agentId 그대로.
 String talkLaneTag(TalkParticipant a) =>
     a.project == null ? a.agentId : '${a.agentId}#${a.project}';
+
+/// 순서 대기 한 줄("Codex 작업이 끝나면 Claude Code에게 전달해요").
+String talkWaitingLine(AiTalkController talk, TalkParticipant a) {
+  final ahead = talk.waitingForName(a.agentId, project: a.project);
+  return talkWaitingLabel(ahead == null ? null : displayRemoteName(ahead), talkLaneName(a));
+}
 
 /// 사람에게 보일 줄 이름. 채팅방마다 폴더가 하나라 폴더(프로젝트) 이름은 붙이지 않는다.
 String talkLaneName(TalkParticipant a) => displayRemoteName(a.name);
@@ -118,6 +125,349 @@ class TalkParticipantChip extends StatelessWidget {
               ],
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 작업 중인 줄의 천천히 숨 쉬는 점. 애니메이션을 끈 기기에서는 고정된 점.
+class _WorkingDot extends StatefulWidget {
+  const _WorkingDot();
+
+  @override
+  State<_WorkingDot> createState() => _WorkingDotState();
+}
+
+class _WorkingDotState extends State<_WorkingDot> with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.of(context).disableAnimations) {
+      _c
+        ..stop()
+        ..value = 0;
+    } else if (!_c.isAnimating) {
+      _c.repeat(reverse: true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FadeTransition(
+    opacity: Tween<double>(begin: 1, end: 0.3).animate(_c),
+    child: const StatusDot(tone: Tone.accent, size: 10),
+  );
+}
+
+/// 입력창 바로 위의 작업 상태 줄: lane 마다 "Codex 작업 중 · 3분 12초" / "Codex 작업 끝 · 22:14" / "승인
+/// 대기". 긴 작업의 중간 보고 말풍선은 마지막 답과 똑같이 보이므로, 턴이 끝났는지는 이 줄이 알린다(상태는
+/// Bridge 의 `participant.state` 만 따르고, 답이 와도 바뀌지 않는다). 이 연결에서 받지 않은 상태는 보이지
+/// 않는다. "작업 중"이 있는 동안만 1초마다 다시 그린다.
+class TalkStatusStrip extends StatefulWidget {
+  const TalkStatusStrip({
+    super.key,
+    required this.talk,
+    this.approvalLanes = const {},
+    this.approvalAgents = const {},
+  });
+
+  final AiTalkController talk;
+
+  /// 답을 기다리는 CLI 승인 카드가 있는 lane: 무엇을 하든 "승인 대기".
+  final Set<String> approvalLanes;
+
+  /// 답을 기다리는 확인 카드(`request_approval`)를 낸 에이전트. 그 카드는 CLI 를 세우지 않으므로 실행
+  /// 중이면 "작업 중"이 먼저다.
+  final Set<String> approvalAgents;
+
+  @override
+  State<TalkStatusStrip> createState() => _TalkStatusStripState();
+}
+
+class _TalkStatusStripState extends State<TalkStatusStrip> with WidgetsBindingObserver {
+  Timer? _tick;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  /// 키보드가 오르내리면 높이 상한을 다시 잡는다.
+  @override
+  void didChangeMetrics() => setState(() {});
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  /// (글, 색, 채움, 작업 중). 보일 것이 없으면 null(꺼져 있던 lane 은 칩이 보인다).
+  (String, Tone, bool, bool)? _status(TalkParticipant a) {
+    if (widget.approvalLanes.contains(a.laneId)) {
+      return (talkAwaitingApproval, Tone.warn, true, false);
+    }
+    if (a.state == TalkAgentState.running && !a.waiting) {
+      final d = a.elapsed(widget.talk.monotonicNow);
+      final text = d == null ? talkWorking : '$talkWorking · ${talkElapsedLabel(d)}';
+      return (text, Tone.accent, true, true);
+    }
+    if (widget.approvalAgents.contains(a.agentId)) {
+      return (talkAwaitingApproval, Tone.warn, true, false);
+    }
+    if (a.waiting) return (talkAwaitingTurn, Tone.neutral, false, false);
+    final ended = a.endedAt;
+    return switch (a.state) {
+      TalkAgentState.idle => (
+        a.reason == 'no_reply'
+            ? talkNoReplyIdle
+            : ended != null
+            ? '$talkTurnEnded · ${chatClock(ended)}'
+            : talkStoppedIdle,
+        Tone.neutral,
+        false,
+        false,
+      ),
+      TalkAgentState.offline => (talkStoppedOff, Tone.neutral, false, false),
+      TalkAgentState.installed || TalkAgentState.running => null,
+      final s => (
+        '${talkStateLabel(s)}${a.estimated ? ' ($talkEstimatedMark)' : ''}',
+        talkStateTone(s).$1,
+        talkStateTone(s).$2,
+        false,
+      ),
+    };
+  }
+
+  /// 도구 목록을 펼친 줄(lane 태그). 화면 상태일 뿐이다.
+  final Set<String> _open = {};
+
+  Widget _row(TalkParticipant a, (String, Tone, bool, bool) s, AppPalette p, TextStyle? style) {
+    final (text, tone, filled, working) = s;
+    return Row(
+      key: ValueKey('talk-status-${talkLaneTag(a)}'),
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (working) const _WorkingDot() else StatusDot(tone: tone, filled: filled, size: 10),
+        const SizedBox(width: Space.x2),
+        Flexible(
+          child: Text(
+            '${talkLaneName(a)} $text',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: style?.copyWith(
+              color: working
+                  ? p.accent
+                  : tone == Tone.neutral
+                  ? p.textMuted
+                  : p.text,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 도구 목록이 있는 줄: 머리(누르면 펼침·접힘) + 접혔을 때 지금 호출 한 줄 / 펼쳤을 때 목록.
+  Widget _toolBlock(
+    TalkParticipant a,
+    (String, Tone, bool, bool) s,
+    AppPalette p,
+    TextStyle? style,
+  ) {
+    final tag = talkLaneTag(a);
+    final open = _open.contains(tag);
+    final now = widget.talk.monotonicNow;
+    final current = a.currentTool;
+    return Column(
+      key: ValueKey('talk-tools-$tag'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Semantics(
+          button: true,
+          expanded: open,
+          child: InkWell(
+            key: ValueKey('talk-tools-toggle-$tag'),
+            borderRadius: BorderRadius.circular(6),
+            onTap: () => setState(() => open ? _open.remove(tag) : _open.add(tag)),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Align(alignment: Alignment.centerLeft, child: _row(a, s, p, style)),
+                  ),
+                  Icon(
+                    open ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_up,
+                    size: 18,
+                    color: p.textMuted,
+                    semanticLabel: open ? talkToolsCollapse : talkToolsExpand,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (!open && current != null)
+          Padding(
+            padding: const EdgeInsets.only(left: 10 + Space.x2),
+            child: TalkToolLine(
+              key: ValueKey('talk-tool-current-$tag'),
+              item: current,
+              elapsed: a.toolElapsed(current, now),
+              compact: true,
+            ),
+          ),
+        if (open)
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.3),
+            child: ListView(
+              key: ValueKey('talk-tool-list-$tag'),
+              shrinkWrap: true,
+              padding: const EdgeInsets.only(left: 10 + Space.x2, top: 2, bottom: 2),
+              children: [
+                if (a.toolsEarlier > 0)
+                  Text(
+                    talkToolsEarlier(a.toolsEarlier),
+                    style: style?.copyWith(color: p.textDim),
+                  ),
+                for (final i in a.tools)
+                  TalkToolLine(
+                    key: ValueKey('talk-tool-$tag-${i.id}'),
+                    item: i,
+                    elapsed: a.toolElapsed(i, now),
+                  ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final style = Theme.of(context).textTheme.labelMedium;
+    final rows = [
+      for (final a in widget.talk.entries)
+        if (a.hasLane && widget.talk.stateIsFresh(a.agentId))
+          if (_status(a) case final s?) (a, s),
+    ];
+    final ticking = rows.any(
+      (r) => r.$2.$4 || r.$1.tools.any((i) => i.state == TalkToolState.running),
+    );
+    if (ticking) {
+      _tick ??= Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
+    } else {
+      _tick?.cancel();
+      _tick = null;
+    }
+    if (rows.isEmpty) return const SizedBox.shrink();
+    final withTools = [
+      for (final r in rows)
+        if (r.$1.tools.isNotEmpty) r,
+    ];
+    final plain = [
+      for (final r in rows)
+        if (r.$1.tools.isEmpty) r,
+    ];
+    // 줄 전체의 높이 상한(키보드를 뺀 화면 기준): 목록을 여러 개 펼쳐도 넘치지 않고 안에서 스크롤한다.
+    final view = View.of(context);
+    final visible = (view.physicalSize.height - view.viewInsets.bottom) / view.devicePixelRatio;
+    return Container(
+      key: const ValueKey('talk-status'),
+      width: double.infinity,
+      constraints: BoxConstraints(maxHeight: visible * 0.3),
+      padding: const EdgeInsets.fromLTRB(Space.x3, Space.x2, Space.x3, Space.x1),
+      child: SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final (a, s) in withTools) _toolBlock(a, s, p, style),
+            if (plain.isNotEmpty)
+              Wrap(
+                spacing: Space.x3,
+                runSpacing: Space.x1,
+                children: [for (final (a, s) in plain) _row(a, s, p, style)],
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 도구 호출 한 줄: 상태(점 모양 + 글자) · 도구 이름 · 요약 · 걸린 시간. 이름·요약은 원격 텍스트라 한 줄로
+/// 다듬어(숨은 문자·줄바꿈 없음) 데이터로만 그린다. [compact] 는 접힌 줄(상태 글자 없이).
+class TalkToolLine extends StatelessWidget {
+  const TalkToolLine({super.key, required this.item, this.elapsed, this.compact = false});
+
+  final TalkToolItem item;
+  final Duration? elapsed;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final style = Theme.of(context).textTheme.labelSmall;
+    final (label, tone, filled) = switch (item.state) {
+      TalkToolState.running => (talkToolRunning, Tone.accent, true),
+      TalkToolState.failed => (talkToolFailed, Tone.warn, true),
+      TalkToolState.done || TalkToolState.other => (talkToolDone, Tone.neutral, false),
+    };
+    final summary = item.summary;
+    final what = summary == null || summary.isEmpty
+        ? sanitizeSingleLine(item.tool)
+        : '${sanitizeSingleLine(item.tool)} · ${sanitizeSingleLine(summary)}';
+    final d = elapsed;
+    final color = item.state == TalkToolState.running ? p.text : p.textMuted;
+    return Semantics(
+      label: compact ? null : label,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 1),
+        child: Row(
+          children: [
+            StatusDot(tone: tone, filled: filled, size: 6),
+            const SizedBox(width: Space.x2),
+            if (!compact) ...[
+              Text(label, style: style?.copyWith(color: toneColor(p, tone))),
+              const SizedBox(width: Space.x2),
+            ],
+            Expanded(
+              child: Text(
+                what,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: style?.copyWith(color: color),
+              ),
+            ),
+            if (d != null) ...[
+              const SizedBox(width: Space.x2),
+              Text(
+                talkToolDuration(d),
+                style: style?.copyWith(
+                  color: p.textDim,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ],
         ),
       ),
     );
@@ -842,7 +1192,7 @@ class TalkSystemLine extends StatelessWidget {
   const TalkSystemLine({super.key, required this.text, this.action});
   final String text;
 
-  /// 줄 끝의 작은 버튼(예: 순서 대기 "지금 보내기", 시작 확인). 없으면 글만.
+  /// 줄 끝의 작은 버튼(예: 순서 대기 "지금 전달", 시작 확인). 없으면 글만.
   final Widget? action;
 
   @override

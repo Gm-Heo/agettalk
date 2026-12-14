@@ -423,6 +423,38 @@ fn idle_is_output_then_quiet_for_one_and_a_half_seconds() {
 }
 
 #[test]
+fn running_since_is_when_the_work_started() {
+    let t = Instant::now();
+    let mut l = LaneTrack::new(0);
+    l.written(t, 100, None);
+    assert_eq!(l.since_ms, 100);
+    // A second message while it runs does not restart the clock.
+    l.written(t + Duration::from_secs(5), 200, None);
+    assert_eq!(l.since_ms, 100);
+    // Nor does output after `no_reply`.
+    assert_eq!(
+        l.tick(t + Duration::from_secs(5) + NO_REPLY, 300),
+        Tick::NoReply
+    );
+    assert_eq!(l.since_ms, 300);
+    l.output(t + Duration::from_secs(200));
+    assert_eq!(l.since_ms, 100);
+    // Once settled, the next write starts a new one.
+    l.turn_end(t + Duration::from_secs(201), 400);
+    l.turn_end(t + Duration::from_secs(202), 500);
+    assert_eq!((l.activity, l.since_ms), (Activity::Settled, 500));
+    l.written(t + Duration::from_secs(203), 600, None);
+    assert_eq!(l.since_ms, 600);
+    // A write after `no_reply` is new work: the clock starts over.
+    assert_eq!(
+        l.tick(t + Duration::from_secs(203) + NO_REPLY, 700),
+        Tick::NoReply
+    );
+    l.written(t + Duration::from_secs(400), 800, None);
+    assert_eq!((l.activity, l.since_ms), (Activity::Running, 800));
+}
+
+#[test]
 fn no_output_for_two_minutes_after_a_write_is_no_reply() {
     let t = Instant::now();
     let mut l = LaneTrack::new(0);
@@ -704,7 +736,10 @@ fn an_open_card_pauses_the_fallback_no_reply_and_quiet_clocks() {
     }
     l.pause(false);
     // The quiet counts again from the last paused tick (9 min).
-    assert_eq!(l.tick(m(9) + IDLE_QUIET - Duration::from_millis(1), 4), Tick::Nothing);
+    assert_eq!(
+        l.tick(m(9) + IDLE_QUIET - Duration::from_millis(1), 4),
+        Tick::Nothing
+    );
     assert_eq!(l.tick(m(9) + IDLE_QUIET, 5), Tick::Settled);
 }
 
@@ -783,7 +818,10 @@ fn an_inserted_step_goes_right_behind_the_holder() {
     assert!(waits(o.offer_front("f", w("l3", "g1-ask"), t)));
     assert_eq!(o.waiting_for("l3"), Some("l2"));
     let next = o.release("l2", t);
-    assert_eq!((next[0].lane.as_str(), next[0].group_message_id.as_str()), ("l3", "g1-ask"));
+    assert_eq!(
+        (next[0].lane.as_str(), next[0].group_message_id.as_str()),
+        ("l3", "g1-ask")
+    );
     // Gemini's answer back to codex goes before claude's own step too.
     assert!(waits(o.offer_front("f", w("l2", "g1-back"), t)));
     let next = o.release("l3", t);

@@ -38,6 +38,7 @@ String helloFrame({
   bool aiGroup = false,
   bool aiOrch = false,
   bool aiSched = false,
+  bool aiActivity = false,
 }) => serverFrame('hello', {
   'deviceId': deviceId,
   'bridgeId': bridgeId,
@@ -56,6 +57,8 @@ String helloFrame({
     // 작업·위임(§13.1)과 스케줄(§13.6). ai.group.v1 위에서만 의미가 있다.
     if (historyEpoch != null && aiGroup && aiOrch) 'ai.orch.v1',
     if (historyEpoch != null && aiGroup && aiSched) 'ai.sched.v1',
+    // lane 의 도구 목록(§12.2 `activity.watch`). ai.group.v1 위에서만 의미가 있다.
+    if (historyEpoch != null && aiGroup && aiActivity) 'ai.activity.v1',
   ],
 });
 

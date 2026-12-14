@@ -4251,3 +4251,28 @@ async fn a_quiet_lane_posts_a_start_error_but_not_its_banner() {
         assert!(!all.contains("Claude Code v"), "{case}: {all:?}");
     }
 }
+
+/// Output that never pauses (a CLI's spinner) is reported again every `ACTIVITY_REPEAT`: a group
+/// lane's "no output" fallback must not take a working CLI for a silent one.
+#[tokio::test]
+async fn continuous_output_is_reported_again_without_a_quiet() {
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    let mut outputs = 0;
+    for i in 0..25 {
+        l.term.output(format!("tick {i}\r\n").as_bytes());
+        let seen = until(&mut l.rx, |e| {
+            matches!(e, AiEvent::ScreenSnapshot { rows, .. }
+                if rows.iter().any(|r| r.text.contains(&format!("tick {i}"))))
+        })
+        .await;
+        for e in &seen {
+            if let AiEvent::RoomActivity { state, .. } = e {
+                assert_eq!(*state, ActivityState::Output, "no quiet in between");
+                outputs += 1;
+            }
+        }
+        r.clock.advance(Duration::from_secs(1));
+    }
+    assert_eq!(outputs, 3, "at 0 s, 10 s and 20 s");
+}
