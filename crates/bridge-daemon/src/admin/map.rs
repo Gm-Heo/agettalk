@@ -477,6 +477,8 @@ pub(super) fn audit_event(e: AuditEvent) -> bridge_admin::proto::Label<w::AuditE
         AuditEvent::McpStaticTokenChanged => Label::from_stored("mcpStaticTokenChanged"),
         // AI talk group schedules on the PC (P4e).
         AuditEvent::ScheduleChanged => Label::from_stored("scheduleChanged"),
+        // Phone attachments placed in a room folder (design `attachments.md` §5.2).
+        AuditEvent::AttachPlaced => Label::from_stored("attachPlaced"),
     }
 }
 

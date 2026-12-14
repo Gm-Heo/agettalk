@@ -110,12 +110,28 @@ abstract final class MessageTypes {
   /// 에이전트가 올린 이미지의 한 조각(§12.2, 설계 §6.3).
   static const String imageGet = 'image.get';
 
+  /// 휴대폰 첨부(docs/design/attachments.md §3.1): 올리기 시작·조각·취소, 썸네일·원본 되읽기.
+  static const String attachBegin = 'attach.begin';
+  static const String attachPart = 'attach.part';
+  static const String attachCancel = 'attach.cancel';
+  static const String attachThumb = 'attach.thumb';
+  static const String attachGet = 'attach.get';
+
   // 서버 → 클라이언트, AI 단체방 (§12.3).
   static const String participantState = 'participant.state';
   static const String messageRouteError = 'message.route_error';
   static const String aiProjectsListResult = 'ai.projects.list.result';
   static const String agentIconResult = 'agent.icon.result';
   static const String imageGetResult = 'image.get.result';
+
+  /// 휴대폰 첨부의 답(attachments.md §3.1). 요청 기기에만, 비영속.
+  static const String attachReady = 'attach.ready';
+  static const String attachAck = 'attach.ack';
+  static const String attachDone = 'attach.done';
+  static const String attachFailed = 'attach.failed';
+  static const String attachCancelled = 'attach.cancelled';
+  static const String attachThumbResult = 'attach.thumb.result';
+  static const String attachGetResult = 'attach.get.result';
 
   /// 에이전트가 MCP `send_image`로 올린 이미지(§12.3, 영속, 바이트 없음).
   static const String messageImage = 'message.image';
@@ -212,6 +228,11 @@ abstract final class MessageTypes {
     aiProjectsList,
     agentIcon,
     imageGet,
+    attachBegin,
+    attachPart,
+    attachCancel,
+    attachThumb,
+    attachGet,
     taskGet,
     taskCancel,
     taskResumeHeld,
@@ -282,6 +303,13 @@ abstract final class MessageTypes {
     aiProjectsListResult,
     agentIconResult,
     imageGetResult,
+    attachReady,
+    attachAck,
+    attachDone,
+    attachFailed,
+    attachCancelled,
+    attachThumbResult,
+    attachGetResult,
     messageImage,
     relayStep,
     talkExchange,

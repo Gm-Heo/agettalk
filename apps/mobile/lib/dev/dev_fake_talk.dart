@@ -21,6 +21,9 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart' show sha256;
 
 import '../protocol/ai_talk_routing.dart';
 import '../protocol/approve_v1.dart';
@@ -30,6 +33,7 @@ import 'dev_fake_ai.dart';
 import 'server_frames.dart' show challengePayload;
 
 part 'dev_fake_talk_orch.dart';
+part 'dev_fake_talk_attach.dart';
 
 const String devTalkGroupId = 'room-dev-talk';
 const String devTalkProfileHandle = 'helper';
@@ -101,6 +105,9 @@ class DevTalkGroup {
 
   /// 작업·스케줄 시나리오(dev_fake_talk_orch.dart).
   final DevOrchState orch = DevOrchState();
+
+  /// 휴대폰 첨부(dev_fake_talk_attach.dart).
+  final DevAttachState attach = DevAttachState();
 }
 
 final Expando<DevTalkGroup> _groups = Expando('dev-talk-group');
@@ -406,6 +413,16 @@ class DevFakeTalk {
         _page(p, crid);
       case 'agent.icon' when forGroup:
         _error('agent.icon_unknown', crid);
+      case 'attach.begin' when forGroup:
+        _attachBegin(p, crid);
+      case 'attach.part' when forGroup:
+        _attachPart(p, crid);
+      case 'attach.cancel' when forGroup:
+        _attachCancel(p, crid);
+      case 'attach.thumb' when forGroup:
+        _attachThumb(p, crid);
+      case 'attach.get' when forGroup:
+        _attachGet(p, crid);
       case 'image.get' when forGroup:
         _imageGet(p, crid);
       case 'task.get' ||
@@ -441,6 +458,9 @@ class DevFakeTalk {
       return;
     }
     final text = p['text']! as String;
+    // 휴대폰 첨부: 모두 다 올린 것이어야 한다(아니면 오류를 보내고 끝).
+    final attachments = _attachForSend(p['attachments'], crid);
+    if (attachments == null) return;
     final participants = [
       for (final a in _g.agents.values)
         TalkRouteParticipant(
@@ -454,7 +474,8 @@ class DevFakeTalk {
     final TalkParsedMessage parsed;
     final TalkRouting routing;
     try {
-      parsed = parseTalkRouting(text);
+      // 글 없이 첨부만 보내면 켜진 에이전트 모두(daemon 과 같음, 무지목).
+      parsed = parseTalkRouting(text.trim().isEmpty && attachments.isNotEmpty ? '(첨부)' : text);
       routing = resolveTalkRouting(parsed.tokens, participants, projects);
     } on TalkRouteError catch (e) {
       // daemon `rooms/talk/mod.rs` `route_kind` 와 같은 대응. 토큰이 없는 오류는 `token:""`,
@@ -506,6 +527,7 @@ class DevFakeTalk {
         'tokens': [for (final t in parsed.tokens) t.display],
         if (relay) 'relay': true,
       },
+      if (attachments.isNotEmpty) 'attachments': attachments,
     });
     _g.messages++;
     void delivery(DevTalkAgent a, String state) => _persist('message.delivery', {

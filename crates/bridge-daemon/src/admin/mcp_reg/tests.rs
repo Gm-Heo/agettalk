@@ -553,6 +553,31 @@ async fn sec_reg_01_the_real_build_never_writes() {
     assert!(rig.store.state.lock().unwrap().features.is_none());
 }
 
+/// The phone attachment switch (design `attachments.md` §12 item 1): on with no stored row, off
+/// and on again with no confirm word, stored inverted; turning it on is refused in the lock.
+#[tokio::test]
+async fn the_phone_attach_switch_needs_no_word() {
+    let rig = Rig::new();
+    rig.store.state.lock().unwrap().features = None;
+    let set = |on: bool, rev: u64| {
+        Command::McpFeatureSet(McpFeatureSet {
+            feature: McpFeature::PhoneAttach,
+            on,
+            expected_revision: SafeU64::new(rev).unwrap(),
+            confirm: None,
+        })
+    };
+    let r = rig.run(set(false, 0)).await;
+    assert!(matches!(done_of(r), ConfigDone::McpFeatureSaved(_)));
+    let stored = rig.store.state.lock().unwrap().features.clone().unwrap();
+    assert!(stored.is_on(bridge_storage::orchestration::PHONE_ATTACH_OFF));
+    let r = rig.run(set(true, 1)).await;
+    assert!(matches!(done_of(r), ConfigDone::McpFeatureSaved(_)));
+    let stored = rig.store.state.lock().unwrap().features.clone().unwrap();
+    assert!(stored.owner_toggles.is_empty());
+    assert_eq!(stored.revision, 2);
+}
+
 #[tokio::test]
 async fn the_owner_toggle_off_is_the_guide() {
     let rig = Rig::new();
@@ -1456,7 +1481,11 @@ async fn the_status_shows_each_connection() {
         other => panic!("{other:?}"),
     };
     let s = status(rig.run(Command::McpStatus(Empty {})).await);
-    assert_eq!(s.features.as_slice().len(), 10);
+    assert_eq!(s.features.as_slice().len(), 11);
+    // The phone attachment switch is on by default (design `attachments.md` §12 item 1).
+    let attach = s.features.as_slice()[10];
+    assert_eq!(attach.feature, McpFeature::PhoneAttach);
+    assert!(attach.built && attach.owner_on && attach.effective);
     assert_eq!((s.port, s.port_saved), (47123, false));
     let a = &s.agents.as_slice()[0];
     assert_eq!(

@@ -127,8 +127,31 @@ abstract final class ErrorCodes {
     'confirm.unknown',
   };
 
+  /// 휴대폰 첨부 오류 (docs/design/attachments.md §3.4). `emergency.locked`·`history.unavailable`·
+  /// `perm.denied`·`rate.limited`·`proto.invalid` 는 위에 있다.
+  static const Set<String> attach = {
+    'attach.disabled',
+    'attach.denied',
+    'attach.type',
+    'attach.too_large',
+    'attach.dimensions',
+    'attach.hash',
+    'attach.offset',
+    'attach.unknown',
+    'attach.not_ready',
+    'attach.too_many',
+    'attach.quota',
+    'attach.disk',
+    'attach.busy',
+    'attach.folder',
+    'attach.write',
+    'attach.with_secret',
+    'attach.with_command',
+    'attach.changed',
+  };
+
   /// `error` payload 로 받을 수 있는 모든 코드.
-  static const Set<String> known = {...all, ...rooms, ...ai, ...aiGroup, ...orch};
+  static const Set<String> known = {...all, ...rooms, ...ai, ...aiGroup, ...orch, ...attach};
 }
 
 /// 오류 코드의 형식: 점으로 나뉜 소문자 낱말 둘 이상(`perm.denied`, `db.tls_required`) 또는 낱말
@@ -156,6 +179,7 @@ class ErrorPayload {
     required this.message,
     this.holder,
     this.detail,
+    this.received,
   });
 
   final String code;
@@ -170,12 +194,20 @@ class ErrorPayload {
   /// DB 오류에만: 서버 오류 번호의 거친 코드([dbErrorDetailPattern], §10.6 L10).
   final String? detail;
 
+  /// `attach.offset` 에만(attachments.md §3.1 `attach.offset{received}`): Bridge 가 지금까지 받은
+  /// 바이트 수. 휴대폰은 이 값을 믿지 않고 같은 `clientUploadId` 의 `attach.begin` 으로 다시 묻는다.
+  final int? received;
+
+  /// `received` 의 상한(첨부 하나의 가장 큰 한도보다 넉넉히).
+  static const int maxReceived = 1 << 30;
+
   static ErrorPayload fromPayload(Map<String, Object?> payload) {
     final r = StrictJsonReader(payload, 'error', {
       'code',
       'message',
       'holder',
       'detail',
+      'received',
     });
     // 모르는(새 daemon) 코드도 형식이 맞으면 받는다: 비영속 답 하나로 연결을 닫지 않는다. 코드는
     // 알려진 값과 정확히 같을 때만 분기에 쓰이므로 모르는 코드는 일반 오류로 끝난다([isKnown]).
@@ -189,11 +221,16 @@ class ErrorPayload {
         (!code.startsWith('db.') || !dbErrorDetailPattern.hasMatch(detail))) {
       throw const ProtocolException.invalid('error.detail');
     }
+    final received = r.optionalInteger('received', max: maxReceived);
+    if (received != null && code != 'attach.offset') {
+      throw const ProtocolException.invalid('error.received: only for attach.offset');
+    }
     return ErrorPayload(
       code: code,
       message: r.string('message', maxBytes: 4096, allowEmpty: true),
       holder: holder,
       detail: detail,
+      received: received,
     );
   }
 

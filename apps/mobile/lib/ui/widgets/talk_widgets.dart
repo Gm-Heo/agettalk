@@ -23,6 +23,7 @@ import 'chat_meta.dart';
 import 'delivery_chip.dart';
 import 'reply_markdown.dart';
 import 'safe_cli_text.dart';
+import 'talk_attach.dart';
 import 'talk_image.dart';
 import 'ui_kit.dart';
 
@@ -472,8 +473,12 @@ class TalkUserBubble extends StatelessWidget {
     this.onRetry,
     this.retryEnabled = false,
     this.canRetryAgent,
+    this.talk,
   });
   final TalkMessage item;
+
+  /// 첨부 썸네일·원본을 받을 컨트롤러. 없으면 첨부를 그리지 않는다.
+  final AiTalkController? talk;
 
   /// agentId → 표시 이름(대상 줄).
   final String Function(String agentId)? nameOf;
@@ -532,6 +537,9 @@ class TalkUserBubble extends StatelessWidget {
     final p = AppPalette.of(context);
     final theme = Theme.of(context);
     final text = item.secret ? '비밀 입력 (값은 표시하지 않음)' : (item.text ?? '(지움)');
+    // 글 없이 첨부만 보낸 메시지는 글 말풍선을 그리지 않는다.
+    final showText =
+        !(item.attachments.isNotEmpty && talk != null && !item.secret && (item.text ?? '').isEmpty);
     final targets = item.targets;
     final at = item.at;
     return Align(
@@ -543,6 +551,17 @@ class TalkUserBubble extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
+              // 첨부(사진 격자·영상 포스터·파일 칩)가 글 위에(attachments.md §6.2).
+              if (item.attachments.isNotEmpty && talk != null)
+                Padding(
+                  padding: EdgeInsets.only(bottom: showText ? Space.x1 : 0),
+                  child: TalkAttachmentGrid(
+                    key: ValueKey('talk-attach-${item.clientRequestId}'),
+                    items: item.attachments,
+                    talk: talk!,
+                  ),
+                ),
+              if (showText)
               CopyableBubble(
                 key: ValueKey('talk-user-bubble-${item.clientRequestId}'),
                 copyText: item.secret ? null : item.text,

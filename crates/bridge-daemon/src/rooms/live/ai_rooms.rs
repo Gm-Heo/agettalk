@@ -1220,7 +1220,9 @@ impl AiLive {
         // The AI talk group's room: only `message.send` (routed by the server, PROTOCOL §12).
         if self.is_group_room(live, &room) {
             return match cmd {
-                ClientCommand::MessageSend(m) => self.group_message_send(live, rec, &room, m, crid),
+                ClientCommand::MessageSend(m) => {
+                    self.group_message_send(live, rec, &room, m, crid, None)
+                }
                 ClientCommand::MessageKey(k) => {
                     if !self.group_allows(live, &room, device, RoomPermission::Exec) {
                         return error(RoomError::PermDenied.code(), c);
@@ -1229,6 +1231,13 @@ impl AiLive {
                 }
                 _ => error(RoomError::Invalid.code(), c),
             };
+        }
+        // Attachments go to an AI chat room only (a lane id, an old 1:1 room: design
+        // `attachments.md` §0).
+        if let ClientCommand::MessageSend(m) = &cmd
+            && m.attachments.is_some()
+        {
+            return error("attach.denied", c);
         }
         // `agentId`/`project` name a group agent: only with the group's id.
         if let ClientCommand::MessageKey(k) = &cmd

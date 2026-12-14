@@ -5,8 +5,8 @@
 use std::collections::HashSet;
 
 use bridge_storage::history::{
-    History, HistoryCheckpoint, HistoryError, HistoryEvent, ImagePart, NewEvent, NewImage, Page,
-    RangeFrame,
+    AttachmentRecord, History, HistoryCheckpoint, HistoryError, HistoryEvent, ImagePart,
+    NewAttachment, NewEvent, NewImage, Page, RangeFrame,
 };
 
 use super::BoxFut;
@@ -87,6 +87,34 @@ pub(crate) trait EventLog: Send + Sync {
         _image_id: String,
         _part: u32,
     ) -> BoxFut<Result<Option<ImagePart>, HistoryError>> {
+        Box::pin(async { Err(stopped()) })
+    }
+    /// Index an attachment the Bridge placed in a room folder ([`History::put_attachment`]):
+    /// sealed, before the `message.user` naming it. Default: unavailable (fail closed).
+    fn put_attachment(&self, _a: NewAttachment) -> BoxFut<Result<(), HistoryError>> {
+        Box::pin(async { Err(stopped()) })
+    }
+    /// An attachment of `room` ([`History::attachment`]); `None`: not in that room.
+    /// Default: unavailable.
+    fn attachment(
+        &self,
+        _room: String,
+        _id: String,
+    ) -> BoxFut<Result<Option<AttachmentRecord>, HistoryError>> {
+        Box::pin(async { Err(stopped()) })
+    }
+    /// The thumbnail of an attachment of `room` ([`History::attachment_thumb`]). Default:
+    /// unavailable.
+    fn attachment_thumb(
+        &self,
+        _room: String,
+        _id: String,
+    ) -> BoxFut<Result<Option<Vec<u8>>, HistoryError>> {
+        Box::pin(async { Err(stopped()) })
+    }
+    /// Delete an attachment row of `room` whose message was never sent
+    /// ([`History::delete_attachment`]). Default: unavailable.
+    fn delete_attachment(&self, _room: String, _id: String) -> BoxFut<Result<bool, HistoryError>> {
         Box::pin(async { Err(stopped()) })
     }
 }
@@ -204,6 +232,34 @@ impl EventLog for History {
         let h = self.clone();
         Box::pin(async move { h.image_part(&room, &image_id, part).await })
     }
+
+    fn put_attachment(&self, a: NewAttachment) -> BoxFut<Result<(), HistoryError>> {
+        let h = self.clone();
+        Box::pin(async move { h.put_attachment(a).await })
+    }
+
+    fn attachment(
+        &self,
+        room: String,
+        id: String,
+    ) -> BoxFut<Result<Option<AttachmentRecord>, HistoryError>> {
+        let h = self.clone();
+        Box::pin(async move { h.attachment(&room, &id).await })
+    }
+
+    fn attachment_thumb(
+        &self,
+        room: String,
+        id: String,
+    ) -> BoxFut<Result<Option<Vec<u8>>, HistoryError>> {
+        let h = self.clone();
+        Box::pin(async move { h.attachment_thumb(&room, &id).await })
+    }
+
+    fn delete_attachment(&self, room: String, id: String) -> BoxFut<Result<bool, HistoryError>> {
+        let h = self.clone();
+        Box::pin(async move { h.delete_attachment(&room, &id).await })
+    }
 }
 
 /// `history.db` could not be opened: every append fails (the rooms' input locks, fail closed,
@@ -277,7 +333,8 @@ pub(crate) mod mem {
 
     use bridge_storage::history::{
         HistoryCheckpoint, HistoryEpoch, HistoryError, HistoryEvent, IMAGE_PART_BYTES, ImagePart,
-        MAX_FRAME_BYTES, NewEvent, NewImage, Page, RangeFrame, is_persistent_kind,
+        AttachmentRecord, MAX_FRAME_BYTES, NewAttachment, NewEvent, NewImage, Page, RangeFrame,
+        is_persistent_kind,
     };
     use tokio::sync::Notify;
 
@@ -288,6 +345,8 @@ pub(crate) mod mem {
         pub events: Vec<HistoryEvent>,
         /// Stored images by id (`put_image`); a room's clear drops its own.
         pub images: BTreeMap<String, NewImage>,
+        /// Indexed attachments by id (`put_attachment`); a room's clear drops its own.
+        pub attachments: BTreeMap<String, NewAttachment>,
         pub last: u64,
         pub oldest: u64,
         pub floors: BTreeMap<String, u64>,
@@ -592,6 +651,7 @@ pub(crate) mod mem {
                 let mut s = me.state.lock().unwrap();
                 s.events.retain(|e| e.room_id != room);
                 s.images.retain(|_, i| i.room_id != room);
+                s.attachments.retain(|_, a| a.record.room_id != room);
                 let first = s.last + 1;
                 s.floors.insert(room, first);
                 Ok(first)
@@ -615,6 +675,7 @@ pub(crate) mod mem {
                 let mut s = me.state.lock().unwrap();
                 s.events.retain(|e| e.room_id != room);
                 s.images.retain(|_, i| i.room_id != room);
+                s.attachments.retain(|_, a| a.record.room_id != room);
                 let first = s.last + 1;
                 s.floors.insert(room, first);
                 for e in events {
@@ -774,6 +835,70 @@ pub(crate) mod mem {
                     part,
                     data: data.to_vec(),
                 }))
+            })
+        }
+
+        /// As the real one: refused while appends fail or for a taken id, else kept.
+        fn put_attachment(&self, a: NewAttachment) -> BoxFut<Result<(), HistoryError>> {
+            let me = self.clone();
+            Box::pin(async move {
+                if me.fail.load(Ordering::SeqCst) {
+                    return Err(HistoryError::NotSaved("injected".into()));
+                }
+                let mut s = me.state.lock().unwrap();
+                if s.attachments.contains_key(&a.record.attachment_id) {
+                    return Err(HistoryError::Refused("the attachment id is taken"));
+                }
+                let mut a = a;
+                a.record.thumb = a.thumb.is_some();
+                s.attachments.insert(a.record.attachment_id.clone(), a);
+                Ok(())
+            })
+        }
+
+        fn attachment(
+            &self,
+            room: String,
+            id: String,
+        ) -> BoxFut<Result<Option<AttachmentRecord>, HistoryError>> {
+            let me = self.clone();
+            Box::pin(async move {
+                let s = me.state.lock().unwrap();
+                Ok(s.attachments
+                    .get(&id)
+                    .filter(|a| a.record.room_id == room)
+                    .map(|a| a.record.clone()))
+            })
+        }
+
+        fn attachment_thumb(
+            &self,
+            room: String,
+            id: String,
+        ) -> BoxFut<Result<Option<Vec<u8>>, HistoryError>> {
+            let me = self.clone();
+            Box::pin(async move {
+                let s = me.state.lock().unwrap();
+                Ok(s.attachments
+                    .get(&id)
+                    .filter(|a| a.record.room_id == room)
+                    .and_then(|a| a.thumb.clone()))
+            })
+        }
+
+        fn delete_attachment(
+            &self,
+            room: String,
+            id: String,
+        ) -> BoxFut<Result<bool, HistoryError>> {
+            let me = self.clone();
+            Box::pin(async move {
+                let mut s = me.state.lock().unwrap();
+                if s.attachments.get(&id).is_some_and(|a| a.record.room_id == room) {
+                    s.attachments.remove(&id);
+                    return Ok(true);
+                }
+                Ok(false)
             })
         }
     }

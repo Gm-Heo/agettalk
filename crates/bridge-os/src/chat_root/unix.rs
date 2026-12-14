@@ -9,7 +9,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use super::{ForbiddenReason, OwnerFileError, RootError, RootWarning, UserId};
+use super::{ForbiddenReason, OwnerFileError, PlaceError, RootError, RootWarning, UserId};
 use crate::dir::{Error as DirError, Locality};
 use crate::exe_identity::{FileId, HeldDir};
 use crate::ids::current_uid;
@@ -269,6 +269,127 @@ pub(super) fn link_count(f: &std::fs::File) -> io::Result<u64> {
 
 pub(super) fn name_is_not_device(_name: &str) -> bool {
     true
+}
+
+fn dir_file_id(d: &crate::dir::Dir) -> Result<FileId, PlaceError> {
+    let m = d.meta().map_err(|_| PlaceError::Folder)?;
+    Ok(FileId::Unix {
+        dev: m.dev,
+        ino: m.ino,
+    })
+}
+
+/// `openat(O_DIRECTORY | O_NOFOLLOW)` of `sub` below the held room: a link or anything but a
+/// folder is [`PlaceError::Folder`]; missing, `mkdirat(0700)` (the room flushed). Its device and
+/// inode.
+pub(super) fn open_or_make_subdir(room: &HeldDir, sub: &str) -> Result<FileId, PlaceError> {
+    let d = room.unix_dir();
+    let name = OsStr::new(sub);
+    let dir = match d.open_dir(name) {
+        Ok(x) => x,
+        Err(e) if e.is_not_found() => match d.create_dir_flushed(name) {
+            Ok(x) => x,
+            Err(DirError::Exists) => d.open_dir(name).map_err(|_| PlaceError::Folder)?,
+            Err(_) => return Err(PlaceError::Write),
+        },
+        Err(_) => return Err(PlaceError::Folder),
+    };
+    dir_file_id(&dir)
+}
+
+/// `openat(O_CREAT | O_EXCL | O_NOFOLLOW, 0600)` of `name` below `sub` (opened again without
+/// following, and it must be the folder `sub_id`). A taken name is [`PlaceError::Exists`].
+pub(super) fn create_new_file(
+    room: &HeldDir,
+    sub: &str,
+    name: &str,
+    sub_id: FileId,
+) -> Result<NewFile, PlaceError> {
+    let dir = room
+        .unix_dir()
+        .open_dir(OsStr::new(sub))
+        .map_err(|_| PlaceError::Folder)?;
+    if dir_file_id(&dir)? != sub_id {
+        return Err(PlaceError::Folder);
+    }
+    let file = dir.create_file(OsStr::new(name)).map_err(|e| match e {
+        DirError::Exists => PlaceError::Exists,
+        DirError::BadPath => PlaceError::Refused,
+        _ => PlaceError::Write,
+    })?;
+    Ok(NewFile {
+        file,
+        dir,
+        name: name.into(),
+    })
+}
+
+/// A file [`create_new_file`] made, with the sub-folder it was made in (held open).
+pub(super) struct NewFile {
+    pub(super) file: std::fs::File,
+    dir: crate::dir::Dir,
+    name: std::ffi::OsString,
+}
+
+impl NewFile {
+    /// Remove this file from the folder it was made in (wherever that folder is now), only
+    /// while the name there is still this file (device and inode). `false`: it may still be
+    /// there.
+    pub(super) fn discard(self) -> bool {
+        let Ok(id) = handle_id(&self.file) else {
+            return false;
+        };
+        drop(self.file);
+        if let Ok(m) = self.dir.stat_at(&self.name)
+            && m.kind() == Kind::File
+            && (FileId::Unix {
+                dev: m.dev,
+                ino: m.ino,
+            }) == id
+        {
+            return self.dir.remove_file(&self.name).is_ok();
+        }
+        false
+    }
+}
+
+/// Remove the file at `p` when it is a regular file (`lstat`: not a link) and, when given, has
+/// the device and inode `expected`. `Ok(false)`: nothing removed.
+pub(super) fn remove_file_if(p: &Path, expected: Option<FileId>) -> io::Result<bool> {
+    let m = match std::fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !m.file_type().is_file() {
+        return Ok(false);
+    }
+    if expected.is_some_and(|want| {
+        want != FileId::Unix {
+            dev: m.dev(),
+            ino: m.ino(),
+        }
+    }) {
+        return Ok(false);
+    }
+    std::fs::remove_file(p).map(|()| true)
+}
+
+/// `statvfs`: the blocks free to an unprivileged user times the fragment size.
+#[allow(unsafe_code)]
+pub(super) fn free_space(p: &Path) -> io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `c` is NUL-terminated and outlives the call; `st` is writable memory of the size
+    // `statvfs` fills.
+    crate::sys::check(unsafe { libc::statvfs(c.as_ptr(), st.as_mut_ptr()) })?;
+    // SAFETY: `statvfs` succeeded, so it filled the structure.
+    let st = unsafe { st.assume_init() };
+    // The field types differ by OS (u32 on macOS, u64 on Linux).
+    #[allow(clippy::useless_conversion)]
+    Ok(u64::from(st.f_bavail).saturating_mul(u64::from(st.f_frsize)))
 }
 
 fn dir_io(e: DirError) -> RootError {

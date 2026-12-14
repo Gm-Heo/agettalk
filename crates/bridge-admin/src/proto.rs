@@ -3841,6 +3841,9 @@ wire_enum! {
         McpApprovalRequest = "mcp_approval_request",
         StandingApprovals = "standing_approvals",
         CliRegAutoApply = "cli_reg_auto_apply",
+        /// The owner switch "휴대폰 첨부" (phone attachments, design `attachments.md` §12): not a
+        /// build feature; on unless the owner turned it off, no confirm word either way.
+        PhoneAttach = "phone_attach",
     }
 }
 

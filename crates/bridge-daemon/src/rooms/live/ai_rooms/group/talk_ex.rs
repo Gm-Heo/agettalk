@@ -96,6 +96,7 @@ impl GroupSt {
                                     depth,
                                 },
                                 by: Some(t.agent_id.clone()),
+                                attachments: Arc::default(),
                                 ask: Some(AskStep {
                                     from: t.agent_id.clone(),
                                     question: None,
@@ -516,6 +517,7 @@ impl AiLive {
                         depth,
                     },
                     by: Some(caller.agent_id.clone()),
+                    attachments: Arc::default(),
                     ask: Some(AskStep {
                         from: caller.agent_id.clone(),
                         question: Some(text.to_owned()),

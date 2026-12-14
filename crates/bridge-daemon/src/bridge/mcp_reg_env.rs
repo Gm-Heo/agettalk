@@ -93,6 +93,19 @@ pub(crate) struct OpsMcpRegStore {
     pub(super) ops: Weak<Ops>,
 }
 
+/// The "휴대폰 첨부" switch at start (design `attachments.md` §12 item 1): the stored toggles
+/// read as everywhere else ([`bridge_storage::orchestration::phone_attach_on`]); none saved is
+/// on; the store unreadable is off (fail closed).
+pub(crate) fn phone_attach_at_start<E>(
+    read: Result<Option<bridge_storage::orchestration::AiFeatures>, E>,
+) -> bool {
+    match read {
+        Ok(Some(f)) => f.phone_attach_on(),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 /// The MCP port: the saved `mcp_settings.port`, or [`MCP_DEFAULT_PORT`] when none is saved (or
 /// the read failed), as the PC's MCP screen shows it and `mcpApply` writes it into a CLI's
 /// config. The listener still opens only while `mcp_server` is in effect.
@@ -115,6 +128,11 @@ impl OpsMcpRegStore {
         let Some(live) = ops.state.live.get() else {
             return;
         };
+        // The owner's "phone attach" switch (design `attachments.md` §12 item 1): stored as
+        // its "off" entry; at once, with or without the orchestration wiring.
+        if let Some(t) = toggles {
+            live.ai_set_phone_attach(bridge_storage::orchestration::phone_attach_on(t));
+        }
         let Some(wire) = live.orch_wire() else {
             return;
         };
@@ -360,6 +378,36 @@ impl StaticTokenIssuer for RegistryStaticTokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The switch at start: none saved is on, a stored `false` is on (as the admin view reads
+    /// it), a stored `true` is off, and an unreadable store is off.
+    #[test]
+    fn phone_attach_at_start_reads_like_the_admin_view() {
+        use bridge_storage::orchestration::{AiFeatures, PHONE_ATTACH_OFF};
+        let with = |v: Option<bool>| {
+            let mut t = BTreeMap::new();
+            if let Some(v) = v {
+                t.insert(PHONE_ATTACH_OFF.to_owned(), v);
+            }
+            AiFeatures {
+                owner_toggles: t,
+                revision: 1,
+            }
+        };
+        assert!(phone_attach_at_start::<()>(Ok(None)));
+        assert!(phone_attach_at_start::<()>(Ok(Some(with(None)))));
+        assert!(phone_attach_at_start::<()>(Ok(Some(with(Some(false))))));
+        assert!(!phone_attach_at_start::<()>(Ok(Some(with(Some(true))))));
+        assert!(!phone_attach_at_start::<&str>(Err("store unreadable")));
+        // The live apply of a saved change reads the toggles the same way.
+        for v in [None, Some(false), Some(true)] {
+            let f = with(v);
+            assert_eq!(
+                bridge_storage::orchestration::phone_attach_on(&f.owner_toggles),
+                phone_attach_at_start::<()>(Ok(Some(f.clone())))
+            );
+        }
+    }
 
     #[test]
     fn static_token_is_read_only_and_revoked_by_profile() {

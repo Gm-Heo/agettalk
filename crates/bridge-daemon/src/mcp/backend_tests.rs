@@ -648,6 +648,7 @@ async fn get_messages_output_limit() {
             redacted: false,
             to: None,
             image_id: None,
+            ..Default::default()
         });
         m.push(GroupMessage {
             seq: 2,
@@ -657,6 +658,7 @@ async fn get_messages_output_limit() {
             redacted: true,
             to: None,
             image_id: None,
+            ..Default::default()
         });
         for seq in 3..8 {
             m.push(GroupMessage {
@@ -667,6 +669,7 @@ async fn get_messages_output_limit() {
                 redacted: false,
                 to: None,
                 image_id: None,
+                ..Default::default()
             });
         }
     }
@@ -780,6 +783,7 @@ async fn secrets_are_never_posted_or_read_back() {
         redacted: false,
         to: None,
         image_id: None,
+        ..Default::default()
     });
     let o =
         f.b.get_messages(

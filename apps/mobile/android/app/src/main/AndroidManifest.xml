@@ -1,8 +1,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- Needed in release builds too: the app talks directly to the user's bridge. -->
     <uses-permission android:name="android.permission.INTERNET"/>
-    <!-- Pairing QR scan only (QrScanner). Asked at the first scan; pasting the QR text works
-         without it. Not required, so devices without a camera can still install the app. -->
+    <!-- Pairing QR scan (QrScanner), asked at the first scan; pasting the QR text works without
+         it. Not required, so devices without a camera can still install the app. Taking a photo
+         for an AI chat attachment uses the system camera app through image_picker (its
+         FileProvider is merged from the plugin's manifest). No READ_MEDIA_* or
+         READ_EXTERNAL_STORAGE: the library uses the system Photo Picker and files use SAF. -->
     <uses-permission android:name="android.permission.CAMERA"/>
     <uses-feature android:name="android.hardware.camera.any" android:required="false"/>
     <!-- The CAMERA permission implies these two as required unless declared here. -->
@@ -53,6 +56,10 @@
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>
+        </intent>
+        <!-- "사진 찍기" in the AI chat attach sheet opens the system camera app (image_picker). -->
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE"/>
         </intent>
     </queries>
 </manifest>

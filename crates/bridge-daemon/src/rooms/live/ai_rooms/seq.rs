@@ -393,6 +393,7 @@ pub(super) fn group_item(
         persist,
         redacted: false,
         relay: None,
+        image_path: None,
         at: now_text(),
         after: group_user.map_or(After::None, After::GroupUser),
     }
@@ -415,12 +416,18 @@ pub(in crate::rooms::live) struct Item {
     /// (`get_messages`; design `ai-talk-group.md` §6.1, SEC-TALK-16). Stored beside the
     /// payload (`"r"`), never in it, so never sent. `None`: not such an output (nothing stored).
     relay: Option<bool>,
+    /// A `message.image`'s file, relative to the room folder (MCP `send_image`, design
+    /// `attachments.md` §12 item 6): for the agents (`get_messages`), stored beside the payload
+    /// (`"ip"`), never in it, so never sent to a phone.
+    image_path: Option<String>,
     at: String,
     after: After,
 }
 
 /// The stored body's key of [`Item::relay`].
 pub(in crate::rooms::live) const RELAY_KEY: &str = "r";
+/// The stored body's key of [`Item::image_path`].
+pub(in crate::rooms::live) const IMAGE_PATH_KEY: &str = "ip";
 
 impl Item {
     fn body(&self) -> Vec<u8> {
@@ -432,7 +439,16 @@ impl Item {
         if let Some(r) = self.relay {
             b[RELAY_KEY] = json!(r);
         }
+        if let Some(p) = &self.image_path {
+            b[IMAGE_PATH_KEY] = json!(p);
+        }
         serde_json::to_vec(&b).unwrap_or_default()
+    }
+
+    /// See [`Item::image_path`].
+    pub(super) fn with_image_path(mut self, path: Option<String>) -> Item {
+        self.image_path = path;
+        self
     }
 }
 
@@ -854,6 +870,7 @@ impl AiLive {
                     persist: true,
                     redacted: false,
                     relay: None,
+                    image_path: None,
                     at: at.clone(),
                     after: After::None,
                 };
@@ -953,6 +970,7 @@ impl AiLive {
             persist: true,
             redacted: false,
             relay: None,
+            image_path: None,
             at: at.clone(),
             after: After::None,
         };
@@ -1014,6 +1032,7 @@ impl AiLive {
                 state: None,
                 redacted: false,
                 relay: None,
+                image_path: None,
                 at: at.clone(),
                 after: After::None,
             })
@@ -1205,6 +1224,7 @@ impl AiLive {
             persist,
             redacted: false,
             relay: None,
+            image_path: None,
             at: at.clone(),
             after,
         };
@@ -2331,6 +2351,12 @@ impl AiLive {
     /// `historyUnavailable`).
     pub(super) fn seq_state_blocked(&self, room: &str) -> bool {
         self.seq_state().write_blocked.contains(room)
+    }
+
+    /// **Tests only**: the room's history locks, as after a failed write.
+    #[cfg(test)]
+    pub(crate) fn block_history_for_test(&self, room: &str) {
+        self.seq_state().write_blocked.insert(room.to_owned());
     }
 
     /// `history.page` of the AI talk group (PROTOCOL §12.1): the group's own events and its

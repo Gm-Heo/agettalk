@@ -130,7 +130,7 @@ impl Default for ImageLimits {
     }
 }
 
-enum TxError {
+pub(super) enum TxError {
     Refused(&'static str),
     Corrupt(String),
     Db(DbError),
@@ -372,7 +372,7 @@ fn read_part(
 
 impl Db {
     /// One write transaction of the image tables (the task writes' failure rules).
-    fn image_write<T>(
+    pub(super) fn image_write<T>(
         &mut self,
         f: impl FnOnce(&Transaction<'_>, &Sealer) -> Result<T, TxError>,
     ) -> Result<T, HistoryError> {

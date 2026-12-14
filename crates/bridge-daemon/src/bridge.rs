@@ -2724,6 +2724,61 @@ impl crate::rooms::talk::TalkStore for TalkBackend {
             }
         })
     }
+
+    fn attach_staging(&self) -> Option<std::path::PathBuf> {
+        let ops = self.0.upgrade()?;
+        let data = ops.state.config.data_dir.clone()?;
+        crate::rooms::talk::attach_staging_in(&data)
+    }
+
+    fn place_uploads(
+        &self,
+        root: &bridge_storage::ai_group::AiSettings,
+        folder: &bridge_storage::rooms::ChatFolderRecord,
+        files: &[crate::rooms::talk::UploadFile],
+    ) -> Result<Vec<crate::rooms::talk::PlacedUpload>, &'static str> {
+        let ctx = self.root_context().map_err(|_| "attach.folder")?;
+        crate::rooms::talk::chat_folder_place(root, &ctx, folder, files)
+    }
+
+    fn remove_uploads(
+        &self,
+        root: &bridge_storage::ai_group::AiSettings,
+        folder: &bridge_storage::rooms::ChatFolderRecord,
+        placed: &[crate::rooms::talk::PlacedUpload],
+    ) {
+        if let Ok(ctx) = self.root_context() {
+            crate::rooms::talk::chat_folder_unplace(root, &ctx, folder, placed);
+        }
+    }
+
+    fn read_upload(
+        &self,
+        root: &bridge_storage::ai_group::AiSettings,
+        folder: &bridge_storage::rooms::ChatFolderRecord,
+        rel: &str,
+        offset: u64,
+        len: usize,
+        max_total: u64,
+    ) -> Result<(Vec<u8>, u64, bridge_storage::exec_profiles::FileIdRecord), &'static str> {
+        let ctx = self.root_context().map_err(|_| "attach.folder")?;
+        crate::rooms::talk::chat_folder_read_upload(
+            root, &ctx, folder, rel, offset, len, max_total,
+        )
+    }
+
+    fn record_audit(
+        &self,
+        note: bridge_storage::AuditNote,
+    ) -> crate::rooms::live::BoxFut<Result<(), crate::rooms::talk::StoreFail>> {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            let ops = ops.ok_or(crate::rooms::talk::StoreFail::Internal)?;
+            ops.write(ops.store.record_audit(note))
+                .await
+                .map_err(|e| Self::fail(&e))
+        })
+    }
 }
 
 impl TalkBackend {
@@ -3142,6 +3197,11 @@ impl PreparedBridge {
             startup.mcp_port = Some(mcp_reg_env::stored_or_default_port(&handle.ops.store).await);
         }
         live.enable_orchestration(startup).await;
+        // The owner's "phone attach" switch (design `attachments.md` §12 item 1: on unless the
+        // owner turned it off; the store unreadable: off, fail closed).
+        let attach_on =
+            mcp_reg_env::phone_attach_at_start(handle.ops.store.ai_features().await);
+        live.ai_set_phone_attach(attach_on);
         handle.ops.give_default_agents().await;
         // SEC-PROF-11: profiles whose CLI updated itself while the Bridge was off, on their own
         // task (an owner's change waits for nothing here; each goes through `exec_change`).

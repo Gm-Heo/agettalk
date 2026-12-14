@@ -20,7 +20,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use super::{ForbiddenReason, OwnerFileError, RootError, RootWarning, UserId};
+use super::{ForbiddenReason, OwnerFileError, PlaceError, RootError, RootWarning, UserId};
 use crate::exe_identity::windows::{check_not_device_path, file_id};
 use crate::exe_identity::{FileId, HeldDir};
 
@@ -368,6 +368,140 @@ pub(super) fn link_count(f: &File) -> io::Result<u64> {
 
 pub(super) fn name_is_not_device(name: &str) -> bool {
     check_not_device_path(Path::new(name)).is_ok()
+}
+
+fn is_reparse(m: &std::fs::Metadata) -> bool {
+    m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// `room\sub` looked at without following it: a link, junction, reparse point or file is
+/// [`PlaceError::Folder`]; missing, it is made (`CreateDirectory`; the held room can't be renamed
+/// meanwhile). Then its own file ID, opened with `FILE_FLAG_OPEN_REPARSE_POINT`.
+pub(super) fn open_or_make_subdir(room: &HeldDir, sub: &str) -> Result<FileId, PlaceError> {
+    let p = room.canonical_path().join(sub);
+    match std::fs::symlink_metadata(&p) {
+        Ok(m) if is_reparse(&m) || !m.is_dir() => return Err(PlaceError::Folder),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match std::fs::create_dir(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(PlaceError::Write),
+        },
+        Err(_) => return Err(PlaceError::Folder),
+    }
+    folder_id_nofollow(&p).map_err(|_| PlaceError::Folder)
+}
+
+/// A file [`create_new_file`] made, held open (with `DELETE` access, no sharing).
+pub(super) struct NewFile {
+    pub(super) file: File,
+    /// Where it was made (the fall-back removal, only while that name is still this file).
+    path: PathBuf,
+}
+
+impl NewFile {
+    /// Remove exactly this file: delete disposition on the held handle (it goes when the
+    /// handle closes); when that is refused, the path it was made at is removed only while it
+    /// is still this file (its file ID). `false`: it may still be there.
+    #[allow(unsafe_code)]
+    pub(super) fn discard(self) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+        };
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: the handle is open with `DELETE` access for the call; `info` is a valid
+        // `FILE_DISPOSITION_INFO` of the size passed.
+        let set = unsafe {
+            SetFileInformationByHandle(
+                self.file.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const info).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if set != 0 {
+            drop(self.file);
+            return true;
+        }
+        let id = handle_id(&self.file).ok();
+        drop(self.file);
+        match id {
+            Some(id) => remove_file_if(&self.path, Some(id)).unwrap_or(false),
+            None => false,
+        }
+    }
+}
+
+/// `CREATE_NEW` of `room\sub\name` for writing (and `DELETE`, for a roll-back),
+/// `FILE_FLAG_OPEN_REPARSE_POINT`, no sharing. A taken name (a link included) is
+/// [`PlaceError::Exists`]. The sub-folder's ID is checked by the caller after the write (no
+/// handle-relative create in `std`).
+pub(super) fn create_new_file(
+    room: &HeldDir,
+    sub: &str,
+    name: &str,
+    _sub_id: FileId,
+) -> Result<NewFile, PlaceError> {
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::DELETE;
+    let p = room.canonical_path().join(sub).join(name);
+    OpenOptions::new()
+        .write(true)
+        .access_mode(GENERIC_WRITE | DELETE)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&p)
+        .map(|file| NewFile { file, path: p })
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                PlaceError::Exists
+            } else {
+                PlaceError::Write
+            }
+        })
+}
+
+/// Remove the file at `p` when it is a regular file (not a link or reparse point) and, when
+/// given, has the file ID `expected`. `Ok(false)`: nothing removed.
+pub(super) fn remove_file_if(p: &Path, expected: Option<FileId>) -> io::Result<bool> {
+    let m = match std::fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if is_reparse(&m) || !m.is_file() {
+        return Ok(false);
+    }
+    if let Some(want) = expected
+        && dir_id(p)? != want
+    {
+        return Ok(false);
+    }
+    std::fs::remove_file(p).map(|()| true)
+}
+
+/// `GetDiskFreeSpaceExW`: the bytes free to this user on the volume of `p`.
+#[allow(unsafe_code)]
+pub(super) fn free_space(p: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut avail: u64 = 0;
+    // SAFETY: `wide` is NUL-terminated and outlives the call; `avail` is a writable u64; the
+    // other two outputs may be null.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &raw mut avail,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(avail)
 }
 
 /// Memory that Windows allocated with `LocalAlloc`.

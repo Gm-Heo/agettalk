@@ -44,6 +44,8 @@ serde_json.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
 base64.workspace = true
+# Phone attachments: the streaming SHA-256 of an upload (design `attachments.md` §3.1).
+sha2.workspace = true
 time.workspace = true
 
 # `init-key` and `change-passphrase` (Linux): passphrase input without echo, and the account check.

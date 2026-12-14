@@ -178,8 +178,10 @@ async fn a_version_1_file_gets_the_image_tables_and_keeps_its_events() {
     h.close().await.unwrap();
     // As a version 1 build left it.
     d.raw(|c| {
-        c.execute_batch("DROP TABLE image_part; DROP INDEX image_room; DROP TABLE image;")
-            .unwrap();
+        c.execute_batch(
+            "DROP TABLE attachment; DROP TABLE image_part; DROP INDEX image_room; DROP TABLE image;",
+        )
+        .unwrap();
         c.pragma_update(None, "user_version", 1).unwrap();
     });
     let (h, r) = d.open(Some(cp)).await;

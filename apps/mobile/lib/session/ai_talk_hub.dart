@@ -286,6 +286,15 @@ class AiTalkHub {
     final crid = ev.envelope.clientRequestId;
     final rid = p is TalkLaneEvent ? p.groupId : p.roomId;
     var c = _owner(crid) ?? (rid == null ? null : _rooms[rid]);
+    // 첨부 답(`attach.ack`·`done` 등)은 방 id 가 없다: clientRequestId 로 못 찾으면 그 uploadId 를 아는 방.
+    if (c == null && p is TalkAttachEvent) {
+      for (final r in _rooms.values) {
+        if (r.uploads.ownsUpload(p.uploadId)) {
+          c = r;
+          break;
+        }
+      }
+    }
     final made = p is TalkGroupState && crid != null && crid == _createCrid;
     if (c == null && rid != null && (p is TalkGroupState || !_listed)) {
       c = _add(rid);

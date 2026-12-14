@@ -668,6 +668,9 @@ pub enum AuditEvent {
     /// "admin side"). `detail`: `schedule=<id> change=paused|resumed|deleted by=pc`. Never the
     /// instruction.
     ScheduleChanged,
+    /// A phone attachment was written to a chat room's folder (design `attachments.md` §5.2).
+    /// `detail`: `room=<id> kind=<kind> bytes=<N> sha256=<hex>`. Never a name or a path.
+    AttachPlaced,
 }
 
 /// Longest audit `detail` (printable ASCII only, see [`check_audit_detail`]).
@@ -727,7 +730,7 @@ pub fn check_event_detail(event: AuditEvent, detail: Option<&str>) -> bool {
         DeviceCaReplaced, ExecIdentityMismatch, ExecProfileApproved, ExecProfileCreated,
         ExecProfileDisabled, ExecProfileUpdated, HistoryCleared, HistoryOrphanCleared,
         LeaseTakeover, McpFeatureChanged, McpRegistrationChanged, McpSettingsChanged,
-        McpStaticTokenChanged, RetentionPruned, ScheduleChanged, ServerCertRenewed,
+        McpStaticTokenChanged, RetentionPruned, ScheduleChanged, ServerCertRenewed, AttachPlaced,
         ServerKeyCancelled, ServerKeyPrepared, ServerKeyReplaced,
     };
     match event {
@@ -772,7 +775,8 @@ pub fn check_event_detail(event: AuditEvent, detail: Option<&str>) -> bool {
         | CliVerifiedChanged
         | McpRegistrationChanged
         | McpStaticTokenChanged
-        | ScheduleChanged => detail.is_none_or(|d| {
+        | ScheduleChanged
+        | AttachPlaced => detail.is_none_or(|d| {
             !d.is_empty()
                 && d.split(' ').all(|pair| {
                     pair.split_once('=')
@@ -3315,6 +3319,7 @@ mod tests {
                 "mcp_static_token_changed",
             ),
             (AuditEvent::ScheduleChanged, "schedule_changed"),
+            (AuditEvent::AttachPlaced, "attach_placed"),
         ];
         for (event, name) in names {
             assert_eq!(

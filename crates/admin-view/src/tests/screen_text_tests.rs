@@ -134,6 +134,7 @@ fn every_stored_audit_event_has_a_name() {
         "mcpRegistrationChanged",
         "mcpStaticTokenChanged",
         "scheduleChanged",
+        "attachPlaced",
     ];
     let mut names: Vec<_> = stored
         .iter()

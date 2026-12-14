@@ -614,10 +614,18 @@ fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -
             None,
         ));
     };
-    match state
-        .dedupe
-        .check_and_record(&principal.device_id, &crid_val, now)
-    {
+    // An attachment's parts (design `attachments.md` §3.2: up to 1200 a minute) are not
+    // remembered for duplicates: their offset makes a repeat harmless (acknowledged, never
+    // written twice), and they would fill the window every other command needs.
+    let part = matches!(&cmd.command, ClientCommand::Group(f) if f.kind == "attach.part");
+    let seen = if part {
+        DedupeOutcome::Fresh
+    } else {
+        state
+            .dedupe
+            .check_and_record(&principal.device_id, &crid_val, now)
+    };
+    match seen {
         DedupeOutcome::Fresh => {}
         DedupeOutcome::Duplicate => {
             // PROTOCOL §11.1: a repeated `message.send` gets the message it already made.
@@ -726,6 +734,21 @@ fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -
         ClientCommand::RoomList => match state.live.get() {
             Some(live) => Outcome::Reply(live.room_list(&rec, &crid_val)),
             None => Outcome::Reply(event("room.list.result", crid, json!({"rooms": []}))),
+        },
+        // A message with phone attachments (design `attachments.md` §3.1): an AI chat room
+        // only; its files are written before the message is taken (on the stream).
+        ClientCommand::MessageSend(m) if m.attachments.is_some() => match state
+            .live
+            .get()
+            .and_then(|live| live.ai_attach_send(&rec, bytes, m, cmd.room_id.as_deref(), &crid_val))
+        {
+            Some(Ok(stream)) => Outcome::Stream(stream),
+            Some(Err(ev)) => Outcome::Reply(*ev),
+            None => Outcome::Reply(error_event(
+                ErrorCode::ProtoNotImplemented,
+                "not enabled in this build",
+                crid,
+            )),
         },
         // AI rooms (PROTOCOL §11.3): the room ACL and the envelope/payload `roomId` are checked
         // there (`rooms/live/ai_rooms.rs`).

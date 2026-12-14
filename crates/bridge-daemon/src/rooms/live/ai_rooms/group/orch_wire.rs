@@ -1357,16 +1357,50 @@ impl GroupPort for GroupMcpPort {
                         .then(|| p.get("imageId").and_then(Value::as_str))
                         .flatten()
                         .map(str::to_owned);
+                    // Its checked path beside the payload (`seq::IMAGE_PATH_KEY`).
+                    let image_path = (kind == super::images::IMAGE_KIND)
+                        .then(|| body.get(seq::IMAGE_PATH_KEY).and_then(Value::as_str))
+                        .flatten()
+                        .map(str::to_owned);
+                    // The owner's attachments (paths and types; never with a secret message).
+                    let attachments: Vec<crate::mcp::backend::GroupAttachment> = if kind
+                        == "message.user"
+                        && !e.redacted
+                    {
+                        p.get("attachments")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| {
+                                        Some(crate::mcp::backend::GroupAttachment {
+                                            path: x.get("path")?.as_str()?.to_owned(),
+                                            kind: x.get("kind")?.as_str()?.to_owned(),
+                                            mime: x.get("mime")?.as_str()?.to_owned(),
+                                            bytes: x.get("bytes")?.as_u64()?,
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    // A message of attachments only has no text, and nothing was hidden.
+                    let attached_only = !attachments.is_empty();
                     out.push(GroupMessage {
                         seq: e.seq,
                         kind: kind.to_owned(),
                         from,
                         // An image without a caption has no text, and nothing was hidden.
                         redacted: e.redacted
-                            || (text.is_none() && kind != super::images::IMAGE_KIND),
+                            || (text.is_none()
+                                && kind != super::images::IMAGE_KIND
+                                && !attached_only),
                         text: if e.redacted { None } else { text },
                         to,
                         image_id,
+                        image_path: if e.redacted { None } else { image_path },
+                        attachments,
                     });
                 }
                 if more || frame.done || frame.scanned_to <= after {

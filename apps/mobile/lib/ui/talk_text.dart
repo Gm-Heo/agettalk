@@ -11,6 +11,7 @@ library;
 
 import '../protocol/ai_talk.dart';
 import 'ai_text.dart' show aiErrorLabel;
+import 'widgets/attach_strip.dart' show talkAttachErrorLabel;
 import 'widgets/safe_cli_text.dart' show serverToken;
 import 'widgets/ui_kit.dart' show Tone;
 
@@ -211,6 +212,8 @@ String talkErrorLabel(String code) => switch (code) {
   'profile.reapproval_required' => 'PC에서 이 프로필을 다시 승인해야 합니다',
   'participant.disabled' => '이 에이전트는 꺼져 있어 시작할 수 없습니다. PC에서 프로필을 켜세요',
   'store.unavailable' => 'PC의 저장소를 쓸 수 없어 처리하지 못했습니다',
+  'ai.too_large' => '글이 너무 깁니다 (첨부가 있으면 12 KB, 없으면 16 KB까지)',
+  _ when code.startsWith('attach.') => talkAttachErrorLabel(code),
   _ => talkOrchErrorLabel(code) ?? aiErrorLabel(code),
 };
 

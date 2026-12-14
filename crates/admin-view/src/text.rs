@@ -1863,6 +1863,8 @@ pub fn audit_event(e: &Label<AuditEvent>) -> &'static str {
             "mcpStaticTokenChanged" => "MCP 읽기 토큰 발급·폐기",
             // AI talk group schedules on the PC (P4e). The detail never has the instruction.
             "scheduleChanged" => "예약 작업 변경(일시정지·재개·삭제)",
+            // Phone attachments (design `attachments.md` §5.2): ids, kind, size and digest only.
+            "attachPlaced" => "휴대폰 첨부를 방 폴더에 저장",
             _ => "알 수 없는 사건",
         },
     }
@@ -5101,6 +5103,7 @@ pub fn mcp_feature_name(f: McpFeature) -> &'static str {
         McpFeature::McpApprovalRequest => "MCP 승인 요청",
         McpFeature::StandingApprovals => "상시 승인",
         McpFeature::CliRegAutoApply => "CLI 설정 파일 자동 적용",
+        McpFeature::PhoneAttach => "휴대폰 첨부",
     }
 }
 

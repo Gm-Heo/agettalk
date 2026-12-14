@@ -157,22 +157,38 @@ class _TalkImageThumbState extends State<TalkImageThumb> {
   );
 }
 
-/// 전체 화면 보기: 핀치 확대, 아래 캡션, "캡션 복사".
+/// 전체 화면 보기: 핀치 확대, 아래 캡션, "캡션 복사". 에이전트 이미지([image]) 또는 휴대폰 첨부의 원본
+/// (캡션 없음, [width] 는 알면 원본 폭)을 보인다.
 class TalkImageViewer extends StatelessWidget {
-  const TalkImageViewer({super.key, required this.image, required this.bytes, required this.title});
+  const TalkImageViewer({
+    super.key,
+    this.image,
+    required this.bytes,
+    required this.title,
+    this.width,
+    this.notice,
+  });
 
-  final TalkAgentImage image;
+  final TalkAgentImage? image;
   final Uint8List bytes;
   final String title;
+
+  /// 원본 폭(알 때). [image] 가 있으면 그 폭.
+  final int? width;
+
+  /// 그림 아래 작은 안내(예: 원본 대신 썸네일을 크게 보일 때). 고정 문구만.
+  final String? notice;
 
   @override
   Widget build(BuildContext context) {
     final p = AppPalette.of(context);
-    final caption = image.caption;
+    final caption = image?.caption;
     final size = MediaQuery.sizeOf(context);
     final dpr = MediaQuery.devicePixelRatioOf(context);
     // 확대해도 흐리지 않게 화면 폭의 2배까지만 풀어 둔다(원본보다 크게는 풀지 않음).
-    final decodeWidth = math.min(image.width, (size.width * dpr * 2).round());
+    final screen = (size.width * dpr * 2).round();
+    final known = image?.width ?? width;
+    final decodeWidth = known == null ? screen : math.min(known, screen);
     return Scaffold(
       key: const ValueKey('talk-image-viewer'),
       backgroundColor: Colors.black,
@@ -208,7 +224,7 @@ class TalkImageViewer extends StatelessWidget {
                   bytes,
                   cacheWidth: decodeWidth,
                   fit: BoxFit.contain,
-                  semanticLabel: caption ?? '에이전트 이미지',
+                  semanticLabel: caption ?? (image == null ? '첨부 이미지' : '에이전트 이미지'),
                   errorBuilder: (context, error, stack) => Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -221,6 +237,15 @@ class TalkImageViewer extends StatelessWidget {
               ),
             ),
           ),
+          if (notice case final n?)
+            Padding(
+              padding: const EdgeInsets.all(Space.x3),
+              child: Text(
+                n,
+                key: const ValueKey('talk-image-notice'),
+                style: const TextStyle(color: Colors.white70, fontSize: 13),
+              ),
+            ),
           if (caption != null && caption.isNotEmpty)
             SafeArea(
               top: false,

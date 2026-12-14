@@ -182,9 +182,10 @@ const MAX_ROOM_ID: usize = 128;
 const QUEUE: usize = 256;
 /// Rows one [`History::range`] call looks at, matching or not.
 const RANGE_SCAN_ROWS: usize = 4096;
-/// `PRAGMA user_version`. Version 2 adds the image tables (`images.rs`); a version 1 file is
-/// brought up to it when it is opened ([`images::upgrade`]).
-const VERSION: u32 = 2;
+/// `PRAGMA user_version`. Version 2 adds the image tables (`images.rs`), version 3 the attachment
+/// index (`attachments.rs`); an older file is brought up to it when it is opened
+/// ([`images::upgrade`], then [`attachments::upgrade`]).
+const VERSION: u32 = 3;
 /// The schema number in each seal's associated data.
 const SEAL_SCHEMA: u32 = 1;
 const EVENT_TABLE: &str = "history.event";
@@ -916,7 +917,7 @@ fn read_facts(conn: &Connection, sealer: &Sealer) -> Result<Facts, DbError> {
     if version != VERSION {
         return Err(corrupt("the history has no schema"));
     }
-    db::check_objects(conn, &[V1, images::V2])?;
+    db::check_objects(conn, &[V1, images::V2, attachments::V3])?;
 
     let mut q = conn.prepare("SELECT k, v FROM meta")?;
     let meta: Vec<(String, Vec<u8>)> = q
@@ -1007,7 +1008,7 @@ fn create(
         .ok_or(DbError::Exhausted("history sequence overflow"))?;
     to_i64(next)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for (_, sql) in V1.iter().chain(images::V2) {
+    for (_, sql) in V1.iter().chain(images::V2).chain(attachments::V3) {
         tx.execute_batch(sql)?;
     }
     tx.pragma_update(None, "user_version", VERSION)?;
@@ -1197,6 +1198,8 @@ impl Db {
             let opened = connect(&path, &opts.key.cipher, false).and_then(|conn| {
                 // A version 1 file gets the image tables first (one transaction).
                 images::upgrade(&conn)?;
+                // A version 2 file gets the attachment table (one transaction).
+                attachments::upgrade(&conn)?;
                 let facts = read_facts(&conn, &sealer)?;
                 Ok((conn, facts))
             });
@@ -1449,6 +1452,8 @@ impl Db {
                 .map_err(|e| s(e.into()))?;
             // Its images go with its events (SEC-TALK-18).
             images::delete_room_images(&tx, room_id).map_err(s)?;
+            // And its attachment index (the files in the room folder stay).
+            attachments::delete_room_attachments(&tx, room_id).map_err(s)?;
             set_floor(&tx, room_id, floor).map_err(s)?;
             if !rows.is_empty() {
                 let mut insert = tx
@@ -1526,6 +1531,9 @@ impl Db {
         let events = self.trim_events_before(cutoff, max);
         if self.stopped.is_none() {
             let _ = self.trim_images_before(cutoff.unix_timestamp());
+        }
+        if self.stopped.is_none() {
+            let _ = self.trim_attachments_before(cutoff.unix_timestamp());
         }
         events
     }
@@ -2661,3 +2669,13 @@ pub use images::{
 /// Tests of `images`, using the helpers of `tests`.
 #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
 mod image_tests;
+
+/// The index of the phone's attachments (schema version 3, design `attachments.md` §7).
+mod attachments;
+pub use attachments::{
+    ATTACHMENT_KINDS, AttachmentRecord, MAX_ATTACHMENT_THUMB_BYTES, NewAttachment,
+};
+
+/// Tests of `attachments`, using the helpers of `tests`.
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+mod attachment_tests;

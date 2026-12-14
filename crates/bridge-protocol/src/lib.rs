@@ -5,6 +5,7 @@
 //! strict envelope schema (`deny_unknown_fields`) -> known `type` -> strict payload schema ->
 //! field length / charset limits.
 
+pub mod attach;
 pub mod error;
 pub mod limits;
 pub mod messages;
