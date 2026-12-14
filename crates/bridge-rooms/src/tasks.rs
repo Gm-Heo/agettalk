@@ -499,8 +499,8 @@ impl Default for Limits {
             max_depth: 2,
             max_children: 4,
             max_tree: 10,
-            tree_budget_ms: 60 * MINUTE_MS,
-            default_runtime_ms: 30 * MINUTE_MS,
+            tree_budget_ms: 8 * 60 * MINUTE_MS,
+            default_runtime_ms: 4 * 60 * MINUTE_MS,
             max_runtime_ms: 4 * 60 * MINUTE_MS,
             max_delegated_running: 2,
             max_waiting_per_agent: 4,
@@ -2255,15 +2255,15 @@ mod tests {
         assert_eq!(l.max_depth, 2);
         assert_eq!(l.max_children, 4);
         assert_eq!(l.max_tree, 10);
-        assert_eq!(l.tree_budget_ms, 3_600_000);
-        assert_eq!(l.default_runtime_ms, 1_800_000);
+        assert_eq!(l.tree_budget_ms, 28_800_000);
+        assert_eq!(l.default_runtime_ms, 14_400_000);
         assert_eq!(l.max_runtime_ms, 14_400_000);
         assert_eq!(l.max_delegated_running, 2);
         assert_eq!(l.max_waiting_per_agent, 4);
         assert_eq!(l.delegation_calls_per_minute, 6);
         assert_eq!(l.max_instruction_bytes, 16_384);
         assert_eq!(l.max_result_bytes, 32_768);
-        assert_eq!(l.runtime_ms(None, u64::MAX), 1_800_000);
+        assert_eq!(l.runtime_ms(None, u64::MAX), 14_400_000);
         assert_eq!(l.runtime_ms(Some(10 * 3_600_000), u64::MAX), 14_400_000);
         assert_eq!(l.runtime_ms(Some(1_000), u64::MAX), 1_000);
         assert_eq!(l.runtime_ms(None, 60_000), 60_000);
@@ -2358,7 +2358,7 @@ mod tests {
         assert_eq!(check(&c, &req()), Err("delegation.tree"));
 
         let mut c = ctx();
-        c.now_ms = c.tree_started_ms + 3_600_000 - 1;
+        c.now_ms = c.tree_started_ms + 28_800_000 - 1;
         assert_eq!(check(&c, &req()), Ok(()));
         c.now_ms += 1;
         assert_eq!(check(&c, &req()), Err("delegation.budget"));

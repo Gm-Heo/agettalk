@@ -1,8 +1,9 @@
 /// 점 입자(스티플) 언덕·파동 배경 (Mono Dusk). 장식이다. 터치·드래그에 반응한다.
 ///
-/// - 움직임이 허용되면 점들이 물결처럼 천천히 일렁인다(진행파, [GrainField.wave]). 이때 [Ticker] 는
-///   계속 돌지만, 손가락이 닿지 않은 동안에는 약 30fps 로만 다시 칠한다. 화면이 가려지면(다른 화면이
-///   위에 덮임 등) [TickerMode] 로, 앱이 백그라운드면 프레임이 멈춰서 tick 하지 않는다.
+/// - 움직임이 허용되면 점들이 물결처럼 천천히 일렁인다(진행파, [GrainField.wave]). 손가락이 닿지 않은
+///   동안에는 [Timer] 로 초당 20번만 칠하고 그 사이에는 프레임을 만들지 않는다(부하·배터리). [Ticker] 는
+///   손을 댄 때부터 점이 제자리로 돌아올 때까지만 돈다. 화면이 가려지거나(다른 화면이 위에 덮임 등,
+///   [TickerMode]) 앱이 백그라운드면 둘 다 멈춘다.
 /// - 손가락 근처의 점이 부드럽게 밀려났다가 천천히 제자리로 돌아온다(물결 위에 더해진다). 시스템
 ///   움직임이 꺼져 있으면(앱 설정 "움직임" 끔, 또는 고르지 않았을 때 시스템 "동작 줄이기") Ticker 를
 ///   만들지 않고 늘 정적이다([MotionPrefs]; 주인이 켜면 시스템과 관계없이 움직인다):
@@ -14,6 +15,7 @@
 /// - 홈 머리·빈 목록·연결/페어링 안내에만 쓴다. 대화·승인·입력·보안 문구 화면에는 쓰지 않는다.
 library;
 
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' show PointMode;
@@ -206,7 +208,7 @@ class _Repaint extends ChangeNotifier {
   void poke() => notifyListeners();
 }
 
-class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderStateMixin {
+class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final _repaint = _Repaint();
   final _budget = GrainFrameBudget();
   final Map<int, Offset> _pointers = {};
@@ -214,19 +216,24 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
   Ticker? _ticker;
   Duration? _last;
 
-  /// 마지막으로 점을 움직여 칠한 tick 시각(손을 대지 않은 동안 약 30fps 로 줄이는 데 쓴다).
-  Duration? _lastStep;
+  /// 손이 닿지 않은 동안의 물결 걸음([_idleFrame] 마다).
+  Timer? _idle;
+  bool _visible = true;
+  bool _foreground = true;
 
   /// 물결 시각(초). 칠한 걸음의 시간만 더한다: 가려졌다 돌아와도 물결이 튀지 않는다.
   double _waveTime = 0;
   GrainField? _field;
   bool _motion = true;
 
-  /// 손이 닿지 않은 동안 다시 칠하는 최소 간격(약 30fps).
-  static const _idleFrame = Duration(milliseconds: 33);
+  /// 손이 닿지 않은 동안 물결을 다시 칠하는 간격(초당 20번).
+  static const _idleFrame = Duration(milliseconds: 50);
 
   /// 이 배경이 지금 Ticker 를 돌리고 있는가(시험·진단용).
   bool get debugTickerActive => _ticker?.isActive ?? false;
+
+  /// 물결 타이머가 돌고 있는가(시험·진단용).
+  bool get debugIdleActive => _idle?.isActive ?? false;
 
   /// 한 번이라도 Ticker 를 만들었는가(동작 줄이기에서는 만들지 않는다).
   bool get debugTickerCreated => _ticker != null;
@@ -237,11 +244,28 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
   double get debugWaveTime => _waveTime;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _foreground = _inFront(WidgetsBinding.instance.lifecycleState);
+  }
+
+  static bool _inFront(AppLifecycleState? s) =>
+      s == null || s == AppLifecycleState.resumed || s == AppLifecycleState.inactive;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = _inFront(state);
+    _syncIdle();
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final allowed = MotionPrefs.allowed(context);
     if (_motion && !allowed) _freeze();
     _motion = allowed;
+    _visible = TickerMode.valuesOf(context).enabled;
     _syncIdle();
   }
 
@@ -254,13 +278,23 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
     }
   }
 
-  /// 움직임이 허용되고 그릴 것이 있으면 물결을 위해 Ticker 를 계속 돌린다.
+  /// 움직임이 허용되고 그릴 것이 보이면 물결 타이머를 돌린다(Ticker 가 도는 동안에는 Ticker 가 그린다).
   void _syncIdle() {
-    if (_motion && widget.intensity > 0) _kick();
+    final run = _motion && widget.intensity > 0 && _visible && _foreground;
+    if (!run || debugTickerActive) {
+      _idle?.cancel();
+      _idle = null;
+      return;
+    }
+    _idle ??= Timer.periodic(_idleFrame, (_) {
+      _advance(_idleFrame.inMicroseconds / 1e6);
+    });
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _idle?.cancel();
     _ticker?.dispose();
     _repaint.dispose();
     super.dispose();
@@ -278,8 +312,9 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
   void _stop() {
     final t = _ticker;
     if (t != null && t.isActive) t.stop();
+    _idle?.cancel();
+    _idle = null;
     _last = null;
-    _lastStep = null;
     _waveTime = 0;
   }
 
@@ -287,7 +322,8 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
     final t = _ticker ??= createTicker(_onTick);
     if (!t.isActive) {
       _last = null;
-      _lastStep = null;
+      _idle?.cancel();
+      _idle = null;
       t.start();
     }
   }
@@ -316,28 +352,36 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
     if (field == null) return;
     final prev = _last;
     _last = elapsed;
-    // 프레임 예산은 실제 프레임 간격으로 잰다(아래에서 건너뛰는 tick 과 무관).
+    // 프레임 예산은 실제 프레임 간격으로 잰다.
     if (prev != null && _budget.add((elapsed - prev).inMicroseconds / 1000)) {
       // 느리다: 점을 줄인다(같은 시드의 앞부분이라 그림은 거의 같다).
       _field = GrainField(field.size, field.shape, field.seed, _budget.quality);
       // 칠하는 쪽이 새 점들을 보게 다시 만든다(드문 일).
       setState(() {});
     }
-    final lastStep = _lastStep;
-    // 손이 닿지 않은 동안은 물결만 있으니 약 30fps 면 충분하다(배터리).
-    if (_pointers.isEmpty && lastStep != null && elapsed - lastStep < _idleFrame) return;
-    _lastStep = elapsed;
-    final dtRaw = lastStep == null ? 1 / 60 : (elapsed - lastStep).inMicroseconds / 1e6;
+    final dtRaw = prev == null ? 1 / 60 : (elapsed - prev).inMicroseconds / 1e6;
     // 가려졌다 돌아온 긴 간격은 짧게 친다: 밀린 점과 물결이 갑자기 뛰지 않는다.
-    final dt = dtRaw.clamp(0.0, 0.05);
+    final maxD = _advance(dtRaw.clamp(0.0, 0.05));
+    // 다 돌아왔다: 밀린 양은 0 으로 하고, 물결은 타이머로 넘긴다.
+    if (_pointers.isEmpty && maxD < 0.05) {
+      _field!.settle();
+      _ticker!.stop();
+      _last = null;
+      _syncIdle();
+    }
+  }
+
+  /// 물결과 밀림을 [dt] 초만큼 움직여 다시 칠한다. 남은 최대 밀림을 돌려준다.
+  double _advance(double dt) {
+    final field = _field;
+    if (field == null) return 0;
     _waveTime += dt;
     // 켜질 때 진폭을 부드럽게(smoothstep) 0 에서 1 로.
     final a = math.min(1.0, _waveTime / GrainField.waveFadeIn);
-    final maxD = _field!.step(dt, _pointers.values, _flow, time: _waveTime, waveAmp: a * a * (3 - 2 * a));
+    final maxD = field.step(dt, _pointers.values, _flow, time: _waveTime, waveAmp: a * a * (3 - 2 * a));
     _flow = _flow * math.exp(-dt / 0.12);
-    // 다 돌아왔다: 밀린 양은 0 으로(물결은 계속).
-    if (_pointers.isEmpty && maxD > 0 && maxD < 0.05) _field!.settle();
     _repaint.poke();
+    return maxD;
   }
 
   GrainField _ensureField(Size size) {

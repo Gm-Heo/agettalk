@@ -13,8 +13,8 @@
 
 use std::collections::HashMap;
 
-/// `say_to` calls per owner message at most (owner decision 2026-12-11).
-pub(crate) const MAX_EXCHANGES: u8 = 10;
+/// `say_to` calls per owner message at most (owner decision 2026-12-14).
+pub(crate) const MAX_EXCHANGES: u8 = 100;
 /// `send_image` posts per owner message at most, all agents of the room together (design §6.3).
 pub(crate) const MAX_IMAGES_PER_MESSAGE: u8 = 10;
 /// The line a lane with MCP gets while images may still be posted for the message.
@@ -227,11 +227,11 @@ mod tests {
         assert_eq!(
             hint(&others, 7).unwrap(),
             "이 방의 다른 에이전트: Codex(@codex), Gemini(@gemini)\n궁금한 점이 있으면 \
-             agettalk 도구 say_to(@이름, 내용)로 물어볼 수 있습니다 (남은 횟수 7/10)"
+             agettalk 도구 say_to(@이름, 내용)로 물어볼 수 있습니다 (남은 횟수 7/100)"
         );
         // Nothing left, or nobody to ask: no hint.
         assert_eq!(hint(&others, 0), None);
-        assert_eq!(hint(&[], 10), None);
+        assert_eq!(hint(&[], MAX_EXCHANGES), None);
     }
 
     #[test]

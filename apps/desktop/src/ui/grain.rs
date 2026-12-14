@@ -37,8 +37,9 @@ const MAX_ALPHA_DARK: f32 = 0.26;
 const MAX_ALPHA_LIGHT: f32 = 0.20;
 const LAYERS: [(f32, f32); 3] = [(1.0, 0.75), (0.62, 0.65), (0.30, 0.55)];
 
-/// How far apart the idle wave's frames are (about 60 a second): a smooth wave.
-pub const WAVE_FRAME: Duration = Duration::from_millis(16);
+/// How far apart the idle wave's frames are (about 20 a second): each one redraws the whole
+/// window, and the wave is slow enough (some 10 px a second) to stay smooth.
+pub const WAVE_FRAME: Duration = Duration::from_millis(50);
 
 /// Half the side of a square as large as a disc of radius 1 (sqrt(pi) / 2): a dot drawn as a
 /// square is as bright as the round one was.

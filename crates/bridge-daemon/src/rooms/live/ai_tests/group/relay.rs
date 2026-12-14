@@ -550,7 +550,7 @@ async fn say_to_asks_and_the_answer_goes_back() {
     until(|| !t2.written().is_empty()).await;
     assert_eq!(
         say(&g, &l2, &g.a2, "@claude", "what do you think? @codex").await,
-        Ok(9)
+        Ok(99)
     );
     let ask = next(&mut rx, |e| e.kind == "message.agent").await;
     assert_eq!(ask.payload["agentId"], g.a2.as_str());
@@ -559,7 +559,7 @@ async fn say_to_asks_and_the_answer_goes_back() {
     assert_eq!(ask.payload["text"], "what do you think? @codex");
     assert!(ask.sequence.is_some(), "stored");
     let running = next(&mut rx, talk(&gmid, "running")).await;
-    assert_eq!((running.payload["used"].as_u64(), running.payload["max"].as_u64()), (Some(1), Some(10)));
+    assert_eq!((running.payload["used"].as_u64(), running.payload["max"].as_u64()), (Some(1), Some(100)));
     // One open ask per caller.
     assert_eq!(say(&g, &l2, &g.a2, "claude", "again").await, Err("talk.busy"));
     // Claude waits for Codex's turn to end.
@@ -634,10 +634,10 @@ async fn say_to_asks_and_the_answer_goes_back() {
     assert_eq!((m.from.as_str(), m.to.as_deref()), ("codex", Some("claude")));
 }
 
-/// SEC-TALK-17: at most ten asks per owner message (the answers back never count); the next
+/// SEC-TALK-17: at most a hundred asks per owner message (the answers back never count); the next
 /// one is refused and the room is told once (`talk.exchange{capped}`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ten_asks_then_the_cap() {
+async fn a_hundred_asks_then_the_cap() {
     let g = group_rig().await;
     let (_ga, mut rx) = g.r.live.register(A);
     let gid = group(&g).await;
@@ -646,10 +646,10 @@ async fn ten_asks_then_the_cap() {
     let ev = send(&g.r, &gid, "@codex go", "c-1");
     let gmid = ev.payload["messageId"].as_str().unwrap().to_owned();
     until(|| !t2.written().is_empty()).await;
-    for i in 0..10u8 {
+    for i in 0..100u8 {
         assert_eq!(
             say(&g, &l2, &g.a2, "claude", &format!("Q{i}")).await,
-            Ok(9 - i),
+            Ok(99 - i),
             "ask {i}"
         );
         answered(&g, &mut rx, &t2, &format!("CODEX-{i}")).await;
@@ -662,7 +662,7 @@ async fn ten_asks_then_the_cap() {
     }
     assert_eq!(say(&g, &l2, &g.a2, "claude", "one more").await, Err("talk.limit"));
     let capped = next(&mut rx, talk(&gmid, "capped")).await;
-    assert_eq!(capped.payload["used"], 10);
+    assert_eq!(capped.payload["used"], 100);
     assert!(capped.sequence.is_some(), "stored");
     // Once only.
     assert_eq!(say(&g, &l2, &g.a2, "claude", "and more").await, Err("talk.limit"));
@@ -681,7 +681,7 @@ async fn a_new_message_supersedes_the_talk_and_resets_the_count() {
     let ev = send(&g.r, &gid, "@codex first", "c-1");
     let g1 = ev.payload["messageId"].as_str().unwrap().to_owned();
     until(|| !t2.written().is_empty()).await;
-    assert_eq!(say(&g, &l2, &g.a2, "claude", "Q-OLD").await, Ok(9));
+    assert_eq!(say(&g, &l2, &g.a2, "claude", "Q-OLD").await, Ok(99));
     let ev = send(&g.r, &gid, "@codex second", "c-2");
     let g2 = ev.payload["messageId"].as_str().unwrap().to_owned();
     let failed = next(&mut rx, delivery(&g1, &g.a1, "failed")).await;
@@ -695,7 +695,7 @@ async fn a_new_message_supersedes_the_talk_and_resets_the_count() {
     next(&mut rx, delivery(&g2, &g.a2, "sent")).await;
     until(|| t2.written().len() == 2).await;
     // A fresh count for the new message.
-    assert_eq!(say(&g, &l2, &g.a2, "claude", "Q-NEW").await, Ok(9));
+    assert_eq!(say(&g, &l2, &g.a2, "claude", "Q-NEW").await, Ok(99));
     answered(&g, &mut rx, &t2, "CODEX-SECOND").await;
     until(|| !t1.written().is_empty()).await;
     let text = last_text(&t1);
@@ -776,7 +776,7 @@ async fn say_to_refusals_and_the_owners_stop() {
         Err("talk.denied")
     );
     // The owner stops the talk: the waiting ask is cancelled, no more asks.
-    assert_eq!(say(&g, &l2, &g.a2, "claude", "Q").await, Ok(9));
+    assert_eq!(say(&g, &l2, &g.a2, "claude", "Q").await, Ok(99));
     let ev = gcmd(
         &g.r,
         &owner(A),
