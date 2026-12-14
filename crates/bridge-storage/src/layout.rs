@@ -10,10 +10,15 @@ use crate::store::{LOCK_FILE, MARKER_FILE, STAGING_DIR, STORE_DIR};
 /// `mcp-backups`: the copies of CLI config files the Bridge keeps before it writes them
 /// (`bridge-daemon` `admin::mcp_reg::files`). Before it was listed here, a Bridge that had applied
 /// an MCP registration refused to start again (2026-12-10).
-pub(crate) const SUBDIRS: [&str; 3] = [STORE_DIR, STAGING_DIR, MCP_BACKUP_DIR];
+/// `attach-staging`: phone uploads not sent yet. The same omission stopped a Bridge that had
+/// started once with attachments from starting again (2026-12-14).
+pub(crate) const SUBDIRS: [&str; 4] = [STORE_DIR, STAGING_DIR, MCP_BACKUP_DIR, ATTACH_STAGING_DIR];
 
 /// See [`SUBDIRS`]. The daemon writes its backups here.
 pub const MCP_BACKUP_DIR: &str = "mcp-backups";
+
+/// See [`SUBDIRS`]. The daemon keeps unsent phone uploads here.
+pub const ATTACH_STAGING_DIR: &str = "attach-staging";
 
 /// What the checked directory holds, judged by its names only. A name in another letter case is
 /// "something else", so it can never make a directory look emptier.

@@ -346,7 +346,7 @@ fn random_suffix() -> Option<String> {
 /// [`TalkStore::attach_staging`] for the Bridge: `<data dir>/attach-staging`, made with the
 /// data folder's privacy (Unix 0700; Windows inherits the data folder's ACL), emptied.
 pub(crate) fn attach_staging_in(data_dir: &std::path::Path) -> Option<PathBuf> {
-    let dir = data_dir.join("attach-staging");
+    let dir = data_dir.join(bridge_storage::ATTACH_STAGING_DIR);
     match std::fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
             // A restart clears staging (design §1.3): every file in it goes.
