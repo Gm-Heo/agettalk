@@ -1,5 +1,5 @@
-> 상태: **설계안, 미구현** (2026-12-01). 백업 복원 롤백(F1)과 데이터 폴더 권한(F2)의 설계 원문이다. 테스트 결과가 아니며, 구현과 검증이 끝나면 ADR-0004에 반영한다.
-> 진행 기준: 결정 1·2는 권장안을 따른다. 결정 3은 G4 전에 소유자가 정하며, 그때까지 외부 접속은 열지 않는다.
+> Status: **design proposal, not implemented** (2026-12-01). This is the original design text for backup restore rollback (F1) and data directory permissions (F2). It is not a test result; once implementation and verification are finished, it will be reflected in ADR-0004.
+> Progress basis: Decisions 1 and 2 follow the recommended options. Decision 3 is decided by the owner before G4; until then, external access is not opened.
 
 # F1/F2 design: rollback detection and data-directory permissions
 
@@ -9,7 +9,7 @@ This was design only: I edited nothing and ran no builds or tests. I never opene
 
 ## 1. Recommendation
 
-> **대체됨 (2026-12-02):** 이 절의 `--recover`, `REVOKE ALL`, 오래된 사본을 받아들이는 복구 설명은 부록 7-가와 7-나로 대체됐다. 현재 복구는 `agettalk-bridge recover`로 진단만 하고 최신 사본, FORGET, 최신 Bridge 설치 중 하나를 안내한다. 소유자 안내로 옮겨 쓰지 않는다.
+> **Superseded (2026-12-02):** The `--recover`, `REVOKE ALL`, and the recovery explanation that accepts an older copy in this section are superseded by appendices 7-A and 7-B. Recovery now only diagnoses with `agettalk-bridge recover` and guides the user to one of: the newest copy, FORGET, or a fresh install of the newest Bridge. Do not carry it over into owner guidance.
 
 1. **F2: check the directory before opening anything in it.** Create new directories with a protected DACL. On every open, check the volume, every ancestor, the data directory and everything in it. Refuse unsafe directories and never change an existing ACL.
 2. **F1: keep a small record of the last commit in HKCU.** It holds the store ID, generation and root, protected by DPAPI. It is keyed by the directory's canonical path and updated **after** the DB and the anchor.
@@ -205,7 +205,7 @@ A copied store at a new path has no record there, so it needs review once past g
 
 ## 7. Review, acknowledgement and recovery
 
-> **대체됨 (2026-12-02):** 이 절의 `--recover`, `REVOKE ALL`, 오래된 사본을 받아들이는 복구 설명은 부록 7-가와 7-나로 대체됐다. 현재 복구는 `agettalk-bridge recover`로 진단만 하고 최신 사본, FORGET, 최신 Bridge 설치 중 하나를 안내한다. 소유자 안내로 옮겨 쓰지 않는다.
+> **Superseded (2026-12-02):** The `--recover`, `REVOKE ALL`, and the recovery explanation that accepts an older copy in this section are superseded by appendices 7-A and 7-B. Recovery now only diagnoses with `agettalk-bridge recover` and guides the user to one of: the newest copy, FORGET, or a fresh install of the newest Bridge. Do not carry it over into owner guidance.
 
 - **No network:** `Store::open` returns `ReviewRequired`, so there is no `BridgeHandle`, service listener or pairing. A background start exits with an error telling the owner to run `agettalk-bridge --recover [--data-dir PATH]`.
 - **`--recover` uses only the storage layer:** it doesn't call `Bridge::start`, open sockets or start CLIs. It shows the path, bridge ID, reason, available generations, lock state, and each device's name, ID, revoked state and expiry. Escape control characters in device names. **Clearly state that the restored list may be incomplete and old names can't be trusted as proof of a device's identity.**
@@ -364,34 +364,34 @@ If any answer changes, revisit the design before coding. Decisions 1 and 2 affec
 
 ## 12. Proposed document text
 
-> **대체됨 (2026-12-02):** 이 절의 `--recover`, `REVOKE ALL`, 오래된 사본을 받아들이는 복구 설명은 부록 7-가와 7-나로 대체됐다. 현재 복구는 `agettalk-bridge recover`로 진단만 하고 최신 사본, FORGET, 최신 Bridge 설치 중 하나를 안내한다. 소유자 안내로 옮겨 쓰지 않는다.
+> **Superseded (2026-12-02):** The `--recover`, `REVOKE ALL`, and the recovery explanation that accepts an older copy in this section are superseded by appendices 7-A and 7-B. Recovery now only diagnoses with `agettalk-bridge recover` and guides the user to one of: the newest copy, FORGET, or a fresh install of the newest Bridge. Do not carry it over into owner guidance.
 
 Use this text only after the code and listed tests are done. Until then, mark it as planned. Keep the old warnings in place, and don't list tests as passed until they run.
 
 ### ADR-0004: new section; replace the old rollback row and ACL limit
 
-> ## 디렉터리 밖의 롤백 기록
+> ## Rollback record outside the directory
 >
-> `bridge.db`와 `anchor`를 함께 예전 사본으로 바꾸는 것을 찾기 위해 마지막 커밋을 HKCU에도 기록한다. 기록은 데이터 디렉터리의 정규 경로(볼륨 GUID 기준)마다 따로 두며, store id·경로 id·상태·순번·generation·root를 DPAPI CurrentUser로 보호한다. `db.key`의 키는 쓰지 않는다. 그 키로도 복원된 store의 기록을 인증할 수 있지만, 디렉터리가 없어지면 기록을 읽을 수 없고 재생 공격도 막지 못하기 때문이다. DPAPI는 같은 사용자로 실행되는 악성 코드를 막지 못한다.
+> To catch replacing both `bridge.db` and `anchor` with an older copy together, the last commit is also recorded in HKCU. The record is kept separately for each canonical path of the data directory (based on the volume GUID), and protects the store id, path id, state, sequence number, generation and root with DPAPI CurrentUser. The `db.key` key is not used. That key could authenticate a restored store's record, but if the directory is missing the record cannot be read, and it does not prevent replay attacks. DPAPI does not stop malware running as the same user.
 >
-> 쓰기 순서는 **DB → anchor → HKCU 기록(쓰기 후 flush) → 성공 보고**다. 다음 커밋 전에 anchor와 기록을 모두 최신으로 맞춘다. DB가 기록보다 정확히 한 세대 앞서고 `prev_root`가 이어질 때만 정상적인 중단으로 보고 복구한다. 기록은 두 슬롯에 번갈아 쓴다. 손상된 슬롯은 더 최신이었을 수 있다고 본다. 마이그레이션도 단계마다 같은 규칙을 따른다.
+> The write order is **DB → anchor → HKCU record (flush after write) → report success**. Before the next commit, bring both the anchor and the record up to date. A mismatch is treated as a normal interruption and recovered only when the DB is exactly one generation ahead and `prev_root` continues. The record alternates writes between two slots. A damaged slot is treated as possibly having been newer. Migrations follow the same rule at each step.
 >
-> 그 밖의 불일치가 있거나 generation이 1보다 큰데 읽을 수 있는 기록이 없으면 `ReviewRequired`로 거부한다. **서비스와 페어링 listener를 모두 열지 않는다.** generation 1에 읽을 수 있는 기록이 없으면 기록을 새로 만든다. 이때는 등록된 기기가 없으며, 기록과 store를 모두 지울 수 있는 사람은 어차피 첫 실행을 만들 수 있기 때문이다. 빈 디렉터리에 기록이 남아 있으면 첫 실행으로 보지 않는다. 안전하지 않은 권한, 접근 오류, 더 최신 형식의 기록은 검토로 넘기지 않고 시작을 거부한다. DB와 `anchor`의 불일치 등 기존 store 검사의 실패도 우회하지 않는다.
+> Any other mismatch, or a generation greater than 1 with no readable record, is rejected as `ReviewRequired`. **Neither the service nor the pairing listener is opened.** If generation 1 has no readable record, a record is created. At that point no device is registered, and anyone able to delete both the record and the store could create a first run anyway. An empty directory that still has a record is not treated as a first run. Unsafe permissions, access errors, and a record with a newer format are not sent to review; startup is refused. Failures of existing store checks, such as a DB/`anchor` mismatch, are not bypassed either.
 >
-> 소유자가 로컬 `--recover`에서 확인 문구를 입력하면 먼저 `ReviewPending`을 저장한다. 그다음 **복원된 DB의 모든 기기를 폐기하고 긴급 차단을 켜는 변경을 한 번에 커밋한다.** anchor까지 갱신한 뒤에만 정상 기록으로 바꾼다. 중간에 멈추면 다시 검토해야 한다. 확인만으로 차단이 풀리거나 Bridge가 시작되지는 않는다. 백업 이후 페어링한 기기는 DB에 없으므로 계속 거부된다. 폐기 기록은 DB에서 삭제하지 않는다. HKCU에는 폐기 목록을 두지 않으므로 따로 정할 보관 기간도 없다.
+> If the owner enters the confirmation phrase in the local `--recover`, `ReviewPending` is saved first. Then **a change that revokes all devices in the restored DB and turns on the emergency lock is committed at once.** Only after the anchor is also updated is it switched to a normal record. If it stops midway, review is required again. Confirmation alone does not lift the block or start the Bridge. Devices paired after the backup are not in the DB, so they remain refused. Revocation records are not deleted from the DB. Since no revocation list is kept in HKCU, there is no retention period to set separately.
 >
-> **한계:** HKCU까지 같은 시점으로 돌아간 디스크 이미지·VM 스냅샷·오프라인 프로필 복원은 탐지하지 못한다. 메모리를 포함한 VM 스냅샷은 시작 검사를 거치지 않을 수 있다. System Restore에서의 동작은 시험 결과가 나오기 전까지 탐지한다고 주장하지 않는다. 같은 사용자로 실행되는 악성 코드와 관리자는 범위 밖이다. 로밍·필수·임시 프로필은 지원하지 않는다. 성공을 보고하기 전의 변경은 저장되지 않았을 수 있다. flush를 지키지 않는 저장 장치도 보장하지 않는다. 이런 전체 상태의 롤백을 탐지하려면 함께 되돌아가지 않는 신뢰할 수 있는 하드웨어나 외부 기록이 필요하다. vTPM은 VM과 함께 되돌아갈 수 있다.
+> **Limits:** Disk images, VM snapshots, and offline profile restores in which HKCU was rolled back to the same point cannot be detected. A VM snapshot that includes memory may skip the startup check. Until test results exist, System Restore behavior is not claimed as detected. Same-user malware and administrators are out of scope. Roaming, mandatory, and temporary profiles are not supported. Changes made before success was reported may not have been saved. Storage devices that do not honor flushes are not guaranteed either. Detecting rollback of this whole state requires trusted hardware or an outside record that does not roll back together. A vTPM can roll back together with its VM.
 >
-> 업데이트 기능을 배포하기 전에 이 기록에 업데이트 롤백 방지 값도 추가해야 한다. 인증서 갱신을 도입하기 전에는 갱신을 반복해도 넘을 수 없는 최대 기간을 정해야 한다. 빈번한 메시지 저장에는 이 커밋 경로를 쓰지 않는다.
+> Before the update feature ships, update rollback-prevention values must also be added to this record. Before certificate renewal is introduced, a maximum period that cannot be extended by repeated renewal must be set. Frequent message storage does not use this commit path.
 >
-> ## 데이터 디렉터리 권한
+> ## Data directory permissions
 >
-> 새 디렉터리는 현재 사용자, SYSTEM, Administrators만 접근할 수 있는 보호된 DACL로 **생성과 동시에** 만든다. 열 때마다 로컬 고정 NTFS 볼륨인지와 ACL 지원 여부를 확인하고, 볼륨 루트부터 모든 상위 폴더를 차례로 검사한다. `subst`, 네트워크 경로, reparse point는 거부한다. 다른 계정이 상위 폴더의 이름·권한·항목을 위험하게 바꿀 수 있어도 거부한다. 데이터 디렉터리 안의 모든 항목은 소유자, DACL, reparse point를 검사하고 파일의 하드 링크 수도 확인한다. 다른 계정에는 **읽기 권한도 허용하지 않는다.** 파일을 공유 없이 열어 anchor 갱신을 막을 수 있기 때문이다. 기본 위치와 `--data-dir`에 같은 규칙을 적용하며, HKCU 기록 키의 쓰기 권한도 확인한다.
+> A new directory is created **at the same time as** a protected DACL that allows only the current user, SYSTEM, and Administrators. Each time it is opened, the code checks that the volume is a local fixed NTFS volume and whether ACLs are supported, and checks every parent folder in order from the volume root. `subst`, network paths, and reparse points are refused. Even if another account could dangerously change a parent folder's name, permissions, or entries, it is refused. Every entry inside the data directory has its owner, DACL, and reparse point checked, and the file's hard-link count is also checked. **No read permission is given to other accounts**, because a file could be opened without sharing to block anchor updates. The same rules apply to the default location and `--data-dir`, and write permission on the HKCU record key is also checked.
 >
-> 안전하지 않은 기존 ACL은 **바꾸지 않고 시작을 거부한다.** 상위 폴더부터 검사하므로 신뢰하지 않는 계정은 검사한 경로를 바꿀 권한이 없다. 단, ACL을 고치기 전에 열린 핸들은 계속 유효할 수 있으므로 수동으로 고친 뒤 Windows를 다시 시작해야 한다. 관리자와 같은 사용자는 막지 못한다. 실행 파일도 다른 사용자가 수정할 수 없는 위치에 두어야 한다.
+> An existing unsafe ACL is **not changed; startup is refused.** Since parents are checked from the top, an untrusted account has no permission to change the path that was checked. However, handles opened before an ACL was fixed may remain valid, so after fixing it manually Windows must be restarted. The same user and administrators cannot be blocked. The executable must also be placed where other users cannot modify it.
 
 Replace these parts of ADR-0004:
-- **Old rollback row:** `bridge.db`와 `anchor`만 함께 복원하면 HKCU 기록과 달라 시작을 거부한다. HKCU도 같은 시점으로 돌아가면 탐지하지 못한다.
+- **Old rollback row:** restoring only `bridge.db` and `anchor` together differs from the HKCU record, so startup is refused. If HKCU is also rolled back to the same point, it is not detected.
 - **"Known limit" test text and the paragraph after it:** refer to the new detection test. Also update the anchor-failure text for both protections and remove the claim that only TPM can stop the F1 attack.
 - **First-run text:** "lock file only" also requires **no HKCU record**. The limit applies only when both are gone, or when the path is new and empty.
 - **Existing stores:** generation 1 gets a record automatically. For later generations, the owner runs `--recover` and pairs all phones again.
@@ -401,36 +401,36 @@ In THREAT_MODEL T29, describe HKCU detection and its full-rollback limit. Update
 
 ### RECOVERY.md: replace the backup/restore and start-over sections
 
-> ## 백업과 복원
+> ## Backup and restore
 >
-> - 백업하기 전에 Bridge를 종료하고 데이터 디렉터리 **전체**를 복사한다. 다른 PC나 다른 경로로 옮기는 용도로는 쓰지 않는다. 레지스트리 기록을 직접 복사하거나 지우거나 되돌리지 않는다.
-> - **복원하기 전에 PC의 네트워크를 끊고 Bridge 자동 실행을 끈다.** Bridge를 종료한 상태에서 같은 시점의 파일 전체를 원래 경로에 복원한다. 파일을 섞지 않는다.
-> - `ReviewRequired`가 표시되면 서비스와 페어링이 모두 꺼진 상태다. **더 최신인 정상 사본이 있으면 먼저 그 사본을 전체 복원한다.** 확인 문구를 입력하기 전이라면 최신 사본을 되돌려 다시 페어링하지 않고 시작할 수 있다.
-> - 최신 사본이 없으면 PC에서 직접 `agettalk-bridge --recover`를 실행한다. 사용자 지정 경로를 쓴다면 같은 `--data-dir`도 지정한다. 목록에는 백업 이후의 기기나 변경이 빠져 있을 수 있다. 화면에 나온 `REVOKE ALL <코드>`를 정확히 입력하면 **모든 기기가 폐기되고 긴급 차단이 켜진다.** 이후에는 예전 상태로 되돌릴 수 없다. 완료 메시지가 나오지 않으면 같은 명령을 다시 실행한다.
-> - 완료되면 Bridge를 시작해 모든 기기가 폐기되고 긴급 차단이 켜졌는지 확인한다. 준비가 되면 `unlock`을 실행하고 필요한 휴대폰만 다시 페어링한다. 원격 기기로는 이 과정을 승인할 수 없다.
-> - **디스크 이미지, VM 스냅샷, System Restore, Windows 프로필 전체를 복원했다면 Bridge가 정상이라고 표시해도 네트워크를 연결하기 전에 `--recover`를 실행하고 `REVOKE ALL`을 입력한다.** 레지스트리까지 함께 되돌아가면 Bridge가 복원을 알아차리지 못할 수 있다. 메모리를 포함한 VM 스냅샷은 실행 중인 Bridge를 그대로 되살릴 수 있다. 복원된 VM은 네트워크를 끊은 채 열고, Bridge부터 종료한 뒤 `--recover`를 실행한다. 끝날 때까지 네트워크를 연결하지 않는다.
-> - 임시 Windows 프로필로 로그인했다면 `--recover`를 실행하지 않는다. 원래 프로필로 로그인해 다시 시도한다. 로밍 프로필과 필수 프로필은 지원하지 않는다.
-> - `does not match its rollback anchor`가 나오면 `--recover`로 건너뛸 수 없다. 같은 시점의 `store` 전체를 복원한다. 손상된 store나 파일이 빠진 store도 마찬가지다.
-> - 롤백 기록을 읽거나 저장할 수 없다면 데이터나 레지스트리를 지우지 말고 HKCU의 권한과 저장 공간 문제를 해결한 뒤 다시 시작한다. 정상적인 중단이었다면 다시 페어링하지 않아도 자동으로 복구된다.
-> - `saved, but ... could not be updated`가 나오면 변경은 DB에 저장됐지만 롤백 보호가 완료되지 않은 것이다. **재시작하기 전에 원인을 해결하고 같은 작업을 다시 시도한다.** 성공 메시지가 나오기 전에는 완료된 것으로 보지 않는다.
+> - Before backing up, stop Bridge and copy the **entire** data directory. Do not use it for moving to another PC or another path. Do not copy, delete, or roll back the registry record directly.
+> - **Before restoring, disconnect the PC from the network and turn off Bridge auto-start.** With Bridge stopped, restore the entire set of files from the same point in time to the original path. Do not mix files.
+> - When `ReviewRequired` is shown, the service and pairing are both off. **If a newer normal copy exists, first restore that copy in full.** If it is before entering the confirmation phrase, you can start with the newest copy restored, without re-pairing.
+> - If there is no newest copy, run `agettalk-bridge --recover` directly on the PC. If you use a custom path, also specify the same `--data-dir`. The list may be missing devices or changes made after the backup. Entering the `REVOKE ALL <코드>` (the code shown on screen) exactly will **revoke all devices and turn on the emergency lock.** After that, the previous state cannot be restored. If no completion message appears, run the same command again.
+> - When it completes, start Bridge and confirm that all devices are revoked and the emergency lock is on. When ready, run `unlock` and re-pair only the phones you need. This step cannot be approved from a remote device.
+> - **If you restored a disk image, VM snapshot, System Restore, or an entire Windows profile, run `--recover` and enter `REVOKE ALL` before connecting to the network, even if Bridge shows as normal.** If the registry was also rolled back together, Bridge may not notice the restore. A VM snapshot that includes memory can bring back a running Bridge as it was. Open the restored VM with the network disconnected, stop Bridge first, then run `--recover`. Do not connect to the network until this is finished.
+> - If you logged in with a temporary Windows profile, do not run `--recover`. Log in with the original profile and try again. Roaming profiles and mandatory profiles are not supported.
+> - If `does not match its rollback anchor` appears, it cannot be skipped with `--recover`. Restore the entire `store` from the same point in time. The same applies to a damaged store or a store with missing files.
+> - If the rollback record cannot be read or written, do not delete data or the registry. Fix the HKCU permission and storage space problem, then restart. If the stop was a normal interruption, recovery happens automatically without re-pairing.
+> - If `saved, but ... could not be updated` appears, the change was saved to the DB, but rollback protection was not completed. **Resolve the cause and retry the same operation before restarting.** Do not treat it as complete until the success message appears.
 >
-> ## 안전하지 않은 데이터 디렉터리
+> ## Unsafe data directory
 >
-> Bridge는 안전하지 않은 폴더 권한을 자동으로 고치지 않는다. 오류에 나온 경로, SID, 이유를 확인한다. 비어 있는 폴더라면 삭제한 뒤 Bridge가 다시 만들게 하거나, 안전한 다른 경로를 쓴다. 상위 폴더가 안전하지 않으면 하위 폴더의 권한만 고쳐서는 안 된다. 기존 데이터가 있으면 먼저 백업하고 모든 항목의 권한과 소유자를 고친다. **다른 사용자가 이미 열어 둔 파일이나 폴더가 있을 수 있으므로 권한을 고친 뒤 Windows를 다시 시작한다.** 그 뒤에도 거부되면 사용하지 않는다. 권한을 고쳐도 이미 일어난 변조나 삭제는 되돌릴 수 없다. FAT/exFAT, 네트워크 드라이브, `subst` 드라이브, 링크나 junction이 포함된 경로는 지원하지 않는다.
+> Bridge does not automatically fix unsafe folder permissions. Check the path, SID, and reason shown in the error. If the folder is empty, delete it and let Bridge create it again, or use a different safe path. If a parent folder is unsafe, do not fix only the child folder's permissions. If existing data is present, back it up first, then fix the permissions and owner of every entry. **Other users may already have files or folders open, so restart Windows after fixing permissions.** If it is still refused after that, do not use it. Fixing permissions does not undo tampering or deletion that has already happened. FAT/exFAT, network drives, `subst` drives, and paths containing links or junctions are not supported.
 >
-> ## 처음부터 다시 시작
+> ## Starting over
 >
-> 1. Bridge를 종료하고 데이터 디렉터리 **전체**를 안전한 곳으로 옮긴다.
-> 2. 같은 경로로 `agettalk-bridge --recover`를 실행한다. 저장된 롤백 기록이 있으면 화면에 나온 `FORGET <코드>`를 입력한다. 파일이나 폴더가 남아 있으면 이 작업은 거부된다. 레지스트리를 직접 수정하지 않는다.
-> 3. Bridge를 정상적으로 시작해 `FIRST RUN`이 표시되는지 확인한다. 새 신원(pin, Device CA)이 만들어지므로 모든 휴대폰을 다시 페어링해야 한다. 긴급 차단, 감사 로그, 업데이트 롤백 방지 상태도 초기화된다.
+> 1. Stop Bridge and move the **entire** data directory to a safe place.
+> 2. Run `agettalk-bridge --recover` at the same path. If a saved rollback record exists, enter the `FORGET <코드>` (the code shown on screen). If files or folders remain, this operation is refused. Do not edit the registry directly.
+> 3. Start Bridge normally and confirm that `FIRST RUN` is shown. A new identity (pin, Device CA) is created, so all phones must be paired again. The emergency lock, audit log, and update rollback-prevention state are also reset.
 >
-> 기본 제거에서는 데이터와 롤백 기록이 유지된다. 데이터까지 모두 지우려면 Bridge를 사용한 Windows 계정에서 삭제해야 한다. 중간에 멈췄다면 위 순서로 정리한다.
+> Default uninstall keeps the data and rollback record. To delete all data as well, it must be deleted from the Windows account that used Bridge. If the process was interrupted, clean up in the order above.
 >
-> **기존 store를 새 버전으로 업데이트할 때:** 이미 변경이 저장된 store(generation 2 이상)라면 처음 시작할 때 `--recover`를 실행하고 휴대폰을 한 번 다시 페어링해야 한다. 예전 버전의 Bridge로 다시 열지 않는다. 예전 버전은 새 보호 기능을 적용하지 않는다.
+> **When updating an existing store to the new version:** if the store already has committed changes (generation 2 or higher), run `--recover` on first start and pair the phones once more. Do not reopen it with an older Bridge version. Older versions do not apply the new protections.
 
 Update the situation table to match. Keep the existing steps for an interrupted first run, with one addition: if deleting **only** `store.init` later causes a "store removed" error, use `FORGET`. Keep the note that secure deletion isn't guaranteed. Remove the old advice to check the device list after restore and to move only the data directory for a reset.
 
-INSTALL.md should say: 새로 만드는 `D:\agettalk-dev`는 현재 PC의 ACL에서 규칙상 허용된다. 하지만 `D:\Project` 아래의 데이터 디렉터리는 거부되며, 그 아래에서 실행한 프로그램으로 외부 접속을 시험해서는 안 된다. Keep this marked as planned until tested. Also explain the new safe test root and the isolated HKCU test key.
+INSTALL.md should say: The newly created `D:\agettalk-dev` is allowed by the ACL rules on this PC. However, the data directory under `D:\Project` is refused, and external connections must not be tested with a program run from under it. Keep this marked as planned until tested. Also explain the new safe test root and the isolated HKCU test key.
 
 ## 13. Sources
 
@@ -480,414 +480,414 @@ Proposed new files (not created):
 - `D:\Project\prj_agettalk\crates\bridge-daemon\src\recover.rs`
 ---
 
-# 부록: 1·2단계 리뷰 후 결정 (2026-12-01, 구현 전)
+# Appendix: Decisions after the Step 1-2 review (2026-12-01, before implementation)
 
-본문과 다르면 이 부록을 따른다.
+Where this differs from the main text, follow this appendix.
 
-- **generation 1의 `prev_root`:** 0이 아니라 실제 초기 DB의 빈 index 해시다. 0이 아니면 거부하던 조건을 없애고, 실제로 초기화한 DB의 값으로 시험한다.
-- **순서를 타입으로 강제:** 경로 검사 → 잠금 → 폴더 내용 검사 → 기록 읽기 순서를 API로 강제한다. 검사한 디렉터리만 잠글 수 있고, 내용 검사가 끝나야 기록을 열 수 있어야 한다. 잠금 파일은 링크를 따라가지 않고 연다.
-- **이어진 커밋만 기록:** `advance`는 다음 generation이고 `prev_root`가 확인된 root와 같을 때만 허용한다. `UpdateRecord`와 `CreateRecord`에는 판단에 쓴 사실을 담아, 다른 값으로 기록할 수 없게 한다. `finish_review`는 실제 store id를 받아 비교한다.
-- **DB 커밋 후 기록에 실패:** 항상 "저장됨, 보호 정보가 늦음"(`AnchorBehind`)으로 변환한다. `NotSaved`로 변환할 수 없게 하고, 재시도해도 소용없는 오류를 구분한다.
-- **시작 중의 커밋:** 마이그레이션의 각 단계와 `raise_installed_version` 전후에도 anchor와 기록을 차례로 맞춘다. 모든 경계에서 강제 종료를 시험해, 정상적인 중단이 복구 요청으로 이어지지 않게 한다.
-- **FORGET:** 빈 디렉터리와 남은 기록을 확인한 결과로만 만들 수 있는 허가 값과, 사용자가 입력한 코드가 있어야 한다. 삭제 직전에 잠금을 유지한 채 다시 확인한다.
-- **DPAPI 오류:** 문서와 실제 시험으로 blob 손상임을 확인한 오류만 손상으로 본다. 그 밖의 오류와 모르는 오류는 모두 시작을 거부한다. 일시적인 장애 때문에 모든 기기를 폐기하게 해서는 안 된다.
-- **너무 큰 기록:** 더 새로운 형식일 수 있으므로 손상이 아니라 거부로 처리하고, 절대 지우지 않는다.
-- **서로 모순되는 정상 슬롯:** 같은 사용자가 조작한 뒤 복구 중 정전까지 발생하면 검토가 필요한 상태가 사라질 수 있다. 같은 사용자의 조작은 범위 밖이므로 한계로 문서화한다.
-- **부작용:** 볼륨 GUID가 바뀌는 복제·이미지 작업을 하면 검토가 필요하고, ReFS·Dev Drive·junction 프로필은 거부된다. 오류 메시지와 RECOVERY.md에 설명한다. 레지스트리 하위 키를 만들 때 필요한 권한도 문서와 실제 동작을 확인한다.
+- **`prev_root` of generation 1:** It is the hash of the empty index of the actual initial DB, not 0. Remove the condition that refused anything other than 0, and test with the value from an actually initialized DB.
+- **Enforce the order with types:** The API enforces the order path check → lock → folder content check → record read. Only a directory that was checked can be locked, and the record must be openable only after the content check finishes. The lock file is opened without following links.
+- **Record only chained commits:** `advance` is allowed only when it is the next generation and `prev_root` equals the verified root. `UpdateRecord` and `CreateRecord` carry the facts the decision was based on, so they cannot be recorded with different values. `finish_review` receives the actual store id and compares it.
+- **If recording fails after a DB commit:** always convert it to `AnchorBehind` ("Saved, protection info behind" (「저장됨, 보호 정보가 늦음」)). It must not be convertible to `NotSaved`, and errors that retrying cannot fix are distinguished.
+- **Commits during startup:** Before and after each migration step and `raise_installed_version`, the anchor and record are also brought into line in order. Forced termination is tested at every boundary so that a normal interruption does not lead to a recovery request.
+- **FORGET:** It requires an authorization value that can be created only from the result of checking that the directory is empty and no records remain, and the code entered by the user. Immediately before deletion, the check is repeated while the lock is still held.
+- **DPAPI errors:** Only errors confirmed by the docs and actual testing to be blob corruption are treated as corruption. All other errors, including unknown ones, refuse startup. A temporary failure must not cause all devices to be discarded.
+- **Records that are too large:** They may be a newer format, so they are handled as a refusal, not corruption, and are never deleted.
+- **Conflicting normal slots:** If, after the same user's tampering, a power loss also happens during recovery, a state that needs review can disappear. Tampering by the same user is out of scope, so it is documented as a limitation.
+- **Side effects:** Cloning or imaging work that changes the volume GUID requires review, and ReFS, Dev Drive and junction profiles are refused. This is explained in the error messages and RECOVERY.md. The permissions needed to create registry subkeys are also checked against the docs and actual behavior.
 
-## 부록 2: DPAPI 실측 후 결정 (2026-12-01, 구현 전)
+## Appendix 2: Decisions after DPAPI measurements (2026-12-01, before implementation)
 
-- **근거:** Microsoft 문서는 특정 오류 코드로 변조를 판단하지 말라고 한다. 이 PC에서도 손상된 blob이 여러 오류를 반환했고, 일부는 복호화에 성공했다. 따라서 **어떤 DPAPI 오류도 손상의 증거로 쓰지 않는다.**
-- **형식:** 롤백 기록 전용 형식 `AGTREC01 || SHA-256("agettalk-rollback-record-checksum-v1\0" || blob) || blob`을 쓴다. `blob`은 순수한 DPAPI blob이며 안쪽의 purpose, store id, 본문 형식은 바꾸지 않는다. key 파일이 쓰는 `AGTKEY01` 형식도 바꾸지 않는다. 아직 실제로 저장된 롤백 기록이 없으므로 이전 형식을 지원하지 않는다. 전체 크기 상한은 4096바이트로 유지한다.
-- **검사값의 의미:** 실수로 손상된 데이터(정전으로 잘린 기록 등)를 찾는 용도이며, 인증이나 변조 방지가 아니다. 검사값이 맞아도 DPAPI와 안쪽 검사를 모두 통과해야 한다.
-- **손상으로 판단하는 경우:** `REG_BINARY`로 전체를 읽었고 크기 상한을 넘지 않으며, (a) `AGTREC`로 시작하지 않거나 8바이트보다 짧은 경우, (b) `AGTREC01`이지만 검사값이 없거나 맞지 않는 경우, (c) 검사값과 DPAPI 검증을 모두 통과했지만 다른 경로에 속한 기록인 경우다. 손상된 슬롯에는 기존 §6 규칙을 적용한다. 더 최신 기록이었을 수 있으므로 검토나 안전한 복구를 거치며, 그대로 정상으로 보지 않는다.
-- **거부하는 경우:** 검사값은 맞지만 DPAPI가 실패한 경우, `AGTREC` 뒤의 버전을 모르는 경우, 크기 초과, 잘못된 registry 타입, 읽기 오류, 알 수 없는 안쪽 형식. 모두 기록을 바꾸거나 지우지 않고 시작을 거부하며, 복구 명령으로도 건너뛸 수 없다.
-- **앞으로의 모든 형식에 적용하는 고정 규칙:** 롤백 기록은 항상 `REG_BINARY`이고 `AGTREC`로 시작하며 8바이트 이상이다. 그다음 2바이트는 버전이다. 새 버전은 이 값을 바꿔야 한다. 이 규칙을 바꾸면 이전 버전이 새 기록을 손상으로 오해해 지울 수 있다.
-- **한계:** 정전으로 버전 2바이트만 바뀌면 손상과 새 버전을 구분할 수 없어 시작을 거부한다. 같은 사용자의 변조는 막지 못한다. 실제 정전은 아직 시험하지 않았다.
+- **Basis:** Microsoft's docs say not to judge tampering by specific error codes. On this PC too, a corrupted blob returned several different errors, and some of them decrypted successfully. Therefore **no DPAPI error is used as evidence of corruption.**
+- **Format:** Use the rollback-record-only format `AGTREC01 || SHA-256("agettalk-rollback-record-checksum-v1\0" || blob) || blob`. `blob` is a pure DPAPI blob, and the inner purpose, store id and body format are not changed. The `AGTKEY01` format used by the key file is also not changed. No rollback record has actually been saved yet, so no previous format is supported. The overall size cap stays at 4096 bytes.
+- **Meaning of the check value:** It is for finding data accidentally damaged (such as a record cut off by a power loss), not for authentication or tamper prevention. Even when the check value matches, the record must also pass both DPAPI and the inner checks.
+- **When it is judged corrupt:** The whole value was read as `REG_BINARY`, does not exceed the size cap, and (a) does not start with `AGTREC` or is shorter than 8 bytes, (b) is `AGTREC01` but the check value is missing or does not match, or (c) passed both the check value and DPAPI verification but belongs to a different path. The existing §6 rules apply to corrupted slots. Because it may have been a newer record, it goes through review or safe recovery and is not treated as normal.
+- **When it is refused:** the check value matches but DPAPI fails; the version after `AGTREC` is unknown; size exceeded; wrong registry type; read error; unknown inner format. In all these cases startup is refused without changing or deleting the record, and it cannot be skipped even with a recovery command.
+- **Fixed rule for all future formats:** A rollback record is always `REG_BINARY`, starts with `AGTREC`, and is at least 8 bytes. The next 2 bytes are the version. A new version must change this value. If this rule were changed, an older version could mistake a new record for corruption and delete it.
+- **Limits:** If a power loss changes only the 2 version bytes, corruption cannot be told apart from a new version, so startup is refused. Tampering by the same user cannot be prevented. An actual power loss has not been tested yet.
 
-### 3단계에서 꼭 지킬 것
-- 첫 쓰기 전에 DB, anchor, 키, 신원 검사를 **모두** 마친다. 현재 `load_existing`은 신원 검사 전에 마이그레이션과 anchor 복구를 하므로 나눠야 한다.
-- `catch_up`은 커밋 전에, `advance`는 커밋과 anchor 갱신 후에만 호출한다. 호출하는 곳마다 리뷰한다. 자신의 커밋 뒤에 `catch_up`을 호출하면 이미 저장된 변경을 저장되지 않았다고 보고할 수 있다.
-- `Store`에서 `RecordStore`는 마지막 필드로 두어, DB를 닫은 뒤 잠금이 풀리게 한다. daemon의 "다시 시도" 안내가 다시 시도할 수 없는 오류에는 나오지 않게 한다.
-- `begin_review`는 실제 `Review` 판단과 소유자가 입력한 확인 코드가 모두 있어야 호출할 수 있게 한다. 일치하는 기록에서도 소유자가 원할 때 모든 기기를 폐기하는 경우(§7)는 `Serve` 판단과 확인 코드로 만든 별도 허가만 쓴다. `Refuse`에서는 절대 진행하지 않는다.
+### Must-follow points for Step 3
+- Finish all checks of the DB, anchor, key and identity **before** the first write. The current `load_existing` runs migration and anchor recovery before the identity check, so they must be split.
+- Call `catch_up` only before the commit, and `advance` only after the commit and the anchor update. Review every call site. Calling `catch_up` after your own commit can report changes that were already saved as unsaved.
+- In `Store`, keep `RecordStore` as the last field so the lock is released after the DB is closed. The daemon's "retry" guidance (「다시 시도」) must not appear for errors that cannot be retried.
+- `begin_review` may be called only when both an actual `Review` decision and the confirmation code entered by the owner are present. Even for a matching record, when the owner wants to revoke all devices (§7), use only the separate permission created from a `Serve` decision and the confirmation code. Never proceed on `Refuse`.
 
-## 부록 3: 검사값 리뷰 후 결정 (2026-12-01, 구현 전)
+## Appendix 3: Decisions after the check-value review (2026-12-01, before implementation)
 
-리뷰에서는 일시적인 DPAPI 오류나 새 형식을 손상으로 잘못 판단하는 경로를 찾지 못했다. 저장소에 연결하려면 다음을 해결해야 한다.
+The review found no path that wrongly judges a temporary DPAPI error or a new format as corruption. Before connecting to the store, the following must be resolved.
 
-**3단계 전 또는 함께**
-- `StoreError`에 **다시 시도해도 소용없는 오류인지**를 타입으로 전달한다. daemon은 그런 오류에 "다시 시도"를 안내하지 않고 추가 쓰기를 막는다. 긴급 차단과 폐기의 메모리 적용은 막지 않는다.
-- 저장소와 daemon의 시험이 안전한 시험용 폴더와 고유한 HKCU 키를 함께 쓰도록 `test-hooks` 도우미를 만든다. 시험 폴더는 `AGETTALK_TEST_ROOT`로 **반드시 지정**하며, C로 자동 전환하지 않는다. 롤백 기록의 장애 시험도 daemon에서 할 수 있게 한다. 출시 빌드에는 포함하지 않는다.
-- 먼저 쓰기 없이 DB, anchor, 키, 신원을 모두 확인하고 `decide`를 한 번 호출한다. 그다음 anchor 복구, 롤백 기록, 마이그레이션, marker 순서로 진행한다. 쓰기 전후로 `decide`를 다시 호출하지 않는다. `ready()`에서는 anchor를 맞춘 뒤 `catch_up`, 커밋에서는 anchor를 갱신한 뒤 `advance`를 호출한다. 별도 marker 확인과 `InUse`, `NotAbsolute` 오류를 유지한다. 잠금 파일을 두 번 잠그지 않고, `RecordStore`는 `Store`의 마지막 필드로 둔다.
-- 빈 DPAPI blob은 쓰기 전에 거부한다. 읽은 값이 검사값은 맞지만 blob이 비어 있다면 계속 손상으로 본다. 부록 2의 손상 조건 (b)에 이 예외를 추가한 것이다.
-- `update`, `catch_up`, `advance`도 쓰기 직전에 대상 슬롯을 다시 읽는다. 새 버전이나 알 수 없는 값, 읽기 오류, 더 높은 `seq`가 보이면 덮어쓰지 않는다. 이 검사와 쓰기는 원자적이지 않다. 같은 사용자의 변조를 막는 기능도 아니다.
-- 3단계만 적용하면 generation 2 이상의 개발용 저장소는 열 수 없고 복구할 방법도 없다. 실제 데이터 폴더는 아직 없지만, **3단계와 4단계를 모두 검증하기 전에는 배포하거나 실제 데이터에 쓰지 않는다.**
+**Before or together with Step 3**
+- Pass **whether an error is one that retrying cannot fix** as a type in `StoreError`. The daemon does not suggest "retry" (「다시 시도」) for such errors and blocks further writes. It does not block applying the emergency block and revocation in memory.
+- Create a `test-hooks` helper so that the store and daemon tests use a safe test folder and a unique HKCU key together. The test folder must **always be set** with `AGETTALK_TEST_ROOT` and is not automatically switched to C. Make it possible to run rollback-record failure tests in the daemon too. Do not include it in release builds.
+- First, without writing, check the DB, anchor, key and identity, and call `decide` once. Then proceed in the order: anchor recovery, rollback record, migration, marker. Do not call `decide` again before or after writes. In `ready()`, call `catch_up` after bringing the anchor into line; in commit, call `advance` after updating the anchor. Keep the separate marker check and the `InUse` and `NotAbsolute` errors. Do not lock the lock file twice, and keep `RecordStore` as the last field of `Store`.
+- Refuse an empty DPAPI blob before writing. If the value read has a matching check value but the blob is empty, it is still treated as corrupt. This adds an exception to corruption condition (b) in Appendix 2.
+- `update`, `catch_up` and `advance` also re-read the target slot just before writing. If a new version, an unknown value, a read error or a higher `seq` is seen, do not overwrite. This check and the write are not atomic. It is also not a feature that prevents tampering by the same user.
+- If only Step 3 is applied, a development store at generation 2 or later cannot be opened, and there is no way to recover it. The real data folder does not exist yet, but **do not ship or write to real data until both Steps 3 and 4 are verified.**
 
-**4단계 전**
-- `begin_review`는 실제 `Review` 판단과 확인 코드, 또는 `Serve`에서 소유자가 요청한 경우의 별도 허가와 확인 코드로만 호출할 수 있다. `finish_review`는 **모든 기기 폐기와 차단을 한 번에 저장한 커밋의 증거**가 있어야 한다. 마이그레이션만으로는 완료할 수 없다.
-- 새 버전이거나 해석할 수 없는 값 때문에 시작할 수 없을 때의 안내를 RECOVERY.md에 적는다. 먼저 최신 Bridge를 설치하도록 안내한다. 레지스트리 값을 직접 지우라는 안내는 별도 보안 리뷰와 소유자 승인 전에는 넣지 않는다. 자동 삭제나 우회는 만들지 않는다.
+**Before Step 4**
+- `begin_review` may be called only with an actual `Review` decision and a confirmation code, or, when the owner requests it on `Serve`, with the separate permission and confirmation code. `finish_review` requires **evidence of a commit that saved the revocation of all devices and the block together**. Migration alone cannot complete it.
+- Write in RECOVERY.md the guidance for when startup is impossible because of a new version or an uninterpretable value. First guide the user to install the latest Bridge. Do not include guidance to delete registry values by hand before a separate security review and owner approval. Do not create automatic deletion or bypasses.
 
-**모든 미래 형식에 적용할 규칙:** 기록 위치, 슬롯 수, 경로 ID 계산, DPAPI 용도를 바꾸려면 먼저 기존 `A`와 `B` 슬롯 **모두에** 이전 버전이 거부하는 새 버전 값을 안전하게 저장해야 한다. 그러지 않으면 이전 버전이 예전 기록만 보고 시작할 수 있다. 이 전환 과정은 중간에 멈춰도 안전하게 설계하고 시험한다.
+**Rule for all future formats:** To change the record location, slot count, path ID calculation or DPAPI purpose, first a new version value that older versions refuse must be safely stored in **both** the existing `A` and `B` slots. Otherwise an older version could start by looking only at old records. This transition is designed and tested to be safe even if it stops partway.
 
-**G4 전:** 커밋할 때마다 HKCU를 flush하는 비용을 측정하고, 원격에서 반복한 페어링 거절로 디스크나 레지스트리 쓰기가 폭주하지 않는지 확인한다. 실제 정전, VM, 두 번째 계정, 시스템 복원 시험도 필요하다. 시스템 설정을 바꾸는 시험은 먼저 승인받는다.
+**Before G4:** Measure the cost of flushing HKCU on each commit, and check that repeated pairing rejections from remote do not cause a flood of disk or registry writes. Real power-loss, VM, second-account and System Restore tests are also needed. Tests that change system settings must be approved first.
 
-## 부록 4: 3단계 리뷰 후 결정 (2026-12-02, 구현 전)
+## Appendix 4: Decisions after the Step 3 review (2026-12-02, before implementation)
 
-리뷰에서는 커밋 순서, 시작 순서, 오류 분류에서 복원된 백업을 정상으로 받아들이거나 저장되지 않은 변경을 저장됐다고 하는 문제를 찾지 못했다. 리뷰어는 시험을 실행하지 않았고 일부 파일과 문서는 끝까지 확인하지 못했다. 따라서 이 결과를 전체 검증 완료로 보지 않는다.
+The review found no problem in commit order, startup order or error classification where a restored backup is accepted as normal or unsaved changes are reported as saved. The reviewer did not run tests, and some files and documents were not checked through to the end. Therefore this result is not treated as complete verification.
 
-**4단계 전에 고칠 것**
-- **StoreStuck 자동 종료를 끈다.** Windows 문서와 실제로 사용하는 std·CRT 코드를 확인하지 못해 안전하다고 증명하지 못했다. A11과 A16의 "증명하지 못하면 허용하지 않는다"는 규칙에 따른다. 10초가 지나도 자동으로 종료하지 않으며 이유를 계속 표시한다. `StoreStuck`, 종료 코드 4, IPC의 `storeStuck`을 새로 보낼 수 있는 경로가 없는지도 확인한다. 이 기능을 다시 켜려면 새 증거와 별도 리뷰가 필요하다.
-- **종료할 때 SQLCipher 정리 코드가 실행될 수 있는지 확인한다.** `process::exit`가 안전하다고 추측하지 않는다. 실제 Rust std, 링크한 CRT, DLL 종료 처리, SQLCipher `atexit` 등록과 Microsoft 문서를 확인한다. 저장 작업이 모두 끝나고 저장소를 닫은 정상 종료와, A14에서 승인한 **강제 종료**를 나눠 판단한다. 강제 종료는 다른 스레드가 쓰는 중일 수 있으므로 정리 코드와 동시에 실행되지 않는 방법을 찾아 시험한다. `TerminateProcess`도 검토하되 파일, 콘솔 출력, 잠금이 정리되지 않거나 저장이 중단될 수 있다는 점을 정확히 설명한다. 정상 종료 때 출력이 사라지거나 성공으로 잘못 표시되지 않게 한다. 안전하다고 증명하지 못하면 강제 종료도 출시하지 않는다.
-- **저장은 됐지만 보호 정보가 늦은 경우를 "모두 저장됨"과 구분한다.** "DB에는 저장됐지만 복원 보호 정보는 갱신되지 않았다. 다음 시작이 거부될 수 있으니 현재 폴더를 보관하고 이전 사본으로 바꾸지 말라"는 내용을 보여준다. 종료 코드 0을 쓰지 않는다. 미저장 변경의 종료 코드 5와도 구분하고 관련 문서와 시험을 고친다.
-- 영구 저장 오류나 `BlockedUnsaved`에서 무엇이 사라질 수 있고 무엇을 확인해야 하는지 RECOVERY.md에 적는다. 긴급 차단과 폐기가 메모리에만 적용됐을 수 있으므로, 재시작하기 **전에 네트워크를 끊고** 다시 시작한 뒤 기기와 차단 상태를 확인하도록 안내한다. 네트워크를 끊어도 실행 중인 CLI는 계속 동작할 수 있다고 알린다. 해결될지 모르는 재시작을 복구 방법으로 안내하지 않는다.
-- "아무것도 바뀌지 않았다"는 문구를 정확히 고친다. 검사 전에도 빈 폴더나 잠금 파일이 생길 수 있고 SQLite가 복구 작업을 할 수 있다. `SavingStopped`가 바로 설정되지 않는 경우가 있으므로, 표시가 없다고 저장할 수 있다는 뜻은 아니라고 설명한다.
-- 시험 폴더를 지정하지 않거나 시스템 드라이브로 지정하면 거부한다. 요구 사항 문서의 중복 ID도 고친다.
+**To fix before Step 4**
+- **Turn off automatic exit on StoreStuck.** We could not check the Windows docs or the std and CRT code actually used, so safety could not be proven. Follow the rule in A11 and A16 that what cannot be proven is not allowed. Even after 10 seconds, do not exit automatically, and keep showing the reason. Also check that there is no path that can newly send `StoreStuck`, exit code 4, or IPC `storeStuck`. Turning this feature back on requires new evidence and a separate review.
+- **Check whether SQLCipher cleanup code can run on exit.** Do not assume `process::exit` is safe. Check the actual Rust std, the linked CRT, DLL shutdown handling, the SQLCipher `atexit` registration and the Microsoft docs. Judge separately the normal exit, where all save work has finished and the store is closed, and the **forced exit** approved in A14. A forced exit may happen while another thread is writing, so find a way for it not to run concurrently with cleanup code, and test that. `TerminateProcess` may also be considered, but describe exactly that files, console output and locks may not be cleaned up, and saves may be interrupted. Make sure output does not disappear or wrongly show success on normal exit. If safety cannot be proven, do not ship forced exit either.
+- **Distinguish the case where the save succeeded but protection info is late from "all saved."** Show the message: "Saved to the DB, but the restore protection info was not updated. The next startup may be refused, so keep the current folder and do not replace it with an earlier copy" (「DB에는 저장됐지만 복원 보호 정보는 갱신되지 않았다. 다음 시작이 거부될 수 있으니 현재 폴더를 보관하고 이전 사본으로 바꾸지 말라」). Do not use exit code 0. Also distinguish it from exit code 5 for unsaved changes, and fix the related docs and tests.
+- Write in RECOVERY.md what may be lost and what to check on a permanent save error or `BlockedUnsaved`. Because the emergency block and revocation may have been applied only in memory, guide the user to **disconnect the network before** restarting, then check the devices and block status after restarting. Also state that a running CLI may keep working even after the network is disconnected. Do not guide restarting as a recovery method when it may not fix the problem.
+- Correct the wording "nothing has changed" (「아무것도 바뀌지 않았다」). Before the check, an empty folder or lock file may still be created, and SQLite may perform recovery work. Since `SavingStopped` is sometimes not set right away, explain that the absence of the indicator does not mean saving is allowed.
+- Refuse if the test folder is not specified or is set to the system drive. Also fix the duplicate IDs in the requirements document.
 
-**확인한 뒤 4단계에 반영할 것:** 이번 리뷰에서 충분히 확인하지 못한 원격 요청의 저장 경로, 연결 종료, 요구 사항·위협 모델 전체를 다시 검토한다. 영구 오류의 분류와 `Proof`, `unsettled_at`, 강제 종료 코드도 별도로 검토한다. anchor 임시 파일을 쓰는 중이거나 인증서를 전달할 때의 강제 종료 시험, 폴더 이름의 대소문자만 바꾼 경우의 시험도 추가한다. 시험하지 않은 것은 통과로 적지 않는다.
+**Items to reflect in Step 4 after checking:** Re-review the save path of remote requests, connection closing, and the full requirements and threat model, which this review did not check thoroughly enough. Also review separately the classification of permanent errors, `Proof`, `unsettled_at` and the forced-exit code. Add tests for forced exit while an anchor temp file is being written or a certificate is being delivered, and for a folder whose name differs only in letter case. Do not record anything untested as passing.
 
-**4단계:** §7과 부록 3을 따른다. 소유자가 확인하기 전에는 쓰기 작업을 하지 않는다. 단, 시작할 때처럼 폴더와 잠금 파일을 만들거나 SQLite 복구 작업을 할 수 있으며, 사용자에게 이를 정확히 알린다. 복구할 수 있는 모든 이유와 거부할 이유를 빠짐없이 나눈다. `Refuse`를 우회하거나 레지스트리를 수동으로 지우게 하지 않는다. **모든 기기를 폐기하고 긴급 차단을 켠 커밋의 증거가 있어야** 복구를 끝낼 수 있다. 실제 `Store::open`을 쓰는 시험과 쓰기 경계마다 강제 종료하는 시험을 한다. 설계와 구현을 각각 독립 리뷰한다.
+**Step 4:** Follow §7 and Appendix 3. Do not perform write operations before the owner confirms. However, as at startup, folders and lock files may be created or SQLite recovery work may run, and tell the user this exactly. Split every reason for recovery and every reason for refusal without omission. Do not bypass `Refuse` or have the registry deleted by hand. Recovery can be completed only with **evidence of a commit that revoked all devices and turned on the emergency block**. Run tests that use the real `Store::open`, and forced-exit tests at each write boundary. Review the design and the implementation independently.
 
-**S4 전:** 콘솔 닫기, 로그오프, 시스템 종료 이벤트를 처리한다. Windows가 주는 짧은 시간 안에 정상 종료와 저장을 끝낼 수 있다고 보장하지 않는다. 처리하지 못한 변경은 미저장 또는 알 수 없음으로 본다. 원격 요청이 허용된 경우에만 저장 작업을 시작하며, 긴급 차단과 폐기를 막지 않는지 다시 확인한다.
+**Before S4:** Handle the console close, log-off and system shutdown events. Do not guarantee that a normal exit and save can finish in the short time Windows gives. Changes that are not handled are treated as unsaved or unknown. Start save work only when remote requests are allowed, and re-check that it does not block emergency blocks and revocations.
 
-**G4 전:** 원격 요청으로 발생하는 저장 횟수와 속도를 제한하고, 긴급 차단과 폐기에는 적용하지 않는다. 실제 정전, VM, 두 번째 계정, HKCU를 포함한 전체 복원은 아직 시험하지 않았거나 탐지할 수 없다. HKCU까지 함께 되돌아간 복원의 한계를 받아들일지는 소유자가 따로 결정한다.
+**Before G4:** Limit the number and rate of saves caused by remote requests, and do not apply this limit to emergency blocks and revocations. Full restore including real power loss, VM, a second account and HKCU has not been tested yet or cannot be detected. Whether to accept the limit of restoring a state where HKCU is also rolled back is decided separately by the owner.
 
-## 부록 5: "4단계 전" 작업의 구현 결과와 리뷰 후 결정 (2026-12-02)
+## Appendix 5: Implementation results and post-review decisions for the "before Step 4" work (2026-12-02)
 
-**구현 결과(구현 에이전트 보고, 독립 리뷰 완료, 메인 에이전트가 전체 시험 재실행 중):** StoreStuck 자동 종료를 없앴다. 저장소가 닫히지 않으면 네트워크를 끈 채 `Closing` 상태로 기다리고 `StoreClosing` 이유를 표시한다. 모든 종료는 출력을 비운 뒤 `exit::end`에서 `TerminateProcess`로 끝낸다. CRT의 atexit와 DLL detach는 실행하지 않는다. `StoreHandle::close`는 worker 스레드가 실제로 끝난 뒤에만 돌아온다. `ClosedProtectionBehind`(종료 코드 6)를 추가했다. 종료 결과는 강제 종료(3), 미저장 또는 결과를 알 수 없음(5), 보호 정보 갱신 안 됨(6), 정상 종료(0) 순서로 우선한다. 영구 읽기 오류와 worker 종료도 `saving_stopped`를 설정한다. 강제 종료는 전용 스레드가 `Forced`를 확인한 지 1초 뒤에 프로세스를 끝낸다. **지금은 강제 종료를 실행하는 명령이 없다.**
+**Implementation results (reported by the implementation agent, independent review complete, main agent re-running the full tests):** Removed automatic exit on StoreStuck. If the store does not close, the app waits in the `Closing` state with the network turned off and shows the `StoreClosing` reason. Every exit flushes output and then ends with `TerminateProcess` in `exit::end`. CRT atexit and DLL detach are not run. `StoreHandle::close` returns only after the worker thread has actually finished. Added `ClosedProtectionBehind` (exit code 6). Exit results take priority in this order: forced exit (3), unsaved or result unknown (5), protection info not updated (6), normal exit (0). A permanent read error and worker exit also set `saving_stopped`. A forced exit ends the process 1 second after the dedicated thread confirms `Forced`. **There is currently no command that runs a forced exit.**
 
-리뷰에서는 `TerminateProcess` 사용, worker 종료 대기, StoreStuck 제거, 종료 코드 우선순위의 문제를 찾지 못했다. 리뷰어는 시험을 실행하지 않았고 `acl.rs`, `record.rs`, `store.rs`의 많은 부분과 긴 시험 파일은 끝까지 읽지 않았다.
+The review found no problem with using `TerminateProcess`, waiting for worker exit, removing StoreStuck, or the exit-code priority. The reviewer did not run tests, and did not read `acl.rs`, `record.rs`, much of `store.rs`, or the long test files to the end.
 
-**4단계 전에 고칠 것(메인 에이전트 결정, 소유자가 바꿀 수 있음)**
-- **저장을 멈춘 상태에서 정상 종료로 보이는 문제를 막는다.** 다음 중 하나라도 있으면 종료 코드 0이나 "모두 저장됨"을 쓰지 않는다.
+**To fix before Step 4 (main agent decision, the owner may change it)**
+- **Prevent a stopped save from appearing as a normal exit.** If any of the following is present, do not use exit code 0 or "all saved":
   - `saving_stopped`
-  - 기록하지 못했거나 기록 여부를 알 수 없는 거부 감사 항목
-- 이 경우 **종료 코드 7**을 쓴다. 강제 종료나 미저장(5)이 있으면 그 결과를 우선하고, 7은 6보다 우선한다. 종료 코드 4는 다시 쓰지 않는다.
-- 문구 예시: "저장할 수 없는 오류가 있었다. 이 실행에서 일부 기록이 저장되지 않았을 수 있다. 다시 시작하기 전에 네트워크를 끊고, 시작한 뒤 기기 목록과 긴급 차단 상태를 확인하라." 모든 조합을 시험한다. 보호 정보가 갱신되지 않았을 때의 문구에서는 "마지막 변경"을 "마지막 차단 또는 폐기"처럼 실제로 확인한 내용으로 바꾼다.
-- **콘솔 창 닫기에 대해 경고한다.** 닫기 버튼, 로그오프, Windows 종료는 S4 전까지 작업 관리자로 끄는 것과 같다. 이 경우 저장하지 않은 차단과 폐기가 사라질 수 있다. 이 위험을 RECOVERY.md와 종료를 막고 있는 이유를 알리는 문구에 함께 적는다.
-- **시작이 멈췄을 때의 Ctrl-C:** 시작이 멈춘 동안 Ctrl-C는 처리하지 않는다. 이 동작은 그대로 두고 RECOVERY.md에 적는다. 저장 중에 `ExitProcess`가 실행되는 것보다 안전하기 때문이다. 이때 바로 끝낼 방법은 작업 관리자뿐이며, 결과를 알 수 없다고 적는다.
-- **시험을 보강한다.**
-  - 멈춘 close 시험의 자식 프로세스는 시험이 실패해도 반드시 종료되게 한다.
-  - 종료 경로를 찾는 소스 검사는 모든 워크스페이스 crate를 확인한다. `use` 뒤에 쓴 `exit(`/`_exit`/`abort(`, 그리고 `panic = "abort"` 설정도 찾는다.
-  - 종료 스레드가 죽으면 이를 감지하고 프로세스를 끝내는 경로를 추가한다.
-  - `finish_shutdown`에서 panic이 나도 원인을 잘못 표시하지 않게 한다.
-  - 10초 `within` 시험은 진행 중이면 계속 기다리는 방식(`while_it_progresses`)으로 바꾼다. 리뷰에서는 코드에서 교착이나 Tokio 스레드를 막는 문제를 찾지 못했다. 부하 때문일 가능성이 있지만 원인은 증명하지 못했다.
+  - a refused audit entry that was not recorded, or whose recording status is unknown
+- In this case use **exit code 7**. If there is a forced exit or unsaved changes (5), that result takes priority; 7 takes priority over 6. Do not reuse exit code 4.
+- Example wording: "An error occurred that could not be saved. Some records may not have been saved in this run. Before restarting, disconnect the network, and after starting, check the device list and the emergency block status." (「저장할 수 없는 오류가 있었다. 이 실행에서 일부 기록이 저장되지 않았을 수 있다. 다시 시작하기 전에 네트워크를 끊고, 시작한 뒤 기기 목록과 긴급 차단 상태를 확인하라.」) Test all combinations. In the wording for when protection info was not updated, change "the last change" to what was actually confirmed, such as "the last block or revocation".
+- **Warn about closing the console window.** The close button, log-off and Windows shutdown are the same as ending the process from Task Manager until S4. In this case, an unsaved block or revocation may be lost. Write this risk in RECOVERY.md and in the message that explains why exit is being blocked.
+- **Ctrl-C while startup is stuck:** Do not handle Ctrl-C while startup is stuck. Keep this behavior as it is and write it in RECOVERY.md, because it is safer than running `ExitProcess` during a save. In this case, the only way to end it immediately is Task Manager, and write that the result is unknown.
+- **Strengthen the tests.**
+  - The child process in the stuck-close test must always be terminated even if the test fails.
+  - The source check that looks for exit paths must cover all workspace crates. It also looks for `exit(`, `_exit`, `abort(` written after `use`, and the `panic = "abort"` setting.
+  - Detect when the exit thread dies and add a path that ends the process in that case.
+  - Make sure that a panic in `finish_shutdown` does not show the wrong cause.
+  - Change the 10-second `within` test to a method that keeps waiting while progress is being made (`while_it_progresses`). The review found no deadlock in the code or problem blocking Tokio threads. Load may be the cause, but the cause has not been proven.
 
-**S4 전(A24에 반영):** 다음을 정하고 반영한다.
-- S4에서 정상 종료를 시작하면 누가 어떤 코드와 문구로 `exit::end`를 호출하는지 정한다. 지금은 콘솔의 `quit`만 프로세스를 끝낸다.
-- 콘솔은 자기가 시작하지 않은 `Forced`로 프로세스를 끝내지 않는다. 이 경우 전용 종료 스레드만 프로세스를 끝낸다.
-- 강제 종료 응답은 확정 전에 미리 준비하고 1초 안에 보낸다.
-- 최종 확인에서는 `uncertain`과 `protection_behind`를 다시 비교한다. 이 값은 revision에 포함되지 않는다.
-- 콘솔 닫기, 로그오프, Windows 종료 이벤트를 처리할지 정하고, tokio의 동작도 확인한다.
-- IPC의 `SavingStopped` 문구에서 "재시작하면 이 상태가 끝난다"를 없앤다.
-- 강제 종료가 끝나기까지 걸리는 시간은 A15의 1.5초 안에서 1초로 정한다.
+**Before S4 (reflected in A24):** Decide and reflect the following.
+- When a normal exit starts in S4, decide who calls `exit::end` with which code and message. Right now only the console's `quit` ends the process.
+- The console must not end the process with `Forced` that it did not start itself. In that case, only the dedicated exit thread ends the process.
+- Prepare the forced-exit response before the result is confirmed, and send it within 1 second.
+- In the final check, compare `uncertain` and `protection_behind` again. These values are not included in the revision.
+- Decide whether to handle the console close, log-off and Windows shutdown events, and also confirm tokio's behavior.
+- Remove "restarting ends this state" from the IPC `SavingStopped` message.
+- The time for a forced exit to complete is set to 1 second, within the 1.5 seconds in A15.
 
-## 부록 6: 부록 5 리뷰 후 결정 (2026-12-02, 구현 전)
+## Appendix 6: Decisions after the review of Appendix 5 (2026-12-02, before implementation)
 
-리뷰에서는 각 시점의 상태를 고정해 놓고 보면 종료 코드 0이나 "모두 저장됨"에 잘못 도달하는 경로를 찾지 못했다. 다만 거부 감사 기록이 저장되기 전에 종료가 끝나는 경쟁 하나는 찾았다. 리뷰어는 시험을 실행하지 않았고 `bridge.rs` 시험, `service.rs`, `conns.rs`, 저장소 코드는 끝까지 읽지 않았다.
+The review found no path that wrongly reaches exit code 0 or "all saved" when the state at each point is fixed and examined. However, it did find one race in which the exit finishes before the refused-audit record is saved. The reviewer did not run tests, and did not read the `bridge.rs` tests, `service.rs`, `conns.rs`, or the store code to the end.
 
-**4단계 전에 고칠 것(메인 에이전트 결정)**
-- **저장소가 닫힌 뒤에도 감사 기록이나 쓰기가 남아 있으면 종료를 끝내지 않는다.** `Over(StoreClosed)` 상태에서 아직 처리되지 않은 `records` 또는 `writes`가 있으면 `inflight`처럼 `Closing`으로 본다. worker는 이미 끝났으므로 그 작업은 곧 `Closed` 오류로 끝나며 기다림이 계속되지 않는다. 감사 기록 작업을 `begin_write` 전에 멈춘 시험을 추가한다. 콘솔은 이미 읽어 둔 상태가 아니라 **종료하기 직전의 최종 상태**로 종료 코드를 정한다.
-- **종료 코드 3, 5, 7의 안내에서는 "네트워크를 먼저 끊으라"를 재시작보다 먼저 쓰고 RECOVERY.md를 가리킨다.** 행렬 시험에서 이 순서를 확인한다.
-- **감사 기록만 빠진 경우에도 종료 코드는 7이다.** 다만 저장이 멈춘 경우와 문구를 구분한다. 기기와 긴급 차단은 저장됐고 일부 거부 기록만 빠졌다고 사실대로 쓴다. "다음 시작이 거부될 수 있다"는 말과 기기 확인 지시는 넣지 않는다. 다른 사람이 거부 요청을 많이 보내 7이 자주 나오면 소유자가 경고를 무시하게 될 수 있기 때문이다. 같은 사용자의 대량 요청은 G4 전 횟수 제한에서 다룬다.
-- RECOVERY.md에서 작업 관리자와 창 닫기를 "최후의 방법"으로 안내하지 않는다. "정상적으로 종료됨"이라는 표현을 종료 코드 0으로만 읽을 수 없게 고친다. 늦게 닫혀도 5, 6, 7로 끝날 수 있다.
-- 강제 종료 시험의 시간 한도는 A15의 1.5초에 맞게 줄인다. 부하 때문에 줄일 수 없으면 이유를 적는다.
-- A14와 A15의 종료 코드 4와 `process::exit(3)`, StoreStuck 규칙은 이후 부록으로 대체됐다고 표시한다.
+**To fix before Step 4 (main agent decision)**
+- **Do not finish the exit while audit records or writes remain after the store is closed.** In the `Over(StoreClosed)` state, if any `records` or `writes` have not yet been processed, treat it as `Closing`, like `inflight`. The worker has already finished, so that work will end soon with a `Closed` error, and waiting does not continue forever. Add a test that stops the audit-record work before `begin_write`. The console decides the exit code from the **final state just before exiting**, not from a state it read earlier.
+- **In the guidance for exit codes 3, 5 and 7, write "disconnect the network first" before restarting, and point to RECOVERY.md.** Confirm this order in the matrix tests.
+- **Even when only an audit record is missing, the exit code is 7.** However, distinguish its wording from the case where saving has stopped. State the facts: devices and the emergency block were saved, and only some refusal records are missing. Do not include the statement "the next startup may be refused" or the instruction to check devices. If many refusal requests from someone else make 7 appear often, the owner may come to ignore the warning. Bulk requests from the same user are handled by the count limit before G4.
+- In RECOVERY.md, do not guide Task Manager or closing the window as a "last resort." Change the wording so that "exited normally" cannot be read as exit code 0 alone. A late close can still end with 5, 6 or 7.
+- Reduce the time limit of the forced-exit test to match the 1.5 seconds in A15. If it cannot be reduced because of load, write the reason.
+- Mark the exit code 4 and `process::exit(3)` in A14 and A15, and the StoreStuck rule, as replaced by the later appendices.
 
-**S4 전에 할 것**
-- **강제 종료 확인 비교를 atomic하게 한다.** 강제 종료 확인에서 보여준 `uncertain`, `protection_behind`, `missed_rejections`, `shutdown_failed`를 `force()` 안에서 같은 mutex로 함께 비교하거나, 이 값이 false에서 true로 바뀔 때 revision을 올린다. S4가 미리 비교한 뒤 `force()`를 따로 호출하지 않게 한다.
-- **종료 결정(`ending`)을 라이브러리로 옮긴다.** 콘솔과 IPC가 같은 종료 결정을 쓰게 한다. 최종 상태는 새 요청을 더 받지 않게 한 뒤 읽고, `TerminateProcess` 직전에 다시 확인한다.
-- **종료 스레드가 mutex를 기다리지 않게 한다.** `force()`가 mutex 안에서 atomic 표시를 설정하고, 종료 스레드는 이 표시만 읽는다. 잠금, 할당, panic 출력을 기다리지 않는다.
-- **종료 처리 감독을 넓힌다.** `begin_drain` 뒤에 `stop_connections` 또는 `stop_pairing_now`에서 panic이 나도 `ShutdownFailed`로 표시한다.
-- **콘솔 닫기, 로그오프, Windows 종료를 처리한다.**
-- **다음 값을 wire로 보낸다.** 종료 코드 6과 7, `missedRejections`, `storeClosed`, `shutdownFailed`, `ExitBlocker::ShutdownFailed`. 알 수 없는 blocker도 숨기지 않는다. 감사 기록만 빠진 7도 깨끗한 종료로 보이지 않게 한다.
-- **종료 경로 검사를 넓힌다.** `third_party/libsqlite3-sys`도 검사한다. 문자열로 지정한 종료 API, glob import, `RaiseFailFastException`, `TerminateJobObject`, member 폴더의 `.cargo/config`, `panic = "immediate-abort"`도 찾는다. C 코드는 G4 전에 따로 검토한다.
-- **실제 프로세스 시험을 추가한다.** 창 닫기 경고, `ShutdownFailed`, 대량 요청 때문에 감사 기록이 빠져 7이 되는 경우를 시험한다.
+**Before S4**
+- **Make the forced-exit confirmation comparison atomic.** Compare `uncertain`, `protection_behind`, `missed_rejections` and `shutdown_failed`, which the forced-exit confirmation showed, together under the same mutex inside `force()`, or raise the revision when one of these values changes from false to true. Make sure S4 does not call `force()` separately after its own prior comparison.
+- **Move the exit decision (`ending`) into the library.** Make the console and IPC use the same exit decision. Read the final state after it stops accepting new requests, and check it again just before `TerminateProcess`.
+- **Make the exit thread not wait on the mutex.** `force()` sets an atomic flag inside the mutex, and the exit thread reads only this flag. It does not wait on locks, allocation, or panic output.
+- **Widen the supervision of shutdown handling.** Even if a panic occurs in `stop_connections` or `stop_pairing_now` after `begin_drain`, mark it as `ShutdownFailed`.
+- **Handle console close, log-off and Windows shutdown.**
+- **Send these values over the wire:** exit codes 6 and 7, `missedRejections`, `storeClosed`, `shutdownFailed`, and `ExitBlocker::ShutdownFailed`. Do not hide unknown blockers. Even 7 caused only by a missing audit record must not look like a clean exit.
+- **Widen the exit-path check.** Also check `third_party/libsqlite3-sys`. Also look for exit APIs specified as strings, glob imports, `RaiseFailFastException`, `TerminateJobObject`, a `.cargo/config` in member folders, and `panic = "immediate-abort"`. Review the C code separately before G4.
+- **Add real process tests.** Test the console-close warning, `ShutdownFailed`, and the case where bulk requests cause audit records to be missing so the result is 7.
 
-**소유자 결정이 필요한 것(권장안. 소유자가 바꾸기 전까지 이 방향으로 설계하되 S4 전에는 구현하지 않음)**
-- **저장되지 않은 항목은 없지만 종료를 끝낼 수 없는 경우**(`ShutdownFailed`, 저장소 close가 멈춤)에도 지금은 작업 관리자로만 끝낼 수 있다. 권장안은 이때도 소유자가 확인하면 `exit.rs`로 종료하고 **종료 코드 5(결과 불확실)** 를 보고하는 것이다. 작업 관리자와 같은 `TerminateProcess`를 쓰지만 결과와 안내를 정확히 남긴다. A14의 "저장되지 않은 항목이 있어야 강제 종료" 조건을 넓히는 변경이므로 S4 전에 소유자에게 확인한다.
-- "네트워크를 먼저 끊으라"는 안내는 loopback만 쓰는 Phase 0에서도 유지한다. 이후 외부 접속을 열 때 필요한 일반 규칙이고, 지금 안내해도 해가 없다.
+**Decisions the owner needs to make (recommended option. Design in this direction until the owner changes it, but do not implement before S4)**
+- **Cases where nothing is unsaved but the exit cannot be completed** (`ShutdownFailed`, store close hangs): Right now these can be ended only from Task Manager. The recommendation is that even in this case, once the owner confirms, the process is ended through `exit.rs` and **exit code 5 (result uncertain)** is reported. It uses the same `TerminateProcess` as Task Manager, but records the result and guidance accurately. This widens the condition in A14 that forced exit requires unsaved items, so confirm with the owner before S4.
+- The guidance "disconnect the network first" is kept even in Phase 0, which uses only loopback. It is a general rule needed when external access is opened later, and there is no harm in giving it now.
 
-## 부록 7: 4단계 구현 계획 (2026-12-02, 구현 전)
+## Appendix 7: Step 4 implementation plan (2026-12-02, before implementation)
 
-§5의 복구 순서, §7, 부록 3·4의 "4단계" 항목을 구현하기 위한 계획이다. 본문과 다르면 이 부록을 따른다. 줄 번호는 2026-12-02 기준이며, 코드를 바꾸기 전에 다시 읽는다. 시험은 실행하지 않았다.
+This is a plan for implementing the "Step 4" items in §5's recovery order, §7, and Appendices 3 and 4. Where it differs from the main text, follow this appendix. Line numbers are as of 2026-12-02; re-read the code before changing it. Tests were not run.
 
-### 7.1 현재 코드에서 복구에 영향을 주는 위험
+### 7.1 Risks in the current code that affect recovery
 
-| # | 발견 | 위치 | 4단계 조치 |
+| # | Finding | Location | Step 4 action |
 |---|---|---|---|
-| R1 | `finish_review`는 generation이 `begin_review` 때보다 크기만 하면 Active를 쓴다. **복구 중의 마이그레이션 한 단계만으로도** 조건을 채워, 폐기 커밋 없이 복구가 끝날 수 있다 | `record.rs:1318-1340` | 폐기 커밋의 증명 값(`RevokedAll`)이 있어야만 호출할 수 있게 바꾼다 |
-| R2 | `begin_review`는 아무 `StoreFacts`나 받는다. `facts()`는 어떤 `Index`로도 만들 수 있다. 판단이나 확인 코드와 묶여 있지 않다 | `record.rs:1052`, `:1282` | `RevokePermit`를 소비하도록 바꾼다 |
-| R3 | `Decision::Review`와 `Serve`에는 판단한 store의 사실이 없어, 허가를 판단과 묶을 수 없다 | `record.rs:524-539` | 두 variant가 `StoreFacts`를 담게 한다 |
-| R4 | `open_checked`는 `FirstRun`이면 store를 만든다. 복구가 그대로 쓰면 새 신원이 생긴다 | `store.rs:891-895` | 판단까지를 `inspect`로 나누고, 복구에서는 만들지 않는다 |
-| R5 | `ReviewRequired`, `StoreRemoved` 문구가 "복구 기능이 없다"고 말한다 | `store.rs:226-244` | 슬라이스 4에서 `agettalk-bridge recover` 안내로 바꾼다 |
-| R6 | 서로 모순되는 두 정상 슬롯에서 `begin_review` 쓰기가 찢어지면 검토 상태가 사라질 수 있다(이미 문서화된 한계) | `record.rs:1274-1281` | 바꾸지 않는다. 복구 화면과 RECOVERY.md에 한계로 적는다 |
-| R7 | `check_existing`의 DB 열기는 확인 전에 SQLite hot journal을 되돌릴 수 있다 | `store.rs:479` | 문서화된 예외로 화면에 알린다 |
+| R1 | `finish_review` writes Active as long as the generation is merely greater than at `begin_review`. **A single migration step during recovery alone** satisfies the condition, so recovery could finish without a revocation commit | `record.rs:1318-1340` | Change it so it can be called only with the proof value of the revocation commit (`RevokedAll`) |
+| R2 | `begin_review` accepts any `StoreFacts`. `facts()` can be built from any `Index`. It is not tied to a decision or a confirmation code | `record.rs:1052`, `:1282` | Change it to consume `RevokePermit` |
+| R3 | `Decision::Review` and `Serve` do not carry the facts of the store they judged, so the permit cannot be tied to the decision | `record.rs:524-539` | Make both variants carry `StoreFacts` |
+| R4 | `open_checked` creates the store if the result is `FirstRun`. If recovery uses it as is, a new identity is created | `store.rs:891-895` | Split the process up to the decision into `inspect`, and do not create anything in recovery |
+| R5 | The `ReviewRequired` and `StoreRemoved` messages say there is no recovery feature ("복구 기능이 없다") | `store.rs:226-244` | In slice 4, change the guidance to `agettalk-bridge recover` |
+| R6 | If the `begin_review` write is torn between two conflicting normal slots, the review state may disappear (an already documented limit) | `record.rs:1274-1281` | Do not change. Document it as a limit on the recovery screen and in RECOVERY.md |
+| R7 | Opening the DB in `check_existing` may roll back the SQLite hot journal before confirmation | `store.rs:479` | Notify on screen as a documented exception |
 
-### 7.2 시작 결과마다 복구가 할 수 있는 일
+### 7.2 What recovery can do for each startup result
 
-> **대체됨 (2026-12-02):** 이 절의 `--recover`, `REVOKE ALL`, 오래된 사본을 받아들이는 복구 설명은 부록 7-가와 7-나로 대체됐다. 현재 복구는 `agettalk-bridge recover`로 진단만 하고 최신 사본, FORGET, 최신 Bridge 설치 중 하나를 안내한다. 소유자 안내로 옮겨 쓰지 않는다.
+> **Superseded (2026-12-02):** The `--recover`, `REVOKE ALL`, and the explanation of accepting an older copy in this section are superseded by Appendices 7-A and 7-B. Current recovery only diagnoses with `agettalk-bridge recover` and guides the user to one of: the latest copy, FORGET, or installing the latest Bridge. Do not carry this over into owner guidance.
 
-`store::recovery::offer(decision: Decision) -> Offer`는 `Decision`과 그 안의 이유를 **wildcard 없이** 모두 나열한다. 새 variant가 생기면 컴파일이 실패해야 한다. `Refuse`는 어떤 경로로도 계속하지 않는다.
+`store::recovery::offer(decision: Decision) -> Offer` lists every `Decision` and every reason inside it **without a wildcard**. Adding a new variant must make compilation fail. `Refuse` never continues by any path.
 
-| 시작 판단 | 이유 | 복구 명령 | 종료 코드 |
+| Startup decision | Reason | Recovery command | Exit code |
 |---|---|---|---|
-| `Review` | `NoRecord`, `NoReadableRecord`, `RecoveryUnfinished`, `DifferentStore`, `DamagedSlot`, `Mismatch`, `ImpossibleSlots` | **허가로 허용.** `REVOKE ALL` 확인 뒤 전체 폐기와 차단. 확인 전에 "최신 사본이 있으면 그것을 되돌리는 편이 낫다"를 먼저 보여 준다. `ImpossibleSlots`는 R6 한계를 함께 표시 | 0 / 8 / 9 |
-| `Serve`, `UpdateRecord` | 기록과 일치, 또는 정상적인 한 커밋 차이 | **선택적 허가로 허용**(§7 자발적 복구). "필요한 경우에만"이라고 표시. 확인하지 않으면 아무것도 바꾸지 않음 | 0 / 8 / 9 |
-| `CreateRecord` | generation 1, 읽을 수 있는 기록 없음 | 하지 않음. 기기나 차단이 있을 수 없다. "정상 시작하면 기록이 만들어진다"고 안내 | 10 |
-| `FirstRun` | 빈 폴더, 기록 없음 | 하지 않음. **store를 만들지 않는다.** "정상 시작하면 새 신원이 생긴다"고 안내 | 10 |
-| `StoreRemoved` | 빈 폴더, 기록 남음 | **허가로 FORGET만 허용**(7.5). 최신 사본을 되돌리는 방법을 먼저 안내 | 0 / 8 / 9 |
-| `Refuse` | `StoreMissing`, `InterruptedFirstRun`, `UnexpectedContents`, `InvalidStore`, `AnchorMismatch` | **절대 불가.** 시작과 같은 오류와 RECOVERY.md 조치(같은 시점의 전체 사본, `store.init` 삭제 등)를 보여 준다 | 1 |
-| `Refuse` | `NewerRecordFormat`, `UnknownRecord`, `NewerRecordVersion`, `ImpossibleStore`, `OutOfDate` | **절대 불가.** 최신 Bridge 설치 안내. 기록을 지우라고 하지 않는다 | 1 |
-| 판단 전 오류 | `NotAbsolute`, `InUse`, `UnsafeDirectory`, `RecordRoot`, `Record`, `KeyLocked`, `Io`, `Database`, `Create`, `Worker` | **절대 불가.** 시작과 같은 문구. `InUse`는 "실행 중인 Bridge를 먼저 종료" | 1 |
+| `Review` | `NoRecord`, `NoReadableRecord`, `RecoveryUnfinished`, `DifferentStore`, `DamagedSlot`, `Mismatch`, `ImpossibleSlots` | **Allowed with a permit.** Full revocation and block after confirming `REVOKE ALL`. Before confirmation, first show "if a latest copy exists, restoring that is better" (「최신 사본이 있으면 그것을 되돌리는 편이 낫다」). `ImpossibleSlots` also shows the R6 limit | 0 / 8 / 9 |
+| `Serve`, `UpdateRecord` | Matches the record, or a normal one-commit difference | **Allowed with an optional permit** (§7 voluntary recovery). Marked "only if needed" ("필요한 경우에만"). If not confirmed, nothing is changed | 0 / 8 / 9 |
+| `CreateRecord` | generation 1, no readable record | Do nothing. There can be no devices or blocks. Guide: "a record is created on a normal start" (「정상 시작하면 기록이 만들어진다」) | 10 |
+| `FirstRun` | empty folder, no record | Do nothing. **Do not create a store.** Guide: "a new identity is created on a normal start" (「정상 시작하면 새 신원이 생긴다」) | 10 |
+| `StoreRemoved` | empty folder, record remains | **Allow only FORGET with a permit** (7.5). First guide how to restore the latest copy | 0 / 8 / 9 |
+| `Refuse` | `StoreMissing`, `InterruptedFirstRun`, `UnexpectedContents`, `InvalidStore`, `AnchorMismatch` | **Never allowed.** Show the same error as startup and the RECOVERY.md actions (a full copy from the same point in time, deleting `store.init`, etc.) | 1 |
+| `Refuse` | `NewerRecordFormat`, `UnknownRecord`, `NewerRecordVersion`, `ImpossibleStore`, `OutOfDate` | **Never allowed.** Guide to install the latest Bridge. Do not tell the user to delete the record | 1 |
+| error before the decision | `NotAbsolute`, `InUse`, `UnsafeDirectory`, `RecordRoot`, `Record`, `KeyLocked`, `Io`, `Database`, `Create`, `Worker` | **Never allowed.** Same wording as startup. For `InUse`: "stop the running Bridge first" (「실행 중인 Bridge를 먼저 종료」) | 1 |
 
-- `InvalidStore`와 `AnchorMismatch`의 원인 오류(`MissingPart`, `KeyMismatch`, `NewerSchema`, `Corrupt`, `RolledBack`)도 시작과 같이 그대로 보여 준다.
-- **최신 사본 없이 예전 사본을 받아들이는 경우:** `Review`의 모든 이유에서 허용한다. 대신 확인 뒤에는 모든 기기를 폐기하고 차단을 켜므로 예전 사본이 접근을 되살릴 수 없다(결정 D1).
+- The root-cause errors of `InvalidStore` and `AnchorMismatch` (`MissingPart`, `KeyMismatch`, `NewerSchema`, `Corrupt`, `RolledBack`) are also shown as is, the same as at startup.
+- **Accepting an older copy when no latest copy exists:** Allowed for all reasons under `Review`. However, after confirmation all devices are revoked and the block is turned on, so the older copy cannot revive access (decision D1).
 
-### 7.3 명령줄 UX
+### 7.3 Command-line UX
 
-**형식:** `agettalk-bridge recover [--data-dir ABSOLUTE_PATH]`. `recover`는 첫 인수일 때만 인정한다. `--service-addr`, `--pairing-addr`와 함께 쓰면 사용법 오류(2)다. `--yes`, 환경 변수, IPC, 원격 API는 없다. FORGET도 같은 명령에서 판단 결과에 따라 제시한다(결정 D4).
+**Format:** `agettalk-bridge recover [--data-dir ABSOLUTE_PATH]`. `recover` is accepted only as the first argument. Using it together with `--service-addr` or `--pairing-addr` is a usage error (2). There is no `--yes`, environment variable, IPC, or remote API. FORGET is also offered by the same command depending on the decision result (decision D4).
 
-**순서**
-1. stdin과 stdout이 모두 콘솔(`IsTerminal`)이 아니면 **아무것도 열지 않고** 2로 끝낸다. 보안 경계가 아니라 실수로 파이프 입력이 들어가는 것을 막는 장치다.
-2. `Bridge::store_options`(공개 범위를 `pub(crate)`로)와 같은 옵션으로 `Recovery::inspect`를 호출한다. `Bridge::open`, `start_network`, tokio 네트워크, 페어링, CLI 실행, admin IPC는 **호출하지 않는다.**
-3. 화면을 보여 주고 한 줄을 읽는다. 맞으면 쓰기를 시작하고, 아니면 8로 끝낸다. 다시 묻지 않는다.
-4. 결과를 출력하고 `exit::end`로 끝낸다(부록 5의 종료 규칙과 같음).
+**Steps**
+1. If stdin and stdout are both not a console (`IsTerminal`), exit with 2 **without opening anything**. This is not a security boundary; it is a safeguard against piped input entering by mistake.
+2. Call `Recovery::inspect` with the same options as `Bridge::store_options` (with its visibility changed to `pub(crate)`). **Do not call** `Bridge::open`, `start_network`, tokio networking, pairing, CLI execution, or admin IPC.
+3. Show the screen and read one line. If it matches, start writing; otherwise exit with 8. Do not ask again.
+4. Print the result and end with `exit::end` (same exit rules as Appendix 5).
 
-**확인 전에 바뀔 수 있는 것(정상 시작과 같은 예외만):** 없던 데이터 폴더를 보호된 DACL로 만들기, `bridge.lock` 만들기와 잠금, 기록 키 flush(값은 바꾸지 않음), SQLite의 hot journal 되돌리기. 화면 첫머리에 이 네 가지를 그대로 적는다. 그 밖에 DB, anchor, marker, 키, 기록 값은 바꾸지 않는다. 기록 키가 없으면 만들지 않는다.
+**Things that may change before confirmation (only the same exceptions as a normal start):** creating a missing data folder with a protected DACL, creating and locking `bridge.lock`, flushing the record key (the value is not changed), and rolling back SQLite's hot journal. Write these four items as they are at the top of the screen. Otherwise do not change the DB, anchor, marker, key, or record values. If the record key does not exist, do not create it.
 
-**화면에 보여 줄 것**
-- 데이터 폴더 경로, 경로 id 앞 8자리, Bridge ID, 판단 이유(`ReviewReason`의 문구 또는 "선택 사항: 문제는 발견되지 않음").
-- store generation과 root 앞 8자리, anchor가 한 커밋 늦은지, 기록의 두 슬롯(`RecordStore::view()`: 없음 / 손상 / 검토 중 / Active의 seq·generation·root 앞 8자리), 실행할 마이그레이션(현재 → 지원 스키마).
-- 긴급 차단 상태와 기기 목록: ID, 이름, 플랫폼, 등록 시각, 폐기 시각, 인증서 만료. 이름은 C0/C1 제어 문자, DEL, 방향 제어 문자(U+200E/F, U+202A-202E, U+2066-2069), 폭 없는 문자를 `\u{..}`로 바꾸고 64자로 자른다.
-- 경고: "이 목록은 예전 사본일 수 있어 백업 이후의 기기와 변경이 빠져 있을 수 있다. 이름은 기기를 증명하지 않는다. 최신 전체 사본이 있으면 확인하지 말고 그 사본을 되돌린다. 확인하면 모든 기기가 폐기되고 긴급 차단이 켜지며 되돌릴 수 없다."
+**What to show on screen**
+- The data folder path, the first 8 characters of the path id, the Bridge ID, and the decision reason (the `ReviewReason` text, or "Optional: no problem found" (「선택 사항: 문제는 발견되지 않음」)).
+- The store generation and the first 8 characters of the root, whether the anchor is one commit behind, the two record slots (`RecordStore::view()`: none (없음) / damaged (손상) / under review (검토 중) / Active's seq, generation and first 8 characters of root), and the migration to run (current → supported schema).
+- Emergency block status and device list: ID, name, platform, registration time, revocation time, certificate expiry. Names are converted to `\u{..}` for C0/C1 control characters, DEL, directional control characters (U+200E/F, U+202A-202E, U+2066-2069), and zero-width characters, and truncated to 64 characters.
+- Warning: "This list may be from an old copy, so devices and changes made after the backup may be missing. A name does not prove a device. If a latest full copy exists, do not confirm; restore that copy instead. Confirming revokes all devices, turns on the emergency block, and cannot be undone." (이 목록은 예전 사본일 수 있어 백업 이후의 기기와 변경이 빠져 있을 수 있다. 이름은 기기를 증명하지 않는다. 최신 전체 사본이 있으면 확인하지 말고 그 사본을 되돌린다. 확인하면 모든 기기가 폐기되고 긴급 차단이 켜지며 되돌릴 수 없다.)
 
-**확인:** 화면에 나온 문구를 정확히 입력한다. `REVOKE ALL <확인 시점 DB root 앞 8자리 hex>` 또는 `FORGET <경로 id 앞 8자리 hex>`(기존 `ForgetRequest::code`). 줄 끝의 CR/LF만 떼고 공백 정리나 대소문자 무시는 하지 않는다. 한 줄은 128바이트까지만 읽는다. 입력 끝, 초과, 틀린 문구는 모두 8이다. 확인부터 끝까지 디렉터리 잠금을 계속 쥐므로 확인한 상태가 보여 준 상태다.
+**Confirmation:** Type exactly the text shown on screen: `REVOKE ALL <first 8 hex characters of the DB root at confirmation time>` or `FORGET <first 8 hex characters of the path id>` (the existing `ForgetRequest::code`). Strip only the CR/LF at the end of the line; do not trim spaces or ignore case. Read at most 128 bytes of a line. End of input, overlong input, and wrong text all exit with 8. The directory lock is held from confirmation to the end, so the confirmed state is the state that was shown.
 
-**Ctrl-C:** 확인 전에는 8로 끝낸다. 확인 뒤에는 시작 중과 같이 무시하고 진행을 표시한다. 창 닫기나 작업 관리자는 강제 종료이며 7.4의 중단 표에 따라 다음 실행이 처리한다.
+**Ctrl-C:** Before confirmation, exit with 8. After confirmation, ignore it as during startup and show progress. Closing the window or Task Manager is a forced exit, and the next run handles it according to the interruption table in 7.4.
 
-| 코드 | 이름(`exit.rs`) | 의미와 첫 문구 |
+| Code | Name (`exit.rs`) | Meaning and first message |
 |---|---|---|
-| 0 | `OK` | `RECOVERY FINISHED: every device is revoked and the emergency lock is on` 또는 `FORGET FINISHED: the next normal start creates a new identity` |
-| 1 | `FAILED` | 열 수 없거나 `Refuse`. 시작과 같은 오류 문구. 값은 바꾸지 않음(예외 제외) |
-| 2 | `USAGE` | 형식 오류, 또는 `recover must be run in a console window` |
-| 8 | `NOT_CONFIRMED`(새) | `NOT CONFIRMED: nothing was changed` |
-| 9 | `NOT_FINISHED`(새) | `RECOVERY IS NOT FINISHED` 또는 `FORGET OUTCOME UNKNOWN`. "정상 시작은 계속 거부된다. 원인을 해결하고 같은 명령을 다시 실행하라." 다시 시도해도 소용없는 오류면 그 문장 대신 RECOVERY.md를 가리킴 |
-| 10 | `NOTHING_TO_DO`(새) | `NOTHING TO RECOVER`와 7.2의 안내 |
-| 101 | `PANICKED` | 결과 모름. 9와 같이 다시 실행 |
+| 0 | `OK` | `RECOVERY FINISHED: every device is revoked and the emergency lock is on` or `FORGET FINISHED: the next normal start creates a new identity` |
+| 1 | `FAILED` | Cannot open, or `Refuse`. Same error wording as startup. Values are not changed (except for the exceptions) |
+| 2 | `USAGE` | Format error, or `recover must be run in a console window` |
+| 8 | `NOT_CONFIRMED` (new) | `NOT CONFIRMED: nothing was changed` |
+| 9 | `NOT_FINISHED` (new) | `RECOVERY IS NOT FINISHED` or `FORGET OUTCOME UNKNOWN`. "A normal start is still refused. Resolve the cause and run the same command again." (「정상 시작은 계속 거부된다. 원인을 해결하고 같은 명령을 다시 실행하라.」) If the error cannot be fixed by retrying, point to RECOVERY.md instead of that sentence |
+| 10 | `NOTHING_TO_DO` (new) | `NOTHING TO RECOVER` and the guidance in 7.2 |
+| 101 | `PANICKED` | Result unknown. Run again as for 9 |
 
-3, 5, 6, 7은 실행 중인 Bridge의 종료 결과이므로 복구 명령은 쓰지 않는다. 4는 계속 쓰지 않는다.
+3, 5, 6 and 7 are exit results of the running Bridge, so the recovery command does not use them. 4 is still not used.
 
-### 7.4 타입 허가와 복구 커밋
+### 7.4 Type permits and recovery commits
 
-> **대체됨 (2026-12-02):** 이 절의 `--recover`, `REVOKE ALL`, 오래된 사본을 받아들이는 복구 설명은 부록 7-가와 7-나로 대체됐다. 현재 복구는 `agettalk-bridge recover`로 진단만 하고 최신 사본, FORGET, 최신 Bridge 설치 중 하나를 안내한다. 소유자 안내로 옮겨 쓰지 않는다.
+> **Superseded (2026-12-02):** The `--recover`, `REVOKE ALL`, and the explanation of accepting an older copy in this section are superseded by Appendices 7-A and 7-B. Current recovery only diagnoses with `agettalk-bridge recover` and guides the user to one of: the latest copy, FORGET, or installing the latest Bridge. Do not carry this over into owner guidance.
 
-**타입(모두 `Clone`/`Copy` 없음, 필드 비공개, 다른 `RecordStore`의 session이면 거부)**
+**Types (none is `Clone`/`Copy`; fields are private; refused if it belongs to another `RecordStore`'s session)**
 
-| 타입·함수 | 위치 | 규칙 |
+| Type / function | Location | Rule |
 |---|---|---|
-| `Decision::Serve(Matching)`, `Decision::Review(ReviewRequest)` | `record.rs` | `decide`만 만든다. 둘 다 판단한 `StoreFacts`를 담는다. `store.rs`의 match 두 곳만 고친다 |
-| `RevokeRequest { kind: Review(ReviewReason) 또는 Voluntary, store: StoreFacts }` | `record.rs` | `ReviewRequest::into_request`, `Matching::voluntary`, `MissingCommit::voluntary`로만 만든다. `code()`는 `REVOKE ALL <root 앞 8자리>` |
-| `RevokeRequest::confirm(self, typed) -> Option<RevokePermit>` | `record.rs` | `ForgetRequest::confirm`과 같은 정확 비교. 틀리면 요청을 잃는다 |
-| `begin_review(&mut self, RevokePermit) -> Result<Reviewing, StartError>` | `record.rs` | 기존 `&StoreFacts` 판을 대체. `Reviewing { session, store_id, from: generation }`을 돌려준다 |
-| `RevokedAll` | `record.rs` | 생성자는 `RevokedAll::check(&Reviewing, facts, &State) -> Option<Self>` 하나. 같은 session·store id, `generation > from`, **모든 기기의 `revoked_at`이 있고 `emergency_locked`가 참**일 때만 만든다 |
-| `finish_review(&mut self, Reviewing, RevokedAll) -> Result<(), Behind>` | `record.rs` | 기존 판을 대체. 두 값을 소비한다. 기록이 같은 store의 `ReviewPending`으로 확인돼 있어야 한다 |
-| `fn inspect(opts, schema, Purpose::{Start, Recover}) -> Result<Inspection, OpenError>` | `store.rs` | `open_checked`의 판단까지를 옮긴다. `Recover`에서는 `FirstRun`이어도 `create_store`를 부르지 않는다. 시작과 복구가 **같은 판단 코드**를 쓴다 |
-| `Recovery::inspect`, `report()`, `revoke_all(self, typed, at)`, `forget(self, typed)` | 새 `store/recovery.rs`, `lib.rs`에서 공개 | `Store`의 비공개 필드를 쓰므로 `store`의 하위 모듈. `Store`, `StoreHandle`, `Loaded`를 밖으로 내주지 않는다 |
-| `Store::recovery_prepare(&Reviewing)`, `Store::revoke_all_commit(&Reviewing, at) -> Result<RevokedAll, StoreError>`, `Store::finish_recovery(Reviewing, RevokedAll)` | `store/recovery.rs` | 일반 `ready()`, `catch_up`, `advance`를 **부르지 않는다**. 기록은 `accepted == false`이므로 일반 커밋은 어차피 거부된다 |
+| `Decision::Serve(Matching)`, `Decision::Review(ReviewRequest)` | `record.rs` | Only `decide` creates them. Both carry the `StoreFacts` they judged. Only the two match sites in `store.rs` are changed |
+| `RevokeRequest { kind: Review(ReviewReason) or Voluntary, store: StoreFacts }` | `record.rs` | Created only by `ReviewRequest::into_request`, `Matching::voluntary`, or `MissingCommit::voluntary`. `code()` is `REVOKE ALL <first 8 characters of root>` |
+| `RevokeRequest::confirm(self, typed) -> Option<RevokePermit>` | `record.rs` | Exact comparison, same as `ForgetRequest::confirm`. A wrong entry loses the request |
+| `begin_review(&mut self, RevokePermit) -> Result<Reviewing, StartError>` | `record.rs` | Replaces the existing `&StoreFacts` version. Returns `Reviewing { session, store_id, from: generation }` |
+| `RevokedAll` | `record.rs` | The only constructor is `RevokedAll::check(&Reviewing, facts, &State) -> Option<Self>`. It creates the value only when the session and store id match, `generation > from`, and **every device has `revoked_at` and `emergency_locked` is true** |
+| `finish_review(&mut self, Reviewing, RevokedAll) -> Result<(), Behind>` | `record.rs` | Replaces the existing version. Consumes both values. The record must be confirmed as `ReviewPending` for the same store |
+| `fn inspect(opts, schema, Purpose::{Start, Recover}) -> Result<Inspection, OpenError>` | `store.rs` | Moves the decision part of `open_checked`. Under `Recover`, `create_store` is not called even for `FirstRun`. Startup and recovery use the **same decision code** |
+| `Recovery::inspect`, `report()`, `revoke_all(self, typed, at)`, `forget(self, typed)` | new `store/recovery.rs`, public from `lib.rs` | Because it uses `Store`'s private fields, it is a submodule of `store`. Do not expose `Store`, `StoreHandle`, or `Loaded` outside |
+| `Store::recovery_prepare(&Reviewing)`, `Store::revoke_all_commit(&Reviewing, at) -> Result<RevokedAll, StoreError>`, `Store::finish_recovery(Reviewing, RevokedAll)` | `store/recovery.rs` | Do **not** call the normal `ready()`, `catch_up`, or `advance`. The record has `accepted == false`, so normal commits are refused anyway |
 
-**`revoke_all(self, typed, at)`의 순서(한 번의 잠금 안)**
+**Order of `revoke_all(self, typed, at)` (within one lock)**
 
-| 단계 | 내용 | 무엇을 보장하나 |
+| Step | Content | What is guaranteed |
 |---|---|---|
-| 0 | `confirm`으로 `RevokePermit`. 실패하면 8 | 확인 없이는 쓰기가 없다 |
-| 1 | `begin_review(permit)`: `ReviewPending`을 확인된 슬롯이 아닌 쪽에 쓰고 flush | 이후 어떤 중단도 시작을 막는다 |
-| 2 | anchor가 늦었으면 맞춘다. 마이그레이션마다 커밋 → anchor만 갱신(기록은 그대로) | 마이그레이션이 generation을 올려도 `RevokedAll`이 없으니 끝낼 수 없다(R1 해결) |
-| 3 | 폐기 커밋: 현재 상태에서 `revoked_at`이 없는 모든 기기에 `at`, `emergency_locked = true`. 감사 항목은 새로 폐기한 기기마다 `DeviceRevoked`, 그리고 **항상** `EmergencyLocked` 하나. `db::write` **한 트랜잭션**. 이미 모두 폐기됐어도 감사 항목 때문에 커밋은 생긴다 | 모든 행, manifest, root가 함께 바뀌거나 전혀 안 바뀐다 |
-| 4 | 결과 확정: 성공이면 그 snapshot, 오류면 기존 `recover()`로 판정. `Ok(false)`는 미저장, `Err`는 결과 모름 → 9 | 검증된 snapshot만 다음 단계로 간다 |
-| 5 | `RevokedAll::check`를 **커밋된 snapshot의 State**로 계산 | 호출자의 주장이 아니라 저장된 상태가 증명한다 |
-| 6 | `sync_anchor` | DB와 anchor가 새 generation |
-| 7 | `finish_review(reviewing, proof)`: Active{새 generation, 새 root}를 `ReviewPending`이 아닌 슬롯에 seq+1로 쓰고 flush. `finish_recovery`는 `proof`의 root가 `self.current`와 같은지도 확인 | 기록이 새 기준점. `follows`(Pending → Active, seq+1) 규칙과 맞다 |
-| 8 | Store를 닫고(기록이 마지막 필드라 잠금이 마지막에 풀림) 0 | 다음 정상 시작은 `Serve`, 차단이 켜진 채 |
+| 0 | `RevokePermit` via `confirm`. On failure, 8 | No write without confirmation |
+| 1 | `begin_review(permit)`: write `ReviewPending` to the slot that is not the verified one, then flush | Any interruption after this blocks startup |
+| 2 | If the anchor is behind, bring it into line. For each migration: commit → update only the anchor (the record stays as is) | Even if migration raises the generation, it cannot finish without `RevokedAll` (R1 resolved) |
+| 3 | Revocation commit: for all devices in the current state without `revoked_at`, set `at` and `emergency_locked = true`. Audit entries are one `DeviceRevoked` for each newly revoked device, and **always** one `EmergencyLocked`. `db::write` in **one transaction**. Even if all devices were already revoked, a commit is still created because of the audit entries | All rows, the manifest and the root change together, or not at all |
+| 4 | Confirm the result: on success use that snapshot; on error, judge with the existing `recover()`. `Ok(false)` is unsaved, `Err` is result unknown → 9 | Only a verified snapshot moves to the next step |
+| 5 | Compute `RevokedAll::check` with the **State of the committed snapshot** | The stored state proves it, not the caller's claim |
+| 6 | `sync_anchor` | DB and anchor are at the new generation |
+| 7 | `finish_review(reviewing, proof)`: write Active{new generation, new root} with seq+1 to the slot that is not `ReviewPending`, then flush. `finish_recovery` also checks that the root of `proof` equals `self.current` | The record becomes the new baseline. Consistent with the `follows` rule (Pending → Active, seq+1) |
+| 8 | Close the Store (the record is the last field, so the lock is released last), then 0 | The next normal start is `Serve`, with the block on |
 
-**재기준점과 연결 규칙:** DB에서는 폐기 커밋도 이전 root에 이어진 평범한 커밋이다. 기록은 `ReviewPending`을 거쳐 새 Active로 바뀌므로 예전 Active와 이어질 필요가 없다(§5, `finish_review` 주석). 이후 일반 커밋은 기존 `record_next` 규칙대로 새 Active에 이어진다.
+**Re-baseline and chaining rule:** In the DB, the revocation commit is also an ordinary commit chained onto the previous root. The record changes to a new Active via `ReviewPending`, so it does not need to chain onto the old Active (§5, `finish_review` comment). Later normal commits chain onto the new Active under the existing `record_next` rule.
 
-**중단 지점과 다음 실행** (`g` = 확인 시점 generation, `m` = 마이그레이션 수)
+**Interruption points and the next run** (`g` = generation at confirmation time, `m` = number of migrations)
 
-| 멈춘 곳 | DB / anchor / 기록 | 다음 정상 시작 | 다음 `recover` |
+| Stopped at | DB / anchor / record | Next normal start | Next `recover` |
 |---|---|---|---|
-| 확인 전 | g / g 또는 g-1 / 원래 | 원래 판단 | 같은 화면 |
-| `ReviewPending` set 중·flush 전 | g / 그대로 / 원래, 찢어진 값, 또는 Pending | 원래 판단, `DamagedSlot`, `NoReadableRecord`, `RecoveryUnfinished` 중 하나. 모두 Serve가 아니다(자발적 복구에서 찢어지면 `DamagedSlot` 검토) | 다시 확인 |
-| Pending 확정 뒤 ~ 마이그레이션·anchor 중 | g..g+m / 같거나 한 커밋 늦음 / Pending | `RecoveryUnfinished` | 다시 확인, 처음부터 |
-| 폐기 커밋 중 | g+m 또는 g+m+1 / g+m / Pending | `RecoveryUnfinished` | 같음. 새 커밋을 다시 만든다 |
-| 커밋 뒤 anchor 전 | g+m+1 / g+m / Pending | `RecoveryUnfinished`(anchor 한 커밋 늦음은 허용) | 같음 |
-| anchor 뒤 Active 전 | g+m+1 / g+m+1 / Pending | `RecoveryUnfinished` | 같음 |
-| Active set 중 | 새 값 / 새 값 / Pending + 찢어진 값 또는 Active | 찢어졌으면 `RecoveryUnfinished`, 보이면 flush 뒤 `Serve` | 같거나 `Serve`(선택적) |
-| Active flush 뒤, 0 출력 전 | 모두 새 값 | `Serve`, 차단 켜짐, 모든 기기 폐기 | `Serve`. 상태를 보고 확인할 필요 없음 |
+| Before confirmation | g / g or g-1 / original | Original decision | Same screen |
+| While `ReviewPending` is being set, before flush | g / unchanged / original, torn value, or Pending | Original decision, or one of `DamagedSlot`, `NoReadableRecord`, `RecoveryUnfinished`. None of these is Serve (if torn during voluntary recovery, review as `DamagedSlot`) | Confirm again |
+| After Pending is confirmed, during migration or anchor update | g..g+m / same or one commit behind / Pending | `RecoveryUnfinished` | Confirm again, from the start |
+| During the revocation commit | g+m or g+m+1 / g+m / Pending | `RecoveryUnfinished` | Same. Create a new commit again |
+| After commit, before anchor | g+m+1 / g+m / Pending | `RecoveryUnfinished` (anchor being one commit behind is allowed) | Same |
+| After anchor, before Active | g+m+1 / g+m+1 / Pending | `RecoveryUnfinished` | Same |
+| While Active is being set | new value / new value / Pending + torn value or Active | If torn, `RecoveryUnfinished`; if visible, `Serve` after flush | Same, or `Serve` (optional) |
+| After Active flush, before exit 0 is output | all new values | `Serve`, block on, all devices revoked | `Serve`. No need to confirm after viewing the state |
 
-- **다시 실행:** 항상 1단계부터 전부 한다. "이미 모두 폐기됨"을 보고 3단계를 건너뛰지 않는다. `RevokedAll`은 이번 `begin_review` 이후의 커밋에서만 나온다.
-- **반쯤 끝난 복구의 감지:** 기록의 최신 유효 값이 `ReviewPending`이면 `decide`가 `RecoveryUnfinished`를 낸다. 끝내는 길은 다시 확인하는 것뿐이고, 최신 사본을 되돌려도 Pending 때문에 검토가 필요하다(§6의 "unless `--recover` has already been confirmed").
+- **Re-running:** Always do everything from step 1. Do not skip step 3 because "already all revoked" (「이미 모두 폐기됨」) is seen. `RevokedAll` comes only from a commit after this `begin_review`.
+- **Detecting a half-finished recovery:** If the latest valid record value is `ReviewPending`, `decide` returns `RecoveryUnfinished`. The only way to finish is to confirm again. Even if the latest copy is restored, review is still needed because of Pending (§6, "unless `--recover` has already been confirmed").
 
 ### 7.5 FORGET
 
-- **의미:** 롤백 기록만 잊는다. 데이터 폴더를 지우거나 store를 버리는 기능이 **아니다.** "처음부터 다시 시작"은 소유자가 Bridge를 끄고 폴더 전체를 다른 곳으로 옮긴 뒤 FORGET을 하는 것이다(§7 Reset). 다음 정상 시작은 `FIRST RUN`으로 새 pin과 Device CA를 만든다.
-- **허용 조건:** `StoreRemoved` 판단(잠금 파일 외에 아무것도 없는 폴더 + 남은 기록)에서 나온 `ForgetRequest`와 정확한 `FORGET <경로 id 앞 8자리>`. 폴더가 없으면 정상 시작처럼 보호된 DACL로 만든다(경로 id를 핸들에서 얻기 위해 필요). marker, `store`, `store.init`, 손상된 store, 그 밖의 항목이 있으면 `Refuse`이므로 불가다.
-- **검사:** 정상 시작과 같은 `CheckedDir::prepare → lock → check_contents`(볼륨, 모든 상위 폴더, reparse point, 하드 링크, ACL). 기록 키는 `reg::walk`가 `HKCU\Software`부터 한 단계씩 열며 권한과 `SymbolicLinkValue`를 확인한다. 경로 id는 열린 디렉터리 핸들의 볼륨 GUID 경로에서 계산한다.
-- **지우는 것과 순서:** 기존 `RecordStore::delete`를 그대로 쓴다. 잠금을 쥔 채 폴더를 다시 검사(`Layout::Empty`)하고 두 값을 처음 읽은 값과 다시 비교한 뒤, **오래된 슬롯 → 최신 슬롯** 순서로 `RegDeleteValueW`를 호출하고 `RegFlushKey`를 한다. 지우는 대상은 검사한 키의 값 `A`, `B`뿐이다.
-- **남기는 것:** 빈 기록 키, 상위 키, 데이터 폴더와 `bridge.lock`, 옮겨 둔 예전 폴더(DPAPI로 보호된 키 파일 포함), Windows의 DPAPI 마스터 키. 파일 삭제, 재귀 삭제, 키 삭제(`RegDeleteTree` 등)는 **코드에 넣지 않는다.** 그래서 폴더 밖이나 다른 키를 지울 경로가 없다.
-- **보여 줄 것:** 경로, 경로 id 앞 8자리, 기록 키 전체 이름, 각 슬롯의 상태(store id 앞 8자리, generation 포함), "지워지는 것은 이 두 값뿐", "옮겨 둔 폴더를 이 경로에 다시 놓으면 다른 store로 보고 검토가 필요하다", "새 신원이 생기므로 모든 휴대폰을 다시 페어링해야 하고 긴급 차단·감사 기록·업데이트 롤백 방지 상태가 초기화된다".
+- **Meaning:** It forgets only the rollback record. It is **not** a function that deletes the data folder or discards the store. "Start over from scratch" (「처음부터 다시 시작」) means the owner stops Bridge, moves the whole folder somewhere else, and then runs FORGET (§7 Reset). The next normal start creates a new pin and Device CA with `FIRST RUN`.
+- **Conditions for allowing:** A `ForgetRequest` from a `StoreRemoved` decision (a folder with nothing except the lock file + remaining record), and the exact `FORGET <first 8 characters of path id>`. If the folder does not exist, create it with a protected DACL as in a normal start (needed to get the path id from the handle). If a marker, `store`, `store.init`, a damaged store, or any other item is present, it is `Refuse`, so it is not allowed.
+- **Checks:** The same `CheckedDir::prepare → lock → check_contents` as a normal start (volume, all parent folders, reparse points, hard links, ACL). For the record key, `reg::walk` opens step by step from `HKCU\Software`, checking permissions and `SymbolicLinkValue`. The path id is computed from the volume GUID path of the open directory handle.
+- **What is deleted and in what order:** Use the existing `RecordStore::delete` as is. While holding the lock, re-check the folder (`Layout::Empty`), compare the two values again with the values first read, then call `RegDeleteValueW` in the order **older slot → newer slot** and call `RegFlushKey`. The only things deleted are the values `A` and `B` of the checked key.
+- **What is kept:** the empty record key, parent keys, the data folder and `bridge.lock`, moved-away old folders (including the key file protected by DPAPI), and Windows' DPAPI master key. File deletion, recursive deletion, and key deletion (`RegDeleteTree`, etc.) are **not put into the code.** So there is no path that can delete anything outside the folder or other keys.
+- **What to show:** the path, the first 8 characters of the path id, the full name of the record key, each slot's state (first 8 characters of store id, including generation), "only these two values will be deleted" (「지워지는 것은 이 두 값뿐」), "if the moved-away folder is placed back at this path, it is seen as a different store and needs review" (「옮겨 둔 폴더를 이 경로에 다시 놓으면 다른 store로 보고 검토가 필요하다」), "a new identity is created, so all phones must be paired again, and the emergency block, audit records, and update rollback protection state are reset" (「새 신원이 생기므로 모든 휴대폰을 다시 페어링해야 하고 긴급 차단·감사 기록·업데이트 롤백 방지 상태가 초기화된다」).
 
-| 멈춘 곳 | 다음 실행 |
+| Stopped at | Next run |
 |---|---|
-| 확인 전, 재검사 실패 | 아무것도 안 바뀜. `StoreRemoved` |
-| 오래된 슬롯 삭제 뒤 | 최신 값이 남아 `StoreRemoved`. 다시 FORGET |
-| 두 값 삭제 뒤 flush 전 | 프로세스 종료면 보통 지워진 상태(`FirstRun`), 정전이면 되살아날 수 있음(`StoreRemoved`). 둘 다 안전 |
-| flush 실패 | `DeleteError::Unknown` → 9. 다음 열기가 먼저 flush하므로 결과가 정해진다 |
-| flush 뒤 | `FirstRun`. `recover`는 10 |
+| Before confirmation, re-check fails | Nothing changed. `StoreRemoved` |
+| After deleting the older slot | The newer value remains, so `StoreRemoved`. FORGET again |
+| After deleting both values, before flush | On process exit, usually the deleted state (`FirstRun`); on power loss it may come back (`StoreRemoved`). Both are safe |
+| Flush fails | `DeleteError::Unknown` → 9. The next open flushes first, so the result is settled |
+| After flush | `FirstRun`. `recover` gives 10 |
 
-감사 기록은 없다(DB가 없다). 콘솔 출력만 남는다.
+There are no audit records (there is no DB). Only console output remains.
 
-### 7.6 복구 뒤
+### 7.6 After recovery
 
-- 확인 문구가 성공해도 Bridge를 시작하거나 차단을 풀지 않는다. 완료 문구 다음에 할 일을 출력한다: 네트워크를 끊은 채 정상 시작 → `devices`로 모두 폐기됐는지, `status`로 차단이 켜졌는지 확인 → 필요한 휴대폰을 정한 뒤 `unlock` → 다시 페어링. 예전 기기 ID는 되살릴 수 없고 새 ID를 받는다.
-- 차단은 소유자가 콘솔에서 `unlock`할 때까지 유지된다. 복구 명령에는 해제 기능이 없다.
-- 감사 항목(새 `AuditEvent` 없음, 스키마 v1 유지):
+- Even when the confirmation text succeeds, do not start Bridge or lift the block. After the completion message, print the next steps: normal start with the network still disconnected → check with `devices` that all devices were revoked, and with `status` that the block is on → after deciding which phones are needed, `unlock` → pair again. Old device IDs cannot be revived; new IDs are issued.
+- The block stays on until the owner runs `unlock` in the console. The recovery command has no way to lift it.
+- Audit entries (no new `AuditEvent`; schema v1 is kept):
 
-| 경우 | 항목 |
+| Case | Entry |
 |---|---|
-| 폐기 커밋 | 아직 폐기되지 않았던 기기마다 `DeviceRevoked(device_id)`, 그리고 항상 `EmergencyLocked` 하나. 시각은 확인 시점의 `at` 하나 |
-| 마이그레이션 | 없음(기존과 같음) |
-| 다시 실행 | 같은 규칙. 두 번째 실행은 보통 `EmergencyLocked`만 남긴다 |
-| FORGET, 확인 안 함, 거부 | 없음. 콘솔 출력만 |
+| Revocation commit | a `DeviceRevoked(device_id)` for each device not yet revoked, and always one `EmergencyLocked`. The time is the single `at` from the confirmation time |
+| Migration | None (same as before) |
+| Re-run | Same rules. A second run usually leaves only `EmergencyLocked` |
+| FORGET, not confirmed, refused | None. Console output only |
 
-### 7.7 시험
+### 7.7 Tests
 
-모든 시험은 `TestRoot`(`AGETTALK_TEST_ROOT`, 고유 HKCU 키)와 실제 DPAPI, 실제 `Store::open`을 쓴다. 강제 종료는 기존 `parked_child`/`kill` 도우미를 쓰며 정전 시험이 아니다.
+All tests use `TestRoot` (`AGETTALK_TEST_ROOT`, a unique HKCU key), real DPAPI, and the real `Store::open`. Forced exit uses the existing `parked_child`/`kill` helpers, and it is not a power-loss test.
 
-| 파일 | 확인할 것 |
+| File | What to check |
 |---|---|
-| `crates/bridge-storage/src/record/tests.rs` | `Review`·`Serve`가 facts를 담음, 틀린 코드·다른 session의 허가 거부, `RevokedAll::check`가 기기 하나라도 활성이거나 차단이 꺼져 있거나 generation이 같으면 `None`, 마이그레이션만 하고 `finish_review` 불가 |
-| 새 `crates/bridge-storage/src/store/recovery/tests.rs` | 7.2의 **모든 행**을 실제 폴더로 만들어 `Recovery::inspect` 결과와 "확인 전에는 DB·anchor·marker·기록 값이 그대로"를 확인. 각 `ReviewReason`에서 복구 후 `Store::open`이 `Serve`, 모든 기기 폐기, 차단 켜짐. 자발적 복구(`Serve`, `UpdateRecord`), anchor 늦음, 마이그레이션 포함(시험 스키마 v2), 이미 모두 폐기된 store, `FirstRun`에서 store가 생기지 않음 |
-| 같은 파일(강제 종료) | 7.4 표의 모든 경계: `RecoveryConfirmed`, 기록 `Set`/`Flush`(Pending), `BeforeMigration`/`AfterMigration`, `BeforeAnchor`/`AfterAnchor`, `BeforeCommit`/`AfterCommit`, `RecoveryBeforeFinish`, 기록 `Set`/`Flush`(Active), `RecoveryDone`. 각 지점 뒤 정상 시작이 Serve가 아님(마지막 두 경우 제외), 다시 `recover` 하면 끝남, 끝난 뒤 모든 기기 폐기와 차단 |
-| 같은 파일(FORGET) | 빈 폴더·폴더 없음에서 성공, marker·`store.init`·`store`·알 수 없는 파일·junction·느슨한 ACL에서 거부, `Delete(A/B)`·`DeleteFlush` 실패와 강제 종료, 끝난 뒤 첫 실행의 pin이 예전과 다름, 다른 경로의 기록과 상위 키는 그대로 |
-| 같은 파일(복원) | 복구 뒤 복구 전 사본(DB+anchor, 폴더 전체)을 되돌리면 `Review`. Pending 중의 사본도 `Review`. 복구한 폴더를 다른 경로로 옮기면 `NoRecord` |
-| `crates/bridge-storage/src/store/tests.rs` | 기존 시작 시험이 `inspect` 분리 뒤에도 같은 결과. 바뀐 오류 문구 |
-| 새 `crates/bridge-daemon/src/recover_tests.rs` | 입력을 주입한 `recover::run`: 화면 항목, 이름 escape, 틀린 문구·입력 끝·128바이트 초과 → 8, 종료 코드 표 전체, 고정 포트로 설정해도 복구 중과 뒤에 두 포트가 바인드되지 않음 |
-| 새 `crates/bridge-daemon/tests/recover_cli.rs` | 실제 프로세스: 콘솔이 아니면 2이고 폴더를 만들지 않음, 같은 폴더로 Bridge가 실행 중이면 1(`InUse`), `--service-addr`와 함께면 2. 소스 검사: `recover.rs`에 `Bridge::open`/`start`/`start_network`/`TcpListener`/pairing 사용 없음 |
-| 수동 | 실제 콘솔에서 확인 입력, Ctrl-C 전후, 창 닫기 |
+| `crates/bridge-storage/src/record/tests.rs` | `Review` and `Serve` carry facts; a wrong code or a permit from another session is refused; `RevokedAll::check` returns `None` if any device is still active, the block is off, or the generation is the same; migration alone cannot `finish_review` |
+| new `crates/bridge-storage/src/store/recovery/tests.rs` | Build **every row** of 7.2 as a real folder and check the `Recovery::inspect` result and that "before confirmation, the DB, anchor, marker and record values stay the same" (「확인 전에는 DB·anchor·marker·기록 값이 그대로」). For each `ReviewReason`, after recovery `Store::open` gives `Serve`, all devices revoked, block on. Includes voluntary recovery (`Serve`, `UpdateRecord`), anchor behind, migration included (test schema v2), a store where all devices were already revoked, and no store is created on `FirstRun` |
+| same file (forced exit) | Every boundary in the 7.4 table: `RecoveryConfirmed`, record `Set`/`Flush` (Pending), `BeforeMigration`/`AfterMigration`, `BeforeAnchor`/`AfterAnchor`, `BeforeCommit`/`AfterCommit`, `RecoveryBeforeFinish`, record `Set`/`Flush` (Active), `RecoveryDone`. After each point, a normal start is not Serve (except the last two cases), running `recover` again finishes it, and after it finishes all devices are revoked and the block is on |
+| same file (FORGET) | Succeeds with an empty folder or no folder; refused with a marker, `store.init`, `store`, an unknown file, a junction, or a loose ACL; `Delete(A/B)` and `DeleteFlush` failures and forced exit; after finishing, the first run's pin differs from before; records of other paths and parent keys are unchanged |
+| same file (restore) | After recovery, restoring a copy from before recovery (DB + anchor, whole folder) gives `Review`. A copy taken during Pending also gives `Review`. Moving the recovered folder to another path gives `NoRecord` |
+| `crates/bridge-storage/src/store/tests.rs` | Existing startup tests give the same results after the `inspect` split. Changed error wording |
+| new `crates/bridge-daemon/src/recover_tests.rs` | `recover::run` with injected input: screen items, name escaping, wrong text, end of input, or over 128 bytes → 8; the whole exit-code table; even if fixed ports are configured, neither port is bound during or after recovery |
+| new `crates/bridge-daemon/tests/recover_cli.rs` | Real process: if not a console, 2 and no folder is created; if Bridge is running on the same folder, 1 (`InUse`); with `--service-addr`, 2. Source check: `recover.rs` does not use `Bridge::open`/`start`/`start_network`/`TcpListener`/pairing |
+| Manual | Confirmation input in a real console, before and after Ctrl-C, closing the window |
 
-**되돌림 시험(일시적으로 바꿔 해당 시험이 실패하는지 확인)**
-1. `RevokedAll::check`에서 차단 검사를 뺀다 → 복구 후 차단 단언 실패.
-2. 폐기 커밋에서 기기 하나를 남긴다 → `check`가 `None`이 되어 9로 끝나야 하며, 성공을 기대하는 시험이 실패.
-3. `finish_review`를 마이그레이션 직후 호출하게 한다 → 증명 값이 없어 컴파일 실패. 시험용 우회 값을 만들면 "마이그레이션만으로 끝낼 수 없음" 시험 실패.
-4. 복구에서 일반 `ready()`를 쓴다 → 강제 종료 시험에서 폐기 전 상태가 Serve.
-5. `inspect(Recover)`가 `FirstRun`에서 store를 만든다 → `FirstRun` 시험 실패.
-6. 확인 문구를 `trim`한다 → 문구 시험 실패.
-7. FORGET에서 재검사를 뺀다 → 확인 뒤 파일을 넣는 시험 실패.
-8. 복원 탐지에서 기록 비교를 뺀다 → 복구 뒤 복원 시험 실패.
+**Reversal tests (temporarily change the code and confirm that the corresponding test fails)**
+1. Remove the block check from `RevokedAll::check` → the post-recovery block assertion fails.
+2. Leave one device unrevoked in the revocation commit → `check` returns `None` and should end with 9; the test expecting success fails.
+3. Make `finish_review` callable right after migration → compilation fails because there is no proof value. If a test bypass value is created, the "migration alone cannot finish" test fails.
+4. Use the normal `ready()` in recovery → in the forced-exit test, the pre-revocation state is Serve.
+5. `inspect(Recover)` creates a store on `FirstRun` → the `FirstRun` test fails.
+6. `trim` the confirmation text → the text test fails.
+7. Remove the re-check from FORGET → the test that adds a file after confirmation fails.
+8. Remove the record comparison from restore detection → the post-recovery restore test fails.
 
-### 7.8 슬라이스와 순서
+### 7.8 Slices and order
 
-1 → 2 → 3은 순서대로 한다. 4는 3과 함께 초안을 쓸 수 있지만 시험 결과는 실행한 뒤에만 적는다.
+Do 1 → 2 → 3 in order. 4 can be drafted together with 3, but test results are recorded only after they have been run.
 
-| # | 내용 | 파일 | 규모(대략) | 담당·리뷰 |
+| # | Content | Files | Size (approx.) | Owner and review |
 |---|---|---|---|---|
-| 1 | **판단과 허가.** `Decision` variant 변경, `RevokeRequest`/`RevokePermit`/`Reviewing`/`RevokedAll`, `begin_review`·`finish_review` 교체, `RecordStore::view`, `inspect(Purpose)` 분리, `Recovery::inspect`·`offer`(wildcard 없음)·`forget`, `lib.rs`의 `expect(dead_code)` 제거 | `record.rs`, `store.rs`, 새 `store/recovery.rs`, `lib.rs`, `record/tests.rs`, `store/tests.rs` | 코드 350줄, 시험 400줄 | senior-coder. **독립 리뷰(고위험)**: 시작 경로를 건드린다 |
-| 2 | **복구 커밋.** `recovery_prepare`, `revoke_all_commit`, `finish_recovery`, 새 `FaultPoint`(`RecoveryConfirmed`, `RecoveryBeforeFinish`, `RecoveryDone`), 7.4 중단 표와 복원·FORGET 시험 | `store/recovery.rs`, `store.rs`(FaultPoint), 새 `store/recovery/tests.rs`, `test_support.rs`(필요하면) | 코드 250줄, 시험 600줄 | senior-coder. **독립 리뷰(고위험)**: 폐기 증명과 중단 처리 |
-| 3 | **명령줄.** `recover` 인수, 콘솔 검사, 화면, escape, 확인, Ctrl-C, 종료 코드 8·9·10, `store_options` 재사용, 네트워크 없음 시험 | 새 `crates/bridge-daemon/src/recover.rs`, `recover_tests.rs`, `main.rs`, `exit.rs`, `bridge.rs`(`store_options` 공개 범위), 새 `tests/recover_cli.rs` | 코드 300줄, 시험 300줄 | senior-coder(확인과 네트워크 차단 때문). **독립 리뷰**, 4와 묶어도 됨 |
-| 4 | **문구와 문서.** `ReviewRequired`·`StoreRemoved` 문구, RECOVERY.md(표, "처음부터 다시 시작", 복구 절차, 종료 코드), ADR-0004, THREAT_MODEL T29/T30, SECURITY_REQUIREMENTS, SECURITY_TEST_RESULTS(실행한 것만), RELEASE_CHECKLIST, §7·§12의 `--recover`를 `recover`로 | `store.rs`(문구), `docs/` 아래 문서 | 문서 150줄 | implementer. 3과 묶어 리뷰 |
+| 1 | **Decisions and permits.** Change `Decision` variants, `RevokeRequest`/`RevokePermit`/`Reviewing`/`RevokedAll`, replace `begin_review`·`finish_review`, `RecordStore::view`, split `inspect(Purpose)`, `Recovery::inspect`·`offer` (no wildcard)·`forget`, remove `expect(dead_code)` in `lib.rs` | `record.rs`, `store.rs`, new `store/recovery.rs`, `lib.rs`, `record/tests.rs`, `store/tests.rs` | Code 350 lines, tests 400 lines | senior-coder. **Independent review (high risk)**: touches the startup path |
+| 2 | **Recovery commit.** `recovery_prepare`, `revoke_all_commit`, `finish_recovery`, new `FaultPoint` (`RecoveryConfirmed`, `RecoveryBeforeFinish`, `RecoveryDone`), the 7.4 interruption table, restore and FORGET tests | `store/recovery.rs`, `store.rs` (FaultPoint), new `store/recovery/tests.rs`, `test_support.rs` (if needed) | Code 250 lines, tests 600 lines | senior-coder. **Independent review (high risk)**: revocation proof and interruption handling |
+| 3 | **Command line.** `recover` arguments, console check, screen, escaping, confirmation, Ctrl-C, exit codes 8·9·10, reuse of `store_options`, no-network test | new `crates/bridge-daemon/src/recover.rs`, `recover_tests.rs`, `main.rs`, `exit.rs`, `bridge.rs` (`store_options` visibility), new `tests/recover_cli.rs` | Code 300 lines, tests 300 lines | senior-coder (because of the confirmation and network blocking). **Independent review**; may be combined with 4 |
+| 4 | **Wording and docs.** `ReviewRequired` and `StoreRemoved` wording; RECOVERY.md (table, "start over from scratch" (「처음부터 다시 시작」), recovery procedure, exit codes); ADR-0004; THREAT_MODEL T29/T30; SECURITY_REQUIREMENTS; SECURITY_TEST_RESULTS (only what was run); RELEASE_CHECKLIST; change `--recover` in §7 and §12 to `recover` | `store.rs` (wording), docs under `docs/` | Docs 150 lines | implementer. Review together with 3 |
 
-`crates/bridge-admin`과 admin IPC 문서는 이 작업에서 건드리지 않는다. 나중에 GUI가 복구를 제공하더라도 로컬에서 같은 허가 API만 쓰고 원격 확인은 두지 않는다.
+`crates/bridge-admin` and the admin IPC docs are not touched in this work. Even if a GUI later provides recovery, it uses only the same permit API locally and has no remote confirmation.
 
-### 7.9 소유자 결정(권장안대로 설계함)
+### 7.9 Owner decisions (designed according to the recommendations)
 
-| # | 질문 | 권장 |
+| # | Question | Recommendation |
 |---|---|---|
-| D1 | 최신 사본 없이 예전 사본을 받아들일 수 있나 | **예**, 모든 기기 폐기와 차단을 전제로. 아니면 최신 사본을 잃은 소유자는 같은 경로를 영영 쓸 수 없다. 화면은 최신 사본 복원을 먼저 권한다 |
-| D2 | 소유자가 무엇을 확인하나 | `REVOKE ALL <root 8자리>`, `FORGET <경로 id 8자리>`, 콘솔에서 한 번만. Bridge ID 입력 등을 더해도 보안 경계가 아니므로 추가하지 않는다 |
-| D3 | FORGET이 데이터 폴더나 DPAPI 키도 지우나 | **아니요.** 폴더는 소유자가 옮기고 필요하면 직접 지운다. 재귀 삭제 코드는 링크·하드 링크 위험만 늘린다. DPAPI 마스터 키는 Windows 사용자 전체의 것이라 지우면 다른 프로그램이 망가진다. 옮긴 폴더의 키 파일은 그 폴더와 함께 처리한다(SSD 완전 삭제는 보장하지 않음) |
-| D4 | `forget`을 별도 명령으로 둘까 | **아니요.** `recover` 하나가 판단에 맞는 것만 제시한다. 잘못된 명령을 고를 여지가 없다 |
-| D5 | 문제가 없을 때(`Serve`)도 `REVOKE ALL`을 제시하나 | **예**, "선택 사항"으로. 이미지·VM 복원 뒤에 필요하다(§7). generation 1(`CreateRecord`)에서는 폐기할 것이 없으므로 제시하지 않는다 |
-| D6 | 복구를 표시하는 새 감사 이벤트를 둘까 | **아니요(지금은).** `AuditEvent` 추가는 스키마 변경이고 예전 빌드가 읽지 못한다. `DeviceRevoked`와 `EmergencyLocked`로 충분하다 |
+| D1 | Can an older copy be accepted when no latest copy exists? | **Yes**, on the premise of revoking all devices and the block. Otherwise an owner who lost the latest copy could never use the same path again. The screen first recommends restoring the latest copy |
+| D2 | What does the owner confirm? | `REVOKE ALL <8 characters of root>`, `FORGET <8 characters of path id>`, once in the console. Adding things like typing the Bridge ID does not form a security boundary, so they are not added |
+| D3 | Does FORGET also delete the data folder or the DPAPI key? | **No.** The owner moves the folder and deletes it directly if needed. Recursive deletion code only adds link and hard-link risk. The DPAPI master key belongs to the whole Windows user, so deleting it would break other programs. The key file in a moved folder is handled together with that folder (complete deletion on SSDs is not guaranteed) |
+| D4 | Should `forget` be a separate command? | **No.** The single `recover` command offers only what fits the decision. There is no room to choose the wrong command |
+| D5 | Offer `REVOKE ALL` even when there is no problem (`Serve`)? | **Yes**, as "optional" (「선택 사항」). It is needed after an image or VM restore (§7). For generation 1 (`CreateRecord`), there is nothing to revoke, so it is not offered |
+| D6 | Add a new audit event to mark recovery? | **No (for now).** Adding `AuditEvent` is a schema change, and older builds cannot read it. `DeviceRevoked` and `EmergencyLocked` are enough |
 
-결정이 바뀌면 슬라이스 1을 시작하기 전에 이 부록을 고친다. D1·D3은 되돌리기 어려운 동작(폐기, 신원 재생성)에 관한 것이므로 특히 확인한다.
+If the decision changes, revise this appendix before starting slice 1. D1 and D3 concern hard-to-reverse actions (revocation, identity regeneration), so check them especially carefully.
 
-### 부록 7-가: 소유자 결정 (2026-12-02, 부록 7보다 우선)
-- **D1: 최신 사본이 없으면 예전 사본으로 복구하지 않는다(소유자 결정, 부록 7의 권장안과 다름).**
-  - 롤백·분기·복원이 감지된 저장소는 모든 기기 폐기(REVOKE ALL) 방식으로도 받아들이지 않는다.
-  - 소유자가 할 수 있는 일은 두 가지다.
-    1. 최신 사본(DB+anchor 또는 데이터 폴더 전체)을 다시 넣고 정상적으로 시작한다.
-    2. FORGET으로 처음부터 다시 시작하고 모든 폰을 다시 페어링한다.
-  - REVOKE ALL은 롤백 증거가 없는 검토 사유에만 허용한다. 예를 들면 기록이 없거나 손상됐지만 DB와 anchor가 일치하는 경우다. 사유별 허용 여부는 1단계 구현에서 표로 정하고 리뷰를 받는다.
-  - 롤백 가능성을 배제할 수 없는 사유는 허용하지 않는다.
-- **D3: FORGET은 HKCU의 복원 감지 기록 값 두 개만 지운다.** 데이터 폴더는 소유자가 직접 다른 곳으로 옮긴다. DPAPI 키는 지우지 않는다.
-- D2, D4, D5, D6은 부록 7의 권장안을 따른다. 다만 D5(정상 상태에서도 REVOKE ALL 제공)는 D1에 맞춰 롤백 증거가 없는 경우에만 제공한다.
+### Appendix 7-A: Owner decisions (2026-12-02, takes precedence over Appendix 7)
+- **D1: If no latest copy exists, do not recover from an older copy (owner decision, differs from the recommendation in Appendix 7).**
+  - Even REVOKE ALL does not accept a store where rollback, fork, or restore has been detected.
+  - The owner can do only two things:
+    1. Put back the latest copy (DB+anchor or the whole data folder) and start normally.
+    2. Start over with FORGET and pair all phones again.
+  - REVOKE ALL is allowed only for review reasons with no rollback evidence. For example, when the record is missing or damaged but the DB and anchor match. Whether each reason is allowed is set as a table during slice 1 implementation and reviewed.
+  - Reasons where rollback cannot be ruled out are not allowed.
+- **D3: FORGET deletes only the two rollback-record values in HKCU.** The owner moves the data folder to another location directly. The DPAPI key is not deleted.
+- D2, D4, D5 and D6 follow the recommendations in Appendix 7. However, D5 (offer REVOKE ALL even in the normal state) is offered only when there is no rollback evidence, in line with D1.
 
-#### 7-가 표: 사유별 복구 동작 (1단계 구현, 2026-12-02, 리뷰 전)
-코드: `record.rs`의 `review_action`, `store/recovery.rs`의 `offer`·`refuse`. 모두 wildcard 없는 match다. "최신 사본만"은 그 경로에 최신 사본을 되돌리는 것 외에는 폴더를 옮기고(기록이 남아 있으면 FORGET) 처음부터 다시 시작하는 방법뿐이라는 뜻이다. "FORGET만"은 어떤 사본을 되돌려도 통과하지 못한다는 뜻이다.
+#### 7-A table: recovery action per reason (slice 1 implementation, 2026-12-02, before review)
+Code: `review_action` in `record.rs`, `offer` and `refuse` in `store/recovery.rs`. All are matches without a wildcard. "Latest copy only" means that on that path the only way is to restore a latest copy, or to move the folder and start over (FORGET, if a record remains). "FORGET only" means that no copy can pass, however it is restored.
 
-| 판단 | 사유 | 동작 | 근거 |
+| Decision | Reason | Action | Basis |
 |---|---|---|---|
-| Review | `NoRecord` | 최신 사본만 | 옮기거나 복사한 예전 사본, FORGET 뒤 되돌린 예전 사본, 이미지 복원으로 볼륨 ID가 바뀐 경우가 모두 이렇게 보인다. DB와 anchor는 함께 복원되므로 둘이 일치해도 예전 사본이 아니라는 증거가 아니다 |
-| Review | `NoReadableRecord` | FORGET만 | 읽을 수 없는 값이 더 새로운 generation이었을 수 있다. generation 2 이상인 어떤 사본도 같은 결과가 된다 |
-| Review | `RecoveryUnfinished` | FORGET만 | `ReviewPending`에는 generation과 root가 없어 그 뒤 store가 바뀌었는지 알 수 없다. 무엇을 되돌려도 Pending이 최신으로 남는다 |
-| Review | `DifferentStore` | 최신 사본만 | 다른 store로 바뀌었다(교체나 복원) |
-| Review | `DamagedSlot` | 최신 사본만 | 손상된 값이 더 새로운 기록이었을 수 있다. 그렇다면 그 사본은 한 커밋 앞서므로 통과한다 |
-| Review | `Mismatch` | 최신 사본만 | 예전, 분기, 연결되지 않음, 두 커밋 이상 앞섬: 롤백이나 분기의 증거 |
-| Review | `ImpossibleSlots` | FORGET만 | 이 프로그램이 함께 쓰지 않는 두 값. 어떤 사본에도 그대로 남는다 |
-| Serve, UpdateRecord | — | REVOKE ALL(선택) | 기록과 일치하거나 정상적인 한 커밋 차이. 탐지할 수 있는 롤백 증거가 없다(D5) |
-| CreateRecord, FirstRun | — | 할 일 없음 | store를 만들지 않는다(R4) |
-| StoreRemoved | — | FORGET(또는 최신 사본) | 빈 폴더와 남은 기록 |
-| Refuse | `NewerRecordFormat`, `UnknownRecord`, `NewerRecordVersion` | 거부 | 새 버전이 썼을 수 있다. 최신 Bridge 설치. 기록을 지우지 않는다 |
-| Refuse | `StoreMissing`, `InterruptedFirstRun`, `UnexpectedContents`, `InvalidStore`, `AnchorMismatch`, `ImpossibleStore`, `OutOfDate` | 거부 | 시작과 같은 오류와 조치. 폐기로 고칠 수 없다 |
+| Review | `NoRecord` | Latest copy only | A copied or moved older copy, an older copy restored after FORGET, and a volume ID changed by image restore all look like this. DB and anchor are restored together, so even when both match, that is not evidence that it is not an older copy |
+| Review | `NoReadableRecord` | FORGET only | An unreadable value may have been a newer generation. Any copy at generation 2 or later gives the same result |
+| Review | `RecoveryUnfinished` | FORGET only | `ReviewPending` has no generation or root, so it is impossible to tell whether the store changed afterward. Whatever is restored, Pending remains the latest |
+| Review | `DifferentStore` | Latest copy only | Changed to a different store (replacement or restore) |
+| Review | `DamagedSlot` | Latest copy only | The damaged value may have been a newer record. In that case that copy is one commit ahead, so it passes |
+| Review | `Mismatch` | Latest copy only | Older, forked, not connected, or two or more commits ahead: evidence of rollback or fork |
+| Review | `ImpossibleSlots` | FORGET only | Two values this program does not write together. They remain as they are in any copy |
+| Serve, UpdateRecord | — | REVOKE ALL (optional) | Matches the record, or a normal one-commit difference. There is no detectable rollback evidence (D5) |
+| CreateRecord, FirstRun | — | Nothing to do | Does not create a store (R4) |
+| StoreRemoved | — | FORGET (or latest copy) | Empty folder with a remaining record |
+| Refuse | `NewerRecordFormat`, `UnknownRecord`, `NewerRecordVersion` | Refuse | A newer version may have written it. Install the latest Bridge. Do not delete the record |
+| Refuse | `StoreMissing`, `InterruptedFirstRun`, `UnexpectedContents`, `InvalidStore`, `AnchorMismatch`, `ImpossibleStore`, `OutOfDate` | Refuse | Same errors and actions as startup. Cannot be fixed by revocation |
 
-- **REVOKE ALL을 허용하는 검토 사유는 없다.** 소유자의 예시("기록이 없거나 손상됐지만 DB와 anchor가 일치")는 롤백을 배제하지 못한다. DB와 anchor는 같이 복원되기 때문이다. 허용하려면 소유자가 그 위험을 받아들인다고 다시 결정해야 하며, 그때는 `review_action`의 한 행과 시험의 기대값만 바꾼다.
-- **2단계 전에 정할 것:** 자발적 REVOKE ALL이 중간에 멈추면 `RecoveryUnfinished`가 되고, 위 표에 따라 FORGET 외에는 방법이 없다. 이 상태로 2단계를 배포하면 정전 한 번에 신원을 잃는다. 선택지: (가) Pending 기록에 확인 시점의 generation·root를 담는 새 형식(기록 형식 변경, 별도 설계), (나) 복구에서 마이그레이션을 금지하고 다른 슬롯의 Active와 정확히 이어지는 경우만 다시 실행 허용(`decide` 변경), (다) 이 위험을 받아들임. 권장은 (가)다.
+- **There is no review reason for which REVOKE ALL is allowed.** The owner's example ("record missing or damaged but DB and anchor match") does not rule out rollback, because the DB and anchor are restored together. To allow it, the owner must decide again to accept that risk; then only one row of `review_action` and the expected value in the tests would change.
+- **To decide before Step 2:** If a voluntary REVOKE ALL stops partway, it becomes `RecoveryUnfinished`, and per the table above the only option is FORGET. Deploying Step 2 in this state would lose the identity on a single power loss. Options: (a) a new format where the Pending record holds the generation and root at confirmation time (a record format change, separate design); (b) forbid migration during recovery and allow re-running only when it exactly chains onto the Active in the other slot (change `decide`); (c) accept this risk. (a) is recommended.
 
-### 부록 7-나: 1단계 결과에 따른 범위 축소 (2026-12-02, 부록 7과 7-가보다 우선)
-- 1단계의 결정표에 따르면 D1에서는 **어떤 검토 사유에서도 롤백 가능성을 배제할 수 없다.** 따라서 REVOKE ALL로 복구할 수 있는 사유가 없다. 7-가에 예로 든 "기록 손상 + DB·anchor 일치"도 같다. DB와 anchor를 함께 되돌리면 둘은 여전히 일치하기 때문이다. 예시가 틀렸고 7-가 표가 맞다.
-- **정상 상태에서 선택적으로 하는 REVOKE ALL(D5)도 없앤다.** 실행 중인 Bridge에서 기기 폐기와 긴급 차단으로 같은 결과를 얻을 수 있다. 이 기능이 중간에 끊기면 FORGET 말고는 빠져나갈 방법이 없고, 막으려면 기록 형식을 바꿔야 한다.
-- **4단계에서 남은 일**
-  - `recover` 명령: 저장소를 읽기만 하고 진단한 뒤 원인과 선택지(최신 사본, FORGET, 최신 Bridge 설치)를 보여준다.
-  - FORGET: HKCU 기록 값 두 개만 삭제하며, 입력 확인을 거친다.
-  - 메시지(R5)와 RECOVERY.md를 고친다.
-  - 부록 7의 2단계(REVOKE ALL 커밋)는 하지 않는다.
-- 1단계에서 만든 REVOKE ALL 관련 타입(`RevokeRequest`, `RevokePermit`, `Reviewing`, `RevokedAll`, `begin_review`/`finish_review`의 복구 경로)은 쓰이지 않으면 제거한다. 남아 있는 경로로 다시 열릴 수 없게 하기 위해서다.
+### Appendix 7-B: Scope reduction after the results of Step 1 (2026-12-02, takes precedence over Appendix 7 and 7-A)
+- According to the decision table of Step 1, under D1 **rollback cannot be ruled out for any review reason.** So there is no reason for which recovery can be done with REVOKE ALL. The "record damaged + DB/anchor match" example given in 7-A is the same. Restoring the DB and anchor together still leaves them matching. The example was wrong, and the 7-A table is correct.
+- **The optional REVOKE ALL in the normal state (D5) is also removed.** The same result can be obtained on a running Bridge by revoking devices and emergency blocking. If this feature stops partway, the only way out is FORGET, and preventing that would require changing the record format.
+- **Remaining work in Step 4**
+  - `recover` command: only reads the store, diagnoses it, and then shows the cause and the options (latest copy, FORGET, installing the latest Bridge).
+  - FORGET: deletes only the two HKCU record values, and goes through input confirmation.
+  - Fix the message (R5) and RECOVERY.md.
+  - Step 2 of Appendix 7 (REVOKE ALL commit) is not done.
+- The REVOKE ALL-related types created in Step 1 (`RevokeRequest`, `RevokePermit`, `Reviewing`, `RevokedAll`, and the recovery path of `begin_review`/`finish_review`) are removed if unused. This ensures they cannot be reopened through any remaining path.
 
-#### 7-나 구현 결과 (2026-12-02, 독립 리뷰 전)
-- **지운 것:** `RevokeRequest`, `RevokePermit`, `Reviewing`, `RevokedAll`, `RevokeKind`, `ReviewRequest`, `ReviewOffer`, `Matching`의 facts, `MissingCommit::voluntary`, `ReviewAction::RevokeAll`, `begin_review`·`finish_review`와 `reviewing` 상태, `lib.rs`의 재공개. `begin_review`·`finish_review`는 1단계 이전(3단계)에도 REVOKE ALL 복구만을 위한 것이었으므로 남긴 것은 없다. `Decision::Serve`와 `Decision::Review(ReviewReason)`는 facts를 담지 않는다(R3은 허가를 위한 것이었다). `State::ReviewPending`은 예전 개발 빌드가 쓴 값을 읽기 위해서만 남겼다(쓰는 코드는 시험 전용).
-- **결정표(wildcard 없음):** `Serve`→할 일 없음(일치), `UpdateRecord`→할 일 없음(한 커밋 차이), `FirstRun`·`CreateRecord`→할 일 없음, `Review`의 `NoRecord`·`DifferentStore`·`DamagedSlot`·`Mismatch`→최신 사본만, `NoReadableRecord`·`RecoveryUnfinished`·`ImpossibleSlots`→FORGET만, `StoreRemoved`→최신 사본 또는 FORGET, `Refuse`→시작과 같은 오류(더 새로운 기록이면 최신 Bridge 설치). 검토 사유가 "최신 사본 또는 FORGET"으로 가는 행은 없다. FORGET은 저장소를 옮긴 빈 폴더에서만 가능하기 때문이다.
-- **FORGET:** `StoreRemoved`(잠금 파일만 있는 폴더)에서만. 콘솔에서 정확한 `FORGET <경로 id 8자리>`. 지우기 전에 같은 잠금 아래 폴더, 키 경로(링크·권한), 키 내용(하위 키와 `A`·`B` 외 값 없음), 두 값(바이트 비교)을 다시 확인. 순서는 아래 리뷰 후 수정을 따른다.
-- **`recover` 명령:** `crates/bridge-daemon/src/recover.rs`. 종료 코드 0, 1, 2, 8(확인 안 함), 9(FORGET 미완료), 10(할 일 없음), 11(검토, 여기서 할 일 없음). R5 문구는 `agettalk-bridge recover`를 가리킨다. 실제 콘솔 입력·Ctrl-C·창 닫기는 수동 확인 전이다.
+#### 7-B implementation results (2026-12-02, before independent review)
+- **Removed:** `RevokeRequest`, `RevokePermit`, `Reviewing`, `RevokedAll`, `RevokeKind`, `ReviewRequest`, `ReviewOffer`, the facts of `Matching`, `MissingCommit::voluntary`, `ReviewAction::RevokeAll`, `begin_review`·`finish_review` and the `reviewing` state, and the re-export in `lib.rs`. Before Step 1 (that is, Step 3), `begin_review`·`finish_review` were used only for REVOKE ALL recovery, so nothing remains. `Decision::Serve` and `Decision::Review(ReviewReason)` no longer carry facts (R3 was for the permit). `State::ReviewPending` is kept only to read values written by an older development build (the code that writes it is test-only).
+- **Decision table (no wildcard):** `Serve` → nothing to do (matches); `UpdateRecord` → nothing to do (one-commit difference); `FirstRun`·`CreateRecord` → nothing to do; `Review`'s `NoRecord`·`DifferentStore`·`DamagedSlot`·`Mismatch` → latest copy only; `NoReadableRecord`·`RecoveryUnfinished`·`ImpossibleSlots` → FORGET only; `StoreRemoved` → latest copy or FORGET; `Refuse` → same errors as startup (install the latest Bridge if the record is newer). No row of review reasons leads to "latest copy or FORGET," because FORGET is possible only from an empty folder from which the store has been moved.
+- **FORGET:** only in `StoreRemoved` (a folder containing only the lock file). On the console, the exact `FORGET <8-digit path id>`. Before deleting, under the same lock, re-check the folder, the key path (links and permissions), the key contents (no values other than the subkeys and `A`·`B`), and the two values (byte comparison). The order follows the post-review fix below.
+- **`recover` command:** `crates/bridge-daemon/src/recover.rs`. Exit codes 0, 1, 2, 8 (not confirmed), 9 (FORGET not finished), 10 (nothing to do), 11 (review, nothing to do here). The R5 message points to `agettalk-bridge recover`. Real console input, Ctrl-C and closing the window are before manual confirmation.
 
-#### 7-나 리뷰 후 수정 (2026-12-02, 재리뷰 전)
-- **FORGET 삭제 순서:** 예전에는 "최신 유효 값"의 반대쪽을 먼저 지웠다. 그런데 최신 값은 유효한 값만 보고 정하므로, 유효 N + 손상(N+1이었을 수 있음)에서 손상 값을 먼저 지운 뒤 멈추면 N만 남고, 되돌린 N 사본이 `Serve`가 됐다(FORGET 전에는 `DamagedSlot`으로 거부). 이제 `record.rs::forget_order`가 **유효 값을 먼저(오래된 것 먼저), 손상 값을 마지막에** 지운다. flush 지점 이름은 `DeleteFlushFirst`. 첫 삭제 뒤 남는 것과 그때의 판단:
+#### 7-B fixes after review (2026-12-02, before re-review)
+- **FORGET deletion order:** Previously, the opposite of the "latest valid value" was deleted first. But the latest value is decided by looking only at valid values, so with valid N + damaged (which may have been N+1), if the damaged value was deleted first and then it stopped, only N remained, and a copy restored to N became `Serve` (before FORGET it was refused as `DamagedSlot`). Now `record.rs::forget_order` deletes **valid values first (older first), and damaged values last**. The flush point name is `DeleteFlushFirst`. What remains after the first deletion and the decision at that point:
 
-| 두 값(어느 쪽이든) | 먼저 | 남는 것 | 빈 폴더 | 되돌린 사본 |
+| Two values (either way) | First | Remains | Empty folder | Restored copy |
 |---|---|---|---|---|
-| 유효 N-1, 유효 N | N-1 | 유효 N | `StoreRemoved` | N `Serve`, N+1 연결 `UpdateRecord`(전과 같음), 예전 `Mismatch` |
-| 유효 N, 손상 | 유효 | 손상 | `StoreRemoved` | generation 2 이상 모두 `NoReadableRecord`(N은 전에 `DamagedSlot`, N+1은 `UpdateRecord`) |
-| 손상, 손상 | `A` | 손상 | `StoreRemoved` | `NoReadableRecord`(전과 같음) |
-| 유효, 없음 | 유효 | 없음 | 첫 실행 | `NoRecord` |
-| 손상, 없음 | 없음(변화 없음) | 손상 | `StoreRemoved` | `NoReadableRecord`(전과 같음) |
-| Active, 더 새로운 Pending | Active | Pending | `StoreRemoved` | `RecoveryUnfinished` 또는 `DifferentStore`(전과 같음) |
-| Pending, 더 새로운 Active | Pending | Active | `StoreRemoved` | 첫 행과 같음 |
-| 함께 쓰지 않는 두 유효 값 | 오래된 쪽 | 다른 쪽 | `StoreRemoved` | 남은 값과 맞는 사본 `Serve`(전에는 `ImpossibleSlots`/`DifferentStore`) |
+| valid N-1, valid N | N-1 | valid N | `StoreRemoved` | N `Serve`, N+1 connected `UpdateRecord` (same as before), older `Mismatch` |
+| valid N, damaged | valid | damaged | `StoreRemoved` | All copies at generation 2 or later `NoReadableRecord` (N was `DamagedSlot` before, N+1 is `UpdateRecord`) |
+| damaged, damaged | `A` | damaged | `StoreRemoved` | `NoReadableRecord` (same as before) |
+| valid, none | valid | none | first run | `NoRecord` |
+| damaged, none | none (no change) | damaged | `StoreRemoved` | `NoReadableRecord` (same as before) |
+| Active, newer Pending | Active | Pending | `StoreRemoved` | `RecoveryUnfinished` or `DifferentStore` (same as before) |
+| Pending, newer Active | Pending | Active | `StoreRemoved` | Same as the first row |
+| two valid values that do not follow from each other | older one | other one | `StoreRemoved` | A copy matching the remaining value `Serve` (before, `ImpossibleSlots`/`DifferentStore`) |
 
-  - 마지막 행만 멈춤 때문에 거부되던 사본이 열린다. 이 프로그램은 그런 쌍을 쓰지 않는다(같은 사용자의 변조나 프로그램 오류만, 범위 밖). 레지스트리에는 두 값을 한 번에 지울 트랜잭션이 없다.
-  - generation 1 사본은 유효 값이 남지 않은 모든 상태에서 받아들인다(`CreateRecord`). generation 1에는 기기도 긴급 차단도 없으므로 의도된 동작이다.
-  - 시험: Pending이 오래된 쌍을 뺀 모든 행을 실제 `Store`·레지스트리·자식 프로세스 강제 종료로 시험한다(`store::recovery::tests::forget_stopped_*`, 각 단계 앞과 끝, 되돌린 사본의 판단 포함). 순서 자체는 `record::tests::forgetting_deletes_valid_records_oldest_first_and_damage_last`가 Pending이 오래된 쌍까지 확인한다.
-- **시작 문구:** `ReviewRequired`는 선택지를 말하지 않고 "`agettalk-bridge recover` to see which options apply here"만 안내한다. `NoReadableRecord`·`RecoveryUnfinished`·`ImpossibleSlots`에서는 어떤 사본도 통과하지 못하기 때문이다. 사유별 선택지는 `recover`만 보여 준다.
-- **미리 입력한 줄:** `recover`는 질문 뒤 읽기 직전에 `FlushConsoleInputBuffer`로 콘솔 입력 버퍼를 비운다. 실패하면 읽지 않고 확인 안 함(8). 실제 콘솔에서 버려지는지는 수동 확인 전이다.
-- **확인 뒤 Ctrl-C:** 답을 읽은 뒤 `Checking the answer` 문구를 내고, 그 뒤의 Ctrl-C는 읽지 않는다(시험 있음).
+  - A copy that was refused because only the last row was missing now opens. This program does not write such a pair (only the same user's tampering or program errors, which are out of scope). The registry has no transaction that can delete two values at once.
+  - A generation 1 copy is accepted in every state where no valid value remains (`CreateRecord`). Generation 1 has no devices and no emergency block, so this is the intended behavior.
+  - Tests: all rows except the one where Pending hides the older pair are tested with the real `Store`, the registry, and forced exit of a child process (`store::recovery::tests::forget_stopped_*`, before and after each step, including the decision for the restored copy). The order itself is checked by `record::tests::forgetting_deletes_valid_records_oldest_first_and_damage_last`, which also checks the Pending-hides-older-pair case.
+- **Startup message:** `ReviewRequired` does not name the options; it only guides the user with "`agettalk-bridge recover` to see which options apply here", because no copy passes in `NoReadableRecord`, `RecoveryUnfinished`, or `ImpossibleSlots`. Only `recover` shows the options for each reason.
+- **Input typed ahead:** before reading, `recover` clears the console input buffer with `FlushConsoleInputBuffer` after the question. If this fails, it does not read and does not confirm (8). Whether the buffer is actually discarded in a real console is still pending manual confirmation.
+- **Ctrl-C after confirmation:** After the answer is read, it prints the `Checking the answer` message, and Ctrl-C after that is not read (there is a test).
 
-## 부록 8: 스키마 2, 기기 키 지문 (2026-12-03, 구현 에이전트 보고, 독립 리뷰 전)
-- **무엇:** 기기 기록에 `device_spki_fingerprint`(nullable)를 더했다(admin-gui.md 3.3). **SQL 열이 아니라 봉인된 기기 기록 안의 필드다.** 다른 필드처럼 봉인되고 root가 덮으므로 변조·되돌림이 드러난다. 평문 SQL 열이면 root 밖이라 인증되지 않는다. 그래서 `db::V2`는 테이블을 더하지 않는 빈 단계이고, 스키마 2의 의미는 "기기 기록에 이 필드가 반드시 있다(문자열 또는 `null`)"이다. 스키마 1 기록은 이 필드가 없어야 하고, 스키마 2 기록은 반드시 있어야 한다(`deny_unknown_fields`, 빠지면 손상으로 거부). 스키마 1 저장소에 알려진 지문을 쓰려 하면 조용히 버리지 않고 `Encode` 오류다.
-- **마이그레이션:** 기존 규칙 그대로다. `finish_start`의 단계마다 `catch_up` → `migrate_one`(한 트랜잭션에서 모든 기록을 새 버전으로 다시 봉인, 이때 기존 기기는 `null`로 쓰임) → anchor → `advance`. `user_version`은 2가 되고, 스키마 1 빌드는 스키마 2 저장소를 `NewerSchema { found: 2, supported: 1 }`로 거부하며 건드리지 않는다(손상으로 읽지 않음). 기존 기기는 `null`로 남고 화면은 "알 수 없음"을 보여 준다. 지문을 나중에 채우는 경로는 없다(만들어 내지 않음).
-- **시험:** `db::tests::device_records_have_the_form_of_their_schema`(두 형식, 교차 거부, 스키마 1의 지문 거부, 상태 왕복), `store::tests::a_schema_1_store_migrates_to_2_and_keeps_its_devices_without_a_fingerprint`(열기 → 마이그레이션 → 다시 열기, 지문 왕복, 폐기 뒤 유지), `newer_schema_is_refused_and_untouched`(실제 스키마 2와 스키마 1 빌드), 새 단계만의 중단 지점 시험 `record::tests::a_stop_at_any_boundary_of_the_migration_to_schema_2_never_needs_a_review`(프로세스 안, 13개 경계)와 `a_process_killed_while_migrating_to_schema_2_never_needs_a_review`(자식 프로세스 강제 종료, 13개 경계). 둘 다 `BeforeMigration`·`AfterMigration`·`AfterRecord`를 지나고 다음 시작이 검토 없이 끝남을 확인한다. 시험용 스키마(`SCHEMA_3`, `TEST_SCHEMA_2`)는 실제 스키마 뒤에 단계를 붙이도록 바꿨다(세대 수는 같음).
+## Appendix 8: Schema 2, device key fingerprint (2026-12-03, implementation agent report, before independent review)
+- **What:** Added `device_spki_fingerprint` (nullable) to the device record (admin-gui.md 3.3). **It is a field inside the sealed device record, not an SQL column.** Like the other fields, it is sealed and covered by the root, so tampering and rollback are revealed. A plaintext SQL column would be outside the root and not authenticated. So `db::V2` is an empty step that adds no table, and the meaning of schema 2 is "the device record must contain this field (a string or `null`)". A schema 1 record must not have this field, and a schema 2 record must have it (`deny_unknown_fields`; if missing, it is refused as damaged). Writing a known fingerprint into a schema 1 store is not silently dropped; it is an `Encode` error.
+- **Migration:** The existing rule as is. At each step of `finish_start`: `catch_up` → `migrate_one` (in one transaction all records are re-sealed in the new version; existing devices are written as `null`) → anchor → `advance`. `user_version` becomes 2. A schema 1 build refuses a schema 2 store with `NewerSchema { found: 2, supported: 1 }` and does not touch it (it is not read as damaged). Existing devices remain `null`, and the screen shows "unknown" (「알 수 없음」). There is no path that fills in fingerprints later (they are not made up).
+- **Tests:** `db::tests::device_records_have_the_form_of_their_schema` (both forms, cross-refusal, refusal of fingerprints in schema 1, state round trip), `store::tests::a_schema_1_store_migrates_to_2_and_keeps_its_devices_without_a_fingerprint` (open → migrate → reopen, fingerprint round trip, kept after revocation), `newer_schema_is_refused_and_untouched` (real schema 2 and a schema 1 build), and the interruption-point tests for the new step only: `record::tests::a_stop_at_any_boundary_of_the_migration_to_schema_2_never_needs_a_review` (in-process, 13 boundaries) and `a_process_killed_while_migrating_to_schema_2_never_needs_a_review` (forced exit of a child process, 13 boundaries). Both pass through `BeforeMigration`, `AfterMigration`, and `AfterRecord`, and confirm that the next start finishes without review. The test schemas (`SCHEMA_3`, `TEST_SCHEMA_2`) were changed to add steps after the real schema (the number of generations is the same).
 
-## 부록 9: 스키마 3, SSH·DB 설정 기록 (2026-12-03, S5-1 구현 에이전트 보고, 독립 리뷰 전)
-- **무엇:** `db::V3`가 테이블 5개(`profile`, `host_key`, `ssh_key`, `approval_key`, `room`, 모두 `id TEXT PRIMARY KEY, body BLOB`)를 더한다. 기록 형식은 `crates/bridge-storage/src/rooms.rs`. 기기처럼 **봉인된 기록**이고(스키마·테이블·행 ID가 AAD), root가 행 해시를 모두 덮는다(테이블 태그 3~7, 다시 쓰지 않음). 모든 필드가 기록 안에 있고 평문 열은 없다. `null`일 수 있는 필드도 반드시 있어야 하고(`present`), 모르는 필드는 거부, 크기 상한(SSH 키 16 KiB, TLS 인증서 16 KiB 등). 호스트 키와 승인 키의 행 ID는 내용에서 만든다(주소가 행 ID에 드러나지 않음, 같은 키는 한 번만). 읽을 때 행 ID가 내용과 다르면 손상.
-- **삭제:** 기기·상태와 달리 이 기록은 지울 수 있다(잊은 호스트 키, 지운 SSH 키, 폐기한 승인 키). 삭제도 커밋 하나이고 root가 바뀐다. `Change`에 삭제 목록이 생겼고, 지울 행이 DB에 없으면 커밋하지 않는다. 기기·상태 행 삭제는 여전히 `Encode` 오류.
-- **API:** `Loaded.rooms`, `StoreHandle::save_rooms(Vec<RoomsOp>)`(없는 기록 삭제·형식이 틀린 기록·폐기되었거나 없는 기기의 승인 키는 `Refused`, 아무것도 쓰지 않음). `revoke_device`는 그 기기의 승인 키를 같은 커밋에서 지운다.
-- **마이그레이션:** 기존 규칙 그대로(`finish_start`: 단계마다 `catch_up` → `migrate_one` → anchor → `advance`). 스키마 2 저장소에는 이 기록이 없으므로 테이블 생성과 전체 재봉인만 한다. 스키마 2 빌드는 스키마 3 저장소를 `NewerSchema { found: 3, supported: 2 }`로 거부하고 건드리지 않는다.
-- **시험:** `store::tests::room_records_round_trip_through_a_restart`, `room_records_are_sealed_and_covered_by_the_root`(평문 없음, 이전 행 되돌림·행 삭제 → 손상), `revoking_a_device_removes_its_approval_keys`, `newer_schema_is_refused_and_untouched`(스키마 3 + 스키마 2 빌드 추가), 중단 지점 `record::tests::a_stop_at_any_boundary_of_the_migration_to_schema_3_never_needs_a_review`와 `a_process_killed_while_migrating_to_schema_3_never_needs_a_review`(스키마 2 시험과 같은 함수로 일반화). 시험용 스키마(`SCHEMA_3`, `TEST_SCHEMA_2`, `SCHEMA_2`)는 실제 스키마 뒤에 단계를 붙이도록 `V3`를 넣었다.
+## Appendix 9: Schema 3, SSH and DB setting records (2026-12-03, S5-1 implementation agent report, before independent review)
+- **What:** `db::V3` adds 5 tables (`profile`, `host_key`, `ssh_key`, `approval_key`, `room`, each `id TEXT PRIMARY KEY, body BLOB`). The record format is in `crates/bridge-storage/src/rooms.rs`. Like devices, these are **sealed records** (the schema, table, and row ID are the AAD), and the root covers all row hashes (table tags 3–7, not rewritten). Every field is inside the record, with no plaintext columns. Fields that may be `null` must still be present (`present`); unknown fields are refused; size caps apply (SSH key 16 KiB, TLS certificate 16 KiB, etc.). Row IDs for host keys and approval keys are derived from the content (the address is not revealed in the row ID; the same key appears only once). When reading, if the row ID differs from the content, it is damaged.
+- **Deletion:** Unlike devices and state, these records can be deleted (a forgotten host key, a deleted SSH key, a revoked approval key). Deletion is also one commit, and the root changes. `Change` now has a deletion list; if the rows to delete are not in the DB, no commit is made. Deleting device or state rows still gives an `Encode` error.
+- **API:** `Loaded.rooms`, `StoreHandle::save_rooms(Vec<RoomsOp>)` (deleting a record that does not exist, a record of the wrong form, or an approval key of a revoked or nonexistent device returns `Refused` and writes nothing). `revoke_device` also deletes that device's approval keys in the same commit.
+- **Migration:** The existing rule as is (`finish_start`: at each step `catch_up` → `migrate_one` → anchor → `advance`). A schema 2 store has none of these records, so only table creation and a full re-seal are done. A schema 2 build refuses a schema 3 store with `NewerSchema { found: 3, supported: 2 }` and does not touch it.
+- **Tests:** `store::tests::room_records_round_trip_through_a_restart`, `room_records_are_sealed_and_covered_by_the_root` (no plaintext; rolling back a previous row or deleting a row → damaged), `revoking_a_device_removes_its_approval_keys`, `newer_schema_is_refused_and_untouched` (schema 3 + schema 2 build added), interruption points `record::tests::a_stop_at_any_boundary_of_the_migration_to_schema_3_never_needs_a_review` and `a_process_killed_while_migrating_to_schema_3_never_needs_a_review` (generalized from the same functions as the schema 2 tests). The test schemas (`SCHEMA_3`, `TEST_SCHEMA_2`, `SCHEMA_2`) were given `V3` so steps are attached after the real schema.

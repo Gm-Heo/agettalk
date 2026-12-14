@@ -52,7 +52,7 @@ independent security review.
 
 이 프로젝트는 **출시 전이며 독립적인 보안 검토를 받지 않았습니다.** 실제 데이터와 운영 환경에 쓰지 마세요. 검증 범위와
 미검증 항목은 [SECURITY_TEST_RESULTS](docs/security/SECURITY_TEST_RESULTS.md)와
-[README](README.md#플랫폼-상태)에 있습니다.
+[README](README.md#platform-status)에 있습니다.
 
 ## 관련 문서
 

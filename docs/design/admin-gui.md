@@ -1,473 +1,473 @@
-> 상태: **설계안이며 아직 구현하지 않았다** (2026-12-02). 코드를 읽기만 했고 빌드와 시험은 하지 않았다. 근거 문서: `admin-ipc-and-gui.md`의 §4, §5, A14~A30-가, `storage-rollback-and-acl.md`의 부록 5~7-나, `RECOVERY.md`, `crates/bridge-admin`의 공개 API. **이 문서와 내용이 다르면 `admin-ipc-and-gui.md`의 부록을 따른다.**
+> Status: **Design proposal, not yet implemented** (2026-12-02). Only the code was read; no build or test was run. Basis documents: §4, §5, and A14~A30-가 of `admin-ipc-and-gui.md`, appendices 5~7-나 of `storage-rollback-and-acl.md`, `RECOVERY.md`, and the public API of `crates/bridge-admin`. **If this document differs from them, follow the appendices of `admin-ipc-and-gui.md`.**
 
-# PC 관리 GUI 설계 (`agettalk-desktop`)
+# PC management GUI design (`agettalk-desktop`)
 
-## 0. 요약
-- 위치는 `apps/desktop`이고 eframe 0.37과 glow를 쓴다. 화면에 무엇을 보일지 판단하는 코드는 egui에 의존하지 않는 **view-model crate**(`crates/admin-view`)에 둔다. egui는 그 결과를 그리기만 한다.
-- GUI는 이미 실행 중인 Bridge에 연결하고, 연결된 Bridge가 없으면 소유자가 누른 [Bridge 시작]으로 GUI 옆의 `agettalk-bridge.exe`를 분리 실행한다(§5 B, 2026-12-03 구현).
-- GUI는 아무것도 자동으로 하지 않는다. 긴급 차단 버튼은 어떤 상태에서도 비활성화되지 않는다.
+## 0. Summary
+- The location is `apps/desktop`, using eframe 0.37 and glow. The code that decides what to show on screen lives in a **view-model crate** (`crates/admin-view`) that does not depend on egui. egui only draws the results.
+- The GUI connects to an already running Bridge. If no Bridge is connected, the owner's [Start Bridge] (「Bridge 시작」) button launches `agettalk-bridge.exe` next to the GUI as a separate process (§5 B, implemented 2026-12-03).
+- The GUI does nothing automatically. The emergency block button is never disabled in any state.
 
-## 1. 반드시 지킬 규칙
-| 규칙 | 근거 | GUI에서 지키는 방법 |
+## 1. Rules that must be followed
+| Rule | Basis | How the GUI follows it |
 |---|---|---|
-| 긴급 차단은 항상 보낼 수 있어야 한다 | A25, A30.7 | 전역 바의 차단 버튼에는 비활성 상태가 없다. safety worker가 첫 프레임으로 `transport::lock_now`를 보내므로 세션, 상태 조회, 버전과 관계없이 동작한다 |
-| "확인되지 않음"을 "실행되지 않음"으로 쓰지 않는다 | A15, A20, `ChangeResult`, `ActionState` | `NotSent`, `NotRun`, `Answered`, `AnsweredEarlier`, `Unconfirmed`를 서로 다른 문구로 표시한다(§6). "실패"라는 말은 쓰지 않는다 |
-| 자동으로 동작하지 않는다 | A21 | 타이머, 경고, 재연결 코드에는 변경 명령을 보내는 경로가 없다. 시험으로 확인한다(§10) |
-| 강제 종료는 경고를 모두 보이고 입력으로 확인받는다 | A14, A15, A28 | `ForceWarningScreen`의 7개 부분을 모두 표시하고, 확인 문구를 입력받는다. 결과에는 종료 코드를 표시한다 |
-| 확인 후 종료(abandon) | A30-가 | 저장되지 않은 항목이 없는데 종료가 끝나지 않으면, 소유자가 확인한 뒤 종료 코드 5로 끝낸다 |
-| 상태 경고 | A26, A30.4, `Health` 문서 | 5분 규칙을 따른다. 재시작을 권할 때는 네트워크를 먼저 끊으라고 쓴다. 경고가 없어도 "정상"이라고 쓰지 않는다 |
-| 종료 코드와 복구 안내 | RECOVERY, 부록 5·6 | 종료 코드마다 뜻을 설명한다. 시작이 거부되면 `agettalk-bridge recover`를 안내한다 |
-| 페어링 승인은 보인 값과 묶는다 | §1, §5, A30.3(f) | `Shown`의 6개 필드를 모두 화면에 보이고, 소유자가 클릭한 순간의 값을 그대로 보낸다 |
+| Emergency block must always be sendable | A25, A30.7 | The block button in the global bar has no disabled state. The safety worker sends `transport::lock_now` on the first frame, so it works regardless of session, status query, or version |
+| Do not write "not confirmed" as "not run" | A15, A20, `ChangeResult`, `ActionState` | Display `NotSent`, `NotRun`, `Answered`, `AnsweredEarlier`, and `Unconfirmed` with different wording (§6). Do not use the word "failed" |
+| Do not act automatically | A21 | Timers, warnings, and reconnection code have no path that sends change commands. Verified by tests (§10) |
+| Forced shutdown shows all warnings and requires confirmation by typing | A14, A15, A28 | All 7 parts of `ForceWarningScreen` are shown, and a confirmation phrase is typed. The result shows the exit code |
+| Abandon after confirmation | A30-가 | If shutdown does not finish even though there are no unsaved items, the owner confirms and then it ends with exit code 5 |
+| Status warnings | A26, A30.4, `Health` document | Follow the 5-minute rule. When recommending a restart, say to disconnect the network first. Do not write "normal" when there is no warning |
+| Exit codes and recovery guidance | RECOVERY, appendices 5·6 | Explain the meaning of each exit code. If startup is refused, guide to `agettalk-bridge recover` |
+| Pairing approval is tied to the values shown | §1, §5, A30.3(f) | All 6 fields of `Shown` are displayed on screen, and the exact values at the moment the owner clicks are sent as-is |
 
-## 2. 구조
+## 2. Structure
 ```
-┌ agettalk-desktop ─ UI 스레드: 모델 갱신과 그리기만 (I/O 없음) ────────────┐
-│  egui 화면  ←  AppVm (crates/admin-view, egui 없음, 시간은 인자로 받음)    │
+┌ agettalk-desktop ─ UI thread: only updates the model and draws (no I/O) ───────────┐
+│  egui screen  ←  AppVm (crates/admin-view, no egui, time passed in as an argument)  │
 └──────┬──────────────────────┬─────────────────────┬────────────────────────┘
   control worker         safety worker          launcher worker
-  Session·폴링·Action    lock_now만(별도 스레드   daemon 실행·자식 종료 코드,
-  StateLog 1개 공유      ·런타임, 한 칸 병합)     recover 콘솔 열기
+  Session·polling·Action    lock_now only (separate thread   daemon launch, child exit code,
+  one StateLog shared      · runtime, merges into one slot)     open recover console
        └────────── named pipe (bridge-admin) ─────┘
 ```
-- `StateLog`는 프로세스마다 하나다. `main`에서 만들고 control worker가 여는 모든 `Session::open`에 넘긴다. safety worker는 세션을 쓰지 않는다.
-- 소유자의 행동 하나에 `Action` 하나를 둔다. `Action`은 `AppVm`이 가지며, 다시 연결하거나 daemon이 재시작해도 바꾸지 않는다. **자동으로 다시 보내지 않는다.** 앱을 다시 실행한 경우에는 이전 시도의 결과를 알 수 없으므로 그에 대해 아무것도 표시하지 않는다.
+- `StateLog` exists once per process. It is created in `main` and passed to every `Session::open` that the control worker opens. The safety worker does not use sessions.
+- Each owner action has one `Action`. The `Action` is held by `AppVm` and is not changed when reconnecting or when the daemon restarts. **It is never automatically resent.** When the app is run again, the outcome of a previous attempt cannot be known, so nothing is shown for it.
 
-## 3. 화면
+## 3. Screens
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
-│ [■ 원격 접속 긴급 차단  Ctrl+Shift+L]  ■ 차단됨 #4 · 디스크 저장 중       │ ← 전역 바
-│ 연결됨 · 1초 전 확인 · 관리 채널: 알려진 이상 없음 · ▲ 경고 2            │   (스크롤·대화상자 밖)
+│ [■ Remote access emergency block  Ctrl+Shift+L]  ■ Blocked #4 · saving to disk     │ ← global bar
+│ Connected · checked 1 second ago · admin channel: no known issues · ▲ warnings 2   │   (outside scrolling / dialogs)
 ├─────────────┬────────────────────────────────────────────────────────────┤
-│ 상태        │                                                            │
-│ 기기        │                     (선택한 화면, 스크롤)                   │
-│ 페어링      │                                                            │
-│ 감사 기록   │                                                            │
-│ 종료        │                                                            │
-│ 경고 (2)    │                                                            │
-│ 도움말·복구 │                                                            │
+│ Status      │                                                            │
+│ Devices     │                (selected screen, scrolls)                  │
+│ Pairing     │                                                            │
+│ Audit log   │                                                            │
+│ Shutdown    │                                                            │
+│ Warnings (2)│                                                            │
+│ Help·recovery│                                                           │
 │ ─ SSH·DB ─  │                                                            │
-│ 접속 프로필 │                                                            │
-│ SSH 키      │                                                            │
-│ 호스트 키   │                                                            │
-│ 승인 키     │                                                            │
-│ SSH·DB 방   │                                                            │
+│ Connection profiles│                                                     │
+│ SSH keys    │                                                            │
+│ Host keys   │                                                            │
+│ Approval keys│                                                           │
+│ SSH·DB rooms│                                                            │
 └─────────────┴────────────────────────────────────────────────────────────┘
 ```
 
-### 3.1 전역 바
-- **차단 버튼**은 클릭 한 번으로 동작한다. 차단은 안전한 방향이기 때문이다.
-  - 연결이 끊겼거나, 버전이 다르거나, 서버를 신뢰할 수 없거나, mode를 알 수 없어도 누를 수 있다. 대화상자가 열려 있어도 누를 수 있다.
-  - 연속으로 누르면 safety worker의 한 칸에 합친다.
-- **결과 표시**
-  - `Confirmed`이면 `persistence`에 맞는 문구를 쓴다.
-  - `NothingThisTime`, `Unconfirmed`, 2초 안에 응답이 없는 경우는 모두 "확인하지 못함"으로 표시하고 네트워크를 끊으라고 안내한다.
-  - 이전 instance가 보낸 확인은 "이전 Bridge에서 확인됨"으로 표시하고 상태를 새로 읽는다.
-- 차단 상태줄은 가장 최근 snapshot의 `LockView`로 만든다. 상태를 읽지 못했으면 "차단 여부 알 수 없음"으로 표시한다.
+### 3.1 Global bar
+- **The block button** works with a single click. Blocking is the safe direction.
+  - It can be pressed even if the connection is lost, the version differs, the server cannot be trusted, or the mode is unknown. It can also be pressed while a dialog is open.
+  - Repeated presses are merged into the safety worker's single slot.
+- **Result display**
+  - If `Confirmed`, use the wording matching `persistence`.
+  - `NothingThisTime`, `Unconfirmed`, and cases with no response within 2 seconds are all shown as "not confirmed," with guidance to disconnect the network.
+  - A confirmation sent by a previous instance is shown as "confirmed by the previous Bridge," and the status is read again.
+- The block status line is built from the `LockView` of the most recent snapshot. If the status could not be read, it shows "unknown whether blocked."
 
-### 3.2 상태(홈)
+### 3.2 Status (home)
 ```
- Bridge      "거실 PC" · 127.0.0.1:18443 · 서버 키 sha256:12ab…ef
- 긴급 차단   ■ 차단됨 (#4) — 지금 차단됨. 디스크에 저장 중입니다.      [차단 해제…]
- 연결        등록 기기 2 · 연결된 기기 1  (마지막 접속 시각 아님)
- 외부 접속   네트워크 화면에서 켜고 끕니다(기본 꺼짐). 지금 상태와 접속 주소는 네트워크 화면에 나옵니다.
- 종료 단계   실행 중   |  종료 중: 기다리는 이유 ▸ 저장 안 된 변경, 다른 이유(1)
- 저장 안 된 차단·폐기  0건 (1초 전 기준)  /  알 수 없음
- ⓘ 현재 개발 빌드는 이 PC 안에서만 연결됩니다. 일반 휴대폰 페어링은 아직 사용할 수 없습니다.
+ Bridge             "Living room PC" · 127.0.0.1:18443 · server key sha256:12ab…ef
+ Emergency block    ■ Blocked (#4) — blocked now. Saving to disk.      [Release block…]
+ Connection         Registered devices 2 · connected devices 1  (not the last connection time)
+ External access    Turned on and off on the network screen (off by default). Current status and connection address are shown on the network screen.
+ Shutdown stage     Running   |  Shutting down: reason for waiting ▸ unsaved changes, other reason (1)
+ Unsaved blocks/revocations  0 (as of 1 second ago)  /  unknown
+ ⓘ The current development build can only connect within this PC. Normal phone pairing is not yet available.
 ```
-- **차단 해제**는 이 화면의 대화상자에서만 할 수 있다.
-  - 대화상자에는 화면에 보이는 차단 번호를 표시한다. 체크박스("기기 목록을 확인했습니다")는 꺼진 상태로 시작한다.
-  - 기본 버튼은 취소이고, Enter를 눌러도 아무 일도 하지 않는다.
-  - 보내는 epoch는 **대화상자를 열 때 본 snapshot의 값**이다. snapshot이 바뀌거나 상태가 오래되면 대화상자를 닫는다.
-- 알 수 없는 `ExitBlocker`는 "다른 이유"로 표시하고 빼지 않는다. 목록이 비어 있어도 "종료할 수 있음"이라고 쓰지 않는다.
+- **Release block** (「차단 해제」) can only be done from the dialog on this screen.
+  - The dialog shows the block number visible on screen. The checkbox ("I have checked the device list") starts unchecked.
+  - The default button is Cancel, and pressing Enter does nothing.
+  - The epoch sent is **the value from the snapshot seen when the dialog was opened**. If the snapshot changes or the state becomes stale, the dialog is closed.
+- An unknown `ExitBlocker` is shown as "other reason" and is not omitted. Even if the list is empty, do not write "can shut down."
 
-### 3.3 기기
-- **열:**
-  - 이름: 별도의 줄에 따옴표로 감싸고 "휴대폰이 보낸 이름(확인되지 않음)"이라고 표시한다.
-  - 짧은 ID와 지문, 플랫폼, 일련번호.
-  - 등록·만료·폐기 시각.
-  - 권한(읽기 전용), 연결 수, 폐기 저장 상태, 숨겨진 중복 수.
-- 이름은 `bridge_protocol::text`로 다시 검사하고, 거부된 문자는 `U+XXXX` 형태로 보인다.
-- 한 페이지에 50개를 보인다. `devicesRevision`이 바뀌면 처음부터 다시 읽는다.
-- **폐기** 대화상자에는 기기 ID 전체와 지문을 보인다. 확인은 목록의 행이 아니라 그 ID에 묶는다. 결과에는 `revokeApplied`와 저장 결과(`revoked`, `alreadyRevoked{save}`, 저장 안 됨, 알 수 없음)를 보인다.
+### 3.3 Devices
+- **Open:**
+  - Name: enclosed in quotes on a separate line, and labeled "name sent by the phone (not verified)."
+  - Short ID and fingerprint, platform, serial number.
+  - Registration, expiry, and revocation times.
+  - Permission (read-only), connection count, revocation save state, hidden duplicate count.
+- The name is re-checked with `bridge_protocol::text`, and rejected characters are shown in the form `U+XXXX`.
+- 50 items are shown per page. When `devicesRevision` changes, it is read again from the beginning.
+- The **revoke** dialog shows the full device ID and fingerprint. Confirmation is tied to that ID, not to the list row. The result shows `revokeApplied` and the save result (`revoked`, `alreadyRevoked{save}`, not saved, unknown).
 
-### 3.4 페어링
-진행 단계는 다음과 같다: 시작 → QR과 남은 시간 → "휴대폰 응답을 기다리는 중" → SAS 확인 → 승인 중 → 결과.
+### 3.4 Pairing
+The steps are: start → QR and remaining time → "waiting for phone response" → SAS confirmation → approving → result.
 ```
- 페어링 요청   세션 3f2a… · 요청 9c1d… · 남은 시간 1:11
- 휴대폰이 보낸 이름(확인되지 않음):
+ Pairing request   session 3f2a… · request 9c1d… · time remaining 1:11
+ Name sent by the phone (not verified):
    "Pixel"
- 플랫폼: android     기기 키 지문: sha256:ab12 cd34 ef56 …
- ┌─────────────┐  ① 이 코드를 휴대폰에 직접 입력하세요.
- │   012 345   │  ② 휴대폰에 ‘일치’가 표시되는지 확인하세요.
- └─────────────┘  ③ 일치할 때만 승인하세요.
- [ ] 내 휴대폰에 ‘일치’가 표시된 것을 직접 확인했습니다.
- [거절]                                [승인]  ← 체크 전·SAS 표시 후 1초 동안 비활성
+ Platform: android     device key fingerprint: sha256:ab12 cd34 ef56 …
+ ┌─────────────┐  ① Type this code into the phone directly.
+ │   012 345   │  ② Check that ‘Match’ appears on the phone.
+ └─────────────┘  ③ Approve only when they match.
+ [ ] I directly confirmed that ‘Match’ is shown on my phone.
+ [Reject]                                [Approve]  ← disabled before the box is checked and for 1 second after the SAS is shown
 ```
-- **보인 값으로만 승인한다**
-  - `Shown`의 6개 값(sessionId, pairingId, sas, 지문, 이름, 플랫폼)을 **모두 화면에 보이고**, 보인 값을 그대로 `pairingApprove`에 넣는다.
-  - 다음 경우에는 체크박스를 끄고 1초 지연을 처음부터 다시 시작한다: 6개 값 중 하나라도 바뀐 경우, 세션·연결·instance가 바뀐 경우.
-  - `pairingChanged` 응답이 오면 값을 지우고 처음부터 다시 확인받는다.
-- **QR과 SAS 표시**
-  - QR은 `open` 단계에서만, SAS는 `pending` 단계에서만 보인다.
-  - 다음 경우에는 둘 다 지운다: 만료, 잠금, 취소, 종료, 연결이나 instance 변경, 다른 화면으로 이동, 창 최소화.
-  - QR은 도형으로 그리고, AccessKit에는 QR 내용을 넘기지 않는다. 클립보드는 쓰지 않는다.
-- 결과 문구는 §6을 따른다. 예를 들어 `registeredAwaitingCollection`은 "연결됨"이라는 뜻이 아니다.
+- **Approve only the values shown**
+  - All 6 values of `Shown` (sessionId, pairingId, sas, fingerprint, name, platform) are **all displayed on screen**, and the displayed values are passed as-is to `pairingApprove`.
+  - In the following cases, the checkbox is turned off and the 1-second delay restarts from the beginning: when any one of the 6 values changes, or when the session, connection, or instance changes.
+  - When a `pairingChanged` response arrives, the values are cleared and the owner is asked to confirm again from the beginning.
+- **Display of QR and SAS**
+  - The QR is shown only in the `open` stage, and the SAS only in the `pending` stage.
+  - In the following cases, both are cleared: expiry, lock, cancellation, shutdown, change of connection or instance, navigation to another screen, window minimization.
+  - The QR is drawn as a shape, and its content is not passed to AccessKit. The clipboard is not used.
+- Result wording follows §6. For example, `registeredAwaitingCollection` does not mean "connected."
 
-### 3.5 감사 기록
-- `auditList`는 저장소를 복구하는 과정에서 쓰기를 할 수 있어서 **변경 명령으로 분류된다**(A24). 그래서 주기적으로 읽지 않는다. 소유자가 [최근 기록 불러오기]를 누를 때마다 새 `Action`으로 보낸다.
-- `storageBusy` 응답이 오면 "저장소가 바빠 지금 읽지 못했습니다"라고 쓴다.
-- "기록되는 사건은 5종뿐이며 전체 접속 기록이 아닙니다"라는 안내를 항상 함께 보인다.
+### 3.5 Audit log
+- `auditList` may write during storage recovery, so it is **classified as a change command** (A24). For that reason it is not read periodically. Each time the owner presses [Load recent records], it is sent as a new `Action`.
+- When a `storageBusy` response arrives, write "The storage is busy, so it could not be read now."
+- Always show the notice "Only 5 kinds of events are recorded, and this is not a full access log."
 
-### 3.6 종료
+### 3.6 Shutdown
 ```
- [Bridge 종료(정상)]  → 네트워크를 먼저 끊고 저장을 기다립니다.
- 단계: 종료 중(저장 대기) · 저장 안 된 차단 1, 폐기 2 (pending 1, notSaved 1, unknown 1)
- 기다리는 이유: 저장 안 된 변경 · 실행 중인 작업(승인 1)
- [저장 다시 시도]        [강제 종료…]        [종료가 끝나지 않음: 확인 후 종료…]
+ [Shut down Bridge (normal)]  → disconnect the network first, then wait for saves.
+ Stage: shutting down (waiting to save) · unsaved blocks 1, revocations 2 (pending 1, notSaved 1, unknown 1)
+ Reason for waiting: unsaved changes · running operations (approvals 1)
+ [Retry save]        [Forced shutdown…]        [Shutdown does not finish: confirm and shut down…]
 ```
-- **정상 종료**
-  - 세션의 `shutdown`을 새 `Action`으로 보낸다. 버전이 다르면 `stop_gracefully`를 쓴다.
-  - [저장 다시 시도]도 `shutdown`을 다시 보내는 것이다. 소유자의 새 행동이므로 새 `Action`을 쓴다.
-  - `SavingStopped::Stopped`이면 이 버튼을 숨기고, 다시 시도해도 소용없다고 쓴다.
-- **강제 종료**: 버튼은 `Reply::force_warning()`이 `Ok`일 때만 보인다.
+- **Normal shutdown** (「정상 종료」)
+  - Sends the session's `shutdown` as a new `Action`. If the versions differ, `stop_gracefully` is used.
+  - [Retry save] (「저장 다시 시도」) also sends `shutdown` again. Because it is a new action by the owner, a new `Action` is used.
+  - If `SavingStopped::Stopped`, this button is hidden, and it is noted that retrying will not help.
+- **Forced shutdown** (「강제 종료」): the button is shown only when `Reply::force_warning()` is `Ok`.
 ```
- ┌ 강제 종료 — 저장되지 않은 변경이 사라질 수 있습니다 ──────────────────┐
- │ ▲ 저장되지 않은 차단이 풀릴 수 있습니다.                              │ risk ×4
- │ ▲ 폐기한 기기가 다시 접속할 수 있습니다.                              │
- │ ▲ 실행 중인 쓰기의 결과는 알 수 없습니다(종료 직전에 끝날 수도 있음). │
- │ ▲ 강제 종료는 아무것도 저장하지 않으며 감사 기록도 남지 않을 수 있음. │
- │ 종류·상태별 개수 / 항목(최대 50, 그 밖 N개) / 실행 중 작업 / 저장 중단 │
- │ 확인 대상: 결과 불확실 · 보호 정보 지연 · 거절 기록 누락 n(+가능 m) · 종료 작업 오류 │
- │ 참고(확인 대상 아님, 12:03:41에 읽음, 바뀌었을 수 있음): observed …   │
- │ 확인하려면 입력: FORCE 0412   [__________]                            │
- │ [취소](기본)                                   [강제 종료](입력 전 비활성) │
+ ┌ Forced shutdown — unsaved changes may be lost ──────────────────┐
+ │ ▲ Unsaved blocks may be released.                              │ risk ×4
+ │ ▲ Revoked devices may be able to connect again.                │
+ │ ▲ The results of running writes are unknown (they may finish just before shutdown). │
+ │ ▲ Forced shutdown saves nothing, and audit records may not remain. │
+ │ Counts by type/state / items (up to 50, N others) / running operations / save interruption │
+ │ Confirmation targets: uncertain results · protection info behind · missing rejection records n (+possible m) · shutdown work error │
+ │ Reference (not a confirmation target, read at 12:03:41, may have changed): observed …   │
+ │ To confirm, type: FORCE 0412   [__________]                            │
+ │ [Cancel](default)                                   [Forced shutdown](disabled until typed) │
  └────────────────────────────────────────────────────────────────────────┘
 ```
-  - VM의 `ForceScreenRecorder`가 `ForceWarningScreen`을 구현해 7개 부분을 모두 받아 두고, egui는 그 값만 그린다.
-  - 상태를 받을 때마다 `ShownWarning::check(&log)`를 호출한다. 상태가 바뀌었으면 대화상자를 닫고 "표시한 상태가 바뀌었습니다. 새 상태를 확인하세요"라고 쓴다. 확정하기 직전에도 한 번 더 검사한다.
-  - 입력 문구는 CLI와 같은 `FORCE <revision 끝 4자리>`다. 한 번만 보내고 자동으로 다시 보내지 않는다.
-  - **결과 문구**
-    - `Committed` 또는 `CommittedEarlier`: "강제 종료가 확정되었습니다. Bridge가 곧 종료 코드 3으로 끝납니다(아직 끝났다는 뜻은 아님)."
-    - `Refused`: "강제 종료되지 않았습니다: 이유"
-    - `Unconfirmed`: "강제 종료됐는지 확인하지 못했습니다."
-    - GUI가 실행한 daemon이면 실제 종료 코드도 표시한다(§5).
-- **확인 후 종료(abandon, A30-가)**
-  - 버튼을 보이는 조건: 종료가 진행 중이고, 저장되지 않은 항목이 0건이며, 다음 중 하나에 해당할 때.
-    - `ShutdownFailed`가 있다.
-    - `StoreClosing`이 **30초 넘게 계속 관찰된다.**
-  - 대화상자에는 concerns와 exitBlockers를 모두 보이고 `ABANDON <4자리>` 입력을 받는다. "종료 코드 5(결과 불확실)로 끝납니다. 실행 중인 쓰기의 결과는 알 수 없습니다"라고 쓴다.
-  - 이 기능은 bridge-admin과 daemon에 `shutdownAbandon` 명령이 생긴 뒤에 켠다(G7).
+  - The VM's `ForceScreenRecorder` implements `ForceWarningScreen`, receives all 7 parts, and egui only draws those values.
+  - Each time the state is received, `ShownWarning::check(&log)` is called. If the state has changed, the dialog is closed and "The state you were shown has changed. Check the new state" is written. It is also checked once more immediately before confirming.
+  - The typed phrase is the same as the CLI: `FORCE <revision 끝 4자리>`. It is sent once and is not resent automatically.
+  - **Result wording**
+    - `Committed` or `CommittedEarlier`: "Forced shutdown has been confirmed. The Bridge will end with exit code 3 shortly (this does not mean it has ended yet)."
+    - `Refused`: "Forced shutdown did not happen: reason"
+    - `Unconfirmed`: "Could not confirm whether forced shutdown happened."
+    - If the daemon was run by the GUI, the actual exit code is also displayed (§5).
+- **Abandon after confirmation (abandon, A30-가)**
+  - Conditions for showing the button: shutdown is in progress, there are 0 unsaved items, and one of the following applies.
+    - `ShutdownFailed` is present.
+    - `StoreClosing` has been **observed continuously for more than 30 seconds.**
+  - The dialog shows both concerns and exitBlockers and requires typing `ABANDON <4자리>`. It states: "It ends with exit code 5 (result uncertain). The results of running writes are unknown."
+  - This feature is enabled only after a `shutdownAbandon` command is added to bridge-admin and the daemon (G7).
 
-### 3.7 경고
-| 원천 | 표시 |
+### 3.7 Warnings
+| Source | Display |
 |---|---|
-| GUI가 상태를 읽지 못함 | "Bridge 상태를 확인하지 못했습니다. ‘정상’이라는 뜻이 아닙니다." |
-| `adminChannel.problem = none` | "관리 채널: 알려진 이상 없음 (이상이 없다는 보장은 아닙니다)" |
-| `uncertain`(서버가 2회 연속 확인한 뒤 보냄) | "관리 채널이 느리거나 응답하지 않을 수 있습니다. 긴급 차단이 확인되지 않으면 PC의 네트워크 연결을 끊으세요." |
-| `proven`, `lostInstances > 0` | "관리 채널 연결 자리 N개를 영구히 잃었습니다. 긴급 차단을 받지 못할 수 있습니다. 정상 재시작해야만 되찾을 수 있습니다." |
-| `restartAdvised`(5분 규칙) | "5분 넘게 멈춰 있습니다. ① 먼저 PC의 네트워크 연결을 끊으세요. ② ‘종료’ 화면에서 저장 안 된 차단·폐기를 확인하세요. ③ 그다음 Bridge를 정상 종료하고 다시 시작하세요. 작업 관리자로 끝내지 마세요." |
-| `SavingStopped::Stopped` | "저장이 멈췄습니다(영구 오류). 다시 시도하거나 재시작해도 해결되지 않습니다. 먼저 네트워크를 끊고 도움말의 ‘저장이 멈춘 경우’를 따르세요." |
-| `protectionBehind` | "저장은 했지만, 이전 데이터 복원을 막는 보호 정보는 갱신하지 못했습니다." |
-- 경고는 다음 상태에서 사라질 때까지 화면에 남긴다. 다른 화면에서도 전역 바의 "▲ 경고 N"으로 보인다. 경고를 이유로 무언가를 실행하는 코드는 두지 않는다.
+| GUI could not read the status | "Could not check the Bridge status. This does not mean ‘normal’." |
+| `adminChannel.problem = none` | "Admin channel: no known issues (this is not a guarantee that there are no issues)" |
+| `uncertain` (sent by the server after two consecutive checks) | "The admin channel may be slow or not responding. If emergency block is not confirmed, disconnect the PC's network connection." |
+| `proven`, `lostInstances > 0` | "N admin channel connection slots have been permanently lost. Emergency block may not be received. It can only be recovered with a normal restart." |
+| `restartAdvised` (5-minute rule) | "Stopped for more than 5 minutes. ① First disconnect the PC's network connection. ② On the ‘Shutdown’ screen, check unsaved blocks and revocations. ③ Then shut down the Bridge normally and restart it. Do not end it with Task Manager." |
+| `SavingStopped::Stopped` | "Saving has stopped (permanent error). Retrying or restarting will not fix it. First disconnect the network and follow ‘When saving has stopped’ in Help." |
+| `protectionBehind` | "The save succeeded, but the protection information that prevents restoring earlier data could not be updated." |
+- Warnings remain on screen until they disappear in the next state. They are also shown on other screens as "▲ warnings N" in the global bar. No code runs anything because of a warning.
 
-### 3.8 도움말·복구
-- **daemon 종료 코드**: 실제 값은 GUI가 daemon을 실행했을 때만 알 수 있다.
+### 3.8 Help and recovery
+- **Daemon exit codes**: the actual values can be known only when the GUI ran the daemon.
 
-| 코드 | 문구 |
+| Code | Message |
 |---|---|
-| 0 | 정상 종료. 차단·폐기가 모두 저장되었습니다. 다음 시작이 된다는 보장은 아닙니다. |
-| 1 | Bridge가 시작하지 못했습니다. 서비스와 페어링은 열리지 않았습니다. 원인은 콘솔에만 표시됩니다. [콘솔에서 시작]으로 다시 실행하거나 `agettalk-bridge recover`를 실행하세요. |
-| 3 | 강제 종료되었습니다. 저장이 보장되지 않습니다. **먼저 네트워크를 끊고**, 다시 시작한 뒤 기기 목록과 차단 상태를 확인하세요. |
-| 5 | 저장되지 않았거나 저장 여부를 알 수 없는 변경이 있습니다(확인 후 종료 포함). **먼저 네트워크를 끊고** ‘저장이 멈춘 경우’를 따르세요. |
-| 6 | 차단·폐기는 저장됐지만 보호 정보가 갱신되지 않았습니다. 다음 시작이 거부될 수 있습니다. 폴더를 그대로 두고 이전 사본으로 바꾸지 마세요. |
-| 7 | 마지막 상태가 `RecordsMayBeMissing`이거나 알 수 없을 때: 이 실행의 일부 기록이 저장되지 않았을 수 있습니다. **먼저 네트워크를 끊고**, 다시 시작한 뒤 기기 목록과 차단 상태를 확인하세요. `AuditEntriesOnly`일 때: 거절한 페어링의 감사 기록 일부만 빠졌습니다. 차단·폐기·승인은 저장되었습니다. |
-| 101, 0xC0000409 | 내부 오류로 중단되었습니다. 저장 중이던 변경이 사라졌을 수 있습니다. **먼저 네트워크를 끊고** 확인하세요. |
-| 4, 그 밖 | 알 수 없는 종료입니다(작업 관리자 등 외부에서 끝냈을 수 있음). 3과 같이 확인하세요. |
-- GUI가 실행하지 않은 daemon이면 "종료 코드를 알 수 없음"으로 표시하고, 마지막 `ShutdownMeaning::daemon_exit_code()`를 "예상 코드"로 보인다.
-- **시작이 거부되면** `agettalk-bridge recover`를 안내한다.
-  - 이 명령은 대화형 콘솔에서만 실행되며, 파이프나 파일로 연결하면 코드 2로 끝난다. 그래서 GUI는 직접 실행하지 않고 새 콘솔 창에서만 연다(G6).
-  - recover 종료 코드:
+| 0 | Normal shutdown. Blocks and revocations were all saved. This does not guarantee that the next startup will succeed. |
+| 1 | The Bridge could not start. Service and pairing did not open. The cause is shown only in the console. Run again with [Start from console], or run `agettalk-bridge recover`. |
+| 3 | Forced shutdown occurred. Saving is not guaranteed. **First disconnect the network**, then after restarting, check the device list and block state. |
+| 5 | There are changes that were not saved or whose save status is unknown (including after confirmed shutdown). **First disconnect the network**, then follow ‘When saving has stopped’. |
+| 6 | Blocks and revocations were saved, but the protection information was not updated. The next startup may be refused. Keep the folder as it is and do not replace it with an earlier copy. |
+| 7 | When the last state is `RecordsMayBeMissing` or unknown: some records from this run may not have been saved. **First disconnect the network**, then after restarting, check the device list and block state. When `AuditEntriesOnly`: only some audit records of rejected pairings are missing. Blocks, revocations, and approvals were saved. |
+| 101, 0xC0000409 | Stopped due to an internal error. Changes being saved may have been lost. **First disconnect the network** and check. |
+| 4, others | Unknown exit (it may have been ended externally, e.g. by Task Manager). Check as for 3. |
+- If the daemon was not run by the GUI, show "exit code unknown," and show the last `ShutdownMeaning::daemon_exit_code()` as the "expected code."
+- **If startup is refused**, guide the owner to `agettalk-bridge recover`.
+  - This command runs only in an interactive console; if piped or connected to a file, it ends with code 2. So the GUI does not run it directly; it opens it only in a new console window (G6).
+  - recover exit codes:
 
-| 코드 | 뜻 |
+| Code | Meaning |
 |---|---|
-| 0 | FORGET 완료 |
-| 1 | 판단하지 못함, 또는 시작 때와 같은 거부 |
-| 2 | 콘솔이 아님 |
-| 8 | 확인 문구를 입력하지 않음. 답을 읽기 전(폴더를 살펴보거나 질문을 기다리던 중)에 콘솔 창을 닫았을 때도 같음. 바뀐 것 없음 |
-| 9 | FORGET을 끝내지 못했거나 결과를 알 수 없음. 답을 읽은 뒤(FORGET 실행 중) 콘솔 창을 닫았을 때도 같음 |
-| 10 | 할 일 없음 |
-| 11 | 소유자 검토 필요(최신 사본을 되돌리거나 처음부터 다시 시작) |
-| 101 | 내부 오류 |
-  - RECOVERY.md의 "저장이 멈춘 경우" 1~5단계를 요약해 보인다. 네트워크를 끊는 단계를 항상 맨 앞에 둔다.
+| 0 | FORGET completed |
+| 1 | Could not judge, or the same refusal as at startup |
+| 2 | Not a console |
+| 8 | Confirmation phrase not typed. Also the case when the console window is closed before the answer is read (while looking at the folder or waiting for the question). Nothing changed |
+| 9 | FORGET did not finish, or the result is unknown. Also the case when the console window is closed after the answer is read (while FORGET is running) |
+| 10 | Nothing to do |
+| 11 | Owner review required (revert to the latest copy or start over from the beginning) |
+| 101 | Internal error |
+  - Shows a summary of steps 1–5 of "When saving has stopped" in RECOVERY.md. The step to disconnect the network is always placed first.
 
-### 3.9 SSH·DB 설정(접속 프로필, SSH 키, 호스트 키, 승인 키, 방) — 2026-12-03 구현
-- 메뉴의 "─ SSH·DB ─" 아래 다섯 화면. 판단은 `admin-view`의 `config`(목록·대화상자)와 `profile_form`(프로필 양식), 그리기는 `apps/desktop/src/ui/{config,config_dialog}.rs`.
-- **목록은 읽기**(`profilesList`·`sshKeysList`·`hostKeysList`·`approvalKeysList`·`roomsList`). 화면에 들어올 때, [다시 읽기], 그 화면의 변경 결과가 온 뒤에만 control worker로 읽는다. 다른 Bridge 실행의 목록은 버리고 다시 읽는다. 읽는 중에 다시 읽기가 요청되면(변경 결과가 온 경우 등) 그 읽기와 이어지는 페이지는 도착할 때 버리고 처음부터 다시 읽는다(변경 전후의 페이지를 섞지 않음). 지금 상태와 다른 실행에서 읽은 목록의 행은 회색으로 끄고, 그 행의 대상(`ConfigTarget`)은 읽은 실행을 지니므로 실행이 다르면 대화상자를 열지 않는다. 한 화면의 마지막 변경이 아직 응답이 없거나 확인되지 않음이면 그 화면에서 새 변경을 받지 않는다.
-- **변경은 모두 대화상자 하나를 거친다**(`Dialog::Config`, 다른 위험 대화상자와 같은 규칙: 상태가 5초 넘게 오래되거나 실행이 바뀌면 닫힘, Esc 취소, Enter 무시, 자동 포커스 없음). 확인 문구는 CLI(`config_run.rs`)와 같다.
-  - 프로필 등록·수정: `yes`. PostgreSQL 채널 바인딩을 `if-offered`로 완화하면 CLI 경고 4줄을 보이고 `if-offered`도 입력해야 한다. **수정**은 바뀌는 항목마다 지금 값 → 새 값을 나란히 보이고, daemon과 같은 규칙(`bridge_rooms::profile::loosenings`, daemon의 `narrows`도 이 함수)으로 찾은 완화(읽기 전용 해제, 로그 추가, 채널 바인딩 완화, TLS 인증서 제거·추가·변경, TLS 서버 이름 변경, 터널 추가·변경·제거, 대상·DB 이름·DB 종류·인증·운영/개발 구분 변경)를 하나씩 보인다. 완화가 하나라도 있거나 지금 값을 모르면 `완화`도 입력해야 한다(CLI `profile update`도 목록을 읽어 같게 묻는다). TLS 인증서 파일을 새로 고르면 내용이 같아도 변경으로 보인다(GUI는 파일 내용을 모름, 안전한 쪽). 등록·수정이 `configSaved`로 끝나면 양식을 닫는다. 비활성화(되돌릴 수 없음): 프로필 ID 전체. 다시 켜는 명령은 없다.
-  - SSH 키 가져오기: PC의 절대 경로만(CLI 규칙과 daemon의 경로 규칙을 화면에 표시). 암호는 묻지 않고 암호화된 파일을 그대로 보낸다. 확인 입력 없이 대화상자의 버튼이 확인이다(CLI와 같음). 입력할 것이 없는 대화상자의 버튼은 처음 그려진 뒤 300ms(`ARM_DELAY`)가 지나야 켜진다(더블 클릭의 두 번째 클릭이 확인이 되지 않게). 지우기: 키 ID 전체, `inUse`이면 버튼을 끄고 이유를 보인다.
-  - 호스트 키 신뢰: 지문을 **전체** 보이고 **마지막 8자** 입력. 잊기(신뢰·대기 모두): `호스트:포트`. daemon은 그 주소의 키를 **모두** 잊으므로 대화상자에 목록 기준 신뢰·대기 개수를 보이고, 대기 키를 거절하는데 신뢰된 키가 있으면 "신뢰된 기존 키도 함께 지워집니다"를 강조해 보인다.
-  - 승인 키 승인: 대기 키만. 휴대폰의 6자리 코드 + `yes`. 코드 칸은 가려서(●) 그리고, 입력값은 GUI 상태에서 `Zeroizing` 버퍼로만 다루며(`UiAction::SetConfigTyped`까지) 대화상자가 닫히면(확인·취소·오래된 상태·실행 변경) 지운다. 대화상자마다 칸의 id가 새로 정해지고, 닫힌 뒤 egui가 가진 그 칸의 상태(**되돌리기 기록 포함, 글자 사본이 들어 있음**)를 지운다. 남는 것: egui·플랫폼 계층(글자 배치, 접근성, 입력 이벤트)이 잠시 가진 사본은 0으로 덮지 못하고 해제만 된다. 오입력 5번 제한은 daemon이 센다(5번 뒤 `tooMany`를 "휴대폰에서 다시 등록" 문구로 보임). 대기 키는 등록 24시간 뒤 만료 시각과 남은 시간을 보인다. 폐기: 기기 ID 전체.
-  - 방 지우기: 방 ID 전체.
-- **프로필 양식 검사는 daemon과 같은 규칙**: 값 형식은 wire 타입과 CLI 규칙·문구, 모양 규칙 두 개(SSH엔 DB 이름·터널 없음, TLS 서버 이름엔 인증서 필요·유지는 등록된 것이 있을 때만)는 daemon의 `profile_input`/`plan_profile`과 같게, 나머지는 `bridge_rooms::profile::validate_spec`(레지스트리의 create/update가 쓰는 바로 그 함수)로 한다. 키가 가져와져 있는지와 TLS 파일 내용은 daemon만 확인한다.
-- 비밀은 GUI 상태에 없다(비밀번호·키 암호 필드 없음). daemon이 보낸 값과 입력값은 모두 `text::safe_name`을 거친다(제어 문자, bidi, 모든 `Cf`, U+034F, U+2028/2029를 `U+XXXX`로).
-- **긴급 차단 중**에는 daemon이 설정을 넓히는 변경(프로필 등록, 좁히기만 하지 않는 수정, 호스트 키 신뢰, 승인 키 승인, SSH 키 가져오기, 휴대폰의 방 만들기·승인 키 등록)을 쓰기 전에 거부한다(`configLocked`, 시작 안 함). 비활성화·지우기·잊기·폐기와 좁히기만 하는 수정은 된다. GUI는 그 버튼을 끄고 이유를 보이며, 열려 있던 그런 대화상자는 차단이 오면 닫힌다.
-- 결과는 `configSaved`만 "완료"이고, 나머지는 §6 문구 그대로다.
+### 3.9 SSH·DB settings (connection profiles, SSH keys, host keys, approval keys, rooms) — implemented 2026-12-03
+- Five screens under the menu "─ SSH·DB ─". Decisions are made in `config` (lists and dialogs) and `profile_form` (profile form) in `admin-view`; drawing is in `apps/desktop/src/ui/{config,config_dialog}.rs`.
+- **Lists are read-only** (`profilesList`, `sshKeysList`, `hostKeysList`, `approvalKeysList`, `roomsList`). They are read from the control worker only when entering the screen, on [Reload] (「다시 읽기」), and after the result of a change on that screen arrives. Lists read from another Bridge run are discarded and read again. If a reload is requested during a read (for example, when a change result arrives), that read and any pages that follow are discarded on arrival and read again from the beginning, so pages from before and after a change are not mixed. Rows of a list read from a run different from the current one are greyed out, and their target (`ConfigTarget`) carries the run it was read from, so if the run differs the dialog does not open. If a screen's last change has no response yet or is unconfirmed, that screen does not accept new changes.
+- **All changes go through one dialog** (`Dialog::Config`, the same rules as other risky dialogs: it closes if the state is more than 5 seconds old or the run changes; Esc cancels, Enter is ignored, no automatic focus). The confirmation phrases are the same as the CLI (`config_run.rs`).
+  - Profile register/edit: `yes`. If PostgreSQL channel binding is relaxed to `if-offered`, the 4 CLI warning lines are shown and `if-offered` must also be typed. **Edit** shows, for each item that changes, the current value → the new value side by side, and each loosening found by the same rule as the daemon (`bridge_rooms::profile::loosenings`; the daemon's `narrows` also uses this function) is shown one at a time (removing read-only, adding logging, relaxing channel binding, removing/adding/changing TLS certificates, changing the TLS server name, adding/changing/removing tunnels, changing target, DB name, DB kind, authentication, or production/development classification). If there is at least one loosening, or if the current value is unknown, `완화` must also be typed (the CLI `profile update` also reads the list and asks in the same way). If a new TLS certificate file is selected, it is shown as a change even if the contents are the same (the GUI does not know the file contents, which is the safer side). When register or edit ends with `configSaved`, the form is closed. Disable (cannot be undone): the full profile ID. There is no command to re-enable.
+  - Importing an SSH key: only an absolute path on the PC (the CLI rules and the daemon's path rules are displayed on screen). The passphrase is not asked for, and the encrypted file is sent as-is. There is no confirmation input; the dialog's button is the confirmation (same as the CLI). A dialog button that has nothing to type becomes enabled only 300 ms (`ARM_DELAY`) after it is first drawn, so that the second click of a double-click does not count as confirmation. Delete: the full key ID; if `inUse`, the button is disabled and the reason is shown.
+  - Trust a host key: the fingerprint is shown **in full** and the **last 8 characters** must be typed. Forget (both trusted and pending): `host:port`. The daemon forgets **all** keys for that address, so the dialog shows the trusted and pending counts from the list, and when rejecting a pending key while a trusted key exists, it emphasizes "the existing trusted key will also be deleted."
+  - Approve an approval key: pending keys only. The 6-digit code from the phone + `yes`. The code field is drawn masked (●), and the input is handled only as a `Zeroizing` buffer in GUI state (up to `UiAction::SetConfigTyped`); when the dialog closes (confirm, cancel, stale state, or run change), it is cleared. Each dialog gets a newly assigned field ID, and after closing, egui's state for that field (**including undo history, which holds a copy of the text**) is cleared. What remains: copies held temporarily by the egui and platform layers (text layout, accessibility, input events) cannot be overwritten with zeros, only released. The limit of 5 wrong entries is counted by the daemon (after 5 attempts, `tooMany` is shown with the message "register again from the phone" (「휴대폰에서 다시 등록」)). A pending key shows its expiry time (24 hours after registration) and the remaining time. Revoke: the full device ID.
+  - Delete a room: the full room ID.
+- **Profile form checks use the same rules as the daemon**: value formats use the wire types and CLI rules and wording, and the two shape rules (SSH has no DB name or tunnels; a TLS server name needs a certificate, and keeping it only when one is registered) are the same as the daemon's `profile_input`/`plan_profile`; the rest goes through `bridge_rooms::profile::validate_spec` (the very function used by the registry's create/update). Whether keys have been imported and the TLS file contents are checked only by the daemon.
+- No secrets are in GUI state (no password or key passphrase fields). All values sent by the daemon and all typed input pass through `text::safe_name` (control characters, bidi, all `Cf`, U+034F, and U+2028/2029 are shown as `U+XXXX`).
+- **During an emergency block**, the daemon refuses, before writing, changes that widen settings (profile registration, edits that do not only narrow, host key trust, approval key approval, SSH key import, room creation from the phone and approval key registration) (`configLocked`, not started). Disable, delete, forget, revoke, and edits that only narrow are allowed. The GUI disables those buttons and shows the reason, and any such dialog that was open is closed when the block arrives.
+- The result is "complete" only for `configSaved`; the rest is exactly the §6 wording.
 
-### 3.11 네트워크와 기기 권한 — 2026-12-03 구현 (gap audit P0 #1·#2)
-- **[네트워크] 화면**(메뉴의 [도움말·복구] 아래): `networkGet`으로 저장된 설정, 이 PC의 지금 사설 주소 후보, 실행 중인 상태(`loopbackOnly`·`lan`·`addressMissing`·`refused`·`bindFailed`·`notUsed`)와 "다시 시작해야 적용"을 보인다. `addressMissing`·`refused`·`bindFailed`는 강조한다(`bindFailed`: "저장된 주소·포트를 열지 못해 이 PC 안에서만 기본 포트로 받습니다. 다른 포트나 주소를 골라 저장하고 다시 시작하세요").
-  - **끄기는 다시 시작할 때 적용**: 실행 중인 Bridge가 같은 네트워크에서 받는 중(`lan`)에 접속을 끄면, 화면과 대화상자 경고(스크롤 밖)에 "다시 시작할 때까지 같은 공유기의 기기가 연결할 수 있음"과 "지금 바로 막으려면 긴급 차단(모든 연결 즉시 끊음)"을 적는다.
-  - **저장 결과를 알 수 없을 때**(`configSaveUnknown` 또는 응답 없음, 이 창이 그 실행에 보낸 저장): 화면에 "디스크에 기록됐는지 알 수 없음"을 보이고, 접속을 끈 저장은 저장된 값과 같아 보여도, 그 화면의 이전 변경이 확인되지 않았어도 다시 보낼 수 있다. 켜는 저장은 여전히 막히고, 대화상자는 이전 값을 "꺼짐"으로 보아 `같은 네트워크` 입력을 요구한다. 같은 설정의 `configSaved` 답이 오면 지운다.
-  - 양식: 서버 이름(비우면 기본), 서비스·페어링 포트, [같은 네트워크(집 공유기)의 휴대폰 접속 받기], 후보 주소 라디오. 저장된 주소가 후보에 없으면 "(지금 이 PC에 없음)"으로 따로 보이고 고른 것으로 치지 않는다.
-  - 양식 검사는 daemon의 `saved_ok`와 같다(이름 규칙, 1024 이상이고 다른 포트, 켜려면 지금 후보 중 하나).
-  - 켜면 경고 4줄(같은 공유기의 다른 기기, TLS 전 출발지 거르기와 한도, 포트 포워딩 금지, 방화벽 "개인 네트워크"만)과 방화벽·출발지 NAT·다시 시작 안내를 보인다.
-  - [저장…] → 대화상자. 지금 값 → 새 값을 항목마다 보인다. 같은 네트워크 접속을 새로 켜거나 주소·포트를 바꾸면서 켜 두면 `같은 네트워크`를 그대로 입력해야 하고, 짧은 경고 2줄을 스크롤 밖에 보인다. 끄기와 켜진 채 이름만 바꾸기는 버튼만(300ms 뒤 켜짐).
-  - 켠 채 저장하는 것은 긴급 차단 중 막힌다(버튼 꺼짐, daemon도 `configLocked`). 저장된 것과 같으면 버튼을 끈다.
-  - **인터넷 접속 (2026-12-08 소유자 결정, 실제 토글):** [인터넷(공유기 밖)의 휴대폰 접속 받기] 체크(기본 꺼짐)와 [외부 주소](공인 IP나 DDNS 이름). 켜면 보안 안내 4줄(인터넷 노출은 주인의 책임, 페어링 승인·상호 TLS·한도는 그대로, 포트 포워딩은 주인이 직접, 외부 주소와 NAT 루프백)을 보인다. 대화상자는 켜거나 켠 채 외부 주소·포트를 바꿀 때 `인터넷 접속`을 그대로 입력해야 하고(같은 네트워크도 함께 켜면 두 낱말 모두, 인터넷 먼저), 짧은 경고 2줄을 보인다. 실행 중(`external`)에 끄면 "다시 시작할 때까지 인터넷에서 연결 가능, 지금 막으려면 긴급 차단과 포트 포워딩 닫기"를 보인다. 실행 상태 카드에 듣는 주소와 TLS 상태(상호 TLS, 서버 키 지문)를 보인다.
-  - **Windows 방화벽 (2026-12-07 소유자 결정):** 같은 네트워크나 인터넷 접속을 켜고 낱말을 입력한 저장이 `configSaved`로 확인된 뒤에만, 앱이 직접 만든 명령 줄로 Windows의 `netsh.exe`(시스템 폴더)에만 관리자 권한을 한 번 묻는다(2026-12-08 A1: 사용자 폴더의 프로그램은 관리자로 실행하지 않음; GUI 자체는 관리자가 아님, UI 스레드 밖). 결과 줄과 [방화벽 규칙 다시 맞추기…]를 화면에 둔다. 규칙 내용은 NETWORK.md "Windows 방화벽".
-- **기기 화면의 방 만들기 권한**: 카드마다 "방 만들기 권한: 있음/없음(기본)"과 [방 만들기 권한 주기…]/[방 만들기 권한 빼기…]. 폐기된 기기에는 없다.
-  - 주기는 경고 2줄과 `yes` 입력이 필요하고, 긴급 차단 중에는 막힌다. 빼기는 버튼만이다.
-  - 그 기기의 마지막 권한 변경 결과를 알 수 없으면(`configSaveUnknown`·응답 없음) 카드에 "다시 시작하면 권한이 돌아올 수 있음"을 보이고, 지금 권한이 없어도 [방 만들기 권한 다시 빼기…]를 보인다. 빼기는 그 화면의 이전 변경이 확인되지 않았어도 보낼 수 있고, 주기는 막힌다. 이 표시는 창이 기억하는 것이라 창을 다시 열면 사라진다.
-  - 기기 전체 ID와 목록을 읽은 실행에 묶인다. 결과는 기기 화면의 "마지막 권한 변경 요청"에 보이고, 기기 목록은 `devicesRevision`이 바뀌어 다시 읽힌다.
-  - 연결 중인 휴대폰에도 다음 요청부터 적용된다(daemon이 명령마다 권한을 다시 읽음).
-- **아래 줄**: 테마 선택과 "창을 닫아도 Bridge는 계속 실행 / 로그오프 전에 Bridge 종료"는 메뉴 스크롤 밖, 창 아래 전체 너비의 줄에 둔다. 1000×700에서 메뉴 아래가 잘리지 않고, 720×480에서도 스크롤 없이 보인다.
-- 대화상자의 경고(완화, 함께 지워지는 신뢰 키, 같은 네트워크)는 스크롤 영역 밖 위쪽에 둔다.
-- 페어링 QR은 모듈당 물리 픽셀 3개 이상이 되도록 240pt에서 최대 340pt까지 키운다(실제 payload 약 380바이트, 조용한 영역 포함 81~85칸). 공간이 그보다 좁으면 있는 만큼만 쓴다.
+### 3.11 Network and device permissions — implemented 2026-12-03 (gap audit P0 #1·#2)
+- **[Network] (「네트워크」) screen** (under [Help·recovery] (「도움말·복구」) in the menu): shows the settings saved via `networkGet`, the current private address candidates of this PC, the running state (`loopbackOnly`, `lan`, `addressMissing`, `refused`, `bindFailed`, `notUsed`), and "takes effect after restart". `addressMissing`, `refused`, and `bindFailed` are emphasized (`bindFailed`: "Could not open the saved address/port, so it is only receiving on the default port inside this PC. Save a different port or address and restart.").
+  - **Turning it off takes effect on restart**: if the running Bridge is receiving on the same network (`lan`) and the connection is turned off, the screen and the dialog warning (outside scrolling) state "Devices on the same router can connect until restart" and "To block immediately, use emergency block (immediately disconnects all connections)".
+  - **When the save result is unknown** (`configSaveUnknown` or no response, for a save this window sent to that run): the screen shows "Unknown whether it was written to disk". For a save that turns off a connection, even if the saved value looks the same, it can be sent again even if earlier changes on that screen were not confirmed. A save that turns it on is still blocked, and the dialog treats the previous value as "off" and requires typing `같은 네트워크`. It is cleared when a `configSaved` reply for the same settings arrives.
+  - Form: server name (blank for default), service and pairing ports, [Accept phone connections on the same network (home router)], candidate address radio buttons. If the saved address is not among the candidates, it is shown separately as "(not on this PC now)" and is not treated as selected.
+  - Form checks are the same as the daemon's `saved_ok` (name rules, port 1024 or above and different, and to turn on, one of the current candidates).
+  - When turned on, the 4 warning lines (other devices on the same router; filtering sources before TLS and the limits; no port forwarding; firewall "private network" only) and guidance on firewall, source NAT, and restart are shown.
+  - [Save…] (「저장…」) → dialog. Shows, for each item, current value → new value. Turning on the same-network connection anew, or changing the address or port while it stays on, requires typing `같은 네트워크` as is, and two short warning lines are shown outside the scroll area. Turning off, and changing only the name while on, require only the button (enabled after 300 ms).
+  - Saving while it is on is blocked during an emergency block (button disabled; the daemon also refuses with `configLocked`). If it is the same as saved, the button is disabled.
+  - **Internet access (owner decision 2026-12-08, actual toggle):** a [Accept phone connections from the internet (outside the router)] checkbox (default off) and [External address] (public IP or DDNS name). When turned on, it shows 4 lines of security guidance (internet exposure is the owner's responsibility; pairing approval, mutual TLS, and the limits remain unchanged; port forwarding is done by the owner directly; external address and NAT loopback). The dialog requires typing `인터넷 접속` as is when turning it on or when changing the external address or port while on (if same-network is also turned on, both phrases, internet first), and shows two short warning lines. Turning it off while running (`external`) shows "Connectable from the internet until restart; to block now, use emergency block and close port forwarding." The running state card shows the listening address and TLS state (mutual TLS, server key fingerprint).
+  - **Windows firewall (owner decision 2026-12-07):** Only after a save that turns on same-network or internet access and includes the typed phrase is confirmed with `configSaved`, the app asks Windows for administrator rights once, only for `netsh.exe` (system folder), using a command line the app builds itself (2026-12-08 A1: programs in user folders are not run as administrator; the GUI itself is not administrator; this runs outside the UI thread). The result line and [Re-apply firewall rules…] (「방화벽 규칙 다시 맞추기…」) are kept on screen. For the rule contents, see "Windows firewall" in NETWORK.md.
+- **Room creation permission on the device screen**: each card shows "Room creation permission: granted / not granted (default)" and [Grant room creation permission…] (「방 만들기 권한 주기…」) / [Revoke room creation permission…] (「방 만들기 권한 빼기…」). It is not shown on revoked devices.
+  - Granting requires a 2-line warning and typing `yes`, and it is blocked during an emergency block. Revoking requires only the button.
+  - If the result of that device's last permission change is unknown (`configSaveUnknown` or no response), the card shows "The permission may return after restart" and shows [Revoke room creation permission again…] even if the device currently has no permission. Revoking can be sent even if earlier changes on that screen were unconfirmed; granting remains blocked. This marker is something the window remembers, so it disappears when the window is reopened.
+  - Tied to the full device ID and the run whose list was read. The result is shown in the device screen's "Last permission change request", and the device list is read again because `devicesRevision` changed.
+  - Applies to a connected phone from its next request (the daemon rereads the permission for each command).
+- **Bottom line**: theme selection, "Keep Bridge running after closing the window" (「창을 닫아도 Bridge는 계속 실행」), and "Stop Bridge before logoff" (「로그오프 전에 Bridge 종료」) are placed on a full-width line at the bottom of the window, outside the menu scroll area. At 1000×700, nothing below the menu is cut off, and at 720×480 it is visible without scrolling.
+- Dialog warnings (relaxations, trusted keys deleted together, same network) are placed above the scroll area.
+- The pairing QR is enlarged from 240pt up to 340pt at most so that each module is at least 3 physical pixels (actual payload about 380 bytes; 81–85 cells including the quiet zone). If the space is narrower than that, only what is available is used.
 
-### 3.12 활동·보관과 Windows 로그인 시작 — 2026-12-08 구현 (J1–J4·B5·B6·L4·H4·B1)
-- **[기기]**: 카드마다 "마지막 접속 …"(`Device.lastSeen`; 연결 중이면 지금, 없으면 "마지막 접속 기록 없음"). 30초 단위로 적고 5분에 한 번까지 저장한 값이라 몇 분 늦을 수 있다.
-- **[활동·보관] 화면**(설정 메뉴 맨 아래): `pcActivity`와 `retentionGet`을 읽는다(읽기, 메모리만). AI 방마다 이름·프로필·단계("실행 중"·"종료됨" 등)와 그 단계의 시작 시각·승인 대기 수·조작 기기, 그리고 거부된 연결(시각·이유·출발지 주소·연속 횟수)과 이유별 누계. 출력·메시지·프로세스 번호는 보이지 않는다.
-  - [실행 중인 AI CLI 모두 종료…]: 실행 중인 방이 있을 때만 켜진다. 대화상자에 목록 기준 개수와 "긴급 차단과 다름(기기 접속 그대로, 방은 다시 시작 가능)"을 보이고 `모두 종료`를 입력해야 한다. 긴급 차단 중에도 된다.
-  - 방마다 [대화 기록 지우기…]: CLI가 실행 중인 방은 버튼을 끄고 이유를 보인다. 대화상자는 되돌릴 수 없다는 경고와 `기록 삭제` 입력. 감사 기록 "대화 기록 지움(PC)".
-  - **보관 기간**: 대화 기록·감사 기록 일수(비우면 기본: 기간으로 지우지 않음, 1–3650). 줄이거나 새로 두면 "1시간 안에 오래된 기록이 지워짐" 경고와 `yes` 입력, 늘리기·비우기는 버튼만.
-  - **Windows 로그인 때 Bridge 시작**(Windows만): 확인란 하나. 켜면 현재 사용자의 `HKCU\…\Run` 값 `AGETTALK Bridge`에 이 GUI 옆 `agettalk-bridge.exe`의 경로를 쓰고, 끄면 지운다. 서비스·작업 스케줄러가 아니며 암호를 저장하지 않는다. 다른 위치를 가리키는 값이 있으면 그렇다고 보이고, 켜면 이 설치로 바꾼다. 절전·최대 절전·덮개 닫힘이면 Bridge도 멈춘다는 문구를 함께 보인다. 제거 프로그램이 이 값을 지운다.
-- **[SSH 키]**: 카드마다 그 키를 쓰는 활성 프로필(16개까지와 나머지 개수)과 끝나는 원격 세션 수를 보인다. [키 파일 바꾸기…]는 새 파일 경로 칸을 열고, 대화상자에 지금 지문·새 파일·영향 범위와 "새 공개키를 서버에 넣어야 함·옛 승인은 쓰이지 않음"을 보인 뒤 키 ID 전체를 입력받는다(긴급 차단 중 막힘). 지우기 대화상자도 영향 범위를 보인다.
-- **[감사 기록]**: 새 사건 "연결 거부(인증 실패)", "대화 기록 지움(PC)", "CLI 세션 모두 종료(PC)".
-- **B6**: AI CLI 프로필 카드의 "허용 답 서명·감지기·승인 요청 유효 시간" 줄이 프로필별 승인 정책의 읽기 전용 표시다(바뀐 것 없음).
-- CLI 대응: `activity`, `cli end-all`, `room history-clear`, `retention [set]`, `key replace`(같은 대화상자의 줄·경고·확인 입력).
+### 3.12 Activity, retention, and starting at Windows sign-in — implemented 2026-12-08 (J1–J4·B5·B6·L4·H4·B1)
+- **[Devices] (「기기」)**: each card shows "Last connected …" (`Device.lastSeen`; if connected now, the current time; if not, "No last connection record" (「마지막 접속 기록 없음」)). It is recorded in 30-second units and saved at most once every 5 minutes, so it may be a few minutes behind.
+- **[Activity·retention] (「활동·보관」) screen** (bottom of the settings menu): reads `pcActivity` and `retentionGet` (read only, memory only). For each AI room: name, profile, stage ("running", "ended", etc.), the start time of that stage, pending approval count, and operating devices; plus rejected connections (time, reason, source address, consecutive count) and running totals by reason. Output, messages, and process numbers are not shown.
+  - **[End all running AI CLIs…] (「실행 중인 AI CLI 모두 종료…」)**: enabled only when there are running rooms. The dialog shows the count from the list and "Different from emergency block (device connections stay as they are; rooms can be restarted)" (「긴급 차단과 다름(기기 접속 그대로, 방은 다시 시작 가능)」), and requires typing `모두 종료`. It can be done even during an emergency block.
+  - For each room, **[Clear chat history…] (「대화 기록 지우기…」)**: the button is disabled and the reason is shown if the CLI is running in that room. The dialog shows a warning that this cannot be undone and requires typing `기록 삭제`. Audit record: "chat history cleared (PC)" (「대화 기록 지움(PC)」).
+  - **Retention period**: number of days for chat history and audit records (blank means default: not deleted by period, 1–3650). Shortening or setting it anew shows the warning "Old records will be deleted within 1 hour" and requires typing `yes`; increasing or clearing requires only the button.
+  - **Start Bridge at Windows sign-in** (Windows only): one checkbox. When on, the path of `agettalk-bridge.exe` next to this GUI is written to the value `AGETTALK Bridge` under `HKCU\…\Run` of the current user; when off, it is deleted. It is not a service or a task scheduler entry, and it does not store passwords. If an existing value points to another location, this is shown, and turning it on changes it to this installation. The note that the Bridge also stops during sleep, hibernation, or lid closure is shown together with it. The uninstaller removes this value.
+- **[SSH keys] (「SSH 키」)**: each card shows the active profiles that use that key (up to 16, then the count of the rest) and the number of remote sessions that will end. **[Replace key file…] (「키 파일 바꾸기…」)** opens the new file path field; the dialog shows the current fingerprint, the new file, the scope of impact, and "the new public key must be put on the server; previous approvals are not used", and then requires the full key ID to be typed (blocked during an emergency block). The delete dialog also shows the scope of impact.
+- **[Audit log] (「감사 기록」)**: new events "connection rejected (authentication failed)" (「연결 거부(인증 실패)」), "chat history cleared (PC)" (「대화 기록 지움(PC)」), and "all CLI sessions ended (PC)" (「CLI 세션 모두 종료(PC)」).
+- **B6**: the line "allowed-answer signing · detector · approval request validity time" (「허용 답 서명·감지기·승인 요청 유효 시간」) on an AI CLI profile card is a read-only display of the per-profile approval policy (nothing changed).
+- CLI equivalents: `activity`, `cli end-all`, `room history-clear`, `retention [set]`, `key replace` (the same dialog's lines, warnings, and confirmation input).
 
-### 3.13 민감한 열과 백업 — admin 연결 (gap audit L8·L5, 2026-12-08)
-- 명령·오류·규칙은 `docs/PROTOCOL.md` §10.15. 여기는 화면 쪽 약속만 적는다.
-- **대화상자 부품(admin-view, 구현됨):** `ConfigTarget::profile_sensitive_set`(민감한 열 이름 저장, `yes`), `backup_create`(새 파일, 암호), `backup_inspect`(내용·SHA-256 보기, 암호), `backup_restore`(`backup_inspect`가 준 요약으로 열고 `백업 복원` 입력). 암호 칸은 `Expect::Passphrase`: 가려서 그리고(`password(true)`), 12자 이상일 때만 확인 버튼이 켜지며, `Zeroizing` 버퍼에만 두고 대화상자가 닫히면 지운다. 화면의 어떤 줄·로그·`Debug`에도 나오지 않는다.
-- **모든 백업 대화상자에 같은 안내:** 들어가는 것(사용 중인 접속 프로필과 암호화된 SSH 키 파일), 안 들어가는 것(비밀번호, 등록된 휴대폰, 승인 키, 감사 기록, 신뢰한 호스트 키, 방), 암호는 저장하지 않으며 잃으면 못 연다는 것. 복원 대화상자는 추가로 "없는 것만 더함", "복원한 프로필의 SSH 호스트 키는 처음 접속할 때 PC에서 다시 승인", "휴대폰은 다시 페어링". 긴급 차단 중에는 백업 만들기·복원과 민감한 열 이름을 빼는 변경은 하지 않는다(만들기·복원 대화상자는 차단 중 닫힘, 패턴 저장은 daemon이 `configLocked`로 가림).
-- **"백업" 화면(구현됨, 컴파일·시험은 아직 안 함):** 메뉴 "SSH·DB·AI CLI" 묶음의 "백업"(`Screen::Backup`, `ui/config.rs::backup`). 목록·결과 줄은 접속 프로필 화면의 것(`ConfigScreen::Profiles`)을 쓴다. 화면에는 안내(들어가는 것·안 들어가는 것), **절대 경로 한 칸**, 암호 안내, 버튼 셋이 있다.
-  - **암호는 화면에 칸이 없다.** 버튼이 여는 위 대화상자의 가려진 칸에만 입력하고(12자 이상, `Zeroizing`, 닫히면 지움), 만들 때는 한 번 더 입력한다. 화면 상태(`ConfigUi`)·로그·`Debug`에 나오지 않는다.
-  - **[백업 만들기…]** 새 파일 대화상자. 긴급 차단 중에는 꺼지고 화면에 `BACKUP_LOCKED_NOTE`를 보인다(daemon은 `configLocked`로 거절하고 그 문구는 기존 것). **[파일 검사…]** 내용만 읽는다(차단 중에도 됨). 결과(만든 때·SHA-256·프로필·SSH 키 개수)가 "마지막으로 검사한 백업" 칸에 경로와 함께 남는다.
-  - **[복원…]**은 **같은 경로를 방금 검사했을 때만** 켜진다(경로를 바꾸면 꺼지고 "먼저 검사하세요"). 대화상자가 파일 내용·SHA-256·경고(호스트 키는 처음 접속할 때 다시 승인, 비밀번호·휴대폰·승인 키·감사 기록은 복원되지 않음)를 보이고 암호와 `백업 복원` 입력을 받은 뒤, 검사에서 본 SHA-256을 `sha256Confirm`으로 보낸다. 복원이 끝나면 검사 결과를 지운다(다시 하려면 다시 검사). 잘못된 암호·바뀐 파일은 `wrongPassphrase` 문구, 해시가 달라졌으면 `fingerprintMismatch` 문구가 결과 줄에 나온다.
-  - **민감한 열 이름의 GUI 화면은 만들지 않는다**(소유자 결정, 2026-12-08). 그 변경은 CLI `profile sensitive set <프로필 ID> <패턴>...|--none`만이다. 백업 파일 확인용 CLI: `backup create|verify|restore --file <절대 경로>`.
-  - 시험: `screen_tests.rs::the_backup_screen_keeps_the_inspected_file_until_it_is_restored`, 문구는 `wording_tests`의 `all_texts`와 `config_tests`의 백업 문구 시험.
+### 3.13 Sensitive columns and backup — admin connection (gap audit L8·L5, 2026-12-08)
+- Commands, errors, and rules are in `docs/PROTOCOL.md` §10.15. Only the screen-side commitments are written here.
+- **Dialog parts (admin-view, implemented):** `ConfigTarget::profile_sensitive_set` (saves names of sensitive columns, `yes`), `backup_create` (new file, passphrase), `backup_inspect` (shows content and SHA-256, passphrase), and `backup_restore` (opened with the summary given by `backup_inspect`, requires typing `백업 복원`). The passphrase field is `Expect::Passphrase`: drawn masked (`password(true)`), the confirm button is enabled only when it is 12 characters or more, it is held only in a `Zeroizing` buffer, and it is cleared when the dialog closes. It does not appear in any line, log, or `Debug` on screen.
+- **Same guidance on every backup dialog:** what goes in (the connection profiles in use and encrypted SSH key files), what does not go in (passwords, registered phones, approval keys, audit records, trusted host keys, rooms), and that the passphrase is not stored and that if it is lost the backup cannot be opened. The restore dialog additionally says "add only what is missing" (「없는 것만 더함」), "SSH host keys of restored profiles must be approved again on the PC at first connection", and "phones must be paired again". During an emergency block, creating or restoring backups and changes that remove sensitive column names are not done (the create and restore dialogs close during a block; saving a pattern is hidden by the daemon's `configLocked`).
+- **The "Backup" (「백업」) screen (implemented; compilation and tests not yet run):** the "Backup" item in the menu group "SSH·DB·AI CLI" (`Screen::Backup`, `ui/config.rs::backup`). The list and result line use those of the connection profiles screen (`ConfigScreen::Profiles`). The screen has guidance (what goes in and what does not), **one absolute-path field**, passphrase guidance, and three buttons.
+  - **The passphrase has no field on this screen.** It is typed only into the masked field of the dialog opened by the buttons (12 characters or more, `Zeroizing`, cleared when closed), and when creating, it is entered once more. It does not appear in screen state (`ConfigUi`), logs, or `Debug`.
+  - **[Create backup…] (「백업 만들기…」)** opens a new-file dialog. It is disabled during an emergency block, and the screen shows `BACKUP_LOCKED_NOTE` (the daemon rejects with `configLocked`, and that note is the existing one). **[Inspect file…] (「파일 검사…」)** only reads the contents (works even during a block). The result (creation time, SHA-256, number of profiles, number of SSH keys) remains with the path in the "last inspected backup" (「마지막으로 검사한 백업」) field.
+  - **[Restore…] (「복원…」)** is enabled **only if the same path was just inspected** (changing the path disables it and shows "inspect first" (「먼저 검사하세요」)). The dialog shows the file contents, SHA-256, and warnings (host keys must be approved again at first connection; passwords, phones, approval keys, and audit records are not restored). After the passphrase and `백업 복원` input, it sends the SHA-256 seen during inspection as `sha256Confirm`. After restore finishes, the inspection result is cleared (to repeat, inspect again). A wrong passphrase or changed file shows the `wrongPassphrase` wording in the result line; if the hash differs, the `fingerprintMismatch` wording appears.
+  - **The GUI does not have a screen for sensitive column names** (owner decision, 2026-12-08). That change is only available via the CLI `profile sensitive set <프로필 ID> <패턴>...|--none`. CLI for checking backup files: `backup create|verify|restore --file <절대 경로>`.
+  - Tests: `screen_tests.rs::the_backup_screen_keeps_the_inspected_file_until_it_is_restored`; the wording is covered by `all_texts` in `wording_tests` and by the backup wording tests in `config_tests`.
 
-### 3.14 AI 채팅 설정과 에이전트 — admin 연결 (G6, 2026-12-08)
+### 3.14 AI chat settings and agents — admin connection (G6, 2026-12-08)
 
-메뉴에 `AI 채팅 설정`(`Screen::AiChat`)이 늘고, `AI CLI 프로필` 화면 아래에 에이전트 영역이 붙는다. 모든 변경은 기존처럼 클릭으로 여는 확인창(`ConfigDialog`)에서만 보내며, 긴급 차단 중에는 루트·에이전트 변경이 모두 막힌다(`loosens`). 위험하지 않은 읽기(`aiSettingsGet`, `aiProjectsList`, `aiParticipantsList`, `aiModelCatalogGet`)만 화면이 열릴 때 자동으로 한다.
+The menu gains `AI 채팅 설정` (`Screen::AiChat`), and an agent section is attached below the `AI CLI 프로필` screen. As before, every change is sent only from the confirmation dialog (`ConfigDialog`) opened by a click; during an emergency block, root and agent changes are all blocked (`loosens`). Only safe reads (`aiSettingsGet`, `aiProjectsList`, `aiParticipantsList`, `aiModelCatalogGet`) are done automatically when the screen opens.
 
-- **루트 폴더**: 현재 루트와 입력칸(절대 경로), `[변경…]`. 첫 전송은 확인 없이 `aiSettingsSet`을 보내 점검만 받는다(저장 없음). 답이 `aiRootRefused`이면 이유를 쉬운 말로 보이고, `aiRootReview`이면 실제 경로·경고·끝날 세션 수를 보인 뒤 `루트 변경`을 입력해야 `confirm{word, review}`를 보낸다. 루트가 바뀌면 실행 중인 AI 세션이 모두 끝난다고 먼저 알린다. "작업 폴더 지정 (격리 아님)" 표시를 유지하고, 에이전트는 이 PC 사용자와 같은 권한으로 실행된다고 적는다.
-- **프로젝트 목록**: 루트 바로 아래 폴더 이름만(잘림·루트 없음·열 수 없음 표시).
-- **에이전트 영역**: 에이전트마다 핸들, 종류(generic/claude/codex/gemini), 아이콘, 기본 모델, 모델 인자 틀, 실행 위치(고름/루트). `[정보 수정…]`은 핸들·종류·아이콘(다이제스트 밖, 새 승인 없음)을 `execProfileAgentSet`으로 저장한다. 아이콘은 프리셋 24개를 PC가 도형으로 그려 고르고(`agent_icon.rs`, `PRESET_ICON_IDS`와 같은 순서의 상수표), 내 PNG는 절대 경로를 입력해 `[적용]`(`aiAgentIconSet`)한다. 경로는 저장·기록·로그·`Debug`에 남기지 않고, PC는 PNG를 그리지 않으며 "내 아이콘"과 해시 앞 8자만 보인다. `[모델·실행 위치 변경…]` 양식에는 `MCP 사용` 확인란 하나가 있다(읽기 전용 모드는 없다, 2026-12-10 소유자 결정; `mcp{on, rw}`는 늘 보내며, 이미 켜진 것은 목록의 값을 그대로, 새로 켜면 `rw:true`). MCP를 켜면 `재승인` 확인을 거치고, 끄는 것은 바로 적용된다고 적는다. 에이전트 줄과 확인 화면에 `MCP: 꺼짐/켜짐`(옛값 → 새값)을 보인다. `[모델·실행 위치 변경…]`은 `execProfileModelSet` 점검 → 옛값/새값과 끝날 세션을 보인 뒤 `재승인`을 입력해야 확인 전송한다. 모델 목록은 `aiModelCatalogGet`(종류별 순서대로 읽기)이며 지금은 제안이 없고 "확인되지 않은 값"으로 표시한다. `[목록 새로고침]`은 "CLI 확인 대기 중" 이유와 함께 꺼져 있다. 인자 틀은 generic만 편집(줄마다 한 요소, `{model}` 한 번), 나머지는 종류 기본값을 읽기 전용으로 보인다.
-- **오류**: `itemNotFound`=목록이 바뀜(다시 읽기), `alreadyExists`=핸들 사용 중, `fileUnreadable`, `invalidProfile`, `tooMany`, `configLocked`를 각각 말로 보인다.
-- **참가자 개요**(읽기 전용): 핸들, 이름, 상태(`알 수 없음`), 그룹 초대 여부. 방 만들기·초대는 폰에서 한다.
+- **Root folder**: the current root and an input field (absolute path), `[변경…]`. The first send sends `aiSettingsSet` without confirmation, only to receive a check (nothing is saved). If the reply is `aiRootRefused`, the reason is shown in plain words. If it is `aiRootReview`, the actual path, warnings, and number of sessions that will end are shown, and then `루트 변경` must be typed before `confirm{word, review}` is sent. Before the root changes, it is announced first that all running AI sessions will end. The "Working folder designation (not isolation)" (「작업 폴더 지정 (격리 아님)」) label is kept, and it states that agents run with the same permissions as this PC's user.
+- **Project list**: only folder names directly under the root (shows truncated, no root, or cannot open).
+- **Agent area**: for each agent, handle, kind (generic/claude/codex/gemini), icon, default model, model argument template, and run location (fixed/root). `[정보 수정…]` saves the handle, kind, and icon (outside the digest, no new approval) via `execProfileAgentSet`. For icons, 24 presets are drawn as shapes by the PC and chosen (`agent_icon.rs`, a constant table in the same order as `PRESET_ICON_IDS`), and a custom PNG is applied by typing its absolute path and pressing `[적용]` (`aiAgentIconSet`). The path is not kept in saves, records, logs, or `Debug`; the PC does not draw the PNG, and only "custom icon" and the first 8 characters of its hash are shown. The `[모델·실행 위치 변경…]` form has a single `MCP 사용` checkbox (there is no read-only mode, per owner decision 2026-12-10; `mcp{on, rw}` is always sent — an already enabled value is sent as shown in the list, and when newly enabled, `rw:true`). When MCP is turned on, a `재승인` confirmation is required, and it states that turning it off applies immediately. The agent line and the confirmation screen show `MCP: off/on` (old value → new value). `[모델·실행 위치 변경…]` requires an `execProfileModelSet` check first → after showing the old and new values and the sessions that will end, `재승인` must be typed before the confirmation is sent. The model list comes from `aiModelCatalogGet` (read in order by kind); for now there are no suggestions and it is shown as "unconfirmed value" (「확인되지 않은 값」). `[목록 새로고침]` is disabled with the reason "waiting for CLI confirmation". The argument template is editable only for generic (one element per line, `{model}` once); for the others, the kind defaults are shown read-only.
+- **Errors**: `itemNotFound` = the list changed (read again), `alreadyExists` = handle in use, `fileUnreadable`, `invalidProfile`, `tooMany`, and `configLocked` are each shown in plain words.
+- **Participant overview** (read only): handle, name, status (`알 수 없음`), and whether invited to a group. Creating rooms and inviting are done from the phone.
 
-### 3.15 MCP 연결 — admin 연결 (P3g2, 2026-12-08, 컴파일·시험은 아직 안 함)
+### 3.15 MCP connection — admin connection (P3g2, 2026-12-08, compile and test not yet done)
 
-명령·답·오류는 `docs/PROTOCOL.md` §13.5. 메뉴의 AI 묶음에 `MCP 연결`(`Screen::Mcp`, 짧은 이름 `MCP`, `ui/mcp.rs`)이 늘고, 판단은 `admin-view`의 `mcp.rs`(규칙·토큰 창·모델 목록 단계)와 `config.rs`(`ConfigScreen::Mcp`·`McpDetect`·`McpPreview`, `ConfigTarget::mcp_*`)에 있다. 확인 문구가 보이는 화면이라 `calm`(효과 없이 바로 나타남)이다.
+Commands, answers and errors are in `docs/PROTOCOL.md` §13.5. The AI group in the menu gains `MCP 연결` (`Screen::Mcp`, short name `MCP`, `ui/mcp.rs`). The decisions are in `mcp.rs` of `admin-view` (rules, token window, model list steps) and in `config.rs` (`ConfigScreen::Mcp`, `McpDetect`, `McpPreview`, `ConfigTarget::mcp_*`). Because this screen shows a confirmation phrase, it is `calm` (appears immediately, no effect).
 
-- **읽기**: 화면이 열리면 `mcpStatus`만 자동으로 읽는다. `[감지]`(`mcpDetect`)와 `[미리보기]`(`mcpPreview`)는 에이전트마다 소유자가 누를 때만 읽는다(`UiAction::ConfigRead`, `ConfigLists::ask`; 같은 종류가 가는 중이면 하나만). 둘 다 daemon이 아무것도 실행하거나 쓰지 않는다. 물어본 에이전트와 다른 에이전트의 답은 보이지 않고 문제로 표시한다. 이 화면의 변경 결과가 오면 상태·감지·미리보기를 모두 버리고 상태를 다시 읽는다(감지·미리보기는 다시 누를 때).
-- **맨 위 안내**(한국어): 감지·미리보기는 읽기만 함, **직접 확인한 버전이 아니면 Bridge는 CLI 설정 파일을 절대 자동으로 고치지 않음**, **이 빌드에서는 실제 CLI와의 연결을 확인하지 않음**(안내·호환 표는 문서 기준, 확인되지 않은 값), 수동 안내는 언제나 쓸 수 있음. MCP 서버 기능이 지금 쓰이지 않으면(빌드에 없음·꺼짐) "항목을 넣어도 지금은 연결되지 않음"을 강조한다.
-- **에이전트 표**: 에이전트·CLI·연결(`연결 없음`/`수동`/`자동`/`조회용 토큰`/`알 수 없음`)·기록된 버전·직접 확인 예/아니요·레인 실행 중·읽기 토큰. 표 아래 에이전트마다 대상 파일과 버튼 `[감지]` `[미리보기]` `[제거…]`(연결이 `자동`일 때만) `[복원…]` `[읽기 토큰 발급…]`/`[토큰 폐기…]`.
-- **AI 방에서 자동 연결**(2026-12-11, `laneConfig`): lane이 시작될 때 명령줄로 서버를 받는 CLI는 설정 파일에 넣을 것이 없다. 화면은 CLI 이름이 아니라 daemon이 보낸 `laneConfig`만 보고 정한다(MCP를 쓰는 CLI는 모두 이쪽). 이런 에이전트는:
-  - 표의 연결 칸이 "AI 방에서 자동 연결"이고(`연결 없음`·`적용 안 됨`은 보이지 않음), 적용에만 쓰이는 기록된 버전·직접 확인 칸은 `—`다.
-  - 카드에 `[감지]` `[미리보기]` `[적용…]` `[복원…]`과 적용 안내가 없다. 감지가 주던 것(버전·근거)은 적용에만 쓰이고, 예전 항목이 남았는지는 `mcpStatus`의 `connection`(`auto`·`manual`)이 이미 알려 준다. 카드에는 연결 줄 "AI 방에서 자동 연결"만 보인다.
-  - 설정 파일에 예전 `agettalk` 항목이 남아 있으면 401 설명을 강조해 보이고, Bridge가 쓴 것(`자동`)이면 `[제거…]`, 직접 넣은 것(`수동`)이면 지우는 명령(`text::mcp_lane_remove_command`, `[복사]` 버튼, Bridge는 실행하지 않음, 확인되지 않은 안내)을 보인다.
-  - `[읽기 토큰 발급…]`/`[토큰 폐기…]`는 남는다. AI 방 밖에서 소유자가 직접 띄운 세션이 읽기 도구를 쓰도록 소유자가 손으로 넣는 토큰이며, Bridge의 설정 파일 쓰기(`mcpApply`)와는 관계가 없다.
-  - 목록의 모든 에이전트가 `laneConfig`이면 감지 결과·미리보기 구역과 맨 위의 적용 관련 안내(첫 줄을 뺀 나머지)도 보이지 않는다.
-  - daemon은 예전 GUI·CLI가 보낸 `mcpApply`를 계속 `laneConfig`로 거부한다(안전망). CLI의 `mcp detect|preview|apply`는 답의 이유가 `laneConfig`이면 "AI 방에서 자동 연결 — 적용할 필요 없음"만 보이고 더 보내지 않는다. `mcp remove`는 그대로다.
-  - `laneConfig`가 아닌 CLI는 아래처럼 그대로다.
-- **미리보기와 수동 안내**: 대상 파일, 지금 연결, 바뀌는 것(새로 넣음/바꿈/이미 같음), 앞뒤 해시, 넣을 항목(Bridge 항목만), 자동 적용 가능 여부와 이유(18가지 `McpReason`을 말로). **수동 안내는 미리보기마다, 그리고 `mcpManual` 답마다 항상 보이며**, 단계마다 내용과 `[복사]` 버튼이 있다(복사는 daemon이 보낸 글 그대로, 화면 표시는 `safe_name`을 거친 줄). Bridge는 안내의 단계를 대신 실행하지 않는다.
-- **`[적용…]`**: daemon이 `autoApply: true`이고 바꿀 내용(`plan`, `unchanged` 아님)이 있을 때만 켜진다. 대화상자는 미리보기의 줄·넣을 항목·확인 번호와 경고 3줄(백업 후 쓰고 다시 읽음, 바뀌었으면 쓰지 않음, 토큰 값이 아니라 환경 변수 참조만)을 보이고 **`설정 파일 수정`**을 입력해야 `mcpApply{expectedBeforeHash, confirm{word, review}}`를 보낸다. 답이 새 `mcpPreview`이면(문구 불일치·파일이 바뀜) 그 미리보기로 바꿔 보이고, `mcpManual`이면 결과 줄 아래에 그 안내를 보인다.
-- **`[제거…]`**: 버튼만(300ms 뒤 켜짐). **`[복원…]`**: 첫 전송은 확인 없이 보내고, 파일이 Bridge가 쓴 뒤 바뀌었으면 `mcpReview`가 오고 **`설정 복원`**을 입력한다.
-- **`[읽기 토큰 발급…]`**: 첫 전송 → `mcpReview` → **`읽기 토큰 발급`** 입력. `mcpStaticTokenIssued`가 오면 Model이 답에서 값을 곧바로 꺼내(`mcp::take_token`) 한 번만 보이는 창(`TokenReveal`, 언어와 화면에 관계없이 그림)에 두고, 동작 목록에 남는 답에는 `TOKEN_PLACEHOLDER`만 남긴다. 창에는 값(선택 가능한 글자, 입력칸 아님)·`[토큰 복사]`·클립보드에 남는다는 안내·`[확인했습니다. 닫기]`가 있고, 닫으면 값은 지워진다(`Zeroizing`). 값은 결과 줄·`Debug`·로그 어디에도 나오지 않는다. 한 에이전트에 토큰은 하나라 있으면 발급 대신 `[토큰 폐기…]`(버튼만)를 보인다.
-- **기능 스위치**: 기능마다 이름·wire 이름·상태(이 빌드에 포함되지 않음/꺼짐/켜졌지만 필요한 기능이 꺼져 아직 쓰이지 않음/켜짐). 포함되지 않은 기능은 "이 빌드에는 이 기능이 들어 있지 않습니다(켤 수 없음)"을 보이고 켜는 버튼이 없다(꺼져 있으면 버튼도 꺼짐). 켜기: 첫 전송 → `mcpReview` → **`기능 켜기`**. 끄기는 버튼만.
-- **포트**: 지금 포트(저장 없으면 기본 47123), 1024 이상 입력, `[포트 저장…]`(버튼만). 이 PC 안(127.0.0.1)에서만 열리고, 열 수 없으면 다른 포트를 시도하지 않는다고 적는다.
-- **직접 확인한 CLI 버전**: 목록과 `[삭제…]`(버튼만), CLI 고르기와 버전 입력, `[검증 버전 추가…]` → 첫 전송 → `mcpReview` → **`실제 확인 완료`**. 섹션·대화상자·확인창 모두에 **"실제 CLI로 직접 써 보고 확인한 버전만 표시하세요"**를 강조해 보인다.
-- **긴급 차단 중**(PROTOCOL §13.5): 기능 켜기, 포트, 검증 버전 추가, 적용, 토큰 발급은 버튼이 꺼지고 열려 있던 대화상자도 닫힌다(`loosens`). 기능 끄기·버전 삭제·제거·복원·토큰 폐기는 된다. `configLocked`, `itemNotFound`, `invalidSetting`, `alreadyExists`, `tooMany`, `fileUnreadable`은 이 화면 문구(`text::mcp_error`)로 보인다.
-- **AI CLI 프로필 화면의 `[MCP 연결과 모델 목록…]`**(에이전트마다, 선택): 누르면 그 에이전트의 `mcpDetect`를 읽고(generic은 대상 아님), 종류의 `aiModelCatalogGet` 제안 목록이 있으면 고르는 목록과 자유 입력칸을 보인다. "모델 목록은 Bridge에 들어 있는 정적인 제안 목록이며 CLI에서 읽어 온 것이 아님, 확인되지 않은 값"을 항상 적는다. `[기본 모델로 저장…]`은 모델 양식과 같은 `execProfileModelSet` 점검 → `재승인` 입력 흐름이다(`ConfigTarget::ai_model_default`). 설정 파일 연결은 MCP 연결 화면에서 한다.
-- 시험: `admin-view` `tests/mcp_tests.rs`(읽기, 대화상자·틀린 문구, 차단, 수동 안내, 기능 꺼짐, 토큰, 모델 목록 단계, 문구 — `wording_tests`의 `all_texts`에도 포함), 데스크톱 `screen_tests.rs::mcp_screen`.
-- **감사 기록 이름**: `mcpFeatureChanged` "MCP 기능 스위치 변경", `mcpSettingsChanged` "MCP 포트 변경", `cliVerifiedChanged` "직접 확인한 CLI 버전 변경", `mcpRegistrationChanged` "CLI 설정 파일의 MCP 항목 변경(적용·제거·복원)", `mcpStaticTokenChanged` "MCP 읽기 토큰 발급·폐기"(`text::audit_event`).
+- **Reading**: When the screen opens, only `mcpStatus` is read automatically. `[감지]` (`mcpDetect`) and `[미리보기]` (`mcpPreview`) are read only when the owner presses them for each agent (`UiAction::ConfigRead`, `ConfigLists::ask`; if the same kind is already in flight, only one is sent). Neither makes the daemon run or write anything. Answers for an agent other than the one asked about are not shown and are marked as a problem. When a result of a change on this screen arrives, discard the status, detect and preview data, and re-read the status (detect and preview are read again when pressed).
+- **Top notice** (shown in Korean): detect and preview only read; **unless the version was directly confirmed, Bridge never automatically edits the CLI config file**; **this build does not check the connection with the actual CLI** (guidance and the compatibility table are based on the docs, values not confirmed); manual guidance can always be used. When the MCP server feature is not in use right now (not in the build, or turned off), it emphasizes "even if an entry is added, it is not connected for now" (「항목을 넣어도 지금은 연결되지 않음」).
+- **Agent table**: agent, CLI, connection (`연결 없음` / `수동` / `자동` / `조회용 토큰` / `알 수 없음`), recorded version, directly confirmed yes/no, lane running, read token. Below the table, for each agent: target file and buttons `[감지]` `[미리보기]` `[제거…]` (only when the connection is `자동`) `[복원…]` `[읽기 토큰 발급…]` / `[토큰 폐기…]`.
+- **Automatic connection from AI room** (2026-12-11, `laneConfig`): For CLIs that receive the server through the command line when a lane starts, there is nothing to put in the config file. The screen decides only from the `laneConfig` the daemon sends, not from the CLI name (all CLIs that use MCP fall in this group). For these agents:
+  - In the table, the connection column reads "AI 방에서 자동 연결" (「AI 방에서 자동 연결」) and `연결 없음` and `적용 안 됨` are not shown; the recorded version and directly confirmed columns, which are used only for applying, show `—`.
+  - The card has no `[감지]` `[미리보기]` `[적용…]` `[복원…]` and no apply notice. What detection provided (version and basis) is used only for applying; whether an old entry remains is already reported by `connection` (`auto`, `manual`) in `mcpStatus`. The card shows only the connection line "AI 방에서 자동 연결".
+  - If an old `agettalk` entry remains in the config file, the 401 explanation is shown emphasized. If Bridge wrote it (`자동`), `[제거…]` is shown; if the owner added it by hand (`수동`), a command that removes it is shown (`text::mcp_lane_remove_command`, `[복사]` button; Bridge does not run it; unverified guidance).
+  - `[읽기 토큰 발급…]` / `[토큰 폐기…]` remain. They are tokens the owner puts in by hand so that a session the owner started directly, outside an AI room, can use read tools. They have nothing to do with Bridge's config file write (`mcpApply`).
+  - When every agent in the list is `laneConfig`, the detection result and preview sections, and the apply-related notice at the top (except its first line), are also hidden.
+  - The daemon keeps rejecting `mcpApply` sent by the old GUI or CLI with `laneConfig` (a safety net). For the CLI's `mcp detect|preview|apply`, if the reason in the answer is `laneConfig`, only "AI 방에서 자동 연결 — 적용할 필요 없음" is shown and nothing more is sent. `mcp remove` is unchanged.
+  - CLIs that are not `laneConfig` work as below, unchanged.
+- **Preview and manual guidance**: target file, current connection, what changes (newly added / changed / already the same), hashes before and after, the entries to put in (Bridge entries only), whether automatic apply is possible and why (the 18 `McpReason` values, explained in words). **Manual guidance is always shown with every preview and with every `mcpManual` answer**, and each step has its content and a `[복사]` button (copy gives the text exactly as the daemon sent it; the displayed line goes through `safe_name`). Bridge does not run the steps of the guidance on the owner's behalf.
+- **`[적용…]`**: enabled only when the daemon sends `autoApply: true` and there is something to change (`plan`, not `unchanged`). The dialog shows the preview's lines, the entries to put in, the confirmation number, and three warning lines (writes after a backup and reads back; does not write if the file has changed; only environment variable references, never the token value). The owner must type **`설정 파일 수정`** (「설정 파일 수정」) before `mcpApply{expectedBeforeHash, confirm{word, review}}` is sent. If the answer is a new `mcpPreview` (phrase mismatch or file changed), it is replaced by that preview; if it is `mcpManual`, its guidance is shown below the result line.
+- **`[제거…]`**: button only (turns on 300 ms later). **`[복원…]`**: the first send goes out without confirmation; if the file was changed after Bridge wrote it, `mcpReview` arrives and the owner types **`설정 복원`** (「설정 복원」).
+- **`[읽기 토큰 발급…]`**: first send → `mcpReview` → the owner types **`읽기 토큰 발급`** (「읽기 토큰 발급」). When `mcpStaticTokenIssued` arrives, Model takes the value straight from the answer (`mcp::take_token`) and places it in a window shown only once (`TokenReveal`, drawn regardless of language or screen). The answer that stays in the action list keeps only `TOKEN_PLACEHOLDER`. The window has the value (selectable text, not an input box), `[토큰 복사]`, a note that the value stays on the clipboard, and `[확인했습니다. 닫기]`. When closed, the value is erased (`Zeroizing`). The value never appears in the result line, `Debug`, or logs. An agent has only one token, so if one exists, `[토큰 폐기…]` (button only) is shown instead of issuing.
+- **Feature switches**: for each feature, its name, wire name, and state (not included in this build / off / on but not yet used because a required feature is off / on). A feature not included shows "this build does not include this feature (cannot be turned on)" and has no button to turn it on (if it is off, its button is also off). To turn on: first send → `mcpReview` → **`기능 켜기`** (「기능 켜기」). Turning off is button only.
+- **Port**: current port (default 47123 if none is saved), input of 1024 or above, `[포트 저장…]` (button only). It opens only inside this PC (127.0.0.1), and if it cannot open, the screen states that no other port is tried.
+- **Directly confirmed CLI versions**: the list and `[삭제…]` (button only), choosing a CLI and entering a version, `[검증 버전 추가…]` → first send → `mcpReview` → **`실제 확인 완료`** (「실제 확인 완료」). The section, dialogs, and confirmation boxes all emphasize **"실제 CLI로 직접 써 보고 확인한 버전만 표시하세요"** (「Show only versions you have confirmed by using the actual CLI directly」).
+- **Emergency block active** (PROTOCOL §13.5): enabling features, port, adding verified versions, apply, and token issue have their buttons disabled, and any dialog already open is closed (`loosens`). Turning features off, deleting versions, removal, restore, and token revoke still work. `configLocked`, `itemNotFound`, `invalidSetting`, `alreadyExists`, `tooMany`, and `fileUnreadable` are shown with this screen's wording (`text::mcp_error`).
+- **`[MCP 연결과 모델 목록…]`** on each AI CLI profile screen (per agent, optional): pressing it reads that agent's `mcpDetect` (generic is not a target), and if the kind has an `aiModelCatalogGet` suggestion list, it shows a list to choose from and a free-entry field. It always states: "The model list is a static suggestion list built into Bridge, not read from the CLI; values not confirmed." `[기본 모델로 저장…]` follows the same flow as the model form: `execProfileModelSet` check → `재승인` input (`ConfigTarget::ai_model_default`). The config file connection is done on the MCP connection screen.
+- Tests: `admin-view` `tests/mcp_tests.rs` (reading, dialogs and wrong phrase, block, manual guidance, feature off, token, model list step, wording — also included in `all_texts` of `wording_tests`), desktop `screen_tests.rs::mcp_screen`.
+- **Audit log names**: `mcpFeatureChanged` "MCP feature switch changed" ("MCP 기능 스위치 변경"), `mcpSettingsChanged` "MCP port changed" ("MCP 포트 변경"), `cliVerifiedChanged` "Directly confirmed CLI version changed" ("직접 확인한 CLI 버전 변경"), `mcpRegistrationChanged` "MCP entry in CLI config file changed (apply, remove, restore)" ("CLI 설정 파일의 MCP 항목 변경(적용·제거·복원)"), `mcpStaticTokenChanged` "MCP read token issued or revoked" ("MCP 읽기 토큰 발급·폐기") (`text::audit_event`).
 
-### 3.16 AI 예약 — PC 화면 (P4e, 2026-12-08, 연결 코드 작성, 컴파일·시험은 아직 안 함)
+### 3.16 AI schedule — PC screen (P4e, 2026-12-08, connection code written, compile and test not yet done)
 
-메뉴의 AI 묶음에 `AI 예약`(`Screen::Schedules`, 짧은 이름 `예약`, `ui/schedule.rs`)이 는다. 판단과 문구는 `admin-view`의 `schedule.rs`와 `text.rs`(`SCHEDULE_*`, `schedule_*`)에 있다. 명령 형식은 `docs/PROTOCOL.md` §13.6 부록 "관리 채널(PC) 쪽"이고 daemon은 `admin/schedule.rs`에서 답한다(`schedule::ADMIN_COMMANDS_WIRED = true`). 화면을 열면 `scheduleList`를 읽는다(`ConfigScreen::Schedules`, `ConfigList::Schedules`, `model.config.schedules`).
+The AI group in the menu gains `AI 예약` (`Screen::Schedules`, short name `예약`, `ui/schedule.rs`). The decisions and wording are in `schedule.rs` and `text.rs` (`SCHEDULE_*`, `schedule_*`) of `admin-view`. The command format is in `docs/PROTOCOL.md` §13.6 appendix "Admin channel (PC) side", and the daemon answers in `admin/schedule.rs` (`schedule::ADMIN_COMMANDS_WIRED = true`). When the screen opens, it reads `scheduleList` (`ConfigScreen::Schedules`, `ConfigList::Schedules`, `model.config.schedules`).
 
-- **맨 위 안내**: 이 PC에서는 일시정지·다시 시작·삭제만 함, **승인(만들기·다시 승인)은 휴대폰에서만 하며 휴대폰의 승인 키로 서명하므로 PC는 승인할 수 없음**, PC와 Bridge가 켜져 있을 때만 실행되고 놓친 실행은 나중에 하지 않음. 승인 버튼은 어디에도 없다.
-- **표**: 에이전트(`@handle "이름"`)·프로젝트·규칙·시간대·다음 실행·상태(이유)·마지막 결과(상태·시각·이유). 모두 daemon이 보낸 표시용 줄이며 `safe_name`을 거친다. `schedulerOn=false`이면 "예약 실행 기능이 꺼져 있음"을, `omitted>0`이면 보여 주지 못한 수를 강조한다.
-- **버튼**(예약마다, 표 아래 카드): `[일시정지…]`(활성일 때만, 버튼만), `[다시 시작…]`(일시정지일 때만, 버튼만, 경고: 놓친 실행은 하지 않음·긴급 차단 중에는 불가), `[삭제…]`(끝남·초안 제외, **`예약 삭제`**를 그대로 입력, 되돌릴 수 없음). `다시 승인 필요` 상태의 다시 시작은 "휴대폰에서만"이라는 이유를 보이고 꺼진다. 다시 시작은 넓히는 변경(`loosens`)이라 긴급 차단 중 꺼진다. 다른 실행에서 읽은 목록의 버튼은 꺼진다. 버튼은 `ConfigTarget::schedule` 대화상자만 연다(내용은 `schedule::dialog`, 보낼 값은 `schedule::request`, `ConfigChange::SchedulePause|ScheduleResume|ScheduleDelete`); 대화상자의 버튼만 보낸다.
-- **결과 문구**: `configSaved`의 `schedulePaused`·`scheduleResumed`·`scheduleDeleted`, 거부 `scheduleRefused`("바뀐 것 없음" + 이유). 감사 기록 이름 `scheduleChanged` "예약 작업 변경(일시정지·재개·삭제)".
-- 이 빌드의 daemon은 `lastRun`과 `reason`을 늘 비워 보낸다(표는 "없음"). CLI 하위 명령은 아직 없다.
-- 시험: `admin-view` `tests/schedule_tests.rs`(상태별 허용, 삭제 문구, 표 칸, 문구 — `all_texts`에도 포함, 목록 읽기, 세 변경의 대화상자, 결과 문구), 데스크톱 `screen_tests.rs::schedule_screen`(메뉴·읽기, 다른 목록은 버튼 꺼짐, 클릭은 대화상자만, 잠금 중 다시 시작 꺼짐).
+- **Top notice**: on this PC it only pauses, resumes and deletes. **Approval (creating and re-approving) is done only on the phone and is signed with the phone's approval key, so the PC cannot approve.** Runs happen only while the PC and Bridge are on, and missed runs are not made up later. There is no approve button anywhere.
+- **Table**: agent (`@handle "이름"`), project, rule, time zone, next run, status (reason), last result (status, time, reason). All are display lines sent by the daemon and go through `safe_name`. If `schedulerOn=false`, it emphasizes "scheduled run feature is off" ("예약 실행 기능이 꺼져 있음"); if `omitted>0`, it emphasizes the number that could not be shown.
+- **Buttons** (per schedule, in the card below the table): `[일시정지…]` (only when active, button only), `[다시 시작…]` (only when paused, button only, with a warning that missed runs are not performed; not available during the emergency block), `[삭제…]` (excluding finished and draft items; the owner must type **`예약 삭제`** exactly; cannot be undone). In the `다시 승인 필요` state (re-approval needed), resume shows the reason "only on the phone" and is disabled. Resume is a loosening change (`loosens`), so it is disabled during the emergency block. Buttons in a list read from another run are disabled. Buttons only open the `ConfigTarget::schedule` dialog (the content comes from `schedule::dialog`, the values to send from `schedule::request`, `ConfigChange::SchedulePause|ScheduleResume|ScheduleDelete`); only the dialog's button sends.
+- **Result wording**: `configSaved` with `schedulePaused`, `scheduleResumed`, `scheduleDeleted`; refusal `scheduleRefused` ("no change" + reason). Audit log name `scheduleChanged` "Scheduled job changed (pause, resume, delete)" ("예약 작업 변경(일시정지·재개·삭제)").
+- The daemon in this build always sends `lastRun` and `reason` empty (the table shows "none"). CLI subcommands do not exist yet.
+- Tests: `admin-view` `tests/schedule_tests.rs` (allowed actions per state, delete phrase, table cells, wording — also included in `all_texts`, reading the list, the dialogs for the three changes, result wording), desktop `screen_tests.rs::schedule_screen` (menu and reading, other list's buttons disabled, a click only opens the dialog, resume disabled while locked).
 
-### 3.10 연결 상태별 허용 동작
-| 상태 | 표시 | 가능한 동작 |
+### 3.10 Actions allowed per connection state
+| State | Display | Allowed actions |
 |---|---|---|
-| 연결됨 | 최신 상태 | 모두 |
-| 시작 중(15초) | "Bridge 시작 중…" | 차단 |
-| 끊김 / 상태가 오래됨 | "마지막으로 확인한 상태 (12:03:41)", 회색 | 차단, (§5 조건을 만족하면) 시작 |
-| 종료 중 | 종료 단계 | 차단, 폐기, 종료 화면 |
-| 버전 불일치 | 양쪽 버전 | 차단, 정상 종료만 |
-| 신뢰할 수 없는 서버 | "이 PC의 다른 프로그램이 Bridge인 척할 수 있습니다" | 차단(연결할 때 다시 검사) |
-| mode를 알 수 없음 | 일반 컨트롤 숨김 | 차단 |
+| Connected | latest status | all |
+| Starting (15 s) | "Bridge starting…" ("Bridge 시작 중…") | blocked |
+| Disconnected / status is stale | "last confirmed state (12:03:41)" ("마지막으로 확인한 상태 (12:03:41)"), gray | blocked; start (if the §5 conditions are met) |
+| Shutting down | shutdown stage | blocked, discard, shutdown screen |
+| Version mismatch | both versions | blocked, normal shutdown only |
+| Untrusted server | "Another program on this PC may be pretending to be Bridge" ("이 PC의 다른 프로그램이 Bridge인 척할 수 있습니다") | blocked (checked again when connecting) |
+| Unknown mode | normal controls hidden | blocked |
 
-## 4. 폴링과 상태
-| 요청 | 주기·조건 |
+## 4. Polling and status
+| Request | Interval / condition |
 |---|---|
-| `snapshot` | 창이 활성이면 500ms, 최소화하면 2초. 요청 제한 2초 |
-| `operationGet` | 끝나지 않은 `Action` 작업마다, 매 주기 snapshot 뒤에 최대 2개 |
-| `devicesList` | 기기 화면이 열려 있고 `devicesRevision`이 바뀌었을 때, 또는 기기 화면에 들어올 때 |
-| `pairingQr` | 페어링 화면에서 세션이 `open` 단계에 들어갈 때 한 번 |
-| `auditList` | 소유자가 클릭할 때만(변경 명령) |
-- **신선도**
-  - 마지막으로 성공한 뒤 2초가 지나면 "확인 지연", 5초가 지나면 "확인되지 않음"으로 바꾼다.
-  - "확인되지 않음"이면 저장해 둔 상태를 회색 "마지막으로 확인한 상태"로 보인다. 차단을 뺀 변경 버튼은 끄고, 해제·승인·폐기·강제 종료 대화상자는 닫는다.
-- **순서**
-  - 오래된 연결 번호, 다른 instance, `seq <= lastSeq`인 응답은 버린다. 연결 번호는 두 worker 전체에서 계속 증가한다.
-  - 작업 결과는 `(instanceId, operationId)`로 맞춘다.
-- **모순된 상태**
-  - `LockPersistence::Unclear`: "차단됨 · 저장 상태 알 수 없음"으로 표시한다. 차단 여부는 `locked` 값만 따른다.
-  - `NoDetails`: 개수가 0이어도 "알 수 없음"으로 표시한다.
-  - `ShutdownMeaning::Unclear`: 종료 방식이나 저장 여부를 말하지 않는다.
-  - `SavingStopped::Unknown`: 다시 시도를 권하지 않는다.
-  - 엄격한 디코딩에 실패하면 "차단 여부 알 수 없음"으로 표시하고, 차단 버튼은 그대로 둔다.
-- **재연결**: 세션이 `Unconfirmed`로 닫히면 0.5초, 1초, 2초 뒤, 그 뒤로는 최대 5초 간격으로 다시 연다. 변경 명령은 다시 보내지 않는다.
-- **새 instanceId**(daemon 재시작)
-  - 배너로 "Bridge가 다시 시작되었습니다. 이전 실행의 결과는 확인할 수 없습니다."를 보인다.
-  - QR, SAS, 체크박스, 열린 대화상자를 지운다. `ShownWarning`은 StateLog가 무효로 만든다.
-  - 진행 중인 `Action`은 상태를 유지한다. 그 작업이 `OperationLost`이면 "확인되지 않음"으로 표시한다.
+| `snapshot` | 500 ms while the window is active, 2 s when minimized. Request limit 2 s |
+| `operationGet` | for each unfinished `Action` operation, after each snapshot in each cycle, at most 2 |
+| `devicesList` | when the devices screen is open and `devicesRevision` has changed, or when entering the devices screen |
+| `pairingQr` | once, when the session enters the `open` stage on the pairing screen |
+| `auditList` | only when the owner clicks (change commands) |
+- **Freshness**
+  - If 2 s pass after the last successful call, it changes to "confirmation delayed" ("확인 지연"); after 5 s, to "not confirmed" ("확인되지 않음").
+  - When "not confirmed", the saved state is shown as a gray "last confirmed state" ("마지막으로 확인한 상태"). Change buttons other than block are turned off, and the unlock, approve, revoke, and force-quit dialogs are closed.
+- **Order**
+  - Responses with an old connection number, a different instance, or `seq <= lastSeq` are discarded. The connection number keeps increasing across both workers.
+  - Operation results are matched by `(instanceId, operationId)`.
+- **Contradictory state**
+  - `LockPersistence::Unclear`: shown as "Locked · saved state unknown" ("차단됨 · 저장 상태 알 수 없음"). Whether it is locked follows only the `locked` value.
+  - `NoDetails`: shown as "unknown" ("알 수 없음") even when the count is 0.
+  - `ShutdownMeaning::Unclear`: does not say how it shut down or whether it was saved.
+  - `SavingStopped::Unknown`: does not recommend retrying.
+  - If strict decoding fails, shown as "whether locked is unknown" ("차단 여부 알 수 없음"), and the block button is left as is.
+- **Reconnect**: when the session closes as `Unconfirmed`, it reopens after 0.5 s, 1 s, and 2 s, and after that at intervals of up to 5 s. Change commands are not sent again.
+- **New instanceId** (daemon restarted)
+  - Shows a banner: "Bridge has restarted. The results of the previous run cannot be confirmed." ("Bridge가 다시 시작되었습니다. 이전 실행의 결과는 확인할 수 없습니다.")
+  - Clears the QR, SAS, checkboxes, and open dialogs. `ShownWarning` is invalidated by StateLog.
+  - An `Action` in progress keeps its state. If that operation is `OperationLost`, it is shown as "not confirmed".
 
-## 5. daemon 시작·종료
-| 방식 | 장점 | 단점 |
+## 5. Starting and stopping the daemon
+| Method | Pros | Cons |
 |---|---|---|
-| A. 연결만 함(CLI나 콘솔로 시작) | 지금 바로 안전하게 쓸 수 있음 | 소유자가 따로 실행해야 하고, 종료 코드를 모름 |
-| B. GUI가 분리 실행(null stdio, `DETACHED_PROCESS`…) | 창을 닫아도 계속 실행되고, 자식의 종료 코드를 읽을 수 있음 | **지금 daemon은 stdin EOF를 받으면 바로 종료됨**(A30.1 #2). slice 5가 필요 |
-| C. 새 콘솔 창으로 실행(`CREATE_NEW_CONSOLE`) | 시작 오류 문구가 보임 | 창을 닫으면 종료가 시작되고 4초 뒤 코드 5로 끝남(A30-가). 창이 하나 더 생김 |
-- **결정**
-  - **B를 켰다(G6, 2026-12-03).** 전제였던 실제 프로세스 시험 `a_daemon_without_a_console_is_not_shut_down_by_the_end_of_its_input`(bridge-daemon `exit_tests.rs`)이 통과한다. A(이미 실행 중인 Bridge에 연결)는 그대로 된다.
-  - 구현: `apps/desktop/src/launch.rs`(규칙은 `Supervisor`, 가짜 spawner로 시험). 소유자가 누를 때만 시작하고, 시간 초과나 경고로 다시 시작하지 않는다. 시작이 거부되면(코드 1, 원인은 콘솔에만) 시작 메뉴의 콘솔 바로 가기 'agettalk Bridge'를 안내한다.
-  - **C**는 [콘솔에서 시작(진단용)]과 `recover` 열기에만 쓴다. 이때 "이 콘솔 창을 닫으면 Bridge가 종료됩니다"라고 표시한다. **아직 구현하지 않았다**: std의 `Command`는 표준 핸들을 넘기므로 새 콘솔이 대화형 콘솔이 되려면 `CreateProcessW`를 직접 써야 한다.
-- **B 방식의 규칙**
-  - 지금 실행 중인 GUI exe 폴더의 정식 경로만 쓰고 PATH를 검색하지 않는다. 인자는 따로 넘기고 shell을 거치지 않는다.
-  - breakaway가 거부되면 한 번만 다시 시도하고 경고한다. 오류 740은 실패로 처리한다.
-  - 15초 동안 연결을 시도한다. 시간이 지나도 자식 프로세스가 살아 있으면 "시작 중"으로 보고 **두 번째 daemon을 실행하지 않는다.**
-  - 하나만 실행되는 것은 DirLock이 보장한다. `InUse`가 나오면 먼저 실행된 쪽에 연결한다. (구현: GUI는 null stdio라 거부 이유를 읽지 못한다. 새 daemon은 코드 1로 끝나고, control worker가 하던 대로 기존 Bridge에 다시 연결한다. 배너는 코드 1의 뜻과 함께 이 경우를 설명한다.)
-  - 인자는 `--data-dir <GUI가 쓰는 폴더>` 하나뿐이다(주소 옵션이 없으므로 저장된 네트워크 설정을 쓴다). 저장된 설정으로 서비스 포트를 열지 못하면 daemon은 시작을 끝내지 않고 127.0.0.1의 기본 포트로 연다(`bindFailed`, [네트워크] 화면에서 고쳐 저장한 뒤 다시 시작). 기본 포트까지 못 열면 코드 1로 끝나며, 복구는 콘솔에서 비어 있는 루프백 포트를 주어 한 번 시작하는 것이다(NETWORK.md "저장된 포트·주소를 열 수 없을 때"). 폴더가 없으면 daemon이 만든다(첫 실행). 관리 채널이 거부하는 프로세스(예: 관리자 권한)이거나 데이터 폴더를 모르면 [Bridge 시작]을 끈다(자식이 권한을 물려받지 않게).
-- **시작 결과 표시 (2026-12-03 리뷰 수정)**
-  - 시작하지 못함(`NotStarted`)은 Bridge가 연결되어 있는 동안 보이지 않고, 연결되면 지운다.
-  - 종료 코드 0·1·6은 연결되면 지운다. 3·5·7·내부 오류(101, 0xC0000409, 번호를 그대로 보임)·모르는 코드·코드 없음은 소유자가 [시작 결과 닫기]를 누를 때까지 남긴다.
-  - 7의 뜻(감사 기록만 빠짐인지)은 **그 자식이 연 실행**에서 읽은 마지막 상태만 쓴다. 누른 때 보이던 실행과 다른 실행을 자식의 실행으로 보며, 그런 실행을 읽지 못했으면 나쁜 쪽(`None`)으로 읽는다.
-  - 도움말과 종료 화면의 "종료 코드"는 이 창이 시작해 끝난 것을 본 실행이면 실제 코드(`ExitKnowledge::Known`)를 보이고, 아니면 예상 코드만 보인다. 코드 1로 끝난 자식은 실행을 연 적이 없으므로 쓰지 않는다.
-  - [Bridge 시작]이 꺼진 이유는 따로 보인다: 데이터 폴더를 모름, 또는 관리 채널이 받지 않는 방식(관리자 권한 등)으로 실행됨.
-  - 배너의 글은 창 높이의 15%(48~180pt) 안에서 스크롤된다. 720×480에서도 위험 대화상자의 버튼이 창 안에 남는다(`abandon_dialog_buttons_fit_the_smallest_window_with_long_start_lines`).
-- **알려진 한계 (B 방식)**
-  - **핸들 상속:** std의 `Command`는 표준 입출력을 넘기려고 `bInheritHandles=TRUE`로 `CreateProcessW`를 부른다. 그래서 GUI 프로세스의 **상속 가능한** 핸들은 모두 자식에게 간다. Rust std와 tokio가 여는 핸들은 기본으로 상속되지 않고, GUI는 상속 가능한 핸들을 따로 만들지 않는다. 다만 이를 보장하는 장치(`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`)는 `CreateProcessW`를 직접 불러야 해서 쓰지 않았다.
-  - **중첩 job:** breakaway는 GUI가 속한 job 사슬이 모두 허용해야 된다. 하나라도 거부하면 한 번만 job 안에서 다시 시작하고 경고한다. 이때 그 job이 닫힐 때 프로세스를 끝내는지(`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)는 확인하지 않으므로, 경고는 "GUI를 닫으면 Bridge도 끝날 수 있음"까지만 말한다. job 정보 조회(`QueryInformationJobObject`)는 하지 않았다.
-- **GUI를 닫으면** 연결만 끊는다. "이 창을 닫아도 Bridge는 계속 실행됩니다. 끝내려면 ‘Bridge 종료’를 선택하세요."라고 안내한다. GUI는 프로세스를 강제로 끝내지 않는다(`TerminateProcess`를 쓰지 않는다).
-- **알림 영역 아이콘 (B2, 2026-12-08, Windows만)** — `tray-icon =0.28.0`(소유자 승인 2026-12-08), `apps/desktop/src/tray/`
-  - 창의 닫기(X, Alt+F4)는 아이콘이 있을 때만 창을 숨긴다(`CancelClose` + `Visible(false)`). 숨은 동안은 최소화와 같이 다룬다: 느린 상태 읽기(`POLL_MINIMIZED`), 페어링 값과 QR 지움. 아이콘 왼쪽 클릭이나 메뉴 [관리 창 열기]가 창을 다시 보이고 앞으로 가져온다.
-  - 프로그램을 끝내는 것은 메뉴 [관리 창 끝내기](Bridge는 계속 실행)와 OS의 세션 종료뿐이다. **아이콘을 만들지 못하면(또는 Linux·macOS) 닫기는 예전처럼 프로그램을 끝낸다.** 창도 아이콘도 없는 프로세스는 남기지 않는다.
-  - 메뉴 [원격 접속 긴급 차단…]은 창을 열기만 한다. 차단은 지금과 같이 창의 전역 바 버튼이나 Ctrl+Shift+L로만 보낸다. 트레이는 아무것도 보내지 않는다.
-  - 아이콘: 연결됨 = 원래 아이콘, 연결 안 됨·시작 중·종료 단계·확인 필요 = 회색, 5초 안에 읽은 차단 = 오른쪽 아래 흰 ■. 휴대폰의 페어링 요청(`awaitingReveal`, `pending`, 연결된 동안)은 오른쪽 위 주황 ▲와 툴팁 줄로 알리고, 그때 창을 열면 [페어링] 화면(요청의 확인 화면)으로 간다. 토스트 알림은 쓰지 않는다. 툴팁은 127 UTF-16 단위 안이다.
-  - 상태는 창이 이미 가진 최신 상태에서만 만든다(따로 읽지 않음). 문구는 `admin_view::text::TRAY_*`, `tray_state`. 판단(닫기, 모양·툴팁, 클릭·메뉴 → 동작, 아이콘 픽셀)은 `tray/mod.rs`에서 시험하고, `tray/os.rs`는 보여 주기만 한다. 아이콘·메뉴 이벤트는 UI 스레드의 창 프로시저에서 채널로 넘기고 `request_repaint`로 egui를 깨운다.
-  - 알려진 한계: 탐색기가 없는 동안 만든 아이콘은 `TaskbarCreated`를 기다린다(그동안 창을 닫으면 보이지 않는 아이콘으로 숨는다).
-- **로그오프와 Windows 종료**
-  - 분리 실행된 daemon은 콘솔 이벤트를 받지 못하므로, 작업 관리자로 끝낸 것과 같다(A30.5).
-  - 종료 화면과 닫기 안내에 "로그오프하거나 Windows를 끄기 전에 ‘Bridge 종료’로 끝내고 저장을 확인하세요"를 적는다.
-  - GUI가 세션 종료를 감지해 자동으로 멈추는 기능은 아직 없다(트레이 B2는 넣었지만 세션 종료 처리는 하지 않는다).
+| A. Connect only (started from CLI or console) | can be used safely right now | owner must run it separately, and the exit code is unknown |
+| B. GUI launches it detached (null stdio, `DETACHED_PROCESS`…) | keeps running when the window is closed, and the child's exit code can be read | **the daemon now exits immediately when it receives stdin EOF** (A30.1 #2). Requires slice 5 |
+| C. Launch in a new console window (`CREATE_NEW_CONSOLE`) | startup error text is visible | closing the window starts shutdown and ends with code 5 after 4 s (A30-가). Creates one more window |
+- **Decision**
+  - **B is turned on (G6, 2026-12-03).** The real process test `a_daemon_without_a_console_is_not_shut_down_by_the_end_of_its_input` (bridge-daemon `exit_tests.rs`), which was the premise, passes. A (connecting to a Bridge already running) is unchanged.
+  - Implementation: `apps/desktop/src/launch.rs` (rules in `Supervisor`, tested with a fake spawner). It starts only when the owner presses the button, and does not restart on timeout or warning. If the start is refused (code 1, cause shown only in the console), it guides the user to the console shortcut 'agettalk Bridge' in the Start menu.
+  - **C** is used only for [Start in console (for diagnosis)] and for opening `recover`. In that case it shows "If you close this console window, Bridge will shut down." ("이 콘솔 창을 닫으면 Bridge가 종료됩니다"). **Not yet implemented**: std's `Command` passes the standard handles, so for the new console to become an interactive console, `CreateProcessW` must be called directly.
+- **Rules for method B**
+  - Uses only the canonical path of the GUI exe folder currently running, and does not search PATH. Arguments are passed separately and do not go through a shell.
+  - If breakaway is refused, retries only once and warns. Error 740 is treated as a failure.
+  - Tries to connect for 15 s. If the child process is still alive after that time, it is reported as "starting" and **no second daemon is started.**
+  - Only one instance running is guaranteed by DirLock. If `InUse` appears, connect to the one that started first. (Implementation: the GUI uses null stdio, so it cannot read the refusal reason. The new daemon ends with code 1, and as the control worker did before, reconnects to the existing Bridge. The banner explains this case together with the meaning of code 1.)
+  - The only argument is `--data-dir <folder the GUI uses>` (there is no address option, so the saved network settings are used). If the daemon cannot open the service port with the saved settings, it does not end startup and opens the default port on 127.0.0.1 (`bindFailed`; fix and save on the [Network] screen, then restart). If even the default port cannot be opened, it ends with code 1, and recovery means starting once from the console with an unused loopback port (NETWORK.md "when a saved port or address cannot be opened"). If the folder does not exist, the daemon creates it (first run). If the process is one the management channel refuses (for example, administrator rights) or the data folder is unknown, [Start Bridge] is turned off (so the child does not inherit the rights).
+- **Start result display (2026-12-03 review fix)**
+  - Failure to start (`NotStarted`) is not shown while Bridge is connected, and is cleared once connected.
+  - Exit codes 0, 1, and 6 are cleared once connected. Codes 3, 5, 7, internal errors (101, 0xC0000409, shown as-is with the number), unknown codes, and no code remain until the owner presses [Close start result].
+  - The meaning of 7 (whether only the audit record was lost) uses only the last state read from **the run that child opened**. A run different from the one visible when pressed is treated as the child's run; if that run could not be read, it is read as the bad case (`None`).
+  - The "exit code" in help and the shutdown screen shows the actual code (`ExitKnowledge::Known`) if this window saw the child start and end; otherwise it shows only the expected code. A child that ended with code 1 never opened a run, so it is not used.
+  - The reason [Start Bridge] is off is shown separately: the data folder is unknown, or it was run in a way the management channel does not accept (for example, administrator rights).
+  - Banner text scrolls within 15% of the window height (48–180 pt). Even at 720×480 the buttons of the dangerous dialog remain inside the window (`abandon_dialog_buttons_fit_the_smallest_window_with_long_start_lines`).
+- **Known limits (method B)**
+  - **Handle inheritance:** std's `Command` calls `CreateProcessW` with `bInheritHandles=TRUE` to pass standard I/O. So **inheritable** handles of the GUI process all go to the child. Handles opened by Rust std and tokio are not inherited by default, and the GUI does not create inheritable handles separately. However, the mechanism that guarantees this (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) requires calling `CreateProcessW` directly, so it was not used.
+  - **Nested jobs:** breakaway requires that every job in the chain the GUI belongs to allows it. If any refuses, it restarts once inside the job and warns. It does not check whether that job kills processes when closed (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), so the warning says only "Bridge may also end when the GUI is closed". Job information query (`QueryInformationJobObject`) was not done.
+- **Closing the GUI** only disconnects. It informs: "Bridge keeps running even if you close this window. To end it, select ‘Bridge 종료’ (Stop Bridge)." The GUI does not forcibly end the process (it does not use `TerminateProcess`).
+- **Notification area icon (B2, 2026-12-08, Windows only)** — `tray-icon =0.28.0` (owner approval 2026-12-08), `apps/desktop/src/tray/`
+  - Closing the window (X, Alt+F4) hides the window only when the icon exists (`CancelClose` + `Visible(false)`). While hidden it is treated like minimized: slow status reading (`POLL_MINIMIZED`), and pairing values and the QR are erased. A left click on the icon, or the menu item [관리 창 열기] (Open admin window), shows the window again and brings it to the front.
+  - Ending the program is done only by the menu item [관리 창 끝내기] (End admin window; Bridge keeps running) and by the OS session end. **If the icon cannot be created (or on Linux or macOS), closing ends the program as before.** No process is left with neither a window nor an icon.
+  - The menu item [원격 접속 긴급 차단…] (Emergency remote access block…) only opens the window. The block is still sent only as before, via the window's global bar button or Ctrl+Shift+L. The tray sends nothing.
+  - Icon: connected = original icon; not connected, starting, shutdown stage, or confirmation needed = gray; block read within the last 5 s = white ■ at the bottom right. A pairing request from the phone (`awaitingReveal`, `pending`, while connected) is signaled by an orange ▲ at the top right and a tooltip line; opening the window then goes to the [Pairing] screen (the request's confirmation screen). Toast notifications are not used. The tooltip stays within 127 UTF-16 units.
+  - Status is made only from the latest state the window already has (not read separately). Wording is `admin_view::text::TRAY_*`, `tray_state`. Decisions (close, shape and tooltip, click and menu → action, icon pixels) are tested in `tray/mod.rs`; `tray/os.rs` only displays. Icon and menu events are passed through a channel from the window procedure on the UI thread, and `request_repaint` wakes egui.
+  - Known limit: an icon created while Explorer is absent waits for `TaskbarCreated` (during that time, closing the window hides it with an invisible icon).
+- **Log off and Windows shutdown**
+  - A detached daemon does not receive console events, so it is the same as ending it with Task Manager (A30.5).
+  - The shutdown screen and the close notice state: "Before logging off or turning off Windows, end with ‘Bridge 종료’ and confirm it has saved" ("로그오프하거나 Windows를 끄기 전에 ‘Bridge 종료’로 끝내고 저장을 확인하세요").
+  - There is no feature yet where the GUI detects session end and stops automatically (tray B2 was added, but session-end handling is not done).
 
-## 6. 문구
-| 상황 | 한국어 |
+## 6. Wording
+| Situation | Korean wording |
 |---|---|
-| `ActionState::NotSent` | 보내지 못했습니다. 이 작업은 실행되지 않았습니다. |
-| `NotRun` | Bridge가 이 작업을 실행하지 않았습니다: {이유} |
-| `Answered` | {응답 문구}. `accepted`이면 "접수됨 — 아직 끝나지 않았습니다." `earlier_unknown`이면 "앞선 요청의 결과는 확인되지 않았습니다"를 덧붙임 |
-| `AnsweredEarlier` | 앞선 요청의 응답을 기준으로 표시합니다. 이번 요청은 아무 일도 하지 않았습니다. |
-| `Unconfirmed` | **결과 확인 안 됨.** 실행됐을 수도 있습니다. 상태를 확인하세요. (자동으로 다시 보내지 않음) |
-| 차단·저장 | admin-ipc-and-gui.md §5 "Safety wording" 표 그대로 |
-| 차단 실패 | **차단되었는지 확인하지 못했습니다.** 다시 누르세요. 계속 실패하면 PC의 네트워크 연결을 끊으세요. 네트워크를 끊어도 실행 중인 CLI는 계속 동작하며, 차단이 저장되지는 않습니다. |
-| 해제 결과 | 해제됨(저장됨) / 계속 차단됨 / 지금은 차단돼 있지만 재시작하면 풀릴 수 있습니다. 다시 차단하세요 / 더 새로운 차단이 있어 계속 차단됨 / 이미 해제된 상태(이전 요청이 실행되지 않았다는 뜻은 아님) |
-| 종료 대기 | 원격 접속은 중지했지만 저장되지 않은 차단·폐기가 있습니다. 저장을 다시 시도하세요. 강제로 종료하면 변경 내용이 사라질 수 있습니다. |
-| 종료 작업 오류 | 종료 작업이 내부 오류로 멈췄습니다. Bridge는 스스로 끝나지 않습니다. **먼저 네트워크를 끊고** ‘확인 후 종료’를 하거나 도움말을 따르세요. |
-| 재시작이 필요한 모든 안내 | 항상 ① 네트워크 끊기 → ② 저장 상태 확인 → ③ 정상 종료와 재시작 순서로 쓴다. 작업 관리자는 권하지 않는다 |
-| 글꼴을 불러오지 못함 | 모든 안전 문구를 영어로 바꾸고 Windows 기본 메시지 창을 띄움(§5) |
-- 모든 문구는 `admin-view::text`의 함수가 만든다. enum마다 wildcard 없는 `match`로 작성해서, 새 값이 생기면 컴파일 오류가 나게 한다.
+| `ActionState::NotSent` | Could not send. This action was not run. (보내지 못했습니다. 이 작업은 실행되지 않았습니다.) |
+| `NotRun` | Bridge did not run this action: {reason} (Bridge가 이 작업을 실행하지 않았습니다: {이유}) |
+| `Answered` | {response wording}. If `accepted`, "Accepted — not finished yet" ("접수됨 — 아직 끝나지 않았습니다."). If `earlier_unknown`, append "The result of the earlier request is not confirmed" ("앞선 요청의 결과는 확인되지 않았습니다") |
+| `AnsweredEarlier` | Shown based on the response to the earlier request. This request did nothing. (앞선 요청의 응답을 기준으로 표시합니다. 이번 요청은 아무 일도 하지 않았습니다.) |
+| `Unconfirmed` | **Result not confirmed.** It may have been run. Check the status. (Not sent again automatically.) (**결과 확인 안 됨.** 실행됐을 수도 있습니다. 상태를 확인하세요. (자동으로 다시 보내지 않음)) |
+| Block / save | Use the table in admin-ipc-and-gui.md §5 "Safety wording" as is |
+| Block failed | **Could not confirm whether it was blocked.** Press again. If it keeps failing, disconnect the PC's network connection. Even if the network is disconnected, a running CLI keeps working, and the block is not saved. (**차단되었는지 확인하지 못했습니다.** 다시 누르세요. 계속 실패하면 PC의 네트워크 연결을 끊으세요. 네트워크를 끊어도 실행 중인 CLI는 계속 동작하며, 차단이 저장되지는 않습니다.) |
+| Unlock result | Unlocked (saved) (해제됨(저장됨)) / still blocked (계속 차단됨) / blocked now but may be released on restart; block again (지금은 차단돼 있지만 재시작하면 풀릴 수 있습니다. 다시 차단하세요) / still blocked because a newer block exists (더 새로운 차단이 있어 계속 차단됨) / already unlocked (this does not mean the earlier request was not run) (이미 해제된 상태(이전 요청이 실행되지 않았다는 뜻은 아님)) |
+| Waiting to shut down | Remote access has stopped, but there are unsaved blocks or revokes. Retry saving. Forcing shutdown may discard the changes. (원격 접속은 중지했지만 저장되지 않은 차단·폐기가 있습니다. 저장을 다시 시도하세요. 강제로 종료하면 변경 내용이 사라질 수 있습니다.) |
+| Shutdown operation error | The shutdown operation stopped with an internal error. Bridge does not end by itself. **First disconnect the network**, then press ‘확인 후 종료’ (Shut down after checking) or follow the help. (종료 작업이 내부 오류로 멈췄습니다. Bridge는 스스로 끝나지 않습니다. **먼저 네트워크를 끊고** ‘확인 후 종료’를 하거나 도움말을 따르세요.) |
+| All guidance that requires a restart | Always use this order: ① disconnect the network → ② check the saved state → ③ normal shutdown and restart. Task Manager is not recommended. |
+| Font failed to load | Change all safety wording to English and show the Windows default message box (§5) (글꼴을 불러오지 못함) |
+- All wording is produced by functions in `admin-view::text`. Each enum is written with a `match` that has no wildcard, so a new value causes a compile error.
 
-## 7. 접근성·배치
-- **창 크기**
-  - 최소 720×480 논리 px이다. 1080p 화면에서 200% 배율일 때 작업 표시줄을 뺀 높이 안에 들어간다.
-  - 기본 크기는 1000×700이며, 화면이 작으면 맞춰 줄인다.
-  - 전역 바는 두 줄로 고정하고 내용 영역만 스크롤한다. 창 폭이 800px보다 좁으면 왼쪽 메뉴를 짧은 이름으로 줄인다.
-- **키보드**
-  - `Ctrl+Shift+L`은 다른 위젯보다 먼저 처리되며, 대화상자 안에서도 동작한다.
-  - `Ctrl+1~7`로 메뉴를 이동한다. Tab 순서는 전역 바 → 메뉴 → 내용이다.
-  - 위험한 대화상자(해제, 승인, 폐기, 강제 종료, abandon)에서는 Esc가 취소이고 Enter는 아무 일도 하지 않으며, 자동 포커스가 없다.
-- **색**
-  - 빨강과 초록의 구분에 기대지 않는다. 상태마다 **도형, 글자, 색**을 함께 쓴다: ■ 차단됨(파랑), ▲ 경고(주황), ? 알 수 없음(회색, 빗금), !! 확정된 이상(자주).
-  - "안전" 또는 "정상"을 뜻하는 초록 표시는 두지 않는다.
-  - 밝은 테마와 어두운 테마 모두 대비 4.5:1 이상으로 한다. 시스템 테마를 따르되, 직접 바꿀 수도 있게 한다.
-  - 글꼴 검사에 ■, ▲ 문자도 넣는다.
-- **접근성 도구**
-  - AccessKit을 켠다. SAS는 읽히게 하고, QR 내용은 읽히지 않게 한다.
-  - 200% 배율, 두 테마, 키보드만 쓰는 경우, 내레이터에서 차단·거절·승인·해제를 손으로 확인한다.
+## 7. Accessibility and layout
+- **Window size**
+  - Minimum 720×480 logical px. On a 1080p screen at 200% scale, it fits within the height minus the taskbar.
+  - Default size is 1000×700; it is reduced to fit when the screen is small.
+  - The global bar is fixed at two lines, and only the content area scrolls. When the window is narrower than 800 px, the left menu is shortened to short names.
+- **Keyboard**
+  - `Ctrl+Shift+L` is handled before other widgets, and it also works inside dialogs.
+  - `Ctrl+1~7` moves between menus. Tab order is global bar → menu → content.
+  - In dangerous dialogs (unlock, approve, revoke, force quit, abandon), Esc cancels, Enter does nothing, and there is no automatic focus.
+- **Colors**
+  - Do not rely on telling red and green apart. Each state uses **a shape, text, and color** together: ■ blocked (blue), ▲ warning (orange), ? unknown (gray, hatched), !! confirmed abnormality (magenta).
+  - Do not use a green indicator meaning "safe" or "normal".
+  - Both light and dark themes keep contrast at 4.5:1 or higher. Follow the system theme, but also let the user change it directly.
+  - Include the ■ and ▲ characters in the font check.
+- **Accessibility tools**
+  - Turn on AccessKit. SAS is made readable, and QR content is made not readable.
+  - Check manually with 200% scale, both themes, keyboard-only use, and Narrator: block, reject, approve, unlock.
 
 ## 8. crate
-- 설치된 도구 모음은 `D:\Rust\rustup`의 stable rustc **1.100.1**이다. desktop의 MSRV 1.95(A14)를 충족한다. core crate는 1.89를 유지한다.
-- `D:\Rust\cargo\registry` 캐시(469개)에는 eframe, egui, epaint, emath, ecolor, egui_glow, egui-winit, winit, glow, glutin, accesskit*, image, png, skrifa, qrcode, winresource가 **하나도 없다.** GUI 의존성 트리 전체를 내려받아야 하므로 **소유자 승인이 필요하다.**
+- The installed toolchain is stable rustc **1.100.1** in `D:\Rust\rustup`. It meets the desktop's MSRV 1.95 (A14). The core crate stays at 1.89.
+- The `D:\Rust\cargo\registry` cache (469 items) contains **none** of eframe, egui, epaint, emath, ecolor, egui_glow, egui-winit, winit, glow, glutin, accesskit*, image, png, skrifa, qrcode, winresource. The entire GUI dependency tree has to be downloaded, so **owner approval is required.**
 
-| crate | 용도 | 설정 |
+| crate | purpose | settings |
 |---|---|---|
-| `eframe =0.37.0` | 창, egui(`eframe::egui`로 다시 공개됨), glow | `default-features=false`, `accesskit, glow, default_fonts` |
-| `qrcode =0.15.0` | QR을 도형으로 그림 | `default-features=false` |
-| `winresource =0.1.34`(build) | exe 아이콘과 manifest | 대안은 `embed-resource 3.0.12` |
-| `tray-icon =0.28.0`(Windows만) | 알림 영역 아이콘과 메뉴(B2) | `default-features=false`. 전이: `muda 0.22.2`, `keyboard-types 0.8.3`, `crossbeam-channel 0.5.17`(Cargo.lock에는 macOS용 `objc2-core-graphics 0.3.2`도 추가되나 빌드하지 않음). 아이콘 픽셀은 eframe의 PNG 읽기 |
-- 아이콘 PNG는 eframe의 `icon_data::from_png_bytes`로 읽는다. 이 함수는 eframe에 포함된 image/png를 쓰므로 `image`를 직접 추가하지 않는다.
-- 전이 의존성(winit, glutin, accesskit_windows, skrifa/read-fonts, image/png 등)의 정확한 목록은 index를 받아야 알 수 있다. **index 조회도 네트워크를 쓰므로 같은 승인에 포함한다.**
-- `CARGO_HOME`과 target은 D만 쓴다. `CARGO_BUILD_JOBS=1`로 하고, `default-members`에서는 desktop을 뺀다.
-- 내려받지 않는 것: egui_kittest, egui_extras, rfd, arboard(클립보드를 쓰지 않음), 토스트 알림 crate. tray-icon은 B2에서 승인(2026-12-08).
-- **아이콘**
-  - 루트의 `icon.png`(1254×1254, `assets/icon.png`와 같은 파일)에서 256px PNG와 16~256px ICO를 **한 번만** 만들어 `apps/desktop/assets`에 커밋한다.
-  - 다운로드가 필요 없는 Windows 기본 PowerShell(System.Drawing)로 만들고, 사용한 도구를 기록한다.
+| `eframe =0.37.0` | window, egui (re-exported as `eframe::egui`), glow | `default-features=false`, `accesskit, glow, default_fonts` |
+| `qrcode =0.15.0` | draws QR as shapes | `default-features=false` |
+| `winresource =0.1.34`(build) | exe icon and manifest | alternative is `embed-resource 3.0.12` |
+| `tray-icon =0.28.0`(Windows only) | notification area icon and menu (B2) | `default-features=false`. Transitive: `muda 0.22.2`, `keyboard-types 0.8.3`, `crossbeam-channel 0.5.17` (Cargo.lock also adds `objc2-core-graphics 0.3.2` for macOS, but it is not built). Icon pixels are read by eframe's PNG reading |
+- The icon PNG is read with eframe's `icon_data::from_png_bytes`. This function uses the image/png included in eframe, so `image` is not added directly.
+- The exact list of transitive dependencies (winit, glutin, accesskit_windows, skrifa/read-fonts, image/png, etc.) can only be known by fetching the index. **Index lookup also uses the network, so it is included in the same approval.**
+- `CARGO_HOME` and target use only D. Set `CARGO_BUILD_JOBS=1`, and in `default-members`, leave out the desktop.
+- Not downloaded: egui_kittest, egui_extras, rfd, arboard (clipboard is not used), toast notification crate. tray-icon was approved in B2 (2026-12-08).
+- **Icon**
+  - From the root `icon.png` (1254×1254, same file as `assets/icon.png`), create a 256 px PNG and 16–256 px ICO **only once**, and commit them to `apps/desktop/assets`.
+  - Make them with the Windows built-in PowerShell (System.Drawing), which needs no download, and record the tool used.
 
-## 9. 구현 slice
-| slice | 내용·파일 | 담당 | 먼저 끝나야 하는 것 | 다운로드 |
+## 9. Implementation slices
+| slice | content / files | owner | must finish first | download |
 |---|---|---|---|---|
-| G1 view-model | `crates/admin-view`(lib, bridge-admin만 의존, MSRV 1.89): `status_vm(snapshot, now)`, 신선도, 문구 함수, 종료 코드 표, health 경고, 페어링 승인 게이트 상태 기계, `ForceScreenRecorder`, 대화상자 무효화 규칙, 연결 상태별 허용 동작 | senior-coder(안전 판단 포함) | 없음. 지금 시작 가능 | 불필요 |
-| G2 worker | `apps/desktop/src/worker/{control,safety}.rs`, 시험용 가짜를 끼울 `AdminPort` trait | senior-coder | G1 | 불필요(admin-view 쪽) |
-| G3 shell | `main.rs`, `fonts.rs`, `ui/shell.rs`(전역 바, 메뉴, 연결 상태), 창 아이콘 | implementer, 단독 리뷰 | G1, 다운로드 승인 | 필요 |
-| G4 단순 화면 | `ui/{status,devices,audit,warnings,help,placeholder}.rs` | implementer | G3 | – |
-| G5 위험 화면 | `ui/{pairing,unlock,shutdown}.rs` | senior-coder, 단독 리뷰 | G3 | – |
-| G6 실행 | `launch.rs`: B 방식, 자식 종료 코드, C 방식 콘솔과 recover | senior-coder | A30 slice 5, G2 | – |
-| G7 abandon | 화면과 VM 규칙 | senior-coder | bridge-admin과 daemon의 `shutdownAbandon` | – |
-| G8 리소스 | `build.rs`, ICO, `asInvoker` manifest | implementer | G3 | – |
-- G4와 G5는 파일이 겹치지 않아 동시에 작업할 수 있다. Cargo는 한 번에 하나씩 실행한다: `-p admin-view` → `-p agettalk-desktop`.
-- **빠른 시험**
-  - 판단 코드는 모두 `admin-view`에 있으므로 `cargo test -p admin-view`는 eframe을 빌드하지 않는다.
-  - 시간은 `Instant`를 인자로 넣어 준다.
-  - 상태 입력은 JSON 예제를 공개 함수 `decode_response`로 읽어 만든다.
-  - `ChangeResult`와 `LockNowResult`는 crate 밖에서 만들 수 없다. 그래서 얇은 변환 함수 하나로 VM 자체의 enum으로 바꾸고, 그 함수는 리뷰로 확인한다.
-  - egui 쪽은 창 없이 `egui::Context::run`으로 한 프레임을 그려 본다. panic이 없는지, 그리고 모든 상태에서 차단 버튼이 활성인지만 확인한다.
+| G1 view-model | `crates/admin-view` (lib, depends only on bridge-admin, MSRV 1.89): `status_vm(snapshot, now)`, freshness, wording functions, exit code table, health warnings, pairing approval gate state machine, `ForceScreenRecorder`, dialog invalidation rules, allowed actions per connection state | senior-coder (including safety judgments) | none. Can start now | not needed |
+| G2 worker | `apps/desktop/src/worker/{control,safety}.rs`, `AdminPort` trait to plug in test fakes | senior-coder | G1 | not needed (admin-view side) |
+| G3 shell | `main.rs`, `fonts.rs`, `ui/shell.rs` (global bar, menu, connection state), window icon | implementer, separate review | G1, download approval | needed |
+| G4 simple screens | `ui/{status,devices,audit,warnings,help,placeholder}.rs` | implementer | G3 | – |
+| G5 dangerous screens | `ui/{pairing,unlock,shutdown}.rs` | senior-coder, separate review | G3 | – |
+| G6 launch | `launch.rs`: method B, child exit code, method C console and recover | senior-coder | A30 slice 5, G2 | – |
+| G7 abandon | screen and VM rules | senior-coder | `shutdownAbandon` in bridge-admin and daemon | – |
+| G8 resources | `build.rs`, ICO, `asInvoker` manifest | implementer | G3 | – |
+- G4 and G5 do not overlap in files, so they can be worked on at the same time. Cargo runs one at a time: `-p admin-view` → `-p agettalk-desktop`.
+- **Quick tests**
+  - All judgment code is in `admin-view`, so `cargo test -p admin-view` does not build eframe.
+  - Time is passed in as an `Instant` argument.
+  - Status input is made by reading a JSON example with the public function `decode_response`.
+  - `ChangeResult` and `LockNowResult` cannot be made outside the crate. So one thin conversion function turns them into the VM's own enum, and that function is checked by review.
+  - For egui, draw one frame with `egui::Context::run` without a window. Check only that there is no panic, and that the block button is enabled in every state.
 
-## 10. 검증
-- **문구 표 시험(VM)**: 모든 `ActionState`, `LockNowResult`, `ShutdownMeaning`, `LockPersistence`, 종료 코드(0·1·3·4·5·6·7·101·0xC0000409·기타), 알 수 없는 blocker와 mode에 대한 문구를 확인한다. "차단 안 됨"이나 "실패"라는 문구가 나오지 않는지 문자열로 검사한다.
-- **차단 버튼**: 연결 상태 7종과 대화상자 열림 여부의 모든 조합에서 활성이어야 한다.
-- **자동 동작 없음**: 가짜 port로 경고, 5분 규칙, 재연결, 새 instance, 시간 초과를 재생하는 동안 변경 명령이 0건이어야 한다.
-- **승인**: `Shown` 필드 6개를 하나씩 바꾸면 체크박스가 꺼지고 1초 지연이 다시 시작되어야 한다. 클릭한 프레임의 값이 전송되어야 한다.
-- **강제 종료**
-  - 다른 세션이 받은 새 상태가 경고를 무효로 만들어야 한다.
-  - 입력 문구가 틀리면 보내지 않아야 한다.
-  - 결과마다 문구와 코드를 표시해야 한다.
-- **오래된 응답**: seq, instance, 연결 번호가 오래된 응답은 버려야 한다. 이전 instance의 차단 확인은 "이전 Bridge에서 확인됨"으로 표시해야 한다.
-- **수동 확인(Windows)**: 200% 배율, 두 테마, 키보드만 쓰는 경우, 내레이터, 글꼴이 없을 때 영어로 바뀌는지, GUI를 닫은 뒤에도 daemon이 유지되는지(G6), 로그오프 경고 문구.
+## 10. Verification
+- **Wording table tests (VM)**: check the wording for every `ActionState`, `LockNowResult`, `ShutdownMeaning`, `LockPersistence`, exit code (0·1·3·4·5·6·7·101·0xC0000409·other), and unknown blocker and mode. Check by string that no wording saying "not blocked" or "failed" appears.
+- **Block button**: must be enabled in every combination of the 7 connection states and whether a dialog is open.
+- **No automatic action**: while replaying warnings, the 5-minute rule, reconnects, a new instance, and timeouts with a fake port, there must be 0 change commands.
+- **Approval**: changing each of the 6 `Shown` fields one by one must uncheck the checkbox and restart the 1 s delay. The value from the frame where the click happened must be sent.
+- **Force quit**
+  - A new state received by another session must invalidate the warning.
+  - If the typed phrase is wrong, nothing must be sent.
+  - Each result must show its wording and code.
+- **Stale responses**: responses with an old seq, instance, or connection number must be discarded. A block confirmation from a previous instance must be shown as "confirmed by the previous Bridge" ("이전 Bridge에서 확인됨").
+- **Manual check (Windows)**: 200% scale, both themes, keyboard-only use, Narrator, whether it switches to English when the font is missing, whether the daemon stays running after the GUI is closed (G6), and the log-off warning wording.
 
-## 11. 열린 질문
-1. **GUI는 시작 실패(코드 1)의 원인을 알 수 없다.** 권장: 이후 daemon에서 자주 나오는 시작 거부(InUse, 검토 필요, 안전하지 않은 폴더, 키 잠김)마다 종료 코드를 따로 정한다. 그때까지는 [콘솔에서 시작]으로 안내한다.
-2. **GUI에 `recover` 콘솔을 여는 버튼을 둘지.** 권장: 둔다(G6). 새 콘솔에서만 열고, 확인 문구는 콘솔에서 입력받는다.
-3. **abandon 버튼을 언제 보일지.** 권장: `ShutdownFailed`는 바로 보이고, `StoreClosing`은 30초 넘게 관찰된 뒤 보인다. 이것은 표시 규칙일 뿐이고, 실제 판단은 daemon의 gate가 한다.
-4. **로그오프 때 GUI가 Bridge를 정상 종료할지.** 권장: 트레이·lifecycle slice 전에는 하지 않고 경고만 한다(A21).
-5. **egui_kittest 같은 UI 시험 crate를 쓸지.** 권장: 지금은 받지 않는다. VM 시험과 창 없이 그리는 프레임 시험으로 충분하다.
+## 11. Open questions
+1. **The GUI cannot know the cause of a start failure (code 1).** Recommendation: later, assign a separate exit code to each start refusal the daemon often produces (InUse, needs review, unsafe folder, key locked). Until then, guide the user to [Start in console].
+2. **Whether to put a button in the GUI that opens the `recover` console.** Recommendation: yes (G6). Open it only in a new console, and receive the confirmation phrase in the console.
+3. **When the abandon button should appear.** Recommendation: `ShutdownFailed` shows it right away, and `StoreClosing` shows it after being observed for more than 30 seconds. This is only a display rule; the actual decision is made by the daemon's gate.
+4. **Whether the GUI should shut Bridge down normally at log-off.** Recommendation: before the tray and lifecycle slice, do not do this; only warn (A21).
+5. **Whether to use a UI test crate such as egui_kittest.** Recommendation: do not download it now. The VM tests and frame tests drawn without a window are sufficient.

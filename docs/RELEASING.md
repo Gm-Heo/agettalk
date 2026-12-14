@@ -1,70 +1,70 @@
-# 릴리스 절차
+# Release procedure
 
-**English summary.** Releases are published as GitHub Releases at https://github.com/Gm-Heo/agettalk/releases. Steps:
+Releases are published as GitHub Releases at https://github.com/Gm-Heo/agettalk/releases. Steps:
 bump versions, update `CHANGELOG.md`, build artifacts from a clean release build, write a SHA-256 `SHA256SUMS` file, sign
 (optional until the owner provides keys), create a `v<version>` release and upload, then keep the asset
 names stable (the official homepage, maintained separately, links to them). Signing keys are never in the repo; code signing and
 app-store signing need the owner's keys and explicit approval. No CI job publishes anything. Nothing has been released yet.
 
-현재 공개 릴리스는 없습니다. 이 문서는 첫 릴리스를 만들 때 따를 절차입니다. 공개 전에는
-[RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)의 차단 조건(독립 보안 검토 포함)을 모두 확인하세요.
+There are no public releases yet. This document is the procedure to follow when creating the first release. Before going public,
+check all the blocking conditions in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md), including the independent security review.
 
-## 원칙
+## Principles
 
-- 다운로드는 **GitHub Releases**(<https://github.com/Gm-Heo/agettalk/releases>)에서만 제공합니다.
-- **서명 키, 키스토어, 인증서, 비밀번호는 저장소에 두지 않습니다.** 코드 서명(Windows Authenticode, macOS Developer
-  ID와 공증)과 스토어 서명(Play, App Store)은 소유자의 키와 명시적 승인이 필요합니다. 서명하지 않은 빌드는
-  `signed: false`로 표시하고 "미서명 개발 빌드"라고 밝힙니다.
-- 자동 게시 CI는 만들지 않습니다. 릴리스 게시는 사람이 수동으로 합니다.
-- 실행하지 않은 플랫폼 검증은 통과로 적지 않습니다.
+- Downloads are provided **only** from **GitHub Releases** (<https://github.com/Gm-Heo/agettalk/releases>).
+- **Signing keys, keystores, certificates, and passwords are not stored in the repository.** Code signing (Windows Authenticode, macOS Developer
+  ID and notarization) and store signing (Play, App Store) require the owner's keys and explicit approval. Builds that are not signed
+  are marked `signed: false` and disclosed as an "unsigned development build".
+- No automatic publishing CI is created. Releases are published manually by a person.
+- Platform verification that was not run is not recorded as passed.
 
-## 1. 버전 올리기
+## 1. Bump versions
 
-- Rust: 루트 `Cargo.toml`의 `[workspace.package] version`(모든 crate가 상속). `Cargo.lock`을 갱신합니다.
-- 모바일: `apps/mobile/pubspec.yaml`의 `version: x.y.z+빌드번호`(Android versionName/versionCode, iOS 버전).
-- 버전은 `x.y.z` 또는 `x.y.z-pre.1` 형식(semver, 앞에 `v` 없이)입니다. 공식 홈페이지가 이 형식을 전제로 링크를 만듭니다.
+- Rust: the `[workspace.package] version` in the root `Cargo.toml` (all crates inherit it). Update `Cargo.lock`.
+- Mobile: `version: x.y.z+build-number` in `apps/mobile/pubspec.yaml` (Android versionName/versionCode, iOS version).
+- Versions use the format `x.y.z` or `x.y.z-pre.1` (semver, without a leading `v`). The official homepage builds its links on this format.
 
-## 2. 변경 이력
+## 2. Changelog
 
-[CHANGELOG.md](../CHANGELOG.md)의 `Unreleased`를 `## [x.y.z] - YYYY-MM-DD`로 옮기고 새 `Unreleased`를 만듭니다. 알려진
-한계와 미검증 항목을 숨기지 않습니다.
+Move `Unreleased` in [CHANGELOG.md](../CHANGELOG.md) to `## [x.y.z] - YYYY-MM-DD` and create a new `Unreleased`. Known
+limitations and unverified items are not hidden.
 
-## 3. 산출물 빌드
+## 3. Build artifacts
 
-깨끗한 체크아웃에서 전용 출시 빌드로 만듭니다([BUILDING.md](BUILDING.md)). `cargo test` 뒤에 남은 `target` 파일을
-배포하지 않습니다.
+Create them from a clean checkout with the dedicated release build ([BUILDING.md](BUILDING.md)). Do not ship the `target` files left after
+`cargo test`.
 
 ```powershell
 cargo build --release --locked -p bridge-daemon -p bridge-admin-cli -p agettalk-desktop
-cargo tree -p bridge-daemon -e normal,build,features    # test-hooks 없음 확인
+cargo tree -p bridge-daemon -e normal,build,features    # confirm no test-hooks
 ```
 
-Windows 설치 프로그램(Inno Setup `.exe`)은 `installers/windows/build.ps1`이 위 빌드, `test-hooks` 확인, `ISCC`,
-`SHA256SUMS` 기록을 한 번에 합니다([BUILDING.md](BUILDING.md)의 "Windows 설치 파일"). 결과는 `dist\`에 생깁니다.
+The Windows installer (Inno Setup `.exe`) is produced by `installers/windows/build.ps1`, which in one run does the build above, the `test-hooks` check, `ISCC`,
+and records `SHA256SUMS` ([BUILDING.md](BUILDING.md), "Windows installer" section). The output is placed in `dist\`.
 
-### 기대하는 자산 이름
+### Expected asset names
 
-패턴: `agettalk-bridge-<버전>-<os>-<arch>.<확장자>`. `<os>`는 `windows`/`macos`/`linux`, `<arch>`는 `x64`/`arm64`
-공식 홈페이지(별도 저장소에서 관리)의 다운로드 카드가 이 자산을 링크하므로 이름 규칙은 바꾸지 말고 안정적으로 유지해야 합니다. 카드는 아래 조합을 찾습니다.
+Pattern: `agettalk-bridge-<version>-<os>-<arch>.<extension>`. `<os>` is `windows`/`macos`/`linux`, `<arch>` is `x64`/`arm64`.
+The download cards on the official homepage (managed in a separate repository) link to these assets, so do not change the naming rule; keep it stable. The cards look for the combinations below.
 
-| 카드 | os / arch | 예시 파일 이름 |
+| Card | os / arch | Example file name |
 |---|---|---|
-| Windows | `windows` / `x64` | `agettalk-bridge-0.1.0-windows-x64-setup.exe` (Inno Setup `.exe` 설치 프로그램, `installers/windows/build.ps1`) |
+| Windows | `windows` / `x64` | `agettalk-bridge-0.1.0-windows-x64-setup.exe` (Inno Setup `.exe` installer, `installers/windows/build.ps1`) |
 | macOS Apple Silicon | `macos` / `arm64` | `agettalk-bridge-0.1.0-macos-arm64.dmg` |
 | macOS Intel | `macos` / `x64` | `agettalk-bridge-0.1.0-macos-x64.dmg` |
 | Linux x86_64 | `linux` / `x64` | `agettalk-bridge-0.1.0-linux-x64.tar.gz` |
 | Linux aarch64 | `linux` / `arm64` | `agettalk-bridge-0.1.0-linux-arm64.tar.gz` |
 
-현재 Bridge는 Windows에서만 시작되므로 첫 릴리스에는 Windows 자산만 있을 수 있습니다. 없는 카드는 계속 "출시 예정"으로
-남깁니다. 확장자는 실제 산출물에 맞춥니다. 모바일 앱 파일(`.apk`, `.aab`)을
-올린다면 `agettalk-mobile-<버전>-android.apk`처럼 같은 형식을 쓰되 홈페이지 카드는 아직 없습니다.
+The Bridge currently starts only on Windows, so the first release may contain only Windows assets. Cards without an asset keep showing "coming soon" (출시 예정).
+Match the extension to the actual build output. If you upload mobile app files (`.apk`, `.aab`),
+use the same format, e.g. `agettalk-mobile-<version>-android.apk`, but there is no homepage card for them yet.
 
-체크섬 파일은 릴리스마다 하나: `SHA256SUMS`.
+The checksum file is one per release: `SHA256SUMS`.
 
-## 4. 체크섬
+## 4. Checksums
 
 ```powershell
-# Windows PowerShell: 소문자 해시와 파일 이름을 "해시  파일" 형식으로 기록
+# Windows PowerShell: record lowercase hashes and file names in the form "hash  file"
 Get-ChildItem agettalk-* | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower(), $_.Name } | Set-Content -Encoding ascii SHA256SUMS
 ```
 
@@ -73,46 +73,46 @@ Get-ChildItem agettalk-* | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_ -Algo
 sha256sum agettalk-* > SHA256SUMS      # macOS: shasum -a 256 agettalk-* > SHA256SUMS
 ```
 
-크기(바이트)도 기록합니다(`(Get-Item 파일).Length` / `stat -c%s 파일`). 해시와 크기는 올리는 **바로 그 파일**에서
-계산하며, 올린 뒤 다시 내려받아 일치하는지 확인합니다.
+Also record the size in bytes (`(Get-Item 파일).Length` / `stat -c%s 파일`). Compute the hash and size from the **exact file** you upload,
+and after uploading, download it again to confirm they match.
 
-## 5. 서명 (소유자 작업)
+## 5. Signing (owner task)
 
-| 대상 | 방법 | 비고 |
+| Target | Method | Notes |
 |---|---|---|
-| Windows | Authenticode(`signtool`) | 소유자의 코드 서명 인증서 필요. 서명 **후** 해시를 계산 |
-| macOS | Developer ID 서명과 공증 | 소유자의 Apple Developer 계정 필요. 서명과 공증 후 해시 계산 |
-| Android | 소유자의 업로드/앱 서명 키 | `docs/BUILDING.md`의 Android 절 참고 |
-| iOS | Xcode 서명, App Store Connect | Mac과 소유자의 계정 필요. 미검증 상태에서는 배포하지 않음 |
-| 체크섬 | (선택) GPG 등으로 `SHA256SUMS` 분리 서명 | 서명하면 공개 키 지문을 릴리스 노트와 README에 적음 |
+| Windows | Authenticode (`signtool`) | Requires the owner's code-signing certificate. Compute the hash **after** signing |
+| macOS | Developer ID signing and notarization | Requires the owner's Apple Developer account. Compute the hash after signing and notarization |
+| Android | Owner's upload/app signing key | See the Android section of `docs/BUILDING.md` |
+| iOS | Xcode signing, App Store Connect | Requires a Mac and the owner's account. Do not distribute while unverified |
+| Checksum | (optional) sign `SHA256SUMS` separately with GPG etc. | If signed, record the public key fingerprint in the release notes and README |
 
-키는 저장소와 CI 로그에 노출하지 않습니다. 서명하지 못했다면 그대로 미서명으로 게시하고 `signed: false`로 둡니다.
+Keys are not exposed in the repository or CI logs. If signing was not possible, publish as unsigned and leave `signed: false`.
 
-### 암호화 수출 규정 (스토어)
+### Encryption export regulations (stores)
 
-모바일 앱은 암호화를 쓰지만 면제 대상으로 판단합니다(2026-12-03 기준 코드).
+The mobile app uses encryption but is judged to be exempt (code as of 2026-12-03).
 
-- iOS: TLS 1.3, mTLS, Secure Enclave 서명을 모두 Apple OS 기능(`Network.framework`, `Security`)으로 처리하고,
-  자체 암호 알고리즘이나 OS 밖의 암호 라이브러리를 넣지 않습니다. Dart 쪽 `crypto` 패키지는 SHA-256 해시만 씁니다.
-  그래서 `apps/mobile/ios/Runner/Info.plist`에 `ITSAppUsesNonExemptEncryption = false`를 두고, App Store Connect에
-  수출 규정 문서를 올리지 않습니다.
-- Android: Play Console 앱 생성 때 미국 수출법 동의로 처리합니다. 별도 문서는 없습니다.
-- 다시 판단해야 하는 경우: 모바일 앱에 OpenSSL, BoringSSL, libsodium, SQLCipher 같은 암호 라이브러리를 직접 넣거나,
-  자체 또는 비표준 암호 알고리즘을 추가할 때입니다. 이때는 키 값을 다시 정하고 필요한 문서를 준비합니다.
+- iOS: TLS 1.3, mTLS, and Secure Enclave signing are all handled by Apple OS features (`Network.framework`, `Security`),
+  and no custom or non-OS cipher algorithm or crypto library is included. The Dart `crypto` package only uses SHA-256 hashing.
+  So `ITSAppUsesNonExemptEncryption = false` is set in `apps/mobile/ios/Runner/Info.plist`, and in App Store Connect
+  no export compliance document is uploaded.
+- Android: Handled as US export-law agreement during app creation in Play Console. There is no separate document.
+- Re-judgment is needed if: a crypto library such as OpenSSL, BoringSSL, libsodium, or SQLCipher is added directly to the mobile app, or
+  a custom or non-standard cipher algorithm is added. In that case, reconsider the key values and prepare the required documents.
 
-## 6. GitHub 릴리스 만들기
+## 6. Create a GitHub release
 
-1. 해당 커밋에 태그 `v<버전>`을 만듭니다(예: `v0.1.0`). 태그 이름은 공식 홈페이지의 다운로드 URL 규칙과 같아야 합니다.
-2. GitHub에서 릴리스를 만들고 자산과 `SHA256SUMS`를 올립니다. 정식 검증 전이면 **Pre-release**로 표시합니다.
-3. 릴리스 노트에 변경 요약, 알려진 한계, 서명 여부를 적습니다.
+1. Create the tag `v<version>` on the commit (e.g. `v0.1.0`). The tag name must match the download URL rule of the official homepage.
+2. Create the release on GitHub and upload the assets and `SHA256SUMS`. Before formal verification is complete, mark it as **Pre-release**.
+3. In the release notes, write a summary of changes, known limitations, and whether it is signed.
 
-## 7. 공식 홈페이지
+## 7. Official homepage
 
-공식 홈페이지는 이 저장소 밖에서 따로 관리합니다. 이 저장소의 릴리스를 올린 뒤 홈페이지의 다운로드 정보 갱신은 그쪽 저장소에서 합니다. 가짜 URL, 해시, 크기를 적지 말고 `SHA256SUMS`와 같은 값만 쓰세요.
+The official homepage is managed separately outside this repository. After uploading a release in this repository, update the homepage's download information in its repository. Do not write fake URLs, hashes, or sizes; use only the same values as `SHA256SUMS`.
 
 ## CI
 
-`.github/workflows/ci.yml`은 **수동 실행(`workflow_dispatch`)만** 합니다(2026-12-03 소유자 결정: 시험은 소유자 PC에서 한다). 빌드와 시험만 하며
-비밀 값과 게시는 없습니다. 2026-12-03 실행에서는 통과하지 못했습니다: Windows 러너는 관리자 권한이라 일반 권한이 필요한
-관리 채널 시험이 실패했고, Flutter 버전이 고정되지 않아 `flutter analyze`가 새 폐기 안내로 실패했습니다.
+`.github/workflows/ci.yml` runs **only manually (`workflow_dispatch`)** (owner decision of 2026-12-03: tests run on the owner's PC). It only builds and tests,
+with no secrets and no publishing. The 2026-12-03 run did not pass: the Windows runner has administrator rights, so the management-channel test that needs normal user rights failed, and
+because the Flutter version was not pinned, `flutter analyze` failed with a new deprecation notice.
 

@@ -1,11 +1,11 @@
-# ADR-0002: TLS 정책과 분리된 페어링 listener
+# ADR-0002: Pairing listener separated from the TLS policy
 
-- 상태: 채택 · 2026-12-01
-- 결정:
-  1. 서비스 listener는 rustls `WebPkiClientVerifier`(Device CA 루트)로 **클라이언트 인증서 필수** — 없으면 handshake 실패. 이후 애플리케이션 계층에서 deviceId 등록·폐기·serial·만료를 매 요청 재확인.
-  2. 페어링은 PC 조작으로만 열리는 **별도 포트·별도 ServerConfig·별도 Router**(`/pair/v1/*`만). 120초 또는 성공/5회 실패 시 종료. 서비스 handler 코드를 공유하지 않는다.
-  3. 서버 TLS 신원 키와 Device CA 키는 별도 키.
-  4. TLS 1.3 only, session resumption(stateful cache·ticket) 비활성, 0-RTT 금지 — 폐기된 기기가 재개로 복귀하는 경로 제거.
-  5. pin = `sha256(SPKI DER)` — 인증서 재발급(같은 키) 시 pin 유지, 키 교체 시 기존 키 서명 교체 또는 재페어링.
-- 대안 검토: 같은 포트에서 `allow_unauthenticated` 후 라우팅 분기 — 실수로 서비스 handler에 무인증 진입할 위험이 커서 기각.
-- 검증: SEC-AUTH-01, SEC-PAIR-*, SEC-REVOKE-03 (`SECURITY_TEST_RESULTS.md`).
+- Status: Accepted · 2026-12-01
+- Decision:
+  1. The service listener requires a **client certificate** via rustls `WebPkiClientVerifier` (Device CA root) — without one, the handshake fails. Afterwards, at the application layer, deviceId registration, revocation, serial, and expiry are re-checked on every request.
+  2. Pairing is opened only by an operation on the PC, on a **separate port, separate ServerConfig, and separate Router** (`/pair/v1/*` only). It terminates after 120 seconds or on success / 5 failures. It does not share service handler code.
+  3. The server TLS identity key and the Device CA key are separate keys.
+  4. TLS 1.3 only; session resumption (stateful cache and tickets) disabled; 0-RTT prohibited — this removes the path by which a revoked device could return through resumption.
+  5. pin = `sha256(SPKI DER)` — the pin is kept when the certificate is reissued with the same key; on key replacement, either replace it with a signature from the existing key or re-pair.
+- Alternative considered: `allow_unauthenticated` on the same port followed by a routing branch — rejected because it greatly increases the risk of accidentally reaching the service handler without authentication.
+- Verification: SEC-AUTH-01, SEC-PAIR-*, SEC-REVOKE-03 (`SECURITY_TEST_RESULTS.md`).

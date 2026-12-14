@@ -1,121 +1,121 @@
-# ADR-0005: 모바일 하드웨어 키와 mTLS
+# ADR-0005: Mobile hardware key and mTLS
 
-- 상태: **Android 구현됨, 실기기 미검증/차단됨** · **iOS 미구현** · 2026-12-01
-- 문제: Dart `SecurityContext.useCertificateChain/usePrivateKey`는 개인키 바이트를 요구 → Secure Enclave/Keystore의 비내보내기 키와 호환되지 않음.
-- 결정: TLS를 네이티브에서 처리하고 Dart와는 플랫폼 채널로 통신한다. 개인키는 채널을 건너지 않는다.
-- 실패 시: 하드웨어 보호를 주장하지 않는다. 소프트웨어 키, 평문 export, 검증 생략으로 우회하지 않는다.
+- Status: **Android implemented, not verified on a real device / blocked** · **iOS not implemented** · 2026-12-01
+- Problem: Dart `SecurityContext.useCertificateChain/usePrivateKey` requires the private key bytes → incompatible with non-exportable keys in Secure Enclave/Keystore.
+- Decision: Handle TLS natively and communicate with Dart over a platform channel. The private key does not cross the channel.
+- On failure: do not claim hardware protection. Do not work around it with software keys, plaintext export, or skipped verification.
 
-## 검증 상태
+## Verification status
 
-| 항목 | 상태 |
+| Item | Status |
 |---|---|
-| pin, CSR, 인증서 검사, URL, 프레임 제한과 UTF-8, 키 수명주기, StrongBox 대체 판단 | JVM 단위 테스트 통과 (소프트웨어 키와 가짜 슬롯) |
-| TLS 1.3 + mTLS: pin 불일치 시 애플리케이션 데이터 0바이트, 클라이언트 인증, 재개 없음 | JVM loopback 테스트 통과. **JDK TLS(SunJSSE)이며 Android Conscrypt가 아니다** |
-| Dart 채널 파싱, 페어링 흐름(ADR-0006), 화면 | 채널과 서버를 모의한 테스트 통과. commitment와 SAS는 PROTOCOL §9 벡터와 일치 |
-| `HardwareKeyTlsTest` (androidTest) | APK 빌드만 확인, **실행하지 않음** |
-| 실제 Keystore 키 생성, StrongBox/TEE 수준, Keystore 서명, Conscrypt mTLS | **미검증/차단됨** (실기기·에뮬레이터 이미지 없음) |
-| 디렉터리 fsync, 다른 엔진의 연결까지 실제로 끊기, 앱의 자동 완성 차단 | **미검증** (Android에서 실행하지 않음) |
-| 네이티브 Kotlin 코드 ↔ 실제 Rust Bridge: 페어링, Rust의 CSR 검증, WSS, 폐기, 긴급 차단, 재시작 | JVM 연동 테스트 통과 (아래 "실제 Bridge 연동 테스트"). **JDK TLS와 소프트웨어 키이며, Dart 코드와 휴대폰은 포함하지 않는다** |
-| 앱 전체(Dart 포함)와 휴대폰 ↔ 실제 Rust Bridge | **미검증** |
-| iOS | **미구현** |
+| pin, CSR, certificate checks, URL, frame limits and UTF-8, key lifecycle, StrongBox fallback decision | JVM unit tests pass (software keys and a fake slot) |
+| TLS 1.3 + mTLS: 0 bytes of application data on pin mismatch, client authentication, no resumption | JVM loopback tests pass. **It is JDK TLS (SunJSSE), not Android Conscrypt** |
+| Dart channel parsing, pairing flow (ADR-0006), screens | Pass with tests that mock the channel and server. Commitment and SAS match the PROTOCOL §9 vectors |
+| `HardwareKeyTlsTest` (androidTest) | Only the APK build is confirmed, **not run** |
+| Actual Keystore key generation, StrongBox/TEE level, Keystore signing, Conscrypt mTLS | **Not verified / blocked** (no real device or emulator image) |
+| Directory fsync, really disconnecting connections of other engines, blocking app autofill | **Not verified** (not run on Android) |
+| Native Kotlin code ↔ actual Rust Bridge: pairing, CSR verification in Rust, WSS, revocation, emergency block, restart | JVM integration tests pass (see "Real Bridge integration test" below). **JDK TLS and software keys; the Dart code and the phone are not included** |
+| Whole app (including Dart) and phone ↔ actual Rust Bridge | **Not verified** |
+| iOS | **Not implemented** |
 
-## Android 설계
+## Android design
 
-코드: `apps/mobile/android/app/src/main/kotlin/io/initl/agettalk/security/`
+Code: `apps/mobile/android/app/src/main/kotlin/io/initl/agettalk/security/`
 
-### 키
+### Keys
 
-- `AndroidKeyStore` EC P-256, 용도는 `PURPOSE_SIGN`뿐.
-- digest는 `NONE`과 `SHA256`만 허용한다.
-  - `NONE`: Conscrypt는 TLS 1.3 transcript를 직접 해시한 뒤 `NONEwithECDSA`로 서명을 요청한다(SDK 소스 android-37.0, `CryptoUpcalls.ecSignDigestWithPrivateKey`에서 확인).
-  - `SHA256`: CSR에 쓴다.
-- **Dart가 고른 바이트에 서명하는 기능은 없다** (`key.sign` 제거). 이 키는 TLS 신원이다. TLS 1.3 CertificateVerify도 정해진 형식의 바이트에 하는 `ecdsa_secp256r1_sha256` 서명이므로, 그런 기능이 있으면 Dart에서 이를 위조할 수 있다. 네이티브는 CSR만 직접 만들어 서명한다. §5 서명은 "남은 일"을 참고한다.
-- 키를 만들면 바로 `NONEwithECDSA`로 서명하고 검증한다. TLS에 쓸 수 없는 키라면 일회용 토큰을 쓰기 전에 실패한다.
-- **StrongBox 대체:** StrongBox를 먼저 시도한다. 키 생성이나 위 서명 시험이 Keystore 오류(`GeneralSecurityException`, `ProviderException`, `key.failure`)로 실패하면 **그 키를 지운 뒤 TEE로 한 번만** 다시 시도한다(`StrongBoxFallback`).
-  - 이유: StrongBox를 지원한다고 표시해도 이 키를 만들지 못하거나 `NONEwithECDSA`를 처리하지 못하는 기기가 있을 수 있고, 예외 종류로는 원인을 확실히 구분할 수 없다. `StrongBoxUnavailableException`에만 대응하면 그런 기기는 페어링할 방법이 없다. TEE 키도 원래 허용하는 수준이다.
-  - 다른 오류를 가릴 위험: Keystore 전체의 문제라면 보통 TEE에서도 실패하며, 그 예외에 StrongBox 오류를 첨부한다. StrongBox만 일시적으로 실패해도 TEE 키가 된다. 실제 보안 수준은 화면에 표시한다. 프로그램 오류와 그 밖의 오류 코드는 대체하지 않는다.
-  - 두 시도 모두 같은 서명 시험과 하드웨어 수준 검사를 거친다. `software`나 `unknown`이면 대체하지 않고 거부한다. 실패한 키를 지우지 못하면 다시 시도하지 않는다.
-- 보안 수준은 `KeyInfo`에서 읽는다(API 31+ `securityLevel`, API 29–30 `isInsideSecureHardware`).
-  - API 29–30은 TEE와 StrongBox를 구분하지 못하므로 `unknown_secure`로 표시한다.
-  - `software`와 `unknown`은 거부하고, 방금 만든 키는 지운다. CSR·서명·연결 때마다 다시 확인한다.
-  - 이 값은 OS가 보고한 것이며 **원격 증명(key attestation)이 아니다.** Bridge는 하드웨어 키인지 확인하지 못한다.
-- 사용자 인증(생체·잠금 해제)은 요구하지 않는다. 사용자 조작 없이 다시 연결해야 하기 때문이다. 요구할지는 별도로 결정한다.
+- `AndroidKeyStore` EC P-256, purpose is `PURPOSE_SIGN` only.
+- Digest is allowed only as `NONE` and `SHA256`.
+  - `NONE`: Conscrypt hashes the TLS 1.3 transcript itself and then requests a signature with `NONEwithECDSA` (confirmed in SDK source android-37.0, `CryptoUpcalls.ecSignDigestWithPrivateKey`).
+  - `SHA256`: used in the CSR.
+- **There is no function to sign bytes chosen by Dart** (`key.sign` removed). This key is the TLS identity. A TLS 1.3 CertificateVerify is also an `ecdsa_secp256r1_sha256` signature over bytes in a fixed format, so if such a function existed, Dart could forge it. Native code builds and signs only the CSR itself. For signing in §5, see "Remaining work."
+- Immediately after creating a key, it is signed with `NONEwithECDSA` and verified. If the key cannot be used for TLS, it fails before a one-time token is used.
+- **StrongBox fallback:** StrongBox is tried first. If key generation or the signing test above fails with a Keystore error (`GeneralSecurityException`, `ProviderException`, `key.failure`), **the key is deleted and TEE is tried exactly once more** (`StrongBoxFallback`).
+  - Reason: some devices may report StrongBox support yet fail to create this key or fail to handle `NONEwithECDSA`, and the exception types cannot reliably tell the cause apart. Handling only `StrongBoxUnavailableException` would leave such devices with no way to pair. A TEE key is also a level that is already allowed.
+  - Risk of masking other errors: if the problem is in the Keystore as a whole, it usually fails on TEE as well, and that exception has the StrongBox error attached. If only StrongBox fails temporarily, it becomes a TEE key. The actual security level is shown on screen. Program errors and other error codes are not substituted.
+  - Both attempts go through the same signing test and hardware-level check. If the level is `software` or `unknown`, there is no fallback and it is refused. If the failed key cannot be deleted, it is not retried.
+- The security level is read from `KeyInfo` (API 31+ `securityLevel`, API 29–30 `isInsideSecureHardware`).
+  - API 29–30 cannot distinguish TEE from StrongBox, so it is shown as `unknown_secure`.
+  - `software` and `unknown` are refused, and a key just created is deleted. It is checked again for every CSR, signing, and connection.
+  - This value is reported by the OS and is **not remote attestation (key attestation).** The Bridge cannot confirm that the key is a hardware key.
+- User authentication (biometrics, unlock) is not required, because reconnecting must happen without user action. Whether to require it will be decided separately.
 
-### 서버 인증
+### Server authentication
 
-- Bridge 인증서는 자체 서명이고 IP나 DDNS 주소가 바뀔 수 있다. 신원은 CA나 hostname이 아니라 SPKI pin이다.
-- 확인은 두 번 하며, 둘 다 SHA-256(SPKI)을 상수 시간으로 비교하고 실패하면 연결을 막는다.
-  1. `X509ExtendedTrustManager`: handshake 도중. 실패하면 클라이언트 Finished와 HTTP 데이터를 보내지 않는다.
-  2. `HostnameVerifier`: handshake 후, 요청을 쓰기 전. hostname 대신 TLS 1.3인지와 pin을 확인한다. 세션이 재개되면 1번이 호출되지 않을 수 있으므로 필요하다.
-- 키 소유 증명은 TLS 1.3의 CertificateVerify가 담당한다. JVM 테스트에서 인증서만 복사하고 다른 키로 서명한 서버는 pin이 맞아도 거부되었다.
-- 이 객체들은 연결 시도마다 새로 만들고 전역으로 등록하지 않는다.
-- 서버 인증서의 유효기간은 검사하지 않는다. pin이 신원이며 Rust `SpkiPinVerifier`와 같은 동작이다.
+- The Bridge certificate is self-signed, and its IP or DDNS address may change. Identity is the SPKI pin, not a CA or hostname.
+- Verification happens twice. Both compare SHA-256(SPKI) in constant time, and block the connection on failure.
+  1. `X509ExtendedTrustManager`: during the handshake. If it fails, the client Finished and HTTP data are not sent.
+  2. `HostnameVerifier`: after the handshake, before the request is written. Instead of the hostname, it checks that TLS 1.3 is in use and checks the pin. It is needed because check 1 may not be called when the session is resumed.
+- Proof of key possession is handled by the TLS 1.3 CertificateVerify. In JVM tests, a server that copied only the certificate and signed with a different key was rejected even though the pin matched.
+- These objects are created anew for each connection attempt and are not registered globally.
+- The validity period of the server certificate is not checked. The pin is the identity, and the behavior is the same as Rust `SpkiPinVerifier`.
 
-### 페어링 (ADR-0006)
+### Pairing (ADR-0006)
 
-- commitment에는 서버 SPKI 원문이 들어가지만 QR에는 그 해시만 있다. 그래서 먼저 **handshake만 하는 연결**(`pairing.server_key`)로 pin이 확인된 SPKI를 얻는다. 이 연결로는 HTTP를 보내지 않으며 메시지 형식도 바뀌지 않는다. JVM에서 handshake가 끝나고 애플리케이션 데이터가 0바이트임을 확인했다. CSR과 reveal 응답을 보낸 서버의 SPKI도 이 값과 같아야 한다.
-- `PairingHandshake`가 순서를 강제한다. nonce는 시도마다 새로 만들며 `serverNonce`와 `pairingId`를 고정한 뒤 한 번만 꺼낼 수 있다. reveal은 CSR과 같은 전송 규칙을 따르고 재시도하지 않는다.
-- `PairingFlow._commit`은 코드 일치와 승인을 모두 확인한 뒤에만 저장한다. 확인과 저장 시작 사이에는 `await`이 없다. 저장이 시작되기 전에 취소, 만료, 3회 오류가 생기면 네트워크 응답을 기다리지 않고 끝내며, 늦게 온 승인은 버리고 후보 키를 지운다. 키를 만드는 중이었다면 그 호출이 끝난 뒤에 멈춘다.
-- 네이티브 `credential.commit`은 코드 일치 여부를 모른다. 이 조건은 Dart에서만 강제한다.
-- 엔드포인트는 원문에 포트가 있어야 하며 네이티브에는 항상 포트를 포함해 넘긴다. Dart `Uri`가 `https`의 `:443`을 지우기 때문이다.
+- The commitment contains the raw server SPKI, but the QR contains only its hash. So first, a **connection that only performs the handshake** (`pairing.server_key`) is used to obtain the SPKI whose pin has been verified. No HTTP is sent over this connection, and the message format does not change. On the JVM, it was confirmed that the handshake completes and application data is 0 bytes. The SPKI of the server that answered the CSR and reveal responses must also equal this value.
+- `PairingHandshake` enforces the order. A nonce is created anew for each attempt and can be taken out only once, after `serverNonce` and `pairingId` are fixed. reveal follows the same transmission rules as CSR and is not retried.
+- `PairingFlow._commit` saves only after both the code match and the approval are confirmed. There is no `await` between the check and the start of the save. If cancellation, expiry, or three errors occur before the save starts, it ends without waiting for a network response, discards a late approval, and deletes the candidate key. If a key was being created, it stops after that call completes.
+- Native `credential.commit` does not know whether the code matches. This condition is enforced only in Dart.
+- The endpoint must include the port in the original text, and native always passes the port. This is because Dart `Uri` removes `:443` for `https`.
 
-### 연결
+### Connection
 
-- TLS 1.3과 HTTP/1.1만 사용한다. 프록시, 리디렉션, 쿠키, 캐시, 자동 인증, 연결 재사용은 모두 끈다. CSR과 reveal POST는 one-shot 본문이라 OkHttp가 다시 보내지 않는다.
-- **세션 재개 차단:** 연결 시도마다 `SSLContext`를 새로 만든다. 캐시 크기 0은 "무제한"이라는 뜻이고, OkHttp는 Android 10+에서 소켓마다 세션 티켓을 켜기 때문에 설정만으로는 막을 수 없다. 일부러 컨텍스트를 공유해 보니 JVM에서 연결 3번 중 클라이언트 인증서 검사가 1번만 실행되었다. 서버도 재개를 막는다(ADR-0002). `SSLSocket`에는 0-RTT 데이터를 보내는 API가 없다.
-- **WebSocket 제한:** OkHttp는 받는 메시지의 크기를 제한하지 않고 항상 `permessage-deflate`를 제안한다. 그래서 interceptor가 이 제안을 제거하고, 서버가 확장을 쓰면 거부하며, `Response.socket`을 감싸 프레임 헤더를 먼저 검사한다(메시지 256 KiB, 조각 1024개까지).
-- **UTF-8:** OkHttp 5.4.0의 `WebSocketReader`는 텍스트 메시지를 Okio `Buffer.readUtf8()`로 해석하며(바이트코드에서 확인), 이 함수는 잘못된 바이트를 U+FFFD로 바꾼다. 그래서 위 프레임 검사기가 해석 전에 엄격한 UTF-8인지 확인한다. 조각 경계에서 나뉜 문자도 처리하며, 잘못되면 `ws.protocol`로 끊는다. 이 검사는 JDK의 엄격한 디코더와 대조해 확인했다.
-- **버퍼 제한:** Dart가 아직 처리하지 않은 메시지는 32개 또는 1 MiB까지만 쌓는다. 한도에 닿으면 소켓 읽기를 멈추고, 10초 안에 자리가 나지 않으면 연결을 끊는다(`ws.backpressure`). 보내는 데이터도 1 MiB로 제한한다.
-- TLS 1.3에서는 클라이언트의 handshake가 서버의 클라이언트 인증서 검증보다 먼저 끝난다. 그래서 HTTP 101을 받은 뒤에만 연결 성공으로 처리한다.
-- 클라이언트는 leaf 인증서만 보낸다. Bridge가 중간 인증서를 거부하기 때문이다.
-- 토큰은 CSR 본문 또는 reveal·status의 `X-Agettalk-Pairing-Token` 헤더에만 넣는다. 채널로 전달하는 오류에는 고정 코드만 있고, 예외 메시지는 전달하거나 기록하지 않는다.
+- Only TLS 1.3 and HTTP/1.1 are used. Proxies, redirects, cookies, cache, automatic authentication, and connection reuse are all turned off. The CSR and reveal POST bodies are one-shot, so OkHttp does not resend them.
+- **Blocking session resumption:** A new `SSLContext` is created for each connection attempt. A cache size of 0 means "unlimited," and because OkHttp enables session tickets per socket on Android 10+, settings alone cannot prevent it. When the context was deliberately shared, on the JVM the client certificate check ran only once in 3 connections. The server also blocks resumption (ADR-0002). `SSLSocket` has no API for sending 0-RTT data.
+- **WebSocket limits:** OkHttp does not limit the size of incoming messages and always offers `permessage-deflate`. So an interceptor removes that offer, the server is refused if it uses the extension, and `Response.socket` is wrapped so frame headers are checked first (messages up to 256 KiB, fragments up to 1024).
+- **UTF-8:** OkHttp 5.4.0's `WebSocketReader` interprets text messages with Okio `Buffer.readUtf8()` (confirmed in bytecode), and this function replaces invalid bytes with U+FFFD. So the frame checker above checks for strict UTF-8 before interpretation. Characters split at fragment boundaries are also handled, and if invalid, the connection is cut with `ws.protocol`. This check was confirmed by comparing against the JDK's strict decoder.
+- **Buffer limits:** Messages that Dart has not yet processed are queued only up to 32 messages or 1 MiB. On reaching the limit, socket reads stop, and if no space is freed within 10 seconds, the connection is dropped (`ws.backpressure`). Outgoing data is also limited to 1 MiB.
+- On TLS 1.3, the client's handshake completes before the server verifies the client certificate. So connection success is recorded only after HTTP 101 is received.
+- The client sends only the leaf certificate, because the Bridge rejects intermediate certificates.
+- The token is placed only in the CSR body or in the `X-Agettalk-Pairing-Token` header of reveal and status. Errors passed over the channel carry only fixed codes; exception messages are neither passed on nor logged.
 
-### 키와 인증서의 수명주기
+### Key and certificate lifecycle
 
-별칭은 `agettalk.device.<bridgeId>.<임의의 128비트 hex>`다. 브릿지마다 키가 다르고, 페어링할 때마다 새 후보 키를 만든다.
+The alias is `agettalk.device.<bridgeId>.<random 128-bit hex>`. Each bridge has its own key, and a new candidate key is created for each pairing.
 
-| 상황 | 동작 |
+| Situation | Behavior |
 |---|---|
-| 페어링 성공 | 인증서를 검사하고 기록을 원자적으로 교체한 뒤 디렉터리를 fsync하고, **그 뒤에** 이전 키를 지운다. 이전 신원을 쓰는 연결은 모든 Flutter 엔진에서 끊는다 |
-| 디렉터리 fsync 실패 | 새 기록을 쓰되 이전 키는 다음 페어링 때까지 남긴다. 전원이 꺼진 뒤 이전 기록이 되살아날 수 있기 때문이다 |
-| 기록 교체와 이전 키 삭제 사이에 종료 | 새 기록을 쓴다. 이전 키는 다음 페어링 때 지운다 |
-| 교체 전에 실패하거나 취소 | 후보 키만 지운다. 기존 키와 기록은 그대로다 |
-| 앱이 강제 종료됨 | 남은 후보 키는 그 브릿지와 다음에 페어링할 때 지운다. 사용 중인 키는 지우지 않는다 |
-| 같은 bridgeId에 다른 pin | 토큰을 쓰기 전과 저장할 때 모두 거부한다. 사용자가 기존 등록을 먼저 삭제해야 한다(QR 바꿔치기로 기존 등록이 교체되는 것을 막는다) |
-| 기록이 손상됨 | "미등록"이 아니라 오류로 처리하고 키를 정리하지 않는다. 사용자가 삭제하면 복구된다 |
-| 사용 중인 키가 사라짐 | 다시 만들지 않고 실패한다. 다시 페어링해야 한다 |
-| 등록 삭제 | 그 브릿지의 연결을 끊고 모든 키를 지운 뒤 기록을 지운다 |
+| Pairing succeeds | Verify the certificate, atomically replace the record, fsync the directory, and **only then** delete the previous key. Connections that use the previous identity are dropped in all Flutter engines |
+| Directory fsync fails | Write the new record but keep the previous key until the next pairing, because the previous record may come back after power is lost |
+| Termination between record replacement and deletion of the previous key | Keep the new record. The previous key is deleted at the next pairing |
+| Failure or cancellation before replacement | Delete only the candidate key. The existing key and record are unchanged |
+| App is forcibly terminated | Leftover candidate keys are deleted when pairing with that bridge next time. A key in use is not deleted |
+| Different pin for the same bridgeId | Refuse both before the token is used and when saving. The user must delete the existing registration first (this prevents an existing registration from being replaced by a swapped QR) |
+| Record is damaged | Handle as an error, not as "unregistered," and do not clean up keys. It is recovered when the user deletes it |
+| Key in use disappears | Fail without recreating it. Pairing must be redone |
+| Delete registration | Disconnect that bridge's connections, delete all keys, then delete the record |
 
-- Flutter 엔진마다 `CredentialManager`가 따로 생기므로 **프로세스 전체에서 잠금 하나**를 공유한다(앱 프로세스는 하나다). 두 엔진이 같은 브릿지를 동시에 페어링하면 한쪽의 후보 키가 지워져 실패할 수 있지만, 사용 중인 키는 지워지지 않는다.
-- 디렉터리 fsync에는 `android.system.Os`를 쓴다. 실기기에서는 **미검증**이다.
-- **남은 후보 키(알려진 한계):** 앱이 강제 종료된 뒤 그 브릿지와 다시 페어링하지 않으면 후보 키가 Keystore에 남는다. 기록이 없어서 앱은 이 키로 연결하지 않으며, 등록을 삭제하거나 앱을 제거하면 지워진다. 모든 브릿지를 한 번에 정리하는 기능은 일부러 넣지 않았다. 기록 폴더가 다르거나 기록을 읽지 못하면 사용 중인 키도 남은 키로 보이기 때문이다. 실제로 아래 실기기 테스트는 앱과 Keystore를 공유하지만 기록 폴더는 따로 쓴다.
-- 다시 페어링하거나 휴대폰에서 등록을 삭제해도 **PC에 있는 이전 기기 등록은 남는다.** PC에서 따로 해제해야 한다.
-- 저장 전에 확인하는 것: 공개키가 Keystore 키와 같음, CN과 유일한 SAN URI가 deviceId와 일치, EKU는 clientAuth만, CA 인증서가 아님, digitalSignature, 만료되지 않음, 함께 받은 Device CA가 서명함. `notBefore`는 휴대폰 시계 오차를 고려해 최대 24시간 뒤까지 허용한다.
-- 저장하는 것은 bridgeId, pin, 별칭, deviceId, 서비스 주소, 인증서이며 비밀은 없다. 위치는 `noBackupFilesDir`이다.
-- 백업과 기기 간 이전에서 앱 데이터를 모두 제외한다(`allowBackup=false`, `fullBackupContent`, `dataExtractionRules`).
+- Each Flutter engine creates its own `CredentialManager`, so **one lock is shared across the whole process** (the app has one process). If two engines pair with the same bridge simultaneously, one side's candidate key may be deleted and fail, but a key in use is not deleted.
+- `android.system.Os` is used for the directory fsync. On real devices it is **not verified**.
+- **Leftover candidate keys (known limitation):** If the app is forcibly terminated and the bridge is not paired again, the candidate key remains in the Keystore. Since there is no record, the app does not connect with this key; it is deleted when the registration is deleted or the app is removed. A feature to clean up all bridges at once was deliberately not added, because if the record folder is different or the record cannot be read, a key in use would also look like a leftover key. In fact, the real-device test below shares the Keystore with the app but uses a separate record folder.
+- Even if you pair again or delete the registration on the phone, **the previous device registration on the PC remains.** It must be released separately on the PC.
+- Checks before saving: the public key matches the Keystore key; CN and the only SAN URI match the deviceId; EKU is clientAuth only; it is not a CA certificate; digitalSignature is set; it has not expired; the Device CA received with it signed it. `notBefore` is allowed up to 24 hours in the future to account for phone clock error.
+- What is saved is bridgeId, pin, alias, deviceId, service address, and certificate; there are no secrets. The location is `noBackupFilesDir`.
+- All app data is excluded from backup and device-to-device transfer (`allowBackup=false`, `fullBackupContent`, `dataExtractionRules`).
 
-### 릴리스 서명
+### Release signing
 
-- 릴리스 빌드에 debug 키를 쓰지 않는다. 서명 설정은 아직 없고 키도 만들지 않았다.
-- Flutter는 서명되지 않은 APK도 `flutter-apk/app-release.apk`로 복사한다. 그래서 릴리스 서명이 없거나 debug 서명이면 `requireReleaseSigning`이 APK와 App Bundle 패키징을 중단한다. `flutter run --release`도 실패한다. debug와 profile 빌드는 이 검사를 거치지 않는다.
+- Do not use the debug key for release builds. No signing configuration exists yet and no key has been created.
+- Flutter also copies unsigned APKs to `flutter-apk/app-release.apk`. So if release signing is missing or is debug signing, `requireReleaseSigning` stops APK and App Bundle packaging. `flutter run --release` also fails. Debug and profile builds do not go through this check.
 
-### 버전 선택
+### Version selection
 
-- **minSdk 29 (Android 10):** 플랫폼 TLS에서 TLS 1.3을 지원하고 기본으로 켜는 첫 버전이다. 더 낮은 버전을 지원하려면 별도의 TLS 라이브러리를 앱에 넣어야 하는데, 그 라이브러리로 Keystore 키를 쓸 수 있는지 따로 검증해야 한다.
-- **OkHttp 5.4.0 (고정):** 유지보수되는 HTTP/WebSocket 클라이언트다. `SSLSocketFactory`를 직접 지정할 수 있어 TLS를 플랫폼 Conscrypt에 맡기고 Keystore 키를 쓸 수 있다. 5.4.0은 compileSdk 36을 지원하는 최신 버전이다(5.5.0부터는 37이 필요하고, AGP 9.1.0은 36까지 권장한다). 크기 제한이 `Response.socket`에 의존하므로 버전을 올릴 때마다 `PinnedTlsTest`를 다시 실행한다.
-- BouncyCastle 1.87은 테스트에서만 쓰며 앱에는 들어가지 않는다.
-- **QR 카메라 (2026-12-03, 소유자 요청):** CameraX 1.5.3(`camera-core`·`camera-camera2`·`camera-lifecycle`·`camera-view`)과 ZXing `core` 3.5.4(순수 Java QR 해석기)를 고정 버전으로 넣었다. ML Kit·Play 서비스·pub.dev 스캐너 플러그인은 쓰지 않는다. 1.5.3은 compileSdk 35면 되는 최신 CameraX이고, 1.6.0부터는 `camera-camera2-pipe`·Dagger·atomicfu가 함께 들어온다. iOS는 AVFoundation만 쓴다. 채널 계약·잠금·화면 보호는 `docs/design/mobile-approval-key-channel.md` §9, 이유와 라이선스는 `THIRD_PARTY.md`.
+- **minSdk 29 (Android 10):** This is the first version whose platform TLS supports TLS 1.3 and enables it by default. Supporting lower versions would require bundling a separate TLS library in the app, and it would need separate verification that Keystore keys can be used with that library.
+- **OkHttp 5.4.0 (pinned):** A maintained HTTP/WebSocket client. You can specify `SSLSocketFactory` directly, so TLS can be handled by the platform Conscrypt and Keystore keys can be used. 5.4.0 is the latest version that supports compileSdk 36 (from 5.5.0, 37 is required, and AGP 9.1.0 recommends up to 36). The size limit depends on `Response.socket`, so `PinnedTlsTest` must be run again whenever the version is raised.
+- BouncyCastle 1.87 is used only in tests and is not included in the app.
+- **QR camera (2026-12-03, owner request):** CameraX 1.5.3 (`camera-core`, `camera-camera2`, `camera-lifecycle`, `camera-view`) and ZXing `core` 3.5.4 (pure Java QR decoder) are included at pinned versions. ML Kit, Play services, and pub.dev scanner plugins are not used. 1.5.3 is the latest CameraX that needs only compileSdk 35; from 1.6.0 onward `camera-camera2-pipe`, Dagger, and atomicfu come along. iOS uses only AVFoundation. The channel contract, locking, and screen protection are in `docs/design/mobile-approval-key-channel.md` §9; reasons and licenses are in `THIRD_PARTY.md`.
 
-## 실제 Bridge 연동 테스트
+## Real Bridge integration test
 
-`BridgeInteropTest`(JVM)는 실제 `agettalk-bridge`를 실행하고, PC 소유자처럼 콘솔로 조작한다. 실행 파일 경로를 지정하지 않으면 **건너뛰고**, 잘못 지정하면 **실패한다**. 일반 단위 테스트에는 Rust가 필요 없다. 지정하면 Gradle은 이전 결과를 재사용하지 않는다.
+`BridgeInteropTest` (JVM) runs the actual `agettalk-bridge` and operates it through its console, as the PC owner would. If no executable path is specified it is **skipped**, and if it is specified incorrectly it **fails**. Ordinary unit tests do not need Rust. When specified, Gradle does not reuse previous results.
 
-PowerShell에서 차례로 실행한다. `test-hooks` 없이 빌드한 뒤 바로 복사해 **복사본**을 쓴다. `cargo test`는 `target\debug\agettalk-bridge.exe`를 `test-hooks`가 켜진 빌드로 바꿀 수 있고, 실행 중인 파일은 다른 빌드를 막는다.
+Run these in order in PowerShell. Build without `test-hooks`, then immediately copy it and use the **copy**. `cargo test` can replace `target\debug\agettalk-bridge.exe` with a build that has `test-hooks` enabled, and a running file blocks other builds.
 
 ```powershell
 cd D:\Project\prj_agettalk
 $env:CARGO_BUILD_JOBS = "3"
-$env:TEMP = $env:TMP = "D:\Project\prj_agettalk\.work\tmp"   # 작업 파일은 C에 만들지 않는다
+$env:TEMP = $env:TMP = "D:\Project\prj_agettalk\.work\tmp"   # Do not create work files on C
 New-Item -ItemType Directory -Force $env:TEMP | Out-Null
 cargo build -p bridge-daemon --locked
 $dir = Join-Path $env:TEMP "agettalk-bridge-copy-$(New-Guid)"
@@ -127,47 +127,47 @@ cd apps\mobile\android
 .\gradlew.bat --no-daemon :app:testDebugUnitTest --tests "*BridgeInteropTest" -x :app:compileFlutterBuildDebug "-Pagettalk.bridgeExe=$exe"
 ```
 
-- `-x :app:compileFlutterBuildDebug`는 이 테스트에 필요 없는 Flutter 빌드를 건너뛴다. Flutter를 한 번도 빌드하지 않은 환경에서는 확인하지 않았다.
-- `BUILD SUCCESSFUL`만으로는 실행했다는 증거가 되지 않는다. `apps\mobile\build\app\test-results\testDebugUnitTest\TEST-io.initl.agettalk.security.BridgeInteropTest.xml`에서 `tests="12" skipped="0" failures="0" errors="0"`인지 확인하고, 실행 파일의 해시를 함께 기록한다. 결과는 그 실행 파일에만 해당한다.
-  - 마지막으로 확인한 파일: `test-hooks` 없이 빌드한 `agettalk-bridge.exe`, SHA-256 `830fb1bc0d553d4d7730ac681bef3140d84940d7e0b2d2d7931dba6dc58a8ff2`. 이 해시로 3번 연속 실행해 매번 `tests="12" skipped="0" failures="0" errors="0"`였고, 해시는 실행 전후로 같았다. **이 결과는 이 해시의 파일에만 해당한다.** Bridge를 다시 빌드하면 다시 실행하고 해시를 새로 기록한다.
-  - 일반 JVM 테스트(설정 없음)에서는 이 클래스의 12개가 모두 건너뛰어지고 나머지는 통과한다.
-- 테스트마다 새 임시 데이터 폴더를 쓰고, 포트는 OS가 고른다(포트 0). 재시작 테스트만 처음 받은 서비스 포트를 다시 쓴다. 실제 `%LOCALAPPDATA%\AGETTALK`는 쓰지 않는다. 모든 대기에 시간 제한이 있으며, 끝나면 직접 시작한 프로세스만 종료하고 폴더를 지운다.
-- Bridge 출력에는 토큰이 있으므로 인쇄하지 않고, 실패 메시지에서는 가린다.
+- `-x :app:compileFlutterBuildDebug` skips the Flutter build, which this test does not need. It was not confirmed in an environment where Flutter has never been built.
+- `BUILD SUCCESSFUL` alone is not evidence that the tests ran. Check in `apps\mobile\build\app\test-results\testDebugUnitTest\TEST-io.initl.agettalk.security.BridgeInteropTest.xml` that `tests="12" skipped="0" failures="0" errors="0"`, and record the executable's hash as well. The result applies only to that executable.
+  - Last file checked: `agettalk-bridge.exe` built without `test-hooks`, SHA-256 `830fb1bc0d553d4d7730ac681bef3140d84940d7e0b2d2d7931dba6dc58a8ff2`. It was run three times in a row with this hash, each time with `tests="12" skipped="0" failures="0" errors="0"`, and the hash was the same before and after the runs. **This result applies only to the file with this hash.** If the Bridge is rebuilt, run again and record the new hash.
+  - In a plain JVM test (no configuration), all 12 tests in this class are skipped and the rest pass.
+- Each test uses a new temporary data folder, and the port is chosen by the OS (port 0). Only the restart test reuses the service port it received first. The real `%LOCALAPPDATA%\AGETTALK` is not used. All waits have time limits, and at the end only processes it started itself are terminated and the folder is deleted.
+- Bridge output contains tokens, so it is not printed, and in failure messages it is masked.
 
-확인하는 것:
+Items checked:
 
-| 상황 | 결과 |
+| Situation | Result |
 |---|---|
-| 전체 페어링 | SPKI 확인용 연결 6번이 자리를 차지하거나 실패로 세어지지 않는다. Rust가 CSR을 받아들인다. reveal 전에는 PC에 코드가 없고, 그 뒤 양쪽 코드가 같다. 승인 후 `CredentialManager`가 인증서를 검사하고 저장한다. 승인 결과는 첫 응답 뒤에 정확히 2번 더(같은 기기 ID와 인증서 바이트) 받을 수 있고, 그 뒤에는 `410 pairing.closed`이거나 연결이 닫힌다. mTLS WSS로 `hello`와 `room.list.result`를 받는다 |
-| 승인 응답 후 | CSR과 reveal은 `410 pairing.closed`. 잘못된 token의 status는 `401 pairing.unauthorized`이고, 6번을 보내도 실패로 세지 않으며 남은 2번의 반복과 기기를 없애지 않는다. 그 뒤 두 번의 반복으로 받은 인증서를 저장하고 mTLS WSS로 연결한다 |
-| 틀린 pin | 모든 페어링 요청이 `pin.mismatch`로 실패한다. 유효한 CSR과 reveal도 Bridge에 반영되지 않고, 같은 토큰을 그 뒤에 쓸 수 있다 |
-| reveal 전 승인 | Bridge가 거부하고, 같은 세션에서 페어링을 마칠 수 있다 |
-| commitment와 다른 reveal | `401 pairing.commitment_mismatch`. 세션이 닫히고 승인할 수 없다 |
-| 토큰 재사용 | `401 pairing.already_used`. 첫 페어링은 계속된다. 다음 페어링에서는 `401 pairing.unauthorized` |
-| 거절 (reveal 전과 후) | 폰이 `rejected`를 받고 인증서는 없다 |
-| 폐기 | 즉시 나오는 줄(`Saving...`)이 아니라 저장됐다는 줄(`<id>: saved`)까지 기다린다. 열린 WSS가 `4401`로 닫히고 다시 연결할 수 없다. 다른 기기는 계속 연결된다 |
-| 긴급 차단 | `LOCKED NOW ... Saving...`이 아니라 `emergency lock #N: saved`와 `status`의 `saved`까지 기다린다. WSS가 `4408`로 닫힌다. 콘솔에서 해제할 때까지 새 연결과 페어링을 거부한다. `unlock`은 콘솔이 마지막으로 보여 준 차단 번호에 적용된다 |
-| 저장된 긴급 차단 + 재시작 | 저장됐다는 줄을 본 뒤 종료하고 같은 폴더로 다시 시작하면 `kept from before the restart`가 나오고, `status`는 `saved`로 보이며, 연결과 페어링은 `unlock`까지 거부된다. 해제하면 다시 연결된다. 차단 번호는 재시작 뒤 새로 시작하므로(이번에는 `#0`) 테스트는 그때 콘솔이 보여 준 번호를 쓴다 |
-| 승인됐지만 가져가지 않은 기기 + `cancel` | 세션을 취소하면 `withdrawing unused device <id>`와 저장됐다는 줄이 나오고, `devices`에서 그 기기가 `revoked=true`이며, 폰은 인증서를 받지 못한다(`410 pairing.closed` 또는 연결 닫힘) |
-| 같은 데이터 폴더로 재시작 | bridgeId와 pin이 같다. 저장된 인증서로 연결되고, 폐기된 기기는 계속 거부된다 |
+| Full pairing | The 6 connections used to check the SPKI do not occupy a slot or count as failures. Rust accepts the CSR. Before reveal there is no code on the PC; after that, both sides' codes match. After approval, `CredentialManager` verifies the certificate and saves it. The approval result can be received exactly 2 more times after the first response (same device ID and certificate bytes); after that it is `410 pairing.closed` or the connection is closed. `hello` and `room.list.result` are received over mTLS WSS |
+| After approval response | CSR and reveal return `410 pairing.closed`. Status with a wrong token returns `401 pairing.unauthorized`; sending it 6 times is not counted as failure, and it does not remove the remaining 2 repetitions or the device. After that, the certificate received through 2 more repetitions is saved and connected over mTLS WSS |
+| Wrong pin | All pairing requests fail with `pin.mismatch`. Even a valid CSR and reveal are not reflected in the Bridge, and the same token can still be used afterward |
+| Approval before reveal | The Bridge refuses, and pairing can still be completed in the same session |
+| Reveal that differs from the commitment | `401 pairing.commitment_mismatch`. The session is closed and cannot be approved |
+| Token reuse | `401 pairing.already_used`. The first pairing continues. In the next pairing, `401 pairing.unauthorized` |
+| Rejection (before and after reveal) | The phone receives `rejected` and there is no certificate |
+| Revocation | Wait until the line saying it was saved (`<id>: saved`), not the immediate line (`Saving...`). The open WSS is closed with `4401` and cannot reconnect. Other devices stay connected |
+| Emergency block | Wait until `emergency lock #N: saved` and `saved` in `status`, not `LOCKED NOW ... Saving...`. WSS is closed with `4408`. New connections and pairing are refused until unlocked from the console. `unlock` applies to the block number the console last displayed |
+| Saved emergency block + restart | After seeing the saved line, terminate and restart with the same folder; `kept from before the restart` appears, `status` shows `saved`, and connections and pairing are refused until `unlock`. After unlocking, connections resume. Block numbers start over after a restart (this time `#0`), so the test uses the number the console showed at that time |
+| Approved but not picked up device + `cancel` | Cancelling the session shows `withdrawing unused device <id>` and the saved line; in `devices`, that device has `revoked=true`, and the phone does not receive a certificate (`410 pairing.closed` or connection closed) |
+| Restart with the same data folder | bridgeId and pin are the same. Connects with the saved certificate, and the revoked device is still refused |
 
-연결이 거부될 때 클라이언트는 시점에 따라 `tls.failure`나 `net.failure`를 받는다. 그래서 폐기와 긴급 차단이 원인인지는 Bridge 로그로도 확인한다.
+When a connection is refused, the client receives `tls.failure` or `net.failure` depending on timing. So whether revocation or emergency blocking is the cause is also checked in the Bridge log.
 
-**확인하지 않는 것:**
+**What is not verified:**
 
-- **Android의 Conscrypt와 Keystore.** JDK TLS(SunJSSE)와 소프트웨어 키를 쓴다. 테스트 키는 하드웨어 키라고 보고해야 하므로(`CredentialManager`가 다른 키를 거부한다) 하드웨어 보호의 증거가 아니다. 디렉터리 fsync도 하지 않는다.
-- **Dart 코드와 플랫폼 채널.** 앱에서는 Dart가 QR과 JSON을 처리하고, 순서를 강제하고, 코드를 계산하고, 입력한 코드와 승인을 모두 확인한 뒤에만 저장한다. 테스트에서는 작은 Kotlin 코드가 이 순서와 계산을 대신한다. 계산은 항상 실행되는 `PairingHashTest`가 PROTOCOL §9 벡터로 확인하지만, 이것으로 Dart 흐름이 검증되지는 않는다.
-- 휴대폰, 실제 네트워크(loopback만 사용), 만료(120초와 30초), 실패 5회 잠금.
-- 위 결과는 위에 적은 해시의 파일에만 해당한다. Dart, Android의 Conscrypt와 Keystore, 실제 휴대폰은 이 테스트로 확인되지 않는다.
+- **Conscrypt and Keystore on Android.** JDK TLS (SunJSSE) and software keys are used. Test keys must be reported as hardware keys (`CredentialManager` rejects other keys), so this is not evidence of hardware protection. Directory fsync is not performed either.
+- **Dart code and the platform channel.** In the app, Dart handles the QR and JSON, enforces the order, computes the code, and saves only after confirming both the entered code and the approval. In the test, a small Kotlin code takes over this order and the computation. The computation is checked by `PairingHashTest`, which always runs, against the PROTOCOL §9 vectors, but this does not verify the Dart flow.
+- Phone, real network (loopback only), expiry (120 seconds and 30 seconds), and lockout after 5 failures.
+- The results above apply only to the file with the hash listed above. Dart, Conscrypt and Keystore on Android, and real phones are not verified by this test.
 
-## 실기기에서 테스트하는 방법
+## How to test on a real device
 
-Android 10 이상의 **실제 휴대폰**이 필요하다. 에뮬레이터 결과는 하드웨어 보호의 증거가 아니다. 키가 소프트웨어 수준이면 테스트는 일부러 실패한다.
+A **real phone** running Android 10 or later is required. Emulator results are not evidence of hardware protection. If the key is at software level, the test deliberately fails.
 
-> `gradlew connectedAndroidTest`는 쓰지 않는다. 끝나면 앱을 제거하므로 휴대폰의 실제 페어링 키도 지워진다. 아래 방법은 앱 데이터를 유지한다. 서명이 달라 설치가 실패해도(`INSTALL_FAILED_UPDATE_INCOMPATIBLE`) 실제 페어링이 있는 앱은 제거하지 않는다.
+> Do not use `gradlew connectedAndroidTest`. It removes the app when finished, which also deletes the phone's actual pairing keys. The method below keeps the app data. Even if installation fails due to a signature mismatch (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`), do not remove an app that has real pairings.
 
-1. 휴대폰의 개발자 옵션에서 USB 디버깅을 켜고 PC에 연결한 뒤, 휴대폰에서 이 PC를 허용한다.
-2. PowerShell에서 APK를 빌드한다. 두 명령은 차례로 실행한다.
+1. Turn on USB debugging in the phone's developer options, connect it to the PC, and allow this PC on the phone.
+2. Build the APK in PowerShell. Run the two commands in order.
 
    ```powershell
    cd D:\Project\prj_agettalk\apps\mobile
@@ -176,7 +176,7 @@ Android 10 이상의 **실제 휴대폰**이 필요하다. 에뮬레이터 결�
    .\gradlew.bat --no-daemon :app:assembleDebugAndroidTest
    ```
 
-3. 연결된 휴대폰이 한 대뿐이고 상태가 `device`인지 확인한 뒤 설치한다.
+3. Confirm that only one phone is connected and its state is `device`, then install.
 
    ```powershell
    cd D:\Project\prj_agettalk\apps\mobile\build\app\outputs
@@ -186,7 +186,7 @@ Android 10 이상의 **실제 휴대폰**이 필요하다. 에뮬레이터 결�
    & $adb install -r -t apk\androidTest\debug\app-debug-androidTest.apk
    ```
 
-4. 테스트를 실행하고 보안 수준을 확인한다.
+4. Run the test and check the security level.
 
    ```powershell
    & $adb logcat -c
@@ -194,24 +194,24 @@ Android 10 이상의 **실제 휴대폰**이 필요하다. 에뮬레이터 결�
    & $adb logcat -d -s AgettalkHwTest:I
    ```
 
-   성공하면 `OK (6 tests)`가 나온다. 로그의 `securityLevel`은 `strongbox`, `trusted_environment`, `unknown_secure` 중 하나여야 한다. `am instrument`는 테스트가 실패해도 종료 코드가 0일 수 있으므로 출력으로 판단한다.
+   If successful, `OK (6 tests)` appears. The `securityLevel` in the log must be one of `strongbox`, `trusted_environment`, or `unknown_secure`. `am instrument` may return exit code 0 even when a test fails, so judge from the output.
 
-5. 테스트 APK만 제거한다. `io.initl.agettalk`는 제거하지 않는다.
+5. Remove only the test APK. Do not remove `io.initl.agettalk`.
 
    ```powershell
    & $adb uninstall io.initl.agettalk.test
    ```
 
-   위 빌드 명령은 Gradle 데몬을 남기지 않으므로 `gradlew --stop`은 필요 없다. **주의:** `gradlew --stop`은 같은 Gradle 버전을 쓰는 **다른 프로젝트의 데몬도 멈추며** 실행 중인 빌드를 중단시킬 수 있다. 꼭 필요하다면 다른 빌드가 없는지 먼저 확인한다.
+   The build commands above do not leave a Gradle daemon behind, so `gradlew --stop` is not needed. **Caution:** `gradlew --stop` also stops **daemons of other projects that use the same Gradle version**, and may interrupt a running build. If it is really necessary, first check that no other build is running.
 
-6. 기종, Android 버전, 보안 패치 수준(`& $adb shell getprop ro.build.version.security_patch`), `securityLevel`, 전체 출력을 `docs/security/SECURITY_TEST_RESULTS.md`에 기록한다. 실행한 기종만 검증된 것으로 적는다. StrongBox가 있는 기종과 없는 기종에서 각각 실행하는 것이 좋다.
+6. Record the device model, Android version, security patch level (`& $adb shell getprop ro.build.version.security_patch`), `securityLevel`, and the full output in `docs/security/SECURITY_TEST_RESULTS.md`. Only the models actually run are recorded as verified. It is good to run on both a model with StrongBox and one without.
 
-이 테스트는 휴대폰 안의 테스트 서버에 연결한다. **휴대폰과** 실제 Rust Bridge 사이의 페어링, 승인, WSS 연결, 폐기(`4401`)는 따로 검증해야 한다. 위의 JVM 연동 테스트로 대신할 수 없다.
+This test connects to a test server inside the phone. Pairing, approval, WSS connection, and revocation (`4401`) between **the phone** and the actual Rust Bridge must be verified separately. The JVM integration test above cannot replace them.
 
-## 남은 일
+## Remaining work
 
-- PROTOCOL §5 중요 작업 서명: Dart는 바이트가 아니라 구조화된 필드만 넘기고, 네이티브가 `agettalk-ctl-v1` 도메인과 모든 필드를 검증해 서명할 입력을 직접 만드는 전용 기능이 필요하다. 임의의 바이트나 해시를 받으면 안 된다. 또 §5의 `sign_p256(SHA-256(...))`에서 해시를 한 번 하는지 두 번 하는지와 필드에 길이를 붙이는지를 먼저 정해야 한다.
-- 위 실기기 테스트와, Dart를 포함한 앱 전체를 휴대폰에서 실제 Bridge와 연동하는 테스트
-- iOS: Secure Enclave `SecKey` + `SecIdentity` → `URLSessionWebSocketTask` + `URLAuthenticationChallenge` client cert, 서버 trust는 SPKI pin으로 직접 검증
-- 인증서 갱신(만료 14일 전), key attestation, 키 사용 시 사용자 인증 정책, 채팅 연결
-- QR 카메라 스캔: 구현함(2026-12-03). Android는 빌드와 JVM 시험(`QrDecoderTest`)만 했고 **실기기 미검증**, iOS는 **미검증 (Mac 빌드 필요)**. 휴대폰에서 권한 거부·뒤로·백그라운드·화면 녹화 중 동작을 확인해야 한다
+- Signing of important PROTOCOL §5 operations: a dedicated feature is needed in which Dart passes only structured fields rather than bytes, and the native side verifies the `agettalk-ctl-v1` domain and all fields and builds the signing input itself. Arbitrary bytes or hashes must not be accepted. Also, it must first be decided whether `sign_p256(SHA-256(...))` in §5 hashes once or twice, and whether fields are length-prefixed.
+- The real-device test above, and a test that integrates the whole app including Dart with the actual Bridge from a phone
+- iOS: Secure Enclave `SecKey` + `SecIdentity` → `URLSessionWebSocketTask` + `URLAuthenticationChallenge` client cert, server trust verified directly with the SPKI pin
+- Certificate renewal (14 days before expiry), key attestation, user-authentication policy for key use, chat connection
+- QR camera scanning: implemented (2026-12-03). Android has only been built and tested with JVM tests (`QrDecoderTest`) and **not verified on real devices**; iOS is **not verified (requires a Mac build)**. On the phone, behavior must be checked when permission is denied, on back, in the background, and during screen recording.

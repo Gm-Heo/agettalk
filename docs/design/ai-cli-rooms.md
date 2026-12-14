@@ -1,321 +1,321 @@
-# AI CLI 채팅방 설계
+# AI CLI chat room design
 
-2026-12-07 · 설계안(구현 전) · architect 검토. 설계 시점에는 코드를 읽기만 했고 빌드·시험은 하지 않았다. 기준: `AGETTALK_CLAUDE_CODE_REQUEST.md`(이하 CC) E(72-79), F(81-92), G(94-105), §11(601-655), §12(659-712), §13(716-771), §14(775-853). 현황표 `docs/design/gap-audit-2026-12-04.md` E·F·G·H. **SSH·DB 방 설계(`ssh-db-rooms-and-mobile.md`)의 구조(PC 전용 프로필, profile digest, 방 ACL, approve-v1 challenge, 감사 선기록, `unknown` 결과, 자동 재실행 금지)를 그대로 재사용한다.**
+2026-12-07 · design proposal (before implementation) · architect review. At design time, the code was only read; no build or test was run. Basis: `AGETTALK_CLAUDE_CODE_REQUEST.md` (hereinafter CC) E(72-79), F(81-92), G(94-105), §11(601-655), §12(659-712), §13(716-771), §14(775-853). Status table: `docs/design/gap-audit-2026-12-04.md` E·F·G·H. **The structure of the SSH·DB room design (`ssh-db-rooms-and-mobile.md`) (PC-only profile, profile digest, room ACL, approve-v1 challenge, pre-recorded audit, `unknown` result, no automatic re-execution) is reused as is.**
 
-소유자 결정(2026-12-07): "설계 끝나면 바로 구현 진행해". 아래 AI-D1~D15는 **모두 권장안으로 진행**한다. 소유자가 바꾸고 싶으면 알려 주면 된다. 권장안으로 정한 것은 완료 보고에 적는다.
+Owner decision (2026-12-07): "Once the design is finished, go straight into implementation" ("설계 끝나면 바로 구현 진행해"). AI-D1 to AI-D15 below **all proceed with the recommended option**. If the owner wants to change any, they can say so. Items decided with the recommended option are recorded in the completion report.
 
-**AI 단체방(`ai_group`)과 에이전트 lane(2026-12-08):** 한 방에서 여러 AI CLI와 대화하는 확장은 [ai-talk-group.md](ai-talk-group.md)에서 설계한다. lane은 이 문서의 AI 방(actor·큐·lease·승인·assembler·감지기)을 그대로 재사용하며 DB·SSH 방은 건드리지 않는다. 프로토콜은 `PROTOCOL.md` §12, 위협은 T66~T73, 시험은 SEC-TALK-01~14.
+**AI group room (`ai_group`) and agent lane (2026-12-08):** Extending to talk with several AI CLIs in one room is designed in [ai-talk-group.md](ai-talk-group.md). The lane reuses the AI room (actor, queue, lease, approval, assembler, detector) in this document as is, and does not touch DB or SSH rooms. The protocol is `PROTOCOL.md` §12, the threats are T66~T73, and the tests are SEC-TALK-01~14.
 
-**현황(2026-12-09):** AI Talk 단체방은 구현되어 있다(자동 시험은 가짜 환경만, 실제 CLI·휴대폰 검증은 하지 않음). 예약 handle(`all`·`owner`·`schedule`·`system`·`bridge`)은 에이전트 이름으로 쓸 수 없다. root 폴더는 PC 관리 명령으로만 정하고, CLI 설정 폴더(`ai_cli_config`)는 root로 거부한다. MCP 서버·위임·스케줄러·상시 승인·CLI 설정 자동 쓰기는 구현되어 있고, 2026-12-10 소유자 결정(실제 CLI로 시험하기 위해)으로 `bridge-rooms/src/features.rs`의 빌드 게이트 11개를 모두 켰다([ai-talk-orchestration.md](ai-talk-orchestration.md)). 각 기능은 여전히 소유자 스위치(기본 꺼짐, PC 앱에서 "기능 켜기"를 입력해 켬)와 의존 기능이 모두 켜져야 동작하고, 휴대폰은 `delegation.approve`·`schedule.approve`·`agent.confirm`에 서명한다. SEC-OPEN-01~05(`docs/security/SECURITY_REQUIREMENTS.md`)는 여전히 결정이 필요하다.
+**Status (2026-12-09):** The AI Talk group room is implemented (automated tests use a fake environment only; real CLI and phone verification was not done). The reserved handles (`all`, `owner`, `schedule`, `system`, `bridge`) cannot be used as agent names. The root folder is set only by the PC management command, and the CLI settings folder (`ai_cli_config`) is rejected as a root. The MCP server, delegation, scheduler, always-allow approval, and automatic writing of CLI settings are implemented. By the owner's decision on 2026-12-10 (to test with real CLIs), all 11 build gates in `bridge-rooms/src/features.rs` were turned on ([ai-talk-orchestration.md](ai-talk-orchestration.md)). Each feature still requires both the owner switch (off by default, turned on by entering "enable feature" ("기능 켜기") in the PC app) and its dependency features to be on in order to work. The phone signs `delegation.approve`, `schedule.approve`, and `agent.confirm`. SEC-OPEN-01~05 (`docs/security/SECURITY_REQUIREMENTS.md`) still need decisions.
 
 
-## 0. 결정 요약
+## 0. Decision summary
 
-| # | 결정 | 채택(권장) |
+| # | Decision | Adopted (recommended) |
 |---|---|---|
-| AI-D1 | 실행 프로필 등록 위치 | PC 전용(관리 GUI·CLI). 휴대폰은 `profileId`만 고름 |
-| AI-D2 | 바이너리 교체(자동 업데이트) 시 | 항상 PC 재승인. 코드 서명자 고정 자동 재승인은 이번 범위 밖(후속 선택) |
-| AI-D3 | 인터프리터형 CLI(`node x.js`, npm `.cmd` shim) | `.cmd/.bat/.ps1`·확장자 없는 경로 거부. 인터프리터 프로필은 진입 파일 해시 포함 + "부분 확인" 표시 |
-| AI-D4 | CLI 승인 응답 서명 | 허용 선택지만 approve-v1 서명(`ai.approve`), 거절은 optionId만 |
-| AI-D5 | 대화 기록 저장소 | 별도 `history.db`(SQLCipher, 키는 store 키에서 파생) |
-| AI-D6 | 사용자 입력 저장 | 기본 저장, 방별 "기록 안 함", 비밀 입력은 내용 미저장 |
-| AI-D7 | 보존 한도 | 방당 20,000 이벤트/32 MiB, 전체 512 MiB, 기간은 H4 뒤 |
-| AI-D8 | 제어 lease | 보내기 시 자동 획득, 다른 기기 보유 중이면 "제어 가져오기" 확인 |
-| AI-D9 | Detected 감지기 | v1은 키 버튼 + 고정 패턴 3종만 |
-| AI-D10 | 권한 등급 표시 | "작업 폴더 지정(격리 아님, 사용자 계정 권한)" 하나로 통합(ADR-0003 문구 갱신) |
-| AI-D11 | PTY 크기 | lease 보유 기기가 정함, 기본 100×40, 범위 40..200 × 10..60 |
-| AI-D12 | Claude 어댑터(stream-json, permission-prompt-tool) | Universal 뒤 별도 PoC 슬라이스(이번 범위 밖) |
-| AI-D13 | 작업 폴더 | 프로필의 PC 등록 폴더 목록(≤16) 중 휴대폰이 선택. 2026-12-10: 목록은 선택(0개 가능), 단체방은 쓰지 않음(§3 `cwdChoices`) |
-| AI-D14 | 모바일 기록 캐시 | 메모리만(앱 잠금·종료 시 비움), 재시작 시 replay |
-| AI-D15 | Markdown 렌더러 | 자체 subset(새 pub 패키지 없음) |
+| AI-D1 | Where execution profiles are registered | PC only (management GUI and CLI). The phone selects only `profileId` |
+| AI-D2 | When the binary is replaced (automatic update) | Always re-approved on the PC. Automatic re-approval tied to the code signer is outside this scope (a later option) |
+| AI-D3 | Interpreter-type CLIs (`node x.js`, npm `.cmd` shim) | Reject `.cmd/.bat/.ps1` and paths without an extension. For interpreter profiles, include the hash of the entry file and show "partial verification" ("부분 확인") |
+| AI-D4 | CLI approval response signature | Only the allowed choices are signed with approve-v1 (`ai.approve`); rejection carries only the optionId |
+| AI-D5 | Conversation history storage | Separate `history.db` (SQLCipher, key derived from the store key) |
+| AI-D6 | Storage of user input | Stored by default; per-room "do not record" ("기록 안 함"); secret input is not stored |
+| AI-D7 | Retention limit | 20,000 events / 32 MiB per room, 512 MiB total; duration after H4 |
+| AI-D8 | Control lease | Acquired automatically on send; if another device holds it, a confirmation "take control" ("제어 가져오기") |
+| AI-D9 | Detected detector | v1 has only a key button and 3 fixed patterns |
+| AI-D10 | Permission level display | Unified into one label, "set work folder (not isolation, user account permissions)" ("작업 폴더 지정(격리 아님, 사용자 계정 권한)") (ADR-0003 wording updated) |
+| AI-D11 | PTY size | Set by the device holding the lease; default 100×40, range 40..200 × 10..60 |
+| AI-D12 | Claude adapter (stream-json, permission-prompt-tool) | A separate PoC slice after Universal (outside this scope) |
+| AI-D13 | Work folder | The phone selects from the PC-registered folder list of the profile (≤16). 2026-12-10: the list is optional (0 allowed), and group rooms do not use it (§3 `cwdChoices`) |
+| AI-D14 | Mobile history cache | Memory only (cleared when the app is locked or closed); replayed on restart |
+| AI-D15 | Markdown renderer | Own subset (no new public package) |
 
-## 1. 현황 검증 (2026-12-07 소스)
+## 1. Verification of the current state (2026-12-07 source)
 
-| 주장 | 결과 | 근거 |
+| Claim | Result | Basis |
 |---|---|---|
-| AI 프로필은 NotImplemented | 맞음 | `crates/bridge-rooms/src/profile.rs:287` |
-| `message.send`·Lease는 not_implemented | 맞음 | `crates/bridge-daemon/src/service.rs:594-604`(`MessageSend`, `LeaseAcquire/Release`, `InteractionInput`, `Control*`) |
-| `approval.response`는 소비만 하고 전달 안 함 | 맞음 | `service.rs:574-593` `delivered:false`. 엔진 `crates/bridge-security/src/approval.rs`(상태 `Delivered`·`DeliveryUnknown`·`Stale` 정의됨, 메모리 전용) |
-| 라우터 AI 거부 | 맞음 | `crates/bridge-rooms/src/route.rs:166-168`, `:189` |
-| bridge-pty를 데몬이 안 부름 | 맞음 | 데몬 의존성 없음 |
-| bridge-pty 기능 | 맞음 | `session.rs`: 절대경로 강제, argv 분리, 전용 읽기 스레드 + bounded channel, 종료 시 입력 잠금, ConPTY 시작 DSR 1회만 응답, Unix `session/unix.rs`. `converter.rs`: vt100 0.18.1, OSC52/OSC8/제목 차단, 한글 분할, CR·erase, alternate screen 추적, bidi 제거 |
-| 관리 ProfileKind는 Ssh·Db | 맞음 | `crates/bridge-admin/src/proto.rs:2651` |
-| 모바일 AI 화면 없음 | 맞음 + **정정** | `RoomKind` enum 자체에 `ai` 값이 없다(`apps/mobile/lib/protocol/rooms.dart:108-110`) |
-| sequence 증가 0건 | 맞음 | `crates/bridge-daemon/src/state.rs:81-82,106` |
-| 메시지 테이블 없음 | 맞음 | `crates/bridge-storage/src/db.rs` SCHEMA = V1..V4 |
-| 데몬 관리자·root 실행 거부 | 이미 있음 | Windows `process_token.rs`, Unix `bridge-os/src/ids.rs`. 자식은 이 권한을 물려받는다 |
-| gap-audit A(macOS·Linux 시작 안 함) | **낡음** | unix-bridge 병합(a9cd313) 뒤 |
+| AI profile is NotImplemented | Correct | `crates/bridge-rooms/src/profile.rs:287` |
+| `message.send` and Lease are not_implemented | Correct | `crates/bridge-daemon/src/service.rs:594-604` (`MessageSend`, `LeaseAcquire/Release`, `InteractionInput`, `Control*`) |
+| `approval.response` only consumes and does not deliver | Correct | `service.rs:574-593` `delivered:false`. Engine `crates/bridge-security/src/approval.rs` (states `Delivered`·`DeliveryUnknown`·`Stale` defined, in-memory only) |
+| Router refuses AI | Correct | `crates/bridge-rooms/src/route.rs:166-168`, `:189` |
+| Daemon does not call bridge-pty | Correct | No daemon dependency |
+| bridge-pty features | Correct | `session.rs`: absolute path enforced, argv separated, dedicated read thread + bounded channel, input locked at exit, ConPTY answers the startup DSR only once, Unix `session/unix.rs`. `converter.rs`: vt100 0.18.1, OSC52/OSC8/title blocked, Korean split handling, CR·erase, alternate screen tracking, bidi removal |
+| Admin ProfileKind is Ssh·Db | Correct | `crates/bridge-admin/src/proto.rs:2651` |
+| No mobile AI screen | Correct + **correction** | The `RoomKind` enum itself has no `ai` value (`apps/mobile/lib/protocol/rooms.dart:108-110`) |
+| Sequence increments: 0 | Correct | `crates/bridge-daemon/src/state.rs:81-82,106` |
+| No message table | Correct | `crates/bridge-storage/src/db.rs` SCHEMA = V1..V4 |
+| Daemon refuses admin and root execution | Already present | Windows `process_token.rs`, Unix `bridge-os/src/ids.rs`. Children inherit this privilege |
+| gap-audit A (macOS·Linux do not start) | **Outdated** | After unix-bridge merge (a9cd313) |
 
-**새로 발견한 위험 (portable-pty 0.9.0 `cmdbuilder.rs`)**
+**Newly found risks (portable-pty 0.9.0 `cmdbuilder.rs`)**
 
-| # | 내용 | 대응(§3.5) |
+| # | Content | Countermeasure (§3.5) |
 |---|---|---|
-| N1 | cwd가 디렉터리가 아니면 **조용히 HOME/USERPROFILE로 실행** | 실행 전 확인 + Linux·macOS 실행 후 cwd 확인. 폴더 핸들을 열어 둔 채 실행 |
-| N2 | Windows `search_path`: 경로가 없으면 **PATHEXT로 확장자를 바꿔** 찾음 → `claude.exe`가 지워지면 `claude.cmd`·`.bat`이 실행될 수 있음 | 해시~실행 동안 파일 핸들을 삭제·이름 변경 금지 공유로 유지. 실행 후 이미지 경로·파일 ID 대조. `.exe` 외 확장자 거부 |
-| N3 | `CommandBuilder::new`가 **Bridge 환경 전체**(Windows는 레지스트리 환경 변수까지)를 물려줌 | `env_clear()` 뒤 최소 기본값 + 프로필 선언분만 |
+| N1 | If cwd is not a directory, it **silently runs in HOME/USERPROFILE** | Check before execution, and check cwd after execution on Linux and macOS. Run while keeping a folder handle open |
+| N2 | Windows `search_path`: if the path does not exist, it **changes the extension via PATHEXT** to find it → if `claude.exe` is deleted, `claude.cmd` or `.bat` could run | Keep file handles open with sharing that forbids delete and rename, from hash until execution. After execution, compare the image path and file ID. Reject extensions other than `.exe` |
+| N3 | `CommandBuilder::new` passes on the **entire Bridge environment** (on Windows, including registry environment variables) | After `env_clear()`, minimal defaults plus only what the profile declares |
 
-## 2. 선택지와 권장
+## 2. Options and recommendations
 
-### 2.1 실행 프로필 등록 (AI-D1)
-- **채택: PC 전용 등록.** SSH·DB 결정("접속 대상은 PC에만")과 같다. 휴대폰 메시지에 경로·인자 필드가 없어 구조적으로 막힌다. 등록이 곧 "PC 최초 승인"이다.
-- 기각: 휴대폰 초안 → PC 승인. TLS 키만 가진 공격자가 악성 경로를 제안할 통로가 된다.
+### 2.1 Execution profile registration (AI-D1)
+- **Adopted: PC-only registration.** Same as the SSH·DB decision ("connection targets are on the PC only" ("접속 대상은 PC에만")). The phone message has no path or argument field, so it is structurally blocked. Registration is itself the "first PC approval".
+- Rejected: phone draft → PC approval. It would give an attacker holding only the TLS key a way to propose a malicious path.
 
-### 2.2 바이너리 교체 (AI-D2)
-- **채택: 해시·canonical 경로·링크 대상이 바뀌면 `needs_reapproval`.** PC에서 이전/새 해시·경로를 보고 승인한다. 요청서 E(74) 문면 그대로다. 업데이트마다 PC 작업이 필요하다.
-- 후속 선택: Windows Authenticode, macOS Team ID가 같으면 자동 재승인. Linux는 불가. 이번에는 만들지 않는다.
+### 2.2 Binary replacement (AI-D2)
+- **Adopted: when the hash, canonical path, or link target changes, `needs_reapproval`.** The PC shows the previous and new hash and path for approval. This is exactly the wording of CC E(74). Each update requires PC work.
+- Later option: if the Windows Authenticode, or macOS Team ID, is the same, re-approve automatically. Not possible on Linux. Not built this time.
 
-### 2.3 대화 기록 저장소 (AI-D5)
-- 기존 store schema에 메시지 테이블을 넣는 안은 **부적합**하다. 커밋마다 전체 행의 root를 다시 계산하고 anchor 파일과 HKCU 기록을 갱신하며 상태를 통째로 메모리에 올린다.
-- **채택: 별도 `history.db`.** 같은 데이터 폴더, SQLCipher, 키 = HKDF(store 봉인 키, `"agettalk-history-v1"`). 전용 worker 스레드, 그룹 커밋(≤ 50 ms). 권한·설정 데이터와 분리돼 되돌림 방어(anchor) 대상이 아니고 epoch·checkpoint로 감지한다(§5.3). 대화 기록은 권한 판단에 쓰지 않으므로 수용 가능하다.
+### 2.3 Conversation history storage (AI-D5)
+- Putting a message table into the existing store schema is **unsuitable**. Each commit recalculates the root of all rows, updates the anchor file and HKCU records, and loads the entire state into memory.
+- **Adopted: separate `history.db`.** Same data folder, SQLCipher, key = HKDF(store seal key, `"agettalk-history-v1"`). A dedicated worker thread and group commits (≤ 50 ms). It is separate from permission and settings data, so it is not a target of rollback defense (anchor) and is detected by epoch and checkpoint (§5.3). Because conversation history is not used for permission decisions, this is acceptable.
 
-### 2.4 CLI 승인 응답 서명 (AI-D4)
-- **채택: 허용 선택지는 approve-v1 서명(새 kind `ai.approve`), 거절·취소는 optionId만.** SSH·DB "중요 명령에만 생체"와 일관되고 거절은 안전한 방향이다.
+### 2.4 CLI approval response signature (AI-D4)
+- **Adopted: allowed choices are signed with approve-v1 (new kind `ai.approve`); rejection and cancellation carry only optionId.** This is consistent with the SSH·DB rule "biometrics only for important commands" ("중요 명령에만 생체"), and rejection is the safe direction.
 
-### 2.5 명령 경로
-- `room.create`는 기존 RoomFrame(`{profileId, name, strict?}`)을 쓰고 `profileId`를 두 레지스트리(연결 프로필, 실행 프로필)에서 찾는다. ID는 두 레지스트리를 합쳐 중복을 금지한다. AI 방에서 `strict`는 거부하고 `cwdIndex?`를 추가한다.
-- 이미 타입이 있는 `message.send`·`lease.*`·`approval.response`·`interaction.input`(`crates/bridge-protocol/src/messages.rs`)은 그대로 쓰고 `service.rs::dispatch`에서 AI 모듈로 보낸다.
-- AI 전용 새 RoomFrame 타입(§6.4): `room.start`, `room.stop`, `room.ready`, `message.key`, `room.resize`, `history.page`.
+### 2.5 Command path
+- `room.create` uses the existing RoomFrame (`{profileId, name, strict?}`) and finds `profileId` in two registries (connection profiles and execution profiles). IDs are checked against both registries together to forbid duplicates. In an AI room, `strict` is rejected and `cwdIndex?` is added.
+- The already-typed `message.send`·`lease.*`·`approval.response`·`interaction.input` (`crates/bridge-protocol/src/messages.rs`) are used as is, and sent from `service.rs::dispatch` to the AI module.
+- New AI-only RoomFrame types (§6.4): `room.start`, `room.stop`, `room.ready`, `message.key`, `room.resize`, `history.page`.
 
-## 3. 실행 프로필
+## 3. Execution profiles
 
-### 3.1 필드 (`bridge-rooms/src/exec_profile.rs` 신규, 순수 로직)
+### 3.1 Fields (new `bridge-rooms/src/exec_profile.rs`, pure logic)
 
-| 필드 | 규칙 |
+| Field | Rule |
 |---|---|
-| `profileId` | 랜덤, 연결 프로필과 공용 ID 공간 |
-| `name` | 이름 규칙(PROTOCOL §9) |
-| `class` | `cli` 또는 `shell`(고위험, §3.4) |
-| `requestedPath` / `canonicalPath` | 입력 경로와 canonical 경로(링크 해석 뒤) 둘 다 저장. 절대경로만. Windows는 `.exe`로 끝나야 함. `.cmd/.bat/.ps1/.vbs/.lnk`와 확장자 없는 경로는 거부(N2) |
-| `fileSha256`, `fileSize`, `fileId` | 승인 시점 값. `fileId` = Windows(볼륨 일련번호 + 128비트 파일 ID), Unix(dev, ino). 해시는 열린 핸들에서 계산 |
-| `entryFiles[]` | 인터프리터 프로필만(AI-D3). 각 절대경로와 SHA-256, 최대 8개 |
-| `args[]` | argv 원소 그대로. 최대 64개, 원소당 4 KiB, NUL 금지. 사용자 메시지는 절대 인자가 되지 않음 |
-| `resumeArgs?[]` | "이어서 시작" 때 쓰는 argv. PC가 함께 승인 |
-| `cwdChoices[]` | 0..16개(선택), canonical 절대 디렉터리. 1:1 방만 쓰며 휴대폰은 index만 보냄. 단체방(AI 채팅) lane은 쓰지 않고 AI 루트 폴더나 그 바로 아래 프로젝트 폴더에서 돈다(`cwdPolicy=root`). 2026-12-10 소유자 결정으로 PC 등록 화면에서 입력란을 없앴고 새 프로필은 빈 목록으로 등록된다. 예전에 저장된 폴더는 그대로 두며(항목마다 기존 규칙 적용, digest 인코딩 불변: 빈 목록은 개수 0만 들어감), 빈 목록 프로필로 1:1 방을 만들면 `exec.cwd`로 거부 |
-| `env.set[]` | 비밀이 아닌 `(이름, 값)`. 이름은 `[A-Za-z_][A-Za-z0-9_]*`, 값 ≤ 4 KiB |
-| `env.pass[]` | **참조**: Bridge 환경에서 이름만 지정해 값을 넘김(API 키 등). 값은 저장·digest하지 않음 |
-| `access` | AI-D10. 단일 값 `workdir`(표시: "작업 폴더 지정: 격리 아님, 사용자 계정 권한") |
-| `converter` | `universal`(v1 유일) |
-| `approval` | `signAllow: bool`(AI-D4), `detectors: off/basic`, `interactionTtlSec`(기본 300) |
-| `readiness` | `user_confirm`(기본) / `first_output` |
+| `profileId` | Random; shares an ID space with connection profiles |
+| `name` | Name rule (PROTOCOL §9) |
+| `class` | `cli` or `shell` (high risk, §3.4) |
+| `requestedPath` / `canonicalPath` | Store both the input path and the canonical path (after resolving links). Absolute paths only. On Windows it must end in `.exe`. `.cmd/.bat/.ps1/.vbs/.lnk` and paths without an extension are rejected (N2) |
+| `fileSha256`, `fileSize`, `fileId` | Values at approval time. `fileId` = Windows (volume serial number + 128-bit file ID), Unix (dev, ino). The hash is computed from an open handle |
+| `entryFiles[]` | Interpreter profiles only (AI-D3). Each absolute path and SHA-256, up to 8 |
+| `args[]` | Used exactly as argv elements. Up to 64, 4 KiB per element, no NUL. User messages never become arguments |
+| `resumeArgs?[]` | argv used for "start continuing" ("이어서 시작"). Approved together by the PC |
+| `cwdChoices[]` | 0..16 items (optional), canonical absolute directories. Used only for 1:1 rooms; the phone sends only the index. The group room (AI chat) lane does not use it and runs in the AI root folder or a project folder directly under it (`cwdPolicy=root`). By the owner's decision on 2026-12-10, the input field was removed from the PC registration screen, and new profiles are registered with an empty list. Previously saved folders are left as they are (the existing rule applies to each item, and the digest encoding is unchanged: an empty list only contributes a count of 0). If a 1:1 room is created with an empty-list profile, it is rejected with `exec.cwd` |
+| `env.set[]` | Non-secret `(name, value)` pairs. Names match `[A-Za-z_][A-Za-z0-9_]*`, values ≤ 4 KiB |
+| `env.pass[]` | **Reference**: only a name is specified, and the value is passed from the Bridge environment (API keys, etc.). The value is not stored or digested |
+| `access` | AI-D10. Single value `workdir` (display: "Set work folder: not isolation, user account permissions" ("작업 폴더 지정: 격리 아님, 사용자 계정 권한")) |
+| `converter` | `universal` (the only one in v1) |
+| `approval` | `signAllow: bool` (AI-D4), `detectors: off/basic`, `interactionTtlSec` (default 300) |
+| `readiness` | `user_confirm` (default) / `first_output` |
 | `ptyDefault` | rows, cols |
 | `state` | `approved` / `needs_reapproval{reasons}` / `disabled` |
 
-관리 명령 한 번의 요청은 합계 4 KiB를 넘을 수 없다(프레임 한도). 그래서 위 필드별 상한을 모두 채울 수는 없고, 합계가 먼저 걸린다. 확인 화면(`ExecProfileReview`)은 저장될 값(인자·이어서 인자·환경 값·환경 이름·승인 요약·준비 신호·PTY)을 모두 보여 준다.
+A single management command request cannot exceed 4 KiB in total (frame limit). So the per-field limits above cannot all be filled, and the total is hit first. The review screen (`ExecProfileReview`) shows all the values to be saved (arguments, resume arguments, environment values, environment names, approval summary, readiness signal, and PTY).
 
-기본 환경(N3): `env_clear()` 뒤 Windows는 `SystemRoot, SystemDrive, windir, ComSpec, PATHEXT, PATH, TEMP, TMP, USERPROFILE, HOMEDRIVE, HOMEPATH, APPDATA, LOCALAPPDATA, USERNAME, PROCESSOR_ARCHITECTURE, NUMBER_OF_PROCESSORS`, Unix는 `PATH, HOME, USER, LOGNAME, LANG, LC_ALL(있으면), TMPDIR, SHELL`만 넣는다. 공통으로 `TERM=xterm-256color`, `COLORTERM` 없음. 공통으로 고정값 `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1`도 넣는다(2026-12-11): Claude Code가 설정(`"tui": "fullscreen"`)과 무관하게 주 화면에 그리게 해서, 대체 화면이면 응답 블록이 하나도 만들어지지 않는(§6.1 screen 모드) 문제를 막는다. Bridge 정보를 담지 않는 고정값이고, 다른 프로그램은 무시하며, 프로필이 같은 이름을 선언하면 그 값이 이긴다. `AGETTALK_*` 같은 Bridge 내부 변수는 절대 넘기지 않는다.
+Default environment (N3): After `env_clear()`, Windows adds only `SystemRoot, SystemDrive, windir, ComSpec, PATHEXT, PATH, TEMP, TMP, USERPROFILE, HOMEDRIVE, HOMEPATH, APPDATA, LOCALAPPDATA, USERNAME, PROCESSOR_ARCHITECTURE, NUMBER_OF_PROCESSORS`, and Unix adds only `PATH, HOME, USER, LOGNAME, LANG, LC_ALL (if present), TMPDIR, SHELL`. Common to both: `TERM=xterm-256color`, with no `COLORTERM`. Also common to both, the fixed value `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1` is added (2026-12-11): it makes Claude Code draw on the main screen regardless of the setting (`"tui": "fullscreen"`), which prevents the problem where, on an alternate screen, no response blocks are created at all (§6.1 screen mode). It is a fixed value that contains no Bridge information, other programs ignore it, and if a profile declares the same name, its value wins. Bridge-internal variables such as `AGETTALK_*` are never passed.
 
-**CLI 자체 업데이트 끔 (SEC-PROC-11, 2026-12-11).** Bridge가 띄우는 모든 1:1 AI 방과 단체방 lane은 CLI의 자체 업데이트 확인을 끈 채 시작한다. Codex 단체방 lane이 시작 화면에 업데이트 메뉴(`› 1. Update now (runs \`powershell -ExecutionPolicy Bypass -c '…; irm https://chatgpt.com/codex/install.ps1 | iex'\`)`, 기본값 1번)를 띄웠고, 그 위에 쓴 채팅 메시지의 Enter가 기본값을 골라 원격 설치 스크립트가 실행되었다. 업데이트는 소유자가 PC에서 직접 한다.
-- **Codex** (`adapterKind: codex`): `-c check_for_update_on_startup=false`(codex.exe 0.175에 있는 키). Bridge 인자 순서는 그대로: 하위 명령(`resume <id>`)이 먼저, 그다음 이 인자, 그다음 MCP `-c` 인자, 그다음 프로필 인자(`rooms/ai/mod.rs` `with_bridge_args`·`no_update_args`).
-- **Claude Code**: 기본 환경에 고정값 `DISABLE_AUTOUPDATER=1`(`bridge_pty::env::NO_AUTOUPDATE`, 모든 자식). `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`은 다른 기능도 끄므로 쓰지 않는다.
-- **Gemini**: 넣지 않음. 자동 업데이트·알림을 끄는 설정 키를 이 PC에서 확인하지 못했고(CLI·소스 없음), 모르는 키는 CLI 시작 때 설정 오류가 될 수 있다(**장치 검증 필요**).
-- 소유자의 프로필이 같은 키(인자에 `check_for_update_on_startup`, 환경에 `DISABLE_AUTOUPDATER`)를 이미 정하면 그 값이 이기고 Bridge는 덧붙이지 않는다. `adapterKind`가 `generic`인 프로필은 Codex 인자를 받지 않는다(환경 값은 받음).
+**Turn off CLI self-update (SEC-PROC-11, 2026-12-11).** Every 1:1 AI room and group room lane that Bridge launches starts with the CLI's self-update check turned off. The Codex group room lane showed an update menu on its startup screen (`› 1. Update now (runs \`powershell -ExecutionPolicy Bypass -c '…; irm https://chatgpt.com/codex/install.ps1 | iex'\`)`, default is option 1), and pressing Enter on a chat message written over it selected the default, which ran a remote install script. Updates are performed by the owner directly on the PC.
+- **Codex** (`adapterKind: codex`): `-c check_for_update_on_startup=false` (key present in codex.exe 0.175). The Bridge argument order is unchanged: the subcommand (`resume <id>`) first, then this argument, then the MCP `-c` arguments, then the profile arguments (`rooms/ai/mod.rs` `with_bridge_args`·`no_update_args`).
+- **Claude Code**: The fixed value `DISABLE_AUTOUPDATER=1` in the default environment (`bridge_pty::env::NO_AUTOUPDATE`, for all child processes). `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is not used because it also turns off other features.
+- **Gemini**: Not added. The configuration key that turns off automatic updates and notifications could not be confirmed on this PC (no CLI or source), and an unknown key may become a configuration error when the CLI starts (**device verification required**).
+- If the owner's profile already sets the same key (`check_for_update_on_startup` in arguments, `DISABLE_AUTOUPDATER` in the environment), that value wins and Bridge does not add its own. Profiles whose `adapterKind` is `generic` do not receive the Codex arguments (they do receive the environment values).
 
 ### 3.2 digest
-`LP("agettalk-exec-profile-v1") ‖ LP(profileId) ‖ LP(class) ‖ LP(canonicalPath) ‖ LP(fileSha256) ‖ entryFiles(정렬, 경로+해시) ‖ args(개수+각 LP) ‖ resumeArgs ‖ cwdChoices ‖ env.set(정렬) ‖ env.pass 이름(정렬) ‖ access ‖ converter ‖ approval ‖ readiness`. `LP`는 PROTOCOL §2.1과 같다. 구현은 `profile.rs::profile_digest_with`와 같은 방식이다. 휴대폰은 digest를 불투명 바이트로 서명만 한다.
+`LP("agettalk-exec-profile-v1") ‖ LP(profileId) ‖ LP(class) ‖ LP(canonicalPath) ‖ LP(fileSha256) ‖ entryFiles (sorted, path + hash) ‖ args (count + each LP) ‖ resumeArgs ‖ cwdChoices ‖ env.set (sorted) ‖ env.pass names (sorted) ‖ access ‖ converter ‖ approval ‖ readiness`. `LP` is the same as PROTOCOL §2.1. The implementation uses the same method as `profile.rs::profile_digest_with`. The phone only signs the digest as opaque bytes.
 
-### 3.3 재승인 조건
-- 변화 목록은 `profile.rs::loosenings`처럼 하나의 규칙으로 계산한다. **좁히기만 하는 변화**(cwd 항목 삭제, `env.pass` 삭제, `signAllow` 켜기, 감지기 끄기, 비활성화)만 재승인 없이 적용한다. 그 밖의 모든 변화는 PC에서 항목별로 보여 주고 확인 단어를 입력받는다.
-- 실행 시점에 자동으로 `needs_reapproval`이 되는 경우: 해시 불일치, canonical 경로 변경(링크 대상 변경), setuid·setgid 비트 발생(Unix), `entryFiles` 해시 불일치.
-- `needs_reapproval` 상태면 새 시작·재시작을 거부(`profile.reapproval_required`)한다. 실행 중인 프로세스는 그대로 두되 방 상단에 경고를 띄운다. 그 프로필의 대기 중 승인·challenge는 무효로 한다.
+### 3.3 Re-approval conditions
+- The list of changes is computed with one rule, like `profile.rs::loosenings`. **Only changes that narrow** (deleting a cwd item, deleting `env.pass`, turning on `signAllow`, turning off detectors, disabling) are applied without re-approval. All other changes are shown item by item on the PC, and a confirmation word is entered.
+- Cases that automatically become `needs_reapproval` at execution time: hash mismatch, canonical path change (link target change), setuid or setgid bit appearing (Unix), `entryFiles` hash mismatch.
+- In the `needs_reapproval` state, a new start or restart is refused (`profile.reapproval_required`). A running process is left as is, but a warning is shown at the top of the room. Pending approvals and challenges for that profile are invalidated.
 
-### 3.4 셸 프로필 (고위험, CC E(75), G(98), §11.1(633))
-- 분류: canonical 파일 이름(대소문자 무시, `.exe` 제거)이 `cmd, powershell, pwsh, bash, sh, dash, zsh, fish, ksh, csh, tcsh, nu, wsl, busybox`이면 `shell`이다. `python, node, deno, bun, ruby, perl, php`이면서 `entryFiles`가 없으면(REPL) 역시 `shell`이다.
-- `shell`은 PC에서만 켤 수 있고, 위험 문구를 보여 주고 확인 단어를 입력받는다. 모바일 방 상단에 "셸: 보낸 글이 명령으로 실행됨" 배지를 고정한다.
-- `sudo, doas, su, runas, pkexec, gsudo`는 등록을 거부한다.
-- 이름 표는 `.bin/.real/.static` 꼬리와 `.name-wrapped`를 벗기고, 버전·하이픈 꼬리(`pwsh-preview`, `python3.12`, `node18`)를 처리해 비교한다. 셸 표에는 `rbash, ash, mksh, oksh, yash, elvish, xonsh, wt, mshta, wscript, cscript`와 WSL 배포판 런처 이름(`ubuntu, debian, kali, opensuse, sles, oracle`)이 들어가고, 다른 명령을 실행하는 래퍼(`env, xargs, ssh, nsenter, script, expect, nohup, timeout, setsid, runuser`)도 셸로 취급한다. 인터프리터 표에는 `pythonw, py, pypy, nodejs, ipython, lua, tclsh, osascript`가 더해지고 `python*`, `node*`는 버전 꼬리까지 접두사로 본다.
-- 인터프리터에 `entryFiles`가 있어도 `args[0]`(과 `resumeArgs[0]`)이 정확히 entry 파일 경로일 때만 `cli`다. 그 앞에 `-i -c -e -m -r --eval --interactive --require --import -` 같은 인터프리터 옵션이 하나라도 있으면(entry가 첫 인자가 아니면) `shell`로 본다.
-- **잔여 위험:** 셸을 다른 이름으로 복사하거나 이름을 바꿔 등록하면 이름 분류를 피한다. 등록 자체가 PC 소유자 행위이므로 수용하고 THREAT_MODEL에 적는다(T55 수용). 이름 표는 실수 방지이지 막는 장치가 아니다.
+### 3.4 Shell profiles (high risk, CC E(75), G(98), §11.1(633))
+- Classification: if the canonical file name (case-insensitive, `.exe` removed) is `cmd, powershell, pwsh, bash, sh, dash, zsh, fish, ksh, csh, tcsh, nu, wsl, busybox`, it is `shell`. Also `shell` are `python, node, deno, bun, ruby, perl, php` when `entryFiles` is absent (REPL).
+- `shell` can be turned on only on the PC; the risk text is shown and a confirmation word is entered. On the mobile room header, a fixed badge "Shell: sent text runs as commands" ("셸: 보낸 글이 명령으로 실행됨") is shown.
+- `sudo, doas, su, runas, pkexec, gsudo` are refused at registration.
+- The name tables are compared after stripping the `.bin/.real/.static` tails and `.name-wrapped`, and after handling version and hyphen tails (`pwsh-preview`, `python3.12`, `node18`). The shell table includes `rbash, ash, mksh, oksh, yash, elvish, xonsh, wt, mshta, wscript, cscript` and WSL distribution launcher names (`ubuntu, debian, kali, opensuse, sles, oracle`), and wrappers that run other commands (`env, xargs, ssh, nsenter, script, expect, nohup, timeout, setsid, runuser`) are also treated as shells. The interpreter table adds `pythonw, py, pypy, nodejs, ipython, lua, tclsh, osascript`, and `python*` and `node*` are treated as prefixes including version tails.
+- Even if an interpreter has `entryFiles`, it is `cli` only when `args[0]` (and `resumeArgs[0]`) is exactly the entry file path. If any interpreter option such as `-i -c -e -m -r --eval --interactive --require --import -` appears before it (that is, the entry is not the first argument), it is treated as `shell`.
+- **Residual risk:** Copying the shell under another name, or renaming it and registering it, evades name classification. Registration itself is an action of the PC owner, so this is accepted and recorded in THREAT_MODEL (T55 accepted). The name table is a guard against mistakes, not a barrier.
 
-### 3.5 실행 직전 정체 확인 (T23, N1·N2)
-1. canonical 경로를 다시 계산해 `canonicalPath`와 비교한다.
-2. 파일을 연다. Windows는 `FILE_SHARE_READ`만 허용해 삭제·이름 변경·쓰기를 막고, Unix는 `O_RDONLY|O_NOFOLLOW|O_CLOEXEC`로 연다. 같은 핸들로 크기·`fileId`·해시를 확인하고, Unix는 setuid·setgid가 없는지, 소유자가 현재 사용자 또는 root인지, 그룹·기타 쓰기 권한이 없는지 본다(파일과 부모 디렉터리). `entryFiles`도 같은 방식으로 확인한다.
-3. cwd 디렉터리를 연다. Windows는 `FILE_FLAG_BACKUP_SEMANTICS`로 열고 공유에서 delete를 뺀다. Unix는 `O_DIRECTORY|O_NOFOLLOW`로 연다. canonical 경로가 등록 값과 같은지 확인한다.
-4. spawn한다.
-5. 실행 후 확인을 **입력을 한 바이트라도 쓰기 전에** 한다. Windows: `QueryFullProcessImageNameW`와 그 경로의 `fileId`. Linux: `/proc/<pid>/exe`의 stat(dev, ino), `/proc/<pid>/cwd`. macOS: `proc_pidpath`와 `proc_pidinfo(PROC_PIDVNODEPATHINFO)`의 cwd. 다르면 즉시 kill하고 `room.create.failed{stage:"identity"}`를 보내고 감사에 남긴다.
-6. 열어 둔 핸들은 확인이 끝나면 닫는다.
+### 3.5 Identity check immediately before execution (T23, N1·N2)
+1. Recompute the canonical path and compare it with `canonicalPath`.
+2. Open the file. On Windows, only `FILE_SHARE_READ` is allowed, blocking delete, rename, and write; on Unix, it is opened with `O_RDONLY|O_NOFOLLOW|O_CLOEXEC`. With the same handle, check the size, `fileId`, and hash. On Unix, also check that there is no setuid or setgid, that the owner is the current user or root, and that there is no group or other write permission (for the file and its parent directory). `entryFiles` are checked the same way.
+3. Open the cwd directory. On Windows, open it with `FILE_FLAG_BACKUP_SEMANTICS` and remove delete from sharing. On Unix, open it with `O_DIRECTORY|O_NOFOLLOW`. Check that the canonical path equals the registered value.
+4. Spawn.
+5. Perform the check after execution **before writing even one byte of input**. Windows: `QueryFullProcessImageNameW` and the `fileId` of that path. Linux: stat (dev, ino) of `/proc/<pid>/exe`, and `/proc/<pid>/cwd`. macOS: `proc_pidpath` and the cwd from `proc_pidinfo(PROC_PIDVNODEPATHINFO)`. If they differ, kill immediately, send `room.create.failed{stage:"identity"}`, and record it in the audit.
+6. Close the open handles once the check is finished.
 
-**S3 구현 항목(리뷰 지적 4):** Unix의 cwd는 spawn 때 3단계에서 열어 둔 디렉터리 핸들을 `fchdir`로 써서 자식의 작업 폴더로 삼는다(경로 문자열로 다시 `chdir`하지 않는다).
-**Windows 열기 전 검사:** `measure`·`open_*`는 열기 전에 `\\.\` 접두사와 장치 이름 구성요소(`CON`, `NUL`, `COM1` 등)를 거부한다.
+**S3 implementation item (review finding 4):** On Unix, the cwd is made the child's working folder by using, with `fchdir` at spawn time, the directory handle opened in stage 3 (it does not `chdir` again by path string).
+**Check before opening on Windows:** `measure` and `open_*` reject the `\\.\` prefix and device name components (`CON`, `NUL`, `COM1`, etc.) before opening.
 
-**잔여:** Windows는 실행 후 cwd를 확인하지 못한다(핸들 유지로 대신한다). 실행 직후 자식이 스스로 바뀌는 것은 막지 못한다. 이것은 격리가 아니라 바꿔치기 방지다.
+**Residual:** On Windows the cwd cannot be checked after execution (the handle kept open is used instead). It cannot prevent the child from changing itself immediately after startup. This is not isolation, but protection against substitution.
 
-## 4. 방 생성 상태 기계와 실행 중 동작
+## 4. Room creation state machine and behavior while running
 
-### 4.1 생성
+### 4.1 Creation
 ```
-draft ──검증──▶ validating ──▶ starting ──▶ awaiting_ready ──확인──▶ active
+draft ──validate──▶ validating ──▶ starting ──▶ awaiting_ready ──confirm──▶ active
   │                 │              │               │
-  └──── 어느 단계든 실패·취소·시간 초과 ──▶ failed(방 미생성, 이유 코드)
+  └──── failure, cancellation, or timeout at any stage ──▶ failed (room not created, reason code)
 ```
-| 단계 | 검사 (CC §11.1 7항목) | 실패 코드 |
+| Stage | Checks (CC §11.1, 7 items) | Failure code |
 |---|---|---|
-| draft | 기기 권한 `room.create`, 방 수 상한(Bridge 256 / 기기 16), 긴급 차단 아님 | `perm.denied`, `room.limit`, `emergency.locked` |
-| validating | 프로필 `approved`·활성, `cwdIndex` 범위 안, 현재 digest = 승인 digest, §3.5의 1~3, 실행 중 AI 프로세스 상한(Bridge 8, 기기 4), 시작 속도(기기당 분당 4) | `profile.*`, `exec.identity`, `exec.cwd`, `rate.limited` |
-| starting | spawn 성공, §3.5의 5 | `exec.spawn_failed{osCode}`, `exec.identity` |
-| awaiting_ready | 프로세스가 살아 있음. 첫 출력과 화면 snapshot을 요청 기기에 보여 줌. `--version` 같은 자동 실행은 하지 않음. `user_confirm`이면 `room.ready{roomId, generation}`을 기다림(60초). 출력이 없어도 "준비됨"으로 추정하지 않음 | `exec.exited_early{exitCode}`, `room.ready_timeout`(프로세스 종료) |
-| active | **이 시점에만** `RoomRecord{kind:"ai", profileId, cwdIndex}`를 store에 커밋하고 감사 `aiRoomCreated`를 남김. 커밋이 실패하면 프로세스를 종료하고 `failed` | `store.*` |
+| draft | Device permission `room.create`, room count limit (Bridge 256 / device 16), not under emergency block | `perm.denied`, `room.limit`, `emergency.locked` |
+| validating | Profile `approved` and active, `cwdIndex` in range, current digest = approved digest, §3.5 items 1–3, limit on running AI processes (Bridge 8, device 4), start rate (4 per minute per device) | `profile.*`, `exec.identity`, `exec.cwd`, `rate.limited` |
+| starting | Spawn succeeds, §3.5 item 5 | `exec.spawn_failed{osCode}`, `exec.identity` |
+| awaiting_ready | Process is alive. The first output and screen snapshot are shown to the requesting device. No automatic run such as `--version`. If `user_confirm`, waits for `room.ready{roomId, generation}` (60 seconds). Even with no output, it does not presume "ready" ("준비됨") | `exec.exited_early{exitCode}`, `room.ready_timeout` (process exits) |
+| active | **Only at this point**, commit `RoomRecord{kind:"ai", profileId, cwdIndex}` to the store and record the audit `aiRoomCreated`. If the commit fails, end the process and `failed` | `store.*` |
 
-draft에서 awaiting_ready까지는 메모리에만 있다. Bridge가 이 사이에 멈추면 자식은 ConPTY 종료나 SIGHUP으로 끝나고 아무것도 남지 않는다. 첫 시작 뒤 같은 방에서 하는 재시작은 validating부터 다시 거치며 generation이 +1 된다.
+Up to awaiting_ready, the draft exists only in memory. If Bridge stops during this time, the child ends through ConPTY closing or SIGHUP and nothing remains. A restart of the same room after the first start goes through validating again, and the generation is incremented by 1.
 
-### 4.2 방별 실행 구조
-- **방 액터 스레드 하나**(std 스레드, Tokio 밖)가 `PtySession`과 그 receiver, `TerminalConverter`, 조립기(§6.1), 입력 큐 receiver를 가진다.
-- 결과 이벤트는 bounded `tokio::mpsc`(64)로 데몬 비동기 쪽에 넘긴다. 느린 소비자가 있으면 delta·snapshot을 합치고 버린다. 영속 이벤트는 sequencer로 간다(§5.2).
-- PTY 읽기 채널은 64 × 8 KiB다. 액터는 모바일과 관계없이 항상 빨리 비운다. 느린 모바일은 `stream.gap`과 snapshot으로 따라잡는다.
-- **쓰기 작업자**(방당 std 스레드 하나): `write_input`은 자식이 읽지 않으면 막힐 수 있으므로 액터와 분리한다. 쓰기 하나당 시간 제한은 5초다. 넘으면 그 항목은 `delivery_unknown`이 되고 큐를 닫는다(입력 잠금, "입력 막힘"). 자동 재전송은 하지 않는다.
-- **입력 큐**: 방당 16개, 전체 256 KiB. 넘으면 `room.busy`. 항목 종류는 `UserText{messageId, bytes}`, `Key{name}`, `InteractionReply{requestId, bytes}`다. 순서는 도착 순이다.
-- **사용자 텍스트를 바이트로 바꾸는 규칙**: 제어문자는 `\n`, `\t`만 남기고 모두 제거한다(ESC가 없으므로 bracketed paste 종료열 주입이 불가능하다).
-  - 자식이 bracketed paste를 켰으면(`vt100::Screen::bracketed_paste()`): `ESC[200~ + 텍스트 + ESC[201~ + \r`
-  - 그렇지 않으면 `\n`을 그대로 보내고 마지막에 `\r`을 붙인다. 셸 프로필은 여러 줄을 거부한다.
-  - 최대 16 KiB다.
-- **키 버튼**(`message.key`): 서버 고정 표만 쓴다. `enter=\r, esc=\x1b, tab=\t, up=\x1b[A, down=\x1b[B, left, right, ctrl_c=\x03, ctrl_d=\x04, y, n`. 커서 키는 자식이 켠 application cursor mode에 따라 `\x1bO?`를 쓴다.
+### 4.2 Execution structure per room
+- **One room actor thread** (a std thread, outside Tokio) holds the `PtySession` and its receiver, the `TerminalConverter`, the assembler (§6.1), and the input queue receiver.
+- Result events are passed to the daemon's async side through a bounded `tokio::mpsc` (64). If a slow consumer exists, deltas and snapshots are merged and discarded. Durable events go to the sequencer (§5.2).
+- The PTY read channel is 64 × 8 KiB. The actor always drains it quickly regardless of the mobile device. A slow mobile device catches up with `stream.gap` and a snapshot.
+- **Write worker** (one std thread per room): `write_input` can block if the child does not read, so it is separated from the actor. The time limit per write is 5 seconds. If it is exceeded, that item becomes `delivery_unknown` and the queue is closed (input locked, "input blocked" ("입력 막힘")). Automatic resend is not done.
+- **Input queue**: 16 items per room, 256 KiB total. If exceeded, `room.busy`. The item kinds are `UserText{messageId, bytes}`, `Key{name}`, and `InteractionReply{requestId, bytes}`. The order is arrival order.
+- **Rule for converting user text to bytes**: Remove all control characters except `\n` and `\t` (since there is no ESC, injection of a bracketed-paste end sequence is impossible).
+  - If the child has enabled bracketed paste (`vt100::Screen::bracketed_paste()`): `ESC[200~ + 텍스트 + ESC[201~ + \r`
+  - Otherwise, send `\n` as is and append `\r` at the end. Shell profiles reject multiple lines.
+  - Maximum 16 KiB.
+- **Key buttons** (`message.key`): Only the server's fixed table is used: `enter=\r, esc=\x1b, tab=\t, up=\x1b[A, down=\x1b[B, left, right, ctrl_c=\x03, ctrl_d=\x04, y, n`. Cursor keys use `\x1bO?` depending on the application cursor mode enabled by the child.
 
-### 4.3 제어 lease (E3, AI-D8)
-- 상태는 방당 `{holderDeviceId, expiresAt}` 하나다. 120초이며 `message.send`·`message.key`·`interaction.input`·`room.resize`가 있을 때 갱신한다. 출력이나 ping으로는 갱신하지 않는다.
-- `message.send`를 받았을 때 lease가 비었거나 만료됐으면 자동으로 얻는다. 다른 기기가 갖고 있으면 `lease.not_held{holder:"다른 기기 이름"}`을 돌려준다. `lease.acquire{takeover:true}`는 room ACL `exec`가 필요하고, 이전 보유 기기에 `lease.lost` 이벤트와 감사를 남긴다.
-- 보유 기기의 WS가 모두 끊기면 30초 뒤 해제한다. 폐기·긴급 차단·방 삭제·프로세스 종료 때는 즉시 해제한다.
-- 큐 항목은 넣은 기기를 기억한다. lease가 그 기기를 떠나면(takeover, `lease.release`, 폐기, 120초 만료, 오프라인 30초) 그 기기의 대기 항목은 `message.delivery{failed, reason:"lease_lost"}`가 되고 새 보유 기기를 위해 쓰이지 않는다. 이미 쓰기 작업자에 넘어간 항목은 그대로 `sent` 또는 `delivery_unknown`이다. 항목은 방 잠금 안에서 큐에서 꺼내고, 쓰기 작업자에 넘기기 직전 방 잠금을 다시 잡아 긴급 차단·입력 잠금·그 기기의 lease를 다시 확인한다(그 사이 긴급 차단이면 `failed{emergency}`). 폐기된 기기는 Bridge가 도는 동안 기억해, 연결 검사를 막 통과한 명령이라도 lease·입력·시작을 거부한다(`perm.denied`).
-- 읽기(`view`)에는 lease가 필요 없다.
+### 4.3 Control lease (E3, AI-D8)
+- The state is one `{holderDeviceId, expiresAt}` per room. It is 120 seconds, and is renewed when `message.send`, `message.key`, `interaction.input`, or `room.resize` occurs. It is not renewed by output or ping.
+- When `message.send` is received and the lease is empty or expired, it is acquired automatically. If another device holds it, `lease.not_held{holder:"다른 기기 이름"}` is returned. `lease.acquire{takeover:true}` requires the room ACL `exec`, and leaves a `lease.lost` event and an audit record on the previous holder device.
+- If all WS connections of the holding device are lost, it is released after 30 seconds. On discard, emergency block, room deletion, or process exit, it is released immediately.
+- Queue items remember the device that put them in. When the lease leaves that device (takeover, `lease.release`, discard, 120-second expiry, or 30-second offline), that device's waiting items become `message.delivery{failed, reason:"lease_lost"}` and are not written for the new holder. Items already handed to the write worker stay as `sent` or `delivery_unknown`. Items are taken off the queue inside the room lock, and just before handing an item to the write worker, the room lock is taken again to re-check the emergency block, input lock, and that device's lease (if an emergency block occurs in between, it becomes `failed{emergency}`). Discarded devices are remembered while Bridge runs, so even a command that has just passed the connection check is refused for lease, input, and start (`perm.denied`).
+- Reading (`view`) does not require a lease.
 
-### 4.4 종료와 입력 잠금 (E6, SEC-PROC-02)
-- 자식이 끝나면 `PtySession`이 즉시 입력을 잠근다. 액터는 `Exited`를 받으면 큐를 비우고 남은 항목을 `failed{reason:"exited"}`로 바꾼다. 대기 중 승인과 상호작용은 `stale`, `session.ended{exitCode}`를 보내고 상태를 `ended`로 바꾼다.
-- 일반 CLI는 직접 실행하므로 "부모 셸이 남는" 경우가 구조적으로 없다. 셸 프로필은 셸 자체가 대상이고, 셸이 끝나면 위와 같다.
-- 재시작(`room.start{resume:false}`)이나 이어서 시작(`resume:true`, `resumeArgs`가 있을 때만)은 사용자가 명시적으로 할 때만 한다. 필요한 권한은 room ACL `connect`다.
-- Bridge가 재시작되면 저장된 AI 방은 모두 `interrupted`로 불러오고 자동 실행하지 않는다.
-- 긴급 차단: 새 입력을 거부하고, 큐를 무효로 하고, 승인을 stale로, lease를 해제한다. **CLI는 계속 실행된다.** 이 사실을 PC와 모바일에 표시한다. CLI 종료는 PC의 별도 선택이다.
-- 기기 폐기: 그 기기의 lease와 대기 응답권을 무효로 한다. 프로세스는 유지한다.
-- **알려진 한계**: Windows에서 ConPTY를 닫으면 콘솔에 붙은 프로세스만 끝난다. 분리된 GUI·서비스 하위 프로세스는 남을 수 있다. Unix는 프로세스 그룹에 SIGKILL을 보낸다. 데몬화한 손자 프로세스는 남을 수 있다.
+### 4.4 Termination and input lock (E6, SEC-PROC-02)
+- When the child ends, `PtySession` locks input immediately. When the actor receives `Exited`, it empties the queue and changes the remaining items to `failed{reason:"exited"}`. Pending approvals and interactions become `stale`, and `session.ended{exitCode}` is sent, and the state changes to `ended`.
+- A normal CLI is run directly, so there is structurally no case of a parent shell remaining. A shell profile's target is the shell itself, and when the shell ends, the same as above applies.
+- Restart (`room.start{resume:false}`) or continue starting (`resume:true`, only when `resumeArgs` exists) is done only when the user explicitly requests it. The required permission is the room ACL `connect`.
+- When Bridge restarts, all saved AI rooms are loaded as `interrupted` and are not run automatically.
+- Emergency block: Reject new input, invalidate the queue, make approvals stale, and release the lease. **The CLI continues to run.** This fact is shown on the PC and mobile. Ending the CLI is a separate choice on the PC.
+- Device discard: Invalidate that device's lease and pending response rights. The process is kept.
+- **Known limit**: On Windows, closing the ConPTY ends only the processes attached to the console. Detached GUI or service child processes may remain. Unix sends SIGKILL to the process group. Grandchild processes that daemonized may remain.
 
-## 5. 메시지 저장, server sequence, replay
+## 5. Message storage, server sequence, replay
 
-### 5.1 store 변경 (schema 5)
-- `bridge-storage/src/db.rs`에 `V5`로 `exec_profile(id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)`을 추가하고 `SCHEMA = [V1..V5]`로 바꾼다. 기존 방식대로 한 트랜잭션에서 모든 레코드를 다시 봉인하고 anchor를 갱신한다.
-- `V5` 직접 수정(AI 단체방, [ai-talk-group.md](ai-talk-group.md), 2026-12-08, 마이그레이션 없음): `ai_participant(id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)` — 참가자, 행 id `<groupId>:<profileId>`.
-- `V5` 직접 수정: `agent_icon(id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)` — 사용자 아이콘 PNG, 행 id = sha256 hex.
-- `V5` 직접 수정: 선택 state 행 `ai_settings` — root 폴더 `{rootCanonical, rootFileId, revision}`.
-- `V5` 직접 수정(AI 대화 오케스트레이션, [ai-talk-orchestration.md](ai-talk-orchestration.md) §2.1, 마이그레이션 없음, `orchestration.rs`): `schedule`(행 id = scheduleId, 발화 커서 CAS 포함), `standing_approval`(행 id = id, 사용 횟수 CAS), `mcp_registration`(행 id = agentProfileId, 대상 파일은 라벨만), `cli_verified_version`(행 id `<adapter>@<version>`) — 모두 `(id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)`, 봉인·root 포함. 선택 state 행 `ai_features`(`{ownerToggles, revision}`, 켜진 이름만)와 `mcp_settings`(`{port, revision}`). store 테이블은 모두 16개.
-- `RoomRecord.kind`에 `"ai"`를 허용하고 `cwd_index: Option<u8>`을 추가한다(`deny_unknown_fields`라서 V5 재봉인 때 모든 방 레코드에 `null`을 쓴다).
-- **영향**: schema 4 빌드는 schema 5 store를 `Newer`로 거부한다(되돌림 불가 → 출시 노트). 마이그레이션은 한 번만 돈다. macOS·Linux store도 같은 경로이므로 세 OS에서 마이그레이션 시험이 필요하다.
-- 감사 종류 추가: `execProfileCreated/Updated/Approved/Disabled`, `execIdentityMismatch`, `aiRoomCreated/Started/Ended`, `leaseTakeover`, `aiApproval{requestId, option, result}`. 원문 메시지와 출력은 감사에 남기지 않는다. store가 문법을 강제한다: `aiApproval`의 detail은 정확히 `request=<id> option=<id> result=<id>`, 그 밖의 AI 이벤트는 `key=value` 쌍 목록(키 `[a-z][a-zA-Z0-9]{0,31}`, 값 `[A-Za-z0-9._:-]{1,128}`, 공백 하나로 구분, 같은 키 반복 가능)만 허용하며 공백·따옴표·경로 구분자가 든 값은 거부한다.
+### 5.1 Store changes (schema 5)
+- Add `exec_profile(id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)` as `V5` in `bridge-storage/src/db.rs`, and change `SCHEMA` to `[V1..V5]`. As in the existing method, in a single transaction, all records are sealed again and the anchor is updated.
+- Direct change to `V5` (AI group room, [ai-talk-group.md](ai-talk-group.md), 2026-12-08, no migration): `ai_participant(id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)` — participants, row id `<groupId>:<profileId>`.
+- Direct change to `V5`: `agent_icon(id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)` — user icon PNG, row id = sha256 hex.
+- Direct change to `V5`: optional state row `ai_settings` — root folder `{rootCanonical, rootFileId, revision}`.
+- Direct change to `V5` (AI conversation orchestration, [ai-talk-orchestration.md](ai-talk-orchestration.md) §2.1, no migration, `orchestration.rs`): `schedule` (row id = scheduleId, including a CAS for the utterance cursor), `standing_approval` (row id = id, CAS for use count), `mcp_registration` (row id = agentProfileId, target file is label only), `cli_verified_version` (row id `<adapter>@<version>`) — all `(id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)`, sealed, with root included. Optional state rows `ai_features` (`{ownerToggles, revision}`, only the names that are on) and `mcp_settings` (`{port, revision}`). There are 16 store tables in total.
+- Allow `"ai"` in `RoomRecord.kind` and add `cwd_index: Option<u8>` (because of `deny_unknown_fields`, `null` is written for all room records when re-sealing in V5).
+- **Impact**: A schema 4 build rejects a schema 5 store as `Newer` (cannot be reverted → release notes). The migration runs only once. macOS and Linux stores take the same path, so migration tests are needed on all three OSes.
+- Added audit kinds: `execProfileCreated/Updated/Approved/Disabled`, `execIdentityMismatch`, `aiRoomCreated/Started/Ended`, `leaseTakeover`, `aiApproval{requestId, option, result}`. Original message text and output are not kept in the audit. The store enforces the grammar: the detail of `aiApproval` must be exactly `request=<id> option=<id> result=<id>`; other AI events allow only a list of `key=value` pairs (key `[a-z][a-zA-Z0-9]{0,31}`, value `[A-Za-z0-9._:-]{1,128}`, separated by one space, same key may repeat), and values containing spaces, quotes, or path separators are refused.
 
 ### 5.2 `history.db` (AI-D5)
-- 위치: 데이터 폴더의 `history.db`. 같은 ACL, SQLCipher, `secure_delete=ON`, WAL.
-- 테이블: `event(seq INTEGER PRIMARY KEY, room_id TEXT, kind TEXT, body BLOB)`(body는 행 키(roomId, seq)에 묶인 AES-GCM 봉인, `seal.rs` 재사용), `meta(k, v)`(`historyEpoch` 생성 시 랜덤 128비트, `oldestSeq`), `room_trim(room_id, first_seq)`. VERSION 1 직접 수정(오케스트레이션 §2.2, `history/tasks.rs`): `task(task_id, root_task_id, origin_ref, idem_key, state, finished, updated_at, body, UNIQUE(origin_ref, idem_key))`·`task_dep(task_id, depends_on, body)`·`run(run_id, task_id, ended, body)`·`occurrence(schedule_id, occurrence_key, claimed_at, body, PK(schedule_id, occurrence_key))`·`outbox(id, acked, body)` — body는 테이블·행 id에 묶인 봉인 JSON, 평문 열은 색인용이며 읽을 때 body와 대조한다. 이 테이블이 없는 파일은 손상으로 보고 새로 만든다.
-- **sequencer**(데몬, 하나): 영속 이벤트를 받아 seq를 매기고 worker에 보낸다. worker는 ≤ 50 ms 또는 64개 단위로 커밋하고, **커밋이 끝난 뒤에** 연결들에 보낸다. 커밋이 실패하면 방 입력을 잠그고 `history.unavailable`을 보낸다(기록 없이 대화를 계속하지 않는다. fail closed).
-- 시작할 때 `next = max(seq)+1`. `state.sequence`는 이 값으로 초기화하고 sequencer만 올린다.
-- 영속 대상: `room.state`(단계 변화), `message.user`, `message.delivery`, `message.output`, `interaction.detected`, `approval.request`, `*.resolved`, `session.ended`, `room.deleted`. AI Talk 단체방은 작업·스케줄 이벤트 `task.state`, `message.agent`, `schedule.card`, `schedule.card.update`, `schedule.state`, `schedule.occurrence`, `schedule.clock`(`needsCheck`가 바뀔 때만)도 단체방 id 아래 영속한다(2026-12-08 소유자 결정, PROTOCOL §13.1 "영속"; 출력 종류가 아니므로 출력 홍수에 먼저 밀리지 않음). **비영속**(seq=null): `message.delta`, `screen.snapshot`, `room.activity`, 오류, 생성 진행, `schedule.list.result`.
-- 원시 PTY 바이트는 저장하지 않는다(CC G(100)).
-- 보존(AI-D7): 방당 20,000 이벤트/32 MiB, 전체 512 MiB. 넘으면 오래된 것부터 지우고 `room_trim`을 갱신한다. 방 기록 삭제(H3)는 room ACL `connect` 또는 PC가 하고 `room.history_cleared`를 영속 이벤트로 남긴다.
+- Location: `history.db` in the data folder. Same ACL, SQLCipher, `secure_delete=ON`, WAL.
+- Tables: `event(seq INTEGER PRIMARY KEY, room_id TEXT, kind TEXT, body BLOB)` (body is an AES-GCM seal bound to the row key (roomId, seq), reusing `seal.rs`), `meta(k, v)` (`historyEpoch` is a random 128-bit value generated at creation, `oldestSeq`), `room_trim(room_id, first_seq)`. VERSION 1 is modified directly (orchestration §2.2, `history/tasks.rs`): `task(task_id, root_task_id, origin_ref, idem_key, state, finished, updated_at, body, UNIQUE(origin_ref, idem_key))`, `task_dep(task_id, depends_on, body)`, `run(run_id, task_id, ended, body)`, `occurrence(schedule_id, occurrence_key, claimed_at, body, PK(schedule_id, occurrence_key))`, `outbox(id, acked, body)`. The body is sealed JSON bound to the table and row id; the plaintext columns are for indexing and are checked against body when read. A file without these tables is treated as damaged and is rebuilt.
+- **sequencer** (daemon, one instance): receives persistent events, assigns seq, and sends them to the worker. The worker commits in units of ≤ 50 ms or 64 items, and sends to connections **only after the commit finishes**. If the commit fails, it locks room input and sends `history.unavailable` (it does not continue the conversation without recording it; fail closed).
+- At startup, `next = max(seq)+1`. `state.sequence` is initialized to this value, and only the sequencer advances it.
+- Persistent targets: `room.state` (phase changes), `message.user`, `message.delivery`, `message.output`, `interaction.detected`, `approval.request`, `*.resolved`, `session.ended`, `room.deleted`. AI Talk group rooms also persist the task and schedule events `task.state`, `message.agent`, `schedule.card`, `schedule.card.update`, `schedule.state`, `schedule.occurrence`, `schedule.clock` (only when `needsCheck` changes) under the group room id (owner decision 2026-12-08, PROTOCOL §13.1 "persistent"; these are not output kinds, so they are not pushed out first by an output flood). **Non-persistent** (seq=null): `message.delta`, `screen.snapshot`, `room.activity`, errors, generation progress, `schedule.list.result`.
+- Raw PTY bytes are not stored (CC G(100)).
+- Retention (AI-D7): 20,000 events / 32 MiB per room, 512 MiB total. When exceeded, delete the oldest first and update `room_trim`. Deleting room history (H3) is done by the room ACL `connect` or by the PC, and leaves `room.history_cleared` as a persistent event.
 
-### 5.3 되돌림 감지
-- store의 state 레코드에 `historyCheckpoint{epoch, seq}`를 정상 종료할 때와 4,096개마다 갱신한다.
-- 시작할 때 `history.max(seq) < checkpoint.seq`이거나 epoch가 다르면 되돌려진 것으로 보고 `historyEpoch`를 새로 만들며 감사를 남긴다. 클라이언트는 epoch가 다르면 전체 snapshot으로 다시 맞춘다.
-- `history.db`가 없거나 손상되면 새로 만들고(새 epoch) PC에 알린다. 권한·설정 데이터(store)는 영향받지 않는다. 손상된 파일은 지우지 않고 `history.db.damaged`(`-wal`이 있으면 `history.db.damaged-wal`)로 이름을 바꿔 한 세대만 보관한다(이미 있으면 덮어씀). 이름 변경이 실패하면 파일은 그대로 두고 시작을 실패시킨다(fail closed).
-- 새 epoch를 만들었거나 저장된 체크포인트가 없거나 epoch가 다르면 `OpenReport.needs_checkpoint`가 켜지므로 시작 직후 체크포인트를 저장한다. 그 뒤 `History::checkpoint_due()`를 주기적으로 불러 마지막 저장값과 4,096 이상 벌어졌을 때 저장하고 `checkpoint_saved`로 알린다. `save_history_checkpoint`의 "must not go backwards" 거부는 "store에 이미 더 새로운 값이 있음"으로 취급한다.
-- 방을 삭제할 때 history는 따라 지워지지 않는다: 호출자가 `History::clear_room`을 따로 불러야 한다.
+### 5.3 Rollback detection
+- In the store's state record, `historyCheckpoint{epoch, seq}` is updated on normal shutdown and every 4,096 items.
+- At startup, if `history.max(seq) < checkpoint.seq` or the epoch differs, it is treated as rolled back: a new `historyEpoch` is created and an audit entry is left. Clients, when the epoch differs, resync with a full snapshot.
+- If `history.db` is missing or damaged, it is recreated (new epoch) and the PC is notified. Permission and settings data (store) is not affected. A damaged file is not deleted; it is renamed to `history.db.damaged` (`history.db.damaged-wal` if `-wal` exists), keeping only one generation (overwriting any existing one). If renaming fails, the file is left as is and startup fails (fail closed).
+- If a new epoch was created, or no saved checkpoint exists, or the epoch differs, `OpenReport.needs_checkpoint` is set, so a checkpoint is saved right after startup. After that, `History::checkpoint_due()` is called periodically, and it saves when the value has moved 4,096 or more from the last saved one, then notifies with `checkpoint_saved`. The "must not go backwards" rejection from `save_history_checkpoint` is treated as "the store already has a newer value".
+- When a room is deleted, history is not deleted along with it: the caller must separately call `History::clear_room`.
 
-### 5.4 replay 프로토콜 (CC G(101-102), PROTOCOL §6)
-- `hello`에 `{sequence, historyEpoch}`를 추가한다.
+### 5.4 replay protocol (CC G(101-102), PROTOCOL §6)
+- Add `{sequence, historyEpoch}` to `hello`.
 - `sync.request{afterSequence, historyEpoch}`:
-  1. 서버가 그 연결의 live 구독을 먼저 등록하고 watermark W(현재 seq)를 고정한다.
-  2. epoch가 다르거나 `afterSequence + 1 < oldestSeq`(즉 `A+1 >= S`가 아니면)면 `sync.snapshot{rooms:[{room.state, 최근 메시지 N=50개}], sequence:W, historyEpoch}`를 보낸다. **방별 `first_seq`(`room_trim`)를 반드시 함께 본다**: 전역 `oldestSeq`와 요청 대상 각 방의 floor 모두 `A+1 >= floor`여야 replay가 완전하다(`History::replay_complete`). 방 하나만 크게 잘려도 전역 값은 낮을 수 있기 때문이다.
-  3. 그 밖에는 `afterSequence+1..W`를 **현재 ACL `view`가 있는 방만** 순서대로, 프레임당 ≤ 200 KiB씩 보낸다.
-  4. `sync.complete{sequence:W}`를 보낸다.
-  5. 그 뒤 seq가 W보다 큰 live 이벤트를 보낸다.
-- `afterSequence`가 현재 seq보다 크면 `sync.snapshot`으로 처리한다. `History::range`는 이 경우 빈 `done`이 아니라 `RangeFrame.ahead = true`를 돌려주며, 호출자가 snapshot으로 처리해야 한다.
-- 클라이언트 규칙: seq가 hwm 이하인 이벤트는 버리고, 빈 구간을 감지하면 `sync.request`를 보낸다.
-- `history.page{roomId, beforeSeq, limit≤100}`는 오래된 기록 페이지를 가져온다(`view` 필요).
-- 클라이언트 명령은 지금처럼 `(deviceId, clientRequestId)`로 중복을 제거한다. `message.send`가 중복이면 이미 만든 `messageId`의 상태를 돌려준다.
-- **S7 메모 (S4b 리뷰, 이번에 고치지 않음)**:
-  - L3: `range`/`page`/`recent`는 변조된 행 하나(봉인 검증 실패, `Corrupt`)만 있어도 그 호출 전체가 실패한다. S7은 이를 방 단위 오류로 처리하고 해당 방은 snapshot으로 대체한다.
-  - L4: 읽기(`page`/`range`/`recent`)가 쓰기와 같은 worker 스레드를 쓰므로 긴 읽기가 `append`를 막는다. S7은 읽기 부하(페이지 크기, 동시 replay 수)를 보며 필요하면 읽기 전용 연결을 따로 둔다.
-  - L5: 시작 비용(`read_facts`의 전체 `GROUP BY`, 큰 파일에서의 열기 시간)을 측정해야 한다. 512 MiB 상한 근처에서 측정하고, 느리면 방별 통계를 `meta`에 캐시한다.
-  - L8: 개발 빌드가 만든 `history.db`를 더 낮은 스키마(`user_version`) 빌드가 열 수 없고(`Newer`), 되돌리는 방법이 없다. 개발 중 다운그레이드는 지원하지 않는다(파일을 지우고 새로 만든다).
-- **S7 메모 (S6a 리뷰: 방 이벤트 채널과 sequencer backpressure)**: 지금(S6a) 방 액터는 영속 이벤트(`room.state`, `message.delivery`, `session.ended` 등)를 bounded 채널(64)에 `try_send`로 넣고, 자리가 없으면 `POLL`(20 ms)마다 다시 시도한다. 자리가 나지 않은 채 `CONSUMER_STALL`(방 시계 30초)이 지나면 소비자가 멈춘 것으로 보고 그 방의 프로세스를 끝낸다(`session.ended{reason:"consumer_stalled"}`는 최선 노력, phase `ended`, 슬롯 반납). Bridge 종료 중에는 기다리지 않고 버린다. 버릴 수 있는 이벤트는 이와 별개로: 놓친 snapshot은 다음 snapshot을 전체 행으로 보내고(`rev`와 diff 기준은 전달된 것만 따라감), 놓친 `RawOutput`은 `OutputGap`으로 알린다. S7이 sequencer를 넣으면: (1) 영속 이벤트의 기다림은 "S6b 펌프가 채널을 비우는가"가 아니라 "sequencer가 받았는가"가 기준이 되므로, sequencer 입력 큐도 bounded로 두고 방별 기다림 한도(지금의 30초)를 그 큐에 대해 적용한다. (2) history 커밋 실패(`history.unavailable`)는 consumer_stalled와 달리 입력만 잠그고 프로세스는 두며(§5.2 fail closed), 두 경로의 이유 코드를 섞지 않는다. (3) WebSocket이 느린 기기 하나 때문에 sequencer가 막히지 않도록, 커밋 뒤 전송은 연결별 outbox(`try_send`)와 `sync.request` 재동기화로 처리하고 방 액터까지 backpressure를 전파하지 않는다. (4) 펌프(`ai_rooms.rs::pump`)의 `outbox.send(..).await`가 한 연결 때문에 오래 걸리면 지금은 그 방 전체의 소비가 느려진다. S7에서 영속 이벤트를 sequencer로 옮길 때 이 await도 함께 없앤다.
+  1. The server first registers the live subscription for that connection and fixes watermark W (current seq).
+  2. If the epoch differs or `afterSequence + 1 < oldestSeq` (i.e., unless `A+1 >= S`), send `sync.snapshot{rooms:[{room.state, latest N=50 messages}], sequence:W, historyEpoch}`. **Always also check each room's `first_seq` (`room_trim`)**: replay is complete only if `A+1 >= floor` holds for both the global `oldestSeq` and the floor of each requested room (`History::replay_complete`), because even if only one room has been trimmed heavily, the global value may still be low.
+  3. Otherwise, send `afterSequence+1..W` in order, **only for rooms the current ACL grants `view`**, with each frame ≤ 200 KiB.
+  4. Send `sync.complete{sequence:W}`.
+  5. After that, send live events with seq greater than W.
+- If `afterSequence` is greater than the current seq, handle it as `sync.snapshot`. In this case `History::range` returns `RangeFrame.ahead = true` rather than an empty `done`, and the caller must handle it as a snapshot.
+- Client rule: discard events whose seq is at or below hwm, and send `sync.request` when an empty gap is detected.
+- `history.page{roomId, beforeSeq, limit≤100}` fetches a page of older history (requires `view`).
+- Client commands are de-duplicated by `(deviceId, clientRequestId)` as now. If `message.send` is a duplicate, the state of the already-created `messageId` is returned.
+- **S7 notes (S4b review, not fixed this time):**
+  - L3: `range`/`page`/`recent` fail as a whole call even if only one tampered row (seal verification failure, `Corrupt`) exists. S7 will treat this as a room-level error and replace that room with a snapshot.
+  - L4: Reads (`page`/`range`/`recent`) use the same worker thread as writes, so a long read blocks `append`. S7 will look at read load (page size, number of concurrent replays) and, if needed, provide a separate read-only connection.
+  - L5: Startup cost (the full `GROUP BY` in `read_facts`, open time on large files) must be measured. Measure near the 512 MiB limit, and if slow, cache per-room statistics in `meta`.
+  - L8: A `history.db` created by a development build cannot be opened by a build with a lower schema (`user_version`) (`Newer`), and there is no way to revert. Downgrade during development is not supported (delete the file and recreate it).
+- **S7 notes (S6a review: room event channel and sequencer backpressure):** Right now (S6a) the room actor puts persistent events (`room.state`, `message.delivery`, `session.ended`, etc.) into a bounded channel (64) using `try_send`, and if there is no room it retries every `POLL` (20 ms). If no room frees up and `CONSUMER_STALL` (room clock 30 seconds) passes, the consumer is considered stalled and that room's process is ended (`session.ended{reason:"consumer_stalled"}` is best effort, phase `ended`, slot released). During Bridge shutdown it does not wait and discards. Separately, events that can be discarded: a missed snapshot is followed by the next snapshot sent as full rows (`rev` and the diff base only follow what was delivered), and a missed `RawOutput` is reported as `OutputGap`. If S7 introduces the sequencer: (1) for persistent events, the waiting criterion becomes "whether the sequencer received it", not "whether the S6b pump empties the channel", so the sequencer input queue is also kept bounded, and the per-room waiting limit (currently 30 seconds) is applied to that queue. (2) A history commit failure (`history.unavailable`) locks only the input and keeps the process, unlike consumer_stalled (§5.2 fail closed), and the reason codes of the two paths must not be mixed. (3) So that one slow device does not block the sequencer, sending after commit is handled by a per-connection outbox (`try_send`) and `sync.request` resync, and backpressure is not propagated to the room actor. (4) If the `await` on `outbox.send(..)` in the pump (`ai_rooms.rs::pump`) takes long because of one connection, the consumption of the whole room is slowed now. When S7 moves persistent events to the sequencer, this await is removed too.
 
-## 6. 출력 변환, 표준 이벤트, 승인 왕복
+## 6. Output conversion, standard events, approval round trip
 
-### 6.1 변환 단계 (CC §13.1)
-| 단계 | 위치 | 내용 |
+### 6.1 Conversion stages (CC §13.1)
+| Stage | Location | Content |
 |---|---|---|
-| PTY Stream | `bridge-pty/session.rs`(있음) | 8 KiB 청크, bounded |
-| ANSI/VT Parser + Virtual Terminal | `converter.rs`(있음) | vt100. 추가: `bracketed_paste()`, `application_cursor()`, 커서 위치, 행별 텍스트, scrollback 증분 노출 |
-| Output Classification | `bridge-pty/src/assemble.rs`(신규) | 방 모드: **line** / **screen**(alternate screen 또는 같은 행을 1초에 N번 넘게 다시 그림). 히스테리시스 |
-| Message Assembly | 같은 파일 | line 모드: scrollback으로 밀려난 줄과, 커서 위에 있으면서 700 ms 동안 바뀌지 않은 줄을 "확정"해 현재 출력 메시지에 덧붙임(`message.delta`). 사용자 입력이 있거나 1.5초 조용하거나 32 KiB에 이르면 `message.output`으로 마감. screen 모드: 메시지를 만들지 않고 `screen.snapshot`만(≤ 4 Hz, 바뀐 행만), 빠져나갈 때 마지막 화면을 접힌 카드 하나로 영속 |
-| Standard Event | 데몬 AI 모듈 | §6.2 |
-| 감지기 | `bridge-pty/src/detect.rs`(신규, AI-D9) | 마지막 화면 하단 6줄에만 적용: (1) `[y/N]`·`(y/n)`·`[Y/n]` 줄 끝, (2) `Press Enter`류 고정 문구, (3) 번호 목록과 선택 커서(`❯`·`>`)가 있는 메뉴. 그 밖에는 카드를 만들지 않음. 언제나 `verificationLevel=detected` |
+| PTY Stream | `bridge-pty/session.rs` (exists) | 8 KiB chunks, bounded |
+| ANSI/VT Parser + Virtual Terminal | `converter.rs` (exists) | vt100. Added: `bracketed_paste()`, `application_cursor()`, cursor position, per-row text, incremental scrollback exposure |
+| Output Classification | `bridge-pty/src/assemble.rs` (new) | Room mode: **line** / **screen** (alternate screen, or the same row redrawn more than N times per second within 1 second). With hysteresis |
+| Message Assembly | same file | line mode: lines pushed out of scrollback, and lines above the cursor that have not changed for 700 ms, are "confirmed" and appended to the current output message (`message.delta`). The message is closed as `message.output` when user input occurs, after 1.5 seconds of quiet, or upon reaching 32 KiB. screen mode: no message is created; only `screen.snapshot` (≤ 4 Hz, changed rows only), and on exit the last screen is persisted as a single collapsed card |
+| Standard Event | Daemon AI module | §6.2 |
+| Detector | `bridge-pty/src/detect.rs` (new, AI-D9) | Applied only to the bottom 6 lines of the last screen: (1) line endings `[y/N]`, `(y/n)`, `[Y/n]`, (2) fixed phrases like `Press Enter`, (3) menus with numbered lists and a selection cursor (`❯`, `>`). Otherwise no card is created. Always `verificationLevel=detected` |
 
-- CLI 출력은 언제나 데이터다. JSON처럼 보여도 이벤트로 승격하지 않는다(SEC-APPR-05).
-- 조용함은 완료가 아니다. `room.activity{state:"quiet", sinceMs}`만 보내고 모바일은 "출력 멈춤 (완료 여부 확인 불가)"로 표시한다.
-- 출력 형식은 universal에서 언제나 `plain`이다. Markdown 렌더링은 어댑터가 `format:"markdown"`을 줄 때와, 사용자가 메시지별로 "Markdown으로 보기"를 켤 때만 한다.
-- 파일·이미지: 출력에 경로가 보여도 자동으로 읽거나 전송하지 않는다(CC G(100)).
-- **S8 메모 (S6a 리뷰, 비밀 입력 가림은 최소 구현만)**: 지금(S6a)은 `message.send{secret}` 항목이 쓰기 작업자에 넘어간 뒤 다음 Enter(`enter` 키나 비밀 아닌 메시지)까지, 아니면 `SECRET_MASK_FOR`(10초) 동안 바뀐 행의 텍스트를 기억해 두고, 같은 텍스트를 보이는 행을 `RawOutput`·`screen.snapshot`(전체 snapshot 포함)에서 빈 문자열과 `masked`로 보낸다. 큐 항목의 `Debug`는 본문을 숨긴다. 한계: 가림이 끝난 뒤 같은 행에 글자가 덧붙으면(텍스트가 달라지면) 원문이 다시 보이고, 행 단위라 한 행의 일부만 가리지 못하며, 쓰기 전 큐와 vt100 화면·scrollback 메모리에는 원문이 남고, S6b의 `screen.snapshot` JSON에는 아직 `masked` 필드가 없다. S8은 조립기 단계에서 비밀 입력 뒤의 echo 구간을 셀 단위로 추적해 `message.delta`·`message.output`·snapshot·영속 기록 모두에서 가리고, scrollback으로 밀려난 줄도 같은 규칙을 적용하며, 클라이언트 표시(`masked`)를 프로토콜에 넣는다.
+- CLI output is always data. Even when it looks like JSON, it is not promoted to an event (SEC-APPR-05).
+- Silence is not completion. Only `room.activity{state:"quiet", sinceMs}` is sent, and the mobile app shows "Output paused (completion cannot be confirmed)" (「출력 멈춤 (완료 여부 확인 불가)」).
+- The output format is always `plain` in universal. Markdown rendering is done only when the adapter sends `format:"markdown"`, and when the user turns on "View as Markdown" (「Markdown으로 보기」) for each message.
+- Files and images: even if a path appears in the output, it is not read or sent automatically (CC G(100)).
+- **S8 notes (S6a review, secret input masking is only a minimal implementation):** Right now (S6a), after a `message.send{secret}` item has been passed to the write worker, until the next Enter (the `enter` key or a non-secret message), or for `SECRET_MASK_FOR` (10 seconds), the text of changed rows is remembered, and rows showing the same text are sent from `RawOutput` and `screen.snapshot` (including the full snapshot) as an empty string with `masked`. The `Debug` output of queue items hides the body. Limitations: once masking ends, if characters are appended to the same row (the text changes), the original is shown again; because it works per row, it cannot mask only part of a row; before writing, the queue and the vt100 screen and scrollback memory still hold the original; and the `screen.snapshot` JSON in S6b does not yet have a `masked` field. S8 will track the echo span after secret input cell by cell in the assembler stage and mask it in `message.delta`, `message.output`, snapshots, and persisted records alike, apply the same rule to lines pushed out of scrollback, and add client display (`masked`) to the protocol.
 
-### 6.1a 응답 출처: CLI 세션 로그 (2026-12-11)
+### 6.1a Reply source: CLI session log (2026-12-11)
 
-화면 모드의 "마지막 화면 카드"는 Claude Code·Codex처럼 화면 전체가 UI인 CLI에서 입력 상자·footer·spinner·팁·프롬프트 echo·테두리까지 담는다. 그래서 `adapterKind`(프로필의 에이전트 정보, digest 밖, 표시·경로 선택용)가 `claude`·`codex`인 방은 그 CLI가 스스로 쓰는 JSONL 세션 로그에서 assistant 텍스트만 읽어 `message.output`으로 만든다(`crates/bridge-daemon/src/rooms/ai/reply/`). 어댑터마다 `LogFormat`(폴더·파일 이름·한 줄 해석) 하나, 공통 `ReplySource`(찾기·묶기·tail·상한) 하나다.
+In screen mode, the "last screen card" includes everything in CLIs like Claude Code and Codex where the whole screen is UI, including the input box, footer, spinner, tips, prompt echo, and borders. So for rooms whose `adapterKind` (agent information in the profile, outside the digest, used for display and path selection) is `claude` or `codex`, only the assistant text is read from the JSONL session log that the CLI itself writes, and turned into `message.output` (`crates/bridge-daemon/src/rooms/ai/reply/`). Each adapter has one `LogFormat` (folder, file name, single-line interpretation), and there is one shared `ReplySource` (find, group, tail, limits).
 
-| 어댑터 | 로그 | 한 줄 | 응답 |
+| Adapter | Log | One line | Reply |
 |---|---|---|---|
-| claude | `<CLAUDE_CONFIG_DIR 또는 ~/.claude>/projects/<slug>/<session>.jsonl`. slug: 작업 폴더의 ASCII 영문·숫자 외 문자를 UTF-16 단위마다 `-`로(`E:\AI_CHAT\chat-x` → `E--AI-CHAT-chat-x`, 실제 폴더로 확인). 200자 넘는 slug는 CLI가 해시로 줄이므로 출처 없음. 파일은 첫 프롬프트 때 생긴다 | `type`·`cwd`·`isSidechain`·`message{role,content}`. assistant 블록(thinking·text·tool_use)은 줄마다 따로 | main 대화(`isSidechain:false`) assistant 줄의 `text` 블록 |
-| codex | `<CODEX_HOME 또는 ~/.codex>/sessions/YYYY/MM/DD/rollout-*.jsonl`(UTC 어제·오늘·내일 폴더). 끝난 세션은 나중에 `.jsonl.zst`로 압축되며 읽지 않는다 | `{type, payload}`. `session_meta`·`turn_context`의 `payload.cwd` | `response_item` `message` `role:assistant`의 `output_text`(`event_msg.agent_message`는 같은 글이라 무시) |
-| gemini, generic | 없음(이 PC에 Gemini CLI가 없어 확인 불가) | — | 지금처럼 화면 조립기 |
+| claude | `<CLAUDE_CONFIG_DIR or ~/.claude>/projects/<slug>/<session>.jsonl`. slug: every character in the working folder that is not ASCII letter or digit becomes `-` per UTF-16 unit (`E:\AI_CHAT\chat-x` → `E--AI-CHAT-chat-x`, confirmed against the actual folder). A slug over 200 characters is shortened by the CLI into a hash, so there is no source. The file is created at the first prompt | `type`, `cwd`, `isSidechain`, `message{role,content}`. Assistant blocks (thinking, text, tool_use) are separate per line | `text` block of assistant lines in the main conversation (`isSidechain:false`) |
+| codex | `<CODEX_HOME or ~/.codex>/sessions/YYYY/MM/DD/rollout-*.jsonl` (folders for yesterday, today, and tomorrow in UTC). Finished sessions are later compressed to `.jsonl.zst` and are not read | `{type, payload}`. `payload.cwd` of `session_meta` and `turn_context` | `output_text` of `response_item` `message` with `role:assistant` (`event_msg.agent_message` is the same text, so it is ignored) |
+| gemini, generic | None (no Gemini CLI on this PC, so it cannot be checked) | — | Screen assembler, as now |
 
-묶는 규칙(모두 만족해야 그 방의 로그): (1) 폴더는 시작 때 승인된 프로필의 자식 환경과 방 자신의 작업 폴더(`cli_path` 형태)로만 정한다. CLI 출력이나 로그 내용의 경로는 쓰지 않는다. (2) CLI 고유 파일 이름, 링크 아닌 일반 파일, 프로세스 시작(spawn 직전 벽시계) 뒤 생성(파일 시각 정밀도 때문에 2초 여유). (3) 작업 폴더를 적은 모든 줄이 방 폴더와 같다(`\\?\` 접두사·끝 구분자 무시, Windows는 대소문자 무시). 다른 폴더가 한 줄이라도 나오면 그 파일을 버린다. (4) Bridge의 어떤 출처도 그 파일을 묶은 적이 없다(한 번 묶인 파일은 Bridge가 끝날 때까지 다시 묶이지 않음: 끝난 lane의 대화를 다른 lane이 다시 올리지 않게). (5) 이 세션의 파일이다(2026-12-11 리뷰 수정: 단체방의 모든 lane은 방의 한 폴더에서 돌고 같은 글을 받으므로 폴더·글만으로는 구분이 안 됨). **Claude Code**: Bridge가 시작마다 새 UUID를 만들어 `--session-id=<uuid>`로 넘기고(`reply::session_args`, MCP 인자와 같은 자리: 맨 앞, `node cli.js` 프로필은 진입 파일 바로 뒤; MCP 사용 여부와 무관; `adapterKind`로 고름 — digest 밖, MCP 인자와 같은 이유: 다른 종류면 그 CLI가 모르는 옵션을 거부할 뿐 실행 내용은 바뀌지 않음) `<slug>/<uuid>.jsonl` 하나만 본다. 글로 추측하지 않으며 그 파일 전체가 이 세션 것이다. 프로필 인자에 `--resume`·`-r`·`--continue`·`-c`·`--session-id`·`--fork-session`·`--from-pr`·`--teleport`(또는 `-cp` 같은 짧은 옵션 묶음)가 있으면 ID를 넣지 않고 출처도 없다(화면). **Codex**(`codex --help`·`codex exec --help`에 세션 ID·rollout 경로를 정하는 옵션이 없음): 파일 생성이 이 방의 첫 쓰기보다 2초 넘게 이르지 않고, 이 방이 쓴 텍스트(공백 접어 앞 64자)를 담은 user 메시지가 있으며, 그 텍스트를 **같은 폴더의 아직 묶이지 않은 다른 출처가 쓰지 않았다**(그런 줄은 아무것도 묶지 않음). 한 폴에서 두 파일이 함께 묶일 수 있으면 둘 다 묶지 않고 그 출처는 포기한다(화면; 추측보다 안전). 묶은 줄부터만 읽는다. 단체방에서 Codex lane 둘이 같은 글만 받는 동안은 둘 다 화면이고, 한 lane에만 간 글이 나오면 그 lane이 먼저 묶이고 다른 lane은 다음 글로 묶인다. **CLI 안의 `/clear`·`/new`·`/resume`**: CLI가 새 세션 파일을 스스로 만든다. 묶인 출처는 묶은 뒤 쓴 글 가운데 묶인 로그에 user 메시지로 아직 안 나온 것을 기억하고, 가장 오래된 것이 3초(`SWITCH_AFTER`) 지나면 같은 폴더에서 새 파일을 글로 찾는다(그 쓰기 2초 전 이후 생성, 아무도 묶지 않음, 그 글을 user 줄로 담음, 같은 폴더·같은 종류의 다른 미결·전환 중 출처가 같은 글을 쓰지 않음). 하나가 맞으면 그 파일로 옮기고 옛 파일은 은퇴(계속 taken), 둘이 함께 맞으면 그 lane은 화면으로 돌아간다.
+Grouping rules (all must hold for a log to belong to that room): (1) The folder is determined only by the child environment of the profile approved at startup and the room's own working folder (in `cli_path` form). Paths in CLI output or log contents are never used. (2) The CLI-specific file name, a regular file that is not a link, and created after process start (wall-clock just before spawn), with 2 seconds of allowance because of file timestamp precision. (3) Every line that records a working folder matches the room folder (ignoring the `\\?\` prefix and trailing separators; case-insensitive on Windows). If even one line shows a different folder, that file is discarded. (4) No Bridge source has ever grouped that file (a file once grouped is not grouped again until Bridge ends, so that a finished lane's conversation is not picked up again by another lane). (5) It is this session's file (2026-12-11 review fix: all lanes in a group room run in one folder of the room and receive the same text, so folder and text alone cannot tell them apart). **Claude Code**: Bridge creates a new UUID at every start and passes it as `--session-id=<uuid>` (`reply::session_args`, same place as MCP arguments: at the front, and for a `node cli.js` profile right after the entry file; regardless of whether MCP is used; chosen by `adapterKind`. It is outside the digest, for the same reason as the MCP arguments: a different kind only causes that CLI to reject an option it does not know, and does not change what runs). It looks only at the single file `<slug>/<uuid>.jsonl`. It never guesses from text, and that whole file belongs to this session. If the profile arguments include `--resume`, `-r`, `--continue`, `-c`, `--session-id`, `--fork-session`, `--from-pr`, `--teleport` (or bundled short options such as `-cp`), no ID is inserted and there is no source (screen). **Codex** (no session ID or rollout path option appears in `codex --help` or `codex exec --help`): a file creation no more than 2 seconds before this room's first write, a user message containing the text this room wrote (first 64 characters after collapsing whitespace), and that text has **not been written by another ungrouped source in the same folder** (lines like that group nothing). If two files in one folder could be grouped together, neither is grouped and that source is given up (screen; safer than guessing). Reading starts only from the grouped line onward. While two Codex lanes in a group room receive only the same text, both are screen; if text that went to only one lane appears, that lane is grouped first and the other lane is grouped with its next text. **`/clear`, `/new`, `/resume` inside the CLI**: the CLI creates a new session file on its own. The grouped source remembers texts it wrote after grouping that have not yet appeared as user messages in the grouped log, and when the oldest of them is 3 seconds old (`SWITCH_AFTER`), it looks for a new file in the same folder by text (created after 2 seconds before that write, grouped by no one, containing that text as a user line, and no other pending or switching source of the same folder and kind wrote the same text). If exactly one matches, it moves to that file and the old file retires (stays taken). If two match together, that lane goes back to screen.
 
-상한: 매 폴마다 읽기 전용으로 다시 연다(줄어들거나 바뀐 파일은 버림). 줄 1 MiB 넘으면 건너뜀, 폴 1회 파일당 1 MiB, 파일 64 MiB, 묶기 전 4 MiB, 파일 8개, 폴더당 이름 4096개. 바쁠 때(쓰기·응답 뒤 2분) 250 ms, 그 밖에는 2초마다 읽고, 아무것도 쓰기 전에는 읽지 않는다. 텍스트는 `sanitize_text`(제어·bidi·보이지 않는 문자 제거) 뒤 데이터로만 쓴다. 자식 입력·경로·이벤트로 쓰지 않는다. secret 메시지를 쓴 뒤 읽은 응답은 그다음 일반 텍스트가 묶인 로그에 user 메시지로 나타날 때까지 빈 `masked` 블록이다(비밀에 대한 응답이 다음 텍스트를 넘긴 뒤에 로그에 쓰일 수 있음; 비밀을 기억해 찾지 않으므로 fail closed).
+Limits: each poll reopens the file read-only (a file that has shrunk or changed is discarded). Lines over 1 MiB are skipped; per poll, 1 MiB per file; 64 MiB per file; 4 MiB before grouping; 8 files; 4096 names per folder. When busy (2 minutes after a write or reply), it reads every 250 ms; otherwise every 2 seconds; and it does not read before anything has been written. Text is treated only as data after `sanitize_text` (removing control, bidi, and invisible characters). It is never written to child input, paths, or events. After a secret message is written, the reply read is an empty `masked` block until normal text appears as a user message in the grouped log (a reply to a secret may be written to the log only after the next text has been passed; since it does not remember the secret and search for it, it fails closed).
 
-화면과의 관계: 로그가 묶인 동안 그 세대의 조립기 블록(delta·output·screen 카드)은 보내지 않는다. 화면 블록은 버리지 않는다(소유자 결정 2026-12-11; `ReplySource::screen`): 첫 텍스트 전(시작 화면)은 바로 보낸다. 쓴 글이 로그에 나오기를 기다리는 동안(묶기 전, 또는 묶인 로그에 아직 안 나온 글이 있을 때)은 붙잡아 두고, 20초 안에 나오면 버리고(로그가 대신함) 아니면 그 뒤로 보낸다(큐에 쌓인 글이 늦게 기록되면 잠시 화면과 로그가 겹칠 수 있음). 묶인 로그가 쓴 글을 모두 보인 동안만 블록을 보내지 않는다. 프로세스가 끝나면 붙잡은 것을 보낸다. 붙잡은 블록이 32개 또는 256 KiB에 이르면 그때까지 붙잡은 블록을 그대로(오래된 것부터) 보내고 다시 붙잡기 시작한다: 화면 출력은 버리지 않는다(소유자 결정 2026-12-11). `screen.snapshot`, 승인 카드 감지(`interaction.detected`), `room.activity`는 계속 화면에서 만든다.
+Relation to the screen: while a log is grouped, the assembler blocks of that generation (delta, output, screen card) are not sent. Screen blocks are not discarded (owner decision 2026-12-11; `ReplySource::screen`): before the first text (the starting screen), they are sent immediately. While waiting for a written text to appear in the log (before grouping, or while the grouped log has a text not yet shown), they are held, and if the text appears within 20 seconds they are discarded (the log replaces them); otherwise they are sent afterward (if queued text is recorded late, the screen and log may briefly overlap). Blocks are withheld only while the grouped log has shown all written text. When the process ends, held items are sent. When the held blocks reach 32 items or 256 KiB, all blocks held so far are sent as they are (oldest first) and holding starts again: screen output is not discarded (owner decision 2026-12-11). `screen.snapshot`, approval card detection (`interaction.detected`), and `room.activity` continue to be produced from the screen.
 
-**이어가기(소유자 요청 2026-12-11)**: AI 대화방 lane(같은 방·같은 에이전트)을 멈췄다 다시 시작하거나 Bridge를 다시 시작·재설치해도 그 lane의 CLI 대화가 이어진다.
-- **기록**: lane마다 store의 선택 상태 행 `ai_lane_sessions`(sealed, root가 덮음, 감사 기록 없음, 키는 lane room id; `bridge_storage::ai_group::LaneSessionRecord{adapterKind, session, log}`)에 둔다. lane이 처음 `active`가 되면 "시작한 적 있음"(세션 없음)을 적는다. 출처가 파일을 묶을 때마다(첫 파일, `/clear`·`/new`·`/resume` 뒤 옮겨 간 파일; `LogFormat::remember`) 그 파일의 세션을 적는다. Claude는 `<uuid>.jsonl`의 UUID만, Codex는 rollout 이름 끝의 UUID와 `sessions` 아래 상대 경로(`YYYY/MM/DD/rollout-…-<uuid>.jsonl`). lane이 지워지면(참여자 제거·방 삭제) 같은 커밋에서 기록도 지워진다(`ai_group::settle`). 기록은 Bridge 자신이 묶은 파일에서만 나온다. 휴대폰이 보낸 값, CLI 출력·로그 내용의 경로는 쓰지 않는다. 데몬은 기록을 메모리에 두고(`StoreLaneSessions`) 그룹 연결 때 store에서 읽으며, 바뀔 때마다 한 작업이 차례대로 store에 쓴다. 연결 전에 적은 것은 연결 때 쓴다. store가 거절한 쓰기는 그 lane의 다음 기록 때(같은 값이어도) 다시 쓴다. 지워진 lane의 메모리 기록도 지운다(`reconcile`). 파일 생성 시각이 없는 파일 시스템(statx 없는 Linux)에서도 이어가며, 그때는 길이로만 파일이 바뀌었는지 본다.
-- **다음 시작**(`reply::plan_session`): **Claude Code**는 기록된 UUID의 `<config>/projects/<slug>/<uuid>.jsonl`이 링크 아닌 일반 파일로 있으면 새 `--session-id` 대신 `--resume=<uuid>`(`claude --help` 2.1.345: `-r, --resume [value]`, `--fork-session` 없으면 같은 ID·같은 파일)를 같은 자리에 넣는다. **Codex**는 기록된 rollout(`.jsonl` 그대로; 그사이 `.zst`로 압축됐으면 없는 것으로 보고 새로 시작하며 알림 한 번. 끝부터 묶을 수 없어 옛 응답이 다시 올라올 수 있으므로)이 있으면 `resume <uuid>`(`codex resume --help` 0.175: `codex resume [OPTIONS] [SESSION_ID] [PROMPT]`, `codex`와 같은 옵션)를 맨 앞(MCP 인자보다 앞, 하위 명령이 먼저)에 넣는다. 프로필 인자에 Codex 하위 명령(`exec`·`resume`·`fork` 등)이 있으면 이어가지 않는다. `--last`는 쓰지 않는다(폴더가 방마다 달라도 같은 방의 다른 lane과 섞일 수 있음). UUID는 확인한 뒤에만 argv에 들어가고, 경로는 CLI 자신의 폴더 아래에서 확인한 이름으로만 만든다. **Gemini CLI**·generic은 이어가지 않는다(이 PC에 Gemini CLI가 없어 `--resume`·`--checkpoint`를 확인할 수 없고, 응답 출처도 없음). 다른 `adapterKind`로 바뀐 lane의 기록도 쓰지 않는다.
-- **출처**: 이어가는 시작은 그 로그를 곧바로 묶고 **현재 끝부터** 읽는다(규칙 (2)의 "시작 뒤 생성"과 (5)는 Bridge 자신의 기록이 이름을 정했으므로 적용하지 않음. (3)은 그대로. (4)는 같은 lane의 이전 시작이 묶었던 파일만 다시 묶을 수 있고, 다른 방이 묶은 파일은 묶지 않음). 첫 쓰기 전에 CLI가 로그에 덧붙인 줄은 옛 대화로 보고 건너뛴다. 그래서 옛 응답이 새 메시지로 다시 올라오지 않는다. 첫 쓰기 전에는 화면이 평소처럼 지나간다(실패한 재개가 보이도록). 그 뒤 `/clear` 등으로 옮겨 가면 위 규칙대로 새 파일을 따라가고 그 세션을 다시 적는다.
-- **실패**: 기록된 로그가 없으면 새 세션(`--session-id`)으로 시작하고 방에 알림 한 번(`NOTICE_LOST`)을 남기며, 기록은 "세션 없음"이 된다. 이어가기로 시작한 프로세스가 아무것도 쓰기 전 30초(`RESUME_GRACE`) 안에 스스로 끝나면 그 대화를 잊고 알림 한 번(`NOTICE_RESUME_FAILED`)을 남긴다. 다시 시작하는 것은 사람이 한다(자동 재시작 없음, SEC-TALK-03). 사람이 멈춘 경우는 실패로 보지 않는다.
-- **새 대화**: 따로 UI를 두지 않는다. 채팅에서 `/clear`(또는 `/new`)를 보내면 CLI가 새 세션을 만들고, 출처가 그 파일로 옮겨 가며 기록도 바뀐다. 다음 시작은 그 새 세션을 이어간다.
-- **시작 배너**(소유자 요청 2026-12-11): 기록이 이미 있는 lane(두 번째 시작부터)은 첫 입력(텍스트·비밀·키·카드 응답 모두)을 쓰기 전까지 화면의 닫힌 블록을 붙잡고 delta를 보내지 않는다. 첫 입력 때, 또는 입력 없이 `active` 뒤 20초(`START_HOLD`, 방 시계)가 지나면 붙잡은 블록 가운데 배너만 버리고 나머지는 그대로(게이트 없이, 오래된 것부터) 보낸다(검토 M2: 프로세스가 끝나지 않고 띄운 "Invalid API key · run /login", 없는 모델, 이어가기 대체 같은 오류·경고가 사라지지 않도록). 배너 판단은 보수적이다(`start_banner`): 모든 줄이 빈 줄·가로줄·상자 테두리·로고(글자·숫자 없음)·버전(`2.1.345`, `v0.46`, 모델의 `5.5`)·`model:`/`directory:`/`cwd:` 줄·폴더 경로·시작 안내(`Welcome`·`Tips`·`To get started`로 시작하는 줄과 그 뒤 줄, `/명령` 안내)일 때만 배너다. 오류·경고 말(`error`·`fail`·`invalid`·`warn`·`not found`·`/login`·`unable`·`⚠` 등, `problem_text`)이 있으면 배너처럼 보여도 보낸다. 20초 뒤 새 블록은 붙잡지 않는다. 프로세스가 스스로 먼저 끝나면 붙잡은 것을 모두 보낸다(실패가 보이도록). 32개·256 KiB에 이르면 그대로 보낸다. 승인 카드(`interaction.detected`: 폴더 신뢰·로그인·커서 메뉴)는 블록이 아니어서 그대로 간다. 첫 시작이라도 첫 입력 전 블록에서는 가로줄만 있는 줄(`─`·`━`·`═`·`-`·`_`·`=` 등 세 글자 이상)을 뺀다(휴대폰에서 긴 밑줄로 보임). 가로줄만 있는 블록은 빼되, 그 블록의 delta가 이미 나갔으면(응답 출처 없는 방의 첫 시작) 그대로 보낸다(검토 M1: 휴대폰 말풍선이 열린 채 남지 않도록).
+**Resume (owner request 2026-12-11)**: Even if an AI group room lane (same room, same agent) is stopped and started again, or Bridge is restarted or reinstalled, that lane's CLI conversation continues.
+- **Recording**: For each lane, it is kept in the store's selection state row `ai_lane_sessions` (sealed, covered by root, no audit record, key is the lane room id; `bridge_storage::ai_group::LaneSessionRecord{adapterKind, session, log}`). When a lane first becomes `active`, "has been started before" (no session) is recorded. Each time a source groups a file (the first file, and a file moved to after `/clear`, `/new`, or `/resume`; `LogFormat::remember`), the session of that file is recorded. For Claude it is only the UUID of `<uuid>.jsonl`; for Codex it is the UUID at the end of the rollout name and the relative path under `sessions` (`YYYY/MM/DD/rollout-…-<uuid>.jsonl`). When a lane is deleted (participant removed or room deleted), its record is deleted in the same commit (`ai_group::settle`). The record comes only from files that Bridge itself grouped. Values sent by the phone, and paths in CLI output or log contents, are not used. The daemon keeps the records in memory (`StoreLaneSessions`), reads them from the store when the group connects, and whenever they change, a task writes them to the store in order. Things recorded before connecting are written at connection time. A write rejected by the store is written again at that lane's next recording (even if the value is the same). Memory records of deleted lanes are also deleted (`reconcile`). Even on file systems without file creation time (Linux without statx), continuation still works, and in that case only the length is used to see whether the file changed.
+- **Next start** (`reply::plan_session`): **Claude Code**: if the recorded UUID's `<config>/projects/<slug>/<uuid>.jsonl` exists as a regular, non-link file, `--resume=<uuid>` (`claude --help` 2.1.345: `-r, --resume [value]`; without `--fork-session` it is the same ID and the same file) is inserted in the same place instead of a new `--session-id`. **Codex**: if the recorded rollout exists (as `.jsonl` as is; if it was compressed to `.zst` in the meantime, it is treated as missing, a new session starts, and a notice is given once. Because it cannot be grouped from the end, old replies may appear again), `resume <uuid>` (`codex resume --help` 0.175: `codex resume [OPTIONS] [SESSION_ID] [PROMPT]`, same options as `codex`) is inserted at the very front (before MCP arguments; subcommands come first). If the profile arguments contain a Codex subcommand (`exec`, `resume`, `fork`, etc.), it does not continue. `--last` is not used (even if folders differ per room, it may mix with other lanes of the same room). A UUID enters argv only after it has been verified, and paths are built only from names confirmed under the CLI's own folder. **Gemini CLI** and generic do not continue (no Gemini CLI on this PC, so `--resume` and `--checkpoint` cannot be verified, and there is no reply source). Records of a lane changed to a different `adapterKind` are not used either.
+- **Source**: A continued start groups that log immediately and reads from **the current end** (the "created after start" in rule (2) and rule (5) do not apply, because Bridge's own record determined the name; rule (3) still applies; rule (4) means only the file grouped by an earlier start of the same lane can be grouped again, and files grouped by another room are not grouped). Lines the CLI appends to the log before the first write are treated as old conversation and skipped, so old replies are not shown again as new messages. Before the first write, the screen passes through as usual (so that a failed resume is visible). After that, if it moves on via `/clear` or similar, it follows the new file per the rules above and records that session again.
+- **Failure**: If no recorded log exists, it starts a new session (`--session-id`), leaves one notice in the room (`NOTICE_LOST`), and the record becomes "no session". If a process started to resume ends on its own within 30 seconds (`RESUME_GRACE`) before writing anything, it forgets that conversation and leaves one notice (`NOTICE_RESUME_FAILED`). Restarting is done by a person (no automatic restart, SEC-TALK-03). A case where a person stopped it is not treated as a failure.
+- **New conversation**: No separate UI is provided. When `/clear` (or `/new`) is sent in the chat, the CLI creates a new session, the source moves to that file, and the record changes. The next start continues that new session.
+- **Start banner** (owner request 2026-12-11): For a lane that already has a record (from the second start onward), the closed block of the screen is held and no delta is sent until the first input (text, secret, key, or card response, all of them) is written. At the first input, or 20 seconds (`START_HOLD`, room clock) after `active` with no input, only the banner among the held blocks is discarded, and the rest are sent as they are (no gate, oldest first) (review M2: so that errors and warnings such as "Invalid API key · run /login", a nonexistent model, or a resume fallback that appear while the process has not exited do not disappear). Banner judgment is conservative (`start_banner`): it is a banner only when every line is an empty line, a horizontal rule, a box border, a logo (no letters or digits), a version (`2.1.345`, `v0.46`, the `5.5` of a model), a `model:`/`directory:`/`cwd:` line, a folder path, or a start guide (lines beginning with `Welcome`, `Tips`, or `To get started`, and the lines after them, or `/command` guidance). If error or warning words (`error`, `fail`, `invalid`, `warn`, `not found`, `/login`, `unable`, `⚠`, etc., `problem_text`) are present, it is sent even if it looks like a banner. After 20 seconds, new blocks are not held. If the process ends on its own first, everything held is sent (so that failures are visible). When it reaches 32 items or 256 KiB, it is sent as is. Approval cards (`interaction.detected`: folder trust, login, cursor menus) are not blocks, so they are sent as is. Even on the first start, in blocks before the first input, lines consisting only of horizontal rules (three or more of `─`, `━`, `═`, `-`, `_`, `=`, etc.) are removed (so that long underlines do not appear on the phone). A block made only of horizontal rules is removed, except that if its delta has already been sent (the first start of a room with no reply source), it is sent as is (review M1: so that the phone's message bubble is not left open)
 
-**턴 끝 표시(2026-12-11, 단체방 이어 답하기 §6.1).** 묶인 로그의 한 줄이 "이 턴이 끝났다"를 알린다. Claude Code: main 대화 assistant 줄의 `message.stop_reason`이 `end_turn`·`stop_sequence`·`max_tokens`·`refusal`(도구를 부르는 `tool_use`는 끝이 아님), 또는 내용이 `[Request interrupted by user`로 시작하는 user 줄(Esc 중단). sub-agent(`isSidechain:true`)·system 줄은 아님. Codex: `event_msg`의 `payload.type`이 `task_complete`·`turn_aborted`. 이어가기의 첫 쓰기 전 줄(옛 대화)은 세지 않는다. 출처는 셈만 내고(`ReplySource::take_turn_ends`), actor가 내부 이벤트 `AiEvent::ReplyMark{Bound|Unbound|TurnEnd}`로 알린다. 이 이벤트는 저장·전송되지 않으며 `message.output`을 바꾸지 않는다(단체방의 차례 판단에만 씀). 이 항목 이름들은 CLI 소스·로컬 로그로 정했으나 모든 버전에서 확인되지는 않았다: 표시가 오지 않으면 단체방 §6의 10분·30분 시계가 차례를 넘긴다.
+**Turn-end marker (2026-12-11, group room reply-in-turn §6.1).** A line in the grouped log signals that "this turn has ended". Claude Code: the `message.stop_reason` of an assistant line in the main conversation is `end_turn`, `stop_sequence`, `max_tokens`, or `refusal` (`tool_use`, which calls a tool, is not an end), or it is a user line whose content starts with `[Request interrupted by user` (Esc interrupt). Sub-agent (`isSidechain:true`) and system lines do not count. Codex: `payload.type` of `event_msg` is `task_complete` or `turn_aborted`. Lines before the first write of a resume (old conversation) are not counted. The source only counts these (`ReplySource::take_turn_ends`), and the actor reports them with the internal event `AiEvent::ReplyMark{Bound|Unbound|TurnEnd}`. This event is not stored or sent and does not change `message.output` (it is used only for turn-taking decisions in the group room). The names of these items were chosen from the CLI source and local logs, but they have not been confirmed in every version: if the marker does not arrive, the 10-minute and 30-minute clocks in group room §6 pass the turn on.
 
-남은 위험: (a) Codex lane 둘이 같은 글을 받은 뒤 한쪽 출처가 묶기 전에 끝나면 그 파일은 다른 lane이 같은 글로 묶을 수 있다(끝난 출처의 글은 대기 목록에서 빠짐). (b) 로그가 화면 대신 보내는 것: assistant 텍스트(API 오류·한도 메시지는 CLI가 `isApiErrorMessage` assistant 기록으로 남김), 소유자 명령의 출력(Claude `<bash-stdout>`/`<bash-stderr>`·`<local-command-stdout>`/`<local-command-stderr>`, Codex `exec_command_end` `source:"user_shell"`)은 코드 블록 말풍선, CLI 알림(Claude `system` `informational`·`api_error`·`away_summary`·level warning/error, Codex `event_msg` `error`·`stream_error`·`warning`)은 일반 말풍선. 이 밖에 화면에만 보이는 것은 묶인 동안 보이지 않을 수 있다. Codex 항목 이름은 실제 rollout으로 확인하지 못했다(장치 검증 필요). (c) 휴대폰: 1:1 AI 방은 `room.activity`가 출력 중(quiet 아님)인 동안 대화 끝에 점 세 개(`ai-working`), 단체방은 기존 typing 점(전달 뒤 첫 출력 전). `room.activity`는 화면 출력에서 게이트 앞에서 나가므로 로그가 묶여도 계속 흐른다.
+Remaining risks: (a) If, after two Codex lanes have received the same text, one source ends before grouping, that file could be grouped with the same text by the other lane (the ended source's text is removed from the waiting list). (b) What the log sends in place of the screen: assistant text (API errors and limit messages are recorded by the CLI as `isApiErrorMessage` assistant records), and output of owner commands (Claude `<bash-stdout>`/`<bash-stderr>` and `<local-command-stdout>`/`<local-command-stderr>`, Codex `exec_command_end` with `source:"user_shell"`) is shown as code-block bubbles; CLI notices (Claude `system` `informational`, `api_error`, `away_summary`, level warning/error; Codex `event_msg` `error`, `stream_error`, `warning`) are shown as regular bubbles. Anything else that is visible only on the screen may not be visible while the log is grouped. The Codex item names have not been confirmed against an actual rollout (device verification needed). (c) Phone: for 1:1 AI rooms, three dots (`ai-working`) appear at the end of the conversation while `room.activity` is output (not quiet); for group rooms, the existing typing dots appear (after delivery and before the first output). `room.activity` is sent before the gate for screen output, so it continues to flow even while the log is grouped.
 
-### 6.2 서버 → 클라이언트 이벤트 (모두 `"v":1`)
-| 이벤트 | 영속 | payload 요지 |
+### 6.2 Server → client events (all `"v":1`)
+| Event | Persistent | Payload summary |
 |---|---|---|
-| `room.state` | 단계 변화만 | `{roomId, kind:"ai", phase: validating/starting/awaiting_ready/active/ended/interrupted/failed, generation, sessionId, inputLocked, lease{mine, holderName?, expiresAt?}, pty{rows,cols}, access:"workdir", shell:bool, profileName}` |
-| `room.create.failed` | 아니오(요청 기기) | `{stage, code, osCode?}` |
-| `message.user` | 예 | `{messageId, deviceId, text 또는 redacted:true, clientRequestId}` |
-| `message.delivery` | 예 | `{messageId, state: queued/sent/failed/delivery_unknown}` |
-| `message.delta` | 아니오 | `{messageId, text, replaceFrom?}` |
-| `message.output` | 예 | `{messageId, origin:"cli", format:"plain", text ≤ 32 KiB, confidence:"normal"/"low", truncated}` |
-| `screen.snapshot` | 아니오 | `{generation, rev, rows:[{i, text}], cursor, alt}` |
-| `room.activity` | 아니오 | `{state:"output"/"quiet", sinceMs}` |
-| `interaction.detected` / `approval.request` | 예 | PROTOCOL §4 형식 + `screenDigest`(감지 영역) |
-| `interaction.resolved` / `approval.resolved` | 예 | `{requestId, state, deviceId}` |
-| `lease.lost` | 아니오 | `{roomId, byDeviceName}` |
-| `session.ended` | 예 | `{generation, exitCode?, reason: exited/killed/bridge_restart/identity}` |
-| `stream.gap` | 아니오 | 기존 재사용 |
+| `room.state` | Only on phase change | `{roomId, kind:"ai", phase: validating/starting/awaiting_ready/active/ended/interrupted/failed, generation, sessionId, inputLocked, lease{mine, holderName?, expiresAt?}, pty{rows,cols}, access:"workdir", shell:bool, profileName}` |
+| `room.create.failed` | No (requesting device) | `{stage, code, osCode?}` |
+| `message.user` | Yes | `{messageId, deviceId, text or redacted:true, clientRequestId}` |
+| `message.delivery` | Yes | `{messageId, state: queued/sent/failed/delivery_unknown}` |
+| `message.delta` | No | `{messageId, text, replaceFrom?}` |
+| `message.output` | Yes | `{messageId, origin:"cli", format:"plain", text ≤ 32 KiB, confidence:"normal"/"low", truncated}` |
+| `screen.snapshot` | No | `{generation, rev, rows:[{i, text}], cursor, alt}` |
+| `room.activity` | No | `{state:"output"/"quiet", sinceMs}` |
+| `interaction.detected` / `approval.request` | Yes | PROTOCOL §4 format + `screenDigest` (detection area) |
+| `interaction.resolved` / `approval.resolved` | Yes | `{requestId, state, deviceId}` |
+| `lease.lost` | No | `{roomId, byDeviceName}` |
+| `session.ended` | Yes | `{generation, exitCode?, reason: exited/killed/bridge_restart/identity}` |
+| `stream.gap` | No | Reuse existing |
 
-### 6.3 승인 왕복 (CC F(83-92), §14)
+### 6.3 Approval round trip (CC F(83-92), §14)
 ```
-CLI 화면 → 감지기/어댑터 → ApprovalEngine.create (source=pty_detected|cli_adapter|bridge)
-  → interaction.detected / approval.request (영속, 해당 방 view 기기 모두에게)
-  → 모바일 선택: approval.response{requestId, selectedOptionId, actionDigest}  (허용 + signAllow면 approval.sign 선행)
-  → 서버 검사: principal, room ACL exec + 기기 room.approve, lease, 현재 generation/sessionId,
-               미만료, 선택지 ∈ 실제 선택지, 감지 영역 screenDigest가 지금 화면과 같음(아니면 stale), CAS pending→consumed
-  → 입력 큐에 서버 매핑 바이트(optionId→bytes) 넣음
-  → 쓰기 작업자 write_input 성공: sent ("응답 전송됨") / 5초 초과·오류: delivery_unknown (재전송 없음)
-  → 액터가 5초 안에 감지 영역이 바뀐 것을 보면 handled ("CLI가 처리함"), 아니면 unconfirmed ("전송됨, 처리 확인 안 됨")
+CLI screen → detector/adapter → ApprovalEngine.create (source=pty_detected|cli_adapter|bridge)
+  → interaction.detected / approval.request (persistent, to all devices with view on that room)
+  → mobile selection: approval.response{requestId, selectedOptionId, actionDigest}  (for allow + signAllow, approval.sign comes first)
+  → server check: principal, room ACL exec + device room.approve, lease, current generation/sessionId,
+               not expired, option ∈ actual options, detection area screenDigest same as current screen (otherwise stale), CAS pending→consumed
+  → server-mapped bytes (optionId→bytes) put into input queue
+  → write worker write_input succeeds: sent ("Response sent" (「응답 전송됨」)) / over 5 seconds or error: delivery_unknown (no resend)
+  → if the actor sees the detection area change within 5 seconds: handled ("CLI handled it" (「CLI가 처리함」)), otherwise unconfirmed ("Sent, handling not confirmed" (「전송됨, 처리 확인 안 됨」))
 ```
-- 상태: `pending → consumed → sent → handled|unconfirmed`, 실패하면 `delivery_unknown`, 그 밖에 `stale`(프로세스 종료, generation 변경, 화면 변경), `expired`(기본 300초). `approval.rs`의 `ApprovalState`에 `Handled`와 `Unconfirmed`를 추가한다.
-- crash 경계: `message.user`와 `message.delivery{queued}`를 먼저 영속하고 그다음 쓴다. 재시작 때 끝 상태가 없는 항목은 모두 `delivery_unknown`으로 영속한다.
-- 재접속: 대기 중 요청은 메모리에 있고 replay로 카드가 다시 보이며 상태는 `room.state`와 대조한다. Bridge가 재시작되면 모두 stale이다.
-- CLI가 "이미 사용자가 승인했다"고 출력해도 출력일 뿐이다. 승인 상태를 바꾸는 것은 Bridge 엔진뿐이다.
-- 서명(AI-D4): `ChallengeKind::AiApprove = "ai.approve"`를 추가한다. approve-v1 서명 입력 형식은 그대로 두고 필드만 채운다: `target`=프로필 이름, `profileId/profileDigest`=실행 프로필, `cwd`=선택한 작업 폴더, `text`=`rawExcerpt`, `requestId`=승인 requestId, `keyId·hostKey`="". Kotlin·Swift는 새 kind를 표시하도록 고치고 시험 벡터를 추가한다.
-- 기본 자동 승인은 없다. Bridge는 CLI가 승인 없이 하는 일을 막지 못한다. 이 사실을 프로필 등록 화면과 THREAT_MODEL에 적는다.
-- **열린 질문에는 채팅 텍스트를 쓰지 않는다 (SEC-PROC-12, 2026-12-11).** CLI 화면에 서버가 답 바이트를 만들 수 있는 질문(번호 메뉴·커서 메뉴·`Press Enter`·커서 줄의 y/n, 곧 카드에 선택지가 있는 것)이 떠 있으면, 차례가 온 텍스트 입력(1:1 `message.send`, 단체방 lane 전달, 작업 실행의 입력)은 쓰지 않고 `message.delivery{failed, reason:"interaction_pending"}`가 된다(대기열에 다시 넣지 않음, 소유자가 카드로 답한 뒤 다시 보냄). 판단은 쓰기 직전(`hand_over`, 방 잠금 안)에 한다: 감지되어 떠 있는 질문, 또는 아직 카드가 되기 전(§6.1 `DETECT_SETTLE`)이라도 지금 화면에서 찾은 같은 종류의 질문. 키(`message.key`)와 카드 답은 그대로 간다. 감지를 끈 프로필(`detectors: off`)과 셸 방은 질문을 찾지 않으므로 이 보호도 없다. 선택지가 없는 카드(서버가 답을 못 만드는 y/n)에는 예전처럼 텍스트로 답할 수 있다. 번호 메뉴는 항목 줄이 CLI 폭을 넘어 다음 줄로 접혀도(라벨 열까지 들여 쓴 줄) 메뉴로 보고, 메뉴 아래에 키 안내 줄(`enter continue · esc skip` 등)이 있으면 커서 위치와 상관없이 메뉴로 본다(전체 화면 CLI는 커서를 숨긴 채 아무 데나 둔다). 번호 메뉴의 답은 숫자 하나뿐이다(Enter 없음).
+- States: `pending → consumed → sent → handled|unconfirmed`; on failure `delivery_unknown`; otherwise `stale` (process ended, generation changed, screen changed) and `expired` (default 300 seconds). Add `Handled` and `Unconfirmed` to `ApprovalState` in `approval.rs`.
+- Crash boundary: `message.user` and `message.delivery{queued}` are persisted first, then written. On restart, every item without a final state is persisted as `delivery_unknown`.
+- Reconnect: a pending request is in memory, the card reappears through replay, and its state is checked against `room.state`. If Bridge restarts, all of them become stale.
+- Even if the CLI prints "the user has already approved", that is just output. Only the Bridge engine changes approval state.
+- Signing (AI-D4): add `ChallengeKind::AiApprove = "ai.approve"`. Keep the approve-v1 signing input format as is and fill in the fields: `target` = profile name, `profileId/profileDigest` = execution profile, `cwd` = selected working folder, `text` = `rawExcerpt`, `requestId` = approval requestId, `keyId·hostKey` = "". Kotlin and Swift are changed to display the new kind, and test vectors are added.
+- There is no automatic approval by default. Bridge cannot prevent what the CLI does without approval. This fact is written on the profile registration screen and in THREAT_MODEL.
+- **Do not use chat text for open questions (SEC-PROC-12, 2026-12-11).** When a question that the server can produce answer bytes for is showing on the CLI screen (numbered menu, cursor menu, `Press Enter`, y/n on a cursor line, i.e., one whose card has options), text input whose turn has come (1:1 `message.send`, group room lane delivery, input of a task run) is not written, and becomes `message.delivery{failed, reason:"interaction_pending"}` (not put back in the queue; the owner resends after answering the card). The decision is made just before writing (`hand_over`, inside the room lock): a question that has been detected and is showing, or even one not yet a card (§6.1 `DETECT_SETTLE`) but found on the current screen as the same kind of question. Keys (`message.key`) and card answers pass through as they are. A profile with detection turned off (`detectors: off`) and shell rooms do not look for questions, so this protection does not apply to them. Cards without options (y/n that the server cannot build an answer for) can still be answered with text as before. A numbered menu is treated as a menu even when item lines wrap onto the next line past the CLI width (indented to the label column), and if a key guide line (such as `enter continue · esc skip`) is below the menu, it is treated as a menu regardless of cursor position (full-screen CLIs hide the cursor and leave it anywhere). The answer to a numbered menu is only one digit (no Enter).
 
-### 6.4 클라이언트 → 서버 (AI 방)
-| type | payload | 권한(기기 / 방 ACL) |
+### 6.4 Client → server (AI room)
+| type | payload | Permission (device / room ACL) |
 |---|---|---|
 | `room.create` | `{profileId, name, cwdIndex?}` | `room.create` / — |
 | `room.ready` | `{roomId, generation}` | `room.write` / `connect` |
@@ -325,107 +325,107 @@ CLI 화면 → 감지기/어댑터 → ApprovalEngine.create (source=pty_detecte
 | `message.key` | `{roomId, key}` | `room.write` / `exec` + lease |
 | `room.resize` | `{roomId, rows, cols}` | `room.write` / `exec` + lease |
 | `lease.acquire` / `lease.release` | `{takeover?:bool}` | `room.write` / `exec` |
-| `approval.response`, `approval.sign` | 기존 | `room.approve` / `exec` |
-| `interaction.input` | `{interactionId, optionId}` 또는 `{interactionId, text}` | `room.write` / `exec` + lease |
+| `approval.response`, `approval.sign` | Existing | `room.approve` / `exec` |
+| `interaction.input` | `{interactionId, optionId}` or `{interactionId, text}` | `room.write` / `exec` + lease |
 | `history.page` | `{roomId, beforeSeq, limit}` | `room.read` / `view` |
-| `room.delete` | 기존 | 기존 |
+| `room.delete` | Existing | Existing |
 
-모든 명령은 envelope `roomId`와 payload `roomId`가 같아야 한다(다르면 `proto.invalid`).
+For every command, the envelope `roomId` and the payload `roomId` must be the same (if they differ, `proto.invalid`).
 
-## 7. 모바일 AI 방 화면 범위 (E9)
+## 7. Mobile AI room screen scope (E9)
 
-| 파일(예정) | 내용 |
+| File (planned) | Content |
 |---|---|
-| `lib/protocol/rooms.dart` | `RoomKind.ai('ai')` 추가, 모르는 kind는 목록에서 숨김 |
-| `lib/protocol/ai_events.dart` | §6.2 파서(`StrictJsonReader`, 상한) |
-| `lib/session/sync_client.dart` | hwm, `historyEpoch`, replay와 snapshot, 빈 구간 감지. 메모리 캐시만 |
-| `lib/session/ai_room_model.dart` | 단계, lease, 큐 상태, 메시지 목록(delta 합치기), 초안 |
-| `lib/ui/screens/ai_room_screen.dart` | 채팅 형식: CLI 메시지는 왼쪽, 내 메시지는 오른쪽. 진행 중 메시지는 커서 표시. 상단에 프로필 이름, 단계, "작업 폴더 지정 · 격리 아님" 배지, 셸 배지, lease 표시 |
-| `lib/ui/widgets/terminal_screen_view.dart` | `screen.snapshot` 고정폭 보기. screen 모드에서는 자동으로 펼침 |
+| `lib/protocol/rooms.dart` | Add `RoomKind.ai('ai')`; unknown kinds are hidden from the list |
+| `lib/protocol/ai_events.dart` | §6.2 parser (`StrictJsonReader`, limits) |
+| `lib/session/sync_client.dart` | hwm, `historyEpoch`, replay and snapshot, empty gap detection. Memory cache only |
+| `lib/session/ai_room_model.dart` | Phase, lease, queue state, message list (merging deltas), draft |
+| `lib/ui/screens/ai_room_screen.dart` | Chat format: CLI messages on the left, my messages on the right. In-progress messages show a cursor. At the top: profile name, phase, "Working folder specified · not isolated" (「작업 폴더 지정 · 격리 아님」) badge, shell badge, lease indicator |
+| `lib/ui/widgets/terminal_screen_view.dart` | Fixed-width view of `screen.snapshot`. Automatically expands in screen mode |
 | `lib/ui/widgets/key_bar.dart` | Enter, Esc, ↑, ↓, Tab, Ctrl+C, y, n |
-| `lib/ui/widgets/interaction_card.dart` | Detected: "감지된 입력 요청 (검증 안 됨)", 원문, 실제 선택지, "직접 입력". Verified: 기존 `approval_sheet.dart` 재사용과 서명 |
-| `lib/ui/widgets/delivery_chip.dart` | 대기 / 응답 전송됨 / CLI가 처리함 / 처리 확인 안 됨 / 전달 불확실(다시 보내지 않음) / 만료 / 무효 |
-| `lib/ui/widgets/safe_markdown.dart` | 자체 subset: 문단, 제목, 목록, 굵게·기울임, 인라인 코드, 코드 블록. HTML·이미지 없음. 링크는 글자로만 보이고 누르면 전체 URL과 복사만 제공 |
-| `lib/ui/screens/ai_room_create_screen.dart` | 프로필 선택, 작업 폴더 선택, 이름. awaiting_ready 화면에서 첫 출력을 보고 "시작 확인" |
-| 초안(H6) | 연결이 끊겼거나 입력이 잠겼으면 보내지 않고 초안으로 둔다. 자동 전송하지 않는다 |
-| 비밀 입력 | 기존 `secret_input.dart` 규칙 그대로, `message.send{secret:true}`, 기록하지 않음 |
+| `lib/ui/widgets/interaction_card.dart` | Detected: "Detected input request (not verified)" (「감지된 입력 요청 (검증 안 됨)」), original text, actual options, "Type directly" (「직접 입력」). Verified: reuse existing `approval_sheet.dart` and signing |
+| `lib/ui/widgets/delivery_chip.dart` | Waiting / Response sent (「응답 전송됨」) / CLI handled it (「CLI가 처리함」) / Handling not confirmed (「처리 확인 안 됨」) / Delivery uncertain, not resent (「전달 불확실(다시 보내지 않음)」) / Expired (「만료」) / Invalid (「무효」) |
+| `lib/ui/widgets/safe_markdown.dart` | Own subset: paragraphs, headings, lists, bold/italic, inline code, code blocks. No HTML or images. Links appear as text only; tapping offers only the full URL and copy |
+| `lib/ui/screens/ai_room_create_screen.dart` | Profile selection, working folder selection, name. On the awaiting_ready screen, look at the first output and "Confirm start" (「시작 확인」) |
+| Draft (H6) | If the connection is lost or input is locked, do not send; keep as a draft. No automatic sending |
+| Secret input | Existing `secret_input.dart` rules as is, `message.send{secret:true}`, not recorded |
 
-빼는 것(v1): 파일·이미지 첨부, 알림 푸시, 오프라인 기록 캐시, 여러 방 동시 화면.
+Out of scope (v1): attaching files and images, push notifications, offline record cache, simultaneous screens for multiple rooms.
 
-## 8. 격리 표시 원칙 (F1~F6, ADR-0003)
+## 8. Isolation display principles (F1~F6, ADR-0003)
 
-- 실제 OS·컨테이너·VM 경계와 탈출 시험(SEC-ISO-*)이 생기기 전에는 GUI, CLI, 모바일, 문서, 홈페이지 어디에도 "Restricted", "Workspace", "제한 모드", "격리됨", "샌드박스"를 쓰지 않는다. 표시는 **"작업 폴더 지정: 격리 아님, 이 PC 사용자 계정 권한으로 실행"** 하나다.
-- Full Access와 작업 폴더 지정은 지금 실제 동작이 같으므로 합친다(ADR-0003 갱신).
-- 격리할 수 없다고 다른 모드로 몰래 바꾸지 않는다. 관리자·root 실행은 데몬 단계에서 이미 거부한다.
-- 시험으로 고정한다(SEC-ISO-LABEL): `admin-view/src/text.rs`와 모바일 문구 파일에 금지어 0건.
-- F1~F6 구현(AppContainer, Restricted Token, bubblewrap·Landlock, macOS 별도 사용자, Docker·VM)은 별도 설계다.
+- Until real OS, container, or VM boundaries and escape tests (SEC-ISO-*) exist, do not use "Restricted", "Workspace", "restricted mode" (「제한 모드」), "isolated" (「격리됨」), or "sandbox" (「샌드박스」) anywhere: GUI, CLI, mobile, documents, or the homepage. The only display is **"Working folder set: not isolated, runs with this PC's user account permissions" (「작업 폴더 지정: 격리 아님, 이 PC 사용자 계정 권한으로 실행」)**.
+- Full Access and working folder designation currently behave the same in practice, so they are merged (ADR-0003 updated).
+- Do not quietly switch to another mode on the grounds that isolation is not possible. Admin/root execution is already rejected at the daemon stage.
+- Fix this with a test (SEC-ISO-LABEL): zero banned words in `admin-view/src/text.rs` and in the mobile text files.
+- Implementing F1~F6 (AppContainer, Restricted Token, bubblewrap·Landlock, a separate macOS user, Docker·VM) is a separate design.
 
-## 9. 슬라이스
+## 9. Slices
 
-공통 규칙: 개발 중에는 바뀐 crate만 시험한다. 전체 시험은 마지막에 1회. `Cargo.toml`·`Cargo.lock`은 한 번에 한 슬라이스만 고친다. 임시 파일과 빌드는 D 드라이브에만 둔다. Linux 확인은 D 드라이브의 Docker 컨테이너에서, macOS 확인은 소유자 Mac에서 한다.
+Common rules: during development, test only the crates that changed. Run the full test suite once at the end. Change only one slice of `Cargo.toml` and `Cargo.lock` at a time. Keep temporary files and builds on the D drive only. Linux checks are run in a Docker container on the D drive; macOS checks are run on the owner's Mac.
 
-| # | 내용 | 크레이트·파일 | 위험 | 담당 |
+| # | Content | Crate / files | Risk | Owner |
 |---|---|---|---|---|
-| S0 | 문서·프로토콜 확정: PROTOCOL(AI 방), THREAT_MODEL T43~T55, SECURITY_REQUIREMENTS ID, ADR-0003 갱신 | `docs/*` | 낮음 | implementer |
-| S1 | 실행 프로필 순수 로직: spec·검증·셸 분류·digest·느슨해짐 규칙·상태 | `bridge-rooms/src/exec_profile.rs` 등 | 중 | senior-coder |
-| S2 | 실행 파일 정체 확인: canonical·열린 핸들 해시·fileId·모드 검사·실행 후 이미지·cwd 확인 | `bridge-os/src/exe_identity.rs` | **높음** | senior-coder |
-| S3 | bridge-pty 보강: `env_clear` + 기본 환경, cwd 사전 확인, 정체 확인 콜백, converter 노출 API, 키 표, 사용자 텍스트 정제 | `bridge-pty/src/*` | 중 | implementer (단독 리뷰) |
-| S4a | store schema 5: `exec_profile`, `RoomRecord.kind="ai"`·`cwd_index`, 마이그레이션, 감사 종류 | `bridge-storage` | **높음** | senior-coder |
-| S4b | `history.db`: 키 파생, worker, 그룹 커밋, epoch·checkpoint, 보존·삭제, 페이지 조회 | `bridge-storage/src/history.rs` | **높음** | senior-coder |
-| S5 | PC 관리: 실행 프로필 admin 명령, 재승인 차이 화면, 셸·위험 확인 단어, CLI 명령 | `bridge-admin`, `bridge-daemon/src/admin`, `admin-view`, `apps/desktop`, `bridge-admin-cli` | 중~높음 | senior-coder(프로토콜·데몬) / implementer(화면) |
-| S6 | 데몬 AI 방 코어: 생성 상태 기계, 방 액터·쓰기 작업자, 입력 큐, lease, 종료 잠금, 재시작, 긴급 차단·폐기 훅, 상한, dispatch 연결 | `bridge-daemon/src/rooms/ai/*` | **높음** | senior-coder (단독 리뷰) |
-| S7 | sequencer와 replay: 영속 이벤트, 커밋 뒤 전송, `hello`·`sync.*` epoch, snapshot, ACL 필터, `history.page` | `bridge-daemon`, `bridge-protocol` | **높음** | senior-coder |
-| S8 | 출력 조립과 감지기: line·screen 분류, 확정 규칙, delta·output·snapshot, activity, 감지기 3종 | `bridge-pty/src/{assemble,detect}.rs` | 중~높음 | senior-coder |
-| S9 | 승인 왕복: ApprovalEngine 연결, 화면 digest stale, sent·handled·unconfirmed·delivery_unknown, `ai.approve` | `bridge-security`, `bridge-rooms`, `rooms/ai/*` | **높음** | senior-coder (단독 리뷰) |
-| S10 | 모바일 프로토콜·세션: `RoomKind.ai`, 파서, sync 클라이언트, AI 방 모델, 초안, Kotlin·Swift approve kind | Dart/Kotlin/Swift | 중~높음 | senior-coder |
-| S11 | 모바일 화면: AI 방, 키 줄, 터미널 보기, 상호작용 카드, 전달 상태, 생성 화면, safe Markdown | Dart UI | 중 | implementer |
-| S12 | 보안 시험 마무리, SECURITY_TEST_RESULTS 기록, **전체 시험 1회** | 전체 | — | reviewer + implementer |
+| S0 | Finalize documents and protocol: PROTOCOL (AI room), THREAT_MODEL T43~T55, SECURITY_REQUIREMENTS IDs, ADR-0003 update | `docs/*` | Low | implementer |
+| S1 | Pure logic for execution profiles: spec, validation, shell classification, digest, loosening rules, state | `bridge-rooms/src/exec_profile.rs` etc. | Medium | senior-coder |
+| S2 | Executable identity check: canonical, open-handle hash, fileId, mode check, post-execution image, cwd check | `bridge-os/src/exe_identity.rs` | **High** | senior-coder |
+| S3 | bridge-pty hardening: `env_clear` + default environment, cwd pre-check, identity check callback, converter exposure API, key table, user text sanitization | `bridge-pty/src/*` | Medium | implementer (standalone review) |
+| S4a | store schema 5: `exec_profile`, `RoomRecord.kind="ai"`·`cwd_index`, migration, audit kinds | `bridge-storage` | **High** | senior-coder |
+| S4b | `history.db`: key derivation, worker, group commit, epoch·checkpoint, retention and deletion, page query | `bridge-storage/src/history.rs` | **High** | senior-coder |
+| S5 | PC management: execution profile admin commands, re-approval diff screen, shell and risk confirmation words, CLI commands | `bridge-admin`, `bridge-daemon/src/admin`, `admin-view`, `apps/desktop`, `bridge-admin-cli` | Medium to high | senior-coder (protocol·daemon) / implementer (screens) |
+| S6 | Daemon AI room core: creation state machine, room actor and write worker, input queue, lease, shutdown lock, restart, emergency block and revoke hooks, limits, dispatch connection | `bridge-daemon/src/rooms/ai/*` | **High** | senior-coder (standalone review) |
+| S7 | Sequencer and replay: persistent events, send after commit, `hello`·`sync.*` epoch, snapshot, ACL filter, `history.page` | `bridge-daemon`, `bridge-protocol` | **High** | senior-coder |
+| S8 | Output assembly and detectors: line·screen classification, confirmation rules, delta·output·snapshot, activity, 3 detectors | `bridge-pty/src/{assemble,detect}.rs` | Medium to high | senior-coder |
+| S9 | Approval round trip: connect ApprovalEngine, screen digest stale, sent·handled·unconfirmed·delivery_unknown, `ai.approve` | `bridge-security`, `bridge-rooms`, `rooms/ai/*` | **High** | senior-coder (standalone review) |
+| S10 | Mobile protocol and session: `RoomKind.ai`, parser, sync client, AI room model, draft, Kotlin·Swift approve kind | Dart/Kotlin/Swift | Medium to high | senior-coder |
+| S11 | Mobile screens: AI room, key bar, terminal view, interaction cards, delivery status, creation screen, safe Markdown | Dart UI | Medium | implementer |
+| S12 | Finish security tests, record SECURITY_TEST_RESULTS, **full test suite once** | All | — | reviewer + implementer |
 
-**S6 필수:** (a) `exec_apply`가 disable/update/reapprove/mark 때 실행 중 AI 세션을 끝낼 것, (b) 복원된 Approved 프로필도 시작 직전 `open_and_hash`·`open_entry_file`·`snapshot_of`(크기·fileId) 재확인 필수, `startable` 통과만으로 실행 금지.
+**S6 required:** (a) `exec_apply` must end a running AI session when it performs disable/update/reapprove/mark, (b) a restored Approved profile must also re-check `open_and_hash`·`open_entry_file`·`snapshot_of` (size·fileId) immediately before start; passing `startable` alone must not allow execution.
 
-순서: S0 → S1∥S2 → S3 → S4a → S4b → S5 → S6 → S7 → S8(S6과 병렬 가능) → S9 → S10 → S11 → S12. bridge-storage는 한 번에 한 슬라이스만 고친다.
+Order: S0 → S1∥S2 → S3 → S4a → S4b → S5 → S6 → S7 → S8 (can run in parallel with S6) → S9 → S10 → S11 → S12. Change only one slice of bridge-storage at a time.
 
-## 10. 보안 위협과 테스트
+## 10. Security threats and tests
 
-### 10.1 위협 (THREAT_MODEL 추가분)
-| # | 시나리오 | 방어 | 잔여 |
+### 10.1 Threats (additions to THREAT_MODEL)
+| # | Scenario | Defense | Residual |
 |---|---|---|---|
-| T43 | 승인 뒤 실행 파일·링크·진입 스크립트 바꿔치기 | digest, 열린 핸들 해시, 공유 금지, 실행 후 이미지 대조, 실패 시 입력 전 kill | 핸들과 실행 사이 아주 짧은 창(Unix), Windows cwd 실행 후 확인 불가 |
-| T44 | PATHEXT 대체로 `.cmd` 실행(N2) | `.exe`만, 핸들로 삭제 금지, 실행 후 대조 | — |
-| T45 | cwd가 HOME으로 대체(N1) | 사전 확인과 핸들, Unix 실행 후 확인 | Windows는 핸들에만 의존 |
-| T46 | Bridge 환경 변수 유출(N3) | `env_clear` + 선언분만 | 선언한 `env.pass` 값은 CLI와 하위 프로세스가 봄 |
-| T47 | 휴대폰이 경로·인자·환경 지정 | `room.create`에 해당 필드 없음, 알 수 없는 필드 거부 | — |
-| T48 | 사용자 메시지로 붙여넣기 종료열·제어열 주입 | 제어문자 제거, 키는 서버 표만 | CLI가 텍스트를 명령으로 해석하는 것 |
-| T49 | 다른 기기가 동시에 입력해 승인 화면을 엉뚱하게 진행 | lease, 큐 직렬화, 화면 digest stale | 같은 소유자의 takeover |
-| T50 | 출력 속 가짜 승인·"이미 승인됨" | 출력은 데이터, 감지는 Detected만, 화면 영역 digest | 사용자가 Detected 카드를 믿고 허용 |
-| T51 | 출력 홍수·escape 폭탄 | bounded 채널, vt100 상태 기계, 메시지 32 KiB, snapshot ≤ 4 Hz | CPU 사용 |
-| T52 | 프로세스 생성 폭주 | Bridge 8 / 기기 4, 기기당 분당 시작 4 | — |
-| T53 | history.db 되돌림·삭제 | epoch·checkpoint, 권한 판단에 기록을 쓰지 않음 | 되돌린 기간의 기록 손실 |
-| T54 | 긴급 차단 뒤 CLI가 계속 행동 | 표시, 별도 종료 | CLI 자체 행동 |
-| T55 | 이름을 바꾼 셸로 셸 분류 회피 | PC 전용 등록 | 소유자 행위 |
+| T43 | After approval, the executable, link, or entry script is swapped | digest, open-handle hash, no sharing, image comparison after execution, kill before input on failure | Very short window between handle and execution (Unix); on Windows, cwd cannot be verified after execution |
+| T44 | `.cmd` executed through PATHEXT substitution (N2) | `.exe` only, no deletion while a handle is open, comparison after execution | — |
+| T45 | cwd replaced with HOME (N1) | Pre-check and handle, post-execution check on Unix | Windows relies only on the handle |
+| T46 | Bridge environment variables leak (N3) | `env_clear` + only declared ones | Declared `env.pass` values are visible to the CLI and its child processes |
+| T47 | Phone specifies path, arguments, or environment | No such fields in `room.create`; unknown fields rejected | — |
+| T48 | Paste injection of end-of-paste or control sequences via user message | Control characters removed; keys only from the server table | The CLI interpreting text as commands |
+| T49 | Another device inputs at the same time and moves the approval screen to the wrong place | lease, queue serialization, screen digest stale | Takeover by the same owner |
+| T50 | Fake approval or "already approved" inside output | Output is data; detection is Detected only; screen-area digest | The user trusts a Detected card and allows it |
+| T51 | Output flood or escape-sequence bomb | bounded channel, vt100 state machine, message 32 KiB, snapshot ≤ 4 Hz | CPU usage |
+| T52 | Runaway process creation | Bridge 8 / device 4, 4 starts per minute per device | — |
+| T53 | history.db rolled back or deleted | epoch·checkpoint, records not used for permission decisions | Loss of records for the rolled-back period |
+| T54 | CLI keeps acting after emergency block | Display, separate termination | The CLI's own actions |
+| T55 | Renamed shell used to evade shell classification | PC-only registration | Owner's actions |
 
-### 10.2 테스트 (SECURITY_REQUIREMENTS에 추가)
-**SEC-PROF**: 01 내용 필드(경로·해시·인자·환경·폴더·접근·변환·승인·준비 정책)가 digest에 들어감(필드 하나만 바꾼 변형 전부 다른 digest, 고정 벡터). 이름·requestedPath·크기·fileId·PTY 기본 크기는 digest 밖이지만 재승인 목록에 나온다. 02 승인 뒤 바이너리 변경 → 시작 거부. 03 심볼릭 링크 대상 변경 → 거부. 04 해시와 spawn 사이 교체 시도(Windows 삭제·이름 변경 실패, Unix 실행 후 불일치 → kill, 입력 0바이트; Unix의 ctime은 거친 시계라 같은 틱 안의 변경은 못 보며, 쓰기 가능한 주체는 소유자·root뿐이고 크기·해시는 별도로 확인한다). 05 Windows `.cmd/.bat/.ps1`·확장자 없는 경로 등록 거부. 06 Unix setuid·setgid, 그룹·기타 쓰기 가능한 파일·부모 폴더 → 거부. 07 셸 분류 표, `sudo` 등 거부, 확인 단어 없이 셸 활성 불가. 08 `room.create`에 `executable`·`args`·`env`·`cwd` 필드 → `proto.invalid`, `cwdIndex` 범위 밖 거부. 09 자식 환경 = 기본 목록 + 선언분. 10 없는 cwd → 실패(HOME에서 실행 안 됨).
+### 10.2 Tests (added to SECURITY_REQUIREMENTS)
+**SEC-PROF**: 01 content fields (path, hash, arguments, environment, folder, access, conversion, approval, ready policy) are included in the digest (every variant that changes only one field yields a different digest; fixed vectors). Name, requestedPath, size, fileId, and default PTY size are outside the digest but appear in the re-approval list. 02 After approval, binary changed → start refused. 03 Symlink target changed → refused. 04 Replacement attempt between hash and spawn (Windows: deletion or rename fails; Unix: mismatch after execution → kill, 0 bytes of input; Unix ctime is a coarse clock, so changes within the same tick cannot be seen, and only the owner and root can write, so size and hash are checked separately). 05 Windows `.cmd/.bat/.ps1` and paths with no extension are refused at registration. 06 Unix setuid/setgid, group- or other-writable files, parent folders → refused. 07 Shell classification table; `sudo` and similar refused; shell cannot be activated without the confirmation word. 08 `executable`, `args`, `env`, or `cwd` fields in `room.create` → `proto.invalid`; `cwdIndex` out of range refused. 09 Child environment = default list + declared items. 10 Nonexistent cwd → failure (does not run from HOME).
 
-**SEC-PROC**: 03 제어문자 제거, `ESC[201~` 주입 불가. 04 큐 상한 → `room.busy`. 05 프로세스 상한·시작 속도. 06 긴급 차단 → 입력 거부, 큐 무효, CLI 유지(표시). 07 Bridge 재시작 → `interrupted`, 자동 실행 없음. 08 쓰기 막힘 → 5초 뒤 `delivery_unknown`, Tokio 스레드 막힘 없음. 09 자식 토큰이 관리자 아님/euid ≠ 0. 10 100 MB 출력 + 느린 모바일 → 메모리 상한, `stream.gap`과 snapshot.
+**SEC-PROC**: 03 Control characters removed; `ESC[201~` cannot be injected. 04 Queue limit → `room.busy`. 05 Process limit and start rate. 06 Emergency block → input refused, queue invalidated, CLI kept running (displayed). 07 Bridge restart → `interrupted`, no automatic execution. 08 Write blocked → `delivery_unknown` after 5 seconds, no blocking of Tokio threads. 09 Child token is not admin / euid ≠ 0. 10 100 MB output with a slow phone → memory limit, `stream.gap` and snapshot.
 
-**SEC-AUTHZ**: 02 모든 AI 명령의 방 ACL 표 시험. 03 휴대폰이 ACL을 부여하지 못함. 04 lease(비보유자 거부, takeover 감사, 폐기 기기 해제). 05 replay·`history.page`가 `view` 없는 방 제외, 도중 회수 반영. 06 `room.approve` 또는 `exec` 없는 기기의 응답 거부. 07 envelope와 payload `roomId` 불일치 거부.
+**SEC-AUTHZ**: 02 Table test of room ACL for every AI command. 03 Phone cannot grant ACL. 04 lease (non-holder refused, takeover audited, revoked device released). 05 replay and `history.page` exclude rooms without `view`, and mid-stream revocation is reflected. 06 Responses from devices without `room.approve` or `exec` are refused. 07 Mismatch between envelope and payload `roomId` is refused.
 
-**SEC-APPR**: 09 화면 digest 변경·generation 변경·프로세스 종료 → stale. 10 `delivery_unknown`은 다시 보내지 않음, 재시작 뒤 미완료 → unknown. 11 출력의 승인 문구·JSON이 상태를 바꾸지 않음. 12 `ai.approve` 서명이 profileDigest·generation·text digest에 묶임, 서명 없는 허용 거부.
+**SEC-APPR**: 09 Screen digest change, generation change, or process end → stale. 10 `delivery_unknown` is not resent; unfinished items after restart → unknown. 11 Approval text or JSON in output does not change state. 12 `ai.approve` signature is bound to profileDigest, generation, and text digest; allow without signature refused.
 
-**SEC-SYNC**: 01 재시작을 거쳐도 seq 단조, 커밋 뒤 전송. 02 중복·역순·빈 구간 → 클라이언트 재동기화. 03 history 되돌림 → 새 epoch → snapshot.
+**SEC-SYNC**: 01 seq stays monotonic across restarts; send after commit. 02 Duplicates, reversed order, or empty gaps → client resync. 03 history rolled back → new epoch → snapshot.
 
-**SEC-CONV**: 03 자식이 보낸 DSR·질의에 응답하지 않음. 04 모바일 Markdown — HTML·이미지 미해석, 링크 자동 열기 없음.
+**SEC-CONV**: 03 Does not respond to DSR or queries sent by the child process. 04 Mobile Markdown: HTML and images are not interpreted, links are not opened automatically.
 
-**SEC-ISO-LABEL**: 금지어 0건(PC GUI·CLI·모바일 문구).
+**SEC-ISO-LABEL**: Zero banned words (PC GUI, CLI, and mobile text).
 
-## 11. 위험과 완화
-| 위험 | 완화 |
+## 11. Risks and mitigations
+| Risk | Mitigation |
 |---|---|
-| TUI CLI(예: Claude Code)는 line 조립이 잘 안 됨 | screen 모드와 키 줄로 기본 사용 보장. 어댑터 PoC(AI-D12)로 개선 |
-| 자동 업데이트마다 재승인 부담 | 재승인 화면을 짧게(이전/새 해시·경로). 서명자 고정은 후속 |
-| store schema 5는 되돌릴 수 없음 | 출시 노트, 마이그레이션 fault 시험, 세 OS 시험 |
-| `rooms/live.rs`(5,324줄)와 충돌 | AI는 `rooms/ai/` 별도 모듈. 공유는 `RoomsState` 필드와 dispatch 한 곳뿐 |
-| 데몬 비동기 런타임 막힘 | PTY 읽기·쓰기·변환은 std 스레드, SQLite는 worker, 채널은 모두 bounded |
-| 모호한 감지로 잘못된 입력 | 감지기 3종만, Detected 표시, 화면 digest stale, 기본 자동 승인 없음 |
-| macOS 검증 공백 | 소유자 Mac 시험 전에는 "미검증" 표시, 출시 금지 |
+| TUI CLIs (e.g., Claude Code) do not assemble lines well | Default to screen mode and the key bar to guarantee use. Improve through the adapter PoC (AI-D12) |
+| Re-approval burden with every auto-update | Keep the re-approval screen short (previous/new hash and path). Fixing the signer is a follow-up |
+| store schema 5 cannot be reverted | Release notes, migration fault tests, tests on all three OSes |
+| Conflict with `rooms/live.rs` (5,324 lines) | AI goes in a separate `rooms/ai/` module. Sharing is limited to a `RoomsState` field and one dispatch point |
+| Daemon async runtime blocked | PTY read, write, and conversion use std threads, SQLite uses a worker, and all channels are bounded |
+| Wrong input due to ambiguous detection | Only the 3 detectors, Detected display, screen digest stale, no automatic approval by default |
+| No macOS verification | Display "unverified" until tested on the owner's Mac; release prohibited |
