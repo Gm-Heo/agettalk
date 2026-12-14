@@ -152,6 +152,11 @@ pub struct Line {
     /// Something else the CLI shows in its conversation, ready to post (the output of the
     /// owner's own commands as a code block, a notice of the CLI).
     pub shown: Option<String>,
+    /// The account's usage windows, where the line records them (Codex `token_count`).
+    pub limits: Option<codex::Limits>,
+    /// The turn failed on the usage limit: the last [`Line::limits`] are posted with
+    /// [`Line::shown`].
+    pub limit_hit: bool,
     /// The line ends the CLI's turn (its answer to a prompt is complete, or it was interrupted):
     /// Claude Code's assistant line with a final `stop_reason`, its `[Request interrupted by
     /// user` line; Codex's `task_complete` / `turn_aborted`. Only a tied file's lines count
@@ -707,6 +712,8 @@ pub struct ReplySource {
     /// The conversation it follows changed (a file tied): to be remembered
     /// ([`Self::take_changed`]).
     changed: Option<Remembered>,
+    /// The last usage windows read from a tied file ([`Line::limits`]).
+    limits: Option<codex::Limits>,
     /// Turn ends read from the tied file since the last [`Self::take_turn_ends`].
     turn_ends: u32,
     /// The current turn's tool calls in the tied file ([`Self::take_tools`]).
@@ -820,6 +827,7 @@ impl ReplySource {
             owner: String::new(),
             resumed: false,
             changed: None,
+            limits: None,
             turn_ends: 0,
             tools: tools::ToolLog::default(),
         }
@@ -1286,7 +1294,16 @@ impl ReplySource {
             if line.turn_end {
                 self.tools.turn_end(line.interrupted, at);
             }
-            for text in [line.assistant, line.shown].into_iter().flatten() {
+            if line.limits.is_some() {
+                self.limits = line.limits;
+            }
+            let mut shown = line.shown;
+            if line.limit_hit {
+                if let (Some(s), Some(l)) = (shown.as_mut(), self.limits.as_ref()) {
+                    s.push_str(&l.lines(at));
+                }
+            }
+            for text in [line.assistant, shown].into_iter().flatten() {
                 let text = bridge_pty::converter::sanitize_text(&text);
                 let text = text.trim();
                 if text.is_empty() {

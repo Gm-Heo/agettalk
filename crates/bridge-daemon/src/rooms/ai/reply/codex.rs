@@ -87,6 +87,75 @@ pub fn rollout_path(log: &str, id: &str) -> Option<PathBuf> {
     (rollout_id(name)? == id).then(|| PathBuf::from(y).join(m).join(d).join(name))
 }
 
+/// One usage window of the account (`rate_limits.primary` / `secondary`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Window {
+    minutes: u64,
+    left_percent: u8,
+    resets_at_s: u64,
+}
+
+impl Window {
+    fn read(v: &Value) -> Option<Self> {
+        let used = v.get("used_percent")?.as_f64()?;
+        Some(Self {
+            minutes: v.get("window_minutes")?.as_u64()?,
+            left_percent: (100.0 - used.clamp(0.0, 100.0)).round() as u8,
+            resets_at_s: v.get("resets_at")?.as_u64()?,
+        })
+    }
+
+    /// `- 5시간 한도: 0% 남음 · 53분 뒤 초기화`; nothing for a window already reset at `now_s`.
+    fn line(&self, now_s: u64) -> Option<String> {
+        let left_s = self.resets_at_s.checked_sub(now_s).filter(|s| *s > 0)?;
+        let name = match self.minutes {
+            10080 => "주간".to_owned(),
+            m if m >= 60 => format!("{}시간", m / 60),
+            m => format!("{m}분"),
+        };
+        let min = left_s.div_ceil(60);
+        let after = if min >= 24 * 60 {
+            format!("{}일 {}시간", min / (24 * 60), min / 60 % 24)
+        } else if min >= 60 {
+            format!("{}시간 {}분", min / 60, min % 60)
+        } else {
+            format!("{min}분")
+        };
+        Some(format!(
+            "- {name} 한도: {}% 남음 · {after} 뒤 초기화",
+            self.left_percent
+        ))
+    }
+}
+
+/// The usage windows of one `token_count` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    primary: Window,
+    secondary: Option<Window>,
+}
+
+impl Limits {
+    /// `None` where the line has no window (Codex writes `null` once the limit is hit, so the
+    /// figures read before stay).
+    fn read(v: &Value) -> Option<Self> {
+        Some(Self {
+            primary: Window::read(v.get("primary")?)?,
+            secondary: v.get("secondary").and_then(Window::read),
+        })
+    }
+
+    /// The windows as of `at_ms`, one line each, each starting with a newline.
+    pub fn lines(&self, at_ms: u64) -> String {
+        [Some(self.primary), self.secondary]
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w.line(at_ms / 1000))
+            .map(|l| format!("\n{l}"))
+            .collect()
+    }
+}
+
 /// The texts of the blocks of type `kind` in `content`, joined by a blank line.
 fn texts(content: Option<&Value>, kind: &str) -> Option<String> {
     let parts: Vec<&str> = content?
@@ -156,6 +225,21 @@ impl LogFormat for Codex {
             Some("event_msg") if matches!(ptype, Some("task_complete" | "turn_aborted")) => {
                 out.turn_end = true;
                 out.interrupted = ptype == Some("turn_aborted");
+                // A turn that failed has no reply: without this nothing says why.
+                if let Some(e) = p.get("error").filter(|e| !e.is_null()) {
+                    out.limit_hit = e.get("codex_error_info").and_then(Value::as_str)
+                        == Some("usage_limit_exceeded");
+                    let why = if out.limit_hit {
+                        "Codex가 사용량 한도에 걸려 멈췄어요."
+                    } else {
+                        "Codex가 오류로 멈췄어요."
+                    };
+                    let message = e.get("message").and_then(Value::as_str).unwrap_or("");
+                    out.shown = Some(format!("⚠️ {why}\n{message}"));
+                }
+            }
+            Some("event_msg") if ptype == Some("token_count") => {
+                out.limits = p.get("rate_limits").and_then(Limits::read);
             }
             Some("response_item")
                 if matches!(

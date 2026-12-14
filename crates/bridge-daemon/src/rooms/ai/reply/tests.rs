@@ -1079,6 +1079,41 @@ fn codex_shows_errors_and_the_owners_command_output() {
     assert_eq!(agent.shown, None);
 }
 
+/// Codex: a turn that failed says why; on the usage limit the last windows go with it.
+#[test]
+fn codex_shows_why_a_turn_failed() {
+    let f = Codex::new(Path::new("/c"));
+    let p = |payload: serde_json::Value| f.parse(codex_line("event_msg", payload).as_bytes());
+
+    let read = p(json!({"type": "token_count", "rate_limits": {
+        "primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": 4000},
+        "secondary": {"used_percent": 33.0, "window_minutes": 10080, "resets_at": 90_000},
+    }}));
+    let limits = read.limits.unwrap();
+    assert_eq!(
+        limits.lines(1_000_000),
+        "\n- 5시간 한도: 0% 남음 · 50분 뒤 초기화\n- 주간 한도: 67% 남음 · 1일 0시간 뒤 초기화"
+    );
+    // A window already reset says nothing.
+    assert_eq!(
+        limits.lines(5_000_000),
+        "\n- 주간 한도: 67% 남음 · 23시간 37분 뒤 초기화"
+    );
+    let none = p(json!({"type": "token_count", "rate_limits": {"primary": null}}));
+    assert_eq!(none.limits, None);
+
+    let hit = p(json!({"type": "task_complete", "error": {
+        "message": "try again at 7:25 AM.", "codex_error_info": "usage_limit_exceeded"}}));
+    assert!(hit.turn_end && hit.limit_hit);
+    assert_eq!(
+        hit.shown.as_deref(),
+        Some("⚠️ Codex가 사용량 한도에 걸려 멈췄어요.\ntry again at 7:25 AM.")
+    );
+    let fine = p(json!({"type": "task_complete", "error": null}));
+    assert!(fine.turn_end && !fine.limit_hit);
+    assert_eq!(fine.shown, None);
+}
+
 /// From a tied log: the reply and the command output, each a block of its own, in order.
 #[test]
 fn a_tied_log_posts_what_the_cli_shows_in_order() {
