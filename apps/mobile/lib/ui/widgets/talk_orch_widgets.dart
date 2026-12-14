@@ -22,6 +22,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../protocol/ai_talk.dart';
+import '../../protocol/limits.dart';
 import '../../session/ai_room_model.dart' show AiRoomLimits;
 import '../../session/ai_talk_controller.dart';
 import '../../session/ai_talk_model.dart';
@@ -140,7 +141,8 @@ class _TalkConfirmCardViewState extends State<TalkConfirmCardView> {
 
   /// 답할 수 있을 때만 1초마다 다시 그린다(만료 카운트다운). 휴대폰 시계로 지난 카드는 멈춘다.
   void _syncTimer() {
-    final need = widget.item.answerableAt(widget.now());
+    final need =
+        widget.item.answerableAt(widget.now()) && widget.item.card.expiresAtMs < neverExpiresAtMs;
     if (need && _tick == null) {
       _tick = Timer.periodic(const Duration(seconds: 1), (_) {
         if (!mounted) return;
@@ -247,7 +249,7 @@ class _TalkConfirmCardViewState extends State<TalkConfirmCardView> {
                   style: theme.textTheme.bodyMedium?.copyWith(color: p.text),
                 ),
               ),
-            if (item.awaitingAnswer)
+            if (item.awaitingAnswer && c.expiresAtMs < neverExpiresAtMs)
               Padding(
                 padding: const EdgeInsets.only(top: Space.x1),
                 child: Text(
@@ -375,9 +377,9 @@ class _TalkScheduleCardViewState extends State<TalkScheduleCardView> {
     _syncTimer();
   }
 
-  /// 결정 전이고 만료 시각이 있을 때만 1초마다 다시 그린다.
+  /// 결정 전이고 만료 시각이 있을 때만 1초마다 다시 그린다(만료 없음 시각은 없는 것과 같다).
   void _syncTimer() {
-    final need = widget.item.awaitingDecision && widget.item.card.expiresAt != null;
+    final need = widget.item.awaitingDecision && _left != null;
     if (need && _tick == null) {
       _tick = Timer.periodic(const Duration(seconds: 1), (_) {
         if (!mounted) return;
@@ -401,7 +403,7 @@ class _TalkScheduleCardViewState extends State<TalkScheduleCardView> {
 
   Duration? get _left {
     final e = widget.item.card.expiresAt;
-    if (e == null) return null;
+    if (e == null || e.millisecondsSinceEpoch >= neverExpiresAtMs) return null;
     final l = e.difference(widget.now());
     return l.isNegative ? Duration.zero : l;
   }
@@ -820,7 +822,7 @@ class TalkTaskCard extends StatelessWidget {
                 child: Text(
                   [
                     if (s.depth > 0) '위임 깊이 ${s.depth}',
-                    if (s.reason != null) serverToken(s.reason!, maxChars: 40),
+                    if (s.reason != null) talkTaskReasonLabel(s.reason!),
                   ].join(' · '),
                   style: theme.textTheme.bodySmall?.copyWith(color: p.textMuted),
                 ),

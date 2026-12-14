@@ -21,6 +21,10 @@ abstract final class ProtocolLimits {
   static const int maxQrPayloadBytes = 4 * 1024;
 }
 
+/// Bridge 가 "만료 없음"으로 보내는 시각(2026-12-14, ms): 9999-12-31T23:59:59Z. 이 값 이상의
+/// 만료는 카운트다운·만료 표시를 하지 않는다. `expiresAt`(RFC 3339)도 같은 시각이다.
+const int neverExpiresAtMs = 253402300799000;
+
 /// DB 오류의 거친 코드(PROTOCOL.md §10.6, L10): `mysql:<번호>`, `sqlstate:<5자>`,
 /// `ora:<번호>`. 서버의 메시지·값은 들어오지 않는다. Rust `RemoteError::db_detail` 과 같은 형태.
 final RegExp dbErrorDetailPattern = RegExp(

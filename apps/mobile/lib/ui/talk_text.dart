@@ -228,6 +228,15 @@ const String talkMcpBadge = '보고';
 /// 스케줄 카드의 필수 안내(서버 `note` 가 비었을 때).
 const String talkScheduleOnlyWhileOn = 'PC와 Bridge가 켜져 있을 때만 실행';
 
+/// 서로의 폴더 잠금을 기다리는 순환이라 시작 전에 거절했다(`lock.deadlock`·`lock_deadlock`).
+const String talkLockDeadlock = '작업끼리 서로의 폴더 잠금을 기다리게 되어 시작하지 않았습니다';
+
+/// `task.state.reason`. 모르는 이유는 서버 글자 그대로(다듬어서).
+String talkTaskReasonLabel(String reason) => switch (reason) {
+  'lock_deadlock' => talkLockDeadlock,
+  _ => serverToken(reason, maxChars: 40),
+};
+
 /// 작업·스케줄 오류(§13.1·§13.3·§13.6). 모르면 null.
 String? talkOrchErrorLabel(String code) => switch (code) {
   'feature.disabled' => 'PC에서 이 기능이 꺼져 있습니다',
@@ -236,6 +245,7 @@ String? talkOrchErrorLabel(String code) => switch (code) {
   'delegation.limit' => '위임 한도(깊이·개수)를 넘었습니다',
   'lock.ancestor_holds' => '상위 작업이 같은 폴더를 쓰고 있어 기다립니다',
   'lock.timeout' => '폴더 잠금을 기다리다 시간이 지났습니다',
+  'lock.deadlock' => talkLockDeadlock,
   'task.unknown' => '모르는 작업입니다',
   'task.already_terminal' => '이미 끝난 작업입니다',
   'task.conflict' => '다른 요청과 겹쳐 처리하지 못했습니다',
@@ -349,6 +359,8 @@ String talkOnPromptLabel(String v) => switch (v) {
 
 /// 초를 짧게(`90초`, `15분`, `2시간`).
 String talkDurationLabel(int sec) {
+  // `u32::MAX` 초 = 제한 없음(2026-12-14).
+  if (sec >= 0xFFFFFFFF) return '제한 없음';
   if (sec % 3600 == 0 && sec >= 3600) return '${sec ~/ 3600}시간';
   if (sec % 60 == 0 && sec >= 60) return '${sec ~/ 60}분';
   return '$sec초';

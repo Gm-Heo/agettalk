@@ -96,7 +96,12 @@ class InteractionCard extends StatefulWidget {
     this.changes,
     this.onDismiss,
     this.framed = true,
+    this.allowSecret = true,
   });
+
+  /// 직접 입력에 "비밀로 보내기"를 둔다. 대화방 lane 카드는 false: 비밀 입력은 lane ID 로
+  /// 보낼 수 없다(`message.send` 는 그룹으로만). 직접 입력(`interaction.input`)은 lane ID 로 간다.
+  final bool allowSecret;
 
   /// 자기 테두리·배경(카드)을 그린다. 아래 고정 패널([InteractionDock]) 안에서는 false.
   final bool framed;
@@ -387,6 +392,7 @@ class _InteractionCardState extends State<InteractionCard> {
             else
               Row(
                 children: [
+                  if (widget.allowSecret)
                   IconButton(
                     key: const ValueKey('ai-text-secret-toggle'),
                     tooltip: _secretMode ? '일반 입력으로' : '비밀로 보내기 (화면·기록에 남지 않음)',

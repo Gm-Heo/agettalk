@@ -81,6 +81,7 @@ Future<void> unmount(WidgetTester t) async {
 }
 
 void main() {
+  _neverExpiresUi();
   testWidgets('confirm card: title, detail, note, answer buttons; an answer sends confirm.answer; '
       'the update shows the answer', (t) async {
     phone(t);
@@ -534,4 +535,42 @@ void main() {
 
 extension on AiTalkController {
   TalkScheduleCardItem card() => scheduleCardItem(schedDraft)!;
+}
+
+/// 만료 없음·제한 없음·교착(2026-12-14) 화면.
+void _neverExpiresUi() {
+  testWidgets('never-expiring confirm and schedule cards show no countdown', (t) async {
+    phone(t);
+    final h = OrchUi();
+    await h.online(t);
+    await h.ev(t, 'confirm.card', confirmCard(expiresAtMs: neverExpiresAtMs));
+    await h.ev(t, 'schedule.card', scheduleCard(expiresAt: '9999-12-31T23:59:59Z'));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
+    await flush(t);
+    expect(find.byKey(const ValueKey('talk-confirm-expiry')), findsNothing);
+    expect(find.byKey(const ValueKey('talk-sched-expiry')), findsNothing);
+    final opt = t.widget<OutlinedButton>(find.byKey(const ValueKey('talk-confirm-opt-0')));
+    expect(opt.onPressed, isNotNull);
+    await unmount(t);
+    h.repo.dispose();
+  });
+
+  testWidgets('task reason lock_deadlock is shown in Korean', (t) async {
+    phone(t);
+    final h = OrchUi();
+    await h.online(t);
+    await h.ev(t, 'task.state', taskState(state: 'failed', reason: 'lock_deadlock'), seq: 1);
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
+    await flush(t);
+    expect(find.textContaining(talkLockDeadlock), findsOneWidget);
+    await unmount(t);
+    h.repo.dispose();
+  });
+
+  test('u32::MAX seconds reads as unlimited; lock.deadlock has a text', () {
+    expect(talkDurationLabel(4294967295), '제한 없음');
+    expect(talkDurationLabel(900), '15분');
+    expect(talkOrchErrorLabel('lock.deadlock'), talkLockDeadlock);
+    expect(talkTaskReasonLabel('prompt_cleared'), 'prompt_cleared');
+  });
 }

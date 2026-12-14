@@ -209,6 +209,13 @@ pub enum Reason {
     /// the lock it was lent given back. The daemon checks the ancestry; this table only allows the
     /// edge for [`Actor::System`].
     ParentEnded,
+    /// The prompt an `awaiting_approval` task waited on left the lane's screen without an
+    /// answer (the CLI moved on, or it was used up by other input): back to `running`
+    /// (orchestrator). Nothing is answered for it.
+    PromptCleared,
+    /// The emergency lock: a `pending_approval` task is `rejected` (system). Since 2026-12-14 a
+    /// pending approval waits for its owner without a time limit; the lock still ends it.
+    EmergencyLock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -275,9 +282,28 @@ const CANCEL: &[Rule] = &[
     rule(Who::Parent, ANY),
     rule(Who::System, &[Reason::ScheduleDeleted, Reason::ParentEnded]),
 ];
+/// What waits to run (queued, waiting for a lock) is also purged by the emergency lock
+/// (system, 2026-12-14); a running task is not (its lane is the rooms' business).
+const CANCEL_WAITING: &[Rule] = &[
+    rule(Who::Owner, ANY),
+    rule(Who::Parent, ANY),
+    rule(
+        Who::System,
+        &[
+            Reason::ScheduleDeleted,
+            Reason::ParentEnded,
+            Reason::EmergencyLock,
+        ],
+    ),
+];
+/// `approval_expired` is kept for records of an older Bridge (a pending approval no longer
+/// expires since 2026-12-14); the emergency lock ends pending ones now.
 const REJECT: &[Rule] = &[
     rule(Who::Owner, ANY),
-    rule(Who::System, &[Reason::ApprovalExpired]),
+    rule(
+        Who::System,
+        &[Reason::ApprovalExpired, Reason::EmergencyLock],
+    ),
 ];
 const LOCK_TIMEOUT: &[Rule] = &[rule(Who::Orchestrator, &[Reason::LockTimeout])];
 const WRITE_ACK: &[Rule] = &[rule(Who::Orchestrator, &[Reason::WriteAck])];
@@ -304,9 +330,16 @@ const RUN_FAILED: &[Rule] = &[rule(
     &[Reason::ProcessExit, Reason::PromptDetected],
 )];
 /// The end of a bounded wait. The Bridge (system) only, never a token or the text of a lane.
+/// (Since 2026-12-14 the daemon bounds only `waiting_child` this way; a prompt waits for its
+/// owner.)
 const WAIT_TIMEOUT: &[Rule] = &[rule(Who::System, &[Reason::WaitTimeout])];
 const PROMPT: &[Rule] = &[rule(Who::Orchestrator, &[Reason::PromptDetected])];
-const ANSWER: &[Rule] = &[rule(Who::Owner, &[Reason::PromptAnswered])];
+/// Back to `running`: the owner's answer, or the prompt left the screen unanswered (the
+/// orchestrator; nothing was answered for it).
+const ANSWER: &[Rule] = &[
+    rule(Who::Owner, &[Reason::PromptAnswered]),
+    rule(Who::Orchestrator, &[Reason::PromptCleared]),
+];
 const HANDOFF: &[Rule] = &[rule(Who::Orchestrator, &[Reason::Handoff])];
 const CHILD_FINISHED: &[Rule] = &[rule(Who::Orchestrator, &[Reason::ChildFinished])];
 const OWNER_MARK: &[Rule] = &[rule(Who::Owner, &[Reason::OwnerMark])];
@@ -315,6 +348,7 @@ const OWNER_MARK: &[Rule] = &[rule(Who::Owner, &[Reason::OwnerMark])];
 fn rules(from: TaskState, to: TaskState) -> &'static [Rule] {
     use TaskState as S;
     match (from, to) {
+        (S::Queued | S::WaitingLock, S::Cancelled) => CANCEL_WAITING,
         (_, S::Cancelled) => CANCEL,
         (S::Draft, S::PendingApproval | S::Queued) => ORCH_ANY,
         (S::PendingApproval, S::Queued) => OWNER_ANY,
@@ -470,6 +504,14 @@ pub fn recover(state: TaskState, origin: TaskOrigin) -> TaskState {
 
 const MINUTE_MS: u64 = 60 * 1000;
 
+/// "No time limit" for a task's `maxRuntimeMs` and a tree's wall budget (2026-12-14, owner
+/// decision: development tasks run for hours). The fields keep their wire shape (the action
+/// digest and the history bind `maxRuntimeMs`); this value is `u32::MAX` seconds (about 136
+/// years), the same as a schedule's unlimited `maxRuntimeSec`, below 2^53 and `i64::MAX`, so
+/// every clock sum with it stays exact and in range. A run still ends on its owner's stop or
+/// cancel, the emergency lock, a revocation, or its lane's process exit.
+pub const UNLIMITED_MS: u64 = u32::MAX as u64 * 1000;
+
 /// Delegation limits. [`Limits::default`] is the design's value set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -479,8 +521,10 @@ pub struct Limits {
     pub max_children: u32,
     /// Tasks in one tree, root included.
     pub max_tree: u32,
-    /// Wall time from the root's start after which no new child is accepted.
+    /// Wall time from the root's start after which no new child is accepted ([`UNLIMITED_MS`]
+    /// by default since 2026-12-14).
     pub tree_budget_ms: u64,
+    /// A task's runtime when none was asked for ([`UNLIMITED_MS`] by default since 2026-12-14).
     pub default_runtime_ms: u64,
     pub max_runtime_ms: u64,
     /// Delegated runs running at once, Bridge-wide (more wait in `queued`).
@@ -499,9 +543,9 @@ impl Default for Limits {
             max_depth: 2,
             max_children: 4,
             max_tree: 10,
-            tree_budget_ms: 8 * 60 * MINUTE_MS,
-            default_runtime_ms: 4 * 60 * MINUTE_MS,
-            max_runtime_ms: 4 * 60 * MINUTE_MS,
+            tree_budget_ms: UNLIMITED_MS,
+            default_runtime_ms: UNLIMITED_MS,
+            max_runtime_ms: UNLIMITED_MS,
             max_delegated_running: 2,
             max_waiting_per_agent: 4,
             delegation_calls_per_minute: 6,
@@ -513,12 +557,22 @@ impl Default for Limits {
 
 impl Limits {
     /// A task's runtime limit: the requested value (default if none), never above
-    /// `max_runtime_ms`, never above what is left of the tree's wall budget.
+    /// `max_runtime_ms`, never above what is left of the tree's wall budget (pass
+    /// [`Self::tree_remaining_ms`]).
     pub fn runtime_ms(&self, requested: Option<u64>, tree_remaining_ms: u64) -> u64 {
         requested
             .unwrap_or(self.default_runtime_ms)
             .min(self.max_runtime_ms)
             .min(tree_remaining_ms)
+    }
+
+    /// What is left of a tree's wall budget `elapsed_ms` after its root started; an unlimited
+    /// budget stays unlimited (it never counts down to a limit of its own).
+    pub fn tree_remaining_ms(&self, elapsed_ms: u64) -> u64 {
+        if self.tree_budget_ms >= UNLIMITED_MS {
+            return UNLIMITED_MS;
+        }
+        self.tree_budget_ms.saturating_sub(elapsed_ms)
     }
 
     /// Whether another delegated run may start now (otherwise it stays `queued`).
@@ -722,9 +776,6 @@ pub fn would_cycle(edges: &[(TaskId, TaskId)], new_edge: (&TaskId, &TaskId)) -> 
 // Project locks
 // ---------------------------------------------------------------------------------------------
 
-/// How long a task waits for a project lock held by a non-ancestor.
-pub const LOCK_WAIT_MS: u64 = 10 * MINUTE_MS;
-
 /// Proof of holding a project lock. Re-check it with [`ProjectLocks::check_fence`] right
 /// before every Bridge write; a fence from another boot or an earlier hold is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -736,7 +787,8 @@ pub struct Fence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Acquired {
     Granted(Fence),
-    Queued { deadline_ms: u64 },
+    /// Waits, without a time limit (2026-12-14), until the lock is granted or the task ends.
+    Queued,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -744,8 +796,11 @@ pub enum LockError {
     /// An ancestor holds the project and this is not its handoff: waiting would deadlock.
     #[error("an ancestor holds the project lock")]
     AncestorHolds,
-    #[error("project lock wait timed out")]
-    Timeout,
+    /// Waiting would close a cycle of waits across trees (a holder of the project waits, through
+    /// its own waiting descendants, for a lock an ancestor of this task holds): it would never
+    /// be granted. Refused at once, nothing waits.
+    #[error("waiting for the project lock would deadlock")]
+    Deadlock,
     /// The task already holds or waits for another project's lock.
     #[error("one lock per task")]
     OnePerTask,
@@ -761,7 +816,7 @@ impl LockError {
     pub fn code(self) -> &'static str {
         match self {
             LockError::AncestorHolds => "lock.ancestor_holds",
-            LockError::Timeout => "lock.timeout",
+            LockError::Deadlock => "lock.deadlock",
             LockError::OnePerTask => "lock.one_per_task",
             LockError::NotHolder => "lock.not_holder",
             LockError::NotWaiting => "lock.not_waiting",
@@ -770,13 +825,11 @@ impl LockError {
     }
 }
 
-/// Grants and timeouts caused by one [`ProjectLocks`] call.
+/// Grants caused by one [`ProjectLocks`] call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LockTick {
     /// Tasks that now hold a lock (including a parent getting its lock back after a handoff).
     pub granted: Vec<(TaskId, Fence)>,
-    /// Waiters whose deadline passed; they no longer wait.
-    pub timed_out: Vec<TaskId>,
 }
 
 #[derive(Debug, Clone)]
@@ -795,7 +848,8 @@ struct Suspended {
 #[derive(Debug, Clone)]
 struct Waiter {
     task: TaskId,
-    deadline_ms: u64,
+    /// Every ancestor of the waiting task (for the cycle check of later requests).
+    ancestors: Vec<TaskId>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -814,6 +868,15 @@ impl ProjectLock {
     fn free(&self) -> bool {
         self.suspended.is_empty() && self.holders.is_empty()
     }
+
+    /// The tasks a waiter of this project waits for: the holder and every handed-off parent
+    /// (it gets the lock back before the queue moves).
+    fn owners(&self) -> impl Iterator<Item = &TaskId> {
+        self.holders
+            .iter()
+            .map(|h| &h.task)
+            .chain(self.suspended.iter().map(|s| &s.task))
+    }
 }
 
 fn next_fence(last_n: &mut u64, boot_nonce: u64) -> Result<Fence, LockError> {
@@ -822,23 +885,13 @@ fn next_fence(last_n: &mut u64, boot_nonce: u64) -> Result<Fence, LockError> {
     Ok(Fence { boot_nonce, n })
 }
 
-/// Drop expired waiters, then grant the head of the queue (FIFO) once the lock is free.
+/// Grant the head of the queue (FIFO) once the lock is free.
 fn pump(
     lock: &mut ProjectLock,
-    now_ms: u64,
     last_n: &mut u64,
     boot_nonce: u64,
     tick: &mut LockTick,
 ) -> Result<(), LockError> {
-    let mut kept = VecDeque::with_capacity(lock.waiters.len());
-    while let Some(w) = lock.waiters.pop_front() {
-        if now_ms >= w.deadline_ms {
-            tick.timed_out.push(w.task);
-        } else {
-            kept.push_back(w);
-        }
-    }
-    lock.waiters = kept;
     if !lock.waiters.is_empty() && lock.free() {
         let fence = next_fence(last_n, boot_nonce)?;
         if let Some(w) = lock.waiters.pop_front() {
@@ -854,16 +907,26 @@ fn pump(
 
 /// In-memory project locks of one Bridge boot: one writer per project at a time (every task may
 /// write; this is conflict prevention between two agents writing one folder, SEC-DLG-05 /
-/// SEC-TALK-09, not a security boundary). One lock per task at a time. Waiting is FIFO with a [`LOCK_WAIT_MS`] deadline. A task never
-/// waits for a lock its ancestor holds: that is [`LockError::AncestorHolds`] at once (the
-/// ancestor is waiting for it), unless the ancestor hands the lock over ([`Self::handoff`]).
+/// SEC-TALK-09, not a security boundary). One lock per task at a time. Waiting is FIFO and has
+/// **no time limit** since 2026-12-14 (it was 10 minutes, then `lock.timeout`; a holder may work
+/// for hours). Deadlocks are refused when the wait is asked for, never by time:
+///
+/// - A task never waits for a lock its ancestor holds: [`LockError::AncestorHolds`] at once (the
+///   ancestor is waiting for it), unless the ancestor hands the lock over ([`Self::handoff`]).
+/// - Across trees only a **blocked** owner waits: a parent that handed its lock down (suspended,
+///   `waiting_child`) waits for its descendants; a running holder waits for nothing (it may
+///   delegate into another project and keep running). A request whose wait would close a cycle
+///   (a suspended owner → its waiting descendant → that project's owners → … → a suspended
+///   ancestor of this task) is [`LockError::Deadlock`] at once. An edge appears when a task
+///   starts waiting or when an owner becomes blocked (a handoff); the handoff re-checks every
+///   wait and drops the ones it closed into a cycle (their next poll is refused), so no cycle
+///   stays in the table.
 #[derive(Debug, Clone)]
 pub struct ProjectLocks {
     boot_nonce: u64,
     last_n: u64,
     projects: BTreeMap<String, ProjectLock>,
     task_project: BTreeMap<TaskId, String>,
-    timed_out: BTreeSet<TaskId>,
 }
 
 impl ProjectLocks {
@@ -874,21 +937,19 @@ impl ProjectLocks {
             last_n: 0,
             projects: BTreeMap::new(),
             task_project: BTreeMap::new(),
-            timed_out: BTreeSet::new(),
         }
     }
 
     /// Ask for `project`. `ancestors`: every ancestor task of `task`.
     ///
-    /// Asking again for the same project reports the current state (granted fence or queue
-    /// deadline); asking for another project while holding or waiting is
-    /// [`LockError::OnePerTask`].
+    /// Asking again for the same project reports the current state (granted fence or queued);
+    /// asking for another project while holding or waiting is [`LockError::OnePerTask`].
     pub fn acquire(
         &mut self,
         task: &TaskId,
         project: &str,
         ancestors: &[TaskId],
-        now_ms: u64,
+        _now_ms: u64,
     ) -> Result<Acquired, LockError> {
         if let Some(p) = self.task_project.get(task) {
             if p != project {
@@ -898,15 +959,12 @@ impl ProjectLocks {
             if let Some(h) = lock.holders.iter().find(|h| h.task == *task) {
                 return Ok(Acquired::Granted(h.fence));
             }
-            if let Some(w) = lock.waiters.iter().find(|w| w.task == *task) {
-                return Ok(Acquired::Queued {
-                    deadline_ms: w.deadline_ms,
-                });
+            if lock.waiters.iter().any(|w| w.task == *task) {
+                return Ok(Acquired::Queued);
             }
             // Suspended (handed off): it gets its lock back when the child releases it.
             return Err(LockError::OnePerTask);
         }
-        self.timed_out.remove(task);
         let lock = self.projects.entry(project.to_owned()).or_default();
         let ancestor_holds = lock.holders.iter().any(|h| ancestors.contains(&h.task))
             || lock.suspended.iter().any(|s| ancestors.contains(&s.task));
@@ -923,35 +981,89 @@ impl ProjectLocks {
             self.task_project.insert(task.clone(), project.to_owned());
             return Ok(Acquired::Granted(fence));
         }
-        let deadline_ms = now_ms.saturating_add(LOCK_WAIT_MS);
-        lock.waiters.push_back(Waiter {
-            task: task.clone(),
-            deadline_ms,
-        });
+        if self.would_deadlock(task, project, ancestors) {
+            self.projects.retain(|_, l| !l.is_empty());
+            return Err(LockError::Deadlock);
+        }
+        if let Some(lock) = self.projects.get_mut(project) {
+            lock.waiters.push_back(Waiter {
+                task: task.clone(),
+                ancestors: ancestors.to_vec(),
+            });
+        }
         self.task_project.insert(task.clone(), project.to_owned());
-        Ok(Acquired::Queued { deadline_ms })
+        Ok(Acquired::Queued)
+    }
+
+    /// Whether `task` (with `ancestors`) waiting for `project` would close a cycle of waits.
+    /// Only a **blocked** owner waits for anything: a parent that handed its lock down
+    /// (`waiting_child`, suspended here) waits for its descendants. A holder that runs waits
+    /// for nothing the table knows (it may finish, and its lock goes; a parent that delegates
+    /// into another project keeps running, 2026-12-14). So the walk goes from the project's
+    /// owners, through each suspended owner's waiting descendants, to the owners of what they
+    /// wait for; reaching a suspended ancestor of `task` (or `task`) is a cycle.
+    fn would_deadlock(&self, task: &TaskId, project: &str, ancestors: &[TaskId]) -> bool {
+        let suspended: BTreeSet<&TaskId> = self
+            .projects
+            .values()
+            .flat_map(|l| l.suspended.iter().map(|s| &s.task))
+            .collect();
+        let mut seen: BTreeSet<&TaskId> = BTreeSet::new();
+        let mut todo: Vec<&TaskId> = self
+            .projects
+            .get(project)
+            .map(|l| l.owners().collect())
+            .unwrap_or_default();
+        while let Some(owner) = todo.pop() {
+            if !suspended.contains(owner) || !seen.insert(owner) {
+                continue;
+            }
+            if owner == task || ancestors.contains(owner) {
+                return true;
+            }
+            for l in self.projects.values() {
+                if l.waiters.iter().any(|w| w.ancestors.contains(owner)) {
+                    todo.extend(l.owners());
+                }
+            }
+        }
+        false
+    }
+
+    /// After a handoff made `parent` blocked: every wait that now closes a cycle is taken out
+    /// of the table, so the next poll of that task asks again and is refused
+    /// ([`LockError::Deadlock`]). The others keep their place.
+    fn drop_deadlocked_waits(&mut self) {
+        let waits: Vec<(TaskId, String, Vec<TaskId>)> = self
+            .projects
+            .iter()
+            .flat_map(|(p, l)| {
+                l.waiters
+                    .iter()
+                    .map(|w| (w.task.clone(), p.clone(), w.ancestors.clone()))
+            })
+            .collect();
+        for (t, p, anc) in waits {
+            if self.would_deadlock(&t, &p, &anc) {
+                if let Some(l) = self.projects.get_mut(&p) {
+                    l.waiters.retain(|w| w.task != t);
+                }
+                self.task_project.remove(&t);
+            }
+        }
     }
 
     /// A waiter's state, read-only: `Some(fence)` holding, `None` still waiting (or a parent
-    /// waiting for its child), [`LockError::Timeout`] once its deadline has passed (even before
-    /// [`Self::expire`] ran), [`LockError::NotWaiting`] if it neither holds nor waits.
-    pub fn poll(&self, task: &TaskId, now_ms: u64) -> Result<Option<Fence>, LockError> {
-        if self.timed_out.contains(task) {
-            return Err(LockError::Timeout);
-        }
+    /// waiting for its child), [`LockError::NotWaiting`] if it neither holds nor waits.
+    pub fn poll(&self, task: &TaskId, _now_ms: u64) -> Result<Option<Fence>, LockError> {
         let project = self.task_project.get(task).ok_or(LockError::NotWaiting)?;
         let lock = self.projects.get(project).ok_or(LockError::NotWaiting)?;
         if let Some(h) = lock.holders.iter().find(|h| h.task == *task) {
             return Ok(Some(h.fence));
         }
-        if let Some(w) = lock.waiters.iter().find(|w| w.task == *task) {
-            return if now_ms >= w.deadline_ms {
-                Err(LockError::Timeout)
-            } else {
-                Ok(None)
-            };
-        }
-        if lock.suspended.iter().any(|s| s.task == *task) {
+        if lock.waiters.iter().any(|w| w.task == *task)
+            || lock.suspended.iter().any(|s| s.task == *task)
+        {
             return Ok(None);
         }
         Err(LockError::NotWaiting)
@@ -997,14 +1109,15 @@ impl ProjectLocks {
             fence,
         });
         self.task_project.insert(child.clone(), project.to_owned());
+        // The parent is blocked now: waits that this closes into a cycle go.
+        self.drop_deadlocked_waits();
         Ok(fence)
     }
 
     /// Give up whatever `task` holds, waits for or has handed off. Idempotent: a task with
     /// nothing gets an empty tick. A child's release returns the lock to its suspended parent;
     /// a suspended parent's release (cancel) passes its claim on to its own parent, if any.
-    pub fn release(&mut self, task: &TaskId, now_ms: u64) -> Result<LockTick, LockError> {
-        self.timed_out.remove(task);
+    pub fn release(&mut self, task: &TaskId, _now_ms: u64) -> Result<LockTick, LockError> {
         let mut tick = LockTick::default();
         let Some(project) = self.task_project.remove(task) else {
             return Ok(tick);
@@ -1035,29 +1148,21 @@ impl ProjectLocks {
                     s.child = gone.child.clone();
                 }
             }
-            pump(lock, now_ms, &mut self.last_n, self.boot_nonce, &mut tick)?;
-        }
-        self.after_tick(&tick);
-        Ok(tick)
-    }
-
-    /// Time-driven step: drop expired waiters (they get [`LockError::Timeout`] from
-    /// [`Self::poll`]) and grant what that unblocks. Call it periodically.
-    pub fn expire(&mut self, now_ms: u64) -> Result<LockTick, LockError> {
-        let mut tick = LockTick::default();
-        for lock in self.projects.values_mut() {
-            pump(lock, now_ms, &mut self.last_n, self.boot_nonce, &mut tick)?;
-        }
-        self.after_tick(&tick);
-        Ok(tick)
-    }
-
-    fn after_tick(&mut self, tick: &LockTick) {
-        for t in &tick.timed_out {
-            self.task_project.remove(t);
-            self.timed_out.insert(t.clone());
+            pump(lock, &mut self.last_n, self.boot_nonce, &mut tick)?;
         }
         self.projects.retain(|_, l| !l.is_empty());
+        Ok(tick)
+    }
+
+    /// Grant whatever is free and has a waiter (a safety step; [`Self::release`] already does
+    /// it). Nothing expires: a wait has no time limit. Call it periodically.
+    pub fn grant_free(&mut self) -> Result<LockTick, LockError> {
+        let mut tick = LockTick::default();
+        for lock in self.projects.values_mut() {
+            pump(lock, &mut self.last_n, self.boot_nonce, &mut tick)?;
+        }
+        self.projects.retain(|_, l| !l.is_empty());
+        Ok(tick)
     }
 
     /// At most one holder per project and every listed task is mapped to its project exactly
@@ -1570,7 +1675,7 @@ mod tests {
         }
     }
 
-    const ALL_REASONS: [Reason; 19] = [
+    const ALL_REASONS: [Reason; 21] = [
         Reason::Request,
         Reason::ApprovalExpired,
         Reason::BridgeRestart,
@@ -1590,6 +1695,8 @@ mod tests {
         Reason::OwnerMark,
         Reason::WaitTimeout,
         Reason::ParentEnded,
+        Reason::PromptCleared,
+        Reason::EmergencyLock,
     ];
 
     /// Every actor variant, for subject `t2` with parent `t1`: own run token, parent token, and
@@ -1737,6 +1844,20 @@ mod tests {
             S::Rejected,
             Actor::System,
             R::ApprovalExpired,
+        );
+        // 2026-12-14: the emergency lock ends a pending approval (it no longer expires).
+        ok(
+            S::PendingApproval,
+            S::Rejected,
+            Actor::System,
+            R::EmergencyLock,
+        );
+        err(
+            S::PendingApproval,
+            S::Rejected,
+            Actor::Orchestrator,
+            R::EmergencyLock,
+            E::ActorDenied,
         );
         err(
             S::PendingApproval,
@@ -1965,10 +2086,41 @@ mod tests {
         err(
             S::AwaitingApproval,
             S::Running,
-            own,
+            own.clone(),
             R::PromptAnswered,
             E::ActorDenied,
         );
+        // 2026-12-14: the prompt left the screen unanswered: the orchestrator only, with its own
+        // reason (an owner's "answer" is never claimed for it; no token or system moves it).
+        ok(
+            S::AwaitingApproval,
+            S::Running,
+            Actor::Orchestrator,
+            R::PromptCleared,
+        );
+        err(
+            S::AwaitingApproval,
+            S::Running,
+            Actor::Orchestrator,
+            R::PromptAnswered,
+            E::ReasonMismatch,
+        );
+        err(
+            S::AwaitingApproval,
+            S::Running,
+            Actor::OwnerDevice,
+            R::PromptCleared,
+            E::ReasonMismatch,
+        );
+        for a in [Actor::System, own, Actor::ParentRun(tid("t1"))] {
+            err(
+                S::AwaitingApproval,
+                S::Running,
+                a,
+                R::PromptCleared,
+                E::ActorDenied,
+            );
+        }
         ok(S::Running, S::WaitingChild, Actor::Orchestrator, R::Handoff);
         ok(
             S::WaitingChild,
@@ -2255,18 +2407,34 @@ mod tests {
         assert_eq!(l.max_depth, 2);
         assert_eq!(l.max_children, 4);
         assert_eq!(l.max_tree, 10);
-        assert_eq!(l.tree_budget_ms, 28_800_000);
-        assert_eq!(l.default_runtime_ms, 14_400_000);
-        assert_eq!(l.max_runtime_ms, 14_400_000);
+        // No time limit by default (2026-12-14): a run lasts until it is done or stopped.
+        assert_eq!(UNLIMITED_MS, 4_294_967_295_000);
+        assert_eq!(l.tree_budget_ms, UNLIMITED_MS);
+        assert_eq!(l.default_runtime_ms, UNLIMITED_MS);
+        assert_eq!(l.max_runtime_ms, UNLIMITED_MS);
         assert_eq!(l.max_delegated_running, 2);
         assert_eq!(l.max_waiting_per_agent, 4);
         assert_eq!(l.delegation_calls_per_minute, 6);
         assert_eq!(l.max_instruction_bytes, 16_384);
         assert_eq!(l.max_result_bytes, 32_768);
-        assert_eq!(l.runtime_ms(None, u64::MAX), 14_400_000);
-        assert_eq!(l.runtime_ms(Some(10 * 3_600_000), u64::MAX), 14_400_000);
-        assert_eq!(l.runtime_ms(Some(1_000), u64::MAX), 1_000);
+        let all = l.tree_remaining_ms(1_000_000_000);
+        assert_eq!(all, UNLIMITED_MS, "an unlimited budget never counts down");
+        assert_eq!(l.runtime_ms(None, all), UNLIMITED_MS);
+        assert_eq!(l.runtime_ms(Some(10 * 3_600_000), all), 10 * 3_600_000);
+        assert_eq!(l.runtime_ms(Some(1_000), all), 1_000);
         assert_eq!(l.runtime_ms(None, 60_000), 60_000);
+        // A set budget (and cap) still work as before.
+        let set = Limits {
+            tree_budget_ms: 8 * 3_600_000,
+            max_runtime_ms: 4 * 3_600_000,
+            ..l
+        };
+        assert_eq!(set.tree_remaining_ms(3_600_000), 7 * 3_600_000);
+        assert_eq!(set.tree_remaining_ms(9 * 3_600_000), 0);
+        assert_eq!(
+            set.runtime_ms(None, set.tree_remaining_ms(0)),
+            4 * 3_600_000
+        );
         assert!(l.may_dispatch_delegated(1));
         assert!(!l.may_dispatch_delegated(2));
         assert!(l.result_fits(32_768));
@@ -2357,11 +2525,22 @@ mod tests {
         c.tree_tasks = 10;
         assert_eq!(check(&c, &req()), Err("delegation.tree"));
 
+        // No wall budget by default (2026-12-14): a tree 100 hours old still delegates; a set
+        // budget still refuses.
         let mut c = ctx();
-        c.now_ms = c.tree_started_ms + 28_800_000 - 1;
+        c.now_ms = c.tree_started_ms + 100 * 3_600_000;
         assert_eq!(check(&c, &req()), Ok(()));
+        let set = Limits {
+            tree_budget_ms: 28_800_000,
+            ..Limits::default()
+        };
+        let budget = |c: &DelegationContext| {
+            check_delegation(c, &req(), &set).map_err(DelegationError::code)
+        };
+        c.now_ms = c.tree_started_ms + 28_800_000 - 1;
+        assert_eq!(budget(&c), Ok(()));
         c.now_ms += 1;
-        assert_eq!(check(&c, &req()), Err("delegation.budget"));
+        assert_eq!(budget(&c), Err("delegation.budget"));
 
         let mut c = ctx();
         let now = c.now_ms;
@@ -2468,18 +2647,8 @@ mod tests {
                 n: 1
             }
         );
-        assert_eq!(
-            l.acquire(&tid("b"), X, &[], 0),
-            Ok(Acquired::Queued {
-                deadline_ms: LOCK_WAIT_MS
-            })
-        );
-        assert_eq!(
-            l.acquire(&tid("c"), X, &[], 5),
-            Ok(Acquired::Queued {
-                deadline_ms: 5 + LOCK_WAIT_MS
-            })
-        );
+        assert_eq!(l.acquire(&tid("b"), X, &[], 0), Ok(Acquired::Queued));
+        assert_eq!(l.acquire(&tid("c"), X, &[], 5), Ok(Acquired::Queued));
         assert_eq!(l.poll(&tid("b"), 1), Ok(None));
         // Every task writes: one holder at a time, in the order asked (FIFO).
         let tick = l.release(&tid("a"), 10).unwrap();
@@ -2504,10 +2673,8 @@ mod tests {
         l.acquire(&tid("b"), X, &[], 0).unwrap();
         assert_eq!(
             l.acquire(&tid("b"), X, &[], 3),
-            Ok(Acquired::Queued {
-                deadline_ms: LOCK_WAIT_MS
-            }),
-            "asking again keeps the original deadline"
+            Ok(Acquired::Queued),
+            "asking again: still queued"
         );
         assert_eq!(
             l.acquire(&tid("b"), "api", &[], 1),
@@ -2561,29 +2728,25 @@ mod tests {
         assert!(l.invariant_ok());
     }
 
+    /// 2026-12-14: a wait has no time limit. A holder that works for 100 hours keeps the
+    /// waiters waiting (never `lock.timeout`); its release grants the next one.
     #[test]
-    fn wait_times_out_after_ten_minutes() {
+    fn a_wait_has_no_time_limit() {
         let mut l = ProjectLocks::new(1);
         granted(l.acquire(&tid("a"), X, &[], 0));
         l.acquire(&tid("b"), X, &[], 1_000).unwrap();
         l.acquire(&tid("r"), X, &[], 2_000).unwrap();
-        let deadline = 1_000 + LOCK_WAIT_MS;
-        assert_eq!(l.poll(&tid("b"), deadline - 1), Ok(None));
-        assert_eq!(l.poll(&tid("b"), deadline), Err(LockError::Timeout));
-        let tick = l.expire(deadline).unwrap();
-        assert_eq!(tick.timed_out, vec![tid("b")]);
-        assert!(tick.granted.is_empty(), "the holder still holds");
-        assert_eq!(l.poll(&tid("b"), deadline + 1), Err(LockError::Timeout));
-        // Releasing the holder grants the next live waiter only.
-        let tick = l.release(&tid("a"), deadline + 2).unwrap();
+        let later = 100 * 3_600_000;
+        assert_eq!(l.poll(&tid("b"), later), Ok(None));
+        assert!(
+            l.grant_free().unwrap().granted.is_empty(),
+            "the holder still holds"
+        );
+        assert_eq!(l.poll(&tid("b"), later), Ok(None));
+        let tick = l.release(&tid("a"), later + 1).unwrap();
         assert_eq!(tick.granted.len(), 1);
-        assert_eq!(tick.granted[0].0, tid("r"));
-        // A new request clears the timeout note.
-        assert!(matches!(
-            l.acquire(&tid("b"), X, &[], deadline + 3),
-            Ok(Acquired::Queued { .. })
-        ));
-        assert_eq!(l.poll(&tid("b"), deadline + 3), Ok(None));
+        assert_eq!(tick.granted[0].0, tid("b"));
+        assert_eq!(l.poll(&tid("r"), later + 1), Ok(None));
         assert!(l.invariant_ok());
     }
 
@@ -2603,7 +2766,7 @@ mod tests {
         // A non-descendant waits instead.
         assert!(matches!(
             l.acquire(&tid("s"), X, &[], 0),
-            Ok(Acquired::Queued { .. })
+            Ok(Acquired::Queued)
         ));
         // A handed-off (suspended) ancestor counts too: a grandchild never waits for it.
         let mut l = ProjectLocks::new(1);
@@ -2700,7 +2863,7 @@ mod tests {
 
     /// Parent P (hands off to child C) and siblings S, U and V, every one a writer, asking in
     /// every order. Each holder releases on its next step; P first hands its lock to C. Every
-    /// task finishes in a bounded number of steps, far below the lock timeout, and no two
+    /// task finishes in a bounded number of steps (no wait has a time limit), and no two
     /// holders ever conflict.
     #[test]
     fn no_deadlock_bounded_simulation() {
@@ -2743,39 +2906,100 @@ mod tests {
                     }
                     assert!(l.invariant_ok(), "{order:?}");
                 }
-                l.expire(now).unwrap();
+                l.grant_free().unwrap();
                 if done.len() == 5 {
                     break;
                 }
             }
             assert_eq!(done.len(), 5, "{order:?}");
-            assert!(now < LOCK_WAIT_MS);
         }
     }
 
-    /// Two trees wait for each other across projects (P1 holds X and its child waits for Y; P2
-    /// holds Y and its child waits for X). The lock model cannot see the parent-child wait, so
-    /// it is bounded by the timeout: both children time out, nothing waits forever.
+    /// Across trees only a blocked (handed-off, suspended) owner waits for its descendants
+    /// (2026-12-14). Two running parents that delegate into each other's project are no cycle:
+    /// both children just wait, and one is granted when its holder ends. When both parents
+    /// have handed their locks down, the request that closes the cycle is `lock.deadlock` at
+    /// once (not queued). A handoff that closes a cycle of waits already queued drops the wait
+    /// it closed (the next request is refused) and keeps the other.
     #[test]
-    fn cross_tree_wait_is_bounded_by_timeout() {
+    fn a_cross_tree_cycle_is_refused_at_once() {
+        // Running parents: no cycle.
         let mut l = ProjectLocks::new(1);
         granted(l.acquire(&tid("p1"), "x", &[], 0));
         granted(l.acquire(&tid("p2"), "y", &[], 0));
-        l.acquire(&tid("c1"), "y", &[tid("p1")], 0).unwrap();
-        l.acquire(&tid("c2"), "x", &[tid("p2")], 0).unwrap();
-        let t = l.expire(LOCK_WAIT_MS - 1).unwrap();
-        assert!(t.timed_out.is_empty());
-        let t = l.expire(LOCK_WAIT_MS).unwrap();
-        assert_eq!(t.timed_out.len(), 2);
-        assert_eq!(l.poll(&tid("c1"), LOCK_WAIT_MS), Err(LockError::Timeout));
-        assert_eq!(l.poll(&tid("c2"), LOCK_WAIT_MS), Err(LockError::Timeout));
+        assert_eq!(
+            l.acquire(&tid("c1"), "y", &[tid("p1")], 0),
+            Ok(Acquired::Queued)
+        );
+        assert_eq!(
+            l.acquire(&tid("c2"), "x", &[tid("p2")], 0),
+            Ok(Acquired::Queued),
+            "a running holder is not blocked"
+        );
+        assert_eq!(l.poll(&tid("c1"), 100 * 3_600_000), Ok(None));
+        let t = l.release(&tid("p2"), 1).unwrap();
+        assert_eq!(t.granted, vec![(tid("c1"), t.granted[0].1)]);
+        assert!(l.invariant_ok());
+
+        // Both parents handed down: the second cross wait closes the cycle.
+        let mut l = ProjectLocks::new(1);
+        granted(l.acquire(&tid("p1"), "x", &[], 0));
+        l.handoff(&tid("p1"), &tid("h1"), "x").unwrap();
+        granted(l.acquire(&tid("p2"), "y", &[], 0));
+        l.handoff(&tid("p2"), &tid("h2"), "y").unwrap();
+        assert_eq!(
+            l.acquire(&tid("c1"), "y", &[tid("h1"), tid("p1")], 0),
+            Ok(Acquired::Queued)
+        );
+        assert_eq!(
+            l.acquire(&tid("c2"), "x", &[tid("h2"), tid("p2")], 0),
+            Err(LockError::Deadlock)
+        );
+        assert_eq!(
+            l.poll(&tid("c2"), 0),
+            Err(LockError::NotWaiting),
+            "not queued"
+        );
+        // A task of an unrelated tree only waits.
+        assert_eq!(
+            l.acquire(&tid("o"), "x", &[tid("q")], 0),
+            Ok(Acquired::Queued)
+        );
+        assert!(l.invariant_ok());
+
+        // The waits came first; the second handoff closes the cycle and drops that wait.
+        let mut l = ProjectLocks::new(1);
+        granted(l.acquire(&tid("p1"), "x", &[], 0));
+        granted(l.acquire(&tid("p2"), "y", &[], 0));
+        assert_eq!(
+            l.acquire(&tid("c1"), "y", &[tid("p1")], 0),
+            Ok(Acquired::Queued)
+        );
+        assert_eq!(
+            l.acquire(&tid("c2"), "x", &[tid("p2")], 0),
+            Ok(Acquired::Queued)
+        );
+        l.handoff(&tid("p1"), &tid("h1"), "x").unwrap();
+        assert_eq!(
+            l.poll(&tid("c1"), 0),
+            Ok(None),
+            "one blocked owner: no cycle"
+        );
+        assert_eq!(l.poll(&tid("c2"), 0), Ok(None));
+        l.handoff(&tid("p2"), &tid("h2"), "y").unwrap();
+        assert_eq!(l.poll(&tid("c2"), 0), Err(LockError::NotWaiting));
+        assert_eq!(
+            l.acquire(&tid("c2"), "x", &[tid("p2")], 0),
+            Err(LockError::Deadlock)
+        );
+        assert_eq!(l.poll(&tid("c1"), 0), Ok(None), "the other wait stays");
         assert!(l.invariant_ok());
     }
 
     #[test]
     fn lock_error_codes() {
         assert_eq!(LockError::AncestorHolds.code(), "lock.ancestor_holds");
-        assert_eq!(LockError::Timeout.code(), "lock.timeout");
+        assert_eq!(LockError::Deadlock.code(), "lock.deadlock");
         assert_eq!(
             DelegationError::AncestorHolds.code(),
             LockError::AncestorHolds.code()

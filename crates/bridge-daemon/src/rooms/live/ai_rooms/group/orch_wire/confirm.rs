@@ -15,12 +15,15 @@
 //!   allowed answers and the one the owner picked. At `approval.sign` the binding is rebuilt
 //!   from the live card and profile, so a card that ended or a profile that changed is
 //!   `approval.stale`.
-//! * **Ends.** A card can be answered for [`CARD_TTL`] (30 min); after that it is `expired`.
-//!   A pending card is `cancelled` once its run can no longer read it (its token is gone: the
-//!   session ended, MCP went off, the agent or the profile was revoked) or the emergency lock is
-//!   on. Every change is a `confirm.card.update` (persistent), published promptly: the cards
-//!   are swept every [`SWEEP_EVERY`] while one is pending, right after the emergency lock and
-//!   after the owner's MCP switches change, besides every touch.
+//! * **Ends.** A card has **no time limit** (2026-12-14: the owner may answer hours later, after
+//!   reopening the app; `expiresAtMs` stays on the wire as [`NEVER_EXPIRES_MS`],
+//!   9999-12-31T23:59:59Z). A pending card is `cancelled` once its run can no longer read it
+//!   (its token is gone: the session ended, MCP went off, the agent or the profile was revoked,
+//!   the token's own lifetime ran out) or the emergency lock is on. Every change is a
+//!   `confirm.card.update` (persistent), published promptly: the cards are swept every
+//!   [`SWEEP_EVERY`] while one is pending, right after the emergency lock and after the owner's
+//!   MCP switches change, besides every touch. A pending card is sent again (no sequence) to a
+//!   device that may see the group after its `sync.complete` ([`AiLive::pending_cards_for`]).
 //! * **Bounded.** At most [`CARDS_MAX`] cards, [`PENDING_PER_RUN_MAX`] pending per run (plus the
 //!   tool's 3 per minute); finished cards are forgotten first. The cards live in memory: after a
 //!   Bridge restart a stored pending card can no longer be answered (`confirm.unknown`), and the
@@ -41,18 +44,19 @@ use super::*;
 use crate::mcp::backend::{ConfirmAck, ConfirmStatus};
 use crate::mcp::tools::RequestApprovalArgs;
 
-/// How long a card can be answered.
-pub(crate) const CARD_TTL: Duration = Duration::from_secs(30 * 60);
+/// A card's `expiresAtMs`: 9999-12-31T23:59:59Z, i.e. never (the field stays on the wire; the
+/// same instant as `bridge_security::approval::NEVER_EXPIRES`).
+pub(crate) const NEVER_EXPIRES_MS: u64 = 253_402_300_799_000;
 /// Cards remembered at most (pending and finished).
 pub(crate) const CARDS_MAX: usize = 64;
 /// Pending cards of one run at most.
 pub(crate) const PENDING_PER_RUN_MAX: usize = 4;
 /// How long a finished card stays readable by its run.
-const FINISHED_KEEP: Duration = CARD_TTL;
+const FINISHED_KEEP: Duration = Duration::from_secs(30 * 60);
 /// Outstanding `agent.confirm` challenges.
 const CONFIRM_SIGNS_MAX: usize = 64;
-/// How often the cards are swept while one is pending (expiry and a run that is gone are
-/// published without anyone touching the cards).
+/// How often the cards are swept while one is pending (a run that is gone is published without
+/// anyone touching the cards).
 pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(30);
 
 /// Whether the question of `args` (title, line break, detail) is signed whole: the signed text
@@ -66,7 +70,6 @@ pub(crate) fn question_fits(args: &RequestApprovalArgs) -> bool {
 pub(crate) enum CardState {
     Pending,
     Answered(String),
-    Expired,
     Cancelled,
 }
 
@@ -75,7 +78,6 @@ impl CardState {
         match self {
             CardState::Pending => "pending",
             CardState::Answered(_) => "answered",
-            CardState::Expired => "expired",
             CardState::Cancelled => "cancelled",
         }
     }
@@ -97,8 +99,11 @@ pub(crate) struct Card {
     pub(crate) title: String,
     pub(crate) detail: String,
     pub(crate) options: Vec<String>,
-    pub(crate) deadline: Instant,
     pub(crate) expires_at_ms: u64,
+    /// When it was made (`createdAtMs`), and the asking run's task, if any (`taskId`): what
+    /// its `confirm.card` said, to send it again after a device's `sync.complete`.
+    pub(crate) created_ms: u64,
+    pub(crate) task_id: Option<String>,
     pub(crate) state: CardState,
     finished: Option<Instant>,
 }
@@ -141,8 +146,8 @@ impl Card {
         }
     }
 
-    /// `confirm.card` (persistent).
-    fn payload(&self, created_ms: u64, task_id: Option<&str>) -> Value {
+    /// `confirm.card` (persistent; sent again without a sequence while pending).
+    fn payload(&self) -> Value {
         let mut p = json!({
             "v": wire::EVENT_VERSION,
             "roomId": self.room_id,
@@ -155,10 +160,10 @@ impl Card {
             "detail": self.detail,
             "options": self.options,
             "state": "pending",
-            "createdAtMs": created_ms,
+            "createdAtMs": self.created_ms,
             "expiresAtMs": self.expires_at_ms,
         });
-        if let Some(t) = task_id {
+        if let Some(t) = &self.task_id {
             p["taskId"] = json!(t);
         }
         p
@@ -199,9 +204,9 @@ pub(crate) struct ConfirmCards {
 }
 
 impl ConfirmCards {
-    /// Pending cards past their deadline become `expired`, pending ones whose run is gone
-    /// (`live` false) `cancelled`; finished cards kept for [`FINISHED_KEEP`] are forgotten. The
-    /// changes to publish.
+    /// Pending cards whose run is gone (`live` false) become `cancelled` (a pending card has no
+    /// time limit); finished cards kept for [`FINISHED_KEEP`] are forgotten. The changes to
+    /// publish.
     pub(crate) fn sweep(
         &mut self,
         now: Instant,
@@ -213,19 +218,23 @@ impl ConfirmCards {
                 .is_none_or(|f| now.saturating_duration_since(f) < FINISHED_KEEP)
         });
         let mut out = Vec::new();
-        for c in self.cards.values_mut().filter(|c| c.pending()) {
-            let next = if now >= c.deadline {
-                CardState::Expired
-            } else if !live(c) {
-                CardState::Cancelled
-            } else {
-                continue;
-            };
-            c.state = next;
+        for c in self.cards.values_mut().filter(|c| c.pending() && !live(c)) {
+            c.state = CardState::Cancelled;
             c.finished = Some(now);
             out.push(c.change(now_ms));
         }
         out
+    }
+
+    /// The pending cards of the group `room_id`, oldest first.
+    pub(crate) fn pending_in(&self, room_id: &str) -> Vec<&Card> {
+        let mut v: Vec<&Card> = self
+            .cards
+            .values()
+            .filter(|c| c.pending() && c.room_id == room_id)
+            .collect();
+        v.sort_by(|a, b| (a.created_ms, &a.card_id).cmp(&(b.created_ms, &b.card_id)));
+        v
     }
 
     /// A new pending card. `confirm.limit` when its run has [`PENDING_PER_RUN_MAX`] pending
@@ -305,29 +314,20 @@ impl ConfirmCards {
         self.cards.remove(card_id);
     }
 
-    /// The owner's signed answer: only a pending card before its deadline, only one of its
-    /// options. `approval.expired` past the deadline (the card becomes `expired`, also in the
-    /// returned change list), `approval.stale` when it is no longer pending.
+    /// The owner's signed answer: only a pending card (however long after it was made), only
+    /// one of its options; `approval.stale` when it is no longer pending.
     pub(crate) fn answer(
         &mut self,
         card_id: &str,
         answer: &str,
         now: Instant,
         now_ms: u64,
-    ) -> Result<CardChange, (&'static str, Option<CardChange>)> {
+    ) -> Result<CardChange, &'static str> {
         let Some(c) = self.cards.get_mut(card_id) else {
-            return Err(("approval.stale", None));
+            return Err("approval.stale");
         };
-        if !c.pending() {
-            return Err(("approval.stale", None));
-        }
-        if now >= c.deadline {
-            c.state = CardState::Expired;
-            c.finished = Some(now);
-            return Err(("approval.expired", Some(c.change(now_ms))));
-        }
-        if !c.options.iter().any(|o| o == answer) {
-            return Err(("approval.stale", None));
+        if !c.pending() || !c.options.iter().any(|o| o == answer) {
+            return Err("approval.stale");
         }
         c.state = CardState::Answered(answer.to_owned());
         c.finished = Some(now);
@@ -469,7 +469,7 @@ impl AiLive {
         });
     }
 
-    /// Sweep the cards now and publish what changed (`expired`, `cancelled`): right after the
+    /// Sweep the cards now and publish what changed (`cancelled`): right after the
     /// emergency lock (`bridge.rs`, which revokes every run token) and after the owner's MCP
     /// switches changed (MCP off revokes every run token). Nothing without the wiring.
     pub(crate) fn confirm_sweep(&self) {
@@ -478,6 +478,45 @@ impl AiLive {
         };
         let changes = w.sweep_cards(self.rooms.emergency());
         self.send_card_changes(changes);
+    }
+
+    /// After a sync (`sync.complete`, 2026-12-14): each pending card as its `confirm.card`,
+    /// **without a `sequence`**, in chat rooms `device` may view (device permission
+    /// `room.read`, the room's `view`); swept first, so a card whose run is gone goes as its
+    /// `confirm.card.update{cancelled}` through the sequencer instead. The phone keeps one card
+    /// per `cardId`. Nothing without the wiring.
+    pub(in crate::rooms::live) fn pending_cards_for(
+        &self,
+        live: &Live,
+        device: &str,
+    ) -> Vec<ServerEvent> {
+        if !live.backend.device_has(device, perm::ROOM_READ) {
+            return Vec::new();
+        }
+        let Some(w) = self.group.orch.get() else {
+            return Vec::new();
+        };
+        let changes = w.sweep_cards(self.rooms.emergency());
+        self.send_card_changes(changes);
+        let groups: Vec<String> = Self::group_ids(live);
+        let mut out = Vec::new();
+        for gid in groups {
+            if !self.group_allows(live, &gid, device, bridge_rooms::acl::RoomPermission::View) {
+                continue;
+            }
+            let payloads: Vec<Value> = w
+                .cards()
+                .pending_in(&gid)
+                .iter()
+                .map(|c| c.payload())
+                .collect();
+            out.extend(
+                payloads
+                    .into_iter()
+                    .map(|p| ai_event(CONFIRM_CARD_EVENT, &gid, None, p)),
+            );
+        }
+        out
     }
 
     /// A lane's session ended (from `orch_observe`): its pending cards are cancelled.
@@ -540,7 +579,6 @@ impl AiLive {
         };
         match card.state {
             CardState::Pending => {}
-            CardState::Expired => return error("approval.expired", c),
             CardState::Answered(_) | CardState::Cancelled => return error("approval.stale", c),
         }
         if !card.options.contains(&x.answer) {
@@ -607,7 +645,7 @@ impl AiLive {
     }
 
     /// `approval.sign` of an `agent.confirm` challenge: its own device only; the binding is
-    /// rebuilt from the live card (still pending, before its deadline, its run still live) and
+    /// rebuilt from the live card (still pending, its run still live) and
     /// the asking agent's live profile, then verified and consumed once by the challenge book;
     /// then the card is answered. The immediate answer is `approval.resolved{requestId=cardId,
     /// consumed}`; every device of the group sees `confirm.card.update{answered}`.
@@ -653,7 +691,6 @@ impl AiLive {
         }
         let card = match card {
             Some(k) if k.pending() => k,
-            Some(k) if k.state == CardState::Expired => return refuse("approval.expired"),
             _ => return refuse("approval.stale"),
         };
         let active = live.backend.device_active(device);
@@ -706,10 +743,7 @@ impl AiLive {
             .answer(&card.card_id, &entry.answer, Instant::now(), now_ms());
         match answered {
             Ok(ch) => self.send_card_changes(vec![ch]),
-            Err((code, ch)) => {
-                self.send_card_changes(ch.into_iter().collect());
-                return refuse(code);
-            }
+            Err(code) => return refuse(code),
         }
         let p = json!({
             "v": wire::EVENT_VERSION,
@@ -788,13 +822,13 @@ impl GroupMcpPort {
             title: args.title.clone(),
             detail: args.detail.clone(),
             options,
-            deadline: now + CARD_TTL,
-            expires_at_ms: created_ms
-                .saturating_add(u64::try_from(CARD_TTL.as_millis()).unwrap_or(u64::MAX)),
+            expires_at_ms: NEVER_EXPIRES_MS,
+            created_ms,
+            task_id: caller.current_task_id.clone(),
             state: CardState::Pending,
             finished: None,
         };
-        let payload = card.payload(created_ms, caller.current_task_id.as_deref());
+        let payload = card.payload();
         let expires_at_ms = card.expires_at_ms;
         let (changes, made, arm) = {
             let mut cards = w.cards();
@@ -877,7 +911,7 @@ impl GroupMcpPort {
 }
 
 /// Sweeps the cards every [`SWEEP_EVERY`] while one is pending and publishes the changes, so a
-/// card expires (or is cancelled when its run is gone) without being touched. Ends when no card
+/// card is cancelled when its run is gone without being touched. Ends when no card
 /// is pending (the next card starts another one) or the Bridge is gone; holds it weakly.
 fn spawn_card_ticker(live: Weak<Live>, ai: &AiLive) {
     ai.runtime.spawn(async move {
@@ -934,7 +968,7 @@ mod tests {
     use super::*;
     use bridge_rooms::challenge::sha256;
 
-    fn card(id: &str, lane: &str, session: &str, now: Instant) -> Card {
+    fn card(id: &str, lane: &str, session: &str, _now: Instant) -> Card {
         Card {
             card_id: id.into(),
             room_id: "group-1".into(),
@@ -947,8 +981,9 @@ mod tests {
             title: "Deploy?".into(),
             detail: "v2 to staging".into(),
             options: vec!["예".into(), "아니요".into()],
-            deadline: now + CARD_TTL,
-            expires_at_ms: 9,
+            expires_at_ms: NEVER_EXPIRES_MS,
+            created_ms: 9,
+            task_id: None,
             state: CardState::Pending,
             finished: None,
         }
@@ -983,16 +1018,16 @@ mod tests {
         assert!(!k.owned_by(&binding("static", "static:ag-a", 0, "ag-a")));
     }
 
-    /// SEC-CONFIRM-04: the answer is one of the options of a pending card before its
-    /// deadline, once; past the deadline the card is `expired` and can't be answered.
+    /// SEC-CONFIRM-04: the answer is one of the options of a pending card, once. A card has no
+    /// time limit (2026-12-14): hours later it is still answered.
     #[test]
-    fn answers_once_only_an_option_only_before_the_deadline() {
+    fn answers_once_only_an_option_however_late() {
         let now = Instant::now();
         let mut cs = ConfirmCards::default();
         cs.insert(card("c1", "l", "s", now)).unwrap();
         cs.insert(card("c2", "l", "s", now)).unwrap();
         assert_eq!(
-            cs.answer("c1", "maybe", now, 1).unwrap_err().0,
+            cs.answer("c1", "maybe", now, 1).unwrap_err(),
             "approval.stale"
         );
         let ch = cs.answer("c1", "예", now, 1).unwrap();
@@ -1002,55 +1037,75 @@ mod tests {
         assert_eq!(cs.get("c1").unwrap().status().answer.as_deref(), Some("예"));
         // A second answer (another challenge of the same card): stale, the first stands.
         assert_eq!(
-            cs.answer("c1", "아니요", now, 1).unwrap_err().0,
+            cs.answer("c1", "아니요", now, 1).unwrap_err(),
             "approval.stale"
         );
         assert_eq!(
             cs.get("c1").unwrap().state,
             CardState::Answered("예".into())
         );
-        // Past the deadline: expired, with its change.
-        let late = now + CARD_TTL;
-        let (code, ch) = cs.answer("c2", "예", late, 2).unwrap_err();
-        assert_eq!(code, "approval.expired");
-        assert_eq!(ch.unwrap().state, CardState::Expired);
-        assert_eq!(cs.get("c2").unwrap().status().state, "expired");
+        // Eight hours later (swept meanwhile, its run still live): still pending, answered.
+        let late = now + Duration::from_secs(8 * 3600);
+        assert!(cs.sweep(late, 2, |_| true).is_empty());
+        assert_eq!(cs.get("c2").unwrap().status().state, "pending");
         assert_eq!(
-            cs.answer("nope", "예", now, 1).unwrap_err().0,
+            cs.get("c2").unwrap().status().expires_at_ms,
+            NEVER_EXPIRES_MS
+        );
+        let ch = cs.answer("c2", "아니요", late, 3).unwrap();
+        assert_eq!(ch.state, CardState::Answered("아니요".into()));
+        assert_eq!(
+            cs.answer("nope", "예", now, 1).unwrap_err(),
             "approval.stale"
         );
     }
 
-    /// SEC-CONFIRM-05: a pending card ends `expired` at its deadline and `cancelled` when its
-    /// run is gone (token revoked, emergency lock) or its lane's session ended; finished cards
-    /// are forgotten after a while.
+    /// SEC-CONFIRM-05: a pending card ends `cancelled` when its run is gone (token revoked,
+    /// emergency lock) or its lane's session ended, never by time (2026-12-14); finished cards
+    /// are forgotten after a while. The pending cards of a group are listed oldest first (sent
+    /// again after `sync.complete`).
     #[test]
-    fn sweep_expires_cancels_and_forgets() {
+    fn sweep_cancels_and_forgets_but_never_expires() {
         let now = Instant::now();
         let mut cs = ConfirmCards::default();
         cs.insert(card("live", "l1", "s1", now)).unwrap();
         cs.insert(card("gone", "l2", "s2", now)).unwrap();
         let mut old = card("old", "l1", "s1", now);
-        old.deadline = now;
+        old.created_ms = 1;
         cs.insert(old).unwrap();
-        let ch = cs.sweep(now, 5, |c| c.lane_room_id == "l1");
-        let mut got: Vec<_> = ch
+        let mut other = card("other", "l3", "s3", now);
+        other.room_id = "group-2".into();
+        cs.insert(other).unwrap();
+        let ids = |cs: &ConfirmCards, g: &str| -> Vec<String> {
+            cs.pending_in(g).iter().map(|c| c.card_id.clone()).collect()
+        };
+        assert_eq!(ids(&cs, "group-1"), ["old", "gone", "live"]);
+        assert_eq!(ids(&cs, "group-2"), ["other"]);
+        let late = now + Duration::from_secs(24 * 3600);
+        let ch = cs.sweep(late, 5, |c| c.lane_room_id != "l2");
+        let got: Vec<_> = ch
             .iter()
             .map(|c| (c.card_id.as_str(), c.state.as_str()))
             .collect();
-        got.sort();
-        assert_eq!(got, [("gone", "cancelled"), ("old", "expired")]);
+        assert_eq!(got, [("gone", "cancelled")]);
         assert_eq!(cs.get("live").unwrap().state, CardState::Pending);
+        assert_eq!(
+            cs.get("old").unwrap().state,
+            CardState::Pending,
+            "a day later"
+        );
+        assert_eq!(ids(&cs, "group-1"), ["old", "live"]);
         // Nothing changes twice.
-        assert!(cs.sweep(now, 6, |c| c.lane_room_id == "l1").is_empty());
+        assert!(cs.sweep(late, 6, |c| c.lane_room_id != "l2").is_empty());
         // The lane's session ended.
-        let ch = cs.cancel_lane("l1", now, 7);
-        assert_eq!(ch.len(), 1);
-        assert_eq!(ch[0].card_id, "live");
+        let ch = cs.cancel_lane("l1", late, 7);
+        assert_eq!(ch.len(), 2);
         assert_eq!(cs.get("live").unwrap().status().state, "cancelled");
+        assert!(ids(&cs, "group-1").is_empty());
         // Finished cards are forgotten after `FINISHED_KEEP`.
-        assert!(cs.sweep(now + FINISHED_KEEP, 8, |_| true).is_empty());
+        assert!(cs.sweep(late + FINISHED_KEEP, 8, |_| true).is_empty());
         assert!(cs.get("live").is_none() && cs.get("old").is_none());
+        assert!(cs.get("other").is_some());
     }
 
     /// Bounded: [`PENDING_PER_RUN_MAX`] pending per run; at [`CARDS_MAX`] a finished card goes
@@ -1084,12 +1139,12 @@ mod tests {
         assert!(cs.cards.values().all(|c| c.pending()));
     }
 
-    /// Expiry and a run that is gone are published without anyone touching the cards: the
-    /// ticker's round (on the test clock) turns a card past its deadline `expired` and returns
-    /// that change to publish; it stops (disarmed) once no card is pending, and the next card
-    /// arms a new one.
+    /// A run that is gone is published without anyone touching the cards: the ticker's round
+    /// (on the test clock) turns its card `cancelled` and returns that change to publish; a
+    /// card whose run is live stays pending however long; the ticker stops (disarmed) once no
+    /// card is pending, and the next card arms a new one.
     #[test]
-    fn the_ticker_expires_untouched_cards_and_stops() {
+    fn the_ticker_cancels_untouched_cards_of_gone_runs_and_stops() {
         let clock = bridge_rooms::clock::ManualClock::new(1_000);
         let mut cs = ConfirmCards::default();
         cs.insert(card("c1", "l1", "s1", clock.now())).unwrap();
@@ -1108,18 +1163,23 @@ mod tests {
             ("c2", &CardState::Cancelled)
         );
         assert!(keep);
-        // The deadline passes: c1 is expired with nobody touching it; its update is published.
-        clock.advance(CARD_TTL);
+        // Hours pass: c1 (its run live) stays pending, the ticker goes on.
+        clock.advance(Duration::from_secs(6 * 3600));
         let (ch, keep) = cs.tick(clock.now(), clock.unix_ms(), |_| true);
+        assert!(ch.is_empty() && keep);
+        assert_eq!(cs.get("c1").unwrap().status().state, "pending");
+        // Its run goes: cancelled with nobody touching it; its update is published.
+        clock.advance(SWEEP_EVERY);
+        let (ch, keep) = cs.tick(clock.now(), clock.unix_ms(), |_| false);
         assert_eq!(ch.len(), 1);
         assert_eq!(ch[0].card_id, "c1");
-        assert_eq!(ch[0].state, CardState::Expired);
+        assert_eq!(ch[0].state, CardState::Cancelled);
         assert_eq!(ch[0].at_ms, clock.unix_ms());
         let p = ch[0].payload();
-        assert_eq!(p["state"], "expired");
+        assert_eq!(p["state"], "cancelled");
         assert_eq!(p["cardId"], "c1");
         assert!(!keep, "no pending card: the ticker stops");
-        assert_eq!(cs.get("c1").unwrap().status().state, "expired");
+        assert_eq!(cs.get("c1").unwrap().status().state, "cancelled");
         // Disarmed: a new card starts another ticker.
         cs.insert(card("c3", "l1", "s1", clock.now())).unwrap();
         assert!(cs.arm_ticker());

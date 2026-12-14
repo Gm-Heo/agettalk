@@ -1464,44 +1464,200 @@ async fn a_takeover_fails_the_previous_holder_s_waiting_items() {
     assert_eq!(l.term.written(), [b"one\r".to_vec(), b"four\r".to_vec()]);
 }
 
-/// Review (1): a release, the TTL and the offline grace fail the holder's waiting items too.
+/// Review (1): a release fails the holder's waiting items too. (The TTL and the offline grace
+/// no longer do since 2026-12-14: see the next test.)
 #[tokio::test]
-async fn every_way_the_lease_leaves_fails_its_waiting_items() {
-    for case in ["release", "ttl", "offline"] {
-        let r = rig(Readiness::UserConfirm);
-        r.launch.hold_writes.store(true, Ordering::SeqCst);
+async fn a_release_fails_its_waiting_items() {
+    let r = rig(Readiness::UserConfirm);
+    r.launch.hold_writes.store(true, Ordering::SeqCst);
+    let mut l = live(&r, "r", "a").await;
+    l.h.text("a", "m1", "one").unwrap();
+    eventually(|| l.term.started.load(Ordering::SeqCst) == 1).await;
+    l.h.text("a", "m2", "two").unwrap();
+    assert!(l.h.release_lease("a"));
+    let m2 = next_where(&mut l.rx, delivery_of("m2")).await;
+    assert_eq!(state_of(&m2), LEASE_LOST);
+    assert_eq!(l.h.lease_holder(), None);
+    l.term.release();
+    // The item being written ends as before (`sent`), never `lease_lost`.
+    let m1 = next_where(&mut l.rx, delivery_of("m1")).await;
+    assert_eq!(state_of(&m1), Some(DeliveryState::Sent));
+    eventually(|| l.term.written().len() == 1).await;
+    assert_eq!(l.term.written(), [b"one\r".to_vec()]);
+}
+
+/// 2026-12-14 (work goes on while the phone is away): a lease that lapses only by time (TTL,
+/// the offline grace) while items its device queued still wait is renewed instead, again at
+/// each lapse, and the items are written in turn; once nothing waits it lapses as before. A
+/// takeover and a revocation still fail them (the tests above).
+#[tokio::test]
+async fn a_lease_lapsing_by_time_keeps_its_waiting_items() {
+    for case in ["ttl", "offline"] {
+        // Items wait until the daemon recorded their `message.user` (S7): the clock can run
+        // with nothing in flight.
+        let r = rig_recorded(Readiness::UserConfirm);
         let mut l = live(&r, "r", "a").await;
         l.h.text("a", "m1", "one").unwrap();
-        eventually(|| l.term.started.load(Ordering::SeqCst) == 1).await;
         l.h.text("a", "m2", "two").unwrap();
-        match case {
-            "release" => assert!(l.h.release_lease("a")),
-            "ttl" => {
-                r.clock.advance(LEASE_TTL);
-                l.h.poke();
-            }
-            _ => {
-                r.rooms.on_device_disconnected("a");
-                r.clock.advance(LEASE_OFFLINE_GRACE);
-                l.h.poke();
-            }
+        if case == "offline" {
+            r.rooms.on_device_disconnected("a");
+            r.clock.advance(LEASE_OFFLINE_GRACE);
+            l.h.poke();
+            assert_eq!(l.h.lease_holder().as_deref(), Some("a"), "{case}");
         }
-        let m2 = next_where(&mut l.rx, delivery_of("m2")).await;
-        assert_eq!(state_of(&m2), LEASE_LOST, "{case}");
-        assert_eq!(l.h.lease_holder(), None, "{case}");
-        l.term.release();
-        // The item being written ends as before: `sent`, or (the clock moved past the 5 s
-        // write limit with the lease's) `delivery_unknown`; never `lease_lost`.
+        // Several lapses in a row (the owner is away for a while).
+        for _ in 0..3 {
+            r.clock.advance(LEASE_TTL);
+            l.h.poke();
+            assert_eq!(l.h.lease_holder().as_deref(), Some("a"), "{case}");
+        }
+        // Another device still cannot write meanwhile.
+        assert!(
+            matches!(l.h.text("b", "m9", "x"), Err(AiError::LeaseNotHeld { .. })),
+            "{case}"
+        );
+        l.h.input_recorded("m1");
         let m1 = next_where(&mut l.rx, delivery_of("m1")).await;
-        let expected = if case == "release" {
-            DeliveryState::Sent
-        } else {
-            DeliveryState::DeliveryUnknown
-        };
-        assert_eq!(state_of(&m1), Some(expected), "{case}");
-        eventually(|| l.term.written().len() == 1).await;
-        assert_eq!(l.term.written(), [b"one\r".to_vec()], "{case}");
+        assert_eq!(state_of(&m1), Some(DeliveryState::Sent), "{case}");
+        l.h.input_recorded("m2");
+        let m2 = next_where(&mut l.rx, delivery_of("m2")).await;
+        assert_eq!(state_of(&m2), Some(DeliveryState::Sent), "{case}");
+        eventually(|| l.term.written().len() == 2).await;
+        assert_eq!(
+            l.term.written(),
+            [b"one\r".to_vec(), b"two\r".to_vec()],
+            "{case}"
+        );
+        // Nothing waits any more: the next lapse drops the lease as before.
+        r.clock.advance(LEASE_TTL);
+        l.h.poke();
+        assert_eq!(l.h.lease_holder(), None, "{case}");
     }
+}
+
+/// 2026-12-14: the owner's answer to the prompt of a lane whose lease a task run (system)
+/// holds is taken and written (the run waits for exactly that answer, possibly for hours); the
+/// lease stays the run's. A chat text of a device is still refused under the system lease.
+#[tokio::test]
+async fn an_answer_is_taken_while_a_task_run_holds_the_lease() {
+    struct Valid;
+    impl crate::orch::locks::FenceCheck for Valid {
+        fn still_valid(&self) -> bool {
+            true
+        }
+    }
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    let sys = crate::orch::principal::SystemReason::OwnerTask;
+    l.h.send_task_input(
+        sys,
+        "m-task",
+        "run the tests",
+        TaskWrite {
+            task_id: "task-1".into(),
+            guard: Arc::new(Valid),
+        },
+        r.clock.now() + Duration::from_secs(3600),
+    )
+    .unwrap();
+    eventually(|| l.term.written().len() == 1).await;
+    next_where(&mut l.rx, delivery_of("m-task")).await;
+    let (id, _, answers, _) = shown_prompt(&r, &mut l, "Overwrite? [y/N] ").await;
+    // A chat text is still refused (the owner's keys and typed answers to a shown prompt go
+    // since the 2026-12-14 review: `a_card_less_prompt_holds_a_task_run_and_takes_the_owner`).
+    assert!(matches!(
+        l.h.text("a", "m-x", "x"),
+        Err(AiError::LeaseNotHeld { .. })
+    ));
+    assert_eq!(
+        l.h.answer("a", &id, "yes", |_, _, _| Ok::<_, ()>(Some(
+            answers[0].clone()
+        ))),
+        Ok(true)
+    );
+    assert_eq!(l.h.lease_holder().as_deref(), Some(sys.key()));
+    eventually(|| l.term.written().len() == 2).await;
+    assert_eq!(l.term.written()[1], b"y".to_vec());
+    l.term.output(b"y");
+    until(&mut l.rx, snapshot_with("[y/N] y")).await;
+    let seen = settle_answer(&r, &mut l, &id, CONFIRM_WINDOW).await;
+    assert!(
+        matches!(
+            seen.last(),
+            Some(AiEvent::InteractionDelivery {
+                state: DeliveryState::Sent,
+                ..
+            })
+        ),
+        "{seen:?}"
+    );
+    assert_eq!(l.term.written()[2], b"\r".to_vec(), "its Enter too");
+    assert_eq!(l.h.lease_holder().as_deref(), Some(sys.key()));
+}
+
+/// 2026-12-14 review: a prompt the server cannot answer (no card: the cursor left the
+/// question's row, so no bytes are sure) is still a prompt shown. While it is, a task run's
+/// input is never typed into it (`interaction_pending`, nothing written), and the owner answers
+/// it by a key or typed text, taken under the run's lease (which stays the run's). With no
+/// prompt shown, a device's key is refused under that lease as before; a chat text always is.
+#[tokio::test]
+async fn a_card_less_prompt_holds_a_task_run_and_takes_the_owner() {
+    struct Valid;
+    impl crate::orch::locks::FenceCheck for Valid {
+        fn still_valid(&self) -> bool {
+            true
+        }
+    }
+    let task = |id: &str| TaskWrite {
+        task_id: id.into(),
+        guard: Arc::new(Valid),
+    };
+    let r = rig(Readiness::UserConfirm);
+    let mut l = live(&r, "r", "a").await;
+    let sys = crate::orch::principal::SystemReason::OwnerTask;
+    let until = r.clock.now() + Duration::from_secs(3600);
+    l.h.send_task_input(sys, "m-task", "run the tests", task("task-1"), until)
+        .unwrap();
+    eventually(|| l.term.written().len() == 1).await;
+    next_where(&mut l.rx, delivery_of("m-task")).await;
+    assert!(!l.h.prompt_shown());
+    assert!(matches!(
+        l.h.send_key("a", "enter"),
+        Err(AiError::LeaseNotHeld { .. })
+    ));
+    let (id, options, answers, _) = shown_prompt(&r, &mut l, "Overwrite? [y/N] \r\n").await;
+    assert!(options.is_empty() && answers.is_empty(), "no card");
+    assert!(l.h.prompt_shown());
+    // The next task's instruction: held back, nothing written.
+    l.h.send_task_input(sys, "m-task2", "next task", task("task-2"), until)
+        .unwrap();
+    let held = next_where(&mut l.rx, delivery_of("m-task2")).await;
+    assert!(
+        matches!(
+            held,
+            AiEvent::MessageDelivery {
+                state: DeliveryState::Failed(FailReason::InteractionPending),
+                ..
+            }
+        ),
+        "{held:?}"
+    );
+    assert_eq!(l.term.written().len(), 1);
+    assert!(matches!(
+        l.h.text("a", "m-x", "x"),
+        Err(AiError::LeaseNotHeld { .. })
+    ));
+    // The owner's typed answer goes; the lease stays the run's.
+    l.h.send_interaction_reply("a", &id, b"y\r".to_vec())
+        .unwrap();
+    eventually(|| l.term.written().len() == 2).await;
+    assert_eq!(l.term.written()[1], b"y\r".to_vec());
+    assert_eq!(l.h.lease_holder().as_deref(), Some(sys.key()));
+    // Shown again: the owner's key goes too.
+    shown_prompt(&r, &mut l, "\r\nOverwrite b? [y/N] \r\n").await;
+    l.h.send_key("a", "y").unwrap();
+    eventually(|| l.term.written().len() == 3).await;
+    assert_eq!(l.h.lease_holder().as_deref(), Some(sys.key()));
 }
 
 /// Review (1), SEC-AUTHZ-04: a revoked device's waiting items fail (`lease_lost`), the item

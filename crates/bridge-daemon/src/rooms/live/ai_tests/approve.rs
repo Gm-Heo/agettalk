@@ -244,7 +244,8 @@ async fn an_allow_answer_is_signed_checked_and_written_once() {
     );
     assert_eq!(det["signOptions"], json!(["yes"]));
     assert!(det["actionDigest"].as_str().unwrap().starts_with("sha256:"));
-    assert!(det["expiresAt"].is_string());
+    // 2026-12-14: a prompt waits for its owner however long (the field stays, it is required).
+    assert_eq!(det["expiresAt"], "9999-12-31T23:59:59Z");
     let id = det["requestId"].as_str().unwrap().to_owned();
     let ch = answer(&r, &approver(A), &det, "yes", "c-1");
     assert_eq!(ch.kind, "approval.challenge", "{:?}", ch.payload);
@@ -312,6 +313,46 @@ async fn an_allow_answer_is_signed_checked_and_written_once() {
         })
         .collect();
     assert_eq!(stored, ["consumed", "sent", "handled"]);
+}
+
+/// 2026-12-14: a 1:1 room's unanswered card is sent again after `sync.complete`, without a
+/// sequence (the phone may have lost it with a full app kill, and cards no longer expire); an
+/// answered one is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_card_of_a_solo_room_is_sent_again_after_a_sync() {
+    let r = rig().await;
+    let (_g, mut rx) = r.live.register(A);
+    let room = active(&r, &mut rx).await;
+    let det = prompt(&r, &mut rx, &room, b"Continue? (y/n) ").await;
+    let id = det["requestId"].as_str().unwrap().to_owned();
+    let after_sync = |out: &[ServerEvent]| -> Vec<ServerEvent> {
+        let at = out
+            .iter()
+            .position(|e| e.kind == "sync.complete")
+            .expect("sync.complete");
+        out[at + 1..].to_vec()
+    };
+    let out = sync(&r, A, 0, None).await;
+    let again: Vec<_> = after_sync(&out)
+        .into_iter()
+        .filter(|e| e.kind == "interaction.detected")
+        .collect();
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(again[0].payload["requestId"], id.as_str());
+    assert_eq!(again[0].payload["expiresAt"], "9999-12-31T23:59:59Z");
+    assert_eq!(again[0].room_id.as_deref(), Some(room.as_str()));
+    assert!(again[0].sequence.is_none(), "not a record");
+    // Answered (a deny needs no signature): not sent again.
+    let no = answer(&r, &approver(A), &det, "no", "c-1");
+    assert_eq!(no.kind, "approval.resolved", "{:?}", no.payload);
+    next(&mut rx, resolved(&id, "consumed")).await;
+    let out = sync(&r, A, 0, None).await;
+    assert!(
+        !after_sync(&out)
+            .iter()
+            .any(|e| e.kind == "interaction.detected"),
+        "an answered card is not sent again"
+    );
 }
 
 /// S9: each check refuses in its order: device permission, room ACL, lease, the option, the

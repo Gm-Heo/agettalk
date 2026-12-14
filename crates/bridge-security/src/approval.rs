@@ -15,6 +15,13 @@ use time::OffsetDateTime;
 use crate::registry::{DeviceRecord, perm};
 use crate::rng::sha256;
 
+/// The `expiresAt` of a request that waits for its owner however long that takes (the AI rooms'
+/// detected prompts since 2026-12-14: the owner may answer hours later, after reopening the
+/// app). The latest time RFC 3339 can carry, so the wire keeps its required field. Never add to
+/// it (it is the end of `time`'s range): [`ApprovalEngine::prune`] counts from
+/// [`ApprovalRequest::ended_at`] instead.
+pub const NEVER_EXPIRES: OffsetDateTime = time::macros::datetime!(9999-12-31 23:59:59 UTC);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalSource {
@@ -129,10 +136,22 @@ pub struct ApprovalRequest {
     pub action_digest: String,
     pub expires_at: OffsetDateTime,
     pub state: ApprovalState,
+    /// When it last changed state after `pending` (`None` while pending): what
+    /// [`ApprovalEngine::prune`] counts from, so a request that never expires is still forgotten
+    /// once it ended.
+    pub ended_at: Option<OffsetDateTime>,
     inputs: HashMap<String, Vec<u8>>,
     /// The screen region it was detected in (`sha256:<hex>`): an answer is taken only while the
     /// same region is shown ([`ApprovalEngine::create_detected`]).
     screen_digest: Option<String>,
+}
+
+impl ApprovalRequest {
+    /// Every state change goes through here: it stamps [`Self::ended_at`].
+    fn set_state(&mut self, state: ApprovalState, now: OffsetDateTime) {
+        self.state = state;
+        self.ended_at = Some(now);
+    }
 }
 
 /// What the session layer considers current for a room right now.
@@ -296,6 +315,7 @@ impl ApprovalEngine {
             action_digest: digest,
             expires_at: n.expires_at,
             state: ApprovalState::Pending,
+            ended_at: None,
             inputs: n.inputs,
             screen_digest,
         };
@@ -334,7 +354,7 @@ impl ApprovalEngine {
             return Err(ApprovalError::PermissionDenied);
         }
         if now >= req.expires_at {
-            req.state = ApprovalState::Expired;
+            req.set_state(ApprovalState::Expired, now);
             return Err(ApprovalError::Expired);
         }
         match current {
@@ -343,7 +363,7 @@ impl ApprovalEngine {
                     && c.session_id == req.session_id
                     && c.generation == req.generation => {}
             _ => {
-                req.state = ApprovalState::Stale;
+                req.set_state(ApprovalState::Stale, now);
                 return Err(ApprovalError::Stale);
             }
         }
@@ -367,7 +387,7 @@ impl ApprovalEngine {
             .get(selected_option_id)
             .cloned()
             .ok_or(ApprovalError::InvalidOption)?;
-        req.state = ApprovalState::Consumed;
+        req.set_state(ApprovalState::Consumed, now);
         Ok(bytes)
     }
 
@@ -376,11 +396,12 @@ impl ApprovalEngine {
         if let Some(r) = self.lock().get_mut(request_id)
             && r.state == ApprovalState::Consumed
         {
-            r.state = if ok {
+            let next = if ok {
                 ApprovalState::Delivered
             } else {
                 ApprovalState::DeliveryUnknown
             };
+            r.set_state(next, OffsetDateTime::now_utc());
         }
     }
 
@@ -449,7 +470,7 @@ impl ApprovalEngine {
         if !consume {
             return Ok(None);
         }
-        req.state = ApprovalState::Consumed;
+        req.set_state(ApprovalState::Consumed, now);
         Ok(Some(bytes))
     }
 
@@ -458,11 +479,12 @@ impl ApprovalEngine {
     pub fn mark_outcome(&self, request_id: &str, handled: bool) -> bool {
         match self.lock().get_mut(request_id) {
             Some(r) if r.state == ApprovalState::Delivered => {
-                r.state = if handled {
+                let next = if handled {
                     ApprovalState::Handled
                 } else {
                     ApprovalState::Unconfirmed
                 };
+                r.set_state(next, OffsetDateTime::now_utc());
                 true
             }
             _ => false,
@@ -475,7 +497,7 @@ impl ApprovalEngine {
     pub fn abandon(&self, request_id: &str) -> bool {
         match self.lock().get_mut(request_id) {
             Some(r) if r.state == ApprovalState::Consumed => {
-                r.state = ApprovalState::Stale;
+                r.set_state(ApprovalState::Stale, OffsetDateTime::now_utc());
                 true
             }
             _ => false,
@@ -489,18 +511,18 @@ impl ApprovalEngine {
         let r = g.get_mut(request_id)?;
         let before = r.state;
         if before == ApprovalState::Pending {
-            r.state = ApprovalState::Stale;
+            r.set_state(ApprovalState::Stale, OffsetDateTime::now_utc());
         }
         Some(before)
     }
 
     /// Pending requests past their expiry become `expired`: `(room, request)` of each, for the
-    /// caller's `interaction.resolved{expired}`.
+    /// caller's `interaction.resolved{expired}`. A request made with [`NEVER_EXPIRES`] never is.
     pub fn expire_due(&self, now: OffsetDateTime) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for r in self.lock().values_mut() {
             if r.state == ApprovalState::Pending && now >= r.expires_at {
-                r.state = ApprovalState::Expired;
+                r.set_state(ApprovalState::Expired, now);
                 out.push((r.room_id.clone(), r.request_id.clone()));
             }
         }
@@ -508,13 +530,20 @@ impl ApprovalEngine {
         out
     }
 
-    /// Forget requests no longer `pending` whose expiry is more than `keep` ago (bounded memory):
-    /// final ones, and also `consumed` / `delivered` ones whose next state never came (an
-    /// outcome or a delivery that was lost). A forgotten id answers `not_found`; a late state
-    /// for it changes nothing. A `pending` one is left to [`Self::expire_due`].
+    /// Forget requests no longer `pending` that ended (their last state change,
+    /// [`ApprovalRequest::ended_at`]) more than `keep` ago (bounded memory): final ones, and also
+    /// `consumed` / `delivered` ones whose next state never came (an outcome or a delivery that
+    /// was lost). A forgotten id answers `not_found`; a late state for it changes nothing. A
+    /// `pending` one is never forgotten here: it waits for its answer, its end (stale, the
+    /// emergency lock, a revocation) or [`Self::expire_due`].
     pub fn prune(&self, now: OffsetDateTime, keep: time::Duration) {
-        self.lock()
-            .retain(|_, r| !(r.state != ApprovalState::Pending && now >= r.expires_at + keep));
+        self.lock().retain(|_, r| {
+            let ended_long_ago = r
+                .ended_at
+                .and_then(|t| t.checked_add(keep))
+                .is_some_and(|t| now >= t);
+            !(r.state != ApprovalState::Pending && ended_long_ago)
+        });
     }
 
     /// Pending requests that are not past their time, per room (the PC's activity view: a count
@@ -532,9 +561,10 @@ impl ApprovalEngine {
     /// Process exit / generation change: every pending request of that room becomes stale.
     pub fn mark_room_stale(&self, room_id: &str) -> usize {
         let mut n = 0;
+        let now = OffsetDateTime::now_utc();
         for r in self.lock().values_mut() {
             if r.room_id == room_id && r.state == ApprovalState::Pending {
-                r.state = ApprovalState::Stale;
+                r.set_state(ApprovalState::Stale, now);
                 n += 1;
             }
         }
@@ -1204,16 +1234,93 @@ mod tests {
             [("room-1".to_string(), "int-3".to_string())]
         );
         assert!(e.expire_due(later).is_empty());
-        // Final ones are forgotten once their expiry is long enough ago.
-        e.prune(later, Duration::seconds(60));
+        assert_eq!(e.get("int-3").unwrap().ended_at, Some(later));
+        // Final ones are forgotten once they ended long enough ago (not by their expiry).
+        e.prune(now + Duration::seconds(59), Duration::seconds(60));
         assert!(e.get("int-1").is_some());
         e.prune(later + Duration::seconds(61), Duration::seconds(60));
         assert!(e.get("int-1").is_none() && e.get("int-3").is_none());
     }
 
+    /// 2026-12-14: a request made with [`NEVER_EXPIRES`] waits for its owner however long: it
+    /// never expires, is answered (once) hours later while session, generation, digest and the
+    /// region shown still match, never refuses for its time, and is forgotten after it ended
+    /// (counted from its end, never from the expiry: no overflow at the end of time's range).
+    #[test]
+    fn a_never_expiring_request_waits_for_its_owner_and_is_still_forgotten() {
+        let now = OffsetDateTime::now_utc();
+        let e = ApprovalEngine::new();
+        let mut n = detected(now);
+        n.expires_at = NEVER_EXPIRES;
+        e.create_detected("int-1", n, SCREEN).unwrap();
+        let mut n = detected(now);
+        n.expires_at = NEVER_EXPIRES;
+        e.create_detected("int-2", n, SCREEN).unwrap();
+        let days_later = now + Duration::days(3);
+        assert!(e.expire_due(days_later).is_empty());
+        assert!(
+            e.expire_due(NEVER_EXPIRES - Duration::seconds(1))
+                .is_empty()
+        );
+        // Pending ones are never pruned, however late.
+        e.prune(NEVER_EXPIRES, Duration::minutes(10));
+        assert_eq!(e.get("int-1").unwrap().state, ApprovalState::Pending);
+        assert_eq!(e.get("int-1").unwrap().ended_at, None);
+        assert_eq!(e.pending_by_room(days_later).get("room-1"), Some(&2));
+        // The owner answers three days later: every other check still applies.
+        let d = device(&[perm::ROOM_APPROVE]);
+        let c = cur();
+        let mut other = cur();
+        other.generation = 9;
+        let a = Answer {
+            request_id: "int-1",
+            option_id: "yes",
+            action_digest: None,
+            current: Some(&other),
+            screen_now: Some(SCREEN),
+        };
+        assert_eq!(
+            e.answer(&d, &a, true, days_later),
+            Err(ApprovalError::Stale)
+        );
+        let a = Answer {
+            current: Some(&c),
+            screen_now: Some("sha256:bb"),
+            ..a
+        };
+        assert_eq!(
+            e.answer(&d, &a, true, days_later),
+            Err(ApprovalError::Stale)
+        );
+        let a = Answer {
+            screen_now: Some(SCREEN),
+            ..a
+        };
+        assert_eq!(
+            e.answer(&d, &a, true, days_later),
+            Ok(Some(b"y\r".to_vec()))
+        );
+        assert_eq!(
+            e.answer(&d, &a, true, days_later),
+            Err(ApprovalError::AlreadyConsumed)
+        );
+        assert_eq!(e.get("int-1").unwrap().ended_at, Some(days_later));
+        // Ended: forgotten `keep` after its end.
+        let keep = Duration::minutes(10);
+        e.prune(days_later + keep - Duration::seconds(1), keep);
+        assert!(e.get("int-1").is_some());
+        e.prune(days_later + keep, keep);
+        assert!(e.get("int-1").is_none());
+        assert_eq!(e.get("int-2").unwrap().state, ApprovalState::Pending);
+        // Its room's end ends it too, and then it goes the same way.
+        assert_eq!(e.mark_room_stale("room-1"), 1);
+        e.prune(NEVER_EXPIRES, keep);
+        assert!(e.get("int-2").is_none());
+    }
+
     /// S9 review [5]: `consumed` and `delivered` ones whose next state never came are forgotten
-    /// too (after their expiry and `keep`); `pending` ones never are (they expire first). A late
-    /// state for a forgotten id changes nothing.
+    /// too (`keep` after their last change); `pending` ones never are. A late state for a
+    /// forgotten id changes nothing.
     #[test]
     fn consumed_and_delivered_requests_are_forgotten_too() {
         let now = OffsetDateTime::now_utc();
@@ -1234,11 +1341,11 @@ mod tests {
             e.answer(&d, &a, true, now).unwrap();
         }
         e.mark_delivery("int-d", true);
+        let changed = OffsetDateTime::now_utc();
         let keep = Duration::seconds(60);
-        let after = now + Duration::seconds(60) + keep;
-        e.prune(after - Duration::seconds(1), keep);
+        e.prune(now + keep - Duration::seconds(1), keep);
         assert!(e.get("int-c").is_some() && e.get("int-d").is_some());
-        e.prune(after, keep);
+        e.prune(changed + keep, keep);
         assert!(e.get("int-c").is_none() && e.get("int-d").is_none());
         assert_eq!(e.get("int-p").unwrap().state, ApprovalState::Pending);
         e.mark_delivery("int-c", true);

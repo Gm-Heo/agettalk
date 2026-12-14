@@ -124,7 +124,7 @@ AI CLI 실행 프로필 (PC에서만. 휴대폰은 등록된 프로필을 고르
     옵션: --name 이름  --path <실행 파일 절대경로>  [--shell](셸로 등록)
           [--entry <진입 파일> (여러 번)]  [--arg <인자> (여러 번)]  [--resume-arg <인자> (여러 번)]
           [--cwd <작업 폴더> (0~16번, 단체방은 쓰지 않음)]  [--env 이름=값 (여러 번)]  [--env-pass 이름 (여러 번)]
-          [--sign-allow on|off (기본 on)]  [--detectors off|basic (기본 basic)]  [--ttl 30~3600 (기본 300)]
+          [--sign-allow on|off (기본 on)]  [--detectors off|basic (기본 basic)]  [--ttl 30~3600 (기본 300, 쓰지 않음: 승인 요청은 만료되지 않음)]
           [--ready user-confirm|first-output (기본 first-output)]  [--pty 행x열 (기본 40x100)]
     한 번의 요청은 모든 값을 합쳐 4 KiB까지입니다(인자·환경 변수·경로가 길면 거부됩니다).
     확인이 필요한 변경(셸 등록, 재승인, 넓히는 수정)은 먼저 표로 보여 주고 아무것도 바꾸지 않습니다.

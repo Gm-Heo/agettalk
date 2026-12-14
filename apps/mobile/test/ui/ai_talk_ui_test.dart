@@ -384,17 +384,34 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
-  testWidgets('detected card header shows agent and "detected (unconfirmed)"; no free-text answer', (t) async {
+  // 2026-12-14: Bridge가 답을 정하지 못한 질문(선택지 없음)도 작업이 기다리는 동안 소유자가
+  // 직접 입력으로 답한다. lane ID 로 `interaction.input{text}`, 비밀 입력은 없다(lane 으로 못 보냄).
+  testWidgets('detected card header shows agent and "detected (unconfirmed)"; typed answer goes to the lane', (t) async {
     phone(t);
     final h = TalkUi();
     await h.online(t);
     await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
     await h.ev(t, 'room.state', laneState(), seq: 1);
-    await h.ev(t, 'interaction.detected', laneDetected(), seq: 2);
+    // 답할 카드가 없는 질문: 선택지도 서명 값도 없다(§11.5).
+    final cardLess = {...laneDetected(), 'options': <Object?>[]}
+      ..removeWhere((k, _) => k == 'actionDigest' || k == 'expiresAt' || k == 'signOptions');
+    await h.ev(t, 'interaction.detected', cardLess, seq: 2);
     expect(find.text(talkDetectedUnconfirmed), findsOneWidget);
     expect(find.text('Claude'), findsWidgets);
     expect(find.textContaining('lane-'), findsNothing);
+    await t.ensureVisible(find.byKey(const ValueKey('ai-text-open')));
+    await t.pump();
+    await t.tap(find.byKey(const ValueKey('ai-text-open')));
+    await t.pump();
+    expect(find.byKey(const ValueKey('ai-text-secret-toggle')), findsNothing);
+    await t.enterText(find.byKey(const ValueKey('ai-text-field')), 'y');
+    await t.tap(find.byKey(const ValueKey('ai-text-send')));
+    await flush(t);
+    final sent = h.bridge.payload(h.bridge.last('interaction.input'));
+    expect(sent['roomId'], laneClaude);
+    expect(sent['interactionId'], 'ir-1');
+    expect(sent['text'], 'y');
     await t.pumpWidget(const SizedBox());
   });
 

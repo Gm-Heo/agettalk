@@ -16,14 +16,15 @@
 //! 6. the store: at most 3 open drafts per run, 32 active schedules (`schedule.limit`).
 //!
 //! The draft gets the defaults (overlap `skip`, missed `skip`, 3 retries 1/5/15 min, `maxRuntime`
-//! 30 min, no end, `onPrompt` `wait`, no monitor) and expires after 30 minutes unless the owner
-//! signs its card. `title` is not stored (the record has no field for it, and a card shows only
-//! what the digest covers).
+//! none (`u32::MAX`, since 2026-12-14), no end, `onPrompt` `wait`, no monitor) and waits for the
+//! owner without a time limit (since 2026-12-14; it was 30 minutes): it goes on the owner's
+//! reject or approval, or the emergency lock. `title` is not stored (the record has no field
+//! for it, and a card shows only what the digest covers).
 
 use bridge_rooms::challenge::sha256;
 use bridge_rooms::schedule::{self, MAX_INTERVAL_SEC, MIN_INTERVAL_SEC};
 use bridge_storage::orchestration::{
-    DRAFT_TTL_MS, Missed, ModeRecord, OnPrompt, Overlap, ScheduleIntent, ScheduleRecord,
+    DRAFT_NEVER_EXPIRES_MS, Missed, ModeRecord, OnPrompt, Overlap, ScheduleIntent, ScheduleRecord,
     ScheduleState, id_ok, tz_ok,
 };
 
@@ -210,7 +211,7 @@ impl Scheduler {
             draft_owner: Some(owner.clone()),
             created_by: owner,
             created_at_ms: now,
-            draft_expires_at_ms: Some(now.saturating_add(DRAFT_TTL_MS)),
+            draft_expires_at_ms: Some(DRAFT_NEVER_EXPIRES_MS),
             retries: Vec::new(),
         };
         // The rule must yield a run and its signed line must fit (checked before storing).
@@ -257,7 +258,7 @@ impl Scheduler {
         self.emit(&room, KIND_CARD, card).await;
         Ok(Drafted {
             draft_id: id,
-            expires_at_ms: now.saturating_add(DRAFT_TTL_MS),
+            expires_at_ms: DRAFT_NEVER_EXPIRES_MS,
         })
     }
 }

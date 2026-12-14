@@ -172,6 +172,11 @@ impl InputQueue {
         self.items.len() < QUEUE_MAX_ITEMS && self.bytes + cost.max(1) <= QUEUE_MAX_BYTES
     }
 
+    /// Whether anything of the principal with this key ([`Principal::key`]) is waiting.
+    pub fn has_items_of(&self, key: &str) -> bool {
+        self.items.iter().any(|i| i.holder_key() == key)
+    }
+
     /// Whether the answer to this request is waiting.
     pub fn has_answer(&self, id: &str) -> bool {
         self.items.iter().any(|i| {

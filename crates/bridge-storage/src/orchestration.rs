@@ -39,8 +39,14 @@ pub const MAX_DRAFTS_PER_OWNER: usize = 3;
 pub const MAX_DRAFTS: usize = 64;
 /// Schedule records in all, ended ones included (they go with [`remove_schedule`]).
 pub const MAX_SCHEDULE_RECORDS: usize = 256;
-/// A draft expires this long after it was made (design §11.1).
+/// A draft made before 2026-12-14 expired this long after it was made (design §11.1); still a
+/// valid stored value.
 pub const DRAFT_TTL_MS: i64 = 30 * 60 * 1000;
+/// `draftExpiresAtMs` of a draft that waits for its owner's signature without a time limit
+/// (2026-12-14, owner decision: what waits for the owner is kept until the owner answers).
+/// 9999-12-31T23:59:59Z, no schema change: a draft still goes on the owner's reject, its
+/// approval, the emergency lock (`purge_drafts` at `i64::MAX`), and the count limits hold.
+pub const DRAFT_NEVER_EXPIRES_MS: i64 = 253_402_300_799_000;
 /// Shortest interval (design §11.4).
 pub const MIN_INTERVAL_SEC: u64 = 900;
 /// Longest interval.
@@ -57,8 +63,10 @@ pub const MAX_TZDB_VERSION_BYTES: usize = 16;
 pub const MAX_RETRIES: u8 = 3;
 /// Longest wait before one retry.
 pub const MAX_RETRY_BACKOFF_SEC: u32 = 86_400;
-/// Longest run of one fire: 4 hours.
-pub const MAX_RUNTIME_SEC: u32 = 14_400;
+/// Largest `maxRuntimeSec` of one fire. Since 2026-12-14 (owner decision: development tasks run
+/// for hours) the whole `u32` range: `u32::MAX` is "no time limit" (the daemon's default for a new
+/// draft). The field and its wire shape stay (it is inside the signed schedule text).
+pub const MAX_RUNTIME_SEC: u32 = u32::MAX;
 /// Monitor limits (design §11.4).
 pub const MIN_MONITOR_INTERVAL_SEC: u32 = 300;
 pub const MAX_MONITOR_DURATION_SEC: u32 = 604_800;
@@ -521,7 +529,8 @@ pub struct ScheduleRecord {
     /// Device id, `pc`, or a run id.
     pub created_by: String,
     pub created_at_ms: i64,
-    /// Set exactly while `draft`: at most [`DRAFT_TTL_MS`] after `createdAtMs`.
+    /// Set exactly while `draft`: [`DRAFT_NEVER_EXPIRES_MS`], or (an older draft) at most
+    /// [`DRAFT_TTL_MS`] after `createdAtMs`.
     #[serde(deserialize_with = "present")]
     pub draft_expires_at_ms: Option<i64>,
     /// Fired occurrences still followed (outcome, retries before the input was written), at most
@@ -594,7 +603,8 @@ impl ScheduleRecord {
             && draft == self.draft_expires_at_ms.is_some()
             && self.draft_owner.as_deref().is_none_or(|o| name_ok(o, text))
             && self.draft_expires_at_ms.is_none_or(|e| {
-                e > self.created_at_ms && e - self.created_at_ms <= DRAFT_TTL_MS
+                e > self.created_at_ms
+                    && (e == DRAFT_NEVER_EXPIRES_MS || e - self.created_at_ms <= DRAFT_TTL_MS)
             })
             && (!draft
                 || (!approved[0] && self.cursor_last_occurrence_key.is_none() && self.fired_count == 0))
@@ -1649,7 +1659,6 @@ pub(crate) mod tests {
             with(|r| r.tz = "Mars/Base".repeat(10)),
             with(|r| r.retry_max = 4),
             with(|r| r.retry_backoffs_sec = vec![60]),
-            with(|r| r.max_runtime_sec = MAX_RUNTIME_SEC + 1),
             with(|r| r.max_runtime_sec = 0),
             with(|r| r.end_count = Some(0)),
             with(|r| r.project_name = r"D:\work".into()),
@@ -1877,6 +1886,35 @@ pub(crate) mod tests {
             ..draft("sch-p")
         };
         assert!(create_schedule(&mut all, paused, later).is_err());
+    }
+
+    /// 2026-12-14: a draft made with [`DRAFT_NEVER_EXPIRES_MS`] waits for its owner however
+    /// long (a purge years later keeps it); the per-owner cap still holds; a purge at `i64::MAX`
+    /// (the emergency lock) removes it. Any other expiry still has to be within the old TTL.
+    #[test]
+    fn a_never_expiring_draft_waits_until_purged_on_purpose() {
+        let mut all = Schedules::new();
+        let keep = |id: &str| ScheduleRecord {
+            draft_expires_at_ms: Some(DRAFT_NEVER_EXPIRES_MS),
+            ..draft(id)
+        };
+        assert!(keep("sch-a").well_formed_strict());
+        for i in 0..MAX_DRAFTS_PER_OWNER {
+            create_schedule(&mut all, keep(&format!("sch-{i}")), T0).unwrap();
+        }
+        let years = T0 + 10 * 365 * 86_400_000;
+        assert!(purge_drafts(&mut all, years).is_empty());
+        assert_eq!(
+            create_schedule(&mut all, keep("sch-x"), years),
+            Err("too many open schedule drafts")
+        );
+        assert_eq!(purge_drafts(&mut all, i64::MAX).len(), MAX_DRAFTS_PER_OWNER);
+        assert!(all.is_empty());
+        let odd = ScheduleRecord {
+            draft_expires_at_ms: Some(DRAFT_NEVER_EXPIRES_MS - 1),
+            ..draft("sch-b")
+        };
+        assert!(!odd.well_formed_strict());
     }
 
     #[test]

@@ -2535,6 +2535,12 @@ impl crate::rooms::live::Backend for LiveBackend {
             .is_none_or(|ops| ops.state.is_emergency_locked())
     }
 
+    fn emergency_lock_seen_on(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|ops| ops.state.is_emergency_locked())
+    }
+
     fn device_name(&self, device_id: &str) -> Option<String> {
         let ops = self.0.upgrade()?;
         ops.state.registry.get(device_id).map(|d| d.name)
@@ -8350,5 +8356,16 @@ pub(crate) mod tests {
         assert_eq!(h.service_addr().port(), fixed.service_port);
         within(h.shutdown()).await;
         drop(held);
+    }
+
+    /// 2026-12-14: an emergency lock that cannot be read (the Bridge is going away) still
+    /// refuses (fail closed), but is never read as "on" for the purges that destroy waiting
+    /// work (queued tasks, pending approvals, drafts).
+    #[test]
+    fn an_unreadable_emergency_lock_refuses_but_purges_nothing() {
+        use crate::rooms::live::Backend;
+        let gone = LiveBackend(Weak::new());
+        assert!(gone.emergency_locked());
+        assert!(!gone.emergency_lock_seen_on());
     }
 }

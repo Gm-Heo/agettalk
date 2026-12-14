@@ -594,63 +594,70 @@ fn two_writes_in_one_turn_settle_after_the_quiet() {
     assert_eq!(l.tick(s(4) + TURN_END_QUIET, 5), Tick::Settled);
 }
 
-/// No progress for [`STALL`]: the folder goes on once (the lane still shows `running`); the
-/// cap [`HARD_CAP`] after the write however busy it is.
+/// 2026-12-14: a lane without a tied log whose room's quiet never came (a late screen card
+/// cleared it and no new one followed) settles after [`UNBOUND_QUIET_FALLBACK`] with no output
+/// at all, instead of waiting for the former 30-minute stall; any output keeps it running. A
+/// turn that keeps working is never let go by time (no stall, no cap: development tasks run for
+/// hours), bound or not.
 #[test]
-fn a_stalled_or_endless_turn_lets_its_folder_go() {
-    use super::state::{HARD_CAP, STALL};
+fn an_unbound_lane_settles_without_its_quiet_and_a_working_turn_is_never_let_go() {
+    use super::state::UNBOUND_QUIET_FALLBACK;
     let t = Instant::now();
-    // A lane without a tied log whose room never went quiet (a bound one settles after
-    // `BOUND_QUIET_FALLBACK` of no output instead).
+    let s = |n: u64| t + Duration::from_secs(n);
+    assert_eq!(UNBOUND_QUIET_FALLBACK, Duration::from_secs(60));
     let mut l = LaneTrack::new(0);
     l.written(t, 1, None);
-    l.output(t + Duration::from_secs(5));
-    let at = t + Duration::from_secs(5) + STALL;
-    assert_eq!(l.tick(at - Duration::from_millis(1), 2), Tick::Nothing);
-    assert_eq!(l.tick(at, 3), Tick::Stalled);
-    assert_eq!(l.shown(false).0, "running");
-    assert_eq!(l.tick(at + STALL, 4), Tick::Nothing, "once");
-    // Busy all along: the cap.
-    let mut l = LaneTrack::new(0);
-    l.bind(true);
-    l.written(t, 1, None);
-    let mut now = t;
-    // Output every 30 s: never the bound lane's 60 s fallback quiet.
-    while now < t + HARD_CAP - Duration::from_secs(30) {
-        now += Duration::from_secs(30);
-        l.output(now);
-        assert_eq!(l.tick(now, 2), Tick::Nothing);
-    }
-    assert_eq!(l.tick(t + HARD_CAP, 3), Tick::Timeout);
-    // The next write starts them again.
-    l.written(t + HARD_CAP, 4, None);
+    // Nothing came: `no_reply` is its business, not this fallback.
+    assert_eq!(l.tick(s(30), 2), Tick::Nothing);
+    l.output(s(31));
+    l.quiet(s(32));
+    // The quiet is cleared by later output (a late screen card) and never comes again.
+    l.output(s(40));
     assert_eq!(
-        l.tick(t + HARD_CAP + Duration::from_secs(1), 5),
+        l.tick(s(40) + UNBOUND_QUIET_FALLBACK - Duration::from_millis(1), 3),
         Tick::Nothing
     );
+    assert_eq!(l.tick(s(40) + UNBOUND_QUIET_FALLBACK, 4), Tick::Settled);
+    assert_eq!(l.activity, Activity::Settled);
+    // Busy for 12 hours (a long build redrawing its screen every 10 s): never let go.
+    for bound in [true, false] {
+        let mut l = LaneTrack::new(0);
+        l.bind(bound);
+        l.written(t, 1, None);
+        let mut now = t;
+        while now < t + Duration::from_secs(12 * 3600) {
+            now += Duration::from_secs(10);
+            l.output(now);
+            assert_eq!(l.tick(now, 2), Tick::Nothing, "bound {bound}");
+            assert!(l.holds_turn(), "bound {bound}");
+        }
+        assert_eq!(l.activity, Activity::Running);
+    }
 }
 
-/// An open card pauses the stall, `no_reply` and quiet clocks: the time it was open does not
-/// count for them, and the quiet never settles the lane then. The cap still runs (a card
-/// nobody answers never holds the folder for good).
+/// An open card pauses the no-output fallback, `no_reply` and quiet clocks: the time it was
+/// open does not count for them, and the quiet never settles the lane then. The owner may
+/// answer hours later, and the lane keeps its turn meanwhile.
 #[test]
-fn an_open_card_pauses_the_stall_no_reply_and_quiet_clocks() {
-    use super::state::{HARD_CAP, STALL};
+fn an_open_card_pauses_the_fallback_no_reply_and_quiet_clocks() {
     let t = Instant::now();
     let m = |n: u64| t + Duration::from_secs(60 * n);
+    let sec = Duration::from_secs;
     let mut l = LaneTrack::new(0);
     l.written(t, 1, None);
     l.output(t);
-    assert_eq!(l.tick(m(1), 2), Tick::Nothing);
+    assert_eq!(l.tick(t + sec(10), 2), Tick::Nothing);
     l.pause(true);
-    for i in 2..20 {
+    for i in 1..20 {
         assert_eq!(l.tick(m(i), 3), Tick::Nothing, "paused at {i} min");
     }
     l.pause(false);
-    // 18 minutes paused (from the tick at 1 to the one at 19): the stall comes at 30 + 18.
-    assert_eq!(STALL, Duration::from_secs(1800));
-    assert_eq!(l.tick(m(48) - Duration::from_millis(1), 4), Tick::Nothing);
-    assert_eq!(l.tick(m(48), 5), Tick::Stalled);
+    // Paused from 10 s to 19 min: the 60 s with no output end 50 s after that.
+    assert_eq!(
+        l.tick(m(19) + sec(50) - Duration::from_millis(1), 4),
+        Tick::Nothing
+    );
+    assert_eq!(l.tick(m(19) + sec(50), 5), Tick::Settled);
 
     // No output yet: `no_reply` waits too.
     let mut l = LaneTrack::new(0);
@@ -663,17 +670,25 @@ fn an_open_card_pauses_the_stall_no_reply_and_quiet_clocks() {
     assert_eq!(l.tick(m(6) - Duration::from_millis(1), 4), Tick::Nothing);
     assert_eq!(l.tick(m(6), 5), Tick::NoReply);
 
-    // The cap runs however long the card stays open.
+    // A card open for 10 hours: the lane keeps its turn throughout, and after it closes the
+    // lane keeps working (output every 10 s) and keeps its turn (no cap).
     let mut l = LaneTrack::new(0);
     l.written(t, 1, None);
-    l.output(t);
+    l.output(m(1));
+    assert_eq!(l.tick(m(1), 2), Tick::Nothing);
     l.pause(true);
-    for i in 1..240 {
+    for i in 2..=601 {
         assert_eq!(l.tick(m(i), 2), Tick::Nothing, "paused at {i} min");
+        assert!(l.holds_turn(), "the lane keeps its turn at {i} min");
     }
-    assert_eq!(HARD_CAP, Duration::from_secs(4 * 60 * 60));
-    assert_eq!(l.tick(m(240), 3), Tick::Timeout);
-    assert!(!l.holds_turn(), "the folder's own backstop applies again");
+    l.pause(false);
+    let mut now = m(601);
+    while now < m(1200) {
+        now += Duration::from_secs(10);
+        l.output(now);
+        assert_eq!(l.tick(now, 3), Tick::Nothing, "{now:?}");
+    }
+    assert!(l.holds_turn());
 
     // The quiet never settles a lane with a card open (the CLI waits for the owner); once
     // the card closes a fresh quiet is needed.
@@ -682,6 +697,7 @@ fn an_open_card_pauses_the_stall_no_reply_and_quiet_clocks() {
     l.output(t);
     l.pause(true);
     assert_eq!(l.tick(m(1), 2), Tick::Nothing);
+    l.output(m(1));
     l.quiet(m(1));
     for i in 2..10 {
         assert_eq!(l.tick(m(i), 3), Tick::Nothing, "card open at {i} min");

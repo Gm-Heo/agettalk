@@ -198,9 +198,9 @@ impl<T> FolderOrder<T> {
     }
 
     /// Holders older than [`SAME_FOLDER_WAIT`] let go, except those `timed(lane)` says are
-    /// timed by their lane's own estimate (a turn that runs: `state::STALL` and
-    /// `state::HARD_CAP` let it go; an open card pauses only the stall, so the cap always ends
-    /// it and this backstop applies again). What is handed back, with the lanes that let go.
+    /// timed by their lane's own estimate (a turn that runs until it settles, `no_reply`,
+    /// the owner or its lane's end; no time limit since 2026-12-14). What is handed back, with
+    /// the lanes that let go.
     #[cfg(test)]
     pub(crate) fn expired(
         &mut self,

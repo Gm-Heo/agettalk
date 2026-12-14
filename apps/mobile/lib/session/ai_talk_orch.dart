@@ -187,6 +187,17 @@ extension AiTalkOrch on AiTalkController {
     }
   }
 
+  /// 순번 없이 받아 둔 [item] 을 기록이 알려 준 자리([seq])로 옮긴다.
+  void _placeByHistory(TalkItem item, int seq, DateTime at) {
+    _items.remove(item);
+    _insert(
+      item
+        ..seq = seq
+        ..at = at,
+      older: true,
+    );
+  }
+
   // ---- confirm cards (§13.7)
 
   TalkConfirmCardItem? confirmCardItem(String cardId) {
@@ -202,7 +213,15 @@ extension AiTalkOrch on AiTalkController {
       if (seq != null) _noteRestore(seq);
       return;
     }
-    if (confirmCardItem(c.cardId) != null) return;
+    final shown = confirmCardItem(c.cardId);
+    if (shown != null) {
+      // 순서 번호 없이 다시 온 카드를 기록이 따라잡았다: 기록의 자리로 옮긴다.
+      if (historical && shown.seq == null && seq != null) {
+        shown.lastSeq ??= seq;
+        _placeByHistory(shown, seq, at);
+      }
+      return;
+    }
     final item = TalkConfirmCardItem(c)
       ..lastSeq = seq
       ..seq = seq
@@ -266,8 +285,13 @@ extension AiTalkOrch on AiTalkController {
     final last = item?.lastSeq;
     // 기록 페이지는 새것부터 온다: 이미 더 새 상태를 알면 이것은 지난 상태다.
     final stale = seq != null && last != null && seq <= last;
+    // `sync.complete` 뒤 순번 없이 다시 보낸 상태(요청의 답이 아님): 기록·live 로 순번 있는 상태를
+    // 이미 받았다면 그것이 이것보다 새것이거나 같다(다시 보냄은 live 와 다른 길로 온다).
+    final resendBehind = !historical && crid == null && seq == null && last != null;
+    // 순번 없이 받은 지금 상태 뒤에 온 기록은 지난 상태다.
+    final behindResend = historical && item != null && last == null && seq != null;
     // 지난 `running` 이 실행 중 표시(배지)를 되살리지 않게, 지난 상태는 기억만 한다.
-    _trackScheduled(s, current: !stale);
+    _trackScheduled(s, current: !stale && !resendBehind && !behindResend);
     if (_locked) {
       // 잠긴 동안 온 결정 대기 작업: 잠금 해제 뒤 이 seq 까지 기록을 받아 되살린다(내용은 두지 않는다).
       if (seq != null &&
@@ -277,6 +301,15 @@ extension AiTalkOrch on AiTalkController {
       return;
     }
     if (item != null) {
+      if (resendBehind) return;
+      // 순번 없이 받은 상태(`sync.complete` 뒤 다시 보냄·요청의 답)가 지금 상태다: 뒤늦게 받는
+      // 기록은 상태를 되돌리지 않고 자리만 정한다.
+      if (behindResend) {
+        if (s.rawState == item.last.rawState) item.lastSeq = seq;
+        final shown = item.seq;
+        if (shown == null || seq < shown) _placeByHistory(item, seq, at);
+        return;
+      }
       if (stale) {
         // 상태는 그대로 두고, 카드는 그 작업이 처음 보인 자리(live 와 같은 자리)로 옮긴다.
         final first = item.seq;
@@ -449,9 +482,33 @@ extension AiTalkOrch on AiTalkController {
     if (existing != null) {
       final last = existing.lastSeq;
       if (seq != null && last != null && seq <= last) return;
+      final old = existing.card;
+      final sameDefinition = old.digest == c.digest;
+      // 순번 없이 다시 온 카드(`sync.complete` 뒤, 원문 null), 또는 그 카드를 뒤따라 온 기록: 같은
+      // 초안이면 새 카드로 바꾸지 않는다(서명 흐름·결정 상태·아는 원문을 둔다).
+      final behindResend = historical && last == null && seq != null;
+      final sameDraft =
+          sameDefinition && old.state == c.state && existing.awaitingDecision;
+      if (behindResend || (seq == null && sameDraft)) {
+        if (sameDefinition) {
+          final text = old.originalText ?? c.originalText;
+          // 다시 보낸 카드의 다음 실행 시각이 더 새것이다.
+          final newer = seq == null && c.nextRuns.join('\n') != old.nextRuns.join('\n');
+          if (newer || text != old.originalText) {
+            existing.card = (newer ? c : old).withOriginalText(text);
+          }
+        }
+        if (behindResend) {
+          if (sameDraft) existing.lastSeq = seq;
+          if (existing.seq == null) _placeByHistory(existing, seq, at);
+        }
+        return;
+      }
       // 다시 승인 카드(같은 scheduleId)가 새로 왔다: 결정 전 상태로 돌린다.
       existing
-        ..card = c
+        ..card = c.originalText == null && sameDefinition
+            ? c.withOriginalText(old.originalText)
+            : c
         ..outcome = null
         ..decidedBy = null
         ..lastSeq = seq ?? existing.lastSeq

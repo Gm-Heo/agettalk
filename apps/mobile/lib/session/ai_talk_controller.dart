@@ -1814,6 +1814,10 @@ class AiTalkController {
           break;
         }
       }
+      // 순번 없이 다시 받은 결정 대기 카드·작업 줄은 지금 것이다: 지난 기록은 그 앞에 넣는다.
+      while (older && at > 0 && _items[at - 1].seq == null && _items[at - 1] is TalkSignable) {
+        at--;
+      }
     }
     _items.insert(at, item);
     if (older) return;

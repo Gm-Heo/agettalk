@@ -254,8 +254,7 @@ impl Orchestrator {
         };
         let tree_remaining = self
             .limits
-            .tree_budget_ms
-            .saturating_sub(now.saturating_sub(tree_started_ms));
+            .tree_remaining_ms(now.saturating_sub(tree_started_ms));
         let max_runtime_ms = self.limits.runtime_ms(spec.max_runtime_ms, tree_remaining);
         if max_runtime_ms == 0 {
             return Err(OrchError::Delegation(DelegationError::Budget));

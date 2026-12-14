@@ -740,6 +740,44 @@ void main() {
       expect(h.ai.answerable(c), isFalse);
       expect(c.state, AiInteractionState.pending, reason: 'server state unchanged');
     });
+
+    test('a never-expiring card stays answerable; unlock asks for a sync and the card re-sent '
+        'without a sequence is not doubled by the history page (2026-12-14)', () async {
+      final h = H();
+      await h.online();
+      final card = detected(expiresAt: '9999-12-31T23:59:59Z');
+      await h.live('interaction.detected', card, seq: 3);
+      h.now = DateTime.utc(2200);
+      final first = h.r.cards.single;
+      expect(h.ai.shownCardState(first), AiInteractionState.pending);
+      expect(h.ai.answerable(first), isTrue);
+
+      final before = h.syncRequests;
+      h.repo.lock();
+      expect(h.bridge.ofType('approval.response'), isEmpty);
+      await h.advance(const Duration(seconds: 5));
+      h.repo.unlock();
+      await pumpEventQueue();
+      expect(h.syncRequests, before + 1);
+      final page = h.bridge.last('history.page');
+      await h.live('interaction.detected', card);
+      await h.live('interaction.detected', card);
+      await h.live('history.page.result', {
+        'v': 1,
+        'roomId': room,
+        'events': [
+          {
+            'seq': 3,
+            'type': 'interaction.detected',
+            'timestamp': '2026-12-07T00:00:00.000Z',
+            'payload': card,
+          },
+        ],
+        'more': false,
+      }, crid: h.bridge.crid(page));
+      expect(h.r.cards, hasLength(1));
+      expect(h.ai.answerable(h.r.cards.single), isTrue);
+    });
   });
 
   group('approval', () {

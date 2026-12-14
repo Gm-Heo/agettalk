@@ -46,6 +46,7 @@ class InteractionDock extends StatefulWidget {
     required this.onChanged,
     required this.onDismiss,
     this.changes,
+    this.allowSecret = true,
   });
 
   /// 오래된 것 먼저.
@@ -54,6 +55,9 @@ class InteractionDock extends StatefulWidget {
   final Duration Function() clock;
   final Listenable? changes;
   final bool canText;
+
+  /// [InteractionCard.allowSecret].
+  final bool allowSecret;
 
   /// 펼친 패널의 최대 높이(보통 화면 높이의 40%).
   final double maxHeight;
@@ -265,6 +269,7 @@ class _InteractionDockState extends State<InteractionDock> {
                 ai: widget.ai,
                 roomName: e.name,
                 canText: widget.canText,
+                allowSecret: widget.allowSecret,
                 clock: widget.clock,
                 changes: widget.changes,
                 framed: false,

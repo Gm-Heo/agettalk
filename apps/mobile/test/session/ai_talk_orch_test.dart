@@ -132,6 +132,7 @@ class H {
 
 void main() {
   _exchangeGroup();
+  _keptWhileAway();
   group('capabilities and feature.disabled', () {
     test('hello without ai.orch.v1 / ai.sched.v1 hides and ignores the events', () async {
       final h = H(orch: false, sched: false);
@@ -1664,6 +1665,154 @@ void _exchangeGroup() {
       expect(m.relayStateOf('agent-claude'), TalkRelayState.done);
       expect(t.exchangeRunning, isFalse);
       expect(t.typingAgents, isEmpty);
+    });
+  });
+}
+
+/// 앱을 닫아 둔 사이의 것(2026-12-14): `sync.complete` 뒤 순번 없이 다시 오는 작업·확인 카드·초안.
+void _keptWhileAway() {
+  group('kept while away: re-sent after sync.complete without a sequence', () {
+    Map<String, Object?> e(int seq, String type, Map<String, Object?> p) => {
+      'seq': seq,
+      'type': type,
+      'timestamp': '2026-12-08T00:00:00.000Z',
+      'payload': p,
+    };
+
+    Future<void> page(H h, List<Map<String, Object?>> events) async {
+      h.talk.loadOlder();
+      await h.ev('history.page.result', {
+        'v': 1,
+        'roomId': talkGroup,
+        'events': events,
+        'hasMore': false,
+      }, crid: h.bridge.crid(h.bridge.last('history.page')));
+    }
+
+    Future<void> resend(H h) async {
+      await h.ev('task.state', taskState(state: 'pending_approval'));
+      await h.ev('confirm.card', confirmCard(expiresAtMs: neverExpiresAtMs));
+      await h.ev(
+        'schedule.card',
+        scheduleCard(originalText: null, expiresAt: '9999-12-31T23:59:59Z'),
+      );
+    }
+
+    test('one of each, then history gives the position and the original text; no duplicates, '
+        'no state going back', () async {
+      final h = H();
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      await resend(h);
+      await resend(h);
+      expect(h.talk.items.whereType<TalkTaskItem>(), hasLength(1));
+      expect(h.talk.items.whereType<TalkConfirmCardItem>(), hasLength(1));
+      expect(h.talk.items.whereType<TalkScheduleCardItem>(), hasLength(1));
+      expect(h.card().card.originalText, isNull);
+
+      // 페이지는 새것부터 온다.
+      await page(h, [
+        e(6, 'message.agent', agentMessage(text: 'after')),
+        e(5, 'schedule.card', scheduleCard(expiresAt: '9999-12-31T23:59:59Z')),
+        e(4, 'confirm.card', confirmCard(expiresAtMs: neverExpiresAtMs)),
+        e(3, 'task.state', taskState(state: 'pending_approval')),
+        e(2, 'task.state', taskState(state: 'draft')),
+      ]);
+      expect(h.talk.items.whereType<TalkTaskItem>(), hasLength(1));
+      expect(h.talk.items.whereType<TalkConfirmCardItem>(), hasLength(1));
+      expect(h.talk.items.whereType<TalkScheduleCardItem>(), hasLength(1));
+      expect(h.task().last.state, TalkTaskStateKind.pendingApproval);
+      expect(h.card().card.originalText, isNotNull);
+      expect(h.card().awaitingDecision, isTrue);
+      final seqs = [for (final i in h.talk.items) if (i.seq != null) i.seq!];
+      expect(seqs, [...seqs]..sort(), reason: 'history order');
+      expect(h.card().seq, 5);
+    });
+
+    test('items older than the loaded page stay below the history that is loaded later', () async {
+      final h = H();
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      await resend(h);
+      await page(h, [e(40, 'message.agent', agentMessage(text: 'newer history'))]);
+      final msg = h.talk.items.indexWhere((i) => i is TalkMessage && i.viaMcp);
+      expect(msg, lessThan(h.talk.items.indexOf(h.card())));
+      expect(h.card().seq, isNull);
+      expect(h.talk.confirmCardItem(confirmCardId)!.answerableAt(DateTime.utc(2200)), isTrue);
+    });
+
+    test('a re-sent draft keeps the known original text and the running signature', () async {
+      final h = H(devFake: true);
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      await h.ev('schedule.card', scheduleCard(), seq: 1);
+      final c = h.card();
+      final text = c.card.originalText;
+      h.talk.approveSchedule(c);
+      await h.ev('schedule.card', scheduleCard(originalText: null));
+      expect(h.card(), same(c));
+      expect(c.card.originalText, text);
+      expect(c.flow!.stage, TalkSignStage.requesting);
+      expect(c.lastSeq, 1);
+    });
+
+    test('a history running state behind a re-sent one does not revive the scheduled badge',
+        () async {
+      final h = H();
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      await h.ev('schedule.occurrence', scheduleOccurrence(), seq: 1);
+      Map<String, Object?> s(String state) => taskState(
+        taskId: 'task-s1',
+        rootTaskId: 'task-s1',
+        from: 'schedule',
+        project: 'app',
+        state: state,
+      );
+      // Re-sent after sync.complete: it waits for the owner now.
+      await h.ev('task.state', s('awaiting_approval'));
+      await page(h, [e(3, 'task.state', s('running'))]);
+      expect(h.task('task-s1').last.state, TalkTaskStateKind.awaitingApproval);
+      await h.ev(
+        'message.output',
+        laneOutput('o1', 'screen', laneId: laneClaudeApp, project: 'app'),
+        seq: 10,
+      );
+      final m = h.talk.items.whereType<TalkMessage>().firstWhere(
+        (m) => m.output?.messageId == 'o1',
+      );
+      expect(m.scheduled, isNull, reason: 'the old running state is not a running task');
+    });
+
+    test('a re-sent state does not overwrite a newer sequenced one', () async {
+      final h = H();
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      await h.ev('task.state', taskState(state: 'succeeded'), seq: 7);
+      await h.ev('task.state', taskState(state: 'pending_approval'));
+      expect(h.task().last.state, TalkTaskStateKind.succeeded);
+      expect(h.task().lastSeq, 7);
+    });
+
+    test('lock and unlock ask for a sync; the re-sent confirm card is answerable again', () async {
+      final h = H();
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      await h.ev('confirm.card', confirmCard(expiresAtMs: neverExpiresAtMs), seq: 5);
+      h.talk.answerConfirm(h.talk.confirmCardItem(confirmCardId)!, '예');
+      final before = h.bridge.ofType('sync.request').length;
+      h.repo.lock();
+      expect(h.bridge.ofType('approval.response'), isEmpty);
+      expect(h.bridge.ofType('task.reject'), isEmpty);
+      expect(h.bridge.ofType('schedule.reject'), isEmpty);
+      h.timers.advance(const Duration(seconds: 5));
+      h.repo.unlock();
+      await pumpEventQueue();
+      expect(h.bridge.ofType('sync.request').length, before + 1);
+      await h.ev('confirm.card', confirmCard(expiresAtMs: neverExpiresAtMs));
+      final c = h.talk.confirmCardItem(confirmCardId)!;
+      h.talk.answerConfirm(c, '예');
+      expect(c.flow!.stage, TalkSignStage.requesting);
     });
   });
 }

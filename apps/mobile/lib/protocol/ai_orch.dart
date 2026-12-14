@@ -558,7 +558,7 @@ class TalkScheduleCard extends TalkOrchPayload {
   final String? originalText;
   final TalkSchedulePolicies defaults;
 
-  /// 30분 초안 만료. 없으면 null.
+  /// 초안 만료. 없으면 null. 2026-12-14 부터 Bridge 는 만료 없는 시각([neverExpiresAtMs])을 보낸다.
   final DateTime? expiresAt;
 
   /// `draft` / `needs_reapproval`.
@@ -571,6 +571,28 @@ class TalkScheduleCard extends TalkOrchPayload {
   final String note;
 
   bool get reapproval => state == 'needs_reapproval';
+
+  /// 원문만 바꾼 카드. `sync.complete` 뒤 다시 보낸 카드는 [originalText] 가 null 이라, 아는 원문을
+  /// 지우지 않게 이것으로 이어 붙인다.
+  TalkScheduleCard withOriginalText(String? text) => TalkScheduleCard(
+    roomId: roomId,
+    draftId: draftId,
+    agentId: agentId,
+    handle: handle,
+    project: project,
+    mode: mode,
+    ruleText: ruleText,
+    intent: intent,
+    tz: tz,
+    nextRuns: nextRuns,
+    instruction: instruction,
+    defaults: defaults,
+    state: state,
+    digest: digest,
+    note: note,
+    originalText: text,
+    expiresAt: expiresAt,
+  );
 
   static TalkScheduleCard fromPayload(Map<String, Object?> p) {
     final r = _nreader(p, 'schedule.card', const {

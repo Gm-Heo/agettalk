@@ -2,15 +2,23 @@
 //! at once (`OrchState::busy`).
 //!
 //! A tick:
-//! 1. pending approvals past 30 minutes → `rejected{approval_expired}`;
-//! 2. lock waits: expired ones → `failed{lock_timeout}`, granted ones go on;
+//! 1. while the emergency lock is on, pending approvals → `rejected{emergency_locked}` (they
+//!    have no time limit since 2026-12-14: the owner may sign hours later);
+//! 2. lock waits (no time limit since 2026-12-14): granted ones go on;
 //! 3. runs: an input neither `sent` nor `failed` [`super::DELIVERY_WATCH_MS`] after the
 //!    hand-over → `needs_confirmation{write_unknown}` (**never written again**; the lane is
 //!    stopped before the lock goes, since the input may be in the CLI); a running task past its
-//!    `maxRuntime` → `timed_out` (its lane is stopped); `awaiting_approval` past
-//!    [`super::PROMPT_WAIT_MS`] or its `maxRuntime`, `waiting_child` past its `maxRuntime` →
-//!    `timed_out{wait_timeout}` (lane stopped); quiet for [`super::TASK_IDLE_MS`] after its
-//!    input → `output_ready`;
+//!    `maxRuntime` → `timed_out` (its lane is stopped); `awaiting_approval` waits for the
+//!    owner's answer without a time limit, its time does not count against `maxRuntime` (the
+//!    deadline moves on by the wait when it runs again, and its lane's system lease is kept
+//!    meanwhile); a prompt that leaves the screen unanswered makes it `running` again
+//!    (`prompt_cleared`); `waiting_child` past its `maxRuntime` → `timed_out{wait_timeout}`
+//!    (lane stopped); its lane's session log showing the turn end (after output that followed
+//!    the input) and [`super::TURN_END_QUIET_MS`] of quiet, or, without one, no output at all
+//!    for [`super::TASK_IDLE_MS`] (10 minutes) → `output_ready`. Since 2026-12-14 `maxRuntime`
+//!    and the tree's wall budget have no limit by default ([`tasks::UNLIMITED_MS`]): a run ends
+//!    on its result, its owner's stop or cancel, the emergency lock, a revocation, or its lane's
+//!    process exit;
 //! 4. queued tasks, oldest first, within the limits: at most 8 runs in flight
 //!    (`rooms::talk::MAX_RUNNING_LANES`), at most 2 delegated ones (Bridge-wide, inside the 8),
 //!    one per lane, and (delegated) within the tree's wall budget. Each takes its project lock
@@ -27,7 +35,7 @@
 //! meaning. A child whose parent has ended is refused at the re-check (`task.parent_ended`).
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bridge_rooms::tasks::{
     self, Acquired, Actor, Fence, LockError, LockTick, Reason, TaskId, TaskState,
@@ -38,7 +46,10 @@ use super::locks::{FenceCheck, RunGuard};
 use super::principal::{Principal, RunIdentity};
 use super::queue::{action_of, feature_of};
 use super::store::{DeliveryMark, NewRun, Origin, TaskRecord};
-use super::{DELIVERY_WATCH_MS, OrchError, Orchestrator, PROMPT_WAIT_MS, RunState, TASK_IDLE_MS};
+use super::{
+    DELIVERY_WATCH_MS, OrchError, Orchestrator, PROMPT_GONE_GRACE_MS, RunState, TASK_IDLE_MS,
+    TURN_END_QUIET_MS, TURN_END_REDRAW_MS, WAIT_LEASE_STEP_MS,
+};
 use crate::rooms::talk::MAX_RUNNING_LANES;
 
 /// A task that has a run, or is about to.
@@ -50,6 +61,25 @@ fn in_flight(state: TaskState) -> bool {
             | TaskState::Running
             | TaskState::AwaitingApproval
     )
+}
+
+/// A run's `maxRuntime` deadline as it stands at `now`: the time it has been waiting for its
+/// owner's answer to a prompt does not count.
+fn effective_deadline(r: &RunState, now: u64) -> u64 {
+    match r.waiting_since_ms {
+        Some(since) => r.deadline_ms.saturating_add(now.saturating_sub(since)),
+        None => r.deadline_ms,
+    }
+}
+
+/// The instant `ms` after `now` for a lane's system lease. An unlimited run
+/// ([`tasks::UNLIMITED_MS`]) is far in the future but in range; should the platform's clock
+/// not reach that far, the farthest step that fits (a year at a time) is used, and the lease
+/// is renewed by the run's own wait steps or ends with the run.
+fn lease_until(now: Instant, ms: u64) -> Instant {
+    now.checked_add(Duration::from_millis(ms))
+        .or_else(|| now.checked_add(Duration::from_secs(365 * 24 * 3600)))
+        .unwrap_or(now)
 }
 
 /// A wire reason from a code (`approval.stale` → `approval_stale`).
@@ -96,7 +126,7 @@ impl Orchestrator {
             return;
         }
         let now = self.now_ms();
-        self.expire_approvals(now).await;
+        self.reject_pending_if_locked().await;
         self.reap_stopped(now).await;
         self.lock_step(now).await;
         self.watch_runs(now).await;
@@ -109,11 +139,11 @@ impl Orchestrator {
         self.st().open.get(task_id).cloned()
     }
 
-    fn claim(&self, task_id: &str) -> bool {
+    pub(super) fn claim(&self, task_id: &str) -> bool {
         self.st().busy.insert(task_id.to_owned())
     }
 
-    fn unclaim(&self, task_id: &str) {
+    pub(super) fn unclaim(&self, task_id: &str) {
         self.st().busy.remove(task_id);
     }
 
@@ -124,10 +154,25 @@ impl Orchestrator {
     }
 
     /// The concurrency limits for `rec` now.
+    ///
+    /// A handoff child of a parent that runs and holds the project's lock takes its parent's
+    /// place (the parent goes `waiting_child`, which holds no run slot): it is not counted
+    /// against the run and delegated slots, and a task that only waits for a lock (not granted,
+    /// so it has no lane yet) does not keep it off its lane. Otherwise tasks that wait for the
+    /// holder's lock could keep the holder's own child from starting forever (2026-12-14).
+    /// At most one such child per holder at a time (the parent is `waiting_child` after it).
     fn may_start(&self, rec: &TaskRecord, now: u64) -> bool {
         let st = self.st();
+        let in_parents_place = rec.handoff
+            && rec.parent_task_id.as_ref().is_some_and(|p| {
+                st.held.get(p) == Some(&rec.project)
+                    && st
+                        .open
+                        .get(p)
+                        .is_some_and(|t| t.state == TaskState::Running)
+            });
         let active = st.open.values().filter(|t| in_flight(t.state)).count();
-        if active >= MAX_RUNNING_LANES {
+        if active >= MAX_RUNNING_LANES && !in_parents_place {
             return false;
         }
         if rec.origin.is_delegated() {
@@ -136,9 +181,10 @@ impl Orchestrator {
                 .values()
                 .filter(|t| in_flight(t.state) && t.origin.is_delegated())
                 .count();
-            if !self
-                .limits
-                .may_dispatch_delegated(u32::try_from(delegated).unwrap_or(u32::MAX))
+            if !in_parents_place
+                && !self
+                    .limits
+                    .may_dispatch_delegated(u32::try_from(delegated).unwrap_or(u32::MAX))
             {
                 return false;
             }
@@ -158,10 +204,13 @@ impl Orchestrator {
         }
         // One run per lane (a parent waiting for its child keeps its lane).
         !st.open.values().any(|t| {
+            let only_waits_for_lock =
+                t.state == TaskState::WaitingLock && !st.held.contains_key(&t.task_id);
             t.task_id != rec.task_id
                 && t.to_agent == rec.to_agent
                 && t.project == rec.project
                 && (in_flight(t.state) || t.state == TaskState::WaitingChild)
+                && !(in_parents_place && only_waits_for_lock)
         })
     }
 
@@ -230,8 +279,9 @@ impl Orchestrator {
                 self.note_held(&rec);
                 self.advance(rec, fence).await;
             }
-            // Waits; `lock_step` polls it (10 min, then `lock_timeout`).
-            Ok(Acquired::Queued { .. }) => {}
+            // Waits, without a time limit; `lock_step` polls it. A wait that would deadlock was
+            // refused (`lock.deadlock`, below).
+            Ok(Acquired::Queued) => {}
             Err(e) => self.fail_unwritten(rec, OrchError::Lock(e).code()).await,
         }
     }
@@ -344,6 +394,11 @@ impl Orchestrator {
                         handed_at_ms: now,
                         last_activity_ms: now,
                         deadline_ms: now.saturating_add(rec.max_runtime_ms),
+                        waiting_since_ms: None,
+                        wait_lease_ms: 0,
+                        output_since_write: false,
+                        turn_ended: false,
+                        turn_ended_ms: 0,
                         completion,
                         fail_on_prompt,
                     },
@@ -377,7 +432,7 @@ impl Orchestrator {
             message_id,
             text,
             guard: check,
-            until: self.clock.now() + Duration::from_millis(rec.max_runtime_ms),
+            until: lease_until(self.clock.now(), rec.max_runtime_ms),
         };
         if let Err(e) = self.lanes.write_input(&lane, input) {
             self.fail_unwritten(rec, e.code()).await;
@@ -609,28 +664,13 @@ impl Orchestrator {
             .collect()
     }
 
-    /// Grants and timeouts of one lock-table step. A parent back from its handoff gets its new
+    /// Grants of one lock-table step. A parent back from its handoff gets its new
     /// fence and `waiting_child → running`; a waiter goes on at the next tick.
     async fn apply_lock_tick(&self, tick: LockTick) {
         // An empty step changed nothing: waking the dispatcher for it (every tick runs one)
         // would make it spin without ever sleeping.
-        if tick.granted.is_empty() && tick.timed_out.is_empty() {
+        if tick.granted.is_empty() {
             return;
-        }
-        for t in tick.timed_out {
-            if let Some(rec) = self.open_rec(t.as_str())
-                && rec.state == TaskState::WaitingLock
-            {
-                let _ = self
-                    .commit(
-                        &rec,
-                        TaskState::Failed,
-                        &Actor::Orchestrator,
-                        Reason::LockTimeout,
-                        "lock_timeout",
-                    )
-                    .await;
-            }
         }
         for (t, fence) in tick.granted {
             let Some(rec) = self.open_rec(t.as_str()) else {
@@ -656,9 +696,9 @@ impl Orchestrator {
         self.notify.notify_one();
     }
 
-    /// Lock waits: expired → `failed{lock_timeout}`; granted → on.
+    /// Lock waits: granted → on (they have no time limit).
     async fn lock_step(&self, now: u64) {
-        if let Ok(tick) = self.locks.expire(now) {
+        if let Ok(tick) = self.locks.grant_free() {
             self.apply_lock_tick(tick).await;
         }
         let waiting: Vec<TaskRecord> = {
@@ -680,17 +720,6 @@ impl Orchestrator {
                     self.advance(rec, fence).await;
                 }
                 Ok(None) => {}
-                Err(LockError::Timeout) => {
-                    let _ = self
-                        .commit(
-                            &rec,
-                            TaskState::Failed,
-                            &Actor::Orchestrator,
-                            Reason::LockTimeout,
-                            "lock_timeout",
-                        )
-                        .await;
-                }
                 // Not in the table (its wait was lost): ask again.
                 Err(_) => self.lock_and_go(rec, now).await,
             }
@@ -704,16 +733,23 @@ impl Orchestrator {
             .runs
             .iter()
             .map(|(id, r)| {
+                // The quiet that ends the turn: short after the log's own turn end, generous
+                // on the screen's quiet alone (a long build must not look finished).
+                let quiet = if r.turn_ended {
+                    TURN_END_QUIET_MS
+                } else {
+                    TASK_IDLE_MS
+                };
                 (
                     id.clone(),
                     r.delivery,
                     r.handed_at_ms,
-                    r.last_activity_ms,
-                    r.deadline_ms,
+                    r.last_activity_ms.saturating_add(quiet),
+                    effective_deadline(r, now),
                 )
             })
             .collect();
-        for (id, delivery, handed, last, deadline) in runs {
+        for (id, delivery, handed, idle_at, deadline) in runs {
             let Some(rec) = self.open_rec(&id) else {
                 continue;
             };
@@ -755,22 +791,37 @@ impl Orchestrator {
                         self.finish(&next, true).await;
                     }
                 }
-                // Bounded waits: a prompt nobody answers (at most `PROMPT_WAIT_MS`), a child
-                // that never comes back (the parent's own `maxRuntime`). The lane is stopped and
-                // the lock given back; nothing is written again.
-                TaskState::AwaitingApproval
-                    if now >= deadline
-                        || now >= rec.state_since_ms.saturating_add(PROMPT_WAIT_MS) =>
-                {
-                    self.end_wait(rec).await;
+                // A prompt waits for its owner without a time limit (2026-12-14: the owner may
+                // answer hours later). Its time does not count against `maxRuntime`, and the
+                // lane's system lease must not lapse meanwhile.
+                TaskState::AwaitingApproval => {
+                    if !self.prompt_still_shown(&id, now) {
+                        // The prompt left the screen and that signal (its answer or its
+                        // stale) was lost: the task runs again, as on `prompt_cleared`. A
+                        // prompt still shown keeps it waiting (and its lock), card or not.
+                        if self
+                            .commit(
+                                &rec,
+                                TaskState::Running,
+                                &Actor::Orchestrator,
+                                Reason::PromptCleared,
+                                "prompt_gone",
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            self.resume_after_wait(&id, now);
+                        }
+                    } else {
+                        self.hold_while_waiting(&id, now);
+                    }
                 }
+                // A bounded wait: a child that never comes back (the parent's own `maxRuntime`).
+                // The lane is stopped and the lock given back; nothing is written again.
                 TaskState::WaitingChild if now >= deadline => {
                     self.end_wait(rec).await;
                 }
-                TaskState::Running
-                    if delivery == DeliveryMark::Written
-                        && now >= last.saturating_add(TASK_IDLE_MS) =>
-                {
+                TaskState::Running if delivery == DeliveryMark::Written && now >= idle_at => {
                     if let Ok(next) = self
                         .commit(
                             &rec,
@@ -789,9 +840,76 @@ impl Orchestrator {
         }
     }
 
-    /// `awaiting_approval` / `waiting_child` past its bound: `timed_out{wait_timeout}` (system),
-    /// the lane stopped, the run ended, the lock given back. A `waiting_child` parent's children
-    /// are then `cancelled{parent_ended}` (their lanes stopped, the lent lock freed).
+    /// Whether the lane of a task in `awaiting_approval` still shows a prompt: `false` only once
+    /// [`PROMPT_GONE_GRACE_MS`] passed since it was detected and the lane shows none (it was
+    /// answered or went stale, and that signal was dropped). A prompt with no card the server
+    /// can answer counts as shown: the task keeps waiting, its lock and its lease, and the owner
+    /// answers by typed text or keys. Unknown (a lane driver that cannot tell) counts as shown.
+    fn prompt_still_shown(&self, task_id: &str, now: u64) -> bool {
+        let lane = {
+            let st = self.st();
+            let Some(r) = st.runs.get(task_id) else {
+                return true;
+            };
+            let since = r.waiting_since_ms.unwrap_or(now);
+            if now < since.saturating_add(PROMPT_GONE_GRACE_MS) {
+                return true;
+            }
+            r.lane.clone()
+        };
+        self.lanes.prompt_shown(&lane) != Some(false)
+    }
+
+    /// A task waits for its owner's answer to a prompt: its lane's system lease lasts as long as
+    /// the run's `maxRuntime` would if it ran again now (the wait does not count), plus
+    /// [`WAIT_LEASE_STEP_MS`]; renewed every such step (asked every tick), so it never lapses
+    /// while the owner is away. The holder does not change.
+    fn hold_while_waiting(&self, task_id: &str, now: u64) {
+        let held = {
+            let mut st = self.st();
+            st.runs.get_mut(task_id).and_then(|r| {
+                if r.wait_lease_ms != 0 && now < r.wait_lease_ms.saturating_add(WAIT_LEASE_STEP_MS)
+                {
+                    return None;
+                }
+                r.wait_lease_ms = now.max(1);
+                let left = effective_deadline(r, now).saturating_sub(now);
+                Some((r.lane.clone(), r.reason, left))
+            })
+        };
+        if let Some((lane, reason, left)) = held {
+            let until = lease_until(self.clock.now(), left.saturating_add(WAIT_LEASE_STEP_MS));
+            self.lanes.extend(&lane, reason, until);
+        }
+    }
+
+    /// The wait for the owner ended (the prompt was answered or left the screen) and the task
+    /// runs again: its deadline moves on by the time it waited (folded into `deadline_ms`), the
+    /// idle clock starts again, and the lane's system lease lasts until the new deadline.
+    fn resume_after_wait(&self, task_id: &str, now: u64) {
+        let moved = {
+            let mut st = self.st();
+            let Some(r) = st.runs.get_mut(task_id) else {
+                return;
+            };
+            r.last_activity_ms = now;
+            r.wait_lease_ms = 0;
+            // It runs on after the answer: an earlier turn end is not its last.
+            r.turn_ended = false;
+            let Some(since) = r.waiting_since_ms.take() else {
+                return;
+            };
+            r.deadline_ms = r.deadline_ms.saturating_add(now.saturating_sub(since));
+            (r.lane.clone(), r.reason, r.deadline_ms.saturating_sub(now))
+        };
+        let (lane, reason, left) = moved;
+        let until = lease_until(self.clock.now(), left);
+        self.lanes.extend(&lane, reason, until);
+    }
+
+    /// `waiting_child` past its bound: `timed_out{wait_timeout}` (system), the lane stopped, the
+    /// run ended, the lock given back. The parent's children are then `cancelled{parent_ended}`
+    /// (their lanes stopped, the lent lock freed).
     async fn end_wait(&self, rec: TaskRecord) {
         if let Ok(next) = self
             .commit(
@@ -931,6 +1049,25 @@ impl Orchestrator {
             LaneSignal::Output => {
                 if let Some(r) = self.st().runs.get_mut(&task_id) {
                     r.last_activity_ms = now;
+                    if r.delivery == DeliveryMark::Written {
+                        r.output_since_write = true;
+                    }
+                    // The CLI goes on after its turn end: that turn end is not the last.
+                    if r.turn_ended && now >= r.turn_ended_ms.saturating_add(TURN_END_REDRAW_MS) {
+                        r.turn_ended = false;
+                    }
+                }
+            }
+            // The CLI's own "done with the input" from its session log: counted only after this
+            // run's input was written and answered with output (a late turn end of an earlier
+            // turn is not this run's).
+            LaneSignal::TurnEnd => {
+                if let Some(r) = self.st().runs.get_mut(&task_id)
+                    && r.delivery == DeliveryMark::Written
+                    && r.output_since_write
+                {
+                    r.turn_ended = true;
+                    r.turn_ended_ms = now;
                 }
             }
             // Detected only: never answered here, never pre-approved.
@@ -956,8 +1093,8 @@ impl Orchestrator {
                     {
                         self.finish(&next, true).await;
                     }
-                } else if rec.state == TaskState::Running {
-                    let _ = self
+                } else if rec.state == TaskState::Running
+                    && self
                         .commit(
                             &rec,
                             TaskState::AwaitingApproval,
@@ -965,7 +1102,12 @@ impl Orchestrator {
                             Reason::PromptDetected,
                             "prompt",
                         )
-                        .await;
+                        .await
+                        .is_ok()
+                    && let Some(r) = self.st().runs.get_mut(&task_id)
+                {
+                    // From now on the wait does not count against `maxRuntime`.
+                    r.waiting_since_ms.get_or_insert(now);
                 }
             }
             LaneSignal::PromptAnswered => {
@@ -980,9 +1122,27 @@ impl Orchestrator {
                         )
                         .await
                         .is_ok()
-                    && let Some(r) = self.st().runs.get_mut(&task_id)
                 {
-                    r.last_activity_ms = now;
+                    self.resume_after_wait(&task_id, now);
+                }
+            }
+            // The prompt left the screen without an answer (the CLI moved on, other input used
+            // it up): the task runs again, nothing was answered. A stale prompt of a task that
+            // is not waiting changes nothing.
+            LaneSignal::PromptCleared => {
+                if rec.state == TaskState::AwaitingApproval
+                    && self
+                        .commit(
+                            &rec,
+                            TaskState::Running,
+                            &Actor::Orchestrator,
+                            Reason::PromptCleared,
+                            "prompt_cleared",
+                        )
+                        .await
+                        .is_ok()
+                {
+                    self.resume_after_wait(&task_id, now);
                 }
             }
             LaneSignal::Exited => {

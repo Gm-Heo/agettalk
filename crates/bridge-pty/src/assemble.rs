@@ -844,12 +844,14 @@ impl Assembler {
         true
     }
 
-    /// The last full screen as one block.
+    /// The last full screen as one block, without the CLI's chrome ([`is_screen_chrome`]:
+    /// spinner and status lines, rules, the empty input box, footers; 2026-12-14).
     fn screen_card(&mut self, now: Instant, out: &mut Vec<Piece>) {
         let text = self
             .screen
             .iter()
             .map(|r| r.trim_end())
+            .filter(|r| !is_screen_chrome(r))
             .filter(|r| !self.is_typed(r, now))
             .collect::<Vec<_>>()
             .join("\n");
@@ -1220,6 +1222,39 @@ pub fn is_noise(line: &str) -> bool {
     let bar = t.chars().filter(|c| bar_glyph(*c)).count();
     let visible = t.chars().filter(|c| !c.is_whitespace()).count();
     bar >= 10 && bar * 10 >= visible * 4 && (t.contains('%') || has_fraction(t))
+}
+
+/// A line of a full-screen CLI's own UI, never part of what it answered (2026-12-14: a Claude
+/// Code screen was posted whole): a spinner or status line ([`is_noise`], e.g.
+/// `✻ Worked for 45s · done`), a rule only (`────`, `╭───╮`), the empty input box (`❯`,
+/// `│ >   │`), and the footers of Claude Code and Codex (`⏵⏵ auto mode on (shift+tab to
+/// cycle)`, `? for shortcuts`, `esc to interrupt`). Blank lines are kept (they separate text).
+pub fn is_screen_chrome(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if is_noise(t) {
+        return true;
+    }
+    let boxy = |c: char| ('\u{2500}'..='\u{257F}').contains(&c);
+    // Rules and box edges only.
+    if t.chars().all(|c| boxy(c) || c.is_whitespace()) {
+        return true;
+    }
+    // The empty input box: its sides and a prompt, or nothing, between them.
+    let inner = t.trim_matches(|c: char| boxy(c) || c.is_whitespace());
+    if t.chars().next().is_some_and(boxy) && (inner.is_empty() || only_prompt(inner)) {
+        return true;
+    }
+    if only_prompt(t) {
+        return true;
+    }
+    let lower = t.to_lowercase();
+    t.starts_with('⏵')
+        || lower.contains("shift+tab to cycle")
+        || lower == "? for shortcuts"
+        || lower.contains("esc to interrupt")
 }
 
 /// A line that is nothing but a prompt (`>`, `$`, `❯`): the prompt row of an empty input.

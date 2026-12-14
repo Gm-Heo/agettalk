@@ -511,6 +511,52 @@ async fn a_turn_end_drives_the_relay_to_the_next_step() {
     assert!(text.contains("BOUND-REPLY"), "{text}");
 }
 
+/// 2026-12-14: an asked lane whose session log is lost mid-turn (`Unbound`) and whose room's
+/// quiet never comes still ends its step after [`UNBOUND_QUIET_FALLBACK`] with no output, and
+/// its answer goes back to the asker (it used to wait for the 30-minute stall).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_asked_lane_that_goes_unbound_still_answers_back() {
+    use crate::rooms::ai::{AiEvent, ReplyMark};
+    use crate::rooms::talk::state::UNBOUND_QUIET_FALLBACK;
+    let g = group_rig().await;
+    let (_ga, mut rx) = g.r.live.register(A);
+    let gid = group(&g).await;
+    let (l1, t1) = start(&g, &mut rx, &gid, &g.a1).await;
+    let (l2, t2) = start(&g, &mut rx, &gid, &g.a2).await;
+    let generation = g.r.ai().rooms.get(&l1).unwrap().generation();
+    let mark = |mark| AiEvent::ReplyMark {
+        room_id: l1.clone(),
+        generation,
+        mark,
+    };
+    g.r.ai()
+        .group_observe_for_test(&g.r.live, &mark(ReplyMark::Bound));
+    let ev = send(&g.r, &gid, "@codex what next?", "c-1");
+    let gmid = ev.payload["messageId"].as_str().unwrap().to_owned();
+    until(|| !t2.written().is_empty()).await;
+    assert_eq!(say(&g, &l2, &g.a2, "claude", "your view?").await, Ok(99));
+    answered(&g, &mut rx, &t2, "CODEX-FIRST").await;
+    next(&mut rx, step(&gmid, &g.a1, "turn")).await;
+    until(|| !t1.written().is_empty()).await;
+    // Claude answers on the screen; its log is lost mid-turn; the room's quiet never comes
+    // (the room clock does not move).
+    answer(&t1, "CLAUDE-VIEW");
+    next(&mut rx, |e| {
+        e.kind == "message.output" && e.payload["text"].to_string().contains("CLAUDE-VIEW")
+    })
+    .await;
+    g.r.ai()
+        .group_observe_for_test(&g.r.live, &mark(ReplyMark::Unbound));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(t2.written().len(), 1, "not before the fallback");
+    g.r.ai()
+        .group_age_lane_for_test(&l1, UNBOUND_QUIET_FALLBACK + Duration::from_secs(1));
+    next(&mut rx, step(&gmid, &g.a1, "done")).await;
+    until(|| t2.written().len() == 2).await;
+    let back = last_text(&t2);
+    assert!(back.contains("CLAUDE-VIEW"), "{back}");
+}
+
 // ------------------------------------------------------ 에이전트끼리 대화 (design §6.2)
 
 /// MCP `say_to` through the group's port, as the run of `agent` in its lane `lane`: the asks

@@ -12,15 +12,24 @@
 //!   check_delegation`]), then the approval policy; persists the task with its `task.state`
 //!   outbox row in one transaction and returns at once.
 //! * The dispatcher (`dispatch.rs`, [`Orchestrator::spawn_dispatcher`] / [`Orchestrator::tick`]):
-//!   approval expiry (30 min), lock waits (10 min), run watching (write watchdog, idle,
-//!   `maxRuntime`), picking queued tasks within the limits, the project lock (fence), the re-check
-//!   right before the write, the input write through a lane with a **system** principal, and
-//!   the outbox flush.
+//!   pending approvals ended by the emergency lock, lock waits (no time limit; a wait that would deadlock is refused at once), run watching (write
+//!   watchdog, idle, `maxRuntime`, a prompt waiting for its owner), picking queued tasks within
+//!   the limits, the project lock (fence), the re-check right before the write, the input write
+//!   through a lane with a **system** principal, and the outbox flush.
 //! * Delegation rules (`delegation.rs`): the delegation context from the task tree, handoff,
 //!   cancel propagation.
 //! * Approvals (`approvals.rs`): the approval policy, `delegation.approve` challenges through the
 //!   existing approval engine (refused while its build gate is off: `feature.disabled`), the
-//!   signed approval bound to the action digest, expiry.
+//!   signed approval bound to the action digest.
+//!
+//! # Waiting for the owner (2026-12-14)
+//! The owner may give a task, close the app and answer hours later. So nothing that waits for
+//! the owner ends by time: a `pending_approval` task waits for its signature (only the emergency
+//! lock or the owner's rejection ends it, and the digest is still checked when it is signed), an
+//! `awaiting_approval` task waits for the answer to its prompt (or for the prompt to leave the
+//! screen: back to `running`), and the time it waited does not count against its `maxRuntime`
+//! (the deadline moves on by the wait, and the lane's system lease with it). Nothing of this
+//! survives a Bridge restart (`recover.rs`).
 //! * Restart recovery (`recover.rs`): nothing ever runs again by itself (SEC-PROC-07).
 //! * [`principal`]: the `Principal` of lanes' leases and queue items; the [`Caller`] of submit.
 //!
@@ -88,21 +97,38 @@ pub use store::{Origin, StoreError, TaskRecord, TaskStore};
 use locks::{LockTable, RunGuard};
 use store::{Cas, DeliveryMark};
 
-/// A delegation approval left unanswered this long is `rejected{approval_expired}` (§10).
-pub const APPROVAL_TTL_MS: u64 = 30 * 60 * 1000;
 /// A run whose input was handed to its lane and neither `sent` nor `failed` after this long is
 /// `delivery_unknown` (the lane's own write limit is 5 s, `rooms::ai::WRITE_TIMEOUT`; the extra
 /// 2 s cover the queue hand-over). Never written again.
 pub const DELIVERY_WATCH_MS: u64 = 7_000;
-/// No output for this long after the run's input was written: `output_ready` (quiet is not
-/// "done"; only the run's own `final` or the owner marks `succeeded`).
-pub const TASK_IDLE_MS: u64 = 120_000;
+/// A run whose lane's session log showed its turn end ([`LaneSignal::TurnEnd`], after output
+/// that followed the input) is `output_ready` after this much quiet (trailing redraws).
+pub const TURN_END_QUIET_MS: u64 = 10_000;
+/// Output this long after a turn end is the CLI going on (a new turn, or more after a
+/// `max_tokens` stop): the turn end no longer counts, and the generous quiet
+/// ([`TASK_IDLE_MS`]) applies again until the log shows the next one. Output sooner is the
+/// screen's own redraw after the turn (2026-12-14).
+pub const TURN_END_REDRAW_MS: u64 = 2_000;
+/// A task in `awaiting_approval` whose lane no longer shows any prompt this long after it was
+/// detected runs again (`running{prompt_cleared}`, detail `prompt_gone`): a lost answer or stale
+/// signal never leaves it waiting for ever (2026-12-14 review). While a prompt is shown it
+/// waits, with or without a card, keeping its lock and lease; the owner answers it on its card
+/// or by typed text / keys (accepted under the run's lease while a prompt is shown).
+pub const PROMPT_GONE_GRACE_MS: u64 = 30_000;
+/// No output at all (no log reply, no screen change) for this long after the run's input was
+/// written, and no turn end from a session log: `output_ready` (quiet is not "done"; only the
+/// run's own `final` or the owner marks `succeeded`). Generous since 2026-12-14 (was 120 s):
+/// only lanes without a turn end signal (screen only, or a log whose turn end was missed)
+/// depend on it, and a CLI still working redraws its screen (spinner, elapsed time) far more
+/// often, so a long quiet build is not taken for the end of the turn.
+pub const TASK_IDLE_MS: u64 = 10 * 60_000;
+/// While a task waits for its owner's answer to a prompt, its lane's system lease is renewed
+/// this often, each time until what is left of its `maxRuntime` from now **plus** this step
+/// (so it never lapses between two renewals, and the room does not announce a new lease expiry
+/// every tick).
+pub const WAIT_LEASE_STEP_MS: u64 = 60_000;
 /// The dispatcher looks at its work at least this often.
 pub const TICK: Duration = Duration::from_millis(250);
-/// A prompt the lane's PTY detected (`awaiting_approval`) is waited for at most this long (and
-/// never past the run's `maxRuntime`): then `timed_out{wait_timeout}`, the lane is stopped and
-/// the lock given back. Same as an unanswered delegation approval.
-pub const PROMPT_WAIT_MS: u64 = APPROVAL_TTL_MS;
 /// Bytes the completion note adds to a task's input at most (`dispatch::task_text`). The
 /// instruction plus this must fit one lane input (`bridge_pty::input::MAX_TEXT_BYTES`).
 pub const COMPLETION_NOTE_MAX_BYTES: usize = 512;
@@ -149,10 +175,22 @@ pub trait OrchEnv: Send + Sync {
     /// The owner's runtime toggles (store `ai_features`).
     fn owner_toggles(&self) -> OwnerToggles;
     fn emergency_locked(&self) -> bool;
+    /// The emergency lock read as **on** (`false` when it cannot be read). Only for what
+    /// destroys waiting work (the purges of queued tasks, pending approvals and drafts); every
+    /// refusal uses [`Self::emergency_locked`], which fails closed.
+    fn emergency_lock_seen_on(&self) -> bool {
+        self.emergency_locked()
+    }
     /// The AI chat room whose folder is `project` (a lane's MCP scope is its room's folder
     /// name; `task.state` of a task in it goes there); `None`: no such room (deleted, or an
     /// unknown name).
     fn room_of_project(&self, project: &str) -> Option<String>;
+    /// Positively no chat room for `project`: every stored room loaded and none has it as its
+    /// folder. `false` when that is not known (a room that did not load may be it). Only for
+    /// removing what belongs to that room.
+    fn project_room_known_gone(&self, _project: &str) -> bool {
+        false
+    }
     fn agent(&self, agent_id: &str) -> Option<AgentInfo>;
     fn agent_by_handle(&self, handle: &str) -> Option<AgentInfo>;
     /// `None`: unknown, refused, or the root changed.
@@ -240,7 +278,6 @@ impl OrchError {
                 DelegationError::InstructionTooLarge => "proto.too_large",
                 DelegationError::AncestorHolds => "lock.ancestor_holds",
             },
-            OrchError::Lock(LockError::Timeout) => "lock.timeout",
             OrchError::Lock(e) => e.code(),
             OrchError::ApprovalStale => "approval.stale",
             OrchError::ApprovalExpired => "approval.expired",
@@ -279,7 +316,20 @@ pub(crate) struct RunState {
     pub(crate) delivery: DeliveryMark,
     pub(crate) handed_at_ms: u64,
     pub(crate) last_activity_ms: u64,
+    /// The run's `maxRuntime` deadline; moved on by every wait for the owner (a prompt).
     pub(crate) deadline_ms: u64,
+    /// Since when the task waits for the owner's answer to a prompt (`awaiting_approval`):
+    /// that time does not count against `maxRuntime` (`dispatch.rs`).
+    pub(crate) waiting_since_ms: Option<u64>,
+    /// When the lane's system lease was last renewed during that wait (0: not yet in this
+    /// wait); see [`WAIT_LEASE_STEP_MS`].
+    pub(crate) wait_lease_ms: u64,
+    /// Output came after the run's input was written (a turn end before it is not this run's).
+    pub(crate) output_since_write: bool,
+    /// The lane's session log showed its turn end after that output ([`TURN_END_QUIET_MS`]).
+    pub(crate) turn_ended: bool,
+    /// When it did (for [`TURN_END_REDRAW_MS`]).
+    pub(crate) turn_ended_ms: u64,
     /// The completion code of this dispatch (T76): fresh per dispatch, given to the agent only
     /// inside its task input's text (never in the environment, never in an event), required by
     /// `send_message{final:true}`. It dies with the run (`Orchestrator::finish`).
@@ -452,6 +502,44 @@ impl Orchestrator {
 
     pub(crate) fn st(&self) -> MutexGuard<'_, OrchState> {
         self.st.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The open tasks that wait for the owner (`pending_approval`, `awaiting_approval`,
+    /// `needs_confirmation`, `held`), each with its group and the `task.state` payload of its
+    /// last change (as committed), oldest change first. Sent again without a sequence after a
+    /// device's `sync.complete` (2026-12-14), so a phone reopened after a full app kill sees
+    /// them even when their row fell out of what it replayed. Nothing secret (as every
+    /// `task.state`); a task whose group is gone is left out.
+    pub fn owner_waits(&self) -> Vec<(String, serde_json::Value)> {
+        let mut recs: Vec<TaskRecord> = self
+            .st()
+            .open
+            .values()
+            .filter(|t| {
+                matches!(
+                    t.state,
+                    TaskState::PendingApproval
+                        | TaskState::AwaitingApproval
+                        | TaskState::NeedsConfirmation
+                        | TaskState::Held
+                )
+            })
+            .cloned()
+            .collect();
+        recs.sort_by(|a, b| (a.state_since_ms, &a.task_id).cmp(&(b.state_since_ms, &b.task_id)));
+        recs.into_iter()
+            .filter_map(|rec| {
+                let group = self.env.room_of_project(&rec.project)?;
+                let p = outbox::task_state_payload(
+                    &group,
+                    &rec,
+                    rec.state,
+                    rec.reason.as_deref(),
+                    rec.state_since_ms,
+                );
+                Some((group, p))
+            })
+            .collect()
     }
 
     pub(crate) fn now_ms(&self) -> u64 {
