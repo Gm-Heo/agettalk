@@ -1,72 +1,72 @@
-# UI 스타일: Futuristic Minimalism (소유자 지정, 2026-12-03)
+# UI style: Futuristic Minimalism (owner-specified, 2026-12-03)
 
-모바일 앱과 PC 관리 프로그램에 같이 쓴다. 원칙은 "심플하고 단순하게". 장식보다 여백, 타이포, 상태의 명확함.
+Used for both the mobile app and the PC management program. The principle is "simple and plain." Whitespace, typography, and clarity of status rather than decoration.
 
-## 색
+## Colors
 
-| 역할 | 다크(기본) | 라이트 |
+| Role | Dark (default) | Light |
 |---|---|---|
-| 바탕 | `#0A0C10` | `#F6F7F9` |
-| 표면(카드·입력창) | `#12151C` | `#FFFFFF` |
-| 경계선(1px) | `#232833` | `#E3E6EC` |
-| 본문 | `#E8EBF2` | `#12151C` |
-| 보조 글자 | `#8A93A6` | `#5C6577` |
-| 강조(하나만) | `#6EA8FF` | `#2F6BE0` |
-| 경고 | `#FFB86B` | `#9A4800` |
-| 위험 | `#FF6B7A` | `#C02B3C` |
+| Background | `#0A0C10` | `#F6F7F9` |
+| Surface (cards, input fields) | `#12151C` | `#FFFFFF` |
+| Border (1px) | `#232833` | `#E3E6EC` |
+| Body text | `#E8EBF2` | `#12151C` |
+| Secondary text | `#8A93A6` | `#5C6577` |
+| Accent (only one) | `#6EA8FF` | `#2F6BE0` |
+| Warning | `#FFB86B` | `#9A4800` |
+| Danger | `#FF6B7A` | `#C02B3C` |
 
-- 강조색은 하나. 그라데이션·글로우·유리 효과는 쓰지 않는다(내 말풍선과 주 버튼도 단색).
-- 안전해 보이는 초록색은 쓰지 않는다(`docs/design/admin-gui.md` 7절). 상태는 모양과 글자로도 전달한다.
+- One accent color only. No gradients, glows, or glass effects (my message bubble and primary buttons are also solid colors).
+- Do not use green that looks safe (see section 7 of `docs/design/admin-gui.md`). Convey status with shape and text too.
 
-## 형태
+## Shape
 
-- 그림자 없이 1px 경계선. 모서리: 카드 16, 말풍선 18, 입력창·버튼 12.
-- 간격은 4의 배수, 화면 좌우 여백 16–20.
-- 터미널·코드·지문·코드 숫자만 고정폭 글꼴.
-- 움직임은 150–200ms 페이드·이동만. 시스템의 동작 줄이기 설정을 따른다.
+- 1px border with no shadow. Corners: cards 16, message bubbles 18, input fields and buttons 12.
+- Spacing in multiples of 4; left and right screen margins 16–20.
+- Only terminal, code, fingerprints, and code numbers use monospace font.
+- Motion is only a 150–200ms fade or move. Follow the system's reduce-motion setting (「동작 줄이기」).
 
-## 모바일 (채팅앱 스타일)
+## Mobile (chat-app style)
 
-- 방 목록: 둥근 사각 아바타, 이름·마지막 상태 한 줄, 오른쪽에 시간·남은 시간, 구분선 대신 여백.
-- 대화 화면: 얇은 상단 바(이름 + 상태 점과 글자), 내 입력은 오른쪽 강조색 말풍선, 결과는 왼쪽 카드,
-  시스템 알림은 가운데 작은 글자, 하단에 둥근 입력창과 보내기 버튼.
-- 승인 요청은 하단 시트, 대상과 명령을 가장 크게.
+- Room list: rounded-square avatar, name and last status on one line, time and remaining time on the right, whitespace instead of dividers.
+- Conversation screen: thin top bar (name + status dot and text); my input is a solid accent-colored bubble on the right; results are cards on the left; system notices are small centered text; at the bottom a rounded input field and a send button.
+- Approval requests use a bottom sheet, with the target and command largest.
 
-## PC 관리 프로그램
+## PC management program
 
-- 왼쪽 좁은 메뉴, 오른쪽 카드형 내용. 상단 바의 긴급 차단 버튼은 항상 보이고 비활성 상태가 없다.
+- Narrow menu on the left, card-style content on the right. The emergency block button in the top bar is always visible and has no disabled state.
 
-## 바꾸지 않는 것
+## What does not change
 
-- 보안 문구, 확인 절차, 승인 버튼 지연, 화면 보호, 원격 텍스트의 안전 렌더링.
-- 테스트가 쓰는 위젯 key.
+- Security wording, confirmation steps, approval button delay, screen protection, safe rendering of remote text.
+- Widget keys used by tests.
 
-## 모바일 시각 방향 갱신: "Mono Dusk" (소유자 지정, 2026-12-07, 참고 이미지 기준)
+## Mobile visual direction update: "Mono Dusk" (owner-specified, 2026-12-07, based on reference image)
 
-소유자가 준 참고 화면(거의 검은 바탕, 흰 점으로 그린 사람·언덕, 고정폭 큰 제목, 작은 대문자 라벨)의 느낌으로 모바일 UI·UX를 맞춘다.
-"너무 픽셀 같지는 않게": 도트 아트가 아니라 **고운 점 입자(스티플) 질감**이다. 위 색·형태 규칙 중 아래와 충돌하는 것은 이 절이 우선한다.
+Match the mobile UI and UX to the feel of the reference screen the owner gave (nearly black background, people and hills drawn with white dots, large monospace title, small uppercase labels).
+"Not too pixel-like": not dot art, but a **fine dot (stipple) texture**. Where a rule above conflicts with a rule below, this section takes precedence.
 
-- **색은 흑백 위주**: 바탕 `#0B0B0C`, 표면 `#121213`, 경계선 1px `#242426`, 본문 `#EDEDED`, 보조 `#8C8C90`, 더 흐린 글자 `#5A5A5E`.
-  강조는 **흰색**(주 버튼은 흰 바탕+검은 글자, 내 말풍선도 흰 단색). 파란 강조색은 쓰지 않는다. 경고 `#FFB86B`, 위험 `#FF6B7A`만 색을 쓴다(초록 금지는 유지).
-- **글꼴**: 제목·숫자·상태·라벨은 고정폭(JetBrains Mono, OFL 라이선스; 번들이 안 되면 플랫폼 고정폭), 본문 문장은 산세리프. 큰 제목은 문장 안에서 **핵심 단어만 밝게, 나머지는 흐리게**(예: 흐린 "Work from" + 밝은 "anywhere").
-- **라벨**: 작은 대문자 + 넓은 자간(예: `ROOMS`, `HELP CENTER` 느낌)으로 구역 이름. 구분선은 1px 얇은 선, 카드 테두리는 거의 보이지 않게.
-- **입자 질감**: 홈·빈 화면·연결 화면의 배경에 점 입자 언덕/파동(정적, CustomPainter, 시드 고정)을 아주 옅게. 대화·승인·입력 화면에는 넣지 않는다(가독성·보안 표시 우선). 움직임은 느린 150–200ms 페이드만, 시스템 "동작 줄이기"를 따른다.
-- **UX**: 한 화면에 한 가지 일, 큰 제목 + 한 줄 설명 + 주 버튼 하나. 상태는 점·글자·모양으로 전달. 하단 입력창은 둥근 사각, 방 목록은 이름·마지막 상태 한 줄·시간만.
-- **바꾸지 않는 것**: 위 "바꾸지 않는 것" 그대로(보안 문구, 확인 절차, 승인 버튼 지연, 화면 보호, 원격 텍스트의 안전 렌더링, 위젯 key). 대비는 WCAG AA 이상.
+- **Mainly black-and-white colors**: background `#0B0B0C`, surface `#121213`, 1px border `#242426`, body text `#EDEDED`, secondary `#8C8C90`, fainter text `#5A5A5E`.
+  The accent is **white** (primary buttons are white background with black text; my message bubble is also solid white). Do not use a blue accent color. Only warning `#FFB86B` and danger `#FF6B7A` use color (the ban on green is kept).
+- **Fonts**: titles, numbers, status, and labels are monospace (JetBrains Mono, OFL license; if it cannot be bundled, the platform monospace); body sentences are sans-serif. For large titles, within a sentence only the **key word is bright and the rest is faint** (e.g. faint "Work from" + bright "anywhere").
+- **Labels**: small uppercase with wide letter spacing (e.g. feel of `ROOMS`, `HELP CENTER`) for section names. Dividers are 1px thin lines; card borders are barely visible.
+- **Particle texture**: On home, empty, and connection screens, a faint background of dotted particle hills/waves (static, CustomPainter, fixed seed). Do not put it on conversation, approval, or input screens (readability and security indications come first). Motion is only a slow 150–200ms fade, following the system "reduce motion" (「동작 줄이기」) setting.
+- **UX**: One task per screen: large title + one-line description + one primary button. Status is conveyed with dots, text, and shape. The bottom input field is a rounded square; the room list shows only name, one line of last status, and time.
+- **What does not change**: as in "What does not change" above (security wording, confirmation steps, approval button delay, screen protection, safe rendering of remote text, widget keys). Contrast meets WCAG AA or higher.
 
-### PC 관리 프로그램에도 같은 방향 적용 (소유자 지정, 2026-12-07)
+### Apply the same direction to the PC management program (owner-specified, 2026-12-07)
 
-- 같은 흑백 팔레트와 흰색 강조를 쓴다(egui 테마의 바탕·패널·경계·글자·버튼 색을 위 값으로). 긴급 차단 버튼은 위험색 유지, 상단 바에 항상 보이고 비활성 상태 없음.
-- 제목·상태·숫자·구역 라벨은 고정폭, 구역 이름은 작은 대문자 + 넓은 자간(`SECURITY`, `DEVICES` 등), 카드는 1px 얇은 경계, 그림자 없음.
-- 왼쪽 좁은 메뉴 + 오른쪽 내용 구조는 유지. 첫 화면·빈 목록·연결 안내에만 옅은 점 입자 질감을 쓰고, 보안·승인·확인 문구 화면에는 쓰지 않는다.
-- 한 화면에 한 가지 일, 큰 제목 + 한 줄 설명 + 주 버튼 하나. 위험 작업의 확인 문구·지연·보안 안내는 그대로.
+- Use the same black-and-white palette and white accent (set the egui theme's background, panel, border, text, and button colors to the values above). The emergency block button keeps the danger color, is always visible in the top bar, and has no disabled state.
+- Titles, status, numbers, and section labels are monospace; section names are small uppercase with wide letter spacing (`SECURITY`, `DEVICES`, etc.); cards have a 1px thin border; no shadow.
+- The narrow left menu + right content structure is kept. Use the faint dot-particle texture only on the first screen, empty lists, and connection guidance; do not use it on security, approval, or confirmation-text screens.
+- One task per screen: large title + one-line description + one primary button. Confirmation text, delay, and security guidance for dangerous operations stay as they are.
 
-### 인터랙티브 애니메이션 (소유자 지정, 2026-12-07)
+### Interactive animation (owner-specified, 2026-12-07)
 
-앞의 "움직임은 150–200ms 페이드만" 규칙을 아래로 확장한다. 장식이 아니라 **손에 반응하는** 움직임이다.
+The rule "motion is only a 150–200ms fade" above is extended as follows. These are motions that **respond to the hand**, not decoration.
 
-- **점 입자 반응**: 홈·빈 화면·연결 화면의 점 입자(언덕/파동)가 터치·드래그에 반응한다 — 손가락 주변의 점이 부드럽게 밀려나거나 흩어졌다가 천천히 제자리로 돌아온다. 가로 스와이프/기울임(가속도계는 쓰지 않음)에 따라 느리게 흐르는 정도까지만. 입자는 `Ticker`를 **상호작용 중과 복귀 중에만** 돌리고 정지 상태에서는 프레임을 그리지 않는다(배터리). 점 수 상한(모바일 ≤ 1,800), 60fps를 못 내면 점 수를 줄인다.
-- **마이크로 인터랙션(전 화면)**: 버튼 눌림(살짝 축소 0.97 + 150ms), 탭 시 가벼운 햅틱(`HapticFeedback.selectionClick`), 방 타일 선택·말풍선 등장(아래에서 8dp 올라오며 페이드 200ms), 상태 점 변화(색이 아닌 모양과 함께 전환), 화면 전환(가로 슬라이드 + 페이드 250ms), 사이드바 항목 선택 표시 이동, 스크롤 끝 감쇠.
-- **제목 효과**: 큰 제목의 흐린 단어에서 밝은 단어로 로드 시 한 번 밝아지는 효과(600ms, 한 번만).
-- **대화·승인·입력·보안 문구 화면**: 입자 배경과 눈에 띄는 움직임은 쓰지 않는다. 마이크로 인터랙션만 허용하고, **승인 시트는 버튼 지연·확인 문구를 가리거나 빠르게 보이게 하는 어떤 효과도 금지**(보안 표시가 먼저).
-- **접근성·성능**: 시스템 "동작 줄이기"가 켜져 있으면 입자 반응과 이동 효과를 끄고 즉시 전환/페이드만 쓴다. 모든 효과는 `lib/ui/motion.dart` 한 곳의 토큰(지속시간·곡선)을 쓰고, 저사양에서 끌 수 있는 설정(설정 > 화면 > "움직임")을 둔다. PC 앱(egui)은 입자 반응은 호버·클릭에만, 나머지는 `animate_bool` 수준의 150–250ms 전환으로 한다.
+- **Dot particle response**: On home, empty, and connection screens, the dot particles (hills/waves) respond to touch and drag — dots near the finger are gently pushed away or scattered, then slowly return to their places. Only a slow flow in response to horizontal swipe/tilt (the accelerometer is not used). The `Ticker` runs **only during interaction and while returning**; in the idle state no frames are drawn (battery). Slow ambient waves are drawn only 20 times per second (also on PC). Dot count cap (mobile ≤ 1,800); if 60fps cannot be achieved, reduce the dot count.
+- **Micro-interactions (all screens)**: button press (slight shrink to 0.97 + 150ms), light haptic on tap (`HapticFeedback.selectionClick`), room tile selection and message bubble appearance (rises 8dp from below while fading, 200ms), status dot change (switches together with shape, not only color), screen transition (horizontal slide + fade 250ms), moving selection indicator for sidebar items, scroll-end damping.
+- **Title effect**: On load, the faint word of a large title brightens once to the bright word (600ms, only once).
+- **Conversation, approval, input, and security-text screens**: No particle background and no conspicuous motion. Only micro-interactions are allowed. **The approval sheet forbids any effect that hides the button delay or confirmation text or makes them appear quickly** (security indication comes first).
+- **Accessibility and performance**: When the system "reduce motion" (「동작 줄이기」) is on, turn off particle response and movement effects and use only instant switching/fade. All effects use the tokens (duration and curve) in one place, `lib/ui/motion.dart`, and provide a setting that can be turned off on low-end devices (Settings > Display > "Motion" (「움직임」)). For the PC app (egui), particle response is only on hover/click; the rest uses transitions of 150–250ms at the level of `animate_bool`.
+

@@ -1014,7 +1014,7 @@ async fn bounded_waits_time_out_and_release() {
     assert_eq!(h.lanes.writes_of(&next), 1);
 
     // `waiting_child`: the parent's own `maxRuntime` (5 minutes here) bounds it, while its
-    // child (30 minutes) is still busy.
+    // child (4 hours) is still busy.
     let h = harness().await;
     let parent =
         h.o.submit(TaskSpec {
@@ -1235,7 +1235,7 @@ async fn run_watch_outcomes() {
     assert_eq!(h.reason(&t2).as_deref(), Some("process_exit"));
 
     let t3 = h.running_owner("gamma", "r").await;
-    for _ in 0..30 {
+    for _ in 0..240 {
         h.advance(mins(1));
         h.signal(&t3, LaneSignal::Output).await;
     }
@@ -1540,7 +1540,7 @@ async fn stopped_lane_keeps_its_lock_until_its_process_is_gone() {
     h.lanes.d().slow_exit = true;
     let t = h.running_owner("alpha", "p").await;
     let (lane, _) = h.lanes.last(&t).unwrap();
-    h.advance(mins(31));
+    h.advance(mins(241));
     h.o.tick().await;
     assert_eq!(h.state(&t), TaskState::TimedOut);
     lock_held_until_exit(&h, &[&lane.room_id], "p", "after-max").await;

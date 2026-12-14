@@ -404,7 +404,7 @@ String talkNoticeLabel(String code) {
     'history.unavailable' => '기록을 저장하지 못해 입력이 잠깁니다 (CLI는 계속 실행됨)',
     'history.cleared' => '대화 기록을 지웠습니다',
     'lane.history_cleared' => 'PC에서 이 에이전트의 지난 출력 기록을 지웠습니다',
-    'talk.capped' => 'AI끼리 대화가 10번에 도달해 멈췄습니다',
+    'talk.capped' => 'AI끼리 대화가 100번에 도달해 멈췄습니다',
     'talk.stopped' => 'AI끼리 대화를 멈췄습니다',
     _ => serverToken(code),
   };

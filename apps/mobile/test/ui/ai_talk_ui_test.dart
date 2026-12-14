@@ -723,7 +723,7 @@ void main() {
     expect(stop, findsNothing);
 
     await h.ev(t, 'talk.exchange', talkExchange(state: 'capped', used: 10), seq: 6);
-    expect(find.text('AI끼리 대화가 10번에 도달해 멈췄습니다'), findsOneWidget);
+    expect(find.text('AI끼리 대화가 100번에 도달해 멈췄습니다'), findsOneWidget);
     expect(find.text('Codex가 Claude에게 물음'), findsNothing);
     await t.pumpWidget(const SizedBox());
   });

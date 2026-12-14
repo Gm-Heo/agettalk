@@ -33,10 +33,10 @@ pub(crate) const IDLE_QUIET: Duration = Duration::from_millis(1500);
 pub(crate) const NO_REPLY: Duration = Duration::from_secs(120);
 /// A lane whose turn is not over and that showed no progress (output) this long lets its folder
 /// go (`relay.step{skipped, reason:"stalled"}`).
-pub(crate) const STALL: Duration = Duration::from_secs(10 * 60);
+pub(crate) const STALL: Duration = Duration::from_secs(30 * 60);
 /// A lane's turn lets its folder go this long after the write at the latest
 /// (`relay.step{skipped, reason:"timeout"}`).
-pub(crate) const HARD_CAP: Duration = Duration::from_secs(30 * 60);
+pub(crate) const HARD_CAP: Duration = Duration::from_secs(4 * 60 * 60);
 /// A lane with a tied log that saw a turn end while another write is still open (the CLI took
 /// both in one turn) settles after this much quiet.
 pub(crate) const TURN_END_QUIET: Duration = Duration::from_secs(10);

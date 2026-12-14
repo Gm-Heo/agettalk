@@ -647,10 +647,10 @@ fn an_open_card_pauses_the_stall_no_reply_and_quiet_clocks() {
         assert_eq!(l.tick(m(i), 3), Tick::Nothing, "paused at {i} min");
     }
     l.pause(false);
-    // 18 minutes paused (from the tick at 1 to the one at 19): the stall comes at 10 + 18.
-    assert_eq!(STALL, Duration::from_secs(600));
-    assert_eq!(l.tick(m(28) - Duration::from_millis(1), 4), Tick::Nothing);
-    assert_eq!(l.tick(m(28), 5), Tick::Stalled);
+    // 18 minutes paused (from the tick at 1 to the one at 19): the stall comes at 30 + 18.
+    assert_eq!(STALL, Duration::from_secs(1800));
+    assert_eq!(l.tick(m(48) - Duration::from_millis(1), 4), Tick::Nothing);
+    assert_eq!(l.tick(m(48), 5), Tick::Stalled);
 
     // No output yet: `no_reply` waits too.
     let mut l = LaneTrack::new(0);
@@ -668,11 +668,11 @@ fn an_open_card_pauses_the_stall_no_reply_and_quiet_clocks() {
     l.written(t, 1, None);
     l.output(t);
     l.pause(true);
-    for i in 1..30 {
+    for i in 1..240 {
         assert_eq!(l.tick(m(i), 2), Tick::Nothing, "paused at {i} min");
     }
-    assert_eq!(HARD_CAP, Duration::from_secs(30 * 60));
-    assert_eq!(l.tick(m(30), 3), Tick::Timeout);
+    assert_eq!(HARD_CAP, Duration::from_secs(4 * 60 * 60));
+    assert_eq!(l.tick(m(240), 3), Tick::Timeout);
     assert!(!l.holds_turn(), "the folder's own backstop applies again");
 
     // The quiet never settles a lane with a card open (the CLI waits for the owner); once

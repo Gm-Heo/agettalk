@@ -1,33 +1,33 @@
-# ADR-0006: 페어링 확인 코드(SAS)의 nonce commitment와 직접 입력
+# ADR-0006: Nonce commitment and manual entry for the pairing confirmation code (SAS)
 
-- 상태: **채택, Rust(Bridge) 구현 완료** · 2026-12-01 · PROTOCOL §2의 기존 SAS v1을 대체
+- Status: **Adopted, Rust (Bridge) implementation complete** · 2026-12-01 · replaces the existing SAS v1 of PROTOCOL §2
 
-## 문제
+## Problem
 
-SAS v1에서는 폰이 `clientNonce`를 먼저 보내고 서버가 나중에 `serverNonce`를 골랐다. 코드가 6자리뿐이므로 가짜 Bridge는 원하는 코드가 나올 때까지 `serverNonce`를 바꿔 볼 수 있다.
+In SAS v1, the phone sent `clientNonce` first and the server chose `serverNonce` afterward. Since the code is only 6 digits, a fake Bridge can keep changing `serverNonce` until it gets the code it wants.
 
-공격: 공격자가 QR을 바꿔치기하고 원래 토큰을 확보한다 → 자기 키로 실제 PC에 CSR을 보내 실제 PC에 표시될 코드를 계산한다 → 폰에는 같은 코드가 나오는 `serverNonce`를 보낸다 → 두 화면의 코드가 같으므로 PC 소유자가 공격자의 기기를 승인한다.
+Attack: the attacker swaps the QR and obtains the original token → sends a CSR with its own key to the real PC and computes the code that will be displayed on the real PC → sends the phone a `serverNonce` that yields the same code → since the codes on both screens match, the PC owner approves the attacker's device.
 
-증거: Node.js 단일 스레드로 3회 실행해 모두 일치시켰다(402,880 / 636,222 / 438,763회 시도, 2.7 / 4.4 / 3.1초). 해시 입력을 transcript에 결합하는 것만으로는 막지 못한다.
+Evidence: On single-threaded Node.js, three runs each matched (402,880 / 636,222 / 438,763 attempts, 2.7 / 4.4 / 3.1 seconds). Merely binding the hash input into the transcript does not prevent this.
 
-또 폰은 사용자 확인 없이 인증서를 저장했다. 처음 보는 가짜 Bridge는 스스로 승인해 폰에 등록될 수 있었다.
+Also, the phone stored the certificate without user confirmation. A fake Bridge seen for the first time could approve itself and be registered on the phone.
 
-## 결정
+## Decision
 
-1. 폰이 `clientNonce`의 commitment를 먼저 보낸다. 서버는 그 뒤에 `serverNonce`를 만들고, 폰은 이를 받은 뒤에만 `clientNonce`를 공개한다. 어느 쪽도 상대의 값을 알고 자기 값을 고를 수 없다. 공격자의 성공 확률은 시도당 약 10^-6이며 토큰은 일회용이다.
-2. PC는 공개된 값을 검증하기 전에는 코드를 표시하지 않고 승인도 거부한다.
-3. 폰은 **PC에 표시된 코드를 사용자가 입력**하게 하고, 일치하기 전에는 계산한 코드를 보여주지 않는다. 3회 틀리면 중단한다. 일치하면 폰에도 코드를 표시하고(요청서 §9.1의 양쪽 표시), 소유자는 이를 확인한 뒤 PC에서 승인한다.
-4. 인증서는 **코드 일치와 PC 승인이 모두 끝난 뒤에만** 저장한다. 승인이 먼저 도착하면 메모리에만 둔다.
-5. 해시 입력의 모든 필드에 길이를 붙인다(1차 리뷰 L6 해소).
+1. The phone first sends a commitment to `clientNonce`. The server then creates `serverNonce`, and the phone reveals `clientNonce` only after receiving it. Neither side can know the other's value and then choose its own. The attacker's success probability is about 10^-6 per attempt, and the token is single-use.
+2. The PC does not display a code and also refuses approval until the revealed values are verified.
+3. The phone requires the **user to type in the code displayed on the PC**, and does not show the computed code until it matches. It stops after 3 wrong entries. When it matches, the code is also displayed on the phone (both-side display per request spec §9.1), and the owner checks that and then approves on the PC.
+4. The certificate is saved **only after both code match and PC approval are complete**. If approval arrives first, it is kept in memory only.
+5. A length prefix is added to every field of the hash input (resolves first-review L6).
 
-## 대안
+## Alternatives
 
-- "일치함" 버튼: 확인하지 않고 누르기 쉬워 기각.
-- 코드 길이만 늘리기: 순서 문제는 남고 입력이 불편해져 기각.
-- PAKE: 새 암호 의존성이 필요하고 양쪽 구현이 커져 기각.
+- "Matches" (「일치함」) button: rejected because it is easy to press without checking.
+- Only lengthening the code: the ordering problem remains and input becomes inconvenient, so rejected.
+- PAKE: requires a new cryptographic dependency and enlarges both implementations, so rejected.
 
-## 호환성과 한계
+## Compatibility and limitations
 
-- 공개된 버전이 없으므로 v1과의 호환이나 fallback은 두지 않는다. v1 형식의 요청은 거부한다.
-- 공격자가 자기 Bridge의 QR과 코드를 함께 보여주고 사용자가 그것을 자기 PC 화면으로 믿으면 막지 못한다. 폰은 QR과 코드를 **자기 PC의 AGETTALK 화면에서만** 확인하라고 안내해야 한다.
-- 소유자가 폰에서 일치를 확인하지 않고 PC에서 승인하면, 토큰을 훔친 기기가 등록될 수 있다. PC 승인 화면에 이를 안내한다.
+- No public version has been released, so no compatibility with v1 or fallback is provided. Requests in v1 format are refused.
+- If an attacker shows its own Bridge's QR together with a code and the user trusts it as their own PC's screen, this cannot be prevented. The phone must instruct the user to verify the QR and code **only on the AGETTALK screen of their own PC**.
+- If the owner approves on the PC without confirming the match on the phone, a device that stole the token can be registered. The PC approval screen must warn about this.

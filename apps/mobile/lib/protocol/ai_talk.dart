@@ -56,9 +56,9 @@ abstract final class TalkLimits {
   /// `participant.state.excerpt` 200 B (§12.3).
   static const int maxExcerptBytes = 200;
 
-  /// `relay.step.step`·`of` 상한. 대상 수(≤ 8)에 끼워 넣는 단계(`say_to` 10번과 그 되돌림)로
-  /// `of` 가 늘어난다(≤ 28). 넉넉히 둔다.
-  static const int maxRelaySteps = 64;
+  /// `relay.step.step`·`of`·`depth` 상한. 대상 수(≤ 8)에 끼워 넣는 단계(`say_to` 100번과 그 되돌림)로
+  /// `of` 가 늘어난다(≤ 208). 넉넉히 둔다.
+  static const int maxRelaySteps = 256;
 
   /// `relay.step.relayed.earlier` 0..12 (설계 §6.1 backlog ≤ 12항목).
   static const int maxRelayEarlier = 12;
@@ -863,7 +863,7 @@ enum TalkExchangeState {
   /// 열린 물음도 에이전트가 일으킨 턴도 남지 않았다.
   ended('ended'),
 
-  /// 이 메시지의 10번을 다 썼다(메시지마다 한 번).
+  /// 이 메시지의 100번을 다 썼다(메시지마다 한 번).
   capped('capped'),
 
   /// 소유자가 `talk.stop_exchange` 로 멈췄다.

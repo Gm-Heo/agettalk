@@ -1,75 +1,75 @@
-# 문서 색인
+# Document index
 
-**English summary.** Index of the design, protocol, security and operations documents. Most documents are Korean. Start
+Index of the design, protocol, security and operations documents. Start
 with `SPEC.md`, then `security/THREAT_MODEL.md` and `PROTOCOL.md`. Documents marked "design" in their header describe intent;
 check the status line at the top of each file, and `security/SECURITY_TEST_RESULTS.md` for what was actually verified.
 
-각 문서 맨 위의 상태 표기(설계안, 구현됨, 미검증 등)를 먼저 확인하세요. 설계 문서는 구현 결과가 아닙니다. 실제로 시험한
-범위는 [security/SECURITY_TEST_RESULTS.md](security/SECURITY_TEST_RESULTS.md)가 기준입니다.
+Check the status label at the top of each document first (design draft, implemented, not verified, etc.). A design document is not an implementation result.
+The scope that was actually tested is determined by [security/SECURITY_TEST_RESULTS.md](security/SECURITY_TEST_RESULTS.md).
 
-## 시작하기
+## Getting started
 
-| 문서 | 내용 |
+| Document | Contents |
 |---|---|
-| [../README.md](../README.md) | 프로젝트 소개, 상태 표, 빠른 시작 |
-| [INSTALL.md](INSTALL.md) | 개발 빌드, 시험용 환경 변수, 데이터 폴더 규칙 |
-| [BUILDING.md](BUILDING.md) | Windows, Android, iOS, 홈페이지 단계별 빌드 |
-| [NETWORK.md](NETWORK.md) | 직접 연결, 포트, 외부 접속 구성 |
-| [RECOVERY.md](RECOVERY.md) | 기기 분실, 긴급 차단, 키/저장소 복구 |
+| [../README.md](../README.md) | Project introduction, status table, quick start |
+| [INSTALL.md](INSTALL.md) | Development build, test environment variables, data folder rules |
+| [BUILDING.md](BUILDING.md) | Step-by-step builds for Windows, Android, iOS, and the homepage |
+| [NETWORK.md](NETWORK.md) | Direct connection, ports, external access setup |
+| [RECOVERY.md](RECOVERY.md) | Lost device, emergency block, key/storage recovery |
 
-## 명세와 계획
+## Specifications and plans
 
-| 문서 | 내용 |
+| Document | Contents |
 |---|---|
-| [SPEC.md](SPEC.md) | 기능명세와 보안 조건 요약, 비범위 |
-| [PROTOCOL.md](PROTOCOL.md) | Bridge와 모바일의 단일 계약(프로토콜 v1 초안). 바꾸면 양쪽을 함께 수정 |
-| [DEV_PLAN.md](DEV_PLAN.md) | 단계별 개발 계획과 보안 게이트(G0-G5) |
+| [SPEC.md](SPEC.md) | Summary of functional specification and security conditions, out of scope |
+| [PROTOCOL.md](PROTOCOL.md) | The single contract between Bridge and mobile (protocol v1 draft). When changing it, update both sides together |
+| [DEV_PLAN.md](DEV_PLAN.md) | Staged development plan and security gates (G0-G5) |
 
-## 보안
+## Security
 
-| 문서 | 내용 |
+| Document | Contents |
 |---|---|
-| [security/THREAT_MODEL.md](security/THREAT_MODEL.md) | 자산, 진입점, 공격자, 방어, 비범위 |
-| [security/SECURITY_REQUIREMENTS.md](security/SECURITY_REQUIREMENTS.md) | 요구사항, 구현 위치, 시험 ID 매핑 |
-| [security/SECURITY_TEST_RESULTS.md](security/SECURITY_TEST_RESULTS.md) | 실제 실행한 시험과 결과, 미검증 항목 |
-| [../SECURITY.md](../SECURITY.md) | 취약점 비공개 제보 방법 |
+| [security/THREAT_MODEL.md](security/THREAT_MODEL.md) | Assets, entry points, attackers, defenses, out of scope |
+| [security/SECURITY_REQUIREMENTS.md](security/SECURITY_REQUIREMENTS.md) | Requirements, implementation locations, test ID mapping |
+| [security/SECURITY_TEST_RESULTS.md](security/SECURITY_TEST_RESULTS.md) | Tests actually run and their results, unverified items |
+| [../SECURITY.md](../SECURITY.md) | How to privately report a vulnerability |
 
-## 설계 결정 기록 (ADR)
+## Architecture decision records (ADR)
 
-| 문서 | 내용 |
+| Document | Contents |
 |---|---|
-| [adr/0001-rust-native-bridge.md](adr/0001-rust-native-bridge.md) | Rust Bridge 채택, Node/Electron 폐기 |
-| [adr/0002-tls-pairing-listener.md](adr/0002-tls-pairing-listener.md) | TLS 정책과 분리된 페어링 listener |
-| [adr/0003-isolation-labels.md](adr/0003-isolation-labels.md) | 격리 라벨 사용 조건 |
-| [adr/0004-db-encryption-and-keys.md](adr/0004-db-encryption-and-keys.md) | 저장소 암호화(SQLCipher)와 키 보관 |
-| [adr/0005-mobile-hardware-key-mtls.md](adr/0005-mobile-hardware-key-mtls.md) | 모바일 하드웨어 키와 mTLS |
-| [adr/0006-sas-commitment.md](adr/0006-sas-commitment.md) | 페어링 확인 코드(SAS) commitment |
+| [adr/0001-rust-native-bridge.md](adr/0001-rust-native-bridge.md) | Adopted Rust Bridge; Node/Electron dropped |
+| [adr/0002-tls-pairing-listener.md](adr/0002-tls-pairing-listener.md) | TLS policy and a pairing listener separated from it |
+| [adr/0003-isolation-labels.md](adr/0003-isolation-labels.md) | Conditions for using isolation labels |
+| [adr/0004-db-encryption-and-keys.md](adr/0004-db-encryption-and-keys.md) | Storage encryption (SQLCipher) and key storage |
+| [adr/0005-mobile-hardware-key-mtls.md](adr/0005-mobile-hardware-key-mtls.md) | Mobile hardware key and mTLS |
+| [adr/0006-sas-commitment.md](adr/0006-sas-commitment.md) | Pairing confirmation code (SAS) commitment |
 
-## 설계 문서 (`design/`)
+## Design documents (`design/`)
 
-| 문서 | 내용 |
+| Document | Contents |
 |---|---|
-| [design/admin-ipc-and-gui.md](design/admin-ipc-and-gui.md) | 관리 IPC와 egui 관리 화면 설계 원문 |
-| [design/admin-gui.md](design/admin-gui.md) | PC 관리 GUI(`agettalk-desktop`) 설계 |
-| [design/storage-rollback-and-acl.md](design/storage-rollback-and-acl.md) | 백업 복원 롤백 감지와 데이터 폴더 권한 |
-| [design/ssh-db-rooms-and-mobile.md](design/ssh-db-rooms-and-mobile.md) | SSH, DB 방과 모바일 연동 |
-| [design/ai-talk-group.md](design/ai-talk-group.md) | AI 단체방(lane, 라우팅, 순서, 한도) 설계 |
-| [design/ai-talk-orchestration.md](design/ai-talk-orchestration.md) | MCP, 위임, CLI 자동 등록, 스케줄러 설계(미구현, 기본 비활성) |
-| [design/mobile-approval-key-channel.md](design/mobile-approval-key-channel.md) | 모바일 승인 키 MethodChannel 계약 |
-| `design/shutdown-endings.json` | 종료 사유 문구 데이터 |
+| [design/admin-ipc-and-gui.md](design/admin-ipc-and-gui.md) | Original design text for admin IPC and the egui admin screen |
+| [design/admin-gui.md](design/admin-gui.md) | PC admin GUI (`agettalk-desktop`) design |
+| [design/storage-rollback-and-acl.md](design/storage-rollback-and-acl.md) | Backup restore rollback detection and data folder permissions |
+| [design/ssh-db-rooms-and-mobile.md](design/ssh-db-rooms-and-mobile.md) | SSH, DB rooms, and mobile integration |
+| [design/ai-talk-group.md](design/ai-talk-group.md) | AI group room design (lanes, routing, order, limits) |
+| [design/ai-talk-orchestration.md](design/ai-talk-orchestration.md) | Design for MCP, delegation, CLI auto-registration, and scheduler (not implemented, disabled by default) |
+| [design/mobile-approval-key-channel.md](design/mobile-approval-key-channel.md) | Mobile approval key MethodChannel contract |
+| `design/shutdown-endings.json` | Shutdown reason text data |
 
-## 릴리스
+## Releases
 
-| 문서 | 내용 |
+| Document | Contents |
 |---|---|
-| [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) | 공개 전 차단 조건과 플랫폼별 확인 항목 |
-| [RELEASING.md](RELEASING.md) | GitHub Releases 절차, 자산 이름, 체크섬, 서명 |
-| [../CHANGELOG.md](../CHANGELOG.md) | 변경 이력 |
+| [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) | Blocking conditions before publication and per-platform checks |
+| [RELEASING.md](RELEASING.md) | GitHub Releases procedure, asset names, checksums, signing |
+| [../CHANGELOG.md](../CHANGELOG.md) | Change history |
 
-## 다른 위치의 문서
+## Documents in other locations
 
-| 문서 | 내용 |
+| Document | Contents |
 |---|---|
-| [../CONTRIBUTING.md](../CONTRIBUTING.md) | 기여 방법과 보안 규칙 |
-| [../THIRD_PARTY.md](../THIRD_PARTY.md) | 벤더링한 외부 crate와 라이선스 |
-| [../apps/mobile/ios/AGETTALK_IOS_NOTES.md](../apps/mobile/ios/AGETTALK_IOS_NOTES.md) | iOS 네이티브 보안 코드와 Mac 검증 절차 |
+| [../CONTRIBUTING.md](../CONTRIBUTING.md) | Contribution method and security rules |
+| [../THIRD_PARTY.md](../THIRD_PARTY.md) | Vendored external crates and licenses |
+| [../apps/mobile/ios/AGETTALK_IOS_NOTES.md](../apps/mobile/ios/AGETTALK_IOS_NOTES.md) | iOS native security code and Mac verification procedure |
