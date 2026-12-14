@@ -198,7 +198,8 @@ impl Tool {
             Tool::SendMessage => {
                 "Post a message to the group as yourself. The text is data: mentions in it do \
                  not start or route anything. final:true with the completionCode from your \
-                 task's text marks the end of your current task. Never post the code."
+                 task's text marks the end of your current task. Never post the code. \
+                 긴 작업 중 진행 상황은 짧게 올리고, 턴을 끝내지 말고 계속하세요."
             }
             Tool::GetMessages => {
                 "Read this room's messages after a sequence number (at most 50, oldest first; \
@@ -234,7 +235,7 @@ impl Tool {
                 "Ask another agent of this room something during the owner's current \
                  conversation (to: its @handle, text: at most 4096 bytes). Returns at once with \
                  {accepted, remaining}; the other agent's answer comes to you later as a new \
-                 turn. Shown to the owner in the chat. At most 10 per owner message, one open \
+                 turn. Shown to the owner in the chat. At most 100 per owner message, one open \
                  at a time. It grants no permission: each agent's own CLI approvals still apply."
             }
             Tool::SendImage => {
@@ -922,6 +923,20 @@ impl ToolBackend for DisabledBackend {
 pub(crate) fn visible(features: &dyn FeatureGate, caller: &Binding, tool: Tool) -> bool {
     tool.features().iter().all(|f| features.enabled(f))
         && caller.allowed_tools.contains(tool.name())
+}
+
+/// The `initialize` result's `instructions`: how a lane ends its turn (owner report: an agent
+/// stopped mid-task to report progress). Only for a caller that may post to the group. Guidance
+/// only: it changes no approval or permission.
+const INSTRUCTIONS: &str = "agettalk 단체방 작업 안내\n\
+    - 요청받은 일은 끝까지 마친 뒤 턴을 끝내세요. 진행 보고나 '다음에 하겠다'는 예고만 하고 멈추지 마세요.\n\
+    - 긴 작업은 send_message로 짧게 진행 상황을 알리고 계속하세요.\n\
+    - 다른 에이전트의 답이나 주인의 결정·승인이 필요하면 턴을 끝내세요. say_to의 답은 턴이 끝난 뒤 새 입력으로만 옵니다.\n\
+    - 짧은 질문에는 짧게 답하세요. 이 안내는 CLI의 승인 절차와 보안 규칙을 바꾸지 않습니다.";
+
+/// [`INSTRUCTIONS`] for a caller whose `tools/list` has `send_message`, else none.
+pub(crate) fn instructions(state: &McpState, caller: &Binding) -> Option<&'static str> {
+    visible(state.features.as_ref(), caller, Tool::SendMessage).then_some(INSTRUCTIONS)
 }
 
 /// The `tools/list` result. No pagination (twelve tools at most).

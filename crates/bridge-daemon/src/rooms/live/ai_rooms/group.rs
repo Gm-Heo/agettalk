@@ -55,11 +55,13 @@ use crate::rooms::{ChangeDone, ChangeError, ChangeOutcome, ChangeRequest};
 
 pub(super) use crate::rooms::talk::GROUP_CAPABILITY;
 
+mod activity;
 mod orch_wire;
 mod images;
 pub(super) mod attach;
 mod talk_ex;
 pub(crate) use orch_wire::OrchStartup;
+pub(crate) use activity::ACTIVITY_CAPABILITY;
 
 /// How often lanes' activity estimates and the same-folder waits are looked at.
 const TICK: Duration = Duration::from_millis(250);
@@ -424,6 +426,8 @@ pub(crate) struct GroupLive {
     attach: attach::AttachLive,
     /// The orchestrator and MCP wiring (P3e2); unset until `enable_orchestration`.
     orch: OnceLock<Arc<orch_wire::OrchWire>>,
+    /// Lanes' tool-call lists and who asked for them (`activity.rs`; a leaf mutex).
+    activity: Mutex<activity::ActivitySt>,
 }
 
 impl GroupLive {
@@ -1391,6 +1395,7 @@ impl AiLive {
             | AiEvent::ScreenSnapshot { room_id, .. }
             | AiEvent::RoomActivity { room_id, .. }
             | AiEvent::ReplyMark { room_id, .. }
+            | AiEvent::ToolActivity { room_id, .. }
             | AiEvent::SessionEnded { room_id, .. } => room_id.clone(),
             _ => return None,
         };
@@ -1405,6 +1410,11 @@ impl AiLive {
                 .unwrap_or_default();
             Some((group, e.record.profile_id.clone(), kind))
         })?;
+        // The lane's tool calls: display only, nothing else changes (`activity.rs`).
+        if let AiEvent::ToolActivity { items, earlier, .. } = ev {
+            self.activity_note(live, &room, &group, &agent, items, *earlier);
+            return None;
+        }
         let mut readable = None;
         let now = mono();
         let mut emit = false;
@@ -1579,6 +1589,7 @@ impl AiLive {
     /// A lane stopped: its estimate goes, what waited for its folder behind it goes on, what
     /// waited to reach it fails (`not_running`).
     fn lane_ended(&self, live: &Arc<Live>, lane: &str) {
+        self.activity_lane_ended(lane);
         let (failed, next, step) = {
             let mut st = self.group.st();
             st.tracks.remove(lane);
@@ -2758,7 +2769,8 @@ impl AiLive {
         // Device permission first (PROTOCOL §12.2).
         let device_perm = match frame.kind.as_str() {
             "group.create" => perm::ROOM_CREATE,
-            "ai.projects.list" | "agent.icon" | "image.get" | "task.get" | "schedule.list" => {
+            "ai.projects.list" | "agent.icon" | "image.get" | "task.get" | "schedule.list"
+            | "activity.watch" => {
                 perm::ROOM_READ
             }
             _ => perm::ROOM_WRITE,
@@ -2772,7 +2784,8 @@ impl AiLive {
                 return refuse(RoomError::PermDenied.code());
             };
             let acl = match frame.kind.as_str() {
-                "ai.projects.list" | "agent.icon" | "image.get" | "task.get" | "schedule.list" => {
+                "ai.projects.list" | "agent.icon" | "image.get" | "task.get" | "schedule.list"
+            | "activity.watch" => {
                     RoomPermission::View
                 }
                 "participant.start" | "participant.stop" => RoomPermission::Connect,
@@ -2845,6 +2858,13 @@ impl AiLive {
             "talk.stop_exchange" => {
                 match serde_json::from_value::<crate::rooms::talk::StopExchange>(p) {
                     Ok(x) => self.talk_stop_exchange(live, device, &x.room_id, crid),
+                    Err(_) => invalid(),
+                }
+            }
+            // The lanes' tool-call lists from now on (PROTOCOL §12.2, `ai.activity.v1`).
+            "activity.watch" => {
+                match serde_json::from_value::<crate::rooms::talk::ActivityWatch>(p) {
+                    Ok(x) => self.activity_watch(live, device, &x.room_id, crid),
                     Err(_) => invalid(),
                 }
             }

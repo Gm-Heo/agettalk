@@ -521,6 +521,8 @@ impl Live {
             // Only when the group is wired: the backend gives its store (PROTOCOL §12.1).
             if ai.group_wired() {
                 caps.push(group::GROUP_CAPABILITY);
+                // `participant.activity` to a device that asks (`activity.watch`).
+                caps.push(group::ACTIVITY_CAPABILITY);
                 // `ai.orch.v1` / `ai.sched.v1` only while the orchestrator / scheduler exists and
                 // its gates are in effect (PROTOCOL §13; the owner's switches, default off).
                 caps.extend(ai.orch_capabilities());
@@ -592,6 +594,9 @@ impl AiLive {
 
     pub(crate) fn device_disconnected(&self, device: &str) {
         self.rooms.on_device_disconnected(device);
+        // Its `activity.watch` ends with its last WebSocket (a leaf mutex: fine under the
+        // outbox's).
+        self.activity_device_gone(device);
     }
 
     pub(crate) fn stop_for_delete(&self, room: &str) {

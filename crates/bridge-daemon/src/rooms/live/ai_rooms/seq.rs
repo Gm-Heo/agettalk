@@ -320,7 +320,8 @@ pub(super) fn accepted_event(
 
 /// Never stored, never waited for: they go straight from the pump. A reply source's mark
 /// (`ReplyMark`) is internal: the pump shows it to the group's relay, and the forwarder drops
-/// it (never sent).
+/// it (never sent). So is a lane's tool-call list (`ToolActivity`): the group sends it on as
+/// `participant.activity` itself.
 pub(super) fn is_droppable(ev: &AiEvent) -> bool {
     matches!(
         ev,
@@ -330,6 +331,7 @@ pub(super) fn is_droppable(ev: &AiEvent) -> bool {
             | AiEvent::OutputGap { .. }
             | AiEvent::InteractionGap { .. }
             | AiEvent::ReplyMark { .. }
+            | AiEvent::ToolActivity { .. }
     )
 }
 
@@ -1539,7 +1541,9 @@ impl AiLive {
             | AiEvent::OutputGap { .. }
             | AiEvent::InteractionGap { .. }
             // Internal (the group's relay): never stored or sent.
-            | AiEvent::ReplyMark { .. } => return None,
+            | AiEvent::ReplyMark { .. }
+            // The group sends it on itself (`participant.activity`), never stored.
+            | AiEvent::ToolActivity { .. } => return None,
         })
     }
 

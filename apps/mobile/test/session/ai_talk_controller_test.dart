@@ -673,7 +673,7 @@ void main() {
         waitingFor: agentClaude,
       ),
     );
-    expect(h.talk.waitingForHandle(agentCodex, project: 'app'), 'claude',
+    expect(h.talk.waitingForName(agentCodex, project: 'app'), 'Claude',
         reason: 'waitingFor is an agentId');
     expect(h.talk.lanesOf(agentCodex).map((p) => p.project), ['app'],
         reason: 'same lane, new address replaces the old');
@@ -1652,6 +1652,135 @@ void main() {
       final note = t.items.whereType<TalkMessage>().singleWhere((x) => x.code == 'relay.skipped');
       expect((note.agentId, note.relayNext), ('agent-gemini', 'agent-claude'));
       expect(t.typingAgents, isEmpty);
+    });
+  });
+
+  group('participant.activity (the running tool list)', () {
+    Map<String, Object?> activity(List<Map<String, Object?>> items, {int? earlier, String laneId = laneClaude, String agentId = agentClaude}) => {
+      'v': 1,
+      'roomId': talkGroup,
+      'agentId': agentId,
+      'laneId': laneId,
+      'items': items,
+      'earlier': ?earlier,
+    };
+    Map<String, Object?> tool(String id, String state, {String tool = 'Bash', String? summary, int? ms, Duration ago = const Duration(seconds: 5)}) => {
+      'id': id,
+      'tool': tool,
+      'summary': ?summary,
+      'state': state,
+      'startedAt': DateTime.now().toUtc().subtract(ago).toIso8601String(),
+      'ms': ?ms,
+    };
+
+    Future<H> rig({bool activity = true}) async {
+      final h = H()..connector.aiActivity = activity;
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      await h.agents();
+      return h;
+    }
+
+    test('activity.watch goes out after each sync only when the Bridge announces ai.activity.v1', () async {
+      final old = await rig(activity: false);
+      expect(old.talk.supportsActivity, isFalse);
+      expect(old.bridge.ofType('activity.watch'), isEmpty, reason: 'an old Bridge does not know the command');
+
+      final h = await rig();
+      expect(h.talk.supportsActivity, isTrue);
+      expect(h.bridge.ofType('activity.watch').length, 1);
+      expect(h.lastPayload('activity.watch'), {'roomId': talkGroup});
+      // Its answer is room.state; a refusal is silent.
+      await h.ev('error', {'code': 'perm.denied', 'message': 'no'}, crid: h.bridge.crid(h.bridge.last('activity.watch')));
+      expect(h.talk.lastError, isNull);
+    });
+
+    test('a room created during a connection is watched once, when its state first comes', () async {
+      final h = await rig();
+      int watches() => h.bridge.ofType('activity.watch').where((m) => h.bridge.payload(m)['roomId'] == 'room-new').length;
+      await h.ev('room.state', {...groupState(), 'roomId': 'room-new'});
+      expect(watches(), 1, reason: 'no sync.complete comes for it');
+      await h.ev('room.state', {...groupState(), 'roomId': 'room-new'});
+      expect(watches(), 1);
+
+      final old = await rig(activity: false);
+      await old.ev('room.state', {...groupState(), 'roomId': 'room-new'});
+      expect(old.bridge.ofType('activity.watch'), isEmpty);
+    });
+
+    test('a list replaces the lane list; the current item is the last running one', () async {
+      final h = await rig();
+      await h.ev('participant.activity', activity([
+        tool('t1', 'done', summary: 'cargo build', ms: 1200),
+        tool('t2', 'running', tool: 'aseprite.draw', summary: 'legs layer'),
+        tool('t3', 'failed', tool: 'Read', summary: 'main.rs', ms: 5),
+      ], earlier: 4));
+      final p = h.talk.entryOfLane(laneClaude)!;
+      expect(p.tools.map((i) => i.id), ['t1', 't2', 't3']);
+      expect(p.tools.map((i) => i.state), [TalkToolState.done, TalkToolState.running, TalkToolState.failed]);
+      expect(p.toolsEarlier, 4);
+      expect(p.currentTool!.id, 't2');
+      expect(p.toolElapsed(p.tools[0], h.talk.monotonicNow), const Duration(milliseconds: 1200));
+      final run = p.toolElapsed(p.tools[1], h.talk.monotonicNow)!;
+      expect(run.inSeconds, inInclusiveRange(4, 6), reason: 'Bridge clock: sent time - startedAt');
+
+      await h.ev('participant.activity', activity([tool('t9', 'done', ms: 1)]));
+      expect(p.tools.single.id, 't9');
+      expect(p.toolsEarlier, 0);
+      expect(p.currentTool!.id, 't9', reason: 'nothing running: the last one');
+      expect(h.talk.entryOfLane(laneCodex)!.tools, isEmpty, reason: 'per lane');
+    });
+
+    test('a list for another lane, agent or room, or a bad one, changes nothing', () async {
+      final h = await rig();
+      await h.ev('participant.activity', activity([tool('t1', 'running')], laneId: 'lane-unknown'));
+      await h.ev('participant.activity', activity([tool('t1', 'running')], agentId: agentCodex));
+      expect(h.talk.entryOfLane(laneClaude)!.tools, isEmpty);
+      expect(h.talk.entryOfLane(laneCodex)!.tools, isEmpty);
+      expect(
+        () => TalkParticipantActivity.fromPayload({...activity([tool('t1', 'running')]), 'extra': 1}),
+        throwsA(isA<ProtocolException>()),
+      );
+      expect(
+        () => TalkParticipantActivity.fromPayload(activity([{...tool('t1', 'running'), 'output': 'x'}])),
+        throwsA(isA<ProtocolException>()),
+        reason: 'never an output field',
+      );
+      expect(
+        () => TalkParticipantActivity.fromPayload(activity([tool('t1', 'running', tool: 'rm -rf /')])),
+        throwsA(isA<ProtocolException>()),
+      );
+      expect(
+        TalkParticipantActivity.fromPayload(activity([tool('t1', 'paused')])).items.single.state,
+        TalkToolState.other,
+        reason: 'an unknown state from a newer Bridge',
+      );
+    });
+
+    test('lock, link loss and a stopped lane clear the list; unlock and a new sync watch again', () async {
+      final h = await rig();
+      Future<void> fill() => h.ev('participant.activity', activity([tool('t1', 'running', summary: 'ls')]));
+      final p = h.talk.entryOfLane(laneClaude)!;
+
+      await fill();
+      h.repo.lock();
+      expect(p.tools, isEmpty);
+      await fill();
+      expect(p.tools, isEmpty, reason: 'nothing while locked');
+      final before = h.bridge.ofType('activity.watch').length;
+      h.repo.unlock();
+      expect(h.bridge.ofType('activity.watch').length, before + 1, reason: 're-sent: the current list comes back');
+
+      await fill();
+      expect(p.tools, isNotEmpty);
+      await h.ev('participant.state', participant(state: 'offline'));
+      expect(h.talk.entryOfLane(laneClaude)!.tools, isEmpty);
+
+      await h.ev('participant.state', participant(state: 'running'));
+      await fill();
+      h.bridge.drop();
+      await pumpEventQueue();
+      expect(h.talk.entryOfLane(laneClaude)!.tools, isEmpty);
     });
   });
 }

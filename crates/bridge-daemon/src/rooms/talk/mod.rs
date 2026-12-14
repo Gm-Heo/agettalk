@@ -579,6 +579,14 @@ pub(crate) struct StopExchange {
     pub(crate) room_id: String,
 }
 
+/// `activity.watch{roomId}` (PROTOCOL §12.2, `ai.activity.v1`): this device gets the room's
+/// `participant.activity` from now on (until its last WebSocket closes).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct ActivityWatch {
+    pub(crate) room_id: String,
+}
+
 /// `agent.icon{roomId, agentId, iconId}`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]

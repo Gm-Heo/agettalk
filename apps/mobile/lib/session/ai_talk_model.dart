@@ -110,6 +110,67 @@ class TalkParticipant {
   String? get iconId => _s.iconId;
   int? get iconRev => _s.iconRev;
 
+  Duration? _elapsedAtReceipt;
+  Duration _receivedAt = Duration.zero;
+
+  /// 상태를 받았을 때 [since] 뒤로 흐른 시간([sinceStart] = Bridge 가 보낸 시각 - `since`, 둘 다
+  /// Bridge 시계라 휴대폰 시계와 비교하지 않는다). [now] 는 휴대폰 단조 시계.
+  void noteElapsed(Duration sinceStart, Duration now) {
+    _elapsedAtReceipt = sinceStart.isNegative ? null : sinceStart;
+    _receivedAt = now;
+  }
+
+  /// 지금 상태가 이어진 시간. 알 수 없으면 null(틀린 숫자를 보이지 않는다).
+  Duration? elapsed(Duration now) {
+    final base = _elapsedAtReceipt;
+    return base == null ? null : base + (now - _receivedAt);
+  }
+
+  // ---- 진행 중인 작업(`participant.activity`, 이 연결에서 받은 것만)
+
+  /// 이번 턴의 도구 호출(오래된 것부터, 원격 텍스트). 잠금·연결 끊김·lane 멈춤에 지운다.
+  List<TalkToolItem> tools = const [];
+
+  /// 목록에서 빠진 이번 턴의 앞 호출 수.
+  int toolsEarlier = 0;
+
+  DateTime? _toolsSentAt;
+  Duration _toolsReceivedAt = Duration.zero;
+
+  /// 목록을 통째로 바꾼다. [sentAt] 은 Bridge 가 보낸 시각(envelope), [now] 는 휴대폰 단조 시계.
+  void noteTools(TalkParticipantActivity a, DateTime sentAt, Duration now) {
+    tools = a.items;
+    toolsEarlier = a.earlier;
+    _toolsSentAt = sentAt;
+    _toolsReceivedAt = now;
+  }
+
+  void clearTools() {
+    tools = const [];
+    toolsEarlier = 0;
+    _toolsSentAt = null;
+  }
+
+  /// 실행 중인 호출이 이어진 시간(Bridge 시계끼리만 비교한다). 끝난 것은 `ms`. 모르면 null.
+  Duration? toolElapsed(TalkToolItem i, Duration now) {
+    if (i.state != TalkToolState.running) {
+      final ms = i.ms;
+      return ms == null ? null : Duration(milliseconds: ms);
+    }
+    final sent = _toolsSentAt;
+    if (sent == null) return null;
+    final base = sent.difference(i.startedAt);
+    return base.isNegative ? null : base + (now - _toolsReceivedAt);
+  }
+
+  /// 접힌 줄에 보일 호출: 실행 중인 마지막 것, 없으면 마지막 것.
+  TalkToolItem? get currentTool {
+    for (final i in tools.reversed) {
+      if (i.state == TalkToolState.running) return i;
+    }
+    return tools.isEmpty ? null : tools.last;
+  }
+
   /// 서버가 알린 preset(알려진 ID 만). 없으면 null.
   String? get iconPreset => _s.iconPreset;
 
@@ -160,7 +221,23 @@ class TalkParticipant {
           (deliveryQueued && (state == TalkAgentState.idle || !state.endsTyping))) &&
       _s.reason != 'no_reply';
 
+  /// 이 휴대폰이 "실행 중"에서 끝나는 것을 본 턴의 끝 시각(Bridge 의 `since`). 그런 것을 보지 못했거나
+  /// 그 뒤에 상태가 달라졌으면 null: 모르는 끝 시각은 보이지 않는다.
+  DateTime? endedAt;
+
   void apply(TalkParticipantState s) {
+    final idle = s.state == TalkAgentState.idle && s.reason != 'no_reply';
+    if (idle && _s.state == TalkAgentState.running) {
+      endedAt = s.since;
+    } else if (!idle || _s.state != TalkAgentState.idle || _s.since != s.since) {
+      endedAt = null;
+    }
+    // lane 이 멈췄거나 바뀌었다: 그 lane 의 작업 목록은 끝났다.
+    if (talkLaneStopped(s.state) ||
+        s.state == TalkAgentState.starting ||
+        s.laneId != _s.laneId) {
+      clearTools();
+    }
     _s = s;
     excerpt = s.excerpt;
     if (s.state != TalkAgentState.limitedManual) manualUntil = null;

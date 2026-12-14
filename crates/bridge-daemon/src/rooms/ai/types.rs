@@ -323,6 +323,17 @@ pub enum AiEvent {
         generation: u32,
         mark: ReplyMark,
     },
+    /// A lane's current turn's tool calls as its tied log shows them (`reply::tools`), the whole
+    /// list after each change: internal, **never stored**, droppable (the next carries it all).
+    /// The AI talk group sends it on as `participant.activity` (PROTOCOL §12.3) to devices that
+    /// asked for it; the sequencer and the forwarder drop it.
+    ToolActivity {
+        room_id: String,
+        generation: u32,
+        items: Vec<super::reply::tools::ToolItem>,
+        /// Calls of the turn no longer in `items` (the oldest go first).
+        earlier: u32,
+    },
 }
 
 /// See [`AiEvent::ReplyMark`].

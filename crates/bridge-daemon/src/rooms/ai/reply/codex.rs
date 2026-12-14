@@ -19,12 +19,22 @@
 //!   `stream_error` and `warning` by their `message`, and `exec_command_end` of a command the
 //!   owner ran himself (`source:"user_shell"`, the `!` of the TUI) as a code block of its
 //!   output. The agent's own commands are tool calls: not posted.
+//! * Tool calls for the phone's activity list ([`Line::tools`], `super::tools`; codex-cli on the
+//!   owner's PC, 2026-12-14): `response_item` `function_call {name, namespace?, arguments,
+//!   call_id}`, `custom_tool_call {name, input, call_id}` (code mode: `exec` runs a script that
+//!   calls the tools as `tools.<name>(...)`; a long one answers "Script running with cell ID n"
+//!   and a later `wait {cell_id}` ends it) start calls; `function_call_output` /
+//!   `custom_tool_call_output {call_id, output}` end them; `event_msg` `item_completed` with
+//!   `CommandExecution`, `McpToolCall`, `ImageView`, `Extension` items are calls logged once over
+//!   (`started_at_ms`, `duration`). Only names, a command's first line and file names are kept;
+//!   outputs and MCP arguments never.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
+use super::tools::{self, Note};
 use super::{Line, LogFormat};
 
 pub struct Codex {
@@ -145,6 +155,23 @@ impl LogFormat for Codex {
             // The turn is over: answered, or stopped by the owner ([`Line::turn_end`]).
             Some("event_msg") if matches!(ptype, Some("task_complete" | "turn_aborted")) => {
                 out.turn_end = true;
+                out.interrupted = ptype == Some("turn_aborted");
+            }
+            Some("response_item")
+                if matches!(
+                    ptype,
+                    Some("function_call" | "custom_tool_call" | "local_shell_call")
+                ) =>
+            {
+                out.tools.extend(call(p));
+            }
+            Some("response_item")
+                if matches!(ptype, Some("function_call_output" | "custom_tool_call_output")) =>
+            {
+                out.tools.extend(output(p));
+            }
+            Some("event_msg") if ptype == Some("item_completed") => {
+                out.tools.extend(completed(p));
             }
             Some("event_msg") if ptype == Some("user_message") => {
                 out.user = p.get("message").and_then(Value::as_str).map(str::to_owned);
@@ -174,6 +201,176 @@ impl LogFormat for Codex {
             }
             _ => {}
         }
+        if !out.tools.is_empty() || out.turn_end {
+            out.at_ms = tools::line_ms(&v, tools::now_ms());
+        }
         out
     }
+}
+
+/// A call (`function_call {name, namespace?, arguments, call_id}`, `custom_tool_call {name,
+/// input, call_id}`, `local_shell_call {action.command, call_id}`). `wait` (code mode: wait
+/// for a running cell) is no call of its own ([`Note::Wait`]).
+fn call(p: &Value) -> Option<Note> {
+    let key = tools::str_of(p, "call_id")
+        .or_else(|| tools::str_of(p, "id"))?
+        .to_owned();
+    let name = tools::str_of(p, "name").unwrap_or("");
+    let start = |tool: String, summary: Option<String>| Note::Start {
+        key: key.clone(),
+        tool,
+        summary,
+        batch: None,
+    };
+    match tools::str_of(p, "type") {
+        Some("local_shell_call") => {
+            let cmd = p.get("action").and_then(|a| a.get("command"));
+            Some(start("shell".to_owned(), tools::command(cmd)))
+        }
+        Some("custom_tool_call") => {
+            let input = tools::str_of(p, "input").unwrap_or("");
+            let summary = match name {
+                // Code mode: the tools the script calls, never its text.
+                "exec" => tools::script_tools(input),
+                "apply_patch" => tools::patch_files(input),
+                _ => None,
+            };
+            Some(start(tools::tool_name(name), summary))
+        }
+        _ => {
+            let raw = tools::str_of(p, "arguments").unwrap_or("");
+            // Arguments are a JSON text; a huge one is not decoded (no summary).
+            let args: Value = if raw.len() <= 64 * 1024 {
+                serde_json::from_str(raw).unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
+            let namespace = tools::str_of(p, "namespace");
+            if name == "wait" && namespace.is_none() {
+                let cell = match args.get("cell_id") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Number(n)) => n.to_string(),
+                    _ => return None,
+                };
+                return Some(Note::Wait { key, cell });
+            }
+            if let Some((server, tool)) = tools::mcp_name(name) {
+                return Some(start(server, Some(tool)));
+            }
+            let summary = match name {
+                "shell" | "exec_command" | "shell_command" | "local_shell" => {
+                    tools::command(args.get("command").or_else(|| args.get("cmd")))
+                }
+                "apply_patch" => tools::str_of(&args, "input").and_then(tools::patch_files),
+                "view_image" => tools::str_of(&args, "path").and_then(tools::file_name),
+                _ => None,
+            };
+            let tool = match namespace {
+                Some(ns) => tools::tool_name(&format!("{ns}.{name}")),
+                None => tools::tool_name(name),
+            };
+            Some(start(tool, summary))
+        }
+    }
+}
+
+/// A call's output (`function_call_output` / `custom_tool_call_output {call_id, output}`):
+/// whether it failed, from the start of its first text only ("Script completed ...", "Script
+/// running with cell ID 7 ...", an `exit_code`, "Exit code: 1"). Never kept.
+fn output(p: &Value) -> Option<Note> {
+    let key = tools::str_of(p, "call_id")?.to_owned();
+    let first: String = match p.get("output") {
+        Some(Value::String(s)) => s.chars().take(200).collect(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .find_map(|b| b.get("text").and_then(Value::as_str))
+            .map(|s| s.chars().take(200).collect())
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    let mut ok = true;
+    let mut cell = None;
+    if let Some(rest) = first.strip_prefix("Script running with cell ID ") {
+        let id: String = rest.chars().take_while(char::is_ascii_alphanumeric).collect();
+        if !id.is_empty() {
+            cell = Some(id);
+        }
+    } else if let Some(rest) = first.strip_prefix("Exit code: ") {
+        ok = rest.trim_start().starts_with('0') && !rest.trim_start().starts_with("0x");
+    } else if first.trim_start().starts_with('{') {
+        // `{"output": ..., "metadata": {"exit_code": n}}` (older shells); only the start is
+        // here, so the code is looked for in it.
+        if let Some(at) = first.find("\"exit_code\":") {
+            let n = first[at + 12..].trim_start();
+            ok = n.starts_with('0') && !n[1..].starts_with(|c: char| c.is_ascii_digit());
+        }
+    } else {
+        let line = first.lines().next().unwrap_or("").to_ascii_lowercase();
+        ok = !(line.contains("failed") || line.contains("error"));
+    }
+    Some(Note::End { key, ok, cell })
+}
+
+/// An item logged once it is over (`event_msg item_completed {item, started_at_ms?,
+/// completed_at_ms?}`): `CommandExecution {command, status, exit_code?, duration?}` (a command
+/// head), `McpToolCall {server, tool, status, result.isError?}` (server and tool only),
+/// `ImageView {path}` (the file's name), `Extension {kind, status}`. Messages, reasoning and
+/// other items are not calls.
+fn completed(p: &Value) -> Option<Note> {
+    let item = p.get("item")?;
+    let status = tools::str_of(item, "status");
+    let started = p.get("started_at_ms").and_then(Value::as_u64);
+    let ms = item
+        .get("duration")
+        .and_then(|d| {
+            let secs = d.get("secs")?.as_u64()?;
+            let nanos = d.get("nanos").and_then(Value::as_u64).unwrap_or(0);
+            secs.checked_mul(1000)?.checked_add(nanos / 1_000_000)
+        })
+        .or_else(|| {
+            let end = p.get("completed_at_ms").and_then(Value::as_u64)?;
+            end.checked_sub(started?)
+        });
+    let failed = status == Some("failed");
+    let (tool, summary, ok) = match tools::str_of(item, "type")? {
+        "CommandExecution" => {
+            let code_ok = item
+                .get("exit_code")
+                .and_then(Value::as_i64)
+                .is_none_or(|c| c == 0);
+            (
+                "shell".to_owned(),
+                tools::command(item.get("command")),
+                !failed && code_ok,
+            )
+        }
+        "McpToolCall" => {
+            let server = tools::tool_name(tools::str_of(item, "server").unwrap_or(""));
+            let tool = tools::str_of(item, "tool").map(tools::tool_name);
+            let error = item
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            (server, tool, !failed && !error)
+        }
+        "ImageView" => (
+            "view_image".to_owned(),
+            tools::str_of(item, "path").and_then(tools::file_name),
+            true,
+        ),
+        "Extension" => (
+            tools::tool_name(tools::str_of(item, "kind").unwrap_or("extension")),
+            None,
+            !failed && item.get("failure").is_none_or(Value::is_null),
+        ),
+        _ => return None,
+    };
+    Some(Note::Done {
+        tool,
+        summary,
+        ok,
+        started_ms: started,
+        ms,
+    })
 }

@@ -91,6 +91,10 @@ pub(crate) struct LaneTrack {
     pub(crate) guess: Option<Guess>,
     /// Unix ms of the last change shown.
     pub(crate) since_ms: u64,
+    /// Unix ms the lane last went from not running to running: `since` of `running` (a later
+    /// write while it runs, or output after `no_reply`, does not restart the phone's clock; a
+    /// write after `no_reply` does).
+    run_since_ms: u64,
     /// A session log is tied: its turn ends settle the lane, the quiet does not.
     bound: bool,
     /// Writes since the lane last settled that its log has not shown a turn end for.
@@ -127,6 +131,7 @@ impl LaneTrack {
             secret_until: None,
             guess: None,
             since_ms: now_ms,
+            run_since_ms: now_ms,
             bound: false,
             turns_open: 0,
             turn_ended_at: None,
@@ -138,12 +143,15 @@ impl LaneTrack {
 
     /// The input was written to the child (`message.delivery{sent}`).
     pub(crate) fn written(&mut self, now: Instant, now_ms: u64, echo: Option<String>) {
+        if self.activity != Activity::Running {
+            self.run_since_ms = now_ms;
+        }
         self.activity = Activity::Running;
         self.written_at = Some(now);
         self.output_at = None;
         self.quiet_at = None;
         self.echo = echo;
-        self.since_ms = now_ms;
+        self.since_ms = self.run_since_ms;
         self.turns_open = self.turns_open.saturating_add(1);
         self.released = false;
     }
@@ -167,6 +175,7 @@ impl LaneTrack {
         self.quiet_at = None;
         if self.activity == Activity::NoReply {
             self.activity = Activity::Running;
+            self.since_ms = self.run_since_ms;
         }
     }
 

@@ -91,6 +91,7 @@ pub mod claude;
 pub mod codex;
 #[cfg(test)]
 mod tests;
+pub mod tools;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -156,6 +157,12 @@ pub struct Line {
     /// user` line; Codex's `task_complete` / `turn_aborted`. Only a tied file's lines count
     /// ([`ReplySource::take_turn_ends`]).
     pub turn_end: bool,
+    /// The turn end was an interruption (Claude Code's interrupted line, Codex `turn_aborted`).
+    pub interrupted: bool,
+    /// Tool calls it starts or ends ([`tools`], the phone's activity list; never posted).
+    pub tools: Vec<tools::Note>,
+    /// The line's own time (Unix ms), read only for a line with tool calls or a turn end.
+    pub at_ms: Option<u64>,
 }
 
 /// One CLI's session log: the common interface of the reply sources.
@@ -702,6 +709,8 @@ pub struct ReplySource {
     changed: Option<Remembered>,
     /// Turn ends read from the tied file since the last [`Self::take_turn_ends`].
     turn_ends: u32,
+    /// The current turn's tool calls in the tied file ([`Self::take_tools`]).
+    tools: tools::ToolLog,
 }
 
 impl ReplySource {
@@ -777,6 +786,13 @@ impl ReplySource {
         std::mem::take(&mut self.turn_ends)
     }
 
+    /// The current turn's tool calls (at most [`tools::MAX_ITEMS`], and how many earlier ones
+    /// of the turn are not kept), once after each change ([`tools`]). Read after each poll, like
+    /// the turn ends.
+    pub fn take_tools(&mut self) -> Option<(Vec<tools::ToolItem>, u32)> {
+        self.tools.take()
+    }
+
     pub fn with_format(
         format: Box<dyn LogFormat>,
         cwd: &str,
@@ -805,6 +821,7 @@ impl ReplySource {
             resumed: false,
             changed: None,
             turn_ends: 0,
+            tools: tools::ToolLog::default(),
         }
     }
 
@@ -1256,6 +1273,18 @@ impl ReplySource {
             if self.resumed && self.first_write.is_none() {
                 // What a continued CLI logs at its start belongs to the old conversation.
                 continue;
+            }
+            // The activity list ([`tools`]): a new turn's first user text starts it again; the
+            // turn end closes what is still open. After a secret, no summaries.
+            let at = line.at_ms.unwrap_or_else(tools::now_ms);
+            if line.user.is_some() && !line.turn_end {
+                self.tools.user_text();
+            }
+            for note in line.tools {
+                self.tools.note(note, at, self.secret);
+            }
+            if line.turn_end {
+                self.tools.turn_end(line.interrupted, at);
             }
             for text in [line.assistant, line.shown].into_iter().flatten() {
                 let text = bridge_pty::converter::sanitize_text(&text);

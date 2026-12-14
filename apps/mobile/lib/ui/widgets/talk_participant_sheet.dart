@@ -17,7 +17,7 @@ import '../talk_icons.dart';
 import '../talk_text.dart';
 import '../theme.dart';
 import 'safe_cli_text.dart';
-import 'talk_widgets.dart' show talkLaneTag;
+import 'talk_widgets.dart' show talkLaneTag, talkWaitingLine;
 import 'ui_kit.dart';
 
 /// 한도 표시 기한 선택지(없음 = PC 가 끌 때까지).
@@ -221,7 +221,7 @@ class _TalkParticipantSheetState extends State<_TalkParticipantSheet> {
   /// lane 이 여럿인 에이전트 중 펼친 것(처음에는 [_TalkParticipantSheet.focusAgentId]).
   late final Set<String> _expanded = {?widget.focusAgentId};
 
-  /// 에이전트 한 명: 머리(대표 상태·한도 표시·내보내기) + lane 줄들(시작/멈춤/지금 보내기).
+  /// 에이전트 한 명: 머리(대표 상태·한도 표시·내보내기) + lane 줄들(시작/멈춤/지금 전달).
   /// lane 이 하나면 그 줄의 버튼을 머리에 바로 둔다.
   Widget _row(BuildContext context, TalkParticipant a, AppPalette p, ThemeData theme, bool online) {
     final lanes = talk.lanesOf(a.agentId);
@@ -324,13 +324,13 @@ class _TalkParticipantSheetState extends State<_TalkParticipantSheet> {
     if (l.waiting || l.reason == 'no_reply')
       Text(
         l.waiting
-            ? talkWaitingLabel(talk.waitingForHandle(l.agentId, project: l.project))
+            ? talkWaitingLine(talk, l)
             : talkReasonLabel(l.reason!),
         style: theme.textTheme.labelSmall?.copyWith(color: p.textDim),
       ),
   ];
 
-  /// 이 lane(에이전트 + 프로젝트)에만 가는 버튼: 시작·지금 보내기·멈춤.
+  /// 이 lane(에이전트 + 프로젝트)에만 가는 버튼: 시작·지금 전달·멈춤.
   List<Widget> _laneButtons(TalkParticipant l, bool online) {
     final tag = talkLaneTag(l);
     final running = l.state == TalkAgentState.starting || talkLaneRunning(l.state);
@@ -351,7 +351,7 @@ class _TalkParticipantSheetState extends State<_TalkParticipantSheet> {
           key: ValueKey('talk-sheet-next-$tag'),
           onPressed: online ? () => _guard(() => talk.next(l.agentId, project: l.project)) : null,
           // 이어 답하기 중에는 지금 차례를 건너뛰는 버튼이다.
-          child: Text(talk.relayHeld(l) ? talkRelaySkip : '지금 보내기'),
+          child: Text(talk.relayHeld(l) ? talkRelaySkip : talkSendNow),
         ),
       if (running)
         OutlinedButton(

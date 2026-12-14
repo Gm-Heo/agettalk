@@ -145,6 +145,9 @@ class AiTalkController {
   /// 연결된 Bridge 가 `ai.sched.v1`(스케줄)을 알린다.
   bool supportsSched = false;
 
+  /// 연결된 Bridge 가 `ai.activity.v1`(lane 의 도구 목록)을 알린다. 그때만 `activity.watch` 를 보낸다.
+  bool supportsActivity = false;
+
   /// 이 연결에서 작업·스케줄 명령이 `feature.disabled` 를 받았다(그 부분을 숨긴다).
   bool orchDisabled = false;
   bool schedDisabled = false;
@@ -446,6 +449,10 @@ class AiTalkController {
   /// 단조 시계(기다림의 시간 초과를 화면이 판단한다).
   Duration get monotonicNow => _clock();
 
+  /// 이 연결에서 그 에이전트의 `participant.state` 를 받았다. 아니면 마지막으로 받은 상태는 지난
+  /// 것이라 "작업 중"·"멈춤"으로 보이지 않는다.
+  bool stateIsFresh(String agentId) => online && _freshAgents.contains(agentId);
+
   /// 보냈다(또는 전달이 시작됐다): 그 줄의 점 세 개를 켠다(이미 기다리면 이어 가고, 끝난 기다림은
   /// 새로 시작한다).
   PendingReply _awaitReply(TalkParticipant p, String? crid) {
@@ -522,7 +529,7 @@ class AiTalkController {
     );
   }
 
-  /// 이어 답하기에서 순서를 기다리는 줄(`waiting_for`). 화면은 "지금 보내기" 대신 "건너뛰기"라 부른다.
+  /// 이어 답하기에서 순서를 기다리는 줄(`waiting_for`). 화면은 "지금 전달" 대신 "건너뛰기"라 부른다.
   bool relayHeld(TalkParticipant p) => p.waiting && relayWaitOf(p) != null;
 
   /// 지금 차례인 [p] 를 건너뛸 때 `participant.next` 를 받을 줄: 같은 메시지의 다음 단계이며 순서를
@@ -790,6 +797,7 @@ class AiTalkController {
     required bool supportsGroup,
     bool supportsOrch = false,
     bool supportsSched = false,
+    bool supportsActivity = false,
     String? bridgeId,
   }) {
     _link = link;
@@ -798,6 +806,7 @@ class AiTalkController {
     supported = supportsGroup;
     this.supportsOrch = supportsGroup && supportsOrch;
     this.supportsSched = supportsGroup && supportsSched;
+    this.supportsActivity = supportsGroup && supportsActivity;
     // `feature.disabled` 는 그 연결의 것이다(PC 에서 다시 켰을 수 있다).
     orchDisabled = false;
     schedDisabled = false;
@@ -836,7 +845,9 @@ class AiTalkController {
     for (final p in _participants.values) {
       p
         ..awaitingOutput = false
-        ..deliveryQueued = false;
+        ..deliveryQueued = false
+        // 다음 연결의 `activity.watch` 가 지금 목록을 다시 받는다.
+        ..clearTools();
       p.pendingReply?.end ??= PendingReplyEnd.linkLost;
     }
   }
@@ -891,7 +902,9 @@ class AiTalkController {
       p
         ..excerpt = null
         ..awaitingOutput = false
-        ..pendingReply = null;
+        ..pendingReply = null
+        // 명령 머리·파일 이름도 대화 내용이다(잠금 해제 뒤 다음 목록부터 다시 보인다).
+        ..clearTools();
     }
   }
 
@@ -904,6 +917,8 @@ class AiTalkController {
     hasOlder = true;
     _restorePages = 0;
     loadOlder();
+    // 잠금 때 지운 작업 목록을 지금 것으로 다시 받는다.
+    if (_linkSynced) _watchActivity();
     _orchUnlocked();
     _autoMaybe();
   }
@@ -944,12 +959,15 @@ class AiTalkController {
 
   void _setGroup(TalkGroupState g) {
     if (g.roomId != roomId) return;
+    final first = group == null;
     group = g;
     if (g.historyUnavailable case final hu?) {
       historyLocked = hu;
       // 기록 잠금은 Bridge 의 에이전트끼리 대화도 지운다(그 끝 알림이 기록되지 못할 수 있다).
       if (hu) _exchangeGmid = null;
     }
+    // 연결 중에 알게 된 방은 `sync.complete` 를 받지 않는다: 여기서 알린다. sync 중이면 그 끝에서 보낸다.
+    if (first && !_replaying) _watchActivity();
   }
 
   /// AI 방 이벤트 중 단체방의 것(`message.accepted`·`history.unavailable` 등)을 맡는다. 맡았으면
@@ -987,6 +1005,7 @@ class AiTalkController {
         if (crid != null && crid == _sync.inFlight) {
           _continueRestore();
           _linkSynced = true;
+          _watchActivity();
           _autoMaybe();
           // 방을 알게 된 뒤: 기다리던 칩을 시작한다(첫 연결에서는 그 전에 방을 몰랐을 수 있다).
           uploads.linkUp();
@@ -1113,6 +1132,9 @@ class AiTalkController {
         _onImageError(p.ref, code);
       case MessageTypes.attachThumb || MessageTypes.attachGet:
         _onAttachError(p, code);
+      // 보이기만 하는 목록: 거절돼도 알리지 않는다(상태 줄은 그대로 보인다).
+      case MessageTypes.activityWatch:
+        break;
       case MessageTypes.agentIcon:
         final id = p.ref;
         if (id is String) {
@@ -1140,7 +1162,9 @@ class AiTalkController {
       case TalkGroupState():
         _onGroupState(p, crid);
       case TalkParticipantState():
-        _onParticipant(p);
+        _onParticipant(p, ev.envelope.timestamp);
+      case TalkParticipantActivity():
+        _onActivity(p, ev.envelope.timestamp);
       case TalkRouteErrorEvent():
         _onRouteError(p);
       case TalkUserMessage():
@@ -1227,6 +1251,7 @@ class AiTalkController {
       MessageTypes.participantLimited,
       MessageTypes.participantNext,
       MessageTypes.talkStopExchange,
+      MessageTypes.activityWatch,
       MessageTypes.messageKey,
     });
     _setGroup(s);
@@ -1239,10 +1264,29 @@ class AiTalkController {
     if (pend?.type == MessageTypes.groupInvite) _pumpInvites();
   }
 
+  /// 이 연결에서 lane 들의 도구 목록을 받겠다고 알린다(`activity.watch`, sync 가 끝날 때마다). Bridge 가
+  /// `ai.activity.v1` 을 알리지 않으면 보내지 않는다(옛 Bridge 는 모르는 명령이다). 답과 함께 지금 목록이 온다.
+  void _watchActivity() {
+    if (!supportsActivity || !online || group == null) return;
+    _send(
+      TalkCommands.activityWatch(roomId),
+      const _TalkPending(MessageTypes.activityWatch),
+    );
+  }
+
+  /// lane 하나의 도구 목록(통째로). 모르는 lane 이거나 다른 에이전트를 말하면 버린다.
+  void _onActivity(TalkParticipantActivity a, DateTime sentAt) {
+    if (!_ours(a.roomId)) return;
+    final p = entryOfLane(a.laneId);
+    if (p == null || p.agentId != a.agentId) return;
+    if (_locked) return;
+    p.noteTools(a, sentAt, _clock());
+  }
+
   /// `participant.state` 하나 = 에이전트의 lane 하나(`laneId`·`project`). lane 이 없는 한 줄(`laneId`
   /// 없음: 꺼짐·프로필 없음·재승인 필요)은 그 에이전트 전체를 나타내므로 다른 줄을 대신하고, lane 줄이
   /// 오면 lane 없는 줄은 지운다.
-  void _onParticipant(TalkParticipantState s) {
+  void _onParticipant(TalkParticipantState s, DateTime sentAt) {
     if (!_ours(s.roomId)) return;
     if (!_agentOrder.contains(s.agentId) && _agentOrder.length >= TalkLimits.maxKnownAgents) {
       return;
@@ -1267,7 +1311,9 @@ class AiTalkController {
     }
     _agentOrder.add(s.agentId);
     p.touched = ++_touch;
-    p.apply(s);
+    p
+      ..apply(s)
+      ..noteElapsed(sentAt.difference(s.since), _clock());
     // lane 이 멈췄다(꺼짐·오류·재승인 필요): 답 없이 기다림이 끝난다. `idle`·`no_reply` 는 추정일
     // 뿐이라 끝내지 않는다(답은 세션 로그에서 늦게 올 수 있다).
     if (talkLaneStopped(s.state)) {
@@ -2320,13 +2366,11 @@ class AiTalkController {
     );
   }
 
-  /// (agentId, project) lane 이 기다리는 앞 에이전트의 `@` 이름(§12.3 `waitingFor` 는 agentId,
-  /// 같은 폴더이므로 같은 프로젝트). 모르면 null.
-  String? waitingForHandle(String agentId, {String? project}) {
+  /// (agentId, project) lane 이 기다리는 앞 에이전트의 표시 이름(§12.3 `waitingFor` 는 agentId,
+  /// 같은 폴더이므로 같은 프로젝트). 모르면 null. 원격 텍스트다(화면이 다듬는다).
+  String? waitingForName(String agentId, {String? project}) {
     final w = entry(agentId, project)?.waitingFor;
-    if (w == null) return null;
-    final h = participant(w);
-    return h != null && h.hasHandle ? h.handle : null;
+    return w == null ? null : participant(w)?.name;
   }
 
   /// 수동 한도 표시. 자동 감지(`limited?`)는 에이전트를 빼지 않으며, 빼는 것은 이것뿐이다(설계 §5.3).

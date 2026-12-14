@@ -51,6 +51,38 @@ String talkStateLabel(TalkAgentState s) => switch (s) {
   TalkAgentState.unknown => '알 수 없는 상태',
 };
 
+// ---- 작업 상태 줄 (입력창 바로 위)
+
+const String talkWorking = '작업 중';
+const String talkStoppedIdle = '멈춤 · 대기 중';
+const String talkNoReplyIdle = '응답 없음 · 대기 중';
+const String talkAwaitingApproval = '승인 대기';
+const String talkAwaitingTurn = '차례 대기';
+const String talkStoppedOff = '멈춤 · 꺼짐';
+const String talkTurnEnded = '작업 끝';
+
+/// "12초", "3분 12초", "1시간 2분".
+String talkElapsedLabel(Duration d) {
+  final s = d.inSeconds;
+  if (s < 60) return '$s초';
+  if (s < 3600) return '${s ~/ 60}분 ${s % 60}초';
+  return '${s ~/ 3600}시간 ${s ~/ 60 % 60}분';
+}
+
+/// 진행 중인 작업 목록(`participant.activity`).
+const String talkToolRunning = '실행 중';
+const String talkToolDone = '완료';
+const String talkToolFailed = '실패';
+const String talkToolsExpand = '작업 목록 펼치기';
+const String talkToolsCollapse = '작업 목록 접기';
+String talkToolsEarlier(int n) => '앞의 $n개';
+
+/// 도구 하나의 걸린 시간: 1초 아래는 "0.4초", 그 위는 [talkElapsedLabel].
+String talkToolDuration(Duration d) {
+  if (d.inMilliseconds < 1000) return '${(d.inMilliseconds / 1000).toStringAsFixed(1)}초';
+  return talkElapsedLabel(d);
+}
+
 /// 상태의 색·모양(채움/고리). 색만이 아니라 점 모양과 글자로도 구분된다.
 (Tone, bool) talkStateTone(TalkAgentState s) => switch (s) {
   TalkAgentState.running => (Tone.accent, true),
@@ -83,9 +115,13 @@ String talkRouteErrorLabel(TalkRouteErrorKind k) => switch (k) {
   TalkRouteErrorKind.other => '받을 에이전트를 정하지 못해 보내지 않았습니다',
 };
 
-/// 같은 폴더 순서 대기 문구. [handle] 은 앞 에이전트의 `@` 이름(모르면 null).
-String talkWaitingLabel(String? handle) =>
-    handle == null ? '같은 폴더 · 앞 에이전트를 기다리는 중' : '같은 폴더 · @$handle 기다리는 중';
+/// 같은 폴더 순서 대기 문구: 누구의 작업이 끝나면 [name] 에게 전달되는지. [ahead] 는 앞 에이전트의
+/// 표시 이름(모르면 null). 두 이름은 이미 다듬은 글자다.
+String talkWaitingLabel(String? ahead, String name) =>
+    '${ahead ?? '앞 에이전트'} 작업이 끝나면 $name에게 전달해요';
+
+/// 그 대기를 끝내고 바로 보내는 버튼.
+const String talkSendNow = '지금 전달';
 
 /// 단체방 기록이 잠겨 보내기를 멈춤(`history.unavailable`).
 const String talkHistoryLocked = '기록이 잠겨 보내기를 멈췄습니다 (PC에서 기록이 다시 되면 풀림)';

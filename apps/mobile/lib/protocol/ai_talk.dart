@@ -56,6 +56,12 @@ abstract final class TalkLimits {
   /// `participant.state.excerpt` 200 B (§12.3).
   static const int maxExcerptBytes = 200;
 
+  /// `participant.activity` (§12.3): 항목 30(Bridge `tools::MAX_ITEMS`, 넉넉히 64), 요약 80자
+  /// (가림 뒤 Bridge 상한 320 B, 넉넉히 512 B), 걸린 시간 7일까지(Bridge 가 그 안으로 자른다).
+  static const int maxToolItems = 64;
+  static const int maxToolSummaryBytes = 512;
+  static const int maxToolMs = 7 * 24 * 3600 * 1000;
+
   /// `relay.step.step`·`of`·`depth` 상한. 대상 수(≤ 8)에 끼워 넣는 단계(`say_to` 100번과 그 되돌림)로
   /// `of` 가 늘어난다(≤ 208). 넉넉히 둔다.
   static const int maxRelaySteps = 256;
@@ -921,6 +927,109 @@ class TalkExchange extends TalkPayload {
   @override
   String toString() => 'TalkExchange($groupMessageId, ${state.wire}, $used/$max)';
 }
+/// `participant.activity.items[].state` (§12.3). 모르는 값은 [other] (끝난 것으로 그린다).
+enum TalkToolState {
+  running('running'),
+  done('done'),
+  failed('failed'),
+  other('');
+
+  const TalkToolState(this.wire);
+  final String wire;
+  static TalkToolState of(String w) =>
+      values.firstWhere((v) => v != other && v.wire == w, orElse: () => other);
+}
+
+/// lane 의 도구 호출 하나(§12.3). [tool]·[summary] 는 **원격 텍스트**다(링크·명령으로 쓰지 않는다,
+/// 화면은 다듬어 그린다). 출력·파일 내용은 오지 않는다.
+class TalkToolItem {
+  const TalkToolItem({
+    required this.id,
+    required this.tool,
+    required this.state,
+    required this.startedAt,
+    this.summary,
+    this.ms,
+  });
+
+  /// Bridge 가 만든 lane 안의 id(`t<n>`).
+  final String id;
+  final String tool;
+  final String? summary;
+  final TalkToolState state;
+  final DateTime startedAt;
+
+  /// 끝난 호출의 걸린 시간(ms).
+  final int? ms;
+
+  static TalkToolItem fromJson(Object? raw) {
+    if (raw is! Map<String, Object?>) {
+      throw const ProtocolException.invalid('participant.activity.items: must be objects');
+    }
+    final r = _reader(raw, 'participant.activity.items[]', const {
+      'id',
+      'tool',
+      'summary',
+      'state',
+      'startedAt',
+      'ms',
+    }, versioned: false);
+    return TalkToolItem(
+      id: r.protocolId('id'),
+      tool: r.matching('tool', _toolName, 'a tool name'),
+      summary: r.optionalString('summary', maxBytes: TalkLimits.maxToolSummaryBytes),
+      state: TalkToolState.of(r.matching('state', _reasonPattern, 'a state token')),
+      startedAt: r.timestamp('startedAt'),
+      ms: r.optionalInteger('ms', max: TalkLimits.maxToolMs),
+    );
+  }
+}
+
+final RegExp _toolName = RegExp(r'^[A-Za-z0-9_.\-]{1,64}$');
+
+/// `participant.activity` (§12.3, 비영속, `activity.watch` 를 보낸 기기에만): lane 하나의 이번 턴
+/// 도구 호출 목록 **전체**(받을 때마다 바꾼다). [earlier] 는 목록에서 빠진 이번 턴의 앞 호출 수.
+class TalkParticipantActivity extends TalkPayload {
+  const TalkParticipantActivity({
+    required this.roomId,
+    required this.agentId,
+    required this.laneId,
+    required this.items,
+    this.earlier = 0,
+  });
+
+  @override
+  final String roomId;
+  final String agentId;
+
+  /// 묶는 데만 쓴다(화면에 보이지 않는다).
+  final String laneId;
+  final List<TalkToolItem> items;
+  final int earlier;
+
+  static TalkParticipantActivity fromPayload(Map<String, Object?> p) {
+    final r = _reader(p, 'participant.activity', const {
+      'roomId',
+      'agentId',
+      'laneId',
+      'items',
+      'earlier',
+    });
+    return TalkParticipantActivity(
+      roomId: r.protocolId('roomId'),
+      agentId: r.protocolId('agentId'),
+      laneId: r.protocolId('laneId'),
+      items: List.unmodifiable(
+        r.list('items', maxLength: TalkLimits.maxToolItems).map(TalkToolItem.fromJson),
+      ),
+      earlier: r.optionalInteger('earlier', max: 0xFFFFFFFF) ?? 0,
+    );
+  }
+
+  @override
+  String toString() => 'TalkParticipantActivity($laneId, ${items.length})';
+}
+
 /// 단체방 전용 영속 type(§12.3): 기록·replay 의 한 줄.
 const Set<String> talkGroupPersistedTypes = {MessageTypes.relayStep, MessageTypes.talkExchange};
 
@@ -1208,6 +1317,7 @@ bool talkImageMagicMatches(String mime, Uint8List bytes) {
 /// 단체방 type (lane 이 아닌 것).
 const Set<String> talkOnlyTypes = {
   MessageTypes.participantState,
+  MessageTypes.participantActivity,
   MessageTypes.messageRouteError,
   MessageTypes.aiProjectsListResult,
   MessageTypes.agentIconResult,
@@ -1244,6 +1354,7 @@ TalkPayload? decodeTalkFrame(String type, Map<String, Object?> p) =>
 
 TalkPayload? _decodeGroupFrame(String type, Map<String, Object?> p) => switch (type) {
   MessageTypes.participantState => TalkParticipantState.fromPayload(p),
+  MessageTypes.participantActivity => TalkParticipantActivity.fromPayload(p),
   MessageTypes.messageRouteError => TalkRouteErrorEvent.fromPayload(p),
   MessageTypes.aiProjectsListResult => TalkProjectList.fromPayload(p),
   MessageTypes.agentIconResult => TalkIconResult.fromPayload(p),
@@ -1338,6 +1449,13 @@ abstract final class TalkCommands {
   static Envelope stopExchange(String roomId) {
     _id('roomId', roomId);
     return _cmd(MessageTypes.talkStopExchange, {'roomId': roomId});
+  }
+
+  /// 이 방 lane 들의 도구 목록(`participant.activity`)을 받겠다(§12.2 `activity.watch`, 답은
+  /// `room.state`). Bridge 가 `ai.activity.v1` 을 알릴 때만 보낸다.
+  static Envelope activityWatch(String roomId) {
+    _id('roomId', roomId);
+    return _cmd(MessageTypes.activityWatch, {'roomId': roomId});
   }
 
   /// 수동 한도 표시(`limited_manual`). [until] 은 켤 때만, [now] 보다 뒤이고 30일 이내.

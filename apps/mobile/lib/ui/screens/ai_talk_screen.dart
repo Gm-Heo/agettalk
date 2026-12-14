@@ -19,7 +19,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
-import '../../protocol/ai_rooms.dart' show AiPhase;
+import '../../protocol/ai_rooms.dart' show AiInteractionState, AiPhase;
 import '../../protocol/ai_talk.dart' show TalkAttachLimits;
 import '../../protocol/ai_talk_routing.dart';
 import '../../session/ai_room_model.dart';
@@ -579,15 +579,13 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                         if (!(a.pendingReply != null && talk.relayHeld(a)))
                           TalkSystemLine(
                             key: ValueKey('talk-waiting-${talkLaneTag(a)}'),
-                            text:
-                                '${talkLaneName(a)}: '
-                                '${talkWaitingLabel(talk.waitingForHandle(a.agentId, project: a.project))}',
+                            text: talkWaitingLine(talk, a),
                             action: TextButton(
                               key: ValueKey('talk-next-${talkLaneTag(a)}'),
                               onPressed: talk.online && !_appLocked
                                   ? () => _guard(() => talk.next(a.agentId, project: a.project))
                                   : null,
-                              child: Text(talk.relayHeld(a) ? talkRelaySkip : '지금 보내기'),
+                              child: Text(talk.relayHeld(a) ? talkRelaySkip : talkSendNow),
                             ),
                           ),
                       for (final (a, lane) in _awaitingReady(talk.entries).reversed)
@@ -632,6 +630,17 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
               _dock(cards, box.maxHeight * (screenRoom != null ? 0.3 : 0.4), lockReason),
             if (screenP != null && screenRoom != null)
               _screen(screenP, screenRoom, screenMax, p, theme, lockReason),
+            TalkStatusStrip(
+              talk: talk,
+              approvalLanes: {
+                for (final (a, c) in cards)
+                  if (ai.shownCardState(c) == AiInteractionState.pending) ?a?.laneId,
+              },
+              approvalAgents: {
+                for (final i in items)
+                  if (i is TalkConfirmCardItem && i.answerableAt(DateTime.now())) i.card.agentId,
+              },
+            ),
             _composer(context, p, theme, lockReason, people),
           ],
         );

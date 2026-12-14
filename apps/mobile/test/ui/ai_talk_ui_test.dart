@@ -7,6 +7,7 @@ import 'package:agettalk/ui/screens/ai_talk_screen.dart';
 import 'package:agettalk/ui/screens/room_list_screen.dart';
 import 'package:agettalk/ui/talk_text.dart';
 import 'package:agettalk/ui/theme.dart';
+import 'package:agettalk/ui/widgets/chat_meta.dart' show chatClock;
 import 'package:agettalk/ui/widgets/talk_widgets.dart' show TalkTypingDots;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -31,12 +32,15 @@ class TalkUi {
       displayName: 'PC',
       connector: connector,
       approvalKeys: FakeApprovalKeyStore(),
-      monotonic: () => Duration.zero,
+      monotonic: () => now,
       wallClock: () => DateTime.utc(2026, 12, 7),
     );
   }
 
   final connector = FakeConnector(historyEpoch: epochA, aiGroup: true);
+
+  /// 휴대폰 단조 시계(시험이 앞으로 민다).
+  Duration now = Duration.zero;
   late final RoomRepository repo;
   FakeConnection get bridge => connector.current;
 
@@ -97,6 +101,8 @@ void expectNoForbidden(WidgetTester t) {
 }
 
 void main() {
+  statusStripTests();
+
   testWidgets('room list shows one AI Talk tile that opens the talk screen', (t) async {
     phone(t);
     final h = TalkUi();
@@ -637,8 +643,8 @@ void main() {
     );
     await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
     await flush(t);
-    expect(find.text('Codex: ${talkWaitingLabel('claude')}'), findsOneWidget);
-    expect(find.textContaining('같은 폴더 · @claude'), findsOneWidget);
+    expect(find.text('Claude 작업이 끝나면 Codex에게 전달해요'), findsOneWidget);
+    expect(find.text(talkSendNow), findsOneWidget);
     await t.tap(find.byKey(const ValueKey('talk-next-$agentCodex')));
     await flush(t);
     expect(h.bridge.payload(h.bridge.last('participant.next')), {
@@ -937,6 +943,153 @@ void main() {
     await flush(t);
     expect(h.bridge.ofType('image.get').length, 2);
     expect(find.byKey(const ValueKey('talk-image-loading-img-1')), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+}
+
+// 입력창 위의 작업 상태 줄.
+void statusStripTests() {
+  Map<String, Object?> running(Duration ago) => {
+    ...participant(state: 'running'),
+    'since': DateTime.now().toUtc().subtract(ago).toIso8601String(),
+  };
+  final row = find.byKey(const ValueKey('talk-status-$agentClaude'));
+  Finder says(String text) => find.descendant(of: row, matching: find.text(text));
+
+  testWidgets('the status line ticks while working and says it stopped after', (t) async {
+    phone(t);
+    final h = TalkUi();
+    await h.online(t);
+    await h.ev(t, 'participant.state', running(const Duration(milliseconds: 192500)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
+    await flush(t);
+    expect(says('Claude 작업 중 · 3분 12초'), findsOneWidget);
+    // 첫 출력 뒤에도 남는다.
+    await h.ev(t, 'room.state', laneState(), seq: 1);
+    await h.ev(t, 'message.output', laneOutput('o1', 'not finished yet'), seq: 2);
+    h.now += const Duration(seconds: 5);
+    await t.pump(const Duration(seconds: 1));
+    expect(says('Claude 작업 중 · 3분 17초'), findsOneWidget);
+
+    await h.ev(t, 'interaction.detected', laneDetected(), seq: 3);
+    expect(says('Claude $talkAwaitingApproval'), findsOneWidget);
+
+    await h.ev(t, 'participant.state', participant(state: 'idle'));
+    h.bridge.drop();
+    await flush(t);
+    expect(row, findsNothing, reason: 'a state of a lost link is not shown as current');
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('an idle lane reads as stopped; a start time in the future shows no number', (t) async {
+    phone(t);
+    final h = TalkUi();
+    await h.online(t);
+    await h.ev(t, 'participant.state', running(const Duration(hours: -1)));
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
+    await flush(t);
+    expect(says('Claude $talkWorking'), findsOneWidget);
+    await h.ev(t, 'participant.state', participant(state: 'idle'));
+    final end = chatClock(DateTime.utc(2026, 12, 7));
+    expect(says('Claude $talkTurnEnded · $end'), findsOneWidget);
+    // 실행을 본 적 없는 idle 에는 끝 시각이 없다.
+    await h.ev(t, 'participant.state', participant(state: 'starting'));
+    await h.ev(t, 'participant.state', participant(state: 'idle'));
+    expect(says('Claude $talkStoppedIdle'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('the tool list: the current item under the row, tap opens the list and closes it', (t) async {
+    phone(t);
+    final h = TalkUi()..connector.aiActivity = true;
+    await h.online(t);
+    await h.ev(t, 'participant.state', running(const Duration(minutes: 3)));
+    String ago(int s) => DateTime.now().toUtc().subtract(Duration(seconds: s)).toIso8601String();
+    await h.ev(t, 'participant.activity', {
+      'v': 1,
+      'roomId': talkGroup,
+      'agentId': agentClaude,
+      'laneId': laneClaude,
+      'earlier': 2,
+      'items': [
+        {'id': 't1', 'tool': 'Bash', 'summary': 'cargo test', 'state': 'done', 'startedAt': ago(60), 'ms': 1200},
+        {'id': 't2', 'tool': 'Read', 'summary': 'main\u202E.rs', 'state': 'failed', 'startedAt': ago(30), 'ms': 400},
+        {'id': 't3', 'tool': 'aseprite.draw', 'summary': '다리 레이어', 'state': 'running', 'startedAt': ago(12)},
+      ],
+    });
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
+    await flush(t);
+    final tag = agentClaude;
+    final current = find.byKey(ValueKey('talk-tool-current-$tag'));
+    expect(current, findsOneWidget);
+    expect(find.descendant(of: current, matching: find.text('aseprite.draw · 다리 레이어')), findsOneWidget);
+    expect(find.byKey(ValueKey('talk-tool-list-$tag')), findsNothing);
+
+    await t.tap(find.byKey(ValueKey('talk-tools-toggle-$tag')));
+    await flush(t);
+    final list = find.byKey(ValueKey('talk-tool-list-$tag'));
+    expect(list, findsOneWidget);
+    expect(current, findsNothing);
+    Finder inList(String s) => find.descendant(of: list, matching: find.text(s));
+    expect(inList(talkToolsEarlier(2)), findsOneWidget);
+    expect(inList('Bash · cargo test'), findsOneWidget);
+    expect(inList('Read · main.rs'), findsOneWidget, reason: 'hidden characters are dropped');
+    expect(inList(talkToolDone), findsOneWidget);
+    expect(inList(talkToolFailed), findsOneWidget);
+    expect(inList(talkToolRunning), findsOneWidget);
+    expect(inList('1.2초'), findsNothing);
+    expect(inList('1초'), findsOneWidget);
+    expect(inList('0.4초'), findsOneWidget);
+    expect(find.textContaining(laneClaude), findsNothing, reason: 'no lane id on screen');
+
+    await t.tap(find.byKey(ValueKey('talk-tools-toggle-$tag')));
+    await flush(t);
+    expect(list, findsNothing);
+    expect(current, findsOneWidget);
+
+    // The lane stopped: the list is gone, the row is the plain one.
+    await h.ev(t, 'participant.state', participant(state: 'offline'));
+    expect(find.byKey(ValueKey('talk-tools-$tag')), findsNothing);
+    expect(says('Claude $talkStoppedOff'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('several open tool lists with the keyboard up scroll inside a capped strip', (t) async {
+    phone(t);
+    final h = TalkUi()..connector.aiActivity = true;
+    await h.online(t);
+    final lanes = {agentClaude: laneClaude, agentCodex: laneCodex};
+    await h.ev(t, 'participant.state', running(const Duration(minutes: 3)));
+    await h.ev(
+      t,
+      'participant.state',
+      participant(agentId: agentCodex, handle: 'codex', name: 'Codex', adapterKind: 'codex', laneId: laneCodex),
+    );
+    final at = DateTime.now().toUtc().toIso8601String();
+    for (final e in lanes.entries) {
+      await h.ev(t, 'participant.activity', {
+        'v': 1,
+        'roomId': talkGroup,
+        'agentId': e.key,
+        'laneId': e.value,
+        'items': [
+          for (var i = 0; i < 20; i++) {'id': 't$i', 'tool': 'Bash', 'summary': 'step $i', 'state': 'running', 'startedAt': at},
+        ],
+      });
+    }
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
+    await flush(t);
+    for (final tag in lanes.keys) {
+      final toggle = find.byKey(ValueKey('talk-tools-toggle-$tag'));
+      await t.ensureVisible(toggle);
+      await t.tap(toggle);
+      await flush(t);
+    }
+    t.view.viewInsets = const FakeViewPadding(bottom: 900);
+    await flush(t);
+    final strip = t.getSize(find.byKey(const ValueKey('talk-status')));
+    expect(strip.height, lessThanOrEqualTo((2340 - 900) / 2.75 * 0.3 + 0.5));
+    expect(t.takeException(), isNull);
     await t.pumpWidget(const SizedBox());
   });
 }

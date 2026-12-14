@@ -229,15 +229,22 @@ fn the_plan_of_a_start() {
     env2.push(("CLAUDE_CONFIG_DIR".into(), abs.into()));
     env2.push(("CODEX_HOME".into(), "rel".into()));
     assert_eq!(
-        ReplyPlan::of(AdapterKind::Claude, cwd, &env2, Some(SESSION)).unwrap().config,
+        ReplyPlan::of(AdapterKind::Claude, cwd, &env2, Some(SESSION))
+            .unwrap()
+            .config,
         Path::new(abs)
     );
     assert_eq!(
-        ReplyPlan::of(AdapterKind::Codex, cwd, &env2, None).unwrap().config,
+        ReplyPlan::of(AdapterKind::Codex, cwd, &env2, None)
+            .unwrap()
+            .config,
         Path::new(home.0).join(".codex")
     );
     // No home at all: no source.
-    assert_eq!(ReplyPlan::of(AdapterKind::Claude, cwd, &[], Some(SESSION)), None);
+    assert_eq!(
+        ReplyPlan::of(AdapterKind::Claude, cwd, &[], Some(SESSION)),
+        None
+    );
 }
 
 #[test]
@@ -311,7 +318,11 @@ fn a_claude_start_gets_a_session_id_unless_it_resumes() {
     assert_eq!(extra, [format!("--session-id={id}")]);
     let (id2, _) = session_args(AdapterKind::Claude, &[]).unwrap();
     assert_ne!(id, id2, "a fresh id per start");
-    for kind in [AdapterKind::Codex, AdapterKind::Gemini, AdapterKind::Generic] {
+    for kind in [
+        AdapterKind::Codex,
+        AdapterKind::Gemini,
+        AdapterKind::Generic,
+    ] {
         assert_eq!(session_args(kind, &[]), None);
     }
     for resumes in [
@@ -385,7 +396,10 @@ fn codex_lines() {
             "response_item",
             json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "rules"}]}),
         ),
-        ("event_msg", json!({"type": "agent_message", "message": "Done."})),
+        (
+            "event_msg",
+            json!({"type": "agent_message", "message": "Done."}),
+        ),
     ] {
         let l = p(codex_line(kind, payload));
         assert_eq!((l.user, l.assistant), (None, None));
@@ -412,7 +426,10 @@ fn long_texts_are_cut_into_blocks() {
     assert_eq!(c.concat(), "가나다라");
     // A piece of spaces only in the middle is not a piece.
     let c = chunks(&format!("ab\n{}\ncd", " ".repeat(10)), 6);
-    assert!(c.iter().all(|p| !p.trim().is_empty() && p.len() <= 6), "{c:?}");
+    assert!(
+        c.iter().all(|p| !p.trim().is_empty() && p.len() <= 6),
+        "{c:?}"
+    );
     assert_eq!(c.first().map(String::as_str), Some("ab"));
     assert!(c.last().unwrap().ends_with("cd"));
     assert_eq!(chunks("", 6), [""]);
@@ -658,7 +675,10 @@ fn only_the_rooms_own_log_is_tied() {
     // Older than the process (a folder of its own: the slack would let it pass below).
     let old_dir = t.path().join("old");
     std::fs::create_dir_all(&old_dir).unwrap();
-    write_lines(&old_dir.join("old.jsonl"), &[claude_user(C, "hello"), reply("old")]);
+    write_lines(
+        &old_dir.join("old.jsonl"),
+        &[claude_user(C, "hello"), reply("old")],
+    );
     let start = SystemTime::now() + CREATED_SLACK + Duration::from_secs(1);
     let mut old = text_source(&old_dir, C, start);
     old.wrote("hello", Instant::now());
@@ -702,7 +722,10 @@ fn only_the_rooms_own_log_is_tied() {
     assert!(taken(&dir.join("ours.jsonl")));
     let mut third = text_source(&dir, C, SystemTime::now() - Duration::from_secs(5));
     third.wrote("hello", Instant::now());
-    write_lines(&dir.join("ours.jsonl"), &[claude_user(C, "hello"), reply("again")]);
+    write_lines(
+        &dir.join("ours.jsonl"),
+        &[claude_user(C, "hello"), reply("again")],
+    );
     for _ in 0..5 {
         assert!(third.poll_now(Instant::now()).is_empty());
     }
@@ -755,7 +778,11 @@ fn two_claude_lanes_of_one_folder_each_tie_their_own_session() {
     // Once tied, nothing else: more in B's file is B's only.
     write_lines(
         &session_file(&dir, sb),
-        &[claude_assistant(CWD, false, json!([{"type": "text", "text": "B2"}]))],
+        &[claude_assistant(
+            CWD,
+            false,
+            json!([{"type": "text", "text": "B2"}]),
+        )],
     );
     assert_eq!(texts(&poll_some(&mut b)), ["B2"]);
     assert!(a.poll_now(Instant::now()).is_empty());
@@ -794,7 +821,14 @@ fn two_codex_lanes_with_the_same_text_never_take_each_others_rollout() {
     a.wrote("hello all", Instant::now());
     b.wrote("hello all", Instant::now());
     let fb = dir.join("rollout-2026-12-11T10-10-23-b.jsonl");
-    write_lines(&fb, &[codex_meta(C), codex_user("hello all"), codex_reply("from B")]);
+    write_lines(
+        &fb,
+        &[
+            codex_meta(C),
+            codex_user("hello all"),
+            codex_reply("from B"),
+        ],
+    );
     for _ in 0..3 {
         assert!(a.poll_now(Instant::now()).is_empty());
         assert!(b.poll_now(Instant::now()).is_empty());
@@ -879,7 +913,6 @@ fn a_rollout_older_than_the_first_write_is_not_tied() {
     assert!(!a.bound());
 }
 
-
 /// A Codex rollout in its date folder: tied by the session's folder and the user's message,
 /// then the assistant's `output_text` only.
 #[test]
@@ -917,10 +950,7 @@ fn a_codex_rollout_gives_only_the_assistant_text() {
                 "event_msg",
                 json!({"type": "user_message", "message": "fix the bug"}),
             ),
-            codex_line(
-                "response_item",
-                json!({"type": "reasoning", "summary": []}),
-            ),
+            codex_line("response_item", json!({"type": "reasoning", "summary": []})),
             codex_line(
                 "response_item",
                 json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Fixed it."}]}),
@@ -951,7 +981,10 @@ fn claude_shows_errors_command_output_and_notices() {
         "message": {"model": "<synthetic>", "role": "assistant", "type": "message",
                     "content": [{"type": "text", "text": "You've hit your limit · resets 1am"}]},
     }));
-    assert_eq!(limit.assistant.as_deref(), Some("You've hit your limit · resets 1am"));
+    assert_eq!(
+        limit.assistant.as_deref(),
+        Some("You've hit your limit · resets 1am")
+    );
     // `!ls`: its output comes back as a user record; shown as a code block, never a user text.
     let bash = p(json!({
         "type": "user", "isSidechain": false, "cwd": CWD,
@@ -964,8 +997,10 @@ fn claude_shows_errors_command_output_and_notices() {
     );
     // A slash command's output (a `system` record), and the command's own echo (not posted).
     let cmd = |content: &str| {
-        p(json!({"type": "system", "subtype": "local_command", "content": content,
-                 "level": "info", "isSidechain": false, "cwd": CWD}))
+        p(
+            json!({"type": "system", "subtype": "local_command", "content": content,
+                 "level": "info", "isSidechain": false, "cwd": CWD}),
+        )
     };
     assert_eq!(
         cmd("<local-command-stdout>Remote Control disconnected.</local-command-stdout>")
@@ -973,26 +1008,42 @@ fn claude_shows_errors_command_output_and_notices() {
             .as_deref(),
         Some("```\nRemote Control disconnected.\n```")
     );
-    assert_eq!(cmd("<local-command-stdout></local-command-stdout>").shown, None);
+    assert_eq!(
+        cmd("<local-command-stdout></local-command-stdout>").shown,
+        None
+    );
     assert_eq!(
         cmd("<command-name>/cost</command-name>\n<command-message>cost</command-message>").shown,
         None
     );
     // Notices.
     let notice = |subtype: &str, level: &str| {
-        p(json!({"type": "system", "subtype": subtype, "content": "Compacted while idle",
-                 "level": level, "isSidechain": false, "cwd": CWD}))
+        p(
+            json!({"type": "system", "subtype": subtype, "content": "Compacted while idle",
+                 "level": level, "isSidechain": false, "cwd": CWD}),
+        )
         .shown
     };
-    assert_eq!(notice("informational", "notice").as_deref(), Some("Compacted while idle"));
-    assert_eq!(notice("api_error", "error").as_deref(), Some("Compacted while idle"));
-    assert_eq!(notice("something_new", "warning").as_deref(), Some("Compacted while idle"));
+    assert_eq!(
+        notice("informational", "notice").as_deref(),
+        Some("Compacted while idle")
+    );
+    assert_eq!(
+        notice("api_error", "error").as_deref(),
+        Some("Compacted while idle")
+    );
+    assert_eq!(
+        notice("something_new", "warning").as_deref(),
+        Some("Compacted while idle")
+    );
     for quiet in ["turn_duration", "compact_boundary", "bridge_status"] {
         assert_eq!(notice(quiet, "info"), None, "{quiet}");
     }
     // A sub-agent's: nothing.
-    let side = p(json!({"type": "system", "subtype": "informational", "content": "x",
-                        "level": "notice", "isSidechain": true, "cwd": CWD}));
+    let side = p(
+        json!({"type": "system", "subtype": "informational", "content": "x",
+                        "level": "notice", "isSidechain": true, "cwd": CWD}),
+    );
     assert_eq!(side.shown, None);
 }
 
@@ -1003,9 +1054,12 @@ fn codex_shows_errors_and_the_owners_command_output() {
     let f = Codex::new(Path::new("/c"));
     let p = |kind: &str, payload: serde_json::Value| f.parse(codex_line(kind, payload).as_bytes());
     assert_eq!(
-        p("event_msg", json!({"type": "error", "message": "stream disconnected"}))
-            .shown
-            .as_deref(),
+        p(
+            "event_msg",
+            json!({"type": "error", "message": "stream disconnected"})
+        )
+        .shown
+        .as_deref(),
         Some("stream disconnected")
     );
     assert_eq!(
@@ -1037,11 +1091,17 @@ fn a_tied_log_posts_what_the_cli_shows_in_order() {
         &session_file(&dir, SESSION),
         &[
             claude_user(CWD, "<bash-input>ls</bash-input>"),
-            claude_user(CWD, "<bash-stdout>a.txt</bash-stdout><bash-stderr></bash-stderr>"),
+            claude_user(
+                CWD,
+                "<bash-stdout>a.txt</bash-stdout><bash-stderr></bash-stderr>",
+            ),
             claude_assistant(CWD, false, json!([{"type": "text", "text": "Two files."}])),
         ],
     );
-    assert_eq!(texts(&poll_some(&mut src)), ["```\na.txt\n```", "Two files."]);
+    assert_eq!(
+        texts(&poll_some(&mut src)),
+        ["```\na.txt\n```", "Two files."]
+    );
 }
 
 // --------------------------------------------------------------------------- the screen gate
@@ -1062,7 +1122,10 @@ fn the_screen_is_held_while_a_write_waits_and_dropped_while_the_log_has_it() {
     assert_eq!(src.screen(now + BIND_WAIT), ScreenGate::Pass);
     write_lines(
         &session_file(&dir, SESSION),
-        &[claude_user(CWD, "hello"), claude_assistant(CWD, false, json!([{"type": "text", "text": "hi"}]))],
+        &[
+            claude_user(CWD, "hello"),
+            claude_assistant(CWD, false, json!([{"type": "text", "text": "hi"}])),
+        ],
     );
     assert_eq!(texts(&poll_some(&mut src)), ["hi"]);
     assert_eq!(src.screen(Instant::now()), ScreenGate::Drop);
@@ -1095,7 +1158,10 @@ fn after_clear_the_new_session_file_is_followed() {
     let old = session_file(&dir, SESSION);
     write_lines(
         &old,
-        &[claude_user(CWD, "first"), claude_assistant(CWD, false, json!([{"type": "text", "text": "one"}]))],
+        &[
+            claude_user(CWD, "first"),
+            claude_assistant(CWD, false, json!([{"type": "text", "text": "one"}])),
+        ],
     );
     assert_eq!(texts(&poll_some(&mut src)), ["one"]);
     // `/clear`, then a question; both handed over a while ago (as far as the source knows).
@@ -1115,8 +1181,22 @@ fn after_clear_the_new_session_file_is_followed() {
     assert_eq!(src.screen(Instant::now()), ScreenGate::Drop);
     assert!(taken(&new) && taken(&old));
     // The old file is no longer read.
-    write_lines(&old, &[claude_assistant(CWD, false, json!([{"type": "text", "text": "stale"}]))]);
-    write_lines(&new, &[claude_assistant(CWD, false, json!([{"type": "text", "text": "three"}]))]);
+    write_lines(
+        &old,
+        &[claude_assistant(
+            CWD,
+            false,
+            json!([{"type": "text", "text": "stale"}]),
+        )],
+    );
+    write_lines(
+        &new,
+        &[claude_assistant(
+            CWD,
+            false,
+            json!([{"type": "text", "text": "three"}]),
+        )],
+    );
     assert_eq!(texts(&poll_some(&mut src)), ["three"]);
 }
 
@@ -1133,10 +1213,16 @@ fn two_new_files_at_once_fall_back_to_the_screen() {
     src.poll_now(Instant::now());
     assert!(src.bound());
     src.wrote_at("again", a_while_ago(), SystemTime::now());
-    for id in ["00000000-0000-4000-8000-0000000000d1", "00000000-0000-4000-8000-0000000000d2"] {
+    for id in [
+        "00000000-0000-4000-8000-0000000000d1",
+        "00000000-0000-4000-8000-0000000000d2",
+    ] {
         write_lines(
             &session_file(&dir, id),
-            &[claude_user(CWD, "again"), claude_assistant(CWD, false, json!([{"type": "text", "text": id}]))],
+            &[
+                claude_user(CWD, "again"),
+                claude_assistant(CWD, false, json!([{"type": "text", "text": id}])),
+            ],
         );
     }
     for _ in 0..3 {
@@ -1162,7 +1248,10 @@ fn a_new_file_with_a_text_two_lanes_wrote_is_neithers() {
     let mut b = claude_source(&dir, SystemTime::now(), sb);
     for (src, s) in [(&mut a, sa), (&mut b, sb)] {
         src.wrote("begin the work", Instant::now());
-        write_lines(&session_file(&dir, s), &[claude_user(CWD, "begin the work")]);
+        write_lines(
+            &session_file(&dir, s),
+            &[claude_user(CWD, "begin the work")],
+        );
         src.poll_now(Instant::now());
         assert!(src.bound());
     }
@@ -1171,7 +1260,10 @@ fn a_new_file_with_a_text_two_lanes_wrote_is_neithers() {
     b.wrote_at("both of you", at, SystemTime::now());
     write_lines(
         &session_file(&dir, "00000000-0000-4000-8000-0000000000e3"),
-        &[claude_user(CWD, "both of you"), claude_assistant(CWD, false, json!([{"type": "text", "text": "B's"}]))],
+        &[
+            claude_user(CWD, "both of you"),
+            claude_assistant(CWD, false, json!([{"type": "text", "text": "B's"}])),
+        ],
     );
     for _ in 0..3 {
         assert!(a.poll_now(Instant::now()).is_empty());
@@ -1337,7 +1429,10 @@ fn a_resumed_log_is_never_taken_from_another_room() {
     let b = ReplySource::new(&plan("room-l5-b"), now, Instant::now()).unwrap();
     assert!(!b.resumed() && !b.bound(), "another room's file");
     let again = ReplySource::new(&plan("room-l5-a"), now, Instant::now()).unwrap();
-    assert!(again.resumed() && again.bound(), "the same room's next start");
+    assert!(
+        again.resumed() && again.bound(),
+        "the same room's next start"
+    );
 }
 
 /// The owner's PC, 2026-12-11 (a group lane of Claude Code, relay order on, auto-started when
@@ -1505,4 +1600,558 @@ fn a_tied_log_counts_its_turn_ends() {
     assert_eq!(texts(&poll_some(&mut src)), ["Looking.", "Done."]);
     assert_eq!(src.take_turn_ends(), 1);
     assert_eq!(src.take_turn_ends(), 0);
+}
+
+// ------------------------------------------------------------- tool calls (2026-12-14)
+
+use super::tools::{Note, ToolLog, ToolState};
+
+/// A Claude Code record with a message id and a stop reason of its own.
+fn claude_msg(kind: &str, id: &str, stop: Option<&str>, content: serde_json::Value) -> String {
+    let mut m = json!({"role": kind, "content": content});
+    if kind == "assistant" {
+        m["id"] = json!(id);
+        m["stop_reason"] = json!(stop);
+    }
+    claude_rec(kind, CWD, false, m)
+}
+
+/// Claude Code: `tool_use` blocks start calls (name and a summary of the input only), the
+/// user line's `tool_result` blocks end them (failed with `is_error`), never their content.
+#[test]
+fn claude_tool_calls_are_names_and_summaries() {
+    let f = Claude::new(Path::new("/c"), CWD, SESSION).unwrap();
+    let p = |s: &str| f.parse(s.as_bytes());
+    let a = p(&claude_msg(
+        "assistant",
+        "msg_1",
+        Some("tool_use"),
+        json!([
+            {"type": "text", "text": "Checking."},
+            {"type": "tool_use", "id": "tu1", "name": "Bash",
+             "input": {"command": "curl -H 'Authorization: Bearer abc' x", "description": "Fetch the page"}},
+            {"type": "tool_use", "id": "tu2", "name": "Bash", "input": {"command": "export API_TOKEN=s3cr3t && make\nsecond line"}},
+            {"type": "tool_use", "id": "tu3", "name": "Edit",
+             "input": {"file_path": "E:\\AI_CHAT\\chat-abc123\\src\\main.rs", "old_string": "FILE BODY", "new_string": "NEW BODY"}},
+            {"type": "tool_use", "id": "tu4", "name": "mcp__plugin_aseprite_aseprite__draw",
+             "input": {"layer": "legs", "ops": ["SECRET ARG"]}},
+            {"type": "tool_use", "id": "tu5", "name": "WebFetch", "input": {"url": "https://user:pw@example.com/a?q=1"}},
+            {"type": "tool_use", "id": "tu6", "name": "TodoWrite", "input": {"todos": ["x"]}},
+        ]),
+    ));
+    assert_eq!(a.assistant.as_deref(), Some("Checking."));
+    let start = |key: &str, tool: &str, summary: Option<&str>| Note::Start {
+        key: key.to_owned(),
+        tool: tool.to_owned(),
+        summary: summary.map(str::to_owned),
+        batch: Some("msg_1".to_owned()),
+    };
+    assert_eq!(
+        a.tools,
+        [
+            start("tu1", "Bash", Some("Fetch the page")),
+            start("tu2", "Bash", Some("export API_TOKEN=*** && make")),
+            start("tu3", "Edit", Some("main.rs")),
+            start("tu4", "aseprite", Some("draw")),
+            start("tu5", "WebFetch", Some("example.com")),
+            start("tu6", "TodoWrite", None),
+        ]
+    );
+    assert!(a.at_ms.is_none_or(|t| t > 0));
+    let all = format!("{:?}", a.tools);
+    for never in [
+        "FILE BODY",
+        "NEW BODY",
+        "SECRET ARG",
+        "legs",
+        "pw@",
+        "s3cr3t",
+        "AI_CHAT",
+    ] {
+        assert!(!all.contains(never), "{never}: {all}");
+    }
+    let r = p(&claude_msg(
+        "user",
+        "",
+        None,
+        json!([
+            {"type": "tool_result", "tool_use_id": "tu1", "content": "OUTPUT TEXT"},
+            {"type": "tool_result", "tool_use_id": "tu2", "content": "boom", "is_error": true},
+        ]),
+    ));
+    assert_eq!(r.user, None);
+    assert_eq!(
+        r.tools,
+        [
+            Note::End {
+                key: "tu1".into(),
+                ok: true,
+                cell: None
+            },
+            Note::End {
+                key: "tu2".into(),
+                ok: false,
+                cell: None
+            },
+        ]
+    );
+    assert!(!format!("{:?}", r.tools).contains("OUTPUT TEXT"));
+    // A sub-agent's calls are not the lane's.
+    let side = claude_rec(
+        "assistant",
+        CWD,
+        true,
+        json!({"role": "assistant", "id": "m", "content": [{"type": "tool_use", "id": "s", "name": "Bash", "input": {"command": "ls"}}]}),
+    );
+    assert!(p(&side).tools.is_empty());
+    // The owner's interrupt ends the turn as interrupted.
+    let i = p(&claude_user(CWD, "[Request interrupted by user]"));
+    assert!(i.turn_end && i.interrupted);
+}
+
+/// Codex: code-mode `exec` (the tools its script calls, never the script), a cell that goes on
+/// and the `wait` that ends it, plain function calls, and items logged once over.
+#[test]
+fn codex_tool_calls_are_names_and_summaries() {
+    let f = Codex::new(Path::new("/c"));
+    let p = |kind: &str, payload: serde_json::Value| f.parse(codex_line(kind, payload).as_bytes());
+    let exec = p(
+        "response_item",
+        json!({"type": "custom_tool_call", "status": "completed", "call_id": "c1", "name": "exec",
+               "input": "const r = await tools.exec_command({cmd:\"cat SECRET.txt\"});\nawait tools.mcp__aseprite__draw({layer:\"legs\"});"}),
+    );
+    assert_eq!(
+        exec.tools,
+        [Note::Start {
+            key: "c1".into(),
+            tool: "exec".into(),
+            summary: Some("exec_command, aseprite.draw".into()),
+            batch: None,
+        }]
+    );
+    let yielded = p(
+        "response_item",
+        json!({"type": "custom_tool_call_output", "call_id": "c1",
+               "output": [{"type": "input_text", "text": "Script running with cell ID 7\nWall time 10s"}]}),
+    );
+    assert_eq!(
+        yielded.tools,
+        [Note::End {
+            key: "c1".into(),
+            ok: true,
+            cell: Some("7".into())
+        }]
+    );
+    let wait = p(
+        "response_item",
+        json!({"type": "function_call", "name": "wait", "arguments": "{\"cell_id\":\"7\"}", "call_id": "w1"}),
+    );
+    assert_eq!(
+        wait.tools,
+        [Note::Wait {
+            key: "w1".into(),
+            cell: "7".into()
+        }]
+    );
+    let done = p(
+        "response_item",
+        json!({"type": "function_call_output", "call_id": "w1", "output": "Script completed\nWall time 3s"}),
+    );
+    assert_eq!(
+        done.tools,
+        [Note::End {
+            key: "w1".into(),
+            ok: true,
+            cell: None
+        }]
+    );
+    let shell = p(
+        "response_item",
+        json!({"type": "function_call", "name": "shell", "call_id": "c2",
+               "arguments": "{\"command\":[\"bash\",\"-lc\",\"cargo build --release\"]}"}),
+    );
+    assert_eq!(
+        shell.tools,
+        [Note::Start {
+            key: "c2".into(),
+            tool: "shell".into(),
+            summary: Some("cargo build --release".into()),
+            batch: None,
+        }]
+    );
+    let failed = p(
+        "response_item",
+        json!({"type": "function_call_output", "call_id": "c2", "output": "Exit code: 101\nerror"}),
+    );
+    assert_eq!(
+        failed.tools,
+        [Note::End {
+            key: "c2".into(),
+            ok: false,
+            cell: None
+        }]
+    );
+    let cmd = p(
+        "event_msg",
+        json!({"type": "item_completed", "turn_id": "t", "started_at_ms": 1000u64, "completed_at_ms": 1500u64,
+               "item": {"type": "CommandExecution", "id": "i", "command": ["powershell.exe", "-Command", "Get-Content -Raw a.md"],
+                        "status": "completed", "aggregated_output": "FILE BODY", "exit_code": 0,
+                        "duration": {"secs": 0, "nanos": 400_000_000u64}}}),
+    );
+    assert_eq!(
+        cmd.tools,
+        [Note::Done {
+            tool: "shell".into(),
+            summary: Some("Get-Content -Raw a.md".into()),
+            ok: true,
+            started_ms: Some(1000),
+            ms: Some(400),
+        }]
+    );
+    let mcp = p(
+        "event_msg",
+        json!({"type": "item_completed", "item": {"type": "McpToolCall", "id": "i", "server": "aseprite", "tool": "draw",
+               "arguments": {"layer": "SECRET ARG"}, "status": "completed",
+               "result": {"content": [{"type": "text", "text": "RESULT"}], "isError": true}}}),
+    );
+    assert_eq!(
+        mcp.tools,
+        [Note::Done {
+            tool: "aseprite".into(),
+            summary: Some("draw".into()),
+            ok: false,
+            started_ms: None,
+            ms: None,
+        }]
+    );
+    let all = format!("{:?}{:?}{:?}", exec.tools, cmd.tools, mcp.tools);
+    for never in ["SECRET", "legs", "FILE BODY", "RESULT"] {
+        assert!(!all.contains(never), "{never}: {all}");
+    }
+    // Not calls.
+    for item in ["AgentMessage", "Reasoning", "UserMessage"] {
+        let l = p(
+            "event_msg",
+            json!({"type": "item_completed", "item": {"type": item, "id": "i"}}),
+        );
+        assert!(l.tools.is_empty(), "{item}");
+    }
+    assert!(p("event_msg", json!({"type": "turn_aborted"})).interrupted);
+    assert!(!p("event_msg", json!({"type": "task_complete"})).interrupted);
+}
+
+fn start_note(key: &str, batch: Option<&str>) -> Note {
+    Note::Start {
+        key: key.to_owned(),
+        tool: "Bash".to_owned(),
+        summary: Some(format!("run {key}")),
+        batch: batch.map(str::to_owned),
+    }
+}
+
+/// The list: bounded (the oldest go, counted), the next turn starts it again, the turn end and
+/// the next assistant message close what is open, a code-mode cell ends with its `wait`, and a
+/// masked note keeps no summary.
+#[test]
+fn the_tool_list_is_bounded_and_per_turn() {
+    let mut log = ToolLog::default();
+    assert_eq!(log.take(), None);
+    log.user_text();
+    for i in 0..(tools::MAX_ITEMS + 5) {
+        log.note(start_note(&format!("k{i}"), None), 1000, false);
+    }
+    let (items, earlier) = log.take().unwrap();
+    assert_eq!((items.len(), earlier), (tools::MAX_ITEMS, 5));
+    assert_eq!(items[0].summary.as_deref(), Some("run k5"));
+    assert_eq!(log.take(), None, "once per change");
+    log.note(
+        Note::End {
+            key: "k34".into(),
+            ok: false,
+            cell: None,
+        },
+        1600,
+        false,
+    );
+    let (items, _) = log.take().unwrap();
+    let last = items.last().unwrap();
+    assert_eq!((last.state, last.ms), (ToolState::Failed, Some(600)));
+    log.turn_end(false, 2000);
+    let (items, _) = log.take().unwrap();
+    assert!(items.iter().all(|i| i.state != ToolState::Running));
+    assert_eq!(items[0].ms, Some(1000));
+    // A user text after the turn end: a new list; one while a turn is open: the same list.
+    log.user_text();
+    assert_eq!(log.take(), Some((Vec::new(), 0)));
+    log.note(start_note("a", Some("m1")), 3000, false);
+    log.user_text();
+    // The next assistant message: the earlier one's calls are over.
+    log.note(start_note("b", Some("m2")), 3500, true);
+    let (items, _) = log.take().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!((items[0].state, items[0].ms), (ToolState::Done, Some(500)));
+    assert_eq!(items[1].state, ToolState::Running);
+    assert_eq!(items[1].summary, None, "masked");
+    assert_eq!(items[1].id, format!("t{}", tools::MAX_ITEMS + 7));
+    // A cell: the call stays running until the `wait` for its cell ends.
+    log.note(start_note("x", None), 4000, false);
+    log.note(
+        Note::End {
+            key: "x".into(),
+            ok: true,
+            cell: Some("7".into()),
+        },
+        4100,
+        false,
+    );
+    log.note(
+        Note::Wait {
+            key: "w".into(),
+            cell: "7".into(),
+        },
+        4200,
+        false,
+    );
+    log.note(
+        Note::End {
+            key: "w".into(),
+            ok: true,
+            cell: Some("7".into()),
+        },
+        4300,
+        false,
+    );
+    let x = |log: &mut ToolLog| {
+        log.take().and_then(|(i, _)| {
+            i.into_iter()
+                .find(|i| i.summary.as_deref() == Some("run x"))
+        })
+    };
+    assert_eq!(x(&mut log).unwrap().state, ToolState::Running);
+    log.note(
+        Note::Wait {
+            key: "w2".into(),
+            cell: "7".into(),
+        },
+        4400,
+        false,
+    );
+    log.note(
+        Note::End {
+            key: "w2".into(),
+            ok: true,
+            cell: None,
+        },
+        5000,
+        false,
+    );
+    let done = x(&mut log).unwrap();
+    assert_eq!((done.state, done.ms), (ToolState::Done, Some(1000)));
+    // An interrupted turn: what is open failed.
+    log.note(start_note("y", None), 6000, false);
+    log.turn_end(true, 6500);
+    let (items, _) = log.take().unwrap();
+    assert_eq!(items.last().unwrap().state, ToolState::Failed);
+    // A call logged once over.
+    log.user_text();
+    log.note(
+        Note::Done {
+            tool: "shell".into(),
+            summary: None,
+            ok: true,
+            started_ms: None,
+            ms: Some(250),
+        },
+        9000,
+        false,
+    );
+    let (items, _) = log.take().unwrap();
+    assert_eq!((items[0].started_ms, items[0].ms), (8750, Some(250)));
+}
+
+/// Summaries: one line, no controls or invisible characters, secrets replaced, capped.
+#[test]
+fn summaries_are_one_short_clean_line() {
+    use super::tools::{clean, file_name, host, mcp_name, redact_words, tool_name};
+    assert_eq!(clean("  ls -la \n rm -rf /").as_deref(), Some("ls -la"));
+    assert_eq!(clean("a\u{202E}b\u{1b}c").as_deref(), Some("abc"));
+    assert_eq!(clean(" \n\t "), None);
+    let long = "x".repeat(500);
+    let c = clean(&format!("echo {long}")).unwrap();
+    assert_eq!(c.chars().count(), tools::MAX_SUMMARY_CHARS);
+    assert!(c.ends_with('…'));
+    for (input, want) in [
+        (
+            "curl -H Authorization: Bearer abc.def x",
+            "curl -H Authorization: Bearer *** x",
+        ),
+        ("tool --password hunter2 --x", "tool --password *** --x"),
+        ("PASSWORD=hunter2 npm i", "PASSWORD=*** npm i"),
+        (
+            "git clone https://me:tok@github.com/a/b",
+            "git clone https://***@github.com",
+        ),
+        ("use sk-proj-abcdefghijklmnop now", "use *** now"),
+        ("k 0123456789abcdef0123456789abcdef01", "k ***"),
+        ("mkdir -p src/x", "mkdir -p src/x"),
+        ("cargo test --release", "cargo test --release"),
+        (
+            "Authorization: Basic dXNlcg== x",
+            "Authorization: Basic *** x",
+        ),
+        (
+            "curl -H \"Authorization: token abc123\" x",
+            "curl -H \"Authorization: token *** x",
+        ),
+        (
+            "Authorization:Bearer abc.def x",
+            "Authorization:Bearer *** x",
+        ),
+        ("curl -u me:hunter2 x", "curl -u *** x"),
+        ("curl -ume:hunter2 x", "curl -u*** x"),
+        ("curl --user me:hunter2 x", "curl --user *** x"),
+        ("curl --user=me:hunter2 x", "curl --user=*** x"),
+        ("git push -u origin", "git push -u origin"),
+        ("curl -H x-api-key: v123 x", "curl -H x-api-key: *** x"),
+        (
+            "curl -H 'X-Auth-Token:v123' x",
+            "curl -H X-Auth-Token:*** x",
+        ),
+        ("-H \"Cookie: a=1; b=2\" x", "-H \"Cookie: *** x"),
+        ("$env:API_KEY = \"v123\"; go", "$env:API_KEY = *** go"),
+        ("$env:API_KEY= \"a b\" go", "$env:API_KEY= *** go"),
+        ("$env:API_KEY =\"v123\" go", "$env:API_KEY =*** go"),
+        ("PASSWORD=\"a b\" go", "PASSWORD=*** go"),
+        (
+            "curl https://h/p?a=1&token=abc",
+            "curl https://h/p?a=1&token=***",
+        ),
+        (
+            "curl https://h/p?a=1&sig=2&api_key=abc&b=3",
+            "curl https://h/p?a=1&sig=2&api_key=***&b=3",
+        ),
+        ("-d a=1&password=abc", "-d a=1&password=***"),
+        ("-d '{\"password\":\"x y\"}'", "-d '{\"password\":\"***\"}'"),
+        (
+            "{\"user\":\"a\", \"token\": 123}",
+            "{\"user\":\"a\", \"token\": ***}",
+        ),
+        (
+            r#"-d "{\"password\":\"x\"}""#,
+            r#"-d "{\"password\":\"***\"}""#,
+        ),
+    ] {
+        assert_eq!(redact_words(input), want, "{input}");
+    }
+    assert_eq!(file_name(r"E:\a\b\main.rs").as_deref(), Some("main.rs"));
+    assert_eq!(file_name("/home/me/notes.md").as_deref(), Some("notes.md"));
+    assert_eq!(
+        host("https://u:p@example.com:8080/x?y").as_deref(),
+        Some("example.com:8080")
+    );
+    assert_eq!(
+        mcp_name("mcp__plugin_aseprite_aseprite__draw"),
+        Some(("aseprite".into(), "draw".into()))
+    );
+    assert_eq!(
+        mcp_name("mcp__agettalk__say_to"),
+        Some(("agettalk".into(), "say_to".into()))
+    );
+    assert_eq!(mcp_name("Bash"), None);
+    assert_eq!(tool_name("Bash\u{1b}[31m;rm"), "Bash31mrm");
+    assert_eq!(tool_name("한글"), "tool");
+    assert!(tool_name(&"a".repeat(99)).len() == tools::MAX_TOOL_CHARS);
+}
+
+/// A tied Claude Code log end to end: the list follows the turn, a result line over the line
+/// bound is skipped without stalling the replies (the turn end closes its call), and after a
+/// secret no summary is kept.
+#[test]
+fn a_tied_log_lists_its_turns_tool_calls() {
+    let root = TestRoot::new();
+    let dir = root.path().join("projects").join(slug(CWD).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut src = claude_source(&dir, SystemTime::now(), SESSION);
+    src.wrote("run the tests", Instant::now());
+    let log = session_file(&dir, SESSION);
+    let huge = "R".repeat(MAX_LINE_BYTES + 10);
+    write_lines(
+        &log,
+        &[
+            claude_user(CWD, "run the tests"),
+            claude_msg(
+                "assistant",
+                "msg_1",
+                Some("tool_use"),
+                json!([{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "cargo test"}}]),
+            ),
+            claude_msg(
+                "user",
+                "",
+                None,
+                json!([{"type": "tool_result", "tool_use_id": "tu1", "content": "SECRET OUTPUT"}]),
+            ),
+            claude_msg(
+                "assistant",
+                "msg_2",
+                Some("tool_use"),
+                json!([{"type": "tool_use", "id": "tu2", "name": "Read", "input": {"file_path": "/x/src/lib.rs"}}]),
+            ),
+            claude_msg(
+                "user",
+                "",
+                None,
+                json!([{"type": "tool_result", "tool_use_id": "tu2", "content": huge}]),
+            ),
+            claude_msg(
+                "assistant",
+                "msg_3",
+                Some("end_turn"),
+                json!([{"type": "text", "text": "All green."}]),
+            ),
+        ],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["All green."]);
+    let (items, earlier) = src.take_tools().expect("a list");
+    assert_eq!(earlier, 0);
+    let got: Vec<(&str, Option<&str>, ToolState)> = items
+        .iter()
+        .map(|i| (i.tool.as_str(), i.summary.as_deref(), i.state))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Bash", Some("cargo test"), ToolState::Done),
+            ("Read", Some("lib.rs"), ToolState::Done),
+        ]
+    );
+    assert!(!format!("{items:?}").contains("SECRET OUTPUT"));
+    assert_eq!(src.take_tools(), None);
+    // A secret: its turn's calls have no summary.
+    src.wrote_secret(Instant::now());
+    write_lines(
+        &log,
+        &[
+            claude_user(CWD, "the password is hunter2"),
+            claude_msg(
+                "assistant",
+                "msg_4",
+                Some("tool_use"),
+                json!([{"type": "tool_use", "id": "tu3", "name": "Bash", "input": {"command": "login hunter2"}}]),
+            ),
+        ],
+    );
+    for _ in 0..40 {
+        src.poll_now(Instant::now());
+        if let Some((items, _)) = src.take_tools() {
+            assert_eq!(items.len(), 1, "a new turn: a new list");
+            assert_eq!(
+                (items[0].tool.as_str(), items[0].summary.as_deref()),
+                ("Bash", None)
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no list after the secret");
 }

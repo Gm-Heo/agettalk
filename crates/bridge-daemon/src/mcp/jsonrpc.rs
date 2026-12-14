@@ -276,11 +276,15 @@ async fn dispatch(
     match method {
         "initialize" => {
             let p: InitializeParams = params(p)?;
-            Ok(json!({
+            let mut result = json!({
                 "protocolVersion": negotiate(&p.protocol_version),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")},
-            }))
+            });
+            if let Some(text) = tools::instructions(state, caller) {
+                result["instructions"] = json!(text);
+            }
+            Ok(result)
         }
         "ping" => {
             let _: MetaOnly = params(p)?;

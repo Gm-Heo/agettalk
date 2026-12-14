@@ -26,12 +26,17 @@
 //!   `warning`/`error`, by their `content` string. Other `system` subtypes (`turn_duration`,
 //!   `compact_boundary`, `bridge_status`, ...) and other record types (`attachment`,
 //!   `api-request-blob`, `file-history-snapshot`, ...) are ignored.
+//! * Tool calls ([`Line::tools`], `super::tools`; 2026-12-14 logs): an assistant line's
+//!   `tool_use` blocks `{id, name, input}` start calls (one assistant message's calls share its
+//!   `message.id`), a user line's `tool_result` blocks `{tool_use_id, is_error?}` end them. Only
+//!   the name and a summary of `input` are kept; a result's content never.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde_json::Value;
 
+use super::tools::{self, Note};
 use super::{Line, LogFormat};
 
 /// Slugs the CLI keeps whole (it shortens longer ones with a hash).
@@ -199,12 +204,15 @@ impl LogFormat for Claude {
                         .user
                         .as_deref()
                         .is_some_and(|u| u.trim_start().starts_with(INTERRUPTED));
+                    out.interrupted = out.turn_end;
+                    out.tools = results(content);
                 }
             },
             (Some("assistant"), Some("assistant")) => {
                 // A string content is not what the CLI writes for a reply; only text blocks.
                 if content.is_array() {
                     out.assistant = texts(content);
+                    out.tools = calls(content, msg.get("id").and_then(Value::as_str));
                 }
                 out.turn_end = msg
                     .get("stop_reason")
@@ -213,6 +221,77 @@ impl LogFormat for Claude {
             }
             _ => {}
         }
+        if !out.tools.is_empty() || out.turn_end {
+            out.at_ms = tools::line_ms(&v, tools::now_ms());
+        }
         out
     }
+}
+
+/// The `tool_use` blocks of an assistant line (`{type, id, name, input}`), each a call of
+/// message `batch`.
+fn calls(content: &Value, batch: Option<&str>) -> Vec<Note> {
+    let Some(blocks) = content.as_array() else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .filter_map(|b| {
+            let key = tools::str_of(b, "id")?;
+            let name = tools::str_of(b, "name").unwrap_or("");
+            let (tool, summary) = summary(name, b.get("input").unwrap_or(&Value::Null));
+            Some(Note::Start {
+                key: key.to_owned(),
+                tool,
+                summary,
+                batch: batch.map(str::to_owned),
+            })
+        })
+        .collect()
+}
+
+/// The `tool_result` blocks of a user line (`{type, tool_use_id, is_error?, content}`): only
+/// which call ended and whether it failed (never its content).
+fn results(content: &Value) -> Vec<Note> {
+    let Some(blocks) = content.as_array() else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .filter_map(|b| {
+            Some(Note::End {
+                key: tools::str_of(b, "tool_use_id")?.to_owned(),
+                ok: b.get("is_error").and_then(Value::as_bool) != Some(true),
+                cell: None,
+            })
+        })
+        .collect()
+}
+
+/// A call's tool name and summary: a command's `description` or its first line (`Bash`,
+/// `PowerShell`), a file's name (`Read`, `Write`, `Edit`, ...), a search pattern, a URL's host,
+/// a sub-agent's description; an MCP tool `mcp__s__t` is tool `s`, summary `t` (its arguments
+/// are never used). Other tools: the name only.
+fn summary(name: &str, input: &Value) -> (String, Option<String>) {
+    if let Some((server, tool)) = tools::mcp_name(name) {
+        return (server, Some(tool));
+    }
+    let s = |k: &str| tools::str_of(input, k);
+    let summary = match name {
+        "Bash" | "PowerShell" => s("description")
+            .and_then(tools::clean)
+            .or_else(|| tools::command(input.get("command"))),
+        "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "NotebookRead" => s("file_path")
+            .or_else(|| s("notebook_path"))
+            .and_then(tools::file_name),
+        "Grep" | "Glob" => s("pattern").and_then(tools::clean),
+        "WebFetch" => s("url").and_then(tools::host),
+        "WebSearch" => s("query").and_then(tools::clean),
+        "Agent" | "Task" => s("description").and_then(tools::clean),
+        "Skill" => s("skill").and_then(tools::clean),
+        _ => None,
+    };
+    (tools::tool_name(name), summary)
 }
