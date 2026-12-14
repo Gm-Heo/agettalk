@@ -51,7 +51,7 @@ final class QrScanner: NSObject, AVCaptureMetadataOutputObjectsDelegate {
     case .authorized:
       open()
     case .notDetermined:
-      AVCaptureDevice.requestAccess(for: .video) { granted in
+      AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
         DispatchQueue.main.async { [weak self] in
           guard let self, self.generation == current, self.pending != nil else { return }
           if granted {
