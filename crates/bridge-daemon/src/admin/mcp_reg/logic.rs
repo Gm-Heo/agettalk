@@ -53,7 +53,7 @@ use bridge_rooms::mcp_reg::{
 };
 use bridge_security::rng::sha256;
 use bridge_storage::orchestration::{
-    CliVerifiedVersionRecord, McpRegMode, McpRegistrationRecord, VersionSource,
+    CliVerifiedVersionRecord, McpRegMode, McpRegistrationRecord, PHONE_ATTACH_OFF, VersionSource,
 };
 
 use super::detect;
@@ -233,8 +233,9 @@ fn adapter_of(a: McpAdapter) -> AdapterId {
     }
 }
 
-fn feature_of(f: McpFeature) -> Feature {
-    match f {
+/// `None`: the owner switch "휴대폰 첨부" ([`McpFeature::PhoneAttach`]), not a build feature.
+fn feature_of(f: McpFeature) -> Option<Feature> {
+    Some(match f {
         McpFeature::McpServer => Feature::McpServer,
         McpFeature::McpRead => Feature::McpRead,
         McpFeature::McpPost => Feature::McpPost,
@@ -245,6 +246,61 @@ fn feature_of(f: McpFeature) -> Feature {
         McpFeature::McpApprovalRequest => Feature::McpApprovalRequest,
         McpFeature::StandingApprovals => Feature::StandingApprovals,
         McpFeature::CliRegAutoApply => Feature::CliRegAutoApply,
+        McpFeature::PhoneAttach => return None,
+    })
+}
+
+/// The owner switch "휴대폰 첨부" (design `attachments.md` §12 item 1): on unless
+/// [`PHONE_ATTACH_OFF`] is stored.
+fn phone_attach_on(snap: &McpRegSnapshot) -> bool {
+    snap.features
+        .as_ref()
+        .is_none_or(bridge_storage::orchestration::AiFeatures::phone_attach_on)
+}
+
+/// `mcpFeatureSet` of [`McpFeature::PhoneAttach`]: no confirm word either way (the owner's
+/// default is on); turning it on again is refused during the lock like every loosening.
+async fn phone_attach_set(env: &McpRegEnv, world: &World, s: &McpFeatureSet) -> CommandResult {
+    if s.on && world.locked {
+        return error(ErrorCode::ConfigLocked);
+    }
+    let Ok(snap) = env.store.snapshot().await else {
+        return internal();
+    };
+    let revision = features_revision(&snap);
+    if s.expected_revision.get() != revision {
+        return error(ErrorCode::ItemNotFound);
+    }
+    let mut on: BTreeMap<String, bool> = snap
+        .features
+        .as_ref()
+        .map(|f| {
+            f.owner_toggles
+                .iter()
+                .filter(|(_, v)| **v)
+                .map(|(k, _)| (k.clone(), true))
+                .collect()
+        })
+        .unwrap_or_default();
+    if s.on {
+        on.remove(PHONE_ATTACH_OFF);
+    } else {
+        on.insert(PHONE_ATTACH_OFF.to_owned(), true);
+    }
+    let audit = McpAudit {
+        event: McpAuditEvent::FeatureChanged,
+        detail: format!("feature=phone_attach on={}", u8::from(s.on)),
+    };
+    match env.store.features_set(revision, on, audit).await {
+        Ok(Saved { value, behind }) => saved(
+            behind,
+            ConfigDone::McpFeatureSaved(McpFeatureSaved {
+                feature: s.feature,
+                on: s.on,
+                revision: SafeU64::saturating(value),
+            }),
+        ),
+        Err(e) => store_error(e),
     }
 }
 
@@ -614,7 +670,7 @@ async fn status(env: &McpRegEnv, world: &World) -> CommandResult {
         return internal();
     };
     let t = toggles(&snap);
-    let features: Vec<McpFeatureView> = Feature::ALL
+    let mut features: Vec<McpFeatureView> = Feature::ALL
         .iter()
         .map(|&f| McpFeatureView {
             feature: wire_feature(f),
@@ -623,6 +679,13 @@ async fn status(env: &McpRegEnv, world: &World) -> CommandResult {
             effective: feature_gate(f, &t, env.build).is_none(),
         })
         .collect();
+    let attach = phone_attach_on(&snap);
+    features.push(McpFeatureView {
+        feature: McpFeature::PhoneAttach,
+        built: true,
+        owner_on: attach,
+        effective: attach,
+    });
     let (port, port_saved, settings_revision) = port_of(&snap);
     let list = verified_list(&snap);
     let verified: Vec<McpVerifiedView> = list
@@ -723,7 +786,9 @@ fn refused(reason: McpReason) -> CommandResult {
 }
 
 async fn feature_set(env: &McpRegEnv, world: &World, s: &McpFeatureSet) -> CommandResult {
-    let feature = feature_of(s.feature);
+    let Some(feature) = feature_of(s.feature) else {
+        return phone_attach_set(env, world, s).await;
+    };
     if s.on && !(env.build)(feature) {
         return refused(McpReason::FeatureNotBuilt);
     }

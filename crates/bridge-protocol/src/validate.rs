@@ -147,6 +147,14 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
             let p: MessageSend = payload(env.payload)?;
             check_opt_id(&p.room_id)?;
             check_text(&p.text)?;
+            if let Some(a) = &p.attachments {
+                if a.is_empty() || a.len() > crate::attach::MAX_ATTACHMENTS_PER_MESSAGE {
+                    return Err(invalid("attachments"));
+                }
+                for id in a {
+                    check_id(id)?;
+                }
+            }
             ClientCommand::MessageSend(p)
         }
         "lease.acquire" => {
@@ -222,6 +230,7 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
         k if crate::messages::GROUP_COMMAND_TYPES.contains(&k)
             || crate::messages::TASK_COMMAND_TYPES.contains(&k)
             || crate::messages::CONFIRM_COMMAND_TYPES.contains(&k)
+            || crate::attach::ATTACH_COMMAND_TYPES.contains(&k)
             || crate::schedule_frames::SCHEDULE_COMMAND_TYPES.contains(&k) =>
         {
             if let Some(r) = env.payload.get("roomId") {
@@ -487,6 +496,34 @@ mod tests {
         assert!(parse_client_frame(&frame(both)).is_err());
         let none = base("interaction.input", json!({"interactionId":"i"}));
         assert!(parse_client_frame(&frame(none)).is_err());
+    }
+
+    /// Phone attachments (design `attachments.md` §3.1): `message.send.attachments` is 1..=10
+    /// ids, and the `attach.*` commands come in as group frames.
+    #[test]
+    fn message_send_attachments_and_attach_frames() {
+        let ok = |kind: &str, p: Value| parse_client_frame(&frame(base(kind, p))).unwrap();
+        let bad = |kind: &str, p: Value| parse_client_frame(&frame(base(kind, p))).unwrap_err();
+        let p = ok(
+            "message.send",
+            json!({"roomId":"r-1","text":"","attachments":["att-1","att-2"]}),
+        );
+        let ClientCommand::MessageSend(m) = &p.command else {
+            panic!()
+        };
+        assert_eq!(m.attachments.as_deref().map(<[String]>::len), Some(2));
+        let eleven: Vec<String> = (0..11).map(|i| format!("att-{i}")).collect();
+        for a in [json!([]), json!(eleven), json!(["a b"]), json!([""])] {
+            assert_eq!(
+                bad("message.send", json!({"text":"x","attachments": a})).code,
+                ErrorCode::ProtoInvalid,
+                "{a}"
+            );
+        }
+        for kind in crate::attach::ATTACH_COMMAND_TYPES {
+            let p = ok(kind, json!({"roomId":"r-1"}));
+            assert!(matches!(p.command, ClientCommand::Group(_)), "{kind}");
+        }
     }
 
     /// AI room commands (PROTOCOL §11.3): strict payloads, the payload `roomId` is surfaced for

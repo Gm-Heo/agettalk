@@ -5,6 +5,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'dev/dev_mode.dart';
 import 'session/app_model.dart';
+import 'session/attach_sweep.dart';
 import 'session/talk_auto_start.dart';
 import 'ui/screens/bridge_list_screen.dart';
 import 'ui/layout/duo_layout.dart';
@@ -24,6 +25,8 @@ void main() {
   unawaited(MotionPrefs.shared.restore());
   // 채팅방을 열 때 꺼진 에이전트 자동 시작(설정과 이 폰에서 멈춘 기록).
   unawaited(TalkAutoStartPrefs.shared.restore());
+  // 앞선 실행이 남긴 첨부 고르기 사본·다시 인코딩 결과를 지운다(알려진 모양만, attach_sweep.dart).
+  unawaited(sweepAttachCopiesAtStartup());
   // iOS(iPhone Duo)에서만 접힘 정보를 MediaQuery 로 올린다(duo_kit). 다른 플랫폼은 그대로 통과.
   runApp(DuoBridgeHost(child: AgettalkApp(model: model)));
 }

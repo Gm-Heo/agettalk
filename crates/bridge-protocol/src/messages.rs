@@ -225,6 +225,10 @@ pub struct MessageSend {
     pub text: String,
     #[serde(default)]
     pub secret: bool,
+    /// Uploads (`attach.done`) this message carries (AI talk group only, 1..=10, PROTOCOL
+    /// §12.2 `attach.*`). Elsewhere refused by the daemon.
+    #[serde(default)]
+    pub attachments: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for MessageSend {
@@ -233,6 +237,7 @@ impl std::fmt::Debug for MessageSend {
             .field("room_id", &self.room_id)
             .field("text_len", &self.text.len())
             .field("secret", &self.secret)
+            .field("attachments", &self.attachments.as_ref().map(Vec::len))
             .finish()
     }
 }

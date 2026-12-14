@@ -27,7 +27,7 @@
 
 use std::path::PathBuf;
 
-use bridge_os::chat_root::{RoomFileError, read_room_file};
+use bridge_os::chat_root::{RoomFileError, read_room_file, room_relative_path};
 use bridge_storage::history::{HistoryError, MAX_IMAGE_BYTES, NewImage};
 
 use super::*;
@@ -154,13 +154,17 @@ impl AiLive {
         // room's history locks (fail closed, `history.unavailable`) and the image stays stored
         // without its event until the room's clear or deletion, the retention period or the
         // store's limits take it.
-        let item = seq::group_item(gid, gid, IMAGE_KIND, p, true, None);
+        // Its path for the other agents (design `attachments.md` §12 item 6): the checked
+        // relative form of what `read_room_file` read, beside the payload, never to the phone.
+        let rel = room_relative_path(std::path::Path::new(&cwd), path).ok();
+        let item =
+            seq::group_item(gid, gid, IMAGE_KIND, p, true, None).with_image_path(rel.clone());
         if self.seq_tx.try_send(SeqIn::Items(vec![item])).is_err() {
             self.image_unsent(gid, &gmid, &image_id).await;
             return Err("room.busy");
         }
         // The other agents get the caption only, with their next turn.
-        self.relay_image(gid, &caller.agent_id, caption);
+        self.relay_image(gid, &caller.agent_id, caption, rel.as_deref());
         Ok(ImageAck { image_id })
     }
 

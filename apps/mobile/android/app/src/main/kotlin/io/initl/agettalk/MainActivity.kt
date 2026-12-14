@@ -8,6 +8,7 @@ import io.initl.agettalk.security.SecurityChannels
 
 class MainActivity : FlutterActivity() {
     private var securityChannels: SecurityChannels? = null
+    private var mediaPrep: MediaPrep? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Before the first frame: no screenshots, screen recording or recents thumbnail of any
@@ -23,6 +24,8 @@ class MainActivity : FlutterActivity() {
             flutterEngine.dartExecutor.binaryMessenger,
             this,
         )
+        // Attachments: re-encode photos (no metadata) and video poster frames (attachments.md §6.3).
+        mediaPrep = MediaPrep(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -56,6 +59,8 @@ class MainActivity : FlutterActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         securityChannels?.dispose()
         securityChannels = null
+        mediaPrep?.dispose()
+        mediaPrep = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 }

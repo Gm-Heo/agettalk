@@ -838,6 +838,25 @@ fn fold_name(n: &str) -> String {
     }
 }
 
+/// Two paths are the same path, each component compared with [`fold_name`] (an existing
+/// `Uploads` is the `uploads` a case-insensitive file system opens; its file ID is checked too).
+fn same_path_folded(a: &Path, b: &Path) -> bool {
+    let (mut x, mut y) = (a.components(), b.components());
+    loop {
+        match (x.next(), y.next()) {
+            (None, None) => return true,
+            (Some(p), Some(q)) => {
+                if fold_name(&p.as_os_str().to_string_lossy())
+                    != fold_name(&q.as_os_str().to_string_lossy())
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// The names of `path` below `folder` (an absolute path must lie below it; a relative one is
 /// taken from it). Only the path string is looked at.
 fn names_below<'a>(folder: &Path, path: &'a str) -> Result<Vec<&'a str>, RoomFileError> {
@@ -930,6 +949,80 @@ fn check_between(folder: &Path, dirs: &[&str]) -> Result<PathBuf, RoomFileError>
 ///   file's) is refused as [`RoomFileError::Changed`], whatever was read.
 pub fn read_room_file(folder: &Path, path: &str, max: usize) -> Result<Vec<u8>, RoomFileError> {
     use std::io::Read;
+    with_room_file(folder, path, max as u64, |file| {
+        let mut out = Vec::with_capacity(max.saturating_add(1).min(1 << 20));
+        file.take(max as u64 + 1)
+            .read_to_end(&mut out)
+            .map_err(|_| RoomFileError::Unreadable)?;
+        if out.len() > max {
+            return Err(RoomFileError::TooLarge);
+        }
+        Ok(out)
+    })
+    .map(|(out, _)| out)
+}
+
+/// What [`read_room_file_part`] saw of the whole file: its size and file ID (on the handle that
+/// was read).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomFileSeen {
+    pub size: u64,
+    pub file_id: FileId,
+}
+
+/// A byte range of a file in a room folder (`attach.get`, design `attachments.md` §7): every
+/// check of [`read_room_file`] (path string, no link on the way, not a link itself, a single
+/// name, the folder looked at before and after, the file below it afterwards), then at most
+/// `len` bytes from `offset`. The whole file must be at most `max_total` bytes
+/// ([`RoomFileError::TooLarge`]); an `offset` past its end reads nothing. The caller compares
+/// [`RoomFileSeen`] with what it recorded (size and file ID) and refuses another file.
+pub fn read_room_file_part(
+    folder: &Path,
+    path: &str,
+    offset: u64,
+    len: usize,
+    max_total: u64,
+) -> Result<(Vec<u8>, RoomFileSeen), RoomFileError> {
+    use std::io::{Read, Seek, SeekFrom};
+    with_room_file(folder, path, max_total, |file| {
+        let size = file
+            .metadata()
+            .map_err(|_| RoomFileError::Unreadable)?
+            .len();
+        if size > max_total {
+            return Err(RoomFileError::TooLarge);
+        }
+        let mut out = Vec::new();
+        if offset < size {
+            let mut f = file;
+            f.seek(SeekFrom::Start(offset))
+                .map_err(|_| RoomFileError::Unreadable)?;
+            let want = (size - offset).min(len as u64);
+            out.reserve(usize::try_from(want).unwrap_or(0));
+            f.take(want)
+                .read_to_end(&mut out)
+                .map_err(|_| RoomFileError::Unreadable)?;
+        }
+        Ok((out, size))
+    })
+    .map(|((out, size), file_id)| (out, RoomFileSeen { size, file_id }))
+}
+
+/// The checked path of a file below a room folder, as the Bridge shows it to agents and stores
+/// it: the [`read_room_file`] string rules (relative, or absolute below `folder`), the names
+/// joined with `/`. Only the string is looked at.
+pub fn room_relative_path(folder: &Path, path: &str) -> Result<String, RoomFileError> {
+    Ok(names_below(folder, path)?.join("/"))
+}
+
+/// The [`read_room_file`] checks around `read`, which gets the opened file (a regular file of a
+/// single name, at most `max` bytes when opened). Returns what `read` returned and the file's ID.
+fn with_room_file<T>(
+    folder: &Path,
+    path: &str,
+    max: u64,
+    read: impl FnOnce(&std::fs::File) -> Result<T, RoomFileError>,
+) -> Result<(T, FileId), RoomFileError> {
     let names = names_below(folder, path)?;
     let seen = FolderSeen::look(folder)?;
     let canon_folder = seen.canon.clone();
@@ -939,7 +1032,7 @@ pub fn read_room_file(folder: &Path, path: &str, max: usize) -> Result<Vec<u8>, 
     if platform::check_path_string(&full).is_err() {
         return Err(RoomFileError::Refused);
     }
-    let file = platform::open_owner_file(&full, max as u64).map_err(|e| match e {
+    let file = platform::open_owner_file(&full, max).map_err(|e| match e {
         OwnerFileError::NotAbsolute | OwnerFileError::Refused(_) => RoomFileError::Refused,
         OwnerFileError::Unreadable => RoomFileError::Unreadable,
         OwnerFileError::Link => RoomFileError::Link,
@@ -951,15 +1044,8 @@ pub fn read_room_file(folder: &Path, path: &str, max: usize) -> Result<Vec<u8>, 
     if platform::link_count(&file).map_err(|_| RoomFileError::Unreadable)? > 1 {
         return Err(RoomFileError::HardLinked);
     }
-    let mut out = Vec::with_capacity(max.saturating_add(1).min(1 << 20));
-    (&file)
-        .take(max as u64 + 1)
-        .read_to_end(&mut out)
-        .map_err(|_| RoomFileError::Unreadable)?;
+    let out = read(&file)?;
     drop(file);
-    if out.len() > max {
-        return Err(RoomFileError::TooLarge);
-    }
     // The folder is the one looked at before (not a link, same canonical path, same file ID);
     // what was read is the file below it now: no link on the way, the canonical path below the
     // folder's, and the same file ID there.
@@ -972,7 +1058,195 @@ pub fn read_room_file(folder: &Path, path: &str, max: usize) -> Result<Vec<u8>, 
     if platform::dir_id(&canon).map_err(|_| RoomFileError::Changed)? != read_id {
         return Err(RoomFileError::Changed);
     }
+    Ok((out, read_id))
+}
+
+/// The folder below a room folder that phone attachments go to (design `attachments.md` §1.1).
+pub const UPLOADS_DIR: &str = "uploads";
+
+/// Why [`create_room_file`] wrote nothing (or removed what it wrote). The path is never in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaceError {
+    /// The name or the sub-folder name fails the room-file name rule.
+    Refused,
+    /// The name is taken (in any form, a link included): choose another one.
+    Exists,
+    /// The room folder or the sub-folder is a link, junction or reparse point, not a folder, or
+    /// changed while the file was written (the written file was removed).
+    Folder,
+    /// The sub-folder could not be made, or the file could not be created or written (what was
+    /// written was removed).
+    Write,
+    /// A write or folder failure as above, but the partly written file could not be removed
+    /// (never a path that is not that file): it may still be there; the caller logs it.
+    NotRemoved,
+}
+
+/// `err` when the roll-back removed the file, else [`PlaceError::NotRemoved`].
+fn gone_or(removed: bool, err: PlaceError) -> PlaceError {
+    if removed { err } else { PlaceError::NotRemoved }
+}
+
+/// A file [`create_room_file`] made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacedFile {
+    pub file_id: FileId,
+    pub bytes: u64,
+}
+
+/// Write a **new** file `sub/name` below a room folder (phone attachments, design
+/// `attachments.md` §1.1, SEC-ATT-01) from `src`. `room` is the folder as [`open_chat_folder`]
+/// opened it, held for the whole call.
+///
+/// * `sub` and `name` pass the room-file name rule (no separator, `:`, control character,
+///   device name, trailing dot or space).
+/// * The room folder is looked at before ([`FolderSeen`]: not a link, the canonical path that
+///   has the held file ID) and must be the held one.
+/// * `sub` is opened without following a link (Unix `O_NOFOLLOW`, Windows the entry looked at
+///   without following it, then its own file ID with `FILE_FLAG_OPEN_REPARSE_POINT`) and made
+///   when missing (Unix `mkdirat` 0700, flushed). A link, junction, reparse point or file under
+///   that name is [`PlaceError::Folder`]: nothing is written.
+/// * The file is only ever created: Unix `openat(O_CREAT | O_EXCL | O_NOFOLLOW)` below the
+///   opened sub-folder, mode 0600 (no execute bit); Windows `CREATE_NEW` with
+///   `FILE_FLAG_OPEN_REPARSE_POINT` and no sharing. A taken name is [`PlaceError::Exists`],
+///   never overwritten or reused.
+/// * After the write (flushed): the room folder is still the one looked at, `sub` still the same
+///   folder and not a link, the file's canonical path is `canonical room/sub/name`, and the file
+///   there has the written handle's file ID. Anything else removes the file (only while that
+///   name is still that file) and is [`PlaceError::Folder`].
+pub fn create_room_file(
+    room: &ResolvedProject,
+    sub: &str,
+    name: &str,
+    src: &mut dyn io::Read,
+) -> Result<PlacedFile, PlaceError> {
+    if !room_file_name_ok(sub) || !room_file_name_ok(name) || split_names(name).len() != 1 {
+        return Err(PlaceError::Refused);
+    }
+    let folder = room.path.as_path();
+    let seen = FolderSeen::look(folder).map_err(|_| PlaceError::Folder)?;
+    if seen.id != room.file_id || seen.id != room.held.file_id() {
+        return Err(PlaceError::Folder);
+    }
+    let sub_id = platform::open_or_make_subdir(&room.held, sub)?;
+    let sub_path = folder.join(sub);
+    let full = sub_path.join(name);
+    if platform::check_path_string(&full).is_err() {
+        return Err(PlaceError::Refused);
+    }
+    let mut new = platform::create_new_file(&room.held, sub, name, sub_id)?;
+    let Ok(written_id) = platform::handle_id(&new.file) else {
+        return Err(gone_or(new.discard(), PlaceError::Write));
+    };
+    let bytes = match io::copy(src, &mut new.file).and_then(|n| new.file.sync_all().map(|()| n))
+    {
+        Ok(n) => n,
+        Err(_) => return Err(gone_or(new.discard(), PlaceError::Write)),
+    };
+    // The folder, the sub-folder and the file are still what was written to (the file is still
+    // held, so a roll-back removes exactly it wherever it is now).
+    let canon_full = seen.canon.join(sub).join(name);
+    let ok = seen.still(FolderSeen::look(folder)).is_ok()
+        && platform::folder_id_nofollow(&sub_path).ok() == Some(sub_id)
+        && std::fs::canonicalize(&full).is_ok_and(|c| same_path_folded(&c, &canon_full))
+        && platform::dir_id(&canon_full).ok() == Some(written_id);
+    if !ok {
+        return Err(gone_or(new.discard(), PlaceError::Folder));
+    }
+    drop(new);
+    Ok(PlacedFile {
+        file_id: written_id,
+        bytes,
+    })
+}
+
+/// Remove `rel` below a room folder (a file [`create_room_file`] made, rolled back), only while
+/// that path is a regular file (not a link) with the file ID `expected`, and no folder on the
+/// way is a link. `false`: nothing removed.
+pub fn remove_room_file(folder: &Path, rel: &str, expected: FileId) -> bool {
+    let Ok(names) = names_below(folder, rel) else {
+        return false;
+    };
+    let Some((last, dirs)) = names.split_last() else {
+        return false;
+    };
+    if platform::folder_id_nofollow(folder).is_err() {
+        return false;
+    }
+    let Ok(parent) = check_between(folder, dirs) else {
+        return false;
+    };
+    platform::remove_file_if(&parent.join(last), Some(expected)).unwrap_or(false)
+}
+
+/// What [`measure_room_subdir`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubdirSize {
+    /// The sizes of the regular files, summed.
+    pub bytes: u64,
+    /// Entries seen (files, folders, links and others).
+    pub entries: usize,
+    /// More than the allowed entries or depth: the walk stopped (treat as full).
+    pub over: bool,
+}
+
+/// The real size of `sub` below a room folder (the room `uploads/` quota, design §1.3): the
+/// regular files' sizes summed, walking folders without following a link (links and reparse
+/// points are counted as entries, not entered), at most `max_entries` entries and
+/// [`MAX_ROOM_FILE_DEPTH`] levels (more is `over`). A missing `sub` is empty; `sub` being a link
+/// or not a folder is [`RoomFileError::Link`] / [`RoomFileError::NotFile`].
+pub fn measure_room_subdir(
+    folder: &Path,
+    sub: &str,
+    max_entries: usize,
+) -> Result<SubdirSize, RoomFileError> {
+    if !room_file_name_ok(sub) {
+        return Err(RoomFileError::Refused);
+    }
+    platform::folder_id_nofollow(folder)?;
+    let top = folder.join(sub);
+    match std::fs::symlink_metadata(&top) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SubdirSize::default()),
+        Err(_) => return Err(RoomFileError::Unreadable),
+        Ok(_) => {}
+    }
+    platform::folder_id_nofollow(&top)?;
+    let mut out = SubdirSize::default();
+    let mut stack = vec![(top, 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let rd = std::fs::read_dir(&dir).map_err(|_| RoomFileError::Unreadable)?;
+        for entry in rd {
+            let entry = entry.map_err(|_| RoomFileError::Unreadable)?;
+            out.entries += 1;
+            if out.entries > max_entries {
+                out.over = true;
+                return Ok(out);
+            }
+            let p = entry.path();
+            let Ok(m) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if platform::is_link(&p).unwrap_or(true) {
+                continue;
+            }
+            if m.is_dir() {
+                if depth + 1 >= MAX_ROOM_FILE_DEPTH {
+                    out.over = true;
+                    return Ok(out);
+                }
+                stack.push((p, depth + 1));
+            } else if m.is_file() {
+                out.bytes = out.bytes.saturating_add(m.len());
+            }
+        }
+    }
     Ok(out)
+}
+
+/// Free bytes for this process on the volume of `path` (Windows `GetDiskFreeSpaceExW`, Unix
+/// `statvfs` `f_bavail × f_frsize`).
+pub fn free_space(path: &Path) -> io::Result<u64> {
+    platform::free_space(path)
 }
 
 /// Longest project name the floor lets through, in bytes (`bridge_rooms::talk`).

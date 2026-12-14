@@ -41,6 +41,11 @@ dependencies:
   flutter_localizations:
     sdk: flutter
   markdown: ^7.4.0
+  # 휴대폰 첨부(docs/design/attachments.md §6.4). flutter.dev 공식 패키지만, 공급망 점검 후 정확한 버전으로
+  # 고정(2026-12-14 점검): 카메라·앨범은 iOS PHPicker·Android Photo Picker(앨범 권한 없음), 파일은 SAF·
+  # iOS 문서 선택기. lib/ui/attach_picker.dart 뒤에서만 쓴다.
+  image_picker: 1.2.4 # BSD-3-Clause
+  file_selector: 1.1.0 # BSD-3-Clause
 
 dev_dependencies:
   flutter_test:

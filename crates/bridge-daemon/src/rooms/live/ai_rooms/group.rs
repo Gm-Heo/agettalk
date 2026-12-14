@@ -57,6 +57,7 @@ pub(super) use crate::rooms::talk::GROUP_CAPABILITY;
 
 mod orch_wire;
 mod images;
+pub(super) mod attach;
 mod talk_ex;
 pub(crate) use orch_wire::OrchStartup;
 
@@ -120,6 +121,9 @@ pub(crate) struct Delivery {
     /// Who caused this step: `None` = the owner's message; an agent id for a step an agent
     /// caused (design §6.2: the asker of a question, the answerer of an answer back).
     by: Option<String>,
+    /// The owner message's attachments, one line each for the lane's «N 첨부» block (design
+    /// `attachments.md` §2.1); empty for most messages and for steps an agent caused.
+    attachments: Arc<Vec<String>>,
     /// A step an agent caused (`say_to`, design §6.2): what it carries besides the owner's
     /// text (`text` is the owner's then).
     ask: Option<AskStep>,
@@ -196,6 +200,10 @@ struct Fanout {
     /// The emergency lock or a history lock came before the commit: the text is gone, and
     /// every target fails with this reason when the commit comes (nothing is written).
     void: Option<GroupFail>,
+    /// Its attachments' lines for the lanes (see `Delivery::attachments`).
+    attachments: Arc<Vec<String>>,
+    /// Its attachments' note for the transcript (`[첨부: …]`).
+    attach_note: Option<String>,
 }
 
 /// Every dropped fan-out's text is overwritten (best effort), secret or not: a swept or voided
@@ -412,6 +420,8 @@ pub(crate) struct GroupLive {
     starts: tokio::sync::Mutex<()>,
     /// Counts root changes (B8): a start that saw another value before its spawn is ended.
     root_epoch: AtomicU64,
+    /// Phone attachments (design `attachments.md`, `attach.rs`).
+    attach: attach::AttachLive,
     /// The orchestrator and MCP wiring (P3e2); unset until `enable_orchestration`.
     orch: OnceLock<Arc<orch_wire::OrchWire>>,
 }
@@ -608,6 +618,8 @@ impl AiLive {
                     .collect(),
                 at,
                 void: None,
+                attachments: Arc::default(),
+                attach_note: None,
             },
         );
         id
@@ -650,6 +662,7 @@ impl AiLive {
             },
             by: Some(by.to_owned()),
             ask: None,
+            attachments: Arc::default(),
         };
         let w = Waiting::new(lane.to_owned(), "msg-ready-test".to_owned(), d, false);
         let mut st = self.group.st();
@@ -715,6 +728,14 @@ impl AiLive {
             Ok(s) => self.lane_sessions.load(s),
             Err(_) => tracing::warn!("the AI lanes' remembered conversations could not be read"),
         }
+        // Phone attachments' staging (emptied: a restart clears it, design `attachments.md`
+        // §1.3); none: uploads are refused.
+        let s2 = store.clone();
+        let staging = tokio::task::spawn_blocking(move || s2.attach_staging())
+            .await
+            .ok()
+            .flatten();
+        self.group.attach.set_staging(staging);
         self.lane_sessions.connect(&self.runtime, store);
         let _ = self.group.live.set(Arc::downgrade(live));
         self.group_refresh().await;
@@ -1723,10 +1744,20 @@ impl AiLive {
         self.group.st().transcript(group).post(agent, text, seq);
     }
 
-    /// An image post of `agent` in `group` for the relay: its caption only (MCP `send_image`).
-    pub(super) fn relay_image(&self, group: &str, agent: &str, caption: Option<&str>) {
+    /// An image post of `agent` in `group` for the relay (MCP `send_image`): its caption and
+    /// its path relative to the room folder (design `attachments.md` §12 item 6).
+    pub(super) fn relay_image(
+        &self,
+        group: &str,
+        agent: &str,
+        caption: Option<&str>,
+        path: Option<&str>,
+    ) {
         let seq = self.log.progress().map_or(0, |p| p.seq);
-        self.group.st().transcript(group).image(agent, caption, seq);
+        self.group
+            .st()
+            .transcript(group)
+            .image(agent, caption, path, seq);
     }
 
     /// The history of the chat room `_room` stopped recording (`seq::lock_room`): see
@@ -1775,6 +1806,7 @@ impl AiLive {
             self.group_scrub(live, GroupFail::EmergencyLocked);
         }
         self.sweep_fanouts(live, now);
+        self.attach_tick();
         let (changed, released, steps) = {
             let mut guard = self.group.st();
             let st: &mut GroupSt = &mut guard;
@@ -1949,7 +1981,9 @@ impl AiLive {
 
     // ------------------------------------------------------------------ message.send
 
-    /// `message.send` to the group (the caller checked `room.write` and the frame).
+    /// `message.send` to the group (the caller checked `room.write` and the frame). `attached`:
+    /// its attachments, already placed in the room folder and indexed (`attach.rs`); `None`
+    /// for a message without.
     pub(super) fn group_message_send(
         &self,
         live: &Arc<Live>,
@@ -1957,9 +1991,14 @@ impl AiLive {
         room: &str,
         mut m: MessageSend,
         crid: &str,
+        attached: Option<attach::Attached>,
     ) -> ServerEvent {
         let c = Some(crid);
         let device = rec.device_id.as_str();
+        // Attachments come only through `attach::attach_send` (it placed them).
+        if m.attachments.is_some() != attached.is_some() {
+            return error(RoomError::Invalid.code(), c);
+        }
         // A secret's text is overwritten on every way out of here (B13); its one copy that
         // lives on is the fan-out's (also overwritten when dropped).
         let text = Wiped {
@@ -1975,8 +2014,14 @@ impl AiLive {
         if self.rooms.emergency() {
             return error(AiError::EmergencyLocked.code(), c);
         }
-        // PROTOCOL §12.2: text ≤ 16 KiB (what a lane takes).
-        if text.s.len() > bridge_pty::input::MAX_TEXT_BYTES {
+        // PROTOCOL §12.2: text ≤ 16 KiB (what a lane takes); with attachments 4 KiB less, so
+        // the frame with its «N 첨부» block always fits.
+        let max_text = if attached.is_some() {
+            bridge_pty::input::MAX_TEXT_BYTES - attach::TEXT_RESERVE
+        } else {
+            bridge_pty::input::MAX_TEXT_BYTES
+        };
+        if text.s.len() > max_text {
             return error(AiError::TooLarge.code(), c);
         }
         let secret = m.secret;
@@ -2000,7 +2045,7 @@ impl AiLive {
             )
         };
         // Tokens only at the very start; agent output is never parsed (T66).
-        let mut parsed = match parse_routing(&text.s) {
+        let mut parsed = match bridge_rooms::talk::parse_routing_with(&text.s, attached.is_some()) {
             Ok(p) => p,
             Err(e) => return route_error(&e),
         };
@@ -2036,7 +2081,8 @@ impl AiLive {
             Ok(r) => r,
             Err(e) => return route_error(&e),
         };
-        if body.s.trim().is_empty() {
+        // A message of attachments only is fine (design `attachments.md` §2.1).
+        if body.s.trim().is_empty() && attached.is_none() {
             return route_error(&bridge_rooms::talk::RouteError::EmptyBody);
         }
         // Delivery order (design §6.1): an un-addressed message or `@all` goes to the agents in
@@ -2104,6 +2150,13 @@ impl AiLive {
         } else {
             p["text"] = json!(text.s);
         }
+        let (lines, attach_note) = match attached {
+            Some(a) => {
+                p["attachments"] = Value::Array(a.payload);
+                (Arc::new(a.lines), Some(a.note))
+            }
+            None => (Arc::default(), None),
+        };
         {
             let mut st = self.group.st();
             if st.fanouts.len() >= FANOUTS_MAX {
@@ -2121,6 +2174,8 @@ impl AiLive {
                     cwds,
                     at: mono(),
                     void: None,
+                    attachments: lines,
+                    attach_note,
                 },
             );
         }
@@ -2175,7 +2230,13 @@ impl AiLive {
             if !f.command {
                 let ids: Vec<String> = targets.iter().map(|t| t.agent_id.clone()).collect();
                 let text = (!f.secret).then_some(f.text.as_str());
-                st.transcript(&f.group_id).user(gmid, &ids, text, seq_now);
+                st.transcript(&f.group_id).user_attached(
+                    gmid,
+                    &ids,
+                    text,
+                    f.attach_note.as_deref(),
+                    seq_now,
+                );
             }
             // The agents' talk (design §6.2) starts again with every owner message (a fresh
             // count); a secret or a CLI command has none. The earlier one, if running, is told
@@ -2217,6 +2278,7 @@ impl AiLive {
                 mode,
                 by: None,
                 ask: None,
+                attachments: f.attachments.clone(),
             };
             // A raw delivery joins its lane's open turn at once (its lane's own queue keeps the
             // order); a relay step or a single `@x` message waits for that turn to end, so the
@@ -2300,8 +2362,9 @@ impl AiLive {
         // The text the lane gets, made now (design §6.1): the owner's, or framed with the
         // chain's earlier replies and what the agent has not seen.
         let made = self.relay_text(live, lane, gmid, item);
-        // A step an agent caused is never the owner's text alone (no random source: no frame).
-        if item.ask.is_some() && made.is_none() {
+        // A step an agent caused is never the owner's text alone (no random source: no frame);
+        // nor is a message with attachments (its block would be missing).
+        if (item.ask.is_some() || !item.attachments.is_empty()) && made.is_none() {
             return fail(GroupFail::Invalid);
         }
         let text = made
@@ -2521,6 +2584,7 @@ impl AiLive {
                 from: &a.from,
                 question: a.question.as_deref(),
             }),
+            attachments: &item.attachments,
         });
         Some(Made {
             built,
@@ -2660,6 +2724,10 @@ impl AiLive {
         envelope_room: Option<&str>,
         crid: &str,
     ) -> Result<AiStream, Box<ServerEvent>> {
+        // Phone attachments: their own budgets, not the room frame budget (SEC-ATT-05).
+        if frame.kind.starts_with("attach.") {
+            return self.attach_command(live, rec, raw, frame, envelope_room, crid);
+        }
         let c = Some(crid);
         let refuse = |code: &str| Err(Box::new(error(code, c)));
         let device = rec.device_id.clone();

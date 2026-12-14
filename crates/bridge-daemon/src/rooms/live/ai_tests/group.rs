@@ -40,6 +40,15 @@ pub(in crate::rooms::live) struct FakeTalk {
     pub(in crate::rooms::live) lane_sessions: Mutex<bridge_storage::ai_group::LaneSessions>,
     /// `set_lane_session` refuses (nothing written).
     lane_session_fails: AtomicBool,
+    /// A real room folder for phone attachments (`uploads/` below it); `None`: they fail.
+    pub(in crate::rooms::live) attach_room: Mutex<Option<std::path::PathBuf>>,
+    /// The next `place_uploads` fails with this code.
+    pub(in crate::rooms::live) place_fails: Mutex<Option<&'static str>>,
+    /// The file IDs of what `place_uploads` wrote (by relative path).
+    placed_ids: Mutex<HashMap<String, FileIdRecord>>,
+    /// The next `place_uploads` says it started (`placing`), then waits for this.
+    pub(in crate::rooms::live) place_hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    pub(in crate::rooms::live) placing: AtomicBool,
 }
 
 impl FakeTalk {
@@ -63,6 +72,11 @@ impl FakeTalk {
             bump_on_create: AtomicBool::new(false),
             lane_sessions: Mutex::new(Default::default()),
             lane_session_fails: AtomicBool::new(false),
+            attach_room: Mutex::new(None),
+            place_fails: Mutex::new(None),
+            placed_ids: Mutex::new(HashMap::new()),
+            place_hold: Mutex::new(None),
+            placing: AtomicBool::new(false),
         }
     }
 
@@ -178,6 +192,88 @@ impl TalkStore for FakeTalk {
             }
         }
         Box::pin(async { Ok(()) })
+    }
+    // Phone attachments over a plain folder (the real checks are `chat_root`'s, tested in
+    // `bridge-os`): new files only, numbered names on a collision.
+    fn place_uploads(
+        &self,
+        _: &AiSettings,
+        _: &ChatFolderRecord,
+        files: &[crate::rooms::talk::UploadFile],
+    ) -> Result<Vec<crate::rooms::talk::PlacedUpload>, &'static str> {
+        let hold = self.place_hold.lock().unwrap().take();
+        if let Some(hold) = hold {
+            self.placing.store(true, Ordering::SeqCst);
+            let _ = hold.recv();
+        }
+        if let Some(code) = self.place_fails.lock().unwrap().take() {
+            return Err(code);
+        }
+        let room = self.attach_room.lock().unwrap().clone().ok_or("attach.folder")?;
+        let up = room.join("uploads");
+        std::fs::create_dir_all(&up).map_err(|_| "attach.write")?;
+        let mut out = Vec::new();
+        let mut ids = self.placed_ids.lock().unwrap();
+        for f in files {
+            let mut done = None;
+            for name in crate::rooms::talk::attach::candidates(&f.prefix, &f.stem, f.ext, || None)
+            {
+                let mut o = std::fs::OpenOptions::new();
+                match o.write(true).create_new(true).open(up.join(&name)) {
+                    Ok(mut w) => {
+                        let mut r = std::fs::File::open(&f.staging).map_err(|_| "attach.write")?;
+                        let n = std::io::copy(&mut r, &mut w).map_err(|_| "attach.write")?;
+                        done = Some((name, n));
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => return Err("attach.write"),
+                }
+            }
+            let (name, n) = done.ok_or("attach.write")?;
+            let rel = format!("uploads/{name}");
+            let id = FileIdRecord::Unix {
+                dev: 7,
+                ino: ids.len() as u64 + 1,
+            };
+            ids.insert(rel.clone(), id);
+            out.push(crate::rooms::talk::PlacedUpload {
+                rel_path: rel,
+                file_id: id,
+                bytes: n,
+            });
+        }
+        Ok(out)
+    }
+    fn remove_uploads(
+        &self,
+        _: &AiSettings,
+        _: &ChatFolderRecord,
+        placed: &[crate::rooms::talk::PlacedUpload],
+    ) {
+        let Some(room) = self.attach_room.lock().unwrap().clone() else {
+            return;
+        };
+        for p in placed {
+            let _ = std::fs::remove_file(room.join(&p.rel_path));
+            self.placed_ids.lock().unwrap().remove(&p.rel_path);
+        }
+    }
+    fn read_upload(
+        &self,
+        _: &AiSettings,
+        _: &ChatFolderRecord,
+        rel: &str,
+        offset: u64,
+        len: usize,
+        _max_total: u64,
+    ) -> Result<(Vec<u8>, u64, FileIdRecord), &'static str> {
+        let room = self.attach_room.lock().unwrap().clone().ok_or("attach.folder")?;
+        let id = *self.placed_ids.lock().unwrap().get(rel).ok_or("attach.changed")?;
+        let all = std::fs::read(room.join(rel)).map_err(|_| "attach.changed")?;
+        let start = usize::try_from(offset).map_err(|_| "attach.changed")?;
+        let end = (start + len).min(all.len());
+        Ok((all.get(start..end).unwrap_or_default().to_vec(), all.len() as u64, id))
     }
 }
 /// An agent's record: `cwdPolicy=root`, a handle, the digest that binds them.
@@ -2056,6 +2152,7 @@ async fn the_emergency_lock_drops_kept_texts_and_waiting_deliveries() {
     assert!(g.r.ai().group_holds_folder_for_test(&l1));
 }
 
+mod attach;
 mod confirm;
 mod images;
 mod relay;

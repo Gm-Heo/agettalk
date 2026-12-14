@@ -92,11 +92,23 @@ pub const MAX_VERIFIED_VERSIONS: usize = 64;
 /// Longest target file label.
 pub const MAX_LABEL_BYTES: usize = 128;
 
-/// `bridge_rooms::features::Feature::as_str`, in its order. Only these names can be toggled.
+/// The owner switch "휴대폰 첨부" stored inverted: present (`true`) means **off**. Not a build
+/// feature of `bridge_rooms::features`.
+pub const PHONE_ATTACH_OFF: &str = "phone_attach_off";
+
+/// The one reading of the "휴대폰 첨부" switch from stored toggles: on unless
+/// [`PHONE_ATTACH_OFF`] is stored as `true` (no entry, or a `false`, is on). Every reader (the
+/// admin view, the start, a saved change) uses this.
+pub fn phone_attach_on(toggles: &BTreeMap<String, bool>) -> bool {
+    !toggles.get(PHONE_ATTACH_OFF).copied().unwrap_or(false)
+}
+
+/// `bridge_rooms::features::Feature::as_str`, in its order, then [`PHONE_ATTACH_OFF`]. Only these
+/// names can be toggled.
 /// `delegation_write` is kept only so a row stored before 2026-12-10 stays well formed: the
 /// delegation switches were merged into `delegation_read` (the read-only mode is gone) and the
 /// Bridge ignores `delegation_write`.
-pub const FEATURE_NAMES: [&str; 11] = [
+pub const FEATURE_NAMES: [&str; 12] = [
     "mcp_server",
     "mcp_read",
     "mcp_post",
@@ -108,6 +120,9 @@ pub const FEATURE_NAMES: [&str; 11] = [
     "mcp_approval_request",
     "standing_approvals",
     "cli_reg_auto_apply",
+    // Inverted: the phone attachments (design `attachments.md` §12 item 1) are on unless the
+    // owner turned them off, and only `true` is ever stored.
+    PHONE_ATTACH_OFF,
 ];
 
 /// `bridge_rooms::mcp_reg::AdapterId::as_str`.
@@ -1243,6 +1258,11 @@ impl AiFeatures {
     pub fn is_on(&self, name: &str) -> bool {
         self.owner_toggles.get(name).copied().unwrap_or(false)
     }
+
+    /// See [`phone_attach_on`].
+    pub fn phone_attach_on(&self) -> bool {
+        phone_attach_on(&self.owner_toggles)
+    }
 }
 
 /// The fixed loopback port of the MCP endpoint (design §7: no fallback port).
@@ -1374,6 +1394,29 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) const T0: i64 = 1_765_000_000_000;
+
+    /// The owner's "휴대폰 첨부" switch reads the same from every place (design `attachments.md`
+    /// §12 item 1): no entry or a stored `false` is on, a stored `true` is off.
+    #[test]
+    fn phone_attach_reads_one_way() {
+        let mut t = BTreeMap::new();
+        assert!(phone_attach_on(&t));
+        t.insert(PHONE_ATTACH_OFF.to_owned(), false);
+        assert!(phone_attach_on(&t));
+        let f = AiFeatures {
+            owner_toggles: t.clone(),
+            revision: 1,
+        };
+        assert_eq!(f.phone_attach_on(), phone_attach_on(&t));
+        assert_eq!(!f.is_on(PHONE_ATTACH_OFF), phone_attach_on(&t));
+        t.insert(PHONE_ATTACH_OFF.to_owned(), true);
+        assert!(!phone_attach_on(&t));
+        let f = AiFeatures {
+            owner_toggles: t.clone(),
+            revision: 1,
+        };
+        assert!(!f.phone_attach_on());
+    }
 
     /// A valid draft of `exec-1`, made at [`T0`] by run `run-1`.
     pub(crate) fn draft(id: &str) -> ScheduleRecord {

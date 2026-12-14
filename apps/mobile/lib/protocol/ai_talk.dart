@@ -36,6 +36,7 @@ import 'ai_talk_routing.dart';
 
 part 'ai_talk_history.dart';
 part 'ai_orch.dart';
+part 'ai_talk_attach.dart';
 
 /// §12 상한(괄호 안은 근거).
 abstract final class TalkLimits {
@@ -564,6 +565,7 @@ class TalkUserMessage extends TalkPayload {
     required this.targets,
     required this.tokens,
     this.relay = false,
+    this.attachments = const [],
   });
 
   @override
@@ -571,6 +573,9 @@ class TalkUserMessage extends TalkPayload {
   final String messageId;
   final String deviceId;
   final String clientRequestId;
+
+  /// 휴대폰 첨부(attachments.md §7). 없으면 빈 목록. 비밀 메시지에는 오지 않는다.
+  final List<TalkAttachmentInfo> attachments;
 
   /// 비밀(`redacted:true`)이면 null.
   final String? text;
@@ -595,6 +600,7 @@ class TalkUserMessage extends TalkPayload {
       'text',
       'redacted',
       'routing',
+      'attachments',
     });
     final hasText = r.has('text');
     if (hasText == r.has('redacted')) {
@@ -635,6 +641,13 @@ class TalkUserMessage extends TalkPayload {
       }
       tokens.add(v);
     }
+    // 첨부는 비밀 메시지와 함께 올 수 없다(`attach.with_secret`, 설계 §2.1).
+    final attachments = r.has('attachments')
+        ? TalkAttachmentInfo.listFrom(r)
+        : const <TalkAttachmentInfo>[];
+    if (attachments.isNotEmpty && !hasText) {
+      throw const ProtocolException.invalid('message.user.attachments: not with redacted');
+    }
     return TalkUserMessage(
       roomId: r.protocolId('roomId'),
       messageId: r.protocolId('messageId'),
@@ -644,6 +657,7 @@ class TalkUserMessage extends TalkPayload {
       targets: targets,
       tokens: List.unmodifiable(tokens),
       relay: relay,
+      attachments: attachments,
     );
   }
 
@@ -1198,6 +1212,13 @@ const Set<String> talkOnlyTypes = {
   MessageTypes.aiProjectsListResult,
   MessageTypes.agentIconResult,
   MessageTypes.imageGetResult,
+  MessageTypes.attachReady,
+  MessageTypes.attachAck,
+  MessageTypes.attachDone,
+  MessageTypes.attachFailed,
+  MessageTypes.attachCancelled,
+  MessageTypes.attachThumbResult,
+  MessageTypes.attachGetResult,
   MessageTypes.relayStep,
   MessageTypes.talkExchange,
 };
@@ -1219,7 +1240,7 @@ TalkPayload? decodeTalkPayload(Envelope e) {
 /// type + payload 만으로 푼다(기록 안의 이벤트도 같은 규칙). 단체방 형식이 아니면 null.
 TalkPayload? decodeTalkFrame(String type, Map<String, Object?> p) =>
     // 작업·스케줄(§13). 같은 이름의 §11 이벤트는 `approval.resolved` 하나이며 형식으로 나눈다.
-    decodeOrchFrame(type, p) ?? _decodeGroupFrame(type, p);
+    decodeOrchFrame(type, p) ?? _decodeAttachFrame(type, p) ?? _decodeGroupFrame(type, p);
 
 TalkPayload? _decodeGroupFrame(String type, Map<String, Object?> p) => switch (type) {
   MessageTypes.participantState => TalkParticipantState.fromPayload(p),
@@ -1343,16 +1364,33 @@ abstract final class TalkCommands {
     });
   }
 
-  /// 원문을 그대로 보낸다. 토큰 해석은 서버가 한다.
-  static Envelope send(String roomId, String text, {String? clientRequestId}) {
+  /// 원문을 그대로 보낸다. 토큰 해석은 서버가 한다. [attachments] 는 이 기기가 올린 uploadId
+  /// (1..10, 순서대로, attachments.md §3.1). 첨부가 있으면 글은 비어도 된다(`"text": ""`).
+  static Envelope send(
+    String roomId,
+    String text, {
+    String? clientRequestId,
+    List<String> attachments = const [],
+  }) {
     _id('roomId', roomId);
     final n = utf8ByteLength(text);
-    if (n == 0 || n > TalkLimits.maxSendTextBytes) {
+    if ((n == 0 && attachments.isEmpty) || n > TalkLimits.maxSendTextBytes) {
       throw const ProtocolException.invalid('text must be 1 B..16 KiB');
+    }
+    if (attachments.isNotEmpty && n > TalkAttachLimits.maxTextWithAttachmentsBytes) {
+      throw const ProtocolException.tooLarge('text with attachments must be at most 12 KiB');
+    }
+    if (attachments.length > TalkAttachLimits.maxPerMessage ||
+        attachments.toSet().length != attachments.length) {
+      throw const ProtocolException.invalid('attachments must be 1..10 distinct ids');
+    }
+    for (final a in attachments) {
+      _id('attachments[]', a);
     }
     return _cmd(MessageTypes.messageSend, {
       'roomId': roomId,
       'text': text,
+      if (attachments.isNotEmpty) 'attachments': attachments,
     }, crid: clientRequestId);
   }
 

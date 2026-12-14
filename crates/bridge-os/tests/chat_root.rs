@@ -13,10 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use bridge_os::chat_root::{
-    ForbiddenReason, MAX_PROJECTS, MAX_ROOT_ENTRIES, RootContext, RootError, RoomFileError,
-    RootWarning, UserId, ValidatedRoot, create_chat_folder, is_chat_folder_name, list_projects,
-    new_chat_folder_name, open_chat_folder, open_root_checked, read_room_file,
-    remove_empty_chat_folder, resolve_project, validate_root,
+    ForbiddenReason, MAX_PROJECTS, MAX_ROOT_ENTRIES, PlaceError, PlacedFile, RootContext,
+    RootError, RoomFileError, RootWarning, SubdirSize, UPLOADS_DIR, UserId, ValidatedRoot,
+    create_chat_folder, create_room_file, free_space, is_chat_folder_name, list_projects,
+    measure_room_subdir, new_chat_folder_name, open_chat_folder, open_root_checked,
+    read_room_file, read_room_file_part, remove_empty_chat_folder, remove_room_file,
+    resolve_project, room_relative_path, validate_root,
 };
 use bridge_os::exe_identity::HeldDir;
 
@@ -756,6 +758,230 @@ fn sec_talk_18_hard_links_are_refused() {
     assert_eq!(read_room_file(&room, "top.png", 64), Err(RoomFileError::HardLinked));
     fs::remove_file(t.p("room/top2.png")).unwrap();
     assert_eq!(read_room_file(&room, "top.png", 64).unwrap(), b"TOP");
+}
+
+// ---- create_room_file and read_room_file_part (phone attachments, SEC-ATT-01/08/09) ----
+
+/// A root with one chat folder, opened as a lane start would.
+fn chat_room(tag: &str) -> (Fixture, bridge_os::chat_root::ResolvedProject) {
+    let f = fixture(tag);
+    let root = open_root_checked(&validate_root(s(&f.work), &f.ctx).unwrap().saved()).unwrap();
+    let made = create_chat_folder(&root, &f.ctx).unwrap();
+    let opened = open_chat_folder(&root, &f.ctx, &made.name, made.file_id).unwrap();
+    (f, opened)
+}
+
+fn place(
+    room: &bridge_os::chat_root::ResolvedProject,
+    name: &str,
+    bytes: &[u8],
+) -> Result<PlacedFile, PlaceError> {
+    create_room_file(room, UPLOADS_DIR, name, &mut &bytes[..])
+}
+
+/// SEC-ATT-01: an existing `Uploads` (another case) is the uploads folder where names ignore
+/// case; the file is placed in it (not refused as a changed folder), and never overwrites.
+#[test]
+fn sec_att_01_uploads_in_another_case_is_used() {
+    let (_f, room) = chat_room("attcase");
+    fs::create_dir(room.path.join("Uploads")).unwrap();
+    let a = place(&room, "20261214-093012-a.jpg", b"FIRST").unwrap();
+    assert_eq!(a.bytes, 5);
+    if cfg!(any(windows, target_os = "macos")) {
+        let p = room.path.join("Uploads").join("20261214-093012-a.jpg");
+        assert_eq!(fs::read(&p).unwrap(), b"FIRST");
+        assert_eq!(
+            place(&room, "20261214-093012-a.jpg", b"SECOND"),
+            Err(PlaceError::Exists)
+        );
+        assert_eq!(fs::read(&p).unwrap(), b"FIRST");
+    } else {
+        // Case-sensitive: `uploads` is its own folder beside `Uploads`.
+        let p = room.path.join(UPLOADS_DIR).join("20261214-093012-a.jpg");
+        assert_eq!(fs::read(&p).unwrap(), b"FIRST");
+    }
+}
+
+/// SEC-ATT-09: a placed file never has an execute bit, even a shell script by its content
+/// and whatever the process umask lets through.
+#[cfg(unix)]
+#[test]
+fn sec_att_09_no_exec_bit() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_f, room) = chat_room("attexec");
+    place(&room, "20261214-093012-run.txt", b"#!/bin/sh\necho hi\n").unwrap();
+    let p = room.path.join(UPLOADS_DIR).join("20261214-093012-run.txt");
+    let mode = fs::metadata(&p).unwrap().permissions().mode();
+    assert_eq!(mode & 0o111, 0, "{mode:o}");
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
+}
+
+/// SEC-ATT-01, SEC-ATT-09: `uploads/` is made on first use; a file is only ever created (a taken
+/// name is `Exists`, the old bytes stay); names that are not plain names are refused; on Unix the
+/// file is 0600 (no execute bit) and the folder 0700.
+#[test]
+fn sec_att_01_never_overwrites_and_numbers_collisions() {
+    let (_f, room) = chat_room("attnew");
+    let a = place(&room, "20261214-093012-a.jpg", b"FIRST").unwrap();
+    assert_eq!(a.bytes, 5);
+    let p = room.path.join(UPLOADS_DIR).join("20261214-093012-a.jpg");
+    assert_eq!(fs::read(&p).unwrap(), b"FIRST");
+    assert_eq!(
+        place(&room, "20261214-093012-a.jpg", b"SECOND"),
+        Err(PlaceError::Exists)
+    );
+    assert_eq!(fs::read(&p).unwrap(), b"FIRST");
+    // Another case of the same name on a case-insensitive file system is the same name.
+    #[cfg(windows)]
+    assert_eq!(
+        place(&room, "20261214-093012-A.JPG", b"THIRD"),
+        Err(PlaceError::Exists)
+    );
+    for bad in ["", ".", "..", "a/b.jpg", r"a\b.jpg", "a.jpg:zone", "CON", "a.jpg.", "x\u{1}.md"] {
+        assert_eq!(place(&room, bad, b"x"), Err(PlaceError::Refused), "{bad:?}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        let d = room.path.join(UPLOADS_DIR);
+        assert_eq!(fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    // Rolled back: removed only while the name is still that file.
+    assert!(!remove_room_file(&room.path, "uploads/20261214-093012-a.jpg", room.file_id));
+    assert!(remove_room_file(&room.path, "uploads/20261214-093012-a.jpg", a.file_id));
+    assert!(!p.exists());
+}
+
+/// SEC-ATT-01: an `uploads` that is a junction (Windows) or symbolic link (Unix) to a folder
+/// outside, or a file, is refused and nothing is written anywhere.
+#[test]
+fn sec_att_01_uploads_link_or_junction_refused() {
+    let (f, room) = chat_room("attlink");
+    let outside = f.t.dir("outside");
+    if make_dir_link(&outside, &room.path.join(UPLOADS_DIR)) {
+        assert_eq!(place(&room, "a.jpg", b"X"), Err(PlaceError::Folder));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_dir(room.path.join(UPLOADS_DIR))
+            .or_else(|_| fs::remove_file(room.path.join(UPLOADS_DIR)))
+            .unwrap();
+    } else {
+        eprintln!("skipped the link part: no directory link could be made");
+    }
+    fs::write(room.path.join(UPLOADS_DIR), b"not a folder").unwrap();
+    assert_eq!(place(&room, "a.jpg", b"X"), Err(PlaceError::Folder));
+}
+
+/// SEC-ATT-01: the folder swapped for a link to a folder outside while the bytes are written.
+/// Where the swap goes through (Unix; Windows refuses renaming a folder with a file open inside
+/// it), the written file is removed and the result is `Folder`; nothing lands outside.
+#[test]
+fn sec_att_01_folder_swapped_while_writing_is_removed() {
+    struct Swap<'a> {
+        uploads: PathBuf,
+        outside: &'a Path,
+        done: Option<bool>,
+    }
+    impl std::io::Read for Swap<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.done.is_some() {
+                return Ok(0);
+            }
+            let old = self.uploads.with_file_name("uploads-old");
+            let moved = fs::rename(&self.uploads, &old).is_ok();
+            if moved {
+                make_dir_link(self.outside, &self.uploads);
+            }
+            self.done = Some(moved);
+            buf[..4].copy_from_slice(b"DATA");
+            Ok(4)
+        }
+    }
+    let (f, room) = chat_room("attswap");
+    let outside = f.t.dir("outside");
+    place(&room, "first.jpg", b"1").unwrap();
+    let mut src = Swap {
+        uploads: room.path.join(UPLOADS_DIR),
+        outside: &outside,
+        done: None,
+    };
+    let r = create_room_file(&room, UPLOADS_DIR, "b.jpg", &mut src);
+    if src.done == Some(true) {
+        assert_eq!(r, Err(PlaceError::Folder));
+        assert!(!room.path.join("uploads-old").join("b.jpg").exists());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    } else {
+        eprintln!("the swap was refused by the file system: written in place");
+        assert!(r.is_ok());
+    }
+}
+
+/// SEC-ATT-08: a range of the file, with its size and ID; the read_room_file rules hold (a hard
+/// link, a path outside, a link on the way); too large is refused.
+#[test]
+fn sec_att_08_get_reads_the_indexed_file_only() {
+    let (f, room) = chat_room("attget");
+    let placed = place(&room, "t.md", b"0123456789").unwrap();
+    let rel = "uploads/t.md";
+    let (b, seen) = read_room_file_part(&room.path, rel, 2, 3, 64).unwrap();
+    assert_eq!(b, b"234");
+    assert_eq!(seen.size, 10);
+    assert_eq!(seen.file_id, placed.file_id);
+    let (b, _) = read_room_file_part(&room.path, rel, 8, 100, 64).unwrap();
+    assert_eq!(b, b"89");
+    let (b, _) = read_room_file_part(&room.path, rel, 10, 100, 64).unwrap();
+    assert!(b.is_empty());
+    assert_eq!(
+        read_room_file_part(&room.path, rel, 0, 4, 9),
+        Err(RoomFileError::TooLarge)
+    );
+    assert_eq!(
+        read_room_file_part(&room.path, "../x", 0, 4, 64),
+        Err(RoomFileError::Refused)
+    );
+    fs::hard_link(room.path.join("uploads").join("t.md"), f.t.dir("o").join("t.md")).unwrap();
+    assert_eq!(
+        read_room_file_part(&room.path, rel, 0, 4, 64),
+        Err(RoomFileError::HardLinked)
+    );
+    assert_eq!(room_relative_path(&room.path, r"img\a.png").unwrap(), "img/a.png");
+    assert!(room_relative_path(&room.path, "../a.png").is_err());
+}
+
+/// SEC-ATT-08: a file replaced under the same name has another ID and size (the caller refuses
+/// it as `attach.changed`).
+#[test]
+fn sec_att_08_changed_file_is_refused() {
+    let (_f, room) = chat_room("attchg");
+    let placed = place(&room, "a.txt", b"abc").unwrap();
+    let p = room.path.join(UPLOADS_DIR).join("a.txt");
+    fs::remove_file(&p).unwrap();
+    fs::write(&p, b"abcdef").unwrap();
+    let (_, seen) = read_room_file_part(&room.path, "uploads/a.txt", 0, 10, 64).unwrap();
+    assert!(seen.size != 3 || seen.file_id != placed.file_id);
+}
+
+/// SEC-ATT-04: the room's `uploads/` measured on disk (links not entered), and free space known.
+#[test]
+fn sec_att_04_uploads_are_measured_on_disk() {
+    let (f, room) = chat_room("attsize");
+    assert_eq!(
+        measure_room_subdir(&room.path, UPLOADS_DIR, 10).unwrap(),
+        SubdirSize::default()
+    );
+    place(&room, "a.bin", &[0u8; 100]).unwrap();
+    place(&room, "b.bin", &[0u8; 50]).unwrap();
+    fs::create_dir(room.path.join("uploads").join("sub")).unwrap();
+    fs::write(room.path.join("uploads").join("sub").join("c"), [0u8; 7]).unwrap();
+    let big = f.t.dir("big");
+    fs::write(big.join("huge"), vec![0u8; 4096]).unwrap();
+    let linked = make_dir_link(&big, &room.path.join("uploads").join("via"));
+    let m = measure_room_subdir(&room.path, UPLOADS_DIR, 10).unwrap();
+    assert_eq!(m.bytes, 157);
+    assert!(!m.over);
+    assert_eq!(m.entries, if linked { 5 } else { 4 });
+    assert!(measure_room_subdir(&room.path, UPLOADS_DIR, 2).unwrap().over);
+    assert!(free_space(&room.path).unwrap() > 0);
 }
 
 // ---- Platform helpers ----

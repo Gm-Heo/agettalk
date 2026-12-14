@@ -76,7 +76,7 @@ pub struct AgentEntry {
 }
 
 /// One group message as `get_messages` returns it. `text` is data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupMessage {
     pub seq: u64,
     /// `message.user` (the owner), `message.agent` (an agent through `send_message`) or
@@ -92,6 +92,20 @@ pub struct GroupMessage {
     /// An agent's image post (`message.image` from `send_image`): its id (`text` is its
     /// caption). The image itself is never in a page.
     pub image_id: Option<String>,
+    /// An image post's file relative to the room folder (design `attachments.md` §12 item 6).
+    pub image_path: Option<String>,
+    /// A `message.user`'s phone attachments: paths and types only, never their bytes.
+    pub attachments: Vec<GroupAttachment>,
+}
+
+/// One phone attachment of a `message.user` in `get_messages` (design `attachments.md` §2.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupAttachment {
+    /// Relative to the room folder (`uploads/…`).
+    pub path: String,
+    pub kind: String,
+    pub mime: String,
+    pub bytes: u64,
 }
 
 /// A `say_to` the group took (design `ai-talk-group.md` §6.2).
@@ -794,6 +808,26 @@ impl Inner {
             // An image post: its id and caption only (`text`), never the image.
             if let Some(id) = m.image_id {
                 e["imageId"] = json!(id);
+            }
+            // Its file in the room folder (owner decision 6), a path the agent may open.
+            if let Some(p) = m.image_path {
+                e["path"] = json!(self.redacted(p));
+            }
+            // The owner's attachments: where they are, never their content.
+            if !m.attachments.is_empty() {
+                e["attachments"] = Value::Array(
+                    m.attachments
+                        .into_iter()
+                        .map(|a| {
+                            json!({
+                                "path": self.redacted(a.path),
+                                "kind": a.kind,
+                                "mime": a.mime,
+                                "bytes": a.bytes,
+                            })
+                        })
+                        .collect(),
+                );
             }
             out.push(e);
         }

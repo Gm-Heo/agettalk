@@ -9745,6 +9745,7 @@ fn the_mcp_wire_names_are_the_daemon_names() {
             "mcp_approval_request",
             "standing_approvals",
             "cli_reg_auto_apply",
+            "phone_attach",
         ]
     );
     assert!(McpFeature::ALL.len() <= MCP_FEATURES_MAX);

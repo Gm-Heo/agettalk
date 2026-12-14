@@ -313,6 +313,12 @@ fn mistyped_mention(word: &str) -> Option<RouteError> {
 /// [`RouteError::UnknownAgent`] / [`RouteError::UnknownProject`] (without choices) for a prefix
 /// word that looks like a mention but is not a valid token (fail closed, see the module docs).
 pub fn parse_routing(text: &str) -> Result<ParsedMessage, RouteError> {
+    parse_routing_with(text, false)
+}
+
+/// [`parse_routing`]; `allow_empty`: nothing after the prefix is fine (a message that carries
+/// phone attachments only, design `attachments.md` §2.1).
+pub fn parse_routing_with(text: &str, allow_empty: bool) -> Result<ParsedMessage, RouteError> {
     let mut tokens: Vec<RouteToken> = Vec::new();
     let mut pos = 0;
     loop {
@@ -336,7 +342,7 @@ pub fn parse_routing(text: &str) -> Result<ParsedMessage, RouteError> {
         pos = start + word_len;
     }
     let body = text[pos..].trim();
-    if body.is_empty() {
+    if body.is_empty() && !allow_empty {
         return Err(RouteError::EmptyBody);
     }
     Ok(ParsedMessage {

@@ -49,8 +49,10 @@ import 'pending_reply.dart';
 import 'secret_input.dart';
 import 'sync_client.dart';
 import 'talk_auto_start.dart';
+import 'talk_uploads.dart';
 
 part 'ai_talk_orch.dart';
+part 'ai_talk_attach.dart';
 
 class _TalkPending {
   const _TalkPending(this.type, [this.ref]);
@@ -200,6 +202,30 @@ class AiTalkController {
 
   /// 입력창 초안(H6 규칙: 저절로 보내지 않음, 잠금 때 지움).
   String draft = '';
+
+  // ---- 휴대폰 첨부 (attachments.md, ai_talk_attach.dart)
+
+  /// 입력창 위 칩(올리기 줄). 초안의 일부다: 잠그면 모두 취소한다.
+  late final TalkUploads uploads = TalkUploads(
+    roomId: roomId,
+    send: (e) => _requireOnline().send(e),
+    online: () => online && supported && !_locked && group != null,
+    onChanged: () => _changed?.call(),
+    onCode: (c) => _noteAttachCode(c),
+    timer: _timer,
+  );
+
+  /// 이 연결에서 `attach.disabled`(PC 소유자 스위치 꺼짐)를 받았다. + 버튼을 흐리게 한다(다시 연결하면
+  /// 다시 본다: PC 에서 켰을 수 있다).
+  bool attachDisabled = false;
+
+  /// 받은 첨부 썸네일(attachmentId → JPEG). 가장 최근에 본 것이 끝.
+  final LinkedHashMap<String, Uint8List> _attachThumbs = LinkedHashMap();
+  final Set<String> _attachThumbFailed = {};
+  final Set<String> _attachThumbInFlight = {};
+
+  /// 받는 중인 원본(attachmentId → 조각 모음).
+  final Map<String, _AttachFetch> _attachFetch = {};
 
   /// 참가자 줄(lane 마다 하나, (agentId, project) 로 찾음).
   final LinkedHashMap<TalkLaneKey, TalkParticipant> _participants = LinkedHashMap();
@@ -751,7 +777,8 @@ class AiTalkController {
   ];
 
   /// 이 clientRequestId 의 답을 이 컨트롤러가 기다린다.
-  bool owns(String? crid) => crid != null && _pending.containsKey(crid);
+  bool owns(String? crid) =>
+      crid != null && (_pending.containsKey(crid) || uploads.ownsCrid(crid));
 
   bool get _replaying => _sync.phase == SyncPhase.requested;
 
@@ -778,6 +805,9 @@ class AiTalkController {
     _iconInFlight.clear();
     _imagesStop();
     _autoLinkReset();
+    // 첨부: 스위치는 PC 에서 다시 켰을 수 있다. 끊겼던 올리기는 같은 clientUploadId 로 한 번 잇는다.
+    attachDisabled = false;
+    uploads.linkUp();
   }
 
   /// 연결이 끊겼다. 답을 못 받은 메시지는 `delivery_unknown` 으로 보이고 다시 보내지 않는다.
@@ -793,6 +823,8 @@ class AiTalkController {
     _inviteQueue.clear();
     _iconInFlight.clear();
     _imagesStop();
+    uploads.linkDown();
+    _attachStop();
     for (final id in _openDelta.keys.toList()) {
       _dropDelta(id);
     }
@@ -821,6 +853,8 @@ class AiTalkController {
     _exchangeGmid = null;
     _orchReset();
     _imagesForget();
+    uploads.clear();
+    _attachForget();
     draft = '';
   }
 
@@ -835,9 +869,12 @@ class AiTalkController {
       final s = i.seq;
       if (s != null && _awaitsDecision(i)) _noteRestore(s);
     }
+    // 칩은 초안이다: 잠그기 전에 취소한다(연결돼 있으면 `attach.cancel` 로 staging 도 지운다).
+    uploads.clear();
     _locked = true;
     _orchLock();
     _imagesForget();
+    _attachForget();
     _items.clear();
     _openDelta.clear();
     _orphanSteps.clear();
@@ -951,6 +988,8 @@ class AiTalkController {
           _continueRestore();
           _linkSynced = true;
           _autoMaybe();
+          // 방을 알게 된 뒤: 기다리던 칩을 시작한다(첫 연결에서는 그 전에 방을 몰랐을 수 있다).
+          uploads.linkUp();
         }
         return false;
       case AiSyncGap() || AiHistoryPageResult():
@@ -1037,8 +1076,11 @@ class AiTalkController {
 
   /// 오류 답. 이 컨트롤러의 요청이 아니면 false.
   bool handleError(String? crid, String code) {
+    // 올리기 줄의 명령(attach.begin·part·cancel)은 그 줄이 맡는다.
+    if (uploads.onError(crid, code)) return true;
     final p = crid == null ? null : _pending.remove(crid);
     if (p == null) return false;
+    _noteAttachCode(code);
     // 단체방 기록이 잠긴 동안의 보내기·키: 배너를 켠다(§12.4 `history.unavailable`).
     if (code == 'history.unavailable' &&
         (p.type == MessageTypes.messageSend || p.type == MessageTypes.messageKey)) {
@@ -1069,6 +1111,8 @@ class AiTalkController {
         historyError = code;
       case MessageTypes.imageGet:
         _onImageError(p.ref, code);
+      case MessageTypes.attachThumb || MessageTypes.attachGet:
+        _onAttachError(p, code);
       case MessageTypes.agentIcon:
         final id = p.ref;
         if (id is String) {
@@ -1157,6 +1201,20 @@ class AiTalkController {
         }
       case TalkImageResult():
         _onImagePart(p, crid);
+      case TalkAttachReady():
+        uploads.onReady(p, crid);
+      case TalkAttachAck():
+        uploads.onAck(p, crid);
+      case TalkAttachDone():
+        uploads.onDone(p, crid);
+      case TalkAttachFailed():
+        uploads.onFailed(p, crid);
+      case TalkAttachCancelled():
+        uploads.onCancelled(p, crid);
+      case TalkAttachThumbResult():
+        _onAttachThumb(p, crid);
+      case TalkAttachGetResult():
+        _onAttachPart(p, crid);
     }
   }
 
@@ -1263,6 +1321,7 @@ class AiTalkController {
         ..targets = u.targets
         ..tokens = u.tokens
         ..relay = u.relay;
+      _mergeAttachments(local, u.attachments);
       if (local.state == AiDelivery.sending) local.state = AiDelivery.accepted;
       _insert(local, older: older);
       _adoptOrphanSteps(local);
@@ -1282,7 +1341,8 @@ class AiTalkController {
       ..at = at
       ..targets = u.targets
       ..tokens = u.tokens
-      ..relay = u.relay;
+      ..relay = u.relay
+      ..attachments = [for (final a in u.attachments) TalkAttachmentView.fromInfo(a)];
     _insert(m, older: older);
     _adoptOrphanSteps(m);
     if (!older && u.relay) _syncRelayHolds();
@@ -2280,16 +2340,33 @@ class AiTalkController {
     }
   }
 
-  /// 원문을 한 번 보낸다. 토큰 해석·대상은 서버가 정한다.
+  /// 원문을 한 번 보낸다. 토큰 해석·대상은 서버가 정한다. 입력창 위 칩([uploads])이 있으면 모두
+  /// 끝났을 때만 그 첨부를 함께 보내고(`message.send{attachments}`), 칩을 비우고 사본을 지운다. 아직
+  /// 올리는 중이면 [StateError](자동으로 보내지 않는다).
   TalkMessage sendMessage(String text) {
     _requireUnlocked();
-    final env = TalkCommands.send(_requireGroup(), text);
+    final ups = uploads;
+    if (ups.isNotEmpty && !ups.allDone) throw StateError('uploads are not done');
+    final views = [for (final u in ups.items) _viewOfUpload(u)];
+    final item = _sendText(text, views);
+    if (ups.isNotEmpty) TalkUploads.discardSent(ups.takeForSend());
+    return item;
+  }
+
+  TalkMessage _sendText(String text, List<TalkAttachmentView> attachments) {
+    final env = TalkCommands.send(
+      _requireGroup(),
+      text,
+      attachments: [for (final a in attachments) a.id],
+    );
     final item = TalkMessage.user(
       clientRequestId: env.clientRequestId!,
       mine: true,
       text: text,
       secret: false,
-    )..at = _now();
+    )
+      ..at = _now()
+      ..attachments = attachments;
     _send(env, _TalkPending(MessageTypes.messageSend, item));
     _items.add(item);
     // 보내는 즉시 받을 에이전트 쪽에 기다림 말풍선을 켠다. 대상은 미리보기로 짐작하고(서버가 정한다),
@@ -2345,7 +2422,9 @@ class AiTalkController {
       if (m.retriedAgents.contains(agentId)) throw StateError('already resent');
       out = retryTextFor(m, agentId) ?? (throw StateError('agent has no handle'));
     }
-    final next = sendMessage(out);
+    _requireUnlocked();
+    // 첨부 id 도 함께 다시 보낸다(이미 방 폴더에 쓴 것은 Bridge 가 다시 쓰지 않는다, 설계 §3.3).
+    final next = _sendText(out, List.of(m.attachments));
     if (agentId == null) {
       m.retried = true;
     } else {

@@ -15,6 +15,7 @@
 //!
 //! The glue (commands, fan-out, events) is `live::ai_rooms::group`.
 
+pub(crate) mod attach;
 pub(crate) mod exchange;
 pub(crate) mod image;
 pub(crate) mod order;
@@ -24,6 +25,7 @@ pub(crate) mod state;
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use bridge_rooms::talk::RouteError;
@@ -141,6 +143,234 @@ pub(crate) trait TalkStore: Send + Sync {
         room_id: String,
         record: Option<LaneSessionRecord>,
     ) -> BoxFut<Result<(), StoreFail>>;
+    /// The folder for phone uploads not sent yet (`<data dir>/attach-staging`, design
+    /// `attachments.md` §1.3), made private if missing and **emptied** (a restart clears
+    /// staging). Blocking. `None`: attachments can't work on this Bridge.
+    fn attach_staging(&self) -> Option<PathBuf> {
+        None
+    }
+    /// Write staged uploads as new files in the room folder's `uploads/`, in order (blocking;
+    /// SEC-ATT-01): the room's measured `uploads/` and the volume's free space checked first,
+    /// names made from [`attach::candidates`]. All or nothing: a failure removes what this
+    /// call wrote. `Err`: an `attach.*` code (`attach.folder`, `attach.quota`, `attach.disk`,
+    /// `attach.write`).
+    fn place_uploads(
+        &self,
+        _root: &AiSettings,
+        _folder: &ChatFolderRecord,
+        _files: &[UploadFile],
+    ) -> Result<Vec<PlacedUpload>, &'static str> {
+        Err("attach.folder")
+    }
+    /// Remove files [`Self::place_uploads`] wrote (a message refused after the write; blocking,
+    /// best effort, each only while it is still that file).
+    fn remove_uploads(&self, _root: &AiSettings, _folder: &ChatFolderRecord, _p: &[PlacedUpload]) {}
+    /// A range of a placed file (`attach.get`, blocking): the bytes, the file's size and ID.
+    /// `Err`: `attach.changed` (missing, replaced, a link, a hard link) or `attach.folder`.
+    fn read_upload(
+        &self,
+        _root: &AiSettings,
+        _folder: &ChatFolderRecord,
+        _rel: &str,
+        _offset: u64,
+        _len: usize,
+        _max_total: u64,
+    ) -> Result<(Vec<u8>, u64, FileIdRecord), &'static str> {
+        Err("attach.changed")
+    }
+    /// One audit entry on its own (`attachPlaced`). Default: nothing is recorded.
+    fn record_audit(&self, _note: AuditNote) -> BoxFut<Result<(), StoreFail>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A staged upload to place ([`TalkStore::place_uploads`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UploadFile {
+    pub(crate) staging: PathBuf,
+    /// [`attach::time_prefix`] of the message.
+    pub(crate) prefix: String,
+    /// [`attach::stem`] of the phone's name.
+    pub(crate) stem: String,
+    /// The detected type's extension.
+    pub(crate) ext: &'static str,
+    pub(crate) bytes: u64,
+}
+
+/// A file [`TalkStore::place_uploads`] wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlacedUpload {
+    /// `uploads/<name>`.
+    pub(crate) rel_path: String,
+    pub(crate) file_id: FileIdRecord,
+    pub(crate) bytes: u64,
+}
+
+/// [`TalkStore::place_uploads`] over `chat_root`.
+pub(crate) fn chat_folder_place(
+    root: &AiSettings,
+    ctx: &bridge_os::chat_root::RootContext,
+    folder: &ChatFolderRecord,
+    files: &[UploadFile],
+) -> Result<Vec<PlacedUpload>, &'static str> {
+    use bridge_os::chat_root::{self, PlaceError, UPLOADS_DIR};
+    use std::io::{Seek, SeekFrom};
+    let h = chat_root::open_root_checked(&saved_root(root)).map_err(|_| "attach.folder")?;
+    let room = chat_root::open_chat_folder(&h, ctx, &folder.name, file_id_of(folder.file_id))
+        .map_err(|_| "attach.folder")?;
+    let total: u64 = files.iter().map(|f| f.bytes).sum();
+    let used = chat_root::measure_room_subdir(&room.path, UPLOADS_DIR, attach::MAX_ROOM_UPLOAD_ENTRIES)
+        .map_err(|_| "attach.folder")?;
+    if used.over || used.bytes.saturating_add(total) > attach::MAX_ROOM_UPLOAD_BYTES {
+        return Err("attach.quota");
+    }
+    let free = chat_root::free_space(&room.path).map_err(|_| "attach.disk")?;
+    if free.saturating_sub(total) < attach::MIN_FREE_BYTES {
+        return Err("attach.disk");
+    }
+    let mut placed: Vec<PlacedUpload> = Vec::new();
+    let undo = |placed: &[PlacedUpload]| {
+        for p in placed {
+            if !chat_root::remove_room_file(&room.path, &p.rel_path, file_id_of(p.file_id)) {
+                tracing::warn!("an attachment of a refused send could not be removed");
+            }
+        }
+    };
+    for f in files {
+        let mut src = match std::fs::File::open(&f.staging) {
+            Ok(s) => s,
+            Err(_) => {
+                undo(&placed);
+                return Err("attach.write");
+            }
+        };
+        let mut done = None;
+        for name in attach::candidates(&f.prefix, &f.stem, f.ext, random_suffix) {
+            if src.seek(SeekFrom::Start(0)).is_err() {
+                break;
+            }
+            match chat_root::create_room_file(&room, UPLOADS_DIR, &name, &mut src) {
+                Ok(p) => {
+                    done = Some(Ok(PlacedUpload {
+                        rel_path: format!("{UPLOADS_DIR}/{name}"),
+                        file_id: file_id_record(p.file_id),
+                        bytes: p.bytes,
+                    }));
+                    break;
+                }
+                Err(PlaceError::Exists) => continue,
+                Err(PlaceError::Folder) => {
+                    done = Some(Err("attach.folder"));
+                    break;
+                }
+                Err(PlaceError::Refused | PlaceError::Write) => {
+                    done = Some(Err("attach.write"));
+                    break;
+                }
+                Err(PlaceError::NotRemoved) => {
+                    tracing::warn!("a partly written attachment could not be removed");
+                    done = Some(Err("attach.write"));
+                    break;
+                }
+            }
+        }
+        match done {
+            Some(Ok(p)) if p.bytes == f.bytes => placed.push(p),
+            Some(Ok(p)) => {
+                // The staged file changed size under us: not what was checked.
+                placed.push(p);
+                undo(&placed);
+                return Err("attach.write");
+            }
+            Some(Err(code)) => {
+                undo(&placed);
+                return Err(code);
+            }
+            None => {
+                undo(&placed);
+                return Err("attach.write");
+            }
+        }
+    }
+    Ok(placed)
+}
+
+/// [`TalkStore::remove_uploads`] over `chat_root`.
+pub(crate) fn chat_folder_unplace(
+    root: &AiSettings,
+    ctx: &bridge_os::chat_root::RootContext,
+    folder: &ChatFolderRecord,
+    placed: &[PlacedUpload],
+) {
+    use bridge_os::chat_root;
+    let Ok(h) = chat_root::open_root_checked(&saved_root(root)) else {
+        return;
+    };
+    let Ok(room) = chat_root::open_chat_folder(&h, ctx, &folder.name, file_id_of(folder.file_id))
+    else {
+        return;
+    };
+    for p in placed {
+        chat_root::remove_room_file(&room.path, &p.rel_path, file_id_of(p.file_id));
+    }
+}
+
+/// [`TalkStore::read_upload`] over `chat_root` (`read_room_file_part`: the `read_room_file`
+/// rules).
+pub(crate) fn chat_folder_read_upload(
+    root: &AiSettings,
+    ctx: &bridge_os::chat_root::RootContext,
+    folder: &ChatFolderRecord,
+    rel: &str,
+    offset: u64,
+    len: usize,
+    max_total: u64,
+) -> Result<(Vec<u8>, u64, FileIdRecord), &'static str> {
+    use bridge_os::chat_root;
+    let h = chat_root::open_root_checked(&saved_root(root)).map_err(|_| "attach.folder")?;
+    let room = chat_root::open_chat_folder(&h, ctx, &folder.name, file_id_of(folder.file_id))
+        .map_err(|_| "attach.folder")?;
+    let (data, seen) = chat_root::read_room_file_part(&room.path, rel, offset, len, max_total)
+        .map_err(|_| "attach.changed")?;
+    Ok((data, seen.size, file_id_record(seen.file_id)))
+}
+
+/// Six random base32 characters (a name collision's last resort).
+fn random_suffix() -> Option<String> {
+    const B32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+    let b = bridge_security::rng::random_bytes::<6>().ok()?;
+    Some(b.iter().map(|x| char::from(B32[usize::from(x & 31)])).collect())
+}
+
+/// [`TalkStore::attach_staging`] for the Bridge: `<data dir>/attach-staging`, made with the
+/// data folder's privacy (Unix 0700; Windows inherits the data folder's ACL), emptied.
+pub(crate) fn attach_staging_in(data_dir: &std::path::Path) -> Option<PathBuf> {
+    let dir = data_dir.join("attach-staging");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
+            // A restart clears staging (design §1.3): every file in it goes.
+            for e in std::fs::read_dir(&dir).ok()?.flatten() {
+                let p = e.path();
+                if e.file_type().is_ok_and(|t| t.is_file() || t.is_symlink()) {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+        Ok(_) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut b = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            b.create(&dir).ok()?;
+        }
+        Err(_) => return None,
+    }
+    Some(dir)
 }
 
 /// The code of a room folder that is gone, replaced, or a link (`ai.folder_missing`).

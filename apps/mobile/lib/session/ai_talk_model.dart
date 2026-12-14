@@ -9,6 +9,8 @@
 /// 본문을 보여 주지 않는다.
 library;
 
+import 'dart:typed_data';
+
 import '../protocol/ai_talk.dart';
 import '../protocol/json_guard.dart';
 import '../protocol/rooms.dart' show ApprovalChallenge;
@@ -250,6 +252,9 @@ class TalkMessage extends TalkItem {
   /// 에이전트별 "재시도"로 그 에이전트에게만 새로 보냈다(agentId).
   final Set<String> retriedAgents = {};
 
+  /// 휴대폰 첨부(attachments.md §6.2). 없으면 빈 목록. 재시도는 이 id 들을 다시 보낸다.
+  List<TalkAttachmentView> attachments = const [];
+
   /// 서버가 정한 대상(agentId)과 기록한 토큰.
   List<String> targets = const [];
   List<String> tokens = const [];
@@ -359,6 +364,71 @@ class TalkMessage extends TalkItem {
 
   @override
   String toString() => 'TalkMessage(${sender.name}, seq $seq)';
+}
+
+/// 말풍선의 첨부 하나(attachments.md §6.2). 보낸 직후에는 이 기기의 정보(로컬 썸네일), 기록·다른
+/// 기기에서는 `message.user.attachments` 의 색인. 이름·경로는 원격 텍스트(데이터)다.
+class TalkAttachmentView {
+  TalkAttachmentView({
+    required this.id,
+    required this.kind,
+    required this.name,
+    required this.bytes,
+    this.mime,
+    this.path,
+    this.width,
+    this.height,
+    this.durationMs,
+    this.hasThumb = false,
+    this.localThumb,
+  });
+
+  factory TalkAttachmentView.fromInfo(TalkAttachmentInfo i) => TalkAttachmentView(
+    id: i.id,
+    kind: i.kind,
+    name: i.name,
+    bytes: i.bytes,
+    mime: i.mime,
+    path: i.path,
+    width: i.width,
+    height: i.height,
+    durationMs: i.durationMs,
+    hasThumb: i.thumb,
+  );
+
+  /// attachmentId(= 올릴 때의 uploadId).
+  final String id;
+  final TalkAttachKind kind;
+  String name;
+  int bytes;
+  String? mime;
+
+  /// 방 폴더 기준 경로(`uploads/…`). 서버가 알리기 전(보낸 직후)에는 null.
+  String? path;
+  int? width;
+  int? height;
+  int? durationMs;
+
+  /// `attach.thumb` 로 받을 수 있다.
+  bool hasThumb;
+
+  /// 이 기기가 만든 썸네일(보낸 직후, 메모리에만).
+  Uint8List? localThumb;
+
+  /// 서버의 색인으로 고친다(로컬 썸네일은 남긴다).
+  void merge(TalkAttachmentInfo i) {
+    name = i.name;
+    bytes = i.bytes;
+    mime = i.mime;
+    path = i.path;
+    width = i.width ?? width;
+    height = i.height ?? height;
+    durationMs = i.durationMs ?? durationMs;
+    hasThumb = i.thumb;
+  }
+
+  @override
+  String toString() => 'TalkAttachmentView($id, ${kind.wire})';
 }
 
 /// 이어 답하기 한 단계의 상태(휴대폰 쪽). [pending] 은 아직 차례 전(이벤트 없음).

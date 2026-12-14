@@ -20,6 +20,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../../protocol/ai_rooms.dart' show AiPhase;
+import '../../protocol/ai_talk.dart' show TalkAttachLimits;
 import '../../protocol/ai_talk_routing.dart';
 import '../../session/ai_room_model.dart';
 import '../../session/ai_rooms_controller.dart';
@@ -27,10 +28,13 @@ import '../../session/ai_talk_controller.dart';
 import '../../session/ai_talk_model.dart';
 import '../../session/pending_reply.dart';
 import '../../session/room_repository.dart';
+import '../../session/talk_uploads.dart';
+import '../attach_picker.dart';
 import '../privacy.dart';
 import '../talk_icons.dart';
 import '../talk_text.dart';
 import '../theme.dart';
+import '../widgets/attach_strip.dart';
 import '../widgets/chat_meta.dart';
 import '../widgets/dev_fake_banner.dart';
 import '../widgets/interaction_card.dart';
@@ -58,9 +62,17 @@ String? talkInputLockReason(AiTalkController t, {required bool appLocked}) {
 
 /// AI 채팅방 하나([roomId])의 화면.
 class AiTalkScreen extends StatefulWidget {
-  const AiTalkScreen({super.key, required this.repo, required this.roomId});
+  const AiTalkScreen({
+    super.key,
+    required this.repo,
+    required this.roomId,
+    this.picker = const PlatformAttachPicker(),
+  });
   final RoomRepository repo;
   final String roomId;
+
+  /// 첨부 고르기(카메라·앨범·파일). 시험은 가짜를 넣는다.
+  final TalkAttachPicker picker;
 
   @override
   State<AiTalkScreen> createState() => _AiTalkScreenState();
@@ -200,15 +212,85 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
 
   void _send() {
     final text = _input.text;
-    if (rustTrim(text).isEmpty) return;
+    final ups = talk.uploads;
+    final empty = rustTrim(text).isEmpty;
+    if (empty && ups.isEmpty) return;
     if (talkInputLockReason(talk, appLocked: _appLocked) != null) return;
+    if (ups.isNotEmpty) {
+      // 모든 칩이 끝나야 보낸다(자동으로 보내지 않음). 명령(/·!)에는 첨부를 붙일 수 없다.
+      if (!ups.allDone) return;
+      if (!empty && _isCommand(text)) {
+        _snack(talkAttachErrorLabel('attach.with_command'));
+        return;
+      }
+      if (talkAttachTextTooLongFor(text)) {
+        _snack(talkAttachTextTooLong);
+        return;
+      }
+    }
     try {
-      talk.sendMessage(text);
+      talk.sendMessage(empty ? '' : text);
       _input.value = TextEditingValue.empty;
       _jump.toLatest();
     } on Object {
       _snack('보내지 못했습니다. 글은 입력창에 남아 있습니다.');
     }
+    setState(() {});
+  }
+
+  static bool _isCommand(String text) {
+    try {
+      final body = parseTalkRouting(text).body;
+      return body.startsWith('/') || body.startsWith('!');
+    } on TalkRouteError {
+      return false;
+    }
+  }
+
+  /// + 버튼을 쓸 수 없는 이유. null 이면 쓸 수 있다.
+  String? _attachReason(String? lockReason) =>
+      lockReason ?? (talk.attachDisabled ? talkAttachDisabledReason : null);
+
+  /// + → 시트 → 고르기 → 칩. 한도(10개·종류별 크기·합)는 올리기 전에 막는다.
+  Future<void> _attach() async {
+    final from = await showTalkAttachSheet(context);
+    if (from == null || !mounted || !_present) return;
+    final ups = talk.uploads;
+    final left = TalkAttachLimits.maxPerMessage - ups.items.length;
+    if (left <= 0) {
+      _snack(talkAttachErrorLabel(TalkUploadRefusal.tooMany));
+      return;
+    }
+    final List<TalkPicked> picked;
+    try {
+      picked = switch (from) {
+        TalkPickFrom.camera => await widget.picker.camera(),
+        TalkPickFrom.library => await widget.picker.library(limit: left),
+        TalkPickFrom.files => await widget.picker.files(),
+      };
+    } on Object {
+      _snack('고르지 못했습니다');
+      return;
+    }
+    if (!mounted || !_present) return;
+    String? refused;
+    for (final p in picked) {
+      final kind = talkAttachKindOf(p.name);
+      if (kind == null) {
+        refused ??= talkAttachErrorLabel('attach.kind');
+        continue;
+      }
+      // 사진(JPEG·HEIC)의 종류별 크기는 다시 인코딩한 뒤 본다. 합계(100 MiB)는 고를 때의 크기로 지금 보고
+      // 준비가 끝나면 다시 본다.
+      final why = ups.check(kind, p.length);
+      if (why != null) {
+        refused ??= talkAttachErrorLabel(why, kind: kind);
+        if (why == TalkUploadRefusal.tooMany) break;
+        continue;
+      }
+      ups.add(p.name, kind, () => widget.picker.prepare(p, kind), declared: p.length);
+    }
+    if (refused != null) _snack(refused);
     setState(() {});
   }
 
@@ -581,6 +663,7 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
   Widget _item(TalkItem item) => switch (item) {
     TalkMessage m when m.sender == TalkSender.user => TalkUserBubble(
       item: m,
+      talk: talk,
       nameOf: _nameOf,
       onRetry: (agentId) => unawaited(_retry(m, agentId)),
       retryEnabled: talkInputLockReason(talk, appLocked: _appLocked) == null,
@@ -810,7 +893,17 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
             final targets = routing == null
                 ? null
                 : talk.laneTargets(routing.targets, routing.project);
-            final canSend = lockReason == null && rustTrim(v.text).isNotEmpty;
+            final ups = talk.uploads;
+            final uploading = ups.isNotEmpty && !ups.allDone;
+            // 첨부가 있으면 글은 12 KiB 까지(설계 §13의 6): 넘으면 입력칸 위에 한도를 보이고 막는다.
+            final tooLong = ups.isNotEmpty && talkAttachTextTooLongFor(v.text);
+            // 보내기: (글 또는 첨부) 그리고 (모든 칩이 끝남). 올리는 중이면 "올리는 중 n/m".
+            final canSend =
+                lockReason == null &&
+                (rustTrim(v.text).isNotEmpty || ups.isNotEmpty) &&
+                !uploading &&
+                !tooLong;
+            final attachReason = _attachReason(lockReason);
             // 입력 묶음(@ 제안·보내기 포함)은 "입력창 안": 바깥을 누를 때만 키보드가 내려간다.
             return TextFieldTapRegion(
               child: Column(
@@ -851,10 +944,45 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                     key: const ValueKey('talk-input-lock'),
                     style: theme.textTheme.labelSmall?.copyWith(color: p.textMuted),
                   ),
+                if (ups.isNotEmpty) ...[
+                  const SizedBox(height: Space.x1),
+                  TalkAttachStrip(
+                    uploads: ups.items,
+                    enabled: lockReason == null,
+                    onCancel: (u) => _guard(() => ups.cancel(u)),
+                    onRetry: (u) => _guard(() => ups.retry(u)),
+                  ),
+                  if (uploading)
+                    Text(
+                      '올리는 중 ${ups.doneCount}/${ups.items.length}',
+                      key: const ValueKey('talk-attach-uploading'),
+                      style: theme.textTheme.labelSmall?.copyWith(color: p.textMuted),
+                    ),
+                  // 실패한 칩의 이유(첫 번째): 합계 100 MiB 초과·크기·형식 등은 칩만 봐서는 모른다.
+                  if (ups.items.where((u) => u.state == TalkUploadState.failed).firstOrNull
+                      case final f?)
+                    Text(
+                      f.cancelStuck
+                          ? '지금은 뺄 수 없습니다(보내는 중). 잠시 뒤 ×를 다시 눌러 주세요'
+                          : talkAttachErrorLabel(f.error ?? '', kind: f.kind),
+                      key: const ValueKey('talk-attach-error'),
+                      style: theme.textTheme.labelSmall?.copyWith(color: p.warn),
+                    ),
+                  if (tooLong)
+                    Text(
+                      talkAttachTextTooLong,
+                      key: const ValueKey('talk-attach-text-too-long'),
+                      style: theme.textTheme.labelSmall?.copyWith(color: p.warn),
+                    ),
+                ],
                 const SizedBox(height: Space.x1),
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
+                    TalkAttachButton(
+                      disabledReason: attachReason,
+                      onPressed: () => unawaited(_attach()),
+                    ),
                     Expanded(
                       child: TextField(
                         key: const ValueKey('talk-input'),
@@ -926,7 +1054,12 @@ String talkListSubtitle(AiTalkController t) {
   if (m != null) {
     final String text;
     if (m.sender == TalkSender.user) {
-      text = m.secret ? '나: (비밀 입력)' : '나: ${m.text ?? ''}';
+      final body = m.text ?? '';
+      text = m.secret
+          ? '나: (비밀 입력)'
+          : body.trim().isEmpty && m.attachments.isNotEmpty
+          ? '나: (첨부 ${m.attachments.length})'
+          : '나: $body';
     } else {
       final who = t.participant(m.agentId!)?.name;
       text = '${who == null ? '' : '${displayRemoteName(who)}: '}${m.output!.text}';

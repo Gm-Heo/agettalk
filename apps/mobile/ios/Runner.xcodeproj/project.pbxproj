@@ -34,6 +34,7 @@
 		A65EC0000000000000000215 /* SecurityChannels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A65EC0000000000000000115 /* SecurityChannels.swift */; };
 		A65EC0000000000000000216 /* QrScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = A65EC0000000000000000116 /* QrScanner.swift */; };
 		A65EC0000000000000000217 /* ServerKeyHandover.swift in Sources */ = {isa = PBXBuildFile; fileRef = A65EC0000000000000000117 /* ServerKeyHandover.swift */; };
+		A65EC0000000000000000220 /* MediaPrep.swift in Sources */ = {isa = PBXBuildFile; fileRef = A65EC0000000000000000120 /* MediaPrep.swift */; };
 		A65EC0000000000000000299 /* ApprovalSigningInputTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A65EC0000000000000000199 /* ApprovalSigningInputTests.swift */; };
 /* End PBXBuildFile section */
 
@@ -96,6 +97,7 @@
 		A65EC0000000000000000115 /* SecurityChannels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecurityChannels.swift; sourceTree = "<group>"; };
 		A65EC0000000000000000116 /* QrScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QrScanner.swift; sourceTree = "<group>"; };
 		A65EC0000000000000000117 /* ServerKeyHandover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerKeyHandover.swift; sourceTree = "<group>"; };
+		A65EC0000000000000000120 /* MediaPrep.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPrep.swift; sourceTree = "<group>"; };
 		A65EC0000000000000000199 /* ApprovalSigningInputTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalSigningInputTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -162,6 +164,7 @@
 				1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */,
 				74858FAE1ED2DC5600515810 /* AppDelegate.swift */,
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
+				A65EC0000000000000000120 /* MediaPrep.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 				A65EC0000000000000000300 /* Security */,
 			);
@@ -350,6 +353,7 @@
 				74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */,
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
+				A65EC0000000000000000220 /* MediaPrep.swift in Sources */,
 				A65EC0000000000000000200 /* SecurityError.swift in Sources */,
 				A65EC0000000000000000201 /* Der.swift in Sources */,
 				A65EC0000000000000000202 /* DeviceCertificate.swift in Sources */,
