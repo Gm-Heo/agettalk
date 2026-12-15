@@ -13195,6 +13195,9 @@ pub const BROWSER_SITE_ORIGINS_MAX: usize = 8;
 pub const BROWSER_SITE_AGENTS_MAX: usize = 32;
 /// Longest user name or password.
 pub const SITE_SECRET_MAX_BYTES: usize = 1024;
+/// The shortest user name or password: a value of one or two characters would be masked
+/// wherever those characters appear in what the agent reads (B4), so it is refused at entry.
+pub const SITE_SECRET_MIN_CHARS: usize = 3;
 /// The typed confirmation of saving a login on the PC (the GUI's and the CLI's; the wire
 /// command has no confirmation field).
 pub const BROWSER_SITE_SAVE_WORD: &str = "로그인 저장";
@@ -13251,14 +13254,16 @@ validated_string!(
     is_site_label
 );
 
-/// A user name or password from the PC: 0 to [`SITE_SECRET_MAX_BYTES`] bytes without a control
-/// character, wiped when dropped, `Debug` shows nothing.
+/// A user name or password from the PC: empty (none), or [`SITE_SECRET_MIN_CHARS`] characters
+/// to [`SITE_SECRET_MAX_BYTES`] bytes without a control character; wiped when dropped, `Debug`
+/// shows nothing.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct SiteSecret(Zeroizing<String>);
 
 impl SiteSecret {
     pub fn new(s: Zeroizing<String>) -> Result<Self, ProtoError> {
-        if s.len() <= SITE_SECRET_MAX_BYTES && !s.chars().any(char::is_control) {
+        let short = !s.is_empty() && s.chars().count() < SITE_SECRET_MIN_CHARS;
+        if s.len() <= SITE_SECRET_MAX_BYTES && !short && !s.chars().any(char::is_control) {
             Ok(Self(s))
         } else {
             Err(ProtoError::Invalid("SiteSecret"))
@@ -13407,9 +13412,9 @@ mod browser_site_tests {
         assert!(!d.contains("PW-SECRET-X") && !d.contains("me-USER-X"), "{d}");
         assert_eq!(add.password.expose(), "PW-SECRET-X");
         for bad in [
-            r#"{"label":"Bank","origins":["https://bank.example"],"username":"a","password":"b\n","allowedAgents":[],"headed":false,"alsoAllowOrigins":[],"tosChecked":true}"#,
-            r#"{"label":"Bank","origins":["https://bank example"],"username":"a","password":"b","allowedAgents":[],"headed":false,"alsoAllowOrigins":[],"tosChecked":true}"#,
-            r#"{"label":"Bank","origins":["https://bank.example"],"username":"a","password":"b","allowedAgents":[],"headed":false,"alsoAllowOrigins":[],"tosChecked":true,"httpAllowed":true}"#,
+            r#"{"label":"Bank","origins":["https://bank.example"],"username":"abc","password":"bcd\n","allowedAgents":[],"headed":false,"alsoAllowOrigins":[],"tosChecked":true}"#,
+            r#"{"label":"Bank","origins":["https://bank example"],"username":"abc","password":"bcd","allowedAgents":[],"headed":false,"alsoAllowOrigins":[],"tosChecked":true}"#,
+            r#"{"label":"Bank","origins":["https://bank.example"],"username":"abc","password":"bcd","allowedAgents":[],"headed":false,"alsoAllowOrigins":[],"tosChecked":true,"httpAllowed":true}"#,
         ] {
             assert!(serde_json::from_str::<BrowserSiteAdd>(bad).is_err(), "{bad}");
         }

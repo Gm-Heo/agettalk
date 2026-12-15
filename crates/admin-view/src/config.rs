@@ -2453,7 +2453,7 @@ pub enum Expect {
     /// A backup's passphrase: 12 to 1024 bytes, no control character. A secret: drawn masked,
     /// kept only in `Zeroizing` buffers, never printed.
     Passphrase,
-    /// A saved login's user name or password: 1 to 1024 bytes, no control character. A secret
+    /// A saved login's user name or password: 3 characters to 1024 bytes, no control character. A secret
     /// like [`Expect::Passphrase`].
     SiteSecret,
 }

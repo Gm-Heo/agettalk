@@ -10306,3 +10306,20 @@ fn browser_site_commands_decode_strictly_and_never_show_a_value() {
         }
     }
 }
+
+/// B4: a user name or password of one or two characters is refused at entry (it would be masked
+/// wherever those characters appear); empty means none.
+#[test]
+fn a_site_secret_has_three_characters_at_least() {
+    use bridge_admin::proto::{SITE_SECRET_MIN_CHARS, SiteSecret};
+    use zeroize::Zeroizing;
+    let new = |s: &str| SiteSecret::new(Zeroizing::new(s.to_owned()));
+    assert_eq!(SITE_SECRET_MIN_CHARS, 3);
+    assert!(new("").is_ok_and(|s| s.is_empty()));
+    for short in ["a", "ab", "éé"] {
+        assert!(new(short).is_err(), "{short}");
+    }
+    for ok in ["abc", "ééé", "pässwörd"] {
+        assert!(new(ok).is_ok(), "{ok}");
+    }
+}
