@@ -285,16 +285,79 @@ class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with Widget
     widget.changes.removeListener(_onChanged);
     _lock?.removeListener(_onLock);
     _overlay?.cancel();
+    _dropImage();
     _closeView();
     PrivacyChannel.releaseSecure();
     super.dispose();
   }
 
-  /// 그린 프레임을 ack 한다(그린 다음 화면 갱신 뒤).
+  /// 디코드된 프레임을 ack 한다(그것이 그려진 다음 화면 갱신 뒤).
   void _shown(int frameId) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && !_closing) talk.browserFrameShown(frameId);
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  /// 보이는 프레임의 그림. 쥐고 있다가 바뀌거나 닫을 때 그림 캐시에서 뺀다(프레임이 쌓이지 않게).
+  /// [_img]: 마지막으로 그리라고 한 것, [_shownImg]: 마지막으로 디코드된 것(gapless 로 보이는 것).
+  ImageProvider<Object>? _img;
+  ImageProvider<Object>? _shownImg;
+  int _imgId = 0;
+  int _imgW = 0;
+  ImageStream? _imgStream;
+  ImageStreamListener? _imgListener;
+
+  /// [f] 를 [cw] 너비로 디코드할 그림. 디코드되면 그 프레임을 ack 하고 앞 그림을 캐시에서 뺀다.
+  ImageProvider<Object> _imageFor(BuildContext context, TalkBrowserFrame f, int cw) {
+    final cur = _img;
+    if (cur != null && _imgId == f.frameId && _imgW == cw) return cur;
+    // 아직 디코드되지 않은 앞 그림은 보인 적이 없다: 바로 뺀다.
+    if (cur != null && !identical(cur, _shownImg)) unawaited(cur.evict());
+    final next = ResizeImage.resizeIfNeeded(cw, null, MemoryImage(f.jpeg));
+    final id = f.frameId;
+    _unlisten();
+    final stream = next.resolve(createLocalImageConfiguration(context));
+    void settle({required bool ok}) {
+      if (!identical(_imgStream, stream)) return;
+      _unlisten();
+      if (ok) {
+        final old = _shownImg;
+        _shownImg = next;
+        if (old != null) unawaited(old.evict());
+        _shown(id);
+      } else {
+        unawaited(next.evict());
+      }
+    }
+
+    final l = ImageStreamListener((_, _) => settle(ok: true), onError: (_, _) => settle(ok: false));
+    _imgStream = stream;
+    _imgListener = l;
+    _img = next;
+    _imgId = id;
+    _imgW = cw;
+    stream.addListener(l);
+    return next;
+  }
+
+  void _unlisten() {
+    final s = _imgStream;
+    final l = _imgListener;
+    _imgStream = null;
+    _imgListener = null;
+    if (s != null && l != null) s.removeListener(l);
+  }
+
+  void _dropImage() {
+    _unlisten();
+    for (final i in {?_img, ?_shownImg}) {
+      unawaited(i.evict());
+    }
+    _img = null;
+    _shownImg = null;
+    _imgId = 0;
+    _imgW = 0;
   }
 
   @override
@@ -364,7 +427,18 @@ class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with Widget
               ),
             ],
             const SizedBox(height: Space.x3),
-            Flexible(child: _frameArea(context, p, theme, mode, frame, action, error)),
+            Flexible(
+              child: _frameArea(
+                context,
+                p,
+                theme,
+                mode,
+                frame,
+                action,
+                error,
+                mine?.stale ?? false,
+              ),
+            ),
           ],
         ),
       ),
@@ -379,6 +453,7 @@ class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with Widget
     TalkBrowserFrame? frame,
     TalkBrowserAction? action,
     String? error,
+    bool stale,
   ) {
     Widget placeholder(String text, {bool spin = false, Key? key}) => Container(
       key: key,
@@ -403,11 +478,16 @@ class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with Widget
         ],
       ),
     );
+    // 보이지 않는 그림은 쥐고 있지 않는다.
+    if (frame == null || error != null || stale || mode == TalkBrowserMode.off) _dropImage();
     if (error != null) {
       return placeholder(
         error == 'open' ? '지금은 볼 수 없습니다' : talkErrorLabel(error),
         key: const ValueKey('talk-browser-error'),
       );
+    }
+    if (stale) {
+      return placeholder('연결 끊김', key: const ValueKey('talk-browser-stale'));
     }
     if (mode == TalkBrowserMode.off) {
       return placeholder('브라우저 닫힘', key: const ValueKey('talk-browser-off'));
@@ -419,7 +499,6 @@ class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with Widget
         key: const ValueKey('talk-browser-waiting'),
       );
     }
-    final id = frame.frameId;
     return LayoutBuilder(
       builder: (context, box) {
         final ratio = frame.width / frame.height;
@@ -436,18 +515,17 @@ class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with Widget
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  Image.memory(
-                    frame.jpeg,
+                  Image(
                     key: const ValueKey('talk-browser-frame'),
+                    image: _imageFor(
+                      context,
+                      frame,
+                      math.max(1, math.min(frame.width, (w * dpr).round())),
+                    ),
                     gaplessPlayback: true,
                     fit: BoxFit.fill,
-                    cacheWidth: math.max(1, math.min(frame.width, (w * dpr).round())),
                     filterQuality: FilterQuality.medium,
                     excludeFromSemantics: true,
-                    frameBuilder: (context, child, f, _) {
-                      if (f != null) _shown(id);
-                      return child;
-                    },
                     errorBuilder: (context, _, _) => ColoredBox(color: p.surfaceAlt),
                   ),
                   if (action != null)

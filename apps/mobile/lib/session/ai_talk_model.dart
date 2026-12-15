@@ -752,6 +752,13 @@ class TalkBrowserView {
   /// 보기 명령의 오류(표시용).
   String? error;
 
+  /// 이 보기에 마지막으로 무엇(상태·프레임)이 온 때(단조 시계). Bridge 는 열린 보기에 몇 초마다 상태를
+  /// 다시 보낸다.
+  Duration heardAt = Duration.zero;
+
+  /// [BrowserLimits.viewSilence] 동안 아무것도 오지 않았다: "연결 끊김", 지난 화면은 버렸다.
+  bool stale = false;
+
   @override
   String toString() => 'TalkBrowserView($agentId, ${frame?.frameId})';
 }

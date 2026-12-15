@@ -69,16 +69,60 @@ extension AiTalkBrowser on AiTalkController {
       _TalkPending(MessageTypes.browserViewOpen, agentId),
     );
     _browserViewSends.add(now);
-    _browserView = TalkBrowserView(agentId);
+    _browserView = TalkBrowserView(agentId)..heardAt = now;
+    _armBrowserWatch(BrowserLimits.viewSilence);
     _changed?.call();
+  }
+
+  /// 열린 보기에 무엇이 왔다(상태·프레임): 감시를 다시 건다.
+  void _browserHeard(TalkBrowserView v) {
+    v
+      ..heardAt = _clock()
+      ..stale = false;
+    _armBrowserWatch(BrowserLimits.viewSilence);
+  }
+
+  void _armBrowserWatch(Duration after) {
+    _browserWatch?.cancel();
+    _browserWatch = _timer(after, _browserWatchFired);
+  }
+
+  /// [BrowserLimits.viewSilence] 동안 아무것도 오지 않았다: "연결 끊김"으로 두고 지난 화면을 버린다(멈춘
+  /// 화면을 지금 화면처럼 보이지 않는다). 다시 오면 풀린다.
+  void _browserWatchFired() {
+    _browserWatch = null;
+    final v = _browserView;
+    if (v == null || v.stale) return;
+    final quiet = _clock() - v.heardAt;
+    if (quiet < BrowserLimits.viewSilence) {
+      _armBrowserWatch(BrowserLimits.viewSilence - quiet);
+      return;
+    }
+    v
+      ..stale = true
+      ..frame = null
+      ..action = null
+      ..actionAt = null;
+    _changed?.call();
+  }
+
+  void _stopBrowserWatch() {
+    _browserWatch?.cancel();
+    _browserWatch = null;
   }
 
   /// 보기를 닫는다(시트를 닫음·앱이 뒤로 감·잠금). 연결돼 있으면 Bridge 에도 알린다. 잠겨 있어도 보낸다
   /// (보이는 것을 줄이는 쪽이다).
   void closeBrowserView() {
+    if (_dropBrowserView()) _changed?.call();
+  }
+
+  /// [closeBrowserView] 없이 알림. 보기가 있었으면 true.
+  bool _dropBrowserView() {
     final v = _browserView;
-    if (v == null) return;
+    if (v == null) return false;
     _browserView = null;
+    _stopBrowserWatch();
     _forgetAcks();
     if (online && supported && group != null) {
       try {
@@ -90,7 +134,7 @@ extension AiTalkBrowser on AiTalkController {
         // 보내지 못했다: Bridge 는 ack 없는 보기를 30초 뒤 닫는다.
       }
     }
-    _changed?.call();
+    return true;
   }
 
   /// 화면이 [frameId] 프레임을 그렸다: ack 를 보낸다(다음 프레임은 그 뒤에 온다). 답은 없다.
@@ -214,6 +258,7 @@ extension AiTalkBrowser on AiTalkController {
     }
     final v = _browserView;
     if (v == null || v.agentId != s.agentId) return;
+    _browserHeard(v);
     if (pend?.type == MessageTypes.browserViewOpen && pend?.ref == s.agentId) {
       v
         ..opened = true
@@ -232,6 +277,7 @@ extension AiTalkBrowser on AiTalkController {
     final v = _browserView;
     // 보기를 연 기기에만 온다. 이 보기의 에이전트가 아니거나 잠겼으면 버린다(ack 하지 않는다).
     if (v == null || _locked || v.agentId != f.agentId) return;
+    _browserHeard(v);
     final prev = v.frame;
     if (prev != null && f.frameId <= prev.frameId) return;
     v.frame = f;
@@ -388,6 +434,7 @@ extension AiTalkBrowser on AiTalkController {
   /// 온다. 진행 중인 서명은 버리고, 요청 카드는 `sync.complete` 뒤 Bridge 가 다시 보낸다.
   void _browserLinkDown() {
     _browserView = null;
+    _stopBrowserWatch();
     _browserAckCrids.clear();
     _browserViewSends.clear();
     _browserStates.clear();
@@ -423,9 +470,10 @@ extension AiTalkBrowser on AiTalkController {
     }
   }
 
-  /// 방을 닫는다(목록에서 빠짐·저장소 종료).
+  /// 방을 닫는다(목록에서 빠짐·저장소 종료). 열린 보기는 연결돼 있으면 Bridge 에도 닫는다.
   void _browserForget() {
-    _browserView = null;
+    _dropBrowserView();
+    _stopBrowserWatch();
     _browserAckCrids.clear();
     _browserStates.clear();
     _browserCreds.clear();

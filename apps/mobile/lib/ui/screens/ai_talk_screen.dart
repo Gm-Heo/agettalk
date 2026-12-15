@@ -185,6 +185,9 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
   @override
   void dispose() {
     repo.removeListener(_onAutoStarted);
+    // 방을 떠난다: 열린 브라우저 보기도 닫는다(트리가 잠긴 동안 알리지 않도록 지금 작업 뒤에).
+    final ctl = _ctl;
+    if (ctl != null && ctl.browserView != null) scheduleMicrotask(ctl.closeBrowserView);
     _ctl?.roomClosed();
     _lock?.removeListener(_onLock);
     _input.removeListener(_keepDraft);

@@ -5,16 +5,12 @@ import 'dart:typed_data';
 import 'package:agettalk/protocol/protocol.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../support/browser_jpeg.dart';
+
 const _room = 'room-talk-1';
 const _agent = 'agent-claude';
 
-Uint8List jpegBytes([int n = 64]) {
-  final b = Uint8List(n);
-  b.setAll(0, [0xff, 0xd8, 0xff, 0xe0]);
-  b[n - 2] = 0xff;
-  b[n - 1] = 0xd9;
-  return b;
-}
+Uint8List jpegBytes([int n = 64]) => browserJpeg(400, 300, length: n);
 
 Map<String, Object?> stateP({
   String state = 'agent',
@@ -129,6 +125,21 @@ void main() {
       for (final bad in [
         frameP(jpeg: png),
         frameP(jpeg: noEnd),
+        // The header says another size, or has no SOF before the image data.
+        frameP(jpeg: browserJpeg(200, 300)),
+        frameP(
+          jpeg: Uint8List.fromList([
+            0xff,
+            0xd8,
+            0xff,
+            0xda,
+            0,
+            2,
+            ...List.filled(40, 0),
+            0xff,
+            0xd9,
+          ]),
+        ),
         frameP(jpeg: jpegBytes(BrowserLimits.maxJpegBytes + 1)),
         {...frameP(), 'jpeg': '***'},
         frameP(w: 0),

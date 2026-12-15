@@ -12,6 +12,7 @@ import 'package:agettalk/session/ai_talk_model.dart';
 import 'package:agettalk/session/room_repository.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../support/browser_jpeg.dart';
 import '../support/fake_bridge.dart';
 import '../support/fake_timers.dart';
 import '../support/talk_frames.dart';
@@ -20,13 +21,7 @@ const epochA = '0123456789abcdef0123456789abcdef';
 const requestId = 'bcr-0123456789abcdef0123456789abcdef';
 const siteId = 'site-0123456789abcdef0123456789abcdef';
 
-Uint8List jpeg([int n = 32]) {
-  final b = Uint8List(n);
-  b.setAll(0, [0xff, 0xd8, 0xff, 0xe0]);
-  b[n - 2] = 0xff;
-  b[n - 1] = 0xd9;
-  return b;
-}
+Uint8List jpeg() => browserJpeg(320, 200);
 
 Map<String, Object?> browserState({
   String state = 'agent',
@@ -243,6 +238,61 @@ void main() {
       await pumpEventQueue();
       expect(h.talk.browserView, isNull);
       expect(h.talk.browserStates, isEmpty);
+    });
+
+    test(
+      'silence for 15 s marks the view stale and drops the last frame; the next state heals it',
+      () async {
+        final h = H();
+        addTearDown(h.repo.dispose);
+        await h.connect();
+        h.talk.openBrowserView(agentClaude);
+        await h.ev(
+          'browser.state',
+          browserState(),
+          crid: h.bridge.crid(h.bridge.last('browser.view.open')),
+        );
+        await h.ev('browser.frame', browserFrame(1));
+        h.timers.advance(const Duration(seconds: 10));
+        // The Bridge's keepalive resets the watch.
+        await h.ev('browser.state', browserState());
+        h.timers.advance(const Duration(seconds: 14));
+        expect(h.talk.browserView!.stale, isFalse);
+        expect(h.talk.browserView!.frame, isNotNull);
+        h.timers.advance(const Duration(seconds: 2));
+        expect(h.talk.browserView!.stale, isTrue);
+        expect(h.talk.browserView!.frame, isNull, reason: 'a frozen picture is not shown as live');
+        await h.ev('browser.state', browserState());
+        expect(h.talk.browserView!.stale, isFalse);
+        await h.ev('browser.frame', browserFrame(2));
+        expect(h.talk.browserView!.frame!.frameId, 2);
+      },
+    );
+
+    test(
+      'a frame whose JPEG header disagrees with w/h is never shown (strict: the link ends)',
+      () async {
+        final h = H();
+        addTearDown(h.repo.dispose);
+        await h.connect();
+        h.talk.openBrowserView(agentClaude);
+        await h.ev('browser.frame', {...browserFrame(1), 'w': 321});
+        expect(h.talk.browserView?.frame, isNull);
+      },
+    );
+
+    test('closing the room closes the view on the Bridge too', () async {
+      final h = H();
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      h.talk.openBrowserView(agentClaude);
+      final talk = h.talk;
+      talk.dispose();
+      expect(h.bridge.payload(h.bridge.last('browser.view.close')), {
+        'roomId': talkGroup,
+        'agentId': agentClaude,
+      });
+      expect(talk.browserView, isNull);
     });
 
     test('a refused open leaves an error on the view', () async {

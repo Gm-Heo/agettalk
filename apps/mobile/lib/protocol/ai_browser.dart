@@ -44,6 +44,9 @@ abstract final class BrowserLimits {
 
   /// `browser.view.open|close` 분당 상한(Rust `VIEW_COMMANDS_PER_MINUTE`).
   static const int viewCommandsPerMinute = 60;
+
+  /// 열린 보기에 이만큼 아무것도 오지 않으면 "연결 끊김"(Bridge 는 5초마다 상태를 다시 보낸다).
+  static const Duration viewSilence = Duration(seconds: 15);
 }
 
 /// `browser.state.state`.
@@ -255,6 +258,10 @@ class TalkBrowserFrame extends TalkBrowserPayload {
     if (jpeg.length > BrowserLimits.maxJpegBytes || !isBrowserJpeg(jpeg)) {
       throw const ProtocolException.invalid('browser.frame.jpeg: not a JPEG');
     }
+    // 머리(SOF)가 말하는 크기가 w·h 와 같아야 한다(동작 좌표가 그 크기를 기준으로 한다).
+    if (browserJpegSize(jpeg) != (w, h)) {
+      throw const ProtocolException.invalid('browser.frame.jpeg: size differs from w/h');
+    }
     return TalkBrowserFrame(
       roomId: r.protocolId('roomId'),
       agentId: r.protocolId('agentId'),
@@ -279,6 +286,36 @@ bool isBrowserJpeg(Uint8List b) =>
     b[2] == 0xff &&
     b[b.length - 2] == 0xff &&
     b[b.length - 1] == 0xd9;
+
+/// 첫 SOF 마커가 말하는 (너비, 높이). 그 앞에서 형식이 틀리거나 SOF 가 없으면 null.
+(int, int)? browserJpegSize(Uint8List b) {
+  var i = 2;
+  while (i + 4 <= b.length) {
+    if (b[i] != 0xff) return null;
+    final m = b[i + 1];
+    if (m == 0xff) {
+      i++;
+      continue;
+    }
+    if (m == 0x01 || (m >= 0xd0 && m <= 0xd8)) {
+      i += 2;
+      continue;
+    }
+    // 영상 자료(SOS)나 끝(EOI)이 SOF 보다 먼저 왔다.
+    if (m == 0xd9 || m == 0xda) return null;
+    final len = (b[i + 2] << 8) | b[i + 3];
+    if (len < 2 || i + 2 + len > b.length) return null;
+    final sof = m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc;
+    if (sof) {
+      if (len < 8) return null;
+      final h = (b[i + 5] << 8) | b[i + 6];
+      final w = (b[i + 7] << 8) | b[i + 8];
+      return (w, h);
+    }
+    i += 2 + len;
+  }
+  return null;
+}
 
 // ---------------------------------------------------------------- saved logins (§13.9)
 

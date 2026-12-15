@@ -178,6 +178,9 @@ class AiTalkController {
   /// 기다리는 `browser.view.ack` 의 요청 id(답이 없어 오류 답만 맡는다, 몇 개만).
   final List<String> _browserAckCrids = [];
 
+  /// 열린 보기의 감시(아무것도 오지 않음, [BrowserLimits.viewSilence]).
+  Timer? _browserWatch;
+
   /// 이 연결에서 작업·스케줄 명령이 `feature.disabled` 를 받았다(그 부분을 숨긴다).
   bool orchDisabled = false;
   bool schedDisabled = false;
@@ -889,6 +892,8 @@ class AiTalkController {
 
   /// 방이 목록에서 빠졌거나 저장소가 닫힌다. 본문을 지우고 더 보내지 않는다.
   void dispose() {
+    // 연결을 놓기 전에: 열린 보기는 Bridge 에서도 닫는다.
+    _browserForget();
     _link = null;
     roomClosed();
     _pending.clear();
@@ -898,7 +903,6 @@ class AiTalkController {
     _orphanSteps.clear();
     _exchangeGmid = null;
     _orchReset();
-    _browserForget();
     _imagesForget();
     uploads.clear();
     _attachForget();

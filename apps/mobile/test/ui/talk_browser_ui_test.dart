@@ -11,6 +11,7 @@ import 'package:agettalk/ui/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../support/browser_jpeg.dart';
 import '../support/fake_bridge.dart';
 import '../support/talk_frames.dart';
 
@@ -23,13 +24,7 @@ Future<void> flush(WidgetTester t, [int n = 4]) async {
   }
 }
 
-Uint8List jpeg() {
-  final b = Uint8List(32);
-  b.setAll(0, [0xff, 0xd8, 0xff, 0xe0]);
-  b[30] = 0xff;
-  b[31] = 0xd9;
-  return b;
-}
+Uint8List jpeg() => browserJpeg(320, 200);
 
 class Ui {
   Ui({bool view = true}) {
@@ -147,6 +142,32 @@ void main() {
     expect(h.bridge.ofType('browser.view.close').length, 1);
     expect(h.repo.talks.room(talkGroup)!.browserView, isNull);
     await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('nothing from the Bridge for 15 s shows "연결 끊김"', (t) async {
+    phone(t);
+    final h = Ui();
+    await h.online(t);
+    await t.pumpWidget(h.app());
+    await flush(t);
+    await h.ev(t, 'browser.state', h.state('idle'));
+    await t.tap(find.byKey(const ValueKey('talk-browser-row-$agentClaude')));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 400));
+    await h.ev(
+      t,
+      'browser.state',
+      h.state('idle'),
+      crid: h.bridge.crid(h.bridge.last('browser.view.open')),
+    );
+    expect(find.byKey(const ValueKey('talk-browser-stale')), findsNothing);
+    h.now += const Duration(seconds: 16);
+    await t.pump(const Duration(seconds: 16));
+    await flush(t);
+    expect(find.byKey(const ValueKey('talk-browser-stale')), findsOneWidget);
+    expect(find.text('연결 끊김'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+    await flush(t);
   });
 
   testWidgets('going to the background closes the view', (t) async {
