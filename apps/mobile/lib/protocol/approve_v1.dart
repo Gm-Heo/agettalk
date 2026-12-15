@@ -237,6 +237,11 @@ abstract final class ApproveV1Gates {
   };
 
   static bool signable(ChallengeKind k) => !gated.contains(k) || enabled.contains(k);
+
+  /// [signable], 그리고 Bridge 가 `browser.credential.v1` 을 알리면([browserCredential]) 저장된 로그인
+  /// 승인도 켠다(Bridge 쪽 `browser_credentials` 게이트가 켜져 있을 때만 알린다; 2026-12-16).
+  static bool signableWith(ChallengeKind k, {required bool browserCredential}) =>
+      signable(k) || (browserCredential && k == ChallengeKind.browserCredential);
 }
 
 /// Rust `bridge_rooms::tasks` 상수(서명 문구).

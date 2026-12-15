@@ -39,7 +39,7 @@ import '../protocol/envelope.dart';
 import '../protocol/incoming_event.dart';
 import '../protocol/message_types.dart';
 import '../protocol/rooms.dart'
-    show ApprovalChallenge, ChallengeKind, OrchChallengeLimits, RoomCommands;
+    show ApprovalChallenge, BrowserChallengeLimits, ChallengeKind, OrchChallengeLimits, RoomCommands;
 import '../security/approval_key.dart';
 import '../security/security_exception.dart';
 import 'ai_room_model.dart';
@@ -53,6 +53,7 @@ import 'talk_uploads.dart';
 
 part 'ai_talk_orch.dart';
 part 'ai_talk_attach.dart';
+part 'ai_talk_browser.dart';
 
 class _TalkPending {
   const _TalkPending(this.type, [this.ref]);
@@ -147,6 +148,35 @@ class AiTalkController {
 
   /// 연결된 Bridge 가 `ai.activity.v1`(lane 의 도구 목록)을 알린다. 그때만 `activity.watch` 를 보낸다.
   bool supportsActivity = false;
+
+  /// 연결된 Bridge 가 `browser.view.v1`(에이전트 브라우저 실시간 보기, §13.10)을 알린다. 그때만
+  /// `activity.watch{browser:true}`·`browser.view.*` 를 보낸다.
+  bool supportsBrowserView = false;
+
+  /// 연결된 Bridge 가 `browser.credential.v1`(저장된 로그인 승인, §13.9)을 알린다. 그때만 그 서명을 켠다.
+  bool supportsBrowserCredential = false;
+
+  // ---- 에이전트 브라우저 (§13.9·§13.10, ai_talk_browser.dart)
+
+  /// 에이전트마다 마지막 `browser.state`(off 는 지운다). 메모리에만, 연결·잠금 때 지운다.
+  final Map<String, TalkBrowserState> _browserStates = {};
+
+  /// 이 기기의 보기(하나). 없으면 null.
+  TalkBrowserView? _browserView;
+
+  /// 저장된 로그인 요청(requestId → 항목, 받은 순서).
+  final LinkedHashMap<String, TalkBrowserCredItem> _browserCreds = LinkedHashMap();
+
+  /// 기억한 승인 목록(`browser.credential.approvals`). 받기 전이면 null.
+  List<TalkBrowserApproval>? browserApprovals;
+  bool browserApprovalsLoading = false;
+  String? browserApprovalsError;
+
+  /// 이 기기의 이 연결에서 `browser.view.open|close` 를 보낸 때(분당 상한, 단조 시계).
+  final List<Duration> _browserViewSends = [];
+
+  /// 기다리는 `browser.view.ack` 의 요청 id(답이 없어 오류 답만 맡는다, 몇 개만).
+  final List<String> _browserAckCrids = [];
 
   /// 이 연결에서 작업·스케줄 명령이 `feature.disabled` 를 받았다(그 부분을 숨긴다).
   bool orchDisabled = false;
@@ -798,6 +828,8 @@ class AiTalkController {
     bool supportsOrch = false,
     bool supportsSched = false,
     bool supportsActivity = false,
+    bool supportsBrowserView = false,
+    bool supportsBrowserCredential = false,
     String? bridgeId,
   }) {
     _link = link;
@@ -807,6 +839,8 @@ class AiTalkController {
     this.supportsOrch = supportsGroup && supportsOrch;
     this.supportsSched = supportsGroup && supportsSched;
     this.supportsActivity = supportsGroup && supportsActivity;
+    this.supportsBrowserView = this.supportsActivity && supportsBrowserView;
+    this.supportsBrowserCredential = supportsGroup && supportsBrowserCredential;
     // `feature.disabled` 는 그 연결의 것이다(PC 에서 다시 켰을 수 있다).
     orchDisabled = false;
     schedDisabled = false;
@@ -825,6 +859,7 @@ class AiTalkController {
     _link = null;
     _autoLinkReset();
     _orchDisconnected();
+    _browserLinkDown();
     _pending.clear();
     _projectsRequest = null;
     _pageRequest = null;
@@ -863,6 +898,7 @@ class AiTalkController {
     _orphanSteps.clear();
     _exchangeGmid = null;
     _orchReset();
+    _browserForget();
     _imagesForget();
     uploads.clear();
     _attachForget();
@@ -884,6 +920,7 @@ class AiTalkController {
     uploads.clear();
     _locked = true;
     _orchLock();
+    _browserLock();
     _imagesForget();
     _attachForget();
     _items.clear();
@@ -1106,6 +1143,7 @@ class AiTalkController {
       historyLocked = true;
       _exchangeGmid = null;
     }
+    if (_browserError(p, code)) return true;
     if (_orchError(p, code)) return true;
     switch (p.type) {
       case MessageTypes.groupInvite:
@@ -1163,6 +1201,8 @@ class AiTalkController {
         _onGroupState(p, crid);
       case TalkParticipantState():
         _onParticipant(p, ev.envelope.timestamp);
+      case TalkBrowserPayload():
+        _onBrowser(p, crid);
       case TalkParticipantActivity():
         _onActivity(p, ev.envelope.timestamp);
       case TalkRouteErrorEvent():
@@ -1269,7 +1309,7 @@ class AiTalkController {
   void _watchActivity() {
     if (!supportsActivity || !online || group == null) return;
     _send(
-      TalkCommands.activityWatch(roomId),
+      TalkCommands.activityWatch(roomId, browser: supportsBrowserView),
       const _TalkPending(MessageTypes.activityWatch),
     );
   }

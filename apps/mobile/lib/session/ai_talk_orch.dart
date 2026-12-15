@@ -740,6 +740,16 @@ extension AiTalkOrch on AiTalkController {
     if (g == null || r.roomId != g || _locked) return;
     final pend = crid == null ? null : _pending[crid];
     final ref = pend?.ref;
+    // 저장된 로그인 승인(`browser.credential`, requestId = 요청 ID). 끝은 `browser.credential.update`.
+    if (pend?.type == MessageTypes.approvalSign && ref is TalkBrowserCredItem) {
+      if (ref.requestId != r.requestId) return;
+      _pending.remove(crid);
+      final f = ref.flow;
+      if (f != null && f.stage == TalkSignStage.signSent && f.challenge?.requestId == r.requestId) {
+        f.stage = TalkSignStage.done;
+      }
+      return;
+    }
     // 확인 카드의 답(`agent.confirm`, requestId = cardId). 카드의 끝은 `confirm.card.update` 가 알린다.
     if (pend?.type == MessageTypes.approvalSign && ref is TalkConfirmCardItem) {
       if (ref.cardId != r.requestId) return;
@@ -1096,7 +1106,8 @@ extension AiTalkOrch on AiTalkController {
         ref is! TalkSignable ||
         (p.type != MessageTypes.taskApprove &&
             p.type != MessageTypes.scheduleApprove &&
-            p.type != MessageTypes.confirmAnswer)) {
+            p.type != MessageTypes.confirmAnswer &&
+            p.type != MessageTypes.browserCredentialApprove)) {
       lastError = TalkOrchCodes.unsolicited;
       _changed?.call();
       return;
@@ -1124,7 +1135,7 @@ extension AiTalkOrch on AiTalkController {
     f
       ..challenge = c
       ..challengeReceivedAt = _clock();
-    if (!ApproveV1Gates.signable(c.kind) && !_allowGated) {
+    if (!_signable(c.kind) && !_allowGated) {
       // 대조까지는 했다(화면은 묶인 값을 보여 줄 수 있다). 게이트가 꺼진 종류라 서명하지 않는다.
       f
         ..stage = TalkSignStage.refused
@@ -1154,6 +1165,7 @@ extension AiTalkOrch on AiTalkController {
       final TalkTaskItem t => _matchesTask(c, t),
       final TalkScheduleCardItem k => _matchesCard(c, k),
       final TalkConfirmCardItem k => _matchesConfirm(c, k),
+      final TalkBrowserCredItem k => _matchesBrowserCred(c, k),
       _ => false,
     };
   }
@@ -1269,7 +1281,7 @@ extension AiTalkOrch on AiTalkController {
     if (f == null || c == null || f.stage != TalkSignStage.challenged) {
       throw StateError('no challenge is waiting');
     }
-    if (!ApproveV1Gates.signable(c.kind) && !_allowGated) {
+    if (!_signable(c.kind) && !_allowGated) {
       throw StateError('this approval kind is not enabled');
     }
     if (!f.shown) throw StateError('challenge was not shown');
@@ -1343,7 +1355,8 @@ extension AiTalkOrch on AiTalkController {
     final c = f.challenge;
     if (!online ||
         c == null ||
-        !_items.any((e) => identical(e, item)) ||
+        !(_items.any((e) => identical(e, item)) ||
+            (item is TalkBrowserCredItem && identical(_browserCreds[item.requestId], item))) ||
         !_challengeMatches(c, item)) {
       f
         ..stage = TalkSignStage.voided

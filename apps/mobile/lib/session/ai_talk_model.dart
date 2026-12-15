@@ -12,6 +12,7 @@ library;
 import 'dart:typed_data';
 
 import '../protocol/ai_talk.dart';
+import '../protocol/approve_v1.dart' show BrowserRememberScope;
 import '../protocol/json_guard.dart';
 import '../protocol/rooms.dart' show ApprovalChallenge;
 import 'ai_room_model.dart' show AiDelivery, AiOutputItem;
@@ -702,6 +703,57 @@ class TalkConfirmCardItem extends TalkItem with TalkSignable {
 
   @override
   String toString() => 'TalkConfirmCardItem($cardId, ${state.wire})';
+}
+
+// ---------------------------------------------------------------- 에이전트 브라우저 (§13.9·§13.10)
+
+/// 저장된 로그인 사용 요청 하나(`browser.credential.request`)와 그 끝. 타임라인에 넣지 않는다(비영속,
+/// `sync.complete` 뒤 Bridge 가 다시 보낸다). 사용자 이름·비밀번호는 없다.
+class TalkBrowserCredItem with TalkSignable {
+  TalkBrowserCredItem(this.request);
+
+  /// 마지막 요청(같은 requestId 로 다시 오면 바뀐다).
+  TalkBrowserCredRequest request;
+
+  /// `pending` / `approved` / `rejected` / `cancelled` (`browser.credential.update`).
+  TalkBrowserCredState state = TalkBrowserCredState.pending;
+
+  /// 이 기기에서 고른 기억 기간(`browser.credential.approve` 를 보냈다). challenge 대조에 쓴다.
+  BrowserRememberScope? chosen;
+
+  String get requestId => request.requestId;
+
+  /// 아직 답하지 않은 요청(승인·거절 버튼을 보인다).
+  bool get awaiting => state == TalkBrowserCredState.pending;
+
+  @override
+  String toString() => 'TalkBrowserCredItem($requestId, ${state.wire})';
+}
+
+/// 이 기기의 에이전트 브라우저 보기(하나만). 프레임은 메모리에만, 마지막 한 장만 둔다.
+class TalkBrowserView {
+  TalkBrowserView(this.agentId);
+
+  final String agentId;
+
+  /// `browser.view.open` 의 답(`browser.state`)을 받았다.
+  bool opened = false;
+
+  /// 마지막 프레임(보인 뒤 ack 한다).
+  TalkBrowserFrame? frame;
+
+  /// 마지막으로 받은 동작과 받은 때(단조 시계). 화면이 잠깐 보인다.
+  TalkBrowserAction? action;
+  Duration? actionAt;
+
+  /// 이미 ack 한 프레임(같은 프레임을 두 번 ack 하지 않는다).
+  int acked = 0;
+
+  /// 보기 명령의 오류(표시용).
+  String? error;
+
+  @override
+  String toString() => 'TalkBrowserView($agentId, ${frame?.frameId})';
 }
 
 /// 작업 한 줄(`task.state`). 지시문은 없다(이벤트가 싣지 않음).

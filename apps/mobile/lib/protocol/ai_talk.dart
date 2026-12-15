@@ -26,6 +26,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart' show sha256;
 
 import 'ai_rooms.dart';
+import 'approve_v1.dart' show BrowserRememberScope, BrowserShownOrigin, browserCredentialText, isBrowserHidingChar;
 import 'envelope.dart';
 import 'ids.dart' show formatRfc3339;
 import 'json_guard.dart';
@@ -37,6 +38,7 @@ import 'ai_talk_routing.dart';
 part 'ai_talk_history.dart';
 part 'ai_orch.dart';
 part 'ai_talk_attach.dart';
+part 'ai_browser.dart';
 
 /// §12 상한(괄호 안은 근거).
 abstract final class TalkLimits {
@@ -1331,6 +1333,11 @@ const Set<String> talkOnlyTypes = {
   MessageTypes.attachGetResult,
   MessageTypes.relayStep,
   MessageTypes.talkExchange,
+  MessageTypes.browserState,
+  MessageTypes.browserFrame,
+  MessageTypes.browserCredentialRequest,
+  MessageTypes.browserCredentialUpdate,
+  MessageTypes.browserCredentialApprovals,
 };
 
 /// 단체방 이벤트 디코더. 단체방·lane 형식이 아니면 null(그러면 §10·§11 디코더가 본다).
@@ -1350,7 +1357,10 @@ TalkPayload? decodeTalkPayload(Envelope e) {
 /// type + payload 만으로 푼다(기록 안의 이벤트도 같은 규칙). 단체방 형식이 아니면 null.
 TalkPayload? decodeTalkFrame(String type, Map<String, Object?> p) =>
     // 작업·스케줄(§13). 같은 이름의 §11 이벤트는 `approval.resolved` 하나이며 형식으로 나눈다.
-    decodeOrchFrame(type, p) ?? _decodeAttachFrame(type, p) ?? _decodeGroupFrame(type, p);
+    decodeOrchFrame(type, p) ??
+    _decodeAttachFrame(type, p) ??
+    _decodeBrowserFrame(type, p) ??
+    _decodeGroupFrame(type, p);
 
 TalkPayload? _decodeGroupFrame(String type, Map<String, Object?> p) => switch (type) {
   MessageTypes.participantState => TalkParticipantState.fromPayload(p),
@@ -1452,10 +1462,11 @@ abstract final class TalkCommands {
   }
 
   /// 이 방 lane 들의 도구 목록(`participant.activity`)을 받겠다(§12.2 `activity.watch`, 답은
-  /// `room.state`). Bridge 가 `ai.activity.v1` 을 알릴 때만 보낸다.
-  static Envelope activityWatch(String roomId) {
+  /// `room.state`). Bridge 가 `ai.activity.v1` 을 알릴 때만 보낸다. [browser] 는 에이전트 브라우저 상태
+  /// (`browser.state`, §13.10)도 받겠다는 뜻이며 Bridge 가 `browser.view.v1` 을 알릴 때만 켠다.
+  static Envelope activityWatch(String roomId, {bool browser = false}) {
     _id('roomId', roomId);
-    return _cmd(MessageTypes.activityWatch, {'roomId': roomId});
+    return _cmd(MessageTypes.activityWatch, {'roomId': roomId, if (browser) 'browser': true});
   }
 
   /// 수동 한도 표시(`limited_manual`). [until] 은 켤 때만, [now] 보다 뒤이고 30일 이내.
