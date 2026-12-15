@@ -262,6 +262,8 @@ pub struct LaunchOptions {
     pub user_data_dir: PathBuf,
     pub first_reply_timeout: Duration,
     pub call_timeout: Duration,
+    /// More switches (the egress proxy's), placed before the start page. Never a sandbox switch.
+    pub extra_args: Vec<OsString>,
 }
 
 impl LaunchOptions {
@@ -270,6 +272,7 @@ impl LaunchOptions {
             user_data_dir,
             first_reply_timeout: FIRST_REPLY_TIMEOUT,
             call_timeout: crate::cdp::DEFAULT_CALL_TIMEOUT,
+            extra_args: Vec::new(),
         }
     }
 }
@@ -301,7 +304,17 @@ impl std::fmt::Debug for RunningBrowser {
 /// Start `edge` (consumed: the hold ends once the start is verified).
 pub async fn launch(edge: SystemEdge, opts: &LaunchOptions) -> Result<RunningBrowser, LaunchError> {
     let cwd = HeldDir::open(&opts.user_data_dir)?;
-    let args = browser_args(&opts.user_data_dir);
+    let mut args = browser_args(&opts.user_data_dir);
+    if opts
+        .extra_args
+        .iter()
+        .any(|a| a.to_string_lossy().contains("sandbox"))
+    {
+        return Err(LaunchError::BadArgument);
+    }
+    let start_page = args.pop();
+    args.extend(opts.extra_args.iter().cloned());
+    args.extend(start_page);
     let spawned = platform::spawn(
         edge.exe.canonical_path(),
         &args,

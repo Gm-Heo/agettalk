@@ -30,6 +30,12 @@ struct Counters {
     page_text: Mutex<String>,
     /// A page operation sleeps this long.
     slow: Mutex<Duration>,
+    /// A start sleeps this long.
+    launch_slow: Mutex<Duration>,
+    /// Starts fail.
+    launch_fails: AtomicBool,
+    /// The connection is gone: every browser reads dead.
+    gone: AtomicBool,
 }
 
 struct FakeEngine(Arc<Counters>);
@@ -47,6 +53,13 @@ impl Engine for FakeEngine {
         Box::pin(async move {
             assert!(profile_dir.is_dir(), "the manager made the folder");
             c.launches.fetch_add(1, Ordering::SeqCst);
+            let slow = *c.launch_slow.lock().unwrap();
+            if !slow.is_zero() {
+                tokio::time::sleep(slow).await;
+            }
+            if c.launch_fails.load(Ordering::SeqCst) {
+                return Err(EngineError::Unavailable("no browser".into()));
+            }
             c.profiles.lock().unwrap().push(profile_dir);
             let b: Arc<dyn Browser> = Arc::new(FakeBrowser {
                 c,
@@ -64,7 +77,7 @@ impl Browser for FakeBrowser {
         Box::pin(std::future::ready(Ok(p)))
     }
     fn has_exited(&self) -> bool {
-        self.dead.load(Ordering::SeqCst)
+        self.dead.load(Ordering::SeqCst) || self.c.gone.swap(false, Ordering::SeqCst)
     }
     fn kill(&self) {
         self.dead.store(true, Ordering::SeqCst);
@@ -90,6 +103,11 @@ impl Page for FakePage {
                 tokio::time::sleep(slow).await;
             }
             let text = c.page_text.lock().unwrap().clone();
+            if text == "GONE" {
+                // What a closed CDP pipe looks like: the call fails, the browser reads dead.
+                c.gone.store(true, Ordering::SeqCst);
+                return Err(EngineError::Gone);
+            }
             Ok(match call {
                 C::Navigate { url } => OpResult::Page { url, title: text },
                 C::Snapshot(_) => OpResult::Snapshot {
@@ -241,7 +259,14 @@ async fn scheme_and_host_rules_refuse_before_any_start() {
 #[tokio::test]
 async fn clipboard_keys_are_refused() {
     let fx = fx();
-    for k in ["Ctrl+C", "Ctrl+V", "Ctrl+X", "Meta+V"] {
+    for k in [
+        "Ctrl+C",
+        "Ctrl+V",
+        "Ctrl+X",
+        "Meta+V",
+        "Shift+Delete",
+        "Ctrl+Shift+Delete",
+    ] {
         let o = call(
             &fx,
             "lane-1",
@@ -261,6 +286,26 @@ async fn clipboard_keys_are_refused() {
     )
     .await;
     assert!(!o.is_error);
+    let o = call(
+        &fx,
+        "lane-1",
+        "s1",
+        Tool::BrowserPressKey,
+        json!({ "key": "Delete" }),
+    )
+    .await;
+    assert!(!o.is_error, "plain Delete is no clipboard key");
+    // Insert is no key the tool takes; the guard refuses its chords anyway.
+    let k = |s: &str| browser_tools::parse_key(s).unwrap();
+    let mut ins = k("Delete");
+    ins.code = "Insert".into();
+    ins.modifiers = 8;
+    assert!(super::manager::is_clipboard_chord(&ins));
+    ins.modifiers = 2;
+    assert!(super::manager::is_clipboard_chord(&ins));
+    ins.modifiers = 0;
+    assert!(!super::manager::is_clipboard_chord(&ins));
+    assert!(!super::manager::is_clipboard_chord(&k("Shift+A")));
 }
 
 #[tokio::test]
@@ -487,4 +532,71 @@ async fn stop_refuses_new_starts() {
     let o = call(&fx, "lane-1", "s1", Tool::BrowserSnapshot, json!({})).await;
     assert_eq!(code(&o), Some("browser.unavailable"));
     assert_eq!(fx.c.launches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_emergency_lock_during_a_start_is_not_followed_by_another_start() {
+    let fx = fx();
+    *fx.c.launch_slow.lock().unwrap() = Duration::from_millis(300);
+    let m = fx.m.clone();
+    let t = tokio::spawn(async move {
+        let c = browser_tools::parse(
+            Tool::BrowserNavigate,
+            json!({ "url": "https://example.com/" }),
+        )
+        .unwrap();
+        let tools: &dyn BrowserTools = &m;
+        tools
+            .call(binding("lane-1", "s1"), Tool::BrowserNavigate, c)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fx.c.launches.load(Ordering::SeqCst), 1);
+    fx.m.kill_all();
+    let o = t.await.unwrap();
+    assert_eq!(code(&o), Some("browser.session_ended"), "{o:?}");
+    settle().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        fx.c.launches.load(Ordering::SeqCst),
+        1,
+        "no start after the lock"
+    );
+    assert!(!fx.m.is_running());
+}
+
+#[tokio::test]
+async fn a_failed_start_is_not_retried_at_once() {
+    let fx = fx();
+    fx.c.launch_fails.store(true, Ordering::SeqCst);
+    let nav = json!({ "url": "https://example.com/" });
+    let o = call(&fx, "lane-1", "s1", Tool::BrowserNavigate, nav.clone()).await;
+    assert_eq!(code(&o), Some("browser.unavailable"));
+    let o = call(&fx, "lane-2", "s2", Tool::BrowserNavigate, nav).await;
+    assert_eq!(code(&o), Some("browser.unavailable"));
+    assert_eq!(fx.c.launches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_browser_found_dead_after_a_call_is_killed_at_once() {
+    let fx = fx();
+    let nav = json!({ "url": "https://example.com/" });
+    assert!(
+        !call(&fx, "lane-1", "s1", Tool::BrowserNavigate, nav.clone())
+            .await
+            .is_error
+    );
+    // The page reports the connection gone and the browser looks dead.
+    *fx.c.page_text.lock().unwrap() = "GONE".into();
+    let o = call(&fx, "lane-1", "s1", Tool::BrowserSnapshot, json!({})).await;
+    assert_eq!(code(&o), Some("browser.gone"));
+    assert_eq!(fx.c.kills.load(Ordering::SeqCst), 1);
+    assert!(!fx.m.is_running());
+    *fx.c.page_text.lock().unwrap() = String::new();
+    assert!(
+        !call(&fx, "lane-1", "s1", Tool::BrowserNavigate, nav)
+            .await
+            .is_error
+    );
+    assert_eq!(fx.c.launches.load(Ordering::SeqCst), 2);
 }

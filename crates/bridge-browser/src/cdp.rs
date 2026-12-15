@@ -23,7 +23,9 @@ use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 /// Largest frame accepted from the browser. Screenshots and accessibility trees are the big
-/// ones; a bigger frame closes the connection (fail closed).
+/// ones; a bigger frame is skipped (never buffered): a reply fails its call with
+/// [`CdpError::FrameTooLarge`], an event is dropped and counted. The connection stays up, so a
+/// page cannot cut the Bridge off the browser by producing a huge value.
 pub const MAX_FRAME: usize = 64 * 1024 * 1024;
 /// Events buffered for the consumer. When full, further events are dropped and counted
 /// ([`Connection::dropped_events`]); replies are never dropped.
@@ -55,10 +57,33 @@ pub struct Event {
     pub params: Value,
 }
 
+/// What the decoder yields.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Frame {
+    Data(Vec<u8>),
+    /// A frame over [`MAX_FRAME`], skipped; the call id if its start shows one.
+    TooLarge(Option<u64>),
+}
+
+/// Bytes kept of a skipped frame, to read its call id.
+const SKIP_HEAD: usize = 64;
+
 /// Splits the byte stream from the browser into frames.
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    /// Inside a frame over the limit: its first bytes.
+    skipping: Option<Vec<u8>>,
+}
+
+/// The id of a reply from its first bytes (`{"id":12,...`; Chromium writes it first).
+fn head_id(head: &[u8]) -> Option<u64> {
+    let rest = head.strip_prefix(b"{\"id\":")?;
+    let n = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if n == 0 || n >= rest.len() || rest[n] != b',' {
+        return None;
+    }
+    std::str::from_utf8(&rest[..n]).ok()?.parse().ok()
 }
 
 impl FrameDecoder {
@@ -67,23 +92,33 @@ impl FrameDecoder {
     }
 
     /// Append `bytes`; return every complete frame (without its NUL).
-    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, CdpError> {
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<Frame> {
         let mut out = Vec::new();
         let mut rest = bytes;
-        while let Some(i) = rest.iter().position(|b| *b == 0) {
-            if self.buf.len() + i > MAX_FRAME {
-                return Err(CdpError::FrameTooLarge);
+        loop {
+            let end = rest.iter().position(|b| *b == 0);
+            let part = &rest[..end.unwrap_or(rest.len())];
+            if self.skipping.is_none() && self.buf.len() + part.len() > MAX_FRAME {
+                let mut head = std::mem::take(&mut self.buf);
+                head.truncate(SKIP_HEAD);
+                self.buf = Vec::new();
+                self.skipping = Some(head);
             }
-            let mut frame = std::mem::take(&mut self.buf);
-            frame.extend_from_slice(&rest[..i]);
-            out.push(frame);
+            if let Some(head) = &mut self.skipping {
+                let room = SKIP_HEAD.saturating_sub(head.len()).min(part.len());
+                head.extend_from_slice(&part[..room]);
+            } else {
+                self.buf.extend_from_slice(part);
+            }
+            let Some(i) = end else {
+                return out;
+            };
+            match self.skipping.take() {
+                Some(head) => out.push(Frame::TooLarge(head_id(&head))),
+                None => out.push(Frame::Data(std::mem::take(&mut self.buf))),
+            }
             rest = &rest[i + 1..];
         }
-        if self.buf.len() + rest.len() > MAX_FRAME {
-            return Err(CdpError::FrameTooLarge);
-        }
-        self.buf.extend_from_slice(rest);
-        Ok(out)
     }
 }
 
@@ -321,14 +356,23 @@ fn reader_loop<R: Read>(mut r: R, events: mpsc::Sender<Event>, inner: std::sync:
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        let Ok(frames) = dec.push(&buf[..n]) else {
-            break;
-        };
+        let frames = dec.push(&buf[..n]);
         let Some(i) = inner.upgrade() else {
             return;
         };
         for f in frames {
-            dispatch(&i, &events, &f);
+            match f {
+                Frame::Data(f) => dispatch(&i, &events, &f),
+                Frame::TooLarge(Some(id)) => {
+                    let p = i.pending.lock().ok().and_then(|mut p| p.remove(&id));
+                    if let Some(p) = p {
+                        let _ = p.tx.send(Err(CdpError::FrameTooLarge));
+                    }
+                }
+                Frame::TooLarge(None) => {
+                    i.dropped_events.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
     if let Some(i) = inner.upgrade() {
@@ -622,20 +666,42 @@ mod tests {
     #[test]
     fn frames_split_on_nul_across_chunks() {
         let mut d = FrameDecoder::new();
-        assert!(d.push(b"{\"a\"").unwrap().is_empty());
-        let f = d.push(b":1}\0{\"b\":2}\0{\"c\"").unwrap();
-        assert_eq!(f, vec![b"{\"a\":1}".to_vec(), b"{\"b\":2}".to_vec()]);
-        let f = d.push(b":3}\0").unwrap();
-        assert_eq!(f, vec![b"{\"c\":3}".to_vec()]);
-        assert!(d.push(b"").unwrap().is_empty());
+        assert!(d.push(b"{\"a\"").is_empty());
+        let f = d.push(b":1}\0{\"b\":2}\0{\"c\"");
+        assert_eq!(
+            f,
+            vec![
+                Frame::Data(b"{\"a\":1}".to_vec()),
+                Frame::Data(b"{\"b\":2}".to_vec())
+            ]
+        );
+        let f = d.push(b":3}\0");
+        assert_eq!(f, vec![Frame::Data(b"{\"c\":3}".to_vec())]);
+        assert!(d.push(b"").is_empty());
     }
 
     #[test]
-    fn oversized_frame_fails() {
+    fn oversized_frame_is_skipped() {
         let mut d = FrameDecoder::new();
+        assert!(d.push(b"{\"id\":42,\"result\":\"").is_empty());
         let big = vec![b'x'; MAX_FRAME];
-        assert!(d.push(&big).is_ok());
-        assert!(matches!(d.push(b"x"), Err(CdpError::FrameTooLarge)));
+        assert!(d.push(&big).is_empty());
+        assert!(d.push(&big).is_empty());
+        assert!(d.buf.is_empty(), "nothing of it is kept");
+        assert_eq!(
+            d.push(b"\"}\0{\"id\":43,\"result\":{}}\0"),
+            vec![
+                Frame::TooLarge(Some(42)),
+                Frame::Data(b"{\"id\":43,\"result\":{}}".to_vec())
+            ]
+        );
+        // An event: no id.
+        let mut big = b"{\"method\":\"X\",\"params\":\"".to_vec();
+        big.resize(MAX_FRAME + 10, b'y');
+        big.push(0);
+        assert_eq!(d.push(&big), vec![Frame::TooLarge(None)]);
+        assert_eq!(head_id(b"{\"id\":7,"), Some(7));
+        assert_eq!(head_id(b"{\"id\":7"), None);
     }
 
     #[test]

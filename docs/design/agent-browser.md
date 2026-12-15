@@ -3,7 +3,7 @@
 2026-12-15 · Owner-approved design; this file records the final decisions and what is built so far. Steps 1–3
 built the core: crate `crates/bridge-browser` (origin rule, CDP pipe transport, Edge launch, redaction), a Job
 Object / parent-death helper in `bridge-os`, and four build gates in `bridge-rooms/src/features.rs`, all **off**.
-Step 4 added the request policy (`policy.rs`), the process-wide spawn lock, the profile flag `mcp.browser`, the
+Step 4 added the request policy (`policy.rs`), a start with no inheritable handle, the profile flag `mcp.browser`, the
 daemon's browser manager (`crates/bridge-daemon/src/browser/`) and the MCP `browser_*` tools (§5). The credential
 store and `browser_fill_credential`, the phone approval, the PC registration screen and the live view come in
 later steps. `THREAT_MODEL.md` is not updated yet.
@@ -51,8 +51,10 @@ before saving. Refusing a legitimate `*.example.co` style name is fail-safe (the
    encryption, one character per call), a case change of non-ASCII letters, or the value rendered as text in a
    **screenshot or the live view**. Worse, page JavaScript run by the agent can read `input.value` and send it to
    a server. After a fill, every http(s) request of the context is held to the filled site (B8), so that path
-   needs the site itself (or an `alsoAllowOrigins` entry) to receive it. **WebSocket and WebRTC traffic is not
-   seen by CDP `Fetch`** and is not blocked; a filled credential must still be treated as readable by the agent
+   needs the site itself (or an `alsoAllowOrigins` entry) to receive it. WebSocket and WebRTC traffic is not
+   seen by CDP `Fetch`; it goes through the egress proxy (item 7), which refuses private addresses but does
+   **not** apply the after-fill lock (it cannot tell which context a connection is for), so after a fill a
+   WebSocket can still reach any public host. A filled credential must still be treated as readable by the agent
    that asked for the fill.
 2. **Wildcard subdomain takeover.** `*.example.com` trusts every present and future subdomain: a dangling DNS
    record (an expired cloud app, a deleted bucket) or a user-content subdomain lets a third party receive the
@@ -60,26 +62,47 @@ before saving. Refusing a legitimate `*.example.co` style name is fail-safe (the
 3. **Headless detection.** Removing `HeadlessEdg` from the UA and hints does not hide headless mode from
    fingerprinting (`navigator.webdriver`, missing plugins, GPU and window metrics). Sites may refuse or
    challenge the login; this is accepted, no stealth patches are applied.
-4. **Handle inheritance window (Windows).** The two child-side pipe ends are inheritable for the duration of one
-   `CreateProcessW` call. Another Bridge thread calling `CreateProcessW` with `bInheritHandles` and no handle list
-   in that window would inherit them and could read CDP traffic, including a fill. Step 4: the browser start holds
-   `bridge_os::spawn_lock::hold()` from making them inheritable until the child ends are closed. **Every other
-   spawner that inherits handles without a handle list must take the same lock.** Checked 2026-12-15: the daemon
-   has no such spawner outside tests (`std::process::Command` appears only in tests; `portable-pty` starts the AI
-   CLIs with `bInheritHandles = FALSE`). A new `std::process::Command` in the daemon must take the lock.
+4. **Handle inheritance: closed (Windows).** No handle is ever inheritable: the child is created suspended with
+   `bInheritHandles = FALSE`, the two pipe ends are duplicated into it, and their values are written over a
+   fixed-width placeholder in its command line before it runs (`launch/windows.rs`). Its environment is an
+   explicit minimal block (system folders, `PATH`, `TEMP`/`TMP` in the profile folder). The earlier spawn lock
+   is gone.
 5. **No Authenticode check yet.** `msedge.exe` is trusted by location (`Program Files`, admin-writable), the hold
    without write sharing, and the file ID of the running image. A `WinVerifyTrust` check of the Microsoft signer
    is a TODO in `launch.rs`.
 6. **Linux `PR_SET_PDEATHSIG` follows the spawning thread.** `launch` must be called from a long-lived thread
    (a Tokio worker, not `spawn_blocking`), or the browser dies early (fails closed). macOS relies on the pipe
    closing and the process-group kill on drop.
-7. **Hostnames are not resolved.** The private-host rule looks at the URL only: a public name that resolves to a
-   loopback or private address (DNS rebinding) is not caught.
+7. **Egress proxy (closed: names resolving to private addresses, WebSocket, WebRTC, preconnects).** Every
+   connection of the browser goes through `bridge_browser::proxy` (`--proxy-server=http://127.0.0.1:<random
+   port>`, `--proxy-bypass-list=<-loopback>`, `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`). It
+   resolves each name itself, refuses the connection if any address is not public (`policy::is_private_ip`:
+   loopback, RFC 1918, link-local, CGNAT, 192.0.0.0/24, 198.18/15, multicast, 240/4, IPv6 ULA, site-local,
+   multicast, documentation, and the IPv4 inside mapped, NAT64 and 6to4 addresses) or the name is local,
+   unless the owner listed that host and port; connects to the address it checked (no second lookup), never
+   to itself, and answers every proxied http request with `Connection: close` (no reuse for another host).
+   Residual: no per-launch credential (any local process can use the proxy port while it runs; it only lets
+   through what the browser may reach anyway); UDP WebRTC is disabled rather than checked; the after-fill lock
+   is not applied to WebSockets (item 1).
 8. **Screenshots are not scanned.** A filled user name (or any value the page shows as text) can be read from a
    `browser_screenshot`; password fields show dots.
-9. **Popups and frames are policed, not refused.** Every new target is paused at start (`waitForDebuggerOnStart`)
-   until its `Fetch` interception is on; one whose set-up fails is closed (pages) or left paused (frames,
-   workers). Not exercised against a real Edge in step 4 (only the fake engine is tested).
+9. **Popups, frames and workers are policed, not refused.** Every new target is paused at start
+   (`waitForDebuggerOnStart`, browser level with an explicit filter, and again inside every page, frame and
+   worker session, so nested workers are paused too) until its `Fetch` interception is on; only `page`,
+   `iframe`, `worker`, `shared_worker` and `service_worker` run, any other kind stays paused; one whose set-up
+   fails is closed (pages) or left paused. Checked against the real Edge (`tests/browser_live.rs`): popups to an
+   unlisted origin never connect, a nested dedicated worker runs and its fetch obeys the after-fill lock, a
+   redirect hop is refused. A dedicated worker has no `Fetch` domain in Edge 159 (`Fetch.enable` is not found); its requests are
+   paused by its owner frame's interception, which the live test checks (nested worker fetch after a fill). A
+   same-origin popup opened by a click is reported about 5 s late by Edge (the click returns after it); it is still
+   paused and policed.
+11. **Clipboard.** Ctrl/Meta+C/X/V, Shift+Delete and Ctrl/Shift+Insert are refused as keys; `clipboard-read` and
+   `clipboard-write` are denied per context (`Browser.setPermission`). Page script can still call
+   `document.execCommand('copy')` after a user-like gesture from `browser_click`.
+12. **Huge page values.** A CDP frame over 64 MiB is skipped, not buffered: its call fails
+   (`the page produced too much data`) and the connection stays up. A closed connection marks the browser dead;
+   the manager kills it at once and the next call starts a fresh one. Page text is masked first and then cut to
+   48 KiB for the agent.
 10. **Unix code not compiled here.** `launch/unix.rs` and `bridge_os::parent_death` were written without a Unix
    target on the development machine; they must be checked on a Mac/Linux host before the gate opens.
 
@@ -120,13 +143,18 @@ before saving. Refusing a legitimate `*.example.co` style name is fail-safe (the
 - Manual, opt-in: `cargo test -p bridge-browser --test edge_live -- --ignored` starts the real system Edge,
   navigates to a `data:` page, takes a JPEG and a PNG screenshot, checks the page UA has no `Headless`, and checks
   that dropping the handle kills the process.
-- Step 4 unit tests: `bridge-browser` `policy` (scheme, host, after-fill decisions), `bridge-os` `spawn_lock`,
-  `bridge-rooms` `exec_profile` (the flag is inside the digest only when set), `bridge-storage`
+- Step 4 unit tests: `bridge-browser` `policy` (scheme, host, after-fill decisions), `bridge-browser` `launch::windows` (pipe argument width, environment block),
+  `bridge-browser` `proxy` (targets, a real proxied round trip, `Connection: close`), `cdp` (an oversized frame is
+  skipped), `bridge-rooms` `exec_profile` (the flag is inside the digest only when set), `bridge-storage`
   `exec_profiles`, `bridge-admin` (`AiMcpAccess` optional key), `bridge-daemon` `browser::tests` (fake engine:
   lazy start, URL refusals before any start, clipboard keys, idle eviction and browser exit, busy contexts kept,
   emergency kill and profile wipe, lane-end cleanup, human driver, timeout, stop, nonce framing and masking of
-  snapshot/script/title), `mcp::` (tools/list with the switch, naming test, closed schemas, image content),
+  snapshot/script/title, no start after an emergency lock during a start, no immediate retry of a failed start,
+  a dead browser killed at once), `mcp::` (tools/list with the switch, naming test, closed schemas, image content),
   `mcp_cred` (browser tools only for browser profiles; every revocation path tells the manager), `rooms::exec`
-  (turning the browser on needs the word). **The CDP engine (`cdp_engine.rs`) has not been run against a real
-  Edge**: target auto-attach, `Fetch` on all resource types, a11y snapshot, tabs and key events need a live check
-  before the gate opens.
+  (turning the browser on needs the word).
+- Live, opt-in: `cargo test -p bridge-daemon --test browser_live -- --ignored --nocapture` drives the real system
+  Edge through the MCP tool entry point against local test servers (owner-listed loopback origins): every tool,
+  nonce framing and masking, popups, downloads denied, WebSocket/preconnect to an unlisted origin never
+  connecting, nested worker and redirect hops, the after-fill lock, human driver, idle exit, kill on drop, no
+  leftover `msedge` or profile folder.

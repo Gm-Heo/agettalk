@@ -26,8 +26,11 @@ percent-encoding.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Pipes",
     "Win32_System_Threading",
+    # `NtQueryInformationProcess`: the suspended child's command line gets its pipe handle values.
+    "Wdk_System_Threading",
 ] }
 
 [target.'cfg(unix)'.dependencies]

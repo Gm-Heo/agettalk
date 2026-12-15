@@ -55,8 +55,6 @@ pub mod job;
 /// Linux: `PR_SET_PDEATHSIG` for a child started by the Bridge (agent browser).
 #[cfg(target_os = "linux")]
 pub mod parent_death;
-/// All platforms: the process-wide lock around spawns that inherit handles (agent browser).
-pub mod spawn_lock;
 
 #[cfg(unix)]
 pub mod child;

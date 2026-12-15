@@ -326,7 +326,7 @@ impl Live {
             .filter(|_| bridge_rooms::features::build_enabled(Feature::McpBrowser))
             .map(|dir| {
                 let m = BrowserManager::new(
-                    Arc::new(CdpEngine),
+                    Arc::new(CdpEngine::default()),
                     dir,
                     crate::browser::Limits::default(),
                 );

@@ -4,13 +4,16 @@
 //! The only `unsafe` of this crate on Windows is here: single Win32 calls, each with a `SAFETY`
 //! comment.
 //!
-//! Handle inheritance: only the two child-side pipe ends are inheritable, and only between the
-//! moment they are marked so and the return of `CreateProcessW` (they are closed right after).
-//! The child gets exactly those two (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). The window is held
-//! under `bridge_os::spawn_lock`, which every other spawner of the Bridge that inherits handles
-//! without a handle list must take too (`std::process::Command` does; portable-pty does not
-//! inherit). A spawner that ignores the rule could still inherit them (docs/design/
-//! agent-browser.md "Residual risks").
+//! **No handle is ever inheritable.** The child is created suspended with `bInheritHandles =
+//! FALSE` and a command line whose pipe handle values are a fixed-width placeholder of zeros.
+//! The two child-side pipe ends are then duplicated into the child (`DuplicateHandle`), and
+//! their values are written over the placeholder in the child's own command line (its process
+//! parameters, read through `NtQueryInformationProcess`) before its first instruction runs; the
+//! loader reads the command line only after `ResumeThread`. So no other spawner of the Bridge
+//! can ever pick the pipes up, whatever it inherits.
+//!
+//! **Environment:** an explicit, minimal block (system folders, `PATH` of the system folders,
+//! `TEMP`/`TMP` in the profile folder), never the Bridge's own environment.
 #![allow(unsafe_code)]
 
 use std::ffi::{OsStr, OsString};
@@ -21,15 +24,16 @@ use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 
 use bridge_os::job::KillOnCloseJob;
+use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
-    HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, UNICODE_STRING, WAIT_OBJECT_0,
 };
+use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+    GetCurrentProcess, PROCESS_INFORMATION, RTL_USER_PROCESS_PARAMETERS, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
 use super::{LaunchError, Spawned};
@@ -75,56 +79,181 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     })
 }
 
-fn set_inheritable(h: &OwnedHandle) -> io::Result<()> {
-    // SAFETY: the handle is open for the call.
-    if unsafe { SetHandleInformation(h.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
-        == 0
-    {
+/// Digits of one handle value in the command line (a `u64` has at most 20).
+const HANDLE_DIGITS: usize = 20;
+
+fn io_pipes_arg(read: usize, write: usize) -> String {
+    format!(
+        "--remote-debugging-io-pipes={read:0w$},{write:0w$}",
+        w = HANDLE_DIGITS
+    )
+}
+
+/// `h` duplicated into `process` (not inheritable there either); its value in the child.
+fn duplicate_into(process: &OwnedHandle, h: &OwnedHandle) -> io::Result<usize> {
+    let mut out: HANDLE = std::ptr::null_mut();
+    // SAFETY: both process handles and the source handle are open for the call; `out` is
+    // writable. The copy lives in the child (we never use or close it here).
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            h.as_raw_handle(),
+            process.as_raw_handle(),
+            &mut out,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(out as usize)
+}
+
+/// `PROCESS_BASIC_INFORMATION` (only the PEB address is used).
+#[repr(C)]
+struct BasicInfo {
+    exit_status: i32,
+    peb: usize,
+    affinity_mask: usize,
+    base_priority: i32,
+    pid: usize,
+    parent_pid: usize,
+}
+
+fn read_bytes(process: &OwnedHandle, addr: usize, out: &mut [u8]) -> io::Result<()> {
+    let mut n = 0usize;
+    // SAFETY: the process handle is open; `out` is writable for its length; a read of another
+    // process's memory cannot touch ours beyond `out`.
+    let ok = unsafe {
+        ReadProcessMemory(
+            process.as_raw_handle(),
+            addr as *const _,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            &mut n,
+        )
+    };
+    if ok == 0 || n != out.len() {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-/// A `PROC_THREAD_ATTRIBUTE_LIST` with room for one attribute, deleted on drop.
-struct AttrList {
-    // `usize` units: the list must be pointer aligned.
-    buf: Vec<usize>,
-    initialized: bool,
+/// Write `to` over the one occurrence of `from` (same length) in the suspended child's command
+/// line.
+fn patch_command_line(process: &OwnedHandle, from: &[u16], to: &[u16]) -> io::Result<()> {
+    let bad = |m: &str| io::Error::other(m.to_owned());
+    if from.len() != to.len() || from.is_empty() {
+        return Err(bad("placeholder length"));
+    }
+    let mut info = BasicInfo {
+        exit_status: 0,
+        peb: 0,
+        affinity_mask: 0,
+        base_priority: 0,
+        pid: 0,
+        parent_pid: 0,
+    };
+    let mut len = 0u32;
+    // SAFETY: the process handle is open; `info` is a writable buffer of the size passed, laid
+    // out as `PROCESS_BASIC_INFORMATION`.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.as_raw_handle(),
+            ProcessBasicInformation,
+            (&raw mut info).cast(),
+            size_of::<BasicInfo>() as u32,
+            &mut len,
+        )
+    };
+    if status < 0 || info.peb == 0 {
+        return Err(bad("no process information"));
+    }
+    // `PEB.ProcessParameters`: after 4 bytes (padded to a pointer) and three pointers.
+    let mut p = [0u8; size_of::<usize>()];
+    read_bytes(process, info.peb + 4 * size_of::<usize>(), &mut p)?;
+    let params = usize::from_ne_bytes(p);
+    if params == 0 {
+        return Err(bad("no process parameters"));
+    }
+    let mut raw = [0u8; size_of::<RTL_USER_PROCESS_PARAMETERS>()];
+    read_bytes(process, params, &mut raw)?;
+    // SAFETY: `raw` holds the bytes of an `RTL_USER_PROCESS_PARAMETERS` (plain data, any bit
+    // pattern is valid); read unaligned.
+    let rp: RTL_USER_PROCESS_PARAMETERS = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
+    let cl: UNICODE_STRING = rp.CommandLine;
+    // `Flags` (third `u32`) bit 0: normalized (absolute pointers); else offsets from `params`.
+    let flags = u32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    let buf = if flags & 1 == 1 {
+        cl.Buffer as usize
+    } else {
+        params + cl.Buffer as usize
+    };
+    let units = usize::from(cl.Length) / 2;
+    if buf == 0 || units < from.len() {
+        return Err(bad("no command line"));
+    }
+    let mut bytes = vec![0u8; units * 2];
+    read_bytes(process, buf, &mut bytes)?;
+    let line: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_ne_bytes(*c))
+        .collect();
+    let mut hits = line
+        .windows(from.len())
+        .enumerate()
+        .filter(|(_, w)| *w == from)
+        .map(|(i, _)| i);
+    let (Some(at), None) = (hits.next(), hits.next()) else {
+        return Err(bad("the placeholder is not there exactly once"));
+    };
+    let mut n = 0usize;
+    // SAFETY: the process handle is open and the child is suspended; the target range lies
+    // inside its command line buffer (checked against its length above); `to` is readable.
+    let ok = unsafe {
+        WriteProcessMemory(
+            process.as_raw_handle(),
+            (buf + at * 2) as *const _,
+            to.as_ptr().cast(),
+            to.len() * 2,
+            &mut n,
+        )
+    };
+    if ok == 0 || n != to.len() * 2 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
-impl AttrList {
-    fn new() -> io::Result<Self> {
-        let mut size: usize = 0;
-        // SAFETY: the documented size query: a null list and a valid size pointer. It fails
-        // with ERROR_INSUFFICIENT_BUFFER and sets `size`.
-        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
-        if size == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut list = AttrList {
-            buf: vec![0usize; size.div_ceil(size_of::<usize>())],
-            initialized: false,
-        };
-        // SAFETY: `buf` is writable, aligned and at least `size` bytes.
-        if unsafe { InitializeProcThreadAttributeList(list.ptr(), 1, 0, &mut size) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        list.initialized = true;
-        Ok(list)
-    }
-
-    fn ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.buf.as_mut_ptr().cast()
-    }
-}
-
-impl Drop for AttrList {
-    fn drop(&mut self) {
-        if self.initialized {
-            // SAFETY: the list was initialised by `InitializeProcThreadAttributeList`.
-            unsafe { DeleteProcThreadAttributeList(self.ptr()) };
+/// The child's environment: `NAME=value\0...\0\0`, sorted by name (case-insensitive).
+fn environment_block(temp: &OsStr) -> Vec<u16> {
+    let mut vars: Vec<(OsString, OsString)> = Vec::new();
+    for k in ["SystemRoot", "windir", "SystemDrive"] {
+        if let Some(v) = std::env::var_os(k) {
+            vars.push((k.into(), v));
         }
     }
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let mut path = root.clone();
+    path.push(r"\System32;");
+    path.push(&root);
+    vars.push(("PATH".into(), path));
+    vars.push(("TEMP".into(), temp.to_owned()));
+    vars.push(("TMP".into(), temp.to_owned()));
+    vars.sort_by_key(|(k, _)| k.to_string_lossy().to_uppercase());
+    let mut out = Vec::new();
+    for (k, v) in vars {
+        out.extend(k.encode_wide());
+        out.push(u16::from(b'='));
+        out.extend(v.encode_wide().filter(|&c| c != 0));
+        out.push(0);
+    }
+    out.push(0);
+    out
 }
 
 /// `\\?\X:\...` without the prefix: Edge derives its own and its children's paths from how it
@@ -219,70 +348,40 @@ pub(crate) fn spawn(
         cmd.push(u16::from(b' '));
         append_quoted(&mut cmd, a)?;
     }
-    let io_pipes = format!(
-        " --remote-debugging-io-pipes={},{}",
-        child_in.as_raw_handle() as usize,
-        child_out.as_raw_handle() as usize
-    );
-    cmd.extend(io_pipes.encode_utf16());
+    let placeholder: Vec<u16> = io_pipes_arg(0, 0).encode_utf16().collect();
+    cmd.push(u16::from(b' '));
+    cmd.extend(&placeholder);
     cmd.push(0);
     let app = wide_nul(&exe)?;
     let dir = wide_nul(&cwd)?;
+    let env = environment_block(&cwd);
 
-    let handles: [HANDLE; 2] = [child_in.as_raw_handle(), child_out.as_raw_handle()];
-    let mut attrs = AttrList::new()?;
-    // SAFETY: `attrs` is initialised for one attribute; `handles` is a valid array of the size
-    // passed and outlives the `CreateProcessW` call below (the list stores the pointer).
-    if unsafe {
-        UpdateProcThreadAttribute(
-            attrs.ptr(),
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-            handles.as_ptr().cast(),
-            size_of_val(&handles),
-            std::ptr::null_mut(),
-            std::ptr::null(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error().into());
-    }
-    let mut si = STARTUPINFOEXW::default();
-    si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    // Null standard handles: the browser's console output goes nowhere.
-    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    si.lpAttributeList = attrs.ptr();
+    let si = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        // Null standard handles: the browser's console output goes nowhere.
+        dwFlags: STARTF_USESTDHANDLES,
+        ..STARTUPINFOW::default()
+    };
     let mut pi = PROCESS_INFORMATION::default();
-
-    // The inheritable window, under the process-wide spawn lock (see the module docs).
-    let spawn_guard = bridge_os::spawn_lock::hold();
-    set_inheritable(&child_in)?;
-    set_inheritable(&child_out)?;
     // SAFETY: `app`, `dir` are NUL-terminated UTF-16; `cmd` is a writable NUL-terminated
-    // buffer (CreateProcessW may modify it); `si` is a valid STARTUPINFOEXW whose attribute list
-    // and handle array are alive; `pi` is writable. No environment block (inherit ours).
+    // buffer (CreateProcessW may modify it); `env` is a UTF-16 block ended by two NULs; `si` and
+    // `pi` are valid. `bInheritHandles` is FALSE: the child inherits nothing.
     let ok = unsafe {
         CreateProcessW(
             app.as_ptr(),
             cmd.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
-            1,
-            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
-            std::ptr::null(),
+            0,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            env.as_ptr().cast(),
             dir.as_ptr(),
-            &si.StartupInfo,
+            &si,
             &mut pi,
         )
     };
-    let create_error = io::Error::last_os_error();
-    // The child has its own copies now (or there is no child): close ours at once.
-    drop(child_in);
-    drop(child_out);
-    drop(spawn_guard);
-    drop(attrs);
     if ok == 0 {
-        return Err(create_error.into());
+        return Err(io::Error::last_os_error().into());
     }
     // SAFETY: `CreateProcessW` succeeded: two new handles that nothing else owns.
     let (process, thread) = unsafe {
@@ -301,15 +400,29 @@ pub(crate) fn spawn(
         terminate(&process);
         return Err(e.into());
     }
-    if let Err(e) = verify(pid) {
+    let fail = |e: LaunchError| {
         let _ = job.terminate(1);
-        return Err(e);
+        Err(e)
+    };
+    if let Err(e) = verify(pid) {
+        return fail(e);
+    }
+    // The pipe ends go to the child only now, and only to it.
+    let handed = duplicate_into(&process, &child_in)
+        .and_then(|r| duplicate_into(&process, &child_out).map(|w| (r, w)));
+    let (r, w) = match handed {
+        Ok(rw) => rw,
+        Err(e) => return fail(e.into()),
+    };
+    drop(child_in);
+    drop(child_out);
+    let real: Vec<u16> = io_pipes_arg(r, w).encode_utf16().collect();
+    if let Err(e) = patch_command_line(&process, &placeholder, &real) {
+        return fail(e.into());
     }
     // SAFETY: the thread handle is open for the call.
     if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
-        let e = io::Error::last_os_error();
-        let _ = job.terminate(1);
-        return Err(e.into());
+        return fail(io::Error::last_os_error().into());
     }
     drop(thread);
     Ok(Spawned {
@@ -344,6 +457,18 @@ mod tests {
         let mut v = Vec::new();
         assert!(append_quoted(&mut v, OsStr::new("a\0b")).is_err());
         assert!(append_program(&mut v, OsStr::new("a\"b")).is_err());
+    }
+
+    #[test]
+    fn the_pipe_argument_has_a_fixed_width() {
+        let a = io_pipes_arg(0, 0);
+        let b = io_pipes_arg(usize::MAX, 0x1234);
+        assert_eq!(a.len(), b.len());
+        assert!(b.ends_with(",00000000000000004660"), "{b}");
+        let env = environment_block(OsStr::new(r"D:\p"));
+        let s = String::from_utf16(&env).unwrap();
+        assert!(s.contains("TEMP=D:\\p\0") && s.ends_with("\0\0"), "{s:?}");
+        assert!(!s.contains("AGETTALK"), "no Bridge variable");
     }
 
     #[test]

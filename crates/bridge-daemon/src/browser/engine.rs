@@ -83,6 +83,8 @@ pub struct ContextRules {
 }
 
 pub trait Engine: Send + Sync {
+    /// The origins the owner listed (the egress proxy lets them reach a local address).
+    fn set_owner_listed(&self, _owner: &bridge_browser::policy::OwnerListed) {}
     /// Start a browser with `profile_dir` (fresh, empty, made by the manager).
     fn launch(&self, profile_dir: PathBuf) -> BoxFut<'_, Result<Arc<dyn Browser>, EngineError>>;
 }

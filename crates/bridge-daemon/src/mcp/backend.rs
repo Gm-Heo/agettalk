@@ -324,7 +324,21 @@ impl RateClass {
             Tool::SendImage => RateClass::Image,
             // The browser tools never come here (`crate::browser`); the per-token request
             // limit of the MCP layer bounds them.
-            _ => RateClass::Read,
+            Tool::BrowserNavigate
+            | Tool::BrowserHistory
+            | Tool::BrowserSnapshot
+            | Tool::BrowserScreenshot
+            | Tool::BrowserClick
+            | Tool::BrowserFocus
+            | Tool::BrowserType
+            | Tool::BrowserPressKey
+            | Tool::BrowserScroll
+            | Tool::BrowserSelect
+            | Tool::BrowserWait
+            | Tool::BrowserTabs
+            | Tool::BrowserClose
+            | Tool::BrowserListSites
+            | Tool::BrowserScript => RateClass::Read,
         }
     }
 }

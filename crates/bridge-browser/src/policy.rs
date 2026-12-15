@@ -7,10 +7,12 @@
 //! - `about:blank` is the one other page allowed;
 //! - `file:`, `data:`, `javascript:`, `blob:`, `chrome:`, `edge:`, `devtools:`, `view-source:`,
 //!   `ftp:` and every other scheme are refused as a page;
-//! - loopback, private, link-local, CGNAT and unique-local addresses, and local names
-//!   (`localhost`, `*.localhost`, `*.local`, `*.internal`, `*.home.arpa`, `*.lan`, one-label
-//!   names) are refused unless the owner listed that exact origin; this applies to subresources
-//!   too, so a page cannot be used to probe the owner's network;
+//! - loopback, private, link-local, CGNAT, benchmark, multicast, reserved and unique-local
+//!   addresses (IPv4 inside NAT64, 6to4 and mapped IPv6 too, [`is_private_ip`]), and local names
+//!   (`localhost`, `*.localhost`, `*.local`, `*.localdomain`, `*.internal`, `*.intranet`,
+//!   `*.corp`, `*.home`, `*.home.arpa`, `*.lan`, `*.private`, one-label names) are refused unless
+//!   the owner listed that exact origin; this applies to subresources too, so a page cannot be
+//!   used to probe the owner's network;
 //! - a user name or password in a URL is refused.
 //!
 //! **After a credential fill in a browser context** ([`FillGuard::filled`]): every http(s)
@@ -19,10 +21,12 @@
 //! entry's `alsoAllowOrigins`; everything else is refused. `data:` and `blob:` subresources stay
 //! allowed (they do not leave the machine).
 //!
-//! **Not covered (residual, see the design):** a public name that resolves to a private address
-//! (no DNS check here); WebSocket and WebRTC traffic, which CDP `Fetch` does not intercept.
+//! **Here only the URL is looked at.** A public name that resolves to a private address, and
+//! WebSocket or WebRTC traffic (not seen by CDP `Fetch`), are stopped by the browser's egress
+//! proxy ([`crate::proxy`]), which resolves every name itself and checks the addresses with
+//! [`is_private_ip`].
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use url::Url;
 
@@ -114,10 +118,30 @@ pub fn is_private_host(host: &OriginHost) -> bool {
             let d = d.as_str();
             !d.contains('.')
                 || d == "localhost"
-                || [".localhost", ".local", ".internal", ".home.arpa", ".lan"]
-                    .iter()
-                    .any(|s| d.ends_with(s))
+                || [
+                    ".localhost",
+                    ".local",
+                    ".localdomain",
+                    ".internal",
+                    ".intranet",
+                    ".corp",
+                    ".home",
+                    ".home.arpa",
+                    ".lan",
+                    ".private",
+                ]
+                .iter()
+                .any(|s| d.ends_with(s))
         }
+    }
+}
+
+/// Not a public unicast address: what the agent browser never connects to unless the owner
+/// listed it.
+pub fn is_private_ip(a: IpAddr) -> bool {
+    match a {
+        IpAddr::V4(a) => private_v4(a),
+        IpAddr::V6(a) => private_v6(a),
     }
 }
 
@@ -128,10 +152,17 @@ fn private_v4(a: Ipv4Addr) -> bool {
         || a.is_link_local()
         || a.is_unspecified()
         || a.is_broadcast()
+        || a.is_multicast()
         // 100.64.0.0/10 (carrier-grade NAT, also Tailscale).
         || (o[0] == 100 && (o[1] & 0xc0) == 64)
         // 0.0.0.0/8.
         || o[0] == 0
+        // 192.0.0.0/24 (IETF protocol assignments).
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        // 198.18.0.0/15 (benchmarking).
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        // 240.0.0.0/4 (reserved).
+        || o[0] >= 240
 }
 
 fn private_v6(a: Ipv6Addr) -> bool {
@@ -139,11 +170,28 @@ fn private_v6(a: Ipv6Addr) -> bool {
         return private_v4(v4);
     }
     let s = a.segments();
+    let embedded =
+        |hi: u16, lo: u16| private_v4(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)));
+    // 64:ff9b::/96 and 64:ff9b:1::/48 (NAT64): the IPv4 inside.
+    if s[0] == 0x64 && s[1] == 0xff9b && (s[2..6] == [0, 0, 0, 0] || s[2] == 1) {
+        return embedded(s[6], s[7]);
+    }
+    // 2002::/16 (6to4): the IPv4 inside.
+    if s[0] == 0x2002 {
+        return embedded(s[1], s[2]);
+    }
     a.is_loopback()
         || a.is_unspecified()
-        // fc00::/7 unique local, fe80::/10 link local.
+        || a.is_multicast()
+        // ::/96 (IPv4-compatible, deprecated).
+        || s[..6] == [0, 0, 0, 0, 0, 0]
+        // fc00::/7 unique local, fe80::/10 link local, fec0::/10 site local.
         || (s[0] & 0xfe00) == 0xfc00
         || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xffc0) == 0xfec0
+        // 100::/64 (discard), 2001:db8::/32 (documentation).
+        || (s[0] == 0x100 && s[1..4] == [0, 0, 0])
+        || (s[0] == 0x2001 && s[1] == 0xdb8)
 }
 
 /// The origin of a page URL the agent asked for (`browser_navigate`) or the browser is about to
@@ -407,5 +455,56 @@ mod tests {
             allow("http://www.bank.com/", "XHR"),
             Decision::Deny(Refusal::NotHttps)
         );
+    }
+
+    #[test]
+    fn more_private_ranges() {
+        let p = |s: &str| is_private_ip(s.parse().unwrap());
+        for a in [
+            "198.18.0.1",
+            "198.19.255.255",
+            "192.0.0.8",
+            "224.0.0.1",
+            "239.1.1.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "100.100.1.1",
+            "::",
+            "::1",
+            "::127.0.0.1",
+            "fec0::1",
+            "ff02::1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::c0a8:101",
+            "64:ff9b:1::a00:1",
+            "2002:7f00:1::",
+            "2002:c0a8:101::",
+            "::ffff:10.0.0.1",
+            "fe80::1",
+            "fd00::1",
+            "2001:db8::1",
+            "100::1",
+        ] {
+            assert!(p(a), "{a}");
+        }
+        for a in [
+            "8.8.8.8",
+            "198.20.0.1",
+            "192.0.2.1",
+            "2606:4700::1111",
+            "64:ff9b::808:808",
+            "2002:808:808::",
+        ] {
+            assert!(!p(a), "{a}");
+        }
+        for d in [
+            "printer.localdomain",
+            "wiki.intranet",
+            "x.corp",
+            "nas.home",
+            "a.private",
+        ] {
+            assert!(is_private_host(&OriginHost::Domain(d.into())), "{d}");
+        }
     }
 }

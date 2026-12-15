@@ -1065,9 +1065,7 @@ pub(crate) mod tests {
         assert!(model_args_ok(&["-m".into(), "{model}".into()]));
     }
 
-    /// The MCP permission: added without a migration. A record without it (every record written
-    /// before) reads as off and is written back byte for byte the same; ro and rw round-trip;
-    /// `null`, an unknown key inside, or `on: false` (off has one form: left out) is refused.
+    /// `mcp.browser` is written only when on (records from before it stay byte for byte the same).
     #[test]
     fn mcp_browser_is_written_only_when_on() {
         let plain = exec_profile("exec-1");
@@ -1090,6 +1088,9 @@ pub(crate) mod tests {
         assert!(with(true).well_formed_strict());
     }
 
+    /// The MCP permission: added without a migration. A record without it (every record written
+    /// before) reads as off and is written back byte for byte the same; ro and rw round-trip;
+    /// `null`, an unknown key inside, or `on: false` (off has one form: left out) is refused.
     #[test]
     fn mcp_is_optional_one_form_and_round_trips() {
         let plain = exec_profile("exec-1");

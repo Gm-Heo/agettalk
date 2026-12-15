@@ -8,9 +8,15 @@
 //! closed). Each `Fetch.requestPaused` is decided by `bridge_browser::policy::decide_request`
 //! with the context's rules (scheme and host rules; after a fill, the filled site only).
 //!
-//! Also per context: downloads denied (`Browser.setDownloadBehavior`), no permission is ever
-//! granted (headless has no prompt; nothing calls `Browser.grantPermissions`), JavaScript
-//! dialogs dismissed, the user agent without the headless markers, a 1280x720 viewport.
+//! Only known kinds run (`page`, `iframe`, `worker`, `shared_worker`, `service_worker`), each
+//! with its own auto-attach so nested workers are paused too; any other kind stays paused.
+//!
+//! **Every connection goes through the egress proxy** (`bridge_browser::proxy`): names are
+//! resolved there and private addresses refused, which also covers WebSocket and WebRTC.
+//!
+//! Also per context: downloads denied (`Browser.setDownloadBehavior`), clipboard permissions
+//! denied (`Browser.setPermission`), no permission ever granted, JavaScript dialogs dismissed,
+//! the user agent without the headless markers, a 1280x720 viewport.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -19,17 +25,31 @@ use std::time::Duration;
 
 use bridge_browser::cdp::{CdpError, Connection, Events, Session};
 use bridge_browser::launch::{self, LaunchOptions, RunningBrowser, UaOverride};
-use bridge_browser::policy::{self, Decision, Refusal, RequestInfo};
+use bridge_browser::policy::{self, Decision, OwnerListed, Refusal, RequestInfo};
+use bridge_browser::proxy::{EgressProxy, SharedOwner};
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use super::engine::{BoxFut, Browser, ContextRules, Engine, EngineError, OpResult, Page, TabInfo};
 use crate::mcp::browser_tools::{
     BrowserCall, ClickTarget, HistoryAction, KeyChord, MAX_TABS, SnapshotMode, TabsAction,
 };
 
-/// Page data returned at most (snapshot, text, script result).
-const MAX_PAGE_TEXT: usize = 48 * 1024;
+/// Page data read at most (snapshot, text, script result); the manager masks filled values
+/// first and then cuts to what an agent gets.
+const MAX_PAGE_TEXT: usize = 256 * 1024;
+/// One a11y name or value at most (before the manager's cut).
+const MAX_AX_FIELD: usize = 8 * 1024;
+/// Event handlers running at once (requests, attaches).
+const MAX_EVENT_TASKS: usize = 512;
+/// The target kinds that may run.
+const RUNNABLE: [&str; 5] = [
+    "page",
+    "iframe",
+    "worker",
+    "shared_worker",
+    "service_worker",
+];
 /// a11y lines at most.
 const MAX_AX_LINES: usize = 1500;
 /// How long a navigation is waited for.
@@ -40,6 +60,17 @@ const ATTACH_WAIT: Duration = Duration::from_secs(3);
 const CALL_TIMEOUT: Duration = Duration::from_secs(7);
 const VIEWPORT: (u32, u32) = (1280, 720);
 
+/// `Target.setAutoAttach`: every new target paused at its start, flat sessions; all kinds but
+/// the browser and tab wrappers (explicit, not the protocol default).
+fn auto_attach() -> Value {
+    json!({
+        "autoAttach": true,
+        "waitForDebuggerOnStart": true,
+        "flatten": true,
+        "filter": [{ "type": "browser", "exclude": true }, { "type": "tab", "exclude": true }, {}],
+    })
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -47,6 +78,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn cdp_err(e: &CdpError) -> EngineError {
     match e {
         CdpError::Closed => EngineError::Gone,
+        CdpError::FrameTooLarge => EngineError::Failed("the page produced too much data"),
         CdpError::Timeout => EngineError::Failed("the browser did not answer in time"),
         _ => EngineError::Failed("the browser refused the action"),
     }
@@ -54,17 +86,28 @@ fn cdp_err(e: &CdpError) -> EngineError {
 
 /// The system Edge (`launch::find_system_edge`).
 #[derive(Debug, Default)]
-pub struct CdpEngine;
+pub struct CdpEngine {
+    /// What the egress proxy lets through to a local address.
+    owner: SharedOwner,
+}
 
 impl Engine for CdpEngine {
+    fn set_owner_listed(&self, owner: &OwnerListed) {
+        *lock(&self.owner) = owner.clone();
+    }
+
     fn launch(&self, profile_dir: PathBuf) -> BoxFut<'_, Result<Arc<dyn Browser>, EngineError>> {
         Box::pin(async move {
             let edge = tokio::task::spawn_blocking(launch::find_system_edge)
                 .await
                 .map_err(|_| EngineError::Unavailable("the browser check failed".into()))?
                 .map_err(|e| EngineError::Unavailable(e.to_string()))?;
-            let opts = LaunchOptions::new(profile_dir);
-            // CreateProcessW and the handle list: briefly blocking.
+            let proxy = EgressProxy::start(self.owner.clone())
+                .await
+                .map_err(|_| EngineError::Unavailable("the egress proxy did not start".into()))?;
+            let mut opts = LaunchOptions::new(profile_dir);
+            opts.extra_args = proxy.browser_args();
+            // CreateProcessW: briefly blocking.
             let mut running = launch::launch(edge, &opts)
                 .await
                 .map_err(|e| EngineError::Unavailable(e.to_string()))?;
@@ -82,12 +125,8 @@ impl Engine for CdpEngine {
             });
             tokio::spawn(event_loop(events, hooks.clone()));
             let setup = async {
-                conn.call(
-                    "Target.setAutoAttach",
-                    json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
-                    None,
-                )
-                .await?;
+                conn.call("Target.setAutoAttach", auto_attach(), None)
+                    .await?;
                 conn.call(
                     "Browser.setDownloadBehavior",
                     json!({ "behavior": "deny" }),
@@ -104,6 +143,7 @@ impl Engine for CdpEngine {
             let b: Arc<dyn Browser> = Arc::new(CdpBrowser {
                 running: Mutex::new(Some(running)),
                 hooks,
+                _proxy: proxy,
             });
             Ok(b)
         })
@@ -143,18 +183,32 @@ impl Hooks {
 }
 
 async fn event_loop(mut events: Events, hooks: Arc<Hooks>) {
+    // Bounded: a page that floods requests waits here, it does not grow the task count.
+    let slots = Arc::new(Semaphore::new(MAX_EVENT_TASKS));
     while let Some(ev) = events.recv().await {
         match ev.method.as_str() {
             "Fetch.requestPaused" => {
                 let Some(sid) = ev.session_id.clone() else {
                     continue;
                 };
+                let Ok(permit) = slots.clone().acquire_owned().await else {
+                    return;
+                };
                 let hooks = hooks.clone();
-                tokio::spawn(async move { on_request(&hooks, &sid, &ev.params).await });
+                tokio::spawn(async move {
+                    on_request(&hooks, &sid, &ev.params).await;
+                    drop(permit);
+                });
             }
             "Target.attachedToTarget" => {
+                let Ok(permit) = slots.clone().acquire_owned().await else {
+                    return;
+                };
                 let hooks = hooks.clone();
-                tokio::spawn(async move { on_attached(&hooks, ev.session_id, &ev.params).await });
+                tokio::spawn(async move {
+                    on_attached(&hooks, ev.session_id, &ev.params).await;
+                    drop(permit);
+                });
             }
             "Target.detachedFromTarget" => {
                 if let Some(s) = ev.params.get("sessionId").and_then(Value::as_str) {
@@ -269,6 +323,10 @@ async fn on_attached(hooks: &Hooks, parent: Option<String>, p: &Value) {
         // Not ours (the start-up tab of the default context, or unknown): it stays paused.
         return;
     };
+    if !RUNNABLE.contains(&kind.as_str()) {
+        tracing::debug!(kind = %kind, "agent browser target of an unknown kind left paused");
+        return;
+    }
     lock(&hooks.sessions).insert(
         sid.clone(),
         SessionInfo {
@@ -281,43 +339,58 @@ async fn on_attached(hooks: &Hooks, parent: Option<String>, p: &Value) {
     let conn = &hooks.conn;
     let s = Some(sid.as_str());
     let set_up = async {
-        conn.call(
-            "Fetch.enable",
-            json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
-            s,
-        )
-        .await?;
-        if matches!(kind.as_str(), "page" | "iframe") {
-            conn.call(
-                "Target.setAutoAttach",
-                json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
+        let fetch = conn
+            .call(
+                "Fetch.enable",
+                json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
                 s,
             )
-            .await?;
+            .await;
+        match fetch {
+            Ok(_) => {}
+            // A dedicated worker has no `Fetch` domain: its requests are made for its owner
+            // frame and paused by that frame's interception (checked live, `browser_live.rs`).
+            Err(CdpError::Protocol { code: -32601, .. }) if kind == "worker" => {}
+            Err(e) => return Err(e),
         }
-        if kind == "page" {
-            conn.call("Page.enable", json!({}), s).await?;
-            if let Some(ua) = &hooks.ua {
-                conn.call("Emulation.setUserAgentOverride", ua.to_params(), s)
-                    .await?;
-            }
-            conn.call(
-                "Emulation.setDeviceMetricsOverride",
-                json!({ "width": VIEWPORT.0, "height": VIEWPORT.1, "deviceScaleFactor": 1, "mobile": false }),
-                s,
-            )
-            .await?;
-        }
+        // Every runnable kind: its own children (frames, nested workers) are paused too.
+        conn.call("Target.setAutoAttach", auto_attach(), s).await?;
         Ok::<(), CdpError>(())
     };
     match set_up.await {
         Ok(()) => {
+            // The user agent goes out before the target runs, but its answer may need the
+            // renderer, which a same-process popup's opener holds until the popup runs: both
+            // are sent before either answer is awaited.
+            let ua = async {
+                match (&hooks.ua, kind == "page") {
+                    (Some(ua), true) => conn
+                        .call("Emulation.setUserAgentOverride", ua.to_params(), s)
+                        .await
+                        .map(drop),
+                    _ => Ok(()),
+                }
+            };
+            let run = conn.call("Runtime.runIfWaitingForDebugger", json!({}), s);
+            let (ua, _) = tokio::join!(ua, run);
+            if let Err(e) = ua {
+                tracing::debug!(error = %e, "agent browser user agent not set");
+            }
+            // What needs the page's renderer: after it runs (a popup's opener may hold the
+            // renderer until the new page runs).
+            if kind == "page" {
+                let _ = conn.call("Page.enable", json!({}), s).await;
+                let _ = conn
+                    .call(
+                        "Emulation.setDeviceMetricsOverride",
+                        json!({ "width": VIEWPORT.0, "height": VIEWPORT.1, "deviceScaleFactor": 1, "mobile": false }),
+                        s,
+                    )
+                    .await;
+            }
             if let Some(i) = lock(&hooks.sessions).get_mut(&sid) {
                 i.ready = true;
             }
-            let _ = conn
-                .call("Runtime.runIfWaitingForDebugger", json!({}), s)
-                .await;
             hooks.attached.notify_waiters();
         }
         Err(e) => {
@@ -331,9 +404,33 @@ async fn on_attached(hooks: &Hooks, parent: Option<String>, p: &Value) {
     }
 }
 
+/// Disposes a browser context unless disarmed (`context = None`).
+struct ContextGuard {
+    hooks: Arc<Hooks>,
+    context: Option<String>,
+}
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        let Some(ctx) = self.context.take() else {
+            return;
+        };
+        lock(&self.hooks.contexts).remove(&ctx);
+        lock(&self.hooks.sessions).retain(|_, i| i.context != ctx);
+        let conn = self.hooks.conn.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ = conn.dispose_browser_context(&ctx).await;
+            });
+        }
+    }
+}
+
 struct CdpBrowser {
     running: Mutex<Option<RunningBrowser>>,
     hooks: Arc<Hooks>,
+    /// Lives as long as the browser.
+    _proxy: EgressProxy,
 }
 
 impl Browser for CdpBrowser {
@@ -345,6 +442,12 @@ impl Browser for CdpBrowser {
                 .await
                 .map_err(|e| cdp_err(&e))?;
             lock(&self.hooks.contexts).insert(ctx.clone(), rules);
+            // If this call is cancelled (the tool's time limit) before the page is handed over,
+            // the context is still disposed.
+            let mut guard = ContextGuard {
+                hooks: self.hooks.clone(),
+                context: Some(ctx.clone()),
+            };
             let page = CdpPage {
                 hooks: self.hooks.clone(),
                 context: ctx.clone(),
@@ -359,6 +462,16 @@ impl Browser for CdpBrowser {
                 )
                 .await
                 .map_err(|e| cdp_err(&e))?;
+                // No clipboard access for page script (the PC's clipboard).
+                for name in ["clipboard-read", "clipboard-write"] {
+                    conn.call(
+                        "Browser.setPermission",
+                        json!({ "permission": { "name": name }, "setting": "denied", "browserContextId": ctx }),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| cdp_err(&e))?;
+                }
                 Ok::<(), EngineError>(())
             };
             let mut page = page;
@@ -368,19 +481,22 @@ impl Browser for CdpBrowser {
             }
             .await;
             match r {
-                Ok(()) => Ok(Box::new(page) as Box<dyn Page>),
-                Err(e) => {
-                    Box::new(page).close().await;
-                    Err(e)
+                Ok(()) => {
+                    guard.context = None;
+                    Ok(Box::new(page) as Box<dyn Page>)
                 }
+                // The guard disposes it.
+                Err(e) => Err(e),
             }
         })
     }
 
     fn has_exited(&self) -> bool {
-        lock(&self.running)
-            .as_ref()
-            .is_none_or(RunningBrowser::has_exited)
+        // A closed pipe is a dead browser too (it gets killed and replaced).
+        self.hooks.conn.is_closed()
+            || lock(&self.running)
+                .as_ref()
+                .is_none_or(RunningBrowser::has_exited)
     }
 
     fn kill(&self) {
@@ -396,6 +512,92 @@ impl Browser for CdpBrowser {
             }
         })
     }
+}
+
+/// The a11y tree as indented lines, walked depth first from the root (the CDP list is not in
+/// tree order). Ignored and generic nodes are skipped without a level; a text equal to its
+/// parent's name is not repeated. At most [`MAX_AX_LINES`] lines and [`MAX_PAGE_TEXT`] bytes.
+fn ax_text(nodes: &[Value]) -> String {
+    let id_of = |n: &Value| {
+        n.get("nodeId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let by_id: HashMap<String, &Value> = nodes.iter().map(|n| (id_of(n), n)).collect();
+    let Some(root) = nodes
+        .iter()
+        .find(|n| n.get("parentId").is_none())
+        .or(nodes.first())
+    else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut lines = 0;
+    let mut seen = std::collections::HashSet::new();
+    // (node, display depth, the shown parent's name)
+    let mut stack: Vec<(&Value, usize, String)> = vec![(root, 0, String::new())];
+    while let Some((n, d, parent_name)) = stack.pop() {
+        if !seen.insert(id_of(n)) {
+            continue;
+        }
+        let ignored = n.get("ignored").and_then(Value::as_bool).unwrap_or(false);
+        let role = n
+            .pointer("/role/value")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let name = n
+            .pointer("/name/value")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let value = n.pointer("/value/value").map(|v| match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        });
+        let text = role == "StaticText";
+        let show = !ignored
+            && !matches!(
+                role,
+                "" | "none" | "generic" | "InlineTextBox" | "LineBreak"
+            )
+            && !(text && (name.trim().is_empty() || name == parent_name));
+        let (child_depth, child_parent) = if show {
+            let mut line = "  ".repeat(d.min(20));
+            if let (Some(b), false) = (n.get("backendDOMNodeId").and_then(Value::as_u64), text) {
+                line.push_str(&format!("[n{b}] "));
+            }
+            line.push_str(role);
+            if !name.is_empty() {
+                line.push(' ');
+                line.push_str(&js_str(&truncate(name.to_owned(), MAX_AX_FIELD).0));
+            }
+            if let Some(v) = value.filter(|v| !v.is_empty()) {
+                line.push_str(" value=");
+                line.push_str(&js_str(&truncate(v, MAX_AX_FIELD).0));
+            }
+            line.push('\n');
+            if out.len() + line.len() > MAX_PAGE_TEXT || lines >= MAX_AX_LINES {
+                out.push_str("[…cut]\n");
+                break;
+            }
+            out.push_str(&line);
+            lines += 1;
+            (d + 1, name.to_owned())
+        } else {
+            (d, parent_name)
+        };
+        let kids: Vec<&Value> = n
+            .get("childIds")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().and_then(|c| by_id.get(c).copied()))
+            .collect();
+        for k in kids.into_iter().rev() {
+            stack.push((k, child_depth, child_parent.clone()));
+        }
+    }
+    out
 }
 
 struct CdpPage {
@@ -612,70 +814,7 @@ impl CdpPage {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let mut depth: HashMap<String, usize> = HashMap::new();
-        let mut out = String::new();
-        let mut lines = 0;
-        for n in &nodes {
-            let id = n
-                .get("nodeId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let d = n
-                .get("parentId")
-                .and_then(Value::as_str)
-                .and_then(|p| depth.get(p))
-                .map_or(0, |d| d + 1);
-            let ignored = n.get("ignored").and_then(Value::as_bool).unwrap_or(false);
-            let role = n
-                .pointer("/role/value")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let show = !ignored
-                && !matches!(
-                    role,
-                    "" | "none" | "generic" | "InlineTextBox" | "LineBreak"
-                );
-            // Hidden levels do not indent.
-            depth.insert(id, if show { d } else { d.saturating_sub(1) });
-            if !show {
-                continue;
-            }
-            let name = n
-                .pointer("/name/value")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let value = n.pointer("/value/value").map(|v| match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            });
-            if role == "StaticText" && name.trim().is_empty() {
-                continue;
-            }
-            let mut line = "  ".repeat(d.min(20));
-            if let Some(b) = n.get("backendDOMNodeId").and_then(Value::as_u64) {
-                if role != "StaticText" {
-                    line.push_str(&format!("[n{b}] "));
-                }
-            }
-            line.push_str(role);
-            if !name.is_empty() {
-                line.push(' ');
-                line.push_str(&js_str(&truncate(name.to_owned(), 300).0));
-            }
-            if let Some(v) = value.filter(|v| !v.is_empty()) {
-                line.push_str(" value=");
-                line.push_str(&js_str(&truncate(v, 300).0));
-            }
-            line.push('\n');
-            if out.len() + line.len() > MAX_PAGE_TEXT || lines >= MAX_AX_LINES {
-                out.push_str("[…cut]\n");
-                break;
-            }
-            out.push_str(&line);
-            lines += 1;
-        }
-        Ok(out)
+        Ok(ax_text(&nodes))
     }
 
     async fn press(&self, k: &KeyChord) -> Result<(), EngineError> {

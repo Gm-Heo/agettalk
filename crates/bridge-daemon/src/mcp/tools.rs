@@ -212,7 +212,21 @@ impl Tool {
             Tool::ScheduleTask => &[MCP_SERVER, MCP_SCHEDULE_DRAFT],
             Tool::RequestApproval | Tool::GetApprovalResult => &[MCP_SERVER, MCP_APPROVAL_REQUEST],
             // The browser tools (`is_browser`).
-            _ => &[MCP_SERVER, MCP_BROWSER],
+            Tool::BrowserNavigate
+            | Tool::BrowserHistory
+            | Tool::BrowserSnapshot
+            | Tool::BrowserScreenshot
+            | Tool::BrowserClick
+            | Tool::BrowserFocus
+            | Tool::BrowserType
+            | Tool::BrowserPressKey
+            | Tool::BrowserScroll
+            | Tool::BrowserSelect
+            | Tool::BrowserWait
+            | Tool::BrowserTabs
+            | Tool::BrowserClose
+            | Tool::BrowserListSites
+            | Tool::BrowserScript => &[MCP_SERVER, MCP_BROWSER],
         }
     }
 
@@ -322,7 +336,22 @@ impl Tool {
                  message, at most 10 per message. Other agents see only the caption. Returns \
                  {accepted, imageId}."
             }
-            _ => "",
+            // The browser tools: `browser_tools::description`.
+            Tool::BrowserNavigate
+            | Tool::BrowserHistory
+            | Tool::BrowserSnapshot
+            | Tool::BrowserScreenshot
+            | Tool::BrowserClick
+            | Tool::BrowserFocus
+            | Tool::BrowserType
+            | Tool::BrowserPressKey
+            | Tool::BrowserScroll
+            | Tool::BrowserSelect
+            | Tool::BrowserWait
+            | Tool::BrowserTabs
+            | Tool::BrowserClose
+            | Tool::BrowserListSites
+            | Tool::BrowserScript => "",
         }
     }
 
@@ -470,7 +499,22 @@ impl Tool {
                 "required":["path"],
                 "additionalProperties":false
             }),
-            _ => empty,
+            // The browser tools: `browser_tools::schema`.
+            Tool::BrowserNavigate
+            | Tool::BrowserHistory
+            | Tool::BrowserSnapshot
+            | Tool::BrowserScreenshot
+            | Tool::BrowserClick
+            | Tool::BrowserFocus
+            | Tool::BrowserType
+            | Tool::BrowserPressKey
+            | Tool::BrowserScroll
+            | Tool::BrowserSelect
+            | Tool::BrowserWait
+            | Tool::BrowserTabs
+            | Tool::BrowserClose
+            | Tool::BrowserListSites
+            | Tool::BrowserScript => empty,
         }
     }
 }
@@ -1122,7 +1166,21 @@ async fn run(
         Tool::SayTo => b.say_to(c, args(v)?).await,
         Tool::SendImage => b.send_image(c, args(v)?).await,
         // Answered above.
-        _ => ToolOutcome::feature_disabled(),
+        Tool::BrowserNavigate
+        | Tool::BrowserHistory
+        | Tool::BrowserSnapshot
+        | Tool::BrowserScreenshot
+        | Tool::BrowserClick
+        | Tool::BrowserFocus
+        | Tool::BrowserType
+        | Tool::BrowserPressKey
+        | Tool::BrowserScroll
+        | Tool::BrowserSelect
+        | Tool::BrowserWait
+        | Tool::BrowserTabs
+        | Tool::BrowserClose
+        | Tool::BrowserListSites
+        | Tool::BrowserScript => ToolOutcome::feature_disabled(),
     })
 }
 
