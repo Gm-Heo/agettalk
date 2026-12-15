@@ -50,6 +50,8 @@ base64.workspace = true
 # Phone attachments: the streaming SHA-256 of an upload (design `attachments.md` §3.1).
 sha2.workspace = true
 time.workspace = true
+# The agent browser's saved logins in memory (step 5): wiped when dropped.
+zeroize.workspace = true
 
 # `init-key` and `change-passphrase` (Linux): passphrase input without echo, and the account check.
 # `recover` (Linux and macOS): discarding what was typed before its question.

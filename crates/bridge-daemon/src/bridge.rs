@@ -1761,17 +1761,18 @@ impl Ops {
         }
     }
 
-    /// Give or take `room.create` of a paired device. Like [`Self::network_set`]: checked,
+    /// Give or take a grantable permission (`room.create`, `browser.credential`) of a paired
+    /// device. Like [`Self::network_set`]: checked,
     /// admitted and started now. A removal takes effect in memory first, for every later request
     /// of the device (live connections included), whatever the write does; a grant only once it
     /// is on disk. Giving it is refused during the emergency lock.
     fn permission_set(
         self: &Arc<Self>,
         device_id: String,
+        permission: &'static str,
         granted: bool,
     ) -> impl Future<Output = Result<bool, crate::rooms::ChangeError>> + Send + use<> {
         use crate::rooms::ChangeError;
-        use bridge_security::registry::perm::ROOM_CREATE;
         let admitted = (|| {
             if !self.device_active(&device_id) {
                 return Err(ChangeError::NotFound);
@@ -1795,7 +1796,7 @@ impl Ops {
                 if granted && ops.state.is_emergency_locked() {
                     return Err(ChangeError::Locked);
                 }
-                if !granted && !ops.saves.set_permission(&device_id, ROOM_CREATE, false) {
+                if !granted && !ops.saves.set_permission(&device_id, permission, false) {
                     return Err(ChangeError::NotFound);
                 }
                 let note = bridge_storage::AuditNote {
@@ -1803,13 +1804,13 @@ impl Ops {
                     event: bridge_storage::AuditEvent::ConfigChanged,
                     device_id: Some(device_id.clone()),
                     detail: Some(format!(
-                        "permission {ROOM_CREATE}={}",
+                        "permission {permission}={}",
                         if granted { "granted" } else { "removed" }
                     )),
                 };
                 let call = ops
                     .store
-                    .set_device_permission(&device_id, ROOM_CREATE, granted, note);
+                    .set_device_permission(&device_id, permission, granted, note);
                 let behind = match ops.write(call).await {
                     Ok(()) => false,
                     Err(StoreError::AnchorBehind(_)) => true,
@@ -1818,7 +1819,7 @@ impl Ops {
                     // A removal is already in effect in memory: "not run" would be wrong. It
                     // is said as unclear (a restart gives the permission back).
                     Err(e) if e.nothing_written() && !granted => {
-                        tracing::error!(device = %device_id, error = %e, "room.create was removed until the next start, but not saved");
+                        tracing::error!(device = %device_id, error = %e, "a permission was removed until the next start, but not saved");
                         return Err(ChangeError::SaveUnknown(e.to_string()));
                     }
                     Err(e) if e.nothing_written() => return Err(ChangeError::NotSaved(e.to_string())),
@@ -1827,12 +1828,12 @@ impl Ops {
                         return Err(ChangeError::SaveUnknown(e.to_string()));
                     }
                 };
-                if granted && !ops.saves.set_permission(&device_id, ROOM_CREATE, true) {
+                if granted && !ops.saves.set_permission(&device_id, permission, true) {
                     // Revoked (or the state can't be trusted) while this was written: the device
                     // can't use it, and nothing is given in memory.
                     tracing::warn!(device = %device_id, "a permission was saved for a device that is no longer active");
                 }
-                tracing::info!(device = %device_id, granted, "room.create permission changed");
+                tracing::info!(device = %device_id, permission, granted, "permission changed");
                 Ok(behind)
             })
             .await
@@ -3178,6 +3179,8 @@ impl PreparedBridge {
             )),
             // The agent browser's folder (temporary profiles only; made on its first start).
             browser_dir: config.data_dir.as_ref().map(|d| d.join("browser")),
+            // Its saved logins (read only by a fill or a list, step 5).
+            browser_store: Some(Arc::new(handle.ops.store.clone())),
             ..Default::default()
         };
         // The orchestrator's tasks in `history.db` plus the store's standing approvals and
@@ -3881,9 +3884,10 @@ impl BridgeHandle {
     pub fn device_permission_set(
         &self,
         device_id: &str,
+        permission: &'static str,
         granted: bool,
     ) -> impl Future<Output = Result<bool, crate::rooms::ChangeError>> + Send + use<> {
-        self.ops.permission_set(device_id.to_owned(), granted)
+        self.ops.permission_set(device_id.to_owned(), permission, granted)
     }
 
     /// **PC only.** Step 1 of an execution-profile change (S5a, `rooms/exec.rs`): open and measure
@@ -3999,6 +4003,19 @@ impl BridgeHandle {
     /// (store and history, as the scheduler has them) and the scheduler if one was built (the
     /// `scheduler` feature was in effect at the start or after the owner's switch). `None`: no
     /// history (it could not be opened), so no schedule store.
+    /// The store and whether `browser_credentials` is in effect, for the PC's saved-login
+    /// commands (`admin/browser_sites.rs`).
+    pub(crate) fn browser_env(&self) -> (StoreHandle, bool) {
+        let on = self
+            .ops
+            .state
+            .live
+            .get()
+            .and_then(|l| l.orch_wire())
+            .is_some_and(|w| w.browser_credentials_on());
+        (self.ops.store.clone(), on)
+    }
+
     pub(crate) fn schedule_env(&self) -> Option<ScheduleEnv> {
         let history = self.ops.history.get()?.clone();
         let store: Arc<dyn crate::sched::ports::SchedStore> =

@@ -2875,6 +2875,10 @@ impl AiLive {
             k if orch_wire::is_confirm_command(k) => {
                 self.confirm_command(live, device, p, crid).await
             }
+            // PROTOCOL §13.9: the owner's answers about the agent browser's saved logins.
+            k if orch_wire::is_browser_cred_command(k) => {
+                self.browser_cred_command(live, device, k, p, crid).await
+            }
             // PROTOCOL §13.6 (`room.not_implemented` without a scheduler).
             k if orch_wire::is_schedule_command(k) => {
                 self.schedule_command(live, device, k, p, crid).await

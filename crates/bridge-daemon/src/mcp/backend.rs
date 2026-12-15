@@ -338,7 +338,8 @@ impl RateClass {
             | Tool::BrowserTabs
             | Tool::BrowserClose
             | Tool::BrowserListSites
-            | Tool::BrowserScript => RateClass::Read,
+            | Tool::BrowserScript
+            | Tool::BrowserFillCredential => RateClass::Read,
         }
     }
 }

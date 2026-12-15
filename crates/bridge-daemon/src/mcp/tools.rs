@@ -69,6 +69,8 @@ pub mod feature {
     pub const MCP_APPROVAL_REQUEST: &str = "mcp_approval_request";
     /// The agent browser (design `agent-browser.md`).
     pub const MCP_BROWSER: &str = "mcp_browser";
+    /// The agent browser's credential fill (step 5).
+    pub const BROWSER_CREDENTIALS: &str = "browser_credentials";
 }
 
 /// Whether a feature is in effect. Local stand-in until `bridge_rooms::features` is wired in.
@@ -124,10 +126,13 @@ pub enum Tool {
     BrowserClose,
     BrowserListSites,
     BrowserScript,
+    /// The Bridge types a saved login of the PC into the focused field (design
+    /// `agent-browser.md` step 5); also needs `browser_credentials`.
+    BrowserFillCredential,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 29] = [
+    pub const ALL: [Tool; 30] = [
         Tool::ListAgents,
         Tool::ListProjects,
         Tool::SendMessage,
@@ -157,6 +162,7 @@ impl Tool {
         Tool::BrowserClose,
         Tool::BrowserListSites,
         Tool::BrowserScript,
+        Tool::BrowserFillCredential,
     ];
 
     pub fn name(self) -> &'static str {
@@ -190,6 +196,7 @@ impl Tool {
             Tool::BrowserClose => "browser_close",
             Tool::BrowserListSites => "browser_list_sites",
             Tool::BrowserScript => "browser_script",
+            Tool::BrowserFillCredential => "browser_fill_credential",
         }
     }
 
@@ -227,6 +234,7 @@ impl Tool {
             | Tool::BrowserClose
             | Tool::BrowserListSites
             | Tool::BrowserScript => &[MCP_SERVER, MCP_BROWSER],
+            Tool::BrowserFillCredential => &[MCP_SERVER, MCP_BROWSER, BROWSER_CREDENTIALS],
         }
     }
 
@@ -252,7 +260,8 @@ impl Tool {
             | Tool::BrowserSelect
             | Tool::BrowserTabs
             | Tool::BrowserClose
-            | Tool::BrowserScript => true,
+            | Tool::BrowserScript
+            | Tool::BrowserFillCredential => true,
             Tool::BrowserSnapshot
             | Tool::BrowserScreenshot
             | Tool::BrowserWait
@@ -351,7 +360,8 @@ impl Tool {
             | Tool::BrowserTabs
             | Tool::BrowserClose
             | Tool::BrowserListSites
-            | Tool::BrowserScript => "",
+            | Tool::BrowserScript
+            | Tool::BrowserFillCredential => "",
         }
     }
 
@@ -514,7 +524,8 @@ impl Tool {
             | Tool::BrowserTabs
             | Tool::BrowserClose
             | Tool::BrowserListSites
-            | Tool::BrowserScript => empty,
+            | Tool::BrowserScript
+            | Tool::BrowserFillCredential => empty,
         }
     }
 }
@@ -1180,7 +1191,8 @@ async fn run(
         | Tool::BrowserTabs
         | Tool::BrowserClose
         | Tool::BrowserListSites
-        | Tool::BrowserScript => ToolOutcome::feature_disabled(),
+        | Tool::BrowserScript
+        | Tool::BrowserFillCredential => ToolOutcome::feature_disabled(),
     })
 }
 
@@ -1261,6 +1273,7 @@ mod tests {
                 "browser_tabs",
                 "browser_close",
                 "browser_script",
+                "browser_fill_credential",
             ]
         );
     }
@@ -1270,10 +1283,23 @@ mod tests {
     #[test]
     fn browser_tools_contract() {
         let b: Vec<_> = Tool::ALL.into_iter().filter(|t| t.is_browser()).collect();
-        assert_eq!(b.len(), 15);
+        assert_eq!(b.len(), 16);
         for t in b {
             let n = t.name();
-            assert_eq!(t.features(), [feature::MCP_SERVER, feature::MCP_BROWSER], "{n}");
+            // The fill needs `browser_credentials` too (step 5).
+            if t == Tool::BrowserFillCredential {
+                assert_eq!(
+                    t.features(),
+                    [
+                        feature::MCP_SERVER,
+                        feature::MCP_BROWSER,
+                        feature::BROWSER_CREDENTIALS
+                    ],
+                    "{n}"
+                );
+            } else {
+                assert_eq!(t.features(), [feature::MCP_SERVER, feature::MCP_BROWSER], "{n}");
+            }
             assert!(t.run_only(), "{n}");
             assert!(!t.description().is_empty());
         }

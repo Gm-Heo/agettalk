@@ -1772,6 +1772,10 @@ impl Live {
                 Some(ai) if ai.owns_confirm_challenge(&a.challenge_id) => {
                     Some(ai.confirm_sign(self, rec, a, crid))
                 }
+                // A `browser.credential` challenge is the saved logins' (PROTOCOL §13.9).
+                Some(ai) if ai.owns_browser_challenge(&a.challenge_id) => {
+                    Some(ai.browser_sign(self, rec, a, crid))
+                }
                 _ => self.approval_sign(device, a, crid),
             },
             RoomCommand::CommandCancel(r) => {

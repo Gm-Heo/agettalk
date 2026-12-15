@@ -8,8 +8,10 @@
 //! * [`engine`]: what the manager needs from a browser (a trait; the tests use a fake).
 //! * [`cdp_engine`]: the real one over `bridge_browser` (launch, CDP, request policy).
 //! * [`manager`]: lifetime, per-lane contexts, idle and emergency shutdown, result framing.
+//! * [`cred`]: the credential fill's backend contract (step 5).
 
 pub mod cdp_engine;
+pub mod cred;
 pub mod engine;
 pub mod manager;
 

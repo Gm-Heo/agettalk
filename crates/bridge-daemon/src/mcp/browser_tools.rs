@@ -12,6 +12,9 @@
 //!   text.
 //! * No clipboard tool (the owner allowed copy and paste: `browser_press_key` takes Ctrl+A/C/V/X;
 //!   whatever the page reads back is scanned like any result).
+//! * `browser_fill_credential{site, field}` (step 5): the Bridge types the saved value into the
+//!   focused field. The agent names a site id from `browser_list_sites` and the field kind; it
+//!   never gets the value, only "done" or one error code.
 
 use std::sync::Arc;
 
@@ -50,6 +53,23 @@ pub enum SnapshotMode {
     #[default]
     A11y,
     Text,
+}
+
+/// Which saved value `browser_fill_credential` types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CredField {
+    Username,
+    Password,
+}
+
+impl CredField {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CredField::Username => "username",
+            CredField::Password => "password",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -121,6 +141,10 @@ pub enum BrowserCall {
     ListSites,
     Script {
         expression: String,
+    },
+    FillCredential {
+        site: String,
+        field: CredField,
     },
 }
 
@@ -226,6 +250,20 @@ struct TabsArgs {
 #[serde(deny_unknown_fields)]
 struct ScriptArgs {
     expression: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FillArgs {
+    site: String,
+    field: CredField,
+}
+
+/// `site-` + 32 lowercase hex (a site id of `browser_list_sites`).
+pub fn site_id_ok(s: &str) -> bool {
+    s.strip_prefix("site-").is_some_and(|h| {
+        h.len() == 32 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// One line, at most `max` bytes, no control character.
@@ -441,6 +479,16 @@ pub fn parse(tool: Tool, v: Value) -> Result<BrowserCall, ()> {
                 expression: a.expression,
             }
         }
+        Tool::BrowserFillCredential => {
+            let a: FillArgs = de(v)?;
+            if !site_id_ok(&a.site) {
+                return Err(());
+            }
+            BrowserCall::FillCredential {
+                site: a.site,
+                field: a.field,
+            }
+        }
         _ => return Err(()),
     })
 }
@@ -491,7 +539,16 @@ pub fn description(tool: Tool) -> &'static str {
         }
         Tool::BrowserClose => "Close your browser (all your tabs, cookies and storage are gone).",
         Tool::BrowserListSites => {
-            "The sites the owner saved logins for (names and origins only, never a password)."
+            "The sites the owner saved logins for: id, name and origins (never a user name or a \
+             password). Use the id with browser_fill_credential."
+        }
+        Tool::BrowserFillCredential => {
+            "Sign in with a login the owner saved: first focus the user name or password field \
+             of the site's login page (browser_focus), then call this with the site id from \
+             browser_list_sites and field username or password. The Bridge types the value \
+             itself; you never see it (it is masked in every result). The first use needs the \
+             owner's approval on the phone: if the answer is browser.cred_approval_pending, wait \
+             and try again. After a fill, this tab may load only that site's origins."
         }
         Tool::BrowserScript => {
             "Run a JavaScript expression in the current page (the page's own sandbox, not your \
@@ -593,6 +650,15 @@ pub fn schema(tool: Tool) -> Value {
             "required":["expression"],
             "additionalProperties":false
         }),
+        Tool::BrowserFillCredential => json!({
+            "type":"object",
+            "properties":{
+                "site":{"type":"string","pattern":"^site-[0-9a-f]{32}$","description":"Site id from browser_list_sites"},
+                "field":{"type":"string","enum":["username","password"]}
+            },
+            "required":["site","field"],
+            "additionalProperties":false
+        }),
         _ => empty,
     }
 }
@@ -673,6 +739,26 @@ mod tests {
         );
         assert!(p(Tool::BrowserScreenshot, json!({"fullPage":true})).is_err());
         assert!(p(Tool::BrowserListSites, json!({})).is_ok());
+        let site = "site-00112233445566778899aabbccddeeff";
+        assert_eq!(
+            p(
+                Tool::BrowserFillCredential,
+                json!({"site":site,"field":"password"})
+            ),
+            Ok(BrowserCall::FillCredential {
+                site: site.into(),
+                field: CredField::Password
+            })
+        );
+        for bad in [
+            json!({"site":site}),
+            json!({"site":site,"field":"otp"}),
+            json!({"site":"site-1","field":"username"}),
+            json!({"site":site,"field":"username","value":"x"}),
+            json!({"site":site,"field":"username","origin":"https://a.com"}),
+        ] {
+            assert!(p(Tool::BrowserFillCredential, bad.clone()).is_err(), "{bad}");
+        }
         assert!(p(Tool::SendMessage, json!({})).is_err());
     }
 

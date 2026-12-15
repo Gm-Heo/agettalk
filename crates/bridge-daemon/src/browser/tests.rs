@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
-use super::engine::{BoxFut, Browser, ContextRules, Engine, EngineError, OpResult, Page};
+use super::engine::{
+    BoxFut, Browser, ContextRules, Engine, EngineError, FillCheck, FillRefusal, FillTarget,
+    OpResult, Page,
+};
 use super::manager::{BrowserManager, Driver, Limits};
 use crate::mcp::auth::Binding;
 use crate::mcp::browser_tools::{self, BrowserTools};
@@ -36,6 +39,13 @@ struct Counters {
     launch_fails: AtomicBool,
     /// The connection is gone: every browser reads dead.
     gone: AtomicBool,
+    /// The fake page's origin for a fill check, and the refusal it gives (none: ok).
+    fill_origin: Mutex<String>,
+    fill_refusal: Mutex<Option<FillRefusal>>,
+    /// What was typed, and whether the context was locked when it was.
+    typed: Mutex<Vec<(String, bool)>>,
+    /// The rules of the last page made.
+    rules: Mutex<Option<ContextRules>>,
 }
 
 struct FakeEngine(Arc<Counters>);
@@ -71,8 +81,9 @@ impl Engine for FakeEngine {
 }
 
 impl Browser for FakeBrowser {
-    fn new_page(&self, _rules: ContextRules) -> BoxFut<'_, Result<Box<dyn Page>, EngineError>> {
+    fn new_page(&self, rules: ContextRules) -> BoxFut<'_, Result<Box<dyn Page>, EngineError>> {
         self.c.pages.fetch_add(1, Ordering::SeqCst);
+        *self.c.rules.lock().unwrap() = Some(rules);
         let p: Box<dyn Page> = Box::new(FakePage(self.c.clone()));
         Box::pin(std::future::ready(Ok(p)))
     }
@@ -116,7 +127,10 @@ impl Page for FakePage {
                     body: text,
                 },
                 C::Script { .. } => OpResult::Value(json!({ "v": text, "n": [text] })),
-                C::Screenshot => OpResult::Image(vec![0xff, 0xd8, 0xff]),
+                C::Screenshot => OpResult::Image {
+                    mime: "image/jpeg",
+                    bytes: vec![0xff, 0xd8, 0xff],
+                },
                 _ => OpResult::Done,
             })
         })
@@ -124,6 +138,42 @@ impl Page for FakePage {
     fn close(self: Box<Self>) -> BoxFut<'static, ()> {
         self.0.closed_pages.fetch_add(1, Ordering::SeqCst);
         Box::pin(std::future::ready(()))
+    }
+    fn fill_check(&mut self, check: FillCheck) -> BoxFut<'_, Result<FillTarget, FillRefusal>> {
+        let origin = self.0.fill_origin.lock().unwrap().clone();
+        let refusal = *self.0.fill_refusal.lock().unwrap();
+        Box::pin(async move {
+            if let Some(r) = refusal {
+                return Err(r);
+            }
+            let o = bridge_browser::origin::Origin::of_page(&origin).map_err(|_| FillRefusal::Origin)?;
+            if !check.sites.iter().any(|s| s.matches(&o)) {
+                return Err(FillRefusal::Origin);
+            }
+            Ok(FillTarget {
+                origin: o.to_string(),
+                node: 7,
+                frame_url: origin,
+                frame_id: "f".into(),
+            })
+        })
+    }
+    fn fill_type(
+        &mut self,
+        _target: FillTarget,
+        value: zeroize::Zeroizing<String>,
+    ) -> BoxFut<'_, Result<(), FillRefusal>> {
+        let c = self.0.clone();
+        Box::pin(async move {
+            let locked = c
+                .rules
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|r| r.lock.is_filled());
+            c.typed.lock().unwrap().push((value.to_string(), locked));
+            Ok(())
+        })
     }
 }
 
@@ -599,4 +649,176 @@ async fn a_browser_found_dead_after_a_call_is_killed_at_once() {
             .is_error
     );
     assert_eq!(fx.c.launches.load(Ordering::SeqCst), 2);
+}
+
+// ---- Credential fill (step 5) -----------------------------------------------------------------
+
+mod fill {
+    use super::*;
+    use crate::browser::cred::{CredBackend, CredRefusal, FillPlan, FillResult, SiteSummary};
+    use crate::mcp::browser_tools::CredField;
+    use bridge_browser::origin::{Origin, SitePattern};
+    use zeroize::Zeroizing;
+
+    const SITE: &str = "site-00112233445566778899aabbccddeeff";
+    const USER: &str = "owner-USERNAME-77";
+
+    #[derive(Default)]
+    struct FakeCred {
+        refuse: Mutex<Option<CredRefusal>>,
+        audits: Mutex<Vec<String>>,
+    }
+
+    impl CredBackend for FakeCred {
+        fn list(&self, _c: Arc<Binding>) -> BoxFut<'_, Result<Vec<SiteSummary>, CredRefusal>> {
+            Box::pin(std::future::ready(Ok(vec![SiteSummary {
+                id: SITE.into(),
+                label: "Bank".into(),
+                origins: vec!["https://bank.example".into()],
+            }])))
+        }
+        fn prepare(
+            &self,
+            _c: Arc<Binding>,
+            site: String,
+            field: CredField,
+        ) -> BoxFut<'_, Result<FillPlan, CredRefusal>> {
+            let refuse = *self.refuse.lock().unwrap();
+            Box::pin(async move {
+                if let Some(r) = refuse {
+                    return Err(r);
+                }
+                if site != SITE {
+                    return Err(CredRefusal::UnknownSite);
+                }
+                let value = match field {
+                    CredField::Username => USER,
+                    CredField::Password => SECRET,
+                };
+                Ok(FillPlan {
+                    site_id: site,
+                    sites: vec![SitePattern::parse("https://bank.example").unwrap()],
+                    also_allow: vec![Origin::of_page("https://id.example.net/").unwrap()],
+                    http_ok: false,
+                    value: Zeroizing::new(value.into()),
+                    secrets: vec![Zeroizing::new(USER.into()), Zeroizing::new(SECRET.into())],
+                })
+            })
+        }
+        fn finished(&self, _c: &Binding, r: FillResult<'_>) {
+            self.audits.lock().unwrap().push(format!(
+                "site={} field={} origin={} ok={}",
+                r.site_id,
+                r.field.as_str(),
+                r.origin.unwrap_or("-"),
+                r.refused.unwrap_or("1")
+            ));
+        }
+    }
+
+    fn with_cred(fx: &Fx) -> Arc<FakeCred> {
+        let b = Arc::new(FakeCred::default());
+        fx.m.set_cred_backend(b.clone());
+        b
+    }
+
+    fn fill_args(field: &str) -> Value {
+        json!({ "site": SITE, "field": field })
+    }
+
+    /// Nothing of a value in any text of a result (tool text, structured part, image).
+    fn no_value(o: &ToolOutcome) {
+        let all = format!("{} {:?} {:?}", o.text, o.structured, o.image.as_ref().map(|i| &i.base64));
+        for v in [SECRET, USER] {
+            assert!(!all.contains(v), "a value leaked: {all}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fill_locks_first_types_and_masks_both_values() {
+        let fx = fx();
+        let b = with_cred(&fx);
+        *fx.c.fill_origin.lock().unwrap() = "https://bank.example/login".into();
+        let o = call(&fx, "lane-1", "s1", Tool::BrowserListSites, json!({})).await;
+        assert_eq!(o.structured.as_ref().unwrap()["sites"][0]["id"], SITE);
+        no_value(&o);
+        let o = call(&fx, "lane-1", "s1", Tool::BrowserNavigate, json!({ "url": "https://bank.example/login" })).await;
+        assert!(!o.is_error, "{o:?}");
+        let o = call(&fx, "lane-1", "s1", Tool::BrowserFillCredential, fill_args("password")).await;
+        assert!(!o.is_error, "{o:?}");
+        assert_eq!(o.structured, Some(json!({ "done": true })));
+        no_value(&o);
+        // Typed after the lock, the value only.
+        assert_eq!(*fx.c.typed.lock().unwrap(), vec![(SECRET.to_owned(), true)]);
+        // The page shows both values: every result has them masked.
+        *fx.c.page_text.lock().unwrap() = format!("hello {USER} and {SECRET}");
+        for (tool, args) in [
+            (Tool::BrowserSnapshot, json!({})),
+            (Tool::BrowserScript, json!({ "expression": "1" })),
+        ] {
+            let o = call(&fx, "lane-1", "s1", tool, args).await;
+            no_value(&o);
+        }
+        // The lock: only the site and its also-allowed origin.
+        let o = call(&fx, "lane-1", "s1", Tool::BrowserNavigate, json!({ "url": "https://evil.example/" })).await;
+        assert_eq!(code(&o), Some("browser.locked_after_fill"));
+        let o = call(&fx, "lane-1", "s1", Tool::BrowserNavigate, json!({ "url": "https://id.example.net/x" })).await;
+        assert!(!o.is_error, "{o:?}");
+        // Another lane's context is not locked.
+        let o = call(&fx, "lane-2", "s2", Tool::BrowserNavigate, json!({ "url": "https://evil.example/" })).await;
+        assert!(!o.is_error, "{o:?}");
+        assert_eq!(
+            *b.audits.lock().unwrap(),
+            vec![format!("site={SITE} field=password origin=https://bank.example ok=1")]
+        );
+    }
+
+    #[tokio::test]
+    async fn refusals_type_nothing_and_lock_nothing() {
+        let fx = fx();
+        let b = with_cred(&fx);
+        *fx.c.fill_origin.lock().unwrap() = "https://evil.example/login".into();
+        let o = call(&fx, "lane-1", "s1", Tool::BrowserNavigate, json!({ "url": "https://evil.example/login" })).await;
+        assert!(!o.is_error);
+        // Wrong origin.
+        let o = call(&fx, "lane-1", "s1", Tool::BrowserFillCredential, fill_args("password")).await;
+        assert_eq!(code(&o), Some("browser.cred_origin"));
+        no_value(&o);
+        // The page's own refusals, one code each.
+        *fx.c.fill_origin.lock().unwrap() = "https://bank.example/login".into();
+        for r in [FillRefusal::Frame, FillRefusal::Hidden, FillRefusal::FieldType, FillRefusal::Insecure] {
+            *fx.c.fill_refusal.lock().unwrap() = Some(r);
+            let o = call(&fx, "lane-1", "s1", Tool::BrowserFillCredential, fill_args("password")).await;
+            assert_eq!(code(&o), Some(r.code()));
+            no_value(&o);
+        }
+        *fx.c.fill_refusal.lock().unwrap() = None;
+        // The backend's: pending approval, unknown site (not audited).
+        *b.refuse.lock().unwrap() = Some(CredRefusal::ApprovalPending);
+        let o = call(&fx, "lane-1", "s1", Tool::BrowserFillCredential, fill_args("username")).await;
+        assert_eq!(code(&o), Some("browser.cred_approval_pending"));
+        *b.refuse.lock().unwrap() = None;
+        let o = call(
+            &fx,
+            "lane-1",
+            "s1",
+            Tool::BrowserFillCredential,
+            json!({ "site": "site-ffffffffffffffffffffffffffffffff", "field": "password" }),
+        )
+        .await;
+        assert_eq!(code(&o), Some("browser.cred_unknown_site"));
+        assert!(fx.c.typed.lock().unwrap().is_empty());
+        let o = call(&fx, "lane-1", "s1", Tool::BrowserNavigate, json!({ "url": "https://other.example/" })).await;
+        assert!(!o.is_error, "no lock without a fill: {o:?}");
+        let audits = b.audits.lock().unwrap().clone();
+        assert_eq!(audits.len(), 6, "{audits:?}");
+        assert!(audits.iter().all(|a| !a.contains(SECRET) && !a.ends_with("ok=1")));
+    }
+
+    #[tokio::test]
+    async fn without_a_backend_nothing_is_listed_or_filled() {
+        let fx = fx();
+        let o = call(&fx, "lane-1", "s1", Tool::BrowserFillCredential, fill_args("password")).await;
+        assert_eq!(code(&o), Some("browser.cred_unknown_site"));
+    }
 }

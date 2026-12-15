@@ -271,7 +271,7 @@ const w=new Worker('/w1.js');w.onmessage=e=>document.title='w:'+e.data;
     let a = |p: &str| format!("http://127.0.0.1:{pa}{p}");
 
     let dir: PathBuf =
-        std::env::temp_dir().join(format!("agettalk-browser-live-{}", std::process::id()));
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("agettalk-browser-live-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let m = BrowserManager::new(
         Arc::new(CdpEngine::default()),
@@ -584,5 +584,320 @@ const w=new Worker('/w1.js');w.onmessage=e=>document.title='w:'+e.data;
     })
     .await;
     println!("A served: {:?}", log_a.lock().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Step 5: the credential fill against the real Edge ---------------------------------------
+
+const USER: &str = "live-USER-marker";
+const PASS: &str = "live-PASS-marker!7";
+
+/// A backend that always allows the one site (the phone approval and the store are the
+/// product's; here only the page checks, the lock and the masking are under test).
+struct OneSite {
+    site: String,
+    also_allow: Vec<Origin>,
+    audits: Mutex<Vec<String>>,
+}
+
+impl bridge_daemon::browser::cred::CredBackend for OneSite {
+    fn list(
+        &self,
+        _caller: Arc<Binding>,
+    ) -> bridge_daemon::browser::engine::BoxFut<
+        '_,
+        Result<
+            Vec<bridge_daemon::browser::cred::SiteSummary>,
+            bridge_daemon::browser::cred::CredRefusal,
+        >,
+    > {
+        let s = bridge_daemon::browser::cred::SiteSummary {
+            id: "site-00112233445566778899aabbccddeeff".into(),
+            label: "Live".into(),
+            origins: vec![self.site.clone()],
+        };
+        Box::pin(async move { Ok(vec![s]) })
+    }
+
+    fn prepare(
+        &self,
+        _caller: Arc<Binding>,
+        site: String,
+        field: bridge_daemon::mcp::browser_tools::CredField,
+    ) -> bridge_daemon::browser::engine::BoxFut<
+        '_,
+        Result<bridge_daemon::browser::cred::FillPlan, bridge_daemon::browser::cred::CredRefusal>,
+    > {
+        use bridge_daemon::mcp::browser_tools::CredField;
+        let pattern = bridge_browser::origin::SitePattern::parse_with(&self.site, true).unwrap();
+        let also = self.also_allow.clone();
+        Box::pin(async move {
+            Ok(bridge_daemon::browser::cred::FillPlan {
+                site_id: site,
+                sites: vec![pattern],
+                also_allow: also,
+                http_ok: true,
+                value: zeroize::Zeroizing::new(
+                    match field {
+                        CredField::Username => USER,
+                        CredField::Password => PASS,
+                    }
+                    .to_owned(),
+                ),
+                secrets: vec![
+                    zeroize::Zeroizing::new(USER.to_owned()),
+                    zeroize::Zeroizing::new(PASS.to_owned()),
+                ],
+            })
+        })
+    }
+
+    fn finished(&self, _caller: &Binding, r: bridge_daemon::browser::cred::FillResult<'_>) {
+        self.audits.lock().unwrap().push(format!(
+            "site={} field={:?} origin={:?} refused={:?}",
+            r.site_id, r.field, r.origin, r.refused
+        ));
+    }
+}
+
+fn no_value(o: &ToolOutcome) {
+    let all = format!("{} {:?}", o.text, o.structured);
+    assert!(
+        !all.contains(USER) && !all.contains(PASS),
+        "a value is in a result: {all}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "starts the real system Edge"]
+async fn credential_fill_on_the_real_edge() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_test_writer()
+        .try_init();
+    // B: listed before the fill (a WebSocket to it opens), not allowed after it.
+    let (pb, log_b) = serve(|path, _| match path {
+        "/frame" => {
+            html(r#"<title>frame</title><input id="fp" type="password" aria-label="FramePass">"#)
+        }
+        _ => html("<title>B</title>"),
+    });
+    let (pa, _log_a) = serve(move |path, _| match path {
+        "/login" => html(&format!(
+            r#"<!doctype html><title>Login</title>
+<input id="u" aria-label="User" autocomplete="username">
+<input id="p" type="password" aria-label="Pass">
+<input id="t" type="text" aria-label="Plain">
+<input id="h" type="password" aria-label="Covered" style="position:absolute;top:300px;left:10px">
+<div style="position:absolute;top:290px;left:0;width:400px;height:60px;background:#fff">cover</div>
+<iframe id="f" src="http://127.0.0.1:{pb}/frame" style="position:absolute;top:400px;width:300px;height:80px"></iframe>
+<script>
+function ws(){{const s=new WebSocket('ws://127.0.0.1:{pb}/ws');
+s.onopen=()=>{{document.title='ws:open';s.close()}};s.onerror=()=>document.title='ws:blocked';}}
+</script>"#
+        )),
+        _ => html("<title>A</title>"),
+    });
+    let a = |p: &str| format!("http://127.0.0.1:{pa}{p}");
+    let dir: PathBuf =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("agettalk-browser-cred-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let m = BrowserManager::new(
+        Arc::new(CdpEngine::default()),
+        dir.clone(),
+        Limits {
+            tick: Duration::from_secs(3600),
+            ..Limits::default()
+        },
+    );
+    m.set_live_probe(Arc::new(|_, _| true));
+    let listed = |p: u16| Origin::of_page(&format!("http://127.0.0.1:{p}/")).unwrap();
+    m.set_owner_listed(OwnerListed {
+        origins: vec![listed(pa), listed(pb)],
+    });
+    let backend = Arc::new(OneSite {
+        site: format!("http://127.0.0.1:{pa}"),
+        also_allow: Vec::new(),
+        audits: Mutex::default(),
+    });
+    m.set_cred_backend(backend.clone());
+    let fill =
+        |field: &str| json!({ "site": "site-00112233445566778899aabbccddeeff", "field": field });
+
+    let mut o = call(&m, Tool::BrowserNavigate, json!({ "url": a("/login") })).await;
+    if code(&o).as_deref() == Some("browser.timeout") {
+        o = call(&m, Tool::BrowserNavigate, json!({ "url": a("/login") })).await;
+    }
+    assert!(!o.is_error, "{}", o.text);
+    let o = ok(&m, Tool::BrowserListSites, json!({})).await;
+    assert!(
+        o.text.contains("site-00112233445566778899aabbccddeeff"),
+        "{}",
+        o.text
+    );
+
+    // Before the fill a WebSocket to B reaches it (the test server does not upgrade it, so the
+    // page sees an error either way: the server's log tells).
+    let ws_seen = || log_b.lock().unwrap().iter().filter(|p| *p == "/ws").count();
+    js(&m, "ws(),1").await;
+    ok(&m, Tool::BrowserWait, json!({ "ms": 1000 })).await;
+    assert_eq!(ws_seen(), 1, "the WebSocket handshake reached B before the fill");
+
+    let snap = body(&ok(&m, Tool::BrowserSnapshot, json!({})).await);
+    let user = find_ref(&snap, "textbox", "User");
+    let pass = find_ref(&snap, "textbox", "Pass");
+    let plain = find_ref(&snap, "textbox", "Plain");
+
+    // A password into a text field: refused, nothing typed.
+    ok(&m, Tool::BrowserFocus, json!({ "ref": plain })).await;
+    let o = call(&m, Tool::BrowserFillCredential, fill("password")).await;
+    println!("password into text: {:?}", code(&o));
+    assert_eq!(code(&o).as_deref(), Some("browser.cred_field_type"));
+    assert_eq!(
+        js(&m, "document.getElementById('t').value").await,
+        json!("")
+    );
+
+    // Covered by another element: refused.
+    js(&m, "document.getElementById('h').focus(),1").await;
+    let o = call(&m, Tool::BrowserFillCredential, fill("password")).await;
+    println!("covered: {:?}", code(&o));
+    assert_eq!(code(&o).as_deref(), Some("browser.cred_hidden"));
+    assert_eq!(
+        js(&m, "document.getElementById('h').value").await,
+        json!("")
+    );
+
+    // Inside a frame: refused.
+    js(&m, "document.getElementById('f').focus(),1").await;
+    let o = call(&m, Tool::BrowserFillCredential, fill("password")).await;
+    println!("frame: {:?}", code(&o));
+    assert!(o.is_error);
+    assert!(
+        code(&o).is_some_and(|c| c.starts_with("browser.cred_")),
+        "{:?}",
+        code(&o)
+    );
+
+    // Success: the user name, then the password.
+    ok(&m, Tool::BrowserFocus, json!({ "ref": user })).await;
+    let o = ok(&m, Tool::BrowserFillCredential, fill("username")).await;
+    no_value(&o);
+    ok(&m, Tool::BrowserFocus, json!({ "ref": pass })).await;
+    let o = ok(&m, Tool::BrowserFillCredential, fill("password")).await;
+    no_value(&o);
+    let n = js(
+        &m,
+        "[document.getElementById('u').value.length,document.getElementById('p').value.length]",
+    )
+    .await;
+    assert_eq!(n, json!([USER.len(), PASS.len()]));
+    // The values never come back: script results, snapshots, the screenshot is PNG (masked).
+    let o = ok(&m, Tool::BrowserScript, json!({ "expression": "document.getElementById('u').value+'|'+document.getElementById('p').value" })).await;
+    no_value(&o);
+    let o = ok(&m, Tool::BrowserSnapshot, json!({ "mode": "text" })).await;
+    no_value(&o);
+    let o = ok(&m, Tool::BrowserScreenshot, json!({})).await;
+    assert!(
+        o.image.as_ref().unwrap().base64.starts_with("iVBOR"),
+        "masked PNG"
+    );
+
+    // After the fill: a WebSocket to B no longer connects (the context's proxy cuts it).
+    let before = log_b
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| *p == "CONN")
+        .count();
+    js(&m, "ws(),1").await;
+    ok(&m, Tool::BrowserWait, json!({ "ms": 1500 })).await;
+    assert_eq!(js(&m, "document.title").await, json!("ws:blocked"));
+    let after = log_b
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| *p == "CONN")
+        .count();
+    assert_eq!(before, after, "a connection to B after the fill");
+    assert_eq!(ws_seen(), 1, "the WebSocket handshake reached B after the fill");
+
+    // A wrong origin: on B's page the site (A) does not match.
+    let o = call(
+        &m,
+        Tool::BrowserNavigate,
+        json!({ "url": format!("http://127.0.0.1:{pb}/frame") }),
+    )
+    .await;
+    assert_eq!(code(&o).as_deref(), Some("browser.locked_after_fill"));
+    let audits = backend.audits.lock().unwrap().clone();
+    println!("audits: {audits:#?}");
+    assert!(
+        audits
+            .iter()
+            .all(|a| !a.contains(USER) && !a.contains(PASS))
+    );
+    assert_eq!(
+        audits.iter().filter(|a| a.contains("refused=None")).count(),
+        2
+    );
+    drop(m);
+    until("no msedge after drop", 15, || {
+        edge_processes_with(&dir) == 0
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "starts the real system Edge"]
+async fn credential_fill_refuses_a_wrong_origin_on_the_real_edge() {
+    let (pa, _) =
+        serve(|_, _| html(r#"<title>A</title><input id="p" type="password" aria-label="Pass">"#));
+    let (pb, _) = serve(|_, _| html("<title>B</title>"));
+    let dir: PathBuf =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("agettalk-browser-cred2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let m = BrowserManager::new(
+        Arc::new(CdpEngine::default()),
+        dir.clone(),
+        Limits::default(),
+    );
+    m.set_live_probe(Arc::new(|_, _| true));
+    let listed = |p: u16| Origin::of_page(&format!("http://127.0.0.1:{p}/")).unwrap();
+    m.set_owner_listed(OwnerListed {
+        origins: vec![listed(pa), listed(pb)],
+    });
+    // The site is B; the page is A.
+    m.set_cred_backend(Arc::new(OneSite {
+        site: format!("http://127.0.0.1:{pb}"),
+        also_allow: Vec::new(),
+        audits: Mutex::default(),
+    }));
+    let url = format!("http://127.0.0.1:{pa}/");
+    let mut o = call(&m, Tool::BrowserNavigate, json!({ "url": url })).await;
+    if code(&o).as_deref() == Some("browser.timeout") {
+        o = call(&m, Tool::BrowserNavigate, json!({ "url": url })).await;
+    }
+    assert!(!o.is_error, "{}", o.text);
+    let snap = body(&ok(&m, Tool::BrowserSnapshot, json!({})).await);
+    let pass = find_ref(&snap, "textbox", "Pass");
+    ok(&m, Tool::BrowserFocus, json!({ "ref": pass })).await;
+    let o = call(
+        &m,
+        Tool::BrowserFillCredential,
+        json!({ "site": "site-00112233445566778899aabbccddeeff", "field": "password" }),
+    )
+    .await;
+    assert_eq!(code(&o).as_deref(), Some("browser.cred_origin"));
+    assert_eq!(
+        js(&m, "document.getElementById('p').value").await,
+        json!("")
+    );
+    drop(m);
+    until("no msedge after drop", 15, || {
+        edge_processes_with(&dir) == 0
+    })
+    .await;
     let _ = std::fs::remove_dir_all(&dir);
 }

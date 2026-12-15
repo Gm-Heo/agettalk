@@ -11,8 +11,18 @@
 //! Only known kinds run (`page`, `iframe`, `worker`, `shared_worker`, `service_worker`), each
 //! with its own auto-attach so nested workers are paused too; any other kind stays paused.
 //!
-//! **Every connection goes through the egress proxy** (`bridge_browser::proxy`): names are
-//! resolved there and private addresses refused, which also covers WebSocket and WebRTC.
+//! **Every connection goes through an egress proxy** (`bridge_browser::proxy`): names are
+//! resolved there and private addresses refused, which also covers WebSocket and WebRTC. Each
+//! context has **its own** proxy (`Target.createBrowserContext{proxyServer}`) that also obeys
+//! the context's post-fill lock (`ContextLock`): after a credential fill, connections to other
+//! origins are cut and refused, so a WebSocket or EventSource opened before or after the fill
+//! cannot carry the value away (the `Fetch` hook does not see WebSocket frames).
+//!
+//! **Credential fill** (step 5, [`Page::fill_check`], [`Page::fill_type`]): the checks run in
+//! an isolated world (the page's script cannot change what they see), the field is hit-tested,
+//! the value goes in through `Input.insertText` in a wiped CDP frame, and is confirmed by its
+//! length only (nothing of it is read back). Screenshots then mask the filled fields and every
+//! password field (PNG, `bridge_browser::mask`).
 //!
 //! Also per context: downloads denied (`Browser.setDownloadBehavior`), clipboard permissions
 //! denied (`Browser.setPermission`), no permission ever granted, JavaScript dialogs dismissed,
@@ -26,13 +36,20 @@ use std::time::Duration;
 use bridge_browser::cdp::{CdpError, Connection, Events, Session};
 use bridge_browser::launch::{self, LaunchOptions, RunningBrowser, UaOverride};
 use bridge_browser::policy::{self, Decision, OwnerListed, Refusal, RequestInfo};
+use bridge_browser::mask::{MaskRect, mask_png};
+use bridge_browser::origin::{Origin, Scheme};
 use bridge_browser::proxy::{EgressProxy, SharedOwner};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
+use zeroize::Zeroizing;
 
-use super::engine::{BoxFut, Browser, ContextRules, Engine, EngineError, OpResult, Page, TabInfo};
+use super::engine::{
+    BoxFut, Browser, ContextRules, Engine, EngineError, FillCheck, FillRefusal, FillTarget,
+    OpResult, Page, TabInfo,
+};
 use crate::mcp::browser_tools::{
-    BrowserCall, ClickTarget, HistoryAction, KeyChord, MAX_TABS, SnapshotMode, TabsAction,
+    BrowserCall, ClickTarget, CredField, HistoryAction, KeyChord, MAX_TABS, SnapshotMode,
+    TabsAction,
 };
 
 /// Page data read at most (snapshot, text, script result); the manager masks filled values
@@ -143,6 +160,7 @@ impl Engine for CdpEngine {
             let b: Arc<dyn Browser> = Arc::new(CdpBrowser {
                 running: Mutex::new(Some(running)),
                 hooks,
+                owner: self.owner.clone(),
                 _proxy: proxy,
             });
             Ok(b)
@@ -251,7 +269,7 @@ async fn on_request(hooks: &Hooks, sid: &str, p: &Value) {
         .and_then(|i| lock(&hooks.contexts).get(&i.context).cloned());
     let decision = match &rules {
         Some(r) => {
-            let guard = lock(&r.guard).clone();
+            let guard = r.lock.guard();
             policy::decide_request(
                 &guard,
                 &r.owner,
@@ -429,7 +447,8 @@ impl Drop for ContextGuard {
 struct CdpBrowser {
     running: Mutex<Option<RunningBrowser>>,
     hooks: Arc<Hooks>,
-    /// Lives as long as the browser.
+    owner: SharedOwner,
+    /// The default context's proxy (no page of ours runs there); lives as long as the browser.
     _proxy: EgressProxy,
 }
 
@@ -437,8 +456,12 @@ impl Browser for CdpBrowser {
     fn new_page(&self, rules: ContextRules) -> BoxFut<'_, Result<Box<dyn Page>, EngineError>> {
         Box::pin(async move {
             let conn = self.hooks.conn.clone();
+            // The context's own proxy, bound to its lock; it ends with the page.
+            let proxy = EgressProxy::start_for(self.owner.clone(), Some(rules.lock.clone()))
+                .await
+                .map_err(|_| EngineError::Unavailable("the egress proxy did not start".into()))?;
             let ctx = conn
-                .create_browser_context()
+                .create_browser_context_proxied(&proxy.server(), EgressProxy::BYPASS)
                 .await
                 .map_err(|e| cdp_err(&e))?;
             lock(&self.hooks.contexts).insert(ctx.clone(), rules);
@@ -453,6 +476,8 @@ impl Browser for CdpBrowser {
                 context: ctx.clone(),
                 tabs: Vec::new(),
                 current: 0,
+                filled: Vec::new(),
+                _proxy: proxy,
             };
             let set_up = async {
                 conn.call(
@@ -606,7 +631,44 @@ struct CdpPage {
     /// Our view of the tabs (target ids, creation order); popups join when listed.
     tabs: Vec<String>,
     current: usize,
+    /// Fields the Bridge typed a login into (`backendNodeId`s): masked in screenshots.
+    filled: Vec<u64>,
+    /// This context's egress proxy (its connections, its lock).
+    _proxy: EgressProxy,
 }
+
+/// The isolated world's name (the page's own script never runs there).
+const FILL_WORLD: &str = "agettalk-fill";
+
+/// In the isolated world: the focused element (through open shadow roots), or a refusal word.
+const FOCUSED_JS: &str = "(() => { let el = document.activeElement; \
+    if (!el || el === document.body || el === document.documentElement) return 'no_field'; \
+    while (el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement; \
+    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME' || el.tagName === 'OBJECT' || el.tagName === 'EMBED') return 'frame'; \
+    return el; })()";
+
+/// On the focused element: its kind, state, visibility and centre (CSS pixels of the view).
+const FIELD_JS: &str = "function(want) { const el = this; \
+    if (!(el instanceof HTMLInputElement)) return {r: 'field_type'}; \
+    const t = (el.type || 'text').toLowerCase(); \
+    const ok = want === 'password' ? t === 'password' : (t === 'text' || t === 'email' || t === 'tel'); \
+    if (!ok) return {r: 'field_type'}; \
+    if (el.readOnly || el.disabled) return {r: 'readonly'}; \
+    for (let a = el; a; a = a.parentElement || (a.getRootNode && a.getRootNode().host) || null) { \
+      const s = getComputedStyle(a); \
+      if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse' || parseFloat(s.opacity) < 0.5) return {r: 'hidden'}; } \
+    const rc = el.getBoundingClientRect(); \
+    if (rc.width < 4 || rc.height < 4) return {r: 'hidden'}; \
+    const x = rc.left + rc.width / 2, y = rc.top + rc.height / 2; \
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return {r: 'hidden'}; \
+    return {r: 'ok', x, y, ready: document.readyState, secure: window.isSecureContext, href: location.href}; }";
+
+/// The CSS-pixel boxes of every password field of the main document (open shadow roots too).
+const PASSWORD_RECTS_JS: &str = "(() => { const out = []; const walk = (root) => { \
+    for (const el of root.querySelectorAll('input')) { if ((el.type || '').toLowerCase() === 'password') { \
+      const r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0) out.push([r.left, r.top, r.width, r.height]); } } \
+    for (const h of root.querySelectorAll('*')) if (h.shadowRoot) walk(h.shadowRoot); }; \
+    walk(document); return out.slice(0, 64); })()";
 
 /// `JSON.stringify` of a string, for a script.
 fn js_str(s: &str) -> String {
@@ -783,6 +845,248 @@ impl CdpPage {
         ))
     }
 
+    /// A new isolated world of the main frame: its execution context id.
+    async fn world(&self, frame_id: &str) -> Result<i64, FillRefusal> {
+        let v = self
+            .call(
+                "Page.createIsolatedWorld",
+                json!({ "frameId": frame_id, "worldName": FILL_WORLD, "grantUniveralAccess": false }),
+            )
+            .await
+            .map_err(|_| FillRefusal::Engine)?;
+        v.get("executionContextId")
+            .and_then(Value::as_i64)
+            .ok_or(FillRefusal::Engine)
+    }
+
+    /// The main frame: its id and committed URL.
+    async fn main_frame(&self) -> Result<(String, String), FillRefusal> {
+        let v = self
+            .call("Page.getFrameTree", json!({}))
+            .await
+            .map_err(|_| FillRefusal::Engine)?;
+        let f = v.pointer("/frameTree/frame").ok_or(FillRefusal::Engine)?;
+        let s = |k: &str| f.get(k).and_then(Value::as_str).map(str::to_owned);
+        if f.get("unreachableUrl").is_some() {
+            return Err(FillRefusal::Origin);
+        }
+        Ok((s("id").ok_or(FillRefusal::Engine)?, s("url").ok_or(FillRefusal::Engine)?))
+    }
+
+    /// The focused field in an isolated world of `frame_id`: its object id and backend node id.
+    async fn focused(&self, world: i64) -> Result<(String, u64), FillRefusal> {
+        let v = self
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": FOCUSED_JS, "contextId": world, "returnByValue": false }),
+            )
+            .await
+            .map_err(|_| FillRefusal::Engine)?;
+        if v.get("exceptionDetails").is_some() {
+            return Err(FillRefusal::Engine);
+        }
+        let r = v.get("result").ok_or(FillRefusal::Engine)?;
+        match r.get("value").and_then(Value::as_str) {
+            Some("frame") => return Err(FillRefusal::Frame),
+            Some(_) => return Err(FillRefusal::NoField),
+            None => {}
+        }
+        let obj = r
+            .get("objectId")
+            .and_then(Value::as_str)
+            .ok_or(FillRefusal::NoField)?
+            .to_owned();
+        let d = self
+            .call("DOM.describeNode", json!({ "objectId": obj }))
+            .await
+            .map_err(|_| FillRefusal::NoField)?;
+        let node = d
+            .pointer("/node/backendNodeId")
+            .and_then(Value::as_u64)
+            .ok_or(FillRefusal::NoField)?;
+        Ok((obj, node))
+    }
+
+    async fn call_on(&self, obj: &str, f: &str, args: Value) -> Result<Value, FillRefusal> {
+        let v = self
+            .call(
+                "Runtime.callFunctionOn",
+                json!({ "objectId": obj, "functionDeclaration": f, "arguments": args, "returnByValue": true }),
+            )
+            .await
+            .map_err(|_| FillRefusal::Engine)?;
+        if v.get("exceptionDetails").is_some() {
+            return Err(FillRefusal::Engine);
+        }
+        Ok(v.pointer("/result/value").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Every check of C.3 on the page; see [`Page::fill_check`].
+    async fn check_fill(&mut self, c: FillCheck) -> Result<FillTarget, FillRefusal> {
+        let (frame_id, url) = self.main_frame().await?;
+        let origin = Origin::of_page(&url).map_err(|_| FillRefusal::Origin)?;
+        if origin.scheme() == Scheme::Http && !c.http_ok {
+            return Err(FillRefusal::Insecure);
+        }
+        if !c.sites.iter().any(|s| s.matches(&origin)) {
+            return Err(FillRefusal::Origin);
+        }
+        let world = self.world(&frame_id).await?;
+        let (obj, node) = self.focused(world).await?;
+        let field = match c.field {
+            CredField::Username => "username",
+            CredField::Password => "password",
+        };
+        let v = self.call_on(&obj, FIELD_JS, json!([{ "value": field }])).await?;
+        match v.get("r").and_then(Value::as_str) {
+            Some("ok") => {}
+            Some("field_type") => return Err(FillRefusal::FieldType),
+            Some("readonly") => return Err(FillRefusal::ReadOnly),
+            Some("hidden") => return Err(FillRefusal::Hidden),
+            _ => return Err(FillRefusal::Engine),
+        }
+        if v.get("ready").and_then(Value::as_str) != Some("complete") {
+            return Err(FillRefusal::Loading);
+        }
+        // The document the isolated world sees is the committed one (no navigation between).
+        if v.get("href").and_then(Value::as_str) != Some(url.as_str()) {
+            return Err(FillRefusal::Loading);
+        }
+        if origin.scheme() == Scheme::Https && v.get("secure") != Some(&Value::Bool(true)) {
+            return Err(FillRefusal::Insecure);
+        }
+        let (x, y) = (
+            v.get("x").and_then(Value::as_f64).ok_or(FillRefusal::Engine)?,
+            v.get("y").and_then(Value::as_f64).ok_or(FillRefusal::Engine)?,
+        );
+        // Nothing on top of it (an overlay with `pointer-events:none` counts as on top).
+        let _ = self.call("DOM.getDocument", json!({ "depth": 0 })).await;
+        let hit = self
+            .call(
+                "DOM.getNodeForLocation",
+                json!({ "x": x.round() as i64, "y": y.round() as i64, "includeUserAgentShadowDOM": false, "ignorePointerEventsNone": true }),
+            )
+            .await
+            .map_err(|_| FillRefusal::Hidden)?;
+        if hit.get("backendNodeId").and_then(Value::as_u64) != Some(node)
+            || hit.get("frameId").and_then(Value::as_str).is_some_and(|f| f != frame_id)
+        {
+            return Err(FillRefusal::Hidden);
+        }
+        Ok(FillTarget {
+            origin: origin.to_string(),
+            node,
+            frame_url: url,
+            frame_id,
+        })
+    }
+
+    /// See [`Page::fill_type`].
+    async fn type_fill(
+        &mut self,
+        t: FillTarget,
+        value: Zeroizing<String>,
+    ) -> Result<(), FillRefusal> {
+        let (frame_id, url) = self.main_frame().await?;
+        if frame_id != t.frame_id || url != t.frame_url {
+            return Err(FillRefusal::Changed);
+        }
+        let world = self.world(&frame_id).await?;
+        let (obj, node) = self.focused(world).await.map_err(|_| FillRefusal::Changed)?;
+        if node != t.node {
+            return Err(FillRefusal::Changed);
+        }
+        // Replace what is in it: select all of it, then insert (the page sees normal input).
+        self.call_on(&obj, "function() { this.select(); }", json!([]))
+            .await?;
+        let sid = self.session().map_err(|_| FillRefusal::Engine)?;
+        self.hooks
+            .conn
+            .insert_secret_text(sid.id(), &value)
+            .await
+            .map_err(|_| FillRefusal::Engine)?;
+        self.filled.push(node);
+        let units = value.encode_utf16().count();
+        let v = self
+            .call_on(&obj, "function() { return this.value.length; }", json!([]))
+            .await?;
+        if v.as_u64() != Some(units as u64) {
+            return Err(FillRefusal::Verify);
+        }
+        Ok(())
+    }
+
+    /// The boxes to mask in a screenshot: the filled fields and every password field.
+    async fn mask_rects(&self) -> Vec<MaskRect> {
+        let mut out = Vec::new();
+        for &n in &self.filled {
+            let Ok(v) = self
+                .call("DOM.getBoxModel", json!({ "backendNodeId": n }))
+                .await
+            else {
+                continue;
+            };
+            let q: Vec<f64> = v
+                .pointer("/model/border")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_f64).collect())
+                .unwrap_or_default();
+            if q.len() == 8 {
+                let xs = [q[0], q[2], q[4], q[6]];
+                let ys = [q[1], q[3], q[5], q[7]];
+                let (x0, x1) = (xs.iter().copied().fold(f64::MAX, f64::min), xs.iter().copied().fold(f64::MIN, f64::max));
+                let (y0, y1) = (ys.iter().copied().fold(f64::MAX, f64::min), ys.iter().copied().fold(f64::MIN, f64::max));
+                out.push(MaskRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+            }
+        }
+        let world = match self.main_frame().await {
+            Ok((f, _)) => self.world(&f).await.ok(),
+            Err(_) => None,
+        };
+        if let Some(w) = world {
+            let v = self
+                .call(
+                    "Runtime.evaluate",
+                    json!({ "expression": PASSWORD_RECTS_JS, "contextId": w, "returnByValue": true }),
+                )
+                .await
+                .ok();
+            for r in v
+                .as_ref()
+                .and_then(|v| v.pointer("/result/value"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let n: Vec<f64> = r
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_f64).collect())
+                    .unwrap_or_default();
+                if n.len() == 4 {
+                    out.push(MaskRect { x: n[0], y: n[1], w: n[2], h: n[3] });
+                }
+            }
+        }
+        out
+    }
+
+    async fn screenshot(&self) -> Result<OpResult, EngineError> {
+        let rects = self.mask_rects().await;
+        let s = self.session()?;
+        if rects.is_empty() && self.filled.is_empty() {
+            return s
+                .screenshot(Some(70))
+                .await
+                .map(|bytes| OpResult::Image { mime: "image/jpeg", bytes })
+                .map_err(|e| cdp_err(&e));
+        }
+        let png = s.screenshot(None).await.map_err(|e| cdp_err(&e))?;
+        // A screenshot that cannot be masked is not given.
+        let bytes = mask_png(&png, &rects)
+            .map_err(|_| EngineError::Failed("the screenshot could not be masked"))?;
+        Ok(OpResult::Image { mime: "image/png", bytes })
+    }
+
     async fn focus(&self, node: u64) -> Result<(), EngineError> {
         self.call("DOM.focus", json!({ "backendNodeId": node }))
             .await
@@ -886,13 +1190,7 @@ impl CdpPage {
                 self.page_info().await
             }
             BrowserCall::Snapshot(mode) => self.snapshot(mode).await,
-            BrowserCall::Screenshot => {
-                let s = self.session()?;
-                s.screenshot(Some(70))
-                    .await
-                    .map(OpResult::Image)
-                    .map_err(|e| cdp_err(&e))
-            }
+            BrowserCall::Screenshot => self.screenshot().await,
             BrowserCall::Click(t) => {
                 let (x, y) = match t {
                     ClickTarget::Node(n) => self.node_center(n).await?,
@@ -1002,7 +1300,9 @@ impl CdpPage {
                 }
                 Ok(OpResult::Value(v))
             }
-            BrowserCall::Close | BrowserCall::ListSites => Err(EngineError::Failed("not here")),
+            BrowserCall::Close | BrowserCall::ListSites | BrowserCall::FillCredential { .. } => {
+                Err(EngineError::Failed("not here"))
+            }
         }
     }
 }
@@ -1010,6 +1310,18 @@ impl CdpPage {
 impl Page for CdpPage {
     fn run(&mut self, call: BrowserCall) -> BoxFut<'_, Result<OpResult, EngineError>> {
         Box::pin(self.run_call(call))
+    }
+
+    fn fill_check(&mut self, check: FillCheck) -> BoxFut<'_, Result<FillTarget, FillRefusal>> {
+        Box::pin(self.check_fill(check))
+    }
+
+    fn fill_type(
+        &mut self,
+        target: FillTarget,
+        value: Zeroizing<String>,
+    ) -> BoxFut<'_, Result<(), FillRefusal>> {
+        Box::pin(self.type_fill(target, value))
     }
 
     fn close(self: Box<Self>) -> BoxFut<'static, ()> {

@@ -787,7 +787,14 @@ pub(super) fn settings_change(
             }))
         }
         Command::DevicePermissionSet(p) => {
-            let task = bridge.device_permission_set(&p.device_id.to_string(), p.granted);
+            use bridge_security::registry::perm;
+            let name = match p.permission {
+                bridge_admin::proto::GrantablePermission::RoomCreate => perm::ROOM_CREATE,
+                bridge_admin::proto::GrantablePermission::BrowserCredential => {
+                    perm::BROWSER_CREDENTIAL
+                }
+            };
+            let task = bridge.device_permission_set(&p.device_id.to_string(), name, p.granted);
             let p = p.clone();
             Some(Box::pin(async move {
                 match task.await {

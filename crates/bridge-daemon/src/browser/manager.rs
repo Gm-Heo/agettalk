@@ -16,6 +16,13 @@
 //! * Every tool call ends within 8 s (`browser.timeout`), under the MCP call limit of 10 s.
 //! * Every page text (snapshot, title, URL, script result) is scanned for the values the
 //!   Bridge typed into the context (`Redactor`) and framed between nonce markers.
+//! * **Credential fill** (`browser_fill_credential`, step 5): the backend (`super::cred`) checks
+//!   the agent, the feature, the lock and the approval and gives the value; the page is checked
+//!   (`Page::fill_check`); then, **before anything is typed**, the context is locked to the
+//!   site (its request hook and its own egress proxy, `ContextLock`: open connections to
+//!   other origins are cut, WebSocket included) and both of the site's values join the context's
+//!   value scan; only then is the value typed (`Page::fill_type`). The agent gets "done" or one
+//!   code; the audit entry has ids, the field kind, the origin and the result.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,9 +36,10 @@ use bridge_browser::redact::Redactor;
 use serde_json::json;
 use tokio::sync::Notify;
 
-use super::engine::{Browser, ContextRules, EngineError, OpResult, Page};
+use super::cred::{CredBackend, CredRefusal, FillResult};
+use super::engine::{Browser, ContextRules, EngineError, FillCheck, OpResult, Page};
 use crate::mcp::auth::Binding;
-use crate::mcp::browser_tools::{BrowserCall, BrowserTools, KeyChord};
+use crate::mcp::browser_tools::{BrowserCall, BrowserTools, CredField, KeyChord};
 use crate::mcp::tools::{Tool, ToolFuture, ToolImage, ToolOutcome};
 use crate::rooms::ai::mcp_cred::LaneSessionsEnded;
 
@@ -166,6 +174,9 @@ pub struct BrowserManager {
     /// Origins the owner listed (http or a local address allowed); taken by contexts made
     /// from now on. None yet in the product (step 5 brings the list).
     owner: Mutex<Arc<OwnerListed>>,
+    /// The saved logins (step 5). Until set, `browser_list_sites` is empty and a fill is
+    /// refused.
+    cred: OnceLock<Arc<dyn CredBackend>>,
 }
 
 impl std::fmt::Debug for BrowserManager {
@@ -235,10 +246,16 @@ impl BrowserManager {
             next_launch: AtomicU64::new(1),
             rt: tokio::runtime::Handle::current(),
             owner: Mutex::new(Arc::new(OwnerListed::default())),
+            cred: OnceLock::new(),
         });
         let weak = Arc::downgrade(&m);
         m.rt.spawn(ticker(weak, limits.tick));
         m
+    }
+
+    /// The saved logins' backend (once).
+    pub fn set_cred_backend(&self, backend: Arc<dyn CredBackend>) {
+        let _ = self.cred.set(backend);
     }
 
     /// Which lane sessions are live. Until set, none is (fail closed).
@@ -294,12 +311,7 @@ impl BrowserManager {
         let Some(c) = self.lock().contexts.get(&key).cloned() else {
             return false;
         };
-        {
-            let mut g = lock(&c.rules.guard);
-            g.filled = true;
-            g.sites.extend(sites);
-            g.also_allow.extend(also_allow);
-        }
+        c.rules.lock.fill(sites, also_allow);
         lock(&c.redactor).add_secret(value);
         true
     }
@@ -589,12 +601,7 @@ impl BrowserManager {
         // A kill after this point (emergency lock) is never followed by a start for this call.
         let since = self.lock().epoch;
         match &call {
-            BrowserCall::ListSites => {
-                return ToolOutcome::ok(
-                    "No saved sites (the owner adds them on the PC).",
-                    Some(json!({ "sites": [] })),
-                );
-            }
+            BrowserCall::ListSites => return self.list_sites(caller).await,
             BrowserCall::Close => {
                 self.close_where(Instant::now(), |k, _| *k == key);
                 return ToolOutcome::ok("Browser closed.", Some(json!({ "closed": true })));
@@ -610,7 +617,7 @@ impl BrowserManager {
                     return refusal(r);
                 }
                 if url != "about:blank" {
-                    let guard = lock(&rules.guard).clone();
+                    let guard = rules.lock.guard();
                     let req = policy::RequestInfo {
                         url,
                         resource_type: "Document",
@@ -683,6 +690,11 @@ impl BrowserManager {
         let Some((page, _)) = slot.as_mut() else {
             return engine_error(&EngineError::Gone);
         };
+        if let BrowserCall::FillCredential { site, field } = call {
+            let o = self.fill(caller, &ctx, page.as_mut(), site, field).await;
+            *lock(&ctx.last_used) = Instant::now();
+            return o;
+        }
         let result = page.run(call).await;
         *lock(&ctx.last_used) = Instant::now();
         if matches!(result, Err(EngineError::Gone)) {
@@ -693,6 +705,120 @@ impl BrowserManager {
         let redactor = lock(&ctx.redactor);
         outcome(tool, result, &redactor)
     }
+}
+
+impl BrowserManager {
+    async fn list_sites(&self, caller: &Binding) -> ToolOutcome {
+        let Some(b) = self.cred.get() else {
+            return ToolOutcome::ok(
+                "No saved sites (the owner adds them on the PC).",
+                Some(json!({ "sites": [] })),
+            );
+        };
+        match b.list(Arc::new(caller.clone())).await {
+            Ok(sites) => {
+                let lines: Vec<String> = sites
+                    .iter()
+                    .map(|s| format!("{} | {} | {}", s.id, s.label, s.origins.join(" ")))
+                    .collect();
+                let text = if lines.is_empty() {
+                    "No saved sites for you (the owner adds them on the PC).".to_owned()
+                } else {
+                    format!("Saved sites (id | name | origins):\n{}", lines.join("\n"))
+                };
+                let list: Vec<_> = sites
+                    .iter()
+                    .map(|s| json!({ "id": s.id, "label": s.label, "origins": s.origins }))
+                    .collect();
+                ToolOutcome::ok(text, Some(json!({ "sites": list })))
+            }
+            Err(r) => cred_refusal(r),
+        }
+    }
+
+    /// See the module docs. Runs in the context's queue, with its page.
+    async fn fill(
+        &self,
+        caller: &Binding,
+        ctx: &Ctx,
+        page: &mut dyn Page,
+        site: String,
+        field: CredField,
+    ) -> ToolOutcome {
+        let Some(b) = self.cred.get() else {
+            return cred_refusal(CredRefusal::UnknownSite);
+        };
+        let plan = match b.prepare(Arc::new(caller.clone()), site.clone(), field).await {
+            Ok(p) => p,
+            Err(r) => {
+                if r != CredRefusal::UnknownSite {
+                    b.finished(
+                        caller,
+                        FillResult {
+                            site_id: &site,
+                            field,
+                            origin: None,
+                            refused: Some(r.code()),
+                        },
+                    );
+                }
+                return cred_refusal(r);
+            }
+        };
+        let check = FillCheck {
+            sites: plan.sites.clone(),
+            field,
+            http_ok: plan.http_ok,
+        };
+        let target = match page.fill_check(check).await {
+            Ok(t) => t,
+            Err(r) => {
+                b.finished(
+                    caller,
+                    FillResult {
+                        site_id: &plan.site_id,
+                        field,
+                        origin: None,
+                        refused: Some(r.code()),
+                    },
+                );
+                return ToolOutcome::error(r.code(), r.text());
+            }
+        };
+        // Locked and scanned before anything is typed: no request of the context can carry
+        // the value to another origin, and no result shows it.
+        let cut = ctx.rules.lock.fill(plan.sites.clone(), plan.also_allow.clone());
+        {
+            let mut r = lock(&ctx.redactor);
+            for v in &plan.secrets {
+                r.add_secret(v);
+            }
+        }
+        tracing::debug!(cut, "agent browser context locked for a fill");
+        let origin = target.origin.clone();
+        let typed = page.fill_type(target, plan.value).await;
+        let refused = typed.err();
+        b.finished(
+            caller,
+            FillResult {
+                site_id: &plan.site_id,
+                field,
+                origin: Some(&origin),
+                refused: refused.map(super::engine::FillRefusal::code),
+            },
+        );
+        match refused {
+            None => ToolOutcome::ok(
+                "browser_fill_credential done.",
+                Some(json!({ "done": true })),
+            ),
+            Some(r) => ToolOutcome::error(r.code(), r.text()),
+        }
+    }
+}
+
+fn cred_refusal(r: CredRefusal) -> ToolOutcome {
+    ToolOutcome::error(r.code(), r.text())
 }
 
 async fn ticker(weak: Weak<BrowserManager>, every: Duration) {
@@ -802,12 +928,19 @@ fn outcome(tool: Tool, r: Result<OpResult, EngineError>, redactor: &Redactor) ->
             let text = serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
             ToolOutcome::ok(frame(redactor, &text), None)
         }
-        OpResult::Image(bytes) => ToolOutcome {
+        OpResult::Image { mime, bytes } => ToolOutcome {
             image: Some(ToolImage {
-                mime: "image/jpeg",
+                mime,
                 base64: base64::engine::general_purpose::STANDARD.encode(bytes),
             }),
-            ..ToolOutcome::ok("Screenshot of the visible page (1280x720, JPEG).", None)
+            ..ToolOutcome::ok(
+                if mime == "image/png" {
+                    "Screenshot of the visible page (1280x720; login fields masked)."
+                } else {
+                    "Screenshot of the visible page (1280x720, JPEG)."
+                },
+                None,
+            )
         },
         OpResult::Tabs { tabs, current } => {
             let lines: Vec<String> = tabs

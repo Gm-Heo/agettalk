@@ -95,7 +95,10 @@ use crate::sched::ports::{DraftOrigin, FirePort, OriginMessage, SchedSink, Sched
 use crate::sched::{SchedDeps, SchedError, SchedSlot, SchedSlotBackend, Scheduler};
 use bridge_protocol::schedule_frames::{self, ScheduleCommand};
 
+mod browser_cred;
 mod confirm;
+
+pub(crate) use browser_cred::SiteStore;
 
 /// Lane signals waiting for the orchestrator (a full queue drops the signal; the dispatcher's
 /// watchdog then ends the run in `needs_confirmation`, never a second write).
@@ -123,6 +126,8 @@ pub(crate) struct OrchStartup {
     /// `<data>/browser`, the agent browser's folder (design `agent-browser.md`); `None`: no
     /// agent browser. Used only while the `mcp_browser` build gate is on.
     pub(crate) browser_dir: Option<std::path::PathBuf>,
+    /// The store's saved logins (step 5); `None`: no credential fill.
+    pub(crate) browser_store: Option<Arc<dyn SiteStore>>,
 }
 
 /// A `delegation.approve` challenge: the task, the device, the binding it was issued for (used
@@ -209,6 +214,12 @@ pub(crate) struct OrchWire {
     stopped: AtomicBool,
     /// The agent browser, when its build gate is on (stopped with the scheduler at exit).
     browser: Option<Arc<BrowserManager>>,
+    /// The saved logins' requests and session approvals ([`browser_cred`]).
+    browser_creds: Mutex<browser_cred::BrowserCreds>,
+    /// Outstanding `browser.credential` challenges.
+    browser_signs: Mutex<HashMap<String, browser_cred::BrowserSign>>,
+    /// The store's saved logins.
+    site_store: Option<Arc<dyn SiteStore>>,
 }
 
 /// See [`OrchWire::late`]. `None` once used (or never given: no history, so never built).
@@ -232,6 +243,11 @@ impl OrchWire {
 
     pub(crate) fn gate(&self) -> &Arc<OwnerFeatureGate> {
         &self.gate
+    }
+
+    /// Whether the saved-login fill (`browser_credentials`) is in effect.
+    pub(crate) fn browser_credentials_on(&self) -> bool {
+        self.gate.effective(Feature::BrowserCredentials)
     }
 
     /// The scheduler, when one was built.
@@ -335,6 +351,10 @@ impl Live {
                     c.upgrade().is_some_and(|c| c.is_live(lane, session))
                 }));
                 cred.set_sessions_ended(m.clone());
+                m.set_cred_backend(Arc::new(browser_cred::GroupCred {
+                    live: weak.clone(),
+                    profiles: profiles.clone(),
+                }));
                 m
             });
         let mut state = McpState::new(
@@ -371,6 +391,9 @@ impl Live {
             }),
             stopped: AtomicBool::new(false),
             browser,
+            browser_creds: Mutex::default(),
+            browser_signs: Mutex::default(),
+            site_store: s.browser_store,
         });
         if ai.group.orch.set(wire.clone()).is_err() {
             return false;
@@ -1571,6 +1594,11 @@ pub(crate) fn is_task_command(kind: &str) -> bool {
 /// The confirm card's answer command (PROTOCOL §13.7).
 pub(crate) fn is_confirm_command(kind: &str) -> bool {
     bridge_protocol::messages::CONFIRM_COMMAND_TYPES.contains(&kind)
+}
+
+/// The saved-login answers (PROTOCOL §13.9).
+pub(crate) fn is_browser_cred_command(kind: &str) -> bool {
+    bridge_protocol::messages::BROWSER_CREDENTIAL_COMMAND_TYPES.contains(&kind)
 }
 
 fn orch_error(e: OrchError, crid: &str) -> ServerEvent {

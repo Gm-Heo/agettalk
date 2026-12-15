@@ -478,6 +478,7 @@ impl AiLive {
         };
         let changes = w.sweep_cards(self.rooms.emergency());
         self.send_card_changes(changes);
+        self.browser_sweep(self.rooms.emergency());
     }
 
     /// After a sync (`sync.complete`, 2026-12-14): each pending card as its `confirm.card`,
@@ -516,6 +517,7 @@ impl AiLive {
                     .map(|p| ai_event(CONFIRM_CARD_EVENT, &gid, None, p)),
             );
         }
+        out.extend(self.pending_cred_requests_for(live, device));
         out
     }
 

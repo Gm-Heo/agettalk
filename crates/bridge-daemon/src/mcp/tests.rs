@@ -300,6 +300,9 @@ fn valid_args(t: Tool) -> Value {
         Tool::BrowserWait => json!({"ms":10}),
         Tool::BrowserTabs => json!({"action":"list"}),
         Tool::BrowserScript => json!({"expression":"1+1"}),
+        Tool::BrowserFillCredential => {
+            json!({"site":"site-00112233445566778899aabbccddeeff","field":"password"})
+        }
         Tool::BrowserScreenshot | Tool::BrowserClose | Tool::BrowserListSites => json!({}),
     }
 }
@@ -1162,6 +1165,8 @@ async fn sec_mcp_08_emergency_lock_refuses_every_tool() {
     fx.locked.store(true, Ordering::SeqCst);
     assert!(fx.state.is_locked());
     for tool in Tool::ALL {
+        // Its own token per tool: two calls each stay under the per-token request rate.
+        let t = fx.token("a");
         let v = rpc(&fx, t.expose(), call(tool.name(), valid_args(tool))).await;
         assert_eq!(v["result"]["isError"], true, "{}", tool.name());
         assert_eq!(

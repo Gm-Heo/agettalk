@@ -5,12 +5,16 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use bridge_browser::policy::{FillGuard, OwnerListed, Refusal};
+use bridge_browser::origin::SitePattern;
+use bridge_browser::policy::{OwnerListed, Refusal};
+use bridge_browser::proxy::ContextLock;
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::mcp::BrowserCall;
+use crate::mcp::browser_tools::CredField;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -61,8 +65,11 @@ pub enum OpResult {
     },
     /// `browser_script`'s JSON result.
     Value(Value),
-    /// A JPEG.
-    Image(Vec<u8>),
+    /// A screenshot: a JPEG, or a PNG when filled or password fields were masked.
+    Image {
+        mime: &'static str,
+        bytes: Vec<u8>,
+    },
     Tabs {
         tabs: Vec<TabInfo>,
         current: usize,
@@ -74,12 +81,98 @@ pub enum OpResult {
     Done,
 }
 
-/// The rules one context's requests follow (shared with the browser's request hook). `guard`
-/// becomes `filled` after a credential fill (step 5) and never goes back.
+/// The rules one context's requests follow (shared with the browser's request hook and the
+/// context's own egress proxy). `lock` becomes filled after a credential fill (step 5) and
+/// never goes back.
 #[derive(Debug, Clone, Default)]
 pub struct ContextRules {
-    pub guard: Arc<Mutex<FillGuard>>,
+    pub lock: Arc<ContextLock>,
     pub owner: Arc<OwnerListed>,
+}
+
+/// What a credential fill must find on the live page before anything is typed (design C.3).
+#[derive(Debug, Clone)]
+pub struct FillCheck {
+    /// The site's origin entries: the main frame's committed origin must match one.
+    pub sites: Vec<SitePattern>,
+    pub field: CredField,
+    /// `http` is accepted (only for a site whose origins the owner listed as local test
+    /// origins); otherwise https only.
+    pub http_ok: bool,
+}
+
+/// The field found by [`Page::fill_check`]: typed into by [`Page::fill_type`] only if it is
+/// still the focused element of the same document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FillTarget {
+    /// The page's origin (ASCII), for the audit entry.
+    pub origin: String,
+    /// The field's `backendNodeId`.
+    pub node: u64,
+    /// The main frame's URL when checked.
+    pub frame_url: String,
+    pub frame_id: String,
+}
+
+/// Why a fill was refused (one code each; nothing of the value or the page in it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillRefusal {
+    /// The main frame's origin is not one of the site's.
+    Origin,
+    /// Not https (or a certificate problem).
+    Insecure,
+    /// The page is still loading or navigating.
+    Loading,
+    /// No focused input field.
+    NoField,
+    /// The focus is inside a frame.
+    Frame,
+    /// The field is hidden, transparent, outside the view or covered by something else.
+    Hidden,
+    /// Not a password field (for a password) or not a text field (for a user name).
+    FieldType,
+    /// Read-only or disabled.
+    ReadOnly,
+    /// The page changed between the check and the typing.
+    Changed,
+    /// The typed value could not be confirmed.
+    Verify,
+    /// The browser failed.
+    Engine,
+}
+
+impl FillRefusal {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Origin => "browser.cred_origin",
+            Self::Insecure => "browser.cred_insecure",
+            Self::Loading => "browser.cred_loading",
+            Self::NoField => "browser.cred_no_field",
+            Self::Frame => "browser.cred_frame",
+            Self::Hidden => "browser.cred_hidden",
+            Self::FieldType => "browser.cred_field_type",
+            Self::ReadOnly => "browser.cred_readonly",
+            Self::Changed => "browser.cred_changed",
+            Self::Verify => "browser.cred_verify",
+            Self::Engine => "browser.cred_failed",
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Origin => "the page is not one of the site's origins",
+            Self::Insecure => "the page is not a secure https page",
+            Self::Loading => "the page is still loading; wait and try again",
+            Self::NoField => "focus the login field first (browser_focus)",
+            Self::Frame => "the focused field is inside a frame; open the login page itself",
+            Self::Hidden => "the focused field is not visible (hidden, transparent or covered)",
+            Self::FieldType => "the focused field is not the right kind for this value",
+            Self::ReadOnly => "the focused field is read-only or disabled",
+            Self::Changed => "the page changed before the value was typed; try again",
+            Self::Verify => "the value could not be confirmed in the field",
+            Self::Engine => "the browser could not fill the field",
+        }
+    }
 }
 
 pub trait Engine: Send + Sync {
@@ -100,8 +193,22 @@ pub trait Browser: Send + Sync {
 }
 
 pub trait Page: Send {
-    /// One operation (never `ListSites` or `Close`, the manager answers those).
+    /// One operation (never `ListSites`, `Close` or `FillCredential`, the manager answers
+    /// those).
     fn run(&mut self, call: BrowserCall) -> BoxFut<'_, Result<OpResult, EngineError>>;
+    /// The checks of a credential fill on the live page; nothing is typed.
+    fn fill_check(&mut self, _check: FillCheck) -> BoxFut<'_, Result<FillTarget, FillRefusal>> {
+        Box::pin(std::future::ready(Err(FillRefusal::Engine)))
+    }
+    /// Type `value` into `target` (still focused, same document), confirm it, and mask the
+    /// field in screenshots from now on. The manager has locked the context before.
+    fn fill_type(
+        &mut self,
+        _target: FillTarget,
+        _value: Zeroizing<String>,
+    ) -> BoxFut<'_, Result<(), FillRefusal>> {
+        Box::pin(std::future::ready(Err(FillRefusal::Engine)))
+    }
     /// Dispose of the context (its tabs, cookies and storage).
     fn close(self: Box<Self>) -> BoxFut<'static, ()>;
 }
