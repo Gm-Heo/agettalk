@@ -12,6 +12,7 @@
 library;
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:file_selector/file_selector.dart' as fs;
 import 'package:flutter/services.dart';
@@ -21,7 +22,7 @@ import '../protocol/ai_talk.dart';
 import '../session/talk_uploads.dart';
 
 /// 어디서 골랐나.
-enum TalkPickFrom { camera, library, files }
+enum TalkPickFrom { camera, library, files, clipboard }
 
 /// 고른 파일 하나(앱 캐시의 사본).
 class TalkPicked {
@@ -53,6 +54,12 @@ abstract interface class TalkAttachPicker {
 
   /// 문서(md·txt·json·csv·pdf)를 고른다.
   Future<List<TalkPicked>> files();
+
+  /// 클립보드에 사진이 있나(내용을 읽지 않아 iOS 가 묻지 않는다).
+  Future<bool> hasClipboardImage();
+
+  /// 클립보드의 사진 한 장(앱 임시 폴더의 사본). 사진이 없으면 빈 목록.
+  Future<List<TalkPicked>> paste();
 
   /// 고른 것을 올릴 수 있게 준비한다(다시 인코딩·썸네일). [kind] 는 [talkAttachKindOf] 의 값.
   Future<TalkAttachDraft> prepare(TalkPicked p, TalkAttachKind kind);
@@ -114,6 +121,28 @@ abstract final class MediaPrepChannel {
       throw const FormatException('prepareImage');
     }
     return (path: out, width: w, height: h, bytes: n, thumb: _thumb(r?['thumb']));
+  }
+
+  /// 클립보드에 사진이 있나. 알 수 없으면 false(글 붙여넣기로 간다).
+  static Future<bool> hasImage() async {
+    try {
+      return await _ch.invokeMethod<bool>('hasImage') ?? false;
+    } on Object {
+      return false;
+    }
+  }
+
+  /// 클립보드의 사진을 임시 파일로 쓴다(iOS 만). 사진이 없거나 붙여넣기를 허락하지 않으면 null.
+  static Future<({String path, String name, int bytes})?> pasteImage() async {
+    final r = await _ch.invokeMapMethod<String, Object?>('pasteImage');
+    if (r == null) return null;
+    final path = r['path'];
+    final name = r['name'];
+    final n = r['bytes'];
+    if (path is! String || name is! String || n is! int || n < 1) {
+      throw const FormatException('pasteImage');
+    }
+    return (path: path, name: name, bytes: n);
   }
 
   /// `{thumb?, durationMs?, width?, height?}`. 실패하면 모두 null(영상은 그래도 보낸다).
@@ -200,12 +229,33 @@ class PlatformAttachPicker implements TalkAttachPicker {
   }
 
   @override
+  Future<bool> hasClipboardImage() => MediaPrepChannel.hasImage();
+
+  @override
+  Future<List<TalkPicked>> paste() async {
+    final r = await MediaPrepChannel.pasteImage();
+    if (r == null) return const [];
+    return [TalkPicked(path: r.path, name: r.name, length: r.bytes, from: TalkPickFrom.clipboard)];
+  }
+
+  /// 두 경로가 같은 파일인가(iOS 는 `/var` 와 `/private/var` 처럼 다른 글로 줄 수 있다). 모르면 true:
+  /// 올릴 원본을 지우는 것보다 사본이 남는 편이 낫다(남은 것은 attach_sweep.dart 가 지운다).
+  static Future<bool> _sameFile(String a, String b) async {
+    if (a == b) return true;
+    try {
+      return await FileSystemEntity.identical(a, b);
+    } on Object {
+      return true;
+    }
+  }
+
+  @override
   Future<TalkAttachDraft> prepare(TalkPicked p, TalkAttachKind kind) async {
     switch (kind) {
       case TalkAttachKind.image:
         final r = await MediaPrepChannel.prepareImage(p.path);
         // 다시 인코딩했으면 피커의 원본 사본은 더 쓰지 않는다.
-        if (r.path != p.path) unawaited(FileAttachSource(p.path, p.length).discard());
+        if (!await _sameFile(r.path, p.path)) unawaited(FileAttachSource(p.path, p.length).discard());
         return TalkAttachDraft(
           kind: kind,
           name: p.name,

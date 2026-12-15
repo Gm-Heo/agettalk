@@ -1,6 +1,6 @@
 // 첨부 화면(docs/design/attachments.md §6): + 버튼 상태, 시트, 칩, 보내기는 모든 칩이 끝난 뒤에만,
 // 말풍선의 격자.
-import 'dart:typed_data';
+import 'dart:io';
 
 import 'package:agettalk/dev/fake_approval_key_store.dart';
 import 'package:agettalk/protocol/protocol.dart';
@@ -10,7 +10,9 @@ import 'package:agettalk/ui/attach_picker.dart';
 import 'package:agettalk/ui/screens/ai_talk_screen.dart';
 import 'package:agettalk/ui/theme.dart';
 import 'package:agettalk/ui/widgets/attach_strip.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../support/fake_bridge.dart';
@@ -47,6 +49,14 @@ class FakePicker implements TalkAttachPicker {
 
   @override
   Future<List<TalkPicked>> files() async => next;
+
+  bool clipboardImage = false;
+
+  @override
+  Future<bool> hasClipboardImage() async => clipboardImage;
+
+  @override
+  Future<List<TalkPicked>> paste() async => next;
 
   @override
   Future<TalkAttachDraft> prepare(TalkPicked p, TalkAttachKind kind) async => TalkAttachDraft(
@@ -217,6 +227,78 @@ void main() {
     expect(find.byKey(const ValueKey('talk-attach-text-too-long')), findsNothing);
     expect(sendButton(t).onPressed, isNotNull);
     await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('iPhone: the clipboard image is attached, an empty clipboard says so', (t) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    try {
+      phone(t);
+      final h = Ui();
+      await h.online(t);
+      await t.pumpWidget(h.app());
+      await flush(t);
+      // The notice covers the + button, so the empty clipboard comes last.
+      h.picker.next = [picked('clipboard.png', 3)];
+      await h.attach(t, TalkPickFrom.clipboard);
+      expect(find.byType(TalkAttachStrip), findsOneWidget);
+      h.picker.next = const [];
+      await h.attach(t, TalkPickFrom.clipboard);
+      expect(find.text(talkAttachNoClipboardImage), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  testWidgets('iPhone: the input menu paste attaches an image', (t) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    try {
+      phone(t);
+      final h = Ui();
+      await h.online(t);
+      await t.pumpWidget(h.app());
+      await flush(t);
+      h.picker
+        ..clipboardImage = true
+        ..next = [picked('clipboard.png', 3)];
+      await t.tap(find.byKey(const ValueKey('talk-input')));
+      await flush(t);
+      t.state<EditableTextState>(find.byType(EditableText)).showToolbar();
+      await flush(t);
+      final menu = t.widget<AdaptiveTextSelectionToolbar>(find.byType(AdaptiveTextSelectionToolbar));
+      menu.buttonItems!.singleWhere((b) => b.type == ContextMenuButtonType.paste).onPressed!();
+      await flush(t);
+      expect(find.byType(TalkAttachStrip), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  test('a PNG the phone keeps as it is stays on disk when its path is written differently', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final dir = await Directory.systemTemp.createTemp('attach-same');
+    final file = File('${dir.path}/a.png')..writeAsBytesSync([1, 2, 3]);
+    await Directory('${dir.path}/sub').create();
+    final other = '${dir.path}/sub/../a.png';
+    const channel = MethodChannel('io.initl.agettalk/media_prep');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      channel,
+      (call) async => {'path': other, 'width': 1, 'height': 1, 'bytes': 3},
+    );
+    try {
+      final draft = await const PlatformAttachPicker().prepare(
+        TalkPicked(path: file.path, name: 'a.png', length: 3, from: TalkPickFrom.library),
+        TalkAttachKind.image,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(file.existsSync(), isTrue);
+      expect(draft.source.length, 3);
+    } finally {
+      messenger.setMockMethodCallHandler(channel, null);
+      await dir.delete(recursive: true);
+    }
   });
 
   testWidgets('limits are checked before upload: too large video and the 10-file cap', (t) async {
