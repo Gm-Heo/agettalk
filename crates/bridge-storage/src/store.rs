@@ -1516,6 +1516,8 @@ impl Store {
             .retain(|_, k| k.device_id != device_id);
         // So do the standing approvals it signed (`ai-talk-orchestration.md` §10).
         next.orch.standing.retain(|_, a| a.signed_by != device_id);
+        // And the remembered browser login approvals it signed (`agent-browser.md` §7).
+        next.browser.settle(&next.devices);
         self.commit(next, &[(at, AuditEvent::DeviceRevoked, Some(device_id))])?;
         Ok(RevokeResult::Revoked)
     }
@@ -2062,6 +2064,8 @@ impl Store {
             }
             _ => return Err(StoreError::Refused("no such active device")),
         }
+        // Taking `browser.credential` ends the approvals the device signed, in the same commit.
+        next.browser.settle(&next.devices);
         self.commit_note(next, note)
     }
 

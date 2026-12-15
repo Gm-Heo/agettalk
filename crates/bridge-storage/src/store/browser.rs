@@ -19,7 +19,7 @@ impl Store {
     }
 
     fn commit_browser(&mut self, mut next: State, note: AuditNote) -> Result<(), StoreError> {
-        next.browser.settle();
+        next.browser.settle(&next.devices);
         browser::check(&next.browser, false).map_err(StoreError::Refused)?;
         self.commit_note(next, note)
     }
@@ -48,6 +48,11 @@ impl Store {
             .map(|s| s.revision);
         if now != expected_revision {
             return Err(StoreError::Refused("the browser site changed"));
+        }
+        // Defence in depth (the daemon refuses first): no new or widened site while locked,
+        // decided under the same store lock as the lock itself.
+        if self.current.state.emergency_locked {
+            return Err(StoreError::Refused("emergency locked"));
         }
         let mut next = self.current.state.clone();
         next.browser.sites.insert(record.row_id(), record);
@@ -79,10 +84,15 @@ impl Store {
                 "a browser approval record is malformed",
             ));
         }
+        // Decided under the same store lock as the emergency lock: an approval signed before the
+        // lock but written after it is refused (the lock cleared the others).
+        if self.current.state.emergency_locked {
+            return Err(StoreError::Refused("emergency locked"));
+        }
         let mut next = self.current.state.clone();
         let id = record.row_id();
         next.browser.approvals.insert(id.clone(), record);
-        next.browser.settle();
+        next.browser.settle(&next.devices);
         if !next.browser.approvals.contains_key(&id) {
             return Err(StoreError::Refused("the approval does not fit its site"));
         }

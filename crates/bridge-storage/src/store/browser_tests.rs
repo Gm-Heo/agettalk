@@ -12,6 +12,13 @@ fn config(detail: &str) -> AuditNote {
     note(AuditEvent::ConfigChanged, detail)
 }
 
+/// The device `approval` names (`dev-a`), registered with `browser.credential`.
+fn approver(s: &mut Store) {
+    let mut d = device("dev-a");
+    d.permissions.insert(crate::browser::APPROVE_PERMISSION.into());
+    s.register_device(d).unwrap();
+}
+
 fn contains(hay: &[u8], needle: &str) -> bool {
     hay.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
@@ -20,6 +27,7 @@ fn contains(hay: &[u8], needle: &str) -> bool {
 fn sites_and_approvals_survive_a_restart() {
     let d = TestDir::new();
     let (mut s, _) = open(&d.0);
+    approver(&mut s);
     let a = site('a');
     s.put_browser_site(a.clone(), None, config("browserSite=site-a change=added"))
         .unwrap();
@@ -101,6 +109,7 @@ fn rows_are_bound_to_their_table_and_id() {
     for (what, sql) in edits {
         let d = TestDir::new();
         let (mut s, _) = open(&d.0);
+        approver(&mut s);
         let a = site('a');
         s.put_browser_site(a.clone(), None, config("browserSite=a"))
             .unwrap();
@@ -153,10 +162,10 @@ impl BrowserSiteRecordExt for crate::browser::BrowserSiteRecord {
 }
 
 #[test]
-fn approvals_go_with_their_site_its_origins_and_the_lock() {
+fn approvals_go_with_their_site_any_edit_and_the_lock() {
     let d = TestDir::new();
     let (mut s, _) = open(&d.0);
-    s.register_device(device("dev-a")).unwrap();
+    approver(&mut s);
     let a = site('a');
     s.put_browser_site(a.clone(), None, config("browserSite=a"))
         .unwrap();
@@ -169,29 +178,26 @@ fn approvals_go_with_their_site_its_origins_and_the_lock() {
             Err(StoreError::Refused("the browser site changed"))
         );
     }
-    // A label edit keeps it; an origin edit drops it in the same commit.
-    s.put_browser_site(a.edited(), Some(1), config("browserSite=a"))
+    // Any edit drops it in the same commit, a label-only one as well as one that widens the
+    // site's reach (also-allowed origins, flags, values, agents).
+    let a2 = a.edited();
+    s.put_browser_site(a2.clone(), Some(1), config("browserSite=a"))
         .unwrap();
-    assert_eq!(s.browser_approvals().len(), 1);
-    let mut moved = a.edited();
-    moved.revision += 1;
-    moved.origins = vec!["https://other.example.com".into()];
-    s.put_browser_site(moved, Some(2), config("browserSite=a"))
+    assert!(s.browser_approvals().is_empty(), "label edit");
+    s.put_browser_approval(approval("bap-2", &a2), config("browserApproval=2"))
         .unwrap();
-    assert!(s.browser_approvals().is_empty());
-    // An approval that does not fit its site is refused.
+    let mut a3 = a2.edited();
+    a3.flags.also_allow_origins = vec!["https://cdn.example.com".into()];
+    s.put_browser_site(a3.clone(), Some(2), config("browserSite=a"))
+        .unwrap();
+    assert!(s.browser_approvals().is_empty(), "also-allowed origin added");
+    // An approval that does not fit its site (an older revision) is refused.
     assert!(matches!(
-        s.put_browser_approval(approval("bap-2", &a), config("browserApproval=2")),
+        s.put_browser_approval(approval("bap-2", &a2), config("browserApproval=2")),
         Err(StoreError::Refused(_))
     ));
     // Removed with the site.
-    let back = crate::browser::BrowserSiteRecord {
-        revision: 4,
-        ..a.clone()
-    };
-    s.put_browser_site(back, Some(3), config("browserSite=a"))
-        .unwrap();
-    s.put_browser_approval(approval("bap-3", &a), config("browserApproval=3"))
+    s.put_browser_approval(approval("bap-3", &a3), config("browserApproval=3"))
         .unwrap();
     assert!(
         s.remove_browser_site(&a.id, config("browserSite=a"))
@@ -209,6 +215,15 @@ fn approvals_go_with_their_site_its_origins_and_the_lock() {
         .unwrap();
     s.set_emergency(true, now()).unwrap();
     assert!(s.browser_approvals().is_empty());
+    // While locked, no approval and no site write gets in (decided under the store lock).
+    assert_eq!(
+        s.put_browser_approval(approval("bap-5", &a), config("browserApproval=5")),
+        Err(StoreError::Refused("emergency locked"))
+    );
+    assert_eq!(
+        s.put_browser_site(a.edited(), Some(1), config("browserSite=a")),
+        Err(StoreError::Refused("emergency locked"))
+    );
     s.set_emergency(false, now()).unwrap();
     drop(s);
     let (s, _) = open(&d.0);
@@ -276,4 +291,46 @@ fn a_schema_5_store_migrates_to_6() {
         "{e}"
     );
     assert_eq!(tree(&d.0), before);
+}
+
+/// An approval ends with its device: revoked, or `browser.credential` taken from it, in the
+/// same commit; one from a device without the permission is refused.
+#[test]
+fn approvals_go_with_their_device_and_its_permission() {
+    let d = TestDir::new();
+    let (mut s, _) = open(&d.0);
+    let a = site('a');
+    s.put_browser_site(a.clone(), None, config("browserSite=a"))
+        .unwrap();
+    // No such device yet, then one without the permission.
+    assert!(matches!(
+        s.put_browser_approval(approval("bap-1", &a), config("browserApproval=1")),
+        Err(StoreError::Refused(_))
+    ));
+    s.register_device(device("dev-a")).unwrap();
+    assert!(matches!(
+        s.put_browser_approval(approval("bap-1", &a), config("browserApproval=1")),
+        Err(StoreError::Refused(_))
+    ));
+    let perm = crate::browser::APPROVE_PERMISSION;
+    s.set_device_permission("dev-a", perm, true, config("perm on"))
+        .unwrap();
+    s.put_browser_approval(approval("bap-1", &a), config("browserApproval=1"))
+        .unwrap();
+    s.set_device_permission("dev-a", "room.write", true, config("other perm"))
+        .unwrap();
+    assert_eq!(s.browser_approvals().len(), 1, "another permission keeps it");
+    s.set_device_permission("dev-a", perm, false, config("perm off"))
+        .unwrap();
+    assert!(s.browser_approvals().is_empty(), "permission taken");
+    s.set_device_permission("dev-a", perm, true, config("perm on"))
+        .unwrap();
+    assert!(s.browser_approvals().is_empty(), "not brought back");
+    s.put_browser_approval(approval("bap-2", &a), config("browserApproval=2"))
+        .unwrap();
+    s.revoke_device("dev-a", now()).unwrap();
+    assert!(s.browser_approvals().is_empty(), "device revoked");
+    drop(s);
+    let (s, _) = open(&d.0);
+    assert!(s.browser_approvals().is_empty());
 }

@@ -127,6 +127,7 @@ fn secret(s: &SiteSecret) -> SecretText {
 fn write_error(e: &StoreError) -> CommandResult {
     match e {
         StoreError::Refused("the browser site changed") => error(ErrorCode::ItemNotFound),
+        StoreError::Refused("emergency locked") => error(ErrorCode::ConfigLocked),
         StoreError::Refused(_) => error(ErrorCode::InvalidSetting),
         e if e.nothing_written() => error(ErrorCode::ConfigNotSaved),
         _ => error(ErrorCode::ConfigSaveUnknown),

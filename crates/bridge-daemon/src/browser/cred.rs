@@ -101,6 +101,14 @@ impl fmt::Debug for FillPlan {
     }
 }
 
+/// What the page is checked against before an approval is looked at or asked for (B6: the
+/// owner is not asked for a fill the page would refuse anyway).
+#[derive(Debug, Clone)]
+pub struct PagePlan {
+    pub sites: Vec<SitePattern>,
+    pub http_ok: bool,
+}
+
 /// How a fill ended, for the audit entry (`browserCredentialFill`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FillResult<'a> {
@@ -123,6 +131,22 @@ pub trait CredBackend: Send + Sync {
         site: String,
         field: CredField,
     ) -> BoxFut<'_, Result<FillPlan, CredRefusal>>;
+    /// The site's origins for the page check, with every check of [`Self::prepare`] but the
+    /// approval (nothing is asked). By default [`Self::prepare`]'s, for a backend that never
+    /// asks.
+    fn page_plan(
+        &self,
+        caller: Arc<Binding>,
+        site: String,
+        field: CredField,
+    ) -> BoxFut<'_, Result<PagePlan, CredRefusal>> {
+        Box::pin(async move {
+            self.prepare(caller, site, field).await.map(|p| PagePlan {
+                sites: p.sites.clone(),
+                http_ok: p.http_ok,
+            })
+        })
+    }
     /// The audit entry of a fill that got past [`Self::prepare`] (and of one refused there,
     /// but for an unknown site).
     fn finished(&self, caller: &Binding, result: FillResult<'_>);

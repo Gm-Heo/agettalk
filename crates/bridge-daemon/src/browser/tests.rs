@@ -655,7 +655,9 @@ async fn a_browser_found_dead_after_a_call_is_killed_at_once() {
 
 mod fill {
     use super::*;
-    use crate::browser::cred::{CredBackend, CredRefusal, FillPlan, FillResult, SiteSummary};
+    use crate::browser::cred::{
+        CredBackend, CredRefusal, FillPlan, FillResult, PagePlan, SiteSummary,
+    };
     use crate::mcp::browser_tools::CredField;
     use bridge_browser::origin::{Origin, SitePattern};
     use zeroize::Zeroizing;
@@ -667,6 +669,8 @@ mod fill {
     struct FakeCred {
         refuse: Mutex<Option<CredRefusal>>,
         audits: Mutex<Vec<String>>,
+        /// `prepare` calls (where the owner would be asked).
+        asked: AtomicUsize,
     }
 
     impl CredBackend for FakeCred {
@@ -684,6 +688,7 @@ mod fill {
             field: CredField,
         ) -> BoxFut<'_, Result<FillPlan, CredRefusal>> {
             let refuse = *self.refuse.lock().unwrap();
+            self.asked.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 if let Some(r) = refuse {
                     return Err(r);
@@ -702,6 +707,27 @@ mod fill {
                     http_ok: false,
                     value: Zeroizing::new(value.into()),
                     secrets: vec![Zeroizing::new(USER.into()), Zeroizing::new(SECRET.into())],
+                })
+            })
+        }
+        fn page_plan(
+            &self,
+            _c: Arc<Binding>,
+            site: String,
+            _field: CredField,
+        ) -> BoxFut<'_, Result<PagePlan, CredRefusal>> {
+            let refuse = *self.refuse.lock().unwrap();
+            Box::pin(async move {
+                match refuse {
+                    Some(CredRefusal::ApprovalPending) | None => {}
+                    Some(r) => return Err(r),
+                }
+                if site != SITE {
+                    return Err(CredRefusal::UnknownSite);
+                }
+                Ok(PagePlan {
+                    sites: vec![SitePattern::parse("https://bank.example").unwrap()],
+                    http_ok: false,
                 })
             })
         }
@@ -750,6 +776,7 @@ mod fill {
         no_value(&o);
         // Typed after the lock, the value only.
         assert_eq!(*fx.c.typed.lock().unwrap(), vec![(SECRET.to_owned(), true)]);
+        assert_eq!(b.asked.load(Ordering::SeqCst), 1);
         // The page shows both values: every result has them masked.
         *fx.c.page_text.lock().unwrap() = format!("hello {USER} and {SECRET}");
         for (tool, args) in [
@@ -793,6 +820,8 @@ mod fill {
             no_value(&o);
         }
         *fx.c.fill_refusal.lock().unwrap() = None;
+        // The page was checked first: the owner was never asked for these (B6).
+        assert_eq!(b.asked.load(Ordering::SeqCst), 0);
         // The backend's: pending approval, unknown site (not audited).
         *b.refuse.lock().unwrap() = Some(CredRefusal::ApprovalPending);
         let o = call(&fx, "lane-1", "s1", Tool::BrowserFillCredential, fill_args("username")).await;

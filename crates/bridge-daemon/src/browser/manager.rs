@@ -817,23 +817,47 @@ impl BrowserManager {
         let Some(b) = self.cred.get() else {
             return cred_refusal(CredRefusal::UnknownSite);
         };
+        let refused_early = |r: CredRefusal| {
+            if r != CredRefusal::UnknownSite {
+                b.finished(
+                    caller,
+                    FillResult {
+                        site_id: &site,
+                        field,
+                        origin: None,
+                        refused: Some(r.code()),
+                    },
+                );
+            }
+            cred_refusal(r)
+        };
+        // The page first: the owner is never asked for a fill the page would refuse.
+        let pre = match b.page_plan(Arc::new(caller.clone()), site.clone(), field).await {
+            Ok(p) => p,
+            Err(r) => return refused_early(r),
+        };
+        let pre_check = FillCheck {
+            sites: pre.sites,
+            field,
+            http_ok: pre.http_ok,
+        };
+        if let Err(r) = page.fill_check(pre_check).await {
+            b.finished(
+                caller,
+                FillResult {
+                    site_id: &site,
+                    field,
+                    origin: None,
+                    refused: Some(r.code()),
+                },
+            );
+            return ToolOutcome::error(r.code(), r.text());
+        }
         let plan = match b.prepare(Arc::new(caller.clone()), site.clone(), field).await {
             Ok(p) => p,
-            Err(r) => {
-                if r != CredRefusal::UnknownSite {
-                    b.finished(
-                        caller,
-                        FillResult {
-                            site_id: &site,
-                            field,
-                            origin: None,
-                            refused: Some(r.code()),
-                        },
-                    );
-                }
-                return cred_refusal(r);
-            }
+            Err(r) => return refused_early(r),
         };
+        // Again with the approved plan (the site may have changed meanwhile).
         let check = FillCheck {
             sites: plan.sites.clone(),
             field,

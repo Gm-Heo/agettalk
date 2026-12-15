@@ -22,7 +22,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use bridge_security::registry::DeviceRecord;
 use bridge_security::rng::sha256;
+
+/// The device permission that answers fill requests (`bridge_security::registry::perm`).
+pub const APPROVE_PERMISSION: &str = bridge_security::registry::perm::BROWSER_CREDENTIAL;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
@@ -218,6 +222,11 @@ pub struct BrowserApprovalRecord {
     /// `bap-` + hex (made by the daemon).
     pub id: String,
     pub site_id: String,
+    /// The site's revision when it was approved: any edit of the site (origins, also-allowed
+    /// origins, flags, values, agents) ends it. `0` in a row written before it was stored
+    /// (never holds; dropped by the next commit of these records).
+    #[serde(default)]
+    pub site_revision: u64,
     #[serde(with = "hex_bytes")]
     pub origins_sha256: [u8; 32],
     pub agent_id: String,
@@ -245,16 +254,20 @@ impl BrowserApprovalRecord {
             && self.expires_at_ms - self.granted_at_ms <= MAX_APPROVAL_MS
     }
 
-    /// Whether it still holds at `now_ms` for exactly this site, origins, agent and profile.
+    /// Whether it still holds at `now_ms` for exactly this site revision, origins, agent and
+    /// profile. The approving device is checked by the caller (it must still be active and hold
+    /// [`APPROVE_PERMISSION`]); the store drops approvals of a device that loses either.
     pub fn holds(
         &self,
         site_id: &str,
+        site_revision: u64,
         origins_sha256: &[u8; 32],
         agent_id: &str,
         profile_digest: &[u8; 32],
         now_ms: i64,
     ) -> bool {
         self.site_id == site_id
+            && self.site_revision == site_revision
             && self.origins_sha256 == *origins_sha256
             && self.agent_id == agent_id
             && self.profile_digest == *profile_digest
@@ -277,15 +290,20 @@ impl BrowserRecords {
         self.sites.is_empty() && self.approvals.is_empty()
     }
 
-    /// Approvals that no longer fit their site (it is gone, its origins changed or the agent was
-    /// taken off it) are removed. Called before every commit of these records.
-    pub(crate) fn settle(&mut self) {
+    /// Approvals that no longer fit their site (it is gone or was edited at all: its revision
+    /// moved) or whose approving device is revoked, gone or no longer holds
+    /// [`APPROVE_PERMISSION`] are removed. Called before every commit of these records and of a
+    /// device change.
+    pub(crate) fn settle(&mut self, devices: &BTreeMap<String, DeviceRecord>) {
         let sites = &self.sites;
         self.approvals.retain(|_, a| {
             sites.get(&a.site_id).is_some_and(|s| {
-                origins_digest(&s.origins) == a.origins_sha256
+                s.revision == a.site_revision
+                    && origins_digest(&s.origins) == a.origins_sha256
                     && s.allowed_agents.contains(&a.agent_id)
-            })
+            }) && devices
+                .get(&a.device_id)
+                .is_some_and(|d| d.revoked_at.is_none() && d.has(APPROVE_PERMISSION))
         });
     }
 }
@@ -352,6 +370,7 @@ pub(crate) mod tests {
         BrowserApprovalRecord {
             id: id.into(),
             site_id: s.id.clone(),
+            site_revision: s.revision,
             origins_sha256: origins_digest(&s.origins),
             agent_id: s.allowed_agents[0].clone(),
             profile_digest: [7; 32],
@@ -403,30 +422,78 @@ pub(crate) mod tests {
         assert!(!a.well_formed(), "over 30 days");
     }
 
+    /// A row written before the site revision was stored loads (no corrupt store) and never
+    /// holds.
+    #[test]
+    fn an_older_approval_row_loads_and_never_holds() {
+        let s = site('a');
+        let a = approval("bap-1", &s);
+        let mut v = serde_json::to_value(&a).unwrap();
+        assert!(v.as_object_mut().unwrap().remove("site_revision").is_some());
+        let old: BrowserApprovalRecord = serde_json::from_value(v).unwrap();
+        assert_eq!(old.site_revision, 0);
+        assert!(old.well_formed());
+        let d = origins_digest(&s.origins);
+        assert!(!old.holds(&s.id, s.revision, &d, "xp-claude", &[7; 32], 10_001));
+    }
+
     #[test]
     fn approvals_hold_only_for_their_binding() {
         let s = site('a');
         let a = approval("bap-1", &s);
         let d = origins_digest(&s.origins);
-        assert!(a.holds(&s.id, &d, "xp-claude", &[7; 32], 10_001));
-        assert!(!a.holds(&s.id, &d, "xp-claude", &[7; 32], a.expires_at_ms));
-        assert!(!a.holds(&s.id, &d, "xp-codex", &[7; 32], 10_001));
-        assert!(!a.holds(&s.id, &d, "xp-claude", &[8; 32], 10_001));
-        assert!(!a.holds(&s.id, &[0; 32], "xp-claude", &[7; 32], 10_001));
-        // Settling drops approvals whose site, origins or agent changed.
-        let mut r = BrowserRecords::default();
-        r.sites.insert(s.id.clone(), s.clone());
-        r.approvals.insert("bap-1".into(), a.clone());
-        r.settle();
+        assert!(a.holds(&s.id, 1, &d, "xp-claude", &[7; 32], 10_001));
+        assert!(!a.holds(&s.id, 2, &d, "xp-claude", &[7; 32], 10_001));
+        assert!(!a.holds(&s.id, 1, &d, "xp-claude", &[7; 32], a.expires_at_ms));
+        assert!(!a.holds(&s.id, 1, &d, "xp-codex", &[7; 32], 10_001));
+        assert!(!a.holds(&s.id, 1, &d, "xp-claude", &[8; 32], 10_001));
+        assert!(!a.holds(&s.id, 1, &[0; 32], "xp-claude", &[7; 32], 10_001));
+        // Settling drops approvals whose site, revision, origins, agent or device changed.
+        let dev = |perms: &[&str], revoked: bool| {
+            let t = time::OffsetDateTime::UNIX_EPOCH;
+            let d = DeviceRecord {
+                device_id: "dev-a".into(),
+                name: "n".into(),
+                platform: "ios".into(),
+                cert_serial_hex: "0a".into(),
+                not_after: t,
+                registered_at: t,
+                revoked_at: revoked.then_some(t),
+                permissions: perms.iter().map(|p| (*p).to_owned()).collect(),
+                device_spki_fingerprint: None,
+            };
+            BTreeMap::from([("dev-a".to_owned(), d)])
+        };
+        let ok = dev(&[APPROVE_PERMISSION], false);
+        let fresh = || {
+            let mut r = BrowserRecords::default();
+            r.sites.insert(s.id.clone(), s.clone());
+            r.approvals.insert("bap-1".into(), a.clone());
+            r
+        };
+        let mut r = fresh();
+        r.settle(&ok);
         assert_eq!(r.approvals.len(), 1);
         r.sites.get_mut(&s.id).unwrap().origins.pop();
-        r.settle();
+        r.settle(&ok);
         assert!(r.approvals.is_empty(), "origins changed");
-        r.sites.insert(s.id.clone(), s.clone());
-        r.approvals.insert("bap-1".into(), a.clone());
+        let mut r = fresh();
         r.sites.get_mut(&s.id).unwrap().allowed_agents.clear();
-        r.settle();
+        r.settle(&ok);
         assert!(r.approvals.is_empty(), "agent taken off");
+        let mut r = fresh();
+        r.sites.get_mut(&s.id).unwrap().revision = 2;
+        r.settle(&ok);
+        assert!(r.approvals.is_empty(), "site edited");
+        for (devices, why) in [
+            (BTreeMap::new(), "device gone"),
+            (dev(&[APPROVE_PERMISSION], true), "device revoked"),
+            (dev(&["room.approve"], false), "permission taken"),
+        ] {
+            let mut r = fresh();
+            r.settle(&devices);
+            assert!(r.approvals.is_empty(), "{why}");
+        }
         assert_ne!(
             origins_digest(&["ab".into(), "c".into()]),
             origins_digest(&["a".into(), "bc".into()])

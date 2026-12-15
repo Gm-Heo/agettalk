@@ -44,7 +44,9 @@ use bridge_storage::{AuditEvent, AuditNote, StoreHandle};
 use time::OffsetDateTime;
 
 use super::*;
-use crate::browser::cred::{CredBackend, CredRefusal, FillPlan, FillResult, SiteSummary};
+use crate::browser::cred::{
+    CredBackend, CredRefusal, FillPlan, FillResult, PagePlan, SiteSummary,
+};
 use crate::browser::engine::BoxFut;
 use crate::mcp::browser_tools::CredField;
 
@@ -54,6 +56,8 @@ pub(crate) const REQUESTS_MAX: usize = 32;
 const REQUEST_TTL: Duration = Duration::from_secs(15 * 60);
 /// A finished request is forgotten after this.
 const FINISHED_KEEP: Duration = Duration::from_secs(10 * 60);
+/// After a rejection the run's next tries within this are refused without asking again.
+const REJECT_QUIET: Duration = Duration::from_secs(60);
 /// Outstanding `browser.credential` challenges.
 const BROWSER_SIGNS_MAX: usize = 32;
 /// "This session only" approvals at most.
@@ -186,6 +190,10 @@ pub(crate) struct SessionGrant {
     pub(crate) site_id: String,
     pub(crate) label: String,
     pub(crate) origins_sha: [u8; 32],
+    /// The site's revision when approved: any edit ends it.
+    pub(crate) site_revision: u64,
+    /// The device that approved it: it must still be active and hold `browser.credential`.
+    pub(crate) device_id: String,
     pub(crate) agent_id: String,
     pub(crate) profile_digest: [u8; 32],
     pub(crate) lane_room_id: String,
@@ -864,6 +872,7 @@ impl AiLive {
             let r = BrowserApprovalRecord {
                 id: approval_id,
                 site_id: req.site_id.clone(),
+                site_revision: req.revision,
                 origins_sha256: req.origins_sha,
                 agent_id: req.agent_id.clone(),
                 profile_digest,
@@ -885,6 +894,8 @@ impl AiLive {
                 site_id: req.site_id.clone(),
                 label: req.label.clone(),
                 origins_sha: req.origins_sha,
+                site_revision: req.revision,
+                device_id: device.to_owned(),
                 agent_id: req.agent_id.clone(),
                 profile_digest,
                 lane_room_id: req.lane_room_id.clone(),
@@ -988,19 +999,26 @@ impl GroupCred {
         let now = now_ms();
         let store = w.site_store.clone().ok_or(CredRefusal::Off)?;
         let stored = store.approvals().await.ok_or(CredRefusal::Unavailable)?;
+        // The approving device must still be active and still hold `browser.credential`
+        // (the store also drops approvals of a revoked device or one that lost it).
+        let device_ok = |d: &str| l.backend.device_has(d, perm::BROWSER_CREDENTIAL);
         let held = stored.values().any(|a| {
-            a.holds(
-                &s.id,
-                &sha,
-                &caller.agent_id,
-                &digest,
-                i64::try_from(now).unwrap_or(i64::MAX),
-            )
+            device_ok(&a.device_id)
+                && a.holds(
+                    &s.id,
+                    s.revision,
+                    &sha,
+                    &caller.agent_id,
+                    &digest,
+                    i64::try_from(now).unwrap_or(i64::MAX),
+                )
         }) || {
             let u = w.sweep_creds(false);
             ai.send_cred_updates(u);
             w.creds().grants.iter().any(|g| {
                 g.site_id == s.id
+                    && g.site_revision == s.revision
+                    && device_ok(&g.device_id)
                     && g.origins_sha == sha
                     && g.agent_id == caller.agent_id
                     && g.profile_digest == digest
@@ -1056,11 +1074,27 @@ impl GroupCred {
                 return CredRefusal::ApprovalPending;
             }
             Some((id, ReqState::Rejected, ..)) => {
-                // Said once; the next try asks again.
-                w.creds().requests.remove(&id);
-                return CredRefusal::Rejected;
+                // Said; a try after [`REJECT_QUIET`] asks again (not at once: an agent that
+                // retries in a loop does not flood the phone).
+                let mut cr = w.creds();
+                let recent = cr.requests.get(&id).and_then(|r| r.finished).is_some_and(|f| {
+                    Instant::now().saturating_duration_since(f) < REJECT_QUIET
+                });
+                if recent {
+                    return CredRefusal::Rejected;
+                }
+                cr.requests.remove(&id);
             }
             _ => {}
+        }
+        // One open request per site and agent across its runs: another run waits for it.
+        let open_for_agent = w.creds().requests.values().any(|r| {
+            matches!(r.state, ReqState::Pending | ReqState::Approving)
+                && r.site_id == s.id
+                && r.agent_id == caller.agent_id
+        });
+        if open_for_agent {
+            return CredRefusal::ApprovalPending;
         }
         let Some(request_id) = crate::rooms::live::new_id("bcr-") else {
             return CredRefusal::Unavailable;
@@ -1145,6 +1179,35 @@ impl CredBackend for GroupCred {
         field: CredField,
     ) -> BoxFut<'_, Result<FillPlan, CredRefusal>> {
         Box::pin(self.prepare_fill(caller, site, field))
+    }
+
+    fn page_plan(
+        &self,
+        caller: Arc<Binding>,
+        site: String,
+        _field: CredField,
+    ) -> BoxFut<'_, Result<PagePlan, CredRefusal>> {
+        Box::pin(async move {
+            let (_, sites) = self.sites_for(&caller).await?;
+            let (_, ai) = ctx(&self.live).ok_or(CredRefusal::Off)?;
+            if ai.rooms.emergency() {
+                return Err(CredRefusal::Locked);
+            }
+            let s = sites
+                .into_iter()
+                .find(|s| s.id == site)
+                .ok_or(CredRefusal::UnknownSite)?;
+            let sites = s
+                .origins
+                .iter()
+                .map(|o| SitePattern::parse_with(o, s.flags.http_allowed))
+                .collect::<Result<_, _>>()
+                .map_err(|_| CredRefusal::Unavailable)?;
+            Ok(PagePlan {
+                sites,
+                http_ok: s.flags.http_allowed,
+            })
+        })
     }
 
     fn finished(&self, caller: &Binding, r: FillResult<'_>) {
