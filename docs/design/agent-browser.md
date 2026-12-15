@@ -248,3 +248,31 @@ Built behind the `browser_live_view` build gate (off; needs `mcp_browser`). Wire
   events, ack without answer, loss of `view` ends the view, close stops the screencast), `bridge-browser` mask
   and jpeg tests (a fully masked frame equals the fill colour, shrink to fit or drop, decoder-checked sample).
   Not tested: the CDP screencast against a real Edge (no live test yet).
+
+## 9. Step 7: phone (Flutter)
+
+- **Wire** (`apps/mobile/lib/protocol/ai_browser.dart`): strict decoding of `browser.state`, `browser.frame`,
+  `browser.credential.request|update|approvals` (closed fields, `v: 1`, no nulls). `browser.state`: origin
+  `scheme://host[:port]` only, cleaned title ≤ 80, `off` carries no origin or title. `browser.frame`: base64 JPEG
+  ≤ 180 KiB starting `FF D8 FF` and ending `FF D9`, sides 1–4096, action click (x/y inside the frame) or
+  type/key (text ≤ 80, no hiding characters) or fill (no text). A credential request is accepted only if its
+  signing text can be rebuilt for every scope offered.
+- **Gates**: `activity.watch{browser:true}` and the view only with `browser.view.v1` (on `ai.activity.v1`);
+  the `browser.credential` kind is signable only while `browser.credential.v1` is announced
+  (`ApproveV1Gates.signableWith`); otherwise a challenge for it is refused like any gated kind.
+- **Work row** (`ui/widgets/talk_browser_widgets.dart`, `TalkBrowserStrip` above the status strip):
+  "● <agent> 브라우저 조작 중 · <origin>" (or 페이지 여는 중 / 브라우저 열림); tap opens the view sheet.
+- **View sheet** (view only): sends `browser.view.open` after its first frame is drawn and `browser.view.ack`
+  after each frame is painted; `Image.memory` with `gaplessPlayback` and `cacheWidth`; click ring and typed text
+  overlay, "일부 가림" when the Bridge masked the frame, "브라우저 닫힘" on `off`. It closes the view (and sends
+  `browser.view.close`) on dismiss, the app leaving the foreground, the app lock and link loss. Frames live only
+  in the controller's single view slot (memory); the lock also forgets every origin.
+- **Saved-login card**: above the composer (not in the timeline, nothing stored): label, each origin in
+  Unicode and punycode (a warning when they differ), the agent, scope chips 이번 실행만 / 1일 / 7일 / 30일
+  (only those the Bridge offers). Approve → `browser.credential.approve{scope}` → `approval.challenge` is
+  matched against the request (request id, `site:<siteId>`, agent, full text rebuilt for the chosen scope) →
+  the existing sign sheet. The key button in the app bar lists and revokes remembered approvals.
+- **Not verified here**: iPhone runtime (privacy overlay over the sheet, lifecycle on a real lock); Kotlin and
+  Swift still refuse `browser.credential` (no change, Swift not compiled here).
+- **Tests**: `test/protocol/ai_browser_test.dart`, `test/session/ai_talk_browser_test.dart`,
+  `test/ui/talk_browser_ui_test.dart`.

@@ -1118,7 +1118,8 @@ message ever carries a user name or a password; the owner enters them on the PC 
   ```
 
   Vectors: `browserVectors` in `docs/security/approve-v1-vectors.json`. The phone (Dart `ApproveV1Gates`,
-  Kotlin/Swift `KINDS`) keeps the kind off with the build gate; its card is not built yet.
+  Kotlin/Swift `KINDS`) keeps the kind off by default; the Dart app turns it on only while the Bridge announces
+  `browser.credential.v1` (`ApproveV1Gates.signableWith`) and shows the request card. Kotlin/Swift still refuse it.
 - **Remembering**: `session` (in memory, ≤ 12 h, ends with the run, the lock or a site edit) or 1/7/30 days
   (stored, bound to the site id, its origins, the agent id and its profile digest; dropped by a site edit of
   origins or agents, a removal, the emergency lock, or a revoke on the PC or the phone).
