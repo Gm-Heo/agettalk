@@ -246,6 +246,10 @@ fn feature_of(f: McpFeature) -> Option<Feature> {
         McpFeature::McpApprovalRequest => Feature::McpApprovalRequest,
         McpFeature::StandingApprovals => Feature::StandingApprovals,
         McpFeature::CliRegAutoApply => Feature::CliRegAutoApply,
+        McpFeature::McpBrowser => Feature::McpBrowser,
+        McpFeature::BrowserCredentials => Feature::BrowserCredentials,
+        McpFeature::BrowserLiveView => Feature::BrowserLiveView,
+        McpFeature::BrowserRemoteControl => Feature::BrowserRemoteControl,
         McpFeature::PhoneAttach => return None,
     })
 }
@@ -316,6 +320,10 @@ fn wire_feature(f: Feature) -> McpFeature {
         Feature::McpApprovalRequest => McpFeature::McpApprovalRequest,
         Feature::StandingApprovals => McpFeature::StandingApprovals,
         Feature::CliRegAutoApply => McpFeature::CliRegAutoApply,
+        Feature::McpBrowser => McpFeature::McpBrowser,
+        Feature::BrowserCredentials => McpFeature::BrowserCredentials,
+        Feature::BrowserLiveView => McpFeature::BrowserLiveView,
+        Feature::BrowserRemoteControl => McpFeature::BrowserRemoteControl,
     }
 }
 

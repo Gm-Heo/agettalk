@@ -31,6 +31,7 @@
 
 ### Added
 
+- 에이전트 브라우저 기반(1단계, 아직 꺼져 있음): 새 crate `bridge-browser`(시스템 Edge를 헤드리스 자식 프로세스로 띄우고 파이프로 CDP 연결, Windows는 Job Object로 Bridge와 함께 종료; 로그인 정보 입력용 출처 규칙(정확 일치 + 항목별 `*.도메인` 하위 도메인, 공개 접미사 거부); 입력한 비밀번호를 결과·클립보드에서 원문·base64·URL 인코딩 등까지 `[가림]`으로 가리는 값 검사), `bridge-os`에 Job Object·`PR_SET_PDEATHSIG` 도우미, 빌드 게이트 4개(`mcp_browser`, `browser_credentials`, `browser_live_view`, `browser_remote_control`, 모두 꺼짐). 설계와 남은 위험은 [agent-browser.md](docs/design/agent-browser.md).
 - Bridge 데몬(`agettalk-bridge`): Rust, TLS 1.3 + 기기별 mTLS, QR 페어링과 확인 코드(SAS), 기기 등록·폐기, 긴급 차단
 - PTY 기반 AI 에이전트·범용 CLI 방(방마다 독립 세션, 입력 큐, 승인 요청 처리), 이벤트 순서 커서와 replay
 - 파일 전송(청크, SHA-256, 덮어쓰기 승인)

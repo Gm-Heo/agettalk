@@ -5103,6 +5103,10 @@ pub fn mcp_feature_name(f: McpFeature) -> &'static str {
         McpFeature::McpApprovalRequest => "MCP 승인 요청",
         McpFeature::StandingApprovals => "상시 승인",
         McpFeature::CliRegAutoApply => "CLI 설정 파일 자동 적용",
+        McpFeature::McpBrowser => "에이전트 브라우저",
+        McpFeature::BrowserCredentials => "브라우저 로그인 정보 입력",
+        McpFeature::BrowserLiveView => "브라우저 화면 보기",
+        McpFeature::BrowserRemoteControl => "브라우저 원격 조작",
         McpFeature::PhoneAttach => "휴대폰 첨부",
     }
 }

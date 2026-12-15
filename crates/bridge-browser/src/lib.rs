@@ -1,0 +1,23 @@
+//! The agent browser core (docs/design/agent-browser.md): a headless system Microsoft Edge
+//! started as a child of the Bridge and driven over the Chrome DevTools Protocol on a pipe.
+//!
+//! Module map:
+//! - [`origin`] which page origin may receive which stored site credential (pure)
+//! - [`redact`] value scan that masks filled credentials in everything handed back to an agent
+//!   (pure)
+//! - [`cdp`]    CDP framing, request ids, events, thin typed commands; secret payloads in wiped
+//!   buffers and never logged
+//! - [`launch`] finding and checking the system Edge, its flags, the start with a CDP pipe
+//!   (Windows Job Object / Unix fd 3 and 4), the version floor and the user-agent override
+//!
+//! Not here yet (later rounds): the daemon's browser manager (contexts per lane, idle shutdown),
+//! the MCP tools, the credential store, the navigation lock and the live view. The feature gates
+//! `mcp_browser` and below in bridge-rooms `features.rs` are off.
+//!
+//! `unsafe` is denied crate-wide except in `launch/windows.rs` and `launch/unix.rs`, where it is
+//! limited to single system calls with `SAFETY` comments.
+
+pub mod cdp;
+pub mod launch;
+pub mod origin;
+pub mod redact;

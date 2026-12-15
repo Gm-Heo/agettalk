@@ -3,7 +3,8 @@
 //!
 //! **Every build gate is on in this build** (owner decision 2026-12-10, so the owner can try the
 //! features with real CLIs; SEC-OPEN-01..05 in `docs/security/SECURITY_REQUIREMENTS.md` are still
-//! undecided). Nothing runs by itself: a feature is in effect only when all three hold:
+//! undecided), **except the four agent browser gates** ([`MCP_BROWSER`] and the three after it,
+//! 2026-12-15), which stay off until their parts exist. Nothing runs by itself: a feature is in effect only when all three hold:
 //!
 //! 1. its build gate below is `true` (a source change, reviewed against the listed gate tests);
 //! 2. the owner turned it on ([`OwnerToggles`], default off);
@@ -95,6 +96,35 @@ pub const STANDING_APPROVALS: bool = true;
 /// owned entries only, no token in the config), plus [`MCP_SERVER`].
 pub const CLI_REG_AUTO_APPLY: bool = true;
 
+// The agent browser (docs/design/agent-browser.md, owner approval 2026-12-15). **Off in this
+// build**: only the browser core (crate bridge-browser) exists; the daemon manager, the MCP tools,
+// the credential store and the live view come in later rounds. The four gates are the exception
+// to "every gate is on" above until those parts and their tests exist.
+
+/// MCP browser tools for agent runs (`browser_*`): a headless system Edge driven over CDP, one
+/// in-memory browser context per lane.
+///
+/// Gate tests: no row in `SECURITY_REQUIREMENTS.md` yet. The design lists what they must cover:
+/// the Edge child dies with the Bridge (job object / parent-death signal), the sandbox is never
+/// disabled, contexts are per lane and in memory only, idle shutdown. Plus [`MCP_SERVER`].
+pub const MCP_BROWSER: bool = false;
+/// The `fill_credential` tool: the Bridge types a stored site password into the focused field.
+///
+/// Gate tests: no row yet. To cover: exact origin match (plus the entry's own wildcard
+/// subdomains, never a public suffix), https with a valid certificate, main frame, visible
+/// password/text input under a hit test, navigation lock after a fill, redaction of the value in
+/// tool results and the clipboard (raw, base64, URL-encoded and trivial forms), the phone approval
+/// (remembered up to 30 days). Plus [`MCP_BROWSER`].
+pub const BROWSER_CREDENTIALS: bool = false;
+/// Live view of an agent's browser tab on the phone (screencast; needs only the room's `view`).
+///
+/// Gate tests: no row yet. Plus [`MCP_BROWSER`].
+pub const BROWSER_LIVE_VIEW: bool = false;
+/// The owner's taps and typing in the live view sent to the tab.
+///
+/// Gate tests: no row yet. Plus [`BROWSER_LIVE_VIEW`].
+pub const BROWSER_REMOTE_CONTROL: bool = false;
+
 /// One gated feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Feature {
@@ -108,10 +138,14 @@ pub enum Feature {
     McpApprovalRequest,
     StandingApprovals,
     CliRegAutoApply,
+    McpBrowser,
+    BrowserCredentials,
+    BrowserLiveView,
+    BrowserRemoteControl,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 10] = [
+    pub const ALL: [Feature; 14] = [
         Feature::McpServer,
         Feature::McpRead,
         Feature::McpPost,
@@ -122,6 +156,10 @@ impl Feature {
         Feature::McpApprovalRequest,
         Feature::StandingApprovals,
         Feature::CliRegAutoApply,
+        Feature::McpBrowser,
+        Feature::BrowserCredentials,
+        Feature::BrowserLiveView,
+        Feature::BrowserRemoteControl,
     ];
 
     /// Stable name (settings, audit).
@@ -138,6 +176,10 @@ impl Feature {
             Feature::McpApprovalRequest => "mcp_approval_request",
             Feature::StandingApprovals => "standing_approvals",
             Feature::CliRegAutoApply => "cli_reg_auto_apply",
+            Feature::McpBrowser => "mcp_browser",
+            Feature::BrowserCredentials => "browser_credentials",
+            Feature::BrowserLiveView => "browser_live_view",
+            Feature::BrowserRemoteControl => "browser_remote_control",
         }
     }
 
@@ -149,7 +191,10 @@ impl Feature {
             | Feature::McpPost
             | Feature::McpScheduleDraft
             | Feature::McpApprovalRequest
-            | Feature::CliRegAutoApply => Some(Feature::McpServer),
+            | Feature::CliRegAutoApply
+            | Feature::McpBrowser => Some(Feature::McpServer),
+            Feature::BrowserCredentials | Feature::BrowserLiveView => Some(Feature::McpBrowser),
+            Feature::BrowserRemoteControl => Some(Feature::BrowserLiveView),
             Feature::Delegation => Some(Feature::McpRead),
             Feature::SchedulerMonitor => Some(Feature::Scheduler),
             Feature::StandingApprovals => Some(Feature::McpApprovalRequest),
@@ -168,6 +213,10 @@ impl Feature {
             Feature::McpApprovalRequest => 7,
             Feature::StandingApprovals => 8,
             Feature::CliRegAutoApply => 9,
+            Feature::McpBrowser => 10,
+            Feature::BrowserCredentials => 11,
+            Feature::BrowserLiveView => 12,
+            Feature::BrowserRemoteControl => 13,
         }
     }
 }
@@ -185,13 +234,17 @@ pub fn build_enabled(feature: Feature) -> bool {
         Feature::McpApprovalRequest => MCP_APPROVAL_REQUEST,
         Feature::StandingApprovals => STANDING_APPROVALS,
         Feature::CliRegAutoApply => CLI_REG_AUTO_APPLY,
+        Feature::McpBrowser => MCP_BROWSER,
+        Feature::BrowserCredentials => BROWSER_CREDENTIALS,
+        Feature::BrowserLiveView => BROWSER_LIVE_VIEW,
+        Feature::BrowserRemoteControl => BROWSER_REMOTE_CONTROL,
     }
 }
 
 /// The owner's on/off choice per feature (PC settings). Default: everything off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OwnerToggles {
-    on: [bool; 10],
+    on: [bool; Feature::ALL.len()],
 }
 
 impl OwnerToggles {
@@ -249,12 +302,24 @@ mod tests {
         t
     }
 
-    /// Owner decision 2026-12-10: every build gate is on. The owner's switches still decide:
-    /// with every switch off (the default) nothing is in effect; with every switch on, all is.
+    /// The agent browser gates, off in this build (only the browser core exists so far).
+    const BROWSER: [Feature; 4] = [
+        Feature::McpBrowser,
+        Feature::BrowserCredentials,
+        Feature::BrowserLiveView,
+        Feature::BrowserRemoteControl,
+    ];
+
+    /// Owner decision 2026-12-10: every build gate is on, except the agent browser's (below).
+    /// The owner's switches still decide: with every switch off (the default) nothing is in
+    /// effect; with every switch on, all is.
     #[test]
     fn every_gate_is_on_in_this_build() {
         let on = all_on();
         for f in Feature::ALL {
+            if BROWSER.contains(&f) {
+                continue;
+            }
             assert!(build_enabled(f), "{} is built in", f.as_str());
             assert!(effective(f, &on), "{} with every switch on", f.as_str());
             assert!(!effective(f, &OwnerToggles::new()), "{}", f.as_str());
@@ -281,7 +346,7 @@ mod tests {
 
     #[test]
     fn all_list_is_complete_and_indexes_distinct() {
-        let mut seen = [false; 10];
+        let mut seen = [false; Feature::ALL.len()];
         for f in Feature::ALL {
             assert!(!seen[f.index()], "duplicate index for {}", f.as_str());
             seen[f.index()] = true;
@@ -298,7 +363,11 @@ mod tests {
             | Feature::SchedulerMonitor
             | Feature::McpApprovalRequest
             | Feature::StandingApprovals
-            | Feature::CliRegAutoApply => (),
+            | Feature::CliRegAutoApply
+            | Feature::McpBrowser
+            | Feature::BrowserCredentials
+            | Feature::BrowserLiveView
+            | Feature::BrowserRemoteControl => (),
         };
     }
 
@@ -377,5 +446,51 @@ mod tests {
         assert!(effective_with(Feature::SchedulerMonitor, &t, all_built));
         t.set(Feature::Scheduler, false);
         assert!(!effective_with(Feature::SchedulerMonitor, &t, all_built));
+    }
+
+    /// The agent browser gates are not built yet: never in effect, whatever the switches say.
+    #[test]
+    fn browser_gates_are_off_in_this_build() {
+        let on = all_on();
+        for f in BROWSER {
+            assert!(!build_enabled(f), "{}", f.as_str());
+            assert!(!effective(f, &on), "{}", f.as_str());
+        }
+        assert_eq!(
+            BROWSER.map(Feature::as_str),
+            [
+                "mcp_browser",
+                "browser_credentials",
+                "browser_live_view",
+                "browser_remote_control"
+            ]
+        );
+    }
+
+    #[test]
+    fn browser_chain() {
+        let chain = [
+            Feature::McpServer,
+            Feature::McpBrowser,
+            Feature::BrowserLiveView,
+            Feature::BrowserRemoteControl,
+        ];
+        let t = all_on();
+        for f in chain {
+            assert!(effective_with(f, &t, all_built), "{}", f.as_str());
+        }
+        for (i, off) in chain.iter().enumerate() {
+            let mut t2 = t;
+            t2.set(*off, false);
+            for (j, f) in chain.iter().enumerate() {
+                assert_eq!(effective_with(*f, &t2, all_built), j < i, "{}", f.as_str());
+            }
+        }
+        // Credentials need the browser, not the live view.
+        let mut t3 = t;
+        t3.set(Feature::BrowserLiveView, false);
+        assert!(effective_with(Feature::BrowserCredentials, &t3, all_built));
+        t3.set(Feature::McpBrowser, false);
+        assert!(!effective_with(Feature::BrowserCredentials, &t3, all_built));
     }
 }

@@ -9745,6 +9745,10 @@ fn the_mcp_wire_names_are_the_daemon_names() {
             "mcp_approval_request",
             "standing_approvals",
             "cli_reg_auto_apply",
+            "mcp_browser",
+            "browser_credentials",
+            "browser_live_view",
+            "browser_remote_control",
             "phone_attach",
         ]
     );

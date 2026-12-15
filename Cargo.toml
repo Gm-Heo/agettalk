@@ -6,6 +6,7 @@ members = [
     "crates/bridge-security",
     "crates/bridge-storage",
     "crates/bridge-pty",
+    "crates/bridge-browser",
     "crates/bridge-rooms",
     "crates/bridge-remote",
     "crates/bridge-admin",
@@ -22,6 +23,7 @@ default-members = [
     "crates/bridge-security",
     "crates/bridge-storage",
     "crates/bridge-pty",
+    "crates/bridge-browser",
     "crates/bridge-rooms",
     "crates/bridge-remote",
     "crates/bridge-admin",
@@ -112,6 +114,12 @@ jiff-tzdb = { version = "=1.0.0", default-features = false }
 # Codex config.toml edits that keep comments and layout (bridge-rooms mcp_reg only, owner approval
 # 2026-12-08). Parse and display only: no serde, no debug output.
 toml_edit = { version = "=0.25.21", default-features = false, features = ["parse", "display"] }
+# Agent browser (bridge-browser only, owner approval 2026-12-15, design agent-browser.md). All three
+# were already in Cargo.lock as transitive dependencies at these versions: WHATWG URL parsing with
+# IDNA for the origin rule, the Unicode form of punycode hosts, percent-encoding for redaction.
+url = "=2.5.9"
+idna = "=1.1.0"
+percent-encoding = "=2.3.2"
 
 # Same code as the published crate; only build.rs differs: on Windows, SQLCipher is compiled with
 # its own libtomcrypt provider instead of OpenSSL. NOTE: `cargo audit` does not check path crates

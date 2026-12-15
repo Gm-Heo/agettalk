@@ -31,7 +31,10 @@
 //!   tested on Linux too; the Keychain calls are macOS only)
 //! - `errno`    the few error numbers that callers keep as plain codes
 //!
-//! On Windows only [`exe_identity`] and [`chat_root`] are built. On every other platform the
+//! - `job` Windows only: a Job Object with kill-on-close for the agent browser's process tree
+//! - `parent_death` Linux only: `PR_SET_PDEATHSIG` for the agent browser
+//!
+//! On Windows only [`exe_identity`], [`chat_root`] and `job` are built. On every other platform the
 //! crate is empty.
 
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -45,6 +48,13 @@ compile_error!(
 
 pub mod chat_root;
 pub mod exe_identity;
+
+/// Windows: Job Object that kills its processes when the Bridge ends (agent browser).
+#[cfg(windows)]
+pub mod job;
+/// Linux: `PR_SET_PDEATHSIG` for a child started by the Bridge (agent browser).
+#[cfg(target_os = "linux")]
+pub mod parent_death;
 
 #[cfg(unix)]
 pub mod child;

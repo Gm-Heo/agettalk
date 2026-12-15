@@ -3763,7 +3763,7 @@ pub const MCP_RESTORE_WORD: &str = "설정 복원";
 pub const MCP_STATIC_TOKEN_WORD: &str = "읽기 토큰 발급";
 /// The MCP port used while none is saved (`mcpStatus.portSaved: false`).
 pub const MCP_DEFAULT_PORT: u16 = 47123;
-/// Features in an [`McpStatusView`] (`bridge_rooms::features::Feature::ALL` has 11).
+/// Features in an [`McpStatusView`] (`bridge_rooms::features::Feature::ALL` has 14, plus `phone_attach`).
 pub const MCP_FEATURES_MAX: usize = 16;
 /// Owner-verified versions (as the store's limit).
 pub const MCP_VERIFIED_MAX: usize = 32;
@@ -3841,6 +3841,11 @@ wire_enum! {
         McpApprovalRequest = "mcp_approval_request",
         StandingApprovals = "standing_approvals",
         CliRegAutoApply = "cli_reg_auto_apply",
+        /// The agent browser (design `agent-browser.md`): not built yet (build gate off).
+        McpBrowser = "mcp_browser",
+        BrowserCredentials = "browser_credentials",
+        BrowserLiveView = "browser_live_view",
+        BrowserRemoteControl = "browser_remote_control",
         /// The owner switch "휴대폰 첨부" (phone attachments, design `attachments.md` §12): not a
         /// build feature; on unless the owner turned it off, no confirm word either way.
         PhoneAttach = "phone_attach",
