@@ -176,6 +176,20 @@ impl LogFormat for Claude {
             return out;
         }
         let str_of = |k: &str| v.get(k).and_then(Value::as_str);
+        // The harness queues a sub-agent's end (`<task-notification>`) for the next turn.
+        if str_of("type") == Some("queue-operation") {
+            if str_of("operation") == Some("enqueue")
+                && let Some((id, call, ok)) = str_of("content").and_then(finished_task)
+            {
+                out.background = Some(super::Background::Finished(id));
+                // The sub-agent's own call in the activity list ends now.
+                if let Some(key) = call {
+                    out.tools.push(Note::End { key, ok, cell: None });
+                    out.at_ms = tools::line_ms(&v, tools::now_ms());
+                }
+            }
+            return out;
+        }
         if str_of("type") == Some("system") {
             let content = str_of("content").unwrap_or("");
             if let Some(o) = command_output(content) {
@@ -206,6 +220,11 @@ impl LogFormat for Claude {
                         .is_some_and(|u| u.trim_start().starts_with(INTERRUPTED));
                     out.interrupted = out.turn_end;
                     out.tools = results(content);
+                    if let Some((id, call)) = launched(content) {
+                        out.background = Some(super::Background::Launched(id));
+                        // Its call goes on running: the result only says it started.
+                        out.tools.retain(|n| !matches!(n, Note::End { key, .. } if *key == call));
+                    }
                 }
             },
             (Some("assistant"), Some("assistant")) => {
@@ -249,6 +268,57 @@ fn calls(content: &Value, batch: Option<&str>) -> Vec<Note> {
             })
         })
         .collect()
+}
+
+/// An id the harness gives a background task: letters, digits, `-` and `_`, at most 64.
+fn task_id(s: &str) -> Option<String> {
+    let ok = !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    ok.then(|| s.to_owned())
+}
+
+/// The sub-agent a `tool_result` says was launched in the background ("Async agent launched
+/// successfully. ... agentId: <id>"), if a line of this user record says so.
+fn launched(content: &Value) -> Option<(String, String)> {
+    content.as_array()?.iter().find_map(|b| {
+        if b.get("type").and_then(Value::as_str) != Some("tool_result") {
+            return None;
+        }
+        let text = match b.get("content")? {
+            Value::String(s) => s.clone(),
+            Value::Array(a) => a
+                .iter()
+                .filter_map(|x| x.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => return None,
+        };
+        if !text.contains("Async agent launched successfully") {
+            return None;
+        }
+        let rest = text.split("agentId:").nth(1)?;
+        let id = task_id(rest.split_whitespace().next()?)?;
+        Some((id, tools::str_of(b, "tool_use_id")?.to_owned()))
+    })
+}
+
+/// The task a queued `<task-notification>` says ended (any status but `running`).
+fn finished_task(content: &str) -> Option<(String, Option<String>, bool)> {
+    if !content.trim_start().starts_with("<task-notification>") {
+        return None;
+    }
+    let tag = |name: &str| {
+        let open = format!("<{name}>");
+        let rest = content.split(open.as_str()).nth(1)?;
+        Some(rest.split(format!("</{name}>").as_str()).next()?.trim())
+    };
+    let status = tag("status")?;
+    if status == "running" {
+        return None;
+    }
+    let call = tag("tool-use-id").and_then(task_id);
+    Some((task_id(tag("task-id")?)?, call, status == "completed"))
 }
 
 /// The `tool_result` blocks of a user line (`{type, tool_use_id, is_error?, content}`): only

@@ -1612,6 +1612,68 @@ fn turn_end_markers() {
     assert!(!ev("agent_message").turn_end);
 }
 
+/// A turn that ends while a background sub-agent still runs is not the work's end: it counts
+/// once the sub-agent reported and the turn that follows ended.
+#[test]
+fn a_turn_end_waits_for_a_background_sub_agent() {
+    let f = Claude::new(Path::new("/c"), CWD, SESSION).unwrap();
+    let launched = claude_rec(
+        "user",
+        CWD,
+        false,
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+            "content": [{"type": "text", "text": "Async agent launched successfully. (x)\nagentId: a75b34b6 (internal)\nThe agent is working in the background."}]}]}),
+    );
+    let l = f.parse(launched.as_bytes());
+    assert_eq!(l.background, Some(Background::Launched("a75b34b6".into())));
+    assert!(l.tools.is_empty(), "its call goes on running");
+    let note = |status: &str| {
+        json!({"type": "queue-operation", "operation": "enqueue", "content":
+            format!("<task-notification>\n<task-id>a75b34b6</task-id>\n<tool-use-id>t1</tool-use-id>\n<status>{status}</status>\n</task-notification>")})
+        .to_string()
+    };
+    let d = f.parse(note("completed").as_bytes());
+    assert_eq!(d.background, Some(Background::Finished("a75b34b6".into())));
+    assert_eq!(
+        d.tools,
+        [Note::End { key: "t1".into(), ok: true, cell: None }]
+    );
+    assert_eq!(f.parse(note("running").as_bytes()).background, None);
+    let evil = json!({"type": "queue-operation", "operation": "enqueue", "content":
+        "<task-notification><task-id>../x</task-id><status>completed</status></task-notification>"})
+    .to_string();
+    assert_eq!(f.parse(evil.as_bytes()).background, None);
+
+    let root = TestRoot::new();
+    let dir = root.path().join("projects").join(slug(CWD).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut src = claude_source(&dir, SystemTime::now(), SESSION);
+    src.wrote("hello there", Instant::now());
+    let log = session_file(&dir, SESSION);
+    write_lines(
+        &log,
+        &[
+            claude_user(CWD, "hello there"),
+            launched,
+            claude_assistant(CWD, false, json!([{"type": "text", "text": "Waiting for it."}])),
+        ],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["Waiting for it."]);
+    assert_eq!(src.take_turn_ends(), 0, "the sub-agent still runs");
+    assert!(src.agents_running());
+    write_lines(
+        &log,
+        &[
+            note("completed"),
+            claude_user(CWD, "<agent-message>report</agent-message>"),
+            claude_assistant(CWD, false, json!([{"type": "text", "text": "All done."}])),
+        ],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["All done."]);
+    assert_eq!(src.take_turn_ends(), 1);
+    assert!(!src.agents_running());
+}
+
 /// Only a tied file's turn ends are counted, once each.
 #[test]
 fn a_tied_log_counts_its_turn_ends() {
