@@ -712,6 +712,7 @@ Status: **Daemon implementation (G7, 2026-12-08), before compile and test.** The
 
 - Add `ai.group.v1` to `hello.capabilities` (requires `ai.v1`). For a Bridge without it, the commands below give `proto.not_implemented`.
 - `ai.activity.v1` (2026-12-14, requires `ai.group.v1`): the Bridge sends `participant.activity` (§12.3) to a device that asked with `activity.watch` (§12.2). Opt-in so that an old phone (which closes the connection on an unknown event type) never gets it, and a new phone never sends the command to an old Bridge.
+- `browser.view.v1` (2026-12-16, requires `ai.activity.v1`; announced only while the feature `browser_live_view` is in effect) and `browser.credential.v1` (while `browser_credentials` is in effect and the Bridge has its saved-login store): the agent browser's live view and saved-login approvals (§13.10, §13.9).
 - Room kind `ai_group` (at most 1 per Bridge; a second gives `group.exists`) and hidden lanes (`kind="ai"`, `groupId`). Lanes do not appear in the room list of `room.list` or `sync.snapshot`. Phone commands use only the group `roomId`, `agentId`, and `project` (a name), and do not send paths or `laneId`.
 - **Permissions:** Group room ACL is read from the group room record every time. Access for lane events, replay, and `history.page` is also judged by the group room ACL, and no ACL is copied to lanes (T70).
 - Root folder paths, project paths, and executable paths are **never sent** to the phone (same as "never sent" in §11.2). Projects are sent by name only.
@@ -741,7 +742,7 @@ Permission is `기기 권한 / 단체방 ACL` (device permission / group room AC
 | `agent.icon` | `{roomId, agentId, iconId}`. Reply `agent.icon.result{v, roomId, agentId, iconId, mime:"image/png", data(base64)}`; failure is `agent.icon_unknown`. Only for the `iconId` of a user PNG (presets are not requested) | `room.read` / `view` |
 | `image.get` | `{roomId, imageId, part?}` (`part` starts at 0; if absent, 0). **One piece** of an image that an agent uploaded with MCP `send_image` (`message.image`, design §6.3). Reply `image.get.result{v, roomId, imageId, mime, bytes, part, parts, data(base64)}` (sent only to the requesting device, non-durable). Pieces are 144 KiB of the original (the last one is the remainder), so the frame containing the base64 fits within 256 KiB. The phone receives `part` 0..`parts`-1 in order and joins them. If the image is not in this room, was deleted, or the piece does not exist, `image.unknown`; emergency block `emergency.locked`; group room record locked `history.unavailable` | `room.read` / `view` |
 | `talk.stop_exchange` | `{roomId}`. Stops **conversation among agents** (MCP `say_to`, design §6.2) that started from the room's current user message: an open question is closed; steps that an agent triggered and whose turn has not yet come are `message.delivery{failed, reason:"superseded"}`; the agent answering now finishes, but its answer is not rolled back. Until the next user message, `say_to` gives `talk.stopped`. While the group room record is locked, `history.unavailable` (as with other commands). If a conversation was in progress, `talk.exchange{state:"stopped"}`. Reply `room.state(ai_group)`. Steps sent by the user (no `by`) are left as they are | `room.write` / `exec` |
-| `activity.watch` | `{roomId}` (2026-12-14, only when `hello.capabilities` has `ai.activity.v1`). This connection's device wants each lane's **running tool list** (`participant.activity`, §12.3). Reply `room.state(ai_group)`, then at once the current list of each lane of the room that has one. Remembered per (device, room) in memory only, until that device's last WebSocket closes; the phone sends it again after every `sync.complete` and after unlock. A Bridge without `ai.activity.v1` is never sent it (an old Bridge would not know it) | `room.read` / `view` |
+| `activity.watch` | `{roomId, browser?}` (2026-12-14, only when `hello.capabilities` has `ai.activity.v1`; `browser:true` (2026-12-16) only when it also has `browser.view.v1`: the agents' `browser.state` too, §13.10). This connection's device wants each lane's **running tool list** (`participant.activity`, §12.3). Reply `room.state(ai_group)`, then at once the current list of each lane of the room that has one. Remembered per (device, room) in memory only, until that device's last WebSocket closes; the phone sends it again after every `sync.complete` and after unlock. A Bridge without `ai.activity.v1` is never sent it (an old Bridge would not know it) | `room.read` / `view` |
 | `attach.begin` | `{roomId, clientUploadId(1..128, A-Z a-z 0-9 - _ .), kind:"image"\|"text"\|"pdf"\|"video", name(≤ 255 B, data), bytes(≥ 1), sha256("sha256:"+64 lowercase hex), textType?:"md"\|"txt"\|"json"\|"csv"(text only), thumb?:{data(base64 JPEG ≤ 64 KiB)}, durationMs?(video only)}`. Starts an upload of a phone attachment (design `attachments.md` §3). Reply `attach.ready{v, roomId, uploadId, partBytes:131072, received}` (sent only to the requesting device, non-durable). The same `(device, clientUploadId)` does not create a new upload; it replies with the current `received` (resumed upload; if `kind`, `bytes`, or `sha256` differ, `proto.invalid`; if checking has already finished, it sends `attach.ready` and then `attach.done` again). Size limits by kind: image ≤ 20 MiB, text ≤ 5 MiB, pdf ≤ 32 MiB, video ≤ 50,000,000 B (beyond that, `attach.too_large`) | `room.write` / `exec` |
 | `attach.part` | `{roomId, uploadId, offset, data(base64, 1..131072 B of original)}`. `offset` must equal the position already received (otherwise `error{code:"attach.offset", received}`). A repeated piece for a range already received is not written; only `attach.ack` is sent. The reply is an asynchronous `attach.ack{v, uploadId, received}`; after the last piece, `attach.done{v, uploadId, kind, mime, bytes, sha256, width?, height?}` (final values: for images, after removing metadata) or `attach.failed{v, uploadId, code}` (`attach.hash`, `attach.type`, `attach.dimensions`, `attach.too_large`, `attach.write`; staging is deleted). Up to 4 pieces may be in progress (beyond that, `attach.busy`). A piece exceeding the declared `bytes` gives `attach.too_large`; if the work for that upload no longer exists, `attach.write`. Both end that upload immediately (later pieces give `attach.unknown`) | `room.write` / `exec` |
 | `attach.cancel` | `{roomId, uploadId}`. Deletes an upload before it is sent. Reply `attach.cancelled{v, uploadId}`. If already sent, `attach.unknown`; if sending is in progress, `attach.busy` | `room.write` / `exec` |
@@ -1121,3 +1122,40 @@ message ever carries a user name or a password; the owner enters them on the PC 
 - **Remembering**: `session` (in memory, ≤ 12 h, ends with the run, the lock or a site edit) or 1/7/30 days
   (stored, bound to the site id, its origins, the agent id and its profile digest; dropped by a site edit of
   origins or agents, a removal, the emergency lock, or a revoke on the PC or the phone).
+
+### 13.10 Live view of the agent browser (`browser.view.v1`, 2026-12-16, gate off)
+
+Design: `docs/design/agent-browser.md` §8. Build gate `browser_live_view` (needs `mcp_browser`), off; the
+capability is announced only while it is in effect. View only: the phone never drives the page (the Bridge has
+the driver state `human` for a later step, never set now).
+
+- **Opt-in**: `activity.watch{roomId, browser:true}` (§12.2) asks for the room's `browser.state`; sent only by a
+  phone that saw `browser.view.v1`, so an old phone never gets either event.
+- **Commands (phone → Bridge, group room)**, `room.read` and the room's `view` (like `activity.watch`), the
+  feature in effect, not during the emergency lock; their own budget (`open`/`close` 60 per device per minute;
+  `ack` ≤ 20 a second, extra ones ignored):
+  - `browser.view.open{roomId, agentId}` → `browser.state` (with the request id). The device's **one** view from
+    now on (an earlier one ends); the last frame follows at once if there is one. `agent.not_invited` for an
+    agent not in the room, `room.limit` beyond 64 open views. The phone names the agent, never a lane: the view
+    shows that agent's newest browser context in the room.
+  - `browser.view.close{roomId, agentId}` → `browser.state`. Also ended by the device's last WebSocket closing,
+    the loss of `view`, the feature going off, or 30 s with a frame not acked.
+  - `browser.view.ack{roomId, agentId, frameId}`: the phone showed that frame. **No answer**, not remembered for
+    duplicates (a repeat only acks again).
+- **`browser.state{v, roomId, agentId, state, origin?, title?, tabs}`** to devices that asked and are viewers
+  now, and to the devices with that agent's view open; sent when it changes. `state`: `off` (no browser),
+  `idle`, `agent` (a tool call is running, or ended < 2 s ago), `human` (not used yet), `loading`. `origin`: the
+  current tab's origin only (`scheme://host[:port]`, never a path or query); `title` ≤ 80 characters, one line,
+  control and invisible characters removed, the run's secrets redacted; `tabs` (the current one counts).
+- **`browser.frame{v, roomId, agentId, frameId, w, h, jpeg, masked, action?}`** only to the device that opened
+  the view. `jpeg` base64 of a baseline JPEG (≤ 180 KiB, so the frame stays under 256 KiB), `w`/`h` its pixels
+  (≤ 800 wide), `masked` true when something was painted over. `action{kind: click|type|key|scroll|navigate|
+  fill, x?, y?, text?, at}`: the agent's last action, once; `x`/`y` in frame pixels (click); `text` ≤ 80
+  characters (type; `••••` for a password field or a filled login field, never any text for `fill`; key: its
+  name, never a character). Pacing per device: one frame in flight (the next after its ack or 2 s), ≤ 4 fps
+  (owner setting 2–5), the newest frame wins; dropped, never queued, when the phone's queue is full.
+- **Masking**: before encoding, the Bridge paints over password inputs that have a value, fields it filled from
+  saved logins, and text matching the run's secrets (the same scan as `browser_screenshot`); such frames are
+  captured as PNG between two scans and dropped if the page scrolled between them.
+- Both events: **no sequence, not stored, not replayed, not audited**; frames live in memory only (the last one
+  per context, for the next open).

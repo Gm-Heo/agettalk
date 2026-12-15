@@ -9,13 +9,17 @@
 //! * [`cdp_engine`]: the real one over `bridge_browser` (launch, CDP, request policy).
 //! * [`manager`]: lifetime, per-lane contexts, idle and emergency shutdown, result framing.
 //! * [`cred`]: the credential fill's backend contract (step 5).
+//! * [`live`]: the phone's live view of a context (step 6): `browser.state`, `browser.frame`.
 
 pub mod cdp_engine;
 pub mod cred;
 pub mod engine;
+pub mod live;
 pub mod manager;
 
 pub use manager::{BrowserManager, Driver, Limits};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod live_tests;

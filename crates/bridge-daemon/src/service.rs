@@ -617,7 +617,10 @@ fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -
     // An attachment's parts (design `attachments.md` §3.2: up to 1200 a minute) are not
     // remembered for duplicates: their offset makes a repeat harmless (acknowledged, never
     // written twice), and they would fill the window every other command needs.
-    let part = matches!(&cmd.command, ClientCommand::Group(f) if f.kind == "attach.part");
+    // The live view's acks (a few a second, `browser.view.ack`) likewise: a repeat only acks a
+    // frame again.
+    let part = matches!(&cmd.command, ClientCommand::Group(f)
+        if f.kind == "attach.part" || f.kind == "browser.view.ack");
     let seen = if part {
         DedupeOutcome::Fresh
     } else {

@@ -781,6 +781,21 @@ impl Outbox {
         self.flush_ai_gaps();
     }
 
+    /// A volatile event without a sequence (the agent browser's live view, design step 6):
+    /// never waits, never recorded as a gap, not logged when dropped (a frame a second). Each
+    /// WebSocket of the device that owes nothing gets it if its queue has room. `true`: at least
+    /// one took it.
+    pub(crate) fn try_send_volatile(&self, device: &str, ev: &ServerEvent) -> bool {
+        debug_assert!(ev.sequence.is_none());
+        let mut any = false;
+        for (id, s) in self.senders(device) {
+            if self.flush_ai_gap(id, &s) && s.try_send(ev.clone()).is_ok() {
+                any = true;
+            }
+        }
+        any
+    }
+
     /// `room`'s input is unlocked again: a `history.unavailable` still owed for it is stale.
     fn ai_unavailable_clear(&self, room: &str) {
         let mut g = self.lock();

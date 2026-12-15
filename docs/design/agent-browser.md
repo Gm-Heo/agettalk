@@ -210,3 +210,41 @@ browser.credential on`).
   `bridge-rooms` (vectors, closed format, gate), `bridge-daemon` fake-engine fill tests, `bridge-admin` protocol,
   `admin-view` form and dialog, and the ignored live tests `credential_fill_on_the_real_edge` /
   `credential_fill_refuses_a_wrong_origin_on_the_real_edge` in `tests/browser_live.rs`.
+
+## 8. Step 6: live view (daemon)
+
+Built behind the `browser_live_view` build gate (off; needs `mcp_browser`). Wire format: PROTOCOL §13.10.
+
+- **Hub** (`bridge-daemon/src/browser/live.rs`, `LiveHub`): per lane session context, the agent, its driver
+  (`agent` while a tool call runs, 2 s linger), the current tab's state and the last frame (memory only). Views
+  are per device (one each) and name (room, agent); the newest context of that agent in the room is shown. The
+  screencast of a context runs exactly while a view of it is open and the feature is in effect. Pacing per device:
+  one frame in flight (next after the ack or 2 s), ≤ 4 fps (2–5), the newest wins, a frame the outbox refuses is
+  tried again later (never queued); a view with a frame unacked for 30 s is closed. Rights (`room.read`, the
+  room's `view`) and the switch are read again for every state and frame sent.
+- **Rooms side** (`orch_wire/browser_view.rs`): the port (ACL, switch, emergency lock, volatile outbox send with no
+  sequence), the commands `browser.view.open|close|ack`, the capabilities `browser.view.v1` and
+  `browser.credential.v1`, and `activity.watch{browser:true}` (an old phone never asks, so never gets either
+  event).
+- **Engine** (`cdp_engine.rs`, `ViewCore`): `Page.startScreencast` JPEG q50 ≤ 800 wide, acked at once,
+  single latest-wins slot, one worker. Each frame: a scan in the isolated world `agettalk-view` (password inputs
+  with a value, the boxes of filled fields, text nodes whose text the redactor changes); nothing to mask and no
+  secrets in the run → the browser's JPEG as it is (≤ 180 KiB, else the quality and then the width step down);
+  otherwise `Page.captureScreenshot` PNG between two scans, dropped if the scroll changed, both scans' boxes
+  painted, scaled and encoded by `bridge_browser::mask::masked_jpeg` (own baseline JPEG encoder
+  `bridge_browser::jpeg`, no new dependency) with quality 50/35/20 then width × 3/4 down to 320 to stay under
+  180 KiB. Navigation and loading events feed `browser.state` (origin only, title cleaned and redacted). The
+  action overlay: click point, typed text (`••••` when the text was redacted, the target is a password field or a
+  filled field, or that could not be checked), named keys only, `fill` without text.
+- **Hooks for later**: `Driver::Human` and the `human` state exist; nothing sets them.
+- **Residual risks**: text inside iframes, shadow DOM, canvas or images is not scanned (a password field's dots
+  are covered because the field is); a secret split across text nodes or transformed by script is not matched;
+  the page can change between the two scans and the capture (scroll is checked, other layout changes are not);
+  frames are not encrypted beyond the WebSocket's TLS; the screencast follows the current tab only.
+- **Tests**: `browser::live_tests` (state only to viewers that asked, one frame in flight and retry after a full
+  queue, size and JPEG checks, rights and switch read per frame, one view per device, screencast stop with the
+  last view and after 30 s without ack, overlay scaling and cleaning), `ai_tests::group::browser_view` (the real
+  `Live`: capability, old phone gets nothing, `perm.denied`/`proto.invalid`/`agent.not_invited`, unsequenced
+  events, ack without answer, loss of `view` ends the view, close stops the screencast), `bridge-browser` mask
+  and jpeg tests (a fully masked frame equals the fill colour, shrink to fit or drop, decoder-checked sample).
+  Not tested: the CDP screencast against a real Edge (no live test yet).

@@ -163,6 +163,30 @@ pub struct BrowserCredentialRevoke {
     pub approval_id: String,
 }
 
+/// The live view of an agent's browser (design `agent-browser.md` step 6, PROTOCOL §13.10,
+/// capability `browser.view.v1`). Decoded like [`TASK_COMMAND_TYPES`] (group path), with their
+/// own budget. The phone names the agent, never a lane.
+pub const BROWSER_VIEW_COMMAND_TYPES: [&str; 3] =
+    ["browser.view.open", "browser.view.close", "browser.view.ack"];
+
+/// `browser.view.open|close {roomId, agentId}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BrowserViewRef {
+    pub room_id: String,
+    pub agent_id: String,
+}
+
+/// `browser.view.ack {roomId, agentId, frameId}`: the phone showed that frame (the next one may
+/// come). Not answered and not remembered for duplicates.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BrowserViewAck {
+    pub room_id: String,
+    pub agent_id: String,
+    pub frame_id: u64,
+}
+
 /// `confirm.answer {roomId, cardId, answer}`: the owner picked `answer` (one of the card's
 /// options). The Bridge answers with an `agent.confirm` approve-v1 challenge for that answer;
 /// the card is answered only once that challenge is signed.

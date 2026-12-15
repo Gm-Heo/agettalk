@@ -24,6 +24,15 @@
 //! length only (nothing of it is read back). Screenshots then mask the filled fields and every
 //! password field (PNG, `bridge_browser::mask`).
 //!
+//! **Live view** (step 6, [`Page::attach_view`], `ViewCore`): `Page.startScreencast` (JPEG
+//! q50, ≤ 800 wide, acked at once, the newest frame wins) runs only while a phone views the
+//! context's current tab. Every frame is scanned in the isolated world `agettalk-view`
+//! (password inputs with a value, the filled fields, text matching the run's secrets); a frame
+//! with nothing to mask goes as the browser encoded it, one with something is captured as PNG
+//! between two scans (dropped if the page scrolled), painted and encoded in the Bridge
+//! (`bridge_browser::mask::masked_jpeg`). The overlay of a typed text is `••••` for a password
+//! or filled field.
+//!
 //! Also per context: downloads denied (`Browser.setDownloadBehavior`), clipboard permissions
 //! denied (`Browser.setPermission`), no permission ever granted, JavaScript dialogs dismissed,
 //! the user agent without the headless markers, a 1280x720 viewport.
@@ -43,9 +52,12 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 use zeroize::Zeroizing;
 
+use base64::Engine as _;
+use bridge_browser::redact::Redactor;
+
 use super::engine::{
     BoxFut, Browser, ContextRules, Engine, EngineError, FillCheck, FillRefusal, FillTarget,
-    OpResult, Page, TabInfo,
+    OpResult, Page, PageState, PageView, TabInfo, ViewAction, ViewFrame, ViewSink,
 };
 use crate::mcp::browser_tools::{
     BrowserCall, ClickTarget, CredField, HistoryAction, KeyChord, MAX_TABS, SnapshotMode,
@@ -139,6 +151,7 @@ impl Engine for CdpEngine {
                 contexts: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
                 attached: Notify::new(),
+                views: Mutex::new(HashMap::new()),
             });
             tokio::spawn(event_loop(events, hooks.clone()));
             let setup = async {
@@ -188,9 +201,17 @@ struct Hooks {
     sessions: Mutex<HashMap<String, SessionInfo>>,
     /// A session became ready.
     attached: Notify,
+    /// Browser context → its page's live view (step 6).
+    views: Mutex<HashMap<String, std::sync::Weak<ViewCore>>>,
 }
 
 impl Hooks {
+    /// The live view of the context `sid` belongs to.
+    fn view_of(&self, sid: &str) -> Option<Arc<ViewCore>> {
+        let ctx = lock(&self.sessions).get(sid).map(|i| i.context.clone())?;
+        lock(&self.views).get(&ctx).and_then(std::sync::Weak::upgrade)
+    }
+
     /// The ready page session of `target`.
     fn page_session(&self, target: &str) -> Option<String> {
         lock(&self.sessions)
@@ -231,6 +252,36 @@ async fn event_loop(mut events: Events, hooks: Arc<Hooks>) {
             "Target.detachedFromTarget" => {
                 if let Some(s) = ev.params.get("sessionId").and_then(Value::as_str) {
                     lock(&hooks.sessions).remove(s);
+                }
+            }
+            // The live view (step 6): acknowledged at once (the browser sends the next only
+            // after an ack), kept as the newest in a single slot.
+            "Page.screencastFrame" => {
+                let Some(sid) = ev.session_id.clone() else {
+                    continue;
+                };
+                let n = ev.params.get("sessionId").and_then(Value::as_u64);
+                if let Some(n) = n {
+                    let conn = hooks.conn.clone();
+                    let s = sid.clone();
+                    tokio::spawn(async move {
+                        let _ = conn
+                            .call("Page.screencastFrameAck", json!({ "sessionId": n }), Some(&s))
+                            .await;
+                    });
+                }
+                if let Some(v) = hooks.view_of(&sid) {
+                    v.offer(sid, ev.params);
+                }
+            }
+            "Page.frameStartedLoading"
+            | "Page.frameStoppedLoading"
+            | "Page.frameNavigated"
+            | "Page.navigatedWithinDocument" => {
+                if let Some(sid) = ev.session_id.as_deref()
+                    && let Some(v) = hooks.view_of(sid)
+                {
+                    v.on_page_event(sid, &ev.method, &ev.params);
                 }
             }
             "Page.javascriptDialogOpening" => {
@@ -434,6 +485,7 @@ impl Drop for ContextGuard {
             return;
         };
         lock(&self.hooks.contexts).remove(&ctx);
+        lock(&self.hooks.views).remove(&ctx);
         lock(&self.hooks.sessions).retain(|_, i| i.context != ctx);
         let conn = self.hooks.conn.clone();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -477,6 +529,7 @@ impl Browser for CdpBrowser {
                 tabs: Vec::new(),
                 current: 0,
                 filled: Vec::new(),
+                view: None,
                 _proxy: proxy,
             };
             let set_up = async {
@@ -633,6 +686,8 @@ struct CdpPage {
     current: usize,
     /// Fields the Bridge typed a login into (`backendNodeId`s): masked in screenshots.
     filled: Vec<u64>,
+    /// The live view (step 6), once attached.
+    view: Option<Arc<ViewCore>>,
     /// This context's egress proxy (its connections, its lock).
     _proxy: EgressProxy,
 }
@@ -1006,6 +1061,9 @@ impl CdpPage {
             .await
             .map_err(|_| FillRefusal::Engine)?;
         self.filled.push(node);
+        if let Some(v) = &self.view {
+            v.add_filled(node);
+        }
         let units = value.encode_utf16().count();
         let v = self
             .call_on(&obj, "function() { return this.value.length; }", json!([]))
@@ -1154,6 +1212,7 @@ impl CdpPage {
     async fn run_call(&mut self, call: BrowserCall) -> Result<OpResult, EngineError> {
         match call {
             BrowserCall::Navigate { url } => {
+                self.note(ViewAction::Navigate);
                 let v = self.call("Page.navigate", json!({ "url": url })).await?;
                 if let Some(e) = v.get("errorText").and_then(Value::as_str) {
                     return Err(if e.contains("BLOCKED_BY_CLIENT") {
@@ -1197,6 +1256,7 @@ impl CdpPage {
                     ClickTarget::Point { x, y } => (x, y),
                 };
                 self.session()?.click(x, y).await.map_err(|e| cdp_err(&e))?;
+                self.note(ViewAction::Click { x, y });
                 Ok(OpResult::Done)
             }
             BrowserCall::Focus(n) => self.focus(n).await.map(|()| OpResult::Done),
@@ -1204,17 +1264,28 @@ impl CdpPage {
                 if let Some(n) = node {
                     self.focus(n).await?;
                 }
+                let shown = self.typed_overlay(&text).await;
                 self.call("Input.insertText", json!({ "text": text }))
                     .await?;
+                if let Some(t) = shown {
+                    self.note(ViewAction::Type { text: t });
+                }
                 Ok(OpResult::Done)
             }
-            BrowserCall::PressKey(k) => self.press(&k).await.map(|()| OpResult::Done),
+            BrowserCall::PressKey(k) => {
+                self.press(&k).await?;
+                // A named key only: a character key could be part of a password.
+                let name = (k.key.chars().count() > 1).then(|| k.key.clone());
+                self.note(ViewAction::Key { name });
+                Ok(OpResult::Done)
+            }
             BrowserCall::Scroll { dx, dy } => {
                 self.call(
                     "Input.dispatchMouseEvent",
                     json!({ "type": "mouseWheel", "x": VIEWPORT.0 / 2, "y": VIEWPORT.1 / 2, "deltaX": dx, "deltaY": dy }),
                 )
                 .await?;
+                self.note(ViewAction::Scroll);
                 Ok(OpResult::Done)
             }
             BrowserCall::Select { node, value } => {
@@ -1307,9 +1378,76 @@ impl CdpPage {
     }
 }
 
+impl CdpPage {
+    /// The current tab for the live view (after every operation: a tab may have been opened,
+    /// switched or closed).
+    fn publish_view(&self) {
+        let Some(v) = &self.view else {
+            return;
+        };
+        let target = self.tabs.get(self.current).cloned();
+        let sid = target.as_ref().and_then(|t| self.hooks.page_session(t));
+        v.set_current(target, sid, self.tabs.len() as u32);
+    }
+
+    /// An action for the live view's overlay (only while it is watched).
+    fn note(&self, a: ViewAction) {
+        if let Some(v) = &self.view
+            && v.watched()
+        {
+            v.sink.action(a);
+        }
+    }
+
+    /// What the overlay shows of `browser_type`'s text (`None`: nobody watches): `••••` when
+    /// the focused field is a password field or one the Bridge filled, or the text holds a
+    /// filled value; the text otherwise. Anything not checkable counts as secret.
+    async fn typed_overlay(&self, text: &str) -> Option<String> {
+        let v = self.view.as_ref().filter(|v| v.watched())?;
+        const DOTS: &str = "••••";
+        if lock(&v.secrets).redact(text) != text {
+            return Some(DOTS.to_owned());
+        }
+        let secret = async {
+            let (frame_id, _) = self.main_frame().await.ok()?;
+            let world = self.world(&frame_id).await.ok()?;
+            let (obj, node) = self.focused(world).await.ok()?;
+            if self.filled.contains(&node) {
+                return Some(true);
+            }
+            let t = self
+                .call_on(
+                    &obj,
+                    "function() { return this instanceof HTMLInputElement ? (this.type || '').toLowerCase() : ''; }",
+                    json!([]),
+                )
+                .await
+                .ok()?;
+            Some(t.as_str() == Some("password"))
+        }
+        .await;
+        Some(match secret {
+            Some(false) => text.to_owned(),
+            _ => DOTS.to_owned(),
+        })
+    }
+}
+
+impl Drop for CdpPage {
+    fn drop(&mut self) {
+        if let Some(v) = &self.view {
+            v.close();
+        }
+    }
+}
+
 impl Page for CdpPage {
     fn run(&mut self, call: BrowserCall) -> BoxFut<'_, Result<OpResult, EngineError>> {
-        Box::pin(self.run_call(call))
+        Box::pin(async move {
+            let r = self.run_call(call).await;
+            self.publish_view();
+            r
+        })
     }
 
     fn fill_check(&mut self, check: FillCheck) -> BoxFut<'_, Result<FillTarget, FillRefusal>> {
@@ -1324,11 +1462,587 @@ impl Page for CdpPage {
         Box::pin(self.type_fill(target, value))
     }
 
+    fn attach_view(
+        &mut self,
+        sink: Arc<dyn ViewSink>,
+        secrets: Arc<Mutex<Redactor>>,
+    ) -> Option<Arc<dyn PageView>> {
+        let core = Arc::new_cyclic(|me| ViewCore {
+            conn: self.hooks.conn.clone(),
+            sink,
+            secrets,
+            st: Mutex::new(ViewSt::default()),
+            slot: Mutex::new(None),
+            wake: Notify::new(),
+            op: tokio::sync::Mutex::new(()),
+            me: me.clone(),
+        });
+        for &n in &self.filled {
+            core.add_filled(n);
+        }
+        lock(&self.hooks.views).insert(self.context.clone(), Arc::downgrade(&core));
+        self.view = Some(core.clone());
+        self.publish_view();
+        Some(core)
+    }
+
     fn close(self: Box<Self>) -> BoxFut<'static, ()> {
         Box::pin(async move {
+            let gone = lock(&self.hooks.views).remove(&self.context);
+            if let Some(v) = gone.and_then(|v| v.upgrade()) {
+                v.close();
+            }
             let _ = self.hooks.conn.dispose_browser_context(&self.context).await;
             lock(&self.hooks.contexts).remove(&self.context);
             lock(&self.hooks.sessions).retain(|_, i| i.context != self.context);
         })
+    }
+}
+
+// ---------------------------------------------------------------------- the live view (step 6)
+
+/// The screencast's start settings; lowered while frames come out too large.
+const VIEW_QUALITY: [u8; 3] = [50, 35, 20];
+const VIEW_WIDTH: [u32; 3] = [800, 640, 480];
+/// Of every this many compositor frames one is sent (the newest is kept anyway).
+const VIEW_NTH_FRAME: u32 = 3;
+/// One live-view CDP call at most.
+const VIEW_CALL: Duration = Duration::from_secs(5);
+/// The live view's isolated world (the page's script never runs there).
+const VIEW_WORLD: &str = "agettalk-view";
+/// Text read for the value scan at most (per frame).
+const VIEW_SCAN_BYTES: usize = 512 * 1024;
+
+/// In the isolated world: the view's scroll position, every visible password input **with a
+/// value**, and (when `scan`) the visible text nodes and field values with their boxes (CSS
+/// pixels of the view), for the value scan of the filled secrets.
+fn view_scan_js(scan: bool) -> String {
+    format!(
+        "((scan) => {{ const out = {{sx: scrollX, sy: scrollY, pw: [], tx: []}}; let budget = {VIEW_SCAN_BYTES}; \
+         const vis = (r) => r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth; \
+         const box = (r) => [r.left, r.top, r.width, r.height]; \
+         const text = (s, r) => {{ if (budget <= 0 || out.tx.length >= 4000) return; s = String(s).slice(0, 4096); budget -= s.length; out.tx.push([s].concat(box(r))); }}; \
+         const walk = (root) => {{ \
+           for (const el of root.querySelectorAll('input, textarea')) {{ const r = el.getBoundingClientRect(); if (!vis(r)) continue; \
+             const t = el.tagName === 'INPUT' ? (el.type || '').toLowerCase() : 'textarea'; \
+             if (t === 'password') {{ if (el.value && out.pw.length < 64) out.pw.push(box(r)); }} \
+             else if (scan && el.value) text(el.value, r); }} \
+           for (const h of root.querySelectorAll('*')) if (h.shadowRoot) walk(h.shadowRoot); }}; \
+         walk(document); \
+         if (scan) {{ const w = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT); let n; \
+           while ((n = w.nextNode())) {{ const s = n.nodeValue; if (!s || s.trim().length < 2) continue; \
+             const rg = document.createRange(); rg.selectNodeContents(n); const r = rg.getBoundingClientRect(); if (vis(r)) text(s, r); \
+             if (budget <= 0) break; }} }} \
+         return out; }})({scan})"
+    )
+}
+
+fn rect_of(v: &Value, skip: usize) -> Option<MaskRect> {
+    let a = v.as_array()?;
+    let n: Vec<f64> = a.iter().skip(skip).filter_map(Value::as_f64).collect();
+    (n.len() == 4).then(|| MaskRect {
+        x: n[0],
+        y: n[1],
+        w: n[2],
+        h: n[3],
+    })
+}
+
+/// What the view's scan found.
+struct ViewScan {
+    rects: Vec<MaskRect>,
+    scroll: (i64, i64),
+}
+
+#[derive(Default)]
+struct ViewSt {
+    want: bool,
+    closed: bool,
+    worker: bool,
+    target: Option<String>,
+    session: Option<String>,
+    /// The session the screencast runs on.
+    running: Option<String>,
+    /// Indexes into [`VIEW_QUALITY`], then [`VIEW_WIDTH`].
+    step: usize,
+    filled: Vec<u64>,
+    world: Option<(String, i64)>,
+    page: PageState,
+}
+
+impl ViewSt {
+    fn settings(&self) -> (u8, u32) {
+        let q = VIEW_QUALITY[self.step.min(VIEW_QUALITY.len() - 1)];
+        let w = VIEW_WIDTH[self.step.saturating_sub(VIEW_QUALITY.len() - 1).min(VIEW_WIDTH.len() - 1)];
+        (q, w)
+    }
+}
+
+/// One page's live view: the screencast of its current tab, the masking of each frame, the
+/// tab's state. See `super::live` for what the phone gets.
+struct ViewCore {
+    conn: Connection,
+    sink: Arc<dyn ViewSink>,
+    secrets: Arc<Mutex<Redactor>>,
+    st: Mutex<ViewSt>,
+    /// The newest frame not processed yet: (session, `Page.screencastFrame` params).
+    slot: Mutex<Option<(String, Value)>>,
+    wake: Notify,
+    /// Starts and stops one at a time.
+    op: tokio::sync::Mutex<()>,
+    me: std::sync::Weak<ViewCore>,
+}
+
+impl PageView for ViewCore {
+    fn set_streaming(&self, on: bool) {
+        let spawn_worker = {
+            let mut s = lock(&self.st);
+            if s.closed {
+                return;
+            }
+            if on && !s.want {
+                s.step = 0;
+            }
+            s.want = on;
+            let w = on && !s.worker;
+            if w {
+                s.worker = true;
+            }
+            w
+        };
+        if !on {
+            lock(&self.slot).take();
+        }
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        if spawn_worker {
+            let m = me.clone();
+            tokio::spawn(async move { m.worker().await });
+        }
+        tokio::spawn(async move { me.reconcile().await });
+        self.wake.notify_waiters();
+    }
+}
+
+impl ViewCore {
+    fn watched(&self) -> bool {
+        let s = lock(&self.st);
+        s.want && !s.closed
+    }
+
+    fn close(&self) {
+        {
+            let mut s = lock(&self.st);
+            s.closed = true;
+            s.want = false;
+        }
+        lock(&self.slot).take();
+        self.wake.notify_waiters();
+    }
+
+    fn add_filled(&self, node: u64) {
+        let mut s = lock(&self.st);
+        if !s.filled.contains(&node) {
+            s.filled.push(node);
+        }
+    }
+
+    /// The page's current tab (`session` its page session) and its tab count.
+    fn set_current(&self, target: Option<String>, session: Option<String>, tabs: u32) {
+        let (moved, changed) = {
+            let mut s = lock(&self.st);
+            let moved = s.session != session;
+            let changed = moved || s.page.tabs != tabs;
+            if moved {
+                s.target = target;
+                s.session = session;
+                s.world = None;
+                s.page = PageState::default();
+            }
+            s.page.tabs = tabs;
+            (moved, changed)
+        };
+        if moved {
+            lock(&self.slot).take();
+            if let Some(me) = self.me.upgrade() {
+                let m = me.clone();
+                tokio::spawn(async move { m.reconcile().await });
+                tokio::spawn(async move { me.refresh_info().await });
+            }
+        }
+        if changed {
+            self.emit_state();
+        }
+    }
+
+    fn emit_state(&self) {
+        let mut p = lock(&self.st).page.clone();
+        p.title = lock(&self.secrets).redact(&p.title);
+        self.sink.page_state(p);
+    }
+
+    /// A page event of session `sid` (only the current tab's main frame counts).
+    fn on_page_event(&self, sid: &str, method: &str, p: &Value) {
+        let refresh = {
+            let mut s = lock(&self.st);
+            if s.session.as_deref() != Some(sid) {
+                return;
+            }
+            let main = |id: Option<&str>| id.is_some() && id == s.target.as_deref();
+            match method {
+                "Page.frameStartedLoading" if main(p.get("frameId").and_then(Value::as_str)) => {
+                    s.page.loading = true;
+                    false
+                }
+                "Page.frameStoppedLoading" if main(p.get("frameId").and_then(Value::as_str)) => {
+                    s.page.loading = false;
+                    true
+                }
+                "Page.frameNavigated" if p.pointer("/frame/parentId").is_none() => {
+                    if let Some(u) = p.pointer("/frame/url").and_then(Value::as_str) {
+                        s.page.url = u.to_owned();
+                    }
+                    s.world = None;
+                    true
+                }
+                "Page.navigatedWithinDocument"
+                    if main(p.get("frameId").and_then(Value::as_str)) =>
+                {
+                    if let Some(u) = p.get("url").and_then(Value::as_str) {
+                        s.page.url = u.to_owned();
+                    }
+                    true
+                }
+                _ => return,
+            }
+        };
+        self.emit_state();
+        if refresh && let Some(me) = self.me.upgrade() {
+            tokio::spawn(async move { me.refresh_info().await });
+        }
+    }
+
+    /// The current tab's URL and title from the browser (no page script involved).
+    async fn refresh_info(&self) {
+        let target = lock(&self.st).target.clone();
+        let Some(t) = target else {
+            return;
+        };
+        let Ok(v) = self
+            .conn
+            .call_with_timeout("Target.getTargetInfo", json!({ "targetId": t }), None, VIEW_CALL)
+            .await
+        else {
+            return;
+        };
+        {
+            let mut s = lock(&self.st);
+            if s.target.as_deref() != Some(t.as_str()) {
+                return;
+            }
+            let g = |k: &str| {
+                v.pointer(&format!("/targetInfo/{k}"))
+                    .and_then(Value::as_str)
+                    .map(|x| truncate(x.to_owned(), 2048).0)
+            };
+            if let Some(u) = g("url") {
+                s.page.url = u;
+            }
+            if let Some(t) = g("title") {
+                s.page.title = t;
+            }
+        }
+        self.emit_state();
+    }
+
+    /// The screencast runs on the current tab exactly while it is wanted.
+    async fn reconcile(&self) {
+        let _one = self.op.lock().await;
+        let (desired, running, (q, w)) = {
+            let s = lock(&self.st);
+            let d = if s.want && !s.closed {
+                s.session.clone()
+            } else {
+                None
+            };
+            (d, s.running.clone(), s.settings())
+        };
+        if desired == running {
+            return;
+        }
+        if let Some(r) = running {
+            let _ = self
+                .conn
+                .call_with_timeout("Page.stopScreencast", json!({}), Some(&r), VIEW_CALL)
+                .await;
+            lock(&self.st).running = None;
+        }
+        if let Some(d) = desired {
+            let started = self
+                .conn
+                .call_with_timeout(
+                    "Page.startScreencast",
+                    json!({
+                        "format": "jpeg",
+                        "quality": q,
+                        "maxWidth": w,
+                        "maxHeight": w * VIEWPORT.1 / VIEWPORT.0,
+                        "everyNthFrame": VIEW_NTH_FRAME,
+                    }),
+                    Some(&d),
+                    VIEW_CALL,
+                )
+                .await;
+            if started.is_ok() {
+                lock(&self.st).running = Some(d);
+            } else {
+                tracing::debug!("the live view's screencast did not start");
+            }
+        }
+    }
+
+    /// Frames came out too large: lower the quality, then the size, and start again.
+    async fn step_down(&self) {
+        {
+            let mut s = lock(&self.st);
+            if s.step + 1 >= VIEW_QUALITY.len() + VIEW_WIDTH.len() - 1 {
+                return;
+            }
+            s.step += 1;
+        }
+        {
+            let _one = self.op.lock().await;
+            let running = lock(&self.st).running.take();
+            if let Some(r) = running {
+                let _ = self
+                    .conn
+                    .call_with_timeout("Page.stopScreencast", json!({}), Some(&r), VIEW_CALL)
+                    .await;
+            }
+        }
+        self.reconcile().await;
+    }
+
+    /// The newest frame replaces any waiting one.
+    fn offer(&self, sid: String, params: Value) {
+        if lock(&self.st).running.as_deref() != Some(sid.as_str()) {
+            return;
+        }
+        *lock(&self.slot) = Some((sid, params));
+        self.wake.notify_waiters();
+    }
+
+    async fn worker(self: Arc<Self>) {
+        loop {
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut s = lock(&self.st);
+                if s.closed || !s.want {
+                    s.worker = false;
+                    return;
+                }
+            }
+            let item = lock(&self.slot).take();
+            match item {
+                Some((sid, p)) => self.process(&sid, &p).await,
+                None => notified.await,
+            }
+        }
+    }
+
+    async fn call(&self, sid: &str, method: &str, params: Value) -> Result<Value, ()> {
+        self.conn
+            .call_with_timeout(method, params, Some(sid), VIEW_CALL)
+            .await
+            .map_err(drop)
+    }
+
+    /// The isolated world of `sid`'s main frame (made once per document).
+    async fn view_world(&self, sid: &str) -> Result<i64, ()> {
+        if let Some((s, w)) = lock(&self.st).world.clone()
+            && s == sid
+        {
+            return Ok(w);
+        }
+        let tree = self.call(sid, "Page.getFrameTree", json!({})).await?;
+        let frame = tree
+            .pointer("/frameTree/frame/id")
+            .and_then(Value::as_str)
+            .ok_or(())?
+            .to_owned();
+        let v = self
+            .call(
+                sid,
+                "Page.createIsolatedWorld",
+                json!({ "frameId": frame, "worldName": VIEW_WORLD, "grantUniveralAccess": false }),
+            )
+            .await?;
+        let w = v.get("executionContextId").and_then(Value::as_i64).ok_or(())?;
+        lock(&self.st).world = Some((sid.to_owned(), w));
+        Ok(w)
+    }
+
+    /// The boxes to paint over in a frame of `sid` now: password inputs with a value, the
+    /// filled fields, and (`scan`) text holding a filled value. `Err`: not known (the frame is
+    /// dropped).
+    async fn scan(&self, sid: &str, scan: bool) -> Result<ViewScan, ()> {
+        let expr = view_scan_js(scan);
+        let mut v = Err(());
+        for _ in 0..2 {
+            let w = self.view_world(sid).await?;
+            let r = self
+                .call(
+                    sid,
+                    "Runtime.evaluate",
+                    json!({ "expression": expr, "contextId": w, "returnByValue": true }),
+                )
+                .await;
+            match r {
+                Ok(r) if r.get("exceptionDetails").is_none() => {
+                    v = Ok(r);
+                    break;
+                }
+                // The document changed under the world: a new one.
+                _ => lock(&self.st).world = None,
+            }
+        }
+        let v = v?;
+        let out = v.pointer("/result/value").ok_or(())?;
+        let num = |k: &str| out.get(k).and_then(Value::as_f64).unwrap_or(0.0).round() as i64;
+        let scroll = (num("sx"), num("sy"));
+        let mut rects: Vec<MaskRect> = out
+            .get("pw")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| rect_of(r, 0))
+            .collect();
+        if scan {
+            let secrets = lock(&self.secrets);
+            for t in out.get("tx").and_then(Value::as_array).into_iter().flatten() {
+                let Some(s) = t.get(0).and_then(Value::as_str) else {
+                    continue;
+                };
+                if secrets.redact(s) != s
+                    && let Some(r) = rect_of(t, 1)
+                {
+                    rects.push(r);
+                }
+            }
+        }
+        let filled = lock(&self.st).filled.clone();
+        for n in filled {
+            let Ok(b) = self
+                .call(sid, "DOM.getBoxModel", json!({ "backendNodeId": n }))
+                .await
+            else {
+                continue;
+            };
+            let q: Vec<f64> = b
+                .pointer("/model/border")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_f64).collect())
+                .unwrap_or_default();
+            if q.len() == 8 {
+                let xs = [q[0], q[2], q[4], q[6]];
+                let ys = [q[1], q[3], q[5], q[7]];
+                let x0 = xs.iter().copied().fold(f64::MAX, f64::min);
+                let x1 = xs.iter().copied().fold(f64::MIN, f64::max);
+                let y0 = ys.iter().copied().fold(f64::MAX, f64::min);
+                let y1 = ys.iter().copied().fold(f64::MIN, f64::max);
+                rects.push(MaskRect {
+                    x: x0,
+                    y: y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                });
+            }
+        }
+        Ok(ViewScan { rects, scroll })
+    }
+
+    /// One screencast frame: sent as it is when nothing needs a mask; otherwise the view is
+    /// captured as PNG between two scans, painted over (both scans' boxes), scaled and encoded
+    /// as JPEG in the Bridge. A frame that cannot be checked or masked is dropped.
+    async fn process(&self, sid: &str, p: &Value) {
+        if lock(&self.st).running.as_deref() != Some(sid) {
+            return;
+        }
+        let secrets = !lock(&self.secrets).is_empty() || !lock(&self.st).filled.is_empty();
+        let Ok(first) = self.scan(sid, secrets).await else {
+            return;
+        };
+        if !secrets && first.rects.is_empty() {
+            let Some(jpeg) = p
+                .get("data")
+                .and_then(Value::as_str)
+                .and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok())
+            else {
+                return;
+            };
+            if jpeg.len() > super::live::MAX_JPEG_BYTES {
+                self.step_down().await;
+                return;
+            }
+            let Some((w, h)) = bridge_browser::jpeg::dimensions(&jpeg) else {
+                return;
+            };
+            let css = |k: &str, d: u32| {
+                p.pointer(&format!("/metadata/{k}"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 1.0)
+                    .map_or(d, |v| v.round() as u32)
+            };
+            self.sink.frame(ViewFrame {
+                jpeg,
+                w,
+                h,
+                masked: false,
+                css_w: css("deviceWidth", VIEWPORT.0),
+                css_h: css("deviceHeight", VIEWPORT.1),
+            });
+            return;
+        }
+        let Ok(shot) = self
+            .call(sid, "Page.captureScreenshot", json!({ "format": "png" }))
+            .await
+        else {
+            return;
+        };
+        let Some(png) = shot
+            .get("data")
+            .and_then(Value::as_str)
+            .and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok())
+        else {
+            return;
+        };
+        let Ok(second) = self.scan(sid, secrets).await else {
+            return;
+        };
+        if first.scroll != second.scroll {
+            // It moved while captured: the boxes may not cover it.
+            return;
+        }
+        let mut rects = first.rects;
+        rects.extend(second.rects);
+        let (q, w) = lock(&self.st).settings();
+        let masked = !rects.is_empty();
+        let out = tokio::task::spawn_blocking(move || {
+            bridge_browser::mask::masked_jpeg(&png, &rects, w, q, super::live::MAX_JPEG_BYTES)
+        })
+        .await;
+        if let Ok(Ok(Some((jpeg, fw, fh)))) = out {
+            self.sink.frame(ViewFrame {
+                jpeg,
+                w: fw,
+                h: fh,
+                masked,
+                css_w: VIEWPORT.0,
+                css_h: VIEWPORT.1,
+            });
+        }
     }
 }

@@ -231,6 +231,7 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
             || crate::messages::TASK_COMMAND_TYPES.contains(&k)
             || crate::messages::CONFIRM_COMMAND_TYPES.contains(&k)
             || crate::messages::BROWSER_CREDENTIAL_COMMAND_TYPES.contains(&k)
+            || crate::messages::BROWSER_VIEW_COMMAND_TYPES.contains(&k)
             || crate::attach::ATTACH_COMMAND_TYPES.contains(&k)
             || crate::schedule_frames::SCHEDULE_COMMAND_TYPES.contains(&k) =>
         {
@@ -738,6 +739,31 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+        // The live view's commands (PROTOCOL §13.10) take the same path; closed payloads.
+        for k in crate::messages::BROWSER_VIEW_COMMAND_TYPES {
+            let f = frame(base(k, json!({"roomId": "grp-1", "agentId": "p-1"})));
+            match parse_client_frame(&f).unwrap().command {
+                ClientCommand::Group(g) => assert_eq!(g.kind, k),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(
+            serde_json::from_value::<crate::messages::BrowserViewRef>(
+                json!({"roomId": "grp-1", "agentId": "p-1", "laneId": "lane-1"})
+            )
+            .is_err()
+        );
+        let a: crate::messages::BrowserViewAck = serde_json::from_value(
+            json!({"roomId": "grp-1", "agentId": "p-1", "frameId": 7}),
+        )
+        .unwrap();
+        assert_eq!(a.frame_id, 7);
+        assert!(
+            serde_json::from_value::<crate::messages::BrowserViewAck>(
+                json!({"roomId": "grp-1", "agentId": "p-1"})
+            )
+            .is_err()
+        );
         assert!(
             serde_json::from_value::<crate::messages::BrowserCredentialApprove>(json!({
                 "roomId": "grp-1", "requestId": "bcr-1", "scope": "7d", "password": "x"

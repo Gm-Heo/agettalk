@@ -1,0 +1,231 @@
+//! The agent browser's live view over the real `Live` (PROTOCOL §13.10, design
+//! `agent-browser.md` step 6): `browser.state` only to a viewer that asked, frames only to the
+//! device that opened the view, never stored (no sequence), the room's ACL read for each.
+
+use std::path::PathBuf;
+
+use bridge_rooms::features::{Feature, OwnerToggles};
+
+use super::*;
+use crate::browser::engine::{BoxFut, Browser, Engine, EngineError, PageView, ViewFrame};
+use crate::browser::{BrowserManager, Limits};
+
+/// No browser is ever started here: the test drives the hub as the manager would.
+struct NoEngine;
+
+impl Engine for NoEngine {
+    fn launch(&self, _dir: PathBuf) -> BoxFut<'_, Result<Arc<dyn Browser>, EngineError>> {
+        Box::pin(std::future::ready(Err(EngineError::Unavailable(
+            "none".into(),
+        ))))
+    }
+}
+
+#[derive(Default)]
+struct Streaming(std::sync::Mutex<Vec<bool>>);
+
+impl PageView for Streaming {
+    fn set_streaming(&self, on: bool) {
+        self.0.lock().unwrap().push(on);
+    }
+}
+
+fn jpeg() -> Vec<u8> {
+    let mut v = vec![0u8; 64];
+    v[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
+    v[62..].copy_from_slice(&[0xff, 0xd9]);
+    v
+}
+
+fn is_state(e: &ServerEvent) -> bool {
+    e.kind == "browser.state"
+}
+
+fn is_frame(e: &ServerEvent) -> bool {
+    e.kind == "browser.frame"
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_live_view_reaches_only_who_asked_and_may_view() {
+    let g = group_rig().await;
+    let (_ga, mut rx) = g.r.live.register(A);
+    let gid = group(&g).await;
+    let (lane, _t) = start(&g, &mut rx, &gid, &g.a1).await;
+    let root = crate::rooms::tests::scratch_dir();
+    let m = BrowserManager::new(
+        Arc::new(NoEngine),
+        root.data().join("browser"),
+        Limits::default(),
+    );
+    let mut toggles = OwnerToggles::new();
+    toggles.set(Feature::McpServer, true);
+    assert!(
+        g.r.live
+            .enable_orchestration(crate::rooms::live::ai_rooms::OrchStartup {
+                toggles,
+                browser_for_test: Some(m.clone()),
+                ..Default::default()
+            })
+            .await
+    );
+    // Off (the build gate): not announced, refused.
+    assert!(!g.r.live.capabilities().contains(&"browser.view.v1"));
+    let r = gcmd(
+        &g.r,
+        &owner(A),
+        "browser.view.open",
+        json!({"roomId": gid, "agentId": g.a1}),
+        "c-off",
+    )
+    .await;
+    assert_eq!(code(&r), "feature.disabled");
+    g.r.live.orch_wire().unwrap().force_live_view_for_test(true);
+    assert!(g.r.live.capabilities().contains(&"browser.view.v1"));
+
+    let hub = m.live_hub().clone();
+    hub.context_opened(&lane, "ses-1", &g.a1);
+    let page = Arc::new(Streaming::default());
+    hub.page_attached(&lane, "ses-1", Some(page.clone() as Arc<dyn PageView>));
+
+    // An old phone (no `browser:true`): nothing about the browser, ever.
+    let r = gcmd(
+        &g.r,
+        &owner(A),
+        "activity.watch",
+        json!({"roomId": gid}),
+        "c-w0",
+    )
+    .await;
+    assert_eq!(r.kind, "room.state");
+    hub.driver(&lane, "ses-1", crate::browser::Driver::Agent);
+    none_of(&mut rx, |e| is_state(e) || is_frame(e)).await;
+
+    // Asked: the current state at once, unstored.
+    let r = gcmd(
+        &g.r,
+        &owner(A),
+        "activity.watch",
+        json!({"roomId": gid, "browser": true}),
+        "c-w1",
+    )
+    .await;
+    assert_eq!(r.kind, "room.state");
+    let s = next(&mut rx, is_state).await;
+    assert_eq!(s.sequence, None, "never stored");
+    assert_eq!(s.room_id.as_deref(), Some(gid.as_str()));
+    assert_eq!(s.payload["agentId"], g.a1.as_str());
+    assert_eq!(s.payload["state"], "agent");
+    assert!(s.payload.get("laneId").is_none());
+
+    // The view: needs `view` of the room; closed payloads, agents of the room only.
+    let r = gcmd(
+        &g.r,
+        &owner(B),
+        "browser.view.open",
+        json!({"roomId": gid, "agentId": g.a1}),
+        "c-b",
+    )
+    .await;
+    assert_eq!(code(&r), "perm.denied");
+    let r = gcmd(
+        &g.r,
+        &owner(A),
+        "browser.view.open",
+        json!({"roomId": gid, "agentId": g.a1, "laneId": lane}),
+        "c-x",
+    )
+    .await;
+    assert_eq!(code(&r), "proto.invalid");
+    let r = gcmd(
+        &g.r,
+        &owner(A),
+        "browser.view.open",
+        json!({"roomId": gid, "agentId": "p-nobody"}),
+        "c-n",
+    )
+    .await;
+    assert_eq!(code(&r), "agent.not_invited");
+    let r = gcmd(
+        &g.r,
+        &owner(A),
+        "browser.view.open",
+        json!({"roomId": gid, "agentId": g.a1}),
+        "c-open",
+    )
+    .await;
+    assert_eq!(r.kind, "browser.state", "{:?}", r.payload);
+    assert_eq!(r.payload["state"], "agent");
+    assert!(hub.streaming_for_test(&lane, "ses-1"));
+    assert_eq!(*page.0.lock().unwrap(), [true]);
+
+    // A frame: to the viewer, unstored.
+    hub.frame(
+        &lane,
+        "ses-1",
+        ViewFrame {
+            jpeg: jpeg(),
+            w: 320,
+            h: 200,
+            masked: true,
+            css_w: 640,
+            css_h: 400,
+        },
+    );
+    let f = next(&mut rx, is_frame).await;
+    assert_eq!(f.sequence, None, "never stored");
+    assert_eq!(f.payload["masked"], true);
+    assert_eq!(f.payload["w"], 320);
+    let id = f.payload["frameId"].as_u64().unwrap();
+
+    // The ack: no answer.
+    let mut acked = gcmd_stream(
+        &g.r,
+        &owner(A),
+        "browser.view.ack",
+        json!({"roomId": gid, "agentId": g.a1, "frameId": id}),
+        "c-ack",
+    );
+    assert!(acked.recv().await.is_none());
+
+    // `view` taken away: the next frame is not sent, the view ends.
+    revoke(&g, A, RoomPermission::View);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    hub.frame(
+        &lane,
+        "ses-1",
+        ViewFrame {
+            jpeg: jpeg(),
+            w: 320,
+            h: 200,
+            masked: false,
+            css_w: 640,
+            css_h: 400,
+        },
+    );
+    none_of(&mut rx, is_frame).await;
+    assert!(!hub.has_view_for_test(A));
+    assert!(!hub.streaming_for_test(&lane, "ses-1"));
+    grant(&g, A, &[RoomPermission::View]);
+
+    // Closed by the phone: the screencast stops with the last view.
+    let r = gcmd(
+        &g.r,
+        &owner(A),
+        "browser.view.open",
+        json!({"roomId": gid, "agentId": g.a1}),
+        "c-open2",
+    )
+    .await;
+    assert_eq!(r.kind, "browser.state");
+    assert!(hub.streaming_for_test(&lane, "ses-1"));
+    let r = gcmd(
+        &g.r,
+        &owner(A),
+        "browser.view.close",
+        json!({"roomId": gid, "agentId": g.a1}),
+        "c-close",
+    )
+    .await;
+    assert_eq!(r.kind, "browser.state");
+    assert!(!hub.streaming_for_test(&lane, "ses-1"));
+}

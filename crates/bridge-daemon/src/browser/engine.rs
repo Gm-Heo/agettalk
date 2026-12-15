@@ -175,6 +175,69 @@ impl FillRefusal {
     }
 }
 
+/// One frame of the live view (step 6): a JPEG already masked where needed (the engine applies
+/// `bridge_browser::mask` before it gets here).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ViewFrame {
+    pub jpeg: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+    /// Something was painted over.
+    pub masked: bool,
+    /// The page's view in CSS pixels (for the action overlay's coordinates).
+    pub css_w: u32,
+    pub css_h: u32,
+}
+
+impl std::fmt::Debug for ViewFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ViewFrame({}x{}, {} B, masked {})",
+            self.w,
+            self.h,
+            self.jpeg.len(),
+            self.masked
+        )
+    }
+}
+
+/// What the current tab shows, for `browser.state` (the title already value-scanned).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageState {
+    pub loading: bool,
+    pub url: String,
+    pub title: String,
+    pub tabs: u32,
+}
+
+/// What the agent just did, for the live view's overlay. Text is already cleaned and masked
+/// (`••••` for a password or filled field); a credential fill never has text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewAction {
+    /// CSS pixels of the view.
+    Click { x: f64, y: f64 },
+    Type { text: String },
+    /// A named key (`Enter`, `Tab`, …); a character key has no text.
+    Key { name: Option<String> },
+    Scroll,
+    Navigate,
+    Fill,
+}
+
+/// Where a page reports for the live view (the manager's, per context).
+pub trait ViewSink: Send + Sync {
+    fn frame(&self, frame: ViewFrame);
+    fn page_state(&self, state: PageState);
+    fn action(&self, action: ViewAction);
+}
+
+/// The live view's control of one page: stream its current tab or not.
+pub trait PageView: Send + Sync {
+    /// Start (`true`) or stop the screencast of the current tab. Idempotent, never waits.
+    fn set_streaming(&self, on: bool);
+}
+
 pub trait Engine: Send + Sync {
     /// The origins the owner listed (the egress proxy lets them reach a local address).
     fn set_owner_listed(&self, _owner: &bridge_browser::policy::OwnerListed) {}
@@ -208,6 +271,15 @@ pub trait Page: Send {
         _value: Zeroizing<String>,
     ) -> BoxFut<'_, Result<(), FillRefusal>> {
         Box::pin(std::future::ready(Err(FillRefusal::Engine)))
+    }
+    /// The live view of this page (step 6): it reports to `sink` from now on; `secrets` is the
+    /// context's value scan (frames and overlay text are masked with it). `None`: no live view.
+    fn attach_view(
+        &mut self,
+        _sink: Arc<dyn ViewSink>,
+        _secrets: Arc<std::sync::Mutex<bridge_browser::redact::Redactor>>,
+    ) -> Option<Arc<dyn PageView>> {
+        None
     }
     /// Dispose of the context (its tabs, cookies and storage).
     fn close(self: Box<Self>) -> BoxFut<'static, ()>;

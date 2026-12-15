@@ -96,9 +96,11 @@ use crate::sched::{SchedDeps, SchedError, SchedSlot, SchedSlotBackend, Scheduler
 use bridge_protocol::schedule_frames::{self, ScheduleCommand};
 
 mod browser_cred;
+mod browser_view;
 mod confirm;
 
 pub(crate) use browser_cred::SiteStore;
+pub(crate) use browser_view::VIEW_COMMANDS_PER_MINUTE;
 
 /// Lane signals waiting for the orchestrator (a full queue drops the signal; the dispatcher's
 /// watchdog then ends the run in `needs_confirmation`, never a second write).
@@ -128,6 +130,9 @@ pub(crate) struct OrchStartup {
     pub(crate) browser_dir: Option<std::path::PathBuf>,
     /// The store's saved logins (step 5); `None`: no credential fill.
     pub(crate) browser_store: Option<Arc<dyn SiteStore>>,
+    /// **Tests only**: an agent browser (a fake engine) whatever the build gate.
+    #[cfg(test)]
+    pub(crate) browser_for_test: Option<Arc<BrowserManager>>,
 }
 
 /// A `delegation.approve` challenge: the task, the device, the binding it was issued for (used
@@ -220,6 +225,9 @@ pub(crate) struct OrchWire {
     browser_signs: Mutex<HashMap<String, browser_cred::BrowserSign>>,
     /// The store's saved logins.
     site_store: Option<Arc<dyn SiteStore>>,
+    /// **Tests only**: the live view counts as in effect (its build gate is off in this build).
+    #[cfg(test)]
+    live_view_forced: AtomicBool,
 }
 
 /// See [`OrchWire::late`]. `None` once used (or never given: no history, so never built).
@@ -341,22 +349,29 @@ impl Live {
             .browser_dir
             .filter(|_| bridge_rooms::features::build_enabled(Feature::McpBrowser))
             .map(|dir| {
-                let m = BrowserManager::new(
+                BrowserManager::new(
                     Arc::new(CdpEngine::default()),
                     dir,
                     crate::browser::Limits::default(),
-                );
-                let c = Arc::downgrade(&cred);
-                m.set_live_probe(Arc::new(move |lane: &str, session: &str| {
-                    c.upgrade().is_some_and(|c| c.is_live(lane, session))
-                }));
-                cred.set_sessions_ended(m.clone());
-                m.set_cred_backend(Arc::new(browser_cred::GroupCred {
-                    live: weak.clone(),
-                    profiles: profiles.clone(),
-                }));
-                m
+                )
             });
+        #[cfg(test)]
+        let browser = browser.or_else(|| s.browser_for_test.clone());
+        let browser = browser.inspect(|m| {
+            let c = Arc::downgrade(&cred);
+            m.set_live_probe(Arc::new(move |lane: &str, session: &str| {
+                c.upgrade().is_some_and(|c| c.is_live(lane, session))
+            }));
+            cred.set_sessions_ended(m.clone());
+            m.set_cred_backend(Arc::new(browser_cred::GroupCred {
+                live: weak.clone(),
+                profiles: profiles.clone(),
+            }));
+            // The live view (step 6): the room's ACL, the switch, the outbox.
+            m.live_hub().set_port(Arc::new(browser_view::GroupViewPort {
+                live: weak.clone(),
+            }));
+        });
         let mut state = McpState::new(
             registry.clone(),
             gate.clone(),
@@ -394,6 +409,8 @@ impl Live {
             browser_creds: Mutex::default(),
             browser_signs: Mutex::default(),
             site_store: s.browser_store,
+            #[cfg(test)]
+            live_view_forced: AtomicBool::new(false),
         });
         if ai.group.orch.set(wire.clone()).is_err() {
             return false;

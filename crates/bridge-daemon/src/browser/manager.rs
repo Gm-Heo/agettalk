@@ -37,7 +37,11 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 use super::cred::{CredBackend, CredRefusal, FillResult};
-use super::engine::{Browser, ContextRules, EngineError, FillCheck, OpResult, Page};
+use super::engine::{
+    Browser, ContextRules, EngineError, FillCheck, OpResult, Page, PageState, ViewAction, ViewFrame,
+    ViewSink,
+};
+use super::live::{LiveHub, ViewLimits};
 use crate::mcp::auth::Binding;
 use crate::mcp::browser_tools::{BrowserCall, BrowserTools, CredField, KeyChord};
 use crate::mcp::tools::{Tool, ToolFuture, ToolImage, ToolOutcome};
@@ -90,7 +94,7 @@ struct Ctx {
     closed: AtomicBool,
     driver: Mutex<Driver>,
     rules: ContextRules,
-    redactor: Mutex<Redactor>,
+    redactor: Arc<Mutex<Redactor>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -109,7 +113,7 @@ impl Ctx {
                 owner,
                 ..ContextRules::default()
             },
-            redactor: Mutex::new(Redactor::new()),
+            redactor: Arc::new(Mutex::new(Redactor::new())),
         }
     }
 }
@@ -122,13 +126,44 @@ impl Drop for Busy<'_> {
     }
 }
 
-struct DriverReset<'a>(&'a Ctx);
+struct DriverReset<'a>(&'a Ctx, &'a LiveHub, &'a Key);
 
 impl Drop for DriverReset<'_> {
     fn drop(&mut self) {
-        let mut d = lock(&self.0.driver);
-        if *d == Driver::Agent {
-            *d = Driver::None;
+        let reset = {
+            let mut d = lock(&self.0.driver);
+            let was = *d == Driver::Agent;
+            if was {
+                *d = Driver::None;
+            }
+            was
+        };
+        if reset {
+            self.1.driver(&self.2.0, &self.2.1, Driver::None);
+        }
+    }
+}
+
+/// A context's live-view reports, to the hub (step 6).
+struct CtxSink {
+    hub: Weak<LiveHub>,
+    key: Key,
+}
+
+impl ViewSink for CtxSink {
+    fn frame(&self, frame: ViewFrame) {
+        if let Some(h) = self.hub.upgrade() {
+            h.frame(&self.key.0, &self.key.1, frame);
+        }
+    }
+    fn page_state(&self, state: PageState) {
+        if let Some(h) = self.hub.upgrade() {
+            h.page_state(&self.key.0, &self.key.1, state);
+        }
+    }
+    fn action(&self, action: ViewAction) {
+        if let Some(h) = self.hub.upgrade() {
+            h.action(&self.key.0, &self.key.1, action);
         }
     }
 }
@@ -177,6 +212,8 @@ pub struct BrowserManager {
     /// The saved logins (step 5). Until set, `browser_list_sites` is empty and a fill is
     /// refused.
     cred: OnceLock<Arc<dyn CredBackend>>,
+    /// The live view (step 6): frames and states of the contexts for the phone.
+    view: Arc<LiveHub>,
 }
 
 impl std::fmt::Debug for BrowserManager {
@@ -247,10 +284,16 @@ impl BrowserManager {
             rt: tokio::runtime::Handle::current(),
             owner: Mutex::new(Arc::new(OwnerListed::default())),
             cred: OnceLock::new(),
+            view: LiveHub::new(ViewLimits::default()),
         });
         let weak = Arc::downgrade(&m);
         m.rt.spawn(ticker(weak, limits.tick));
         m
+    }
+
+    /// The live view's hub (the rooms give it its port).
+    pub fn live_hub(&self) -> &Arc<LiveHub> {
+        &self.view
     }
 
     /// The saved logins' backend (once).
@@ -316,30 +359,41 @@ impl BrowserManager {
         true
     }
 
-    /// Who drives the context of this lane session (the live view, not built yet).
+    /// Who drives the context of this lane session (the live view's remote control is not
+    /// built yet: only its state exists).
     pub fn set_driver(&self, lane_room_id: &str, session_id: &str, driver: Driver) -> bool {
         let key = (lane_room_id.to_owned(), session_id.to_owned());
-        let s = self.lock();
-        let Some(c) = s.contexts.get(&key) else {
-            return false;
-        };
-        *lock(&c.driver) = driver;
+        {
+            let s = self.lock();
+            let Some(c) = s.contexts.get(&key) else {
+                return false;
+            };
+            *lock(&c.driver) = driver;
+        }
+        self.view.driver(lane_room_id, session_id, driver);
         true
     }
 
     /// The context of `key`, made if needed, counted busy. `None`: the Bridge is stopping.
-    fn ctx_for(&self, key: &Key) -> Option<Arc<Ctx>> {
-        let mut s = self.lock();
-        if s.stopped {
-            return None;
+    fn ctx_for(&self, key: &Key, agent: &str) -> Option<Arc<Ctx>> {
+        let (c, made) = {
+            let mut s = self.lock();
+            if s.stopped {
+                return None;
+            }
+            s.idle_since = None;
+            let made = !s.contexts.contains_key(key);
+            let c = s
+                .contexts
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Ctx::new(Instant::now(), lock(&self.owner).clone())))
+                .clone();
+            c.busy.fetch_add(1, Ordering::SeqCst);
+            (c, made)
+        };
+        if made {
+            self.view.context_opened(&key.0, &key.1, agent);
         }
-        s.idle_since = None;
-        let c = s
-            .contexts
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(Ctx::new(Instant::now(), lock(&self.owner).clone())))
-            .clone();
-        c.busy.fetch_add(1, Ordering::SeqCst);
         Some(c)
     }
 
@@ -352,13 +406,17 @@ impl BrowserManager {
             .filter(|(k, c)| pred(k, c))
             .map(|(k, _)| k.clone())
             .collect();
-        let gone: Vec<Arc<Ctx>> = keys.iter().filter_map(|k| s.contexts.remove(k)).collect();
+        let gone: Vec<(Key, Arc<Ctx>)> = keys
+            .into_iter()
+            .filter_map(|k| s.contexts.remove(&k).map(|c| (k, c)))
+            .collect();
         if s.contexts.is_empty() && matches!(s.browser, Slot::Running(_)) && s.idle_since.is_none()
         {
             s.idle_since = Some(now);
         }
         drop(s);
-        for c in &gone {
+        for (k, c) in &gone {
+            self.view.context_closed(&k.0, &k.1);
             c.closed.store(true, Ordering::SeqCst);
             let c = c.clone();
             self.rt.spawn(async move {
@@ -417,6 +475,7 @@ impl BrowserManager {
         };
         let gone: Vec<Arc<Ctx>> = s.contexts.drain().map(|(_, c)| c).collect();
         drop(s);
+        self.view.all_closed();
         for c in &gone {
             c.closed.store(true, Ordering::SeqCst);
         }
@@ -640,7 +699,7 @@ impl BrowserManager {
         if !self.is_live(&key) {
             return session_ended();
         }
-        let Some(ctx) = self.ctx_for(&key) else {
+        let Some(ctx) = self.ctx_for(&key, &caller.agent_id) else {
             return engine_error(&EngineError::Unavailable("the Bridge is stopping".into()));
         };
         let _busy = Busy(&ctx);
@@ -658,7 +717,8 @@ impl BrowserManager {
             }
             *d = Driver::Agent;
         }
-        let _driver = DriverReset(&ctx);
+        self.view.driver(&key.0, &key.1, Driver::Agent);
+        let _driver = DriverReset(&ctx, &self.view, &key);
         let stale = match (&*slot, self.current_epoch()) {
             (Some((_, e)), Some(now)) => *e != now,
             (Some(_), None) => true,
@@ -667,6 +727,7 @@ impl BrowserManager {
         if stale {
             // Its browser is gone; dropping the page frees nothing more.
             *slot = None;
+            self.view.page_detached(&key.0, &key.1);
         }
         if slot.is_none() {
             if ctx.closed.load(Ordering::SeqCst) {
@@ -685,6 +746,13 @@ impl BrowserManager {
                 self.rt.spawn(page.close());
                 return session_ended();
             }
+            let mut page = page;
+            let sink = Arc::new(CtxSink {
+                hub: Arc::downgrade(&self.view),
+                key: key.clone(),
+            });
+            let view = page.attach_view(sink, ctx.redactor.clone());
+            self.view.page_attached(&key.0, &key.1, view);
             *slot = Some((page, epoch));
         }
         let Some((page, _)) = slot.as_mut() else {
@@ -699,6 +767,7 @@ impl BrowserManager {
         *lock(&ctx.last_used) = Instant::now();
         if matches!(result, Err(EngineError::Gone)) {
             *slot = None;
+            self.view.page_detached(&key.0, &key.1);
             // The connection is gone: kill the process now (the next call starts a fresh one).
             self.kill_dead_browser();
         }
@@ -797,6 +866,11 @@ impl BrowserManager {
         tracing::debug!(cut, "agent browser context locked for a fill");
         let origin = target.origin.clone();
         let typed = page.fill_type(target, plan.value).await;
+        if typed.is_ok() {
+            // The overlay says a login was filled; never any text of it.
+            self.view
+                .action(&caller.lane_room_id, &caller.session_id, ViewAction::Fill);
+        }
         let refused = typed.err();
         b.finished(
             caller,
