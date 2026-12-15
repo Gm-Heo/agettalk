@@ -319,3 +319,36 @@ Built behind the `browser_live_view` build gate (off; needs `mcp_browser`). Wire
   Swift still refuse `browser.credential` (no change, Swift not compiled here).
 - **Tests**: `test/protocol/ai_browser_test.dart`, `test/session/ai_talk_browser_test.dart`,
   `test/ui/talk_browser_ui_test.dart`.
+
+## 10. Linux and macOS install notes (not verified, owner decision open)
+
+The agent browser needs the **system Microsoft Edge**; the Bridge never downloads or bundles a browser. All four gates
+are off, and the Unix launch code (`launch/unix.rs`, `bridge_os::parent_death`) has never been compiled or run (§4
+item 10).
+
+- **Browser path.** The candidates are fixed in `launch.rs`: Linux `/opt/microsoft/msedge/msedge` (the binary, not
+  the `microsoft-edge` wrapper script, which `.deb`/`.rpm` installs of Edge put next to it), macOS
+  `/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge`. A browser anywhere else is not used.
+- **Open owner decision: other Chromium builds.** On Linux the only candidate is
+  `/opt/microsoft/msedge/msedge`. Google Chrome, Chromium, Brave or a distribution package are **not**
+  candidates. Adding one means a new path in `candidates()`, the same hold-and-hash identity check, and the version
+  floor (Chromium major ≥ 120); it also changes the user-agent brands (B4) and the live-test baseline (Edge 159).
+  Until the owner decides, a Linux host without Edge from Microsoft's package has no agent browser.
+- **Sandbox and AppArmor.** The Chromium sandbox is never disabled (B3, a test asserts it). On Ubuntu 23.10 and later
+  the kernel setting `kernel.apparmor_restrict_unprivileged_userns=1` can make Edge's sandbox fail to start
+  for an unprivileged user; the usual fix is an AppArmor profile for
+  `/opt/microsoft/msedge/msedge` that the owner adds (check what the package ships). Do not "fix" it with `--no-sandbox` or by turning the restriction
+  off for the whole machine: the Bridge refuses to add that switch, and a failed start only makes the browser tools
+  answer with an error. Containers without user namespaces fail the same way. This note is from the design, not
+  from a run on Linux.
+- **Headless Linux.** Only the headless mode runs (`--headless=new`). The `headed` site flag has no meaning on a
+  host without a display and is not honored there; there is no virtual display. The live view works through
+  screencast and needs no display.
+- **Process lifetime.** Linux: own process group, `PR_SET_PDEATHSIG` (follows the spawning thread, §4 item 6),
+  killed with the group on drop. macOS: relies on pipe closing and the process-group kill (no parent-death signal).
+  A hard kill of the Bridge on macOS may leave the browser until its pipe read fails.
+- **Resources.** Edge needs shared memory (`/dev/shm`) and about the RAM of a normal browser; there is no cap
+  (B5). On a small VPS or a container with a small `/dev/shm`, pages may crash; the manager kills a dead browser and
+  starts a fresh one at the next call.
+- **Before any gate opens on Unix:** compile and run `launch/unix.rs`, run `tests/browser_live.rs` and
+  `edge_live.rs` on a Linux host and a Mac, and record the results in SECURITY_TEST_RESULTS.

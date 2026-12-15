@@ -297,3 +297,23 @@ Environment: Windows 11, Rust 1.100.1, Flutter/Dart 3.13.7, Gradle 9.3.1. **Real
 - Problems confirmed: the project lock of a stopped channel was released before the process ended; `dispatching` got stuck in a race with unknown delivery; cancel reported success while child tasks remained; a rejected `final` message was left in the record; cleanup deleted folders still held; false report in fan-out cleanup; a race in token issuance; backup cleanup deleted another agent's backups.
 - All were fixed and tests added. They passed in the later full test (table above).
 - Remaining limits: if ConPTY redraw splits a token across two reads, the output mask may miss it (needs confirmation on Windows: `env | findstr AGETTALK` in a narrow terminal); there is no owner command to release the lock of a stuck channel; the `textEquals` watch condition is not implemented (it conflicts with the rule that channel output is not read; decision needed); when the parent task ends while running, read-only child tasks continue until their own expiry; the new Swift tests were not run on a Mac.
+
+## Agent browser (steps 1–7, 2026-12-15 to 2026-12-16), branch `feat/browser-core`
+
+All four browser build gates (`mcp_browser`, `browser_credentials`, `browser_live_view`, `browser_remote_control`) are **off** in this build, so nothing here is reachable by an owner or an agent yet. This section records only what the design document (`docs/design/agent-browser.md` §6–§9) and the commit messages state was run; no new run was made when it was written. Requirement rows: SEC-WEB-01..10 (SECURITY_REQUIREMENTS); threats: T92–T100.
+
+| What | How it was run | Result recorded |
+|---|---|---|
+| Unit tests of the browser crate, storage, rooms, daemon, admin and CLI parts | Per step, only the changed crates (`cargo test -p bridge-browser --lib`, `-p bridge-os --lib`, `-p bridge-rooms --lib features`, `-p bridge-daemon` `browser::`/`mcp::`/`mcp_cred`, `-p bridge-storage`, `-p bridge-admin`; admin-view tests) on Windows | Written and run during development of each step; **no full `cargo test --workspace` result for this branch is recorded here** (run once at the end of all work, per the owner's rule) |
+| Live Edge tests, opt-in (`cargo test -p bridge-browser --test edge_live -- --ignored`; `cargo test -p bridge-daemon --test browser_live -- --ignored --nocapture`: `the_real_edge_end_to_end`, `credential_fill_on_the_real_edge`, `credential_fill_refuses_a_wrong_origin_on_the_real_edge`, `credential_fill_hash_routes_and_certificate_errors_on_the_real_edge`, `live_view_on_the_real_edge`) | **Run once manually on Windows 11 with the system Microsoft Edge** (Edge 159, per the design doc) against local loopback servers; not in any automatic run | Recorded in the design doc as checked: popups to an unlisted origin never connect, WebSocket and preconnect to an unlisted origin never connect, a nested dedicated worker's fetch obeys the after-fill lock, a redirect hop is refused, downloads denied, a self-signed https page can not be pressed through and nothing is filled on it, masked live frames of a page with a filled password input, kill on drop, no leftover `msedge` or profile folder |
+| Dart (phone) tests: `test/protocol/ai_browser_test.dart`, `test/session/ai_talk_browser_test.dart`, `test/ui/talk_browser_ui_test.dart` | Written with step 7 | Pass/fail and counts not recorded here |
+
+### Not verified
+
+- **Unix (Linux, macOS):** `launch/unix.rs` and `bridge_os::parent_death` were written without a Unix target and never compiled or run; no Edge was started on Linux or macOS. Must be checked on a host before any gate opens.
+- **Swift and Kotlin:** both still refuse the approve-v1 kind `browser.credential` (off); Swift was not compiled here.
+- **iPhone:** the live view sheet (privacy overlay, lifecycle on a real lock), the saved-login card and the signing flow were not run on a real iPhone.
+- Authenticode (`WinVerifyTrust`) of `msedge.exe` is not checked yet (design §4 item 5).
+- The value scan's limits (design §4 item 1) and the live view's masking gaps (design §8, T100) are stated limits, not test results.
+- Live Edge tests were run once and are not part of any repeatable run; a newer Edge may change `proxyServer` per context, worker interception or the security-state events, and the tests would have to be run again.
+- No independent security review of this feature was done; the review fixes (steps 5, 6, 7) came from the project's own reviews.
