@@ -627,6 +627,11 @@ impl Outbox {
         self.lock().sockets.get(device).cloned().unwrap_or_default()
     }
 
+    /// `device` has a WebSocket registered now.
+    pub(crate) fn has_socket(&self, device: &str) -> bool {
+        self.lock().sockets.get(device).is_some_and(|l| !l.is_empty())
+    }
+
     /// Never waits: a full queue drops the event (lifecycle events; the phone re-reads state
     /// with `room.list`). Pending gaps go first, if the queue takes them.
     fn try_send(&self, device: &str, ev: ServerEvent) {

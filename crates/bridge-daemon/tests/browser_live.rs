@@ -1074,3 +1074,135 @@ async fn credential_fill_hash_routes_and_certificate_errors_on_the_real_edge() {
     until("no msedge after drop", 15, || edge_processes_with(&dir) == 0).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- Step 6: the live view against the real Edge ---------------------------------------------
+
+/// The rooms' side for the live view: one device, its right switchable, every send recorded.
+struct LivePort {
+    may: std::sync::atomic::AtomicBool,
+    sent: Mutex<Vec<(String, &'static str, Value)>>,
+}
+
+impl bridge_daemon::browser::live::ViewPort for LivePort {
+    fn enabled(&self) -> bool {
+        true
+    }
+    fn group_of(&self, _lane: &str) -> Option<String> {
+        Some("g-live".into())
+    }
+    fn may_view(&self, device: &str, group: &str) -> bool {
+        device == "dev" && group == "g-live" && self.may.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn state_watchers(&self, _group: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn send(&self, device: &str, kind: &'static str, _group: &str, payload: Value) -> bool {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((device.to_owned(), kind, payload));
+        true
+    }
+    fn online(&self, _device: &str) -> bool {
+        true
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "starts the real system Edge"]
+async fn live_view_on_the_real_edge() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_test_writer()
+        .try_init();
+    let (pa, _) = serve(|_, _| {
+        html(
+            r#"<!doctype html><title>View</title><h1>Live view</h1>
+<input id="p" type="password" aria-label="Pass" value="visible-pass-123">
+<p id="n">0</p>
+<script>let i=0;setInterval(()=>{document.getElementById('n').textContent=String(++i)},200);</script>"#,
+        )
+    });
+    let dir: PathBuf = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("agettalk-browser-view-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let m = BrowserManager::new(
+        Arc::new(CdpEngine::default()),
+        dir.clone(),
+        Limits {
+            tick: Duration::from_secs(3600),
+            ..Limits::default()
+        },
+    );
+    m.set_live_probe(Arc::new(|_, _| true));
+    let port = Arc::new(LivePort {
+        may: std::sync::atomic::AtomicBool::new(true),
+        sent: Mutex::default(),
+    });
+    let hub = m.live_hub().clone();
+    hub.set_port(port.clone());
+    m.set_owner_listed(OwnerListed {
+        origins: vec![Origin::of_page(&format!("http://127.0.0.1:{pa}/")).unwrap()],
+    });
+    let url = format!("http://127.0.0.1:{pa}/");
+    let mut o = call(&m, Tool::BrowserNavigate, json!({ "url": url })).await;
+    if code(&o).as_deref() == Some("browser.timeout") {
+        o = call(&m, Tool::BrowserNavigate, json!({ "url": url })).await;
+    }
+    assert!(!o.is_error, "{}", o.text);
+
+    // Open: the state names the origin only.
+    let st = hub.open("dev", "g-live", "a").expect("a view");
+    println!("open: {st}");
+    assert_ne!(st["state"], "off");
+    assert_eq!(st["origin"], format!("http://127.0.0.1:{pa}"));
+
+    // Frames come (the counter keeps the page changing), each masked (a password with a value).
+    let frames = || -> Vec<Value> {
+        port.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(d, k, _)| d == "dev" && *k == "browser.frame")
+            .map(|(_, _, p)| p.clone())
+            .collect()
+    };
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut seen = 0;
+    while seen < 3 {
+        assert!(Instant::now() < end, "no frames from the screencast");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let f = frames();
+        if f.len() > seen {
+            seen = f.len();
+            let last = f.last().unwrap();
+            hub.ack("dev", "g-live", "a", last["frameId"].as_u64().unwrap());
+        }
+    }
+    for f in frames() {
+        assert_eq!(f["masked"], true, "the password field is painted over");
+        let jpeg = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            f["jpeg"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert!(jpeg.len() <= bridge_daemon::browser::live::MAX_JPEG_BYTES);
+        let (w, h) = bridge_browser::jpeg::dimensions(&jpeg).expect("a JPEG");
+        assert_eq!((u64::from(w), u64::from(h)), (f["w"].as_u64().unwrap(), f["h"].as_u64().unwrap()));
+    }
+
+    // The right goes: a last `off` (nothing of the page), then no more frames.
+    port.may.store(false, std::sync::atomic::Ordering::SeqCst);
+    until("off after the right went", 5, || {
+        port.sent.lock().unwrap().iter().any(|(d, k, p)| {
+            d == "dev" && *k == "browser.state" && p["state"] == "off" && p.get("origin").is_none()
+        })
+    })
+    .await;
+    let n = frames().len();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(frames().len(), n, "no frame after the view ended");
+    drop(m);
+    until("no msedge after drop", 15, || edge_processes_with(&dir) == 0).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

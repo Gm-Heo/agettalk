@@ -74,6 +74,12 @@ impl ViewPort for GroupViewPort {
         l.outbox
             .try_send_volatile(device, &ai_event(kind, group, None, payload))
     }
+
+    fn online(&self, device: &str) -> bool {
+        self.live
+            .upgrade()
+            .is_some_and(|l| l.outbox.has_socket(device))
+    }
 }
 
 impl OrchWire {

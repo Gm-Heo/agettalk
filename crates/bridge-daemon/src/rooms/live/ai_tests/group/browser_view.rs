@@ -187,8 +187,13 @@ async fn the_live_view_reaches_only_who_asked_and_may_view() {
     );
     assert!(acked.recv().await.is_none());
 
-    // `view` taken away: the next frame is not sent, the view ends.
+    // `view` taken away: the view ends by itself (the ticker reads the rights), the phone gets
+    // a last `off` with nothing of the page, and the next frame is not sent.
     revoke(&g, A, RoomPermission::View);
+    let off = next(&mut rx, is_state).await;
+    assert_eq!(off.payload["state"], "off");
+    assert_eq!(off.sequence, None);
+    assert!(off.payload.get("origin").is_none() && off.payload.get("title").is_none());
     tokio::time::sleep(Duration::from_millis(300)).await;
     hub.frame(
         &lane,

@@ -26,6 +26,8 @@ struct Port {
     /// Devices whose queue is full.
     full: Mutex<HashSet<String>>,
     sent: Mutex<Vec<(String, &'static str, Value)>>,
+    /// Devices with a WebSocket open.
+    online: Mutex<HashSet<String>>,
 }
 
 impl Port {
@@ -70,6 +72,18 @@ impl ViewPort for Port {
             .push((device.to_owned(), kind, payload));
         true
     }
+    fn online(&self, device: &str) -> bool {
+        self.online.lock().unwrap().contains(device)
+    }
+}
+
+/// The only events sent: one `browser.state` `off` with nothing of the page, to `d`.
+fn assert_only_off(sent: Vec<(String, &'static str, Value)>, d: &str) {
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let (to, k, p) = &sent[0];
+    assert_eq!((to.as_str(), *k), (d, STATE_EVENT));
+    assert_eq!(p["state"], "off");
+    assert!(p.get("origin").is_none() && p.get("title").is_none());
 }
 
 #[derive(Default)]
@@ -300,10 +314,10 @@ async fn rights_and_the_switch_are_read_for_every_frame() {
     let f = fx();
     f.hub.open("dev-a", G, AG).unwrap();
     f.port.take();
-    // `view` taken away: no frame, the view ends, the screencast stops.
+    // `view` taken away: no frame, the view ends (a last `off`), the screencast stops.
     f.port.viewers.lock().unwrap().clear();
     f.hub.frame(LANE, SES, frame(100, false));
-    assert!(f.port.take().is_empty());
+    assert_only_off(f.port.take(), "dev-a");
     assert!(!f.hub.has_view_for_test("dev-a"));
     assert!(!f.hub.streaming_for_test(LANE, SES));
 
@@ -318,7 +332,79 @@ async fn rights_and_the_switch_are_read_for_every_frame() {
     f.hub.tick_for_test(Instant::now());
     assert!(!f.hub.has_view_for_test("dev-a"));
     assert!(!f.hub.streaming_for_test(LANE, SES));
-    assert!(f.port.take().is_empty());
+    assert_only_off(f.port.take(), "dev-a");
+}
+
+#[tokio::test]
+async fn a_view_that_loses_its_rights_while_idle_ends_with_off() {
+    // A static page sends no frames: the tick reads the rights of every open view.
+    let f = fx();
+    f.hub.open("dev-a", G, AG).unwrap();
+    f.port.take();
+    f.port.viewers.lock().unwrap().clear();
+    f.hub.tick_for_test(Instant::now());
+    assert!(!f.hub.has_view_for_test("dev-a"));
+    assert!(!f.hub.streaming_for_test(LANE, SES));
+    assert_only_off(f.port.take(), "dev-a");
+}
+
+#[tokio::test]
+async fn no_ack_for_long_ends_the_view_with_off() {
+    let f = fx();
+    f.hub.open("dev-a", G, AG).unwrap();
+    f.hub.frame(LANE, SES, frame(100, false));
+    assert_eq!(f.port.frames_to("dev-a").len(), 1);
+    f.hub
+        .tick_for_test(Instant::now() + Duration::from_secs(31));
+    assert!(!f.hub.has_view_for_test("dev-a"));
+    let sent: Vec<_> = f
+        .port
+        .take()
+        .into_iter()
+        .filter(|(_, k, _)| *k == STATE_EVENT)
+        .collect();
+    assert_only_off(sent, "dev-a");
+}
+
+#[tokio::test]
+async fn an_open_view_gets_its_state_again_as_a_keepalive() {
+    let f = fx();
+    f.hub.driver(LANE, SES, Driver::Agent);
+    f.hub.open("dev-a", G, AG).unwrap();
+    f.port.take();
+    f.hub.tick_for_test(Instant::now() + Duration::from_secs(1));
+    assert!(f.port.take().is_empty(), "not yet");
+    f.hub.tick_for_test(Instant::now() + Duration::from_secs(6));
+    let sent = f.port.take();
+    let states: Vec<_> = sent.iter().filter(|(_, k, _)| *k == STATE_EVENT).collect();
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].0, "dev-a");
+    assert_eq!(states[0].2["state"], "agent");
+    assert!(f.hub.has_view_for_test("dev-a"));
+}
+
+#[tokio::test]
+async fn device_gone_keeps_a_view_of_a_device_that_is_back() {
+    let f = fx();
+    f.hub.open("dev-a", G, AG).unwrap();
+    f.port.online.lock().unwrap().insert("dev-a".into());
+    f.hub.device_gone("dev-a");
+    assert!(f.hub.has_view_for_test("dev-a"));
+    f.port.online.lock().unwrap().clear();
+    f.hub.device_gone("dev-a");
+    assert!(!f.hub.has_view_for_test("dev-a"));
+}
+
+#[tokio::test]
+async fn an_action_from_before_the_open_is_not_shown() {
+    let f = fx();
+    f.hub
+        .action(LANE, SES, ViewAction::Click { x: 1.0, y: 1.0 });
+    f.hub.frame(LANE, SES, frame(100, false));
+    f.hub.open("dev-a", G, AG).unwrap();
+    let got = f.port.frames_to("dev-a");
+    assert_eq!(got.len(), 1);
+    assert!(got[0].get("action").is_none());
 }
 
 #[tokio::test]

@@ -40,7 +40,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bridge_browser::cdp::{CdpError, Connection, Events, Session};
 use bridge_browser::launch::{self, LaunchOptions, RunningBrowser, UaOverride};
@@ -1095,8 +1095,11 @@ impl CdpPage {
         if node != t.node {
             return Err(FillRefusal::Changed);
         }
-        // Masked from now on, before anything goes in (a screenshot or a live frame taken while
-        // it goes in, or after a failed insert, covers it; it stays masked whatever happens).
+        // Marked filled first, then emptied, then the value goes in: every screenshot and live
+        // frame from here on covers the field, also after a failed insert (it stays marked).
+        // The secret itself was given to the redactor before this call (the value scan), and a
+        // live frame whose look began before the mark is dropped or masked by its second scan
+        // (`ViewCore::process`).
         if !self.filled.contains(&node) {
             self.filled.push(node);
         }
@@ -1468,16 +1471,17 @@ impl CdpPage {
 
     /// An action for the live view's overlay (only while it is watched).
     fn note(&self, a: ViewAction) {
-        if let Some(v) = &self.view
-            && v.watched()
-        {
-            v.sink.action(a);
+        if let Some(v) = &self.view {
+            v.changed();
+            if v.watched() {
+                v.sink.action(a);
+            }
         }
     }
 
     /// What the overlay shows of `browser_type`'s text (`None`: nobody watches): `••••` when
-    /// the focused field is a password field or one the Bridge filled, or the text holds a
-    /// filled value; the text otherwise. Anything not checkable counts as secret.
+    /// the focused field is a password, one-time-code or card field or one the Bridge filled, or
+    /// the text holds a filled value; the text otherwise. Anything not checkable counts as secret.
     async fn typed_overlay(&self, text: &str) -> Option<String> {
         let v = self.view.as_ref().filter(|v| v.watched())?;
         const DOTS: &str = "••••";
@@ -1494,12 +1498,15 @@ impl CdpPage {
             let t = self
                 .call_on(
                     &obj,
-                    "function() { return this instanceof HTMLInputElement ? (this.type || '').toLowerCase() : ''; }",
+                    "function() { if (!(this instanceof HTMLInputElement)) return false; \
+                     const t = (this.type || '').toLowerCase(); \
+                     const a = (this.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/); \
+                     return t === 'password' || a.some((x) => x === 'one-time-code' || x === 'current-password' || x === 'new-password' || x.startsWith('cc-')); }",
                     json!([]),
                 )
                 .await
                 .ok()?;
-            Some(t.as_str() == Some("password"))
+            t.as_bool()
         }
         .await;
         Some(match secret {
@@ -1591,13 +1598,15 @@ const VIEW_SCAN_BYTES: usize = 512 * 1024;
 
 /// In the isolated world: the view's scroll position, every visible password input **with a
 /// value**, and (when `scan`) the visible text nodes and field values with their boxes (CSS
-/// pixels of the view), for the value scan of the filled secrets.
+/// pixels of the view), for the value scan of the filled secrets. Never cut short silently:
+/// a text that does not fit the budget whole, more than 4000 texts or 64 password inputs set
+/// `over` (the frame is dropped then).
 fn view_scan_js(scan: bool) -> String {
     format!(
         "((scan) => {{ const out = {{sx: scrollX, sy: scrollY, pw: [], tx: []}}; let budget = {VIEW_SCAN_BYTES}; \
          const vis = (r) => r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth; \
          const box = (r) => [r.left, r.top, r.width, r.height]; \
-         const text = (s, r) => {{ if (budget <= 0 || out.tx.length >= 4000) {{ out.over = true; return; }} s = String(s).slice(0, 4096); budget -= s.length; out.tx.push([s].concat(box(r))); }}; \
+         const text = (s, r) => {{ s = String(s); if (s.length > budget || out.tx.length >= 4000) {{ out.over = true; return; }} budget -= s.length; out.tx.push([s].concat(box(r))); }}; \
          const walk = (root) => {{ \
            for (const el of root.querySelectorAll('input, textarea')) {{ const r = el.getBoundingClientRect(); if (!vis(r)) continue; \
              const t = el.tagName === 'INPUT' ? (el.type || '').toLowerCase() : 'textarea'; \
@@ -1608,9 +1617,24 @@ fn view_scan_js(scan: bool) -> String {
          if (scan) {{ const w = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT); let n; \
            while ((n = w.nextNode())) {{ const s = n.nodeValue; if (!s || s.trim().length < 2) continue; \
              const rg = document.createRange(); rg.selectNodeContents(n); const r = rg.getBoundingClientRect(); if (vis(r)) text(s, r); \
-             if (budget <= 0) break; }} }} \
+             if (out.over) break; }} }} \
          return out; }})({scan})"
     )
+}
+
+/// A screencast frame older than this (or a change of the page this close to it) is not sent
+/// as the browser encoded it: it is captured again and checked (see `ViewCore::process`).
+const VIEW_FRESH: Duration = Duration::from_millis(300);
+
+/// The scroll offset (CSS pixels) a screencast frame was captured at.
+fn frame_scroll(p: &Value) -> Option<(i64, i64)> {
+    let n = |k: &str| {
+        p.pointer(&format!("/metadata/{k}"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.round() as i64)
+    };
+    Some((n("scrollOffsetX")?, n("scrollOffsetY")?))
 }
 
 /// `url` without its `#fragment`.
@@ -1697,6 +1721,9 @@ struct ViewSt {
     filled: Vec<u64>,
     world: Option<(String, i64)>,
     page: PageState,
+    /// The last navigation, load, tab switch, agent action or fill: a screencast frame from
+    /// around then is not sent as the browser encoded it.
+    last_change: Option<Instant>,
 }
 
 impl ViewSt {
@@ -1714,8 +1741,9 @@ struct ViewCore {
     sink: Arc<dyn ViewSink>,
     secrets: Arc<Mutex<Redactor>>,
     st: Mutex<ViewSt>,
-    /// The newest frame not processed yet: (session, `Page.screencastFrame` params).
-    slot: Mutex<Option<(String, Value)>>,
+    /// The newest frame not processed yet: (session, `Page.screencastFrame` params, when it
+    /// came).
+    slot: Mutex<Option<(String, Value, Instant)>>,
     wake: Notify,
     /// Starts and stops one at a time.
     op: tokio::sync::Mutex<()>,
@@ -1772,9 +1800,20 @@ impl ViewCore {
 
     fn add_filled(&self, node: u64) {
         let mut s = lock(&self.st);
+        s.last_change = Some(Instant::now());
         if !s.filled.contains(&node) {
             s.filled.push(node);
         }
+    }
+
+    /// The run has a secret to look for, or a field the Bridge filled.
+    fn has_secrets(&self) -> bool {
+        !lock(&self.secrets).is_empty() || !lock(&self.st).filled.is_empty()
+    }
+
+    /// Something changed what the page shows (see [`ViewSt::last_change`]).
+    fn changed(&self) {
+        lock(&self.st).last_change = Some(Instant::now());
     }
 
     /// The page's current tab (`session` its page session) and its tab count.
@@ -1788,6 +1827,7 @@ impl ViewCore {
                 s.session = session;
                 s.world = None;
                 s.page = PageState::default();
+                s.last_change = Some(Instant::now());
             }
             s.page.tabs = tabs;
             (moved, changed)
@@ -1818,6 +1858,7 @@ impl ViewCore {
             if s.session.as_deref() != Some(sid) {
                 return;
             }
+            s.last_change = Some(Instant::now());
             let main = |id: Option<&str>| id.is_some() && id == s.target.as_deref();
             match method {
                 "Page.frameStartedLoading" if main(p.get("frameId").and_then(Value::as_str)) => {
@@ -1958,7 +1999,7 @@ impl ViewCore {
         if lock(&self.st).running.as_deref() != Some(sid.as_str()) {
             return;
         }
-        *lock(&self.slot) = Some((sid, params));
+        *lock(&self.slot) = Some((sid, params, Instant::now()));
         self.wake.notify_waiters();
     }
 
@@ -1976,7 +2017,7 @@ impl ViewCore {
             }
             let item = lock(&self.slot).take();
             match item {
-                Some((sid, p)) => self.process(&sid, &p).await,
+                Some((sid, p, came)) => self.process(&sid, &p, came).await,
                 None => notified.await,
             }
         }
@@ -2076,18 +2117,29 @@ impl ViewCore {
         Ok(ViewScan { rects, scroll })
     }
 
-    /// One screencast frame: sent as it is when nothing needs a mask; otherwise the view is
-    /// captured as PNG between two scans, painted over (both scans' boxes), scaled and encoded
-    /// as JPEG in the Bridge. A frame that cannot be checked or masked is dropped.
-    async fn process(&self, sid: &str, p: &Value) {
+    /// One screencast frame: sent as it is only when nothing needs a mask **and** the scan
+    /// surely describes the frame (it came less than [`VIEW_FRESH`] ago, nothing changed the
+    /// page from [`VIEW_FRESH`] before it came until after the scan, and the scroll it was
+    /// captured at is the scan's); otherwise the view is captured as PNG between two scans,
+    /// painted over (both scans' boxes), scaled and encoded as JPEG in the Bridge. A frame that
+    /// cannot be checked or masked is dropped.
+    async fn process(&self, sid: &str, p: &Value, came: Instant) {
         if lock(&self.st).running.as_deref() != Some(sid) {
             return;
         }
-        let secrets = !lock(&self.secrets).is_empty() || !lock(&self.st).filled.is_empty();
+        let secrets = self.has_secrets();
         let Ok(first) = self.scan(sid, secrets).await else {
             return;
         };
-        if !secrets && first.rects.is_empty() {
+        let fresh = came.elapsed() <= VIEW_FRESH
+            && self.has_secrets() == secrets
+            && lock(&self.st)
+                .last_change
+                .is_none_or(|t| t + VIEW_FRESH < came)
+            && frame_scroll(p).is_some_and(|(x, y)| {
+                (x - first.scroll.0).abs() <= 1 && (y - first.scroll.1).abs() <= 1
+            });
+        if !secrets && first.rects.is_empty() && fresh {
             let Some(jpeg) = p
                 .get("data")
                 .and_then(Value::as_str)
@@ -2131,6 +2183,11 @@ impl ViewCore {
         else {
             return;
         };
+        // A fill began while this frame was looked at: the first scan did not look for its
+        // value (the next frame will).
+        if self.has_secrets() != secrets {
+            return;
+        }
         let Ok(second) = self.scan(sid, secrets).await else {
             return;
         };

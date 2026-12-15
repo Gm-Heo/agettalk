@@ -526,6 +526,17 @@ impl AiLive {
                 };
                 let stored = match &w.site_store {
                     Some(s) if !in_memory => {
+                        // Only an approval of an agent of this room (as the list shows).
+                        match s.approvals().await {
+                            None => return error("browser.cred_unavailable", c),
+                            Some(all) => {
+                                if !all.get(&x.approval_id).is_some_and(|a| {
+                                    self.member(&gid, &a.agent_id).is_some()
+                                }) {
+                                    return error("browser.cred_unknown_approval", c);
+                                }
+                            }
+                        }
                         let n = note(
                             AuditEvent::BrowserCredentialApproval,
                             Some(device),
@@ -589,8 +600,10 @@ impl AiLive {
             return error("browser.cred_unavailable", Some(crid));
         };
         let label = |id: &str| sites.get(id).map(|s| s.label.clone()).unwrap_or_default();
+        // Only the approvals of this room's agents (a phone in another room never sees them).
         let mut list: Vec<Value> = stored
             .values()
+            .filter(|a| self.member(gid, &a.agent_id).is_some())
             .map(|a| {
                 json!({
                     "approvalId": a.id,

@@ -9,7 +9,9 @@
 //! * **`browser.frame`** `{v, roomId, agentId, frameId, w, h, jpeg, masked, action?}` only to
 //!   the device that opened the view (`browser.view.open{roomId, agentId}`; one open view per
 //!   device; `browser.view.close`, the device's last WebSocket closing, the room's `view` taken
-//!   away, the feature turned off, or [`ViewLimits::no_ack_close`] without an ack end it).
+//!   away, the feature turned off, or [`ViewLimits::no_ack_close`] without an ack end it; when
+//!   the Bridge ends it, the device gets a last `browser.state` `off` with no origin or title).
+//!   An open view gets its state again every [`ViewLimits::keepalive`] (the phone's watchdog).
 //!   **One frame in flight** per device: the next goes after `browser.view.ack{…, frameId}` or
 //!   [`ViewLimits::ack_wait`], at most [`ViewLimits::fps`] a second, newest only (a frame that
 //!   came meanwhile replaces the waiting one). Sent through the outbox without waiting: a full
@@ -68,6 +70,9 @@ pub struct ViewLimits {
     pub tick: Duration,
     /// `agent` stays this long after a tool call (no flicker between calls).
     pub agent_linger: Duration,
+    /// An open view gets its `browser.state` again at least this often (the phone's watchdog
+    /// tells a static page from a lost link).
+    pub keepalive: Duration,
 }
 
 impl Default for ViewLimits {
@@ -78,6 +83,7 @@ impl Default for ViewLimits {
             no_ack_close: Duration::from_secs(30),
             tick: Duration::from_millis(100),
             agent_linger: Duration::from_secs(2),
+            keepalive: Duration::from_secs(5),
         }
     }
 }
@@ -103,6 +109,8 @@ pub trait ViewPort: Send + Sync {
     fn state_watchers(&self, group: &str) -> Vec<String>;
     /// A volatile event (no sequence) to `device`, never waiting. `false`: not taken.
     fn send(&self, device: &str, kind: &'static str, group: &str, payload: Value) -> bool;
+    /// `device` has a WebSocket open now.
+    fn online(&self, device: &str) -> bool;
 }
 
 type Key = (String, String);
@@ -147,6 +155,8 @@ struct ViewSt {
     last_sent: Option<Instant>,
     act_sent: u64,
     acks: (Instant, u32),
+    /// When its `browser.state` is sent again (keepalive).
+    keepalive_at: Instant,
 }
 
 #[derive(Default)]
@@ -308,7 +318,11 @@ impl LiveHub {
 
     /// Every context closed (the emergency lock, the Bridge's exit).
     pub fn all_closed(&self) {
-        let gone: Vec<LaneSt> = self.lock().lanes.drain().map(|(_, l)| l).collect();
+        let gone: Vec<LaneSt> = {
+            let mut s = self.lock();
+            s.last_state.clear();
+            s.lanes.drain().map(|(_, l)| l).collect()
+        };
         let pairs: HashSet<(String, String)> = gone
             .into_iter()
             .filter_map(|l| l.group.map(|g| (g, l.agent)))
@@ -448,6 +462,13 @@ impl LiveHub {
                 return None;
             }
             let now = Instant::now();
+            // An action from before the view opened is not shown over its first frame.
+            let act_sent = s
+                .lane_for(group, agent)
+                .and_then(|k| s.lanes.get(k))
+                .and_then(|l| l.act.as_ref())
+                .map_or(0, |a| a.seq);
+            let keepalive_at = now + self.limits().keepalive;
             s.views.insert(
                 device.to_owned(),
                 ViewSt {
@@ -457,8 +478,9 @@ impl LiveHub {
                     in_flight: None,
                     unacked_since: None,
                     last_sent: None,
-                    act_sent: 0,
+                    act_sent,
                     acks: (now, 0),
+                    keepalive_at,
                 },
             );
             self.ensure_ticker(&mut s);
@@ -517,8 +539,12 @@ impl LiveHub {
         self.pump(now);
     }
 
-    /// The device's last WebSocket closed: its view ends.
+    /// The device's last WebSocket closed: its view ends, unless the device is back already
+    /// (this runs on a task; a view opened on its new WebSocket stays).
     pub fn device_gone(&self, device: &str) {
+        if self.port.get().is_some_and(|p| p.online(device)) {
+            return;
+        }
         let had = self.lock().views.remove(device).is_some();
         if had {
             self.sync_streaming();
@@ -553,6 +579,8 @@ impl LiveHub {
             return;
         };
         if !port.enabled() {
+            // Nothing went out: the next state after the switch is back is sent whatever it is.
+            self.lock().last_state.clear();
             return;
         }
         let (payload, viewers) = {
@@ -674,7 +702,7 @@ impl LiveHub {
                 })
                 .collect()
         };
-        let mut lost_right = false;
+        let mut ended = Vec::new();
         for x in todo {
             if !port.may_view(&x.device, &x.group) {
                 let mut s = self.lock();
@@ -683,7 +711,7 @@ impl LiveHub {
                     .is_some_and(|v| v.group == x.group && v.agent == x.agent)
                 {
                     s.views.remove(&x.device);
-                    lost_right = true;
+                    ended.push((x.device.clone(), x.group.clone(), x.agent.clone()));
                 }
                 continue;
             }
@@ -701,8 +729,18 @@ impl LiveHub {
                 }
             }
         }
-        if lost_right {
+        if !ended.is_empty() {
             self.sync_streaming();
+            self.send_off(&port, ended);
+        }
+    }
+
+    /// Views the Bridge ended by itself (rights, switch, emergency lock, no ack): each device
+    /// gets a last `browser.state` `off` (nothing of the page in it), so its last frame does not
+    /// stay up. Sent whatever the switch says; the device's rights are not needed for `off`.
+    fn send_off(&self, port: &Arc<dyn ViewPort>, ended: Vec<(String, String, String)>) {
+        for (d, g, a) in ended {
+            port.send(&d, STATE_EVENT, &g, off_payload(&g, &a));
         }
     }
 
@@ -711,15 +749,49 @@ impl LiveHub {
     fn tick(&self, now: Instant) -> bool {
         let enabled = self.enabled();
         let limits = self.limits();
-        let (pairs, keep) = {
+        // The rights of each open view, read outside the lock (the rooms' mutexes).
+        let open: Vec<(String, String)> = self
+            .lock()
+            .views
+            .iter()
+            .map(|(d, v)| (d.clone(), v.group.clone()))
+            .collect();
+        let port = self.port.get().cloned();
+        let denied: HashSet<String> = match &port {
+            Some(p) if enabled => open
+                .into_iter()
+                .filter(|(d, g)| !p.may_view(d, g))
+                .map(|(d, _)| d)
+                .collect(),
+            _ => HashSet::new(),
+        };
+        let (pairs, keep, ended, alive) = {
             let mut s = self.lock();
+            let mut ended = Vec::new();
+            let mut alive = Vec::new();
             if !enabled {
-                s.views.clear();
+                s.last_state.clear();
             }
-            s.views.retain(|_, v| {
-                v.unacked_since
-                    .is_none_or(|t| now.saturating_duration_since(t) < limits.no_ack_close)
+            s.views.retain(|d, v| {
+                let stay = enabled
+                    && !denied.contains(d)
+                    && v.unacked_since
+                        .is_none_or(|t| now.saturating_duration_since(t) < limits.no_ack_close);
+                if !stay {
+                    ended.push((d.clone(), v.group.clone(), v.agent.clone()));
+                } else if now >= v.keepalive_at {
+                    v.keepalive_at = now + limits.keepalive;
+                    alive.push((d.clone(), v.group.clone(), v.agent.clone()));
+                }
+                stay
             });
+            let alive: Vec<(String, String, Value)> = alive
+                .into_iter()
+                .map(|(d, g, a)| {
+                    let p = state_payload(&s, &g, &a, now);
+                    (d, g, p)
+                })
+                .collect();
             let mut pairs = Vec::new();
             for l in s.lanes.values_mut() {
                 if l.agent_until.is_some_and(|t| t <= now) {
@@ -733,8 +805,17 @@ impl LiveHub {
             if !keep {
                 s.ticking = false;
             }
-            (pairs, keep)
+            (pairs, keep, ended, alive)
         };
+        if let Some(p) = &port {
+            // Rights were read just above (a view still here passed them).
+            for (d, g, payload) in alive {
+                p.send(&d, STATE_EVENT, &g, payload);
+            }
+            if !ended.is_empty() {
+                self.send_off(p, ended);
+            }
+        }
         for (g, a) in pairs {
             self.publish(&g, &a);
         }
@@ -800,6 +881,17 @@ pub fn clean_line(s: &str, max: usize) -> String {
         }
     }
     out.trim().to_owned()
+}
+
+/// `browser.state` `off` with nothing of the page (a view the Bridge ended).
+fn off_payload(group: &str, agent: &str) -> Value {
+    json!({
+        "v": bridge_rooms::wire::EVENT_VERSION,
+        "roomId": group,
+        "agentId": agent,
+        "state": "off",
+        "tabs": 0,
+    })
 }
 
 /// The `browser.state` of (group, agent) as the hub has it now.
