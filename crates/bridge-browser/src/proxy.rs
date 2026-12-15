@@ -302,8 +302,12 @@ async fn refuse(c: &mut TcpStream, _why: Refused) {
         .await;
 }
 
-async fn read_head(c: &mut TcpStream) -> Option<(Vec<u8>, Vec<u8>)> {
-    let mut buf = Vec::with_capacity(1024);
+/// One head (up to the empty line) read on top of `buf` (bytes already read): it and the bytes
+/// after it.
+async fn read_head<R: tokio::io::AsyncRead + Unpin>(
+    c: &mut R,
+    mut buf: Vec<u8>,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut chunk = [0u8; 2048];
     loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -351,7 +355,9 @@ async fn serve(
     owner: &SharedOwner,
     lock: Option<&ContextLock>,
 ) -> std::io::Result<()> {
-    let Ok(Some((head, rest))) = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut c)).await else {
+    let Ok(Some((head, rest))) =
+        tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut c, Vec::with_capacity(1024))).await
+    else {
         return Ok(());
     };
     let Ok(text) = std::str::from_utf8(&head) else {
@@ -480,18 +486,74 @@ async fn serve(
     if !rest.is_empty() {
         up.write_all(&rest).await?;
     }
-    if !upgrade {
-        // The answer says `Connection: close` too, so the browser never sends a request for
-        // another host down this connection (it would reach this checked host instead).
-        let Ok(Some((head, body))) = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut up)).await
-        else {
-            return Ok(());
-        };
-        c.write_all(&close_response_head(&head)).await?;
-        c.write_all(&body).await?;
+    if upgrade {
+        pipe(&mut c, &mut up, ticket.as_ref()).await;
+        return Ok(());
     }
-    pipe(&mut c, &mut up, ticket.as_ref()).await;
+    let answer = answer_closed(&mut c, &mut up);
+    match &ticket {
+        Some(t) => {
+            tokio::select! {
+                () = answer => {}
+                () = t.cut.notified() => {}
+            }
+        }
+        None => answer.await,
+    }
     Ok(())
+}
+
+/// A plain http request's body goes up while its answer comes down (a body larger than the
+/// head's read, or one sent after `100 Continue`, does not wait for the answer). Interim
+/// `1xx` heads pass as they are; the final head says `Connection: close`, so the browser
+/// never sends a request for another host down this connection (it would reach this checked
+/// host instead). Ends when the answer does.
+async fn answer_closed(c: &mut TcpStream, up: &mut TcpStream) {
+    let (mut cr, mut cw) = c.split();
+    let (mut ur, mut uw) = up.split();
+    let upload = async {
+        let _ = tokio::io::copy(&mut cr, &mut uw).await;
+        let _ = uw.shutdown().await;
+        std::future::pending::<()>().await;
+    };
+    let download = async {
+        let mut pending = Vec::new();
+        loop {
+            let Ok(Some((head, rest))) =
+                tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut ur, pending)).await
+            else {
+                return;
+            };
+            if is_interim(&head) {
+                if cw.write_all(&head).await.is_err() {
+                    return;
+                }
+                pending = rest;
+                continue;
+            }
+            if cw.write_all(&close_response_head(&head)).await.is_err()
+                || cw.write_all(&rest).await.is_err()
+            {
+                return;
+            }
+            break;
+        }
+        let _ = tokio::io::copy(&mut ur, &mut cw).await;
+        let _ = cw.shutdown().await;
+    };
+    tokio::select! {
+        () = upload => {}
+        () = download => {}
+    }
+}
+
+/// An interim response head (`HTTP/1.x 1xx`, not `101`: only an upgrade switches).
+fn is_interim(head: &[u8]) -> bool {
+    head.len() >= 12
+        && head.starts_with(b"HTTP/1.")
+        && head[8] == b' '
+        && head[9] == b'1'
+        && &head[9..12] != b"101"
 }
 
 /// The context lock's word on a connection (`Ok(None)`: the browser-level proxy, no lock).
@@ -668,6 +730,65 @@ mod tests {
             conn_origin(false, "::1", 8080).unwrap().to_string(),
             "http://[::1]:8080"
         );
+    }
+
+    /// B1: a POST whose body comes after `100 Continue` (and after the head, in pieces) reaches
+    /// the server, the interim head reaches the browser as it is, and the final one says
+    /// `Connection: close`.
+    #[tokio::test]
+    async fn a_body_after_100_continue_goes_up_while_the_answer_comes() {
+        let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sp = srv.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = srv.accept().await.unwrap();
+            let (head, mut body) = read_head(&mut s, Vec::new()).await.unwrap();
+            assert!(String::from_utf8_lossy(&head).contains("Expect: 100-continue"));
+            s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+            let mut b = [0u8; 64];
+            while body.len() < 10 {
+                let n = s.read(&mut b).await.unwrap();
+                assert!(n > 0, "the body did not come");
+                body.extend_from_slice(&b[..n]);
+            }
+            assert_eq!(&body, b"0123456789");
+            s.write_all(b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        let owner: SharedOwner = Arc::default();
+        owner.lock().unwrap().origins =
+            vec![Origin::of_page(&format!("http://127.0.0.1:{sp}/")).unwrap()];
+        let proxy = EgressProxy::start(owner).await.unwrap();
+        let mut c = TcpStream::connect(("127.0.0.1", proxy.port())).await.unwrap();
+        c.write_all(
+            format!(
+                "POST http://127.0.0.1:{sp}/up HTTP/1.1\r\nHost: 127.0.0.1:{sp}\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (interim, rest) = tokio::time::timeout(Duration::from_secs(5), read_head(&mut c, Vec::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        assert!(rest.is_empty());
+        c.write_all(b"01234").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        c.write_all(b"56789").await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        let out = String::from_utf8_lossy(&out);
+        assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
+        assert!(out.contains("Connection: close\r\n") && !out.contains("keep-alive"), "{out}");
+        assert!(out.ends_with("ok"), "{out}");
+        assert!(is_interim(b"HTTP/1.1 103 Early Hints\r\n\r\n"));
+        assert!(!is_interim(b"HTTP/1.1 101 Switching Protocols\r\n\r\n"));
+        assert!(!is_interim(b"HTTP/1.1 200 OK\r\n\r\n"));
     }
 
     /// A real round trip: an http request to a listed local server goes through; an unlisted
