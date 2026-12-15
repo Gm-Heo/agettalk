@@ -277,6 +277,20 @@ final class ApprovalSigningInputTests: XCTestCase {
     }
   }
 
+  /// `browserVectors` (browser.credential, §13.9): gated off, so the native signer refuses them.
+  func testBrowserVectorsAreRefusedWhileGatedOff() throws {
+    let vs = try loadVectors("browserVectors")
+    XCTAssertEqual(Set(vs.compactMap { $0["kind"] as? String }), ApprovalSigningInput.browserKinds)
+    for v in vs {
+      XCTAssertFalse(ApprovalSigningInput.kinds.contains(v["kind"] as? String ?? ""))
+      XCTAssertThrowsError(try ApprovalSigningInput.build(try fields(v))) { error in
+        XCTAssertEqual((error as? SecurityError)?.code, ErrorCodes.invalidArgument)
+      }
+    }
+    XCTAssertTrue(ApprovalSigningInput.isBrowserCwd("site:site-00112233445566778899aabbccddeeff"))
+    XCTAssertFalse(ApprovalSigningInput.isBrowserCwd("site:site-0011"))
+  }
+
   /// §13.2 field rules of the orchestration kinds: a path as `cwd`, or any key or host key, is
   /// refused even with a valid digest.
   func testGatedKindsFieldRules() throws {

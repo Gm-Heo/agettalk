@@ -81,6 +81,17 @@ object ApprovalSigningInput {
     val KINDS = setOf("ssh.connect", "ssh.exec", "db.connect", "db.query", "db.export", "ai.approve") +
         ORCH_KINDS
 
+    /**
+     * `browser.credential` (PROTOCOL.md §13.9): known, but gated off with the Rust
+     * `browser_credentials` build gate and Dart `ApproveV1Gates`: **not** in [KINDS], so it is
+     * refused (`invalid_argument`). To enable it, add it to [KINDS]; its field rules below
+     * already apply (vectors: `browserVectors`).
+     */
+    val BROWSER_KINDS = setOf("browser.credential")
+
+    /** §13.9: `site:` + `site-` + 32 lowercase hex. */
+    private val BROWSER_CWD = Regex("site:site-[0-9a-f]{32}")
+
     /** §13.2: an orchestration approval's `cwd` is `project:<name>`, never a path. */
     const val ORCH_CWD_PREFIX = "project:"
 
@@ -122,6 +133,11 @@ object ApprovalSigningInput {
                 f.keyId.isNotEmpty() || f.keyFingerprint.isNotEmpty() || f.hostKey.isNotEmpty() ||
                     !f.cwd.startsWith(ORCH_CWD_PREFIX) ||
                     f.cwd.toByteArray(Charsets.UTF_8).size > ORCH_MAX_CWD_BYTES
+                )) ||
+            // PROTOCOL.md §13.9: no key, no host key, `cwd` = `site:<siteId>`.
+            (f.kind in BROWSER_KINDS && (
+                f.keyId.isNotEmpty() || f.keyFingerprint.isNotEmpty() || f.hostKey.isNotEmpty() ||
+                    !BROWSER_CWD.matches(f.cwd)
                 )) ||
             // L3: the key's fingerprint comes exactly with its id.
             f.keyId.isEmpty() != f.keyFingerprint.isEmpty() ||
@@ -281,6 +297,7 @@ object ApprovalPrompt {
         "delegation.approve" -> "위임 작업"
         "schedule.approve" -> "스케줄 등록"
         "agent.confirm" -> "에이전트 확인 요청 답"
+        "browser.credential" -> "저장된 로그인 사용"
         else -> "작업"
     }
 

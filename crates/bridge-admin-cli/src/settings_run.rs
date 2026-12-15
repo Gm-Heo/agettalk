@@ -31,6 +31,7 @@ use admin_view::config::{ConfigDialog, ConfigTarget, Expect, NetworkForm, locked
 use admin_view::convert::ChangeOutcome;
 use admin_view::status::LastState;
 use admin_view::text;
+use bridge_admin::proto::GrantablePermission;
 use bridge_admin::proto::{
     Command, ConfigSave, DEVICES_PAGE_MAX, Device, DeviceId, DevicesList, Empty, InstanceId,
     NetworkRunning, NetworkSpec, NetworkView, OkResult, PageLimit, Permission, ReadResult,
@@ -62,17 +63,30 @@ pub fn needs_console(cmd: &Cmd) -> bool {
 
 /// Whether the device has `room.create`, as its row shows it.
 pub fn has_room_create(d: &Device) -> bool {
+    has_permission(d, GrantablePermission::RoomCreate)
+}
+
+/// Whether the device has a grantable permission, as its row shows it.
+pub fn has_permission(d: &Device, which: GrantablePermission) -> bool {
+    let want = match which {
+        GrantablePermission::RoomCreate => Permission::RoomCreate,
+        GrantablePermission::BrowserCredential => Permission::BrowserCredential,
+    };
     d.permissions
         .as_slice()
         .iter()
-        .any(|p| p.known() == Some(Permission::RoomCreate))
+        .any(|p| p.known() == Some(want))
 }
 
 pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>, s: &mut Session) -> Code {
     match cmd {
         Cmd::Network(NetworkCmd::Show) => show(ctx, s).await,
         Cmd::Network(NetworkCmd::Set(change)) => set(ctx, s, change).await,
-        Cmd::Permission { device, granted } => permission(ctx, s, *device, *granted).await,
+        Cmd::Permission {
+            device,
+            permission: which,
+            granted,
+        } => permission(ctx, s, *device, *which, *granted).await,
         _ => ctx.show(&internal()),
     }
 }
@@ -378,7 +392,13 @@ async fn find_device(
     )))
 }
 
-async fn permission(ctx: &mut Ctx<'_>, s: &mut Session, id: DeviceId, granted: bool) -> Code {
+async fn permission(
+    ctx: &mut Ctx<'_>,
+    s: &mut Session,
+    id: DeviceId,
+    which: GrantablePermission,
+    granted: bool,
+) -> Code {
     let device = match find_device(ctx, s, id).await {
         Ok(Some(device)) => device,
         Ok(None) => {
@@ -392,39 +412,46 @@ async fn permission(ctx: &mut Ctx<'_>, s: &mut Session, id: DeviceId, granted: b
     };
     let run = s.hello().instance_id;
     let earlier = note::read(ctx.target, run);
-    let has = has_room_create(&device);
+    let has = has_permission(&device, which);
+    let name = match which {
+        GrantablePermission::RoomCreate => "방 만들기",
+        GrantablePermission::BrowserCredential => "로그인 승인",
+    };
     let unclear = earlier.has(Tracked::Permission(id));
     ctx.print(&format!(
         "{} {} ({id})",
         text::PHONE_NAME_LABEL,
         text::device_name(device.name.as_ref().map(|n| n.as_str()))
     ));
-    ctx.print(text::room_create_line(has));
+    ctx.print(match which {
+        GrantablePermission::RoomCreate => text::room_create_line(has),
+        GrantablePermission::BrowserCredential => text::browser_credential_line(has),
+    });
     if let Earlier::Unreadable(why) = &earlier {
         ctx.print(&format!("▲ {why}"));
     } else if unclear {
         ctx.print(&format!("▲ {}", text::PERMISSION_UNCLEAR));
     }
     if granted && has {
-        return ctx.show(&not_run(vec![
-            "이 기기에는 이미 방 만들기 권한이 있습니다.".to_owned(),
-        ]));
+        return ctx.show(&not_run(vec![format!(
+            "이 기기에는 이미 {name} 권한이 있습니다."
+        )]));
     }
     // Taking it again is offered only after an unclear change: it may come back at a restart.
     if !granted && !has && !unclear {
-        return ctx.show(&not_run(vec![
-            "이 기기에는 방 만들기 권한이 없습니다.".to_owned(),
-        ]));
+        return ctx.show(&not_run(vec![format!(
+            "이 기기에는 {name} 권한이 없습니다."
+        )]));
     }
     if granted && locked(&last) {
-        return ctx.show(&not_run(vec![
-            "긴급 차단 중에는 방 만들기 권한을 줄 수 없습니다. 빼기는 할 수 있습니다.".to_owned(),
-        ]));
+        return ctx.show(&not_run(vec![format!(
+            "긴급 차단 중에는 {name} 권한을 줄 수 없습니다. 빼기는 할 수 있습니다."
+        )]));
     }
     if granted && earlier.blocks(false) {
         return ctx.show(&not_run(vec![PERMISSION_BLOCKED.to_owned()]));
     }
-    let Some(target) = ConfigTarget::permission_set(&device, granted, Some(run)) else {
+    let Some(target) = ConfigTarget::permission_set(&device, which, granted, Some(run)) else {
         return ctx.show(&not_run(vec![
             "폐기된 기기의 권한은 바꿀 수 없습니다.".to_owned(),
         ]));

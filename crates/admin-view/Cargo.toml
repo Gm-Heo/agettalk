@@ -13,6 +13,8 @@ rust-version.workspace = true
 [dependencies]
 bridge-admin.workspace = true
 bridge-rooms = { path = "../bridge-rooms" }
+# Step 5: the saved-login form checks origins with the daemon's own rules (no copy here).
+bridge-browser = { path = "../bridge-browser" }
 zeroize.workspace = true
 
 [dev-dependencies]

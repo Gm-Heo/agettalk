@@ -1,0 +1,354 @@
+# Agent browser design (summary of the final decisions)
+
+2026-12-15 · Owner-approved design; this file records the final decisions and what is built so far. Steps 1–3
+built the core: crate `crates/bridge-browser` (origin rule, CDP pipe transport, Edge launch, redaction), a Job
+Object / parent-death helper in `bridge-os`, and four build gates in `bridge-rooms/src/features.rs`, three of them **on** in this build (owner decision 2026-12-16; remote control stays off, not built). Owner switches default off.
+Step 4 added the request policy (`policy.rs`), a start with no inheritable handle, the profile flag `mcp.browser`, the
+daemon's browser manager (`crates/bridge-daemon/src/browser/`) and the MCP `browser_*` tools (§5). Step 5 added
+saved logins: the sealed store, the PC screen and CLI, the approve-v1 kind `browser.credential`, and
+`browser_fill_credential` (§7). The live view and the phone's approval card come in later steps.
+
+## 1. What it is
+
+AI agents in a room get browser tools over the Bridge's local MCP server. The browser is the **system Microsoft
+Edge**, started by the Bridge as a headless child process and driven by the Chrome DevTools Protocol (CDP) over a
+pipe (no debugging port, no WebSocket). Each lane gets its own **in-memory browser context** (no shared cookies,
+nothing written to a profile on disk beyond the throwaway `--user-data-dir`). Site passwords are typed by the
+Bridge, never shown to the agent.
+
+## 2. Final decisions
+
+| # | Decision |
+|---|---|
+| B1 | System Edge only, at its install location (`Program Files\Microsoft\Edge\Application\msedge.exe`; macOS `/Applications/Microsoft Edge.app`; Linux `/opt/microsoft/msedge/msedge`). Held open and hashed by `bridge_os::exe_identity` from the check until the start, and the running image is compared by file ID. Version floor: Chromium major ≥ 120 (`Browser.getVersion`). |
+| B2 | Transport: `--remote-debugging-pipe`. Windows: `--remote-debugging-io-pipes=<read>,<write>` with two anonymous pipes, `CreateProcessW` with `EXTENDED_STARTUPINFO_PRESENT` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (only the two child ends inherited), `CREATE_SUSPENDED \| CREATE_NO_WINDOW`; the child is assigned to a `KILL_ON_JOB_CLOSE` Job Object **before** `ResumeThread`; child ends closed in the parent. Unix: fd 3/4 via `dup2` in `pre_exec`, own process group, Linux `PR_SET_PDEATHSIG`. Messages are JSON ended by `\0`; every call has a timeout, the first reply 20 s. |
+| B3 | Flags: `--headless=new --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-sync --disable-component-update --disable-component-extensions-with-background-pages --window-size=1280,720`, `--edge-skip-compat-layer-relaunch` (Windows), a temporary `--user-data-dir` in the Bridge data folder. **The Chromium sandbox is never disabled** (a test asserts no `sandbox` switch). |
+| B4 | User agent: `Emulation.setUserAgentOverride` without `HeadlessEdg`/`HeadlessChrome`, with Edge client-hint brands. |
+| B5 | No RAM caps (owner, 2026-12-15): no lane/tab/job memory limit and no refusal on low free RAM. **Idle shutdown stays**: a context closes 5 min after its last use, the browser 1 min after its last context. The browser dies with the Bridge (Job Object / parent death / pipe close). |
+| B6 | `fill_credential`: the agent focuses the field; the Bridge checks and types the sealed value (`Input.insertText`, built in a wiped buffer, never logged) and returns only "done". Checks: page origin matches the entry exactly (`origin.rs`), https with a valid certificate, main frame only, a visible `password`/text input under a hit test at its centre, field type. |
+| B7 | Origin rule: exact `(scheme, ASCII host, port)` after WHATWG parsing (IDNA → punycode, lower case, one trailing dot removed); user info refused; https only for entries. **Wildcard per entry allowed**: `https://*.example.com` matches strict subdomains only (never `example.com` itself), same port. A wildcard over a public suffix (`*.com`, `*.co.kr`, `*.github.io`) is refused. Punycode hosts show a warning with the Unicode form; mixed scripts a stronger one. |
+| B8 | After a credential fill the **context** is locked (owner, 2026-12-15): every http(s) request of every type (page, frame, script, image, `fetch`, XHR, form post, beacon) must go to an origin of the filled site entry or of its `alsoAllowOrigins` list, or it fails (`policy::decide_request`, applied to each `Fetch.requestPaused` on all resource types). `data:`/`blob:` subresources stay allowed. |
+| B9 | **JS evaluation and copy/paste are allowed** (owner, 2026-12-15). So every text returned to an agent (tool results, evaluation results, page text, accessibility tree) passes the value scan of `redact.rs`. Step 4: JavaScript is the tool `browser_script` (no tool name may hold `eval`, SEC-MCP-07). There is no clipboard tool, and `browser_press_key` refuses Ctrl/Meta+C/X/V (`browser.clipboard_refused`): headless Edge uses the PC's own clipboard, so a paste would hand the owner's clipboard to the page. Ctrl+A is allowed. |
+| B10 | Phone approval of a fill, remembered **up to 30 days** per (site entry, agent profile). |
+| B11 | Live view needs only the room's `view` permission (gate `browser_live_view`); remote input is a separate gate (`browser_remote_control`). |
+| B12 | Gates (`features.rs`): `mcp_browser` (needs `mcp_server`), `browser_credentials` (needs `mcp_browser`), `browser_live_view` (needs `mcp_browser`), `browser_remote_control` (needs `browser_live_view`). Build gate `false`, owner switch default off. |
+
+## 3. Public suffix check (wildcards)
+
+No live Public Suffix List is downloaded or bundled. `origin::is_public_suffix` refuses a wildcard base that is
+(a) a single label, (b) in a small embedded list of common multi-label suffixes (Korean second levels and regional
+names, some other ccTLD second levels, and common private hosting suffixes such as `github.io`, `herokuapp.com`,
+`azurewebsites.net`, `cloudfront.net`, `vercel.app`), or (c) a generic second level under a two-letter country
+code (`co.`, `com.`, `or.`, `ne.`, `ac.`, `go.`, `gov.`, `edu.`, `org.`, `net.`, ...). The list is incomplete
+by nature: a suffix missing from it only means a too-wide wildcard can be saved, and the PC shows the pattern
+before saving. Refusing a legitimate `*.example.co` style name is fail-safe (the owner adds exact entries).
+
+## 4. Residual risks (open)
+
+1. **JS + clipboard allowed → the value scan has limits.** `redact.rs` masks the value, its ASCII case changes,
+   reversal, JSON escaping, URL/percent encoding, hex, and Base64 (both alphabets, all three alignments inside
+   longer text). It does **not** catch any other transform (XOR, char codes, splitting, compression,
+   encryption, one character per call), a case change of non-ASCII letters, or the value rendered as text in a
+   **screenshot or the live view**. Worse, page JavaScript run by the agent can read `input.value` and send it to
+   a server. After a fill, every http(s) request of the context is held to the filled site (B8), so that path
+   needs the site itself (or an `alsoAllowOrigins` entry) to receive it. WebSocket and WebRTC traffic is not
+   seen by CDP `Fetch`; it goes through the egress proxy (item 7). **Step 5: each context has its own proxy**
+   (`Target.createBrowserContext{proxyServer}`) with a `ContextLock`: after a fill it refuses every new
+   connection (WebSocket, EventSource, preconnect included) to an origin outside the filled site and its
+   `alsoAllowOrigins`, and cuts the open ones that are outside. A filled credential must still be treated as
+   readable by the agent that asked for the fill (it can read `input.value` and send it to the site itself).
+2. **Wildcard subdomain takeover.** `*.example.com` trusts every present and future subdomain: a dangling DNS
+   record (an expired cloud app, a deleted bucket) or a user-content subdomain lets a third party receive the
+   password. The public suffix check stops only the obvious cases. The PC should warn on every wildcard save.
+3. **Headless detection.** Removing `HeadlessEdg` from the UA and hints does not hide headless mode from
+   fingerprinting (`navigator.webdriver`, missing plugins, GPU and window metrics). Sites may refuse or
+   challenge the login; this is accepted, no stealth patches are applied.
+4. **Handle inheritance: closed (Windows).** No handle is ever inheritable: the child is created suspended with
+   `bInheritHandles = FALSE`, the two pipe ends are duplicated into it, and their values are written over a
+   fixed-width placeholder in its command line before it runs (`launch/windows.rs`). Its environment is an
+   explicit minimal block (system folders, `PATH`, `TEMP`/`TMP` in the profile folder). The earlier spawn lock
+   is gone.
+5. **No Authenticode check yet.** `msedge.exe` is trusted by location (`Program Files`, admin-writable), the hold
+   without write sharing, and the file ID of the running image. A `WinVerifyTrust` check of the Microsoft signer
+   is a TODO in `launch.rs`.
+6. **Linux `PR_SET_PDEATHSIG` follows the spawning thread.** `launch` must be called from a long-lived thread
+   (a Tokio worker, not `spawn_blocking`), or the browser dies early (fails closed). macOS relies on the pipe
+   closing and the process-group kill on drop.
+7. **Egress proxy (closed: names resolving to private addresses, WebSocket, WebRTC, preconnects).** Every
+   connection of the browser goes through `bridge_browser::proxy` (`--proxy-server=http://127.0.0.1:<random
+   port>`, `--proxy-bypass-list=<-loopback>`, `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`). It
+   resolves each name itself, refuses the connection if any address is not public (`policy::is_private_ip`:
+   loopback, RFC 1918, link-local, CGNAT, 192.0.0.0/24, 198.18/15, multicast, 240/4, IPv6 ULA, site-local,
+   multicast, documentation, and the IPv4 inside mapped, NAT64 and 6to4 addresses) or the name is local,
+   unless the owner listed that host and port; connects to the address it checked (no second lookup), never
+   to itself, and answers every proxied http request with `Connection: close` (no reuse for another host).
+   Residual: no per-launch credential (any local process can use the proxy port while it runs; it only lets
+   through what the browser may reach anyway); UDP WebRTC is disabled rather than checked. The after-fill lock
+   applies to proxied connections since step 5 (item 1); `proxyServer` per context must keep working in new
+   Edge versions (the live test checks it).
+8. **Screenshots are not scanned.** A filled user name (or any value the page shows as text) can be read from a
+   `browser_screenshot`. Step 5: once a context has a fill (or the page has a password input), the screenshot is
+   a PNG with every main-frame `input[type=password]` box painted over (`bridge_browser::mask`). Password inputs
+   inside frames are not masked; a user name shown as page text is not.
+9. **Popups, frames and workers are policed, not refused.** Every new target is paused at start
+   (`waitForDebuggerOnStart`, browser level with an explicit filter, and again inside every page, frame and
+   worker session, so nested workers are paused too) until its `Fetch` interception is on; only `page`,
+   `iframe`, `worker`, `shared_worker` and `service_worker` run, any other kind stays paused; one whose set-up
+   fails is closed (pages) or left paused. Checked against the real Edge (`tests/browser_live.rs`): popups to an
+   unlisted origin never connect, a nested dedicated worker runs and its fetch obeys the after-fill lock, a
+   redirect hop is refused. A dedicated worker has no `Fetch` domain in Edge 159 (`Fetch.enable` is not found); its requests are
+   paused by its owner frame's interception, which the live test checks (nested worker fetch after a fill). A
+   same-origin popup opened by a click is reported about 5 s late by Edge (the click returns after it); it is still
+   paused and policed.
+11. **Clipboard.** Ctrl/Meta+C/X/V, Shift+Delete and Ctrl/Shift+Insert are refused as keys; `clipboard-read` and
+   `clipboard-write` are denied per context (`Browser.setPermission`). Page script can still call
+   `document.execCommand('copy')` after a user-like gesture from `browser_click`.
+12. **Huge page values.** A CDP frame over 64 MiB is skipped, not buffered: its call fails
+   (`the page produced too much data`) and the connection stays up. A closed connection marks the browser dead;
+   the manager kills it at once and the next call starts a fresh one. Page text is masked first and then cut to
+   48 KiB for the agent.
+10. **Unix code not compiled here.** `launch/unix.rs` and `bridge_os::parent_death` were written without a Unix
+   target on the development machine; they must be checked on a Mac/Linux host before the gate opens.
+
+## 5. Step 4: daemon manager and MCP tools
+
+- **Profile flag** `mcp.browser` (`McpAccess::browser`, stored as `"browser": true` only when set, wire
+  `AiMcpAccess.browser` optional, CLI `--mcp browser`): **inside the digest**, turning it on needs `재승인`
+  (`mcp_level` 2 > 1), turning it off is a tightening. A run token gets the `browser_*` tools only for such a
+  profile and only while `mcp_server` + `mcp_browser` are in effect (`mcp_cred::allowed_tools`). Every browser
+  tool is `run_only`: a static token never gets one.
+- **Tools** (closed schemas, no identity or path field): `browser_navigate`, `browser_history`,
+  `browser_snapshot` (`a11y` with element refs `n<backendNodeId>`, or `text`), `browser_screenshot` (MCP image
+  content, JPEG 1280x720), `browser_click` (ref or x/y), `browser_focus`, `browser_type`, `browser_press_key`,
+  `browser_scroll`, `browser_select`, `browser_wait`, `browser_tabs` (at most 8), `browser_close`,
+  `browser_list_sites` (empty until the credential store exists), `browser_script`. Read-only (not refused by
+  the emergency lock's mutating check, though every tool is refused while locked): snapshot, screenshot, wait,
+  list_sites. The audit stays the one `tool_called` entry.
+- **URL rules** (`policy.rs`): https pages; http and loopback/private/link-local/local names only for origins the
+  owner listed (none yet); `file:`, `data:`, `javascript:`, `blob:`, `chrome:`, `edge:`, `devtools:`,
+  `view-source:` refused as pages; user info refused. Checked before a navigation and for every request the
+  browser makes (redirects, links, subresources). Downloads denied; no permission granted; dialogs dismissed.
+- **Lifetime** (`browser/manager.rs`): one browser started by the first call that needs it (as its own task, so a
+  slow start only times out that call), a fresh `profile-<random>` folder under `<data>/browser` (older ones are
+  removed first); one in-memory context per `(lane room, session)`, calls one at a time in arrival order,
+  `driver` None/Agent/Human (Human unused: `browser.human_driving`). A context closes when its session loses
+  the token (session end, room deletion, profile/agent/device revocation, MCP off: `LaneSessionsEnded`, called
+  by `McpCred` after its lock is released), after 5 min without a call, or on `browser_close`; the browser exits
+  1 min after its last context. Emergency lock and Bridge exit: killed at once, profile folder removed. Every
+  call ends within 8 s (`browser.timeout`). Page text (snapshot, title, URL, script result, tab list) is scanned
+  for values the Bridge typed into that context and framed between random nonce markers.
+- Built only while the `mcp_browser` build gate is on (on in this build).
+
+## 6. Verification so far
+
+- Unit tests: `cargo test -p bridge-browser --lib` (origin, redaction, CDP framing and a fake browser on in-memory
+  pipes, launch flags, quoting), `cargo test -p bridge-os --lib` (Job Object kills its child on drop and on
+  terminate), `cargo test -p bridge-rooms --lib features`.
+- Manual, opt-in: `cargo test -p bridge-browser --test edge_live -- --ignored` starts the real system Edge,
+  navigates to a `data:` page, takes a JPEG and a PNG screenshot, checks the page UA has no `Headless`, and checks
+  that dropping the handle kills the process.
+- Step 4 unit tests: `bridge-browser` `policy` (scheme, host, after-fill decisions), `bridge-browser` `launch::windows` (pipe argument width, environment block),
+  `bridge-browser` `proxy` (targets, a real proxied round trip, `Connection: close`), `cdp` (an oversized frame is
+  skipped), `bridge-rooms` `exec_profile` (the flag is inside the digest only when set), `bridge-storage`
+  `exec_profiles`, `bridge-admin` (`AiMcpAccess` optional key), `bridge-daemon` `browser::tests` (fake engine:
+  lazy start, URL refusals before any start, clipboard keys, idle eviction and browser exit, busy contexts kept,
+  emergency kill and profile wipe, lane-end cleanup, human driver, timeout, stop, nonce framing and masking of
+  snapshot/script/title, no start after an emergency lock during a start, no immediate retry of a failed start,
+  a dead browser killed at once), `mcp::` (tools/list with the switch, naming test, closed schemas, image content),
+  `mcp_cred` (browser tools only for browser profiles; every revocation path tells the manager), `rooms::exec`
+  (turning the browser on needs the word).
+- Live, opt-in: `cargo test -p bridge-daemon --test browser_live -- --ignored --nocapture` drives the real system
+  Edge through the MCP tool entry point against local test servers (owner-listed loopback origins): every tool,
+  nonce framing and masking, popups, downloads denied, WebSocket/preconnect to an unlisted origin never
+  connecting, nested worker and redirect hops, the after-fill lock, human driver, idle exit, kill on drop, no
+  leftover `msedge` or profile folder.
+
+## 7. Step 5: saved logins (credentials)
+
+Built behind the `browser_credentials` build gate (on) and the device permission `browser.credential` (not
+granted by default; the owner gives it on the PC device list or `agettalk-admin device permission <id>
+browser.credential on`).
+
+- **Store** (`bridge-storage/src/browser.rs`, schema 6): table `browser_site` (id `site-<32 hex>`, label, up to 8
+  origin entries, user name and password, allowed agents ≤ 32, flags `headed`, `httpAllowed` (always false from
+  the PC), `alsoAllowOrigins` ≤ 8, `tosChecked`, revision, creation time) and `browser_approval` (remembered phone
+  approvals, bound to the site id **and revision**, a digest of its origins, the agent id, its profile digest and
+  the device; at most 30 days). Rows are sealed like every row (AES-GCM, AAD = store, schema, table, row id);
+  `Debug` hides the values; neither table goes into a backup. An edit is compare-and-set on the revision; **any**
+  edit (label, origins, `alsoAllowOrigins`, flags, values, agents) drops the site's approvals in the same commit
+  (session approvals too: they also bind the revision); the emergency lock drops every approval, and while it is
+  on the store itself refuses a new approval or site write (decided under the same lock, so an approval signed
+  before the lock and written after it does not get in). Revoking the approving device, or taking
+  `browser.credential` from it, drops its approvals in the same commit; a fill also checks that the approving
+  device is still active and holds the permission (stored and session approvals).
+- **PC only** (admin commands `browserSiteList/Add/Edit/Remove`, `browserApprovalRevoke`; GUI screen
+  "저장된 로그인"; CLI `agettalk-admin browser-site list|add|edit|remove|revoke`): the values are typed masked in
+  the dialog (`Expect::SiteSecret`, wiped buffers, a new widget id per dialog) and sent once; never shown again.
+  A user name or password has **3 characters at least** (`SITE_SECRET_MIN_CHARS`, checked at entry and by the
+  daemon's decoder): a shorter value would be masked wherever its characters appear in what the agent reads.
+  Origins are checked with `bridge_browser::origin` on both sides (https only, `*.domain` subdomains only, no
+  wildcard over a public suffix); punycode hosts are shown in both forms, mixed scripts get a look-alike warning,
+  every wildcard a subdomain warning. Saving needs `로그인 저장` typed and the terms checkbox; removing
+  `로그인 삭제`. Adding and editing are refused during the emergency lock; removing and revoking are not. Audit:
+  `configChanged browserSite=<id> change=added|edited|removed` and `browserCredentialApproval ... by=pc`, never a
+  value, a label or an origin.
+- **Phone approval**: approve-v1 kind `browser.credential` (PROTOCOL §13.9): `cwd` = `site:<siteId>`, `text` =
+  the closed format of `bridge_rooms::browser_cred` (site id, revision, label, each origin ASCII and Unicode, agent
+  id, remember scope `session|1d|7d|30d`). Vectors: `browserVectors` in `docs/security/approve-v1-vectors.json`
+  (Rust and Dart checked; Kotlin/Swift know the kind but keep it **off**, so they refuse it).
+- **Fill** (`browser_fill_credential{site, field}`, `browser/manager.rs`, `cdp_engine.rs`): the page is checked
+  **first** against the site's origins (`CredBackend::page_plan`: gate, lock, agent allowed, no approval looked
+  at), so the phone is never asked for a fill the page would refuse; then the backend checks that an approval
+  holds (else it asks the phone and answers `browser.cred_approval_pending`; one open request per site and agent
+  across its runs, and after a rejection the run is not asked again for 60 s), and the page is checked again with
+  the approved plan. The page checks run in an isolated world: focused element in the main frame, page origin
+  matches an entry, https (or an owner-listed http origin for a site with `httpAllowed`), document loaded
+  (`location.href` without its `#fragment` equals the frame tree's URL, so `#/login` routes work) and secure
+  context, and for https the tab's `Security.visibleSecurityStateChanged` state is known and `secure`/`neutral`/
+  `info` without a certificate error; a visible enabled editable input of the right type (password field for
+  the password, text/email/tel for the user name) under a hit test at its centre. Then the context is **locked
+  first** (requests and proxied connections), both values are added to the redactor, the field is registered for
+  masking (it stays masked even if the insert fails), emptied by a property set (no `select()`, no page handler),
+  checked to still be the focused node, and the value is typed with `Input.insertText` and verified by its length.
+  **Certificate warnings**: click, focus, type, key, select and script are refused on a tab with a certificate
+  error and on the browser's error pages, so the agent can not press through (`thisisunsafe`, "Proceed", the
+  page's own controller). **Masking fails closed**: a screenshot is not given when any box can not be computed
+  (box model, frame tree, world, script, more than 64 password fields); a filled field gone from the document or
+  not rendered needs no box. A live-view frame is dropped likewise (also when its scan ran out of budget). Result: `done`, or one error code (`browser.cred_origin`,
+  `browser.cred_insecure`, `browser.cred_loading`, `browser.cred_no_field`, `browser.cred_frame`,
+  `browser.cred_hidden`, `browser.cred_field_type`, `browser.cred_readonly`, `browser.cred_changed`,
+  `browser.cred_verify`, `browser.cred_failed`, and the backend's `browser.cred_*`). Audit
+  `browserCredentialFill site= field= agent= scheme= host= port= ok=` (no value).
+- **Not built / residual**: the signed card text does not list `alsoAllowOrigins` (the approval binds the
+  revision, so a later change of them ends it, but the phone does not show them at signing); a pending navigation
+  is seen only through `readyState` and the URL; between the last focus check and the insert the page's own
+  timers could still move the focus (mitigated by lock-first and masking before the insert); session-only
+  approvals are not listed on the PC (they end with the run, a lock, a site edit or the device; the phone can
+  revoke them); a certificate state of `neutral` (mixed passive content) is accepted.
+- **Tests**: `bridge-storage` (no plaintext on disk, AAD binding, compare-and-set, migration 5→6),
+  `bridge-rooms` (vectors, closed format, gate), `bridge-daemon` fake-engine fill tests, `bridge-admin` protocol,
+  `admin-view` form and dialog, and the ignored live tests `credential_fill_on_the_real_edge` /
+  `credential_fill_refuses_a_wrong_origin_on_the_real_edge` / `credential_fill_hash_routes_and_certificate_errors_on_the_real_edge`
+  (a self-signed https server: the warning can not be pressed through and nothing is filled on it) in
+  `tests/browser_live.rs`; `bridge-browser` proxy test of a body after `100 Continue`.
+
+## 8. Step 6: live view (daemon)
+
+Built behind the `browser_live_view` build gate (on; needs `mcp_browser`). Wire format: PROTOCOL §13.10.
+
+- **Hub** (`bridge-daemon/src/browser/live.rs`, `LiveHub`): per lane session context, the agent, its driver
+  (`agent` while a tool call runs, 2 s linger), the current tab's state and the last frame (memory only). Views
+  are per device (one each) and name (room, agent); the newest context of that agent in the room is shown. The
+  screencast of a context runs exactly while a view of it is open and the feature is in effect. Pacing per device:
+  one frame in flight (next after the ack or 2 s), ≤ 4 fps (2–5), the newest wins, a frame the outbox refuses is
+  tried again later (never queued); a view with a frame unacked for 30 s is closed. Rights (`room.read`, the
+  room's `view`) and the switch are read again for every state and frame sent.
+- **Rooms side** (`orch_wire/browser_view.rs`): the port (ACL, switch, emergency lock, volatile outbox send with no
+  sequence), the commands `browser.view.open|close|ack`, the capabilities `browser.view.v1` and
+  `browser.credential.v1`, and `activity.watch{browser:true}` (an old phone never asks, so never gets either
+  event).
+- **Engine** (`cdp_engine.rs`, `ViewCore`): `Page.startScreencast` JPEG q50 ≤ 800 wide, acked at once,
+  single latest-wins slot, one worker. Each frame: a scan in the isolated world `agettalk-view` (password inputs
+  with a value, the boxes of filled fields, text nodes whose text the redactor changes); nothing to mask and no
+  secrets in the run → the browser's JPEG as it is (≤ 180 KiB, else the quality and then the width step down);
+  otherwise `Page.captureScreenshot` PNG between two scans, dropped if the scroll changed, both scans' boxes
+  painted, scaled and encoded by `bridge_browser::mask::masked_jpeg` (own baseline JPEG encoder
+  `bridge_browser::jpeg`, no new dependency) with quality 50/35/20 then width × 3/4 down to 320 to stay under
+  180 KiB. Navigation and loading events feed `browser.state` (origin only, title cleaned and redacted). The
+  action overlay: click point, typed text (`••••` when the text was redacted, the target is a password field or a
+  filled field, or that could not be checked), named keys only, `fill` without text.
+- **Hooks for later**: `Driver::Human` and the `human` state exist; nothing sets them.
+- **Residual risks**: text inside iframes, shadow DOM, canvas or images is not scanned (a password field's dots
+  are covered because the field is); a secret split across text nodes or transformed by script is not matched;
+  the page can change between the two scans and the capture (scroll is checked, other layout changes are not; the
+  fast path relies on the 300 ms window and the change events, so a page that reveals text by its own script
+  without any of them is only covered when the run has secrets or a password field has a value);
+  frames are not encrypted beyond the WebSocket's TLS; the screencast follows the current tab only.
+- **Tests**: `browser::live_tests` (state only to viewers that asked, one frame in flight and retry after a full
+  queue, size and JPEG checks, rights and switch read per frame, one view per device, screencast stop with the
+  last view and after 30 s without ack, overlay scaling and cleaning), `ai_tests::group::browser_view` (the real
+  `Live`: capability, old phone gets nothing, `perm.denied`/`proto.invalid`/`agent.not_invited`, unsequenced
+  events, ack without answer, loss of `view` ends the view, close stops the screencast), `bridge-browser` mask
+  and jpeg tests (a fully masked frame equals the fill colour, shrink to fit or drop, decoder-checked sample).
+  Live: `tests/browser_live.rs::live_view_on_the_real_edge` (ignored; the real Edge on loopback: masked frames
+  of a page with a filled password input, sizes match the JPEG, a last `off` and no more frames after the right
+  goes).
+- **Review fixes (2026-12-16)**:
+  - A view the Bridge ends (rights, switch, emergency lock, 30 s without ack) gets a last `browser.state` `off`
+    with no origin or title; the tick reads every open view's rights (a static page sends no frames); an open
+    view gets its state again every 5 s, and the phone shows "연결 끊김" after 15 s of silence.
+  - Fast path only for a fresh frame: < 300 ms in the slot, no navigation, load, tab switch, agent action or fill
+    from 300 ms before it came until after its scan, and its `scrollOffset` equal to the scan's; anything else
+    takes the PNG path. A fill that starts while a frame is looked at drops that frame.
+  - The scan never cuts a text short: a text that does not fit the budget, > 4000 texts or > 64 password inputs
+    set `over` and drop the frame. A filled field that is gone (`No node`) or not rendered (`Could not compute
+    box model`) adds no box, the same as `mask_rects` for screenshots; any other `DOM.getBoxModel` error drops
+    the frame.
+  - Approvals: `browser.credential.list` lists, and `.revoke` accepts, only approvals of the room's agents.
+  - `device_gone` keeps a view whose device is back on a new WebSocket; `last_state` is cleared with the switch
+    off and on `all_closed`; an action from before the open is not drawn on the first frame; `one-time-code`,
+    `current-password`, `new-password` and `cc-*` fields count as secret for the typed overlay.
+  - Phone: frames are decoded through a held image provider that is evicted from the image cache when replaced,
+    on close and on lock; the ack goes after the new frame is decoded and the next frame is drawn; the room's
+    disposal and leaving the chat screen send `browser.view.close`; the JPEG's SOF must match `w`/`h`.
+
+## 9. Step 7: phone (Flutter)
+
+- **Wire** (`apps/mobile/lib/protocol/ai_browser.dart`): strict decoding of `browser.state`, `browser.frame`,
+  `browser.credential.request|update|approvals` (closed fields, `v: 1`, no nulls). `browser.state`: origin
+  `scheme://host[:port]` only, cleaned title ≤ 80, `off` carries no origin or title. `browser.frame`: base64 JPEG
+  ≤ 180 KiB starting `FF D8 FF` and ending `FF D9`, sides 1–4096, action click (x/y inside the frame) or
+  type/key (text ≤ 80, no hiding characters) or fill (no text). A credential request is accepted only if its
+  signing text can be rebuilt for every scope offered.
+- **Gates**: `activity.watch{browser:true}` and the view only with `browser.view.v1` (on `ai.activity.v1`);
+  the `browser.credential` kind is signable only while `browser.credential.v1` is announced
+  (`ApproveV1Gates.signableWith`); otherwise a challenge for it is refused like any gated kind.
+- **Work row** (`ui/widgets/talk_browser_widgets.dart`, `TalkBrowserStrip` above the status strip):
+  "● <agent> 브라우저 조작 중 · <origin>" (or 페이지 여는 중 / 브라우저 열림); tap opens the view sheet.
+- **View sheet** (view only): sends `browser.view.open` after its first frame is drawn and `browser.view.ack`
+  after each frame is painted; `Image.memory` with `gaplessPlayback` and `cacheWidth`; click ring and typed text
+  overlay, "일부 가림" when the Bridge masked the frame, "브라우저 닫힘" on `off`. It closes the view (and sends
+  `browser.view.close`) on dismiss, the app leaving the foreground, the app lock and link loss. Frames live only
+  in the controller's single view slot (memory); the lock also forgets every origin.
+- **Saved-login card**: above the composer (not in the timeline, nothing stored): label, each origin in
+  Unicode and punycode (a warning when they differ), the agent, scope chips 이번 실행만 / 1일 / 7일 / 30일
+  (only those the Bridge offers). Approve → `browser.credential.approve{scope}` → `approval.challenge` is
+  matched against the request (request id, `site:<siteId>`, agent, full text rebuilt for the chosen scope) →
+  the existing sign sheet. The key button in the app bar lists and revokes remembered approvals.
+- **Not verified here**: iPhone runtime (privacy overlay over the sheet, lifecycle on a real lock); Kotlin and
+  Swift still refuse `browser.credential` (no change, Swift not compiled here).
+- **Tests**: `test/protocol/ai_browser_test.dart`, `test/session/ai_talk_browser_test.dart`,
+  `test/ui/talk_browser_ui_test.dart`.
+
+## 10. Linux and macOS install notes (not verified, owner decision open)
+
+The agent browser needs the **system Microsoft Edge**; the Bridge never downloads or bundles a browser. All four gates
+are off, and the Unix launch code (`launch/unix.rs`, `bridge_os::parent_death`) has never been compiled or run (§4
+item 10).
+
+- **Browser path.** The candidates are fixed in `launch.rs`: Linux `/opt/microsoft/msedge/msedge` (the binary, not
+  the `microsoft-edge` wrapper script, which `.deb`/`.rpm` installs of Edge put next to it), macOS
+  `/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge`. A browser anywhere else is not used.
+- **Open owner decision: other Chromium builds.** On Linux the only candidate is
+  `/opt/microsoft/msedge/msedge`. Google Chrome, Chromium, Brave or a distribution package are **not**
+  candidates. Adding one means a new path in `candidates()`, the same hold-and-hash identity check, and the version
+  floor (Chromium major ≥ 120); it also changes the user-agent brands (B4) and the live-test baseline (Edge 159).
+  Until the owner decides, a Linux host without Edge from Microsoft's package has no agent browser.
+- **Sandbox and AppArmor.** The Chromium sandbox is never disabled (B3, a test asserts it). On Ubuntu 23.10 and later
+  the kernel setting `kernel.apparmor_restrict_unprivileged_userns=1` can make Edge's sandbox fail to start
+  for an unprivileged user; the usual fix is an AppArmor profile for
+  `/opt/microsoft/msedge/msedge` that the owner adds (check what the package ships). Do not "fix" it with `--no-sandbox` or by turning the restriction
+  off for the whole machine: the Bridge refuses to add that switch, and a failed start only makes the browser tools
+  answer with an error. Containers without user namespaces fail the same way. This note is from the design, not
+  from a run on Linux.
+- **Headless Linux.** Only the headless mode runs (`--headless=new`). The `headed` site flag has no meaning on a
+  host without a display and is not honored there; there is no virtual display. The live view works through
+  screencast and needs no display.
+- **Process lifetime.** Linux: own process group, `PR_SET_PDEATHSIG` (follows the spawning thread, §4 item 6),
+  killed with the group on drop. macOS: relies on pipe closing and the process-group kill (no parent-death signal).
+  A hard kill of the Bridge on macOS may leave the browser until its pipe read fails.
+- **Resources.** Edge needs shared memory (`/dev/shm`) and about the RAM of a normal browser; there is no cap
+  (B5). On a small VPS or a container with a small `/dev/shm`, pages may crash; the manager kills a dead browser and
+  starts a fresh one at the next call.
+- **Before any gate opens on Unix:** compile and run `launch/unix.rs`, run `tests/browser_live.rs` and
+  `edge_live.rs` on a Linux host and a Mac, and record the results in SECURITY_TEST_RESULTS.

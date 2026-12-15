@@ -83,6 +83,17 @@ class HelloPayload {
 
   bool get supportsAiActivity => supportsAiGroup && capabilities.contains(capAiActivity);
 
+  /// 에이전트 브라우저 실시간 보기(PROTOCOL.md §13.10, `ai.activity.v1` 필요). 기능이 켜져 있을 때만 알린다.
+  /// 이것을 알리지 않는 Bridge 에는 `browser.view.*`·`activity.watch{browser}` 를 보내지 않는다.
+  static const String capBrowserView = 'browser.view.v1';
+
+  /// 저장된 로그인 사용 승인(PROTOCOL.md §13.9). 알릴 때만 `browser.credential` 서명을 켠다.
+  static const String capBrowserCredential = 'browser.credential.v1';
+
+  bool get supportsBrowserView => supportsAiActivity && capabilities.contains(capBrowserView);
+  bool get supportsBrowserCredential =>
+      supportsAiGroup && capabilities.contains(capBrowserCredential);
+
   static const int maxPermissions = 64;
 
   /// SSH·DB 방 기능 (PROTOCOL.md §10.1, §10.8).

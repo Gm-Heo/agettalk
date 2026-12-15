@@ -53,6 +53,10 @@ pub mod perm {
     pub const ROOM_WRITE: &str = "room.write";
     pub const ROOM_APPROVE: &str = "room.approve";
     pub const ROOM_CREATE: &str = "room.create";
+    /// Approve, on the phone, that the Bridge types a saved login into an agent's browser
+    /// (design `agent-browser.md` step 5). Never granted by default; the owner grants it on
+    /// the PC.
+    pub const BROWSER_CREDENTIAL: &str = "browser.credential";
 
     /// Default grant for a newly paired device. `room.create` is NOT granted by default.
     pub fn default_grant() -> Vec<String> {

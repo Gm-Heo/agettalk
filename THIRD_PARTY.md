@@ -73,6 +73,20 @@ libsqlite3-sys가 컴파일하는 SQLCipher, SQLite, libtomcrypt C 코드는 cra
 스케줄은 `schedule.rs`의 tzdb 표지가 바뀌면 다음 실행 시각을 원래 의도에서 다시 계산합니다. 첫 빌드 전 라이선스는
 crates.io에서 다시 확인하세요(`jiff-tzdb` 1.0.0 원본의 `Cargo.toml`에서 라이선스 `Unlicense OR MIT` 확인함).
 
+## 에이전트 브라우저 (bridge-browser)
+
+루트 `Cargo.toml`의 `[workspace.dependencies]`에서 정확한 버전으로 고정하고 `crates/bridge-browser`만 씁니다(소유자
+승인 2026-12-15, [agent-browser.md](docs/design/agent-browser.md)). 세 crate 모두 다른 의존성의 전이 의존성으로 이미
+`Cargo.lock`에 있던 같은 버전이라 새로 내려받는 코드는 없습니다. WebSocket crate는 쓰지 않습니다(CDP는 파이프).
+
+| crate | 버전 | 라이선스 | 용도 |
+|---|---|---|---|
+| `url` | 2.5.9 | MIT OR Apache-2.0 | 로그인 정보 입력의 출처 규칙(`origin.rs`): WHATWG URL 해석, IDNA로 ASCII 호스트 |
+| `idna` | 1.1.0 | MIT OR Apache-2.0 | punycode 호스트의 유니코드 표시와 혼합 문자 경고 |
+| `percent-encoding` | 2.3.2 | MIT OR Apache-2.0 | 값 검사 가림(`redact.rs`)의 URL 인코딩 형태 |
+
+브라우저 자체는 번들하지 않습니다. 사용자의 PC에 설치된 Microsoft Edge를 실행합니다.
+
 ## 관리 GUI 알림 영역 아이콘 (Windows, B2)
 
 `apps/desktop/Cargo.toml`의 `[target.'cfg(windows)'.dependencies]`에서 정확한 버전으로 고정합니다(소유자 승인

@@ -68,6 +68,8 @@ use tokio::sync::mpsc;
 
 use super::super::seq::{self, SeqIn};
 use super::super::{AiLive, ai_event};
+use crate::browser::BrowserManager;
+use crate::browser::cdp_engine::CdpEngine;
 use crate::mcp::Binding;
 use crate::mcp::backend::{
     AgentEntry, AgentPost, GroupMessage, GroupPort, MessagePage, OrchSlot, OrchToolBackend,
@@ -93,7 +95,12 @@ use crate::sched::ports::{DraftOrigin, FirePort, OriginMessage, SchedSink, Sched
 use crate::sched::{SchedDeps, SchedError, SchedSlot, SchedSlotBackend, Scheduler};
 use bridge_protocol::schedule_frames::{self, ScheduleCommand};
 
+mod browser_cred;
+mod browser_view;
 mod confirm;
+
+pub(crate) use browser_cred::SiteStore;
+pub(crate) use browser_view::VIEW_COMMANDS_PER_MINUTE;
 
 /// Lane signals waiting for the orchestrator (a full queue drops the signal; the dispatcher's
 /// watchdog then ends the run in `needs_confirmation`, never a second write).
@@ -118,6 +125,14 @@ pub(crate) struct OrchStartup {
     /// The store's schedule records and `history.db`'s occurrence claim
     /// (`sched::ports::StorageSched`); `None`: no scheduler.
     pub(crate) sched_store: Option<Arc<dyn SchedStore>>,
+    /// `<data>/browser`, the agent browser's folder (design `agent-browser.md`); `None`: no
+    /// agent browser. Used only while the `mcp_browser` build gate is on.
+    pub(crate) browser_dir: Option<std::path::PathBuf>,
+    /// The store's saved logins (step 5); `None`: no credential fill.
+    pub(crate) browser_store: Option<Arc<dyn SiteStore>>,
+    /// **Tests only**: an agent browser (a fake engine) whatever the build gate.
+    #[cfg(test)]
+    pub(crate) browser_for_test: Option<Arc<BrowserManager>>,
 }
 
 /// A `delegation.approve` challenge: the task, the device, the binding it was issued for (used
@@ -202,6 +217,17 @@ pub(crate) struct OrchWire {
     /// The Bridge is shutting down ([`Live::stop_scheduler`]): no orchestrator or scheduler is
     /// built from now on, and a scheduler published while the stop came is stopped.
     stopped: AtomicBool,
+    /// The agent browser, when its build gate is on (stopped with the scheduler at exit).
+    browser: Option<Arc<BrowserManager>>,
+    /// The saved logins' requests and session approvals ([`browser_cred`]).
+    browser_creds: Mutex<browser_cred::BrowserCreds>,
+    /// Outstanding `browser.credential` challenges.
+    browser_signs: Mutex<HashMap<String, browser_cred::BrowserSign>>,
+    /// The store's saved logins.
+    site_store: Option<Arc<dyn SiteStore>>,
+    /// **Tests only**: the live view counts as in effect (its build gate is off in this build).
+    #[cfg(test)]
+    live_view_forced: AtomicBool,
 }
 
 /// See [`OrchWire::late`]. `None` once used (or never given: no history, so never built).
@@ -225,6 +251,11 @@ impl OrchWire {
 
     pub(crate) fn gate(&self) -> &Arc<OwnerFeatureGate> {
         &self.gate
+    }
+
+    /// Whether the saved-login fill (`browser_credentials`) is in effect.
+    pub(crate) fn browser_credentials_on(&self) -> bool {
+        self.gate.effective(Feature::BrowserCredentials)
     }
 
     /// The scheduler, when one was built.
@@ -311,13 +342,47 @@ impl Live {
             // Text holding a live token is never posted, passed on or read back.
             .with_tokens(registry.clone()),
         );
-        let state = Arc::new(McpState::new(
+        // The agent browser: built only while its build gate is on; then still inert until a
+        // run token of a `mcp.browser` profile calls a tool. Its contexts end with their lane
+        // session's token (every revocation path, the emergency lock included).
+        let browser = s
+            .browser_dir
+            .filter(|_| bridge_rooms::features::build_enabled(Feature::McpBrowser))
+            .map(|dir| {
+                BrowserManager::new(
+                    Arc::new(CdpEngine::default()),
+                    dir,
+                    crate::browser::Limits::default(),
+                )
+            });
+        #[cfg(test)]
+        let browser = browser.or_else(|| s.browser_for_test.clone());
+        let browser = browser.inspect(|m| {
+            let c = Arc::downgrade(&cred);
+            m.set_live_probe(Arc::new(move |lane: &str, session: &str| {
+                c.upgrade().is_some_and(|c| c.is_live(lane, session))
+            }));
+            cred.set_sessions_ended(m.clone());
+            m.set_cred_backend(Arc::new(browser_cred::GroupCred {
+                live: weak.clone(),
+                profiles: profiles.clone(),
+            }));
+            // The live view (step 6): the room's ACL, the switch, the outbox.
+            m.live_hub().set_port(Arc::new(browser_view::GroupViewPort {
+                live: weak.clone(),
+            }));
+        });
+        let mut state = McpState::new(
             registry.clone(),
             gate.clone(),
             backend,
             Arc::new(LogAudit),
             locked,
-        ));
+        );
+        if let Some(m) = &browser {
+            state = state.with_browser(Arc::new(m.clone()));
+        }
+        let state = Arc::new(state);
         let Some(runtime) = McpRuntime::new(registry.clone(), gate.clone(), cred.clone(), state)
         else {
             return false;
@@ -340,6 +405,12 @@ impl Live {
                 cred: cred.clone(),
             }),
             stopped: AtomicBool::new(false),
+            browser,
+            browser_creds: Mutex::default(),
+            browser_signs: Mutex::default(),
+            site_store: s.browser_store,
+            #[cfg(test)]
+            live_view_forced: AtomicBool::new(false),
         });
         if ai.group.orch.set(wire.clone()).is_err() {
             return false;
@@ -498,6 +569,9 @@ impl Live {
         fence(Ordering::SeqCst);
         if let Some(s) = w.scheduler() {
             s.stop();
+        }
+        if let Some(b) = &w.browser {
+            b.stop();
         }
     }
 
@@ -1537,6 +1611,11 @@ pub(crate) fn is_task_command(kind: &str) -> bool {
 /// The confirm card's answer command (PROTOCOL §13.7).
 pub(crate) fn is_confirm_command(kind: &str) -> bool {
     bridge_protocol::messages::CONFIRM_COMMAND_TYPES.contains(&kind)
+}
+
+/// The saved-login answers (PROTOCOL §13.9).
+pub(crate) fn is_browser_cred_command(kind: &str) -> bool {
+    bridge_protocol::messages::BROWSER_CREDENTIAL_COMMAND_TYPES.contains(&kind)
 }
 
 fn orch_error(e: OrchError, crid: &str) -> ServerEvent {

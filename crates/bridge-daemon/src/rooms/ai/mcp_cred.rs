@@ -37,7 +37,7 @@ pub mod gemini;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use bridge_pty::env::McpEnv;
 use time::OffsetDateTime;
@@ -58,6 +58,22 @@ pub const SESSION_TOKEN_LIFETIME: time::Duration = time::Duration::days(3650);
 pub trait McpProfileFlags: Send + Sync {
     /// The profile's `mcp:on`.
     fn mcp_on(&self, profile_id: &str) -> bool;
+
+    /// The profile's `mcp.browser` (inside the digest; design `agent-browser.md`): its lane
+    /// tokens also get the browser tools while `mcp_browser` is in effect. Default: never.
+    fn browser_on(&self, _profile_id: &str) -> bool {
+        false
+    }
+}
+
+/// Told when lane sessions lose their token, so what belongs to them goes too (the agent
+/// browser's contexts, `crate::browser`). Called after `McpCred`'s own lock is released, on
+/// every revocation path.
+pub trait LaneSessionsEnded: Send + Sync {
+    /// These `(lane room, session)` pairs ended.
+    fn ended(&self, sessions: &[(String, String)]);
+    /// Every lane session ended. `emergency`: the emergency lock (T74) is the reason.
+    fn ended_all(&self, emergency: bool);
 }
 
 /// Every profile `mcp:off`.
@@ -172,10 +188,12 @@ pub struct LaneStart<'a> {
     pub started_by: &'a str,
 }
 
-/// The tools a lane token may use: those whose switches are all in effect.
-pub fn allowed_tools(features: &dyn FeatureGate) -> BTreeSet<String> {
+/// The tools a lane token may use: those whose switches are all in effect; the browser tools
+/// only for a profile with `mcp.browser` (`browser`).
+pub fn allowed_tools(features: &dyn FeatureGate, browser: bool) -> BTreeSet<String> {
     Tool::ALL
         .into_iter()
+        .filter(|t| browser || !t.is_browser())
         .filter(|t| t.features().iter().all(|f| features.enabled(f)))
         .map(|t| t.name().to_owned())
         .collect()
@@ -204,6 +222,8 @@ pub struct McpCred {
     features: Arc<dyn FeatureGate>,
     profiles: Arc<dyn McpProfileFlags>,
     state: Mutex<State>,
+    /// Set once, when the agent browser is wired (`set_sessions_ended`).
+    ended: OnceLock<Arc<dyn LaneSessionsEnded>>,
 }
 
 impl fmt::Debug for McpCred {
@@ -228,6 +248,32 @@ impl McpCred {
             features,
             profiles,
             state: Mutex::new(State::default()),
+            ended: OnceLock::new(),
+        }
+    }
+
+    /// Who is told when lane sessions lose their token. Once; a second call is ignored.
+    pub fn set_sessions_ended(&self, hook: Arc<dyn LaneSessionsEnded>) {
+        let _ = self.ended.set(hook);
+    }
+
+    /// Whether `session_id` of `lane_room_id` still has its live token.
+    pub fn is_live(&self, lane_room_id: &str, session_id: &str) -> bool {
+        self.lock()
+            .live
+            .get(lane_room_id)
+            .is_some_and(|l| l.session_id == session_id)
+    }
+
+    fn tell_ended(&self, sessions: &[(String, String)]) {
+        if let (Some(h), false) = (self.ended.get(), sessions.is_empty()) {
+            h.ended(sessions);
+        }
+    }
+
+    fn tell_ended_all(&self, emergency: bool) {
+        if let Some(h) = self.ended.get() {
+            h.ended_all(emergency);
         }
     }
 
@@ -249,6 +295,10 @@ impl McpCred {
             s.live.clear();
             self.registry.revoke_all();
         }
+        drop(s);
+        if off {
+            self.tell_ended_all(false);
+        }
     }
 
     /// A token for this lane start, or `None` (nothing is set on the child): MCP not in effect,
@@ -267,16 +317,36 @@ impl McpCred {
         {
             return None;
         }
-        let allowed = allowed_tools(&*self.features);
+        let allowed = allowed_tools(&*self.features, self.profiles.browser_on(start.profile_id));
+        let mut replaced = None;
         let mut s = self.lock();
+        let session = self.issue_locked(&mut s, start, scope, allowed, &mut replaced);
+        drop(s);
+        if let Some(old) = replaced {
+            self.tell_ended(&[old]);
+        }
+        session
+    }
+
+    /// [`Self::issue`] under the lock. `replaced`: the previous session of the lane whose token
+    /// went, to be told once the lock is released.
+    fn issue_locked(
+        self: &Arc<Self>,
+        s: &mut State,
+        start: LaneStart<'_>,
+        scope: &LaneMcpScope,
+        allowed: BTreeSet<String>,
+        replaced: &mut Option<(String, String)>,
+    ) -> Option<McpSession> {
         if s.emergency {
             return None;
         }
         let url = s.url.clone()?;
-        if let Some(old) = s.live.remove(start.lane_room_id) {
+        *replaced = s.live.remove(start.lane_room_id).map(|old| {
             self.registry
                 .revoke_session(start.lane_room_id, &old.session_id);
-        }
+            (start.lane_room_id.to_owned(), old.session_id)
+        });
         let binding = Binding {
             lane_room_id: start.lane_room_id.to_owned(),
             session_id: start.session_id.to_owned(),
@@ -388,6 +458,8 @@ impl McpCred {
             s.live.remove(lane_room_id);
         }
         self.registry.revoke_session(lane_room_id, session_id);
+        drop(s);
+        self.tell_ended(&[(lane_room_id.to_owned(), session_id.to_owned())]);
     }
 
     fn revoke_where(&self, f: impl Fn(&str, &Live) -> bool) -> usize {
@@ -402,7 +474,11 @@ impl McpCred {
             s.live.remove(room);
             self.registry.revoke_session(room, &l.session_id);
         }
-        gone.len()
+        drop(s);
+        let pairs: Vec<(String, String)> =
+            gone.into_iter().map(|(r, l)| (r, l.session_id)).collect();
+        self.tell_ended(&pairs);
+        pairs.len()
     }
 
     /// Root change, room deletion, group removal: the tokens of these lanes.
@@ -431,7 +507,10 @@ impl McpCred {
     pub fn revoke_all(&self) -> usize {
         let mut s = self.lock();
         s.live.clear();
-        self.registry.revoke_all()
+        let n = self.registry.revoke_all();
+        drop(s);
+        self.tell_ended_all(false);
+        n
     }
 
     /// The emergency lock (T74, SEC-MCP-08): **every** token goes, lane tokens (ro and rw) and
@@ -443,7 +522,10 @@ impl McpCred {
         let mut s = self.lock();
         s.emergency = true;
         s.live.clear();
-        self.registry.revoke_all()
+        let n = self.registry.revoke_all();
+        drop(s);
+        self.tell_ended_all(true);
+        n
     }
 
     pub fn on_emergency_cleared(&self) {
@@ -954,5 +1036,96 @@ mod tests {
             assert!(!shown.contains(&t), "{shown}");
             assert!(!shown.contains("47123"), "{shown}");
         }
+    }
+
+    /// The browser tools: only a profile with `mcp.browser`, only while `mcp_browser` is on.
+    #[test]
+    fn browser_tools_only_for_browser_profiles() {
+        struct Browser;
+        impl McpProfileFlags for Browser {
+            fn mcp_on(&self, _: &str) -> bool {
+                true
+            }
+            fn browser_on(&self, p: &str) -> bool {
+                p == "web"
+            }
+        }
+        let with = |features: Arc<dyn FeatureGate>, profile: &str| {
+            let c = Arc::new(McpCred::new(
+                Arc::new(TokenRegistry::new()),
+                features,
+                Arc::new(Browser),
+            ));
+            c.set_url(Some(URL.into()));
+            let s = c.issue(start("l", "s", profile), &scope("a", "p")).unwrap();
+            let b = c.registry().lookup(&token_of(&s)).unwrap();
+            b.allowed_tools
+                .iter()
+                .filter(|t| t.starts_with("browser_"))
+                .count()
+        };
+        let mut on = vec![
+            feature::MCP_SERVER,
+            feature::MCP_READ,
+            feature::MCP_POST,
+            feature::MCP_BROWSER,
+        ];
+        assert_eq!(with(gate(&on), "web"), 15);
+        assert_eq!(with(gate(&on), "plain"), 0);
+        on.pop();
+        assert_eq!(with(gate(&on), "web"), 0);
+        // The default flags never give them.
+        assert!(!NoMcpProfiles.browser_on("web"));
+    }
+
+    /// Every revocation path tells the hook, after the lock is released (the hook calls back
+    /// into `is_live`, which would deadlock otherwise).
+    #[test]
+    fn revocations_tell_the_sessions_ended_hook() {
+        #[derive(Default)]
+        struct Hook {
+            cred: OnceLock<std::sync::Weak<McpCred>>,
+            seen: Mutex<Vec<String>>,
+        }
+        impl LaneSessionsEnded for Hook {
+            fn ended(&self, sessions: &[(String, String)]) {
+                let c = self.cred.get().unwrap().upgrade().unwrap();
+                for (l, s) in sessions {
+                    assert!(!c.is_live(l, s));
+                    self.seen.lock().unwrap().push(format!("{l}/{s}"));
+                }
+            }
+            fn ended_all(&self, emergency: bool) {
+                self.seen.lock().unwrap().push(format!("all:{emergency}"));
+            }
+        }
+        let c = cred(all_on(), vec!["a"]);
+        let hook = Arc::new(Hook::default());
+        hook.cred.set(Arc::downgrade(&c)).unwrap();
+        c.set_sessions_ended(hook.clone());
+        let take = || std::mem::take(&mut *hook.seen.lock().unwrap());
+
+        let s = c.issue(start("l1", "s1", "a"), &scope("a", "p")).unwrap();
+        assert!(c.is_live("l1", "s1"));
+        drop(s);
+        assert_eq!(take(), ["l1/s1"]);
+        // A new session of the lane ends the old one.
+        let s1 = c.issue(start("l1", "s2", "a"), &scope("a", "p")).unwrap();
+        let s2 = c.issue(start("l1", "s3", "a"), &scope("a", "p")).unwrap();
+        assert_eq!(take(), ["l1/s2"]);
+        assert_eq!(c.revoke_rooms(&["l1".into()]), 1);
+        assert_eq!(take(), ["l1/s3"]);
+        drop((s1, s2));
+        take();
+        let _s = c.issue(start("l2", "s4", "a"), &scope("a", "p")).unwrap();
+        assert_eq!(c.revoke_profile("a"), 1);
+        assert_eq!(take(), ["l2/s4"]);
+        c.revoke_all();
+        assert_eq!(take(), ["all:false"]);
+        c.on_emergency_lock();
+        assert_eq!(take(), ["all:true"]);
+        c.on_emergency_cleared();
+        c.set_url(None);
+        assert_eq!(take(), ["all:false"]);
     }
 }

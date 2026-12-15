@@ -309,6 +309,12 @@ String? talkOrchErrorLabel(String code) => switch (code) {
   'approval.kind_gated' => '이 앱 버전은 아직 이 승인에 서명하지 않습니다 (PC에서 처리하세요)',
   'approval.unsolicited' => '요청하지 않은 승인이 와서 무시했습니다',
   'approval.no_key' => '이 기기에 승인 키가 없습니다',
+  // 에이전트 브라우저(§13.9·§13.10).
+  'browser.view_rate' => '잠시 뒤에 다시 여세요',
+  'agent.not_invited' => '이 채팅방의 에이전트가 아닙니다',
+  'browser.cred_unknown_approval' => '이미 지워진 승인입니다',
+  'browser.cred_unavailable' => 'Bridge의 저장된 로그인을 지금 읽지 못했습니다',
+  'approval.stale' => '이 요청은 더 이상 승인할 수 없습니다',
   _ => null,
 };
 

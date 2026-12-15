@@ -82,6 +82,7 @@ pub fn needs_console(cmd: &Cmd) -> bool {
         || crate::settings_run::needs_console(cmd)
         || crate::activity_run::needs_console(cmd)
         || crate::backup_run::needs_console(cmd)
+        || matches!(cmd, Cmd::BrowserSite(b) if crate::browser_site_run::needs_console(b))
 }
 
 /// Runs one command. `Help` is handled by the caller.
@@ -124,7 +125,8 @@ pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>) -> Code {
         | Cmd::ProfileSensitive { .. }
         | Cmd::Backup { .. }
         | Cmd::Ai(_)
-        | Cmd::Mcp(_) => {}
+        | Cmd::Mcp(_)
+        | Cmd::BrowserSite(_) => {}
         // `program` handles it before any admin target exists.
         #[cfg(target_os = "linux")]
         Cmd::UnlockKeys => return Code::Usage,
@@ -156,6 +158,7 @@ pub async fn run(cmd: &Cmd, ctx: &mut Ctx<'_>) -> Code {
         | Cmd::Retention(_)
         | Cmd::ServerKey(_)
         | Cmd::KeyReplace { .. } => crate::activity_run::run(cmd, ctx, s).await,
+        Cmd::BrowserSite(b) => crate::browser_site_run::run(b, ctx, s).await,
         Cmd::ProfileSensitive { .. } | Cmd::Backup { .. } => {
             crate::backup_run::run(cmd, ctx, s).await
         }

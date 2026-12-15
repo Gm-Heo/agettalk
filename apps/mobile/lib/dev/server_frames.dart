@@ -39,6 +39,7 @@ String helloFrame({
   bool aiOrch = false,
   bool aiSched = false,
   bool aiActivity = false,
+  List<String> extraCaps = const [],
 }) => serverFrame('hello', {
   'deviceId': deviceId,
   'bridgeId': bridgeId,
@@ -59,6 +60,8 @@ String helloFrame({
     if (historyEpoch != null && aiGroup && aiSched) 'ai.sched.v1',
     // lane 의 도구 목록(§12.2 `activity.watch`). ai.group.v1 위에서만 의미가 있다.
     if (historyEpoch != null && aiGroup && aiActivity) 'ai.activity.v1',
+    // 그 밖(시험·개발용, 예: `browser.view.v1`).
+    ...extraCaps,
   ],
 });
 

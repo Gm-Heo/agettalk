@@ -66,6 +66,17 @@ enum ApprovalSigningInput {
   static let kinds: Set<String> = Set([
     "ssh.connect", "ssh.exec", "db.connect", "db.query", "db.export", "ai.approve",
   ]).union(orchKinds)
+  /// `browser.credential` (PROTOCOL.md §13.9): known, but gated off with the Rust
+  /// `browser_credentials` build gate and Dart `ApproveV1Gates`: **not** in `kinds`, so it is
+  /// refused (`invalid_argument`). Its field rules below already apply.
+  static let browserKinds: Set<String> = ["browser.credential"]
+
+  /// §13.9: `site:` + `site-` + 32 lowercase hex.
+  static func isBrowserCwd(_ s: String) -> Bool {
+    let b = Array(s.utf8)
+    guard b.count == 5 + 5 + 32, s.hasPrefix("site:site-") else { return false }
+    return b[10...].allSatisfy { c in (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66) }
+  }
   /// §13.2: an orchestration approval's `cwd` is `project:<name>`, never a path.
   static let orchCwdPrefix = "project:"
   /// `project:` + a project name of at most 128 bytes (Dart `OrchChallengeLimits.maxCwdBytes`).
@@ -88,6 +99,10 @@ enum ApprovalSigningInput {
       !orchKinds.contains(f.kind)
         || (f.keyId.isEmpty && f.keyFingerprint.isEmpty && f.hostKey.isEmpty
           && f.cwd.hasPrefix(orchCwdPrefix) && f.cwd.utf8.count <= orchMaxCwdBytes),
+      // PROTOCOL.md §13.9: no key, no host key, `cwd` = `site:<siteId>`.
+      !browserKinds.contains(f.kind)
+        || (f.keyId.isEmpty && f.keyFingerprint.isEmpty && f.hostKey.isEmpty
+          && isBrowserCwd(f.cwd)),
       // L3: the key's fingerprint comes exactly with its id.
       f.keyId.isEmpty == f.keyFingerprint.isEmpty,
       f.keyFingerprint.isEmpty || isOpenSshFingerprint(f.keyFingerprint)
@@ -225,6 +240,7 @@ enum ApprovalPrompt {
     case "delegation.approve": return "위임 작업"
     case "schedule.approve": return "스케줄 등록"
     case "agent.confirm": return "에이전트 확인 요청 답"
+    case "browser.credential": return "저장된 로그인 사용"
     default: return "작업"
     }
   }

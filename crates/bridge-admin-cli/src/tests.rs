@@ -802,9 +802,20 @@ fn network_and_permission_commands_parse() {
         grant,
         Cmd::Permission {
             device: DeviceId::parse(id).unwrap(),
+            permission: bridge_admin::proto::GrantablePermission::RoomCreate,
             granted: true
         }
     );
+    let browser = ok(&["device", "permission", id, "browser.credential", "on"]);
+    assert!(matches!(
+        browser,
+        Cmd::Permission {
+            permission: bridge_admin::proto::GrantablePermission::BrowserCredential,
+            granted: true,
+            ..
+        }
+    ));
+    assert!(needs_console(&browser));
     assert!(needs_console(&grant));
     let take = ok(&["device", "permission", id, "room.create", "off"]);
     assert!(!needs_console(&take));

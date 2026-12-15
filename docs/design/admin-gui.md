@@ -305,6 +305,16 @@ The AI group in the menu gains `AI 예약` (`Screen::Schedules`, short name `예
 - The daemon in this build always sends `lastRun` and `reason` empty (the table shows "none"). CLI subcommands do not exist yet.
 - Tests: `admin-view` `tests/schedule_tests.rs` (allowed actions per state, delete phrase, table cells, wording — also included in `all_texts`, reading the list, the dialogs for the three changes, result wording), desktop `screen_tests.rs::schedule_screen` (menu and reading, other list's buttons disabled, a click only opens the dialog, resume disabled while locked).
 
+### 3.17 Saved logins — PC screen (agent browser step 5, 2026-12-15)
+
+The AI group in the menu gains `저장된 로그인` (`Screen::BrowserSites`, short name `로그인`, `ui/browser_sites.rs`); the rules and wording are `admin_view::browser_site` and `text.rs` (`BROWSER_SITE*`). It reads `browserSiteList` (never a value: only whether a user name and a password are set) and the participants (to pick agents).
+
+- **Form** (no value in it): name, origins (one per line, https only, `*.domain` for subdomains, no wildcard over a public suffix; checked with `bridge_browser::origin`), origins allowed after a fill, agents, headed, and the terms checkbox. Punycode hosts are shown in both forms; mixed scripts get a look-alike warning; every wildcard gets a subdomain warning.
+- **Dialog**: the user name and the password are typed there, masked (`Expect::SiteSecret`, a new widget id per dialog, wiped when it closes); then `로그인 저장` typed. An edit asks for a value only when "새로 입력" is ticked and is bound to the listed revision. Removing needs `로그인 삭제`; revoking a remembered phone approval is the button only.
+- Saving loosens (refused during the emergency lock); removing and revoking narrow.
+- The device list gains "로그인 승인 권한 주기/빼기" for `browser.credential` (default not granted), with its own warning and `yes` prompt.
+- CLI: `agettalk-admin browser-site list|add|edit|remove|revoke` and `device permission <id> browser.credential on|off`, through the same dialog.
+
 ### 3.10 Actions allowed per connection state
 | State | Display | Allowed actions |
 |---|---|---|

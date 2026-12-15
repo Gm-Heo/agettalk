@@ -215,7 +215,13 @@ fn rate_limited(cmd: &Command) -> bool {
         | Command::ScheduleList(_)
         | Command::SchedulePause(_)
         | Command::ScheduleResume(_)
-        | Command::ScheduleDelete(_) => true,
+        | Command::ScheduleDelete(_)
+        // Step 5: the agent browser's saved logins (PC only).
+        | Command::BrowserSiteList(_)
+        | Command::BrowserSiteAdd(_)
+        | Command::BrowserSiteEdit(_)
+        | Command::BrowserSiteRemove(_)
+        | Command::BrowserApprovalRevoke(_) => true,
         Command::DeviceRevoke(_)
         | Command::EmergencyLock(_)
         | Command::Shutdown(_)
@@ -447,7 +453,13 @@ fn dispatch(shared: &Arc<Shared>, request: &Request, now: Instant) -> Step {
         | Command::ScheduleList(_)
         | Command::SchedulePause(_)
         | Command::ScheduleResume(_)
-        | Command::ScheduleDelete(_) => return Step::Config,
+        | Command::ScheduleDelete(_)
+        // The saved logins (step 5): the store, answered there too.
+        | Command::BrowserSiteList(_)
+        | Command::BrowserSiteAdd(_)
+        | Command::BrowserSiteEdit(_)
+        | Command::BrowserSiteRemove(_)
+        | Command::BrowserApprovalRevoke(_) => return Step::Config,
     };
     Step::Answer(answer)
 }
@@ -493,6 +505,31 @@ async fn config_change(shared: &Shared, request: &Request) -> Answer {
         let result = match tokio::time::timeout(config::CHANGE_LIMIT, task).await {
             Ok(result) => result,
             Err(_) if mcp_read => internal(),
+            Err(_) => error(ErrorCode::ConfigSaveUnknown),
+        };
+        return reply(shared, result);
+    }
+    // The agent browser's saved logins (step 5): admitted here, then waited for.
+    let browser_read = matches!(request.cmd, Command::BrowserSiteList(_));
+    let is_browser = browser_read
+        || matches!(
+            request.cmd,
+            Command::BrowserSiteAdd(_)
+                | Command::BrowserSiteEdit(_)
+                | Command::BrowserSiteRemove(_)
+                | Command::BrowserApprovalRevoke(_)
+        );
+    if is_browser {
+        let task = match shared.admitted() {
+            None => None,
+            Some(_admitted) => super::browser_sites::change(&shared.bridge, &request.cmd),
+        };
+        let Some(task) = task else {
+            return reply(shared, internal());
+        };
+        let result = match tokio::time::timeout(config::CHANGE_LIMIT, task).await {
+            Ok(result) => result,
+            Err(_) if browser_read => internal(),
             Err(_) => error(ErrorCode::ConfigSaveUnknown),
         };
         return reply(shared, result);

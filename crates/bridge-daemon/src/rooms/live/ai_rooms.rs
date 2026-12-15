@@ -526,6 +526,9 @@ impl Live {
                 // `ai.orch.v1` / `ai.sched.v1` only while the orchestrator / scheduler exists and
                 // its gates are in effect (PROTOCOL §13; the owner's switches, default off).
                 caps.extend(ai.orch_capabilities());
+                // The agent browser's live view and saved logins, while their gates are in
+                // effect (design agent-browser.md steps 6 and 7).
+                caps.extend(ai.browser_capabilities());
             }
         }
         caps
@@ -597,6 +600,8 @@ impl AiLive {
         // Its `activity.watch` ends with its last WebSocket (a leaf mutex: fine under the
         // outbox's).
         self.activity_device_gone(device);
+        // Its live view too (on a task inside: not under the outbox's mutex).
+        self.browser_view_device_gone(device);
     }
 
     pub(crate) fn stop_for_delete(&self, room: &str) {

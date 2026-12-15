@@ -2555,6 +2555,11 @@ fn no_other_command_takes_the_arguments_of_a_forced_shutdown() {
             Command::SchedulePause(_) => "schedulePause",
             Command::ScheduleResume(_) => "scheduleResume",
             Command::ScheduleDelete(_) => "scheduleDelete",
+            Command::BrowserSiteList(_) => "browserSiteList",
+            Command::BrowserSiteAdd(_) => "browserSiteAdd",
+            Command::BrowserSiteEdit(_) => "browserSiteEdit",
+            Command::BrowserSiteRemove(_) => "browserSiteRemove",
+            Command::BrowserApprovalRevoke(_) => "browserApprovalRevoke",
         };
         assert_eq!(known, name);
         // With any other spelling, or with the arguments of a forced stop, it doesn't decode.
@@ -2755,7 +2760,10 @@ fn unrecognized_permissions_are_sent_or_counted_but_never_look_known() {
         d.permissions.push("room.read"); // a duplicate isn't another permission
     });
     assert_eq!(device.permissions.as_slice().len(), MAX_PERMISSIONS);
-    assert_eq!(device.permissions_omitted as usize, 44 - MAX_PERMISSIONS);
+    assert_eq!(
+        device.permissions_omitted as usize,
+        40 + Permission::ALL.len() - MAX_PERMISSIONS
+    );
     for known in Permission::ALL {
         let label = Label::from(*known);
         assert!(device.permissions.as_slice().contains(&label), "{known:?}");
@@ -4670,7 +4678,9 @@ fn every_command_is_a_read_or_a_change() {
             | Command::McpDetect(_)
             | Command::McpPreview(_)
             // P4e: the store, read only.
-            | Command::ScheduleList(_) => Effect::Read,
+            | Command::ScheduleList(_)
+            // Step 5: the store, read only (no value is read out).
+            | Command::BrowserSiteList(_) => Effect::Read,
             // They write the store and change what can connect or approve.
             Command::ProfileCreate(_)
             | Command::ProfileUpdate(_)
@@ -4724,7 +4734,12 @@ fn every_command_is_a_read_or_a_change() {
             // P4e: a schedule record and its audit entry.
             | Command::SchedulePause(_)
             | Command::ScheduleResume(_)
-            | Command::ScheduleDelete(_) => Effect::Change,
+            | Command::ScheduleDelete(_)
+            // Step 5: a sealed site record, an approval, their audit entries.
+            | Command::BrowserSiteAdd(_)
+            | Command::BrowserSiteEdit(_)
+            | Command::BrowserSiteRemove(_)
+            | Command::BrowserApprovalRevoke(_) => Effect::Change,
         };
         assert_eq!(effect(&request.cmd), expected, "{name}");
     }
@@ -9745,6 +9760,10 @@ fn the_mcp_wire_names_are_the_daemon_names() {
             "mcp_approval_request",
             "standing_approvals",
             "cli_reg_auto_apply",
+            "mcp_browser",
+            "browser_credentials",
+            "browser_live_view",
+            "browser_remote_control",
             "phone_attach",
         ]
     );
@@ -10194,4 +10213,113 @@ fn what_each_refusal_of_a_schedule_command_means() {
     assert!(not_run("scheduleList", "rateLimited"));
     assert!(!not_run("scheduleList", "itemNotFound"));
     assert!(!not_run("scheduleList", "configLocked"));
+}
+
+// ---- The agent browser's saved logins (step 5) -----------------------------------------------
+
+const SITE_ID: &str = "site-0123456789abcdef0123456789abcdef";
+
+fn browser_commands() -> Vec<(&'static str, String)> {
+    let body = r#""label":"Bank","origins":["https://bank.example","https://*.login.example"],"allowedAgents":["exec-0123456789abcdef0123456789abcdef"],"headed":false,"alsoAllowOrigins":[],"tosChecked":true"#;
+    vec![
+        ("browserSiteList", r#"{"browserSiteList":{}}"#.to_owned()),
+        (
+            "browserSiteAdd",
+            format!(r#"{{"browserSiteAdd":{{{body},"username":"u-MARK","password":"p-MARK"}}}}"#),
+        ),
+        (
+            "browserSiteEdit",
+            format!(
+                r#"{{"browserSiteEdit":{{"siteId":"{SITE_ID}","expectedRevision":2,{body},"username":null,"password":"p-MARK"}}}}"#
+            ),
+        ),
+        (
+            "browserSiteRemove",
+            format!(r#"{{"browserSiteRemove":{{"siteId":"{SITE_ID}"}}}}"#),
+        ),
+        (
+            "browserApprovalRevoke",
+            r#"{"browserApprovalRevoke":{"approvalId":"bap-1"}}"#.to_owned(),
+        ),
+    ]
+}
+
+#[test]
+fn browser_site_commands_decode_strictly_and_never_show_a_value() {
+    for (name, cmd) in browser_commands() {
+        let doc = req_doc(&cmd);
+        let parsed = decode_request(doc.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(parsed.cmd.wire_name(), name);
+        assert!(!format!("{parsed:?}").contains("MARK"), "{name}");
+        let expected = if name == "browserSiteList" {
+            Effect::Read
+        } else {
+            Effect::Change
+        };
+        assert_eq!(effect(&parsed.cmd), expected, "{name}");
+        let body = cmd.find(":{").unwrap() + 2;
+        let comma = if cmd[body..].starts_with('}') { "" } else { "," };
+        for key in ["httpAllowed", "value", "deviceId"] {
+            let extra = format!(r#"{}"{key}":1{comma}{}"#, &cmd[..body], &cmd[body..]);
+            assert!(decode_request(req_doc(&extra).as_bytes()).is_err(), "{extra}");
+        }
+    }
+    let judge = |name: &str, code: &str| {
+        let (_, cmd) = browser_commands().into_iter().find(|(n, _)| *n == name).unwrap();
+        let reply = decode_response(error_doc(code).as_bytes()).unwrap();
+        judge_reply(SentRequest::of(&parse_request(&cmd)), reply)
+    };
+    let not_run = |name: &str, code: &str| matches!(judge(name, code), Attempt::NotRun(_));
+    // The lock refuses adding and editing (they widen), not removing or revoking.
+    assert!(not_run("browserSiteAdd", "configLocked"));
+    assert!(not_run("browserSiteEdit", "configLocked"));
+    assert!(!not_run("browserSiteRemove", "configLocked"));
+    assert!(!not_run("browserApprovalRevoke", "configLocked"));
+    assert!(not_run("browserSiteAdd", "invalidSetting"));
+    assert!(not_run("browserSiteEdit", "itemNotFound"));
+    // Answers: only their own command.
+    let saved = |done: &str, v: &str| {
+        format!(r#"{{"configSaved":{{"change":{{"{done}":{v}}},"save":"saved"}}}}"#)
+    };
+    let changed = format!(r#"{{"siteId":"{SITE_ID}","revision":3}}"#);
+    let answers = [
+        ("browserSiteAdd", saved("browserSiteAdded", &changed)),
+        ("browserSiteEdit", saved("browserSiteEdited", &changed)),
+        (
+            "browserSiteRemove",
+            saved("browserSiteRemoved", &format!(r#"{{"siteId":"{SITE_ID}"}}"#)),
+        ),
+        (
+            "browserApprovalRevoke",
+            saved("browserApprovalRevoked", r#"{"approvalId":"bap-1"}"#),
+        ),
+        (
+            "browserSiteList",
+            r#"{"browserSiteList":{"sites":[],"approvals":[],"credentialsOn":false}}"#.to_owned(),
+        ),
+    ];
+    for (command, cmd) in browser_commands().into_iter().chain(commands()) {
+        let sent = SentRequest::of(&parse_request(&cmd));
+        for (owner, ok) in &answers {
+            let reply = decode_response(ok_doc(ok).as_bytes()).unwrap();
+            assert_eq!(sent.may_answer(reply.instance_id, &reply.result), *owner == command, "{command} {owner}");
+        }
+    }
+}
+
+/// B4: a user name or password of one or two characters is refused at entry (it would be masked
+/// wherever those characters appear); empty means none.
+#[test]
+fn a_site_secret_has_three_characters_at_least() {
+    use bridge_admin::proto::{SITE_SECRET_MIN_CHARS, SiteSecret};
+    use zeroize::Zeroizing;
+    let new = |s: &str| SiteSecret::new(Zeroizing::new(s.to_owned()));
+    assert_eq!(SITE_SECRET_MIN_CHARS, 3);
+    assert!(new("").is_ok_and(|s| s.is_empty()));
+    for short in ["a", "ab", "éé"] {
+        assert!(new(short).is_err(), "{short}");
+    }
+    for ok in ["abc", "ééé", "pässwörd"] {
+        assert!(new(ok).is_ok(), "{ok}");
+    }
 }

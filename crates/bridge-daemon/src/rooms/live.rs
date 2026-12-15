@@ -627,6 +627,11 @@ impl Outbox {
         self.lock().sockets.get(device).cloned().unwrap_or_default()
     }
 
+    /// `device` has a WebSocket registered now.
+    pub(crate) fn has_socket(&self, device: &str) -> bool {
+        self.lock().sockets.get(device).is_some_and(|l| !l.is_empty())
+    }
+
     /// Never waits: a full queue drops the event (lifecycle events; the phone re-reads state
     /// with `room.list`). Pending gaps go first, if the queue takes them.
     fn try_send(&self, device: &str, ev: ServerEvent) {
@@ -779,6 +784,21 @@ impl Outbox {
             }
         }
         self.flush_ai_gaps();
+    }
+
+    /// A volatile event without a sequence (the agent browser's live view, design step 6):
+    /// never waits, never recorded as a gap, not logged when dropped (a frame a second). Each
+    /// WebSocket of the device that owes nothing gets it if its queue has room. `true`: at least
+    /// one took it.
+    pub(crate) fn try_send_volatile(&self, device: &str, ev: &ServerEvent) -> bool {
+        debug_assert!(ev.sequence.is_none());
+        let mut any = false;
+        for (id, s) in self.senders(device) {
+            if self.flush_ai_gap(id, &s) && s.try_send(ev.clone()).is_ok() {
+                any = true;
+            }
+        }
+        any
     }
 
     /// `room`'s input is unlocked again: a `history.unavailable` still owed for it is stale.
@@ -1771,6 +1791,10 @@ impl Live {
                 // An `agent.confirm` challenge is the confirm card's (PROTOCOL §13.7).
                 Some(ai) if ai.owns_confirm_challenge(&a.challenge_id) => {
                     Some(ai.confirm_sign(self, rec, a, crid))
+                }
+                // A `browser.credential` challenge is the saved logins' (PROTOCOL §13.9).
+                Some(ai) if ai.owns_browser_challenge(&a.challenge_id) => {
+                    Some(ai.browser_sign(self, rec, a, crid))
                 }
                 _ => self.approval_sign(device, a, crid),
             },

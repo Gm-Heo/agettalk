@@ -637,10 +637,11 @@ pub(crate) fn record_with(p: &ExecProfileView<'_>) -> ExecProfileRecord {
         cwd_policy: a.content.cwd_policy.as_str().to_owned(),
         model: a.content.model.clone(),
         model_args: a.content.model_args.clone(),
-        mcp: a
-            .content
-            .mcp
-            .map(|m| McpAccessRecord { on: m.on, rw: m.rw }),
+        mcp: a.content.mcp.map(|m| McpAccessRecord {
+            on: m.on,
+            rw: m.rw,
+            browser: m.browser,
+        }),
         ..record_of(p.profile())
     }
 }
@@ -789,7 +790,11 @@ fn agent_of(r: &ExecProfileRecord) -> Result<AgentEntry, RoomError> {
         cwd_policy: CwdPolicy::parse(&r.cwd_policy)?,
         model: r.model.clone(),
         model_args: r.model_args.clone(),
-        mcp: r.mcp.map(|m| McpAccess { on: m.on, rw: m.rw }),
+        mcp: r.mcp.map(|m| McpAccess {
+            on: m.on,
+            rw: m.rw,
+            browser: m.browser,
+        }),
     };
     check_agent_content(&content)?;
     Ok(AgentEntry {
@@ -1629,7 +1634,7 @@ impl ExecBook {
                     } else {
                         "none"
                     },
-                    ["off", "on"][usize::from(mcp_level(content.mcp).min(1))],
+                    ["off", "on", "browser"][usize::from(mcp_level(content.mcp).min(2))],
                 );
                 Ok(ExecPlan::Write(Box::new(ExecWrite {
                     op: StoreOp::Update {
@@ -2556,6 +2561,7 @@ mod tests {
         let bad = content(Some(McpAccess {
             on: false,
             rw: true,
+            browser: false,
         }));
         assert_eq!(
             book.plan(&ExecChange::content(id.clone(), bad, plain, None), &|_| {
@@ -2571,7 +2577,14 @@ mod tests {
                 .unwrap(),
         );
         assert!(w.changes_content() && !w.tightening);
-        assert_eq!(w.record.mcp, Some(McpAccessRecord { on: true, rw: true }));
+        assert_eq!(
+            w.record.mcp,
+            Some(McpAccessRecord {
+                on: true,
+                rw: true,
+                browser: false,
+            })
+        );
         assert!(w.note.detail.as_deref().unwrap().ends_with("mcp=on"));
         book.apply(w);
         let d_on = book.registry().get(&id).unwrap().digest();
@@ -2581,11 +2594,34 @@ mod tests {
         let p = again.registry().get(&id).unwrap();
         assert_eq!((p.mcp(), p.digest()), (Some(McpAccess::RW), d_on));
         assert_eq!(*p.state(), ExecProfileState::Approved);
+        // On → the browser tools: the word again, a new digest; back to plain on: no word.
+        let br = content(Some(McpAccess::RW_BROWSER));
+        let w = write(
+            book.plan(&confirm_of(&book, &br, d_on), &|_| false)
+                .unwrap(),
+        );
+        assert!(!w.tightening);
+        assert!(w.record.mcp.as_ref().is_some_and(|m| m.browser));
+        assert!(w.note.detail.as_deref().unwrap().ends_with("mcp=browser"));
+        book.apply(w);
+        let d_br = book.registry().get(&id).unwrap().digest();
+        assert_ne!(d_br, d_on);
+        let w = write(
+            book.plan(
+                &ExecChange::content(id.clone(), on.clone(), d_br, None),
+                &|_| false,
+            )
+            .unwrap(),
+        );
+        assert!(w.tightening);
+        book.apply(w);
+        assert_eq!(book.registry().get(&id).unwrap().digest(), d_on);
         // A legacy `rw: false` (stored before 2026-12-10) is the same permission: no word,
         // its own digest; then off narrows. Both are written at once.
         let legacy = content(Some(McpAccess {
             on: true,
             rw: false,
+            browser: false,
         }));
         for (lower, level) in [(legacy, "on"), (content(None), "off")] {
             let seen = book.registry().get(&id).unwrap().digest();
@@ -2777,7 +2813,11 @@ mod tests {
             (Some("claude"), "claude")
         );
         // MCP on from the start (owner decision 2026-12-10), inside the first digest.
-        assert_eq!(record.mcp, Some(McpAccessRecord { on: true, rw: true }));
+        assert_eq!(record.mcp, Some(McpAccessRecord {
+                on: true,
+                rw: true,
+                browser: false,
+            }));
         let (second, digest) = (record.profile_id.clone(), record.digest);
         book.apply(w);
         // The digest does not bind the metadata: the one of the default agent content of a CLI

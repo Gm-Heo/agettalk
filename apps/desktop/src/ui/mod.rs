@@ -3,6 +3,7 @@
 
 pub mod agent_icon;
 pub mod audit;
+pub mod browser_sites;
 pub mod config;
 pub mod config_dialog;
 pub mod devices;
@@ -239,6 +240,9 @@ pub fn draw(
             Screen::AiChat => config::ai_chat(ui, config_ui, model, now, &mut frame),
             Screen::Mcp => mcp::draw(ui, config_ui, model, now, &mut frame),
             Screen::Schedules => schedule::draw(ui, model, now, &mut frame),
+            Screen::BrowserSites => {
+                browser_sites::draw(ui, &mut config_ui.browser_site, model, now, &mut frame)
+            }
             Screen::SshKeys => config::ssh_keys(ui, config_ui, model, now, &mut frame),
             Screen::HostKeys => config::host_keys(ui, model, now, &mut frame),
             Screen::ApprovalKeys => config::approval_keys(ui, model, now, &mut frame),

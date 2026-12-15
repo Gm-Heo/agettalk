@@ -20,6 +20,7 @@
 //!   single mutex, which makes every check-and-transition below atomic.
 
 pub mod acl;
+pub mod browser_cred;
 pub mod challenge;
 pub mod classify_sh;
 pub mod classify_sql;

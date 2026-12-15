@@ -121,6 +121,7 @@ name = "admin-view"
 version = "0.1.0"
 dependencies = [
  "bridge-admin",
+ "bridge-browser",
  "bridge-rooms",
  "serde_json",
  "zeroize",
@@ -701,12 +702,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge-browser"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bridge-os",
+ "idna",
+ "libc",
+ "percent-encoding",
+ "png",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "bridge-daemon"
 version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
  "bridge-admin",
+ "bridge-browser",
  "bridge-daemon",
  "bridge-os",
  "bridge-protocol",
@@ -737,6 +757,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

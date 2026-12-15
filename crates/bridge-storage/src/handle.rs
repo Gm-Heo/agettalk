@@ -466,6 +466,58 @@ impl StoreHandle {
         self.run(|s| Ok(s.mcp_registrations())).await
     }
 
+    /// Add or replace a saved browser login, with one audit entry (schema 6).
+    pub async fn put_browser_site(
+        &self,
+        record: crate::browser::BrowserSiteRecord,
+        expected_revision: Option<u64>,
+        note: crate::db::AuditNote,
+    ) -> Result<(), StoreError> {
+        self.run(move |s| s.put_browser_site(record, expected_revision, note))
+            .await
+    }
+
+    /// Remove a saved browser login and its approvals; `false` if there was none.
+    pub async fn remove_browser_site(
+        &self,
+        id: &str,
+        note: crate::db::AuditNote,
+    ) -> Result<bool, StoreError> {
+        let id = id.to_string();
+        self.run(move |s| s.remove_browser_site(&id, note)).await
+    }
+
+    /// Remember a phone approval of a browser login fill.
+    pub async fn put_browser_approval(
+        &self,
+        record: crate::browser::BrowserApprovalRecord,
+        note: crate::db::AuditNote,
+    ) -> Result<(), StoreError> {
+        self.run(move |s| s.put_browser_approval(record, note))
+            .await
+    }
+
+    /// Revoke a remembered approval; `false` if there was none.
+    pub async fn remove_browser_approval(
+        &self,
+        id: &str,
+        note: crate::db::AuditNote,
+    ) -> Result<bool, StoreError> {
+        let id = id.to_string();
+        self.run(move |s| s.remove_browser_approval(&id, note))
+            .await
+    }
+
+    pub async fn browser_sites(&self) -> Result<crate::browser::BrowserSites, StoreError> {
+        self.run(|s| Ok(s.browser_sites())).await
+    }
+
+    pub async fn browser_approvals(
+        &self,
+    ) -> Result<crate::browser::BrowserApprovals, StoreError> {
+        self.run(|s| Ok(s.browser_approvals())).await
+    }
+
     /// Mark a CLI version verified, with one audit entry.
     pub async fn set_cli_verified_version(
         &self,

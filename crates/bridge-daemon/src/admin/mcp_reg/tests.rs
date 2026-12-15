@@ -1481,9 +1481,9 @@ async fn the_status_shows_each_connection() {
         other => panic!("{other:?}"),
     };
     let s = status(rig.run(Command::McpStatus(Empty {})).await);
-    assert_eq!(s.features.as_slice().len(), 11);
+    assert_eq!(s.features.as_slice().len(), 15);
     // The phone attachment switch is on by default (design `attachments.md` §12 item 1).
-    let attach = s.features.as_slice()[10];
+    let attach = s.features.as_slice()[14];
     assert_eq!(attach.feature, McpFeature::PhoneAttach);
     assert!(attach.built && attach.owner_on && attach.effective);
     assert_eq!((s.port, s.port_saved), (47123, false));

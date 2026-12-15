@@ -24,6 +24,7 @@
 
 mod accept;
 mod ai;
+mod browser_sites;
 mod config;
 mod health;
 mod limit;

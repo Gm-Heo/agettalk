@@ -235,7 +235,13 @@ enum ChallengeKind {
 
   /// 에이전트 확인 요청의 답 (PROTOCOL §13.2). `text`=`confirm_text`. **게이트**. 휴대폰에는
   /// 아직 이 요청을 만드는 화면이 없다(디코드·서명 입력만 안다).
-  agentConfirm('agent.confirm');
+  agentConfirm('agent.confirm'),
+
+  /// 에이전트 브라우저의 저장된 로그인 입력 승인 (PROTOCOL §13.9, Rust
+  /// `ChallengeKind::BrowserCredential`). `target`=에이전트 이름, `profileId`=에이전트 id,
+  /// `cwd`=`site:<siteId>`, `text`=[browserCredentialText], keyId·hostKey 없음. **게이트**(꺼짐;
+  /// 벡터는 `browserVectors`). 값(사용자 이름·비밀번호)은 휴대폰에 오지 않는다.
+  browserCredential('browser.credential');
 
   const ChallengeKind(this.wire);
   final String wire;
@@ -250,6 +256,16 @@ enum ChallengeKind {
   /// AI 단체방 오케스트레이션의 종류(§13.2). `cwd` 는 `project:<이름>`, keyId·hostKey 없음.
   bool get isOrch =>
       this == delegationApprove || this == scheduleApprove || this == agentConfirm;
+
+  /// 저장된 로그인 승인(§13.9). `cwd` 는 `site:<siteId>`, keyId·hostKey 없음.
+  bool get isBrowser => this == browserCredential;
+}
+
+/// `browser.credential` challenge 의 상한(Rust `browser_cred`).
+abstract final class BrowserChallengeLimits {
+  static const String cwdPrefix = 'site:';
+  static final RegExp siteId = RegExp(r'^site-[0-9a-f]{32}$');
+  static const int maxTargetBytes = 256;
 }
 
 /// 오케스트레이션 challenge 의 상한(Rust `challenge::MAX_COMMAND_TEXT_BYTES`, 프로젝트 이름 128 B).
@@ -903,6 +919,27 @@ class ApprovalChallenge extends RoomPayload {
         );
       }
     }
+    if (kind.isBrowser) {
+      // §13.9: `site:<siteId>`. keyId·hostKey 는 와이어에 없다.
+      if (!cwd.startsWith(BrowserChallengeLimits.cwdPrefix) ||
+          !BrowserChallengeLimits.siteId
+              .hasMatch(cwd.substring(BrowserChallengeLimits.cwdPrefix.length))) {
+        throw const ProtocolException.invalid(
+          'approval.challenge.cwd: must be site:<siteId> for browser.credential',
+        );
+      }
+      if (r.has('keyId') || r.has('keyFingerprint') || r.has('hostKey')) {
+        throw const ProtocolException.invalid(
+          'approval.challenge: keyId/hostKey must be absent for browser.credential',
+        );
+      }
+      if (utf8ByteLength(r.string('target', maxBytes: RoomLimits.maxTargetBytes)) >
+          BrowserChallengeLimits.maxTargetBytes) {
+        throw const ProtocolException.tooLarge(
+          'approval.challenge.target: agent name over 256 B',
+        );
+      }
+    }
     if (kind.isDb && cwd.isNotEmpty) {
       throw const ProtocolException.invalid(
         'approval.challenge.cwd: must be empty for a DB room',
@@ -958,7 +995,7 @@ class ApprovalChallenge extends RoomPayload {
         'approval.challenge.keyFingerprint: must come exactly with keyId',
       );
     }
-    if (hostKey == null && !kind.isDb && !kind.isAi && !kind.isOrch) {
+    if (hostKey == null && !kind.isDb && !kind.isAi && !kind.isOrch && !kind.isBrowser) {
       // SSH 방은 항상 확인된 호스트 키가 있다 (§10.3).
       throw const ProtocolException.invalid(
         'approval.challenge.hostKey: missing for an SSH room',

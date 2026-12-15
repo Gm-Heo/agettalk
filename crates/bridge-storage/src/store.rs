@@ -1516,6 +1516,8 @@ impl Store {
             .retain(|_, k| k.device_id != device_id);
         // So do the standing approvals it signed (`ai-talk-orchestration.md` §10).
         next.orch.standing.retain(|_, a| a.signed_by != device_id);
+        // And the remembered browser login approvals it signed (`agent-browser.md` §7).
+        next.browser.settle(&next.devices);
         self.commit(next, &[(at, AuditEvent::DeviceRevoked, Some(device_id))])?;
         Ok(RevokeResult::Revoked)
     }
@@ -2062,6 +2064,8 @@ impl Store {
             }
             _ => return Err(StoreError::Refused("no such active device")),
         }
+        // Taking `browser.credential` ends the approvals the device signed, in the same commit.
+        next.browser.settle(&next.devices);
         self.commit_note(next, note)
     }
 
@@ -2073,6 +2077,8 @@ impl Store {
         // `ai-talk-orchestration.md` §10): unlocking never brings one back.
         if locked {
             next.orch.standing.clear();
+            // And every remembered browser login approval (design `agent-browser.md` step 5).
+            next.browser.approvals.clear();
         }
         let event = if locked {
             AuditEvent::EmergencyLocked
@@ -2298,6 +2304,7 @@ pub(crate) fn create_store(opts: &StoreOptions, schema: &[Step]) -> Result<(), O
             key_change: Default::default(),
             ai: Default::default(),
             orch: Default::default(),
+            browser: Default::default(),
         },
     )?;
     conn.close().map_err(|(_, e)| DbError::from(e))?;
@@ -2364,6 +2371,13 @@ mod keys_tests;
 /// Schedules, standing approvals, MCP registrations, verified versions, feature switches and
 /// the MCP port (`ai-talk-orchestration.md` §2.1).
 mod orch;
+
+/// The agent browser's saved logins and approvals (schema 6).
+mod browser;
+
+/// Tests of `browser`, using the helpers of `tests`.
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+mod browser_tests;
 
 /// Tests of `orch`, using the helpers of `tests`.
 #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]

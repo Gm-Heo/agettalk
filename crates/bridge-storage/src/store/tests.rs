@@ -1743,8 +1743,8 @@ fn database_is_sqlcipher_and_needs_its_own_key() {
     // 4 base tables (audit, device, manifest, state) + 5 room tables from schema 3
     // (approval_key, host_key, profile, room, ssh_key) + exec_profile, ai_participant,
     // agent_icon, schedule, standing_approval, mcp_registration and cli_verified_version from
-    // schema 5.
-    assert_eq!(count(&right).unwrap(), 16);
+    // schema 5, browser_site and browser_approval from schema 6.
+    assert_eq!(count(&right).unwrap(), 18);
     let version: String = right
         .query_row("PRAGMA cipher_version", [], |r| r.get(0))
         .unwrap();
@@ -1759,7 +1759,7 @@ fn database_is_sqlcipher_and_needs_its_own_key() {
 
 const EXTRA: Step = &[("extra", "CREATE TABLE extra (id INTEGER PRIMARY KEY)")];
 /// One migration more than the real schema. (The name is older than the real schema 2.)
-const TEST_SCHEMA_2: &[Step] = &[db::V1, db::V2, db::V3, db::V4, db::V5, EXTRA];
+const TEST_SCHEMA_2: &[Step] = &[db::V1, db::V2, db::V3, db::V4, db::V5, db::V6, EXTRA];
 
 #[test]
 fn newer_schema_is_refused_and_untouched() {
@@ -1770,8 +1770,8 @@ fn newer_schema_is_refused_and_untouched() {
     assert!(matches!(
         open_err(&d.0),
         OpenError::NewerSchema {
-            found: 6,
-            supported: 5
+            found: 7,
+            supported: 6
         }
     ));
     assert_eq!(before, fs::read(d.db()).unwrap());
@@ -1798,7 +1798,7 @@ fn newer_schema_is_refused_and_untouched() {
     );
     assert_eq!((tree(&d.0), d.record()), before);
 
-    // S5-1: a real store (schema 5 now) with room records, and a schema 2 build: refused as
+    // S5-1: a real store (schema 6 now) with room records, and a schema 2 build: refused as
     // newer, never read as damage, and untouched.
     let d = TestDir::new();
     let (mut s, _) = open(&d.0);
@@ -1812,7 +1812,7 @@ fn newer_schema_is_refused_and_untouched() {
         matches!(
             e,
             OpenError::NewerSchema {
-                found: 5,
+                found: 6,
                 supported: 2
             }
         ),
@@ -1835,7 +1835,7 @@ fn newer_schema_is_refused_and_untouched() {
         matches!(
             e,
             OpenError::NewerSchema {
-                found: 5,
+                found: 6,
                 supported: 4
             }
         ),
@@ -1879,11 +1879,12 @@ fn a_schema_1_store_migrates_to_2_and_keeps_its_devices_without_a_fingerprint() 
     drop(s);
 
     let (mut s, l) = open(&d.0);
-    // To 2, on to 3 (S5-1), on to 4 (network settings), and on to 5 (S4a, AI rooms).
+    // To 2, on to 3 (S5-1), on to 4 (network settings), on to 5 (S4a, AI rooms), and on to 6
+    // (agent browser saved logins).
     assert_eq!(
         s.current.index.generation,
-        generation + 4,
-        "four migrations"
+        generation + 5,
+        "five migrations"
     );
     assert_eq!(l.identity.bridge_id, first.identity.bridge_id);
     let a = find(&l, "dev-a").unwrap();
@@ -2314,7 +2315,9 @@ fn a_schema_4_store_with_profiles_and_rooms_migrates_to_5() {
     drop(s);
     let schema_4_db = fs::read(d.db()).unwrap();
 
-    let (mut s, l) = open(&d.0);
+    // A schema 5 build (the step to 6 has its own test in `browser_tests`).
+    let open5 = |dir: &Path| Store::open_with_schema(opts(dir), &db::SCHEMA[..5]).unwrap();
+    let (mut s, l) = open5(&d.0);
     assert_eq!(s.current.index.generation, generation + 1, "one migration");
     assert_eq!(l.rooms, rooms);
     assert!(
@@ -2350,12 +2353,12 @@ fn a_schema_4_store_with_profiles_and_rooms_migrates_to_5() {
     let root = s.current.index.root();
     drop(s);
     // It opens again as it is: no second migration, the same root.
-    let (mut s, _) = open(&d.0);
+    let (mut s, _) = open5(&d.0);
     assert_eq!(s.current.index.root(), root);
     // Now schema 5 records fit.
     save_ai_records(&mut s);
     drop(s);
-    let (_, l) = open(&d.0);
+    let (_, l) = open5(&d.0);
     assert_eq!(l.exec_profiles.len(), 2);
     assert_eq!(l.exec_profiles["exec-1"], exec_record("exec-1"));
     assert_eq!(

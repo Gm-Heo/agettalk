@@ -1,0 +1,42 @@
+[package]
+name = "bridge-browser"
+description = "AGETTALK agent browser core: headless system Edge over a CDP pipe, origin rules for credential filling, value-scan redaction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+# Design: docs/design/agent-browser.md (owner approval 2026-12-15). New direct dependencies
+# `url`, `idna` and `percent-encoding` were already in Cargo.lock as transitive dependencies
+# (same versions): see THIRD_PARTY.md "에이전트 브라우저". No WebSocket crate: the transport is a pipe.
+[dependencies]
+bridge-os = { path = "../bridge-os" }
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+tokio.workspace = true
+url.workspace = true
+idna.workspace = true
+percent-encoding.workspace = true
+# Screenshot masking (`mask.rs`): decode, paint, encode a PNG. Already in the lock (desktop tray).
+png = "=0.18.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    # `NtQueryInformationProcess`: the suspended child's command line gets its pipe handle values.
+    "Wdk_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[lints]
+workspace = true

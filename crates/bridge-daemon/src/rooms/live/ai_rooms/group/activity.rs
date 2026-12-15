@@ -43,6 +43,8 @@ pub(crate) struct ActivitySt {
     lanes: HashMap<String, (String, u64, Value)>,
     /// (device, chat room) that asked.
     watch: HashSet<(String, String)>,
+    /// (device, chat room) that also asked for `browser.state` (`browser:true`).
+    browser: HashSet<(String, String)>,
     /// The last revision given (never reused, so a lane that ended and started again differs).
     rev: u64,
     /// **Tests only**: run once between reading a list and sending it.
@@ -148,24 +150,42 @@ impl AiLive {
 
     /// The device's last WebSocket closed: what it asked for is forgotten.
     pub(crate) fn activity_device_gone(&self, device: &str) {
-        self.activity_st().watch.retain(|(d, _)| d != device);
+        let mut st = self.activity_st();
+        st.watch.retain(|(d, _)| d != device);
+        st.browser.retain(|(d, _)| d != device);
     }
 
-    /// `activity.watch{roomId}` (the command's checks are done: `room.read`, the room's
-    /// `view`): `device` gets the room's lanes' lists from now on, and each current one at once.
-    /// Answered with the room's `room.state`.
+    /// The devices that asked for `browser.state` of `group` (`activity.watch{…,
+    /// browser:true}`; the live view checks their rights before each send).
+    pub(in crate::rooms::live) fn activity_browser_watchers(&self, group: &str) -> Vec<String> {
+        self.activity_st()
+            .browser
+            .iter()
+            .filter(|(_, g)| g == group)
+            .map(|(d, _)| d.clone())
+            .collect()
+    }
+
+    /// `activity.watch{roomId, browser?}` (the command's checks are done: `room.read`, the
+    /// room's `view`): `device` gets the room's lanes' lists from now on, and each current one
+    /// at once; with `browser:true` also each agent's `browser.state` (the agent browser's live
+    /// view, step 6). Answered with the room's `room.state`.
     pub(super) fn activity_watch(
         &self,
         live: &Arc<Live>,
         device: &str,
         group: &str,
+        browser: bool,
         crid: &str,
     ) -> ServerEvent {
         let now: Vec<String> = {
             let mut st = self.activity_st();
             let key = (device.to_owned(), group.to_owned());
             if !st.watch.contains(&key) && st.watch.len() < MAX_WATCHES {
-                st.watch.insert(key);
+                st.watch.insert(key.clone());
+            }
+            if browser && !st.browser.contains(&key) && st.browser.len() < MAX_WATCHES {
+                st.browser.insert(key);
             }
             st.lanes
                 .iter()
@@ -176,6 +196,9 @@ impl AiLive {
         let devices = [device.to_owned()];
         for lane in now {
             self.activity_send(live, &lane, group, &devices);
+        }
+        if browser {
+            self.browser_states_to(live, device, group);
         }
         self.group_reply(live, group, device, crid)
     }

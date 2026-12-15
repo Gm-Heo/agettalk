@@ -290,6 +290,8 @@ class RoomRepository extends ChangeNotifier {
       supportsOrch: s.hello.supportsAiOrch,
       supportsSched: s.hello.supportsAiSched,
       supportsActivity: s.hello.supportsAiActivity,
+      supportsBrowserView: s.hello.supportsBrowserView,
+      supportsBrowserCredential: s.hello.supportsBrowserCredential,
       bridgeId: s.hello.bridgeId,
     );
     // 이 휴대폰의 승인 키를 PC 가 승인했는지 묻는다(§10.3). 키가 없으면 보내지 않는다.
@@ -1094,6 +1096,11 @@ class RoomRepository extends ChangeNotifier {
       case RoomServerEvent(payload: final ApprovalChallenge c)
           when c.kind.isAi:
         ai.handleChallenge(c, crid);
+      case RoomServerEvent(payload: final ApprovalChallenge c)
+          when c.kind.isBrowser:
+        // 저장된 로그인 승인(§13.9): 이 기기가 보낸 `browser.credential.approve` 의 답만 그 채팅방이
+        // 받는다(요청 카드와 대조). SSH·DB 승인 시트로 보내지 않는다.
+        talks.handleOrchChallenge(c, crid);
       case RoomServerEvent(payload: final ApprovalChallenge c)
           when c.kind.isOrch:
         // 작업·스케줄 서명(§13.2): SSH·DB 승인 시트로 보내지 않는다.

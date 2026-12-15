@@ -1,0 +1,247 @@
+// 에이전트 브라우저 화면 (§13.9·§13.10): 작업 줄 "브라우저 조작 중 · origin", 누르면 보기 시트(열 때 open,
+// 닫을 때 close, 꺼지면 "브라우저 닫힘", 보기만), 저장된 로그인 요청 카드(라벨·주소 둘 다·기간 선택).
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:agettalk/dev/fake_approval_key_store.dart';
+import 'package:agettalk/session/ai_talk_controller.dart';
+import 'package:agettalk/session/room_repository.dart';
+import 'package:agettalk/ui/screens/ai_talk_screen.dart';
+import 'package:agettalk/ui/theme.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../support/browser_jpeg.dart';
+import '../support/fake_bridge.dart';
+import '../support/talk_frames.dart';
+
+const epochA = '0123456789abcdef0123456789abcdef';
+const requestId = 'bcr-0123456789abcdef0123456789abcdef';
+
+Future<void> flush(WidgetTester t, [int n = 4]) async {
+  for (var i = 0; i < n; i++) {
+    await t.pump(const Duration(milliseconds: 10));
+  }
+}
+
+Uint8List jpeg() => browserJpeg(320, 200);
+
+class Ui {
+  Ui({bool view = true}) {
+    connector = FakeConnector(
+      historyEpoch: epochA,
+      aiGroup: true,
+      aiActivity: true,
+      extraCaps: [if (view) 'browser.view.v1', 'browser.credential.v1'],
+    );
+    repo = RoomRepository(
+      bridgeId: fbBridgeId,
+      deviceId: fbDeviceId,
+      displayName: 'PC',
+      connector: connector,
+      approvalKeys: FakeApprovalKeyStore(),
+      monotonic: () => now,
+      wallClock: () => DateTime.utc(2026, 12, 16),
+    );
+  }
+
+  late final FakeConnector connector;
+  Duration now = Duration.zero;
+  late final RoomRepository repo;
+  FakeConnection get bridge => connector.current;
+
+  Future<void> online(WidgetTester t) async {
+    await repo.connect();
+    await flush(t);
+    bridge.event('room.list.result', {
+      'rooms': [groupState()],
+    }, crid: bridge.crid(bridge.last('room.list')));
+    await flush(t);
+    bridge.event('sync.complete', {
+      'sequence': 0,
+      'historyEpoch': epochA,
+      'historyUnavailable': <String>[],
+    }, crid: bridge.crid(bridge.last('sync.request')));
+    await flush(t);
+    await ev(t, 'participant.state', participant(state: 'running'));
+  }
+
+  Future<void> ev(WidgetTester t, String type, Map<String, Object?> p, {String? crid}) async {
+    bridge.event(type, p, roomId: p['roomId'] as String?, crid: crid);
+    await flush(t);
+  }
+
+  Map<String, Object?> state(String s) => {
+    'v': 1,
+    'roomId': talkGroup,
+    'agentId': agentClaude,
+    'state': s,
+    if (s != 'off') 'origin': 'https://example.com',
+    'tabs': s == 'off' ? 0 : 1,
+  };
+
+  Widget app() => MaterialApp(
+    theme: buildTheme(Brightness.dark),
+    home: AiTalkScreen(repo: repo, roomId: talkGroup),
+  );
+}
+
+void phone(WidgetTester t) {
+  t.view.physicalSize = const Size(1080, 2340);
+  t.view.devicePixelRatio = 2.75;
+  addTearDown(t.view.reset);
+}
+
+void main() {
+  testWidgets('the work row shows the browser and opens a view-only sheet', (t) async {
+    phone(t);
+    final h = Ui();
+    await h.online(t);
+    await t.pumpWidget(h.app());
+    await flush(t);
+    expect(find.byKey(const ValueKey('talk-browser-strip')), findsNothing);
+    await h.ev(t, 'browser.state', h.state('agent'));
+    final row = find.byKey(const ValueKey('talk-browser-row-$agentClaude'));
+    expect(row, findsOneWidget);
+    expect(find.textContaining('Claude 브라우저 조작 중 · https://example.com'), findsOneWidget);
+
+    await t.tap(row);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 400));
+    expect(find.byKey(const ValueKey('talk-browser-sheet')), findsOneWidget);
+    final open = h.bridge.last('browser.view.open');
+    expect(h.bridge.payload(open), {'roomId': talkGroup, 'agentId': agentClaude});
+    expect(find.byKey(const ValueKey('talk-browser-waiting')), findsOneWidget);
+    expect(find.text('보기만'), findsOneWidget);
+
+    await h.ev(t, 'browser.state', h.state('agent'), crid: h.bridge.crid(open));
+    await h.ev(t, 'browser.frame', {
+      'v': 1,
+      'roomId': talkGroup,
+      'agentId': agentClaude,
+      'frameId': 1,
+      'w': 320,
+      'h': 200,
+      'jpeg': base64.encode(jpeg()),
+      'masked': true,
+      'action': {'kind': 'type', 'text': '••••', 'at': '2026-12-16T00:00:00Z'},
+    });
+    expect(find.byKey(const ValueKey('talk-browser-frame')), findsOneWidget);
+    expect(find.byKey(const ValueKey('talk-browser-masked')), findsOneWidget);
+    expect(find.text('입력: ••••'), findsOneWidget);
+
+    await h.ev(t, 'browser.state', h.state('off'));
+    expect(find.byKey(const ValueKey('talk-browser-off')), findsOneWidget);
+    expect(find.text('브라우저 닫힘'), findsOneWidget);
+
+    // Dismissed: the view closes.
+    await t.tapAt(const Offset(20, 40));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 400));
+    expect(find.byKey(const ValueKey('talk-browser-sheet')), findsNothing);
+    expect(h.bridge.ofType('browser.view.close').length, 1);
+    expect(h.repo.talks.room(talkGroup)!.browserView, isNull);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('nothing from the Bridge for 15 s shows "연결 끊김"', (t) async {
+    phone(t);
+    final h = Ui();
+    await h.online(t);
+    await t.pumpWidget(h.app());
+    await flush(t);
+    await h.ev(t, 'browser.state', h.state('idle'));
+    await t.tap(find.byKey(const ValueKey('talk-browser-row-$agentClaude')));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 400));
+    await h.ev(
+      t,
+      'browser.state',
+      h.state('idle'),
+      crid: h.bridge.crid(h.bridge.last('browser.view.open')),
+    );
+    expect(find.byKey(const ValueKey('talk-browser-stale')), findsNothing);
+    h.now += const Duration(seconds: 16);
+    await t.pump(const Duration(seconds: 16));
+    await flush(t);
+    expect(find.byKey(const ValueKey('talk-browser-stale')), findsOneWidget);
+    expect(find.text('연결 끊김'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+    await flush(t);
+  });
+
+  testWidgets('going to the background closes the view', (t) async {
+    phone(t);
+    final h = Ui();
+    await h.online(t);
+    await t.pumpWidget(h.app());
+    await flush(t);
+    await h.ev(t, 'browser.state', h.state('idle'));
+    await t.tap(find.byKey(const ValueKey('talk-browser-row-$agentClaude')));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 400));
+    expect(h.bridge.ofType('browser.view.open').length, 1);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 400));
+    expect(h.bridge.ofType('browser.view.close').length, 1);
+    expect(find.byKey(const ValueKey('talk-browser-sheet')), findsNothing);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('an old Bridge (no browser.view.v1) shows no browser row', (t) async {
+    phone(t);
+    final h = Ui(view: false);
+    await h.online(t);
+    await t.pumpWidget(h.app());
+    await flush(t);
+    expect(find.byKey(const ValueKey('talk-browser-strip')), findsNothing);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('the saved-login card shows the site, both address forms and the scopes', (t) async {
+    phone(t);
+    final h = Ui();
+    await h.online(t);
+    await t.pumpWidget(h.app());
+    await flush(t);
+    await h.ev(t, 'browser.credential.request', {
+      'v': 1,
+      'roomId': talkGroup,
+      'requestId': requestId,
+      'agentId': agentClaude,
+      'handle': 'claude',
+      'laneId': laneClaude,
+      'siteId': 'site-0123456789abcdef0123456789abcdef',
+      'revision': 1,
+      'label': '회사 메일',
+      'origins': [
+        {'ascii': 'https://xn--9n2bp8q.example', 'unicode': 'https://한국.example'},
+      ],
+      'scopes': ['session', '1d', '7d', '30d'],
+      'createdAtMs': 1797000000000,
+    });
+    final card = find.byKey(const ValueKey('talk-browser-cred-$requestId'));
+    expect(card, findsOneWidget);
+    expect(find.text('회사 메일'), findsOneWidget);
+    expect(find.text('https://한국.example'), findsOneWidget);
+    expect(find.text('https://xn--9n2bp8q.example'), findsOneWidget);
+    for (final s in ['session', '1d', '7d', '30d']) {
+      expect(find.byKey(ValueKey('talk-browser-cred-scope-$s')), findsOneWidget);
+    }
+    expect(find.text('승인 (이번 실행만)'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('talk-browser-cred-scope-30d')));
+    await t.pump();
+    await t.tap(find.byKey(const ValueKey('talk-browser-cred-approve')));
+    await flush(t);
+    expect(h.bridge.payload(h.bridge.last('browser.credential.approve')), {
+      'roomId': talkGroup,
+      'requestId': requestId,
+      'scope': '30d',
+    });
+    expect(find.text('승인 요청 중'), findsOneWidget);
+    expect(find.byKey(const ValueKey('talk-open-browser-approvals')), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+}

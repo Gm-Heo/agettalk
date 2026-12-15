@@ -160,6 +160,16 @@ fn not_choices<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Erro
 pub struct McpAccessRecord {
     pub on: bool,
     pub rw: bool,
+    /// `mcp.browser` (agent browser tools, 2026-12-15). Left out when `false`, so every record
+    /// written before it existed is written back byte for byte the same.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub browser: bool,
+}
+
+// serde's `skip_serializing_if` passes a reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// `mcp` is left out when off: written, it is an object (never `null`).
@@ -1055,6 +1065,29 @@ pub(crate) mod tests {
         assert!(model_args_ok(&["-m".into(), "{model}".into()]));
     }
 
+    /// `mcp.browser` is written only when on (records from before it stay byte for byte the same).
+    #[test]
+    fn mcp_browser_is_written_only_when_on() {
+        let plain = exec_profile("exec-1");
+        let with = |browser| ExecProfileRecord {
+            mcp: Some(McpAccessRecord {
+                on: true,
+                rw: true,
+                browser,
+            }),
+            ..plain.clone()
+        };
+        let off = serde_json::to_string(&with(false)).unwrap();
+        assert!(off.contains(r#""mcp":{"on":true,"rw":true}"#), "{off}");
+        let on = serde_json::to_string(&with(true)).unwrap();
+        let want = r#""mcp":{"on":true,"rw":true,"browser":true}"#;
+        assert!(on.contains(want), "{on}");
+        let back = |s: &str| serde_json::from_str::<ExecProfileRecord>(s).unwrap();
+        assert_eq!(back(&on), with(true));
+        assert_eq!(back(&off), with(false));
+        assert!(with(true).well_formed_strict());
+    }
+
     /// The MCP permission: added without a migration. A record without it (every record written
     /// before) reads as off and is written back byte for byte the same; ro and rw round-trip;
     /// `null`, an unknown key inside, or `on: false` (off has one form: left out) is refused.
@@ -1069,7 +1102,11 @@ pub(crate) mod tests {
 
         for rw in [false, true] {
             let on = ExecProfileRecord {
-                mcp: Some(McpAccessRecord { on: true, rw }),
+                mcp: Some(McpAccessRecord {
+                    on: true,
+                    rw,
+                    browser: false,
+                }),
                 ..plain.clone()
             };
             assert!(on.well_formed_strict());
@@ -1084,7 +1121,11 @@ pub(crate) mod tests {
             );
         }
         let json = serde_json::to_string(&ExecProfileRecord {
-            mcp: Some(McpAccessRecord { on: true, rw: true }),
+            mcp: Some(McpAccessRecord {
+                on: true,
+                rw: true,
+                browser: false,
+            }),
             ..plain.clone()
         })
         .unwrap();
@@ -1108,10 +1149,17 @@ pub(crate) mod tests {
             McpAccessRecord {
                 on: false,
                 rw: false,
+                browser: false,
             },
             McpAccessRecord {
                 on: false,
                 rw: true,
+                browser: false,
+            },
+            McpAccessRecord {
+                on: false,
+                rw: false,
+                browser: true,
             },
         ] {
             let p = ExecProfileRecord {
@@ -1125,7 +1173,11 @@ pub(crate) mod tests {
         let mut all = ExecProfiles::new();
         create(&mut all, plain.clone(), false).unwrap();
         let rw = ExecProfileRecord {
-            mcp: Some(McpAccessRecord { on: true, rw: true }),
+            mcp: Some(McpAccessRecord {
+                on: true,
+                rw: true,
+                browser: false,
+            }),
             digest: [0x44; 32],
             ..plain.clone()
         };

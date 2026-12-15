@@ -585,6 +585,9 @@ pub(crate) struct StopExchange {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ActivityWatch {
     pub(crate) room_id: String,
+    /// Also the agents' `browser.state` (sent only by a phone that saw `browser.view.v1`).
+    #[serde(default)]
+    pub(crate) browser: Option<bool>,
 }
 
 /// `agent.icon{roomId, agentId, iconId}`.

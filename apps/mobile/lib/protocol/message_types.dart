@@ -178,6 +178,22 @@ abstract final class MessageTypes {
   static const String confirmCard = 'confirm.card';
   static const String confirmCardUpdate = 'confirm.card.update';
 
+  // 에이전트 브라우저 (§13.9 저장된 로그인, §13.10 실시간 보기). 클라이언트 → 서버.
+  static const String browserViewOpen = 'browser.view.open';
+  static const String browserViewClose = 'browser.view.close';
+  static const String browserViewAck = 'browser.view.ack';
+  static const String browserCredentialApprove = 'browser.credential.approve';
+  static const String browserCredentialReject = 'browser.credential.reject';
+  static const String browserCredentialList = 'browser.credential.list';
+  static const String browserCredentialRevoke = 'browser.credential.revoke';
+
+  // 서버 → 클라이언트(모두 비영속).
+  static const String browserState = 'browser.state';
+  static const String browserFrame = 'browser.frame';
+  static const String browserCredentialRequest = 'browser.credential.request';
+  static const String browserCredentialUpdate = 'browser.credential.update';
+  static const String browserCredentialApprovals = 'browser.credential.approvals';
+
   // 기기 인증서 갱신 (PROTOCOL.md §1.3).
   static const String certRenew = 'cert.renew';
   static const String certRenewed = 'cert.renewed';
@@ -252,6 +268,13 @@ abstract final class MessageTypes {
     scheduleDelete,
     scheduleList,
     confirmAnswer,
+    browserViewOpen,
+    browserViewClose,
+    browserViewAck,
+    browserCredentialApprove,
+    browserCredentialReject,
+    browserCredentialList,
+    browserCredentialRevoke,
     certRenew,
     serverKeyAck,
   };
@@ -331,6 +354,11 @@ abstract final class MessageTypes {
     scheduleListResult,
     confirmCard,
     confirmCardUpdate,
+    browserState,
+    browserFrame,
+    browserCredentialRequest,
+    browserCredentialUpdate,
+    browserCredentialApprovals,
     certRenewed,
     serverKeyAcked,
   };

@@ -15,6 +15,7 @@
 
 pub mod auth;
 pub mod backend;
+pub mod browser_tools;
 pub mod gate;
 pub mod http;
 pub mod jsonrpc;
@@ -44,6 +45,7 @@ use crate::pairing_http::LockProbe;
 use crate::server::PeerIp;
 
 pub use auth::{AuthFailClass, Binding, IssueError, Token, TokenRegistry};
+pub use browser_tools::{BrowserCall, BrowserTools};
 pub use tools::{DisabledBackend, FeatureGate, Tool, ToolBackend, ToolOutcome};
 
 /// Body bytes at most (PROTOCOL §13.4).
@@ -238,6 +240,9 @@ pub struct McpState {
     pub(crate) registry: Arc<TokenRegistry>,
     pub(crate) features: Arc<dyn FeatureGate>,
     pub(crate) backend: Arc<dyn ToolBackend>,
+    /// The agent browser (`crate::browser`); `None`: the browser tools answer
+    /// `feature.disabled`.
+    pub(crate) browser: Option<Arc<dyn BrowserTools>>,
     audit: Arc<dyn McpAudit>,
     locked: LockProbe,
     gate: AuditGate,
@@ -264,10 +269,18 @@ impl McpState {
             registry,
             features,
             backend,
+            browser: None,
             audit,
             locked,
             gate: AuditGate::default(),
         }
+    }
+
+    /// With the agent browser's tools.
+    #[must_use]
+    pub fn with_browser(mut self, browser: Arc<dyn BrowserTools>) -> Self {
+        self.browser = Some(browser);
+        self
     }
 
     pub fn registry(&self) -> &Arc<TokenRegistry> {

@@ -7,7 +7,7 @@
 //! - `ai agent set --profile <ID> [--handle <h>|--no-handle] [--kind <종류>]
 //!   [--icon preset:<id>|file:<PNG 절대 경로>|none]`: outside the digest, no new approval.
 //! - `ai agent model set --profile <ID> [--model <이름>|--no-model] [--model-arg <a>]...
-//!   [--cwd-policy choices|root] [--mcp off|on]`: inside the digest; reviewed with `재승인`
+//!   [--cwd-policy choices|root] [--mcp off|on|browser]`: inside the digest; reviewed with `재승인`
 //!   unless it only narrows. Without `--mcp` the listed permission is sent back unchanged.
 //! - `ai models <종류>`: the built-in, **unverified** model table.
 //! - `ai projects`: the project folders under the root, names only.
@@ -42,7 +42,7 @@ AI 대화 그룹(PC 전용):
                              에이전트 정보 바꾸기. 승인·세션은 그대로. 아이콘 파일은 32 KiB 이하
                              정사각형 PNG만, Bridge가 한 번 읽고 경로는 저장하지 않음
   ai agent model set --profile <ID> [--model <이름>|--no-model] [--model-arg <인자>]...
-               [--cwd-policy choices|root] [--mcp off|on]
+               [--cwd-policy choices|root] [--mcp off|on|browser]
                              모델, 작업 폴더 방식, MCP 권한(off 끔·on 켬).
                              승인 범위가 넓어지면 ‘재승인’ 입력 필요(MCP 켜기·쓰기 허용 포함).
                              --model-arg가 없으면 종류의 기본 틀을 씀(generic은 직접 입력),
@@ -93,7 +93,7 @@ pub enum AiCmd {
 
 const ROOT_SET_USAGE: &str = "ai root set <절대 경로> [--confirm <문구> --review <sha256:…>]";
 const AGENT_SET_USAGE: &str = "ai agent set --profile <ID> [--handle <핸들>|--no-handle] [--kind <종류>] [--icon preset:<id>|file:<경로>|none]";
-const MODEL_SET_USAGE: &str = "ai agent model set --profile <ID> [--model <이름>|--no-model] [--model-arg <인자>]... [--cwd-policy choices|root] [--mcp off|on] [--confirm <문구> --review <sha256:…>]";
+const MODEL_SET_USAGE: &str = "ai agent model set --profile <ID> [--model <이름>|--no-model] [--model-arg <인자>]... [--cwd-policy choices|root] [--mcp off|on|browser] [--confirm <문구> --review <sha256:…>]";
 
 fn set_once<V>(slot: &mut Option<V>, value: V, flag: &str) -> Result<(), String> {
     if slot.is_some() {
@@ -236,13 +236,19 @@ fn mcp_arg(s: &str) -> Option<AiMcpAccess> {
     match s {
         "off" => Some(AiMcpAccess::OFF),
         "on" | "rw" | "ro" => Some(AiMcpAccess::RW),
+        // MCP with the agent browser tools (design agent-browser.md; reviewed with 재승인).
+        "browser" => Some(AiMcpAccess::RW_BROWSER),
         _ => None,
     }
 }
 
 /// An MCP permission as shown: `off` or `on` (`rw` has no effect).
 fn mcp_text(m: &AiMcpAccess) -> &'static str {
-    if m.on { "on" } else { "off" }
+    match (m.on, m.browser) {
+        (false, _) => "off",
+        (true, false) => "on",
+        (true, true) => "browser",
+    }
 }
 
 fn not_run(lines: Vec<String>) -> Shown {
@@ -558,7 +564,7 @@ pub async fn run(cmd: &AiCmd, ctx: &mut Ctx<'_>, s: &mut Session) -> Code {
                 None => a.mcp,
                 Some(m) => match mcp_arg(m) {
                     Some(v) => v,
-                    None => return ctx.show(&usage("--mcp는 off, on 중 하나입니다")),
+                    None => return ctx.show(&usage("--mcp는 off, on, browser 중 하나입니다")),
                 },
             };
             let model = match model {
@@ -974,11 +980,14 @@ mod tests {
         assert_eq!(mcp_arg("ro"), Some(AiMcpAccess::RW));
         assert_eq!(mcp_arg("rw"), Some(AiMcpAccess::RW));
         assert_eq!(mcp_arg("all"), None);
+        assert_eq!(mcp_arg("browser"), Some(AiMcpAccess::RW_BROWSER));
+        assert_eq!(mcp_text(&AiMcpAccess::RW_BROWSER), "browser");
         assert_eq!(mcp_text(&AiMcpAccess::RW), "on");
         assert_eq!(
             mcp_text(&AiMcpAccess {
                 on: true,
-                rw: false
+                rw: false,
+                browser: false,
             }),
             "on"
         );

@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:agettalk/protocol/approve_v1.dart';
+import 'package:agettalk/protocol/protocol_exception.dart';
 import 'package:agettalk/protocol/rooms.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -31,6 +32,26 @@ List<Map<String, Object?>> _vectors() =>
 /// 게이트된 종류의 벡터(`gatedVectors`). 문구 빌더 입력(`build`)과 그 정확한 출력(`text`)이 있다.
 List<Map<String, Object?>> _gatedVectors() =>
     (_doc()['gatedVectors']! as List).cast<Map<String, Object?>>();
+
+/// `browser.credential`(§13.9)의 벡터(`browserVectors`). Rust 가 만든 값이다.
+List<Map<String, Object?>> _browserVectors() =>
+    (_doc()['browserVectors']! as List).cast<Map<String, Object?>>();
+
+String? _buildBrowserText(Map<String, Object?> v) {
+  final b = v['build']! as Map<String, Object?>;
+  return browserCredentialText(
+    handle: b['handle']! as String,
+    siteId: b['siteId']! as String,
+    revision: b['revision']! as int,
+    label: b['label']! as String,
+    origins: (b['origins']! as List)
+        .cast<Map<String, Object?>>()
+        .map((o) => BrowserShownOrigin(o['ascii']! as String, o['unicode'] as String?))
+        .toList(),
+    agentId: v['profileId']! as String,
+    scope: BrowserRememberScope.values.firstWhere((s) => s.wire == b['remember']),
+  );
+}
 
 /// [v] 의 `build` 로 Dart 문구 빌더를 부른다(Rust `tasks::*_text` 와 같은 바이트여야 한다).
 String? _buildGatedText(Map<String, Object?> v) {
@@ -149,16 +170,77 @@ void main() {
   });
 
   // 2026-12-10 소유자 결정: 게이트된 세 종류 모두 켰다(Rust 빌드 게이트·Kotlin·Swift KINDS 와 함께).
+  // browser.credential(2026-12-15)은 게이트에 있지만 꺼져 있다(벡터는 browserVectors).
   test('gated kinds are signable (enabled); their vectors are only in gatedVectors', () {
     for (final k in ApproveV1Gates.gated) {
-      expect(ApproveV1Gates.signable(k), isTrue, reason: k.wire);
       expect(vectors.where((v) => v['kind'] == k.wire), isEmpty, reason: k.wire);
     }
-    expect(ApproveV1Gates.enabled, ApproveV1Gates.gated);
+    final on = ApproveV1Gates.gated.difference({ChallengeKind.browserCredential});
+    for (final k in on) {
+      expect(ApproveV1Gates.signable(k), isTrue, reason: k.wire);
+    }
+    expect(ApproveV1Gates.enabled, on);
+    expect(ApproveV1Gates.signable(ChallengeKind.browserCredential), isFalse);
     expect(
       _gatedVectors().map((v) => v['kind']).toSet(),
-      ApproveV1Gates.gated.map((k) => k.wire).toSet(),
+      on.map((k) => k.wire).toSet(),
     );
+    expect(
+      _browserVectors().map((v) => v['kind']).toSet(),
+      {ChallengeKind.browserCredential.wire},
+    );
+  });
+
+  for (final v in _browserVectors()) {
+    final e = v['expect']! as Map<String, Object?>;
+    group('browser ${v['name']}', () {
+      test('Dart builder -> exactly the Rust text', () {
+        expect(_buildBrowserText(v), v['text']);
+      });
+
+      test('fields -> signing input matches byte for byte', () {
+        final input = approvalSigningInput(_fields(v));
+        expect(input.length, e['length']);
+        expect(_hex(sha256.convert(input).bytes), e['sha256']);
+        expect(_hex(input), e['hex']);
+        expect(hexDigestOf(utf8.encode(v['text']! as String)), e['textDigest']);
+      });
+
+      test('wire challenge -> fromChallenge gives the same bytes; gate is off', () {
+        final c = ApprovalChallenge.fromPayload(_wire(v));
+        expect(c.kind, ChallengeKind.browserCredential);
+        expect(ApproveV1Gates.signable(c.kind), isFalse);
+        expect(_hex(approvalSigningInput(ApprovalSigningFields.fromChallenge(c))), e['hex']);
+      });
+
+      test('a cwd that is not site:<siteId> or a hostKey is refused', () {
+        for (final bad in [
+          {..._wire(v), 'cwd': 'project:x'},
+          {..._wire(v), 'cwd': 'site:site-1'},
+          {..._wire(v), 'hostKey': 'SHA256:${'A' * 43}'},
+        ]) {
+          expect(() => ApprovalChallenge.fromPayload(bad), throwsA(isA<ProtocolException>()));
+        }
+      });
+    });
+  }
+
+  test('browser text refuses hiding characters and a bad scope input', () {
+    String? t(String label, List<BrowserShownOrigin> o) => browserCredentialText(
+          handle: 'claude',
+          siteId: 'site-00112233445566778899aabbccddeeff',
+          revision: 1,
+          label: label,
+          origins: o,
+          agentId: 'xp-1',
+          scope: BrowserRememberScope.session,
+        );
+    const ok = [BrowserShownOrigin('https://a.example')];
+    expect(t('Bank', ok), isNotNull);
+    expect(t('Ba\u202enk', ok), isNull);
+    expect(t('Bank', const [BrowserShownOrigin('https://a.example x')]), isNull);
+    expect(t('Bank', const [BrowserShownOrigin('https://a.example', 'https://a.example')]), isNull);
+    expect(t('Bank', const []), isNull);
   });
 
   // 게이트된 종류(§13.2)의 벡터: Rust 가 만든 값이다(손으로 고치지 않는다). 여기서는 Dart 문구

@@ -107,6 +107,12 @@ pub enum ChallengeKind {
     /// and the chosen answer ([`crate::tasks::confirm_text`]); other fields as for
     /// `delegation.approve`, with `target` = the asking agent.
     AgentConfirm,
+    /// The owner allows the Bridge to type a saved login into an agent's browser (design
+    /// `agent-browser.md` step 5, gated by [`crate::features::BROWSER_CREDENTIALS`]). `cwd` =
+    /// `site:<siteId>`, `text` = [`crate::browser_cred::browser_credential_text`] (site, revision,
+    /// label, origins, agent and the remembered scope; never a value); other fields as for
+    /// `agent.confirm`.
+    BrowserCredential,
 }
 
 impl ChallengeKind {
@@ -121,6 +127,7 @@ impl ChallengeKind {
             ChallengeKind::DelegationApprove => "delegation.approve",
             ChallengeKind::ScheduleApprove => "schedule.approve",
             ChallengeKind::AgentConfirm => "agent.confirm",
+            ChallengeKind::BrowserCredential => "browser.credential",
         }
     }
 
@@ -134,7 +141,8 @@ impl ChallengeKind {
             | ChallengeKind::AiApprove
             | ChallengeKind::DelegationApprove
             | ChallengeKind::ScheduleApprove
-            | ChallengeKind::AgentConfirm => RoomPermission::Exec,
+            | ChallengeKind::AgentConfirm
+            | ChallengeKind::BrowserCredential => RoomPermission::Exec,
         }
     }
 
@@ -154,6 +162,7 @@ impl ChallengeKind {
             ChallengeKind::DelegationApprove => Some(Feature::Delegation),
             ChallengeKind::ScheduleApprove => Some(Feature::Scheduler),
             ChallengeKind::AgentConfirm => Some(Feature::McpApprovalRequest),
+            ChallengeKind::BrowserCredential => Some(Feature::BrowserCredentials),
         }
     }
 
@@ -1585,6 +1594,8 @@ pub(crate) mod tests {
             ChallengeKind::DelegationApprove
             | ChallengeKind::ScheduleApprove
             | ChallengeKind::AgentConfirm => (),
+            // Under `browserVectors` (`browser_cred::tests::browser_vectors`); gated off.
+            ChallengeKind::BrowserCredential => (),
         };
         for k in GATED_KINDS {
             assert!(k.issuable(), "{} is built in", k.as_str());
@@ -1806,6 +1817,27 @@ pub(crate) mod tests {
             assert_eq!(k.build_gate(), None);
             assert!(k.issuable());
         }
+    }
+
+    /// `browser.credential` is refused by `issue` while its build gate is off (this build), and
+    /// its name is in the signing input like any other kind.
+    #[test]
+    fn browser_credential_follows_its_gate() {
+        let clock = Arc::new(ManualClock::new(0));
+        let mut book = ChallengeBook::new(clock);
+        let reg = registry();
+        let mut b = binding();
+        b.kind = ChallengeKind::BrowserCredential;
+        let r = book.issue(b.clone(), TEXT, &reg);
+        if crate::features::BROWSER_CREDENTIALS {
+            r.unwrap();
+        } else {
+            assert_eq!(r.err(), Some(RoomError::NotImplemented));
+            assert_eq!(book.pending_count(), 0);
+        }
+        let input = signing_input(&b, "ch-1", &[0x01; 32], "2026-12-02T00:00:30.000Z").unwrap();
+        let lp = [&18u32.to_be_bytes()[..], b"browser.credential"].concat();
+        assert!(input.windows(lp.len()).any(|w| w == lp.as_slice()));
     }
 
     /// The gated kinds' build gates are on (owner decision 2026-12-10): a challenge of each is

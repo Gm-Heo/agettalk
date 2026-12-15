@@ -16,6 +16,8 @@
 //!   the rules across them and the group's rooms (schema 5)
 //! * [`orchestration`] schedules (with their fire cursor), standing approvals, MCP
 //!   registrations, verified CLI versions, feature switches and the MCP port (schema 5)
+//! * [`browser`] the agent browser's saved logins and remembered approvals (schema 6); never in a
+//!   backup
 //! * [`history`] the conversation history of AI rooms: a separate `history.db` (SQLCipher, key
 //!   derived from the store's), group commits, epoch and checkpoint against rollback, retention
 //! * `seal`      per-record encryption bound to store, schema, table and row (inside SQLCipher)
@@ -45,6 +47,7 @@ mod acl;
 mod acl_unix;
 pub mod ai_group;
 pub mod backup;
+pub mod browser;
 mod db;
 pub mod exec_profiles;
 mod fsutil;

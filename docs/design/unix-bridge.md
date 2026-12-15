@@ -402,3 +402,10 @@ Notation: [here] = verified on this PC's Windows or a Docker Linux. [owner] = ve
   - Response: the default flow (D1) works on older systemd too. The TPM option is deferred to later.
 
 **Related files:** `/D:/Project/prj_agettalk/crates/bridge-storage/src/{protect.rs,store.rs,record.rs,acl.rs,fsutil.rs,lib.rs}`, `/D:/Project/prj_agettalk/crates/bridge-admin/src/{process_token.rs,transport/mod.rs,transport/windows.rs}`, `/D:/Project/prj_agettalk/crates/bridge-daemon/src/{main.rs,exit.rs,config.rs,netif.rs,recover.rs,rooms/files.rs,admin/mod.rs}`, `/D:/Project/prj_agettalk/crates/bridge-security/src/safe_path.rs`, `/D:/Project/prj_agettalk/crates/bridge-pty/src/session.rs`, `/D:/Project/prj_agettalk/crates/admin-view/src/text.rs`, `/D:/Project/prj_agettalk/crates/bridge-admin-cli/src/{lib.rs,args.rs}`, `/D:/Project/prj_agettalk/apps/desktop/{Cargo.toml,src/main.rs,src/launch.rs,src/fonts.rs}`, `/D:/Project/prj_agettalk/third_party/libsqlite3-sys/{build.rs,AGETTALK_PATCH.md}`, `/D:/Project/prj_agettalk/installers/{unix-bridge.sh,linux/build.sh,macos/build.sh}`, `/D:/Project/prj_agettalk/docs/adr/0004-db-encryption-and-keys.md`, `/D:/Project/prj_agettalk/docs/RECOVERY.md`, `/D:/Project/prj_agettalk/docs/design/{admin-ipc-and-gui.md,storage-rollback-and-acl.md,gap-audit-2026-12-04.md}`
+
+## 7. Agent browser on Linux and macOS (addendum, 2026-12-16)
+
+The agent browser (all gates off, [agent-browser.md](agent-browser.md)) drives the system Microsoft Edge. On Linux it
+looks only at `/opt/microsoft/msedge/msedge`, on macOS at `/Applications/Microsoft Edge.app`; which other Chromium
+builds to accept is an **open owner decision**. The sandbox is never disabled (AppArmor note), a headless Linux host
+has no headed mode, and the Unix launch code is not yet compiled or run. Details: agent-browser.md §10.

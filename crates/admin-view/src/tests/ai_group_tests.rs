@@ -1127,6 +1127,7 @@ fn the_mcp_box_is_on_or_off() {
     a.mcp = AiMcpAccess {
         on: true,
         rw: false,
+        browser: false,
     };
     let mut f = ModelForm::new(&a, Some(inst(1)));
     assert!(f.mcp_on, "as listed");

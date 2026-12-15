@@ -428,6 +428,8 @@ pub(crate) struct GroupLive {
     orch: OnceLock<Arc<orch_wire::OrchWire>>,
     /// Lanes' tool-call lists and who asked for them (`activity.rs`; a leaf mutex).
     activity: Mutex<activity::ActivitySt>,
+    /// `browser.view.open`/`.close` per device (the agent browser's live view, step 6).
+    view_budget: ViewBudget,
 }
 
 impl GroupLive {
@@ -2751,6 +2753,10 @@ impl AiLive {
         if frame.kind.starts_with("attach.") {
             return self.attach_command(live, rec, raw, frame, envelope_room, crid);
         }
+        // The agent browser's live view (step 6): its own budget too (acks come with frames).
+        if frame.kind.starts_with("browser.view.") {
+            return self.browser_view_command(live, rec, raw, frame, envelope_room, crid);
+        }
         let c = Some(crid);
         let refuse = |code: &str| Err(Box::new(error(code, c)));
         let device = rec.device_id.clone();
@@ -2864,7 +2870,13 @@ impl AiLive {
             // The lanes' tool-call lists from now on (PROTOCOL §12.2, `ai.activity.v1`).
             "activity.watch" => {
                 match serde_json::from_value::<crate::rooms::talk::ActivityWatch>(p) {
-                    Ok(x) => self.activity_watch(live, device, &x.room_id, crid),
+                    Ok(x) => self.activity_watch(
+                        live,
+                        device,
+                        &x.room_id,
+                        x.browser.unwrap_or(false),
+                        crid,
+                    ),
                     Err(_) => invalid(),
                 }
             }
@@ -2874,6 +2886,10 @@ impl AiLive {
             // before the orchestration wiring).
             k if orch_wire::is_confirm_command(k) => {
                 self.confirm_command(live, device, p, crid).await
+            }
+            // PROTOCOL §13.9: the owner's answers about the agent browser's saved logins.
+            k if orch_wire::is_browser_cred_command(k) => {
+                self.browser_cred_command(live, device, k, p, crid).await
             }
             // PROTOCOL §13.6 (`room.not_implemented` without a scheduler).
             k if orch_wire::is_schedule_command(k) => {
@@ -3609,5 +3625,18 @@ mod echo_tests {
         let t = echo_tail(&wide);
         assert!(t.len() <= ECHO_KEEP_BYTES && t.len() + 3 > ECHO_KEEP_BYTES);
         assert!(t.chars().all(|c| c == '한'));
+    }
+}
+
+/// `browser.view.open`/`.close` per device per minute (`orch_wire::browser_view`).
+#[derive(Debug, Default)]
+pub(super) struct ViewBudget(Mutex<IconLimit>);
+
+impl ViewBudget {
+    fn allow(&self, device: &str, now: Instant) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .allow_up_to(device, now, orch_wire::VIEW_COMMANDS_PER_MINUTE)
     }
 }

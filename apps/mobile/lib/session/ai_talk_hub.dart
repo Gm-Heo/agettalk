@@ -72,6 +72,10 @@ class AiTalkHub {
   /// 연결된 Bridge 가 `ai.activity.v1`(lane 의 도구 목록)을 알린다.
   bool supportsActivity = false;
 
+  /// 연결된 Bridge 가 `browser.view.v1`·`browser.credential.v1` 을 알린다(§13.9·§13.10).
+  bool supportsBrowserView = false;
+  bool supportsBrowserCredential = false;
+
   /// 기다리는 `group.create` 의 요청 id 와 방이 생기면 보낼 초대(profileId).
   String? _createCrid;
   List<String> _createInvites = const [];
@@ -124,6 +128,8 @@ class AiTalkHub {
         supportsOrch: supportsOrch,
         supportsSched: supportsSched,
         supportsActivity: supportsActivity,
+        supportsBrowserView: supportsBrowserView,
+        supportsBrowserCredential: supportsBrowserCredential,
         bridgeId: _bridgeId,
       );
     }
@@ -151,6 +157,8 @@ class AiTalkHub {
     bool supportsOrch = false,
     bool supportsSched = false,
     bool supportsActivity = false,
+    bool supportsBrowserView = false,
+    bool supportsBrowserCredential = false,
     String? bridgeId,
   }) {
     _link = link;
@@ -161,6 +169,8 @@ class AiTalkHub {
     this.supportsOrch = supportsGroup && supportsOrch;
     this.supportsSched = supportsGroup && supportsSched;
     this.supportsActivity = supportsGroup && supportsActivity;
+    this.supportsBrowserView = this.supportsActivity && supportsBrowserView;
+    this.supportsBrowserCredential = supportsGroup && supportsBrowserCredential;
     for (final c in _rooms.values) {
       c.onConnected(
         link: link,
@@ -169,6 +179,8 @@ class AiTalkHub {
         supportsOrch: supportsOrch,
         supportsSched: supportsSched,
         supportsActivity: supportsActivity,
+        supportsBrowserView: supportsBrowserView,
+        supportsBrowserCredential: supportsBrowserCredential,
         bridgeId: bridgeId,
       );
     }
