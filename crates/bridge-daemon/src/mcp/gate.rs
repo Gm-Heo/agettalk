@@ -107,7 +107,9 @@ mod tests {
         g.set_toggles(toggles_from(&all));
         for f in Feature::ALL {
             assert!(g.toggles().is_on(f));
-            assert!(g.enabled(f.as_str()), "{}", f.as_str());
+            // A gate that is off in this build stays off whatever the owner toggles (the browser
+            // gates stay off until their tests pass).
+            assert_eq!(g.enabled(f.as_str()), bridge_rooms::features::build_enabled(f), "{}", f.as_str());
         }
         assert!(!g.enabled("unknown"));
     }

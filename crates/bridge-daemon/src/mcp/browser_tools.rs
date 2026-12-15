@@ -317,7 +317,7 @@ pub fn parse_key(s: &str) -> Option<KeyChord> {
     let key = if c.is_ascii_alphabetic() && shifted {
         upper.to_string()
     } else {
-        c.to_string()
+        c.to_ascii_lowercase().to_string()
     };
     Some(KeyChord {
         text: plain.then(|| key.clone()),
