@@ -1,0 +1,900 @@
+/// AI Talk 에이전트 브라우저 화면 조각 (설계 agent-browser.md §7·§8, PROTOCOL.md §13.9·§13.10).
+///
+/// - [TalkBrowserStrip]: 입력창 위 작업 줄의 "● Claude 브라우저 조작 중 · https://example.com". 누르면 보기
+///   시트가 열린다(`browser.view.v1` 일 때만 보인다).
+/// - [showTalkBrowserViewSheet]: 실시간 보기(보기만). 열 때 `browser.view.open`, 닫기·앱이 뒤로 감·잠금·
+///   연결 끊김에 닫는다. 프레임은 메모리에만, 그린 뒤 ack 한다. 누른 자리 고리·입력한 글을 잠깐 겹쳐 보인다.
+/// - [TalkBrowserCredCard]: 저장된 로그인 사용 요청 카드(사이트 이름, 주소 Unicode·punycode, 에이전트,
+///   기억 기간 이번 실행만·1일·7일·30일). 승인하면 그 기간의 `browser.credential` 서명 시트가 열린다.
+/// - [showTalkBrowserApprovalsSheet]: 기억한 승인 목록과 지우기.
+///
+/// 원격 텍스트(제목·주소·라벨·입력 글)는 [PlainRemoteText]/[serverToken] 으로만 그리며 링크로 만들지 않는다.
+library;
+
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+
+import '../../protocol/ai_talk.dart';
+import '../../protocol/approve_v1.dart' show BrowserRememberScope, BrowserShownOrigin;
+import '../../session/ai_talk_controller.dart';
+import '../../session/ai_talk_model.dart';
+import '../privacy.dart';
+import '../talk_icons.dart';
+import '../talk_text.dart';
+import '../theme.dart';
+import 'approval_sheet.dart' show closeSheetRoute;
+import 'safe_cli_text.dart';
+import 'talk_orch_widgets.dart' show talkSignFlowLabel;
+import 'ui_kit.dart';
+
+// ---------------------------------------------------------------- 글
+
+/// 브라우저 상태를 사람 말로.
+String talkBrowserModeLabel(TalkBrowserMode m) => switch (m) {
+  TalkBrowserMode.agent => '브라우저 조작 중',
+  TalkBrowserMode.loading => '페이지 여는 중',
+  TalkBrowserMode.human => '브라우저 직접 조작 중',
+  TalkBrowserMode.idle => '브라우저 열림',
+  TalkBrowserMode.off => '브라우저 닫힘',
+};
+
+/// 기억 기간을 사람 말로.
+String talkBrowserScopeLabel(BrowserRememberScope s) => switch (s) {
+  BrowserRememberScope.session => '이번 실행만',
+  BrowserRememberScope.day1 => '1일',
+  BrowserRememberScope.day7 => '7일',
+  BrowserRememberScope.day30 => '30일',
+};
+
+String _agentName(AiTalkController talk, String agentId, [String? handle]) {
+  final p = talk.participant(agentId);
+  if (p != null) return displayRemoteName(p.name);
+  return handle == null ? '에이전트' : '@${serverToken(handle, maxChars: 40)}';
+}
+
+// ---------------------------------------------------------------- 작업 줄
+
+/// 입력창 위 작업 줄: 브라우저가 열린 에이전트마다 한 줄. 조작 중이면 숨 쉬는 점. 누르면 [onOpen].
+class TalkBrowserStrip extends StatelessWidget {
+  const TalkBrowserStrip({super.key, required this.talk, required this.onOpen});
+
+  final AiTalkController talk;
+  final void Function(String agentId) onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!talk.browserViewVisible) return const SizedBox.shrink();
+    final rows = talk.browserStates;
+    if (rows.isEmpty) return const SizedBox.shrink();
+    final p = AppPalette.of(context);
+    final style = Theme.of(context).textTheme.labelMedium;
+    return Padding(
+      key: const ValueKey('talk-browser-strip'),
+      padding: const EdgeInsets.fromLTRB(Space.x3, Space.x1, Space.x3, 0),
+      child: Wrap(
+        spacing: Space.x3,
+        runSpacing: Space.x1,
+        children: [
+          for (final s in rows)
+            InkWell(
+              key: ValueKey('talk-browser-row-${s.agentId}'),
+              borderRadius: BorderRadius.circular(6),
+              onTap: () => onOpen(s.agentId),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (s.busy)
+                      const _BreathingDot()
+                    else
+                      const StatusDot(tone: Tone.neutral, filled: false, size: 10),
+                    const SizedBox(width: Space.x2),
+                    Flexible(
+                      child: Text(
+                        '${_agentName(talk, s.agentId)} ${talkBrowserModeLabel(s.mode)}'
+                        '${s.origin == null ? '' : ' · ${serverToken(s.origin!, maxChars: 48)}'}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: style?.copyWith(color: s.busy ? p.accent : p.textMuted),
+                      ),
+                    ),
+                    const SizedBox(width: Space.x1),
+                    Icon(Icons.open_in_full, size: 14, color: p.textMuted, semanticLabel: '화면 보기'),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _BreathingDot extends StatefulWidget {
+  const _BreathingDot();
+
+  @override
+  State<_BreathingDot> createState() => _BreathingDotState();
+}
+
+class _BreathingDotState extends State<_BreathingDot> with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.of(context).disableAnimations) {
+      _c
+        ..stop()
+        ..value = 0;
+    } else if (!_c.isAnimating) {
+      _c.repeat(reverse: true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FadeTransition(
+    opacity: Tween<double>(begin: 1, end: 0.3).animate(_c),
+    child: const StatusDot(tone: Tone.accent, size: 10),
+  );
+}
+
+// ---------------------------------------------------------------- 보기 시트
+
+/// 동작 겹침을 보이는 시간.
+const Duration kBrowserActionShown = Duration(milliseconds: 1500);
+
+/// 보기 시트를 띄운다. 닫히면(어떤 이유든) 보기를 닫는다.
+Future<void> showTalkBrowserViewSheet(
+  BuildContext context, {
+  required AiTalkController talk,
+  required String agentId,
+  required Listenable changes,
+  Duration Function()? clock,
+}) => showModalBottomSheet<void>(
+  context: context,
+  isScrollControlled: true,
+  useSafeArea: true,
+  showDragHandle: true,
+  builder: (_) => TalkBrowserViewSheet(
+    talk: talk,
+    agentId: agentId,
+    changes: changes,
+    clock: clock ?? () => talk.monotonicNow,
+  ),
+);
+
+class TalkBrowserViewSheet extends StatefulWidget {
+  const TalkBrowserViewSheet({
+    super.key,
+    required this.talk,
+    required this.agentId,
+    required this.changes,
+    required this.clock,
+  });
+
+  final AiTalkController talk;
+  final String agentId;
+  final Listenable changes;
+
+  /// 컨트롤러와 같은 단조 시계(동작 겹침의 시간).
+  final Duration Function() clock;
+
+  @override
+  State<TalkBrowserViewSheet> createState() => _TalkBrowserViewSheetState();
+}
+
+class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with WidgetsBindingObserver {
+  AppLock? _lock;
+  ModalRoute<Object?>? _route;
+  bool _closing = false;
+  String? _openError;
+  Timer? _overlay;
+
+  AiTalkController get talk => widget.talk;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    PrivacyChannel.retainSecure();
+    widget.changes.addListener(_onChanged);
+    // 그리는 중에는 알리지 않는다: 첫 화면 뒤에 연다.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _open());
+  }
+
+  /// 이 시트가 연 보기(닫을 때 이것일 때만 닫는다).
+  TalkBrowserView? _mine;
+
+  void _open() {
+    if (!mounted || _closing) return;
+    try {
+      talk.openBrowserView(widget.agentId);
+      _mine = talk.browserView;
+    } on StateError catch (e) {
+      _openError = e.message == TalkBrowserCodes.viewRate ? e.message : 'open';
+    } on Object {
+      _openError = 'open';
+    }
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route ??= ModalRoute.of(context);
+    final lock = AppLockScope.maybeOf(context);
+    if (!identical(lock, _lock)) {
+      _lock?.removeListener(_onLock);
+      _lock = lock?..addListener(_onLock);
+    }
+  }
+
+  /// 앱이 뒤로 가거나 가려지면 닫는다(다시 열 때 새로 연다).
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) _close();
+  }
+
+  void _onLock() {
+    if (_lock?.locked ?? false) _close();
+  }
+
+  void _onChanged() {
+    if (!mounted || _closing) return;
+    // 연결이 끊겼다: 컨트롤러가 이미 보기를 버렸다.
+    if (!talk.online || talk.locked) {
+      _close();
+      return;
+    }
+    setState(() {});
+  }
+
+  void _close() {
+    if (_closing || !mounted) return;
+    _closing = true;
+    _closeView();
+    closeSheetRoute(context, _route, false);
+  }
+
+  /// 이 시트가 연 보기를 닫는다. 그리는 중·트리가 잠긴 때 알리지 않도록 지금 작업 뒤에 한다.
+  void _closeView() {
+    final mine = _mine;
+    _mine = null;
+    if (mine == null) return;
+    scheduleMicrotask(() {
+      if (identical(talk.browserView, mine)) talk.closeBrowserView();
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    widget.changes.removeListener(_onChanged);
+    _lock?.removeListener(_onLock);
+    _overlay?.cancel();
+    _closeView();
+    PrivacyChannel.releaseSecure();
+    super.dispose();
+  }
+
+  /// 그린 프레임을 ack 한다(그린 다음 화면 갱신 뒤).
+  void _shown(int frameId) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_closing) talk.browserFrameShown(frameId);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    final view = talk.browserView;
+    final mine = view != null && view.agentId == widget.agentId ? view : null;
+    final state = talk.browserState(widget.agentId);
+    final mode = state?.mode ?? TalkBrowserMode.off;
+    final frame = mine?.frame;
+    final error = _openError ?? mine?.error;
+    final now = widget.clock();
+    final actAt = mine?.actionAt;
+    final action = actAt != null && now - actAt < kBrowserActionShown ? mine?.action : null;
+    if (action != null && _overlay == null) {
+      _overlay = Timer(kBrowserActionShown - (now - actAt!), () {
+        _overlay = null;
+        if (mounted) setState(() {});
+      });
+    }
+    final h = MediaQuery.sizeOf(context).height;
+    return ConstrainedBox(
+      key: const ValueKey('talk-browser-sheet'),
+      constraints: BoxConstraints(maxHeight: h * 0.85),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(Space.x4, 0, Space.x4, Space.x4),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                TalkAvatar(participant: talk.participant(widget.agentId), talk: talk, size: 28),
+                const SizedBox(width: Space.x2),
+                Expanded(
+                  child: Text(
+                    '${_agentName(talk, widget.agentId)} · ${talkBrowserModeLabel(mode)}',
+                    key: const ValueKey('talk-browser-title'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleSmall,
+                  ),
+                ),
+                if (frame?.masked ?? false)
+                  const Padding(
+                    padding: EdgeInsets.only(left: Space.x2),
+                    child: Tag('일부 가림', key: ValueKey('talk-browser-masked'), tone: Tone.warn),
+                  ),
+                const Padding(
+                  padding: EdgeInsets.only(left: Space.x2),
+                  child: Tag('보기만'),
+                ),
+              ],
+            ),
+            if (state?.origin != null || state?.title != null) ...[
+              const SizedBox(height: Space.x1),
+              Text(
+                [
+                  if (state?.origin case final o?) serverToken(o, maxChars: 60),
+                  if (state?.title case final t?) serverToken(t, maxChars: 80),
+                ].join(' · '),
+                key: const ValueKey('talk-browser-origin'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(color: p.textMuted),
+              ),
+            ],
+            const SizedBox(height: Space.x3),
+            Flexible(child: _frameArea(context, p, theme, mode, frame, action, error)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _frameArea(
+    BuildContext context,
+    AppPalette p,
+    ThemeData theme,
+    TalkBrowserMode mode,
+    TalkBrowserFrame? frame,
+    TalkBrowserAction? action,
+    String? error,
+  ) {
+    Widget placeholder(String text, {bool spin = false, Key? key}) => Container(
+      key: key,
+      height: 220,
+      decoration: BoxDecoration(
+        color: p.surfaceAlt,
+        borderRadius: BorderRadius.circular(Radii.control),
+        border: Border.all(color: p.border),
+      ),
+      alignment: Alignment.center,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (spin)
+            SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2, color: p.textMuted),
+            ),
+          if (spin) const SizedBox(height: Space.x2),
+          Text(text, style: theme.textTheme.bodyMedium?.copyWith(color: p.textMuted)),
+        ],
+      ),
+    );
+    if (error != null) {
+      return placeholder(
+        error == 'open' ? '지금은 볼 수 없습니다' : talkErrorLabel(error),
+        key: const ValueKey('talk-browser-error'),
+      );
+    }
+    if (mode == TalkBrowserMode.off) {
+      return placeholder('브라우저 닫힘', key: const ValueKey('talk-browser-off'));
+    }
+    if (frame == null) {
+      return placeholder(
+        mode == TalkBrowserMode.loading ? '페이지 여는 중…' : '화면 기다리는 중…',
+        spin: true,
+        key: const ValueKey('talk-browser-waiting'),
+      );
+    }
+    final id = frame.frameId;
+    return LayoutBuilder(
+      builder: (context, box) {
+        final ratio = frame.width / frame.height;
+        final maxW = box.maxWidth;
+        final maxH = box.maxHeight.isFinite ? box.maxHeight : maxW / ratio;
+        final w = math.min(maxW, maxH * ratio);
+        final dpr = MediaQuery.devicePixelRatioOf(context);
+        return Center(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(Radii.control),
+            child: SizedBox(
+              width: w,
+              height: w / ratio,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Image.memory(
+                    frame.jpeg,
+                    key: const ValueKey('talk-browser-frame'),
+                    gaplessPlayback: true,
+                    fit: BoxFit.fill,
+                    cacheWidth: math.max(1, math.min(frame.width, (w * dpr).round())),
+                    filterQuality: FilterQuality.medium,
+                    excludeFromSemantics: true,
+                    frameBuilder: (context, child, f, _) {
+                      if (f != null) _shown(id);
+                      return child;
+                    },
+                    errorBuilder: (context, _, _) => ColoredBox(color: p.surfaceAlt),
+                  ),
+                  if (action != null)
+                    _ActionOverlay(
+                      key: const ValueKey('talk-browser-action'),
+                      action: action,
+                      frameW: frame.width,
+                      frameH: frame.height,
+                    ),
+                  if (mode == TalkBrowserMode.loading)
+                    const Align(
+                      alignment: Alignment.topCenter,
+                      child: LinearProgressIndicator(minHeight: 2),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// 에이전트의 마지막 동작: 누른 자리 고리, 입력한 글(아래쪽 작은 칸).
+class _ActionOverlay extends StatelessWidget {
+  const _ActionOverlay({
+    super.key,
+    required this.action,
+    required this.frameW,
+    required this.frameH,
+  });
+
+  final TalkBrowserAction action;
+  final int frameW;
+  final int frameH;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    final x = action.x, y = action.y;
+    final label = switch (action.kind) {
+      TalkBrowserActionKind.type => action.text == null ? '입력' : '입력: ${serverToken(action.text!)}',
+      TalkBrowserActionKind.key => action.text == null ? '키' : '키: ${serverToken(action.text!)}',
+      TalkBrowserActionKind.fill => '저장된 로그인 입력',
+      TalkBrowserActionKind.scroll => '스크롤',
+      TalkBrowserActionKind.navigate => '페이지 이동',
+      TalkBrowserActionKind.click => null,
+    };
+    return IgnorePointer(
+      child: LayoutBuilder(
+        builder: (context, box) => Stack(
+          children: [
+            if (x != null && y != null)
+              Positioned(
+                left: x / frameW * box.maxWidth - 14,
+                top: y / frameH * box.maxHeight - 14,
+                child: Container(
+                  key: const ValueKey('talk-browser-click'),
+                  width: 28,
+                  height: 28,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(color: p.accent, width: 2),
+                    color: p.soft(p.accent),
+                  ),
+                ),
+              ),
+            if (label != null)
+              Positioned(
+                left: Space.x2,
+                right: Space.x2,
+                bottom: Space.x2,
+                child: Align(
+                  alignment: Alignment.bottomLeft,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: Space.x2, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: p.surface.withValues(alpha: 0.92),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: p.border),
+                    ),
+                    child: Text(
+                      label,
+                      key: const ValueKey('talk-browser-action-text'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(color: p.text),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- 저장된 로그인 요청 카드
+
+/// 늘 보이는 안내.
+const String talkBrowserCredNote = '아이디·비밀번호는 이 휴대폰에 오지 않습니다 · 승인하면 Bridge가 이 사이트에만 입력합니다';
+
+/// 주소 하나: Unicode 형식(다를 때)과 실제 주소(punycode). 다르면 경고 색.
+class _OriginLine extends StatelessWidget {
+  const _OriginLine(this.origin, {super.key});
+  final BrowserShownOrigin origin;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    final mono = AppFonts.monoStyle(fontSize: 13, color: p.text, height: 1.4);
+    final u = origin.unicode;
+    return Padding(
+      padding: const EdgeInsets.only(top: 2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (u != null) PlainRemoteText(u, style: mono),
+          PlainRemoteText(
+            origin.ascii,
+            style: u == null ? mono : mono.copyWith(color: p.textMuted, fontSize: 12),
+          ),
+          if (u != null)
+            Text(
+              '국제 도메인: 실제 주소는 아래 영문 주소입니다',
+              style: theme.textTheme.bodySmall?.copyWith(color: p.warn),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 저장된 로그인 사용 요청 카드. 기간을 고르고 승인하면 [onApprove], 거절하면 [onReject].
+class TalkBrowserCredCard extends StatefulWidget {
+  const TalkBrowserCredCard({
+    super.key,
+    required this.item,
+    required this.talk,
+    required this.enabled,
+    required this.onApprove,
+    required this.onReject,
+    required this.onOpenSign,
+    required this.onDismiss,
+  });
+
+  final TalkBrowserCredItem item;
+  final AiTalkController talk;
+  final bool enabled;
+  final void Function(BrowserRememberScope scope) onApprove;
+  final VoidCallback onReject;
+  final VoidCallback onOpenSign;
+  final VoidCallback onDismiss;
+
+  @override
+  State<TalkBrowserCredCard> createState() => _TalkBrowserCredCardState();
+}
+
+class _TalkBrowserCredCardState extends State<TalkBrowserCredCard> {
+  /// 고른 기간(처음은 가장 짧은 것).
+  BrowserRememberScope? _scope;
+
+  @override
+  Widget build(BuildContext context) {
+    final item = widget.item;
+    final r = item.request;
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    final flow = item.flow;
+    final flowLabel = talkSignFlowLabel(flow);
+    final busy = (flow?.stage.inProgress ?? false) || item.pendingAction != null;
+    final scope = _scope != null && r.scopes.contains(_scope) ? _scope! : r.scopes.first;
+    final tag = switch (item.state) {
+      TalkBrowserCredState.pending => const Tag('승인 대기', tone: Tone.warn),
+      TalkBrowserCredState.approved => const Tag('승인함', tone: Tone.accent),
+      TalkBrowserCredState.rejected => const Tag('거절함'),
+      TalkBrowserCredState.cancelled => const Tag('취소됨'),
+    };
+    return SurfaceCard(
+      key: ValueKey('talk-browser-cred-${r.requestId}'),
+      padding: const EdgeInsets.all(Space.x3),
+      borderColor: item.awaiting ? p.softBorder(p.accent) : null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.key_outlined, size: 18, color: p.accent),
+              const SizedBox(width: Space.x2),
+              Expanded(child: Text('저장된 로그인 사용 요청', style: theme.textTheme.titleSmall)),
+              tag,
+              if (!item.awaiting && !busy)
+                IconButton(
+                  key: ValueKey('talk-browser-cred-dismiss-${r.requestId}'),
+                  visualDensity: VisualDensity.compact,
+                  tooltip: '닫기',
+                  icon: const Icon(Icons.close, size: 18),
+                  onPressed: widget.onDismiss,
+                ),
+            ],
+          ),
+          const SizedBox(height: Space.x2),
+          Row(
+            children: [
+              TalkAvatar(
+                participant: widget.talk.participant(r.agentId),
+                talk: widget.talk,
+                size: 24,
+              ),
+              const SizedBox(width: Space.x2),
+              Flexible(
+                child: Text(
+                  '${_agentName(widget.talk, r.agentId, r.handle)} · @${serverToken(r.handle, maxChars: 40)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelMedium?.copyWith(color: p.text),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: Space.x2),
+          PlainRemoteText(
+            r.label,
+            key: const ValueKey('talk-browser-cred-label'),
+            style: theme.textTheme.bodyLarge?.copyWith(fontWeight: FontWeight.w600),
+          ),
+          for (final (i, o) in r.origins.indexed)
+            _OriginLine(o, key: ValueKey('talk-browser-cred-origin-$i')),
+          const SizedBox(height: Space.x2),
+          Text(
+            talkBrowserCredNote,
+            key: const ValueKey('talk-browser-cred-note'),
+            style: theme.textTheme.bodySmall?.copyWith(color: p.textMuted),
+          ),
+          if (flowLabel != null)
+            Padding(
+              padding: const EdgeInsets.only(top: Space.x1),
+              child: Text(
+                flowLabel,
+                key: const ValueKey('talk-browser-cred-flow'),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color:
+                      flow?.stage == TalkSignStage.refused ||
+                          flow?.stage == TalkSignStage.signFailed
+                      ? p.danger
+                      : p.textMuted,
+                ),
+              ),
+            ),
+          if (item.actionError != null && flow?.error != item.actionError)
+            Padding(
+              padding: const EdgeInsets.only(top: Space.x1),
+              child: Text(
+                talkErrorLabel(item.actionError!),
+                style: theme.textTheme.bodySmall?.copyWith(color: p.danger),
+              ),
+            ),
+          if (item.awaiting) ...[
+            const SizedBox(height: Space.x2),
+            Text('기억할 기간', style: theme.textTheme.labelMedium),
+            const SizedBox(height: Space.x1),
+            Wrap(
+              spacing: Space.x2,
+              runSpacing: Space.x1,
+              children: [
+                for (final s in r.scopes)
+                  ChoiceChip(
+                    key: ValueKey('talk-browser-cred-scope-${s.wire}'),
+                    label: Text(talkBrowserScopeLabel(s)),
+                    selected: s == scope,
+                    onSelected: busy ? null : (_) => setState(() => _scope = s),
+                  ),
+              ],
+            ),
+            const SizedBox(height: Space.x2),
+            if (flow?.stage == TalkSignStage.challenged)
+              FilledButton.icon(
+                key: const ValueKey('talk-browser-cred-open-sign'),
+                onPressed: widget.enabled ? widget.onOpenSign : null,
+                icon: const Icon(Icons.fingerprint),
+                label: const Text('서명 확인'),
+              )
+            else
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      key: const ValueKey('talk-browser-cred-reject'),
+                      onPressed: widget.enabled && !busy ? widget.onReject : null,
+                      child: const Text('거절'),
+                    ),
+                  ),
+                  const SizedBox(width: Space.x2),
+                  Expanded(
+                    child: FilledButton(
+                      key: const ValueKey('talk-browser-cred-approve'),
+                      onPressed: widget.enabled && !busy ? () => widget.onApprove(scope) : null,
+                      child: Text('승인 (${talkBrowserScopeLabel(scope)})'),
+                    ),
+                  ),
+                ],
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- 기억한 승인
+
+/// 기억한 승인 목록 시트. 열 때 목록을 요청한다.
+Future<void> showTalkBrowserApprovalsSheet(
+  BuildContext context, {
+  required AiTalkController talk,
+  required Listenable changes,
+  required bool Function() enabled,
+}) {
+  try {
+    talk.requestBrowserApprovals();
+  } on Object {
+    // 연결 끊김 등: 시트가 안내한다.
+  }
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    showDragHandle: true,
+    builder: (_) => ListenableBuilder(
+      listenable: changes,
+      builder: (context, _) => TalkBrowserApprovalsSheet(talk: talk, enabled: enabled()),
+    ),
+  );
+}
+
+class TalkBrowserApprovalsSheet extends StatelessWidget {
+  const TalkBrowserApprovalsSheet({super.key, required this.talk, required this.enabled});
+
+  final AiTalkController talk;
+  final bool enabled;
+
+  Future<void> _revoke(BuildContext context, TalkBrowserApproval a) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('승인을 지울까요?'),
+        content: const Text('다음에 이 사이트에 로그인할 때 다시 승인을 묻습니다.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('취소')),
+          FilledButton(
+            key: const ValueKey('talk-browser-revoke-confirm'),
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('지우기'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      talk.revokeBrowserApproval(a.approvalId);
+    } on Object {
+      if (context.mounted) {
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(const SnackBar(content: Text('지금은 할 수 없습니다')));
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final theme = Theme.of(context);
+    final list = talk.browserApprovals;
+    final err = talk.browserApprovalsError;
+    String expiry(TalkBrowserApproval a) {
+      if (a.session) return '이번 실행만';
+      final d = DateTime.fromMillisecondsSinceEpoch(a.expiresAtMs).toLocal();
+      String two(int n) => n.toString().padLeft(2, '0');
+      return '${d.year}.${two(d.month)}.${two(d.day)} ${two(d.hour)}:${two(d.minute)}까지';
+    }
+
+    return Padding(
+      key: const ValueKey('talk-browser-approvals'),
+      padding: const EdgeInsets.fromLTRB(Space.x4, 0, Space.x4, Space.x4),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text('저장된 로그인 승인', style: theme.textTheme.titleMedium),
+          const SizedBox(height: Space.x1),
+          Text(
+            '에이전트가 저장된 로그인을 쓰도록 기억한 승인입니다. 지우면 다음에 다시 묻습니다.',
+            style: theme.textTheme.bodySmall?.copyWith(color: p.textMuted),
+          ),
+          const SizedBox(height: Space.x3),
+          if (err != null)
+            Text(talkErrorLabel(err), style: theme.textTheme.bodyMedium?.copyWith(color: p.danger))
+          else if (list == null)
+            const Center(
+              child: Padding(
+                padding: EdgeInsets.all(Space.x4),
+                child: SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              ),
+            )
+          else if (list.isEmpty)
+            Text(
+              '기억한 승인이 없습니다',
+              key: const ValueKey('talk-browser-approvals-empty'),
+              style: theme.textTheme.bodyMedium?.copyWith(color: p.textMuted),
+            )
+          else
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final a in list)
+                    ListTile(
+                      key: ValueKey('talk-browser-approval-${a.approvalId}'),
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(Icons.key_outlined, color: p.accent),
+                      title: PlainRemoteText(a.label.isEmpty ? '(지워진 사이트)' : a.label),
+                      subtitle: Text(
+                        '${_agentName(talk, a.agentId)} · ${expiry(a)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: TextButton(
+                        key: ValueKey('talk-browser-revoke-${a.approvalId}'),
+                        onPressed: enabled && !talk.browserApprovalsLoading
+                            ? () => unawaited(_revoke(context, a))
+                            : null,
+                        child: const Text('지우기'),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}

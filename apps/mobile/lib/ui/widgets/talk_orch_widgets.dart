@@ -1074,6 +1074,7 @@ class _TalkSignSheetState extends State<TalkSignSheet> {
     }
     final schedule = widget.item is TalkScheduleCardItem;
     final confirm = widget.item is TalkConfirmCardItem;
+    final browser = widget.item is TalkBrowserCredItem;
     final mono = AppFonts.monoStyle(fontSize: 13, color: p.text, height: 1.45);
     final targetStyle = AppFonts.monoStyle(
       fontSize: 19,
@@ -1140,7 +1141,9 @@ class _TalkSignSheetState extends State<TalkSignSheet> {
                           const SizedBox(width: Space.x3),
                           Expanded(
                             child: Text(
-                              confirm
+                              browser
+                                  ? '저장된 로그인 사용 승인 서명'
+                                  : confirm
                                   ? '확인 요청 답 서명'
                                   : (schedule ? '스케줄 등록 서명' : '위임 작업 승인 서명'),
                               style: theme.textTheme.titleLarge,
@@ -1150,7 +1153,11 @@ class _TalkSignSheetState extends State<TalkSignSheet> {
                       ),
                       const SizedBox(height: Space.x3),
                       Text(
-                        confirm
+                        browser
+                            ? '서명하면 Bridge가 아래 사이트에 저장된 아이디·비밀번호를 이 에이전트의 '
+                                  '브라우저에 대신 입력합니다(값은 휴대폰에 오지 않습니다). 기억 기간 동안은 '
+                                  '다시 묻지 않습니다. 아래 서명 내용은 요청 카드와 고른 기간으로 대조했습니다. '
+                            : confirm
                             ? '서명하면 아래 답이 묻는 에이전트에게 전해집니다. 이 답은 아무 권한도 주지 않으며 '
                                   'Bridge는 에이전트의 실행을 통제하지 않습니다. 아래 서명 내용은 카드와 고른 '
                                   '답으로 대조했습니다. '
@@ -1215,7 +1222,7 @@ class _TalkSignSheetState extends State<TalkSignSheet> {
                         key: const ValueKey('talk-sign-target'),
                       ),
                       field(
-                        '프로젝트',
+                        browser ? '사이트' : '프로젝트',
                         RevealedText(c.cwd, style: mono, revealRtl: true),
                         key: const ValueKey('talk-sign-cwd'),
                       ),

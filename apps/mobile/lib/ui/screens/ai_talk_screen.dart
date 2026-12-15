@@ -43,6 +43,7 @@ import '../widgets/interaction_dock.dart';
 import '../widgets/jump_to_latest.dart';
 import '../widgets/key_bar.dart';
 import '../widgets/safe_cli_text.dart';
+import '../widgets/talk_browser_widgets.dart';
 import '../widgets/talk_orch_widgets.dart';
 import '../widgets/talk_participant_sheet.dart';
 import '../widgets/talk_widgets.dart';
@@ -457,6 +458,20 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                   ),
                 ),
               ),
+            if (g != null && talk.supportsBrowserCredential)
+              IconButton(
+                key: const ValueKey('talk-open-browser-approvals'),
+                tooltip: '저장된 로그인 승인',
+                icon: const Icon(Icons.key_outlined),
+                onPressed: () => unawaited(
+                  showTalkBrowserApprovalsSheet(
+                    context,
+                    talk: talk,
+                    changes: repo,
+                    enabled: () => _orchEnabled,
+                  ),
+                ),
+              ),
             if (g != null)
               IconButton(
                 key: const ValueKey('talk-open-participants'),
@@ -523,6 +538,7 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     final screenLane = screenP?.laneId;
     final screenRoom = screenLane == null ? null : ai.room(screenLane);
     final err = talk.lastError;
+    final creds = talk.browserCredRequests;
     final days = chatDayBreaks([for (final i in items) i.at]);
     _jump.observeNewest(items.isEmpty ? null : items.last);
     return LayoutBuilder(
@@ -665,6 +681,25 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
               _dock(cards, box.maxHeight * (screenRoom != null ? 0.3 : 0.4), lockReason),
             if (screenP != null && screenRoom != null)
               _screen(screenP, screenRoom, screenMax, p, theme, lockReason),
+            // 저장된 로그인 요청(§13.9): 타임라인이 아니라 입력창 위 카드.
+            if (creds.isNotEmpty && !_appLocked)
+              ConstrainedBox(
+                key: const ValueKey('talk-browser-creds'),
+                constraints: BoxConstraints(maxHeight: box.maxHeight * 0.45),
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(horizontal: Space.x3, vertical: Space.x1),
+                  child: Column(
+                    children: [
+                      for (final c in creds)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: Space.x2),
+                          child: _browserCredCard(c),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            if (!_appLocked) TalkBrowserStrip(talk: talk, onOpen: _openBrowser),
             TalkStatusStrip(
               talk: talk,
               approvalLanes: {
@@ -674,6 +709,8 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
               approvalAgents: {
                 for (final i in items)
                   if (i is TalkConfirmCardItem && i.answerableAt(DateTime.now())) i.card.agentId,
+                for (final c in creds)
+                  if (c.awaiting) c.request.agentId,
               },
             ),
             _composer(context, p, theme, lockReason, people),
@@ -821,6 +858,30 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
     onAnswer: (a) => _approveThenSign(c, () => talk.answerConfirm(c, a)),
     onOpenSign: () => unawaited(_openSign(c)),
   );
+
+  Widget _browserCredCard(TalkBrowserCredItem c) => TalkBrowserCredCard(
+    item: c,
+    talk: talk,
+    enabled: _orchEnabled,
+    onApprove: (scope) => _approveThenSign(c, () => talk.approveBrowserCred(c, scope)),
+    onReject: () => _guard(() => talk.rejectBrowserCred(c)),
+    onOpenSign: () => unawaited(_openSign(c)),
+    onDismiss: () => setState(() => talk.dismissBrowserCred(c)),
+  );
+
+  /// 에이전트 브라우저 보기 시트(보기만). 시트가 닫히면 보기도 닫힌다.
+  void _openBrowser(String agentId) {
+    if (_appLocked || !talk.browserViewVisible) return;
+    unawaited(
+      showTalkBrowserViewSheet(
+        context,
+        talk: talk,
+        agentId: agentId,
+        changes: repo,
+        clock: repo.monotonicNow,
+      ),
+    );
+  }
 
   Widget _taskCard(TalkTaskItem t) => TalkTaskCard(
     item: t,
