@@ -4,9 +4,9 @@
 built the core: crate `crates/bridge-browser` (origin rule, CDP pipe transport, Edge launch, redaction), a Job
 Object / parent-death helper in `bridge-os`, and four build gates in `bridge-rooms/src/features.rs`, all **off**.
 Step 4 added the request policy (`policy.rs`), a start with no inheritable handle, the profile flag `mcp.browser`, the
-daemon's browser manager (`crates/bridge-daemon/src/browser/`) and the MCP `browser_*` tools (§5). The credential
-store and `browser_fill_credential`, the phone approval, the PC registration screen and the live view come in
-later steps. `THREAT_MODEL.md` is not updated yet.
+daemon's browser manager (`crates/bridge-daemon/src/browser/`) and the MCP `browser_*` tools (§5). Step 5 added
+saved logins: the sealed store, the PC screen and CLI, the approve-v1 kind `browser.credential`, and
+`browser_fill_credential` (§7). The live view and the phone's approval card come in later steps.
 
 ## 1. What it is
 
@@ -52,10 +52,11 @@ before saving. Refusing a legitimate `*.example.co` style name is fail-safe (the
    **screenshot or the live view**. Worse, page JavaScript run by the agent can read `input.value` and send it to
    a server. After a fill, every http(s) request of the context is held to the filled site (B8), so that path
    needs the site itself (or an `alsoAllowOrigins` entry) to receive it. WebSocket and WebRTC traffic is not
-   seen by CDP `Fetch`; it goes through the egress proxy (item 7), which refuses private addresses but does
-   **not** apply the after-fill lock (it cannot tell which context a connection is for), so after a fill a
-   WebSocket can still reach any public host. A filled credential must still be treated as readable by the agent
-   that asked for the fill.
+   seen by CDP `Fetch`; it goes through the egress proxy (item 7). **Step 5: each context has its own proxy**
+   (`Target.createBrowserContext{proxyServer}`) with a `ContextLock`: after a fill it refuses every new
+   connection (WebSocket, EventSource, preconnect included) to an origin outside the filled site and its
+   `alsoAllowOrigins`, and cuts the open ones that are outside. A filled credential must still be treated as
+   readable by the agent that asked for the fill (it can read `input.value` and send it to the site itself).
 2. **Wildcard subdomain takeover.** `*.example.com` trusts every present and future subdomain: a dangling DNS
    record (an expired cloud app, a deleted bucket) or a user-content subdomain lets a third party receive the
    password. The public suffix check stops only the obvious cases. The PC should warn on every wildcard save.
@@ -82,10 +83,13 @@ before saving. Refusing a legitimate `*.example.co` style name is fail-safe (the
    unless the owner listed that host and port; connects to the address it checked (no second lookup), never
    to itself, and answers every proxied http request with `Connection: close` (no reuse for another host).
    Residual: no per-launch credential (any local process can use the proxy port while it runs; it only lets
-   through what the browser may reach anyway); UDP WebRTC is disabled rather than checked; the after-fill lock
-   is not applied to WebSockets (item 1).
+   through what the browser may reach anyway); UDP WebRTC is disabled rather than checked. The after-fill lock
+   applies to proxied connections since step 5 (item 1); `proxyServer` per context must keep working in new
+   Edge versions (the live test checks it).
 8. **Screenshots are not scanned.** A filled user name (or any value the page shows as text) can be read from a
-   `browser_screenshot`; password fields show dots.
+   `browser_screenshot`. Step 5: once a context has a fill (or the page has a password input), the screenshot is
+   a PNG with every main-frame `input[type=password]` box painted over (`bridge_browser::mask`). Password inputs
+   inside frames are not masked; a user name shown as page text is not.
 9. **Popups, frames and workers are policed, not refused.** Every new target is paused at start
    (`waitForDebuggerOnStart`, browser level with an explicit filter, and again inside every page, frame and
    worker session, so nested workers are paused too) until its `Fetch` interception is on; only `page`,
@@ -158,3 +162,51 @@ before saving. Refusing a legitimate `*.example.co` style name is fail-safe (the
   nonce framing and masking, popups, downloads denied, WebSocket/preconnect to an unlisted origin never
   connecting, nested worker and redirect hops, the after-fill lock, human driver, idle exit, kill on drop, no
   leftover `msedge` or profile folder.
+
+## 7. Step 5: saved logins (credentials)
+
+Built behind the `browser_credentials` build gate (off) and the device permission `browser.credential` (not
+granted by default; the owner gives it on the PC device list or `agettalk-admin device permission <id>
+browser.credential on`).
+
+- **Store** (`bridge-storage/src/browser.rs`, schema 6): table `browser_site` (id `site-<32 hex>`, label, up to 8
+  origin entries, user name and password, allowed agents ≤ 32, flags `headed`, `httpAllowed` (always false from
+  the PC), `alsoAllowOrigins` ≤ 8, `tosChecked`, revision, creation time) and `browser_approval` (remembered phone
+  approvals, bound to the site id, a digest of its origins, the agent id, its profile digest and the device;
+  at most 30 days). Rows are sealed like every row (AES-GCM, AAD = store, schema, table, row id); `Debug` hides
+  the values; neither table goes into a backup. An edit is compare-and-set on the revision; an edit of origins or
+  agents drops the approvals it no longer covers in the same commit; the emergency lock drops every approval.
+- **PC only** (admin commands `browserSiteList/Add/Edit/Remove`, `browserApprovalRevoke`; GUI screen
+  "저장된 로그인"; CLI `agettalk-admin browser-site list|add|edit|remove|revoke`): the values are typed masked in
+  the dialog (`Expect::SiteSecret`, wiped buffers, a new widget id per dialog) and sent once; never shown again.
+  Origins are checked with `bridge_browser::origin` on both sides (https only, `*.domain` subdomains only, no
+  wildcard over a public suffix); punycode hosts are shown in both forms, mixed scripts get a look-alike warning,
+  every wildcard a subdomain warning. Saving needs `로그인 저장` typed and the terms checkbox; removing
+  `로그인 삭제`. Adding and editing are refused during the emergency lock; removing and revoking are not. Audit:
+  `configChanged browserSite=<id> change=added|edited|removed` and `browserCredentialApproval ... by=pc`, never a
+  value, a label or an origin.
+- **Phone approval**: approve-v1 kind `browser.credential` (PROTOCOL §13.9): `cwd` = `site:<siteId>`, `text` =
+  the closed format of `bridge_rooms::browser_cred` (site id, revision, label, each origin ASCII and Unicode, agent
+  id, remember scope `session|1d|7d|30d`). Vectors: `browserVectors` in `docs/security/approve-v1-vectors.json`
+  (Rust and Dart checked; Kotlin/Swift know the kind but keep it **off**, so they refuse it).
+- **Fill** (`browser_fill_credential{site, field}`, `browser/manager.rs`, `cdp_engine.rs`): the backend checks the
+  gate, the lock, that the agent is allowed and an approval holds (else it asks the phone and answers
+  `browser.cred_approval_pending`). The page checks run in an isolated world: focused element in the main frame,
+  page origin matches an entry, https (or an owner-listed http origin for a site with `httpAllowed`), document
+  loaded and secure context, a visible enabled editable input of the right type (password field for the password,
+  text/email/tel for the user name) under a hit test at its centre. Then the context is **locked first**
+  (requests and proxied connections), both values are added to the redactor, and the value is typed with
+  `Input.insertText` and verified by its length. Result: `done`, or one error code (`browser.cred_origin`,
+  `browser.cred_insecure`, `browser.cred_loading`, `browser.cred_no_field`, `browser.cred_frame`,
+  `browser.cred_hidden`, `browser.cred_field_type`, `browser.cred_readonly`, `browser.cred_changed`,
+  `browser.cred_verify`, `browser.cred_failed`, and the backend's `browser.cred_*`). Audit
+  `browserCredentialFill site= field= agent= scheme= host= port= ok=` (no value).
+- **Not built / residual**: the phone's request card and approval sheet (the phone ignores the challenge for now;
+  the gate is off); certificate errors rely on Chrome refusing them plus `isSecureContext` (no Security domain
+  tracking); a pending navigation is seen only through `readyState` and the URL; between check and type the page
+  can change (mitigated by a re-check and lock-first); session-only approvals are not listed on the PC (they end
+  with the run, a lock or a site edit; the phone can revoke them).
+- **Tests**: `bridge-storage` (no plaintext on disk, AAD binding, compare-and-set, migration 5→6),
+  `bridge-rooms` (vectors, closed format, gate), `bridge-daemon` fake-engine fill tests, `bridge-admin` protocol,
+  `admin-view` form and dialog, and the ignored live tests `credential_fill_on_the_real_edge` /
+  `credential_fill_refuses_a_wrong_origin_on_the_real_edge` in `tests/browser_live.rs`.

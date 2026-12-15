@@ -1086,3 +1086,38 @@ An agent asks the owner through MCP `request_approval`; when the owner picks an 
 - **Answer (phone → Bridge).** `confirm.answer{roomId, cardId, answer}` (group room command). Permission is the same as delegation approval: `ROOM_APPROVE` + room management. Check order: format (`proto.invalid`) → room (`perm.denied`) → feature (`feature.disabled`) → permission (`perm.denied`) → expiry/cancel cleanup → emergency lock (`emergency.locked`) → unknown card (`confirm.unknown`) → expired (`approval.expired`) → already ended (`approval.stale`) → choice out of range (`proto.invalid`) → no approval key (`approval.key_not_enrolled`). If it passes, the answer replies with `approval.challenge{kind:"agent.confirm", requestId: cardId, sessionId·generation: those of the asking run, target: agent name, profileId: agentId, cwd: "project:<name>"}`.
 - **Signing.** The phone rebuilds the **entire** wording from the card values (handle, title + newline + detail, choices) and the answer this device chose, and opens the existing signing sheet only if the bytes match (a different answer, or a challenge from another card, is `refused`). When `approval.sign` arrives, the Bridge rebuilds the binding from the live card and profile and runs `verify_and_consume`, changes the card to `answered`, sends `confirm.card.update`, and then replies with `approval.resolved{requestId: cardId, state:"consumed"}`. If the card ended in the meantime, `approval.stale` or `approval.expired`.
 - Tests: SEC-CONFIRM-01..05 (`docs/security/SECURITY_REQUIREMENTS.md`).
+
+### 13.9 Saved logins of the agent browser (`browser.credential`, 2026-12-15, gate off)
+
+Design: `docs/design/agent-browser.md` §7. Build gate `browser_credentials` (needs `mcp_browser`), off. No phone
+message ever carries a user name or a password; the owner enters them on the PC only (admin commands
+`browserSiteList`, `browserSiteAdd`, `browserSiteEdit`, `browserSiteRemove`, `browserApprovalRevoke`).
+
+- **MCP** (lane run tokens with `mcp.browser` only): `browser_list_sites{}` → the sites the agent may use (id,
+  label, origins); `browser_fill_credential{site, field: "username"|"password"}` → `{done:true}` or one error
+  code (`browser.cred_*`, `feature.disabled`, `emergency.locked`). The agent focuses the field first.
+- **Request (Bridge → phone)**: `browser.credential.request{v, roomId, requestId, siteId, revision, label,
+  origins[{ascii, unicode?}], agentId, handle, laneId, scopes, createdAtMs}` (not persisted; sent again after
+  `sync.complete` to devices that may answer) and `browser.credential.update{v, roomId, requestId, state:
+  pending|approved|rejected|cancelled, atMs}`. A device may answer when it manages the group and has `room.approve`
+  and `browser.credential` (granted on the PC only) and the feature is in effect.
+- **Commands (phone → Bridge, group room)**: `browser.credential.approve{roomId, requestId, scope:
+  session|1d|7d|30d}` → an `approval.challenge` of kind `browser.credential`; `browser.credential.reject{roomId,
+  requestId}`; `browser.credential.list{roomId}` → `browser.credential.approvals{approvals:[{approvalId,
+  siteId, label, agentId, expiresAtMs, session}]}`; `browser.credential.revoke{roomId, approvalId}`.
+- **approve-v1**: `target` = agent name, `profileId`/`profileDigest` = its execution profile, `cwd` =
+  `site:<siteId>`, no keyId/keyFingerprint/hostKey, `text` =
+
+  ```text
+  [browser sign-in · @<handle>]
+  [site <siteId> rev <revision>] <label>
+  [origin <ascii>]            (or [origin <ascii> (<unicode>)] when they differ; one line per origin)
+  [agent <agentId>]
+  [remember session|1d|7d|30d]
+  ```
+
+  Vectors: `browserVectors` in `docs/security/approve-v1-vectors.json`. The phone (Dart `ApproveV1Gates`,
+  Kotlin/Swift `KINDS`) keeps the kind off with the build gate; its card is not built yet.
+- **Remembering**: `session` (in memory, ≤ 12 h, ends with the run, the lock or a site edit) or 1/7/30 days
+  (stored, bound to the site id, its origins, the agent id and its profile digest; dropped by a site edit of
+  origins or agents, a removal, the emergency lock, or a revoke on the PC or the phone).
