@@ -3,8 +3,9 @@
 //!
 //! **Every build gate is on in this build** (owner decision 2026-12-10, so the owner can try the
 //! features with real CLIs; SEC-OPEN-01..05 in `docs/security/SECURITY_REQUIREMENTS.md` are still
-//! undecided), **except the four agent browser gates** ([`MCP_BROWSER`] and the three after it,
-//! 2026-12-15), which stay off until their parts exist. Nothing runs by itself: a feature is in effect only when all three hold:
+//! undecided), **the agent browser's `MCP_BROWSER`, `BROWSER_CREDENTIALS` and `BROWSER_LIVE_VIEW`
+//! are on too** (2026-12-16); only [`BROWSER_REMOTE_CONTROL`] (the owner driving the tab from the
+//! phone) stays off because it is not built. Nothing runs by itself: a feature is in effect only when all three hold:
 //!
 //! 1. its build gate below is `true` (a source change, reviewed against the listed gate tests);
 //! 2. the owner turned it on ([`OwnerToggles`], default off);
@@ -96,10 +97,9 @@ pub const STANDING_APPROVALS: bool = true;
 /// owned entries only, no token in the config), plus [`MCP_SERVER`].
 pub const CLI_REG_AUTO_APPLY: bool = true;
 
-// The agent browser (docs/design/agent-browser.md, owner approval 2026-12-15). **Off in this
-// build**: only the browser core (crate bridge-browser) exists; the daemon manager, the MCP tools,
-// the credential store and the live view come in later rounds. The four gates are the exception
-// to "every gate is on" above until those parts and their tests exist.
+// The agent browser (docs/design/agent-browser.md, owner approval 2026-12-15). **On in this build
+// (owner decision 2026-12-16)** except remote control, which is not built. Owner switches still
+// default off.
 
 /// MCP browser tools for agent runs (`browser_*`): a headless system Edge driven over CDP, one
 /// in-memory browser context per lane.
@@ -107,7 +107,7 @@ pub const CLI_REG_AUTO_APPLY: bool = true;
 /// Gate tests: no row in `SECURITY_REQUIREMENTS.md` yet. The design lists what they must cover:
 /// the Edge child dies with the Bridge (job object / parent-death signal), the sandbox is never
 /// disabled, contexts are per lane and in memory only, idle shutdown. Plus [`MCP_SERVER`].
-pub const MCP_BROWSER: bool = false;
+pub const MCP_BROWSER: bool = true;
 /// The `fill_credential` tool: the Bridge types a stored site password into the focused field.
 ///
 /// Gate tests: no row yet. To cover: exact origin match (plus the entry's own wildcard
@@ -115,11 +115,11 @@ pub const MCP_BROWSER: bool = false;
 /// password/text input under a hit test, navigation lock after a fill, redaction of the value in
 /// tool results and the clipboard (raw, base64, URL-encoded and trivial forms), the phone approval
 /// (remembered up to 30 days). Plus [`MCP_BROWSER`].
-pub const BROWSER_CREDENTIALS: bool = false;
+pub const BROWSER_CREDENTIALS: bool = true;
 /// Live view of an agent's browser tab on the phone (screencast; needs only the room's `view`).
 ///
 /// Gate tests: no row yet. Plus [`MCP_BROWSER`].
-pub const BROWSER_LIVE_VIEW: bool = false;
+pub const BROWSER_LIVE_VIEW: bool = true;
 /// The owner's taps and typing in the live view sent to the tab.
 ///
 /// Gate tests: no row yet. Plus [`BROWSER_LIVE_VIEW`].
@@ -302,7 +302,7 @@ mod tests {
         t
     }
 
-    /// The agent browser gates, off in this build (only the browser core exists so far).
+    /// The agent browser gates; remote control alone is off in this build (not built).
     const BROWSER: [Feature; 4] = [
         Feature::McpBrowser,
         Feature::BrowserCredentials,
@@ -310,14 +310,14 @@ mod tests {
         Feature::BrowserRemoteControl,
     ];
 
-    /// Owner decision 2026-12-10: every build gate is on, except the agent browser's (below).
+    /// Owner decision 2026-12-10: every build gate is on, except browser remote control (below).
     /// The owner's switches still decide: with every switch off (the default) nothing is in
     /// effect; with every switch on, all is.
     #[test]
     fn every_gate_is_on_in_this_build() {
         let on = all_on();
         for f in Feature::ALL {
-            if BROWSER.contains(&f) {
+            if f == Feature::BrowserRemoteControl {
                 continue;
             }
             assert!(build_enabled(f), "{} is built in", f.as_str());
@@ -448,13 +448,16 @@ mod tests {
         assert!(!effective_with(Feature::SchedulerMonitor, &t, all_built));
     }
 
-    /// The agent browser gates are not built yet: never in effect, whatever the switches say.
+    /// Browser remote control is not built: never in effect, whatever the switches say. The other
+    /// three browser gates are on, owner switches default off.
     #[test]
-    fn browser_gates_are_off_in_this_build() {
+    fn browser_gates_in_this_build() {
         let on = all_on();
         for f in BROWSER {
-            assert!(!build_enabled(f), "{}", f.as_str());
-            assert!(!effective(f, &on), "{}", f.as_str());
+            let remote = f == Feature::BrowserRemoteControl;
+            assert_eq!(build_enabled(f), !remote, "{}", f.as_str());
+            assert_eq!(effective(f, &on), !remote, "{}", f.as_str());
+            assert!(!effective(f, &OwnerToggles::new()), "{}", f.as_str());
         }
         assert_eq!(
             BROWSER.map(Feature::as_str),

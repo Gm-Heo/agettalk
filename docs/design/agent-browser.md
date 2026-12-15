@@ -2,7 +2,7 @@
 
 2026-12-15 · Owner-approved design; this file records the final decisions and what is built so far. Steps 1–3
 built the core: crate `crates/bridge-browser` (origin rule, CDP pipe transport, Edge launch, redaction), a Job
-Object / parent-death helper in `bridge-os`, and four build gates in `bridge-rooms/src/features.rs`, all **off**.
+Object / parent-death helper in `bridge-os`, and four build gates in `bridge-rooms/src/features.rs`, three of them **on** in this build (owner decision 2026-12-16; remote control stays off, not built). Owner switches default off.
 Step 4 added the request policy (`policy.rs`), a start with no inheritable handle, the profile flag `mcp.browser`, the
 daemon's browser manager (`crates/bridge-daemon/src/browser/`) and the MCP `browser_*` tools (§5). Step 5 added
 saved logins: the sealed store, the PC screen and CLI, the approve-v1 kind `browser.credential`, and
@@ -137,7 +137,7 @@ before saving. Refusing a legitimate `*.example.co` style name is fail-safe (the
   1 min after its last context. Emergency lock and Bridge exit: killed at once, profile folder removed. Every
   call ends within 8 s (`browser.timeout`). Page text (snapshot, title, URL, script result, tab list) is scanned
   for values the Bridge typed into that context and framed between random nonce markers.
-- Built only while the `mcp_browser` build gate is on (it is off): in this build no manager exists at all.
+- Built only while the `mcp_browser` build gate is on (on in this build).
 
 ## 6. Verification so far
 
@@ -165,7 +165,7 @@ before saving. Refusing a legitimate `*.example.co` style name is fail-safe (the
 
 ## 7. Step 5: saved logins (credentials)
 
-Built behind the `browser_credentials` build gate (off) and the device permission `browser.credential` (not
+Built behind the `browser_credentials` build gate (on) and the device permission `browser.credential` (not
 granted by default; the owner gives it on the PC device list or `agettalk-admin device permission <id>
 browser.credential on`).
 
@@ -234,7 +234,7 @@ browser.credential on`).
 
 ## 8. Step 6: live view (daemon)
 
-Built behind the `browser_live_view` build gate (off; needs `mcp_browser`). Wire format: PROTOCOL §13.10.
+Built behind the `browser_live_view` build gate (on; needs `mcp_browser`). Wire format: PROTOCOL §13.10.
 
 - **Hub** (`bridge-daemon/src/browser/live.rs`, `LiveHub`): per lane session context, the agent, its driver
   (`agent` while a tool call runs, 2 s linger), the current tab's state and the last frame (memory only). Views
